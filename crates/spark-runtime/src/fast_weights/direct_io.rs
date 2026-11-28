@@ -181,3 +181,87 @@ pub(super) fn read_tensor_aligned(
     unsafe { buf.set_initialized(filled) };
     Ok((buf, slice_off))
 }
+
+/// Read `len` bytes starting at `abs_offset` directly into a caller-owned
+/// buffer `dst`, returning the byte offset within `dst` where the requested
+/// bytes begin.
+///
+/// With `using_direct=true`, `dst.as_ptr()` MUST be aligned to
+/// [`O_DIRECT_ALIGN`] and `dst.len()` must accommodate the 4 KiB-widened
+/// read window (`<= len + 2 * O_DIRECT_ALIGN`). When reading into pre-allocated
+/// page-locked CUDA buffers (`PinnedHostBuffer`), this eliminates both per-run
+/// heap/mmap page faults and the host→pinned `memcpy`.
+pub(super) fn read_into_slice(
+    fd: std::os::unix::io::RawFd,
+    abs_offset: u64,
+    len: usize,
+    using_direct: bool,
+    dst: &mut [u8],
+) -> Result<usize> {
+    let (window_start, window_len, slice_off) = if using_direct {
+        anyhow::ensure!(
+            (dst.as_ptr() as usize).is_multiple_of(O_DIRECT_ALIGN),
+            "read_into_slice: O_DIRECT destination buffer is not {O_DIRECT_ALIGN}-byte aligned"
+        );
+        let ws = abs_offset - (abs_offset % O_DIRECT_ALIGN as u64);
+        let unaligned_end = abs_offset
+            .checked_add(u64::try_from(len)?)
+            .ok_or_else(|| anyhow::anyhow!("read_into_slice: offset + len overflow"))?;
+        let aligned_end = unaligned_end
+            .checked_next_multiple_of(O_DIRECT_ALIGN as u64)
+            .ok_or_else(|| anyhow::anyhow!("read_into_slice: aligned_end overflow"))?;
+        let wl = usize::try_from(aligned_end - ws)?;
+        (ws, wl, usize::try_from(abs_offset - ws)?)
+    } else {
+        (abs_offset, len, 0usize)
+    };
+
+    anyhow::ensure!(
+        window_len <= dst.len(),
+        "read_into_slice: window {window_len} exceeds destination capacity {}",
+        dst.len()
+    );
+
+    let mut filled = 0usize;
+    while filled < window_len {
+        let off = window_start
+            .checked_add(filled as u64)
+            .and_then(|v| libc::off_t::try_from(v).ok())
+            .ok_or_else(|| anyhow::anyhow!("read_into_slice: pread offset overflow"))?;
+        // SAFETY: `fd` is a valid open descriptor borrowed for this call;
+        // `dst.as_mut_ptr().add(filled)` points to `window_len - filled`
+        // writable bytes within `dst` (`window_len <= dst.len()`).
+        let ret = unsafe {
+            libc::pread(
+                fd,
+                dst.as_mut_ptr().add(filled) as *mut libc::c_void,
+                window_len - filled,
+                off,
+            )
+        };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if filled >= slice_off + len {
+                break;
+            }
+            bail!(
+                "pread failed at offset {}: {err}",
+                window_start + filled as u64
+            );
+        }
+        if ret == 0 {
+            break;
+        }
+        filled += ret as usize;
+    }
+    if filled < slice_off + len {
+        bail!(
+            "short read: got {} bytes, need at least {} (range {}..{})",
+            filled,
+            slice_off + len,
+            abs_offset,
+            abs_offset + len as u64
+        );
+    }
+    Ok(slice_off)
+}

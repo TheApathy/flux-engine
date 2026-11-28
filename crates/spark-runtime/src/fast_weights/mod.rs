@@ -18,19 +18,19 @@
 
 use crate::gpu::GpuBackend;
 use crate::weights::{
-    WeightDtype, WeightLoader, WeightStore, WeightTensor, check_oom_guard, evict_page_cache,
-    parse_expert_index,
+    WeightDtype, WeightLoader, WeightStore, WeightTensor, check_oom_guard, parse_expert_index,
 };
 use anyhow::{Context, Result, bail};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::Mutex;
 
 mod bounce_copy;
 mod direct_io;
 mod header;
 mod routed_groups;
+mod zerocopy_ring;
 
 use routed_groups::RoutedBackingLoad;
 pub use routed_groups::{
@@ -84,23 +84,14 @@ pub struct FastSafetensorsLoader {
 
 /// Default tensor-count cap for per-shard `O_DIRECT`.
 ///
-/// Coalesced 16 MiB `pread` runs bound the `O_DIRECT` syscall count per shard
-/// regardless of tensor count (~115 reads per 1.8 GiB MoE shard), reaching
-/// ~9–11 GB/s on GB10 NVMe without polluting the OS page cache (vs ~1–2 GB/s
-/// buffered + `POSIX_FADV_DONTNEED`). Set `ATLAS_FAST_LOAD_DIRECT_IO_TENSOR_CAP`
-/// to re-impose a lower per-shard cap if needed.
+/// Zero-copy `8 MiB` `O_DIRECT` reads directly into pre-allocated page-locked
+/// CUDA buffers bound syscall counts regardless of tensor count and saturate
+/// PCIe Gen5 NVMe (~13.2 GB/s on PM9E1) without polluting the OS page cache.
+/// Set `ATLAS_FAST_LOAD_DIRECT_IO_TENSOR_CAP` to re-impose a lower cap.
 pub const DEFAULT_DIRECT_IO_TENSOR_CAP: usize = usize::MAX;
 
 /// Max worker threads for parallel safetensors JSON header parsing.
 const MAX_HEADER_PARSE_THREADS: usize = 8;
-/// Max worker threads for parallel coalesced `pread` within a shard.
-const MAX_READ_WORKERS: usize = 4;
-/// Coalesce contiguous tensors into one `pread` up to this size.
-const MAX_COALESCED_READ_BYTES: usize = 16 * 1024 * 1024;
-/// Upper bound on in-flight host read buffers so GB10 UMA headroom stays bounded.
-const MAX_INFLIGHT_READ_BYTES: usize = 128 * 1024 * 1024;
-/// Maximum lookahead runs ahead of the copier's next required run index.
-const MAX_LOOKAHEAD_RUNS: usize = 8;
 
 const DIRECT_IO_TENSOR_CAP_ENV: &str = "ATLAS_FAST_LOAD_DIRECT_IO_TENSOR_CAP";
 
@@ -595,7 +586,6 @@ impl WeightLoader for FastSafetensorsLoader {
         if expected_tensors > 0 {
             tracing::info!("Fast loader: reserved weight index for {expected_tensors} tensors");
         }
-        let total_shards = parsed_shards.len();
         let initial_free = gpu.free_memory()?;
         let mut offload_logged = false;
         let mut allocation_audit = FastLoadAllocationAudit::default();
@@ -615,60 +605,18 @@ impl WeightLoader for FastSafetensorsLoader {
                 "FAST_WEIGHT_ROUTED_GROUPS_EAGER: every planned base allocated before the first shard read");
         }
 
-        let mut reusable_bounce: Option<PinnedBounceCopier<'_>> = None;
-
-        for (i, (shard_path, file_size, tensors)) in parsed_shards.into_iter().enumerate() {
-            let shard_name = shard_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or_default();
-
-            tracing::info!(
-                "Fast-loading shard {}/{}: {} ({} tensors)",
-                i + 1,
-                total_shards,
-                shard_name,
-                tensors.len(),
-            );
-            crate::progress::shard_start(i + 1, total_shards, shard_name);
-
-            load_shard_fast(
-                &shard_path,
-                file_size,
-                tensors,
-                gpu,
-                self.try_direct_io,
-                direct_io_tensor_cap,
-                &mut reusable_bounce,
-                &mut weights,
-                &mut offload_logged,
-                &mut allocation_audit,
-                routed_load.as_mut(),
-            )?;
-
-            let free_now = gpu.free_memory().unwrap_or(0);
-            let used = initial_free.saturating_sub(free_now);
-            tracing::info!(
-                "  Shard {}/{} done — GPU memory: {:.2} GB used, {:.2} GB free",
-                i + 1,
-                total_shards,
-                used as f64 / (1024.0 * 1024.0 * 1024.0),
-                free_now as f64 / (1024.0 * 1024.0 * 1024.0),
-            );
-            crate::progress::shard_done(
-                i + 1,
-                total_shards,
-                used as f64 / (1024.0 * 1024.0 * 1024.0),
-                free_now as f64 / (1024.0 * 1024.0 * 1024.0),
-            );
-            if !offload_logged {
-                check_oom_guard(
-                    gpu,
-                    oom_reserve_bytes,
-                    &format!("fast weight loading (shard {}/{})", i + 1, total_shards),
-                )?;
-            }
-        }
+        load_shards_zerocopy(
+            &parsed_shards,
+            gpu,
+            self.try_direct_io,
+            direct_io_tensor_cap,
+            initial_free,
+            oom_reserve_bytes,
+            &mut weights,
+            &mut offload_logged,
+            &mut allocation_audit,
+            routed_load.as_mut(),
+        )?;
 
         // Extra weights (e.g. MTP grafted from another quantization).
         if extra.exists() {
@@ -678,22 +626,19 @@ impl WeightLoader for FastSafetensorsLoader {
             let extra_size = extra_file.metadata()?.len();
             let extra_tensors = parse_header(&mut extra_file)?;
             let mut extra_offload = false;
-            load_shard_fast(
-                &extra,
-                extra_size,
-                extra_tensors,
+            let extra_shards = vec![(extra, extra_size, extra_tensors)];
+            load_shards_zerocopy(
+                &extra_shards,
                 gpu,
                 self.try_direct_io,
                 direct_io_tensor_cap,
-                &mut reusable_bounce,
+                initial_free,
+                0,
                 &mut weights,
                 &mut extra_offload,
                 &mut allocation_audit,
                 None,
             )?;
-        }
-        if let Some(mut bounce) = reusable_bounce.take() {
-            bounce.drain()?;
         }
 
         let logical_store_bytes = weights
@@ -832,502 +777,409 @@ fn estimate_load_and_fp8_from_parsed(
     Ok((total_bytes, fp8_frac > 0.5))
 }
 
-struct CoalescedRun {
-    run_start: u64,
-    run_len: usize,
-    /// Range into `tensors_for_reader`.
-    tensor_start: usize,
-    tensor_end: usize,
-}
-
-fn build_coalesced_runs(tensors_for_reader: &[(usize, u64, usize)]) -> Vec<CoalescedRun> {
-    let mut runs = Vec::new();
-    let mut pos = 0usize;
-    while pos < tensors_for_reader.len() {
-        let (_, run_start, first_len) = tensors_for_reader[pos];
-        let mut run_end = run_start.saturating_add(first_len as u64);
-        let mut end_pos = pos + 1;
-        while end_pos < tensors_for_reader.len() {
-            let (_, next_offset, next_len) = tensors_for_reader[end_pos];
-            let Some(candidate_end) = run_end.checked_add(next_len as u64) else {
-                break;
-            };
-            if next_offset != run_end
-                || (candidate_end - run_start) > MAX_COALESCED_READ_BYTES as u64
-            {
-                break;
-            }
-            run_end = candidate_end;
-            end_pos += 1;
-        }
-        runs.push(CoalescedRun {
-            run_start,
-            run_len: (run_end - run_start) as usize,
-            tensor_start: pos,
-            tensor_end: end_pos,
-        });
-        pos = end_pos;
-    }
-    runs
-}
-
-struct ReaderPoolState {
-    next_run: usize,
-    next_deliver: usize,
-    inflight_bytes: usize,
-    ready: BTreeMap<usize, (direct_io::AlignedBuffer, usize)>,
-    first_error: Option<anyhow::Error>,
-    cancelled: bool,
-}
-
-struct ReaderPoolShared {
-    state: Mutex<ReaderPoolState>,
-    can_admit: Condvar,
-    has_result: Condvar,
-}
-
-impl ReaderPoolShared {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(ReaderPoolState {
-                next_run: 0,
-                next_deliver: 0,
-                inflight_bytes: 0,
-                ready: BTreeMap::new(),
-                first_error: None,
-                cancelled: false,
-            }),
-            can_admit: Condvar::new(),
-            has_result: Condvar::new(),
-        }
-    }
-
-    fn cancel(&self) {
-        let mut guard = self.state.lock().expect("reader pool mutex poisoned");
-        guard.cancelled = true;
-        self.can_admit.notify_all();
-        self.has_result.notify_all();
-    }
-}
-
-struct CancelOnDrop<'a>(&'a ReaderPoolShared);
-
-impl Drop for CancelOnDrop<'_> {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
-/// Load a single shard with optional O_DIRECT coalesced reads + multi-worker
-/// parallel `pread` + multi-slot pipelined pinned H2D copy.
-///
-/// Pipeline:
-///   up to 4 reader workers: coalesce contiguous tensor runs up to 16 MiB into
-///                           `AlignedBuffer` via `pread`, bounded by
-///                           [`MAX_INFLIGHT_READ_BYTES`] ->
-///   main thread:            consume in exact run order -> `PinnedBounceCopier`
-///                           (multi-slot ring, reused across shards when small)
-///                           -> insert into `out`.
-#[allow(clippy::too_many_arguments)]
-fn load_shard_fast<'a>(
+/// Upload one shard's tiny FP32 expert scalar calibration slab (if present).
+fn load_shard_expert_scalar_slab(
     shard_path: &Path,
-    file_size: u64,
-    tensors: Vec<header::TensorMeta>,
-    gpu: &'a dyn GpuBackend,
+    tensors: &[header::TensorMeta],
+    layout: &ExpertScalarSlabLayout,
+    gpu: &dyn GpuBackend,
+    out: &mut HashMap<String, WeightTensor>,
+    offload_logged: &mut bool,
+    allocation_audit: &mut FastLoadAllocationAudit,
+) -> Result<()> {
+    if layout.tensor_count == 0 {
+        return Ok(());
+    }
+    let (base, managed) = match gpu.alloc(layout.allocation_bytes) {
+        Ok(ptr) => (ptr, false),
+        Err(error) => {
+            if !*offload_logged {
+                tracing::warn!(
+                    "GPU alloc failed for expert scalar slab ({} bytes; {error:#}) — \
+                     switching to managed (UVM) memory",
+                    layout.allocation_bytes
+                );
+                *offload_logged = true;
+            }
+            (gpu.alloc_managed(layout.allocation_bytes)?, true)
+        }
+    };
+    let file = File::open(shard_path)
+        .with_context(|| format!("Failed to open {} for scalar slab", shard_path.display()))?;
+    let raw_fd = {
+        use std::os::unix::io::AsRawFd;
+        file.as_raw_fd()
+    };
+    let host = read_expert_scalar_slab(raw_fd, false, tensors, layout)?;
+    allocation_audit.record_expert_scalar_slab(
+        layout.tensor_count,
+        layout.payload_bytes,
+        layout.allocation_bytes,
+        managed,
+    );
+    tracing::info!(
+        target: "atlas_weight_allocation_audit",
+        tensor_count = layout.tensor_count,
+        payload_bytes = layout.payload_bytes,
+        allocation_bytes = layout.allocation_bytes,
+        alignment_bytes = EXPERT_SCALAR_SLAB_ALIGNMENT_BYTES,
+        managed = managed,
+        "FAST_WEIGHT_EXPERT_SCALAR_SLAB"
+    );
+    if managed {
+        gpu.copy_h2d_managed(&host, base)?;
+    } else {
+        let mut bounce = PinnedBounceCopier::new(gpu, 0, layout.allocation_bytes)?;
+        bounce.copy(&host, base)?;
+        bounce.drain()?;
+    }
+    for (idx, offset) in layout.offsets.iter().enumerate() {
+        let Some(offset) = offset else { continue };
+        let meta = &tensors[idx];
+        out.insert(
+            meta.name.clone(),
+            WeightTensor {
+                ptr: base.offset(*offset),
+                shape: meta.shape.clone(),
+                dtype: meta.dtype,
+            },
+        );
+    }
+    Ok(())
+}
+
+/// Active multi-chunk tensor spanning consecutive `8 MiB` read jobs.
+struct ActiveTensor {
+    tensor_idx: usize,
+    owning_base: crate::gpu::DevicePtr,
+    base_offset: usize,
+    managed: bool,
+}
+
+/// Cross-shard zero-copy `O_DIRECT` → `PinnedHostBuffer` → GPU DMA loader.
+///
+/// Allocates one bounded `~80 MiB` (`10 × 8 MiB`) page-locked ring for the
+/// entire checkpoint, runs 4 persistent `O_DIRECT` worker threads across all
+/// shards with zero per-chunk `mmap`/page-faults and zero host→pinned `memcpy`,
+/// and submits all tensors inside each `8 MiB` run under a single CUDA event.
+#[allow(clippy::too_many_arguments)]
+fn load_shards_zerocopy(
+    parsed_shards: &[ParsedShard],
+    gpu: &dyn GpuBackend,
     try_direct_io: bool,
     direct_io_tensor_cap: usize,
-    reusable_bounce: &mut Option<PinnedBounceCopier<'a>>,
+    initial_free: usize,
+    oom_reserve_bytes: usize,
     out: &mut HashMap<String, WeightTensor>,
     offload_logged: &mut bool,
     allocation_audit: &mut FastLoadAllocationAudit,
     mut routed_load: Option<&mut RoutedBackingLoad>,
 ) -> Result<()> {
-    let t_shard = std::time::Instant::now();
-    load_trace!(
-        "shard {}: {} tensors ready ({:?})",
-        shard_path.display(),
-        tensors.len(),
-        t_shard.elapsed()
-    );
+    use zerocopy_ring::{
+        CancelPoolOnDrop, PlannedCopy, ReadJob, ShardFdSlot, ZERO_COPY_READ_WORKERS,
+        ZeroCopyReaderPool, ZeroCopySubmitter, allocate_pinned_ring, build_shard_jobs,
+    };
 
-    if tensors.is_empty() {
+    let total_shards = parsed_shards.len();
+    if total_shards == 0 {
         return Ok(());
     }
 
-    // Per-shard heuristic: above `direct_io_tensor_cap` tensors, fall back to
-    // buffered reads. Default cap is `usize::MAX` because coalesced 16 MiB
-    // runs keep syscall counts tiny on MoE shards.
-    let wants_direct = try_direct_io && tensors.len() <= direct_io_tensor_cap;
-    if try_direct_io && !wants_direct {
+    let mut scalar_layouts: Vec<ExpertScalarSlabLayout> = Vec::with_capacity(total_shards);
+    let mut shard_fds: Vec<ShardFdSlot> = Vec::with_capacity(total_shards);
+    let mut jobs: Vec<ReadJob> = Vec::new();
+    let mut shard_has_jobs: Vec<bool> = vec![false; total_shards];
+
+    for (shard_idx, (shard_path, _file_size, tensors)) in parsed_shards.iter().enumerate() {
+        let layout = build_expert_scalar_slab_layout(tensors)?;
+        let tensors_for_reader: Vec<(usize, u64, usize)> = tensors
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| layout.offsets[*idx].is_none())
+            .map(|(idx, tensor)| (idx, tensor.abs_offset, tensor.len))
+            .collect();
+        let wants_direct = try_direct_io && tensors.len() <= direct_io_tensor_cap;
+        if try_direct_io && !wants_direct {
+            tracing::info!(
+                "  Shard {} has {} tensors (> {} cap) — using buffered+zerocopy path",
+                shard_idx + 1,
+                tensors.len(),
+                direct_io_tensor_cap
+            );
+        }
+        let shard_jobs = build_shard_jobs(shard_idx, &tensors_for_reader);
+        shard_has_jobs[shard_idx] = !shard_jobs.is_empty();
+        shard_fds.push(ShardFdSlot::new(
+            shard_path.clone(),
+            wants_direct,
+            shard_jobs.len(),
+        ));
+        jobs.extend(shard_jobs);
+        scalar_layouts.push(layout);
+    }
+
+    // Handle shards that have zero reader jobs (e.g., empty or scalar-only).
+    let finish_shard_progress = |shard_idx: usize, offload_logged: bool| -> Result<()> {
+        let free_now = gpu.free_memory().unwrap_or(0);
+        let used = initial_free.saturating_sub(free_now);
         tracing::info!(
-            "  Shard has {} tensors (> {} cap) — using buffered+pipelined path",
-            tensors.len(),
-            direct_io_tensor_cap
+            "  Shard {}/{} done — GPU memory: {:.2} GB used, {:.2} GB free",
+            shard_idx + 1,
+            total_shards,
+            used as f64 / (1024.0 * 1024.0 * 1024.0),
+            free_now as f64 / (1024.0 * 1024.0 * 1024.0),
         );
-    }
-
-    // File for data reads. Try O_DIRECT; if it fails, fall through to buffered.
-    let (direct_file, using_direct) = match wants_direct
-        .then(|| direct_io::open_direct(shard_path))
-        .transpose()
-    {
-        Ok(Some(f)) => (Some(f), true),
-        Ok(None) => (None, false),
-        Err(e) => {
-            tracing::warn!(
-                "O_DIRECT open failed for {} ({e}); falling back to buffered reads",
-                shard_path.display()
-            );
-            (None, false)
-        }
-    };
-    let buffered_file = if using_direct {
-        None
-    } else {
-        Some(File::open(shard_path)?)
-    };
-    let data_fd = direct_file
-        .as_ref()
-        .or(buffered_file.as_ref())
-        .expect("either direct or buffered shard fd is open");
-    let raw_fd = {
-        use std::os::unix::io::AsRawFd;
-        data_fd.as_raw_fd()
-    };
-
-    // QAD-style target routed-expert banks contain one FP32 scalar per
-    // projection for both `weight_scale_2` and `input_scale`. On large MoE
-    // checkpoints that is ~150k four-byte CUDA allocations. Target scalars
-    // have model lifetime, so stage them into one aligned slab per shard while
-    // leaving MTP and every independently-freeable tensor on the established
-    // allocation path.
-    let expert_scalar_layout = build_expert_scalar_slab_layout(&tensors)?;
-    let expert_scalar_slab = if expert_scalar_layout.tensor_count == 0 {
-        None
-    } else {
-        let (base, managed) = match gpu.alloc(expert_scalar_layout.allocation_bytes) {
-            Ok(ptr) => (ptr, false),
-            Err(error) => {
-                if !*offload_logged {
-                    tracing::warn!(
-                        "GPU alloc failed for expert scalar slab ({} bytes; {error:#}) — \
-                         switching to managed (UVM) memory",
-                        expert_scalar_layout.allocation_bytes
-                    );
-                    *offload_logged = true;
-                }
-                (
-                    gpu.alloc_managed(expert_scalar_layout.allocation_bytes)?,
-                    true,
-                )
-            }
-        };
-        let host = read_expert_scalar_slab(raw_fd, using_direct, &tensors, &expert_scalar_layout)?;
-        allocation_audit.record_expert_scalar_slab(
-            expert_scalar_layout.tensor_count,
-            expert_scalar_layout.payload_bytes,
-            expert_scalar_layout.allocation_bytes,
-            managed,
+        crate::progress::shard_done(
+            shard_idx + 1,
+            total_shards,
+            used as f64 / (1024.0 * 1024.0 * 1024.0),
+            free_now as f64 / (1024.0 * 1024.0 * 1024.0),
         );
-        tracing::info!(
-            target: "atlas_weight_allocation_audit",
-            tensor_count = expert_scalar_layout.tensor_count,
-            payload_bytes = expert_scalar_layout.payload_bytes,
-            allocation_bytes = expert_scalar_layout.allocation_bytes,
-            alignment_bytes = EXPERT_SCALAR_SLAB_ALIGNMENT_BYTES,
-            managed = managed,
-            "FAST_WEIGHT_EXPERT_SCALAR_SLAB"
-        );
-        Some((base, managed, host))
-    };
-
-    let tensors_for_reader: Vec<(usize, u64, usize)> = tensors
-        .iter()
-        .enumerate()
-        .filter(|(idx, _)| expert_scalar_layout.offsets[*idx].is_none())
-        .map(|(idx, tensor)| (idx, tensor.abs_offset, tensor.len))
-        .collect();
-    let runs = build_coalesced_runs(&tensors_for_reader);
-    let _ = file_size;
-
-    // Acquire or reuse a multi-slot pinned bounce ring. Small rings (<= 32 MiB,
-    // e.g. 8 × 1.18 MiB = 9.4 MiB on MoE shards) are reused across shards so
-    // we do not call cuMemAllocHost/cuMemFreeHost 40 times. Large shard rings
-    // (e.g. 3 × 64 MiB for lm_head) are dropped at the end of the shard.
-    let max_tensor_bytes = tensors.iter().map(|tensor| tensor.len).max().unwrap_or(0);
-    let copy_count = tensors_for_reader
-        .len()
-        .saturating_add(usize::from(expert_scalar_slab.is_some()));
-    let can_reuse = reusable_bounce.as_ref().is_some_and(|b| {
-        b.can_reuse_for(
-            max_tensor_bytes,
-            expert_scalar_layout.allocation_bytes,
-            copy_count,
-        )
-    });
-    if !can_reuse {
-        if let Some(mut old) = reusable_bounce.take() {
-            old.drain()?;
-        }
-        *reusable_bounce = Some(PinnedBounceCopier::new_pipelined(
-            gpu,
-            max_tensor_bytes,
-            expert_scalar_layout.allocation_bytes,
-            copy_count,
-        )?);
-    }
-    let bounce = reusable_bounce
-        .as_mut()
-        .expect("reusable bounce copier was just initialized");
-
-    if let Some((base, managed, host)) = expert_scalar_slab.as_ref() {
-        if *managed {
-            gpu.copy_h2d_managed(host, *base)?;
-        } else {
-            bounce.copy(host, *base)?;
-        }
-        for (idx, offset) in expert_scalar_layout.offsets.iter().enumerate() {
-            let Some(offset) = offset else { continue };
-            let meta = &tensors[idx];
-            out.insert(
-                meta.name.clone(),
-                WeightTensor {
-                    ptr: base.offset(*offset),
-                    shape: meta.shape.clone(),
-                    dtype: meta.dtype,
-                },
-            );
-        }
-    }
-
-    let copy_run = |run: &CoalescedRun,
-                    buf: &direct_io::AlignedBuffer,
-                    base_slice_start: usize,
-                    bounce: &mut PinnedBounceCopier<'a>,
-                    out: &mut HashMap<String, WeightTensor>,
-                    offload_logged: &mut bool,
-                    allocation_audit: &mut FastLoadAllocationAudit,
-                    routed_load: &mut Option<&mut RoutedBackingLoad>|
-     -> Result<()> {
-        for &(idx, abs_offset, _len) in &tensors_for_reader[run.tensor_start..run.tensor_end] {
-            let rel_offset = (abs_offset - run.run_start) as usize;
-            let slice_start = base_slice_start + rel_offset;
-            let meta = &tensors[idx];
-            let src = &buf.as_slice()[slice_start..slice_start + meta.len];
-
-            let t_tensor = std::time::Instant::now();
-            load_trace!(
-                "copier: #{idx} {} {} bytes alloc start",
-                meta.name,
-                meta.len
-            );
-            let grouped_destination = routed_load
-                .as_deref_mut()
-                .map(|load| load.destination(shard_path, meta, gpu))
-                .transpose()?
-                .flatten();
-            let (ptr, _managed) = if let Some((base, offset, allocated_bytes)) = grouped_destination
-            {
-                if let Some(bytes) = allocated_bytes {
-                    allocation_audit.record(bytes, false);
-                }
-                bounce.copy_into_owned_range(src, base, offset)?;
-                (base.offset(offset), false)
-            } else {
-                let allocation = match gpu.alloc(meta.len) {
-                    Ok(p) => {
-                        load_trace!(
-                            "copier: #{idx} alloc done ({:?}), h2d start",
-                            t_tensor.elapsed()
-                        );
-                        bounce.copy(src, p)?;
-                        load_trace!("copier: #{idx} h2d done ({:?})", t_tensor.elapsed());
-                        (p, false)
-                    }
-                    Err(_) => {
-                        if !*offload_logged {
-                            tracing::warn!(
-                                "GPU alloc failed for {} ({} bytes) — switching to managed (UVM) memory",
-                                meta.name,
-                                meta.len
-                            );
-                            *offload_logged = true;
-                        }
-                        let p = gpu.alloc_managed(meta.len)?;
-                        gpu.copy_h2d_managed(src, p)?;
-                        (p, true)
-                    }
-                };
-                allocation_audit.record(meta.len, allocation.1);
-                allocation
-            };
-
-            out.insert(
-                meta.name.clone(),
-                WeightTensor {
-                    ptr,
-                    shape: meta.shape.clone(),
-                    dtype: meta.dtype,
-                },
-            );
+        if !offload_logged && oom_reserve_bytes > 0 {
+            check_oom_guard(
+                gpu,
+                oom_reserve_bytes,
+                &format!(
+                    "fast weight loading (shard {}/{})",
+                    shard_idx + 1,
+                    total_shards
+                ),
+            )?;
         }
         Ok(())
     };
 
-    if runs.len() <= 1 {
-        for run in &runs {
-            let (buf, base_slice_start) =
-                direct_io::read_tensor_aligned(raw_fd, run.run_start, run.run_len, using_direct)?;
-            copy_run(
-                run,
-                &buf,
-                base_slice_start,
-                bounce,
+    if jobs.is_empty() {
+        for (shard_idx, (shard_path, _, tensors)) in parsed_shards.iter().enumerate() {
+            let shard_name = shard_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or_default();
+            tracing::info!(
+                "Fast-loading shard {}/{}: {} ({} tensors)",
+                shard_idx + 1,
+                total_shards,
+                shard_name,
+                tensors.len(),
+            );
+            crate::progress::shard_start(shard_idx + 1, total_shards, shard_name);
+            load_shard_expert_scalar_slab(
+                shard_path,
+                tensors,
+                &scalar_layouts[shard_idx],
+                gpu,
                 out,
                 offload_logged,
                 allocation_audit,
-                &mut routed_load,
             )?;
+            finish_shard_progress(shard_idx, *offload_logged)?;
         }
-    } else {
-        let num_workers = runs.len().min(MAX_READ_WORKERS);
-        let shared = ReaderPoolShared::new();
-        let runs_ref = &runs;
-        let copy_result: Result<()> = std::thread::scope(|scope| {
-            let shared_ref = &shared;
-            for _ in 0..num_workers {
-                scope.spawn(move || {
-                    loop {
-                        let run_idx = {
-                            let mut guard =
-                                shared_ref.state.lock().expect("reader pool mutex poisoned");
-                            loop {
-                                if guard.cancelled || guard.next_run >= runs_ref.len() {
-                                    return;
-                                }
-                                let idx = guard.next_run;
-                                let run_len = runs_ref[idx].run_len;
-                                let lookahead = idx.saturating_sub(guard.next_deliver);
-                                let within_budget = guard.inflight_bytes == 0
-                                    || (guard.inflight_bytes.saturating_add(run_len)
-                                        <= MAX_INFLIGHT_READ_BYTES
-                                        && lookahead < MAX_LOOKAHEAD_RUNS);
-                                if within_budget {
-                                    guard.next_run += 1;
-                                    guard.inflight_bytes =
-                                        guard.inflight_bytes.saturating_add(run_len);
-                                    break idx;
-                                }
-                                guard = shared_ref
-                                    .can_admit
-                                    .wait(guard)
-                                    .expect("reader pool condvar poisoned");
-                            }
-                        };
+        return Ok(());
+    }
 
-                        let run = &runs_ref[run_idx];
-                        let t_read = std::time::Instant::now();
-                        let res = direct_io::read_tensor_aligned(
-                            raw_fd,
-                            run.run_start,
-                            run.run_len,
-                            using_direct,
-                        );
-                        load_trace!(
-                            "reader: run #{run_idx} ({} tensors, {} bytes) read ({:?}) ok={}",
-                            run.tensor_end - run.tensor_start,
-                            run.run_len,
-                            t_read.elapsed(),
-                            res.is_ok()
-                        );
-                        let mut guard =
-                            shared_ref.state.lock().expect("reader pool mutex poisoned");
-                        match res {
-                            Ok(pair) => {
-                                guard.ready.insert(run_idx, pair);
-                            }
-                            Err(err) => {
-                                if guard.first_error.is_none() {
-                                    guard.first_error = Some(err);
-                                }
-                                guard.cancelled = true;
-                                shared_ref.can_admit.notify_all();
-                            }
-                        }
-                        shared_ref.has_result.notify_one();
-                    }
-                });
-            }
+    let max_run_bytes = jobs.iter().map(|j| j.run_len).max().unwrap_or(1).max(1);
+    let pinned_slots = allocate_pinned_ring(gpu, jobs.len(), max_run_bytes)?;
+    let pool = ZeroCopyReaderPool::new(pinned_slots);
+    let mut submitter = ZeroCopySubmitter::new(gpu)?;
+    let num_workers = jobs.len().min(ZERO_COPY_READ_WORKERS);
 
-            let _cancel_on_drop = CancelOnDrop(shared_ref);
-            for (run_idx, run) in runs_ref.iter().enumerate() {
-                let (buf, base_slice_start) = {
-                    let mut guard = shared_ref.state.lock().expect("reader pool mutex poisoned");
-                    loop {
-                        if let Some(err) = guard.first_error.take() {
-                            return Err(err);
-                        }
-                        if let Some(item) = guard.ready.remove(&run_idx) {
-                            break item;
-                        }
-                        if guard.cancelled {
-                            return Err(anyhow::anyhow!(
-                                "fast-loader reader pool cancelled before run #{run_idx}"
-                            ));
-                        }
-                        guard = shared_ref
-                            .has_result
-                            .wait(guard)
-                            .expect("reader pool condvar poisoned");
-                    }
-                };
-                let step = copy_run(
-                    run,
-                    &buf,
-                    base_slice_start,
-                    bounce,
+    let jobs_ref = &jobs;
+    let shard_fds_ref = &shard_fds;
+    let pool_ref = &pool;
+
+    let run_result: Result<()> = std::thread::scope(|scope| {
+        for _ in 0..num_workers {
+            scope.spawn(move || {
+                pool_ref.worker_loop(jobs_ref, shard_fds_ref);
+            });
+        }
+
+        let _cancel_on_drop = CancelPoolOnDrop(pool_ref);
+        let mut reclaimed = Vec::with_capacity(zerocopy_ring::ZERO_COPY_RING_SLOTS);
+        let mut planned_copies: Vec<PlannedCopy> = Vec::with_capacity(64);
+        let mut active_tensor: Option<ActiveTensor> = None;
+        let mut next_shard_to_announce = 0usize;
+
+        let announce_shards_up_to = |target_shard: usize,
+                                     next_shard: &mut usize,
+                                     out: &mut HashMap<String, WeightTensor>,
+                                     offload_logged: &mut bool,
+                                     allocation_audit: &mut FastLoadAllocationAudit|
+         -> Result<()> {
+            while *next_shard <= target_shard {
+                let idx = *next_shard;
+                let (shard_path, _, tensors) = &parsed_shards[idx];
+                let shard_name = shard_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default();
+                tracing::info!(
+                    "Fast-loading shard {}/{}: {} ({} tensors)",
+                    idx + 1,
+                    total_shards,
+                    shard_name,
+                    tensors.len(),
+                );
+                crate::progress::shard_start(idx + 1, total_shards, shard_name);
+                load_shard_expert_scalar_slab(
+                    shard_path,
+                    tensors,
+                    &scalar_layouts[idx],
+                    gpu,
                     out,
                     offload_logged,
                     allocation_audit,
-                    &mut routed_load,
-                );
-                drop(buf);
-                {
-                    let mut guard = shared_ref.state.lock().expect("reader pool mutex poisoned");
-                    guard.next_deliver = run_idx + 1;
-                    guard.inflight_bytes = guard.inflight_bytes.saturating_sub(run.run_len);
-                    shared_ref.can_admit.notify_all();
+                )?;
+                if !shard_has_jobs[idx] {
+                    finish_shard_progress(idx, *offload_logged)?;
                 }
-                step?;
+                *next_shard += 1;
             }
             Ok(())
-        });
-        copy_result?;
-    }
+        };
 
-    // Drain and drop large (> 32 MiB) bounce pools right away so UMA headroom
-    // is released before the next shard; small reusable rings stay live across
-    // shards and drain once at the end of `FastSafetensorsLoader::load`.
-    let keep_for_reuse = reusable_bounce.as_ref().is_some_and(|b| {
-        b.can_reuse_for(
-            max_tensor_bytes,
-            expert_scalar_layout.allocation_bytes,
-            copy_count,
-        )
+        for (job_idx, job) in jobs_ref.iter().enumerate() {
+            announce_shards_up_to(
+                job.shard_idx,
+                &mut next_shard_to_announce,
+                out,
+                offload_logged,
+                allocation_audit,
+            )?;
+
+            let (buf, base_slice_off) =
+                pool_ref.take_ready(job_idx, &mut submitter, &mut reclaimed)?;
+            load_trace!(
+                "copier: job #{job_idx} shard {} ({} slices, {} bytes) ready",
+                job.shard_idx + 1,
+                job.slices.len(),
+                job.run_len
+            );
+            let (shard_path, _, tensors) = &parsed_shards[job.shard_idx];
+            planned_copies.clear();
+
+            for slice in &job.slices {
+                let meta = &tensors[slice.tensor_idx];
+                let src_off = base_slice_off + slice.rel_offset_in_run;
+
+                let (owning_base, base_offset, managed) = if slice.is_first {
+                    let grouped_destination = routed_load
+                        .as_deref_mut()
+                        .map(|load| load.destination(shard_path, meta, gpu))
+                        .transpose()?
+                        .flatten();
+                    let resolved = if let Some((base, offset, allocated_bytes)) =
+                        grouped_destination
+                    {
+                        if let Some(bytes) = allocated_bytes {
+                            allocation_audit.record(bytes, false);
+                        }
+                        (base, offset, false)
+                    } else {
+                        let (p, is_managed) = match gpu.alloc(meta.len) {
+                            Ok(p) => (p, false),
+                            Err(_) => {
+                                if !*offload_logged {
+                                    tracing::warn!(
+                                        "GPU alloc failed for {} ({} bytes) — switching to managed (UVM) memory",
+                                        meta.name,
+                                        meta.len
+                                    );
+                                    *offload_logged = true;
+                                }
+                                (gpu.alloc_managed(meta.len)?, true)
+                            }
+                        };
+                        allocation_audit.record(meta.len, is_managed);
+                        (p, 0usize, is_managed)
+                    };
+                    if !slice.is_last {
+                        active_tensor = Some(ActiveTensor {
+                            tensor_idx: slice.tensor_idx,
+                            owning_base: resolved.0,
+                            base_offset: resolved.1,
+                            managed: resolved.2,
+                        });
+                    }
+                    resolved
+                } else {
+                    let active = if slice.is_last {
+                        active_tensor
+                            .take()
+                            .context("missing active multi-chunk tensor on final slice")?
+                    } else {
+                        let a = active_tensor
+                            .as_ref()
+                            .context("missing active multi-chunk tensor on middle slice")?;
+                        ActiveTensor {
+                            tensor_idx: a.tensor_idx,
+                            owning_base: a.owning_base,
+                            base_offset: a.base_offset,
+                            managed: a.managed,
+                        }
+                    };
+                    anyhow::ensure!(
+                        active.tensor_idx == slice.tensor_idx,
+                        "multi-chunk tensor index mismatch"
+                    );
+                    (active.owning_base, active.base_offset, active.managed)
+                };
+
+                let view_offset = base_offset
+                    .checked_add(slice.tensor_offset)
+                    .ok_or_else(|| anyhow::anyhow!("zero-copy view offset overflow"))?;
+                if managed {
+                    if slice.len > 0 {
+                        let bytes = buf.pinned_slice_range(src_off, slice.len)?;
+                        gpu.copy_h2d_managed(bytes.as_bytes(), owning_base.offset(view_offset))?;
+                    }
+                } else if slice.len > 0 {
+                    planned_copies.push(PlannedCopy {
+                        src_offset: src_off,
+                        len: slice.len,
+                        owning_base,
+                        view_offset,
+                    });
+                }
+
+                if slice.is_last {
+                    out.insert(
+                        meta.name.clone(),
+                        WeightTensor {
+                            ptr: owning_base.offset(base_offset),
+                            shape: meta.shape.clone(),
+                            dtype: meta.dtype,
+                        },
+                    );
+                }
+            }
+
+            if let Some(unused_buf) = submitter.submit_batch(buf, &planned_copies)? {
+                pool_ref.return_one(unused_buf);
+            }
+            submitter.reclaim_ready(&mut reclaimed)?;
+            pool_ref.return_buffers(&mut reclaimed);
+
+            if job.is_last_in_shard {
+                finish_shard_progress(job.shard_idx, *offload_logged)?;
+            }
+        }
+
+        // Announce any trailing shards that had zero reader jobs.
+        if total_shards > 0 && next_shard_to_announce < total_shards {
+            announce_shards_up_to(
+                total_shards - 1,
+                &mut next_shard_to_announce,
+                out,
+                offload_logged,
+                allocation_audit,
+            )?;
+        }
+        Ok(())
     });
-    if !keep_for_reuse && let Some(mut large) = reusable_bounce.take() {
-        large.drain()?;
-    }
-    load_trace!("shard: copier done ({:?})", t_shard.elapsed());
 
-    // Release file handles, then advise the kernel to drop any pages we did
-    // end up caching on the buffered fallback path. O_DIRECT never hits page
-    // cache so no buffered fd was opened in that case.
-    drop(direct_file);
-    if let Some(buffered) = buffered_file {
-        evict_page_cache(&buffered);
-        drop(buffered);
-    }
+    run_result?;
+    submitter.drain()?;
     Ok(())
 }
 

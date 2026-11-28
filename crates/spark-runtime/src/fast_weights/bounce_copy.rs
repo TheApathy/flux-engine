@@ -11,14 +11,17 @@ use std::time::{Duration, Instant};
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const SLOTS: usize = 3;
+#[cfg(test)]
 const PIPELINED_SLOTS: usize = 8;
 const CHUNK_BYTES: usize = 64 * 1024 * 1024;
 /// Upper bound on total pinned host memory for a multi-slot pipelined ring.
 /// Matches the existing 3 × 64 MiB cap so GB10 UMA headroom is never exceeded.
+#[cfg(test)]
 const MAX_PIPELINED_POOL_BYTES: usize = SLOTS * CHUNK_BYTES;
 /// Pools at or below this total size are kept alive across shards to avoid
 /// repeated `cuMemAllocHost`/`cuMemFreeHost` round-trips while keeping UMA
 /// pinned residency small.
+#[cfg(test)]
 const REUSE_POOL_CAP_BYTES: usize = 32 * 1024 * 1024;
 
 fn shard_chunk_bytes(max_tensor_bytes: usize, scalar_slab_bytes: usize) -> usize {
@@ -38,6 +41,7 @@ fn shard_slot_count(max_tensor_bytes: usize, scalar_slab_bytes: usize) -> usize 
     }
 }
 
+#[cfg(test)]
 fn pipelined_slot_count(chunk_bytes: usize, tensor_count: usize) -> usize {
     if tensor_count <= 1 || chunk_bytes == 0 {
         return 1;
@@ -115,6 +119,7 @@ impl<'a> PinnedBounceCopier<'a> {
     /// consecutive tensors pipeline across `slots` without stalling on every
     /// tensor's DMA completion event. Total pinned bytes are strictly capped at
     /// [`MAX_PIPELINED_POOL_BYTES`].
+    #[cfg(test)]
     pub(super) fn new_pipelined(
         gpu: &'a dyn GpuBackend,
         max_tensor_bytes: usize,
@@ -145,6 +150,7 @@ impl<'a> PinnedBounceCopier<'a> {
     /// without reallocating pinned host memory. Large shard pools (> 32 MiB)
     /// are intentionally not retained across shards so GB10 UMA headroom stays
     /// high once a large-tensor shard completes.
+    #[cfg(test)]
     pub(super) fn can_reuse_for(
         &self,
         max_tensor_bytes: usize,
