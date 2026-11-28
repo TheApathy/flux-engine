@@ -908,6 +908,10 @@ pub(crate) fn construction_overhead_bytes_with(
     }
 }
 
+fn fast_load_enabled(no_fast_load: bool, env_value: Option<&str>) -> bool {
+    !no_fast_load && env_value != Some("0")
+}
+
 pub(crate) fn load_weight_store(
     args: &cli::ServeArgs,
     config: &ModelConfig,
@@ -952,8 +956,10 @@ pub(crate) fn load_weight_store(
             mult.map_or_else(|| "1.30–1.50 (auto)".to_string(), |m| format!("{m:.2}")),
         );
     }
-    let use_fast_load =
-        !args.no_fast_load && std::env::var("ATLAS_FAST_LOAD").ok().as_deref() != Some("0");
+    let use_fast_load = fast_load_enabled(
+        args.no_fast_load,
+        std::env::var("ATLAS_FAST_LOAD").ok().as_deref(),
+    );
     #[cfg(unix)]
     let grouped_routed_originals = {
         use spark_runtime::fast_weights::{ROUTED_GROUPS_ENV, routed_grouping_requested};
@@ -1211,11 +1217,36 @@ pub(crate) fn finish_load_dflash_drafter(
             prepare_dflash_drafter_cpu(&drafter_id, args.cache_dir.as_deref(), verify_mode)?
         }
     };
-    let mut loader = spark_runtime::weights::SafetensorsLoader::new();
-    loader.peak_memory_multiplier = None;
-    let drafter_store = loader
-        .load(&prepared.drafter_dir, gpu, 0)
-        .context("Failed to load DFlash drafter weights")?;
+    let use_fast_load = fast_load_enabled(
+        args.no_fast_load,
+        std::env::var("ATLAS_FAST_LOAD").ok().as_deref(),
+    );
+    let drafter_store = if use_fast_load {
+        #[cfg(unix)]
+        {
+            let _receipt =
+                spark_runtime::startup_ledger::scope_guard("weights/dflash-drafter-store");
+            let mut loader = spark_runtime::fast_weights::FastSafetensorsLoader::new();
+            loader.peak_memory_multiplier = None;
+            loader
+                .load(&prepared.drafter_dir, gpu, 0)
+                .context("Failed to load DFlash drafter weights (fast loader)")?
+        }
+        #[cfg(not(unix))]
+        {
+            let mut loader = spark_runtime::weights::SafetensorsLoader::new();
+            loader.peak_memory_multiplier = None;
+            loader
+                .load(&prepared.drafter_dir, gpu, 0)
+                .context("Failed to load DFlash drafter weights")?
+        }
+    } else {
+        let mut loader = spark_runtime::weights::SafetensorsLoader::new();
+        loader.peak_memory_multiplier = None;
+        loader
+            .load(&prepared.drafter_dir, gpu, 0)
+            .context("Failed to load DFlash drafter weights")?
+    };
     tracing::info!(
         "DFlash drafter store: {} tensors, {} bytes",
         drafter_store.len(),
@@ -1421,5 +1452,14 @@ mod text_only_tests {
         let mut other = ModelConfig::qwen3_next_80b_nvfp4();
         other.model_type = "qwen3_5".to_string();
         assert!(super::serving_skip_with_options(&other, false, true).is_none());
+    }
+
+    #[test]
+    fn fast_load_enabled_honors_cli_and_env_opt_outs() {
+        assert!(super::fast_load_enabled(false, None));
+        assert!(super::fast_load_enabled(false, Some("1")));
+        assert!(!super::fast_load_enabled(true, None));
+        assert!(!super::fast_load_enabled(true, Some("1")));
+        assert!(!super::fast_load_enabled(false, Some("0")));
     }
 }
