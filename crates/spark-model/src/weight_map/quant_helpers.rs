@@ -231,20 +231,27 @@ pub(crate) enum ModeloptMixedRoute {
     Mxfp8ViaBf16,
 }
 
-pub(crate) fn modelopt_mixed_route(
-    config: &atlas_core::config::ModelConfig,
-    prefix: &str,
+pub(crate) fn modelopt_mixed_route_from_format(
+    format: Option<atlas_core::config::ModelOptWeightFormat>,
 ) -> ModeloptMixedRoute {
-    match config
-        .quantization_config
-        .as_ref()
-        .and_then(|quant| quant.modelopt_weight_format_for(prefix))
-    {
+    match format {
         Some(atlas_core::config::ModelOptWeightFormat::Nvfp4) => ModeloptMixedRoute::NativeNvfp4,
         Some(atlas_core::config::ModelOptWeightFormat::Fp8) => ModeloptMixedRoute::Fp8ViaBf16,
         Some(atlas_core::config::ModelOptWeightFormat::Mxfp8) => ModeloptMixedRoute::Mxfp8ViaBf16,
         None => ModeloptMixedRoute::Auto,
     }
+}
+
+pub(crate) fn modelopt_mixed_route(
+    config: &atlas_core::config::ModelConfig,
+    prefix: &str,
+) -> ModeloptMixedRoute {
+    modelopt_mixed_route_from_format(
+        config
+            .quantization_config
+            .as_ref()
+            .and_then(|quant| quant.modelopt_weight_format_for(prefix)),
+    )
 }
 
 /// Dequantize a ModelOpt-declared FP8/MXFP8 matrix to BF16, exactly, without
@@ -303,6 +310,38 @@ pub(crate) fn quantized_modelopt_mixed(
     stream: u64,
 ) -> Result<QuantizedWeight> {
     let route = modelopt_mixed_route(config, prefix);
+    quantized_modelopt_with_route(
+        store,
+        prefix,
+        n,
+        k,
+        config,
+        variant,
+        route,
+        gpu,
+        absmax_kernel,
+        quantize_kernel,
+        stream,
+    )
+}
+
+/// Same as [`quantized_modelopt_mixed`] with a pre-resolved [`ModeloptMixedRoute`]
+/// (e.g. from [`atlas_core::config::ModeloptFormatIndex`]), avoiding repeated
+/// config-group scans across hundreds of routed MoE experts.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantized_modelopt_with_route(
+    store: &WeightStore,
+    prefix: &str,
+    n: usize,
+    k: usize,
+    config: &atlas_core::config::ModelConfig,
+    variant: Nvfp4Variant,
+    route: ModeloptMixedRoute,
+    gpu: &dyn GpuBackend,
+    absmax_kernel: spark_runtime::gpu::KernelHandle,
+    quantize_kernel: spark_runtime::gpu::KernelHandle,
+    stream: u64,
+) -> Result<QuantizedWeight> {
     if matches!(
         route,
         ModeloptMixedRoute::Fp8ViaBf16 | ModeloptMixedRoute::Mxfp8ViaBf16

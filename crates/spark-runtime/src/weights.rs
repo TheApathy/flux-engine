@@ -104,6 +104,10 @@ impl WeightTensor {
 /// All model weights loaded onto the GPU, keyed by HuggingFace name.
 pub struct WeightStore {
     weights: HashMap<String, WeightTensor>,
+    /// Optional host-side cache of 4-byte `FP32` scalar tensor values captured
+    /// directly while streaming shards from disk, avoiding tens of thousands of
+    /// synchronous 4-byte `D2H` copies during model construction.
+    host_scalars: HashMap<String, f32>,
     released: Arc<Mutex<HashSet<String>>>,
     routed_groups: RoutedGroupRegistry,
 }
@@ -113,6 +117,7 @@ impl WeightStore {
     pub fn empty() -> Self {
         Self {
             weights: HashMap::new(),
+            host_scalars: HashMap::new(),
             released: Arc::default(),
             routed_groups: RoutedGroupRegistry::default(),
         }
@@ -124,21 +129,55 @@ impl WeightStore {
     pub fn from_map(weights: HashMap<String, WeightTensor>) -> Self {
         Self {
             weights,
+            host_scalars: HashMap::new(),
             released: Arc::default(),
             routed_groups: RoutedGroupRegistry::default(),
         }
     }
 
+    /// Wrap a pre-built map together with host-cached `FP32` scalar values.
+    pub fn from_map_with_scalars(
+        weights: HashMap<String, WeightTensor>,
+        host_scalars: HashMap<String, f32>,
+    ) -> Self {
+        Self {
+            weights,
+            host_scalars,
+            released: Arc::default(),
+            routed_groups: RoutedGroupRegistry::default(),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn with_routed_groups(
         weights: HashMap<String, WeightTensor>,
+        routed_groups: RoutedGroupRegistry,
+    ) -> Result<Self> {
+        Self::with_routed_groups_and_scalars(weights, HashMap::new(), routed_groups)
+    }
+
+    pub(crate) fn with_routed_groups_and_scalars(
+        weights: HashMap<String, WeightTensor>,
+        host_scalars: HashMap<String, f32>,
         routed_groups: RoutedGroupRegistry,
     ) -> Result<Self> {
         routed_groups.validate_store(&weights)?;
         Ok(Self {
             weights,
+            host_scalars,
             released: routed_groups.released.clone(),
             routed_groups,
         })
+    }
+
+    /// Return the host-cached `FP32` value for a scalar tensor if captured
+    /// during shard load and not tombstoned.
+    pub fn cached_scalar_f32(&self, name: &str) -> Option<f32> {
+        let value = self.host_scalars.get(name).copied()?;
+        if self.released.lock().contains(name) {
+            return None;
+        }
+        Some(value)
     }
 
     pub fn routed_original_groups(&self, layer_prefix: &str) -> Option<RoutedOriginalGroups> {
@@ -246,6 +285,7 @@ impl WeightStore {
     pub fn merge_disjoint(&mut self, other: Self) -> Result<()> {
         let Self {
             weights: other_weights,
+            host_scalars: other_scalars,
             released: other_released,
             routed_groups: other_groups,
         } = other;
@@ -264,6 +304,7 @@ impl WeightStore {
             bail!("Weight sidecar duplicates target tensor '{name}'");
         }
         self.weights.extend(other_weights);
+        self.host_scalars.extend(other_scalars);
         Ok(())
     }
 
@@ -297,6 +338,7 @@ impl WeightStore {
         Ok(names
             .into_iter()
             .map(|name| {
+                self.host_scalars.remove(&name);
                 let tensor = self
                     .weights
                     .remove(&name)
@@ -504,6 +546,19 @@ mod consumed_weight_tests {
             .unwrap();
         assert!(store.take_prefix("mtp.layers.0.mlp.experts.").is_err());
         assert!(store.contains("mtp.layers.0.mlp.experts.1.down_proj.weight_scale_2"));
+    }
+
+    #[test]
+    fn cached_scalar_f32_returns_value_until_tombstoned_or_taken() {
+        let mut store = WeightStore::from_map_with_scalars(
+            HashMap::from([("mtp.s".to_string(), tensor(0x100))]),
+            HashMap::from([("mtp.s".to_string(), 0.25_f32)]),
+        );
+        assert_eq!(store.cached_scalar_f32("mtp.s"), Some(0.25_f32));
+        assert_eq!(store.cached_scalar_f32("missing"), None);
+        let taken = store.take_prefix("mtp.").unwrap();
+        assert_eq!(taken.len(), 1);
+        assert_eq!(store.cached_scalar_f32("mtp.s"), None);
     }
 }
 

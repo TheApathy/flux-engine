@@ -402,6 +402,13 @@ pub(crate) fn load_moe_qwen35(
         })
     };
 
+    // Pre-index ModelOpt mixed-precision groups once per layer so looking up
+    // 512 × 3 routed expert projections is O(1) with zero per-lookup scans.
+    let modelopt_index = config
+        .quantization_config
+        .as_ref()
+        .map(atlas_core::config::QuantizationConfig::build_modelopt_format_index);
+
     let load_expert = |prefix: &str| -> Result<ExpertWeight> {
         // Quantization recipes may exclude the shared expert while keeping the
         // routed experts in the checkpoint's native format.  Flash-Next NVFP4
@@ -422,52 +429,53 @@ pub(crate) fn load_moe_qwen35(
             });
         }
         let declared = |projection: &str| {
-            config.quantization_config.as_ref().and_then(|quant| {
-                quant.modelopt_weight_format_for(&format!("{prefix}.{projection}"))
-            })
+            modelopt_index
+                .as_ref()
+                .and_then(|idx| idx.format_for(&format!("{prefix}.{projection}")))
         };
-        if declared("gate_proj").is_some()
-            || declared("up_proj").is_some()
-            || declared("down_proj").is_some()
-        {
+        let d_gate = declared("gate_proj");
+        let d_up = declared("up_proj");
+        let d_down = declared("down_proj");
+        if d_gate.is_some() || d_up.is_some() || d_down.is_some() {
             ensure!(
-                declared("gate_proj").is_some()
-                    && declared("up_proj").is_some()
-                    && declared("down_proj").is_some(),
+                d_gate.is_some() && d_up.is_some() && d_down.is_some(),
                 "mixed ModelOpt expert {prefix} has a partial projection declaration"
             );
             return Ok(ExpertWeight {
-                gate_proj: quantized_modelopt_mixed(
+                gate_proj: quantized_modelopt_with_route(
                     store,
                     &format!("{prefix}.gate_proj"),
                     inter,
                     h,
                     config,
                     variant,
+                    modelopt_mixed_route_from_format(d_gate),
                     gpu,
                     absmax_k,
                     quantize_k,
                     stream,
                 )?,
-                up_proj: quantized_modelopt_mixed(
+                up_proj: quantized_modelopt_with_route(
                     store,
                     &format!("{prefix}.up_proj"),
                     inter,
                     h,
                     config,
                     variant,
+                    modelopt_mixed_route_from_format(d_up),
                     gpu,
                     absmax_k,
                     quantize_k,
                     stream,
                 )?,
-                down_proj: quantized_modelopt_mixed(
+                down_proj: quantized_modelopt_with_route(
                     store,
                     &format!("{prefix}.down_proj"),
                     h,
                     inter,
                     config,
                     variant,
+                    modelopt_mixed_route_from_format(d_down),
                     gpu,
                     absmax_k,
                     quantize_k,

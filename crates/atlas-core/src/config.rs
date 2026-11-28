@@ -581,74 +581,181 @@ pub struct QuantizationConfig {
     pub config_groups: Vec<ModelOptQuantizationGroup>,
 }
 
+/// Pre-indexed `O(1)` lookup table for [`QuantizationConfig::modelopt_weight_format_for`].
+///
+/// Building this once before walking tens of thousands of MoE expert projections
+/// turns `O(experts × targets)` linear scans into `O(1)` hash lookups with zero
+/// per-lookup heap allocations while preserving exact lookup semantics.
+#[derive(Debug, Clone, Default)]
+pub struct ModeloptFormatIndex {
+    exact: std::collections::HashMap<String, ModelOptWeightFormat>,
+    /// Canonicalized targets with `model.language_model.layers.` / `model.layers.`
+    /// stripped to the shared `<layer_idx>...` suffix.
+    layer_suffix: std::collections::HashMap<String, ModelOptWeightFormat>,
+}
+
+impl ModeloptFormatIndex {
+    /// Look up the ModelOpt weight format for `module_path` in `O(1)` time with
+    /// zero heap allocations.
+    pub fn format_for(&self, module_path: &str) -> Option<ModelOptWeightFormat> {
+        if self.exact.is_empty() {
+            return None;
+        }
+        if let Some(&fmt) = self.exact.get(module_path) {
+            return Some(fmt);
+        }
+        if let Some(rest) = strip_model_layers_prefix(module_path)
+            && let Some(&fmt) = self.layer_suffix.get(rest)
+        {
+            return Some(fmt);
+        }
+        if let Some(before_experts) = split_routed_expert_parent(module_path) {
+            // Look up `<before_experts>.mlp.experts` without allocating: check
+            // canonicalized layer suffix first, then exact match via stack buffer
+            // (or fallback string for unusually long prefixes).
+            let parent_len = before_experts.len() + ".mlp.experts".len();
+            if let Some(rest) = strip_model_layers_prefix(before_experts) {
+                let suffix_len = rest.len() + ".mlp.experts".len();
+                if suffix_len <= 128 {
+                    let mut buf = [0u8; 128];
+                    buf[..rest.len()].copy_from_slice(rest.as_bytes());
+                    buf[rest.len()..suffix_len].copy_from_slice(b".mlp.experts");
+                    if let Ok(key) = std::str::from_utf8(&buf[..suffix_len])
+                        && let Some(&fmt) = self.layer_suffix.get(key)
+                    {
+                        return Some(fmt);
+                    }
+                } else {
+                    let key = format!("{rest}.mlp.experts");
+                    if let Some(&fmt) = self.layer_suffix.get(&key) {
+                        return Some(fmt);
+                    }
+                }
+            }
+            if parent_len <= 160 {
+                let mut buf = [0u8; 160];
+                buf[..before_experts.len()].copy_from_slice(before_experts.as_bytes());
+                buf[before_experts.len()..parent_len].copy_from_slice(b".mlp.experts");
+                if let Ok(parent) = std::str::from_utf8(&buf[..parent_len]) {
+                    if let Some(&fmt) = self.exact.get(parent) {
+                        return Some(fmt);
+                    }
+                    if parent == "mtp.layers.0.mlp.experts"
+                        && let Some(&fmt) = self.exact.get("mtp.layers.48.mlp.experts")
+                    {
+                        return Some(fmt);
+                    }
+                }
+            } else {
+                let parent = format!("{before_experts}.mlp.experts");
+                if let Some(&fmt) = self.exact.get(&parent) {
+                    return Some(fmt);
+                }
+                if parent == "mtp.layers.0.mlp.experts"
+                    && let Some(&fmt) = self.exact.get("mtp.layers.48.mlp.experts")
+                {
+                    return Some(fmt);
+                }
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+fn strip_model_layers_prefix(path: &str) -> Option<&str> {
+    path.strip_prefix("model.language_model.layers.")
+        .or_else(|| path.strip_prefix("model.layers."))
+}
+
+/// If `module_path` has the form `<before>.mlp.experts.<digits>.<gate_proj|up_proj|down_proj>`,
+/// returns `Some(<before>)`.
+#[inline]
+fn split_routed_expert_parent(module_path: &str) -> Option<&str> {
+    let (before_experts, after_experts) = module_path.split_once(".mlp.experts.")?;
+    let (expert_idx, proj) = after_experts.split_once('.')?;
+    if !expert_idx.is_empty()
+        && expert_idx.bytes().all(|b| b.is_ascii_digit())
+        && matches!(proj, "gate_proj" | "up_proj" | "down_proj")
+    {
+        Some(before_experts)
+    } else {
+        None
+    }
+}
+
 impl QuantizationConfig {
+    /// Build an `O(1)` lookup index over `config_groups` matching
+    /// [`Self::modelopt_weight_format_for`] exactly.
+    pub fn build_modelopt_format_index(&self) -> ModeloptFormatIndex {
+        let total_targets: usize = self.config_groups.iter().map(|g| g.targets.len()).sum();
+        let mut exact = std::collections::HashMap::with_capacity(total_targets);
+        let mut layer_suffix = std::collections::HashMap::with_capacity(total_targets);
+        for group in &self.config_groups {
+            for target in &group.targets {
+                exact.entry(target.clone()).or_insert(group.weight_format);
+                if let Some(rest) = strip_model_layers_prefix(target) {
+                    layer_suffix
+                        .entry(rest.to_string())
+                        .or_insert(group.weight_format);
+                }
+            }
+        }
+        ModeloptFormatIndex {
+            exact,
+            layer_suffix,
+        }
+    }
+
     /// Exact ModelOpt precision assigned to a module prefix.
     ///
     /// Mixed checkpoints such as Qwen3.8 Flash-Next enumerate concrete module
     /// names. Ambiguous overlaps were rejected while parsing, so lookup has a
     /// single deterministic answer.
     pub fn modelopt_weight_format_for(&self, module_path: &str) -> Option<ModelOptWeightFormat> {
-        if let Some(group) = self
-            .config_groups
-            .iter()
-            .find(|group| group.targets.iter().any(|target| target == module_path))
-        {
-            return Some(group.weight_format);
+        if self.config_groups.is_empty() {
+            return None;
         }
-        self.config_groups
-            .iter()
-            .find(|group| {
-                group
-                    .targets
-                    .iter()
-                    .any(|target| modelopt_target_matches_module(target, module_path))
-            })
-            .map(|group| group.weight_format)
-    }
-}
+        let module_layer_rest = strip_model_layers_prefix(module_path);
+        let expert_before = split_routed_expert_parent(module_path);
+        let expert_layer_rest = expert_before.and_then(strip_model_layers_prefix);
+        let mut fallback: Option<ModelOptWeightFormat> = None;
 
-fn modelopt_target_matches_module(target: &str, module_path: &str) -> bool {
-    if target == module_path {
-        return true;
-    }
-    // 1. Canonicalize `model.language_model.layers.` <-> `model.layers.` prefix
-    //    between `hf_quant_config.json` and `config.json`/weight shards.
-    if let Some(rest) = target.strip_prefix("model.language_model.layers.") {
-        if module_path.strip_prefix("model.layers.") == Some(rest) {
-            return true;
-        }
-    } else if let Some(rest) = target.strip_prefix("model.layers.")
-        && module_path.strip_prefix("model.language_model.layers.") == Some(rest)
-    {
-        return true;
-    }
-    // 2. Match a concrete per-expert projection `<layer_prefix>.mlp.experts.<idx>.<proj>`
-    //    against a group-level `.mlp.experts` target in `quantized_layers`.
-    if let Some((before_experts, after_experts)) = module_path.split_once(".mlp.experts.")
-        && let Some((expert_idx, proj)) = after_experts.split_once('.')
-        && !expert_idx.is_empty()
-        && expert_idx.bytes().all(|b| b.is_ascii_digit())
-        && matches!(proj, "gate_proj" | "up_proj" | "down_proj")
-    {
-        let parent = format!("{before_experts}.mlp.experts");
-        if target == parent {
-            return true;
-        }
-        if let Some(rest) = parent.strip_prefix("model.language_model.layers.") {
-            if target.strip_prefix("model.layers.") == Some(rest) {
-                return true;
+        for group in &self.config_groups {
+            for target in &group.targets {
+                if target == module_path {
+                    return Some(group.weight_format);
+                }
+                if fallback.is_some() {
+                    continue;
+                }
+                // 1. Canonicalize `model.language_model.layers.` <-> `model.layers.`
+                if let (Some(m_rest), Some(t_rest)) =
+                    (module_layer_rest, strip_model_layers_prefix(target))
+                    && m_rest == t_rest
+                {
+                    fallback = Some(group.weight_format);
+                    continue;
+                }
+                // 2. Match `<before>.mlp.experts.<idx>.<proj>` against `<before>.mlp.experts`
+                //    (or canonicalized layer prefix / `mtp.layers.48.mlp.experts`).
+                if let Some(before) = expert_before
+                    && let Some(target_before) = target.strip_suffix(".mlp.experts")
+                {
+                    let matched = target_before == before
+                        || match (expert_layer_rest, strip_model_layers_prefix(target_before)) {
+                            (Some(m_rest), Some(t_rest)) => m_rest == t_rest,
+                            _ => false,
+                        }
+                        || (before == "mtp.layers.0" && target_before == "mtp.layers.48");
+                    if matched {
+                        fallback = Some(group.weight_format);
+                    }
+                }
             }
-        } else if let Some(rest) = parent.strip_prefix("model.layers.")
-            && target.strip_prefix("model.language_model.layers.") == Some(rest)
-        {
-            return true;
         }
-        // ModelOpt exports MTP layer 0 as `mtp.layers.0` or `mtp.layers.48`.
-        if parent == "mtp.layers.0.mlp.experts" && target == "mtp.layers.48.mlp.experts" {
-            return true;
-        }
+        fallback
     }
-    false
 }
 
 /// Vision encoder configuration parsed from a conditional-generation model.
@@ -796,4 +903,84 @@ pub(crate) fn validate_config(config: &ModelConfig) -> Result<()> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod modelopt_format_index_tests {
+    use super::*;
+
+    #[test]
+    fn modelopt_format_index_matches_linear_lookup_across_all_canonical_forms() {
+        let qc = QuantizationConfig {
+            quant_method: "modelopt".into(),
+            quant_algo: "MIXED_PRECISION".into(),
+            format: String::new(),
+            ignore_modules: Vec::new(),
+            config_groups: vec![
+                ModelOptQuantizationGroup {
+                    name: "mxfp8".into(),
+                    weight_format: ModelOptWeightFormat::Mxfp8,
+                    group_size: 32,
+                    targets: vec![
+                        "model.language_model.layers.0.linear_attn.in_proj_qkv".into(),
+                        "model.layers.3.self_attn.q_proj".into(),
+                        "model.language_model.layers.0.mlp.shared_expert.gate_proj".into(),
+                    ],
+                },
+                ModelOptQuantizationGroup {
+                    name: "nvfp4".into(),
+                    weight_format: ModelOptWeightFormat::Nvfp4,
+                    group_size: 16,
+                    targets: vec![
+                        "model.language_model.layers.0.mlp.experts".into(),
+                        "model.layers.7.mlp.experts".into(),
+                        "mtp.layers.48.mlp.experts".into(),
+                        "lm_head".into(),
+                    ],
+                },
+            ],
+        };
+        let index = qc.build_modelopt_format_index();
+        let probes = [
+            "model.language_model.layers.0.linear_attn.in_proj_qkv",
+            "model.layers.0.linear_attn.in_proj_qkv",
+            "model.language_model.layers.3.self_attn.q_proj",
+            "model.layers.3.self_attn.q_proj",
+            "model.language_model.layers.0.mlp.shared_expert.gate_proj",
+            "model.language_model.layers.0.mlp.experts.0.gate_proj",
+            "model.language_model.layers.0.mlp.experts.511.down_proj",
+            "model.layers.0.mlp.experts.42.up_proj",
+            "model.language_model.layers.7.mlp.experts.123.gate_proj",
+            "model.layers.7.mlp.experts.123.down_proj",
+            "mtp.layers.0.mlp.experts.9.gate_proj",
+            "mtp.layers.48.mlp.experts.9.up_proj",
+            "lm_head",
+            "model.language_model.layers.0.mlp.experts.abc.gate_proj",
+            "model.language_model.layers.0.mlp.experts.0.other_proj",
+            "model.language_model.layers.99.mlp.experts.0.gate_proj",
+        ];
+        for probe in probes {
+            assert_eq!(
+                index.format_for(probe),
+                qc.modelopt_weight_format_for(probe),
+                "index mismatch on probe {probe:?}"
+            );
+        }
+        assert_eq!(
+            index.format_for("model.language_model.layers.0.mlp.experts.511.down_proj"),
+            Some(ModelOptWeightFormat::Nvfp4)
+        );
+        assert_eq!(
+            index.format_for("mtp.layers.0.mlp.experts.9.gate_proj"),
+            Some(ModelOptWeightFormat::Nvfp4)
+        );
+        assert_eq!(
+            index.format_for("model.language_model.layers.3.self_attn.q_proj"),
+            Some(ModelOptWeightFormat::Mxfp8)
+        );
+        assert_eq!(
+            index.format_for("model.language_model.layers.99.mlp.experts.0.gate_proj"),
+            None
+        );
+    }
 }

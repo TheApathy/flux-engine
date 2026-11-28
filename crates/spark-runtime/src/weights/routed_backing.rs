@@ -281,6 +281,49 @@ impl RoutedOriginalGroups {
         self.release_projection_with(projection, |base| gpu.free_grouped_backing(base))
     }
 
+    /// Tombstone every member of `projection` and transfer ownership of its
+    /// backing `(DevicePtr, bytes)` buffers to the caller for in-place/ping-pong
+    /// reuse across layers without `cuMemFree`+`cuMemAlloc` churn.
+    ///
+    /// Caller MUST establish GPU quiescence before calling and MUST release
+    /// every returned base via [`GpuBackend::free_grouped_backing`] if not
+    /// retained by a live model layer until teardown.
+    pub fn take_projection_backings(
+        &self,
+        projection: RoutedProjection,
+    ) -> Result<Vec<(DevicePtr, usize)>> {
+        ensure!(
+            self.groups
+                .iter()
+                .any(|group| group.projection == projection),
+            "no grouped owners for projection"
+        );
+        let mut backings = Vec::new();
+        for group in self
+            .groups
+            .iter()
+            .filter(|group| group.projection == projection)
+        {
+            let mut state = group.state.lock();
+            ensure!(
+                *state == State::Live,
+                "grouped backing already released or quarantined"
+            );
+            self.released
+                .lock()
+                .extend(group.members.iter().map(|member| member.name.clone()));
+            *state = State::Released;
+            backings.push((group.base, group.bytes));
+        }
+        Ok(backings)
+    }
+
+    /// Byte size of the first backing buffer in this layer's grouped originals,
+    /// used to size matching recycled buffers cleanly.
+    pub fn backing_bytes_hint(&self) -> Option<usize> {
+        self.groups.first().map(|group| group.bytes)
+    }
+
     fn release_projection_with(
         &self,
         projection: RoutedProjection,

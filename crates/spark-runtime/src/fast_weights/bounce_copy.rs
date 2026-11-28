@@ -21,7 +21,6 @@ const MAX_PIPELINED_POOL_BYTES: usize = SLOTS * CHUNK_BYTES;
 /// Pools at or below this total size are kept alive across shards to avoid
 /// repeated `cuMemAllocHost`/`cuMemFreeHost` round-trips while keeping UMA
 /// pinned residency small.
-#[cfg(test)]
 const REUSE_POOL_CAP_BYTES: usize = 32 * 1024 * 1024;
 
 fn shard_chunk_bytes(max_tensor_bytes: usize, scalar_slab_bytes: usize) -> usize {
@@ -150,6 +149,14 @@ impl<'a> PinnedBounceCopier<'a> {
     /// without reallocating pinned host memory. Large shard pools (> 32 MiB)
     /// are intentionally not retained across shards so GB10 UMA headroom stays
     /// high once a large-tensor shard completes.
+    /// Whether this single-slot scalar-slab copier can be reused for another
+    /// shard's scalar slab without reallocating pinned host memory.
+    pub(super) fn can_reuse_scalar_slab(&self, slab_bytes: usize) -> bool {
+        !self.poisoned
+            && self.chunk_bytes >= slab_bytes
+            && self.slots.len().saturating_mul(self.chunk_bytes) <= REUSE_POOL_CAP_BYTES
+    }
+
     #[cfg(test)]
     pub(super) fn can_reuse_for(
         &self,

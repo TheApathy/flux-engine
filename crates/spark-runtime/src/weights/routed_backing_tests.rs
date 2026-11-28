@@ -402,3 +402,28 @@ fn target_group_release_refuses_released_names_and_leaves_native_mtp_tensors_rea
     );
     Ok(())
 }
+
+#[test]
+fn take_projection_backings_tombstones_names_and_transfers_bases_once() -> Result<()> {
+    let (registry, weights) = registry(&[RoutedProjection::Gate, RoutedProjection::Up])?;
+    let store = WeightStore::with_routed_groups(weights, registry)?;
+    let groups = store.routed_original_groups(LAYER).unwrap();
+    let taken = groups.take_projection_backings(RoutedProjection::Gate)?;
+    assert_eq!(taken.len(), 1);
+    assert_eq!(taken[0].0, DevicePtr(0x1000));
+    assert!(taken[0].1 > 256);
+
+    // Every taken member is tombstoned in the store, and a second take or
+    // release fails closed.
+    let gate_weight = member(RoutedProjection::Gate, 0, false).name;
+    let up_weight = member(RoutedProjection::Up, 0, false).name;
+    assert!(store.get(&gate_weight).is_err());
+    assert!(!store.contains(&gate_weight));
+    assert!(store.get(&up_weight).is_ok());
+    assert!(
+        groups
+            .take_projection_backings(RoutedProjection::Gate)
+            .is_err()
+    );
+    Ok(())
+}

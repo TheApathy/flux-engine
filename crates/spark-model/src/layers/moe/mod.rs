@@ -12,6 +12,7 @@
 pub(crate) mod bounded_transpose;
 mod dump;
 mod forward_prefill_routed;
+pub use helpers_a::Ts4eRecyclePool;
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};

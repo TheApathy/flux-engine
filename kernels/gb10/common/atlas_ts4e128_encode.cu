@@ -150,7 +150,14 @@ extern "C" __global__ void __launch_bounds__(256, 1) atlas_ts4e128_pack_batched(
     if (expert >= num_experts) return;
 
     const unsigned char* src = reinterpret_cast<const unsigned char*>(src_ptrs[expert]);
-    if (src == nullptr || dst_slab == nullptr) return;
+    if (src == nullptr) return;
+    // When `dst_slab` is non-null, `dst_offsets[expert]` is a byte offset into
+    // `dst_slab`. When `dst_slab` is null, `dst_offsets[expert]` is a direct
+    // 64-bit destination device pointer (used by multi-buffer slab recycling).
+    unsigned char* dst = (dst_slab != nullptr)
+        ? (dst_slab + dst_offsets[expert])
+        : reinterpret_cast<unsigned char*>(dst_offsets[expert]);
+    if (dst == nullptr) return;
 
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid >> 5;
@@ -169,7 +176,6 @@ extern "C" __global__ void __launch_bounds__(256, 1) atlas_ts4e128_pack_batched(
     const unsigned int bkt_off_bytes_aligned = (((num_bkts + 1u) * 2u) + 15u) & ~15u;
     const unsigned int exc_off = bkt_off_off + bkt_off_bytes_aligned;
 
-    unsigned char* dst = dst_slab + dst_offsets[expert];
     const unsigned char* bases_in = bases_tmp + static_cast<unsigned long long>(expert) * N;
     unsigned char* bases_out = dst + nibbles_bytes;
     unsigned int* page_bases_out = reinterpret_cast<unsigned int*>(dst + page_bases_off);

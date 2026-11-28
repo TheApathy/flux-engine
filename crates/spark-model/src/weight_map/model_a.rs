@@ -27,7 +27,8 @@ pub(crate) fn ptr(store: &WeightStore, name: &str) -> Result<DevicePtr> {
     Ok(store.get(name)?.ptr)
 }
 
-/// Extract a scalar f32 from a single-element weight tensor via D2H copy.
+/// Extract a scalar f32 from a single-element weight tensor, using the
+/// loader's host-side scalar cache when available and falling back to D2H copy.
 pub(crate) fn scalar_f32(store: &WeightStore, name: &str, gpu: &dyn GpuBackend) -> Result<f32> {
     let w = store.get(name)?;
     ensure!(
@@ -40,6 +41,9 @@ pub(crate) fn scalar_f32(store: &WeightStore, name: &str, gpu: &dyn GpuBackend) 
         "Expected scalar for {name}, got {} elements",
         w.num_elements()
     );
+    if let Some(cached) = store.cached_scalar_f32(name) {
+        return Ok(cached);
+    }
     let mut buf = [0u8; 4];
     gpu.copy_d2h(w.ptr, &mut buf)?;
     Ok(f32::from_le_bytes(buf))

@@ -240,6 +240,7 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
              phased transpose with frees, free pre-pass {:.1} GB → RUNNING",
             gb(free),
         );
+        let mut ts4e_pool = crate::layers::moe::Ts4eRecyclePool::new();
         for (layer_index, layer) in layers.iter_mut().enumerate() {
             ensure_unified_pass_above_floor(gpu, retained_budget.unified_layer_bytes)?;
             let span = bounded.map(|_| {
@@ -252,7 +253,8 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
             if bounded.is_some() {
                 tracing::debug!(target: "atlas_bounded_transpose_allocation", event = "layer_begin");
             }
-            let result = layer.transpose_moe_for_prefill_unified(gpu, config);
+            let result =
+                layer.transpose_moe_for_prefill_unified_with_pool(gpu, config, &mut ts4e_pool);
             if bounded.is_some() {
                 match &result {
                     Ok(_) => {
@@ -263,8 +265,14 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
                     }
                 }
             }
-            result?;
+            if let Err(err) = result {
+                if gpu.synchronize(gpu.default_stream()).is_ok() {
+                    let _ = ts4e_pool.release(gpu);
+                }
+                return Err(err);
+            }
         }
+        ts4e_pool.release(gpu)?;
         let free_post = gpu.free_memory()?;
         let free_delta = signed_byte_delta(free_post, free)?;
         tracing::info!(

@@ -84,7 +84,12 @@ fn try_gpu_transpose_pair(
     half_k: usize,
     num_groups: usize,
 ) -> Result<bool> {
-    if n == 0 || half_k == 0 || num_groups == 0 || !n.is_multiple_of(64) {
+    if n == 0
+        || half_k == 0
+        || num_groups == 0
+        || !n.is_multiple_of(64)
+        || (gpu.transform_cache_identity().is_none() && gpu.sm_count().is_none())
+    {
         return Ok(false);
     }
     let (Ok(n_u32), Ok(half_k_u32), Ok(groups_u32)) = (
@@ -243,6 +248,7 @@ impl QuantizedWeight {
             && n > 0
             && half_k > 0
             && num_groups > 0
+            && (gpu.transform_cache_identity().is_some() || gpu.sm_count().is_some())
             && gpu.kernel("transpose_u8", "transpose_u8").is_ok()
         {
             let weight_bytes = half_k

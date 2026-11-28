@@ -870,6 +870,19 @@ pub trait TransformerLayer: Send + Sync {
         Ok(())
     }
 
+    /// Same as [`Self::transpose_moe_for_prefill_unified`], sharing a cross-layer
+    /// [`crate::layers::moe::Ts4eRecyclePool`] so TS4E-128 unified transposes
+    /// recycle already-allocated grouped backing buffers across layers instead
+    /// of paying ~3.5 s of `cuMemAlloc` + `cuMemFree` churn.
+    fn transpose_moe_for_prefill_unified_with_pool(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        config: &ModelConfig,
+        _pool: &mut crate::layers::moe::Ts4eRecyclePool,
+    ) -> Result<()> {
+        self.transpose_moe_for_prefill_unified(gpu, config)
+    }
+
     /// Hybrid-layout MoE transpose: build persistent
     /// transposed gate/up/down alongside the untransposed originals (no
     /// frees). Doubles MoE-weight memory but recovers the ~15 % decode

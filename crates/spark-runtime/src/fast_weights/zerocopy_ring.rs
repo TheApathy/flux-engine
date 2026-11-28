@@ -33,9 +33,10 @@ use std::time::{Duration, Instant};
 /// Sweet-spot `O_DIRECT` chunk size for PCIe Gen5 ×4 NVMe with 4 workers
 /// (`4 × 8 MiB = 32 MiB` active NVMe window -> ~13.2 GB/s measured on PM9E1).
 pub(super) const ZERO_COPY_RUN_BYTES: usize = 8 * 1024 * 1024;
-/// Number of `8 MiB` pinned slots (`~80 MiB` total pinned RAM across the whole
-/// model load): 4 NVMe workers + 2 ready lookahead + 4 in-flight GPU DMAs.
-pub(super) const ZERO_COPY_RING_SLOTS: usize = 10;
+/// Number of `8 MiB` pinned slots (`~112 MiB` total pinned RAM across the whole
+/// model load): 4 NVMe workers + 6 ready lookahead (absorbing lazy routed-group
+/// allocations) + 4 in-flight GPU DMAs.
+pub(super) const ZERO_COPY_RING_SLOTS: usize = 14;
 /// Concurrent `O_DIRECT` reader threads.
 pub(super) const ZERO_COPY_READ_WORKERS: usize = 4;
 

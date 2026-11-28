@@ -583,6 +583,7 @@ impl WeightLoader for FastSafetensorsLoader {
         // rehash into minutes of unified-memory pressure.
         let expected_tensors: usize = parsed_shards.iter().map(|(_, _, t)| t.len()).sum();
         let mut weights: HashMap<String, WeightTensor> = HashMap::with_capacity(expected_tensors);
+        let mut host_scalars: HashMap<String, f32> = HashMap::new();
         if expected_tensors > 0 {
             tracing::info!("Fast loader: reserved weight index for {expected_tensors} tensors");
         }
@@ -613,6 +614,7 @@ impl WeightLoader for FastSafetensorsLoader {
             initial_free,
             oom_reserve_bytes,
             &mut weights,
+            &mut host_scalars,
             &mut offload_logged,
             &mut allocation_audit,
             routed_load.as_mut(),
@@ -635,6 +637,7 @@ impl WeightLoader for FastSafetensorsLoader {
                 initial_free,
                 0,
                 &mut weights,
+                &mut host_scalars,
                 &mut extra_offload,
                 &mut allocation_audit,
                 None,
@@ -653,9 +656,13 @@ impl WeightLoader for FastSafetensorsLoader {
         );
         tracing::info!("Fast-loaded {} weight tensors", weights.len());
         if let Some(routed_load) = routed_load {
-            WeightStore::with_routed_groups(weights, routed_load.finish()?)
+            WeightStore::with_routed_groups_and_scalars(
+                weights,
+                host_scalars,
+                routed_load.finish()?,
+            )
         } else {
-            Ok(WeightStore::from_map(weights))
+            Ok(WeightStore::from_map_with_scalars(weights, host_scalars))
         }
     }
 }
@@ -777,13 +784,19 @@ fn estimate_load_and_fp8_from_parsed(
     Ok((total_bytes, fp8_frac > 0.5))
 }
 
-/// Upload one shard's tiny FP32 expert scalar calibration slab (if present).
-fn load_shard_expert_scalar_slab(
+/// Upload one shard's tiny FP32 expert scalar calibration slab (if present),
+/// reusing a bounded pinned bounce copier across shards and capturing every
+/// 4-byte `FP32` scalar into `host_scalars` so downstream model construction
+/// avoids tens of thousands of synchronous 4-byte `D2H` round-trips.
+#[allow(clippy::too_many_arguments)]
+fn load_shard_expert_scalar_slab<'a>(
     shard_path: &Path,
     tensors: &[header::TensorMeta],
     layout: &ExpertScalarSlabLayout,
-    gpu: &dyn GpuBackend,
+    gpu: &'a dyn GpuBackend,
     out: &mut HashMap<String, WeightTensor>,
+    host_scalars: &mut HashMap<String, f32>,
+    scalar_bounce: &mut Option<PinnedBounceCopier<'a>>,
     offload_logged: &mut bool,
     allocation_audit: &mut FastLoadAllocationAudit,
 ) -> Result<()> {
@@ -829,17 +842,42 @@ fn load_shard_expert_scalar_slab(
     if managed {
         gpu.copy_h2d_managed(&host, base)?;
     } else {
-        let mut bounce = PinnedBounceCopier::new(gpu, 0, layout.allocation_bytes)?;
+        let reuse = scalar_bounce
+            .as_ref()
+            .is_some_and(|b| b.can_reuse_scalar_slab(layout.allocation_bytes));
+        if !reuse {
+            // Drop the previous pool first so we never hold two pools at once.
+            *scalar_bounce = None;
+            *scalar_bounce = Some(PinnedBounceCopier::new(gpu, 0, layout.allocation_bytes)?);
+        }
+        let bounce = scalar_bounce
+            .as_mut()
+            .expect("scalar bounce copier initialized above");
         bounce.copy(&host, base)?;
         bounce.drain()?;
+        // Release unusually large scalar-slab bounce buffers (> 4 MiB, e.g.
+        // Shard 23's 18.8 MiB 73k-scalar slab) immediately after draining.
+        if layout.allocation_bytes > 4 * 1024 * 1024 {
+            *scalar_bounce = None;
+        }
     }
+    host_scalars.reserve(layout.tensor_count);
     for (idx, offset) in layout.offsets.iter().enumerate() {
-        let Some(offset) = offset else { continue };
+        let Some(offset) = *offset else { continue };
         let meta = &tensors[idx];
+        if meta.dtype == WeightDtype::FP32 && meta.len == 4 && offset + 4 <= host.len() {
+            let val = f32::from_le_bytes([
+                host[offset],
+                host[offset + 1],
+                host[offset + 2],
+                host[offset + 3],
+            ]);
+            host_scalars.insert(meta.name.clone(), val);
+        }
         out.insert(
             meta.name.clone(),
             WeightTensor {
-                ptr: base.offset(*offset),
+                ptr: base.offset(offset),
                 shape: meta.shape.clone(),
                 dtype: meta.dtype,
             },
@@ -858,19 +896,20 @@ struct ActiveTensor {
 
 /// Cross-shard zero-copy `O_DIRECT` → `PinnedHostBuffer` → GPU DMA loader.
 ///
-/// Allocates one bounded `~80 MiB` (`10 × 8 MiB`) page-locked ring for the
+/// Allocates one bounded `~112 MiB` (`14 × 8 MiB`) page-locked ring for the
 /// entire checkpoint, runs 4 persistent `O_DIRECT` worker threads across all
 /// shards with zero per-chunk `mmap`/page-faults and zero host→pinned `memcpy`,
 /// and submits all tensors inside each `8 MiB` run under a single CUDA event.
 #[allow(clippy::too_many_arguments)]
-fn load_shards_zerocopy(
+fn load_shards_zerocopy<'a>(
     parsed_shards: &[ParsedShard],
-    gpu: &dyn GpuBackend,
+    gpu: &'a dyn GpuBackend,
     try_direct_io: bool,
     direct_io_tensor_cap: usize,
     initial_free: usize,
     oom_reserve_bytes: usize,
     out: &mut HashMap<String, WeightTensor>,
+    host_scalars: &mut HashMap<String, f32>,
     offload_logged: &mut bool,
     allocation_audit: &mut FastLoadAllocationAudit,
     mut routed_load: Option<&mut RoutedBackingLoad>,
@@ -949,6 +988,7 @@ fn load_shards_zerocopy(
         Ok(())
     };
 
+    let mut scalar_bounce: Option<PinnedBounceCopier<'_>> = None;
     if jobs.is_empty() {
         for (shard_idx, (shard_path, _, tensors)) in parsed_shards.iter().enumerate() {
             let shard_name = shard_path
@@ -969,6 +1009,8 @@ fn load_shards_zerocopy(
                 &scalar_layouts[shard_idx],
                 gpu,
                 out,
+                host_scalars,
+                &mut scalar_bounce,
                 offload_logged,
                 allocation_audit,
             )?;
@@ -1003,6 +1045,8 @@ fn load_shards_zerocopy(
         let announce_shards_up_to = |target_shard: usize,
                                      next_shard: &mut usize,
                                      out: &mut HashMap<String, WeightTensor>,
+                                     host_scalars: &mut HashMap<String, f32>,
+                                     scalar_bounce: &mut Option<PinnedBounceCopier<'a>>,
                                      offload_logged: &mut bool,
                                      allocation_audit: &mut FastLoadAllocationAudit|
          -> Result<()> {
@@ -1027,6 +1071,8 @@ fn load_shards_zerocopy(
                     &scalar_layouts[idx],
                     gpu,
                     out,
+                    host_scalars,
+                    scalar_bounce,
                     offload_logged,
                     allocation_audit,
                 )?;
@@ -1043,6 +1089,8 @@ fn load_shards_zerocopy(
                 job.shard_idx,
                 &mut next_shard_to_announce,
                 out,
+                host_scalars,
+                &mut scalar_bounce,
                 offload_logged,
                 allocation_audit,
             )?;
@@ -1143,6 +1191,14 @@ fn load_shards_zerocopy(
                 }
 
                 if slice.is_last {
+                    if slice.is_first && meta.dtype == WeightDtype::FP32 && meta.len == 4 {
+                        let bytes = buf.pinned_slice_range(src_off, 4)?;
+                        let b = bytes.as_bytes();
+                        host_scalars.insert(
+                            meta.name.clone(),
+                            f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        );
+                    }
                     out.insert(
                         meta.name.clone(),
                         WeightTensor {
@@ -1171,6 +1227,8 @@ fn load_shards_zerocopy(
                 total_shards - 1,
                 &mut next_shard_to_announce,
                 out,
+                host_scalars,
+                &mut scalar_bounce,
                 offload_logged,
                 allocation_audit,
             )?;

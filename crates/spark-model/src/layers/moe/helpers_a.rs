@@ -306,6 +306,348 @@ struct Ts4eProjectionResult {
     total_exc: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct RecycleBuffer {
+    ptr: DevicePtr,
+    bytes: usize,
+    is_grouped: bool,
+}
+
+/// Cross-layer recycle pool for unified Atlas-TS4E-128 MoE transposes.
+///
+/// On unified-memory GPUs (GB10), allocating ~62 GiB of fresh transposed slabs
+/// and freeing ~65 GiB of original grouped backings across 48 layers pays ~3.5 s
+/// of kernel page-zeroing and `munmap` overhead even though every projection's
+/// transposed packed + TS4E-128 payload is *smaller* than its original grouped
+/// backings.
+///
+/// Recycling the already-allocated grouped backings layer-by-layer (ping-pong
+/// with at most one projection's worth of spare buffers, ~472 MiB) eliminates
+/// ~98% of the `cuMemAlloc`/`cuMemFree` churn while still freeing the excess
+/// buffers reclaimed by TS4E-128 compression (~2.8 GiB across 48 layers).
+pub struct Ts4eRecyclePool {
+    free_bufs: Vec<RecycleBuffer>,
+    bases_tmp: DevicePtr,
+    bases_tmp_cap: usize,
+    exc_totals_dev: DevicePtr,
+    exc_totals_cap: usize,
+}
+
+impl Default for Ts4eRecyclePool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Ts4eRecyclePool {
+    pub fn new() -> Self {
+        Self {
+            free_bufs: Vec::new(),
+            bases_tmp: DevicePtr::NULL,
+            bases_tmp_cap: 0,
+            exc_totals_dev: DevicePtr::NULL,
+            exc_totals_cap: 0,
+        }
+    }
+
+    fn ensure_scratch(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        bases_bytes: usize,
+        exc_totals_bytes: usize,
+    ) -> Result<(DevicePtr, DevicePtr)> {
+        if self.bases_tmp.is_null() || self.bases_tmp_cap < bases_bytes {
+            if !self.bases_tmp.is_null() {
+                gpu.free(self.bases_tmp)?;
+                self.bases_tmp = DevicePtr::NULL;
+                self.bases_tmp_cap = 0;
+            }
+            self.bases_tmp = gpu.alloc(bases_bytes)?;
+            self.bases_tmp_cap = bases_bytes;
+        }
+        if self.exc_totals_dev.is_null() || self.exc_totals_cap < exc_totals_bytes {
+            if !self.exc_totals_dev.is_null() {
+                gpu.free(self.exc_totals_dev)?;
+                self.exc_totals_dev = DevicePtr::NULL;
+                self.exc_totals_cap = 0;
+            }
+            self.exc_totals_dev = gpu.alloc(exc_totals_bytes)?;
+            self.exc_totals_cap = exc_totals_bytes;
+        }
+        Ok((self.bases_tmp, self.exc_totals_dev))
+    }
+
+    fn pop_or_alloc(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        min_bytes: usize,
+        default_bytes: usize,
+    ) -> Result<RecycleBuffer> {
+        if let Some(pos) = self
+            .free_bufs
+            .iter()
+            .rposition(|buf| buf.bytes >= min_bytes)
+        {
+            return Ok(self.free_bufs.swap_remove(pos));
+        }
+        let alloc_bytes = default_bytes.max(min_bytes);
+        let ptr = gpu.alloc(alloc_bytes)?;
+        anyhow::ensure!(!ptr.is_null(), "TS4E recycle pool allocation is null");
+        Ok(RecycleBuffer {
+            ptr,
+            bytes: alloc_bytes,
+            is_grouped: false,
+        })
+    }
+
+    fn push_grouped(&mut self, backings: Vec<(DevicePtr, usize)>) {
+        self.free_bufs.reserve(backings.len());
+        for (ptr, bytes) in backings {
+            self.free_bufs.push(RecycleBuffer {
+                ptr,
+                bytes,
+                is_grouped: true,
+            });
+        }
+    }
+
+    /// Free surplus recycled buffers beyond `keep_count` so TS4E-128 scale
+    /// compression savings are returned to the OS/GPU after each layer while
+    /// keeping enough spare buffers for the next layer's first projection.
+    fn trim_to(&mut self, gpu: &dyn GpuBackend, keep_count: usize) -> Result<()> {
+        while self.free_bufs.len() > keep_count {
+            let buf = self.free_bufs.pop().expect("checked non-empty");
+            if buf.is_grouped {
+                gpu.free_grouped_backing(buf.ptr)?;
+            } else {
+                gpu.free(buf.ptr)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Release all remaining recycled buffers and reusable scratch allocations.
+    /// Caller must establish GPU quiescence before calling.
+    pub fn release(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        self.trim_to(gpu, 0)?;
+        if !self.bases_tmp.is_null() {
+            let ptr = self.bases_tmp;
+            self.bases_tmp = DevicePtr::NULL;
+            self.bases_tmp_cap = 0;
+            gpu.free(ptr)?;
+        }
+        if !self.exc_totals_dev.is_null() {
+            let ptr = self.exc_totals_dev;
+            self.exc_totals_dev = DevicePtr::NULL;
+            self.exc_totals_cap = 0;
+            gpu.free(ptr)?;
+        }
+        Ok(())
+    }
+}
+
+struct PoolBumpCursor {
+    /// Open recycled buffers with remaining tail bytes `(base, cap, cursor)`.
+    /// Keeping open tails allows small TS4E-128 scale blobs (~92 KiB) to pack
+    /// directly into the ~608 KiB tails left behind by ~800 KiB packed slices
+    /// on 29.5 MiB grouped backings, recovering ~850 MiB across 48 layers.
+    open: Vec<(DevicePtr, usize, usize)>,
+}
+
+impl PoolBumpCursor {
+    fn new() -> Self {
+        Self { open: Vec::new() }
+    }
+
+    fn align_up(value: usize, align: usize) -> Result<usize> {
+        debug_assert!(align.is_power_of_two());
+        value
+            .checked_add(align - 1)
+            .map(|v| v & !(align - 1))
+            .ok_or_else(|| anyhow::anyhow!("TS4E pool cursor alignment overflow"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn alloc_view(
+        &mut self,
+        pool: &mut Ts4eRecyclePool,
+        owned_out: &mut Vec<DevicePtr>,
+        gpu: &dyn GpuBackend,
+        len: usize,
+        align: usize,
+        default_buf_bytes: usize,
+    ) -> Result<DevicePtr> {
+        for idx in (0..self.open.len()).rev() {
+            let (base, cap, cursor) = self.open[idx];
+            let aligned = Self::align_up(cursor, align)?;
+            if let Some(end) = aligned.checked_add(len)
+                && end <= cap
+            {
+                if cap - end < TS4E128_ALIGN_BYTES {
+                    self.open.swap_remove(idx);
+                } else {
+                    self.open[idx].2 = end;
+                }
+                return Ok(base.offset(aligned));
+            }
+        }
+        let start = ROUTED_TRANSPOSE_SLAB_ALIGNMENT;
+        let min_bytes = start
+            .checked_add(len)
+            .ok_or_else(|| anyhow::anyhow!("TS4E pool buffer size overflow"))?;
+        let buf = pool.pop_or_alloc(gpu, min_bytes, default_buf_bytes)?;
+        owned_out.push(buf.ptr);
+        let end = start + len;
+        if buf.bytes - end >= TS4E128_ALIGN_BYTES {
+            self.open.push((buf.ptr, buf.bytes, end));
+        }
+        Ok(buf.ptr.offset(start))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transpose_packed_and_encode_ts4e_projection_pooled(
+    experts: &[ExpertWeight],
+    proj: impl Fn(&ExpertWeight) -> &QuantizedWeight,
+    src_table: &ExpertPtrTable,
+    pool: &mut Ts4eRecyclePool,
+    cursor: &mut PoolBumpCursor,
+    owned_slabs: &mut Vec<DevicePtr>,
+    default_buf_bytes: usize,
+    n: usize,
+    k: usize,
+    gpu: &dyn GpuBackend,
+    transpose_k: KernelHandle,
+    count_k: KernelHandle,
+    pack_k: KernelHandle,
+    stream: u64,
+) -> Result<Ts4eProjectionResult> {
+    let num_experts = experts.len();
+    anyhow::ensure!(
+        num_experts > 0,
+        "Atlas-TS4E-128 requires at least one expert"
+    );
+    let num_experts_u32 = u32::try_from(num_experts)
+        .map_err(|_| anyhow::anyhow!("TS4E-128 expert count exceeds u32"))?;
+    let n_u32 = u32::try_from(n).map_err(|_| anyhow::anyhow!("TS4E-128 N exceeds u32"))?;
+    let k_u32 = u32::try_from(k).map_err(|_| anyhow::anyhow!("TS4E-128 K exceeds u32"))?;
+    let (packed_bytes, _) = transpose_component_bytes(n, k)?;
+
+    // 1. Sub-allocate per-expert transposed packed slices from recycled buffers.
+    let mut dst_packed_bytes = Vec::with_capacity(num_experts * 8);
+    let mut scale2_bytes = Vec::with_capacity(num_experts * 4);
+    for expert in experts {
+        let w = proj(expert);
+        let dst_ptr = if w.is_null() {
+            DevicePtr::NULL
+        } else {
+            cursor.alloc_view(
+                pool,
+                owned_slabs,
+                gpu,
+                packed_bytes,
+                ROUTED_TRANSPOSE_SLAB_ALIGNMENT,
+                default_buf_bytes,
+            )?
+        };
+        dst_packed_bytes.extend_from_slice(&dst_ptr.0.to_le_bytes());
+        scale2_bytes.extend_from_slice(&w.weight_scale_2.to_le_bytes());
+    }
+    let packed_ptrs = gpu.alloc(dst_packed_bytes.len())?;
+    gpu.copy_h2d(&dst_packed_bytes, packed_ptrs)?;
+    let scale2_vals = gpu.alloc(scale2_bytes.len())?;
+    gpu.copy_h2d(&scale2_bytes, scale2_vals)?;
+
+    let bases_bytes = num_experts
+        .checked_mul(n)
+        .ok_or_else(|| anyhow::anyhow!("TS4E-128 bases staging size overflow"))?
+        .max(TS4E128_ALIGN_BYTES);
+    let exc_totals_bytes = num_experts
+        .checked_mul(4)
+        .ok_or_else(|| anyhow::anyhow!("TS4E-128 exc_totals staging size overflow"))?
+        .max(TS4E128_ALIGN_BYTES);
+    let (bases_tmp, exc_totals_dev) = pool.ensure_scratch(gpu, bases_bytes, exc_totals_bytes)?;
+
+    // Launch packed transpose + TS4E pass 1 back-to-back on the same stream.
+    ops::moe_transpose_u8_batched(
+        gpu,
+        transpose_k,
+        src_table.packed_ptrs,
+        packed_ptrs,
+        n_u32,
+        k_u32 / 2,
+        num_experts_u32,
+        stream,
+    )?;
+    KernelLaunch::new(gpu, count_k)
+        .grid([num_experts_u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(src_table.scale_ptrs)
+        .arg_ptr(bases_tmp)
+        .arg_ptr(exc_totals_dev)
+        .arg_u32(k_u32)
+        .arg_u32(n_u32)
+        .arg_u32(num_experts_u32)
+        .launch(stream)?;
+
+    let mut exc_bytes = vec![0u8; num_experts * 4];
+    gpu.copy_d2h_on_stream(exc_totals_dev, &mut exc_bytes, stream)?;
+
+    // 2. Sub-allocate exact per-expert TS4E scale blobs from the recycled pool
+    //    and upload the final `scale_ptrs` table once — `pack_k` with
+    //    `dst_slab = NULL` writes directly to `scale_ptrs[expert]`.
+    let mut scale_ptr_bytes = Vec::with_capacity(num_experts * 8);
+    let mut total_scale_bytes = 0usize;
+    let mut total_exc = 0u64;
+    for (expert_idx, chunk) in exc_bytes.chunks_exact(4).enumerate() {
+        let dst_ptr = if proj(&experts[expert_idx]).is_null() {
+            DevicePtr::NULL
+        } else {
+            let exc = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
+            total_exc += exc as u64;
+            let blob_bytes = ts4e128_blob_bytes(k, n, exc)?;
+            total_scale_bytes = total_scale_bytes
+                .checked_add(blob_bytes)
+                .ok_or_else(|| anyhow::anyhow!("TS4E-128 total scale slab size overflow"))?;
+            cursor.alloc_view(
+                pool,
+                owned_slabs,
+                gpu,
+                blob_bytes,
+                TS4E128_ALIGN_BYTES,
+                default_buf_bytes,
+            )?
+        };
+        scale_ptr_bytes.extend_from_slice(&dst_ptr.0.to_le_bytes());
+    }
+    let scale_ptrs = gpu.alloc(scale_ptr_bytes.len())?;
+    gpu.copy_h2d(&scale_ptr_bytes, scale_ptrs)?;
+
+    KernelLaunch::new(gpu, pack_k)
+        .grid([num_experts_u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(src_table.scale_ptrs)
+        .arg_ptr(bases_tmp)
+        .arg_ptr(DevicePtr::NULL)
+        .arg_ptr(scale_ptrs)
+        .arg_u32(k_u32)
+        .arg_u32(n_u32)
+        .arg_u32(num_experts_u32)
+        .launch(stream)?;
+
+    gpu.synchronize(stream)?;
+
+    Ok(Ts4eProjectionResult {
+        table: ExpertPtrTable {
+            packed_ptrs,
+            scale_ptrs,
+            scale2_vals,
+        },
+        scale_slab_bytes: total_scale_bytes,
+        total_exc,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn transpose_packed_and_encode_ts4e_projection(
     experts: &[ExpertWeight],
@@ -1121,7 +1463,19 @@ impl MoeLayer {
         gpu: &dyn GpuBackend,
         config: &atlas_core::config::ModelConfig,
     ) -> Result<()> {
-        self.transpose_for_prefill_unified_inner(gpu, config, false)
+        self.transpose_for_prefill_unified_inner(gpu, config, false, None)
+    }
+
+    /// Unified-layout transpose pass sharing a cross-layer [`Ts4eRecyclePool`]
+    /// so grouped original backings are recycled across layers without
+    /// per-layer `cuMemAlloc` + `cuMemFree` churn.
+    pub fn transpose_for_prefill_unified_with_pool(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        config: &atlas_core::config::ModelConfig,
+        pool: &mut Ts4eRecyclePool,
+    ) -> Result<()> {
+        self.transpose_for_prefill_unified_inner(gpu, config, false, Some(pool))
     }
 
     /// Hybrid-layout transpose pass — analogue of `transpose_for_prefill_unified`
@@ -1136,7 +1490,7 @@ impl MoeLayer {
         gpu: &dyn GpuBackend,
         config: &atlas_core::config::ModelConfig,
     ) -> Result<()> {
-        self.transpose_for_prefill_unified_inner(gpu, config, true)
+        self.transpose_for_prefill_unified_inner(gpu, config, true, None)
     }
 
     /// Phased build of the transposed weight set. When `keep_originals` is true
@@ -1149,6 +1503,7 @@ impl MoeLayer {
         gpu: &dyn GpuBackend,
         config: &atlas_core::config::ModelConfig,
         keep_originals: bool,
+        ts4e_pool: Option<&mut Ts4eRecyclePool>,
     ) -> Result<()> {
         let h = config.hidden_size;
         let inter = config.moe_intermediate_size;
@@ -1178,6 +1533,11 @@ impl MoeLayer {
                     && self.routed_down_transpose_slab.is_none(),
                 "routed transpose slabs are already installed"
             );
+            if let Some(pool) = ts4e_pool
+                && self.routed_original_groups.is_some()
+            {
+                return self.transpose_for_prefill_unified_ts4e_pooled(gpu, config, pool);
+            }
             return self.transpose_for_prefill_unified_ts4e(gpu, config);
         }
         if bounded.is_some() {
@@ -1772,6 +2132,198 @@ impl MoeLayer {
         );
         Ok(())
     }
+
+    /// Ping-pong recycled TS4E-128 unified transpose pass: packs transposed
+    /// packed weights + TS4E-128 scale blobs directly into recycled grouped
+    /// backing buffers from previous projections/layers, eliminating ~98% of
+    /// per-layer `cuMemAlloc` + `cuMemFree` churn on GB10 UMA.
+    fn transpose_for_prefill_unified_ts4e_pooled(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        config: &atlas_core::config::ModelConfig,
+        pool: &mut Ts4eRecyclePool,
+    ) -> Result<()> {
+        let h = config.hidden_size;
+        let inter = config.moe_intermediate_size;
+        let shared_inter = config.shared_expert_intermediate_size;
+        let num_experts = self.weights.experts.len();
+        let stream = gpu.default_stream();
+        anyhow::ensure!(
+            self.weights
+                .experts
+                .iter()
+                .all(|expert| expert.gate_proj.is_null() == expert.up_proj.is_null()),
+            "TS4E-128 routed experts must have matching gate_proj/up_proj nullity"
+        );
+        let active_gu = self
+            .weights
+            .experts
+            .iter()
+            .filter(|expert| !expert.gate_proj.is_null())
+            .count();
+        let active_dn = self
+            .weights
+            .experts
+            .iter()
+            .filter(|expert| !expert.down_proj.is_null())
+            .count();
+
+        let count_k = gpu.kernel("atlas_ts4e128_encode", "atlas_ts4e128_count_batched")?;
+        let pack_k = gpu.kernel("atlas_ts4e128_encode", "atlas_ts4e128_pack_batched")?;
+        let default_buf_bytes = self
+            .routed_original_groups
+            .as_ref()
+            .and_then(RoutedOriginalGroups::backing_bytes_hint)
+            .unwrap_or(29_491_456);
+        let mut cursor = PoolBumpCursor::new();
+
+        // ── Projection 1: Gate ──
+        let gate_res = transpose_packed_and_encode_ts4e_projection_pooled(
+            &self.weights.experts,
+            |expert| &expert.gate_proj,
+            &self.gate_ptrs,
+            pool,
+            &mut cursor,
+            &mut self.routed_ts4e_scale_slabs,
+            default_buf_bytes,
+            inter,
+            h,
+            gpu,
+            self.moe_transpose_u8_batched_k,
+            count_k,
+            pack_k,
+            stream,
+        )?;
+        self.gate_ptrs_t = Some(gate_res.table);
+        let gate_taken = self
+            .routed_original_groups
+            .as_ref()
+            .expect("checked routed_original_groups")
+            .take_projection_backings(RoutedProjection::Gate)?;
+        let gate_buf_count = gate_taken.len();
+        pool.push_grouped(gate_taken);
+        for expert in &mut self.weights.experts {
+            expert.gate_proj.weight = DevicePtr::NULL;
+            expert.gate_proj.weight_scale = DevicePtr::NULL;
+        }
+
+        // ── Projection 2: Up (reuses Gate's original backings!) ──
+        let up_res = transpose_packed_and_encode_ts4e_projection_pooled(
+            &self.weights.experts,
+            |expert| &expert.up_proj,
+            &self.up_ptrs,
+            pool,
+            &mut cursor,
+            &mut self.routed_ts4e_scale_slabs,
+            default_buf_bytes,
+            inter,
+            h,
+            gpu,
+            self.moe_transpose_u8_batched_k,
+            count_k,
+            pack_k,
+            stream,
+        )?;
+        self.up_ptrs_t = Some(up_res.table);
+        let up_taken = self
+            .routed_original_groups
+            .as_ref()
+            .expect("checked routed_original_groups")
+            .take_projection_backings(RoutedProjection::Up)?;
+        let up_buf_count = up_taken.len();
+        pool.push_grouped(up_taken);
+        for expert in &mut self.weights.experts {
+            expert.up_proj.weight = DevicePtr::NULL;
+            expert.up_proj.weight_scale = DevicePtr::NULL;
+        }
+
+        // Shared expert gate+up (tiny: ~5 MB/layer, flat E4M3).
+        if !self.weights.shared_expert.gate_proj.is_null() && shared_inter > 0 {
+            self.shared_gate_t = Some(self.weights.shared_expert.gate_proj.transpose_for_gemm(
+                gpu,
+                shared_inter,
+                h,
+            )?);
+            self.shared_up_t = Some(self.weights.shared_expert.up_proj.transpose_for_gemm(
+                gpu,
+                shared_inter,
+                h,
+            )?);
+            gpu.free(self.weights.shared_expert.gate_proj.weight)?;
+            gpu.free(self.weights.shared_expert.gate_proj.weight_scale)?;
+            self.weights.shared_expert.gate_proj.weight = DevicePtr::NULL;
+            self.weights.shared_expert.gate_proj.weight_scale = DevicePtr::NULL;
+            gpu.free(self.weights.shared_expert.up_proj.weight)?;
+            gpu.free(self.weights.shared_expert.up_proj.weight_scale)?;
+            self.weights.shared_expert.up_proj.weight = DevicePtr::NULL;
+            self.weights.shared_expert.up_proj.weight_scale = DevicePtr::NULL;
+        }
+
+        // ── Projection 3: Down (reuses Up's original backings!) ──
+        let down_res = transpose_packed_and_encode_ts4e_projection_pooled(
+            &self.weights.experts,
+            |expert| &expert.down_proj,
+            &self.down_ptrs,
+            pool,
+            &mut cursor,
+            &mut self.routed_ts4e_scale_slabs,
+            default_buf_bytes,
+            h,
+            inter,
+            gpu,
+            self.moe_transpose_u8_batched_k,
+            count_k,
+            pack_k,
+            stream,
+        )?;
+        self.down_ptrs_t = Some(down_res.table);
+        let down_taken = self
+            .routed_original_groups
+            .as_ref()
+            .expect("checked routed_original_groups")
+            .take_projection_backings(RoutedProjection::Down)?;
+        let down_buf_count = down_taken.len();
+        pool.push_grouped(down_taken);
+        for expert in &mut self.weights.experts {
+            expert.down_proj.weight = DevicePtr::NULL;
+            expert.down_proj.weight_scale = DevicePtr::NULL;
+        }
+
+        if !self.weights.shared_expert.down_proj.is_null() && shared_inter > 0 {
+            self.shared_down_t = Some(self.weights.shared_expert.down_proj.transpose_for_gemm(
+                gpu,
+                h,
+                shared_inter,
+            )?);
+            gpu.free(self.weights.shared_expert.down_proj.weight)?;
+            gpu.free(self.weights.shared_expert.down_proj.weight_scale)?;
+            self.weights.shared_expert.down_proj.weight = DevicePtr::NULL;
+            self.weights.shared_expert.down_proj.weight_scale = DevicePtr::NULL;
+        }
+
+        // Release excess buffers reclaimed by TS4E-128 scale compression while
+        // keeping one projection's worth of buffers (~16) ready for the next layer.
+        let keep_count = gate_buf_count.max(up_buf_count).max(down_buf_count);
+        pool.trim_to(gpu, keep_count)?;
+
+        self.routed_scale_layout = RoutedScaleLayout::Ts4e128;
+
+        let flat_scale_bytes = active_gu * 2 * (h / 16) * inter + active_dn * (inter / 16) * h;
+        let ts4e_scale_bytes =
+            gate_res.scale_slab_bytes + up_res.scale_slab_bytes + down_res.scale_slab_bytes;
+        let reclaimed_bytes = flat_scale_bytes.saturating_sub(ts4e_scale_bytes);
+        let total_exc = gate_res.total_exc + up_res.total_exc + down_res.total_exc;
+        tracing::info!(
+            experts = num_experts,
+            flat_scale_bytes,
+            ts4e_scale_bytes,
+            reclaimed_bytes,
+            total_exc,
+            recycled_slabs = self.routed_ts4e_scale_slabs.len(),
+            "ATLAS_TS4E128_MOE_SCALES_READY"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -2348,5 +2900,67 @@ mod tests {
             2560,
             0
         ));
+    }
+
+    #[test]
+    fn ts4e_recycle_pool_reuses_backings_and_trims_surplus_cleanly() -> Result<()> {
+        let gpu = MockGpuBackend::new();
+        let mut pool = Ts4eRecyclePool::new();
+        let mut owned = Vec::new();
+        let mut cursor = PoolBumpCursor::new();
+
+        // First view allocates a backing and preserves the 256-byte front guard.
+        let v1 = cursor.alloc_view(&mut pool, &mut owned, &gpu, 512, 256, 4096)?;
+        assert_eq!(owned.len(), 1);
+        assert_eq!(v1, owned[0].offset(ROUTED_TRANSPOSE_SLAB_ALIGNMENT));
+
+        // Second view fits inside the same backing with 16-byte alignment.
+        let v2 = cursor.alloc_view(&mut pool, &mut owned, &gpu, 64, 16, 4096)?;
+        assert_eq!(owned.len(), 1);
+        assert_eq!(v2, owned[0].offset(ROUTED_TRANSPOSE_SLAB_ALIGNMENT + 512));
+
+        // Push 3 recycled backings, verify subsequent allocation reuses without
+        // allocating fresh GPU memory, and trim_to frees the surplus.
+        let b1 = gpu.alloc(4096)?;
+        let b2 = gpu.alloc(4096)?;
+        let b3 = gpu.alloc(4096)?;
+        let allocs_before = gpu.alloc_count();
+        for ptr in [b1, b2, b3] {
+            pool.free_bufs.push(RecycleBuffer {
+                ptr,
+                bytes: 4096,
+                is_grouped: false,
+            });
+        }
+
+        // Request a slice that doesn't fit in the remaining bytes of owned[0].
+        let v3 = cursor.alloc_view(&mut pool, &mut owned, &gpu, 3584, 256, 4096)?;
+        assert_eq!(owned.len(), 2);
+        assert_eq!(
+            gpu.alloc_count(),
+            allocs_before,
+            "must reuse recycled backing with zero fresh gpu.alloc"
+        );
+        assert_eq!(v3, owned[1].offset(ROUTED_TRANSPOSE_SLAB_ALIGNMENT));
+
+        // A small TS4E scale blob that doesn't fit in owned[1]'s remaining 256 B
+        // packs into the leftover tail of owned[0] instead of consuming another buffer.
+        let v4 = cursor.alloc_view(&mut pool, &mut owned, &gpu, 512, 16, 4096)?;
+        assert_eq!(owned.len(), 2);
+        assert_eq!(
+            v4,
+            owned[0].offset(ROUTED_TRANSPOSE_SLAB_ALIGNMENT + 512 + 64)
+        );
+
+        // 2 buffers remain in pool; trim to 1 frees 1 buffer.
+        pool.trim_to(&gpu, 1)?;
+        assert_eq!(pool.free_bufs.len(), 1);
+        // Allocate reusable scratch and release everything.
+        let _ = pool.ensure_scratch(&gpu, 1024, 64)?;
+        pool.release(&gpu)?;
+        assert!(pool.free_bufs.is_empty());
+        assert!(pool.bases_tmp.is_null());
+        assert!(pool.exc_totals_dev.is_null());
+        Ok(())
     }
 }

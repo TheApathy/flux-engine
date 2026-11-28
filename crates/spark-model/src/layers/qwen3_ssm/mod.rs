@@ -785,6 +785,18 @@ impl TransformerLayer for Qwen3SsmLayer {
         Ok(())
     }
 
+    fn transpose_moe_for_prefill_unified_with_pool(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        config: &atlas_core::config::ModelConfig,
+        pool: &mut crate::layers::moe::Ts4eRecyclePool,
+    ) -> Result<()> {
+        if let FfnComponent::Moe(moe) = &mut self.ffn {
+            moe.transpose_for_prefill_unified_with_pool(gpu, config, pool)?;
+        }
+        Ok(())
+    }
+
     fn transpose_moe_for_prefill_hybrid(
         &mut self,
         gpu: &dyn GpuBackend,
