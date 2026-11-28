@@ -738,6 +738,18 @@ pub(crate) fn load_model(
         None
     };
     let has_glm53_target_store = glm53_exl3.is_some() || glm53_gguf.is_some();
+    // Overlap pure-CPU DFlash drafter resolution + BF16 finiteness attestation
+    // (~2.3s on Flash-Next DFlash2) with loading the 40 target shards.
+    let dflash_prep_handle = if !has_glm53_target_store {
+        serve_phases::spawn_dflash_drafter_prep(
+            &args,
+            &ptx_set,
+            dspark_verify_mode,
+            tc_parity_ar_reference_rows,
+        )?
+    } else {
+        None
+    };
     let mut store = if has_glm53_target_store {
         // The safetensors-shaped checks below are skipped for GLM; this empty
         // store keeps their types satisfied without pretending to hold weights.
@@ -1033,7 +1045,8 @@ pub(crate) fn load_model(
     let dflash_drafter_state = if glm53_dflash2_dir.is_some() {
         None
     } else {
-        serve_phases::load_dflash_drafter(
+        serve_phases::finish_load_dflash_drafter(
+            dflash_prep_handle,
             &args,
             &ptx_set,
             gpu.as_ref(),

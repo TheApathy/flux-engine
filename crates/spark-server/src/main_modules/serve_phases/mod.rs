@@ -88,8 +88,8 @@ pub(super) use tokenizer_runtime::{TokenizerRuntime, resolve_tokenizer_runtime};
 pub(super) use topology::{Topology, init_nccl_comm, resolve_topology};
 pub(super) use vision_context::text_only_yarn_context;
 pub(super) use weights::{
-    auto_detect_weight_prefix, load_dflash_donor, load_dflash_drafter, load_weight_store,
-    qwen4_text_only,
+    auto_detect_weight_prefix, finish_load_dflash_drafter, load_dflash_donor, load_weight_store,
+    qwen4_text_only, spawn_dflash_drafter_prep,
 };
 
 #[cfg(test)]

@@ -5,10 +5,40 @@
 #![allow(unused_imports)]
 
 use anyhow::{Context, Result, bail, ensure};
-use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
 use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::*;
+
+/// Cache-blocked 32×32 host transpose of `[rows, columns]` into
+/// `[columns, padded_rows]` (zero-padded tail columns when `padded_rows > rows`).
+/// Bit-identical to the scalar loop while keeping L1/L2 writes contiguous.
+fn transpose_u8_rows_padded_host(
+    source_bytes: &[u8],
+    rows: usize,
+    columns: usize,
+    padded_rows: usize,
+) -> Result<Vec<u8>> {
+    const TILE: usize = 32;
+    let destination_len = columns
+        .checked_mul(padded_rows)
+        .ok_or_else(|| anyhow::anyhow!("quantized transpose destination size overflow"))?;
+    let mut destination = vec![0u8; destination_len];
+    for r0 in (0..rows).step_by(TILE) {
+        let r_end = (r0 + TILE).min(rows);
+        for c0 in (0..columns).step_by(TILE) {
+            let c_end = (c0 + TILE).min(columns);
+            for row in r0..r_end {
+                let src_row = &source_bytes[row * columns..];
+                for column in c0..c_end {
+                    destination[column * padded_rows + row] = src_row[column];
+                }
+            }
+        }
+    }
+    Ok(destination)
+}
 
 fn transpose_u8_rows_padded(
     gpu: &dyn GpuBackend,
@@ -22,17 +52,74 @@ fn transpose_u8_rows_padded(
         .ok_or_else(|| anyhow::anyhow!("quantized transpose source size overflow"))?;
     let mut source_bytes = vec![0u8; source_len];
     gpu.copy_d2h(source, &mut source_bytes)?;
+    transpose_u8_rows_padded_host(&source_bytes, rows, columns, padded_rows)
+}
 
-    let destination_len = columns
-        .checked_mul(padded_rows)
-        .ok_or_else(|| anyhow::anyhow!("quantized transpose destination size overflow"))?;
-    let mut destination = vec![0u8; destination_len];
-    for row in 0..rows {
-        for column in 0..columns {
-            destination[column * padded_rows + row] = source_bytes[row * columns + column];
-        }
+fn launch_gpu_transpose_u8(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    src: DevicePtr,
+    dst: DevicePtr,
+    rows: u32,
+    cols: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([cols.div_ceil(32), rows.div_ceil(32), 1])
+        .block([32, 8, 1])
+        .arg_ptr(src)
+        .arg_ptr(dst)
+        .arg_u32(rows)
+        .arg_u32(cols)
+        .launch(stream)
+}
+
+fn try_gpu_transpose_pair(
+    gpu: &dyn GpuBackend,
+    weight_src: DevicePtr,
+    scale_src: DevicePtr,
+    weight_dst: DevicePtr,
+    scale_dst: DevicePtr,
+    n: usize,
+    half_k: usize,
+    num_groups: usize,
+) -> Result<bool> {
+    if n == 0 || half_k == 0 || num_groups == 0 || !n.is_multiple_of(64) {
+        return Ok(false);
     }
-    Ok(destination)
+    let (Ok(n_u32), Ok(half_k_u32), Ok(groups_u32)) = (
+        u32::try_from(n),
+        u32::try_from(half_k),
+        u32::try_from(num_groups),
+    ) else {
+        return Ok(false);
+    };
+    let Ok(transpose_k) = gpu.kernel("transpose_u8", "transpose_u8") else {
+        return Ok(false);
+    };
+    let stream = gpu.default_stream();
+    launch_gpu_transpose_u8(
+        gpu,
+        transpose_k,
+        weight_src,
+        weight_dst,
+        n_u32,
+        half_k_u32,
+        stream,
+    )?;
+    launch_gpu_transpose_u8(
+        gpu,
+        transpose_k,
+        scale_src,
+        scale_dst,
+        n_u32,
+        groups_u32,
+        stream,
+    )?;
+    // Preserve the synchronous completion contract of the legacy D2H+CPU+H2D
+    // path so immediate caller frees or D2H reads cannot race the kernel.
+    gpu.synchronize(stream)?;
+    Ok(true)
 }
 
 /// NVFP4 quantized weight: packed E2M1 data + FP8 block scales + FP32 per-tensor scale.
@@ -146,14 +233,68 @@ impl QuantizedWeight {
         // For N already divisible by 64 (all FFN/attention weights) this is
         // identical to the previous tight layout.
         let n_pad = n.div_ceil(64) * 64;
+        let num_groups = k / GROUP_SIZE;
 
-        // Transpose B_packed: [N, K/2] → [K/2, N_pad] into a NEW GPU allocation.
+        // Fast path: transpose packed weights and scales directly on GPU using
+        // `transpose_u8` whenever `n` needs no tail padding (all FFN, SSM,
+        // attention, and shared-expert projections). Eliminates blocking D2H,
+        // host transpose, and H2D round-trips (~500× faster per matrix).
+        if n_pad == n
+            && n > 0
+            && half_k > 0
+            && num_groups > 0
+            && gpu.kernel("transpose_u8", "transpose_u8").is_ok()
+        {
+            let weight_bytes = half_k
+                .checked_mul(n_pad)
+                .ok_or_else(|| anyhow::anyhow!("quantized weight transpose size overflow"))?;
+            let scale_bytes = num_groups
+                .checked_mul(n_pad)
+                .ok_or_else(|| anyhow::anyhow!("quantized scale transpose size overflow"))?;
+            let new_weight = gpu.alloc(weight_bytes)?;
+            let new_scale = match gpu.alloc(scale_bytes) {
+                Ok(ptr) => ptr,
+                Err(err) => {
+                    let _ = gpu.free(new_weight);
+                    return Err(err);
+                }
+            };
+            match try_gpu_transpose_pair(
+                gpu,
+                self.weight,
+                self.weight_scale,
+                new_weight,
+                new_scale,
+                n,
+                half_k,
+                num_groups,
+            ) {
+                Ok(true) => {
+                    return Ok(QuantizedWeight {
+                        weight: new_weight,
+                        weight_scale: new_scale,
+                        weight_scale_2: self.weight_scale_2,
+                        input_scale: self.input_scale,
+                    });
+                }
+                Ok(false) => {
+                    let _ = gpu.free(new_scale);
+                    let _ = gpu.free(new_weight);
+                }
+                Err(err) => {
+                    let _ = gpu.free(new_scale);
+                    let _ = gpu.free(new_weight);
+                    return Err(err);
+                }
+            }
+        }
+
+        // Fallback: odd-N padded weights (e.g. vocab-sized lm_head) or backends
+        // without the `transpose_u8` kernel (e.g. CPU mock tests).
         let t_buf = transpose_u8_rows_padded(gpu, self.weight, n, half_k, n_pad)?;
         let new_weight = gpu.alloc(t_buf.len())?;
         gpu.copy_h2d(&t_buf, new_weight)?;
 
-        // Transpose B_scale: [N, K/GROUP_SIZE] → [K/GROUP_SIZE, N_pad].
-        let num_groups = k / GROUP_SIZE;
         let st_buf = transpose_u8_rows_padded(gpu, self.weight_scale, n, num_groups, n_pad)?;
         let new_scale = gpu.alloc(st_buf.len())?;
         gpu.copy_h2d(&st_buf, new_scale)?;
@@ -186,6 +327,25 @@ impl QuantizedWeight {
             "quantized transpose destinations must be non-null"
         );
         let n_pad = n.div_ceil(64) * 64;
+        if n_pad == n
+            && try_gpu_transpose_pair(
+                gpu,
+                self.weight,
+                self.weight_scale,
+                weight_destination,
+                scale_destination,
+                n,
+                k / 2,
+                k / GROUP_SIZE,
+            )?
+        {
+            return Ok(QuantizedWeight {
+                weight: weight_destination,
+                weight_scale: scale_destination,
+                weight_scale_2: self.weight_scale_2,
+                input_scale: self.input_scale,
+            });
+        }
         let packed = transpose_u8_rows_padded(gpu, self.weight, n, k / 2, n_pad)?;
         gpu.copy_h2d(&packed, weight_destination)?;
         let scales = transpose_u8_rows_padded(gpu, self.weight_scale, n, k / GROUP_SIZE, n_pad)?;
@@ -397,6 +557,32 @@ mod tests {
         }
         assert_eq!(&slab_bytes[256 + 512..256 + 512 + 3], &scale_bytes);
         assert!(slab_bytes[256 + 512 + 3..].iter().all(|byte| *byte == 0));
+        Ok(())
+    }
+
+    #[test]
+    fn tiled_host_transpose_matches_scalar_across_aligned_and_padded_shapes() -> Result<()> {
+        for (rows, cols) in [
+            (1usize, 1usize),
+            (3, 17),
+            (32, 32),
+            (33, 65),
+            (64, 128),
+            (97, 73),
+        ] {
+            let padded_rows = rows.div_ceil(64) * 64;
+            let src: Vec<u8> = (0..(rows * cols))
+                .map(|idx| ((idx * 37 + 11) % 251) as u8)
+                .collect();
+            let got = super::transpose_u8_rows_padded_host(&src, rows, cols, padded_rows)?;
+            let mut want = vec![0u8; cols * padded_rows];
+            for r in 0..rows {
+                for c in 0..cols {
+                    want[c * padded_rows + r] = src[r * cols + c];
+                }
+            }
+            assert_eq!(got, want, "mismatch for shape ({rows}, {cols})");
+        }
         Ok(())
     }
 }

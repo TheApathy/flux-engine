@@ -705,3 +705,53 @@ fn grouped_submission_panic_keeps_base_and_host_slot_quarantined() {
     assert!(gpu.released_bases.lock().unwrap().is_empty());
     assert!(gpu.free(base).is_err());
 }
+
+#[test]
+fn pipelined_copier_rotates_slots_across_consecutive_single_chunk_copies() {
+    let gpu = Backend::new();
+    let dst_a = gpu.alloc(4).unwrap();
+    let dst_b = gpu.alloc(4).unwrap();
+    let dst_c = gpu.alloc(4).unwrap();
+    let mut copy = PinnedBounceCopier::new_pipelined(&gpu, 4, 0, 16).unwrap();
+    assert_eq!(copy.slots.len(), PIPELINED_SLOTS);
+    assert_eq!(copy.chunk_bytes, 4);
+
+    // Three single-chunk copies should land in slots 0, 1, 2 without polling any event yet.
+    copy.copy(&[1, 2, 3, 4], dst_a).unwrap();
+    copy.copy(&[5, 6, 7, 8], dst_b).unwrap();
+    copy.copy(&[9, 10, 11, 12], dst_c).unwrap();
+    assert!(
+        gpu.polled.lock().unwrap().is_empty(),
+        "consecutive single-chunk copies must pipeline across distinct ring slots"
+    );
+    assert_eq!(gpu.refs(dst_a), 1);
+    assert_eq!(gpu.refs(dst_b), 1);
+    assert_eq!(gpu.refs(dst_c), 1);
+
+    copy.drain().unwrap();
+    assert_eq!(gpu.refs(dst_a), 0);
+    assert_eq!(gpu.refs(dst_b), 0);
+    assert_eq!(gpu.refs(dst_c), 0);
+    assert_eq!(gpu.inner.read_alloc(dst_a).unwrap(), [1, 2, 3, 4]);
+    assert_eq!(gpu.inner.read_alloc(dst_b).unwrap(), [5, 6, 7, 8]);
+    assert_eq!(gpu.inner.read_alloc(dst_c).unwrap(), [9, 10, 11, 12]);
+    drop(copy);
+    assert_eq!(gpu.drops.load(Ordering::SeqCst), PIPELINED_SLOTS);
+}
+
+#[test]
+fn pipelined_slot_budget_respects_max_pool_bytes_and_reuse_cap() {
+    assert_eq!(pipelined_slot_count(1_179_904, 13_824), PIPELINED_SLOTS);
+    assert_eq!(pipelined_slot_count(CHUNK_BYTES, 100), SLOTS);
+    assert_eq!(pipelined_slot_count(4, 1), 1);
+    assert_eq!(pipelined_slot_count(4, 3), 3);
+
+    let gpu = Backend::new();
+    let small = PinnedBounceCopier::new_pipelined(&gpu, 819_200, 1_179_904, 13_824).unwrap();
+    assert!(small.can_reuse_for(819_200, 1_179_904, 13_824));
+    assert!(!small.can_reuse_for(2 * 1024 * 1024, 0, 13_824));
+
+    let large =
+        PinnedBounceCopier::with_limits(&gpu, SLOTS, 16 * 1024 * 1024, Duration::ZERO).unwrap();
+    assert!(!large.can_reuse_for(819_200, 1_179_904, 13_824));
+}

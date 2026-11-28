@@ -255,6 +255,14 @@ fn serving_skip(
     config: &ModelConfig,
     text_only: bool,
 ) -> Option<spark_runtime::weights::TensorSkipFn> {
+    serving_skip_with_options(config, text_only, false)
+}
+
+fn serving_skip_with_options(
+    config: &ModelConfig,
+    text_only: bool,
+    skip_unused_mtp: bool,
+) -> Option<spark_runtime::weights::TensorSkipFn> {
     let pp_skip = (config.pp_world_size > 1).then(|| {
         let (pp_start, pp_end) = config.pp_layer_range();
         (pp_start, pp_end, config.pp_rank)
@@ -288,14 +296,23 @@ fn serving_skip(
         None
     };
     let qwen4_text_only = config.is_qwen4_exp() && text_only;
-    if ple_table_prefix.is_none() && !qwen4_text_only && pp_skip.is_none() && ep_skip.is_none() {
+    let qwen4_skip_unused_mtp = config.is_qwen4_exp() && skip_unused_mtp;
+    if ple_table_prefix.is_none()
+        && !qwen4_text_only
+        && !qwen4_skip_unused_mtp
+        && pp_skip.is_none()
+        && ep_skip.is_none()
+    {
         return None;
     }
     Some(std::sync::Arc::new(move |name: &str| {
-        pp_skip.is_some_and(|(pp_start, pp_end, pp_rank)| {
-            is_pp_nonlocal_tensor(name, pp_start, pp_end, pp_rank)
-        }) || ep_skip
-            .is_some_and(|(ep_start, ep_end)| is_ep_nonlocal_expert_tensor(name, ep_start, ep_end))
+        (qwen4_skip_unused_mtp && name.starts_with("mtp."))
+            || pp_skip.is_some_and(|(pp_start, pp_end, pp_rank)| {
+                is_pp_nonlocal_tensor(name, pp_start, pp_end, pp_rank)
+            })
+            || ep_skip.is_some_and(|(ep_start, ep_end)| {
+                is_ep_nonlocal_expert_tensor(name, ep_start, ep_end)
+            })
             || ple_table_prefix.as_deref().is_some_and(|table_prefix| {
                 spark_model::layers::qwen4_ple::skip_offloaded_ple_tensor(table_prefix, name)
             })
@@ -979,10 +996,18 @@ pub(crate) fn load_weight_store(
             std::env::var_os(spark_runtime::fast_weights::ROUTED_GROUPS_EAGER_ENV).as_deref(),
             grouped_routed_originals,
         )?;
+    // Skip unused `mtp.*` tensors before reading disk when native MTP
+    // speculation is not requested (Plain and DFlash-only launches). Avoids
+    // reading ~1.5 GiB and allocating/freeing ~4,600 unused GPU buffers.
+    let skip_unused_mtp =
+        config.is_qwen4_exp() && !args.speculative && args.mtp_from_path.is_none();
+    if skip_unused_mtp {
+        tracing::info!("Skipping unused Qwen4 mtp.* tensors at shard load (--speculative is off)");
+    }
     let store = if use_fast_load {
         #[cfg(unix)]
         {
-            tracing::info!("Using fast weight loader (O_DIRECT + pipelined read/copy)");
+            tracing::info!("Using fast weight loader (O_DIRECT + parallel coalesced read/copy)");
             let mut loader = if ep_size > 1 {
                 spark_runtime::fast_weights::FastSafetensorsLoader::with_ep(
                     ep_rank,
@@ -994,7 +1019,7 @@ pub(crate) fn load_weight_store(
             };
             loader.peak_memory_multiplier = mult;
             loader.construction_overhead_bytes = overhead.total();
-            loader.extra_skip = serving_skip(config, text_only);
+            loader.extra_skip = serving_skip_with_options(config, text_only, skip_unused_mtp);
             loader.grouped_routed_originals = grouped_routed_originals;
             loader.grouped_routed_originals_eager = grouped_routed_originals_eager;
             loader
@@ -1016,7 +1041,7 @@ pub(crate) fn load_weight_store(
         };
         loader.peak_memory_multiplier = mult;
         loader.construction_overhead_bytes = overhead.total();
-        loader.extra_skip = serving_skip(config, text_only);
+        loader.extra_skip = serving_skip_with_options(config, text_only, skip_unused_mtp);
         loader
             .load(model_dir, gpu, oom_reserve_bytes)
             .context("Failed to load model weights")?
@@ -1052,52 +1077,20 @@ pub(crate) fn auto_detect_weight_prefix(
     }
 }
 
-pub(crate) fn load_dflash_drafter(
-    args: &cli::ServeArgs,
-    ptx_set: &atlas_kernels::TargetPtxSet,
-    gpu: &dyn spark_runtime::gpu::GpuBackend,
+/// Pure-CPU DFlash drafter metadata and pre-upload attestation result.
+pub(crate) struct PreparedDflashDrafter {
+    drafter_dir: std::path::PathBuf,
+    drafter_config: spark_model::weight_loader::DflashConfig,
+}
+
+fn prepare_dflash_drafter_cpu(
+    drafter_id: &str,
+    cache_dir: Option<&Path>,
     verify_mode: spark_model::weight_loader::DsparkVerifyMode,
-    tc_parity_ar_reference_rows: Option<usize>,
-) -> Result<
-    Option<(
-        spark_runtime::weights::WeightStore,
-        spark_model::weight_loader::DflashConfig,
-    )>,
-> {
-    use spark_runtime::weights::WeightLoader;
-    if !args.dflash {
-        let engaged = spark_model::layers::configure_decode_tc_parity(tc_parity_ar_reference_rows);
-        if let Some(verify_rows) = tc_parity_ar_reference_rows {
-            anyhow::ensure!(
-                engaged,
-                "ATLAS_DECODE_TC_PARITY_REFERENCE_ROWS={verify_rows} was admitted, but target TC parity did not engage"
-            );
-            tracing::warn!(
-                schema = 1,
-                verify_rows,
-                scheduler_path = "ordinary-target-only",
-                drafter_loaded = false,
-                "QWEN38_TC_PARITY_AR_REFERENCE_ENGAGED"
-            );
-        }
-        return Ok(None);
-    }
-    anyhow::ensure!(
-        tc_parity_ar_reference_rows.is_none(),
-        "the TC-parity AR reference cannot load a DFlash drafter"
-    );
-    let drafter_id = args
-        .draft_model
-        .clone()
-        .or_else(|| ptx_set.dflash.as_ref().map(|d| d.draft_model.to_string()))
-        .context(
-            "--dflash set but no drafter HF id provided: pass --draft-model <ID> \
-             or use a target whose MODEL.toml has a [dflash] section",
-        )?;
+) -> Result<PreparedDflashDrafter> {
     tracing::info!("DFlash: resolving drafter '{drafter_id}'");
-    let drafter_dir =
-        crate::model_resolver::resolve_model_dir(&drafter_id, args.cache_dir.as_deref())
-            .context("Failed to resolve DFlash drafter checkpoint")?;
+    let drafter_dir = crate::model_resolver::resolve_model_dir(drafter_id, cache_dir)
+        .context("Failed to resolve DFlash drafter checkpoint")?;
     let drafter_config_json = std::fs::read_to_string(drafter_dir.join("config.json"))
         .with_context(|| {
             format!(
@@ -1127,10 +1120,101 @@ pub(crate) fn load_dflash_drafter(
             "Native Flash-Next V3 BF16 finiteness receipt PASS"
         );
     }
+    Ok(PreparedDflashDrafter {
+        drafter_dir,
+        drafter_config,
+    })
+}
+
+/// Start resolving, parsing, and attesting the DFlash drafter on a background
+/// thread while the main thread loads the target checkpoint's shards. Touches
+/// zero GPU resources so it overlaps cleanly with target shard loading.
+pub(crate) fn spawn_dflash_drafter_prep(
+    args: &cli::ServeArgs,
+    ptx_set: &atlas_kernels::TargetPtxSet,
+    verify_mode: spark_model::weight_loader::DsparkVerifyMode,
+    tc_parity_ar_reference_rows: Option<usize>,
+) -> Result<Option<std::thread::JoinHandle<Result<PreparedDflashDrafter>>>> {
+    if !args.dflash {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        tc_parity_ar_reference_rows.is_none(),
+        "the TC-parity AR reference cannot load a DFlash drafter"
+    );
+    let drafter_id = args
+        .draft_model
+        .clone()
+        .or_else(|| ptx_set.dflash.as_ref().map(|d| d.draft_model.to_string()))
+        .context(
+            "--dflash set but no drafter HF id provided: pass --draft-model <ID> \
+             or use a target whose MODEL.toml has a [dflash] section",
+        )?;
+    let cache_dir = args.cache_dir.clone();
+    let handle = std::thread::Builder::new()
+        .name("dflash-drafter-prep".into())
+        .spawn(move || prepare_dflash_drafter_cpu(&drafter_id, cache_dir.as_deref(), verify_mode))
+        .context("failed to spawn DFlash drafter preparation thread")?;
+    Ok(Some(handle))
+}
+
+/// Finish uploading a DFlash drafter whose CPU resolution/attestation was
+/// overlapped with target weight loading.
+pub(crate) fn finish_load_dflash_drafter(
+    prepared_handle: Option<std::thread::JoinHandle<Result<PreparedDflashDrafter>>>,
+    args: &cli::ServeArgs,
+    ptx_set: &atlas_kernels::TargetPtxSet,
+    gpu: &dyn spark_runtime::gpu::GpuBackend,
+    verify_mode: spark_model::weight_loader::DsparkVerifyMode,
+    tc_parity_ar_reference_rows: Option<usize>,
+) -> Result<
+    Option<(
+        spark_runtime::weights::WeightStore,
+        spark_model::weight_loader::DflashConfig,
+    )>,
+> {
+    use spark_runtime::weights::WeightLoader;
+    if !args.dflash {
+        let engaged = spark_model::layers::configure_decode_tc_parity(tc_parity_ar_reference_rows);
+        if let Some(verify_rows) = tc_parity_ar_reference_rows {
+            anyhow::ensure!(
+                engaged,
+                "ATLAS_DECODE_TC_PARITY_REFERENCE_ROWS={verify_rows} was admitted, but target TC parity did not engage"
+            );
+            tracing::warn!(
+                schema = 1,
+                verify_rows,
+                scheduler_path = "ordinary-target-only",
+                drafter_loaded = false,
+                "QWEN38_TC_PARITY_AR_REFERENCE_ENGAGED"
+            );
+        }
+        return Ok(None);
+    }
+    let prepared = match prepared_handle {
+        Some(handle) => handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("DFlash drafter preparation thread panicked"))??,
+        None => {
+            anyhow::ensure!(
+                tc_parity_ar_reference_rows.is_none(),
+                "the TC-parity AR reference cannot load a DFlash drafter"
+            );
+            let drafter_id = args
+                .draft_model
+                .clone()
+                .or_else(|| ptx_set.dflash.as_ref().map(|d| d.draft_model.to_string()))
+                .context(
+                    "--dflash set but no drafter HF id provided: pass --draft-model <ID> \
+                     or use a target whose MODEL.toml has a [dflash] section",
+                )?;
+            prepare_dflash_drafter_cpu(&drafter_id, args.cache_dir.as_deref(), verify_mode)?
+        }
+    };
     let mut loader = spark_runtime::weights::SafetensorsLoader::new();
     loader.peak_memory_multiplier = None;
     let drafter_store = loader
-        .load(&drafter_dir, gpu, 0)
+        .load(&prepared.drafter_dir, gpu, 0)
         .context("Failed to load DFlash drafter weights")?;
     tracing::info!(
         "DFlash drafter store: {} tensors, {} bytes",
@@ -1142,10 +1226,35 @@ pub(crate) fn load_dflash_drafter(
     // before the first decode, so the gate fails closed when it cannot hold.
     spark_model::layers::configure_decode_tc_parity(Some(
         spark_model::layers::dflash_head::effective_verify_rows(
-            drafter_config.resolve_draft_count(args.dflash_gamma)?,
+            prepared
+                .drafter_config
+                .resolve_draft_count(args.dflash_gamma)?,
         ),
     ));
-    Ok(Some((drafter_store, drafter_config)))
+    Ok(Some((drafter_store, prepared.drafter_config)))
+}
+
+#[allow(dead_code)]
+pub(crate) fn load_dflash_drafter(
+    args: &cli::ServeArgs,
+    ptx_set: &atlas_kernels::TargetPtxSet,
+    gpu: &dyn spark_runtime::gpu::GpuBackend,
+    verify_mode: spark_model::weight_loader::DsparkVerifyMode,
+    tc_parity_ar_reference_rows: Option<usize>,
+) -> Result<
+    Option<(
+        spark_runtime::weights::WeightStore,
+        spark_model::weight_loader::DflashConfig,
+    )>,
+> {
+    finish_load_dflash_drafter(
+        None,
+        args,
+        ptx_set,
+        gpu,
+        verify_mode,
+        tc_parity_ar_reference_rows,
+    )
 }
 
 /// Selectively load the dense-target tensors that an external DFlash
@@ -1295,5 +1404,22 @@ mod text_only_tests {
         assert!(!skip0("model.language_model.layers.11.mlp.gate.weight"));
         assert!(skip0("model.language_model.layers.12.mlp.gate.weight"));
         assert!(!skip0("mtp.layers.0.self_attn.q_proj.weight"));
+    }
+
+    #[test]
+    fn skip_unused_mtp_drops_only_mtp_tensors_on_qwen4() {
+        let skip = super::serving_skip_with_options(&flash_next(false), false, true)
+            .expect("skip_unused_mtp installs a skip on Qwen4");
+        assert!(skip("mtp.layers.0.self_attn.q_proj.weight"));
+        assert!(skip("mtp.layers.0.mlp.experts.511.down_proj.weight"));
+        assert!(skip("mtp.fc.weight"));
+        assert!(!skip("model.language_model.layers.0.mlp.gate.weight"));
+        assert!(!skip("model.language_model.embed_tokens.weight"));
+        assert!(!skip("lm_head.weight"));
+
+        // Non-Qwen4 models ignore the Qwen4-specific unused-MTP skip flag.
+        let mut other = ModelConfig::qwen3_next_80b_nvfp4();
+        other.model_type = "qwen3_5".to_string();
+        assert!(super::serving_skip_with_options(&other, false, true).is_none());
     }
 }

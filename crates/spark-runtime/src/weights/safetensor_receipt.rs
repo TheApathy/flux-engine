@@ -12,7 +12,58 @@ use ring::digest::{Context as DigestContext, SHA256};
 use safetensors::tensor::Metadata;
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
-const SCAN_BYTES: usize = 1024 * 1024;
+const SCAN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Fast SWAR check: returns `true` iff every little-endian `u16` BF16 lane in
+/// `word` is finite (exponent bits `0x7f80` not all set).
+///
+/// Proof: for each 16-bit lane `x`, `e = (!x) & 0x7f80` lies in
+/// `{0x0000, 0x0080, ..., 0x7f80}` with bit 15 clear. Subtracting `0x0080` from
+/// every lane borrows into bit 15 (`0x8000`) at the lowest lane with `e == 0`
+/// (i.e. `x & 0x7f80 == 0x7f80`, NaN or Inf) and produces no borrow when every
+/// lane has `e >= 0x0080`.
+#[inline]
+fn bf16_quad_all_finite(word: u64) -> bool {
+    const EXP_MASK: u64 = 0x7f80_7f80_7f80_7f80;
+    const LSB_EXP: u64 = 0x0080_0080_0080_0080;
+    const SIGN_MASK: u64 = 0x8000_8000_8000_8000;
+    let inverted_exp = (!word) & EXP_MASK;
+    (inverted_exp.wrapping_sub(LSB_EXP) & SIGN_MASK) == 0
+}
+
+fn check_bf16_chunk_finite(name: &str, bytes: &[u8], base_element: usize) -> Result<()> {
+    ensure!(
+        bytes.len().is_multiple_of(2),
+        "receipt tensor `{name}` has an odd BF16 byte count"
+    );
+    let mut chunks = bytes.chunks_exact(8);
+    let mut elem = base_element;
+    for quad in chunks.by_ref() {
+        let word = u64::from_le_bytes([
+            quad[0], quad[1], quad[2], quad[3], quad[4], quad[5], quad[6], quad[7],
+        ]);
+        if !bf16_quad_all_finite(word) {
+            for (lane, pair) in quad.chunks_exact(2).enumerate() {
+                let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                ensure!(
+                    bits & 0x7f80 != 0x7f80,
+                    "receipt tensor `{name}` element {} is non-finite BF16 (0x{bits:04x})",
+                    elem + lane
+                );
+            }
+        }
+        elem += 4;
+    }
+    for pair in chunks.remainder().chunks_exact(2) {
+        let bits = u16::from_le_bytes([pair[0], pair[1]]);
+        ensure!(
+            bits & 0x7f80 != 0x7f80,
+            "receipt tensor `{name}` element {elem} is non-finite BF16 (0x{bits:04x})"
+        );
+        elem += 1;
+    }
+    Ok(())
+}
 
 /// Content-bound proof that every value in an exact BF16 checkpoint is finite.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,18 +168,8 @@ pub fn attest_exact_bf16_safetensors(
             let bytes = &mut buffer[..take];
             reader.read_exact(bytes)?;
             digest.update(bytes);
-            for pair in bytes.chunks_exact(2) {
-                let bits = u16::from_le_bytes([pair[0], pair[1]]);
-                ensure!(
-                    bits & 0x7f80 != 0x7f80,
-                    "receipt tensor `{name}` element {tensor_element} is non-finite BF16 (0x{bits:04x})"
-                );
-                tensor_element += 1;
-            }
-            ensure!(
-                bytes.len().is_multiple_of(2),
-                "receipt tensor `{name}` has an odd BF16 byte count"
-            );
+            check_bf16_chunk_finite(&name, bytes, tensor_element)?;
+            tensor_element += bytes.len() / 2;
             remaining -= take;
         }
     }

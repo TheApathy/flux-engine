@@ -11,7 +11,15 @@ use std::time::{Duration, Instant};
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
 const SLOTS: usize = 3;
+const PIPELINED_SLOTS: usize = 8;
 const CHUNK_BYTES: usize = 64 * 1024 * 1024;
+/// Upper bound on total pinned host memory for a multi-slot pipelined ring.
+/// Matches the existing 3 × 64 MiB cap so GB10 UMA headroom is never exceeded.
+const MAX_PIPELINED_POOL_BYTES: usize = SLOTS * CHUNK_BYTES;
+/// Pools at or below this total size are kept alive across shards to avoid
+/// repeated `cuMemAllocHost`/`cuMemFreeHost` round-trips while keeping UMA
+/// pinned residency small.
+const REUSE_POOL_CAP_BYTES: usize = 32 * 1024 * 1024;
 
 fn shard_chunk_bytes(max_tensor_bytes: usize, scalar_slab_bytes: usize) -> usize {
     max_tensor_bytes
@@ -21,12 +29,21 @@ fn shard_chunk_bytes(max_tensor_bytes: usize, scalar_slab_bytes: usize) -> usize
 
 fn shard_slot_count(max_tensor_bytes: usize, scalar_slab_bytes: usize) -> usize {
     let largest_payload = max_tensor_bytes.max(scalar_slab_bytes);
-    // copy_once restarts at slot zero, so a nonempty one-chunk copy uses no other slot.
+    // Single-payload callers using `PinnedBounceCopier::new` only need one slot
+    // when the entire payload fits in a single chunk.
     if largest_payload > 0 && largest_payload <= CHUNK_BYTES {
         1
     } else {
         SLOTS
     }
+}
+
+fn pipelined_slot_count(chunk_bytes: usize, tensor_count: usize) -> usize {
+    if tensor_count <= 1 || chunk_bytes == 0 {
+        return 1;
+    }
+    let budget_slots = (MAX_PIPELINED_POOL_BYTES / chunk_bytes).max(1);
+    budget_slots.min(PIPELINED_SLOTS).min(tensor_count)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -64,6 +81,7 @@ impl Drop for Slot {
 pub(super) struct PinnedBounceCopier<'a> {
     gpu: &'a dyn GpuBackend,
     slots: Vec<Slot>,
+    next_slot: usize,
     stream: u64,
     chunk_bytes: usize,
     event_timeout: Duration,
@@ -71,6 +89,7 @@ pub(super) struct PinnedBounceCopier<'a> {
 }
 
 impl<'a> PinnedBounceCopier<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn new(
         gpu: &'a dyn GpuBackend,
         max_tensor_bytes: usize,
@@ -90,6 +109,57 @@ impl<'a> PinnedBounceCopier<'a> {
             "FAST_WEIGHT_PINNED_BOUNCE_POOL"
         );
         Ok(copier)
+    }
+
+    /// Create a multi-slot ring copier sized for a multi-tensor shard so
+    /// consecutive tensors pipeline across `slots` without stalling on every
+    /// tensor's DMA completion event. Total pinned bytes are strictly capped at
+    /// [`MAX_PIPELINED_POOL_BYTES`].
+    pub(super) fn new_pipelined(
+        gpu: &'a dyn GpuBackend,
+        max_tensor_bytes: usize,
+        scalar_slab_bytes: usize,
+        tensor_count: usize,
+    ) -> Result<Self> {
+        let chunk_bytes = shard_chunk_bytes(max_tensor_bytes, scalar_slab_bytes);
+        let slot_count = if max_tensor_bytes == 0 && scalar_slab_bytes == 0 {
+            SLOTS
+        } else {
+            pipelined_slot_count(chunk_bytes, tensor_count)
+                .max(shard_slot_count(max_tensor_bytes, scalar_slab_bytes))
+        };
+        let copier = Self::with_limits(gpu, slot_count, chunk_bytes, EVENT_TIMEOUT)?;
+        tracing::info!(
+            target: "atlas_weight_allocation_audit",
+            max_tensor_bytes,
+            scalar_slab_bytes,
+            slot_count,
+            slot_bytes = chunk_bytes,
+            requested_pool_bytes = slot_count * chunk_bytes,
+            "FAST_WEIGHT_PINNED_BOUNCE_POOL"
+        );
+        Ok(copier)
+    }
+
+    /// Whether this copier can be reused directly for a subsequent shard
+    /// without reallocating pinned host memory. Large shard pools (> 32 MiB)
+    /// are intentionally not retained across shards so GB10 UMA headroom stays
+    /// high once a large-tensor shard completes.
+    pub(super) fn can_reuse_for(
+        &self,
+        max_tensor_bytes: usize,
+        scalar_slab_bytes: usize,
+        tensor_count: usize,
+    ) -> bool {
+        if self.poisoned {
+            return false;
+        }
+        let needed_chunk = shard_chunk_bytes(max_tensor_bytes, scalar_slab_bytes);
+        let pool_bytes = self.slots.len().saturating_mul(self.chunk_bytes);
+        let desired_slots = pipelined_slot_count(needed_chunk, tensor_count);
+        pool_bytes <= REUSE_POOL_CAP_BYTES
+            && self.chunk_bytes >= needed_chunk
+            && self.slots.len() >= desired_slots
     }
 
     fn with_limits(
@@ -114,6 +184,7 @@ impl<'a> PinnedBounceCopier<'a> {
         Ok(Self {
             gpu,
             slots,
+            next_slot: 0,
             stream,
             chunk_bytes,
             event_timeout,
@@ -157,7 +228,6 @@ impl<'a> PinnedBounceCopier<'a> {
             .checked_add(u64::try_from(end)?)
             .ok_or_else(|| anyhow::anyhow!("pinned H2D destination overflow"))?;
         let mut offset = 0usize;
-        let mut slot_idx = 0usize;
         while offset < src.len() {
             let len = (src.len() - offset).min(self.chunk_bytes);
             let destination_offset = view_offset
@@ -169,6 +239,7 @@ impl<'a> PinnedBounceCopier<'a> {
                     .checked_add(u64::try_from(destination_offset)?)
                     .ok_or_else(|| anyhow::anyhow!("pinned H2D destination overflow"))?,
             );
+            let slot_idx = self.next_slot;
             let slot = &mut self.slots[slot_idx];
             wait_slot_bounded(self.gpu, slot, Instant::now() + self.event_timeout)?;
             let buffer = slot.buffer.as_mut().expect("live slot owns its buffer");
@@ -204,7 +275,7 @@ impl<'a> PinnedBounceCopier<'a> {
                 destination: owning_base,
             };
             offset += len;
-            slot_idx = (slot_idx + 1) % self.slots.len();
+            self.next_slot = (slot_idx + 1) % self.slots.len();
         }
         Ok(())
     }

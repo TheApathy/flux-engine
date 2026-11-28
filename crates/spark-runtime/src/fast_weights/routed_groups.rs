@@ -153,37 +153,22 @@ impl RoutedBackingLoad {
         self.groups.iter().map(|group| group.bytes).sum::<usize>() - PAYLOAD_BYTES
     }
 
-    pub(super) fn plan(
-        shards: &[PathBuf],
-        index: Option<&HashMap<String, String>>,
-        skip: &dyn Fn(&str) -> bool,
+    /// Build a routed-group plan directly from already-parsed, already-filtered
+    /// shard headers so startup does not reopen and re-parse every shard JSON.
+    pub(super) fn plan_from_parsed(
+        parsed_shards: &[(PathBuf, u64, Vec<TensorMeta>)],
         extra: Option<&Path>,
     ) -> Result<Self> {
-        let mut inventories = Vec::with_capacity(shards.len());
-        for shard in shards {
-            let mut file = File::open(shard)?;
-            let file_bytes = file.metadata()?.len();
-            let shard_name = shard
-                .file_name()
-                .and_then(|s| s.to_str())
-                .context("non-Unicode grouped shard filename")?;
-            let mut tensors = parse_header(&mut file)?;
-            tensors.retain(|meta| {
-                !skip(&meta.name)
-                    && index.is_none_or(|map| map.get(&meta.name).is_some_and(|s| s == shard_name))
-            });
-            for meta in &tensors {
+        for (_, file_bytes, tensors) in parsed_shards {
+            for meta in tensors {
                 ensure!(
                     meta.abs_offset
                         .checked_add(u64::try_from(meta.len)?)
-                        .is_some_and(|end| end <= file_bytes),
+                        .is_some_and(|end| end <= *file_bytes),
                     "grouped inventory range exceeds shard"
                 );
             }
-            inventories.push((shard.clone(), tensors));
         }
-        // Supplemental MTP remains individual. A supplemental target alias
-        // cannot overwrite a view after the complete target plan is validated.
         if let Some(extra) = extra {
             let mut file = File::open(extra)?;
             for meta in parse_header(&mut file)? {
@@ -193,10 +178,25 @@ impl RoutedBackingLoad {
                 );
             }
         }
-        Self::from_inventories(inventories)
+        Self::from_inventory_refs(
+            parsed_shards
+                .iter()
+                .map(|(shard, _, tensors)| (shard.as_path(), tensors.as_slice())),
+        )
     }
 
+    #[cfg(test)]
     fn from_inventories(inventories: Vec<(PathBuf, Vec<TensorMeta>)>) -> Result<Self> {
+        Self::from_inventory_refs(
+            inventories
+                .iter()
+                .map(|(shard, tensors)| (shard.as_path(), tensors.as_slice())),
+        )
+    }
+
+    fn from_inventory_refs<'a>(
+        inventories: impl IntoIterator<Item = (&'a Path, &'a [TensorMeta])>,
+    ) -> Result<Self> {
         let mut groups: Vec<PlanGroup> = Vec::new();
         let mut current: HashMap<(PathBuf, usize, RoutedProjection), usize> = HashMap::new();
         let mut by_name = HashMap::new();
@@ -204,14 +204,14 @@ impl RoutedBackingLoad {
         let mut payload = 0usize;
         for (shard, tensors) in inventories {
             for meta in tensors {
-                let Some((layer, expert, projection, scale)) = parse_member(&meta)? else {
+                let Some((layer, expert, projection, scale)) = parse_member(meta)? else {
                     continue;
                 };
                 ensure!(
                     slots.insert((layer, expert, projection, scale)),
                     "duplicate grouped routed slot"
                 );
-                let key = (shard.clone(), layer, projection);
+                let key = (shard.to_path_buf(), layer, projection);
                 let group_index = match current.get(&key).copied() {
                     Some(i)
                         if align(groups[i].bytes)?
@@ -223,7 +223,7 @@ impl RoutedBackingLoad {
                     _ => {
                         let i = groups.len();
                         groups.push(PlanGroup {
-                            shard: shard.clone(),
+                            shard: shard.to_path_buf(),
                             layer_prefix: format!("{PREFIX}{layer}"),
                             projection,
                             bytes: ALIGN,
@@ -254,12 +254,12 @@ impl RoutedBackingLoad {
                     "duplicate grouped routed name"
                 );
                 group.views.push(View {
-                    name: meta.name,
+                    name: meta.name.clone(),
                     expert,
                     scale,
                     offset,
                     bytes: meta.len,
-                    shape: meta.shape,
+                    shape: meta.shape.clone(),
                     dtype: meta.dtype,
                     abs_offset: meta.abs_offset,
                 });

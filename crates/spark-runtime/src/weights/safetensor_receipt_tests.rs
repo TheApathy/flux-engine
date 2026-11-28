@@ -159,3 +159,41 @@ fn rejects_noncanonical_extra_shard_and_index() {
     let error = attest_exact_bf16_safetensors(dir.path(), &manifest()).unwrap_err();
     assert!(error.to_string().contains("forbids sharded"), "{error:#}");
 }
+
+#[test]
+fn swar_bf16_quad_check_matches_scalar_across_all_lane_positions() {
+    let finite = [0x0000u16, 0x0001, 0x007f, 0x3f80, 0x7f7f, 0x8000, 0xff7f];
+    let non_finite = [0x7f80u16, 0x7f81, 0x7fc0, 0x7fff, 0xff80, 0xffc0, 0xffff];
+
+    for &a in &finite {
+        for &b in &finite {
+            for &c in &finite {
+                for &d in &finite {
+                    let word =
+                        (a as u64) | ((b as u64) << 16) | ((c as u64) << 32) | ((d as u64) << 48);
+                    assert!(
+                        super::bf16_quad_all_finite(word),
+                        "false negative on finite quad [{a:#06x}, {b:#06x}, {c:#06x}, {d:#06x}]"
+                    );
+                }
+            }
+        }
+    }
+
+    for lane in 0..4 {
+        for &bad in &non_finite {
+            for &fill in &finite {
+                let mut lanes = [fill; 4];
+                lanes[lane] = bad;
+                let word = (lanes[0] as u64)
+                    | ((lanes[1] as u64) << 16)
+                    | ((lanes[2] as u64) << 32)
+                    | ((lanes[3] as u64) << 48);
+                assert!(
+                    !super::bf16_quad_all_finite(word),
+                    "missed non-finite {bad:#06x} at lane {lane} with fill {fill:#06x}"
+                );
+            }
+        }
+    }
+}
