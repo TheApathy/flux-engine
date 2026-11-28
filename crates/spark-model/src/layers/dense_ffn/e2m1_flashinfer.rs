@@ -807,12 +807,19 @@ impl DenseFfnLayer {
             .e2m1_use_stream
             .lock()
             .map_err(|_| anyhow::anyhow!("W4A4 activation scratch stream-binding lock poisoned"))?;
+        // CUDA graph capture records kernels onto a dedicated capture stream
+        // that never executes concurrently and replays on the bound default
+        // stream. Allow capture-stream recording without rebinding the owner.
+        let in_graph_capture = spark_runtime::gpu_capture_region::active_capture_region().is_some();
         match *admitted_stream {
-            Some(existing) => ensure!(
-                existing == stream,
-                "W4A4 activation scratch is bound to CUDA stream {existing:#x}; rejected concurrent/reordered use on {stream:#x}"
-            ),
-            None => *admitted_stream = Some(stream),
+            Some(existing) if existing != stream && !in_graph_capture => {
+                anyhow::bail!(
+                    "W4A4 activation scratch is bound to CUDA stream {existing:#x}; rejected concurrent/reordered use on {stream:#x}"
+                );
+            }
+            Some(_) => {}
+            None if !in_graph_capture => *admitted_stream = Some(stream),
+            None => {}
         }
         Ok(admitted_stream)
     }

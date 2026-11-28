@@ -35,3 +35,12 @@ paths = [
 regexes = [
   '''h[f]_PlantedHuggingFace0123''',
 ]
+
+[[allowlists]]
+description = "Ignore synthetic verbatim KV passkey needle fixture in flux_exactness_cert.py"
+paths = [
+  '''tools/flux_exactness_cert\.py$''',
+]
+regexes = [
+  '''FLUX-V12-KV-14336-9472''',
+]

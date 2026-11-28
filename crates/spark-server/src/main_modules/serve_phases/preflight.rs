@@ -485,8 +485,10 @@ pub(crate) fn preflight_reserve(
         };
     let qwen4_compact_spec = (args.speculative
         || (args.dflash
-            && speculative_geometry.num_intermediates <= 10
-            && std::env::var("ATLAS_QWEN4_HYBRID_ALL_K").ok().as_deref() == Some("1")))
+            && ((config.is_qwen4_exp()
+                && speculative_geometry.num_intermediates <= 10
+                && std::env::var("ATLAS_QWEN4_HYBRID_ALL_K").ok().as_deref() == Some("1"))
+                || !config.is_qwen4_exp())))
         && !args.self_speculative
         && !args.ngram_speculative;
     let pool_geometry = checked_ssm_pool_geometry(

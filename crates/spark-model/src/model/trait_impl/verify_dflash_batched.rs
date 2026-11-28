@@ -343,6 +343,16 @@ impl TransformerModel {
             !self.config.is_qwen4_exp(),
             "cross-sequence flat DFlash verify does not support Qwen4 models; use decode_verify_qwen4_batched"
         );
+        // Cross-sequence batched DFlash verify (C >= 2) runs `gdn_seq_lazy`
+        // rather than single-sequence 1D correction-record replay; invalidate
+        // any prior C=1 1D generation so commit cleanly selects `seq_lazy`.
+        if ops::gdn_1d_replay_policy()? == ops::Gdn1dReplayPolicy::Enabled {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                if self.config.layer_type(layer_idx) == LayerType::LinearAttention {
+                    layer.gdn_1d_replay_invalidate_generation()?;
+                }
+            }
+        }
         let total_rows = c
             .checked_mul(k)
             .ok_or_else(|| anyhow::anyhow!("decode_verify_dflash_batched: c*K overflow"))?;

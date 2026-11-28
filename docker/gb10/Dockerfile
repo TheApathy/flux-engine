@@ -22,6 +22,7 @@ ARG FLUX_TARGET_HW=gb10
 ARG FLUX_TARGET_MODEL=*
 ARG FLUX_TARGET_QUANT=*
 ARG FLUX_ENGINE_VERSION=1.0.3
+ARG ATLAS_EMBED_AOT_CUBIN=1
 
 RUN apt-get update -qq && \
     apt-get install -y -qq --no-install-recommends \
@@ -71,7 +72,8 @@ ENV FLUX_TARGET_HW=${FLUX_TARGET_HW} \
     FLUX_TARGET_QUANT=${FLUX_TARGET_QUANT} \
     ATLAS_TARGET_HW=${FLUX_TARGET_HW} \
     ATLAS_TARGET_MODEL=${FLUX_TARGET_MODEL} \
-    ATLAS_TARGET_QUANT=${FLUX_TARGET_QUANT}
+    ATLAS_TARGET_QUANT=${FLUX_TARGET_QUANT} \
+    ATLAS_EMBED_AOT_CUBIN=${ATLAS_EMBED_AOT_CUBIN}
 
 RUN --mount=type=cache,id=flux-cargo-registry-arm64,target=/usr/local/cargo/registry \
     --mount=type=cache,id=flux-cargo-git-arm64,target=/usr/local/cargo/git \

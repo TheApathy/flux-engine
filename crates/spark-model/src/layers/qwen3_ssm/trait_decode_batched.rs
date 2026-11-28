@@ -831,6 +831,12 @@ impl Qwen3SsmLayer {
             )?;
             let h_inter = if gdn_1d_replay_on_exact_seq {
                 DevicePtr::NULL
+            } else if gdn_seq_lazy && ssm_state.h_state_checkpoint.is_none() {
+                anyhow::ensure!(
+                    !ssm_state.h_state_intermediates.is_empty(),
+                    "exact flat SSM missing compact lazy h_state_intermediates"
+                );
+                ssm_state.h_state_intermediates[0]
             } else {
                 contiguous_intermediate_base(
                     &ssm_state.h_state_intermediates,

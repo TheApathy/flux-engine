@@ -62,7 +62,8 @@ impl SsmPoolGeometryInput {
 
     pub fn with_qwen4_native_mtp(mut self, config: &ModelConfig, native_qwen4_mtp: bool) -> Self {
         self.compact_lazy_h = native_qwen4_mtp
-            && qwen4_compact_ssm_eligible(config, self.has_mtp, self.num_intermediates);
+            && (qwen4_compact_ssm_eligible(config, self.has_mtp, self.num_intermediates)
+                || dense_dflash_compact_ssm_eligible(config, self.has_mtp, self.num_intermediates));
         self
     }
 }
@@ -218,6 +219,41 @@ pub fn qwen4_compact_ssm_eligible(
         && std::env::var("ATLAS_QWEN4_K5_BATCH_SSM").ok().as_deref() == Some("1")
         && std::env::var("ATLAS_QWEN4_K5_BATCH_GDN").ok().as_deref() == Some("1")
         && std::env::var("ATLAS_QWEN4_HYBRID_ALL_K").ok().as_deref() == Some("1")
+}
+
+/// Whether a non-Qwen4 hybrid SSM model running flat DFlash2 verification
+/// (`K = 4..=16`, `num_intermediates = K + 1 ∈ 5..=17`) with lazy sequential
+/// GDN (`ATLAS_SSM_GDN_LAZY=1`, optionally paired with `ATLAS_GDN_1D_REPLAY=1`)
+/// can omit the unused per-layer 2D `H` intermediate and checkpoint pools.
+///
+/// Reclaims ~21.8 GB on `Qwen3.8-27B` at `W=16, C=8` (`~7.6 GB` at `W=8, C=4`)
+/// and cuts ~2 s from cold boot because neither single-seq (`1D replay` /
+/// `seq_lazy`) nor batched (`seq_lazy` cross-seq) flat DFlash2 ever reads 2D
+/// `h_state_intermediates` or `h_state_checkpoint`.
+pub fn dense_dflash_compact_ssm_eligible(
+    config: &ModelConfig,
+    has_mtp: bool,
+    num_intermediates: usize,
+) -> bool {
+    !config.is_qwen4_exp()
+        && has_mtp
+        && (5..=17).contains(&num_intermediates)
+        && config.linear_key_head_dim == 128
+        && config.linear_value_head_dim == 128
+        && std::env::var("ATLAS_SSM_GDN_LAZY").ok().as_deref() == Some("1")
+        && std::env::var("ATLAS_DFLASH_COMPACT_SSM").ok().as_deref() != Some("0")
+        && std::env::var("ATLAS_DDTREE_TREE_AWARE_VERIFY")
+            .ok()
+            .as_deref()
+            != Some("1")
+        && std::env::var("ATLAS_SSM_GDN_NOSNAP").ok().as_deref() != Some("1")
+        && std::env::var("ATLAS_SSM_H_FP16").ok().as_deref() != Some("1")
+        && std::env::var("ATLAS_DDTREE_UNCAP").ok().as_deref() != Some("1")
+        && std::env::var("ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL")
+            .ok()
+            .as_deref()
+            != Some("1")
+        && std::env::var("ATLAS_SSM_RECURRENT_SERIAL").ok().as_deref() != Some("1")
 }
 
 thread_local! {

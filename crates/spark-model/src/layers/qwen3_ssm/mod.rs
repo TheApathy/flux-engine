@@ -1281,6 +1281,64 @@ impl TransformerLayer for Qwen3SsmLayer {
         self.try_current_gdn_1d_commit_desc()
     }
 
+    fn gdn_1d_replay_preallocate_arena(
+        &self,
+        gpu: &dyn GpuBackend,
+        config: &atlas_core::config::ModelConfig,
+        k: usize,
+        ssm_conv_out_f32_bytes: usize,
+    ) -> Result<()> {
+        if ops::gdn_1d_replay_policy()? != ops::Gdn1dReplayPolicy::Enabled
+            || !(4..=32).contains(&k)
+            || crate::layers::ssm_recurrent_serial_enabled()
+        {
+            return Ok(());
+        }
+        let nk = config.linear_num_key_heads;
+        let kd = config.linear_key_head_dim;
+        let nv = config.linear_num_value_heads;
+        let vd = config.linear_value_head_dim;
+        if kd != ops::GDN_1D_HEAD_DIM as usize || vd != ops::GDN_1D_HEAD_DIM as usize {
+            return Ok(());
+        }
+        let conv_dim = nk * kd * 2 + nv * vd;
+        let qkvz_size = config.ssm_qkvz_size();
+        let output_capacity_bytes = ssm_conv_out_f32_bytes
+            .checked_sub(conv_dim * 4)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "ATLAS_GDN_1D_REPLAY=1 ssm_conv_out_f32 ({ssm_conv_out_f32_bytes} B) smaller than conv_dim offset ({} B)",
+                    conv_dim * 4
+                )
+            })?;
+        let bounded_max_tokens = gdn_1d_replay::bounded_verify_max_tokens(
+            k as u32,
+            GDN_LAZY_MAX_K.max(k) as u32,
+            qkvz_size as u32,
+            nv as u32,
+            output_capacity_bytes,
+        )?;
+        self.preallocate_gdn_1d_replay_arena(gpu, 1, bounded_max_tokens, nk as u32, nv as u32)
+    }
+
+    fn gdn_1d_replay_note_graph_replayed(
+        &self,
+        h_state: DevicePtr,
+        live_tokens: u32,
+    ) -> Result<()> {
+        let mut guard = self
+            .gdn_1d_replay_arena
+            .lock()
+            .map_err(|_| anyhow::anyhow!("gdn_1d_replay_arena lock poisoned"))?;
+        if let Some(arena) = guard.as_mut() {
+            let max_tokens = arena.geometry().max_tokens;
+            arena
+                .slot_state_mut()
+                .record_verify(h_state, live_tokens, max_tokens)?;
+        }
+        Ok(())
+    }
+
     fn gdn_1d_replay_invalidate_generation(&self) -> Result<()> {
         self.invalidate_gdn_1d_replay_generation()
     }

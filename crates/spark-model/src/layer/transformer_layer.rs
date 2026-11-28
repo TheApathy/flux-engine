@@ -1244,6 +1244,30 @@ pub trait TransformerLayer: Send + Sync {
         Ok(None)
     }
 
+    /// Pre-allocate this SSM layer's 1D correction-record arena outside CUDA
+    /// graph capture so `ATLAS_GDN_1D_REPLAY=1` executes safely inside captured
+    /// verify graphs without lazy device allocations. Default no-op.
+    fn gdn_1d_replay_preallocate_arena(
+        &self,
+        _gpu: &dyn GpuBackend,
+        _config: &ModelConfig,
+        _k: usize,
+        _ssm_conv_out_f32_bytes: usize,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// Re-bind this SSM layer's host 1D correction-record generation after a
+    /// captured verify CUDA graph replays `gdn_verify_record_1d_sm120` on GPU
+    /// without invoking host `decode_batched`. Default no-op.
+    fn gdn_1d_replay_note_graph_replayed(
+        &self,
+        _h_state: DevicePtr,
+        _live_tokens: u32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Advance this SSM layer's 1D GDN slot generation (`ATLAS_GDN_1D_REPLAY=1`)
     /// after commit, rollback, checkpoint reset, or verify abort so stale records
     /// fail closed if re-submitted. Default no-op.

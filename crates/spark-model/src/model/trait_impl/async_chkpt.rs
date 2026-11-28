@@ -1155,9 +1155,31 @@ impl TransformerModel {
         let mut all_h_ckpt_written = true;
 
         let stream = self.secondary_stream;
-        let keep_late_ready = !gdn_1d_replay_active
+        let use_gdn_1d_replay_commit = if gdn_1d_replay_active {
+            let mut live_match = false;
+            for (i, layer_state) in seq.layer_states.iter().enumerate() {
+                if self.config.layer_type(i) != LayerType::LinearAttention {
+                    continue;
+                }
+                let ssm = layer_state
+                    .as_any()
+                    .downcast_ref::<SsmLayerState>()
+                    .ok_or_else(|| anyhow::anyhow!("Expected SsmLayerState at layer {i}"))?;
+                live_match = matches!(
+                    self.layers[i].gdn_1d_replay_commit_desc()?,
+                    Some(desc)
+                        if desc.generation == desc.expected_generation
+                            && desc.h_state_ptr == ssm.h_state.0
+                );
+                break;
+            }
+            live_match
+        } else {
+            false
+        };
+        let keep_late_ready = !use_gdn_1d_replay_commit
             && self.can_commit_keep_late_slot(seq, num_accepted, k, was_tree_mode);
-        if gdn_1d_replay_active {
+        if use_gdn_1d_replay_commit {
             anyhow::ensure!(
                 !skip_restore,
                 "ATLAS_GDN_1D_REPLAY=1 commit is incompatible with skip_restore diagnostic"

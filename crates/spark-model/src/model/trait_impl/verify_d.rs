@@ -1966,6 +1966,7 @@ impl TransformerModel {
         // flat chains.
         let mut ddtree_parent_ids_dev = *self.ddtree_parent_ids_dev.lock();
         let disable_tree_wy = std::env::var("ATLAS_DISABLE_TREE_WY").ok().as_deref() == Some("1")
+            || ops::gdn_1d_replay_policy()? == ops::Gdn1dReplayPolicy::Enabled
             || self.layers.iter().any(|l| l.gdn_seq_lazy_engaged(k));
         let flat_injected = super::commit_plan::flat_tree_wy_injection_applies(
             disable_tree_wy,
@@ -2718,6 +2719,26 @@ impl TransformerModel {
         };
         if let Some(graph) = cached_for_slot {
             self.gpu.launch_graph(graph, stream)?;
+            if ops::gdn_1d_replay_policy()? == ops::Gdn1dReplayPolicy::Enabled
+                && ctx.ddtree_parent_ids_dev.is_none()
+                && (4..=32).contains(&k)
+                && !crate::layers::ssm_recurrent_serial_enabled()
+            {
+                for (layer_idx, layer) in self.layers.iter().enumerate() {
+                    if verify_skip_layer(layer_idx)
+                        || self.config.layer_type(layer_idx) != LayerType::LinearAttention
+                    {
+                        continue;
+                    }
+                    let ssm = seq.layer_states[layer_idx]
+                        .as_any()
+                        .downcast_ref::<crate::layer::SsmLayerState>()
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("Expected SsmLayerState at layer {layer_idx}")
+                        })?;
+                    layer.gdn_1d_replay_note_graph_replayed(ssm.h_state, k as u32)?;
+                }
+            }
         }
         let mut lrp_snapshots: Vec<Vec<u8>> = Vec::new();
         let need_run = cached_for_slot.is_none();
@@ -2775,6 +2796,12 @@ impl TransformerModel {
                                 self.gpu.as_ref(),
                                 &self.config,
                                 k,
+                            )?;
+                            layer.gdn_1d_replay_preallocate_arena(
+                                self.gpu.as_ref(),
+                                &self.config,
+                                k,
+                                self.buffers.sizes().ssm_conv_out_f32,
                             )?;
                         }
                         LayerType::FullAttention if prewarm_qsa => {
