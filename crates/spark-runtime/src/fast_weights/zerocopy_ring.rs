@@ -33,10 +33,12 @@ use std::time::{Duration, Instant};
 /// Sweet-spot `O_DIRECT` chunk size for PCIe Gen5 ×4 NVMe with 4 workers
 /// (`4 × 8 MiB = 32 MiB` active NVMe window -> ~13.2 GB/s measured on PM9E1).
 pub(super) const ZERO_COPY_RUN_BYTES: usize = 8 * 1024 * 1024;
-/// Number of `8 MiB` pinned slots (`~112 MiB` total pinned RAM across the whole
-/// model load): 4 NVMe workers + 6 ready lookahead (absorbing lazy routed-group
-/// allocations) + 4 in-flight GPU DMAs.
+/// Number of `8 MiB` pinned slots (`~112 MiB`) for standard checkpoint loads.
 pub(super) const ZERO_COPY_RING_SLOTS: usize = 14;
+/// Deeper pinned lookahead (`36 × 8 MiB = 288 MiB`) for large lazy routed-group
+/// MoE checkpoints (e.g. Qwen3.8-Flash-Next) so all 4 Gen5 NVMe workers stay
+/// saturated across `~58 ms` bursts of lazy `29.5 MiB` `cuMemAlloc` calls.
+pub(super) const ZERO_COPY_ROUTED_RING_SLOTS: usize = 36;
 /// Concurrent `O_DIRECT` reader threads.
 pub(super) const ZERO_COPY_READ_WORKERS: usize = 4;
 
@@ -540,12 +542,14 @@ struct RingPoolState {
 
 pub(super) struct ZeroCopyReaderPool {
     state: Mutex<RingPoolState>,
+    max_lookahead: usize,
     can_read: Condvar,
     has_ready: Condvar,
 }
 
 impl ZeroCopyReaderPool {
     pub(super) fn new(slots: Vec<PinnedHostBuffer>) -> Self {
+        let max_lookahead = slots.len().max(1);
         Self {
             state: Mutex::new(RingPoolState {
                 free_slots: slots.into(),
@@ -555,6 +559,7 @@ impl ZeroCopyReaderPool {
                 first_error: None,
                 cancelled: false,
             }),
+            max_lookahead,
             can_read: Condvar::new(),
             has_ready: Condvar::new(),
         }
@@ -594,7 +599,7 @@ impl ZeroCopyReaderPool {
                         return;
                     }
                     let lookahead = guard.next_job.saturating_sub(guard.next_deliver);
-                    if lookahead < ZERO_COPY_RING_SLOTS
+                    if lookahead < self.max_lookahead
                         && let Some(buf) = guard.free_slots.pop_front()
                     {
                         let idx = guard.next_job;
@@ -703,8 +708,9 @@ pub(super) fn allocate_pinned_ring(
     gpu: &dyn GpuBackend,
     job_count: usize,
     max_run_bytes: usize,
+    max_slots: usize,
 ) -> Result<Vec<PinnedHostBuffer>> {
-    let slot_count = job_count.clamp(1, ZERO_COPY_RING_SLOTS);
+    let slot_count = job_count.clamp(1, max_slots.max(1));
     let slot_bytes = max_run_bytes
         .min(ZERO_COPY_RUN_BYTES)
         .checked_add(2 * O_DIRECT_ALIGN)

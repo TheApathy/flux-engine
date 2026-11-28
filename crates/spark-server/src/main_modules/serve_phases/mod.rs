@@ -84,7 +84,9 @@ pub(super) use startup_ledger::audit_startup_budget;
 pub(super) use target_store::TargetStoreLoadPlan;
 pub(super) use tc_parity_ar_reference::admit as admit_tc_parity_ar_reference;
 pub(super) use think_nudge_setup::{configure_think_budget_nudge, configure_think_nudge};
-pub(super) use tokenizer_runtime::{TokenizerRuntime, resolve_tokenizer_runtime};
+pub(super) use tokenizer_runtime::{
+    PreparedTokenizer, TokenizerRuntime, resolve_tokenizer_runtime, spawn_tokenizer_prep,
+};
 pub(super) use topology::{Topology, init_nccl_comm, resolve_topology};
 pub(super) use vision_context::text_only_yarn_context;
 pub(super) use weights::{

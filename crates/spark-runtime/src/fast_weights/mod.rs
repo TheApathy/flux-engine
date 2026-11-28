@@ -1020,7 +1020,12 @@ fn load_shards_zerocopy<'a>(
     }
 
     let max_run_bytes = jobs.iter().map(|j| j.run_len).max().unwrap_or(1).max(1);
-    let pinned_slots = allocate_pinned_ring(gpu, jobs.len(), max_run_bytes)?;
+    let desired_ring_slots = if routed_load.is_some() && jobs.len() >= 128 {
+        zerocopy_ring::ZERO_COPY_ROUTED_RING_SLOTS
+    } else {
+        zerocopy_ring::ZERO_COPY_RING_SLOTS
+    };
+    let pinned_slots = allocate_pinned_ring(gpu, jobs.len(), max_run_bytes, desired_ring_slots)?;
     let pool = ZeroCopyReaderPool::new(pinned_slots);
     let mut submitter = ZeroCopySubmitter::new(gpu)?;
     let num_workers = jobs.len().min(ZERO_COPY_READ_WORKERS);
@@ -1037,7 +1042,7 @@ fn load_shards_zerocopy<'a>(
         }
 
         let _cancel_on_drop = CancelPoolOnDrop(pool_ref);
-        let mut reclaimed = Vec::with_capacity(zerocopy_ring::ZERO_COPY_RING_SLOTS);
+        let mut reclaimed = Vec::with_capacity(desired_ring_slots);
         let mut planned_copies: Vec<PlannedCopy> = Vec::with_capacity(64);
         let mut active_tensor: Option<ActiveTensor> = None;
         let mut next_shard_to_announce = 0usize;

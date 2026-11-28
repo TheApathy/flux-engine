@@ -157,55 +157,72 @@ impl SsmStatePool {
             }
         }
 
+        let stream = gpu.default_stream();
         for _ in 0..num_ssm_layers {
             let h_pool = gpu.alloc(geometry.h_state_allocation_bytes)?;
-            gpu.memset(h_pool, 0, geometry.h_state_allocation_bytes)?;
+            gpu.memset_async(h_pool, 0, geometry.h_state_allocation_bytes, stream)?;
             h_state_pools.push(h_pool);
 
             let conv_pool = gpu.alloc(geometry.conv_state_allocation_bytes)?;
-            gpu.memset(conv_pool, 0, geometry.conv_state_allocation_bytes)?;
+            gpu.memset_async(conv_pool, 0, geometry.conv_state_allocation_bytes, stream)?;
             conv_state_pools.push(conv_pool);
         }
 
         if has_mtp && num_ssm_layers > 0 {
-            let ni = num_intermediates;
             if geometry.compact_lazy_h && geometry.h_verify_scratch_bytes > 0 {
                 let scratch = gpu.alloc(geometry.h_verify_scratch_bytes)?;
-                gpu.memset(scratch, 0, geometry.h_verify_scratch_bytes)?;
+                gpu.memset_async(scratch, 0, geometry.h_verify_scratch_bytes, stream)?;
                 h_verify_scratch = scratch;
             }
             for _ in 0..num_ssm_layers {
                 if !geometry.compact_lazy_h {
                     let h_inter = gpu.alloc(geometry.h_intermediate_allocation_bytes)?;
-                    gpu.memset(h_inter, 0, geometry.h_intermediate_allocation_bytes)?;
+                    gpu.memset_async(h_inter, 0, geometry.h_intermediate_allocation_bytes, stream)?;
                     h_intermediate_pools.push(h_inter);
                 }
 
                 let conv_inter = gpu.alloc(geometry.conv_intermediate_allocation_bytes)?;
-                gpu.memset(conv_inter, 0, geometry.conv_intermediate_allocation_bytes)?;
+                gpu.memset_async(
+                    conv_inter,
+                    0,
+                    geometry.conv_intermediate_allocation_bytes,
+                    stream,
+                )?;
                 conv_intermediate_pools.push(conv_inter);
 
                 if !geometry.compact_lazy_h {
                     // 1 checkpoint per speculative slot per layer
                     let h_ckpt = gpu.alloc(geometry.h_checkpoint_allocation_bytes)?;
-                    gpu.memset(h_ckpt, 0, geometry.h_checkpoint_allocation_bytes)?;
+                    gpu.memset_async(h_ckpt, 0, geometry.h_checkpoint_allocation_bytes, stream)?;
                     h_checkpoint_pools.push(h_ckpt);
                 }
 
                 let conv_ckpt = gpu.alloc(geometry.conv_checkpoint_allocation_bytes)?;
-                gpu.memset(conv_ckpt, 0, geometry.conv_checkpoint_allocation_bytes)?;
+                gpu.memset_async(
+                    conv_ckpt,
+                    0,
+                    geometry.conv_checkpoint_allocation_bytes,
+                    stream,
+                )?;
                 conv_checkpoint_pools.push(conv_ckpt);
 
                 if kv_retain_bytes > 0 {
                     let kv_ret = gpu.alloc(geometry.kv_retain_allocation_bytes)?;
-                    gpu.memset(kv_ret, 0, geometry.kv_retain_allocation_bytes)?;
+                    gpu.memset_async(kv_ret, 0, geometry.kv_retain_allocation_bytes, stream)?;
                     wy17_kv_retain_pools.push(kv_ret);
 
                     let gate_ret = gpu.alloc(geometry.gate_retain_allocation_bytes)?;
-                    gpu.memset(gate_ret, 0, geometry.gate_retain_allocation_bytes)?;
+                    gpu.memset_async(gate_ret, 0, geometry.gate_retain_allocation_bytes, stream)?;
                     wy17_gate_retain_pools.push(gate_ret);
                 }
             }
+        }
+        if num_ssm_layers > 0 {
+            gpu.synchronize(stream)?;
+        }
+
+        if has_mtp && num_ssm_layers > 0 {
+            let ni = num_intermediates;
 
             if kv_retain_bytes > 0 {
                 let retain_mb = num_ssm_layers

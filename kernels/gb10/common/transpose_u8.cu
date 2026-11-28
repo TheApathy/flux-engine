@@ -48,3 +48,41 @@ extern "C" __global__ void transpose_u8(
         }
     }
 }
+
+// Padded variant: transposes [rows, cols] -> [cols, dst_rows] where dst_rows >= rows,
+// zero-filling tail columns [rows, dst_rows). Used for odd-N weights such as
+// 248,077-vocab LM heads padded to 64-column alignment (248,128).
+//
+// Grid: (ceil(cols/32), ceil(dst_rows/32))  Block: (32, 8)
+extern "C" __global__ void transpose_u8_padded(
+    const unsigned char* __restrict__ in,
+    unsigned char* __restrict__ out,
+    unsigned int rows,
+    unsigned int cols,
+    unsigned int dst_rows
+) {
+    __shared__ unsigned char tile[TILE][TILE + 1];
+
+    unsigned int ix = blockIdx.x * TILE + threadIdx.x;
+    unsigned int iy_base = blockIdx.y * TILE + threadIdx.y;
+
+    #pragma unroll
+    for (int j = 0; j < TILE; j += 8) {
+        unsigned int r = iy_base + j;
+        tile[threadIdx.y + j][threadIdx.x] =
+            (r < rows && ix < cols) ? in[r * cols + ix] : (unsigned char)0;
+    }
+
+    __syncthreads();
+
+    unsigned int ox = blockIdx.y * TILE + threadIdx.x;
+    unsigned int oy_base = blockIdx.x * TILE + threadIdx.y;
+
+    #pragma unroll
+    for (int j = 0; j < TILE; j += 8) {
+        unsigned int c = oy_base + j;
+        if (c < cols && ox < dst_rows) {
+            out[c * dst_rows + ox] = tile[threadIdx.x][threadIdx.y + j];
+        }
+    }
+}

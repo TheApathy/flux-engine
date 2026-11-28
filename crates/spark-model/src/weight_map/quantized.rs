@@ -74,6 +74,28 @@ fn launch_gpu_transpose_u8(
         .launch(stream)
 }
 
+fn launch_gpu_transpose_u8_padded(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    src: DevicePtr,
+    dst: DevicePtr,
+    rows: u32,
+    cols: u32,
+    dst_rows: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([cols.div_ceil(32), dst_rows.div_ceil(32), 1])
+        .block([32, 8, 1])
+        .arg_ptr(src)
+        .arg_ptr(dst)
+        .arg_u32(rows)
+        .arg_u32(cols)
+        .arg_u32(dst_rows)
+        .launch(stream)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn try_gpu_transpose_pair(
     gpu: &dyn GpuBackend,
     weight_src: DevicePtr,
@@ -81,46 +103,74 @@ fn try_gpu_transpose_pair(
     weight_dst: DevicePtr,
     scale_dst: DevicePtr,
     n: usize,
+    n_pad: usize,
     half_k: usize,
     num_groups: usize,
 ) -> Result<bool> {
     if n == 0
+        || n_pad < n
         || half_k == 0
         || num_groups == 0
-        || !n.is_multiple_of(64)
         || (gpu.transform_cache_identity().is_none() && gpu.sm_count().is_none())
     {
         return Ok(false);
     }
-    let (Ok(n_u32), Ok(half_k_u32), Ok(groups_u32)) = (
+    let (Ok(n_u32), Ok(n_pad_u32), Ok(half_k_u32), Ok(groups_u32)) = (
         u32::try_from(n),
+        u32::try_from(n_pad),
         u32::try_from(half_k),
         u32::try_from(num_groups),
     ) else {
         return Ok(false);
     };
-    let Ok(transpose_k) = gpu.kernel("transpose_u8", "transpose_u8") else {
-        return Ok(false);
-    };
     let stream = gpu.default_stream();
-    launch_gpu_transpose_u8(
-        gpu,
-        transpose_k,
-        weight_src,
-        weight_dst,
-        n_u32,
-        half_k_u32,
-        stream,
-    )?;
-    launch_gpu_transpose_u8(
-        gpu,
-        transpose_k,
-        scale_src,
-        scale_dst,
-        n_u32,
-        groups_u32,
-        stream,
-    )?;
+    if n_pad == n {
+        let Ok(transpose_k) = gpu.kernel("transpose_u8", "transpose_u8") else {
+            return Ok(false);
+        };
+        launch_gpu_transpose_u8(
+            gpu,
+            transpose_k,
+            weight_src,
+            weight_dst,
+            n_u32,
+            half_k_u32,
+            stream,
+        )?;
+        launch_gpu_transpose_u8(
+            gpu,
+            transpose_k,
+            scale_src,
+            scale_dst,
+            n_u32,
+            groups_u32,
+            stream,
+        )?;
+    } else {
+        let Ok(transpose_padded_k) = gpu.kernel("transpose_u8", "transpose_u8_padded") else {
+            return Ok(false);
+        };
+        launch_gpu_transpose_u8_padded(
+            gpu,
+            transpose_padded_k,
+            weight_src,
+            weight_dst,
+            n_u32,
+            half_k_u32,
+            n_pad_u32,
+            stream,
+        )?;
+        launch_gpu_transpose_u8_padded(
+            gpu,
+            transpose_padded_k,
+            scale_src,
+            scale_dst,
+            n_u32,
+            groups_u32,
+            n_pad_u32,
+            stream,
+        )?;
+    }
     // Preserve the synchronous completion contract of the legacy D2H+CPU+H2D
     // path so immediate caller frees or D2H reads cannot race the kernel.
     gpu.synchronize(stream)?;
@@ -241,15 +291,19 @@ impl QuantizedWeight {
         let num_groups = k / GROUP_SIZE;
 
         // Fast path: transpose packed weights and scales directly on GPU using
-        // `transpose_u8` whenever `n` needs no tail padding (all FFN, SSM,
-        // attention, and shared-expert projections). Eliminates blocking D2H,
-        // host transpose, and H2D round-trips (~500× faster per matrix).
-        if n_pad == n
-            && n > 0
+        // `transpose_u8` (aligned N) or `transpose_u8_padded` (odd-N such as
+        // 248,077-vocab lm_head). Eliminates blocking D2H, host transpose, and
+        // H2D round-trips (~100-500× faster per matrix).
+        let gpu_kernel_ready = if n_pad == n {
+            gpu.kernel("transpose_u8", "transpose_u8").is_ok()
+        } else {
+            gpu.kernel("transpose_u8", "transpose_u8_padded").is_ok()
+        };
+        if n > 0
             && half_k > 0
             && num_groups > 0
             && (gpu.transform_cache_identity().is_some() || gpu.sm_count().is_some())
-            && gpu.kernel("transpose_u8", "transpose_u8").is_ok()
+            && gpu_kernel_ready
         {
             let weight_bytes = half_k
                 .checked_mul(n_pad)
@@ -272,6 +326,7 @@ impl QuantizedWeight {
                 new_weight,
                 new_scale,
                 n,
+                n_pad,
                 half_k,
                 num_groups,
             ) {
@@ -333,18 +388,17 @@ impl QuantizedWeight {
             "quantized transpose destinations must be non-null"
         );
         let n_pad = n.div_ceil(64) * 64;
-        if n_pad == n
-            && try_gpu_transpose_pair(
-                gpu,
-                self.weight,
-                self.weight_scale,
-                weight_destination,
-                scale_destination,
-                n,
-                k / 2,
-                k / GROUP_SIZE,
-            )?
-        {
+        if try_gpu_transpose_pair(
+            gpu,
+            self.weight,
+            self.weight_scale,
+            weight_destination,
+            scale_destination,
+            n,
+            n_pad,
+            k / 2,
+            k / GROUP_SIZE,
+        )? {
             return Ok(QuantizedWeight {
                 weight: weight_destination,
                 weight_scale: scale_destination,

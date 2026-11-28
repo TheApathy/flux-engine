@@ -43,13 +43,14 @@ extern "C" __global__ void w4a16_dequant_bf16(
     __nv_fp8_e4m3 fp8;
     *reinterpret_cast<unsigned char*>(&fp8) = scales[n * groups_per_row + gi];
     const float s = (float)fp8;
+    const float cs = s * scale2;
 
     unsigned short vals[16];
     #pragma unroll
     for (int b = 0; b < 8; ++b) {
         const unsigned char byte_val = (unsigned char)(p8 >> (b * 8));
-        const __nv_bfloat16 lo = __float2bfloat16(W4A16_DQ_E2M1_LUT[byte_val & 0xF] * s * scale2);
-        const __nv_bfloat16 hi = __float2bfloat16(W4A16_DQ_E2M1_LUT[byte_val >> 4] * s * scale2);
+        const __nv_bfloat16 lo = __float2bfloat16(W4A16_DQ_E2M1_LUT[byte_val & 0xF] * cs);
+        const __nv_bfloat16 hi = __float2bfloat16(W4A16_DQ_E2M1_LUT[byte_val >> 4] * cs);
         vals[2 * b] = *reinterpret_cast<const unsigned short*>(&lo);
         vals[2 * b + 1] = *reinterpret_cast<const unsigned short*>(&hi);
     }

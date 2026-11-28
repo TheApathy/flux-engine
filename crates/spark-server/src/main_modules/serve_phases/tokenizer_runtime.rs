@@ -8,6 +8,139 @@ use atlas_core::config::ModelConfig;
 
 use crate::cli;
 
+/// Pure-CPU tokenizer artifacts precomputed on a background thread during
+/// GPU init and weight loading so startup avoids parsing `tokenizer.json`
+/// twice and hides ~0.7–0.8 s of mask + XGrammar construction off the critical
+/// path. Never mutates process globals on the worker thread.
+pub(crate) struct PreparedTokenizerArtifacts {
+    numeric_mask: Vec<bool>,
+    numeric_count: usize,
+    boundary_mask: Vec<bool>,
+    boundary_count: usize,
+    grammar_engine: Option<crate::grammar::GrammarEngine>,
+    grammar_error: Option<String>,
+}
+
+pub(crate) struct PreparedTokenizer {
+    pub(crate) tokenizer: crate::tokenizer::ChatTokenizer,
+    pub(crate) tokenizer_vocab: usize,
+    artifacts: PreparedTokenizerArtifacts,
+}
+
+impl PreparedTokenizer {
+    pub(crate) fn into_parts(
+        self,
+    ) -> (crate::tokenizer::ChatTokenizer, PreparedTokenizerArtifacts) {
+        (self.tokenizer, self.artifacts)
+    }
+}
+
+fn build_vocab_masks(
+    tokenizer: &crate::tokenizer::ChatTokenizer,
+) -> (Vec<bool>, usize, Vec<bool>, usize) {
+    let vocab_size = tokenizer.inner().get_vocab_size(true);
+    let mut numeric_mask = vec![false; vocab_size];
+    let mut numeric_count = 0usize;
+    let mut boundary_mask = vec![false; vocab_size];
+    let mut boundary_count = 0usize;
+    let is_boundary = |s: &str| -> bool {
+        let trimmed = s.trim_end_matches([' ', '\t', '"', '\'', ')', ']', '}', '\r']);
+        match trimmed.chars().last() {
+            Some('\n') => true,
+            Some('.') | Some('!') | Some('?') => true,
+            _ => s.ends_with('\n'),
+        }
+    };
+    for id in 0..vocab_size {
+        if let Ok(s) = tokenizer.decode_with_special(&[id as u32])
+            && !s.is_empty()
+        {
+            let body = s.strip_prefix(' ').unwrap_or(&s);
+            if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
+                numeric_mask[id] = true;
+                numeric_count += 1;
+            }
+            if is_boundary(&s) {
+                boundary_mask[id] = true;
+                boundary_count += 1;
+            }
+        }
+    }
+    (numeric_mask, numeric_count, boundary_mask, boundary_count)
+}
+
+/// Spawn pure-CPU tokenizer loading, single-pass vocab mask classification,
+/// and XGrammar initialization on a background thread so they overlap with
+/// CUDA initialization and NVMe weight loading.
+pub(crate) fn spawn_tokenizer_prep(
+    model_dir: std::path::PathBuf,
+    eos_tokens: Vec<u32>,
+    supports_thinking: bool,
+    model_type: String,
+    config_vocab_size: usize,
+) -> anyhow::Result<std::thread::JoinHandle<anyhow::Result<PreparedTokenizer>>> {
+    let handle = std::thread::Builder::new()
+        .name("tokenizer-prep".into())
+        .spawn(move || -> anyhow::Result<PreparedTokenizer> {
+            let tokenizer = crate::tokenizer::ChatTokenizer::from_model_dir(
+                &model_dir,
+                eos_tokens[0],
+                supports_thinking,
+                &model_type,
+                Some(std::path::Path::new(".")),
+            )?;
+            let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
+            let (numeric_mask, numeric_count, boundary_mask, boundary_count) =
+                build_vocab_masks(&tokenizer);
+
+            // GLM-5.3 overrides `config.vocab_size` to physical rows after
+            // payload inspection, so defer its XGrammar build to the main
+            // thread. Every other model knows its exact capped vocab size now.
+            let (grammar_engine, grammar_error) = if model_type == "glm5_next" {
+                (None, None)
+            } else {
+                let effective_vocab = if tokenizer_vocab > 0 && tokenizer_vocab < config_vocab_size
+                {
+                    tokenizer_vocab
+                } else {
+                    config_vocab_size
+                };
+                let mut stop_ids: Vec<i32> = eos_tokens.iter().map(|&id| id as i32).collect();
+                if let Some(im_start_id) = tokenizer
+                    .encode("<|im_start|>")
+                    .ok()
+                    .and_then(|ids| (ids.len() == 1).then_some(ids[0]))
+                    && !stop_ids.contains(&(im_start_id as i32))
+                {
+                    stop_ids.push(im_start_id as i32);
+                }
+                match crate::grammar::GrammarEngine::from_tokenizer(
+                    tokenizer.inner(),
+                    Some(effective_vocab),
+                    &stop_ids,
+                ) {
+                    Ok(engine) => (Some(engine), None),
+                    Err(e) => (None, Some(e.to_string())),
+                }
+            };
+
+            Ok(PreparedTokenizer {
+                tokenizer,
+                tokenizer_vocab,
+                artifacts: PreparedTokenizerArtifacts {
+                    numeric_mask,
+                    numeric_count,
+                    boundary_mask,
+                    boundary_count,
+                    grammar_engine,
+                    grammar_error,
+                },
+            })
+        })
+        .map_err(|e| anyhow::anyhow!("failed to spawn tokenizer preparation thread: {e}"))?;
+    Ok(handle)
+}
+
 pub(crate) struct TokenizerRuntime {
     pub(crate) reasoning_parser_box: Option<Box<dyn crate::reasoning_parser::ReasoningParser>>,
     pub(crate) think_end_token: Option<u32>,
@@ -26,6 +159,7 @@ pub(crate) struct TokenizerRuntime {
     pub(crate) grammar_engine: Option<crate::grammar::GrammarEngine>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_tokenizer_runtime(
     args: &cli::ServeArgs,
     ptx_set: &atlas_kernels::TargetPtxSet,
@@ -33,6 +167,7 @@ pub(crate) fn resolve_tokenizer_runtime(
     tokenizer: &crate::tokenizer::ChatTokenizer,
     eos_tokens: &mut Vec<u32>,
     supports_thinking: bool,
+    precomputed: Option<PreparedTokenizerArtifacts>,
 ) -> anyhow::Result<TokenizerRuntime> {
     use crate::{grammar, reasoning_parser};
 
@@ -102,71 +237,40 @@ pub(crate) fn resolve_tokenizer_runtime(
         tracing::info!("Code-fence token: {} (``` — fence guard active)", fid);
     }
 
-    // Digit-normalized content-loop watchdog mask (Qwen3.6-27B greedy
-    // template degeneration: `- B(46) = N\n- B(47) = M\n …` to the cap).
-    // `mask[id] == true` iff the token decodes to a pure ASCII-digit run
-    // with at most one leading space. `decode_with_special` drives the
-    // byte-level decoder so a leading space is ' ' (NOT the raw `Ġ` BPE
-    // marker that `id_to_token` would yield). Built unconditionally
-    // (cheap, model-agnostic, one-time); only *consumed* under the
-    // per-model `enable_loop_watchdog()` gate. Fail-open: any decode
-    // error leaves that id `false`.
-    {
-        let vocab_size = tokenizer.inner().get_vocab_size(true);
-        let mut mask: Vec<bool> = vec![false; vocab_size];
-        let mut numeric_count = 0usize;
-        for (id, slot) in mask.iter_mut().enumerate() {
-            if let Ok(s) = tokenizer.decode_with_special(&[id as u32]) {
-                let body = s.strip_prefix(' ').unwrap_or(&s);
-                if !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
-                    *slot = true;
-                    numeric_count += 1;
-                }
-            }
-        }
-        crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(mask));
+    // Digit-normalized content-loop watchdog mask + Phase-C boundary-token mask.
+    // Reuse single-pass masks precomputed on the background tokenizer thread
+    // when available so startup never pays 2×248K serial decodes after GPU build.
+    let (precomputed_grammar, precomputed_grammar_error) = if let Some(prep) = precomputed {
+        let vocab_size = prep.numeric_mask.len();
+        crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(prep.numeric_mask));
+        tracing::info!(
+            "Numeric-token mask: {}/{vocab_size} ids classified \
+             as digit-runs (digit-normalized content-loop path active)",
+            prep.numeric_count
+        );
+        crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(prep.boundary_mask));
+        tracing::info!(
+            "Boundary-token mask: {}/{vocab_size} ids end in a \
+             newline / sentence boundary (rollback-to-boundary active)",
+            prep.boundary_count
+        );
+        (prep.grammar_engine, prep.grammar_error)
+    } else {
+        let (numeric_mask, numeric_count, boundary_mask, boundary_count) =
+            build_vocab_masks(tokenizer);
+        let vocab_size = numeric_mask.len();
+        crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(numeric_mask));
         tracing::info!(
             "Numeric-token mask: {numeric_count}/{vocab_size} ids classified \
              as digit-runs (digit-normalized content-loop path active)"
         );
-    }
-
-    // Phase-C boundary-token mask (drives rollback-to-boundary). `mask[id]`
-    // is true iff the token decodes to text *ending* in a well-formed
-    // generation boundary: a newline, or sentence-ending punctuation
-    // (`.`/`!`/`?`) optionally trailed by a closing quote / bracket /
-    // whitespace. Built unconditionally (cheap, model-agnostic, one-time);
-    // consumed only when a watchdog fires under `rollback_resteer`.
-    // Fail-open: any decode error leaves that id `false`.
-    {
-        let vocab_size = tokenizer.inner().get_vocab_size(true);
-        let mut mask: Vec<bool> = vec![false; vocab_size];
-        let mut boundary_count = 0usize;
-        let is_boundary = |s: &str| -> bool {
-            // Trim trailing closing quotes / brackets / whitespace, then
-            // check the last meaningful byte.
-            let trimmed = s.trim_end_matches([' ', '\t', '"', '\'', ')', ']', '}', '\r']);
-            match trimmed.chars().last() {
-                Some('\n') => true,
-                Some('.') | Some('!') | Some('?') => true,
-                _ => s.ends_with('\n'),
-            }
-        };
-        for (id, slot) in mask.iter_mut().enumerate() {
-            if let Ok(s) = tokenizer.decode_with_special(&[id as u32])
-                && !s.is_empty()
-                && is_boundary(&s)
-            {
-                *slot = true;
-                boundary_count += 1;
-            }
-        }
-        crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(mask));
+        crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(boundary_mask));
         tracing::info!(
             "Boundary-token mask: {boundary_count}/{vocab_size} ids end in a \
              newline / sentence boundary (rollback-to-boundary active)"
         );
-    }
+        (None, None)
+    };
 
     // CFG jump-forward classification table (ATLAS_DFLASH_CFG_JF=1, default
     // off). Classifies every vocab id into a structural delimiter class
@@ -319,7 +423,18 @@ pub(crate) fn resolve_tokenizer_runtime(
         tracing::info!("Tool call end token: {} ({})", tid, tc_end_str);
     }
 
-    let grammar_engine = {
+    let grammar_engine = if let Some(engine) = precomputed_grammar
+        && engine.vocab_size() == config.vocab_size
+    {
+        tracing::info!(
+            "Grammar engine initialized (vocab_size={}, vocab_type=auto-detected from tokenizer)",
+            engine.vocab_size()
+        );
+        Some(engine)
+    } else if let Some(err) = precomputed_grammar_error {
+        tracing::warn!("Grammar engine init failed (constrained decoding disabled): {err}");
+        None
+    } else {
         let stop_ids: Vec<i32> = eos_tokens.iter().map(|&id| id as i32).collect();
         let model_vocab_size = Some(config.vocab_size);
         match grammar::GrammarEngine::from_tokenizer(tokenizer.inner(), model_vocab_size, &stop_ids)

@@ -66,6 +66,49 @@ pub(crate) fn dequant_nvfp4_to_bf16(
         scale_tensor.byte_size()
     );
 
+    // Fast path: dequantize directly on GPU via `w4a16_dequant_bf16` when
+    // available (eliminates blocking D2H, single-threaded CPU dequant over
+    // >1B LM-head elements, and 2.4 GiB H2D upload: ~1.05 s -> ~15 ms on GB10).
+    let byte_len = total
+        .checked_mul(std::mem::size_of::<u16>())
+        .context("BF16 byte length overflow")?;
+    ensure!(
+        byte_len <= isize::MAX as usize,
+        "BF16 byte length {byte_len} exceeds isize::MAX"
+    );
+    if !is_reciprocal
+        && (gpu.transform_cache_identity().is_some() || gpu.sm_count().is_some())
+        && let (Ok(n_u32), Ok(k_u32), Ok(grid_x)) = (
+            u32::try_from(n),
+            u32::try_from(k),
+            u32::try_from(num_groups.div_ceil(256)),
+        )
+        && let Ok(dequant_k) = gpu.kernel("w4a16_dequant_bf16", "w4a16_dequant_bf16")
+    {
+        let buf = gpu.alloc(byte_len)?;
+        let stream = gpu.default_stream();
+        let launch_res = spark_runtime::kernel_args::KernelLaunch::new(gpu, dequant_k)
+            .grid([grid_x, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(packed_tensor.ptr)
+            .arg_ptr(scale_tensor.ptr)
+            .arg_f32(global_scale)
+            .arg_ptr(buf)
+            .arg_u32(n_u32)
+            .arg_u32(k_u32)
+            .arg_u32(0)
+            .arg_u32(0)
+            .launch(stream)
+            .and_then(|()| gpu.synchronize(stream));
+        match launch_res {
+            Ok(()) => return Ok(DenseWeight { weight: buf }),
+            Err(err) => {
+                let _ = gpu.free(buf);
+                return Err(err);
+            }
+        }
+    }
+
     let mut packed = vec![0u8; packed_bytes];
     let mut scales = vec![0u8; num_groups]; // FP8 E4M3, 1 byte each
     gpu.copy_d2h(packed_tensor.ptr, &mut packed)?;

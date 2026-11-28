@@ -536,6 +536,19 @@ pub(crate) fn load_model(
         );
     }
 
+    // Start pure-CPU tokenizer loading, vocab mask classification, and XGrammar
+    // construction in the background before CUDA init and NVMe weight loading so
+    // they overlap completely with GPU/NVMe startup (~0.7–0.8 s off critical path).
+    let mut eos_tokens = serve_phases::load_eos_tokens(&model_dir, &config);
+    let supports_thinking = config.capabilities().supports_thinking;
+    let tokenizer_prep_handle = serve_phases::spawn_tokenizer_prep(
+        model_dir.clone(),
+        eos_tokens.clone(),
+        supports_thinking,
+        config.model_type.clone(),
+        config.vocab_size,
+    )?;
+
     // Every pool the factory allocates from here on is recorded for the
     // end-of-load budget table; a swap must not report the previous model.
     spark_runtime::startup_ledger::reset();
@@ -1022,11 +1035,30 @@ pub(crate) fn load_model(
     }
     let prefix_cache = serve_phases::build_prefix_cache(&args);
     let comm = serve_phases::init_nccl_comm(&args, gpu.as_ref(), world_size)?;
+    // Join the background tokenizer thread (normally already finished during
+    // weight loading) so we cap `config.vocab_size` without parsing
+    // `tokenizer.json` a second time.
+    let mut prepared_tokenizer: Option<serve_phases::PreparedTokenizer> = Some(
+        tokenizer_prep_handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("tokenizer preparation thread panicked"))??,
+    );
     // Not for GLM-5.3: the payload pads the embedding to 154,880 physical rows
     // while tokenizer.json holds 154,856 tokens; capping here would undo the
     // physical-vocab override above and refuse a correct checkpoint.
     if !has_glm53_target_store {
-        serve_phases::cap_vocab_size_to_tokenizer(&model_dir, &mut config);
+        if let Some(ref prep) = prepared_tokenizer {
+            if prep.tokenizer_vocab > 0 && prep.tokenizer_vocab < config.vocab_size {
+                tracing::info!(
+                    "Capping vocab_size from {} to {} (tokenizer)",
+                    config.vocab_size,
+                    prep.tokenizer_vocab,
+                );
+                config.vocab_size = prep.tokenizer_vocab;
+            }
+        } else {
+            serve_phases::cap_vocab_size_to_tokenizer(&model_dir, &mut config);
+        }
     }
     let serve_phases::KvCacheConfig {
         effective_kv_dtype_str,
@@ -1210,9 +1242,6 @@ pub(crate) fn load_model(
         }
     }
 
-    // Build EOS token list from generation_config.json (authoritative) or config.json fallback
-    let mut eos_tokens = serve_phases::load_eos_tokens(&model_dir, &config);
-
     // Read default sampling parameters from generation_config.json.
     let serve_phases::SamplingDefaults {
         temperature: default_temperature,
@@ -1223,24 +1252,31 @@ pub(crate) fn load_model(
     } = serve_phases::load_sampling_defaults(&model_dir, &args, &sampling_presets.non_thinking);
     serve_phases::log_sampling_presets(&sampling_presets, default_min_p, default_top_n_sigma);
 
-    // 6. Load tokenizer
+    // 6. Finalize preloaded tokenizer & tokenizer-derived runtime
     spark_runtime::progress::phase(8, "tokenizer");
-    // Thinking support is derived from model capabilities, not hardcoded model names.
-    // Models with SSM layers or Qwen3.5-style architecture support <think> tokens.
-    // The --enable-thinking flag controls OPEN-ENDED vs CLOSED thinking.
-    let caps = config.capabilities();
-    let supports_thinking = caps.supports_thinking;
-    let tokenizer = ChatTokenizer::from_model_dir(
-        &model_dir,
-        eos_tokens[0],
-        supports_thinking,
-        &config.model_type,
-        Some(std::path::Path::new(".")), // repo root for override templates
-    )?
-    .with_special_tokens_in_content(
+    let special_content_allows_structural =
         super::content_specials::resolve_and_log(args.allow_special_tokens_in_content)?
-            .allows_structural(),
-    );
+            .allows_structural();
+    let (tokenizer, precomputed_artifacts) = match prepared_tokenizer.take() {
+        Some(prep) => {
+            let (tok, artifacts) = prep.into_parts();
+            (
+                tok.with_special_tokens_in_content(special_content_allows_structural),
+                Some(artifacts),
+            )
+        }
+        None => (
+            ChatTokenizer::from_model_dir(
+                &model_dir,
+                eos_tokens[0],
+                supports_thinking,
+                &config.model_type,
+                Some(std::path::Path::new(".")),
+            )?
+            .with_special_tokens_in_content(special_content_allows_structural),
+            None,
+        ),
+    };
 
     // REST retrieval draft store (ATLAS_REST_STORE). Validated against the
     // tokenizer just loaded; a fingerprint mismatch aborts startup.
@@ -1265,6 +1301,7 @@ pub(crate) fn load_model(
         &tokenizer,
         &mut eos_tokens,
         supports_thinking,
+        precomputed_artifacts,
     )?;
 
     // 7. Create scheduler channel + spawn scheduler
