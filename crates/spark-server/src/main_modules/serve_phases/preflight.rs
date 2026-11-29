@@ -525,13 +525,13 @@ pub(crate) fn preflight_reserve(
     super::validate_qwen4_prefill_geometry(config, resolved_prefill.prefill_budget)?;
     let prefill_budget = resolved_prefill.prefill_budget;
     let max_batch_tokens = resolved_prefill.max_batch_tokens;
-    let buffer_arena_bytes = spark_runtime::buffers::BufferSizes::from_config_with_fi_gdn(
+    spark_runtime::buffers::set_qwen4_fi_gdn_compiled(spark_model::qwen4_fi_gdn_compiled());
+    let buffer_arena_bytes = spark_runtime::buffers::BufferSizes::from_config(
         config,
         max_batch_tokens,
         args.max_seq_len,
         args.block_size,
         args.max_batch_size,
-        spark_model::qwen4_fi_gdn_compiled(),
     )?
     .total_bytes()?;
     let gdn_two_phase_bytes: usize = checked_gdn_two_phase_bytes(config, max_batch_tokens)?;
