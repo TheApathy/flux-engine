@@ -241,7 +241,6 @@ pub fn dense_dflash_compact_ssm_eligible(
         && config.linear_key_head_dim == 128
         && config.linear_value_head_dim == 128
         && std::env::var("ATLAS_SSM_GDN_LAZY").ok().as_deref() == Some("1")
-        && std::env::var("ATLAS_DFLASH_COMPACT_SSM").ok().as_deref() != Some("0")
         && std::env::var("ATLAS_DDTREE_TREE_AWARE_VERIFY")
             .ok()
             .as_deref()
