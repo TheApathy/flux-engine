@@ -62,13 +62,15 @@ impl RequestReceiver {
                         break;
                     }
                 }
+                // Closing precedes draining: `recv().await` waits for any
+                // concurrent `try_send` that already reserved a permit before
+                // `close()` to publish its item, then returns `None` once the
+                // channel is drained (even while `Sender`s remain alive).
+                rx.close();
+                while let Some(request) = rx.recv().await {
+                    reject(request);
+                }
             });
-            // Closing precedes draining: sends racing scheduler exit either
-            // land in this drain or fail as unavailable at HTTP admission.
-            rx.close();
-            while let Ok(request) = rx.try_recv() {
-                reject(request);
-            }
         });
         Self {
             pending,
