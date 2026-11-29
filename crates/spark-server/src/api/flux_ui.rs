@@ -557,7 +557,7 @@ const MISSION_CONTROL_HTML: &str = r##"<!DOCTYPE html>
           <div>
             <div class="title-row">
               <span class="brand-title">APATHY FLUX ENGINE</span>
-              <span id="ver-chip" class="chip chip-green mono">v1.0.3 · UNIFIED</span>
+              <span id="ver-chip" class="chip chip-green mono">v1.1.0 · UNIFIED</span>
               <span class="chip chip-cyan mono">0 REGISTER SPILLS</span>
               <a class="chip chip-gold mono" href="https://github.com/TheApathy/flux-engine" target="_blank" rel="noopener noreferrer" style="text-decoration:none" title="AGPL-3.0-only — Corresponding Source">AGPL-3.0 · Source ↗</a>
             </div>
@@ -715,7 +715,7 @@ function renderModes() {
   });
   grid.replaceChildren(...cards);
   const sel = modesData.modes.find(m => m.id === selectedId) || modesData.modes[0];
-  const imgTag = `v${modesData.version || '1.0.3'}`;
+  const imgTag = `v${modesData.version || '1.1.0'}`;
   if (sel) {
     document.getElementById('selected-cmd').textContent =
 `# 1. Zero-Flag Container Launch (${sel.id} mode)
