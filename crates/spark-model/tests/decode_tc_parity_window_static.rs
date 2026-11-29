@@ -85,11 +85,12 @@ fn every_decode_parity_route_goes_through_the_window_gated_predicate() {
 }
 
 /// Every model load (first boot and each swap) passes through
-/// `load_dflash_drafter`, which must configure the gate on both of its exits.
+/// `finish_load_dflash_drafter` (directly or via `load_dflash_drafter`), which
+/// must configure the gate on both of its exits.
 #[test]
 fn every_model_load_configures_the_parity_window() {
     let start = DRAFTER_LOAD
-        .find("pub(crate) fn load_dflash_drafter(")
+        .find("pub(crate) fn finish_load_dflash_drafter(")
         .expect("drafter loader");
     let end = DRAFTER_LOAD[start..]
         .find("\n}\n")
@@ -117,6 +118,17 @@ fn every_model_load_configures_the_parity_window() {
     assert!(body[exit..].contains("anyhow::ensure!(tc_parity_ar_reference_rows.is_none(),"));
     assert_eq!(body.matches("configure_decode_tc_parity(").count(), 2);
     assert!(body.contains(
-        "configure_decode_tc_parity(Some(spark_model::layers::dflash_head::effective_verify_rows(drafter_config.resolve_draft_count(args.dflash_gamma)?,),));"
+        "configure_decode_tc_parity(Some(spark_model::layers::dflash_head::effective_verify_rows(prepared.drafter_config.resolve_draft_count(args.dflash_gamma)?,),));"
     ));
+    // Verify legacy `load_dflash_drafter` delegates directly to `finish_load_dflash_drafter`.
+    let legacy_start = DRAFTER_LOAD
+        .find("pub(crate) fn load_dflash_drafter(")
+        .expect("legacy drafter loader");
+    let legacy_end = DRAFTER_LOAD[legacy_start..]
+        .find("\n}\n")
+        .map(|offset| legacy_start + offset)
+        .expect("end of legacy drafter loader");
+    assert!(
+        compact(&DRAFTER_LOAD[legacy_start..legacy_end]).contains("finish_load_dflash_drafter(")
+    );
 }

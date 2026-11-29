@@ -154,7 +154,7 @@ fn call_sites_pass_the_single_chunk_predicate_offset_and_prompt() {
         .split_whitespace()
         .collect();
     assert!(start.contains(
-        "initial_chunk_budget(max_prefill_tokens,max_batch_tokens,chunk_plan,!complete_all_chunks&&!active.is_empty(),model.is_mla(),prompt_len,)"
+        "initial_chunk_budget(max_prefill_tokens,max_batch_tokens,chunk_plan,super::deterministic_batch_route::prefill_chunk_sees_active_decode(det_batch,!complete_all_chunks&&!active.is_empty(),),model.is_mla(),prompt_len,)"
     ));
     let later: String = include_str!("phase_continue_prefills/run_standard.rs")
         .split_whitespace()
