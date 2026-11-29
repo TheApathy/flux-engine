@@ -597,7 +597,8 @@ __device__ __forceinline__ void v28_shared_down_2stage_impl(
     const int* __restrict__ expert_offsets, const int* __restrict__ sorted_token_ids,
     const oi640::Contract* __restrict__ contract, const oi640::Workspace* __restrict__ workspace,
     int* status, unsigned N_in, unsigned K_in,
-    const unsigned char* __restrict__ bt_gateup_dead, unsigned int* __restrict__ done_counters
+    const unsigned char* __restrict__ bt_gateup_dead, unsigned int* __restrict__ done_counters,
+    const float* __restrict__ gate_scalars = nullptr
 ) {
     using L = V28SharedDown2StageSmem;
     constexpr unsigned N = Shape::HIDDEN;
@@ -819,14 +820,18 @@ __device__ __forceinline__ void v28_shared_down_2stage_impl(
         for (int r = 0; r < 2; ++r) {
             if (r >= rt_active) break;
             const unsigned lr0 = warp_m + r * 16u + gid, lr1 = lr0 + 8u;
+            const float sc0 = (gate_scalars != nullptr && static_cast<int>(lr0) < valid_rows_e)
+                ? (s2a * __ldg(&gate_scalars[cta_m + lr0])) : s2a;
+            const float sc1 = (gate_scalars != nullptr && static_cast<int>(lr1) < valid_rows_e)
+                ? (s2a * __ldg(&gate_scalars[cta_m + lr1])) : s2a;
             #pragma unroll
             for (unsigned b = 0u; b < 2u; ++b) {
                 unsigned u0[4], u1[4];
                 #pragma unroll
                 for (int jj = 0; jj < 4; ++jj) {
                     const int j = 4 * static_cast<int>(b) + jj;
-                    u0[jj] = v28_pack_bf162(acc[r][j][0] * s2a, acc[r][j][1] * s2a);
-                    u1[jj] = v28_pack_bf162(acc[r][j][2] * s2a, acc[r][j][3] * s2a);
+                    u0[jj] = v28_pack_bf162(acc[r][j][0] * sc0, acc[r][j][1] * sc0);
+                    u1[jj] = v28_pack_bf162(acc[r][j][2] * sc1, acc[r][j][3] * sc1);
                 }
                 const unsigned col8 = warp_n + b * 32u + tig * 8u;
                 const uint4 w0 = v28_bf16_reg_quad(u0[0], u0[1], u0[2], u0[3], tig);
@@ -924,5 +929,20 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_shared_w4a8_gemm_k32_
     v28_shared_down_2stage_impl(aq, as, bt_down, sf_down, scale2_vals, C,
                                 expert_offsets, sorted_token_ids, contract, workspace, status, N, K,
                                 bt_gateup_dead, done_counters);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_shared_w4a8_gemm_k32_v28_2stage_gated(
+    const unsigned char* __restrict__ aq, const unsigned char* __restrict__ as,
+    const unsigned char* __restrict__ bt_down, const unsigned char* __restrict__ sf_down,
+    const float* __restrict__ scale2_vals, __nv_bfloat16* __restrict__ C,
+    const int* __restrict__ expert_offsets, const int* __restrict__ sorted_token_ids,
+    const oi640::Contract* __restrict__ contract, const oi640::Workspace* __restrict__ workspace,
+    int* status, unsigned int N, unsigned int K,
+    const unsigned char* __restrict__ bt_gateup_dead, unsigned int* __restrict__ done_counters,
+    const float* __restrict__ gate_scalars
+) {
+    v28_shared_down_2stage_impl(aq, as, bt_down, sf_down, scale2_vals, C,
+                                expert_offsets, sorted_token_ids, contract, workspace, status, N, K,
+                                bt_gateup_dead, done_counters, gate_scalars);
 }
 

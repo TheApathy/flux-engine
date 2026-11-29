@@ -21,6 +21,12 @@ use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 use super::*;
 
 pub(super) const SELECTOR: &str = "ATLAS_QWEN4_PREFILL_GDN_FI";
+pub(crate) const TC_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_GDN_TC";
+const NATIVE_TC_MODULE: &str = "qwen4_gdn_chunk_tc";
+const NATIVE_TC_F16_NVFP4_SYMBOL: &str = "qwen4_gdn_chunk_tc_f16_nvfp4";
+const NATIVE_TC_F16_NVFP4_CONV_SYMBOL: &str = "qwen4_gdn_chunk_tc_f16_nvfp4_conv";
+const NATIVE_TC_SMEM_BYTES: u32 = 95_488;
+const NATIVE_TC_THREADS: u32 = 512;
 
 #[cfg(atlas_fi_gdn)]
 type BridgeFn = unsafe extern "C" fn(
@@ -109,16 +115,9 @@ mod ffi {
     }
 }
 
-/// 16-bit format of q/k/v/o across the FlashInfer kernel boundary.
+/// 16-bit format of q/k/v/o across the chunked GDN kernel boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum FiDtype {
-    #[cfg_attr(
-        not(atlas_fi_gdn),
-        expect(
-            dead_code,
-            reason = "only constructed when cfg(atlas_fi_gdn) is enabled"
-        )
-    )]
     Bf16,
     F16,
 }
@@ -131,6 +130,13 @@ impl FiDtype {
         }
     }
 
+    const fn native_tc_symbol(self) -> &'static str {
+        match self {
+            Self::Bf16 => "qwen4_gdn_chunk_tc_bf16",
+            Self::F16 => "qwen4_gdn_chunk_tc_f16",
+        }
+    }
+
     #[cfg(atlas_fi_gdn)]
     fn bridge(self) -> BridgeFn {
         match self {
@@ -140,34 +146,256 @@ impl FiDtype {
     }
 }
 
-#[cfg(atlas_fi_gdn)]
-pub(super) fn dtype() -> Option<FiDtype> {
-    static SEL: std::sync::OnceLock<Option<FiDtype>> = std::sync::OnceLock::new();
-    *SEL.get_or_init(|| match std::env::var(SELECTOR).ok().as_deref() {
-        Some("1") => Some(FiDtype::Bf16),
-        Some("2") => Some(FiDtype::F16),
-        _ => None,
-    })
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeTcPolicy {
+    Auto,
+    Enabled,
+    Disabled,
 }
 
-#[cfg(not(atlas_fi_gdn))]
-pub(super) fn dtype() -> Option<FiDtype> {
-    static WARNED: std::sync::Once = std::sync::Once::new();
-    if matches!(
-        std::env::var(SELECTOR).ok().as_deref(),
-        Some("1") | Some("2")
-    ) {
-        WARNED.call_once(|| {
-            tracing::warn!(
-                "{SELECTOR} requested, but this build was compiled without FlashInfer GDN AOT objects (cfg(atlas_fi_gdn) disabled); falling back to native CUDA GDN prefill"
-            );
-        });
+fn parse_native_tc_policy(raw: Option<&str>) -> NativeTcPolicy {
+    match raw.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("no") =>
+        {
+            NativeTcPolicy::Disabled
+        }
+        Some(v)
+            if v == "1"
+                || v.eq_ignore_ascii_case("true")
+                || v.eq_ignore_ascii_case("on")
+                || v.eq_ignore_ascii_case("yes") =>
+        {
+            NativeTcPolicy::Enabled
+        }
+        _ => NativeTcPolicy::Auto,
     }
-    None
+}
+
+fn native_tc_policy() -> NativeTcPolicy {
+    static POL: std::sync::OnceLock<NativeTcPolicy> = std::sync::OnceLock::new();
+    *POL.get_or_init(|| parse_native_tc_policy(std::env::var(TC_SELECTOR).ok().as_deref()))
+}
+
+/// True when the native clean-room Tensor-Core Chunk-WY GDN CUDA kernel is
+/// eligible to execute 16-bit chunked GDN prefill.
+///
+/// Auto-enabled on CUDA builds without FlashInfer GDN AOT objects (can be
+/// forced on/off via `ATLAS_QWEN4_PREFILL_GDN_TC=1|0`).
+pub(crate) fn native_tc_gdn_enabled() -> bool {
+    match native_tc_policy() {
+        NativeTcPolicy::Enabled => true,
+        NativeTcPolicy::Disabled => false,
+        NativeTcPolicy::Auto => !cfg!(atlas_fi_gdn) && !cfg!(target_os = "macos"),
+    }
+}
+
+/// True when chunked GDN prefill dispatches to the native Tensor-Core Chunk-WY
+/// CUDA kernel rather than external FlashInfer GDN AOT objects.
+pub(super) fn use_native_tc() -> bool {
+    if cfg!(atlas_fi_gdn) {
+        matches!(native_tc_policy(), NativeTcPolicy::Enabled)
+    } else {
+        native_tc_gdn_enabled()
+    }
+}
+
+pub(super) fn dtype() -> Option<FiDtype> {
+    static SEL: std::sync::OnceLock<Option<FiDtype>> = std::sync::OnceLock::new();
+    *SEL.get_or_init(|| {
+        let env_fi = std::env::var(SELECTOR).ok();
+        let parsed = match env_fi.as_deref() {
+            Some("1") => Some(FiDtype::Bf16),
+            Some("2") => Some(FiDtype::F16),
+            _ => None,
+        };
+        if cfg!(atlas_fi_gdn) || native_tc_gdn_enabled() {
+            if let Some(dt) = parsed {
+                return Some(dt);
+            }
+            if matches!(native_tc_policy(), NativeTcPolicy::Enabled) {
+                return Some(FiDtype::F16);
+            }
+            return None;
+        }
+        if parsed.is_some() {
+            tracing::warn!(
+                "{SELECTOR} requested, but neither FlashInfer GDN AOT objects nor native TC GDN ({TC_SELECTOR}) are active; falling back to FP32 CUDA GDN prefill"
+            );
+        }
+        None
+    })
 }
 
 pub(super) fn selected() -> bool {
     dtype().is_some()
+}
+
+fn native_tc_kernel_by_sym(gpu: &dyn GpuBackend, sym: &str) -> Result<KernelHandle> {
+    let k = gpu.kernel(NATIVE_TC_MODULE, sym).map_err(|e| {
+        anyhow::anyhow!("{TC_SELECTOR}: {NATIVE_TC_MODULE}::{sym} unavailable: {e}")
+    })?;
+    gpu.set_kernel_max_dynamic_shared_memory(k, NATIVE_TC_SMEM_BYTES)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{TC_SELECTOR}: failed to set {NATIVE_TC_SMEM_BYTES} B dynamic smem on {sym}: {e}"
+            )
+        })?;
+    Ok(k)
+}
+
+fn native_tc_kernel(gpu: &dyn GpuBackend, dtype: FiDtype) -> Result<KernelHandle> {
+    native_tc_kernel_by_sym(gpu, dtype.native_tc_symbol())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_native_tc_chunk_f16_nvfp4(
+    gpu: &dyn GpuBackend,
+    qkv: DevicePtr,
+    gate_in: DevicePtr,
+    beta_in: DevicePtr,
+    h_state: DevicePtr,
+    num_tokens: usize,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    conv_dim: u32,
+    z_base: DevicePtr,
+    norm_weight: DevicePtr,
+    packed_out: DevicePtr,
+    scale_out: DevicePtr,
+    alpha_out: DevicePtr,
+    weight_scale_2: f32,
+    norm_eps: f32,
+    z_stride: u32,
+    row_offset: usize,
+    total_rows: usize,
+    stream: u64,
+) -> Result<()> {
+    let k = native_tc_kernel_by_sym(gpu, NATIVE_TC_F16_NVFP4_SYMBOL)?;
+    KernelLaunch::new(gpu, k)
+        .grid([num_v_heads, 1, 1])
+        .block([NATIVE_TC_THREADS, 1, 1])
+        .shared_mem(NATIVE_TC_SMEM_BYTES)
+        .arg_ptr(qkv)
+        .arg_ptr(gate_in)
+        .arg_ptr(beta_in)
+        .arg_ptr(h_state)
+        .arg_u32(u32::try_from(num_tokens)?)
+        .arg_u32(num_k_heads)
+        .arg_u32(num_v_heads)
+        .arg_u32(conv_dim)
+        .arg_ptr(z_base)
+        .arg_ptr(norm_weight)
+        .arg_ptr(packed_out)
+        .arg_ptr(scale_out)
+        .arg_ptr(alpha_out)
+        .arg_f32(weight_scale_2)
+        .arg_f32(norm_eps)
+        .arg_u32(z_stride)
+        .arg_u32(u32::try_from(row_offset)?)
+        .arg_u32(u32::try_from(total_rows)?)
+        .launch(stream)?;
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "SSM_PREFILL_GDN_NATIVE_TC_FUSED_NVFP4_ENGAGED selector={TC_SELECTOR} kernel={NATIVE_TC_F16_NVFP4_SYMBOL} nk={num_k_heads} nv={num_v_heads} strip_rows={num_tokens} total_rows={total_rows} smem={NATIVE_TC_SMEM_BYTES}",
+        );
+    });
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_native_tc_chunk_f16_nvfp4_conv(
+    gpu: &dyn GpuBackend,
+    raw_qkvz: DevicePtr,
+    conv_state: DevicePtr,
+    conv_weight: DevicePtr,
+    conv_bias: DevicePtr,
+    gate_in: DevicePtr,
+    beta_in: DevicePtr,
+    h_state: DevicePtr,
+    num_tokens: usize,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    qkvz_stride: u32,
+    norm_weight: DevicePtr,
+    packed_out: DevicePtr,
+    scale_out: DevicePtr,
+    alpha_out: DevicePtr,
+    weight_scale_2: f32,
+    norm_eps: f32,
+    l2_eps: f32,
+    stream: u64,
+) -> Result<()> {
+    let k = native_tc_kernel_by_sym(gpu, NATIVE_TC_F16_NVFP4_CONV_SYMBOL)?;
+    KernelLaunch::new(gpu, k)
+        .grid([num_v_heads, 1, 1])
+        .block([NATIVE_TC_THREADS, 1, 1])
+        .shared_mem(NATIVE_TC_SMEM_BYTES)
+        .arg_ptr(raw_qkvz)
+        .arg_ptr(conv_state)
+        .arg_ptr(conv_weight)
+        .arg_ptr(conv_bias)
+        .arg_ptr(gate_in)
+        .arg_ptr(beta_in)
+        .arg_ptr(h_state)
+        .arg_u32(u32::try_from(num_tokens)?)
+        .arg_u32(num_k_heads)
+        .arg_u32(num_v_heads)
+        .arg_u32(qkvz_stride)
+        .arg_ptr(norm_weight)
+        .arg_ptr(packed_out)
+        .arg_ptr(scale_out)
+        .arg_ptr(alpha_out)
+        .arg_f32(weight_scale_2)
+        .arg_f32(norm_eps)
+        .arg_f32(l2_eps)
+        .launch(stream)?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_native_tc_chunk(
+    gpu: &dyn GpuBackend,
+    dtype: FiDtype,
+    qkv: DevicePtr,
+    gate_in: DevicePtr,
+    beta_in: DevicePtr,
+    output: DevicePtr,
+    h_state: DevicePtr,
+    num_tokens: usize,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    conv_dim: u32,
+    stream: u64,
+) -> Result<()> {
+    let k = native_tc_kernel(gpu, dtype)?;
+    KernelLaunch::new(gpu, k)
+        .grid([num_v_heads, 1, 1])
+        .block([NATIVE_TC_THREADS, 1, 1])
+        .shared_mem(NATIVE_TC_SMEM_BYTES)
+        .arg_ptr(qkv)
+        .arg_ptr(gate_in)
+        .arg_ptr(beta_in)
+        .arg_ptr(output)
+        .arg_ptr(h_state)
+        .arg_u32(u32::try_from(num_tokens)?)
+        .arg_u32(num_k_heads)
+        .arg_u32(num_v_heads)
+        .arg_u32(conv_dim)
+        .launch(stream)?;
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "SSM_PREFILL_GDN_NATIVE_TC_ENGAGED selector={TC_SELECTOR} kernel={} dtype={} nk={num_k_heads} nv={num_v_heads} rows={num_tokens} smem={NATIVE_TC_SMEM_BYTES}",
+            dtype.native_tc_symbol(),
+            dtype.name(),
+        );
+    });
+    Ok(())
 }
 
 /// Default strip height (8 x 64 exact FlashInfer GDN chunks) for strip-mined
@@ -413,54 +641,61 @@ const fn bridge_bytes(rows: usize) -> usize {
     rows * 48 * 4 * 2 + 2 * 48 * 128 * 128 * 4 + 48 * 128 + 16
 }
 
-#[cfg(atlas_fi_gdn)]
 fn invoke_reserve(dtype: FiDtype, max_rows: usize) -> Result<(&'static str, usize)> {
-    use super::qwen4_gdn_norm_fp8::{Mode, mode};
-    let (bridge, reserve, reserve_rows): (&str, unsafe extern "C" fn(i64) -> i32, usize) =
-        match (dtype, mode()) {
-            (FiDtype::F16, Ok(Some(Mode::FiStatic))) => (
-                "f16_nf8",
-                ffi::atlas_gdn_fi_sm121a_prefill_f16_nf8_reserve,
-                max_rows,
-            ),
-            (FiDtype::F16, Ok(Some(Mode::Static)))
-                if nf8_strip_enabled()
-                    && conv_v3_selected()
-                    && std::env::var_os("ATLAS_QWEN4_GDN_FI_DUMP_DIR").is_none() =>
-            {
-                let (_, max_strip_rows) = strip_rows_config();
-                (
+    if use_native_tc() {
+        return Ok(("native_tc", 0));
+    }
+    #[cfg(atlas_fi_gdn)]
+    {
+        use super::qwen4_gdn_norm_fp8::{Mode, mode};
+        let (bridge, reserve, reserve_rows): (&str, unsafe extern "C" fn(i64) -> i32, usize) =
+            match (dtype, mode()) {
+                (FiDtype::F16, Ok(Some(Mode::FiStatic))) => (
                     "f16_nf8",
                     ffi::atlas_gdn_fi_sm121a_prefill_f16_nf8_reserve,
-                    max_rows.min(max_strip_rows),
-                )
-            }
-            (FiDtype::F16, _) => (
-                "f16",
-                ffi::atlas_gdn_fi_sm121a_prefill_f16_reserve,
-                max_rows,
-            ),
-            (FiDtype::Bf16, _) => ("bf16", ffi::atlas_gdn_fi_sm121a_prefill_reserve, max_rows),
-        };
-    let tokens = i64::try_from(reserve_rows)?;
-    // SAFETY: the reserve entry only allocates and initialises the bridge's own
-    // buffers under its mutex; no caller pointer crosses.
-    let rc = unsafe { reserve(tokens) };
-    ensure!(
-        rc == 0,
-        "{SELECTOR}: {bridge} bridge reserve failed rc={rc} rows={reserve_rows}"
-    );
-    Ok((bridge, reserve_rows))
+                    max_rows,
+                ),
+                (FiDtype::F16, Ok(Some(Mode::Static)))
+                    if nf8_strip_enabled()
+                        && conv_v3_selected()
+                        && std::env::var_os("ATLAS_QWEN4_GDN_FI_DUMP_DIR").is_none() =>
+                {
+                    let (_, max_strip_rows) = strip_rows_config();
+                    (
+                        "f16_nf8",
+                        ffi::atlas_gdn_fi_sm121a_prefill_f16_nf8_reserve,
+                        max_rows.min(max_strip_rows),
+                    )
+                }
+                (FiDtype::F16, _) => (
+                    "f16",
+                    ffi::atlas_gdn_fi_sm121a_prefill_f16_reserve,
+                    max_rows,
+                ),
+                (FiDtype::Bf16, _) => ("bf16", ffi::atlas_gdn_fi_sm121a_prefill_reserve, max_rows),
+            };
+        let tokens = i64::try_from(reserve_rows)?;
+        // SAFETY: the reserve entry only allocates and initialises the bridge's own
+        // buffers under its mutex; no caller pointer crosses.
+        let rc = unsafe { reserve(tokens) };
+        ensure!(
+            rc == 0,
+            "{SELECTOR}: {bridge} bridge reserve failed rc={rc} rows={reserve_rows}"
+        );
+        Ok((bridge, reserve_rows))
+    }
+    #[cfg(not(atlas_fi_gdn))]
+    {
+        let _ = (dtype, max_rows);
+        anyhow::bail!("{SELECTOR}: FlashInfer GDN AOT bridge is not available in this build")
+    }
 }
 
-#[cfg(not(atlas_fi_gdn))]
-fn invoke_reserve(_dtype: FiDtype, _max_rows: usize) -> Result<(&'static str, usize)> {
-    anyhow::bail!("{SELECTOR}: FlashInfer GDN AOT bridge is not available in this build")
-}
-
-#[cfg(atlas_fi_gdn)]
 #[allow(clippy::too_many_arguments)]
 fn invoke_prefill(
+    gpu: &dyn GpuBackend,
+    num_k_heads: u32,
+    num_v_heads: u32,
     dtype: FiDtype,
     qkv: DevicePtr,
     gates: DevicePtr,
@@ -475,75 +710,108 @@ fn invoke_prefill(
     eps: f32,
     stream: u64,
 ) -> Result<()> {
-    let ptr = |p: DevicePtr| p.0 as usize as *mut core::ffi::c_void;
-    let rc = if let Some((out8, scale_out)) = nf8 {
-        // `Some`: the store warps write the gated norm as static-scale
-        // e4m3 rows into `out8` (scale at `scale_out`); `normed` is unused.
+    if use_native_tc() {
         ensure!(
-            dtype == FiDtype::F16,
-            "{SELECTOR}: the norm-fp8 FI export is FP16 only (=2)"
+            nf8.is_none(),
+            "{TC_SELECTOR}: fused nf8 store-warp path requires FlashInfer GDN AOT bridge"
         );
-        // SAFETY: live device buffers sized by the caller's ensure! checks;
-        // z rows are the Z columns of `deinterleaved` (stride QKVZ), out8
-        // holds rows x VALUE_DIM bytes, scale_out 4.
-        unsafe {
-            ffi::atlas_gdn_fi_sm121a_prefill_f16_nf8(
-                ptr(qkv),
-                ptr(gates),
-                ptr(gdn_out),
-                ptr(h_state),
-                i32::try_from(rows)?,
-                conv_dim_arg,
-                ptr(z_base),
-                z_stride,
-                ptr(norm_weight),
-                ptr(out8),
-                ptr(scale_out),
-                eps,
-                stream as usize as *mut core::ffi::c_void,
+        let (conv_dim, gate_in, beta_in) = if conv_dim_arg < 0 {
+            (
+                (-conv_dim_arg) as u32,
+                gates,
+                gates.offset(rows * num_v_heads as usize * 4),
             )
-        }
-    } else {
-        let bridge = dtype.bridge();
-        // SAFETY: live device buffers sized by the caller's ensure! checks and
-        // the exact-route preflight; the bridge only enqueues work on `stream`.
-        unsafe {
-            bridge(
-                ptr(qkv),
-                ptr(gates),
-                ptr(gdn_out),
-                ptr(h_state),
-                i32::try_from(rows)?,
-                conv_dim_arg,
-                stream as usize as *mut core::ffi::c_void,
-            )
-        }
-    };
-    ensure!(
-        rc == 0,
-        "{SELECTOR}: atlas_gdn_fi_sm121a_prefill failed rc={rc} rows={rows}"
-    );
-    Ok(())
-}
-
-#[cfg(not(atlas_fi_gdn))]
-#[allow(clippy::too_many_arguments)]
-fn invoke_prefill(
-    _dtype: FiDtype,
-    _qkv: DevicePtr,
-    _gates: DevicePtr,
-    _gdn_out: DevicePtr,
-    _h_state: DevicePtr,
-    _rows: usize,
-    _conv_dim_arg: i32,
-    _z_base: DevicePtr,
-    _z_stride: i64,
-    _norm_weight: DevicePtr,
-    _nf8: Option<(DevicePtr, DevicePtr)>,
-    _eps: f32,
-    _stream: u64,
-) -> Result<()> {
-    anyhow::bail!("{SELECTOR}: FlashInfer GDN AOT bridge is not available in this build")
+        } else {
+            (conv_dim_arg as u32, gates, DevicePtr::NULL)
+        };
+        return launch_native_tc_chunk(
+            gpu,
+            dtype,
+            qkv,
+            gate_in,
+            beta_in,
+            gdn_out,
+            h_state,
+            rows,
+            num_k_heads,
+            num_v_heads,
+            conv_dim,
+            stream,
+        );
+    }
+    #[cfg(atlas_fi_gdn)]
+    {
+        let _ = (gpu, num_k_heads, num_v_heads);
+        let ptr = |p: DevicePtr| p.0 as usize as *mut core::ffi::c_void;
+        let rc = if let Some((out8, scale_out)) = nf8 {
+            ensure!(
+                dtype == FiDtype::F16,
+                "{SELECTOR}: the norm-fp8 FI export is FP16 only (=2)"
+            );
+            // SAFETY: live device buffers sized by the caller's ensure! checks;
+            // z rows are the Z columns of `deinterleaved` (stride QKVZ), out8
+            // holds rows x VALUE_DIM bytes, scale_out 4.
+            unsafe {
+                ffi::atlas_gdn_fi_sm121a_prefill_f16_nf8(
+                    ptr(qkv),
+                    ptr(gates),
+                    ptr(gdn_out),
+                    ptr(h_state),
+                    i32::try_from(rows)?,
+                    conv_dim_arg,
+                    ptr(z_base),
+                    z_stride,
+                    ptr(norm_weight),
+                    ptr(out8),
+                    ptr(scale_out),
+                    eps,
+                    stream as usize as *mut core::ffi::c_void,
+                )
+            }
+        } else {
+            let bridge = dtype.bridge();
+            // SAFETY: live device buffers sized by the caller's ensure! checks and
+            // the exact-route preflight; the bridge only enqueues work on `stream`.
+            unsafe {
+                bridge(
+                    ptr(qkv),
+                    ptr(gates),
+                    ptr(gdn_out),
+                    ptr(h_state),
+                    i32::try_from(rows)?,
+                    conv_dim_arg,
+                    stream as usize as *mut core::ffi::c_void,
+                )
+            }
+        };
+        ensure!(
+            rc == 0,
+            "{SELECTOR}: atlas_gdn_fi_sm121a_prefill failed rc={rc} rows={rows}"
+        );
+        Ok(())
+    }
+    #[cfg(not(atlas_fi_gdn))]
+    {
+        let _ = (
+            gpu,
+            num_k_heads,
+            num_v_heads,
+            dtype,
+            qkv,
+            gates,
+            gdn_out,
+            h_state,
+            rows,
+            conv_dim_arg,
+            z_base,
+            z_stride,
+            norm_weight,
+            nf8,
+            eps,
+            stream,
+        );
+        anyhow::bail!("{SELECTOR}: FlashInfer GDN AOT bridge is not available in this build")
+    }
 }
 
 #[cfg(atlas_fi_gdn)]
@@ -622,9 +890,11 @@ fn invoke_prefill_f16_nf8_strip(
     anyhow::bail!("{SELECTOR}: FlashInfer GDN AOT bridge is not available in this build")
 }
 
-#[cfg(atlas_fi_gdn)]
 #[allow(clippy::too_many_arguments)]
 fn invoke_prefill_f16_strip(
+    gpu: &dyn GpuBackend,
+    num_k_heads: u32,
+    num_v_heads: u32,
     qkv_strip: DevicePtr,
     gate_in: DevicePtr,
     beta_in: DevicePtr,
@@ -637,45 +907,67 @@ fn invoke_prefill_f16_strip(
     strip_flags: i32,
     stream: u64,
 ) -> Result<()> {
-    let ptr = |p: DevicePtr| p.0 as usize as *mut core::ffi::c_void;
-    // SAFETY: device buffers are live, aligned, and sized for `ns <= max_strip_rows`
-    // by the caller; the bridge only enqueues GPU work on `stream`.
-    let rc = unsafe {
-        ffi::atlas_gdn_fi_sm121a_prefill_f16_strip(
-            ptr(qkv_strip),
-            ptr(gate_in),
-            ptr(beta_in),
-            ptr(gdn_out_strip),
-            ptr(h_state),
-            ns as i32,
+    if use_native_tc() {
+        return launch_native_tc_chunk(
+            gpu,
+            FiDtype::F16,
+            qkv_strip,
+            gate_in,
+            beta_in,
+            gdn_out_strip,
+            h_state,
+            ns,
+            num_k_heads,
+            num_v_heads,
+            u32::try_from(conv_dim)?,
+            stream,
+        );
+    }
+    #[cfg(atlas_fi_gdn)]
+    {
+        let _ = (gpu, num_k_heads, num_v_heads);
+        let ptr = |p: DevicePtr| p.0 as usize as *mut core::ffi::c_void;
+        // SAFETY: device buffers are live, aligned, and sized for `ns <= max_strip_rows`
+        // by the caller; the bridge only enqueues GPU work on `stream`.
+        let rc = unsafe {
+            ffi::atlas_gdn_fi_sm121a_prefill_f16_strip(
+                ptr(qkv_strip),
+                ptr(gate_in),
+                ptr(beta_in),
+                ptr(gdn_out_strip),
+                ptr(h_state),
+                ns as i32,
+                conv_dim,
+                strip_flags,
+                stream as usize as *mut core::ffi::c_void,
+            )
+        };
+        ensure!(
+            rc == 0,
+            "{SELECTOR}: atlas_gdn_fi_sm121a_prefill_f16_strip failed rc={rc} r0={r0} ns={ns} rows={rows}"
+        );
+        Ok(())
+    }
+    #[cfg(not(atlas_fi_gdn))]
+    {
+        let _ = (
+            gpu,
+            num_k_heads,
+            num_v_heads,
+            qkv_strip,
+            gate_in,
+            beta_in,
+            gdn_out_strip,
+            h_state,
+            ns,
+            r0,
+            rows,
             conv_dim,
             strip_flags,
-            stream as usize as *mut core::ffi::c_void,
-        )
-    };
-    ensure!(
-        rc == 0,
-        "{SELECTOR}: atlas_gdn_fi_sm121a_prefill_f16_strip failed rc={rc} r0={r0} ns={ns} rows={rows}"
-    );
-    Ok(())
-}
-
-#[cfg(not(atlas_fi_gdn))]
-#[allow(clippy::too_many_arguments)]
-fn invoke_prefill_f16_strip(
-    _qkv_strip: DevicePtr,
-    _gate_in: DevicePtr,
-    _beta_in: DevicePtr,
-    _gdn_out_strip: DevicePtr,
-    _h_state: DevicePtr,
-    _ns: usize,
-    _r0: usize,
-    _rows: usize,
-    _conv_dim: i32,
-    _strip_flags: i32,
-    _stream: u64,
-) -> Result<()> {
-    anyhow::bail!("{SELECTOR}: FlashInfer GDN AOT bridge is not available in this build")
+            stream,
+        );
+        anyhow::bail!("{SELECTOR}: FlashInfer GDN AOT bridge is not available in this build")
+    }
 }
 
 /// Load-time sizing of the bridge the prefill calls (the norm-fp8 FP16 export
@@ -1014,6 +1306,9 @@ impl Qwen3SsmLayer {
             s.conv_dim as i32
         };
         invoke_prefill(
+            ctx.gpu,
+            s.nk as u32,
+            s.nv as u32,
             dtype,
             qkv,
             gates,
@@ -1253,6 +1548,7 @@ impl Qwen3SsmLayer {
         // Preferred path: fused `f16_nf8_strip` (eliminates `gdn_out_strip` and all
         // `quant_v2_strip` launches; supports TP=1/TP=2 and all rows > 64).
         if nf8_strip_enabled()
+            && !use_native_tc()
             && conv_v3_selected()
             && rows > super::qwen4_gdn_fi_policy::SHORT_FALLBACK_MAX_ROWS
         {
@@ -1425,7 +1721,73 @@ impl Qwen3SsmLayer {
             None
         };
 
-        if let Some((layout, ov)) = ping_pong {
+        let fused_tc_nvfp4 = use_native_tc()
+            && matches!(target, StripOutTarget::Nvfp4 { .. })
+            && std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4")
+                .ok()
+                .as_deref()
+                != Some("0");
+        let fused_tc_nvfp4_conv = fused_tc_nvfp4
+            && std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV")
+                .ok()
+                .as_deref()
+                != Some("0");
+
+        if fused_tc_nvfp4_conv
+            && let StripOutTarget::Nvfp4 {
+                a_packed,
+                a_scale,
+                alpha_dev,
+                weight_scale_2,
+                ..
+            } = target
+        {
+            let gate_in = gates;
+            let beta_in = if planar {
+                gates.offset(rows * 48 * 4)
+            } else {
+                DevicePtr::NULL
+            };
+            launch_native_tc_chunk_f16_nvfp4_conv(
+                ctx.gpu,
+                deinterleaved,
+                state.conv_state,
+                self.ssm.conv1d.weight,
+                DevicePtr::NULL,
+                gate_in,
+                beta_in,
+                state.h_state,
+                rows,
+                ctx.config.linear_num_key_heads as u32,
+                ctx.config.linear_num_value_heads as u32,
+                Plan::QKVZ as u32,
+                self.ssm.norm.weight,
+                a_packed,
+                a_scale,
+                alpha_dev,
+                weight_scale_2,
+                eps,
+                1e-6,
+                stream,
+            )?;
+            let k_base = kernels(ctx.gpu, FiDtype::F16)?;
+            KernelLaunch::new(ctx.gpu, k_base.conv_commit)
+                .grid([div_ceil(Plan::CONV_DIM as u32, 256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(state.conv_state)
+                .arg_ptr(deinterleaved)
+                .arg_u32(rows_u32)
+                .arg_u32(Plan::CONV_DIM as u32)
+                .arg_u32(4)
+                .arg_u32(Plan::QKVZ as u32)
+                .launch(stream)?;
+            static FUSED_CONV_LOGGED: std::sync::Once = std::sync::Once::new();
+            FUSED_CONV_LOGGED.call_once(|| {
+                tracing::info!(
+                    "GDN_PREFILL_TC_FUSED_CONV_NVFP4_ENGAGED rows={rows} single_launch=true"
+                );
+            });
+        } else if let Some((layout, ov)) = ping_pong {
             let (r0_0, ns_0) = strips[0];
             conv_strip_k.launch(
                 ctx.gpu,
@@ -1472,52 +1834,95 @@ impl Qwen3SsmLayer {
                 } else {
                     DevicePtr::NULL
                 };
-                let strip_flags = i32::from(first_strip) | (i32::from(last_strip) << 1);
-                invoke_prefill_f16_strip(
-                    layout.slot_qkv[cur],
-                    gate_in,
-                    beta_in,
-                    layout.slot_out[cur],
-                    state.h_state,
-                    ns,
-                    r0,
-                    rows,
-                    Plan::CONV_DIM as i32,
-                    strip_flags,
-                    stream,
-                )?;
+                if fused_tc_nvfp4
+                    && let StripOutTarget::Nvfp4 {
+                        a_packed,
+                        a_scale,
+                        alpha_dev,
+                        weight_scale_2,
+                        ..
+                    } = target
+                {
+                    let alpha_arg = if last_strip {
+                        alpha_dev
+                    } else {
+                        DevicePtr::NULL
+                    };
+                    launch_native_tc_chunk_f16_nvfp4(
+                        ctx.gpu,
+                        layout.slot_qkv[cur],
+                        gate_in,
+                        beta_in,
+                        state.h_state,
+                        ns,
+                        ctx.config.linear_num_key_heads as u32,
+                        ctx.config.linear_num_value_heads as u32,
+                        Plan::CONV_DIM as u32,
+                        z_base.offset(r0 * Plan::QKVZ * 2),
+                        self.ssm.norm.weight,
+                        a_packed,
+                        a_scale,
+                        alpha_arg,
+                        weight_scale_2,
+                        eps,
+                        Plan::QKVZ as u32,
+                        r0,
+                        rows,
+                        stream,
+                    )?;
+                } else {
+                    let strip_flags = i32::from(first_strip) | (i32::from(last_strip) << 1);
+                    invoke_prefill_f16_strip(
+                        ctx.gpu,
+                        ctx.config.linear_num_key_heads as u32,
+                        ctx.config.linear_num_value_heads as u32,
+                        layout.slot_qkv[cur],
+                        gate_in,
+                        beta_in,
+                        layout.slot_out[cur],
+                        state.h_state,
+                        ns,
+                        r0,
+                        rows,
+                        Plan::CONV_DIM as i32,
+                        strip_flags,
+                        stream,
+                    )?;
+                }
                 if s_idx + 1 < num_strips {
                     ctx.gpu.record_event(ov.fi_done[cur], stream)?;
                 }
 
                 // While 48-CTA `fi_gdn(s_idx)` runs on `stream`, execute `quant(s_idx - 1)`
-                // followed by `conv(s_idx + 1)` on `ov.side_stream` across the 140 idle SMs
-                // using the opposite ping-pong buffer slot `(s_idx - 1) & 1 == (s_idx + 1) & 1`.
-                if s_idx > 0 {
+                // (unless already fused into `tc_gdn`) followed by `conv(s_idx + 1)` on
+                // `ov.side_stream` across idle SMs using the opposite ping-pong buffer slot.
+                if s_idx > 0 && (!fused_tc_nvfp4 || s_idx + 1 < num_strips) {
                     let prev = (s_idx - 1) & 1;
-                    let (prev_r0, prev_ns) = strips[s_idx - 1];
                     ctx.gpu
                         .stream_wait_event(ov.side_stream, ov.fi_done[prev])?;
-                    join_guard.mark_launched();
-                    launch_strip_quant(
-                        ctx.gpu,
-                        &target,
-                        StripQuantLaunch {
-                            qkv_strip: layout.slot_qkv[prev],
-                            gdn_out_strip: layout.slot_out[prev],
-                            z_row: z_base.offset(prev_r0 * Plan::QKVZ * 2),
-                            norm_weight: self.ssm.norm.weight,
-                            row_offset: prev_r0,
-                            strip_rows: prev_ns,
-                            total_rows: rows,
-                            value_dim: kd,
-                            eps,
-                            l2_discard,
-                            last_strip: false,
-                            allow_early_scale_write: false,
-                        },
-                        ov.side_stream,
-                    )?;
+                    if !fused_tc_nvfp4 {
+                        let (prev_r0, prev_ns) = strips[s_idx - 1];
+                        join_guard.mark_launched();
+                        launch_strip_quant(
+                            ctx.gpu,
+                            &target,
+                            StripQuantLaunch {
+                                qkv_strip: layout.slot_qkv[prev],
+                                gdn_out_strip: layout.slot_out[prev],
+                                z_row: z_base.offset(prev_r0 * Plan::QKVZ * 2),
+                                norm_weight: self.ssm.norm.weight,
+                                row_offset: prev_r0,
+                                strip_rows: prev_ns,
+                                total_rows: rows,
+                                value_dim: kd,
+                                eps,
+                                l2_discard,
+                                last_strip: false,
+                                allow_early_scale_write: false,
+                            },
+                            ov.side_stream,
+                        )?;
+                    }
                 }
                 if s_idx + 1 < num_strips {
                     let next = (s_idx + 1) & 1;
@@ -1548,32 +1953,34 @@ impl Qwen3SsmLayer {
             // quant and `ssm.out_proj` GEMM.
             join_guard.join()?;
 
-            let last_idx = num_strips - 1;
-            let (last_r0, last_ns) = strips[last_idx];
-            launch_strip_quant(
-                ctx.gpu,
-                &target,
-                StripQuantLaunch {
-                    qkv_strip: layout.slot_qkv[last_idx & 1],
-                    gdn_out_strip: layout.slot_out[last_idx & 1],
-                    z_row: z_base.offset(last_r0 * Plan::QKVZ * 2),
-                    norm_weight: self.ssm.norm.weight,
-                    row_offset: last_r0,
-                    strip_rows: last_ns,
-                    total_rows: rows,
-                    value_dim: kd,
-                    eps,
-                    l2_discard,
-                    last_strip: true,
-                    allow_early_scale_write: false,
-                },
-                stream,
-            )?;
+            if !fused_tc_nvfp4 {
+                let last_idx = num_strips - 1;
+                let (last_r0, last_ns) = strips[last_idx];
+                launch_strip_quant(
+                    ctx.gpu,
+                    &target,
+                    StripQuantLaunch {
+                        qkv_strip: layout.slot_qkv[last_idx & 1],
+                        gdn_out_strip: layout.slot_out[last_idx & 1],
+                        z_row: z_base.offset(last_r0 * Plan::QKVZ * 2),
+                        norm_weight: self.ssm.norm.weight,
+                        row_offset: last_r0,
+                        strip_rows: last_ns,
+                        total_rows: rows,
+                        value_dim: kd,
+                        eps,
+                        l2_discard,
+                        last_strip: true,
+                        allow_early_scale_write: false,
+                    },
+                    stream,
+                )?;
+            }
 
             static OVERLAP_LOGGED: std::sync::Once = std::sync::Once::new();
             OVERLAP_LOGGED.call_once(|| {
                 tracing::info!(
-                    "GDN_PREFILL_STRIP_OVERLAP_ENGAGED selector={STRIP_OVERLAP_SELECTOR} rows={rows} strips={num_strips} strip_rows={strip_rows} max_strip_rows={max_strip_rows} conv={} out_proj={} slot_bytes={}",
+                    "GDN_PREFILL_STRIP_OVERLAP_ENGAGED selector={STRIP_OVERLAP_SELECTOR} rows={rows} strips={num_strips} strip_rows={strip_rows} max_strip_rows={max_strip_rows} conv={} out_proj={} fused_tc_nvfp4={fused_tc_nvfp4} slot_bytes={}",
                     conv_strip_k.variant_name(),
                     target.label(),
                     layout.total_bytes / 2,
@@ -1616,40 +2023,81 @@ impl Qwen3SsmLayer {
                 } else {
                     DevicePtr::NULL
                 };
-                let strip_flags = i32::from(first_strip) | (i32::from(last_strip) << 1);
-                invoke_prefill_f16_strip(
-                    qkv_strip,
-                    gate_in,
-                    beta_in,
-                    gdn_out_strip,
-                    state.h_state,
-                    ns,
-                    r0,
-                    rows,
-                    Plan::CONV_DIM as i32,
-                    strip_flags,
-                    stream,
-                )?;
-
-                launch_strip_quant(
-                    ctx.gpu,
-                    &target,
-                    StripQuantLaunch {
+                if fused_tc_nvfp4
+                    && let StripOutTarget::Nvfp4 {
+                        a_packed,
+                        a_scale,
+                        alpha_dev,
+                        weight_scale_2,
+                        ..
+                    } = target
+                {
+                    let alpha_arg = if last_strip {
+                        alpha_dev
+                    } else {
+                        DevicePtr::NULL
+                    };
+                    launch_native_tc_chunk_f16_nvfp4(
+                        ctx.gpu,
                         qkv_strip,
-                        gdn_out_strip,
-                        z_row: z_base.offset(r0 * Plan::QKVZ * 2),
-                        norm_weight: self.ssm.norm.weight,
-                        row_offset: r0,
-                        strip_rows: ns,
-                        total_rows: rows,
-                        value_dim: kd,
+                        gate_in,
+                        beta_in,
+                        state.h_state,
+                        ns,
+                        ctx.config.linear_num_key_heads as u32,
+                        ctx.config.linear_num_value_heads as u32,
+                        Plan::CONV_DIM as u32,
+                        z_base.offset(r0 * Plan::QKVZ * 2),
+                        self.ssm.norm.weight,
+                        a_packed,
+                        a_scale,
+                        alpha_arg,
+                        weight_scale_2,
                         eps,
-                        l2_discard,
-                        last_strip,
-                        allow_early_scale_write: true,
-                    },
-                    stream,
-                )?;
+                        Plan::QKVZ as u32,
+                        r0,
+                        rows,
+                        stream,
+                    )?;
+                } else {
+                    let strip_flags = i32::from(first_strip) | (i32::from(last_strip) << 1);
+                    invoke_prefill_f16_strip(
+                        ctx.gpu,
+                        ctx.config.linear_num_key_heads as u32,
+                        ctx.config.linear_num_value_heads as u32,
+                        qkv_strip,
+                        gate_in,
+                        beta_in,
+                        gdn_out_strip,
+                        state.h_state,
+                        ns,
+                        r0,
+                        rows,
+                        Plan::CONV_DIM as i32,
+                        strip_flags,
+                        stream,
+                    )?;
+
+                    launch_strip_quant(
+                        ctx.gpu,
+                        &target,
+                        StripQuantLaunch {
+                            qkv_strip,
+                            gdn_out_strip,
+                            z_row: z_base.offset(r0 * Plan::QKVZ * 2),
+                            norm_weight: self.ssm.norm.weight,
+                            row_offset: r0,
+                            strip_rows: ns,
+                            total_rows: rows,
+                            value_dim: kd,
+                            eps,
+                            l2_discard,
+                            last_strip,
+                            allow_early_scale_write: true,
+                        },
+                        stream,
+                    )?;
+                }
             }
         }
 
@@ -3038,5 +3486,24 @@ mod tests {
         assert_eq!(dtype(), None);
         assert!(!selected());
         reserve_bridge(512).expect("reserve_bridge must be a clean no-op without AOT");
+    }
+
+    #[test]
+    fn native_tc_policy_parses_overrides_and_contracts() {
+        assert_eq!(parse_native_tc_policy(None), NativeTcPolicy::Auto);
+        assert_eq!(parse_native_tc_policy(Some("")), NativeTcPolicy::Auto);
+        assert_eq!(parse_native_tc_policy(Some("auto")), NativeTcPolicy::Auto);
+        for on in ["1", "true", "TRUE", "on", "yes"] {
+            assert_eq!(parse_native_tc_policy(Some(on)), NativeTcPolicy::Enabled);
+        }
+        for off in ["0", "false", "OFF", "no"] {
+            assert_eq!(parse_native_tc_policy(Some(off)), NativeTcPolicy::Disabled);
+        }
+        assert_eq!(NATIVE_TC_SMEM_BYTES, 95_488);
+        assert_eq!(NATIVE_TC_THREADS, 512);
+        assert_eq!(
+            NATIVE_TC_F16_NVFP4_CONV_SYMBOL,
+            "qwen4_gdn_chunk_tc_f16_nvfp4_conv"
+        );
     }
 }

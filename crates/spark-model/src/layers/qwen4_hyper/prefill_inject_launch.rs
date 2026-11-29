@@ -92,36 +92,40 @@ impl Qwen4HyperConnection {
         stream: u64,
     ) -> Result<()> {
         if let Some(c) = &p.combine {
-            let gatepre = !c.gate_scalars.is_null();
-            let launch = KernelLaunch::new(gpu, combine_inject_norm_kernel(gpu, gatepre)?)
-                .grid([p.rows as u32, 1, 1])
-                .block([INJECT_NORM_THREADS, 1, 1])
-                .arg_ptr(p.hyper)
-                .arg_ptr(p.residual)
-                .arg_ptr(self.norm.weight)
-                .arg_ptr(c.expert_out)
-                .arg_ptr(c.token_to_perm)
-                .arg_ptr(c.topk_weights)
-                .arg_ptr(c.shared_out);
-            let launch = if gatepre {
-                launch.arg_ptr(c.gate_scalars)
+            if c.mxfp4 {
+                super::pending::materialize_combine(c, p.core, p.rows, gpu, stream)?;
             } else {
-                launch.arg_ptr(c.gate_input).arg_ptr(c.shared_gate)
-            };
-            launch
-                .arg_u32(p.rows as u32)
-                .arg_u32(self.hidden_size as u32)
-                .arg_u32(c.topk)
-                .arg_f32(eps)
-                .launch(stream)?;
-            static COMBINED: std::sync::Once = std::sync::Once::new();
-            COMBINED.call_once(|| {
-                tracing::info!(
-                    "MHC_FUSED_COMBINE_ENGAGED selector={SELECTOR} rows={}",
-                    p.rows
-                );
-            });
-            return Ok(());
+                let gatepre = !c.gate_scalars.is_null();
+                let launch = KernelLaunch::new(gpu, combine_inject_norm_kernel(gpu, gatepre)?)
+                    .grid([p.rows as u32, 1, 1])
+                    .block([INJECT_NORM_THREADS, 1, 1])
+                    .arg_ptr(p.hyper)
+                    .arg_ptr(p.residual)
+                    .arg_ptr(self.norm.weight)
+                    .arg_ptr(c.expert_out)
+                    .arg_ptr(c.token_to_perm)
+                    .arg_ptr(c.topk_weights)
+                    .arg_ptr(c.shared_out);
+                let launch = if gatepre {
+                    launch.arg_ptr(c.gate_scalars)
+                } else {
+                    launch.arg_ptr(c.gate_input).arg_ptr(c.shared_gate)
+                };
+                launch
+                    .arg_u32(p.rows as u32)
+                    .arg_u32(self.hidden_size as u32)
+                    .arg_u32(c.topk)
+                    .arg_f32(eps)
+                    .launch(stream)?;
+                static COMBINED: std::sync::Once = std::sync::Once::new();
+                COMBINED.call_once(|| {
+                    tracing::info!(
+                        "MHC_FUSED_COMBINE_ENGAGED selector={SELECTOR} rows={}",
+                        p.rows
+                    );
+                });
+                return Ok(());
+            }
         }
         let kernel = inject_norm_kernel(gpu)?;
         KernelLaunch::new(gpu, kernel)
@@ -155,7 +159,9 @@ impl Qwen4HyperConnection {
         eps: f32,
         stream: u64,
     ) -> Result<()> {
-        if let Some(c) = p.combine.filter(|c| !c.slot_scales.is_null()) {
+        if let Some(c) = p.combine.filter(|c| c.mxfp4) {
+            super::pending::materialize_combine(&c, p.core, p.rows, gpu, stream)?;
+        } else if let Some(c) = p.combine.filter(|c| !c.slot_scales.is_null()) {
             let corrected = !c.slot_corrections.is_null();
             let gatepre = !c.gate_scalars.is_null();
             if corrected {
@@ -208,7 +214,7 @@ impl Qwen4HyperConnection {
             });
             return Ok(());
         }
-        if let Some(c) = &p.combine {
+        if let Some(c) = p.combine.filter(|c| !c.mxfp4) {
             let gatepre = !c.gate_scalars.is_null();
             let launch = KernelLaunch::new(gpu, inject_rstd_kernel(gpu, true, gatepre)?)
                 .grid([p.rows as u32, 1, 1])

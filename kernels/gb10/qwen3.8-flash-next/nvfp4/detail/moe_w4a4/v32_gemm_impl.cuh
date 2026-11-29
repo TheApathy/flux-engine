@@ -25,7 +25,7 @@ constexpr unsigned V32_OQ_MXFP8_KEEP_WINDOW = 256u;
 constexpr unsigned long long V32_KEEP_SLOT_BYTES = 12ull << 20;
 #endif
 
-template <typename Shape, bool GATEUP, bool TS4E> struct V32W4a4Smem {
+template <typename Shape, bool GATEUP, bool TS4E, bool ACCUM = false, bool FULL_K_A = false> struct V32W4a4Smem {
     static constexpr unsigned BMAT = GATEUP ? 2u : 1u;
     static constexpr unsigned BCOLS = V32_BC / BMAT; // 64 (GU) or 128 (DN)
     static constexpr unsigned DOWN_SLICES = Shape::INTER / 64u;
@@ -33,9 +33,10 @@ template <typename Shape, bool GATEUP, bool TS4E> struct V32W4a4Smem {
     static constexpr unsigned TS4E_B_PER_KS = GATEUP ? 8u : 4u; // 4 k32-steps x BMAT
     static constexpr unsigned TS4E_BKTS = TS4E_KS * TS4E_B_PER_KS;
     static constexpr unsigned TS4E_EXC_CAP = 32u;
+    static constexpr unsigned A_STAGES = (FULL_K_A && !GATEUP) ? TS4E_KS : V32_STAGES;
 
-    static constexpr unsigned A = V32_STAGES * 2u * V32_TILE_M * 32u;  // 16,384 B ([2][2][128][32])
-    static constexpr unsigned AS = V32_STAGES * V32_TILE_M * 8u;       //  2,048 B ([2][128][8])
+    static constexpr unsigned A = A_STAGES * 2u * V32_TILE_M * 32u;    // 16,384 B (2-stage) or 40,960 B (FULL_K_A)
+    static constexpr unsigned AS = A_STAGES * V32_TILE_M * 8u;         //  2,048 B (2-stage) or  5,120 B (FULL_K_A)
     static constexpr unsigned B = V32_STAGES * 2u * 32u * V32_BC;      // 16,384 B ([2][2][32][128])
     static constexpr unsigned S = V32_STAGES * 2u * 4u * V32_BC;       //  2,048 B ([2][2][4][128])
     static constexpr unsigned SF = V32_STAGES * 2u * V32_BC * 4u;      //  2,048 B ([2][2][128] u32)
@@ -56,15 +57,21 @@ template <typename Shape, bool GATEUP, bool TS4E> struct V32W4a4Smem {
         OFF_EXC + (TS4E ? (V32_STAGES * TS4E_B_PER_KS * TS4E_EXC_CAP * 2u) : 0u);
     static constexpr unsigned OFF_BKT_CNT = OFF_BKT_BEG + (TS4E ? (TS4E_BKTS * 4u) : 0u);
     static constexpr unsigned RAW_BYTES = OFF_BKT_CNT + (TS4E ? (TS4E_BKTS * 2u) : 0u);
-    static constexpr unsigned BYTES = (RAW_BYTES + 15u) & ~15u;
+    static constexpr unsigned BASE_BYTES = (RAW_BYTES + 15u) & ~15u;
+    static constexpr unsigned OFF_TOK_ROW = BASE_BYTES;
+    static constexpr unsigned BYTES = BASE_BYTES + (ACCUM ? (V32_TILE_M * 4u) : 0u);
 
-    static_assert(BYTES <= 49152u, "V32W4a4Smem must stay <= 48 KiB for 2 CTAs/SM");
+    static_assert(BYTES <= (FULL_K_A ? 81920u : 49152u), "V32W4a4Smem exceeds SMEM occupancy budget");
 };
 
 static_assert(V32W4a4Smem<Qwen4FlashNextShape, true, false>::BYTES == 39488u, "V32W4a4Smem flat GU byte contract");
 static_assert(V32W4a4Smem<Qwen4FlashNextShape, false, false>::BYTES == 44608u, "V32W4a4Smem flat DN byte contract");
 static_assert(V32W4a4Smem<Qwen4FlashNextShape, true, true>::BYTES == 41600u, "V32W4a4Smem ts4e GU byte contract");
 static_assert(V32W4a4Smem<Qwen4FlashNextShape, false, true>::BYTES == 45376u, "V32W4a4Smem ts4e DN byte contract");
+static_assert(V32W4a4Smem<Qwen4FlashNextShape, false, false, true>::BYTES == 45120u, "V32W4a4Smem flat accum DN byte contract");
+static_assert(V32W4a4Smem<Qwen4FlashNextShape, false, true, true>::BYTES == 45888u, "V32W4a4Smem ts4e accum DN byte contract");
+static_assert(V32W4a4Smem<Qwen4FlashNextShape, false, false, true, true>::BYTES == 72768u, "V32W4a4Smem flat fka accum DN byte contract");
+static_assert(V32W4a4Smem<Qwen4FlashNextShape, false, true, true, true>::BYTES == 73536u, "V32W4a4Smem ts4e fka accum DN byte contract");
 
 // 32-byte row swizzle for sA (two 16-byte chunks per row): zero bank conflicts
 // for both cp.async.16 writes and ldmatrix.m8n8.x4 reads.
@@ -154,6 +161,11 @@ __device__ __forceinline__ void v32_st16_stream(void* dst, uint4 v) {
                  :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
+__device__ __forceinline__ void v32_red16_bf16x8(void* dst, uint4 v) {
+    asm volatile("red.relaxed.gpu.global.add.noftz.v4.bf16x2 [%0], {%1, %2, %3, %4};\n"
+                 :: "l"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
+}
+
 // Conflict-free sSF u32 index for even/odd paired LDS.128 reads.
 // Layout: sSF[sl][kh][wn (0..1)][half (0..1)][gid (0..7)][4 u32: p0_e, p0_o, p1_e, p1_o].
 template <bool GATEUP>
@@ -236,7 +248,7 @@ __device__ __forceinline__ void v32_mxfp8_reg_quad(
     }
 }
 
-template <typename Shape, bool GATEUP, bool OQ_NVFP4, int EPI, bool PREFETCH, bool TS4E>
+template <typename Shape, bool GATEUP, bool OQ_NVFP4, int EPI, bool PREFETCH, bool TS4E, bool FULL_K_A = false>
 __device__ __forceinline__ void v32_w4a4_impl(
     const unsigned char* __restrict__ aq,
     const unsigned char* __restrict__ as,
@@ -261,9 +273,12 @@ __device__ __forceinline__ void v32_w4a4_impl(
     float* __restrict__ oq_scale2_out = nullptr,
     const float* __restrict__ oq_scale2_in = nullptr,
     unsigned char* __restrict__ slot_q = nullptr,
-    unsigned char* __restrict__ slot_s = nullptr
+    unsigned char* __restrict__ slot_s = nullptr,
+    const float* __restrict__ sorted_weights = nullptr,
+    const float* __restrict__ gate_scalars = nullptr,
+    unsigned n_group_tiles = 2u
 ) {
-    using L = V32W4a4Smem<Shape, GATEUP, TS4E>;
+    using L = V32W4a4Smem<Shape, GATEUP, TS4E, (EPI == 4), FULL_K_A>;
     constexpr unsigned N = Shape::template gemm_n<GATEUP>();
     constexpr unsigned K = Shape::template gemm_k<GATEUP>();
     constexpr unsigned TN = GATEUP ? 64u : 128u;
@@ -292,7 +307,11 @@ __device__ __forceinline__ void v32_w4a4_impl(
     const bool s2_dn_ok = (oq_scale2_in != nullptr) || (isfinite(oq_scale2) && oq_scale2 > 0.0f);
     const bool outs = GATEUP
         ? (oq != nullptr && os != nullptr && (!OQ_NVFP4 || s2_gu_ok))
-        : ((EPI == 3 ? (slot_q != nullptr && slot_s != nullptr) : (C != nullptr)) && s2_dn_ok);
+        : (((EPI == 3 || EPI == 5)
+                ? (slot_q != nullptr && slot_s != nullptr)
+                : (EPI == 4
+                    ? (C != nullptr && sorted_weights != nullptr)
+                    : (C != nullptr))) && s2_dn_ok);
     const bool tbl_ok = pk0 != nullptr && sc0 != nullptr && s20 != nullptr &&
                         (!GATEUP || (x_scale2 != nullptr && pk1 != nullptr && sc1 != nullptr && s21 != nullptr));
     if (!shape || !outs || !tbl_ok || aq == nullptr || as == nullptr || expert_offsets == nullptr ||
@@ -303,8 +322,11 @@ __device__ __forceinline__ void v32_w4a4_impl(
         return;
     }
 
+    const unsigned ng_tiles_eff = (EPI == 4 && n_group_tiles > 0u && n_group_tiles <= n_tiles)
+        ? n_group_tiles : 4u;
+    const unsigned num_ng_groups = (n_tiles + ng_tiles_eff - 1u) / ng_tiles_eff;
     const unsigned wc = workspace->work_count;
-    const unsigned task_count = wc * n_tiles;
+    const unsigned task_count = (FULL_K_A && EPI == 4) ? (wc * num_ng_groups) : (wc * n_tiles);
     if (blockIdx.x >= task_count) return;
 
     extern __shared__ __align__(16) unsigned char smem[];
@@ -324,13 +346,41 @@ __device__ __forceinline__ void v32_w4a4_impl(
 
     #pragma unroll 1
     while (task < task_count) {
-        const unsigned raw_wi = task / n_tiles;
-        const unsigned wi = (!GATEUP) ? (wc - 1u - raw_wi) : raw_wi;
+        unsigned raw_wi, wi, nt, rem_nt;
+        unsigned nt_base = 0u;
+        unsigned cur_ng_tiles = n_tiles;
+        bool desc_wi;
+        if constexpr (FULL_K_A && EPI == 4) {
+            const unsigned ng = task / wc;
+            raw_wi = task - ng * wc;
+            nt_base = ng * ng_tiles_eff;
+            cur_ng_tiles = min(ng_tiles_eff, n_tiles - nt_base);
+            desc_wi = ((ng & 1u) == 0u);
+            wi = desc_wi ? (wc - 1u - raw_wi) : raw_wi;
+            nt = nt_base;
+            rem_nt = 0u;
+        } else if constexpr (EPI == 4) {
+            const unsigned group_tasks = wc * ng_tiles_eff;
+            const unsigned ng = task / group_tasks;
+            const unsigned rem = task - ng * group_tasks;
+            nt_base = ng * ng_tiles_eff;
+            cur_ng_tiles = min(ng_tiles_eff, n_tiles - nt_base);
+            raw_wi = rem / cur_ng_tiles;
+            rem_nt = rem - raw_wi * cur_ng_tiles;
+            desc_wi = ((ng & 1u) == 0u);
+            wi = desc_wi ? (wc - 1u - raw_wi) : raw_wi;
+            nt = nt_base + rem_nt;
+        } else {
+            raw_wi = task / n_tiles;
+            desc_wi = !GATEUP;
+            wi = desc_wi ? (wc - 1u - raw_wi) : raw_wi;
+            nt = task % n_tiles;
+            rem_nt = nt;
+        }
         const uint2 item_u2 = *reinterpret_cast<const uint2*>(&workspace->items[wi]);
         const unsigned item_expert = item_u2.x;
         const unsigned item_m_tile = item_u2.y;
-        const unsigned nt = task % n_tiles;
-        const unsigned cta_n = nt * TN;
+        unsigned cta_n = nt * TN;
         if (item_expert >= Shape::EXPERTS) {
             if (threadIdx.x == 0u) oi640::fail(status, oi640::ERR_PLAN);
             return;
@@ -374,11 +424,14 @@ __device__ __forceinline__ void v32_w4a4_impl(
                     float s_vals[DOWN_SLICES];
                     float max_s2 = 0.0f;
                     if (ok_row) {
-                        const float* row_ptr =
-                            oq_scale2_in + static_cast<unsigned long long>(cta_m + t0) * DOWN_SLICES;
+                        const unsigned long long exp_stride =
+                            static_cast<unsigned long long>(workspace->expanded);
+                        const float* const col_ptr =
+                            oq_scale2_in + static_cast<unsigned long long>(cta_m + t0);
                         #pragma unroll
                         for (unsigned sl_i = 0u; sl_i < DOWN_SLICES; ++sl_i) {
-                            const float sv = __ldg(&row_ptr[sl_i]);
+                            const float sv =
+                                __ldg(col_ptr + static_cast<unsigned long long>(sl_i) * exp_stride);
                             const float clean = (isfinite(sv) && sv > 0.0f) ? sv : 0.0f;
                             s_vals[sl_i] = clean;
                             max_s2 = fmaxf(max_s2, clean);
@@ -409,6 +462,18 @@ __device__ __forceinline__ void v32_w4a4_impl(
                     }
                     s_os2[DOWN_SLICES * V32_TILE_M + t0] = ok_row ? oq_scale2 : 0.0f;
                 }
+                if constexpr (EPI == 4) {
+                    const unsigned tok_row = ok_row ? static_cast<unsigned>(sorted_token_ids[cta_m + t0]) : 0u;
+                    const float rw = ok_row ? __ldg(&sorted_weights[cta_m + t0]) : 0.0f;
+                    v32_st_su32(sbase + L::OFF_TOK_ROW + t0 * 4u, tok_row);
+                    s_os2[DOWN_SLICES * V32_TILE_M + t0] =
+                        __fmul_rn(s_os2[DOWN_SLICES * V32_TILE_M + t0], rw);
+                } else if constexpr (EPI == 0) {
+                    if (gate_scalars != nullptr && ok_row) {
+                        s_os2[DOWN_SLICES * V32_TILE_M + t0] =
+                            __fmul_rn(s_os2[DOWN_SLICES * V32_TILE_M + t0], __ldg(&gate_scalars[cta_m + t0]));
+                    }
+                }
             }
         }
         __syncthreads();
@@ -418,11 +483,23 @@ __device__ __forceinline__ void v32_w4a4_impl(
         }
 
         const int active_a_rows = (valid_rows + 15) & ~15;
-        const bool b_reuse = (!GATEUP)
+        const bool b_reuse = desc_wi
             ? (item_m_tile > 0u)
             : (local + static_cast<int>(V32_TILE_M) < M_expert);
         const unsigned long long pol_b = b_reuse ? pol_el : pol_ef;
-        const bool a_evict_last_nt = (!GATEUP) && (nt + 1u == n_tiles);
+        const bool a_evict_last_nt = (!GATEUP) && ((FULL_K_A && EPI == 4)
+            ? true
+            : ((EPI == 4)
+                ? (rem_nt > 0u || cur_ng_tiles == 1u)
+                : (nt + 1u == n_tiles)));
+        const unsigned n_iters = (FULL_K_A && EPI == 4) ? cur_ng_tiles : 1u;
+
+        #pragma unroll 1
+        for (unsigned n_iter = 0u; n_iter < n_iters; ++n_iter) {
+        if constexpr (FULL_K_A && EPI == 4) {
+            nt = nt_base + n_iter;
+            cta_n = nt * TN;
+        }
         const unsigned col_half = cta_n & 64u;
 
         // Resolve all TS4E buckets up front.
@@ -459,11 +536,14 @@ __device__ __forceinline__ void v32_w4a4_impl(
             __syncthreads();
         }
 
-        // Load K_STEP = 128 slice into stage `ks & 1` (two k64 halves: kh=0, kh=1).
+        // Load K_STEP = 128 slice into stage `sl` (`ks` when FULL_K_A else `ks & 1`).
         auto load_a = [&](unsigned ks) {
+            if constexpr (FULL_K_A && EPI == 4) {
+                if (n_iter > 0u) return;
+            }
             unsigned t;
             asm volatile("mov.u32 %0, %%tid.x;" : "=r"(t));
-            const unsigned sl = ks & 1u;
+            const unsigned sl = (FULL_K_A && EPI == 4) ? ks : (ks & 1u);
             const unsigned row = t >> 1;
             const unsigned ch = t & 1u;
             if (static_cast<int>(row) < active_a_rows) {
@@ -512,8 +592,34 @@ __device__ __forceinline__ void v32_w4a4_impl(
             const unsigned dst_b0 = sbase + L::OFF_B + sl * 8192u + r * 128u + (c_swz << 4);
             const unsigned char* g_b0 =
                 bp + static_cast<unsigned long long>(ks * 64u + r) * N + cta_n + lc * 16u;
-            v32_cp16_pol_s32(dst_b0, g_b0, pol_b);
-            v32_cp16_pol_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, pol_b);
+            if constexpr (EPI == 4) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1000)
+                if (b_reuse) {
+                    v32_cp16_s32(dst_b0, g_b0, true);
+                    v32_cp16_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, true);
+                } else {
+                    v32_cp16_pol_s32(dst_b0, g_b0, pol_ef);
+                    v32_cp16_pol_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, pol_ef);
+                }
+#else
+                // On 24 MiB L2 (GB10), keep W_down streaming so the REDG.E.ADD moe_output slice never spills.
+                v32_cp16_pol_s32(dst_b0, g_b0, pol_ef);
+                v32_cp16_pol_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, pol_ef);
+#endif
+            } else {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1000)
+                v32_cp16_pol_s32(dst_b0, g_b0, pol_b);
+                v32_cp16_pol_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, pol_b);
+#else
+                if (b_reuse) {
+                    v32_cp16_s32(dst_b0, g_b0, true);
+                    v32_cp16_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, true);
+                } else {
+                    v32_cp16_pol_s32(dst_b0, g_b0, pol_ef);
+                    v32_cp16_pol_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, pol_ef);
+                }
+#endif
+            }
 
             if constexpr (TS4E) {
                 const unsigned wid = t >> 5;
@@ -726,9 +832,10 @@ __device__ __forceinline__ void v32_w4a4_impl(
             const unsigned gid = ln >> 2;
             const unsigned tig = ln & 3u;
             const unsigned wn = wid & 1u;
+            const unsigned sl_a = (FULL_K_A && EPI == 4) ? ks : sl;
 
-            const unsigned as_addr = sbase + L::OFF_AS + (sl * V32_TILE_M + wm + gid + (tig & 1u) * 8u) * 8u;
-            const unsigned a_base = sbase + sl * 8192u + v32_swz32(wm + (ln & 15u), ln >> 4);
+            const unsigned as_addr = sbase + L::OFF_AS + (sl_a * V32_TILE_M + wm + gid + (tig & 1u) * 8u) * 8u;
+            const unsigned a_base = sbase + sl_a * 8192u + v32_swz32(wm + (ln & 15u), ln >> 4);
             const unsigned m_ld = ln >> 3;
             const unsigned i_ld = ln & 7u;
             const unsigned r_ld = ((m_ld & 2u) << 3) + (i_ld << 1) + (m_ld & 1u);
@@ -1015,11 +1122,14 @@ __device__ __forceinline__ void v32_w4a4_impl(
                             if (ep_tig == 0u) {
                                 *reinterpret_cast<unsigned short*>(os + orow * (N / 16u) + grp_pair) = sf_pair;
                                 if (dyn_s2_active && (ep_wid & 1u) == 0u) {
+                                    const unsigned long long s2_idx =
+                                        static_cast<unsigned long long>(nt) *
+                                        static_cast<unsigned long long>(workspace->expanded) + orow;
                                     if (keep_oq) {
-                                        v32_st4_l2_el(oq_scale2_out + orow * n_tiles + nt,
+                                        v32_st4_l2_el(oq_scale2_out + s2_idx,
                                                       __float_as_uint(row_s2), pol_el);
                                     } else {
-                                        oq_scale2_out[orow * n_tiles + nt] = row_s2;
+                                        oq_scale2_out[s2_idx] = row_s2;
                                     }
                                 }
                             }
@@ -1076,8 +1186,10 @@ __device__ __forceinline__ void v32_w4a4_impl(
                 }
             }
         } else {
+            const unsigned long long slot_row_bytes =
+                (EPI == 5) ? ((Shape::HIDDEN / 2ull) + (Shape::HIDDEN / 32ull)) : Shape::SLOT_MXFP8_BYTES_ULL;
             const bool keep_slot =
-                (static_cast<unsigned long long>(workspace->expanded) * Shape::SLOT_MXFP8_BYTES_ULL) <=
+                (static_cast<unsigned long long>(workspace->expanded) * slot_row_bytes) <=
                 V32_KEEP_SLOT_BYTES;
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
@@ -1111,6 +1223,49 @@ __device__ __forceinline__ void v32_w4a4_impl(
                                 }
                                 if (ep_tig == 0u) slot_s[prow * (N / 32u) + (col >> 5)] = static_cast<unsigned char>(ss0);
                             }
+                        } else if constexpr (EPI == 5) {
+                            const uint4 w0 = v32_bf16_reg_quad_eo(u0[0], u0[1], u0[2], u0[3], ep_tig);
+                            const unsigned uw[4] = {w0.x, w0.y, w0.z, w0.w};
+                            float v[8];
+                            float amax = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const float a = __uint_as_float(uw[i] << 16);
+                                const float bv = __uint_as_float(uw[i] & 0xffff0000u);
+                                v[2 * i] = a;
+                                v[2 * i + 1] = bv;
+                                amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(bv)));
+                            }
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                            unsigned char ss0 = 0u;
+                            float inv = 0.0f;
+                            if (amax > 0.0f) {
+                                int e;
+                                const float m = frexpf(__fmul_rn(amax, 1.0f / 6.0f), &e);
+                                int k = (m == 0.5f) ? e - 1 : e;
+                                k = max(-127, min(127, k));
+                                inv = __int_as_float((127 - k) << 23);
+                                ss0 = static_cast<unsigned char>(k + 127);
+                            }
+                            const unsigned packed = qwen4_nvfp4_detail::cvt_f32x8_to_e2m1x8(v, inv);
+                            if (static_cast<int>(lr0) < valid_rows) {
+                                const unsigned long long prow = cta_m + lr0;
+                                unsigned char* const dst4 =
+                                    slot_q + prow * (N / 2u) + (col >> 1) + ep_tig * 4u;
+                                if (keep_slot) {
+                                    v32_st4_l2_el(dst4, packed, pol_el);
+                                } else {
+                                    v32_st4_ef(dst4, packed);
+                                }
+                                if (ep_tig == 0u) slot_s[prow * (N / 32u) + (col >> 5)] = ss0;
+                            }
+                        } else if constexpr (EPI == 4) {
+                            const uint4 w0 = v32_bf16_reg_quad_eo(u0[0], u0[1], u0[2], u0[3], ep_tig);
+                            if (static_cast<int>(lr0) < valid_rows) {
+                                const unsigned tok0 = v32_ld_su32(sbase + L::OFF_TOK_ROW + lr0 * 4u);
+                                v32_red16_bf16x8(C + static_cast<unsigned long long>(tok0) * N + col8, w0);
+                            }
                         } else {
                             const uint4 w0 = v32_bf16_reg_quad_eo(u0[0], u0[1], u0[2], u0[3], ep_tig);
                             if (static_cast<int>(lr0) < valid_rows) {
@@ -1137,6 +1292,49 @@ __device__ __forceinline__ void v32_w4a4_impl(
                                 }
                                 if (ep_tig == 0u) slot_s[prow * (N / 32u) + (col >> 5)] = static_cast<unsigned char>(ss1);
                             }
+                        } else if constexpr (EPI == 5) {
+                            const uint4 w1 = v32_bf16_reg_quad_eo(u1[0], u1[1], u1[2], u1[3], ep_tig);
+                            const unsigned uw[4] = {w1.x, w1.y, w1.z, w1.w};
+                            float v[8];
+                            float amax = 0.0f;
+                            #pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                const float a = __uint_as_float(uw[i] << 16);
+                                const float bv = __uint_as_float(uw[i] & 0xffff0000u);
+                                v[2 * i] = a;
+                                v[2 * i + 1] = bv;
+                                amax = fmaxf(amax, fmaxf(fabsf(a), fabsf(bv)));
+                            }
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+                            unsigned char ss1 = 0u;
+                            float inv = 0.0f;
+                            if (amax > 0.0f) {
+                                int e;
+                                const float m = frexpf(__fmul_rn(amax, 1.0f / 6.0f), &e);
+                                int k = (m == 0.5f) ? e - 1 : e;
+                                k = max(-127, min(127, k));
+                                inv = __int_as_float((127 - k) << 23);
+                                ss1 = static_cast<unsigned char>(k + 127);
+                            }
+                            const unsigned packed = qwen4_nvfp4_detail::cvt_f32x8_to_e2m1x8(v, inv);
+                            if (static_cast<int>(lr1) < valid_rows) {
+                                const unsigned long long prow = cta_m + lr1;
+                                unsigned char* const dst4 =
+                                    slot_q + prow * (N / 2u) + (col >> 1) + ep_tig * 4u;
+                                if (keep_slot) {
+                                    v32_st4_l2_el(dst4, packed, pol_el);
+                                } else {
+                                    v32_st4_ef(dst4, packed);
+                                }
+                                if (ep_tig == 0u) slot_s[prow * (N / 32u) + (col >> 5)] = ss1;
+                            }
+                        } else if constexpr (EPI == 4) {
+                            const uint4 w1 = v32_bf16_reg_quad_eo(u1[0], u1[1], u1[2], u1[3], ep_tig);
+                            if (static_cast<int>(lr1) < valid_rows) {
+                                const unsigned tok1 = v32_ld_su32(sbase + L::OFF_TOK_ROW + lr1 * 4u);
+                                v32_red16_bf16x8(C + static_cast<unsigned long long>(tok1) * N + col8, w1);
+                            }
                         } else {
                             const uint4 w1 = v32_bf16_reg_quad_eo(u1[0], u1[1], u1[2], u1[3], ep_tig);
                             if (static_cast<int>(lr1) < valid_rows) {
@@ -1148,10 +1346,16 @@ __device__ __forceinline__ void v32_w4a4_impl(
                 }
             }
         }
+        if constexpr (FULL_K_A && EPI == 4) {
+            if (n_iter + 1u < n_iters) __syncthreads();
+        }
+        }
 
         // Race-free self-resetting atomic work-stealing across all resident CTAs.
+        unsigned ws_tid;
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(ws_tid));
         task_slot ^= 1u;
-        if (ep_tid == 0u) {
+        if (ws_tid == 0u) {
             unsigned next_t;
             if (task_count <= gridDim.x) {
                 next_t = task_count;

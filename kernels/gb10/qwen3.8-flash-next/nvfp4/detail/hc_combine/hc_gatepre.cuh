@@ -115,6 +115,151 @@ __device__ __forceinline__ void moe_form_rows_mx16(const MoeRows& m, const float
     }
 }
 
+__device__ __forceinline__ uint2 load_row8_stream(const void* ptr, uint64_t pol) {
+    uint2 v;
+    asm volatile("ld.global.cs.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;\n"
+                 : "=r"(v.x), "=r"(v.y)
+                 : "l"(ptr), "l"(pol));
+    return v;
+}
+
+__device__ __forceinline__ void decode_slot8_mxfp4_acc_ws(uint32_t p4, float ws, float (&acc)[8]) {
+#if Q4_HC_HAS_E2M1_CVT
+    uint32_t h[4];
+    asm("{ .reg .b8 b0, b1, b2, b3;\n"
+        "  mov.b32 {b0, b1, b2, b3}, %4;\n"
+        "  cvt.rn.f16x2.e2m1x2 %0, b0;\n"
+        "  cvt.rn.f16x2.e2m1x2 %1, b1;\n"
+        "  cvt.rn.f16x2.e2m1x2 %2, b2;\n"
+        "  cvt.rn.f16x2.e2m1x2 %3, b3; }\n"
+        : "=r"(h[0]), "=r"(h[1]), "=r"(h[2]), "=r"(h[3])
+        : "r"(p4));
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h[b]));
+        acc[2 * b] = __fmaf_rn(f.x, ws, acc[2 * b]);
+        acc[2 * b + 1] = __fmaf_rn(f.y, ws, acc[2 * b + 1]);
+    }
+#else
+    static constexpr float kLut[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const uint32_t nib = (p4 >> (4 * i)) & 0xfu;
+        const float mag = kLut[nib & 7u];
+        const float v = (nib & 8u) ? -mag : mag;
+        acc[i] = __fmaf_rn(v, ws, acc[i]);
+    }
+#endif
+}
+
+template <bool kFullUnroll = false, bool kDiscardSlots = false>
+__device__ __forceinline__ void moe_form_rows_mxfp4(const MoeRows& m, const float* gate_scalars, int row0,
+                                                    unsigned int num_tokens) {
+    const int r = (int)(threadIdx.x >> 5);
+    const int lane = (int)(threadIdx.x & 31);
+    const int t = row0 + r;
+    if (r >= kMoeRows || t >= (int)num_tokens) return;
+    const uint64_t pol = policy_evict_first();
+    const uint64_t keep_pol = policy_evict_last();
+    const float gate = gate_scalars[t];
+    const __nv_bfloat16* sh_row = m.shared_out + (size_t)t * kHidden;
+    __nv_bfloat16* out_row = m.out + (size_t)t * kHidden;
+    const int my_perm = (lane < kTopk) ? m.token_to_perm[(size_t)t * kTopk + lane] : 0;
+    const float my_w = (lane < kTopk) ? m.topk_weights[(size_t)t * kTopk + lane] : 0.0f;
+    uint32_t s_word[kTopk];
+#pragma unroll
+    for (int k = 0; k < kTopk; ++k) {
+        const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
+        s_word[k] = (lane < (kMxScalesPerRow / 4))
+                        ? reinterpret_cast<const uint32_t*>(m.slot_scales + sk * kMxScalesPerRow)[lane]
+                        : 0u;
+    }
+    const int byte_shift = ((lane >> 1) & 3) * 8;
+#pragma unroll 1
+    for (int u = 0; u < 5; ++u) {
+        const int h0 = (u * 32 + lane) * 16;
+        const int word_lane = u * 4 + (lane >> 3);
+        Vec8 sh0, sh1, out0, out1;
+        sh0.raw = load_row16_stream<false>(sh_row + h0, pol);
+        sh1.raw = load_row16_stream<false>(sh_row + h0 + 8, pol);
+        float acc0[8], acc1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] = 0.0f;
+            acc1[i] = 0.0f;
+        }
+        if constexpr (kFullUnroll) {
+            uint2 raw[kTopk];
+#pragma unroll
+            for (int k = 0; k < kTopk; ++k) {
+                const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
+                raw[k] = load_row8_stream(
+                    static_cast<const uint8_t*>(m.slots) + sk * (kHidden / 2) + (h0 >> 1), pol);
+            }
+#pragma unroll
+            for (int k = 0; k < kTopk; ++k) {
+                const uint32_t ek = (__shfl_sync(0xffffffffu, s_word[k], word_lane) >> byte_shift) & 0xffu;
+                const float wk = __shfl_sync(0xffffffffu, my_w, k);
+                const float ws = wk * __uint_as_float(ek << 23);
+                decode_slot8_mxfp4_acc_ws(raw[k].x, ws, acc0);
+                decode_slot8_mxfp4_acc_ws(raw[k].y, ws, acc1);
+            }
+        } else {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                uint2 raw[5];
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const int k = half * 5 + j;
+                    const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
+                    raw[j] = load_row8_stream(
+                        static_cast<const uint8_t*>(m.slots) + sk * (kHidden / 2) + (h0 >> 1), pol);
+                }
+#pragma unroll
+                for (int j = 0; j < 5; ++j) {
+                    const int k = half * 5 + j;
+                    const uint32_t ek = (__shfl_sync(0xffffffffu, s_word[k], word_lane) >> byte_shift) & 0xffu;
+                    const float wk = __shfl_sync(0xffffffffu, my_w, k);
+                    const float ws = wk * __uint_as_float(ek << 23);
+                    decode_slot8_mxfp4_acc_ws(raw[j].x, ws, acc0);
+                    decode_slot8_mxfp4_acc_ws(raw[j].y, ws, acc1);
+                }
+            }
+        }
+        const __nv_bfloat162* sh0_p = reinterpret_cast<const __nv_bfloat162*>(&sh0);
+        const __nv_bfloat162* sh1_p = reinterpret_cast<const __nv_bfloat162*>(&sh1);
+        __nv_bfloat162* out0_p = reinterpret_cast<__nv_bfloat162*>(&out0);
+        __nv_bfloat162* out1_p = reinterpret_cast<__nv_bfloat162*>(&out1);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 s0 = __bfloat1622float2(sh0_p[j]);
+            const float2 s1 = __bfloat1622float2(sh1_p[j]);
+            const float2 o0 = __bfloat1622float2(__floats2bfloat162_rn(acc0[2 * j], acc0[2 * j + 1]));
+            const float2 o1 = __bfloat1622float2(__floats2bfloat162_rn(acc1[2 * j], acc1[2 * j + 1]));
+            out0_p[j] = __floats2bfloat162_rn(o0.x + gate * s0.x, o0.y + gate * s0.y);
+            out1_p[j] = __floats2bfloat162_rn(o1.x + gate * s1.x, o1.y + gate * s1.y);
+        }
+        store_row16_stream(out_row + h0, out0.raw, keep_pol);
+        store_row16_stream(out_row + h0 + 8, out1.raw, keep_pol);
+    }
+    if constexpr (kDiscardSlots) {
+        if ((reinterpret_cast<uintptr_t>(m.slots) & 127u) == 0u) {
+            __syncwarp();
+            int dlane;
+            asm volatile("mov.u32 %0, %%laneid;\n" : "=r"(dlane));
+#pragma unroll
+            for (int k = 0; k < kTopk; ++k) {
+                const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
+                if (dlane < 10) {
+                    const unsigned char* p =
+                        static_cast<const unsigned char*>(m.slots) + sk * (kHidden / 2) + (size_t)dlane * 128;
+                    asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+                }
+            }
+        }
+    }
+}
+
 template <bool kMx>
 __device__ __forceinline__ void moe_prologue_gatepre(const MoeRows& m, const float* gate_scalars,
                                                      const MoeScratch& sc, int row0,
@@ -366,5 +511,25 @@ qwen4_hc_moe_rows_mx_gatepre(
     }
     moe_rows_block_gatepre<true>(moe_rows, expert_output, slot_scales, token_to_perm, topk_weights, shared_out,
                                  gate_scalars, num_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, 1)
+qwen4_hc_moe_rows_mxfp4_gatepre(
+    __nv_bfloat16* __restrict__ moe_rows,
+    const uint8_t* __restrict__ expert_output,
+    const uint8_t* __restrict__ slot_scales,
+    const int* __restrict__ token_to_perm,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_scalars,
+    unsigned int num_tokens,
+    unsigned int hidden_size,
+    unsigned int topk) {
+    if (hidden_size != kHidden || topk != kTopk ||
+        slot_scales == nullptr || ((reinterpret_cast<uintptr_t>(slot_scales) & 3u) != 0u)) {
+        __trap();
+    }
+    const MoeRows m{expert_output, slot_scales, token_to_perm, topk_weights, shared_out, nullptr, nullptr, moe_rows};
+    moe_form_rows_mxfp4<false, true>(m, gate_scalars, (int)blockIdx.x * kMoeRows, num_tokens);
 }
 

@@ -1301,7 +1301,7 @@ pub(super) fn load_v31_ws_kernels(gpu: &dyn GpuBackend) -> Result<V31WsKernels> 
 /// The gatepre `ss[rows]` f32 buffer: the arena's preallocated
 /// `moe_gate_scalars` region (one f32 per batch token, sized at load), never a
 /// mid-request allocation. `validate_context` admits `rows` against it.
-fn gate_scalars_buf(
+pub(super) fn gate_scalars_buf(
     buffers: &spark_runtime::buffers::BufferArena,
     rows: usize,
 ) -> Result<DevicePtr> {
@@ -1563,19 +1563,38 @@ pub(super) fn note_xq(input: DevicePtr, rows: usize) {
 pub(super) fn forget_xq() {
     XQ_READY.with(|c| c.set(None));
     GATE_SCALARS_READY.with(|c| c.set(None));
+    super::qwen4_prefill_compact::qwen4_moe_w4a4::forget_w4a4_xq();
     crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
 }
 
 /// True when `GATE_SCALARS_READY` already holds precomputed `ss[rows]` for `(input, shared_gate, rows)`.
 fn has_gate_scalars(input: DevicePtr, shared_gate: DevicePtr, rows: usize) -> bool {
-    matches!(
-        GATE_SCALARS_READY.with(std::cell::Cell::get),
-        Some((inp, sg, r, ptr)) if inp == input && sg == shared_gate && r == rows && !ptr.is_null()
-    )
+    peek_gate_scalars(input, shared_gate, rows).is_some()
+}
+
+/// Non-consuming lookup of precomputed `ss[rows]` f32 scalars for `(input, shared_gate, rows)`.
+pub(super) fn peek_gate_scalars(
+    input: DevicePtr,
+    shared_gate: DevicePtr,
+    rows: usize,
+) -> Option<DevicePtr> {
+    match GATE_SCALARS_READY.with(std::cell::Cell::get) {
+        Some((inp, sg, r, ptr))
+            if inp == input && sg == shared_gate && r == rows && !ptr.is_null() =>
+        {
+            Some(ptr)
+        }
+        _ => None,
+    }
 }
 
 /// Record precomputed `ss[rows]` f32 scalars for consumption by fused unpermute+blend.
-fn note_gate_scalars(input: DevicePtr, shared_gate: DevicePtr, rows: usize, ss_ptr: DevicePtr) {
+pub(super) fn note_gate_scalars(
+    input: DevicePtr,
+    shared_gate: DevicePtr,
+    rows: usize,
+    ss_ptr: DevicePtr,
+) {
     GATE_SCALARS_READY.with(|c| c.set(Some((input, shared_gate, rows, ss_ptr))));
 }
 
@@ -2294,18 +2313,20 @@ impl MoeLayer {
                     GATE_SCALARS_READY.with(|c| c.set(None));
                     (DevicePtr::NULL, DevicePtr::NULL)
                 };
-                w4a4::launch_w4a4_quant(
-                    ctx.gpu,
-                    &w4a4_kernels,
-                    input,
-                    w4_xq,
-                    w4_xs,
-                    w4_xscale2,
-                    sg_weight,
-                    ss_out,
-                    rows,
-                    stream,
-                )?;
+                if !w4a4::take_w4a4_xq(input, rows, w4_in_base) {
+                    w4a4::launch_w4a4_quant(
+                        ctx.gpu,
+                        &w4a4_kernels,
+                        input,
+                        w4_xq,
+                        w4_xs,
+                        w4_xscale2,
+                        sg_weight,
+                        ss_out,
+                        rows,
+                        stream,
+                    )?;
+                }
                 spark_runtime::cublaslt::stage_timer::mark("compact_quantx", stream);
 
                 let scale_layout = if use_ts4e {
@@ -2341,30 +2362,75 @@ impl MoeLayer {
                 spark_runtime::cublaslt::stage_timer::mark("compact_gateup", stream);
 
                 let (grid_dn, smem_dn) = if w4a4_mode.uses_w4a4_down() {
-                    let down_out = if slot_storage.is_mxfp8() {
-                        let slots = ctx.buffers.expert_down_out();
-                        let layout = qwen4_prefill_compact::slot_layout(pairs, slot_storage)?;
-                        ensure!(
-                            layout.used_bytes <= pairs * 2560 * 2,
-                            "MXFP8 slot rows do not fit expert_down_out"
-                        );
-                        let slot_scales = slots.offset(
-                            layout
-                                .scales_offset
-                                .context("MXFP8 slot layout omitted scales")?,
-                        );
-                        SLOT_STORAGE.with(|c| c.set(slot_storage));
-                        w4a4::W4a4DownOutput::Mxfp8Slots {
-                            slot_q: slots,
-                            slot_s: slot_scales,
-                        }
-                    } else {
-                        SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
-                        w4a4::W4a4DownOutput::Bf16 {
-                            c_out: ctx.buffers.expert_down_out(),
-                        }
-                    };
-                    w4a4::launch_w4a4_down(
+                    let moe_out = ctx.buffers.moe_output();
+                    let (down_out, used_direct_accum) =
+                        if let Some((token_to_perm, topk_weights, n_group_tiles)) =
+                            w4a4::take_direct_accum_down_target(moe_out, rows)
+                            && w4a4_kernels.has_direct_accum()
+                        {
+                            let sorted_weights = ctx.buffers.expert_down_out();
+                            w4a4::launch_scatter_sorted_weights(
+                                ctx.gpu,
+                                &w4a4_kernels,
+                                token_to_perm,
+                                topk_weights,
+                                sorted_weights,
+                                pairs,
+                                stream,
+                            )?;
+                            SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
+                            (
+                                w4a4::W4a4DownOutput::DirectAccum {
+                                    c_out: moe_out,
+                                    sorted_weights,
+                                    n_group_tiles,
+                                },
+                                true,
+                            )
+                        } else if slot_storage.is_mxfp8() {
+                            let use_mxfp4 = !slot_storage.has_corrections()
+                                && w4a4::slot_mxfp4_enabled()
+                                && w4a4_kernels.down_mxfp4_flat.is_some()
+                                && w4a4_kernels.down_mxfp4_ts4e.is_some();
+                            let eff_storage = if use_mxfp4 {
+                                qwen4_prefill_compact::SlotStorage::Mxfp4
+                            } else {
+                                slot_storage
+                            };
+                            let slots = ctx.buffers.expert_down_out();
+                            let layout = qwen4_prefill_compact::slot_layout(pairs, eff_storage)?;
+                            ensure!(
+                                layout.used_bytes <= pairs * 2560 * 2,
+                                "MXFP8/MXFP4 slot rows do not fit expert_down_out"
+                            );
+                            let slot_scales = slots.offset(
+                                layout
+                                    .scales_offset
+                                    .context("MXFP8/MXFP4 slot layout omitted scales")?,
+                            );
+                            SLOT_STORAGE.with(|c| c.set(eff_storage));
+                            let down_out = if use_mxfp4 {
+                                w4a4::W4a4DownOutput::Mxfp4Slots {
+                                    slot_q: slots,
+                                    slot_s: slot_scales,
+                                }
+                            } else {
+                                w4a4::W4a4DownOutput::Mxfp8Slots {
+                                    slot_q: slots,
+                                    slot_s: slot_scales,
+                                }
+                            };
+                            (down_out, false)
+                        } else {
+                            SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
+                            (
+                                w4a4::W4a4DownOutput::Bf16 {
+                                    c_out: ctx.buffers.expert_down_out(),
+                                },
+                                false,
+                            )
+                        };
+                    let dn_res = w4a4::launch_w4a4_down(
                         ctx.gpu,
                         &w4a4_kernels,
                         scale_layout,
@@ -2377,7 +2443,24 @@ impl MoeLayer {
                         max_items,
                         w4a4::DEFAULT_OQ_SCALE2,
                         stream,
-                    )?
+                    )?;
+                    if used_direct_accum {
+                        w4a4::mark_direct_accum_done();
+                        static DIRECT_ACCUM_LOGGED: std::sync::Once = std::sync::Once::new();
+                        DIRECT_ACCUM_LOGGED.call_once(|| {
+                            let ng = match down_out {
+                                w4a4::W4a4DownOutput::DirectAccum { n_group_tiles, .. } => {
+                                    n_group_tiles
+                                }
+                                _ => 0,
+                            };
+                            tracing::info!(
+                                "MOE_PREFILL_W4A4_DIRECT_ACCUM_ENGAGED selector={} rows={rows} n_group_tiles={ng} ts4e={use_ts4e}",
+                                w4a4::W4A4_DIRECT_ACCUM_SELECTOR,
+                            );
+                        });
+                    }
+                    dn_res
                 } else {
                     // Hybrid mode (`gateup`): W4A4 GATEUP emitted exact MXFP8 `oq`/`os`
                     // into `(w4_oq, w4_os)`; feed `V31_WS` DOWN (preferred) or `V28` DOWN.

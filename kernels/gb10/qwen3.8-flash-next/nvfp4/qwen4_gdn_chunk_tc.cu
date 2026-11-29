@@ -1,0 +1,1 @@
+../../common/qwen4_gdn_chunk_tc.cu

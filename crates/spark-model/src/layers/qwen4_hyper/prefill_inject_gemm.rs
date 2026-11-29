@@ -454,7 +454,8 @@ fn post_admitted(c: &MoeCombine) -> bool {
             && c.gate_input.0.is_multiple_of(2)
             && c.shared_gate.0.is_multiple_of(2)
     };
-    c.topk == TOPK
+    !c.mxfp4
+        && c.topk == TOPK
         && c.slot_corrections.is_null()
         && (c.slot_scales.is_null() || c.slot_scales.0.is_multiple_of(4))
         && [c.expert_out, c.shared_out]
@@ -978,6 +979,7 @@ mod tests {
                 shared_gate: DevicePtr(0xb0_0000_0000),
                 gate_scalars: DevicePtr(0xc0_0000_0000),
                 topk: TOPK,
+                mxfp4: false,
             }),
         }
     }

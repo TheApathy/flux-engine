@@ -127,7 +127,122 @@ fn validate_router_bf16_tk64(
     Ok(())
 }
 
+pub(crate) fn note_upmix_w4a4_ready(
+    input: DevicePtr,
+    req: &crate::layers::qwen4_hyper::prefill_fused::UpmixW4a4Request,
+) {
+    super::qwen4_prefill_compact::qwen4_moe_w4a4::note_w4a4_xq(input, req.rows, req.w4_in_base);
+    if !req.shared_gate.is_null() && !req.ss_out.is_null() {
+        super::qwen4_compact_ops::note_gate_scalars(input, req.shared_gate, req.rows, req.ss_out);
+    }
+    if !req.a8_out.is_null() && !req.a8_scale_out.is_null() {
+        crate::layers::qwen4_fast_proj::note_prequant_fp8_act(input, req.rows, 2560, req.stream);
+    }
+}
+
 impl MoeLayer {
+    /// Builds a zero-BF16-roundtrip MoE boundary request for `hc_bm64_mxfp8_w4a4_gate`
+    /// when every downstream MoE consumer (shared W4A4, FP8 router, routed W4A4 gateup,
+    /// and shared gate sigmoid) consumes the pre-quantized outputs directly without
+    /// reading BF16 `mixed`.
+    pub(crate) fn prefill_upmix_w4a4_request(
+        &self,
+        rows: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<Option<crate::layers::qwen4_hyper::prefill_fused::UpmixW4a4Request>> {
+        use super::qwen4_prefill_compact::qwen4_moe_w4a4 as w4a4;
+        if !crate::layers::qwen4_hyper::prefill_fused::mhc_w4a4_gate_enabled()
+            || !crate::layers::qwen4_hyper::prefill_fused::mhc_bm64_mxfp8_enabled()
+        {
+            return Ok(None);
+        }
+        let h = ctx.config.hidden_size;
+        let shared_inter = ctx.config.shared_expert_intermediate_size;
+        if h != 2560
+            || shared_inter == 0
+            || rows < w4a4::W4A4_MIN_PREFILL_ROWS
+            || rows < 1024
+            || self.fp8_gate_weight_ptrs.is_some()
+            || self.pre_expert_norm.is_some()
+            || self.weights.router_pre_norm.is_some()
+            || self.gate_nvfp4.is_none()
+            || !super::qwen4_prefill_compact::request_active(self.qwen4_compact.is_some())
+            || !super::qwen4_shared_v7::selected()
+            || !super::qwen4_shared_v7::w4a8_selected()
+            || !w4a4::shared_w4a4_enabled()
+            || prefill_shared_overlap_enabled()
+            || super::dump::enabled()
+            || crate::layers::qwen4_oracle::root().is_some()
+            || crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled()
+                .is_enabled()
+            || (ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1))
+            || crate::layers::qwen4_fakequant::current()?.moe_shared_v7
+            || crate::layers::qwen4_prefill_native::shared::lookup(
+                self.weights.shared_expert_gate.weight,
+            )
+            .is_some()
+            || !crate::layers::qwen4_fast_proj::fp8_tensor_scales()
+            || router_bf16_tk64_selected(rows)
+            || crate::layers::qwen4_prefill_native::router_bf16(self.weights.gate.weight)
+            || super::qwen4_router_bf16::selected().is_ok_and(|v| v)
+            || crate::model::qwen4_prefill_engagement::slot_r2_active_for(rows)
+            || std::env::var_os("ATLAS_QWEN4_ORACLE_DUMP").is_some()
+            || std::env::var("ATLAS_QWEN4_PREFILL_NATIVE").ok().as_deref() == Some("1")
+        {
+            return Ok(None);
+        }
+        let w4a4_mode = super::qwen4_prefill_compact::w4a4_mode()?;
+        if !w4a4_mode.is_enabled() {
+            return Ok(None);
+        }
+        if w4a4::w4a4_protected_boundary()?.is_protected(
+            self.qwen4_compact.map(|c| c.layer_idx),
+            Some(ctx.config.num_hidden_layers),
+        ) {
+            return Ok(None);
+        }
+        let Some(wide) = self.qwen4_compact.and_then(|c| c.wide) else {
+            return Ok(None);
+        };
+        if wide.w4a4_v32.is_none_or(|k| k.down_bf16_gated.is_none()) {
+            return Ok(None);
+        }
+        let sizes = ctx.buffers.sizes();
+        let Ok(w4_layout) = w4a4::W4a4ScratchLayout::for_rows(
+            rows,
+            w4a4_mode,
+            sizes.expert_up_out,
+            sizes.expert_gate_out,
+        ) else {
+            return Ok(None);
+        };
+        if sizes.moe_gate_scalars < rows * 4 {
+            return Ok(None);
+        }
+        let Some((a8_out, a8_scale_out)) =
+            crate::layers::qwen4_fast_proj::reserve_prequant_fp8_act_direct(ctx.gpu, rows, 2560)?
+        else {
+            return Ok(None);
+        };
+        let w4_in_base = ctx.buffers.expert_up_out();
+        let (w4_xq, w4_xs, w4_xscale2) = w4_layout.input_ptrs(w4_in_base);
+        Ok(Some(
+            crate::layers::qwen4_hyper::prefill_fused::UpmixW4a4Request {
+                w4_in_base,
+                w4_xq,
+                w4_xs,
+                w4_xscale2,
+                a8_out,
+                a8_scale_out,
+                shared_gate: self.weights.shared_expert_gate.weight,
+                ss_out: ctx.buffers.moe_gate_scalars(),
+                rows,
+                stream,
+            },
+        ))
+    }
+
     /// N-token prefill via grouped GEMM: sort-by-expert → tensor-core GEMM per expert.
     ///
     /// Each expert's weight matrix is loaded once (not per-token), cutting LPDDR5X
@@ -286,10 +401,69 @@ impl MoeLayer {
             PrefillOverlapJoinGuard::new(ctx.gpu, stream, self.prefill_stream, self.event_b);
 
         // A shared W4A8 dispatch below may leave this layer's MXFP8 x (and router FP8 act) for this layer only.
-        super::qwen4_compact_ops::forget_xq();
-        crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
+        // Preserve pre-quantized W4A4 + FP8 router + shared-gate state when `hc_bm64_mxfp8_w4a4_gate`
+        // just produced all three directly from Phase-2 SMEM for this exact input.
+        if !super::qwen4_prefill_compact::qwen4_moe_w4a4::w4a4_xq_ready(
+            input,
+            num_tokens,
+            ctx.buffers.expert_up_out(),
+        ) {
+            super::qwen4_compact_ops::forget_xq();
+        }
+        if !crate::layers::qwen4_fast_proj::has_prequant_fp8_act(
+            input, num_tokens, h as usize, stream,
+        ) {
+            crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
+        }
+        super::qwen4_prefill_compact::qwen4_moe_w4a4::direct_accum_reset();
         let qwen4_compact_active =
             super::qwen4_prefill_compact::request_active(self.qwen4_compact.is_some());
+        let is_ep_prefill_early =
+            ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
+        if has_shared
+            && qwen4_compact_active
+            && !is_ep_prefill_early
+            && !super::dump::enabled()
+            && self.pre_expert_norm.is_none()
+            && crate::layers::qwen4_oracle::root().is_none()
+            && h == 2560
+            && inter == 640
+            && top_k == 10
+            && let Some(n_group_tiles) =
+                super::qwen4_prefill_compact::qwen4_moe_w4a4::direct_accum_n_group_tiles()?
+            && let Ok(w4a4_mode) = super::qwen4_prefill_compact::w4a4_mode()
+            && w4a4_mode.uses_w4a4_down()
+            && !crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled()
+                .is_enabled()
+            && num_tokens >= super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS
+            && !super::qwen4_prefill_compact::qwen4_moe_w4a4::w4a4_protected_boundary()?
+                .is_protected(
+                    self.qwen4_compact.map(|c| c.layer_idx),
+                    Some(ctx.config.num_hidden_layers),
+                )
+            && self
+                .qwen4_compact
+                .and_then(|c| c.wide)
+                .and_then(|w| w.w4a4_v32)
+                .is_some_and(|k| k.has_direct_accum())
+        {
+            let moe_out = ctx.buffers.moe_output();
+            if !moe_out.is_null() && moe_out.0.is_multiple_of(16) {
+                let eff_ng =
+                    if super::qwen4_prefill_compact::qwen4_moe_w4a4::direct_accum_fka_mode()
+                        == super::qwen4_prefill_compact::qwen4_moe_w4a4::DirectAccumFkaMode::Auto
+                    {
+                        super::qwen4_prefill_compact::qwen4_moe_w4a4::adaptive_fka_n_group_tiles(
+                            num_tokens,
+                        )
+                    } else {
+                        n_group_tiles
+                    };
+                super::qwen4_prefill_compact::qwen4_moe_w4a4::arm_direct_accum(
+                    moe_out, num_tokens, eff_ng,
+                );
+            }
+        }
         // RAII guard for Wave-17 full shared-W4A8 overlap: arms `AfterRouted` deferral across
         // `run_routed_grouped_gemm` and guarantees any side-stream `shared_w4a8` event is joined
         // back onto `stream` before `shared_out` (`attn_output`) is consumed or on any early
@@ -615,6 +789,10 @@ impl MoeLayer {
         };
         prof_step!("pre_expert_norm");
 
+        super::qwen4_prefill_compact::qwen4_moe_w4a4::attach_direct_accum_routing(
+            token_to_perm,
+            weights_dev,
+        );
         // 4-6. Routed grouped-GEMM phase (grid sizing → grouped gate+up
         // GEMM → SiLU → grouped down GEMM). Hoisted to forward_prefill_routed.rs
         // to keep this file under the 500 LoC cap; behavior identical.
@@ -639,6 +817,20 @@ impl MoeLayer {
         let join_result = shared_overlap_guard.join();
         routed_result?;
         join_result?;
+        let (direct_accum_incomplete, direct_accum_done) =
+            super::qwen4_prefill_compact::qwen4_moe_w4a4::finish_direct_accum();
+        anyhow::ensure!(
+            !direct_accum_incomplete,
+            "v32_w4a4 direct-accum: shared_expert seeded moe_output but routed DOWN did not execute direct-accum"
+        );
+        if direct_accum_done {
+            let _ = super::qwen4_compact_ops::take_gate_scalars(
+                input,
+                self.weights.shared_expert_gate.weight,
+                num_tokens,
+            );
+            return Ok(());
+        }
         let expert_down_out = ctx.buffers.expert_down_out();
         // ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8: this dispatch may have written
         // payload + scales, optionally followed by one packed residual-u32 per
@@ -670,30 +862,40 @@ impl MoeLayer {
         } else {
             spark_runtime::gpu::DevicePtr::NULL
         };
+        let moe_combine = crate::layers::qwen4_hyper::pending::MoeCombine {
+            slot_scales,
+            slot_corrections,
+            expert_out: expert_down_out,
+            token_to_perm,
+            topk_weights: weights_dev,
+            shared_out: ctx.buffers.attn_output(),
+            gate_input: input,
+            shared_gate: self.weights.shared_expert_gate.weight,
+            gate_scalars,
+            topk: top_k,
+            mxfp4: slot_storage.is_mxfp4(),
+        };
         if has_shared
             && !is_ep_prefill
             && !use_overlap
             && !super::dump::enabled()
-            && crate::layers::qwen4_hyper::pending::record_combine(
-                crate::layers::qwen4_hyper::pending::MoeCombine {
-                    slot_scales,
-                    slot_corrections,
-                    expert_out: expert_down_out,
-                    token_to_perm,
-                    topk_weights: weights_dev,
-                    shared_out: ctx.buffers.attn_output(),
-                    gate_input: input,
-                    shared_gate: self.weights.shared_expert_gate.weight,
-                    gate_scalars,
-                    topk: top_k,
-                },
-            )
+            && crate::layers::qwen4_hyper::pending::record_combine(moe_combine)
         {
             return Ok(());
         }
 
         // 7 + 8. Unpermute + weighted reduce + shared expert blend.
         let output = ctx.buffers.moe_output();
+        if slot_storage.is_mxfp4() {
+            crate::layers::qwen4_hyper::pending::materialize_combine(
+                &moe_combine,
+                output,
+                n as usize,
+                ctx.gpu,
+                stream,
+            )?;
+            return Ok(());
+        }
         let fused_unpermute_blend = has_shared
             && !is_ep_prefill
             && !use_overlap

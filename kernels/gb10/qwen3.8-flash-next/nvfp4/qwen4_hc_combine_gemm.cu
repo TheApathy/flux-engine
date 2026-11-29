@@ -23,3 +23,4 @@
 #include "detail/hc_combine/hc_bm64_upmix.cuh"
 #include "detail/hc_combine/hc_bm32_nvfp4.cuh"
 #include "detail/hc_combine/hc_bm32_mxfp8.cuh"
+#include "detail/hc_combine/hc_bm64_mxfp8.cuh"

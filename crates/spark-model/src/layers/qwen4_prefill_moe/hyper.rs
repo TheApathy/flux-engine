@@ -21,13 +21,22 @@ pub(super) fn finish(
 ) -> Result<()> {
     use spark_runtime::cublaslt::stage_timer::mark;
     mark("mixer", stream);
+    // Optional zero-BF16-roundtrip MoE boundary: when `hc_bm64_mxfp8_w4a4_gate` is eligible,
+    // it writes `w4_xq + w4_xs + w4_xscale2 + a8_out + a8_scale + ss_out` directly from
+    // Phase-2 SMEM and skips the 82.4 MB BF16 `mixed` write + reread completely.
+    let w4a4_req = match ffn {
+        FfnComponent::Moe(moe) => moe.prefill_upmix_w4a4_request(rows, ctx, stream)?,
+        _ => None,
+    };
+    let _w4a4 = prefill_fused::UpmixW4a4Arm::enter(w4a4_req);
     // The MoE FFN reads only the packed rows in norm_output.
     let _amax = crate::layers::qwen4_fp8_act_amax::Arm::enter(
-        rows >= 1024 && crate::layers::qwen4_fast_proj::fp8_tensor_scales(),
+        w4a4_req.is_none() && rows >= 1024 && crate::layers::qwen4_fast_proj::fp8_tensor_scales(),
     )?;
     let mxfp8_req = match ffn {
         FfnComponent::Moe(moe)
-            if rows > 16
+            if w4a4_req.is_none()
+                && rows > 16
                 && ctx.config.hidden_size == 2560
                 && ctx.buffers.sizes().expert_up_out >= rows * (2560 + 80) =>
         {
@@ -67,6 +76,7 @@ pub(super) fn finish(
     }
     let ffn_result = ffn.forward_prefill(input, rows, ctx, stream);
     crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
+    crate::layers::moe::qwen4_prefill_compact::qwen4_moe_w4a4::forget_w4a4_xq();
     let combine = pending::take_combine_sink();
     ffn_result?;
     mark("moe", stream);

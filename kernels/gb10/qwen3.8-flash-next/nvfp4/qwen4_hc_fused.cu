@@ -638,3 +638,268 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_up(
     asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;\n"
                  :: "l"(dst + 1), "r"(v1.x), "r"(v1.y), "r"(v1.z), "r"(v1.w), "l"(pol) : "memory");
 }
+
+// ---------------------------------------------------------------------------
+// Fused mHC folded weight prep directly into MXFP8 (E4M3 + block-32 UE8M0)
+// inside the existing `s.folded` scratch buffer (3.27 MiB vs 6.33 MiB BF16):
+//   - `folded_q` at offset 0: `[4][324][2560]` E4M3 (`3,317,760 B`)
+//   - `folded_s` at offset `3,317,760`: `[4][80][352]` UE8M0 (`112,640 B`,
+//     padded cols `324..351` zeroed for coalesced 16B `cp.async` loads).
+// Grid: ceil((81*4*80 + 4*80*7) / 256) = 110, Block: 256.
+__device__ __forceinline__ unsigned int hc_prep_pack_e4m3x4(float a, float b, float c, float d) {
+    unsigned short p0, p1;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(p0) : "f"(a), "f"(b));
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(p1) : "f"(c), "f"(d));
+    return static_cast<unsigned int>(p0) | (static_cast<unsigned int>(p1) << 16);
+}
+
+extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_weights_mxfp8(
+    const unsigned char* __restrict__ down_packed,
+    const unsigned char* __restrict__ down_scales,
+    const unsigned char* __restrict__ inject_packed,
+    const unsigned char* __restrict__ inject_scales,
+    const __nv_bfloat16* __restrict__ norm_w,
+    unsigned char* __restrict__ folded_mxfp8,
+    unsigned int rank,
+    unsigned int hidden,
+    unsigned int hc
+) {
+    if (rank != 320u || hidden != 2560u || hc != 4u) __trap();
+    constexpr unsigned int kNTotal = 324u;
+    constexpr unsigned int kNPad = 352u;
+    constexpr unsigned int kBlocksK = 80u;  // 2560 / 32
+    constexpr unsigned long long kScaleOff = 4ull * kNTotal * 2560ull;  // 3,317,760 B
+    constexpr unsigned int kMainThreads = 81u * 4u * kBlocksK;          // 25,920
+    constexpr unsigned int kPadWords = 4u * kBlocksK * ((kNPad - kNTotal) / 4u);  // 2,240
+
+    const unsigned int g = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned char* const folded_s = folded_mxfp8 + kScaleOff;
+    if (g >= kMainThreads) {
+        const unsigned int p = g - kMainThreads;
+        if (p < kPadWords) {
+            const unsigned int skb = p / 7u;
+            const unsigned int w = p - skb * 7u;
+            *reinterpret_cast<unsigned int*>(folded_s + (unsigned long long)skb * kNPad + kNTotal + w * 4u) = 0u;
+        }
+        return;
+    }
+
+    const float lut_lane = HC_DQ_E2M1_LUT[threadIdx.x & 15u];
+    const unsigned int n4 = g / (4u * kBlocksK);
+    const unsigned int rem = g - n4 * (4u * kBlocksK);
+    const unsigned int s = rem / kBlocksK;
+    const unsigned int kb = rem - s * kBlocksK;
+    const unsigned int gi0 = s * 160u + kb * 2u;
+    const unsigned int n_base = n4 * 4u;
+    const unsigned int r_base = (n4 < 80u) ? n_base : 0u;
+    const unsigned char* const pk = (n4 < 80u) ? down_packed : inject_packed;
+    const unsigned char* const sc = (n4 < 80u) ? down_scales : inject_scales;
+
+    const uint4* const nw_vec = reinterpret_cast<const uint4*>(norm_w + (unsigned long long)gi0 * 16ull);
+    float nw[32];
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const uint4 v = nw_vec[c];
+        const unsigned int words[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+        for (int b = 0; b < 4; ++b) {
+            const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&words[b]));
+            nw[c * 8 + 2 * b + 0] = 1.0f + f.x;
+            nw[c * 8 + 2 * b + 1] = 1.0f + f.y;
+        }
+    }
+
+    unsigned int s4_packed = 0u;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const unsigned long long grp0 = (unsigned long long)(r_base + (unsigned int)k) * 640ull + gi0;
+        const uint2 p8_0 = *reinterpret_cast<const uint2*>(pk + grp0 * 8ull);
+        const uint2 p8_1 = *reinterpret_cast<const uint2*>(pk + (grp0 + 1ull) * 8ull);
+        __nv_fp8_e4m3 fp8_0, fp8_1;
+        *reinterpret_cast<unsigned char*>(&fp8_0) = sc[grp0];
+        *reinterpret_cast<unsigned char*>(&fp8_1) = sc[grp0 + 1ull];
+        const float sf0 = (float)fp8_0;
+        const float sf1 = (float)fp8_1;
+
+        float fv[32];
+        float amax = 0.0f;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const uint2 p8 = (half == 0) ? p8_0 : p8_1;
+            const float sf = (half == 0) ? sf0 : sf1;
+#pragma unroll
+            for (int b = 0; b < 8; ++b) {
+                const unsigned int word = (b < 4) ? p8.x : p8.y;
+                const unsigned int bv = (word >> ((b & 3) * 8)) & 0xFFu;
+                const float l0 = __shfl_sync(0xffffffffu, lut_lane, bv & 0xFu);
+                const float l1 = __shfl_sync(0xffffffffu, lut_lane, bv >> 4);
+                const float2 w01 = __bfloat1622float2(__floats2bfloat162_rn(l0 * sf, l1 * sf));
+                const int idx = half * 16 + 2 * b;
+                const float v0 = w01.x * nw[idx];
+                const float v1 = w01.y * nw[idx + 1];
+                fv[idx] = v0;
+                fv[idx + 1] = v1;
+                amax = fmaxf(amax, fmaxf(fabsf(v0), fabsf(v1)));
+            }
+        }
+
+        unsigned int ss = 0u;
+        float inv = 0.0f;
+        if (amax > 0.0f) {
+            int e;
+            const float m = frexpf(__fmul_rn(amax, 1.0f / 448.0f), &e);
+            int k_exp = (m == 0.5f) ? e - 1 : e;
+            k_exp = max(-127, min(127, k_exp));
+            inv = __int_as_float((127 - k_exp) << 23);
+            ss = static_cast<unsigned int>(k_exp + 127) & 0xffu;
+        }
+        s4_packed |= (ss << (k * 8));
+
+        const unsigned int q0 = hc_prep_pack_e4m3x4(fv[0] * inv, fv[1] * inv, fv[2] * inv, fv[3] * inv);
+        const unsigned int q1 = hc_prep_pack_e4m3x4(fv[4] * inv, fv[5] * inv, fv[6] * inv, fv[7] * inv);
+        const unsigned int q2 = hc_prep_pack_e4m3x4(fv[8] * inv, fv[9] * inv, fv[10] * inv, fv[11] * inv);
+        const unsigned int q3 = hc_prep_pack_e4m3x4(fv[12] * inv, fv[13] * inv, fv[14] * inv, fv[15] * inv);
+        const unsigned int q4 = hc_prep_pack_e4m3x4(fv[16] * inv, fv[17] * inv, fv[18] * inv, fv[19] * inv);
+        const unsigned int q5 = hc_prep_pack_e4m3x4(fv[20] * inv, fv[21] * inv, fv[22] * inv, fv[23] * inv);
+        const unsigned int q6 = hc_prep_pack_e4m3x4(fv[24] * inv, fv[25] * inv, fv[26] * inv, fv[27] * inv);
+        const unsigned int q7 = hc_prep_pack_e4m3x4(fv[28] * inv, fv[29] * inv, fv[30] * inv, fv[31] * inv);
+
+        uint4* const dst = reinterpret_cast<uint4*>(
+            folded_mxfp8 + ((unsigned long long)s * kNTotal + n_base + (unsigned int)k) * 2560ull
+            + (unsigned long long)kb * 32ull);
+        uint64_t pol_el;
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol_el));
+        asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;\n"
+                     :: "l"(dst + 0), "r"(q0), "r"(q1), "r"(q2), "r"(q3), "l"(pol_el) : "memory");
+        asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;\n"
+                     :: "l"(dst + 1), "r"(q4), "r"(q5), "r"(q6), "r"(q7), "l"(pol_el) : "memory");
+    }
+
+    unsigned int* const sdst = reinterpret_cast<unsigned int*>(
+        folded_s + ((unsigned long long)s * kBlocksK + kb) * kNPad + n_base);
+    *sdst = s4_packed;
+}
+
+// ---------------------------------------------------------------------------
+// Pre-transcode mHC `up` NVFP4 weights [4, 2560, 320] ONCE per layer into
+// pre-swizzled MXFP8 inside `s.up` (3.28 MiB <= 6.25 MiB BF16 `s.up`):
+//   - `up_q` at offset 0: `[80][2][128][160]` E4M3 (`3,276,800 B`), matching
+//     the exact swizzled SMEM layout of `hc_bm64_mxfp8::sB2[slot]`.
+//   - `up_s` at offset `3,276,800`: `[80][2][128][8]` UE8M0 (`163,840 B`).
+// Grid: [80, 1, 1], Block: [256, 1, 1].
+__device__ __forceinline__ unsigned int hc_up_norm_e4m3_scale(unsigned int s_own, int e32) {
+    const unsigned int mag = s_own & 0x7fu;
+    const bool norm = (mag >= 8u);
+    const int lz = __clz(static_cast<int>(mag));
+    const int exp_b = norm ? static_cast<int>(mag >> 3) : (29 - lz);
+    const unsigned int sig = norm ? (8u | (mag & 7u)) : (mag << ((lz - 28) & 3));
+    const int new_exp = exp_b - e32;
+    const unsigned int normal_res = (static_cast<unsigned int>(new_exp) << 3) | (sig & 7u);
+    const unsigned int shift = static_cast<unsigned int>(min(max(1, 1 - new_exp), 5));
+    const unsigned int q = sig >> shift;
+    const unsigned int half = 1u << (shift - 1u);
+    const unsigned int sub_res = (sig + half - 1u + (q & 1u)) >> shift;
+    unsigned int res = (new_exp >= 1) ? normal_res : sub_res;
+    res = (mag == 0u) ? 0u : res;
+    res = (mag == 0x7fu) ? 0x7fu : res;
+    return res;
+}
+
+__device__ __forceinline__ uint2 hc_up_e4m3_lut_ptx(unsigned int r_byte) {
+    const unsigned short r_pair =
+        static_cast<unsigned short>((r_byte & 0xffu) | ((r_byte & 0xffu) << 8));
+    unsigned int h_r, m0, m1, m2, m3;
+    unsigned short p0, p1, p2, p3;
+    asm("cvt.rn.f16x2.e4m3x2 %0, %1;\n" : "=r"(h_r) : "h"(r_pair));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(m0) : "r"(h_r), "r"(0x38000000u));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(m1) : "r"(h_r), "r"(0x3e003c00u));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(m2) : "r"(h_r), "r"(0x42004000u));
+    asm("mul.rn.f16x2 %0, %1, %2;\n" : "=r"(m3) : "r"(h_r), "r"(0x46004400u));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(p0) : "r"(m0));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(p1) : "r"(m1));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(p2) : "r"(m2));
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;\n" : "=h"(p3) : "r"(m3));
+    unsigned int lo, hi;
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(lo) : "r"(static_cast<unsigned int>(p0)), "r"(static_cast<unsigned int>(p1)));
+    asm("prmt.b32 %0, %1, %2, 0x5410;" : "=r"(hi) : "r"(static_cast<unsigned int>(p2)), "r"(static_cast<unsigned int>(p3)));
+    return make_uint2(lo, hi);
+}
+
+__device__ __forceinline__ uint2 hc_up_decode8_nvfp4_e4m3(unsigned int p4, uint2 lut) {
+    const unsigned int lo = p4 & 0xffffu;
+    const unsigned int hi = p4 >> 16;
+    unsigned int w0, w1;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(w0) : "r"(lut.x), "r"(lut.y), "r"(lo & 0x7777u));
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(w1) : "r"(lut.x), "r"(lut.y), "r"(hi & 0x7777u));
+    const unsigned int s0 = ((lo & 0x0008u) << 4) | ((lo & 0x0080u) << 8) |
+                            ((lo & 0x0800u) << 12) | ((lo & 0x8000u) << 16);
+    const unsigned int s1 = ((hi & 0x0008u) << 4) | ((hi & 0x0080u) << 8) |
+                            ((hi & 0x0800u) << 12) | ((hi & 0x8000u) << 16);
+    return make_uint2(w0 ^ s0, w1 ^ s1);
+}
+
+extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_up_mxfp8(
+    const unsigned char* __restrict__ up_packed,
+    const unsigned char* __restrict__ up_scales,
+    unsigned char* __restrict__ up_mxfp8,
+    unsigned int rank,
+    unsigned int hidden,
+    unsigned int hc
+) {
+    if (rank != 320u || hidden != 2560u || hc != 4u) __trap();
+    constexpr unsigned int kRankHalf = 160u;
+    constexpr unsigned int kRankGroups4 = 20u;
+    constexpr unsigned int kStageB2 = 128u * kRankHalf;        // 20,480 B
+    constexpr unsigned int kStageSB2 = 128u * 8u;              //  1,024 B
+    constexpr unsigned long long kUpScaleOff = 80ull * 2ull * kStageB2;  // 3,276,800 B
+
+    const unsigned int ht = blockIdx.x;
+    if (ht >= 80u) return;
+    const unsigned int kh = threadIdx.x >> 7;     // 0..1
+    const unsigned int br = threadIdx.x & 127u;   // 0..127
+    const unsigned int bst = br >> 5;             // 0..3
+    const unsigned int bh = br & 31u;             // 0..31
+    const unsigned long long row_id = static_cast<unsigned long long>(bst) * 2560ull + ht * 32ull + bh;
+    const unsigned char* const p_row = up_packed + row_id * kRankHalf + static_cast<unsigned long long>(kh) * 80ull;
+    const unsigned char* const s_row = up_scales + row_id * kRankGroups4 + static_cast<unsigned long long>(kh) * 10ull;
+
+    const unsigned long long slice = static_cast<unsigned long long>(ht) * 2ull + kh;
+    unsigned char* const q_dst_row = up_mxfp8 + slice * kStageB2 + static_cast<unsigned long long>(br) * kRankHalf;
+    unsigned char* const s_dst_row = up_mxfp8 + kUpScaleOff + slice * kStageSB2 + static_cast<unsigned long long>(br) * 8ull;
+    const unsigned int swz0 = ((br >> 2) & 1u) << 4;
+    const unsigned int swz1 = swz0 ^ 16u;
+
+    unsigned int sc_lo = 0u;
+    unsigned int sc_hi = 0u;
+#pragma unroll
+    for (unsigned int kb = 0u; kb < 5u; ++kb) {
+        const uint4 p16 = *reinterpret_cast<const uint4*>(p_row + kb * 16u);
+        const unsigned int s0 = static_cast<unsigned int>(s_row[kb * 2u]);
+        const unsigned int s1 = static_cast<unsigned int>(s_row[kb * 2u + 1u]);
+        const unsigned int s_max = max(s0 & 0x7fu, s1 & 0x7fu);
+        const int e32 = (s_max >= 8u) ? (static_cast<int>(s_max >> 3) - 7)
+                      : (s_max != 0u) ? (22 - __clz(static_cast<int>(s_max)))
+                                      : 0;
+        const unsigned int r0 = hc_up_norm_e4m3_scale(s0, e32);
+        const unsigned int r1 = hc_up_norm_e4m3_scale(s1, e32);
+        const uint2 lut0 = hc_up_e4m3_lut_ptx(r0);
+        const uint2 lut1 = hc_up_e4m3_lut_ptx(r1);
+        const uint2 d0 = hc_up_decode8_nvfp4_e4m3(p16.x, lut0);
+        const uint2 d1 = hc_up_decode8_nvfp4_e4m3(p16.y, lut0);
+        const uint2 d2 = hc_up_decode8_nvfp4_e4m3(p16.z, lut1);
+        const uint2 d3 = hc_up_decode8_nvfp4_e4m3(p16.w, lut1);
+        uint64_t pol_el;
+        asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol_el));
+        asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;\n"
+                     :: "l"(q_dst_row + kb * 32u + swz0), "r"(d0.x), "r"(d0.y), "r"(d1.x), "r"(d1.y), "l"(pol_el) : "memory");
+        asm volatile("st.global.L2::cache_hint.v4.u32 [%0], {%1, %2, %3, %4}, %5;\n"
+                     :: "l"(q_dst_row + kb * 32u + swz1), "r"(d2.x), "r"(d2.y), "r"(d3.x), "r"(d3.y), "l"(pol_el) : "memory");
+        const unsigned int e_byte = static_cast<unsigned int>((e32 + 127) & 0xffu);
+        if (kb < 4u) {
+            sc_lo |= (e_byte << (kb * 8u));
+        } else {
+            sc_hi = e_byte;
+        }
+    }
+    *reinterpret_cast<uint2*>(s_dst_row) = make_uint2(sc_lo, sc_hi);
+}

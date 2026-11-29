@@ -574,6 +574,7 @@ mod qwen4_ba_gemm;
 mod qwen4_dense_fp8_arm;
 mod qwen4_gdn_conv_v2;
 mod qwen4_gdn_fi;
+pub(crate) use qwen4_gdn_fi::native_tc_gdn_enabled;
 pub(crate) use qwen4_gdn_fi::reserve_bridge as reserve_qwen4_gdn_fi_bridge;
 mod qwen4_cross_seq_verify;
 pub(crate) use qwen4_cross_seq_verify::CROSS_SEQ_TABLE_BYTES;

@@ -331,7 +331,7 @@ mod forward_k3;
 mod forward_k3_fused;
 mod forward_k5;
 mod forward_phase;
-mod forward_prefill;
+pub(crate) mod forward_prefill;
 mod forward_prefill_fp8;
 mod forward_prefill_phase;
 mod helpers_a;

@@ -6,7 +6,7 @@
 
 namespace {
 
-template <typename Shape>
+template <typename Shape, bool WANT_FP8 = false>
 __device__ __forceinline__ void v32_nvfp4_quant_rows_gate_impl(
     const __nv_bfloat16* __restrict__ src,
     unsigned char* __restrict__ xq,
@@ -14,7 +14,10 @@ __device__ __forceinline__ void v32_nvfp4_quant_rows_gate_impl(
     float* __restrict__ x_scale2,
     const __nv_bfloat16* __restrict__ shared_gate,
     float* __restrict__ ss_out,
-    unsigned int rows
+    unsigned int rows,
+    const unsigned int* __restrict__ amax_bits = nullptr,
+    unsigned char* __restrict__ a8_out = nullptr,
+    float* __restrict__ a_scale_out = nullptr
 ) {
     constexpr unsigned kHidden = Shape::HIDDEN;
     constexpr unsigned kHalfHidden = Shape::HIDDEN_HALF;
@@ -25,6 +28,11 @@ __device__ __forceinline__ void v32_nvfp4_quant_rows_gate_impl(
     constexpr unsigned kTailElems = kHidden - kPass0Elems;           // 512 for H=2560
     constexpr unsigned kTailThreads = kTailElems / 8u;               // 64 for H=2560
     constexpr unsigned kPass0ScaleWords = kPass0Elems / 64u;         // 32
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1030)
+    constexpr unsigned kA8PinMaxRow = 20480u;
+#else
+    constexpr unsigned kA8PinMaxRow = 0u;
+#endif
 
     static_assert((kHidden % kBlendThreads) == 0u,
                   "v32_nvfp4_quant_rows_gate requires HIDDEN divisible by 256");
@@ -39,6 +47,18 @@ __device__ __forceinline__ void v32_nvfp4_quant_rows_gate_impl(
     uint64_t pol_ef = 0;
     asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol_el));
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol_ef));
+
+    const bool want_a8 = WANT_FP8 && (a8_out != nullptr && amax_bits != nullptr);
+    float fp8_inv = 0.0f;
+    if constexpr (WANT_FP8) {
+        if (want_a8) {
+            const float fp8_amax = fmaxf(__uint_as_float(amax_bits[0]), 1e-30f);
+            fp8_inv = 448.0f / fp8_amax;
+            if (a_scale_out != nullptr && blockIdx.x == 0u && bt == 0u) {
+                a_scale_out[0] = fp8_amax / 448.0f;
+            }
+        }
+    }
 
     const bool gate_aligned16 = (shared_gate != nullptr) &&
                                 ((reinterpret_cast<uintptr_t>(shared_gate) & 15u) == 0u);
@@ -106,6 +126,25 @@ __device__ __forceinline__ void v32_nvfp4_quant_rows_gate_impl(
         if (shared_gate != nullptr && ss_out != nullptr) {
             stage_gate_prod(0u, v0);
         }
+        if constexpr (WANT_FP8) {
+            if (want_a8) {
+                uint2* const out2 =
+                    reinterpret_cast<uint2*>(a8_out + static_cast<unsigned long long>(r) * kHidden);
+                const unsigned wa0 = qwen4_nvfp4_detail::pack_e4m3x4_nv(
+                    v0[0] * fp8_inv, v0[1] * fp8_inv, v0[2] * fp8_inv, v0[3] * fp8_inv);
+                const unsigned wa1 = qwen4_nvfp4_detail::pack_e4m3x4_nv(
+                    v0[4] * fp8_inv, v0[5] * fp8_inv, v0[6] * fp8_inv, v0[7] * fp8_inv);
+                if constexpr (kA8PinMaxRow > 0u) {
+                    if (r < (kA8PinMaxRow > 0u ? kA8PinMaxRow : 1u)) {
+                        v32_st8_l2_el(out2 + bt, make_uint2(wa0, wa1), pol_el);
+                    } else {
+                        out2[bt] = make_uint2(wa0, wa1);
+                    }
+                } else {
+                    out2[bt] = make_uint2(wa0, wa1);
+                }
+            }
+        }
         gmax0 = fmaxf(gmax0, __shfl_xor_sync(0xffffffffu, gmax0, 1));
 
         // Pass 1: threads 0..kTailThreads-1 load remaining tail groups.
@@ -127,6 +166,25 @@ __device__ __forceinline__ void v32_nvfp4_quant_rows_gate_impl(
             }
             if (shared_gate != nullptr && ss_out != nullptr) {
                 stage_gate_prod(1u, v1);
+            }
+            if constexpr (WANT_FP8) {
+                if (want_a8) {
+                    uint2* const out2 =
+                        reinterpret_cast<uint2*>(a8_out + static_cast<unsigned long long>(r) * kHidden);
+                    const unsigned wa0 = qwen4_nvfp4_detail::pack_e4m3x4_nv(
+                        v1[0] * fp8_inv, v1[1] * fp8_inv, v1[2] * fp8_inv, v1[3] * fp8_inv);
+                    const unsigned wa1 = qwen4_nvfp4_detail::pack_e4m3x4_nv(
+                        v1[4] * fp8_inv, v1[5] * fp8_inv, v1[6] * fp8_inv, v1[7] * fp8_inv);
+                    if constexpr (kA8PinMaxRow > 0u) {
+                        if (r < (kA8PinMaxRow > 0u ? kA8PinMaxRow : 1u)) {
+                            v32_st8_l2_el(out2 + kBlendThreads + bt, make_uint2(wa0, wa1), pol_el);
+                        } else {
+                            out2[kBlendThreads + bt] = make_uint2(wa0, wa1);
+                        }
+                    } else {
+                        out2[kBlendThreads + bt] = make_uint2(wa0, wa1);
+                    }
+                }
             }
             gmax1 = fmaxf(gmax1, __shfl_xor_sync(0xffffffffu, gmax1, 1));
         }

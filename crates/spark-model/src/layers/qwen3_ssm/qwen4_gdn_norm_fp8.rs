@@ -235,39 +235,41 @@ fn parse(value: Option<&str>) -> Result<Option<Mode>> {
 /// first prefill.
 pub(super) fn mode() -> Result<Option<Mode>> {
     static SEL: std::sync::OnceLock<Result<Option<Mode>, String>> = std::sync::OnceLock::new();
-    let mode = SEL
+    let mut mode = SEL
         .get_or_init(|| parse(std::env::var(SELECTOR).ok().as_deref()).map_err(|e| e.to_string()))
         .clone()
         .map_err(|e| anyhow::anyhow!(e))?;
     if mode.is_some() {
         let _ = v2_selected()?;
         let _ = l2_discard_policy()?;
-        #[cfg(not(atlas_fi_gdn))]
-        {
-            static WARNED: std::sync::Once = std::sync::Once::new();
-            WARNED.call_once(|| {
-                tracing::warn!(
-                    "{SELECTOR} requested, but this build was compiled without FlashInfer GDN AOT objects (cfg(atlas_fi_gdn) disabled); falling back to native CUDA GDN norm path"
-                );
-            });
-            return Ok(None);
+        if !super::qwen4_gdn_fi::selected() {
+            #[cfg(not(atlas_fi_gdn))]
+            {
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| {
+                    tracing::warn!(
+                        "{SELECTOR} requested, but chunked 16-bit GDN is inactive; falling back to native CUDA GDN norm path"
+                    );
+                });
+                return Ok(None);
+            }
+            #[cfg(atlas_fi_gdn)]
+            {
+                anyhow::bail!("{SELECTOR} requires {}", super::qwen4_gdn_fi::SELECTOR);
+            }
         }
-        #[cfg(atlas_fi_gdn)]
-        {
-            ensure!(
-                super::qwen4_gdn_fi::selected(),
-                "{SELECTOR} requires {}",
-                super::qwen4_gdn_fi::SELECTOR
-            );
-            ensure!(
-                qwen4_fast_proj::selection()?.ssm
-                    && qwen4_fast_proj::fp8_selection()?.ssm
-                    && qwen4_fast_proj::fp8_tensor_scales(),
-                "{SELECTOR} requires {}=ssm, {}=ssm and ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SCALE=tensor",
-                qwen4_fast_proj::SELECTOR,
-                qwen4_fast_proj::FP8_SELECTOR
-            );
-            if mode == Some(Mode::FiStatic) {
+        ensure!(
+            qwen4_fast_proj::selection()?.ssm
+                && qwen4_fast_proj::fp8_selection()?.ssm
+                && qwen4_fast_proj::fp8_tensor_scales(),
+            "{SELECTOR} requires {}=ssm, {}=ssm and ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SCALE=tensor",
+            qwen4_fast_proj::SELECTOR,
+            qwen4_fast_proj::FP8_SELECTOR
+        );
+        if mode == Some(Mode::FiStatic) {
+            if super::qwen4_gdn_fi::use_native_tc() {
+                mode = Some(Mode::Static);
+            } else {
                 ensure!(
                     super::qwen4_gdn_fi::dtype() == Some(FiDtype::F16),
                     "{SELECTOR}=3 requires {}=2 (the FP16 export)",

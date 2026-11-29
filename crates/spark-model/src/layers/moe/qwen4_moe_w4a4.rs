@@ -27,6 +27,15 @@ pub(crate) const W4A4_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MOE_W4A4";
 /// (`V31_WS`). Default protects first 2 (`0..2`) and last 3 (`num_layers-3..num_layers`).
 /// Set `=0` to disable protection, `=N` for symmetric `(N, N)`, or `=F,L` for `(F, L)`.
 pub(crate) const W4A4_PROTECT_LAYERS_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS";
+/// Opt-in selector for `REDG.E.ADD.BF16x8` direct-accumulate `v32_w4a4` DOWN + gated shared-expert
+/// pre-seed directly into `moe_output` (eliminates `425 MiB/L` MXFP8 slot write+read round-trip and
+/// upgrades the next layer's `hc_prepare` to single-kernel `hc_bm64_upmix`).
+/// Values: unset/`"0"`/`"off"` disabled; `"1"`/`"on"`/`"true"` enabled (`n_group_tiles = 4`, 512 cols);
+/// or explicit divisor of 20 (`"2"`, `"4"`, `"5"`, `"10"`, `"20"`).
+pub(crate) const W4A4_DIRECT_ACCUM_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM";
+/// Opt-in selector to execute the Flash-Next shared expert through `v32_w4a4` (NVFP4 x NVFP4)
+/// reusing the single NVFP4 input quantization (`xq`/`xs`/`x_scale2`) across both shared and routed MoE.
+pub(crate) const W4A4_SHARED_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_SHARED_W4A4";
 
 /// Minimum prefill row count admitted by `v32_w4a4` (`rows > 256`), guaranteeing speculative
 /// decode/verify frames (`rows <= 256`) never enter `W4A4`.
@@ -37,14 +46,28 @@ pub(crate) const W4A4_MODULE: &str = "qwen4_moe_w4a4_v32";
 
 /// Kernel entry point names exported by [`W4A4_MODULE`].
 pub(crate) const KERNEL_QUANT_GATE: &str = "qwen4_nvfp4_quant_rows_v32_gate";
+pub(crate) const KERNEL_QUANT_GATE_FP8: &str = "qwen4_nvfp4_quant_rows_v32_gate_fp8";
 pub(crate) const KERNEL_GATEUP_FLAT: &str = "qwen4_moe_w4a4_gateup_v32";
 pub(crate) const KERNEL_GATEUP_TS4E: &str = "qwen4_moe_w4a4_gateup_v32_ts4e";
 pub(crate) const KERNEL_GATEUP_OQ4_FLAT: &str = "qwen4_moe_w4a4_gateup_v32_oq4";
 pub(crate) const KERNEL_GATEUP_OQ4_TS4E: &str = "qwen4_moe_w4a4_gateup_v32_oq4_ts4e";
 pub(crate) const KERNEL_DOWN_MXFP8_FLAT: &str = "qwen4_moe_w4a4_down_v32";
 pub(crate) const KERNEL_DOWN_MXFP8_TS4E: &str = "qwen4_moe_w4a4_down_v32_ts4e";
+pub(crate) const KERNEL_DOWN_MXFP4_FLAT: &str = "qwen4_moe_w4a4_down_v32_mxfp4";
+pub(crate) const KERNEL_DOWN_MXFP4_TS4E: &str = "qwen4_moe_w4a4_down_v32_mxfp4_ts4e";
+pub(crate) const W4A4_SLOT_MXFP4_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MOE_W4A4_SLOT_MXFP4";
 pub(crate) const KERNEL_DOWN_BF16_FLAT: &str = "qwen4_moe_w4a4_down_v32_bf16";
 pub(crate) const KERNEL_DOWN_BF16_TS4E: &str = "qwen4_moe_w4a4_down_v32_bf16_ts4e";
+pub(crate) const KERNEL_DOWN_BF16_GATED: &str = "qwen4_moe_w4a4_down_v32_bf16_gated";
+pub(crate) const KERNEL_SCATTER_SORTED_WEIGHTS: &str = "qwen4_moe_scatter_sorted_weights";
+pub(crate) const KERNEL_DOWN_ACCUM_FLAT: &str = "qwen4_moe_w4a4_down_v32_accum";
+pub(crate) const KERNEL_DOWN_ACCUM_TS4E: &str = "qwen4_moe_w4a4_down_v32_accum_ts4e";
+pub(crate) const KERNEL_DOWN_ACCUM_FKA_FLAT: &str = "qwen4_moe_w4a4_down_v32_accum_fka";
+pub(crate) const KERNEL_DOWN_ACCUM_FKA_TS4E: &str = "qwen4_moe_w4a4_down_v32_accum_fka_ts4e";
+/// Opt-in full-K in-SMEM `oq` multi-N-tile direct-accum DOWN (`default OFF`; set `1`/`on`/`true`
+/// to reuse `oq` across all `n_group_tiles` N-tiles in SMEM, or `auto` for row-adaptive `ng`).
+pub(crate) const W4A4_DIRECT_ACCUM_FKA_SELECTOR: &str =
+    "ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM_FKA";
 
 /// Thread-block width for all `v32_w4a4` kernels (8 warps = 4 M x 2 N).
 pub(crate) const W4A4_BLOCK: u32 = 256;
@@ -69,12 +92,22 @@ pub(crate) const W4A4_FLAT_DOWN_SMEM_BYTES: u32 = 44_608;
 pub(crate) const W4A4_TS4E_GATEUP_SMEM_BYTES: u32 = 41_600;
 /// Dynamic SMEM for Atlas-TS4E-128 `v32_w4a4` DOWN (`45,376 B <= 49,152 B`, incl. per-slice scale2 ratios).
 pub(crate) const W4A4_TS4E_DOWN_SMEM_BYTES: u32 = 45_376;
+/// Dynamic SMEM for flat-scale `v32_w4a4` direct-accum DOWN (`45,120 B <= 49,152 B`).
+pub(crate) const W4A4_FLAT_ACCUM_DOWN_SMEM_BYTES: u32 = 45_120;
+/// Dynamic SMEM for Atlas-TS4E-128 `v32_w4a4` direct-accum DOWN (`45,888 B <= 49,152 B`).
+pub(crate) const W4A4_TS4E_ACCUM_DOWN_SMEM_BYTES: u32 = 45_888;
+/// Dynamic SMEM for flat-scale full-K in-SMEM `oq` direct-accum DOWN (`72,768 B`, 1 CTA/SM).
+pub(crate) const W4A4_FLAT_ACCUM_FKA_DOWN_SMEM_BYTES: u32 = 72_768;
+/// Dynamic SMEM for Atlas-TS4E-128 full-K in-SMEM `oq` direct-accum DOWN (`73,536 B`, 1 CTA/SM).
+pub(crate) const W4A4_TS4E_ACCUM_FKA_DOWN_SMEM_BYTES: u32 = 73_536;
 
 const _: () = {
     assert!(W4A4_FLAT_GATEUP_SMEM_BYTES <= W4A4_MAX_2CTA_SMEM_BYTES);
     assert!(W4A4_FLAT_DOWN_SMEM_BYTES <= W4A4_MAX_2CTA_SMEM_BYTES);
     assert!(W4A4_TS4E_GATEUP_SMEM_BYTES <= W4A4_MAX_2CTA_SMEM_BYTES);
     assert!(W4A4_TS4E_DOWN_SMEM_BYTES <= W4A4_MAX_2CTA_SMEM_BYTES);
+    assert!(W4A4_FLAT_ACCUM_DOWN_SMEM_BYTES <= W4A4_MAX_2CTA_SMEM_BYTES);
+    assert!(W4A4_TS4E_ACCUM_DOWN_SMEM_BYTES <= W4A4_MAX_2CTA_SMEM_BYTES);
 };
 
 /// Canonical Flash-Next MoE dimensions enforced by `v32_w4a4`.
@@ -310,6 +343,253 @@ pub(crate) enum W4a4DownOutput {
         slot_q: DevicePtr,
         slot_s: DevicePtr,
     },
+    /// MXFP4 expanded slot rows (`slot_q [expanded, 1280]` + `slot_s [expanded, 80]`) matching `hc_combine`.
+    Mxfp4Slots {
+        slot_q: DevicePtr,
+        slot_s: DevicePtr,
+    },
+    /// Direct `REDG.E.ADD.BF16x8` weighted reduction into pre-seeded `moe_output [rows, 2560]`.
+    DirectAccum {
+        c_out: DevicePtr,
+        sorted_weights: DevicePtr,
+        n_group_tiles: u32,
+    },
+}
+
+/// Process-wide opt-in for MXFP4 expanded slot rows (`ATLAS_QWEN4_PREFILL_MOE_W4A4_SLOT_MXFP4=1`).
+#[must_use]
+pub(crate) fn slot_mxfp4_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var(W4A4_SLOT_MXFP4_SELECTOR)
+                .ok()
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref(),
+            Some("1" | "on" | "true")
+        )
+    })
+}
+
+/// Parses `ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM` into an optional `n_group_tiles` in `1..=20`.
+pub(crate) fn parse_direct_accum_n_group_tiles(
+    value: Option<&str>,
+) -> std::result::Result<Option<u32>, &'static str> {
+    match value.map(str::trim) {
+        None | Some("") | Some("0") | Some("off") | Some("false") => Ok(None),
+        Some("1") | Some("on") | Some("true") => Ok(Some(3)),
+        Some(raw) => {
+            let trimmed = raw.strip_prefix("ng").unwrap_or(raw);
+            match trimmed.parse::<u32>() {
+                Ok(n) if (1..=20).contains(&n) => Ok(Some(n)),
+                _ => Err("must be unset, 0, off, 1, on, or ng1..ng20 / 1..=20"),
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectAccumFkaMode {
+    Off,
+    Fixed,
+    Auto,
+}
+
+pub(crate) fn parse_direct_accum_fka_mode(value: Option<&str>) -> DirectAccumFkaMode {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("1" | "on" | "true" | "fixed") => DirectAccumFkaMode::Fixed,
+        Some("auto") => DirectAccumFkaMode::Auto,
+        _ => DirectAccumFkaMode::Off,
+    }
+}
+
+pub(crate) fn direct_accum_fka_mode() -> DirectAccumFkaMode {
+    static MODE: OnceLock<DirectAccumFkaMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        parse_direct_accum_fka_mode(
+            std::env::var(W4A4_DIRECT_ACCUM_FKA_SELECTOR)
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Computes row-adaptive `n_group_tiles` for `FULL_K_A` so the active `REDG` `moe_output`
+/// slice stays inside GB10's 24 MiB L2 while minimizing `oq` passes (`4K -> 20`, `8K -> 7`, `16K -> 4`).
+#[must_use]
+pub(crate) const fn adaptive_fka_n_group_tiles(rows: usize) -> u32 {
+    if rows <= 4096 {
+        20
+    } else if rows <= 8192 {
+        7
+    } else {
+        4
+    }
+}
+
+pub(crate) fn shared_w4a4_enabled() -> bool {
+    static SEL: OnceLock<bool> = OnceLock::new();
+    *SEL.get_or_init(|| match std::env::var(W4A4_SHARED_SELECTOR) {
+        Ok(v) => matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"),
+        Err(_) => false,
+    })
+}
+
+thread_local! {
+    static W4A4_XQ_READY: std::cell::Cell<Option<(DevicePtr, usize, DevicePtr)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+pub(crate) fn forget_w4a4_xq() {
+    W4A4_XQ_READY.with(|c| c.set(None));
+}
+
+pub(crate) fn note_w4a4_xq(input: DevicePtr, rows: usize, scratch_base: DevicePtr) {
+    W4A4_XQ_READY.with(|c| c.set(Some((input, rows, scratch_base))));
+}
+
+pub(crate) fn w4a4_xq_ready(input: DevicePtr, rows: usize, scratch_base: DevicePtr) -> bool {
+    W4A4_XQ_READY.with(|c| c.get() == Some((input, rows, scratch_base)))
+}
+
+pub(crate) fn take_w4a4_xq(input: DevicePtr, rows: usize, scratch_base: DevicePtr) -> bool {
+    W4A4_XQ_READY.with(|c| match c.replace(None) {
+        Some((inp, r, base)) => inp == input && r == rows && base == scratch_base,
+        None => false,
+    })
+}
+
+/// Returns the cached `n_group_tiles` for direct-accum W4A4 DOWN, or `None` if disabled.
+pub(crate) fn direct_accum_n_group_tiles() -> Result<Option<u32>> {
+    static MODE: OnceLock<std::result::Result<Option<u32>, String>> = OnceLock::new();
+    MODE.get_or_init(|| {
+        let value = match std::env::var(W4A4_DIRECT_ACCUM_SELECTOR) {
+            Ok(v) => Some(v),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(e) => return Err(format!("invalid {W4A4_DIRECT_ACCUM_SELECTOR}: {e}")),
+        };
+        parse_direct_accum_n_group_tiles(value.as_deref())
+            .map_err(|error| format!("{W4A4_DIRECT_ACCUM_SELECTOR}: {error}"))
+    })
+    .clone()
+    .map_err(anyhow::Error::msg)
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DirectAccumFsm {
+    Idle,
+    Armed {
+        moe_output: DevicePtr,
+        rows: usize,
+        n_group_tiles: u32,
+    },
+    Seeded {
+        moe_output: DevicePtr,
+        rows: usize,
+        n_group_tiles: u32,
+    },
+    Routed {
+        moe_output: DevicePtr,
+        rows: usize,
+        token_to_perm: DevicePtr,
+        topk_weights: DevicePtr,
+        n_group_tiles: u32,
+    },
+    Done,
+}
+
+thread_local! {
+    static DIRECT_ACCUM_FSM: std::cell::Cell<DirectAccumFsm> =
+        const { std::cell::Cell::new(DirectAccumFsm::Idle) };
+}
+
+pub(crate) fn direct_accum_reset() {
+    DIRECT_ACCUM_FSM.with(|c| c.set(DirectAccumFsm::Idle));
+}
+
+pub(crate) fn arm_direct_accum(moe_output: DevicePtr, rows: usize, n_group_tiles: u32) {
+    DIRECT_ACCUM_FSM.with(|c| {
+        c.set(DirectAccumFsm::Armed {
+            moe_output,
+            rows,
+            n_group_tiles,
+        });
+    });
+}
+
+pub(crate) fn take_direct_accum_arm(rows: usize) -> Option<(DevicePtr, u32)> {
+    DIRECT_ACCUM_FSM.with(|c| match c.get() {
+        DirectAccumFsm::Armed {
+            moe_output,
+            rows: armed_rows,
+            n_group_tiles,
+        } if armed_rows == rows => {
+            c.set(DirectAccumFsm::Idle);
+            Some((moe_output, n_group_tiles))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn mark_direct_accum_seeded(moe_output: DevicePtr, rows: usize, n_group_tiles: u32) {
+    DIRECT_ACCUM_FSM.with(|c| {
+        c.set(DirectAccumFsm::Seeded {
+            moe_output,
+            rows,
+            n_group_tiles,
+        });
+    });
+}
+
+pub(crate) fn attach_direct_accum_routing(token_to_perm: DevicePtr, topk_weights: DevicePtr) {
+    DIRECT_ACCUM_FSM.with(|c| {
+        if let DirectAccumFsm::Seeded {
+            moe_output,
+            rows,
+            n_group_tiles,
+        } = c.get()
+        {
+            c.set(DirectAccumFsm::Routed {
+                moe_output,
+                rows,
+                token_to_perm,
+                topk_weights,
+                n_group_tiles,
+            });
+        }
+    });
+}
+
+pub(crate) fn take_direct_accum_down_target(
+    moe_output: DevicePtr,
+    rows: usize,
+) -> Option<(DevicePtr, DevicePtr, u32)> {
+    DIRECT_ACCUM_FSM.with(|c| match c.get() {
+        DirectAccumFsm::Routed {
+            moe_output: dst,
+            rows: seeded_rows,
+            token_to_perm,
+            topk_weights,
+            n_group_tiles,
+        } if dst == moe_output && seeded_rows == rows => {
+            Some((token_to_perm, topk_weights, n_group_tiles))
+        }
+        _ => None,
+    })
+}
+
+pub(crate) fn mark_direct_accum_done() {
+    DIRECT_ACCUM_FSM.with(|c| c.set(DirectAccumFsm::Done));
+}
+
+/// Returns `(was_seeded_or_routed_incomplete, is_done)` and resets the FSM to `Idle`.
+pub(crate) fn finish_direct_accum() -> (bool, bool) {
+    DIRECT_ACCUM_FSM.with(|c| match c.replace(DirectAccumFsm::Idle) {
+        DirectAccumFsm::Done => (false, true),
+        DirectAccumFsm::Seeded { .. } | DirectAccumFsm::Routed { .. } => (true, false),
+        DirectAccumFsm::Idle | DirectAccumFsm::Armed { .. } => (false, false),
+    })
 }
 
 /// Parses `ATLAS_QWEN4_PREFILL_MOE_W4A4` strictly (fail-closed on unknown tokens).
@@ -345,6 +625,8 @@ pub(crate) fn w4a4_mode() -> Result<W4a4Mode> {
 pub(crate) struct W4a4V32Kernels {
     /// Single-read BF16 -> NVFP4 (`xq`, `xs`, `x_scale2`) + `shared_gate` dot quantizer.
     pub quant_gate: KernelHandle,
+    /// Single-read BF16 -> NVFP4 + `shared_gate` dot + router FP8 E4M3 activation quantizer.
+    pub quant_gate_fp8: Option<KernelHandle>,
     /// Hybrid GATEUP (flat scales): NVFP4 x NVFP4 -> MXFP8 `oq`/`os` (for `V31_WS` DOWN).
     pub gateup_flat: KernelHandle,
     /// Hybrid GATEUP (TS4E-128 scales): NVFP4 x NVFP4 -> MXFP8 `oq`/`os`.
@@ -357,13 +639,37 @@ pub(crate) struct W4a4V32Kernels {
     pub down_mxfp8_flat: KernelHandle,
     /// Full-W4A4 DOWN (TS4E-128 scales): NVFP4 `oq`/`os` -> MXFP8 `slot_q`/`slot_s`.
     pub down_mxfp8_ts4e: KernelHandle,
+    /// Full-W4A4 DOWN (flat scales): NVFP4 `oq`/`os` -> MXFP4 `slot_q`/`slot_s`.
+    pub down_mxfp4_flat: Option<KernelHandle>,
+    /// Full-W4A4 DOWN (TS4E-128 scales): NVFP4 `oq`/`os` -> MXFP4 `slot_q`/`slot_s`.
+    pub down_mxfp4_ts4e: Option<KernelHandle>,
     /// Full-W4A4 DOWN (flat scales): NVFP4 `oq`/`os` -> BF16 `C`.
     pub down_bf16_flat: KernelHandle,
     /// Full-W4A4 DOWN (TS4E-128 scales): NVFP4 `oq`/`os` -> BF16 `C`.
     pub down_bf16_ts4e: KernelHandle,
+    /// Full-W4A4 DOWN (flat scales) with per-row `gate_scalars` multiply -> BF16 `C` (shared expert).
+    pub down_bf16_gated: Option<KernelHandle>,
+    /// Coalesced scatter `sorted_weights[token_to_perm[i]] = topk_weights[i]` (`640 KiB` L2-resident).
+    pub scatter_sorted_weights: Option<KernelHandle>,
+    /// Full-W4A4 DOWN (flat scales): NVFP4 `oq`/`os` -> `REDG.E.ADD.BF16x8` into `moe_output`.
+    pub down_accum_flat: Option<KernelHandle>,
+    /// Full-W4A4 DOWN (TS4E-128 scales): NVFP4 `oq`/`os` -> `REDG.E.ADD.BF16x8` into `moe_output`.
+    pub down_accum_ts4e: Option<KernelHandle>,
+    /// Full-K in-SMEM `oq` multi-N-tile direct-accum DOWN (flat scales, 72.8 KiB SMEM, 1 CTA/SM).
+    pub down_accum_fka_flat: Option<KernelHandle>,
+    /// Full-K in-SMEM `oq` multi-N-tile direct-accum DOWN (TS4E-128 scales, 73.5 KiB SMEM, 1 CTA/SM).
+    pub down_accum_fka_ts4e: Option<KernelHandle>,
 }
 
 impl W4a4V32Kernels {
+    /// True when both flat and TS4E direct-accum DOWN kernels and scatter helper are loaded.
+    #[must_use]
+    pub(crate) const fn has_direct_accum(&self) -> bool {
+        self.down_accum_flat.is_some()
+            && self.down_accum_ts4e.is_some()
+            && self.scatter_sorted_weights.is_some()
+    }
+
     /// Selects the GATEUP kernel handle and dynamic SMEM footprint for `(mode, layout)`.
     #[must_use]
     pub(crate) const fn gateup_for(
@@ -384,36 +690,71 @@ impl W4a4V32Kernels {
     }
 
     /// Selects the DOWN kernel handle and dynamic SMEM footprint for `(output, layout)`.
-    #[must_use]
-    pub(crate) const fn down_for(
+    pub(crate) fn down_for(
         &self,
         output: W4a4DownOutput,
         layout: W4a4ScaleLayout,
-    ) -> (KernelHandle, u32) {
+    ) -> Result<(KernelHandle, u32)> {
         match (output, layout) {
             (W4a4DownOutput::Mxfp8Slots { .. }, W4a4ScaleLayout::Flat) => {
-                (self.down_mxfp8_flat, W4A4_FLAT_DOWN_SMEM_BYTES)
+                Ok((self.down_mxfp8_flat, W4A4_FLAT_DOWN_SMEM_BYTES))
             }
             (W4a4DownOutput::Mxfp8Slots { .. }, W4a4ScaleLayout::Ts4e128) => {
-                (self.down_mxfp8_ts4e, W4A4_TS4E_DOWN_SMEM_BYTES)
+                Ok((self.down_mxfp8_ts4e, W4A4_TS4E_DOWN_SMEM_BYTES))
             }
+            (W4a4DownOutput::Mxfp4Slots { .. }, W4a4ScaleLayout::Flat) => Ok((
+                self.down_mxfp4_flat
+                    .context("v32_w4a4 flat MXFP4 slot DOWN kernel unavailable")?,
+                W4A4_FLAT_DOWN_SMEM_BYTES,
+            )),
+            (W4a4DownOutput::Mxfp4Slots { .. }, W4a4ScaleLayout::Ts4e128) => Ok((
+                self.down_mxfp4_ts4e
+                    .context("v32_w4a4 ts4e MXFP4 slot DOWN kernel unavailable")?,
+                W4A4_TS4E_DOWN_SMEM_BYTES,
+            )),
             (W4a4DownOutput::Bf16 { .. }, W4a4ScaleLayout::Flat) => {
-                (self.down_bf16_flat, W4A4_FLAT_DOWN_SMEM_BYTES)
+                Ok((self.down_bf16_flat, W4A4_FLAT_DOWN_SMEM_BYTES))
             }
             (W4a4DownOutput::Bf16 { .. }, W4a4ScaleLayout::Ts4e128) => {
-                (self.down_bf16_ts4e, W4A4_TS4E_DOWN_SMEM_BYTES)
+                Ok((self.down_bf16_ts4e, W4A4_TS4E_DOWN_SMEM_BYTES))
+            }
+            (W4a4DownOutput::DirectAccum { .. }, W4a4ScaleLayout::Flat) => {
+                if direct_accum_fka_mode() != DirectAccumFkaMode::Off
+                    && let Some(k) = self.down_accum_fka_flat
+                {
+                    Ok((k, W4A4_FLAT_ACCUM_FKA_DOWN_SMEM_BYTES))
+                } else {
+                    Ok((
+                        self.down_accum_flat
+                            .context("v32_w4a4 flat direct-accum kernel unavailable")?,
+                        W4A4_FLAT_ACCUM_DOWN_SMEM_BYTES,
+                    ))
+                }
+            }
+            (W4a4DownOutput::DirectAccum { .. }, W4a4ScaleLayout::Ts4e128) => {
+                if direct_accum_fka_mode() != DirectAccumFkaMode::Off
+                    && let Some(k) = self.down_accum_fka_ts4e
+                {
+                    Ok((k, W4A4_TS4E_ACCUM_FKA_DOWN_SMEM_BYTES))
+                } else {
+                    Ok((
+                        self.down_accum_ts4e
+                            .context("v32_w4a4 ts4e direct-accum kernel unavailable")?,
+                        W4A4_TS4E_ACCUM_DOWN_SMEM_BYTES,
+                    ))
+                }
             }
         }
     }
 }
 
-/// Loads all 9 `v32_w4a4` kernel handles from [`W4A4_MODULE`].
+/// Loads all `v32_w4a4` kernel handles from [`W4A4_MODULE`].
 ///
-/// All `v32_w4a4` GEMM kernels fit within 48 KiB (`<= 45,376 B <= 49,152 B`),
+/// All `v32_w4a4` GEMM kernels fit within 48 KiB (`<= 45,888 B <= 49,152 B`),
 /// so 2 CTAs/SM occupancy requires zero dynamic shared-memory opt-in expansion.
 ///
 /// # Errors
-/// Returns an error if any kernel symbol is missing from the compiled PTX/cubin module.
+/// Returns an error if any core kernel symbol is missing from the compiled PTX/cubin module.
 pub(crate) fn load_w4a4_v32_kernels(gpu: &dyn GpuBackend) -> Result<W4a4V32Kernels> {
     let load = |name: &str| {
         gpu.kernel(W4A4_MODULE, name)
@@ -421,14 +762,35 @@ pub(crate) fn load_w4a4_v32_kernels(gpu: &dyn GpuBackend) -> Result<W4a4V32Kerne
     };
     Ok(W4a4V32Kernels {
         quant_gate: load(KERNEL_QUANT_GATE)?,
+        quant_gate_fp8: gpu.kernel(W4A4_MODULE, KERNEL_QUANT_GATE_FP8).ok(),
         gateup_flat: load(KERNEL_GATEUP_FLAT)?,
         gateup_ts4e: load(KERNEL_GATEUP_TS4E)?,
         gateup_oq4_flat: load(KERNEL_GATEUP_OQ4_FLAT)?,
         gateup_oq4_ts4e: load(KERNEL_GATEUP_OQ4_TS4E)?,
         down_mxfp8_flat: load(KERNEL_DOWN_MXFP8_FLAT)?,
         down_mxfp8_ts4e: load(KERNEL_DOWN_MXFP8_TS4E)?,
+        down_mxfp4_flat: gpu.kernel(W4A4_MODULE, KERNEL_DOWN_MXFP4_FLAT).ok(),
+        down_mxfp4_ts4e: gpu.kernel(W4A4_MODULE, KERNEL_DOWN_MXFP4_TS4E).ok(),
         down_bf16_flat: load(KERNEL_DOWN_BF16_FLAT)?,
         down_bf16_ts4e: load(KERNEL_DOWN_BF16_TS4E)?,
+        down_bf16_gated: gpu.kernel(W4A4_MODULE, KERNEL_DOWN_BF16_GATED).ok(),
+        scatter_sorted_weights: gpu.kernel(W4A4_MODULE, KERNEL_SCATTER_SORTED_WEIGHTS).ok(),
+        down_accum_flat: gpu.kernel(W4A4_MODULE, KERNEL_DOWN_ACCUM_FLAT).ok(),
+        down_accum_ts4e: gpu.kernel(W4A4_MODULE, KERNEL_DOWN_ACCUM_TS4E).ok(),
+        down_accum_fka_flat: gpu
+            .kernel(W4A4_MODULE, KERNEL_DOWN_ACCUM_FKA_FLAT)
+            .ok()
+            .filter(|&k| {
+                gpu.set_kernel_max_dynamic_shared_memory(k, W4A4_FLAT_ACCUM_FKA_DOWN_SMEM_BYTES)
+                    .is_ok()
+            }),
+        down_accum_fka_ts4e: gpu
+            .kernel(W4A4_MODULE, KERNEL_DOWN_ACCUM_FKA_TS4E)
+            .ok()
+            .filter(|&k| {
+                gpu.set_kernel_max_dynamic_shared_memory(k, W4A4_TS4E_ACCUM_FKA_DOWN_SMEM_BYTES)
+                    .is_ok()
+            }),
     })
 }
 
@@ -637,6 +999,45 @@ pub(crate) fn launch_w4a4_quant(
         .launch(stream)
 }
 
+/// Launches `qwen4_nvfp4_quant_rows_v32_gate_fp8` (single BF16 read -> NVFP4 `xq`/`xs`/`x_scale2`
+/// + optional fused `shared_gate` dot + router E4M3 `a8_out`/`a_scale_out` from `amax_bits`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_w4a4_quant_fp8(
+    gpu: &dyn GpuBackend,
+    kernels: &W4a4V32Kernels,
+    src_bf16: DevicePtr,
+    xq: DevicePtr,
+    xs: DevicePtr,
+    x_scale2: DevicePtr,
+    shared_gate: DevicePtr,
+    ss_out: DevicePtr,
+    rows: usize,
+    amax_bits: DevicePtr,
+    a8_out: DevicePtr,
+    a_scale_out: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    let handle = kernels
+        .quant_gate_fp8
+        .context("v32_w4a4 quant_gate_fp8 kernel unavailable")?;
+    let rows_u32 = u32::try_from(rows).context("v32_w4a4 quant rows exceeds u32")?;
+    let grid = w4a4_quant_grid_for_sm(rows, atlas_core::device::active_sm_count());
+    KernelLaunch::new(gpu, handle)
+        .grid([grid, 1, 1])
+        .block([W4A4_BLOCK, 1, 1])
+        .arg_ptr(src_bf16)
+        .arg_ptr(xq)
+        .arg_ptr(xs)
+        .arg_ptr(x_scale2)
+        .arg_ptr(shared_gate)
+        .arg_ptr(ss_out)
+        .arg_u32(rows_u32)
+        .arg_ptr(amax_bits)
+        .arg_ptr(a8_out)
+        .arg_ptr(a_scale_out)
+        .launch(stream)
+}
+
 /// Launches persistent 2-CTA/SM `qwen4_moe_w4a4_gateup_v32*`.
 ///
 /// When `oq_scale2_buf` is non-null in [`W4a4Mode::All`], GATEUP reduces exact per-`(orow, nt)`
@@ -734,8 +1135,16 @@ pub(crate) fn launch_w4a4_down(
             "v32_w4a4 DOWN requires dynamic oq_scale2_buf or finite positive oq_scale2, got {oq_scale2}"
         );
     }
-    let (handle, smem) = kernels.down_for(output, layout);
-    let grid = w4a4_grid_down_for_sm(max_items, atlas_core::device::active_sm_count());
+    let (handle, smem) = kernels.down_for(output, layout)?;
+    let grid = if matches!(output, W4a4DownOutput::DirectAccum { .. })
+        && smem > W4A4_MAX_2CTA_SMEM_BYTES
+    {
+        let sm = atlas_core::device::active_sm_count();
+        let cap = if sm == 0 { 48 } else { sm };
+        cap.clamp(1, 144)
+    } else {
+        w4a4_grid_down_for_sm(max_items, atlas_core::device::active_sm_count())
+    };
     let launch = KernelLaunch::new(gpu, handle)
         .grid([grid, 1, 1])
         .block([W4A4_BLOCK, 1, 1])
@@ -745,11 +1154,115 @@ pub(crate) fn launch_w4a4_down(
         .arg_ptr(down_table.packed_ptrs)
         .arg_ptr(down_table.scale_ptrs)
         .arg_ptr(down_table.scale2_vals);
-    let launch = match output {
-        W4a4DownOutput::Mxfp8Slots { slot_q, slot_s } => launch.arg_ptr(slot_q).arg_ptr(slot_s),
-        W4a4DownOutput::Bf16 { c_out } => launch.arg_ptr(c_out),
-    };
-    launch
+    match output {
+        W4a4DownOutput::Mxfp8Slots { slot_q, slot_s }
+        | W4a4DownOutput::Mxfp4Slots { slot_q, slot_s } => {
+            launch
+                .arg_ptr(slot_q)
+                .arg_ptr(slot_s)
+                .arg_ptr(work.expert_offsets)
+                .arg_ptr(work.sorted_token_ids)
+                .arg_ptr(work.contract)
+                .arg_ptr(work.workspace)
+                .arg_ptr(work.status)
+                .arg_u32(FLASH_NEXT_HIDDEN)
+                .arg_u32(FLASH_NEXT_INTER)
+                .arg_f32(oq_scale2)
+                .arg_ptr(oq_scale2_buf)
+                .launch(stream)?;
+        }
+        W4a4DownOutput::Bf16 { c_out } => {
+            launch
+                .arg_ptr(c_out)
+                .arg_ptr(work.expert_offsets)
+                .arg_ptr(work.sorted_token_ids)
+                .arg_ptr(work.contract)
+                .arg_ptr(work.workspace)
+                .arg_ptr(work.status)
+                .arg_u32(FLASH_NEXT_HIDDEN)
+                .arg_u32(FLASH_NEXT_INTER)
+                .arg_f32(oq_scale2)
+                .arg_ptr(oq_scale2_buf)
+                .launch(stream)?;
+        }
+        W4a4DownOutput::DirectAccum {
+            c_out,
+            sorted_weights,
+            n_group_tiles,
+        } => {
+            launch
+                .arg_ptr(c_out)
+                .arg_ptr(work.expert_offsets)
+                .arg_ptr(work.sorted_token_ids)
+                .arg_ptr(sorted_weights)
+                .arg_ptr(work.contract)
+                .arg_ptr(work.workspace)
+                .arg_ptr(work.status)
+                .arg_u32(FLASH_NEXT_HIDDEN)
+                .arg_u32(FLASH_NEXT_INTER)
+                .arg_f32(oq_scale2)
+                .arg_ptr(oq_scale2_buf)
+                .arg_u32(n_group_tiles)
+                .launch(stream)?;
+        }
+    }
+    Ok((grid, smem))
+}
+
+/// Scatters `sorted_weights[token_to_perm[i]] = topk_weights[i]` into a contiguous `640 KiB` buffer.
+pub(crate) fn launch_scatter_sorted_weights(
+    gpu: &dyn GpuBackend,
+    kernels: &W4a4V32Kernels,
+    token_to_perm: DevicePtr,
+    topk_weights: DevicePtr,
+    sorted_weights: DevicePtr,
+    total_expanded: usize,
+    stream: u64,
+) -> Result<()> {
+    let k = kernels
+        .scatter_sorted_weights
+        .context("qwen4_moe_scatter_sorted_weights kernel unavailable")?;
+    let total_u32 = u32::try_from(total_expanded)?;
+    KernelLaunch::new(gpu, k)
+        .grid([total_u32.div_ceil(256), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(token_to_perm)
+        .arg_ptr(topk_weights)
+        .arg_ptr(sorted_weights)
+        .arg_u32(total_u32)
+        .launch(stream)
+}
+
+/// Launches flat-scale `v32_w4a4` DOWN with optional per-row `gate_scalars` multiply into `c_out`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn launch_w4a4_down_bf16_gated(
+    gpu: &dyn GpuBackend,
+    kernels: &W4a4V32Kernels,
+    oq: DevicePtr,
+    os: DevicePtr,
+    oq_scale2_buf: DevicePtr,
+    down_table: &ExpertPtrTable,
+    c_out: DevicePtr,
+    gate_scalars: DevicePtr,
+    work: W4a4WorkBuffers,
+    max_items: usize,
+    oq_scale2: f32,
+    stream: u64,
+) -> Result<(u32, u32)> {
+    let handle = kernels
+        .down_bf16_gated
+        .context("qwen4_moe_w4a4_down_v32_bf16_gated kernel unavailable")?;
+    let grid = w4a4_grid_down_for_sm(max_items, atlas_core::device::active_sm_count());
+    KernelLaunch::new(gpu, handle)
+        .grid([grid, 1, 1])
+        .block([W4A4_BLOCK, 1, 1])
+        .shared_mem(W4A4_FLAT_DOWN_SMEM_BYTES)
+        .arg_ptr(oq)
+        .arg_ptr(os)
+        .arg_ptr(down_table.packed_ptrs)
+        .arg_ptr(down_table.scale_ptrs)
+        .arg_ptr(down_table.scale2_vals)
+        .arg_ptr(c_out)
         .arg_ptr(work.expert_offsets)
         .arg_ptr(work.sorted_token_ids)
         .arg_ptr(work.contract)
@@ -759,8 +1272,9 @@ pub(crate) fn launch_w4a4_down(
         .arg_u32(FLASH_NEXT_INTER)
         .arg_f32(oq_scale2)
         .arg_ptr(oq_scale2_buf)
+        .arg_ptr(gate_scalars)
         .launch(stream)?;
-    Ok((grid, smem))
+    Ok((grid, W4A4_FLAT_DOWN_SMEM_BYTES))
 }
 
 static W4A4_RECEIPT_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -793,6 +1307,26 @@ mod tests {
     #[test]
     fn selector_defaults_off_and_rejects_invalid_values() {
         assert_eq!(W4A4_SELECTOR, "ATLAS_QWEN4_PREFILL_MOE_W4A4");
+        assert_eq!(
+            W4A4_SLOT_MXFP4_SELECTOR,
+            "ATLAS_QWEN4_PREFILL_MOE_W4A4_SLOT_MXFP4"
+        );
+        assert_eq!(parse_direct_accum_fka_mode(None), DirectAccumFkaMode::Off);
+        assert_eq!(
+            parse_direct_accum_fka_mode(Some("0")),
+            DirectAccumFkaMode::Off
+        );
+        assert_eq!(
+            parse_direct_accum_fka_mode(Some("fixed")),
+            DirectAccumFkaMode::Fixed
+        );
+        assert_eq!(
+            parse_direct_accum_fka_mode(Some("auto")),
+            DirectAccumFkaMode::Auto
+        );
+        assert_eq!(adaptive_fka_n_group_tiles(2_048), 20);
+        assert_eq!(adaptive_fka_n_group_tiles(8_192), 7);
+        assert_eq!(adaptive_fka_n_group_tiles(16_384), 4);
         assert_eq!(parse_w4a4_mode(None), Ok(W4a4Mode::Off));
         assert_eq!(parse_w4a4_mode(Some("0")), Ok(W4a4Mode::Off));
         assert_eq!(parse_w4a4_mode(Some("off")), Ok(W4a4Mode::Off));
@@ -913,6 +1447,36 @@ mod tests {
                 kernels_loaded: false,
                 ..ready(4096)
             }));
+        }
+    }
+
+    #[test]
+    fn direct_accum_n_group_tiles_parser_covers_full_range_and_rejects_invalid() {
+        assert_eq!(parse_direct_accum_n_group_tiles(None), Ok(None));
+        assert_eq!(parse_direct_accum_n_group_tiles(Some("")), Ok(None));
+        assert_eq!(parse_direct_accum_n_group_tiles(Some("0")), Ok(None));
+        assert_eq!(parse_direct_accum_n_group_tiles(Some("off")), Ok(None));
+        assert_eq!(parse_direct_accum_n_group_tiles(Some("false")), Ok(None));
+        assert_eq!(parse_direct_accum_n_group_tiles(Some("1")), Ok(Some(3)));
+        assert_eq!(parse_direct_accum_n_group_tiles(Some("on")), Ok(Some(3)));
+        assert_eq!(parse_direct_accum_n_group_tiles(Some("true")), Ok(Some(3)));
+        for n in 1u32..=20 {
+            assert_eq!(
+                parse_direct_accum_n_group_tiles(Some(&format!("ng{n}"))),
+                Ok(Some(n))
+            );
+            if n != 1 {
+                assert_eq!(
+                    parse_direct_accum_n_group_tiles(Some(&n.to_string())),
+                    Ok(Some(n))
+                );
+            }
+        }
+        for bad in ["ng0", "ng21", "21", "-1", "auto", "ng"] {
+            assert!(
+                parse_direct_accum_n_group_tiles(Some(bad)).is_err(),
+                "must reject invalid direct_accum value {bad:?}"
+            );
         }
     }
 
@@ -1397,11 +1961,12 @@ mod gpu_parity_tests {
         let half = cols / 2;
         let grp = cols / 16;
         let slices = cols / 64;
+        let expanded = oq_s2.len() / slices;
         for c in 0..cols {
             let b = oq[row * half + (c >> 1)];
             let nib = if (c & 1) == 0 { b & 0x0f } else { b >> 4 };
             let sf = e4m3_to_f32(os[row * grp + (c >> 4)] & 0x7f);
-            let s2 = oq_s2[row * slices + (c >> 6)];
+            let s2 = oq_s2[(c >> 6) * expanded + row];
             out[c] = e2m1_to_f32(nib) * sf * s2;
         }
         out
@@ -2559,8 +3124,10 @@ mod gpu_parity_tests {
             }
 
             // Confirm dynamic oq_scale2 truly spanned bimodal range (tiny < 1e-4 to huge > 0.5).
+            // Layout is transposed `[DOWN_SLICES, expanded]`, so copy the full buffer to cover
+            // all 10 slices and all rows (including bimodal tiny/zero rows).
             let s2_off = layout_all.oq_scale2_offset.expect("s2 off");
-            let mut s2_sample_bytes = vec![0u8; sample_pairs * OQ_SCALE2_BYTES_PER_PAIR];
+            let mut s2_sample_bytes = vec![0u8; pairs * OQ_SCALE2_BYTES_PER_PAIR];
             gpu.copy_d2h(w4_gate.ptr().offset(s2_off), &mut s2_sample_bytes)
                 .expect("d2h oq_scale2");
             let s2_sample = f32_bytes_to_vec(&s2_sample_bytes);

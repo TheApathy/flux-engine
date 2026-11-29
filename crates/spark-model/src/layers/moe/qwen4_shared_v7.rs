@@ -669,6 +669,7 @@ struct PretranscodeKernels {
     gemm: KernelHandle,
     gemm_discard: Option<KernelHandle>,
     gemm_2stage: Option<KernelHandle>,
+    gemm_2stage_gated: Option<KernelHandle>,
     discard_counters: DevicePtr,
 }
 
@@ -809,18 +810,26 @@ fn pretranscode_kernels(gpu: &dyn GpuBackend) -> Result<PretranscodeKernels> {
                 gpu.set_kernel_max_dynamic_shared_memory(k, V28_SHARED_DOWN_2STAGE_SMEM)
                     .is_ok()
             });
-        let discard_counters = if gemm_discard.is_some() || gemm_2stage.is_some() {
-            match gpu.alloc(SHARED_DISCARD_COUNTERS_BYTES) {
-                Ok(ptr) if gpu.memset(ptr, 0, SHARED_DISCARD_COUNTERS_BYTES).is_ok() => ptr,
-                Ok(ptr) => {
-                    let _ = gpu.free(ptr);
-                    DevicePtr::NULL
+        let gemm_2stage_gated = gpu
+            .kernel(m, "qwen4_shared_w4a8_gemm_k32_v28_2stage_gated")
+            .ok()
+            .filter(|&k| {
+                gpu.set_kernel_max_dynamic_shared_memory(k, V28_SHARED_DOWN_2STAGE_SMEM)
+                    .is_ok()
+            });
+        let discard_counters =
+            if gemm_discard.is_some() || gemm_2stage.is_some() || gemm_2stage_gated.is_some() {
+                match gpu.alloc(SHARED_DISCARD_COUNTERS_BYTES) {
+                    Ok(ptr) if gpu.memset(ptr, 0, SHARED_DISCARD_COUNTERS_BYTES).is_ok() => ptr,
+                    Ok(ptr) => {
+                        let _ = gpu.free(ptr);
+                        DevicePtr::NULL
+                    }
+                    Err(_) => DevicePtr::NULL,
                 }
-                Err(_) => DevicePtr::NULL,
-            }
-        } else {
-            DevicePtr::NULL
-        };
+            } else {
+                DevicePtr::NULL
+            };
         Ok(PretranscodeKernels {
             pre,
             gateup,
@@ -828,6 +837,7 @@ fn pretranscode_kernels(gpu: &dyn GpuBackend) -> Result<PretranscodeKernels> {
             gemm,
             gemm_discard,
             gemm_2stage,
+            gemm_2stage_gated,
             discard_counters,
         })
     })
@@ -1058,6 +1068,7 @@ pub(super) struct SharedW4a8OverlapPrepared {
     aq: DevicePtr,
     as_: DevicePtr,
     out: DevicePtr,
+    gate_scalars_out: DevicePtr,
     rows: usize,
 }
 
@@ -1155,6 +1166,32 @@ fn launch_pretranscode_w4a8_gemms(
         .arg_u32(640)
         .arg_u32(2560)
         .launch(stream)?;
+    if !p.gate_scalars_out.is_null()
+        && let Some(gated_kernel) = pt.gemm_2stage_gated
+    {
+        let items = p.rows.div_ceil(V7_TILE_M);
+        return KernelLaunch::new(gpu, gated_kernel)
+            .grid([(items * 20) as u32, 1, 1])
+            .block([V28_SHARED_DOWN_2STAGE_BLOCK, 1, 1])
+            .shared_mem(V28_SHARED_DOWN_2STAGE_SMEM)
+            .arg_ptr(p.aq)
+            .arg_ptr(p.as_)
+            .arg_ptr(bt_down)
+            .arg_ptr(sf_down)
+            .arg_ptr(p.tables.offset(56))
+            .arg_ptr(p.out)
+            .arg_ptr(p.ids)
+            .arg_ptr(p.id_rows)
+            .arg_ptr(p.contract)
+            .arg_ptr(p.workspace)
+            .arg_ptr(p.status)
+            .arg_u32(2560)
+            .arg_u32(640)
+            .arg_ptr(bt_gateup)
+            .arg_ptr(pt.discard_counters)
+            .arg_ptr(p.gate_scalars_out)
+            .launch(stream);
+    }
     let down_dispatch = select_pretranscode_down_dispatch(
         p.rows,
         p.down_preference,
@@ -1516,6 +1553,7 @@ impl MoeLayer {
             aq,
             as_,
             out: ctx.buffers.attn_output(),
+            gate_scalars_out: DevicePtr::NULL,
             rows,
         })
     }
@@ -1717,6 +1755,171 @@ impl MoeLayer {
             // Routed scratch is free until the routed path (which runs after this): MXFP8 x in
             // the up buffer, the MXFP8 activated intermediate in the gate buffer.
             let sizes = ctx.buffers.sizes();
+            if super::qwen4_prefill_compact::qwen4_moe_w4a4::shared_w4a4_enabled()
+                && rows >= super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS
+                && !verify_sticky
+                && !prefill_shared_overlap_enabled()
+                && let Some(w4a4_k) = wide.w4a4_v32
+                && w4a4_k.down_bf16_gated.is_some()
+            {
+                use super::qwen4_prefill_compact::qwen4_moe_w4a4 as w4a4;
+                let w4_in_base = ctx.buffers.expert_up_out();
+                let w4_layout = w4a4::W4a4ScratchLayout::for_rows(
+                    rows,
+                    w4a4::W4a4Mode::All,
+                    sizes.expert_up_out,
+                    sizes.expert_gate_out,
+                )?;
+                let (w4_xq, w4_xs, w4_xscale2) = w4_layout.input_ptrs(w4_in_base);
+                let (w4_oq, w4_os, w4_oq_scale2) =
+                    w4_layout.intermediate_ptrs(ctx.buffers.expert_gate_out());
+                let sg = self.weights.shared_expert_gate.weight;
+                let (sg_arg, ss_arg, gs_ptr) = if let Some(existing) =
+                    super::qwen4_compact_ops::peek_gate_scalars(input, sg, rows)
+                {
+                    (DevicePtr::NULL, DevicePtr::NULL, existing)
+                } else {
+                    let ss_ptr = super::qwen4_compact_ops::gate_scalars_buf(ctx.buffers, rows)?;
+                    super::qwen4_compact_ops::note_gate_scalars(input, sg, rows, ss_ptr);
+                    (sg, ss_ptr, ss_ptr)
+                };
+                let prequant_w4a4 = w4a4::w4a4_xq_ready(input, rows, w4_in_base)
+                    && sg_arg.is_null()
+                    && ss_arg.is_null();
+                if !prequant_w4a4 {
+                    let allow_router_fp8 = rows >= 1024
+                        && crate::layers::qwen4_fast_proj::fp8_tensor_scales()
+                        && self.gate_nvfp4.is_some()
+                        && self.weights.router_pre_norm.is_none()
+                        && !super::forward_prefill::router_bf16_tk64_selected(rows)
+                        && !crate::layers::qwen4_prefill_native::router_bf16(
+                            self.weights.gate.weight,
+                        )
+                        && !super::dump::enabled()
+                        && !super::qwen4_router_bf16::selected().is_ok_and(|v| v)
+                        && !crate::model::qwen4_prefill_engagement::slot_r2_active_for(rows)
+                        && std::env::var_os("ATLAS_QWEN4_ORACLE_DUMP").is_none()
+                        && std::env::var("ATLAS_QWEN4_PREFILL_NATIVE").ok().as_deref() != Some("1");
+                    let fused_fp8 = if allow_router_fp8 && w4a4_k.quant_gate_fp8.is_some() {
+                        crate::layers::qwen4_fast_proj::prepare_fused_fp8_act(
+                            ctx.gpu, input, rows, 2560, stream,
+                        )?
+                    } else {
+                        crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
+                        None
+                    };
+                    if let Some((a_amax, a8_out, a_scale_out)) = fused_fp8 {
+                        w4a4::launch_w4a4_quant_fp8(
+                            ctx.gpu,
+                            &w4a4_k,
+                            input,
+                            w4_xq,
+                            w4_xs,
+                            w4_xscale2,
+                            sg_arg,
+                            ss_arg,
+                            rows,
+                            a_amax,
+                            a8_out,
+                            a_scale_out,
+                            stream,
+                        )?;
+                        crate::layers::qwen4_fast_proj::note_prequant_fp8_act(
+                            input, rows, 2560, stream,
+                        );
+                    } else {
+                        w4a4::launch_w4a4_quant(
+                            ctx.gpu, &w4a4_k, input, w4_xq, w4_xs, w4_xscale2, sg_arg, ss_arg,
+                            rows, stream,
+                        )?;
+                    }
+                    w4a4::note_w4a4_xq(input, rows, w4_in_base);
+                }
+                let gate_table = super::ExpertPtrTable {
+                    packed_ptrs: tables,
+                    scale_ptrs: tables.offset(8),
+                    scale2_vals: tables.offset(48),
+                };
+                let up_table = super::ExpertPtrTable {
+                    packed_ptrs: tables.offset(16),
+                    scale_ptrs: tables.offset(24),
+                    scale2_vals: tables.offset(52),
+                };
+                let down_table = super::ExpertPtrTable {
+                    packed_ptrs: tables.offset(32),
+                    scale_ptrs: tables.offset(40),
+                    scale2_vals: tables.offset(56),
+                };
+                let work = w4a4::W4a4WorkBuffers {
+                    expert_offsets: ids,
+                    sorted_token_ids: id_rows,
+                    contract,
+                    workspace,
+                    status,
+                };
+                let items = rows.div_ceil(V7_TILE_M);
+                w4a4::launch_w4a4_gateup(
+                    ctx.gpu,
+                    &w4a4_k,
+                    w4a4::W4a4Mode::All,
+                    w4a4::W4a4ScaleLayout::Flat,
+                    w4_xq,
+                    w4_xs,
+                    w4_xscale2,
+                    &gate_table,
+                    &up_table,
+                    w4_oq,
+                    w4_os,
+                    w4_oq_scale2,
+                    work,
+                    items,
+                    w4a4::DEFAULT_OQ_SCALE2,
+                    stream,
+                )?;
+                let direct_seeded =
+                    if let Some((moe_out, n_group_tiles)) = w4a4::take_direct_accum_arm(rows) {
+                        w4a4::launch_w4a4_down_bf16_gated(
+                            ctx.gpu,
+                            &w4a4_k,
+                            w4_oq,
+                            w4_os,
+                            w4_oq_scale2,
+                            &down_table,
+                            moe_out,
+                            gs_ptr,
+                            work,
+                            items,
+                            w4a4::DEFAULT_OQ_SCALE2,
+                            stream,
+                        )?;
+                        w4a4::mark_direct_accum_seeded(moe_out, rows, n_group_tiles);
+                        true
+                    } else {
+                        w4a4::launch_w4a4_down(
+                            ctx.gpu,
+                            &w4a4_k,
+                            w4a4::W4a4ScaleLayout::Flat,
+                            w4_oq,
+                            w4_os,
+                            w4_oq_scale2,
+                            &down_table,
+                            w4a4::W4a4DownOutput::Bf16 { c_out: out },
+                            work,
+                            items,
+                            w4a4::DEFAULT_OQ_SCALE2,
+                            stream,
+                        )?;
+                        false
+                    };
+                static SHARED_W4A4_LOGGED: std::sync::Once = std::sync::Once::new();
+                SHARED_W4A4_LOGGED.call_once(|| {
+                    tracing::info!(
+                        "MOE_PREFILL_SHARED_W4A4_V32_ENGAGED selector={} rows={rows} direct_seeded={direct_seeded}",
+                        w4a4::W4A4_SHARED_SELECTOR,
+                    );
+                });
+                return Ok(None);
+            }
             ensure!(
                 sizes.expert_up_out >= rows * SHARED_W4A8_XQ_BYTES_PER_ROW
                     && sizes.expert_gate_out >= rows * SHARED_W4A8_ACT_BYTES_PER_ROW
@@ -1867,6 +2070,7 @@ impl MoeLayer {
                         aq: act_base,
                         as_: act_base.offset(rows * 640),
                         out,
+                        gate_scalars_out: DevicePtr::NULL,
                         rows,
                     };
                     self.fork_prepared_shared_w4a8(
@@ -1899,6 +2103,7 @@ impl MoeLayer {
                             aq: act_base,
                             as_: act_base.offset(rows * 640),
                             out,
+                            gate_scalars_out: DevicePtr::NULL,
                             rows,
                         },
                         join_phase: SharedOverlapJoinPhase::BeforeRouted,
@@ -1927,6 +2132,7 @@ impl MoeLayer {
                         aq: act_base,
                         as_: act_base.offset(rows * 640),
                         out,
+                        gate_scalars_out: DevicePtr::NULL,
                         rows,
                     };
                     self.fork_prepared_shared_w4a8(
@@ -1945,11 +2151,34 @@ impl MoeLayer {
                 }
                 SharedOverlapPlan::Serial => {}
             }
+            let (serial_out, serial_gate_scalars, serial_down_pref) =
+                if let Some((moe_out, n_group_tiles)) =
+                    super::qwen4_prefill_compact::qwen4_moe_w4a4::take_direct_accum_arm(rows)
+                    && pt_kernels.is_some_and(|pt| pt.gemm_2stage_gated.is_some())
+                    && let Some(gs) = super::qwen4_compact_ops::peek_gate_scalars(
+                        input,
+                        self.weights.shared_expert_gate.weight,
+                        rows,
+                    )
+                {
+                    super::qwen4_prefill_compact::qwen4_moe_w4a4::mark_direct_accum_seeded(
+                        moe_out,
+                        rows,
+                        n_group_tiles,
+                    );
+                    (moe_out, gs, PretranscodeDownPreference::TwoStage)
+                } else {
+                    (
+                        out,
+                        DevicePtr::NULL,
+                        PretranscodeDownPreference::FourStageDiscard,
+                    )
+                };
             let serial = SharedW4a8OverlapPrepared {
                 wide,
                 pretranscode: pt_kernels.map(|pt| (pt, ctx.buffers.ssm_deinterleaved())),
                 use_gateup_2stage: false,
-                down_preference: PretranscodeDownPreference::FourStageDiscard,
+                down_preference: serial_down_pref,
                 tables,
                 ids,
                 id_rows,
@@ -1960,7 +2189,8 @@ impl MoeLayer {
                 xs,
                 aq,
                 as_,
-                out,
+                out: serial_out,
+                gate_scalars_out: serial_gate_scalars,
                 rows,
             };
             serial.launch(ctx.gpu, stream)?;

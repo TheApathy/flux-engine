@@ -37,8 +37,24 @@ extern "C" __global__ __launch_bounds__(256) void qwen4_nvfp4_quant_rows_v32_gat
     float* __restrict__ ss_out,
     unsigned int rows
 ) {
-    v32_nvfp4_quant_rows_gate_impl<Qwen4FlashNextShape>(
+    v32_nvfp4_quant_rows_gate_impl<Qwen4FlashNextShape, false>(
         src, xq, xs, x_scale2, shared_gate, ss_out, rows);
+}
+
+extern "C" __global__ __launch_bounds__(256) void qwen4_nvfp4_quant_rows_v32_gate_fp8(
+    const __nv_bfloat16* __restrict__ src,
+    unsigned char* __restrict__ xq,
+    unsigned char* __restrict__ xs,
+    float* __restrict__ x_scale2,
+    const __nv_bfloat16* __restrict__ shared_gate,
+    float* __restrict__ ss_out,
+    unsigned int rows,
+    const unsigned int* __restrict__ amax_bits,
+    unsigned char* __restrict__ a8_out,
+    float* __restrict__ a_scale_out
+) {
+    v32_nvfp4_quant_rows_gate_impl<Qwen4FlashNextShape, true>(
+        src, xq, xs, x_scale2, shared_gate, ss_out, rows, amax_bits, a8_out, a_scale_out);
 }
 
 // =========================================================================
@@ -215,6 +231,56 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_ts4
         nullptr, oq_scale2_buf, slot_q, slot_s);
 }
 
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_mxfp4(
+    const unsigned char* __restrict__ oq,
+    const unsigned char* __restrict__ os,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ scale2_vals,
+    unsigned char* __restrict__ slot_q,
+    unsigned char* __restrict__ slot_s,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const oi640::Contract* __restrict__ contract,
+    oi640::Workspace* __restrict__ workspace,
+    int* status,
+    unsigned int N,
+    unsigned int K,
+    float oq_scale2,
+    const float* __restrict__ oq_scale2_buf
+) {
+    v32_w4a4_impl<Qwen4FlashNextShape, false, false, 5, true, false>(
+        oq, os, nullptr, packed_ptrs, scale_ptrs, scale2_vals,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
+        nullptr, oq_scale2_buf, slot_q, slot_s);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_mxfp4_ts4e(
+    const unsigned char* __restrict__ oq,
+    const unsigned char* __restrict__ os,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ scale2_vals,
+    unsigned char* __restrict__ slot_q,
+    unsigned char* __restrict__ slot_s,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const oi640::Contract* __restrict__ contract,
+    oi640::Workspace* __restrict__ workspace,
+    int* status,
+    unsigned int N,
+    unsigned int K,
+    float oq_scale2,
+    const float* __restrict__ oq_scale2_buf
+) {
+    v32_w4a4_impl<Qwen4FlashNextShape, false, false, 5, true, true>(
+        oq, os, nullptr, packed_ptrs, scale_ptrs, scale2_vals,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
+        nullptr, oq_scale2_buf, slot_q, slot_s);
+}
+
 extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_bf16(
     const unsigned char* __restrict__ oq,
     const unsigned char* __restrict__ os,
@@ -261,6 +327,148 @@ extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_bf1
         nullptr, nullptr, nullptr, C, nullptr, nullptr,
         expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
         nullptr, oq_scale2_buf);
+}
+
+extern "C" __global__ void qwen4_moe_scatter_sorted_weights(
+    const int* __restrict__ token_to_perm,
+    const float* __restrict__ topk_weights,
+    float* __restrict__ sorted_weights,
+    unsigned int total_expanded
+) {
+    const unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < total_expanded) {
+        const int prow = token_to_perm[i];
+        sorted_weights[prow] = topk_weights[i];
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_bf16_gated(
+    const unsigned char* __restrict__ oq,
+    const unsigned char* __restrict__ os,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ scale2_vals,
+    __nv_bfloat16* __restrict__ C,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const oi640::Contract* __restrict__ contract,
+    oi640::Workspace* __restrict__ workspace,
+    int* status,
+    unsigned int N,
+    unsigned int K,
+    float oq_scale2,
+    const float* __restrict__ oq_scale2_buf,
+    const float* __restrict__ gate_scalars
+) {
+    v32_w4a4_impl<Qwen4FlashNextShape, false, false, 0, true, false>(
+        oq, os, nullptr, packed_ptrs, scale_ptrs, scale2_vals,
+        nullptr, nullptr, nullptr, C, nullptr, nullptr,
+        expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
+        nullptr, oq_scale2_buf, nullptr, nullptr, nullptr, gate_scalars);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_accum(
+    const unsigned char* __restrict__ oq,
+    const unsigned char* __restrict__ os,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ scale2_vals,
+    __nv_bfloat16* __restrict__ C,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const float* __restrict__ sorted_weights,
+    const oi640::Contract* __restrict__ contract,
+    oi640::Workspace* __restrict__ workspace,
+    int* status,
+    unsigned int N,
+    unsigned int K,
+    float oq_scale2,
+    const float* __restrict__ oq_scale2_buf,
+    unsigned int n_group_tiles
+) {
+    v32_w4a4_impl<Qwen4FlashNextShape, false, false, 4, true, false>(
+        oq, os, nullptr, packed_ptrs, scale_ptrs, scale2_vals,
+        nullptr, nullptr, nullptr, C, nullptr, nullptr,
+        expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
+        nullptr, oq_scale2_buf, nullptr, nullptr, sorted_weights, nullptr, n_group_tiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 2) void qwen4_moe_w4a4_down_v32_accum_ts4e(
+    const unsigned char* __restrict__ oq,
+    const unsigned char* __restrict__ os,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ scale2_vals,
+    __nv_bfloat16* __restrict__ C,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const float* __restrict__ sorted_weights,
+    const oi640::Contract* __restrict__ contract,
+    oi640::Workspace* __restrict__ workspace,
+    int* status,
+    unsigned int N,
+    unsigned int K,
+    float oq_scale2,
+    const float* __restrict__ oq_scale2_buf,
+    unsigned int n_group_tiles
+) {
+    v32_w4a4_impl<Qwen4FlashNextShape, false, false, 4, true, true>(
+        oq, os, nullptr, packed_ptrs, scale_ptrs, scale2_vals,
+        nullptr, nullptr, nullptr, C, nullptr, nullptr,
+        expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
+        nullptr, oq_scale2_buf, nullptr, nullptr, sorted_weights, nullptr, n_group_tiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void qwen4_moe_w4a4_down_v32_accum_fka(
+    const unsigned char* __restrict__ oq,
+    const unsigned char* __restrict__ os,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ scale2_vals,
+    __nv_bfloat16* __restrict__ C,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const float* __restrict__ sorted_weights,
+    const oi640::Contract* __restrict__ contract,
+    oi640::Workspace* __restrict__ workspace,
+    int* status,
+    unsigned int N,
+    unsigned int K,
+    float oq_scale2,
+    const float* __restrict__ oq_scale2_buf,
+    unsigned int n_group_tiles
+) {
+    v32_w4a4_impl<Qwen4FlashNextShape, false, false, 4, false, false, true>(
+        oq, os, nullptr, packed_ptrs, scale_ptrs, scale2_vals,
+        nullptr, nullptr, nullptr, C, nullptr, nullptr,
+        expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
+        nullptr, oq_scale2_buf, nullptr, nullptr, sorted_weights, nullptr, n_group_tiles);
+}
+
+extern "C" __global__ __launch_bounds__(256, 1) void qwen4_moe_w4a4_down_v32_accum_fka_ts4e(
+    const unsigned char* __restrict__ oq,
+    const unsigned char* __restrict__ os,
+    const unsigned long long* __restrict__ packed_ptrs,
+    const unsigned long long* __restrict__ scale_ptrs,
+    const float* __restrict__ scale2_vals,
+    __nv_bfloat16* __restrict__ C,
+    const int* __restrict__ expert_offsets,
+    const int* __restrict__ sorted_token_ids,
+    const float* __restrict__ sorted_weights,
+    const oi640::Contract* __restrict__ contract,
+    oi640::Workspace* __restrict__ workspace,
+    int* status,
+    unsigned int N,
+    unsigned int K,
+    float oq_scale2,
+    const float* __restrict__ oq_scale2_buf,
+    unsigned int n_group_tiles
+) {
+    v32_w4a4_impl<Qwen4FlashNextShape, false, false, 4, false, true, true>(
+        oq, os, nullptr, packed_ptrs, scale_ptrs, scale2_vals,
+        nullptr, nullptr, nullptr, C, nullptr, nullptr,
+        expert_offsets, sorted_token_ids, contract, workspace, status, N, K, oq_scale2,
+        nullptr, oq_scale2_buf, nullptr, nullptr, sorted_weights, nullptr, n_group_tiles);
 }
 
 // Dynamic SMEM query helper: [flat_gu, flat_dn, ts4e_gu, ts4e_dn].

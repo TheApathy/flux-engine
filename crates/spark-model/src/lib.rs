@@ -49,7 +49,9 @@ pub use crate::model::trait_impl::device_topk::{
     REJECTION_NO_MASK_TOKEN, REJECTION_Q_ROW_CAP, REJECTION_Q_STRIDE, RejectionVerifyRowSpec,
 };
 
-/// Whether `spark-model` was built with FlashInfer GDN AOT objects (`cfg(atlas_fi_gdn)`).
-pub const fn qwen4_fi_gdn_compiled() -> bool {
-    cfg!(atlas_fi_gdn)
+/// Whether `spark-model` can execute 16-bit chunked GDN prefill (`2 B/elem`
+/// `ssm_conv_out_f32` staging), either via compiled FlashInfer GDN AOT objects
+/// (`cfg(atlas_fi_gdn)`) or the clean-room native Tensor-Core Chunk-WY GDN kernel.
+pub fn qwen4_fi_gdn_compiled() -> bool {
+    cfg!(atlas_fi_gdn) || layers::qwen3_ssm::native_tc_gdn_enabled()
 }

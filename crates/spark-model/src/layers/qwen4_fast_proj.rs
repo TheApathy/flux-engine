@@ -536,6 +536,20 @@ pub(crate) fn prepare_fused_fp8_act(
     Ok(Some((a_amax, a8, a_scale)))
 }
 
+pub(crate) fn reserve_prequant_fp8_act_direct(
+    gpu: &dyn GpuBackend,
+    m: usize,
+    k: usize,
+) -> Result<Option<(DevicePtr, DevicePtr)>> {
+    PREQUANT_A8_READY.with(|c| c.set(None));
+    if m < 1024 || !fp8_tensor_scales() {
+        return Ok(None);
+    }
+    let (_, ws, a8, _) = fp8_scratch(gpu, 512, m, k)?;
+    let a_scale = ws.offset(12);
+    Ok(Some((a8, a_scale)))
+}
+
 pub(crate) fn note_prequant_fp8_act(act: DevicePtr, m: usize, k: usize, stream: u64) {
     PREQUANT_A8_READY.with(|c| c.set(Some((act.0, m, k, stream))));
 }
@@ -545,7 +559,7 @@ pub(crate) fn clear_prequant_fp8_act() {
     BYPASSED_FP8_SHARED_ACT.with(|c| c.set(None));
 }
 
-fn has_prequant_fp8_act(act: DevicePtr, m: usize, k: usize, stream: u64) -> bool {
+pub(crate) fn has_prequant_fp8_act(act: DevicePtr, m: usize, k: usize, stream: u64) -> bool {
     PREQUANT_A8_READY.with(std::cell::Cell::get) == Some((act.0, m, k, stream))
 }
 

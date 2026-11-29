@@ -87,10 +87,19 @@ pub(super) enum SlotStorage {
     Bf16,
     Mxfp8,
     Mxfp8R2,
+    Mxfp4,
 }
 
 impl SlotStorage {
     pub(super) const fn is_mxfp8(self) -> bool {
+        matches!(self, Self::Mxfp8 | Self::Mxfp8R2)
+    }
+
+    pub(super) const fn is_mxfp4(self) -> bool {
+        matches!(self, Self::Mxfp4)
+    }
+
+    pub(super) const fn is_quantized_slots(self) -> bool {
         !matches!(self, Self::Bf16)
     }
 
@@ -161,10 +170,15 @@ pub(crate) fn slot_mxfp8_r2_selected() -> Result<bool> {
 }
 
 pub(super) fn slot_layout(pairs: usize, storage: SlotStorage) -> Result<SlotLayout> {
+    let row_bytes = if storage.is_mxfp4() {
+        SLOT_PAYLOAD_BYTES_PER_ROW / 2
+    } else {
+        SLOT_PAYLOAD_BYTES_PER_ROW
+    };
     let payload_bytes = pairs
-        .checked_mul(SLOT_PAYLOAD_BYTES_PER_ROW)
-        .context("MXFP8 slot payload size overflow")?;
-    if !storage.is_mxfp8() {
+        .checked_mul(row_bytes)
+        .context("MXFP8/MXFP4 slot payload size overflow")?;
+    if !storage.is_quantized_slots() {
         return Ok(SlotLayout {
             scales_offset: None,
             corrections_offset: None,
@@ -1293,7 +1307,7 @@ fn load_wide(gpu: &dyn GpuBackend) -> Result<WideKernels> {
                 "moe_unpermute_reduce_mxfp8_r2",
                 V16_SMEM_BYTES,
             ),
-            (SlotStorage::Bf16, _) => unreachable!("guarded MXFP8 storage"),
+            (SlotStorage::Bf16 | SlotStorage::Mxfp4, _) => unreachable!("guarded MXFP8 storage"),
         };
         let down = gpu.kernel(down_module, down_name)?;
         gpu.set_kernel_max_dynamic_shared_memory(down, down_smem)?;
@@ -2662,5 +2676,25 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn slot_layout_mxfp4_uses_half_payload_and_block32_scales() {
+        let pairs = 1024usize;
+        assert!(SlotStorage::Mxfp4.is_mxfp4());
+        assert!(SlotStorage::Mxfp4.is_quantized_slots());
+        assert!(!SlotStorage::Mxfp4.is_mxfp8());
+        assert!(!SlotStorage::Mxfp4.has_corrections());
+
+        let mxfp4 = slot_layout(pairs, SlotStorage::Mxfp4).expect("mxfp4 layout");
+        let mxfp8 = slot_layout(pairs, SlotStorage::Mxfp8).expect("mxfp8 layout");
+        let bf16 = slot_layout(pairs, SlotStorage::Bf16).expect("bf16 layout");
+
+        assert_eq!(mxfp4.scales_offset, Some(pairs * 1_280));
+        assert_eq!(mxfp4.corrections_offset, None);
+        assert_eq!(mxfp4.used_bytes, pairs * (1_280 + 80));
+        assert_eq!(mxfp8.used_bytes, pairs * (2_560 + 80));
+        assert_eq!(bf16.used_bytes, pairs * 5_120);
+        assert!(mxfp4.used_bytes < mxfp8.used_bytes);
     }
 }

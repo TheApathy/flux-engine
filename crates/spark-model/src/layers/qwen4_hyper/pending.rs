@@ -52,6 +52,7 @@ pub(crate) struct MoeCombine {
     pub shared_gate: DevicePtr,
     pub gate_scalars: DevicePtr,
     pub topk: u32,
+    pub mxfp4: bool,
 }
 
 /// The fused path only defers canonical Flash-Next rows.
@@ -134,7 +135,35 @@ pub(crate) fn materialize_combine(
     static UNPERMUTE_MX: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_MX_R2: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_BLEND_MX: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
+    static UNPERMUTE_BLEND_MXFP4: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static BLEND: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
+    if c.mxfp4 && can_use_fused_v17_materialize(c, rows) {
+        let k = UNPERMUTE_BLEND_MXFP4
+            .get_or_init(|| {
+                gpu.kernel("qwen4_hc_combine_gemm", "qwen4_hc_moe_rows_mxfp4_gatepre")
+                    .map_err(|e| e.to_string())
+            })
+            .clone()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "pending MoE combine: qwen4_hc_combine_gemm::qwen4_hc_moe_rows_mxfp4_gatepre unavailable: {e}"
+                )
+            })?;
+        return KernelLaunch::new(gpu, k)
+            .grid([(rows as u32).div_ceil(16), 1, 1])
+            .block([512, 1, 1])
+            .arg_ptr(core)
+            .arg_ptr(c.expert_out)
+            .arg_ptr(c.slot_scales)
+            .arg_ptr(c.token_to_perm)
+            .arg_ptr(c.topk_weights)
+            .arg_ptr(c.shared_out)
+            .arg_ptr(c.gate_scalars)
+            .arg_u32(rows as u32)
+            .arg_u32(HIDDEN)
+            .arg_u32(c.topk)
+            .launch(stream);
+    }
     if can_use_fused_v17_materialize(c, rows) {
         let k = UNPERMUTE_BLEND_MX
             .get_or_init(|| {
@@ -331,6 +360,7 @@ mod tests {
             shared_gate: DevicePtr(0x60_0000),
             gate_scalars: DevicePtr::NULL,
             topk: 10,
+            mxfp4: false,
         }
     }
 
