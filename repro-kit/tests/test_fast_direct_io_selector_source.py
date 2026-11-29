@@ -18,10 +18,11 @@ class FastDirectIoSelectorSourceTests(unittest.TestCase):
         cls.load = cls.production.split("impl WeightLoader for FastSafetensorsLoader", 1)[1].split(
             "fn load_trace_enabled()", 1
         )[0]
-        cls.shard = cls.production.split("fn load_shard_fast(", 1)[1]
+        cls.shard = cls.production.split("fn load_shards_zerocopy<", 1)[1]
+        cls.ring = (ROOT / "crates/spark-runtime/src/fast_weights/zerocopy_ring.rs").read_text()
 
     def test_default_is_unchanged_and_unset_retains_configured_value(self):
-        self.assertIn("pub const DEFAULT_DIRECT_IO_TENSOR_CAP: usize = 5000;", self.production)
+        self.assertIn("pub const DEFAULT_DIRECT_IO_TENSOR_CAP: usize = usize::MAX;", self.production)
         self.assertEqual(
             self.production.count("direct_io_tensor_cap: DEFAULT_DIRECT_IO_TENSOR_CAP"), 2
         )
@@ -55,31 +56,32 @@ class FastDirectIoSelectorSourceTests(unittest.TestCase):
     def test_effective_cap_reaches_both_normal_and_extra_shards(self):
         compact = " ".join(self.load.split())
         self.assertIn(
-            "load_shard_fast( shard_path, tensor_filter.as_deref(), gpu, &skip_fn, "
-            "self.try_direct_io, direct_io_tensor_cap,", compact
+            "load_shards_zerocopy( &parsed_shards, gpu, self.try_direct_io, "
+            "direct_io_tensor_cap,", compact
         )
         self.assertIn(
-            "load_shard_fast( &extra, None, gpu, &no_skip, self.try_direct_io, "
+            "load_shards_zerocopy( &extra_shards, gpu, self.try_direct_io, "
             "direct_io_tensor_cap,", compact
         )
 
     def test_filtering_explicit_disable_and_open_fallback_are_preserved(self):
         decision = "let wants_direct = try_direct_io && tensors.len() <= direct_io_tensor_cap;"
         self.assertIn(decision, self.shard)
-        self.assertLess(self.shard.index("tensors.retain(|t| allow_set"), self.shard.index(decision))
-        self.assertLess(self.shard.index("tensors.retain(|t| !skip_fn"), self.shard.index(decision))
-        self.assertIn(".then(|| direct_io::open_direct(shard_path))", self.shard)
-        self.assertIn("falling back to buffered reads", self.shard)
-        self.assertIn("let data_fd = direct_file.as_ref().unwrap_or(&buffered_file)", self.shard)
+        self.assertLess(self.production.index("tensors.retain(|t| allow_set"), self.production.index(decision))
+        self.assertLess(self.production.index("tensors.retain(|t| !skip_fn"), self.production.index(decision))
+        self.assertIn("direct_io::open_direct(&self.path)", self.ring)
+        self.assertIn("falling back to buffered reads", self.ring)
+        self.assertIn("File::open(&self.path)", self.ring)
 
     def test_memory_guards_scalar_pool_and_owned_reader_are_preserved(self):
         for existing in (
-            "check_oom_guard(", "estimate_load_bytes(", "estimate_has_fp8(",
-            "build_expert_scalar_slab_layout(&tensors)?", "let reader_file = data_fd",
-            'context("failed to duplicate fast-loader reader descriptor")?',
-            "let raw_fd = reader_file.as_raw_fd()", "bounce.drain()?",
+            "check_oom_guard(", "estimate_load_and_fp8_from_parsed(",
+            "build_expert_scalar_slab_layout(tensors)?",
+            "bounce.drain()?", "submitter.drain()?",
         ):
             self.assertIn(existing, self.production)
+        for existing in ("struct OpenedShard", "evict_page_cache(&self.file)", "opened.file.as_raw_fd()"):
+            self.assertIn(existing, self.ring)
 
     def test_native_parser_regressions_are_defined_not_executed(self):
         for name in (

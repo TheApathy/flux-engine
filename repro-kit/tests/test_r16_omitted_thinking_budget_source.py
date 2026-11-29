@@ -147,7 +147,7 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
                 "crates/spark-server/src/api/completions.rs",
                 # completions.rs re-pinned after Stage 3B truth-audit fixes (H-41/H-42/H-49);
                 # default-path measurement timing unchanged.
-                "3c67e270273a587645777dad3032e3ec982d9f8aeaef258fd8e60745c71d2aa4",
+                "713620d8ff9dd45dbb468a71168164ef4a8b72fa5eae152a2cd93ff078e77181",
             ),
         ]:
             with self.subTest(path=path):

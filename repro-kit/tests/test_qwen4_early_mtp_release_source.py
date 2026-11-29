@@ -28,17 +28,15 @@ def validate_individual_fallback(loader):
     """Keep the real non-grouped allocation/copy/audit path source-bound."""
     compact = re.sub(r"\s+", "", loader)
     start = compact.split("letgrouped_destination=", 1)[1]
-    fallback = start.split("}else{letallocation=matchgpu.alloc(meta.len){", 1)[1]
+    fallback = start.split("}else{let(p,is_managed)=matchgpu.alloc(meta.len){", 1)[1]
     fallback = fallback.split("out.insert(", 1)[0]
     for expected in (
-        "Ok(p)=>{",
-        "bounce.copy(src,p)?;",
-        "(p,false)",
+        "Ok(p)=>(p,false),",
         "Err(_)=>{",
-        "letp=gpu.alloc_managed(meta.len)?;",
-        "gpu.copy_h2d_managed(src,p)?;",
-        "(p,true)",
-        "allocation_audit.record(meta.len,allocation.1);allocation",
+        "(gpu.alloc_managed(meta.len)?,true)",
+        "allocation_audit.record(meta.len,is_managed);",
+        "gpu.copy_h2d_managed(bytes.as_bytes(),owning_base.offset(view_offset))?;",
+        "planned_copies.push(PlannedCopy{",
     ):
         if expected not in fallback:
             raise ValueError("individual fallback lost allocation, copy, error propagation or audit")
@@ -156,16 +154,19 @@ class Qwen4EarlyMtpReleaseSourceTests(unittest.TestCase):
         candidate = function(loader, "is_expert_scalar_slab_candidate")
         self.assertIn('meta.name.starts_with("model.language_model.layers.")', candidate)
         self.assertIn('!meta.name.starts_with("mtp.")', candidate)
-        self.assertIn("expert_scalar_layout.offsets[*idx].is_none()", loader)
+        self.assertIn("layout.offsets[*idx].is_none()", loader)
         validate_individual_fallback(loader)
 
     def test_individual_mtp_fallback_rejects_missing_copy_managed_or_audit(self):
         loader = source("crates/spark-runtime/src/fast_weights/mod.rs")
         for original, mutant in (
-            ("bounce.copy(src, p)?;", "bounce.copy(src, p).ok();"),
+            ("planned_copies.push(PlannedCopy {", "let _ = (PlannedCopy {"),
             ("gpu.alloc_managed(meta.len)?", "gpu.alloc_managed(meta.len).unwrap_or_default()"),
-            ("gpu.copy_h2d_managed(src, p)?;", "gpu.copy_h2d_managed(src, p).ok();"),
-            ("allocation_audit.record(meta.len, allocation.1);", ""),
+            (
+                "gpu.copy_h2d_managed(bytes.as_bytes(), owning_base.offset(view_offset))?;",
+                "gpu.copy_h2d_managed(bytes.as_bytes(), owning_base.offset(view_offset)).ok();",
+            ),
+            ("allocation_audit.record(meta.len, is_managed);", ""),
         ):
             self.assertTrue(original in loader, "mutation must affect the actual loader")
             with self.subTest(original=original), self.assertRaises(ValueError):

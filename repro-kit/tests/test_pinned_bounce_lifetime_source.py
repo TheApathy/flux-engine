@@ -105,17 +105,22 @@ class PinnedBounceSourceTests(unittest.TestCase):
 
     def test_loader_uses_borrowed_copier_without_blocking_sync_or_process_exit(self):
         loader = (RUNTIME / "fast_weights/mod.rs").read_text()
-        self.assertIn("tensors.iter().map(|tensor| tensor.len).max().unwrap_or(0)", loader)
+        ring = (RUNTIME / "fast_weights/zerocopy_ring.rs").read_text()
         self.assertIn(
-            "PinnedBounceCopier::new(gpu, max_tensor_bytes, expert_scalar_layout.allocation_bytes)?",
+            "PinnedBounceCopier::new(gpu, 0, layout.allocation_bytes)?",
             compact(loader),
         )
         self.assertIn("max_tensor_bytes.max(scalar_slab_bytes).clamp(1,CHUNK_BYTES)", "".join(self.bounce.split()))
-        self.assertIn("bounce.copy(host, *base)?", loader)
-        self.assertIn("bounce.copy(src, p)?", loader)
+        self.assertIn("bounce.copy(&host, base)?", loader)
         self.assertIn("bounce.drain()?", loader)
+        self.assertIn("ZeroCopySubmitter::new(gpu)?", loader)
+        self.assertIn("submitter.submit_batch(buf, &planned_copies)?", loader)
+        self.assertIn("submitter.drain()?", loader)
+        self.assertIn("gpu: &'a dyn GpuBackend", ring)
+        self.assertIn("std::mem::forget(buffer);", ring)
         for forbidden in ("gpu.synchronize(", "process::abort", "process::exit", "cuStreamSynchronize"):
             self.assertNotIn(forbidden, self.bounce)
+            self.assertNotIn(forbidden, ring)
         self.assertIn("No-op defaults are valid only for", self.gpu)
 
     def test_single_chunk_slot_selection_preserves_multichunk_and_empty_paths(self):

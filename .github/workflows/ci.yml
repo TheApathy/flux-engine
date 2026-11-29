@@ -574,8 +574,9 @@ jobs:
           set -euo pipefail
           cargo build --locked -p spark-server --bin spark
           ver="$(./target/debug/spark --version)"
-          echo "Compiled binary version: $ver"
-          echo "$ver" | grep -q "1.0.3"
+          expected_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          echo "Compiled binary version: $ver (expected: $expected_ver)"
+          echo "$ver" | grep -qF "$expected_ver"
           ./target/debug/spark --help >/dev/null
           ./target/debug/spark serve --help >/dev/null
 

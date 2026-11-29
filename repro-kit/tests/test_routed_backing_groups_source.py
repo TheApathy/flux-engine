@@ -117,11 +117,11 @@ class RoutedBackingSourceTests(unittest.TestCase):
 
     def test_eager_bases_follow_preflight_and_precede_the_first_shard_read(self):
         load = self.loader.split("fn load(", 1)[1]
-        plan = load.index("RoutedBackingLoad::plan(")
+        plan = load.index("RoutedBackingLoad::plan_from_parsed(")
         preflight_refusal = load.index("if peak.saturating_add(oom_reserve_bytes) > free {")
         audit = load.index("let mut allocation_audit = FastLoadAllocationAudit::default();")
         eager = load.index("if self.grouped_routed_originals_eager {")
-        first_shard = load.index("for (i, shard_path) in shard_files.iter().enumerate() {")
+        first_shard = load.index("load_shards_zerocopy(")
         self.assertLess(plan, preflight_refusal)
         self.assertLess(preflight_refusal, eager)
         self.assertLess(audit, eager)
@@ -196,23 +196,25 @@ class RoutedBackingSourceTests(unittest.TestCase):
 
     def test_complete_inventory_preflight_precedes_gpu_calls_and_extra_copies(self):
         load = self.loader.split("impl WeightLoader for FastSafetensorsLoader", 1)[1]
-        self.assertLess(load.index("RoutedBackingLoad::plan("), load.index("gpu.free_memory()?"))
+        self.assertLess(load.index("parse_shards_parallel("), load.index("RoutedBackingLoad::plan_from_parsed("))
+        self.assertLess(load.index("RoutedBackingLoad::plan_from_parsed("), load.index("gpu.free_memory()?"))
         self.assertIn("slots.len() == COMPONENTS && payload == PAYLOAD_BYTES", self.plan)
         self.assertIn("slots.insert((layer, expert, projection, scale))", self.plan)
         self.assertIn("extra weights must not replace grouped target originals", self.plan)
-        self.assertIn("index.is_none_or", self.plan)
-        self.assertIn("!skip(&meta.name)", self.plan)
+        parse_helper = self.loader.split("fn parse_shards_parallel(", 1)[1].split("fn estimate_load_and_fp8_from_parsed(", 1)[0]
+        self.assertIn("allow_set.contains(t.name.as_str())", parse_helper)
+        self.assertIn("!skip_fn(&t.name)", parse_helper)
 
     def test_plan_enforces_narrow_dtype_shape_name_and_file_membership(self):
         for fragment in ("layer < LAYERS && expert < EXPERTS", "meta.shape == shape && meta.dtype == dtype",
                          "meta.len == shape[0] * shape[1]", "WeightDtype::FP8E4M3", "WeightDtype::UInt8",
-                         "noncanonical grouped routed name", "end <= file_bytes",
+                         "noncanonical grouped routed name", "end <= *file_bytes",
                          "group.shard == shard", "view.abs_offset == meta.abs_offset"):
             self.assertIn(fragment, self.plan)
         self.assertIn('const PREFIX: &str = "model.language_model.layers."', self.plan)
 
     def test_every_group_is_shard_layer_projection_scoped_and_bounded(self):
-        for fragment in ("let key = (shard.clone(), layer, projection)", "end <= GROUP_LIMIT",
+        for fragment in ("let key = (shard.to_path_buf(), layer, projection)", "end <= GROUP_LIMIT",
                          "group.bytes <= GROUP_LIMIT", "bytes: ALIGN", "const GROUP_LIMIT: usize = 64 * 1024 * 1024"):
             self.assertIn(fragment, self.plan)
         self.assertIn("guard_and_alignment_bytes = requested_bytes - payload", self.plan)
@@ -228,8 +230,11 @@ class RoutedBackingSourceTests(unittest.TestCase):
                  "gpu.claim_grouped_backing(base)", "self.groups[group_index].base = Some(base)"]
         positions = [materialize.index(fragment) for fragment in order]
         self.assertEqual(positions, sorted(positions))
-        copy = self.loader.split("let grouped_destination =", 1)[1].split("// Drop also", 1)[0]
-        self.assertLess(copy.index("copy_into_owned_range(src, base, offset)?"), copy.index("out.insert("))
+        copy = self.loader.split("let grouped_destination =", 1)[1].split("if job.is_last_in_shard", 1)[0]
+        self.assertLess(copy.index("planned_copies.push(PlannedCopy {"), copy.index("out.insert("))
+        self.assertIn("submitter.submit_batch(buf, &planned_copies)?", copy)
+        ring = (ROOT / "crates/spark-runtime/src/fast_weights/zerocopy_ring.rs").read_text()
+        self.assertIn(".retain_h2d_destination(copy.owning_base, copy.view_offset, copy.len)?", " ".join(ring.split()))
         self.assertIn("No managed fallback for grouped owners", materialize)
         self.assertNotIn("alloc_managed", materialize)
 
@@ -261,7 +266,7 @@ class RoutedBackingSourceTests(unittest.TestCase):
         capability = self.gpu.split("fn supports_grouped_backing(", 1)[1].split("fn claim_grouped_backing(", 1)[0]
         self.assertIn("false", capability)
         loading = self.loader.split("let mut routed_load =", 1)[1]
-        self.assertLess(loading.index("gpu.supports_grouped_backing()"), loading.index("RoutedBackingLoad::plan("))
+        self.assertLess(loading.index("gpu.supports_grouped_backing()"), loading.index("RoutedBackingLoad::plan_from_parsed("))
         claim = self.gpu.split("fn claim_grouped_backing(", 1)[1].split("fn free_grouped_backing(", 1)[0]
         free = self.gpu.split("fn free_grouped_backing(", 1)[1].split("/// Free every", 1)[0]
         self.assertIn("anyhow::bail!", claim)

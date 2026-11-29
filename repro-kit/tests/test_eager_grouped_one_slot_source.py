@@ -65,13 +65,13 @@ class EagerCompositionSourceTests(unittest.TestCase):
 
     def test_production_donor_bytes_and_accepted_one_slot_copier_are_exact(self):
         pins = {
-            # Re-pinned after Stage 3B truth-audit fixes and Stage 4 workspace cargo fmt.
-            'crates/spark-runtime/src/fast_weights/mod.rs': '182f9e15feecafb49bc113716d7e0fc8a5360a7e8b3721050b71963971dfcb46',
-            'crates/spark-runtime/src/fast_weights/routed_groups.rs': '6c196b7b1c0f8984c32305c648787e123e9ff360cb88436b6c0a7f858eb6c4da',
-            'crates/spark-runtime/src/weights/routed_backing.rs': 'b708af5074a59f4db9b7e2d2f14c4658cab5a64a2499fcb32151129afc38859e',
-            'crates/spark-server/src/main_modules/serve_phases/weights.rs': '4824cf485d34c51278197cd93e730f67fe6b924b124e2818ffd767d8970f83d7',
-            'crates/spark-runtime/src/fast_weights/bounce_copy.rs': 'ed78ce0bfcfb34506e1bf3994c8d63d3029f6ee2d2d96c5e8b09cba28abe3791',
-            'crates/spark-runtime/src/fast_weights/bounce_copy_tests.rs': '82ae42e6e9485f6b9e7f4fab2209756ac90e22763e20c6fb7d91581ff3a9fc16',
+            # Re-pinned after v1.8-v2.0 zero-copy O_DIRECT ring loader and pipelined bounce copier.
+            'crates/spark-runtime/src/fast_weights/mod.rs': '0c31525dda675d50e265545312486ea5433489178df1d6dac5bde950adaa6111',
+            'crates/spark-runtime/src/fast_weights/routed_groups.rs': '6b5c9378bd2bea37f4d8d9cb8106701e1e8c59fcb93130329eaa3654a0b2adb5',
+            'crates/spark-runtime/src/weights/routed_backing.rs': '89b62f7e6faa8a61929802c0d6c4b5999568645f759e685badc2d39596e210f2',
+            'crates/spark-server/src/main_modules/serve_phases/weights.rs': '1749e38c0b1c560a891b4265972ecd7166f53f04165a95cfc0699ff5676f52fc',
+            'crates/spark-runtime/src/fast_weights/bounce_copy.rs': 'ae301b91c303a9d5c55ff4b92e131dea24b343450185583ee0bbeab5094916db',
+            'crates/spark-runtime/src/fast_weights/bounce_copy_tests.rs': '5c0889e2547e86a0359aacf62f768f98616ee9fdcb37e77e12b9e257025ee462',
         }
         for path, expected in pins.items():
             with self.subTest(path=path):
@@ -100,9 +100,9 @@ class EagerCompositionSourceTests(unittest.TestCase):
 
     def test_eager_materialization_precedes_payload_loop_but_not_geometry_preflight(self):
         load = self.loader.split('fn load(', 1)[1]
-        order = ['RoutedBackingLoad::plan(', 'if peak.saturating_add(oom_reserve_bytes) > free {',
+        order = ['RoutedBackingLoad::plan_from_parsed(', 'if peak.saturating_add(oom_reserve_bytes) > free {',
                  'if self.grouped_routed_originals_eager {', 'load.allocate_all(gpu)?',
-                 'for (i, shard_path) in shard_files.iter().enumerate() {']
+                 'load_shards_zerocopy(']
         positions = [load.index(fragment) for fragment in order]
         self.assertEqual(positions, sorted(positions))
         block = load[positions[2]:positions[4]]
@@ -148,7 +148,7 @@ class EagerCompositionSourceTests(unittest.TestCase):
 
     def test_one_slot_dma_still_retains_base_and_reuses_only_after_wait(self):
         once = self.bounce.split('fn copy_once(', 1)[1].split('pub(super) fn drain(', 1)[0]
-        self.assertIn('let mut slot_idx = 0usize;', once)
+        self.assertIn('let slot_idx = self.next_slot;', once)
         self.assertLess(once.index('wait_slot_bounded('), once.index('copy_from_slice('))
         self.assertIn('.retain_h2d_destination(owning_base, destination_offset, len)',
                       ' '.join(once.split()))

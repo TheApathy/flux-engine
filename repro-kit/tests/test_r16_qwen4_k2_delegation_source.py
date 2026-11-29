@@ -102,7 +102,8 @@ class Qwen4K2DelegationSourceTests(unittest.TestCase):
         # the verify frame before the same dispatch.
         self.assertEqual(
             wrapper,
-            "crate::model::verify_failure::check()?;self.ep_head_sync_for_verify(seq)?;"
+            "crate::model::verify_failure::check()?;self.try_drain_dflash_early_stage1()?;"
+            "self.ep_head_sync_for_verify(seq)?;"
             "self.begin_verify_frame(seq,tokens.len())?;"
             "self.decode_verify_graphed_dispatch(tokens,seq,_stream)",
         )
