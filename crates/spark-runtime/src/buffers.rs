@@ -97,13 +97,36 @@ impl BufferArena {
         max_batch_size: usize,
         gpu: &dyn GpuBackend,
     ) -> Result<Self> {
-        let decode_meta = DecodeMetaLayout::for_max_batch_size(max_batch_size);
-        let sizes = BufferSizes::from_config(
+        Self::new_with_fi_gdn(
             config,
             max_batch_tokens,
             max_seq_len,
             kv_block_size,
             max_batch_size,
+            false,
+            gpu,
+        )
+    }
+
+    /// Allocate all intermediate buffers on the GPU, sizing `ssm_conv_out_f32`
+    /// according to whether FlashInfer GDN AOT objects are compiled in.
+    pub fn new_with_fi_gdn(
+        config: &ModelConfig,
+        max_batch_tokens: usize,
+        max_seq_len: usize,
+        kv_block_size: usize,
+        max_batch_size: usize,
+        fi_gdn_compiled: bool,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Self> {
+        let decode_meta = DecodeMetaLayout::for_max_batch_size(max_batch_size);
+        let sizes = BufferSizes::from_config_with_fi_gdn(
+            config,
+            max_batch_tokens,
+            max_seq_len,
+            kv_block_size,
+            max_batch_size,
+            fi_gdn_compiled,
         )?;
         let total_bytes = sizes.total_bytes()?;
 

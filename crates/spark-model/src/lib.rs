@@ -48,3 +48,8 @@ pub use crate::model::trait_impl::device_topk::{
     HOST_POLICY_FALLBACK_TOKEN, PackedRejectionWord, REJECTION_BONUS_Q_ROW_IDX, REJECTION_MAX_ROWS,
     REJECTION_NO_MASK_TOKEN, REJECTION_Q_ROW_CAP, REJECTION_Q_STRIDE, RejectionVerifyRowSpec,
 };
+
+/// Whether `spark-model` was built with FlashInfer GDN AOT objects (`cfg(atlas_fi_gdn)`).
+pub const fn qwen4_fi_gdn_compiled() -> bool {
+    cfg!(atlas_fi_gdn)
+}

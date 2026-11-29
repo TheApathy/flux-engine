@@ -1428,12 +1428,14 @@ pub fn build_model(
     }
     maybe_setup_qwen4_stream_t(&config, gpu.as_ref(), &mut layers)?;
     // ── Step 4: Create buffer arena ──
-    let arena_requested = BufferSizes::from_config(
+    let fi_gdn_compiled = crate::qwen4_fi_gdn_compiled();
+    let arena_requested = BufferSizes::from_config_with_fi_gdn(
         &config,
         max_batch_tokens,
         max_seq_len,
         kv_block_size,
         max_batch_size,
+        fi_gdn_compiled,
     )?
     .total_bytes()?;
     let buffers = startup_ledger::measure(
@@ -1443,12 +1445,13 @@ pub fn build_model(
         ),
         Some(arena_requested),
         || {
-            BufferArena::new(
+            BufferArena::new_with_fi_gdn(
                 &config,
                 max_batch_tokens,
                 max_seq_len,
                 kv_block_size,
                 max_batch_size,
+                fi_gdn_compiled,
                 gpu.as_ref(),
             )
         },

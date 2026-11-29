@@ -205,6 +205,31 @@ impl BufferSizes {
         kv_block_size: usize,
         max_batch_size: usize,
     ) -> Result<Self> {
+        Self::from_config_with_fi_gdn(
+            config,
+            max_batch_tokens,
+            max_seq_len,
+            kv_block_size,
+            max_batch_size,
+            false,
+        )
+    }
+
+    /// Like [`Self::from_config`], with `fi_gdn_compiled` indicating whether
+    /// `spark-model` was built with FlashInfer GDN AOT objects (`cfg(atlas_fi_gdn)`).
+    ///
+    /// Without compiled FlashInfer GDN AOT objects, Qwen4 prefill falls back to
+    /// native FP32 CUDA GDN staging (`4 B/elem` in `ssm_conv_out_f32`) even when
+    /// `ATLAS_QWEN4_PREFILL_GDN_FI` is set in a recipe, so `ssm_conv_out_f32`
+    /// must retain the full 4-byte stride to avoid arena overflow on wide chunks.
+    pub fn from_config_with_fi_gdn(
+        config: &ModelConfig,
+        max_batch_tokens: usize,
+        max_seq_len: usize,
+        kv_block_size: usize,
+        max_batch_size: usize,
+        fi_gdn_compiled: bool,
+    ) -> Result<Self> {
         anyhow::ensure!(
             kv_block_size > 0,
             "buffer arena KV block size must be positive"
@@ -589,7 +614,8 @@ impl BufferSizes {
             // FP32 conv output for SSM recurrent path precision (4 bytes/element),
             // or 16-bit Q/K/V + GDN output (2 bytes/element) when Qwen4 GDN_FI is active.
             // Also reused by MLA as q_rope contiguous buffer: [M, nq * qk_rope_head_dim] BF16.
-            ssm_conv_out_f32: (if config.is_qwen4_exp()
+            ssm_conv_out_f32: (if fi_gdn_compiled
+                && config.is_qwen4_exp()
                 && matches!(
                     std::env::var("ATLAS_QWEN4_PREFILL_GDN_FI").ok().as_deref(),
                     Some("1" | "2")
@@ -695,6 +721,28 @@ mod worklist_tests {
         resolve_kgamma_splitk_enabled, splitk_workspace_bytes, splitk_workspace_bytes_for_sm,
         verify_bt_header_bytes,
     };
+
+    #[test]
+    fn qwen4_fi_gdn_uncompiled_retains_fp32_ssm_conv_arena_even_when_env_requests_fi() {
+        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+        config.model_type = "qwen4_exp".to_string();
+        config.hidden_size = 2_560;
+        config.linear_num_key_heads = 16;
+        config.linear_num_value_heads = 48;
+        config.linear_key_head_dim = 128;
+        config.linear_value_head_dim = 128;
+        config.hc_count = 4;
+        config.hc_lowrank = 320;
+        let mm = 16_448;
+        let expected_fp32 = mm * config.ssm_qkvz_size() * 4;
+        let uncompiled = BufferSizes::from_config_with_fi_gdn(&config, mm, 32_768, 16, 8, false)
+            .expect("uncompiled FI GDN sizes");
+        assert!(
+            uncompiled.ssm_conv_out_f32 >= expected_fp32,
+            "uncompiled FI GDN must keep 4 B/elem ssm_conv_out_f32 ({} < {expected_fp32})",
+            uncompiled.ssm_conv_out_f32
+        );
+    }
 
     #[test]
     fn qwen4_c2_c32_hyper_scratch_is_part_of_the_ssm_ba_arena() {

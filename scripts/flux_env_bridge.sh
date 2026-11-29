@@ -239,6 +239,10 @@ fi
 
 # Snapshot caller-supplied FLUX_* variables so explicit user overrides win over recipe defaults
 declare -A _flux_caller_overrides=()
+_flux_caller_set_transpose_cap=""
+if [[ -n "${ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB+x}" || -n "${FLUX_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB+x}" ]]; then
+    _flux_caller_set_transpose_cap=1
+fi
 while IFS='=' read -r _k _v; do
     if [[ "${_k}" == FLUX_* && "${_k}" != "FLUX_MODE" ]]; then
         _flux_caller_overrides["${_k}"]="${_v}"
@@ -304,6 +308,10 @@ fi
 for _override_key in "${!_flux_caller_overrides[@]}"; do
     export "${_override_key}=${_flux_caller_overrides[${_override_key}]}"
 done
+if [[ -z "${_flux_caller_set_transpose_cap}" && ( "${ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNERS:-}" == "0" || "${FLUX_QWEN4_BOUNDED_TRANSPOSE_OWNERS:-}" == "0" ) ]]; then
+    unset ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB
+    unset FLUX_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB
+fi
 
 if [[ -n "${_flux_canonical_mode}" ]]; then
     export FLUX_MODE="${_flux_canonical_mode}"

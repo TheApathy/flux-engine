@@ -226,11 +226,21 @@ fn build_speculation_gate(model: &dyn Model, use_mtp: bool, mode: Option<&str>) 
     // checkpoint it is the actual trained draft count γ=15 — so the MTP arm
     // gets its own, overridable for a
     // model whose head really does want a wider K.
+    let default_alt_drafts = if matches!(
+        model.proposer_arm_kind(mtp_gate::PROPOSER_ARM_ALT),
+        Some(spark_model::speculative::DraftProposerKind::Qwen4NativeMtp)
+    ) && std::env::var("ATLAS_QWEN4_MTP_CHAIN").ok().as_deref()
+        == Some("1")
+    {
+        4
+    } else {
+        1
+    };
     let alt_num_drafts = std::env::var("ATLAS_MTP_GATE_ALT_DRAFTS")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|n| *n > 0)
-        .unwrap_or(1);
+        .unwrap_or(default_alt_drafts);
 
     // Pinned arms are a one-arm "gate": no probing, no switching, but the
     // arm-selection plumbing still runs so `--mtp-gate mtp` is a real A/B
