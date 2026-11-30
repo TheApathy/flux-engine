@@ -4,6 +4,14 @@
 
 ---
 
+## [v1.2.3] — 2026-11-30 (Restore SM120 Discrete Blackwell 30K Prefill Isolation)
+
+- **Fixed `SM120` (`RTX PRO 6000` / Colab G4) prefill regression introduced in `v1.2.2`:**
+  - Restored `recipes/flux-nextgen-max-prefill-decode.env` (and `repro-kit/recipes/` mirror) to the clean cross-architecture base so GB10 `sm_121a`-only Wave 5–15 selectors (`ATLAS_QWEN4_PREFILL_MOE_W4A4`, `ATLAS_QWEN4_PREFILL_MHC_BM64_MXFP8`, `ATLAS_QWEN4_FAST_PROJ_NVFP4`, `ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV`, `ATLAS_QWEN4_PREFILL_ATTN_FI=0`) never leak onto discrete `sm_120a` GPUs.
+  - Scoped `flux-gb10-ultra-prefill.env` overlay in `repro-kit/flux-autodetect` exclusively to `gb10-sm121a` (`cc 12.1` / GB10) for `Qwen3.8-Flash-Next` (`auto` / `max-prefill` / `ultra-prefill`), preserving full **8,362 tok/s** GB10 HTTP prefill while restoring full **`~30K tok/s`** discrete `SM120` prefill.
+
+---
+
 ## [v1.2.2] — 2026-11-30 (Clean-Room GB10 Ultra-Prefill Waves 5–15: 8,362 tok/s HTTP / 8,712 tok/s Kernel)
 
 - **100% Clean-Room `AGPL-3.0-only` GB10 (`sm_121a`) Ultra-Prefill Stack (Zero External `.o`, `ATLAS_QWEN4_PREFILL_ATTN_FI=0`):**
