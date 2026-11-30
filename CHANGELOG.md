@@ -4,6 +4,22 @@
 
 ---
 
+## [v1.2.0] — 2026-11-30 (Clean-Room GB10 Ultra-Prefill Waves 5–15: 8,362 tok/s HTTP / 8,712 tok/s Kernel)
+
+- **100% Clean-Room `AGPL-3.0-only` GB10 (`sm_121a`) Ultra-Prefill Stack (Zero External `.o`, `ATLAS_QWEN4_PREFILL_ATTN_FI=0`):**
+  - **`Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` (`1× NVIDIA GB10`, `273 GB/s` LPDDR5X, `4K–128K` `lil-bench v0.7.9` HTTP E2E + C=1 Native MTP K=4):**
+    - Cold Prefill (Client E2E `ISL / TTFT`): **`5,928 tok/s`** (`4K`, `0.71 s`) · **`7,019 tok/s`** (`6K`, `0.88 s`) · **`7,515 tok/s`** (`8K`, `1.09 s`; **`8,006 tok/s`** kernel) · **`8,305 tok/s`** (`16K`, `1.95 s`; **`8,712 tok/s`** kernel) · **`8,362 tok/s`** (`32K`, `3.85 s`; **`8,597 tok/s`** kernel) · **`8,175 tok/s`** (`64K`, `7.84 s`) · **`7,919 tok/s`** (`128K`, `16.17 s`).
+    - Sustained C=1 Decode (Native MTP K=4): **`53.8`** (`0`) · **`54.2`** (`4K`) · **`55.8`** (`6K`) · **`51.4`** (`8K`) · **`52.8`** (`16K`) · **`49.8`** (`32K`) · **`50.9`** (`64K`) · **`45.3 tok/s`** (`128K`), flat **`26.0–27.0 steps/s`** from `0` to `128K`.
+    - Exactness Certification (`tools/flux_exactness_cert.py`): **`16/18 PASS`** (`100%` needle recall at `13K / 26K / 53K`, code, cold-vs-warm replay, `B=3 vs B=1`, `0` canary leaks).
+  - **Key Kernel & L2 Breakthroughs (Waves 5–15, zero spills under `-O3 --fmad=false` on both `sm_121a` & `sm_120a`):**
+    - Native SM121a **W4A4 (`v32`) MoE** with **MXFP4 expanded slot rows** (`535 MiB/layer` vs `1,039 MiB/layer`) + `24 MiB` L2 pinning (`V32_XQ_PIN_MAX_ROWS=8704`, tail-pinned slot tiles), sustaining `~91%` of GB10's `273 GB/s` bus.
+    - Fused **BM=64 MXFP8 `mHC`** (`kBK=64` halving barriers `80 → 40`, static per-layer MXFP8 weight cache, 1-MUFU `tanh` sigmoid, 64-thread pair barriers, fused NVFP4 `128×4` dense & MoE activation pre-quantization across all 48 layers).
+    - Direct macro-expanded **QSA FP8 QK/PV BF16 `kbc64_t4`** with per-layer FP8 KV shadow (`ATLAS_QWEN4_PREFILL_QSA_V8_SHARED=0`), eliminating `--fmad=false` spills and cutting `attn.core` up to `-22.5 ms`.
+    - Clean-room **TC GDN chunk kernel** with fused causal depthwise `conv1d`, 2-row conv reuse, 1-MUFU `tanh` SiLU/gate, and zero spills (`128` regs).
+    - Default `FLUX_MODE=auto` + opt-in `FLUX_MODE=ultra-prefill` updated in `recipes/` + `repro-kit/recipes/` + `flux-autodetect` (preserving short-prompt `W4A8 + SLOT_MXFP8` fallback selectors alongside `W4A4`).
+
+---
+
 ## [v1.0.3] — 2026-11-26 (Open-Source Readiness, Discrete Blackwell `SM120` Certification & Supply-Chain Provenance)
 
 - **Certified Discrete Blackwell (`SM120` — `1× RTX PRO 6000 Blackwell Workstation Edition`, `600 W`, `96 GB GDDR7`):**

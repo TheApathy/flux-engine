@@ -101,7 +101,7 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "atlas-activation"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "atlas-core",
  "thiserror 2.0.18",
@@ -109,7 +109,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -121,7 +121,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-embed"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "atlas-core",
  "thiserror 2.0.18",
@@ -129,7 +129,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-kernels"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "atlas-core",
  "ring",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-norm"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "atlas-core",
  "thiserror 2.0.18",
@@ -146,7 +146,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-quant"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "atlas-core",
  "thiserror 2.0.18",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-reduce"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "atlas-core",
  "thiserror 2.0.18",
@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "atlas-spark-bench"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "atlas-core",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "cufile-sys"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "libc",
  "libloading 0.8.9",
@@ -2060,7 +2060,7 @@ checksum = "dc897dd8d9e8bd1ed8cdad82b5966c3e0ecae09fb1907d58efaa013543185d0a"
 
 [[package]]
 name = "rest-store"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2339,7 +2339,7 @@ dependencies = [
 
 [[package]]
 name = "spark-comm"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "parking_lot",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "spark-model"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "atlas-core",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "spark-runtime"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "atlas-core",
@@ -2396,7 +2396,7 @@ dependencies = [
 
 [[package]]
 name = "spark-server"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "aho-corasick",
  "anyhow",
@@ -2444,7 +2444,7 @@ dependencies = [
 
 [[package]]
 name = "spark-storage"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "cufile-sys",
