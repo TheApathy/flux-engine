@@ -1340,7 +1340,7 @@ def detect_hardware_topology() -> Dict[str, Any]:
     if cc.startswith("12.1") or "gb10" in name_first:
         sm_family = "gb10-sm121a"
         arch_target = "sm_121a"
-        hw_recipe = "flux-gb10-ultra-prefill.env"
+        hw_recipe = "flux-nextgen-max-prefill-decode.env"
         is_uma = True
     elif cc.startswith("10.3") or "gb300" in name_first or "b300" in name_first:
         sm_family = "blackwell-sm103a"
@@ -3271,9 +3271,9 @@ def build_launch_plan(
         _apply_hw_overlay("nvidia-blackwell-sm120.env")
     elif topo in ("sm90", "hopper-sm90"):
         _apply_hw_overlay("nvidia-hopper-sm90.env")
-    elif hw_recipe == "flux-gb10-ultra-prefill.env":
+    elif hw_sm_family == "gb10-sm121a":
         if kt == "qwen3.8-flash-next" and mode_key in ("auto", "max-prefill", "ultra-prefill"):
-            _apply_hw_overlay(hw_recipe)
+            _apply_hw_overlay("flux-gb10-ultra-prefill.env")
     elif hw_recipe not in ("flux-v9-max-prefill.env", "flux-nextgen-max-prefill-decode.env"):
         _apply_hw_overlay(hw_recipe)
         if hw_sm_family == "blackwell-sm103a":
