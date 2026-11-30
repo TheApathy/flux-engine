@@ -19,8 +19,8 @@ constexpr unsigned V32_OQ_NVFP4_PIN_MAX_ROWS = 20480u;
 constexpr unsigned V32_OQ_MXFP8_KEEP_WINDOW = 960u;
 constexpr unsigned long long V32_KEEP_SLOT_BYTES = 64ull << 20;
 #else
-constexpr unsigned V32_XQ_PIN_MAX_ROWS = 8192u;
-constexpr unsigned V32_OQ_NVFP4_PIN_MAX_ROWS = 4096u;
+constexpr unsigned V32_XQ_PIN_MAX_ROWS = 8704u;
+constexpr unsigned V32_OQ_NVFP4_PIN_MAX_ROWS = 4608u;
 constexpr unsigned V32_OQ_MXFP8_KEEP_WINDOW = 256u;
 constexpr unsigned long long V32_KEEP_SLOT_BYTES = 12ull << 20;
 #endif
@@ -1189,8 +1189,9 @@ __device__ __forceinline__ void v32_w4a4_impl(
             const unsigned long long slot_row_bytes =
                 (EPI == 5) ? ((Shape::HIDDEN / 2ull) + (Shape::HIDDEN / 32ull)) : Shape::SLOT_MXFP8_BYTES_ULL;
             const bool keep_slot =
-                (static_cast<unsigned long long>(workspace->expanded) * slot_row_bytes) <=
-                V32_KEEP_SLOT_BYTES;
+                ((static_cast<unsigned long long>(workspace->expanded) * slot_row_bytes) <=
+                 V32_KEEP_SLOT_BYTES) ||
+                ((EPI == 5) && (raw_wi + 64u >= wc));
             #pragma unroll
             for (int r = 0; r < 2; ++r) {
                 if (r >= ep_rt) break;

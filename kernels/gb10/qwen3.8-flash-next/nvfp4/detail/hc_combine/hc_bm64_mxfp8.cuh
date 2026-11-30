@@ -944,9 +944,15 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
                     const float inv_eff = (eff_s > 0.0f) ? w4a4_rcp_approx_ftz(eff_s) : 0.0f;
                     const unsigned int packed4 = w4a4_cvt_f32x8_to_e2m1x8(fv, inv_eff);
                     if (ok) {
+                        // In kW4a4Gate (no mixed BF16 write, no moe_rows), pinning up to 8,704
+                        // NVFP4 rows (11.1 MiB) keeps xq hot in GB10's 24 MiB L2 for MoE gateup.
+                        // In kNvfp4Proj, mixed + moe_rows already share L2, so keep kMixedPinWindow
+                        // to avoid evicting hyper' during Phase 2.
+                        constexpr int kXqPinWindow =
+                            kW4a4Gate ? ((kMixedPinWindow >= 8192) ? 16384 : 8704) : kMixedPinWindow;
                         unsigned char* const xq_dst =
                             xq + static_cast<size_t>(t) * (kHidden / 2) + (h0 >> 1) + piece * 4;
-                        if (t + kMixedPinWindow >= (int)num_tokens) {
+                        if (t + kXqPinWindow >= (int)num_tokens) {
                             *reinterpret_cast<unsigned int*>(xq_dst) = packed4;
                         } else {
                             w4a4_st4_hint(xq_dst, packed4, pol_ef);
