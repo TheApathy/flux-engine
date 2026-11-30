@@ -23,3 +23,6 @@
 149847121+TheApathy@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIIMUQ/GQjrr51jgMdrWLYeXKHenYj4m6jDvfHypgD3/Z
 # Backup release signing key (Option B — hardened Ed25519; fingerprint SHA256:BYCRavG2b6vIi8S3xCRlfHVQMHJyQDjC5zDcKHMuAqw):
 149847121+TheApathy@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGHqpI+J467QZcbcJvmT9JLQGfC82MqJlqlaWJfK06bb
+
+# Rotated release signing key v2 (fingerprint SHA256:gpRgXKDbyh74w5k9Ff/lqwayLb8T8fLjW8bpJMrurlc):
+149847121+TheApathy@users.noreply.github.com namespaces="git" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJlzRakuvhx9pqEuqfdK/Xwc3AafVTyOFnU4Pz5VPVeb
