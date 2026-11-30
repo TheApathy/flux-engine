@@ -51,6 +51,9 @@ jobs:
             api.github.com:443
             release-assets.githubusercontent.com:443
             objects.githubusercontent.com:443
+            proxy.golang.org:443
+            sum.golang.org:443
+            storage.googleapis.com:443
           disable-sudo-and-containers: true
 
       - name: Checkout repository
