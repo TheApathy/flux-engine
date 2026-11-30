@@ -225,16 +225,9 @@ __device__ __forceinline__ float tc_rcp_approx_ftz(float value) {
 }
 
 __device__ __forceinline__ float tc_div_rn_1p_exp(float num, float g) {
-    float q;
-    asm("{\n\t"
-        ".reg .f32 z, t, den;\n\t"
-        "mul.rn.ftz.f32 z, %2, 0fbfb8aa3b;\n\t"
-        "ex2.approx.ftz.f32 t, z;\n\t"
-        "add.rn.ftz.f32 den, t, 0f3f800000;\n\t"
-        "div.approx.ftz.f32 %0, %1, den;\n\t"
-        "}"
-        : "=f"(q) : "f"(num), "f"(g));
-    return q;
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * g));
+    return num * __fmaf_rn(0.5f, t, 0.5f);
 }
 
 __device__ __forceinline__ unsigned long long tc_scale_offset_128x4(
@@ -522,50 +515,57 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
                         : *reinterpret_cast<const uint4*>(sBody + (rr - 3) * GDN_DK + c0);
                 };
 
-                #pragma unroll
-                for (int pass = 0; pass < 2; ++pass) {
-                    const int r = hwid + pass * 32;
-                    if (r < n_tok) {
-                        float x0[8], x1[8], x2[8], x3[8];
-                        unpack_bf16x8(load_raw_row(r + 0), x0);
-                        unpack_bf16x8(load_raw_row(r + 1), x1);
-                        unpack_bf16x8(load_raw_row(r + 2), x2);
-                        unpack_bf16x8(load_raw_row(r + 3), x3);
-
-                        float silu[8];
-                        float sq = 0.0f;
-                        #pragma unroll
-                        for (int c = 0; c < 8; ++c) {
-                            float a = (conv_bias != nullptr) ? __ldg(conv_bias + g_ch0 + c) : 0.0f;
-                            a = __fmaf_rn(x0[c], wt[0][c], a);
-                            a = __fmaf_rn(x1[c], wt[1][c], a);
-                            a = __fmaf_rn(x2[c], wt[2][c], a);
-                            a = __fmaf_rn(x3[c], wt[3][c], a);
-                            const float sv = tc_div_rn_1p_exp(a, a);
-                            silu[c] = sv;
-                            if (do_l2) sq = __fmaf_rn(sv, sv, sq);
-                        }
-                        if (do_l2) {
-                            // Use the 16-lane half-warp mask so odd n_tok tails never deadlock
-                            // when the upper half-warp (hwid + 1) exits on pass 1.
-                            const unsigned int hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
-                            sq += __shfl_xor_sync(hmask, sq, 8);
-                            sq += __shfl_xor_sync(hmask, sq, 4);
-                            sq += __shfl_xor_sync(hmask, sq, 2);
-                            sq += __shfl_xor_sync(hmask, sq, 1);
-                            const float inv = rsqrtf(sq + l2_eps);
-                            #pragma unroll
-                            for (int c = 0; c < 8; ++c) silu[c] *= inv;
-                        }
-                        uint4 out_u4;
-                        out_u4.x = TcOps<ElemT>::pack2(silu[0], silu[1]);
-                        out_u4.y = TcOps<ElemT>::pack2(silu[2], silu[3]);
-                        out_u4.z = TcOps<ElemT>::pack2(silu[4], silu[5]);
-                        out_u4.w = TcOps<ElemT>::pack2(silu[6], silu[7]);
-                        *reinterpret_cast<uint4*>(sDst + swz128_h(r, c0)) = out_u4;
-                    } else {
-                        *reinterpret_cast<uint4*>(sDst + swz128_h(r, c0)) = make_uint4(0u, 0u, 0u, 0u);
+                auto emit_conv_row = [&](int r, const float (&a0)[8], const float (&a1)[8],
+                                         const float (&a2)[8], const float (&a3)[8]) {
+                    float silu[8];
+                    float sq = 0.0f;
+                    #pragma unroll
+                    for (int c = 0; c < 8; ++c) {
+                        float a = (conv_bias != nullptr) ? __ldg(conv_bias + g_ch0 + c) : 0.0f;
+                        a = __fmaf_rn(a0[c], wt[0][c], a);
+                        a = __fmaf_rn(a1[c], wt[1][c], a);
+                        a = __fmaf_rn(a2[c], wt[2][c], a);
+                        a = __fmaf_rn(a3[c], wt[3][c], a);
+                        const float sv = tc_div_rn_1p_exp(a, a);
+                        silu[c] = sv;
+                        if (do_l2) sq = __fmaf_rn(sv, sv, sq);
                     }
+                    if (do_l2) {
+                        const unsigned int hmask = (tid & 16) ? 0xffff0000u : 0x0000ffffu;
+                        sq += __shfl_xor_sync(hmask, sq, 8);
+                        sq += __shfl_xor_sync(hmask, sq, 4);
+                        sq += __shfl_xor_sync(hmask, sq, 2);
+                        sq += __shfl_xor_sync(hmask, sq, 1);
+                        const float inv = rsqrtf(sq + l2_eps);
+                        #pragma unroll
+                        for (int c = 0; c < 8; ++c) silu[c] *= inv;
+                    }
+                    uint4 out_u4;
+                    out_u4.x = TcOps<ElemT>::pack2(silu[0], silu[1]);
+                    out_u4.y = TcOps<ElemT>::pack2(silu[2], silu[3]);
+                    out_u4.z = TcOps<ElemT>::pack2(silu[4], silu[5]);
+                    out_u4.w = TcOps<ElemT>::pack2(silu[6], silu[7]);
+                    *reinterpret_cast<uint4*>(sDst + swz128_h(r, c0)) = out_u4;
+                };
+
+                const int r0 = hwid * 2;
+                const int r1 = r0 + 1;
+                if (r0 < n_tok) {
+                    float x0[8], x1[8], x2[8], x3[8];
+                    unpack_bf16x8(load_raw_row(r0 + 0), x0);
+                    unpack_bf16x8(load_raw_row(r0 + 1), x1);
+                    unpack_bf16x8(load_raw_row(r0 + 2), x2);
+                    unpack_bf16x8(load_raw_row(r0 + 3), x3);
+                    emit_conv_row(r0, x0, x1, x2, x3);
+                    if (r1 < n_tok) {
+                        unpack_bf16x8(load_raw_row(r0 + 4), x0);
+                        emit_conv_row(r1, x1, x2, x3, x0);
+                    } else {
+                        *reinterpret_cast<uint4*>(sDst + swz128_h(r1, c0)) = make_uint4(0u, 0u, 0u, 0u);
+                    }
+                } else {
+                    *reinterpret_cast<uint4*>(sDst + swz128_h(r0, c0)) = make_uint4(0u, 0u, 0u, 0u);
+                    *reinterpret_cast<uint4*>(sDst + swz128_h(r1, c0)) = make_uint4(0u, 0u, 0u, 0u);
                 }
             };
 
@@ -807,7 +807,10 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
                 p = __fmaf_rn(row_t11[k], sT32[(b1 + k) * T32_LD + (b0 + c)], p);
             }
             sT32[(b0 + r) * T32_LD + (b1 + c)] = -p;
-            __syncthreads();
+            {
+                const unsigned int half_bar = 1u + static_cast<unsigned int>(pair);
+                asm volatile("bar.sync %0, 256;\n" :: "r"(half_bar) : "memory");
+            }
             float q = 0.0f;
             const float* const row_p = sT32 + (b0 + r) * T32_LD + b1;
             #pragma unroll 4
@@ -1116,19 +1119,8 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
                 }
             }
         }
-        __syncthreads();
-
-        // ── 8. Update S_w = exp(G_{n_tok-1}) * S_w + (diag(exp(G_{n_tok-1} - G)) K)^T @ U_w ──
-        if constexpr (FUSE_CONV) {
-            // sQ + [OFF_SW .. OFF_SG) are all dead during Step 8; prefetch next chunk's raw
-            // Q, K, AND V asynchronously in one batch behind the 32 S_upd Tensor-Core MMAs!
-            if (t0 + GDN_C < num_tokens) {
-                load_raw_head_nocommit(sRawQ, kh * GDN_DK, t0 + GDN_C, false);
-                load_raw_head_nocommit(sRawK, k_base_off + kh * GDN_DK, t0 + GDN_C, false);
-                load_raw_v_split_nocommit(v_base_off + vh * GDN_DV, t0 + GDN_C);
-                cp_async_commit();
-            }
-        }
+        // Scale sK by exp(G_{n_tok-1} - G[r]) BEFORE the Step 7->8 barrier (disjoint from
+        // sQ/sW read in Step 7) so one single barrier covers both sQ/sW retirement AND sK update.
         #pragma unroll
         for (int it = 0; it < 2; ++it) {
             int idx = tid + it * GDN_THREADS;
@@ -1151,6 +1143,18 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
         }
         __syncthreads();
 
+        // ── 8. Update S_w = exp(G_{n_tok-1}) * S_w + (diag(exp(G_{n_tok-1} - G)) K)^T @ U_w ──
+        if constexpr (FUSE_CONV) {
+            // sQ + [OFF_SW .. OFF_SG) are all dead during Step 8; prefetch next chunk's raw
+            // Q, K, AND V asynchronously in one batch behind the 32 S_upd Tensor-Core MMAs!
+            if (t0 + GDN_C < num_tokens) {
+                load_raw_head_nocommit(sRawQ, kh * GDN_DK, t0 + GDN_C, false);
+                load_raw_head_nocommit(sRawK, k_base_off + kh * GDN_DK, t0 + GDN_C, false);
+                load_raw_v_split_nocommit(v_base_off + vh * GDN_DV, t0 + GDN_C);
+                cp_async_commit();
+            }
+        }
+
         {
             const int kt_t_off = ((lane >> 4) & 1) * 8 + (lane & 7);
             const int kt_d_off = ((lane >> 3) & 1) * 8;
@@ -1170,7 +1174,9 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
                 }
             }
         }
-        __syncthreads();
+        if constexpr (!FUSE_CONV) {
+            __syncthreads();
+        }
     }
 
     // Zero trailing padded 128x4 scale rows on the final strip for cuBLASLt TMA safety.

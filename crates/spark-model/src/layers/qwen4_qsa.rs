@@ -568,15 +568,16 @@ pub fn qsa_prefill_kbc64_enabled() -> bool {
     })
 }
 
-/// Loaded kernel handles for the SM120 `TILE_ROWS = 4`, `kBc = 64` QSA prefill core.
+/// Loaded kernel handles for the SM120/GB10 `TILE_ROWS = 4`, `kBc = 64` QSA prefill core.
 #[derive(Clone, Copy, Debug)]
 pub struct QsaPrefillKbc64T4Kernels {
     pub plan_t4_b128: KernelHandle,
     pub attn_kbc64_t4: KernelHandle,
+    pub attn_kbc64_t4_bf16: Option<KernelHandle>,
 }
 
-/// Resolve both `TILE_ROWS = 4` / `kBc = 64` kernels from the `qwen4_qsa_prefill_attn_fp8` module.
-/// Returns `None` if the active GPU bundle does not contain both symbols.
+/// Resolve `TILE_ROWS = 4` / `kBc = 64` kernels from the `qwen4_qsa_prefill_attn_fp8` module.
+/// Returns `None` if the active GPU bundle does not contain the plan + E4M3 attention symbols.
 pub fn qsa_prefill_kbc64_t4_kernels(gpu: &dyn GpuBackend) -> Option<QsaPrefillKbc64T4Kernels> {
     let plan_t4_b128 = crate::layers::try_kernel(
         gpu,
@@ -588,10 +589,16 @@ pub fn qsa_prefill_kbc64_t4_kernels(gpu: &dyn GpuBackend) -> Option<QsaPrefillKb
         "qwen4_qsa_prefill_attn_fp8",
         "qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4",
     );
+    let attn_kbc64_t4_bf16 = crate::layers::try_kernel(
+        gpu,
+        "qwen4_qsa_prefill_attn_fp8",
+        "qwen4_qsa_prefill_attn_fp8_qkpv_bf16_kbc64_t4",
+    );
     if plan_t4_b128.0 != 0 && attn_kbc64_t4.0 != 0 {
         Some(QsaPrefillKbc64T4Kernels {
             plan_t4_b128,
             attn_kbc64_t4,
+            attn_kbc64_t4_bf16: (attn_kbc64_t4_bf16.0 != 0).then_some(attn_kbc64_t4_bf16),
         })
     } else {
         None

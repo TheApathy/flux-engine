@@ -2742,6 +2742,64 @@ __device__ __forceinline__ void store_row_pipe_e4m3_half(
     }
 }
 
+__device__ __forceinline__ void store_row_pipe_bf16_half(
+    __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ gate, unsigned int row,
+    unsigned int head, unsigned int o_stride, unsigned int gate_stride, unsigned int t,
+    float inv_l, const float (&o)[16][4], int half, unsigned int c_base) {
+    __nv_bfloat16* dst = out + (size_t)row * o_stride + head * kHd;
+    const __nv_bfloat16* gsrc = gate ? gate + (size_t)row * gate_stride + head * kHd : nullptr;
+    const auto norm = [&](float acc) { return __bfloat162float(__float2bfloat16(acc * inv_l)); };
+    const auto gated = [](float x, __nv_bfloat16 gv) {
+        return x * (1.0f / (1.0f + expf(-__bfloat162float(gv))));
+    };
+    if (gsrc) {
+#pragma unroll
+        for (int b = 0; b < 2; ++b) {
+            const int c0 = b * 4;
+            const unsigned int d0 = (c_base + c0 + 0u) * 16u + t * 4u;
+            const unsigned int d1 = (c_base + c0 + 1u) * 16u + t * 4u;
+            const unsigned int d2 = (c_base + c0 + 2u) * 16u + t * 4u;
+            const unsigned int d3 = (c_base + c0 + 3u) * 16u + t * 4u;
+            uint2 gw[4];
+            asm volatile(
+                "{\n\t"
+                "ld.global.cs.v2.u32 {%0, %1}, [%8];\n\t"
+                "ld.global.cs.v2.u32 {%2, %3}, [%9];\n\t"
+                "ld.global.cs.v2.u32 {%4, %5}, [%10];\n\t"
+                "ld.global.cs.v2.u32 {%6, %7}, [%11];\n\t"
+                "}\n"
+                : "=r"(gw[0].x), "=r"(gw[0].y), "=r"(gw[1].x), "=r"(gw[1].y),
+                  "=r"(gw[2].x), "=r"(gw[2].y), "=r"(gw[3].x), "=r"(gw[3].y)
+                : "l"(gsrc + d0), "l"(gsrc + d1), "l"(gsrc + d2), "l"(gsrc + d3));
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int c = c0 + k;
+                const unsigned int dc = (c_base + c) * 16u + t * 4u;
+                const __nv_bfloat162 g01 = *reinterpret_cast<const __nv_bfloat162*>(&gw[k].x);
+                const __nv_bfloat162 g23 = *reinterpret_cast<const __nv_bfloat162*>(&gw[k].y);
+                const float x0 = gated(norm(o[2 * c][half]), g01.x);
+                const float x1 = gated(norm(o[2 * c + 1][half]), g01.y);
+                const float x2 = gated(norm(o[2 * c][half + 1]), g23.x);
+                const float x3 = gated(norm(o[2 * c + 1][half + 1]), g23.y);
+                const unsigned int w01 = pack_bf16(x0, x1);
+                const unsigned int w23 = pack_bf16(x2, x3);
+                asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                             :: "l"(dst + dc), "r"(w01), "r"(w23) : "memory");
+            }
+        }
+    } else {
+#pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            const unsigned int d0 = (c_base + c) * 16u + t * 4u;
+            const unsigned int w01 = pack_bf16(o[2 * c][half] * inv_l, o[2 * c + 1][half] * inv_l);
+            const unsigned int w23 =
+                pack_bf16(o[2 * c][half + 1] * inv_l, o[2 * c + 1][half + 1] * inv_l);
+            asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};"
+                         :: "l"(dst + d0), "r"(w01), "r"(w23) : "memory");
+        }
+    }
+}
+
 // 256-thread overlapped 2-step E4M3 K+V tile loader + 8-entry stage cache for `qkpv_e4m3_pipe_2cta`.
 __device__ __forceinline__ void load_tile_pipe_2cta(
     unsigned char* stage, unsigned int* ent_dst, const uint8_t* kc8, const uint8_t* vc,
@@ -5290,17 +5348,17 @@ extern "C" __global__ void __launch_bounds__(128)
 //   - Alternating K[64,256] (`16,384 B`) / V[64,256] (`16,384 B`) `cp.async` overlap fits in
 //     `36,352 B <= 49,152 B` dynamic SMEM (`2 CTAs/SM`, 4 barriers), halving warp-pair barriers
 //     (`4 -> 2`) and softmax rescales (`2 -> 1`) per 64 KV tokens with half-tile skipping.
-extern "C" __global__ void __launch_bounds__(kThreadsT4, 2)
-    qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4(
-        const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kc8,
-        const uint8_t* __restrict__ vc, const int* __restrict__ bt,
-        const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
-        uint8_t* __restrict__ out_e4m3, const __nv_bfloat16* __restrict__ gate,
-        unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
-        unsigned int gate_stride, unsigned int page_size, unsigned long long k_page_stride,
-        unsigned int k_tok_stride, unsigned long long v_page_stride, unsigned int v_tok_stride,
-        float scale_log2_h0, float scale_log2_h1, float out_scale_h0, float out_scale_h1,
-        float* __restrict__ a_scale_out, float a_scale_val, unsigned int cap) {
+template <bool kOutE4m3>
+__device__ __forceinline__ void qsa_prefill_attn_fp8_qkpv_kbc64_t4_body(
+    const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kc8,
+    const uint8_t* __restrict__ vc, const int* __restrict__ bt,
+    const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
+    void* __restrict__ out_ptr, const __nv_bfloat16* __restrict__ gate,
+    unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
+    unsigned int gate_stride, unsigned int page_size, unsigned long long k_page_stride,
+    unsigned int k_tok_stride, unsigned long long v_page_stride, unsigned int v_tok_stride,
+    float scale_log2_h0, float scale_log2_h1, float out_scale_h0, float out_scale_h1,
+    float* __restrict__ a_scale_out, float a_scale_val, unsigned int cap) {
     constexpr unsigned int kSMxBytes = 3u * 2u * 8u * 8u;   // 384 B (float2[3][2][8])
     constexpr unsigned int kSABytes = 3u * 2u * 32u * 16u;  // 3,072 B (uint4[3][2][32])
 
@@ -5579,12 +5637,60 @@ extern "C" __global__ void __launch_bounds__(kThreadsT4, 2)
     const unsigned int mb_row = ma_row + 8u;
     const unsigned int c_base = p_role * 8u;
     if (ra.live) {
-        store_row_pipe_e4m3_half(out_e4m3, gate, r0 + ra.bit, kvh * kGroup + ma_row % kGroup,
-                                 o_stride, gate_stride, t, ia, o, 0, c_base);
+        if constexpr (kOutE4m3) {
+            store_row_pipe_e4m3_half(reinterpret_cast<uint8_t*>(out_ptr), gate, r0 + ra.bit,
+                                     kvh * kGroup + ma_row % kGroup, o_stride, gate_stride, t, ia,
+                                     o, 0, c_base);
+        } else {
+            store_row_pipe_bf16_half(reinterpret_cast<__nv_bfloat16*>(out_ptr), gate, r0 + ra.bit,
+                                     kvh * kGroup + ma_row % kGroup, o_stride, gate_stride, t, ia,
+                                     o, 0, c_base);
+        }
     }
     if (rb.live) {
-        store_row_pipe_e4m3_half(out_e4m3, gate, r0 + rb.bit, kvh * kGroup + mb_row % kGroup,
-                                 o_stride, gate_stride, t, ib, o, 2, c_base);
+        if constexpr (kOutE4m3) {
+            store_row_pipe_e4m3_half(reinterpret_cast<uint8_t*>(out_ptr), gate, r0 + rb.bit,
+                                     kvh * kGroup + mb_row % kGroup, o_stride, gate_stride, t, ib,
+                                     o, 2, c_base);
+        } else {
+            store_row_pipe_bf16_half(reinterpret_cast<__nv_bfloat16*>(out_ptr), gate, r0 + rb.bit,
+                                     kvh * kGroup + mb_row % kGroup, o_stride, gate_stride, t, ib,
+                                     o, 2, c_base);
+        }
     }
+}
+
+extern "C" __global__ void __launch_bounds__(kThreadsT4, 2)
+    qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4(
+        const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kc8,
+        const uint8_t* __restrict__ vc, const int* __restrict__ bt,
+        const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
+        uint8_t* __restrict__ out_e4m3, const __nv_bfloat16* __restrict__ gate,
+        unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
+        unsigned int gate_stride, unsigned int page_size, unsigned long long k_page_stride,
+        unsigned int k_tok_stride, unsigned long long v_page_stride, unsigned int v_tok_stride,
+        float scale_log2_h0, float scale_log2_h1, float out_scale_h0, float out_scale_h1,
+        float* __restrict__ a_scale_out, float a_scale_val, unsigned int cap) {
+    qsa_prefill_attn_fp8_qkpv_kbc64_t4_body<true>(
+        q8, kc8, vc, bt, entries, counts, out_e4m3, gate, rows, first_pos, q_stride, o_stride,
+        gate_stride, page_size, k_page_stride, k_tok_stride, v_page_stride, v_tok_stride,
+        scale_log2_h0, scale_log2_h1, out_scale_h0, out_scale_h1, a_scale_out, a_scale_val, cap);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreadsT4, 2)
+    qwen4_qsa_prefill_attn_fp8_qkpv_bf16_kbc64_t4(
+        const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kc8,
+        const uint8_t* __restrict__ vc, const int* __restrict__ bt,
+        const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
+        __nv_bfloat16* __restrict__ out_bf16, const __nv_bfloat16* __restrict__ gate,
+        unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
+        unsigned int gate_stride, unsigned int page_size, unsigned long long k_page_stride,
+        unsigned int k_tok_stride, unsigned long long v_page_stride, unsigned int v_tok_stride,
+        float scale_log2_h0, float scale_log2_h1, float out_scale_h0, float out_scale_h1,
+        float* __restrict__ a_scale_out, float a_scale_val, unsigned int cap) {
+    qsa_prefill_attn_fp8_qkpv_kbc64_t4_body<false>(
+        q8, kc8, vc, bt, entries, counts, out_bf16, gate, rows, first_pos, q_stride, o_stride,
+        gate_stride, page_size, k_page_stride, k_tok_stride, v_page_stride, v_tok_stride,
+        scale_log2_h0, scale_log2_h1, out_scale_h0, out_scale_h1, a_scale_out, a_scale_val, cap);
 }
 

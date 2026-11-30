@@ -957,7 +957,19 @@ impl Qwen4QsaIndexer {
                     hidden_size: c.hidden_size as usize,
                     diagnostics_active,
                 }) {
-                    Some((kbc64, base.offset(t4_counts_off)))
+                    Some((
+                        kbc64.plan_t4_b128,
+                        kbc64.attn_kbc64_t4,
+                        base.offset(t4_counts_off),
+                    ))
+                } else if mode == Mode::QkPv
+                    && pipe
+                    && !wdec_active
+                    && !sub_cta_active
+                    && !crate::layers::qwen4_fp8_act_amax::is_armed()
+                    && let Some(bf16_k) = kbc64.attn_kbc64_t4_bf16
+                {
+                    Some((kbc64.plan_t4_b128, bf16_k, base.offset(t4_counts_off)))
                 } else {
                     None
                 }
@@ -966,10 +978,10 @@ impl Qwen4QsaIndexer {
             None
         };
 
-        if let Some((kbc64, t4_counts)) = kbc64_t4_plan {
+        if let Some((plan_t4_k, _, t4_counts)) = kbc64_t4_plan {
             super::launch_qsa_prefill_plan_t4_b128(
                 gpu,
-                kbc64.plan_t4_b128,
+                plan_t4_k,
                 masks,
                 entries,
                 t4_counts,
@@ -1053,7 +1065,7 @@ impl Qwen4QsaIndexer {
                 super::prefill_sparse::V2_SELECTOR
             );
             let (core_counts, kbc64_kernel) = match kbc64_t4_plan {
-                Some((kbc64, t4_counts)) => (t4_counts, Some(kbc64.attn_kbc64_t4)),
+                Some((_, attn_k, t4_counts)) => (t4_counts, Some(attn_k)),
                 None => (counts, None),
             };
             self.launch_e4m3_core(
@@ -1417,6 +1429,68 @@ impl Qwen4QsaIndexer {
         } else {
             None
         };
+        if amax_slot.is_none()
+            && mode == Mode::QkPv
+            && let Some(kbc64_k) = kbc64_kernel
+        {
+            let out_cols = (QUERY_HEADS * HEAD_DIM) as u32;
+            super::launch_qsa_prefill_attn_kbc64_t4(
+                gpu,
+                kbc64_k,
+                &super::QsaPrefillKbc64T4Args {
+                    q8,
+                    kc8: k8,
+                    vc8: v8,
+                    block_table: meta.block_table,
+                    entries,
+                    counts,
+                    out_e4m3: c.out,
+                    gate: c.gate,
+                    rows: c.rows as u32,
+                    first_pos: c.start as u32,
+                    q_stride: out_cols,
+                    o_stride: out_cols,
+                    gate_stride: c.gate_stride,
+                    page_size: kv_cache.block_size() as u32,
+                    k_page_stride: page8,
+                    k_tok_stride: tok8,
+                    v_page_stride: page8,
+                    v_tok_stride: tok8,
+                    scale_log2_h0: scale_log2(0),
+                    scale_log2_h1: scale_log2(1),
+                    out_scale_h0: 1.0 / sc.v[0],
+                    out_scale_h1: 1.0 / sc.v[1],
+                    a_scale_out: DevicePtr(0),
+                    a_scale_val: 0.0,
+                    local_kv_heads: KV_HEADS as u32,
+                    cap: super::QSA_PREFILL_T4_CAP as u32,
+                },
+                stream,
+            )?;
+            static KBC64_BF16_LOGGED: std::sync::Once = std::sync::Once::new();
+            KBC64_BF16_LOGGED.call_once(|| {
+                tracing::info!(
+                    "QSA_PREFILL_KBC64_BF16_ENGAGED start={} rows={} layer={} v8_shared={v8_shared} tile_rows={}",
+                    c.start,
+                    c.rows,
+                    layer,
+                    super::QSA_PREFILL_T4_TILE_ROWS,
+                );
+            });
+            log_e4m3_core_engaged(
+                c,
+                mode,
+                None,
+                None,
+                pipe,
+                pf,
+                v8_shared,
+                super::QSA_PREFILL_T4_TILE_ROWS,
+                layer,
+                sc,
+            );
+            return Ok(());
+        }
         let wdec = if mode == Mode::QkPv { wdec_cfg } else { None };
         let (kernel, dyn_smem) = match (wdec, amax_slot, mode) {
             (None, None, _) => (kernel, mode.smem() as u32),

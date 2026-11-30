@@ -702,6 +702,40 @@ fn ensure_ba_f32_scratch(
     Ok(Some(ptr))
 }
 
+std::thread_local! {
+    static PREQUANT_NVFP4_READY: std::cell::Cell<Option<(u64, usize, usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Reserve `(a_packed, a_scale_128x4, a_scale2)` inside `NVFP4_SCRATCH` so an upstream
+/// fused producer (`hc_bm64_mxfp8_nvfp4`) can emit cuBLASLt-ready NVFP4 activations directly.
+pub(crate) fn reserve_prequant_nvfp4_128x4(
+    gpu: &dyn GpuBackend,
+    m: usize,
+    k: usize,
+) -> Result<Option<(DevicePtr, DevicePtr, DevicePtr)>> {
+    PREQUANT_NVFP4_READY.with(|c| c.set(None));
+    if !mode_or_off().is_enabled() || m < 1024 || k != 2560 || quant_kernels(gpu).is_none() {
+        return Ok(None);
+    }
+    let Some(scratch) = ensure_act_scratch(gpu, m, k, false)? else {
+        return Ok(None);
+    };
+    Ok(Some((
+        scratch.a_packed.0,
+        scratch.a_scale.0,
+        scratch.a_scale2(),
+    )))
+}
+
+pub(crate) fn note_prequant_nvfp4_128x4(act: DevicePtr, m: usize, k: usize, stream: u64) {
+    PREQUANT_NVFP4_READY.with(|c| c.set(Some((act.0, m, k, stream))));
+}
+
+fn take_prequant_nvfp4_128x4(act: DevicePtr, m: usize, k: usize, stream: u64) -> bool {
+    PREQUANT_NVFP4_READY.with(|c| c.take()) == Some((act.0, m, k, stream))
+}
+
 /// Pre-load NVFP4 activation quantization kernels and pre-allocate the
 /// batched-verify activation scratch (`m_cap = 256, k_cap = 6144`) before
 /// CUDA graph capture starts.
@@ -1086,31 +1120,45 @@ fn run_bf16_gemm_unchecked(
         return Ok(false);
     };
 
-    let a_amax = match precomputed_amax {
-        Some(ptr) => ptr,
-        None if crate::layers::qwen4_fp8_act_amax::take_matching(act, m, k, stream) => {
-            crate::layers::qwen4_fp8_act_amax::slot(gpu)?
-        }
-        None => {
-            let slot = scratch.a_amax();
-            launch_act_amax_bf16(gpu, ks, act, slot, m, k, stream)?;
-            slot
-        }
-    };
-
     let d_alpha = scratch.alpha(0);
-    launch_quant_bf16_128x4(
-        gpu,
-        ks,
-        act,
-        a_amax,
-        scratch,
-        d_alpha,
-        weight.weight_scale_2,
-        m,
-        k,
-        stream,
-    )?;
+    if precomputed_amax.is_none() && take_prequant_nvfp4_128x4(act, m, k, stream) {
+        KernelLaunch::new(gpu, ks.compute_alphas4)
+            .grid([1, 1, 1])
+            .block([32, 1, 1])
+            .arg_ptr(scratch.a_scale2())
+            .arg_f32(weight.weight_scale_2)
+            .arg_f32(0.0)
+            .arg_f32(0.0)
+            .arg_f32(0.0)
+            .arg_u32(1)
+            .arg_ptr(d_alpha)
+            .launch(stream)?;
+    } else {
+        let a_amax = match precomputed_amax {
+            Some(ptr) => ptr,
+            None if crate::layers::qwen4_fp8_act_amax::take_matching(act, m, k, stream) => {
+                crate::layers::qwen4_fp8_act_amax::slot(gpu)?
+            }
+            None => {
+                let slot = scratch.a_amax();
+                launch_act_amax_bf16(gpu, ks, act, slot, m, k, stream)?;
+                slot
+            }
+        };
+
+        launch_quant_bf16_128x4(
+            gpu,
+            ks,
+            act,
+            a_amax,
+            scratch,
+            d_alpha,
+            weight.weight_scale_2,
+            m,
+            k,
+            stream,
+        )?;
+    }
 
     cublaslt::nvfp4_gemm_block_scaled(
         scratch.a_packed.0.0,
@@ -1475,26 +1523,28 @@ fn run_shared_act_all_unchecked(
         ws2[i] = o.weight.weight_scale_2;
     }
 
-    let a_amax = if crate::layers::qwen4_fp8_act_amax::take_matching(act, m, k, stream) {
-        crate::layers::qwen4_fp8_act_amax::slot(gpu)?
-    } else {
-        let slot = scratch.a_amax();
-        launch_act_amax_bf16(gpu, ks, act, slot, m, k, stream)?;
-        slot
-    };
+    if !take_prequant_nvfp4_128x4(act, m, k, stream) {
+        let a_amax = if crate::layers::qwen4_fp8_act_amax::take_matching(act, m, k, stream) {
+            crate::layers::qwen4_fp8_act_amax::slot(gpu)?
+        } else {
+            let slot = scratch.a_amax();
+            launch_act_amax_bf16(gpu, ks, act, slot, m, k, stream)?;
+            slot
+        };
 
-    launch_quant_bf16_128x4(
-        gpu,
-        ks,
-        act,
-        a_amax,
-        scratch,
-        DevicePtr::NULL,
-        1.0,
-        m,
-        k,
-        stream,
-    )?;
+        launch_quant_bf16_128x4(
+            gpu,
+            ks,
+            act,
+            a_amax,
+            scratch,
+            DevicePtr::NULL,
+            1.0,
+            m,
+            k,
+            stream,
+        )?;
+    }
 
     KernelLaunch::new(gpu, ks.compute_alphas4)
         .grid([1, 1, 1])
