@@ -224,12 +224,20 @@ RELEASE_CLI_BINARIES = ("flux-server-real", "flux-server-universal", "flux-serve
 
 MODES_CATALOG = {
     "auto": {
-        "summary": "Unified NextGen SM121a prefill + 0-ULP speculative decode stack (w16384, K=5 MTP or auto-paired DFlash2, PDL, WFET, GDN verify fused, QSA fused gate) (default).",
+        "summary": "Unified NextGen SM121a clean-room ultra-prefill (Waves 5-15: 8,362 tok/s HTTP @ 32K, 8,712 kernel @ 16K) + 0-ULP speculative decode (K=5 MTP or auto-paired DFlash2, PDL, WFET, GDN verify fused, QSA fused gate) (default).",
         "when_to_use": "Best default for general API serving, RAG ingestion, and single/multi-stream inference across 0..256K.",
         "switch_env": "FLUX_MODE=auto",
         "switch_flag": "--mode auto",
         "recipe_file": "flux-nextgen-max-prefill-decode.env",
         "min_seq_len": 135168,
+    },
+    "ultra-prefill": {
+        "summary": "GB10 clean-room ultra-prefill + 0-ULP MTP decode (zero external .o, 16K chunks: 7,515 @ 8K, 8,305 @ 16K, 8,362 @ 32K, 8,175 @ 64K, 7,919 @ 128K HTTP E2E; 45-56 tok/s C=1 decode).",
+        "when_to_use": "Explicit opt-in alias for the certified Waves 5-15 clean-room GB10 ultra-prefill + next-gen decode stack.",
+        "switch_env": "FLUX_MODE=ultra-prefill",
+        "switch_flag": "--mode ultra-prefill",
+        "recipe_file": "flux-gb10-ultra-prefill.env",
+        "min_seq_len": 139264,
     },
     "max-prefill": {
         "summary": "v9 w16384 max-prefill + lossless K=5 MTP decode (6,276.6 tok/s @ 16K, 5,898.6 tok/s @ 128K, 63.6–92.1 tok/s decode).",
