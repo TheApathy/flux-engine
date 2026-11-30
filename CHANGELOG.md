@@ -4,7 +4,7 @@
 
 ---
 
-## [v1.2.1] — 2026-11-30 (Clean-Room GB10 Ultra-Prefill Waves 5–15: 8,362 tok/s HTTP / 8,712 tok/s Kernel)
+## [v1.2.2] — 2026-11-30 (Clean-Room GB10 Ultra-Prefill Waves 5–15: 8,362 tok/s HTTP / 8,712 tok/s Kernel)
 
 - **100% Clean-Room `AGPL-3.0-only` GB10 (`sm_121a`) Ultra-Prefill Stack (Zero External `.o`, `ATLAS_QWEN4_PREFILL_ATTN_FI=0`):**
   - **`Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` (`1× NVIDIA GB10`, `273 GB/s` LPDDR5X, `4K–128K` `lil-bench v0.7.9` HTTP E2E + C=1 Native MTP K=4):**
