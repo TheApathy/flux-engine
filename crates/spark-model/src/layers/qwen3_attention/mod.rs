@@ -29,6 +29,7 @@ mod prefill;
 mod prefill_weights;
 mod qwen4_dense_fp8_arm;
 mod qwen4_device_attention;
+mod sphere_sparse;
 mod trait_impl;
 mod types;
 mod yarn;
