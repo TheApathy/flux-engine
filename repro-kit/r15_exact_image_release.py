@@ -2083,8 +2083,10 @@ PROFILE_MEASUREMENT_CONTRACT = {
     # literals gained decode_timeout_at: None; completions timing is unchanged.
     # re-pinned after OSS cleanup (SPDX headers, rustfmt, doc/comment scrub);
     # completions timing and CLI measurement flags are unchanged.
+    # re-pinned after adding opt-in --prefix-cache-dir (FLUX_PREFIX_CACHE_DIR);
+    # completions timing and CLI measurement flags are unchanged.
     "completions_source_sha256": "713620d8ff9dd45dbb468a71168164ef4a8b72fa5eae152a2cd93ff078e77181",
-    "cli_source_sha256": "d6da2e445725c8d45f123e9ffbb17dc1e2b6b401fae849bbcedbe965b5304086",
+    "cli_source_sha256": "96946aeb22d158af34d94aa469e67520951fe2a1eb09d8362c5c226841fd5941",
 }
 PROFILE_PROVENANCE_KEYS = (
     "source_revision",
