@@ -447,4 +447,43 @@ mod tests {
         let chat = anthropic_to_chat_request_json(&req);
         assert!(chat.get("stream_options").is_none());
     }
+
+    #[test]
+    fn validate_params_rejects_malformed_tool_choice_and_thinking() {
+        let missing_tool_name: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": "tool"}
+        }))
+        .expect("deserialize request");
+        assert!(missing_tool_name.validate_params().is_err());
+
+        let unknown_tool_choice: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tool_choice": {"type": "bogus"}
+        }))
+        .expect("deserialize request");
+        assert!(unknown_tool_choice.validate_params().is_err());
+
+        let zero_budget_thinking: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled", "budget_tokens": 0}
+        }))
+        .expect("deserialize request");
+        assert!(zero_budget_thinking.validate_params().is_err());
+
+        let valid_disabled_thinking: MessagesRequest = serde_json::from_value(serde_json::json!({
+            "model": "claude-sonnet-4-6",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "disabled"}
+        }))
+        .expect("deserialize request");
+        assert!(valid_disabled_thinking.validate_params().is_ok());
+    }
 }

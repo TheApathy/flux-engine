@@ -40,6 +40,11 @@ pub(crate) const W4A4_SHARED_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_SHARED_W4A4";
 /// Minimum prefill row count admitted by `v32_w4a4` (`rows > 256`), guaranteeing speculative
 /// decode/verify frames (`rows <= 256`) never enter `W4A4`.
 pub(crate) const W4A4_MIN_PREFILL_ROWS: usize = 257;
+/// Optional environment override raising the minimum prefill row count admitted into `W4A4`
+/// (shared expert, routed `v32_w4a4`, and `hc_bm64_mxfp8_w4a4_gate` upmix). Keeping short/medium
+/// reasoning and tool-use prompts (`< 2048` tokens) on exact `8-bit W4A8` (`V31_WS`) preserves
+/// `0-ULP` MXFP8 accuracy while keeping `4K..128K` long-context prefill on `4-bit W4A4`.
+pub(crate) const W4A4_MIN_ROWS_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MOE_W4A4_MIN_ROWS";
 
 /// CUDA module name auto-discovered from `qwen4_moe_w4a4_v32.cu`.
 pub(crate) const W4A4_MODULE: &str = "qwen4_moe_w4a4_v32";
@@ -222,6 +227,44 @@ pub(crate) fn w4a4_protected_boundary() -> Result<W4a4ProtectedBoundary> {
         .map_err(anyhow::Error::msg)
 }
 
+/// Parses `ATLAS_QWEN4_PREFILL_MOE_W4A4_MIN_ROWS` strictly (fail-closed on invalid or `< 257` values).
+pub(crate) fn parse_w4a4_min_prefill_rows(
+    value: Option<&str>,
+) -> std::result::Result<usize, String> {
+    let Some(raw) = value.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(W4A4_MIN_PREFILL_ROWS);
+    };
+    let min_rows = raw.parse::<usize>().map_err(|_| {
+        format!("{W4A4_MIN_ROWS_SELECTOR}: invalid value {raw:?} (expected integer >= {W4A4_MIN_PREFILL_ROWS})")
+    })?;
+    if min_rows < W4A4_MIN_PREFILL_ROWS {
+        return Err(format!(
+            "{W4A4_MIN_ROWS_SELECTOR}: value {min_rows} must be >= {W4A4_MIN_PREFILL_ROWS} \
+             so speculative decode/verify frames never enter W4A4"
+        ));
+    }
+    Ok(min_rows)
+}
+
+/// Returns the cached process-wide minimum prefill row threshold for `W4A4`.
+///
+/// # Errors
+/// Returns an error if [`W4A4_MIN_ROWS_SELECTOR`] is non-UTF-8, malformed, or `< 257`.
+pub(crate) fn w4a4_min_prefill_rows() -> Result<usize> {
+    static MIN_ROWS: OnceLock<std::result::Result<usize, String>> = OnceLock::new();
+    MIN_ROWS
+        .get_or_init(|| {
+            let value = match std::env::var(W4A4_MIN_ROWS_SELECTOR) {
+                Ok(v) => Some(v),
+                Err(std::env::VarError::NotPresent) => None,
+                Err(e) => return Err(format!("invalid {W4A4_MIN_ROWS_SELECTOR}: {e}")),
+            };
+            parse_w4a4_min_prefill_rows(value.as_deref())
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
 /// Operating mode selected via [`W4A4_SELECTOR`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum W4a4Mode {
@@ -257,8 +300,26 @@ impl W4a4Mode {
         }
     }
 
+    /// Policy- and row-floor-aware variant of [`Self::admits_with_boundary_and_min_rows`]:
+    /// `ATLAS_DETERMINISTIC_BATCH=1` disables persistent atomic W4A4 dispatch, and
+    /// `min_rows` raises the prefill row floor above [`W4A4_MIN_PREFILL_ROWS`].
+    #[must_use]
+    pub(crate) const fn admits_with_boundary_policy_and_min_rows(
+        self,
+        eligibility: W4a4Eligibility,
+        boundary: W4a4ProtectedBoundary,
+        det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
+        min_rows: usize,
+    ) -> bool {
+        if det_batch.is_enabled() {
+            return false;
+        }
+        self.admits_with_boundary_and_min_rows(eligibility, boundary, min_rows)
+    }
+
     /// Policy-aware variant of [`Self::admits_with_boundary`]:
     /// `ATLAS_DETERMINISTIC_BATCH=1` disables persistent atomic W4A4 dispatch.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn admits_with_boundary_and_policy(
         self,
@@ -266,21 +327,30 @@ impl W4a4Mode {
         boundary: W4a4ProtectedBoundary,
         det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
     ) -> bool {
-        if det_batch.is_enabled() {
-            return false;
-        }
-        self.admits_with_boundary(eligibility, boundary)
+        self.admits_with_boundary_policy_and_min_rows(
+            eligibility,
+            boundary,
+            det_batch,
+            W4A4_MIN_PREFILL_ROWS,
+        )
     }
 
-    /// Evaluates per-dispatch eligibility for `v32_w4a4` with an explicit boundary-layer policy.
+    /// Evaluates per-dispatch eligibility for `v32_w4a4` with an explicit boundary-layer policy
+    /// and minimum row threshold (`eff_min_rows = max(min_rows, W4A4_MIN_PREFILL_ROWS)`).
     #[must_use]
-    pub(crate) const fn admits_with_boundary(
+    pub(crate) const fn admits_with_boundary_and_min_rows(
         self,
         eligibility: W4a4Eligibility,
         boundary: W4a4ProtectedBoundary,
+        min_rows: usize,
     ) -> bool {
+        let eff_min_rows = if min_rows > W4A4_MIN_PREFILL_ROWS {
+            min_rows
+        } else {
+            W4A4_MIN_PREFILL_ROWS
+        };
         self.is_enabled()
-            && eligibility.rows >= W4A4_MIN_PREFILL_ROWS
+            && eligibility.rows >= eff_min_rows
             && !eligibility.verify_scope_active
             && eligibility.w4a8_is_v28
             && !eligibility.v28_m64_forced
@@ -290,6 +360,17 @@ impl W4a4Mode {
             && !eligibility.v30_2cta_active
             && eligibility.kernels_loaded
             && !boundary.is_protected(eligibility.layer_idx, eligibility.num_layers)
+    }
+
+    /// Evaluates per-dispatch eligibility for `v32_w4a4` with an explicit boundary-layer policy.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn admits_with_boundary(
+        self,
+        eligibility: W4a4Eligibility,
+        boundary: W4a4ProtectedBoundary,
+    ) -> bool {
+        self.admits_with_boundary_and_min_rows(eligibility, boundary, W4A4_MIN_PREFILL_ROWS)
     }
 
     /// Evaluates per-dispatch eligibility for `v32_w4a4` using the default boundary-layer policy
@@ -1742,6 +1823,45 @@ mod tests {
             elig_prefill,
             W4a4ProtectedBoundary::DEFAULT,
             DeterministicBatchPolicy::Disabled,
+        ));
+    }
+
+    #[test]
+    fn w4a4_min_prefill_rows_parser_and_admission_gate() {
+        use crate::layers::deterministic_batch::DeterministicBatchPolicy;
+
+        assert_eq!(parse_w4a4_min_prefill_rows(None).unwrap(), 257);
+        assert_eq!(parse_w4a4_min_prefill_rows(Some("  ")).unwrap(), 257);
+        assert_eq!(parse_w4a4_min_prefill_rows(Some("257")).unwrap(), 257);
+        assert_eq!(parse_w4a4_min_prefill_rows(Some("2048")).unwrap(), 2048);
+        assert!(parse_w4a4_min_prefill_rows(Some("0")).is_err());
+        assert!(parse_w4a4_min_prefill_rows(Some("256")).is_err());
+        assert!(parse_w4a4_min_prefill_rows(Some("abc")).is_err());
+
+        let mk_elig = |rows: usize| W4a4Eligibility {
+            rows,
+            w4a8_is_v28: true,
+            v28_m64_forced: false,
+            has_corrections: false,
+            l2_windowed: false,
+            v29_m256_active: false,
+            v30_2cta_active: false,
+            verify_scope_active: false,
+            kernels_loaded: true,
+            layer_idx: Some(10),
+            num_layers: Some(48),
+        };
+        assert!(!W4a4Mode::All.admits_with_boundary_policy_and_min_rows(
+            mk_elig(1536),
+            W4a4ProtectedBoundary::NONE,
+            DeterministicBatchPolicy::Disabled,
+            2048,
+        ));
+        assert!(W4a4Mode::All.admits_with_boundary_policy_and_min_rows(
+            mk_elig(2048),
+            W4a4ProtectedBoundary::NONE,
+            DeterministicBatchPolicy::Disabled,
+            2048,
         ));
     }
 }

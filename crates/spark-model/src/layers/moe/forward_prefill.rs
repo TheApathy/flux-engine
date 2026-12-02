@@ -159,9 +159,10 @@ impl MoeLayer {
         }
         let h = ctx.config.hidden_size;
         let shared_inter = ctx.config.shared_expert_intermediate_size;
+        let min_w4a4_rows = w4a4::w4a4_min_prefill_rows()?;
         if h != 2560
             || shared_inter == 0
-            || rows < w4a4::W4A4_MIN_PREFILL_ROWS
+            || rows < min_w4a4_rows
             || rows < 1024
             || self.fp8_gate_weight_ptrs.is_some()
             || self.pre_expert_norm.is_some()
@@ -445,7 +446,7 @@ impl MoeLayer {
             && w4a4_mode.uses_w4a4_down()
             && !crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled()
                 .is_enabled()
-            && num_tokens >= super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS
+            && num_tokens >= super::qwen4_prefill_compact::qwen4_moe_w4a4::w4a4_min_prefill_rows()?
             && !super::qwen4_prefill_compact::qwen4_moe_w4a4::w4a4_protected_boundary()?
                 .is_protected(
                     self.qwen4_compact.map(|c| c.layer_idx),

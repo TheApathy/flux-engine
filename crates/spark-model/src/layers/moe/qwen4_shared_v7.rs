@@ -316,6 +316,29 @@ fn shared_w4a4_mxfp8_enabled() -> bool {
 }
 
 #[must_use]
+const fn shared_w4a4_admits_with_policy_and_min_rows(
+    shared_w4a4_on: bool,
+    rows: usize,
+    verify_sticky: bool,
+    shared_overlap_on: bool,
+    det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
+    min_rows: usize,
+) -> bool {
+    let eff_min_rows =
+        if min_rows > super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS {
+            min_rows
+        } else {
+            super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS
+        };
+    shared_w4a4_on
+        && rows >= eff_min_rows
+        && !verify_sticky
+        && !shared_overlap_on
+        && !det_batch.is_enabled()
+}
+
+#[cfg(test)]
+#[must_use]
 const fn shared_w4a4_admits_with_policy(
     shared_w4a4_on: bool,
     rows: usize,
@@ -323,11 +346,14 @@ const fn shared_w4a4_admits_with_policy(
     shared_overlap_on: bool,
     det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
 ) -> bool {
-    shared_w4a4_on
-        && rows >= super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS
-        && !verify_sticky
-        && !shared_overlap_on
-        && !det_batch.is_enabled()
+    shared_w4a4_admits_with_policy_and_min_rows(
+        shared_w4a4_on,
+        rows,
+        verify_sticky,
+        shared_overlap_on,
+        det_batch,
+        super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS,
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1956,12 +1982,15 @@ impl MoeLayer {
             // Routed scratch is free until the routed path (which runs after this): MXFP8 x in
             // the up buffer, the MXFP8 activated intermediate in the gate buffer.
             let sizes = ctx.buffers.sizes();
-            if shared_w4a4_admits_with_policy(
+            let shared_w4a4_min_rows =
+                super::qwen4_prefill_compact::qwen4_moe_w4a4::w4a4_min_prefill_rows()?;
+            if shared_w4a4_admits_with_policy_and_min_rows(
                 super::qwen4_prefill_compact::qwen4_moe_w4a4::shared_w4a4_enabled(),
                 rows,
                 verify_sticky,
                 prefill_shared_overlap_enabled(),
                 crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled(),
+                shared_w4a4_min_rows,
             ) && let Some(w4a4_k) = wide.w4a4_v32
                 && w4a4_k.down_bf16_gated.is_some()
             {
@@ -3676,6 +3705,22 @@ mod tests {
             false,
             false,
             DeterministicBatchPolicy::Disabled,
+        ));
+        assert!(!super::shared_w4a4_admits_with_policy_and_min_rows(
+            true,
+            1024,
+            false,
+            false,
+            DeterministicBatchPolicy::Disabled,
+            2048,
+        ));
+        assert!(super::shared_w4a4_admits_with_policy_and_min_rows(
+            true,
+            2048,
+            false,
+            false,
+            DeterministicBatchPolicy::Disabled,
+            2048,
         ));
     }
 }
