@@ -4059,6 +4059,25 @@ __device__ __forceinline__ unsigned int qsa_order_key(float value) {
     return (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
 }
 
+__device__ __forceinline__ float qsa_apply_successor_cofetch(float raw, float prev) {
+    if (!isfinite(prev)) {
+        return raw;
+    }
+    const float promoted = nextafterf(prev, -CUDART_INF_F);
+    return isnan(raw) ? promoted : fmaxf(raw, promoted);
+}
+
+__device__ __forceinline__ float qsa_eff_logit(
+    const float* __restrict__ logits,
+    unsigned int g,
+    int successor_cofetch) {
+    const float raw = __ldg(logits + g);
+    if (!successor_cofetch || g == 0u) {
+        return raw;
+    }
+    return qsa_apply_successor_cofetch(raw, __ldg(logits + (g - 1u)));
+}
+
 __device__ __forceinline__ unsigned int sv3_lanemask_lt() {
     unsigned int m;
     asm("mov.u32 %0, %%lanemask_lt;" : "=r"(m));
@@ -4097,7 +4116,8 @@ __device__ void qsa_select_expand_parallel(
     int* __restrict__ token_indices,
     unsigned int visible_groups,
     unsigned int position,
-    unsigned int sequence_length) {
+    unsigned int sequence_length,
+    int successor_cofetch) {
     __shared__ unsigned int hist[256];
     __shared__ int warp_buf[SELECT_WARPS];
     __shared__ unsigned int sel_prefix;
@@ -4123,7 +4143,7 @@ __device__ void qsa_select_expand_parallel(
             __syncthreads();
             const unsigned int prefix = sel_prefix;
             for (unsigned int i = tid; i < visible_groups; i += SELECT_THREADS) {
-                const unsigned int key = qsa_order_key(__ldg(logits + i));
+                const unsigned int key = qsa_order_key(qsa_eff_logit(logits, i, successor_cofetch));
                 if ((key & prefix_mask) == prefix) atomicAdd(&hist[(key >> shift) & 255u], 1u);
             }
             __syncthreads();
@@ -4166,7 +4186,8 @@ __device__ void qsa_select_expand_parallel(
         for (unsigned int base = 0; base < visible_groups; base += SELECT_THREADS) {
             const unsigned int i = base + (unsigned int)tid;
             const bool valid = i < visible_groups;
-            const unsigned int key = valid ? qsa_order_key(__ldg(logits + i)) : 0u;
+            const unsigned int key =
+                valid ? qsa_order_key(qsa_eff_logit(logits, i, successor_cofetch)) : 0u;
             const bool greater = valid && key > threshold;
             const bool equal = valid && key == threshold;
             int equal_total;
@@ -4203,6 +4224,7 @@ __device__ __forceinline__ void qsa_select_expand_v3_slabbed(
     unsigned int visible_groups,
     unsigned int position,
     unsigned int sequence_length,
+    int successor_cofetch,
     unsigned int* hist,
     int* warp_buf,
     int* c_gt,
@@ -4228,7 +4250,8 @@ __device__ __forceinline__ void qsa_select_expand_v3_slabbed(
         const unsigned int prefix = *sel_prefix_s;
         for (int j = 0; j < jn; ++j) {
             const unsigned int i = (unsigned int)j * SELECT_THREADS + (unsigned int)tid;
-            const unsigned int key = (i < visible_groups) ? qsa_order_key(__ldg(logits + i)) : 0u;
+            const unsigned int key =
+                (i < visible_groups) ? qsa_order_key(qsa_eff_logit(logits, i, successor_cofetch)) : 0u;
             const bool m = (i < visible_groups) && ((key & prefix_mask) == prefix);
             const unsigned int digit = (key >> shift) & 255u;
             const unsigned int mb = __ballot_sync(0xffffffffu, m);
@@ -4284,7 +4307,8 @@ __device__ __forceinline__ void qsa_select_expand_v3_slabbed(
             const unsigned int i =
                 (unsigned int)(slab_j0 + jj) * SELECT_THREADS + (unsigned int)tid;
             const bool valid = i < visible_groups;
-            const unsigned int key = valid ? qsa_order_key(__ldg(logits + i)) : 0u;
+            const unsigned int key =
+                valid ? qsa_order_key(qsa_eff_logit(logits, i, successor_cofetch)) : 0u;
             const unsigned int bg = __ballot_sync(0xffffffffu, valid && key > threshold);
             const unsigned int be = __ballot_sync(0xffffffffu, valid && key == threshold);
             if (lane == 0) {
@@ -4314,7 +4338,8 @@ __device__ __forceinline__ void qsa_select_expand_v3_slabbed(
                 const unsigned int i =
                     (unsigned int)(slab_j0 + jj) * SELECT_THREADS + (unsigned int)tid;
                 const bool valid = i < visible_groups;
-                const unsigned int key = valid ? qsa_order_key(__ldg(logits + i)) : 0u;
+                const unsigned int key =
+                    valid ? qsa_order_key(qsa_eff_logit(logits, i, successor_cofetch)) : 0u;
                 const bool eq = valid && key == threshold;
                 const unsigned int be = __ballot_sync(0xffffffffu, eq);
                 const int cell = jj * SELECT_WARPS + warp;
@@ -4353,9 +4378,11 @@ __device__ void qsa_select_expand_v3(
     int* __restrict__ token_indices,
     unsigned int visible_groups,
     unsigned int position,
-    unsigned int sequence_length) {
+    unsigned int sequence_length,
+    int successor_cofetch) {
     if (visible_groups <= SV3_MIN) {
-        qsa_select_expand_parallel(logits, token_indices, visible_groups, position, sequence_length);
+        qsa_select_expand_parallel(
+            logits, token_indices, visible_groups, position, sequence_length, successor_cofetch);
     } else {
         __shared__ unsigned int hist[256];
         __shared__ int warp_buf[SELECT_WARPS];
@@ -4370,6 +4397,7 @@ __device__ void qsa_select_expand_v3(
                 visible_groups,
                 position,
                 sequence_length,
+                successor_cofetch,
                 hist,
                 warp_buf,
                 c_gt,
@@ -4389,7 +4417,17 @@ __device__ void qsa_select_expand_v3(
 #pragma unroll
         for (int j = 0; j < SV3_E; ++j) {
             const unsigned int i = (unsigned int)(j * SELECT_THREADS + tid);
-            keys[j] = (j < jn && i < visible_groups) ? qsa_order_key(__ldg(logits + i)) : 0u;
+            const bool valid_i = (j < jn && i < visible_groups);
+            const float raw = valid_i ? __ldg(logits + i) : 0.0f;
+            float eff = raw;
+            if (successor_cofetch) {
+                const float shfl_prev = __shfl_up_sync(0xffffffffu, raw, 1);
+                if (valid_i && i > 0u) {
+                    const float prev = (lane == 0) ? __ldg(logits + (i - 1u)) : shfl_prev;
+                    eff = qsa_apply_successor_cofetch(raw, prev);
+                }
+            }
+            keys[j] = valid_i ? qsa_order_key(eff) : 0u;
         }
         if (tid == 0) {
             sel_prefix = 0u;
@@ -4732,7 +4770,8 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_rows_
     unsigned long long logits_row_stride,
     int* __restrict__ token_indices,
     unsigned int base_position,
-    unsigned int base_sequence_length) {
+    unsigned int base_sequence_length,
+    int successor_cofetch) {
     if (blockIdx.x == 0u) {
         const unsigned int row = blockIdx.y;
         const float* row_logits = logits + (unsigned long long)row * logits_row_stride;
@@ -4741,7 +4780,7 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_rows_
         const unsigned int sequence_length = base_sequence_length + row;
         const unsigned int visible_groups = sequence_length / qsa_verify_rows::COMPRESS_RATIO;
         qsa_verify_rows::qsa_select_expand_v3(
-            row_logits, row_indices, visible_groups, position, sequence_length);
+            row_logits, row_indices, visible_groups, position, sequence_length, successor_cofetch);
     }
 }
 
@@ -4751,7 +4790,8 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_rows_
     unsigned long long logits_row_stride,
     int* __restrict__ token_indices,
     unsigned int base_position,
-    unsigned int base_sequence_length) {
+    unsigned int base_sequence_length,
+    int successor_cofetch) {
     if (blockIdx.x == 0u) {
         const unsigned int row = blockIdx.y;
         const float* row_logits = logits + (unsigned long long)row * logits_row_stride;
@@ -4760,7 +4800,7 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_rows_
         const unsigned int sequence_length = base_sequence_length + row;
         const unsigned int visible_groups = sequence_length / qsa_verify_rows::COMPRESS_RATIO;
         qsa_verify_rows::qsa_select_expand_parallel(
-            row_logits, row_indices, visible_groups, position, sequence_length);
+            row_logits, row_indices, visible_groups, position, sequence_length, successor_cofetch);
     }
 }
 
@@ -4770,7 +4810,8 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_devic
     unsigned long long logits_row_stride,
     int* __restrict__ token_indices,
     const unsigned int* __restrict__ positions,
-    const unsigned int* __restrict__ sequence_lengths) {
+    const unsigned int* __restrict__ sequence_lengths,
+    int successor_cofetch) {
     if (blockIdx.x == 0u) {
         (void)positions;
         const unsigned int row = blockIdx.y;
@@ -4789,7 +4830,8 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_devic
                 row_indices,
                 sequence_length / qsa_verify_rows::COMPRESS_RATIO,
                 position,
-                sequence_length);
+                sequence_length,
+                successor_cofetch);
         }
     }
 }
@@ -4800,7 +4842,8 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_devic
     unsigned long long logits_row_stride,
     int* __restrict__ token_indices,
     const unsigned int* __restrict__ positions,
-    const unsigned int* __restrict__ sequence_lengths) {
+    const unsigned int* __restrict__ sequence_lengths,
+    int successor_cofetch) {
     if (blockIdx.x == 0u) {
         (void)positions;
         const unsigned int row = blockIdx.y;
@@ -4819,7 +4862,8 @@ extern "C" __global__ void __launch_bounds__(1024) qwen4_qsa_select_expand_devic
                 row_indices,
                 sequence_length / qsa_verify_rows::COMPRESS_RATIO,
                 position,
-                sequence_length);
+                sequence_length,
+                successor_cofetch);
         }
     }
 }

@@ -1089,6 +1089,7 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         "ATLAS_CUBLASLT_CACHE": "1",
         "ATLAS_QWEN4_GDN_VERIFY_FUSED": "1",
         "ATLAS_QWEN4_QSA_FUSED_GATE": "1",
+        "ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH": "1",
         "ATLAS_CUDA_PDL": "1",
         "ATLAS_CUDA_WFET_SYNC": "1",
         "ATLAS_HISTORY_DRAFTS": "1",

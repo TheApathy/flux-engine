@@ -177,13 +177,12 @@ impl Qwen4QsaIndexer {
             .arg_ptr(cache.token_indices)
             .arg_ptr(meta.positions)
             .arg_ptr(meta.seq_len)
+            .arg_i32(self.successor_cofetch)
             .launch(stream)?;
         Ok(cache.token_indices)
     }
 
-    /// Graph-safe plain-decode QSA (`ATLAS_QWEN4_QSA_GRAPH_SAFE=1`): reads all
-    /// frame-varying metadata from device pointers so a captured decode graph
-    /// stays valid on replay.
+    /// Graph-safe plain-decode QSA (`ATLAS_QWEN4_QSA_GRAPH_SAFE=1`): device-metadata replay.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn update_and_select_graph_safe(
         &self,
@@ -301,6 +300,7 @@ impl Qwen4QsaIndexer {
             .arg_ptr(cache.token_indices)
             .arg_ptr(meta.positions)
             .arg_ptr(meta.seq_len)
+            .arg_i32(self.successor_cofetch)
             .launch(stream)?;
         Ok(cache.token_indices)
     }

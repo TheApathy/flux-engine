@@ -6,14 +6,19 @@
 //! compressed index-pool stream, never dense expanded K/V tensors.
 
 use anyhow::{Context, Result, bail};
+use std::cmp::Ordering;
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
+use std::sync::atomic::AtomicU64;
 
 pub const GLM53_DSA_MAX_POSITIONS: u32 = 1_048_576;
 pub const GLM53_DSA_LAYERS: usize = 11;
 pub const GLM53_DSA_LATENT_RANK: usize = 512;
 pub const GLM53_DSA_INDEX_DIM: usize = 128;
+pub const GLM53_DSA_INDEX_TOPK: u32 = 2_048;
 pub const GLM53_DSA_KPOOL: u32 = 4;
+pub const GLM53_DSA_SELECTED_POOLS: u32 = GLM53_DSA_INDEX_TOPK / GLM53_DSA_KPOOL;
+pub const GLM53_DSA_SUCCESSOR_COFETCH_SELECTOR: &str = "ATLAS_GLM53_DSA_SUCCESSOR_COFETCH";
 pub const GLM53_DSA_RUNTIME_KERNEL_IMPLEMENTED: bool = false;
 const MAX_POSITIONS: usize = GLM53_DSA_MAX_POSITIONS as usize;
 const POOL_CAPACITY: usize = MAX_POSITIONS / GLM53_DSA_KPOOL as usize;
@@ -55,12 +60,137 @@ fn identity_step(current: u64) -> Result<(Glm53DsaDeviceIdentity, u64)> {
 }
 
 fn issue_device_identity() -> Result<Glm53DsaDeviceIdentity> {
+    use std::sync::atomic::Ordering;
     let current = NEXT_DEVICE_IDENTITY
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             identity_step(current).ok().map(|(_, next)| next)
         })
         .map_err(|_| anyhow::anyhow!("GLM DSA device identity exhausted"))?;
     Ok(identity_step(current)?.0)
+}
+
+/// Parse `ATLAS_GLM53_DSA_SUCCESSOR_COFETCH` strictly (`None` / `"0"` -> `false`,
+/// `"1"` -> `true`, anything else -> `Err`).
+///
+/// # Errors
+/// Returns an error if `value` is present and neither `"0"` nor `"1"`.
+pub fn parse_glm53_dsa_successor_cofetch(value: Option<&str>) -> std::result::Result<bool, String> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "{GLM53_DSA_SUCCESSOR_COFETCH_SELECTOR} must be \"0\" or \"1\", got {other:?}"
+        )),
+    }
+}
+
+/// Resolve process-wide `ATLAS_GLM53_DSA_SUCCESSOR_COFETCH` strictly (cached once).
+///
+/// # Errors
+/// Returns an error if `ATLAS_GLM53_DSA_SUCCESSOR_COFETCH` is non-UTF-8 or not `"0"`/`"1"`.
+pub fn glm53_dsa_successor_cofetch() -> Result<bool> {
+    static COFETCH: OnceLock<std::result::Result<bool, String>> = OnceLock::new();
+    COFETCH
+        .get_or_init(|| {
+            let parsed = match std::env::var_os("ATLAS_GLM53_DSA_SUCCESSOR_COFETCH") {
+                None => parse_glm53_dsa_successor_cofetch(None),
+                Some(raw) => match raw.to_str() {
+                    Some(text) => parse_glm53_dsa_successor_cofetch(Some(text)),
+                    None => Err(format!(
+                        "{GLM53_DSA_SUCCESSOR_COFETCH_SELECTOR} must be valid UTF-8 (\"0\" or \"1\")"
+                    )),
+                },
+            }?;
+            if parsed {
+                tracing::info!(
+                    "DSA_SUCCESSOR_COFETCH_ENGAGED selector=ATLAS_GLM53_DSA_SUCCESSOR_COFETCH"
+                );
+            }
+            Ok(parsed)
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+/// Non-cascading 1-hop successor (`g + 1`) co-fetch over raw block/group scores.
+///
+/// - Group `0`: `eff_score(0) = raw_scores[0]`.
+/// - Group `g` (`1 <= g < raw_scores.len()`): when `raw_scores[g - 1]` is finite,
+///   `promoted = raw_scores[g - 1].next_down()` (`nextafterf(raw_score[g - 1], -INFINITY)`,
+///   strictly `< raw_scores[g - 1]`) and
+///   `eff_score(g) = if raw_scores[g].is_nan() { promoted } else { raw_scores[g].max(promoted) }`;
+///   otherwise `eff_score(g) = raw_scores[g]`.
+///
+/// Reading `raw_scores[g - 1]` rather than `eff_score(g - 1)` guarantees promotion
+/// never cascades to `g + 2`.
+#[must_use]
+pub fn apply_one_hop_successor_cofetch(raw_scores: &[f32]) -> Vec<f32> {
+    let mut effective = Vec::with_capacity(raw_scores.len());
+    for (g, &raw) in raw_scores.iter().enumerate() {
+        if g == 0 || !raw_scores[g - 1].is_finite() {
+            effective.push(raw);
+        } else {
+            let promoted = raw_scores[g - 1].next_down();
+            effective.push(if raw.is_nan() {
+                promoted
+            } else {
+                raw.max(promoted)
+            });
+        }
+    }
+    effective
+}
+
+/// Deterministic GLM-5.3 DSA top-pool selector (`(score descending, pool ascending)`,
+/// `NaN` outranking finite numbers per `glm53_dsa_better`) with optional 1-hop
+/// non-cascading successor (`pool + 1`) co-fetch.
+#[must_use]
+pub fn select_glm53_dsa_pools(
+    raw_scores: &[f32],
+    pool_valid: &[bool],
+    complete_pools: usize,
+    query_position: usize,
+    successor_cofetch: bool,
+) -> Vec<u32> {
+    let kpool = GLM53_DSA_KPOOL as usize;
+    let limit = raw_scores.len().min(pool_valid.len()).min(complete_pools);
+    let eff_score = |pool: usize| -> f32 {
+        let raw = raw_scores[pool];
+        if !successor_cofetch || pool == 0 || !pool_valid[pool - 1] {
+            return raw;
+        }
+        let prev = raw_scores[pool - 1];
+        if !prev.is_finite() {
+            return raw;
+        }
+        let promoted = prev.next_down();
+        if raw.is_nan() {
+            promoted
+        } else {
+            raw.max(promoted)
+        }
+    };
+    let mut candidates: Vec<(f32, u32)> = (0..limit)
+        .filter(|&pool| pool_valid[pool] && pool * kpool + (kpool - 1) <= query_position)
+        .map(|pool| (eff_score(pool), pool as u32))
+        .collect();
+    candidates.sort_by(|&(ls, lp), &(rs, rp)| {
+        if ls.is_nan() != rs.is_nan() {
+            if ls.is_nan() {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        } else if ls > rs {
+            Ordering::Less
+        } else if ls < rs {
+            Ordering::Greater
+        } else {
+            lp.cmp(&rp)
+        }
+    });
+    candidates.truncate(GLM53_DSA_SELECTED_POOLS as usize);
+    candidates.into_iter().map(|(_, pool)| pool).collect()
 }
 
 /// Storage width admitted by the planner. Runtime DSA kernels are not landed.
@@ -218,6 +348,55 @@ impl Glm53DsaSequenceView {
             tail_len,
             tail_valid_mask,
         }
+    }
+
+    /// Select up to [`GLM53_DSA_SELECTED_POOLS`] (`512`) visible complete pools
+    /// for `query_position` with explicit `successor_cofetch` control.
+    ///
+    /// # Errors
+    /// Returns an error if `query_position >= self.logical_len` or if slice
+    /// extents are shorter than `self.complete_pools`.
+    pub fn select_top_pools_with_cofetch(
+        &self,
+        raw_scores: &[f32],
+        pool_valid: &[bool],
+        query_position: u32,
+        successor_cofetch: bool,
+    ) -> Result<Vec<u32>> {
+        if query_position >= self.logical_len {
+            bail!("GLM DSA query position is outside committed logical length");
+        }
+        let complete = self.complete_pools as usize;
+        if raw_scores.len() < complete || pool_valid.len() < complete {
+            bail!("GLM DSA pool score or validity slice shorter than complete_pools");
+        }
+        Ok(select_glm53_dsa_pools(
+            raw_scores,
+            pool_valid,
+            complete,
+            query_position as usize,
+            successor_cofetch,
+        ))
+    }
+
+    /// Select up to [`GLM53_DSA_SELECTED_POOLS`] (`512`) visible complete pools
+    /// honoring `ATLAS_GLM53_DSA_SUCCESSOR_COFETCH`.
+    ///
+    /// # Errors
+    /// Returns an error if `ATLAS_GLM53_DSA_SUCCESSOR_COFETCH` is invalid or
+    /// query/slice geometry is out of bounds.
+    pub fn select_top_pools(
+        &self,
+        raw_scores: &[f32],
+        pool_valid: &[bool],
+        query_position: u32,
+    ) -> Result<Vec<u32>> {
+        self.select_top_pools_with_cofetch(
+            raw_scores,
+            pool_valid,
+            query_position,
+            glm53_dsa_successor_cofetch()?,
+        )
     }
 }
 

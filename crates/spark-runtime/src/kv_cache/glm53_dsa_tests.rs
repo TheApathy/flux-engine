@@ -200,7 +200,7 @@ fn generation_exhaustion_retains_the_owned_live_slot() {
 }
 
 const SOURCE: &str = include_str!("glm53_dsa.rs");
-const SOURCE_SHA256: &str = "23c65d811f2158041f87d59a9e7090af14d9fc406b244294c5465f7e5f68695a";
+const SOURCE_SHA256: &str = "6ae768493dfdf56fbb4382d5804b7efbe1a049a880091c5c7df9846e8739ad83";
 
 const ENTRY: &str = r#"    fn entry(&self, handle: Glm53DsaSequenceHandle) -> Result<&Slot> {
         if handle.device_identity != self.device_identity {
@@ -389,4 +389,145 @@ fn source_contract_rejects_identity_poison_wrap_and_recovery_mutants() {
         "state.active = None; state.poisoned = false;",
         1,
     )));
+}
+
+#[test]
+fn glm53_dsa_successor_cofetch_env_parses_strictly_and_defaults_off() {
+    assert_eq!(
+        GLM53_DSA_SUCCESSOR_COFETCH_SELECTOR,
+        "ATLAS_GLM53_DSA_SUCCESSOR_COFETCH"
+    );
+    assert_eq!(parse_glm53_dsa_successor_cofetch(None), Ok(false));
+    assert_eq!(parse_glm53_dsa_successor_cofetch(Some("0")), Ok(false));
+    assert_eq!(parse_glm53_dsa_successor_cofetch(Some("1")), Ok(true));
+    for invalid in ["", "2", "-1", "true", "false", "yes", "on", "01"] {
+        assert!(
+            parse_glm53_dsa_successor_cofetch(Some(invalid)).is_err(),
+            "expected strict error for {invalid:?}"
+        );
+    }
+}
+
+#[test]
+fn apply_one_hop_successor_cofetch_is_non_cascading_and_nan_inf_safe() {
+    assert!(apply_one_hop_successor_cofetch(&[]).is_empty());
+    assert_eq!(apply_one_hop_successor_cofetch(&[3.5]), vec![3.5]);
+
+    // Non-cascading: [100.0, -5.0, -5.0, -5.0] promotes index 1 ONLY, never 2 or 3.
+    let chain = [100.0f32, -5.0, -5.0, -5.0];
+    let eff_chain = apply_one_hop_successor_cofetch(&chain);
+    assert_eq!(eff_chain[0].to_bits(), 100.0f32.to_bits());
+    assert_eq!(eff_chain[1].to_bits(), 100.0f32.next_down().to_bits());
+    assert!(eff_chain[1] < eff_chain[0]);
+    assert_eq!(eff_chain[2].to_bits(), (-5.0f32).to_bits());
+    assert_eq!(eff_chain[3].to_bits(), (-5.0f32).to_bits());
+
+    // Already higher successor keeps its own raw score.
+    let rising = [4.0f32, 9.0, 1.0];
+    let eff_rising = apply_one_hop_successor_cofetch(&rising);
+    assert_eq!(eff_rising[0].to_bits(), 4.0f32.to_bits());
+    assert_eq!(eff_rising[1].to_bits(), 9.0f32.to_bits());
+    assert_eq!(eff_rising[2].to_bits(), 9.0f32.next_down().to_bits());
+
+    // Special values: NaN, +Inf, -Inf, +0.0, -0.0.
+    let specials = [
+        7.25f32,
+        f32::NAN,
+        1.0,
+        f32::INFINITY,
+        2.0,
+        f32::NEG_INFINITY,
+        -3.0,
+        0.0,
+        -1.0,
+        -0.0,
+        -1.0,
+    ];
+    let eff = apply_one_hop_successor_cofetch(&specials);
+    assert_eq!(eff[0].to_bits(), 7.25f32.to_bits());
+    // Finite predecessor 7.25 replaces NaN at index 1 with promoted = 7.25.next_down().
+    assert_eq!(eff[1].to_bits(), 7.25f32.next_down().to_bits());
+    // Raw specials[1] is NaN (not finite!) -> index 2 must NOT inherit 7.25's promotion!
+    assert_eq!(eff[2].to_bits(), 1.0f32.to_bits());
+    // Raw +Inf preserved; +Inf predecessor is non-finite -> index 4 stays 2.0.
+    assert_eq!(eff[3], f32::INFINITY);
+    assert_eq!(eff[4].to_bits(), 2.0f32.to_bits());
+    // Finite predecessor 2.0 promotes -Inf at index 5 to 2.0.next_down().
+    assert_eq!(eff[5].to_bits(), 2.0f32.next_down().to_bits());
+    // Raw specials[5] is -Inf (non-finite!) -> index 6 stays -3.0 (no cascade!).
+    assert_eq!(eff[6].to_bits(), (-3.0f32).to_bits());
+    // +0.0 and -0.0 both promote successor -1.0 to -f32::from_bits(1) (< 0.0).
+    assert_eq!(eff[7].to_bits(), 0.0f32.to_bits());
+    assert_eq!(eff[8].to_bits(), 0.0f32.next_down().to_bits());
+    assert!(eff[8] < 0.0);
+    assert_eq!(eff[10].to_bits(), (-0.0f32).next_down().to_bits());
+    assert!(eff[10] < -0.0);
+
+    // Extreme negative finite boundary: (-f32::MAX).next_down() == -Inf, so max(-100.0, -Inf) keeps -100.0.
+    let neg_max = apply_one_hop_successor_cofetch(&[-f32::MAX, -100.0]);
+    assert_eq!(neg_max[0].to_bits(), (-f32::MAX).to_bits());
+    assert_eq!(neg_max[1].to_bits(), (-100.0f32).to_bits());
+}
+
+#[test]
+fn dsa_pool_selection_coselects_successor_without_cascading_and_keeps_primary_priority() {
+    let mut cache = Glm53DsaCache::new(1, Glm53DsaStorage::Bf16).unwrap();
+    let handle = cache.claim_sequence().unwrap();
+    let total_pools = 600usize;
+    let total_tokens = (total_pools as u32) * GLM53_DSA_KPOOL;
+    let plan = cache.begin_append(handle, total_tokens).unwrap();
+    let view = cache.commit_append(plan, total_tokens).unwrap();
+    assert_eq!(view.complete_pools, total_pools as u32);
+
+    let mut raw = vec![1.0f32; total_pools];
+    for (p, score) in raw.iter_mut().enumerate().take(511) {
+        *score = 20.0 + (511 - p) as f32 * 0.01;
+    }
+    // Cue ends at pool 540, target starts at pool 541, bystander at pool 542.
+    raw[540] = 80.0;
+    raw[541] = 0.0;
+    raw[542] = 0.0;
+    let mut valid = vec![true; total_pools];
+    let query_pos = total_tokens - 1;
+
+    let off = view
+        .select_top_pools_with_cofetch(&raw, &valid, query_pos, false)
+        .unwrap();
+    assert_eq!(off.len(), GLM53_DSA_SELECTED_POOLS as usize);
+    assert_eq!(off[0], 540);
+    assert!(!off.contains(&541));
+    assert!(!off.contains(&542));
+
+    let on = view
+        .select_top_pools_with_cofetch(&raw, &valid, query_pos, true)
+        .unwrap();
+    assert_eq!(on.len(), GLM53_DSA_SELECTED_POOLS as usize);
+    // Primary 540 ranks #0 and promoted successor 541 ranks #1 right behind it; 542 is excluded.
+    assert_eq!(on[0], 540);
+    assert_eq!(on[1], 541);
+    assert!(!on.contains(&542));
+
+    // Invalid predecessor pool must NOT promote its successor.
+    valid[540] = false;
+    let invalid_pred = view
+        .select_top_pools_with_cofetch(&raw, &valid, query_pos, true)
+        .unwrap();
+    assert!(!invalid_pred.contains(&540));
+    assert!(!invalid_pred.contains(&541));
+    valid[540] = true;
+
+    // Primary priority at the 512th cutoff slot: pools 0..510 score >= 200.0 and pool 510 is
+    // promoted to 200.0.next_down() (total 511 pools above 199.0; pool 511 is NOT promoted),
+    // leaving 1 slot at the 512-pool cutoff. Primary 540 (80.0) strictly beats promoted 541.
+    raw.fill(0.0);
+    for (p, score) in raw.iter_mut().enumerate().take(510) {
+        *score = 200.0 + p as f32;
+    }
+    raw[540] = 80.0;
+    raw[541] = 0.0;
+    let cutoff = view
+        .select_top_pools_with_cofetch(&raw, &valid, query_pos, true)
+        .unwrap();
+    assert!(cutoff.contains(&540));
+    assert!(!cutoff.contains(&541));
 }

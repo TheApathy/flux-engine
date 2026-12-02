@@ -37,7 +37,8 @@ const VERIFY_K5_ROWS: usize = 5;
 /// Widest journaled verify frame: every width the all-K hybrid admits
 /// (kernels/gb10/common/qwen4_qsa.cu VERIFY_MAX_ROWS must match).
 const VERIFY_MAX_ROWS: usize = crate::layers::QWEN4_HYBRID_MAX_ROWS;
-const OUTPUT_WIDTH: usize = 2051;
+const TOKEN_TOPK: usize = 2048;
+const OUTPUT_WIDTH: usize = TOKEN_TOPK + COMPRESS_RATIO - 1;
 /// Base QSA top-k token index width (`512 * 4 + 3 = 2051`).
 pub const QSA_OUTPUT_WIDTH: usize = OUTPUT_WIDTH;
 /// Maximum speculative draft slots reserved after `OUTPUT_WIDTH` in
@@ -1425,9 +1426,127 @@ pub struct Qwen4QsaIndexer {
     sparse_attention_nvfp4_partial_reused: KernelHandle,
     sparse_attention_bf16_reduce: KernelHandle,
     sparse_attention_bf16_reduce_gated: KernelHandle,
+    /// Scalar kernel flag (`0` or `1`) for 1-hop non-cascading successor co-fetch.
+    successor_cofetch: i32,
     /// Side stream + events for the decode indexer overlap; None when off.
     overlap: Option<QsaOverlap>,
     cache: OnceLock<QsaCache>,
+}
+
+/// Strict fail-closed env gate (`"0"` or `"1"`, default `"0"` when unset)
+/// enabling non-cascading 1-hop successor (`g + 1`) co-fetch in QSA top-512
+/// compressed-group selection.
+pub const QWEN4_QSA_SUCCESSOR_COFETCH_SELECTOR: &str = "ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH";
+
+/// Parse `ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH` strictly (`None` / `"0"` -> `false`,
+/// `"1"` -> `true`, anything else -> `Err`).
+///
+/// # Errors
+/// Returns an error if `value` is present and neither `"0"` nor `"1"`.
+pub fn parse_qwen4_qsa_successor_cofetch(value: Option<&str>) -> std::result::Result<bool, String> {
+    match value {
+        None | Some("0") => Ok(false),
+        Some("1") => Ok(true),
+        Some(other) => Err(format!(
+            "{QWEN4_QSA_SUCCESSOR_COFETCH_SELECTOR} must be \"0\" or \"1\", got {other:?}"
+        )),
+    }
+}
+
+/// Resolve process-wide `ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH` strictly (cached once).
+///
+/// # Errors
+/// Returns an error if `ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH` is non-UTF-8 or not `"0"`/`"1"`.
+pub fn qwen4_qsa_successor_cofetch() -> Result<bool> {
+    static COFETCH: OnceLock<std::result::Result<bool, String>> = OnceLock::new();
+    COFETCH
+        .get_or_init(|| {
+            let parsed = match std::env::var_os("ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH") {
+                None => parse_qwen4_qsa_successor_cofetch(None),
+                Some(raw) => match raw.to_str() {
+                    Some(text) => parse_qwen4_qsa_successor_cofetch(Some(text)),
+                    None => Err(format!(
+                        "{QWEN4_QSA_SUCCESSOR_COFETCH_SELECTOR} must be valid UTF-8 (\"0\" or \"1\")"
+                    )),
+                },
+            }?;
+            if parsed {
+                tracing::info!(
+                    "QSA_SUCCESSOR_COFETCH_ENGAGED selector=ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH"
+                );
+            }
+            Ok(parsed)
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+/// Exact CPU reference for QSA 1-hop non-cascading successor co-fetch.
+#[must_use]
+pub fn qwen4_qsa_apply_one_hop_successor_cofetch(raw_scores: &[f32]) -> Vec<f32> {
+    spark_runtime::kv_cache::apply_one_hop_successor_cofetch(raw_scores)
+}
+
+/// Exact CPU reference for QSA top-512 (`BLOCK_TOPK`) compressed-group selection
+/// and 4-token expansion (`OUTPUT_WIDTH = 2051`), matching `qwen4_qsa_select_expand*`.
+#[must_use]
+pub fn qwen4_qsa_select_expand_reference(
+    raw_logits: &[f32],
+    position: usize,
+    sequence_length: usize,
+    successor_cofetch: bool,
+) -> Vec<i32> {
+    const BLOCK_TOPK: usize = TOKEN_TOPK / COMPRESS_RATIO;
+    let mut token_indices = vec![-1i32; OUTPUT_WIDTH];
+    let visible_groups = (sequence_length / COMPRESS_RATIO).min(raw_logits.len());
+    let count = visible_groups.min(BLOCK_TOPK);
+    let selected_groups: Vec<usize> = if visible_groups <= BLOCK_TOPK {
+        (0..count).collect()
+    } else {
+        let eff_storage;
+        let logits: &[f32] = if successor_cofetch {
+            eff_storage = qwen4_qsa_apply_one_hop_successor_cofetch(&raw_logits[..visible_groups]);
+            &eff_storage
+        } else {
+            &raw_logits[..visible_groups]
+        };
+        let order_key = |v: f32| -> u32 {
+            let folded = if v == 0.0 { 0.0f32 } else { v };
+            let bits = folded.to_bits();
+            if (bits & 0x8000_0000) != 0 {
+                !bits
+            } else {
+                bits | 0x8000_0000
+            }
+        };
+        let mut candidates: Vec<(u32, usize)> = (0..visible_groups)
+            .map(|g| (order_key(logits[g]), g))
+            .collect();
+        candidates.sort_by(|&(ka, ga), &(kb, gb)| kb.cmp(&ka).then_with(|| ga.cmp(&gb)));
+        candidates.truncate(BLOCK_TOPK);
+        let mut groups: Vec<usize> = candidates.into_iter().map(|(_, g)| g).collect();
+        groups.sort_unstable();
+        groups
+    };
+
+    let mut out = 0usize;
+    for group in selected_groups {
+        for offset in 0..COMPRESS_RATIO {
+            let token = group * COMPRESS_RATIO + offset;
+            if token < sequence_length {
+                token_indices[out] = token as i32;
+                out += 1;
+            }
+        }
+    }
+    let tail_start = ((position + 1) / COMPRESS_RATIO) * COMPRESS_RATIO;
+    let mut token = tail_start;
+    while token <= position && token < sequence_length && out < OUTPUT_WIDTH {
+        token_indices[out] = token as i32;
+        out += 1;
+        token += 1;
+    }
+    token_indices
 }
 
 /// Resolve `ATLAS_QWEN4_QSA_FUSED_GATE` under `det_batch`.
@@ -1482,6 +1601,7 @@ impl Qwen4QsaIndexer {
                 crate::layers::try_kernel(gpu, "qwen4_qsa_prefill_attn_fp8", name)
             }
         };
+        let successor_cofetch = i32::from(qwen4_qsa_successor_cofetch()?);
         let rows_on = verify_rows_enabled();
         let rows_use_v3 = select_v3_enabled()
             || (!select_par_enabled()
@@ -1742,6 +1862,7 @@ impl Qwen4QsaIndexer {
                 "qwen4_qsa",
                 "qwen4_qsa_sparse_attention_bf16_reduce_gated",
             ),
+            successor_cofetch,
             overlap: if overlap_enabled() {
                 Some(QsaOverlap {
                     stream: gpu.create_stream()?,
@@ -2360,6 +2481,7 @@ impl Qwen4QsaIndexer {
             .arg_u32(visible_groups as u32)
             .arg_u32(position as u32)
             .arg_u32(sequence_length as u32)
+            .arg_i32(self.successor_cofetch)
             .launch(stream)?;
         if matches!(
             DRAFT_SELECTION_REUSE_STATE.with(std::cell::Cell::get),
@@ -3288,6 +3410,7 @@ impl Qwen4QsaIndexer {
                 .arg_ptr(cache.token_indices)
                 .arg_ptr(meta.positions)
                 .arg_ptr(meta.seq_len)
+                .arg_i32(self.successor_cofetch)
                 .launch(stream)?;
         } else if use_graph_safe
             && (seq_len >= VERIFY_ROWS_DENSE_ENDPOINT
@@ -3319,6 +3442,7 @@ impl Qwen4QsaIndexer {
                 .arg_ptr(cache.token_indices)
                 .arg_ptr(meta.positions)
                 .arg_ptr(meta.seq_len)
+                .arg_i32(self.successor_cofetch)
                 .launch(stream)?;
         } else {
             let base_seq_len = seq_len + 1;
@@ -3349,6 +3473,7 @@ impl Qwen4QsaIndexer {
                     .arg_ptr(cache.token_indices)
                     .arg_u32(seq_len as u32)
                     .arg_u32(base_seq_len as u32)
+                    .arg_i32(self.successor_cofetch)
                     .launch(stream)?;
             }
         }
@@ -3741,6 +3866,7 @@ impl Qwen4QsaIndexer {
                 .arg_ptr(scratch.batch_token_indices)
                 .arg_ptr(seq_descs_dev)
                 .arg_u32(num_seqs as u32)
+                .arg_i32(self.successor_cofetch)
                 .launch(stream)?;
         }
         Ok(())
@@ -4680,6 +4806,148 @@ mod batch_verify_lane_range_tests {
             QsaPrefillKbc64Policy::Enabled,
             48
         ));
+    }
+
+    #[test]
+    fn qsa_successor_cofetch_env_parses_strictly_and_defaults_off() {
+        use super::{QWEN4_QSA_SUCCESSOR_COFETCH_SELECTOR, parse_qwen4_qsa_successor_cofetch};
+
+        assert_eq!(
+            QWEN4_QSA_SUCCESSOR_COFETCH_SELECTOR,
+            "ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH"
+        );
+        assert_eq!(parse_qwen4_qsa_successor_cofetch(None), Ok(false));
+        assert_eq!(parse_qwen4_qsa_successor_cofetch(Some("0")), Ok(false));
+        assert_eq!(parse_qwen4_qsa_successor_cofetch(Some("1")), Ok(true));
+        for bad in ["", "2", "-1", "true", "false", "on", "off", " 1"] {
+            assert!(
+                parse_qwen4_qsa_successor_cofetch(Some(bad)).is_err(),
+                "expected strict rejection for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn qsa_successor_cofetch_coselects_b_plus_1_without_cascading_and_preserves_primary_priority() {
+        use super::{
+            COMPRESS_RATIO, OUTPUT_WIDTH, TOKEN_TOPK, qwen4_qsa_apply_one_hop_successor_cofetch,
+            qwen4_qsa_select_expand_reference,
+        };
+
+        let visible_groups = 600usize;
+        let seq_len = visible_groups * COMPRESS_RATIO + 2;
+        let pos = seq_len - 1;
+        let mut raw = vec![1.0f32; visible_groups];
+        for (g, slot) in raw.iter_mut().enumerate().take(509) {
+            *slot = 10.0 + (509 - g) as f32 * 0.01;
+        }
+        // Under co-fetch, raw[508] promotes raw[509] -> 510 filler groups >= 10.0, leaving 2 slots
+        // for boundary cue at group 550 (high score = 50.0) and its target at group 551 (0.0),
+        // while bystander at group 552 (0.0) is NOT promoted. Without co-fetch, raw[509..=510] = 5.0
+        // take the remaining 2 slots so group 551 (0.0) is missed!
+        raw[509] = 5.0;
+        raw[510] = 5.0;
+        raw[550] = 50.0;
+        raw[551] = 0.0;
+        raw[552] = 0.0;
+
+        let baseline = qwen4_qsa_select_expand_reference(&raw, pos, seq_len, false);
+        assert_eq!(baseline.len(), OUTPUT_WIDTH);
+        // Without co-fetch: 550 is selected, 551 and 552 are missed (beaten by 509..=510 @ 5.0).
+        assert!(baseline[..TOKEN_TOPK].contains(&(550 * 4)));
+        assert!(!baseline[..TOKEN_TOPK].contains(&(551 * 4)));
+        assert!(!baseline[..TOKEN_TOPK].contains(&(552 * 4)));
+
+        let cofetch = qwen4_qsa_select_expand_reference(&raw, pos, seq_len, true);
+        // With 1-hop co-fetch: both 550 and 551 are selected, 552 is NOT promoted (non-cascading!),
+        // and the unpooled tail (seq_len - 2, seq_len - 1) remains intact.
+        assert!(cofetch[..TOKEN_TOPK].contains(&(550 * 4)));
+        assert!(cofetch[..TOKEN_TOPK].contains(&(551 * 4)));
+        assert!(!cofetch[..TOKEN_TOPK].contains(&(552 * 4)));
+        assert_eq!(cofetch[TOKEN_TOPK], (seq_len - 2) as i32);
+        assert_eq!(cofetch[TOKEN_TOPK + 1], (seq_len - 1) as i32);
+        assert_eq!(cofetch[TOKEN_TOPK + 2], -1);
+
+        // Primary priority (`nextafter` strictly < primary): groups 0..510 score >= 100.0 and
+        // group 510 is promoted by 509 -> 511 groups > 99.0, leaving 1 slot at the top-512 cutoff.
+        // Group 550 (50.0) MUST win that 512th slot over its promoted successor 551!
+        let mut tight = vec![0.0f32; visible_groups];
+        for (g, slot) in tight.iter_mut().enumerate().take(510) {
+            *slot = 100.0 + g as f32;
+        }
+        tight[550] = 50.0;
+        tight[551] = 0.0;
+        let tight_sel = qwen4_qsa_select_expand_reference(&tight, pos, seq_len, true);
+        assert!(tight_sel[..TOKEN_TOPK].contains(&(550 * 4)));
+        assert!(!tight_sel[..TOKEN_TOPK].contains(&(551 * 4)));
+
+        // NaN / Inf / boundary safety on effective scores.
+        let special = [
+            2.5f32,
+            f32::NAN,
+            f32::INFINITY,
+            1.0,
+            f32::NEG_INFINITY,
+            -0.5,
+            0.0,
+            -1.0,
+        ];
+        let eff = qwen4_qsa_apply_one_hop_successor_cofetch(&special);
+        assert_eq!(eff[0].to_bits(), 2.5f32.to_bits());
+        assert_eq!(eff[1].to_bits(), 2.5f32.next_down().to_bits()); // NaN replaced by finite promoted
+        assert_eq!(eff[2], f32::INFINITY); // raw +Inf preserved
+        assert_eq!(eff[3].to_bits(), 1.0f32.to_bits()); // +Inf predecessor is non-finite -> no promotion
+        assert_eq!(eff[4].to_bits(), 1.0f32.next_down().to_bits()); // max(-Inf, 1.0.next_down())
+        // special[4] = -Inf (non-finite!), so eff[5] is NOT promoted from special[4], keeping -0.5!
+        assert_eq!(eff[5].to_bits(), (-0.5f32).to_bits());
+        assert_eq!(eff[6].to_bits(), 0.0f32.to_bits()); // 0.0 > (-0.5).next_down()
+        assert_eq!(eff[7].to_bits(), 0.0f32.next_down().to_bits()); // strictly < 0.0
+
+        // Serial min-heap (`less_pair`) == parallel radix (`qsa_order_key`) parity under cofetch.
+        let serial_heap_select = |logits: &[f32]| -> Vec<usize> {
+            let eff_vec = qwen4_qsa_apply_one_hop_successor_cofetch(logits);
+            let less_pair =
+                |av: f32, ai: usize, bv: f32, bi: usize| av < bv || (av == bv && ai > bi);
+            let sift_down = |vals: &mut [f32], idxs: &mut [usize], mut root: usize, size: usize| {
+                loop {
+                    let mut child = root * 2 + 1;
+                    if child >= size {
+                        break;
+                    }
+                    if child + 1 < size
+                        && less_pair(vals[child + 1], idxs[child + 1], vals[child], idxs[child])
+                    {
+                        child += 1;
+                    }
+                    if !less_pair(vals[child], idxs[child], vals[root], idxs[root]) {
+                        break;
+                    }
+                    vals.swap(root, child);
+                    idxs.swap(root, child);
+                    root = child;
+                }
+            };
+            let mut hv: Vec<f32> = eff_vec[..512].to_vec();
+            let mut hi: Vec<usize> = (0..512).collect();
+            for i in (0..256).rev() {
+                sift_down(&mut hv, &mut hi, i, 512);
+            }
+            for (i, &v) in eff_vec.iter().enumerate().skip(512) {
+                if !less_pair(v, i, hv[0], hi[0]) {
+                    hv[0] = v;
+                    hi[0] = i;
+                    sift_down(&mut hv, &mut hi, 0, 512);
+                }
+            }
+            hi.sort_unstable();
+            hi
+        };
+        let heap_groups = serial_heap_select(&raw);
+        let radix_tokens = qwen4_qsa_select_expand_reference(&raw, pos, seq_len, true);
+        let radix_groups: Vec<usize> = (0..512)
+            .map(|r| (radix_tokens[r * 4] as usize) / 4)
+            .collect();
+        assert_eq!(heap_groups, radix_groups);
     }
 }
 
