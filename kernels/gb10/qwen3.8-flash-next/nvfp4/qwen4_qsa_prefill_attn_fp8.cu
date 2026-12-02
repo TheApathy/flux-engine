@@ -1231,6 +1231,21 @@ __device__ __forceinline__ void cp_async16_l2_128b(void* smem, const void* gmem)
     asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;" ::"r"(sa), "l"(gmem));
 }
 
+__device__ __forceinline__ void cp_async16_evict_first(void* smem, const void* gmem,
+                                                       unsigned long long pol_ef) {
+    unsigned int sa = static_cast<unsigned int>(__cvta_generic_to_shared(smem));
+    asm volatile("{ .reg .u32 t; mov.u32 t, %%tid.x; shr.u32 t, t, 20; add.u32 %0, %0, t; }\n"
+                 : "+r"(sa));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, 16, %2;"
+                 :: "r"(sa), "l"(gmem), "l"(pol_ef));
+}
+
+__device__ __forceinline__ float qsa_rcp_nr1(float den) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(den));
+    return __fmaf_rn(__fmaf_rn(-den, r, 1.0f), r, r);
+}
+
 template <int AMAX>
 __device__ __forceinline__ void store_row_pipe(__nv_bfloat16* __restrict__ out,
                                                const __nv_bfloat16* __restrict__ gate,
@@ -2686,6 +2701,18 @@ extern "C" __global__ void __launch_bounds__(kThreads, 1)
 
 namespace {
 
+__device__ __forceinline__ float qsa_fast_exp2_ftz(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ float qsa_fast_gated(float x, __nv_bfloat16 gv) {
+    float t;
+    asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * __bfloat162float(gv)));
+    return x * __fmaf_rn(0.5f, t, 0.5f);
+}
+
 // Half-D direct static-prescaled E4M3 epilogue for `qkpv_e4m3_pipe_2cta`:
 // writes 128 output columns `[c_base * 16 .. (c_base + 8) * 16)` using half-D accumulator `o[16][4]`.
 __device__ __forceinline__ void store_row_pipe_e4m3_half(
@@ -2695,7 +2722,7 @@ __device__ __forceinline__ void store_row_pipe_e4m3_half(
     uint8_t* dst = out + (size_t)row * o_stride + head * kHd;
     const __nv_bfloat16* gsrc = gate ? gate + (size_t)row * gate_stride + head * kHd : nullptr;
     const auto gated = [](float x, __nv_bfloat16 gv) {
-        return x * (1.0f / (1.0f + expf(-__bfloat162float(gv))));
+        return qsa_fast_gated(x, gv);
     };
     if (gsrc) {
 #pragma unroll
@@ -2742,6 +2769,114 @@ __device__ __forceinline__ void store_row_pipe_e4m3_half(
     }
 }
 
+// Half-D direct NVFP4 (packed E2M1 + 128x4 UE4M3 block scales) epilogue for
+// `qwen4_qsa_prefill_attn_fp8_qkpv_nvfp4_kbc64_t4`: quantizes directly from FP32 gated
+// attention outputs in registers, eliminating the 100 MiB E4M3 writeback + E4M3->NVFP4 pass.
+__device__ __forceinline__ size_t qsa_scale_offset_128x4(
+    unsigned int row, unsigned int group, unsigned int k_tiles) {
+    const size_t tile_idx = static_cast<size_t>(row >> 7) * k_tiles + (group >> 2);
+    const unsigned int r = row & 127u;
+    return (tile_idx << 9) + ((r & 31u) << 4) + ((r >> 5) << 2) + (group & 3u);
+}
+
+__device__ __forceinline__ unsigned short qsa_cvt_f32x4_to_e2m1x4(
+    float v0, float v1, float v2, float v3) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1000)
+    unsigned short result;
+    asm volatile(
+        "{\n"
+        ".reg .b8 b0, b1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+        "mov.b16 %0, {b0, b1};\n"
+        "}"
+        : "=h"(result)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
+    return result;
+#else
+    (void)v0; (void)v1; (void)v2; (void)v3;
+    return 0u;
+#endif
+}
+
+__device__ __forceinline__ void store_row_pipe_nvfp4_half(
+    uint8_t* __restrict__ out_packed, uint8_t* __restrict__ out_scale,
+    const __nv_bfloat16* __restrict__ gate, bool live, unsigned int row,
+    unsigned int head, unsigned int o_stride, unsigned int gate_stride, unsigned int t,
+    float inv_l, const float (&o)[16][4], int half, unsigned int c_base) {
+    const unsigned int half_stride = o_stride >> 1;
+    const unsigned int k_tiles = o_stride >> 6;
+    uint8_t* const dst_p = live ? (out_packed + (size_t)row * half_stride + head * (kHd >> 1)) : nullptr;
+    const __nv_bfloat16* const gsrc =
+        (live && gate) ? (gate + (size_t)row * gate_stride + head * kHd) : nullptr;
+    const auto gated = [](float x, __nv_bfloat16 gv) {
+        return qsa_fast_gated(x, gv);
+    };
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const int c0 = b * 4;
+        uint2 gw[4];
+        if (gsrc) {
+            const unsigned int d0 = (c_base + c0 + 0u) * 16u + t * 4u;
+            const unsigned int d1 = (c_base + c0 + 1u) * 16u + t * 4u;
+            const unsigned int d2 = (c_base + c0 + 2u) * 16u + t * 4u;
+            const unsigned int d3 = (c_base + c0 + 3u) * 16u + t * 4u;
+            asm volatile(
+                "{\n\t"
+                "ld.global.cs.v2.u32 {%0, %1}, [%8];\n\t"
+                "ld.global.cs.v2.u32 {%2, %3}, [%9];\n\t"
+                "ld.global.cs.v2.u32 {%4, %5}, [%10];\n\t"
+                "ld.global.cs.v2.u32 {%6, %7}, [%11];\n\t"
+                "}\n"
+                : "=r"(gw[0].x), "=r"(gw[0].y), "=r"(gw[1].x), "=r"(gw[1].y),
+                  "=r"(gw[2].x), "=r"(gw[2].y), "=r"(gw[3].x), "=r"(gw[3].y)
+                : "l"(gsrc + d0), "l"(gsrc + d1), "l"(gsrc + d2), "l"(gsrc + d3));
+        }
+        unsigned int sf_pack = 0u;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int c = c0 + k;
+            float x0 = o[2 * c][half] * inv_l;
+            float x1 = o[2 * c + 1][half] * inv_l;
+            float x2 = o[2 * c][half + 1] * inv_l;
+            float x3 = o[2 * c + 1][half + 1] * inv_l;
+            if (gsrc) {
+                const __nv_bfloat162 g01 = *reinterpret_cast<const __nv_bfloat162*>(&gw[k].x);
+                const __nv_bfloat162 g23 = *reinterpret_cast<const __nv_bfloat162*>(&gw[k].y);
+                x0 = gated(x0, g01.x);
+                x1 = gated(x1, g01.y);
+                x2 = gated(x2, g23.x);
+                x3 = gated(x3, g23.y);
+            }
+            float lmax = fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3)));
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, 1));
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, 2));
+            const __nv_fp8_e4m3 enc_s = __nv_fp8_e4m3(fminf(lmax, 448.0f));
+            sf_pack |= static_cast<unsigned int>(enc_s.__x) << (k * 8);
+            const float dec_s = static_cast<float>(enc_s);
+            float inv_eff = 0.0f;
+            if (dec_s > 0.0f) {
+                float rcp;
+                asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(rcp) : "f"(dec_s));
+                inv_eff = 6.0f * rcp;
+            }
+            const unsigned short p2 =
+                qsa_cvt_f32x4_to_e2m1x4(x0 * inv_eff, x1 * inv_eff, x2 * inv_eff, x3 * inv_eff);
+            const unsigned int peer_p2 =
+                __shfl_xor_sync(0xffffffffu, static_cast<unsigned int>(p2), 1);
+            if (live && ((t & 1u) == 0u)) {
+                const unsigned int p4 = static_cast<unsigned int>(p2) | (peer_p2 << 16);
+                *reinterpret_cast<unsigned int*>(dst_p + (c_base + c) * 8u + t * 2u) = p4;
+            }
+        }
+        if (live && t == 0u) {
+            const unsigned int grp0 = head * 16u + c_base + static_cast<unsigned int>(c0);
+            *reinterpret_cast<unsigned int*>(out_scale + qsa_scale_offset_128x4(row, grp0, k_tiles)) =
+                sf_pack;
+        }
+    }
+}
+
 __device__ __forceinline__ void store_row_pipe_bf16_half(
     __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ gate, unsigned int row,
     unsigned int head, unsigned int o_stride, unsigned int gate_stride, unsigned int t,
@@ -2750,7 +2885,7 @@ __device__ __forceinline__ void store_row_pipe_bf16_half(
     const __nv_bfloat16* gsrc = gate ? gate + (size_t)row * gate_stride + head * kHd : nullptr;
     const auto norm = [&](float acc) { return __bfloat162float(__float2bfloat16(acc * inv_l)); };
     const auto gated = [](float x, __nv_bfloat16 gv) {
-        return x * (1.0f / (1.0f + expf(-__bfloat162float(gv))));
+        return qsa_fast_gated(x, gv);
     };
     if (gsrc) {
 #pragma unroll
@@ -5348,7 +5483,7 @@ extern "C" __global__ void __launch_bounds__(128)
 //   - Alternating K[64,256] (`16,384 B`) / V[64,256] (`16,384 B`) `cp.async` overlap fits in
 //     `36,352 B <= 49,152 B` dynamic SMEM (`2 CTAs/SM`, 4 barriers), halving warp-pair barriers
 //     (`4 -> 2`) and softmax rescales (`2 -> 1`) per 64 KV tokens with half-tile skipping.
-#define DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4(FN_NAME, OUT_T, STORE_FN) \
+#define DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4_EX(FN_NAME, OUT_T, EXTRA_PARAM, PAD_ZERO_CODE, STORE_A, STORE_B) \
 extern "C" __global__ void __launch_bounds__(kThreadsT4, 2) FN_NAME( \
     const uint8_t* __restrict__ q8, const uint8_t* __restrict__ kc8, \
     const uint8_t* __restrict__ vc, const int* __restrict__ bt, \
@@ -5358,7 +5493,7 @@ extern "C" __global__ void __launch_bounds__(kThreadsT4, 2) FN_NAME( \
     unsigned int gate_stride, unsigned int page_size, unsigned long long k_page_stride, \
     unsigned int k_tok_stride, unsigned long long v_page_stride, unsigned int v_tok_stride, \
     float scale_log2_h0, float scale_log2_h1, float out_scale_h0, float out_scale_h1, \
-    float* __restrict__ a_scale_out, float a_scale_val, unsigned int cap) { \
+    float* __restrict__ a_scale_out, float a_scale_val, unsigned int cap EXTRA_PARAM) { \
  \
     constexpr unsigned int kSMxBytes = 3u * 2u * 8u * 8u;   /* 384 B (float2[3][2][8]) */ \
     constexpr unsigned int kSABytes = 3u * 2u * 32u * 16u;  /* 3,072 B (uint4[3][2][32]) */ \
@@ -5385,6 +5520,7 @@ extern "C" __global__ void __launch_bounds__(kThreadsT4, 2) FN_NAME( \
     if (tile == 0u && kvh == 0u && tid == 0u && a_scale_out != nullptr) { \
         a_scale_out[0] = a_scale_val; \
     } \
+    PAD_ZERO_CODE \
  \
     const unsigned int eff_cap = (cap > 0u) ? cap : kCapT4; \
     const unsigned int count = min(counts[tile], eff_cap); \
@@ -5393,16 +5529,19 @@ extern "C" __global__ void __launch_bounds__(kThreadsT4, 2) FN_NAME( \
     const unsigned int page_mask = page_size - 1u; \
  \
     /* Stage all 48 Q rows (12,288 B <= 16,384 B `buf_k`) once, then load ALL 256 cols into `qf[8][4]`. */ \
-    for (unsigned int c = tid; c < kMT4 * 16u; c += kThreadsT4) { \
-        const unsigned int m = c >> 4; \
-        const unsigned int rt = m / static_cast<unsigned int>(kGroup); \
-        const unsigned int ch = c & 15u; \
-        unsigned char* const dst = buf_k + swz8(m, ch); \
-        if (r0 + rt < rows) { \
-            const unsigned int head = kvh * kGroup + (m % static_cast<unsigned int>(kGroup)); \
-            cp_async16_l2_128b(dst, q8 + (size_t)(r0 + rt) * q_stride + head * kHd + ch * 16u); \
-        } else { \
-            *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0); \
+    { \
+        const unsigned int m0 = tid >> 4;  /* 0..11 == kGroup - 1 */ \
+        const unsigned int ch = tid & 15u; \
+        const unsigned int head = kvh * static_cast<unsigned int>(kGroup) + m0; \
+_Pragma("unroll") \
+        for (unsigned int rt = 0u; rt < kTrowsT4; ++rt) { \
+            const unsigned int m = rt * static_cast<unsigned int>(kGroup) + m0; \
+            unsigned char* const dst = buf_k + swz8(m, ch); \
+            if (r0 + rt < rows) { \
+                cp_async16_l2_128b(dst, q8 + (size_t)(r0 + rt) * q_stride + head * kHd + ch * 16u); \
+            } else { \
+                *reinterpret_cast<uint4*>(dst) = make_uint4(0, 0, 0, 0); \
+            } \
         } \
     } \
     asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;" ::: "memory"); \
@@ -5539,11 +5678,11 @@ _Pragma("unroll") \
             const bool any_rescale_b = __any_sync(0xffffffffu, rescale_b); \
             float alpha_a = 1.0f; \
             if (any_rescale_a) { \
-                alpha_a = rescale_a ? exp2f(ma - na) : 1.0f; \
+                alpha_a = rescale_a ? qsa_fast_exp2_ftz(ma - na) : 1.0f; \
             } \
             float alpha_b = 1.0f; \
             if (any_rescale_b) { \
-                alpha_b = rescale_b ? exp2f(mb - nb) : 1.0f; \
+                alpha_b = rescale_b ? qsa_fast_exp2_ftz(mb - nb) : 1.0f; \
             } \
             const float p_log2 = 8.0f; \
             const float base_a = (na == -CUDART_INF_F ? 0.0f : na) - p_log2; \
@@ -5555,10 +5694,10 @@ _Pragma("unroll") \
             if (my_do) { \
 _Pragma("unroll") \
                 for (int j = 0; j < 4; ++j) { \
-                    s[j][0] = exp2f(s[j][0] - base_a); \
-                    s[j][1] = exp2f(s[j][1] - base_a); \
-                    s[j][2] = exp2f(s[j][2] - base_b); \
-                    s[j][3] = exp2f(s[j][3] - base_b); \
+                    s[j][0] = qsa_fast_exp2_ftz(s[j][0] - base_a); \
+                    s[j][1] = qsa_fast_exp2_ftz(s[j][1] - base_a); \
+                    s[j][2] = qsa_fast_exp2_ftz(s[j][2] - base_b); \
+                    s[j][3] = qsa_fast_exp2_ftz(s[j][3] - base_b); \
                 } \
                 my_a.x = e4m3x4(s[0][0], s[0][1], s[1][0], s[1][1]); \
                 my_a.y = e4m3x4(s[0][2], s[0][3], s[1][2], s[1][3]); \
@@ -5632,23 +5771,42 @@ _Pragma("unroll") \
         } \
     } \
  \
-    const float ia = la > 0.0f ? out_scale / la : 0.0f; \
-    const float ib = lb > 0.0f ? out_scale / lb : 0.0f; \
+    const float ia = la > 0.0f ? out_scale * qsa_rcp_nr1(la) : 0.0f; \
+    const float ib = lb > 0.0f ? out_scale * qsa_rcp_nr1(lb) : 0.0f; \
     const unsigned int ma_row = w_pair * 16u + g; \
     const unsigned int mb_row = ma_row + 8u; \
     const unsigned int c_base = p_role * 8u; \
-    if (ra.live) { \
-        STORE_FN(out_ptr, gate, r0 + ra.bit, kvh * kGroup + ma_row % kGroup, o_stride, \
-                 gate_stride, t, ia, o, 0, c_base); \
-    } \
-    if (rb.live) { \
-        STORE_FN(out_ptr, gate, r0 + rb.bit, kvh * kGroup + mb_row % kGroup, o_stride, \
-                 gate_stride, t, ib, o, 2, c_base); \
-    } \
+    STORE_A \
+    STORE_B \
 }
 
-DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4(
-    qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4, uint8_t, store_row_pipe_e4m3_half)
-DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4(
-    qwen4_qsa_prefill_attn_fp8_qkpv_bf16_kbc64_t4, __nv_bfloat16, store_row_pipe_bf16_half)
-#undef DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4
+#define QSA_EMPTY_ARG
+#define QSA_NVFP4_EXTRA_PARAM , uint8_t* __restrict__ out_scale_128x4
+#define QSA_NVFP4_PAD_ZERO \
+    if (tile == 0u && kvh == 0u) { \
+        const unsigned int padded_rows = (rows + 127u) & ~127u; \
+        const unsigned int k_tiles = o_stride >> 6; \
+        if (tid < k_tiles) { \
+            for (unsigned int pr = rows; pr < padded_rows; ++pr) { \
+                *reinterpret_cast<unsigned int*>( \
+                    out_scale_128x4 + qsa_scale_offset_128x4(pr, tid * 4u, k_tiles)) = 0u; \
+            } \
+        } \
+    }
+
+DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4_EX(
+    qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4, uint8_t, QSA_EMPTY_ARG, QSA_EMPTY_ARG,
+    if (ra.live) { store_row_pipe_e4m3_half(out_ptr, gate, r0 + ra.bit, kvh * kGroup + ma_row % kGroup, o_stride, gate_stride, t, ia, o, 0, c_base); },
+    if (rb.live) { store_row_pipe_e4m3_half(out_ptr, gate, r0 + rb.bit, kvh * kGroup + mb_row % kGroup, o_stride, gate_stride, t, ib, o, 2, c_base); })
+DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4_EX(
+    qwen4_qsa_prefill_attn_fp8_qkpv_bf16_kbc64_t4, __nv_bfloat16, QSA_EMPTY_ARG, QSA_EMPTY_ARG,
+    if (ra.live) { store_row_pipe_bf16_half(out_ptr, gate, r0 + ra.bit, kvh * kGroup + ma_row % kGroup, o_stride, gate_stride, t, ia, o, 0, c_base); },
+    if (rb.live) { store_row_pipe_bf16_half(out_ptr, gate, r0 + rb.bit, kvh * kGroup + mb_row % kGroup, o_stride, gate_stride, t, ib, o, 2, c_base); })
+DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4_EX(
+    qwen4_qsa_prefill_attn_fp8_qkpv_nvfp4_kbc64_t4, uint8_t, QSA_NVFP4_EXTRA_PARAM, QSA_NVFP4_PAD_ZERO,
+    store_row_pipe_nvfp4_half(out_ptr, out_scale_128x4, gate, ra.live, r0 + ra.bit, kvh * kGroup + ma_row % kGroup, o_stride, gate_stride, t, ia, o, 0, c_base);,
+    store_row_pipe_nvfp4_half(out_ptr, out_scale_128x4, gate, rb.live, r0 + rb.bit, kvh * kGroup + mb_row % kGroup, o_stride, gate_stride, t, ib, o, 2, c_base);)
+#undef QSA_EMPTY_ARG
+#undef QSA_NVFP4_EXTRA_PARAM
+#undef QSA_NVFP4_PAD_ZERO
+#undef DEFINE_QSA_PREFILL_ATTN_FP8_QKPV_KBC64_T4_EX

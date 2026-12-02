@@ -26,13 +26,15 @@ pub(super) const FUSED_SORT_PLAN_P1_HIST_KERNEL: &str = "qwen4_moe_sort_plan_t_v
 pub(super) const FUSED_SORT_PLAN_P2_PLAN_KERNEL: &str = "qwen4_moe_sort_plan_t_v8_p2_plan";
 pub(super) const FUSED_SORT_PLAN_P3_SCATTER_KERNEL: &str = "qwen4_moe_sort_plan_t_v8_p3_scatter";
 
-/// Minimum prefill rows for 3-phase multi-CTA `sort_plan_v8` on wide-SM GPUs.
-/// Smaller batches (`rows < 512`) stay on single-launch `grid=[1, 1, 1]` to avoid
-/// 3-kernel launch overhead when the work fits in a few microseconds.
-const MULTI_CTA_SORT_PLAN_MIN_ROWS: usize = 512;
-/// SM count above which 3-phase multi-CTA `sort_plan_v8` activates (`<= 64` keeps GB10
-/// on single-CTA `grid=[1, 1, 1]`).
+/// Minimum prefill rows for 3-phase multi-CTA `sort_plan_v8` on wide-SM GPUs (`> 64` SMs).
+const MULTI_CTA_SORT_PLAN_MIN_ROWS_WIDE_SM: usize = 512;
+/// Minimum prefill rows for 3-phase multi-CTA `sort_plan_v8` on 48-SM GB10 (`32..=64` SMs),
+/// where 48-CTA histogram + scatter replaces 134 us/layer 1-CTA `sort_plan` on large chunks.
+const MULTI_CTA_SORT_PLAN_MIN_ROWS_GB10: usize = 2048;
+/// SM count above which the lower `512`-row multi-CTA threshold activates.
 const MULTI_CTA_SORT_PLAN_HIGH_SM_THRESHOLD: u32 = 64;
+/// Minimum SM count for 3-phase multi-CTA `sort_plan_v8`.
+const MULTI_CTA_SORT_PLAN_MIN_SMS: u32 = 32;
 /// Upper cap on multi-CTA `sort_plan_v8` grid width (bounds scratch to `<= 512 KiB`,
 /// while saturating all 188 SMs on SM120 with `188 * 2 KiB = 376 KiB <= 384 KiB`).
 const MULTI_CTA_SORT_PLAN_MAX_GRID: u32 = 256;
@@ -179,13 +181,21 @@ fn multi_cta_sort_plan_kernels(gpu: &dyn GpuBackend) -> Option<MultiCtaSortPlanK
     *K.get_or_init(|| resolve_multi_cta_sort_plan_kernels(gpu))
 }
 
-/// Compute the 3-phase multi-CTA `sort_plan_v8` grid width `G` for wide-SM GPUs
-/// (`sm_count > 64`) at `rows >= 512`. Returns `None` on GB10 (`<= 64` SMs) or
-/// small batches (`rows < 512`) so they remain on single-CTA `grid=[1, 1, 1]`.
+/// Compute the 3-phase multi-CTA `sort_plan_v8` grid width `G`.
+/// Wide-SM GPUs (`> 64` SMs) engage at `rows >= 512`; 48-SM GB10 (`>= 32` SMs) engages at
+/// `rows >= 2048`, while smaller batches remain on single-CTA `grid=[1, 1, 1]`.
 #[inline]
 #[must_use]
 pub(super) fn multi_cta_sort_plan_grid_for_sm(rows: usize, sm_count: u32) -> Option<u32> {
-    if sm_count <= MULTI_CTA_SORT_PLAN_HIGH_SM_THRESHOLD || rows < MULTI_CTA_SORT_PLAN_MIN_ROWS {
+    if sm_count < MULTI_CTA_SORT_PLAN_MIN_SMS {
+        return None;
+    }
+    let min_rows = if sm_count > MULTI_CTA_SORT_PLAN_HIGH_SM_THRESHOLD {
+        MULTI_CTA_SORT_PLAN_MIN_ROWS_WIDE_SM
+    } else {
+        MULTI_CTA_SORT_PLAN_MIN_ROWS_GB10
+    };
+    if rows < min_rows {
         return None;
     }
     let pairs = rows.checked_mul(10)?;
@@ -544,19 +554,36 @@ mod tests {
     }
 
     #[test]
-    fn multi_cta_sort_plan_policy_scales_to_188_sms_and_preserves_gb10_and_small_batches() {
+    fn multi_cta_sort_plan_policy_scales_to_188_sms_and_gb10_large_chunks() {
         use super::{
             FusedSortPlanBuffers, launch_fused_sort_plan_for_sm, multi_cta_sort_plan_grid_for_sm,
             multi_cta_sort_plan_hist_bytes, resolve_multi_cta_sort_plan_kernels,
         };
 
-        // GB10 (<= 64 SMs) and small batches (< 512 rows) remain single-CTA.
-        for sm in [0u32, 48, 64] {
-            for rows in [2usize, 128, 256, 512, 2048, 8192, 16_384] {
+        // Sub-32-SM devices always remain single-CTA.
+        for sm in [0u32, 16, 31] {
+            for rows in [2usize, 128, 512, 2048, 8192, 16_384] {
                 assert_eq!(
                     multi_cta_sort_plan_grid_for_sm(rows, sm),
                     None,
                     "sm={sm} rows={rows} must stay single-CTA"
+                );
+            }
+        }
+        // GB10 class (32..=64 SMs): single-CTA below 2048 rows, multi-CTA at >= 2048 rows.
+        for sm in [32u32, 48, 64] {
+            for rows in [2usize, 128, 256, 512, 1024, 2047] {
+                assert_eq!(
+                    multi_cta_sort_plan_grid_for_sm(rows, sm),
+                    None,
+                    "sm={sm} rows={rows} (< 2048) must stay single-CTA"
+                );
+            }
+            for rows in [2048usize, 8192, 16_384] {
+                assert_eq!(
+                    multi_cta_sort_plan_grid_for_sm(rows, sm),
+                    Some(sm),
+                    "sm={sm} rows={rows} (>= 2048) must scale across all {sm} SMs"
                 );
             }
         }
@@ -597,10 +624,13 @@ mod tests {
         assert_eq!(gpu.launch_count(), 3);
         assert_eq!(gpu.alloc_count(), 0);
 
-        // GB10 (48 SMs) stays single-CTA (1 launch).
-        launch_fused_sort_plan_for_sm(&gpu, base_bufs, 16_384, 1, single_k, multi_k, 48, 0)
-            .expect("single-CTA GB10 launch");
+        // GB10 (48 SMs) stays single-CTA below 2048 rows (1 launch), and uses 3-phase at >= 2048 rows.
+        launch_fused_sort_plan_for_sm(&gpu, base_bufs, 1024, 1, single_k, multi_k, 48, 0)
+            .expect("single-CTA GB10 sub-2048 launch");
         assert_eq!(gpu.launch_count(), 4);
+        launch_fused_sort_plan_for_sm(&gpu, base_bufs, 16_384, 1, single_k, multi_k, 48, 0)
+            .expect("multi-CTA GB10 16K launch");
+        assert_eq!(gpu.launch_count(), 7);
 
         // Undersized scratch falls back cleanly to single-CTA (1 launch).
         let small_scratch = FusedSortPlanBuffers {
@@ -609,7 +639,7 @@ mod tests {
         };
         launch_fused_sort_plan_for_sm(&gpu, small_scratch, 16_384, 3, single_k, multi_k, 188, 0)
             .expect("fallback single-CTA launch");
-        assert_eq!(gpu.launch_count(), 5);
+        assert_eq!(gpu.launch_count(), 8);
         assert_eq!(gpu.alloc_count(), 0);
     }
 }

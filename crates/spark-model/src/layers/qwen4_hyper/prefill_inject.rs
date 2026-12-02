@@ -213,6 +213,13 @@ impl Qwen4HyperConnection {
             });
         }
         if let Some(c) = &combine {
+            if self.canonical_fused_geometry()
+                && pending::try_combine_inject_saved_mxfp4(
+                    c, hyper, residual, num_tokens, gpu, stream,
+                )?
+            {
+                return Ok(());
+            }
             pending::materialize_combine(c, core, num_tokens, gpu, stream)?;
         }
         self.inject_saved_batched(hyper, core, residual, num_tokens, gpu, stream)

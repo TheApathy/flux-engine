@@ -273,6 +273,31 @@ pub(crate) struct UpmixW4a4Request {
 thread_local! {
     static ARMED_W4A4_GATE: std::cell::Cell<Option<UpmixW4a4Request>> =
         const { std::cell::Cell::new(None) };
+    static ARMED_SKIP_MIXED_BF16: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII arm telling fused `kNvfp4Proj` mHC preparation that the downstream consumer
+/// reads ONLY the pre-quantized `128x4` NVFP4 buffers (never BF16 `mixed`), so the
+/// kernel may skip the 80 MiB/layer BF16 `mixed` DRAM store.
+pub(crate) struct SkipMixedBf16Arm {
+    prev: bool,
+}
+
+impl SkipMixedBf16Arm {
+    pub(crate) fn enter(enable: bool) -> Self {
+        let prev = ARMED_SKIP_MIXED_BF16.with(|c| c.replace(enable));
+        Self { prev }
+    }
+}
+
+impl Drop for SkipMixedBf16Arm {
+    fn drop(&mut self) {
+        ARMED_SKIP_MIXED_BF16.with(|c| c.set(self.prev));
+    }
+}
+
+fn take_armed_skip_mixed_bf16() -> bool {
+    ARMED_SKIP_MIXED_BF16.with(|c| c.replace(false))
 }
 
 pub(crate) struct UpmixW4a4Arm {
@@ -481,19 +506,52 @@ fn bm64_mxfp8_nvfp4_upmix_kernel(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
     })
 }
 
-fn bm64_mxfp8_fp4_combine_nvfp4_kernel(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
+fn bm64_mxfp8_nopending_nvfp4_kernel(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
     static K: OnceLock<Option<KernelHandle>> = OnceLock::new();
     *K.get_or_init(|| {
         let k = gpu
             .kernel(
                 "qwen4_hc_combine_gemm",
-                "qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_gatepre_nvfp4",
+                "qwen4_hc_nopending_upmix_bm64_mxfp8_nvfp4",
             )
             .ok()?;
         gpu.set_kernel_max_dynamic_shared_memory(k, SMEM_BYTES_BM64_W4)
             .ok()?;
         Some(k)
     })
+}
+
+fn bm64_mxfp8_fp4_combine_nvfp4_kernel(
+    gpu: &dyn GpuBackend,
+    shared_mxfp8: bool,
+) -> Option<KernelHandle> {
+    if shared_mxfp8 {
+        static K_SH: OnceLock<Option<KernelHandle>> = OnceLock::new();
+        *K_SH.get_or_init(|| {
+            let k = gpu
+                .kernel(
+                    "qwen4_hc_combine_gemm",
+                    "qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre_nvfp4",
+                )
+                .ok()?;
+            gpu.set_kernel_max_dynamic_shared_memory(k, SMEM_BYTES_BM64_W4)
+                .ok()?;
+            Some(k)
+        })
+    } else {
+        static K: OnceLock<Option<KernelHandle>> = OnceLock::new();
+        *K.get_or_init(|| {
+            let k = gpu
+                .kernel(
+                    "qwen4_hc_combine_gemm",
+                    "qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_gatepre_nvfp4",
+                )
+                .ok()?;
+            gpu.set_kernel_max_dynamic_shared_memory(k, SMEM_BYTES_BM64_W4)
+                .ok()?;
+            Some(k)
+        })
+    }
 }
 
 fn mhc_mxfp8_weight_cache_enabled() -> bool {
@@ -659,8 +717,28 @@ fn bm64_combine_kernels(gpu: &dyn GpuBackend) -> Option<Bm64CombineKernels> {
     })
 }
 
-fn bm64_mxfp8_combine_kernels(gpu: &dyn GpuBackend, mxfp4: bool) -> Option<Bm64CombineKernels> {
-    if mxfp4 {
+fn bm64_mxfp8_combine_kernels(
+    gpu: &dyn GpuBackend,
+    mxfp4: bool,
+    shared_mxfp8: bool,
+) -> Option<Bm64CombineKernels> {
+    if mxfp4 && shared_mxfp8 {
+        static K_FP4_SH: OnceLock<Option<Bm64CombineKernels>> = OnceLock::new();
+        *K_FP4_SH.get_or_init(|| {
+            let load = |name: &str| -> Option<KernelHandle> {
+                let k = gpu.kernel("qwen4_hc_combine_gemm", name).ok()?;
+                gpu.set_kernel_max_dynamic_shared_memory(k, SMEM_BYTES_BM64_W4)
+                    .ok()?;
+                Some(k)
+            };
+            Some(Bm64CombineKernels {
+                mx_gatepre: [
+                    load("qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre")?,
+                    load("qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre_amax")?,
+                ],
+            })
+        })
+    } else if mxfp4 {
         static K_FP4: OnceLock<Option<Bm64CombineKernels>> = OnceLock::new();
         *K_FP4.get_or_init(|| {
             let load = |name: &str| -> Option<KernelHandle> {
@@ -676,6 +754,8 @@ fn bm64_mxfp8_combine_kernels(gpu: &dyn GpuBackend, mxfp4: bool) -> Option<Bm64C
                 ],
             })
         })
+    } else if shared_mxfp8 {
+        None
     } else {
         static K_MX: OnceLock<Option<Bm64CombineKernels>> = OnceLock::new();
         *K_MX.get_or_init(|| {
@@ -1099,6 +1179,7 @@ fn slice_pending(
                 },
                 topk: c.topk,
                 mxfp4: c.mxfp4,
+                shared_mxfp8: false,
             }
         }),
     }
@@ -1499,6 +1580,7 @@ fn bm64_combine_admit(
         || !disjoint(c.shared_out, mixed_bytes, a.hyper, hyper_bytes)
         || !disjoint(c.shared_out, mixed_bytes, a.residual, hyper_bytes)
         || !disjoint(c.shared_out, mixed_bytes, a.folded, folded_bytes)
+        || (c.shared_mxfp8 && (!c.mxfp4 || c.shared_out == a.mixed))
         || (c.shared_out != a.mixed && !disjoint(c.shared_out, mixed_bytes, a.mixed, mixed_bytes))
     {
         return None;
@@ -1665,6 +1747,7 @@ struct Bm64CombineLaunch {
     up_mxfp8: Option<DevicePtr>,
     mx_weights_cached: bool,
     mixed: DevicePtr,
+    skip_mixed_bf16: bool,
     amax_slot: Option<DevicePtr>,
     scale2_down: f32,
     scale2_inject: f32,
@@ -1854,7 +1937,7 @@ impl Qwen4HyperConnection {
             && c.mxfp4
             && l.amax_slot.is_some()
             && mhc_nvfp4_proj_enabled()
-            && let Some(nv_k) = bm64_mxfp8_fp4_combine_nvfp4_kernel(gpu)
+            && let Some(nv_k) = bm64_mxfp8_fp4_combine_nvfp4_kernel(gpu, c.shared_mxfp8)
             && let Some(dst) = crate::layers::qwen4_fast_proj::nvfp4::reserve_prequant_nvfp4_128x4(
                 gpu,
                 l.num_tokens,
@@ -1879,6 +1962,11 @@ impl Qwen4HyperConnection {
             Some((nv_k, _)) => nv_k,
             None => ck.mx_gatepre[amax_idx],
         };
+        let mixed_kernel_arg = if nvfp4_proj_dst.is_some() && l.skip_mixed_bf16 {
+            DevicePtr::NULL
+        } else {
+            l.mixed
+        };
         let kl = KernelLaunch::new(gpu, handle)
             .grid([CLUSTER_STREAMS, div_ceil(rows, layout.tile_rows), 1])
             .block([layout.threads, 1, 1])
@@ -1896,7 +1984,7 @@ impl Qwen4HyperConnection {
             .arg_ptr(up_q_ptr)
             .arg_ptr(up_s_ptr)
             .arg_ptr(self.norm.weight)
-            .arg_ptr(l.mixed)
+            .arg_ptr(mixed_kernel_arg)
             .arg_u32(rows)
             .arg_u32(rank as u32)
             .arg_u32(h as u32)
@@ -2006,6 +2094,7 @@ impl Qwen4HyperConnection {
         let mxfp8_armed = super::prefill_upmix_roof::take_mxfp8_armed();
         super::prefill_upmix_roof::clear_prequant_mxfp8();
         let w4a4_armed = take_armed_w4a4_gate();
+        let skip_mixed_bf16 = take_armed_skip_mixed_bf16() && !stage;
 
         let strip_cap = strip_rows_cap()?;
         let mhc_sel = super::prefill_inject::selection()?;
@@ -2164,66 +2253,94 @@ impl Qwen4HyperConnection {
                     active_sms
                 },
             };
-            let (bm64_mxfp8_admitted, bm64_mxfp8_combine_admitted) = if fused_prep
-                && strip_w4_k.is_none()
-                && bm64_eligible
-                && mhc_bm64_mxfp8_enabled()
-                && bm32_mode == MhcBm32Mode::Off
-                && (h, hc, rank) == (2560, 4, 320)
-                && !self.down.weight.is_null()
-                && !self.down.weight_scale.is_null()
-                && self.down.weight_scale_2.is_finite()
-                && !inject.weight.is_null()
-                && !inject.weight_scale.is_null()
-                && inject.weight_scale_2.is_finite()
-                && !self.up.weight.is_null()
-                && !self.up.weight_scale.is_null()
-                && self.up.weight_scale_2.is_finite()
-                && s.up_bytes >= UP_MXFP8_TOTAL_BYTES
-                && let Some(pk_mx) = prep_mxfp8_kernel(gpu)
-                && let Some(pu_mx) = prep_up_mxfp8_kernel(gpu)
-            {
-                let probe_admit = Bm64UpmixAdmit {
-                    hyper,
-                    residual,
-                    folded: s.folded,
-                    mixed,
-                    norm_w: self.norm.weight,
-                    up_packed: self.up.weight,
-                    up_scales: self.up.weight_scale,
-                    scale2_down: self.down.weight_scale_2,
-                    scale2_inject: inject.weight_scale_2,
-                    alpha_up: self.up.weight_scale_2,
-                    amax_slot: bm64_amax_slot,
-                    mxfp8_req: bm64_mxfp8_req,
-                    num_tokens,
-                    h,
-                    hc,
-                    rank,
-                };
-                let upmix_hit = match mhc_full_mxfp8_mode() {
-                    MhcFullMxfp8Mode::Bm64 => {
-                        bm64_mxfp8_upmix_kernels(gpu).map(|k| (k, BM64_MXFP8_LAYOUT))
-                    }
-                    MhcFullMxfp8Mode::Off => None,
-                }
-                .and_then(|(bk_mx, layout_mx)| {
-                    bm64_upmix_admit(&probe_admit, pending)
-                        .map(|_| (pk_mx, pu_mx, bk_mx, layout_mx))
-                });
-                let combine_hit = if upmix_hit.is_none()
-                    && mhc_full_mxfp8_mode() == MhcFullMxfp8Mode::Bm64
-                    && let Some(c) = bm64_combine_admit(&combine_gates_pre, &probe_admit, pending)
-                    && let Some(ck_mx) = bm64_mxfp8_combine_kernels(gpu, c.mxfp4)
+            let (bm64_mxfp8_admitted, bm64_mxfp8_combine_admitted, bm64_mxfp8_nopending_admitted) =
+                if fused_prep
+                    && strip_w4_k.is_none()
+                    && bm64_eligible
+                    && mhc_bm64_mxfp8_enabled()
+                    && bm32_mode == MhcBm32Mode::Off
+                    && (h, hc, rank) == (2560, 4, 320)
+                    && !self.down.weight.is_null()
+                    && !self.down.weight_scale.is_null()
+                    && self.down.weight_scale_2.is_finite()
+                    && !inject.weight.is_null()
+                    && !inject.weight_scale.is_null()
+                    && inject.weight_scale_2.is_finite()
+                    && !self.up.weight.is_null()
+                    && !self.up.weight_scale.is_null()
+                    && self.up.weight_scale_2.is_finite()
+                    && s.up_bytes >= UP_MXFP8_TOTAL_BYTES
+                    && let Some(pk_mx) = prep_mxfp8_kernel(gpu)
+                    && let Some(pu_mx) = prep_up_mxfp8_kernel(gpu)
                 {
-                    Some((pk_mx, pu_mx, c, ck_mx))
+                    let probe_admit = Bm64UpmixAdmit {
+                        hyper,
+                        residual,
+                        folded: s.folded,
+                        mixed,
+                        norm_w: self.norm.weight,
+                        up_packed: self.up.weight,
+                        up_scales: self.up.weight_scale,
+                        scale2_down: self.down.weight_scale_2,
+                        scale2_inject: inject.weight_scale_2,
+                        alpha_up: self.up.weight_scale_2,
+                        amax_slot: bm64_amax_slot,
+                        mxfp8_req: bm64_mxfp8_req,
+                        num_tokens,
+                        h,
+                        hc,
+                        rank,
+                    };
+                    let upmix_hit = match mhc_full_mxfp8_mode() {
+                        MhcFullMxfp8Mode::Bm64 => {
+                            bm64_mxfp8_upmix_kernels(gpu).map(|k| (k, BM64_MXFP8_LAYOUT))
+                        }
+                        MhcFullMxfp8Mode::Off => None,
+                    }
+                    .and_then(|(bk_mx, layout_mx)| {
+                        bm64_upmix_admit(&probe_admit, pending)
+                            .map(|_| (pk_mx, pu_mx, bk_mx, layout_mx))
+                    });
+                    let combine_hit = if upmix_hit.is_none()
+                        && mhc_full_mxfp8_mode() == MhcFullMxfp8Mode::Bm64
+                        && let Some(c) =
+                            bm64_combine_admit(&combine_gates_pre, &probe_admit, pending)
+                        && let Some(ck_mx) =
+                            bm64_mxfp8_combine_kernels(gpu, c.mxfp4, c.shared_mxfp8)
+                    {
+                        Some((pk_mx, pu_mx, c, ck_mx))
+                    } else {
+                        None
+                    };
+                    let nopending_hit = if upmix_hit.is_none()
+                        && combine_hit.is_none()
+                        && pending.is_none()
+                        && mhc_full_mxfp8_mode() == MhcFullMxfp8Mode::Bm64
+                        && bm64_amax_slot.is_some()
+                        && bm64_mxfp8_req.is_none()
+                        && w4a4_armed.is_none()
+                        && mhc_nvfp4_proj_enabled()
+                        && !hyper.is_null()
+                        && hyper.0.is_multiple_of(16)
+                        && !residual.is_null()
+                        && residual.0.is_multiple_of(4)
+                        && !mixed.is_null()
+                        && mixed.0.is_multiple_of(16)
+                        && !self.norm.weight.is_null()
+                        && self.norm.weight.0.is_multiple_of(4)
+                        && disjoint(hyper, num_tokens * r * 2, residual, num_tokens * r * 2)
+                        && disjoint(hyper, num_tokens * r * 2, mixed, num_tokens * h * 2)
+                        && disjoint(residual, num_tokens * r * 2, mixed, num_tokens * h * 2)
+                        && let Some(np_k) = bm64_mxfp8_nopending_nvfp4_kernel(gpu)
+                    {
+                        Some((pk_mx, pu_mx, np_k))
+                    } else {
+                        None
+                    };
+                    (upmix_hit, combine_hit, nopending_hit)
                 } else {
-                    None
+                    (None, None, None)
                 };
-                (upmix_hit, combine_hit)
-            } else {
-                (None, None)
-            };
 
             let mut mx_folded_ptr = s.folded;
             let mut mx_up_ptr = s.up;
@@ -2246,6 +2363,9 @@ impl Qwen4HyperConnection {
                     .map(|(pk_mx, pu_mx, _, _)| (pk_mx, pu_mx))
                     .or_else(|| {
                         bm64_mxfp8_combine_admitted.map(|(pk_mx, pu_mx, _, _)| (pk_mx, pu_mx))
+                    })
+                    .or_else(|| {
+                        bm64_mxfp8_nopending_admitted.map(|(pk_mx, pu_mx, _)| (pk_mx, pu_mx))
                     });
                 if let Some((pk_mx, pu_mx)) = mx_prep {
                     let cache_key: Option<MhcMxfp8CacheKey> = if mhc_mxfp8_weight_cache_enabled()
@@ -2452,6 +2572,11 @@ impl Qwen4HyperConnection {
                     } else {
                         (self.up.weight, self.up.weight_scale)
                     };
+                    let mixed_kernel_arg = if nvfp4_proj_dst.is_some() && skip_mixed_bf16 {
+                        DevicePtr::NULL
+                    } else {
+                        mixed
+                    };
                     let kl = KernelLaunch::new(gpu, handle)
                         .grid([CLUSTER_STREAMS, div_ceil(rows, layout.tile_rows), 1])
                         .block([layout.threads, 1, 1])
@@ -2467,7 +2592,7 @@ impl Qwen4HyperConnection {
                         .arg_ptr(up_q_ptr)
                         .arg_ptr(up_s_ptr)
                         .arg_ptr(self.norm.weight)
-                        .arg_ptr(mixed)
+                        .arg_ptr(mixed_kernel_arg)
                         .arg_u32(rows)
                         .arg_u32(rank as u32)
                         .arg_u32(h as u32)
@@ -2579,6 +2704,7 @@ impl Qwen4HyperConnection {
                             up_mxfp8: Some(mx_up_ptr),
                             mx_weights_cached,
                             mixed,
+                            skip_mixed_bf16,
                             amax_slot,
                             scale2_down,
                             scale2_inject,
@@ -2587,6 +2713,67 @@ impl Qwen4HyperConnection {
                         },
                         stream,
                     )?;
+                    bm64_done = true;
+                } else if let Some((_, _, np_k)) = bm64_mxfp8_nopending_admitted
+                    && let Some((a_packed, a_scale, a_scale2)) =
+                        crate::layers::qwen4_fast_proj::nvfp4::reserve_prequant_nvfp4_128x4(
+                            gpu, num_tokens, h,
+                        )?
+                {
+                    let mixed_kernel_arg = if skip_mixed_bf16 {
+                        DevicePtr::NULL
+                    } else {
+                        mixed
+                    };
+                    KernelLaunch::new(gpu, np_k)
+                        .grid([
+                            CLUSTER_STREAMS,
+                            div_ceil(rows, BM64_MXFP8_LAYOUT.tile_rows),
+                            1,
+                        ])
+                        .block([BM64_MXFP8_LAYOUT.threads, 1, 1])
+                        .shared_mem(BM64_MXFP8_LAYOUT.smem_bytes)
+                        .arg_ptr(hyper)
+                        .arg_ptr(DevicePtr::NULL)
+                        .arg_ptr(residual)
+                        .arg_ptr(mx_folded_ptr)
+                        .arg_ptr(mx_up_ptr)
+                        .arg_ptr(mx_up_ptr.offset(UP_MXFP8_SCALE_OFF))
+                        .arg_ptr(self.norm.weight)
+                        .arg_ptr(mixed_kernel_arg)
+                        .arg_u32(rows)
+                        .arg_u32(rank as u32)
+                        .arg_u32(h as u32)
+                        .arg_u32(hc as u32)
+                        .arg_f32(scale2_down)
+                        .arg_f32(scale2_inject)
+                        .arg_f32(self.up.weight_scale_2)
+                        .arg_f32(eps)
+                        .arg_ptr(a_packed)
+                        .arg_ptr(a_scale)
+                        .arg_ptr(a_scale2)
+                        .launch(stream)?;
+                    crate::layers::qwen4_fast_proj::nvfp4::note_prequant_nvfp4_128x4(
+                        mixed, num_tokens, h, stream,
+                    );
+                    if !mx_weights_cached {
+                        super::prefill_upmix_roof::discard_dead_l2(
+                            [
+                                (s.folded, hc * n * h),
+                                (s.up, UP_MXFP8_TOTAL_BYTES),
+                                (DevicePtr::NULL, 0),
+                                (DevicePtr::NULL, 0),
+                            ],
+                            gpu,
+                            stream,
+                        )?;
+                    }
+                    static LOGGED_NOPENDING: std::sync::Once = std::sync::Once::new();
+                    LOGGED_NOPENDING.call_once(|| {
+                        tracing::info!(
+                            "HC_PREFILL_MHC_BM64_MXFP8_NOPENDING_NVFP4_ENGAGED rows={num_tokens} skip_mixed_bf16={skip_mixed_bf16}"
+                        );
+                    });
                     bm64_done = true;
                 } else {
                     let combine_gates = combine_gates_pre;
@@ -2622,6 +2809,7 @@ impl Qwen4HyperConnection {
                                 up_mxfp8: None,
                                 mx_weights_cached: false,
                                 mixed,
+                                skip_mixed_bf16: false,
                                 amax_slot,
                                 scale2_down,
                                 scale2_inject,
@@ -3071,6 +3259,7 @@ mod tests {
                 gate_scalars: DevicePtr(0x9_0000_0000),
                 topk: 10,
                 mxfp4: false,
+                shared_mxfp8: false,
             }),
         }
     }

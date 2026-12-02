@@ -251,18 +251,83 @@ fn prefill_shared_sort_overlap_enabled() -> bool {
     resolve_prefill_shared_sort_overlap(raw.as_deref(), atlas_core::device::active_sm_count())
 }
 
-/// Join boundary for an in-flight side-stream shared-expert W4A8 launch.
+/// Join boundary for an in-flight side-stream shared-expert launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SharedOverlapJoinPhase {
     /// Wave-16 pre-routed overlap: join in `qwen4_prefill_compact::validate_context`
     /// before routed grouped GEMMs run (e.g. when `xq_reuse` is off or
     /// `ATLAS_QWEN4_PREFILL_SHARED_FULL_OVERLAP=0`).
     BeforeRouted,
-    /// Wave-17 full overlap: routed compact W4A8 reads `(xq, xs)` read-only and writes
+    /// Post-router sort-overlap: stay in flight across `validate_context` AND 1-CTA
+    /// `qwen4_moe_sort_plan_t_v8`, then join immediately before routed grouped GEMMs.
+    AfterSort,
+    /// Wave-17 full overlap: routed compact W4A8/W4A4 reads `(xq, xs)` read-only and writes
     /// strictly disjoint arenas, so `validate_context` defers the join until
     /// [`SharedOverlapJoinGuard::join`] immediately after `run_routed_grouped_gemm`
     /// (or RAII drop on early return / error / unwind).
     AfterRouted,
+}
+
+const PREFILL_SHARED_W4A4_OVERLAP_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_SHARED_W4A4_OVERLAP";
+const PREFILL_SHARED_W4A4_MXFP8_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_SHARED_W4A4_MXFP8";
+
+fn parse_shared_w4a4_overlap_phase(
+    value: Option<&str>,
+    sm_count: u32,
+) -> Option<SharedOverlapJoinPhase> {
+    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "off" | "false" | "serial") => None,
+        Some("2" | "after_routed" | "full") => Some(SharedOverlapJoinPhase::AfterRouted),
+        Some("before_sort") => Some(SharedOverlapJoinPhase::BeforeRouted),
+        Some("1" | "on" | "true" | "sort" | "after_sort") => {
+            Some(SharedOverlapJoinPhase::AfterSort)
+        }
+        _ => {
+            (sm_count > PRETRANSCODE_HIGH_SM_THRESHOLD).then_some(SharedOverlapJoinPhase::AfterSort)
+        }
+    }
+}
+
+fn shared_w4a4_overlap_phase() -> Option<SharedOverlapJoinPhase> {
+    static PHASE: OnceLock<Option<SharedOverlapJoinPhase>> = OnceLock::new();
+    *PHASE.get_or_init(|| {
+        parse_shared_w4a4_overlap_phase(
+            std::env::var(PREFILL_SHARED_W4A4_OVERLAP_SELECTOR)
+                .ok()
+                .as_deref(),
+            atlas_core::device::active_sm_count(),
+        )
+    })
+}
+
+fn shared_w4a4_mxfp8_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !matches!(
+            std::env::var(PREFILL_SHARED_W4A4_MXFP8_SELECTOR)
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("0" | "off" | "false" | "no")
+        )
+    })
+}
+
+#[must_use]
+const fn shared_w4a4_admits_with_policy(
+    shared_w4a4_on: bool,
+    rows: usize,
+    verify_sticky: bool,
+    shared_overlap_on: bool,
+    det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
+) -> bool {
+    shared_w4a4_on
+        && rows >= super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS
+        && !verify_sticky
+        && !shared_overlap_on
+        && !det_batch.is_enabled()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,8 +355,8 @@ fn record_pending_shared_overlap_join(
     phase: SharedOverlapJoinPhase,
 ) {
     debug_assert!(
-        phase != SharedOverlapJoinPhase::AfterRouted || full_overlap_guard_active(),
-        "AfterRouted shared overlap join requires an active SharedOverlapJoinGuard"
+        phase == SharedOverlapJoinPhase::BeforeRouted || full_overlap_guard_active(),
+        "Deferred shared overlap join requires an active SharedOverlapJoinGuard"
     );
     let prev = PENDING_SHARED_OVERLAP_JOIN.with(|cell| {
         cell.replace(Some(PendingSharedOverlapJoin {
@@ -335,6 +400,26 @@ pub(super) fn join_pending_shared_overlap(gpu: &dyn GpuBackend) -> Result<()> {
     let pending = PENDING_SHARED_OVERLAP_JOIN.with(|cell| match cell.get() {
         Some(entry)
             if entry.phase == SharedOverlapJoinPhase::BeforeRouted
+                || !full_overlap_guard_active() =>
+        {
+            cell.set(None);
+            Some(entry)
+        }
+        _ => None,
+    });
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+    wait_pending_shared_overlap(gpu, pending)
+}
+
+/// Wait on the main stream for any in-flight side-stream shared-expert launch whose phase
+/// requires joining right after `qwen4_moe_sort_plan_t_v8` and before routed grouped GEMMs
+/// (`BeforeRouted` or `AfterSort`).
+pub(super) fn join_pending_shared_overlap_after_sort(gpu: &dyn GpuBackend) -> Result<()> {
+    let pending = PENDING_SHARED_OVERLAP_JOIN.with(|cell| match cell.get() {
+        Some(entry)
+            if entry.phase != SharedOverlapJoinPhase::AfterRouted
                 || !full_overlap_guard_active() =>
         {
             cell.set(None);
@@ -1085,15 +1170,94 @@ impl SharedW4a8OverlapPrepared {
     }
 }
 
-/// Post-router deferred side-stream shared-W4A8 launch descriptor.
+pub(super) struct SharedW4a4OverlapPrepared {
+    w4a4_k: super::qwen4_prefill_compact::W4a4V32Kernels,
+    w4_xq: DevicePtr,
+    w4_xs: DevicePtr,
+    w4_xscale2: DevicePtr,
+    w4_oq: DevicePtr,
+    w4_os: DevicePtr,
+    w4_oq_scale2: DevicePtr,
+    tables: DevicePtr,
+    work: super::qwen4_prefill_compact::qwen4_moe_w4a4::W4a4WorkBuffers,
+    items: usize,
+    down_out: super::qwen4_prefill_compact::qwen4_moe_w4a4::W4a4DownOutput,
+    rows: usize,
+    shared_mxfp8: bool,
+}
+
+impl SharedW4a4OverlapPrepared {
+    fn launch(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        use super::qwen4_prefill_compact::qwen4_moe_w4a4 as w4a4;
+        let gate_table = super::ExpertPtrTable {
+            packed_ptrs: self.tables,
+            scale_ptrs: self.tables.offset(8),
+            scale2_vals: self.tables.offset(48),
+        };
+        let up_table = super::ExpertPtrTable {
+            packed_ptrs: self.tables.offset(16),
+            scale_ptrs: self.tables.offset(24),
+            scale2_vals: self.tables.offset(52),
+        };
+        let down_table = super::ExpertPtrTable {
+            packed_ptrs: self.tables.offset(32),
+            scale_ptrs: self.tables.offset(40),
+            scale2_vals: self.tables.offset(56),
+        };
+        w4a4::launch_w4a4_gateup(
+            gpu,
+            &self.w4a4_k,
+            w4a4::W4a4Mode::All,
+            w4a4::W4a4ScaleLayout::Flat,
+            self.w4_xq,
+            self.w4_xs,
+            self.w4_xscale2,
+            &gate_table,
+            &up_table,
+            self.w4_oq,
+            self.w4_os,
+            self.w4_oq_scale2,
+            self.work,
+            self.items,
+            w4a4::DEFAULT_OQ_SCALE2,
+            stream,
+        )?;
+        w4a4::launch_w4a4_down(
+            gpu,
+            &self.w4a4_k,
+            w4a4::W4a4ScaleLayout::Flat,
+            self.w4_oq,
+            self.w4_os,
+            self.w4_oq_scale2,
+            &down_table,
+            self.down_out,
+            self.work,
+            self.items,
+            w4a4::DEFAULT_OQ_SCALE2,
+            stream,
+        )?;
+        Ok(())
+    }
+}
+
+#[expect(
+    clippy::large_enum_variant,
+    reason = "stack-only per-layer dispatch descriptor avoids 48 heap allocations per prefill chunk"
+)]
+pub(super) enum DeferredSharedPayload {
+    W4a8(SharedW4a8OverlapPrepared),
+    W4a4(SharedW4a4OverlapPrepared),
+}
+
+/// Post-router deferred side-stream shared-expert launch descriptor.
 ///
 /// Created by [`MoeLayer::run_qwen4_shared_v7_prefill`] once `(xq, xs)`, device constants, and
 /// async status have been staged on `stream`, then handed to
 /// [`MoeLayer::fork_qwen4_shared_w4a8_overlap`] right after the router GEMM completes so
-/// pre-transcoded `shared_w4a8` runs concurrently with `topk -> 1-CTA sort_plan` and joins
+/// the shared expert runs concurrently with `topk -> 1-CTA sort_plan` and joins
 /// before routed grouped GEMMs without contending with the router GEMM or colliding on SMEM.
 pub(super) struct DeferredSharedW4a8Fork {
-    prepared: SharedW4a8OverlapPrepared,
+    payload: DeferredSharedPayload,
     join_phase: SharedOverlapJoinPhase,
 }
 
@@ -1606,34 +1770,71 @@ impl MoeLayer {
         Ok(())
     }
 
-    /// Fork a post-router deferred pre-transcoded shared-W4A8 launch onto `self.prefill_stream`
-    /// and register its `BeforeRouted` join handle on `stream`.
+    /// Fork a post-router deferred shared-expert launch onto `self.prefill_stream`
+    /// and register its join handle on `stream`.
     pub(super) fn fork_qwen4_shared_w4a8_overlap(
         &self,
         deferred: DeferredSharedW4a8Fork,
         gpu: &dyn GpuBackend,
         stream: u64,
     ) -> Result<()> {
-        self.fork_prepared_shared_w4a8(&deferred.prepared, deferred.join_phase, gpu, stream)?;
-        let down_smem = deferred
-            .prepared
-            .pretranscode
-            .map_or(V28_SHARED_SMEM, |(pt, _)| {
-                select_pretranscode_down_dispatch(
-                    deferred.prepared.rows,
-                    deferred.prepared.down_preference,
-                    pt.gemm_discard.is_some(),
-                    pt.gemm_2stage.is_some(),
-                    deferred.prepared.wide.w4a8_block,
-                )
-                .smem_bytes
-            });
-        log_prefill_shared_sort_overlap_engaged(
-            deferred.prepared.rows,
-            down_smem,
-            deferred.prepared.wide.w4a8_tag,
-        );
-        Ok(())
+        match deferred.payload {
+            DeferredSharedPayload::W4a8(prepared) => {
+                self.fork_prepared_shared_w4a8(&prepared, deferred.join_phase, gpu, stream)?;
+                let down_smem = prepared.pretranscode.map_or(V28_SHARED_SMEM, |(pt, _)| {
+                    select_pretranscode_down_dispatch(
+                        prepared.rows,
+                        prepared.down_preference,
+                        pt.gemm_discard.is_some(),
+                        pt.gemm_2stage.is_some(),
+                        prepared.wide.w4a8_block,
+                    )
+                    .smem_bytes
+                });
+                log_prefill_shared_sort_overlap_engaged(
+                    prepared.rows,
+                    down_smem,
+                    prepared.wide.w4a8_tag,
+                );
+                Ok(())
+            }
+            DeferredSharedPayload::W4a4(prepared) => {
+                gpu.record_event(self.event_a, stream)?;
+                gpu.stream_wait_event(self.prefill_stream, self.event_a)?;
+                let shared_launch = prepared.launch(gpu, self.prefill_stream);
+                let rec_b = gpu.record_event(self.event_b, self.prefill_stream);
+                if let Err(err) = shared_launch {
+                    let needs_sync = match rec_b {
+                        Ok(()) => gpu.stream_wait_event(stream, self.event_b).is_err(),
+                        Err(_) => true,
+                    };
+                    if needs_sync {
+                        let _ = gpu.synchronize(self.prefill_stream);
+                    }
+                    return Err(err);
+                }
+                if let Err(err) = rec_b {
+                    let _ = gpu.synchronize(self.prefill_stream);
+                    return Err(err);
+                }
+                record_pending_shared_overlap_join(
+                    stream,
+                    self.prefill_stream,
+                    self.event_b,
+                    deferred.join_phase,
+                );
+                static LOGGED_W4A4_OVERLAP: std::sync::Once = std::sync::Once::new();
+                LOGGED_W4A4_OVERLAP.call_once(|| {
+                    tracing::info!(
+                        "MOE_PREFILL_SHARED_W4A4_OVERLAP_ENGAGED selector={PREFILL_SHARED_W4A4_OVERLAP_SELECTOR} rows={} join_phase={:?} shared_mxfp8={}",
+                        prepared.rows,
+                        deferred.join_phase,
+                        prepared.shared_mxfp8,
+                    );
+                });
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn run_qwen4_shared_v7(
@@ -1755,11 +1956,13 @@ impl MoeLayer {
             // Routed scratch is free until the routed path (which runs after this): MXFP8 x in
             // the up buffer, the MXFP8 activated intermediate in the gate buffer.
             let sizes = ctx.buffers.sizes();
-            if super::qwen4_prefill_compact::qwen4_moe_w4a4::shared_w4a4_enabled()
-                && rows >= super::qwen4_prefill_compact::qwen4_moe_w4a4::W4A4_MIN_PREFILL_ROWS
-                && !verify_sticky
-                && !prefill_shared_overlap_enabled()
-                && let Some(w4a4_k) = wide.w4a4_v32
+            if shared_w4a4_admits_with_policy(
+                super::qwen4_prefill_compact::qwen4_moe_w4a4::shared_w4a4_enabled(),
+                rows,
+                verify_sticky,
+                prefill_shared_overlap_enabled(),
+                crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled(),
+            ) && let Some(w4a4_k) = wide.w4a4_v32
                 && w4a4_k.down_bf16_gated.is_some()
             {
                 use super::qwen4_prefill_compact::qwen4_moe_w4a4 as w4a4;
@@ -1858,6 +2061,89 @@ impl MoeLayer {
                     status,
                 };
                 let items = rows.div_ceil(V7_TILE_M);
+                let direct_arm = w4a4::take_direct_accum_arm(rows);
+                let is_ep =
+                    ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
+                let det_batch =
+                    crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled();
+                let can_shared_mxfp8 = direct_arm.is_none()
+                    && shared_w4a4_mxfp8_enabled()
+                    && w4a4::slot_mxfp4_enabled()
+                    && super::qwen4_prefill_compact::w4a4_mode()
+                        .is_ok_and(w4a4::W4a4Mode::uses_w4a4_down)
+                    && !w4a4::w4a4_protected_boundary()?.is_protected(
+                        self.qwen4_compact.map(|c| c.layer_idx),
+                        Some(ctx.config.num_hidden_layers),
+                    )
+                    && !det_batch.is_enabled()
+                    && crate::layers::qwen4_hyper::pending::is_combine_sink_armed()
+                    && crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre
+                    && !is_ep
+                    && !super::dump::enabled()
+                    && crate::layers::qwen4_oracle::root().is_none()
+                    && out.0.is_multiple_of(128)
+                    && sizes.attn_output >= rows * (2560 + 80);
+                let down_out_non_direct = if can_shared_mxfp8 {
+                    crate::layers::qwen4_hyper::pending::note_shared_out_mxfp8(out, rows);
+                    w4a4::W4a4DownOutput::Mxfp8Slots {
+                        slot_q: out,
+                        slot_s: out.offset(rows * 2560),
+                    }
+                } else {
+                    w4a4::W4a4DownOutput::Bf16 { c_out: out }
+                };
+                if direct_arm.is_none()
+                    && matches!(mode, SharedDispatchMode::AllowPostRouterDefer)
+                    && let Some(join_phase) = shared_w4a4_overlap_phase()
+                    && !det_batch.is_enabled()
+                    && status_async
+                    && !ctx.profile
+                    && !ctx.graph_capture
+                    && !super::qwen4_moe_status::is_capturing(ctx.gpu, stream)
+                    && !super::dump::enabled()
+                    && crate::layers::qwen4_oracle::root().is_none()
+                    && !is_ep
+                    && self.weights.router_pre_norm.is_none()
+                    && self.pre_expert_norm.is_none()
+                    && full_overlap_guard_active()
+                    && self.prefill_stream != 0
+                    && self.prefill_stream != stream
+                    && self.event_a != 0
+                    && self.event_b != 0
+                    && let Ok(overlap_layout) = w4a4::W4a4ScratchLayout::for_rows(
+                        rows,
+                        w4a4::W4a4Mode::All,
+                        sizes.expert_up_out,
+                        sizes.ssm_deinterleaved,
+                    )
+                    && shared_overlap_arenas_disjoint(
+                        ctx,
+                        input,
+                        rows,
+                        overlap_layout.gate_used_bytes,
+                    )
+                {
+                    let (ov_oq, ov_os, ov_oq_scale2) =
+                        overlap_layout.intermediate_ptrs(ctx.buffers.ssm_deinterleaved());
+                    return Ok(Some(DeferredSharedW4a8Fork {
+                        payload: DeferredSharedPayload::W4a4(SharedW4a4OverlapPrepared {
+                            w4a4_k,
+                            w4_xq,
+                            w4_xs,
+                            w4_xscale2,
+                            w4_oq: ov_oq,
+                            w4_os: ov_os,
+                            w4_oq_scale2: ov_oq_scale2,
+                            tables,
+                            work,
+                            items,
+                            down_out: down_out_non_direct,
+                            rows,
+                            shared_mxfp8: can_shared_mxfp8,
+                        }),
+                        join_phase,
+                    }));
+                }
                 w4a4::launch_w4a4_gateup(
                     ctx.gpu,
                     &w4a4_k,
@@ -1876,45 +2162,44 @@ impl MoeLayer {
                     w4a4::DEFAULT_OQ_SCALE2,
                     stream,
                 )?;
-                let direct_seeded =
-                    if let Some((moe_out, n_group_tiles)) = w4a4::take_direct_accum_arm(rows) {
-                        w4a4::launch_w4a4_down_bf16_gated(
-                            ctx.gpu,
-                            &w4a4_k,
-                            w4_oq,
-                            w4_os,
-                            w4_oq_scale2,
-                            &down_table,
-                            moe_out,
-                            gs_ptr,
-                            work,
-                            items,
-                            w4a4::DEFAULT_OQ_SCALE2,
-                            stream,
-                        )?;
-                        w4a4::mark_direct_accum_seeded(moe_out, rows, n_group_tiles);
-                        true
-                    } else {
-                        w4a4::launch_w4a4_down(
-                            ctx.gpu,
-                            &w4a4_k,
-                            w4a4::W4a4ScaleLayout::Flat,
-                            w4_oq,
-                            w4_os,
-                            w4_oq_scale2,
-                            &down_table,
-                            w4a4::W4a4DownOutput::Bf16 { c_out: out },
-                            work,
-                            items,
-                            w4a4::DEFAULT_OQ_SCALE2,
-                            stream,
-                        )?;
-                        false
-                    };
+                let direct_seeded = if let Some((moe_out, n_group_tiles)) = direct_arm {
+                    w4a4::launch_w4a4_down_bf16_gated(
+                        ctx.gpu,
+                        &w4a4_k,
+                        w4_oq,
+                        w4_os,
+                        w4_oq_scale2,
+                        &down_table,
+                        moe_out,
+                        gs_ptr,
+                        work,
+                        items,
+                        w4a4::DEFAULT_OQ_SCALE2,
+                        stream,
+                    )?;
+                    w4a4::mark_direct_accum_seeded(moe_out, rows, n_group_tiles);
+                    true
+                } else {
+                    w4a4::launch_w4a4_down(
+                        ctx.gpu,
+                        &w4a4_k,
+                        w4a4::W4a4ScaleLayout::Flat,
+                        w4_oq,
+                        w4_os,
+                        w4_oq_scale2,
+                        &down_table,
+                        down_out_non_direct,
+                        work,
+                        items,
+                        w4a4::DEFAULT_OQ_SCALE2,
+                        stream,
+                    )?;
+                    false
+                };
                 static SHARED_W4A4_LOGGED: std::sync::Once = std::sync::Once::new();
                 SHARED_W4A4_LOGGED.call_once(|| {
                     tracing::info!(
-                        "MOE_PREFILL_SHARED_W4A4_V32_ENGAGED selector={} rows={rows} direct_seeded={direct_seeded}",
+                        "MOE_PREFILL_SHARED_W4A4_V32_ENGAGED selector={} rows={rows} direct_seeded={direct_seeded} shared_mxfp8={can_shared_mxfp8}",
                         w4a4::W4A4_SHARED_SELECTOR,
                     );
                 });
@@ -2087,7 +2372,7 @@ impl MoeLayer {
                     let ssm = ctx.buffers.ssm_deinterleaved();
                     let act_base = ssm.offset(PRETRANSCODE_SCRATCH_BYTES);
                     return Ok(Some(DeferredSharedW4a8Fork {
-                        prepared: SharedW4a8OverlapPrepared {
+                        payload: DeferredSharedPayload::W4a8(SharedW4a8OverlapPrepared {
                             wide,
                             pretranscode: Some((pt, ssm)),
                             use_gateup_2stage: true,
@@ -2105,7 +2390,7 @@ impl MoeLayer {
                             out,
                             gate_scalars_out: DevicePtr::NULL,
                             rows,
-                        },
+                        }),
                         join_phase: SharedOverlapJoinPhase::BeforeRouted,
                     }));
                 }
@@ -3378,5 +3663,19 @@ mod tests {
                 .tile,
             V28OpTile::M32
         );
+        assert!(!super::shared_w4a4_admits_with_policy(
+            true,
+            4096,
+            false,
+            false,
+            DeterministicBatchPolicy::Enabled,
+        ));
+        assert!(super::shared_w4a4_admits_with_policy(
+            true,
+            4096,
+            false,
+            false,
+            DeterministicBatchPolicy::Disabled,
+        ));
     }
 }

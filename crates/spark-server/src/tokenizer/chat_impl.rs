@@ -139,9 +139,13 @@ impl ChatTokenizer {
 
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let _permit = self.large_encode_gate.acquire(text.len());
-        let encoding = super::ids_only::encode(&self.tokenizer, text, self.ids_only)
-            .map_err(|e| anyhow::anyhow!("Tokenizer encode error: {e}"))?;
-        Ok(encoding.get_ids().to_vec())
+        super::ids_only::encode_ids(
+            &self.tokenizer,
+            text,
+            self.ids_only,
+            self.special_literals.parallel_encode(),
+        )
+        .map_err(|e| anyhow::anyhow!("Tokenizer encode error: {e}"))
     }
 
     pub fn decode(&self, ids: &[u32]) -> Result<String> {

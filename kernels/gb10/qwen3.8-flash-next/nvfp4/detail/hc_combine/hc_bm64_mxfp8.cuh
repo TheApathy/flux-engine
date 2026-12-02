@@ -98,6 +98,12 @@ __device__ __forceinline__ float w4a4_rcp_approx_ftz(float v) {
     return r;
 }
 
+__device__ __forceinline__ float hc_rcp_nr1(float den) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(den));
+    return __fmaf_rn(__fmaf_rn(-den, r, 1.0f), r, r);
+}
+
 __device__ __forceinline__ float hc_fast_sigmoid_tanh(float x_half) {
     float t;
     asm("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(x_half));
@@ -156,8 +162,40 @@ __device__ __forceinline__ unsigned int w4a4_cvt_f32x8_to_e2m1x8(
 #endif
 }
 
+__device__ __forceinline__ unsigned int w4a4_cvt_f32x4_to_e2m1x4(
+    const float (&values)[4],
+    float scale) {
+#if Q4_HC_HAS_E2M1_CVT
+    unsigned short result;
+    const float v0 = values[0] * scale;
+    const float v1 = values[1] * scale;
+    const float v2 = values[2] * scale;
+    const float v3 = values[3] * scale;
+    asm volatile(
+        "{\n"
+        ".reg .b8 b0, b1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b0, %2, %1;\n"
+        "cvt.rn.satfinite.e2m1x2.f32 b1, %4, %3;\n"
+        "mov.b16 %0, {b0, b1};\n"
+        "}"
+        : "=h"(result)
+        : "f"(v0), "f"(v1), "f"(v2), "f"(v3));
+    return static_cast<unsigned int>(result);
+#else
+    (void)values;
+    (void)scale;
+    return 0u;
+#endif
+}
+
 // Phase 1 producer warps (0-7): exact BF16 hyper' + exact FP32 rstd + in-register MXFP8
 // quantization (4 consecutive lanes = 1 block of 32) into swizzled sA1 + sSA1.
+// When `kHasCore == false` (no pending injection, e.g., layer 0 and post-PLE layer 1),
+// skips reading `core`/`residual` and skips writing `hyper` back to DRAM.
+// When `kDiscardCore == true` (`moe_rows`: 3.75 MiB across 12 clusters, discarded after
+// Phase-1 `cluster.sync()`), keep `pol_el` on `crow` so rank 0 does not demote dirty L2 lines
+// to `evict_first` before sibling ranks 1..3 read them and before `discard.global.L2` fires.
+template <bool kHasCore = true, bool kDiscardCore = false>
 __device__ __forceinline__ float produce_rows_inject_bm64_mxfp8(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -174,8 +212,9 @@ __device__ __forceinline__ float produce_rows_inject_bm64_mxfp8(
     const bool prow = ptoken < (int)num_tokens;
     const size_t row_idx = prow ? (size_t)ptoken : 0;
     __nv_bfloat16* hrow = hyper + row_idx * kWidth + s * kHidden + pv * 8;
-    const __nv_bfloat16* crow = core + row_idx * kHidden + pv * 8;
-    const float scale = prow ? __bfloat162float(residual[row_idx * kWidth + (kWidth - kStreams) + s]) : 0.0f;
+    const __nv_bfloat16* crow = kHasCore ? (core + row_idx * kHidden + pv * 8) : nullptr;
+    const float scale =
+        (kHasCore && prow) ? __bfloat162float(residual[row_idx * kWidth + (kWidth - kStreams) + s]) : 0.0f;
     const uint64_t pol_ef = policy_evict_first();
     const uint64_t pol_el = policy_evict_last();
 
@@ -191,23 +230,33 @@ __device__ __forceinline__ float produce_rows_inject_bm64_mxfp8(
     const uint4 zero = make_uint4(0, 0, 0, 0);
 
     auto load_stage = [&](int q, int stg) {
-        rh[stg].raw = prow ? load_row16<true>(hrow + q * kBK) : zero;
-        rc[stg].raw = prow ? load_row16_stream<true>(crow + q * kBK, pol_ef) : zero;
+        if constexpr (kHasCore) {
+            rh[stg].raw = prow ? load_row16<true>(hrow + q * kBK) : zero;
+            rc[stg].raw = prow
+                              ? load_row16_stream<true>(crow + q * kBK, kDiscardCore ? pol_el : pol_ef)
+                              : zero;
+        } else {
+            rh[stg].raw = prow ? load_row16_stream<true>(hrow + q * kBK, pol_el) : zero;
+        }
     };
 
     auto produce_sub = [&](int q, int slot, int buf, int sub, int stg) {
         Vec8 out;
-        const __nv_bfloat162* rc_p = reinterpret_cast<const __nv_bfloat162*>(&rc[stg]);
-        const __nv_bfloat162* rh_p = reinterpret_cast<const __nv_bfloat162*>(&rh[stg]);
-        __nv_bfloat162* out_p = reinterpret_cast<__nv_bfloat162*>(&out);
+        if constexpr (kHasCore) {
+            const __nv_bfloat162* rc_p = reinterpret_cast<const __nv_bfloat162*>(&rc[stg]);
+            const __nv_bfloat162* rh_p = reinterpret_cast<const __nv_bfloat162*>(&rh[stg]);
+            __nv_bfloat162* out_p = reinterpret_cast<__nv_bfloat162*>(&out);
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 a = __bfloat1622float2(rc_p[j]);
-            const float2 h = __bfloat1622float2(rh_p[j]);
-            out_p[j] = __floats2bfloat162_rn(h.x + a.x * scale, h.y + a.y * scale);
-        }
-        if (prow) {
-            store_row16_stream(hrow + q * kBK, out.raw, pol_el);
+            for (int j = 0; j < 4; ++j) {
+                const float2 a = __bfloat1622float2(rc_p[j]);
+                const float2 h = __bfloat1622float2(rh_p[j]);
+                out_p[j] = __floats2bfloat162_rn(h.x + a.x * scale, h.y + a.y * scale);
+            }
+            if (prow) {
+                store_row16_stream(hrow + q * kBK, out.raw, pol_el);
+            }
+        } else {
+            out = rh[stg];
         }
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&out);
         float fv[8];
@@ -393,7 +442,7 @@ __device__ __forceinline__ void multiply_rows_mxfp8_u32(
     step_mma(39, 1, 0, 2);
 }
 
-template <bool kAmax, bool kMxfp8Gate, bool kW4a4Gate = false, typename Shape = Qwen4FlashNextShape, bool kDiscardCore = false, bool kNvfp4Proj = false>
+template <bool kAmax, bool kMxfp8Gate, bool kW4a4Gate = false, typename Shape = Qwen4FlashNextShape, bool kDiscardCore = false, bool kNvfp4Proj = false, bool kHasCore = true>
 __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -428,7 +477,7 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
         float* srstd = reinterpret_cast<float*>(smem + kOffRstd);
         float p1_acc[kFrags][4];
         if (tid < kProducers) {
-            const float r = produce_rows_inject_bm64_mxfp8(
+            const float r = produce_rows_inject_bm64_mxfp8<kHasCore, kDiscardCore>(
                 smem, hyper, core, residual, blockIdx.x, t0_tile, num_tokens, eps);
             if ((tid & 3) == 0) {
                 srstd[tid >> 2] = r;
@@ -541,10 +590,12 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
             uint4 q16 = make_uint4(0u, 0u, 0u, 0u);
             unsigned char ss = 0u;
             if (lane < 20 && amax32 > 0.0f) {
-                int e;
-                const float m = frexpf(__fmul_rn(amax32, 1.0f / 448.0f), &e);
-                int k = (m == 0.5f) ? e - 1 : e;
-                k = max(-127, min(127, k));
+                const unsigned int bits = __float_as_uint(__fmul_rn(amax32, 1.0f / 448.0f));
+                const int k = (bits <= 0x00800000u)
+                                  ? -127
+                                  : ((bits >= 0x7f000000u)
+                                         ? 127
+                                         : (static_cast<int>((bits + 0x007fffffu) >> 23) - 127));
                 const float inv = __int_as_float((127 - k) << 23);
                 q16.x = hc_bm32_mxfp8::pack_e4m3x4_f32(fv[0] * inv, fv[1] * inv, fv[2] * inv, fv[3] * inv);
                 q16.y = hc_bm32_mxfp8::pack_e4m3x4_f32(fv[4] * inv, fv[5] * inv, fv[6] * inv, fv[7] * inv);
@@ -561,16 +612,23 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
             }
         }
 
-        if constexpr (!kDiscardCore) {
-            if (core != mixed && ((reinterpret_cast<uintptr_t>(core) & 127u) == 0u)) {
+        if constexpr (kHasCore && !kDiscardCore) {
+            if (core != nullptr && core != mixed && ((reinterpret_cast<uintptr_t>(core) & 127u) == 0u)) {
                 const int row0_disc = t0 + s * kRowsPerRank;
-                const int valid_rows = min(kRowsPerRank, max(0, (int)num_tokens - row0_disc));
-                const unsigned char* base_disc =
-                    reinterpret_cast<const unsigned char*>(core + (size_t)row0_disc * kHidden);
-                const int total_lines = valid_rows * (kHidden * (int)sizeof(__nv_bfloat16) / 128);
-                for (int line = tid; line < total_lines; line += kThreads) {
-                    const unsigned char* p = base_disc + (size_t)line * 128;
-                    asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1000)
+                constexpr int kCoreDirtyWindow = 18432;  // <= 90 MiB in 96 MiB L2
+#else
+                constexpr int kCoreDirtyWindow = 4608;   // <= 22.5 MiB in 24 MiB GB10 L2
+#endif
+                if (row0_disc + kCoreDirtyWindow >= (int)num_tokens) {
+                    const int valid_rows = min(kRowsPerRank, max(0, (int)num_tokens - row0_disc));
+                    const unsigned char* base_disc =
+                        reinterpret_cast<const unsigned char*>(core + (size_t)row0_disc * kHidden);
+                    const int total_lines = valid_rows * (kHidden * (int)sizeof(__nv_bfloat16) / 128);
+                    for (int line = tid; line < total_lines; line += kThreads) {
+                        const unsigned char* p = base_disc + (size_t)line * 128;
+                        asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+                    }
                 }
             }
         }
@@ -690,10 +748,10 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
         for (int w = 1; w < kThreads / 32; ++w) wmax = fmaxf(wmax, s_wmax[w]);
         const float nf4_bound = fmaxf(32.0f * wmax, 64.0f);
         nf4_scale2 = nf4_bound * (1.0f / 2688.0f);
-        inv_nf4_s2_over_6 = 448.0f / nf4_bound;
+        inv_nf4_s2_over_6 = 448.0f * hc_rcp_nr1(nf4_bound);
         const float fp8_bound = fmaxf(32.0f * wmax, 64.0f);
         a8_scale = fp8_bound * (1.0f / 448.0f);
-        inv_a8 = 448.0f / fp8_bound;
+        inv_a8 = inv_nf4_s2_over_6;
     } else {
         asm volatile("cp.async.wait_group 0;\n\tbar.sync 0;\n" ::: "memory");
     }
@@ -907,103 +965,173 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
             }
 
             if constexpr (kW4a4Gate || kNvfp4Proj) {
-                // Only the 2 warps in pair (4*wm + 2*ng, 4*wm + 2*ng + 1) share a 16-elem
-                // NVFP4 group -> 64-thread named barrier instead of 512-thread __syncthreads(),
-                // and BOTH warps stay 100% active (sub_w=0: NVFP4, sub_w=1: a8_out or mixed).
-                const unsigned int pair_bar = 1u + static_cast<unsigned int>(warp >> 1);
-                asm volatile("bar.sync %0, 64;\n" :: "r"(pair_bar) : "memory");
-                const int ng = wh >> 1;
-                const int sub_w = wh & 1;
-                const int r_in_wm = lane >> 1;
-                const int sub_piece = lane & 1;
-                const int row = wm * 16 + r_in_wm;
-                const int piece = 2 * ng + sub_piece;
-                const int t = t0 + row;
-                const bool ok = full_tile || (t < (int)num_tokens);
-                const unsigned int o_addr = sbase + kOffO2 + hc_bm64_upmix::swz_o2(row, piece);
-                if (sub_w == 0) {
-                    uint4 v;
-                    asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                const bool xq_only = kW4a4Gate ? (a8_out == nullptr) : (mixed == nullptr);
+                if (xq_only) {
+                    // All 4 warps (128 threads) of `wm` cooperate on 16 rows x 32 elems:
+                    // 8 consecutive lanes per row (4 BF16 elems/thread -> half epilogue ALU)
+                    // and a single 16-byte `uint4` xq store + 2-byte `uint16_t` xs store per row.
+                    const unsigned int wm_bar = 1u + static_cast<unsigned int>(wm);
+                    asm volatile("bar.sync %0, 128;\n" :: "r"(wm_bar) : "memory");
+                    const int tid_wm = (wh << 5) | lane;
+                    const int row = wm * 16 + (tid_wm >> 3);
+                    const int hp = lane & 7;
+                    const int piece = hp >> 1;
+                    const int sub = hp & 1;
+                    const int t = t0 + row;
+                    const bool ok = full_tile || (t < (int)num_tokens);
+                    const unsigned int o_addr =
+                        sbase + kOffO2 + hc_bm64_upmix::swz_o2(row, piece) + static_cast<unsigned int>(sub * 8);
+                    uint2 v;
+                    asm volatile("ld.shared.v2.u32 {%0,%1}, [%2];\n"
+                                 : "=r"(v.x), "=r"(v.y)
                                  : "r"(o_addr));
                     const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
-                    float fv[8];
+                    float fv[4];
                     float local_max = 0.0f;
 #pragma unroll
-                    for (int j = 0; j < 4; ++j) {
+                    for (int j = 0; j < 2; ++j) {
                         const float2 f2 = __bfloat1622float2(p2[j]);
                         fv[2 * j] = f2.x;
                         fv[2 * j + 1] = f2.y;
                         local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
                     }
-                    const float group_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+                    float group_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+                    group_max = fmaxf(group_max, __shfl_xor_sync(0xffffffffu, group_max, 2));
                     const float fp8_f =
                         (group_max > 0.0f) ? fminf(group_max * inv_nf4_s2_over_6, 448.0f) : 0.0f;
                     const __nv_fp8_e4m3 enc_s = __nv_fp8_e4m3(fp8_f);
                     const float eff_s = static_cast<float>(enc_s) * nf4_scale2;
                     const float inv_eff = (eff_s > 0.0f) ? w4a4_rcp_approx_ftz(eff_s) : 0.0f;
-                    const unsigned int packed4 = w4a4_cvt_f32x8_to_e2m1x8(fv, inv_eff);
-                    if (ok) {
-                        // In kW4a4Gate (no mixed BF16 write, no moe_rows), pinning up to 8,704
-                        // NVFP4 rows (11.1 MiB) keeps xq hot in GB10's 24 MiB L2 for MoE gateup.
-                        // In kNvfp4Proj, mixed + moe_rows already share L2, so keep kMixedPinWindow
-                        // to avoid evicting hyper' during Phase 2.
+                    const unsigned int packed2 = w4a4_cvt_f32x4_to_e2m1x4(fv, inv_eff);
+                    const unsigned int packed2_hi = __shfl_xor_sync(0xffffffffu, packed2, 1);
+                    const unsigned int word4 = (packed2 & 0xffffu) | (packed2_hi << 16);
+                    const int base_hp = lane & ~7;
+                    const unsigned int q0 = word4;
+                    const unsigned int q1 = __shfl_sync(0xffffffffu, word4, base_hp + 2);
+                    const unsigned int q2 = __shfl_sync(0xffffffffu, word4, base_hp + 4);
+                    const unsigned int q3 = __shfl_sync(0xffffffffu, word4, base_hp + 6);
+                    const unsigned int s0_b = static_cast<unsigned int>(enc_s.__x);
+                    const unsigned int s1_b = __shfl_sync(0xffffffffu, s0_b, base_hp + 4);
+                    if (ok && hp == 0) {
                         constexpr int kXqPinWindow =
-                            kW4a4Gate ? ((kMixedPinWindow >= 8192) ? 16384 : 8704) : kMixedPinWindow;
+                            (kW4a4Gate || kNvfp4Proj) ? ((kMixedPinWindow >= 8192) ? 16384 : 8704) : kMixedPinWindow;
                         unsigned char* const xq_dst =
-                            xq + static_cast<size_t>(t) * (kHidden / 2) + (h0 >> 1) + piece * 4;
+                            xq + static_cast<size_t>(t) * (kHidden / 2) + (h0 >> 1);
+                        const uint4 q16 = make_uint4(q0, q1, q2, q3);
                         if (t + kXqPinWindow >= (int)num_tokens) {
-                            *reinterpret_cast<unsigned int*>(xq_dst) = packed4;
+                            *reinterpret_cast<uint4*>(xq_dst) = q16;
                         } else {
-                            w4a4_st4_hint(xq_dst, packed4, pol_ef);
+                            store_row16_stream(reinterpret_cast<__nv_bfloat16*>(xq_dst), q16, pol_ef);
                         }
-                        if (sub_piece == 0) {
-                            if constexpr (kNvfp4Proj) {
-                                constexpr unsigned int kScaleKTiles = (kHidden / 16) / 4;  // 40
-                                const size_t sc_off = scale_offset_128x4(
-                                    static_cast<unsigned int>(t),
-                                    static_cast<unsigned int>((h0 >> 4) + ng),
-                                    kScaleKTiles);
-                                xs[sc_off] = enc_s.__x;
-                            } else {
-                                xs[static_cast<size_t>(t) * (kHidden / 16) + (h0 >> 4) + ng] = enc_s.__x;
-                            }
+                        const unsigned short sf_pair =
+                            static_cast<unsigned short>((s0_b & 0xffu) | ((s1_b & 0xffu) << 8));
+                        if constexpr (kNvfp4Proj) {
+                            constexpr unsigned int kScaleKTiles = (kHidden / 16) / 4;  // 40
+                            const size_t sc_off = scale_offset_128x4(
+                                static_cast<unsigned int>(t),
+                                static_cast<unsigned int>(h0 >> 4),
+                                kScaleKTiles);
+                            *reinterpret_cast<unsigned short*>(xs + sc_off) = sf_pair;
+                        } else {
+                            *reinterpret_cast<unsigned short*>(
+                                xs + static_cast<size_t>(t) * (kHidden / 16) + (h0 >> 4)) = sf_pair;
                         }
                     }
                 } else {
-                    if constexpr (kW4a4Gate) {
-                        if (a8_out != nullptr && ok) {
-                            uint4 v;
-                            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                                         : "r"(o_addr));
-                            const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
-                            float fv[8];
+                    // Only the 2 warps in pair (4*wm + 2*ng, 4*wm + 2*ng + 1) share a 16-elem
+                    // NVFP4 group -> 64-thread named barrier instead of 512-thread __syncthreads(),
+                    // and BOTH warps stay 100% active (sub_w=0: NVFP4, sub_w=1: a8_out or mixed).
+                    const unsigned int pair_bar = 1u + static_cast<unsigned int>(warp >> 1);
+                    asm volatile("bar.sync %0, 64;\n" :: "r"(pair_bar) : "memory");
+                    const int ng = wh >> 1;
+                    const int sub_w = wh & 1;
+                    const int r_in_wm = lane >> 1;
+                    const int sub_piece = lane & 1;
+                    const int row = wm * 16 + r_in_wm;
+                    const int piece = 2 * ng + sub_piece;
+                    const int t = t0 + row;
+                    const bool ok = full_tile || (t < (int)num_tokens);
+                    const unsigned int o_addr = sbase + kOffO2 + hc_bm64_upmix::swz_o2(row, piece);
+                    if (sub_w == 0) {
+                        uint4 v;
+                        asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                                     : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                     : "r"(o_addr));
+                        const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+                        float fv[8];
+                        float local_max = 0.0f;
 #pragma unroll
-                            for (int j = 0; j < 4; ++j) {
-                                const float2 f2 = __bfloat1622float2(p2[j]);
-                                fv[2 * j] = f2.x;
-                                fv[2 * j + 1] = f2.y;
+                        for (int j = 0; j < 4; ++j) {
+                            const float2 f2 = __bfloat1622float2(p2[j]);
+                            fv[2 * j] = f2.x;
+                            fv[2 * j + 1] = f2.y;
+                            local_max = fmaxf(local_max, fmaxf(fabsf(f2.x), fabsf(f2.y)));
+                        }
+                        const float group_max = fmaxf(local_max, __shfl_xor_sync(0xffffffffu, local_max, 1));
+                        const float fp8_f =
+                            (group_max > 0.0f) ? fminf(group_max * inv_nf4_s2_over_6, 448.0f) : 0.0f;
+                        const __nv_fp8_e4m3 enc_s = __nv_fp8_e4m3(fp8_f);
+                        const float eff_s = static_cast<float>(enc_s) * nf4_scale2;
+                        const float inv_eff = (eff_s > 0.0f) ? w4a4_rcp_approx_ftz(eff_s) : 0.0f;
+                        const unsigned int packed4 = w4a4_cvt_f32x8_to_e2m1x8(fv, inv_eff);
+                        if (ok) {
+                            constexpr int kXqPinWindow =
+                                (kW4a4Gate || kNvfp4Proj) ? ((kMixedPinWindow >= 8192) ? 16384 : 8704) : kMixedPinWindow;
+                            unsigned char* const xq_dst =
+                                xq + static_cast<size_t>(t) * (kHidden / 2) + (h0 >> 1) + piece * 4;
+                            if (t + kXqPinWindow >= (int)num_tokens) {
+                                *reinterpret_cast<unsigned int*>(xq_dst) = packed4;
+                            } else {
+                                w4a4_st4_hint(xq_dst, packed4, pol_ef);
                             }
-                            const unsigned int wa0 = hc_bm32_mxfp8::pack_e4m3x4_f32(
-                                fv[0] * inv_a8, fv[1] * inv_a8, fv[2] * inv_a8, fv[3] * inv_a8);
-                            const unsigned int wa1 = hc_bm32_mxfp8::pack_e4m3x4_f32(
-                                fv[4] * inv_a8, fv[5] * inv_a8, fv[6] * inv_a8, fv[7] * inv_a8);
-                            uint2* const a8_dst = reinterpret_cast<uint2*>(
-                                a8_out + static_cast<size_t>(t) * kHidden + h0 + piece * 8);
-                            hc_bm64_upmix::store_row8_hint(a8_dst, make_uint2(wa0, wa1), pol_ef);
+                            if (sub_piece == 0) {
+                                if constexpr (kNvfp4Proj) {
+                                    constexpr unsigned int kScaleKTiles = (kHidden / 16) / 4;  // 40
+                                    const size_t sc_off = scale_offset_128x4(
+                                        static_cast<unsigned int>(t),
+                                        static_cast<unsigned int>((h0 >> 4) + ng),
+                                        kScaleKTiles);
+                                    xs[sc_off] = enc_s.__x;
+                                } else {
+                                    xs[static_cast<size_t>(t) * (kHidden / 16) + (h0 >> 4) + ng] = enc_s.__x;
+                                }
+                            }
                         }
                     } else {
-                        if (ok) {
-                            uint4 v;
-                            asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                                         : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                                         : "r"(o_addr));
-                            __nv_bfloat16* dst = mixed + (size_t)t * kHidden + h0 + piece * 8;
-                            if (t + kMixedPinWindow >= (int)num_tokens) {
-                                *reinterpret_cast<uint4*>(dst) = v;
-                            } else {
-                                store_row16_stream(dst, v, pol_ef);
+                        if constexpr (kW4a4Gate) {
+                            if (a8_out != nullptr && ok) {
+                                uint4 v;
+                                asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                             : "r"(o_addr));
+                                const __nv_bfloat162* p2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+                                float fv[8];
+#pragma unroll
+                                for (int j = 0; j < 4; ++j) {
+                                    const float2 f2 = __bfloat1622float2(p2[j]);
+                                    fv[2 * j] = f2.x;
+                                    fv[2 * j + 1] = f2.y;
+                                }
+                                const unsigned int wa0 = hc_bm32_mxfp8::pack_e4m3x4_f32(
+                                    fv[0] * inv_a8, fv[1] * inv_a8, fv[2] * inv_a8, fv[3] * inv_a8);
+                                const unsigned int wa1 = hc_bm32_mxfp8::pack_e4m3x4_f32(
+                                    fv[4] * inv_a8, fv[5] * inv_a8, fv[6] * inv_a8, fv[7] * inv_a8);
+                                uint2* const a8_dst = reinterpret_cast<uint2*>(
+                                    a8_out + static_cast<size_t>(t) * kHidden + h0 + piece * 8);
+                                hc_bm64_upmix::store_row8_hint(a8_dst, make_uint2(wa0, wa1), pol_ef);
+                            }
+                        } else {
+                            if (mixed != nullptr && ok) {
+                                uint4 v;
+                                asm volatile("ld.shared.v4.u32 {%0,%1,%2,%3}, [%4];\n"
+                                             : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+                                             : "r"(o_addr));
+                                __nv_bfloat16* dst = mixed + (size_t)t * kHidden + h0 + piece * 8;
+                                if (t + kMixedPinWindow >= (int)num_tokens) {
+                                    *reinterpret_cast<uint4*>(dst) = v;
+                                } else {
+                                    store_row16_stream(dst, v, pol_ef);
+                                }
                             }
                         }
                     }
@@ -1172,7 +1300,7 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
                             total += wd2[off];
                             total += wd3[off];
                         }
-                        ss_out[t] = 1.0f / (1.0f + __expf(-total));
+                        ss_out[t] = hc_fast_sigmoid_tanh(total * 0.5f);
                     }
                 }
                 cluster.sync();
@@ -1181,7 +1309,7 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
     }
 }
 
-template <bool kAmax, bool kFp4, typename Shape = Qwen4FlashNextShape, bool kNvfp4Proj = false>
+template <bool kAmax, bool kFp4, typename Shape = Qwen4FlashNextShape, bool kNvfp4Proj = false, bool kSharedMxfp8 = false>
 __device__ __forceinline__ void combine_inject_upmix_bm64_mxfp8_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -1210,22 +1338,39 @@ __device__ __forceinline__ void combine_inject_upmix_bm64_mxfp8_body(
     const MoeRows m{expert_output, slot_scales, token_to_perm, topk_weights, shared_out, nullptr, nullptr, moe_rows};
     const int row0_tile = hc_bm64_upmix::cta_row0_bm64();
     if constexpr (kFp4) {
-        moe_form_rows_mxfp4<true, true>(m, gate_scalars, row0_tile, num_tokens);
+        moe_form_rows_mxfp4<true, true, kSharedMxfp8>(m, gate_scalars, row0_tile, num_tokens);
     } else {
         moe_form_rows_mx16<true, true>(m, gate_scalars, row0_tile, num_tokens);
     }
 
     cooperative_groups::this_cluster().sync();
 
-    if (shared_out != nullptr && shared_out != mixed &&
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1000)
+    constexpr unsigned int kSharedDirtyMaxTokens = 8192u;
+#else
+    constexpr unsigned int kSharedDirtyMaxTokens = 1536u;
+#endif
+    if (num_tokens <= kSharedDirtyMaxTokens && shared_out != nullptr && shared_out != mixed &&
         ((reinterpret_cast<uintptr_t>(shared_out) & 127u) == 0u)) {
-        const int valid_sh = min(kMoeRows, max(0, (int)num_tokens - row0_tile));
-        const unsigned char* base_sh =
-            reinterpret_cast<const unsigned char*>(shared_out + (size_t)row0_tile * kHidden);
-        const int sh_lines = valid_sh * (kHidden * (int)sizeof(__nv_bfloat16) / 128);
-        for (int line = threadIdx.x; line < sh_lines; line += kThreads) {
-            const unsigned char* p = base_sh + (size_t)line * 128;
-            asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+        constexpr int kRowsShRank = kMoeRows / kStreams;
+        const int row0_sh = row0_tile + static_cast<int>(blockIdx.x) * kRowsShRank;
+        const int valid_sh = min(kRowsShRank, max(0, (int)num_tokens - row0_sh));
+        if constexpr (kSharedMxfp8) {
+            const unsigned char* base_sh =
+                reinterpret_cast<const unsigned char*>(shared_out) + (size_t)row0_sh * kHidden;
+            const int sh_lines = valid_sh * (kHidden / 128);
+            for (int line = threadIdx.x; line < sh_lines; line += kThreads) {
+                const unsigned char* p = base_sh + (size_t)line * 128;
+                asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+            }
+        } else {
+            const unsigned char* base_sh =
+                reinterpret_cast<const unsigned char*>(shared_out + (size_t)row0_sh * kHidden);
+            const int sh_lines = valid_sh * (kHidden * (int)sizeof(__nv_bfloat16) / 128);
+            for (int line = threadIdx.x; line < sh_lines; line += kThreads) {
+                const unsigned char* p = base_sh + (size_t)line * 128;
+                asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+            }
         }
     }
 
@@ -1408,6 +1553,24 @@ qwen4_hc_inject_upmix_bm64_mxfp8_nvfp4(
 }
 
 extern "C" __global__ void __cluster_dims__(kStreams, 1, 1) __launch_bounds__(kThreads, 1)
+qwen4_hc_nopending_upmix_bm64_mxfp8_nvfp4(
+    QWEN4_HC_BM64_UPMIX_W4_PARAMS,
+    unsigned char* __restrict__ a_packed,
+    unsigned char* __restrict__ a_scale_128x4,
+    float* __restrict__ a_scale2_out) {
+    if (hidden_size != kHidden || hc != kStreams || rank + hc != kNTotal ||
+        a_packed == nullptr || a_scale_128x4 == nullptr || a_scale2_out == nullptr) {
+        __trap();
+    }
+    hc_bm64_upmix::check_bm64_smem();
+    extern __shared__ __align__(16) unsigned char smem[];
+    hc_bm64_mxfp8::inject_upmix_bm64_mxfp8_body<false, false, false, Qwen4FlashNextShape, false, true, false>(
+        smem, hyper, nullptr, residual, reinterpret_cast<const unsigned char*>(folded),
+        up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
+        nullptr, a_packed, a_scale_128x4, nullptr, nullptr, a_scale2_out);
+}
+
+extern "C" __global__ void __cluster_dims__(kStreams, 1, 1) __launch_bounds__(kThreads, 1)
 qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_gatepre_nvfp4(
     QWEN4_HC_BM64_COMBINE_UPMIX_W4_PARAMS,
     unsigned char* __restrict__ a_packed,
@@ -1423,7 +1586,68 @@ qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_gatepre_nvfp4(
     }
     hc_bm64_upmix::check_bm64_smem();
     extern __shared__ __align__(16) unsigned char smem[];
-    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, Qwen4FlashNextShape, true>(
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, Qwen4FlashNextShape, true, false>(
+        smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
+        shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
+        up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
+        nullptr, a_packed, a_scale_128x4, a_scale2_out);
+}
+
+extern "C" __global__ void __cluster_dims__(kStreams, 1, 1) __launch_bounds__(kThreads, 1)
+qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre(QWEN4_HC_BM64_COMBINE_UPMIX_W4_PARAMS) {
+    if (hidden_size != kHidden || hc != kStreams || rank + hc != kNTotal || topk != kTopk ||
+        moe_rows == nullptr || expert_output == nullptr || slot_scales == nullptr ||
+        ((reinterpret_cast<uintptr_t>(slot_scales) & 3u) != 0u) ||
+        token_to_perm == nullptr || topk_weights == nullptr || shared_out == nullptr ||
+        gate_scalars == nullptr) {
+        __trap();
+    }
+    hc_bm64_upmix::check_bm64_smem();
+    extern __shared__ __align__(16) unsigned char smem[];
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, Qwen4FlashNextShape, false, true>(
+        smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
+        shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
+        up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
+        nullptr);
+}
+
+extern "C" __global__ void __cluster_dims__(kStreams, 1, 1) __launch_bounds__(kThreads, 1)
+qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre_amax(
+    QWEN4_HC_BM64_COMBINE_UPMIX_W4_PARAMS,
+    unsigned int* __restrict__ amax_bits) {
+    if (hidden_size != kHidden || hc != kStreams || rank + hc != kNTotal || topk != kTopk ||
+        moe_rows == nullptr || expert_output == nullptr || slot_scales == nullptr ||
+        ((reinterpret_cast<uintptr_t>(slot_scales) & 3u) != 0u) ||
+        token_to_perm == nullptr || topk_weights == nullptr || shared_out == nullptr ||
+        gate_scalars == nullptr || amax_bits == nullptr) {
+        __trap();
+    }
+    hc_bm64_upmix::check_bm64_smem();
+    extern __shared__ __align__(16) unsigned char smem[];
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<true, true, Qwen4FlashNextShape, false, true>(
+        smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
+        shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
+        up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
+        amax_bits);
+}
+
+extern "C" __global__ void __cluster_dims__(kStreams, 1, 1) __launch_bounds__(kThreads, 1)
+qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre_nvfp4(
+    QWEN4_HC_BM64_COMBINE_UPMIX_W4_PARAMS,
+    unsigned char* __restrict__ a_packed,
+    unsigned char* __restrict__ a_scale_128x4,
+    float* __restrict__ a_scale2_out) {
+    if (hidden_size != kHidden || hc != kStreams || rank + hc != kNTotal || topk != kTopk ||
+        moe_rows == nullptr || expert_output == nullptr || slot_scales == nullptr ||
+        ((reinterpret_cast<uintptr_t>(slot_scales) & 3u) != 0u) ||
+        token_to_perm == nullptr || topk_weights == nullptr || shared_out == nullptr ||
+        gate_scalars == nullptr || a_packed == nullptr || a_scale_128x4 == nullptr ||
+        a_scale2_out == nullptr) {
+        __trap();
+    }
+    hc_bm64_upmix::check_bm64_smem();
+    extern __shared__ __align__(16) unsigned char smem[];
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, Qwen4FlashNextShape, true, true>(
         smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
         shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
         up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,

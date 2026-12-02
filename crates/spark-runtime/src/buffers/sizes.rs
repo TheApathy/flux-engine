@@ -614,10 +614,18 @@ impl BufferSizes {
                     .as_deref()
                     != Some("1")
             {
-                let conv_dim = if std::env::var("ATLAS_QWEN4_PREFILL_GDN_NORM_FP8")
-                    .ok()
-                    .as_deref()
-                    == Some("3")
+                let native_tc_gdn = matches!(
+                    std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC")
+                        .ok()
+                        .as_deref()
+                        .map(str::trim),
+                    Some("1" | "true" | "TRUE" | "yes" | "YES" | "on" | "ON")
+                );
+                let conv_dim = if !native_tc_gdn
+                    && std::env::var("ATLAS_QWEN4_PREFILL_GDN_NORM_FP8")
+                        .ok()
+                        .as_deref()
+                        == Some("3")
                 {
                     config.ssm_qkv_size()
                 } else {

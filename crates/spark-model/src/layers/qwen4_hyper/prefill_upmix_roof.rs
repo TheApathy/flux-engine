@@ -747,7 +747,7 @@ fn discard_l2_grid_x_for_sm(sm_count: u32) -> u32 {
 /// (`s.down`, `s.rstd`, `s.folded`, `s.up`) on the 2-kernel fallback path.
 /// Launched on the same stream after `upmix_roof` so all 80 H-tiles have
 /// finished consuming the buffers before any line is invalidated.
-pub(super) fn discard_dead_l2(
+pub(crate) fn discard_dead_l2(
     ranges: [(DevicePtr, usize); 4],
     gpu: &dyn GpuBackend,
     stream: u64,

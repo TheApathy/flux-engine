@@ -574,6 +574,7 @@ pub struct QsaPrefillKbc64T4Kernels {
     pub plan_t4_b128: KernelHandle,
     pub attn_kbc64_t4: KernelHandle,
     pub attn_kbc64_t4_bf16: Option<KernelHandle>,
+    pub attn_kbc64_t4_nvfp4: Option<KernelHandle>,
 }
 
 /// Resolve `TILE_ROWS = 4` / `kBc = 64` kernels from the `qwen4_qsa_prefill_attn_fp8` module.
@@ -594,11 +595,17 @@ pub fn qsa_prefill_kbc64_t4_kernels(gpu: &dyn GpuBackend) -> Option<QsaPrefillKb
         "qwen4_qsa_prefill_attn_fp8",
         "qwen4_qsa_prefill_attn_fp8_qkpv_bf16_kbc64_t4",
     );
+    let attn_kbc64_t4_nvfp4 = crate::layers::try_kernel(
+        gpu,
+        "qwen4_qsa_prefill_attn_fp8",
+        "qwen4_qsa_prefill_attn_fp8_qkpv_nvfp4_kbc64_t4",
+    );
     if plan_t4_b128.0 != 0 && attn_kbc64_t4.0 != 0 {
         Some(QsaPrefillKbc64T4Kernels {
             plan_t4_b128,
             attn_kbc64_t4,
             attn_kbc64_t4_bf16: (attn_kbc64_t4_bf16.0 != 0).then_some(attn_kbc64_t4_bf16),
+            attn_kbc64_t4_nvfp4: (attn_kbc64_t4_nvfp4.0 != 0).then_some(attn_kbc64_t4_nvfp4),
         })
     } else {
         None
@@ -673,9 +680,13 @@ pub struct QsaPrefillKbc64T4Args {
     pub a_scale_val: f32,
     pub local_kv_heads: u32,
     pub cap: u32,
+    /// Optional `128x4` UE4M3 block-scale destination when launching
+    /// `qwen4_qsa_prefill_attn_fp8_qkpv_nvfp4_kbc64_t4`.
+    pub out_scale_128x4: Option<DevicePtr>,
 }
 
-/// Launch `qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4` with 2-CTA/SM dynamic SMEM
+/// Launch `qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4` (or `_nvfp4_kbc64_t4` when
+/// `args.out_scale_128x4.is_some()`) with 2-CTA/SM dynamic SMEM
 /// (`QSA_PREFILL_KBC64_T4_SMEM` = `36,352 B`).
 pub fn launch_qsa_prefill_attn_kbc64_t4(
     gpu: &dyn GpuBackend,
@@ -699,7 +710,7 @@ pub fn launch_qsa_prefill_attn_kbc64_t4(
         args.local_kv_heads
     );
     let tiles = (args.rows as usize).div_ceil(QSA_PREFILL_T4_TILE_ROWS) as u32;
-    KernelLaunch::new(gpu, kernel)
+    let kl = KernelLaunch::new(gpu, kernel)
         .grid([tiles, args.local_kv_heads, 1])
         .block([QSA_PREFILL_KBC64_T4_THREADS, 1, 1])
         .shared_mem(QSA_PREFILL_KBC64_T4_SMEM as u32)
@@ -727,8 +738,11 @@ pub fn launch_qsa_prefill_attn_kbc64_t4(
         .arg_f32(args.out_scale_h1)
         .arg_ptr(args.a_scale_out)
         .arg_f32(args.a_scale_val)
-        .arg_u32(args.cap)
-        .launch(stream)
+        .arg_u32(args.cap);
+    match args.out_scale_128x4 {
+        Some(sc_ptr) => kl.arg_ptr(sc_ptr).launch(stream),
+        None => kl.launch(stream),
+    }
 }
 
 /// Per-sequence descriptor (`32 B`, 16-byte aligned) matching

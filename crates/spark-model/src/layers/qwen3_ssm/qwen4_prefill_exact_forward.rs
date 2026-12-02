@@ -83,6 +83,12 @@ impl Qwen3SsmLayer {
         mark("entry", stream);
         // ATLAS_QWEN4_PREFILL_FP8_ACT_AMAX_FUSED: the preparation reduces the
         // absmax the tensor-scale QKVZ projection below would read its rows for.
+        let fast = crate::layers::qwen4_fast_proj::selection()?;
+        let fp8_ssm = fast.ssm && crate::layers::qwen4_fast_proj::fp8_selection()?.ssm;
+        let fused_ba = fp8_ssm
+            && s.gates == Plan::GATES
+            && crate::layers::qwen4_fast_proj::fp8_tensor_scales()
+            && super::qwen4_ba_gemm::fused_act_selected();
         let amax_hand_off = {
             use crate::layers::qwen4_fast_proj as fp;
             crate::layers::qwen4_fp8_act_amax::Arm::enter(
@@ -92,6 +98,11 @@ impl Qwen3SsmLayer {
                     && fp::fp8_tensor_scales(),
             )?
         };
+        let skip_mixed_bf16 = crate::layers::qwen4_hyper::prefill_fused::SkipMixedBf16Arm::enter(
+            check.is_none()
+                && fused_ba
+                && crate::layers::qwen4_fast_proj::nvfp4::ba_nvfp4_ready(ctx.gpu),
+        );
         // The full-row GDN core reads only the packed rows in norm_output;
         // the check replays from the staged residual rows.
         let input = if check.is_some() {
@@ -107,15 +118,10 @@ impl Qwen3SsmLayer {
                 stream,
             )?
         };
+        drop(skip_mixed_bf16);
         mark("hc_prepare", stream);
         let deinterleaved = ctx.buffers.ssm_deinterleaved();
         let gates = ctx.buffers.ssm_gates();
-        let fast = crate::layers::qwen4_fast_proj::selection()?;
-        let fp8_ssm = fast.ssm && crate::layers::qwen4_fast_proj::fp8_selection()?.ssm;
-        let fused_ba = fp8_ssm
-            && s.gates == Plan::GATES
-            && crate::layers::qwen4_fast_proj::fp8_tensor_scales()
-            && super::qwen4_ba_gemm::fused_act_selected();
         let qkvz_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
             ctx.buffers.sizes().ssm_deinterleaved / (Plan::QKVZ * 2),
         );

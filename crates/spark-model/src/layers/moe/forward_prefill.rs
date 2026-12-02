@@ -220,10 +220,19 @@ impl MoeLayer {
         if sizes.moe_gate_scalars < rows * 4 {
             return Ok(None);
         }
-        let Some((a8_out, a8_scale_out)) =
-            crate::layers::qwen4_fast_proj::reserve_prequant_fp8_act_direct(ctx.gpu, rows, 2560)?
-        else {
-            return Ok(None);
+        let use_router_w4a4 = crate::layers::qwen4_fast_proj::nvfp4::router_w4a4_ready(ctx.gpu)
+            && ctx.config.num_experts.is_multiple_of(128)
+            && h.is_multiple_of(128);
+        let (a8_out, a8_scale_out) = if use_router_w4a4 {
+            (DevicePtr::NULL, DevicePtr::NULL)
+        } else {
+            let Some(pair) = crate::layers::qwen4_fast_proj::reserve_prequant_fp8_act_direct(
+                ctx.gpu, rows, 2560,
+            )?
+            else {
+                return Ok(None);
+            };
+            pair
         };
         let w4_in_base = ctx.buffers.expert_up_out();
         let (w4_xq, w4_xs, w4_xscale2) = w4_layout.input_ptrs(w4_in_base);
@@ -416,6 +425,7 @@ impl MoeLayer {
             crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
         }
         super::qwen4_prefill_compact::qwen4_moe_w4a4::direct_accum_reset();
+        crate::layers::qwen4_hyper::pending::reset_shared_out_mxfp8();
         let qwen4_compact_active =
             super::qwen4_prefill_compact::request_active(self.qwen4_compact.is_some());
         let is_ep_prefill_early =
@@ -531,6 +541,10 @@ impl MoeLayer {
         super::dump::dump_gate_input(ctx.gpu, stream, router_in, n, h)?;
         // 1. Gate GEMM: [N, H] × [H, num_experts] → [N, num_experts]
         let gate_logits = ctx.buffers.gate_logits();
+        let scratch = ctx.buffers.scratch();
+        let indices_dev = scratch;
+        let weights_dev = scratch.offset(total_expanded as usize * 4);
+        let mut router_topk_fused = false;
         if router_tk64 {
             use spark_runtime::kernel_args::KernelLaunch;
             KernelLaunch::new(ctx.gpu, self.router_bf16_tk64)
@@ -576,6 +590,59 @@ impl MoeLayer {
                 h,
                 stream,
             )?;
+        } else if num_tokens >= 1024
+            && let Some(ref nvfp4) = self.gate_nvfp4
+            && crate::layers::qwen4_fast_proj::nvfp4::router_w4a4_ready(ctx.gpu)
+            && (num_experts as usize).is_multiple_of(128)
+            && (h as usize).is_multiple_of(128)
+            && super::qwen4_prefill_compact::qwen4_moe_w4a4::w4a4_xq_ready(
+                router_in,
+                num_tokens,
+                ctx.buffers.expert_up_out(),
+            )
+            && let Ok(w4_mode) = super::qwen4_prefill_compact::w4a4_mode()
+            && let Ok(w4_layout) =
+                super::qwen4_prefill_compact::qwen4_moe_w4a4::W4a4ScratchLayout::for_rows(
+                    num_tokens,
+                    w4_mode,
+                    ctx.buffers.sizes().expert_up_out,
+                    ctx.buffers.sizes().expert_gate_out,
+                )
+        {
+            let (w4_xq, w4_xs, w4_xscale2) = w4_layout.input_ptrs(ctx.buffers.expert_up_out());
+            if self.correction_bias_dev.is_none()
+                && !super::dump::enabled()
+                && crate::layers::qwen4_fast_proj::nvfp4::try_launch_router_w4a4_topk_512_k10(
+                    ctx.gpu,
+                    w4_xq,
+                    w4_xs,
+                    w4_xscale2,
+                    nvfp4,
+                    indices_dev,
+                    weights_dev,
+                    num_tokens,
+                    num_experts as usize,
+                    h as usize,
+                    top_k,
+                    ctx.config.norm_topk_prob,
+                    stream,
+                )?
+            {
+                router_topk_fused = true;
+            } else {
+                crate::layers::qwen4_fast_proj::nvfp4::launch_router_w4a4_gemm(
+                    ctx.gpu,
+                    w4_xq,
+                    w4_xs,
+                    w4_xscale2,
+                    nvfp4,
+                    gate_logits,
+                    num_tokens,
+                    num_experts as usize,
+                    h as usize,
+                    stream,
+                )?;
+            }
         } else if num_tokens >= 1024
             && crate::layers::qwen4_fast_proj::fp8_tensor_scales()
             && let Some(ref nvfp4) = self.gate_nvfp4
@@ -652,7 +719,9 @@ impl MoeLayer {
             )?;
         }
         crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
-        super::dump::dump_gate_logits(ctx.gpu, stream, gate_logits, n, num_experts)?;
+        if !router_topk_fused {
+            super::dump::dump_gate_logits(ctx.gpu, stream, gate_logits, n, num_experts)?;
+        }
         prof_step!("gate_gemm");
         if let Some(deferred) = deferred_shared_w4a8.take() {
             self.fork_qwen4_shared_w4a8_overlap(deferred, ctx.gpu, stream)?;
@@ -662,40 +731,24 @@ impl MoeLayer {
         //    + correction bias (detected via `correction_bias_dev`);
         //    every other model takes the softmax path (no behavior
         //    change — this is additive).
-        let scratch = ctx.buffers.scratch();
-        let indices_dev = scratch;
-        let weights_dev = scratch.offset(total_expanded as usize * 4);
-        if let Some(bias) = self.correction_bias_dev {
-            ops::moe_topk_sigmoid_batched(
+        if !router_topk_fused {
+            if let Some(bias) = self.correction_bias_dev {
+                ops::moe_topk_sigmoid_batched(
+                    ctx.gpu,
+                    self.moe_topk_sigmoid_batched_k,
+                    gate_logits,
+                    bias,
+                    indices_dev,
+                    weights_dev,
+                    num_experts,
+                    top_k,
+                    ctx.config.norm_topk_prob,
+                    1.0,
+                    n,
+                    stream,
+                )?;
+            } else if !super::qwen4_topk_warp::try_launch(
                 ctx.gpu,
-                self.moe_topk_sigmoid_batched_k,
-                gate_logits,
-                bias,
-                indices_dev,
-                weights_dev,
-                num_experts,
-                top_k,
-                ctx.config.norm_topk_prob,
-                1.0,
-                n,
-                stream,
-            )?;
-        } else if !super::qwen4_topk_warp::try_launch(
-            ctx.gpu,
-            gate_logits,
-            indices_dev,
-            weights_dev,
-            num_experts,
-            top_k,
-            ctx.config.norm_topk_prob,
-            n,
-            stream,
-        )? {
-            // ATLAS_QWEN4_PREFILL_MOE_TOPK_WARP (default off) takes the branch above with the
-            // bit-identical warp-per-token twin; this is the shipping block-per-token kernel.
-            ops::moe_topk_softmax_batched(
-                ctx.gpu,
-                self.moe_topk_batched,
                 gate_logits,
                 indices_dev,
                 weights_dev,
@@ -704,7 +757,22 @@ impl MoeLayer {
                 ctx.config.norm_topk_prob,
                 n,
                 stream,
-            )?;
+            )? {
+                // ATLAS_QWEN4_PREFILL_MOE_TOPK_WARP (default off) takes the branch above with the
+                // bit-identical warp-per-token twin; this is the shipping block-per-token kernel.
+                ops::moe_topk_softmax_batched(
+                    ctx.gpu,
+                    self.moe_topk_batched,
+                    gate_logits,
+                    indices_dev,
+                    weights_dev,
+                    num_experts,
+                    top_k,
+                    ctx.config.norm_topk_prob,
+                    n,
+                    stream,
+                )?;
+            }
         }
         super::dump::dump_expert_ids(ctx.gpu, stream, indices_dev, weights_dev, n, top_k)?;
         prof_step!("topk");
@@ -862,18 +930,25 @@ impl MoeLayer {
         } else {
             spark_runtime::gpu::DevicePtr::NULL
         };
+        let shared_down_out = ctx.buffers.attn_output();
+        let shared_mxfp8 = slot_storage.is_mxfp4()
+            && crate::layers::qwen4_hyper::pending::take_shared_out_mxfp8(
+                shared_down_out,
+                num_tokens,
+            );
         let moe_combine = crate::layers::qwen4_hyper::pending::MoeCombine {
             slot_scales,
             slot_corrections,
             expert_out: expert_down_out,
             token_to_perm,
             topk_weights: weights_dev,
-            shared_out: ctx.buffers.attn_output(),
+            shared_out: shared_down_out,
             gate_input: input,
             shared_gate: self.weights.shared_expert_gate.weight,
             gate_scalars,
             topk: top_k,
             mxfp4: slot_storage.is_mxfp4(),
+            shared_mxfp8,
         };
         if has_shared
             && !is_ep_prefill

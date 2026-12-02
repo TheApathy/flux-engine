@@ -23,6 +23,7 @@ mod prefill_inject_launch;
 mod prefill_tile;
 mod prefill_upmix;
 mod prefill_upmix_roof;
+pub(crate) use prefill_upmix_roof::discard_dead_l2;
 mod prefill_upmix_roof_plan;
 
 pub struct Qwen4HyperConnection {

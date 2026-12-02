@@ -231,7 +231,20 @@ impl Qwen4QsaIndexer {
                 .weight
                 .offset(INDEX_HEADS as usize * INDEX_DIM as usize * hidden_size as usize * 2),
         };
-        if key_gemm_selected() {
+        if crate::layers::qwen4_fast_proj::nvfp4::try_bf16_proj_from_prequant_nvfp4(
+            gpu,
+            hidden,
+            0,
+            key_weight.weight,
+            projected,
+            rows,
+            INDEX_DIM as usize,
+            hidden_size as usize,
+            stream,
+            stream,
+        )? {
+            // Projected directly from upstream pre-quantized NVFP4 activations.
+        } else if key_gemm_selected() {
             // One cuBLASLt GEMM instead of a GEMV block per row (which re-reads
             // the 128x2560 key weight once per row). Not bit-exact.
             spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
@@ -280,29 +293,59 @@ impl Qwen4QsaIndexer {
             && rotary_dim == 64
             && INDEX_DIM == 128
         {
-            static POOL_FUSED_K: std::sync::OnceLock<Result<KernelHandle, String>> =
+            static POOL_FREQ_FUSED_K: std::sync::OnceLock<Option<KernelHandle>> =
                 std::sync::OnceLock::new();
-            let pool_fused_k = POOL_FUSED_K
-                .get_or_init(|| {
-                    gpu.kernel("qwen4_qsa_tile", "qwen4_qsa_pool_norm_rope_store_fused")
-                        .map_err(|e| e.to_string())
-                })
-                .clone()
-                .map_err(|e| anyhow::anyhow!("QSA fused pool kernel unavailable: {e}"))?;
-            KernelLaunch::new(gpu, pool_fused_k)
-                .grid([groups.div_ceil(4) as u32, 1, 1])
-                .block([128, 1, 1])
-                .arg_ptr(projected)
-                .arg_ptr(self.k_norm.weight)
-                .arg_ptr(cache.compressed_keys)
-                .arg_ptr(cache.raw_ring)
-                .arg_ptr(meta.positions)
-                .arg_ptr(meta.slot)
-                .arg_u32(groups as u32)
-                .arg_u32(cache.block_size as u32)
-                .arg_f32(eps)
-                .arg_f32(rope_theta)
-                .launch(stream)?;
+            let pool_freq_k = *POOL_FREQ_FUSED_K.get_or_init(|| {
+                let handle = crate::layers::try_kernel(
+                    gpu,
+                    "qwen4_qsa_tile",
+                    "qwen4_qsa_pool_norm_rope_store_freq_fused",
+                );
+                (handle.0 != 0).then_some(handle)
+            });
+            if let Some(pool_freq_k) = pool_freq_k {
+                let freq = crate::layers::qwen4_attn_prep::freq_table(
+                    gpu, rotary_dim, rope_theta, stream,
+                )?;
+                KernelLaunch::new(gpu, pool_freq_k)
+                    .grid([groups.div_ceil(4) as u32, 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(projected)
+                    .arg_ptr(self.k_norm.weight)
+                    .arg_ptr(cache.compressed_keys)
+                    .arg_ptr(cache.raw_ring)
+                    .arg_ptr(meta.positions)
+                    .arg_ptr(meta.slot)
+                    .arg_ptr(freq)
+                    .arg_u32(groups as u32)
+                    .arg_u32(cache.block_size as u32)
+                    .arg_f32(eps)
+                    .launch(stream)?;
+            } else {
+                static POOL_FUSED_K: std::sync::OnceLock<Result<KernelHandle, String>> =
+                    std::sync::OnceLock::new();
+                let pool_fused_k = POOL_FUSED_K
+                    .get_or_init(|| {
+                        gpu.kernel("qwen4_qsa_tile", "qwen4_qsa_pool_norm_rope_store_fused")
+                            .map_err(|e| e.to_string())
+                    })
+                    .clone()
+                    .map_err(|e| anyhow::anyhow!("QSA fused pool kernel unavailable: {e}"))?;
+                KernelLaunch::new(gpu, pool_fused_k)
+                    .grid([groups.div_ceil(4) as u32, 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(projected)
+                    .arg_ptr(self.k_norm.weight)
+                    .arg_ptr(cache.compressed_keys)
+                    .arg_ptr(cache.raw_ring)
+                    .arg_ptr(meta.positions)
+                    .arg_ptr(meta.slot)
+                    .arg_u32(groups as u32)
+                    .arg_u32(cache.block_size as u32)
+                    .arg_f32(eps)
+                    .arg_f32(rope_theta)
+                    .launch(stream)?;
+            }
             if tail_rows > 0 {
                 KernelLaunch::new(gpu, self.stage_prefill_raw)
                     .grid([tail_rows as u32, 1, 1])

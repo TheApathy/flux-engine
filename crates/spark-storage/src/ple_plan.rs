@@ -242,12 +242,142 @@ const SHARD_SHIFT: u32 = 40;
 struct PlanFastScratch {
     table: Vec<(u64, u32)>,
     touched: Vec<u32>,
+    counts: Vec<u32>,
+    selection_read: Vec<u32>,
+    selection_meta: Vec<(u16, f32)>,
+    cursor: Vec<u32>,
+}
+
+impl PlanFastScratch {
+    const fn new() -> Self {
+        Self {
+            table: Vec::new(),
+            touched: Vec::new(),
+            counts: Vec::new(),
+            selection_read: Vec::new(),
+            selection_meta: Vec::new(),
+            cursor: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        for &slot in &self.touched {
+            self.table[slot as usize].0 = u64::MAX;
+        }
+        self.touched.clear();
+        self.counts.clear();
+        self.selection_read.clear();
+        self.selection_meta.clear();
+        self.cursor.clear();
+    }
+}
+
+static PLAN_SCRATCH_POOL: std::sync::Mutex<Vec<PlanFastScratch>> =
+    std::sync::Mutex::new(Vec::new());
+type PlanVecTriple = (Vec<(usize, usize)>, Vec<u32>, Vec<PlanWaiter>);
+static PLAN_VEC_POOL: std::sync::Mutex<Vec<PlanVecTriple>> = std::sync::Mutex::new(Vec::new());
+
+/// Returns a consumed [`ReadPlan`]'s backing vectors to the cross-thread pool
+/// so multi-megabyte `waiters` buffers never trigger runtime `mmap`/THP stalls.
+pub fn recycle_plan(mut plan: ReadPlan) {
+    plan.keys.clear();
+    plan.offsets.clear();
+    plan.waiters.clear();
+    let mut pool = PLAN_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < 4 {
+        pool.push((plan.keys, plan.offsets, plan.waiters));
+    }
+}
+
+struct PlanScratchLease(Option<PlanFastScratch>);
+
+impl PlanScratchLease {
+    fn acquire() -> Self {
+        let scratch = PLAN_SCRATCH_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(PlanFastScratch::new);
+        Self(Some(scratch))
+    }
+
+    fn get_mut(&mut self) -> &mut PlanFastScratch {
+        self.0.as_mut().expect("PlanScratchLease active")
+    }
+}
+
+impl Drop for PlanScratchLease {
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.0.take() {
+            scratch.reset();
+            let mut pool = PLAN_SCRATCH_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 8 {
+                pool.push(scratch);
+            }
+        }
+    }
+}
+
+/// Physically faults one `PlanFastScratch` and one [`ReadPlan`] vector triple
+/// in the cross-thread pools for up to `max_selections` PLE selections at model
+/// load time (before UMA KV cache allocation), eliminating runtime `mmap` and
+/// Transparent Huge Page direct-compaction stalls during prefill TTFT.
+pub fn prewarm_plan_scratch(max_selections: usize) {
+    let capacity = (2 * max_selections).next_power_of_two().max(64);
+    let half_plus = max_selections / 2 + 1;
+    let mut lease = PlanScratchLease::acquire();
+    let s = lease.get_mut();
+    if s.table.len() < capacity {
+        s.table.resize(capacity, (u64::MAX, 0));
+    }
+    if s.touched.capacity() < half_plus {
+        s.touched.resize(half_plus, 0);
+        s.touched.clear();
+    }
+    if s.counts.capacity() < half_plus {
+        s.counts.resize(half_plus, 0);
+        s.counts.clear();
+    }
+    if s.selection_read.capacity() < max_selections {
+        s.selection_read.resize(max_selections, 0);
+        s.selection_read.clear();
+    }
+    if s.selection_meta.capacity() < max_selections {
+        s.selection_meta.resize(max_selections, (0, 0.0));
+        s.selection_meta.clear();
+    }
+    if s.cursor.capacity() < half_plus {
+        s.cursor.resize(half_plus, 0);
+        s.cursor.clear();
+    }
+    drop(lease);
+
+    let key_cap = max_selections / 8 + 1;
+    let has_vecs = !PLAN_VEC_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty();
+    if !has_vecs {
+        recycle_plan(ReadPlan {
+            granularity: ReadGranularity::Sector,
+            keys: vec![(0, 0); key_cap],
+            offsets: vec![0; key_cap + 1],
+            waiters: vec![
+                PlanWaiter {
+                    request_index: 0,
+                    record_offset: 0,
+                    scale2: 0.0,
+                };
+                max_selections
+            ],
+        });
+    }
 }
 
 /// [`plan_reference`]'s plan, built with an open-addressing table and flat
 /// waiter arrays (two passes over the selections, no per-key allocation).
-/// Reuses the open-addressing table via `thread_local!` and resets only
-/// touched slots so per-chunk calls avoid multi-megabyte mmap/page-fault/munmap.
+/// Reuses scratch buffers across OS threads via `PLAN_SCRATCH_POOL` and resets
+/// only touched slots so per-chunk helper threads avoid `mmap`/page-fault/`munmap`.
 pub fn plan_fast(
     selections: &[(usize, usize)],
     shard_rows: &[usize],
@@ -261,85 +391,83 @@ pub fn plan_fast(
     let capacity = (2 * n).next_power_of_two().max(64);
     let bits = capacity.trailing_zeros();
     let mask = capacity - 1;
-    let mut keys = Vec::<(usize, usize)>::with_capacity(n / 2 + 1);
-    let mut counts = Vec::<u32>::with_capacity(n / 2 + 1);
-    let mut selection_read = Vec::<u32>::with_capacity(n);
-    let mut selection_meta = Vec::<(u16, f32)>::with_capacity(n);
+    let (mut keys, mut offsets, mut waiters) = PLAN_VEC_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_else(|| {
+            (
+                Vec::with_capacity(n / 8 + 1),
+                Vec::with_capacity(n / 8 + 2),
+                Vec::with_capacity(n),
+            )
+        });
+    keys.clear();
+    offsets.clear();
 
-    thread_local! {
-        static SCRATCH: std::cell::RefCell<PlanFastScratch> = const {
-            std::cell::RefCell::new(PlanFastScratch {
-                table: Vec::new(),
-                touched: Vec::new(),
-            })
-        };
+    let mut lease = PlanScratchLease::acquire();
+    let s = lease.get_mut();
+    if s.table.len() < capacity {
+        s.table.resize(capacity, (u64::MAX, 0));
+    }
+    if s.selection_read.capacity() < n {
+        s.selection_read.reserve(n - s.selection_read.len());
+    }
+    if s.selection_meta.capacity() < n {
+        s.selection_meta.reserve(n - s.selection_meta.len());
     }
 
-    SCRATCH.with(|cell| -> Result<(), String> {
-        let s = &mut *cell.borrow_mut();
-        for &slot in &s.touched {
-            s.table[slot as usize].0 = u64::MAX;
+    for &(shard, row) in selections {
+        let scale2 = validate(shard_rows, shard_scale2, shard, row)?;
+        let key = read_key(granularity, row);
+        if shard >= 1 << (64 - SHARD_SHIFT - 1) || key >= 1 << SHARD_SHIFT {
+            return Err(format!(
+                "PLE read key out of range: shard {shard} key {key}"
+            ));
         }
-        s.touched.clear();
-        if s.table.len() < capacity {
-            s.table.resize(capacity, (u64::MAX, 0));
-        }
-        for &(shard, row) in selections {
-            let scale2 = validate(shard_rows, shard_scale2, shard, row)?;
-            let key = read_key(granularity, row);
-            if shard >= 1 << (64 - SHARD_SHIFT - 1) || key >= 1 << SHARD_SHIFT {
-                return Err(format!(
-                    "PLE read key out of range: shard {shard} key {key}"
-                ));
+        let packed = ((shard as u64) << SHARD_SHIFT) | (key as u64);
+        let mut slot = (packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize;
+        let index = loop {
+            let (held, idx) = s.table[slot];
+            if held == packed {
+                break idx;
             }
-            let packed = ((shard as u64) << SHARD_SHIFT) | (key as u64);
-            let mut slot = (packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - bits)) as usize;
-            let index = loop {
-                let (held, idx) = s.table[slot];
-                if held == packed {
-                    break idx;
-                }
-                if held == u64::MAX {
-                    let index = keys.len() as u32;
-                    s.table[slot] = (packed, index);
-                    s.touched.push(slot as u32);
-                    keys.push((shard, key));
-                    counts.push(0);
-                    break index;
-                }
-                slot = (slot + 1) & mask;
-            };
-            counts[index as usize] += 1;
-            selection_read.push(index);
-            selection_meta.push((record_offset(granularity, row) as u16, scale2));
-        }
-        for &slot in &s.touched {
-            s.table[slot as usize].0 = u64::MAX;
-        }
-        s.touched.clear();
-        Ok(())
-    })?;
+            if held == u64::MAX {
+                let index = keys.len() as u32;
+                s.table[slot] = (packed, index);
+                s.touched.push(slot as u32);
+                keys.push((shard, key));
+                s.counts.push(0);
+                break index;
+            }
+            slot = (slot + 1) & mask;
+        };
+        s.counts[index as usize] += 1;
+        s.selection_read.push(index);
+        s.selection_meta
+            .push((record_offset(granularity, row) as u16, scale2));
+    }
 
-    let mut offsets = Vec::with_capacity(keys.len() + 1);
+    offsets.reserve(keys.len() + 1);
     let mut total = 0u32;
     offsets.push(0u32);
-    for &count in &counts {
+    for &count in &s.counts {
         total += count;
         offsets.push(total);
     }
-    let mut cursor: Vec<u32> = offsets[..keys.len()].to_vec();
-    let mut waiters = vec![
+    s.cursor.extend_from_slice(&offsets[..keys.len()]);
+    waiters.resize(
+        n,
         PlanWaiter {
             request_index: 0,
             record_offset: 0,
             scale2: 0.0,
-        };
-        n
-    ];
+        },
+    );
     for (request_index, (&read, &(record_offset, scale2))) in
-        selection_read.iter().zip(&selection_meta).enumerate()
+        s.selection_read.iter().zip(&s.selection_meta).enumerate()
     {
-        let at = &mut cursor[read as usize];
+        let at = &mut s.cursor[read as usize];
         waiters[*at as usize] = PlanWaiter {
             request_index: request_index as u32,
             record_offset,
@@ -415,15 +543,21 @@ pub fn resolve_mode(
     }
 }
 
-/// `ATLAS_PLE_READ_RINGS`: absent, empty or `1` = one ring (off), `2` or `4` =
-/// that many io_uring rings, each drained by its own thread (planned and
-/// sector reads only). Exact values, as `ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH`.
+/// `ATLAS_PLE_READ_RINGS`: absent, empty or `1` = one ring (off), `2`, `4`,
+/// `8`, `12` or `16` = that many io_uring rings, each drained by its own
+/// thread (planned and sector reads only). Exact values, as
+/// `ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH`.
 pub fn parse_rings(name: &str, value: Option<&str>) -> Result<usize, String> {
     match value {
         None | Some("") | Some("1") => Ok(1),
         Some("2") => Ok(2),
         Some("4") => Ok(4),
-        Some(other) => Err(format!("{name} must be absent, 1, 2 or 4; got {other:?}")),
+        Some("8") => Ok(8),
+        Some("12") => Ok(12),
+        Some("16") => Ok(16),
+        Some(other) => Err(format!(
+            "{name} must be absent, 1, 2, 4, 8, 12 or 16; got {other:?}"
+        )),
     }
 }
 
@@ -732,7 +866,10 @@ mod tests {
         assert_eq!(parse_rings("R", Some("1")), Ok(1));
         assert_eq!(parse_rings("R", Some("2")), Ok(2));
         assert_eq!(parse_rings("R", Some("4")), Ok(4));
-        for bad in ["0", "3", "8", " 2", "two"] {
+        assert_eq!(parse_rings("R", Some("8")), Ok(8));
+        assert_eq!(parse_rings("R", Some("12")), Ok(12));
+        assert_eq!(parse_rings("R", Some("16")), Ok(16));
+        for bad in ["0", "3", "6", "32", " 2", "two"] {
             assert!(parse_rings("R", Some(bad)).is_err(), "{bad}");
         }
         use ReadMode::*;

@@ -152,26 +152,41 @@ __device__ __forceinline__ void decode_slot8_mxfp4_acc_ws(uint32_t p4, float ws,
 #endif
 }
 
-template <bool kFullUnroll = false, bool kDiscardSlots = false>
+template <bool kFullUnroll = false, bool kDiscardSlots = false, bool kSharedMxfp8 = false>
 __device__ __forceinline__ void moe_form_rows_mxfp4(const MoeRows& m, const float* gate_scalars, int row0,
                                                     unsigned int num_tokens) {
     const int r = (int)(threadIdx.x >> 5);
     const int lane = (int)(threadIdx.x & 31);
     const int t = row0 + r;
     if (r >= kMoeRows || t >= (int)num_tokens) return;
+    auto ld_cs_u32 = [](const void* ptr) -> uint32_t {
+        uint32_t v;
+        asm volatile("ld.global.cs.u32 %0, [%1];\n" : "=r"(v) : "l"(ptr));
+        return v;
+    };
     const uint64_t pol = policy_evict_first();
     const uint64_t keep_pol = policy_evict_last();
-    const float gate = gate_scalars[t];
+    const float gate = __uint_as_float(ld_cs_u32(&gate_scalars[t]));
     const __nv_bfloat16* sh_row = m.shared_out + (size_t)t * kHidden;
+    const uint8_t* sh_q_row = reinterpret_cast<const uint8_t*>(m.shared_out) + (size_t)t * kHidden;
+    const uint32_t sh_s_word =
+        (kSharedMxfp8 && lane < (kMxScalesPerRow / 4))
+            ? ld_cs_u32(
+                  &reinterpret_cast<const uint32_t*>(
+                      reinterpret_cast<const uint8_t*>(m.shared_out) + (size_t)num_tokens * kHidden +
+                      (size_t)t * kMxScalesPerRow)[lane])
+            : 0u;
     __nv_bfloat16* out_row = m.out + (size_t)t * kHidden;
-    const int my_perm = (lane < kTopk) ? m.token_to_perm[(size_t)t * kTopk + lane] : 0;
-    const float my_w = (lane < kTopk) ? m.topk_weights[(size_t)t * kTopk + lane] : 0.0f;
+    const int my_perm =
+        (lane < kTopk) ? static_cast<int>(ld_cs_u32(&m.token_to_perm[(size_t)t * kTopk + lane])) : 0;
+    const float my_w =
+        (lane < kTopk) ? __uint_as_float(ld_cs_u32(&m.topk_weights[(size_t)t * kTopk + lane])) : 0.0f;
     uint32_t s_word[kTopk];
 #pragma unroll
     for (int k = 0; k < kTopk; ++k) {
         const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
         s_word[k] = (lane < (kMxScalesPerRow / 4))
-                        ? reinterpret_cast<const uint32_t*>(m.slot_scales + sk * kMxScalesPerRow)[lane]
+                        ? ld_cs_u32(&reinterpret_cast<const uint32_t*>(m.slot_scales + sk * kMxScalesPerRow)[lane])
                         : 0u;
     }
     const int byte_shift = ((lane >> 1) & 3) * 8;
@@ -180,8 +195,13 @@ __device__ __forceinline__ void moe_form_rows_mxfp4(const MoeRows& m, const floa
         const int h0 = (u * 32 + lane) * 16;
         const int word_lane = u * 4 + (lane >> 3);
         Vec8 sh0, sh1, out0, out1;
-        sh0.raw = load_row16_stream<false>(sh_row + h0, pol);
-        sh1.raw = load_row16_stream<false>(sh_row + h0 + 8, pol);
+        uint4 q_sh;
+        if constexpr (kSharedMxfp8) {
+            q_sh = load_row16_stream<false>(reinterpret_cast<const __nv_bfloat16*>(sh_q_row + h0), pol);
+        } else {
+            sh0.raw = load_row16_stream<false>(sh_row + h0, pol);
+            sh1.raw = load_row16_stream<false>(sh_row + h0 + 8, pol);
+        }
         float acc0[8], acc1[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
@@ -226,18 +246,47 @@ __device__ __forceinline__ void moe_form_rows_mxfp4(const MoeRows& m, const floa
                 }
             }
         }
-        const __nv_bfloat162* sh0_p = reinterpret_cast<const __nv_bfloat162*>(&sh0);
-        const __nv_bfloat162* sh1_p = reinterpret_cast<const __nv_bfloat162*>(&sh1);
         __nv_bfloat162* out0_p = reinterpret_cast<__nv_bfloat162*>(&out0);
         __nv_bfloat162* out1_p = reinterpret_cast<__nv_bfloat162*>(&out1);
+        if constexpr (kSharedMxfp8) {
+            const uint32_t sh_e = (__shfl_sync(0xffffffffu, sh_s_word, word_lane) >> byte_shift) & 0xffu;
+            const float sh_ws = gate * __uint_as_float(sh_e << 23);
+            const uint32_t sh_w[4] = {q_sh.x, q_sh.y, q_sh.z, q_sh.w};
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const float2 s0 = __bfloat1622float2(sh0_p[j]);
-            const float2 s1 = __bfloat1622float2(sh1_p[j]);
-            const float2 o0 = __bfloat1622float2(__floats2bfloat162_rn(acc0[2 * j], acc0[2 * j + 1]));
-            const float2 o1 = __bfloat1622float2(__floats2bfloat162_rn(acc1[2 * j], acc1[2 * j + 1]));
-            out0_p[j] = __floats2bfloat162_rn(o0.x + gate * s0.x, o0.y + gate * s0.y);
-            out1_p[j] = __floats2bfloat162_rn(o1.x + gate * s1.x, o1.y + gate * s1.y);
+            for (int w = 0; w < 2; ++w) {
+                const __half2_raw lo0 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w] & 0xffffu), __NV_E4M3);
+                const __half2_raw hi0 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w] >> 16), __NV_E4M3);
+                const __half2_raw lo1 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w + 2] & 0xffffu), __NV_E4M3);
+                const __half2_raw hi1 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w + 2] >> 16), __NV_E4M3);
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&lo0));
+                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&hi0));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&lo1));
+                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&hi1));
+                const float2 o0a = __bfloat1622float2(__floats2bfloat162_rn(acc0[4 * w + 0], acc0[4 * w + 1]));
+                const float2 o0b = __bfloat1622float2(__floats2bfloat162_rn(acc0[4 * w + 2], acc0[4 * w + 3]));
+                const float2 o1a = __bfloat1622float2(__floats2bfloat162_rn(acc1[4 * w + 0], acc1[4 * w + 1]));
+                const float2 o1b = __bfloat1622float2(__floats2bfloat162_rn(acc1[4 * w + 2], acc1[4 * w + 3]));
+                out0_p[2 * w + 0] = __floats2bfloat162_rn(o0a.x + sh_ws * a0.x, o0a.y + sh_ws * a0.y);
+                out0_p[2 * w + 1] = __floats2bfloat162_rn(o0b.x + sh_ws * b0.x, o0b.y + sh_ws * b0.y);
+                out1_p[2 * w + 0] = __floats2bfloat162_rn(o1a.x + sh_ws * a1.x, o1a.y + sh_ws * a1.y);
+                out1_p[2 * w + 1] = __floats2bfloat162_rn(o1b.x + sh_ws * b1.x, o1b.y + sh_ws * b1.y);
+            }
+        } else {
+            const __nv_bfloat162* sh0_p = reinterpret_cast<const __nv_bfloat162*>(&sh0);
+            const __nv_bfloat162* sh1_p = reinterpret_cast<const __nv_bfloat162*>(&sh1);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 s0 = __bfloat1622float2(sh0_p[j]);
+                const float2 s1 = __bfloat1622float2(sh1_p[j]);
+                const float2 o0 = __bfloat1622float2(__floats2bfloat162_rn(acc0[2 * j], acc0[2 * j + 1]));
+                const float2 o1 = __bfloat1622float2(__floats2bfloat162_rn(acc1[2 * j], acc1[2 * j + 1]));
+                out0_p[j] = __floats2bfloat162_rn(o0.x + gate * s0.x, o0.y + gate * s0.y);
+                out1_p[j] = __floats2bfloat162_rn(o1.x + gate * s1.x, o1.y + gate * s1.y);
+            }
         }
         store_row16_stream(out_row + h0, out0.raw, keep_pol);
         store_row16_stream(out_row + h0 + 8, out1.raw, keep_pol);
@@ -513,7 +562,7 @@ qwen4_hc_moe_rows_mx_gatepre(
                                  gate_scalars, num_tokens);
 }
 
-extern "C" __global__ void __launch_bounds__(kThreads, 1)
+extern "C" __global__ void __launch_bounds__(kThreads, 2)
 qwen4_hc_moe_rows_mxfp4_gatepre(
     __nv_bfloat16* __restrict__ moe_rows,
     const uint8_t* __restrict__ expert_output,
@@ -530,6 +579,240 @@ qwen4_hc_moe_rows_mxfp4_gatepre(
         __trap();
     }
     const MoeRows m{expert_output, slot_scales, token_to_perm, topk_weights, shared_out, nullptr, nullptr, moe_rows};
-    moe_form_rows_mxfp4<false, true>(m, gate_scalars, (int)blockIdx.x * kMoeRows, num_tokens);
+    moe_form_rows_mxfp4<true, true>(m, gate_scalars, (int)blockIdx.x * kMoeRows, num_tokens);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, 2)
+qwen4_hc_moe_rows_mxfp4_shfp8_gatepre(
+    __nv_bfloat16* __restrict__ moe_rows,
+    const uint8_t* __restrict__ expert_output,
+    const uint8_t* __restrict__ slot_scales,
+    const int* __restrict__ token_to_perm,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_scalars,
+    unsigned int num_tokens,
+    unsigned int hidden_size,
+    unsigned int topk) {
+    if (hidden_size != kHidden || topk != kTopk ||
+        slot_scales == nullptr || ((reinterpret_cast<uintptr_t>(slot_scales) & 3u) != 0u)) {
+        __trap();
+    }
+    const MoeRows m{expert_output, slot_scales, token_to_perm, topk_weights, shared_out, nullptr, nullptr, moe_rows};
+    moe_form_rows_mxfp4<true, true, true>(m, gate_scalars, (int)blockIdx.x * kMoeRows, num_tokens);
+}
+
+namespace {
+
+template <bool kSharedMxfp8>
+__device__ __forceinline__ void combine_inject_saved_mxfp4_gatepre_impl(
+    __nv_bfloat16* __restrict__ hyper,
+    const __nv_bfloat16* __restrict__ residual,
+    const uint8_t* __restrict__ expert_output,
+    const uint8_t* __restrict__ slot_scales,
+    const int* __restrict__ token_to_perm,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_scalars,
+    unsigned int num_tokens,
+    unsigned int hidden_size,
+    unsigned int hc_count,
+    unsigned int topk) {
+    if (hidden_size != kHidden || hc_count != kStreams || topk != kTopk ||
+        slot_scales == nullptr || ((reinterpret_cast<uintptr_t>(slot_scales) & 3u) != 0u)) {
+        __trap();
+    }
+    const int r = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int t = static_cast<int>(blockIdx.x) * kMoeRows + r;
+    if (r >= kMoeRows || t >= static_cast<int>(num_tokens)) return;
+    const uint64_t pol = policy_evict_first();
+    const float gate = gate_scalars[t];
+    const __nv_bfloat16* sh_row = shared_out + static_cast<size_t>(t) * kHidden;
+    const uint8_t* sh_q_row = reinterpret_cast<const uint8_t*>(shared_out) + static_cast<size_t>(t) * kHidden;
+    const uint32_t sh_s_word =
+        (kSharedMxfp8 && lane < (kMxScalesPerRow / 4))
+            ? reinterpret_cast<const uint32_t*>(
+                  reinterpret_cast<const uint8_t*>(shared_out) + static_cast<size_t>(num_tokens) * kHidden +
+                  static_cast<size_t>(t) * kMxScalesPerRow)[lane]
+            : 0u;
+    const size_t row_base = static_cast<size_t>(t) * kWidth;
+    float sc_inj[kStreams];
+#pragma unroll
+    for (int s = 0; s < kStreams; ++s) {
+        sc_inj[s] = __bfloat162float(residual[row_base + (kWidth - kStreams) + s]);
+    }
+    const int my_perm = (lane < kTopk) ? token_to_perm[static_cast<size_t>(t) * kTopk + lane] : 0;
+    const float my_w = (lane < kTopk) ? topk_weights[static_cast<size_t>(t) * kTopk + lane] : 0.0f;
+    uint32_t s_word[kTopk];
+#pragma unroll
+    for (int k = 0; k < kTopk; ++k) {
+        const size_t sk = static_cast<size_t>(static_cast<uint32_t>(__shfl_sync(0xffffffffu, my_perm, k)));
+        s_word[k] = (lane < (kMxScalesPerRow / 4))
+                        ? reinterpret_cast<const uint32_t*>(slot_scales + sk * kMxScalesPerRow)[lane]
+                        : 0u;
+    }
+    const int byte_shift = ((lane >> 1) & 3) * 8;
+#pragma unroll 1
+    for (int u = 0; u < 5; ++u) {
+        const int h0 = (u * 32 + lane) * 16;
+        const int word_lane = u * 4 + (lane >> 3);
+        Vec8 sh0, sh1;
+        uint4 q_sh;
+        if constexpr (kSharedMxfp8) {
+            q_sh = load_row16_stream<false>(reinterpret_cast<const __nv_bfloat16*>(sh_q_row + h0), pol);
+        } else {
+            sh0.raw = load_row16_stream<false>(sh_row + h0, pol);
+            sh1.raw = load_row16_stream<false>(sh_row + h0 + 8, pol);
+        }
+        float acc0[8], acc1[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            acc0[i] = 0.0f;
+            acc1[i] = 0.0f;
+        }
+        uint2 raw[kTopk];
+#pragma unroll
+        for (int k = 0; k < kTopk; ++k) {
+            const size_t sk = static_cast<size_t>(static_cast<uint32_t>(__shfl_sync(0xffffffffu, my_perm, k)));
+            raw[k] = load_row8_stream(expert_output + sk * (kHidden / 2) + (h0 >> 1), pol);
+        }
+#pragma unroll
+        for (int k = 0; k < kTopk; ++k) {
+            const uint32_t ek = (__shfl_sync(0xffffffffu, s_word[k], word_lane) >> byte_shift) & 0xffu;
+            const float wk = __shfl_sync(0xffffffffu, my_w, k);
+            const float ws = wk * __uint_as_float(ek << 23);
+            decode_slot8_mxfp4_acc_ws(raw[k].x, ws, acc0);
+            decode_slot8_mxfp4_acc_ws(raw[k].y, ws, acc1);
+        }
+        float2 c0[4], c1[4];
+        if constexpr (kSharedMxfp8) {
+            const uint32_t sh_e = (__shfl_sync(0xffffffffu, sh_s_word, word_lane) >> byte_shift) & 0xffu;
+            const float sh_ws = gate * __uint_as_float(sh_e << 23);
+            const uint32_t sh_w[4] = {q_sh.x, q_sh.y, q_sh.z, q_sh.w};
+#pragma unroll
+            for (int w = 0; w < 2; ++w) {
+                const __half2_raw lo0 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w] & 0xffffu), __NV_E4M3);
+                const __half2_raw hi0 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w] >> 16), __NV_E4M3);
+                const __half2_raw lo1 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w + 2] & 0xffffu), __NV_E4M3);
+                const __half2_raw hi1 =
+                    __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(sh_w[w + 2] >> 16), __NV_E4M3);
+                const float2 a0 = __half22float2(*reinterpret_cast<const __half2*>(&lo0));
+                const float2 b0 = __half22float2(*reinterpret_cast<const __half2*>(&hi0));
+                const float2 a1 = __half22float2(*reinterpret_cast<const __half2*>(&lo1));
+                const float2 b1 = __half22float2(*reinterpret_cast<const __half2*>(&hi1));
+                const float2 o0a = __bfloat1622float2(__floats2bfloat162_rn(acc0[4 * w + 0], acc0[4 * w + 1]));
+                const float2 o0b = __bfloat1622float2(__floats2bfloat162_rn(acc0[4 * w + 2], acc0[4 * w + 3]));
+                const float2 o1a = __bfloat1622float2(__floats2bfloat162_rn(acc1[4 * w + 0], acc1[4 * w + 1]));
+                const float2 o1b = __bfloat1622float2(__floats2bfloat162_rn(acc1[4 * w + 2], acc1[4 * w + 3]));
+                c0[2 * w + 0] = __bfloat1622float2(__floats2bfloat162_rn(o0a.x + sh_ws * a0.x, o0a.y + sh_ws * a0.y));
+                c0[2 * w + 1] = __bfloat1622float2(__floats2bfloat162_rn(o0b.x + sh_ws * b0.x, o0b.y + sh_ws * b0.y));
+                c1[2 * w + 0] = __bfloat1622float2(__floats2bfloat162_rn(o1a.x + sh_ws * a1.x, o1a.y + sh_ws * a1.y));
+                c1[2 * w + 1] = __bfloat1622float2(__floats2bfloat162_rn(o1b.x + sh_ws * b1.x, o1b.y + sh_ws * b1.y));
+            }
+        } else {
+            const __nv_bfloat162* sh0_p = reinterpret_cast<const __nv_bfloat162*>(&sh0);
+            const __nv_bfloat162* sh1_p = reinterpret_cast<const __nv_bfloat162*>(&sh1);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 s0 = __bfloat1622float2(sh0_p[j]);
+                const float2 s1 = __bfloat1622float2(sh1_p[j]);
+                const float2 o0 = __bfloat1622float2(__floats2bfloat162_rn(acc0[2 * j], acc0[2 * j + 1]));
+                const float2 o1 = __bfloat1622float2(__floats2bfloat162_rn(acc1[2 * j], acc1[2 * j + 1]));
+                c0[j] = __bfloat1622float2(__floats2bfloat162_rn(o0.x + gate * s0.x, o0.y + gate * s0.y));
+                c1[j] = __bfloat1622float2(__floats2bfloat162_rn(o1.x + gate * s1.x, o1.y + gate * s1.y));
+            }
+        }
+#pragma unroll
+        for (int s = 0; s < kStreams; ++s) {
+            const float scale = sc_inj[s];
+            __nv_bfloat16* hp = hyper + row_base + static_cast<size_t>(s) * kHidden + h0;
+            Vec8 h0_v, h1_v;
+            h0_v.raw = *reinterpret_cast<const uint4*>(hp);
+            h1_v.raw = *reinterpret_cast<const uint4*>(hp + 8);
+            __nv_bfloat162* h0_p = reinterpret_cast<__nv_bfloat162*>(&h0_v);
+            __nv_bfloat162* h1_p = reinterpret_cast<__nv_bfloat162*>(&h1_v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const float2 old0 = __bfloat1622float2(h0_p[j]);
+                const float2 old1 = __bfloat1622float2(h1_p[j]);
+                h0_p[j] = __floats2bfloat162_rn(old0.x + c0[j].x * scale, old0.y + c0[j].y * scale);
+                h1_p[j] = __floats2bfloat162_rn(old1.x + c1[j].x * scale, old1.y + c1[j].y * scale);
+            }
+            *reinterpret_cast<uint4*>(hp) = h0_v.raw;
+            *reinterpret_cast<uint4*>(hp + 8) = h1_v.raw;
+        }
+    }
+    if ((reinterpret_cast<uintptr_t>(expert_output) & 127u) == 0u) {
+        __syncwarp();
+        int dlane;
+        asm volatile("mov.u32 %0, %%laneid;\n" : "=r"(dlane));
+#pragma unroll
+        for (int k = 0; k < kTopk; ++k) {
+            const size_t sk = static_cast<size_t>(static_cast<uint32_t>(__shfl_sync(0xffffffffu, my_perm, k)));
+            if (dlane < 10) {
+                const unsigned char* p = expert_output + sk * (kHidden / 2) + static_cast<size_t>(dlane) * 128;
+                asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+            }
+        }
+    }
+    if constexpr (kSharedMxfp8) {
+        if ((reinterpret_cast<uintptr_t>(sh_q_row) & 127u) == 0u) {
+            if (lane < (kHidden / 128)) {
+                const unsigned char* p = sh_q_row + static_cast<size_t>(lane) * 128;
+                asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+            }
+        }
+    } else {
+        if ((reinterpret_cast<uintptr_t>(sh_row) & 127u) == 0u) {
+            for (int line = lane; line < (kHidden * 2 / 128); line += 32) {
+                const unsigned char* p = reinterpret_cast<const unsigned char*>(sh_row) + static_cast<size_t>(line) * 128;
+                asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" __global__ void __launch_bounds__(kThreads, 1)
+qwen4_hc_combine_inject_saved_mxfp4_gatepre(
+    __nv_bfloat16* __restrict__ hyper,
+    const __nv_bfloat16* __restrict__ residual,
+    const uint8_t* __restrict__ expert_output,
+    const uint8_t* __restrict__ slot_scales,
+    const int* __restrict__ token_to_perm,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_scalars,
+    unsigned int num_tokens,
+    unsigned int hidden_size,
+    unsigned int hc_count,
+    unsigned int topk) {
+    combine_inject_saved_mxfp4_gatepre_impl<false>(
+        hyper, residual, expert_output, slot_scales, token_to_perm, topk_weights,
+        shared_out, gate_scalars, num_tokens, hidden_size, hc_count, topk);
+}
+
+extern "C" __global__ void __launch_bounds__(kThreads, 1)
+qwen4_hc_combine_inject_saved_mxfp4_shfp8_gatepre(
+    __nv_bfloat16* __restrict__ hyper,
+    const __nv_bfloat16* __restrict__ residual,
+    const uint8_t* __restrict__ expert_output,
+    const uint8_t* __restrict__ slot_scales,
+    const int* __restrict__ token_to_perm,
+    const float* __restrict__ topk_weights,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_scalars,
+    unsigned int num_tokens,
+    unsigned int hidden_size,
+    unsigned int hc_count,
+    unsigned int topk) {
+    combine_inject_saved_mxfp4_gatepre_impl<true>(
+        hyper, residual, expert_output, slot_scales, token_to_perm, topk_weights,
+        shared_out, gate_scalars, num_tokens, hidden_size, hc_count, topk);
 }
 

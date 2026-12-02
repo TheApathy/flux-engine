@@ -257,6 +257,58 @@ impl Qwen4PleHasher {
         }
         selections
     }
+
+    /// Write `(shard, row)` selections for `[0..current_tokens.len() * QWEN4_PLE_HEADS)`
+    /// directly into the prefix of `out`, growing `out` only if smaller than needed so
+    /// pre-warmed caller buffers incur zero `mmap`/`munmap` page faults.
+    pub fn select_prefill_pairs_into(
+        &self,
+        current_tokens: &[u32],
+        prior_tokens: &[u32],
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        let total = current_tokens.len() * QWEN4_PLE_HEADS;
+        if out.len() < total {
+            out.resize(total, (0, 0));
+        }
+        let dst = &mut out[..total];
+        let eos = self.eos_token_id;
+        let m0 = self.multipliers[0];
+        let m1 = self.multipliers[1];
+        let m2 = self.multipliers[2];
+        let shard_rows = self.shard_rows;
+        let prior_tail = &prior_tokens[prior_tokens.len().saturating_sub(2)..];
+        let mut w0 = eos;
+        let mut w1 = eos;
+        for &token in prior_tail {
+            w0 = w1;
+            w1 = token;
+        }
+        for (tok_idx, &token) in current_tokens.iter().enumerate() {
+            let (previous, previous_2) = if w1 == eos {
+                (eos, eos)
+            } else if w0 == eos {
+                (w1, eos)
+            } else {
+                (w1, w0)
+            };
+            let bigram = i64::from(token).wrapping_mul(m0) ^ i64::from(previous).wrapping_mul(m1);
+            let trigram = bigram ^ i64::from(previous_2).wrapping_mul(m2);
+            let row_dst = &mut dst[tok_idx * QWEN4_PLE_HEADS..(tok_idx + 1) * QWEN4_PLE_HEADS];
+            for head in 0..8 {
+                let global =
+                    (bigram.rem_euclid(self.vocab_sizes[head]) + self.offsets[head]) as usize;
+                row_dst[head] = (global / shard_rows, global % shard_rows);
+            }
+            for head in 8..QWEN4_PLE_HEADS {
+                let global =
+                    (trigram.rem_euclid(self.vocab_sizes[head]) + self.offsets[head]) as usize;
+                row_dst[head] = (global / shard_rows, global % shard_rows);
+            }
+            w0 = w1;
+            w1 = token;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -319,6 +371,14 @@ mod planner_tests {
         }
         assert_eq!(batched, serial);
         assert_eq!(batched.len(), tokens.len() * QWEN4_PLE_HEADS);
+
+        // Verify `select_prefill_pairs_into` matches `select_prefill` across EOS boundaries
+        // and reuses an oversized pre-warmed buffer without truncating its backing allocation.
+        let mut pairs = vec![(usize::MAX, usize::MAX); 256];
+        hasher.select_prefill_pairs_into(&tokens, &prefix, &mut pairs);
+        let expected: Vec<(usize, usize)> = batched.iter().map(|s| (s.shard, s.row)).collect();
+        assert_eq!(&pairs[..expected.len()], expected.as_slice());
+        assert_eq!(pairs.len(), 256);
     }
 
     #[test]
@@ -1273,6 +1333,78 @@ mod runtime {
         prefill_stream_level() >= 1
     }
 
+    const MAX_POOLED_REQUEST_SCRATCH: usize = 4;
+    const MAX_POOLED_PACKED_BLOCKS: usize = 32;
+    const POOLED_BLOCK_ROWS: usize =
+        crate::layers::qwen4_ple_pipeline::BLOCK_TOKENS * QWEN4_PLE_HEADS;
+
+    static REQUEST_SCRATCH_POOL: Mutex<Vec<Vec<(usize, usize)>>> = Mutex::new(Vec::new());
+    static PACKED_BLOCK_POOL: Mutex<Vec<(Vec<u8>, Vec<u8>)>> = Mutex::new(Vec::new());
+
+    /// Cross-thread lease over a pre-faulted `Vec<(usize, usize)>` selection buffer.
+    ///
+    /// `spawn_block_read` spawns a fresh OS thread per prefill chunk, so a
+    /// thread-local buffer would miss on every chunk and incur `mmap` + page
+    /// faults + `munmap` TLB shootdowns (~4.1 MiB per 16K chunk).
+    struct RequestScratchLease {
+        buf: Vec<(usize, usize)>,
+    }
+
+    impl RequestScratchLease {
+        fn acquire(min_rows: usize) -> Self {
+            let mut buf = REQUEST_SCRATCH_POOL.lock().pop().unwrap_or_default();
+            if buf.len() < min_rows {
+                buf.resize(min_rows, (0, 0));
+            }
+            Self { buf }
+        }
+    }
+
+    impl Drop for RequestScratchLease {
+        fn drop(&mut self) {
+            let buf = std::mem::take(&mut self.buf);
+            if buf.is_empty() {
+                return;
+            }
+            let mut pool = REQUEST_SCRATCH_POOL.lock();
+            if pool.len() < MAX_POOLED_REQUEST_SCRATCH {
+                pool.push(buf);
+            }
+        }
+    }
+
+    fn prewarm_request_scratch(min_rows: usize) {
+        if min_rows == 0 {
+            return;
+        }
+        let _lease = RequestScratchLease::acquire(min_rows);
+    }
+
+    fn prewarm_packed_blocks(count: usize) {
+        let target = count.min(MAX_POOLED_PACKED_BLOCKS);
+        if target == 0 {
+            return;
+        }
+        let rec_bytes = POOLED_BLOCK_ROWS * PLE_RECORD_BYTES;
+        let sc_bytes = POOLED_BLOCK_ROWS * std::mem::size_of::<f32>();
+        let existing = PACKED_BLOCK_POOL.lock().len();
+        let needed = target.saturating_sub(existing);
+        if needed == 0 {
+            return;
+        }
+        let mut fresh = Vec::with_capacity(needed);
+        for _ in 0..needed {
+            fresh.push((vec![0u8; rec_bytes], vec![0u8; sc_bytes]));
+        }
+        let mut pool = PACKED_BLOCK_POOL.lock();
+        for pair in fresh {
+            if pool.len() >= MAX_POOLED_PACKED_BLOCKS {
+                break;
+            }
+            pool.push(pair);
+        }
+    }
+
     fn read_prefill_rows(
         hasher: &Qwen4PleHasher,
         reader: &Mutex<PleOffloadReader>,
@@ -1286,15 +1418,10 @@ mod runtime {
             !poisoned.load(Ordering::Acquire),
             "Qwen4 PLE I/O is poisoned; process restart is required"
         );
-        let request: Vec<_> = hasher
-            .select_prefill(current_tokens, prior_tokens)
-            .iter()
-            .map(|selection| (selection.shard, selection.row))
-            .collect();
-        ensure!(
-            request.len() == current_tokens.len() * QWEN4_PLE_HEADS,
-            "Qwen4 PLE prefill selection extent mismatch"
-        );
+        let total_rows = current_tokens.len() * QWEN4_PLE_HEADS;
+        let mut scratch = RequestScratchLease::acquire(total_rows);
+        hasher.select_prefill_pairs_into(current_tokens, prior_tokens, &mut scratch.buf);
+        let request = &scratch.buf[..total_rows];
         let Some(mut reader) = reader.try_lock_for(io_timeout) else {
             poisoned.store(true, Ordering::Release);
             anyhow::bail!(
@@ -1309,13 +1436,13 @@ mod runtime {
                 };
                 request.len()
             ];
-            reader.visit_rows_streamed(&request, &mut |idx, row| {
+            reader.visit_rows_streamed(request, &mut |idx, row| {
                 rows[idx] = row;
                 Ok(())
             })?;
             Ok(rows)
         } else {
-            reader.read_rows_windowed(&request)
+            reader.read_rows_windowed(request)
         }
     }
 
@@ -1332,22 +1459,17 @@ mod runtime {
             !poisoned.load(Ordering::Acquire),
             "Qwen4 PLE I/O is poisoned; process restart is required"
         );
-        let request: Vec<_> = hasher
-            .select_prefill(current_tokens, prior_tokens)
-            .iter()
-            .map(|selection| (selection.shard, selection.row))
-            .collect();
-        ensure!(
-            request.len() == current_tokens.len() * QWEN4_PLE_HEADS,
-            "Qwen4 PLE prefill selection extent mismatch"
-        );
+        let total_rows = current_tokens.len() * QWEN4_PLE_HEADS;
+        let mut scratch = RequestScratchLease::acquire(total_rows);
+        hasher.select_prefill_pairs_into(current_tokens, prior_tokens, &mut scratch.buf);
+        let request = &scratch.buf[..total_rows];
         let Some(mut reader) = reader.try_lock_for(io_timeout) else {
             poisoned.store(true, Ordering::Release);
             anyhow::bail!(
                 "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
             );
         };
-        reader.visit_rows_streamed(&request, visit)
+        reader.visit_rows_streamed(request, visit)
     }
 
     /// The longest any wait on PLE storage may last: twice the I/O timeout
@@ -1392,15 +1514,31 @@ mod runtime {
 
     struct PackedPleBlock {
         num_rows: usize,
-        records: Box<[u8]>,
-        scales: Box<[u8]>,
+        records: Vec<u8>,
+        scales: Vec<u8>,
     }
 
     impl PackedPleBlock {
         fn from_rows(rows: &[PleNvfp4Row]) -> Self {
             let scale_bytes = std::mem::size_of::<f32>();
-            let mut records = vec![0u8; rows.len() * PLE_RECORD_BYTES];
-            let mut scales = vec![0u8; rows.len() * scale_bytes];
+            let req_rec = rows.len() * PLE_RECORD_BYTES;
+            let req_sc = rows.len() * scale_bytes;
+            let (mut records, mut scales) = if rows.len() <= POOLED_BLOCK_ROWS {
+                PACKED_BLOCK_POOL.lock().pop().unwrap_or_else(|| {
+                    (
+                        vec![0u8; POOLED_BLOCK_ROWS * PLE_RECORD_BYTES],
+                        vec![0u8; POOLED_BLOCK_ROWS * scale_bytes],
+                    )
+                })
+            } else {
+                (vec![0u8; req_rec], vec![0u8; req_sc])
+            };
+            if records.len() < req_rec {
+                records.resize(req_rec, 0);
+            }
+            if scales.len() < req_sc {
+                scales.resize(req_sc, 0);
+            }
             for (index, row) in rows.iter().enumerate() {
                 let rec = index * PLE_RECORD_BYTES;
                 records[rec..rec + PLE_RECORD_BYTES].copy_from_slice(&row.record);
@@ -1409,25 +1547,48 @@ mod runtime {
             }
             Self {
                 num_rows: rows.len(),
-                records: records.into_boxed_slice(),
-                scales: scales.into_boxed_slice(),
+                records,
+                scales,
             }
+        }
+
+        fn records_slice(&self) -> &[u8] {
+            &self.records[..self.num_rows * PLE_RECORD_BYTES]
+        }
+
+        fn scales_slice(&self) -> &[u8] {
+            &self.scales[..self.num_rows * std::mem::size_of::<f32>()]
         }
 
         fn append_to_rows(&self, out: &mut Vec<PleNvfp4Row>) {
             let scale_bytes = std::mem::size_of::<f32>();
+            let recs = self.records_slice();
+            let scs = self.scales_slice();
             out.reserve(self.num_rows);
             for index in 0..self.num_rows {
                 let mut record = [0u8; PLE_RECORD_BYTES];
                 let rec = index * PLE_RECORD_BYTES;
-                record.copy_from_slice(&self.records[rec..rec + PLE_RECORD_BYTES]);
+                record.copy_from_slice(&recs[rec..rec + PLE_RECORD_BYTES]);
                 let sc = index * scale_bytes;
                 let scale2 = f32::from_le_bytes(
-                    self.scales[sc..sc + scale_bytes]
-                        .try_into()
-                        .expect("4-byte scale2"),
+                    scs[sc..sc + scale_bytes].try_into().expect("4-byte scale2"),
                 );
                 out.push(PleNvfp4Row { record, scale2 });
+            }
+        }
+    }
+
+    impl Drop for PackedPleBlock {
+        fn drop(&mut self) {
+            let records = std::mem::take(&mut self.records);
+            let scales = std::mem::take(&mut self.scales);
+            if records.len() == POOLED_BLOCK_ROWS * PLE_RECORD_BYTES
+                && scales.len() == POOLED_BLOCK_ROWS * std::mem::size_of::<f32>()
+            {
+                let mut pool = PACKED_BLOCK_POOL.lock();
+                if pool.len() < MAX_POOLED_PACKED_BLOCKS {
+                    pool.push((records, scales));
+                }
             }
         }
     }
@@ -1602,15 +1763,9 @@ mod runtime {
                 // ATLAS_PLE_READ_AFFINITY (K10 item A): placement only; read rings inherit it.
                 let placement = read_affinity::begin();
                 let total_rows = current.len() * QWEN4_PLE_HEADS;
-                let request: Vec<_> = hasher
-                    .select_prefill(&current, &prior)
-                    .iter()
-                    .map(|selection| (selection.shard, selection.row))
-                    .collect();
-                ensure!(
-                    request.len() == total_rows,
-                    "Qwen4 PLE prefill selection extent mismatch"
-                );
+                let mut req_scratch = RequestScratchLease::acquire(total_rows);
+                hasher.select_prefill_pairs_into(&current, &prior, &mut req_scratch.buf);
+                let request = &req_scratch.buf[..total_rows];
                 let rows_per_block = BLOCK_TOKENS * QWEN4_PLE_HEADS;
                 let mut collected_blocks = if max_cached_rows > 0 {
                     Vec::with_capacity(blocks)
@@ -1656,7 +1811,7 @@ mod runtime {
                     result
                 } else {
                     let mut reader = lock_reader()?;
-                    reader.read_rows_streamed_blocks(&request, rows_per_block, &mut |block, rows| {
+                    reader.read_rows_streamed_blocks(request, rows_per_block, &mut |block, rows| {
                         let packed = Arc::new(PackedPleBlock::from_rows(&rows));
                         if max_cached_rows > 0 {
                             collected_blocks.push(Arc::clone(&packed));
@@ -1667,6 +1822,7 @@ mod runtime {
                     })
                 };
                 read_affinity::end(placement, request.len());
+                drop(req_scratch);
                 if max_cached_rows > 0 && result.is_ok() && collected_blocks.len() == blocks {
                     let mut cache = ple_chunk_block_cache().lock();
                     let mut current_rows: usize = cache
@@ -2281,6 +2437,19 @@ mod runtime {
                 self.residual_width(),
                 fused_kernels,
             )?);
+            prewarm_request_scratch(max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS));
+            prewarm_packed_blocks(
+                max_prefill_tokens.div_ceil(crate::layers::qwen4_ple_pipeline::BLOCK_TOKENS),
+            );
+            if crate::layers::qwen4_ple_pipeline::async_selected()? {
+                let layout = crate::layers::qwen4_ple_pipeline::StagingLayout {
+                    record_bytes: PLE_RECORD_BYTES,
+                    max_rows: max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS),
+                };
+                let history_bytes = self.residual_width() * PLE_CONV_HISTORY * 2;
+                let _staging =
+                    crate::layers::qwen4_ple_pipeline::staging(gpu, layout, history_bytes)?;
+            }
             if self
                 .prefill
                 .as_ref()
@@ -3152,12 +3321,15 @@ mod runtime {
                                         )?;
                                     }
                                 }
+                                let mut batch_blocks =
+                                    Vec::with_capacity(ranges.len().saturating_sub(ready_prefix));
                                 let mut remaining_ready = ready.into_iter().skip(ready_prefix);
-                                for (block, tokens) in ranges.iter().enumerate().skip(ready_prefix)
-                                {
-                                    let rows = match remaining_ready.next() {
+                                let mut cur = ready_prefix;
+                                while cur < ranges.len() {
+                                    batch_blocks.clear();
+                                    let first = match remaining_ready.next() {
                                         Some(rows) => rows,
-                                        None => match read.take(block, true) {
+                                        None => match read.take(cur, true) {
                                             Ok(Some(rows)) => rows,
                                             Ok(None) => {
                                                 unreachable!(
@@ -3170,34 +3342,58 @@ mod runtime {
                                             }
                                         },
                                     };
-                                    self.stage_prefill_packed_block(
+                                    batch_blocks.push(first);
+                                    let mut end = cur + 1;
+                                    while end < ranges.len() {
+                                        if let Some(rows) = remaining_ready.next() {
+                                            batch_blocks.push(rows);
+                                            end += 1;
+                                            continue;
+                                        }
+                                        match read.take(end, false) {
+                                            Ok(Some(rows)) => {
+                                                batch_blocks.push(rows);
+                                                end += 1;
+                                            }
+                                            Ok(None) => break,
+                                            Err(short) => {
+                                                read.finish()?;
+                                                return Err(short);
+                                            }
+                                        }
+                                    }
+                                    let span_tokens = ranges[cur].start..ranges[end - 1].end;
+                                    self.stage_prefill_packed_blocks(
                                         scratch,
                                         staging,
                                         half,
-                                        &rows,
-                                        tokens.clone(),
+                                        &batch_blocks,
+                                        &ranges[cur..end],
                                         gpu,
                                         stream,
                                     )?;
                                     self.launch_prefill_dequant(
                                         scratch,
-                                        tokens.clone(),
+                                        span_tokens.clone(),
                                         gpu,
                                         stream,
                                     )?;
                                     if per_block_projection {
+                                        let ref_m = (span_tokens.len() < num_tokens)
+                                            .then_some(num_tokens_u32);
                                         self.launch_prefill_project_inject(
                                             scratch,
                                             hyper,
                                             state,
                                             history,
-                                            tokens.clone(),
+                                            span_tokens,
                                             reset_state,
-                                            Some(num_tokens_u32),
+                                            ref_m,
                                             gpu,
                                             stream,
                                         )?;
                                     }
+                                    cur = end;
                                 }
                                 read.finish()?;
                                 if !per_block_projection {
@@ -3357,12 +3553,14 @@ mod runtime {
                     "Qwen4 PLE staged block extent mismatch"
                 );
                 let (records, scales) = layout.ranges(selections);
+                let rec_slice = rows.records_slice();
+                let sc_slice = rows.scales_slice();
                 ensure!(
-                    rows.records.len() == records.len() && rows.scales.len() == scales.len(),
+                    rec_slice.len() == records.len() && sc_slice.len() == scales.len(),
                     "Qwen4 PLE staged block byte length mismatch"
                 );
-                buffer[records].copy_from_slice(&rows.records);
-                buffer[scales].copy_from_slice(&rows.scales);
+                buffer[records].copy_from_slice(rec_slice);
+                buffer[scales].copy_from_slice(sc_slice);
             }
             gpu.copy_h2d_async(
                 &buffer[all_records],
@@ -3372,43 +3570,6 @@ mod runtime {
             gpu.copy_h2d_async(
                 &buffer[all_scales],
                 scratch.scales_dev.offset(first_sel * scale_bytes),
-                stream,
-            )
-        }
-
-        /// Copy pre-deinterleaved `PackedPleBlock` into pinned staging half `half`
-        /// and copy them to the same offsets of the device row arenas.
-        #[allow(clippy::too_many_arguments)]
-        fn stage_prefill_packed_block(
-            &self,
-            scratch: &Qwen4PlePrefillScratch,
-            staging: &mut crate::layers::qwen4_ple_pipeline::Staging,
-            half: usize,
-            block: &PackedPleBlock,
-            tokens: std::ops::Range<usize>,
-            gpu: &dyn GpuBackend,
-            stream: u64,
-        ) -> Result<()> {
-            let selections = tokens.start * QWEN4_PLE_HEADS..tokens.end * QWEN4_PLE_HEADS;
-            ensure!(
-                block.num_rows == selections.len(),
-                "Qwen4 PLE staged block extent mismatch"
-            );
-            let (records, scales) = staging.layout.ranges(selections.clone());
-            let scale_bytes = std::mem::size_of::<f32>();
-            let buffer = staging.buffer(half);
-            buffer[records.clone()].copy_from_slice(&block.records);
-            buffer[scales.clone()].copy_from_slice(&block.scales);
-            gpu.copy_h2d_async(
-                &buffer[records],
-                scratch
-                    .records_dev
-                    .offset(selections.start * PLE_RECORD_BYTES),
-                stream,
-            )?;
-            gpu.copy_h2d_async(
-                &buffer[scales],
-                scratch.scales_dev.offset(selections.start * scale_bytes),
                 stream,
             )
         }

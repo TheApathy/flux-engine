@@ -235,6 +235,18 @@ __device__ __forceinline__ void st_global_v2_u32_evict_last(void* p, uint2 v) {
         : "memory");
 }
 
+__device__ __forceinline__ void st_global_v2_u32_evict_first(void* p, uint2 v) {
+    asm volatile(
+        "{\n\t"
+        ".reg .b64 policy;\n\t"
+        "createpolicy.fractional.L2::evict_first.b64 policy, 1.0;\n\t"
+        "st.global.L2::cache_hint.v2.u32 [%0], {%1, %2}, policy;\n\t"
+        "}\n"
+        :
+        : "l"(p), "r"(v.x), "r"(v.y)
+        : "memory");
+}
+
 __device__ __forceinline__ void unpack_bf16x8(uint4 u, float (&out)[8]) {
     const uint32_t raw[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
@@ -246,7 +258,16 @@ __device__ __forceinline__ void unpack_bf16x8(uint4 u, float (&out)[8]) {
     }
 }
 
-template <bool kWriteInplaceBf16>
+__device__ __forceinline__ bool attn_prep_qkv_in_l2_tail(unsigned int row, unsigned int total_rows) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1000)
+    constexpr unsigned int kDirtyTailRows = 6912u;  // <= 94.5 MiB in 96 MiB L2
+#else
+    constexpr unsigned int kDirtyTailRows = 1792u;  // <= 24.5 MiB in 24 MiB GB10 L2
+#endif
+    return row + kDirtyTailRows >= total_rows;
+}
+
+template <bool kWriteInplaceBf16, bool kQueryFp8 = false>
 __device__ __forceinline__ void prep_one_head_warp(
     uint4 v_u4,
     const float (&w_gain)[8],
@@ -258,7 +279,8 @@ __device__ __forceinline__ void prep_one_head_warp(
     float s_fp8,
     __nv_bfloat16* dst_inplace_bf16,
     __nv_bfloat16* dst_cache_bf16,
-    uint8_t* dst_fp8) {
+    uint8_t* dst_fp8,
+    bool allow_discard = true) {
     float val[8];
     unpack_bf16x8(v_u4, val);
 
@@ -329,7 +351,7 @@ __device__ __forceinline__ void prep_one_head_warp(
     const uint4 out_u4 = make_uint4(out_u32[0], out_u32[1], out_u32[2], out_u32[3]);
     if (kWriteInplaceBf16 && dst_inplace_bf16 != nullptr) {
         st_global_v4_u32_evict_first(dst_inplace_bf16 + e, out_u4);
-    } else if (!kWriteInplaceBf16 && dst_inplace_bf16 != nullptr && lane_id < 4u) {
+    } else if (!kWriteInplaceBf16 && allow_discard && dst_inplace_bf16 != nullptr && lane_id < 4u) {
         const unsigned char* p = reinterpret_cast<const unsigned char*>(dst_inplace_bf16) + lane_id * 128u;
         if ((reinterpret_cast<uintptr_t>(p) & 127u) == 0u) {
             asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
@@ -347,7 +369,15 @@ __device__ __forceinline__ void prep_one_head_warp(
                                ((uint32_t)to_e4m3(out_f[5] * s_fp8) << 8) |
                                ((uint32_t)to_e4m3(out_f[6] * s_fp8) << 16) |
                                ((uint32_t)to_e4m3(out_f[7] * s_fp8) << 24);
-        st_global_v2_u32_evict_last(dst_fp8 + e, make_uint2(fp8_0, fp8_1));
+        if constexpr (kQueryFp8) {
+            if (gridDim.x > 2048u) {
+                st_global_v2_u32_evict_first(dst_fp8 + e, make_uint2(fp8_0, fp8_1));
+            } else {
+                st_global_v2_u32_evict_last(dst_fp8 + e, make_uint2(fp8_0, fp8_1));
+            }
+        } else {
+            st_global_v2_u32_evict_last(dst_fp8 + e, make_uint2(fp8_0, fp8_1));
+        }
     }
 }
 
@@ -421,8 +451,7 @@ __device__ __forceinline__ void attn_prep_fused_fp8_impl(
         else if (section == 1u) abs_pos = __ldg(&pos_h[row]);
         else abs_pos = __ldg(&pos_w[row]);
         const float angle = (float)abs_pos * __ldg(&freq[tid]);
-        s_cos[tid] = cosf(angle);
-        s_sin[tid] = sinf(angle);
+        sincosf(angle, &s_sin[tid], &s_cos[tid]);
     } else if (tid == 32u) {
         s_slot = __ldg(&slot_mapping[row]);
     }
@@ -446,22 +475,23 @@ __device__ __forceinline__ void attn_prep_fused_fp8_impl(
         qw_gain[i] += 1.0f;
     }
 
+    const bool allow_discard = !kWriteQkBf16 && attn_prep_qkv_in_l2_tail(row, gridDim.x);
     uint8_t* row_q8 = q8 + (unsigned long long)row * (kNq * kHeadDim);
     const unsigned int h0 = warp_id + 0u;
     const unsigned int h1 = warp_id + 8u;
     const unsigned int h2 = warp_id + 16u;
-    prep_one_head_warp<kWriteQkBf16>(
+    prep_one_head_warp<kWriteQkBf16, true>(
         q0_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
         (h0 >= 12u) ? s_q1 : s_q0,
-        row_qkv + h0 * kHeadDim, nullptr, row_q8 + h0 * kHeadDim);
-    prep_one_head_warp<kWriteQkBf16>(
+        row_qkv + h0 * kHeadDim, nullptr, row_q8 + h0 * kHeadDim, allow_discard);
+    prep_one_head_warp<kWriteQkBf16, true>(
         q1_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
         (h1 >= 12u) ? s_q1 : s_q0,
-        row_qkv + h1 * kHeadDim, nullptr, row_q8 + h1 * kHeadDim);
-    prep_one_head_warp<kWriteQkBf16>(
+        row_qkv + h1 * kHeadDim, nullptr, row_q8 + h1 * kHeadDim, allow_discard);
+    prep_one_head_warp<kWriteQkBf16, true>(
         q2_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
         (h2 >= 12u) ? s_q1 : s_q0,
-        row_qkv + h2 * kHeadDim, nullptr, row_q8 + h2 * kHeadDim);
+        row_qkv + h2 * kHeadDim, nullptr, row_q8 + h2 * kHeadDim, allow_discard);
 
     const long long slot = s_slot;
     if (warp_id < 2u) {
@@ -479,7 +509,8 @@ __device__ __forceinline__ void attn_prep_fused_fp8_impl(
             kv_u4, kw_gain, c_rot, s_rot, lane_id, e, eps, sk,
             row_qkv + k_offset + kvh * kHeadDim,
             (slot >= 0) ? (k_cache + dst_base) : nullptr,
-            (slot >= 0) ? (k8_cache + dst_base) : nullptr);
+            (slot >= 0) ? (k8_cache + dst_base) : nullptr,
+            allow_discard);
     } else if (warp_id < 4u && slot >= 0) {
         const unsigned int kvh = warp_id - 2u;
         const unsigned long long dst_base =
@@ -501,7 +532,7 @@ __device__ __forceinline__ void attn_prep_fused_fp8_impl(
                 st_global_v2_u32_evict_last(v8_cache + dst_base + e, make_uint2(v8_0, v8_1));
             }
         }
-        if (!kWriteQkBf16 && lane_id < 4u) {
+        if (allow_discard && lane_id < 4u) {
             const unsigned char* p =
                 reinterpret_cast<const unsigned char*>(row_qkv + v_offset + kvh * kHeadDim) + lane_id * 128u;
             if ((reinterpret_cast<uintptr_t>(p) & 127u) == 0u) {
@@ -565,13 +596,13 @@ __device__ __forceinline__ void attn_prep_fused_fp8_kv_only_impl(
         else if (section == 1u) abs_pos = __ldg(&pos_h[row]);
         else abs_pos = __ldg(&pos_w[row]);
         const float angle = (float)abs_pos * __ldg(&freq[tid]);
-        s_cos[tid] = cosf(angle);
-        s_sin[tid] = sinf(angle);
+        sincosf(angle, &s_sin[tid], &s_cos[tid]);
     } else if (tid == 32u) {
         s_slot = __ldg(&slot_mapping[row]);
     }
     __syncthreads();
 
+    const bool allow_discard = attn_prep_qkv_in_l2_tail(row, gridDim.x);
     const long long slot = s_slot;
     if (warp_id < 2u) {
         float c_rot[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -598,7 +629,8 @@ __device__ __forceinline__ void attn_prep_fused_fp8_kv_only_impl(
             kv_u4, kw_gain, c_rot, s_rot, lane_id, e, eps, sk,
             row_qkv + k_offset + kvh * kHeadDim,
             (slot >= 0) ? (k_cache + dst_base) : nullptr,
-            (slot >= 0) ? (k8_cache + dst_base) : nullptr);
+            (slot >= 0) ? (k8_cache + dst_base) : nullptr,
+            allow_discard);
     } else if (slot >= 0) {
         const unsigned int kvh = warp_id - 2u;
         const unsigned long long dst_base =
@@ -620,7 +652,7 @@ __device__ __forceinline__ void attn_prep_fused_fp8_kv_only_impl(
                 st_global_v2_u32_evict_last(v8_cache + dst_base + e, make_uint2(v8_0, v8_1));
             }
         }
-        if (lane_id < 4u) {
+        if (allow_discard && lane_id < 4u) {
             const unsigned char* p =
                 reinterpret_cast<const unsigned char*>(row_qkv + v_offset + kvh * kHeadDim) + lane_id * 128u;
             if ((reinterpret_cast<uintptr_t>(p) & 127u) == 0u) {
@@ -669,8 +701,7 @@ __device__ __forceinline__ void attn_prep_fused_fp8_q_only_impl(
         else if (section == 1u) abs_pos = __ldg(&pos_h[row]);
         else abs_pos = __ldg(&pos_w[row]);
         const float angle = (float)abs_pos * __ldg(&freq[tid]);
-        s_cos[tid] = cosf(angle);
-        s_sin[tid] = sinf(angle);
+        sincosf(angle, &s_sin[tid], &s_cos[tid]);
     }
     __syncthreads();
 

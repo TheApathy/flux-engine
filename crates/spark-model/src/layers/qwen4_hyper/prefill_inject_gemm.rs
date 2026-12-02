@@ -980,6 +980,7 @@ mod tests {
                 gate_scalars: DevicePtr(0xc0_0000_0000),
                 topk: TOPK,
                 mxfp4: false,
+                shared_mxfp8: false,
             }),
         }
     }

@@ -41,8 +41,10 @@ pub(super) struct SpecialLiterals {
     markers: Option<AhoCorasick>,
     /// Those contents plus the placeholder brackets: what request text escapes.
     escapes: Option<AhoCorasick>,
-    /// The same tokenizer with special-token matching off; built on first use.
-    literal: OnceLock<Tokenizer>,
+    /// Cached parallel-encode invariance plan for the primary tokenizer.
+    parallel: super::ids_only::ParallelEncode,
+    /// The same tokenizer with special-token matching off + its parallel plan; built on first use.
+    literal: OnceLock<(Tokenizer, super::ids_only::ParallelEncode)>,
 }
 
 /// Request strings with special literals swapped out, and the originals.
@@ -97,8 +99,14 @@ impl SpecialLiterals {
             ids: specials.iter().map(|&(_, id)| id).collect(),
             markers: build(&contents),
             escapes: build(&escapes),
+            parallel: super::ids_only::ParallelEncode::from_tokenizer(tokenizer),
             literal: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    pub(super) const fn parallel_encode(&self) -> super::ids_only::ParallelEncode {
+        self.parallel
     }
 
     /// Swap special literals (and stray placeholder brackets) in every string
@@ -218,16 +226,17 @@ impl SpecialLiterals {
         gate: &super::large_encode::Gate,
     ) -> Result<Vec<u32>> {
         if escaped.originals.is_empty() {
-            return encode_with(tokenizer, rendered, ids_only, Some(gate));
+            return encode_with(tokenizer, rendered, ids_only, self.parallel, Some(gate));
         }
         // Acquire at most one permit across the entire rendered prompt so a
         // large escaped prompt neither bypasses the gate when split into <1 MiB
         // segments nor self-deadlocks by double-acquiring inside segments.
         let _permit = gate.acquire(rendered.len());
-        let literal = self.literal.get_or_init(|| {
+        let (literal, lit_parallel) = self.literal.get_or_init(|| {
             let mut literal = tokenizer.clone();
             literal.set_encode_special_tokens(true);
-            literal
+            let plan = super::ids_only::ParallelEncode::from_tokenizer(&literal);
+            (literal, plan)
         });
         let markers = self
             .markers
@@ -238,6 +247,7 @@ impl SpecialLiterals {
         for marker in markers.find_iter(rendered) {
             self.encode_segment(
                 literal,
+                *lit_parallel,
                 &rendered[segment_start..marker.start()],
                 escaped,
                 ids_only,
@@ -248,6 +258,7 @@ impl SpecialLiterals {
         }
         self.encode_segment(
             literal,
+            *lit_parallel,
             &rendered[segment_start..],
             escaped,
             ids_only,
@@ -259,6 +270,7 @@ impl SpecialLiterals {
     fn encode_segment(
         &self,
         literal: &Tokenizer,
+        parallel: super::ids_only::ParallelEncode,
         segment: &str,
         escaped: &Escaped<'_>,
         ids_only: bool,
@@ -268,7 +280,7 @@ impl SpecialLiterals {
             return Ok(());
         }
         let restored = restore(segment, &escaped.originals)?;
-        ids.extend(encode_with(literal, &restored, ids_only, None)?);
+        ids.extend(encode_with(literal, &restored, ids_only, parallel, None)?);
         Ok(())
     }
 }
@@ -277,12 +289,12 @@ fn encode_with(
     tokenizer: &Tokenizer,
     text: &str,
     ids_only: bool,
+    parallel: super::ids_only::ParallelEncode,
     gate: Option<&super::large_encode::Gate>,
 ) -> Result<Vec<u32>> {
     let _permit = gate.and_then(|g| g.acquire(text.len()));
-    let encoding = super::ids_only::encode(tokenizer, text, ids_only)
-        .map_err(|e| anyhow::anyhow!("Tokenizer encode error: {e}"))?;
-    Ok(encoding.get_ids().to_vec())
+    super::ids_only::encode_ids(tokenizer, text, ids_only, parallel)
+        .map_err(|e| anyhow::anyhow!("Tokenizer encode error: {e}"))
 }
 
 /// Put the original literals back. A bracket the template split or dropped

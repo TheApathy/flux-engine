@@ -53,6 +53,7 @@ pub(crate) struct MoeCombine {
     pub gate_scalars: DevicePtr,
     pub topk: u32,
     pub mxfp4: bool,
+    pub shared_mxfp8: bool,
 }
 
 /// The fused path only defers canonical Flash-Next rows.
@@ -62,6 +63,7 @@ const STREAMS: u32 = 4;
 thread_local! {
     static PENDING: Cell<Option<PendingInject>> = const { Cell::new(None) };
     static COMBINE_SINK: Cell<Sink> = const { Cell::new(Sink::Off) };
+    static SHARED_OUT_MXFP8: Cell<Option<(DevicePtr, usize)>> = const { Cell::new(None) };
 }
 
 #[derive(Clone, Copy)]
@@ -75,6 +77,29 @@ enum Sink {
 /// output combine to the next hyperconnection preparation.
 pub(crate) fn arm_combine_sink() {
     COMBINE_SINK.with(|c| c.set(Sink::Armed));
+}
+
+/// Returns `true` when the MLP hyperconnection has armed the deferred MoE combine sink.
+#[must_use]
+pub(crate) fn is_combine_sink_armed() -> bool {
+    COMBINE_SINK.with(|c| matches!(c.get(), Sink::Armed))
+}
+
+/// Clears any stale MXFP8 shared-expert output marker at the start of a MoE prefill call.
+pub(crate) fn reset_shared_out_mxfp8() {
+    SHARED_OUT_MXFP8.with(|c| c.set(None));
+}
+
+/// Records that `shared_out` (`[rows, 2560]` E4M3 followed by `[rows, 80]` UE8M0) was written in
+/// MXFP8 layout for the current MoE prefill layer.
+pub(crate) fn note_shared_out_mxfp8(shared_out: DevicePtr, rows: usize) {
+    SHARED_OUT_MXFP8.with(|c| c.set(Some((shared_out, rows))));
+}
+
+/// Consumes and returns `true` iff `shared_out` was marked as MXFP8 for `(shared_out, rows)`.
+#[must_use]
+pub(crate) fn take_shared_out_mxfp8(shared_out: DevicePtr, rows: usize) -> bool {
+    SHARED_OUT_MXFP8.with(|c| c.replace(None) == Some((shared_out, rows)))
 }
 
 /// Called by the MoE FFN where it would combine its output: true means the
@@ -136,17 +161,26 @@ pub(crate) fn materialize_combine(
     static UNPERMUTE_MX_R2: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_BLEND_MX: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_BLEND_MXFP4: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
+    static UNPERMUTE_BLEND_MXFP4_SHFP8: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static BLEND: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     if c.mxfp4 && can_use_fused_v17_materialize(c, rows) {
-        let k = UNPERMUTE_BLEND_MXFP4
+        let (cell, kname) = if c.shared_mxfp8 {
+            (
+                &UNPERMUTE_BLEND_MXFP4_SHFP8,
+                "qwen4_hc_moe_rows_mxfp4_shfp8_gatepre",
+            )
+        } else {
+            (&UNPERMUTE_BLEND_MXFP4, "qwen4_hc_moe_rows_mxfp4_gatepre")
+        };
+        let k = cell
             .get_or_init(|| {
-                gpu.kernel("qwen4_hc_combine_gemm", "qwen4_hc_moe_rows_mxfp4_gatepre")
+                gpu.kernel("qwen4_hc_combine_gemm", kname)
                     .map_err(|e| e.to_string())
             })
             .clone()
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "pending MoE combine: qwen4_hc_combine_gemm::qwen4_hc_moe_rows_mxfp4_gatepre unavailable: {e}"
+                    "pending MoE combine: qwen4_hc_combine_gemm::{kname} unavailable: {e}"
                 )
             })?;
         return KernelLaunch::new(gpu, k)
@@ -289,9 +323,69 @@ fn inject_saved_kernel(gpu: &dyn GpuBackend) -> Result<KernelHandle> {
     .map_err(|e| anyhow::anyhow!("pending HC injection: kernel unavailable: {e}"))
 }
 
+/// Fuse `materialize_combine` (`qwen4_hc_moe_rows_mxfp4_gatepre`) + `qwen4_hc_inject_saved`
+/// into a single zero-staging 128-bit vectorized launch (`0` bytes written/read to `core`).
+pub(crate) fn try_combine_inject_saved_mxfp4(
+    c: &MoeCombine,
+    hyper: DevicePtr,
+    residual: DevicePtr,
+    rows: usize,
+    gpu: &dyn GpuBackend,
+    stream: u64,
+) -> Result<bool> {
+    static FUSED: OnceLock<Option<KernelHandle>> = OnceLock::new();
+    static FUSED_SHFP8: OnceLock<Option<KernelHandle>> = OnceLock::new();
+    if !c.mxfp4
+        || !can_use_fused_v17_materialize(c, rows)
+        || hyper.is_null()
+        || residual.is_null()
+        || !hyper.0.is_multiple_of(16)
+        || !residual.0.is_multiple_of(16)
+        || !c.shared_out.0.is_multiple_of(16)
+        || !c.slot_scales.0.is_multiple_of(4)
+    {
+        return Ok(false);
+    }
+    let (cell, kname) = if c.shared_mxfp8 {
+        (
+            &FUSED_SHFP8,
+            "qwen4_hc_combine_inject_saved_mxfp4_shfp8_gatepre",
+        )
+    } else {
+        (&FUSED, "qwen4_hc_combine_inject_saved_mxfp4_gatepre")
+    };
+    let Some(k) = *cell.get_or_init(|| {
+        gpu.kernel("qwen4_hc_combine_gemm", kname)
+            .ok()
+            .filter(|h| h.0 != 0)
+    }) else {
+        return Ok(false);
+    };
+    KernelLaunch::new(gpu, k)
+        .grid([(rows as u32).div_ceil(16), 1, 1])
+        .block([512, 1, 1])
+        .arg_ptr(hyper)
+        .arg_ptr(residual)
+        .arg_ptr(c.expert_out)
+        .arg_ptr(c.slot_scales)
+        .arg_ptr(c.token_to_perm)
+        .arg_ptr(c.topk_weights)
+        .arg_ptr(c.shared_out)
+        .arg_ptr(c.gate_scalars)
+        .arg_u32(rows as u32)
+        .arg_u32(HIDDEN)
+        .arg_u32(STREAMS)
+        .arg_u32(c.topk)
+        .launch(stream)?;
+    Ok(true)
+}
+
 /// Launch the unfused injection for `p` (forming a deferred MoE output first).
 pub(crate) fn apply(p: &PendingInject, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
     if let Some(c) = &p.combine {
+        if try_combine_inject_saved_mxfp4(c, p.hyper, p.residual, p.rows, gpu, stream)? {
+            return Ok(());
+        }
         materialize_combine(c, p.core, p.rows, gpu, stream)?;
     }
     KernelLaunch::new(gpu, inject_saved_kernel(gpu)?)
@@ -361,6 +455,7 @@ mod tests {
             gate_scalars: DevicePtr::NULL,
             topk: 10,
             mxfp4: false,
+            shared_mxfp8: false,
         }
     }
 

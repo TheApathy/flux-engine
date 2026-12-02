@@ -1095,7 +1095,7 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         "ATLAS_SAMPLER_DEVICE_TOPK": "auto",
         "ATLAS_QWEN4_SEQSTATE": "1",
         "ATLAS_MOE_T_LANES_ROWS_DOWN_T8": "1",
-        "ATLAS_PLE_READ_RINGS": "4",
+        "ATLAS_PLE_READ_RINGS": "8",
         "ATLAS_QWEN4_K5_BATCH_CONV": "1",
     }
 

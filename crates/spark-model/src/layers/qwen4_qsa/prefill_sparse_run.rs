@@ -16,7 +16,8 @@ use super::prefill_fused_topk as fused_topk;
 use super::prefill_sparse::{
     ATTN_CAP, ATTN_SMEM, ATTN_THREADS, ATTN_THREADS_G6, HEAD_DIM, KV_HEADS, PLAN_SORT_SMEM,
     SELECTOR, SparseChunk, SparsePlan, TILE_ROWS, fused_kernels, iq_norm_rope_fused_kernel,
-    kernels, score_v2_kernels, scratch, topk_v2_variant, topk_variant, v2_selected,
+    kernels, score_v2_kernels, scratch, topk_v2_bf16_variant, topk_v2_variant, topk_variant,
+    v2_selected,
 };
 use super::{COMPRESS_RATIO, INDEX_DIM, INDEX_HEADS, QUERY_HEADS, Qwen4QsaIndexer};
 use crate::layer::AttnMetadataDev;
@@ -140,6 +141,7 @@ struct PendingQsaIqOverlap {
     iq_base: DevicePtr,
     rows: usize,
     start: usize,
+    iq8_ready: bool,
     main_stream: u64,
     side_stream: u64,
     done_event: u64,
@@ -235,6 +237,7 @@ struct SparseRunLayout {
         &'static super::prefill_sparse::ScoreV2Kernels,
         super::prefill_sparse::ScoreV2Mode,
     )>,
+    score_fp8: Option<&'static super::prefill_sparse::ScoreFp8Kernels>,
     v2: bool,
     sm_count: u32,
     run_batch: usize,
@@ -250,6 +253,11 @@ fn compute_sparse_run_layout(
     let v2 = v2_selected()?;
     let fused = fused_kernels(gpu)?;
     let score_v2 = score_v2_kernels(gpu)?;
+    let score_fp8 = if score_v2.is_some() && !super::prefill_sparse_dump::dump_enabled() {
+        super::prefill_sparse::score_fp8_kernels(gpu)
+    } else {
+        None
+    };
     let p = SparsePlan::for_chunk(rows, start, v2, fused.is_some())?;
     let fused = match fused {
         Some(fk) => fused_launch(fk, &p, score_v2.is_some())?,
@@ -257,6 +265,12 @@ fn compute_sparse_run_layout(
     };
     let sm_count = atlas_core::device::active_sm_count();
     let batch_cap = score_run_batch_cap_for_sm(sm_count);
+    let l2_cap_gb10 = score_fp8.is_some() && sm_count <= QSA_PREFILL_WIDE_SM_THRESHOLD;
+    let score_elem_bytes = if score_fp8.is_some_and(|fp8| fp8.bf16_ready) {
+        2
+    } else {
+        4
+    };
     let (run_batch, run_gmax_off, run_bytes) = if let Some((_, _, min_blocks)) = fused
         && rows > p.sparse_row0
         && fused_topk::batch_engages(start + p.sparse_row0, min_blocks)
@@ -264,17 +278,29 @@ fn compute_sparse_run_layout(
         let align = |x: usize| x.next_multiple_of(256);
         let cap: usize = 160 << 20;
         let avail = cap.saturating_sub(p.score_off + 512);
-        let row_bytes = p.ld * 4 + p.ldg * 4;
-        let max_batch = ((130 << 20).min(avail) / row_bytes).clamp(64, batch_cap) / 64 * 64;
+        let row_bytes = p.ld * score_elem_bytes + p.ldg * score_elem_bytes;
+        let score_target = if l2_cap_gb10 {
+            if score_elem_bytes == 2 {
+                8 << 20
+            } else {
+                16 << 20
+            }
+        } else {
+            130 << 20
+        };
+        let min_rows = if l2_cap_gb10 { 128 } else { 64 };
+        let max_batch = (score_target.min(avail) / row_bytes).clamp(min_rows, batch_cap) / 64 * 64;
         let sparse_rows = rows - p.sparse_row0;
         let launches = sparse_rows.div_ceil(max_batch).max(1);
-        let batch = sparse_rows
-            .div_ceil(launches)
-            .next_multiple_of(64)
-            .max(p.score_batch);
+        let batch = sparse_rows.div_ceil(launches).next_multiple_of(64);
+        let batch = if l2_cap_gb10 {
+            batch
+        } else {
+            batch.max(p.score_batch)
+        };
         let score_rows = sparse_rows.min(batch);
-        let gmax_off = align(p.score_off + score_rows * p.ld * 4);
-        let bytes = align(gmax_off + score_rows * p.ldg * 4);
+        let gmax_off = align(p.score_off + score_rows * p.ld * score_elem_bytes);
+        let bytes = align(gmax_off + score_rows * p.ldg * score_elem_bytes);
         if bytes <= cap {
             (batch, gmax_off, bytes.max(p.bytes))
         } else {
@@ -284,15 +310,29 @@ fn compute_sparse_run_layout(
         let align = |x: usize| x.next_multiple_of(256);
         let cap: usize = if rows <= 4096 { 128 << 20 } else { 160 << 20 };
         let avail = cap.saturating_sub(p.score_off + 256);
-        let max_batch = ((64 << 20).min(avail) / (p.ld * 4)).clamp(64, batch_cap) / 64 * 64;
+        let score_target = if l2_cap_gb10 {
+            if score_elem_bytes == 2 {
+                8 << 20
+            } else {
+                16 << 20
+            }
+        } else {
+            64 << 20
+        };
+        let min_rows = if l2_cap_gb10 { 128 } else { 64 };
+        let max_batch =
+            (score_target.min(avail) / (p.ld * score_elem_bytes)).clamp(min_rows, batch_cap) / 64
+                * 64;
         let sparse_rows = rows - p.sparse_row0;
         let launches = sparse_rows.div_ceil(max_batch).max(1);
-        let batch = sparse_rows
-            .div_ceil(launches)
-            .next_multiple_of(64)
-            .max(p.score_batch);
+        let batch = sparse_rows.div_ceil(launches).next_multiple_of(64);
+        let batch = if l2_cap_gb10 {
+            batch
+        } else {
+            batch.max(p.score_batch)
+        };
         let score_rows = sparse_rows.min(batch);
-        let bytes = align(p.score_off + score_rows * p.ld * 4);
+        let bytes = align(p.score_off + score_rows * p.ld * score_elem_bytes);
         if bytes <= cap {
             (batch, bytes, bytes.max(p.bytes))
         } else {
@@ -305,6 +345,7 @@ fn compute_sparse_run_layout(
         plan: p,
         fused,
         score_v2,
+        score_fp8,
         v2,
         sm_count,
         run_batch,
@@ -439,10 +480,29 @@ impl Qwen4QsaIndexer {
         let Some(ov) = get_or_init_qsa_iq_overlap_runtime(gpu, main_stream)? else {
             return Ok(None);
         };
-        // Pre-resolve kernels and initialize any lazy RoPE frequency table on
+        // Pre-resolve kernels, `iq8` scratch, and any lazy RoPE frequency table on
         // `main_stream` BEFORE `fork_event` so `ov.side_stream` sees complete data.
         let unit_yarn = (self.yarn_attention_factor - 1.0).abs() <= f32::EPSILON;
-        let iq_fused = if (self.yarn_inv_freq.is_null() || unit_yarn)
+        let iq8_target = if !super::prefill_sparse_dump::stats_or_dump_enabled()
+            && rows > p.sparse_row0
+            && p.blocks > 0
+            && let Some(fp8k) = layout.score_fp8
+            && fp8k.iq8_ready
+        {
+            Some((fp8k, super::prefill_sparse::iq8_scratch(gpu, rows)?))
+        } else {
+            None
+        };
+        let iq_e4m3_fused = iq8_target
+            .filter(|(fp8k, _)| {
+                (self.yarn_inv_freq.is_null() || unit_yarn)
+                    && rotary_dim == 64
+                    && INDEX_DIM == 128
+                    && fp8k.iq_norm_rope_e4m3.0 != 0
+            })
+            .map(|(fp8k, _)| fp8k.iq_norm_rope_e4m3);
+        let iq_fused = if iq_e4m3_fused.is_none()
+            && (self.yarn_inv_freq.is_null() || unit_yarn)
             && rotary_dim == 64
             && INDEX_DIM == 128
         {
@@ -450,10 +510,11 @@ impl Qwen4QsaIndexer {
         } else {
             None
         };
-        let use_prep_rope = iq_fused.is_none()
+        let use_prep_rope = iq_e4m3_fused.is_none()
+            && iq_fused.is_none()
             && qwen4_attn_prep::selected()?
             && (self.yarn_inv_freq.is_null() || unit_yarn);
-        let freq = if iq_fused.is_some() || use_prep_rope {
+        let freq = if iq_e4m3_fused.is_some() || iq_fused.is_some() || use_prep_rope {
             Some(if !self.yarn_inv_freq.is_null() {
                 self.yarn_inv_freq
             } else {
@@ -470,68 +531,110 @@ impl Qwen4QsaIndexer {
         let iq_slice = iq.offset(iq_row0 * iq_row * 2);
         let iq_pos = meta.positions.offset(iq_row0 * 4);
         let launch_res: Result<()> = (|| {
-            spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
-                iq_hidden.0,
-                hidden_size,
-                self.index_qk_proj.weight.0,
-                iq_slice.0,
-                iq_row as u32,
-                iq_rows as u32,
-                iq_row as u32,
-                hidden_size,
-                spark_runtime::cublaslt::GemmDtype::Bf16,
-                spark_runtime::cublaslt::GemmDtype::Bf16,
-                false,
-                iq_rows as u32,
+            if !crate::layers::qwen4_fast_proj::nvfp4::try_bf16_proj_from_prequant_nvfp4(
+                gpu,
+                hidden,
+                iq_row0,
+                self.index_qk_proj.weight,
+                iq_slice,
+                iq_rows,
+                iq_row,
+                hidden_size as usize,
+                main_stream,
                 ov.side_stream,
-            )?;
-            if let Some(iq_fused) = iq_fused {
-                let freq = freq.expect("freq table pre-resolved for fused iq_norm_rope");
-                KernelLaunch::new(gpu, iq_fused)
+            )? {
+                spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
+                    iq_hidden.0,
+                    hidden_size,
+                    self.index_qk_proj.weight.0,
+                    iq_slice.0,
+                    iq_row as u32,
+                    iq_rows as u32,
+                    iq_row as u32,
+                    hidden_size,
+                    spark_runtime::cublaslt::GemmDtype::Bf16,
+                    spark_runtime::cublaslt::GemmDtype::Bf16,
+                    false,
+                    iq_rows as u32,
+                    ov.side_stream,
+                )?;
+            }
+            if let Some(iq_e4m3_k) = iq_e4m3_fused
+                && let Some((_, (iq8, iq_scale))) = iq8_target
+            {
+                let freq = freq.expect("freq table pre-resolved for fused iq_norm_rope_e4m3");
+                KernelLaunch::new(gpu, iq_e4m3_k)
                     .grid([iq_rows as u32, 1, 1])
                     .block([128, 1, 1])
                     .arg_ptr(iq_slice)
                     .arg_ptr(self.q_norm.weight)
                     .arg_ptr(iq_pos)
                     .arg_ptr(freq)
+                    .arg_ptr(iq8.offset(iq_row0 * iq_row))
+                    .arg_ptr(iq_scale.offset(iq_row0 * INDEX_HEADS as usize * 4))
                     .arg_u32(iq_rows as u32)
                     .arg_f32(eps)
                     .launch(ov.side_stream)?;
             } else {
-                ops::rms_norm(
-                    gpu,
-                    self.rms_norm,
-                    iq_slice,
-                    &self.q_norm,
-                    iq_slice,
-                    (iq_rows * INDEX_HEADS as usize) as u32,
-                    INDEX_DIM,
-                    eps,
-                    ov.side_stream,
-                )?;
-                if let Some(freq) = freq {
-                    qwen4_attn_prep::rope_with_freq(
-                        gpu,
-                        iq_slice,
-                        iq_pos,
-                        freq,
-                        iq_rows,
-                        INDEX_HEADS,
-                        INDEX_DIM,
-                        rotary_dim,
-                        ov.side_stream,
-                    )?;
+                if let Some(iq_fused) = iq_fused {
+                    let freq = freq.expect("freq table pre-resolved for fused iq_norm_rope");
+                    KernelLaunch::new(gpu, iq_fused)
+                        .grid([iq_rows as u32, 1, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(iq_slice)
+                        .arg_ptr(self.q_norm.weight)
+                        .arg_ptr(iq_pos)
+                        .arg_ptr(freq)
+                        .arg_u32(iq_rows as u32)
+                        .arg_f32(eps)
+                        .launch(ov.side_stream)?;
                 } else {
-                    self.apply_rope_n(
-                        iq_slice,
-                        iq_pos,
-                        iq_rows,
-                        INDEX_HEADS,
-                        rotary_dim,
-                        rope_theta,
+                    ops::rms_norm(
                         gpu,
+                        self.rms_norm,
+                        iq_slice,
+                        &self.q_norm,
+                        iq_slice,
+                        (iq_rows * INDEX_HEADS as usize) as u32,
+                        INDEX_DIM,
+                        eps,
                         ov.side_stream,
                     )?;
+                    if let Some(freq) = freq {
+                        qwen4_attn_prep::rope_with_freq(
+                            gpu,
+                            iq_slice,
+                            iq_pos,
+                            freq,
+                            iq_rows,
+                            INDEX_HEADS,
+                            INDEX_DIM,
+                            rotary_dim,
+                            ov.side_stream,
+                        )?;
+                    } else {
+                        self.apply_rope_n(
+                            iq_slice,
+                            iq_pos,
+                            iq_rows,
+                            INDEX_HEADS,
+                            rotary_dim,
+                            rope_theta,
+                            gpu,
+                            ov.side_stream,
+                        )?;
+                    }
+                }
+                if let Some((fp8k, (iq8, iq_scale))) = iq8_target {
+                    let n_rh = iq_rows * INDEX_HEADS as usize;
+                    KernelLaunch::new(gpu, fp8k.quant_iq)
+                        .grid([n_rh.div_ceil(8) as u32, 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(iq_slice)
+                        .arg_ptr(iq8.offset(iq_row0 * iq_row))
+                        .arg_ptr(iq_scale.offset(iq_row0 * INDEX_HEADS as usize * 4))
+                        .arg_u32(n_rh as u32)
+                        .launch(ov.side_stream)?;
                 }
             }
             Ok(())
@@ -581,6 +684,7 @@ impl Qwen4QsaIndexer {
                 iq_base: iq,
                 rows,
                 start,
+                iq8_ready: iq8_target.is_some(),
                 main_stream,
                 side_stream: ov.side_stream,
                 done_event: ov.done_event,
@@ -651,6 +755,7 @@ impl Qwen4QsaIndexer {
             plan: p,
             fused,
             score_v2,
+            score_fp8,
             v2,
             sm_count,
             run_batch,
@@ -682,17 +787,23 @@ impl Qwen4QsaIndexer {
                 None
             }
         });
+        let iq_row0 = if super::prefill_sparse_dump::dump_enabled() {
+            0
+        } else {
+            p.sparse_row0 & !127
+        };
+        let iq_rows = c.rows.saturating_sub(iq_row0);
+        let want_iq8 = !super::prefill_sparse_dump::stats_or_dump_enabled()
+            && c.rows > p.sparse_row0
+            && p.blocks > 0
+            && score_fp8.is_some_and(|fp8k| fp8k.iq8_ready);
+        let mut iq8_buffers: Option<(DevicePtr, DevicePtr)> = None;
+
         if pending_iq_overlap.is_none() {
             // Defensive: drain any stale mismatched overlap before touching `iq`.
             if let Some(stale) = PENDING_QSA_IQ_OVERLAP.with(|cell| cell.take()) {
                 gpu.stream_wait_event(stream, stale.done_event)?;
             }
-            let iq_row0 = if super::prefill_sparse_dump::dump_enabled() {
-                0
-            } else {
-                p.sparse_row0 & !127
-            };
-            let iq_rows = c.rows.saturating_sub(iq_row0);
             if iq_rows > 0 {
                 let iq_hidden = c.hidden.offset(iq_row0 * c.hidden_size as usize * 2);
                 let iq_slice = iq.offset(iq_row0 * iq_row * 2);
@@ -710,7 +821,22 @@ impl Qwen4QsaIndexer {
                             tail_ctx.chunk_rows.saturating_sub(full_iq_row0)
                         })
                         .filter(|&ref_m| ref_m >= iq_rows);
-                if let Some(ref_m) = ref_iq_rows {
+                if ref_iq_rows.is_none()
+                    && crate::layers::qwen4_fast_proj::nvfp4::try_bf16_proj_from_prequant_nvfp4(
+                        gpu,
+                        c.hidden,
+                        iq_row0,
+                        self.index_qk_proj.weight,
+                        iq_slice,
+                        iq_rows,
+                        iq_row,
+                        c.hidden_size as usize,
+                        stream,
+                        stream,
+                    )?
+                {
+                    // Projected directly from upstream pre-quantized NVFP4 activations.
+                } else if let Some(ref_m) = ref_iq_rows {
                     spark_runtime::cublaslt::bf16_gemm_act_weight_t_ref_m(
                         iq_hidden.0,
                         self.index_qk_proj.weight.0,
@@ -733,77 +859,131 @@ impl Qwen4QsaIndexer {
                     )?;
                 }
                 let unit_yarn = (self.yarn_attention_factor - 1.0).abs() <= f32::EPSILON;
-                if let Some(iq_fused) = iq_norm_rope_fused_kernel(gpu)?
+                if want_iq8
+                    && let Some(fp8k) = score_fp8
                     && (self.yarn_inv_freq.is_null() || unit_yarn)
                     && c.rotary_dim == 64
                     && INDEX_DIM == 128
+                    && fp8k.iq_norm_rope_e4m3.0 != 0
                 {
+                    let (iq8, iq_scale) = super::prefill_sparse::iq8_scratch(gpu, c.rows)?;
                     let freq = if !self.yarn_inv_freq.is_null() {
                         self.yarn_inv_freq
                     } else {
                         qwen4_attn_prep::freq_table(gpu, c.rotary_dim, c.rope_theta, stream)?
                     };
-                    KernelLaunch::new(gpu, iq_fused)
+                    KernelLaunch::new(gpu, fp8k.iq_norm_rope_e4m3)
                         .grid([iq_rows as u32, 1, 1])
                         .block([128, 1, 1])
                         .arg_ptr(iq_slice)
                         .arg_ptr(self.q_norm.weight)
                         .arg_ptr(iq_pos)
                         .arg_ptr(freq)
+                        .arg_ptr(iq8.offset(iq_row0 * iq_row))
+                        .arg_ptr(iq_scale.offset(iq_row0 * INDEX_HEADS as usize * 4))
                         .arg_u32(iq_rows as u32)
                         .arg_f32(c.eps)
                         .launch(stream)?;
+                    iq8_buffers = Some((iq8, iq_scale));
                 } else {
-                    ops::rms_norm(
-                        gpu,
-                        self.rms_norm,
-                        iq_slice,
-                        &self.q_norm,
-                        iq_slice,
-                        (iq_rows * INDEX_HEADS as usize) as u32,
-                        INDEX_DIM,
-                        c.eps,
-                        stream,
-                    )?;
-                    if qwen4_attn_prep::selected()? && (self.yarn_inv_freq.is_null() || unit_yarn) {
+                    if let Some(iq_fused) = iq_norm_rope_fused_kernel(gpu)?
+                        && (self.yarn_inv_freq.is_null() || unit_yarn)
+                        && c.rotary_dim == 64
+                        && INDEX_DIM == 128
+                    {
                         let freq = if !self.yarn_inv_freq.is_null() {
                             self.yarn_inv_freq
                         } else {
                             qwen4_attn_prep::freq_table(gpu, c.rotary_dim, c.rope_theta, stream)?
                         };
-                        qwen4_attn_prep::rope_with_freq(
-                            gpu,
-                            iq_slice,
-                            iq_pos,
-                            freq,
-                            iq_rows,
-                            INDEX_HEADS,
-                            INDEX_DIM,
-                            c.rotary_dim,
-                            stream,
-                        )?;
+                        KernelLaunch::new(gpu, iq_fused)
+                            .grid([iq_rows as u32, 1, 1])
+                            .block([128, 1, 1])
+                            .arg_ptr(iq_slice)
+                            .arg_ptr(self.q_norm.weight)
+                            .arg_ptr(iq_pos)
+                            .arg_ptr(freq)
+                            .arg_u32(iq_rows as u32)
+                            .arg_f32(c.eps)
+                            .launch(stream)?;
                     } else {
-                        self.apply_rope_n(
-                            iq_slice,
-                            iq_pos,
-                            iq_rows,
-                            INDEX_HEADS,
-                            c.rotary_dim,
-                            c.rope_theta,
+                        ops::rms_norm(
                             gpu,
+                            self.rms_norm,
+                            iq_slice,
+                            &self.q_norm,
+                            iq_slice,
+                            (iq_rows * INDEX_HEADS as usize) as u32,
+                            INDEX_DIM,
+                            c.eps,
                             stream,
                         )?;
+                        if qwen4_attn_prep::selected()?
+                            && (self.yarn_inv_freq.is_null() || unit_yarn)
+                        {
+                            let freq = if !self.yarn_inv_freq.is_null() {
+                                self.yarn_inv_freq
+                            } else {
+                                qwen4_attn_prep::freq_table(
+                                    gpu,
+                                    c.rotary_dim,
+                                    c.rope_theta,
+                                    stream,
+                                )?
+                            };
+                            qwen4_attn_prep::rope_with_freq(
+                                gpu,
+                                iq_slice,
+                                iq_pos,
+                                freq,
+                                iq_rows,
+                                INDEX_HEADS,
+                                INDEX_DIM,
+                                c.rotary_dim,
+                                stream,
+                            )?;
+                        } else {
+                            self.apply_rope_n(
+                                iq_slice,
+                                iq_pos,
+                                iq_rows,
+                                INDEX_HEADS,
+                                c.rotary_dim,
+                                c.rope_theta,
+                                gpu,
+                                stream,
+                            )?;
+                        }
+                    }
+                    if want_iq8 && let Some(fp8k) = score_fp8 {
+                        let (iq8, iq_scale) = super::prefill_sparse::iq8_scratch(gpu, c.rows)?;
+                        let n_rh = iq_rows * INDEX_HEADS as usize;
+                        KernelLaunch::new(gpu, fp8k.quant_iq)
+                            .grid([n_rh.div_ceil(8) as u32, 1, 1])
+                            .block([256, 1, 1])
+                            .arg_ptr(iq_slice)
+                            .arg_ptr(iq8.offset(iq_row0 * iq_row))
+                            .arg_ptr(iq_scale.offset(iq_row0 * INDEX_HEADS as usize * 4))
+                            .arg_u32(n_rh as u32)
+                            .launch(stream)?;
+                        iq8_buffers = Some((iq8, iq_scale));
                     }
                 }
             }
         }
 
+        let bf16_score = score_fp8.is_some_and(|fp8k| fp8k.bf16_ready);
+        let score_elem_bytes = if bf16_score { 2 } else { 4 };
         // Rows whose scores fit the staged kernel's shared memory use it; longer
         // rows (past 90112 tokens) select from global memory, same algorithm.
         let topk = |rows: usize, first: usize, sparse_row0: usize, mask: DevicePtr, n: usize| {
-            let (kernel, smem) = match score_v2 {
-                Some((sv2, _)) => topk_v2_variant(sv2, n),
-                None => topk_variant(k, n),
+            let (kernel, smem) = if bf16_score && let Some(fp8k) = score_fp8 {
+                topk_v2_bf16_variant(fp8k, n)
+            } else {
+                match score_v2 {
+                    Some((sv2, _)) => topk_v2_variant(sv2, n),
+                    None => topk_variant(k, n),
+                }
             };
             KernelLaunch::new(gpu, kernel)
                 .grid([rows as u32, 1, 1])
@@ -829,31 +1009,128 @@ impl Qwen4QsaIndexer {
                 }
             });
             gpu.stream_wait_event(stream, pending.done_event)?;
+            if want_iq8 && let Some(fp8k) = score_fp8 {
+                let (iq8, iq_scale) = super::prefill_sparse::iq8_scratch(gpu, c.rows)?;
+                if !pending.iq8_ready && iq_rows > 0 {
+                    let n_rh = iq_rows * INDEX_HEADS as usize;
+                    KernelLaunch::new(gpu, fp8k.quant_iq)
+                        .grid([n_rh.div_ceil(8) as u32, 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(iq.offset(iq_row0 * iq_row * 2))
+                        .arg_ptr(iq8.offset(iq_row0 * iq_row))
+                        .arg_ptr(iq_scale.offset(iq_row0 * INDEX_HEADS as usize * 4))
+                        .arg_u32(n_rh as u32)
+                        .launch(stream)?;
+                }
+                iq8_buffers = Some((iq8, iq_scale));
+            }
         }
+        let fp8_ckeys = if let Some(fp8k) = score_fp8
+            && c.rows > p.sparse_row0
+            && p.blocks > 0
+        {
+            let (ckeys8, k_scale) = super::prefill_sparse::ckeys8_scratch(gpu, p.blocks)?;
+            KernelLaunch::new(gpu, fp8k.quant_ckeys)
+                .grid([p.blocks.div_ceil(8) as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(cache.compressed_keys)
+                .arg_ptr(meta.block_table)
+                .arg_ptr(ckeys8)
+                .arg_ptr(k_scale)
+                .arg_u32(p.blocks as u32)
+                .arg_u32(page_size as u32)
+                .launch(stream)?;
+            static FP8_SCORE_LOGGED: std::sync::Once = std::sync::Once::new();
+            FP8_SCORE_LOGGED.call_once(|| {
+                tracing::info!(
+                    "QSA_PREFILL_SCORE_FP8_ENGAGED selector={} start={} rows={} blocks={} run_batch={} sm_count={sm_count} bf16_score={bf16_score}",
+                    super::prefill_sparse::SCORE_FP8_SELECTOR,
+                    c.start,
+                    c.rows,
+                    p.blocks,
+                    run_batch,
+                );
+            });
+            Some((fp8k, ckeys8, k_scale))
+        } else {
+            None
+        };
+        let mut max_score_nb: usize = 0;
+        let mut max_gmax_nb: usize = 0;
         for b0 in (p.sparse_row0..c.rows).step_by(run_batch) {
             let nb = run_batch.min(c.rows - b0);
+            max_score_nb = max_score_nb.max(nb);
             let first = c.start + b0;
             let n_max = (first + nb) / COMPRESS_RATIO;
             let blk_step = score_v2.map_or(64, |(_, mode)| mode.blocks_per_cta(n_max));
             if let Some((fk, g, min_blocks)) = fused
                 && fused_topk::batch_engages(first, min_blocks)
             {
+                max_gmax_nb = max_gmax_nb.max(nb);
                 let gmax = base.offset(run_gmax_off);
-                KernelLaunch::new(gpu, fk.score_gmax)
-                    .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
-                    .block([128, 1, 1])
-                    .arg_ptr(iq.offset(b0 * iq_row * 2))
-                    .arg_ptr(cache.compressed_keys)
-                    .arg_ptr(meta.block_table)
-                    .arg_ptr(scores)
-                    .arg_ptr(gmax)
-                    .arg_u32(nb as u32)
-                    .arg_u32(first as u32)
-                    .arg_u32(p.ld as u32)
-                    .arg_u32(p.ldg as u32)
-                    .arg_u32(page_size as u32)
-                    .launch(stream)?;
-                KernelLaunch::new(gpu, fk.topk_fused)
+                if let Some((fp8k, ckeys8, k_scale)) = fp8_ckeys {
+                    if let Some((iq8, iq_scale)) = iq8_buffers {
+                        let score_gmax_k = if fp8k.bf16_ready {
+                            fp8k.score_gmax_bf16_iq8
+                        } else {
+                            fp8k.score_gmax_iq8
+                        };
+                        KernelLaunch::new(gpu, score_gmax_k)
+                            .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
+                            .block([128, 1, 1])
+                            .arg_ptr(iq8.offset(b0 * iq_row))
+                            .arg_ptr(iq_scale.offset(b0 * INDEX_HEADS as usize * 4))
+                            .arg_ptr(ckeys8)
+                            .arg_ptr(k_scale)
+                            .arg_ptr(scores)
+                            .arg_ptr(gmax)
+                            .arg_u32(nb as u32)
+                            .arg_u32(first as u32)
+                            .arg_u32(p.ld as u32)
+                            .arg_u32(p.ldg as u32)
+                            .launch(stream)?;
+                    } else {
+                        let score_gmax_k = if fp8k.bf16_ready {
+                            fp8k.score_gmax_bf16
+                        } else {
+                            fp8k.score_gmax
+                        };
+                        KernelLaunch::new(gpu, score_gmax_k)
+                            .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
+                            .block([128, 1, 1])
+                            .arg_ptr(iq.offset(b0 * iq_row * 2))
+                            .arg_ptr(ckeys8)
+                            .arg_ptr(k_scale)
+                            .arg_ptr(scores)
+                            .arg_ptr(gmax)
+                            .arg_u32(nb as u32)
+                            .arg_u32(first as u32)
+                            .arg_u32(p.ld as u32)
+                            .arg_u32(p.ldg as u32)
+                            .launch(stream)?;
+                    }
+                } else {
+                    KernelLaunch::new(gpu, fk.score_gmax)
+                        .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(iq.offset(b0 * iq_row * 2))
+                        .arg_ptr(cache.compressed_keys)
+                        .arg_ptr(meta.block_table)
+                        .arg_ptr(scores)
+                        .arg_ptr(gmax)
+                        .arg_u32(nb as u32)
+                        .arg_u32(first as u32)
+                        .arg_u32(p.ld as u32)
+                        .arg_u32(p.ldg as u32)
+                        .arg_u32(page_size as u32)
+                        .launch(stream)?;
+                }
+                let topk_fused_k = if bf16_score && let Some(fp8k) = score_fp8 {
+                    fp8k.topk_fused_bf16
+                } else {
+                    fk.topk_fused
+                };
+                KernelLaunch::new(gpu, topk_fused_k)
                     .grid([nb as u32, 1, 1])
                     .block([256, 1, 1])
                     .shared_mem(g.dyn_smem as u32)
@@ -872,7 +1149,7 @@ impl Qwen4QsaIndexer {
                 static ENGAGED: std::sync::Once = std::sync::Once::new();
                 ENGAGED.call_once(|| {
                     tracing::warn!(
-                        "QWEN4_PREFILL_QSA_FUSED_TOPK_ENGAGED selector={} phase=1 select=group_max_superset_c3 group={} min_blocks={min_blocks} start={} rows={} first={first} batch={nb} ld={} a_words={} cap_groups={} smem={} exact=same_masks",
+                        "QWEN4_PREFILL_QSA_FUSED_TOPK_ENGAGED selector={} phase=1 select=group_max_superset_c3 group={} min_blocks={min_blocks} start={} rows={} first={first} batch={nb} ld={} a_words={} cap_groups={} smem={} bf16={bf16_score} exact=same_masks",
                         fused_topk::SELECTOR, fused_topk::GROUP, c.start, c.rows, p.ld, g.a_words,
                         g.cap_groups, g.dyn_smem);
                     tracing::info!(
@@ -882,20 +1159,86 @@ impl Qwen4QsaIndexer {
                 });
                 continue;
             }
-            let score_kernel = score_v2.map_or(k.score, |(sv2, _)| sv2.score);
-            KernelLaunch::new(gpu, score_kernel)
-                .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
-                .block([128, 1, 1])
-                .arg_ptr(iq.offset(b0 * iq_row * 2))
-                .arg_ptr(cache.compressed_keys)
-                .arg_ptr(meta.block_table)
-                .arg_ptr(scores)
-                .arg_u32(nb as u32)
-                .arg_u32(first as u32)
-                .arg_u32(p.ld as u32)
-                .arg_u32(page_size as u32)
-                .launch(stream)?;
+            if let Some((fp8k, ckeys8, k_scale)) = fp8_ckeys {
+                if let Some((iq8, iq_scale)) = iq8_buffers {
+                    let score_k = if fp8k.bf16_ready {
+                        fp8k.score_bf16_iq8
+                    } else {
+                        fp8k.score_iq8
+                    };
+                    KernelLaunch::new(gpu, score_k)
+                        .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(iq8.offset(b0 * iq_row))
+                        .arg_ptr(iq_scale.offset(b0 * INDEX_HEADS as usize * 4))
+                        .arg_ptr(ckeys8)
+                        .arg_ptr(k_scale)
+                        .arg_ptr(scores)
+                        .arg_u32(nb as u32)
+                        .arg_u32(first as u32)
+                        .arg_u32(p.ld as u32)
+                        .launch(stream)?;
+                } else {
+                    let score_k = if fp8k.bf16_ready {
+                        fp8k.score_bf16
+                    } else {
+                        fp8k.score
+                    };
+                    KernelLaunch::new(gpu, score_k)
+                        .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(iq.offset(b0 * iq_row * 2))
+                        .arg_ptr(ckeys8)
+                        .arg_ptr(k_scale)
+                        .arg_ptr(scores)
+                        .arg_u32(nb as u32)
+                        .arg_u32(first as u32)
+                        .arg_u32(p.ld as u32)
+                        .launch(stream)?;
+                }
+            } else {
+                let score_kernel = score_v2.map_or(k.score, |(sv2, _)| sv2.score);
+                KernelLaunch::new(gpu, score_kernel)
+                    .grid([nb.div_ceil(64) as u32, n_max.div_ceil(blk_step) as u32, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(iq.offset(b0 * iq_row * 2))
+                    .arg_ptr(cache.compressed_keys)
+                    .arg_ptr(meta.block_table)
+                    .arg_ptr(scores)
+                    .arg_u32(nb as u32)
+                    .arg_u32(first as u32)
+                    .arg_u32(p.ld as u32)
+                    .arg_u32(page_size as u32)
+                    .launch(stream)?;
+            }
             topk(nb, first, 0, masks.offset(b0 * p.mask_words * 4), n_max)?;
+        }
+        if let Some((_, ckeys8, _)) = fp8_ckeys
+            && max_score_nb > 0
+        {
+            let ckeys_total_bytes =
+                (p.blocks * (INDEX_DIM as usize)).next_multiple_of(256) + p.blocks * 4;
+            let (iq8_disc_ptr, iq8_disc_bytes) = match iq8_buffers {
+                Some((iq8, _)) if iq_rows > 0 => (iq8.offset(iq_row0 * iq_row), iq_rows * iq_row),
+                _ => (DevicePtr::NULL, 0),
+            };
+            crate::layers::qwen4_hyper::discard_dead_l2(
+                [
+                    (scores, max_score_nb * p.ld * score_elem_bytes),
+                    (
+                        if max_gmax_nb > 0 {
+                            base.offset(run_gmax_off)
+                        } else {
+                            DevicePtr::NULL
+                        },
+                        max_gmax_nb * p.ldg * score_elem_bytes,
+                    ),
+                    (ckeys8, ckeys_total_bytes),
+                    (iq8_disc_ptr, iq8_disc_bytes),
+                ],
+                gpu,
+                stream,
+            )?;
         }
         let local_query_heads = if c.num_query_heads > 0 {
             c.num_query_heads
@@ -1300,40 +1643,89 @@ impl Qwen4QsaIndexer {
             )?;
             let a_scale_ptr = ws.offset(12);
             let use_2cta = prefill_fp8::e4m3_2cta()? && kv_cache.block_size().is_power_of_two();
+            let mut emitted_nvfp4 = false;
             if let Some(kbc64_k) = kbc64_kernel {
-                super::launch_qsa_prefill_attn_kbc64_t4(
-                    gpu,
-                    kbc64_k,
-                    &super::QsaPrefillKbc64T4Args {
-                        q8,
-                        kc8: k8,
-                        vc8: v8,
-                        block_table: meta.block_table,
-                        entries,
-                        counts,
-                        out_e4m3: a8,
-                        gate: c.gate,
-                        rows: c.rows as u32,
-                        first_pos: c.start as u32,
-                        q_stride: out_cols as u32,
-                        o_stride: out_cols as u32,
-                        gate_stride: c.gate_stride,
-                        page_size: kv_cache.block_size() as u32,
-                        k_page_stride: page8,
-                        k_tok_stride: tok8,
-                        v_page_stride: page8,
-                        v_tok_stride: tok8,
-                        scale_log2_h0: scale_log2(0),
-                        scale_log2_h1: scale_log2(1),
-                        out_scale_h0: e4m3_scale.head_out_scale[0],
-                        out_scale_h1: e4m3_scale.head_out_scale[1],
-                        a_scale_out: a_scale_ptr,
-                        a_scale_val: e4m3_scale.a_scale,
-                        local_kv_heads: KV_HEADS as u32,
-                        cap: super::QSA_PREFILL_T4_CAP as u32,
-                    },
-                    stream,
-                )?;
+                if let Some(nvfp4_k) =
+                    super::qsa_prefill_kbc64_t4_kernels(gpu).and_then(|k| k.attn_kbc64_t4_nvfp4)
+                    && let Some((a_packed, a_scale, a_scale2)) =
+                        crate::layers::qwen4_fast_proj::nvfp4::reserve_prequant_nvfp4_128x4(
+                            gpu, c.rows, out_cols,
+                        )?
+                {
+                    super::launch_qsa_prefill_attn_kbc64_t4(
+                        gpu,
+                        nvfp4_k,
+                        &super::QsaPrefillKbc64T4Args {
+                            q8,
+                            kc8: k8,
+                            vc8: v8,
+                            block_table: meta.block_table,
+                            entries,
+                            counts,
+                            out_e4m3: a_packed,
+                            gate: c.gate,
+                            rows: c.rows as u32,
+                            first_pos: c.start as u32,
+                            q_stride: out_cols as u32,
+                            o_stride: out_cols as u32,
+                            gate_stride: c.gate_stride,
+                            page_size: kv_cache.block_size() as u32,
+                            k_page_stride: page8,
+                            k_tok_stride: tok8,
+                            v_page_stride: page8,
+                            v_tok_stride: tok8,
+                            scale_log2_h0: scale_log2(0),
+                            scale_log2_h1: scale_log2(1),
+                            out_scale_h0: e4m3_scale.head_out_scale[0],
+                            out_scale_h1: e4m3_scale.head_out_scale[1],
+                            a_scale_out: a_scale2,
+                            a_scale_val: e4m3_scale.a_scale / 6.0,
+                            local_kv_heads: KV_HEADS as u32,
+                            cap: super::QSA_PREFILL_T4_CAP as u32,
+                            out_scale_128x4: Some(a_scale),
+                        },
+                        stream,
+                    )?;
+                    crate::layers::qwen4_fast_proj::nvfp4::note_prequant_nvfp4_128x4(
+                        c.out, c.rows, out_cols, stream,
+                    );
+                    emitted_nvfp4 = true;
+                } else {
+                    super::launch_qsa_prefill_attn_kbc64_t4(
+                        gpu,
+                        kbc64_k,
+                        &super::QsaPrefillKbc64T4Args {
+                            q8,
+                            kc8: k8,
+                            vc8: v8,
+                            block_table: meta.block_table,
+                            entries,
+                            counts,
+                            out_e4m3: a8,
+                            gate: c.gate,
+                            rows: c.rows as u32,
+                            first_pos: c.start as u32,
+                            q_stride: out_cols as u32,
+                            o_stride: out_cols as u32,
+                            gate_stride: c.gate_stride,
+                            page_size: kv_cache.block_size() as u32,
+                            k_page_stride: page8,
+                            k_tok_stride: tok8,
+                            v_page_stride: page8,
+                            v_tok_stride: tok8,
+                            scale_log2_h0: scale_log2(0),
+                            scale_log2_h1: scale_log2(1),
+                            out_scale_h0: e4m3_scale.head_out_scale[0],
+                            out_scale_h1: e4m3_scale.head_out_scale[1],
+                            a_scale_out: a_scale_ptr,
+                            a_scale_val: e4m3_scale.a_scale,
+                            local_kv_heads: KV_HEADS as u32,
+                            cap: super::QSA_PREFILL_T4_CAP as u32,
+                            out_scale_128x4: None,
+                        },
+                        stream,
+                    )?;
+                }
             } else {
                 let (e4m3_kernel, grid_y, dyn_smem) = if use_2cta {
                     (
@@ -1378,11 +1770,15 @@ impl Qwen4QsaIndexer {
                     .arg_f32(e4m3_scale.a_scale)
                     .launch(stream)?;
             }
-            // Ordering fence between `a_scale` store (`ws + 12`) and cuBLASLt:
-            // `fp8_gemm_ex` passes `fence_scale = !prequant = false`, so mirror
-            // `fp8_weight_tensor_gemm`'s 4-byte non-kernel memset on unused `ws`.
-            gpu.memset_async(ws, 0, 4, stream)?;
-            crate::layers::qwen4_fast_proj::note_prequant_fp8_act(c.out, c.rows, out_cols, stream);
+            if !emitted_nvfp4 {
+                // Ordering fence between `a_scale` store (`ws + 12`) and cuBLASLt:
+                // `fp8_gemm_ex` passes `fence_scale = !prequant = false`, so mirror
+                // `fp8_weight_tensor_gemm`'s 4-byte non-kernel memset on unused `ws`.
+                gpu.memset_async(ws, 0, 4, stream)?;
+                crate::layers::qwen4_fast_proj::note_prequant_fp8_act(
+                    c.out, c.rows, out_cols, stream,
+                );
+            }
             let kbc64_t4 = kbc64_kernel.is_some();
             let e4m3_2cta_active = use_2cta && !kbc64_t4;
             let eff_tile_rows = if kbc64_t4 {
@@ -1464,6 +1860,7 @@ impl Qwen4QsaIndexer {
                     a_scale_val: 0.0,
                     local_kv_heads: KV_HEADS as u32,
                     cap: super::QSA_PREFILL_T4_CAP as u32,
+                    out_scale_128x4: None,
                 },
                 stream,
             )?;
@@ -1885,6 +2282,7 @@ mod tests {
             iq_base: DevicePtr(0x2000),
             rows: 16_384,
             start: 0,
+            iq8_ready: false,
             main_stream: 77,
             side_stream: 88,
             done_event: 99,

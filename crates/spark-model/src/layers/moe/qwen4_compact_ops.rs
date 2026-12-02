@@ -1970,6 +1970,7 @@ impl MoeLayer {
                 .arg_ptr(status)
                 .launch(stream)?;
         }
+        super::qwen4_shared_v7::join_pending_shared_overlap_after_sort(ctx.gpu)?;
         let gemm = |a: DevicePtr, table: &ExpertPtrTable, c: DevicePtr, n: u32, k: u32| {
             KernelLaunch::new(ctx.gpu, gemm_kernel)
                 .grid([abi::GRID, 1, 1])

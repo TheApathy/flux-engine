@@ -47,6 +47,28 @@ impl Qwen3AttentionLayer {
                     && fp::fp8_tensor_scales(),
             )?
         };
+        let _skip_mixed_bf16 = {
+            use crate::layers::qwen4_fast_proj as fp;
+            let fullrow_fast_attn = crate::layers::qwen4_flash_attn::selected()
+                && self.prefill_attn_k.0 != 0
+                && super::prefill_moe_attn16::fullrow_selected();
+            let crop = qwen4_prefill_moe::last_layer_crop::active();
+            let crop_tail = matches!(
+                crop,
+                Some(qwen4_prefill_moe::last_layer_crop::Crop::Tail { .. })
+            );
+            let can_skip = crate::layers::qwen4_fast_proj::nvfp4::qsa_iq_nvfp4_ready(ctx.gpu)
+                && fp::selection()?.attn
+                && qwen4_prefill_moe::attn16::selected()?
+                && fullrow_fast_attn
+                && qwen4_prefill_moe::attn16::device_selected()?
+                && num_tokens >= 1024
+                && num_tokens <= qwen4_prefill_moe::max_chunk_rows()
+                && !crop_tail
+                && self.qwen4_qsa.is_some()
+                && !crate::layers::qwen4_qsa::prefill_sparse::dump_enabled();
+            crate::layers::qwen4_hyper::prefill_fused::SkipMixedBf16Arm::enter(can_skip)
+        };
         let PrefillMoeSetup {
             attn_hyper,
             mlp_hyper,

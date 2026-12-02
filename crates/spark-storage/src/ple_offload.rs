@@ -549,6 +549,9 @@ pub struct PleOffloadReader {
     /// `ATLAS_PLE_VERIFY_PARALLEL_PREAD` (default unset = auto-parallel for
     /// small verify misses without io_uring, no per-call receipts).
     verify_read: verify_read::VerifyReadConfig,
+    /// Pre-faulted scratch buffer for `read_rows_streamed_blocks` so 16K prefill
+    /// chunks do not trigger 25 MiB runtime `mmap` + THP compaction stalls.
+    streamed_output_scratch: Vec<Option<PleNvfp4Row>>,
 }
 
 const _: () = {
@@ -1941,7 +1944,11 @@ fn drain_ring(
         let remaining = deadline
             .saturating_duration_since(Instant::now())
             .max(Duration::from_nanos(1));
-        let want = guard.in_flight().min(16);
+        let want = if guard.in_flight() >= 64 {
+            32
+        } else {
+            guard.in_flight().min(16)
+        };
         crate::io_wait::submit_and_wait_bounded(guard.ring(), want, remaining, "PLE ring read")?;
         completions.clear();
         completions.extend(
@@ -1950,7 +1957,7 @@ fn drain_ring(
                 .completion()
                 .map(|entry| (entry.user_data(), entry.result())),
         );
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(completions.len().saturating_mul(2));
         for &(tag, result) in &completions {
             let (index, buffer) = ((tag >> 16) as usize, (tag & 0xffff) as usize);
             if index >= reads
@@ -2731,6 +2738,13 @@ impl PleOffloadReader {
                 "PLE_PARKED_CACHE_DISABLED"
             );
         }
+        const PREWARM_PLE_SELECTIONS: usize = 16_384 * 16;
+        let prewarm_planned = !use_mmap && (read_plan.fast_plan || read_plan.sector_ready);
+        let streamed_output_scratch = if prewarm_planned && queue_depth >= 256 {
+            vec![None; PREWARM_PLE_SELECTIONS]
+        } else {
+            Vec::new()
+        };
         let reader = Self {
             ring_pool,
             pread_pool,
@@ -2753,7 +2767,11 @@ impl PleOffloadReader {
             record_cache: RecordCache::new(record_cache_max_entries, INITIAL_RECORD_CACHE_CAPACITY),
             parked_cache,
             verify_read,
+            streamed_output_scratch,
         };
+        if prewarm_planned {
+            crate::ple_plan::prewarm_plan_scratch(PREWARM_PLE_SELECTIONS);
+        }
         reader.log_verify_read_receipt();
         Ok(reader)
     }
@@ -4322,7 +4340,14 @@ impl PleOffloadReader {
             if pread { "pread lanes" } else { "rings" }
         );
         let total_selections = selections.len();
-        let mut output: Vec<Option<PleNvfp4Row>> = if collect_output {
+        let use_pooled_output = collect_output && blocks.is_some();
+        let mut output: Vec<Option<PleNvfp4Row>> = if use_pooled_output {
+            let mut buf = std::mem::take(&mut self.streamed_output_scratch);
+            if buf.len() < total_selections {
+                buf.resize_with(total_selections, || None);
+            }
+            buf
+        } else if collect_output {
             vec![None; total_selections]
         } else {
             Vec::new()
@@ -4332,46 +4357,231 @@ impl PleOffloadReader {
         } else {
             vec![0u64; total_selections.div_ceil(64)]
         };
-        let plan = self.plan_uncached_reads(
-            selections,
-            granularity,
-            collect_output,
-            &mut output,
-            (!collect_output).then_some(filled_bits.as_mut_slice()),
-            &mut blocks,
-            &mut visit,
-        )?;
-        let planned = start.elapsed();
-        log_once(format!(
-            "QWEN4_PLE_READ_PLAN_RAN mode={} granularity={} {}={rings}",
-            mode.label(),
-            granularity.label(),
-            if pread { "pread_lanes" } else { "rings" }
-        ));
-        let plan_reads = plan.reads();
-        let plan_bytes = plan.bytes();
-        if plan_reads > 0 {
-            let io_timeout = self.io_timeout;
-            let mut first_error: Option<anyhow::Error> = None;
-            if pread {
-                let tile_size = pread_ring_tile_size(plan_reads);
-                let active_lanes = rings.min(plan_reads.div_ceil(tile_size));
-                let use_persistent_pool = self
-                    .pread_pool
-                    .as_ref()
-                    .is_some_and(|pool| active_lanes <= pool.worker_count());
-                if use_persistent_pool {
+        let res = (|| -> Result<Vec<PleNvfp4Row>> {
+            let out_len = if collect_output { total_selections } else { 0 };
+            let plan = self.plan_uncached_reads(
+                selections,
+                granularity,
+                collect_output,
+                &mut output[..out_len],
+                (!collect_output).then_some(filled_bits.as_mut_slice()),
+                &mut blocks,
+                &mut visit,
+            )?;
+            let planned = start.elapsed();
+            log_once(format!(
+                "QWEN4_PLE_READ_PLAN_RAN mode={} granularity={} {}={rings}",
+                mode.label(),
+                granularity.label(),
+                if pread { "pread_lanes" } else { "rings" }
+            ));
+            let plan_reads = plan.reads();
+            let plan_bytes = plan.bytes();
+            if plan_reads == 0 {
+                crate::ple_plan::recycle_plan(plan);
+            } else {
+                let io_timeout = self.io_timeout;
+                let mut first_error: Option<anyhow::Error> = None;
+                if pread {
+                    let tile_size = pread_ring_tile_size(plan_reads);
+                    let active_lanes = rings.min(plan_reads.div_ceil(tile_size));
+                    let use_persistent_pool = self
+                        .pread_pool
+                        .as_ref()
+                        .is_some_and(|pool| active_lanes <= pool.worker_count());
+                    if use_persistent_pool {
+                        let abort = Arc::new(AtomicBool::new(false));
+                        let plan_arc = Arc::new(plan);
+                        let plan_recycle = Arc::clone(&plan_arc);
+                        let Self {
+                            pread_pool,
+                            record_cache,
+                            ..
+                        } = self;
+                        let pool = pread_pool.as_ref().expect("checked is_some_and above");
+                        let (rx, dispatched, dispatch_err) = pool.dispatch(
+                            plan_arc,
+                            active_lanes,
+                            tile_size,
+                            deadline,
+                            io_timeout,
+                            Arc::clone(&abort),
+                        );
+                        if let Some(err) = dispatch_err {
+                            first_error = Some(err);
+                        }
+                        struct PreadPoolDrainGuard<'a> {
+                            abort: &'a AtomicBool,
+                            rx: Option<mpsc::Receiver<LaneMsg>>,
+                        }
+                        impl Drop for PreadPoolDrainGuard<'_> {
+                            fn drop(&mut self) {
+                                if let Some(rx) = self.rx.take() {
+                                    self.abort.store(true, Ordering::Release);
+                                    while rx.recv().is_ok() {}
+                                }
+                            }
+                        }
+                        let mut drain_guard = PreadPoolDrainGuard {
+                            abort: &abort,
+                            rx: Some(rx),
+                        };
+                        let mut done_count = 0usize;
+                        if let Some(rx_ref) = drain_guard.rx.as_ref() {
+                            for message in rx_ref.iter() {
+                                match message {
+                                    LaneMsg::Rows(rows) => {
+                                        if first_error.is_some() {
+                                            continue;
+                                        }
+                                        let filled = apply_ring_rows(
+                                            rows,
+                                            selections,
+                                            total_selections,
+                                            collect_output,
+                                            record_cache,
+                                            &mut output[..out_len],
+                                            &mut filled_bits,
+                                            &mut blocks,
+                                            &mut visit,
+                                        );
+                                        if let Err(error) = filled {
+                                            abort.store(true, Ordering::Release);
+                                            first_error = Some(error);
+                                        }
+                                    }
+                                    LaneMsg::Done(result) => {
+                                        done_count += 1;
+                                        if let Err(error) = result {
+                                            first_error.get_or_insert(error);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        drain_guard.rx = None;
+                        drop(drain_guard);
+                        if let Ok(reclaimed) = Arc::try_unwrap(plan_recycle) {
+                            crate::ple_plan::recycle_plan(reclaimed);
+                        }
+                        if done_count < dispatched {
+                            first_error.get_or_insert_with(|| {
+                                anyhow::anyhow!(
+                                    "PLE pread worker exited unexpectedly ({done_count}/{dispatched} completed)"
+                                )
+                            });
+                        }
+                    } else {
+                        let abort = AtomicBool::new(false);
+                        // pread lanes claim RING_TILE tiles of the plan from this counter.
+                        let next_tile = AtomicUsize::new(0);
+                        let (tx, rx) = mpsc::channel::<LaneMsg>();
+                        let Self {
+                            shards,
+                            pread_pages,
+                            record_cache,
+                            ..
+                        } = self;
+                        let shards: &[Shard] = shards.as_ref();
+                        let plan_ref = &plan;
+                        std::thread::scope(|scope| {
+                            let next_tile = &next_tile;
+                            let mut spawned_lanes = 0usize;
+                            for (lane, page) in
+                                pread_pages.iter_mut().take(active_lanes).enumerate()
+                            {
+                                let tx = tx.clone();
+                                let abort = &abort;
+                                let spawned = std::thread::Builder::new()
+                                    .name(format!("ple-pread-{lane}"))
+                                    .spawn_scoped(scope, move || {
+                                        let result = drain_pread_lane(
+                                            page, shards, plan_ref, tile_size, next_tile, deadline,
+                                            io_timeout, abort, &tx,
+                                        );
+                                        if result.is_err() {
+                                            abort.store(true, Ordering::Release);
+                                        }
+                                        let _ = tx.send(LaneMsg::Done(result));
+                                    });
+                                match spawned {
+                                    Ok(_) => spawned_lanes += 1,
+                                    Err(error) if spawned_lanes == 0 => {
+                                        first_error.get_or_insert(
+                                            anyhow::Error::from(error)
+                                                .context("spawn PLE pread lane"),
+                                        );
+                                        break;
+                                    }
+                                    Err(error) => {
+                                        // Lanes claim tiles dynamically, so the running
+                                        // lanes still complete the whole plan.
+                                        tracing::warn!(
+                                            "QWEN4_PLE_PREAD_LANES_SHORT spawned={spawned_lanes} requested={active_lanes} error={error}"
+                                        );
+                                        break;
+                                    }
+                                }
+                            }
+                            drop(tx);
+                            // Every spawned lane sends Done exactly once (or the channel closes).
+                            for message in rx.iter() {
+                                match message {
+                                    LaneMsg::Rows(rows) => {
+                                        if first_error.is_some() {
+                                            continue;
+                                        }
+                                        let filled = apply_ring_rows(
+                                            rows,
+                                            selections,
+                                            total_selections,
+                                            collect_output,
+                                            record_cache,
+                                            &mut output[..out_len],
+                                            &mut filled_bits,
+                                            &mut blocks,
+                                            &mut visit,
+                                        );
+                                        if let Err(error) = filled {
+                                            abort.store(true, Ordering::Release);
+                                            first_error = Some(error);
+                                        }
+                                    }
+                                    LaneMsg::Done(result) => {
+                                        if let Err(error) = result {
+                                            first_error.get_or_insert(error);
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        crate::ple_plan::recycle_plan(plan);
+                    }
+                } else {
+                    let active_rings = rings.min(plan_reads);
+                    let plan_arc = Arc::new(plan);
+                    let plan_recycle = Arc::clone(&plan_arc);
                     let abort = Arc::new(AtomicBool::new(false));
                     let Self {
-                        pread_pool,
+                        ring_pool,
+                        ring,
+                        fixed_buffers,
+                        pages,
                         record_cache,
                         ..
                     } = self;
-                    let pool = pread_pool.as_ref().expect("checked is_some_and above");
+                    let pool = ring_pool
+                        .as_ref()
+                        .expect("io_uring multi-ring read requires persistent ring pool");
+                    let primary_lane = ReadRing {
+                        ring: ring.take(),
+                        pages: std::mem::take(pages),
+                        fixed_buffers: *fixed_buffers,
+                    };
                     let (rx, dispatched, dispatch_err) = pool.dispatch(
-                        Arc::new(plan),
-                        active_lanes,
-                        tile_size,
+                        primary_lane,
+                        plan_arc,
+                        active_rings,
                         deadline,
                         io_timeout,
                         Arc::clone(&abort),
@@ -4379,24 +4589,37 @@ impl PleOffloadReader {
                     if let Some(err) = dispatch_err {
                         first_error = Some(err);
                     }
-                    struct PreadPoolDrainGuard<'a> {
+                    // RAII guard ensures peer rings abort, `rx` drains, and the
+                    // primary ring + pages are restored onto `self` even if a
+                    // caller `visit` or `sink` callback unwinds.
+                    struct PrimaryRestoreGuard<'a> {
+                        ring_slot: &'a mut Option<IoUring>,
+                        pages_slot: &'a mut Vec<AlignedPage>,
+                        pool: &'a RingWorkerPool,
                         abort: &'a AtomicBool,
                         rx: Option<mpsc::Receiver<LaneMsg>>,
                     }
-                    impl Drop for PreadPoolDrainGuard<'_> {
+                    impl Drop for PrimaryRestoreGuard<'_> {
                         fn drop(&mut self) {
                             if let Some(rx) = self.rx.take() {
                                 self.abort.store(true, Ordering::Release);
                                 while rx.recv().is_ok() {}
                             }
+                            if let Some(returned) = self.pool.take_returned_primary() {
+                                *self.ring_slot = returned.ring;
+                                *self.pages_slot = returned.pages;
+                            }
                         }
                     }
-                    let mut drain_guard = PreadPoolDrainGuard {
+                    let mut restore = PrimaryRestoreGuard {
+                        ring_slot: ring,
+                        pages_slot: pages,
+                        pool,
                         abort: &abort,
                         rx: Some(rx),
                     };
                     let mut done_count = 0usize;
-                    if let Some(rx_ref) = drain_guard.rx.as_ref() {
+                    if let Some(rx_ref) = restore.rx.as_ref() {
                         for message in rx_ref.iter() {
                             match message {
                                 LaneMsg::Rows(rows) => {
@@ -4409,7 +4632,7 @@ impl PleOffloadReader {
                                         total_selections,
                                         collect_output,
                                         record_cache,
-                                        &mut output,
+                                        &mut output[..out_len],
                                         &mut filled_bits,
                                         &mut blocks,
                                         &mut visit,
@@ -4428,238 +4651,65 @@ impl PleOffloadReader {
                             }
                         }
                     }
-                    drain_guard.rx = None;
-                    drop(drain_guard);
+                    restore.rx = None;
+                    drop(restore);
+                    if let Ok(reclaimed) = Arc::try_unwrap(plan_recycle) {
+                        crate::ple_plan::recycle_plan(reclaimed);
+                    }
                     if done_count < dispatched {
                         first_error.get_or_insert_with(|| {
                             anyhow::anyhow!(
-                                "PLE pread worker exited unexpectedly ({done_count}/{dispatched} completed)"
+                                "PLE ring worker exited unexpectedly ({done_count}/{dispatched} completed)"
                             )
                         });
                     }
-                } else {
-                    let abort = AtomicBool::new(false);
-                    // pread lanes claim RING_TILE tiles of the plan from this counter.
-                    let next_tile = AtomicUsize::new(0);
-                    let (tx, rx) = mpsc::channel::<LaneMsg>();
-                    let Self {
-                        shards,
-                        pread_pages,
-                        record_cache,
-                        ..
-                    } = self;
-                    let shards: &[Shard] = shards.as_ref();
-                    let plan_ref = &plan;
-                    std::thread::scope(|scope| {
-                        let next_tile = &next_tile;
-                        let mut spawned_lanes = 0usize;
-                        for (lane, page) in pread_pages.iter_mut().take(active_lanes).enumerate() {
-                            let tx = tx.clone();
-                            let abort = &abort;
-                            let spawned = std::thread::Builder::new()
-                                .name(format!("ple-pread-{lane}"))
-                                .spawn_scoped(scope, move || {
-                                    let result = drain_pread_lane(
-                                        page, shards, plan_ref, tile_size, next_tile, deadline,
-                                        io_timeout, abort, &tx,
-                                    );
-                                    if result.is_err() {
-                                        abort.store(true, Ordering::Release);
-                                    }
-                                    let _ = tx.send(LaneMsg::Done(result));
-                                });
-                            match spawned {
-                                Ok(_) => spawned_lanes += 1,
-                                Err(error) if spawned_lanes == 0 => {
-                                    first_error.get_or_insert(
-                                        anyhow::Error::from(error).context("spawn PLE pread lane"),
-                                    );
-                                    break;
-                                }
-                                Err(error) => {
-                                    // Lanes claim tiles dynamically, so the running
-                                    // lanes still complete the whole plan.
-                                    tracing::warn!(
-                                        "QWEN4_PLE_PREAD_LANES_SHORT spawned={spawned_lanes} requested={active_lanes} error={error}"
-                                    );
-                                    break;
-                                }
-                            }
-                        }
-                        drop(tx);
-                        // Every spawned lane sends Done exactly once (or the channel closes).
-                        for message in rx.iter() {
-                            match message {
-                                LaneMsg::Rows(rows) => {
-                                    if first_error.is_some() {
-                                        continue;
-                                    }
-                                    let filled = apply_ring_rows(
-                                        rows,
-                                        selections,
-                                        total_selections,
-                                        collect_output,
-                                        record_cache,
-                                        &mut output,
-                                        &mut filled_bits,
-                                        &mut blocks,
-                                        &mut visit,
-                                    );
-                                    if let Err(error) = filled {
-                                        abort.store(true, Ordering::Release);
-                                        first_error = Some(error);
-                                    }
-                                }
-                                LaneMsg::Done(result) => {
-                                    if let Err(error) = result {
-                                        first_error.get_or_insert(error);
-                                    }
-                                }
-                            }
-                        }
-                    });
                 }
-            } else {
-                let active_rings = rings.min(plan_reads);
-                let plan_arc = Arc::new(plan);
-                let abort = Arc::new(AtomicBool::new(false));
-                let Self {
-                    ring_pool,
-                    ring,
-                    fixed_buffers,
-                    pages,
-                    record_cache,
-                    ..
-                } = self;
-                let pool = ring_pool
-                    .as_ref()
-                    .expect("io_uring multi-ring read requires persistent ring pool");
-                let primary_lane = ReadRing {
-                    ring: ring.take(),
-                    pages: std::mem::take(pages),
-                    fixed_buffers: *fixed_buffers,
-                };
-                let (rx, dispatched, dispatch_err) = pool.dispatch(
-                    primary_lane,
-                    plan_arc,
-                    active_rings,
-                    deadline,
-                    io_timeout,
-                    Arc::clone(&abort),
+                if let Some(error) = first_error {
+                    return Err(error);
+                }
+            }
+            if self.read_plan.stats {
+                log_read_stats(
+                    mode.label(),
+                    granularity.label(),
+                    selections.len(),
+                    plan_reads,
+                    plan_bytes,
+                    planned,
+                    start.elapsed(),
                 );
-                if let Some(err) = dispatch_err {
-                    first_error = Some(err);
-                }
-                // RAII guard ensures peer rings abort, `rx` drains, and the
-                // primary ring + pages are restored onto `self` even if a
-                // caller `visit` or `sink` callback unwinds.
-                struct PrimaryRestoreGuard<'a> {
-                    ring_slot: &'a mut Option<IoUring>,
-                    pages_slot: &'a mut Vec<AlignedPage>,
-                    pool: &'a RingWorkerPool,
-                    abort: &'a AtomicBool,
-                    rx: Option<mpsc::Receiver<LaneMsg>>,
-                }
-                impl Drop for PrimaryRestoreGuard<'_> {
-                    fn drop(&mut self) {
-                        if let Some(rx) = self.rx.take() {
-                            self.abort.store(true, Ordering::Release);
-                            while rx.recv().is_ok() {}
-                        }
-                        if let Some(returned) = self.pool.take_returned_primary() {
-                            *self.ring_slot = returned.ring;
-                            *self.pages_slot = returned.pages;
-                        }
-                    }
-                }
-                let mut restore = PrimaryRestoreGuard {
-                    ring_slot: ring,
-                    pages_slot: pages,
-                    pool,
-                    abort: &abort,
-                    rx: Some(rx),
-                };
-                let mut done_count = 0usize;
-                if let Some(rx_ref) = restore.rx.as_ref() {
-                    for message in rx_ref.iter() {
-                        match message {
-                            LaneMsg::Rows(rows) => {
-                                if first_error.is_some() {
-                                    continue;
-                                }
-                                let filled = apply_ring_rows(
-                                    rows,
-                                    selections,
-                                    total_selections,
-                                    collect_output,
-                                    record_cache,
-                                    &mut output,
-                                    &mut filled_bits,
-                                    &mut blocks,
-                                    &mut visit,
-                                );
-                                if let Err(error) = filled {
-                                    abort.store(true, Ordering::Release);
-                                    first_error = Some(error);
-                                }
-                            }
-                            LaneMsg::Done(result) => {
-                                done_count += 1;
-                                if let Err(error) = result {
-                                    first_error.get_or_insert(error);
-                                }
-                            }
-                        }
-                    }
-                }
-                restore.rx = None;
-                drop(restore);
-                if done_count < dispatched {
-                    first_error.get_or_insert_with(|| {
-                        anyhow::anyhow!(
-                            "PLE ring worker exited unexpectedly ({done_count}/{dispatched} completed)"
-                        )
-                    });
-                }
             }
-            if let Some(error) = first_error {
-                return Err(error);
-            }
-        }
-        if self.read_plan.stats {
-            log_read_stats(
-                mode.label(),
-                granularity.label(),
-                selections.len(),
-                plan_reads,
-                plan_bytes,
-                planned,
-                start.elapsed(),
-            );
-        }
-        if let Some((tracker, sink)) = blocks.as_mut() {
-            publish_ready(tracker, &mut **sink, &mut output)?;
-            ensure!(
-                tracker.all_published(),
-                "PLE ring read left blocks unpublished"
-            );
-            return Ok(Vec::new());
-        }
-        if !collect_output {
-            for (request_index, _) in selections.iter().enumerate() {
-                let word = request_index / 64;
-                let bit = 1u64 << (request_index % 64);
+            if let Some((tracker, sink)) = blocks.as_mut() {
+                publish_ready(tracker, &mut **sink, &mut output[..out_len])?;
                 ensure!(
-                    (filled_bits[word] & bit) != 0,
-                    "PLE ring read left an empty row"
+                    tracker.all_published(),
+                    "PLE ring read left blocks unpublished"
                 );
+                return Ok(Vec::new());
             }
-            return Ok(Vec::new());
+            if !collect_output {
+                for (request_index, _) in selections.iter().enumerate() {
+                    let word = request_index / 64;
+                    let bit = 1u64 << (request_index % 64);
+                    ensure!(
+                        (filled_bits[word] & bit) != 0,
+                        "PLE ring read left an empty row"
+                    );
+                }
+                return Ok(Vec::new());
+            }
+            std::mem::take(&mut output)
+                .into_iter()
+                .map(|row| row.context("PLE ring read left an empty row"))
+                .collect()
+        })();
+        if use_pooled_output {
+            if res.is_err() {
+                output[..total_selections].fill(None);
+            }
+            self.streamed_output_scratch = output;
         }
-        output
-            .into_iter()
-            .map(|row| row.context("PLE ring read left an empty row"))
-            .collect()
+        res
     }
 
     fn cache_page_ref(&mut self, key: (usize, usize), source: AlignedPageRef) {

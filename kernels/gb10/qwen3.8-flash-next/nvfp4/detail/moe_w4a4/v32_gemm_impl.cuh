@@ -21,7 +21,7 @@ constexpr unsigned long long V32_KEEP_SLOT_BYTES = 64ull << 20;
 #else
 constexpr unsigned V32_XQ_PIN_MAX_ROWS = 8704u;
 constexpr unsigned V32_OQ_NVFP4_PIN_MAX_ROWS = 4608u;
-constexpr unsigned V32_OQ_MXFP8_KEEP_WINDOW = 256u;
+constexpr unsigned V32_OQ_MXFP8_KEEP_WINDOW = 384u;
 constexpr unsigned long long V32_KEEP_SLOT_BYTES = 12ull << 20;
 #endif
 
@@ -133,6 +133,13 @@ __device__ __forceinline__ float v32_ld_sxs2(unsigned xs2_base, unsigned row) {
     return v;
 }
 
+// Inline 1-NR-step reciprocal for positive normal FP32 scales (avoids ~100-inst IEEE fdiv CALL).
+__device__ __forceinline__ float v32_rcp_nr1(float den) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(den));
+    return __fmaf_rn(__fmaf_rn(-den, r, 1.0f), r, r);
+}
+
 __device__ __forceinline__ void v32_prefetch_l2(const void* gmem_ptr) {
     asm volatile("prefetch.global.L2 [%0];\n" :: "l"(gmem_ptr));
 }
@@ -209,6 +216,24 @@ __device__ __forceinline__ uint4 v32_bf16_reg_quad_eo(
         odd1 ? t3 : r1);
 }
 
+// Exact 0-ULP integer ceil-log2 exponent extractor matching `frexpf` (`(m == 0.5f) ? e - 1 : e`)
+// clamped to `[-127, 127]` for `scaled > 0.0f` in 3 integer ops instead of `frexpf`.
+__device__ __forceinline__ int v32_ceil_log2_e8m0(float scaled) {
+    const unsigned int bits = __float_as_uint(scaled);
+    if (bits <= 0x00800000u) return -127;
+    if (bits >= 0x7f000000u) return 127;
+    return static_cast<int>((bits + 0x007fffffu) >> 23) - 127;
+}
+
+// 1-step Newton-Raphson FP32 division for positive normal scales (`< 0.5 ULP`, 4 insts vs ~90
+// insts for `__fdiv_rn` under `-O3 --fmad=false`).
+__device__ __forceinline__ float v32_fdiv_rn_pos(float num, float den) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(den));
+    r = __fmaf_rn(__fmaf_rn(-den, r, 1.0f), r, r);
+    return __fmul_rn(num, r);
+}
+
 // Quad-lane MXFP8 quantizer (bit-identical to v28_mxfp8_reg_quad / v16q4).
 __device__ __forceinline__ void v32_mxfp8_reg_quad(
     unsigned u0, unsigned u1, unsigned u2, unsigned u3,
@@ -231,10 +256,7 @@ __device__ __forceinline__ void v32_mxfp8_reg_quad(
     qq[1] = 0u;
     ss = 0u;
     if (amax > 0.0f) {
-        int e;
-        const float m = frexpf(__fmul_rn(amax, 1.0f / 448.0f), &e);
-        int k = (m == 0.5f) ? e - 1 : e;
-        k = max(-127, min(127, k));
+        const int k = v32_ceil_log2_e8m0(__fmul_rn(amax, 1.0f / 448.0f));
         const float inv = __int_as_float((127 - k) << 23);
         #pragma unroll
         for (int i = 0; i < 2; ++i) {
@@ -335,9 +357,10 @@ __device__ __forceinline__ void v32_w4a4_impl(
     // uniform-register allocator bug that emits odd `desc[UR1]` on `cp.async.L2::cache_hint`.
     asm volatile("{ .reg .u32 t; mov.u32 t, %%tid.x; shr.u32 t, t, 20; add.u32 %0, %0, t; }\n"
                  : "+r"(sbase));
-    unsigned long long pol_el, pol_ef;
+    unsigned long long pol_el, pol_ef, pol_en;
     asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol_el));
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol_ef));
+    asm("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;\n" : "=l"(pol_en));
 
     uint32_t* const next_task_ptr = GATEUP ? &workspace->next_task_gu : &workspace->next_task_dn;
     unsigned task;
@@ -413,6 +436,12 @@ __device__ __forceinline__ void v32_w4a4_impl(
             if (t0 < V32_TILE_M) {
                 const bool ok_row = static_cast<int>(t0) < valid_rows;
                 const unsigned tok_row = ok_row ? static_cast<unsigned>(sorted_token_ids[cta_m + t0]) : 0u;
+                if constexpr (!TS4E) {
+                    // Cache `tok_row[0..127]` in the unused [OFF_S + 3328 .. OFF_S + 3840) tail
+                    // (`load_sfb_flat` uses [0..2304), `s_half` uses [2304..3328)), avoiding 38
+                    // redundant global `sorted_token_ids` loads per tile in `load_a(ks)`.
+                    v32_st_su32(sbase + L::OFF_S + 3328u + t0 * 4u, tok_row);
+                }
                 reinterpret_cast<float*>(smem + L::OFF_XS2)[t0] = ok_row ? x_scale2[tok_row] : 0.0f;
             }
         } else {
@@ -447,7 +476,7 @@ __device__ __forceinline__ void v32_w4a4_impl(
                         const float cur = s_vals[sl_i];
                         if (cur > thresh) {
                             s_os2[sl_i * V32_TILE_M + t0] =
-                                (prev > 0.0f) ? __fdiv_rn(prev, cur) : 0.0f;
+                                (prev > 0.0f) ? v32_fdiv_rn_pos(prev, cur) : 0.0f;
                             prev = cur;
                         } else {
                             s_os2[sl_i * V32_TILE_M + t0] = -1.0f;
@@ -486,7 +515,11 @@ __device__ __forceinline__ void v32_w4a4_impl(
         const bool b_reuse = desc_wi
             ? (item_m_tile > 0u)
             : (local + static_cast<int>(V32_TILE_M) < M_expert);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1200 || __CUDA_ARCH__ == 1030 || __CUDA_ARCH__ == 1000)
         const unsigned long long pol_b = b_reuse ? pol_el : pol_ef;
+#else
+        const unsigned long long pol_b = TS4E ? (b_reuse ? pol_en : pol_ef) : (b_reuse ? pol_el : pol_ef);
+#endif
         const bool a_evict_last_nt = (!GATEUP) && ((FULL_K_A && EPI == 4)
             ? true
             : ((EPI == 4)
@@ -548,9 +581,16 @@ __device__ __forceinline__ void v32_w4a4_impl(
             const unsigned ch = t & 1u;
             if (static_cast<int>(row) < active_a_rows) {
                 const bool ok = static_cast<int>(row) < valid_rows;
-                const unsigned src_row = ok
-                    ? (GATEUP ? static_cast<unsigned>(sorted_token_ids[cta_m + row]) : (cta_m + row))
-                    : 0u;
+                unsigned src_row = 0u;
+                if (ok) {
+                    if constexpr (GATEUP && !TS4E) {
+                        src_row = v32_ld_su32(sbase + L::OFF_S + 3328u + row * 4u);
+                    } else if constexpr (GATEUP) {
+                        src_row = static_cast<unsigned>(sorted_token_ids[cta_m + row]);
+                    } else {
+                        src_row = cta_m + row;
+                    }
+                }
                 const unsigned dst_a0 = sbase + sl * 8192u + v32_swz32(row, ch);
                 const unsigned char* g_a0 =
                     aq + static_cast<unsigned long long>(src_row) * K_HALF + ks * 64u + ch * 16u;
@@ -569,9 +609,16 @@ __device__ __forceinline__ void v32_w4a4_impl(
             }
             if (t < V32_TILE_M && static_cast<int>(t) < active_a_rows) {
                 const bool ok = static_cast<int>(t) < valid_rows;
-                const unsigned src_row = ok
-                    ? (GATEUP ? static_cast<unsigned>(sorted_token_ids[cta_m + t]) : (cta_m + t))
-                    : 0u;
+                unsigned src_row = 0u;
+                if (ok) {
+                    if constexpr (GATEUP && !TS4E) {
+                        src_row = v32_ld_su32(sbase + L::OFF_S + 3328u + t * 4u);
+                    } else if constexpr (GATEUP) {
+                        src_row = static_cast<unsigned>(sorted_token_ids[cta_m + t]);
+                    } else {
+                        src_row = cta_m + t;
+                    }
+                }
                 v32_cp8_s32(
                     sbase + L::OFF_AS + (sl * V32_TILE_M + t) * 8u,
                     as + static_cast<unsigned long long>(src_row) * K_GRP + ks * 8u,
@@ -611,7 +658,10 @@ __device__ __forceinline__ void v32_w4a4_impl(
                 v32_cp16_pol_s32(dst_b0, g_b0, pol_b);
                 v32_cp16_pol_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, pol_b);
 #else
-                if (b_reuse) {
+                if constexpr (TS4E) {
+                    v32_cp16_pol_s32(dst_b0, g_b0, pol_b);
+                    v32_cp16_pol_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, pol_b);
+                } else if (b_reuse) {
                     v32_cp16_s32(dst_b0, g_b0, true);
                     v32_cp16_s32(dst_b0 + 4096u, g_b0 + static_cast<unsigned long long>(32u) * N, true);
                 } else {
@@ -621,6 +671,7 @@ __device__ __forceinline__ void v32_w4a4_impl(
 #endif
             }
 
+            constexpr bool USE_DIRECT_SFB = !TS4E && (EPI != 4 || FULL_K_A);
             if constexpr (TS4E) {
                 const unsigned wid = t >> 5;
                 const unsigned ln = t & 31u;
@@ -664,8 +715,12 @@ __device__ __forceinline__ void v32_w4a4_impl(
                     const unsigned m2 = GATEUP ? (c2 >> 2) : 0u;
                     const unsigned lc2 = GATEUP ? (c2 & 3u) : c2;
                     const unsigned char* sp = v32_ld_sptr(sbase + L::OFF_PTRS, (GATEUP && m2) ? 3u : 1u);
+                    // 144 B row stride (+16 B pad = +4 banks/row) eliminates bank conflicts during
+                    // direct warp-shuffle sfb transpose in mma_step_k128 (2,304 B <= S+SF = 4,096 B).
+                    constexpr unsigned S_KH_B = USE_DIRECT_SFB ? 576u : 512u;
+                    constexpr unsigned S_R2_B = USE_DIRECT_SFB ? 144u : 128u;
                     v32_cp16_pol_s32(
-                        sbase + L::OFF_S + (sl * 2u + kh) * 512u + r2 * 128u + c2 * 16u,
+                        sbase + L::OFF_S + (sl * 2u + kh) * S_KH_B + r2 * S_R2_B + c2 * 16u,
                         sp + static_cast<unsigned long long>(ks * 8u + kh * 4u + r2) * N + cta_n + lc2 * 16u,
                         pol_b);
                 }
@@ -839,8 +894,38 @@ __device__ __forceinline__ void v32_w4a4_impl(
             const unsigned m_ld = ln >> 3;
             const unsigned i_ld = ln & 7u;
             const unsigned r_ld = ((m_ld & 2u) << 3) + (i_ld << 1) + (m_ld & 1u);
+            constexpr bool USE_DIRECT_SFB = !TS4E && (EPI != 4 || FULL_K_A);
             const unsigned b_base = sbase + L::OFF_B + sl * 8192u + r_ld * 128u;
-            const unsigned sf_base0 = sbase + L::OFF_SF + (sl * 2u) * 512u + (wn * 16u + gid) * 16u;
+            const unsigned sf_base0 = USE_DIRECT_SFB
+                ? 0u
+                : (sbase + L::OFF_SF + (sl * 2u) * 512u + (wn * 16u + gid) * 16u);
+            constexpr unsigned S_FLAT_COL1_OFF = GATEUP ? 64u : 32u;
+            auto load_sfb_flat = [&](unsigned kh_idx, unsigned col_off) -> uint4 {
+                const unsigned col_base = (GATEUP ? (wn * 32u) : (wn * 64u)) + gid * 2u + col_off;
+                const unsigned row_addr =
+                    sbase + L::OFF_S + (sl * 2u + kh_idx) * 576u + tig * 144u + col_base;
+                unsigned short p0, p1;
+                asm volatile("ld.shared.u16 %0, [%1];\n" : "=h"(p0) : "r"(row_addr));
+                asm volatile("ld.shared.u16 %0, [%1];\n" : "=h"(p1) : "r"(row_addr + 16u));
+                const unsigned u0 =
+                    (static_cast<unsigned>(p0) | (static_cast<unsigned>(p1) << 16)) & 0x7f7f7f7fu;
+                const unsigned base_ln = ln & ~3u;
+                const unsigned r0 = __shfl_sync(0xffffffffu, u0, base_ln + 0u);
+                const unsigned r1 = __shfl_sync(0xffffffffu, u0, base_ln + 1u);
+                const unsigned r2 = __shfl_sync(0xffffffffu, u0, base_ln + 2u);
+                const unsigned r3 = __shfl_sync(0xffffffffu, u0, base_ln + 3u);
+                const unsigned r01_lo = qwen4_nvfp4_detail::prmt_b32(r0, r1, 0x5140u);
+                const unsigned r23_lo = qwen4_nvfp4_detail::prmt_b32(r2, r3, 0x5140u);
+                const unsigned sx = qwen4_nvfp4_detail::prmt_b32(r01_lo, r23_lo, 0x5410u);
+                const unsigned sy = qwen4_nvfp4_detail::prmt_b32(r01_lo, r23_lo, 0x7632u);
+                const unsigned r01_hi = qwen4_nvfp4_detail::prmt_b32(r0, r1, 0x7362u);
+                const unsigned r23_hi = qwen4_nvfp4_detail::prmt_b32(r2, r3, 0x7362u);
+                return make_uint4(
+                    sx,
+                    sy,
+                    qwen4_nvfp4_detail::prmt_b32(r01_hi, r23_hi, 0x5410u),
+                    qwen4_nvfp4_detail::prmt_b32(r01_hi, r23_hi, 0x7632u));
+            };
 
             const unsigned c0 = GATEUP ? (wn << 1) : (wn << 2);
             const unsigned o0 = (c0 ^ ((r_ld >> 1) & 7u)) << 4;
@@ -901,7 +986,12 @@ __device__ __forceinline__ void v32_w4a4_impl(
                 qwen4_nvfp4_detail::ldsm4(a_base + kh_off_a, afr0[0], afr0[1], afr0[2], afr0[3]);
                 if (do_r1) qwen4_nvfp4_detail::ldsm4(a_base + kh_off_a + 512u, afr1[0], afr1[1], afr1[2], afr1[3]);
 
-                const uint4 sfb0 = v32_ld_sv4(sf_base0 + kh_off_sf);
+                uint4 sfb0;
+                if constexpr (USE_DIRECT_SFB) {
+                    sfb0 = load_sfb_flat(kh_off_sf ? 1u : 0u, 0u);
+                } else {
+                    sfb0 = v32_ld_sv4(sf_base0 + kh_off_sf);
+                }
 
                 // Pair 0 (j = 0, 1)
                 {
@@ -932,7 +1022,12 @@ __device__ __forceinline__ void v32_w4a4_impl(
                     }
                 }
 
-                const uint4 sfb1 = v32_ld_sv4(sf_base0 + kh_off_sf + 128u);
+                uint4 sfb1;
+                if constexpr (USE_DIRECT_SFB) {
+                    sfb1 = load_sfb_flat(kh_off_sf ? 1u : 0u, S_FLAT_COL1_OFF);
+                } else {
+                    sfb1 = v32_ld_sv4(sf_base0 + kh_off_sf + 128u);
+                }
 
                 // Pair 2 (j = 4, 5)
                 {
@@ -981,20 +1076,28 @@ __device__ __forceinline__ void v32_w4a4_impl(
         load_b(0u);
         qwen4_nvfp4_detail::cp_async_commit();
 
+        constexpr bool USE_DIRECT_SFB_LOOP = !TS4E && (EPI != 4 || FULL_K_A);
         #pragma unroll 1
         for (unsigned ks = 0u; ks < KS - 1u; ++ks) {
             const unsigned sl = ks & 1u;
             qwen4_nvfp4_detail::cp_async_wait<0>();
-            if constexpr (TS4E) {
-                if (ks == 0u) __syncthreads();
-                decode_ts4e_stage(ks);
+            if constexpr (!USE_DIRECT_SFB_LOOP) {
+                if constexpr (TS4E) {
+                    if (ks == 0u) __syncthreads();
+                    decode_ts4e_stage(ks);
+                }
+                __syncthreads();
+                load_a(ks + 1u);
+                load_b(ks + 1u);
+                qwen4_nvfp4_detail::cp_async_commit();
+                pack_sf_stage(sl);
+                __syncthreads();
+            } else {
+                __syncthreads();
+                load_a(ks + 1u);
+                load_b(ks + 1u);
+                qwen4_nvfp4_detail::cp_async_commit();
             }
-            __syncthreads();
-            load_a(ks + 1u);
-            load_b(ks + 1u);
-            qwen4_nvfp4_detail::cp_async_commit();
-            pack_sf_stage(sl);
-            __syncthreads();
             mma_step_k128(ks, sl);
         }
 
@@ -1003,13 +1106,18 @@ __device__ __forceinline__ void v32_w4a4_impl(
             const unsigned k_last = KS - 1u;
             const unsigned sl = k_last & 1u;
             qwen4_nvfp4_detail::cp_async_wait<0>();
-            if constexpr (TS4E) {
-                decode_ts4e_stage(k_last);
+            if constexpr (!USE_DIRECT_SFB_LOOP) {
+                if constexpr (TS4E) {
+                    decode_ts4e_stage(k_last);
+                }
+                __syncthreads();
+                if constexpr (PREFETCH) prefetch_b(0u);
+                pack_sf_stage(sl);
+                __syncthreads();
+            } else {
+                __syncthreads();
+                if constexpr (PREFETCH) prefetch_b(0u);
             }
-            __syncthreads();
-            if constexpr (PREFETCH) prefetch_b(0u);
-            pack_sf_stage(sl);
-            __syncthreads();
             mma_step_k128(k_last, sl);
         }
 
@@ -1029,6 +1137,11 @@ __device__ __forceinline__ void v32_w4a4_impl(
 
         if constexpr (GATEUP) {
             const unsigned col = cta_n + ep_wn;
+            auto fast_silu = [](float x) -> float {
+                float t;
+                asm volatile("tanh.approx.f32 %0, %1;" : "=f"(t) : "f"(0.5f * x));
+                return x * __fmaf_rn(0.5f, t, 0.5f);
+            };
             auto pack_silu_quad = [&](int r, int q_lo, int q_hi, float ga, float gb, unsigned (&u)[4]) {
                 #pragma unroll
                 for (int p = 0; p < 2; ++p) {
@@ -1036,14 +1149,14 @@ __device__ __forceinline__ void v32_w4a4_impl(
                     const int jo = je + 1;
                     const float ge0 = acc[r][je][q_lo] * ga, ue0 = acc[r][je + 4][q_lo] * gb;
                     const float go0 = acc[r][jo][q_lo] * ga, uo0 = acc[r][jo + 4][q_lo] * gb;
-                    const float ve0 = ge0 * (1.0f / (1.0f + __expf(-ge0))) * ue0;
-                    const float vo0 = go0 * (1.0f / (1.0f + __expf(-go0))) * uo0;
+                    const float ve0 = fast_silu(ge0) * ue0;
+                    const float vo0 = fast_silu(go0) * uo0;
                     u[2 * p + 0] = qwen4_nvfp4_detail::pack_bf162(ve0, vo0);
 
                     const float ge1 = acc[r][je][q_hi] * ga, ue1 = acc[r][je + 4][q_hi] * gb;
                     const float go1 = acc[r][jo][q_hi] * ga, uo1 = acc[r][jo + 4][q_hi] * gb;
-                    const float ve1 = ge1 * (1.0f / (1.0f + __expf(-ge1))) * ue1;
-                    const float vo1 = go1 * (1.0f / (1.0f + __expf(-go1))) * uo1;
+                    const float ve1 = fast_silu(ge1) * ue1;
+                    const float vo1 = fast_silu(go1) * uo1;
                     u[2 * p + 1] = qwen4_nvfp4_detail::pack_bf162(ve1, vo1);
                 }
             };
@@ -1053,18 +1166,22 @@ __device__ __forceinline__ void v32_w4a4_impl(
                                      (raw_wi + V32_OQ_MXFP8_KEEP_WINDOW >= wc);
                 const bool dyn_s2_active = (oq_scale2_out != nullptr);
                 const float inv_oq_s2_over_6_scalar =
-                    dyn_s2_active ? 0.0f : __fdiv_rn(1.0f, __fmul_rn(oq_scale2, 6.0f));
+                    dyn_s2_active ? 0.0f : v32_fdiv_rn_pos(1.0f, __fmul_rn(oq_scale2, 6.0f));
                 const unsigned col_byte4 = (col >> 1) + ep_tig * 4u;
                 const unsigned grp_pair = col >> 4;
-                if (dyn_s2_active) {
-                    __syncthreads();
+                if constexpr (TS4E) {
+                    if (dyn_s2_active) __syncthreads();
                 }
-                auto emit_oq4_row = [&](int r, int q_lo, int q_hi, unsigned lr) {
-                    const bool active = (r < ep_rt);
-                    uint4 w = make_uint4(0u, 0u, 0u, 0u);
-                    float gmax = 0.0f;
-                    float half_max = 0.0f;
-                    if (active) {
+                float* const s_half = TS4E
+                    ? reinterpret_cast<float*>(smem)
+                    : reinterpret_cast<float*>(smem + L::OFF_S + 2304u);
+                const unsigned wn_bit = ep_wid & 1u;
+                auto prep_oq4_row = [&](int r, int q_lo, int q_hi, unsigned lr,
+                                        uint4& w, float& gmax, float& half_max) {
+                    w = make_uint4(0u, 0u, 0u, 0u);
+                    gmax = 0.0f;
+                    half_max = 0.0f;
+                    if (r < ep_rt) {
                         const float xs2 = v32_ld_sxs2(sbase + L::OFF_XS2, lr);
                         unsigned u[4];
                         pack_silu_quad(r, q_lo, q_hi, __fmul_rn(ep_s2a, xs2), __fmul_rn(ep_s2b, xs2), u);
@@ -1078,73 +1195,85 @@ __device__ __forceinline__ void v32_w4a4_impl(
                         gmax = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 1));
                         if (dyn_s2_active) {
                             half_max = fmaxf(gmax, __shfl_xor_sync(0xffffffffu, gmax, 2));
+                            if (ep_tig == 0u) {
+                                s_half[wn_bit * V32_TILE_M + lr] = half_max;
+                            }
                         }
                     }
+                };
+                auto store_oq4_row = [&](int r, unsigned lr, uint4 w, float gmax, float half_max) {
+                    if (r >= ep_rt) return;
                     float row_s2 = oq_scale2;
                     float inv_s2_over_6 = inv_oq_s2_over_6_scalar;
                     if (dyn_s2_active) {
-                        float* const s_half = reinterpret_cast<float*>(smem);
-                        const unsigned wn_bit = ep_wid & 1u;
-                        if (ep_tig == 0u) {
-                            s_half[wn_bit * V32_TILE_M + lr] = half_max;
-                        }
-                        __syncthreads();
-                        if (active) {
-                            const float other_max = s_half[(wn_bit ^ 1u) * V32_TILE_M + lr];
-                            const float slice_amax = fmaxf(half_max, other_max);
-                            const bool pos = isfinite(slice_amax) && (slice_amax > 1e-28f);
-                            row_s2 = pos ? __fdiv_rn(slice_amax, 2688.0f) : 0.0f;
-                            inv_s2_over_6 = pos ? __fdiv_rn(448.0f, slice_amax) : 0.0f;
+                        const float other_max = s_half[(wn_bit ^ 1u) * V32_TILE_M + lr];
+                        const float slice_amax = fmaxf(half_max, other_max);
+                        const bool pos = isfinite(slice_amax) && (slice_amax > 1e-28f);
+                        row_s2 = pos ? __fmul_rn(slice_amax, 1.0f / 2688.0f) : 0.0f;
+                        if (pos) {
+                            float inv_amax;
+                            asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv_amax) : "f"(slice_amax));
+                            inv_s2_over_6 = __fmul_rn(448.0f, inv_amax);
+                        } else {
+                            inv_s2_over_6 = 0.0f;
                         }
                     }
-                    if (active) {
-                        const unsigned uw[4] = {w.x, w.y, w.z, w.w};
-                        float v[8];
-                        #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            v[2 * i] = __uint_as_float(uw[i] << 16);
-                            v[2 * i + 1] = __uint_as_float(uw[i] & 0xffff0000u);
-                        }
-                        const float sf_f = (gmax > 0.0f && inv_s2_over_6 > 0.0f)
-                            ? fminf(__fmul_rn(gmax, inv_s2_over_6), 448.0f)
-                            : 0.0f;
-                        const unsigned sf_byte = qwen4_nvfp4_detail::rn_ue4m3(sf_f);
-                        const float eff = __fmul_rn(qwen4_nvfp4_detail::e4m3_to_float(sf_byte), row_s2);
-                        const float inv_eff = (eff > 0.0f) ? __fdiv_rn(1.0f, eff) : 0.0f;
-                        const unsigned packed = qwen4_nvfp4_detail::cvt_f32x8_to_e2m1x8(v, inv_eff);
-                        const unsigned sf_other = __shfl_xor_sync(0xffffffffu, sf_byte, 2);
-                        const unsigned short sf_pair =
-                            static_cast<unsigned short>((sf_byte & 0xffu) | ((sf_other & 0xffu) << 8));
-                        if (static_cast<int>(lr) < valid_rows) {
-                            const unsigned long long orow = cta_m + lr;
-                            if (keep_oq) v32_st4_l2_el(oq + orow * (N / 2u) + col_byte4, packed, pol_el);
-                            else         v32_st4_ef(oq + orow * (N / 2u) + col_byte4, packed);
-                            if (ep_tig == 0u) {
-                                *reinterpret_cast<unsigned short*>(os + orow * (N / 16u) + grp_pair) = sf_pair;
-                                if (dyn_s2_active && (ep_wid & 1u) == 0u) {
-                                    const unsigned long long s2_idx =
-                                        static_cast<unsigned long long>(nt) *
-                                        static_cast<unsigned long long>(workspace->expanded) + orow;
-                                    if (keep_oq) {
-                                        v32_st4_l2_el(oq_scale2_out + s2_idx,
-                                                      __float_as_uint(row_s2), pol_el);
-                                    } else {
-                                        oq_scale2_out[s2_idx] = row_s2;
-                                    }
+                    const unsigned uw[4] = {w.x, w.y, w.z, w.w};
+                    float v[8];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        v[2 * i] = __uint_as_float(uw[i] << 16);
+                        v[2 * i + 1] = __uint_as_float(uw[i] & 0xffff0000u);
+                    }
+                    const float sf_f = (gmax > 0.0f && inv_s2_over_6 > 0.0f)
+                        ? fminf(__fmul_rn(gmax, inv_s2_over_6), 448.0f)
+                        : 0.0f;
+                    const unsigned sf_byte = qwen4_nvfp4_detail::rn_ue4m3(sf_f);
+                    const float eff = __fmul_rn(qwen4_nvfp4_detail::e4m3_to_float(sf_byte), row_s2);
+                    float inv_eff = 0.0f;
+                    if (eff > 0.0f) {
+                        asm volatile("rcp.approx.ftz.f32 %0, %1;" : "=f"(inv_eff) : "f"(eff));
+                    }
+                    const unsigned packed = qwen4_nvfp4_detail::cvt_f32x8_to_e2m1x8(v, inv_eff);
+                    const unsigned sf_other = __shfl_xor_sync(0xffffffffu, sf_byte, 2);
+                    const unsigned short sf_pair =
+                        static_cast<unsigned short>((sf_byte & 0xffu) | ((sf_other & 0xffu) << 8));
+                    if (static_cast<int>(lr) < valid_rows) {
+                        const unsigned long long orow = cta_m + lr;
+                        if (keep_oq) v32_st4_l2_el(oq + orow * (N / 2u) + col_byte4, packed, pol_el);
+                        else         v32_st4_ef(oq + orow * (N / 2u) + col_byte4, packed);
+                        if (ep_tig == 0u) {
+                            *reinterpret_cast<unsigned short*>(os + orow * (N / 16u) + grp_pair) = sf_pair;
+                            if (dyn_s2_active && wn_bit == 0u) {
+                                const unsigned long long s2_idx =
+                                    static_cast<unsigned long long>(nt) *
+                                    static_cast<unsigned long long>(workspace->expanded) + orow;
+                                if (keep_oq) {
+                                    v32_st4_l2_el(oq_scale2_out + s2_idx,
+                                                  __float_as_uint(row_s2), pol_el);
+                                } else {
+                                    oq_scale2_out[s2_idx] = row_s2;
                                 }
                             }
                         }
                     }
                 };
-                #pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    const unsigned lr0 = ep_wm + r * 16u + ep_gid;
-                    const unsigned lr1 = lr0 + 8u;
-                    emit_oq4_row(r, 0, 1, lr0);
-                    asm volatile("" ::: "memory");
-                    emit_oq4_row(r, 2, 3, lr1);
-                    asm volatile("" ::: "memory");
-                }
+                uint4 w00, w01, w10, w11;
+                float gmax00, gmax01, gmax10, gmax11;
+                float hmax00, hmax01, hmax10, hmax11;
+                const unsigned lr00 = ep_wm + ep_gid;
+                const unsigned lr01 = lr00 + 8u;
+                const unsigned lr10 = lr00 + 16u;
+                const unsigned lr11 = lr00 + 24u;
+                prep_oq4_row(0, 0, 1, lr00, w00, gmax00, hmax00);
+                prep_oq4_row(0, 2, 3, lr01, w01, gmax01, hmax01);
+                prep_oq4_row(1, 0, 1, lr10, w10, gmax10, hmax10);
+                prep_oq4_row(1, 2, 3, lr11, w11, gmax11, hmax11);
+                if (dyn_s2_active) __syncthreads();
+                store_oq4_row(0, lr00, w00, gmax00, hmax00);
+                store_oq4_row(0, lr01, w01, gmax01, hmax01);
+                store_oq4_row(1, lr10, w10, gmax10, hmax10);
+                store_oq4_row(1, lr11, w11, gmax11, hmax11);
             } else {
                 const bool keep_oq = (workspace->rows <= 4096u) ||
                                      (raw_wi + V32_OQ_MXFP8_KEEP_WINDOW >= wc);
@@ -1242,10 +1371,7 @@ __device__ __forceinline__ void v32_w4a4_impl(
                             unsigned char ss0 = 0u;
                             float inv = 0.0f;
                             if (amax > 0.0f) {
-                                int e;
-                                const float m = frexpf(__fmul_rn(amax, 1.0f / 6.0f), &e);
-                                int k = (m == 0.5f) ? e - 1 : e;
-                                k = max(-127, min(127, k));
+                                const int k = v32_ceil_log2_e8m0(__fmul_rn(amax, 1.0f / 6.0f));
                                 inv = __int_as_float((127 - k) << 23);
                                 ss0 = static_cast<unsigned char>(k + 127);
                             }
@@ -1311,10 +1437,7 @@ __device__ __forceinline__ void v32_w4a4_impl(
                             unsigned char ss1 = 0u;
                             float inv = 0.0f;
                             if (amax > 0.0f) {
-                                int e;
-                                const float m = frexpf(__fmul_rn(amax, 1.0f / 6.0f), &e);
-                                int k = (m == 0.5f) ? e - 1 : e;
-                                k = max(-127, min(127, k));
+                                const int k = v32_ceil_log2_e8m0(__fmul_rn(amax, 1.0f / 6.0f));
                                 inv = __int_as_float((127 - k) << 23);
                                 ss1 = static_cast<unsigned char>(k + 127);
                             }

@@ -51,6 +51,7 @@ const SCORE_SCRATCH_BYTES: usize = 64 << 20;
 const V2_SCORE_SCRATCH_BYTES: usize = 32 << 20;
 pub const V2_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_V2";
 pub const SCORE_V2_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_SCORE_V2";
+pub const SCORE_FP8_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_SCORE_FP8";
 pub const PREP_FUSED_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_PREP_FUSED";
 pub(crate) use super::prefill_sparse_dump::dump_enabled;
 /// GB10 (sm_121) MaxSharedMemoryPerBlockOptin: a kernel's static plus its
@@ -95,7 +96,7 @@ impl ScoreV2Mode {
                     1024
                 } else if n_max >= 8192 {
                     512
-                } else if n_max >= 4096 {
+                } else if n_max >= 3072 {
                     256
                 } else {
                     128
@@ -440,6 +441,200 @@ pub(super) fn score_v2_kernels(
     Ok(Some((k, mode)))
 }
 
+pub(super) struct ScoreFp8Kernels {
+    pub quant_ckeys: KernelHandle,
+    pub quant_iq: KernelHandle,
+    pub iq_norm_rope_e4m3: KernelHandle,
+    pub score: KernelHandle,
+    pub score_gmax: KernelHandle,
+    pub score_bf16: KernelHandle,
+    pub score_gmax_bf16: KernelHandle,
+    pub score_iq8: KernelHandle,
+    pub score_gmax_iq8: KernelHandle,
+    pub score_bf16_iq8: KernelHandle,
+    pub score_gmax_bf16_iq8: KernelHandle,
+    pub topk_bf16: KernelHandle,
+    pub topk_global_bf16: KernelHandle,
+    pub topk_fused_bf16: KernelHandle,
+    pub bf16_ready: bool,
+    pub iq8_ready: bool,
+}
+
+/// Toggle for 15-bit non-negative BF16 QSA `scores` + `gmax` with 2-pass radix top-k
+/// (`default ON` whenever `score_fp8_enabled()`; set `0`/`off`/`false`/`no` to keep FP32 scores).
+pub const SCORE_BF16_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_SCORE_BF16";
+
+#[must_use]
+pub fn score_bf16_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if !score_fp8_enabled() {
+            return false;
+        }
+        !matches!(
+            std::env::var(SCORE_BF16_SELECTOR)
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+        )
+    })
+}
+
+/// Whether FP8 E4M3 QSA scoring (`m16n8k32` + L2-resident score batches) is enabled.
+/// Defaults ON whenever `score_v2_mode()` is active; disable with `0`/`off`/`false`/`no`.
+#[must_use]
+pub fn score_fp8_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if score_v2_mode().ok().flatten().is_none() {
+            return false;
+        }
+        !matches!(
+            std::env::var(SCORE_FP8_SELECTOR)
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO")
+        )
+    })
+}
+
+pub(super) fn score_fp8_kernels(gpu: &dyn GpuBackend) -> Option<&'static ScoreFp8Kernels> {
+    if !score_fp8_enabled() {
+        return None;
+    }
+    if !gpu
+        .compute_capability()
+        .is_some_and(|(maj, min)| maj > 8 || (maj == 8 && min >= 9))
+    {
+        return None;
+    }
+    static K: OnceLock<Option<ScoreFp8Kernels>> = OnceLock::new();
+    K.get_or_init(|| {
+        let sel = "qwen4_qsa_prefill_select";
+        let quant_ckeys = crate::layers::try_kernel(gpu, sel, "qwen4_qsa_quant_ckeys_e4m3");
+        let quant_iq = crate::layers::try_kernel(gpu, sel, "qwen4_qsa_quant_iq_e4m3");
+        let iq_norm_rope_e4m3 =
+            crate::layers::try_kernel(gpu, "qwen4_qsa_tile", "qwen4_qsa_iq_norm_rope_e4m3_fused");
+        let score = crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_fp8_v2");
+        let score_gmax = crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_gmax_fp8_v2");
+        if quant_ckeys.0 == 0 || score.0 == 0 || score_gmax.0 == 0 {
+            return None;
+        }
+        let score_bf16 = crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_fp8_bf16_v2");
+        let score_gmax_bf16 =
+            crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_gmax_fp8_bf16_v2");
+        let score_iq8 = crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_fp8_iq8_v2");
+        let score_gmax_iq8 =
+            crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_gmax_fp8_iq8_v2");
+        let score_bf16_iq8 =
+            crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_fp8_bf16_iq8_v2");
+        let score_gmax_bf16_iq8 =
+            crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_score_gmax_fp8_bf16_iq8_v2");
+        let topk_bf16 = crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_topk_v2_bf16");
+        let topk_global_bf16 =
+            crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_topk_global_v2_bf16");
+        let topk_fused_bf16 =
+            crate::layers::try_kernel(gpu, sel, "qwen4_qsa_prefill_topk_fused_c3_v2_bf16");
+        let bf16_ready = score_bf16_enabled()
+            && score_bf16.0 != 0
+            && score_gmax_bf16.0 != 0
+            && topk_bf16.0 != 0
+            && topk_global_bf16.0 != 0
+            && topk_fused_bf16.0 != 0
+            && gpu
+                .set_kernel_max_dynamic_shared_memory(topk_bf16, MAX_TOPK_SMEM as u32)
+                .is_ok()
+            && gpu
+                .set_kernel_max_dynamic_shared_memory(topk_global_bf16, MAX_TOPK_SMEM as u32)
+                .is_ok()
+            && gpu
+                .set_kernel_max_dynamic_shared_memory(
+                    topk_fused_bf16,
+                    fused_topk::MAX_DYN_SMEM as u32,
+                )
+                .is_ok();
+        let iq8_ready = quant_iq.0 != 0
+            && score_iq8.0 != 0
+            && score_gmax_iq8.0 != 0
+            && (!bf16_ready || (score_bf16_iq8.0 != 0 && score_gmax_bf16_iq8.0 != 0));
+        Some(ScoreFp8Kernels {
+            quant_ckeys,
+            quant_iq,
+            iq_norm_rope_e4m3,
+            score,
+            score_gmax,
+            score_bf16,
+            score_gmax_bf16,
+            score_iq8,
+            score_gmax_iq8,
+            score_bf16_iq8,
+            score_gmax_bf16_iq8,
+            topk_bf16,
+            topk_global_bf16,
+            topk_fused_bf16,
+            bf16_ready,
+            iq8_ready,
+        })
+    })
+    .as_ref()
+}
+
+/// Grow-only contiguous E4M3 indexer-query scratch (`iq8[rows][4][128]` +
+/// `iq_scale[rows][4]`, ~8.25 MiB per 16,384-row chunk).
+pub(super) fn iq8_scratch(gpu: &dyn GpuBackend, rows: usize) -> Result<(DevicePtr, DevicePtr)> {
+    static S: Mutex<Option<(DevicePtr, usize)>> = Mutex::new(None);
+    let iq_row = INDEX_HEADS as usize * INDEX_DIM as usize;
+    let data_bytes = (rows * iq_row).next_multiple_of(256);
+    let scale_bytes = (rows * INDEX_HEADS as usize * 4).next_multiple_of(256);
+    let need = data_bytes + scale_bytes;
+    let mut guard = S
+        .lock()
+        .map_err(|_| anyhow::anyhow!("{SCORE_FP8_SELECTOR}: iq8 scratch lock poisoned"))?;
+    if let Some((ptr, cap)) = *guard
+        && cap >= need
+    {
+        return Ok((ptr, ptr.offset(data_bytes)));
+    }
+    let min_cap = (16_384 * iq_row).next_multiple_of(256)
+        + (16_384 * INDEX_HEADS as usize * 4).next_multiple_of(256);
+    let cap = need.max(min_cap).next_multiple_of(1 << 20);
+    let ptr = gpu
+        .alloc(cap)
+        .with_context(|| format!("{SCORE_FP8_SELECTOR}: alloc {cap} B iq8 scratch"))?;
+    spark_runtime::scratch_init::init_grown(gpu, ptr, cap, "qsa_prefill_iq8")?;
+    *guard = Some((ptr, cap));
+    Ok((ptr, ptr.offset(data_bytes)))
+}
+
+/// Grow-only contiguous E4M3 compressed-key scratch (`ckeys8[n_blocks][128]` +
+/// `k_scale[n_blocks]`, ~4.25 MiB at 128K).
+pub(super) fn ckeys8_scratch(
+    gpu: &dyn GpuBackend,
+    n_blocks: usize,
+) -> Result<(DevicePtr, DevicePtr)> {
+    static S: Mutex<Option<(DevicePtr, usize)>> = Mutex::new(None);
+    let data_bytes = (n_blocks * INDEX_DIM as usize).next_multiple_of(256);
+    let scale_bytes = (n_blocks * 4).next_multiple_of(256);
+    let need = data_bytes + scale_bytes;
+    let mut guard = S
+        .lock()
+        .map_err(|_| anyhow::anyhow!("{SCORE_FP8_SELECTOR}: ckeys8 scratch lock poisoned"))?;
+    if let Some((ptr, cap)) = *guard
+        && cap >= need
+    {
+        return Ok((ptr, ptr.offset(data_bytes)));
+    }
+    let cap = need.max(8 << 20).next_multiple_of(1 << 20);
+    let ptr = gpu
+        .alloc(cap)
+        .with_context(|| format!("{SCORE_FP8_SELECTOR}: alloc {cap} B ckeys8 scratch"))?;
+    spark_runtime::scratch_init::init_grown(gpu, ptr, cap, "qsa_prefill_ckeys8")?;
+    *guard = Some((ptr, cap));
+    Ok((ptr, ptr.offset(data_bytes)))
+}
+
 pub(super) fn topk_v2_variant(k: &ScoreV2Kernels, blocks: usize) -> (KernelHandle, u32) {
     if blocks <= 4096 {
         (k.topk, 0)
@@ -447,6 +642,22 @@ pub(super) fn topk_v2_variant(k: &ScoreV2Kernels, blocks: usize) -> (KernelHandl
         (k.topk, ((blocks - 4096) * 4) as u32)
     } else {
         (k.topk_global, topk_global_occupancy_smem(blocks) as u32)
+    }
+}
+
+pub(super) fn topk_v2_bf16_variant(k: &ScoreFp8Kernels, blocks: usize) -> (KernelHandle, u32) {
+    if blocks <= 4096 {
+        (k.topk_bf16, 0)
+    } else if topk_staged(blocks) {
+        (
+            k.topk_bf16,
+            ((blocks - 4096) * 2).next_multiple_of(16) as u32,
+        )
+    } else {
+        (
+            k.topk_global_bf16,
+            topk_global_occupancy_smem(blocks) as u32,
+        )
     }
 }
 
