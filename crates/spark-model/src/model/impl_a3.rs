@@ -1410,8 +1410,8 @@ impl TransformerModel {
     }
 
     /// Opt-in (`ATLAS_LM_HEAD_INT8_BLOCK32=1`, default OFF) full BF16 logit
-    /// GEMM (`M = 1..=64`, single-CTA `grid.y = 1`) using `INT8 Block-32
-    /// BF16-Scale (8.50 bpw)` weights.
+    /// GEMM (`M = 1..=64` single-CTA `grid.y = 1`, chunked in 64-row strips for
+    /// `M > 64`) using `INT8 Block-32 BF16-Scale (8.50 bpw)` weights.
     fn try_lm_head_int8_block32_logits(
         &self,
         hidden: DevicePtr,
@@ -1428,7 +1428,6 @@ impl TransformerModel {
         let logits = self.buffers.logits();
         if self.use_fp32_logits
             || num_tokens == 0
-            || num_tokens > ops::LM_HEAD_INT8_GEMM_MAX_M
             || vocab == 0
             || vocab > full_vocab
             || h < ops::LM_HEAD_INT8_BLOCK_SIZE
@@ -1440,35 +1439,63 @@ impl TransformerModel {
         {
             return Ok(None);
         }
+        let Some(total_c_bytes) = (num_tokens as usize)
+            .checked_mul(vocab as usize)
+            .and_then(|elems| elems.checked_mul(std::mem::size_of::<u16>()))
+        else {
+            return Ok(None);
+        };
+        let logits_bytes = self.buffers.sizes().logits;
+        if logits_bytes < total_c_bytes {
+            return Ok(None);
+        }
         let kernels = ops::cached_lm_head_int8_block32_kernels(self.gpu.as_ref());
         if !kernels.gemm_ready() && !kernels.gemm_m64_ready() {
             return Ok(None);
         }
-        let Ok(plan) = ops::plan_lm_head_int8_block32_gemm(num_tokens, vocab, h) else {
+        let first_chunk_m = num_tokens.min(ops::LM_HEAD_INT8_GEMM_MAX_M);
+        let Ok(first_plan) = ops::plan_lm_head_int8_block32_gemm(first_chunk_m, vocab, h) else {
             return Ok(None);
         };
-        let logits_bytes = self.buffers.sizes().logits;
-        if logits_bytes < plan.c_bytes {
-            return Ok(None);
-        }
         let Some(dev_weight) =
             self.resolve_lm_head_int8_block32_weight(full_vocab, h, kernels.quantize, stream)?
         else {
             return Ok(None);
         };
-        let block_threads = ops::lm_head_int8_block32_gemm_dispatch(
-            self.gpu.as_ref(),
-            kernels,
-            &plan,
-            hidden,
-            &dev_weight,
-            logits,
-            logits_bytes,
-            stream,
-        )?;
+        let hidden_row_bytes = (h as usize) * std::mem::size_of::<u16>();
+        let logits_row_bytes = (vocab as usize) * std::mem::size_of::<u16>();
+        let mut first_block_threads = 0u32;
+        let mut row_off = 0u32;
+        while row_off < num_tokens {
+            let chunk_m = (num_tokens - row_off).min(ops::LM_HEAD_INT8_GEMM_MAX_M);
+            let plan = if row_off == 0 {
+                first_plan
+            } else {
+                ops::plan_lm_head_int8_block32_gemm(chunk_m, vocab, h)?
+            };
+            let h_off = (row_off as usize) * hidden_row_bytes;
+            let c_off = (row_off as usize) * logits_row_bytes;
+            let bt = ops::lm_head_int8_block32_gemm_dispatch(
+                self.gpu.as_ref(),
+                kernels,
+                &plan,
+                hidden.offset(h_off),
+                &dev_weight,
+                logits.offset(c_off),
+                logits_bytes - c_off,
+                stream,
+            )?;
+            if row_off == 0 {
+                first_block_threads = bt;
+            }
+            row_off += chunk_m;
+        }
         if self.logit_softcap_kernel.0 != 0 {
             let cap = self.config.final_logit_softcapping;
-            self.apply_logit_softcap(logits, num_tokens * vocab, cap, stream)?;
+            let Some(total_elems) = num_tokens.checked_mul(vocab) else {
+                anyhow::bail!("lm_head_int8_block32: num_tokens * vocab u32 overflow");
+            };
+            self.apply_logit_softcap(logits, total_elems, cap, stream)?;
         }
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -1477,12 +1504,12 @@ impl TransformerModel {
                 mode = "full_logits",
                 eager_owned = self.lm_head_int8_block32.is_some(),
                 bf16_reclaimed = self.lm_head_weight.weight.is_null(),
-                rows = plan.rows,
-                vocab = plan.vocab,
-                hidden = plan.hidden,
-                grid_y = plan.grid_y,
-                m_blocks = plan.m_blocks,
-                block_threads,
+                rows = num_tokens,
+                vocab = first_plan.vocab,
+                hidden = first_plan.hidden,
+                grid_y = first_plan.grid_y,
+                m_blocks = first_plan.m_blocks,
+                block_threads = first_block_threads,
                 "LM_HEAD_INT8_BLOCK32_ENGAGED"
             );
         });

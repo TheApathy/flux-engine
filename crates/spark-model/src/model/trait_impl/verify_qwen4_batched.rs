@@ -3394,6 +3394,10 @@ impl TransformerModel {
                             graph_capture: true,
                             ..ctx
                         };
+                        crate::layers::moe::qwen4_moe_status::prepare_for_graph_capture(
+                            self.gpu.as_ref(),
+                            stream,
+                        )?;
                         let capture_res: Result<GraphHandle> = (|| {
                             let capture = super::capture_guard::CaptureGuard::begin(
                                 self.gpu.as_ref(),
@@ -3683,6 +3687,10 @@ impl TransformerModel {
                         graph_capture: true,
                         ..ctx
                     };
+                    crate::layers::moe::qwen4_moe_status::prepare_for_graph_capture(
+                        self.gpu.as_ref(),
+                        stream,
+                    )?;
                     let capture_res: Result<GraphHandle> = (|| {
                         let capture = super::capture_guard::CaptureGuard::begin(
                             self.gpu.as_ref(),
@@ -3919,6 +3927,7 @@ impl TransformerModel {
                 (tokens, None)
             }
         };
+        crate::layers::moe::MoeLayer::flush_batched_verify_moe_status(self.gpu.as_ref(), stream)?;
         #[cfg(not(all(feature = "cuda", target_os = "linux")))]
         let _ = &rejection_words_u;
 

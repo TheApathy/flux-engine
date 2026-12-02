@@ -144,7 +144,7 @@ impl TransformerModel {
         if crate::layers::qwen4_hyper::pending::discard_stale() {
             tracing::warn!("dropped a stale pending HC injection from a failed prefill chunk");
         }
-        if chunk_start == 0 && crate::layers::moe::qwen4_moe_status::discard_stale() {
+        if chunk_start == 0 && crate::layers::moe::qwen4_moe_status::discard_stale_prefill_slots() {
             tracing::warn!("dropped deferred compact-MoE status words from a failed prefill chunk");
         }
         // ATLAS_QWEN4_PREFILL_OPROJ_AMAX_FUSED: count this chunk's o_proj hand-offs (receipt below).

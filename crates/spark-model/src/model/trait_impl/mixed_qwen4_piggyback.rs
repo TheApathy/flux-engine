@@ -802,7 +802,9 @@ impl TransformerModel {
         if crate::layers::qwen4_hyper::pending::discard_stale() {
             tracing::warn!("dropped stale pending HC injection before mixed prefill+decode round");
         }
-        if prefill_chunk_start == 0 && crate::layers::moe::qwen4_moe_status::discard_stale() {
+        if prefill_chunk_start == 0
+            && crate::layers::moe::qwen4_moe_status::discard_stale_prefill_slots()
+        {
             tracing::warn!(
                 "dropped stale deferred compact-MoE status words before mixed prefill+decode round"
             );

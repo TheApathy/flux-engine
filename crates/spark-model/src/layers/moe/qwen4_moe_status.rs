@@ -298,23 +298,39 @@ pub(crate) fn constant_with(
     })
 }
 
+/// Ensure sticky status words are initialized to `(0, PLANNED)` prior to entering CUDA graph
+/// capture so `is_capture_ready` admits Tensor Core compact MoE inside the captured graph.
+pub(crate) fn prepare_for_graph_capture(gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    if !selected() || is_capturing(gpu, stream) {
+        return Ok(());
+    }
+    with_state(gpu, stream, |s| ensure_sticky_clean(gpu, s, stream))
+}
+
 /// Return the single pre-initialized `PLANNED` (`1`) shared-expert status word for graph-safe
 /// sticky status tracking (zero per-layer slot consumption, zero D2D copies, fixed address across
 /// CUDA graph replays).
 pub(crate) fn sticky_shared_status(gpu: &dyn GpuBackend, stream: u64) -> Result<DevicePtr> {
+    let capturing = is_capturing(gpu, stream);
     with_state(gpu, stream, |s| {
         ensure_sticky_clean(gpu, s, stream)?;
-        s.sticky_pending = true;
+        if !capturing {
+            s.sticky_pending = true;
+        }
         Ok(s.shared_status)
     })
 }
 
 /// Return `(shared_status, sticky_err)` device pointers for fused post-reduce `atomicOr` status
-/// accumulation, ensuring both words are initialized and marking a sticky check pending.
+/// accumulation, ensuring both words are initialized and marking a sticky check pending on
+/// eager executions.
 pub(crate) fn sticky_ptrs(gpu: &dyn GpuBackend, stream: u64) -> Result<(DevicePtr, DevicePtr)> {
+    let capturing = is_capturing(gpu, stream);
     with_state(gpu, stream, |s| {
         ensure_sticky_clean(gpu, s, stream)?;
-        s.sticky_pending = true;
+        if !capturing {
+            s.sticky_pending = true;
+        }
         Ok((s.shared_status, s.sticky_err))
     })
 }
@@ -505,6 +521,20 @@ fn check_words(bytes: &[u8], labels: &[&'static str]) -> Result<()> {
         })?;
     }
     Ok(())
+}
+
+/// Drop prefill slot-table entries queued by an interrupted prefill chunk without disturbing
+/// decode/verify sticky status words (`sticky_pending` / `sticky_dirty`).
+pub(crate) fn discard_stale_prefill_slots() -> bool {
+    let mut guard = STATE.lock().expect("MoE status state lock poisoned");
+    match guard.as_mut() {
+        Some(s) if !s.labels.is_empty() => {
+            s.labels.clear();
+            s.slots_dirty = true;
+            true
+        }
+        _ => false,
+    }
 }
 
 /// Drop slots/sticky state queued by a chunk that failed before its flush; returns whether any
@@ -867,5 +897,45 @@ mod tests {
             assert!(!s.slots_dirty);
             assert!(s.sticky_dirty);
         }
+    }
+
+    #[test]
+    fn discard_stale_prefill_slots_preserves_sticky_capture_readiness() {
+        let gpu = StatusTestGpu::new(0x7);
+        let mut guard = STATE.lock().expect("MoE status state lock poisoned");
+        let prev = guard.take();
+        *guard = Some(State {
+            slots: gpu.alloc(SLOTS * 4).unwrap(),
+            slots_dirty: false,
+            labels: vec!["routed"],
+            sticky_err: gpu.alloc(4).unwrap(),
+            shared_status: gpu.alloc(4).unwrap(),
+            sticky_pending: true,
+            sticky_dirty: false,
+            verify_prewarmed: false,
+            constants: HashMap::new(),
+        });
+        drop(guard);
+
+        // Prefill entry must drop only stale slot-table labels, never dirtying sticky words.
+        assert!(discard_stale_prefill_slots());
+        assert!(!discard_stale_prefill_slots());
+        assert!(is_capture_ready(32, false, false));
+        {
+            let guard = STATE.lock().expect("MoE status state lock poisoned");
+            let s = guard.as_ref().unwrap();
+            assert!(s.slots_dirty);
+            assert!(s.sticky_pending);
+            assert!(!s.sticky_dirty);
+        }
+
+        // Full discard_stale (failed chunk cleanup) still clears sticky_pending and marks dirty,
+        // and ensure_sticky_clean restores capture readiness cleanly.
+        assert!(discard_stale());
+        assert!(!is_capture_ready(32, false, false));
+        with_state(&gpu, 0x7, |s| ensure_sticky_clean(&gpu, s, 0x7)).unwrap();
+        assert!(is_capture_ready(32, false, false));
+
+        *STATE.lock().expect("MoE status state lock poisoned") = prev;
     }
 }

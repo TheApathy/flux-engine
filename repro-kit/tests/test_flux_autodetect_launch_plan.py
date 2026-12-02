@@ -1092,6 +1092,7 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         "ATLAS_CUDA_PDL": "1",
         "ATLAS_CUDA_WFET_SYNC": "1",
         "ATLAS_HISTORY_DRAFTS": "1",
+        "ATLAS_LM_HEAD_INT8_BLOCK32": "1",
         "ATLAS_SAMPLER_DEVICE_TOPK": "auto",
         "ATLAS_QWEN4_SEQSTATE": "1",
         "ATLAS_MOE_T_LANES_ROWS_DOWN_T8": "1",
@@ -1384,10 +1385,13 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
             _, plan_nvfp4_101 = plan_with_hw(101.0, mode="high-kv", env={"FLUX_CONCURRENCY": "16"})
             self.assertEqual(_arg_value(plan_nvfp4_101["command"], "--kv-pool-tokens"), "786432")
 
-            # 1x Spark tight host (90 GiB): 256K BF16, 65536 watermark (4 slots instead of 2).
+            # 1x Spark tight host (90 GiB): 256K BF16, 28672 watermark at C>=8 (8 slots instead of 3),
+            # 65536 watermark at C<8 (4 slots).
             _, plan_bf16_90 = plan_with_hw(90.0, env={"FLUX_CONCURRENCY": "16"})
             self.assertEqual(_arg_value(plan_bf16_90["command"], "--kv-pool-tokens"), "262144")
-            self.assertEqual(plan_bf16_90["env"]["ATLAS_KV_ADMIT_WATERMARK"], "65536")
+            self.assertEqual(plan_bf16_90["env"]["ATLAS_KV_ADMIT_WATERMARK"], "28672")
+            _, plan_bf16_90_c4 = plan_with_hw(90.0, env={"FLUX_CONCURRENCY": "4"})
+            self.assertEqual(plan_bf16_90_c4["env"]["ATLAS_KV_ADMIT_WATERMARK"], "65536")
 
             # 2x Spark TP=2 + EP=2 (PP=1): unlocks W=8 DFlash2 at C=1 and C=16, 4M BF16 / 7M NVFP4.
             _, plan_2x_c1 = plan_with_hw(118.0, mode="2x-spark")

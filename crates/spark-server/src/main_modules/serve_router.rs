@@ -254,6 +254,7 @@ pub(crate) async fn build_and_serve(
         .route("/ready", get(api::health))
         .route("/health/live", get(api::health_live))
         .route("/metrics", get(api::metrics_handler))
+        .route("/version", get(api::version_handler))
         // Body size limit. Default 128 MiB covers 1M-token prompts and
         // multi-image payloads; override via `FLUX_MAX_BODY_BYTES` or
         // `ATLAS_MAX_BODY_BYTES` (in bytes). Lowering it protects against
