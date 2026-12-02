@@ -151,6 +151,8 @@ mod rmsnorm_nvfp4;
 mod sampling;
 #[path = "ops/sparsity.rs"]
 mod sparsity;
+#[path = "ops/sphere_index.rs"]
+pub mod sphere_index;
 #[path = "ops/ssm_gdn_a.rs"]
 mod ssm_gdn_a;
 #[path = "ops/ssm_gdn_b.rs"]
@@ -247,6 +249,7 @@ pub use quant_dispatch::*;
 pub use rmsnorm_nvfp4::*;
 pub use sampling::*;
 pub use sparsity::*;
+pub use sphere_index::*;
 pub use ssm_gdn_a::*;
 pub use ssm_gdn_b::*;
 pub use ssm_gdn_batched::*;

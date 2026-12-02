@@ -120,6 +120,8 @@ impl Qwen3AttentionLayer {
         // Gemma-4 target, and no other model reaches the wide-head dispatch.
         let prefill_attn_512_tc_requested =
             config.head_dim > 256 && super::prefill::wide_prefill_attn_tc_requested()?;
+        let sphere_sparse =
+            super::sphere_sparse::SphereSparseRuntime::from_env_for_model(gpu, config)?;
         Ok(Self {
             input_norm,
             attn,
@@ -880,6 +882,7 @@ impl Qwen3AttentionLayer {
             fp8_fp8_gemm_k: gpu.kernel("w4a16", "fp8_fp8_gemm_t")?,
             fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_gemm_t_m128")?,
             fp8_fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_fp8_gemm_t_m128")?,
+            sphere_sparse,
             fp8_calibration: if fp8_calibration_tokens > 0
                 && matches!(
                     kv_dtype,

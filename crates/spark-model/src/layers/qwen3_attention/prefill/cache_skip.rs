@@ -692,6 +692,20 @@ impl Qwen3AttentionLayer {
                 stream,
                 ctx.graph_capture,
             )?;
+            if meta.num_seqs == 1 {
+                self.update_sphere_index_prefill_chunk(
+                    ctx.gpu,
+                    kv_cache,
+                    meta.block_table,
+                    write_start,
+                    write_count,
+                    nq,
+                    nkv,
+                    hd,
+                    stream,
+                    ctx.graph_capture,
+                )?;
+            }
         }
         aprof!("kv_cache_write", t0);
         t0 = if ctx.profile {

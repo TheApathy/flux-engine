@@ -138,3 +138,6 @@ ATLAS_COMPLETIONS_RAW_NO_THINK_PREFIX	NUMERICS	opt-in raw /v1/completions text p
 ATLAS_DETERMINISTIC_BATCH	NUMERICS	opt-in M-invariant deterministic batch decode/verify routing guaranteeing B=1==B=2==B=4==B=8==B=16 bit-exactness (layers/deterministic_batch.rs)
 ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH	NUMERICS	opt-in 1-hop non-cascading successor (b+1) co-fetch in Qwen4 Native QSA top-512 block selection (layers/qwen4_qsa.rs)
 ATLAS_GLM53_DSA_SUCCESSOR_COFETCH	NUMERICS	opt-in 1-hop non-cascading successor (b+1) co-fetch in GLM-5.3 DSA top-512 pool selection (kv_cache/glm53_dsa.rs)
+ATLAS_SPHERE_SPARSE_ATTN	NUMERICS	opt-in clean-room SphereIndex zero-copy sparse paged decode attention (layers/ops/sphere_index.rs)
+ATLAS_SPHERE_SPARSE_PREFILL	NUMERICS	opt-in 128-token mean-query SphereIndex block-sparse continuation prefill on layers >= 2 (layers/ops/sphere_index.rs)
+ATLAS_SPHERE_RESIDENT_TOKENS	NUMERICS	active resident KV token window budget W for SphereIndex sparse attention/prefill (layers/ops/sphere_index.rs)

@@ -451,6 +451,22 @@ impl Qwen3AttentionLayer {
                 stream,
                 ctx.graph_capture,
             )?;
+            if let Some(single_meta) = meta_for_single
+                && single_meta.num_seqs == 1
+            {
+                self.update_sphere_index_prefill_chunk(
+                    ctx.gpu,
+                    kv_cache,
+                    single_meta.block_table,
+                    seq_len_start,
+                    num_tokens,
+                    nq,
+                    nkv,
+                    hd,
+                    stream,
+                    ctx.graph_capture,
+                )?;
+            }
         }
 
         // ── 8. Paged Flash Attention for chunk 1+ ── (extracted to paged_attn.rs)
@@ -504,9 +520,104 @@ impl Qwen3AttentionLayer {
                 disk_last_offloaded_per_layer,
                 stream,
             };
-            match self.prefill_attention_paged_attn(kv_cache, ctx, &mut args)? {
-                super::paged_attn::PagedAttnOutcome::EarlyReturn(out) => return Ok(out),
-                super::paged_attn::PagedAttnOutcome::Continue => {}
+            let sphere_prefill_handled = if self.sphere_sparse_prefill_eligible(
+                kv_cache,
+                seq_len_start,
+                meta.num_seqs,
+                n,
+                nq,
+                nkv,
+                hd,
+                bs as u32,
+            )? {
+                let tile_tokens = ops::SPHERE_PREFILL_TILE_TOKENS as usize;
+                let total_tiles = num_tokens.div_ceil(tile_tokens);
+                let row_bytes = q_dim * bf16;
+                let mut handled = true;
+                for batch_base in
+                    (0..total_tiles).step_by(super::super::sphere_sparse::SPHERE_PREFILL_TILE_BATCH)
+                {
+                    let batch_tiles = (total_tiles - batch_base)
+                        .min(super::super::sphere_sparse::SPHERE_PREFILL_TILE_BATCH);
+                    let batch_tok_start = batch_base * tile_tokens;
+                    let batch_tok_len =
+                        (num_tokens - batch_tok_start).min(batch_tiles * tile_tokens);
+                    let Some(plan) = self.prepare_sphere_sparse_prefill_batch(
+                        ctx.gpu,
+                        kv_cache,
+                        q_contiguous.offset(batch_tok_start * row_bytes),
+                        batch_tok_len as u32,
+                        batch_tiles as u32,
+                        seq_len_start,
+                        kv_len,
+                        meta.block_table,
+                        meta.max_blocks_per_seq,
+                        nq,
+                        nkv,
+                        hd,
+                        stream,
+                        ctx.graph_capture,
+                    )?
+                    else {
+                        handled = false;
+                        break;
+                    };
+                    for local_t in 0..batch_tiles {
+                        let tile_idx = batch_base + local_t;
+                        let tile_tok_start = (tile_idx * tile_tokens) as u32;
+                        let tile_tok_len =
+                            (n - tile_tok_start).min(ops::SPHERE_PREFILL_TILE_TOKENS);
+                        let tile_q_offset =
+                            plan.k_prior * ops::SPHERE_BLOCK_SIZE + plan.chunk_rem + tile_tok_start;
+                        let tile_kv_len = tile_q_offset + tile_tok_len;
+                        let tile_bt_ptr = plan.tile_block_tables_base.offset(
+                            local_t
+                                * (plan.prefill_table_stride as usize)
+                                * std::mem::size_of::<i32>(),
+                        );
+                        let tile_meta = crate::layer::AttnMetadataDev {
+                            block_table: tile_bt_ptr,
+                            max_blocks_per_seq: plan.prefill_table_stride,
+                            ..meta
+                        };
+                        let mut tile_args = super::paged_attn::PagedAttnArgs {
+                            q_contiguous: q_contiguous
+                                .offset((tile_tok_start as usize) * row_bytes),
+                            k_contiguous,
+                            v_contiguous,
+                            attn_out: attn_out.offset((tile_tok_start as usize) * row_bytes),
+                            n: tile_tok_len,
+                            seq_len_start: tile_q_offset as usize,
+                            num_tokens: tile_tok_len as usize,
+                            nq,
+                            nkv,
+                            hd,
+                            bs,
+                            bf16,
+                            inv_sqrt_d,
+                            kv_len: tile_kv_len,
+                            meta: &tile_meta,
+                            block_table: args.block_table,
+                            disk_block_ids: args.disk_block_ids,
+                            disk_last_offloaded_per_layer: args.disk_last_offloaded_per_layer,
+                            stream,
+                        };
+                        if let super::paged_attn::PagedAttnOutcome::EarlyReturn(out) =
+                            self.prefill_attention_paged_attn(kv_cache, ctx, &mut tile_args)?
+                        {
+                            return Ok(out);
+                        }
+                    }
+                }
+                handled
+            } else {
+                false
+            };
+            if !sphere_prefill_handled {
+                match self.prefill_attention_paged_attn(kv_cache, ctx, &mut args)? {
+                    super::paged_attn::PagedAttnOutcome::EarlyReturn(out) => return Ok(out),
+                    super::paged_attn::PagedAttnOutcome::Continue => {}
+                }
             }
             if self.mla.is_none() && wide_contiguous {
                 self.write_kv_cache(
@@ -524,6 +635,20 @@ impl Qwen3AttentionLayer {
                     stream,
                     ctx.graph_capture,
                 )?;
+                if meta.num_seqs == 1 {
+                    self.update_sphere_index_prefill_chunk(
+                        ctx.gpu,
+                        kv_cache,
+                        meta.block_table,
+                        seq_len_start,
+                        num_tokens,
+                        nq,
+                        nkv,
+                        hd,
+                        stream,
+                        ctx.graph_capture,
+                    )?;
+                }
             } else if self.mla.is_none() {
                 // TurboQuant iWHT(attn_out) bookend after paged attention over rotated V.
                 self.apply_turbo_out_iwht(ctx.gpu, attn_out, n * nq, hd, stream)?;

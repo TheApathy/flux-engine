@@ -744,6 +744,30 @@ impl Qwen3AttentionLayer {
         gate: Option<(DevicePtr, u32)>,
         stream: u64,
     ) -> Result<bool> {
+        let (block_table, seq_lens, max_blocks_per_seq, max_seq_len_host) =
+            if let Some((sparse_bt, sparse_lens, sparse_cap, capped_host)) = self
+                .maybe_prepare_sphere_sparse_decode(
+                    gpu,
+                    q,
+                    kv_cache,
+                    block_table,
+                    seq_lens,
+                    max_blocks_per_seq,
+                    num_seqs,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    block_size,
+                    q_stride,
+                    kv_indirection,
+                    max_seq_len_host,
+                    stream,
+                )?
+            {
+                (sparse_bt, sparse_lens, sparse_cap, capped_host)
+            } else {
+                (block_table, seq_lens, max_blocks_per_seq, max_seq_len_host)
+            };
         let det_batch = crate::layers::deterministic_batch::deterministic_batch_policy()?;
         let sliding = self.sliding_window.unwrap_or(0);
         if let Some((gate_ptr, gate_stride)) = gate
