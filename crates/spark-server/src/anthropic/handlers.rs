@@ -53,6 +53,9 @@ pub async fn messages(
             error.into(),
         );
     }
+    if let Err(error) = req.validate_params() {
+        return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", error);
+    }
     tracing::info!(
         "Anthropic request: max_tokens={}, thinking={:?}, tools={}, model={}, stream={}",
         req.max_tokens,

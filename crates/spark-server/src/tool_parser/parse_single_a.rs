@@ -133,10 +133,16 @@ pub(super) fn parse_one_call(text: &str, idx: u32) -> Option<ToolCall> {
         let args = v
             .get("arguments")
             .map(|a| {
-                // If arguments is already a string (pre-serialized JSON), use directly.
-                // Otherwise serialize the object/array value to a JSON string.
+                // If arguments is already a string (pre-serialized JSON), use directly
+                // unless empty/whitespace, which normalizes to `{}` for zero-arg tools.
                 if let Some(s) = a.as_str() {
-                    s.to_string()
+                    if s.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        s.to_string()
+                    }
+                } else if a.is_null() {
+                    "{}".to_string()
                 } else {
                     serde_json::to_string(a).unwrap_or_else(|_| "{}".into())
                 }
@@ -393,4 +399,26 @@ fn extract_json_string(text: &str, key: &str) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_one_call_normalizes_empty_or_null_json_arguments_to_empty_object() {
+        for raw in [
+            r#"{"name": "get_session", "arguments": ""}"#,
+            r#"{"name": "get_session", "arguments": "   "}"#,
+            r#"{"name": "get_session", "arguments": null}"#,
+            r#"{"name": "get_session"}"#,
+        ] {
+            let tc = parse_one_call(raw, 0).expect("must parse zero-arg tool call");
+            assert_eq!(tc.function.name, "get_session");
+            assert_eq!(
+                tc.function.arguments, "{}",
+                "input {raw} must normalize arguments to '{{}}'"
+            );
+        }
+    }
 }

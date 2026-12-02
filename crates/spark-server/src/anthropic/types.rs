@@ -47,6 +47,56 @@ impl MessagesRequest {
             AnthropicContent::Blocks(blocks) => blocks.iter().any(ContentBlock::contains_image),
         })
     }
+
+    /// Validate Anthropic-specific request fields before lowering to OpenAI format.
+    pub(super) fn validate_params(&self) -> Result<(), String> {
+        if let Some(t) = self.temperature
+            && !t.is_finite()
+        {
+            return Err("temperature must be a finite number".to_string());
+        }
+        if let Some(p) = self.top_p
+            && !p.is_finite()
+        {
+            return Err("top_p must be a finite number".to_string());
+        }
+        if let Some(tc) = &self.tool_choice {
+            match tc.choice_type.as_str() {
+                "auto" | "any" | "none" => {}
+                "tool" => {
+                    if tc.name.as_deref().is_none_or(|n| n.trim().is_empty()) {
+                        return Err(
+                            "tool_choice with type 'tool' requires a non-empty 'name'".to_string()
+                        );
+                    }
+                }
+                other => {
+                    return Err(format!(
+                        "Invalid tool_choice.type '{other}': expected 'auto', 'any', 'tool', or 'none'"
+                    ));
+                }
+            }
+        }
+        if let Some(thinking) = &self.thinking {
+            match thinking.thinking_type.as_str() {
+                "enabled" => {
+                    if thinking.budget_tokens == Some(0) {
+                        return Err(
+                            "thinking.budget_tokens must be at least 1 when thinking is enabled"
+                                .to_string(),
+                        );
+                    }
+                }
+                "disabled" | "adaptive" => {}
+                other => {
+                    return Err(format!(
+                        "Invalid thinking.type '{other}': expected 'enabled', 'disabled', or 'adaptive'"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// System content: either a plain string or an array of content blocks.
