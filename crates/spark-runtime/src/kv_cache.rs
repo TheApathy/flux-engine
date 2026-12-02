@@ -31,8 +31,7 @@
 //!      costs prefill (~25% slower — the re-encode is not free); DECODE is
 //!      unaffected because the trellis is decoded by table lookup.
 //!   3. DECODE kernel: a new `paged_decode_attn_tcqN` variant that dequantizes the
-//!      trellis codes inline (the Turbo2 note below shows the missing-decoder
-//!      pattern to avoid).
+//!      trellis codes inline (mirroring `paged_decode_attn_turbo{2,3,4,8}`).
 //!   4. VBR schedule: start hi-precision and degrade layer-by-layer as context
 //!      grows. In Atlas terms this is a DYNAMIC version of the per-layer dtype
 //!      vector — shrink the high-precision layer set (see the server's
@@ -80,11 +79,9 @@ pub enum KvCacheDtype {
     /// 3-bit WHT + Lloyd-Max (8 levels). 22% smaller than turbo4.
     Turbo3,
     /// 2-bit WHT + Lloyd-Max (4 levels). 6.4x compression vs bf16 (2.5 bits/elem
-    /// total: 2 b data + 0.5 b FP8 scale per 16-elem group). Currently has
-    /// reshape_and_cache_flash_turbo2 write kernel but no
-    /// paged_decode_attn_turbo2 — decoder kernel is the remaining port; in
-    /// this build Turbo2 dispatch routes to turbo3 decode and will produce
-    /// garbage at runtime (use only to verify the write side compiles).
+    /// total: 2 b data + 0.5 b FP8 scale per 16-elem group). Backed by
+    /// `reshape_and_cache_flash_turbo2` on the write path and dedicated
+    /// `paged_decode_attn_turbo2` kernels (`HDIM` 128, 256, and 512) on decode.
     Turbo2,
     /// WHT + FP8 E4M3 data + per-group BF16 scales (9.0 bits/elem total: 8 b
     /// data + 1.0 b BF16 scale per 16-elem group, +12.5% vs raw FP8) with
@@ -137,10 +134,8 @@ impl KvCacheDtype {
     /// place that must stay in step with the enum — a variant added without a
     /// row here is a dtype the parser takes and the UI cannot offer.
     ///
-    /// Includes `Turbo2` deliberately, even though its decode kernel is not
-    /// ported and it produces garbage at runtime: hiding an accepted option
-    /// from the UI conceals the gap instead of closing it, and the variant's
-    /// own doc comment is where that warning belongs.
+    /// Includes `Turbo2` alongside the higher-bit `Turbo{3,4,8}` symmetric
+    /// variants and all asymmetric K/V combinations.
     pub const ALL: [KvCacheDtype; 16] = [
         KvCacheDtype::Bf16,
         KvCacheDtype::Fp8,

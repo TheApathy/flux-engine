@@ -703,6 +703,16 @@ impl TransformerModel {
         seq: &SequenceState,
         writer: &mut dyn std::io::Write,
     ) -> Result<()> {
+        let kv_quant = spark_runtime::wht_int4::resolve_swap_kv_quant_from_env()?;
+        self.save_sequence_state_with_quant(seq, kv_quant, writer)
+    }
+
+    pub(super) fn save_sequence_state_with_quant(
+        &self,
+        seq: &SequenceState,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<()> {
         // Materialize any deferred KEEP_LATE DeltaNet rows and drain before
         // host-side D2H serialization reads `h_state`/`conv_state`.
         if self.has_gdn_keep_late_pending(seq.slot_idx) {
@@ -723,21 +733,47 @@ impl TransformerModel {
         let gpu = self.gpu.as_ref();
 
         // Phase 1: Copy all KV block data from GPU to host buffers under the lock.
-        let kv_buffers = {
+        let (kv_buffers, layer_meta) = {
             let kv = self.kv_cache.lock();
-            let mut bufs = Vec::with_capacity(seq.block_table.len() * kv.num_layers());
+            let num_layers = kv.num_layers();
+            let meta: Vec<(spark_runtime::kv_cache::KvCacheDtype, usize)> = (0..num_layers)
+                .map(|i| (kv.dtype_for_layer(i), kv.config().dims_for_layer(i).1))
+                .collect();
+            let mut bufs = Vec::with_capacity(seq.block_table.len() * num_layers);
             for &block_idx in &seq.block_table {
-                for layer_idx in 0..kv.num_layers() {
+                for layer_idx in 0..num_layers {
                     bufs.push(kv.read_block(layer_idx, block_idx, gpu)?);
                 }
             }
-            bufs
+            (bufs, meta)
         }; // Lock released here.
 
-        // Phase 2: Write KV data to disk (no lock held).
-        for (k_data, v_data) in &kv_buffers {
-            writer.write_all(k_data)?;
-            writer.write_all(v_data)?;
+        // Phase 2: Write KV data to disk (no lock held). When `kv_quant == WhtInt4`,
+        // BF16 KV layers with supported `head_dim` compress `3.88x` (`D/2 + 4` B/vec).
+        if kv_quant == spark_runtime::wht_int4::SwapKvQuant::WhtInt4 {
+            writer.write_all(&spark_runtime::wht_int4::SWAP_WHT_INT4_MAGIC)?;
+            let num_layers = layer_meta.len().max(1);
+            let mut k_comp = Vec::new();
+            let mut v_comp = Vec::new();
+            for (idx, (k_data, v_data)) in kv_buffers.iter().enumerate() {
+                let (dt, hd) = layer_meta[idx % num_layers];
+                if dt == spark_runtime::kv_cache::KvCacheDtype::Bf16
+                    && spark_runtime::wht_int4::supports_dim(hd)
+                {
+                    spark_runtime::wht_int4::quantize_bf16_slab_bytes(k_data, hd, &mut k_comp)?;
+                    spark_runtime::wht_int4::quantize_bf16_slab_bytes(v_data, hd, &mut v_comp)?;
+                    writer.write_all(&k_comp)?;
+                    writer.write_all(&v_comp)?;
+                } else {
+                    writer.write_all(k_data)?;
+                    writer.write_all(v_data)?;
+                }
+            }
+        } else {
+            for (k_data, v_data) in &kv_buffers {
+                writer.write_all(k_data)?;
+                writer.write_all(v_data)?;
+            }
         }
 
         // Phase 3: Copy SSM states from GPU to host, then write to disk.
@@ -811,6 +847,17 @@ impl TransformerModel {
         num_blocks: usize,
         reader: &mut dyn std::io::Read,
     ) -> Result<()> {
+        let kv_quant = spark_runtime::wht_int4::resolve_swap_kv_quant_from_env()?;
+        self.restore_sequence_state_with_quant(seq, num_blocks, kv_quant, reader)
+    }
+
+    pub(super) fn restore_sequence_state_with_quant(
+        &self,
+        seq: &mut SequenceState,
+        num_blocks: usize,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<()> {
         self.reset_gdn_keep_late_slot(seq.slot_idx);
         if self.config.is_qwen4_exp() && crate::model::seqstate::enabled() {
             return self.restore_qwen4_seqstate(seq, num_blocks, reader);
@@ -818,22 +865,67 @@ impl TransformerModel {
         let gpu = self.gpu.as_ref();
 
         // Phase 1: Read all KV block data from disk into host buffers.
-        let (num_layers, block_size, layer_strides) = {
+        let (num_layers, block_size, layer_info) = {
             let kv = self.kv_cache.lock();
             let n = kv.num_layers();
-            let strides: Vec<usize> = (0..n).map(|i| kv.block_stride_bytes_for_layer(i)).collect();
-            (n, kv.block_size(), strides)
+            let info: Vec<(usize, spark_runtime::kv_cache::KvCacheDtype, usize, usize)> = (0..n)
+                .map(|i| {
+                    let (nkv, hd) = kv.config().dims_for_layer(i);
+                    (
+                        kv.block_stride_bytes_for_layer(i),
+                        kv.dtype_for_layer(i),
+                        nkv,
+                        hd,
+                    )
+                })
+                .collect();
+            (n, kv.block_size(), info)
         };
+
+        if kv_quant == spark_runtime::wht_int4::SwapKvQuant::WhtInt4 {
+            let mut hdr = [0u8; 8];
+            reader.read_exact(&mut hdr)?;
+            anyhow::ensure!(
+                hdr == spark_runtime::wht_int4::SWAP_WHT_INT4_MAGIC,
+                "invalid wht_int4 swap stream magic: {hdr:?}"
+            );
+        }
 
         let mut kv_buffers = Vec::with_capacity(num_blocks * num_layers);
         for _ in 0..num_blocks {
-            for layer_idx in 0..num_layers {
-                let stride = layer_strides[layer_idx];
-                let mut k_data = vec![0u8; stride];
-                let mut v_data = vec![0u8; stride];
-                reader.read_exact(&mut k_data)?;
-                reader.read_exact(&mut v_data)?;
-                kv_buffers.push((k_data, v_data));
+            for &(stride, dt, nkv, hd) in &layer_info {
+                if kv_quant == spark_runtime::wht_int4::SwapKvQuant::WhtInt4
+                    && dt == spark_runtime::kv_cache::KvCacheDtype::Bf16
+                    && spark_runtime::wht_int4::supports_dim(hd)
+                {
+                    let num_vecs = block_size * nkv;
+                    let comp_bytes = num_vecs * spark_runtime::wht_int4::packet_bytes(hd);
+                    let mut k_comp = vec![0u8; comp_bytes];
+                    let mut v_comp = vec![0u8; comp_bytes];
+                    reader.read_exact(&mut k_comp)?;
+                    reader.read_exact(&mut v_comp)?;
+                    let mut k_data = Vec::new();
+                    let mut v_data = Vec::new();
+                    spark_runtime::wht_int4::dequantize_bf16_slab_bytes(
+                        &k_comp,
+                        num_vecs,
+                        hd,
+                        &mut k_data,
+                    )?;
+                    spark_runtime::wht_int4::dequantize_bf16_slab_bytes(
+                        &v_comp,
+                        num_vecs,
+                        hd,
+                        &mut v_data,
+                    )?;
+                    kv_buffers.push((k_data, v_data));
+                } else {
+                    let mut k_data = vec![0u8; stride];
+                    let mut v_data = vec![0u8; stride];
+                    reader.read_exact(&mut k_data)?;
+                    reader.read_exact(&mut v_data)?;
+                    kv_buffers.push((k_data, v_data));
+                }
             }
         }
 

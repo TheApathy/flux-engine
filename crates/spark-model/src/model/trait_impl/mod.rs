@@ -1213,6 +1213,16 @@ impl Model for TransformerModel {
         self.ensure_verify_sequence_idle(seq)?;
         self.save_sequence_state_dispatch(seq, writer)
     }
+    fn save_sequence_state_quantized(
+        &self,
+        seq: &SequenceState,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        crate::model::verify_failure::check()?;
+        self.ensure_verify_sequence_idle(seq)?;
+        self.save_sequence_state_with_quant(seq, kv_quant, writer)
+    }
     fn restore_sequence_state(
         &self,
         seq: &mut SequenceState,
@@ -1224,6 +1234,19 @@ impl Model for TransformerModel {
         seq.verify_frame = None;
         self.discard_native_verify_frame(seq);
         self.restore_sequence_state_dispatch(seq, num_blocks, reader)
+    }
+    fn restore_sequence_state_quantized(
+        &self,
+        seq: &mut SequenceState,
+        num_blocks: usize,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<()> {
+        crate::model::verify_failure::check()?;
+        self.ensure_verify_sequence_idle(seq)?;
+        seq.verify_frame = None;
+        self.discard_native_verify_frame(seq);
+        self.restore_sequence_state_with_quant(seq, num_blocks, kv_quant, reader)
     }
     fn num_free_blocks(&self) -> usize {
         self.num_free_blocks_dispatch()

@@ -995,7 +995,7 @@ impl Qwen3AttentionLayer {
                 }
             }
             // Turbo4/3: same 4-bit interface as NVFP4 (block_stride + data_section layout).
-            KvCacheDtype::Turbo4 | KvCacheDtype::Turbo3 | KvCacheDtype::Turbo2 => {
+            KvCacheDtype::Turbo4 | KvCacheDtype::Turbo3 => {
                 let kernel = if head_dim > 256 && self.paged_decode_512_k.0 != 0 {
                     self.paged_decode_512_k
                 } else {
@@ -1003,7 +1003,6 @@ impl Qwen3AttentionLayer {
                 };
                 let data_bytes = match self.kv_dtype {
                     KvCacheDtype::Turbo3 => kv_cache.turbo3_data_bytes() as u64,
-                    KvCacheDtype::Turbo2 => kv_cache.turbo2_data_bytes() as u64,
                     _ => kv_cache.turbo4_data_bytes() as u64,
                 };
                 ops::paged_decode_attn_nvfp4(
@@ -1025,6 +1024,38 @@ impl Qwen3AttentionLayer {
                     q_stride,
                     kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx) as u64,
                     data_bytes,
+                    kv_indirection,
+                    kv_indir_base_ptr,
+                    kv_indir_stride,
+                    stream,
+                )
+            }
+            // Turbo2: dedicated 2-bit WHT + Lloyd-Max 4-level decode kernel.
+            KvCacheDtype::Turbo2 => {
+                let kernel = if head_dim > 256 && self.paged_decode_512_k.0 != 0 {
+                    self.paged_decode_512_k
+                } else {
+                    self.paged_decode_k
+                };
+                ops::paged_decode_attn_turbo2(
+                    gpu,
+                    kernel,
+                    q,
+                    kv_cache.k_pool_ptr(self.attn_layer_idx),
+                    kv_cache.v_pool_ptr(self.attn_layer_idx),
+                    output,
+                    block_table,
+                    seq_lens,
+                    max_blocks_per_seq,
+                    num_seqs,
+                    num_q_heads,
+                    num_kv_heads,
+                    head_dim,
+                    block_size,
+                    inv_sqrt_d,
+                    q_stride,
+                    kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx) as u64,
+                    kv_cache.turbo2_data_bytes() as u64,
                     kv_indirection,
                     kv_indir_base_ptr,
                     kv_indir_stride,
@@ -1789,6 +1820,419 @@ mod dynamic_sm_tests {
             gqa12_ragged_grid_and_workspace_bytes_for_sms_with_cap(24, 2, 256, 188, fp8_wide)
                 .map(|(p, g, _)| (p, g)),
             Some((64, 2))
+        );
+    }
+
+    #[test]
+    fn turbo2_run_paged_decode_dispatches_turbo2_and_matches_cpu_ref() {
+        use std::ffi::c_void;
+        use std::sync::Mutex;
+
+        use crate::layers::{FfnComponent, Qwen3AttentionLayer};
+        use crate::weight_map::{AttentionWeights, DenseWeight, QuantizedWeight};
+        use anyhow::Result;
+        use atlas_core::config::ModelConfig;
+        use half::bf16;
+        use spark_runtime::gpu::mock::MockGpuBackend;
+        use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+        use spark_runtime::kv_cache::{KvCacheConfig, PagedKvCache};
+        use spark_runtime::kv_dequant::{
+            paged_decode_attn_turbo2_cpu_ref, quantize_turbo2_block_from_bf16,
+        };
+
+        const HANDLE_TURBO2: u64 = 0x72B2_0256;
+        const HANDLE_POISON_TURBO3: u64 = 0xBAD3_0003;
+
+        struct Turbo2InterceptGpu {
+            inner: MockGpuBackend,
+            requested_kernels: Mutex<Vec<(String, String)>>,
+            launched_handles: Mutex<Vec<u64>>,
+        }
+
+        impl GpuBackend for Turbo2InterceptGpu {
+            fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> Result<()> {
+                self.inner.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+                self.inner.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+                self.inner.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+                self.inner.copy_d2d(src, dst, bytes)
+            }
+            fn synchronize(&self, stream: u64) -> Result<()> {
+                self.inner.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                0
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+                self.inner.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.inner.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> Result<usize> {
+                self.inner.total_memory()
+            }
+            fn free_memory(&self) -> Result<usize> {
+                self.inner.free_memory()
+            }
+            fn set_kernel_max_dynamic_shared_memory(
+                &self,
+                _func: KernelHandle,
+                _bytes: u32,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+                if module.starts_with("paged_decode") || func_name.starts_with("paged_decode") {
+                    assert!(
+                        !module.contains("turbo3") && !func_name.contains("turbo3"),
+                        "Turbo2 decode must never bind a turbo3 decode kernel: ({module}, {func_name})"
+                    );
+                }
+                self.requested_kernels
+                    .lock()
+                    .expect("lock poisoned")
+                    .push((module.to_string(), func_name.to_string()));
+                if module == "paged_decode_attn_turbo2" && func_name == "paged_decode_attn_turbo2" {
+                    Ok(KernelHandle(HANDLE_TURBO2))
+                } else if module.contains("turbo3") || func_name.contains("turbo3") {
+                    Ok(KernelHandle(HANDLE_POISON_TURBO3))
+                } else {
+                    Ok(KernelHandle(0x1000))
+                }
+            }
+            fn launch(
+                &self,
+                func: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                params: &mut [*mut c_void],
+            ) -> Result<()> {
+                assert_ne!(
+                    func.0, HANDLE_POISON_TURBO3,
+                    "Turbo2 decode must never launch a turbo3 kernel"
+                );
+                self.launched_handles
+                    .lock()
+                    .expect("lock poisoned")
+                    .push(func.0);
+                if func.0 == HANDLE_TURBO2 {
+                    assert_eq!(
+                        params.len(),
+                        18,
+                        "paged_decode_attn_turbo2 ABI takes 18 args"
+                    );
+                    assert_eq!(block, [256, 1, 1]);
+                    // SAFETY: `KernelLaunch` populates `params[0..18]` with pointers to valid
+                    // stack-allocated values matching `ops::paged_decode_attn_turbo2`.
+                    let (
+                        q_ptr,
+                        k_ptr,
+                        v_ptr,
+                        out_ptr,
+                        bt_ptr,
+                        sl_ptr,
+                        max_blocks_per_seq,
+                        num_q_heads,
+                        num_kv_heads,
+                        head_dim,
+                        block_size,
+                        inv_sqrt_d,
+                        q_stride,
+                        block_stride_bytes,
+                        data_section_bytes,
+                    ) = unsafe {
+                        (
+                            DevicePtr(*(params[0] as *const u64)),
+                            DevicePtr(*(params[1] as *const u64)),
+                            DevicePtr(*(params[2] as *const u64)),
+                            DevicePtr(*(params[3] as *const u64)),
+                            DevicePtr(*(params[4] as *const u64)),
+                            DevicePtr(*(params[5] as *const u64)),
+                            *(params[6] as *const u32) as usize,
+                            *(params[7] as *const u32) as usize,
+                            *(params[8] as *const u32) as usize,
+                            *(params[9] as *const u32) as usize,
+                            *(params[10] as *const u32) as usize,
+                            *(params[11] as *const f32),
+                            *(params[12] as *const u32) as usize,
+                            *(params[13] as *const u64) as usize,
+                            *(params[14] as *const u64) as usize,
+                        )
+                    };
+                    let num_seqs = grid[1] as usize;
+                    assert_eq!(grid[0] as usize, num_q_heads);
+
+                    let mut q_bytes = vec![0u8; num_seqs * q_stride * 2];
+                    self.inner.copy_d2h(q_ptr, &mut q_bytes)?;
+                    let q_bf16: Vec<bf16> = q_bytes
+                        .chunks_exact(2)
+                        .map(|c| bf16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+
+                    let k_raw = self.inner.read_alloc(k_ptr).expect("K pool allocated");
+                    let v_raw = self.inner.read_alloc(v_ptr).expect("V pool allocated");
+
+                    let mut bt_bytes = vec![0u8; num_seqs * max_blocks_per_seq * 4];
+                    self.inner.copy_d2h(bt_ptr, &mut bt_bytes)?;
+                    let bt: Vec<i32> = bt_bytes
+                        .chunks_exact(4)
+                        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+
+                    let mut sl_bytes = vec![0u8; num_seqs * 4];
+                    self.inner.copy_d2h(sl_ptr, &mut sl_bytes)?;
+                    let sl: Vec<i32> = sl_bytes
+                        .chunks_exact(4)
+                        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                        .collect();
+
+                    let mut out_bf16 = vec![bf16::ZERO; num_seqs * num_q_heads * head_dim];
+                    paged_decode_attn_turbo2_cpu_ref(
+                        &q_bf16,
+                        &k_raw,
+                        &v_raw,
+                        &bt,
+                        &sl,
+                        max_blocks_per_seq,
+                        num_seqs,
+                        num_q_heads,
+                        num_kv_heads,
+                        head_dim,
+                        block_size,
+                        inv_sqrt_d,
+                        q_stride,
+                        block_stride_bytes,
+                        data_section_bytes,
+                        &mut out_bf16,
+                    );
+                    let out_bytes: Vec<u8> =
+                        out_bf16.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    self.inner.copy_h2d(&out_bytes, out_ptr)?;
+                    return Ok(());
+                }
+                self.inner
+                    .launch(func, grid, block, shared_mem, stream, params)
+            }
+        }
+
+        let gpu = Turbo2InterceptGpu {
+            inner: MockGpuBackend::new(),
+            requested_kernels: Mutex::new(Vec::new()),
+            launched_handles: Mutex::new(Vec::new()),
+        };
+
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 256;
+
+        let dummy_dense = DenseWeight {
+            weight: DevicePtr::NULL,
+        };
+        let attn_weights = AttentionWeights {
+            q_proj: dummy_dense,
+            k_proj: dummy_dense,
+            v_proj: dummy_dense,
+            o_proj: QuantizedWeight {
+                weight: DevicePtr::NULL,
+                weight_scale: DevicePtr::NULL,
+                weight_scale_2: 1.0,
+                input_scale: DevicePtr::NULL,
+            },
+            q_norm: dummy_dense,
+            k_norm: dummy_dense,
+            q_norm_full: None,
+            k_norm_full: None,
+            k_scale: 1.0,
+            v_scale: 1.0,
+        };
+
+        let layer = Qwen3AttentionLayer::new(
+            dummy_dense,
+            attn_weights,
+            dummy_dense,
+            FfnComponent::None,
+            0,
+            None,
+            None,
+            None,
+            &gpu,
+            KvCacheDtype::Turbo2,
+            0,
+            &cfg,
+        )
+        .expect("construct Turbo2 attention layer");
+
+        assert!(
+            gpu.requested_kernels
+                .lock()
+                .expect("lock poisoned")
+                .contains(&(
+                    "paged_decode_attn_turbo2".to_string(),
+                    "paged_decode_attn_turbo2".to_string()
+                )),
+            "HDIM=256 Turbo2 layer must bind paged_decode_attn_turbo2::paged_decode_attn_turbo2"
+        );
+
+        let block_size = 4usize;
+        let kv_cfg = KvCacheConfig {
+            block_size,
+            num_kv_heads: cfg.num_key_value_heads,
+            head_dim: cfg.head_dim,
+            num_layers: 1,
+            dtype: KvCacheDtype::Turbo2,
+            layer_dtypes: vec![],
+            layer_dims: vec![],
+            cache_blocks_per_seq: None,
+        };
+        let mut kv_cache = PagedKvCache::new(kv_cfg, 2, &gpu).expect("alloc Turbo2 KV cache");
+        let blk0 = kv_cache.alloc_block().expect("blk0");
+        let blk1 = kv_cache.alloc_block().expect("blk1");
+
+        let elems_per_block = block_size * cfg.num_key_value_heads * cfg.head_dim;
+        let block_stride = kv_cache.block_stride_bytes_for_layer(0);
+        assert_eq!(
+            kv_cache.turbo2_data_bytes(),
+            elems_per_block / 4,
+            "Turbo2 data section is 2 bits/elem"
+        );
+
+        let mut expected_k_pool = vec![0u8; 2 * block_stride];
+        let mut expected_v_pool = vec![0u8; 2 * block_stride];
+        for (slot, phys) in [blk0, blk1].into_iter().enumerate() {
+            let k_src: Vec<bf16> = (0..elems_per_block)
+                .map(|i| bf16::from_f32(((slot * 313 + i * 29) as f32 * 0.031).sin() * 1.25))
+                .collect();
+            let v_src: Vec<bf16> = (0..elems_per_block)
+                .map(|i| bf16::from_f32(((slot * 521 + i * 13) as f32 * 0.023).cos() * 0.95))
+                .collect();
+            let mut k_raw = vec![0u8; block_stride];
+            let mut v_raw = vec![0u8; block_stride];
+            quantize_turbo2_block_from_bf16(
+                &k_src,
+                block_size,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                &mut k_raw,
+            );
+            quantize_turbo2_block_from_bf16(
+                &v_src,
+                block_size,
+                cfg.num_key_value_heads,
+                cfg.head_dim,
+                &mut v_raw,
+            );
+            kv_cache
+                .write_block(0, phys, &k_raw, &v_raw, &gpu)
+                .expect("write Turbo2 block");
+            let p = phys as usize;
+            expected_k_pool[p * block_stride..(p + 1) * block_stride].copy_from_slice(&k_raw);
+            expected_v_pool[p * block_stride..(p + 1) * block_stride].copy_from_slice(&v_raw);
+        }
+
+        let q_host: Vec<bf16> = (0..cfg.num_attention_heads * cfg.head_dim)
+            .map(|i| bf16::from_f32(((i * 37 + 11) as f32 * 0.019).sin()))
+            .collect();
+        let q_bytes: Vec<u8> = q_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let q_dev = gpu.alloc(q_bytes.len()).expect("alloc q");
+        gpu.copy_h2d(&q_bytes, q_dev).expect("upload q");
+
+        let out_dev = gpu.alloc(q_bytes.len()).expect("alloc out");
+        let bt_host = [blk0 as i32, blk1 as i32];
+        let bt_bytes: Vec<u8> = bt_host.iter().flat_map(|x| x.to_le_bytes()).collect();
+        let bt_dev = gpu.alloc(bt_bytes.len()).expect("alloc bt");
+        gpu.copy_h2d(&bt_bytes, bt_dev).expect("upload bt");
+
+        let seq_len_host = [7i32];
+        let sl_dev = gpu.alloc(4).expect("alloc sl");
+        gpu.copy_h2d(&seq_len_host[0].to_le_bytes(), sl_dev)
+            .expect("upload sl");
+
+        let inv_sqrt_d = 1.0 / (cfg.head_dim as f32).sqrt();
+        layer
+            .run_paged_decode(
+                &gpu,
+                q_dev,
+                &kv_cache,
+                out_dev,
+                bt_dev,
+                sl_dev,
+                2,
+                1,
+                cfg.num_attention_heads as u32,
+                cfg.num_key_value_heads as u32,
+                cfg.head_dim as u32,
+                block_size as u32,
+                inv_sqrt_d,
+                (cfg.num_attention_heads * cfg.head_dim) as u32,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                DevicePtr::NULL,
+                0,
+                7,
+                0,
+            )
+            .expect("run_paged_decode Turbo2");
+
+        assert_eq!(
+            *gpu.launched_handles.lock().expect("lock poisoned"),
+            vec![HANDLE_TURBO2],
+            "run_paged_decode must dispatch exclusively to paged_decode_attn_turbo2"
+        );
+
+        let mut got_bytes = vec![0u8; q_bytes.len()];
+        gpu.copy_d2h(out_dev, &mut got_bytes).expect("download out");
+        let got_bf16: Vec<bf16> = got_bytes
+            .chunks_exact(2)
+            .map(|c| bf16::from_le_bytes([c[0], c[1]]))
+            .collect();
+
+        let mut want_bf16 = vec![bf16::ZERO; cfg.num_attention_heads * cfg.head_dim];
+        paged_decode_attn_turbo2_cpu_ref(
+            &q_host,
+            &expected_k_pool,
+            &expected_v_pool,
+            &bt_host,
+            &seq_len_host,
+            2,
+            1,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads,
+            cfg.head_dim,
+            block_size,
+            inv_sqrt_d,
+            cfg.num_attention_heads * cfg.head_dim,
+            block_stride,
+            kv_cache.turbo2_data_bytes(),
+            &mut want_bf16,
+        );
+        assert_eq!(
+            got_bf16, want_bf16,
+            "Turbo2 decode output must match CPU reference"
+        );
+        assert!(
+            got_bf16.iter().any(|x| x.to_f32().abs() > 0.05),
+            "Turbo2 output must be non-trivial"
         );
     }
 }

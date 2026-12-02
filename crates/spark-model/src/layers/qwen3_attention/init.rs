@@ -346,7 +346,16 @@ impl Qwen3AttentionLayer {
                 "tq_plus_innerq",
                 "tq_plus_innerq_apply_k",
             ),
-            paged_decode_k: gpu.kernel(decode_mod, decode_fn)?,
+            paged_decode_k: match gpu.kernel(decode_mod, decode_fn) {
+                Ok(h) => h,
+                Err(_)
+                    if kv_dtype == KvCacheDtype::Turbo2
+                        && decode_mod == "paged_decode_turbo2_128" =>
+                {
+                    gpu.kernel("paged_decode_attn_turbo2_128", decode_fn)?
+                }
+                Err(e) => return Err(e),
+            },
             paged_decode_bf16_gated_k: if kv_dtype == KvCacheDtype::Bf16 && config.head_dim == 256 {
                 super::super::try_kernel(gpu, decode_mod, "paged_decode_attn_gated")
             } else {
@@ -371,6 +380,11 @@ impl Qwen3AttentionLayer {
                 KvCacheDtype::Bf16 => {
                     super::super::try_kernel(gpu, "paged_decode_attn_512", "paged_decode_attn")
                 }
+                KvCacheDtype::Turbo2 => super::super::try_kernel(
+                    gpu,
+                    "paged_decode_attn_turbo2_512",
+                    "paged_decode_attn_turbo2",
+                ),
                 KvCacheDtype::Turbo4 => super::super::try_kernel(
                     gpu,
                     "paged_decode_turbo4_512",
@@ -388,7 +402,6 @@ impl Qwen3AttentionLayer {
                 ),
                 KvCacheDtype::Nvfp4
                 | KvCacheDtype::Turbo3
-                | KvCacheDtype::Turbo2
                 | KvCacheDtype::Turbo4KTurbo3V
                 | KvCacheDtype::Turbo4KTurbo8V
                 | KvCacheDtype::Turbo3KTurbo8V

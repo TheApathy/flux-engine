@@ -9,7 +9,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::kv_cache::{KvCacheDtype, PagedKvCache};
 use spark_runtime::kv_dequant::{
     NVFP4_E2M1_LUT, TURBO4_LUT, dequant_4bit_block_to_bf16, dequant_fp8_to_bf16,
-    dequant_turbo3_block_to_bf16, dequant_turbo8_block_to_bf16,
+    dequant_turbo2_block_to_bf16, dequant_turbo3_block_to_bf16, dequant_turbo8_block_to_bf16,
 };
 
 use super::super::Qwen3AttentionLayer;
@@ -28,8 +28,8 @@ impl Qwen3AttentionLayer {
             return false;
         }
         // Supported symmetric KV dtypes with host-side BF16 dequantizers for the
-        // orchestrator's tiled-attention kernel: BF16, FP8, NVFP4, Turbo3, Turbo4,
-        // and Turbo8. Asymmetric dtypes and Turbo2 are rejected here. For Turbo3/4/8
+        // orchestrator's tiled-attention kernel: BF16, FP8, NVFP4, Turbo2, Turbo3,
+        // Turbo4, and Turbo8. Asymmetric dtypes are rejected here. For Turbo2/3/4/8
         // the cache stores WHT(K)/WHT(V) which round-trip cleanly with the decode
         // WHT(Q)/iWHT(out) bookends.
         matches!(
@@ -37,6 +37,7 @@ impl Qwen3AttentionLayer {
             KvCacheDtype::Bf16
                 | KvCacheDtype::Fp8
                 | KvCacheDtype::Nvfp4
+                | KvCacheDtype::Turbo2
                 | KvCacheDtype::Turbo3
                 | KvCacheDtype::Turbo4
                 | KvCacheDtype::Turbo8,
@@ -277,8 +278,20 @@ impl Qwen3AttentionLayer {
                     dequant_turbo8_block_to_bf16(&k_raw, bs_us, nkv_us, hd_us, &mut k_host);
                     dequant_turbo8_block_to_bf16(&v_raw, bs_us, nkv_us, hd_us, &mut v_host);
                 }
-                KvCacheDtype::Turbo2
-                | KvCacheDtype::Turbo4KTurbo3V
+                KvCacheDtype::Turbo2 => {
+                    let mut k_raw = vec![0u8; layer_block_bytes];
+                    let mut v_raw = vec![0u8; layer_block_bytes];
+                    ctx.gpu.copy_d2h_pair_on_stream(
+                        spark_runtime::gpu::DevicePtr(k_block_dev),
+                        &mut k_raw,
+                        spark_runtime::gpu::DevicePtr(v_block_dev),
+                        &mut v_raw,
+                        stream,
+                    )?;
+                    dequant_turbo2_block_to_bf16(&k_raw, bs_us, nkv_us, hd_us, &mut k_host);
+                    dequant_turbo2_block_to_bf16(&v_raw, bs_us, nkv_us, hd_us, &mut v_host);
+                }
+                KvCacheDtype::Turbo4KTurbo3V
                 | KvCacheDtype::Turbo4KTurbo8V
                 | KvCacheDtype::Turbo3KTurbo8V
                 | KvCacheDtype::Bf16KTurbo4V
@@ -288,7 +301,7 @@ impl Qwen3AttentionLayer {
                 | KvCacheDtype::Fp8KTurbo3V
                 | KvCacheDtype::Fp8KTurbo2V => {
                     unreachable!(
-                        "high_speed_swap_engaged rejects asymmetric and Turbo2 dtypes: {layer_dtype:?}"
+                        "high_speed_swap_engaged rejects asymmetric dtypes: {layer_dtype:?}"
                     );
                 }
             }
