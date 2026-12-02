@@ -1753,6 +1753,58 @@ pub trait Model: Send + Sync {
         bail!("swap not supported by this model")
     }
 
+    /// Return `(model_digest, primary_kv_dtype, kv_block_size)` for content-addressed
+    /// L2 NVMe prefix snapshots (`ATLPFX01`), or `None` when unsupported.
+    fn prefix_snapshot_key_meta(&self) -> Option<(String, spark_storage::SnapshotKvDtype, u32)> {
+        None
+    }
+
+    /// True when `seq` and `tokens` satisfy all architectural invariants required
+    /// for L2 NVMe prefix snapshot export/import on this model.
+    fn can_use_nvme_prefix_snapshot(&self, _seq: &SequenceState, _tokens: &[u32]) -> bool {
+        false
+    }
+
+    /// Side-effect-free probe returning how many leading tokens of `tokens`
+    /// are currently reusable from L1 RAM (`PrefixCache` + Marconi SSM pool).
+    fn probe_l1_prefix_tokens(&self, _seq: &SequenceState, _tokens: &[u32]) -> usize {
+        0
+    }
+
+    /// Export a content-addressed prefix and hybrid recurrent state snapshot at
+    /// `prefix_tokens` (KV pages, optional QSA selectors, GDN `h_state`/`conv_state`,
+    /// and optional Qwen4 PLE `conv_state`), returning `Ok(None)` when `seq` is
+    /// ineligible or recurrent state at `prefix_tokens` is unavailable.
+    fn export_prefix_snapshot(
+        &self,
+        _seq: &SequenceState,
+        _prefix_tokens: usize,
+    ) -> Result<Option<spark_storage::PrefixSnapshotPayload>> {
+        Ok(None)
+    }
+
+    /// Import a persistent prefix + hybrid recurrent state snapshot into a
+    /// freshly allocated `seq`, returning the number of restored prefix tokens.
+    fn import_prefix_snapshot(
+        &self,
+        _seq: &mut SequenceState,
+        _payload: &spark_storage::PrefixSnapshotPayload,
+    ) -> Result<usize> {
+        bail!("prefix snapshot import not supported by this model")
+    }
+
+    /// Reconcile and promote a freshly imported NVMe prefix (`prefix_tokens`,
+    /// backed by `seq.block_table`) into the L1 `PrefixCache` + Marconi SSM pool
+    /// when L1 caching is active. No-op when L1 caching is disabled.
+    fn promote_imported_prefix_to_l1(
+        &self,
+        _seq: &mut SequenceState,
+        _prefix_tokens: &[u32],
+        _payload: &spark_storage::PrefixSnapshotPayload,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Number of free KV cache blocks available for allocation.
     fn num_free_blocks(&self) -> usize {
         0

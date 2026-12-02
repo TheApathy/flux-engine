@@ -54,7 +54,15 @@ pub(crate) async fn serve(
     // has no runtime in scope. Without a handle captured here, the first
     // Library launch panics with "there is no reactor running" — after the
     // outgoing model has already been released.
-    let host = Arc::new(ModelHost::empty());
+    let kv_prefetcher = Arc::new(
+        crate::api::kv_prefetch::KvPrefetcher::from_path_or_env_best_effort(
+            args.prefix_cache_dir.as_deref(),
+        ),
+    );
+    crate::scheduler::nvme_prefix_cache::install_global(
+        crate::scheduler::nvme_prefix_cache::NvmePrefixCache::from_prefetcher(&kv_prefetcher),
+    );
+    let host = Arc::new(ModelHost::with_kv_prefetcher(kv_prefetcher));
     // Recorded BEFORE `args` moves into startup: the first swap restores to
     // this if its load fails, and without it the first swap is the one swap
     // with no safety net.

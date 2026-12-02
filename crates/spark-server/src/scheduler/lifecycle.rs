@@ -265,6 +265,9 @@ pub(super) fn finish_sequence_with_cache(
     // Delegated through ContinuationRecordMut::finish_or_release:
     // if cache_sequence { model.cache_sequence(&a.seq); }
     // model.free_sequence(&mut a.seq)
+    if cache_sequence {
+        super::nvme_prefix_cache::write_behind_on_finish(model, &a.seq);
+    }
     if let Err(e) = a
         .continuation_record_mut()
         .finish_or_release(model, cache_sequence)
