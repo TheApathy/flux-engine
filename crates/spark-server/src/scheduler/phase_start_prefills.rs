@@ -371,8 +371,15 @@ fn run_qwen4_short_prefill_bursts(
 
             for item in &mut claimed {
                 let total = item.prep.prompt_tokens.len();
-                let first_start =
+                let mut first_start =
                     model.resume_conversation(&mut item.seq, &item.prep.prompt_tokens)?;
+                if first_start == 0 {
+                    first_start = super::nvme_prefix_cache::try_restore_before_prefill(
+                        model,
+                        &mut item.seq,
+                        &item.prep.prompt_tokens,
+                    );
+                }
                 anyhow::ensure!(
                     first_start < total,
                     "resume_conversation offset {first_start} >= prompt len {total}"
@@ -452,6 +459,11 @@ fn run_qwen4_short_prefill_bursts(
         complete_prefill_handoff(model, prefill_stream, prefill_event, "short-batch handoff");
 
         for (mut item, logits) in claimed.into_iter().zip(logits_ptrs) {
+            super::nvme_prefix_cache::write_behind_at_prefill_boundary(
+                model,
+                &item.seq,
+                prefill_stream,
+            );
             let prompt_len = item.prep.prompt_tokens.len();
             crate::metrics::record_prefill_progress(
                 item.prep.session_hash,

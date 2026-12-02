@@ -374,10 +374,32 @@ pub fn start_chunked_prefill_with_defer(
             // Empty input invalidates the prior request's published images.
             model.prepare_vision_embed(&image_pixels)?;
 
-            let first_start = model.resume_conversation(&mut seq, &prep.prompt_tokens)?;
+            let mut first_start = model.resume_conversation(&mut seq, &prep.prompt_tokens)?;
+            if first_start == 0 {
+                first_start = super::nvme_prefix_cache::try_restore_before_prefill(
+                    model,
+                    &mut seq,
+                    &prep.prompt_tokens,
+                );
+            }
             resumed_start = first_start;
             if first_start > 0 {
                 first_len = (total - first_start).min(max_prefill_tokens);
+                chunk_offset = first_start + first_len;
+                is_last = chunk_offset >= total;
+            }
+            let initial_budget_end = first_start + first_len;
+            let capped_first_len = super::nvme_prefix_cache::cap_chunk_len_to_unsaved_grid(
+                model,
+                &seq,
+                &prep.prompt_tokens,
+                first_start,
+                first_len,
+            );
+            let split_within_initial_budget =
+                capped_first_len < first_len && initial_budget_end >= total;
+            if capped_first_len < first_len {
+                first_len = capped_first_len;
                 chunk_offset = first_start + first_len;
                 is_last = chunk_offset >= total;
             }
@@ -402,7 +424,32 @@ pub fn start_chunked_prefill_with_defer(
                 is_last,
                 prefill_stream,
             )?;
+            super::nvme_prefix_cache::write_behind_at_prefill_boundary(model, &seq, prefill_stream);
             pstep_mark!("prefill_chunk");
+
+            if split_within_initial_budget && !is_last {
+                let tail_len = total - chunk_offset;
+                model.ep_broadcast_cmd(0xFFFFFFF0)?;
+                model.ep_broadcast_cmd(tail_len as u32)?;
+                model.ep_broadcast_cmd(chunk_offset as u32)?;
+                model.ep_broadcast_cmd(prep.prompt_tokens.len() as u32)?;
+                model.ep_broadcast_tokens(&prep.prompt_tokens)?;
+                r = model.prefill_chunk(
+                    &prep.prompt_tokens,
+                    &mut seq,
+                    chunk_offset,
+                    tail_len,
+                    true,
+                    prefill_stream,
+                )?;
+                chunk_offset = total;
+                is_last = true;
+                super::nvme_prefix_cache::write_behind_at_prefill_boundary(
+                    model,
+                    &seq,
+                    prefill_stream,
+                );
+            }
 
             if complete_all_chunks {
                 while !is_last {
@@ -416,7 +463,14 @@ pub fn start_chunked_prefill_with_defer(
                     ) {
                         break;
                     }
-                    let next_len = (total - chunk_offset).min(max_prefill_tokens);
+                    let raw_next_len = (total - chunk_offset).min(max_prefill_tokens);
+                    let next_len = super::nvme_prefix_cache::cap_chunk_len_to_unsaved_grid(
+                        model,
+                        &seq,
+                        &prep.prompt_tokens,
+                        chunk_offset,
+                        raw_next_len,
+                    );
                     let next_is_last = chunk_offset + next_len >= total;
                     model.ep_broadcast_cmd(0xFFFFFFF0)?;
                     model.ep_broadcast_cmd(next_len as u32)?;
@@ -433,6 +487,11 @@ pub fn start_chunked_prefill_with_defer(
                     )?;
                     chunk_offset += next_len;
                     is_last = next_is_last;
+                    super::nvme_prefix_cache::write_behind_at_prefill_boundary(
+                        model,
+                        &seq,
+                        prefill_stream,
+                    );
                 }
             }
             Ok(r)

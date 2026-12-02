@@ -21,7 +21,7 @@ use spark_storage::{
     PrefixSnapshotKey, PrefixSnapshotPayload, PrefixSnapshotStore, PrefixSnapshotStoreConfig,
     SnapshotKvDtype,
 };
-use tokio::sync::{Mutex as AsyncMutex, Semaphore};
+use tokio::sync::Semaphore;
 
 use super::compact::openai_error_response;
 use crate::main_modules::model_host::ModelHost;
@@ -388,7 +388,7 @@ pub struct PrefetchParams {
 
 /// Async TripleKV L3 -> L2 prefetch coordinator wired into [`ModelHost`].
 pub struct KvPrefetcher {
-    store: Option<Arc<AsyncMutex<PrefixSnapshotStore>>>,
+    store: Option<Arc<Mutex<PrefixSnapshotStore>>>,
     radix_tree: RwLock<Option<Arc<RadixTree>>>,
     staged: Arc<Mutex<StagedPrefetchCache>>,
     predictor: Mutex<ToolLatencyPredictor>,
@@ -411,19 +411,27 @@ impl KvPrefetcher {
     /// when unset (bit-identical default baseline).
     #[must_use]
     pub fn from_env_best_effort() -> Self {
-        match PrefixSnapshotStoreConfig::from_env_or_path(None) {
+        Self::from_path_or_env_best_effort(None)
+    }
+
+    /// Construct from an explicit `--prefix-cache-dir` or `FLUX_PREFIX_CACHE_DIR`,
+    /// falling back cleanly to disabled when neither is set or opening fails.
+    #[must_use]
+    pub fn from_path_or_env_best_effort(explicit_dir: Option<&std::path::Path>) -> Self {
+        match PrefixSnapshotStoreConfig::from_env_or_path(explicit_dir) {
             Ok(Some(cfg)) => match PrefixSnapshotStore::open(cfg) {
                 Ok(store) => {
                     tracing::info!(
                         dir = %store.config().dir.display(),
                         entries = store.len(),
-                        "TripleKV /v1/kv_cache/prefetch backed by PrefixSnapshotStore"
+                        grid_tokens = store.config().grid_tokens,
+                        "Persistent NVMe PrefixSnapshotStore opened"
                     );
                     Self::with_store_and_tree(Some(store), None)
                 }
                 Err(err) => {
                     tracing::warn!(
-                        "TripleKV failed to open PrefixSnapshotStore (prefetch L3 disabled): {err:#}"
+                        "Failed to open PrefixSnapshotStore (NVMe prefix cache disabled): {err:#}"
                     );
                     Self::disabled()
                 }
@@ -431,7 +439,7 @@ impl KvPrefetcher {
             Ok(None) => Self::disabled(),
             Err(err) => {
                 tracing::warn!(
-                    "TripleKV invalid FLUX_PREFIX_CACHE_* configuration (prefetch L3 disabled): {err:#}"
+                    "Invalid FLUX_PREFIX_CACHE_* configuration (NVMe prefix cache disabled): {err:#}"
                 );
                 Self::disabled()
             }
@@ -445,7 +453,7 @@ impl KvPrefetcher {
         radix_tree: Option<Arc<RadixTree>>,
     ) -> Self {
         Self {
-            store: store.map(|s| Arc::new(AsyncMutex::new(s))),
+            store: store.map(|s| Arc::new(Mutex::new(s))),
             radix_tree: RwLock::new(radix_tree),
             staged: Arc::new(Mutex::new(StagedPrefetchCache::new(
                 DEFAULT_MAX_STAGED_ENTRIES,
@@ -459,6 +467,14 @@ impl KvPrefetcher {
             miss_total: Arc::new(AtomicU64::new(0)),
             errors_total: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    /// Shared handle to the underlying [`PrefixSnapshotStore`] when enabled,
+    /// allowing the inference scheduler's automatic L2 lookup and write-behind
+    /// path to share the exact same manifest and endurance budget.
+    #[must_use]
+    pub fn shared_store(&self) -> Option<Arc<Mutex<PrefixSnapshotStore>>> {
+        self.store.clone()
     }
 
     /// Attach or replace the live [`RadixTree`] so prefetches tag `ProtectionClass::Prefetched`.
@@ -493,8 +509,8 @@ impl KvPrefetcher {
 
     /// Schedule an async TripleKV L3 -> L2 prefetch and tag matching live `RadixTree` nodes.
     ///
-    /// Uses an async-aware [`tokio::sync::Mutex`] around [`PrefixSnapshotStore`] so concurrent
-    /// requests never block a Tokio worker thread while a `spawn_blocking` NVMe read runs.
+    /// Fast manifest checks touch only the in-memory `BTreeMap`, while `O_DIRECT`
+    /// NVMe reads execute on Tokio's blocking pool so worker threads never stall.
     ///
     /// # Errors
     /// Returns `(StatusCode, String)` on invalid parameters (empty tokens, zero block_size,
@@ -619,7 +635,7 @@ impl KvPrefetcher {
             ));
         };
 
-        let snapshot_bytes = store.lock().await.contains_bytes(&key);
+        let snapshot_bytes = store.lock().contains_bytes(&key);
         let Some(bytes) = snapshot_bytes else {
             self.miss_total.fetch_add(1, Ordering::Relaxed);
             return Ok((
@@ -665,8 +681,7 @@ impl KvPrefetcher {
             let Ok(_permit) = io_permits.acquire_owned().await else {
                 return;
             };
-            let mut store_guard = store.lock_owned().await;
-            let load_result = tokio::task::spawn_blocking(move || store_guard.get(&key)).await;
+            let load_result = tokio::task::spawn_blocking(move || store.lock().get(&key)).await;
             match load_result {
                 Ok(Ok(Some(payload))) => {
                     let finish_now = Instant::now();
@@ -775,6 +790,7 @@ pub async fn kv_cache_prefetch(
         .model_digest
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+        .or_else(crate::scheduler::nvme_prefix_cache::registered_model_digest)
         .or_else(|| current_model.as_ref().map(|s| s.model_name.clone()))
         .unwrap_or_else(|| "default".to_string());
 

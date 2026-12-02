@@ -767,6 +767,12 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = false, num_args = 0..=1, default_missing_value = "true")]
     pub enable_prefix_caching: bool,
 
+    /// Persistent NVMe directory for content-addressed L2 KV and hybrid
+    /// GDN/QSA/PLE prefix snapshots (`ATLPFX01`). Survives server restarts and
+    /// L1 RAM evictions. Disabled when omitted and `FLUX_PREFIX_CACHE_DIR` is unset.
+    #[arg(long, env = "FLUX_PREFIX_CACHE_DIR", value_name = "PATH")]
+    pub prefix_cache_dir: Option<PathBuf>,
+
     /// Dump every /v1/chat/completions, /v1/responses, and
     /// /v1/messages (Anthropic) request — plus the corresponding
     /// response (non-streaming) or aggregated stream — as JSONL to a
@@ -1123,6 +1129,18 @@ mod tests {
         assert_eq!(parsed.thinking_reserve, Some(2048));
         assert_eq!(parsed.thinking_off_budget, Some(256));
         assert_eq!(parsed.auth_token.as_deref(), Some("inference:sk-test"));
+        assert_eq!(parsed.prefix_cache_dir, None);
+
+        let with_prefix_dir = ServeArgs::parse_from([
+            "spark",
+            "org/model",
+            "--prefix-cache-dir",
+            "/var/lib/flux/prefix-cache",
+        ]);
+        assert_eq!(
+            with_prefix_dir.prefix_cache_dir.as_deref(),
+            Some(std::path::Path::new("/var/lib/flux/prefix-cache"))
+        );
     }
 
     #[test]

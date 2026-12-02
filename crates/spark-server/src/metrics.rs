@@ -214,6 +214,33 @@ lazy_static! {
             "Qwen4 requests admitted with --max-batch-size > 1, by intrinsic route and reason",
             &["route", "reason"]
         ).unwrap();
+
+    // ── L2 NVMe persistent prefix & hybrid-state snapshot cache (`PrefixSnapshotStore`) ──
+    pub static ref NVME_PREFIX_CACHE_HITS_TOTAL: IntCounter =
+        register_int_counter!(
+            "atlas_nvme_prefix_cache_hits_total",
+            "L2 NVMe persistent prefix snapshot lookups that restored a cached prefix"
+        ).unwrap();
+    pub static ref NVME_PREFIX_CACHE_MISSES_TOTAL: IntCounter =
+        register_int_counter!(
+            "atlas_nvme_prefix_cache_misses_total",
+            "L2 NVMe persistent prefix snapshot lookups with no restorable checkpoint"
+        ).unwrap();
+    pub static ref NVME_PREFIX_CACHE_HIT_TOKENS_TOTAL: IntCounter =
+        register_int_counter!(
+            "atlas_nvme_prefix_cache_hit_tokens_total",
+            "Prompt tokens restored from L2 NVMe persistent prefix snapshots"
+        ).unwrap();
+    pub static ref NVME_PREFIX_CACHE_SAVES_TOTAL: IntCounter =
+        register_int_counter!(
+            "atlas_nvme_prefix_cache_saves_total",
+            "Hybrid prefix snapshots persisted to L2 NVMe storage"
+        ).unwrap();
+    pub static ref NVME_PREFIX_CACHE_ERRORS_TOTAL: IntCounter =
+        register_int_counter!(
+            "atlas_nvme_prefix_cache_errors_total",
+            "L2 NVMe persistent prefix snapshot I/O or integrity errors"
+        ).unwrap();
 }
 
 /// Publish one measured prefill chunk of the SLO cost model.

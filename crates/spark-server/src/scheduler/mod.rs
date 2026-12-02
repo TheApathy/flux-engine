@@ -43,6 +43,7 @@ mod lookup_receipt;
 mod mod_helpers;
 mod mtp_gate;
 mod mtp_step;
+pub(crate) mod nvme_prefix_cache;
 mod phase_continue_prefills;
 mod phase_promote_prefills;
 mod phase_start_prefills;
@@ -519,6 +520,8 @@ pub fn run(
     model
         .bind_gpu_to_thread()
         .expect("Failed to bind CUDA context to scheduler thread");
+    nvme_prefix_cache::ensure_from_env();
+    nvme_prefix_cache::register_model_meta(model.as_ref());
     // Diagnostic/correctness escape hatch: keep the proposer and all of its
     // model-side buffers loaded, but route every request through the ordinary
     // decode scheduler.  `serve_load` parsed this value strictly before model
