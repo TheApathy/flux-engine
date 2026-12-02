@@ -401,4 +401,129 @@ mod swap_out_slots {
         assert_eq!(slots(&active), vec![0, 2]);
         assert_eq!(*m.frees.lock().unwrap(), vec![4]);
     }
+
+    #[test]
+    fn swap_out_and_resume_with_wht_int4_compresses_bf16_kv_3_88x_and_restores_cleanly() {
+        use spark_runtime::wht_int4::SwapKvQuant;
+
+        fn f32_to_bf16_le(v: f32) -> [u8; 2] {
+            let bits = v.to_bits();
+            let lsb = (bits >> 16) & 1;
+            let rounded = bits.wrapping_add(0x7FFF + lsb) >> 16;
+            (rounded as u16).to_le_bytes()
+        }
+        fn bf16_le_to_f32(lo: u8, hi: u8) -> f32 {
+            f32::from_bits((u32::from(lo) | (u32::from(hi) << 8)) << 16)
+        }
+
+        let head_dim = 256usize;
+        let vecs_per_block = 32usize; // e.g. block_size=8 * nkv=4 * (K+V=2)/2 -> 32 vecs = 16,384 B/block
+        let num_blocks = 2usize;
+        let mut blocks = Vec::with_capacity(num_blocks);
+        for blk in 0..num_blocks {
+            let mut raw = Vec::with_capacity(vecs_per_block * head_dim * 2);
+            for v in 0..vecs_per_block {
+                for i in 0..head_dim {
+                    let val = if i == 7 {
+                        20.0
+                    } else if i == 135 {
+                        -18.5
+                    } else {
+                        (((blk * 977 + v * 41 + i * 13) as f32) * 0.037).sin()
+                    };
+                    raw.extend_from_slice(&f32_to_bf16_le(val));
+                }
+            }
+            blocks.push(raw);
+        }
+        let ssm_tail: Vec<u8> = (0..128u8).map(|b| b.wrapping_mul(37)).collect();
+
+        // 1. Uncompressed swap (`SwapKvQuant::None`)
+        let m_none = model::recording();
+        *m_none.swap_kv_fixture.lock().unwrap() =
+            Some((head_dim, blocks.clone(), ssm_tail.clone()));
+        let dir_none = tempfile::tempdir().expect("tempdir none");
+        let mut spill_none =
+            KvSpillManager::with_kv_quant(dir_none.path().join("swap"), 1 << 20, SwapKvQuant::None)
+                .expect("spill none");
+        let mut a_none = active_seq(ResponseSink::Blocking(None), 0);
+        a_none.seq.tokens = vec![3, 5, 8];
+        a_none.seq.seq_len = 3;
+        a_none.seq.block_table = vec![0, 1];
+        let mut active_none = vec![a_none];
+        let swapped_none =
+            swap_out_sequence(&m_none, &mut active_none, 0, &mut spill_none).expect("swap none");
+        let bytes_none = spill_none.used_bytes();
+        assert_eq!(
+            bytes_none as usize,
+            num_blocks * vecs_per_block * head_dim * 2 + ssm_tail.len()
+        );
+        let _resumed_none = resume_swapped_seq(None, None, &m_none, swapped_none, &mut spill_none)
+            .expect("resume none");
+
+        // 2. WHT-INT4 swap (`SwapKvQuant::WhtInt4`): 132 B/vec vs 512 B/vec = 3.88x KV compression!
+        let m_wht = model::recording();
+        *m_wht.swap_kv_fixture.lock().unwrap() = Some((head_dim, blocks.clone(), ssm_tail.clone()));
+        let dir_wht = tempfile::tempdir().expect("tempdir wht");
+        let mut spill_wht = KvSpillManager::with_kv_quant(
+            dir_wht.path().join("swap"),
+            1 << 20,
+            SwapKvQuant::WhtInt4,
+        )
+        .expect("spill wht");
+        let mut a_wht = active_seq(ResponseSink::Blocking(None), 0);
+        a_wht.seq.tokens = vec![3, 5, 8];
+        a_wht.seq.seq_len = 3;
+        a_wht.seq.block_table = vec![0, 1];
+        let mut active_wht = vec![a_wht];
+        let swapped_wht =
+            swap_out_sequence(&m_wht, &mut active_wht, 0, &mut spill_wht).expect("swap wht");
+        let bytes_wht = spill_wht.used_bytes();
+        let expected_wht_kv = num_blocks * vecs_per_block * 132;
+        assert_eq!(bytes_wht as usize, 8 + expected_wht_kv + ssm_tail.len());
+        let kv_ratio =
+            (num_blocks * vecs_per_block * head_dim * 2) as f64 / (expected_wht_kv as f64);
+        assert!(kv_ratio > 3.87 && kv_ratio < 3.89, "kv_ratio={kv_ratio}");
+
+        let resumed_wht = resume_swapped_seq(None, None, &m_wht, swapped_wht, &mut spill_wht)
+            .expect("resume wht");
+        assert_eq!(resumed_wht.seq.block_table, vec![0, 1]);
+        assert_eq!(spill_wht.used_bytes(), 0);
+
+        let (restored_blocks, restored_tail) = m_wht
+            .swap_kv_restored
+            .lock()
+            .unwrap()
+            .take()
+            .expect("restored payload");
+        assert_eq!(
+            restored_tail, ssm_tail,
+            "SSM tail must survive byte-for-byte"
+        );
+        for (orig_blk, rest_blk) in blocks.iter().zip(restored_blocks.iter()) {
+            let orig_f: Vec<f32> = orig_blk
+                .chunks_exact(2)
+                .map(|c| bf16_le_to_f32(c[0], c[1]))
+                .collect();
+            let rest_f: Vec<f32> = rest_blk
+                .chunks_exact(2)
+                .map(|c| bf16_le_to_f32(c[0], c[1]))
+                .collect();
+            let dot: f32 = orig_f.iter().zip(&rest_f).map(|(&a, &b)| a * b).sum();
+            let na: f32 = orig_f.iter().map(|&a| a * a).sum::<f32>().sqrt();
+            let nb: f32 = rest_f.iter().map(|&b| b * b).sum::<f32>().sqrt();
+            let err: f32 = orig_f
+                .iter()
+                .zip(&rest_f)
+                .map(|(&a, &b)| (a - b).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            assert!(err / na < 0.11, "restored block rel_l2={}", err / na);
+            assert!(
+                dot / (na * nb) > 0.994,
+                "restored block cos_sim={}",
+                dot / (na * nb)
+            );
+        }
+    }
 }

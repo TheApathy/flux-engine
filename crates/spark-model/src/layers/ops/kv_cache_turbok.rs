@@ -296,3 +296,56 @@ pub fn paged_decode_attn_turbo3k_turbo8v(
         .arg_u32(sliding_window)
         .launch(stream)
 }
+
+/// Paged decode attention for symmetric Turbo2 (2-bit WHT + Lloyd-Max) KV cache.
+///
+/// Matches `paged_decode_attn_turbo2` in `kernels/gb10/common/paged_decode_attn_turbo2*.cu`
+/// across `HDIM` 128, 256, and 512.
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attn_turbo2(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q: DevicePtr,
+    k_cache: DevicePtr,
+    v_cache: DevicePtr,
+    output: DevicePtr,
+    block_tables: DevicePtr,
+    seq_lens: DevicePtr,
+    max_blocks_per_seq: u32,
+    num_seqs: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    inv_sqrt_d: f32,
+    q_stride: u32,
+    block_stride_bytes: u64,
+    data_section_bytes: u64,
+    kv_indirection: DevicePtr,
+    kv_indir_base_ptr: DevicePtr,
+    kv_indir_stride: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([num_q_heads, num_seqs, 1])
+        .block([256, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(k_cache)
+        .arg_ptr(v_cache)
+        .arg_ptr(output)
+        .arg_ptr(block_tables)
+        .arg_ptr(seq_lens)
+        .arg_u32(max_blocks_per_seq)
+        .arg_u32(num_q_heads)
+        .arg_u32(num_kv_heads)
+        .arg_u32(head_dim)
+        .arg_u32(block_size)
+        .arg_f32(inv_sqrt_d)
+        .arg_u32(q_stride)
+        .arg_u64(block_stride_bytes)
+        .arg_u64(data_section_bytes)
+        .arg_ptr(kv_indirection)
+        .arg_ptr(kv_indir_base_ptr)
+        .arg_u32(kv_indir_stride)
+        .launch(stream)
+}

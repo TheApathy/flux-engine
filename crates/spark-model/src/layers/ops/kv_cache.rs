@@ -754,4 +754,64 @@ pub fn scatter_qkv_multi_seq(
         .launch(stream)
 }
 
+/// Quantize contiguous BF16 KV vectors (`[num_vecs, head_dim]`) into `wht_int4`
+/// packets (`[num_vecs, head_dim / 2 + 4]` bytes) using zero-SMEM warp shuffles.
+///
+/// Matches `wht_int4_quantize_bf16` in `kernels/gb10/common/wht_int4_kv_sm120.cu`.
+pub fn wht_int4_quantize_bf16(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    input_bf16: DevicePtr,
+    output_packets: DevicePtr,
+    num_vecs: u32,
+    head_dim: u32,
+    stream: u64,
+) -> Result<()> {
+    anyhow::ensure!(
+        spark_runtime::wht_int4::supports_dim(head_dim as usize),
+        "wht_int4_quantize_bf16 unsupported head_dim={head_dim}"
+    );
+    if num_vecs == 0 {
+        return Ok(());
+    }
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(num_vecs, 8), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(input_bf16)
+        .arg_ptr(output_packets)
+        .arg_u32(num_vecs)
+        .arg_u32(head_dim)
+        .launch(stream)
+}
+
+/// Dequantize `wht_int4` packets (`[num_vecs, head_dim / 2 + 4]` bytes) back into
+/// contiguous BF16 KV vectors (`[num_vecs, head_dim]`) using zero-SMEM warp shuffles.
+///
+/// Matches `wht_int4_dequantize_bf16` in `kernels/gb10/common/wht_int4_kv_sm120.cu`.
+pub fn wht_int4_dequantize_bf16(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    input_packets: DevicePtr,
+    output_bf16: DevicePtr,
+    num_vecs: u32,
+    head_dim: u32,
+    stream: u64,
+) -> Result<()> {
+    anyhow::ensure!(
+        spark_runtime::wht_int4::supports_dim(head_dim as usize),
+        "wht_int4_dequantize_bf16 unsupported head_dim={head_dim}"
+    );
+    if num_vecs == 0 {
+        return Ok(());
+    }
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(num_vecs, 8), 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(input_packets)
+        .arg_ptr(output_bf16)
+        .arg_u32(num_vecs)
+        .arg_u32(head_dim)
+        .launch(stream)
+}
+
 // ── Batched prefill variants (N tokens) ──

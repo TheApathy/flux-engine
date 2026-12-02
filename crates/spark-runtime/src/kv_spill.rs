@@ -6,9 +6,10 @@
 //! The serialization format is owned by the Model; this module handles
 //! file lifecycle and disk space enforcement.
 
-use anyhow::Result;
+use crate::wht_int4::{self, SWAP_WHT_INT4_MAGIC, SwapKvQuant, resolve_swap_kv_quant_from_env};
+use anyhow::{Result, ensure};
 use std::fs;
-use std::io::{BufReader, BufWriter};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 
 /// Manages swap file creation, opening, deletion, and space limits.
@@ -17,14 +18,33 @@ pub struct KvSpillManager {
     next_id: u64,
     max_bytes: u64,
     used_bytes: u64,
+    kv_quant: SwapKvQuant,
 }
 
 impl KvSpillManager {
     /// Create a new spill manager rooted at `spill_dir` with a byte budget.
     ///
-    /// Creates the directory if it doesn't exist. Removes any stale files
-    /// from prior runs.
+    /// Resolves `ATLAS_SWAP_KV_QUANT` (`none` default, `wht_int4` opt-in), creates
+    /// the directory if it doesn't exist, and removes stale files from prior runs.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `ATLAS_SWAP_KV_QUANT` holds an invalid value or I/O fails.
     pub fn new(spill_dir: PathBuf, max_bytes: u64) -> Result<Self> {
+        let kv_quant = resolve_swap_kv_quant_from_env()?;
+        Self::with_kv_quant(spill_dir, max_bytes, kv_quant)
+    }
+
+    /// Create a spill manager with an explicit [`SwapKvQuant`] policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if creating or cleaning `spill_dir` fails.
+    pub fn with_kv_quant(
+        spill_dir: PathBuf,
+        max_bytes: u64,
+        kv_quant: SwapKvQuant,
+    ) -> Result<Self> {
         if spill_dir.exists() {
             // Clean stale swap files from prior runs.
             for entry in fs::read_dir(&spill_dir)? {
@@ -41,7 +61,95 @@ impl KvSpillManager {
             next_id: 0,
             max_bytes,
             used_bytes: 0,
+            kv_quant,
         })
+    }
+
+    /// Configured swap KV quantization mode.
+    #[must_use]
+    pub const fn kv_quant(&self) -> SwapKvQuant {
+        self.kv_quant
+    }
+
+    /// Effective swap KV quantization mode, re-validating `ATLAS_SWAP_KV_QUANT`
+    /// fail-closed if set in the environment while honoring explicit manager overrides.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `ATLAS_SWAP_KV_QUANT` holds an unsupported value.
+    pub fn effective_kv_quant(&self) -> Result<SwapKvQuant> {
+        let env_quant = resolve_swap_kv_quant_from_env()?;
+        Ok(if self.kv_quant != SwapKvQuant::None {
+            self.kv_quant
+        } else {
+            env_quant
+        })
+    }
+
+    /// Write a BF16 KV slab (`[num_vecs, head_dim]`) under this manager's [`SwapKvQuant`],
+    /// returning the total bytes written to `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if `head_dim` is unsupported under `WhtInt4` or if I/O fails.
+    pub fn write_bf16_kv_slab(
+        &self,
+        head_dim: usize,
+        bf16_bytes: &[u8],
+        writer: &mut impl Write,
+    ) -> Result<usize> {
+        match self.kv_quant {
+            SwapKvQuant::None => {
+                writer.write_all(bf16_bytes)?;
+                Ok(bf16_bytes.len())
+            }
+            SwapKvQuant::WhtInt4 => {
+                let mut compressed = Vec::new();
+                wht_int4::quantize_bf16_slab_bytes(bf16_bytes, head_dim, &mut compressed)?;
+                writer.write_all(&SWAP_WHT_INT4_MAGIC)?;
+                writer.write_all(&compressed)?;
+                Ok(SWAP_WHT_INT4_MAGIC.len() + compressed.len())
+            }
+        }
+    }
+
+    /// Read back a BF16 KV slab (`num_vecs * head_dim * 2` bytes) written by [`Self::write_bf16_kv_slab`].
+    ///
+    /// # Errors
+    ///
+    /// Fails closed if the `wht_int4` magic header mismatches, the stream is truncated,
+    /// or packet scales are invalid.
+    pub fn read_bf16_kv_slab(
+        &self,
+        num_vecs: usize,
+        head_dim: usize,
+        reader: &mut impl Read,
+    ) -> Result<Vec<u8>> {
+        match self.kv_quant {
+            SwapKvQuant::None => {
+                let mut raw = vec![0u8; num_vecs * head_dim * 2];
+                reader.read_exact(&mut raw)?;
+                Ok(raw)
+            }
+            SwapKvQuant::WhtInt4 => {
+                let mut hdr = [0u8; 8];
+                reader.read_exact(&mut hdr)?;
+                ensure!(
+                    hdr == SWAP_WHT_INT4_MAGIC,
+                    "invalid wht_int4 swap header magic: {hdr:?}"
+                );
+                let mut compressed = vec![0u8; num_vecs * wht_int4::packet_bytes(head_dim)];
+                reader.read_exact(&mut compressed)?;
+                let mut restored = Vec::new();
+                wht_int4::dequantize_bf16_slab_bytes(
+                    &compressed,
+                    num_vecs,
+                    head_dim,
+                    &mut restored,
+                )?;
+                Ok(restored)
+            }
+        }
     }
 
     /// Create a new swap file. Returns `(id, buffered_writer)`.
@@ -214,6 +322,66 @@ mod tests {
         assert_eq!(id0, 0);
         assert_eq!(id1, 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_wht_int4_slab_spill_compresses_3_88x_and_restores() {
+        use half::bf16;
+
+        let dir = temp_dir();
+        let mut mgr =
+            KvSpillManager::with_kv_quant(dir.clone(), 1024 * 1024, SwapKvQuant::WhtInt4).unwrap();
+        assert_eq!(mgr.kv_quant(), SwapKvQuant::WhtInt4);
+
+        let head_dim = 256usize;
+        let num_vecs = 64usize; // e.g. 16 tokens * 4 kv_heads
+        let raw_bf16_bytes_len = num_vecs * head_dim * 2; // 32,768 bytes
+        let mut slab = Vec::with_capacity(raw_bf16_bytes_len);
+        for v in 0..num_vecs {
+            for i in 0..head_dim {
+                let val = if i == 11 {
+                    18.0
+                } else {
+                    ((v * 53 + i * 19) as f32 * 0.043).sin()
+                };
+                slab.extend_from_slice(&bf16::from_f32(val).to_le_bytes());
+            }
+        }
+
+        let (id, mut writer) = mgr.create_file().unwrap();
+        let written = mgr
+            .write_bf16_kv_slab(head_dim, &slab, &mut writer)
+            .unwrap();
+        writer.flush().unwrap();
+        drop(writer);
+        mgr.record_usage(id);
+
+        // 8-byte header + 64 * 132 = 8,456 bytes vs 32,768 bytes (~3.875x file size, 3.88x per vec)
+        assert_eq!(written, 8 + num_vecs * 132);
+        assert_eq!(mgr.used_bytes() as usize, written);
+        assert!((raw_bf16_bytes_len as f64) / ((num_vecs * 132) as f64) > 3.87);
+
+        let mut reader = mgr.open_file(id).unwrap();
+        let restored = mgr
+            .read_bf16_kv_slab(num_vecs, head_dim, &mut reader)
+            .unwrap();
+        assert_eq!(restored.len(), raw_bf16_bytes_len);
+
+        let orig_f32: Vec<f32> = slab
+            .chunks_exact(2)
+            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        let rest_f32: Vec<f32> = restored
+            .chunks_exact(2)
+            .map(|c| bf16::from_le_bytes([c[0], c[1]]).to_f32())
+            .collect();
+        let dot: f32 = orig_f32.iter().zip(&rest_f32).map(|(a, b)| a * b).sum();
+        let na: f32 = orig_f32.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let nb: f32 = rest_f32.iter().map(|b| b * b).sum::<f32>().sqrt();
+        assert!(dot / (na * nb) > 0.995);
+
+        mgr.remove_file(id).unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
 }

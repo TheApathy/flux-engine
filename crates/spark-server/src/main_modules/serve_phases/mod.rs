@@ -71,6 +71,8 @@ pub(super) use kv_cache::{
 pub(super) use native_mtp_admission::{
     speculation_forced_disabled, validate_speculation_admission,
 };
+#[cfg(test)]
+pub(crate) use preflight::kv_block_bytes_all_layers_with_hp_dtype;
 pub(super) use preflight::{
     ReservePreflight, init_gpu_backend, init_rest_store, post_load_memory_audit, preflight_reserve,
 };
