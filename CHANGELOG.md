@@ -4,6 +4,23 @@
 
 ---
 
+## [v1.2.4] — 2026-12-02 (Clean-Room GB10 9,111 tok/s 16K Cold Prefill — Waves 25–30)
+
+- **Certified `9,111 tok/s` `lil-bench v0.7.9` 16K Cold Prefill on `1× NVIDIA GB10` (`sm_121a`, Zero External `.o`, `ATLAS_QWEN4_PREFILL_ATTN_FI=0`):**
+  - **`Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` (`--standalone-prefill --max-seq-len 139264 --max-tokens 8192`):**
+    - Cold Prefill (`C=1`, Client E2E `ISL / TTFT`): **`6,216 tok/s`** (`4K`, `0.68 s`) · **`7,358 tok/s`** (`6K`, `0.84 s`) · **`7,959 tok/s`** (`8K`, `1.03 s`) · **`9,111 tok/s`** (`16K`, `1.77 s`, `N=5`; **`9,151 tok/s`** in `4K–16K` sweep) · **`8,799 tok/s`** (`32K`, `3.65 s`) · **`8,732 tok/s`** (`64K`, `7.34 s`) · **`8,450 tok/s`** (`128K`, `15.15 s`).
+    - Sustained `C=1` Native MTP (`K=4`) Decode (`12 s/cell`): **`51.2`** (`0`) · **`56.1`** (`4K`) · **`63.3`** (`6K`) · **`55.0`** (`8K`) · **`56.3`** (`16K`) · **`55.3`** (`32K`) · **`50.5`** (`64K`) · **`50.8 tok/s`** (`128K`), flat **`24.1–26.4 steps/s`**.
+    - Live Exactness (`tools/flux_exactness_cert.py`): `13K / 26K / 53K / 117K / 130K` cold needles PASS, `code_rust` SHA-256 PASS, cold/warm replay PASS, and **`4/4` `B=1 vs B=3`** (`ATLAS_DETERMINISTIC_BATCH=1`) deterministic batch invariance PASS (`canary_leaks = 0`).
+  - **Key Kernel, L2 Coherence & Host Pipeline Advances (Waves 25–30, `0` spills & `0` odd `desc[UR]` across `sm_121a` & `sm_120a`):**
+    - Cached `sorted_token_ids[0..127]` in the unused `[OFF_S+3328..OFF_S+3840)` SMEM tail of `v32_gemm_impl.cuh` (`0` extra SMEM bytes), eliminating `38` redundant global loads/tile in `ssm.compact_gateup`.
+    - Added NR1 reciprocal quantization under `--fmad=false`, 0-ULP fused `qwen4_router_w4a4_topk_512_k10` for `>64`-SM discrete Blackwell GPUs, GB10 `94.8 W` power-cap-aware `bn256` router tiering (`3072..=9216` rows), and `>=2048`-row `48`-CTA `sort_plan_v8`.
+    - Fixed 4-CTA cluster rank-colliding `discard.global.L2` on `shared_out` in `hc_bm64_mxfp8.cuh` and bounded `core`/`qkv` L2 discards to the `<=24 MiB` dirty L2 tail (`-92.5M` wasted coherent UMA tag invalidations per `16K` prefill).
+    - Added fused QSA top-k/tile/2-CTA E4M3 score-to-attn, fused GDN conv+TC chunking, 8-ring prewarmed PLE staging/plan pools, and 0-token-diff parallel BPE chunking on ASCII whitespace boundaries.
+  - **Container `FLUX_MODE=auto` Recipe Preservation (`repro-kit/flux-autodetect`):**
+    - Preserved non-zero recipe `ATLAS_QWEN4_PREFILL_QSA_FP8` values under zero-flag `FLUX_MODE=auto` container launches and updated `MODES_CATALOG` (`auto` / `ultra-prefill`) metadata to certified Waves 5–30 throughput.
+
+---
+
 ## [v1.2.3] — 2026-11-30 (Restore SM120 Discrete Blackwell 30K Prefill Isolation)
 
 - **Fixed `SM120` (`RTX PRO 6000` / Colab G4) prefill regression introduced in `v1.2.2`:**
