@@ -101,7 +101,7 @@ tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
 # Blocking HTTP client for the TUI Library recipe fetcher and issue reporter,
 # plus base64 credential/image encoding.
 ureq = { version = "3", features = ["json"] }
-base64 = "0.22"
+base64 = "0.23"
 
 [dev-dependencies]
 tempfile = "3"
