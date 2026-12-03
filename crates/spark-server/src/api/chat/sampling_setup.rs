@@ -371,12 +371,25 @@ pub(super) fn build_sampling(
             }
             None => None,
         }
-    } else if tools_active && state.behavior.disable_tool_grammar {
-        // Structure-snowballing escape hatch (arXiv:2604.06066): this
-        // model tool-calls more reliably unconstrained. Tool calls are
-        // still parsed from the output — just not grammar-enforced.
+    } else if tools_active && state.behavior.disable_tool_grammar && dsv41 {
         tracing::info!("MODEL.toml [behavior].disable_tool_grammar=true — tool-call grammar OFF");
         None
+    } else if tools_active
+        && state.behavior.disable_tool_grammar
+        && use_triggers
+        && response_format_constraint.is_none()
+    {
+        // Structure-snowballing escape hatch (arXiv:2604.06066) / vLLM & SGLang
+        // `--enable-auto-tool-choice` parity: run plain `tool_choice="auto"`
+        // unconstrained so tool calls are parsed directly from model output and
+        // GPU-resident speculative acceptance remains active, while keeping
+        // XGrammar active for `tool_choice="required"`/specific and `response_format`.
+        tracing::info!(
+            "MODEL.toml [behavior].disable_tool_grammar=true — auto tool-call grammar OFF"
+        );
+        Some(GrammarSpec::UnconstrainedToolCall {
+            stop_after_first: stop_after_first_for_request(use_triggers, req.parallel_tool_calls),
+        })
     } else if tools_active {
         let joint_rf = if use_triggers {
             response_format_constraint
@@ -814,5 +827,90 @@ mod canonical_greedy_chat_tests {
             .expect("valid sampled chat request");
         assert_eq!(sampled.temperature, 0.7);
         assert_eq!(sampled.top_k, 20);
+    }
+
+    #[test]
+    fn disable_tool_grammar_runs_auto_unconstrained_and_preserves_required_and_schema() {
+        use super::super::super::inference_types::GrammarSpec;
+
+        let mut state = chat_test_state();
+        let state_mut = Arc::get_mut(&mut state).expect("unique test Arc");
+        state_mut.behavior.disable_tool_grammar = true;
+        state_mut.tool_call_parser =
+            Some(std::sync::Arc::new(crate::tool_parser::Qwen3CoderParser));
+        let defaults = (*state.runtime.snapshot()).clone();
+
+        let tools_json = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "ping",
+                "parameters": {"type": "object", "properties": {}}
+            }
+        }]);
+
+        let req_auto: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools_json
+        }))
+        .unwrap();
+        let auto_setup =
+            build_sampling(&state, &defaults, &req_auto, false, true, false, 0).unwrap();
+        assert!(matches!(
+            auto_setup.grammar_spec,
+            Some(GrammarSpec::UnconstrainedToolCall {
+                stop_after_first: false
+            })
+        ));
+
+        let req_auto_single: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools_json,
+            "parallel_tool_calls": false
+        }))
+        .unwrap();
+        let single_setup =
+            build_sampling(&state, &defaults, &req_auto_single, false, true, false, 0).unwrap();
+        assert!(matches!(
+            single_setup.grammar_spec,
+            Some(GrammarSpec::UnconstrainedToolCall {
+                stop_after_first: true
+            })
+        ));
+
+        let req_required: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools_json,
+            "tool_choice": "required"
+        }))
+        .unwrap();
+        let req_setup =
+            build_sampling(&state, &defaults, &req_required, false, true, false, 0).unwrap();
+        assert!(matches!(
+            req_setup.grammar_spec,
+            Some(GrammarSpec::ToolCall {
+                use_triggers: false,
+                stop_after_first: true,
+                ..
+            })
+        ));
+
+        let req_rf: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": tools_json,
+            "response_format": {"type": "json_object"}
+        }))
+        .unwrap();
+        let rf_setup = build_sampling(&state, &defaults, &req_rf, false, true, false, 0).unwrap();
+        assert!(matches!(
+            rf_setup.grammar_spec,
+            Some(GrammarSpec::ToolCall {
+                response_format: Some(_),
+                ..
+            })
+        ));
     }
 }

@@ -69,6 +69,7 @@ pub(super) struct PreparedPrefillRequest {
     pub decode_timeout_at: Option<Instant>,
     pub intervention_ledger: Option<crate::openai::SharedInterventionLedger>,
     pub think_nudge: Option<Arc<super::think_nudge::ThinkNudgeConfig>>,
+    pub allow_parallel_tool_close: bool,
     pub grammar_state: Option<GrammarState>,
     pub first_params: SamplingParams,
     pub request_start: Instant,
@@ -117,6 +118,7 @@ pub(super) fn prepare_prefill_request(
     let intervention_ledger = req.intervention_ledger();
     let think_nudge = req.think_nudge();
     let grammar_spec = req.take_grammar_spec();
+    let allow_parallel_tool_close = unconstrained_parallel_tools(&grammar_spec);
     let grammar_state = compile_grammar_state(grammar_engine, &grammar_spec);
     let mut first_params = request_sampling_params(&req);
     let (prompt_tokens, max_tokens, mut sink, image_pixels, temperature, cancel_flag) = match req {
@@ -204,6 +206,7 @@ pub(super) fn prepare_prefill_request(
         decode_timeout_at,
         intervention_ledger,
         think_nudge,
+        allow_parallel_tool_close,
         grammar_state,
         first_params,
         request_start,
@@ -633,6 +636,7 @@ pub fn start_chunked_prefill_with_defer(
             require_tool_call: prep.require_tool_call,
             suppress_tool_call: prep.suppress_tool_call,
             disable_mtp: prep.disable_mtp,
+            allow_parallel_tool_close: prep.allow_parallel_tool_close,
             grammar_state: prep.grammar_state,
             seed: prep.seed,
             top_logprobs: prep.top_logprobs,
@@ -733,6 +737,7 @@ pub(super) fn finalize_prefill_first_token(
         decode_timeout_at: req_decode_timeout_at,
         intervention_ledger: req_intervention_ledger,
         think_nudge: req_think_nudge,
+        allow_parallel_tool_close,
         mut grammar_state,
         first_params,
         request_start,
@@ -993,7 +998,9 @@ pub(super) fn finalize_prefill_first_token(
         };
         let mut a = ActiveSeq {
             stop_cause: None,
-            defer_emit: Default::default(),
+            defer_emit: super::defer_emit::DeferredEmitState::with_parallel_tool_close(
+                allow_parallel_tool_close,
+            ),
             seq,
             session_hash: req_session_hash,
             prompt_prefix_hash: req_prefix_hash,

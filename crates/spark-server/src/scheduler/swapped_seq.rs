@@ -67,6 +67,7 @@ pub(in crate::scheduler) struct SwappedSeq {
     pub tool_call_opened: bool,
     pub inside_tool_body: bool,
     pub tool_call_end_token: Option<u32>,
+    pub allow_parallel_tool_close: bool,
     /// Live CPU-owned grammar matcher, moved intact across disk swap.
     pub grammar_state: Option<GrammarState>,
     pub last_token_time: Instant,

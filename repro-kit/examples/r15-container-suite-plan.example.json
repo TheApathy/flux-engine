@@ -365,7 +365,7 @@
     },
     "prefill-decode-profiles": {
       "program_path": "/results/r15-source/clean-tree/repro-kit/r15-gates/prefill-decode-profiles",
-      "program_sha256": "e85da884238e49c0455c48dfb4f7f924b01095f707dea7eb7650965fa4ed8bee",
+      "program_sha256": "39399dbc2913b4cc6a6ffb6060545edb3a8fe08e7a0ae73e1b8af2635874cebd",
       "argv": [
         "/results/r15-source/clean-tree/repro-kit/r15-gates/prefill-decode-profiles",
         "--container-id",

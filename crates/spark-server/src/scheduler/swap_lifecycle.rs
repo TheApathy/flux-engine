@@ -158,6 +158,7 @@ fn pack_swapped_seq(
         tool_call_opened: a.tool_call_opened,
         inside_tool_body: a.inside_tool_body,
         tool_call_end_token: a.tool_call_end_token,
+        allow_parallel_tool_close: a.defer_emit.allow_parallel_tool_close,
         grammar_state: a.grammar_state,
         last_token_time: a.last_token_time,
         request_start: a.request_start,
@@ -307,7 +308,9 @@ fn restore_swapped_seq(
 
     ActiveSeq {
         stop_cause: None,
-        defer_emit: Default::default(),
+        defer_emit: super::defer_emit::DeferredEmitState::with_parallel_tool_close(
+            s.allow_parallel_tool_close,
+        ),
         seq,
         session_hash: s.session_hash,
         prompt_prefix_hash: s.prompt_prefix_hash,

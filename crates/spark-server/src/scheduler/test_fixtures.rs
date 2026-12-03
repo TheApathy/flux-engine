@@ -161,6 +161,7 @@ pub(super) fn prefill_in_progress(sink: ResponseSink) -> PrefillInProgress {
         require_tool_call: false,
         suppress_tool_call: false,
         disable_mtp: false,
+        allow_parallel_tool_close: false,
         grammar_state: None,
         seed: None,
         top_logprobs: None,

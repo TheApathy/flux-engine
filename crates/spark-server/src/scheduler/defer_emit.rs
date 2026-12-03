@@ -66,6 +66,10 @@ enum DeferredStreamItem {
 #[derive(Default)]
 pub(super) struct DeferredEmitState {
     active: bool,
+    /// True when unconstrained `tool_choice="auto"` allows multiple `<tool_call>`
+    /// blocks per turn (`parallel_tool_calls != Some(false)`), keeping the
+    /// sequence open across `</tool_call>` until model EOS (`<|im_end|>`).
+    pub(super) allow_parallel_tool_close: bool,
     items: Vec<DeferredStreamItem>,
     step_now: Option<Instant>,
     step_stall: Option<Option<Duration>>,
@@ -77,6 +81,14 @@ pub(super) struct DeferredEmitState {
 }
 
 impl DeferredEmitState {
+    #[inline]
+    pub(super) fn with_parallel_tool_close(allow_parallel_tool_close: bool) -> Self {
+        Self {
+            allow_parallel_tool_close,
+            ..Self::default()
+        }
+    }
+
     /// Arm deferred emission for the current speculative verify step.
     #[inline]
     pub(super) fn begin(&mut self) {

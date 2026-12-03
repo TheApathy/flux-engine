@@ -81,6 +81,48 @@ pub(super) fn tool_definitions_for_jinja(
     }
 }
 
+/// Resolve `preserve_thinking` for chat-template rendering.
+///
+/// Explicit request or `MODEL.toml` values always win. When unset on Qwen3.8
+/// templates (`renders_qwen38_reasoning_effort == true`), check whether any
+/// prior-turn assistant message before `last_query_index` exists:
+/// - If none exist (single-turn or intra-turn multi-step tool loop), return
+///   `None` (`UNDEFINED`, byte-identical to checkpoint default).
+/// - If prior-turn assistant messages exist, return `Some(true)` only when at
+///   least one carries non-empty `reasoning_content`, and `Some(false)` when
+///   the client stripped `reasoning_content` (preventing synthetic empty
+///   `<think>\n\n</think>\n\n` blocks on historical user turns while keeping
+///   active tool-loop `<think>` blocks intact via `loop.index0 > ns.last_query_index`).
+fn resolve_effective_preserve_thinking(
+    req_preserve: Option<bool>,
+    model_preserve: Option<bool>,
+    renders_qwen38_effort: bool,
+    messages: &[MsgEntry],
+) -> Option<bool> {
+    if let Some(explicit) = req_preserve.or(model_preserve) {
+        return Some(explicit);
+    }
+    if !renders_qwen38_effort {
+        return None;
+    }
+    let last_query_idx = messages
+        .iter()
+        .rposition(|m| m.role == "user" && !m.content.trim_start().starts_with("<tool_response>"))
+        .unwrap_or(0);
+    let prior_assistants: Vec<&MsgEntry> = messages[..last_query_idx]
+        .iter()
+        .filter(|m| m.role == "assistant")
+        .collect();
+    if prior_assistants.is_empty() {
+        return None;
+    }
+    Some(prior_assistants.iter().any(|m| {
+        m.reasoning_content
+            .as_deref()
+            .is_some_and(|rc| !rc.trim().is_empty())
+    }))
+}
+
 /// Outputs of [`render_template`]. Threaded into the streaming /
 /// blocking dispatch.
 pub(super) struct TemplateOut {
@@ -207,6 +249,15 @@ pub(super) fn render_template(
         None
     };
 
+    let effective_preserve_thinking = resolve_effective_preserve_thinking(
+        req.chat_template_kwargs
+            .as_ref()
+            .and_then(|kw| kw.preserve_thinking),
+        state.behavior.preserve_thinking,
+        state.tokenizer.renders_qwen38_reasoning_effort(),
+        messages,
+    );
+
     // Progressive auto-compact (disabled by default; opt in via `--auto-compact`).
     let auto_compact_threshold = state.auto_compact_threshold.filter(|&t| t > 0.0);
     let auto_compact_active = auto_compact_threshold.is_some();
@@ -222,10 +273,7 @@ pub(super) fn render_template(
                 template_thinking,
                 state.behavior.disable_tool_steering,
                 req.requested_reasoning_effort(),
-                req.chat_template_kwargs
-                    .as_ref()
-                    .and_then(|kw| kw.preserve_thinking)
-                    .or(state.behavior.preserve_thinking),
+                effective_preserve_thinking,
             )
             .map(|t| t.len())
             .unwrap_or(0);
@@ -248,10 +296,7 @@ pub(super) fn render_template(
             template_thinking,
             state.behavior.disable_tool_steering,
             req.requested_reasoning_effort(),
-            req.chat_template_kwargs
-                .as_ref()
-                .and_then(|kw| kw.preserve_thinking)
-                .or(state.behavior.preserve_thinking),
+            effective_preserve_thinking,
         )
     };
     let mut prompt_tokens = match tokenize(&json_messages) {
@@ -626,6 +671,66 @@ mod native_qwen_tool_render_tests {
             !serde_json::to_string(&unchanged)
                 .unwrap()
                 .contains("[atlas-f33]")
+        );
+    }
+
+    #[test]
+    fn qwen38_preserve_thinking_omits_empty_wrappers_on_stripped_prior_turns() {
+        let msg = |role: &str, content: &str, rc: Option<&str>| super::MsgEntry {
+            role: role.to_string(),
+            content: content.to_string(),
+            reasoning_content: rc.map(str::to_string),
+            tool_calls: None,
+            tool_call_id: None,
+            image_count: 0,
+            image_text_offsets: Vec::new(),
+        };
+
+        // Single-turn and active intra-turn tool loop keep `None` (byte-identical).
+        let single_turn = vec![
+            msg("user", "book a room", None),
+            msg("assistant", "", Some("need to check slots")),
+            msg("tool", "{\"slots\":[]}", None),
+        ];
+        assert_eq!(
+            super::resolve_effective_preserve_thinking(None, None, true, &single_turn),
+            None
+        );
+
+        // Multi-turn chat where prior assistant turn had `reasoning_content` stripped -> `Some(false)`.
+        let stripped_multi = vec![
+            msg("user", "draft sync", None),
+            msg("assistant", "Here is the draft.", None),
+            msg("user", "change title to review", None),
+        ];
+        assert_eq!(
+            super::resolve_effective_preserve_thinking(None, None, true, &stripped_multi),
+            Some(false)
+        );
+
+        // Stateful multi-turn chat carrying non-empty `reasoning_content` -> `Some(true)`.
+        let stateful_multi = vec![
+            msg("user", "draft sync", None),
+            msg(
+                "assistant",
+                "Here is the draft.",
+                Some("User asked for draft only."),
+            ),
+            msg("user", "change title to review", None),
+        ];
+        assert_eq!(
+            super::resolve_effective_preserve_thinking(None, None, true, &stateful_multi),
+            Some(true)
+        );
+
+        // Explicit caller or MODEL.toml override always wins.
+        assert_eq!(
+            super::resolve_effective_preserve_thinking(Some(true), None, true, &stripped_multi),
+            Some(true)
+        );
+        assert_eq!(
+            super::resolve_effective_preserve_thinking(None, Some(false), true, &stateful_multi),
+            Some(false)
         );
     }
 }

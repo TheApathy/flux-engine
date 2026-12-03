@@ -65,6 +65,11 @@ pub enum GrammarSpec {
         /// stripped by `repair_json`) while forbidding surrounding prose.
         response_format: Option<ResponseFormatConstraint>,
     },
+    /// Unconstrained `tool_choice="auto"` (`vLLM`/`SGLang` parity): no XGrammar
+    /// bitmask is compiled or applied, keeping GPU-resident fast/speculative
+    /// acceptance active while `commit_tool_call_close` keeps multi-call
+    /// continuation open when `stop_after_first == false`.
+    UnconstrainedToolCall { stop_after_first: bool },
     /// Response format: any valid JSON (json_object).
     JsonObject,
     /// Response format: JSON matching a specific schema.

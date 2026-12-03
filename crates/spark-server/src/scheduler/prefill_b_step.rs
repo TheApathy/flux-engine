@@ -53,6 +53,7 @@ pub fn prefill_request(
     let req_intervention_ledger = req.intervention_ledger();
     let req_think_nudge = req.think_nudge();
     let grammar_spec = req.take_grammar_spec();
+    let allow_parallel_tool_close = unconstrained_parallel_tools(&grammar_spec);
     let mut grammar_state = compile_grammar_state(grammar_engine, &grammar_spec);
     let mut first_params = request_sampling_params(&req);
     let (prompt_tokens, max_tokens, mut sink, image_pixels, temperature, cancel_flag) = match req {
@@ -474,7 +475,9 @@ pub fn prefill_request(
     };
     let mut a = ActiveSeq {
         stop_cause: None,
-        defer_emit: Default::default(),
+        defer_emit: super::defer_emit::DeferredEmitState::with_parallel_tool_close(
+            allow_parallel_tool_close,
+        ),
         seq,
         session_hash: req_session_hash,
         prompt_prefix_hash: req_prefix_hash,

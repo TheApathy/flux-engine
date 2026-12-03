@@ -327,12 +327,13 @@ pub(super) fn commit_tool_call_close(a: &mut ActiveSeq, tok: u32, was_inside_thi
         .grammar_state
         .as_mut()
         .is_some_and(|gs| gs.only_stop_tokens_remain());
-    if a.grammar_state.is_none() || grammar_terminal {
-        // Legacy mode is one-call-per-response. A stop-after-first grammar has
-        // the same boundary once its close token completes the matcher.
+    if (a.grammar_state.is_none() && !a.defer_emit.allow_parallel_tool_close) || grammar_terminal {
+        // Legacy mode is one-call-per-response unless unconstrained parallel
+        // `tool_choice="auto"` is active. A stop-after-first grammar has the
+        // same boundary once its close token completes the matcher.
         a.finished = true;
     } else {
-        // A nonterminal multi-call grammar may legitimately think again before
+        // A nonterminal multi-call turn may legitimately think again before
         // its next call; post-think masks must not remain latched across calls.
         a.think_ended = false;
     }
@@ -1082,6 +1083,20 @@ fn discard_uncommitted_logprobs(a: &mut ActiveSeq, tok: u32, staged: bool) {
 // for documentation by
 // `grammar.rs::tests::test_minimax_xml_grammar_masks_trigger_breaking_multibyte_token`.
 
+/// True when `grammar_spec` represents an unconstrained parallel `tool_choice="auto"`
+/// turn (`stop_after_first == false`), where `</tool_call>` must not force-stop
+/// the sequence before `<|im_end|>`.
+#[inline]
+#[must_use]
+pub(super) fn unconstrained_parallel_tools(grammar_spec: &Option<GrammarSpec>) -> bool {
+    matches!(
+        grammar_spec,
+        Some(GrammarSpec::UnconstrainedToolCall {
+            stop_after_first: false
+        })
+    )
+}
+
 /// Compile a grammar state from a grammar specification + engine.
 ///
 /// Returns `Some(GrammarState)` if compilation succeeds, `None` otherwise
@@ -1092,6 +1107,9 @@ pub fn compile_grammar_state(
     grammar_spec: &Option<GrammarSpec>,
 ) -> Option<GrammarState> {
     let spec = grammar_spec.as_ref()?;
+    if matches!(spec, GrammarSpec::UnconstrainedToolCall { .. }) {
+        return None;
+    }
     let engine = engine.as_mut()?;
 
     // F69 (2026-04-29): symmetric dispatch via the trait. The parser
@@ -1127,6 +1145,7 @@ pub fn compile_grammar_state(
                 }
             }
         }
+        GrammarSpec::UnconstrainedToolCall { .. } => return None,
         GrammarSpec::JsonObject => engine.compile_json_grammar(),
         GrammarSpec::JsonSchema { schema, strict } => {
             engine.compile_json_schema_with_strict(schema, *strict)
@@ -1134,6 +1153,7 @@ pub fn compile_grammar_state(
     };
 
     let label = match spec {
+        GrammarSpec::UnconstrainedToolCall { .. } => return None,
         GrammarSpec::ToolCall {
             parser,
             tools,

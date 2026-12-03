@@ -94,6 +94,9 @@ pub(crate) fn qsa_iq_nvfp4_enabled() -> bool {
 /// Returns `true` when native Blackwell W4A4 MoE router GEMM is enabled.
 #[must_use]
 pub(crate) fn router_w4a4_enabled() -> bool {
+    if !mode_or_off().is_enabled() {
+        return false;
+    }
     if atlas_core::device::active_compute_capability().is_none_or(|(maj, _)| maj < 12) {
         return false;
     }

@@ -76,6 +76,11 @@ top_n_sigma = 0.0
 # Pin the parser at target metadata level so direct binary launches and the
 # container launch-plan wrapper resolve the same wire contract.
 tool_call_parser = "qwen3_coder"
+# Run plain `tool_choice="auto"` unconstrained (matching vLLM/SGLang/Flare):
+# avoids XGrammar structure-snowballing on multi-step tool chains and keeps
+# GPU-resident DFlash2 speculative acceptance active on tool turns, while
+# `tool_choice="required"`/specific and `response_format` stay grammar-enforced.
+disable_tool_grammar = true
 # The checkpoint template treats omitted thinking as xhigh, renders its
 # reasoning instructions into both tool and non-tool system turns, and opens
 # every generated assistant turn with `<think>`. Match that native default;
