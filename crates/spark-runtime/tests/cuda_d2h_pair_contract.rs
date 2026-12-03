@@ -155,10 +155,11 @@ fn pair_fails_closed_in_operation_order() {
 }
 
 #[test]
-fn production_has_eight_pairs_and_no_async_d2h_slice_surface() {
+fn production_has_nine_pairs_and_no_async_d2h_slice_surface() {
     // DFlash: greedy draft read, sampled proposal (draft tokens + q candidates), and top-k read.
+    // High-speed swap: FP8, NVFP4, Turbo4, Turbo3, Turbo2, and Turbo8 KV dequant paths.
     assert_eq!(DFLASH.matches("copy_d2h_pair_on_stream(").count(), 3);
-    assert_eq!(HSS.matches("copy_d2h_pair_on_stream(").count(), 5);
+    assert_eq!(HSS.matches("copy_d2h_pair_on_stream(").count(), 6);
     for source in [GPU_TRAIT, GPU_IMPL, DFLASH, HSS] {
         assert!(!source.contains("copy_d2h_async_on_stream"));
         assert!(!source.contains("cuMemcpyDtoHAsync_v2("));
