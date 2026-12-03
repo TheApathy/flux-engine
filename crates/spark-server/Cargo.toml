@@ -86,7 +86,7 @@ tracing = "0.1"
 log = "0.4"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
-toml = "0.8"
+toml = "1.2"
 # `preserve_order`: minijinja stores `Value` maps as IndexMap (insertion
 # order) instead of BTreeMap, so `tojson` in chat templates keeps the tool
 # schema's key order like HF transformers.
