@@ -151,8 +151,9 @@ class SingleToolCloseSourceTests(unittest.TestCase):
             "/// Return a fuzzy tail-loop",
         )
         self.assertIn(".is_some_and(|gs| gs.only_stop_tokens_remain())", close)
-        self.assertIn("if a.grammar_state.is_none() || grammar_terminal", close)
-        after_if = close.split("if a.grammar_state.is_none() || grammar_terminal", 1)[1]
+        cond = "if (a.grammar_state.is_none() && !a.defer_emit.allow_parallel_tool_close) || grammar_terminal"
+        self.assertIn(cond, close)
+        after_if = close.split(cond, 1)[1]
         then_branch, else_rest = after_if.split("} else {", 1)
         else_branch = else_rest.split("\n    }", 1)[0]
         self.assertIn("a.finished = true;", then_branch)

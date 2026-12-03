@@ -5,6 +5,7 @@ use clap::Parser;
 use crate::cli::{Cli, Command};
 use crate::main_modules::{
     build_layer_kv_dtypes, build_layer_kv_dtypes_from_set, is_full_boundary_override,
+    parse_kv_high_precision_dtype,
 };
 
 #[test]
@@ -366,4 +367,143 @@ fn test_qwen38_27b_hp8_silent_100pct_bf16_override_detected() {
             assert_eq!(args.kv_high_precision_layers, "0");
         }
     }
+}
+
+#[test]
+fn test_parse_kv_high_precision_dtype_tiers_and_fail_closed() {
+    use spark_runtime::kv_cache::KvCacheDtype;
+
+    assert_eq!(
+        parse_kv_high_precision_dtype(None).expect("unset defaults to bf16"),
+        KvCacheDtype::Bf16
+    );
+    assert_eq!(
+        parse_kv_high_precision_dtype(Some("bf16")).expect("bf16"),
+        KvCacheDtype::Bf16
+    );
+    assert_eq!(
+        parse_kv_high_precision_dtype(Some(" BF16 ")).expect("case-insensitive bf16"),
+        KvCacheDtype::Bf16
+    );
+    assert_eq!(
+        parse_kv_high_precision_dtype(Some("turbo8")).expect("turbo8"),
+        KvCacheDtype::Turbo8
+    );
+    assert_eq!(
+        parse_kv_high_precision_dtype(Some("Turbo8")).expect("case-insensitive turbo8"),
+        KvCacheDtype::Turbo8
+    );
+    assert_eq!(
+        parse_kv_high_precision_dtype(Some("fp8")).expect("fp8"),
+        KvCacheDtype::Fp8
+    );
+
+    for bad in ["", "   ", "nvfp4", "turbo4", "turbo2", "int4", "auto", "1"] {
+        let err = parse_kv_high_precision_dtype(Some(bad)).unwrap_err();
+        assert!(
+            err.to_string().contains("ATLAS_KV_HIGH_PRECISION_DTYPE"),
+            "unexpected error message for {bad:?}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_high_precision_tier_turbo8_routes_layers_and_reduces_pool_bytes() {
+    use crate::main_modules::serve_phases::kv_block_bytes_all_layers_with_hp_dtype;
+    use atlas_core::config::ModelConfig;
+    use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype};
+
+    let model_cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    let num_attn = model_cfg.num_attention_layers();
+    assert!(num_attn >= 8);
+
+    let layer_dtypes_bf16 =
+        build_layer_kv_dtypes(KvCacheDtype::Nvfp4, num_attn, 2, KvCacheDtype::Bf16);
+    let layer_dtypes_turbo8 =
+        build_layer_kv_dtypes(KvCacheDtype::Nvfp4, num_attn, 2, KvCacheDtype::Turbo8);
+    let layer_dtypes_fp8 =
+        build_layer_kv_dtypes(KvCacheDtype::Nvfp4, num_attn, 2, KvCacheDtype::Fp8);
+
+    let kv_cfg_bf16 = KvCacheConfig {
+        block_size: 16,
+        num_kv_heads: model_cfg.num_key_value_heads,
+        head_dim: model_cfg.head_dim,
+        num_layers: num_attn,
+        dtype: KvCacheDtype::Nvfp4,
+        layer_dtypes: layer_dtypes_bf16,
+        layer_dims: vec![],
+        cache_blocks_per_seq: None,
+    };
+    let kv_cfg_turbo8 = KvCacheConfig {
+        layer_dtypes: layer_dtypes_turbo8,
+        ..kv_cfg_bf16.clone()
+    };
+    let kv_cfg_fp8 = KvCacheConfig {
+        layer_dtypes: layer_dtypes_fp8,
+        ..kv_cfg_bf16.clone()
+    };
+
+    // Positional HP=2 routes first 2 and last 2 attention layers to Turbo8, middle to Nvfp4.
+    assert_eq!(kv_cfg_turbo8.dtype_for_layer(0), KvCacheDtype::Turbo8);
+    assert_eq!(kv_cfg_turbo8.dtype_for_layer(1), KvCacheDtype::Turbo8);
+    assert_eq!(kv_cfg_turbo8.dtype_for_layer(2), KvCacheDtype::Nvfp4);
+    assert_eq!(
+        kv_cfg_turbo8.dtype_for_layer(num_attn - 3),
+        KvCacheDtype::Nvfp4
+    );
+    assert_eq!(
+        kv_cfg_turbo8.dtype_for_layer(num_attn - 2),
+        KvCacheDtype::Turbo8
+    );
+    assert_eq!(
+        kv_cfg_turbo8.dtype_for_layer(num_attn - 1),
+        KvCacheDtype::Turbo8
+    );
+
+    // Per-HP-layer byte ratio: BF16 (16 bpw) vs Turbo8 (9 bpw) is exact 16/9 = 1.7778x (~1.78x).
+    let hp_bf16_layer =
+        kv_cfg_bf16.k_block_bytes_for_layer(0) + kv_cfg_bf16.v_block_bytes_for_layer(0);
+    let hp_turbo8_layer =
+        kv_cfg_turbo8.k_block_bytes_for_layer(0) + kv_cfg_turbo8.v_block_bytes_for_layer(0);
+    assert_eq!(hp_bf16_layer * 9, hp_turbo8_layer * 16);
+
+    // Pool bytes across all layers drop by 4 * (hp_bf16_layer - hp_turbo8_layer) per block,
+    // and preflight's estimator matches KvCacheConfig::block_bytes_kv_all_layers byte-for-byte.
+    let pool_bf16 = kv_cfg_bf16.block_bytes_kv_all_layers();
+    let pool_turbo8 = kv_cfg_turbo8.block_bytes_kv_all_layers();
+    let pool_fp8 = kv_cfg_fp8.block_bytes_kv_all_layers();
+    assert!(pool_turbo8 < pool_bf16);
+    assert!(pool_fp8 < pool_turbo8);
+    assert_eq!(
+        pool_bf16 - pool_turbo8,
+        4 * (hp_bf16_layer - hp_turbo8_layer)
+    );
+
+    for (tier, expected) in [
+        (KvCacheDtype::Bf16, pool_bf16),
+        (KvCacheDtype::Turbo8, pool_turbo8),
+        (KvCacheDtype::Fp8, pool_fp8),
+    ] {
+        let preflight_bytes =
+            kv_block_bytes_all_layers_with_hp_dtype(&model_cfg, 16, "nvfp4", "2", "", tier)
+                .expect("preflight hp_dtype sizing");
+        assert_eq!(preflight_bytes, expected, "preflight mismatch for {tier:?}");
+    }
+
+    // Measured set routing (`--kv-high-precision-layer-set`) also honors `Turbo8`.
+    let set_dtypes = build_layer_kv_dtypes_from_set(
+        KvCacheDtype::Turbo4,
+        num_attn,
+        &[1, 5, 9],
+        KvCacheDtype::Turbo8,
+    );
+    let kv_cfg_set = KvCacheConfig {
+        dtype: KvCacheDtype::Turbo4,
+        layer_dtypes: set_dtypes,
+        ..kv_cfg_bf16
+    };
+    assert_eq!(kv_cfg_set.dtype_for_layer(0), KvCacheDtype::Turbo4);
+    assert_eq!(kv_cfg_set.dtype_for_layer(1), KvCacheDtype::Turbo8);
+    assert_eq!(kv_cfg_set.dtype_for_layer(5), KvCacheDtype::Turbo8);
+    assert_eq!(kv_cfg_set.dtype_for_layer(9), KvCacheDtype::Turbo8);
 }

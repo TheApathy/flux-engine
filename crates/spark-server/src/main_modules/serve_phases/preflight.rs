@@ -810,9 +810,9 @@ pub(crate) fn kv_block_bytes_all_layers_for_dtype(
         .context("KV block byte overflow")
 }
 
-/// Bytes per KV block across every attention layer (K + V) honoring both
-/// `--kv-cache-dtype` and `--kv-high-precision-layers` /
-/// `--kv-high-precision-layer-set` (matching `serve_phases::resolve_kv_cache_config`
+/// Bytes per KV block across every attention layer (K + V) honoring
+/// `--kv-cache-dtype`, `--kv-high-precision-layers` / `--kv-high-precision-layer-set`,
+/// and `ATLAS_KV_HIGH_PRECISION_DTYPE` (matching `serve_phases::resolve_kv_cache_config`
 /// and `kv_dtypes`).
 pub(crate) fn kv_block_bytes_all_layers_with_hp(
     config: &ModelConfig,
@@ -820,6 +820,27 @@ pub(crate) fn kv_block_bytes_all_layers_with_hp(
     kv_cache_dtype: &str,
     kv_high_precision_layers: &str,
     kv_high_precision_layer_set: &str,
+) -> Result<usize> {
+    let hp_dtype = crate::main_modules::resolve_kv_high_precision_dtype_from_env()?;
+    kv_block_bytes_all_layers_with_hp_dtype(
+        config,
+        block_size,
+        kv_cache_dtype,
+        kv_high_precision_layers,
+        kv_high_precision_layer_set,
+        hp_dtype,
+    )
+}
+
+/// Pure helper computing bytes per KV block across all attention layers for an
+/// explicit `hp_dtype` high-precision tier (`Bf16`, `Turbo8`, or `Fp8`).
+pub(crate) fn kv_block_bytes_all_layers_with_hp_dtype(
+    config: &ModelConfig,
+    block_size: usize,
+    kv_cache_dtype: &str,
+    kv_high_precision_layers: &str,
+    kv_high_precision_layer_set: &str,
+    hp_dtype: spark_runtime::kv_cache::KvCacheDtype,
 ) -> Result<usize> {
     use spark_runtime::kv_cache::KvCacheDtype;
 
@@ -832,9 +853,9 @@ pub(crate) fn kv_block_bytes_all_layers_with_hp(
         .to_ascii_lowercase()
         .parse::<KvCacheDtype>()
         .unwrap_or(KvCacheDtype::Bf16);
-    let bf16_per_layer = kv_block_bytes_per_layer(config, block_size, KvCacheDtype::Bf16)?;
-    if base_dtype == KvCacheDtype::Bf16 {
-        return bf16_per_layer
+    let hp_per_layer = kv_block_bytes_per_layer(config, block_size, hp_dtype)?;
+    if base_dtype == hp_dtype {
+        return hp_per_layer
             .checked_mul(num_attn_layers)
             .context("KV block byte overflow");
     }
@@ -846,7 +867,7 @@ pub(crate) fn kv_block_bytes_all_layers_with_hp(
         .filter_map(|s| s.parse::<usize>().ok())
         .filter(|&idx| idx < num_attn_layers)
         .collect();
-    let bf16_layers = if !hp_layer_set.is_empty() {
+    let hp_layers = if !hp_layer_set.is_empty() {
         hp_layer_set.len()
     } else {
         let mut hp_each_end: usize = match kv_high_precision_layers
@@ -879,15 +900,15 @@ pub(crate) fn kv_block_bytes_all_layers_with_hp(
         }
         hp_each_end.saturating_mul(2).min(num_attn_layers)
     };
-    let quant_layers = num_attn_layers.saturating_sub(bf16_layers);
+    let quant_layers = num_attn_layers.saturating_sub(hp_layers);
     let quant_per_layer = kv_block_bytes_per_layer(config, block_size, base_dtype)?;
-    let bf16_total = bf16_per_layer
-        .checked_mul(bf16_layers)
+    let hp_total = hp_per_layer
+        .checked_mul(hp_layers)
         .context("KV high-precision layer byte overflow")?;
     let quant_total = quant_per_layer
         .checked_mul(quant_layers)
         .context("KV quantized layer byte overflow")?;
-    bf16_total
+    hp_total
         .checked_add(quant_total)
         .context("KV mixed-precision block byte overflow")
 }

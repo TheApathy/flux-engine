@@ -96,18 +96,26 @@ pub(super) fn run_standard_chunk_loop(
                 return;
             }
         };
-    let chunk_len = prefill_chunk_policy::prefill_chunk_len(prefill_chunk_policy::ChunkRequest {
-        offset: p.chunk_offset,
-        remaining,
-        max_prefill_tokens: req_max_prefill_tokens,
-        plan: chunk_plan,
-        decode_rows_active:
-            super::super::deterministic_batch_route::prefill_chunk_sees_active_decode(
-                det_batch,
-                !active.is_empty(),
-            ),
-        single_chunk_required: model.is_mla(),
-    });
+    let raw_chunk_len =
+        prefill_chunk_policy::prefill_chunk_len(prefill_chunk_policy::ChunkRequest {
+            offset: p.chunk_offset,
+            remaining,
+            max_prefill_tokens: req_max_prefill_tokens,
+            plan: chunk_plan,
+            decode_rows_active:
+                super::super::deterministic_batch_route::prefill_chunk_sees_active_decode(
+                    det_batch,
+                    !active.is_empty(),
+                ),
+            single_chunk_required: model.is_mla(),
+        });
+    let chunk_len = super::super::nvme_prefix_cache::cap_chunk_len_to_unsaved_grid(
+        model,
+        &p.seq,
+        &p.prompt_tokens,
+        p.chunk_offset,
+        raw_chunk_len,
+    );
     let is_last = p.chunk_offset + chunk_len >= p.prompt_tokens.len();
 
     // ── Mixed forward: fuse prefill chunk + decode in one pass ──
@@ -148,6 +156,11 @@ pub(super) fn run_standard_chunk_loop(
         ) {
             Ok(result) => {
                 p.chunk_offset += chunk_len;
+                super::super::nvme_prefix_cache::write_behind_at_prefill_boundary(
+                    model,
+                    &p.seq,
+                    prefill_stream,
+                );
                 crate::metrics::record_prefill_progress(
                     p.session_hash,
                     p.chunk_offset,
@@ -281,6 +294,11 @@ pub(super) fn run_standard_chunk_loop(
             if let Err(e) = model.normalize_ssm_states(&p.seq, prefill_stream) {
                 tracing::warn!("SSM state normalization failed: {e:#}");
             }
+            super::super::nvme_prefix_cache::write_behind_at_prefill_boundary(
+                model,
+                &p.seq,
+                prefill_stream,
+            );
             if is_last {
                 complete_prefill_handoff(
                     model,

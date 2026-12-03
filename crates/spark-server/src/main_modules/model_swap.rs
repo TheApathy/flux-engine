@@ -130,6 +130,9 @@ fn carry_process_flags(next: &mut cli::ServeArgs, previous: &cli::ServeArgs) {
     // silently stops — the file stays where it was, simply never written to
     // again, which is the worst way for a diagnostic to fail.
     next.dump = previous.dump.clone();
+    if next.prefix_cache_dir.is_none() {
+        next.prefix_cache_dir = previous.prefix_cache_dir.clone();
+    }
     // Auth is NOT carried here, because it is not carried through argv at all:
     // `swap` hands `load_model` the policy the host has held since boot, so a
     // recipe cannot drop `--require-auth` however its flags are written.

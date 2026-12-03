@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use crate::byte_resume::{ByteResumeMatch, heal_bpe_boundary_drift};
 pub use crate::prefix_cache::{DEFAULT_PREFETCH_TTL, ProtectionClass};
 use crate::prefix_cache::{
-    EvictedBlocks, EvictedSnapshot, NonCausalSpan, PrefixCache, PrefixMatch,
+    EvictedBlocks, EvictedSnapshot, NonCausalSpan, PrefixCache, PrefixMatch, PrefixProbeMode,
     is_interior_of_noncausal_span,
 };
 
@@ -382,6 +382,56 @@ impl PrefixCache for RadixTree {
         self.inner
             .lock()
             .mark_blocks_qsa_populated(tokens, block_table, block_size);
+    }
+
+    fn peek_matched_tokens(
+        &self,
+        tokens: &[u32],
+        block_size: usize,
+        session_hash: u64,
+        mode: PrefixProbeMode,
+    ) -> usize {
+        if block_size == 0 {
+            return 0;
+        }
+        let (paired, qsa_filter) = match mode {
+            PrefixProbeMode::Attention => (false, QsaFilter::Any),
+            PrefixProbeMode::AttentionQsa => (false, QsaFilter::RequirePopulated),
+            PrefixProbeMode::PairedHybrid => (true, QsaFilter::Any),
+            PrefixProbeMode::PairedHybridQsa => (true, QsaFilter::RequirePopulated),
+        };
+        let raw_matched = {
+            let inner = self.inner.lock();
+            let (_blocks, _disk, matched) = inner.walk(tokens, block_size, qsa_filter);
+            matched
+        };
+        if !paired {
+            return raw_matched;
+        }
+        let full_matched = (raw_matched / block_size) * block_size;
+        if full_matched == 0 {
+            return 0;
+        }
+        let mut idx = self.snapshot_index.lock();
+        match idx.lookup_aligned(tokens, full_matched, block_size, session_hash) {
+            Some((_snap_id, tok_count)) if tok_count > 0 && tok_count <= full_matched => tok_count,
+            _ => 0,
+        }
+    }
+
+    fn acquire_full_blocks_quiet(&self, tokens: &[u32], block_size: usize) -> Vec<u32> {
+        if block_size == 0 {
+            return Vec::new();
+        }
+        let mut inner = self.inner.lock();
+        let (mut blocks, _disk, raw_matched) = inner.walk(tokens, block_size, QsaFilter::Any);
+        let full_blocks = raw_matched / block_size;
+        let full_matched = full_blocks * block_size;
+        blocks.truncate(full_blocks);
+        if full_matched > 0 {
+            inner.inc_refs(tokens, block_size, full_matched);
+        }
+        blocks
     }
 
     fn insert(

@@ -139,9 +139,9 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
         for path, expected in [
             (
                 "crates/spark-server/src/cli.rs",
-                # cli.rs re-pinned after Stage 3B truth-audit fixes;
+                # cli.rs re-pinned after adding opt-in --prefix-cache-dir;
                 # thinking-budget flags and measurement paths unchanged.
-                "d6da2e445725c8d45f123e9ffbb17dc1e2b6b401fae849bbcedbe965b5304086",
+                "96946aeb22d158af34d94aa469e67520951fe2a1eb09d8362c5c226841fd5941",
             ),
             (
                 "crates/spark-server/src/api/completions.rs",

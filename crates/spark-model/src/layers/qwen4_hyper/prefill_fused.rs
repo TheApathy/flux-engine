@@ -479,6 +479,9 @@ const MHC_MXFP8_WEIGHT_CACHE_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MHC_MXFP8_WEI
 const MHC_NVFP4_PROJ_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MHC_NVFP4_PROJ";
 
 fn mhc_nvfp4_proj_enabled() -> bool {
+    if !crate::layers::qwen4_fast_proj::nvfp4::mode_or_off().is_enabled() {
+        return false;
+    }
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
         !matches!(

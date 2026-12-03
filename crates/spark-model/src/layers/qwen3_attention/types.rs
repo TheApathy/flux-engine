@@ -278,6 +278,9 @@ pub struct Qwen3AttentionLayer {
     /// Native Blackwell SM120/SM121 BitDecoding-FP4 + SWAR RaZeR-KV kernel set
     /// (`NVFP4` KV cache + `HDIM=256` only; gated by `ATLAS_BITFP4_KV=1`).
     pub(super) bitfp4_kv_kernels: Option<crate::layers::ops::BitFp4KvKernels>,
+    /// Clean-room `SphereIndex` zero-copy sparse decode + `128`-token mean-query
+    /// block-sparse prefill sidecar (`ATLAS_SPHERE_SPARSE_ATTN` / `ATLAS_SPHERE_SPARSE_PREFILL`).
+    pub(super) sphere_sparse: Option<super::sphere_sparse::SphereSparseRuntime>,
     pub(super) residual_add_k: KernelHandle,
     pub(super) sigmoid_gate_mul_k: KernelHandle,
     pub(super) deinterleave_qg_k: KernelHandle,

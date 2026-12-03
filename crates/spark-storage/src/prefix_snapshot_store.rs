@@ -37,6 +37,8 @@ pub const PREFIX_CACHE_DIR_ENV: &str = "FLUX_PREFIX_CACHE_DIR";
 pub const PREFIX_CACHE_MAX_BYTES_ENV: &str = "FLUX_PREFIX_CACHE_MAX_BYTES";
 /// Optional environment override for daily NVMe write cap in bytes.
 pub const PREFIX_CACHE_DAILY_WRITE_CAP_ENV: &str = "FLUX_PREFIX_CACHE_DAILY_WRITE_CAP_BYTES";
+/// Optional environment override for checkpoint grid granularity in tokens.
+pub const PREFIX_CACHE_GRID_TOKENS_ENV: &str = "FLUX_PREFIX_CACHE_GRID_TOKENS";
 
 const FILE_MAGIC: [u8; 8] = *b"ATLPFX01";
 const FILE_FORMAT_VERSION: u32 = 1;
@@ -341,10 +343,18 @@ impl PrefixSnapshotStoreConfig {
         }
     }
 
+    /// Override the snapshot token grid interval (`> 0`).
+    #[must_use]
+    pub fn with_grid_tokens(mut self, grid_tokens: usize) -> Self {
+        assert!(grid_tokens > 0, "grid_tokens must be > 0");
+        self.grid_tokens = grid_tokens;
+        self
+    }
+
     /// Resolve configuration from an explicit CLI `--prefix-cache-dir` path or
     /// `FLUX_PREFIX_CACHE_DIR`. Returns `Ok(None)` when neither is set.
     pub fn from_env_or_path(explicit_dir: Option<&Path>) -> Result<Option<Self>> {
-        let dir = match explicit_dir {
+        let dir = match explicit_dir.filter(|p| !p.as_os_str().is_empty()) {
             Some(p) => p.to_path_buf(),
             None => match std::env::var_os(PREFIX_CACHE_DIR_ENV) {
                 Some(raw) if !raw.is_empty() => PathBuf::from(raw),
@@ -353,16 +363,33 @@ impl PrefixSnapshotStoreConfig {
         };
         let mut cfg = Self::new(dir);
         if let Ok(raw) = std::env::var(PREFIX_CACHE_MAX_BYTES_ENV) {
-            cfg.max_bytes = raw
-                .trim()
-                .parse::<u64>()
-                .with_context(|| format!("invalid {PREFIX_CACHE_MAX_BYTES_ENV}={raw:?}"))?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.max_bytes = trimmed
+                    .parse::<u64>()
+                    .with_context(|| format!("invalid {PREFIX_CACHE_MAX_BYTES_ENV}={raw:?}"))?;
+            }
         }
         if let Ok(raw) = std::env::var(PREFIX_CACHE_DAILY_WRITE_CAP_ENV) {
-            cfg.daily_write_cap_bytes = raw
-                .trim()
-                .parse::<u64>()
-                .with_context(|| format!("invalid {PREFIX_CACHE_DAILY_WRITE_CAP_ENV}={raw:?}"))?;
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                cfg.daily_write_cap_bytes = trimmed.parse::<u64>().with_context(|| {
+                    format!("invalid {PREFIX_CACHE_DAILY_WRITE_CAP_ENV}={raw:?}")
+                })?;
+            }
+        }
+        if let Ok(raw) = std::env::var(PREFIX_CACHE_GRID_TOKENS_ENV) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                let grid = trimmed
+                    .parse::<usize>()
+                    .with_context(|| format!("invalid {PREFIX_CACHE_GRID_TOKENS_ENV}={raw:?}"))?;
+                ensure!(
+                    grid > 0,
+                    "{PREFIX_CACHE_GRID_TOKENS_ENV} must be > 0, got 0"
+                );
+                cfg.grid_tokens = grid;
+            }
         }
         Ok(Some(cfg))
     }
@@ -569,6 +596,12 @@ impl PrefixSnapshotStore {
         }
     }
 
+    /// Fast in-memory manifest check (`< 1 us`, zero disk I/O) returning whether `key` exists.
+    #[must_use]
+    pub fn contains(&self, key: &PrefixSnapshotKey) -> bool {
+        self.contains_bytes(key).is_some()
+    }
+
     /// Check whether `key` is resident in the manifest and return its aligned disk size.
     #[must_use]
     pub fn contains_bytes(&self, key: &PrefixSnapshotKey) -> Option<u64> {
@@ -736,6 +769,20 @@ impl PrefixSnapshotStore {
             return Ok(None);
         }
         self.get(key)
+    }
+
+    /// Remove `key` and its backing `.snap` file from the store (e.g. after a
+    /// checksum/integrity verification error so subsequent requests stop probing
+    /// a corrupt on-disk artifact). Returns `true` when an entry was removed.
+    pub fn remove(&mut self, key: &PrefixSnapshotKey) -> bool {
+        let content_id = key.content_id();
+        let Some(removed) = self.manifest.entries.remove(&content_id) else {
+            return false;
+        };
+        let _ = fs::remove_file(self.cfg.dir.join(&removed.file_name));
+        self.used_bytes = self.used_bytes.saturating_sub(removed.aligned_bytes);
+        let _ = self.persist_manifest();
+        true
     }
 
     fn roll_daily_window(&mut self, now_unix_secs: u64) {
@@ -1655,5 +1702,36 @@ mod tests {
         assert!(PrefixSnapshotKey::from_tokens("m", SnapshotKvDtype::Bf16, 0, &[1; 16]).is_err());
         assert!(PrefixSnapshotKey::from_tokens("m", SnapshotKvDtype::Bf16, 16, &[]).is_err());
         assert!(PrefixSnapshotKey::from_tokens("m", SnapshotKvDtype::Bf16, 16, &[1; 17]).is_err());
+    }
+
+    #[test]
+    fn config_handles_empty_path_and_store_remove_cleans_disk_and_manifest() {
+        assert!(
+            PrefixSnapshotStoreConfig::from_env_or_path(Some(Path::new("")))
+                .unwrap()
+                .is_none()
+        );
+
+        let tmp = TempDirGuard::new("remove-entry");
+        let cfg = PrefixSnapshotStoreConfig::new(tmp.path()).with_grid_tokens(32);
+        assert_eq!(cfg.grid_tokens, 32);
+
+        let mut store = PrefixSnapshotStore::open(cfg.clone()).unwrap();
+        let tokens: Vec<u32> = (0..32).collect();
+        let key = PrefixSnapshotKey::from_tokens("m", SnapshotKvDtype::Nvfp4, 16, &tokens).unwrap();
+        let payload = sample_payload(11);
+        store.put(key.clone(), &payload).unwrap();
+        assert!(store.contains(&key));
+        assert!(store.used_bytes() > 0);
+
+        assert!(store.remove(&key));
+        assert!(!store.contains(&key));
+        assert_eq!(store.used_bytes(), 0);
+        assert!(!store.remove(&key));
+        drop(store);
+
+        let reopened = PrefixSnapshotStore::open(cfg).unwrap();
+        assert!(!reopened.contains(&key));
+        assert_eq!(reopened.len(), 0);
     }
 }

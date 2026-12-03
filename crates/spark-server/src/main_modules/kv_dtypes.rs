@@ -1,6 +1,52 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Per-layer KV cache dtype vector construction.
+//! Per-layer KV cache dtype vector construction and high-precision tier resolution.
+
+use anyhow::{Result, bail};
+use spark_runtime::kv_cache::KvCacheDtype;
+
+/// Parse the high-precision KV boundary tier from `ATLAS_KV_HIGH_PRECISION_DTYPE`.
+///
+/// Defaults to [`KvCacheDtype::Bf16`] when `raw` is `None` (unset). Accepts
+/// `"bf16"`, `"turbo8"` (WHT + 8-bit E4M3 + per-16 BF16 scale = `9.0 bpw`,
+/// `1.78x` smaller than BF16), and `"fp8"` (case-insensitive). Fails closed on
+/// empty or unrecognized strings.
+///
+/// # Errors
+///
+/// Returns an error if `raw` is `Some(...)` and not one of `"bf16"`, `"turbo8"`, or `"fp8"`.
+pub(crate) fn parse_kv_high_precision_dtype(raw: Option<&str>) -> Result<KvCacheDtype> {
+    let Some(val) = raw else {
+        return Ok(KvCacheDtype::Bf16);
+    };
+    let trimmed = val.trim();
+    if trimmed.eq_ignore_ascii_case("bf16") {
+        Ok(KvCacheDtype::Bf16)
+    } else if trimmed.eq_ignore_ascii_case("turbo8") {
+        Ok(KvCacheDtype::Turbo8)
+    } else if trimmed.eq_ignore_ascii_case("fp8") {
+        Ok(KvCacheDtype::Fp8)
+    } else {
+        bail!(
+            "invalid ATLAS_KV_HIGH_PRECISION_DTYPE {val:?}: expected one of 'bf16', 'turbo8', or 'fp8'"
+        )
+    }
+}
+
+/// Read and validate `ATLAS_KV_HIGH_PRECISION_DTYPE` from the process environment.
+///
+/// # Errors
+///
+/// Fails closed if `ATLAS_KV_HIGH_PRECISION_DTYPE` is non-UTF-8 or holds an unsupported value.
+pub(crate) fn resolve_kv_high_precision_dtype_from_env() -> Result<KvCacheDtype> {
+    match std::env::var("ATLAS_KV_HIGH_PRECISION_DTYPE") {
+        Err(std::env::VarError::NotPresent) => Ok(KvCacheDtype::Bf16),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            bail!("ATLAS_KV_HIGH_PRECISION_DTYPE must be valid UTF-8")
+        }
+        Ok(val) => parse_kv_high_precision_dtype(Some(&val)),
+    }
+}
 
 /// Returns `true` when the positional first-N/last-N boundary policy silently
 /// promotes **100%** of attention layers from a quantized `kv_dtype` to

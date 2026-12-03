@@ -3954,7 +3954,13 @@ def build_launch_plan(
             elif ple_ram_stage:
                 default_watermark = "40960"
             elif dflash_active_for_pool and kv_pool_tokens <= 262144:
-                default_watermark = "65536"
+                # At C=8..16 on a 256K pool (16,384 blocks), reserving 65,536
+                # tokens (4,096 blocks) per request throttles long-budget suites
+                # (GPQA-Diamond / MMLU-Pro / GSM8K at max_tokens>=65536) to 3
+                # concurrent slots. 28,672 tokens (1,792 blocks) admits all 8
+                # slots (8 * 28,672 = 229,376 < 262,144) while active_growth_reserve
+                # protects deep thinkers from KV_POOL_EXHAUSTED.
+                default_watermark = "28672" if concurrency >= 8 else "65536"
             else:
                 default_watermark = "40960"
             env_vars.setdefault("ATLAS_KV_ADMIT_WATERMARK", default_watermark)

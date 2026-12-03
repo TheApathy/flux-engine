@@ -513,7 +513,7 @@ impl TransformerModel {
         if crate::layers::qwen4_hyper::pending::discard_stale() {
             tracing::warn!("dropped a stale pending HC injection from a failed prefill chunk");
         }
-        if crate::layers::moe::qwen4_moe_status::discard_stale() {
+        if crate::layers::moe::qwen4_moe_status::discard_stale_prefill_slots() {
             tracing::warn!("dropped deferred compact-MoE status words from a failed prefill chunk");
         }
         let prefill_receipt =

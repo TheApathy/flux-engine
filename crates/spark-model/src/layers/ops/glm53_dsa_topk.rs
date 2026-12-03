@@ -154,6 +154,7 @@ impl Glm53DsaTopkKernel {
         validate_buffers(plan, buffers)?;
         // `ATLAS_GLM53_DSA_TOPK_RADIX=1`: radix-select selector, bit-identical to
         // atlas_glm53_dsa_topk_k4 (same ABI/grid/output; see the .cu header).
+        let successor_cofetch = i32::from(spark_runtime::kv_cache::glm53_dsa_successor_cofetch()?);
         let kernel = if topk_radix()? {
             gpu.kernel("glm53_dsa_topk_radix", "atlas_glm53_dsa_topk_k4_radix")?
         } else {
@@ -173,6 +174,7 @@ impl Glm53DsaTopkKernel {
             .arg_u32(plan.queries)
             .arg_u32(plan.pools)
             .arg_u32(plan.kv_capacity)
+            .arg_i32(successor_cofetch)
             .launch(stream)
     }
 }

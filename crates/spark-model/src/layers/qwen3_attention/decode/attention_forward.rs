@@ -227,6 +227,19 @@ impl Qwen3AttentionLayer {
             kv_stride,
             stream,
             ctx.graph_capture,
+        )?;
+        self.update_sphere_index_decode_tail(
+            ctx.gpu,
+            kv_cache,
+            meta.block_table,
+            meta.seq_len,
+            meta.max_blocks_per_seq,
+            meta.num_seqs,
+            nq,
+            nkv,
+            hd,
+            stream,
+            ctx.graph_capture,
         )
     }
 

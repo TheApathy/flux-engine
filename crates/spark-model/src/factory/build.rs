@@ -1050,58 +1050,12 @@ pub fn build_model(
         tracing::info!("LM head quantized to NVFP4 (vocab={})", config.vocab_size);
         Some(q)
     };
-    let lm_head_fp8 = if config.is_qwen4_exp()
-        && config.pp_rank == 0
-        && lm_head_nvfp4.is_some()
-        && crate::model::impl_a3::qwen4_target_lmhead_mode()
-            == crate::model::impl_a3::Qwen4TargetLmHeadMode::Fp8
-        && !lm_head.weight.is_null()
-    {
-        match gpu.kernel("gemv_fp8w", "quantize_bf16_to_fp8") {
-            Ok(quantize_fp8_k) => {
-                // 1 B/weight FP8 E4M3 + 4 B per-row FP32 scale.
-                let requested = config.vocab_size * config.hidden_size + config.vocab_size * 4;
-                let q = startup_ledger::measure(
-                    "lm-head-fp8",
-                    format!(
-                        "vocab {} x hidden {} x 1 B + row scales",
-                        config.vocab_size, config.hidden_size
-                    ),
-                    Some(requested),
-                    || {
-                        crate::weight_map::quantize_to_fp8(
-                            &lm_head,
-                            config.vocab_size,
-                            config.hidden_size,
-                            gpu.as_ref(),
-                            quantize_fp8_k,
-                            stream,
-                        )
-                    },
-                )?;
-                tracing::info!(
-                    "LM head quantized to FP8 E4M3 per-row scaled (vocab={}, {:.1} MiB)",
-                    config.vocab_size,
-                    requested as f64 / (1024.0 * 1024.0),
-                );
-                Some(q)
-            }
-            Err(err) => {
-                tracing::warn!(
-                    "gemv_fp8w::quantize_bf16_to_fp8 unavailable ({err:#}); \
-                     skipping FP8 target LM head"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
-
     // Eagerly quantize `lm_head.weight` (BF16) -> `INT8 Block-32 BF16-Scale`
     // (`8.50 bpw`) BEFORE `QWEN4_RELEASE_*_UNUSED` / memlean reclaims the
-    // `~1.21 GiB` BF16 slab below. Default OFF (`ATLAS_LM_HEAD_INT8_BLOCK32`
-    // unset/`0`) allocates zero VRAM and skips all kernel probes.
+    // `~1.21 GiB` BF16 slab below, and BEFORE `lm_head_fp8` so we can skip the
+    // redundant `606 MiB` FP8 slab whenever `lm_head_int8_block32` is active.
+    // Default OFF (`ATLAS_LM_HEAD_INT8_BLOCK32` unset/`0`) allocates zero VRAM
+    // and skips all kernel probes.
     struct OwnedInt8LmHeadGuard {
         gpu: Arc<dyn GpuBackend>,
         weight: Option<crate::layers::ops::Int8Block32DeviceWeight>,
@@ -1165,6 +1119,55 @@ pub fn build_model(
             })
         } else {
             None
+        }
+    } else {
+        None
+    };
+
+    let lm_head_fp8 = if config.is_qwen4_exp()
+        && config.pp_rank == 0
+        && lm_head_nvfp4.is_some()
+        && lm_head_int8_block32.is_none()
+        && crate::model::impl_a3::qwen4_target_lmhead_mode()
+            == crate::model::impl_a3::Qwen4TargetLmHeadMode::Fp8
+        && !lm_head.weight.is_null()
+    {
+        match gpu.kernel("gemv_fp8w", "quantize_bf16_to_fp8") {
+            Ok(quantize_fp8_k) => {
+                // 1 B/weight FP8 E4M3 + 4 B per-row FP32 scale.
+                let requested = config.vocab_size * config.hidden_size + config.vocab_size * 4;
+                let q = startup_ledger::measure(
+                    "lm-head-fp8",
+                    format!(
+                        "vocab {} x hidden {} x 1 B + row scales",
+                        config.vocab_size, config.hidden_size
+                    ),
+                    Some(requested),
+                    || {
+                        crate::weight_map::quantize_to_fp8(
+                            &lm_head,
+                            config.vocab_size,
+                            config.hidden_size,
+                            gpu.as_ref(),
+                            quantize_fp8_k,
+                            stream,
+                        )
+                    },
+                )?;
+                tracing::info!(
+                    "LM head quantized to FP8 E4M3 per-row scaled (vocab={}, {:.1} MiB)",
+                    config.vocab_size,
+                    requested as f64 / (1024.0 * 1024.0),
+                );
+                Some(q)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "gemv_fp8w::quantize_bf16_to_fp8 unavailable ({err:#}); \
+                     skipping FP8 target LM head"
+                );
+                None
+            }
         }
     } else {
         None

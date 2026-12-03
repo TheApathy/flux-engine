@@ -127,6 +127,10 @@ pub(crate) struct TestModel {
     /// When set, `restore_decode_ssm_snapshot` fails with this message
     /// instead of succeeding — models a corrupt/evicted GPU snapshot.
     pub(crate) ssm_restore_fail: Mutex<Option<String>>,
+    /// Optional `(head_dim, per_block_bf16_kv_bytes, ssm_tail_bytes)` swap-KV fixture.
+    pub(crate) swap_kv_fixture: Mutex<Option<(usize, Vec<Vec<u8>>, Vec<u8>)>>,
+    /// Restored `(per_block_bf16_kv_bytes, ssm_tail_bytes)` captured on `restore_sequence_state`.
+    pub(crate) swap_kv_restored: Mutex<Option<(Vec<Vec<u8>>, Vec<u8>)>>,
 }
 
 impl TestModel {
@@ -177,6 +181,8 @@ impl TestModel {
             ssm_save_calls: Mutex::new(Vec::new()),
             ssm_restore_calls: Mutex::new(Vec::new()),
             ssm_restore_fail: Mutex::new(None),
+            swap_kv_fixture: Mutex::new(None),
+            swap_kv_restored: Mutex::new(None),
         }
     }
 
@@ -524,15 +530,48 @@ impl Model for TestModel {
         seq.slot_idx = slot;
         Ok(true)
     }
-    fn save_sequence_state(&self, _: &SequenceState, _: &mut dyn std::io::Write) -> Result<()> {
+    fn swap_bf16_kv_slab_spec(&self) -> Option<(usize, usize)> {
+        self.swap_kv_fixture
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|(hd, blocks, _)| blocks.first().map(|b| (b.len(), *hd)))
+    }
+    fn save_sequence_state(
+        &self,
+        seq: &SequenceState,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        if let Some((_, ref blocks, ref tail)) = *self.swap_kv_fixture.lock().unwrap() {
+            for &blk in &seq.block_table {
+                writer.write_all(&blocks[blk as usize])?;
+            }
+            writer.write_all(tail)?;
+            writer.flush()?;
+        }
         Ok(())
     }
     fn restore_sequence_state(
         &self,
-        _: &mut SequenceState,
-        _: usize,
-        _: &mut dyn std::io::Read,
+        seq: &mut SequenceState,
+        num_blocks: usize,
+        reader: &mut dyn std::io::Read,
     ) -> Result<()> {
+        if let Some((_, ref orig_blocks, ref orig_tail)) = *self.swap_kv_fixture.lock().unwrap()
+            && let Some(first) = orig_blocks.first()
+        {
+            let block_len = first.len();
+            let mut restored_blocks = Vec::with_capacity(num_blocks);
+            for i in 0..num_blocks {
+                let mut buf = vec![0u8; block_len];
+                reader.read_exact(&mut buf)?;
+                restored_blocks.push(buf);
+                seq.block_table.push(i as u32);
+            }
+            let mut restored_tail = vec![0u8; orig_tail.len()];
+            reader.read_exact(&mut restored_tail)?;
+            *self.swap_kv_restored.lock().unwrap() = Some((restored_blocks, restored_tail));
+        }
         Ok(())
     }
     fn decode_verify_graphed(

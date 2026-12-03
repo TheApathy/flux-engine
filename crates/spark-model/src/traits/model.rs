@@ -1729,6 +1729,14 @@ pub trait Model: Send + Sync {
     /// Default no-op (non-DFlash / non-tree backends).
     fn set_dflash_accepted_compact(&self, _seq: &mut SequenceState, _accepted_compact: &[usize]) {}
 
+    /// Optional `(bf16_kv_bytes_per_block, head_dim)` geometry describing a raw
+    /// BF16 KV prefix written by [`Self::save_sequence_state`], enabling generic
+    /// [`SwapKvQuant::WhtInt4`](spark_runtime::wht_int4::SwapKvQuant::WhtInt4)
+    /// compression on backends that do not override [`Self::save_sequence_state_quantized`].
+    fn swap_bf16_kv_slab_spec(&self) -> Option<(usize, usize)> {
+        None
+    }
+
     /// Save KV blocks + SSM state to writer. Does NOT free resources.
     ///
     /// Format: `[KV layers × blocks × (K + V)]` then `[SSM layers × (h + conv)]`.
@@ -1741,6 +1749,43 @@ pub trait Model: Send + Sync {
         bail!("swap not supported by this model")
     }
 
+    /// Save KV blocks + SSM state under an explicit [`SwapKvQuant`](spark_runtime::wht_int4::SwapKvQuant) policy.
+    fn save_sequence_state_quantized(
+        &self,
+        seq: &SequenceState,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        use spark_runtime::wht_int4::{self, SWAP_WHT_INT4_MAGIC, SwapKvQuant};
+
+        if kv_quant == SwapKvQuant::None {
+            return self.save_sequence_state(seq, writer);
+        }
+        let Some((bf16_bytes_per_block, head_dim)) = self.swap_bf16_kv_slab_spec() else {
+            return self.save_sequence_state(seq, writer);
+        };
+        let mut raw = Vec::new();
+        self.save_sequence_state(seq, &mut raw)?;
+        let kv_bytes = seq
+            .block_table
+            .len()
+            .checked_mul(bf16_bytes_per_block)
+            .ok_or_else(|| anyhow::anyhow!("swap BF16 KV slab byte size overflow"))?;
+        anyhow::ensure!(
+            raw.len() >= kv_bytes,
+            "swap state shorter than declared BF16 KV prefix: {} < {kv_bytes}",
+            raw.len()
+        );
+        let (kv_slab, tail) = raw.split_at(kv_bytes);
+        let mut compressed = Vec::new();
+        wht_int4::quantize_bf16_slab_bytes(kv_slab, head_dim, &mut compressed)?;
+        writer.write_all(&SWAP_WHT_INT4_MAGIC)?;
+        writer.write_all(&compressed)?;
+        writer.write_all(tail)?;
+        writer.flush()?;
+        Ok(())
+    }
+
     /// Restore KV blocks + SSM state from reader into an allocated sequence.
     ///
     /// Allocates `num_blocks` new KV blocks, fills from reader, restores SSM.
@@ -1751,6 +1796,98 @@ pub trait Model: Send + Sync {
         _reader: &mut dyn std::io::Read,
     ) -> Result<()> {
         bail!("swap not supported by this model")
+    }
+
+    /// Restore KV blocks + SSM state under an explicit [`SwapKvQuant`](spark_runtime::wht_int4::SwapKvQuant) policy.
+    fn restore_sequence_state_quantized(
+        &self,
+        seq: &mut SequenceState,
+        num_blocks: usize,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<()> {
+        use spark_runtime::wht_int4::{self, SWAP_WHT_INT4_MAGIC, SwapKvQuant};
+
+        if kv_quant == SwapKvQuant::None {
+            return self.restore_sequence_state(seq, num_blocks, reader);
+        }
+        let Some((bf16_bytes_per_block, head_dim)) = self.swap_bf16_kv_slab_spec() else {
+            return self.restore_sequence_state(seq, num_blocks, reader);
+        };
+        let mut hdr = [0u8; 8];
+        reader.read_exact(&mut hdr)?;
+        anyhow::ensure!(
+            hdr == SWAP_WHT_INT4_MAGIC,
+            "invalid wht_int4 swap stream magic: {hdr:?}"
+        );
+        let kv_bf16_bytes = num_blocks
+            .checked_mul(bf16_bytes_per_block)
+            .ok_or_else(|| anyhow::anyhow!("swap BF16 KV restore byte size overflow"))?;
+        let vec_bytes = head_dim * 2;
+        anyhow::ensure!(
+            kv_bf16_bytes.is_multiple_of(vec_bytes),
+            "BF16 KV bytes {kv_bf16_bytes} not divisible by vector size {vec_bytes}"
+        );
+        let num_vecs = kv_bf16_bytes / vec_bytes;
+        let mut compressed = vec![0u8; num_vecs * wht_int4::packet_bytes(head_dim)];
+        reader.read_exact(&mut compressed)?;
+        let mut reconstructed = Vec::new();
+        wht_int4::dequantize_bf16_slab_bytes(&compressed, num_vecs, head_dim, &mut reconstructed)?;
+        reader.read_to_end(&mut reconstructed)?;
+        let mut cursor = std::io::Cursor::new(reconstructed);
+        self.restore_sequence_state(seq, num_blocks, &mut cursor)
+    }
+
+    /// Return `(model_digest, primary_kv_dtype, kv_block_size)` for content-addressed
+    /// L2 NVMe prefix snapshots (`ATLPFX01`), or `None` when unsupported.
+    fn prefix_snapshot_key_meta(&self) -> Option<(String, spark_storage::SnapshotKvDtype, u32)> {
+        None
+    }
+
+    /// True when `seq` and `tokens` satisfy all architectural invariants required
+    /// for L2 NVMe prefix snapshot export/import on this model.
+    fn can_use_nvme_prefix_snapshot(&self, _seq: &SequenceState, _tokens: &[u32]) -> bool {
+        false
+    }
+
+    /// Side-effect-free probe returning how many leading tokens of `tokens`
+    /// are currently reusable from L1 RAM (`PrefixCache` + Marconi SSM pool).
+    fn probe_l1_prefix_tokens(&self, _seq: &SequenceState, _tokens: &[u32]) -> usize {
+        0
+    }
+
+    /// Export a content-addressed prefix and hybrid recurrent state snapshot at
+    /// `prefix_tokens` (KV pages, optional QSA selectors, GDN `h_state`/`conv_state`,
+    /// and optional Qwen4 PLE `conv_state`), returning `Ok(None)` when `seq` is
+    /// ineligible or recurrent state at `prefix_tokens` is unavailable.
+    fn export_prefix_snapshot(
+        &self,
+        _seq: &SequenceState,
+        _prefix_tokens: usize,
+    ) -> Result<Option<spark_storage::PrefixSnapshotPayload>> {
+        Ok(None)
+    }
+
+    /// Import a persistent prefix + hybrid recurrent state snapshot into a
+    /// freshly allocated `seq`, returning the number of restored prefix tokens.
+    fn import_prefix_snapshot(
+        &self,
+        _seq: &mut SequenceState,
+        _payload: &spark_storage::PrefixSnapshotPayload,
+    ) -> Result<usize> {
+        bail!("prefix snapshot import not supported by this model")
+    }
+
+    /// Reconcile and promote a freshly imported NVMe prefix (`prefix_tokens`,
+    /// backed by `seq.block_table`) into the L1 `PrefixCache` + Marconi SSM pool
+    /// when L1 caching is active. No-op when L1 caching is disabled.
+    fn promote_imported_prefix_to_l1(
+        &self,
+        _seq: &mut SequenceState,
+        _prefix_tokens: &[u32],
+        _payload: &spark_storage::PrefixSnapshotPayload,
+    ) -> Result<()> {
+        Ok(())
     }
 
     /// Number of free KV cache blocks available for allocation.

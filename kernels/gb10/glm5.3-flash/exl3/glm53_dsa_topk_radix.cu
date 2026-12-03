@@ -42,6 +42,23 @@ __device__ __forceinline__ unsigned long long glm53_rx_key(float score, unsigned
     return ((unsigned long long)hi << 32) | (unsigned long long)(0xffffffffU - pool);
 }
 
+__device__ __forceinline__ float glm53_rx_eff_score(
+        const float * __restrict__ row_scores,
+        const unsigned char * __restrict__ validity,
+        unsigned pool,
+        int successor_cofetch) {
+    const float raw = row_scores[pool];
+    if (!successor_cofetch || pool == 0U || validity[pool - 1U] == 0U) {
+        return raw;
+    }
+    const float prev = row_scores[pool - 1U];
+    if (!isfinite(prev)) {
+        return raw;
+    }
+    const float promoted = nextafterf(prev, -INFINITY);
+    return isnan(raw) ? promoted : fmaxf(raw, promoted);
+}
+
 extern "C" __global__ void __launch_bounds__(GLM53_DSA_RX_THREADS, 1)
 atlas_glm53_dsa_topk_k4_radix(
         const float * __restrict__ scores,
@@ -52,7 +69,8 @@ atlas_glm53_dsa_topk_k4_radix(
         const unsigned char * __restrict__ tail_validity,
         int * __restrict__ output_indices,
         unsigned int batch, unsigned int query_count,
-        unsigned int pool_count, unsigned int kv_capacity) {
+        unsigned int pool_count, unsigned int kv_capacity,
+        int successor_cofetch) {
     const unsigned long long rows = (unsigned long long)batch * query_count;
     const unsigned long long expected_y =
         rows < GLM53_DSA_RX_MAX_GRID_YZ ? rows : GLM53_DSA_RX_MAX_GRID_YZ;
@@ -140,7 +158,9 @@ atlas_glm53_dsa_topk_k4_radix(
             const unsigned long long prefix = prefix_shared;
             for (unsigned pool = lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
                 if (validity[pool] == 0U) continue;
-                const unsigned long long key = glm53_rx_key(row_scores[pool], pool);
+                const float eff =
+                    glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
+                const unsigned long long key = glm53_rx_key(eff, pool);
                 if ((key & mask) == prefix) {
                     atomicAdd(&histogram[(unsigned)(key >> shift) & 255U], 1U);
                 }
@@ -166,7 +186,8 @@ atlas_glm53_dsa_topk_k4_radix(
     // Gather every admitted key >= threshold (exactly `want` keys).
     for (unsigned pool = lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
         if (validity[pool] == 0U) continue;
-        const unsigned long long key = glm53_rx_key(row_scores[pool], pool);
+        const float eff = glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
+        const unsigned long long key = glm53_rx_key(eff, pool);
         if (key >= threshold) {
             const unsigned slot = atomicAdd(&selected_count_shared, 1U);
             if (slot < GLM53_DSA_RX_SELECTED) selected_keys[slot] = key;

@@ -649,6 +649,24 @@ mod readiness_tests {
         let resp = super::metrics_handler().await;
         assert_eq!(resp.status(), StatusCode::OK);
     }
+
+    #[tokio::test]
+    async fn version_handler_returns_flux_engine_version() {
+        let axum::Json(body) = super::version_handler().await;
+        assert_eq!(
+            body["version"],
+            format!("flux-{}", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(body["engine"], "flux-engine");
+    }
+}
+
+/// GET /version — report engine version metadata for OpenAI/vLLM-compatible harnesses.
+pub async fn version_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "version": format!("flux-{}", env!("CARGO_PKG_VERSION")),
+        "engine": "flux-engine",
+    }))
 }
 
 /// Request body for POST /detokenize.
@@ -657,7 +675,7 @@ pub struct DetokenizeRequest {
     tokens: Vec<u32>,
 }
 
-/// POST /detokenize — decode token IDs back to text.
+/// POST /detokenize — decode token IDs back to text (`text` and vLLM-compatible `prompt`).
 pub async fn detokenize(
     CurrentModel(state): CurrentModel,
     req: Result<Json<DetokenizeRequest>, JsonRejection>,
@@ -672,7 +690,11 @@ pub async fn detokenize(
         }
     };
     match state.tokenizer.decode(&req.tokens) {
-        Ok(text) => Json(serde_json::json!({"text": text})).into_response(),
+        Ok(text) => Json(serde_json::json!({
+            "text": text,
+            "prompt": text,
+        }))
+        .into_response(),
         Err(e) => openai_error_response(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }

@@ -796,7 +796,12 @@ pub(crate) fn resolve_kv_cache_config(
         args.kv_cache_dtype.clone()
     };
     let kv_dtype: spark_runtime::kv_cache::KvCacheDtype = effective_kv_dtype_str.parse()?;
-    if kv_dtype == spark_runtime::kv_cache::KvCacheDtype::Fp8 {
+    let hp_dtype = crate::main_modules::resolve_kv_high_precision_dtype_from_env()?;
+    if matches!(
+        (kv_dtype, hp_dtype),
+        (spark_runtime::kv_cache::KvCacheDtype::Fp8, _)
+            | (_, spark_runtime::kv_cache::KvCacheDtype::Fp8)
+    ) {
         if config.fp8_kv_calibration_tokens > 0 {
             tracing::info!(
                 "FP8 KV cache with online calibration: tracking max |K|/|V| during \
@@ -844,12 +849,13 @@ pub(crate) fn resolve_kv_cache_config(
         ) {
         let auto_hp = ((num_attn_layers as f32 / 3.0).ceil() as usize).max(2);
         tracing::info!(
-            "Auto-enabling --kv-high-precision-layers {} for {} ({}/{} attn layers BF16; \
+            "Auto-enabling --kv-high-precision-layers {} for {} ({}/{} attn layers {}; \
              scaled with attn-layer count to keep accumulated turbo quant error tractable)",
             auto_hp,
             effective_kv_dtype_str,
             (auto_hp * 2).min(num_attn_layers),
             num_attn_layers,
+            hp_dtype,
         );
         auto_hp
     } else {
@@ -894,23 +900,24 @@ pub(crate) fn resolve_kv_cache_config(
     }
     let layer_dtypes = if !hp_layer_set.is_empty() {
         tracing::info!(
-            "Using MEASURED --kv-high-precision-layer-set {:?} (overrides positional \
+            "Using MEASURED --kv-high-precision-layer-set {:?} at {} (overrides positional \
              --kv-high-precision-layers {})",
             hp_layer_set,
+            hp_dtype,
             kv_hp_layers,
         );
         crate::main_modules::build_layer_kv_dtypes_from_set(
             kv_dtype,
             num_attn_layers,
             &hp_layer_set,
-            spark_runtime::kv_cache::KvCacheDtype::Bf16,
+            hp_dtype,
         )
     } else {
         crate::main_modules::build_layer_kv_dtypes(
             kv_dtype,
             num_attn_layers,
             kv_hp_layers,
-            spark_runtime::kv_cache::KvCacheDtype::Bf16,
+            hp_dtype,
         )
     };
     let hss_cache_blocks_per_seq = if args.high_speed_swap {

@@ -103,6 +103,7 @@ pub(super) struct PrefillInProgress {
     pub suppress_tool_call: bool,
     /// F60 (2026-04-27): MTP-disable flag (propagated to ActiveSeq).
     pub disable_mtp: bool,
+    pub allow_parallel_tool_close: bool,
     pub grammar_state: Option<GrammarState>,
     /// Effective request seed. Positive-temperature requests materialize this
     /// once from either the explicit API seed or OS entropy before sampling.

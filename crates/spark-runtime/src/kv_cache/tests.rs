@@ -340,6 +340,41 @@ fn test_mixed_dtype_pool_allocation() {
     assert_eq!(cache.dtype_for_layer(3), KvCacheDtype::Bf16);
 }
 
+#[test]
+fn test_mixed_nvfp4_with_turbo8_high_precision_tier_alloc_and_strides() {
+    let gpu = MockGpuBackend::new();
+    let mut layer_dtypes = vec![KvCacheDtype::Nvfp4; 6];
+    layer_dtypes[0] = KvCacheDtype::Turbo8;
+    layer_dtypes[5] = KvCacheDtype::Turbo8;
+
+    let cfg_turbo8 = KvCacheConfig {
+        block_size: 16,
+        num_kv_heads: 4,
+        head_dim: 256,
+        num_layers: 6,
+        dtype: KvCacheDtype::Nvfp4,
+        layer_dtypes,
+        layer_dims: vec![],
+        cache_blocks_per_seq: None,
+    };
+    let mut layer_dtypes_bf16 = vec![KvCacheDtype::Nvfp4; 6];
+    layer_dtypes_bf16[0] = KvCacheDtype::Bf16;
+    layer_dtypes_bf16[5] = KvCacheDtype::Bf16;
+    let cfg_bf16 = KvCacheConfig {
+        layer_dtypes: layer_dtypes_bf16,
+        ..cfg_turbo8.clone()
+    };
+
+    let cache = PagedKvCache::new(cfg_turbo8.clone(), 4, &gpu).unwrap();
+    // elems = 16 * 4 * 256 = 16384; Turbo8 = 16384 + (16384/16)*2 = 18432 (vs BF16 = 32768 -> 16/9 = 1.78x)
+    assert_eq!(cache.dtype_for_layer(0), KvCacheDtype::Turbo8);
+    assert_eq!(cache.dtype_for_layer(2), KvCacheDtype::Nvfp4);
+    assert_eq!(cache.dtype_for_layer(5), KvCacheDtype::Turbo8);
+    assert_eq!(cache.block_stride_bytes_for_layer(0), 18_432);
+    assert_eq!(cache.block_stride_bytes_for_layer(2), 9_216);
+    assert!(cfg_turbo8.block_bytes_kv_all_layers() < cfg_bf16.block_bytes_kv_all_layers());
+}
+
 /// Phase 6.1.i: simulate the `--high-speed-swap` sliding-window
 /// behavior — many alloc/free cycles per sequence, with the
 /// production HBM cache sized to a tiny `cache_blocks_per_seq` cap.

@@ -169,3 +169,24 @@ fn serial_and_speculative_parallel_grammar_remains_open_for_both_sinks() {
         );
     }
 }
+
+#[test]
+fn unconstrained_parallel_auto_close_stays_open_while_single_close_stops() {
+    for speculative in [false, true] {
+        let mut parallel = before_close(false, ResponseSink::Blocking(None));
+        parallel.grammar_state = None;
+        parallel.defer_emit.allow_parallel_tool_close = true;
+        let (remaining, content) = (parallel.remaining, parallel.content_tokens);
+        let parallel = commit_close(parallel, speculative);
+        assert!(!parallel.finished);
+        assert_eq!(parallel.remaining, remaining - 1);
+        assert_eq!(parallel.content_tokens, content + 1);
+        assert!(!parallel.think_ended);
+
+        let mut single = before_close(false, ResponseSink::Blocking(None));
+        single.grammar_state = None;
+        single.defer_emit.allow_parallel_tool_close = false;
+        let single = commit_close(single, speculative);
+        assert!(single.finished);
+    }
+}

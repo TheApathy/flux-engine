@@ -166,6 +166,19 @@ pub fn is_interior_of_noncausal_span(boundary: usize, spans: &[NonCausalSpan]) -
     spans.iter().any(|span| span.contains_interior(boundary))
 }
 
+/// Lookup mode for side-effect-free L1 prefix probing ([`PrefixCache::peek_matched_tokens`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrefixProbeMode {
+    /// Pure-attention KV walk.
+    Attention,
+    /// Pure-attention KV walk stopping before any block without QSA side-cache pages.
+    AttentionQsa,
+    /// Hybrid KV walk paired with a restorable SSM/PLE checkpoint.
+    PairedHybrid,
+    /// Hybrid KV walk requiring both QSA side-cache pages and a restorable SSM/PLE checkpoint.
+    PairedHybridQsa,
+}
+
 /// Result of looking up a token sequence in the prefix cache.
 #[derive(Debug, Clone)]
 pub struct PrefixMatch {
@@ -299,6 +312,30 @@ pub trait PrefixCache: Send + Sync {
     /// (which missed an earlier unpopulated block and computed a fresh physical
     /// block) never falsely promotes the older unpopulated physical block.
     fn mark_blocks_qsa_populated(&self, _tokens: &[u32], _block_table: &[u32], _block_size: usize) {
+    }
+
+    /// Side-effect-free probe returning the reusable token depth currently
+    /// resident in L1 RAM without pinning nodes or incrementing hit/miss counters.
+    ///
+    /// Used by L2 NVMe prefix restoration to check whether L2 holds a deeper
+    /// grid-aligned prefix before prefill begins.
+    fn peek_matched_tokens(
+        &self,
+        _tokens: &[u32],
+        _block_size: usize,
+        _session_hash: u64,
+        _mode: PrefixProbeMode,
+    ) -> usize {
+        0
+    }
+
+    /// Walk and pin all live full-block prefix nodes along `tokens` without
+    /// incrementing global hit/miss telemetry counters.
+    ///
+    /// Used when promoting an L2 NVMe snapshot into L1 so any leading blocks
+    /// already present in the radix tree are shared rather than duplicated.
+    fn acquire_full_blocks_quiet(&self, _tokens: &[u32], _block_size: usize) -> Vec<u32> {
+        Vec::new()
     }
 
     /// Insert a completed prefill's blocks into the cache.
@@ -583,6 +620,20 @@ impl<T: PrefixCache + ?Sized> PrefixCache for Arc<T> {
 
     fn mark_blocks_qsa_populated(&self, tokens: &[u32], block_table: &[u32], block_size: usize) {
         (**self).mark_blocks_qsa_populated(tokens, block_table, block_size);
+    }
+
+    fn peek_matched_tokens(
+        &self,
+        tokens: &[u32],
+        block_size: usize,
+        session_hash: u64,
+        mode: PrefixProbeMode,
+    ) -> usize {
+        (**self).peek_matched_tokens(tokens, block_size, session_hash, mode)
+    }
+
+    fn acquire_full_blocks_quiet(&self, tokens: &[u32], block_size: usize) -> Vec<u32> {
+        (**self).acquire_full_blocks_quiet(tokens, block_size)
     }
 
     fn insert(

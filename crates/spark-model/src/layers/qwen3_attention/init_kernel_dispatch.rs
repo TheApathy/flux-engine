@@ -59,7 +59,11 @@ pub(super) fn kernel_modules_for_dtype(
         KvCacheDtype::Turbo2 => (
             "reshape_and_cache_turbo",
             "reshape_and_cache_flash_turbo2",
-            "paged_decode_turbo2_128",
+            if hd_le_128 {
+                "paged_decode_turbo2_128"
+            } else {
+                "paged_decode_attn_turbo2"
+            },
             "paged_decode_attn_turbo2",
         ),
         KvCacheDtype::Turbo8 => (
@@ -289,17 +293,27 @@ mod tests {
     /// variants must NOT end in `_128`.
     #[test]
     fn hd_gate_picks_128_or_full_kernel() {
-        // Turbo3 has both _128 and full variants.
-        let (_, _, dm_128, _) = kernel_modules_for_dtype(KvCacheDtype::Turbo3, 128);
-        let (_, _, dm_256, _) = kernel_modules_for_dtype(KvCacheDtype::Turbo3, 256);
-        assert!(
-            dm_128.ends_with("_128"),
-            "hd=128 turbo3: {dm_128} should end _128"
-        );
-        assert!(
-            !dm_256.ends_with("_128"),
-            "hd=256 turbo3: {dm_256} should not end _128"
-        );
+        // Turbo2 and Turbo3 have both _128 and full (HDIM=256) variants.
+        for sym in &[KvCacheDtype::Turbo2, KvCacheDtype::Turbo3] {
+            let (_, rf_128, dm_128, df_128) = kernel_modules_for_dtype(*sym, 128);
+            let (_, rf_256, dm_256, df_256) = kernel_modules_for_dtype(*sym, 256);
+            assert!(
+                dm_128.ends_with("_128"),
+                "{sym:?} hd=128: {dm_128} should end _128"
+            );
+            assert!(
+                !dm_256.ends_with("_128"),
+                "{sym:?} hd=256: {dm_256} should not end _128"
+            );
+            if *sym == KvCacheDtype::Turbo2 {
+                assert_eq!(rf_128, "reshape_and_cache_flash_turbo2");
+                assert_eq!(rf_256, "reshape_and_cache_flash_turbo2");
+                assert_eq!(df_128, "paged_decode_attn_turbo2");
+                assert_eq!(df_256, "paged_decode_attn_turbo2");
+                assert!(!dm_128.contains("turbo3") && !dm_256.contains("turbo3"));
+                assert!(!df_128.contains("turbo3") && !df_256.contains("turbo3"));
+            }
+        }
 
         // Same shape gate for the asym families that support hd>128
         // (Bf16K/Fp8K — Turbo*KTurbo*V are 128-only today and the test

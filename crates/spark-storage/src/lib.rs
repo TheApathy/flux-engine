@@ -98,8 +98,11 @@ pub use stubs::{HighSpeedSwap, install_local, local_installed, with_local};
 #[cfg(feature = "cuda")]
 pub use predictor::{Predictor, PredictorDims};
 pub use prefix_snapshot_store::{
-    PrefixSnapshotKey, PrefixSnapshotPayload, PrefixSnapshotStore, PrefixSnapshotStoreConfig,
-    SnapshotIoMode, SnapshotKvDtype, StorePutOutcome, should_restore_from_disk,
+    DEFAULT_DAILY_WRITE_CAP_BYTES, DEFAULT_MAX_STORE_BYTES, DEFAULT_SNAPSHOT_GRID_TOKENS,
+    PREFIX_CACHE_DAILY_WRITE_CAP_ENV, PREFIX_CACHE_DIR_ENV, PREFIX_CACHE_GRID_TOKENS_ENV,
+    PREFIX_CACHE_MAX_BYTES_ENV, PrefixSnapshotKey, PrefixSnapshotPayload, PrefixSnapshotStore,
+    PrefixSnapshotStoreConfig, SnapshotIoMode, SnapshotKvDtype, StorePutOutcome,
+    should_restore_from_disk,
 };
 #[cfg(feature = "cuda")]
 pub use probe::{Backend, ProbeConfig, ProbeResult, run_probe};

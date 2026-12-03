@@ -297,7 +297,9 @@ fn build_active_seq_from_prefill(
     });
     ActiveSeq {
         stop_cause: None,
-        defer_emit: Default::default(),
+        defer_emit: super::defer_emit::DeferredEmitState::with_parallel_tool_close(
+            p.allow_parallel_tool_close,
+        ),
         seq: p.seq,
         session_hash: p.session_hash,
         prompt_prefix_hash,

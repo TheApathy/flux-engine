@@ -1213,6 +1213,16 @@ impl Model for TransformerModel {
         self.ensure_verify_sequence_idle(seq)?;
         self.save_sequence_state_dispatch(seq, writer)
     }
+    fn save_sequence_state_quantized(
+        &self,
+        seq: &SequenceState,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        writer: &mut dyn std::io::Write,
+    ) -> Result<()> {
+        crate::model::verify_failure::check()?;
+        self.ensure_verify_sequence_idle(seq)?;
+        self.save_sequence_state_with_quant(seq, kv_quant, writer)
+    }
     fn restore_sequence_state(
         &self,
         seq: &mut SequenceState,
@@ -1224,6 +1234,63 @@ impl Model for TransformerModel {
         seq.verify_frame = None;
         self.discard_native_verify_frame(seq);
         self.restore_sequence_state_dispatch(seq, num_blocks, reader)
+    }
+    fn restore_sequence_state_quantized(
+        &self,
+        seq: &mut SequenceState,
+        num_blocks: usize,
+        kv_quant: spark_runtime::wht_int4::SwapKvQuant,
+        reader: &mut dyn std::io::Read,
+    ) -> Result<()> {
+        crate::model::verify_failure::check()?;
+        self.ensure_verify_sequence_idle(seq)?;
+        seq.verify_frame = None;
+        self.discard_native_verify_frame(seq);
+        self.restore_sequence_state_with_quant(seq, num_blocks, kv_quant, reader)
+    }
+    fn prefix_snapshot_key_meta(&self) -> Option<(String, spark_storage::SnapshotKvDtype, u32)> {
+        self.prefix_snapshot_key_meta_dispatch()
+    }
+    fn can_use_nvme_prefix_snapshot(&self, seq: &SequenceState, tokens: &[u32]) -> bool {
+        self.can_use_nvme_prefix_snapshot_dispatch(seq, tokens)
+    }
+    fn probe_l1_prefix_tokens(&self, seq: &SequenceState, tokens: &[u32]) -> usize {
+        self.probe_l1_prefix_tokens_dispatch(seq, tokens)
+    }
+    fn export_prefix_snapshot(
+        &self,
+        seq: &SequenceState,
+        prefix_tokens: usize,
+    ) -> Result<Option<spark_storage::PrefixSnapshotPayload>> {
+        crate::model::verify_failure::check()?;
+        self.ensure_verify_sequence_idle(seq)?;
+        if prefix_tokens == seq.seq_len && self.has_gdn_keep_late_pending(seq.slot_idx) {
+            let stream = self.gpu.default_stream();
+            self.sync_secondary_dispatch()?;
+            self.flush_gdn_keep_late_slot(seq, true, stream)?;
+            self.gpu.synchronize(stream)?;
+        }
+        self.export_prefix_snapshot_dispatch(seq, prefix_tokens)
+    }
+    fn import_prefix_snapshot(
+        &self,
+        seq: &mut SequenceState,
+        payload: &spark_storage::PrefixSnapshotPayload,
+    ) -> Result<usize> {
+        crate::model::verify_failure::check()?;
+        self.ensure_verify_sequence_idle(seq)?;
+        let res = self.import_prefix_snapshot_dispatch(seq, payload)?;
+        self.reset_gdn_keep_late_slot(seq.slot_idx);
+        Ok(res)
+    }
+    fn promote_imported_prefix_to_l1(
+        &self,
+        seq: &mut SequenceState,
+        prefix_tokens: &[u32],
+        payload: &spark_storage::PrefixSnapshotPayload,
+    ) -> Result<()> {
+        crate::model::verify_failure::check()?;
+        self.promote_imported_prefix_to_l1_dispatch(seq, prefix_tokens, payload)
     }
     fn num_free_blocks(&self) -> usize {
         self.num_free_blocks_dispatch()

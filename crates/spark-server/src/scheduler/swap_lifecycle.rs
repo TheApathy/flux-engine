@@ -31,7 +31,17 @@ pub(in crate::scheduler) fn swap_out_sequence(
     // recurrent state. It also makes a save error destructive by removing the
     // request before any durable snapshot exists.
     let (swap_id, mut writer) = spill.create_file()?;
-    if let Err(e) = model.save_sequence_state(&active[victim_idx].seq, &mut writer) {
+    let kv_quant = match spill.effective_kv_quant() {
+        Ok(mode) => mode,
+        Err(e) => {
+            drop(writer);
+            let _ = spill.remove_file(swap_id);
+            return Err(e);
+        }
+    };
+    if let Err(e) =
+        model.save_sequence_state_quantized(&active[victim_idx].seq, kv_quant, &mut writer)
+    {
         drop(writer);
         let _ = spill.remove_file(swap_id);
         return Err(e);
@@ -148,6 +158,7 @@ fn pack_swapped_seq(
         tool_call_opened: a.tool_call_opened,
         inside_tool_body: a.inside_tool_body,
         tool_call_end_token: a.tool_call_end_token,
+        allow_parallel_tool_close: a.defer_emit.allow_parallel_tool_close,
         grammar_state: a.grammar_state,
         last_token_time: a.last_token_time,
         request_start: a.request_start,
@@ -205,7 +216,23 @@ pub(in crate::scheduler) fn resume_swapped_seq(
             return Err(err);
         }
     };
-    if let Err(err) = model.restore_sequence_state(&mut seq, s.num_blocks, &mut reader) {
+    let kv_quant = match spill.effective_kv_quant() {
+        Ok(mode) => mode,
+        Err(err) => {
+            drop(reader);
+            let err = super::continuation::reclaim_or_quarantine_sequence(
+                model,
+                seq,
+                err,
+                "resume_swapped_seq(effective_kv_quant)",
+            );
+            send_error_to_sink(&mut s.sink, &format!("Swap-in failed: {err:#}"));
+            return Err(err);
+        }
+    };
+    if let Err(err) =
+        model.restore_sequence_state_quantized(&mut seq, s.num_blocks, kv_quant, &mut reader)
+    {
         drop(reader);
         let err = super::continuation::reclaim_or_quarantine_sequence(
             model,
@@ -281,7 +308,9 @@ fn restore_swapped_seq(
 
     ActiveSeq {
         stop_cause: None,
-        defer_emit: Default::default(),
+        defer_emit: super::defer_emit::DeferredEmitState::with_parallel_tool_close(
+            s.allow_parallel_tool_close,
+        ),
         seq,
         session_hash: s.session_hash,
         prompt_prefix_hash: s.prompt_prefix_hash,

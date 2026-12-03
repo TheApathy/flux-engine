@@ -93,6 +93,7 @@ pub use kv_prefetch::{kv_cache_prefetch, kv_cache_prefetch_status};
 #[allow(unused_imports)]
 pub use misc_handlers::{
     DetokenizeRequest, cancel_response, detokenize, health, health_live, metrics_handler, tokenize,
+    version_handler,
 };
 pub use ollama::{ollama_show, ollama_tags};
 pub use responses::responses_endpoint;

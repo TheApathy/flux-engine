@@ -120,6 +120,8 @@ impl Qwen3AttentionLayer {
         // Gemma-4 target, and no other model reaches the wide-head dispatch.
         let prefill_attn_512_tc_requested =
             config.head_dim > 256 && super::prefill::wide_prefill_attn_tc_requested()?;
+        let sphere_sparse =
+            super::sphere_sparse::SphereSparseRuntime::from_env_for_model(gpu, config)?;
         Ok(Self {
             input_norm,
             attn,
@@ -344,7 +346,16 @@ impl Qwen3AttentionLayer {
                 "tq_plus_innerq",
                 "tq_plus_innerq_apply_k",
             ),
-            paged_decode_k: gpu.kernel(decode_mod, decode_fn)?,
+            paged_decode_k: match gpu.kernel(decode_mod, decode_fn) {
+                Ok(h) => h,
+                Err(_)
+                    if kv_dtype == KvCacheDtype::Turbo2
+                        && decode_mod == "paged_decode_turbo2_128" =>
+                {
+                    gpu.kernel("paged_decode_attn_turbo2_128", decode_fn)?
+                }
+                Err(e) => return Err(e),
+            },
             paged_decode_bf16_gated_k: if kv_dtype == KvCacheDtype::Bf16 && config.head_dim == 256 {
                 super::super::try_kernel(gpu, decode_mod, "paged_decode_attn_gated")
             } else {
@@ -369,6 +380,11 @@ impl Qwen3AttentionLayer {
                 KvCacheDtype::Bf16 => {
                     super::super::try_kernel(gpu, "paged_decode_attn_512", "paged_decode_attn")
                 }
+                KvCacheDtype::Turbo2 => super::super::try_kernel(
+                    gpu,
+                    "paged_decode_attn_turbo2_512",
+                    "paged_decode_attn_turbo2",
+                ),
                 KvCacheDtype::Turbo4 => super::super::try_kernel(
                     gpu,
                     "paged_decode_turbo4_512",
@@ -386,7 +402,6 @@ impl Qwen3AttentionLayer {
                 ),
                 KvCacheDtype::Nvfp4
                 | KvCacheDtype::Turbo3
-                | KvCacheDtype::Turbo2
                 | KvCacheDtype::Turbo4KTurbo3V
                 | KvCacheDtype::Turbo4KTurbo8V
                 | KvCacheDtype::Turbo3KTurbo8V
@@ -880,6 +895,7 @@ impl Qwen3AttentionLayer {
             fp8_fp8_gemm_k: gpu.kernel("w4a16", "fp8_fp8_gemm_t")?,
             fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_gemm_t_m128")?,
             fp8_fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_fp8_gemm_t_m128")?,
+            sphere_sparse,
             fp8_calibration: if fp8_calibration_tokens > 0
                 && matches!(
                     kv_dtype,

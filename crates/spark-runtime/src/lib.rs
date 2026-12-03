@@ -34,6 +34,7 @@ pub mod sampler;
 pub mod scratch_init;
 pub mod startup_ledger;
 pub mod weights;
+pub mod wht_int4;
 
 #[cfg(test)]
 #[path = "weights/gguf_device_test_sha256.rs"]

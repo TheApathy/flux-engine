@@ -271,7 +271,13 @@ pub fn required_scope(method: &Method, path: &str) -> Option<TokenScope> {
     }
     if matches!(
         path,
-        "/" | "/flux/modes" | "/recipes" | "/health" | "/ready" | "/health/live" | "/metrics"
+        "/" | "/flux/modes"
+            | "/recipes"
+            | "/health"
+            | "/ready"
+            | "/health/live"
+            | "/metrics"
+            | "/version"
     ) {
         return None;
     }

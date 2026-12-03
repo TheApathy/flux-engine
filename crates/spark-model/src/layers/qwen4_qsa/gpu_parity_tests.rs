@@ -89,53 +89,61 @@ fn qsa_select_v3_and_rows_v3_match_reference_at_1m_tokens_on_gb10() {
         }
     };
 
-    KernelLaunch::new(&gpu, k_rows_v3)
-        .grid([1, num_rows as u32, 1])
-        .block([1024, 1, 1])
-        .arg_ptr(d_logits)
-        .arg_u64(max_groups as u64)
-        .arg_ptr(d_rows_v3)
-        .arg_u32(base_pos)
-        .arg_u32(base_seq_len)
-        .launch(stream)
-        .unwrap();
-    let rows_v3_bytes = download(&gpu, d_rows_v3, num_rows * out_width * 4);
-
-    for r in 0..num_rows {
-        let seq_len = base_seq_len + r as u32;
-        let pos = base_pos + r as u32;
-        let visible_groups = seq_len / 4;
-        let row_logits = d_logits.offset(r * max_groups * 4);
-
-        KernelLaunch::new(&gpu, k_ref)
-            .grid([1, 1, 1])
-            .block([1, 1, 1])
-            .arg_ptr(row_logits)
-            .arg_ptr(d_ref)
-            .arg_u32(visible_groups)
-            .arg_u32(pos)
-            .arg_u32(seq_len)
-            .launch(stream)
-            .unwrap();
-        KernelLaunch::new(&gpu, k_v3)
-            .grid([1, 1, 1])
+    for cofetch in [0i32, 1i32] {
+        KernelLaunch::new(&gpu, k_rows_v3)
+            .grid([1, num_rows as u32, 1])
             .block([1024, 1, 1])
-            .arg_ptr(row_logits)
-            .arg_ptr(d_v3)
-            .arg_u32(visible_groups)
-            .arg_u32(pos)
-            .arg_u32(seq_len)
+            .arg_ptr(d_logits)
+            .arg_u64(max_groups as u64)
+            .arg_ptr(d_rows_v3)
+            .arg_u32(base_pos)
+            .arg_u32(base_seq_len)
+            .arg_i32(cofetch)
             .launch(stream)
             .unwrap();
+        let rows_v3_bytes = download(&gpu, d_rows_v3, num_rows * out_width * 4);
 
-        let ref_bytes = download(&gpu, d_ref, out_width * 4);
-        let v3_bytes = download(&gpu, d_v3, out_width * 4);
-        let rows_slice = &rows_v3_bytes[r * out_width * 4..(r + 1) * out_width * 4];
-        assert_eq!(v3_bytes, ref_bytes, "1M select_v3 mismatch at row {r}");
-        assert_eq!(
-            rows_slice, ref_bytes,
-            "1M select_rows_v3 mismatch at row {r}"
-        );
+        for r in 0..num_rows {
+            let seq_len = base_seq_len + r as u32;
+            let pos = base_pos + r as u32;
+            let visible_groups = seq_len / 4;
+            let row_logits = d_logits.offset(r * max_groups * 4);
+
+            KernelLaunch::new(&gpu, k_ref)
+                .grid([1, 1, 1])
+                .block([1, 1, 1])
+                .arg_ptr(row_logits)
+                .arg_ptr(d_ref)
+                .arg_u32(visible_groups)
+                .arg_u32(pos)
+                .arg_u32(seq_len)
+                .arg_i32(cofetch)
+                .launch(stream)
+                .unwrap();
+            KernelLaunch::new(&gpu, k_v3)
+                .grid([1, 1, 1])
+                .block([1024, 1, 1])
+                .arg_ptr(row_logits)
+                .arg_ptr(d_v3)
+                .arg_u32(visible_groups)
+                .arg_u32(pos)
+                .arg_u32(seq_len)
+                .arg_i32(cofetch)
+                .launch(stream)
+                .unwrap();
+
+            let ref_bytes = download(&gpu, d_ref, out_width * 4);
+            let v3_bytes = download(&gpu, d_v3, out_width * 4);
+            let rows_slice = &rows_v3_bytes[r * out_width * 4..(r + 1) * out_width * 4];
+            assert_eq!(
+                v3_bytes, ref_bytes,
+                "1M select_v3 mismatch at row {r} cofetch={cofetch}"
+            );
+            assert_eq!(
+                rows_slice, ref_bytes,
+                "1M select_rows_v3 mismatch at row {r} cofetch={cofetch}"
+            );
+        }
     }
 }
 

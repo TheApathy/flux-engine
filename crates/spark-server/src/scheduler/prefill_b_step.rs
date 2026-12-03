@@ -53,6 +53,7 @@ pub fn prefill_request(
     let req_intervention_ledger = req.intervention_ledger();
     let req_think_nudge = req.think_nudge();
     let grammar_spec = req.take_grammar_spec();
+    let allow_parallel_tool_close = unconstrained_parallel_tools(&grammar_spec);
     let mut grammar_state = compile_grammar_state(grammar_engine, &grammar_spec);
     let mut first_params = request_sampling_params(&req);
     let (prompt_tokens, max_tokens, mut sink, image_pixels, temperature, cancel_flag) = match req {
@@ -145,14 +146,63 @@ pub fn prefill_request(
         // Empty input invalidates the prior request's published images.
         model.prepare_vision_embed(&image_pixels)?;
 
-        // EP: broadcast prefill command + tokens to worker (bulk, single NCCL op).
-        model.ep_broadcast_cmd(0xFFFFFFF0)?;
-        model.ep_broadcast_cmd(prompt_tokens.len() as u32)?;
-        model.ep_broadcast_cmd(0)?; // chunk_start = 0 (non-chunked)
-        model.ep_broadcast_cmd(prompt_tokens.len() as u32)?; // full prompt length
-        model.ep_broadcast_tokens(&prompt_tokens)?;
+        let mut first_start = model.resume_conversation(&mut seq, &prompt_tokens)?;
+        if first_start == 0 {
+            first_start = super::nvme_prefix_cache::try_restore_before_prefill(
+                model,
+                &mut seq,
+                &prompt_tokens,
+            );
+        }
+        let total = prompt_tokens.len();
+        let rem = total - first_start;
+        let capped = super::nvme_prefix_cache::cap_chunk_len_to_unsaved_grid(
+            model,
+            &seq,
+            &prompt_tokens,
+            first_start,
+            rem,
+        );
 
-        let logits = model.prefill(&prompt_tokens, &mut seq, 0)?;
+        let logits = if capped < rem {
+            model.ep_broadcast_cmd(0xFFFFFFF0)?;
+            model.ep_broadcast_cmd(capped as u32)?;
+            model.ep_broadcast_cmd(first_start as u32)?;
+            model.ep_broadcast_cmd(total as u32)?;
+            model.ep_broadcast_tokens(&prompt_tokens)?;
+            let _ = model.prefill_chunk(&prompt_tokens, &mut seq, first_start, capped, false, 0)?;
+            super::nvme_prefix_cache::write_behind_at_prefill_boundary(model, &seq, 0);
+            let tail_start = first_start + capped;
+            let tail_len = total - tail_start;
+            model.ep_broadcast_cmd(0xFFFFFFF0)?;
+            model.ep_broadcast_cmd(tail_len as u32)?;
+            model.ep_broadcast_cmd(tail_start as u32)?;
+            model.ep_broadcast_cmd(total as u32)?;
+            model.ep_broadcast_tokens(&prompt_tokens)?;
+            let out =
+                model.prefill_chunk(&prompt_tokens, &mut seq, tail_start, tail_len, true, 0)?;
+            super::nvme_prefix_cache::write_behind_at_prefill_boundary(model, &seq, 0);
+            out
+        } else if first_start > 0 {
+            model.ep_broadcast_cmd(0xFFFFFFF0)?;
+            model.ep_broadcast_cmd(rem as u32)?;
+            model.ep_broadcast_cmd(first_start as u32)?;
+            model.ep_broadcast_cmd(total as u32)?;
+            model.ep_broadcast_tokens(&prompt_tokens)?;
+            let out = model.prefill_chunk(&prompt_tokens, &mut seq, first_start, rem, true, 0)?;
+            super::nvme_prefix_cache::write_behind_at_prefill_boundary(model, &seq, 0);
+            out
+        } else {
+            // EP: broadcast prefill command + tokens to worker (bulk, single NCCL op).
+            model.ep_broadcast_cmd(0xFFFFFFF0)?;
+            model.ep_broadcast_cmd(prompt_tokens.len() as u32)?;
+            model.ep_broadcast_cmd(0)?; // chunk_start = 0 (non-chunked)
+            model.ep_broadcast_cmd(prompt_tokens.len() as u32)?; // full prompt length
+            model.ep_broadcast_tokens(&prompt_tokens)?;
+            let out = model.prefill(&prompt_tokens, &mut seq, 0)?;
+            super::nvme_prefix_cache::write_behind_at_prefill_boundary(model, &seq, 0);
+            out
+        };
         let _gumbel_guard = (super::stochastic_verify_walk::spec_verify_policy()
             == super::stochastic_verify_walk::SpecVerifyPolicy::Gumbel
             && first_params.temperature > 0.0)
@@ -425,7 +475,9 @@ pub fn prefill_request(
     };
     let mut a = ActiveSeq {
         stop_cause: None,
-        defer_emit: Default::default(),
+        defer_emit: super::defer_emit::DeferredEmitState::with_parallel_tool_close(
+            allow_parallel_tool_close,
+        ),
         seq,
         session_hash: req_session_hash,
         prompt_prefix_hash: req_prefix_hash,
