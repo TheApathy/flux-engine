@@ -318,9 +318,9 @@ pub(crate) fn fp8_scratch_ready_for_capture(n: usize, m: usize, k: usize) -> boo
     };
     if nvfp4_mode.admits_call(m, n, k, n, None, scope_active, nvfp4::verify_min_m()) {
         let nv_ok = nvfp4::scratch_ready_for_capture(m, k);
-        // Wide QKV shared-act (`q_proj_dim = 12288 / 6144`) pairs NVFP4 Q with FP8 K/V
-        // whenever K/V falls back to FP8, so require FP8 scratch readiness as well.
-        if matches!(n, 12_288 | 6_144) {
+        // Wide QKV shared-act (`q_proj_dim = 12288 / 8192 / 6144 / 4096`) pairs NVFP4 Q with
+        // FP8 K/V whenever K/V falls back to FP8, so require FP8 scratch readiness as well.
+        if matches!(n, 12_288 | 8_192 | 6_144 | 4_096) {
             nv_ok && fp8_ok()
         } else {
             nv_ok
@@ -436,11 +436,11 @@ impl Drop for PadRowsGuard {
 
 const FP8_PAD_MIN_M: usize = 512;
 const FP8_PAD_MIN_N: usize = 512;
-/// Wide projections (`N >= 12288`: attn Q = 12288, SSM QKVZ = 16384) exhibit SM121a
+/// Wide projections (`N >= 8192`: attn Q = 8192/12288, SSM QKVZ = 12288/16384) exhibit SM121a
 /// cuBLASLt throughput cliffs at odd-256 / odd-512 row counts (`4352`, `5632`, `7680`,
 /// `8448`). Pad wide chunks above `512` (split remainder) or `3072` (unsplit) to a
 /// 1024-row golden multiple whenever it fits within the caller's arena cap.
-const FP8_PAD_GOLDEN_WIDE_N: usize = 12_288;
+const FP8_PAD_GOLDEN_WIDE_N: usize = 8_192;
 const FP8_PAD_GOLDEN_UNSPLIT_MIN_M: usize = 3_072;
 const FP8_PAD_GOLDEN_REM_MIN_M: usize = 512;
 const FP8_PAD_GOLDEN_ALIGN: usize = 1_024;
@@ -2964,8 +2964,11 @@ pub(crate) fn fp8_qkvz_and_ba_gates_fused(
     planar: bool,
     stream: u64,
 ) -> Result<()> {
+    let Some((ba_gates_dim, _nv, vheads_per_group)) = nvfp4::qkvz_ba_geometry(n_qkvz, k) else {
+        anyhow::bail!("{FP8_SELECTOR}: unsupported fused QKVZ+BA shape m={m} n={n_qkvz} k={k}");
+    };
     anyhow::ensure!(
-        m > 0 && n_qkvz > 0 && k == 2560 && n_qkvz.is_multiple_of(16),
+        m > 0 && n_qkvz.is_multiple_of(16),
         "{FP8_SELECTOR}: unsupported fused QKVZ+BA shape m={m} n={n_qkvz} k={k}"
     );
     clear_bypassed_fp8_shared_act();
@@ -2986,6 +2989,61 @@ pub(crate) fn fp8_qkvz_and_ba_gates_fused(
             stream,
         )?
     {
+        return Ok(());
+    }
+    if k != 2_560 || ba_gates_dim != 96 {
+        fp8_gemm_ex(
+            gpu,
+            act,
+            qkvz_weight,
+            qkvz_out,
+            m,
+            n_qkvz,
+            k,
+            n_qkvz,
+            None,
+            stream,
+        )?;
+        let ba_k = nvfp4::ba_gates_kernel(gpu, planar).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{FP8_SELECTOR}: qwen4_wide_glue BA gates kernel unavailable for k={k} ba={ba_gates_dim}"
+            )
+        })?;
+        let ba_buf = nvfp4::ensure_ba_f32_scratch(gpu, m, ba_gates_dim)?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "{FP8_SELECTOR}: refusing lazy BA scratch allocation during CUDA graph capture"
+            )
+        })?;
+        let m_u32 = u32::try_from(m)?;
+        let k_u32 = u32::try_from(k)?;
+        let ba_u32 = u32::try_from(ba_gates_dim)?;
+        spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
+            act.0,
+            k_u32,
+            ba_weight.0,
+            ba_buf.0,
+            ba_u32,
+            m_u32,
+            ba_u32,
+            k_u32,
+            spark_runtime::cublaslt::GemmDtype::Bf16,
+            spark_runtime::cublaslt::GemmDtype::F32,
+            false,
+            m_u32,
+            stream,
+        )?;
+        let last_arg = if planar { m_u32 } else { ba_u32 };
+        KernelLaunch::new(gpu, ba_k)
+            .grid([m_u32, 1, 1])
+            .block([ba_u32, 1, 1])
+            .arg_ptr(ba_buf)
+            .arg_ptr(a_log)
+            .arg_ptr(dt_bias)
+            .arg_ptr(gates_out)
+            .arg_u32(ba_u32)
+            .arg_u32(vheads_per_group)
+            .arg_u32(last_arg)
+            .launch(stream)?;
         return Ok(());
     }
     let tk = fp8_tensor_kernels(gpu)?;
@@ -3478,8 +3536,8 @@ pub(crate) const FP8_GEMM_M_SPLIT_SELECTOR: &str = "ATLAS_QWEN4_FP8_GEMM_M_SPLIT
 const DEFAULT_FP8_GEMM_M_SPLIT: usize = 0;
 /// Minimum `m` (strictly greater) above which FP8 GEMMs split along `M`.
 const FP8_GEMM_M_SPLIT_MIN_M: usize = 8_192;
-/// Minimum `n` for M-splitting (covers attn Q=12288 and SSM QKVZ=16384; keeps N=2560 out_proj unsplit).
-const FP8_GEMM_M_SPLIT_MIN_N: usize = 12_288;
+/// Minimum `n` for M-splitting (covers attn Q=8192/12288 and SSM QKVZ=12288/16384; keeps N=2048/2560 out_proj unsplit).
+const FP8_GEMM_M_SPLIT_MIN_N: usize = 8_192;
 
 /// One contiguous `[row_start..row_start + sub_m)` slice of an M-split FP8 GEMM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4273,6 +4331,28 @@ mod tests {
             .collect();
         assert_eq!(resolved_14885, vec![15360, 15104, 15104]);
         assert_eq!(resolved_14885.iter().copied().max().unwrap(), 15360);
+
+        // Qwen4-35B-A3B QKV widths: gated Q=8192 (golden 1024-aligned), K=512, V=512 (256-aligned);
+        // out_proj / o_proj N=2048 stays 256-aligned and unsplit while QKVZ=12288 and Q=8192 split.
+        let qkv_35b = [8_192usize, 512, 512];
+        let resolved_35b: Vec<usize> = qkv_35b
+            .iter()
+            .map(|&n| resolve_fp8_pad_m(7_501, n))
+            .collect();
+        assert_eq!(resolved_35b, vec![8_192, 7_680, 7_680]);
+        assert_eq!(resolve_fp8_pad_m(8_194, 2_048), 8_448);
+        assert_eq!(
+            fp8_gemm_m_split_slices(16_384, 8_192, 2_048, 8_192).len(),
+            2
+        );
+        assert_eq!(
+            fp8_gemm_m_split_slices(16_384, 12_288, 2_048, 8_192).len(),
+            2
+        );
+        assert_eq!(
+            fp8_gemm_m_split_slices(16_384, 2_048, 4_096, 8_192).len(),
+            1
+        );
     }
 
     #[test]

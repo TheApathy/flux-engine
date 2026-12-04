@@ -55,6 +55,18 @@ pub(super) fn dense_ba_gemm_enabled() -> bool {
     })
 }
 
+/// Resolve `vheads_per_group` for GDN `(b, a)` gate transforms:
+/// - Group-interleaved `[B_vpg, A_vpg] x nk` (`interleave_ba`, used by Qwen4-35B-A3B
+///   `sequential_qkvz = true` with `nk = 16, nv = 32 -> vpg = 2` and Flash-Next `nv = 48 -> vpg = 3`):
+///   returns `nv / nk`.
+/// - Un-interleaved sequential `[B_all(nv), A_all(nv)]` (`sequential_ba = true`, `1` group of `nv`
+///   v-heads): returns `nv`, mapping `group = vh / nv = 0` so beta reads `0..nv` and alpha reads `nv..2*nv`.
+#[inline]
+#[must_use]
+pub(crate) const fn ba_vheads_per_group(nk: usize, nv: usize, sequential_ba: bool) -> usize {
+    if sequential_ba { nv } else { nv / nk }
+}
+
 /// Pure eligibility predicate for routing dense SSM prefill BA projection +
 /// GDN gate transform through cuBLASLt Tensor Core GEMM instead of the
 /// per-token `dense_gemm_ba_gates_prefill` GEMV kernel.
@@ -155,8 +167,9 @@ impl Qwen3SsmLayer {
     /// Writes `[gate(nv) | beta(nv)]` FP32 rows (stride `2 * nv`) into `gates`
     /// (or planar `[gate(rows * nv) | beta(rows * nv)]` when
     /// [`uses_planar_fi_gates`] is active). Parameterized by
-    /// `ctx.config.hidden_size` so both Qwen4 (`H=2560`) and dense Qwen3.8
-    /// (`H=5120`) share the same cuBLASLt Tensor Core path.
+    /// `ctx.config.hidden_size` and `(nk, nv)` so Qwen4-35B-A3B (`H=2048, nk=16, nv=32, ba=64`),
+    /// Flash-Next (`H=2560, nk=16, nv=48, ba=96`), and dense Qwen3.8 (`H=5120`) share the
+    /// same NVFP4 / cuBLASLt Tensor Core path.
     pub(super) fn qwen4_ba_gates_gemm(
         &self,
         input: DevicePtr,
@@ -169,54 +182,127 @@ impl Qwen3SsmLayer {
             ctx.config.linear_num_key_heads,
             ctx.config.linear_num_value_heads,
         );
-        let h = u32::try_from(ctx.config.hidden_size)?;
+        let h_usize = ctx.config.hidden_size;
+        let h = u32::try_from(h_usize)?;
         let planar = uses_planar_fi_gates(rows);
-        let k = if planar {
-            planar_kernel(ctx.gpu)?
-        } else {
-            kernel(ctx.gpu)?
-        };
-        let ba = scratch(ctx.gpu, rows * s.gates * 4)?;
-        let rows_u32 = u32::try_from(rows)?;
-        spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
-            input.0,
-            h,
-            self.ssm.in_proj_ba.weight.0,
-            ba.0,
-            s.gates as u32,
-            rows_u32,
-            s.gates as u32,
-            h,
-            GemmDtype::Bf16,
-            GemmDtype::F32,
-            false,
-            rows_u32,
+        let vpg_u32 = u32::try_from(ba_vheads_per_group(s.nk, s.nv, false))?;
+
+        if crate::layers::qwen4_fast_proj::nvfp4::try_ba_gates_from_prequant_nvfp4(
+            ctx.gpu,
+            input,
+            self.ssm.in_proj_ba.weight,
+            self.ssm.a_log.weight,
+            self.ssm.dt_bias.weight,
+            gates,
+            rows,
+            h_usize,
+            s.gates,
+            vpg_u32,
+            planar,
             stream,
-        )?;
-        let last_arg = if planar { rows_u32 } else { s.gates as u32 };
-        KernelLaunch::new(ctx.gpu, k)
-            .grid([rows_u32, 1, 1])
-            .block([s.gates as u32, 1, 1])
-            .arg_ptr(ba)
-            .arg_ptr(self.ssm.a_log.weight)
-            .arg_ptr(self.ssm.dt_bias.weight)
-            .arg_ptr(gates)
-            .arg_u32(s.gates as u32)
-            .arg_u32((s.nv / s.nk) as u32)
-            .arg_u32(last_arg)
-            .launch(stream)?;
+        )? {
+            static LOGGED_NVFP4: std::sync::Once = std::sync::Once::new();
+            LOGGED_NVFP4.call_once(|| {
+                tracing::info!(
+                    "SSM_PREFILL_BA_NVFP4_ENGAGED selector={} rows={rows} hidden={h} ba={} vpg={vpg_u32} planar={planar} non_bit_exact",
+                    crate::layers::qwen4_fast_proj::nvfp4::BA_NVFP4_SELECTOR,
+                    s.gates,
+                );
+            });
+            return Ok(());
+        }
+
+        let rows_u32 = u32::try_from(rows)?;
+        let gates_u32 = u32::try_from(s.gates)?;
+        let maybe_k = if planar {
+            Some(planar_kernel(ctx.gpu)?)
+        } else {
+            kernel(ctx.gpu).ok()
+        };
+        if let Some(k) = maybe_k {
+            let ba = scratch(ctx.gpu, rows * s.gates * 4)?;
+            spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
+                input.0,
+                h,
+                self.ssm.in_proj_ba.weight.0,
+                ba.0,
+                gates_u32,
+                rows_u32,
+                gates_u32,
+                h,
+                GemmDtype::Bf16,
+                GemmDtype::F32,
+                false,
+                rows_u32,
+                stream,
+            )?;
+            let last_arg = if planar { rows_u32 } else { gates_u32 };
+            KernelLaunch::new(ctx.gpu, k)
+                .grid([rows_u32, 1, 1])
+                .block([gates_u32, 1, 1])
+                .arg_ptr(ba)
+                .arg_ptr(self.ssm.a_log.weight)
+                .arg_ptr(self.ssm.dt_bias.weight)
+                .arg_ptr(gates)
+                .arg_u32(gates_u32)
+                .arg_u32(vpg_u32)
+                .arg_u32(last_arg)
+                .launch(stream)?;
+        } else {
+            anyhow::ensure!(
+                self.compute_gdn_gates_multi_seq_k.0 != 0,
+                "{SELECTOR}: neither qwen4_wide_glue nor compute_gdn_gates_multi_seq kernel is available"
+            );
+            let ba = scratch(ctx.gpu, rows * s.gates * 2)?;
+            spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
+                input.0,
+                h,
+                self.ssm.in_proj_ba.weight.0,
+                ba.0,
+                gates_u32,
+                rows_u32,
+                gates_u32,
+                h,
+                GemmDtype::Bf16,
+                GemmDtype::Bf16,
+                false,
+                rows_u32,
+                stream,
+            )?;
+            let beta_out = gates.offset(s.nv * std::mem::size_of::<f32>());
+            ops::compute_gdn_gates_multi_seq(
+                ctx.gpu,
+                self.compute_gdn_gates_multi_seq_k,
+                ba,
+                self.ssm.a_log.weight,
+                self.ssm.dt_bias.weight,
+                gates,
+                beta_out,
+                rows_u32,
+                u32::try_from(s.nv)?,
+                u32::try_from(s.nk)?,
+                vpg_u32,
+                gates_u32,
+                gates_u32,
+                stream,
+            )?;
+        }
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
             tracing::info!(
-                "SSM_PREFILL_BA_GEMM_ENGAGED selector={SELECTOR} rows={rows} hidden={h} planar={planar} non_bit_exact"
+                "SSM_PREFILL_BA_GEMM_ENGAGED selector={SELECTOR} rows={rows} hidden={h} ba={} vpg={vpg_u32} sequential_qkvz={} planar={planar} non_bit_exact",
+                s.gates,
+                self.sequential_qkvz,
             );
         });
         Ok(())
     }
 
-    /// Tensor-core BA projection + GDN gate transform for dense SSM prefill
-    /// (e.g. Qwen3.8-27B `H=5120, nv=48, nk=16` on SM120/SM103).
+    /// Tensor-core BA projection + GDN gate transform for standard/dense SSM prefill
+    /// (e.g. Qwen4-35B-A3B `H=2048, nv=32, nk=16` and Qwen3.8-27B `H=5120, nv=48, nk=16`).
     ///
+    /// Priority 0: `qwen4_ba_gates_from_nvfp4*` when `ATLAS_QWEN4_PREFILL_BA_NVFP4=1` and
+    /// same-stream pre-quantized NVFP4 activations are live in `NVFP4_SCRATCH`.
     /// Priority 1: `qwen4_wide_glue::qwen4_ba_gates_from_f32[_v2]` with
     /// cuBLASLt `Bf16 -> F32` (when shipped in the bundle).
     /// Priority 2: cuBLASLt `Bf16 -> Bf16` + `common/ssm_preprocess_multi_seq`'s
@@ -236,8 +322,9 @@ impl Qwen3SsmLayer {
         let nk = ctx.config.linear_num_key_heads;
         let nv = ctx.config.linear_num_value_heads;
         let ba_size = ctx.config.ssm_ba_size();
+        let enabled = dense_ba_gemm_enabled() || selected();
         if !dense_ba_gemm_eligible(
-            dense_ba_gemm_enabled(),
+            enabled,
             rows,
             h,
             ba_size,
@@ -251,7 +338,31 @@ impl Qwen3SsmLayer {
         let h_u32 = u32::try_from(h)?;
         let rows_u32 = u32::try_from(rows)?;
         let ba_u32 = u32::try_from(ba_size)?;
-        let vpg_u32 = u32::try_from(nv / nk)?;
+        let vpg_u32 = u32::try_from(ba_vheads_per_group(nk, nv, false))?;
+
+        if crate::layers::qwen4_fast_proj::nvfp4::try_ba_gates_from_prequant_nvfp4(
+            ctx.gpu,
+            input,
+            self.ssm.in_proj_ba.weight,
+            self.ssm.a_log.weight,
+            self.ssm.dt_bias.weight,
+            gates,
+            rows,
+            h,
+            ba_size,
+            vpg_u32,
+            false,
+            stream,
+        )? {
+            static LOGGED_DENSE_NVFP4: std::sync::Once = std::sync::Once::new();
+            LOGGED_DENSE_NVFP4.call_once(|| {
+                tracing::info!(
+                    "SSM_PREFILL_BA_NVFP4_ENGAGED selector={} backend=nvfp4_fused rows={rows} hidden={h} ba={ba_size} vpg={vpg_u32}",
+                    crate::layers::qwen4_fast_proj::nvfp4::BA_NVFP4_SELECTOR
+                );
+            });
+            return Ok(true);
+        }
 
         if let Ok(wide_k) = kernel(ctx.gpu) {
             let ba = scratch(ctx.gpu, rows * ba_size * std::mem::size_of::<f32>())?;
@@ -338,7 +449,7 @@ impl Qwen3SsmLayer {
 
 #[cfg(test)]
 mod tests {
-    use super::{dense_ba_gemm_eligible, resolve_dense_ba_gemm_enabled};
+    use super::{ba_vheads_per_group, dense_ba_gemm_eligible, resolve_dense_ba_gemm_enabled};
 
     #[test]
     fn dense_ba_gemm_auto_enables_above_64_sms_and_honors_opt_out() {
@@ -356,11 +467,18 @@ mod tests {
 
     #[test]
     fn dense_ba_gemm_eligibility_supports_qwen38_27b_and_qwen4_hidden_sizes() {
+        // Qwen4-35B-A3B: H=2048, nk=16, nv=32, ba_size=64.
+        for rows in [32usize, 2_048, 8_192, 16_384] {
+            assert!(
+                dense_ba_gemm_eligible(true, rows, 2_048, 64, 16, 32, 0x1000, 0x2000),
+                "rows={rows}"
+            );
+        }
         // Qwen3.8-27B: H=5120, nk=16, nv=48, ba_size=96.
         assert!(dense_ba_gemm_eligible(
             true, 8192, 5120, 96, 16, 48, 0x1000, 0x2000
         ));
-        // Qwen4-Exp: H=2560, nk=16, nv=48, ba_size=96.
+        // Qwen4-Exp (Flash-Next): H=2560, nk=16, nv=48, ba_size=96.
         assert!(dense_ba_gemm_eligible(
             true, 2048, 2560, 96, 16, 48, 0x1000, 0x2000
         ));
@@ -377,5 +495,31 @@ mod tests {
         assert!(!dense_ba_gemm_eligible(
             true, 8192, 5120, 64, 16, 48, 0x1000, 0x2000
         ));
+    }
+
+    #[test]
+    fn qwen4_35b_ba_vheads_per_group_maps_both_interleaved_and_sequential_layouts() {
+        // Group-interleaved `[B_2, A_2] x 16` (`interleave_ba` at load time on Qwen4-35B-A3B):
+        let vpg_interleaved = ba_vheads_per_group(16, 32, false);
+        assert_eq!(vpg_interleaved, 2);
+        for vh in 0..32usize {
+            let group = vh / vpg_interleaved;
+            let within = vh % vpg_interleaved;
+            let beta_col = vh + group * vpg_interleaved;
+            let gate_col = vh + (group + 1) * vpg_interleaved;
+            assert_eq!(beta_col, group * 4 + within);
+            assert_eq!(gate_col, group * 4 + 2 + within);
+        }
+
+        // Sequential `[B_all(32), A_all(32)]` (`sequential_ba = true`, 1 group of 32 v-heads):
+        let vpg_seq = ba_vheads_per_group(16, 32, true);
+        assert_eq!(vpg_seq, 32);
+        for vh in 0..32usize {
+            let group = vh / vpg_seq;
+            let beta_col = vh + group * vpg_seq;
+            let gate_col = vh + (group + 1) * vpg_seq;
+            assert_eq!(beta_col, vh);
+            assert_eq!(gate_col, vh + 32);
+        }
     }
 }

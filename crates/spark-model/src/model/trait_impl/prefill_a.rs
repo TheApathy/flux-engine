@@ -57,7 +57,9 @@ impl TransformerModel {
                 kv_cache.config().cache_blocks_per_seq.is_some(),
             )
         };
-        let lineage_selected = crate::layers::qwen4_prefill_moe::multi_chunk_selected()?;
+        let moe_batch_selected = crate::layers::qwen4_prefill_moe::selected()?;
+        let lineage_selected =
+            moe_batch_selected && crate::layers::qwen4_prefill_moe::multi_chunk_selected()?;
         let selected_route_ordinary = lineage_selected
             && crate::layers::qwen4_prefill_moe::attn16::mark_ordinary_for_selected_route(
                 &mut seq.qwen4_prefill_lineage,
@@ -108,7 +110,11 @@ impl TransformerModel {
         {
             return self.prefill_chunk(tokens, seq, 0, n, true, stream);
         }
-        crate::layers::qwen4_prefill_moe::admit_request(&self.config, n, seq.seq_len)?;
+        if moe_batch_selected {
+            crate::layers::qwen4_prefill_moe::admit_request(&self.config, n, seq.seq_len)?;
+        } else {
+            Self::admit_qwen4_wide_without_moe_batch(&self.config, n, seq.seq_len)?;
+        }
         if crate::layers::qwen4_prefill_moe::attn16::selected()? {
             let kv_cache = self.kv_cache.lock();
             for layer in &self.layers {
@@ -152,8 +158,43 @@ impl TransformerModel {
         let residual = self.buffers.residual();
 
         // Zero arena buffers to clear stale data from prior requests across both
-        // single-GPU and EP execution.
-        self.buffers.zero_all(self.gpu.as_ref(), stream)?;
+        // single-GPU and EP execution, skipping provably overwritten Qwen4 data
+        // buffers when single-rank cold text prefill is active.
+        let mut skipped_fill: Option<[Option<u8>; 19]> = None;
+        if self.comm.is_some() {
+            self.buffers.zero_all(self.gpu.as_ref(), stream)?;
+        } else {
+            use crate::model::host_bucket::{ZERO_ALL_SELECTOR, first_time, zero_all_plan_for};
+            let default_skip_data = self.config.is_qwen4_exp()
+                && !crate::layers::qwen4_prefill_moe::family_suppressed()
+                && seq.seq_len == 0
+                && !self.vision_prompt_present(tokens)
+                && n >= 2;
+            let names = &spark_runtime::buffers::BufferArena::ZERO_ALL_BUFFERS;
+            match zero_all_plan_for(names, default_skip_data).map_err(anyhow::Error::msg)? {
+                None => self.buffers.zero_all(self.gpu.as_ref(), stream)?,
+                Some(plan) => {
+                    let fill: [Option<u8>; 19] = plan
+                        .try_into()
+                        .map_err(|_| anyhow::anyhow!("{ZERO_ALL_SELECTOR} plan length"))?;
+                    if default_skip_data && fill.iter().any(Option::is_none) {
+                        skipped_fill = Some(fill);
+                    }
+                    let (written, untouched) =
+                        self.buffers
+                            .zero_all_with(self.gpu.as_ref(), stream, &fill)?;
+                    if first_time("PREFILL_ZERO_ALL_PLAN_ENGAGED") {
+                        tracing::info!(
+                            "PREFILL_ZERO_ALL_PLAN_ENGAGED selector={ZERO_ALL_SELECTOR} plan={} written_bytes={written} untouched_bytes={untouched}",
+                            std::env::var(ZERO_ALL_SELECTOR)
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "default_skip_data".to_string()),
+                        );
+                    }
+                }
+            }
+        }
 
         let mut kv_cache = self.kv_cache.lock();
 
@@ -294,6 +335,15 @@ impl TransformerModel {
                 false
             }
         };
+
+        if let Some(prev_fill) = skipped_fill
+            && ((marconi_skip && kv_write_start > 0)
+                || crate::layers::qwen4_prefill_moe::family_suppressed())
+        {
+            let backfill = prev_fill.map(|v| if v.is_none() { Some(0) } else { None });
+            self.buffers
+                .zero_all_with(self.gpu.as_ref(), stream, &backfill)?;
+        }
 
         // Determine tokens to actually process
         let (proc_tokens, proc_count, seq_len_start) = if marconi_skip && kv_write_start >= n {
@@ -519,6 +569,15 @@ impl TransformerModel {
         let prefill_receipt =
             crate::model::qwen4_prefill_engagement::begin(&self.config, proc_count)?;
         let readers_every_layer = self.profile;
+        let last_layer_crop = self.prefill_b_last_layer_crop(
+            true,
+            proc_count,
+            seq_len_start,
+            0,
+            false,
+            false,
+            self.profile,
+        )?;
         self.pp_stage_enter(hidden, proc_count, stream)?;
         for (i, layer) in self.layers.iter().enumerate() {
             if i == 1
@@ -567,22 +626,28 @@ impl TransformerModel {
                     stream,
                 )?;
             }
-            layer
-                .prefill(
-                    hidden,
-                    residual,
-                    proc_count,
-                    seq.layer_states[i].as_mut(),
-                    &mut kv_cache,
-                    seq_len_start,
-                    &mut seq.block_table,
-                    &mut seq.disk_block_ids,
-                    &mut seq.disk_last_offloaded_per_layer,
-                    layer_kv_write_start,
-                    &ctx,
-                    stream,
-                )
-                .map_err(|e| anyhow::anyhow!("Prefill layer {i} failed: {e}"))?;
+            {
+                use crate::layers::qwen4_prefill_moe::last_layer_crop::CropGuard;
+                let _crop = last_layer_crop
+                    .filter(|_| i + 1 == self.layers.len())
+                    .map(CropGuard::enter);
+                layer
+                    .prefill(
+                        hidden,
+                        residual,
+                        proc_count,
+                        seq.layer_states[i].as_mut(),
+                        &mut kv_cache,
+                        seq_len_start,
+                        &mut seq.block_table,
+                        &mut seq.disk_block_ids,
+                        &mut seq.disk_last_offloaded_per_layer,
+                        layer_kv_write_start,
+                        &ctx,
+                        stream,
+                    )
+                    .map_err(|e| anyhow::anyhow!("Prefill layer {i} failed: {e}"))?;
+            }
             if readers_every_layer || self.dflash_capture_layers.contains(&i) {
                 crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
             }
@@ -679,6 +744,7 @@ impl TransformerModel {
         // No-op unless ATLAS_DUMP_CTX_HIDDEN is set. Dumps the full-sequence
         // 5-layer NVFP4 hiddens now resident in ctx_hidden_acc.
         self.dump_ctx_hidden_after_prefill(seq, tokens, stream)?;
+        crate::layers::qwen4_prefill_moe::last_layer_crop::take_engaged();
 
         Ok(self.decode_logits_ptr())
     }

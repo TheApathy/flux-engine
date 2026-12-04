@@ -117,8 +117,8 @@ pub(crate) fn router_w4a4_enabled() -> bool {
 pub(crate) const NVFP4_MIN_M_ENV: &str = "ATLAS_QWEN4_FAST_PROJ_NVFP4_MIN_M";
 
 /// Minimum output width `N` admitted in [`Nvfp4FastProjMode::Wide`] mode
-/// (`ssm.qkvz` 16384, `attn.q_proj` 12288, `ssm.out` 2560, `attn.o_proj` 2560).
-pub(crate) const NVFP4_WIDE_MIN_N: usize = 2_560;
+/// (`ssm.qkvz` 16384/12288, `attn.q_proj` 12288/8192, `ssm.out` 2560/2048, `attn.o_proj` 2560/2048).
+pub(crate) const NVFP4_WIDE_MIN_N: usize = 2_048;
 
 /// Minimum output width `N` admitted in [`Nvfp4FastProjMode::All`] mode
 /// (adds `attn.k_proj` / `attn.v_proj` at `N = 512`).
@@ -494,6 +494,7 @@ struct Nvfp4QuantKernels {
     compute_alphas4: KernelHandle,
     mul_scale2_dev: KernelHandle,
     ba_gates_from_nvfp4: KernelHandle,
+    ba_gates_from_nvfp4_n64: KernelHandle,
     router_w4a4_gemm: KernelHandle,
     router_w4a4_gemm_bn256: KernelHandle,
     router_w4a4_topk_512_k10: KernelHandle,
@@ -591,6 +592,11 @@ fn probe_nvfp4_quant_kernels(gpu: &dyn GpuBackend) -> Nvfp4QuantKernels {
             QUANT_MODULE,
             "qwen4_ba_gates_from_nvfp4",
         ),
+        ba_gates_from_nvfp4_n64: crate::layers::try_kernel(
+            gpu,
+            QUANT_MODULE,
+            "qwen4_ba_gates_from_nvfp4_n64",
+        ),
         router_w4a4_gemm: crate::layers::try_kernel(gpu, QUANT_MODULE, "qwen4_router_w4a4_gemm"),
         router_w4a4_gemm_bn256: crate::layers::try_kernel(
             gpu,
@@ -625,7 +631,22 @@ pub(crate) fn quant_kernels_ready(gpu: &dyn GpuBackend) -> bool {
 /// Returns `true` when fused NVFP4 BA projection is both enabled and loaded on `gpu`.
 #[must_use]
 pub(crate) fn ba_nvfp4_ready(gpu: &dyn GpuBackend) -> bool {
-    ba_nvfp4_enabled() && quant_kernel_cache().get_or_load(gpu).ba_gates_from_nvfp4.0 != 0
+    let ks = quant_kernel_cache().get_or_load(gpu);
+    ba_nvfp4_enabled() && (ks.ba_gates_from_nvfp4.0 != 0 || ks.ba_gates_from_nvfp4_n64.0 != 0)
+}
+
+/// Returns `true` when fused NVFP4 BA projection is enabled and loaded for `ba_gates_dim` (`96` or `64`).
+#[must_use]
+pub(crate) fn ba_nvfp4_ready_for_dim(gpu: &dyn GpuBackend, ba_gates_dim: usize) -> bool {
+    if !ba_nvfp4_enabled() {
+        return false;
+    }
+    let ks = quant_kernel_cache().get_or_load(gpu);
+    match ba_gates_dim {
+        96 => ks.ba_gates_from_nvfp4.0 != 0,
+        64 => ks.ba_gates_from_nvfp4_n64.0 != 0,
+        _ => false,
+    }
 }
 
 /// Returns `true` when native Blackwell W4A4 MoE router GEMM is enabled and loaded on `gpu`.
@@ -662,7 +683,7 @@ pub(crate) fn launch_router_w4a4_gemm(
     );
     let (rtr_k, bn) = if n.is_multiple_of(256)
         && ks.router_w4a4_gemm_bn256.0 != 0
-        && (atlas_core::device::active_sm_count() > 64 || (3072..=9216).contains(&m))
+        && (n == 256 || atlas_core::device::active_sm_count() > 64 || (3072..=9216).contains(&m))
     {
         (ks.router_w4a4_gemm_bn256, 256usize)
     } else {
@@ -915,7 +936,7 @@ fn ensure_act_scratch(
     Ok(Some(cur))
 }
 
-fn ensure_ba_f32_scratch(
+pub(super) fn ensure_ba_f32_scratch(
     gpu: &dyn GpuBackend,
     rows: usize,
     gates_dim: usize,
@@ -945,26 +966,35 @@ fn ensure_ba_f32_scratch(
 std::thread_local! {
     static PREQUANT_NVFP4_READY: std::cell::Cell<Option<(u64, usize, usize, u64)>> =
         const { std::cell::Cell::new(None) };
-    // Retains `(act_base, total_m, producer_stream)` for `k == 2560` across `qkv_proj` so
-    // downstream QSA `ik_proj` and `iq_proj` (on main or side stream) can read the same
-    // immutable `NVFP4_SCRATCH` without writing BF16 `mixed`. Cleared whenever `NVFP4_SCRATCH`
-    // is reserved or overwritten.
-    static LAST_PREQUANT_NVFP4_2560: std::cell::Cell<Option<(u64, usize, u64)>> =
+    // Retains `(act_base, total_m, k, producer_stream, from_prequant)` for `k in {2048, 2560}`
+    // across `qkv_proj` / `qkvz_proj` so downstream QSA `ik_proj`/`iq_proj` (on main or side
+    // stream when `from_prequant == true`) and same-stream `ba_gates_from_nvfp4` can read the
+    // immutable `NVFP4_SCRATCH` without re-quantizing or writing BF16 `mixed`.
+    static LAST_PREQUANT_NVFP4_ACT: std::cell::Cell<Option<(u64, usize, usize, u64, bool)>> =
         const { std::cell::Cell::new(None) };
 }
 
+/// Pure inner-width predicate for `128x4` pre-quantized NVFP4 activation hand-off
+/// (admits both Qwen4-35B-A3B `2048`/`4096` and Flash-Next `2560`/`6144` plus aligned `K >= 1024`).
+#[inline]
+#[must_use]
+pub(crate) const fn admits_prequant_nvfp4_k(k: usize) -> bool {
+    k >= NVFP4_MIN_K && k.is_multiple_of(64)
+}
+
 /// Reserve `(a_packed, a_scale_128x4, a_scale2)` inside `NVFP4_SCRATCH` so an upstream
-/// fused producer (`hc_bm64_mxfp8_nvfp4`) can emit cuBLASLt-ready NVFP4 activations directly.
+/// fused producer (`hc_bm64_mxfp8_nvfp4` or `qwen4_gdn_chunk_tc_f16_nvfp4_conv`) can emit
+/// cuBLASLt-ready NVFP4 activations directly.
 pub(crate) fn reserve_prequant_nvfp4_128x4(
     gpu: &dyn GpuBackend,
     m: usize,
     k: usize,
 ) -> Result<Option<(DevicePtr, DevicePtr, DevicePtr)>> {
     PREQUANT_NVFP4_READY.with(|c| c.set(None));
-    LAST_PREQUANT_NVFP4_2560.with(|c| c.set(None));
+    LAST_PREQUANT_NVFP4_ACT.with(|c| c.set(None));
     if !mode_or_off().is_enabled()
         || m < 1024
-        || (k != 2560 && k != 6144)
+        || !admits_prequant_nvfp4_k(k)
         || quant_kernels(gpu).is_none()
     {
         return Ok(None);
@@ -981,10 +1011,10 @@ pub(crate) fn reserve_prequant_nvfp4_128x4(
 
 pub(crate) fn note_prequant_nvfp4_128x4(act: DevicePtr, m: usize, k: usize, stream: u64) {
     PREQUANT_NVFP4_READY.with(|c| c.set(Some((act.0, m, k, stream))));
-    if k == 2560 {
-        LAST_PREQUANT_NVFP4_2560.with(|c| c.set(Some((act.0, m, stream))));
+    if matches!(k, 2_048 | 2_560) {
+        LAST_PREQUANT_NVFP4_ACT.with(|c| c.set(Some((act.0, m, k, stream, true))));
     } else {
-        LAST_PREQUANT_NVFP4_2560.with(|c| c.set(None));
+        LAST_PREQUANT_NVFP4_ACT.with(|c| c.set(None));
     }
 }
 
@@ -1091,7 +1121,7 @@ fn get_or_prepare_bf16_weight_as_nvfp4(
 }
 
 /// Launch `qwen4_bf16_proj_from_nvfp4` (or cached 400-TFLOPS W4A4 block-scaled cuBLASLt
-/// GEMM when `m >= 128 && n % 128 == 0`) against the retained `k == 2560` pre-quantized
+/// GEMM when `m >= 128 && n % 128 == 0`) against the retained `k in {2048, 2560}` pre-quantized
 /// `128x4` NVFP4 activation slice (`row_offset..row_offset + m`, with `row_offset % 128 == 0`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_bf16_proj_from_prequant_nvfp4(
@@ -1108,17 +1138,23 @@ pub(crate) fn try_bf16_proj_from_prequant_nvfp4(
 ) -> Result<bool> {
     if !qsa_iq_nvfp4_enabled()
         || m == 0
-        || k != 2560
+        || !matches!(k, 2_048 | 2_560)
         || !n.is_multiple_of(64)
         || !row_offset.is_multiple_of(128)
     {
         return Ok(false);
     }
-    let Some((stored_act, total_m, stored_stream)) = LAST_PREQUANT_NVFP4_2560.with(|c| c.get())
+    let Some((stored_act, total_m, stored_k, stored_stream, from_prequant)) =
+        LAST_PREQUANT_NVFP4_ACT.with(|c| c.get())
     else {
         return Ok(false);
     };
-    if stored_act != act_base.0 || stored_stream != producer_stream || row_offset + m > total_m {
+    if stored_act != act_base.0
+        || stored_k != k
+        || stored_stream != producer_stream
+        || (!from_prequant && launch_stream != producer_stream)
+        || row_offset + m > total_m
+    {
         return Ok(false);
     }
     let ks = quant_kernel_cache().get_or_load(gpu);
@@ -1499,7 +1535,7 @@ fn launch_quant_bf16_128x4(
     k: usize,
     stream: u64,
 ) -> Result<()> {
-    LAST_PREQUANT_NVFP4_2560.with(|c| c.set(None));
+    LAST_PREQUANT_NVFP4_ACT.with(|c| c.set(None));
     let groups = (k / 16) as u32;
     let padded_groups = groups.next_multiple_of(4);
     let padded_rows = (m as u32).next_multiple_of(128);
@@ -1519,7 +1555,11 @@ fn launch_quant_bf16_128x4(
         .arg_f32(weight_scale_2)
         .arg_u32(m as u32)
         .arg_u32(k as u32)
-        .launch(stream)
+        .launch(stream)?;
+    if matches!(k, 2_048 | 2_560) {
+        LAST_PREQUANT_NVFP4_ACT.with(|c| c.set(Some((act.0, m, k, stream, false))));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1535,7 +1575,7 @@ fn launch_quant_e4m3_128x4(
     k: usize,
     stream: u64,
 ) -> Result<()> {
-    LAST_PREQUANT_NVFP4_2560.with(|c| c.set(None));
+    LAST_PREQUANT_NVFP4_ACT.with(|c| c.set(None));
     let groups = (k / 16) as u32;
     let padded_groups = groups.next_multiple_of(4);
     let padded_rows = (m as u32).next_multiple_of(128);
@@ -2104,7 +2144,7 @@ pub(crate) fn try_gemm_shared_act_all(
     Ok(outcome)
 }
 
-fn ba_gates_kernel(gpu: &dyn GpuBackend, planar: bool) -> Option<KernelHandle> {
+pub(crate) fn ba_gates_kernel(gpu: &dyn GpuBackend, planar: bool) -> Option<KernelHandle> {
     if planar {
         let h = crate::layers::try_kernel(gpu, "qwen4_wide_glue", "qwen4_ba_gates_from_f32_planar");
         (h.0 != 0).then_some(h)
@@ -2119,9 +2159,140 @@ fn ba_gates_kernel(gpu: &dyn GpuBackend, planar: bool) -> Option<KernelHandle> {
     }
 }
 
+/// Resolve `(ba_gates_dim, nv, vheads_per_group)` for fused SSM QKVZ + BA projections across
+/// Flash-Next (`H = 2560`, `nk = 16/8/4`, `nv = 48/24/12`, `vpg = 3`) and Qwen4-35B-A3B
+/// (`H = 2048`, `nk = 16/8/4`, `nv = 32/16/8`, `vpg = 2`).
+#[inline]
+#[must_use]
+pub(crate) const fn qkvz_ba_geometry(n_qkvz: usize, k: usize) -> Option<(usize, usize, u32)> {
+    match (n_qkvz, k) {
+        (16_384, 2_560) => Some((96, 48, 3)),
+        (8_192, 2_560) => Some((48, 24, 3)),
+        (4_096, 2_560) => Some((24, 12, 3)),
+        (12_288, 2_048) => Some((64, 32, 2)),
+        (6_144, 2_048) => Some((32, 16, 2)),
+        (3_072, 2_048) => Some((16, 8, 2)),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_ba_gates_from_nvfp4_scratch(
+    gpu: &dyn GpuBackend,
+    ks: Nvfp4QuantKernels,
+    scratch: Nvfp4ActScratch,
+    ba_weight: DevicePtr,
+    a_log: DevicePtr,
+    dt_bias: DevicePtr,
+    gates_out: DevicePtr,
+    m: usize,
+    k: usize,
+    ba_gates_dim: usize,
+    vheads_per_group: u32,
+    planar: bool,
+    stream: u64,
+) -> Result<bool> {
+    let m_u32 = u32::try_from(m)?;
+    let k_u32 = u32::try_from(k)?;
+    match ba_gates_dim {
+        96 if vheads_per_group == 3 && ks.ba_gates_from_nvfp4.0 != 0 => {
+            KernelLaunch::new(gpu, ks.ba_gates_from_nvfp4)
+                .grid([div_ceil(m_u32, 64), 1, 1])
+                .block([128, 1, 1])
+                .arg_ptr(scratch.a_packed.0)
+                .arg_ptr(scratch.a_scale.0)
+                .arg_ptr(scratch.a_scale2())
+                .arg_ptr(ba_weight)
+                .arg_ptr(a_log)
+                .arg_ptr(dt_bias)
+                .arg_ptr(gates_out)
+                .arg_u32(m_u32)
+                .arg_u32(k_u32)
+                .arg_u32(u32::from(planar))
+                .arg_u32(96)
+                .launch(stream)?;
+            Ok(true)
+        }
+        64 if ks.ba_gates_from_nvfp4_n64.0 != 0 => {
+            KernelLaunch::new(gpu, ks.ba_gates_from_nvfp4_n64)
+                .grid([div_ceil(m_u32, 64), 1, 1])
+                .block([128, 1, 1])
+                .arg_ptr(scratch.a_packed.0)
+                .arg_ptr(scratch.a_scale.0)
+                .arg_ptr(scratch.a_scale2())
+                .arg_ptr(ba_weight)
+                .arg_ptr(a_log)
+                .arg_ptr(dt_bias)
+                .arg_ptr(gates_out)
+                .arg_u32(m_u32)
+                .arg_u32(k_u32)
+                .arg_u32(vheads_per_group)
+                .arg_u32(u32::from(planar))
+                .arg_u32(64)
+                .launch(stream)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// Try running fused `qwen4_ba_gates_from_nvfp4*` (`ba_gates_dim` in `{64, 96}`) directly from
+/// the same-stream `LAST_PREQUANT_NVFP4_ACT` slice in `NVFP4_SCRATCH` when `ATLAS_QWEN4_PREFILL_BA_NVFP4=1`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_ba_gates_from_prequant_nvfp4(
+    gpu: &dyn GpuBackend,
+    act: DevicePtr,
+    ba_weight: DevicePtr,
+    a_log: DevicePtr,
+    dt_bias: DevicePtr,
+    gates_out: DevicePtr,
+    m: usize,
+    k: usize,
+    ba_gates_dim: usize,
+    vheads_per_group: u32,
+    planar: bool,
+    stream: u64,
+) -> Result<bool> {
+    if !ba_nvfp4_ready_for_dim(gpu, ba_gates_dim)
+        || m == 0
+        || !k.is_multiple_of(32)
+        || ba_weight.is_null()
+        || !ba_weight.0.is_multiple_of(16)
+    {
+        return Ok(false);
+    }
+    let Some((stored_act, stored_m, stored_k, stored_stream, _)) =
+        LAST_PREQUANT_NVFP4_ACT.with(|c| c.get())
+    else {
+        return Ok(false);
+    };
+    if stored_act != act.0 || stored_m != m || stored_k != k || stored_stream != stream {
+        return Ok(false);
+    }
+    let ks = quant_kernel_cache().get_or_load(gpu);
+    let Some(scratch) = ensure_act_scratch(gpu, m, k, false)? else {
+        return Ok(false);
+    };
+    launch_ba_gates_from_nvfp4_scratch(
+        gpu,
+        ks,
+        scratch,
+        ba_weight,
+        a_log,
+        dt_bias,
+        gates_out,
+        m,
+        k,
+        ba_gates_dim,
+        vheads_per_group,
+        planar,
+        stream,
+    )
+}
+
 /// Try dispatching [`super::fp8_qkvz_and_ba_gates_fused`] via native cuBLASLt NVFP4
-/// for `qkvz_weight` (`16384 x 2560`, saving `1,440 MiB` of FP8 weight cache across
-/// 36 SSM layers) paired with cuBLASLt BF16 -> FP32 BA projection + GDN gate transform.
+/// for `qkvz_weight` (`16384 x 2560` on Flash-Next or `12288 x 2048` on Qwen4-35B-A3B)
+/// paired with fused NVFP4 or cuBLASLt BF16 -> FP32 BA projection + GDN gate transform.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_qkvz_and_ba_gates_fused(
     gpu: &dyn GpuBackend,
@@ -2139,6 +2310,9 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
     stream: u64,
 ) -> Result<bool> {
     let active_mode = mode()?;
+    let Some((ba_gates_dim, _nv, vheads_per_group)) = qkvz_ba_geometry(n_qkvz, k) else {
+        return Ok(false);
+    };
     if !active_mode.admits_call(m, n_qkvz, k, n_qkvz, None, false, verify_min_m())
         || !nvfp4_ptrs_valid(act, qkvz_weight, qkvz_out)
         || ba_weight.is_null()
@@ -2146,40 +2320,38 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
     {
         return Ok(false);
     }
-    const BA_GATES_DIM: usize = 96;
-    const VHEADS_PER_GROUP: u32 = 3;
 
     // Fast path: when upstream fused mHC already materialized `128x4` NVFP4 activations
-    // in `NVFP4_SCRATCH` and `ba_nvfp4_enabled()`, run fused `ba_gates_from_nvfp4` FIRST
+    // in `NVFP4_SCRATCH` and `ba_nvfp4_ready_for_dim`, run fused `ba_gates_from_nvfp4*` FIRST
     // while the tail of `a_packed` is still L2-hot (eliminating both the BF16 `mixed`
     // writeback in mHC and the BF16 cuBLASLt BA GEMM + `ba_f32` scratch + `ba_k` launch).
-    if ba_nvfp4_enabled()
+    if ba_nvfp4_ready_for_dim(gpu, ba_gates_dim)
         && k.is_multiple_of(32)
         && let Some(ks) = quant_kernels(gpu)
-        && ks.ba_gates_from_nvfp4.0 != 0
         && let Some(scratch) = ensure_act_scratch(gpu, m, k, false)?
         && let Some(cached_w) =
             get_or_prepare_weight(gpu, ks, qkvz_weight, n_qkvz, k, None, stream)?
         && take_prequant_nvfp4_128x4(act, m, k, stream)
     {
+        let launched = launch_ba_gates_from_nvfp4_scratch(
+            gpu,
+            ks,
+            scratch,
+            ba_weight,
+            a_log,
+            dt_bias,
+            gates_out,
+            m,
+            k,
+            ba_gates_dim,
+            vheads_per_group,
+            planar,
+            stream,
+        )?;
+        debug_assert!(launched, "ba_nvfp4_ready_for_dim guaranteed kernel handle");
         let m_u32 = u32::try_from(m)?;
         let k_u32 = u32::try_from(k)?;
         let n_u32 = u32::try_from(n_qkvz)?;
-        KernelLaunch::new(gpu, ks.ba_gates_from_nvfp4)
-            .grid([div_ceil(m_u32, 64), 1, 1])
-            .block([128, 1, 1])
-            .arg_ptr(scratch.a_packed.0)
-            .arg_ptr(scratch.a_scale.0)
-            .arg_ptr(scratch.a_scale2())
-            .arg_ptr(ba_weight)
-            .arg_ptr(a_log)
-            .arg_ptr(dt_bias)
-            .arg_ptr(gates_out)
-            .arg_u32(m_u32)
-            .arg_u32(k_u32)
-            .arg_u32(u32::from(planar))
-            .arg_u32(BA_GATES_DIM as u32)
-            .launch(stream)?;
 
         let d_alpha = scratch.alpha(0);
         KernelLaunch::new(gpu, ks.compute_alphas4)
@@ -2216,6 +2388,8 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
                 m,
                 n_qkvz,
                 k,
+                ba_gates_dim,
+                vheads_per_group,
                 planar,
                 "FAST_PROJ_NVFP4_QKVZ_BA_FUSED_NVFP4_ENGAGED"
             );
@@ -2226,7 +2400,7 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
     let Some(ba_k) = ba_gates_kernel(gpu, planar) else {
         return Ok(false);
     };
-    let Some(ba_buf) = ensure_ba_f32_scratch(gpu, m, BA_GATES_DIM)? else {
+    let Some(ba_buf) = ensure_ba_f32_scratch(gpu, m, ba_gates_dim)? else {
         return Ok(false);
     };
 
@@ -2249,14 +2423,15 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
 
     let m_u32 = u32::try_from(m)?;
     let k_u32 = u32::try_from(k)?;
+    let ba_u32 = u32::try_from(ba_gates_dim)?;
     cublaslt::gemm_act_weight_t_typed_pinned(
         act.0,
         k_u32,
         ba_weight.0,
         ba_buf.0,
-        BA_GATES_DIM as u32,
+        ba_u32,
         m_u32,
-        BA_GATES_DIM as u32,
+        ba_u32,
         k_u32,
         GemmDtype::Bf16,
         GemmDtype::F32,
@@ -2264,16 +2439,16 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
         m_u32,
         stream,
     )?;
-    let last_arg = if planar { m_u32 } else { BA_GATES_DIM as u32 };
+    let last_arg = if planar { m_u32 } else { ba_u32 };
     KernelLaunch::new(gpu, ba_k)
         .grid([m_u32, 1, 1])
-        .block([BA_GATES_DIM as u32, 1, 1])
+        .block([ba_u32, 1, 1])
         .arg_ptr(ba_buf)
         .arg_ptr(a_log)
         .arg_ptr(dt_bias)
         .arg_ptr(gates_out)
-        .arg_u32(BA_GATES_DIM as u32)
-        .arg_u32(VHEADS_PER_GROUP)
+        .arg_u32(ba_u32)
+        .arg_u32(vheads_per_group)
         .arg_u32(last_arg)
         .launch(stream)?;
 
@@ -2285,6 +2460,8 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
             m,
             n_qkvz,
             k,
+            ba_gates_dim,
+            vheads_per_group,
             planar,
             "FAST_PROJ_NVFP4_QKVZ_BA_ENGAGED"
         );
@@ -2514,6 +2691,89 @@ mod tests {
         assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 320, 10_240, 64));
         assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 10_240, 320, 64));
         assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 96_000, 2_560, 64));
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_shapes_admit_nvfp4_prequant_and_ba_geometry() {
+        // Qwen4-35B-A3B wide dense projections: H=2048, QKVZ=12288, Out=2048x4096, Q=8192x2048, O=2048x4096.
+        for (n, k, qg) in [
+            (12_288usize, 2_048usize, None), // ssm.in_proj_qkvz
+            (2_048, 4_096, None),            // ssm.out_proj / attn.o_proj
+            (8_192, 2_048, Some((16, 256))), // attn.q_proj (gated-Q permuted)
+            (8_192, 2_048, None),            // attn.q_proj (verify coalesced)
+            (6_144, 2_048, None),            // TP2 ssm.in_proj_qkvz
+            (2_048, 2_048, None),            // TP2 ssm.out_proj / attn.o_proj
+            (4_096, 2_048, Some((8, 256))),  // TP2 attn.q_proj
+        ] {
+            assert!(
+                Nvfp4FastProjMode::Wide.admits_weight(n, k, qg),
+                "wide should admit Qwen4-35B shape n={n} k={k} qg={qg:?}"
+            );
+            assert!(
+                Nvfp4FastProjMode::All.admits_weight(n, k, qg),
+                "all should admit Qwen4-35B shape n={n} k={k} qg={qg:?}"
+            );
+        }
+
+        // Narrow K/V projections (N=512, K=2048): admitted in All, excluded in Wide.
+        assert!(!Nvfp4FastProjMode::Wide.admits_weight(512, 2_048, None));
+        assert!(Nvfp4FastProjMode::All.admits_weight(512, 2_048, None));
+        assert!(Nvfp4FastProjMode::All.admits_call(
+            16_384,
+            8_192,
+            2_048,
+            9_216,
+            Some((16, 256)),
+            false,
+            64
+        ));
+
+        // Coalesced verify admits Qwen4-35B wide projections (including N=2048 out_proj/o_proj)
+        // and rejects MoE router (N=256), mHC (256x8192 / 8192x256), and lm_head (248320).
+        assert!(Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 12_288, 2_048, 64));
+        assert!(Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 2_048, 4_096, 64));
+        assert!(Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 8_192, 2_048, 64));
+        assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 512, 2_048, 64));
+        assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 256, 2_048, 64));
+        assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 256, 8_192, 64));
+        assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 8_192, 256, 64));
+        assert!(!Nvfp4FastProjMode::All.admits_coalesced_verify(true, 128, 248_320, 2_048, 64));
+
+        // Pre-quantized 128x4 NVFP4 activation K check and retained H=2048/2560 state.
+        for k in [1_024usize, 2_048, 2_560, 4_096, 5_120, 6_144] {
+            assert!(admits_prequant_nvfp4_k(k), "k={k}");
+        }
+        for bad_k in [0usize, 256, 512, 960, 2_080] {
+            assert!(!admits_prequant_nvfp4_k(bad_k), "bad_k={bad_k}");
+        }
+        note_prequant_nvfp4_128x4(DevicePtr(0x10000), 16_384, 2_048, 7);
+        assert_eq!(
+            LAST_PREQUANT_NVFP4_ACT.with(|c| c.get()),
+            Some((0x10000, 16_384, 2_048, 7, true))
+        );
+        assert!(take_prequant_nvfp4_128x4(
+            DevicePtr(0x10000),
+            16_384,
+            2_048,
+            7
+        ));
+        // Retained slot survives `take_prequant_nvfp4_128x4` for downstream QSA / BA consumers.
+        assert_eq!(
+            LAST_PREQUANT_NVFP4_ACT.with(|c| c.get()),
+            Some((0x10000, 16_384, 2_048, 7, true))
+        );
+        note_prequant_nvfp4_128x4(DevicePtr(0x20000), 16_384, 4_096, 7);
+        assert_eq!(LAST_PREQUANT_NVFP4_ACT.with(|c| c.get()), None);
+        PREQUANT_NVFP4_READY.with(|c| c.set(None));
+
+        // Fused QKVZ+BA geometry table.
+        assert_eq!(qkvz_ba_geometry(12_288, 2_048), Some((64, 32, 2)));
+        assert_eq!(qkvz_ba_geometry(6_144, 2_048), Some((32, 16, 2)));
+        assert_eq!(qkvz_ba_geometry(3_072, 2_048), Some((16, 8, 2)));
+        assert_eq!(qkvz_ba_geometry(16_384, 2_560), Some((96, 48, 3)));
+        assert_eq!(qkvz_ba_geometry(8_192, 2_560), Some((48, 24, 3)));
+        assert_eq!(qkvz_ba_geometry(4_096, 2_560), Some((24, 12, 3)));
+        assert_eq!(qkvz_ba_geometry(8_192, 2_048), None);
     }
 
     #[test]

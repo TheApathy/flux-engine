@@ -497,7 +497,7 @@ impl TransformerModel {
     /// `ATLAS_QWEN4_PREFILL_LAST_LAYER_CROP`: the crop the final layer of this
     /// chunk may apply, refused (full layer) while anything reads other rows
     /// of the final layer's output.
-    fn prefill_b_last_layer_crop(
+    pub(in crate::model) fn prefill_b_last_layer_crop(
         &self,
         is_last_chunk: bool,
         proc_count: usize,
@@ -604,6 +604,25 @@ mod last_layer_crop_dflash_tests {
         assert_eq!(
             decide(true, req_for(&[5, 15, 25, 35, 47])),
             Decision::Refused("dflash_capture")
+        );
+
+        // Qwen4-35B-A3B: L=40 (`last = 39`), DFlash2 taps `[19, 23, 27, 31, 35]`.
+        let last_35b = 39usize;
+        let taps_35b = [19, 23, 27, 31, 35];
+        assert!(!dflash_reads_final_layer(&taps_35b, last_35b));
+        let non_last_chunk = Request {
+            final_attention_layer: true,
+            decode_path: false,
+            rows: 16_384,
+            last_chunk: false,
+            rows_after: 16_384,
+            lastk: 0,
+            reader: dflash_reads_final_layer(&taps_35b, last_35b).then_some("dflash_capture"),
+            tail_prepare_exact: true,
+        };
+        assert_eq!(
+            decide(true, non_last_chunk),
+            Decision::Engage(Crop::Dead { rows_after: 16_384 })
         );
     }
 }

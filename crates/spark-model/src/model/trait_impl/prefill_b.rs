@@ -405,7 +405,9 @@ impl TransformerModel {
         let has_vision = self.vision_prompt_present(tokens);
         let marconi_fast_cont =
             crate::layers::qwen4_prefill_moe::attn16::marconi_fast_cont_enabled();
-        let lineage_selected = crate::layers::qwen4_prefill_moe::multi_chunk_selected()?;
+        let moe_batch_selected = crate::layers::qwen4_prefill_moe::selected()?;
+        let lineage_selected =
+            moe_batch_selected && crate::layers::qwen4_prefill_moe::multi_chunk_selected()?;
         let surface_admission = match crate::layers::qwen4_prefill_moe::attn16::admit_or_suppress(
             has_vision,
             seq.seq_len,
@@ -489,10 +491,20 @@ impl TransformerModel {
             && surface_admission.admitted())
         .then(crate::layers::qwen4_prefill_moe::attn16::suppress_family);
         self.admit_rotary_prompt(tokens, seq, chunk_start)?;
-        if crate::layers::qwen4_prefill_moe::multi_chunk_selected()? {
-            crate::layers::qwen4_prefill_moe::admit_request(&self.config, chunk_len, chunk_start)?;
+        if moe_batch_selected {
+            if crate::layers::qwen4_prefill_moe::multi_chunk_selected()? {
+                crate::layers::qwen4_prefill_moe::admit_request(
+                    &self.config,
+                    chunk_len,
+                    chunk_start,
+                )?;
+            } else {
+                crate::layers::qwen4_prefill_moe::admit_request(&self.config, total, 0)?;
+            }
+        } else if crate::layers::qwen4_prefill_moe::multi_chunk_selected()? {
+            Self::admit_qwen4_wide_without_moe_batch(&self.config, chunk_len, chunk_start)?;
         } else {
-            crate::layers::qwen4_prefill_moe::admit_request(&self.config, total, 0)?;
+            Self::admit_qwen4_wide_without_moe_batch(&self.config, total, 0)?;
         }
         if chunk_start == 0 && crate::layers::qwen4_prefill_moe::attn16::selected()? {
             let kv_cache = self.kv_cache.lock();
@@ -529,7 +541,6 @@ impl TransformerModel {
         } else if chunk_start == 0 {
             use crate::model::host_bucket::{ZERO_ALL_SELECTOR, first_time, zero_all_plan_for};
             let default_skip_data = self.config.is_qwen4_exp()
-                && crate::layers::qwen4_prefill_moe::selected()?
                 && !crate::layers::qwen4_prefill_moe::family_suppressed()
                 && seq.seq_len == 0
                 && !has_vision
@@ -1011,6 +1022,67 @@ impl TransformerModel {
                 meta.uploaded_blocks = current_blocks;
             }
         }
+        Ok(())
+    }
+
+    /// Admit wide (`ATLAS_QWEN4_PREFILL_WIDE`) and multi-chunk (`ATLAS_QWEN4_PREFILL_MULTI_CHUNK`)
+    /// Qwen4 prefill when `ATLAS_QWEN4_PREFILL_MOE_BATCH` is off (`selected == false`), preserving
+    /// every safety check on compact MoE, exact SSM, and `MOE_BATCH`-dependent child selectors
+    /// while decoupling `WIDE` + `MULTI_CHUNK` from requiring `PREFILL_MOE_BATCH=1`.
+    pub(in crate::model) fn admit_qwen4_wide_without_moe_batch(
+        config: &atlas_core::config::ModelConfig,
+        rows: usize,
+        start: usize,
+    ) -> Result<()> {
+        use crate::layers::qwen4_prefill_moe as moe_prefill;
+        let wide = moe_prefill::wide_rows()?;
+        let multi_chunk = moe_prefill::multi_chunk_selected()?;
+        anyhow::ensure!(
+            wide.is_none() || multi_chunk || moe_prefill::family_suppressed(),
+            "{} requires {}=1",
+            moe_prefill::WIDE_SELECTOR,
+            moe_prefill::MULTI_CHUNK_SELECTOR
+        );
+        if !moe_prefill::family_suppressed() {
+            crate::layers::moe::qwen4_prefill_compact::admit_request(config, rows, start)?;
+        }
+        crate::layers::qwen3_ssm::qwen4_prefill_exact::admit_request(config, rows, start)?;
+        let hyper = moe_prefill::hyper_selected()?;
+        anyhow::ensure!(
+            !moe_prefill::hyper_check_selected()? || hyper,
+            "{} requires {}=1",
+            moe_prefill::HYPER_CHECK_SELECTOR,
+            moe_prefill::HYPER_SELECTOR
+        );
+        let exact_qkv16 = moe_prefill::exact_qkv16_selected()?;
+        let exact_o16 = moe_prefill::exact_o16_selected()?;
+        moe_prefill::attn16::admit_request(
+            config,
+            rows,
+            start,
+            false,
+            hyper,
+            exact_qkv16,
+            exact_o16,
+        )?;
+        anyhow::ensure!(
+            !hyper,
+            "{} requires {}=1",
+            moe_prefill::HYPER_SELECTOR,
+            moe_prefill::SELECTOR
+        );
+        anyhow::ensure!(
+            !exact_qkv16,
+            "{} requires {}=1",
+            moe_prefill::EXACT_QKV16_SELECTOR,
+            moe_prefill::SELECTOR
+        );
+        anyhow::ensure!(
+            !exact_o16,
+            "{} requires {}=1",
+            moe_prefill::EXACT_O16_SELECTOR,
+            moe_prefill::SELECTOR
+        );
         Ok(())
     }
 }
