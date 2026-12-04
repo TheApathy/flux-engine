@@ -2306,15 +2306,11 @@ impl MoeLayer {
         }
         spark_runtime::cublaslt::stage_timer::mark("compact_contract", stream);
         if fused_sort_plan {
-            let base_perm_off = rows * shape.top_k * 8 + (shape.experts + 1) * 4;
-            let gatepre_perm_off = base_perm_off.max(rows * shape.inter);
-            let perm_off = if crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre
-                && gatepre_perm_off + rows * shape.top_k * 4 <= rows * shape.experts * 2
-            {
-                gatepre_perm_off
-            } else {
-                base_perm_off
-            };
+            let perm_off = super::forward_k5::token_to_perm_offset_for_context(
+                ctx,
+                rows,
+                crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre,
+            );
             let (flags, single_cta_handle) = if let Some(v29) = v29_m256_active {
                 (u32::from(use_v8_inter) | 2u32, v29.fused_sort_plan)
             } else {

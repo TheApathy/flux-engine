@@ -364,32 +364,52 @@ const fn batched_verify_router_tc_admits(
         && hidden.is_multiple_of(32)
 }
 
-/// Byte offset of `token_to_perm` inside `gate_logits`, matching `forward_prefill`
-/// and `qwen4_compact_ops::run_qwen4_compact` (`launch_fused_sort_plan`) for both
-/// `Qwen3.8-Flash-Next` (`E=512, top_k=10, inter=640`) and `Qwen4-35B-A3B`
-/// (`E=256, top_k=8, inter=512`).
+/// Byte offset of `token_to_perm` inside `gate_logits`, shared across
+/// `forward_prefill`, `qwen4_compact_ops::run_qwen4_compact` (`launch_fused_sort_plan`),
+/// and batched verify (`forward_k5`) so writer and reader never disagree for either
+/// `Qwen3.8-Flash-Next` (`E=512, top_k=10, hc_lowrank=320`) or `Qwen4-35B-A3B`
+/// (`E=256, top_k=8, hc_lowrank=256`).
 #[must_use]
-fn compact_token_to_perm_offset_for_shape(
+pub(super) fn compact_token_to_perm_offset_in_arena(
     rows: usize,
     top_k: usize,
     num_experts: usize,
-    inter: usize,
+    hc_lowrank: usize,
     gatepre: bool,
+    gate_logits_bytes: usize,
 ) -> usize {
     let expanded = rows * top_k;
     let base_perm_off = expanded * 8 + (num_experts + 1) * 4;
-    let gatepre_perm_off = base_perm_off.max(rows * inter);
-    if gatepre && gatepre_perm_off + expanded * 4 <= rows * num_experts * 2 {
+    let hc_down_bytes = rows * hc_lowrank.max(256) * 2;
+    let gatepre_perm_off = base_perm_off.max(hc_down_bytes);
+    if gatepre && gatepre_perm_off + expanded * 4 <= gate_logits_bytes {
         gatepre_perm_off
     } else {
         base_perm_off
     }
 }
 
+/// Canonical context-backed `token_to_perm` byte offset inside `ctx.buffers.gate_logits()`.
+#[must_use]
+pub(super) fn token_to_perm_offset_for_context(
+    ctx: &ForwardContext,
+    rows: usize,
+    gatepre: bool,
+) -> usize {
+    compact_token_to_perm_offset_in_arena(
+        rows,
+        ctx.config.num_experts_per_tok,
+        ctx.config.num_experts,
+        ctx.config.hc_lowrank,
+        gatepre,
+        ctx.buffers.sizes().gate_logits,
+    )
+}
+
 #[cfg(test)]
 #[must_use]
 fn compact_token_to_perm_offset(rows: usize, gatepre: bool) -> usize {
-    compact_token_to_perm_offset_for_shape(rows, 10, 512, 640, gatepre)
+    compact_token_to_perm_offset_in_arena(rows, 10, 512, 320, gatepre, rows * 512 * 2)
 }
 
 /// Exact Qwen4 compact-MoE batched-verify geometry check (`Qwen3.8-Flash-Next`
@@ -1325,8 +1345,7 @@ impl MoeLayer {
             legacy_ssm_deinterleaved_need
         };
         let sizes = ctx.buffers.sizes();
-        let perm_off =
-            compact_token_to_perm_offset_for_shape(rows, top_k, num_experts, moe_inter, gatepre);
+        let perm_off = token_to_perm_offset_for_context(ctx, rows, gatepre);
         let out_bytes = rows * h * 2;
         if sizes.moe_output < out_bytes
             || sizes.gate_logits < perm_off + rows * top_k * 4
@@ -1663,13 +1682,7 @@ impl MoeLayer {
         let sorted_token_ids = gate_logits;
         let sorted_expert_ids = gate_logits.offset(te * 4);
         let expert_offsets = gate_logits.offset(te * 4 * 2);
-        let perm_off = compact_token_to_perm_offset_for_shape(
-            rows,
-            ctx.config.num_experts_per_tok,
-            ctx.config.num_experts,
-            ctx.config.moe_intermediate_size,
-            plan.gatepre,
-        );
+        let perm_off = token_to_perm_offset_for_context(ctx, rows, plan.gatepre);
         let token_to_perm = gate_logits.offset(perm_off);
         let is_ep = ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
         if is_ep
@@ -3047,8 +3060,8 @@ mod native_target_tile_tests {
         ));
 
         // Qwen4-35B-A3B shape `(2048, 512, 512, 256, 8)` is admitted alongside
-        // Qwen3.8-Flash-Next `(2560, 640, 640, 512, 10)` and matches
-        // `qwen4_compact_ops` `token_to_perm` placement (`base_perm_off` on `E=256`).
+        // Qwen3.8-Flash-Next `(2560, 640, 640, 512, 10)` and keeps writer/reader
+        // `token_to_perm` placement identical across `forward_prefill` and `qwen4_compact_ops`.
         assert!(super::batched_verify_tc_moe_shape_admits(
             2560, 640, 640, 512, 10
         ));
@@ -3058,15 +3071,25 @@ mod native_target_tile_tests {
         assert!(!super::batched_verify_tc_moe_shape_admits(
             2048, 640, 640, 256, 8
         ));
-        for r in [4usize, 8, 16, 64, 128, 256] {
-            let expected_35b = r * 8 * 8 + 257 * 4;
-            for gatepre in [false, true] {
-                assert_eq!(
-                    super::compact_token_to_perm_offset_for_shape(r, 8, 256, 512, gatepre),
-                    expected_35b,
-                    "r={r} gatepre={gatepre}"
-                );
-            }
+        let arena_35b_16k = 16_384 * 544;
+        for r in [4usize, 8, 16, 64, 128, 256, 4096, 8192, 16_384] {
+            let base_35b = r * 8 * 8 + 257 * 4;
+            let gatepre_35b = base_35b.max(r * 256 * 2);
+            assert_eq!(
+                super::compact_token_to_perm_offset_in_arena(r, 8, 256, 256, false, arena_35b_16k),
+                base_35b,
+                "r={r} gatepre=false"
+            );
+            assert_eq!(
+                super::compact_token_to_perm_offset_in_arena(r, 8, 256, 256, true, arena_35b_16k),
+                gatepre_35b,
+                "r={r} gatepre=true sized arena"
+            );
+            assert_eq!(
+                super::compact_token_to_perm_offset_in_arena(r, 8, 256, 256, true, r * 256 * 2),
+                base_35b,
+                "r={r} gatepre=true legacy undersized arena falls back cleanly"
+            );
         }
         assert!(super::verify_tc_moe_output_disjoint_for_hidden(
             output,

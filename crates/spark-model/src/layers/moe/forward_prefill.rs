@@ -874,16 +874,11 @@ impl MoeLayer {
         let sorted_token_ids = gate_logits;
         let sorted_expert_ids = gate_logits.offset(te * 4);
         let expert_offsets = gate_logits.offset(te * 4 * 2);
-        let base_perm_off = te * 4 * 2 + (ne + 1) * 4;
-        let hc_down_bytes = num_tokens * ctx.config.hc_lowrank.max(256) * 2;
-        let gatepre_perm_off = base_perm_off.max(hc_down_bytes);
-        let perm_off = if crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre
-            && gatepre_perm_off + te * 4 <= ctx.buffers.sizes().gate_logits
-        {
-            gatepre_perm_off
-        } else {
-            base_perm_off
-        };
+        let perm_off = super::forward_k5::token_to_perm_offset_for_context(
+            ctx,
+            num_tokens,
+            crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre,
+        );
         let token_to_perm = gate_logits.offset(perm_off);
         if is_ep_prefill_early
             || super::dump::enabled()

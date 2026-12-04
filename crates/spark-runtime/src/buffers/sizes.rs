@@ -538,7 +538,20 @@ impl BufferSizes {
                 } else {
                     0
                 };
-                moe_bytes.max(hc_bytes)
+                // When Qwen4 mHC `gatepre` is active (`MHC_GATEPRE=1`), `token_to_perm`
+                // (`[M, top_k]` i32) is placed at `max(base_perm_off, M * hc_lowrank * 2)`
+                // inside `gate_logits` so it remains disjoint from mHC `down` staging.
+                let gatepre_moe_bytes =
+                    if config.num_experts > 0 && config.hc_lowrank > 0 && config.hc_count > 1 {
+                        let expanded = mul!(m, top_k);
+                        let base_perm =
+                            add!(mul!(expanded, 8), mul!(add!(config.num_experts, 1), 4));
+                        let hc_down = mul!(m, config.hc_lowrank.max(256), bf16);
+                        add!(base_perm.max(hc_down), mul!(expanded, 4))
+                    } else {
+                        0
+                    };
+                moe_bytes.max(hc_bytes).max(gatepre_moe_bytes)
             },
             moe_output: mul!(m, h, bf16),
             logits: mul!(logits_tokens, config.vocab_size, bf16), // BF16 from LM head kernel
