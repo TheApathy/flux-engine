@@ -3388,6 +3388,7 @@ def build_launch_plan(
                 "ATLAS_CUDA_PDL": "1",
                 "ATLAS_CUDA_WFET_SYNC": "1",
                 "ATLAS_CUBLASLT_CACHE": "1",
+                "ATLAS_BOUNDED_HOST_COPY": "1",
                 "ATLAS_SAMPLER_DEVICE_TOPK": "auto",
                 "ATLAS_SPEC_VERIFY": "gumbel",
                 "ATLAS_DFLASH_ASYNC": "0",

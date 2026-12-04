@@ -96,8 +96,11 @@ pub fn get_optimal_grid_dim(rows: usize) -> u32 {
 /// and the unpermute reads them back, halving slot-row traffic. A quantisation site (gated), not bit-identical.
 pub(crate) const SLOT_MXFP8_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8";
 
+#[cfg(test)]
 const SLOT_PAYLOAD_BYTES_PER_ROW: usize = 2560;
+#[cfg(test)]
 const SLOT_SCALE_BYTES_PER_ROW: usize = SLOT_PAYLOAD_BYTES_PER_ROW / 32;
+#[cfg(test)]
 const SLOT_R2_BYTES_PER_ROW: usize = SLOT_SCALE_BYTES_PER_ROW * std::mem::size_of::<u32>();
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -234,6 +237,7 @@ pub(super) fn slot_layout_for_hidden(
     })
 }
 
+#[cfg(test)]
 pub(super) fn slot_layout(pairs: usize, storage: SlotStorage) -> Result<SlotLayout> {
     let _ = (SLOT_SCALE_BYTES_PER_ROW, SLOT_R2_BYTES_PER_ROW);
     slot_layout_for_hidden(pairs, SLOT_PAYLOAD_BYTES_PER_ROW, storage)

@@ -1848,7 +1848,8 @@ impl MoeLayer {
             None
         };
         let used_fused_blend = if let Some(fused_k) = fused_kernel {
-            let slot_layout = super::qwen4_prefill_compact::slot_layout(te, slot_storage)?;
+            let slot_layout =
+                super::qwen4_prefill_compact::slot_layout_for_hidden(te, h as usize, slot_storage)?;
             let scales_offset = anyhow::Context::context(
                 slot_layout.scales_offset,
                 "MXFP8 slot layout omitted scales",
@@ -1887,7 +1888,11 @@ impl MoeLayer {
                     !slot_storage.has_corrections(),
                     "batched verify TC MoE does not support MXFP8 R2 corrections"
                 );
-                let slot_layout = super::qwen4_prefill_compact::slot_layout(te, slot_storage)?;
+                let slot_layout = super::qwen4_prefill_compact::slot_layout_for_hidden(
+                    te,
+                    h as usize,
+                    slot_storage,
+                )?;
                 let scales_offset = anyhow::Context::context(
                     slot_layout.scales_offset,
                     "MXFP8 slot layout omitted scales",
