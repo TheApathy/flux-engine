@@ -13,6 +13,10 @@ use super::qwen4_topk_warp_rule as rule;
 
 /// Single-warp-per-CTA twin in `moe_topk.cu` for small-row SM occupancy on high-SM GPUs.
 const SINGLE_WARP_KERNEL: &str = "moe_topk_softmax_batched_w32_1w";
+/// 256-expert (`Qwen4-35B-A3B`) 8-warp-per-CTA twin in `moe_topk.cu`.
+const KERNEL_E256: &str = "moe_topk_softmax_batched_w32_e256";
+/// 256-expert (`Qwen4-35B-A3B`) 1-warp-per-CTA twin in `moe_topk.cu`.
+const SINGLE_WARP_KERNEL_E256: &str = "moe_topk_softmax_batched_w32_1w_e256";
 /// Maximum token count for 1-warp/CTA dispatch (above 256 rows, 8-warp/CTA already fills SMs).
 const SINGLE_WARP_MAX_TOKENS: u32 = 256;
 /// SM count threshold above which small-row 1-warp/CTA dispatch engages (GB10 <= 64 stays 8-warp).
@@ -86,6 +90,21 @@ fn kernel_single_warp(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
     *K1W.get_or_init(|| gpu.kernel("moe_topk", SINGLE_WARP_KERNEL).ok())
 }
 
+fn kernel_e256(gpu: &dyn GpuBackend) -> Result<KernelHandle> {
+    static K256: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
+    K256.get_or_init(|| {
+        gpu.kernel("moe_topk", KERNEL_E256)
+            .map_err(|e| e.to_string())
+    })
+    .clone()
+    .map_err(|e| anyhow::anyhow!("{}: kernel {KERNEL_E256} unavailable: {e}", rule::SELECTOR))
+}
+
+fn kernel_single_warp_e256(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
+    static K1W256: OnceLock<Option<KernelHandle>> = OnceLock::new();
+    *K1W256.get_or_init(|| gpu.kernel("moe_topk", SINGLE_WARP_KERNEL_E256).ok())
+}
+
 /// Resolve every fallible selector/kernel decision without launching work.
 /// Refused geometries deliberately remain valid because execution will use the
 /// already-preflighted softmax fallback.
@@ -96,10 +115,20 @@ pub(super) fn preflight(
     top_k: u32,
     num_tokens: u32,
 ) -> Result<()> {
-    if selected()? && rule::refusal(num_experts, top_k, num_tokens, gate_logits.0).is_none() {
+    if !selected()? {
+        return Ok(());
+    }
+    if rule::refusal(num_experts, top_k, num_tokens, gate_logits.0).is_none() {
         kernel(gpu)?;
         if atlas_core::device::active_sm_count() > SINGLE_WARP_HIGH_SM_THRESHOLD {
             let _ = kernel_single_warp(gpu);
+        }
+    } else if num_experts == 256
+        && rule::refusal(rule::EXPERTS, top_k, num_tokens, gate_logits.0).is_none()
+    {
+        kernel_e256(gpu)?;
+        if atlas_core::device::active_sm_count() > SINGLE_WARP_HIGH_SM_THRESHOLD {
+            let _ = kernel_single_warp_e256(gpu);
         }
     }
     Ok(())
@@ -135,28 +164,58 @@ pub(super) fn try_launch(
         return Ok(false);
     }
     if let Some(reason) = rule::refusal(num_experts, top_k, num_tokens, gate_logits.0) {
-        log_refusal(reason, num_experts, top_k, num_tokens);
-        return Ok(false);
+        let e256_reason = if num_experts == 256 {
+            rule::refusal(rule::EXPERTS, top_k, num_tokens, gate_logits.0)
+        } else {
+            Some(reason)
+        };
+        if let Some(reason) = e256_reason {
+            log_refusal(reason, num_experts, top_k, num_tokens);
+            return Ok(false);
+        }
     }
     let launch = select_topk_warp_launch(num_tokens, atlas_core::device::active_sm_count());
+    let (eight_w_handle, eight_w_name, one_w_opt, one_w_name) = if num_experts == 256 {
+        (
+            kernel_e256(gpu)?,
+            KERNEL_E256,
+            if matches!(launch.variant, TopkWarpVariant::SingleWarpPerCta) {
+                kernel_single_warp_e256(gpu)
+            } else {
+                None
+            },
+            SINGLE_WARP_KERNEL_E256,
+        )
+    } else {
+        (
+            kernel(gpu)?,
+            rule::KERNEL,
+            if matches!(launch.variant, TopkWarpVariant::SingleWarpPerCta) {
+                kernel_single_warp(gpu)
+            } else {
+                None
+            },
+            SINGLE_WARP_KERNEL,
+        )
+    };
     let resolved = match launch.variant {
-        TopkWarpVariant::SingleWarpPerCta => match kernel_single_warp(gpu) {
+        TopkWarpVariant::SingleWarpPerCta => match one_w_opt {
             Some(k1w) => ResolvedTopkLaunch {
                 handle: k1w,
-                kernel_name: SINGLE_WARP_KERNEL,
+                kernel_name: one_w_name,
                 grid_x: launch.grid_x,
                 block_x: launch.block_x,
             },
             None => ResolvedTopkLaunch {
-                handle: kernel(gpu)?,
-                kernel_name: rule::KERNEL,
+                handle: eight_w_handle,
+                kernel_name: eight_w_name,
                 grid_x: rule::grid(num_tokens),
                 block_x: rule::BLOCK_THREADS,
             },
         },
         TopkWarpVariant::EightWarpsPerCta => ResolvedTopkLaunch {
-            handle: kernel(gpu)?,
-            kernel_name: rule::KERNEL,
+            handle: eight_w_handle,
+            kernel_name: eight_w_name,
             grid_x: launch.grid_x,
             block_x: launch.block_x,
         },

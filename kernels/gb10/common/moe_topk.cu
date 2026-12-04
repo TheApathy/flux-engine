@@ -819,3 +819,266 @@ extern "C" __global__ void __launch_bounds__(32) moe_topk_softmax_batched_w32_1w
         }
     }
 }
+
+
+// =========================================================================
+// 256-Expert Warp-Specialized Top-K Softmax (`Qwen4-35B-A3B`: `num_experts = 256, top_k = 8`)
+// Bit-for-bit identical tie-breaking, full-softmax summation tree, and top-K normalization
+// to `moe_topk_softmax_batched(..., 256, top_k, normalize)`, with 1x `uint4` load per lane
+// (8 BF16 logits/lane = 256 experts/warp) and zero cross-warp barriers.
+// =========================================================================
+
+namespace {
+
+__device__ __forceinline__ void moe_topk_w32_e256_warp_impl(
+    const __nv_bfloat16* __restrict__ gate_logits,
+    unsigned int* __restrict__ expert_indices,
+    float* __restrict__ expert_weights,
+    unsigned int token,
+    unsigned int lane,
+    unsigned int top_k,
+    unsigned int normalize,
+    float* s_top_vals,
+    unsigned int* s_top_idxs
+) {
+    float x[8];
+    {
+        const uint4* row = reinterpret_cast<const uint4*>(
+            gate_logits + static_cast<unsigned long long>(token) * 256ull);
+        const uint4 w0 = row[lane];
+        const unsigned int u[4] = {w0.x, w0.y, w0.z, w0.w};
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            x[2 * i] = __uint_as_float(u[i] << 16);
+            x[2 * i + 1] = __uint_as_float(u[i] & 0xffff0000u);
+        }
+    }
+    const unsigned int rank_hi = (lane >> 2) << 5;
+    const unsigned int l_base = (lane & 3u) << 3;
+
+    if (top_k == 8u && normalize != 0u) {
+        const unsigned int rank_lane = rank_hi | (((lane & 1u) << 1) | ((lane & 2u) >> 1));
+        constexpr unsigned int kRankImm[8] = {0u, 16u, 8u, 24u, 4u, 20u, 12u, 28u};
+        float global_max = -1e30f;
+        float top_val = -1e30f;
+        unsigned int top_idx = 0u;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            float bv = -1e30f;
+            unsigned int br = 0xffffffffu;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float v = x[k];
+                const unsigned int r = rank_lane | kRankImm[k];
+                if (v > -1e30f && (v > bv || (v == bv && r < br))) {
+                    bv = v;
+                    br = r;
+                }
+            }
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
+                const unsigned int orr = __shfl_xor_sync(0xffffffffu, br, d);
+                if (ov > bv || (ov == bv && orr < br)) {
+                    bv = ov;
+                    br = orr;
+                }
+            }
+            unsigned int idx, owner, ksel;
+            if (br == 0xffffffffu) {
+                bv = -1e30f;
+                idx = 0u;
+                owner = 0u;
+                ksel = 0u;
+            } else {
+                const unsigned int w = br >> 5;
+                const unsigned int l = moe_topk_w_bitrev5(br & 31u);
+                idx = (w << 5) | l;
+                owner = idx >> 3;
+                ksel = idx & 7u;
+            }
+            if (lane == owner) {
+                #pragma unroll
+                for (int k = 0; k < 8; ++k) {
+                    if (static_cast<unsigned int>(k) == ksel) x[k] = -1e30f;
+                }
+            }
+            if (t == 0u) global_max = bv;
+            if (lane == t) {
+                top_val = bv;
+                top_idx = idx;
+            }
+        }
+
+        float ls[8];
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) {
+            ls[c] = __expf(x[c] - global_max);
+        }
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) ls[c] += __shfl_down_sync(0xffffffffu, ls[c], 2);
+        #pragma unroll
+        for (int c = 0; c < 8; ++c) ls[c] += __shfl_down_sync(0xffffffffu, ls[c], 1);
+        #pragma unroll
+        for (int c = 0; c < 4; ++c) ls[c] += ls[c + 4];
+        #pragma unroll
+        for (int c = 0; c < 2; ++c) ls[c] += ls[c + 2];
+        ls[0] += ls[1];
+
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) {
+            total += __shfl_sync(0xffffffffu, ls[0], w * 4);
+        }
+        const float top_exp = (lane < 8u) ? __expf(top_val - global_max) : 0.0f;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            total += __shfl_sync(0xffffffffu, top_exp, t);
+        }
+        const float softmax_weight = (lane < 8u) ? (top_exp / total) : 0.0f;
+        float topk_sum = 0.0f;
+        #pragma unroll
+        for (unsigned int t = 0u; t < 8u; ++t) {
+            topk_sum += __shfl_sync(0xffffffffu, softmax_weight, t);
+        }
+        if (lane < 8u) {
+            unsigned int* my_indices = expert_indices + static_cast<unsigned long long>(token) * 8ull;
+            float* my_weights = expert_weights + static_cast<unsigned long long>(token) * 8ull;
+            my_indices[lane] = top_idx;
+            my_weights[lane] = softmax_weight / topk_sum;
+        }
+        return;
+    }
+
+    const unsigned int rounds = top_k < MOE_TOPK_W_MAX_TOP_K ? top_k : MOE_TOPK_W_MAX_TOP_K;
+    for (unsigned int t = 0u; t < rounds; ++t) {
+        float bv = -1e30f;
+        unsigned int br = 0xffffffffu;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const float v = x[k];
+            const unsigned int r = rank_hi | moe_topk_w_bitrev5(l_base + static_cast<unsigned int>(k));
+            if (v > -1e30f && (v > bv || (v == bv && r < br))) {
+                bv = v;
+                br = r;
+            }
+        }
+        #pragma unroll
+        for (int d = 16; d > 0; d >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, bv, d);
+            const unsigned int orr = __shfl_xor_sync(0xffffffffu, br, d);
+            if (ov > bv || (ov == bv && orr < br)) {
+                bv = ov;
+                br = orr;
+            }
+        }
+        unsigned int idx, owner, ksel;
+        if (br == 0xffffffffu) {
+            bv = -1e30f;
+            idx = 0u;
+            owner = 0u;
+            ksel = 0u;
+        } else {
+            const unsigned int w = br >> 5;
+            const unsigned int l = moe_topk_w_bitrev5(br & 31u);
+            idx = (w << 5) | l;
+            owner = idx >> 3;
+            ksel = idx & 7u;
+        }
+        if (lane == owner) {
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (static_cast<unsigned int>(k) == ksel) x[k] = -1e30f;
+            }
+        }
+        if (lane == 0u) {
+            s_top_vals[t] = bv;
+            s_top_idxs[t] = idx;
+        }
+    }
+    __syncwarp();
+
+    const float global_max = s_top_vals[0];
+    float ls[8];
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) {
+        ls[c] = __expf(x[c] - global_max);
+    }
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) ls[c] += __shfl_down_sync(0xffffffffu, ls[c], 2);
+    #pragma unroll
+    for (int c = 0; c < 8; ++c) ls[c] += __shfl_down_sync(0xffffffffu, ls[c], 1);
+    #pragma unroll
+    for (int c = 0; c < 4; ++c) ls[c] += ls[c + 4];
+    #pragma unroll
+    for (int c = 0; c < 2; ++c) ls[c] += ls[c + 2];
+    ls[0] += ls[1];
+    float warp_sums[8];
+    #pragma unroll
+    for (int w = 0; w < 8; ++w) warp_sums[w] = __shfl_sync(0xffffffffu, ls[0], w * 4);
+
+    if (lane == 0u) {
+        float total = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w) total += warp_sums[w];
+        for (unsigned int t = 0u; t < rounds; ++t) {
+            total += __expf(s_top_vals[t] - global_max);
+        }
+        const float exp_sum = total;
+        unsigned int* my_indices = expert_indices + static_cast<unsigned long long>(token) * top_k;
+        float* my_weights = expert_weights + static_cast<unsigned long long>(token) * top_k;
+        for (unsigned int t = 0u; t < rounds; ++t) {
+            my_indices[t] = s_top_idxs[t];
+            const float softmax_weight = __expf(s_top_vals[t] - global_max) / exp_sum;
+            if (normalize) {
+                s_top_vals[t] = softmax_weight;
+            } else {
+                my_weights[t] = softmax_weight;
+            }
+        }
+        if (normalize) {
+            float topk_sum = 0.0f;
+            for (unsigned int t = 0u; t < rounds; ++t) topk_sum += s_top_vals[t];
+            for (unsigned int t = 0u; t < rounds; ++t) my_weights[t] = s_top_vals[t] / topk_sum;
+        }
+    }
+}
+
+} // namespace
+
+extern "C" __global__ void __launch_bounds__(256) moe_topk_softmax_batched_w32_e256(
+    const __nv_bfloat16* __restrict__ gate_logits,
+    unsigned int* __restrict__ expert_indices,
+    float* __restrict__ expert_weights,
+    unsigned int num_tokens,
+    unsigned int top_k,
+    unsigned int normalize
+) {
+    __shared__ float s_top_vals[8][MOE_TOPK_W_MAX_TOP_K];
+    __shared__ unsigned int s_top_idxs[8][MOE_TOPK_W_MAX_TOP_K];
+    const unsigned int warp_id = threadIdx.x >> 5;
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int token = blockIdx.x * 8u + warp_id;
+    if (token >= num_tokens) return;
+    moe_topk_w32_e256_warp_impl(
+        gate_logits, expert_indices, expert_weights, token, lane, top_k, normalize,
+        s_top_vals[warp_id], s_top_idxs[warp_id]);
+}
+
+extern "C" __global__ void __launch_bounds__(32) moe_topk_softmax_batched_w32_1w_e256(
+    const __nv_bfloat16* __restrict__ gate_logits,
+    unsigned int* __restrict__ expert_indices,
+    float* __restrict__ expert_weights,
+    unsigned int num_tokens,
+    unsigned int top_k,
+    unsigned int normalize
+) {
+    __shared__ float s_top_vals[MOE_TOPK_W_MAX_TOP_K];
+    __shared__ unsigned int s_top_idxs[MOE_TOPK_W_MAX_TOP_K];
+    const unsigned int lane = threadIdx.x & 31u;
+    const unsigned int token = blockIdx.x;
+    if (token >= num_tokens) return;
+    moe_topk_w32_e256_warp_impl(
+        gate_logits, expert_indices, expert_weights, token, lane, top_k, normalize,
+        s_top_vals, s_top_idxs);
+}

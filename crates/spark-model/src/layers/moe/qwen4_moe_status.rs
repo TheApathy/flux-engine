@@ -56,20 +56,28 @@ struct State {
     sticky_pending: bool,
     /// True when `sticky_err` / `shared_status` must be re-initialized to `(0, PLANNED)`.
     sticky_dirty: bool,
-    /// True once the `rows = 2..=VERIFY_PREWARM_MAX_ROWS` batched-verify constant slab has been uploaded.
-    verify_prewarmed: bool,
+    /// Bitmask of `shape.cache_idx()` entries whose `rows = 2..=VERIFY_PREWARM_MAX_ROWS` slab is uploaded.
+    verify_prewarmed_mask: u8,
     constants: HashMap<(&'static str, usize), (DevicePtr, usize)>,
 }
 
 impl State {
-    fn prewarm_verify_constants(&mut self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    fn prewarm_verify_constants_for_shape(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        shape: abi::Qwen4MoeShape,
+        stream: u64,
+    ) -> Result<()> {
         let mut uploaded = false;
         if self.sticky_dirty {
             gpu.copy_h2d_async(&0u32.to_le_bytes(), self.sticky_err, stream)?;
             gpu.copy_h2d_async(&1i32.to_le_bytes(), self.shared_status, stream)?;
             uploaded = true;
         }
-        if !self.verify_prewarmed {
+        let bit = 1u8 << shape.cache_idx();
+        if (self.verify_prewarmed_mask & bit) == 0 {
+            let shared_tag = shape.shared_const_tag();
+            let routed_tag = shape.routed_const_tag();
             let shared_stride =
                 super::qwen4_shared_v7::shared_constant_len(VERIFY_PREWARM_MAX_ROWS)
                     .next_multiple_of(16);
@@ -79,11 +87,12 @@ impl State {
             let mut slab = vec![0u8; shared_section + routed_section];
             let pending = (-1i32).to_le_bytes();
             for (idx, rows) in (2..=VERIFY_PREWARM_MAX_ROWS).enumerate() {
-                let shared_bytes = super::qwen4_shared_v7::shared_constant_bytes(rows)?;
+                let shared_bytes =
+                    super::qwen4_shared_v7::shared_constant_bytes_for_shape(rows, shape)?;
                 let sh_off = idx * shared_stride;
                 slab[sh_off..sh_off + shared_bytes.len()].copy_from_slice(&shared_bytes);
 
-                let contract = abi::contract(rows).map_err(anyhow::Error::msg)?;
+                let contract = abi::contract_for_shape(rows, shape).map_err(anyhow::Error::msg)?;
                 let rt_off = shared_section + idx * ROUTED_CONST_STRIDE;
                 slab[rt_off..rt_off + abi::CONTRACT_BYTES].copy_from_slice(&contract);
                 slab[rt_off + abi::CONTRACT_BYTES..rt_off + abi::CONTRACT_BYTES + 4]
@@ -101,14 +110,14 @@ impl State {
             for (idx, rows) in (2..=VERIFY_PREWARM_MAX_ROWS).enumerate() {
                 let sh_len = super::qwen4_shared_v7::shared_constant_len(rows);
                 self.constants
-                    .entry(("shared", rows))
+                    .entry((shared_tag, rows))
                     .or_insert((base.offset(idx * shared_stride), sh_len));
-                self.constants.entry(("routed", rows)).or_insert((
+                self.constants.entry((routed_tag, rows)).or_insert((
                     base.offset(shared_section + idx * ROUTED_CONST_STRIDE),
                     abi::CONTRACT_BYTES + 4,
                 ));
             }
-            self.verify_prewarmed = true;
+            self.verify_prewarmed_mask |= bit;
         }
         if uploaded {
             gpu.synchronize(stream)?;
@@ -117,6 +126,33 @@ impl State {
         Ok(())
     }
 
+    #[cfg(test)]
+    fn prewarm_verify_constants(&mut self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+        self.prewarm_verify_constants_for_shape(gpu, abi::Qwen4MoeShape::FLASH_NEXT, stream)
+    }
+
+    #[must_use]
+    fn is_capture_ready_for_shape(
+        &self,
+        rows: usize,
+        shape: abi::Qwen4MoeShape,
+        need_routed_const: bool,
+        need_shared_const: bool,
+    ) -> bool {
+        !self.sticky_err.is_null()
+            && !self.shared_status.is_null()
+            && !self.sticky_dirty
+            && (!need_shared_const
+                || self
+                    .constants
+                    .contains_key(&(shape.shared_const_tag(), rows)))
+            && (!need_routed_const
+                || self
+                    .constants
+                    .contains_key(&(shape.routed_const_tag(), rows)))
+    }
+
+    #[cfg(test)]
     #[must_use]
     fn is_capture_ready(
         &self,
@@ -124,11 +160,12 @@ impl State {
         need_routed_const: bool,
         need_shared_const: bool,
     ) -> bool {
-        !self.sticky_err.is_null()
-            && !self.shared_status.is_null()
-            && !self.sticky_dirty
-            && (!need_shared_const || self.constants.contains_key(&("shared", rows)))
-            && (!need_routed_const || self.constants.contains_key(&("routed", rows)))
+        self.is_capture_ready_for_shape(
+            rows,
+            abi::Qwen4MoeShape::FLASH_NEXT,
+            need_routed_const,
+            need_shared_const,
+        )
     }
 }
 
@@ -179,7 +216,7 @@ fn with_state<T>(
             shared_status,
             sticky_pending: false,
             sticky_dirty: true,
-            verify_prewarmed: false,
+            verify_prewarmed_mask: 0,
             constants: HashMap::new(),
         });
     }
@@ -203,18 +240,29 @@ fn ensure_sticky_clean(gpu: &dyn GpuBackend, s: &mut State, stream: u64) -> Resu
 /// `rows = 2..=VERIFY_PREWARM_MAX_ROWS` (`256`) batched-verify constant slab
 /// once at model load time so CUDA graph capture performs zero allocations or
 /// H2D uploads for any verify batch size in `2..=256`.
-pub(crate) fn prewarm_verify_constants(gpu: &dyn GpuBackend) -> Result<()> {
+pub(crate) fn prewarm_verify_constants_for_shape(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<()> {
     if !selected() {
         return Ok(());
     }
     let stream = gpu.default_stream();
-    with_state(gpu, stream, |s| s.prewarm_verify_constants(gpu, stream))
+    with_state(gpu, stream, |s| {
+        s.prewarm_verify_constants_for_shape(gpu, shape, stream)
+    })
+}
+
+#[allow(dead_code)]
+pub(crate) fn prewarm_verify_constants(gpu: &dyn GpuBackend) -> Result<()> {
+    prewarm_verify_constants_for_shape(gpu, abi::Qwen4MoeShape::FLASH_NEXT)
 }
 
 /// True when `qwen4_moe_status` has all device words and required constants pre-allocated and
 /// clean for capturing a CUDA graph at `rows` without performing any allocation or H2D copy.
-pub(crate) fn is_capture_ready(
+pub(crate) fn is_capture_ready_for_shape(
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     need_routed_const: bool,
     need_shared_const: bool,
 ) -> bool {
@@ -222,7 +270,20 @@ pub(crate) fn is_capture_ready(
     let Some(s) = guard.as_ref() else {
         return false;
     };
-    s.is_capture_ready(rows, need_routed_const, need_shared_const)
+    s.is_capture_ready_for_shape(rows, shape, need_routed_const, need_shared_const)
+}
+
+pub(crate) fn is_capture_ready(
+    rows: usize,
+    need_routed_const: bool,
+    need_shared_const: bool,
+) -> bool {
+    is_capture_ready_for_shape(
+        rows,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        need_routed_const,
+        need_shared_const,
+    )
 }
 
 /// Device copy of `bytes`, uploaded once per `(tag, rows)` (the bytes are a pure function of
@@ -614,7 +675,7 @@ mod tests {
             shared_status: gpu.alloc(4).unwrap(),
             sticky_pending: false,
             sticky_dirty: false,
-            verify_prewarmed: false,
+            verify_prewarmed_mask: 0,
             constants: HashMap::new(),
         };
 
@@ -646,7 +707,7 @@ mod tests {
             .prewarm_verify_constants(&gpu, gpu.default_stream())
             .unwrap();
         assert!(!state.sticky_dirty);
-        assert!(state.verify_prewarmed);
+        assert_ne!(state.verify_prewarmed_mask, 0);
         for rows in [2usize, 16, 64, 128, 129, 160, 192, 256] {
             assert!(
                 state.is_capture_ready(rows, true, true),
@@ -815,7 +876,7 @@ mod tests {
             shared_status: gpu.alloc(4).unwrap(),
             sticky_pending: false,
             sticky_dirty: true,
-            verify_prewarmed: false,
+            verify_prewarmed_mask: 0,
             constants: HashMap::new(),
         };
         let stream = gpu.default_stream();
@@ -827,7 +888,7 @@ mod tests {
         );
         assert_eq!(*gpu.sync_streams.lock().unwrap(), vec![0x42]);
         assert!(!state.sticky_dirty);
-        assert!(state.verify_prewarmed);
+        assert_ne!(state.verify_prewarmed_mask, 0);
     }
 
     #[test]
@@ -847,7 +908,7 @@ mod tests {
                 shared_status,
                 sticky_pending,
                 sticky_dirty: false,
-                verify_prewarmed: false,
+                verify_prewarmed_mask: 0,
                 constants: HashMap::new(),
             }))
         };
@@ -912,7 +973,7 @@ mod tests {
             shared_status: gpu.alloc(4).unwrap(),
             sticky_pending: true,
             sticky_dirty: false,
-            verify_prewarmed: false,
+            verify_prewarmed_mask: 0,
             constants: HashMap::new(),
         });
         drop(guard);

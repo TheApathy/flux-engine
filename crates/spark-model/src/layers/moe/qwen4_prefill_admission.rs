@@ -104,8 +104,8 @@ impl MoeLayer {
             "Qwen4 MoE-only prefill rejects alternate routing/activation"
         );
         ensure!(
-            self.weights.experts.len() == 512,
-            "Qwen4 MoE-only prefill requires 512 experts"
+            self.weights.experts.len() == 512 || self.weights.experts.len() == 256,
+            "Qwen4 MoE-only prefill requires 512 or 256 experts"
         );
         if !transposed || streamed {
             ensure!(

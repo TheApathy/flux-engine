@@ -457,21 +457,31 @@ pub(crate) fn admit_request(config: &ModelConfig, rows: usize, start: usize) -> 
         return Ok(());
     }
     let pp = config.pp_world_size.max(1);
+    let canonical_trunk = (config.hidden_size == 2560
+        && config.residual_width() == 10240
+        && config.num_hidden_layers * pp == 48
+        && config.num_attention_layers() * pp == 12
+        && config.num_ssm_layers() * pp == 36
+        && config.num_experts == 512
+        && config.num_experts_per_tok == 10
+        && config.moe_intermediate_size == 640
+        && config.shared_expert_intermediate_size == 640)
+        || (config.hidden_size == 2048
+            && config.residual_width() == 8192
+            && config.num_hidden_layers * pp == 40
+            && config.num_attention_layers() * pp == 10
+            && config.num_ssm_layers() * pp == 30
+            && config.num_experts == 256
+            && config.num_experts_per_tok == 8
+            && config.moe_intermediate_size == 512
+            && config.shared_expert_intermediate_size == 512);
     ensure!(
         config.is_qwen4_exp()
-            && config.hidden_size == 2560
-            && config.residual_width() == 10240
-            && config.num_hidden_layers * pp == 48
-            && config.num_attention_layers() * pp == 12
-            && config.num_ssm_layers() * pp == 36
-            && config.num_experts == 512
-            && config.num_experts_per_tok == 10
-            && config.moe_intermediate_size == 640
-            && config.shared_expert_intermediate_size == 640
+            && canonical_trunk
             && !config.use_fp32_residual()
             && (config.ep_world_size <= 1 || config.ep_world_size == config.tp_world_size)
             && config.tp_world_size <= 4,
-        "{SELECTOR} requires the canonical BF16-residual Flash-Next geometry"
+        "{SELECTOR} requires a canonical BF16-residual Qwen4 MoE geometry"
     );
     plan::validate_exact_qkv16_composition(
         env_value(EXACT_QKV16_SELECTOR)?.as_deref(),

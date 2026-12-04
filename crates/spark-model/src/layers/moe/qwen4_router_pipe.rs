@@ -181,12 +181,16 @@ fn multi_cta_sort_plan_kernels(gpu: &dyn GpuBackend) -> Option<MultiCtaSortPlanK
     *K.get_or_init(|| resolve_multi_cta_sort_plan_kernels(gpu))
 }
 
-/// Compute the 3-phase multi-CTA `sort_plan_v8` grid width `G`.
+/// Compute the 3-phase multi-CTA `sort_plan_v8` grid width `G` for `shape`.
 /// Wide-SM GPUs (`> 64` SMs) engage at `rows >= 512`; 48-SM GB10 (`>= 32` SMs) engages at
 /// `rows >= 2048`, while smaller batches remain on single-CTA `grid=[1, 1, 1]`.
 #[inline]
 #[must_use]
-pub(super) fn multi_cta_sort_plan_grid_for_sm(rows: usize, sm_count: u32) -> Option<u32> {
+pub(super) fn multi_cta_sort_plan_grid_for_shape_and_sm(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> Option<u32> {
     if sm_count < MULTI_CTA_SORT_PLAN_MIN_SMS {
         return None;
     }
@@ -198,7 +202,7 @@ pub(super) fn multi_cta_sort_plan_grid_for_sm(rows: usize, sm_count: u32) -> Opt
     if rows < min_rows {
         return None;
     }
-    let pairs = rows.checked_mul(10)?;
+    let pairs = rows.checked_mul(shape.top_k)?;
     let work_ctas = pairs.div_ceil(MULTI_CTA_SORT_PLAN_BLOCK as usize);
     let grid = (sm_count as usize)
         .min(work_ctas)
@@ -206,11 +210,29 @@ pub(super) fn multi_cta_sort_plan_grid_for_sm(rows: usize, sm_count: u32) -> Opt
     (grid > 1).then_some(grid as u32)
 }
 
-/// Scratch bytes required by the multi-CTA histogram table `hist[G * 512]` (`u32`).
+#[cfg(test)]
+#[inline]
+#[must_use]
+pub(super) fn multi_cta_sort_plan_grid_for_sm(rows: usize, sm_count: u32) -> Option<u32> {
+    multi_cta_sort_plan_grid_for_shape_and_sm(rows, abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
+}
+
+/// Scratch bytes required by the multi-CTA histogram table `hist[G * experts]` (`u32`).
+#[inline]
+#[must_use]
+pub(super) const fn multi_cta_sort_plan_hist_bytes_for_shape(
+    grid: u32,
+    shape: abi::Qwen4MoeShape,
+) -> usize {
+    (grid as usize) * shape.experts * std::mem::size_of::<u32>()
+}
+
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(super) const fn multi_cta_sort_plan_hist_bytes(grid: u32) -> usize {
-    (grid as usize) * MULTI_CTA_SORT_PLAN_EXPERTS * std::mem::size_of::<u32>()
+    let _ = MULTI_CTA_SORT_PLAN_EXPERTS;
+    multi_cta_sort_plan_hist_bytes_for_shape(grid, abi::Qwen4MoeShape::FLASH_NEXT)
 }
 
 /// Device buffers bound to fused `qwen4_moe_sort_plan_t_v8` (single-CTA or 3-phase multi-CTA).
@@ -283,9 +305,11 @@ pub(super) fn fused_sort_plan_active(
         || matches!(qwen4_prefill_compact::v2_level()?, 7 | 8))
 }
 
-fn launch_fused_sort_plan_for_sm(
+#[allow(clippy::too_many_arguments)]
+fn launch_fused_sort_plan_for_shape_and_sm(
     gpu: &dyn GpuBackend,
     bufs: FusedSortPlanBuffers,
+    shape: abi::Qwen4MoeShape,
     rows: u32,
     flags: u32,
     single_cta_handle: Option<KernelHandle>,
@@ -293,13 +317,15 @@ fn launch_fused_sort_plan_for_sm(
     sm_count: u32,
     stream: u64,
 ) -> Result<()> {
+    let _ = MULTI_CTA_SORT_PLAN_EXPERTS;
     let use_v8_inter = (flags & 1u32) != 0u32;
     let m256 = (flags & 2u32) != 0u32;
-    if let Some(grid) = multi_cta_sort_plan_grid_for_sm(rows as usize, sm_count)
+    let plan_block = shape.experts_u32();
+    if let Some(grid) = multi_cta_sort_plan_grid_for_shape_and_sm(rows as usize, shape, sm_count)
         && let Some((hist_ptr, hist_cap)) = bufs.hist_scratch
         && !hist_ptr.is_null()
         && hist_ptr.0.is_multiple_of(16)
-        && hist_cap >= multi_cta_sort_plan_hist_bytes(grid)
+        && hist_cap >= multi_cta_sort_plan_hist_bytes_for_shape(grid, shape)
         && let Some(kernels) = multi_cta_handles
     {
         KernelLaunch::new(gpu, kernels.p1_hist)
@@ -311,7 +337,7 @@ fn launch_fused_sort_plan_for_sm(
             .launch(stream)?;
         KernelLaunch::new(gpu, kernels.p2_plan)
             .grid([1, 1, 1])
-            .block([512, 1, 1])
+            .block([plan_block, 1, 1])
             .arg_ptr(bufs.topk_ids)
             .arg_ptr(bufs.sorted_token_ids)
             .arg_ptr(bufs.expert_offsets)
@@ -352,7 +378,7 @@ fn launch_fused_sort_plan_for_sm(
     };
     KernelLaunch::new(gpu, handle)
         .grid([1, 1, 1])
-        .block([512, 1, 1])
+        .block([plan_block, 1, 1])
         .arg_ptr(bufs.topk_ids)
         .arg_ptr(bufs.sorted_token_ids)
         .arg_ptr(bufs.expert_offsets)
@@ -373,23 +399,51 @@ fn launch_fused_sort_plan_for_sm(
     Ok(())
 }
 
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn launch_fused_sort_plan_for_sm(
+    gpu: &dyn GpuBackend,
+    bufs: FusedSortPlanBuffers,
+    rows: u32,
+    flags: u32,
+    single_cta_handle: Option<KernelHandle>,
+    multi_cta_handles: Option<MultiCtaSortPlanKernels>,
+    sm_count: u32,
+    stream: u64,
+) -> Result<()> {
+    launch_fused_sort_plan_for_shape_and_sm(
+        gpu,
+        bufs,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        rows,
+        flags,
+        single_cta_handle,
+        multi_cta_handles,
+        sm_count,
+        stream,
+    )
+}
+
 pub(super) fn launch_fused_sort_plan(
     gpu: &dyn GpuBackend,
     bufs: FusedSortPlanBuffers,
+    shape: abi::Qwen4MoeShape,
     rows: u32,
     flags: u32,
     single_cta_handle: Option<KernelHandle>,
     stream: u64,
 ) -> Result<()> {
     let sm_count = atlas_core::device::active_sm_count();
-    let multi_cta_handles = if multi_cta_sort_plan_grid_for_sm(rows as usize, sm_count).is_some() {
-        multi_cta_sort_plan_kernels(gpu)
-    } else {
-        None
-    };
-    launch_fused_sort_plan_for_sm(
+    let multi_cta_handles =
+        if multi_cta_sort_plan_grid_for_shape_and_sm(rows as usize, shape, sm_count).is_some() {
+            multi_cta_sort_plan_kernels(gpu)
+        } else {
+            None
+        };
+    launch_fused_sort_plan_for_shape_and_sm(
         gpu,
         bufs,
+        shape,
         rows,
         flags,
         single_cta_handle,
