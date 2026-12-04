@@ -22,7 +22,11 @@ constexpr int kSmemBW4 = kStagesBW4 * kNPad * kLds * 2;  // 2 * 352 * 40 * 2 = 5
 constexpr int kSmemRingW4 = (kSmemBW4 + kSmemA) > kSmemQ ? (kSmemBW4 + kSmemA) : kSmemQ;  // 82,944 B
 constexpr int kOffRstdW4 = kSmemRingW4;                  // 82,944 B
 constexpr int kSmemBytesW4 = kOffRstdW4 + kBM * 4;       // 83,200 B
+#ifdef QWEN4_MHC_35B
+static_assert(kSmemBytesW4 == 66816, "W4 strip 35B dynamic smem budget");
+#else
 static_assert(kSmemBytesW4 == 83200, "W4 strip launcher passes 83200 bytes of dynamic smem");
+#endif
 
 struct FoldedW4 {
     const uint8_t* down_packed;    // [320, 5120]
@@ -171,10 +175,11 @@ __device__ __forceinline__ void multiply_rows_w4(
         const unsigned int p_col = (unsigned int)s * (kHidden / 2) + (unsigned int)q * (kBK / 2) + (part8 >> 1);
         const unsigned int s_col = (unsigned int)s * (kHidden / 16) + (unsigned int)q * (kBK / 16) + (part8 >> 4);
         const unsigned int dst_base = sbase + (unsigned int)(bslot * (kNPad * kLds * 2) + (n0 * kLds + part8) * 2);
-        const int j_end = (n0 < kStreams) ? 6 : 5;
+        constexpr int kRankChunks64 = kRankBase / 64;
+        const int j_end = (n0 < kStreams) ? (kRankChunks64 + 1) : kRankChunks64;
 #pragma unroll 1
         for (int j = 0; j < j_end; ++j) {
-            const bool inj = (j == 5);
+            const bool inj = (j == kRankChunks64);
             const unsigned int r_idx = inj ? (unsigned int)n0 : (unsigned int)(n0 + j * 64);
             const uint8_t* pk = inj ? fw.inject_packed : fw.down_packed;
             const uint8_t* sc_ptr = inj ? fw.inject_scales : fw.down_scales;
@@ -191,7 +196,8 @@ __device__ __forceinline__ void multiply_rows_w4(
 #pragma unroll
         for (int x = 0; x < 4; ++x) acc[f][x] = 0.0f;
 
-    static_assert(kSteps == 80 && kStagesBW4 == 2, "2-stage ring assumes kSteps=80, kStagesBW4=2");
+    static_assert((kSteps == 80 || kSteps == 64) && kStagesBW4 == 2,
+                  "2-stage ring assumes kSteps in {64, 80}, kStagesBW4=2");
 #pragma unroll 1
     for (int q = 0; q < kSteps; ++q) {
         const int buf = q & 1;
@@ -224,7 +230,7 @@ __device__ __forceinline__ void multiply_rows_w4(
     }
 }
 
-template <bool kL2Hint, bool kPreloadedH = false, typename Shape = Qwen4FlashNextShape>
+template <bool kL2Hint, bool kPreloadedH = false, typename Shape = HcActiveShape>
 __device__ __forceinline__ void prepare_tile_w4(
     unsigned char* smem, const Operands& op, const FoldedW4& fw, const Outputs& out,
     unsigned int num_tokens, float eps, float pre_scale = 0.0f, const Vec8* pre_rh = nullptr) {
@@ -330,7 +336,7 @@ __device__ __forceinline__ int cta_row0_w4() {
     return by * kBM + bx * kMoeRows;
 }
 
-template <bool kMx, typename Shape = Qwen4FlashNextShape>
+template <bool kMx, typename Shape = HcActiveShape>
 __device__ __forceinline__ void combine_moe_tile_gatepre_w4(
     unsigned char* smem, const MoeRows& m, const float* gate_scalars,
     __nv_bfloat16* hyper, __nv_bfloat16* residual, const FoldedW4& fw,

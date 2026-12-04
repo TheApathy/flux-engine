@@ -16,9 +16,6 @@ use super::Qwen4HyperConnection;
 use super::prefill_inject::{SELECTOR, selection};
 use crate::layers::qwen4_fast_proj;
 
-const RANK: usize = 320;
-const HIDDEN: usize = 2560;
-const STREAMS: usize = 4;
 const TILE_H: u32 = 32;
 const TILE_ROWS: u32 = 64;
 const THREADS: u32 = 256;
@@ -67,7 +64,7 @@ impl Qwen4HyperConnection {
         mixed: DevicePtr,
     ) -> Result<bool> {
         Ok(selection()?.upmix
-            && (self.hidden_size, self.hc_count, self.rank) == (HIDDEN, STREAMS, RANK)
+            && super::is_canonical_mhc_geometry(self.hidden_size, self.hc_count, self.rank)
             && act.0.is_multiple_of(16)
             && normed.0.is_multiple_of(4)
             && mixed.0.is_multiple_of(4)

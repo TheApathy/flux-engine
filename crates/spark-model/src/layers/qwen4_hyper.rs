@@ -1167,14 +1167,8 @@ impl Qwen4HyperConnection {
         let r = self.residual_width();
         let down_bytes = num_tokens * self.rank * 2;
         let inject_bytes = num_tokens * self.hc_count * 2;
-        anyhow::ensure!(
-            down_bytes + inject_bytes <= buffers.sizes().gate_logits,
-            "Qwen4 prefill hyper scratch exceeds gate-logit arena"
-        );
-        anyhow::ensure!(
-            num_tokens * r * 2 <= buffers.sizes().qkv_output,
-            "Qwen4 prefill hyper logits exceed QKV arena"
-        );
+        let (down_out, inject_logits) =
+            self.resolve_prefill_down_and_inject_scratch(num_tokens, buffers)?;
         anyhow::ensure!(
             num_tokens * self.hidden_size * 2 <= buffers.sizes().norm_output,
             "Qwen4 prefill mixed rows exceed norm arena"
@@ -1193,7 +1187,7 @@ impl Qwen4HyperConnection {
         // The BA arena is sized for the model's 64-wide recurrent gates and
         // is too small for M*rank at long prompt lengths. Gate logits are idle
         // until the MoE and scale linearly with max prefill tokens.
-        let down_out = buffers.gate_logits();
+        let _ = down_bytes;
         ops::w4a16_gemm(
             gpu,
             self.w4a16_gemm_k,
@@ -1214,7 +1208,6 @@ impl Qwen4HyperConnection {
             .launch(stream)?;
 
         let mix_logits = buffers.qkv_output();
-        let inject_logits = down_out.offset(down_bytes);
         ops::w4a16_gemm(
             gpu,
             self.w4a16_gemm_k,
@@ -2044,6 +2037,46 @@ impl Qwen4HyperConnection {
         residual.offset((self.residual_width() - self.hc_count) * 2)
     }
 
+    /// Resolve disjoint `(down_out, inject_logits)` scratch slices for unfused/fast
+    /// prefill hyperconnection preparation.
+    ///
+    /// When `num_experts == rank` (e.g. `Qwen4-35B-A3B` with `E=256, rank=256`),
+    /// `gate_logits` is sized for `max_batch_tokens * 256 * 2`, so at full chunk
+    /// width (`M = 16384` against `max_batch_tokens = 16385`) `down_bytes` fits in
+    /// `gate_logits` while `down_bytes + inject_bytes` (`+128 KiB`) exceeds it by
+    /// `127.5 KiB`. In that case `inject_logits` spills cleanly into idle `ssm_ba`
+    /// (`2 MiB` at 16K) or the unused tail of `qkv_output` past `mix_logits`.
+    pub(crate) fn resolve_prefill_down_and_inject_scratch(
+        &self,
+        num_tokens: usize,
+        buffers: &BufferArena,
+    ) -> Result<(DevicePtr, DevicePtr)> {
+        let r = self.residual_width();
+        let down_bytes = num_tokens * self.rank * 2;
+        let inject_bytes = num_tokens * self.hc_count * 2;
+        let mix_bytes = num_tokens * r * 2;
+        let sizes = buffers.sizes();
+        anyhow::ensure!(
+            down_bytes <= sizes.gate_logits,
+            "Qwen4 prefill hyper scratch exceeds gate-logit arena"
+        );
+        anyhow::ensure!(
+            mix_bytes <= sizes.qkv_output,
+            "Qwen4 prefill hyper logits exceed QKV arena"
+        );
+        let down_out = buffers.gate_logits();
+        let inject_logits = if down_bytes + inject_bytes <= sizes.gate_logits {
+            down_out.offset(down_bytes)
+        } else if inject_bytes <= sizes.ssm_ba && !buffers.ssm_ba().is_null() {
+            buffers.ssm_ba()
+        } else if mix_bytes + inject_bytes <= sizes.qkv_output {
+            buffers.qkv_output().offset(mix_bytes)
+        } else {
+            anyhow::bail!("Qwen4 prefill hyper scratch exceeds gate-logit arena");
+        };
+        Ok((down_out, inject_logits))
+    }
+
     fn exact_lm_head_kernels(&self) -> ops::W4a16ExactLmHeadKernels {
         ops::W4a16ExactLmHeadKernels::new(
             self.w4a16_gemv_exact_m4_k,
@@ -2282,7 +2315,7 @@ impl Qwen4HyperConnection {
             {
                 KernelLaunch::new(gpu, self.inject_group_norm_v2_k)
                     .grid([num_tokens as u32, 4, 1])
-                    .block([320, 1, 1])
+                    .block([(self.hidden_size / 8) as u32, 1, 1])
                     .pdl(pdl)
                     .arg_ptr(hyper)
                     .arg_ptr(core)
@@ -2460,7 +2493,7 @@ impl Qwen4HyperConnection {
             && mixed != down_out;
 
         let upmix_w4_ready = weights_valid
-            && (self.hidden_size, self.hc_count, self.rank) == (2560, 4, 320)
+            && is_canonical_mhc_geometry(self.hidden_size, self.hc_count, self.rank)
             && self.hc_rstd_k.0 != 0
             && self.upmix_roof_t128_w4_k.0 != 0
             && qkv_non_aliasing
@@ -4482,6 +4515,24 @@ pub(crate) fn hc_upmix_coalesced_enabled() -> bool {
     })
 }
 
+/// Canonical mHC `(hidden_size, hc_count, rank)` -> MoE `top_k` mapping supported
+/// by the compiled Blackwell mHC kernels (`Qwen3.8-Flash-Next` and `Qwen4-35B-A3B`).
+#[inline]
+#[must_use]
+pub(crate) const fn canonical_mhc_topk(h: usize, hc: usize, rank: usize) -> Option<u32> {
+    match (h, hc, rank) {
+        (2560, 4, 320) => Some(10),
+        (2048, 4, 256) => Some(8),
+        _ => None,
+    }
+}
+
+#[inline]
+#[must_use]
+pub(crate) const fn is_canonical_mhc_geometry(h: usize, hc: usize, rank: usize) -> bool {
+    canonical_mhc_topk(h, hc, rank).is_some()
+}
+
 #[inline]
 #[must_use]
 const fn inject_group_norm_v2_eligible(
@@ -4492,7 +4543,7 @@ const fn inject_group_norm_v2_eligible(
     weight_ptr: u64,
     residual_ptr: u64,
 ) -> bool {
-    hidden_size == 2_560
+    (hidden_size == 2_560 || hidden_size == 2_048)
         && hc_count == 4
         && hyper_ptr != 0
         && core_ptr != 0
@@ -5853,13 +5904,22 @@ mod batched_verify_tc_dense_tests {
 
     #[test]
     fn inject_group_norm_v2_and_mhc_fused_coalesced_routes_validate_and_fallback() {
-        // Vectorized uint4 4-CTA/tok inject_group_norm_v2 requires H=2560, HC=4, 16B aligned, non-aliasing.
+        // Vectorized uint4 4-CTA/tok inject_group_norm_v2 supports canonical H in {2560, 2048}, HC=4, 16B aligned, non-aliasing.
         assert!(inject_group_norm_v2_eligible(
             2_560, 4, 0x1000, 0x2000, 0x3000, 0x4000
         ));
-        assert!(!inject_group_norm_v2_eligible(
+        assert!(inject_group_norm_v2_eligible(
             2_048, 4, 0x1000, 0x2000, 0x3000, 0x4000
         ));
+        assert!(!inject_group_norm_v2_eligible(
+            1_536, 4, 0x1000, 0x2000, 0x3000, 0x4000
+        ));
+        assert_eq!(super::canonical_mhc_topk(2_560, 4, 320), Some(10));
+        assert_eq!(super::canonical_mhc_topk(2_048, 4, 256), Some(8));
+        assert_eq!(super::canonical_mhc_topk(2_048, 4, 320), None);
+        assert!(super::is_canonical_mhc_geometry(2_560, 4, 320));
+        assert!(super::is_canonical_mhc_geometry(2_048, 4, 256));
+        assert!(!super::is_canonical_mhc_geometry(1_536, 4, 256));
         assert!(!inject_group_norm_v2_eligible(
             2_560, 2, 0x1000, 0x2000, 0x3000, 0x4000
         ));

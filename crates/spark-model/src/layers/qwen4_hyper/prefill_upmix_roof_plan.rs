@@ -306,12 +306,15 @@ fn ranges_disjoint(a: u64, a_len: usize, b: u64, b_len: usize) -> bool {
 }
 
 /// Pure admission for `qwen4_hc_upmix_roof_t128*_mxfp8_gate[_amax]`: checks
-/// `H=2560`, `rows > 0`, `ceil(rows / 128) <= MXFP8_GATE_MAX_Y_TILES`, pointer
+/// `H in {2560, 2048}`, `rows > 0`, `ceil(rows / 128) <= MXFP8_GATE_MAX_Y_TILES`, pointer
 /// alignment (`xq` 8-byte for `st.global.v2.u32`, `ss_out`/`tile_done` 4-byte,
 /// `shared_gate` 2-byte), and pairwise disjointness of all writable outputs and
 /// `shared_gate`.
 pub(crate) fn admit_mxfp8_gate(mixed: u64, io: &Mxfp8GateIo) -> bool {
-    if io.hidden != 2560 || io.rows == 0 || io.rows.div_ceil(128) > MXFP8_GATE_MAX_Y_TILES {
+    if !(io.hidden == 2560 || io.hidden == 2048)
+        || io.rows == 0
+        || io.rows.div_ceil(128) > MXFP8_GATE_MAX_Y_TILES
+    {
         return false;
     }
     if mixed == 0 || io.xq == 0 || !io.xq.is_multiple_of(8) || io.xs == 0 {
@@ -439,6 +442,9 @@ mod tests {
                     y * t.rows() >= rows && (y - 1) * t.rows() < rows,
                     "{t:?} rows {rows}"
                 );
+                let [x35b, y35b, z35b] = t.grid(2048, rows);
+                assert_eq!((x35b, z35b), (64, 1));
+                assert_eq!(y35b, y);
             }
         }
     }
@@ -619,11 +625,19 @@ mod tests {
         };
         assert!(admit_mxfp8_gate(mixed, &ones_gate));
 
-        // Reject bad hidden, zero rows, and rows exceeding tile_done capacity.
+        // Admit Qwen4-35B-A3B H=2048; reject non-canonical hidden, zero rows, and rows exceeding tile_done capacity.
+        assert!(admit_mxfp8_gate(
+            mixed,
+            &Mxfp8GateIo {
+                xs: xq + (rows * 2048) as u64,
+                hidden: 2048,
+                ..base
+            }
+        ));
         assert!(!admit_mxfp8_gate(
             mixed,
             &Mxfp8GateIo {
-                hidden: 2048,
+                hidden: 1536,
                 ..base
             }
         ));

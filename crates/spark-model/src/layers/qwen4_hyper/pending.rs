@@ -56,14 +56,26 @@ pub(crate) struct MoeCombine {
     pub shared_mxfp8: bool,
 }
 
-/// The fused path only defers canonical Flash-Next rows.
+/// Default hidden size for Flash-Next (`PENDING_HIDDEN` overrides to 2048 on 35B).
 const HIDDEN: u32 = 2560;
 const STREAMS: u32 = 4;
 
 thread_local! {
     static PENDING: Cell<Option<PendingInject>> = const { Cell::new(None) };
+    static PENDING_HIDDEN: Cell<u32> = const { Cell::new(HIDDEN) };
     static COMBINE_SINK: Cell<Sink> = const { Cell::new(Sink::Off) };
     static SHARED_OUT_MXFP8: Cell<Option<(DevicePtr, usize)>> = const { Cell::new(None) };
+}
+
+pub(crate) fn set_active_hidden(hidden: u32) {
+    if hidden == 2560 || hidden == 2048 {
+        PENDING_HIDDEN.with(|c| c.set(hidden));
+    }
+}
+
+#[must_use]
+pub(crate) fn active_hidden() -> u32 {
+    PENDING_HIDDEN.with(Cell::get)
 }
 
 #[derive(Clone, Copy)]
@@ -146,8 +158,16 @@ fn can_use_fused_v17_materialize(c: &MoeCombine, rows: usize) -> bool {
         && c.topk == 10
 }
 
+fn can_use_fused_mxfp_materialize(c: &MoeCombine, rows: usize, hidden: u32) -> bool {
+    rows > 0
+        && !c.slot_scales.is_null()
+        && c.slot_corrections.is_null()
+        && !c.gate_scalars.is_null()
+        && ((hidden == 2560 && c.topk == 10) || (hidden == 2048 && c.topk == 8))
+}
+
 /// Form the deferred MoE output rows in `core` with the unfused kernels (or the
-/// bit-exact fused v17 MXFP8 unpermute+blend kernel when `gate_scalars` are
+/// bit-exact fused v17/hc_combine MXFP8 unpermute+blend kernel when `gate_scalars` are
 /// already computed).
 pub(crate) fn materialize_combine(
     c: &MoeCombine,
@@ -156,14 +176,16 @@ pub(crate) fn materialize_combine(
     gpu: &dyn GpuBackend,
     stream: u64,
 ) -> Result<()> {
+    let hidden = active_hidden();
     static UNPERMUTE: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_MX: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_MX_R2: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_BLEND_MX: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
+    static UNPERMUTE_BLEND_MX_35B: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_BLEND_MXFP4: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static UNPERMUTE_BLEND_MXFP4_SHFP8: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
     static BLEND: OnceLock<Result<KernelHandle, String>> = OnceLock::new();
-    if c.mxfp4 && can_use_fused_v17_materialize(c, rows) {
+    if c.mxfp4 && can_use_fused_mxfp_materialize(c, rows, hidden) {
         let (cell, kname) = if c.shared_mxfp8 {
             (
                 &UNPERMUTE_BLEND_MXFP4_SHFP8,
@@ -194,11 +216,11 @@ pub(crate) fn materialize_combine(
             .arg_ptr(c.shared_out)
             .arg_ptr(c.gate_scalars)
             .arg_u32(rows as u32)
-            .arg_u32(HIDDEN)
+            .arg_u32(hidden)
             .arg_u32(c.topk)
             .launch(stream);
     }
-    if can_use_fused_v17_materialize(c, rows) {
+    if hidden == 2560 && can_use_fused_v17_materialize(c, rows) {
         let k = UNPERMUTE_BLEND_MX
             .get_or_init(|| {
                 gpu.kernel(
@@ -223,12 +245,45 @@ pub(crate) fn materialize_combine(
             .arg_ptr(core)
             .arg_ptr(c.token_to_perm)
             .arg_ptr(c.topk_weights)
-            .arg_u32(HIDDEN)
+            .arg_u32(hidden)
             .arg_u32(rows as u32)
             .arg_u32(c.topk)
             .arg_ptr(DevicePtr::NULL)
             .arg_ptr(DevicePtr::NULL)
             .arg_ptr(DevicePtr::NULL)
+            .launch(stream);
+    }
+    if hidden == 2048
+        && !c.shared_mxfp8
+        && can_use_fused_mxfp_materialize(c, rows, hidden)
+        && c.expert_out.0.is_multiple_of(16)
+        && c.shared_out.0.is_multiple_of(16)
+        && c.slot_scales.0.is_multiple_of(4)
+    {
+        let k = UNPERMUTE_BLEND_MX_35B
+            .get_or_init(|| {
+                gpu.kernel("qwen4_hc_combine_gemm", "qwen4_hc_moe_rows_mx_gatepre")
+                    .map_err(|e| e.to_string())
+            })
+            .clone()
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "pending MoE combine: qwen4_hc_combine_gemm::qwen4_hc_moe_rows_mx_gatepre unavailable: {e}"
+                )
+            })?;
+        return KernelLaunch::new(gpu, k)
+            .grid([(rows as u32).div_ceil(16), 1, 1])
+            .block([512, 1, 1])
+            .arg_ptr(core)
+            .arg_ptr(c.expert_out)
+            .arg_ptr(c.slot_scales)
+            .arg_ptr(c.token_to_perm)
+            .arg_ptr(c.topk_weights)
+            .arg_ptr(c.shared_out)
+            .arg_ptr(c.gate_scalars)
+            .arg_u32(rows as u32)
+            .arg_u32(hidden)
+            .arg_u32(c.topk)
             .launch(stream);
     }
     ensure!(
@@ -253,7 +308,7 @@ pub(crate) fn materialize_combine(
             .arg_ptr(core)
             .arg_ptr(c.token_to_perm)
             .arg_ptr(c.topk_weights)
-            .arg_u32(HIDDEN)
+            .arg_u32(hidden)
             .arg_u32(rows as u32)
             .arg_u32(c.topk)
             .launch(stream)?;
@@ -292,7 +347,7 @@ pub(crate) fn materialize_combine(
             .arg_ptr(c.token_to_perm)
             .arg_ptr(c.topk_weights)
             .arg_u32(rows as u32)
-            .arg_u32(HIDDEN)
+            .arg_u32(hidden)
             .arg_u32(c.topk)
             .launch(stream)?;
         if corrected {
@@ -308,7 +363,7 @@ pub(crate) fn materialize_combine(
         .arg_ptr(c.shared_out)
         .arg_ptr(c.gate_input)
         .arg_ptr(c.shared_gate)
-        .arg_u32(HIDDEN)
+        .arg_u32(hidden)
         .arg_u32(rows as u32)
         .launch(stream)
 }
@@ -333,10 +388,11 @@ pub(crate) fn try_combine_inject_saved_mxfp4(
     gpu: &dyn GpuBackend,
     stream: u64,
 ) -> Result<bool> {
+    let hidden = active_hidden();
     static FUSED: OnceLock<Option<KernelHandle>> = OnceLock::new();
     static FUSED_SHFP8: OnceLock<Option<KernelHandle>> = OnceLock::new();
     if !c.mxfp4
-        || !can_use_fused_v17_materialize(c, rows)
+        || !can_use_fused_mxfp_materialize(c, rows, hidden)
         || hyper.is_null()
         || residual.is_null()
         || !hyper.0.is_multiple_of(16)
@@ -373,7 +429,7 @@ pub(crate) fn try_combine_inject_saved_mxfp4(
         .arg_ptr(c.shared_out)
         .arg_ptr(c.gate_scalars)
         .arg_u32(rows as u32)
-        .arg_u32(HIDDEN)
+        .arg_u32(hidden)
         .arg_u32(STREAMS)
         .arg_u32(c.topk)
         .launch(stream)?;
@@ -382,6 +438,7 @@ pub(crate) fn try_combine_inject_saved_mxfp4(
 
 /// Launch the unfused injection for `p` (forming a deferred MoE output first).
 pub(crate) fn apply(p: &PendingInject, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
+    let hidden = active_hidden();
     if let Some(c) = &p.combine {
         if try_combine_inject_saved_mxfp4(c, p.hyper, p.residual, p.rows, gpu, stream)? {
             return Ok(());
@@ -389,12 +446,12 @@ pub(crate) fn apply(p: &PendingInject, gpu: &dyn GpuBackend, stream: u64) -> Res
         materialize_combine(c, p.core, p.rows, gpu, stream)?;
     }
     KernelLaunch::new(gpu, inject_saved_kernel(gpu)?)
-        .grid([p.rows as u32, div_ceil(HIDDEN * STREAMS, 256), 1])
+        .grid([p.rows as u32, div_ceil(hidden * STREAMS, 256), 1])
         .block([256, 1, 1])
         .arg_ptr(p.hyper)
         .arg_ptr(p.core)
         .arg_ptr(p.residual)
-        .arg_u32(HIDDEN)
+        .arg_u32(hidden)
         .arg_u32(STREAMS)
         .launch(stream)
 }

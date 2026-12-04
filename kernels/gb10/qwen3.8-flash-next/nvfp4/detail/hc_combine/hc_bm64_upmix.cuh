@@ -28,10 +28,10 @@
 // ============================================================================
 namespace hc_bm64_upmix {
 
-constexpr int kRank2 = Qwen4FlashNextShape::kMhcRank;
+constexpr int kRank2 = HcActiveShape::kMhcRank;
 constexpr int kBH2 = 32;
 constexpr int kBK2 = 64;
-constexpr int kKSteps2 = kRank2 / kBK2;  // 5
+constexpr int kKSteps2 = kRank2 / kBK2;  // 5 (Flash-Next) or 4 (35B)
 constexpr int kBN2 = kStreams * kBH2;    // 128
 
 // Phase 1 DSMEM handoff regions (after sQ [0..82944), before sRstd [94720..94976))
@@ -57,7 +57,11 @@ constexpr int kSizeWarpDot = 2 * kBM * 4;                // 512 B
 constexpr int kSmemBytes = kOffWarpDot + kSizeWarpDot;   // 95,744 B
 static_assert(kOffRstd2 + kSizeRstd2 <= kOffDownOwn,
               "Phase 2 DSMEM copy destination is strictly disjoint from Phase 1 sDownOwn/sRstd");
+#ifdef QWEN4_MHC_35B
+static_assert(kSmemBytes == 87552, "35B bm64_w4 SMEM budget");
+#else
 static_assert(kSmemBytes == 95744, "launcher passes 95744 bytes of dynamic smem for bm64_w4");
+#endif
 static_assert(kSmemBytes >= kOffRstd + kBM * 4, "covers Phase 1 sB + sA + sRstd");
 
 __device__ __forceinline__ void check_bm64_smem() {
@@ -80,13 +84,14 @@ __device__ __forceinline__ void preload_b_u32_stage(
     const __nv_bfloat16* src =
         folded + ((size_t)s * kNTotal + (size_t)n0) * kHidden + part8 + q * kBK;
     const bool ok5 = (n0 + kRank2) < kNTotal;
+    constexpr int kRankChunks64 = kRank2 / 64;
     unsigned int dst =
         sbase + (unsigned int)((n0 * kLds + part8) * 2) + (unsigned int)(bslot * (kNPad * kLds * 2));
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kRankChunks64; ++j) {
         cp_async16_u32(dst, src, true);
         dst += (unsigned int)(64 * kLds * 2);
-        if (j < 4 || ok5) {
+        if (j < (kRankChunks64 - 1) || ok5) {
             asm("add.s64 %0, %0, %1;" : "+l"(src) : "l"((long long)(64 * kHidden * sizeof(__nv_bfloat16))));
         }
     }
@@ -122,14 +127,15 @@ __device__ __forceinline__ void multiply_rows_u32(
                                 ((lane >> 3) & 1) * 8) *
                                2);
 
+    constexpr int kRankChunks64 = kRank2 / 64;
     auto load_b = [&](int q, int bslot) {
         const __nv_bfloat16* src = w_base0 + q * kBK;
         unsigned int dst = sb_base_t + (unsigned int)(bslot * (kNPad * kLds * 2));
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
+        for (int j = 0; j < kRankChunks64; ++j) {
             cp_async16_u32(dst, src, true);
             dst += (unsigned int)(64 * kLds * 2);
-            if (j < 4 || ok5) {
+            if (j < (kRankChunks64 - 1) || ok5) {
                 asm("add.s64 %0, %0, %1;" : "+l"(src) : "l"((long long)(64 * kHidden * sizeof(__nv_bfloat16))));
             }
         }
@@ -173,15 +179,24 @@ __device__ __forceinline__ void multiply_rows_u32(
         }
     };
 
-    static_assert(kSteps == 80 && kStagesB == 3, "period-6 unroll assumes kSteps=80, kStagesB=3");
-    for (int q0 = 0; q0 < 78; q0 += 6) {
+    static_assert((kSteps == 80 || kSteps == 64) && kStagesB == 3,
+                  "period-6 unroll assumes kSteps in {64, 80}, kStagesB=3");
+    constexpr int kMainEnd = (kSteps / 6) * 6;
+    for (int q0 = 0; q0 < kMainEnd; q0 += 6) {
 #pragma unroll
         for (int u = 0; u < 6; ++u) {
             step_mma(q0 + u, u & 1, u % kStagesB, (u + 2) % kStagesB);
         }
     }
-    step_mma(78, 0, 0, 2);
-    step_mma(79, 1, 1, 0);
+    if constexpr (kSteps == 80) {
+        step_mma(78, 0, 0, 2);
+        step_mma(79, 1, 1, 0);
+    } else {
+        step_mma(60, 0, 0, 2);
+        step_mma(61, 1, 1, 0);
+        step_mma(62, 0, 2, 1);
+        step_mma(63, 1, 0, 2);
+    }
 }
 
 __device__ __forceinline__ unsigned int swz128(int row, int c) {
@@ -465,7 +480,7 @@ __device__ __forceinline__ __nv_bfloat162 mix_pair_gated(
 }
 
 template <bool kAmax, bool kMxfp8Gate, bool kCoreNormalL2 = false, bool kPreloadedB = false, bool kPreloadedH = false,
-          typename Shape = Qwen4FlashNextShape>
+          typename Shape = HcActiveShape>
 __device__ __forceinline__ void inject_upmix_bm64_w4_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -624,7 +639,7 @@ __device__ __forceinline__ void inject_upmix_bm64_w4_body(
         const unsigned int dst_base = sbase + kOffA2 + swz128(row, c);
 #pragma unroll
         for (int kt = 0; kt < kKSteps2; ++kt) {
-            const uint4 v = rsrc[r_local * 40 + kt * 8 + c];
+            const uint4 v = rsrc[r_local * (kRank2 / 8) + kt * 8 + c];
             const unsigned int dst = dst_base + (unsigned int)(kt * (kBM * kBK2 * 2));
             asm volatile("st.shared.v4.u32 [%0], {%1,%2,%3,%4};\n"
                          :: "r"(dst), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
@@ -695,8 +710,9 @@ __device__ __forceinline__ void inject_upmix_bm64_w4_body(
             }
         }
 
+        constexpr int kHTilesPerGroup = (kHidden / kBH2) / 8;
 #pragma unroll 1
-        for (int ti = 0; ti < 10; ++ti) {
+        for (int ti = 0; ti < kHTilesPerGroup; ++ti) {
             const int warp = tid >> 5;   // 0..15
             const int lane = tid & 31;   // 0..31
             const int wm = warp >> 2;    // 0..3 (16-row slab)
@@ -720,7 +736,7 @@ __device__ __forceinline__ void inject_upmix_bm64_w4_body(
                 int next_kt = kt + 1;
                 if (kt + 1 < kKSteps2) {
                     has_next = true;
-                } else if (ti + 1 < 10) {
+                } else if (ti + 1 < kHTilesPerGroup) {
                     has_next = true;
                     next_ht = warp_id + 8 * (ti + 1);
                     next_kt = 0;
@@ -1015,7 +1031,7 @@ __device__ __forceinline__ int cta_row0_bm64() {
 //     in L2 right after Phase 1 `cluster.sync()` before Phase 2 starts).
 //   - Strict 0-ULP bit-identical to `qwen4_hc_combine_moe_gemm_mx_gatepre` +
 //     `qwen4_hc_prep_up` + `qwen4_hc_upmix_roof_t128_r4[_amax]`.
-template <bool kAmax, typename Shape = Qwen4FlashNextShape>
+template <bool kAmax, typename Shape = HcActiveShape>
 __device__ __forceinline__ void combine_inject_upmix_bm64_w4_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,

@@ -27,7 +27,13 @@
 
 namespace {
 
-template <typename Shape = Qwen4FlashNextShape>
+#ifdef QWEN4_MHC_35B
+using HcActiveShape = Qwen4MoeGeometry<2048, 512, 256, 8, 4, 256>;
+#else
+using HcActiveShape = Qwen4FlashNextShape;
+#endif
+
+template <typename Shape = HcActiveShape>
 struct HcBaseGeom {
     static constexpr int kHidden = Shape::kHidden;
     static constexpr int kStreams = Shape::kMhcStreams;
@@ -66,7 +72,7 @@ struct HcBaseGeom {
     static constexpr int kSmemBytes = kOffGate + kMoeRows * 4;
 };
 
-using HcDefaultG = HcBaseGeom<Qwen4FlashNextShape>;
+using HcDefaultG = HcBaseGeom<HcActiveShape>;
 
 constexpr int kHidden = HcDefaultG::kHidden;
 constexpr int kStreams = HcDefaultG::kStreams;
@@ -119,7 +125,11 @@ constexpr int kOffPerm = HcDefaultG::kOffPerm;
 constexpr int kOffWts = HcDefaultG::kOffWts;
 constexpr int kOffGate = HcDefaultG::kOffGate;
 constexpr int kSmemBytes = HcDefaultG::kSmemBytes;
+#ifdef QWEN4_MHC_35B
+static_assert(kSmemBytes == 80704, "dynamic smem minimum for 64-row 35B cluster kernels");
+#else
 static_assert(kSmemBytes == 96320, "dynamic smem minimum for 64-row cluster kernels");
+#endif
 
 template <int kMinBytes>
 __device__ __forceinline__ void check_dyn_smem() {

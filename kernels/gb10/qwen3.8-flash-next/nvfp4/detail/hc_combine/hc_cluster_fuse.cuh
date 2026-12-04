@@ -17,57 +17,68 @@
 // ============================================================================
 namespace hc_cluster_fuse {
 
-constexpr int kRank = Qwen4FlashNextShape::kMhcRank;
+constexpr int kRank = HcActiveShape::kMhcRank;
 constexpr int kBMF = 32;
 constexpr int kMoeRowsF = kBMF / kStreams;                     // 8 rows formed per CTA in PostPreMx
 constexpr int kBK1 = 64;                                       // 128 B/row (full L2 cache line per 8 lanes)
-constexpr int kSteps1 = kHidden / kBK1;                        // 40 K-steps
+constexpr int kSteps1 = kHidden / kBK1;                        // 40 or 32 K-steps
 constexpr int kSlots1 = 8;                                     // 8 producer threads/row x 8 slots = 64 rstd lanes
-constexpr int kNPad1 = ((kNTotal + 7) / 8) * 8;                // 328 (>= kNTotal=324, mult of 8)
+constexpr int kNPad1 = ((kNTotal + 7) / 8) * 8;                // 328 or 264 (mult of 8)
 constexpr int kRowBytes1 = kBK1 * 2;                           // 128 B
-constexpr int kSmemB1 = 2 * kNPad1 * kRowBytes1;               // 83,968 B (2 stages swz128)
+constexpr int kSmemB1 = 2 * kNPad1 * kRowBytes1;               // 83,968 B or 67,584 B (2 stages swz128)
 constexpr int kSmemA1 = 2 * kBMF * kRowBytes1;                 //  8,192 B (2 stages swz128)
-constexpr int kOffRstdF = kSmemB1 + kSmemA1;                   // 92,160 B (sRstd[32][4] persists across Phase 1->2)
-constexpr int kSmemBytesF = kOffRstdF + kBMF * kStreams * 4;   // 92,672 B (<= 101,376 B)
+constexpr int kPhase2EndF =
+    (kBMF * kRank * 2) + (3 * 256 * 64) + (kBMF * (kStreams * 64 * 2 + 16)) +
+    (kBMF * (64 * 2 + 16)) + ((kThreads / 32) * 4);
+constexpr int kOffRstdF =
+    (kSmemB1 + kSmemA1 > ((kPhase2EndF + 15) & ~15))
+        ? (kSmemB1 + kSmemA1)
+        : ((kPhase2EndF + 15) & ~15);
+constexpr int kSmemBytesF = kOffRstdF + kBMF * kStreams * 4;   // <= 92,672 B (<= 101,376 B)
 
-// Phase 1 epilogue / handoff (over idle sB1+sA1 [0 .. 92,160)):
-constexpr int kSmemQF = kBMF * kNTotal * 4;                    // 41,472 B ([0 .. 41,472))
-constexpr int kOffDownPartF = kSmemQF;                         // 41,472 B
-constexpr int kSmemDownPartF = kMoeRowsF * kRank * 2;          //  5,120 B ([41,472 .. 46,592))
-constexpr int kOffRstdSelfF = kOffDownPartF + kSmemDownPartF;  // 46,592 B
-constexpr int kSmemRstdSelfF = kBMF * 4;                       //    128 B ([46,592 .. 46,720))
+// Phase 1 epilogue / handoff (over idle sB1+sA1 [0 .. kOffRstdF)):
+constexpr int kSmemQF = kBMF * kNTotal * 4;                    // 41,472 B or 33,280 B
+constexpr int kOffDownPartF = kSmemQF;
+constexpr int kSmemDownPartF = kMoeRowsF * kRank * 2;          //  5,120 B or 4,096 B
+constexpr int kOffRstdSelfF = kOffDownPartF + kSmemDownPartF;
+constexpr int kSmemRstdSelfF = kBMF * 4;                       //    128 B
 
-// Phase 2 layout (over [0 .. 92,160); sRstd[32][4] remains at kOffRstdF = 92,160):
+// Phase 2 layout (over [0 .. kOffRstdF); sRstd[32][4] remains at kOffRstdF):
 constexpr int kBH2 = 64;
 constexpr int kBN2 = kBH2 * kStreams;                          // 256 (stream-major: c = s*64 + hl)
 constexpr int kBK2 = 32;
-constexpr int kKSteps2 = kRank / kBK2;                         // 10
-constexpr int kHTilesPerRank = (kHidden / kBH2) / kStreams;    // 10 disjoint H-tiles per CTA rank
+constexpr int kKSteps2 = kRank / kBK2;                         // 10 or 8
+constexpr int kHTilesPerRank = (kHidden / kBH2) / kStreams;    // 10 or 8 disjoint H-tiles per CTA rank
 constexpr int kStagesB2 = 3;
-constexpr int kSmemDownF = kBMF * kRank * 2;                   // 20,480 B ([0 .. 20,480), 10 slabs x 2,048 B swz64)
-constexpr int kOffB2F = kSmemDownF;                            // 20,480 B
+constexpr int kSmemDownF = kBMF * kRank * 2;                   // 20,480 B or 16,384 B
+constexpr int kOffB2F = kSmemDownF;
 constexpr int kStageB2F = kBN2 * (kBK2 * 2);                   // 16,384 B
-constexpr int kSmemB2F = kStagesB2 * kStageB2F;                // 49,152 B ([20,480 .. 69,632))
+constexpr int kSmemB2F = kStagesB2 * kStageB2F;                // 49,152 B
 constexpr int kHRow2 = kStreams * kBH2 * 2 + 16;               //    528 B (conflict-free 4B reads)
-constexpr int kOffHyperEpiF = kOffB2F + kSmemB2F;              // 69,632 B
-constexpr int kSmemHyperEpiF = kBMF * kHRow2;                  // 16,896 B ([69,632 .. 86,528))
+constexpr int kOffHyperEpiF = kOffB2F + kSmemB2F;
+constexpr int kSmemHyperEpiF = kBMF * kHRow2;                  // 16,896 B
 constexpr int kORow2 = kBH2 * 2 + 16;                          //    144 B (conflict-free 4B writes)
-constexpr int kOffOutEpiF = kOffHyperEpiF + kSmemHyperEpiF;    // 86,528 B
-constexpr int kSmemOutEpiF = kBMF * kORow2;                    //  4,608 B ([86,528 .. 91,136))
-constexpr int kOffWarpMaxF = kOffOutEpiF + kSmemOutEpiF;       // 91,136 B
-constexpr int kSmemWarpMaxF = (kThreads / 32) * 4;             //     64 B ([91,136 .. 91,200))
+constexpr int kOffOutEpiF = kOffHyperEpiF + kSmemHyperEpiF;
+constexpr int kSmemOutEpiF = kBMF * kORow2;                    //  4,608 B
+constexpr int kOffWarpMaxF = kOffOutEpiF + kSmemOutEpiF;
+constexpr int kSmemWarpMaxF = (kThreads / 32) * 4;             //     64 B
 
 // Last N rows keep `mixed` in L2 (normal store policy) so downstream FP8 quant
 // / gate kernels hit L2 warm without evicting active Phase-1/2 working sets.
 constexpr int kMixedTailKeepRows = 1200;
 
-static_assert(kSteps1 == 40 && kSteps1 % kSlots1 == 0, "Phase 1 K-steps and rstd slots");
+static_assert((kSteps1 == 40 || kSteps1 == 32) && kSteps1 % kSlots1 == 0,
+              "Phase 1 K-steps and rstd slots");
 static_assert(kOffRstdSelfF + kSmemRstdSelfF <= kOffRstdF, "Phase 1 handoff fits under sRstd");
 static_assert(kSmemDownF <= kOffDownPartF, "sDown gather disjoint from sDownPart and sRstdSelf");
 static_assert(kOffWarpMaxF + kSmemWarpMaxF <= kOffRstdF, "Phase 2 buffers disjoint from sRstd");
 static_assert(kOffB2F % 16 == 0 && kOffHyperEpiF % 16 == 0 && kOffOutEpiF % 16 == 0 && kOffRstdF % 16 == 0,
               "16-byte aligned SMEM regions");
+#ifdef QWEN4_MHC_35B
+static_assert(kSmemBytesF <= 92672 && kSmemBytesF <= 101376, "35B fits 1 CTA/SM on sm_121a");
+#else
 static_assert(kSmemBytesF == 92672 && kSmemBytesF <= 101376, "fits 1 CTA/SM on sm_121a");
+#endif
 
 __device__ __forceinline__ unsigned int swz128(int row, int col_bf16) {
     const int chunk = col_bf16 >> 3;
@@ -150,20 +161,23 @@ __device__ __forceinline__ void moe_form_rows_mx16_2w(
     const int my_perm = (lane < kTopk) ? m.token_to_perm[(size_t)t * kTopk + lane] : 0;
     const float my_w = (lane < kTopk) ? m.topk_weights[(size_t)t * kTopk + lane] : 0.0f;
 
+    constexpr int kHalfScaleWords = (kMxScalesPerRow / 4) / 2;
     uint32_t s_word[kTopk];
 #pragma unroll
     for (int k = 0; k < kTopk; ++k) {
         const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
-        s_word[k] = (lane < 10)
-                        ? reinterpret_cast<const uint32_t*>(m.slot_scales + sk * kMxScalesPerRow)[w_sub * 10 + lane]
+        s_word[k] = (lane < kHalfScaleWords)
+                        ? reinterpret_cast<const uint32_t*>(m.slot_scales + sk * kMxScalesPerRow)[w_sub * kHalfScaleWords + lane]
                         : 0u;
     }
 
     const int byte_shift = ((lane >> 1) & 3) * 8;
     const int base_h0 = w_sub * (kHidden / 2);
+    constexpr int kHalfCols = kHidden / 2;
+    constexpr int kHalfPasses = (kHalfCols + 511) / 512;
 #pragma unroll 1
-    for (int u = 0; u < 3; ++u) {
-        const bool active = (u < 2) || (lane < 16);
+    for (int u = 0; u < kHalfPasses; ++u) {
+        const bool active = ((u + 1) * 512 <= kHalfCols) || (lane < ((kHalfCols % 512) / 16));
         const int h0 = base_h0 + (u * 32 + lane) * 16;
         const int word_lane = u * 4 + (lane >> 3);
         Vec8 sh0, sh1, out0, out1;
@@ -216,11 +230,12 @@ __device__ __forceinline__ void moe_form_rows_mx16_2w(
 
     if ((reinterpret_cast<uintptr_t>(m.slots) & 127u) == 0u) {
         __syncwarp();
-        const size_t line_base = (size_t)(w_sub * 10 + lane) * 128;
+        constexpr int kHalfCacheLines = (kHidden / 2) / 128;
+        const size_t line_base = (size_t)(w_sub * kHalfCacheLines + lane) * 128;
 #pragma unroll
         for (int k = 0; k < kTopk; ++k) {
             const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
-            if (lane < 10) {
+            if (lane < kHalfCacheLines) {
                 const unsigned char* p = static_cast<const unsigned char*>(m.slots) + sk * kHidden + line_base;
                 asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
             }
@@ -359,11 +374,12 @@ __device__ __forceinline__ void load_b1(
     const int part8 = (mt & 7) * 8;  // 0, 8, ..., 56
     const unsigned int sb_slot = sbase + (unsigned int)(bslot * (kNPad1 * kRowBytes1));
     const __nv_bfloat16* src = wsrc + (size_t)n0 * kHidden + q * kBK1 + part8;
+    constexpr int kRankChunks32 = kRank / 32;
 #pragma unroll
-    for (int j = 0; j < 10; ++j) {
+    for (int j = 0; j < kRankChunks32; ++j) {
         const int n = n0 + j * 32;
         cp16_hint_u32(sb_slot + swz128(n, part8), src, true, pol_el);
-        if (j < 9 || n0 < 4) {
+        if (j < (kRankChunks32 - 1) || n0 < 4) {
             asm("add.s64 %0, %0, %1;" : "+l"(src) : "l"((long long)(32 * kHidden * sizeof(__nv_bfloat16))));
         }
     }
@@ -376,25 +392,27 @@ __device__ __forceinline__ void load_b1(
     cp_async_commit_f();
 }
 
-// Phase 1 Consumer Warps 8-15: 2 M-tiles x 4 N-quarters (10, 10, 10, 11 n8 frags),
+// Phase 1 Consumer Warps 8-15: 2 M-tiles x 4 N-quarters,
 // pure cp.async.cg + ldmatrix + mma_bf16 over pre-dequantized BF16 `folded`.
+constexpr int kBaseFragsF = (kRank / 4) / 8;
+
 template <bool kPreloadedB = false>
 __device__ __forceinline__ void multiply_rows_v2(
     unsigned int sbase,
     const __nv_bfloat16* __restrict__ folded,
     int s,
-    float (&acc)[11][4]) {
+    float (&acc)[kBaseFragsF + 1][4]) {
     const int mt = threadIdx.x - kProducers;  // 0..255
     const int mw = mt >> 5;                   // 0..7
     const int lane = mt & 31;
     const int wm = mw >> 2;                   // 0..1 (16-row slab)
-    const int wn = mw & 3;                    // 0..3 (80/80/80/88-col quarter)
+    const int wn = mw & 3;                    // 0..3 quarter
     const int n_base = wn * (kRank / 4);
     const __nv_bfloat16* wsrc = folded + (size_t)s * kNTotal * kHidden;
     const uint64_t pol_el = pol_evict_last_local();
 
 #pragma unroll
-    for (int f = 0; f < 11; ++f)
+    for (int f = 0; f < kBaseFragsF + 1; ++f)
 #pragma unroll
         for (int x = 0; x < 4; ++x) acc[f][x] = 0.0f;
 
@@ -419,7 +437,7 @@ __device__ __forceinline__ void multiply_rows_v2(
             const int ac = kk + (lane >> 4) * 8;
             ldsm_x4(a, sa_buf + swz128(ar, ac));
 #pragma unroll
-            for (int f = 0; f < 10; f += 2) {
+            for (int f = 0; f < kBaseFragsF; f += 2) {
                 const int bn = n_base + f * 8 + (lane & 7) + ((lane >> 4) << 3);
                 const int bc = kk + ((lane >> 3) & 1) * 8;
                 unsigned int r[4];
@@ -432,7 +450,7 @@ __device__ __forceinline__ void multiply_rows_v2(
                 const int bc = kk + ((lane >> 3) & 1) * 8;
                 unsigned int r0, r1;
                 ldsm_x2(r0, r1, sb_buf + swz128(bn, bc));
-                mma_bf16(acc[10], a, r0, r1);
+                mma_bf16(acc[kBaseFragsF], a, r0, r1);
             }
         }
     }
@@ -717,7 +735,7 @@ __device__ __forceinline__ void upmix_phase2_v2(
 
 // Complete Phase 1 -> SMEM/DSMEM handoff (3 cluster.sync()s) -> Phase 2 (0 cluster.sync()s).
 template <bool kInject, bool kL2Hint, bool kAmax, bool kPreloadedB = false, bool kPreloadedH = false,
-          typename Shape = Qwen4FlashNextShape>
+          typename Shape = HcActiveShape>
 __device__ __forceinline__ void prepare_and_upmix_tile_v2(
     unsigned char* smem,
     unsigned int sbase,
@@ -741,7 +759,7 @@ __device__ __forceinline__ void prepare_and_upmix_tile_v2(
     const int t0 = blockIdx.y * kBMF;
     const int tid = threadIdx.x;
     float* srstd = reinterpret_cast<float*>(smem + kOffRstdF);
-    float acc[11][4];
+    float acc[kBaseFragsF + 1][4];
     if (tid < kProducers) {
         const float r = produce_rows_v2<kInject, kL2Hint, kPreloadedH>(
             smem, op, s, t0, num_tokens, eps, pre_scale, pre_rh);
@@ -769,7 +787,7 @@ __device__ __forceinline__ void prepare_and_upmix_tile_v2(
         const float rs1 = srstd[row1 * kStreams + s];
         const int n_base = wn * (kRank / 4);
 #pragma unroll
-        for (int f = 0; f < 10; ++f) {
+        for (int f = 0; f < kBaseFragsF; ++f) {
             const int n = n_base + f * 8 + 2 * (lane & 3);
             *reinterpret_cast<float2*>(&sq[row0 * kNTotal + n]) =
                 make_float2(rs0 * acc[f][0], rs0 * acc[f][1]);
@@ -780,9 +798,9 @@ __device__ __forceinline__ void prepare_and_upmix_tile_v2(
             const int n = kRank + 2 * (lane & 3);
             if (n < kNTotal) {
                 *reinterpret_cast<float2*>(&sq[row0 * kNTotal + n]) =
-                    make_float2(rs0 * acc[10][0], rs0 * acc[10][1]);
+                    make_float2(rs0 * acc[kBaseFragsF][0], rs0 * acc[kBaseFragsF][1]);
                 *reinterpret_cast<float2*>(&sq[row1 * kNTotal + n]) =
-                    make_float2(rs1 * acc[10][2], rs1 * acc[10][3]);
+                    make_float2(rs1 * acc[kBaseFragsF][2], rs1 * acc[kBaseFragsF][3]);
             }
         }
     }

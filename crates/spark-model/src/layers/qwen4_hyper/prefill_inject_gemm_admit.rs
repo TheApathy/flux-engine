@@ -11,8 +11,10 @@
 use anyhow::Result;
 use spark_runtime::cublaslt::{GemmDtype, pinned_algo_config};
 
+#[cfg(test)]
 pub(super) const HIDDEN: usize = 2560;
 pub(super) const STREAMS: usize = 4;
+#[cfg(test)]
 pub(super) const RANK: usize = 320;
 
 /// cuBLASLt configurations (`[ALGO_ID, TILE_ID, SPLITK_NUM, REDUCTION_SCHEME,
@@ -36,16 +38,21 @@ pub(super) const MAX_VERIFIED_ROWS: usize = 8192;
 ///
 /// Callers with `ATLAS_QWEN4_PREFILL_HC_FUSED != 0` explicitly opt out of this
 /// parity gate before calling `gemm_order_verified`.
-pub(super) fn gemm_order_verified(rows: usize) -> Result<bool> {
+pub(super) fn gemm_order_verified_for(
+    hidden: usize,
+    streams: usize,
+    rank: usize,
+    rows: usize,
+) -> Result<bool> {
     if rows == 0 || rows > MAX_VERIFIED_ROWS || !rows.is_multiple_of(8) {
         return Ok(false);
     }
-    let n = (RANK + STREAMS) as u32;
+    let n = (rank + streams) as u32;
     let config = pinned_algo_config(
-        (HIDDEN * STREAMS) as u32,
+        (hidden * streams) as u32,
         n,
         n,
-        HIDDEN as u32,
+        hidden as u32,
         GemmDtype::Bf16,
         GemmDtype::F32,
         false,
@@ -65,6 +72,11 @@ pub(super) fn gemm_order_verified(rows: usize) -> Result<bool> {
         });
     }
     Ok(verified)
+}
+
+#[cfg(test)]
+pub(super) fn gemm_order_verified(rows: usize) -> Result<bool> {
+    gemm_order_verified_for(HIDDEN, STREAMS, RANK, rows)
 }
 
 #[cfg(test)]
