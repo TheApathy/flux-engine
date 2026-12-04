@@ -20,6 +20,47 @@ const EXPERTS: usize = 512;
 const COMPONENTS: usize = LAYERS * EXPERTS * 3 * 2;
 const PAYLOAD_BYTES: usize = 67_947_724_800;
 
+const QWEN4_35B_LAYERS: usize = 40;
+const QWEN4_35B_EXPERTS: usize = 256;
+const QWEN4_35B_COMPONENTS: usize = QWEN4_35B_LAYERS * QWEN4_35B_EXPERTS * 3 * 2;
+const QWEN4_35B_PAYLOAD_BYTES: usize = 18_119_393_280;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RoutedTargetGeometry {
+    FlashNext48x512,
+    Qwen435b40x256,
+}
+
+impl RoutedTargetGeometry {
+    const fn layers(self) -> usize {
+        match self {
+            Self::FlashNext48x512 => LAYERS,
+            Self::Qwen435b40x256 => QWEN4_35B_LAYERS,
+        }
+    }
+
+    const fn experts(self) -> usize {
+        match self {
+            Self::FlashNext48x512 => EXPERTS,
+            Self::Qwen435b40x256 => QWEN4_35B_EXPERTS,
+        }
+    }
+
+    const fn components(self) -> usize {
+        match self {
+            Self::FlashNext48x512 => COMPONENTS,
+            Self::Qwen435b40x256 => QWEN4_35B_COMPONENTS,
+        }
+    }
+
+    const fn payload_bytes(self) -> usize {
+        match self {
+            Self::FlashNext48x512 => PAYLOAD_BYTES,
+            Self::Qwen435b40x256 => QWEN4_35B_PAYLOAD_BYTES,
+        }
+    }
+}
+
 pub const ROUTED_GROUPS_ENV: &str = "ATLAS_FAST_LOAD_ROUTED_GROUPS";
 /// Opt-in sub-flag of [`ROUTED_GROUPS_ENV`]: allocate, register and claim every
 /// planned base before the first shard read instead of at each group's first
@@ -81,6 +122,7 @@ pub(super) struct RoutedBackingLoad {
     by_name: HashMap<String, (usize, usize)>,
     registry: Option<RoutedGroupRegistry>,
     copied: HashSet<String>,
+    payload_bytes: usize,
 }
 
 fn align(bytes: usize) -> Result<usize> {
@@ -90,7 +132,15 @@ fn align(bytes: usize) -> Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("routed group layout overflow"))
 }
 
-fn parse_member(meta: &TensorMeta) -> Result<Option<(usize, usize, RoutedProjection, bool)>> {
+struct ParsedRoutedMember {
+    geometry: RoutedTargetGeometry,
+    layer: usize,
+    expert: usize,
+    projection: RoutedProjection,
+    scale: bool,
+}
+
+fn parse_member(meta: &TensorMeta) -> Result<Option<ParsedRoutedMember>> {
     let Some(tail) = meta.name.strip_prefix(PREFIX) else {
         return Ok(None);
     };
@@ -108,10 +158,6 @@ fn parse_member(meta: &TensorMeta) -> Result<Option<(usize, usize, RoutedProject
     );
     let layer: usize = layer.parse().context("invalid grouped routed layer")?;
     let expert: usize = parts[0].parse().context("invalid grouped routed expert")?;
-    ensure!(
-        layer < LAYERS && expert < EXPERTS,
-        "grouped routed index out of range"
-    );
     let projection = match parts[1] {
         "gate_proj" => RoutedProjection::Gate,
         "up_proj" => RoutedProjection::Up,
@@ -119,21 +165,41 @@ fn parse_member(meta: &TensorMeta) -> Result<Option<(usize, usize, RoutedProject
         _ => anyhow::bail!("unsupported grouped routed projection"),
     };
     let scale = parts[2] == "weight_scale";
-    let (rows, cols) = if projection == RoutedProjection::Down {
-        (2560, 640)
-    } else {
-        (640, 2560)
-    };
-    let shape = vec![rows, cols / if scale { 16 } else { 2 }];
+    let divisor = if scale { 16 } else { 2 };
     let dtype = if scale {
         WeightDtype::FP8E4M3
     } else {
         WeightDtype::UInt8
     };
+    let fn_dims = if projection == RoutedProjection::Down {
+        (2560, 640 / divisor)
+    } else {
+        (640, 2560 / divisor)
+    };
+    let q35b_dims = if projection == RoutedProjection::Down {
+        (2048, 512 / divisor)
+    } else {
+        (512, 2048 / divisor)
+    };
+    let (geometry, dims) = if meta.shape.as_slice() == [fn_dims.0, fn_dims.1] {
+        (RoutedTargetGeometry::FlashNext48x512, fn_dims)
+    } else if meta.shape.as_slice() == [q35b_dims.0, q35b_dims.1] {
+        (RoutedTargetGeometry::Qwen435b40x256, q35b_dims)
+    } else {
+        (RoutedTargetGeometry::FlashNext48x512, fn_dims)
+    };
+    let shape = vec![dims.0, dims.1];
     ensure!(
         meta.shape == shape && meta.dtype == dtype && meta.len == shape[0] * shape[1],
         "unsupported grouped routed dtype/shape/length for '{}'",
         meta.name
+    );
+    ensure!(
+        (geometry == RoutedTargetGeometry::FlashNext48x512 && layer < LAYERS && expert < EXPERTS)
+            || (geometry == RoutedTargetGeometry::Qwen435b40x256
+                && layer < QWEN4_35B_LAYERS
+                && expert < QWEN4_35B_EXPERTS),
+        "grouped routed index out of range"
     );
     // Disallow alternate spellings that could map distinct names onto one slot.
     ensure!(
@@ -145,12 +211,18 @@ fn parse_member(meta: &TensorMeta) -> Result<Option<(usize, usize, RoutedProject
             ),
         "noncanonical grouped routed name"
     );
-    Ok(Some((layer, expert, projection, scale)))
+    Ok(Some(ParsedRoutedMember {
+        geometry,
+        layer,
+        expert,
+        projection,
+        scale,
+    }))
 }
 
 impl RoutedBackingLoad {
     pub(super) fn overhead_bytes(&self) -> usize {
-        self.groups.iter().map(|group| group.bytes).sum::<usize>() - PAYLOAD_BYTES
+        self.groups.iter().map(|group| group.bytes).sum::<usize>() - self.payload_bytes
     }
 
     /// Build a routed-group plan directly from already-parsed, already-filtered
@@ -202,11 +274,27 @@ impl RoutedBackingLoad {
         let mut by_name = HashMap::new();
         let mut slots = HashSet::new();
         let mut payload = 0usize;
+        let mut expected_geometry: Option<RoutedTargetGeometry> = None;
         for (shard, tensors) in inventories {
             for meta in tensors {
-                let Some((layer, expert, projection, scale)) = parse_member(meta)? else {
+                let Some(ParsedRoutedMember {
+                    geometry,
+                    layer,
+                    expert,
+                    projection,
+                    scale,
+                }) = parse_member(meta)?
+                else {
                     continue;
                 };
+                if let Some(prev) = expected_geometry {
+                    ensure!(
+                        prev == geometry,
+                        "mixed routed target geometries in grouped inventory"
+                    );
+                } else {
+                    expected_geometry = Some(geometry);
+                }
                 ensure!(
                     slots.insert((layer, expert, projection, scale)),
                     "duplicate grouped routed slot"
@@ -265,8 +353,14 @@ impl RoutedBackingLoad {
                 });
             }
         }
+        let Some(geometry) = expected_geometry else {
+            anyhow::bail!("grouping requires complete canonical target routed NVFP4 inventory");
+        };
+        let fn_ok = slots.len() == COMPONENTS && payload == PAYLOAD_BYTES;
+        let q35b_ok = slots.len() == QWEN4_35B_COMPONENTS && payload == QWEN4_35B_PAYLOAD_BYTES;
         ensure!(
-            slots.len() == COMPONENTS && payload == PAYLOAD_BYTES,
+            (geometry == RoutedTargetGeometry::FlashNext48x512 && fn_ok)
+                || (geometry == RoutedTargetGeometry::Qwen435b40x256 && q35b_ok),
             "grouping requires complete canonical target routed NVFP4 inventory"
         );
         // Native-MTP tensors keep their individual allocations: the MTP layer
@@ -290,6 +384,7 @@ impl RoutedBackingLoad {
             by_name,
             registry: Some(RoutedGroupRegistry::default()),
             copied: HashSet::new(),
+            payload_bytes: geometry.payload_bytes(),
         })
     }
 

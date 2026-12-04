@@ -3,9 +3,10 @@
 //! Structural cross-pass FFI wrappers (`HCWorkspaceEntry`, `HCCrossPassMixer`,
 //! `dflash_bridges`, `LoopCD-Hidden`, and `LoopCD-Logits`) around `csrc/loop_adapter_ops.cu`.
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use spark_runtime::gpu::DevicePtr;
 
+#[cfg(atlas_loop_ops)]
 use super::ops::{check_cuda, launch_low_rank_add};
 use super::{CrossPassMixerWeights, DflashBridgeWeights, LoopScratch, WorkspaceEntryWeights};
 
@@ -88,9 +89,9 @@ pub fn run_workspace_entry(
         "workspace_entry rows={rows} exceeds scratch {}",
         scratch.max_rows
     );
-    let width = hc_count * hidden_size;
     #[cfg(atlas_loop_ops)]
     {
+        let width = hc_count * hidden_size;
         // SAFETY: All pointers are allocated in `LoopScratch` and `WorkspaceEntryWeights` for `rows <= max_rows`.
         let rc = unsafe {
             atlas_loop_workspace_entry_prep_bf16(
@@ -109,27 +110,37 @@ pub fn run_workspace_entry(
             )
         };
         check_cuda(rc, "atlas_loop_workspace_entry_prep_bf16")?;
+        launch_low_rank_add(
+            scratch.cat_8h_bf16,
+            entry.entry_a_f32,
+            entry.entry_b_f32,
+            scratch.tmp_rank_f32,
+            x_out,
+            rows,
+            2 * width,
+            width,
+            entry.rank,
+            2 * width,
+            width,
+            gm_eff,
+            stream,
+        )
     }
     #[cfg(not(atlas_loop_ops))]
     {
-        let _ = (m_prev, anchor, gs_eff);
-        bail!("loop adapter CUDA kernels require a CUDA build");
+        let _ = (
+            entry,
+            m_prev,
+            anchor,
+            x_out,
+            hidden_size,
+            hc_count,
+            gs_eff,
+            gm_eff,
+            stream,
+        );
+        bail!("loop adapter CUDA kernels require a CUDA build")
     }
-    launch_low_rank_add(
-        scratch.cat_8h_bf16,
-        entry.entry_a_f32,
-        entry.entry_b_f32,
-        scratch.tmp_rank_f32,
-        x_out,
-        rows,
-        2 * width,
-        width,
-        entry.rank,
-        2 * width,
-        width,
-        gm_eff,
-        stream,
-    )
 }
 
 /// Execute `HCCrossPassMixer` (`(x_inout, m_prev) -> x_inout [rows, 4*H]`).
@@ -151,9 +162,9 @@ pub fn run_cross_pass_mixer(
         "cross_pass_mixer rows={rows} exceeds scratch {}",
         scratch.max_rows
     );
-    let width = hc_count * hidden_size;
     #[cfg(atlas_loop_ops)]
     {
+        let width = hc_count * hidden_size;
         // SAFETY: `scratch.cat_8h_bf16` covers `8*H >= 4*H` per row for `u_out_bf16`.
         let rc = unsafe {
             atlas_loop_cross_pass_mixer_prep_bf16(
@@ -170,27 +181,36 @@ pub fn run_cross_pass_mixer(
             )
         };
         check_cuda(rc, "atlas_loop_cross_pass_mixer_prep_bf16")?;
+        launch_low_rank_add(
+            scratch.cat_8h_bf16,
+            mixer.mix_a_f32,
+            mixer.mix_b_f32,
+            scratch.tmp_rank_f32,
+            x_inout,
+            rows,
+            width,
+            width,
+            mixer.rank,
+            width,
+            width,
+            g_eff,
+            stream,
+        )
     }
     #[cfg(not(atlas_loop_ops))]
     {
-        let _ = (m_prev, dk_eff);
-        bail!("loop adapter CUDA kernels require a CUDA build");
+        let _ = (
+            mixer,
+            m_prev,
+            x_inout,
+            hidden_size,
+            hc_count,
+            dk_eff,
+            g_eff,
+            stream,
+        );
+        bail!("loop adapter CUDA kernels require a CUDA build")
     }
-    launch_low_rank_add(
-        scratch.cat_8h_bf16,
-        mixer.mix_a_f32,
-        mixer.mix_b_f32,
-        scratch.tmp_rank_f32,
-        x_inout,
-        rows,
-        width,
-        width,
-        mixer.rank,
-        width,
-        width,
-        g_eff,
-        stream,
-    )
 }
 
 /// Apply `dflash_bridges.layer_{lid}` (`tap += (RMSNorm(tap) @ proj_a^T) @ proj_b^T`) in-place on `tap_bf16 [rows, H]`.
@@ -222,26 +242,27 @@ pub fn run_dflash_bridge(
             )
         };
         check_cuda(rc, "atlas_loop_dflash_bridge_norm_bf16")?;
+        launch_low_rank_add(
+            scratch.cat_8h_bf16,
+            bridge.proj_a_f32,
+            bridge.proj_b_f32,
+            scratch.tmp_rank_f32,
+            tap_bf16,
+            rows,
+            hidden_size,
+            hidden_size,
+            bridge.rank,
+            hidden_size,
+            hidden_size,
+            1.0,
+            stream,
+        )
     }
     #[cfg(not(atlas_loop_ops))]
     {
-        bail!("loop adapter CUDA kernels require a CUDA build");
+        let _ = (bridge, tap_bf16, hidden_size, stream);
+        bail!("loop adapter CUDA kernels require a CUDA build")
     }
-    launch_low_rank_add(
-        scratch.cat_8h_bf16,
-        bridge.proj_a_f32,
-        bridge.proj_b_f32,
-        scratch.tmp_rank_f32,
-        tap_bf16,
-        rows,
-        hidden_size,
-        hidden_size,
-        bridge.rank,
-        hidden_size,
-        hidden_size,
-        1.0,
-        stream,
-    )
 }
 
 /// Apply `LoopCD-Hidden` in-place on `hidden_bf16 [rows, width]`.

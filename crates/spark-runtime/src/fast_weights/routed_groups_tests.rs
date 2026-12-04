@@ -624,6 +624,7 @@ fn tiny_load(count: usize) -> RoutedBackingLoad {
         by_name,
         registry: Some(RoutedGroupRegistry::default()),
         copied: HashSet::new(),
+        payload_bytes: PAYLOAD_BYTES,
     }
 }
 
@@ -850,5 +851,77 @@ fn native_mtp_experts_beside_the_target_inventory_are_never_planned_or_given_a_d
         "an MTP tensor never allocates or claims a group"
     );
     assert!(gpu.claimed.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn qwen4_35b_40x256_inventory_plans_and_rejects_mixed_geometry() -> Result<()> {
+    fn q35b_tensor(
+        layer: usize,
+        expert: usize,
+        projection: RoutedProjection,
+        scale: bool,
+    ) -> TensorMeta {
+        let (rows, cols) = if projection == RoutedProjection::Down {
+            (2048, 512)
+        } else {
+            (512, 2048)
+        };
+        let shape = vec![rows, cols / if scale { 16 } else { 2 }];
+        TensorMeta {
+            name: format!(
+                "{PREFIX}{layer}.mlp.experts.{expert}.{}.{}",
+                projection.name(),
+                if scale { "weight_scale" } else { "weight" }
+            ),
+            len: shape[0] * shape[1],
+            shape,
+            abs_offset: 0,
+            dtype: if scale {
+                WeightDtype::FP8E4M3
+            } else {
+                WeightDtype::UInt8
+            },
+        }
+    }
+
+    assert!(parse_member(&q35b_tensor(39, 255, RoutedProjection::Gate, false))?.is_some());
+    assert!(parse_member(&q35b_tensor(40, 0, RoutedProjection::Gate, false)).is_err());
+    assert!(parse_member(&q35b_tensor(0, 256, RoutedProjection::Gate, false)).is_err());
+
+    let build_q35b = || {
+        let mut tensors = Vec::with_capacity(QWEN4_35B_COMPONENTS);
+        let mut offset = 0u64;
+        for layer in 0..QWEN4_35B_LAYERS {
+            for projection in [
+                RoutedProjection::Gate,
+                RoutedProjection::Up,
+                RoutedProjection::Down,
+            ] {
+                for expert in 0..QWEN4_35B_EXPERTS {
+                    for scale in [false, true] {
+                        let mut meta = q35b_tensor(layer, expert, projection, scale);
+                        meta.abs_offset = offset;
+                        offset += meta.len as u64;
+                        tensors.push(meta);
+                    }
+                }
+            }
+        }
+        tensors
+    };
+    let load = RoutedBackingLoad::from_inventories(vec![(
+        PathBuf::from("q35b.safetensors"),
+        build_q35b(),
+    )])?;
+    assert_eq!(load.by_name.len(), QWEN4_35B_COMPONENTS);
+    assert_eq!(load.payload_bytes, QWEN4_35B_PAYLOAD_BYTES);
+
+    let mut mixed = build_q35b();
+    mixed[0] = tensor(0, 0, RoutedProjection::Gate, false);
+    assert!(
+        RoutedBackingLoad::from_inventories(vec![(PathBuf::from("mixed.safetensors"), mixed)])
+            .is_err()
+    );
     Ok(())
 }

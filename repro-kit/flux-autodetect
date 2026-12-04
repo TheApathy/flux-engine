@@ -908,6 +908,7 @@ def find_companion_drafter(
         and default_profile.get("kind") == "dflash2"
         and req_spec in ("", "dflash", "dflash2")
         and req_conc <= 16
+        and os.environ.get("FLUX_PRECISION", "").strip().lower() != "bf16"
     )
     prefer_dflash = req_spec in ("dflash", "dflash2") or flash_next_default_dflash2
 
@@ -1299,6 +1300,9 @@ def _discrete_vram_tier_label(per_gpu_vram_gib: float) -> str:
     return f"{int(round(per_gpu_vram_gib))}gb"
 
 
+_NVIDIA_SMI_PROBE_CACHE: Dict[Tuple[Any, Any], str] = {}
+
+
 def detect_hardware_topology() -> Dict[str, Any]:
     """
     Auto-detect GPU count, SM compute capability, and discrete VRAM vs Unified Memory (UMA)
@@ -1325,30 +1329,35 @@ def detect_hardware_topology() -> Dict[str, Any]:
     compute_caps: List[str] = []
     vram_mib_per_gpu: List[int] = []
 
-    if shutil.which("nvidia-smi"):
-        try:
-            smi = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
-                text=True,
-                stderr=subprocess.DEVNULL,
-                timeout=4,
-            ).strip()
-            if smi:
-                for row in smi.splitlines():
-                    if not row.strip():
-                        continue
-                    parts = [p.strip() for p in row.split(",")]
-                    gpu_count += 1
-                    if len(parts) > 0:
-                        gpu_names.append(parts[0])
-                    if len(parts) > 1:
-                        mib = _parse_mib_value(parts[1])
-                        if mib is not None:
-                            vram_mib_per_gpu.append(mib)
-                    if len(parts) > 2 and parts[2]:
-                        compute_caps.append(parts[2])
-        except Exception:
-            pass
+    cache_key = (subprocess.check_output, shutil.which)
+    smi = _NVIDIA_SMI_PROBE_CACHE.get(cache_key)
+    if smi is None:
+        smi = ""
+        if shutil.which("nvidia-smi"):
+            try:
+                smi = subprocess.check_output(
+                    ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap", "--format=csv,noheader,nounits"],
+                    text=True,
+                    stderr=subprocess.DEVNULL,
+                    timeout=4,
+                ).strip()
+            except Exception:
+                smi = ""
+        _NVIDIA_SMI_PROBE_CACHE[cache_key] = smi
+    if smi:
+        for row in smi.splitlines():
+            if not row.strip():
+                continue
+            parts = [p.strip() for p in row.split(",")]
+            gpu_count += 1
+            if len(parts) > 0:
+                gpu_names.append(parts[0])
+            if len(parts) > 1:
+                mib = _parse_mib_value(parts[1])
+                if mib is not None:
+                    vram_mib_per_gpu.append(mib)
+            if len(parts) > 2 and parts[2]:
+                compute_caps.append(parts[2])
 
     cc = compute_caps[0] if compute_caps else ("12.1" if gpu_count == 0 else "")
     name_first = (gpu_names[0] if gpu_names else "").lower()
@@ -2415,11 +2424,6 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
         or os.environ.get("FLUX_SPEC_MODE", "").strip().lower() in ("none", "off", "0", "false")
         or os.environ.get("FLUX_DISABLE_SPECULATION", "").strip().lower() in ("1", "true", "yes")
         or os.environ.get("ATLAS_DISABLE_SPECULATION", "").strip().lower() in ("1", "true", "yes")
-        or (
-            os.environ.get("FLUX_PRECISION", "").strip().lower() == "bf16"
-            and os.environ.get("FLUX_SPEC_MODE", "").strip() == ""
-            and not env_draft_raw
-        )
         or (profile is not None and profile["speculation"] == "none")
     )
     explicit_external_draft = bool(env_draft_raw and env_draft_raw not in ("none", "off", "0", "false"))
@@ -2463,6 +2467,7 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
         and requested_concurrency <= dflash2_auto_max_c
         and not explicit_external_draft
         and not spec_disabled_env
+        and os.environ.get("FLUX_PRECISION", "").strip().lower() != "bf16"
     )
     gamma_env_raw = os.environ.get("FLUX_GAMMA", "").strip()
     gamma_override = int(gamma_env_raw) if gamma_env_raw.isdigit() and int(gamma_env_raw) > 0 else None
@@ -3298,13 +3303,13 @@ def build_launch_plan(
                 "ATLAS_QWEN4_FP8_PAD128": "1",
                 "ATLAS_QWEN4_SEQSTATE": "1",
                 "ATLAS_QWEN4_K16_EXACT": "1",
-                "ATLAS_QWEN4_PREFILL_FAST_PROJ": "0" if is_qwen4_35b_bf16_mode else "all",
-                "ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8": "ssm,attn",
+                "ATLAS_QWEN4_PREFILL_FAST_PROJ": "all",
+                "ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8": "0" if is_qwen4_35b_bf16_mode else "ssm,attn",
                 "ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SCALE": "tensor",
                 "ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SHARED_ACT": "1",
                 "ATLAS_QWEN4_FAST_PROJ_NVFP4": "all" if is_qwen4_35b_nvfp4 else "0",
-                "ATLAS_QWEN4_PREFILL_FP8_ACT_AMAX_FUSED": "1",
-                "ATLAS_QWEN4_PREFILL_OPROJ_AMAX_FUSED": "1",
+                "ATLAS_QWEN4_PREFILL_FP8_ACT_AMAX_FUSED": "0" if is_qwen4_35b_bf16_mode else "1",
+                "ATLAS_QWEN4_PREFILL_OPROJ_AMAX_FUSED": "0" if is_qwen4_35b_bf16_mode else "1",
                 "ATLAS_QWEN4_PREFILL_BA_GEMM": "1",
                 "ATLAS_QWEN4_PREFILL_BA_FUSED_ACT": "1",
                 "ATLAS_QWEN4_PREFILL_BA_NVFP4": "1" if is_qwen4_35b_nvfp4 else "0",
@@ -3320,20 +3325,20 @@ def build_launch_plan(
                 "ATLAS_QWEN4_PREFILL_HC_FUSED": "2",
                 "ATLAS_QWEN4_PREFILL_HC_FUSED_PREP": "1",
                 "ATLAS_QWEN4_PREFILL_MHC_FUSED": "inject,cross,combine,nostage,upmix,injgemm,postpre",
-                "ATLAS_QWEN4_PREFILL_MHC_GATEPRE": "1",
+                "ATLAS_QWEN4_PREFILL_MHC_GATEPRE": "0" if is_qwen4_35b_bf16_mode else "1",
                 "ATLAS_QWEN4_PREFILL_MHC_ROOF": "t128",
                 "ATLAS_QWEN4_PREFILL_MHC_BM64_UPMIX": "1",
                 "ATLAS_QWEN4_PREFILL_MHC_BM64_COMBINE": "1",
-                "ATLAS_QWEN4_PREFILL_MHC_BM64_MXFP8": "bm64",
+                "ATLAS_QWEN4_PREFILL_MHC_BM64_MXFP8": "0" if is_qwen4_35b_bf16_mode else "bm64",
                 "ATLAS_QWEN4_PREFILL_MHC_W4A4_GATE": "1" if is_qwen4_35b_nvfp4 else "0",
-                "ATLAS_QWEN4_PREFILL_MHC_MXFP8_WEIGHT_CACHE": "1",
+                "ATLAS_QWEN4_PREFILL_MHC_MXFP8_WEIGHT_CACHE": "0" if is_qwen4_35b_bf16_mode else "1",
                 "ATLAS_QWEN4_PREFILL_MHC_NVFP4_PROJ": "1" if is_qwen4_35b_nvfp4 else "0",
-                "ATLAS_QWEN4_PREFILL_UPMIX_MXFP8_FUSED": "1",
+                "ATLAS_QWEN4_PREFILL_UPMIX_MXFP8_FUSED": "0" if is_qwen4_35b_bf16_mode else "1",
                 "ATLAS_QWEN4_PREFILL_QSA": "1",
                 "ATLAS_QWEN4_PREFILL_QSA_V2": "1",
-                "ATLAS_QWEN4_PREFILL_QSA_FP8": "qkpv",
-                "ATLAS_QWEN4_PREFILL_QSA_E4M3_OUT": "1",
-                "ATLAS_QWEN4_PREFILL_QSA_E4M3_2CTA": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_FP8": "0" if is_qwen4_35b_bf16_mode else "qkpv",
+                "ATLAS_QWEN4_PREFILL_QSA_E4M3_OUT": "0" if is_qwen4_35b_bf16_mode else "1",
+                "ATLAS_QWEN4_PREFILL_QSA_E4M3_2CTA": "0" if is_qwen4_35b_bf16_mode else "1",
                 "ATLAS_QWEN4_PREFILL_QSA_PIPE": "1",
                 "ATLAS_QWEN4_PREFILL_QSA_KEY_GEMM": "1",
                 "ATLAS_QWEN4_PREFILL_QSA_TILE": "1",
@@ -3344,7 +3349,7 @@ def build_launch_plan(
                 "ATLAS_QWEN4_PREFILL_QSA_IQ_NVFP4": "1" if is_qwen4_35b_nvfp4 else "0",
                 "ATLAS_QWEN4_PREFILL_QSA_IQ_W4A4": "1" if is_qwen4_35b_nvfp4 else "0",
                 "ATLAS_QWEN4_PREFILL_QSA_IQ_OVERLAP": "auto",
-                "ATLAS_QWEN4_PREFILL_QSA_SCORE_FP8": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_SCORE_FP8": "0" if is_qwen4_35b_bf16_mode else "1",
                 "ATLAS_QWEN4_PREFILL_QSA_SCORE_BF16": "1",
                 "ATLAS_QWEN4_QSA_PREFILL_KBC64": "1",
                 "ATLAS_QWEN4_PREFILL_GDN_TC": "1",
@@ -3482,24 +3487,56 @@ def build_launch_plan(
                 }
             )
         elif is_qwen4_35b_bf16_mode:
-            # 16-bit BF16 precision tier (FLUX_PRECISION=bf16 or FLUX_MODE=exact):
-            # 16-bit BF16 cuBLASLt prefill + exact BF16 target LM head (+ decode-only
-            # BF16 GDN/QSA/Shared/Router arms when single-stream target-only).
+            # 16-bit BF16 upper-bound Tensor-Core tier (FLUX_PRECISION=bf16 or FLUX_MODE=exact):
+            # 100% 16-bit BF16 cuBLASLt dense projections + BF16 Flash-Attention/QSA +
+            # BF16 V7 Compact MoE Tensor Cores (zero FP8/MXFP8/W4A8/W4A4 activation quant).
             env_vars.update(
                 {
-                    "ATLAS_QWEN4_PREFILL_HC_EXACT": "0",
-                    "ATLAS_QWEN4_ATTN_PREFILL_BATCH": "1",
-                    "ATLAS_QWEN4_SSM_PREFILL_BATCH": "1",
-                    "ATLAS_NVFP4_MOE_WORKLIST": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_BATCH": "1",
+                    "ATLAS_QWEN4_PREFILL_HC_EXACT": "1",
+                    "ATLAS_QWEN4_PLE_PREFILL_COMBINE": "1",
+                    "ATLAS_QWEN4_PREFILL_SSM_EXACT": "1",
+                    "ATLAS_QWEN4_PREFILL_SSM_GRID32": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_CORE16": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_CORE32": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_DEVICE16": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_FLASH": "2",
+                    "ATLAS_QWEN4_PREFILL_ATTN_FULLROW": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_GQA": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_HC16": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_O16": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED": "1",
+                    "ATLAS_QWEN4_PREFILL_ATTN_QKV16": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_COMPACT": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_COMPACT_T": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2": "8",
+                    "ATLAS_QWEN4_PREFILL_FAKEQUANT": "v7",
+                    "ATLAS_QWEN4_PREFILL_MOE_FUSED_SORT_PLAN": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_SORT_PLAN_FUSED": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_STATUS_ASYNC": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_TOPK_WARP": "1",
+                    "ATLAS_QWEN4_PREFILL_MOE_SLOT_BF16_FUSED": "0",
+                    "ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8": "0",
+                    "ATLAS_QWEN4_PREFILL_MOE_W4A8": "0",
+                    "ATLAS_QWEN4_PREFILL_SHARED_V7": "1",
+                    "ATLAS_QWEN4_PREFILL_SHARED_W4A8": "0",
+                    "ATLAS_QWEN4_PREFILL_MOE_W4A4": "0",
+                    "ATLAS_QWEN4_PREFILL_SHARED_W4A4": "0",
+                    "ATLAS_QWEN4_PREFILL_ROUTER_W4A4": "0",
+                    "ATLAS_QWEN4_PREFILL_ROUTER_GEMM_PIPE": "1",
+                    "ATLAS_QWEN4_PREFILL_ROUTER_PIPE": "1",
                     "ATLAS_QWEN4_RELEASE_BF16_QKVZ": "0",
-                    "ATLAS_QWEN4_TARGET_LMHEAD_MODE": "bf16",
                 }
             )
+            if mode_key == "exact":
+                env_vars["ATLAS_QWEN4_TARGET_LMHEAD_MODE"] = "bf16"
         else:
-            # Official FP8 checkpoint tier: 8-bit FP8 Tensor Core prefill (FAST_PROJ_FP8 +
-            # Compact MoE W4A8 with 4-bit W4A4 disabled) + exact BF16 target LM head.
+            # Official FP8 checkpoint upper-bound tier: 8-bit FP8 Tensor Core prefill
+            # (cached FAST_PROJ_FP8=all + Compact MoE W4A8 with 4-bit W4A4 disabled) + BF16 LM head.
             env_vars.update(
                 {
+                    "ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE": "1",
                     "ATLAS_QWEN4_PREFILL_MOE_BATCH": "1",
                     "ATLAS_QWEN4_PREFILL_HC_EXACT": "1",
                     "ATLAS_QWEN4_PLE_PREFILL_COMBINE": "1",
@@ -4458,7 +4495,11 @@ def build_launch_plan(
             model_info.get("quant") or model_info.get("quantization") or ""
         ).upper()
         routed_groups_refused_spec = (
-            kt != "qwen3.8-flash-next"
+            kt not in ("qwen3.8-flash-next", "qwen4-35b-a3b")
+            or (
+                kt == "qwen4-35b-a3b"
+                and str((custom_env or {}).get("FLUX_PRECISION") or os.environ.get("FLUX_PRECISION") or "").strip().lower() == "bf16"
+            )
             or (model_quant != "" and model_quant != "NVFP4")
             or _cli_bool_flag_enabled(extra_args, "--self-speculative")
             or _cli_bool_flag_enabled(extra_args, "--ngram-speculative")
@@ -4803,12 +4844,6 @@ def build_launch_plan(
         or str(env_vars.get("FLUX_DISABLE_SPECULATION", "")).lower() in ("1", "true", "yes")
         or str(env_vars.get("FLUX_SPEC_MODE") or os.environ.get("FLUX_SPEC_MODE") or "").strip().lower() in ("none", "off", "0", "false")
         or draft_override in ("none", "off", "0", "false")
-        or (
-            kt == "qwen4-35b-a3b"
-            and is_qwen4_35b_bf16_mode
-            and str(env_vars.get("FLUX_SPEC_MODE") or os.environ.get("FLUX_SPEC_MODE") or "").strip() == ""
-            and not draft_override
-        )
         or serial_concurrency_only
         or wide_concurrency_target_only
         or (profile is not None and profile["speculation"] == "none")
@@ -4822,6 +4857,7 @@ def build_launch_plan(
         and ep_size == 1
         and pp_size == 1
     ):
+        env_vars.setdefault("ATLAS_QWEN4_TARGET_LMHEAD_MODE", "bf16")
         _bf16_arms = ["QWEN4_GDN_BF16", "QWEN4_ATTN_BF16", "QWEN4_ROUTER_BF16"]
         if qwen4_35b_quant != "FP8":
             _bf16_arms.append("QWEN4_SHARED_BF16")

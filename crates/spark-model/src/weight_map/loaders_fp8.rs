@@ -76,6 +76,78 @@ pub fn load_fp8_block_scaled_as_fp8weight(
 /// Two-phase: (1) find global max, (2) per-group E2M1 quantization.
 /// Halves weight bandwidth vs FP8 (0.5 bytes/weight + group scales vs 1 byte/weight).
 /// Called once at model load time (not on the hot path).
+/// Stream-pipelined variant of [`quantize_to_nvfp4`] reusing a caller-owned
+/// 4-byte `max_buf` on `stream` and omitting the trailing `synchronize(stream)`
+/// so back-to-back expert projections pipeline without per-expert alloc/free
+/// or extra stream drains. Caller must synchronize `stream` before freeing
+/// `bf16_weight` or `max_buf`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn quantize_to_nvfp4_with_max_buf(
+    bf16_weight: &DenseWeight,
+    max_buf: DevicePtr,
+    n: usize,
+    k: usize,
+    gpu: &dyn GpuBackend,
+    absmax_kernel: spark_runtime::gpu::KernelHandle,
+    quantize_kernel: spark_runtime::gpu::KernelHandle,
+    stream: u64,
+) -> Result<QuantizedWeight> {
+    use spark_runtime::kernel_args::KernelLaunch;
+
+    let total = n * k;
+    gpu.memset(max_buf, 0, 4)?;
+    let grid1 = (total / 256).clamp(1, 1024) as u32;
+    KernelLaunch::new(gpu, absmax_kernel)
+        .grid([grid1, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(bf16_weight.weight)
+        .arg_ptr(max_buf)
+        .arg_u32(total as u32)
+        .launch(stream)?;
+
+    gpu.synchronize(stream)?;
+    let mut max_bytes = [0u8; 4];
+    gpu.copy_d2h(max_buf, &mut max_bytes)?;
+    let global_max = f32::from_le_bytes(max_bytes);
+    let scale2 = if global_max > 0.0 {
+        global_max / (6.0 * 448.0)
+    } else {
+        1.0
+    };
+
+    let packed_buf = gpu.alloc(n * k / 2)?;
+    let scale_buf = match gpu.alloc(n * k / 16) {
+        Ok(ptr) => ptr,
+        Err(err) => {
+            let _ = gpu.free(packed_buf);
+            return Err(err);
+        }
+    };
+    if let Err(err) = KernelLaunch::new(gpu, quantize_kernel)
+        .grid([n as u32, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(bf16_weight.weight)
+        .arg_ptr(packed_buf)
+        .arg_ptr(scale_buf)
+        .arg_f32(scale2)
+        .arg_u32(n as u32)
+        .arg_u32(k as u32)
+        .launch(stream)
+    {
+        let _ = gpu.synchronize(stream);
+        let _ = gpu.free(packed_buf);
+        let _ = gpu.free(scale_buf);
+        return Err(err);
+    }
+
+    Ok(QuantizedWeight {
+        weight: packed_buf,
+        weight_scale: scale_buf,
+        weight_scale_2: scale2,
+        input_scale: DevicePtr::NULL,
+    })
+}
+
 pub(crate) fn quantize_to_nvfp4(
     bf16_weight: &DenseWeight,
     n: usize,

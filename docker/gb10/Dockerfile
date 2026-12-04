@@ -199,7 +199,7 @@ RUN chmod 0755 \
 WORKDIR /opt/flux
 EXPOSE 8899
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=150s --retries=3 \
+HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -sf http://127.0.0.1:${FLUX_PORT:-8899}/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/flux"]

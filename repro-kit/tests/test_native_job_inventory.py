@@ -281,7 +281,8 @@ class SourceIntegrationTests(unittest.TestCase):
         original = [normalize_rustfmt(cmd) for cmd in self.original['model_commands']]
         updated = [normalize_rustfmt(cmd) for cmd in re.findall(pattern, self.source(name), re.S)]
         self.assertEqual(len(original), 5)
-        self.assertEqual(original, updated)
+        self.assertEqual(len(updated), 6)
+        self.assertEqual(original, updated[:5])
         name = 'crates/atlas-kernels/build_target.rs'
         old = normalize_rustfmt(self.original['atlas_arguments'])
         new = normalize_rustfmt(self.source(name).split('let ieee =', 1)[1].split('let mut command =', 1)[0])
@@ -297,10 +298,11 @@ class SourceIntegrationTests(unittest.TestCase):
         for source, output, role in [('bridge_cu', 'bridge_o', 'nvcc'),
                 ('bridge_f16_cu', 'bridge_f16_o', 'nvcc'),
                 ('bridge_f16_nf8_cu', 'bridge_f16_nf8_o', 'nvcc'),
-                ('shim_cpp', 'shim_o', 'cxx'), ('fi_cu', 'fi_o', 'nvcc')]:
+                ('shim_cpp', 'shim_o', 'cxx'), ('fi_cu', 'fi_o', 'nvcc'),
+                ('loop_cu', 'loop_o', 'nvcc')]:
             self.assertIn(f'run_native( &{source}, &{output}, "{role}",', compact)
-        self.assertEqual(len(re.findall(r'^\s+run_native\(\s*$', text, re.M)), 5)
-        self.assertEqual(text.count('Command::new("ar")'), 2)
+        self.assertEqual(len(re.findall(r'^\s+run_native\(\s*$', text, re.M)), 6)
+        self.assertEqual(text.count('Command::new("ar")'), 3)
         wrapper = text.split('fn run_native(', 1)[1].split('fn compiler_with_', 1)[0]
         self.assertLess(wrapper.index('prepare('), wrapper.index('run(cmd, what)'))
         self.assertLess(wrapper.index('run(cmd, what)'), wrapper.index('finish('))

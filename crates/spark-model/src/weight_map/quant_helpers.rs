@@ -430,6 +430,75 @@ pub(crate) fn modelopt_mixed_bf16_retained(
 ///   - Dequant: `bf16[i,j] = fp8[i,j] * scale[i/block_n, j/block_k]`
 ///
 /// Returns a BF16 DenseWeight on GPU.
+/// Dequantize an FP8 block-scaled tensor directly into caller-owned `out_bf16`
+/// on `stream` without synchronizing or allocating per tensor. Returns `Ok(true)`
+/// when the GPU kernel launched, or `Ok(false)` when the CUDA module is absent
+/// (so callers can fall back to [`dequant_fp8_blockscaled_to_bf16`]).
+pub(crate) fn try_dequant_fp8_blockscaled_into_bf16_async(
+    store: &WeightStore,
+    prefix: &str,
+    out_bf16: DevicePtr,
+    out_cap_bytes: usize,
+    gpu: &dyn GpuBackend,
+    stream: u64,
+) -> Result<bool> {
+    let Ok(kernel) = gpu.kernel(
+        "dequant_fp8_blockscaled_bf16",
+        "dequant_fp8_blockscaled_bf16",
+    ) else {
+        return Ok(false);
+    };
+    let w = store.get(&format!("{prefix}.weight"))?;
+    ensure!(
+        w.dtype == WeightDtype::FP8E4M3 && w.shape.len() == 2,
+        "Expected 2D FP8E4M3 for {prefix}.weight, got {:?} {:?}",
+        w.dtype,
+        w.shape,
+    );
+    let (n, k) = (w.shape[0], w.shape[1]);
+    let total = n
+        .checked_mul(k)
+        .context("FP8 weight element count overflows usize")?;
+    let bf16_byte_size = total
+        .checked_mul(2)
+        .context("FP8 dequant BF16 allocation size overflows usize")?;
+    ensure!(
+        total == w.byte_size() && bf16_byte_size <= out_cap_bytes,
+        "FP8 async dequant buffer mismatch for {prefix}: need {bf16_byte_size}, cap {out_cap_bytes}"
+    );
+    let scale_inv_key = format!("{prefix}.weight_scale_inv");
+    let scale_key = format!("{prefix}.weight_scale");
+    let (selected_scale_key, s) = if let Ok(s) = store.get(&scale_inv_key) {
+        (scale_inv_key, s)
+    } else if let Ok(s) = store.get(&scale_key) {
+        (scale_key, s)
+    } else {
+        bail!("FP8 tensor {prefix}: no .weight_scale_inv or .weight_scale found for dequant");
+    };
+    ensure!(
+        s.dtype == WeightDtype::BF16 || s.dtype == WeightDtype::FP32,
+        "Expected BF16 or FP32 for {selected_scale_key}, got {:?}",
+        s.dtype,
+    );
+    let (n_u32, k_u32, block_n_u32, block_k_u32, sk_u32, scale_is_f32_u32) =
+        fp8_gpu_dequant_args(n, k, &s.shape, s.dtype)?;
+    use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(k_u32, 64), div_ceil(n_u32, 4), 1])
+        .block([64, 4, 1])
+        .arg_ptr(w.ptr)
+        .arg_ptr(s.ptr)
+        .arg_ptr(out_bf16)
+        .arg_u32(n_u32)
+        .arg_u32(k_u32)
+        .arg_u32(block_n_u32)
+        .arg_u32(block_k_u32)
+        .arg_u32(sk_u32)
+        .arg_u32(scale_is_f32_u32)
+        .launch(stream)?;
+    Ok(true)
+}
+
 pub(crate) fn dequant_fp8_blockscaled_to_bf16(
     store: &WeightStore,
     prefix: &str,

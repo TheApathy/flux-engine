@@ -975,13 +975,18 @@ pub(crate) fn load_weight_store(
             // attaches a target group or reads target routed originals after
             // release (`factory/build.rs` transpose pass before drafter build).
             // Self- and n-gram speculation stay refused.
+            let is_canonical_qwen4_routed = (config.num_hidden_layers == 48
+                && config.num_experts == 512
+                && config.hidden_size == 2560
+                && config.moe_intermediate_size == 640)
+                || (config.num_hidden_layers == 40
+                    && config.num_experts == 256
+                    && config.hidden_size == 2048
+                    && config.moe_intermediate_size == 512);
             anyhow::ensure!(
                 use_fast_load
                     && config.is_qwen4_exp()
-                    && config.num_hidden_layers == 48
-                    && config.num_experts == 512
-                    && config.hidden_size == 2560
-                    && config.moe_intermediate_size == 640
+                    && is_canonical_qwen4_routed
                     && ep_rank == 0
                     && ep_size == 1
                     && config.ep_rank == 0

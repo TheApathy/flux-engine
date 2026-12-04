@@ -409,6 +409,54 @@ pub(crate) fn load_moe_qwen35(
         .as_ref()
         .map(atlas_core::config::QuantizationConfig::build_modelopt_format_index);
 
+    struct LayerFp8Scratch<'a> {
+        gpu: &'a dyn GpuBackend,
+        stream: u64,
+        bf16_buf: DevicePtr,
+        bf16_cap: usize,
+        max_buf: DevicePtr,
+    }
+    impl Drop for LayerFp8Scratch<'_> {
+        fn drop(&mut self) {
+            let _ = self.gpu.synchronize(self.stream);
+            if !self.bf16_buf.is_null() {
+                let _ = self.gpu.free(self.bf16_buf);
+            }
+            if !self.max_buf.is_null() {
+                let _ = self.gpu.free(self.max_buf);
+            }
+        }
+    }
+    let max_expert_bf16_bytes = inter
+        .max(config.shared_expert_intermediate_size)
+        .saturating_mul(h)
+        .saturating_mul(2);
+    let fp8_scratch = if matches!(variant, Nvfp4Variant::Fp8Dequanted)
+        && !skip_routed_experts
+        && max_expert_bf16_bytes > 0
+        && stream == gpu.default_stream()
+    {
+        if let Ok(bf16_buf) = gpu.alloc(max_expert_bf16_bytes) {
+            match gpu.alloc(4) {
+                Ok(max_buf) => Some(LayerFp8Scratch {
+                    gpu,
+                    stream,
+                    bf16_buf,
+                    bf16_cap: max_expert_bf16_bytes,
+                    max_buf,
+                }),
+                Err(_) => {
+                    let _ = gpu.free(bf16_buf);
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let load_expert = |prefix: &str| -> Result<ExpertWeight> {
         // Quantization recipes may exclude the shared expert while keeping the
         // routed experts in the checkpoint's native format.  Flash-Next NVFP4
@@ -490,39 +538,66 @@ pub(crate) fn load_moe_qwen35(
                 down_proj: load_bf16_then_nvfp4(&format!("{prefix}.down_proj"), h, inter)?,
             }),
             Nvfp4Variant::Fp8Dequanted => {
-                let load_and_release =
-                    |proj: &str, out_rows: usize, in_cols: usize| -> Result<QuantizedWeight> {
-                        let proj_prefix = format!("{prefix}.{proj}");
-                        let qw = quantized_from_fp8(
-                            store,
-                            &proj_prefix,
-                            out_rows,
-                            in_cols,
-                            gpu,
-                            absmax_k,
-                            quantize_k,
-                            stream,
-                        )?;
-                        if config.is_qwen4_exp() {
-                            let w_name = format!("{proj_prefix}.weight");
-                            if store.contains(&w_name) {
-                                let (ptr, dtype) = {
-                                    let w = store.get(&w_name)?;
-                                    (w.ptr, w.dtype)
-                                };
-                                store.release_consumed_alias(&w_name, ptr, dtype, gpu)?;
-                            }
-                            let s_name = format!("{proj_prefix}.weight_scale_inv");
-                            if store.contains(&s_name) {
-                                let (ptr, dtype) = {
-                                    let s = store.get(&s_name)?;
-                                    (s.ptr, s.dtype)
-                                };
-                                store.release_consumed_alias(&s_name, ptr, dtype, gpu)?;
-                            }
+                let load_and_release = |proj: &str,
+                                        out_rows: usize,
+                                        in_cols: usize|
+                 -> Result<QuantizedWeight> {
+                    let proj_prefix = format!("{prefix}.{proj}");
+                    let qw = if let Some(ref scratch) = fp8_scratch
+                            && crate::weight_map::quant_helpers::try_dequant_fp8_blockscaled_into_bf16_async(
+                                store,
+                                &proj_prefix,
+                                scratch.bf16_buf,
+                                scratch.bf16_cap,
+                                gpu,
+                                stream,
+                            )?
+                        {
+                            let tmp_dense = DenseWeight {
+                                weight: scratch.bf16_buf,
+                            };
+                            crate::weight_map::loaders_fp8::quantize_to_nvfp4_with_max_buf(
+                                &tmp_dense,
+                                scratch.max_buf,
+                                out_rows,
+                                in_cols,
+                                gpu,
+                                absmax_k,
+                                quantize_k,
+                                stream,
+                            )?
+                        } else {
+                            quantized_from_fp8(
+                                store,
+                                &proj_prefix,
+                                out_rows,
+                                in_cols,
+                                gpu,
+                                absmax_k,
+                                quantize_k,
+                                stream,
+                            )?
+                        };
+                    if config.is_qwen4_exp() {
+                        let w_name = format!("{proj_prefix}.weight");
+                        if store.contains(&w_name) {
+                            let (ptr, dtype) = {
+                                let w = store.get(&w_name)?;
+                                (w.ptr, w.dtype)
+                            };
+                            store.release_consumed_alias(&w_name, ptr, dtype, gpu)?;
                         }
-                        Ok(qw)
-                    };
+                        let s_name = format!("{proj_prefix}.weight_scale_inv");
+                        if store.contains(&s_name) {
+                            let (ptr, dtype) = {
+                                let s = store.get(&s_name)?;
+                                (s.ptr, s.dtype)
+                            };
+                            store.release_consumed_alias(&s_name, ptr, dtype, gpu)?;
+                        }
+                    }
+                    Ok(qw)
+                };
                 Ok(ExpertWeight {
                     gate_proj: load_and_release("gate_proj", inter, h)?,
                     up_proj: load_and_release("up_proj", inter, h)?,

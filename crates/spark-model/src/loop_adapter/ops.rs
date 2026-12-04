@@ -38,6 +38,7 @@ unsafe extern "C" {
     ) -> i32;
 }
 
+#[cfg(atlas_loop_ops)]
 pub(super) fn check_cuda(code: i32, op: &str) -> Result<()> {
     if code == 0 {
         Ok(())
