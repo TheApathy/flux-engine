@@ -1088,7 +1088,7 @@ impl Qwen3SsmLayer {
                     .as_deref()
                     == Some("1");
             let split_v =
-                super::qwen4_gdn_split_v_enabled_for_single_seq() && kd == 128 && vd == 128;
+                super::qwen4_gdn_split_v_enabled_for_single_seq_heads(nv) && kd == 128 && vd == 128;
 
             for (s, &slot_idx) in slot_ids.iter().enumerate() {
                 let _lane = crate::layers::qwen4_verify_lanes::LaneGuard::enter_for_slot(slot_idx)?;

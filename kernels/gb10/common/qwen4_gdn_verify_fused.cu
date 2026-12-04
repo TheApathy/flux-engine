@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 //
-// Fused 1x1x1-CTA Qwen4 GDN recurrent core (conv1d + SiLU + Q/K L2-norm +
-// register-resident GDN recurrence + per-head sigmoid gated RMS norm) for
-// sm_121a / sm_121f GB10 (48 value heads = 48 CTAs/seq; multi-seq launches
-// [48, num_seqs, 1] at 3 CTAs/SM = 144 resident CTAs across GB10's 48 SMs).
+// Fused 1x1x1-CTA and Split-V=4 Qwen4 GDN recurrent core (conv1d + SiLU +
+// Q/K L2-norm + register-resident GDN recurrence + per-head sigmoid gated RMS
+// norm) for sm_121a / sm_121f GB10 across both Qwen3.8-Flash-Next (nk=16,
+// nv=48, hr=3, conv_dim=10240, qkvz=16384; 48 CTAs/seq, [48, num_seqs, 1]) and
+// Qwen4-35B-A3B (nk=16, nv=32, hr=2, conv_dim=8192, qkvz=12288; Split-V=4
+// [32, 4, 1] = 128 CTAs at C=1 across all 48 SMs, [32, num_seqs, 1] at C>=2).
 //
-// Replaces 3 separate kernel launches per GDN layer (108 launches across 36
-// layers) and eliminates global round-trips through `ssm_conv_out_f32` and
+// Replaces 3 separate kernel launches per GDN layer (90-108 launches across
+// 30-36 layers) and eliminates global round-trips through `ssm_conv_out_f32` and
 // `gdn_rows` while preserving 0-ULP IEEE-754 parity with:
 //   1. `causal_conv1d_update_l2norm_f32[_sequence]` (`causal_conv1d.cu`)
 //   2. `gated_delta_rule_decode_f32[_sequence_{persistent,lazyfinal}]`

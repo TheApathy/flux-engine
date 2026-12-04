@@ -153,6 +153,37 @@ fn checked_row_bytes(rows: usize, width: usize, element_bytes: usize, name: &str
         .ok_or_else(|| anyhow::anyhow!("Qwen4 exact SSM {name} extent overflow"))
 }
 
+/// Whether `(h, residual_width, nk, kd, nv, vd, d_conv, qkvz_size, ba_size)`
+/// matches an exact Qwen4 native-K16 SSM recurrent geometry (`Qwen3.8-Flash-Next`
+/// or `Qwen4-35B-A3B`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure const geometry check over exact Qwen4 SSM tuple"
+)]
+#[must_use]
+pub(super) const fn is_qwen4_native_k16_ssm_geometry(
+    is_qwen4_exp: bool,
+    h: usize,
+    residual_width: usize,
+    nk: usize,
+    kd: usize,
+    nv: usize,
+    vd: usize,
+    d_conv: usize,
+    qkvz_size: usize,
+    ba_size: usize,
+) -> bool {
+    is_qwen4_exp
+        && nk == 16
+        && kd == 128
+        && vd == 128
+        && d_conv == 4
+        && matches!(
+            (h, residual_width, nv, qkvz_size, ba_size),
+            (2_560, 10_240, 48, 16_384, 96) | (2_048, 8_192, 32, 12_288, 64)
+        )
+}
+
 impl Qwen3SsmLayer {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn preflight_qwen4_exact_ssm_rows(
@@ -183,17 +214,19 @@ impl Qwen3SsmLayer {
         let d_conv = ctx.config.linear_conv_kernel_dim;
         if route == Qwen4ExactSsmRowsRoute::NativeK16 {
             anyhow::ensure!(
-                ctx.config.is_qwen4_exp()
-                    && h == 2_560
-                    && ctx.config.residual_width() == 10_240
-                    && nk == 16
-                    && kd == 128
-                    && nv == 48
-                    && vd == 128
-                    && d_conv == 4
-                    && qkvz_size == 16_384
-                    && ba_size == 96,
-                "Qwen4 native K16 SSM requires exact Flash-Next recurrent geometry"
+                is_qwen4_native_k16_ssm_geometry(
+                    ctx.config.is_qwen4_exp(),
+                    h,
+                    ctx.config.residual_width(),
+                    nk,
+                    kd,
+                    nv,
+                    vd,
+                    d_conv,
+                    qkvz_size,
+                    ba_size,
+                ),
+                "Qwen4 native K16 SSM requires exact Flash-Next or Qwen4-35B-A3B recurrent geometry"
             );
         }
         anyhow::ensure!(
@@ -517,7 +550,7 @@ impl Qwen3SsmLayer {
             } else {
                 max_lanes + staged_lane
             };
-            let use_splitv4 = super::qwen4_gdn_split_v_enabled_for_single_seq()
+            let use_splitv4 = super::qwen4_gdn_split_v_enabled_for_single_seq_heads(nv)
                 && self.qwen4_gdn_verify_fused_lazyfinal_multi_splitv4_k.0 != 0
                 && self.single_seq_staged_is_fp32(staged_lane);
             if use_splitv4
@@ -609,7 +642,7 @@ impl Qwen3SsmLayer {
                 max_lanes + lane
             };
             let group_done = self.gdn_fused_group_done.offset(counter_slot * 32 * FP32);
-            let splitv4_enabled = super::qwen4_gdn_split_v_enabled_for_single_seq();
+            let splitv4_enabled = super::qwen4_gdn_split_v_enabled_for_single_seq_heads(nv);
             let splitv4_resources = if splitv4_enabled {
                 Self::gdn_split_v_scratch_ptrs(ctx, rows, nv)
                     .zip(self.gdn_split_done_ptr(counter_slot, nv))

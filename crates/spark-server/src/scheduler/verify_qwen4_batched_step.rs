@@ -74,7 +74,9 @@ use depth_controller::{
 use dflash_budget::{
     apply_dflash_pcum_truncation_with_probs, cohort_live_and_all_non_greedy,
     dflash_pcum_default_for_cohort_with_policy, dflash_pcum_default_for_cohort_with_policy_for_sm,
-    dflash_pcum_keep_len, dflash_pcum_keep_len_and_frontier_for_cohort_with_policy,
+    dflash_pcum_default_for_target_cohort_with_policy_for_sm, dflash_pcum_keep_len,
+    dflash_pcum_keep_len_and_frontier_for_cohort_with_policy,
+    dflash_pcum_keep_len_and_frontier_for_target_cohort_with_policy,
     dflash_pcum_keep_len_for_cohort, dflash_pcum_keep_len_for_cohort_with_policy,
     dflash_ragged_row_bucket_step, dflash_ragged_row_bucket_step_for_sm,
     parse_dflash_gumbel_gamma_override, parse_dflash_pcum_thresh_override,

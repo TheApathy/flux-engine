@@ -642,9 +642,7 @@ pub fn mtp_step0_dual_gemv_selected() -> bool {
         if on {
             static STEP0_LOGGED: std::sync::Once = std::sync::Once::new();
             STEP0_LOGGED.call_once(|| {
-                tracing::info!(
-                    "MTP_STEP0_OPTIM_ENGAGED dual_gemv=fc_hidden+fc_embedding hidden=2560"
-                );
+                tracing::info!("MTP_STEP0_OPTIM_ENGAGED dual_gemv=fc_hidden+fc_embedding");
             });
         }
         on

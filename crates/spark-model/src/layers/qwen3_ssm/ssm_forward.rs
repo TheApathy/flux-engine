@@ -8,8 +8,8 @@ const GDN_FUSED_K1_SM_THRESHOLD: u32 = 64;
 
 /// Whether a model may engage the fused K=1 GDN decode kernel: always allowed
 /// for `qwen4_exp`, and also allowed on high-SM discrete GPUs (`sm_count > 64`)
-/// for matching `(nk=16, nv=48, kd=128, vd=128, d_conv=4)` sigmoid-gated
-/// architectures (preserving GB10 `<= 64` defaults).
+/// for matching `(nk=16, nv in {32, 48}, kd=128, vd=128, d_conv=4)` sigmoid-gated
+/// architectures (preserving GB10 `<= 64` non-Qwen4 defaults).
 const fn fused_k1_model_eligible(
     is_qwen4_exp: bool,
     sm_count: u32,
@@ -22,7 +22,7 @@ const fn fused_k1_model_eligible(
     is_qwen4_exp
         || (sm_count > GDN_FUSED_K1_SM_THRESHOLD
             && nk == 16
-            && nv == 48
+            && matches!(nv, 32 | 48)
             && kd == 128
             && vd == 128
             && d_conv == 4)
@@ -364,7 +364,7 @@ impl Qwen3SsmLayer {
                 max_lanes + lane
             };
             let group_done = self.gdn_fused_group_done.offset(counter_slot * 32 * 4);
-            let splitv4_ready = super::qwen4_gdn_split_v_enabled_for_single_seq()
+            let splitv4_ready = super::qwen4_gdn_split_v_enabled_for_single_seq_heads(nv)
                 && self.qwen4_gdn_decode_fused_k1_splitv4_k.0 != 0;
             if splitv4_ready
                 && let (Some((scratch_gdn, scratch_ss)), Some(split_done)) = (
@@ -517,7 +517,7 @@ impl Qwen3SsmLayer {
             };
             if single_seq_splitv4_gdn_eligible(
                 use_f32_gdn,
-                super::qwen4_gdn_split_v_enabled_for_single_seq(),
+                super::qwen4_gdn_split_v_enabled_for_single_seq_heads(nv),
                 state.h_is_f16,
                 kd,
                 vd,
@@ -784,16 +784,19 @@ mod tests {
 
     #[test]
     fn fused_k1_lifts_qwen4_guard_for_matching_geometry_above_64_sms_only() {
-        // Qwen4 always eligible regardless of SM count.
+        // Qwen4 (`nv=48` Flash-Next and `nv=32` Qwen4-35B-A3B) always eligible regardless of SM count.
         assert!(fused_k1_model_eligible(true, 48, 16, 48, 128, 128, 4));
-        // Non-Qwen4 matching geometry (nk=16, nv=48, kd=128, vd=128, d_conv=4):
+        assert!(fused_k1_model_eligible(true, 48, 16, 32, 128, 128, 4));
+        // Non-Qwen4 matching geometry (nk=16, nv in {32, 48}, kd=128, vd=128, d_conv=4):
         // OFF on GB10 (<=64 SMs), ON on discrete SM120/SM103 (>64 SMs).
         assert!(!fused_k1_model_eligible(false, 48, 16, 48, 128, 128, 4));
+        assert!(!fused_k1_model_eligible(false, 48, 16, 32, 128, 128, 4));
         assert!(!fused_k1_model_eligible(false, 64, 16, 48, 128, 128, 4));
         assert!(fused_k1_model_eligible(false, 110, 16, 48, 128, 128, 4));
         assert!(fused_k1_model_eligible(false, 188, 16, 48, 128, 128, 4));
+        assert!(fused_k1_model_eligible(false, 188, 16, 32, 128, 128, 4));
         // Non-matching geometry stays off.
-        assert!(!fused_k1_model_eligible(false, 188, 16, 32, 128, 128, 4));
+        assert!(!fused_k1_model_eligible(false, 188, 16, 24, 128, 128, 4));
         assert!(!fused_k1_model_eligible(false, 188, 16, 48, 128, 128, 3));
     }
 

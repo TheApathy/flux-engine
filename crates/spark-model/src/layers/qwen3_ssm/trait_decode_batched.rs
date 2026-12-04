@@ -994,7 +994,7 @@ impl Qwen3SsmLayer {
                         } else {
                             (h_bytes / fp32) as u32
                         };
-                        if super::qwen4_gdn_split_v_enabled_for_single_seq()
+                        if super::qwen4_gdn_split_v_enabled_for_single_seq_heads(nv)
                             && kd == 128
                             && vd == 128
                             && self.gdn_f32_sequence_lazyfinal_splitv4_k.0 != 0
@@ -1048,7 +1048,7 @@ impl Qwen3SsmLayer {
                             )?;
                         }
                     } else if persistent {
-                        if super::qwen4_gdn_split_v_enabled_for_single_seq()
+                        if super::qwen4_gdn_split_v_enabled_for_single_seq_heads(nv)
                             && kd == 128
                             && vd == 128
                             && self.gdn_f32_sequence_persistent_splitv4_k.0 != 0
