@@ -31,6 +31,21 @@
       "heur_index": 1,
       "measured_ms": 0.462768
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1024x2048x512|at=33|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.014336
+    },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1024x2560x6144|at=28|ldc=2560|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -45,6 +60,51 @@
       ],
       "heur_index": 0,
       "measured_ms": 0.182272
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1024x512x1024|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.01024
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|12258x12288x2048|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 2,
+      "measured_ms": 2.74432
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|12258x512x2048|at=28|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        67,
+        29,
+        1,
+        0,
+        0,
+        31,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.18128
     },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|14080x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -90,6 +150,21 @@
       ],
       "heur_index": 1,
       "measured_ms": 2.352032
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|14336x512x2048|at=33|ldc=512|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.135936
     },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|15104x2560x6144|at=28|ldc=2560|outer=0|eps=0x00000000": {
       "config": [
@@ -151,6 +226,111 @@
       "heur_index": 1,
       "measured_ms": 2.476896
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x1024x5120|at=33|ldc=1024|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.063488
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x12288x5120|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 4,
+      "measured_ms": 0.714752
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x16384x5120|at=33|ldc=16384|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.749568
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x17408x5120|at=33|ldc=17408|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.915776
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x5120x17408|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 1.00144
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x5120x6144|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.296928
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x12288x2048|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 2.894848
+    },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -181,6 +361,21 @@
       "heur_index": 0,
       "measured_ms": 7.1552
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x2048x4096|at=33|ldc=2048|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.945376
+    },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x2560x6144|at=28|ldc=2560|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -196,6 +391,21 @@
       "heur_index": 0,
       "measured_ms": 2.3976
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x512x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.17488
+    },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -210,6 +420,21 @@
       ],
       "heur_index": 0,
       "measured_ms": 0.291728
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x8192x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 2,
+      "measured_ms": 2.098176
     },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|2048x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -256,6 +481,21 @@
       "heur_index": 2,
       "measured_ms": 0.31736
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|2048x512x2048|at=33|ldc=512|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.022528
+    },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|2048x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -285,6 +525,156 @@
       ],
       "heur_index": 0,
       "measured_ms": 0.03576
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x12288x2048|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.861184
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x2048x4096|at=33|ldc=2048|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 4,
+      "measured_ms": 0.200704
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x512x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.032768
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x8192x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.504864
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x1024x5120|at=33|ldc=1024|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 2,
+      "measured_ms": 0.16176
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x12288x5120|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 2.180064
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x16384x5120|at=33|ldc=16384|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 2.855936
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x17408x5120|at=33|ldc=17408|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 3.174816
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x5120x17408|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 4,
+      "measured_ms": 3.13856
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x5120x6144|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.868352
     },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|512x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -316,6 +706,21 @@
       "heur_index": 2,
       "measured_ms": 0.305088
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|512x512x128|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 3,
+      "measured_ms": 0.006144
+    },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|512x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -330,6 +735,66 @@
       ],
       "heur_index": 2,
       "measured_ms": 0.014192
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|5439x2048x4096|at=28|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        67,
+        465,
+        1,
+        0,
+        0,
+        30,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.47072
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|6144x512x2048|at=33|ldc=512|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.043008
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8058x2048x512|at=33|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.178272
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8058x512x1024|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 2,
+      "measured_ms": 0.032768
     },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8192x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -376,6 +841,21 @@
       "heur_index": 0,
       "measured_ms": 1.3127
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8192x5120x6144|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 1.324032
+    },
     "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8192x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -406,6 +886,276 @@
       "heur_index": 0,
       "measured_ms": 0.141824
     },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|890x2048x512|at=33|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.014176
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|890x512x1024|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.01024
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        11,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.016064
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        33,
+        1,
+        0,
+        0,
+        23,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.59464
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        23,
+        11,
+        8,
+        1,
+        0,
+        0,
+        19,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.3237664
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x5120x6144|at=28|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        26,
+        1,
+        0,
+        0,
+        29,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.1473408
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|24x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        11,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.0159136
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|24x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        33,
+        1,
+        0,
+        0,
+        23,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.599344
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|24x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        23,
+        11,
+        8,
+        1,
+        0,
+        0,
+        19,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.2764928
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        11,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.015888
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        33,
+        1,
+        0,
+        0,
+        23,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.5767136
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        23,
+        11,
+        8,
+        1,
+        0,
+        0,
+        19,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.28451842
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x5120x6144|at=28|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        399,
+        1,
+        0,
+        0,
+        29,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.153584
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|35x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        13,
+        1,
+        0,
+        0,
+        19,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.018608
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|35x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        406,
+        1,
+        0,
+        0,
+        30,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.5903552
+    },
+    "v2|lt=130100|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|35x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        17,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.2817024
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1024x2048x512|at=33|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.014336
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1024x512x1024|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.01024
+    },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1052x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -435,6 +1185,36 @@
       ],
       "heur_index": 1,
       "measured_ms": 0.043696
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|12258x12288x2048|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 2,
+      "measured_ms": 2.74432
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|12258x512x2048|at=28|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        67,
+        29,
+        1,
+        0,
+        0,
+        31,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.18128
     },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1280x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -540,6 +1320,21 @@
       ],
       "heur_index": 0,
       "measured_ms": 2.066304
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|14336x512x2048|at=33|ldc=512|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.135936
     },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|15028x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -676,6 +1471,111 @@
       "heur_index": 0,
       "measured_ms": 4.519568
     },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x1024x5120|at=33|ldc=1024|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.063488
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x12288x5120|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 4,
+      "measured_ms": 0.714752
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x16384x5120|at=33|ldc=16384|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.749568
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x17408x5120|at=33|ldc=17408|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.915776
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x5120x17408|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 1.00144
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|1632x5120x6144|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.296928
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x12288x2048|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 2.894848
+    },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -706,6 +1606,21 @@
       "heur_index": 0,
       "measured_ms": 7.0072
     },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x2048x4096|at=33|ldc=2048|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.945376
+    },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x2560x6144|at=28|ldc=2560|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -720,6 +1635,21 @@
       ],
       "heur_index": 0,
       "measured_ms": 2.357
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x512x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.17488
     },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -750,6 +1680,36 @@
       ],
       "heur_index": 2,
       "measured_ms": 0.299072
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|16384x8192x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 2,
+      "measured_ms": 2.098176
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|2048x512x2048|at=33|ldc=512|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.022528
     },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|2076x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -826,6 +1786,66 @@
       "heur_index": 0,
       "measured_ms": 0.43712
     },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x12288x2048|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.861184
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x2048x4096|at=33|ldc=2048|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 4,
+      "measured_ms": 0.200704
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x512x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.032768
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4096x8192x2048|at=33|ldc=9216|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.504864
+    },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4124x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -871,6 +1891,111 @@
       "heur_index": 1,
       "measured_ms": 3.049152
     },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x1024x5120|at=33|ldc=1024|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 2,
+      "measured_ms": 0.16176
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x12288x5120|at=33|ldc=12288|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 2.180064
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x16384x5120|at=33|ldc=16384|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 2.855936
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x17408x5120|at=33|ldc=17408|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 3.174816
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x5120x17408|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 4,
+      "measured_ms": 3.13856
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|4929x5120x6144|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        4294967294,
+        2,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.868352
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|512x512x128|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 3,
+      "measured_ms": 0.006144
+    },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|540x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -885,6 +2010,21 @@
       ],
       "heur_index": 1,
       "measured_ms": 0.014176
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|5439x2048x4096|at=28|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        67,
+        465,
+        1,
+        0,
+        0,
+        30,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.47072
     },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|5628x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -931,6 +2071,21 @@
       "heur_index": 1,
       "measured_ms": 3.21936
     },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|6144x512x2048|at=33|ldc=512|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.043008
+    },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|768x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         35,
@@ -976,6 +2131,36 @@
       "heur_index": 5,
       "measured_ms": 0.294176
     },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8058x2048x512|at=33|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.178272
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8058x512x1024|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        5
+      ],
+      "heur_index": 2,
+      "measured_ms": 0.032768
+    },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8192x12288x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
         67,
@@ -1020,6 +2205,21 @@
       ],
       "heur_index": 0,
       "measured_ms": 1.2801
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8192x5120x6144|at=33|ldc=5120|outer=1|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 1.324032
     },
     "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|8220x512x2560|at=28|ldc=13312|outer=0|eps=0x00000000": {
       "config": [
@@ -1125,6 +2325,246 @@
       ],
       "heur_index": 1,
       "measured_ms": 1.456592
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|890x2048x512|at=33|ldc=2048|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.014176
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|fp8_scaled|890x512x1024|at=33|ldc=512|outer=0|eps=0x00000000|req=16|det=1": {
+      "config": [
+        70,
+        20,
+        1,
+        0,
+        0,
+        0,
+        37,
+        0,
+        3
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.01024
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        11,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.016064
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        33,
+        1,
+        0,
+        0,
+        23,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.59464
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        23,
+        11,
+        8,
+        1,
+        0,
+        0,
+        19,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.3237664
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|21x5120x6144|at=28|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        26,
+        1,
+        0,
+        0,
+        29,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.1473408
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|24x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        11,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.0159136
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|24x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        33,
+        1,
+        0,
+        0,
+        23,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.599344
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|24x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        23,
+        11,
+        8,
+        1,
+        0,
+        0,
+        19,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.2764928
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        11,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.015888
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        33,
+        1,
+        0,
+        0,
+        23,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.5767136
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        23,
+        11,
+        8,
+        1,
+        0,
+        0,
+        19,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.28451842
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|25x5120x6144|at=28|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        399,
+        1,
+        0,
+        0,
+        29,
+        36,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.153584
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|35x1024x5120|at=14|ldc=1024|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        13,
+        1,
+        0,
+        0,
+        19,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.018608
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|35x12288x5120|at=14|ldc=12288|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        406,
+        1,
+        0,
+        0,
+        30,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.5903552
+    },
+    "v2|lt=130101|sm=12.1:48:NVIDIA_GB10|ws=67108864|tuned|35x5120x6144|at=14|ldc=5120|outer=0|eps=0x3e4ccccd|req=16|det=0": {
+      "config": [
+        67,
+        17,
+        1,
+        0,
+        0,
+        7,
+        35,
+        0,
+        0
+      ],
+      "heur_index": 0,
+      "measured_ms": 0.2817024
     }
   }
 }

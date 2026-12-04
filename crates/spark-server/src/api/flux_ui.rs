@@ -571,24 +571,24 @@ const MISSION_CONTROL_HTML: &str = r##"<!DOCTYPE html>
 
         <div class="telemetry-strip mono">
           <div class="t-card c-green">
-            <div class="t-head"><span class="t-dot" style="background:#10B981"></span>16K PREFILL PEAK (W16384)</div>
-            <div class="t-val" style="color:#34D399">6,380.8 tok/s</div>
-            <div class="t-sub">6,469.9 peak · 128K 5.9K</div>
+            <div class="t-head"><span class="t-dot" style="background:#10B981"></span><span id="t1-head">16K PREFILL PEAK (W16384)</span></div>
+            <div id="t1-val" class="t-val" style="color:#34D399">6,380.8 tok/s</div>
+            <div id="t1-sub" class="t-sub">6,469.9 peak · 128K 5.9K</div>
           </div>
           <div class="t-card c-cyan">
-            <div class="t-head"><span class="t-dot" style="background:#38BDF8"></span>0-ULP SPECULATIVE DECODE</div>
-            <div class="t-val" style="color:#38BDF8">83.5 tok/s</div>
-            <div class="t-sub">0-ULP SHA-256 exact · auto DFlash2 / MTP</div>
+            <div class="t-head"><span class="t-dot" style="background:#38BDF8"></span><span id="t2-head">0-ULP SPECULATIVE DECODE</span></div>
+            <div id="t2-val" class="t-val" style="color:#38BDF8">83.5 tok/s</div>
+            <div id="t2-sub" class="t-sub">0-ULP SHA-256 exact · auto DFlash2 / MTP</div>
           </div>
           <div class="t-card c-purple">
-            <div class="t-head"><span class="t-dot" style="background:#A855F7"></span>BATCHED CONCURRENCY (C=16)</div>
-            <div class="t-val" style="color:#C084FC">298.8 tok/s</div>
-            <div class="t-sub">Prose T=1.0 · 413.2 HashMap · C=1..16</div>
+            <div class="t-head"><span class="t-dot" style="background:#A855F7"></span><span id="t3-head">BATCHED CONCURRENCY (C=16)</span></div>
+            <div id="t3-val" class="t-val" style="color:#C084FC">298.8 tok/s</div>
+            <div id="t3-sub" class="t-sub">Prose T=1.0 · 413.2 HashMap · C=1..16</div>
           </div>
           <div class="t-card c-amber">
-            <div class="t-head"><span class="t-dot" style="background:#F59E0B"></span>AOT COLD-START BOOT</div>
-            <div class="t-val" style="color:#FBBF24">33.1s Ready</div>
-            <div class="t-sub">AOT CUBIN + GPU transpose · 262K 5/5</div>
+            <div class="t-head"><span class="t-dot" style="background:#F59E0B"></span><span id="t4-head">AOT COLD-START BOOT</span></div>
+            <div id="t4-val" class="t-val" style="color:#FBBF24">33.1s Ready</div>
+            <div id="t4-sub" class="t-sub">AOT CUBIN + GPU transpose · 262K 5/5</div>
           </div>
         </div>
       </div>
@@ -641,6 +641,21 @@ async function refresh() {
     modesData = await r.json();
     if (modesData.version) {
       document.getElementById('ver-chip').textContent = `v${modesData.version} · UNIFIED`;
+    }
+    const mName = String(modesData.active_model || '').toLowerCase();
+    if (mName.includes('qwen4-35b') || mName.includes('35b-a3b')) {
+      document.getElementById('t1-head').textContent = '16K PREFILL PEAK (W16384)';
+      document.getElementById('t1-val').textContent = '16,424.8 tok/s';
+      document.getElementById('t1-sub').textContent = '997.5 ms TTFT · 128K 13.1K tok/s';
+      document.getElementById('t2-head').textContent = 'SPECULATIVE DECODE (C=1)';
+      document.getElementById('t2-val').textContent = '94.6 tok/s';
+      document.getElementById('t2-sub').textContent = 'lil-bench MTP · 214.7 DFlash2 peak';
+      document.getElementById('t3-head').textContent = 'BATCHED CONCURRENCY (C=32)';
+      document.getElementById('t3-val').textContent = '802.3 tok/s';
+      document.getElementById('t3-sub').textContent = '534.4 @ C=16 · Graphed TC MoE';
+      document.getElementById('t4-head').textContent = 'O_DIRECT COLD-START BOOT';
+      document.getElementById('t4-val').textContent = '7.5s Ready';
+      document.getElementById('t4-sub').textContent = '2-slab GPU transpose · 128K 10/10';
     }
     const pill = document.getElementById('status-pill');
     if (modesData.status === 'ready') {

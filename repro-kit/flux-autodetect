@@ -2451,7 +2451,10 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
     dflash2_auto_max_c = 64 if is_discrete_auto_hw else 16
     default_drafter_row = launcher_default_drafter_profile(kernel_target)
     flash_next_dflash2_auto = (
-        kernel_target in ("qwen3.8-flash-next", "qwen4-35b-a3b")
+        (
+            kernel_target == "qwen3.8-flash-next"
+            or (kernel_target == "qwen4-35b-a3b" and str(quant).upper() != "NVFP4")
+        )
         and default_drafter_row is not None
         and default_drafter_row.get("kind") == "dflash2"
         and requested_spec_mode == ""
@@ -3314,6 +3317,7 @@ def build_launch_plan(
                 "ATLAS_QWEN4_PREFILL_QSA_V2": "1",
                 "ATLAS_QWEN4_PREFILL_QSA_FP8": "qkpv",
                 "ATLAS_QWEN4_PREFILL_QSA_E4M3_OUT": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_E4M3_2CTA": "1",
                 "ATLAS_QWEN4_PREFILL_QSA_PIPE": "1",
                 "ATLAS_QWEN4_PREFILL_QSA_KEY_GEMM": "1",
                 "ATLAS_QWEN4_PREFILL_QSA_TILE": "1",
@@ -4717,7 +4721,10 @@ def build_launch_plan(
         # temperature scaling while native-mtp keeps `gumbel`. Respect explicit
         # user overrides (os.environ / custom_env / explicit --recipe).
         _set_dflash_default("SPEC_VERIFY", "rejection", force_over_base_recipe=True)
-        _set_dflash_default("QWEN4_DFLASH_REJECT_TEMP_SCALE", "1.15")
+        _set_dflash_default(
+            "QWEN4_DFLASH_REJECT_TEMP_SCALE",
+            "0.65" if kt == "qwen4-35b-a3b" else "1.15",
+        )
 
         if kt in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
             explicit_cli_dflash_quant = any(
