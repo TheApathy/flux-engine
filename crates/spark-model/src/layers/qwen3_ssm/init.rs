@@ -99,7 +99,7 @@ impl Qwen3SsmLayer {
         let alloc_fused_done = config.is_qwen4_exp()
             || (config.output_gate_type == "sigmoid"
                 && nk == 16
-                && nv == 48
+                && matches!(nv, 32 | 48)
                 && kd == 128
                 && vd == 128
                 && d_conv == 4);

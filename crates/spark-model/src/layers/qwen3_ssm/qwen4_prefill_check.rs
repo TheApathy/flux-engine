@@ -7,7 +7,6 @@ use super::qwen4_prefill_exact_plan::Plan;
 use super::*;
 use spark_runtime::gpu::HostToDeviceCopy;
 
-const ROW_BYTES: usize = 10_240 * 2;
 const TAIL_BYTES: usize = 4 * 2;
 const CHUNK: usize = 512 * 1024;
 
@@ -85,10 +84,11 @@ impl Snapshot {
     ) -> Result<()> {
         anyhow::ensure!(rows == self.rows, "SSM check row count changed");
         let candidate = Self::capture(rows, hidden, state, ctx, stream)?;
+        let row_bytes = ctx.config.residual_width() * 2;
         let mut saved_inject = vec![0u8; rows * TAIL_BYTES];
         for row in 0..rows {
             ctx.gpu.copy_d2h_on_stream(
-                residual.offset((row + 1) * ROW_BYTES - TAIL_BYTES),
+                residual.offset((row + 1) * row_bytes - TAIL_BYTES),
                 &mut saved_inject[row * TAIL_BYTES..(row + 1) * TAIL_BYTES],
                 stream,
             )?;
@@ -112,8 +112,8 @@ impl Snapshot {
         let eps = ctx.config.rms_norm_eps as f32;
         let trace = std::env::var("ATLAS_SSM_TRACE").ok().as_deref() == Some("1");
         for row in 0..rows {
-            let hidden_row = hidden.offset(row * ROW_BYTES);
-            let residual_row = residual.offset(row * ROW_BYTES);
+            let hidden_row = hidden.offset(row * row_bytes);
+            let residual_row = residual.offset(row * row_bytes);
             let (mixed, inject) = attn.prepare_decode_nvfp4(
                 hidden_row,
                 residual_row,

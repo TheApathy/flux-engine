@@ -70,6 +70,8 @@ impl SsmShape {
 
 pub(super) struct Plan {
     pub rows: usize,
+    pub hidden_size: usize,
+    pub residual_width: usize,
     pub shape: SsmShape,
     /// norm input, QKVZ, FP32 conv/GDN, gates, normalized GDN, output.
     pub bytes: [usize; 6],
@@ -77,16 +79,31 @@ pub(super) struct Plan {
 }
 
 impl Plan {
-    pub const H: usize = 2560;
+    #[cfg(test)]
     pub const KEY_DIM: usize = 2048;
+    #[cfg(test)]
     pub const VALUE_DIM: usize = 6144;
+    #[cfg(test)]
     pub const CONV_DIM: usize = Self::KEY_DIM * 2 + Self::VALUE_DIM;
+    #[cfg(test)]
     pub const QKVZ: usize = Self::CONV_DIM + Self::VALUE_DIM;
+    #[cfg(test)]
     pub const GATES: usize = 96;
     #[cfg(test)]
     pub const H_STATE_BYTES: usize = 48 * 128 * 128 * 4;
     #[cfg(test)]
     pub const CONV_STATE_BYTES: usize = Self::CONV_DIM * 4 * 4;
+
+    /// Returns `(hidden_size, residual_width)` for admitted Flash-Next `(2560, 10240)`
+    /// and Qwen4-35B-A3B `(2048, 8192)` SSM head geometries (TP=1, TP=2, TP=4).
+    #[must_use]
+    pub const fn hidden_and_residual_for_heads(nk: usize, nv: usize) -> Option<(usize, usize)> {
+        match (nk, nv) {
+            (16, 48) | (8, 24) | (4, 12) => Some((2_560, 10_240)),
+            (16, 32) | (8, 16) | (4, 8) => Some((2_048, 8_192)),
+            _ => None,
+        }
+    }
 
     #[cfg(test)]
     pub fn new(rows: usize, capacity: usize, limits: [usize; 6]) -> Result<Self, &'static str> {
@@ -100,11 +117,12 @@ impl Plan {
         nk: usize,
         nv: usize,
     ) -> Result<Self, &'static str> {
-        if !matches!((nk, nv), (16, 48) | (8, 24) | (4, 12)) {
+        let Some((hidden_size, residual_width)) = Self::hidden_and_residual_for_heads(nk, nv)
+        else {
             return Err(
-                "exact SSM staging requires (16, 48), TP=2 (8, 24), or TP=4 (4, 12) GDN heads",
+                "exact SSM staging requires Flash-Next (16,48)/(8,24)/(4,12) or Qwen4-35B (16,32)/(8,16)/(4,8) GDN heads",
             );
-        }
+        };
         let shape = SsmShape::from_heads(nk, nv);
         validate_request(rows, 0, false)?;
         if rows < 2 || rows > capacity {
@@ -126,12 +144,12 @@ impl Plan {
             shape.qkvz * 4
         };
         let strides = [
-            Self::H * 2,
+            hidden_size * 2,
             shape.qkvz * 2,
             conv_row_bytes,
             shape.gates * 4,
             shape.value_dim * 2,
-            Self::H * 2,
+            hidden_size * 2,
         ];
         let mut bytes = [0; 6];
         for index in 0..bytes.len() {
@@ -143,10 +161,12 @@ impl Plan {
             }
         }
         let residual_bytes = rows
-            .checked_mul(10_240 * 2)
+            .checked_mul(residual_width * 2)
             .ok_or("SSM residual overflow")?;
         Ok(Self {
             rows,
+            hidden_size,
+            residual_width,
             shape,
             bytes,
             residual_bytes,

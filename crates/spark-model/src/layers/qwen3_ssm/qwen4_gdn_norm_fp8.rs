@@ -31,6 +31,7 @@
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::qwen4_gdn_fi::FiDtype;
+#[cfg(test)]
 use super::qwen4_prefill_exact_plan::Plan;
 use super::*;
 use crate::layers::qwen4_fast_proj;
@@ -52,11 +53,24 @@ pub(super) const DISC_FLAG_QKV: u32 = 1 << 2;
 /// tail-absorbed strips launch `[3, 80, 1] = 240 CTAs` (exact 1 wave @ 5 CTAs/SM).
 pub(super) const QUANT_V2_STRIP_ROWS_PER_CTA: u32 = 8;
 
-/// Launch grid `[3, ceil(strip_rows / 8), 1]` for `qwen4_gdn_norm_fp8_*_v2_strip`.
+/// Launch grid `[nv / 16, ceil(strip_rows / 8), 1]` for `qwen4_gdn_norm_{fp8,nvfp4}_*_v2_strip`
+/// (`3` x-blocks for Flash-Next `nv=48`, `2` x-blocks for Qwen4-35B-A3B `nv=32`, `1` for TP=2 `nv=16`).
 #[inline]
 #[must_use]
+pub(super) const fn quant_v2_strip_grid_for_heads(nv: usize, strip_rows: u32) -> [u32; 3] {
+    [
+        (nv / 16) as u32,
+        strip_rows.div_ceil(QUANT_V2_STRIP_ROWS_PER_CTA),
+        1,
+    ]
+}
+
+/// Launch grid `[3, ceil(strip_rows / 8), 1]` for Flash-Next (`nv = 48`).
+#[inline]
+#[must_use]
+#[cfg(test)]
 pub(super) const fn quant_v2_strip_grid(strip_rows: u32) -> [u32; 3] {
-    [3, strip_rows.div_ceil(QUANT_V2_STRIP_ROWS_PER_CTA), 1]
+    quant_v2_strip_grid_for_heads(48, strip_rows)
 }
 
 /// Policy controlling `discard.global.L2` on consumed GDN scratch and gate cache lines.
@@ -172,7 +186,10 @@ pub(super) fn resolve_strip_l2_discard(
     }
     let qkv_discard = if !bufs.qkv_strip.is_null()
         && bufs.qkv_strip.0.is_multiple_of(align)
-        && bufs.conv_dim == Plan::CONV_DIM
+        && matches!(
+            (bufs.conv_dim, bufs.value_dim),
+            (10_240, 6_144) | (8_192, 4_096) | (4_096, 2_048)
+        )
         && (bufs.conv_dim * 2).is_multiple_of(L2_DISCARD_LINE_BYTES)
     {
         discard_flags |= DISC_FLAG_QKV;
@@ -413,12 +430,12 @@ impl Qwen3SsmLayer {
         rows: usize,
         ctx: &ForwardContext,
     ) -> Result<Nf8Scratch> {
+        let h = ctx.config.hidden_size;
         let shape = super::qwen4_prefill_exact_plan::SsmShape::from_heads(
             ctx.config.linear_num_key_heads,
             ctx.config.linear_num_value_heads,
         );
-        let (w8, ws, a8, _) =
-            qwen4_fast_proj::fp8_scratch(ctx.gpu, Plan::H, rows, shape.value_dim)?;
+        let (w8, ws, a8, _) = qwen4_fast_proj::fp8_scratch(ctx.gpu, h, rows, shape.value_dim)?;
         Ok(Nf8Scratch { w8, ws, a8 })
     }
 
@@ -431,6 +448,7 @@ impl Qwen3SsmLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        let h = ctx.config.hidden_size;
         let shape = super::qwen4_prefill_exact_plan::SsmShape::from_heads(
             ctx.config.linear_num_key_heads,
             ctx.config.linear_num_value_heads,
@@ -445,10 +463,10 @@ impl Qwen3SsmLayer {
         );
         // Weight absmax slot only: the FI kernel wrote the activation scale at ws + 12.
         // When the weight tensor is already cached, fp8_weight_tensor_gemm issues the 4-byte fence.
-        if !qwen4_fast_proj::has_cached_weight_tensor(weight, Plan::H, shape.value_dim, None) {
+        if !qwen4_fast_proj::has_cached_weight_tensor(weight, h, shape.value_dim, None) {
             ctx.gpu.memset_async(s.ws, 0, 4, stream)?;
         }
-        let m_gemm = qwen4_fast_proj::resolve_fp8_pad_m(rows, Plan::H);
+        let m_gemm = qwen4_fast_proj::resolve_fp8_pad_m(rows, h);
         if m_gemm > rows {
             ctx.gpu.memset_async(
                 s.a8.offset(rows * shape.value_dim),
@@ -463,9 +481,9 @@ impl Qwen3SsmLayer {
             weight,
             output,
             m_gemm,
-            Plan::H,
+            h,
             shape.value_dim,
-            Plan::H,
+            h,
             None,
             s.w8,
             s.ws,
@@ -517,7 +535,7 @@ impl Qwen3SsmLayer {
             ctx.config.linear_num_key_heads,
             ctx.config.linear_num_value_heads,
         );
-        let (n, kd) = (Plan::H, s.value_dim);
+        let (n, kd) = (ctx.config.hidden_size, s.value_dim);
         let rows_u32 = u32::try_from(rows)?;
         let (w8, ws, a8, _) = qwen4_fast_proj::fp8_scratch(ctx.gpu, n, rows, kd)?;
         // Same scratch layout as fp8_gemm_ex: [w amax bits, a amax bits, w scale, a scale];
@@ -904,6 +922,111 @@ mod tests {
         assert_eq!(qkv_total_bytes, 12_079_595_520);
         assert_eq!(qkv_last_strip_bytes, 377_487_360);
         assert_eq!(gdn_out_total_bytes, 7_247_757_312);
+    }
+
+    #[test]
+    fn qwen4_35b_strip_l2_discard_covers_exact_disjoint_cache_lines() {
+        let shape = super::super::qwen4_prefill_exact_plan::SsmShape::from_heads(16, 32);
+        let scratch_base = 0x1000_0000usize;
+        let max_strip_rows = 640usize;
+        let qkv_base = scratch_base;
+        let gdn_out_base = scratch_base + max_strip_rows * shape.conv_dim * 2;
+        let deinterleaved_base = 0x2000_0000usize;
+        let z_col_byte_offset = shape.conv_dim * 2;
+        let qkvz_row_bytes = shape.qkvz * 2;
+        let qkv_row_bytes = shape.conv_dim * 2;
+        let gdn_out_row_bytes = shape.value_dim * 2;
+
+        let resolved = resolve_strip_l2_discard(
+            L2DiscardPolicy::Enabled,
+            StripL2DiscardBuffers {
+                qkv_strip: DevicePtr(qkv_base as u64),
+                gdn_out_strip: DevicePtr(gdn_out_base as u64),
+                z_row: DevicePtr((deinterleaved_base + z_col_byte_offset) as u64),
+                conv_dim: shape.conv_dim,
+                value_dim: shape.value_dim,
+                qkvz_stride: shape.qkvz,
+            },
+        );
+        assert_eq!(resolved.qkv_discard, DevicePtr(qkv_base as u64));
+        assert_eq!(
+            resolved.discard_flags,
+            DISC_FLAG_X | DISC_FLAG_G | DISC_FLAG_QKV
+        );
+
+        let rows_per_cta = QUANT_V2_STRIP_ROWS_PER_CTA as usize;
+        for ns in [1usize, 7, 8, 9, 129, 512, 513, 517, 640] {
+            let grid = quant_v2_strip_grid_for_heads(
+                shape.nv,
+                u32::try_from(ns).expect("strip height fits u32"),
+            );
+            let grid_y = grid[1] as usize;
+            assert_eq!(grid[0], 2);
+            assert_eq!(grid[2], 1);
+            let mut qkv_lines = HashSet::new();
+            let mut gdn_out_lines = HashSet::new();
+            let mut gate_lines = HashSet::new();
+
+            for by in 0..grid_y {
+                let row0 = (grid_y - 1 - by) * rows_per_cta;
+                let r_end = rows_per_cta.min(ns - row0);
+                for bx in 0..2usize {
+                    let total_lines = r_end * 128;
+                    for tid in 0..256usize {
+                        let tid_grp = bx * 256 + tid;
+                        for line in [tid_grp, tid_grp + 512] {
+                            if line < total_lines {
+                                let addr = qkv_base + (row0 * 128 + line) * L2_DISCARD_LINE_BYTES;
+                                assert!(addr.is_multiple_of(L2_DISCARD_LINE_BYTES));
+                                assert!(
+                                    addr + L2_DISCARD_LINE_BYTES <= qkv_base + ns * qkv_row_bytes
+                                );
+                                assert!(qkv_lines.insert(addr));
+                            }
+                        }
+                    }
+
+                    for tid in 0..256usize {
+                        let warp = tid >> 5;
+                        let lane = tid & 31;
+                        let sub = lane >> 4;
+                        let q = lane & 15;
+                        if q != 0 && q != 8 {
+                            continue;
+                        }
+                        let head = bx * 16 + warp * 2 + sub;
+                        for r in 0..r_end {
+                            let row = row0 + r;
+                            let elem_col = head * 128 + q * 8;
+                            let x_addr = gdn_out_base + (row * shape.value_dim + elem_col) * 2;
+                            assert!(x_addr.is_multiple_of(L2_DISCARD_LINE_BYTES));
+                            assert!(gdn_out_lines.insert(x_addr));
+
+                            let g_addr = deinterleaved_base
+                                + z_col_byte_offset
+                                + (row * shape.qkvz + elem_col) * 2;
+                            assert!(g_addr.is_multiple_of(L2_DISCARD_LINE_BYTES));
+                            let row_start = deinterleaved_base + row * qkvz_row_bytes;
+                            assert!(
+                                g_addr >= row_start + z_col_byte_offset
+                                    && g_addr + L2_DISCARD_LINE_BYTES <= row_start + qkvz_row_bytes
+                            );
+                            assert!(gate_lines.insert(g_addr));
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(qkv_lines.len(), ns * qkv_row_bytes / L2_DISCARD_LINE_BYTES);
+            assert_eq!(
+                gdn_out_lines.len(),
+                ns * gdn_out_row_bytes / L2_DISCARD_LINE_BYTES
+            );
+            assert_eq!(
+                gate_lines.len(),
+                ns * gdn_out_row_bytes / L2_DISCARD_LINE_BYTES
+            );
+        }
     }
 
     #[cfg(not(atlas_fi_gdn))]

@@ -234,7 +234,7 @@ __device__ __forceinline__ void qwen4_nf8_amax_v2_body(
     const unsigned int q = lane & 15u;
     const unsigned int head = blockIdx.x * 16u + warp * 2u + sub;
     const unsigned int row = blockIdx.y;
-    if (head >= 48u || head_dim != 128u || row >= rows) return;
+    if (head * 128u >= input_stride || head_dim != 128u || row >= rows) return;
 
     const InT* x = input + (unsigned long long)row * input_stride + head * 128u;
     const __nv_bfloat16* g = gate + (unsigned long long)row * gate_stride + head * 128u;
@@ -331,7 +331,7 @@ __device__ __forceinline__ void qwen4_nf8_quant_v2_body(
     const unsigned int head = blockIdx.x * 16u + warp * 2u + sub;
     // Reverse CTA order so CTAs first consume the last rows written by GDN FI while still hot in L2.
     const unsigned int row0 = (gridDim.y - 1u - blockIdx.y) * ROWS_PER_CTA;
-    if (head >= 48u || head_dim != 128u || row0 >= rows) return;
+    if (head >= (output_stride >> 7) || head_dim != 128u || row0 >= rows) return;
 
     const unsigned int r_end = min(ROWS_PER_CTA, rows - row0);
     // Warp-uniform alignment and opt-out guards for 128-byte L2 discard safety.
@@ -346,27 +346,38 @@ __device__ __forceinline__ void qwen4_nf8_quant_v2_body(
         && ((discard_flags & QWEN4_NF8_DISC_G) != 0u)
         && ((reinterpret_cast<unsigned long long>(gate) & 127ull) == 0ull)
         && (((gate_stride * (unsigned int)sizeof(__nv_bfloat16)) & 127u) == 0u);
-    const bool can_disc_qkv = STRIP
-        && ((discard_flags & QWEN4_NF8_DISC_QKV) != 0u)
-        && qkv_discard != nullptr
-        && gridDim.x == 3u
-        && ((reinterpret_cast<unsigned long long>(qkv_discard) & 127ull) == 0ull);
-
-    if (can_disc_qkv) {
-        // Each qkv_strip row is CONV_DIM=10240 FP16 = 20,480 B = 160 * 128 B.
-        // Across blockIdx.x in {0, 1, 2} and threadIdx.x in 0..255, tid_grp spans 0..767,
-        // bijectively discarding all r_end * 160 (<= 1280 for 8 rows/CTA) dead 128B lines
-        // of [row0, row0 + r_end) in <= 2 passes of 768 lines.
-        const unsigned int tid_grp = blockIdx.x * 256u + threadIdx.x;
-        const unsigned int total_lines = r_end * 160u;
-        if (tid_grp < total_lines) {
-            const unsigned char* qd =
-                qkv_discard + ((unsigned long long)row0 * 160ull + tid_grp) * 128ull;
-            asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(qd) : "memory");
-            if constexpr (ROWS_PER_CTA > 4u) {
-                if (tid_grp + 768u < total_lines) {
-                    const unsigned char* qd2 = qd + 768ull * 128ull;
-                    asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(qd2) : "memory");
+    if constexpr (STRIP) {
+        if (((discard_flags & QWEN4_NF8_DISC_QKV) != 0u)
+            && qkv_discard != nullptr
+            && ((reinterpret_cast<unsigned long long>(qkv_discard) & 127ull) == 0ull)) {
+            const unsigned int tid_grp = blockIdx.x * 256u + threadIdx.x;
+            if (gridDim.x == 3u) {
+                const unsigned int total_lines = r_end * 160u;
+                if (tid_grp < total_lines) {
+                    const unsigned char* qd =
+                        qkv_discard + ((unsigned long long)row0 * 160ull + tid_grp) * 128ull;
+                    asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(qd) : "memory");
+                    if constexpr (ROWS_PER_CTA > 4u) {
+                        if (tid_grp + 768u < total_lines) {
+                            asm volatile("discard.global.L2 [%0], 128;\n"
+                                         :: "l"(qd + 768ull * 128ull) : "memory");
+                        }
+                    }
+                }
+            } else if (gridDim.x <= 2u) {
+                const unsigned int lpr = gridDim.x << 6;
+                const unsigned int span = gridDim.x << 8;
+                const unsigned int total_lines = r_end * lpr;
+                if (tid_grp < total_lines) {
+                    const unsigned char* qd =
+                        qkv_discard + ((unsigned long long)(row0 * lpr + tid_grp) << 7);
+                    asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(qd) : "memory");
+                    if constexpr (ROWS_PER_CTA > 4u) {
+                        if (tid_grp + span < total_lines) {
+                            asm volatile("discard.global.L2 [%0], 128;\n"
+                                         :: "l"(qd + ((unsigned long long)span << 7)) : "memory");
+                        }
+                    }
                 }
             }
         }
@@ -504,7 +515,7 @@ __device__ __forceinline__ void qwen4_gated_rms_norm_16in_amax_v2_body(
     const unsigned int q = lane & 15u;
     const unsigned int head = blockIdx.x * 16u + warp * 2u + sub;
     const unsigned int row = blockIdx.y;
-    if (head >= 48u || head_dim != 128u || row >= rows) return;
+    if (head * 128u >= input_stride || head_dim != 128u || row >= rows) return;
 
     unsigned long long pol_ef, pol_el;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;\n" : "=l"(pol_ef));
@@ -704,7 +715,7 @@ __device__ __forceinline__ void qwen4_nf4_quant_v2_strip_body(
     const unsigned int head = blockIdx.x * 16u + warp * 2u + sub;
     // Reverse CTA order so CTAs consume the hottest tail rows written by GDN FI first.
     const unsigned int row0 = (gridDim.y - 1u - blockIdx.y) * ROWS_PER_CTA;
-    if (head >= 48u || head_dim != 128u || row0 >= strip_rows) return;
+    if (head * 128u >= output_stride || head_dim != 128u || row0 >= strip_rows) return;
 
     const unsigned int r_end = min(ROWS_PER_CTA, strip_rows - row0);
     const bool x_aligned =
@@ -715,22 +726,26 @@ __device__ __forceinline__ void qwen4_nf4_quant_v2_strip_body(
         ((discard_flags & QWEN4_NF8_DISC_G) != 0u)
         && ((reinterpret_cast<unsigned long long>(gate) & 127ull) == 0ull)
         && (((gate_stride * (unsigned int)sizeof(__nv_bfloat16)) & 127u) == 0u);
+    const unsigned int qkv_lines_per_row =
+        (gridDim.x == 3u) ? 160u : ((gridDim.x == 2u) ? 128u : ((gridDim.x == 1u) ? 64u : 0u));
     const bool can_disc_qkv =
         ((discard_flags & QWEN4_NF8_DISC_QKV) != 0u)
         && qkv_discard != nullptr
-        && gridDim.x == 3u
+        && qkv_lines_per_row != 0u
         && ((reinterpret_cast<unsigned long long>(qkv_discard) & 127ull) == 0ull);
 
     if (can_disc_qkv) {
+        const unsigned int cta_span = gridDim.x * 256u;
         const unsigned int tid_grp = blockIdx.x * 256u + threadIdx.x;
-        const unsigned int total_lines = r_end * 160u;
+        const unsigned int total_lines = r_end * qkv_lines_per_row;
         if (tid_grp < total_lines) {
             const unsigned char* qd =
-                qkv_discard + ((unsigned long long)row0 * 160ull + tid_grp) * 128ull;
+                qkv_discard
+                + ((unsigned long long)row0 * qkv_lines_per_row + tid_grp) * 128ull;
             asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(qd) : "memory");
             if constexpr (ROWS_PER_CTA > 4u) {
-                if (tid_grp + 768u < total_lines) {
-                    const unsigned char* qd2 = qd + 768ull * 128ull;
+                if (tid_grp + cta_span < total_lines) {
+                    const unsigned char* qd2 = qd + (unsigned long long)cta_span * 128ull;
                     asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(qd2) : "memory");
                 }
             }

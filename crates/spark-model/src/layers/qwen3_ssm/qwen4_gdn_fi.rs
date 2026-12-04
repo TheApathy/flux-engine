@@ -193,6 +193,18 @@ pub(crate) fn native_tc_gdn_enabled() -> bool {
     }
 }
 
+/// True when `ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV` or `ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4`
+/// is explicitly enabled in the environment (`1`/`true`/`on`/`yes`).
+pub(super) fn tc_fuse_nvfp4_requested() -> bool {
+    let is_on = |var: &str| {
+        matches!(
+            std::env::var(var).ok().as_deref().map(str::trim),
+            Some("1" | "true" | "TRUE" | "on" | "ON" | "yes" | "YES")
+        )
+    };
+    is_on("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV") || is_on("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4")
+}
+
 /// True when chunked GDN prefill dispatches to the native Tensor-Core Chunk-WY
 /// CUDA kernel rather than external FlashInfer GDN AOT objects.
 pub(super) fn use_native_tc() -> bool {
@@ -201,6 +213,24 @@ pub(super) fn use_native_tc() -> bool {
     } else {
         native_tc_gdn_enabled()
     }
+}
+
+/// Head-aware native TC dispatch predicate: external FlashInfer CuTe-DSL AOT
+/// bridges only exist for `(nk=16, nv=48)`, so `(16, 32)` (`Qwen4-35B-A3B`) and
+/// explicit TC-fused requests always dispatch to native TC unless `GDN_TC=0`.
+pub(super) fn use_native_tc_for_heads(nk: usize, nv: usize) -> bool {
+    if use_native_tc() {
+        return true;
+    }
+    if matches!(native_tc_policy(), NativeTcPolicy::Disabled) {
+        return false;
+    }
+    (nk, nv) != (16, 48) || tc_fuse_nvfp4_requested()
+}
+
+/// True when `qwen4_wide_glue::qwen4_ba_gates_from_f32_planar` is present in the PTX bundle.
+pub(super) fn ba_planar_kernel_ready(gpu: &dyn GpuBackend) -> bool {
+    crate::layers::try_kernel(gpu, "qwen4_wide_glue", "qwen4_ba_gates_from_f32_planar").0 != 0
 }
 
 pub(super) fn dtype() -> Option<FiDtype> {
@@ -710,7 +740,7 @@ fn invoke_prefill(
     eps: f32,
     stream: u64,
 ) -> Result<()> {
-    if use_native_tc() {
+    if use_native_tc_for_heads(num_k_heads as usize, num_v_heads as usize) {
         ensure!(
             nf8.is_none(),
             "{TC_SELECTOR}: fused nf8 store-warp path requires FlashInfer GDN AOT bridge"
@@ -907,7 +937,7 @@ fn invoke_prefill_f16_strip(
     strip_flags: i32,
     stream: u64,
 ) -> Result<()> {
-    if use_native_tc() {
+    if use_native_tc_for_heads(num_k_heads as usize, num_v_heads as usize) {
         return launch_native_tc_chunk(
             gpu,
             FiDtype::F16,
@@ -1300,7 +1330,9 @@ impl Qwen3SsmLayer {
         // the caller's gdn_conv_norm = the former gdn_conv_norm.
         spark_runtime::cublaslt::stage_timer::mark("gdn_conv", stream);
 
-        let conv_dim_arg = if super::qwen4_ba_gemm::uses_planar_fi_gates(rows) {
+        let conv_dim_arg = if super::qwen4_ba_gemm::uses_planar_fi_gates(rows)
+            && ba_planar_kernel_ready(ctx.gpu)
+        {
             -(s.conv_dim as i32)
         } else {
             s.conv_dim as i32
@@ -1536,7 +1568,6 @@ impl Qwen3SsmLayer {
         stream: u64,
     ) -> Result<bool> {
         use super::qwen4_gdn_conv_v2 as v2;
-        use super::qwen4_prefill_exact_plan::Plan;
         use crate::layers::qwen4_fast_proj;
 
         if dtype() != Some(FiDtype::F16)
@@ -1545,17 +1576,30 @@ impl Qwen3SsmLayer {
             return Ok(false);
         }
 
+        let s = super::qwen4_prefill_exact_plan::SsmShape::from_heads(
+            ctx.config.linear_num_key_heads,
+            ctx.config.linear_num_value_heads,
+        );
+        let h = ctx.config.hidden_size;
+        let native_tc = use_native_tc_for_heads(s.nk, s.nv);
+        if ctx.config.linear_key_head_dim != 128
+            || ctx.config.linear_value_head_dim != 128
+            || s.nk == 0
+            || s.nv == 0
+            || !s.nv.is_multiple_of(s.nk)
+            || !s.nv.is_multiple_of(16)
+            || (!native_tc && (s.nk, s.nv) != (16, 48))
+        {
+            return Ok(false);
+        }
+
         // Preferred path: fused `f16_nf8_strip` (eliminates `gdn_out_strip` and all
         // `quant_v2_strip` launches; supports TP=1/TP=2 and all rows > 64).
         if nf8_strip_enabled()
-            && !use_native_tc()
+            && !native_tc
             && conv_v3_selected()
             && rows > super::qwen4_gdn_fi_policy::SHORT_FALLBACK_MAX_ROWS
         {
-            let s = super::qwen4_prefill_exact_plan::SsmShape::from_heads(
-                ctx.config.linear_num_key_heads,
-                ctx.config.linear_num_value_heads,
-            );
             let weight = &self.ssm.out_proj;
             ensure!(
                 !weight.weight.is_null()
@@ -1564,7 +1608,7 @@ impl Qwen3SsmLayer {
                 "{}: invalid NVFP4 out_proj weight",
                 super::qwen4_gdn_norm_fp8::SELECTOR
             );
-            let (n, kd) = (Plan::H, s.value_dim);
+            let (n, kd) = (h, s.value_dim);
             let (w8, ws, a8, _) = qwen4_fast_proj::fp8_scratch(ctx.gpu, n, rows, kd)?;
             let a_scale = ws.offset(12);
             if let Some((strip_rows, max_strip_rows)) = self.try_qwen4_gdn_fi_nf8_strip_core(
@@ -1613,24 +1657,32 @@ impl Qwen3SsmLayer {
             && !ctx.gpu.stream_is_capturing(stream);
         let (strip_rows, max_strip_rows) = strip_rows_config_for_mode(want_overlap);
 
+        let want_tc_nvfp4 = native_tc
+            && std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4")
+                .ok()
+                .as_deref()
+                != Some("0");
+        let want_tc_nvfp4_conv = want_tc_nvfp4
+            && std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV")
+                .ok()
+                .as_deref()
+                != Some("0");
+
         if ctx.config.tp_world_size > 1
-            || rows <= max_strip_rows
-            || !super::qwen4_gdn_norm_fp8::v2_selected()?
+            || rows <= super::qwen4_gdn_fi_policy::SHORT_FALLBACK_MAX_ROWS
         {
             return Ok(false);
         }
-        let Some(conv_strip_k) = conv_strip_kernel(ctx.gpu, FiDtype::F16)? else {
-            return Ok(false);
-        };
+        let conv_strip_k = conv_strip_kernel(ctx.gpu, FiDtype::F16)?;
         let rows_u32 = u32::try_from(rows)?;
         if v2::refusal(
             rows_u32,
-            Plan::CONV_DIM as u32,
-            (Plan::KEY_DIM * 2) as u32,
+            s.conv_dim as u32,
+            (s.key_dim * 2) as u32,
             128,
             4,
-            Plan::QKVZ as u32,
-            Plan::CONV_DIM as u32,
+            s.qkvz as u32,
+            s.conv_dim as u32,
             [deinterleaved.0, scratch.0, self.ssm.conv1d.weight.0],
         )
         .is_some()
@@ -1647,11 +1699,8 @@ impl Qwen3SsmLayer {
         {
             return Ok(false);
         }
-        let gdn_out_off = gdn_out_strip_offset(max_strip_rows, Plan::CONV_DIM);
-        let strip_arena_bytes = gdn_out_off + max_strip_rows * Plan::VALUE_DIM * 2;
-        if strip_arena_bytes > ctx.buffers.sizes().ssm_conv_out_f32 {
-            return Ok(false);
-        }
+        let gdn_out_off = gdn_out_strip_offset(max_strip_rows, s.conv_dim);
+        let strip_arena_bytes = gdn_out_off + max_strip_rows * s.value_dim * 2;
 
         let weight = &self.ssm.out_proj;
         ensure!(
@@ -1661,9 +1710,9 @@ impl Qwen3SsmLayer {
             "{}: invalid NVFP4 out_proj weight",
             super::qwen4_gdn_norm_fp8::SELECTOR
         );
-        let (n, kd) = (Plan::H, Plan::VALUE_DIM);
+        let (n, kd) = (h, s.value_dim);
         let l2_discard = super::qwen4_gdn_norm_fp8::l2_discard_policy()?;
-        let conv_discard_flags = conv_v4_strip_discard_flags(l2_discard, deinterleaved, Plan::QKVZ);
+        let conv_discard_flags = conv_v4_strip_discard_flags(l2_discard, deinterleaved, s.qkvz);
 
         let target = if let Some(nvfp4_target) = try_prepare_strip_nvfp4_target(
             ctx,
@@ -1679,6 +1728,16 @@ impl Qwen3SsmLayer {
         )? {
             nvfp4_target
         } else {
+            if rows <= max_strip_rows
+                || conv_strip_k.is_none()
+                || !super::qwen4_gdn_norm_fp8::v2_selected()?
+                || strip_arena_bytes > ctx.buffers.sizes().ssm_conv_out_f32
+                || !qwen4_fast_proj::selection()?.ssm
+                || !qwen4_fast_proj::fp8_selection()?.ssm
+                || !qwen4_fast_proj::fp8_tensor_scales()
+            {
+                return Ok(false);
+            }
             let (w8, ws, a8, _) = qwen4_fast_proj::fp8_scratch(ctx.gpu, n, rows, kd)?;
             if !a8.0.is_multiple_of(8) {
                 return Ok(false);
@@ -1699,15 +1758,33 @@ impl Qwen3SsmLayer {
             }
         };
 
-        let strips = build_strip_ranges(rows, strip_rows, max_strip_rows);
-        let z_base = deinterleaved.offset(Plan::CONV_DIM * 2);
-        let planar = super::qwen4_ba_gemm::uses_planar_fi_gates(rows);
+        let fused_tc_nvfp4 = want_tc_nvfp4 && matches!(target, StripOutTarget::Nvfp4 { .. });
+        let fused_tc_nvfp4_conv = fused_tc_nvfp4 && want_tc_nvfp4_conv;
+        if !fused_tc_nvfp4_conv {
+            if rows <= max_strip_rows
+                || conv_strip_k.is_none()
+                || strip_arena_bytes > ctx.buffers.sizes().ssm_conv_out_f32
+            {
+                return Ok(false);
+            }
+            if !fused_tc_nvfp4
+                && (!super::qwen4_gdn_norm_fp8::v2_selected()?
+                    || matches!(target, StripOutTarget::Nvfp4 { norm_nvfp4_k, .. } if norm_nvfp4_k.0 == 0))
+            {
+                return Ok(false);
+            }
+        }
 
-        let ping_pong = if want_overlap && strips.len() >= 2 {
+        let strips = build_strip_ranges(rows, strip_rows, max_strip_rows);
+        let z_base = deinterleaved.offset(s.conv_dim * 2);
+        let planar =
+            super::qwen4_ba_gemm::uses_planar_fi_gates(rows) && ba_planar_kernel_ready(ctx.gpu);
+
+        let ping_pong = if !fused_tc_nvfp4_conv && want_overlap && strips.len() >= 2 {
             compute_ping_pong_layout(
                 scratch,
                 max_strip_rows,
-                Plan::CONV_DIM,
+                s.conv_dim,
                 kd,
                 ctx.buffers.sizes().ssm_conv_out_f32,
             )
@@ -1721,18 +1798,6 @@ impl Qwen3SsmLayer {
             None
         };
 
-        let fused_tc_nvfp4 = use_native_tc()
-            && matches!(target, StripOutTarget::Nvfp4 { .. })
-            && std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4")
-                .ok()
-                .as_deref()
-                != Some("0");
-        let fused_tc_nvfp4_conv = fused_tc_nvfp4
-            && std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV")
-                .ok()
-                .as_deref()
-                != Some("0");
-
         if fused_tc_nvfp4_conv
             && let StripOutTarget::Nvfp4 {
                 a_packed,
@@ -1744,7 +1809,7 @@ impl Qwen3SsmLayer {
         {
             let gate_in = gates;
             let beta_in = if planar {
-                gates.offset(rows * 48 * 4)
+                gates.offset(rows * s.nv * 4)
             } else {
                 DevicePtr::NULL
             };
@@ -1758,9 +1823,9 @@ impl Qwen3SsmLayer {
                 beta_in,
                 state.h_state,
                 rows,
-                ctx.config.linear_num_key_heads as u32,
-                ctx.config.linear_num_value_heads as u32,
-                Plan::QKVZ as u32,
+                s.nk as u32,
+                s.nv as u32,
+                s.qkvz as u32,
                 self.ssm.norm.weight,
                 a_packed,
                 a_scale,
@@ -1772,22 +1837,25 @@ impl Qwen3SsmLayer {
             )?;
             let k_base = kernels(ctx.gpu, FiDtype::F16)?;
             KernelLaunch::new(ctx.gpu, k_base.conv_commit)
-                .grid([div_ceil(Plan::CONV_DIM as u32, 256), 1, 1])
+                .grid([div_ceil(s.conv_dim as u32, 256), 1, 1])
                 .block([256, 1, 1])
                 .arg_ptr(state.conv_state)
                 .arg_ptr(deinterleaved)
                 .arg_u32(rows_u32)
-                .arg_u32(Plan::CONV_DIM as u32)
+                .arg_u32(s.conv_dim as u32)
                 .arg_u32(4)
-                .arg_u32(Plan::QKVZ as u32)
+                .arg_u32(s.qkvz as u32)
                 .launch(stream)?;
             static FUSED_CONV_LOGGED: std::sync::Once = std::sync::Once::new();
             FUSED_CONV_LOGGED.call_once(|| {
                 tracing::info!(
-                    "GDN_PREFILL_TC_FUSED_CONV_NVFP4_ENGAGED rows={rows} single_launch=true"
+                    "GDN_PREFILL_TC_FUSED_CONV_NVFP4_ENGAGED rows={rows} nk={} nv={} single_launch=true",
+                    s.nk,
+                    s.nv
                 );
             });
         } else if let Some((layout, ov)) = ping_pong {
+            let conv_strip_k = conv_strip_k.expect("checked conv_strip_k.is_some()");
             let (r0_0, ns_0) = strips[0];
             conv_strip_k.launch(
                 ctx.gpu,
@@ -1799,9 +1867,9 @@ impl Qwen3SsmLayer {
                     strip_rows: ns_0 as u32,
                     row_offset: r0_0 as u32,
                     total_rows: rows_u32,
-                    conv_dim: Plan::CONV_DIM as u32,
-                    qk_channels: (Plan::KEY_DIM * 2) as u32,
-                    input_stride: Plan::QKVZ as u32,
+                    conv_dim: s.conv_dim as u32,
+                    qk_channels: (s.key_dim * 2) as u32,
+                    input_stride: s.qkvz as u32,
                     discard_flags: conv_discard_flags,
                 },
                 stream,
@@ -1825,12 +1893,12 @@ impl Qwen3SsmLayer {
                     ctx.gpu.stream_wait_event(stream, ov.conv_done[cur])?;
                 }
                 let gate_in = if planar {
-                    gates.offset(r0 * 48 * 4)
+                    gates.offset(r0 * s.nv * 4)
                 } else {
-                    gates.offset(r0 * 96 * 4)
+                    gates.offset(r0 * s.gates * 4)
                 };
                 let beta_in = if planar {
-                    gates.offset((rows * 48 + r0 * 48) * 4)
+                    gates.offset((rows * s.nv + r0 * s.nv) * 4)
                 } else {
                     DevicePtr::NULL
                 };
@@ -1855,17 +1923,17 @@ impl Qwen3SsmLayer {
                         beta_in,
                         state.h_state,
                         ns,
-                        ctx.config.linear_num_key_heads as u32,
-                        ctx.config.linear_num_value_heads as u32,
-                        Plan::CONV_DIM as u32,
-                        z_base.offset(r0 * Plan::QKVZ * 2),
+                        s.nk as u32,
+                        s.nv as u32,
+                        s.conv_dim as u32,
+                        z_base.offset(r0 * s.qkvz * 2),
                         self.ssm.norm.weight,
                         a_packed,
                         a_scale,
                         alpha_arg,
                         weight_scale_2,
                         eps,
-                        Plan::QKVZ as u32,
+                        s.qkvz as u32,
                         r0,
                         rows,
                         stream,
@@ -1874,8 +1942,8 @@ impl Qwen3SsmLayer {
                     let strip_flags = i32::from(first_strip) | (i32::from(last_strip) << 1);
                     invoke_prefill_f16_strip(
                         ctx.gpu,
-                        ctx.config.linear_num_key_heads as u32,
-                        ctx.config.linear_num_value_heads as u32,
+                        s.nk as u32,
+                        s.nv as u32,
                         layout.slot_qkv[cur],
                         gate_in,
                         beta_in,
@@ -1884,7 +1952,7 @@ impl Qwen3SsmLayer {
                         ns,
                         r0,
                         rows,
-                        Plan::CONV_DIM as i32,
+                        s.conv_dim as i32,
                         strip_flags,
                         stream,
                     )?;
@@ -1893,7 +1961,7 @@ impl Qwen3SsmLayer {
                     ctx.gpu.record_event(ov.fi_done[cur], stream)?;
                 }
 
-                // While 48-CTA `fi_gdn(s_idx)` runs on `stream`, execute `quant(s_idx - 1)`
+                // While `fi_gdn(s_idx)` runs on `stream`, execute `quant(s_idx - 1)`
                 // (unless already fused into `tc_gdn`) followed by `conv(s_idx + 1)` on
                 // `ov.side_stream` across idle SMs using the opposite ping-pong buffer slot.
                 if s_idx > 0 && (!fused_tc_nvfp4 || s_idx + 1 < num_strips) {
@@ -1907,14 +1975,14 @@ impl Qwen3SsmLayer {
                             ctx.gpu,
                             &target,
                             StripQuantLaunch {
+                                shape: s,
                                 qkv_strip: layout.slot_qkv[prev],
                                 gdn_out_strip: layout.slot_out[prev],
-                                z_row: z_base.offset(prev_r0 * Plan::QKVZ * 2),
+                                z_row: z_base.offset(prev_r0 * s.qkvz * 2),
                                 norm_weight: self.ssm.norm.weight,
                                 row_offset: prev_r0,
                                 strip_rows: prev_ns,
                                 total_rows: rows,
-                                value_dim: kd,
                                 eps,
                                 l2_discard,
                                 last_strip: false,
@@ -1938,9 +2006,9 @@ impl Qwen3SsmLayer {
                             strip_rows: next_ns as u32,
                             row_offset: next_r0 as u32,
                             total_rows: rows_u32,
-                            conv_dim: Plan::CONV_DIM as u32,
-                            qk_channels: (Plan::KEY_DIM * 2) as u32,
-                            input_stride: Plan::QKVZ as u32,
+                            conv_dim: s.conv_dim as u32,
+                            qk_channels: (s.key_dim * 2) as u32,
+                            input_stride: s.qkvz as u32,
                             discard_flags: conv_discard_flags,
                         },
                         ov.side_stream,
@@ -1960,14 +2028,14 @@ impl Qwen3SsmLayer {
                     ctx.gpu,
                     &target,
                     StripQuantLaunch {
+                        shape: s,
                         qkv_strip: layout.slot_qkv[last_idx & 1],
                         gdn_out_strip: layout.slot_out[last_idx & 1],
-                        z_row: z_base.offset(last_r0 * Plan::QKVZ * 2),
+                        z_row: z_base.offset(last_r0 * s.qkvz * 2),
                         norm_weight: self.ssm.norm.weight,
                         row_offset: last_r0,
                         strip_rows: last_ns,
                         total_rows: rows,
-                        value_dim: kd,
                         eps,
                         l2_discard,
                         last_strip: true,
@@ -1987,6 +2055,7 @@ impl Qwen3SsmLayer {
                 );
             });
         } else {
+            let conv_strip_k = conv_strip_k.expect("checked conv_strip_k.is_some()");
             let qkv_strip = scratch;
             let gdn_out_strip = scratch.offset(gdn_out_off);
             let num_strips = strips.len();
@@ -2005,21 +2074,21 @@ impl Qwen3SsmLayer {
                         strip_rows: ns_u32,
                         row_offset: r0 as u32,
                         total_rows: rows_u32,
-                        conv_dim: Plan::CONV_DIM as u32,
-                        qk_channels: (Plan::KEY_DIM * 2) as u32,
-                        input_stride: Plan::QKVZ as u32,
+                        conv_dim: s.conv_dim as u32,
+                        qk_channels: (s.key_dim * 2) as u32,
+                        input_stride: s.qkvz as u32,
                         discard_flags: conv_discard_flags,
                     },
                     stream,
                 )?;
 
                 let gate_in = if planar {
-                    gates.offset(r0 * 48 * 4)
+                    gates.offset(r0 * s.nv * 4)
                 } else {
-                    gates.offset(r0 * 96 * 4)
+                    gates.offset(r0 * s.gates * 4)
                 };
                 let beta_in = if planar {
-                    gates.offset((rows * 48 + r0 * 48) * 4)
+                    gates.offset((rows * s.nv + r0 * s.nv) * 4)
                 } else {
                     DevicePtr::NULL
                 };
@@ -2044,17 +2113,17 @@ impl Qwen3SsmLayer {
                         beta_in,
                         state.h_state,
                         ns,
-                        ctx.config.linear_num_key_heads as u32,
-                        ctx.config.linear_num_value_heads as u32,
-                        Plan::CONV_DIM as u32,
-                        z_base.offset(r0 * Plan::QKVZ * 2),
+                        s.nk as u32,
+                        s.nv as u32,
+                        s.conv_dim as u32,
+                        z_base.offset(r0 * s.qkvz * 2),
                         self.ssm.norm.weight,
                         a_packed,
                         a_scale,
                         alpha_arg,
                         weight_scale_2,
                         eps,
-                        Plan::QKVZ as u32,
+                        s.qkvz as u32,
                         r0,
                         rows,
                         stream,
@@ -2063,8 +2132,8 @@ impl Qwen3SsmLayer {
                     let strip_flags = i32::from(first_strip) | (i32::from(last_strip) << 1);
                     invoke_prefill_f16_strip(
                         ctx.gpu,
-                        ctx.config.linear_num_key_heads as u32,
-                        ctx.config.linear_num_value_heads as u32,
+                        s.nk as u32,
+                        s.nv as u32,
                         qkv_strip,
                         gate_in,
                         beta_in,
@@ -2073,7 +2142,7 @@ impl Qwen3SsmLayer {
                         ns,
                         r0,
                         rows,
-                        Plan::CONV_DIM as i32,
+                        s.conv_dim as i32,
                         strip_flags,
                         stream,
                     )?;
@@ -2082,14 +2151,14 @@ impl Qwen3SsmLayer {
                         ctx.gpu,
                         &target,
                         StripQuantLaunch {
+                            shape: s,
                             qkv_strip,
                             gdn_out_strip,
-                            z_row: z_base.offset(r0 * Plan::QKVZ * 2),
+                            z_row: z_base.offset(r0 * s.qkvz * 2),
                             norm_weight: self.ssm.norm.weight,
                             row_offset: r0,
                             strip_rows: ns,
                             total_rows: rows,
-                            value_dim: kd,
                             eps,
                             l2_discard,
                             last_strip,
@@ -2148,11 +2217,15 @@ impl Qwen3SsmLayer {
             }
         };
 
+        let conv_label = if fused_tc_nvfp4_conv {
+            "tc_fused_conv"
+        } else {
+            conv_strip_k.map_or("none", StripConvKernel::variant_name)
+        };
         static STRIP_LOGGED: std::sync::Once = std::sync::Once::new();
         STRIP_LOGGED.call_once(|| {
             tracing::info!(
-                "SSM_PREFILL_GDN_FI_STRIP_ENGAGED selector={SELECTOR} mode=f16_strip conv={} rows={rows} strip_rows={strip_rows} max_strip_rows={max_strip_rows} m_gemm={m_gemm} dtype=f16 out_proj={} ping_pong={} l2_discard={}",
-                conv_strip_k.variant_name(),
+                "SSM_PREFILL_GDN_FI_STRIP_ENGAGED selector={SELECTOR} mode=f16_strip conv={conv_label} rows={rows} strip_rows={strip_rows} max_strip_rows={max_strip_rows} m_gemm={m_gemm} dtype=f16 out_proj={} ping_pong={} l2_discard={}",
                 target.label(),
                 ping_pong.is_some(),
                 l2_discard.as_flag_str()
@@ -2371,12 +2444,23 @@ fn strip_nvfp4_kernels(gpu: &dyn GpuBackend) -> Option<StripNvfp4Kernels> {
         "qwen4_gdn_norm_fp8",
         "qwen4_gdn_norm_nvfp4_f16_v2_strip",
     );
-    let swizzle_k = crate::layers::try_kernel(
-        gpu,
-        "qwen4_nvfp4_act_quant",
-        "qwen4_nvfp4_swizzle_weight_scales_128x4",
-    );
-    let resolved = (norm_k.0 != 0 && swizzle_k.0 != 0).then_some(StripNvfp4Kernels {
+    let swizzle_k = {
+        let primary = crate::layers::try_kernel(
+            gpu,
+            "qwen4_nvfp4_act_quant",
+            "qwen4_nvfp4_swizzle_weight_scales_128x4",
+        );
+        if primary.0 != 0 {
+            primary
+        } else {
+            crate::layers::try_kernel(
+                gpu,
+                NATIVE_TC_MODULE,
+                "qwen4_gdn_swizzle_weight_scales_128x4",
+            )
+        }
+    };
+    let resolved = (swizzle_k.0 != 0).then_some(StripNvfp4Kernels {
         norm_nvfp4_f16_strip: norm_k,
         swizzle_weight: swizzle_k,
     });
@@ -2554,7 +2638,26 @@ fn try_prepare_strip_nvfp4_target(
     use crate::layers::qwen4_fast_proj::nvfp4;
     let nvfp4_mode = nvfp4::mode()?;
     let scope_active = crate::layers::qwen4_hyper::batched_verify_tc_dense_scope_active();
-    if !nvfp4_mode.admits_call(rows, n, kd, n, None, scope_active, nvfp4::verify_min_m())
+    let nvfp4_explicitly_off = matches!(
+        std::env::var(nvfp4::NVFP4_SELECTOR)
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("0" | "off" | "OFF" | "false" | "FALSE")
+    );
+    let shape_ok = rows > 0
+        && (!scope_active || rows >= nvfp4::verify_min_m())
+        && (2_048..=nvfp4::NVFP4_MAX_N).contains(&n)
+        && kd >= nvfp4::NVFP4_MIN_K
+        && n.is_multiple_of(16)
+        && kd.is_multiple_of(32);
+    let admitted_nvfp4 = shape_ok
+        && (nvfp4_mode.is_enabled()
+            || (!nvfp4_explicitly_off
+                && tc_fuse_nvfp4_requested()
+                && atlas_core::device::active_compute_capability()
+                    .is_some_and(|(maj, _)| maj >= 10)));
+    if !admitted_nvfp4
         || !weight.weight.0.is_multiple_of(16)
         || !output.0.is_multiple_of(16)
         || crate::layers::qwen4_prefill_native::fp8_lookup(weight, n, kd, None)?.is_some()
@@ -2595,6 +2698,7 @@ fn try_prepare_strip_nvfp4_target(
 }
 
 struct StripQuantLaunch {
+    shape: super::qwen4_prefill_exact_plan::SsmShape,
     qkv_strip: DevicePtr,
     gdn_out_strip: DevicePtr,
     z_row: DevicePtr,
@@ -2602,7 +2706,6 @@ struct StripQuantLaunch {
     row_offset: usize,
     strip_rows: usize,
     total_rows: usize,
-    value_dim: usize,
     eps: f32,
     l2_discard: super::qwen4_gdn_norm_fp8::L2DiscardPolicy,
     last_strip: bool,
@@ -2615,7 +2718,7 @@ fn launch_strip_quant(
     p: StripQuantLaunch,
     stream: u64,
 ) -> Result<()> {
-    use super::qwen4_prefill_exact_plan::Plan;
+    let s = p.shape;
     let ns_u32 = p.strip_rows as u32;
     let discard = super::qwen4_gdn_norm_fp8::resolve_strip_l2_discard(
         p.l2_discard,
@@ -2623,11 +2726,12 @@ fn launch_strip_quant(
             qkv_strip: p.qkv_strip,
             gdn_out_strip: p.gdn_out_strip,
             z_row: p.z_row,
-            conv_dim: Plan::CONV_DIM,
-            value_dim: p.value_dim,
-            qkvz_stride: Plan::QKVZ,
+            conv_dim: s.conv_dim,
+            value_dim: s.value_dim,
+            qkvz_stride: s.qkvz,
         },
     );
+    let strip_grid = super::qwen4_gdn_norm_fp8::quant_v2_strip_grid_for_heads(s.nv, ns_u32);
     match *target {
         StripOutTarget::Fp8 {
             quant_strip_k,
@@ -2643,19 +2747,19 @@ fn launch_strip_quant(
                 DevicePtr::NULL
             };
             KernelLaunch::new(gpu, quant_strip_k)
-                .grid(super::qwen4_gdn_norm_fp8::quant_v2_strip_grid(ns_u32))
+                .grid(strip_grid)
                 .block([256, 1, 1])
                 .arg_ptr(p.gdn_out_strip)
                 .arg_ptr(p.z_row)
                 .arg_ptr(p.norm_weight)
                 .arg_ptr(DevicePtr::NULL)
-                .arg_ptr(a8.offset(p.row_offset * p.value_dim))
+                .arg_ptr(a8.offset(p.row_offset * s.value_dim))
                 .arg_ptr(scale_arg)
                 .arg_u32(128)
                 .arg_f32(p.eps)
-                .arg_u32(p.value_dim as u32)
-                .arg_u32(Plan::QKVZ as u32)
-                .arg_u32(p.value_dim as u32)
+                .arg_u32(s.value_dim as u32)
+                .arg_u32(s.qkvz as u32)
+                .arg_u32(s.value_dim as u32)
                 .arg_u32(ns_u32)
                 .arg_ptr(discard.qkv_discard)
                 .arg_u32(discard.discard_flags)
@@ -2675,7 +2779,7 @@ fn launch_strip_quant(
                 DevicePtr::NULL
             };
             KernelLaunch::new(gpu, norm_nvfp4_k)
-                .grid(super::qwen4_gdn_norm_fp8::quant_v2_strip_grid(ns_u32))
+                .grid(strip_grid)
                 .block([256, 1, 1])
                 .arg_ptr(p.gdn_out_strip)
                 .arg_ptr(p.z_row)
@@ -2686,9 +2790,9 @@ fn launch_strip_quant(
                 .arg_f32(weight_scale_2)
                 .arg_u32(128)
                 .arg_f32(p.eps)
-                .arg_u32(p.value_dim as u32)
-                .arg_u32(Plan::QKVZ as u32)
-                .arg_u32(p.value_dim as u32)
+                .arg_u32(s.value_dim as u32)
+                .arg_u32(s.qkvz as u32)
+                .arg_u32(s.value_dim as u32)
                 .arg_u32(ns_u32)
                 .arg_u32(p.row_offset as u32)
                 .arg_u32(p.total_rows as u32)
@@ -3579,5 +3683,55 @@ mod tests {
             NATIVE_TC_F16_NVFP4_CONV_SYMBOL,
             "qwen4_gdn_chunk_tc_f16_nvfp4_conv"
         );
+        assert!(native_tc_gdn_shape_eligible(
+            65, 16, 32, 128, 128, 8192, false, true
+        ));
+    }
+
+    #[test]
+    fn qwen4_35b_a3b_strip_and_nvfp4_layouts_are_exact_and_disjoint() {
+        let s = super::super::qwen4_prefill_exact_plan::SsmShape::from_heads(16, 32);
+        assert_eq!(s.key_dim, 2_048);
+        assert_eq!(s.value_dim, 4_096);
+        assert_eq!(s.conv_dim, 8_192);
+        assert_eq!(s.qkvz, 12_288);
+        assert_eq!(s.gates, 64);
+
+        // Conv strip grids on Qwen4-35B-A3B (`conv_dim = 8192 = 64 * 128 = 32 * 256`).
+        assert_eq!(conv_v3_strip_grid(s.conv_dim as u32, 512), [64, 3, 1]);
+        assert_eq!((64 * 3) % 48, 0);
+        assert_eq!(conv_v4_strip_grid(s.conv_dim as u32, 512), [32, 6, 1]);
+        assert_eq!((32 * 6) % 48, 0);
+
+        // Ping-pong 2-slot layout inside Qwen4-35B-A3B `ssm_conv_out_f32` at 16K (`384 MiB`).
+        let rows = 16_384usize;
+        let conv_arena_bytes = rows * s.qkvz * 2;
+        let scratch = DevicePtr(0x1000_0000);
+        let pp = compute_ping_pong_layout(scratch, 640, s.conv_dim, s.value_dim, conv_arena_bytes)
+            .expect("Qwen4-35B-A3B ping-pong layout must fit 16K conv arena");
+        assert!(ranges_disjoint(
+            (pp.slot_qkv[0].0, 640 * s.conv_dim * 2),
+            (pp.slot_out[0].0, 640 * s.value_dim * 2)
+        ));
+        assert!(ranges_disjoint(
+            (pp.slot_qkv[0].0, pp.total_bytes / 2),
+            (pp.slot_qkv[1].0, pp.total_bytes / 2)
+        ));
+
+        // NVFP4 activation layout inside Qwen4-35B-A3B `ssm_qkvz` (`rows = 16,384, kd = 4096`),
+        // even under `SSM_EXACT=1` where `ssm_qkvz >= M * 16,384` (gated attention Q staging).
+        let ssm_qkvz_cap = rows * 16_384;
+        let base = DevicePtr(0x3000_0000);
+        let peers = [
+            (DevicePtr(0x1000_0000), rows * s.qkvz * 2),
+            (DevicePtr(0x2800_0000), rows * s.gates * 4),
+            (DevicePtr(0x5000_0000), conv_arena_bytes),
+            (DevicePtr(0x7000_0000), rows * 2_048 * 2),
+        ];
+        let act = compute_strip_nvfp4_act_layout(base, ssm_qkvz_cap, rows, s.value_dim, &peers)
+            .expect("Qwen4-35B-A3B NVFP4 activation layout must fit ssm_qkvz");
+        assert_eq!(act.a_packed, base);
+        assert_eq!(act.a_scale, base.offset(rows * (s.value_dim / 2)));
+        assert!(act.total_bytes <= ssm_qkvz_cap);
     }
 }

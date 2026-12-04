@@ -1433,3 +1433,56 @@ extern "C" __global__ __launch_bounds__(GDN_THREADS, 1) void qwen4_gdn_chunk_tc_
         raw_qkvz, conv_state, conv_weight, conv_bias, l2_eps
     );
 }
+
+// Self-contained fallback 128x4 UE4M3 weight-scale swizzler for GDN `out_proj`
+// (`[N, K/16]` -> cuBLASLt `128x4` layout, zeroing padded rows/groups) when
+// `qwen4_nvfp4_act_quant` is not separately loaded.
+// Grid: `[div_ceil(padded_groups, 128), min(padded_N, 32768), 1]`, Block: `[128, 1, 1]`.
+extern "C" __global__ __launch_bounds__(128) void qwen4_gdn_swizzle_weight_scales_128x4(
+    const unsigned char* __restrict__ packed_in,
+    const unsigned char* __restrict__ scale_in,
+    unsigned char* __restrict__ packed_out,
+    unsigned char* __restrict__ scale_out,
+    unsigned int N,
+    unsigned int K,
+    unsigned int qg_heads,
+    unsigned int qg_head_dim
+) {
+    const unsigned int group = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int groups = K >> 4;
+    const unsigned int k_tiles = (groups + 3u) >> 2;
+    const unsigned int padded_groups = k_tiles << 2;
+    if (group >= padded_groups) return;
+
+    const unsigned int padded_n = ((N + 127u) >> 7) << 7;
+    const unsigned long long half_k = static_cast<unsigned long long>(K >> 1);
+    const unsigned int group_dim = qg_head_dim << 1;
+
+    for (unsigned int row = blockIdx.y; row < padded_n; row += gridDim.y) {
+        if (row >= N || group >= groups) {
+            scale_out[tc_scale_offset_128x4(row, group, k_tiles)] = 0u;
+            continue;
+        }
+
+        unsigned int dst_row = row;
+        if (qg_heads != 0u) {
+            const unsigned int h = row / group_dim;
+            const unsigned int idx = row - h * group_dim;
+            dst_row = (idx < qg_head_dim)
+                ? (h * qg_head_dim + idx)
+                : (qg_heads * qg_head_dim + h * qg_head_dim + (idx - qg_head_dim));
+        }
+
+        scale_out[tc_scale_offset_128x4(dst_row, group, k_tiles)] =
+            scale_in[static_cast<unsigned long long>(row) * groups + group];
+
+        if (qg_heads != 0u && packed_in != nullptr && packed_out != nullptr) {
+            const uint2 p8 = *reinterpret_cast<const uint2*>(
+                packed_in + static_cast<unsigned long long>(row) * half_k
+                + (static_cast<unsigned long long>(group) << 3));
+            *reinterpret_cast<uint2*>(
+                packed_out + static_cast<unsigned long long>(dst_row) * half_k
+                + (static_cast<unsigned long long>(group) << 3)) = p8;
+        }
+    }
+}

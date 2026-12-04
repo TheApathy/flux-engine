@@ -3,7 +3,6 @@
 //! Opt-in numerical candidate using already-resident original-layout weights.
 //! BF16-operand MMA with FP32 accumulation differs from exact GEMV arithmetic.
 
-use super::qwen4_prefill_exact_plan::Plan;
 use super::*;
 
 mod plan;
@@ -45,21 +44,14 @@ impl Qwen3SsmLayer {
             ctx.config.linear_num_key_heads,
             ctx.config.linear_num_value_heads,
         );
+        let h = ctx.config.hidden_size;
         let (weight, n, k) = match projection {
             Projection::Qkvz => (
                 self.qkvz_nvfp4.as_ref().expect("admitted NVFP4 QKVZ"),
-                if s.nv == 48 { Plan::QKVZ } else { s.qkvz },
-                Plan::H,
+                s.qkvz,
+                h,
             ),
-            Projection::Output => (
-                &self.ssm.out_proj,
-                Plan::H,
-                if s.nv == 48 {
-                    Plan::VALUE_DIM
-                } else {
-                    s.value_dim
-                },
-            ),
+            Projection::Output => (&self.ssm.out_proj, h, s.value_dim),
         };
         ops::w4a16_gemm(
             ctx.gpu,

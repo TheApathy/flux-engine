@@ -71,6 +71,7 @@ impl Qwen3SsmLayer {
     ) -> Result<()> {
         let p = self.preflight_qwen4_prefill_exact(hidden, residual, rows, state, ctx)?;
         let s = p.shape;
+        let h = p.hidden_size;
         let projection_mode = qwen4_prefill_gemm::mode()?;
         let check = if qwen4_prefill_exact::check_selected()? {
             Some(Snapshot::capture(rows, hidden, state, ctx, stream)?)
@@ -86,7 +87,7 @@ impl Qwen3SsmLayer {
         let fast = crate::layers::qwen4_fast_proj::selection()?;
         let fp8_ssm = fast.ssm && crate::layers::qwen4_fast_proj::fp8_selection()?.ssm;
         let fused_ba = fp8_ssm
-            && s.gates == Plan::GATES
+            && matches!(s.gates, 64 | 96)
             && crate::layers::qwen4_fast_proj::fp8_tensor_scales()
             && super::qwen4_ba_gemm::fused_act_selected();
         let amax_hand_off = {
@@ -123,7 +124,7 @@ impl Qwen3SsmLayer {
         let deinterleaved = ctx.buffers.ssm_deinterleaved();
         let gates = ctx.buffers.ssm_gates();
         let qkvz_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
-            ctx.buffers.sizes().ssm_deinterleaved / (Plan::QKVZ * 2),
+            ctx.buffers.sizes().ssm_deinterleaved / (s.qkvz * 2),
         );
         if fused_ba {
             static LOGGED_FUSED_BA: std::sync::Once = std::sync::Once::new();
@@ -145,7 +146,7 @@ impl Qwen3SsmLayer {
                 gates,
                 rows,
                 s.qkvz,
-                Plan::H,
+                h,
                 planar,
                 stream,
             )?;
@@ -170,7 +171,7 @@ impl Qwen3SsmLayer {
                 deinterleaved,
                 rows,
                 s.qkvz,
-                Plan::H,
+                h,
                 s.qkvz,
                 None,
                 stream,
@@ -184,7 +185,7 @@ impl Qwen3SsmLayer {
                 deinterleaved,
                 &p,
                 s.qkvz,
-                Plan::H,
+                h,
                 ctx,
                 stream,
             )?;
@@ -207,7 +208,7 @@ impl Qwen3SsmLayer {
                     gates.offset(s.nv * 4),
                     rows as u32,
                     s.gates as u32,
-                    Plan::H as u32,
+                    h as u32,
                     (s.nv / s.nk) as u32,
                     s.gates as u32,
                     stream,
@@ -244,7 +245,13 @@ impl Qwen3SsmLayer {
         // quantization after the stage mark (qwen4_gdn_norm_fp8.rs). The check
         // replays the BF16 normed rows, so it keeps the unfused path.
         let selected_norm_fp8 = if check.is_none() {
-            super::qwen4_gdn_norm_fp8::mode()?
+            let mut m = super::qwen4_gdn_norm_fp8::mode()?;
+            if m == Some(super::qwen4_gdn_norm_fp8::Mode::FiStatic)
+                && super::qwen4_gdn_fi::use_native_tc_for_heads(s.nk, s.nv)
+            {
+                m = Some(super::qwen4_gdn_norm_fp8::Mode::Static);
+            }
+            m
         } else {
             None
         };
@@ -258,9 +265,14 @@ impl Qwen3SsmLayer {
         };
         let output = ctx.buffers.moe_output();
         let mut did_strip_out_proj = false;
-        if use_fi && norm_fp8 == Some(super::qwen4_gdn_norm_fp8::Mode::Static) {
+        let want_strip_or_tc_fused = norm_fp8 == Some(super::qwen4_gdn_norm_fp8::Mode::Static)
+            || (check.is_none()
+                && super::qwen4_gdn_fi::dtype() == Some(super::qwen4_gdn_fi::FiDtype::F16)
+                && (crate::layers::qwen4_fast_proj::nvfp4::mode()?.is_enabled()
+                    || super::qwen4_gdn_fi::tc_fuse_nvfp4_requested()));
+        if use_fi && want_strip_or_tc_fused {
             let out_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
-                ctx.buffers.sizes().moe_output / (Plan::H * 2),
+                ctx.buffers.sizes().moe_output / (h * 2),
             );
             did_strip_out_proj = self.try_qwen4_gdn_fi_strip_norm_fp8_out_proj(
                 state,
@@ -403,7 +415,7 @@ impl Qwen3SsmLayer {
             }
             mark("gdn_conv_norm", stream);
             let out_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
-                ctx.buffers.sizes().moe_output / (Plan::H * 2),
+                ctx.buffers.sizes().moe_output / (h * 2),
             );
             if let Some(s_nf8) = nf8 {
                 self.qwen4_gdn_nf8_out_proj(s_nf8, output, rows, ctx, stream)?;
@@ -426,9 +438,9 @@ impl Qwen3SsmLayer {
                     &self.ssm.out_proj,
                     output,
                     rows,
-                    Plan::H,
+                    h,
                     s.value_dim,
-                    Plan::H,
+                    h,
                     None,
                     stream,
                 )?;
@@ -440,7 +452,7 @@ impl Qwen3SsmLayer {
                     &self.ssm.out_proj,
                     output,
                     &p,
-                    Plan::H,
+                    h,
                     s.value_dim,
                     ctx,
                     stream,
@@ -451,7 +463,7 @@ impl Qwen3SsmLayer {
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm
         {
-            comm.all_reduce_async(output.0, rows * Plan::H * 2, stream)?;
+            comm.all_reduce_async(output.0, rows * h * 2, stream)?;
         }
         mark("proj_out", stream);
         if let Some(check) = check {
