@@ -83,10 +83,12 @@ impl Qwen3SsmLayer {
         ensure!(
             ctx.config.is_qwen4_exp()
                 && ctx.config.hc_count == 4
-                && ctx.config.hidden_size == 2_560
-                && ctx.config.residual_width() == 10_240
+                && matches!(
+                    (ctx.config.hidden_size, ctx.config.residual_width()),
+                    (2_560, 10_240) | (2_048, 8_192)
+                )
                 && !ctx.config.use_fp32_residual(),
-            "Qwen4 native multi-seq SSM requires the canonical BF16 Flash-Next geometry"
+            "Qwen4 native multi-seq SSM requires canonical BF16 Qwen4 (2560/10240 or 2048/8192) geometry"
         );
         let (attn_hyper, mlp_hyper) = match (&self.qwen4_attn_hyper, &self.qwen4_mlp_hyper) {
             (Some(attn), Some(mlp)) => (attn, mlp),
@@ -214,10 +216,12 @@ impl Qwen3SsmLayer {
         ensure!(
             ctx.config.is_qwen4_exp()
                 && ctx.config.hc_count == 4
-                && ctx.config.hidden_size == 2_560
-                && ctx.config.residual_width() == 10_240
+                && matches!(
+                    (ctx.config.hidden_size, ctx.config.residual_width()),
+                    (2_560, 10_240) | (2_048, 8_192)
+                )
                 && !ctx.config.use_fp32_residual(),
-            "Qwen4 native multi-seq SSM requires the canonical BF16 Flash-Next geometry"
+            "Qwen4 native multi-seq SSM requires canonical BF16 Qwen4 (2560/10240 or 2048/8192) geometry"
         );
         let (attn_hyper, mlp_hyper) = match (&self.qwen4_attn_hyper, &self.qwen4_mlp_hyper) {
             (Some(attn), Some(mlp)) => (attn, mlp),

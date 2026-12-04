@@ -1677,17 +1677,17 @@ fn run_bf16_gemm_unchecked(
         )?;
     }
 
-    cublaslt::nvfp4_gemm_block_scaled(
+    launch_nvfp4_gemm_l2_strips(
         scratch.a_packed.0.0,
         scratch.a_scale.0.0,
         cached_w.packed.0,
         cached_w.scale_swizzled.0,
         out.0,
-        u32::try_from(m)?,
-        u32::try_from(n)?,
-        u32::try_from(k)?,
-        u32::try_from(ldc)?,
-        BlockScaleScalars::device_alpha(d_alpha.0),
+        m,
+        n,
+        k,
+        ldc,
+        d_alpha.0,
         stream,
     )?;
     Ok(true)
@@ -1747,20 +1747,102 @@ fn run_e4m3_gemm_unchecked(
         stream,
     )?;
 
-    cublaslt::nvfp4_gemm_block_scaled(
+    launch_nvfp4_gemm_l2_strips(
         scratch.a_packed.0.0,
         scratch.a_scale.0.0,
         cached_w.packed.0,
         cached_w.scale_swizzled.0,
         out.0,
-        u32::try_from(m)?,
-        u32::try_from(n)?,
-        u32::try_from(k)?,
-        u32::try_from(ldc)?,
-        BlockScaleScalars::device_alpha(d_alpha.0),
+        m,
+        n,
+        k,
+        ldc,
+        d_alpha.0,
         stream,
     )?;
     Ok(true)
+}
+
+/// Row-strip ceiling on <=64-SM GB10 UMA (`24 MiB` L2) for wide (`n >= 8192`) NVFP4 GEMMs.
+const GB10_NVFP4_WIDE_STRIP_ROWS: usize = 8_192;
+
+/// Computes `(act_ptr, act_scale_ptr, out_ptr)` for a `128`-row-aligned slice starting at `row_off`.
+#[must_use]
+fn nvfp4_strip_slice_ptrs(
+    act: u64,
+    act_scale: u64,
+    out: u64,
+    row_off: usize,
+    k: usize,
+    ldc: usize,
+) -> (u64, u64, u64) {
+    debug_assert!(row_off.is_multiple_of(128));
+    let act_off = (row_off * (k / 2)) as u64;
+    let scale_off = block_scale_padded_bytes(row_off as u32, k as u32, NVFP4_BLOCK_SIZE) as u64;
+    let out_off = (row_off * ldc * 2) as u64;
+    (act + act_off, act_scale + scale_off, out + out_off)
+}
+
+/// Launches [`cublaslt::nvfp4_gemm_block_scaled`], slicing `m > 8192` with wide `n >= 8192`
+/// into `8192`-row strips (`64 * 128`, exact `128x4` swizzle tile boundary) on <=64-SM GB10
+/// so `16384 x 12288` QKVZ / `16384 x 8192` Q avoids L2/tile blowup with 0-ULP identical math.
+#[allow(clippy::too_many_arguments)]
+fn launch_nvfp4_gemm_l2_strips(
+    act: u64,
+    act_scale: u64,
+    weight: u64,
+    weight_scale: u64,
+    out: u64,
+    m: usize,
+    n: usize,
+    k: usize,
+    ldc: usize,
+    d_alpha: u64,
+    stream: u64,
+) -> Result<()> {
+    let n_u32 = u32::try_from(n)?;
+    let k_u32 = u32::try_from(k)?;
+    let ldc_u32 = u32::try_from(ldc)?;
+    if atlas_core::device::active_sm_count() <= 64
+        && m > GB10_NVFP4_WIDE_STRIP_ROWS
+        && n >= 8_192
+        && k.is_multiple_of(32)
+    {
+        let mut row_off = 0usize;
+        while row_off < m {
+            let strip_m = (m - row_off).min(GB10_NVFP4_WIDE_STRIP_ROWS);
+            let (act_s, scale_s, out_s) =
+                nvfp4_strip_slice_ptrs(act, act_scale, out, row_off, k, ldc);
+            cublaslt::nvfp4_gemm_block_scaled(
+                act_s,
+                scale_s,
+                weight,
+                weight_scale,
+                out_s,
+                u32::try_from(strip_m)?,
+                n_u32,
+                k_u32,
+                ldc_u32,
+                BlockScaleScalars::device_alpha(d_alpha),
+                stream,
+            )?;
+            row_off += strip_m;
+        }
+        return Ok(());
+    }
+    cublaslt::nvfp4_gemm_block_scaled(
+        act,
+        act_scale,
+        weight,
+        weight_scale,
+        out,
+        u32::try_from(m)?,
+        n_u32,
+        k_u32,
+        ldc_u32,
+        BlockScaleScalars::device_alpha(d_alpha),
+        stream,
+    )
 }
 
 /// Try dispatching one BF16-activation projection via native cuBLASLt NVFP4.
@@ -2075,21 +2157,18 @@ fn run_shared_act_all_unchecked(
         .arg_ptr(scratch.alpha(0))
         .launch(stream)?;
 
-    let m_u32 = u32::try_from(m)?;
-    let k_u32 = u32::try_from(k)?;
-    let ldc_u32 = u32::try_from(ldc)?;
     for (i, o) in outs.iter().enumerate() {
-        cublaslt::nvfp4_gemm_block_scaled(
+        launch_nvfp4_gemm_l2_strips(
             scratch.a_packed.0.0,
             scratch.a_scale.0.0,
             cached_weights[i].packed.0,
             cached_weights[i].scale_swizzled.0,
             o.out.0,
-            m_u32,
-            u32::try_from(o.n)?,
-            k_u32,
-            ldc_u32,
-            BlockScaleScalars::device_alpha(scratch.alpha(i).0),
+            m,
+            o.n,
+            k,
+            ldc,
+            scratch.alpha(i).0,
             stream,
         )?;
     }
@@ -2349,10 +2428,6 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
             stream,
         )?;
         debug_assert!(launched, "ba_nvfp4_ready_for_dim guaranteed kernel handle");
-        let m_u32 = u32::try_from(m)?;
-        let k_u32 = u32::try_from(k)?;
-        let n_u32 = u32::try_from(n_qkvz)?;
-
         let d_alpha = scratch.alpha(0);
         KernelLaunch::new(gpu, ks.compute_alphas4)
             .grid([1, 1, 1])
@@ -2366,17 +2441,17 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
             .arg_ptr(d_alpha)
             .launch(stream)?;
 
-        cublaslt::nvfp4_gemm_block_scaled(
+        launch_nvfp4_gemm_l2_strips(
             scratch.a_packed.0.0,
             scratch.a_scale.0.0,
             cached_w.packed.0,
             cached_w.scale_swizzled.0,
             qkvz_out.0,
-            m_u32,
-            n_u32,
-            k_u32,
-            n_u32,
-            BlockScaleScalars::device_alpha(d_alpha.0),
+            m,
+            n_qkvz,
+            k,
+            n_qkvz,
+            d_alpha.0,
             stream,
         )?;
 
@@ -3612,6 +3687,26 @@ mod tests {
 
         for ptr in kept_weights.into_inner() {
             let _ = gpu.free(ptr);
+        }
+    }
+
+    #[test]
+    fn nvfp4_strip_slice_ptrs_aligns_128x4_swizzle_and_packed_extents() {
+        let base_act = 0x1000_0000u64;
+        let base_scale = 0x2000_0000u64;
+        let base_out = 0x3000_0000u64;
+        for (k, ldc) in [(2048usize, 12_288usize), (2560, 16_384)] {
+            let (a0, s0, o0) =
+                super::nvfp4_strip_slice_ptrs(base_act, base_scale, base_out, 0, k, ldc);
+            assert_eq!((a0, s0, o0), (base_act, base_scale, base_out));
+            let (a1, s1, o1) =
+                super::nvfp4_strip_slice_ptrs(base_act, base_scale, base_out, 8_192, k, ldc);
+            assert_eq!(a1 - base_act, (8_192 * (k / 2)) as u64);
+            assert_eq!(s1 - base_scale, (8_192 * (k / 16)) as u64);
+            assert_eq!(o1 - base_out, (8_192 * ldc * 2) as u64);
+            assert_eq!(a1 % 16, 0);
+            assert_eq!(s1 % 16, 0);
+            assert_eq!(o1 % 16, 0);
         }
     }
 }

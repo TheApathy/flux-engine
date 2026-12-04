@@ -453,10 +453,12 @@ impl TransformerModel {
         anyhow::ensure!(
             self.config.is_qwen4_exp()
                 && self.config.hc_count == 4
-                && self.config.hidden_size == 2_560
-                && self.config.residual_width() == 10_240
+                && matches!(
+                    (self.config.hidden_size, self.config.residual_width()),
+                    (2_560, 10_240) | (2_048, 8_192)
+                )
                 && !self.config.use_fp32_residual(),
-            "native Qwen4 decode requires the canonical BF16 Flash-Next geometry"
+            "native Qwen4 decode requires canonical BF16 Qwen4 (2560/10240 or 2048/8192) geometry"
         );
         let topology_ok = (self.config.tp_world_size == 1
             && self.config.ep_world_size == 1
