@@ -653,14 +653,13 @@ pub(crate) fn admit_request(
         moe_selected && exact_hyper && exact_qkv16 && exact_o16,
         "{SELECTOR} requires exact MoE, HC, QKV16, and O16 prefill"
     );
-    let tp = config.tp_world_size.max(1);
+    let (tp, q_heads) = (config.tp_world_size.max(1), config.num_attention_heads);
     ensure!(
         config.is_qwen4_exp()
-            && config.hidden_size == 2560
-            && config.num_attention_heads * tp == 24
+            && matches!((config.hidden_size, q_heads * tp), (2560, 24) | (2048, 16))
             && config.num_key_value_heads * config.kv_tp_size() == 2
             && config.head_dim == 256,
-        "{SELECTOR} requires canonical Flash-Next attention geometry"
+        "{SELECTOR} requires canonical Qwen4 attention geometry"
     );
     let min_rows = if super::geometry_or_legacy().tail {
         2

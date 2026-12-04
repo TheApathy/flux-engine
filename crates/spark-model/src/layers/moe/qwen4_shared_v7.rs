@@ -167,23 +167,42 @@ pub(crate) fn pretranscode_active_for(rows: usize) -> bool {
     pretranscode_selected() && pretranscode_mode().active_for(rows)
 }
 
-fn resolve_pretranscode_use(
+fn resolve_pretranscode_use_for_shape(
     mode: PretranscodeMode,
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     w4a8_tag: &str,
     ssm_bytes: usize,
 ) -> Result<bool> {
     if !mode.active_for(rows) || w4a8_tag != "v28" {
         return Ok(false);
     }
-    if ssm_bytes < PRETRANSCODE_SCRATCH_BYTES {
+    let need_bytes = shape.shared_pretranscode_total_bytes();
+    if ssm_bytes < need_bytes {
         ensure!(
             mode != PretranscodeMode::Force,
-            "{PRETRANSCODE_SELECTOR}=force requires ssm_deinterleaved >= {PRETRANSCODE_SCRATCH_BYTES} B, got {ssm_bytes} B (rows={rows})"
+            "{PRETRANSCODE_SELECTOR}=force requires ssm_deinterleaved >= {need_bytes} B, got {ssm_bytes} B (rows={rows})"
         );
         return Ok(false);
     }
     Ok(true)
+}
+
+#[cfg(test)]
+fn resolve_pretranscode_use(
+    mode: PretranscodeMode,
+    rows: usize,
+    w4a8_tag: &str,
+    ssm_bytes: usize,
+) -> Result<bool> {
+    let _ = PRETRANSCODE_SCRATCH_BYTES;
+    resolve_pretranscode_use_for_shape(
+        mode,
+        rows,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        w4a8_tag,
+        ssm_bytes,
+    )
 }
 
 #[must_use]
@@ -513,18 +532,24 @@ impl Drop for SharedOverlapJoinGuard<'_> {
 }
 
 /// Required `ssm_deinterleaved` scratch bytes for side-stream shared W4A8 overlap.
-///
-/// When `pretranscode` is active, the 4.83 MiB pre-transcoded weight slabs occupy
-/// `[0..PRETRANSCODE_SCRATCH_BYTES)` (512-byte aligned) and the MXFP8 activated
-/// intermediate `(aq, as_)` follows immediately at `PRETRANSCODE_SCRATCH_BYTES`.
 #[must_use]
-const fn overlap_ssm_scratch_bytes(rows: usize, pretranscode: bool) -> usize {
-    let act_bytes = rows * SHARED_W4A8_ACT_BYTES_PER_ROW;
+const fn overlap_ssm_scratch_bytes_for_shape(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+    pretranscode: bool,
+) -> usize {
+    let act_bytes = rows * shape.shared_oq_mxfp8_bytes_per_row();
     if pretranscode {
-        PRETRANSCODE_SCRATCH_BYTES + act_bytes
+        shape.shared_pretranscode_total_bytes() + act_bytes
     } else {
         act_bytes
     }
+}
+
+#[cfg(test)]
+#[must_use]
+const fn overlap_ssm_scratch_bytes(rows: usize, pretranscode: bool) -> usize {
+    overlap_ssm_scratch_bytes_for_shape(rows, abi::Qwen4MoeShape::FLASH_NEXT, pretranscode)
 }
 
 /// Explicit `(base, byte_len)` views of every MoE prefill arena checked for side-stream
@@ -550,15 +575,17 @@ struct SharedOverlapArenas {
 /// `expert_up_out` read-only `xq`/`xs`) are pairwise disjoint and disjoint from every
 /// routed/combine arena buffer.
 #[must_use]
-fn shared_overlap_regions_disjoint(
+fn shared_overlap_regions_disjoint_for_shape(
     arenas: SharedOverlapArenas,
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     ssm_bytes: usize,
 ) -> bool {
-    let Some(out_bytes) = rows.checked_mul(2560 * 2) else {
+    let _ = (SHARED_W4A8_XQ_BYTES_PER_ROW, SHARED_W4A8_ACT_BYTES_PER_ROW);
+    let Some(out_bytes) = rows.checked_mul(shape.hidden * 2) else {
         return false;
     };
-    let Some(xq_bytes) = rows.checked_mul(SHARED_W4A8_XQ_BYTES_PER_ROW) else {
+    let Some(xq_bytes) = rows.checked_mul(shape.xq_mxfp8_bytes_per_row()) else {
         return false;
     };
     if rows == 0
@@ -626,14 +653,30 @@ fn shared_overlap_regions_disjoint(
     true
 }
 
+#[cfg(test)]
+#[must_use]
+fn shared_overlap_regions_disjoint(
+    arenas: SharedOverlapArenas,
+    rows: usize,
+    ssm_bytes: usize,
+) -> bool {
+    shared_overlap_regions_disjoint_for_shape(
+        arenas,
+        rows,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        ssm_bytes,
+    )
+}
+
 fn shared_overlap_arenas_disjoint(
     ctx: &ForwardContext,
     input: DevicePtr,
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     ssm_bytes: usize,
 ) -> bool {
     let sizes = ctx.buffers.sizes();
-    let Some(out_bytes) = rows.checked_mul(2560 * 2) else {
+    let Some(out_bytes) = rows.checked_mul(shape.hidden * 2) else {
         return false;
     };
     let input_bytes = if input == ctx.buffers.norm_output() {
@@ -643,7 +686,7 @@ fn shared_overlap_arenas_disjoint(
     };
     let gate_scalars = ctx.buffers.moe_gate_scalars();
     let moe_out = ctx.buffers.moe_output();
-    shared_overlap_regions_disjoint(
+    shared_overlap_regions_disjoint_for_shape(
         SharedOverlapArenas {
             ssm_deinterleaved: (ctx.buffers.ssm_deinterleaved(), sizes.ssm_deinterleaved),
             attn_output: (ctx.buffers.attn_output(), sizes.attn_output),
@@ -661,6 +704,7 @@ fn shared_overlap_arenas_disjoint(
                 .then_some((moe_out, sizes.moe_output)),
         },
         rows,
+        shape,
         ssm_bytes,
     )
 }
@@ -793,8 +837,9 @@ struct PretranscodeGateUpDispatch {
 }
 
 #[must_use]
-const fn select_pretranscode_gateup_dispatch(
+const fn select_pretranscode_gateup_dispatch_for_shape(
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     use_2stage: bool,
     fallback_block: u32,
 ) -> PretranscodeGateUpDispatch {
@@ -802,23 +847,38 @@ const fn select_pretranscode_gateup_dispatch(
     if use_2stage {
         PretranscodeGateUpDispatch {
             use_2stage: true,
-            grid_x: (items * 10) as u32,
+            grid_x: (items * (shape.shared_inter / 64)) as u32,
             block_x: V28_SHARED_GATEUP_2STAGE_BLOCK,
             smem_bytes: V28_SHARED_GATEUP_2STAGE_SMEM,
         }
     } else {
         PretranscodeGateUpDispatch {
             use_2stage: false,
-            grid_x: (items * 5) as u32,
+            grid_x: (items * (shape.shared_inter / 128)) as u32,
             block_x: fallback_block,
             smem_bytes: V28_SHARED_SMEM,
         }
     }
 }
 
+#[cfg(test)]
+#[must_use]
+const fn select_pretranscode_gateup_dispatch(
+    rows: usize,
+    use_2stage: bool,
+    fallback_block: u32,
+) -> PretranscodeGateUpDispatch {
+    select_pretranscode_gateup_dispatch_for_shape(
+        rows,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        use_2stage,
+        fallback_block,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PretranscodeDownPreference {
-    /// Prefer 4-stage `TN=256` `_discard` (`items * 10` CTAs, half the `aq` reads and atomics).
+    /// Prefer 4-stage `TN=256` `_discard` (`items * (hidden / 256)` CTAs, half the `aq` reads and atomics).
     FourStageDiscard,
     /// Prefer 2-stage `TN=128` `_2stage` (`<= 48 KiB` SMEM for concurrent `AfterRouted` overlap).
     TwoStage,
@@ -840,8 +900,9 @@ struct PretranscodeDownDispatch {
 }
 
 #[must_use]
-const fn select_pretranscode_down_dispatch(
+const fn select_pretranscode_down_dispatch_for_shape(
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     preference: PretranscodeDownPreference,
     has_discard: bool,
     has_2stage: bool,
@@ -871,19 +932,38 @@ const fn select_pretranscode_down_dispatch(
     match variant {
         PretranscodeDownVariant::TwoStage => PretranscodeDownDispatch {
             variant,
-            grid_x: (items * 20) as u32,
+            grid_x: (items * shape.dn_n_tiles_128()) as u32,
             block_x: V28_SHARED_DOWN_2STAGE_BLOCK,
             smem_bytes: V28_SHARED_DOWN_2STAGE_SMEM,
         },
         PretranscodeDownVariant::FourStageDiscard | PretranscodeDownVariant::FourStagePlain => {
             PretranscodeDownDispatch {
                 variant,
-                grid_x: (items * 10) as u32,
+                grid_x: (items * shape.dn_n_tiles_256()) as u32,
                 block_x: fallback_block,
                 smem_bytes: V28_SHARED_SMEM,
             }
         }
     }
+}
+
+#[cfg(test)]
+#[must_use]
+const fn select_pretranscode_down_dispatch(
+    rows: usize,
+    preference: PretranscodeDownPreference,
+    has_discard: bool,
+    has_2stage: bool,
+    fallback_block: u32,
+) -> PretranscodeDownDispatch {
+    select_pretranscode_down_dispatch_for_shape(
+        rows,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        preference,
+        has_discard,
+        has_2stage,
+        fallback_block,
+    )
 }
 
 fn pretranscode_kernels(gpu: &dyn GpuBackend) -> Result<PretranscodeKernels> {
@@ -1109,10 +1189,13 @@ pub(super) const fn shared_constant_len(rows: usize) -> usize {
     abi::CONTRACT_BYTES + WORKSPACE_HEADER + rows.div_ceil(V7_TILE_M) * 8 + 8
 }
 
-/// Build the single concatenated `"shared"` constant blob (`contract || workspace || offsets`)
+/// Build the single concatenated `"shared*"` constant blob (`contract || workspace || offsets`)
 /// with one allocation (called only on first cache miss or load-time prewarm).
-pub(super) fn shared_constant_bytes(rows: usize) -> Result<Vec<u8>> {
-    let contract_bytes = abi::contract(rows).map_err(anyhow::Error::msg)?;
+pub(super) fn shared_constant_bytes_for_shape(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+) -> Result<Vec<u8>> {
+    let contract_bytes = abi::contract_for_shape(rows, shape).map_err(anyhow::Error::msg)?;
     let items = rows.div_ceil(V7_TILE_M);
     let ws_len = WORKSPACE_HEADER + items * 8;
     ensure!(
@@ -1121,19 +1204,19 @@ pub(super) fn shared_constant_bytes(rows: usize) -> Result<Vec<u8>> {
     );
     let mut bytes = Vec::with_capacity(abi::CONTRACT_BYTES + ws_len + 8);
     bytes.extend_from_slice(&contract_bytes);
-    append_workspace_bytes(&mut bytes, rows);
+    append_workspace_bytes_for_shape(&mut bytes, rows, shape);
     bytes.extend_from_slice(&0u32.to_le_bytes());
     bytes.extend_from_slice(&(rows as u32).to_le_bytes());
     Ok(bytes)
 }
 
-fn append_workspace_bytes(w: &mut Vec<u8>, rows: usize) {
+fn append_workspace_bytes_for_shape(w: &mut Vec<u8>, rows: usize, shape: abi::Qwen4MoeShape) {
     let items = rows.div_ceil(V7_TILE_M);
     w.extend_from_slice(&WORKSPACE_MAGIC.to_le_bytes()); // ready_magic
     for word in [
         1u32,
         rows as u32,
-        rows as u32 * 10,
+        rows as u32 * shape.top_k_u32(),
         items as u32,
         1,
         rows as u32,
@@ -1149,11 +1232,16 @@ fn append_workspace_bytes(w: &mut Vec<u8>, rows: usize) {
     }
 }
 
-fn workspace_bytes(rows: usize) -> Vec<u8> {
+fn workspace_bytes_for_shape(rows: usize, shape: abi::Qwen4MoeShape) -> Vec<u8> {
     let items = rows.div_ceil(V7_TILE_M);
     let mut w = Vec::with_capacity(WORKSPACE_HEADER + items * 8);
-    append_workspace_bytes(&mut w, rows);
+    append_workspace_bytes_for_shape(&mut w, rows, shape);
     w
+}
+
+#[cfg(test)]
+fn workspace_bytes(rows: usize) -> Vec<u8> {
+    workspace_bytes_for_shape(rows, abi::Qwen4MoeShape::FLASH_NEXT)
 }
 
 /// Pre-staged descriptors for launching the W4A8 shared expert (direct or V28 pre-transcoded)
@@ -1187,7 +1275,7 @@ impl SharedW4a8OverlapPrepared {
     pub(super) fn launch(&self, gpu: &dyn GpuBackend, stream: u64) -> Result<()> {
         if let Some((pt, bt_gateup)) = self.pretranscode {
             launch_pretranscode_w4a8_gemms(gpu, self, pt, bt_gateup, stream)?;
-            log_pretranscode_engaged(self.rows);
+            log_pretranscode_engaged(self.rows, self.wide.shape);
         } else {
             launch_direct_w4a8_gemms(gpu, self, stream)?;
         }
@@ -1302,12 +1390,23 @@ const PRETRANSCODE_HIGH_SM_THRESHOLD: u32 = 64;
 
 #[inline]
 #[must_use]
-const fn pretranscode_grid_for_sm(sm_count: u32) -> u32 {
+const fn pretranscode_grid_for_shape_and_sm(shape: abi::Qwen4MoeShape, sm_count: u32) -> u32 {
+    let total = shape.shared_pretranscode_total_slices();
     if sm_count > PRETRANSCODE_HIGH_SM_THRESHOLD {
-        PRETRANSCODE_TOTAL_SLICES
-    } else {
+        total
+    } else if PRETRANSCODE_GRID_GB10 < total {
         PRETRANSCODE_GRID_GB10
+    } else {
+        total
     }
+}
+
+#[cfg(test)]
+#[inline]
+#[must_use]
+const fn pretranscode_grid_for_sm(sm_count: u32) -> u32 {
+    let _ = PRETRANSCODE_TOTAL_SLICES;
+    pretranscode_grid_for_shape_and_sm(abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
 }
 
 fn launch_pretranscode_w4a8_gemms(
@@ -1317,10 +1416,18 @@ fn launch_pretranscode_w4a8_gemms(
     bt_gateup: DevicePtr,
     stream: u64,
 ) -> Result<()> {
-    let sf_gateup = bt_gateup.offset(BT_GATEUP_BYTES);
-    let bt_down = sf_gateup.offset(SF_GATEUP_BYTES);
-    let sf_down = bt_down.offset(BT_DOWN_BYTES);
-    let pre_grid = pretranscode_grid_for_sm(atlas_core::device::active_sm_count());
+    let _ = (
+        BT_GATEUP_BYTES,
+        SF_GATEUP_BYTES,
+        BT_DOWN_BYTES,
+        SF_DOWN_BYTES,
+        PRETRANSCODE_TOTAL_SLICES,
+    );
+    let shape = p.wide.shape;
+    let sf_gateup = bt_gateup.offset(shape.shared_pretranscode_gu_q_bytes());
+    let bt_down = sf_gateup.offset(shape.shared_pretranscode_gu_s_bytes());
+    let sf_down = bt_down.offset(shape.shared_pretranscode_dn_q_bytes());
+    let pre_grid = pretranscode_grid_for_shape_and_sm(shape, atlas_core::device::active_sm_count());
     KernelLaunch::new(gpu, pt.pre)
         .grid([pre_grid, 1, 1])
         .block([512, 1, 1])
@@ -1334,8 +1441,12 @@ fn launch_pretranscode_w4a8_gemms(
         Some(k) if p.use_gateup_2stage => (k, true),
         _ => (pt.gateup, false),
     };
-    let gateup_dispatch =
-        select_pretranscode_gateup_dispatch(p.rows, use_gateup_2stage, p.wide.w4a8_block);
+    let gateup_dispatch = select_pretranscode_gateup_dispatch_for_shape(
+        p.rows,
+        shape,
+        use_gateup_2stage,
+        p.wide.w4a8_block,
+    );
     KernelLaunch::new(gpu, gateup_kernel)
         .grid([gateup_dispatch.grid_x, 1, 1])
         .block([gateup_dispatch.block_x, 1, 1])
@@ -1353,15 +1464,15 @@ fn launch_pretranscode_w4a8_gemms(
         .arg_ptr(p.contract)
         .arg_ptr(p.workspace)
         .arg_ptr(p.status)
-        .arg_u32(640)
-        .arg_u32(2560)
+        .arg_u32(shape.shared_inter_u32())
+        .arg_u32(shape.hidden_u32())
         .launch(stream)?;
     if !p.gate_scalars_out.is_null()
         && let Some(gated_kernel) = pt.gemm_2stage_gated
     {
         let items = p.rows.div_ceil(V7_TILE_M);
         return KernelLaunch::new(gpu, gated_kernel)
-            .grid([(items * 20) as u32, 1, 1])
+            .grid([(items * shape.dn_n_tiles_128()) as u32, 1, 1])
             .block([V28_SHARED_DOWN_2STAGE_BLOCK, 1, 1])
             .shared_mem(V28_SHARED_DOWN_2STAGE_SMEM)
             .arg_ptr(p.aq)
@@ -1375,15 +1486,16 @@ fn launch_pretranscode_w4a8_gemms(
             .arg_ptr(p.contract)
             .arg_ptr(p.workspace)
             .arg_ptr(p.status)
-            .arg_u32(2560)
-            .arg_u32(640)
+            .arg_u32(shape.hidden_u32())
+            .arg_u32(shape.shared_inter_u32())
             .arg_ptr(bt_gateup)
             .arg_ptr(pt.discard_counters)
             .arg_ptr(p.gate_scalars_out)
             .launch(stream);
     }
-    let down_dispatch = select_pretranscode_down_dispatch(
+    let down_dispatch = select_pretranscode_down_dispatch_for_shape(
         p.rows,
+        shape,
         p.down_preference,
         pt.gemm_discard.is_some(),
         pt.gemm_2stage.is_some(),
@@ -1410,8 +1522,8 @@ fn launch_pretranscode_w4a8_gemms(
             .arg_ptr(p.contract)
             .arg_ptr(p.workspace)
             .arg_ptr(p.status)
-            .arg_u32(2560)
-            .arg_u32(640)
+            .arg_u32(shape.hidden_u32())
+            .arg_u32(shape.shared_inter_u32())
             .arg_ptr(bt_gateup)
             .arg_ptr(pt.discard_counters)
             .launch(stream)
@@ -1431,17 +1543,19 @@ fn launch_pretranscode_w4a8_gemms(
             .arg_ptr(p.contract)
             .arg_ptr(p.workspace)
             .arg_ptr(p.status)
-            .arg_u32(2560)
-            .arg_u32(640)
+            .arg_u32(shape.hidden_u32())
+            .arg_u32(shape.shared_inter_u32())
             .launch(stream)
     }
 }
 
-fn log_pretranscode_engaged(rows: usize) {
+fn log_pretranscode_engaged(rows: usize, shape: abi::Qwen4MoeShape) {
     static LOGGED_PT: std::sync::Once = std::sync::Once::new();
+    let _ = PRETRANSCODE_SCRATCH_BYTES;
     LOGGED_PT.call_once(|| {
         tracing::info!(
-            "MOE_PREFILL_SHARED_W4A8_PRETRANSCODE_ENGAGED selector={PRETRANSCODE_SELECTOR} rows={rows} scratch_bytes={PRETRANSCODE_SCRATCH_BYTES} bit_identical_to_v28"
+            "MOE_PREFILL_SHARED_W4A8_PRETRANSCODE_ENGAGED selector={PRETRANSCODE_SELECTOR} rows={rows} scratch_bytes={} bit_identical_to_v28",
+            shape.shared_pretranscode_total_bytes(),
         );
     });
 }
@@ -1485,44 +1599,76 @@ struct SharedV28LaunchPlan {
 }
 
 #[must_use]
+fn select_shared_v28_launch_plan_for_shape_with_policy(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+    m32_active: bool,
+    det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
+) -> SharedV28LaunchPlan {
+    let items = rows.div_ceil(V7_TILE_M);
+    let gu_128 = shape.shared_inter / 128;
+    let dn_256 = shape.dn_n_tiles_256();
+    if det_batch.is_enabled() {
+        return SharedV28LaunchPlan {
+            tile: super::qwen4_compact_ops::V28OpTile::M64,
+            grid_gateup: (items * gu_128).clamp(1, abi::GRID as usize) as u32,
+            grid_down: (items * dn_256).clamp(1, abi::GRID as usize) as u32,
+        };
+    }
+    select_shared_v28_launch_plan_for_shape(rows, shape, m32_active)
+}
+
+#[cfg(test)]
+#[must_use]
 fn select_shared_v28_launch_plan_with_policy(
     rows: usize,
     m32_active: bool,
     det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
 ) -> SharedV28LaunchPlan {
-    if det_batch.is_enabled() {
-        let items = rows.div_ceil(V7_TILE_M);
-        return SharedV28LaunchPlan {
-            tile: super::qwen4_compact_ops::V28OpTile::M64,
-            grid_gateup: (items * 5).clamp(1, abi::GRID as usize) as u32,
-            grid_down: (items * 10).clamp(1, abi::GRID as usize) as u32,
-        };
-    }
-    select_shared_v28_launch_plan(rows, m32_active)
+    select_shared_v28_launch_plan_for_shape_with_policy(
+        rows,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        m32_active,
+        det_batch,
+    )
 }
 
 #[must_use]
-fn select_shared_v28_launch_plan(rows: usize, m32_active: bool) -> SharedV28LaunchPlan {
+fn select_shared_v28_launch_plan_for_shape(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+    m32_active: bool,
+) -> SharedV28LaunchPlan {
     let items = rows.div_ceil(V7_TILE_M);
+    let gu_64 = shape.shared_inter / 64;
+    let gu_128 = shape.shared_inter / 128;
+    let dn_128 = shape.dn_n_tiles_128();
+    let dn_256 = shape.dn_n_tiles_256();
     if rows <= SHARED_V28_M32_MAX_ROWS && m32_active {
         SharedV28LaunchPlan {
             tile: super::qwen4_compact_ops::V28OpTile::M32,
-            grid_gateup: (items * 10).clamp(1, abi::GRID as usize) as u32,
-            grid_down: (items * 20).clamp(1, abi::GRID as usize) as u32,
+            grid_gateup: (items * gu_64).clamp(1, abi::GRID as usize) as u32,
+            grid_down: (items * dn_128).clamp(1, abi::GRID as usize) as u32,
         }
     } else if rows <= SHARED_V28_M64_MAX_ROWS {
         SharedV28LaunchPlan {
             tile: super::qwen4_compact_ops::V28OpTile::M64,
-            grid_gateup: (items * 5).clamp(1, abi::GRID as usize) as u32,
-            grid_down: (items * 10).clamp(1, abi::GRID as usize) as u32,
+            grid_gateup: (items * gu_128).clamp(1, abi::GRID as usize) as u32,
+            grid_down: (items * dn_256).clamp(1, abi::GRID as usize) as u32,
         }
     } else {
         SharedV28LaunchPlan {
             tile: super::qwen4_compact_ops::V28OpTile::Twarp,
-            grid_gateup: (items * 5).clamp(1, abi::GRID as usize) as u32,
-            grid_down: (items * 10).clamp(1, abi::GRID as usize) as u32,
+            grid_gateup: (items * gu_128).clamp(1, abi::GRID as usize) as u32,
+            grid_down: (items * dn_256).clamp(1, abi::GRID as usize) as u32,
         }
     }
+}
+
+#[cfg(test)]
+#[must_use]
+fn select_shared_v28_launch_plan(rows: usize, m32_active: bool) -> SharedV28LaunchPlan {
+    select_shared_v28_launch_plan_for_shape(rows, abi::Qwen4MoeShape::FLASH_NEXT, m32_active)
 }
 
 fn launch_direct_w4a8_gemms(
@@ -1530,10 +1676,12 @@ fn launch_direct_w4a8_gemms(
     p: &SharedW4a8OverlapPrepared,
     stream: u64,
 ) -> Result<()> {
+    let shape = p.wide.shape;
     let (grid_gateup, grid_down, block, gateup_k, gateup_smem, down_k, down_smem) =
         if p.wide.w4a8_tag == "v28" {
-            let plan = select_shared_v28_launch_plan_with_policy(
+            let plan = select_shared_v28_launch_plan_for_shape_with_policy(
                 p.rows,
+                shape,
                 super::qwen4_compact_ops::v28_m32_active_for_scope(),
                 crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled(),
             );
@@ -1602,8 +1750,8 @@ fn launch_direct_w4a8_gemms(
         .arg_ptr(p.contract)
         .arg_ptr(p.workspace)
         .arg_ptr(p.status)
-        .arg_u32(640)
-        .arg_u32(2560)
+        .arg_u32(shape.shared_inter_u32())
+        .arg_u32(shape.hidden_u32())
         .launch(stream)?;
     KernelLaunch::new(gpu, down_k)
         .grid([grid_down, 1, 1])
@@ -1620,8 +1768,8 @@ fn launch_direct_w4a8_gemms(
         .arg_ptr(p.contract)
         .arg_ptr(p.workspace)
         .arg_ptr(p.status)
-        .arg_u32(2560)
-        .arg_u32(640)
+        .arg_u32(shape.hidden_u32())
+        .arg_u32(shape.shared_inter_u32())
         .launch(stream)
 }
 
@@ -1676,15 +1824,16 @@ impl MoeLayer {
             super::qwen4_moe_status::selected(),
             "shared W4A8 side-stream overlap requires async MoE status constants"
         );
-        let h = ctx.config.hidden_size;
-        let inter = ctx.config.shared_expert_intermediate_size;
-        ensure!(
-            h == 2560 && inter == 640 && (2..=abi::MAX_ROWS).contains(&rows),
-            "shared V7: Flash-Next geometry only"
-        );
         let wide = self.qwen4_compact.and_then(|k| k.wide).context(
             "ATLAS_QWEN4_PREFILL_SHARED_V7 needs the compact V2 path (MOE_COMPACT_V2>0)",
         )?;
+        let shape = wide.shape;
+        let h = ctx.config.hidden_size;
+        let inter = ctx.config.shared_expert_intermediate_size;
+        ensure!(
+            h == shape.hidden && inter == shape.shared_inter && (2..=abi::MAX_ROWS).contains(&rows),
+            "shared V7: canonical Qwen4 compact MoE geometry only"
+        );
         let ws_len = WORKSPACE_HEADER + rows.div_ceil(V7_TILE_M) * 8;
         ensure!(
             ws_len <= abi::WORKSPACE_BYTES,
@@ -1692,8 +1841,8 @@ impl MoeLayer {
         );
         let sizes = ctx.buffers.sizes();
         ensure!(
-            sizes.expert_up_out >= rows * SHARED_W4A8_XQ_BYTES_PER_ROW
-                && sizes.ssm_deinterleaved >= rows * SHARED_W4A8_ACT_BYTES_PER_ROW
+            sizes.expert_up_out >= rows * shape.xq_mxfp8_bytes_per_row()
+                && sizes.ssm_deinterleaved >= rows * shape.shared_oq_mxfp8_bytes_per_row()
                 && sizes.attn_output >= rows * h * 2,
             "shared W4A8 overlap: MXFP8 operands or output do not fit scratch arenas"
         );
@@ -1703,10 +1852,10 @@ impl MoeLayer {
         let c = abi::CONTRACT_BYTES;
         let constants = super::qwen4_moe_status::constant_with(
             ctx.gpu,
-            "shared",
+            shape.shared_const_tag(),
             rows,
             c + ws_len + 8,
-            || shared_constant_bytes(rows),
+            || shared_constant_bytes_for_shape(rows, shape),
             stream,
         )?;
         let status = if super::forward_k5::batched_verify_tc_moe_status_async_active() {
@@ -1718,13 +1867,15 @@ impl MoeLayer {
             (constants, constants.offset(c), constants.offset(c + ws_len));
         let (xq, xs) = (
             ctx.buffers.expert_up_out(),
-            ctx.buffers.expert_up_out().offset(rows * 2560),
+            ctx.buffers.expert_up_out().offset(rows * shape.hidden),
         );
         // Place shared activated intermediate in ssm_deinterleaved (dead during MoE) so it is
         // strictly disjoint from routed expert_gate_out during concurrent execution.
         let (aq, as_) = (
             ctx.buffers.ssm_deinterleaved(),
-            ctx.buffers.ssm_deinterleaved().offset(rows * 640),
+            ctx.buffers
+                .ssm_deinterleaved()
+                .offset(rows * shape.shared_inter),
         );
         self.stage_shared_xq(wide, input, xq, xs, rows, ctx, stream, false)?;
         Ok(SharedW4a8OverlapPrepared {
@@ -1808,8 +1959,9 @@ impl MoeLayer {
             DeferredSharedPayload::W4a8(prepared) => {
                 self.fork_prepared_shared_w4a8(&prepared, deferred.join_phase, gpu, stream)?;
                 let down_smem = prepared.pretranscode.map_or(V28_SHARED_SMEM, |(pt, _)| {
-                    select_pretranscode_down_dispatch(
+                    select_pretranscode_down_dispatch_for_shape(
                         prepared.rows,
+                        prepared.wide.shape,
                         prepared.down_preference,
                         pt.gemm_discard.is_some(),
                         pt.gemm_2stage.is_some(),
@@ -1910,15 +2062,16 @@ impl MoeLayer {
             super::qwen4_prefill_compact::request_active(self.qwen4_compact.is_some()),
             "request-suppressed Qwen4 shared-V7 dispatch"
         );
-        let h = ctx.config.hidden_size;
-        let inter = ctx.config.shared_expert_intermediate_size;
-        ensure!(
-            h == 2560 && inter == 640 && (2..=abi::MAX_ROWS).contains(&rows),
-            "shared V7: Flash-Next geometry only"
-        );
         let wide = self.qwen4_compact.and_then(|k| k.wide).context(
             "ATLAS_QWEN4_PREFILL_SHARED_V7 needs the compact V2 path (MOE_COMPACT_V2>0)",
         )?;
+        let shape = wide.shape;
+        let h = ctx.config.hidden_size;
+        let inter = ctx.config.shared_expert_intermediate_size;
+        ensure!(
+            h == shape.hidden && inter == shape.shared_inter && (2..=abi::MAX_ROWS).contains(&rows),
+            "shared V7: canonical Qwen4 compact MoE geometry only"
+        );
         let ws_len = WORKSPACE_HEADER + rows.div_ceil(V7_TILE_M) * 8;
         ensure!(
             ws_len <= abi::WORKSPACE_BYTES,
@@ -1939,10 +2092,10 @@ impl MoeLayer {
             let c = abi::CONTRACT_BYTES;
             let constants = super::qwen4_moe_status::constant_with(
                 ctx.gpu,
-                "shared",
+                shape.shared_const_tag(),
                 rows,
                 c + ws_len + 8,
-                || shared_constant_bytes(rows),
+                || shared_constant_bytes_for_shape(rows, shape),
                 stream,
             )?;
             let status_slot = if verify_sticky {
@@ -1957,8 +2110,9 @@ impl MoeLayer {
                 constants.offset(c + ws_len),
             )
         } else {
-            let contract_bytes = abi::contract(rows).map_err(anyhow::Error::msg)?;
-            let ws = workspace_bytes(rows);
+            let contract_bytes =
+                abi::contract_for_shape(rows, shape).map_err(anyhow::Error::msg)?;
+            let ws = workspace_bytes_for_shape(rows, shape);
             let mut offsets = [0u8; 8];
             offsets[0..4].copy_from_slice(&0u32.to_le_bytes());
             offsets[4..8].copy_from_slice(&(rows as u32).to_le_bytes());
@@ -1996,8 +2150,9 @@ impl MoeLayer {
             {
                 use super::qwen4_prefill_compact::qwen4_moe_w4a4 as w4a4;
                 let w4_in_base = ctx.buffers.expert_up_out();
-                let w4_layout = w4a4::W4a4ScratchLayout::for_rows(
+                let w4_layout = w4a4::W4a4ScratchLayout::for_shape(
                     rows,
+                    shape,
                     w4a4::W4a4Mode::All,
                     sizes.expert_up_out,
                     sizes.expert_gate_out,
@@ -2034,7 +2189,11 @@ impl MoeLayer {
                         && std::env::var("ATLAS_QWEN4_PREFILL_NATIVE").ok().as_deref() != Some("1");
                     let fused_fp8 = if allow_router_fp8 && w4a4_k.quant_gate_fp8.is_some() {
                         crate::layers::qwen4_fast_proj::prepare_fused_fp8_act(
-                            ctx.gpu, input, rows, 2560, stream,
+                            ctx.gpu,
+                            input,
+                            rows,
+                            shape.hidden,
+                            stream,
                         )?
                     } else {
                         crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
@@ -2057,7 +2216,10 @@ impl MoeLayer {
                             stream,
                         )?;
                         crate::layers::qwen4_fast_proj::note_prequant_fp8_act(
-                            input, rows, 2560, stream,
+                            input,
+                            rows,
+                            shape.hidden,
+                            stream,
                         );
                     } else {
                         w4a4::launch_w4a4_quant(
@@ -2111,12 +2273,12 @@ impl MoeLayer {
                     && !super::dump::enabled()
                     && crate::layers::qwen4_oracle::root().is_none()
                     && out.0.is_multiple_of(128)
-                    && sizes.attn_output >= rows * (2560 + 80);
+                    && sizes.attn_output >= rows * shape.xq_mxfp8_bytes_per_row();
                 let down_out_non_direct = if can_shared_mxfp8 {
                     crate::layers::qwen4_hyper::pending::note_shared_out_mxfp8(out, rows);
                     w4a4::W4a4DownOutput::Mxfp8Slots {
                         slot_q: out,
-                        slot_s: out.offset(rows * 2560),
+                        slot_s: out.offset(rows * shape.hidden),
                     }
                 } else {
                     w4a4::W4a4DownOutput::Bf16 { c_out: out }
@@ -2139,8 +2301,9 @@ impl MoeLayer {
                     && self.prefill_stream != stream
                     && self.event_a != 0
                     && self.event_b != 0
-                    && let Ok(overlap_layout) = w4a4::W4a4ScratchLayout::for_rows(
+                    && let Ok(overlap_layout) = w4a4::W4a4ScratchLayout::for_shape(
                         rows,
+                        shape,
                         w4a4::W4a4Mode::All,
                         sizes.expert_up_out,
                         sizes.ssm_deinterleaved,
@@ -2149,6 +2312,7 @@ impl MoeLayer {
                         ctx,
                         input,
                         rows,
+                        shape,
                         overlap_layout.gate_used_bytes,
                     )
                 {
@@ -2235,18 +2399,20 @@ impl MoeLayer {
                 return Ok(None);
             }
             ensure!(
-                sizes.expert_up_out >= rows * SHARED_W4A8_XQ_BYTES_PER_ROW
-                    && sizes.expert_gate_out >= rows * SHARED_W4A8_ACT_BYTES_PER_ROW
+                sizes.expert_up_out >= rows * shape.xq_mxfp8_bytes_per_row()
+                    && sizes.expert_gate_out >= rows * shape.shared_oq_mxfp8_bytes_per_row()
                     && sizes.attn_output >= rows * h * 2,
                 "shared W4A8: MXFP8 operands or output do not fit the routed scratch"
             );
             let (xq, xs) = (
                 ctx.buffers.expert_up_out(),
-                ctx.buffers.expert_up_out().offset(rows * 2560),
+                ctx.buffers.expert_up_out().offset(rows * shape.hidden),
             );
             let (aq, as_) = (
                 ctx.buffers.expert_gate_out(),
-                ctx.buffers.expert_gate_out().offset(rows * 640),
+                ctx.buffers
+                    .expert_gate_out()
+                    .offset(rows * shape.shared_inter),
             );
             let allow_router_fp8 = rows >= 1024
                 && super::qwen4_prefill_compact::xq_reuse_selected()?
@@ -2256,9 +2422,10 @@ impl MoeLayer {
                 && !super::forward_prefill::router_bf16_tk64_selected(rows)
                 && !crate::layers::qwen4_prefill_native::router_bf16(self.weights.gate.weight);
             self.stage_shared_xq(wide, input, xq, xs, rows, ctx, stream, allow_router_fp8)?;
-            let use_pretranscode = resolve_pretranscode_use(
+            let use_pretranscode = resolve_pretranscode_use_for_shape(
                 pretranscode_mode(),
                 rows,
+                shape,
                 wide.w4a8_tag,
                 sizes.ssm_deinterleaved,
             )?;
@@ -2267,27 +2434,10 @@ impl MoeLayer {
             } else {
                 None
             };
-            let overlap_ssm_bytes = overlap_ssm_scratch_bytes(rows, use_pretranscode);
-            // Overlap shared W4A8 (`pretranscode` + `gateup` + `gemm`, or direct `gateup` + `gemm`)
-            // on `self.prefill_stream` concurrently with the routed path on `stream`.
-            // All inputs (`xq`, `xs`, pointer tables, cached constants, async status slot) are
-            // already staged on `stream` before `event_a`; shared intermediates live exclusively
-            // in `ssm_deinterleaved` and output in `attn_output`, strictly disjoint from every
-            // routed arena. All three overlap selectors (`ATLAS_QWEN4_MOE_SHARED_OVERLAP`,
-            // `ATLAS_QWEN4_PREFILL_SHARED_FULL_OVERLAP`, and
-            // `ATLAS_QWEN4_PREFILL_SHARED_SORT_OVERLAP`) default OFF on `<= 64` SMs (GB10) and
-            // auto-ON on `> 64` SMs (SM120/SM103). `select_shared_overlap_plan` resolves
-            // precedence in order:
-            // 1. `FullAfterRouted` (when `disjoint_overlap_safe` holds): pre-router fork,
-            //    joining `AfterRouted` once routed GEMMs complete;
-            // 2. `PostRouterSortBeforeRouted` (when `sort_overlap_safe` holds and full overlap
-            //    is not active): post-router deferred fork using `gateup_2stage` + 4-stage
-            //    `gemm_discard` to overlap `topk` and 1-CTA `sort_plan` and join `BeforeRouted`;
-            // 3. `PreRouterBeforeRouted` (when `base_overlap_eligible` holds without full or
-            //    sort overlap): pre-router fork joining `BeforeRouted` in `validate_context`;
-            // 4. `Serial` on the main stream otherwise.
+            let overlap_ssm_bytes =
+                overlap_ssm_scratch_bytes_for_shape(rows, shape, use_pretranscode);
             let arenas_disjoint =
-                shared_overlap_arenas_disjoint(ctx, input, rows, overlap_ssm_bytes);
+                shared_overlap_arenas_disjoint(ctx, input, rows, shape, overlap_ssm_bytes);
             let common_overlap_eligible = status_async
                 && !verify_sticky
                 && !ctx.profile
@@ -2296,9 +2446,9 @@ impl MoeLayer {
                 && !super::dump::enabled()
                 && ctx.config.ep_world_size <= 4
                 && ctx.config.tp_world_size <= 4
-                && ctx.config.moe_intermediate_size == 640
-                && ctx.config.num_experts == 512
-                && ctx.config.num_experts_per_tok == 10
+                && ctx.config.moe_intermediate_size == shape.inter
+                && ctx.config.num_experts == shape.experts
+                && ctx.config.num_experts_per_tok == shape.top_k
                 && self.weights.router_pre_norm.is_none()
                 && self.pre_expert_norm.is_none()
                 && self.qwen4_compact.is_some_and(|k| !k.streamed)
@@ -2351,6 +2501,7 @@ impl MoeLayer {
                         arenas_disjoint,
                     })
             });
+            let pt_scratch_bytes = shape.shared_pretranscode_total_bytes();
             match select_shared_overlap_plan_with_policy(
                 full_overlap,
                 sort_overlap,
@@ -2362,7 +2513,7 @@ impl MoeLayer {
                     let (pretranscode, act_base, use_gateup_2stage) = if let Some(pt) = pt_kernels {
                         (
                             Some((pt, ssm)),
-                            ssm.offset(PRETRANSCODE_SCRATCH_BYTES),
+                            ssm.offset(pt_scratch_bytes),
                             pt.gateup_2stage.is_some(),
                         )
                     } else {
@@ -2382,7 +2533,7 @@ impl MoeLayer {
                         xq,
                         xs,
                         aq: act_base,
-                        as_: act_base.offset(rows * 640),
+                        as_: act_base.offset(rows * shape.shared_inter),
                         out,
                         gate_scalars_out: DevicePtr::NULL,
                         rows,
@@ -2399,7 +2550,7 @@ impl MoeLayer {
                 SharedOverlapPlan::PostRouterSortBeforeRouted => {
                     let pt = pt_kernels.expect("sort_overlap requires pretranscode kernels");
                     let ssm = ctx.buffers.ssm_deinterleaved();
-                    let act_base = ssm.offset(PRETRANSCODE_SCRATCH_BYTES);
+                    let act_base = ssm.offset(pt_scratch_bytes);
                     return Ok(Some(DeferredSharedW4a8Fork {
                         payload: DeferredSharedPayload::W4a8(SharedW4a8OverlapPrepared {
                             wide,
@@ -2415,7 +2566,7 @@ impl MoeLayer {
                             xq,
                             xs,
                             aq: act_base,
-                            as_: act_base.offset(rows * 640),
+                            as_: act_base.offset(rows * shape.shared_inter),
                             out,
                             gate_scalars_out: DevicePtr::NULL,
                             rows,
@@ -2426,7 +2577,7 @@ impl MoeLayer {
                 SharedOverlapPlan::PreRouterBeforeRouted => {
                     let ssm = ctx.buffers.ssm_deinterleaved();
                     let (pretranscode, act_base) = if let Some(pt) = pt_kernels {
-                        (Some((pt, ssm)), ssm.offset(PRETRANSCODE_SCRATCH_BYTES))
+                        (Some((pt, ssm)), ssm.offset(pt_scratch_bytes))
                     } else {
                         (None, ssm)
                     };
@@ -2444,7 +2595,7 @@ impl MoeLayer {
                         xq,
                         xs,
                         aq: act_base,
-                        as_: act_base.offset(rows * 640),
+                        as_: act_base.offset(rows * shape.shared_inter),
                         out,
                         gate_scalars_out: DevicePtr::NULL,
                         rows,
@@ -2526,8 +2677,8 @@ impl MoeLayer {
                 .arg_ptr(contract)
                 .arg_ptr(workspace)
                 .arg_ptr(status)
-                .arg_u32(640)
-                .arg_u32(2560)
+                .arg_u32(shape.shared_inter_u32())
+                .arg_u32(shape.hidden_u32())
                 .launch(stream)?;
             KernelLaunch::new(ctx.gpu, wide.gemm)
                 .grid([abi::GRID, 1, 1])
@@ -2542,8 +2693,8 @@ impl MoeLayer {
                 .arg_ptr(contract)
                 .arg_ptr(workspace)
                 .arg_ptr(status)
-                .arg_u32(2560)
-                .arg_u32(640)
+                .arg_u32(shape.hidden_u32())
+                .arg_u32(shape.shared_inter_u32())
                 .launch(stream)?;
         }
         // The routed path resets the status word before its own plan, so a shared-launch

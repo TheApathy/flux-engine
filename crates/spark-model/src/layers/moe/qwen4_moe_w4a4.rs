@@ -69,6 +69,8 @@ pub(crate) const KERNEL_DOWN_ACCUM_FLAT: &str = "qwen4_moe_w4a4_down_v32_accum";
 pub(crate) const KERNEL_DOWN_ACCUM_TS4E: &str = "qwen4_moe_w4a4_down_v32_accum_ts4e";
 pub(crate) const KERNEL_DOWN_ACCUM_FKA_FLAT: &str = "qwen4_moe_w4a4_down_v32_accum_fka";
 pub(crate) const KERNEL_DOWN_ACCUM_FKA_TS4E: &str = "qwen4_moe_w4a4_down_v32_accum_fka_ts4e";
+pub(crate) const KERNEL_ROUTER_W4A4_GEMM_35B: &str = "qwen4_router_w4a4_gemm_e256_h2048_i512_k8";
+pub(crate) const KERNEL_ROUTER_W4A4_TOPK_256_K8: &str = "qwen4_router_w4a4_topk_256_k8";
 /// Opt-in full-K in-SMEM `oq` multi-N-tile direct-accum DOWN (`default OFF`; set `1`/`on`/`true`
 /// to reuse `oq` across all `n_group_tiles` N-tiles in SMEM, or `auto` for row-adaptive `ng`).
 pub(crate) const W4A4_DIRECT_ACCUM_FKA_SELECTOR: &str =
@@ -101,10 +103,6 @@ pub(crate) const W4A4_TS4E_DOWN_SMEM_BYTES: u32 = 45_376;
 pub(crate) const W4A4_FLAT_ACCUM_DOWN_SMEM_BYTES: u32 = 45_120;
 /// Dynamic SMEM for Atlas-TS4E-128 `v32_w4a4` direct-accum DOWN (`45,888 B <= 49,152 B`).
 pub(crate) const W4A4_TS4E_ACCUM_DOWN_SMEM_BYTES: u32 = 45_888;
-/// Dynamic SMEM for flat-scale full-K in-SMEM `oq` direct-accum DOWN (`72,768 B`, 1 CTA/SM).
-pub(crate) const W4A4_FLAT_ACCUM_FKA_DOWN_SMEM_BYTES: u32 = 72_768;
-/// Dynamic SMEM for Atlas-TS4E-128 full-K in-SMEM `oq` direct-accum DOWN (`73,536 B`, 1 CTA/SM).
-pub(crate) const W4A4_TS4E_ACCUM_FKA_DOWN_SMEM_BYTES: u32 = 73_536;
 
 const _: () = {
     assert!(W4A4_FLAT_GATEUP_SMEM_BYTES <= W4A4_MAX_2CTA_SMEM_BYTES);
@@ -116,23 +114,26 @@ const _: () = {
 };
 
 /// Canonical Flash-Next MoE dimensions enforced by `v32_w4a4`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const FLASH_NEXT_HIDDEN: u32 = 2_560;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const FLASH_NEXT_INTER: u32 = 640;
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const FLASH_NEXT_TOPK: usize = 10;
 
-/// Per-row NVFP4 input bytes (`xq`: `2560/2 = 1280`, `xs`: `2560/16 = 160`, `x_scale2`: `4`).
-const XQ_NVFP4_BYTES_PER_ROW: usize = (FLASH_NEXT_HIDDEN as usize) / 2;
-const XS_NVFP4_BYTES_PER_ROW: usize = (FLASH_NEXT_HIDDEN as usize) / 16;
 const X_SCALE2_BYTES_PER_ROW: usize = std::mem::size_of::<f32>();
 
-/// Per-expanded-row intermediate bytes for hybrid MXFP8 vs full NVFP4 `oq`/`os`/`oq_scale2`.
-const OQ_MXFP8_BYTES_PER_PAIR: usize = FLASH_NEXT_INTER as usize;
-const OS_MXFP8_BYTES_PER_PAIR: usize = (FLASH_NEXT_INTER as usize) / 32;
+#[cfg(test)]
+const XQ_NVFP4_BYTES_PER_ROW: usize = (FLASH_NEXT_HIDDEN as usize) / 2;
+#[cfg(test)]
+const XS_NVFP4_BYTES_PER_ROW: usize = (FLASH_NEXT_HIDDEN as usize) / 16;
+#[cfg(test)]
 const OQ_NVFP4_BYTES_PER_PAIR: usize = (FLASH_NEXT_INTER as usize) / 2;
+#[cfg(test)]
 const OS_NVFP4_BYTES_PER_PAIR: usize = (FLASH_NEXT_INTER as usize) / 16;
-/// Per-expanded-row dynamic FP32 `oq_scale2` slices (`I / 64 = 10` slices x 4 B = 40 B).
-const OQ_SCALE2_SLICES_PER_PAIR: usize = (FLASH_NEXT_INTER as usize) / 64;
-const OQ_SCALE2_BYTES_PER_PAIR: usize = OQ_SCALE2_SLICES_PER_PAIR * std::mem::size_of::<f32>();
+#[cfg(test)]
+const OQ_SCALE2_BYTES_PER_PAIR: usize =
+    ((FLASH_NEXT_INTER as usize) / 64) * std::mem::size_of::<f32>();
 
 /// Scalar fallback FP32 `oq_scale2` used only when `oq_scale2_buf` is NULL.
 /// Normal full-W4A4 dispatch supplies dynamic per-`(orow, kh64)` `oq_scale2_buf` instead.
@@ -497,16 +498,33 @@ pub(crate) fn direct_accum_fka_mode() -> DirectAccumFkaMode {
 }
 
 /// Computes row-adaptive `n_group_tiles` for `FULL_K_A` so the active `REDG` `moe_output`
-/// slice stays inside GB10's 24 MiB L2 while minimizing `oq` passes (`4K -> 20`, `8K -> 7`, `16K -> 4`).
+/// slice stays inside GB10's 24 MiB L2 while minimizing `oq` passes.
 #[must_use]
-pub(crate) const fn adaptive_fka_n_group_tiles(rows: usize) -> u32 {
-    if rows <= 4096 {
+pub(crate) const fn adaptive_fka_n_group_tiles_for_shape(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+) -> u32 {
+    if shape.hidden == 2_048 {
+        if rows <= 4096 {
+            16
+        } else if rows <= 8192 {
+            8
+        } else {
+            4
+        }
+    } else if rows <= 4096 {
         20
     } else if rows <= 8192 {
         7
     } else {
         4
     }
+}
+
+#[cfg(test)]
+#[must_use]
+pub(crate) const fn adaptive_fka_n_group_tiles(rows: usize) -> u32 {
+    adaptive_fka_n_group_tiles_for_shape(rows, abi::Qwen4MoeShape::FLASH_NEXT)
 }
 
 pub(crate) fn shared_w4a4_enabled() -> bool {
@@ -740,6 +758,12 @@ pub(crate) struct W4a4V32Kernels {
     pub down_accum_fka_flat: Option<KernelHandle>,
     /// Full-K in-SMEM `oq` multi-N-tile direct-accum DOWN (TS4E-128 scales, 73.5 KiB SMEM, 1 CTA/SM).
     pub down_accum_fka_ts4e: Option<KernelHandle>,
+    /// Native Blackwell BN=256 W4A4 router GEMM (`qwen4_router_w4a4_gemm_e256_h2048_i512_k8`).
+    pub router_w4a4_gemm: Option<KernelHandle>,
+    /// Single-pass BN=256 W4A4 router GEMM + 0-ULP Top-8 Softmax (`qwen4_router_w4a4_topk_256_k8`).
+    pub router_w4a4_topk_256_k8: Option<KernelHandle>,
+    /// Canonical MoE trunk geometry (`FLASH_NEXT` or `QWEN4_35B`).
+    pub shape: abi::Qwen4MoeShape,
 }
 
 impl W4a4V32Kernels {
@@ -758,15 +782,13 @@ impl W4a4V32Kernels {
         mode: W4a4Mode,
         layout: W4a4ScaleLayout,
     ) -> (KernelHandle, u32) {
+        let (flat_gu, _) = self.shape.w4a4_flat_smem();
+        let (ts4e_gu, _) = self.shape.w4a4_ts4e_smem();
         match (mode, layout) {
-            (W4a4Mode::All, W4a4ScaleLayout::Flat) => {
-                (self.gateup_oq4_flat, W4A4_FLAT_GATEUP_SMEM_BYTES)
-            }
-            (W4a4Mode::All, W4a4ScaleLayout::Ts4e128) => {
-                (self.gateup_oq4_ts4e, W4A4_TS4E_GATEUP_SMEM_BYTES)
-            }
-            (_, W4a4ScaleLayout::Flat) => (self.gateup_flat, W4A4_FLAT_GATEUP_SMEM_BYTES),
-            (_, W4a4ScaleLayout::Ts4e128) => (self.gateup_ts4e, W4A4_TS4E_GATEUP_SMEM_BYTES),
+            (W4a4Mode::All, W4a4ScaleLayout::Flat) => (self.gateup_oq4_flat, flat_gu),
+            (W4a4Mode::All, W4a4ScaleLayout::Ts4e128) => (self.gateup_oq4_ts4e, ts4e_gu),
+            (_, W4a4ScaleLayout::Flat) => (self.gateup_flat, flat_gu),
+            (_, W4a4ScaleLayout::Ts4e128) => (self.gateup_ts4e, ts4e_gu),
         }
     }
 
@@ -776,39 +798,43 @@ impl W4a4V32Kernels {
         output: W4a4DownOutput,
         layout: W4a4ScaleLayout,
     ) -> Result<(KernelHandle, u32)> {
+        let (_, flat_dn) = self.shape.w4a4_flat_smem();
+        let (_, ts4e_dn) = self.shape.w4a4_ts4e_smem();
+        let (accum_flat_dn, accum_ts4e_dn) = self.shape.w4a4_accum_smem();
+        let (fka_flat_dn, fka_ts4e_dn) = self.shape.w4a4_accum_fka_smem();
         match (output, layout) {
             (W4a4DownOutput::Mxfp8Slots { .. }, W4a4ScaleLayout::Flat) => {
-                Ok((self.down_mxfp8_flat, W4A4_FLAT_DOWN_SMEM_BYTES))
+                Ok((self.down_mxfp8_flat, flat_dn))
             }
             (W4a4DownOutput::Mxfp8Slots { .. }, W4a4ScaleLayout::Ts4e128) => {
-                Ok((self.down_mxfp8_ts4e, W4A4_TS4E_DOWN_SMEM_BYTES))
+                Ok((self.down_mxfp8_ts4e, ts4e_dn))
             }
             (W4a4DownOutput::Mxfp4Slots { .. }, W4a4ScaleLayout::Flat) => Ok((
                 self.down_mxfp4_flat
                     .context("v32_w4a4 flat MXFP4 slot DOWN kernel unavailable")?,
-                W4A4_FLAT_DOWN_SMEM_BYTES,
+                flat_dn,
             )),
             (W4a4DownOutput::Mxfp4Slots { .. }, W4a4ScaleLayout::Ts4e128) => Ok((
                 self.down_mxfp4_ts4e
                     .context("v32_w4a4 ts4e MXFP4 slot DOWN kernel unavailable")?,
-                W4A4_TS4E_DOWN_SMEM_BYTES,
+                ts4e_dn,
             )),
             (W4a4DownOutput::Bf16 { .. }, W4a4ScaleLayout::Flat) => {
-                Ok((self.down_bf16_flat, W4A4_FLAT_DOWN_SMEM_BYTES))
+                Ok((self.down_bf16_flat, flat_dn))
             }
             (W4a4DownOutput::Bf16 { .. }, W4a4ScaleLayout::Ts4e128) => {
-                Ok((self.down_bf16_ts4e, W4A4_TS4E_DOWN_SMEM_BYTES))
+                Ok((self.down_bf16_ts4e, ts4e_dn))
             }
             (W4a4DownOutput::DirectAccum { .. }, W4a4ScaleLayout::Flat) => {
                 if direct_accum_fka_mode() != DirectAccumFkaMode::Off
                     && let Some(k) = self.down_accum_fka_flat
                 {
-                    Ok((k, W4A4_FLAT_ACCUM_FKA_DOWN_SMEM_BYTES))
+                    Ok((k, fka_flat_dn))
                 } else {
                     Ok((
                         self.down_accum_flat
                             .context("v32_w4a4 flat direct-accum kernel unavailable")?,
-                        W4A4_FLAT_ACCUM_DOWN_SMEM_BYTES,
+                        accum_flat_dn,
                     ))
                 }
             }
@@ -816,12 +842,12 @@ impl W4a4V32Kernels {
                 if direct_accum_fka_mode() != DirectAccumFkaMode::Off
                     && let Some(k) = self.down_accum_fka_ts4e
                 {
-                    Ok((k, W4A4_TS4E_ACCUM_FKA_DOWN_SMEM_BYTES))
+                    Ok((k, fka_ts4e_dn))
                 } else {
                     Ok((
                         self.down_accum_ts4e
                             .context("v32_w4a4 ts4e direct-accum kernel unavailable")?,
-                        W4A4_TS4E_ACCUM_DOWN_SMEM_BYTES,
+                        accum_ts4e_dn,
                     ))
                 }
             }
@@ -829,18 +855,22 @@ impl W4a4V32Kernels {
     }
 }
 
-/// Loads all `v32_w4a4` kernel handles from [`W4A4_MODULE`].
+/// Loads all `v32_w4a4` kernel handles from [`W4A4_MODULE`] for the given [`abi::Qwen4MoeShape`].
 ///
-/// All `v32_w4a4` GEMM kernels fit within 48 KiB (`<= 45,888 B <= 49,152 B`),
+/// All standard `v32_w4a4` GEMM kernels fit within 48 KiB (`<= 45,888 B <= 49,152 B`),
 /// so 2 CTAs/SM occupancy requires zero dynamic shared-memory opt-in expansion.
 ///
 /// # Errors
 /// Returns an error if any core kernel symbol is missing from the compiled PTX/cubin module.
-pub(crate) fn load_w4a4_v32_kernels(gpu: &dyn GpuBackend) -> Result<W4a4V32Kernels> {
+pub(crate) fn load_w4a4_v32_kernels_for_shape(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<W4a4V32Kernels> {
     let load = |name: &str| {
         gpu.kernel(W4A4_MODULE, name)
             .with_context(|| format!("failed to load {W4A4_MODULE}::{name}"))
     };
+    let (fka_flat_smem, fka_ts4e_smem) = shape.w4a4_accum_fka_smem();
     Ok(W4a4V32Kernels {
         quant_gate: load(KERNEL_QUANT_GATE)?,
         quant_gate_fp8: gpu.kernel(W4A4_MODULE, KERNEL_QUANT_GATE_FP8).ok(),
@@ -862,17 +892,25 @@ pub(crate) fn load_w4a4_v32_kernels(gpu: &dyn GpuBackend) -> Result<W4a4V32Kerne
             .kernel(W4A4_MODULE, KERNEL_DOWN_ACCUM_FKA_FLAT)
             .ok()
             .filter(|&k| {
-                gpu.set_kernel_max_dynamic_shared_memory(k, W4A4_FLAT_ACCUM_FKA_DOWN_SMEM_BYTES)
+                gpu.set_kernel_max_dynamic_shared_memory(k, fka_flat_smem)
                     .is_ok()
             }),
         down_accum_fka_ts4e: gpu
             .kernel(W4A4_MODULE, KERNEL_DOWN_ACCUM_FKA_TS4E)
             .ok()
             .filter(|&k| {
-                gpu.set_kernel_max_dynamic_shared_memory(k, W4A4_TS4E_ACCUM_FKA_DOWN_SMEM_BYTES)
+                gpu.set_kernel_max_dynamic_shared_memory(k, fka_ts4e_smem)
                     .is_ok()
             }),
+        router_w4a4_gemm: gpu.kernel(W4A4_MODULE, KERNEL_ROUTER_W4A4_GEMM_35B).ok(),
+        router_w4a4_topk_256_k8: gpu.kernel(W4A4_MODULE, KERNEL_ROUTER_W4A4_TOPK_256_K8).ok(),
+        shape,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn load_w4a4_v32_kernels(gpu: &dyn GpuBackend) -> Result<W4a4V32Kernels> {
+    load_w4a4_v32_kernels_for_shape(gpu, abi::Qwen4MoeShape::FLASH_NEXT)
 }
 
 /// Zero-allocation byte-offset layout slicing the existing compact MoE scratch arenas:
@@ -898,24 +936,30 @@ pub(crate) struct W4a4ScratchLayout {
 impl W4a4ScratchLayout {
     /// Computes and bounds-checks zero-alloc offsets inside `expert_up_out` and `expert_gate_out`.
     ///
+    /// Computes and bounds-checks zero-alloc offsets inside `expert_up_out` and `expert_gate_out`
+    /// for the given [`abi::Qwen4MoeShape`].
+    ///
     /// # Errors
     /// Returns an error on arithmetic overflow or if either pre-allocated arena is undersized.
-    pub(crate) fn for_rows(
+    pub(crate) fn for_shape(
         rows: usize,
+        shape: abi::Qwen4MoeShape,
         mode: W4a4Mode,
         expert_up_out_bytes: usize,
         expert_gate_out_bytes: usize,
     ) -> Result<Self> {
         ensure!(rows > 0, "v32_w4a4 requires rows > 0");
         let pairs = rows
-            .checked_mul(FLASH_NEXT_TOPK)
+            .checked_mul(shape.top_k)
             .context("v32_w4a4 expanded row count overflow")?;
 
+        let xq_row_bytes = shape.hidden / 2;
+        let xs_row_bytes = shape.hidden / 16;
         let xq_bytes = rows
-            .checked_mul(XQ_NVFP4_BYTES_PER_ROW)
+            .checked_mul(xq_row_bytes)
             .context("v32_w4a4 xq byte size overflow")?;
         let xs_bytes = rows
-            .checked_mul(XS_NVFP4_BYTES_PER_ROW)
+            .checked_mul(xs_row_bytes)
             .context("v32_w4a4 xs byte size overflow")?;
         let x_scale2_offset = align_up_16(
             xq_bytes
@@ -934,8 +978,8 @@ impl W4a4ScratchLayout {
         );
 
         let (oq_stride, os_stride) = match mode {
-            W4a4Mode::All => (OQ_NVFP4_BYTES_PER_PAIR, OS_NVFP4_BYTES_PER_PAIR),
-            W4a4Mode::GateUp | W4a4Mode::Off => (OQ_MXFP8_BYTES_PER_PAIR, OS_MXFP8_BYTES_PER_PAIR),
+            W4a4Mode::All => (shape.inter / 2, shape.inter / 16),
+            W4a4Mode::GateUp | W4a4Mode::Off => (shape.inter, shape.inter / 32),
         };
         let oq_bytes = pairs
             .checked_mul(oq_stride)
@@ -946,10 +990,11 @@ impl W4a4ScratchLayout {
         let oq_os_bytes = oq_bytes
             .checked_add(os_bytes)
             .context("v32_w4a4 expert_gate_out footprint overflow")?;
+        let oq_scale2_bytes_per_pair = (shape.inter / 64) * std::mem::size_of::<f32>();
         let (oq_scale2_offset, gate_used_bytes) = if mode.uses_w4a4_down() {
             let s2_off = align_up_16(oq_os_bytes)?;
             let s2_bytes = pairs
-                .checked_mul(OQ_SCALE2_BYTES_PER_PAIR)
+                .checked_mul(oq_scale2_bytes_per_pair)
                 .context("v32_w4a4 oq_scale2 byte size overflow")?;
             let total = s2_off
                 .checked_add(s2_bytes)
@@ -973,6 +1018,22 @@ impl W4a4ScratchLayout {
             oq_scale2_offset,
             gate_used_bytes,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_rows(
+        rows: usize,
+        mode: W4a4Mode,
+        expert_up_out_bytes: usize,
+        expert_gate_out_bytes: usize,
+    ) -> Result<Self> {
+        Self::for_shape(
+            rows,
+            abi::Qwen4MoeShape::FLASH_NEXT,
+            mode,
+            expert_up_out_bytes,
+            expert_gate_out_bytes,
+        )
     }
 
     /// Slices `(xq, xs, x_scale2)` device pointers inside `expert_up_out` with zero allocation.
@@ -1010,20 +1071,40 @@ fn align_up_16(bytes: usize) -> Result<usize> {
         .context("16-byte alignment overflow")
 }
 
-/// Computes persistent 2-CTA/SM grid width for `v32_w4a4` GATEUP (`10` N-tiles per work item).
+/// Computes persistent 2-CTA/SM grid width for `v32_w4a4` GATEUP (`inter / 64` N-tiles per work item).
 #[must_use]
-pub(crate) fn w4a4_grid_gateup_for_sm(max_items: usize, sm_count: u32) -> u32 {
+pub(crate) fn w4a4_grid_gateup_for_shape(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
     let resident = (sm_count.max(1) as usize).saturating_mul(W4A4_CTAS_PER_SM as usize);
-    let tasks = max_items.saturating_mul(10).max(1);
+    let tasks = max_items.saturating_mul(shape.gu_n_tiles_64()).max(1);
     tasks.min(resident).clamp(1, abi::GRID as usize) as u32
 }
 
-/// Computes persistent 2-CTA/SM grid width for `v32_w4a4` DOWN (`20` N-tiles per work item).
+#[cfg(test)]
+#[must_use]
+pub(crate) fn w4a4_grid_gateup_for_sm(max_items: usize, sm_count: u32) -> u32 {
+    w4a4_grid_gateup_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
+}
+
+/// Computes persistent 2-CTA/SM grid width for `v32_w4a4` DOWN (`hidden / 128` N-tiles per work item).
+#[must_use]
+pub(crate) fn w4a4_grid_down_for_shape(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
+    let resident = (sm_count.max(1) as usize).saturating_mul(W4A4_CTAS_PER_SM as usize);
+    let tasks = max_items.saturating_mul(shape.dn_n_tiles_128()).max(1);
+    tasks.min(resident).clamp(1, abi::GRID as usize) as u32
+}
+
+#[cfg(test)]
 #[must_use]
 pub(crate) fn w4a4_grid_down_for_sm(max_items: usize, sm_count: u32) -> u32 {
-    let resident = (sm_count.max(1) as usize).saturating_mul(W4A4_CTAS_PER_SM as usize);
-    let tasks = max_items.saturating_mul(20).max(1);
-    tasks.min(resident).clamp(1, abi::GRID as usize) as u32
+    w4a4_grid_down_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
 }
 
 /// Computes grid width for `qwen4_nvfp4_quant_rows_v32_gate` (`6 * sm` on high-SM GPUs).
@@ -1158,7 +1239,11 @@ pub(crate) fn launch_w4a4_gateup(
         );
     }
     let (handle, smem) = kernels.gateup_for(mode, layout);
-    let grid = w4a4_grid_gateup_for_sm(max_items, atlas_core::device::active_sm_count());
+    let grid = w4a4_grid_gateup_for_shape(
+        max_items,
+        kernels.shape,
+        atlas_core::device::active_sm_count(),
+    );
     KernelLaunch::new(gpu, handle)
         .grid([grid, 1, 1])
         .block([W4A4_BLOCK, 1, 1])
@@ -1179,8 +1264,8 @@ pub(crate) fn launch_w4a4_gateup(
         .arg_ptr(work.contract)
         .arg_ptr(work.workspace)
         .arg_ptr(work.status)
-        .arg_u32(FLASH_NEXT_INTER)
-        .arg_u32(FLASH_NEXT_HIDDEN)
+        .arg_u32(kernels.shape.inter_u32())
+        .arg_u32(kernels.shape.hidden_u32())
         .arg_f32(oq_scale2)
         .arg_ptr(oq_scale2_buf)
         .launch(stream)?;
@@ -1224,7 +1309,11 @@ pub(crate) fn launch_w4a4_down(
         let cap = if sm == 0 { 48 } else { sm };
         cap.clamp(1, 144)
     } else {
-        w4a4_grid_down_for_sm(max_items, atlas_core::device::active_sm_count())
+        w4a4_grid_down_for_shape(
+            max_items,
+            kernels.shape,
+            atlas_core::device::active_sm_count(),
+        )
     };
     let launch = KernelLaunch::new(gpu, handle)
         .grid([grid, 1, 1])
@@ -1246,8 +1335,8 @@ pub(crate) fn launch_w4a4_down(
                 .arg_ptr(work.contract)
                 .arg_ptr(work.workspace)
                 .arg_ptr(work.status)
-                .arg_u32(FLASH_NEXT_HIDDEN)
-                .arg_u32(FLASH_NEXT_INTER)
+                .arg_u32(kernels.shape.hidden_u32())
+                .arg_u32(kernels.shape.inter_u32())
                 .arg_f32(oq_scale2)
                 .arg_ptr(oq_scale2_buf)
                 .launch(stream)?;
@@ -1260,8 +1349,8 @@ pub(crate) fn launch_w4a4_down(
                 .arg_ptr(work.contract)
                 .arg_ptr(work.workspace)
                 .arg_ptr(work.status)
-                .arg_u32(FLASH_NEXT_HIDDEN)
-                .arg_u32(FLASH_NEXT_INTER)
+                .arg_u32(kernels.shape.hidden_u32())
+                .arg_u32(kernels.shape.inter_u32())
                 .arg_f32(oq_scale2)
                 .arg_ptr(oq_scale2_buf)
                 .launch(stream)?;
@@ -1279,8 +1368,8 @@ pub(crate) fn launch_w4a4_down(
                 .arg_ptr(work.contract)
                 .arg_ptr(work.workspace)
                 .arg_ptr(work.status)
-                .arg_u32(FLASH_NEXT_HIDDEN)
-                .arg_u32(FLASH_NEXT_INTER)
+                .arg_u32(kernels.shape.hidden_u32())
+                .arg_u32(kernels.shape.inter_u32())
                 .arg_f32(oq_scale2)
                 .arg_ptr(oq_scale2_buf)
                 .arg_u32(n_group_tiles)
@@ -1333,11 +1422,16 @@ pub(crate) fn launch_w4a4_down_bf16_gated(
     let handle = kernels
         .down_bf16_gated
         .context("qwen4_moe_w4a4_down_v32_bf16_gated kernel unavailable")?;
-    let grid = w4a4_grid_down_for_sm(max_items, atlas_core::device::active_sm_count());
+    let (_, flat_dn_smem) = kernels.shape.w4a4_flat_smem();
+    let grid = w4a4_grid_down_for_shape(
+        max_items,
+        kernels.shape,
+        atlas_core::device::active_sm_count(),
+    );
     KernelLaunch::new(gpu, handle)
         .grid([grid, 1, 1])
         .block([W4A4_BLOCK, 1, 1])
-        .shared_mem(W4A4_FLAT_DOWN_SMEM_BYTES)
+        .shared_mem(flat_dn_smem)
         .arg_ptr(oq)
         .arg_ptr(os)
         .arg_ptr(down_table.packed_ptrs)
@@ -1349,13 +1443,107 @@ pub(crate) fn launch_w4a4_down_bf16_gated(
         .arg_ptr(work.contract)
         .arg_ptr(work.workspace)
         .arg_ptr(work.status)
-        .arg_u32(FLASH_NEXT_HIDDEN)
-        .arg_u32(FLASH_NEXT_INTER)
+        .arg_u32(kernels.shape.hidden_u32())
+        .arg_u32(kernels.shape.inter_u32())
         .arg_f32(oq_scale2)
         .arg_ptr(oq_scale2_buf)
         .arg_ptr(gate_scalars)
         .launch(stream)?;
-    Ok((grid, W4A4_FLAT_DOWN_SMEM_BYTES))
+    Ok((grid, flat_dn_smem))
+}
+
+/// Launches single-pass `qwen4_router_w4a4_topk_256_k8` when `E=256, top_k=8, norm_topk_prob`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_launch_router_w4a4_topk_256_k8(
+    gpu: &dyn GpuBackend,
+    kernels: &W4a4V32Kernels,
+    a_packed: DevicePtr,
+    a_scales: DevicePtr,
+    a_scale2: DevicePtr,
+    b_packed: DevicePtr,
+    b_scales: DevicePtr,
+    b_scale2: f32,
+    expert_indices: DevicePtr,
+    expert_weights: DevicePtr,
+    rows: usize,
+    num_experts: u32,
+    top_k: u32,
+    norm_topk_prob: bool,
+    k: usize,
+    stream: u64,
+) -> Result<bool> {
+    if num_experts != 256
+        || top_k != 8
+        || !norm_topk_prob
+        || rows == 0
+        || k < 128
+        || !k.is_multiple_of(128)
+    {
+        return Ok(false);
+    }
+    let Some(handle) = kernels.router_w4a4_topk_256_k8 else {
+        return Ok(false);
+    };
+    let rows_u32 = u32::try_from(rows).context("router_w4a4_topk_256_k8 rows exceeds u32")?;
+    let k_u32 = u32::try_from(k).context("router_w4a4_topk_256_k8 k exceeds u32")?;
+    KernelLaunch::new(gpu, handle)
+        .grid([rows_u32.div_ceil(64), 1, 1])
+        .block([W4A4_BLOCK, 1, 1])
+        .arg_ptr(a_packed)
+        .arg_ptr(a_scales)
+        .arg_ptr(a_scale2)
+        .arg_ptr(b_packed)
+        .arg_ptr(b_scales)
+        .arg_f32(b_scale2)
+        .arg_ptr(expert_indices)
+        .arg_ptr(expert_weights)
+        .arg_u32(rows_u32)
+        .arg_u32(k_u32)
+        .launch(stream)?;
+    Ok(true)
+}
+
+/// Launches `qwen4_router_w4a4_gemm_e256_h2048_i512_k8` (`BN=256`, per-row `a_scale2`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_launch_router_w4a4_gemm_v32(
+    gpu: &dyn GpuBackend,
+    kernels: &W4a4V32Kernels,
+    a_packed: DevicePtr,
+    a_scales: DevicePtr,
+    a_scale2: DevicePtr,
+    b_packed: DevicePtr,
+    b_scales: DevicePtr,
+    b_scale2: f32,
+    out: DevicePtr,
+    rows: usize,
+    n: usize,
+    k: usize,
+    stream: u64,
+) -> Result<bool> {
+    if rows == 0 || n == 0 || k < 128 || !k.is_multiple_of(128) {
+        return Ok(false);
+    }
+    let Some(handle) = kernels.router_w4a4_gemm else {
+        return Ok(false);
+    };
+    let rows_u32 = u32::try_from(rows).context("router_w4a4_gemm rows exceeds u32")?;
+    let n_u32 = u32::try_from(n).context("router_w4a4_gemm n exceeds u32")?;
+    let k_u32 = u32::try_from(k).context("router_w4a4_gemm k exceeds u32")?;
+    KernelLaunch::new(gpu, handle)
+        .grid([n_u32.div_ceil(256), rows_u32.div_ceil(64), 1])
+        .block([W4A4_BLOCK, 1, 1])
+        .arg_ptr(a_packed)
+        .arg_ptr(a_scales)
+        .arg_ptr(a_scale2)
+        .arg_ptr(b_packed)
+        .arg_ptr(b_scales)
+        .arg_f32(b_scale2)
+        .arg_ptr(out)
+        .arg_u32(rows_u32)
+        .arg_u32(n_u32)
+        .arg_u32(k_u32)
+        .launch(stream)?;
+    Ok(true)
 }
 
 static W4A4_RECEIPT_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -2512,7 +2700,8 @@ mod gpu_parity_tests {
         };
         let stream = gpu.default_stream();
         let w4a4_k = load_w4a4_v32_kernels(&gpu).expect("load v32_w4a4 kernels");
-        let v31_k = load_v31_ws_kernels(&gpu).expect("load v31_ws kernels");
+        let v31_k =
+            load_v31_ws_kernels(&gpu, abi::Qwen4MoeShape::FLASH_NEXT).expect("load v31_ws kernels");
         let plan_k = gpu
             .kernel(
                 "qwen4_moe_compact_t_k32_v7",

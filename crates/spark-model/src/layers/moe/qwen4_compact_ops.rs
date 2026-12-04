@@ -212,54 +212,120 @@ fn xq_quant_gate_grid_for_sm(rows: usize, sm_count: u32) -> u32 {
 pub(crate) const V31_WS_MAX_GRID_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MOE_V31_MAX_GRID";
 
 #[must_use]
+pub(super) fn v29_m256_max_items_for_shape(pairs: usize, shape: abi::Qwen4MoeShape) -> usize {
+    pairs.min(pairs.div_ceil(V29_M256_TILE_M) + shape.experts)
+}
+
+#[cfg(test)]
+#[must_use]
 pub(super) fn v29_m256_max_items(pairs: usize) -> usize {
-    pairs.min(pairs.div_ceil(V29_M256_TILE_M) + 512)
+    v29_m256_max_items_for_shape(pairs, abi::Qwen4MoeShape::FLASH_NEXT)
+}
+
+#[must_use]
+fn v29_m256_grid_gateup_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
+    max_items
+        .saturating_mul(shape.gu_n_tiles_64())
+        .clamp(sm_grid_1x(sm_count), abi::GRID as usize) as u32
+}
+
+#[must_use]
+fn v29_m256_grid_down_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
+    max_items
+        .saturating_mul(shape.dn_n_tiles_128())
+        .clamp(sm_grid_1x(sm_count), abi::GRID as usize) as u32
 }
 
 #[must_use]
 fn v29_m256_grid_gateup_for_sm(max_items: usize, sm_count: u32) -> u32 {
-    max_items
-        .saturating_mul(10)
-        .clamp(sm_grid_1x(sm_count), abi::GRID as usize) as u32
+    v29_m256_grid_gateup_for_shape_and_sm(max_items, abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
 }
 
 #[must_use]
 fn v29_m256_grid_down_for_sm(max_items: usize, sm_count: u32) -> u32 {
-    max_items
-        .saturating_mul(20)
-        .clamp(sm_grid_1x(sm_count), abi::GRID as usize) as u32
+    v29_m256_grid_down_for_shape_and_sm(max_items, abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
 }
 
 #[must_use]
+pub(super) fn v29_m256_grid_gateup_for_shape(max_items: usize, shape: abi::Qwen4MoeShape) -> u32 {
+    v29_m256_grid_gateup_for_shape_and_sm(max_items, shape, atlas_core::device::active_sm_count())
+}
+
+#[must_use]
+pub(super) fn v29_m256_grid_down_for_shape(max_items: usize, shape: abi::Qwen4MoeShape) -> u32 {
+    v29_m256_grid_down_for_shape_and_sm(max_items, shape, atlas_core::device::active_sm_count())
+}
+
+#[must_use]
+#[allow(dead_code)]
 pub(super) fn v29_m256_grid_gateup(max_items: usize) -> u32 {
     v29_m256_grid_gateup_for_sm(max_items, atlas_core::device::active_sm_count())
 }
 
 #[must_use]
+#[allow(dead_code)]
 pub(super) fn v29_m256_grid_down(max_items: usize) -> u32 {
     v29_m256_grid_down_for_sm(max_items, atlas_core::device::active_sm_count())
 }
 
 #[must_use]
-fn v30_2cta_grid_gateup_for_sm(max_items: usize, sm_count: u32) -> u32 {
+fn v30_2cta_grid_gateup_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
     max_items
-        .saturating_mul(10)
+        .saturating_mul(shape.gu_n_tiles_64())
         .clamp(v30_2cta_min_grid_for_sm(sm_count), abi::GRID as usize) as u32
+}
+
+#[must_use]
+fn v30_2cta_grid_down_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
+    max_items
+        .saturating_mul(shape.dn_n_tiles_128())
+        .clamp(v30_2cta_min_grid_for_sm(sm_count), abi::GRID as usize) as u32
+}
+
+#[must_use]
+fn v30_2cta_grid_gateup_for_sm(max_items: usize, sm_count: u32) -> u32 {
+    v30_2cta_grid_gateup_for_shape_and_sm(max_items, abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
 }
 
 #[must_use]
 fn v30_2cta_grid_down_for_sm(max_items: usize, sm_count: u32) -> u32 {
-    max_items
-        .saturating_mul(20)
-        .clamp(v30_2cta_min_grid_for_sm(sm_count), abi::GRID as usize) as u32
+    v30_2cta_grid_down_for_shape_and_sm(max_items, abi::Qwen4MoeShape::FLASH_NEXT, sm_count)
 }
 
 #[must_use]
+pub(super) fn v30_2cta_grid_gateup_for_shape(max_items: usize, shape: abi::Qwen4MoeShape) -> u32 {
+    v30_2cta_grid_gateup_for_shape_and_sm(max_items, shape, atlas_core::device::active_sm_count())
+}
+
+#[must_use]
+pub(super) fn v30_2cta_grid_down_for_shape(max_items: usize, shape: abi::Qwen4MoeShape) -> u32 {
+    v30_2cta_grid_down_for_shape_and_sm(max_items, shape, atlas_core::device::active_sm_count())
+}
+
+#[must_use]
+#[allow(dead_code)]
 pub(super) fn v30_2cta_grid_gateup(max_items: usize) -> u32 {
     v30_2cta_grid_gateup_for_sm(max_items, atlas_core::device::active_sm_count())
 }
 
 #[must_use]
+#[allow(dead_code)]
 pub(super) fn v30_2cta_grid_down(max_items: usize) -> u32 {
     v30_2cta_grid_down_for_sm(max_items, atlas_core::device::active_sm_count())
 }
@@ -291,37 +357,97 @@ fn v31_ws_max_grid() -> usize {
 }
 
 #[must_use]
+fn v31_ws_grid_gateup_capped_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+    sm_count: u32,
+) -> u32 {
+    let min_grid = v31_ws_min_grid_for_sm(sm_count);
+    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
+    max_items
+        .saturating_mul(shape.gu_n_tiles_128())
+        .clamp(min_grid, cap) as u32
+}
+
+#[must_use]
+fn v31_ws_grid_down_capped_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+    sm_count: u32,
+) -> u32 {
+    let min_grid = v31_ws_min_grid_for_sm(sm_count);
+    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
+    max_items
+        .saturating_mul(shape.dn_n_tiles_256())
+        .clamp(min_grid, cap) as u32
+}
+
+#[must_use]
+#[allow(dead_code)]
 fn v31_ws_grid_gateup_capped_for_sm(max_items: usize, max_grid: usize, sm_count: u32) -> u32 {
-    let min_grid = v31_ws_min_grid_for_sm(sm_count);
-    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
-    max_items.saturating_mul(5).clamp(min_grid, cap) as u32
+    v31_ws_grid_gateup_capped_for_shape_and_sm(
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        max_grid,
+        sm_count,
+    )
 }
 
 #[must_use]
+#[allow(dead_code)]
 fn v31_ws_grid_down_capped_for_sm(max_items: usize, max_grid: usize, sm_count: u32) -> u32 {
-    let min_grid = v31_ws_min_grid_for_sm(sm_count);
-    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
-    max_items.saturating_mul(10).clamp(min_grid, cap) as u32
+    v31_ws_grid_down_capped_for_shape_and_sm(
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        max_grid,
+        sm_count,
+    )
 }
 
 #[must_use]
+#[allow(dead_code)]
 fn v31_ws_grid_gateup_capped(max_items: usize, max_grid: usize) -> u32 {
     v31_ws_grid_gateup_capped_for_sm(max_items, max_grid, atlas_core::device::active_sm_count())
 }
 
 #[must_use]
+#[allow(dead_code)]
 fn v31_ws_grid_down_capped(max_items: usize, max_grid: usize) -> u32 {
     v31_ws_grid_down_capped_for_sm(max_items, max_grid, atlas_core::device::active_sm_count())
 }
 
 #[must_use]
-pub(super) fn v31_ws_grid_gateup(max_items: usize) -> u32 {
-    v31_ws_grid_gateup_capped(max_items, v31_ws_max_grid())
+pub(super) fn v31_ws_grid_gateup_for_shape(max_items: usize, shape: abi::Qwen4MoeShape) -> u32 {
+    v31_ws_grid_gateup_capped_for_shape_and_sm(
+        max_items,
+        shape,
+        v31_ws_max_grid(),
+        atlas_core::device::active_sm_count(),
+    )
 }
 
 #[must_use]
+pub(super) fn v31_ws_grid_down_for_shape(max_items: usize, shape: abi::Qwen4MoeShape) -> u32 {
+    v31_ws_grid_down_capped_for_shape_and_sm(
+        max_items,
+        shape,
+        v31_ws_max_grid(),
+        atlas_core::device::active_sm_count(),
+    )
+}
+
+#[must_use]
+#[allow(dead_code)]
+pub(super) fn v31_ws_grid_gateup(max_items: usize) -> u32 {
+    v31_ws_grid_gateup_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT)
+}
+
+#[must_use]
+#[allow(dead_code)]
 pub(super) fn v31_ws_grid_down(max_items: usize) -> u32 {
-    v31_ws_grid_down_capped(max_items, v31_ws_max_grid())
+    v31_ws_grid_down_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT)
 }
 
 #[must_use]
@@ -417,27 +543,93 @@ fn v28_m32_max_grid() -> usize {
 }
 
 #[must_use]
+fn v28_m32_grid_gateup_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+    sm_count: u32,
+) -> u32 {
+    let min_grid = v28_m32_min_grid_for_sm(sm_count);
+    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
+    max_items
+        .saturating_mul(shape.gu_n_tiles_64())
+        .clamp(min_grid, cap) as u32
+}
+
+#[must_use]
+fn v28_m32_grid_down_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+    sm_count: u32,
+) -> u32 {
+    let min_grid = v28_m32_min_grid_for_sm(sm_count);
+    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
+    max_items
+        .saturating_mul(shape.dn_n_tiles_128())
+        .clamp(min_grid, cap) as u32
+}
+
+#[must_use]
+#[allow(dead_code)]
 fn v28_m32_grid_gateup_for_sm(max_items: usize, max_grid: usize, sm_count: u32) -> u32 {
-    let min_grid = v28_m32_min_grid_for_sm(sm_count);
-    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
-    max_items.saturating_mul(10).clamp(min_grid, cap) as u32
+    v28_m32_grid_gateup_for_shape_and_sm(
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        max_grid,
+        sm_count,
+    )
 }
 
 #[must_use]
+#[allow(dead_code)]
 fn v28_m32_grid_down_for_sm(max_items: usize, max_grid: usize, sm_count: u32) -> u32 {
-    let min_grid = v28_m32_min_grid_for_sm(sm_count);
-    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
-    max_items.saturating_mul(20).clamp(min_grid, cap) as u32
+    v28_m32_grid_down_for_shape_and_sm(
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        max_grid,
+        sm_count,
+    )
 }
 
 #[must_use]
+fn v28_m32_grid_gateup_for_shape(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+) -> u32 {
+    v28_m32_grid_gateup_for_shape_and_sm(
+        max_items,
+        shape,
+        max_grid,
+        atlas_core::device::active_sm_count(),
+    )
+}
+
+#[must_use]
+fn v28_m32_grid_down_for_shape(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+) -> u32 {
+    v28_m32_grid_down_for_shape_and_sm(
+        max_items,
+        shape,
+        max_grid,
+        atlas_core::device::active_sm_count(),
+    )
+}
+
+#[must_use]
+#[allow(dead_code)]
 fn v28_m32_grid_gateup(max_items: usize, max_grid: usize) -> u32 {
-    v28_m32_grid_gateup_for_sm(max_items, max_grid, atlas_core::device::active_sm_count())
+    v28_m32_grid_gateup_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT, max_grid)
 }
 
 #[must_use]
+#[allow(dead_code)]
 fn v28_m32_grid_down(max_items: usize, max_grid: usize) -> u32 {
-    v28_m32_grid_down_for_sm(max_items, max_grid, atlas_core::device::active_sm_count())
+    v28_m32_grid_down_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT, max_grid)
 }
 
 #[must_use]
@@ -478,27 +670,93 @@ const fn v28_m16_active_for_routed(
 }
 
 #[must_use]
+fn v28_m16_grid_gateup_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+    sm_count: u32,
+) -> u32 {
+    let min_grid = v28_m16_min_grid_for_sm(sm_count);
+    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
+    max_items
+        .saturating_mul(shape.gu_n_tiles_64())
+        .clamp(min_grid, cap) as u32
+}
+
+#[must_use]
+fn v28_m16_grid_down_for_shape_and_sm(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+    sm_count: u32,
+) -> u32 {
+    let min_grid = v28_m16_min_grid_for_sm(sm_count);
+    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
+    max_items
+        .saturating_mul(shape.dn_n_tiles_128())
+        .clamp(min_grid, cap) as u32
+}
+
+#[must_use]
+#[allow(dead_code)]
 fn v28_m16_grid_gateup_for_sm(max_items: usize, max_grid: usize, sm_count: u32) -> u32 {
-    let min_grid = v28_m16_min_grid_for_sm(sm_count);
-    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
-    max_items.saturating_mul(10).clamp(min_grid, cap) as u32
+    v28_m16_grid_gateup_for_shape_and_sm(
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        max_grid,
+        sm_count,
+    )
 }
 
 #[must_use]
+#[allow(dead_code)]
 fn v28_m16_grid_down_for_sm(max_items: usize, max_grid: usize, sm_count: u32) -> u32 {
-    let min_grid = v28_m16_min_grid_for_sm(sm_count);
-    let cap = max_grid.clamp(min_grid, abi::GRID as usize);
-    max_items.saturating_mul(20).clamp(min_grid, cap) as u32
+    v28_m16_grid_down_for_shape_and_sm(
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        max_grid,
+        sm_count,
+    )
 }
 
 #[must_use]
+fn v28_m16_grid_gateup_for_shape(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+) -> u32 {
+    v28_m16_grid_gateup_for_shape_and_sm(
+        max_items,
+        shape,
+        max_grid,
+        atlas_core::device::active_sm_count(),
+    )
+}
+
+#[must_use]
+fn v28_m16_grid_down_for_shape(
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    max_grid: usize,
+) -> u32 {
+    v28_m16_grid_down_for_shape_and_sm(
+        max_items,
+        shape,
+        max_grid,
+        atlas_core::device::active_sm_count(),
+    )
+}
+
+#[must_use]
+#[allow(dead_code)]
 fn v28_m16_grid_gateup(max_items: usize, max_grid: usize) -> u32 {
-    v28_m16_grid_gateup_for_sm(max_items, max_grid, atlas_core::device::active_sm_count())
+    v28_m16_grid_gateup_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT, max_grid)
 }
 
 #[must_use]
+#[allow(dead_code)]
 fn v28_m16_grid_down(max_items: usize, max_grid: usize) -> u32 {
-    v28_m16_grid_down_for_sm(max_items, max_grid, atlas_core::device::active_sm_count())
+    v28_m16_grid_down_for_shape(max_items, abi::Qwen4MoeShape::FLASH_NEXT, max_grid)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,47 +850,102 @@ pub(super) const fn select_v28_dispatch(
 /// Grid width for Twarp-tier W4A8 gate/up: dynamic clamping on `v28`, fixed `abi::GRID` on
 /// legacy sets (`v10`/`v12`/`v14`/`v16`) whose kernels enforce `gridDim.x == FIXED_GRID`.
 #[must_use]
-fn w4a8_twarp_grid_gateup_for_sm(w4a8_tag: &str, max_items: usize, sm_count: u32) -> u32 {
+fn w4a8_twarp_grid_gateup_for_shape_and_sm(
+    w4a8_tag: &str,
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
     if w4a8_tag == "v28" {
         max_items
-            .saturating_mul(5)
+            .saturating_mul(shape.gu_n_tiles_128())
             .clamp(sm_grid_1x(sm_count), abi::GRID as usize) as u32
     } else {
         abi::GRID
     }
 }
 
+#[must_use]
+#[allow(dead_code)]
+fn w4a8_twarp_grid_gateup_for_sm(w4a8_tag: &str, max_items: usize, sm_count: u32) -> u32 {
+    w4a8_twarp_grid_gateup_for_shape_and_sm(
+        w4a8_tag,
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        sm_count,
+    )
+}
+
 /// Grid width for Twarp/M64-tier W4A8 down: dynamic clamping on `v28` and `v17q`/`v17qr2` MXFP8
 /// down (`1..=FIXED_GRID`), fixed `abi::GRID` on legacy BF16 down (`v10`/`v12`/`v14`/`v16`).
 #[must_use]
+fn w4a8_twarp_grid_down_for_shape_and_sm(
+    w4a8_tag: &str,
+    mxfp8_slot_down: bool,
+    max_items: usize,
+    shape: abi::Qwen4MoeShape,
+    sm_count: u32,
+) -> u32 {
+    if w4a8_tag == "v28" || mxfp8_slot_down {
+        max_items
+            .saturating_mul(shape.dn_n_tiles_256())
+            .clamp(sm_grid_1x(sm_count), abi::GRID as usize) as u32
+    } else {
+        abi::GRID
+    }
+}
+
+#[must_use]
+#[allow(dead_code)]
 fn w4a8_twarp_grid_down_for_sm(
     w4a8_tag: &str,
     mxfp8_slot_down: bool,
     max_items: usize,
     sm_count: u32,
 ) -> u32 {
-    if w4a8_tag == "v28" || mxfp8_slot_down {
-        max_items
-            .saturating_mul(10)
-            .clamp(sm_grid_1x(sm_count), abi::GRID as usize) as u32
-    } else {
-        abi::GRID
-    }
+    w4a8_twarp_grid_down_for_shape_and_sm(
+        w4a8_tag,
+        mxfp8_slot_down,
+        max_items,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        sm_count,
+    )
 }
 
 #[must_use]
-const fn ts4e_v28_receipt_smem(plan: V28DispatchPlan, m16_active: bool) -> (u32, u32) {
+const fn ts4e_v28_receipt_smem_for_shape(
+    plan: V28DispatchPlan,
+    m16_active: bool,
+    shape: abi::Qwen4MoeShape,
+) -> (u32, u32) {
+    let (m16_gu, m16_dn) = shape.v28_m16_ts4e_smem();
+    let (m32_gu, m32_dn) = shape.v28_m32_ts4e_smem();
+    let (tw_gu, tw_dn) = shape.v28_ts4e_smem();
     let gu = match plan.gateup {
-        V28OpTile::M32 if m16_active => V28_M16_TS4E_GATEUP_SMEM_BYTES,
-        V28OpTile::M32 => V28_M32_TS4E_GATEUP_SMEM_BYTES,
-        V28OpTile::M64 | V28OpTile::Twarp => V28_TS4E_GATEUP_SMEM_BYTES,
+        V28OpTile::M32 if m16_active => m16_gu,
+        V28OpTile::M32 => m32_gu,
+        V28OpTile::M64 | V28OpTile::Twarp => tw_gu,
     };
     let dn = match plan.down {
-        V28OpTile::M32 if m16_active => V28_M16_TS4E_DOWN_SMEM_BYTES,
-        V28OpTile::M32 => V28_M32_TS4E_DOWN_SMEM_BYTES,
-        V28OpTile::M64 | V28OpTile::Twarp => V28_TS4E_DOWN_SMEM_BYTES,
+        V28OpTile::M32 if m16_active => m16_dn,
+        V28OpTile::M32 => m32_dn,
+        V28OpTile::M64 | V28OpTile::Twarp => tw_dn,
     };
     (gu, dn)
+}
+
+#[must_use]
+#[allow(dead_code)]
+const fn ts4e_v28_receipt_smem(plan: V28DispatchPlan, m16_active: bool) -> (u32, u32) {
+    let _ = (
+        V28_TS4E_GATEUP_SMEM_BYTES,
+        V28_TS4E_DOWN_SMEM_BYTES,
+        V28_M16_TS4E_GATEUP_SMEM_BYTES,
+        V28_M16_TS4E_DOWN_SMEM_BYTES,
+        V28_M32_TS4E_GATEUP_SMEM_BYTES,
+        V28_M32_TS4E_DOWN_SMEM_BYTES,
+    );
+    ts4e_v28_receipt_smem_for_shape(plan, m16_active, abi::Qwen4MoeShape::FLASH_NEXT)
 }
 
 /// Controls host-side L2-windowed `gate_up(wi_b..wi_e)` + `down(wi_b..wi_e)` dispatch on the
@@ -825,51 +1138,66 @@ fn load_v28_twarp_bundle(
     })
 }
 
-fn windowed_twarp_ts4e_kernels(gpu: &dyn GpuBackend) -> Result<WindowedTwarpKernels> {
-    static KERNELS: OnceLock<std::result::Result<WindowedTwarpKernels, String>> = OnceLock::new();
-    KERNELS
+fn windowed_twarp_ts4e_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<WindowedTwarpKernels> {
+    static KERNELS: [OnceLock<std::result::Result<WindowedTwarpKernels, String>>; 2] =
+        [const { OnceLock::new() }, const { OnceLock::new() }];
+    let (gu_smem, dn_smem) = shape.v28_ts4e_smem();
+    KERNELS[shape.cache_idx()]
         .get_or_init(|| {
             load_v28_twarp_bundle(
                 gpu,
                 "qwen4_moe_compact_t_gemm_gateup_k32_v28_twarp_win_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28q_twarp_win_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28_twarp_win_ts4e",
-                V28_TS4E_GATEUP_SMEM_BYTES,
-                V28_TS4E_DOWN_SMEM_BYTES,
+                gu_smem,
+                dn_smem,
             )
         })
         .clone()
         .map_err(|e| anyhow::anyhow!("ATLAS_MOE_SCALE_TS4E: {e}"))
 }
 
-fn twarp_ts4e_kernels(gpu: &dyn GpuBackend) -> Result<WindowedTwarpKernels> {
-    static KERNELS: OnceLock<std::result::Result<WindowedTwarpKernels, String>> = OnceLock::new();
-    KERNELS
+fn twarp_ts4e_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<WindowedTwarpKernels> {
+    static KERNELS: [OnceLock<std::result::Result<WindowedTwarpKernels, String>>; 2] =
+        [const { OnceLock::new() }, const { OnceLock::new() }];
+    let (gu_smem, dn_smem) = shape.v28_ts4e_smem();
+    KERNELS[shape.cache_idx()]
         .get_or_init(|| {
             load_v28_twarp_bundle(
                 gpu,
                 "qwen4_moe_compact_t_gemm_gateup_k32_v28_twarp_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28q_twarp_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28_twarp_ts4e",
-                V28_TS4E_GATEUP_SMEM_BYTES,
-                V28_TS4E_DOWN_SMEM_BYTES,
+                gu_smem,
+                dn_smem,
             )
         })
         .clone()
         .map_err(|e| anyhow::anyhow!("ATLAS_MOE_SCALE_TS4E: {e}"))
 }
 
-fn twarp_m64_ts4e_kernels(gpu: &dyn GpuBackend) -> Result<WindowedTwarpKernels> {
-    static KERNELS: OnceLock<std::result::Result<WindowedTwarpKernels, String>> = OnceLock::new();
-    KERNELS
+fn twarp_m64_ts4e_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<WindowedTwarpKernels> {
+    static KERNELS: [OnceLock<std::result::Result<WindowedTwarpKernels, String>>; 2] =
+        [const { OnceLock::new() }, const { OnceLock::new() }];
+    let (gu_smem, dn_smem) = shape.v28_ts4e_smem();
+    KERNELS[shape.cache_idx()]
         .get_or_init(|| {
             load_v28_twarp_bundle(
                 gpu,
                 "qwen4_moe_compact_t_gemm_gateup_k32_v28_twarp_m64_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28q_twarp_m64_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28_twarp_m64_ts4e",
-                V28_TS4E_GATEUP_SMEM_BYTES,
-                V28_TS4E_DOWN_SMEM_BYTES,
+                gu_smem,
+                dn_smem,
             )
         })
         .clone()
@@ -900,17 +1228,22 @@ pub(super) fn v28_m64_shared_kernels(
     Ok((k.gateup, k.down_bf16, V28_FLAT_SMEM_BYTES))
 }
 
-fn v28_m32_ts4e_kernels(gpu: &dyn GpuBackend) -> Result<WindowedTwarpKernels> {
-    static KERNELS: OnceLock<std::result::Result<WindowedTwarpKernels, String>> = OnceLock::new();
-    KERNELS
+fn v28_m32_ts4e_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<WindowedTwarpKernels> {
+    static KERNELS: [OnceLock<std::result::Result<WindowedTwarpKernels, String>>; 2] =
+        [const { OnceLock::new() }, const { OnceLock::new() }];
+    let (gu_smem, dn_smem) = shape.v28_m32_ts4e_smem();
+    KERNELS[shape.cache_idx()]
         .get_or_init(|| {
             load_v28_twarp_bundle(
                 gpu,
                 "qwen4_moe_compact_t_gemm_gateup_k32_v28_m32_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28q_m32_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28_m32_ts4e",
-                V28_M32_TS4E_GATEUP_SMEM_BYTES,
-                V28_M32_TS4E_DOWN_SMEM_BYTES,
+                gu_smem,
+                dn_smem,
             )
         })
         .clone()
@@ -941,17 +1274,22 @@ pub(super) fn v28_m32_shared_kernels(
     Ok((k.gateup, k.down_bf16, V28_M32_FLAT_SMEM_BYTES))
 }
 
-fn v28_m16_ts4e_kernels(gpu: &dyn GpuBackend) -> Result<WindowedTwarpKernels> {
-    static KERNELS: OnceLock<std::result::Result<WindowedTwarpKernels, String>> = OnceLock::new();
-    KERNELS
+fn v28_m16_ts4e_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<WindowedTwarpKernels> {
+    static KERNELS: [OnceLock<std::result::Result<WindowedTwarpKernels, String>>; 2] =
+        [const { OnceLock::new() }, const { OnceLock::new() }];
+    let (gu_smem, dn_smem) = shape.v28_m16_ts4e_smem();
+    KERNELS[shape.cache_idx()]
         .get_or_init(|| {
             load_v28_twarp_bundle(
                 gpu,
                 "qwen4_moe_compact_t_gemm_gateup_k32_v28_m16_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28q_m16_ts4e",
                 "qwen4_moe_compact_t_gemm_k32_v28_m16_ts4e",
-                V28_M16_TS4E_GATEUP_SMEM_BYTES,
-                V28_M16_TS4E_DOWN_SMEM_BYTES,
+                gu_smem,
+                dn_smem,
             )
         })
         .clone()
@@ -1014,10 +1352,10 @@ pub(crate) const fn select_unpermute_blend_launch_for_sm(
     sm_count: u32,
 ) -> UnpermuteBlendLaunch {
     if sm_count <= UNPERMUTE_BLEND_W4_HIGH_SM_THRESHOLD {
-        let (grid_y, block_x) = if hidden == 2560 && top_k == 10 {
-            (10u32, 32u32)
-        } else {
-            (4u32, 64u32)
+        let (grid_y, block_x) = match (hidden, top_k) {
+            (2560, 10) => (10u32, 32u32),
+            (2048, 8) => (8u32, 32u32),
+            _ => (4u32, 64u32),
         };
         return UnpermuteBlendLaunch {
             variant: UnpermuteBlendVariant::Legacy1Warp,
@@ -1025,10 +1363,11 @@ pub(crate) const fn select_unpermute_blend_launch_for_sm(
             block_x,
         };
     }
-    let grid_y = if hidden == 2560 && top_k == 10 && rows < 16 {
-        10u32
-    } else {
-        5u32
+    let grid_y = match (hidden, top_k) {
+        (2560, 10) if rows < 16 => 10u32,
+        (2560, 10) => 5u32,
+        (2048, 8) if rows < 16 => 8u32,
+        _ => 4u32,
     };
     UnpermuteBlendLaunch {
         variant: UnpermuteBlendVariant::Coalesced4Warp,
@@ -1132,23 +1471,26 @@ pub(crate) fn launch_unpermute_reduce_blend_mxfp8_bf16(args: UnpermuteBlendArgs<
 /// Eagerly load and configure dynamic SMEM attributes for all batched-verify `v28` `m16`/`m32`/`m64`,
 /// `v33_thin_sk`, and 4-warp unpermute/blend kernels at model load time so CUDA graph capture never
 /// runs lazy kernel setup.
-pub(super) fn prewarm_v28_verify_kernels(gpu: &dyn GpuBackend) {
+pub(super) fn prewarm_v28_verify_kernels_for_shape(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) {
     let warn_if_err = |bundle: &str, err: anyhow::Error| {
         tracing::warn!(bundle, "v28 batched-verify kernel prewarm failed: {err:#}");
     };
-    if let Err(err) = v28_m16_ts4e_kernels(gpu) {
+    if let Err(err) = v28_m16_ts4e_kernels(gpu, shape) {
         warn_if_err("v28_m16_ts4e", err);
     }
     if let Err(err) = v28_m16_flat_kernels(gpu) {
         warn_if_err("v28_m16_flat", err);
     }
-    if let Err(err) = v28_m32_ts4e_kernels(gpu) {
+    if let Err(err) = v28_m32_ts4e_kernels(gpu, shape) {
         warn_if_err("v28_m32_ts4e", err);
     }
     if let Err(err) = v28_m32_flat_kernels(gpu) {
         warn_if_err("v28_m32_flat", err);
     }
-    if let Err(err) = twarp_m64_ts4e_kernels(gpu) {
+    if let Err(err) = twarp_m64_ts4e_kernels(gpu, shape) {
         warn_if_err("twarp_m64_ts4e", err);
     }
     if let Err(err) = v28_m64_flat_kernels(gpu) {
@@ -1161,6 +1503,11 @@ pub(super) fn prewarm_v28_verify_kernels(gpu: &dyn GpuBackend) {
     if let Err(err) = unpermute_reduce_blend_mxfp8_w4_kernel(gpu) {
         warn_if_err(UNPERMUTE_BLEND_MXFP8_W4_KERNEL, err);
     }
+}
+
+#[allow(dead_code)]
+pub(super) fn prewarm_v28_verify_kernels(gpu: &dyn GpuBackend) {
+    prewarm_v28_verify_kernels_for_shape(gpu, abi::Qwen4MoeShape::FLASH_NEXT);
 }
 
 /// Loaded Wave-17 Path A (`TILE_M=256 x BC=128`, `0-ULP`) GEMM and M256 planner kernels.
@@ -1179,7 +1526,15 @@ pub(super) struct V29M256Kernels {
 
 /// Load all 6 `v29_m256` GEMM entrypoints (flat + TS4E-128), configure their dynamic SMEM caps,
 /// and load the 2 non-fused `M=256` planners (+ optional fused `qwen4_moe_sort_plan_t_v8` handle).
-pub(super) fn load_v29_m256_kernels(gpu: &dyn GpuBackend) -> Result<V29M256Kernels> {
+pub(super) fn load_v29_m256_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<V29M256Kernels> {
+    let _ = (
+        V29_M256_TS4E_GATEUP_SMEM_BYTES,
+        V29_M256_TS4E_DOWN_SMEM_BYTES,
+    );
+    let (ts4e_gu_smem, ts4e_dn_smem) = shape.v29_ts4e_smem();
     let module = "qwen4_moe_compact_t_k32_v28";
     let load = |name: &str| {
         gpu.kernel(module, name)
@@ -1202,9 +1557,9 @@ pub(super) fn load_v29_m256_kernels(gpu: &dyn GpuBackend) -> Result<V29M256Kerne
     gpu.set_kernel_max_dynamic_shared_memory(gateup_flat, V29_M256_FLAT_SMEM_BYTES)?;
     gpu.set_kernel_max_dynamic_shared_memory(down_bf16_flat, V29_M256_FLAT_SMEM_BYTES)?;
     gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_flat, V29_M256_FLAT_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(gateup_ts4e, V29_M256_TS4E_GATEUP_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(down_bf16_ts4e, V29_M256_TS4E_DOWN_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_ts4e, V29_M256_TS4E_DOWN_SMEM_BYTES)?;
+    gpu.set_kernel_max_dynamic_shared_memory(gateup_ts4e, ts4e_gu_smem)?;
+    gpu.set_kernel_max_dynamic_shared_memory(down_bf16_ts4e, ts4e_dn_smem)?;
+    gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_ts4e, ts4e_dn_smem)?;
     Ok(V29M256Kernels {
         plan,
         plan_inter,
@@ -1230,7 +1585,15 @@ pub(super) struct V302CtaKernels {
 }
 
 /// Load all 6 `v30_2cta` GEMM entrypoints (flat + TS4E-128) and configure their dynamic SMEM caps.
-pub(super) fn load_v30_2cta_kernels(gpu: &dyn GpuBackend) -> Result<V302CtaKernels> {
+pub(super) fn load_v30_2cta_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<V302CtaKernels> {
+    let _ = (
+        V30_2CTA_TS4E_GATEUP_SMEM_BYTES,
+        V30_2CTA_TS4E_DOWN_SMEM_BYTES,
+    );
+    let (ts4e_gu_smem, ts4e_dn_smem) = shape.v30_ts4e_smem();
     let module = "qwen4_moe_compact_t_k32_v28";
     let load = |name: &str| {
         gpu.kernel(module, name)
@@ -1245,9 +1608,9 @@ pub(super) fn load_v30_2cta_kernels(gpu: &dyn GpuBackend) -> Result<V302CtaKerne
     gpu.set_kernel_max_dynamic_shared_memory(gateup_flat, V30_2CTA_FLAT_GATEUP_SMEM_BYTES)?;
     gpu.set_kernel_max_dynamic_shared_memory(down_bf16_flat, V30_2CTA_FLAT_DOWN_SMEM_BYTES)?;
     gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_flat, V30_2CTA_FLAT_DOWN_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(gateup_ts4e, V30_2CTA_TS4E_GATEUP_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(down_bf16_ts4e, V30_2CTA_TS4E_DOWN_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_ts4e, V30_2CTA_TS4E_DOWN_SMEM_BYTES)?;
+    gpu.set_kernel_max_dynamic_shared_memory(gateup_ts4e, ts4e_gu_smem)?;
+    gpu.set_kernel_max_dynamic_shared_memory(down_bf16_ts4e, ts4e_dn_smem)?;
+    gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_ts4e, ts4e_dn_smem)?;
     Ok(V302CtaKernels {
         gateup_flat,
         down_bf16_flat,
@@ -1270,7 +1633,12 @@ pub(super) struct V31WsKernels {
 }
 
 /// Load all 6 `v31_ws` GEMM entrypoints (flat + TS4E-128) and configure their dynamic SMEM caps.
-pub(super) fn load_v31_ws_kernels(gpu: &dyn GpuBackend) -> Result<V31WsKernels> {
+pub(super) fn load_v31_ws_kernels(
+    gpu: &dyn GpuBackend,
+    shape: abi::Qwen4MoeShape,
+) -> Result<V31WsKernels> {
+    let _ = (V31_WS_TS4E_GATEUP_SMEM_BYTES, V31_WS_TS4E_DOWN_SMEM_BYTES);
+    let (ts4e_gu_smem, ts4e_dn_smem) = shape.v31_ts4e_smem();
     let module = "qwen4_moe_compact_t_k32_v28";
     let load = |name: &str| {
         gpu.kernel(module, name)
@@ -1285,9 +1653,9 @@ pub(super) fn load_v31_ws_kernels(gpu: &dyn GpuBackend) -> Result<V31WsKernels> 
     gpu.set_kernel_max_dynamic_shared_memory(gateup_flat, V31_WS_FLAT_GATEUP_SMEM_BYTES)?;
     gpu.set_kernel_max_dynamic_shared_memory(down_bf16_flat, V31_WS_FLAT_DOWN_SMEM_BYTES)?;
     gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_flat, V31_WS_FLAT_DOWN_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(gateup_ts4e, V31_WS_TS4E_GATEUP_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(down_bf16_ts4e, V31_WS_TS4E_DOWN_SMEM_BYTES)?;
-    gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_ts4e, V31_WS_TS4E_DOWN_SMEM_BYTES)?;
+    gpu.set_kernel_max_dynamic_shared_memory(gateup_ts4e, ts4e_gu_smem)?;
+    gpu.set_kernel_max_dynamic_shared_memory(down_bf16_ts4e, ts4e_dn_smem)?;
+    gpu.set_kernel_max_dynamic_shared_memory(down_mxfp8_ts4e, ts4e_dn_smem)?;
     Ok(V31WsKernels {
         gateup_flat,
         down_bf16_flat,
@@ -1431,9 +1799,19 @@ pub(super) fn launch_xq_quant(
             && !crate::model::qwen4_prefill_engagement::slot_r2_active_for(rows);
         let mut fused_fp8 = None;
         if allow_fused_fp8 {
-            fused_fp8 = crate::layers::qwen4_fast_proj::prepare_fused_fp8_act(
-                gpu, input, rows, 2560, stream,
-            )?;
+            if wide.shape.hidden == 2560 {
+                fused_fp8 = crate::layers::qwen4_fast_proj::prepare_fused_fp8_act(
+                    gpu, input, rows, 2560, stream,
+                )?;
+            } else {
+                fused_fp8 = crate::layers::qwen4_fast_proj::prepare_fused_fp8_act(
+                    gpu,
+                    input,
+                    rows,
+                    wide.shape.hidden,
+                    stream,
+                )?;
+            }
         } else {
             crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
         }
@@ -1451,7 +1829,12 @@ pub(super) fn launch_xq_quant(
                     rows,
                     stream,
                 )?;
-                crate::layers::qwen4_fast_proj::note_prequant_fp8_act(input, rows, 2560, stream);
+                crate::layers::qwen4_fast_proj::note_prequant_fp8_act(
+                    input,
+                    rows,
+                    wide.shape.hidden,
+                    stream,
+                );
             }
             GATE_SCALARS_READY.with(|c| c.set(Some((input, shared_gate, rows, ss_ptr))));
             if wide.xq_fused && !SLOT_BF16_FUSED_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -1488,7 +1871,12 @@ pub(super) fn launch_xq_quant(
             .arg_ptr(a_scale_out)
             .launch(stream)?;
         if fused_fp8.is_some() {
-            crate::layers::qwen4_fast_proj::note_prequant_fp8_act(input, rows, 2560, stream);
+            crate::layers::qwen4_fast_proj::note_prequant_fp8_act(
+                input,
+                rows,
+                wide.shape.hidden,
+                stream,
+            );
         }
         GATE_SCALARS_READY.with(|c| c.set(Some((input, shared_gate, rows, ss_ptr))));
         if wide.xq_fused && !SLOT_BF16_FUSED_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -1529,7 +1917,7 @@ pub(super) fn launch_xq_quant(
         .arg_ptr(xq)
         .arg_ptr(xs)
         .arg_u32(rows as u32)
-        .arg_u32(2560)
+        .arg_u32(wide.shape.hidden_u32())
         .launch(stream)?;
     if wide.xq_fused && !SLOT_BF16_FUSED_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -1702,26 +2090,31 @@ impl MoeLayer {
             );
         }
         let (gate_table, up_table, down_table) = self.compact_tables(kernels.transposed)?;
+        let shape = kernels.shape;
         ensure!(
             input == ctx.buffers.norm_output()
                 && sorted_ids == ctx.buffers.gate_logits()
-                && offsets == ctx.buffers.gate_logits().offset(rows * 10 * 8),
+                && offsets == ctx.buffers.gate_logits().offset(rows * shape.top_k * 8),
             "compact dispatch requires the exact F8 input/sort layout"
         );
-        let contract_bytes = abi::contract(rows).map_err(anyhow::Error::msg)?;
+        let contract_bytes = abi::contract_for_shape(rows, shape).map_err(anyhow::Error::msg)?;
         let workspace = ctx.buffers.moe_worklist();
         let contract = workspace.offset(abi::WORKSPACE_BYTES);
         let status = ctx.buffers.moe_worklist_total();
         // The normal sort stores all metadata in gate_logits. Require exact
         // extents here; neither inputs nor metadata may alias writable scratch.
-        let input_region = abi::region(input.0, rows * 2560 * 2, 16).map_err(anyhow::Error::msg)?;
+        let input_region =
+            abi::region(input.0, rows * shape.hidden * 2, 16).map_err(anyhow::Error::msg)?;
         let metadata = abi::region(
             ctx.buffers.gate_logits().0,
             ctx.buffers.sizes().gate_logits,
             16,
         )
         .map_err(anyhow::Error::msg)?;
-        for (ptr, bytes) in [(offsets, 513 * 4), (sorted_ids, rows * 10 * 4)] {
+        for (ptr, bytes) in [
+            (offsets, (shape.experts + 1) * 4),
+            (sorted_ids, rows * shape.top_k * 4),
+        ] {
             let region = abi::region(ptr.0, bytes, 4).map_err(anyhow::Error::msg)?;
             ensure!(
                 region.0 >= metadata.0 && region.1 <= metadata.1,
@@ -1732,14 +2125,17 @@ impl MoeLayer {
         for (ptr, bytes) in [
             (workspace, abi::ARENA_BYTES),
             (status, 4),
-            (ctx.buffers.expert_gate_out(), rows * 10 * 640 * 2),
+            (
+                ctx.buffers.expert_gate_out(),
+                rows * shape.top_k * shape.inter * 2,
+            ),
             (
                 ctx.buffers.expert_up_out(),
-                (rows * 10 * 640 * 2).min(b_sizes.expert_up_out),
+                (rows * shape.top_k * shape.inter * 2).min(b_sizes.expert_up_out),
             ),
             (
                 ctx.buffers.expert_down_out(),
-                (rows * 10 * 2560 * 2).min(b_sizes.expert_down_out),
+                (rows * shape.top_k * shape.hidden * 2).min(b_sizes.expert_down_out),
             ),
         ] {
             ensure!(
@@ -1778,8 +2174,13 @@ impl MoeLayer {
                 let mut bytes = [0u8; abi::CONTRACT_BYTES + 4];
                 bytes[..abi::CONTRACT_BYTES].copy_from_slice(&contract_bytes);
                 bytes[abi::CONTRACT_BYTES..].copy_from_slice(&pending);
-                let constants =
-                    super::qwen4_moe_status::constant(ctx.gpu, "routed", rows, &bytes, stream)?;
+                let constants = super::qwen4_moe_status::constant(
+                    ctx.gpu,
+                    shape.routed_const_tag(),
+                    rows,
+                    &bytes,
+                    stream,
+                )?;
                 ctx.gpu
                     .copy_d2d_async(constants, contract, contract_bytes.len(), stream)?;
                 ctx.gpu.copy_d2d_async(
@@ -1865,14 +2266,14 @@ impl MoeLayer {
             )
         };
         let use_v8_inter = w4a8.is_some_and(|wide| plan_kernel.0 != wide.plan.0);
-        let pairs = rows * 10;
+        let pairs = rows * shape.top_k;
         let v29_m256_active = if !is_ep && let Some(wide) = w4a8 {
             let twarp_windowable = wide.w4a8_tag == "v28"
                 && wide.v28q_level == 2
                 && !wide.v28_m64
                 && !dispatched_slot_storage.has_corrections();
             let l2_windowed = if twarp_windowable {
-                let max_items_128 = pairs.min(pairs.div_ceil(128) + 512);
+                let max_items_128 = pairs.min(pairs.div_ceil(128) + shape.experts);
                 resolve_l2_window_items(l2_window_policy()?, pairs)
                     .map(|cap| plan_l2_windows(max_items_128, cap))
                     .is_some_and(|windows| windows.len() > 1)
@@ -1905,10 +2306,10 @@ impl MoeLayer {
         }
         spark_runtime::cublaslt::stage_timer::mark("compact_contract", stream);
         if fused_sort_plan {
-            let base_perm_off = rows * 10 * 8 + 513 * 4;
-            let gatepre_perm_off = base_perm_off.max(rows * 640);
+            let base_perm_off = rows * shape.top_k * 8 + (shape.experts + 1) * 4;
+            let gatepre_perm_off = base_perm_off.max(rows * shape.inter);
             let perm_off = if crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre
-                && gatepre_perm_off + rows * 10 * 4 <= rows * 512 * 2
+                && gatepre_perm_off + rows * shape.top_k * 4 <= rows * shape.experts * 2
             {
                 gatepre_perm_off
             } else {
@@ -1937,6 +2338,7 @@ impl MoeLayer {
             super::qwen4_router_pipe::launch_fused_sort_plan(
                 ctx.gpu,
                 bufs,
+                shape,
                 rows as u32,
                 flags,
                 single_cta_handle,
@@ -1950,7 +2352,7 @@ impl MoeLayer {
             )?;
             KernelLaunch::new(ctx.gpu, ep_plan)
                 .grid([1, 1, 1])
-                .block([512, 1, 1])
+                .block([shape.experts_u32(), 1, 1])
                 .arg_ptr(offsets)
                 .arg_ptr(sorted_ids)
                 .arg_ptr(contract)
@@ -1962,7 +2364,7 @@ impl MoeLayer {
         } else {
             KernelLaunch::new(ctx.gpu, plan_kernel)
                 .grid([1, 1, 1])
-                .block([512, 1, 1])
+                .block([shape.experts_u32(), 1, 1])
                 .arg_ptr(offsets)
                 .arg_ptr(sorted_ids)
                 .arg_ptr(contract)
@@ -2012,8 +2414,13 @@ impl MoeLayer {
                 "unported non-W4A8 compact MoE path requires FlatE4m3; set ATLAS_MOE_SCALE_TS4E=0"
             );
             // Default-off quality-gate fake quantization (ATLAS_QWEN4_PREFILL_FAKEQUANT).
-            let fq_restore =
-                crate::layers::qwen4_fakequant::moe_in_begin(ctx.gpu, input, rows, 2560, stream)?;
+            let fq_restore = crate::layers::qwen4_fakequant::moe_in_begin(
+                ctx.gpu,
+                input,
+                rows,
+                shape.hidden,
+                stream,
+            )?;
             if let Some(gateup) = gateup_kernel {
                 ensure!(!check, "fused gate/up rejects the compact CHECK path");
                 // One A tile feeds both accumulators; the epilogue applies the
@@ -2035,13 +2442,19 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(640)
-                    .arg_u32(2560)
+                    .arg_u32(shape.inter_u32())
+                    .arg_u32(shape.hidden_u32())
                     .launch(stream)?;
                 crate::layers::qwen4_fakequant::moe_in_end(ctx.gpu, fq_restore, stream)?;
             } else {
-                gemm(input, gate_table, gate, 640, 2560)?;
-                gemm(input, up_table, up, 640, 2560)?;
+                gemm(
+                    input,
+                    gate_table,
+                    gate,
+                    shape.inter_u32(),
+                    shape.hidden_u32(),
+                )?;
+                gemm(input, up_table, up, shape.inter_u32(), shape.hidden_u32())?;
                 crate::layers::qwen4_fakequant::moe_in_end(ctx.gpu, fq_restore, stream)?;
                 if check {
                     super::qwen4_compact_check::check_planned_after_stream(ctx, status, stream)?;
@@ -2054,12 +2467,18 @@ impl MoeLayer {
                     gate,
                     up,
                     gate,
-                    (rows * 10 * 640) as u32,
+                    (pairs * shape.inter) as u32,
                     stream,
                 )?;
             }
-            crate::layers::qwen4_fakequant::moe_down(ctx.gpu, gate, rows * 10, 640, stream)?;
-            gemm(gate, down_table, ctx.buffers.expert_down_out(), 2560, 640)?;
+            crate::layers::qwen4_fakequant::moe_down(ctx.gpu, gate, pairs, shape.inter, stream)?;
+            gemm(
+                gate,
+                down_table,
+                ctx.buffers.expert_down_out(),
+                shape.hidden_u32(),
+                shape.inter_u32(),
+            )?;
         }
         spark_runtime::cublaslt::stage_timer::mark("compact_gemms", stream);
         // Env-gated oracle capture (ATLAS_QWEN4_ORACLE_DUMP). Records the exact
@@ -2084,7 +2503,13 @@ impl MoeLayer {
             abi::check_status(result)
                 .map_err(|error| anyhow::anyhow!("{error}: status={result}"))?;
         }
-        crate::layers::qwen4_fakequant::moe_hist_dump(ctx.gpu, offsets, 512, rows, stream)?;
+        crate::layers::qwen4_fakequant::moe_hist_dump(
+            ctx.gpu,
+            offsets,
+            shape.experts,
+            rows,
+            stream,
+        )?;
         if kernels.step_k == 32 && !K32_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
             tracing::info!(
                 "MOE_PREFILL_COMPACT_K32_ENGAGED selector={} rows={rows} transposed={}",
@@ -2125,7 +2550,8 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        let pairs = rows * 10;
+        let shape = wide.shape;
+        let pairs = rows * shape.top_k;
         let up = ctx.buffers.expert_up_out();
         let gate = ctx.buffers.expert_gate_out();
         let slot_storage = qwen4_prefill_compact::dispatch_slot_storage(
@@ -2174,6 +2600,7 @@ impl MoeLayer {
                     qwen4_moe_thin_sk::ThinSkDispatchArgs {
                         gpu: ctx.gpu,
                         kernels: thin_sk_kernels,
+                        shape,
                         scale_layout: self.routed_scale_layout,
                         slot_storage,
                         input,
@@ -2221,7 +2648,7 @@ impl MoeLayer {
                 return Ok(());
             }
         }
-        let max_items = pairs.min(pairs.div_ceil(128) + 512);
+        let max_items = pairs.min(pairs.div_ceil(128) + shape.experts);
         let twarp_windowable = wide.w4a8_tag == "v28"
             && wide.v28q_level == 2
             && !wide.v28_m64
@@ -2292,8 +2719,9 @@ impl MoeLayer {
                 } else {
                     (up, b_sizes.expert_up_out)
                 };
-                let w4a4_layout = w4a4::W4a4ScratchLayout::for_rows(
+                let w4a4_layout = w4a4::W4a4ScratchLayout::for_shape(
                     rows,
+                    shape,
                     w4a4_mode,
                     w4_in_bytes,
                     b_sizes.expert_gate_out,
@@ -2401,9 +2829,13 @@ impl MoeLayer {
                                 slot_storage
                             };
                             let slots = ctx.buffers.expert_down_out();
-                            let layout = qwen4_prefill_compact::slot_layout(pairs, eff_storage)?;
+                            let layout = qwen4_prefill_compact::slot_layout_for_hidden(
+                                pairs,
+                                shape.hidden,
+                                eff_storage,
+                            )?;
                             ensure!(
-                                layout.used_bytes <= pairs * 2560 * 2,
+                                layout.used_bytes <= pairs * shape.hidden * 2,
                                 "MXFP8/MXFP4 slot rows do not fit expert_down_out"
                             );
                             let slot_scales = slots.offset(
@@ -2470,17 +2902,21 @@ impl MoeLayer {
                     let v31 = wide.v31_ws.context(
                         "ATLAS_QWEN4_PREFILL_MOE_W4A4=gateup requires V31_WS DOWN kernels",
                     )?;
-                    let grid_down = v31_ws_grid_down(max_items);
+                    let grid_down = v31_ws_grid_down_for_shape(max_items, shape);
                     let down_smem = if use_ts4e {
-                        V31_WS_TS4E_DOWN_SMEM_BYTES
+                        shape.v31_ts4e_smem().1
                     } else {
                         V31_WS_FLAT_DOWN_SMEM_BYTES
                     };
                     if slot_storage.is_mxfp8() {
                         let slots = ctx.buffers.expert_down_out();
-                        let layout = qwen4_prefill_compact::slot_layout(pairs, slot_storage)?;
+                        let layout = qwen4_prefill_compact::slot_layout_for_hidden(
+                            pairs,
+                            shape.hidden,
+                            slot_storage,
+                        )?;
                         ensure!(
-                            layout.used_bytes <= pairs * 2560 * 2,
+                            layout.used_bytes <= pairs * shape.hidden * 2,
                             "MXFP8 slot rows do not fit expert_down_out"
                         );
                         let slot_scales = slots.offset(
@@ -2509,8 +2945,8 @@ impl MoeLayer {
                             .arg_ptr(contract)
                             .arg_ptr(workspace)
                             .arg_ptr(status)
-                            .arg_u32(2560)
-                            .arg_u32(640)
+                            .arg_u32(shape.hidden_u32())
+                            .arg_u32(shape.inter_u32())
                             .launch(stream)?;
                         SLOT_STORAGE.with(|c| c.set(slot_storage));
                     } else {
@@ -2534,8 +2970,8 @@ impl MoeLayer {
                             .arg_ptr(contract)
                             .arg_ptr(workspace)
                             .arg_ptr(status)
-                            .arg_u32(2560)
-                            .arg_u32(640)
+                            .arg_u32(shape.hidden_u32())
+                            .arg_u32(shape.inter_u32())
                             .launch(stream)?;
                         SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
                     }
@@ -2581,11 +3017,12 @@ impl MoeLayer {
             }
         }
         ensure!(
-            rows * (2560 + 80) <= pairs * 640 * 2 && pairs * (640 + 20) <= pairs * 640 * 2,
+            rows * shape.xq_mxfp8_bytes_per_row() <= pairs * shape.inter * 2
+                && pairs * shape.oq_mxfp8_bytes_per_row() <= pairs * shape.inter * 2,
             "W4A8 MXFP8 operands do not fit the compact scratch"
         );
-        let (xq, xs) = (up, up.offset(rows * 2560));
-        let (aq, as_) = (gate, gate.offset(pairs * 640));
+        let (xq, xs) = (up, up.offset(rows * shape.hidden));
+        let (aq, as_) = (gate, gate.offset(pairs * shape.inter));
         // ATLAS_QWEN4_PREFILL_MOE_XQ_REUSE (or batched-verify shared overlap, which pre-quants
         // x on the primary stream before forking the shared expert onto the secondary stream):
         // the same MXFP8 x sits in expert_up_out; nothing has written expert_up_out since.
@@ -2603,11 +3040,12 @@ impl MoeLayer {
         spark_runtime::cublaslt::stage_timer::mark("compact_quantx", stream);
         if let Some(v29) = v29_m256 {
             debug_assert!(!slot_storage.has_corrections());
-            let max_items_m256 = v29_m256_max_items(pairs);
-            let grid_gateup = v29_m256_grid_gateup(max_items_m256);
-            let grid_down = v29_m256_grid_down(max_items_m256);
+            let (v29_ts4e_gu, v29_ts4e_dn) = shape.v29_ts4e_smem();
+            let max_items_m256 = v29_m256_max_items_for_shape(pairs, shape);
+            let grid_gateup = v29_m256_grid_gateup_for_shape(max_items_m256, shape);
+            let grid_down = v29_m256_grid_down_for_shape(max_items_m256, shape);
             let (gateup_handle, gateup_smem) = if use_ts4e {
-                (v29.gateup_ts4e, V29_M256_TS4E_GATEUP_SMEM_BYTES)
+                (v29.gateup_ts4e, v29_ts4e_gu)
             } else {
                 (v29.gateup_flat, V29_M256_FLAT_SMEM_BYTES)
             };
@@ -2630,20 +3068,24 @@ impl MoeLayer {
                 .arg_ptr(contract)
                 .arg_ptr(workspace)
                 .arg_ptr(status)
-                .arg_u32(640)
-                .arg_u32(2560)
+                .arg_u32(shape.inter_u32())
+                .arg_u32(shape.hidden_u32())
                 .launch(stream)?;
             spark_runtime::cublaslt::stage_timer::mark("compact_gateup", stream);
             let down_smem = if use_ts4e {
-                V29_M256_TS4E_DOWN_SMEM_BYTES
+                v29_ts4e_dn
             } else {
                 V29_M256_FLAT_SMEM_BYTES
             };
             if slot_storage.is_mxfp8() {
                 let slots = ctx.buffers.expert_down_out();
-                let layout = qwen4_prefill_compact::slot_layout(pairs, slot_storage)?;
+                let layout = qwen4_prefill_compact::slot_layout_for_hidden(
+                    pairs,
+                    shape.hidden,
+                    slot_storage,
+                )?;
                 ensure!(
-                    layout.used_bytes <= pairs * 2560 * 2,
+                    layout.used_bytes <= pairs * shape.hidden * 2,
                     "MXFP8 slot rows do not fit expert_down_out"
                 );
                 let slot_scales = slots.offset(
@@ -2672,8 +3114,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 SLOT_STORAGE.with(|c| c.set(slot_storage));
                 if !SLOT_MXFP8_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -2705,8 +3147,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
             }
@@ -2720,7 +3162,7 @@ impl MoeLayer {
             }
             if use_ts4e && !TS4E_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::info!(
-                    "MOE_PREFILL_TS4E128_ENGAGED smem_gateup={V29_M256_TS4E_GATEUP_SMEM_BYTES} smem_down={V29_M256_TS4E_DOWN_SMEM_BYTES} gateup=M256 down=M256 rows={rows}"
+                    "MOE_PREFILL_TS4E128_ENGAGED smem_gateup={v29_ts4e_gu} smem_down={v29_ts4e_dn} gateup=M256 down=M256 rows={rows}"
                 );
             }
             if !W4A8_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -2733,10 +3175,11 @@ impl MoeLayer {
         }
         if v30_2cta_active && let Some(v30) = wide.v30_2cta {
             debug_assert!(!slot_storage.has_corrections());
-            let grid_gateup = v30_2cta_grid_gateup(max_items);
-            let grid_down = v30_2cta_grid_down(max_items);
+            let (v30_ts4e_gu, v30_ts4e_dn) = shape.v30_ts4e_smem();
+            let grid_gateup = v30_2cta_grid_gateup_for_shape(max_items, shape);
+            let grid_down = v30_2cta_grid_down_for_shape(max_items, shape);
             let (gateup_handle, gateup_smem) = if use_ts4e {
-                (v30.gateup_ts4e, V30_2CTA_TS4E_GATEUP_SMEM_BYTES)
+                (v30.gateup_ts4e, v30_ts4e_gu)
             } else {
                 (v30.gateup_flat, V30_2CTA_FLAT_GATEUP_SMEM_BYTES)
             };
@@ -2759,20 +3202,24 @@ impl MoeLayer {
                 .arg_ptr(contract)
                 .arg_ptr(workspace)
                 .arg_ptr(status)
-                .arg_u32(640)
-                .arg_u32(2560)
+                .arg_u32(shape.inter_u32())
+                .arg_u32(shape.hidden_u32())
                 .launch(stream)?;
             spark_runtime::cublaslt::stage_timer::mark("compact_gateup", stream);
             let down_smem = if use_ts4e {
-                V30_2CTA_TS4E_DOWN_SMEM_BYTES
+                v30_ts4e_dn
             } else {
                 V30_2CTA_FLAT_DOWN_SMEM_BYTES
             };
             if slot_storage.is_mxfp8() {
                 let slots = ctx.buffers.expert_down_out();
-                let layout = qwen4_prefill_compact::slot_layout(pairs, slot_storage)?;
+                let layout = qwen4_prefill_compact::slot_layout_for_hidden(
+                    pairs,
+                    shape.hidden,
+                    slot_storage,
+                )?;
                 ensure!(
-                    layout.used_bytes <= pairs * 2560 * 2,
+                    layout.used_bytes <= pairs * shape.hidden * 2,
                     "MXFP8 slot rows do not fit expert_down_out"
                 );
                 let slot_scales = slots.offset(
@@ -2801,8 +3248,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 SLOT_STORAGE.with(|c| c.set(slot_storage));
                 if !SLOT_MXFP8_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -2834,8 +3281,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
             }
@@ -2849,7 +3296,7 @@ impl MoeLayer {
             }
             if use_ts4e && !TS4E_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::info!(
-                    "MOE_PREFILL_TS4E128_ENGAGED smem_gateup={V30_2CTA_TS4E_GATEUP_SMEM_BYTES} smem_down={V30_2CTA_TS4E_DOWN_SMEM_BYTES} gateup=V30_2CTA down=V30_2CTA rows={rows}"
+                    "MOE_PREFILL_TS4E128_ENGAGED smem_gateup={v30_ts4e_gu} smem_down={v30_ts4e_dn} gateup=V30_2CTA down=V30_2CTA rows={rows}"
                 );
             }
             if !W4A8_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -2876,10 +3323,11 @@ impl MoeLayer {
             && let Some(v31) = wide.v31_ws
         {
             debug_assert!(!slot_storage.has_corrections());
-            let grid_gateup = v31_ws_grid_gateup(max_items);
-            let grid_down = v31_ws_grid_down(max_items);
+            let (v31_ts4e_gu, v31_ts4e_dn) = shape.v31_ts4e_smem();
+            let grid_gateup = v31_ws_grid_gateup_for_shape(max_items, shape);
+            let grid_down = v31_ws_grid_down_for_shape(max_items, shape);
             let (gateup_handle, gateup_smem) = if use_ts4e {
-                (v31.gateup_ts4e, V31_WS_TS4E_GATEUP_SMEM_BYTES)
+                (v31.gateup_ts4e, v31_ts4e_gu)
             } else {
                 (v31.gateup_flat, V31_WS_FLAT_GATEUP_SMEM_BYTES)
             };
@@ -2902,20 +3350,24 @@ impl MoeLayer {
                 .arg_ptr(contract)
                 .arg_ptr(workspace)
                 .arg_ptr(status)
-                .arg_u32(640)
-                .arg_u32(2560)
+                .arg_u32(shape.inter_u32())
+                .arg_u32(shape.hidden_u32())
                 .launch(stream)?;
             spark_runtime::cublaslt::stage_timer::mark("compact_gateup", stream);
             let down_smem = if use_ts4e {
-                V31_WS_TS4E_DOWN_SMEM_BYTES
+                v31_ts4e_dn
             } else {
                 V31_WS_FLAT_DOWN_SMEM_BYTES
             };
             if slot_storage.is_mxfp8() {
                 let slots = ctx.buffers.expert_down_out();
-                let layout = qwen4_prefill_compact::slot_layout(pairs, slot_storage)?;
+                let layout = qwen4_prefill_compact::slot_layout_for_hidden(
+                    pairs,
+                    shape.hidden,
+                    slot_storage,
+                )?;
                 ensure!(
-                    layout.used_bytes <= pairs * 2560 * 2,
+                    layout.used_bytes <= pairs * shape.hidden * 2,
                     "MXFP8 slot rows do not fit expert_down_out"
                 );
                 let slot_scales = slots.offset(
@@ -2944,8 +3396,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 SLOT_STORAGE.with(|c| c.set(slot_storage));
                 if !SLOT_MXFP8_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -2973,8 +3425,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
             }
@@ -2988,7 +3440,7 @@ impl MoeLayer {
             }
             if use_ts4e && !TS4E_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
                 tracing::info!(
-                    "MOE_PREFILL_TS4E128_ENGAGED smem_gateup={V31_WS_TS4E_GATEUP_SMEM_BYTES} smem_down={V31_WS_TS4E_DOWN_SMEM_BYTES} gateup=V31_WS down=V31_WS rows={rows}"
+                    "MOE_PREFILL_TS4E128_ENGAGED smem_gateup={v31_ts4e_gu} smem_down={v31_ts4e_dn} gateup=V31_WS down=V31_WS rows={rows}"
                 );
             }
             if !W4A8_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
@@ -3045,12 +3497,15 @@ impl MoeLayer {
                 rows,
                 slot_storage.has_corrections(),
             );
+        let (v28_ts4e_gu, v28_ts4e_dn) = shape.v28_ts4e_smem();
+        let (v28_m16_ts4e_gu, v28_m16_ts4e_dn) = shape.v28_m16_ts4e_smem();
+        let (v28_m32_ts4e_gu, v28_m32_ts4e_dn) = shape.v28_m32_ts4e_smem();
         if let Some(windows) = l2_windows {
             let (win_k, gateup_smem, down_smem) = if use_ts4e {
                 (
-                    windowed_twarp_ts4e_kernels(ctx.gpu)?,
-                    V28_TS4E_GATEUP_SMEM_BYTES,
-                    V28_TS4E_DOWN_SMEM_BYTES,
+                    windowed_twarp_ts4e_kernels(ctx.gpu, shape)?,
+                    v28_ts4e_gu,
+                    v28_ts4e_dn,
                 )
             } else {
                 let down_smem = wide.w4a8_smem_gemm.max(wide.w4a8_smem_down_mxfp8);
@@ -3064,9 +3519,13 @@ impl MoeLayer {
             // `v28_m64_impl` down writes every valid expanded row via direct disjoint scatter
             // (no atomicAdd across windows), so `slots` requires no per-window zeroing.
             let mxfp8_scales = if slot_storage.is_mxfp8() {
-                let layout = qwen4_prefill_compact::slot_layout(pairs, slot_storage)?;
+                let layout = qwen4_prefill_compact::slot_layout_for_hidden(
+                    pairs,
+                    shape.hidden,
+                    slot_storage,
+                )?;
                 ensure!(
-                    layout.used_bytes <= pairs * 2560 * 2,
+                    layout.used_bytes <= pairs * shape.hidden * 2,
                     "MXFP8 slot rows do not fit expert_down_out"
                 );
                 Some(
@@ -3082,8 +3541,10 @@ impl MoeLayer {
             let min_grid = active_sm_grid_1x();
             for &(wi_b, wi_e) in &windows {
                 let win_items = wi_e - wi_b;
-                let win_grid_gateup = (win_items * 5).clamp(min_grid, abi::GRID as usize) as u32;
-                let win_grid_down = (win_items * 10).clamp(min_grid, abi::GRID as usize) as u32;
+                let win_grid_gateup =
+                    (win_items * shape.gu_n_tiles_128()).clamp(min_grid, abi::GRID as usize) as u32;
+                let win_grid_down =
+                    (win_items * shape.dn_n_tiles_256()).clamp(min_grid, abi::GRID as usize) as u32;
                 let wi_b_u32 = u32::try_from(wi_b).context("L2 window wi_begin exceeds u32")?;
                 let wi_e_u32 = u32::try_from(wi_e).context("L2 window wi_end exceeds u32")?;
                 KernelLaunch::new(ctx.gpu, win_k.gateup)
@@ -3105,8 +3566,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(640)
-                    .arg_u32(2560)
+                    .arg_u32(shape.inter_u32())
+                    .arg_u32(shape.hidden_u32())
                     .arg_u32(wi_b_u32)
                     .arg_u32(wi_e_u32)
                     .launch(stream)?;
@@ -3128,8 +3589,8 @@ impl MoeLayer {
                         .arg_ptr(contract)
                         .arg_ptr(workspace)
                         .arg_ptr(status)
-                        .arg_u32(2560)
-                        .arg_u32(640)
+                        .arg_u32(shape.hidden_u32())
+                        .arg_u32(shape.inter_u32())
                         .arg_u32(wi_b_u32)
                         .arg_u32(wi_e_u32)
                         .launch(stream)?;
@@ -3149,8 +3610,8 @@ impl MoeLayer {
                         .arg_ptr(contract)
                         .arg_ptr(workspace)
                         .arg_ptr(status)
-                        .arg_u32(2560)
-                        .arg_u32(640)
+                        .arg_u32(shape.hidden_u32())
+                        .arg_u32(shape.inter_u32())
                         .arg_u32(wi_b_u32)
                         .arg_u32(wi_e_u32)
                         .launch(stream)?;
@@ -3180,8 +3641,8 @@ impl MoeLayer {
                     if m16_active {
                         let (handle, smem) = if use_ts4e {
                             (
-                                v28_m16_ts4e_kernels(ctx.gpu)?.gateup,
-                                V28_M16_TS4E_GATEUP_SMEM_BYTES,
+                                v28_m16_ts4e_kernels(ctx.gpu, shape)?.gateup,
+                                v28_m16_ts4e_gu,
                             )
                         } else {
                             (
@@ -3190,7 +3651,7 @@ impl MoeLayer {
                             )
                         };
                         (
-                            v28_m16_grid_gateup(max_items, v28_m32_max_grid()),
+                            v28_m16_grid_gateup_for_shape(max_items, shape, v28_m32_max_grid()),
                             V28_M16_BLOCK,
                             handle,
                             smem,
@@ -3198,8 +3659,8 @@ impl MoeLayer {
                     } else {
                         let (handle, smem) = if use_ts4e {
                             (
-                                v28_m32_ts4e_kernels(ctx.gpu)?.gateup,
-                                V28_M32_TS4E_GATEUP_SMEM_BYTES,
+                                v28_m32_ts4e_kernels(ctx.gpu, shape)?.gateup,
+                                v28_m32_ts4e_gu,
                             )
                         } else {
                             (
@@ -3208,7 +3669,7 @@ impl MoeLayer {
                             )
                         };
                         (
-                            v28_m32_grid_gateup(max_items, v28_m32_max_grid()),
+                            v28_m32_grid_gateup_for_shape(max_items, shape, v28_m32_max_grid()),
                             V28_M32_BLOCK,
                             handle,
                             smem,
@@ -3217,17 +3678,16 @@ impl MoeLayer {
                 }
                 V28OpTile::M64 => {
                     let (handle, smem) = if use_ts4e {
-                        (
-                            twarp_m64_ts4e_kernels(ctx.gpu)?.gateup,
-                            V28_TS4E_GATEUP_SMEM_BYTES,
-                        )
+                        (twarp_m64_ts4e_kernels(ctx.gpu, shape)?.gateup, v28_ts4e_gu)
                     } else if !wide.v28_m64 {
                         (v28_m64_flat_kernels(ctx.gpu)?.gateup, V28_FLAT_SMEM_BYTES)
                     } else {
                         (wide.w4a8_gateup, wide.w4a8_smem)
                     };
                     (
-                        (max_items * 5).clamp(active_sm_grid_1x(), abi::GRID as usize) as u32,
+                        (max_items * shape.gu_n_tiles_128())
+                            .clamp(active_sm_grid_1x(), abi::GRID as usize)
+                            as u32,
                         wide.w4a8_block,
                         handle,
                         smem,
@@ -3235,19 +3695,17 @@ impl MoeLayer {
                 }
                 V28OpTile::Twarp => {
                     let (handle, smem) = if use_ts4e {
-                        (
-                            twarp_ts4e_kernels(ctx.gpu)?.gateup,
-                            V28_TS4E_GATEUP_SMEM_BYTES,
-                        )
+                        (twarp_ts4e_kernels(ctx.gpu, shape)?.gateup, v28_ts4e_gu)
                     } else if use_v28q_nopf && let Some(nopf) = wide.w4a8_gateup_nopf {
                         (nopf, wide.w4a8_smem_nopf)
                     } else {
                         (wide.w4a8_gateup, wide.w4a8_smem)
                     };
                     (
-                        w4a8_twarp_grid_gateup_for_sm(
+                        w4a8_twarp_grid_gateup_for_shape_and_sm(
                             wide.w4a8_tag,
                             max_items,
+                            shape,
                             atlas_core::device::active_sm_count(),
                         ),
                         wide.w4a8_block,
@@ -3275,16 +3733,16 @@ impl MoeLayer {
                 .arg_ptr(contract)
                 .arg_ptr(workspace)
                 .arg_ptr(status)
-                .arg_u32(640)
-                .arg_u32(2560)
+                .arg_u32(shape.inter_u32())
+                .arg_u32(shape.hidden_u32())
                 .launch(stream)?;
             spark_runtime::cublaslt::stage_timer::mark("compact_gateup", stream);
             let slot_down = if slot_storage.is_mxfp8() {
                 match v28_plan.down {
                     V28OpTile::M32 if m16_active => Some(if use_ts4e {
                         (
-                            v28_m16_ts4e_kernels(ctx.gpu)?.down_mxfp8,
-                            V28_M16_TS4E_DOWN_SMEM_BYTES,
+                            v28_m16_ts4e_kernels(ctx.gpu, shape)?.down_mxfp8,
+                            v28_m16_ts4e_dn,
                         )
                     } else {
                         (
@@ -3294,8 +3752,8 @@ impl MoeLayer {
                     }),
                     V28OpTile::M32 => Some(if use_ts4e {
                         (
-                            v28_m32_ts4e_kernels(ctx.gpu)?.down_mxfp8,
-                            V28_M32_TS4E_DOWN_SMEM_BYTES,
+                            v28_m32_ts4e_kernels(ctx.gpu, shape)?.down_mxfp8,
+                            v28_m32_ts4e_dn,
                         )
                     } else {
                         (
@@ -3306,8 +3764,8 @@ impl MoeLayer {
                     V28OpTile::M64 => {
                         if use_ts4e {
                             Some((
-                                twarp_m64_ts4e_kernels(ctx.gpu)?.down_mxfp8,
-                                V28_TS4E_DOWN_SMEM_BYTES,
+                                twarp_m64_ts4e_kernels(ctx.gpu, shape)?.down_mxfp8,
+                                v28_ts4e_dn,
                             ))
                         } else if !wide.v28_m64 {
                             Some((
@@ -3320,10 +3778,7 @@ impl MoeLayer {
                     }
                     V28OpTile::Twarp => {
                         if use_ts4e {
-                            Some((
-                                twarp_ts4e_kernels(ctx.gpu)?.down_mxfp8,
-                                V28_TS4E_DOWN_SMEM_BYTES,
-                            ))
+                            Some((twarp_ts4e_kernels(ctx.gpu, shape)?.down_mxfp8, v28_ts4e_dn))
                         } else if use_v28q_nopf {
                             wide.w4a8_down_mxfp8_nopf
                                 .map(|k| (k, wide.w4a8_smem_down_mxfp8_nopf))
@@ -3340,18 +3795,19 @@ impl MoeLayer {
             };
             let (grid_down, block_down) = match v28_plan.down {
                 V28OpTile::M32 if m16_active => (
-                    v28_m16_grid_down(max_items, v28_m32_max_grid()),
+                    v28_m16_grid_down_for_shape(max_items, shape, v28_m32_max_grid()),
                     V28_M16_BLOCK,
                 ),
                 V28OpTile::M32 => (
-                    v28_m32_grid_down(max_items, v28_m32_max_grid()),
+                    v28_m32_grid_down_for_shape(max_items, shape, v28_m32_max_grid()),
                     V28_M32_BLOCK,
                 ),
                 V28OpTile::M64 | V28OpTile::Twarp => (
-                    w4a8_twarp_grid_down_for_sm(
+                    w4a8_twarp_grid_down_for_shape_and_sm(
                         wide.w4a8_tag,
                         slot_down.is_some(),
                         max_items,
+                        shape,
                         atlas_core::device::active_sm_count(),
                     ),
                     wide.w4a8_block,
@@ -3359,9 +3815,13 @@ impl MoeLayer {
             };
             if let Some((down, down_smem)) = slot_down {
                 let slots = ctx.buffers.expert_down_out();
-                let layout = qwen4_prefill_compact::slot_layout(pairs, slot_storage)?;
+                let layout = qwen4_prefill_compact::slot_layout_for_hidden(
+                    pairs,
+                    shape.hidden,
+                    slot_storage,
+                )?;
                 ensure!(
-                    layout.used_bytes <= pairs * 2560 * 2,
+                    layout.used_bytes <= pairs * shape.hidden * 2,
                     "MXFP8 slot rows do not fit expert_down_out"
                 );
                 let slot_scales = slots.offset(
@@ -3397,8 +3857,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 if slot_storage.has_corrections() {
                     crate::model::qwen4_prefill_engagement::commit_slot_r2_producer();
@@ -3426,8 +3886,8 @@ impl MoeLayer {
                     V28OpTile::M32 if m16_active => {
                         if use_ts4e {
                             (
-                                v28_m16_ts4e_kernels(ctx.gpu)?.down_bf16,
-                                V28_M16_TS4E_DOWN_SMEM_BYTES,
+                                v28_m16_ts4e_kernels(ctx.gpu, shape)?.down_bf16,
+                                v28_m16_ts4e_dn,
                             )
                         } else {
                             (
@@ -3439,8 +3899,8 @@ impl MoeLayer {
                     V28OpTile::M32 => {
                         if use_ts4e {
                             (
-                                v28_m32_ts4e_kernels(ctx.gpu)?.down_bf16,
-                                V28_M32_TS4E_DOWN_SMEM_BYTES,
+                                v28_m32_ts4e_kernels(ctx.gpu, shape)?.down_bf16,
+                                v28_m32_ts4e_dn,
                             )
                         } else {
                             (
@@ -3452,8 +3912,8 @@ impl MoeLayer {
                     V28OpTile::M64 => {
                         if use_ts4e {
                             (
-                                twarp_m64_ts4e_kernels(ctx.gpu)?.down_bf16,
-                                V28_TS4E_DOWN_SMEM_BYTES,
+                                twarp_m64_ts4e_kernels(ctx.gpu, shape)?.down_bf16,
+                                v28_ts4e_dn,
                             )
                         } else if !wide.v28_m64 {
                             (
@@ -3466,10 +3926,7 @@ impl MoeLayer {
                     }
                     V28OpTile::Twarp => {
                         if use_ts4e {
-                            (
-                                twarp_ts4e_kernels(ctx.gpu)?.down_bf16,
-                                V28_TS4E_DOWN_SMEM_BYTES,
-                            )
+                            (twarp_ts4e_kernels(ctx.gpu, shape)?.down_bf16, v28_ts4e_dn)
                         } else {
                             (wide.w4a8_gemm, wide.w4a8_smem_gemm)
                         }
@@ -3490,8 +3947,8 @@ impl MoeLayer {
                     .arg_ptr(contract)
                     .arg_ptr(workspace)
                     .arg_ptr(status)
-                    .arg_u32(2560)
-                    .arg_u32(640)
+                    .arg_u32(shape.hidden_u32())
+                    .arg_u32(shape.inter_u32())
                     .launch(stream)?;
                 SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
             }
@@ -3506,12 +3963,12 @@ impl MoeLayer {
             tracing::info!(
                 "MOE_PREFILL_V28_M16_ENGAGED selector={V28_M16_DECODE_SELECTOR} ts4e={use_ts4e} rows={rows} block={V28_M16_BLOCK} smem_gu={} smem_dn={}",
                 if use_ts4e {
-                    V28_M16_TS4E_GATEUP_SMEM_BYTES
+                    v28_m16_ts4e_gu
                 } else {
                     V28_M16_FLAT_GATEUP_SMEM_BYTES
                 },
                 if use_ts4e {
-                    V28_M16_TS4E_DOWN_SMEM_BYTES
+                    v28_m16_ts4e_dn
                 } else {
                     V28_M16_FLAT_DOWN_SMEM_BYTES
                 }
@@ -3528,7 +3985,8 @@ impl MoeLayer {
             );
         }
         if use_ts4e && !TS4E_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
-            let (ts_gu_smem, ts_dn_smem) = ts4e_v28_receipt_smem(v28_plan, m16_active);
+            let (ts_gu_smem, ts_dn_smem) =
+                ts4e_v28_receipt_smem_for_shape(v28_plan, m16_active, shape);
             tracing::info!(
                 "MOE_PREFILL_TS4E128_ENGAGED smem_gateup={ts_gu_smem} smem_down={ts_dn_smem} gateup={:?} down={:?} m16={m16_active} rows={rows}",
                 v28_plan.gateup,
@@ -3580,16 +4038,19 @@ impl MoeLayer {
         };
         ctx.gpu.synchronize(stream)?;
         let experts = ctx.config.num_experts;
-        let expanded = rows * 10;
+        let top_k = ctx.config.num_experts_per_tok;
+        let hidden = ctx.config.hidden_size;
+        let inter = ctx.config.moe_intermediate_size;
+        let expanded = rows * top_k;
         sink.scalar("rows", rows);
-        sink.scalar("top_k", 10);
+        sink.scalar("top_k", top_k);
         sink.scalar("num_experts", experts);
-        sink.scalar("hidden", 2560);
-        sink.scalar("inter", 640);
+        sink.scalar("hidden", hidden);
+        sink.scalar("inter", inter);
         sink.scalar("grid", abi::GRID);
         // Inputs: activations and the routing/plan metadata.
-        sink.buf(ctx.gpu, "input_bf16", input, rows * 2560 * 2)?;
-        sink.buf(ctx.gpu, "offsets_u32", offsets, 513 * 4)?;
+        sink.buf(ctx.gpu, "input_bf16", input, rows * hidden * 2)?;
+        sink.buf(ctx.gpu, "offsets_u32", offsets, (experts + 1) * 4)?;
         sink.buf(ctx.gpu, "sorted_ids_u32", sorted_ids, expanded * 4)?;
         sink.buf(
             ctx.gpu,
@@ -3604,12 +4065,12 @@ impl MoeLayer {
             abi::WORKSPACE_BYTES,
         )?;
         // Expert weights, followed through each pointer table. gate/up are
-        // [640 x 2560] and down is [2560 x 640]; both pack to K*N/2 bytes with
+        // [inter x hidden] and down is [hidden x inter]; both pack to K*N/2 bytes with
         // one e4m3 scale byte per 16 elements.
         for (name, table, n, k) in [
-            ("gate", gate_table, 640usize, 2560usize),
-            ("up", up_table, 640, 2560),
-            ("down", down_table, 2560, 640),
+            ("gate", gate_table, inter, hidden),
+            ("up", up_table, inter, hidden),
+            ("down", down_table, hidden, inter),
         ] {
             let packed = sink.read_ptr_table(ctx.gpu, table.packed_ptrs, experts)?;
             let scales = sink.read_ptr_table(ctx.gpu, table.scale_ptrs, experts)?;
@@ -3627,19 +4088,19 @@ impl MoeLayer {
             ctx.gpu,
             "out_gate_activated_bf16",
             ctx.buffers.expert_gate_out(),
-            expanded * 640 * 2,
+            expanded * inter * 2,
         )?;
         sink.buf(
             ctx.gpu,
             "out_up_bf16",
             ctx.buffers.expert_up_out(),
-            (expanded * 640 * 2).min(ctx.buffers.sizes().expert_up_out),
+            (expanded * inter * 2).min(ctx.buffers.sizes().expert_up_out),
         )?;
         sink.buf(
             ctx.gpu,
             "out_down_bf16",
             ctx.buffers.expert_down_out(),
-            expanded * 2560 * 2,
+            expanded * hidden * 2,
         )?;
         sink.finish();
         Ok(())
@@ -4295,6 +4756,14 @@ mod slot_state_tests {
                     select_unpermute_blend_launch_for_sm(rows, 2048, 8, sm),
                     UnpermuteBlendLaunch {
                         variant: UnpermuteBlendVariant::Legacy1Warp,
+                        grid_y: 8,
+                        block_x: 32,
+                    }
+                );
+                assert_eq!(
+                    select_unpermute_blend_launch_for_sm(rows, 1536, 6, sm),
+                    UnpermuteBlendLaunch {
+                        variant: UnpermuteBlendVariant::Legacy1Warp,
                         grid_y: 4,
                         block_x: 64,
                     }
@@ -4311,6 +4780,14 @@ mod slot_state_tests {
                         block_x: 128,
                     }
                 );
+                assert_eq!(
+                    select_unpermute_blend_launch_for_sm(rows, 2048, 8, sm),
+                    UnpermuteBlendLaunch {
+                        variant: UnpermuteBlendVariant::Coalesced4Warp,
+                        grid_y: 8,
+                        block_x: 128,
+                    }
+                );
             }
             for rows in [16usize, 32, 64, 128, 256] {
                 assert_eq!(
@@ -4321,15 +4798,15 @@ mod slot_state_tests {
                         block_x: 128,
                     }
                 );
+                assert_eq!(
+                    select_unpermute_blend_launch_for_sm(rows, 2048, 8, sm),
+                    UnpermuteBlendLaunch {
+                        variant: UnpermuteBlendVariant::Coalesced4Warp,
+                        grid_y: 4,
+                        block_x: 128,
+                    }
+                );
             }
-            assert_eq!(
-                select_unpermute_blend_launch_for_sm(32, 2048, 8, sm),
-                UnpermuteBlendLaunch {
-                    variant: UnpermuteBlendVariant::Coalesced4Warp,
-                    grid_y: 5,
-                    block_x: 128,
-                }
-            );
         }
     }
 

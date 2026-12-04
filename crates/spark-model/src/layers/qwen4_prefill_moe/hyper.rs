@@ -33,12 +33,13 @@ pub(super) fn finish(
     let _amax = crate::layers::qwen4_fp8_act_amax::Arm::enter(
         w4a4_req.is_none() && rows >= 1024 && crate::layers::qwen4_fast_proj::fp8_tensor_scales(),
     )?;
+    let h = ctx.config.hidden_size;
     let mxfp8_req = match ffn {
         FfnComponent::Moe(moe)
             if w4a4_req.is_none()
                 && rows > 16
-                && ctx.config.hidden_size == 2560
-                && ctx.buffers.sizes().expert_up_out >= rows * (2560 + 80) =>
+                && matches!(h, 2560 | 2048)
+                && ctx.buffers.sizes().expert_up_out >= rows * (h + h / 32) =>
         {
             let xq = ctx.buffers.expert_up_out();
             let gatepre = crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre;
@@ -49,7 +50,7 @@ pub(super) fn finish(
             };
             Some(prefill_fused::UpmixMxfp8Request {
                 xq,
-                xs: xq.offset(rows * 2560),
+                xs: xq.offset(rows * h),
                 shared_gate: moe.weights.shared_expert_gate.weight,
                 ss_out,
                 rows,

@@ -10,8 +10,27 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{GpuBackend, KernelHandle};
 
 pub(crate) use qwen4_moe_w4a4::{
-    W4A4_SELECTOR, W4a4ScratchLayout, W4a4V32Kernels, load_w4a4_v32_kernels, w4a4_mode,
+    W4A4_SELECTOR, W4a4ScratchLayout, W4a4V32Kernels, load_w4a4_v32_kernels_for_shape, w4a4_mode,
 };
+
+#[must_use]
+pub(crate) fn shape_from_config(config: &ModelConfig) -> Option<abi::Qwen4MoeShape> {
+    if !config.is_qwen4_exp() {
+        return None;
+    }
+    let pp = config.pp_world_size.max(1);
+    abi::Qwen4MoeShape::from_trunk_dims(
+        config.hidden_size,
+        config.residual_width(),
+        config.moe_intermediate_size,
+        config.shared_expert_intermediate_size,
+        config.num_experts,
+        config.num_experts_per_tok,
+        config.num_hidden_layers * pp,
+        config.num_attention_layers() * pp,
+        config.num_ssm_layers() * pp,
+    )
+}
 
 use super::qwen4_compact_contract as abi;
 use super::qwen4_plan_order_rule::{
@@ -169,12 +188,18 @@ pub(crate) fn slot_mxfp8_r2_selected() -> Result<bool> {
     Ok(slot_storage_selected()? == SlotStorage::Mxfp8R2)
 }
 
-pub(super) fn slot_layout(pairs: usize, storage: SlotStorage) -> Result<SlotLayout> {
+pub(super) fn slot_layout_for_hidden(
+    pairs: usize,
+    hidden: usize,
+    storage: SlotStorage,
+) -> Result<SlotLayout> {
     let row_bytes = if storage.is_mxfp4() {
-        SLOT_PAYLOAD_BYTES_PER_ROW / 2
+        hidden / 2
     } else {
-        SLOT_PAYLOAD_BYTES_PER_ROW
+        hidden
     };
+    let scale_bytes_per_row = hidden / 32;
+    let r2_bytes_per_row = scale_bytes_per_row * std::mem::size_of::<u32>();
     let payload_bytes = pairs
         .checked_mul(row_bytes)
         .context("MXFP8/MXFP4 slot payload size overflow")?;
@@ -183,19 +208,19 @@ pub(super) fn slot_layout(pairs: usize, storage: SlotStorage) -> Result<SlotLayo
             scales_offset: None,
             corrections_offset: None,
             used_bytes: pairs
-                .checked_mul(SLOT_PAYLOAD_BYTES_PER_ROW * 2)
+                .checked_mul(hidden * 2)
                 .context("BF16 slot size overflow")?,
         });
     }
     let scale_bytes = pairs
-        .checked_mul(SLOT_SCALE_BYTES_PER_ROW)
+        .checked_mul(scale_bytes_per_row)
         .context("MXFP8 slot scale size overflow")?;
     let corrections_offset = payload_bytes
         .checked_add(scale_bytes)
         .context("MXFP8 slot correction offset overflow")?;
     let correction_bytes = if storage.has_corrections() {
         pairs
-            .checked_mul(SLOT_R2_BYTES_PER_ROW)
+            .checked_mul(r2_bytes_per_row)
             .context("MXFP8 slot correction size overflow")?
     } else {
         0
@@ -207,6 +232,11 @@ pub(super) fn slot_layout(pairs: usize, storage: SlotStorage) -> Result<SlotLayo
             .checked_add(correction_bytes)
             .context("MXFP8 slot layout size overflow")?,
     })
+}
+
+pub(super) fn slot_layout(pairs: usize, storage: SlotStorage) -> Result<SlotLayout> {
+    let _ = (SLOT_SCALE_BYTES_PER_ROW, SLOT_R2_BYTES_PER_ROW);
+    slot_layout_for_hidden(pairs, SLOT_PAYLOAD_BYTES_PER_ROW, storage)
 }
 
 /// Default-off with SHARED_W4A8 + W4A8: the routed dispatch reuses the MXFP8 x the shared expert
@@ -1019,22 +1049,12 @@ pub(crate) fn admit_request(config: &ModelConfig, rows: usize, start: usize) -> 
         prefill_moe_batch_selected()?,
         "{SELECTOR} requires ATLAS_QWEN4_PREFILL_MOE_BATCH=1"
     );
-    let pp = config.pp_world_size.max(1);
     ensure!(
-        config.is_qwen4_exp()
-            && config.hidden_size == 2560
-            && config.residual_width() == 10240
-            && config.num_hidden_layers * pp == 48
-            && config.num_attention_layers() * pp == 12
-            && config.num_ssm_layers() * pp == 36
-            && config.num_experts == 512
-            && config.num_experts_per_tok == 10
-            && config.moe_intermediate_size == 640
-            && config.shared_expert_intermediate_size == 640
+        shape_from_config(config).is_some()
             && !config.use_fp32_residual()
             && config.ep_world_size <= 4
             && config.tp_world_size <= 4,
-        "{SELECTOR} requires canonical Flash-Next (TP<=4, EP<=4)"
+        "{SELECTOR} requires canonical Flash-Next or Qwen4-35B-A3B (TP<=4, EP<=4)"
     );
     // Singleton chunks retain shipping decode and do not engage compact GEMM.
     ensure!(
@@ -1064,6 +1084,8 @@ pub(super) struct Kernels {
     pub streamed: bool,
     /// Zero-based trunk layer index assigned in sequential layer-load order (`0..num_layers`).
     pub layer_idx: usize,
+    /// Canonical MoE trunk geometry (`FLASH_NEXT` or `QWEN4_35B`).
+    pub shape: abi::Qwen4MoeShape,
 }
 
 /// V7 kernels (all 256-thread CTAs over the V7 planner's 128-row work items).
@@ -1121,6 +1143,8 @@ pub(super) struct WideKernels {
     /// Native Blackwell W4A4 (`NVFP4 x NVFP4`, `m16n8k64` `4X`, 2 CTAs/SM, `<= 48 KiB` SMEM)
     /// V32 kernels, loaded on V28 when `ATLAS_QWEN4_PREFILL_MOE_W4A4` is enabled.
     pub w4a4_v32: Option<W4a4V32Kernels>,
+    /// Canonical MoE trunk geometry (`FLASH_NEXT` or `QWEN4_35B`).
+    pub shape: abi::Qwen4MoeShape,
 }
 
 static PLAN_ORDER_RECEIPT_LOGGED: std::sync::atomic::AtomicBool =
@@ -1184,7 +1208,7 @@ fn load_plan_order(gpu: &dyn GpuBackend, w4a8: bool) -> Result<Option<(KernelHan
     Ok(Some((handle, order)))
 }
 
-fn load_wide(gpu: &dyn GpuBackend) -> Result<WideKernels> {
+fn load_wide(gpu: &dyn GpuBackend, shape: abi::Qwen4MoeShape) -> Result<WideKernels> {
     let module = "qwen4_moe_compact_t_k32_v7";
     let (w4a8_module, v, block, smem, smem_gemm) = match w4a8_wide_level()? {
         7 => (
@@ -1391,7 +1415,7 @@ fn load_wide(gpu: &dyn GpuBackend) -> Result<WideKernels> {
         );
     }
     let v29_m256 = if v == "v28" && v29_policy != V29M256Policy::Disabled {
-        match super::qwen4_compact_ops::load_v29_m256_kernels(gpu) {
+        match super::qwen4_compact_ops::load_v29_m256_kernels(gpu, shape) {
             Ok(kernels) => Some(kernels),
             Err(err) if v29_policy == V29M256Policy::Force => return Err(err),
             Err(err) => {
@@ -1420,7 +1444,7 @@ fn load_wide(gpu: &dyn GpuBackend) -> Result<WideKernels> {
         );
     }
     let v30_2cta = if v == "v28" && v30_policy != V302CtaPolicy::Disabled {
-        match super::qwen4_compact_ops::load_v30_2cta_kernels(gpu) {
+        match super::qwen4_compact_ops::load_v30_2cta_kernels(gpu, shape) {
             Ok(kernels) => Some(kernels),
             Err(err) if v30_policy == V302CtaPolicy::Force => return Err(err),
             Err(err) => {
@@ -1453,7 +1477,7 @@ fn load_wide(gpu: &dyn GpuBackend) -> Result<WideKernels> {
         );
     }
     let v31_ws = if v == "v28" && v31_policy != V31WsPolicy::Disabled {
-        match super::qwen4_compact_ops::load_v31_ws_kernels(gpu) {
+        match super::qwen4_compact_ops::load_v31_ws_kernels(gpu, shape) {
             Ok(kernels) => Some(kernels),
             Err(err) if v31_policy == V31WsPolicy::Force => return Err(err),
             Err(err) => {
@@ -1490,7 +1514,7 @@ fn load_wide(gpu: &dyn GpuBackend) -> Result<WideKernels> {
             "{W4A4_SELECTOR} conflicts with {SLOT_MXFP8_SELECTOR}=2 residual corrections"
         );
         validate_w4a4_v31_compat(w4a4, v31_ws.is_some())?;
-        Some(load_w4a4_v32_kernels(gpu)?)
+        Some(load_w4a4_v32_kernels_for_shape(gpu, shape)?)
     } else {
         None
     };
@@ -1525,6 +1549,7 @@ fn load_wide(gpu: &dyn GpuBackend) -> Result<WideKernels> {
         v30_2cta,
         v31_ws,
         w4a4_v32,
+        shape,
     })
 }
 
@@ -1538,13 +1563,15 @@ fn validate_w4a4_v31_compat(w4a4: qwen4_moe_w4a4::W4a4Mode, v31_ws_loaded: bool)
 
 fn validate_w4a4_arenas(
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     w4a4: qwen4_moe_w4a4::W4a4Mode,
     expert_up_out_bytes: usize,
     expert_down_out_bytes: usize,
     expert_gate_out_bytes: usize,
 ) -> Result<()> {
-    let _ = W4a4ScratchLayout::for_rows(
+    let _ = W4a4ScratchLayout::for_shape(
         rows,
+        shape,
         w4a4,
         expert_up_out_bytes.min(expert_down_out_bytes),
         expert_gate_out_bytes,
@@ -1672,6 +1699,7 @@ pub(super) fn load(gpu: &dyn GpuBackend, config: &ModelConfig) -> Result<Option<
     if !selected()? {
         return Ok(None);
     }
+    let shape = shape_from_config(config).context("unsupported Qwen4 compact MoE shape")?;
     let step_k = selected_step_k()?;
     let transposed = transposed_selected()?;
     let streamed = stream_selected()?;
@@ -1745,7 +1773,7 @@ pub(super) fn load(gpu: &dyn GpuBackend, config: &ModelConfig) -> Result<Option<
             block,
             gateup,
             gateup_block,
-            Some(load_wide(gpu)?),
+            Some(load_wide(gpu, shape)?),
         )
     } else {
         (
@@ -1774,6 +1802,7 @@ pub(super) fn load(gpu: &dyn GpuBackend, config: &ModelConfig) -> Result<Option<
         transposed,
         streamed,
         layer_idx,
+        shape,
     });
     validate_handles(kernels)?;
     // Pre-allocate capture-safe verify constants, identity indices, and v28 m32/m64 kernel handles
@@ -1782,14 +1811,14 @@ pub(super) fn load(gpu: &dyn GpuBackend, config: &ModelConfig) -> Result<Option<
         && w4a8_selected()?
     {
         if super::qwen4_moe_status::selected() {
-            super::qwen4_moe_status::prewarm_verify_constants(gpu)?;
+            super::qwen4_moe_status::prewarm_verify_constants_for_shape(gpu, shape)?;
             let _ = super::qwen4_moe_status::prewarm_kernels(gpu);
         }
         if super::qwen4_shared_v7::selected() {
             super::qwen4_shared_v7::prewarm_identity(gpu)?;
         }
         if wide.w4a8_tag == "v28" {
-            super::qwen4_compact_ops::prewarm_v28_verify_kernels(gpu);
+            super::qwen4_compact_ops::prewarm_v28_verify_kernels_for_shape(gpu, shape);
         }
     }
     Ok(kernels)
@@ -1812,9 +1841,14 @@ pub(crate) fn validate_context(ctx: &ForwardContext, rows: usize) -> Result<()> 
     if rows == 1 {
         return Ok(());
     }
-    abi::contract(rows).map_err(anyhow::Error::msg)?;
+    let shape = shape_from_config(ctx.config).context("unsupported Qwen4 compact MoE shape")?;
+    if shape == abi::Qwen4MoeShape::FLASH_NEXT {
+        abi::contract(rows).map_err(anyhow::Error::msg)?;
+    } else {
+        abi::contract_for_shape(rows, shape).map_err(anyhow::Error::msg)?;
+    }
     let sizes = ctx.buffers.sizes();
-    let expanded = rows * 10;
+    let expanded = rows * shape.top_k;
     let w4a8_only =
         rows > 32 && w4a8_selected().unwrap_or(false) && !check_selected().unwrap_or(false);
     let slot_mxfp8_only = w4a8_only
@@ -1823,25 +1857,25 @@ pub(crate) fn validate_context(ctx: &ForwardContext, rows: usize) -> Result<()> 
             .unwrap_or(false)
         && !oracle_dump_present();
     let up_bytes = if w4a8_only {
-        rows * 2640
+        rows * shape.xq_mxfp8_bytes_per_row()
     } else {
-        expanded * 640 * 2
+        expanded * shape.inter * 2
     };
     let down_bytes = if slot_mxfp8_only {
-        expanded * 2640
+        expanded * shape.xq_mxfp8_bytes_per_row()
     } else {
-        expanded * 2560 * 2
+        expanded * shape.hidden * 2
     };
     ensure!(
         ctx.buffers.max_batch_tokens() >= rows
             && sizes.moe_worklist >= abi::ARENA_BYTES
             && sizes.moe_worklist_total >= 4
-            && sizes.expert_gate_out >= expanded * 640 * 2
+            && sizes.expert_gate_out >= expanded * shape.inter * 2
             && sizes.expert_up_out >= up_bytes
             && sizes.expert_down_out >= down_bytes
-            && sizes.norm_output >= rows * 2560 * 2
-            && sizes.attn_output >= rows * 2560 * 2
-            && sizes.gate_logits >= (expanded * 3 + 513) * 4
+            && sizes.norm_output >= rows * shape.hidden * 2
+            && sizes.attn_output >= rows * shape.hidden * 2
+            && sizes.gate_logits >= (expanded * 3 + shape.experts + 1) * 4
             && sizes.scratch >= expanded * 8,
         "{SELECTOR} persistent workspace/status/expert arenas are undersized"
     );
@@ -1849,6 +1883,7 @@ pub(crate) fn validate_context(ctx: &ForwardContext, rows: usize) -> Result<()> 
     if w4a4.is_enabled() {
         validate_w4a4_arenas(
             rows,
+            shape,
             w4a4,
             sizes.expert_up_out,
             sizes.expert_down_out,
@@ -1866,7 +1901,11 @@ pub(crate) fn validate_context(ctx: &ForwardContext, rows: usize) -> Result<()> 
     let buffers = [
         (ctx.buffers.moe_worklist(), abi::ARENA_BYTES, 16),
         (ctx.buffers.moe_worklist_total(), 4, 4),
-        (ctx.buffers.expert_gate_out(), expanded * 640 * 2, 16),
+        (
+            ctx.buffers.expert_gate_out(),
+            expanded * shape.inter * 2,
+            16,
+        ),
         (ctx.buffers.expert_up_out(), up_bytes, 16),
         (ctx.buffers.expert_down_out(), down_bytes, 16),
         (ctx.buffers.norm_output(), sizes.norm_output, 16),
@@ -2649,6 +2688,7 @@ mod tests {
         assert!(
             super::validate_w4a4_arenas(
                 rows,
+                super::abi::Qwen4MoeShape::FLASH_NEXT,
                 W4a4Mode::All,
                 rows * 2_640,
                 expanded * 2_640,
@@ -2659,6 +2699,7 @@ mod tests {
         assert!(
             super::validate_w4a4_arenas(
                 rows,
+                super::abi::Qwen4MoeShape::FLASH_NEXT,
                 W4a4Mode::All,
                 rows * 2_640,
                 rows * 1_443,
@@ -2669,6 +2710,7 @@ mod tests {
         assert!(
             super::validate_w4a4_arenas(
                 rows,
+                super::abi::Qwen4MoeShape::FLASH_NEXT,
                 W4a4Mode::All,
                 rows * 1_443,
                 expanded * 2_640,

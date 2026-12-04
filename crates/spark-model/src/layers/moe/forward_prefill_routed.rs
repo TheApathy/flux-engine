@@ -139,11 +139,14 @@ impl MoeLayer {
         if qwen4_compact_active {
             anyhow::ensure!(
                 n as usize == num_tokens
-                    && h == 2560
-                    && inter == 640
-                    && num_experts == 512
-                    && ne == 512
-                    && top_k == 10,
+                    && ne == num_experts as usize
+                    && super::qwen4_compact_contract::Qwen4MoeShape::from_moe_dims(
+                        h as usize,
+                        inter as usize,
+                        ne,
+                        top_k as usize,
+                    )
+                    .is_some(),
                 "Qwen4 compact routed dispatch geometry mismatch"
             );
             self.run_qwen4_compact(

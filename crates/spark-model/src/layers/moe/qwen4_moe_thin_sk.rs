@@ -253,18 +253,28 @@ pub(crate) struct ThinSkPlan {
     pub grid_dn: u32,
 }
 
-/// Byte size of the BF16 activated intermediate `[pairs, 640]`.
+/// Byte size of the BF16 activated intermediate `[pairs, inter]`.
 #[must_use]
-pub(crate) const fn act_bf16_bytes(rows: usize) -> usize {
-    rows.saturating_mul(TOPK)
-        .saturating_mul(INTER)
+pub(crate) const fn act_bf16_bytes_for_shape(rows: usize, shape: abi::Qwen4MoeShape) -> usize {
+    rows.saturating_mul(shape.top_k)
+        .saturating_mul(shape.inter)
         .saturating_mul(2)
 }
 
-/// Choose GATEUP Split-K (`4` for `rows <= 16`, `2` for `17..=47`, `1` for `>= 48`),
-/// stepping down cleanly if `down_buf_bytes` cannot fit the FP32 partials `[sk, pairs, 2, 640]`.
+#[cfg(test)]
 #[must_use]
-pub(crate) const fn resolve_gateup_split_k(rows: usize, down_buf_bytes: usize) -> u32 {
+pub(crate) const fn act_bf16_bytes(rows: usize) -> usize {
+    act_bf16_bytes_for_shape(rows, abi::Qwen4MoeShape::FLASH_NEXT)
+}
+
+/// Choose GATEUP Split-K (`4` for `rows <= 16`, `2` for `17..=47`, `1` for `>= 48`),
+/// stepping down cleanly if `down_buf_bytes` cannot fit the FP32 partials `[sk, pairs, 2, inter]`.
+#[must_use]
+pub(crate) const fn resolve_gateup_split_k_for_shape(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+    down_buf_bytes: usize,
+) -> u32 {
     let target = if rows <= 16 {
         4u32
     } else if rows <= 47 {
@@ -273,8 +283,8 @@ pub(crate) const fn resolve_gateup_split_k(rows: usize, down_buf_bytes: usize) -
         1u32
     };
     let bytes_per_slice = rows
-        .saturating_mul(TOPK)
-        .saturating_mul(INTER * 2)
+        .saturating_mul(shape.top_k)
+        .saturating_mul(shape.inter * 2)
         .saturating_mul(4);
     if target == 4 && bytes_per_slice.saturating_mul(4) <= down_buf_bytes {
         4
@@ -286,22 +296,21 @@ pub(crate) const fn resolve_gateup_split_k(rows: usize, down_buf_bytes: usize) -
 }
 
 /// Choose DOWN Split-K (`2` for `rows < 8`, `1` for `rows >= 8`), stepping down cleanly if the
-/// free tail of `expert_gate_out` cannot fit the FP32 partials `[sk, pairs, 2560]`.
-///
-/// At `rows >= 8` (`pairs >= 80`, typically `~63` active experts), `N = 2560` produces
-/// `20 * ~63 = ~1,260 >= 1,128` CTAs at `sk_dn = 1` — already saturating 188-SM SM120 at
-/// 6 CTAs/SM — so writing MXFP8/BF16 directly eliminates `1.64 MB` FP32 partial traffic and
-/// `48` `down_reduce` launches per round with zero occupancy loss.
+/// free tail of `expert_gate_out` cannot fit the FP32 partials `[sk, pairs, hidden]`.
 #[must_use]
-pub(crate) const fn resolve_down_split_k(rows: usize, gate_buf_bytes: usize) -> u32 {
+pub(crate) const fn resolve_down_split_k_for_shape(
+    rows: usize,
+    shape: abi::Qwen4MoeShape,
+    gate_buf_bytes: usize,
+) -> u32 {
     if rows >= 8 {
         return 1;
     }
-    let act_aligned = act_bf16_bytes(rows).next_multiple_of(PARTIALS_ALIGN_BYTES);
+    let act_aligned = act_bf16_bytes_for_shape(rows, shape).next_multiple_of(PARTIALS_ALIGN_BYTES);
     let avail = gate_buf_bytes.saturating_sub(act_aligned);
     let need_sk2 = rows
-        .saturating_mul(TOPK)
-        .saturating_mul(HIDDEN)
+        .saturating_mul(shape.top_k)
+        .saturating_mul(shape.hidden)
         .saturating_mul(4)
         .saturating_mul(2);
     if need_sk2 <= avail { 2 } else { 1 }
@@ -316,29 +325,45 @@ pub(crate) fn thin_sk_persistent_grid(max_tasks: usize, sm_count: u32) -> u32 {
     max_tasks.min(resident_cap).max(1) as u32
 }
 
-/// Plan Split-K factors, zero-alloc scratch offsets, and persistent grids for `rows`.
-pub(crate) fn plan_thin_sk(
+/// Plan Split-K factors, zero-alloc scratch offsets, and persistent grids for `(rows, shape)`.
+pub(crate) fn plan_thin_sk_for_shape(
     rows: usize,
+    shape: abi::Qwen4MoeShape,
     gate_buf_bytes: usize,
     down_buf_bytes: usize,
     sm_count: u32,
 ) -> Result<ThinSkPlan> {
+    let _ = (
+        TOPK,
+        HIDDEN,
+        INTER,
+        GATEUP_N_TILES,
+        DOWN_N_TILES,
+        REDUCE_SILU_GRID_Y,
+        DOWN_REDUCE_GRID_Y,
+    );
     ensure!(
         (THIN_SK_MIN_ROWS..=THIN_SK_MAX_ROWS).contains(&rows),
         "v33_thin_sk rows={rows} outside [{THIN_SK_MIN_ROWS}, {THIN_SK_MAX_ROWS}]"
     );
-    let act_bytes = act_bf16_bytes(rows);
+    let act_bytes = act_bf16_bytes_for_shape(rows, shape);
     ensure!(
         act_bytes <= gate_buf_bytes,
         "v33_thin_sk BF16 activations ({act_bytes} B) exceed expert_gate_out ({gate_buf_bytes} B)"
     );
     let down_partials_offset = act_bytes.next_multiple_of(PARTIALS_ALIGN_BYTES);
-    let sk_gu = resolve_gateup_split_k(rows, down_buf_bytes);
-    let sk_dn = resolve_down_split_k(rows, gate_buf_bytes);
-    let pairs = rows * TOPK;
-    let max_items = pairs.min(pairs.div_ceil(128) + 512);
-    let grid_gu = thin_sk_persistent_grid(max_items * GATEUP_N_TILES * (sk_gu as usize), sm_count);
-    let grid_dn = thin_sk_persistent_grid(max_items * DOWN_N_TILES * (sk_dn as usize), sm_count);
+    let sk_gu = resolve_gateup_split_k_for_shape(rows, shape, down_buf_bytes);
+    let sk_dn = resolve_down_split_k_for_shape(rows, shape, gate_buf_bytes);
+    let pairs = rows * shape.top_k;
+    let max_items = pairs.min(pairs.div_ceil(128) + shape.experts);
+    let grid_gu = thin_sk_persistent_grid(
+        max_items * shape.gu_n_tiles_64() * (sk_gu as usize),
+        sm_count,
+    );
+    let grid_dn = thin_sk_persistent_grid(
+        max_items * shape.dn_n_tiles_128() * (sk_dn as usize),
+        sm_count,
+    );
     Ok(ThinSkPlan {
         sk_gu,
         sk_dn,
@@ -347,6 +372,22 @@ pub(crate) fn plan_thin_sk(
         grid_gu,
         grid_dn,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn plan_thin_sk(
+    rows: usize,
+    gate_buf_bytes: usize,
+    down_buf_bytes: usize,
+    sm_count: u32,
+) -> Result<ThinSkPlan> {
+    plan_thin_sk_for_shape(
+        rows,
+        abi::Qwen4MoeShape::FLASH_NEXT,
+        gate_buf_bytes,
+        down_buf_bytes,
+        sm_count,
+    )
 }
 
 /// Loaded kernel handles for all 10 `qwen4_moe_thin_sk_v33` entrypoints.
@@ -437,6 +478,7 @@ pub(super) struct SharedGatePrecompute {
 pub(super) struct ThinSkDispatchArgs<'a> {
     pub gpu: &'a dyn GpuBackend,
     pub kernels: V33ThinSkKernels,
+    pub shape: abi::Qwen4MoeShape,
     pub scale_layout: RoutedScaleLayout,
     pub slot_storage: qwen4_prefill_compact::SlotStorage,
     pub input: DevicePtr,
@@ -466,9 +508,11 @@ pub(super) fn launch_thin_sk_routed(
         !args.slot_storage.has_corrections(),
         "v33_thin_sk does not support MXFP8 R2 correction overlays"
     );
+    let shape = args.shape;
     let sm_count = atlas_core::device::active_sm_count();
-    let plan = plan_thin_sk(
+    let plan = plan_thin_sk_for_shape(
         args.rows,
+        shape,
         args.gate_buf_bytes,
         args.down_buf_bytes,
         sm_count,
@@ -479,7 +523,7 @@ pub(super) fn launch_thin_sk_routed(
     } else {
         THIN_SK_FLAT_SMEM_BYTES
     };
-    let pairs = args.rows * TOPK;
+    let pairs = args.rows * shape.top_k;
     let pairs_u32 = u32::try_from(pairs).context("v33_thin_sk pairs overflow u32")?;
     let rows_u32 = u32::try_from(args.rows).context("v33_thin_sk rows overflow u32")?;
 
@@ -536,8 +580,8 @@ pub(super) fn launch_thin_sk_routed(
         .arg_ptr(args.contract)
         .arg_ptr(args.workspace)
         .arg_ptr(args.status)
-        .arg_u32(INTER as u32)
-        .arg_u32(HIDDEN as u32)
+        .arg_u32(shape.inter_u32())
+        .arg_u32(shape.hidden_u32())
         .arg_u32(plan.sk_gu)
         .arg_ptr(fused_sg_weight)
         .arg_ptr(fused_sg_out)
@@ -546,7 +590,7 @@ pub(super) fn launch_thin_sk_routed(
 
     if plan.sk_gu > 1 {
         KernelLaunch::new(args.gpu, args.kernels.reduce_silu)
-            .grid([pairs_u32, REDUCE_SILU_GRID_Y, 1])
+            .grid([pairs_u32, shape.gu_n_tiles_128() as u32, 1])
             .block([REDUCE_SILU_BLOCK, 1, 1])
             .pdl(true)
             .arg_ptr(gu_partials)
@@ -563,10 +607,13 @@ pub(super) fn launch_thin_sk_routed(
     } else {
         DevicePtr::NULL
     };
+    let down_reduce_grid_y = shape.dn_n_tiles_128() as u32;
     let written_storage = if args.slot_storage.is_mxfp8() {
-        let layout = qwen4_prefill_compact::slot_layout(pairs, args.slot_storage)?;
+        let layout =
+            qwen4_prefill_compact::slot_layout_for_hidden(pairs, shape.hidden, args.slot_storage)?;
         ensure!(
-            layout.used_bytes <= args.down_buf_bytes && layout.used_bytes <= pairs * HIDDEN * 2,
+            layout.used_bytes <= args.down_buf_bytes
+                && layout.used_bytes <= pairs * shape.hidden * 2,
             "v33_thin_sk MXFP8 slot rows ({} B) do not fit expert_down_out ({} B)",
             layout.used_bytes,
             args.down_buf_bytes
@@ -598,13 +645,13 @@ pub(super) fn launch_thin_sk_routed(
             .arg_ptr(args.contract)
             .arg_ptr(args.workspace)
             .arg_ptr(args.status)
-            .arg_u32(HIDDEN as u32)
-            .arg_u32(INTER as u32)
+            .arg_u32(shape.hidden_u32())
+            .arg_u32(shape.inter_u32())
             .arg_u32(plan.sk_dn)
             .launch(args.stream)?;
         if plan.sk_dn > 1 {
             KernelLaunch::new(args.gpu, args.kernels.down_reduce_mxfp8)
-                .grid([pairs_u32, DOWN_REDUCE_GRID_Y, 1])
+                .grid([pairs_u32, down_reduce_grid_y, 1])
                 .block([DOWN_REDUCE_BLOCK, 1, 1])
                 .pdl(true)
                 .arg_ptr(dn_partials)
@@ -616,7 +663,7 @@ pub(super) fn launch_thin_sk_routed(
         }
         args.slot_storage
     } else {
-        let bf16_bytes = pairs * HIDDEN * 2;
+        let bf16_bytes = pairs * shape.hidden * 2;
         ensure!(
             bf16_bytes <= args.down_buf_bytes,
             "v33_thin_sk BF16 output ({bf16_bytes} B) exceeds expert_down_out ({} B)",
@@ -643,13 +690,13 @@ pub(super) fn launch_thin_sk_routed(
             .arg_ptr(args.contract)
             .arg_ptr(args.workspace)
             .arg_ptr(args.status)
-            .arg_u32(HIDDEN as u32)
-            .arg_u32(INTER as u32)
+            .arg_u32(shape.hidden_u32())
+            .arg_u32(shape.inter_u32())
             .arg_u32(plan.sk_dn)
             .launch(args.stream)?;
         if plan.sk_dn > 1 {
             KernelLaunch::new(args.gpu, args.kernels.down_reduce_bf16)
-                .grid([pairs_u32, DOWN_REDUCE_GRID_Y, 1])
+                .grid([pairs_u32, down_reduce_grid_y, 1])
                 .block([DOWN_REDUCE_BLOCK, 1, 1])
                 .pdl(true)
                 .arg_ptr(dn_partials)
