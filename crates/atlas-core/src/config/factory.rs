@@ -143,6 +143,7 @@ impl ModelConfig {
             yarn_attention_factor: 0.0,
             deepseek_vision: None,
             adapter_max_rank: 0,
+            loop_config: None,
             pp_rank: 0,
             pp_world_size: 1,
             pp_layer_offset: 0,

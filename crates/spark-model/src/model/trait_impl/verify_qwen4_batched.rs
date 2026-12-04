@@ -1818,6 +1818,10 @@ impl TransformerModel {
             "cross-sequence verify requires exact BF16 full-vocabulary NVFP4 logits \
              (ATLAS_LM_HEAD_TC=1 requires batched verify TC dense)"
         );
+        ensure!(
+            self.loop_runtime.is_none(),
+            "cross-sequence verify is disabled under --loop-adapter"
+        );
         let final_mixer = self
             .qwen4_final_mixer
             .as_ref()
@@ -2453,6 +2457,10 @@ impl TransformerModel {
                 return Ok(());
             }
         }
+        ensure!(
+            self.loop_runtime.is_none(),
+            "cross-sequence verify is disabled under --loop-adapter"
+        );
         let final_mixer = self
             .qwen4_final_mixer
             .as_ref()

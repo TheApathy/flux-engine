@@ -139,7 +139,9 @@ impl App {
         match crate::atlas_home::AtlasHome::resolve() {
             Ok(home) => {
                 self.lib.attach(home.root().to_path_buf(), &self.library);
-                self.lib.refresh();
+                if !crate::recipe::fetch::remote_fetch_disabled() {
+                    self.lib.refresh();
+                }
             }
             Err(e) => {
                 tracing::warn!("recipes unavailable: {e:#}");

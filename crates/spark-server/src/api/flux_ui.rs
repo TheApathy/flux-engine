@@ -734,7 +734,7 @@ function renderModes() {
   if (sel) {
     document.getElementById('selected-cmd').textContent =
 `# 1. Zero-Flag Container Launch (${sel.id} mode)
-docker run --rm -it --gpus all --ipc=host --network=host \\
+docker run --rm -it --gpus all --ipc=host -p 127.0.0.1:8899:8899 \\
   --ulimit memlock=-1 --ulimit stack=67108864 \\
   -v /path/to/models:/models:ro \\
   -e ${sel.launch_env} \\

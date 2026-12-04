@@ -1882,6 +1882,8 @@ pub fn build_model(
     )?;
     #[cfg(all(feature = "cuda", target_os = "linux"))]
     model.initialize_qwen4_ple_prefill(max_batch_tokens)?;
+    let has_spec_for_loop = use_native_mtp || dflash_args.is_some() || self_speculative;
+    model.build_and_install_loop_runtime(max_batch_tokens, max_batch_size, has_spec_for_loop)?;
     if let Some(fp8) = lm_head_fp8 {
         model.set_lm_head_fp8(fp8);
     }

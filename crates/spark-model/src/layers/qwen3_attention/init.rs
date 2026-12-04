@@ -908,6 +908,7 @@ impl Qwen3AttentionLayer {
             } else {
                 None
             },
+            loop_loras: Vec::new(),
         })
     }
 }

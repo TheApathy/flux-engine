@@ -703,6 +703,8 @@ impl Qwen3SsmLayer {
             out_proj_fp8: None,
             fp8_gemm_k: gpu.kernel("w4a16", "fp8_gemm_t")?,
             fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_gemm_t_m128")?,
+            loop_loras: Vec::new(),
+            loop_ba_per_pass: Vec::new(),
         })
     }
 

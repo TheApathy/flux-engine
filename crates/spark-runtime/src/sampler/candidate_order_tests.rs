@@ -20,10 +20,10 @@ fn bytes(logits: &[f32]) -> Vec<u8> {
 fn dup_row(rng: &mut StdRng, vocab: usize) -> Vec<f32> {
     (0..vocab)
         .map(|_| {
-            if rng.gen_bool(0.05) {
+            if rng.random_bool(0.05) {
                 f32::NEG_INFINITY
             } else {
-                (rng.gen_range(-8..=8) as f32) * 0.25
+                (rng.random_range(-8..=8) as f32) * 0.25
             }
         })
         .collect()
@@ -33,18 +33,18 @@ fn distinct_row(rng: &mut StdRng, vocab: usize) -> Vec<f32> {
     // Distinct by construction: a shuffled ramp with a tiny random offset.
     let mut row: Vec<f32> = (0..vocab).map(|i| i as f32 * 0.37 - 5.0).collect();
     for i in (1..vocab).rev() {
-        row.swap(i, rng.gen_range(0..=i));
+        row.swap(i, rng.random_range(0..=i));
     }
     row
 }
 
 fn random_params(rng: &mut StdRng) -> SamplingParams {
     SamplingParams {
-        temperature: [0.6f32, 1.0, 1.3][rng.gen_range(0..3)],
-        top_k: [0u32, 1, 5, 20][rng.gen_range(0..4)],
-        top_p: [1.0f32, 0.95, 0.5][rng.gen_range(0..3)],
-        min_p: [0.0f32, 0.05][rng.gen_range(0..2)],
-        top_n_sigma: [0.0f32, 1.0][rng.gen_range(0..2)],
+        temperature: [0.6f32, 1.0, 1.3][rng.random_range(0..3)],
+        top_k: [0u32, 1, 5, 20][rng.random_range(0..4)],
+        top_p: [1.0f32, 0.95, 0.5][rng.random_range(0..3)],
+        min_p: [0.0f32, 0.05][rng.random_range(0..2)],
+        top_n_sigma: [0.0f32, 1.0][rng.random_range(0..2)],
         ..SamplingParams::greedy(0)
     }
 }
@@ -86,14 +86,14 @@ fn flag_parse_defaults_to_total_and_keeps_explicit_legacy_escape_hatch() {
 fn partial_select_equals_full_total_sort_then_truncate() {
     let mut rng = StdRng::seed_from_u64(1);
     for case in 0..ROWS {
-        let vocab = rng.gen_range(1..96);
+        let vocab = rng.random_range(1..96);
         let candidates: Vec<(u32, f32)> = dup_row(&mut rng, vocab)
             .into_iter()
             .enumerate()
             .filter(|(_, v)| v.is_finite())
             .map(|(i, v)| (i as u32, v))
             .collect();
-        let top_k = [0usize, 1, 2, 5, 20, 200][rng.gen_range(0..6)];
+        let top_k = [0usize, 1, 2, 5, 20, 200][rng.random_range(0..6)];
         let mut reference = candidates.clone();
         reference.sort_by(total_desc);
         if top_k > 0 && top_k < reference.len() {
@@ -131,7 +131,7 @@ fn sampler_outputs_match_legacy_up_to_equal_logit_permutation() {
     let mut rng = StdRng::seed_from_u64(2);
     let mut permuted = 0usize;
     for case in 0..ROWS {
-        let vocab = rng.gen_range(2..64);
+        let vocab = rng.random_range(2..64);
         let distinct = case % 2 == 0;
         let row = if distinct {
             distinct_row(&mut rng, vocab)
@@ -153,7 +153,7 @@ fn sampler_outputs_match_legacy_up_to_equal_logit_permutation() {
             "case {case}: weight sequence"
         );
         for _ in 0..4 {
-            let u: f32 = rng.r#gen();
+            let u: f32 = rng.random();
             let a = legacy.sample_with_uniform(u);
             let b = total.sample_with_uniform(u);
             if distinct {
@@ -217,7 +217,7 @@ fn candidate_order_bench() {
     let mut rng = StdRng::seed_from_u64(3);
     let row: Vec<f32> = (0..VOCAB)
         .map(|_| {
-            let bits = (rng.gen_range(-12.0f32..12.0)).to_bits() & 0xffff_0000; // BF16 grid
+            let bits = (rng.random_range(-12.0f32..12.0)).to_bits() & 0xffff_0000; // BF16 grid
             f32::from_bits(bits)
         })
         .collect();

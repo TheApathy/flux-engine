@@ -115,7 +115,7 @@ impl TransformerModel {
             return Ok(Vec::new());
         }
         let det_batch = crate::layers::deterministic_batch::deterministic_batch_policy()?;
-        if det_batch.is_enabled() && n > 1 {
+        if (det_batch.is_enabled() || self.loop_runtime.is_some()) && n > 1 {
             return self.prefill_batch_chunk_canonical_serial(streams, stream);
         }
         let multi_chunk = crate::layers::qwen4_prefill_moe::multi_chunk_selected()?;

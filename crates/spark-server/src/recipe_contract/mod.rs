@@ -175,6 +175,14 @@ pub fn cli_values(a: &ServeArgs) -> BTreeMap<&'static str, String> {
         ("--kernel-target", opt(a.kernel_target.clone())),
         ("--mtp-vocab", a.mtp_vocab.to_string()),
         ("--mtp-quantization", a.mtp_quantization.clone()),
+        (
+            "--loop-adapter",
+            a.loop_adapter
+                .as_ref()
+                .map_or_else(|| "unset".to_string(), |p| p.display().to_string()),
+        ),
+        ("--loop-passes", opt(a.loop_passes)),
+        ("--loop-cd-weight", opt(a.loop_cd_weight)),
     ])
 }
 

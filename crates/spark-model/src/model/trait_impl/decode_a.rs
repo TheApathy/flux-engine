@@ -189,7 +189,8 @@ impl TransformerModel {
                 crate::layers::qwen4_qsa::graph_safe_enabled(),
             );
         let layer_fnv = layer_fnv_enabled();
-        let use_graphs = self.comm.is_none()
+        let use_graphs = self.loop_runtime.is_none()
+            && self.comm.is_none()
             && qsa_graph_capture_allowed
             && !decode_stages
             && !self.profile
@@ -205,7 +206,8 @@ impl TransformerModel {
         // address-stable for a fixed sequence slot, however. The segmented
         // path is qualified and default-on; setting the environment variable
         // to zero retains an explicit eager diagnostic control.
-        let use_qwen4_ple_suffix_graph = self.config.is_qwen4_exp()
+        let use_qwen4_ple_suffix_graph = self.loop_runtime.is_none()
+            && self.config.is_qwen4_exp()
             && qsa_graph_capture_allowed
             && self.qwen4_ple.is_some()
             && self.comm.is_none()
@@ -318,86 +320,101 @@ impl TransformerModel {
             spark_runtime::cublaslt::stage_timer::begin(stream);
         }
         self.pp_stage_enter(hidden, 1, stream)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            if i == 1
-                && let Some(ple) = &self.qwen4_ple
-            {
-                ple.forward_token(
-                    token,
-                    &seq.tokens,
-                    hidden,
-                    seq.slot_idx,
-                    seq.seq_len == 0,
-                    self.gpu.as_ref(),
-                    stream,
-                )?;
-                spark_runtime::cublaslt::stage_timer::set_group("");
-                spark_runtime::cublaslt::stage_timer::mark("ple", stream);
-            }
-            if decode_stages {
-                spark_runtime::cublaslt::stage_timer::set_group(if i == 0 {
-                    "l0"
-                } else {
-                    match self.config.layer_type(i) {
-                        atlas_core::config::LayerType::FullAttention => "attn",
-                        _ => "ssm",
-                    }
-                });
-            }
-            layer.decode(
+        let loop_cd_ref_4h = if let Some(ref rt) = self.loop_runtime {
+            self.decode_qwen4_looped_layers(
+                rt,
+                token,
                 hidden,
                 residual,
-                seq.layer_states[i].as_mut(),
+                seq,
                 &mut kv_cache,
-                seq.seq_len,
-                &mut seq.block_table,
-                &mut seq.disk_block_ids,
-                &mut seq.disk_last_offloaded_per_layer,
                 &ctx,
+                0,
                 stream,
-            )?;
-            self.capture_k1_stage(
-                &format!("layer_{i:02}"),
-                hidden,
-                1,
-                persistent_row_bytes,
-                stream,
-            )?;
-            if !use_graphs {
-                self.log_layer_fnv(
-                    seq.seq_len,
-                    i,
+            )?
+        } else {
+            for (i, layer) in self.layers.iter().enumerate() {
+                if i == 1
+                    && let Some(ple) = &self.qwen4_ple
+                {
+                    ple.forward_token(
+                        token,
+                        &seq.tokens,
+                        hidden,
+                        seq.slot_idx,
+                        seq.seq_len == 0,
+                        self.gpu.as_ref(),
+                        stream,
+                    )?;
+                    spark_runtime::cublaslt::stage_timer::set_group("");
+                    spark_runtime::cublaslt::stage_timer::mark("ple", stream);
+                }
+                if decode_stages {
+                    spark_runtime::cublaslt::stage_timer::set_group(if i == 0 {
+                        "l0"
+                    } else {
+                        match self.config.layer_type(i) {
+                            atlas_core::config::LayerType::FullAttention => "attn",
+                            _ => "ssm",
+                        }
+                    });
+                }
+                layer.decode(
                     hidden,
                     residual,
+                    seq.layer_states[i].as_mut(),
+                    &mut kv_cache,
+                    seq.seq_len,
+                    &mut seq.block_table,
+                    &mut seq.disk_block_ids,
+                    &mut seq.disk_last_offloaded_per_layer,
+                    &ctx,
+                    stream,
+                )?;
+                self.capture_k1_stage(
+                    &format!("layer_{i:02}"),
+                    hidden,
+                    1,
                     persistent_row_bytes,
                     stream,
                 )?;
-            }
-            // Offline K=gamma parity probe: capture the single-token hidden
-            // at one requested absolute position so it can be diffed against
-            // `ATLAS_KGAMMA_DEBUG_DUMP` row-for-row.  The seq-len selector is
-            // important: without it, the first decode would win the one-shot
-            // filenames and hide the actual divergent position.
-            if serial_debug_dump {
-                let h_bytes = self.config.hidden_size * 2;
-                let path = if serial_debug_dump_all {
-                    format!("/tmp/atlas_serial_seqlen{}_layer{i}.bin", seq.seq_len)
-                } else {
-                    format!("/tmp/atlas_serial_layer{i}.bin")
-                };
-                if !std::path::Path::new(&path).exists() {
-                    let mut buf = vec![0u8; h_bytes];
-                    self.gpu.synchronize(stream)?;
-                    self.gpu.copy_d2h(hidden, &mut buf)?;
-                    std::fs::write(path, buf)?;
+                if !use_graphs {
+                    self.log_layer_fnv(
+                        seq.seq_len,
+                        i,
+                        hidden,
+                        residual,
+                        persistent_row_bytes,
+                        stream,
+                    )?;
                 }
+                // Offline K=gamma parity probe: capture the single-token hidden
+                // at one requested absolute position so it can be diffed against
+                // `ATLAS_KGAMMA_DEBUG_DUMP` row-for-row.  The seq-len selector is
+                // important: without it, the first decode would win the one-shot
+                // filenames and hide the actual divergent position.
+                if serial_debug_dump {
+                    let h_bytes = self.config.hidden_size * 2;
+                    let path = if serial_debug_dump_all {
+                        format!("/tmp/atlas_serial_seqlen{}_layer{i}.bin", seq.seq_len)
+                    } else {
+                        format!("/tmp/atlas_serial_layer{i}.bin")
+                    };
+                    if !std::path::Path::new(&path).exists() {
+                        let mut buf = vec![0u8; h_bytes];
+                        self.gpu.synchronize(stream)?;
+                        self.gpu.copy_d2h(hidden, &mut buf)?;
+                        std::fs::write(path, buf)?;
+                    }
+                }
+                // DFlash 5-layer hidden capture (no-op when proposer is not DFlash).
+                // Single-token decode: row 0 of `hidden_states()` holds the post-layer
+                // activation. Cheap d2d when the layer index matches; otherwise a
+                // hashmap-free position() probe over a 5-element vec.
+                self.try_dflash_capture(i, 0, stream)?;
             }
-            // DFlash 5-layer hidden capture (no-op when proposer is not DFlash).
-            // Single-token decode: row 0 of `hidden_states()` holds the post-layer
-            // activation. Cheap d2d when the layer index matches; otherwise a
-            // hashmap-free position() probe over a 5-element vec.
-            self.try_dflash_capture(i, 0, stream)?;
-        }
+            None
+        };
         self.pp_stage_exit(hidden, 1, stream)?;
         if self.config.pp_rank > 0 {
             seq.tokens.push(token);
@@ -438,6 +455,7 @@ impl TransformerModel {
 
         // LM head reads from normed directly (no D2D copy needed)
         self.lm_head(normed, stream)?;
+        self.apply_loop_cd_logits_single(loop_cd_ref_4h, residual, stream)?;
         if decode_stages {
             spark_runtime::cublaslt::stage_timer::set_group("");
             spark_runtime::cublaslt::stage_timer::mark("final_head", stream);

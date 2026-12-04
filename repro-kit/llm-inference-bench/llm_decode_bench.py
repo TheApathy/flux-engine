@@ -21280,16 +21280,17 @@ def cli_option_present(*names: str) -> bool:
 
 
 def check_for_update(console: Console) -> bool:
-    """Check GitHub for newer version. Returns True if user chose to upgrade and re-exec."""
+    """Optional opt-in version check (disabled by default; never overwrites or re-execs code)."""
     if os.environ.get("LLM_BENCH_NO_UPDATE_CHECK") == "1":
-        return False  # pinned copies (lil-bench in the docker image) never self-update
+        return False
+    if os.environ.get("HF_HUB_OFFLINE") == "1" or os.environ.get("LLM_BENCH_ENABLE_UPDATE_CHECK") != "1":
+        return False
     try:
         import urllib.request
 
         req = urllib.request.Request(GITHUB_RAW_URL, method="GET")
         req.add_header("User-Agent", f"llm-decode-bench/{VERSION}")
         with urllib.request.urlopen(req, timeout=5) as resp:
-            # Read only first 2KB to find VERSION line
             head = resp.read(2048).decode("utf-8", errors="ignore")
         m = re.search(r'^VERSION\s*=\s*"([^"]+)"', head, re.MULTILINE)
         if not m:
@@ -21297,57 +21298,12 @@ def check_for_update(console: Console) -> bool:
         remote_version = m.group(1)
         if parse_version(remote_version) <= parse_version(VERSION):
             return False
-
         console.print(
-            f"\n[bold yellow]New version available: v{remote_version} (current: v{VERSION})[/bold yellow]"
+            f"\n[bold yellow]New version available upstream: v{remote_version} (current: v{VERSION}). "
+            f"Update via pinned git commit to upgrade.[/bold yellow]\n"
         )
-        answer = (
-            console.input("[bold]Upgrade and restart? [Y/n]: [/bold]").strip().lower()
-        )
-        if answer in ("", "y", "yes"):
-            # Try git pull first (cleanest)
-            script_dir = os.path.dirname(os.path.abspath(__file__))
-            git_dir = os.path.join(script_dir, ".git")
-            if os.path.isdir(git_dir):
-                console.print("[cyan]Upgrading via git pull...[/cyan]")
-                script_name = os.path.basename(__file__)
-                r1 = subprocess.run(
-                    ["git", "fetch", "origin", "main"],
-                    cwd=script_dir,
-                    capture_output=True,
-                    text=True,
-                )
-                r2 = subprocess.run(
-                    ["git", "checkout", "origin/main", "--", script_name],
-                    cwd=script_dir,
-                    capture_output=True,
-                    text=True,
-                )
-                if r1.returncode == 0 and r2.returncode == 0:
-                    console.print(
-                        f"[green]Updated to v{remote_version}. Restarting...[/green]\n"
-                    )
-                    os.execv(sys.executable, [sys.executable] + sys.argv)
-                else:
-                    err = r1.stderr.strip() or r2.stderr.strip()
-                    console.print(f"[red]git update failed: {err}[/red]")
-                    return False
-            else:
-                # Fallback: download file directly
-                console.print("[cyan]Downloading update...[/cyan]")
-                script_path = os.path.abspath(__file__)
-                with urllib.request.urlopen(GITHUB_RAW_URL, timeout=30) as resp:
-                    new_content = resp.read()
-                with open(script_path, "wb") as f:
-                    f.write(new_content)
-                console.print(
-                    f"[green]Updated to v{remote_version}. Restarting...[/green]\n"
-                )
-                os.execv(sys.executable, [sys.executable] + sys.argv)
-        else:
-            console.print("[dim]Skipping update.[/dim]\n")
     except Exception:
-        pass  # Network error, no git, etc. — silently continue
+        pass
     return False
 
 

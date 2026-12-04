@@ -27,8 +27,8 @@ pub(crate) fn shape_from_config(config: &ModelConfig) -> Option<abi::Qwen4MoeSha
         config.num_experts,
         config.num_experts_per_tok,
         config.num_hidden_layers * pp,
-        config.num_attention_layers() * pp,
-        config.num_ssm_layers() * pp,
+        config.base_num_attention_layers() * pp,
+        config.base_num_ssm_layers() * pp,
     )
 }
 

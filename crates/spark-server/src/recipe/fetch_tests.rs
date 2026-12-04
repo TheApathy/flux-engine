@@ -400,4 +400,17 @@ mod repo_override {
     fn the_default_points_to_flux_engine() {
         assert_eq!(resolve_repo(None), "TheApathy/flux-engine");
     }
+
+    #[test]
+    fn malformed_or_traversal_slugs_fall_back_to_default() {
+        for bad in [
+            "../evil/repo",
+            "owner/repo/extra",
+            "https://evil.example/owner/repo",
+            "owner/repo?foo=bar",
+            "offline",
+        ] {
+            assert_eq!(resolve_repo(Some(bad.into())), "TheApathy/flux-engine");
+        }
+    }
 }

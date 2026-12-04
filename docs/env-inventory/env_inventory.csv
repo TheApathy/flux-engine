@@ -76,13 +76,13 @@ ATLAS_D2H_FIXTURE_ITERS,DEAD,rule: read only by tests/examples/benches (no produ
 ATLAS_DCOCO_SIDECAR,RESOURCE,manual: canonical filesystem path to authenticated ATLDC001 DCOCO-v2 corrector sidecar (dcoco_weights.rs),1,crates/spark-model/src/layers/dflash_head/dcoco_weights.rs:57,0,yes,,
 ATLAS_DCOCO_SIDECAR_SHA256,RESOURCE,manual: expected SHA-256 digest authenticating ATLDC001 DCOCO-v2 corrector sidecar (dcoco_weights.rs),1,crates/spark-model/src/layers/dflash_head/dcoco_weights.rs:60,0,yes,,
 ATLAS_DCOCO_SIDECAR_SIZE,RESOURCE,manual: expected exact byte size authenticating ATLDC001 DCOCO-v2 corrector sidecar (dcoco_weights.rs),1,crates/spark-model/src/layers/dflash_head/dcoco_weights.rs:63,0,yes,,
-ATLAS_DDTREE_ASSUME_CONV_EXACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1531,0,yes,,
+ATLAS_DDTREE_ASSUME_CONV_EXACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1533,0,yes,,
 ATLAS_DDTREE_BUDGET,ROUTE,manual: draft tree size,1,crates/spark-model/src/layers/dflash_head/propose.rs:1567,0,no,,
 ATLAS_DDTREE_CEILING_LOG,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/scheduler/verify_dflash_step.rs:1698,0,no,,
 ATLAS_DDTREE_CHAIN_ONLY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:122,0,no,,
 ATLAS_DDTREE_CHAIN_SEED,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/dflash_head/propose.rs:1579,0,no,,unknown
-ATLAS_DDTREE_DFS_REORDER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1174,0,yes,,
-ATLAS_DDTREE_DFS_REORDER_METADATA_ONLY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1226,0,yes,,
+ATLAS_DDTREE_DFS_REORDER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1176,0,yes,,
+ATLAS_DDTREE_DFS_REORDER_METADATA_ONLY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1228,0,yes,,
 ATLAS_DDTREE_MAX_NODES,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/model/impl_a1.rs:243,5,yes,,
 ATLAS_DDTREE_MIN_ROOT_BRANCHES,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/propose.rs:1574,0,no,,
 ATLAS_DDTREE_NONFLAT,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:121,0,no,,
@@ -137,14 +137,14 @@ ATLAS_DFLASH_DEBUG_DUMP_FULL,DEBUG,rule: debug keyword,5,crates/spark-model/src/
 ATLAS_DFLASH_DEBUG_FORCE_NOISE_PATTERN,DEBUG,rule: debug keyword,2,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:72,0,no,,
 ATLAS_DFLASH_DEBUG_FORCE_PATTERN,DEBUG,rule: debug keyword,2,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:71,0,no,,
 ATLAS_DFLASH_DEBUG_NO_DECODE_APPEND,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:99,0,no,,
-ATLAS_DFLASH_DEBUG_NO_GRAPH,DEBUG,rule: debug keyword,1,crates/spark-model/src/model/trait_impl/verify_d.rs:1863,0,yes,,
+ATLAS_DFLASH_DEBUG_NO_GRAPH,DEBUG,rule: debug keyword,1,crates/spark-model/src/model/trait_impl/verify_d.rs:1865,0,yes,,
 ATLAS_DFLASH_DEEPLOOP,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/async_propose.rs:327,2,yes,,
 ATLAS_DFLASH_DEEPLOOP_BETA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/forward_block_layer.rs:88,1,no,,
 ATLAS_DFLASH_DEFER_EMIT,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/scheduler/defer_emit.rs:35,0,no,,
 ATLAS_DFLASH_DENOISE_FREEZE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:81,1,no,,
 ATLAS_DFLASH_DENOISE_MARGIN,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:80,0,no,,
 ATLAS_DFLASH_DENOISE_STEPS,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/dflash_head/async_propose.rs:298,1,yes,,
-ATLAS_DFLASH_DENSE_PCUM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head.rs:2799,1,no,,
+ATLAS_DFLASH_DENSE_PCUM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head.rs:2813,1,no,,
 ATLAS_DFLASH_DRAFT_CAP,ROUTE,manual: draft length cap,2,crates/spark-model/src/layers/dflash_head.rs:388,0,no,,
 ATLAS_DFLASH_DRAFT_SPLITK,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/draft_splitk.rs:102,1,no,,
 ATLAS_DFLASH_DUMP_MIN_POS,OBSERVABILITY,rule: observability keyword,2,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:74,0,yes,,
@@ -184,20 +184,20 @@ ATLAS_DFLASH_K1_TRAJECTORY_TOKENS,ROUTE,rule: kernel/route selector (default),1,
 ATLAS_DFLASH_K5_COMMIT_PARITY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/k16_commit_parity.rs:20,0,yes,,
 ATLAS_DFLASH_K5_COMMIT_PARITY_SEQ_LEN,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/k16_commit_parity.rs:21,0,no,,
 ATLAS_DFLASH_K5_COMMIT_PARITY_TOKENS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/k16_commit_parity.rs:22,0,no,,
-ATLAS_DFLASH_KERNEL_PROFILE,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/dflash_head.rs:3102,1,no,,
+ATLAS_DFLASH_KERNEL_PROFILE,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/dflash_head.rs:3131,1,no,,
 ATLAS_DFLASH_KEY_DISTANCE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/propose.rs:60,0,no,,
 ATLAS_DFLASH_KEY_RETRIEVAL,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/propose.rs:58,2,no,,
 ATLAS_DFLASH_LM_HEAD_FP8,ROUTE,manual: draft-only; verify keeps the target argmax,2,crates/spark-model/src/factory/build.rs:1317,4,yes,,
 ATLAS_DFLASH_LM_HEAD_NVFP4,ROUTE,manual: draft-only; verify keeps the target argmax,1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:83,2,yes,,
 ATLAS_DFLASH_LOOKUP,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/cli_dflash_lookup.rs:19,12,yes,,
 ATLAS_DFLASH_MARGIN_GATE,NUMERICS,manual: margin-gated acceptance changes output,3,crates/spark-model/src/layers/dflash_head/async_propose.rs:301,0,yes,,unknown
-ATLAS_DFLASH_MARKOV,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/weight_loader/dflash_loader.rs:1506,0,no,,
+ATLAS_DFLASH_MARKOV,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/weight_loader/dflash_loader.rs:1532,0,no,,
 ATLAS_DFLASH_MASK_OVERRIDE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:76,1,no,,
 ATLAS_DFLASH_METHOD,ROUTE,rule: kernel/route selector (default),6,crates/spark-model/src/layers/dflash_head/async_propose.rs:306,6,yes,,
 ATLAS_DFLASH_NGRAM_BONUS,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/ngram_bonus.rs:31,2,no,,
 ATLAS_DFLASH_NOISE_GRAPH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/noise_pass/graph_state.rs:23,0,yes,,
 ATLAS_DFLASH_NOISE_ONLY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/forward_block_layer.rs:67,2,no,,
-ATLAS_DFLASH_NO_CAPTURE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/impl_b3.rs:2032,0,yes,,
+ATLAS_DFLASH_NO_CAPTURE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/impl_b3.rs:2044,0,yes,,
 ATLAS_DFLASH_OPT_BRANCH0,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/async_propose.rs:103,0,yes,,
 ATLAS_DFLASH_PLD,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/dflash_head/async_propose.rs:325,1,yes,,
 ATLAS_DFLASH_PORTFOLIO,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/dflash_head/async_propose.rs:314,2,yes,,
@@ -233,7 +233,7 @@ ATLAS_DFLASH_STEP_TIMING,OBSERVABILITY,rule: observability keyword,1,crates/spar
 ATLAS_DFLASH_SWA,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/forward_block_layer.rs:31,1,yes,,
 ATLAS_DFLASH_THINK_MASK_VERIFY,DEBUG,manual: verification check,1,crates/spark-server/src/scheduler/verify_dflash_step.rs:138,0,no,,
 ATLAS_DFLASH_TPS_ROUTER,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:86,0,no,,
-ATLAS_DFLASH_TPS_ROUTER_ALPHA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head.rs:3643,0,no,,
+ATLAS_DFLASH_TPS_ROUTER_ALPHA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head.rs:3676,0,no,,
 ATLAS_DFLASH_TPS_ROUTER_FLOOR,ROUTE,manual: draft routing heuristic,1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:94,0,no,,
 ATLAS_DFLASH_TPS_ROUTER_MAX,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:95,0,no,,
 ATLAS_DFLASH_TPS_ROUTER_MODE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:93,1,no,,
@@ -253,7 +253,7 @@ ATLAS_DISABLE_FORCED_TOKEN,NUMERICS,"manual: removes forced tokens, changes serv
 ATLAS_DISABLE_MTP_FOR_TOOLS,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/api/failures/circuit_f60.rs:25,0,no,,
 ATLAS_DISABLE_REFUSAL_DETECTION,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/refusal.rs:55,2,no,,
 ATLAS_DISABLE_SPECULATION,ROUTE,manual: greedy speculation claims identity with target-only,3,crates/spark-model/src/model/speculation_control.rs:22,2,yes,,
-ATLAS_DISABLE_TREE_WY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1968,1,yes,,
+ATLAS_DISABLE_TREE_WY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1970,1,yes,,
 ATLAS_DISABLE_WY17,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/trait_decode_batched_conv_gdn.rs:576,0,no,,
 ATLAS_DISPLAY_CARVEOUT_FD,RESOURCE,manual: inherited RM object fd from spark display-carveout (carveout.rs:28),1,crates/spark-runtime/src/gpu/carveout.rs:28,0,no,,
 ATLAS_DISPLAY_CARVEOUT_SIZE,RESOURCE,manual: byte size of exported DISPLAY_FRM carveout object (carveout.rs:30),1,crates/spark-runtime/src/gpu/carveout.rs:30,0,no,,
@@ -313,7 +313,7 @@ ATLAS_DSV41_TAP_NAMES,OBSERVABILITY,rule: observability keyword,1,crates/spark-m
 ATLAS_DUAL_PLANE_NVFP4,NUMERICS,manual: repacks BF16/FP8 weights into 8.5 bpw shared-scale DualPlaneNvfp4 (weight_map/dual_plane.rs),1,crates/spark-model/src/weight_map/dual_plane.rs:33,0,no,,no
 ATLAS_DUAL_PLANE_SELF_SPEC,ROUTE,manual: opt-in W_hi DualPlaneNvfp4 self-speculation; target verify preserves DualPlaneNvfp4 output (speculative_self.rs),1,crates/spark-model/src/speculative_self.rs:34,0,no,,
 ATLAS_DUMP,DEAD,rule: no reader,0,,0,,,
-ATLAS_DUMP_CTX_HIDDEN,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/env_diag.rs:114,0,no,,
+ATLAS_DUMP_CTX_HIDDEN,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/env_diag.rs:114,0,yes,,
 ATLAS_DUMP_EMBED,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/trait_impl/prefill_b/embed_chunk.rs:92,0,no,,
 ATLAS_DUMP_EXPERT_IDS,OBSERVABILITY,rule: observability keyword,2,crates/spark-model/src/layers/moe/dump.rs:22,0,yes,,
 ATLAS_DUMP_HIDDEN,OBSERVABILITY,rule: observability keyword,7,crates/spark-model/src/model/env_diag.rs:90,0,yes,,
@@ -375,12 +375,12 @@ ATLAS_FLASHINFER_PROJ_EXTRA_M,ROUTE,rule: kernel/route selector (default),1,crat
 ATLAS_FLASHINFER_SM121_LIB,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/dense_ffn/e2m1_flashinfer.rs:1118,2,no,,
 ATLAS_FLASH_ATTN_KGAMMA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:2079,0,yes,,
 ATLAS_FLASH_ATTN_KGAMMA_SPLITK,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/mod.rs:2150,0,yes,,
-ATLAS_FORCE_NVFP4_MOE,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/weight_loader/qwen35/load_layers.rs:213,0,yes,,no
+ATLAS_FORCE_NVFP4_MOE,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/weight_loader/qwen35/load_layers.rs:215,0,yes,,no
 ATLAS_FORCE_P2P_ALLREDUCE,ROUTE,rule: kernel/route selector (default),1,crates/spark-comm/src/nccl_backend.rs:131,1,no,,
-ATLAS_FORCE_TREEWY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/mod.rs:883,0,no,,
+ATLAS_FORCE_TREEWY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/mod.rs:905,0,no,,
 ATLAS_FORCE_WY17,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_decode_batched_conv_gdn.rs:407,0,yes,,
-ATLAS_FP32_RESIDUAL,NUMERICS,rule: numerics keyword,1,crates/atlas-core/src/config/methods.rs:316,0,no,,unknown
-ATLAS_FP8_MOE_COALESCED,ROUTE,manual: memory access pattern of an unchanged format,1,crates/spark-model/src/layers/moe/init.rs:250,0,no,,
+ATLAS_FP32_RESIDUAL,NUMERICS,rule: numerics keyword,1,crates/atlas-core/src/config/methods.rs:357,0,no,,unknown
+ATLAS_FP8_MOE_COALESCED,ROUTE,manual: memory access pattern of an unchanged format,1,crates/spark-model/src/layers/moe/init.rs:252,0,no,,
 ATLAS_FRANKENSTEIN_DECODE_VIA_PREFILL,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward.rs:44,0,no,,
 ATLAS_FULL_PROFILE,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/full_profile.rs:34,0,yes,,
 ATLAS_FULL_PROFILE_WARMUP,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/full_profile.rs:109,0,no,,
@@ -396,23 +396,23 @@ ATLAS_GATEUP_K64,ROUTE,rule: kernel/route selector (default),1,crates/spark-mode
 ATLAS_GATEUP_N32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:987,0,yes,,
 ATLAS_GB10_FAST_PREFILL,NUMERICS,"manual: opt-in GB10 fast prefill umbrella enabling SM12.1 cuBLASLt NVFP4, fused RMSNorm->NVFP4, scalar Tensor-FP8, 10 MiB L2 GDN windowing, and fast conv1d (ops/tensor_fp8.rs)",1,crates/spark-model/src/layers/ops/tensor_fp8.rs:39,0,no,,unknown
 ATLAS_GDN_1D_REPLAY,ROUTE,manual: opt-in SM121 1D GDN correction-record verify & device-driven cross-layer replay commit (layers/ops/gdn_correction.rs); 0-ULP bit-exact,1,crates/spark-model/src/layers/ops/gdn_correction.rs:42,0,yes,,
-ATLAS_GDN_BF16_WEIGHTS,NUMERICS,manual: BF16 out_proj weights plus related GDN precision side effects,4,crates/spark-model/src/weight_loader/qwen35/load_layers/attention_arms.rs:404,0,yes,,yes
+ATLAS_GDN_BF16_WEIGHTS,NUMERICS,manual: BF16 out_proj weights plus related GDN precision side effects,4,crates/spark-model/src/weight_loader/qwen35/load_layers/attention_arms.rs:410,0,yes,,yes
 ATLAS_GDN_C143_PREFILL,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/gdn_c143_prefill.rs:73,2,yes,,
 ATLAS_GDN_C143_SM121_LIB,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/gdn_c143_prefill.rs:125,0,yes,,
 ATLAS_GDN_CHUNK2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/trait_decode_batched_conv_gdn.rs:371,0,no,,
 ATLAS_GDN_L2_WINDOW_MIB,RESOURCE,manual: opt-in L2-resident token window budget in MiB for GDN prefill recurrence; carries exact FP32 h_state and conv_state across windows (qwen3_ssm/gdn_l2_window.rs),1,crates/spark-model/src/layers/qwen3_ssm/gdn_l2_window.rs:29,0,yes,,
-ATLAS_GDN_PREFILL_FI,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:2821,0,yes,,
+ATLAS_GDN_PREFILL_FI,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:2925,0,yes,,
 ATLAS_GDN_PREFILL_GATECACHE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:1515,2,yes,,
 ATLAS_GDN_PREFILL_GATECACHE_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:1560,0,yes,,
-ATLAS_GDN_PREFILL_TUNED,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:1180,0,yes,,
-ATLAS_GDN_PROFILE,OBSERVABILITY,rule: observability keyword,2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:1052,0,yes,,
-ATLAS_GDN_WY32_WARP,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:1139,0,yes,,
+ATLAS_GDN_PREFILL_TUNED,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:1314,0,yes,,
+ATLAS_GDN_PROFILE,OBSERVABILITY,rule: observability keyword,2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:1168,0,yes,,
+ATLAS_GDN_WY32_WARP,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:1273,0,yes,,
 ATLAS_GEMMA4_BF16_ATTN,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/weight_loader/gemma4/loader_a.rs:86,0,no,,yes
 ATLAS_GEMMA4_BF16_MLP,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/weight_loader/gemma4/loader_a.rs:95,0,no,,yes
 ATLAS_GEMMA4_FFN_TRANSPOSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/weight_loader/gemma4/ffn_prefill.rs:35,0,no,,
-ATLAS_GEMMA4_FP32,NUMERICS,rule: numerics keyword,1,crates/atlas-core/src/config/methods.rs:310,0,no,,unknown
+ATLAS_GEMMA4_FP32,NUMERICS,rule: numerics keyword,1,crates/atlas-core/src/config/methods.rs:351,0,no,,unknown
 ATLAS_GEMMA4_FP32_LMHEAD,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/factory/qwen4_lmhead_bf16.rs:196,0,no,,unknown
-ATLAS_GEMMA4_LMHEAD_NVFP4,NUMERICS,rule: numerics keyword,1,crates/atlas-core/src/config/methods.rs:280,0,no,,no
+ATLAS_GEMMA4_LMHEAD_NVFP4,NUMERICS,rule: numerics keyword,1,crates/atlas-core/src/config/methods.rs:321,0,no,,no
 ATLAS_GEMMA_PREFILL_512_TC,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_attention/prefill/mod.rs:223,0,yes,,
 ATLAS_GLM53_COMMIT_PROBE,DEBUG,rule: debug keyword,1,crates/spark-model/src/model/glm53/target_model.rs:649,0,no,,
 ATLAS_GLM53_CUBLASLT_PREWARM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/glm53/cublaslt_prewarm.rs:67,0,no,,
@@ -463,7 +463,7 @@ ATLAS_GLM53_EXL3_ROUTE_PRIVATE_PREFILL,ROUTE,rule: kernel/route selector (defaul
 ATLAS_GLM53_EXL3_ROWBATCH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/ops/glm53_exl3.rs:801,0,no,,
 ATLAS_GLM53_FFN_GRAPHS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/glm53/ffn_graph_runtime.rs:48,0,no,,
 ATLAS_GLM53_FFN_GRAPHS_SCALAR,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/glm53/ffn_graph_runtime.rs:51,0,no,,
-ATLAS_GLM53_GGUF_DIR,RESOURCE,rule: resource keyword,2,crates/spark-server/src/main_modules/serve_load.rs:301,0,no,,
+ATLAS_GLM53_GGUF_DIR,RESOURCE,rule: resource keyword,2,crates/spark-server/src/main_modules/serve_load.rs:302,0,no,,
 ATLAS_GLM53_HC_POST_PROMPT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/ops/glm53_hyper.rs:439,0,no,,
 ATLAS_GLM53_HC_PRE_GEMM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/ops/glm53_hyper.rs:418,0,no,,
 ATLAS_GLM53_HC_PRE_WIDE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/ops/glm53_hyper.rs:61,1,no,,
@@ -518,13 +518,13 @@ ATLAS_IGNORE_REQUEST_SAMPLING,NUMERICS,manual: overrides request sampling fields
 ATLAS_INTEGRATION_MODEL_DIR,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
 ATLAS_K10A_TRIGGER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/k10a_host.rs:27,0,yes,,
 ATLAS_K8A_TRIGGER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/host_bucket.rs:51,0,no,,
-ATLAS_KGAMMA_DEBUG_DUMP,DEBUG,rule: debug keyword,2,crates/spark-model/src/model/trait_impl/verify_d.rs:1138,2,yes,,
-ATLAS_KGAMMA_DEBUG_SEQ_LEN,DEBUG,rule: debug keyword,1,crates/spark-model/src/model/trait_impl/verify_d.rs:1139,0,yes,,
+ATLAS_KGAMMA_DEBUG_DUMP,DEBUG,rule: debug keyword,2,crates/spark-model/src/model/trait_impl/verify_d.rs:1140,2,yes,,
+ATLAS_KGAMMA_DEBUG_SEQ_LEN,DEBUG,rule: debug keyword,1,crates/spark-model/src/model/trait_impl/verify_d.rs:1141,0,yes,,
 ATLAS_KGAMMA_VECDEQUANT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:2138,0,yes,,
 ATLAS_KV_ADMIT_WATERMARK,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/scheduler/admission.rs:25,0,no,,
 ATLAS_KV_CARVEOUT_ORDER,RESOURCE,manual: KV buffer placement order across system vs carveout memory (placement.rs),1,crates/spark-runtime/src/kv_cache/placement.rs:56,0,no,,
 ATLAS_KV_HIGH_PRECISION_DTYPE,NUMERICS,rule: numerics keyword,2,crates/spark-server/src/main_modules/kv_dtypes.rs:42,0,no,,unknown
-ATLAS_LAYER_FNV,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/trait_impl/decode_a.rs:553,0,no,,
+ATLAS_LAYER_FNV,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/trait_impl/decode_a.rs:571,0,no,,
 ATLAS_LAYER_RESOLUTION_PROBE,DEBUG,rule: debug keyword,2,crates/spark-model/src/model/final_norm.rs:32,1,yes,,
 ATLAS_LM_HEAD_FUSED_ARGMAX,ROUTE,manual: opt-in fused two-stage NVFP4 LM-head + online warp/block argmax for greedy verify (ops/lm_head_argmax.rs),1,crates/spark-model/src/layers/ops/lm_head_argmax.rs:34,0,yes,,
 ATLAS_LM_HEAD_INT8_BLOCK32,NUMERICS,manual: opt-in native SM121 INT8 Block-32 BF16-scale (8.50 bpw) LM-head GEMM and fused online argmax (ops/lm_head_int8_block32.rs),1,crates/spark-model/src/layers/ops/lm_head_int8_block32.rs:49,0,yes,,unknown
@@ -538,6 +538,10 @@ ATLAS_LOGITS_ROW_RECEIPTS,OBSERVABILITY,rule: observability keyword,1,crates/spa
 ATLAS_LOG_LEVEL,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
 ATLAS_LOG_PINNED_ALGO,OBSERVABILITY,rule: observability keyword,2,crates/spark-model/src/model/dsv41.rs:40,0,no,,
 ATLAS_LOG_TOOL_RAW,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/api/chat_blocking.rs:1033,0,no,,
+ATLAS_LOOP_ADAPTER,NUMERICS,manual: ckpt_final v3 latent-looping LoRA + DFlash bridge sidecar path (cli.rs),1,crates/spark-server/src/cli.rs:662,0,no,,unknown
+ATLAS_LOOP_CD_MODE,NUMERICS,manual: LoopCD contrast application mode (hidden/logits) (serve_phases/loop_adapter.rs),1,crates/spark-server/src/main_modules/serve_phases/loop_adapter.rs:11,0,no,,unknown
+ATLAS_LOOP_CD_WEIGHT,NUMERICS,manual: LoopCD contrast weight omega (cli.rs),1,crates/spark-server/src/cli.rs:670,0,no,,unknown
+ATLAS_LOOP_PASSES,NUMERICS,manual: number of latent core passes T over layers [core_start..core_end) (cli.rs),1,crates/spark-server/src/cli.rs:666,0,no,,unknown
 ATLAS_LOOP_WATCHDOG,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/scheduler/levers.rs:35,0,no,,
 ATLAS_LRP_DUMP_EVERY,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/trait_impl/verify_d.rs:93,0,yes,,
 ATLAS_M17_OPROJ_ASTAGE_TIMING,DEAD,rule: read only by tests/examples/benches (no production reader),0,,2,,,
@@ -572,21 +576,21 @@ ATLAS_MODEL_DIRS,ROUTE,rule: kernel/route selector (default),2,crates/spark-serv
 ATLAS_MODEL_PATH,RESOURCE,rule: resource keyword,2,crates/spark-model/src/weight_loader/transform_cache.rs:98,0,no,,
 ATLAS_MOE_COLLISION_TRACE,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/moe/collision_trace.rs:42,0,no,,
 ATLAS_MOE_EXACT_PREFILL_GRID,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/moe/forward_prefill_routed.rs:73,0,yes,,
-ATLAS_MOE_K3_FUSED_GATE_UP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/init.rs:476,0,no,,
+ATLAS_MOE_K3_FUSED_GATE_UP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/init.rs:478,0,no,,
 ATLAS_MOE_OVERLAP,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k2.rs:123,0,yes,,
 ATLAS_MOE_PREFILL_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_prefill.rs:13,0,no,,
-ATLAS_MOE_SCALE_TS4E,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/mod.rs:62,0,yes,,unknown
-ATLAS_MOE_TRANSPOSE_GPU,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/helpers_a.rs:1128,0,no,,
+ATLAS_MOE_SCALE_TS4E,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/mod.rs:64,0,yes,,unknown
+ATLAS_MOE_TRANSPOSE_GPU,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/helpers_a.rs:1145,0,no,,
 ATLAS_MOE_T_LANES,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_phase.rs:21,0,yes,1,
-ATLAS_MOE_T_LANES_DOWN_ACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2688,0,yes,,
+ATLAS_MOE_T_LANES_DOWN_ACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2775,0,yes,,
 ATLAS_MOE_T_LANES_DOWN_T8,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_phase.rs:58,0,yes,1,
 ATLAS_MOE_T_LANES_GATE_UP_T8,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_phase.rs:37,0,yes,,
-ATLAS_MOE_T_LANES_ROWS_DOWN_T8,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2718,0,yes,1,
-ATLAS_MOE_T_LANES_ROWS_GATE_UP_T8,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2698,0,yes,,
-ATLAS_MOE_T_LANES_ROWS_GENERIC,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k5.rs:2401,0,yes,,
-ATLAS_MOE_T_LANES_ROWS_T8_R5_ONLY,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k5.rs:2103,0,yes,,
-ATLAS_MOE_T_LANES_WORKLIST,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2681,0,yes,,
-ATLAS_MOE_T_LANES_WORKLIST_R8,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k5.rs:2119,0,yes,,
+ATLAS_MOE_T_LANES_ROWS_DOWN_T8,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2805,0,yes,1,
+ATLAS_MOE_T_LANES_ROWS_GATE_UP_T8,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2785,0,yes,,
+ATLAS_MOE_T_LANES_ROWS_GENERIC,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k5.rs:2488,0,yes,,
+ATLAS_MOE_T_LANES_ROWS_T8_R5_ONLY,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k5.rs:2190,0,yes,,
+ATLAS_MOE_T_LANES_WORKLIST,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2768,0,yes,,
+ATLAS_MOE_T_LANES_WORKLIST_R8,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k5.rs:2206,0,yes,,
 ATLAS_MTP_ACCEPT_LOG,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/scheduler/spec_accept_log.rs:26,0,yes,,
 ATLAS_MTP_DEBUG,DEBUG,rule: debug keyword,3,crates/spark-model/src/layers/mtp_head/forward.rs:518,0,yes,,
 ATLAS_MTP_DLOOP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mtp_dloop.rs:31,0,yes,,
@@ -603,7 +607,7 @@ ATLAS_MTP_K2_BATCH_CSEQ,ROUTE,rule: kernel/route selector (default),1,crates/spa
 ATLAS_MTP_K3_BATCH_CSEQ,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:1206,0,yes,,
 ATLAS_MTP_LASTK_DEFER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/host_bucket.rs:80,1,yes,1,
 ATLAS_MTP_LASTK_DEFER_TRIGGER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/host_bucket.rs:55,0,no,,
-ATLAS_MTP_LASTK_DUMP,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/impl_b3.rs:2431,0,yes,,
+ATLAS_MTP_LASTK_DUMP,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/impl_b3.rs:2447,0,yes,,
 ATLAS_MTP_LASTK_PREFILL,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/impl_a1.rs:806,0,no,,
 ATLAS_MTP_REPLAY_NEXT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/speculative.rs:505,0,yes,,
 ATLAS_MTP_SOURCE,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/main_modules/mtp_source.rs:23,0,no,,
@@ -623,19 +627,19 @@ ATLAS_PCTREE_NODES,ROUTE,rule: kernel/route selector (default),1,crates/spark-mo
 ATLAS_PEER_ADDRS,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/main_modules/serve_phases/topology.rs:301,0,no,,
 ATLAS_PENDING_QUEUE_CAP,RESOURCE,rule: resource keyword,1,crates/spark-server/src/scheduler/mod_helpers.rs:75,0,no,,
 ATLAS_PLD_NGRAM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/dflash_head/proposal_policy.rs:101,1,no,,
-ATLAS_PLE_CACHE_MB,RESOURCE,rule: resource keyword,3,crates/spark-model/src/layers/qwen4_ple.rs:1639,0,yes,0,
+ATLAS_PLE_CACHE_MB,RESOURCE,rule: resource keyword,3,crates/spark-model/src/layers/qwen4_ple.rs:1642,0,yes,0,
 ATLAS_PLE_FAST_PLAN,ROUTE,rule: kernel/route selector (default),1,crates/spark-storage/src/ple_offload.rs:2080,3,yes,1,
 ATLAS_PLE_FORCE_PREAD,ROUTE,rule: kernel/route selector (default),1,crates/spark-storage/src/ple_offload.rs:2090,2,yes,,
 ATLAS_PLE_HALF_PAGE,ROUTE,rule: kernel/route selector (default),1,crates/spark-storage/src/ple_offload.rs:2764,0,yes,1,
 ATLAS_PLE_MMAP,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/ple_offload.rs:158,0,yes,,
-ATLAS_PLE_OFFLOAD_DIR,RESOURCE,rule: resource keyword,2,crates/spark-model/src/layers/qwen4_ple.rs:2171,1,yes,,
-ATLAS_PLE_PAGE_CACHE,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_ple.rs:2243,0,yes,,
+ATLAS_PLE_OFFLOAD_DIR,RESOURCE,rule: resource keyword,2,crates/spark-model/src/layers/qwen4_ple.rs:2291,1,yes,,
+ATLAS_PLE_PAGE_CACHE,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_ple.rs:2307,0,yes,,
 ATLAS_PLE_PARKED_CACHE_MB,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/ple_offload.rs:685,0,yes,,
 ATLAS_PLE_PREAD_LANES,ROUTE,rule: kernel/route selector (default),1,crates/spark-storage/src/ple_offload.rs:2087,0,yes,,
 ATLAS_PLE_READ_AFFINITY,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/host_affinity/plan.rs:7,0,yes,big,
 ATLAS_PLE_READ_RINGS,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/ple_offload.rs:2084,2,yes,4,
 ATLAS_PLE_READ_STATS,OBSERVABILITY,rule: observability keyword,1,crates/spark-storage/src/ple_offload.rs:2083,0,yes,,
-ATLAS_PLE_READ_TRIGGER,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/trait_impl/prefill_b.rs:1072,0,yes,,
+ATLAS_PLE_READ_TRIGGER,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/trait_impl/prefill_b.rs:1144,0,yes,,
 ATLAS_PLE_RECORD_CACHE_ENTRIES,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/ple_offload.rs:572,0,yes,,
 ATLAS_PLE_SECTOR_READ,ROUTE,rule: kernel/route selector (default),1,crates/spark-storage/src/ple_offload.rs:2081,3,yes,1,
 ATLAS_PLE_TEST_MANIFEST,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
@@ -690,7 +694,7 @@ ATLAS_PROFILE_FIRST,OBSERVABILITY,rule: observability keyword,1,crates/spark-mod
 ATLAS_PROFILE_LOOKUP_OVERLAY,DEAD,rule: no reader,0,,0,,,
 ATLAS_PROFILE_RECEIPT,DEAD,rule: no reader,0,,0,,,
 ATLAS_PROMPT_SEED,NUMERICS,rule: numerics keyword,1,crates/spark-runtime/src/sampler/gumbel.rs:119,0,no,,unknown
-ATLAS_PROPOSE_PROBE,DEBUG,rule: debug keyword,3,crates/spark-model/src/model/impl_b3.rs:1695,0,yes,,
+ATLAS_PROPOSE_PROBE,DEBUG,rule: debug keyword,3,crates/spark-model/src/model/impl_b3.rs:1707,0,yes,,
 ATLAS_Q12_BATCHED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/prefill_b/batch.rs:234,0,no,,
 ATLAS_QGATE_DUMP,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/trait_impl/prefill_b/qgate_dump.rs:43,0,yes,,
 ATLAS_QGATE_REQS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/prefill_b/qgate_dump.rs:53,0,no,,
@@ -702,25 +706,25 @@ ATLAS_QKNORM_ROPE_MICROGATE_TIMING,DEAD,rule: read only by tests/examples/benche
 ATLAS_QWEN4_ADAPTIVE_K4_C7_C16,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_verify_lanes.rs:374,0,no,,
 ATLAS_QWEN4_ADAPTIVE_MAX_ROWS,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_verify_lanes.rs:218,0,no,,
 ATLAS_QWEN4_ATTN_BF16,NUMERICS,rule: numerics keyword,3,crates/spark-model/src/layers/qwen4_decode_bf16_arms.rs:37,7,yes,,yes
-ATLAS_QWEN4_ATTN_PREFILL_BATCH,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:63,2,yes,,
-ATLAS_QWEN4_ATTN_PREFILL_HYBRID,ROUTE,manual: batched exact continuation prefill for suppressed Qwen4 attention slices (trait_impl.rs),1,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:105,0,no,,
+ATLAS_QWEN4_ATTN_PREFILL_BATCH,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:64,2,yes,,
+ATLAS_QWEN4_ATTN_PREFILL_HYBRID,ROUTE,manual: batched exact continuation prefill for suppressed Qwen4 attention slices (trait_impl.rs),1,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:106,0,no,,
 ATLAS_QWEN4_BATCHED_ADAPTIVE_K,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_verify_lanes.rs:206,2,yes,,
 ATLAS_QWEN4_BATCHED_HC_FUSE_INJECT_GN,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/qwen4_cross_seq_mlp.rs:33,0,yes,,
-ATLAS_QWEN4_BATCHED_K5,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/qwen3_attention/decode/qwen4_k5_projection.rs:277,3,yes,,
-ATLAS_QWEN4_BATCHED_K5_DEDUP,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3597,2,yes,,
+ATLAS_QWEN4_BATCHED_K5,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/qwen3_attention/decode/qwen4_k5_projection.rs:281,3,yes,,
+ATLAS_QWEN4_BATCHED_K5_DEDUP,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3818,2,yes,,
 ATLAS_QWEN4_BATCHED_K5_GDN_MULTI,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_cross_seq_verify.rs:1345,2,yes,,
 ATLAS_QWEN4_BATCHED_K5_LADDER,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_verify_lanes.rs:163,2,yes,,
 ATLAS_QWEN4_BATCHED_K5_LOG,OBSERVABILITY,rule: observability keyword,4,crates/spark-model/src/model/verify_batch_frame.rs:290,0,no,,
 ATLAS_QWEN4_BATCHED_K5_MOE_TILE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_cross_seq_mlp.rs:219,0,yes,,
 ATLAS_QWEN4_BATCHED_QSA_MULTI,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa.rs:470,0,yes,,
-ATLAS_QWEN4_BATCHED_RAGGED_MTP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:716,0,yes,,
+ATLAS_QWEN4_BATCHED_RAGGED_MTP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:714,0,yes,,
 ATLAS_QWEN4_BATCHED_VERIFY_COALESCED_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:603,0,yes,,no
-ATLAS_QWEN4_BATCHED_VERIFY_DIRECT_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:2379,0,yes,,no
+ATLAS_QWEN4_BATCHED_VERIFY_DIRECT_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:2410,0,yes,,no
 ATLAS_QWEN4_BATCHED_VERIFY_GRAPH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_qwen4_batched.rs:169,3,yes,,
-ATLAS_QWEN4_BATCHED_VERIFY_TC_DENSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3536,0,yes,,
-ATLAS_QWEN4_BATCHED_VERIFY_TC_DENSE_MIN_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3542,0,yes,,
-ATLAS_QWEN4_BATCHED_VERIFY_TC_MOE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:595,0,yes,,
-ATLAS_QWEN4_BATCHED_VERIFY_TC_MOE_MIN_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:598,0,yes,,
+ATLAS_QWEN4_BATCHED_VERIFY_TC_DENSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3585,0,yes,,
+ATLAS_QWEN4_BATCHED_VERIFY_TC_DENSE_MIN_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3591,0,yes,,
+ATLAS_QWEN4_BATCHED_VERIFY_TC_MOE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:629,0,yes,,
+ATLAS_QWEN4_BATCHED_VERIFY_TC_MOE_MIN_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:632,0,yes,,
 ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNERS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/bounded_transpose.rs:18,0,no,1,
 ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/moe/bounded_transpose/owner_cap.rs:10,0,no,16,
 ATLAS_QWEN4_C1_DENSE_ATTN,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_attention/trait_impl/decode_inner.rs:1952,0,yes,,
@@ -739,14 +743,14 @@ ATLAS_QWEN4_DENSE_FP8_TPO,NUMERICS,rule: numerics keyword,1,crates/spark-model/s
 ATLAS_QWEN4_DENSE_MXFP8,DEAD,manual: source_pins.rs:108 legacy alias-check name with no runtime engine reader,1,crates/spark-model/src/source_pins.rs:118,2,no,,
 ATLAS_QWEN4_DENSE_NATIVE,NUMERICS,"manual: umbrella native-dense precision selector (qwen4_native_selectors.rs:20), owned by [precision]",1,crates/spark-model/src/qwen4_native_selectors.rs:20,6,no,,yes
 ATLAS_QWEN4_DFLASH_GUMBEL_GAMMA,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/scheduler/verify_qwen4_batched_step/dflash_budget.rs:16,0,yes,,
-ATLAS_QWEN4_DFLASH_PCUM_THRESH,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/dflash_head.rs:2886,0,yes,,
+ATLAS_QWEN4_DFLASH_PCUM_THRESH,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/dflash_head.rs:2915,0,yes,,
 ATLAS_QWEN4_DFLASH_REJECT_SHORTLIST_K,ROUTE,rule: kernel/route selector (default),1,crates/spark-runtime/src/sampler/gumbel.rs:209,0,no,,
 ATLAS_QWEN4_DFLASH_REJECT_TEMP_SCALE,NUMERICS,rule: numerics keyword,1,crates/spark-runtime/src/sampler/gumbel.rs:185,0,no,,unknown
-ATLAS_QWEN4_FAST_PROJ_CACHE,ROUTE,manual: cache of an already-selected projection format,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:3158,0,yes,,
+ATLAS_QWEN4_FAST_PROJ_CACHE,ROUTE,manual: cache of an already-selected projection format,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:3264,0,yes,,
 ATLAS_QWEN4_FAST_PROJ_FOLD_SCALE2,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:112,0,yes,,no
 ATLAS_QWEN4_FAST_PROJ_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:37,0,yes,,no
-ATLAS_QWEN4_FAST_PROJ_NVFP4_MIN_M,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:114,0,yes,,no
-ATLAS_QWEN4_FP8_GEMM_M_SPLIT,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:3428,0,yes,,no
+ATLAS_QWEN4_FAST_PROJ_NVFP4_MIN_M,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:117,0,yes,,no
+ATLAS_QWEN4_FP8_GEMM_M_SPLIT,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:3534,0,yes,,no
 ATLAS_QWEN4_FP8_PAD128,ROUTE,manual: zero-padded M128 TMA alignment of an already-selected FP8 projection (qwen4_fast_proj.rs),1,crates/spark-model/src/layers/qwen4_fast_proj.rs:451,0,yes,,
 ATLAS_QWEN4_FP8_PROJ_DUMP_DIR,OBSERVABILITY,rule: observability keyword,3,crates/spark-model/src/layers/qwen4_fast_proj.rs:452,0,yes,,
 ATLAS_QWEN4_FP8_PROJ_DUMP_MAX_CALLS,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen4_fp8_proj_dump.rs:47,0,no,,
@@ -754,65 +758,65 @@ ATLAS_QWEN4_FP8_PROJ_DUMP_N,OBSERVABILITY,rule: observability keyword,1,crates/s
 ATLAS_QWEN4_FP8_PROJ_DUMP_SLOTS,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen4_fp8_proj_dump.rs:43,0,no,,
 ATLAS_QWEN4_FP8_WEIGHT_CACHE_FLOOR_MARGIN_MIB,RESOURCE,manual: memory floor margin,1,crates/spark-model/src/layers/qwen4_fast_proj_cache_floor.rs:22,0,no,,
 ATLAS_QWEN4_GDN_BF16,NUMERICS,rule: numerics keyword,3,crates/spark-model/src/layers/qwen4_decode_bf16_arms.rs:36,9,yes,,yes
-ATLAS_QWEN4_GDN_COMMIT_NO_MIRROR,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3533,0,yes,1,
-ATLAS_QWEN4_GDN_FI_DUMP_DIR,OBSERVABILITY,rule: observability keyword,5,crates/spark-model/src/layers/qwen3_ssm/qwen4_ba_gemm.rs:131,0,yes,,
+ATLAS_QWEN4_GDN_COMMIT_NO_MIRROR,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3738,0,yes,1,
+ATLAS_QWEN4_GDN_FI_DUMP_DIR,OBSERVABILITY,rule: observability keyword,5,crates/spark-model/src/layers/qwen3_ssm/qwen4_ba_gemm.rs:143,0,yes,,
 ATLAS_QWEN4_GDN_FI_DUMP_LAYERS,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_gdn_fi_dump.rs:32,0,no,,
 ATLAS_QWEN4_GDN_FI_DUMP_MAX_CALLS,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_gdn_fi_dump.rs:37,0,no,,
-ATLAS_QWEN4_GDN_H_FP16,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1616,1,yes,,unknown
-ATLAS_QWEN4_GDN_H_FP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1620,1,yes,,no
-ATLAS_QWEN4_GDN_KEEP_LATE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1613,0,yes,,
-ATLAS_QWEN4_GDN_KEEP_LATE_FLUSH_PERIOD,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1629,0,yes,,
-ATLAS_QWEN4_GDN_SPLIT_V,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1856,0,yes,,
-ATLAS_QWEN4_GDN_VERIFY_FUSED,ROUTE,manual: 0-ULP 48-CTA fused Qwen4 GDN conv1d+recurrence+gated-RMSnorm decode and verify kernel (qwen4_k5_ssm.rs),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3580,0,yes,,
+ATLAS_QWEN4_GDN_H_FP16,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1668,1,yes,,unknown
+ATLAS_QWEN4_GDN_H_FP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1672,1,yes,,no
+ATLAS_QWEN4_GDN_KEEP_LATE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1665,0,yes,,
+ATLAS_QWEN4_GDN_KEEP_LATE_FLUSH_PERIOD,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1688,0,yes,,
+ATLAS_QWEN4_GDN_SPLIT_V,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:1965,0,yes,,
+ATLAS_QWEN4_GDN_VERIFY_FUSED,ROUTE,manual: 0-ULP 48-CTA fused Qwen4 GDN conv1d+recurrence+gated-RMSnorm decode and verify kernel (qwen4_k5_ssm.rs),1,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3801,0,yes,,
 ATLAS_QWEN4_GRAPH_CATALOG,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/decode_qwen4_graph_catalog.rs:22,0,no,,
 ATLAS_QWEN4_GRAPH_CATALOG_MAX_MIB,RESOURCE,rule: resource keyword,1,crates/spark-model/src/model/trait_impl/decode_qwen4_graph_catalog.rs:25,0,no,,
 ATLAS_QWEN4_GRAPH_CATALOG_QSA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/decode_qwen4_graph_catalog.rs:24,0,no,,
 ATLAS_QWEN4_GRAPH_CATALOG_WIDTHS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/decode_qwen4_graph_catalog.rs:23,0,no,,
 ATLAS_QWEN4_HC_BF16,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/qwen4_hc_bf16.rs:34,4,yes,,yes
-ATLAS_QWEN4_HC_DUAL_COALESCED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:4047,0,yes,,
-ATLAS_QWEN4_HC_DUAL_N32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:4048,0,yes,,
-ATLAS_QWEN4_HC_DUAL_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3506,0,yes,1,
-ATLAS_QWEN4_HC_GEMV_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3520,0,yes,1,
-ATLAS_QWEN4_HC_TAIL_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3488,0,yes,1,
-ATLAS_QWEN4_HC_UPMIX_COALESCED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:4049,0,yes,,
-ATLAS_QWEN4_HYBRID_ALL_K,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/mod.rs:2624,3,yes,1,
-ATLAS_QWEN4_HYPER_PREFILL_GEMM,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:160,0,yes,,
+ATLAS_QWEN4_HC_DUAL_COALESCED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:4096,0,yes,,
+ATLAS_QWEN4_HC_DUAL_N32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:4097,0,yes,,
+ATLAS_QWEN4_HC_DUAL_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3555,0,yes,1,
+ATLAS_QWEN4_HC_GEMV_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3569,0,yes,1,
+ATLAS_QWEN4_HC_TAIL_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:3537,0,yes,1,
+ATLAS_QWEN4_HC_UPMIX_COALESCED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper.rs:4098,0,yes,,
+ATLAS_QWEN4_HYBRID_ALL_K,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/mod.rs:2641,3,yes,1,
+ATLAS_QWEN4_HYPER_PREFILL_GEMM,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:161,0,yes,,
 ATLAS_QWEN4_K16_BATCHED_VERIFY,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_ssm/qwen4_k5_ssm.rs:7,4,yes,,
 ATLAS_QWEN4_K16_EXACT,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_attention/decode/qwen4_k5_projection.rs:14,4,yes,1,
-ATLAS_QWEN4_K4_HYBRID,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/mod.rs:2555,2,yes,1,
-ATLAS_QWEN4_K5_BATCH_ATTN_QKV,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/qwen3_attention/decode/qwen4_k5_projection.rs:271,3,yes,1,
-ATLAS_QWEN4_K5_BATCH_CONV,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_k5_ssm.rs:236,0,yes,1,
-ATLAS_QWEN4_K5_BATCH_GDN,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3530,0,yes,1,
+ATLAS_QWEN4_K4_HYBRID,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/mod.rs:2572,2,yes,1,
+ATLAS_QWEN4_K5_BATCH_ATTN_QKV,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/qwen3_attention/decode/qwen4_k5_projection.rs:275,3,yes,1,
+ATLAS_QWEN4_K5_BATCH_CONV,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_k5_ssm.rs:269,0,yes,1,
+ATLAS_QWEN4_K5_BATCH_GDN,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3735,0,yes,1,
 ATLAS_QWEN4_K5_BATCH_HYPER,ROUTE,rule: kernel/route selector (default),6,crates/spark-model/src/layers/qwen3_attention/qwen4_device_attention.rs:137,3,yes,1,
-ATLAS_QWEN4_K5_BATCH_SSM,ROUTE,rule: kernel/route selector (default),6,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3529,3,yes,1,
+ATLAS_QWEN4_K5_BATCH_SSM,ROUTE,rule: kernel/route selector (default),6,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3734,3,yes,1,
 ATLAS_QWEN4_K5_CMULTI,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/qwen4_k5_cmulti.rs:14,0,yes,,
 ATLAS_QWEN4_K5_DEVICE_ATTN_GRAPH,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_attention/qwen4_device_attention.rs:11,2,yes,,
-ATLAS_QWEN4_K5_HYBRID,ROUTE,rule: kernel/route selector (default),7,crates/spark-model/src/layers/mod.rs:2540,4,yes,1,
-ATLAS_QWEN4_K5_NATIVE_MOE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:2570,6,yes,1,
+ATLAS_QWEN4_K5_HYBRID,ROUTE,rule: kernel/route selector (default),7,crates/spark-model/src/layers/mod.rs:2557,4,yes,1,
+ATLAS_QWEN4_K5_NATIVE_MOE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:2587,6,yes,1,
 ATLAS_QWEN4_LAYER0_PREFIX_GRAPH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_qwen4_batched.rs:190,3,yes,,
 ATLAS_QWEN4_LMHEAD_BF16,NUMERICS,manual: LM head served BF16 vs NVFP4 requant,2,crates/spark-model/src/factory/qwen4_lmhead_bf16.rs:19,4,yes,,yes
 ATLAS_QWEN4_MARCONI_FAST_CONT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_prefill_moe/attn16.rs:14,0,yes,,
 ATLAS_QWEN4_MIXED_PIGGYBACK,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/mixed_qwen4_piggyback.rs:42,0,no,,
 ATLAS_QWEN4_MOE_DECODE_M16,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_compact_ops.rs:66,1,yes,,
-ATLAS_QWEN4_MOE_DEDUP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2735,0,yes,1,
-ATLAS_QWEN4_MOE_DEDUP_CHECK,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/moe/forward_k5.rs:2791,0,yes,,
-ATLAS_QWEN4_MOE_DEDUP_CHECK_CORRUPT,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/moe/forward_k5.rs:1030,0,yes,,
-ATLAS_QWEN4_MOE_DOWN_ACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2747,0,yes,1,
+ATLAS_QWEN4_MOE_DEDUP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2822,0,yes,1,
+ATLAS_QWEN4_MOE_DEDUP_CHECK,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/moe/forward_k5.rs:2878,0,yes,,
+ATLAS_QWEN4_MOE_DEDUP_CHECK_CORRUPT,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/moe/forward_k5.rs:1106,0,yes,,
+ATLAS_QWEN4_MOE_DOWN_ACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:2834,0,yes,1,
 ATLAS_QWEN4_MOE_HIST_DUMP,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen4_fakequant.rs:422,0,no,,
-ATLAS_QWEN4_MOE_L2_WINDOW,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_compact_ops.rs:643,0,yes,,
+ATLAS_QWEN4_MOE_L2_WINDOW,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_compact_ops.rs:956,0,yes,,
 ATLAS_QWEN4_MOE_M32_MAX_GRID,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_compact_ops.rs:154,1,yes,,
 ATLAS_QWEN4_MOE_SHARED_GRAPH_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:35,0,yes,,
 ATLAS_QWEN4_MOE_SHARED_OVERLAP,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/moe/forward_k5.rs:31,0,yes,,
 ATLAS_QWEN4_MOE_SHORT_PREFILL_M32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_compact_ops.rs:151,1,yes,,
-ATLAS_QWEN4_MOE_SMALL_TILE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:302,0,yes,,
+ATLAS_QWEN4_MOE_SMALL_TILE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:336,0,yes,,
 ATLAS_QWEN4_MOE_THIN_SK,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_moe_thin_sk.rs:43,0,yes,,
 ATLAS_QWEN4_MOE_THIN_SK_MAX_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_moe_thin_sk.rs:47,0,yes,,
 ATLAS_QWEN4_MOE_V28_M32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_compact_ops.rs:148,0,yes,,
-ATLAS_QWEN4_MTP_ALLOW_ZERO,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_mtp/policy.rs:882,0,yes,,
-ATLAS_QWEN4_MTP_BATCH_REPLAY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:686,0,yes,1,
+ATLAS_QWEN4_MTP_ALLOW_ZERO,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_mtp/policy.rs:880,0,yes,,
+ATLAS_QWEN4_MTP_BATCH_REPLAY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:684,0,yes,1,
 ATLAS_QWEN4_MTP_BATCH_VERIFY_ROWS5,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:48,1,yes,,
 ATLAS_QWEN4_MTP_BOUNDED_BLOCKS,RESOURCE,manual: MTP block budget,1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:16,0,yes,,
-ATLAS_QWEN4_MTP_CHAIN,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_mtp/policy.rs:655,0,yes,1,
+ATLAS_QWEN4_MTP_CHAIN,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_mtp/policy.rs:653,0,yes,1,
 ATLAS_QWEN4_MTP_CONF,ROUTE,manual: draft confidence threshold; verify keeps the target argmax,2,crates/spark-model/src/layers/qwen4_mtp_gate.rs:713,2,yes,0.6,
 ATLAS_QWEN4_MTP_CONF_CUM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp_gate.rs:448,0,yes,,
 ATLAS_QWEN4_MTP_CONF_EARLY,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/qwen4_mtp_gate.rs:484,2,yes,1,
@@ -820,21 +824,21 @@ ATLAS_QWEN4_MTP_CONF_EARLY_SYNC,ROUTE,rule: kernel/route selector (default),1,cr
 ATLAS_QWEN4_MTP_CONF_FILE,RESOURCE,rule: resource keyword,2,crates/spark-model/src/layers/qwen4_mtp_gate.rs:738,2,yes,,
 ATLAS_QWEN4_MTP_CONF_LOG,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen4_mtp_gate.rs:706,0,yes,,
 ATLAS_QWEN4_MTP_CONF_STEPS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp_gate.rs:394,0,yes,,
-ATLAS_QWEN4_MTP_CROSS_SEQ,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:1061,0,yes,,
-ATLAS_QWEN4_MTP_DEVICE_PROPOSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:654,0,yes,,
+ATLAS_QWEN4_MTP_CROSS_SEQ,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:1059,0,yes,,
+ATLAS_QWEN4_MTP_DEVICE_PROPOSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:652,0,yes,,
 ATLAS_QWEN4_MTP_DRAFT_SELECTION_REUSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:43,0,yes,,
 ATLAS_QWEN4_MTP_DRAFT_VOCAB,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp_gate.rs:118,0,yes,,
 ATLAS_QWEN4_MTP_GATE_QSA_MIN_WIDTH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp_gate.rs:298,0,yes,,
 ATLAS_QWEN4_MTP_GRAPH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:262,0,yes,,
 ATLAS_QWEN4_MTP_GUMBEL_COUPLED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/gumbel_draft.rs:23,0,no,,
 ATLAS_QWEN4_MTP_KEEP_LAST_ROW,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp_rows.rs:34,0,yes,1,
-ATLAS_QWEN4_MTP_KV_ONLY_REPLAY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:706,0,yes,1,
-ATLAS_QWEN4_MTP_LASTK_SKIP_INTERMEDIATE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/impl_b3.rs:2394,0,yes,1,
+ATLAS_QWEN4_MTP_KV_ONLY_REPLAY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:704,0,yes,1,
+ATLAS_QWEN4_MTP_LASTK_SKIP_INTERMEDIATE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/impl_b3.rs:2410,0,yes,1,
 ATLAS_QWEN4_MTP_LM_HEAD_TC,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:178,0,yes,,
 ATLAS_QWEN4_MTP_NGRAM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/state.rs:219,0,yes,,
 ATLAS_QWEN4_MTP_PINNED_H2D,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_mtp/graphed_chain.rs:652,0,yes,,
 ATLAS_QWEN4_MTP_QSA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:42,0,yes,,
-ATLAS_QWEN4_MTP_RAGGED_PCUM_THRESH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:722,0,yes,,
+ATLAS_QWEN4_MTP_RAGGED_PCUM_THRESH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:720,0,yes,,
 ATLAS_QWEN4_MTP_RECONDITION,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp_rows.rs:35,0,yes,,
 ATLAS_QWEN4_MTP_STEP0_DUAL_GEMV,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_mtp/policy.rs:636,0,yes,,
 ATLAS_QWEN4_MTP_UNIFIED_T,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/weight_loader/qwen35.rs:58,0,yes,1,
@@ -844,29 +848,29 @@ ATLAS_QWEN4_NATIVE_BATCH,ROUTE,rule: kernel/route selector (default),8,crates/sp
 ATLAS_QWEN4_NATIVE_BATCH_QSA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/native_batch.rs:25,2,yes,,
 ATLAS_QWEN4_NATIVE_BATCH_RECEIPT,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/trait_impl/decode_qwen4_native_batch.rs:27,0,yes,,
 ATLAS_QWEN4_NATIVE_SSM_PTR_CACHE,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_native_multi_seq.rs:16,0,yes,,
-ATLAS_QWEN4_ORACLE_DUMP,DEBUG,rule: debug keyword,6,crates/spark-model/src/layers/moe/forward_prefill.rs:191,0,yes,,
-ATLAS_QWEN4_PLE_DRAFT_AHEAD,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:2312,0,yes,,
-ATLAS_QWEN4_PLE_EARLY_ISSUE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/prefill_b.rs:1022,0,yes,1,
-ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_ple.rs:492,0,yes,256,
-ATLAS_QWEN4_PLE_IO_TIMEOUT_MS,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_ple.rs:493,1,yes,30000,
-ATLAS_QWEN4_PLE_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1221,0,yes,,
-ATLAS_QWEN4_PLE_PARITY_CAPTURE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:495,0,yes,,
-ATLAS_QWEN4_PLE_PARITY_NONCE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:497,0,yes,,
-ATLAS_QWEN4_PLE_PARITY_ROOT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:496,0,yes,,
+ATLAS_QWEN4_ORACLE_DUMP,DEBUG,rule: debug keyword,6,crates/spark-model/src/layers/moe/forward_prefill.rs:199,0,yes,,
+ATLAS_QWEN4_PLE_DRAFT_AHEAD,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:2363,0,yes,,
+ATLAS_QWEN4_PLE_EARLY_ISSUE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/prefill_b.rs:1094,0,yes,1,
+ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_ple.rs:494,0,yes,256,
+ATLAS_QWEN4_PLE_IO_TIMEOUT_MS,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_ple.rs:495,1,yes,30000,
+ATLAS_QWEN4_PLE_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1224,0,yes,,
+ATLAS_QWEN4_PLE_PARITY_CAPTURE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:497,0,yes,,
+ATLAS_QWEN4_PLE_PARITY_NONCE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:499,0,yes,,
+ATLAS_QWEN4_PLE_PARITY_ROOT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:498,0,yes,,
 ATLAS_QWEN4_PLE_PREFILL_ASYNC,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple_pipeline.rs:35,0,yes,1,
-ATLAS_QWEN4_PLE_PREFILL_BATCH,ROUTE,rule: kernel/route selector (default),11,crates/spark-model/src/layers/qwen4_ple.rs:709,0,yes,1,
+ATLAS_QWEN4_PLE_PREFILL_BATCH,ROUTE,rule: kernel/route selector (default),12,crates/spark-model/src/layers/qwen4_ple.rs:711,0,yes,1,
 ATLAS_QWEN4_PLE_PREFILL_COMBINE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_prefill_moe.rs:22,0,no,1,
 ATLAS_QWEN4_PLE_PREFILL_FUSED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple_fused.rs:32,0,yes,1,
 ATLAS_QWEN4_PLE_PREFILL_PIPELINE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple_pipeline.rs:36,0,yes,1,
-ATLAS_QWEN4_PLE_PREFILL_STREAM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:1323,0,yes,3,
+ATLAS_QWEN4_PLE_PREFILL_STREAM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:1326,0,yes,3,
 ATLAS_QWEN4_PLE_PREFILL_TRIGGER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple_pipeline.rs:37,0,no,,
-ATLAS_QWEN4_PLE_QUEUE_PREFETCH,RESOURCE,rule: resource keyword,2,crates/spark-model/src/model/trait_impl/prefill_b.rs:1024,0,yes,,
-ATLAS_QWEN4_PLE_SEGMENTED_GRAPHS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/decode_a.rs:226,0,no,,
-ATLAS_QWEN4_PLE_UNIFIED_GRAPH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1250,0,yes,,
-ATLAS_QWEN4_PLE_VERIFY_BATCH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1176,0,yes,1,
-ATLAS_QWEN4_PLE_VERIFY_BATCH_PROJ,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1194,0,yes,,
-ATLAS_QWEN4_PLE_VERIFY_FUSE_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1207,0,yes,,
-ATLAS_QWEN4_PLE_WARM_READ,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:2285,0,yes,2,
+ATLAS_QWEN4_PLE_QUEUE_PREFETCH,RESOURCE,rule: resource keyword,2,crates/spark-model/src/model/trait_impl/prefill_b.rs:1096,0,yes,,
+ATLAS_QWEN4_PLE_SEGMENTED_GRAPHS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/decode_a.rs:228,0,no,,
+ATLAS_QWEN4_PLE_UNIFIED_GRAPH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1253,0,yes,,
+ATLAS_QWEN4_PLE_VERIFY_BATCH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1179,0,yes,1,
+ATLAS_QWEN4_PLE_VERIFY_BATCH_PROJ,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1197,0,yes,,
+ATLAS_QWEN4_PLE_VERIFY_FUSE_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple/runtime/verify_batch.rs:1210,0,yes,,
+ATLAS_QWEN4_PLE_WARM_READ,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_ple.rs:2338,0,yes,2,
 ATLAS_QWEN4_PREFILL_ATTN_CORE16,ROUTE,"manual: SILENT FALLBACK: admit_or_suppress (qwen4_prefill_moe/attn16.rs:231-289) downgrades un-admitted prefills to the ordinary path, logged once per process",1,crates/spark-model/src/layers/qwen4_prefill_moe/attn16.rs:10,0,yes,1,
 ATLAS_QWEN4_PREFILL_ATTN_CORE32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_prefill_moe/attn16.rs:13,2,yes,0,
 ATLAS_QWEN4_PREFILL_ATTN_DEVICE16,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_prefill_moe/attn16.rs:11,1,yes,1,
@@ -880,7 +884,7 @@ ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED,ROUTE,rule: kernel/route selector (default),
 ATLAS_QWEN4_PREFILL_ATTN_QKV16,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/moe/qwen4_shared_bf16.rs:156,0,yes,1,
 ATLAS_QWEN4_PREFILL_BA_FUSED_ACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_ba_gemm.rs:21,0,yes,,
 ATLAS_QWEN4_PREFILL_BA_GEMM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_ba_gemm.rs:20,0,yes,1,
-ATLAS_QWEN4_PREFILL_BA_GEMM_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_ba_gemm.rs:92,0,yes,,
+ATLAS_QWEN4_PREFILL_BA_GEMM_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_ba_gemm.rs:104,0,yes,,
 ATLAS_QWEN4_PREFILL_BA_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:42,0,yes,,no
 ATLAS_QWEN4_PREFILL_CONV_PARALLEL,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_exact_forward.rs:10,0,yes,1,
 ATLAS_QWEN4_PREFILL_EMBED_BATCH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/impl_a3.rs:664,0,yes,1,
@@ -889,25 +893,25 @@ ATLAS_QWEN4_PREFILL_FAKEQUANT,NUMERICS,manual: injects simulated NVFP4 quantizat
 ATLAS_QWEN4_PREFILL_FAST_PROJ,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/moe/qwen4_shared_bf16.rs:151,0,yes,all,yes
 ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:176,0,yes,"ssm,attn",yes
 ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SCALE,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:196,0,yes,tensor,yes
-ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SHARED_ACT,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:3769,0,yes,1,yes
-ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE,RESOURCE,manual: memory-vs-speed cache of the same FP8 weights,3,crates/spark-model/src/factory/build.rs:2571,2,yes,1,
-ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB,RESOURCE,manual: memory reserve for the FP8 weight cache,2,crates/spark-model/src/layers/qwen4_fast_proj.rs:3186,3,yes,6,
+ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SHARED_ACT,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:3875,0,yes,1,yes
+ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE,RESOURCE,manual: memory-vs-speed cache of the same FP8 weights,3,crates/spark-model/src/factory/build.rs:2573,2,yes,1,
+ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB,RESOURCE,manual: memory reserve for the FP8 weight cache,2,crates/spark-model/src/layers/qwen4_fast_proj.rs:3292,3,yes,6,
 ATLAS_QWEN4_PREFILL_FP8_ACT_AMAX_FUSED,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fp8_act_amax.rs:31,0,yes,1,yes
-ATLAS_QWEN4_PREFILL_FP8_ACT_ROWS_V2,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:2871,0,yes,,no
+ATLAS_QWEN4_PREFILL_FP8_ACT_ROWS_V2,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj.rs:2919,0,yes,,no
 ATLAS_QWEN4_PREFILL_GDN_CONV_V2,NUMERICS,manual: f16 conv glue for the FI GDN path,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_conv_v2.rs:9,1,yes,1,unknown
 ATLAS_QWEN4_PREFILL_GDN_CONV_V3,NUMERICS,manual: f16 conv glue for the FI GDN path,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_conv_v2.rs:10,0,no,1,unknown
-ATLAS_QWEN4_PREFILL_GDN_CONV_V4_STRIP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:441,0,yes,,
+ATLAS_QWEN4_PREFILL_GDN_CONV_V4_STRIP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:471,0,yes,,
 ATLAS_QWEN4_PREFILL_GDN_FI,NUMERICS,manual: FlashInfer GDN with f16 q/k/v/out operands,2,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:23,0,yes,2,yes
-ATLAS_QWEN4_PREFILL_GDN_FI_STRIP_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:436,0,yes,,
-ATLAS_QWEN4_PREFILL_GDN_L2_DISCARD,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_norm_fp8.rs:40,0,yes,,
+ATLAS_QWEN4_PREFILL_GDN_FI_STRIP_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:466,0,yes,,
+ATLAS_QWEN4_PREFILL_GDN_L2_DISCARD,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_norm_fp8.rs:41,0,yes,,
 ATLAS_QWEN4_PREFILL_GDN_LAZYFINAL,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_exact_forward.rs:8,0,yes,4,
-ATLAS_QWEN4_PREFILL_GDN_NF8_STRIP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:434,0,yes,,
-ATLAS_QWEN4_PREFILL_GDN_NORM_FP8,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_norm_fp8.rs:38,0,yes,2,yes
-ATLAS_QWEN4_PREFILL_GDN_NORM_FP8_V2,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_norm_fp8.rs:39,0,yes,1,yes
-ATLAS_QWEN4_PREFILL_GDN_STRIP_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:430,0,yes,,
+ATLAS_QWEN4_PREFILL_GDN_NF8_STRIP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:464,0,yes,,
+ATLAS_QWEN4_PREFILL_GDN_NORM_FP8,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_norm_fp8.rs:39,0,yes,2,yes
+ATLAS_QWEN4_PREFILL_GDN_NORM_FP8_V2,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_norm_fp8.rs:40,0,yes,1,yes
+ATLAS_QWEN4_PREFILL_GDN_STRIP_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:460,0,yes,,
 ATLAS_QWEN4_PREFILL_GDN_TC,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:24,0,yes,,
-ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:1731,0,yes,,
-ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:1726,0,yes,,no
+ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_CONV,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:205,0,yes,,
+ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/qwen3_ssm/qwen4_gdn_fi.rs:205,0,yes,,no
 ATLAS_QWEN4_PREFILL_GDN_TF,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_gdn_tf.rs:22,0,yes,,
 ATLAS_QWEN4_PREFILL_HC_CHECK,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/qwen4_prefill_moe.rs:20,0,no,,
 ATLAS_QWEN4_PREFILL_HC_EXACT,NUMERICS,manual: selects exact vs approximate HC prefill,2,crates/spark-model/src/layers/moe/qwen4_shared_bf16.rs:155,1,no,1,no
@@ -919,53 +923,53 @@ ATLAS_QWEN4_PREFILL_LAST_LAYER_CROP_TRIGGER,ROUTE,rule: kernel/route selector (d
 ATLAS_QWEN4_PREFILL_MHC_BM64_COMBINE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:77,0,yes,,
 ATLAS_QWEN4_PREFILL_MHC_BM64_MXFP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:85,0,yes,,no
 ATLAS_QWEN4_PREFILL_MHC_BM64_UPMIX,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:71,0,yes,,
-ATLAS_QWEN4_PREFILL_MHC_CLUSTER_FUSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:120,0,yes,,
+ATLAS_QWEN4_PREFILL_MHC_CLUSTER_FUSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:121,0,yes,,
 ATLAS_QWEN4_PREFILL_MHC_FUSED,NUMERICS,manual: fused MHC non-bit-exact at >=2047 rows,1,crates/spark-model/src/layers/qwen4_hyper/prefill_inject.rs:52,0,yes,"inject,cross,combine,nostage,upmix,injgemm,postpre",yes
 ATLAS_QWEN4_PREFILL_MHC_FUSED_AMAX,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fp8_act_amax.rs:32,0,yes,,no
-ATLAS_QWEN4_PREFILL_MHC_GATEPRE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper/prefill_inject.rs:136,0,no,1,
-ATLAS_QWEN4_PREFILL_MHC_INJECT_2CTA,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_inject_gemm.rs:50,0,yes,,
-ATLAS_QWEN4_PREFILL_MHC_MXFP8_WEIGHT_CACHE,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:478,0,yes,,no
+ATLAS_QWEN4_PREFILL_MHC_GATEPRE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper/prefill_inject.rs:137,0,no,1,
+ATLAS_QWEN4_PREFILL_MHC_INJECT_2CTA,DEBUG,rule: debug keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_inject_gemm.rs:52,0,yes,,
+ATLAS_QWEN4_PREFILL_MHC_MXFP8_WEIGHT_CACHE,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:504,0,yes,,no
 ATLAS_QWEN4_PREFILL_MHC_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:81,0,yes,,no
-ATLAS_QWEN4_PREFILL_MHC_NVFP4_PROJ,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:479,0,yes,,no
+ATLAS_QWEN4_PREFILL_MHC_NVFP4_PROJ,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:505,0,yes,,no
 ATLAS_QWEN4_PREFILL_MHC_ROOF,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_hyper/prefill_upmix_roof_plan.rs:17,0,yes,t128,
 ATLAS_QWEN4_PREFILL_MHC_STRIP_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:65,0,yes,,
 ATLAS_QWEN4_PREFILL_MHC_W4A4_GATE,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_fused.rs:89,0,yes,,no
 ATLAS_QWEN4_PREFILL_MIXER_ROWS,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_prefill_moe.rs:231,0,no,,
-ATLAS_QWEN4_PREFILL_MOE_BATCH,ROUTE,rule: kernel/route selector (default),6,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:752,2,yes,1,
-ATLAS_QWEN4_PREFILL_MOE_COMPACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:24,1,yes,1,
-ATLAS_QWEN4_PREFILL_MOE_COMPACT_CHECK,DEBUG,rule: debug keyword,3,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:25,1,yes,,
-ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:26,1,yes,1,
-ATLAS_QWEN4_PREFILL_MOE_COMPACT_T,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:27,1,yes,1,
-ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:29,0,yes,8,
+ATLAS_QWEN4_PREFILL_MOE_BATCH,ROUTE,rule: kernel/route selector (default),6,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:786,2,yes,1,
+ATLAS_QWEN4_PREFILL_MOE_COMPACT,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:43,1,yes,1,
+ATLAS_QWEN4_PREFILL_MOE_COMPACT_CHECK,DEBUG,rule: debug keyword,3,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:44,1,yes,,
+ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:45,1,yes,1,
+ATLAS_QWEN4_PREFILL_MOE_COMPACT_T,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:46,1,yes,1,
+ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:48,0,yes,8,
 ATLAS_QWEN4_PREFILL_MOE_EXPERT_MAJOR,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_prefill_moe.rs:221,0,no,,
 ATLAS_QWEN4_PREFILL_MOE_FUSED_SORT_PLAN,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_router_pipe.rs:22,0,yes,1,
 ATLAS_QWEN4_PREFILL_MOE_PLAN_ORDER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_plan_order_rule.rs:16,0,yes,inter,
 ATLAS_QWEN4_PREFILL_MOE_PLAN_ORDER_MAX_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_plan_order_rule.rs:18,0,yes,,
 ATLAS_QWEN4_PREFILL_MOE_PLAN_ORDER_TRIGGER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_plan_order_rule.rs:21,0,yes,,
-ATLAS_QWEN4_PREFILL_MOE_SLOT_BF16_FUSED,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:226,0,yes,1,yes
-ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:78,0,yes,1,yes
+ATLAS_QWEN4_PREFILL_MOE_SLOT_BF16_FUSED,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:260,0,yes,1,yes
+ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:97,0,yes,1,yes
 ATLAS_QWEN4_PREFILL_MOE_SORT_PLAN_FUSED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_router_pipe.rs:23,0,yes,1,
 ATLAS_QWEN4_PREFILL_MOE_STATUS_ASYNC,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_moe_status.rs:24,0,yes,1,
-ATLAS_QWEN4_PREFILL_MOE_STREAM_T,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:28,1,yes,,
+ATLAS_QWEN4_PREFILL_MOE_STREAM_T,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:47,1,yes,,
 ATLAS_QWEN4_PREFILL_MOE_TOPK_WARP,ROUTE,manual: warp-level MoE top-k selector claimed bit-identical to the block kernel,1,crates/spark-model/src/layers/moe/qwen4_topk_warp_rule.rs:11,1,yes,1,
-ATLAS_QWEN4_PREFILL_MOE_V28Q,NUMERICS,"manual: W4A8 MoE prefill coupling, unverified",1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:270,0,yes,2,unknown
-ATLAS_QWEN4_PREFILL_MOE_V28_M64,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:301,0,yes,,
-ATLAS_QWEN4_PREFILL_MOE_V29_M256,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:344,1,yes,,
-ATLAS_QWEN4_PREFILL_MOE_V30_2CTA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:414,1,yes,,
+ATLAS_QWEN4_PREFILL_MOE_V28Q,NUMERICS,"manual: W4A8 MoE prefill coupling, unverified",1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:304,0,yes,2,unknown
+ATLAS_QWEN4_PREFILL_MOE_V28_M64,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:335,0,yes,,
+ATLAS_QWEN4_PREFILL_MOE_V29_M256,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:378,1,yes,,
+ATLAS_QWEN4_PREFILL_MOE_V30_2CTA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:448,1,yes,,
 ATLAS_QWEN4_PREFILL_MOE_V31_MAX_GRID,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_compact_ops.rs:212,1,yes,,
-ATLAS_QWEN4_PREFILL_MOE_V31_WS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:497,1,yes,,
+ATLAS_QWEN4_PREFILL_MOE_V31_WS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:531,1,yes,,
 ATLAS_QWEN4_PREFILL_MOE_W4A4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:25,2,yes,,no
 ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:35,0,yes,,no
-ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM_FKA,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:75,0,yes,,no
+ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM_FKA,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:77,0,yes,,no
 ATLAS_QWEN4_PREFILL_MOE_W4A4_MIN_ROWS,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:47,0,yes,,no
 ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:29,0,yes,,no
 ATLAS_QWEN4_PREFILL_MOE_W4A4_SLOT_MXFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:63,1,yes,,no
-ATLAS_QWEN4_PREFILL_MOE_W4A8,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:32,0,yes,1,yes
-ATLAS_QWEN4_PREFILL_MOE_W4A8_K64,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:34,0,yes,1,yes
-ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:37,0,yes,7,yes
-ATLAS_QWEN4_PREFILL_MOE_XQ_REUSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:215,0,yes,1,
+ATLAS_QWEN4_PREFILL_MOE_W4A8,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:51,0,yes,1,yes
+ATLAS_QWEN4_PREFILL_MOE_W4A8_K64,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:53,0,yes,1,yes
+ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:56,0,yes,7,yes
+ATLAS_QWEN4_PREFILL_MOE_XQ_REUSE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_prefill_compact.rs:249,0,yes,1,
 ATLAS_QWEN4_PREFILL_MULTI_CHUNK,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/qwen4_prefill_moe.rs:25,0,yes,1,
-ATLAS_QWEN4_PREFILL_NATIVE,NUMERICS,"manual: native-dense prefill precision selector (qwen4_prefill_native.rs:48), owned by [precision]",6,crates/spark-model/src/layers/moe/forward_prefill.rs:192,2,yes,,yes
+ATLAS_QWEN4_PREFILL_NATIVE,NUMERICS,"manual: native-dense prefill precision selector (qwen4_prefill_native.rs:48), owned by [precision]",6,crates/spark-model/src/layers/moe/forward_prefill.rs:200,2,yes,,yes
 ATLAS_QWEN4_PREFILL_OPROJ_AMAX_FUSED,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fp8_act_amax.rs:35,0,yes,1,yes
 ATLAS_QWEN4_PREFILL_OPROJ_AMAX_FUSED_TRIGGER,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fp8_act_amax.rs:39,0,yes,,no
 ATLAS_QWEN4_PREFILL_QSA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:31,0,yes,1,
@@ -979,55 +983,55 @@ ATLAS_QWEN4_PREFILL_QSA_FUSED_TOPK,ROUTE,rule: kernel/route selector (default),1
 ATLAS_QWEN4_PREFILL_QSA_FUSED_TOPK_MIN_BLOCKS,RESOURCE,rule: resource keyword,1,crates/spark-model/src/layers/qwen4_qsa/prefill_fused_topk.rs:26,0,yes,,
 ATLAS_QWEN4_PREFILL_QSA_IQ_NVFP4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:74,0,yes,,no
 ATLAS_QWEN4_PREFILL_QSA_IQ_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse_run.rs:35,0,yes,,
-ATLAS_QWEN4_PREFILL_QSA_IQ_W4A4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:1002,0,yes,,no
+ATLAS_QWEN4_PREFILL_QSA_IQ_W4A4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:1035,0,yes,,no
 ATLAS_QWEN4_PREFILL_QSA_KEY_GEMM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_exact.rs:27,0,yes,1,
 ATLAS_QWEN4_PREFILL_QSA_PIPE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_fp8.rs:63,0,yes,1,
 ATLAS_QWEN4_PREFILL_QSA_PLAN_FUSED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_fp8.rs:59,0,yes,1,
-ATLAS_QWEN4_PREFILL_QSA_PREP_FUSED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:55,0,no,1,
-ATLAS_QWEN4_PREFILL_QSA_SCORE_BF16,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:465,0,no,,yes
-ATLAS_QWEN4_PREFILL_QSA_SCORE_FP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:54,0,no,,no
-ATLAS_QWEN4_PREFILL_QSA_SCORE_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:53,0,yes,,
+ATLAS_QWEN4_PREFILL_QSA_PREP_FUSED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:56,0,no,1,
+ATLAS_QWEN4_PREFILL_QSA_SCORE_BF16,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:498,0,no,,yes
+ATLAS_QWEN4_PREFILL_QSA_SCORE_FP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:55,0,no,,no
+ATLAS_QWEN4_PREFILL_QSA_SCORE_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:54,0,yes,,
 ATLAS_QWEN4_PREFILL_QSA_STATS,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse_dump.rs:41,0,no,,
 ATLAS_QWEN4_PREFILL_QSA_SUB_CTA,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_fp8.rs:57,0,yes,,
-ATLAS_QWEN4_PREFILL_QSA_TILE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_moe_attn16.rs:267,0,yes,1,
-ATLAS_QWEN4_PREFILL_QSA_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:52,0,no,1,
+ATLAS_QWEN4_PREFILL_QSA_TILE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:214,0,yes,1,
+ATLAS_QWEN4_PREFILL_QSA_V2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_sparse.rs:53,0,no,1,
 ATLAS_QWEN4_PREFILL_QSA_V8_SHARED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_fp8.rs:69,0,yes,,
 ATLAS_QWEN4_PREFILL_QSA_WARP_DECOUPLE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_fp8.rs:54,0,yes,,
 ATLAS_QWEN4_PREFILL_ROUTER_GEMM_PIPE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_router_pipe.rs:20,0,yes,1,
 ATLAS_QWEN4_PREFILL_ROUTER_PIPE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_router_pipe.rs:21,0,yes,1,
 ATLAS_QWEN4_PREFILL_ROUTER_W4A4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs:49,0,yes,,no
 ATLAS_QWEN4_PREFILL_SHARED_FULL_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:54,0,yes,,
-ATLAS_QWEN4_PREFILL_SHARED_GEMM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_prefill_phase.rs:319,0,yes,,
+ATLAS_QWEN4_PREFILL_SHARED_GEMM,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_prefill_phase.rs:325,0,yes,,
 ATLAS_QWEN4_PREFILL_SHARED_SORT_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:62,0,yes,,
 ATLAS_QWEN4_PREFILL_SHARED_V7,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:29,0,yes,,
 ATLAS_QWEN4_PREFILL_SHARED_W4A4,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_moe_w4a4.rs:38,0,yes,,no
-ATLAS_QWEN4_PREFILL_SHARED_W4A4_MXFP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:272,0,yes,,no
-ATLAS_QWEN4_PREFILL_SHARED_W4A4_OVERLAP,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:271,0,yes,,no
+ATLAS_QWEN4_PREFILL_SHARED_W4A4_MXFP8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:291,0,yes,,no
+ATLAS_QWEN4_PREFILL_SHARED_W4A4_OVERLAP,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:290,0,yes,,no
 ATLAS_QWEN4_PREFILL_SHARED_W4A8,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:32,0,yes,1,yes
 ATLAS_QWEN4_PREFILL_SHARED_W4A8_PRETRANSCODE,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/moe/qwen4_shared_v7.rs:42,0,yes,1,yes
 ATLAS_QWEN4_PREFILL_SHORT_BATCH,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/trait_impl/prefill_b/qwen4_short_batch.rs:34,0,yes,,
 ATLAS_QWEN4_PREFILL_SSM_CHECK,DEBUG,rule: debug keyword,3,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_exact.rs:11,1,yes,,
 ATLAS_QWEN4_PREFILL_SSM_EXACT,NUMERICS,manual: selects exact vs approximate SSM prefill,4,crates/spark-model/src/layers/moe/qwen4_shared_bf16.rs:158,1,yes,1,no
-ATLAS_QWEN4_PREFILL_SSM_GEMM,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_gemm.rs:12,2,no,,
+ATLAS_QWEN4_PREFILL_SSM_GEMM,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_gemm.rs:11,2,no,,
 ATLAS_QWEN4_PREFILL_SSM_GRID32,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_exact.rs:12,1,yes,1,
 ATLAS_QWEN4_PREFILL_STAGES,ROUTE,rule: kernel/route selector (default),1,crates/spark-runtime/src/cublaslt/stage_timer.rs:22,0,yes,,
 ATLAS_QWEN4_PREFILL_SYNC_DIAG,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/trait_impl/prefill_b.rs:126,0,yes,,
 ATLAS_QWEN4_PREFILL_UPMIX_MXFP8_FUSED,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen4_hyper/prefill_upmix_roof_plan.rs:21,0,no,,no
 ATLAS_QWEN4_PREFILL_WIDE,ROUTE,manual: prefill chunk width; chunk-size numerics unverified for FN,4,crates/spark-model/src/layers/qwen4_prefill_moe.rs:33,2,yes,16384,
 ATLAS_QWEN4_QSA_ATTN_V2,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_qsa.rs:322,0,yes,1,
-ATLAS_QWEN4_QSA_FUSED_GATE,ROUTE,manual: 0-ULP fused per-head sigmoid output gate in QSA sparse reduce and BF16 paged decode (qwen4_qsa.rs),1,crates/spark-model/src/layers/qwen4_qsa.rs:1565,0,yes,,
+ATLAS_QWEN4_QSA_FUSED_GATE,ROUTE,manual: 0-ULP fused per-head sigmoid output gate in QSA sparse reduce and BF16 paged decode (qwen4_qsa.rs),1,crates/spark-model/src/layers/qwen4_qsa.rs:1587,0,yes,,
 ATLAS_QWEN4_QSA_FUSED_RADIX,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_fused_topk.rs:23,0,yes,,
 ATLAS_QWEN4_QSA_GRAPH_SAFE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa.rs:293,0,yes,1,
 ATLAS_QWEN4_QSA_JOURNAL_ALL_K,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_qsa.rs:279,2,yes,,
 ATLAS_QWEN4_QSA_OVERLAP,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa.rs:352,0,yes,,
-ATLAS_QWEN4_QSA_PREFILL_GEMM,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:64,2,no,,
+ATLAS_QWEN4_QSA_PREFILL_GEMM,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_attention/trait_impl/prefill_inner.rs:65,2,no,,
 ATLAS_QWEN4_QSA_PREFILL_GEMM_FALLBACK,DEAD,rule: no reader,0,,1,,,
 ATLAS_QWEN4_QSA_PREFILL_KBC64,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa.rs:497,1,yes,,
-ATLAS_QWEN4_QSA_ROUTE_TELEMETRY,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen4_qsa.rs:912,0,yes,,
+ATLAS_QWEN4_QSA_ROUTE_TELEMETRY,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen4_qsa.rs:934,0,yes,,
 ATLAS_QWEN4_QSA_SCORE_V2,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_qsa.rs:311,2,yes,1,
 ATLAS_QWEN4_QSA_SELECT_PAR,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_qsa.rs:333,0,yes,1,
 ATLAS_QWEN4_QSA_SELECT_V3,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_qsa.rs:374,0,yes,,
-ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH,NUMERICS,manual: opt-in 1-hop non-cascading successor (b+1) co-fetch in Qwen4 Native QSA top-512 block selection (layers/qwen4_qsa.rs),2,crates/spark-model/src/layers/qwen4_qsa.rs:1439,1,yes,,unknown
+ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH,NUMERICS,manual: opt-in 1-hop non-cascading successor (b+1) co-fetch in Qwen4 Native QSA top-512 block selection (layers/qwen4_qsa.rs),2,crates/spark-model/src/layers/qwen4_qsa.rs:1461,1,yes,,unknown
 ATLAS_QWEN4_QSA_UNION_PRUNE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_qsa/prefill_fp8.rs:60,0,yes,,
 ATLAS_QWEN4_QSA_VERIFY_ROWS,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen4_qsa.rs:402,0,yes,1,
 ATLAS_QWEN4_QSA_VERIFY_STAGE_POOL_FUSED,RESOURCE,rule: resource keyword,2,crates/spark-model/src/layers/qwen4_qsa.rs:434,0,yes,,
@@ -1035,7 +1039,7 @@ ATLAS_QWEN4_RELEASE_BF16_QKVZ,RESOURCE,"manual: frees the BF16 copy after conver
 ATLAS_QWEN4_RELEASE_MXFP8_SOURCES,RESOURCE,manual: mxfp8_release.rs:34 frees consumed checkpoint MXFP8 store originals after conversion; byte-identical output,1,crates/spark-model/src/weight_loader/qwen35/load_layers/mxfp8_release.rs:60,0,no,,
 ATLAS_QWEN4_RELEASE_SPEC_UNUSED,RESOURCE,rule: resource keyword,1,crates/spark-model/src/factory/build.rs:1247,0,yes,1,
 ATLAS_QWEN4_RELEASE_UNUSED,RESOURCE,rule: resource keyword,3,crates/spark-model/src/factory/build.rs:855,0,yes,1,
-ATLAS_QWEN4_REPLAY_SSM,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3554,0,yes,,
+ATLAS_QWEN4_REPLAY_SSM,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3775,0,yes,,
 ATLAS_QWEN4_ROUTER_BF16,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/moe/qwen4_router_bf16.rs:22,2,yes,,yes
 ATLAS_QWEN4_ROUTER_BF16_TK64,ROUTE,manual: tile shape selector for BF16 MoE router GEMM (layers/moe/forward_prefill.rs); bit-identical output,1,crates/spark-model/src/layers/moe/forward_prefill.rs:100,0,yes,,
 ATLAS_QWEN4_SCOPED_ENV_LOCK_TEST_UNUSED,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
@@ -1049,30 +1053,30 @@ ATLAS_QWEN4_SEQ_BUF_POOL,RESOURCE,rule: resource keyword,1,crates/spark-model/sr
 ATLAS_QWEN4_SHARED_BF16,NUMERICS,rule: numerics keyword,3,crates/spark-model/src/layers/moe/qwen4_shared_bf16.rs:42,6,yes,,yes
 ATLAS_QWEN4_SHARED_OVERLAP_THIN_SK,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/moe/forward_k5.rs:170,0,yes,,
 ATLAS_QWEN4_SSM_PREFILL_BATCH,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:279,1,yes,,
-ATLAS_QWEN4_SSM_PREFILL_CONVSEQ,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:706,0,yes,,
-ATLAS_QWEN4_SSM_PREFILL_FP32,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:666,0,yes,,unknown
+ATLAS_QWEN4_SSM_PREFILL_CONVSEQ,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:741,0,yes,,
+ATLAS_QWEN4_SSM_PREFILL_FP32,NUMERICS,rule: numerics keyword,2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:701,0,yes,,unknown
 ATLAS_QWEN4_SSM_PREFILL_ROWWISE,ROUTE,rule: kernel/route selector (default),3,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:283,1,yes,,
-ATLAS_QWEN4_SSM_PREFILL_TILE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:300,0,yes,,
+ATLAS_QWEN4_SSM_PREFILL_TILE,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/trait_prefill.rs:301,0,yes,,
 ATLAS_QWEN4_TARGET_LMHEAD_BF16,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/model/impl_a3.rs:57,0,yes,,yes
 ATLAS_QWEN4_TARGET_LMHEAD_MODE,NUMERICS,manual: selects target lm_head precision (fp8/bf16/nvfp4),1,crates/spark-model/src/model/impl_a3.rs:55,0,yes,,unknown
 ATLAS_QWEN4_TARGET_STATE_RECEIPT,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/qwen4_target_state_receipt.rs:25,0,yes,,
 ATLAS_QWEN4_TARGET_STATE_RECEIPT_LIMIT,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/qwen4_target_state_receipt.rs:26,0,yes,,
 ATLAS_QWEN4_TEXT_ONLY,RESOURCE,manual: weights.rs:187 skips loading the vision tower on text-only serves and refuses image requests,1,crates/spark-server/src/main_modules/serve_phases/weights.rs:184,0,yes,,
 ATLAS_QWEN4_VERIFY_DIRECT_RETAIN,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_cross_seq_verify.rs:462,3,yes,,
-ATLAS_QWEN4_VERIFY_FAST_HOST,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/mod.rs:2648,2,yes,1,
+ATLAS_QWEN4_VERIFY_FAST_HOST,ROUTE,rule: kernel/route selector (default),4,crates/spark-model/src/layers/mod.rs:2665,2,yes,1,
 ATLAS_QWEN4_VERIFY_GNORM_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_ssm/qwen4_k5_ssm.rs:57,0,yes,1,
 ATLAS_QWEN4_VERIFY_GRAPH,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/trait_impl/verify_d.rs:316,0,yes,1,
 ATLAS_QWEN4_VERIFY_GRAPH_MAX_ENTRIES,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:532,0,yes,,
-ATLAS_QWEN4_VERIFY_LEGACY_K2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1089,0,yes,,
+ATLAS_QWEN4_VERIFY_LEGACY_K2,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/verify_d.rs:1091,0,yes,,
 ATLAS_QWEN4_VERIFY_LOGITS_RECEIPT,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/model/verify_logits_receipt.rs:15,4,yes,,
 ATLAS_QWEN4_VERIFY_OPROJ_ROWS,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen3_attention/trait_impl/decode_inner.rs:1976,0,yes,1,
-ATLAS_QWEN4_WEIGHT_CACHE,RESOURCE,rule: resource keyword,2,crates/spark-model/src/layers/qwen4_fast_proj.rs:3157,0,yes,,
+ATLAS_QWEN4_WEIGHT_CACHE,RESOURCE,rule: resource keyword,2,crates/spark-model/src/layers/qwen4_fast_proj.rs:3263,0,yes,,
 ATLAS_RATE_LIMIT_BURST_RPM,RESOURCE,rule: resource keyword,1,crates/spark-server/src/rate_limiter.rs:48,0,no,,
 ATLAS_RATE_LIMIT_BURST_TPM,RESOURCE,rule: resource keyword,1,crates/spark-server/src/rate_limiter.rs:49,0,no,,
 ATLAS_RATE_LIMIT_RPM,RESOURCE,rule: resource keyword,1,crates/spark-server/src/rate_limiter.rs:46,0,no,,
 ATLAS_RATE_LIMIT_TPM,RESOURCE,rule: resource keyword,1,crates/spark-server/src/rate_limiter.rs:47,0,no,,
-ATLAS_REASONING_EFFORT,NUMERICS,manual: default reasoning_effort changes the rendered prompt,2,crates/spark-server/src/tokenizer/chat_impl.rs:339,0,no,,unknown
-ATLAS_RECIPES_REPO,RESOURCE,rule: resource keyword,1,crates/spark-server/src/recipe/fetch.rs:60,0,no,,
+ATLAS_REASONING_EFFORT,NUMERICS,manual: default reasoning_effort changes the rendered prompt,2,crates/spark-server/src/tokenizer/chat_impl.rs:270,0,no,,unknown
+ATLAS_RECIPES_REPO,RESOURCE,rule: resource keyword,2,crates/spark-server/src/recipe/fetch.rs:60,0,no,,
 ATLAS_REFLECTION_SUPPRESS,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/main_modules/serve_phases/reflection_gate.rs:20,0,yes,,unknown
 ATLAS_RELEASE_PROFILE_TRACK,DEAD,rule: no reader,0,,0,,,
 ATLAS_REPORT_CLIENT_ID,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/tui/report.rs:109,0,no,,
@@ -1134,11 +1138,11 @@ ATLAS_SSM_BA_BATCHED,ROUTE,rule: kernel/route selector (default),1,crates/spark-
 ATLAS_SSM_BA_SERIAL,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:567,0,yes,,
 ATLAS_SSM_DECODE_RING,RESOURCE,rule: resource keyword,1,crates/spark-model/src/model/ssm_pool_geometry.rs:322,0,no,,
 ATLAS_SSM_DUMMY_STATE_ONLY,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/ssm_pool_geometry.rs:186,0,yes,1,
-ATLAS_SSM_GDN_COMMIT_NO_MIRROR,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/async_chkpt.rs:1609,0,yes,,
-ATLAS_SSM_GDN_LAZY,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3522,0,yes,1,
-ATLAS_SSM_GDN_NOSNAP,ROUTE,rule: kernel/route selector (default),8,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3538,0,yes,,
+ATLAS_SSM_GDN_COMMIT_NO_MIRROR,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/trait_impl/async_chkpt.rs:1615,0,yes,,
+ATLAS_SSM_GDN_LAZY,ROUTE,rule: kernel/route selector (default),5,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3729,0,yes,1,
+ATLAS_SSM_GDN_NOSNAP,ROUTE,rule: kernel/route selector (default),8,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3759,0,yes,,
 ATLAS_SSM_GDN_SEQ_PERSISTENT,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/layers/qwen3_ssm/qwen4_cross_seq_verify.rs:483,3,yes,,
-ATLAS_SSM_H_FP16,NUMERICS,manual: FP16 recurrent state (memory note: corrupts DFlash),5,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3574,4,yes,,unknown
+ATLAS_SSM_H_FP16,NUMERICS,manual: FP16 recurrent state (memory note: corrupts DFlash),5,crates/spark-model/src/layers/qwen3_ssm/mod.rs:3795,4,yes,,unknown
 ATLAS_SSM_KERNEL_PROFILE,OBSERVABILITY,rule: observability keyword,1,crates/spark-model/src/layers/qwen3_ssm/trait_decode_batched_conv_gdn.rs:651,0,no,,
 ATLAS_SSM_MULTI_SEQ_BATCHED,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:1039,0,yes,,
 ATLAS_SSM_MULTI_SEQ_GRAPH,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/mod.rs:1090,0,yes,,
@@ -1182,24 +1186,24 @@ ATLAS_TCP_BIND_PORT,RESOURCE,rule: resource keyword,1,crates/spark-server/src/ma
 ATLAS_TC_NVFP4_K3,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/mod.rs:238,0,yes,,no
 ATLAS_TC_NVFP4_M16,ROUTE,manual: tile shape of an unchanged format,2,crates/spark-model/src/layers/mod.rs:219,0,yes,,
 ATLAS_TC_NVFP4_M16_MS_ATTN,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/layers/qwen3_attention/trait_impl/multi_seq/qkv.rs:104,0,no,,no
-ATLAS_TEMPLATE_DIR,RESOURCE,rule: resource keyword,1,crates/spark-server/src/tokenizer/jinja_helpers.rs:303,0,no,,
+ATLAS_TEMPLATE_DIR,RESOURCE,rule: resource keyword,1,crates/spark-server/src/tokenizer/jinja_helpers.rs:308,0,no,,
 ATLAS_TEMP_OVERRIDE,NUMERICS,manual: overrides every request temperature (sampling_setup.rs),1,crates/spark-server/src/api/chat/sampling_setup.rs:199,0,no,,unknown
 ATLAS_TENSOR_FP8_PREFILL,NUMERICS,"manual: opt-in scalar Tensor-FP8 E4M3 prefill projections with [0.125, 8.0] bounded epilogue deferral via cuBLASLt (ops/tensor_fp8.rs)",1,crates/spark-model/src/layers/ops/tensor_fp8.rs:36,0,yes,,no
 ATLAS_TEST_FAILED_GPU_COMPLETION_CHILD,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
 ATLAS_TEST_FN_MODEL_DIR,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
-ATLAS_THINKING_OFF_BUDGET,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:251,0,no,,unknown
-ATLAS_THINKING_RESERVE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:241,0,no,,unknown
+ATLAS_THINKING_OFF_BUDGET,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:262,0,no,,unknown
+ATLAS_THINKING_RESERVE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:252,0,no,,unknown
 ATLAS_THINK_BUDGET_NUDGE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/main_modules/serve_phases/think_nudge_setup.rs:94,0,no,,unknown
 ATLAS_THINK_EXIT_BIAS,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/main_modules/serve_phases/tokenizer_runtime.rs:345,0,yes,,unknown
 ATLAS_THINK_NUDGE,NUMERICS,rule: numerics keyword,2,crates/spark-server/src/main_modules/serve_phases/think_nudge_setup.rs:33,0,no,,unknown
-ATLAS_THINK_NUDGE_MAX,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:146,0,no,,unknown
-ATLAS_THINK_NUDGE_MIN_TOKENS,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:140,0,no,,unknown
-ATLAS_THINK_NUDGE_RATE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:134,0,no,,unknown
+ATLAS_THINK_NUDGE_MAX,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:149,0,no,,unknown
+ATLAS_THINK_NUDGE_MIN_TOKENS,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:143,0,no,,unknown
+ATLAS_THINK_NUDGE_RATE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:137,0,no,,unknown
 ATLAS_THINK_SOFT_START,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/main_modules/serve_phases/tokenizer_runtime.rs:346,0,yes,,unknown
 ATLAS_THINK_SPEC,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_spec_accept.rs:47,0,no,,unknown
 ATLAS_TOKENIZER_PARALLEL_ENCODE,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/tokenizer/ids_only.rs:29,0,no,,
 ATLAS_TRACE,DEAD,rule: no reader,0,,0,,,
-ATLAS_TREE_AWARE_ATTN,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/trait_impl/mod.rs:1023,1,yes,,
+ATLAS_TREE_AWARE_ATTN,ROUTE,rule: kernel/route selector (default),2,crates/spark-model/src/model/trait_impl/mod.rs:1045,1,yes,,
 ATLAS_TREE_KV_PACK,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/model/impl_a1.rs:433,0,no,,
 ATLAS_TRUST_PROXY,RESOURCE,manual: HTTP reverse-proxy header trust policy for rate limiting (rate_limiter.rs),1,crates/spark-server/src/rate_limiter.rs:216,0,no,,
 ATLAS_TS4E128_MOE_SCALES_READY,DEAD,rule: no reader,0,,0,,,
@@ -1273,8 +1277,8 @@ FLUX_HOME,RESOURCE,rule: resource keyword,2,crates/spark-server/src/atlas_home.r
 FLUX_IGNORE_REQUEST_SAMPLING,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/sampling_setup.rs:179,0,no,,unknown
 FLUX_INTEGRATION_MODEL_DIR,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
 FLUX_KV_CARVEOUT_ORDER,RESOURCE,manual: KV buffer placement order across system vs carveout memory (placement.rs),1,crates/spark-runtime/src/kv_cache/placement.rs:57,0,no,,
-FLUX_KV_MAX_TOKENS,RESOURCE,manual: KV pool capacity ceiling in tokens (build.rs),1,crates/spark-model/src/factory/build.rs:2450,0,yes,,
-FLUX_KV_POOL_UNCAPPED,RESOURCE,rule: resource keyword,1,crates/spark-model/src/factory/build.rs:2449,0,yes,,
+FLUX_KV_MAX_TOKENS,RESOURCE,manual: KV pool capacity ceiling in tokens (build.rs),1,crates/spark-model/src/factory/build.rs:2452,0,yes,,
+FLUX_KV_POOL_UNCAPPED,RESOURCE,rule: resource keyword,1,crates/spark-model/src/factory/build.rs:2451,0,yes,,
 FLUX_LOAD_DEBUG,DEBUG,rule: debug keyword,1,crates/spark-server/src/load_debug.rs:99,1,no,,
 FLUX_LOAD_DEBUG_FILE,DEBUG,rule: debug keyword,1,crates/spark-server/src/load_debug.rs:393,0,no,,
 FLUX_LOAD_STALL_SECS,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/load_debug.rs:405,0,no,,
@@ -1301,14 +1305,14 @@ FLUX_PC_STRICT_SNAPSHOT_FLOOR,RESOURCE,rule: resource keyword,1,crates/spark-run
 FLUX_PEER_ADDRS,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/main_modules/serve_phases/topology.rs:302,0,no,,
 FLUX_PREFILL_WIDE,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
 FLUX_PREFIX_CACHE_DAILY_WRITE_CAP_BYTES,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/prefix_snapshot_store.rs:39,0,no,,
-FLUX_PREFIX_CACHE_DIR,RESOURCE,rule: resource keyword,2,crates/spark-server/src/cli.rs:773,0,no,,
+FLUX_PREFIX_CACHE_DIR,RESOURCE,rule: resource keyword,2,crates/spark-server/src/cli.rs:812,0,no,,
 FLUX_PREFIX_CACHE_GRID_TOKENS,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/prefix_snapshot_store.rs:41,0,no,,
 FLUX_PREFIX_CACHE_MAX_BYTES,RESOURCE,rule: resource keyword,1,crates/spark-storage/src/prefix_snapshot_store.rs:37,0,no,,
 FLUX_PROMPT_SEED,NUMERICS,rule: numerics keyword,1,crates/spark-runtime/src/sampler/gumbel.rs:118,0,no,,unknown
 FLUX_QUEUE_TIMEOUT,RESOURCE,rule: resource keyword,1,crates/spark-server/src/scheduler/admission.rs:287,0,no,,
 FLUX_QUIET,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
-FLUX_QWEN4_BATCHED_ADAPTIVE_K,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/api/flux_ui.rs:798,1,yes,,
-FLUX_QWEN4_BATCHED_K5,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/api/flux_ui.rs:802,1,yes,,
+FLUX_QWEN4_BATCHED_ADAPTIVE_K,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/api/flux_ui.rs:813,1,yes,,
+FLUX_QWEN4_BATCHED_K5,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/api/flux_ui.rs:817,1,yes,,
 FLUX_QWEN4_BATCHED_K5_GDN_MULTI,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_verify_lanes.rs:175,3,yes,,
 FLUX_QWEN4_BATCHED_K5_LADDER,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_verify_lanes.rs:164,2,yes,,
 FLUX_QWEN4_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,6,
@@ -1318,7 +1322,7 @@ FLUX_QWEN4_MTP_CONF_FILE,RESOURCE,rule: resource keyword,1,crates/spark-model/sr
 FLUX_QWEN4_MTP_VOCAB_PRUNE,ROUTE,rule: kernel/route selector (default),1,crates/spark-model/src/layers/qwen4_verify_lanes.rs:87,2,no,0,
 FLUX_QWEN4_TARGET_LMHEAD_BF16,NUMERICS,rule: numerics keyword,1,crates/spark-model/src/model/impl_a3.rs:58,0,yes,,yes
 FLUX_QWEN4_TARGET_LMHEAD_MODE,NUMERICS,manual: selects target lm_head precision (fp8/bf16/nvfp4),1,crates/spark-model/src/model/impl_a3.rs:56,0,yes,,unknown
-FLUX_RECIPES_REPO,RESOURCE,rule: resource keyword,1,crates/spark-server/src/recipe/fetch.rs:58,0,no,,
+FLUX_RECIPES_REPO,RESOURCE,rule: resource keyword,2,crates/spark-server/src/recipe/fetch.rs:58,0,no,,
 FLUX_REPORT_CLIENT_ID,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/tui/report.rs:107,0,no,,
 FLUX_REPORT_REPO,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/tui/report.rs:110,0,no,,
 FLUX_REQUEST_TIMEOUT_MAX,RESOURCE,rule: resource keyword,1,crates/spark-server/src/api/request_contract.rs:64,0,no,,
@@ -1355,13 +1359,13 @@ FLUX_TEST_MINIMAX_TEMPLATE,DEAD,rule: read only by tests/examples/benches (no pr
 FLUX_TEST_QWEN38_MODEL_DIR,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
 FLUX_TEST_TOKENIZER_JSON,DEAD,rule: read only by tests/examples/benches (no production reader),0,,1,,,
 FLUX_THINKING,DEAD,manual: main excludes it from aliasing; thinking reaches the server as a CLI flag,0,,1,,,
-FLUX_THINKING_OFF_BUDGET,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:251,0,no,,unknown
-FLUX_THINKING_RESERVE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:241,0,no,,unknown
+FLUX_THINKING_OFF_BUDGET,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:262,0,no,,unknown
+FLUX_THINKING_RESERVE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/api/chat/thinking.rs:252,0,no,,unknown
 FLUX_THINK_BUDGET_NUDGE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/main_modules/serve_phases/think_nudge_setup.rs:94,0,no,,unknown
 FLUX_THINK_NUDGE,NUMERICS,rule: numerics keyword,2,crates/spark-server/src/main_modules/serve_phases/think_nudge_setup.rs:33,0,no,,unknown
-FLUX_THINK_NUDGE_MAX,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:146,0,no,,unknown
-FLUX_THINK_NUDGE_MIN_TOKENS,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:140,0,no,,unknown
-FLUX_THINK_NUDGE_RATE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:134,0,no,,unknown
+FLUX_THINK_NUDGE_MAX,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:149,0,no,,unknown
+FLUX_THINK_NUDGE_MIN_TOKENS,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:143,0,no,,unknown
+FLUX_THINK_NUDGE_RATE,NUMERICS,rule: numerics keyword,1,crates/spark-server/src/scheduler/think_nudge.rs:137,0,no,,unknown
 FLUX_TRUST_PROXY,RESOURCE,manual: HTTP reverse-proxy header trust policy for rate limiting (rate_limiter.rs),1,crates/spark-server/src/rate_limiter.rs:215,0,no,,
 FLUX_TUI_LOG_FILE,OBSERVABILITY,rule: observability keyword,1,crates/spark-server/src/tui/init.rs:108,2,no,,
 FLUX_TURBOJPEG,ROUTE,rule: kernel/route selector (default),1,crates/spark-server/src/dsv41/turbojpeg.rs:103,0,no,,

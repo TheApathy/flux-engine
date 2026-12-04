@@ -66,12 +66,19 @@ impl Qwen3AttentionLayer {
                 h,
                 stream,
             )?;
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_kv(normed, k_out, v_out, 1, stream)?;
+            }
             return Ok(());
         }
 
         if let Some(fp8_decode) = self.qwen4_fp8_kv(ctx, normed, k_out, v_out, nkv * hd, h, stream)
         {
-            return fp8_decode;
+            fp8_decode?;
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_kv(normed, k_out, v_out, 1, stream)?;
+            }
+            return Ok(());
         }
 
         if let (Some(k_fp8), Some(v_fp8)) = (
@@ -101,6 +108,9 @@ impl Qwen3AttentionLayer {
                 h,
                 stream,
             )?;
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_kv(normed, k_out, v_out, 1, stream)?;
+            }
             return Ok(());
         }
 
@@ -183,6 +193,9 @@ impl Qwen3AttentionLayer {
                     )?;
                 }
             }
+        }
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_kv(normed, k_out, v_out, 1, stream)?;
         }
         Ok(())
     }

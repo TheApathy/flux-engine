@@ -66,6 +66,7 @@ impl Qwen3AttentionLayer {
                 && num_tokens <= qwen4_prefill_moe::max_chunk_rows()
                 && !crop_tail
                 && self.qwen4_qsa.is_some()
+                && self.active_loop_lora().is_none()
                 && !crate::layers::qwen4_qsa::prefill_sparse::dump_enabled();
             crate::layers::qwen4_hyper::prefill_fused::SkipMixedBf16Arm::enter(can_skip)
         };

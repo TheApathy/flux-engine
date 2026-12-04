@@ -822,9 +822,10 @@ pub(crate) fn resolve_kv_cache_config(
             );
         }
     }
+    let base_attn_layers = config.base_num_attention_layers();
     let num_attn_layers = config.num_attention_layers();
     let kv_hp_layers: usize = match args.kv_high_precision_layers.to_lowercase().as_str() {
-        "max" | "all" => num_attn_layers,
+        "max" | "all" => base_attn_layers,
         "auto" => 2,
         s => s.parse().unwrap_or_else(|_| {
             tracing::warn!("Invalid --kv-high-precision-layers '{}', using 0", s);
@@ -847,14 +848,14 @@ pub(crate) fn resolve_kv_cache_config(
                 | spark_runtime::kv_cache::KvCacheDtype::Bf16KTurbo2V
                 | spark_runtime::kv_cache::KvCacheDtype::Fp8KTurbo2V
         ) {
-        let auto_hp = ((num_attn_layers as f32 / 3.0).ceil() as usize).max(2);
+        let auto_hp = ((base_attn_layers as f32 / 3.0).ceil() as usize).max(2);
         tracing::info!(
             "Auto-enabling --kv-high-precision-layers {} for {} ({}/{} attn layers {}; \
              scaled with attn-layer count to keep accumulated turbo quant error tractable)",
             auto_hp,
             effective_kv_dtype_str,
-            (auto_hp * 2).min(num_attn_layers),
-            num_attn_layers,
+            (auto_hp * 2).min(base_attn_layers),
+            base_attn_layers,
             hp_dtype,
         );
         auto_hp
@@ -898,7 +899,7 @@ pub(crate) fn resolve_kv_cache_config(
             );
         }
     }
-    let layer_dtypes = if !hp_layer_set.is_empty() {
+    let mut layer_dtypes = if !hp_layer_set.is_empty() {
         tracing::info!(
             "Using MEASURED --kv-high-precision-layer-set {:?} at {} (overrides positional \
              --kv-high-precision-layers {})",
@@ -908,18 +909,32 @@ pub(crate) fn resolve_kv_cache_config(
         );
         crate::main_modules::build_layer_kv_dtypes_from_set(
             kv_dtype,
-            num_attn_layers,
+            base_attn_layers,
             &hp_layer_set,
             hp_dtype,
         )
     } else {
         crate::main_modules::build_layer_kv_dtypes(
             kv_dtype,
-            num_attn_layers,
+            base_attn_layers,
             kv_hp_layers,
             hp_dtype,
         )
     };
+    if let Some(ref loop_cfg) = config.loop_config
+        && loop_cfg.extra_passes() > 0
+    {
+        let core_attn_start = (0..loop_cfg.core_start)
+            .filter(|&i| config.layer_type(i) == atlas_core::config::LayerType::FullAttention)
+            .count();
+        let core_attn_len = (loop_cfg.core_start..loop_cfg.core_end)
+            .filter(|&i| config.layer_type(i) == atlas_core::config::LayerType::FullAttention)
+            .count();
+        let core_slice = layer_dtypes[core_attn_start..core_attn_start + core_attn_len].to_vec();
+        for _ in 0..loop_cfg.extra_passes() {
+            layer_dtypes.extend_from_slice(&core_slice);
+        }
+    }
     let hss_cache_blocks_per_seq = if args.high_speed_swap {
         Some(args.high_speed_swap_cache_blocks_per_seq)
     } else {

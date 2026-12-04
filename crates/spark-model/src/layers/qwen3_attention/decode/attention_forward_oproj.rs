@@ -107,6 +107,9 @@ impl Qwen3AttentionLayer {
                 stream,
             )?;
         }
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_o(attn_out, o_out, 1, stream)?;
+        }
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm
         {

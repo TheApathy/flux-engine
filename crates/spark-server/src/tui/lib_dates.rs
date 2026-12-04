@@ -107,7 +107,7 @@ impl LibState {
             .recipes
             .iter()
             .any(|r| r.id == id && r.updated.is_empty());
-        if !needs {
+        if !needs || crate::recipe::fetch::remote_fetch_disabled() {
             return;
         }
         tracing::debug!("dating recipe {id} from GitHub commit history");

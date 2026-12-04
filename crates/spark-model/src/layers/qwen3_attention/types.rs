@@ -424,4 +424,6 @@ pub struct Qwen3AttentionLayer {
     pub(super) fp8_fp8_gemm_t_m128_k: KernelHandle,
     /// Online FP8 KV scale calibration.
     pub(super) fp8_calibration: Option<Fp8KvCalibration>,
+    /// Per-pass rank-r LoRAs for `Looped-Qwen3.8-Flash-Next` (`Issue #18`).
+    pub(crate) loop_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::AttnPassLora>>>,
 }

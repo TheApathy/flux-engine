@@ -244,6 +244,33 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
         ));
     }
 
+    if let Some(passes) = args.loop_passes {
+        if passes == 0 {
+            problems.push("--loop-passes must be >= 1".to_string());
+        } else if passes > 1 && args.loop_adapter.is_none() {
+            problems.push(format!(
+                "--loop-passes {passes} requires --loop-adapter <PATH>"
+            ));
+        }
+    }
+    if let Some(omega) = args.loop_cd_weight {
+        if !omega.is_finite() || omega < 0.0 {
+            problems.push(format!(
+                "--loop-cd-weight must be finite and >= 0.0, got {omega}"
+            ));
+        } else if omega > 0.0 {
+            if args.loop_adapter.is_none() {
+                problems.push(format!(
+                    "--loop-cd-weight {omega} requires --loop-adapter <PATH>"
+                ));
+            } else if args.loop_passes == Some(1) {
+                problems.push(format!(
+                    "--loop-cd-weight {omega} requires --loop-passes >= 2"
+                ));
+            }
+        }
+    }
+
     if problems.is_empty() {
         Ok(())
     } else {
@@ -630,6 +657,18 @@ pub struct ServeArgs {
     /// existing v3 drafter shares 5120-wide dense-target tensors.
     #[arg(long)]
     pub dflash_donor_model: Option<String>,
+
+    /// Path to a Looped-Qwen3.8-Flash-Next v3 latent-looping adapter directory or `.safetensors` file.
+    #[arg(long, env = "ATLAS_LOOP_ADAPTER", value_name = "PATH")]
+    pub loop_adapter: Option<std::path::PathBuf>,
+
+    /// Number of latent core passes `T` (`1..=num_passes` in `ckpt_final.json`).
+    #[arg(long, env = "ATLAS_LOOP_PASSES", value_name = "N")]
+    pub loop_passes: Option<usize>,
+
+    /// LoopCD contrast weight `omega` (`0.0` disables contrast).
+    #[arg(long, env = "ATLAS_LOOP_CD_WEIGHT", value_name = "OMEGA")]
+    pub loop_cd_weight: Option<f32>,
 
     /// DFlash/DSpark draft count γ (parallel speculative tokens per step).
     /// Width semantics are checkpoint-family specific: legacy DFlash counts

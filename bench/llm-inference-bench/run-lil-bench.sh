@@ -66,10 +66,11 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
     exit 0
 fi
 
-# 1. Resolve or auto-clone local-inference-lab/llm-inference-bench
+# 1. Resolve in-tree pinned benchmark or clone a commit-pinned copy
 resolve_lil_script() {
     local candidates=(
         "${LIL_BENCH_DIR:-}"
+        "${REPO_ROOT}/repro-kit/llm-inference-bench"
         "${REPO_ROOT}/ext/llm-inference-bench"
         "/opt/llm-inference-bench"
         "${LIL_DEFAULT_CACHE}"
@@ -86,9 +87,17 @@ resolve_lil_script() {
         return 0
     fi
 
-    echo "[lil-bench] Cloning ${LIL_REPO_URL} into ${LIL_DEFAULT_CACHE} ..." >&2
-    mkdir -p "$(dirname "${LIL_DEFAULT_CACHE}")"
-    git clone --depth 1 "${LIL_REPO_URL}" "${LIL_DEFAULT_CACHE}" >&2
+    if [[ ! "${LIL_COMMIT_SHA:-}" =~ ^[0-9a-fA-F]{40}$ ]]; then
+        echo "[lil-bench] ERROR: Refusing unpinned remote git clone; use bundled repro-kit/llm-inference-bench or set 40-char LIL_COMMIT_SHA." >&2
+        return 1
+    fi
+
+    echo "[lil-bench] Cloning ${LIL_REPO_URL} @ ${LIL_COMMIT_SHA} into ${LIL_DEFAULT_CACHE} ..." >&2
+    mkdir -p "${LIL_DEFAULT_CACHE}"
+    git -C "${LIL_DEFAULT_CACHE}" init -q >&2
+    git -C "${LIL_DEFAULT_CACHE}" remote add origin "${LIL_REPO_URL}" >&2
+    git -C "${LIL_DEFAULT_CACHE}" fetch --depth 1 origin "${LIL_COMMIT_SHA}" >&2
+    git -C "${LIL_DEFAULT_CACHE}" checkout --detach "${LIL_COMMIT_SHA}" >&2
     echo "${LIL_DEFAULT_CACHE}/llm_decode_bench.py"
 }
 

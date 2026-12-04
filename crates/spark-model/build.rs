@@ -132,6 +132,7 @@ fn main() {
     native_command_trace::configure();
     println!("cargo:rustc-check-cfg=cfg(atlas_qwen4_fi_attn)");
     println!("cargo:rustc-check-cfg=cfg(atlas_fi_gdn)");
+    println!("cargo:rustc-check-cfg=cfg(atlas_loop_ops)");
     println!("cargo:rerun-if-env-changed=FLASHINFER_HOME");
     println!("cargo:rerun-if-env-changed=ATLAS_SKIP_BUILD");
     println!("cargo:rerun-if-env-changed=ATLAS_NVCC");
@@ -418,6 +419,37 @@ fn main() {
         );
         println!("cargo:rustc-link-lib=static=atlas_qwen4_fi_attn");
         println!("cargo:rustc-cfg=atlas_qwen4_fi_attn");
+    }
+
+    // Clean-room Looped-Qwen3.8-Flash-Next (Issue #18) CUDA kernels (`csrc/loop_adapter_ops.cu`).
+    let loop_cu = manifest_dir.join("csrc").join("loop_adapter_ops.cu");
+    if loop_cu.is_file() && Path::new(&cuda_inc).exists() {
+        println!("cargo:rerun-if-changed={}", loop_cu.display());
+        let loop_o = out_dir.join("loop_adapter_ops.o");
+        run_native(
+            &loop_cu,
+            &loop_o,
+            "nvcc",
+            compiler_with_release_path_remap(&nvcc, true)
+                .arg("-c")
+                .arg("-O3")
+                .arg("-std=c++17")
+                .arg("-Xcompiler")
+                .arg("-fPIC")
+                .arg(format!("-arch={arch}"))
+                .arg(&loop_cu)
+                .arg("-o")
+                .arg(&loop_o),
+            "nvcc loop_adapter_ops.cu",
+        );
+        let loop_lib = out_dir.join("libatlas_loop_ops.a");
+        let _ = std::fs::remove_file(&loop_lib);
+        run(
+            Command::new("ar").arg("rcs").arg(&loop_lib).arg(&loop_o),
+            "ar rcs libatlas_loop_ops.a",
+        );
+        println!("cargo:rustc-link-lib=static=atlas_loop_ops");
+        println!("cargo:rustc-cfg=atlas_loop_ops");
     }
 
     // CUDA runtime + driver, and the C++ runtime the AOT host code needs.

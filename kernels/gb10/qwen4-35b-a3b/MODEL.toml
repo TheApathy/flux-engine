@@ -45,8 +45,8 @@ min_p = 0.0
 top_n_sigma = 0.0
 
 [sampling.non_thinking]
-temperature = 0.0
-top_p = 0.8
+temperature = 1.0
+top_p = 0.95
 top_k = 20
 presence_penalty = 0.0
 frequency_penalty = 0.0
@@ -86,7 +86,7 @@ kind = "dflash2"
 admission = "exact"
 qualified = true
 launcher_default = true
-capture_mode = "qwen4_hc_mean"
+capture_mode = "qwen4_layer_attn_hc"
 verify_k = [2, 8]
 allow_markov = true
 target_hidden_size = 2048

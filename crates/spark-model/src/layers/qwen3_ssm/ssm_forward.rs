@@ -278,6 +278,16 @@ impl Qwen3SsmLayer {
                 )
             }
         })?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_qkvz(
+                normed,
+                deinterleaved,
+                1,
+                ctx.config.ssm_qkv_size(),
+                qkvz_size as usize,
+                stream,
+            )?;
+        }
         if trace_sync_ok {
             ctx.gpu.synchronize(stream).inspect_err(|_e| {
                 tracing::error!("CRASH at qkvz_proj");
@@ -305,7 +315,7 @@ impl Qwen3SsmLayer {
                 ctx.gpu,
                 self.ba_gates_k,
                 normed,
-                &self.ssm.in_proj_ba,
+                self.active_in_proj_ba(),
                 self.ssm.a_log.weight,
                 self.ssm.dt_bias.weight,
                 gates,
@@ -691,6 +701,9 @@ impl Qwen3SsmLayer {
                 value_dim as u32,
                 stream,
             )?;
+        }
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_out(normed_out, out, 1, stream)?;
         }
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm

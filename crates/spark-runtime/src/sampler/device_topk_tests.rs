@@ -36,14 +36,14 @@ fn params(temperature: f32, top_k: u32, top_p: f32, min_p: f32, seed: u64) -> Sa
 /// -inf / +inf / NaN / -0.0 / +0.0 entries mixed in.
 fn random_row(rng: &mut StdRng, vocab: usize, levels: u32) -> Vec<u16> {
     (0..vocab)
-        .map(|_| match rng.gen_range(0..100) {
+        .map(|_| match rng.random_range(0..100) {
             0 => bf16_bits(f32::NEG_INFINITY),
             1 => bf16_bits(f32::INFINITY),
             2 => 0x7FC0, // NaN
             3 => bf16_bits(-0.0),
             4 => bf16_bits(0.0),
             _ => {
-                let level = rng.gen_range(0..levels) as f32;
+                let level = rng.random_range(0..levels) as f32;
                 bf16_bits(level * 0.125 - 4.0)
             }
         })
@@ -78,10 +78,10 @@ fn selection_key_ranks_by_the_temperature_scaled_value() {
 fn reference_matches_a_full_canonical_sort_on_10k_rows() {
     let mut rng = StdRng::seed_from_u64(0x5eed);
     for row_i in 0..10_000 {
-        let vocab = rng.gen_range(1..300);
+        let vocab = rng.random_range(1..300);
         let vals = random_row(&mut rng, vocab, if row_i % 2 == 0 { 8 } else { 64 });
         let t = [0.6f32, 1.0, 1.3][row_i % 3];
-        let m = rng.gen_range(1..=40);
+        let m = rng.random_range(1..=40);
         let got = topk_candidates_reference(&row_bytes(&vals), t, m);
         let mut want: Vec<(u32, f32)> = expand(&vals)
             .into_iter()
@@ -161,15 +161,15 @@ fn sparse_row_samples_equal_full_row_samples_under_penalties_and_edits() {
     let mut rng = StdRng::seed_from_u64(0xD7);
     let mut checked = 0usize;
     for case in 0..6000 {
-        let vocab = rng.gen_range(40..400);
+        let vocab = rng.random_range(40..400);
         let vals = random_row(&mut rng, vocab, if case % 2 == 0 { 6 } else { 200 });
         let t = [0.6f32, 1.0, 1.3, 0.7][case % 4];
-        let top_k = rng.gen_range(1..=30);
+        let top_k = rng.random_range(1..=30);
         let top_p = [1.0f32, 0.95, 0.8, 0.5][case % 4];
         let min_p = [0.0f32, 0.0, 0.05, 0.1][(case / 4) % 4];
-        let mut p = params(t, top_k, top_p, min_p, rng.r#gen());
-        let history: Vec<u32> = (0..rng.gen_range(0..24))
-            .map(|_| rng.gen_range(0..vocab as u32))
+        let mut p = params(t, top_k, top_p, min_p, rng.random());
+        let history: Vec<u32> = (0..rng.random_range(0..24))
+            .map(|_| rng.random_range(0..vocab as u32))
             .collect();
         match case % 5 {
             1 => p.repetition_penalty = 1.1,
@@ -181,8 +181,8 @@ fn sparse_row_samples_equal_full_row_samples_under_penalties_and_edits() {
             4 => p.dry_multiplier = 0.8,
             _ => {}
         }
-        let edits: Vec<(usize, u8)> = (0..rng.gen_range(0..6))
-            .map(|_| (rng.gen_range(0..vocab), rng.gen_range(0..3u8)))
+        let edits: Vec<(usize, u8)> = (0..rng.random_range(0..6))
+            .map(|_| (rng.random_range(0..vocab), rng.random_range(0..3u8)))
             .collect();
         let Ok(m) = candidate_budget(&p, &history, edits.len()) else {
             continue;
@@ -279,16 +279,16 @@ fn windowed_budget_is_exact_against_the_full_sampler_on_long_histories() {
     let mut rng = StdRng::seed_from_u64(0xD71);
     let mut checked = 0;
     for case in 0..800 {
-        let vocab = rng.gen_range(300..600);
+        let vocab = rng.random_range(300..600);
         let vals = random_row(&mut rng, vocab, 200);
-        let mut p = params(1.0, rng.gen_range(1..=20), 0.95, 0.0, rng.r#gen());
+        let mut p = params(1.0, rng.random_range(1..=20), 0.95, 0.0, rng.random());
         p.presence_penalty = 1.5;
         p.frequency_penalty = if case % 2 == 0 { 0.2 } else { 0.0 };
         p.repetition_penalty = if case % 3 == 0 { 1.1 } else { 1.0 };
         p.repetition_penalty_window = [0u32, 16, 64][case % 3];
         p.lz_penalty = if case % 5 == 0 { 1.0 } else { 0.0 };
-        let history: Vec<u32> = (0..rng.gen_range(0..400))
-            .map(|_| rng.gen_range(0..vocab as u32))
+        let history: Vec<u32> = (0..rng.random_range(0..400))
+            .map(|_| rng.random_range(0..vocab as u32))
             .collect();
         let Ok(m) = candidate_budget(&p, &history, 0) else {
             continue;

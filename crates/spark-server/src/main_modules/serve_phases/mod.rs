@@ -10,6 +10,7 @@ mod fit_estimate;
 mod glm_dflash;
 mod kernel_gate;
 mod kv_cache;
+mod loop_adapter;
 mod native_mtp_admission;
 mod preflight;
 mod reflection_gate;
@@ -68,6 +69,7 @@ pub(super) use kernel_gate::check_and_exit;
 pub(super) use kv_cache::{
     KvCacheConfig, resolve_kv_cache_config, resolve_prefill_budget, validate_qwen4_prefill_geometry,
 };
+pub(super) use loop_adapter::resolve_loop_config;
 pub(super) use native_mtp_admission::{
     speculation_forced_disabled, validate_speculation_admission,
 };

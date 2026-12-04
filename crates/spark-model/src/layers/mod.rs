@@ -2198,6 +2198,23 @@ impl FfnComponent {
         matches!(self, Self::None)
     }
 
+    pub(crate) fn set_loop_loras(
+        &mut self,
+        loras: Vec<Option<std::sync::Arc<crate::loop_adapter::MoePassLora>>>,
+    ) {
+        if let Self::Moe(moe) = self {
+            moe.set_loop_loras(loras);
+        }
+    }
+
+    pub(crate) fn clone_for_loop_pass(&self) -> anyhow::Result<Self> {
+        match self {
+            Self::Moe(moe) => Ok(Self::Moe(moe.clone_for_loop_pass())),
+            Self::None => Ok(Self::None),
+            Self::Dense(_) => anyhow::bail!("DenseFfnLayer loop pass cloning is unsupported"),
+        }
+    }
+
     pub fn forward(
         &self,
         input: DevicePtr,

@@ -21,13 +21,13 @@ fn expand(v: &[u16]) -> Vec<f32> {
 /// above a noise floor, plus random edits.
 fn row(rng: &mut StdRng, n: usize, lead: f32) -> Vec<u16> {
     let mut v: Vec<u16> = (0..n)
-        .map(|_| bf16(rng.gen_range(-12.0f32..-2.0)))
+        .map(|_| bf16(rng.random_range(-12.0f32..-2.0)))
         .collect();
     // Leaders at low ids are the worst case for the summation bound.
-    let at = if rng.gen_bool(0.5) {
-        rng.gen_range(0..256)
+    let at = if rng.random_bool(0.5) {
+        rng.random_range(0..256)
     } else {
-        rng.gen_range(0..n)
+        rng.random_range(0..n)
     };
     v[at] = bf16(lead);
     v
@@ -39,16 +39,16 @@ fn certified_decisions_always_equal_the_host_decision() {
     let (mut certified, mut total) = (0usize, 0usize);
     for case in 0..600 {
         let n = [5_000usize, 50_000, 248_320][case % 3];
-        let lead = rng.gen_range(0.0f32..14.0);
+        let lead = rng.random_range(0.0f32..14.0);
         let v = row(&mut rng, n, lead);
-        let edits: Vec<(u32, PreF2Edit)> = (0..rng.gen_range(0..6))
+        let edits: Vec<(u32, PreF2Edit)> = (0..rng.random_range(0..6))
             .map(|_| {
-                let e = if rng.gen_bool(0.7) {
+                let e = if rng.random_bool(0.7) {
                     PreF2Edit::Sub(10.0)
                 } else {
                     PreF2Edit::NegInf
                 };
-                (rng.gen_range(0..n as u32), e)
+                (rng.random_range(0..n as u32), e)
             })
             .collect();
         let stats = edited_sum_exp_reference(&bytes(&v), &edits);
@@ -139,7 +139,7 @@ fn bound_dominates_the_observed_host_device_gap() {
     let mut rng = StdRng::seed_from_u64(7);
     for _ in 0..24 {
         let n = 248_320;
-        let lead = rng.gen_range(0.0f32..12.0);
+        let lead = rng.random_range(0.0f32..12.0);
         let v = row(&mut rng, n, lead);
         let s = edited_sum_exp_reference(&bytes(&v), &[]);
         let host = expand(&v);

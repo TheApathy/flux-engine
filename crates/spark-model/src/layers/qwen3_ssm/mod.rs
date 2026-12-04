@@ -546,12 +546,56 @@ pub struct Qwen3SsmLayer {
     out_proj_fp8: Option<DevicePtr>,
     fp8_gemm_k: KernelHandle,
     fp8_gemm_t_m128_k: KernelHandle, // M128: halves B re-reads for out_proj at ISL > 128
+    pub(crate) loop_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::SsmPassLora>>>,
+    pub(crate) loop_ba_per_pass: Vec<Option<DenseWeight>>,
 }
 
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Qwen3SsmLayer>();
 };
+
+impl Qwen3SsmLayer {
+    #[inline]
+    pub(crate) fn active_loop_lora(&self) -> Option<&crate::loop_adapter::SsmPassLora> {
+        let pass = crate::loop_adapter::active_loop_pass();
+        self.loop_loras.get(pass).and_then(Option::as_deref)
+    }
+
+    #[inline]
+    pub(crate) fn active_in_proj_ba(&self) -> &DenseWeight {
+        let pass = crate::loop_adapter::active_loop_pass();
+        self.loop_ba_per_pass
+            .get(pass)
+            .and_then(Option::as_ref)
+            .unwrap_or(&self.ssm.in_proj_ba)
+    }
+
+    #[inline]
+    pub(crate) fn has_custom_loop_ba(&self) -> bool {
+        let pass = crate::loop_adapter::active_loop_pass();
+        self.loop_ba_per_pass
+            .get(pass)
+            .and_then(Option::as_ref)
+            .is_some()
+    }
+
+    #[inline]
+    pub(crate) const fn base_in_proj_ba(&self) -> DenseWeight {
+        self.ssm.in_proj_ba
+    }
+
+    pub(crate) fn set_loop_loras(
+        &mut self,
+        ssm_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::SsmPassLora>>>,
+        ba_per_pass: Vec<Option<DenseWeight>>,
+        moe_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::MoePassLora>>>,
+    ) {
+        self.loop_loras = ssm_loras;
+        self.loop_ba_per_pass = ba_per_pass;
+        self.ffn.set_loop_loras(moe_loras);
+    }
+}
 
 // ── Sub-modules ───────────────────────────────────────────────────────────
 mod act_e4m3_arena;
@@ -631,6 +675,14 @@ pub(crate) fn ssm_profile_record(ns: u64) {
 
 // ── TransformerLayer impl (delegates to per-file inherent _inner methods) ──
 impl TransformerLayer for Qwen3SsmLayer {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn qwen4_batch_verify_lane_ranges(
         &self,
         slot_idx: usize,

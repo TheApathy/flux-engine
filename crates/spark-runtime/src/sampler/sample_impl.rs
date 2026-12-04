@@ -172,7 +172,7 @@ pub(super) fn sample_seeded_impl(
 pub fn sampling_uniform_from_seed(seed: u64) -> f32 {
     use rand::{Rng as _, SeedableRng as _};
 
-    rand::rngs::StdRng::seed_from_u64(seed).r#gen::<f32>()
+    rand::rngs::StdRng::seed_from_u64(seed).random::<f32>()
 }
 
 /// Return `count` sequential `f32` draws from ordinary decode's seeded RNG.
@@ -184,7 +184,7 @@ pub fn sampling_uniforms_from_seed(seed: u64, count: usize) -> Vec<f32> {
     use rand::{Rng as _, SeedableRng as _};
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
-    (0..count).map(|_| rng.r#gen::<f32>()).collect()
+    (0..count).map(|_| rng.random::<f32>()).collect()
 }
 
 fn sample_gumbel_from_seeded_args(

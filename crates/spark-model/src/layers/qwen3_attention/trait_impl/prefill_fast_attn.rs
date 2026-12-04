@@ -328,6 +328,11 @@ impl Qwen3AttentionLayer {
             }
         }
         drop(qkv_pad_guard);
+        if let Some(lora) = self.active_loop_lora()
+            && mode == QkvProjMode::All
+        {
+            lora.add_strided_qkv(normed, qkv, rows, q_proj_dim, kv_dim, row_stride, stream)?;
+        }
         let eps = ctx.config.rms_norm_eps as f32;
         if norms && mode == QkvProjMode::All && !self.attn.q_norm.weight.is_null() {
             qwen4_fast_proj::qk_norm_strided(
@@ -839,6 +844,9 @@ impl Qwen3AttentionLayer {
             stream,
         )?;
         drop(oproj_pad_guard);
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_o(raw_outputs, packed_inputs, num_tokens, stream)?;
+        }
         drop(qsa_e4m3_out_arm);
         drop(oproj_amax_arm);
         mark("proj_o", stream);
@@ -1210,6 +1218,7 @@ impl Qwen3AttentionLayer {
             && !self.attn.o_proj.weight.is_null()
             && !self.attn.o_proj.weight_scale.is_null()
             && self.attn.o_proj.weight_scale_2.is_finite()
+            && self.active_loop_lora().is_none()
             && !crate::layers::qwen4_hyper::batched_verify_tc_dense_scope_active()
             && crate::layers::qwen4_qsa::prefill_fp8::e4m3_out()?;
         let qsa_e4m3_out_arm = if qsa_e4m3_out_on {
@@ -1461,6 +1470,9 @@ impl Qwen3AttentionLayer {
             stream,
         )?;
         drop(oproj_pad_guard);
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_o(raw_outputs, packed_inputs, num_tokens, stream)?;
+        }
         drop(qsa_e4m3_out_arm);
         drop(oproj_amax_arm);
         mark("proj_o", stream);

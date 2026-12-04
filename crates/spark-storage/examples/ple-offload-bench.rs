@@ -38,7 +38,7 @@ fn main() -> Result<()> {
     let mut checksum = 0u64;
     for _ in 0..iterations {
         let selections: Vec<(usize, usize)> = (0..16)
-            .map(|_| (rng.gen_range(0..128), rng.gen_range(0..2_500_012)))
+            .map(|_| (rng.random_range(0..128), rng.random_range(0..2_500_012)))
             .collect();
         let start = Instant::now();
         let rows = reader.read_rows(&selections)?;

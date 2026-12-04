@@ -248,6 +248,15 @@ impl MoeLayer {
             top_k,
             stream,
         )?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_shared_gate_up(
+                expert_input,
+                shared_gate_scratch,
+                shared_up_scratch,
+                1,
+                stream,
+            )?;
+        }
         ops::moe_expert_silu_down_shared_t_shape(
             ctx.gpu,
             silu_down_k,
@@ -269,6 +278,21 @@ impl MoeLayer {
             top_k,
             stream,
         )?;
+        if let Some(lora) = self.active_loop_lora()
+            && self.weights.shared_bf16.is_none()
+            && shared_fp8.is_none()
+        {
+            ops::silu_mul(
+                ctx.gpu,
+                self.moe_act_mul,
+                shared_gate_scratch,
+                shared_up_scratch,
+                shared_gate_scratch,
+                inter,
+                stream,
+            )?;
+            lora.add_shared_down(shared_gate_scratch, shared_out, 1, stream)?;
+        }
         // `ATLAS_QWEN4_SHARED_BF16=1`: the fused kernels above write ZERO to
         // `shared_out` whenever the shared pointer table is null
         // (`moe_shared_expert_fused_t.cu:77-80,87-90,188-192`,

@@ -228,6 +228,9 @@ impl Qwen3AttentionLayer {
                 stream,
             )?;
         }
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_o(attn_out, o_out, n as usize, stream)?;
+        }
         Ok(o_out)
     }
 }

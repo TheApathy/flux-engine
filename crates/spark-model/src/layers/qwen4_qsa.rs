@@ -1603,6 +1603,14 @@ impl Qwen4QsaIndexer {
         Ok(())
     }
 
+    pub(crate) fn clone_aliasing_weights(
+        &self,
+        gpu: &dyn GpuBackend,
+        config: &atlas_core::config::ModelConfig,
+    ) -> Result<Self> {
+        Self::new(self.index_qk_proj, self.q_norm, self.k_norm, gpu, config)
+    }
+
     pub fn new(
         index_qk_proj: DenseWeight,
         q_norm: DenseWeight,

@@ -125,7 +125,7 @@
       "admission": "exact",
       "qualified": true,
       "launcher_default": true,
-      "capture_mode": "qwen4_hc_mean"
+      "capture_mode": "qwen4_layer_attn_hc"
     }
   ]
 }

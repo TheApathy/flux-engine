@@ -115,6 +115,14 @@ pub(super) fn gemma4_diag_enabled() -> bool {
 }
 
 impl TransformerLayer for Qwen3AttentionLayer {
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn qwen4_attn_hyper(&self) -> Option<&crate::layers::qwen4_hyper::Qwen4HyperConnection> {
         self.qwen4_attn_hyper.as_ref()
     }

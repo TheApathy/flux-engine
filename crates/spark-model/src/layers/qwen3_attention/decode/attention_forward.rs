@@ -752,6 +752,14 @@ impl Qwen3AttentionLayer {
         }
 
         if preprojected_qkv.is_none() {
+            if let Some(lora) = self.active_loop_lora() {
+                let q_stride = if self.gated {
+                    (nq * hd * 2) as usize
+                } else {
+                    (nq * hd) as usize
+                };
+                lora.add_q(normed, q_out, 1, q_stride, stream)?;
+            }
             self.attention_forward_kv(normed, k_out, v_out, nkv, hd, h, ctx, stream)?;
 
             // Q/K RMS norms — three mutually-exclusive paths:

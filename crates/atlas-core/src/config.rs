@@ -518,6 +518,8 @@ pub struct ModelConfig {
     pub deepseek_vision: Option<DeepSeekVisionConfig>,
     #[serde(default)]
     pub adapter_max_rank: usize,
+    #[serde(skip)]
+    pub loop_config: Option<LoopAdapterConfig>,
 }
 
 /// Advertised weight-quantization layout, as declared in the HF
@@ -843,6 +845,8 @@ pub(crate) fn default_conv_kernel() -> usize {
 mod dispatch;
 mod factory;
 mod glm5_next;
+pub mod loop_adapter;
+pub use loop_adapter::{CkptFinalMetadataV3, LoopAdapterConfig, LoopCdMode, LoopCdRef};
 mod methods;
 mod parsers;
 #[cfg(test)]

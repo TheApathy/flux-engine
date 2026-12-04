@@ -166,15 +166,7 @@ pub fn write_at(path: &Path, token: &str) -> Result<()> {
     Ok(())
 }
 
-/// Constant-time token comparison.
+/// Constant-time token comparison via per-process HMAC-SHA256 (`crate::auth::ct_eq`).
 pub fn matches(expected: &str, presented: &[u8]) -> bool {
-    let expected = expected.as_bytes();
-    if expected.len() != presented.len() {
-        return false;
-    }
-    expected
-        .iter()
-        .zip(presented)
-        .fold(0u8, |acc, (a, b)| acc | (a ^ b))
-        == 0
+    crate::auth::ct_eq(expected.as_bytes(), presented) == 1
 }

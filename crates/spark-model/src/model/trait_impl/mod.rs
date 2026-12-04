@@ -35,6 +35,9 @@ mod decode_serial_batch;
 pub(crate) mod device_topk;
 mod ep_misc;
 mod k1_stage_capture;
+mod loop_forward;
+mod loop_prefill;
+mod loop_verify;
 mod meta;
 pub(crate) mod mixed_qwen4_piggyback;
 mod mixed_scratch;
@@ -363,6 +366,9 @@ impl Model for TransformerModel {
         crate::model::verify_failure::check()?;
         self.try_drain_dflash_early_stage1()?;
         self.begin_verify_frame(seq, tokens.len())?;
+        if self.loop_runtime.is_some() {
+            return self.decode_verify_looped(tokens, seq, stream);
+        }
         self.decode_verify_dispatch(tokens, seq, stream)
     }
     fn checkpoint_ssm_states(&self, seq: &mut SequenceState) -> Result<()> {
@@ -493,6 +499,10 @@ impl Model for TransformerModel {
         self.try_drain_dflash_early_stage1()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
+        if self.loop_runtime.is_some() {
+            let v = self.decode_verify_looped(tokens, seq, _stream)?;
+            return Ok([v[0], v[1]]);
+        }
         self.decode_verify_graphed_dispatch(tokens, seq, _stream)
     }
     fn decode_verify_graphed_k3(
@@ -505,6 +515,10 @@ impl Model for TransformerModel {
         self.try_drain_dflash_early_stage1()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
+        if self.loop_runtime.is_some() {
+            let v = self.decode_verify_looped(tokens, seq, _stream)?;
+            return Ok([v[0], v[1], v[2]]);
+        }
         self.decode_verify_graphed_k3_dispatch(tokens, seq, _stream)
     }
     fn decode_verify_k3_batched_csk(
@@ -563,6 +577,10 @@ impl Model for TransformerModel {
         self.try_drain_dflash_early_stage1()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
+        if self.loop_runtime.is_some() {
+            let v = self.decode_verify_looped(tokens, seq, _stream)?;
+            return Ok([v[0], v[1], v[2], v[3]]);
+        }
         self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream)
     }
     fn decode_verify_dflash_batched(
@@ -621,7 +639,7 @@ impl Model for TransformerModel {
             .map(|_| ())
     }
     fn qwen4_batched_k5_armed(&self) -> bool {
-        self.qwen4_cross_seq_staging.is_some()
+        self.qwen4_cross_seq_staging.is_some() && self.loop_runtime.is_none()
     }
     fn save_hidden_for_mtp_sequence_in_frame(
         &self,
@@ -659,6 +677,10 @@ impl Model for TransformerModel {
         crate::model::verify_failure::check()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
+        if self.loop_runtime.is_some() {
+            self.try_drain_dflash_early_stage1()?;
+            return self.decode_verify_looped(tokens, seq, _stream);
+        }
         self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream)
     }
     fn k1_stage_diag_requested(&self, pre_verify_len: usize, tokens: &[u32]) -> Result<bool> {

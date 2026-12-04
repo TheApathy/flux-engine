@@ -41,8 +41,8 @@ impl ModelConfig {
         }
     }
 
-    /// Number of full attention layers.
-    pub fn num_attention_layers(&self) -> usize {
+    /// Physical full-attention layers in the unlooped trunk (`0..num_hidden_layers`).
+    pub fn base_num_attention_layers(&self) -> usize {
         if !self.layer_types.is_empty() {
             self.layer_types
                 .iter()
@@ -55,16 +55,57 @@ impl ModelConfig {
         }
     }
 
-    /// Number of SSM (linear attention) layers.
-    pub fn num_ssm_layers(&self) -> usize {
+    /// Physical SSM (linear attention) layers in the unlooped trunk (`0..num_hidden_layers`).
+    pub fn base_num_ssm_layers(&self) -> usize {
         if !self.layer_types.is_empty() {
             self.layer_types
                 .iter()
                 .filter(|t| **t == LayerType::LinearAttention)
                 .count()
         } else {
-            self.num_hidden_layers - self.num_attention_layers()
+            self.num_hidden_layers - self.base_num_attention_layers()
         }
+    }
+
+    /// Number of full attention layers, including extra latent core passes when `loop_config` has `T > 1`.
+    pub fn num_attention_layers(&self) -> usize {
+        let base = self.base_num_attention_layers();
+        let Some(ref loop_cfg) = self.loop_config else {
+            return base;
+        };
+        let extra = loop_cfg.extra_passes();
+        if extra == 0 {
+            return base;
+        }
+        let core_attn = (loop_cfg.core_start..loop_cfg.core_end)
+            .filter(|&i| self.layer_type(i) == LayerType::FullAttention)
+            .count();
+        base + extra * core_attn
+    }
+
+    /// Number of SSM (linear attention) layers, including extra latent core passes when `loop_config` has `T > 1`.
+    pub fn num_ssm_layers(&self) -> usize {
+        let base = self.base_num_ssm_layers();
+        let Some(ref loop_cfg) = self.loop_config else {
+            return base;
+        };
+        let extra = loop_cfg.extra_passes();
+        if extra == 0 {
+            return base;
+        }
+        let core_ssm = (loop_cfg.core_start..loop_cfg.core_end)
+            .filter(|&i| self.layer_type(i) == LayerType::LinearAttention)
+            .count();
+        base + extra * core_ssm
+    }
+
+    /// Zero-based decoder layer index receiving `qwen4_ple` injection (1-indexed in `ple_layer_ids`).
+    #[must_use]
+    pub fn qwen4_ple_target_layer(&self) -> Option<usize> {
+        self.ple_layer_ids
+            .first()
+            .copied()
+            .and_then(|id| id.checked_sub(1))
     }
 
     /// Rotary embedding dimension.

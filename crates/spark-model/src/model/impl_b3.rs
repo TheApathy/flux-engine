@@ -901,6 +901,10 @@ impl TransformerModel {
         let append = dstate
             .ctx_ring_state()?
             .plan_append_at(chunk_start, proc_count)?;
+        if append.write.spans().is_empty() {
+            return Ok(());
+        }
+        crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
         let capture_count = proc_count;
         let source_stride;
         let mut src_linear_base = 0usize;
@@ -958,15 +962,53 @@ impl TransformerModel {
                         )
                     })?;
                 source_stride = h;
-                mixer.mix_only_rows_nvfp4(
-                    self.buffers.hidden_states(),
-                    capture_count,
-                    self.buffers.norm_output(),
-                    &self.buffers,
-                    self.gpu.as_ref(),
-                    self.config.rms_norm_eps as f32,
-                    stream,
-                )?
+                let out = self.buffers.norm_output();
+                let hyper_row_bytes = self
+                    .config
+                    .residual_width()
+                    .checked_mul(bf16)
+                    .ok_or_else(|| anyhow::anyhow!("Qwen4LayerAttnHc hyper row bytes overflow"))?;
+                let out_row_bytes = h
+                    .checked_mul(bf16)
+                    .ok_or_else(|| anyhow::anyhow!("Qwen4LayerAttnHc output row bytes overflow"))?;
+                let (linear_base, slices) = plan_hc_mean_slices(append.write.spans())?;
+                src_linear_base = linear_base;
+                for slice in &slices {
+                    let slice_end = slice
+                        .src_linear_row
+                        .checked_add(slice.row_count)
+                        .ok_or_else(|| anyhow::anyhow!("Qwen4LayerAttnHc slice end overflow"))?;
+                    anyhow::ensure!(
+                        slice_end <= proc_count,
+                        "Qwen4LayerAttnHc slice [{}..{slice_end}) exceeds proc_count={proc_count}",
+                        slice.src_linear_row
+                    );
+                    let hyper_off = slice
+                        .src_linear_row
+                        .checked_mul(hyper_row_bytes)
+                        .ok_or_else(|| anyhow::anyhow!("Qwen4LayerAttnHc hyper offset overflow"))?;
+                    let dst_off = slice
+                        .dst_row
+                        .checked_mul(out_row_bytes)
+                        .ok_or_else(|| anyhow::anyhow!("Qwen4LayerAttnHc dst offset overflow"))?;
+                    mixer.mix_only_prefill_tc(
+                        self.buffers.hidden_states().offset(hyper_off),
+                        self.buffers.residual(),
+                        out.offset(dst_off),
+                        slice.row_count,
+                        &self.buffers,
+                        self.gpu.as_ref(),
+                        self.config.rms_norm_eps as f32,
+                        stream,
+                    )?;
+                    self.apply_dflash_bridge_if_any(
+                        layer_idx,
+                        out.offset(dst_off),
+                        slice.row_count,
+                        stream,
+                    )?;
+                }
+                out
             }
             DflashCaptureMode::Qwen4HcMean => {
                 source_stride = h;
@@ -987,7 +1029,7 @@ impl TransformerModel {
                     .ok_or_else(|| anyhow::anyhow!("Qwen4HcMean output row bytes overflow"))?;
                 let (linear_base, slices) = plan_hc_mean_slices(append.write.spans())?;
                 src_linear_base = linear_base;
-                for slice in slices {
+                for slice in &slices {
                     let slice_end = slice
                         .src_linear_row
                         .checked_add(slice.row_count)
@@ -1012,10 +1054,22 @@ impl TransformerModel {
                         h,
                         stream,
                     )?;
+                    self.apply_dflash_bridge_if_any(
+                        layer_idx,
+                        out.offset(dst_off),
+                        slice.row_count,
+                        stream,
+                    )?;
                 }
                 out
             }
         };
+        if matches!(
+            self.dflash_capture_mode,
+            DflashCaptureMode::Qwen4HyperProjected
+        ) {
+            self.apply_dflash_bridge_if_any(layer_idx, src_base, capture_count, stream)?;
+        }
         let strided =
             crate::layers::dflash_capture_strided_enabled() && self.strided_copy_rows_kernel.0 != 0;
         for span in append.write.spans() {
@@ -2122,6 +2176,7 @@ impl TransformerModel {
         let dst_off = token_idx * n_capture * h * bf16 + slot * h * bf16;
         let dst_slot = dst.offset(dst_off);
         self.gpu.copy_d2d_async(src, dst_slot, h * bf16, stream)?;
+        self.apply_dflash_bridge_if_any(layer_idx, dst_slot, 1, stream)?;
         if std::env::var("ATLAS_PROPOSE_PROBE").ok().as_deref() == Some("1") {
             tracing::info!(
                 "try_dflash_capture: layer_idx={} token_idx={} slot={} dst_off={} h={}",
@@ -2260,6 +2315,9 @@ impl TransformerModel {
                 (out, h)
             }
         };
+        if !matches!(self.dflash_capture_mode, DflashCaptureMode::ResidualSlice) {
+            self.apply_dflash_bridge_if_any(layer_idx, src_base, k, stream)?;
+        }
         let row_bytes = h * bf16;
         let dst_base = dst.offset(slot * row_bytes);
         let src_stride_bytes = src_stride * bf16;

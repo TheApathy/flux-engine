@@ -160,6 +160,9 @@ impl Qwen3AttentionLayer {
             ctx,
             stream,
         )?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_q(normed, qg_out, n as usize, q_proj_dim, stream)?;
+        }
 
         if dual_kv {
             ops::w4a16_gemm_pipe_dual(
@@ -177,11 +180,17 @@ impl Qwen3AttentionLayer {
                 stream,
             )?;
             super::mark_prefill_kv_dual_paged_engaged();
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_kv(normed, k_contiguous, v_contiguous, n as usize, stream)?;
+            }
             return Ok(());
         }
         self.prefill_one_proj(Proj::K, normed, k_contiguous, n, nkv * hd, h, ctx, stream)?;
 
         self.prefill_one_proj(Proj::V, normed, v_contiguous, n, nkv * hd, h, ctx, stream)?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_kv(normed, k_contiguous, v_contiguous, n as usize, stream)?;
+        }
         Ok(())
     }
 

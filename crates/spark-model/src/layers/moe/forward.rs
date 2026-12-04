@@ -126,6 +126,9 @@ impl MoeLayer {
                     )
                 }
             })?;
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_router(router_in, gate_logits, 1, stream)?;
+            }
 
             prof!("topk", {
                 if let Some(bias) = self.correction_bias_dev {

@@ -27,6 +27,7 @@ pub mod gatesight;
 mod gpu_lifetime;
 pub mod layer;
 pub mod layers;
+pub mod loop_adapter;
 pub mod memlean;
 pub mod mistral_loader;
 pub mod model;

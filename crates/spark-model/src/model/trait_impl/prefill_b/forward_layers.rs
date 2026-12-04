@@ -96,7 +96,8 @@ impl TransformerModel {
         // instead of the prefill path. Decode uses GEMV kernels optimized for M=1
         // and the decode MoE path, which is ~7x faster per layer than the prefill
         // GEMM path for a single token (0.7ms/layer vs 5ms/layer).
-        let use_decode_path = proc_count == 1 && effective_seq_len_start > 0;
+        let use_decode_path =
+            proc_count == 1 && effective_seq_len_start > 0 && self.loop_runtime.is_none();
         let prefill_receipt = if use_decode_path {
             None
         } else {
@@ -123,6 +124,7 @@ impl TransformerModel {
         // one MoE pass per layer over all proc_count rows.
         let mixer_rows = crate::layers::qwen4_prefill_moe::mixer_rows();
         let expert_major = !use_decode_path
+            && self.loop_runtime.is_none()
             && crate::layers::qwen4_prefill_moe::expert_major_selected()
             && proc_count > mixer_rows;
         if expert_major {
@@ -166,288 +168,315 @@ impl TransformerModel {
             .as_ref()
             .is_some_and(|ple| ple.prefill_batch_active(ple_batch_env.ok().as_deref()));
         self.pp_stage_enter(hidden, proc_count, stream)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            if i == 1
-                && let Some(ple) = &self.qwen4_ple
-            {
-                crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
-                let row_bytes = self.config.residual_width() * 2;
-                let end = effective_seq_len_start
-                    .saturating_add(proc_count)
-                    .min(tokens.len());
-                let prior = &tokens[..effective_seq_len_start.min(tokens.len())];
-                let current = &tokens[effective_seq_len_start..end];
-                anyhow::ensure!(
-                    current.len() == proc_count,
-                    "Qwen4 PLE chunk extent {} != proc_count {proc_count}",
-                    current.len()
-                );
-                if ple_prefill_batch {
-                    ple.forward_prefill(
-                        current,
-                        prior,
+        if let Some(ref rt) = self.loop_runtime {
+            let end = effective_seq_len_start
+                .saturating_add(proc_count)
+                .min(tokens.len());
+            let current = &tokens[effective_seq_len_start..end];
+            let _ = self.prefill_qwen4_looped_layers(
+                rt,
+                tokens,
+                current,
+                hidden,
+                residual,
+                proc_count,
+                effective_seq_len_start,
+                layer_kv_write_start,
+                seq,
+                kv_cache,
+                &ctx,
+                ple_prefetch.take(),
+                stream,
+            )?;
+        } else {
+            for (i, layer) in self.layers.iter().enumerate() {
+                if i == 1
+                    && let Some(ple) = &self.qwen4_ple
+                {
+                    crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
+                    let row_bytes = self.config.residual_width() * 2;
+                    let end = effective_seq_len_start
+                        .saturating_add(proc_count)
+                        .min(tokens.len());
+                    let prior = &tokens[..effective_seq_len_start.min(tokens.len())];
+                    let current = &tokens[effective_seq_len_start..end];
+                    anyhow::ensure!(
+                        current.len() == proc_count,
+                        "Qwen4 PLE chunk extent {} != proc_count {proc_count}",
+                        current.len()
+                    );
+                    if ple_prefill_batch {
+                        ple.forward_prefill(
+                            current,
+                            prior,
+                            hidden,
+                            seq.slot_idx,
+                            effective_seq_len_start == 0,
+                            self.gpu.as_ref(),
+                            stream,
+                            ple_prefetch.take(),
+                        )?;
+                    } else {
+                        let mut history = prior.to_vec();
+                        for (row, &token) in current.iter().enumerate() {
+                            ple.forward_token(
+                                token,
+                                &history,
+                                hidden.offset(row * row_bytes),
+                                seq.slot_idx,
+                                effective_seq_len_start == 0 && row == 0,
+                                self.gpu.as_ref(),
+                                stream,
+                            )?;
+                            history.push(token);
+                        }
+                    }
+                    ple.capture_post_prefill_parity(
                         hidden,
+                        tokens,
+                        prior,
+                        current,
+                        effective_seq_len_start,
                         seq.slot_idx,
                         effective_seq_len_start == 0,
                         self.gpu.as_ref(),
                         stream,
-                        ple_prefetch.take(),
                     )?;
-                } else {
-                    let mut history = prior.to_vec();
-                    for (row, &token) in current.iter().enumerate() {
-                        ple.forward_token(
-                            token,
-                            &history,
-                            hidden.offset(row * row_bytes),
-                            seq.slot_idx,
-                            effective_seq_len_start == 0 && row == 0,
-                            self.gpu.as_ref(),
-                            stream,
-                        )?;
-                        history.push(token);
-                    }
                 }
-                ple.capture_post_prefill_parity(
-                    hidden,
-                    tokens,
-                    prior,
-                    current,
+                // Layer 1 has already consumed this chunk's PLE read; launch next
+                // chunk's cross-chunk PLE prefetch at layer 2 so all remaining 46
+                // layers (~2.2-2.6s) hide NVMe I/O variance instead of only 8.
+                let prefetch_layer = if self.layers.len() > 2 { 2 } else { 0 };
+                if i == prefetch_layer
+                    && ple_prefill_batch
+                    && let Some(ple) = &self.qwen4_ple
+                {
+                    self.begin_cross_chunk_ple_prefetch(
+                        ple,
+                        tokens,
+                        seq.slot_idx,
+                        chunk_start,
+                        chunk_len,
+                        cross_chunk_ple_prefetch_admitted,
+                    )?;
+                }
+                let lt0 = if profile_now {
+                    self.gpu.synchronize(stream)?;
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                if stages {
+                    stage_timer::set_group("");
+                    stage_timer::mark(if i == 1 { "ple" } else { "between" }, stream);
+                    stage_timer::set_group(match self.config.layer_type(i) {
+                        atlas_core::config::LayerType::FullAttention => "attn",
+                        _ => "ssm",
+                    });
+                }
+                if use_decode_path {
+                    layer
+                        .decode(
+                            hidden,
+                            residual,
+                            seq.layer_states[i].as_mut(),
+                            kv_cache,
+                            effective_seq_len_start,
+                            &mut seq.block_table,
+                            &mut seq.disk_block_ids,
+                            &mut seq.disk_last_offloaded_per_layer,
+                            &ctx,
+                            stream,
+                        )
+                        .map_err(|e| anyhow::anyhow!("Prefill-as-decode layer {i} failed: {e}"))?;
+                } else if expert_major {
+                    let row_bytes = self.config.residual_width() * fp32;
+                    let mut s = 0usize;
+                    while s < proc_count {
+                        let n = mixer_rows.min(proc_count - s);
+                        let slice_meta = AttnMetadataDev {
+                            positions: meta_base.offset(s * 4),
+                            positions_h: meta_base.offset(s * 4),
+                            positions_w: meta_base.offset(s * 4),
+                            slot: meta_base.offset(slot_offset + s * 8),
+                            ..attn_metadata
+                        };
+                        let slice_ctx = ForwardContext {
+                            attn_metadata: Some(slice_meta),
+                            ..ctx
+                        };
+                        let slice_kv_write_start = super::cached_kv_rows_in_slice(
+                            seq.cached_prefix_tokens,
+                            effective_seq_len_start + s,
+                            n,
+                        );
+                        {
+                            let _slice =
+                                crate::layers::qwen4_prefill_moe::ExpertMajorSliceGuard::enter(
+                                    mixer_rows,
+                                );
+                            layer
+                                .prefill(
+                                    hidden.offset(s * row_bytes),
+                                    residual.offset(s * row_bytes),
+                                    n,
+                                    seq.layer_states[i].as_mut(),
+                                    kv_cache,
+                                    effective_seq_len_start + s,
+                                    &mut seq.block_table,
+                                    &mut seq.disk_block_ids,
+                                    &mut seq.disk_last_offloaded_per_layer,
+                                    slice_kv_write_start,
+                                    &slice_ctx,
+                                    stream,
+                                )
+                                .map_err(|e| {
+                                    anyhow::anyhow!(
+                                        "Expert-major layer {i} mixer slice {s}+{n} failed: {e}"
+                                    )
+                                })?;
+                        }
+                        // Pending HC injections cover one slice's rows: never let them cross.
+                        crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
+                        s += n;
+                    }
+                    layer
+                        .qwen4_prefill_finish_moe(hidden, residual, proc_count, &ctx, stream)
+                        .map_err(|e| anyhow::anyhow!("Expert-major layer {i} MoE failed: {e}"))?;
+                    crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
+                } else {
+                    use crate::layers::qwen4_prefill_moe::last_layer_crop::CropGuard;
+                    let _crop = last_layer_crop
+                        .filter(|_| i + 1 == self.layers.len())
+                        .map(CropGuard::enter);
+                    layer
+                        .prefill(
+                            hidden,
+                            residual,
+                            proc_count,
+                            seq.layer_states[i].as_mut(),
+                            kv_cache,
+                            effective_seq_len_start,
+                            &mut seq.block_table,
+                            &mut seq.disk_block_ids,
+                            &mut seq.disk_last_offloaded_per_layer,
+                            layer_kv_write_start,
+                            &ctx,
+                            stream,
+                        )
+                        .map_err(|e| anyhow::anyhow!("Prefill chunk layer {i} failed: {e}"))?;
+                }
+                if stages {
+                    stage_timer::mark("tail", stream);
+                }
+                if super::prefill_sync_diag() >= 2 {
+                    self.gpu.synchronize_device()?;
+                }
+                if readers_every_layer {
+                    crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
+                }
+                // DFlash chunked-prefill capture (flushes `pending` internally only when spans are non-empty).
+                self.try_dflash_prefill_capture_layer(
+                    seq,
+                    i,
                     effective_seq_len_start,
-                    seq.slot_idx,
-                    effective_seq_len_start == 0,
-                    self.gpu.as_ref(),
+                    proc_count,
                     stream,
                 )?;
-            }
-            // Layer 1 has already consumed this chunk's PLE read; launch next
-            // chunk's cross-chunk PLE prefetch at layer 2 so all remaining 46
-            // layers (~2.2-2.6s) hide NVMe I/O variance instead of only 8.
-            let prefetch_layer = if self.layers.len() > 2 { 2 } else { 0 };
-            if i == prefetch_layer
-                && ple_prefill_batch
-                && let Some(ple) = &self.qwen4_ple
-            {
-                self.begin_cross_chunk_ple_prefetch(
-                    ple,
-                    tokens,
-                    seq.slot_idx,
-                    chunk_start,
-                    chunk_len,
-                    cross_chunk_ple_prefetch_admitted,
-                )?;
-            }
-            let lt0 = if profile_now {
-                self.gpu.synchronize(stream)?;
-                Some(std::time::Instant::now())
-            } else {
-                None
-            };
-            if stages {
-                stage_timer::set_group("");
-                stage_timer::mark(if i == 1 { "ple" } else { "between" }, stream);
-                stage_timer::set_group(match self.config.layer_type(i) {
-                    atlas_core::config::LayerType::FullAttention => "attn",
-                    _ => "ssm",
-                });
-            }
-            if use_decode_path {
-                layer
-                    .decode(
-                        hidden,
-                        residual,
-                        seq.layer_states[i].as_mut(),
-                        kv_cache,
-                        effective_seq_len_start,
-                        &mut seq.block_table,
-                        &mut seq.disk_block_ids,
-                        &mut seq.disk_last_offloaded_per_layer,
-                        &ctx,
-                        stream,
-                    )
-                    .map_err(|e| anyhow::anyhow!("Prefill-as-decode layer {i} failed: {e}"))?;
-            } else if expert_major {
-                let row_bytes = self.config.residual_width() * fp32;
-                let mut s = 0usize;
-                while s < proc_count {
-                    let n = mixer_rows.min(proc_count - s);
-                    let slice_meta = AttnMetadataDev {
-                        positions: meta_base.offset(s * 4),
-                        positions_h: meta_base.offset(s * 4),
-                        positions_w: meta_base.offset(s * 4),
-                        slot: meta_base.offset(slot_offset + s * 8),
-                        ..attn_metadata
+                if let Some(lt0) = lt0 {
+                    self.gpu.synchronize(stream)?;
+                    layer_times.push(lt0.elapsed().as_micros());
+                }
+                // MLA diagnostic: per-layer hidden norm for Mistral (once per session)
+                static CHUNK_DIAG_DONE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if profile_now
+                    && self.config.model_type == "mistral"
+                    && !CHUNK_DIAG_DONE.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.gpu.synchronize(stream)?;
+                    let rw = self.config.residual_width();
+                    let last_offset = (proc_count - 1) * rw * fp32;
+                    let norm_res = if fp32 == 4 {
+                        self.readback_f32(hidden.offset(last_offset), rw)
+                            .map(|(_, norm)| norm)
+                    } else {
+                        self.readback_bf16(hidden.offset(last_offset), rw)
+                            .map(|(_, norm)| norm)
                     };
-                    let slice_ctx = ForwardContext {
-                        attn_metadata: Some(slice_meta),
-                        ..ctx
-                    };
-                    let slice_kv_write_start = super::cached_kv_rows_in_slice(
-                        seq.cached_prefix_tokens,
-                        effective_seq_len_start + s,
-                        n,
-                    );
-                    {
-                        let _slice = crate::layers::qwen4_prefill_moe::ExpertMajorSliceGuard::enter(
-                            mixer_rows,
+                    if let Ok(norm) = norm_res {
+                        tracing::info!(
+                            "LAYER_NORM L{i}/{}: hidden_norm={norm:.4}",
+                            self.layers.len()
                         );
-                        layer
-                            .prefill(
-                                hidden.offset(s * row_bytes),
-                                residual.offset(s * row_bytes),
-                                n,
-                                seq.layer_states[i].as_mut(),
-                                kv_cache,
-                                effective_seq_len_start + s,
-                                &mut seq.block_table,
-                                &mut seq.disk_block_ids,
-                                &mut seq.disk_last_offloaded_per_layer,
-                                slice_kv_write_start,
-                                &slice_ctx,
-                                stream,
-                            )
-                            .map_err(|e| {
-                                anyhow::anyhow!(
-                                    "Expert-major layer {i} mixer slice {s}+{n} failed: {e}"
-                                )
-                            })?;
+                        if i == self.layers.len() - 1 {
+                            CHUNK_DIAG_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
-                    // Pending HC injections cover one slice's rows: never let them cross.
-                    crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
-                    s += n;
                 }
-                layer
-                    .qwen4_prefill_finish_moe(hidden, residual, proc_count, &ctx, stream)
-                    .map_err(|e| anyhow::anyhow!("Expert-major layer {i} MoE failed: {e}"))?;
-                crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
-            } else {
-                use crate::layers::qwen4_prefill_moe::last_layer_crop::CropGuard;
-                let _crop = last_layer_crop
-                    .filter(|_| i + 1 == self.layers.len())
-                    .map(CropGuard::enter);
-                layer
-                    .prefill(
-                        hidden,
-                        residual,
-                        proc_count,
-                        seq.layer_states[i].as_mut(),
-                        kv_cache,
-                        effective_seq_len_start,
-                        &mut seq.block_table,
-                        &mut seq.disk_block_ids,
-                        &mut seq.disk_last_offloaded_per_layer,
-                        layer_kv_write_start,
-                        &ctx,
-                        stream,
-                    )
-                    .map_err(|e| anyhow::anyhow!("Prefill chunk layer {i} failed: {e}"))?;
-            }
-            if stages {
-                stage_timer::mark("tail", stream);
-            }
-            if super::prefill_sync_diag() >= 2 {
-                self.gpu.synchronize_device()?;
-            }
-            if readers_every_layer || self.dflash_capture_layers.contains(&i) {
-                crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
-            }
-            // DFlash chunked-prefill capture.
-            self.try_dflash_prefill_capture_layer(
-                seq,
-                i,
-                effective_seq_len_start,
-                proc_count,
-                stream,
-            )?;
-            if let Some(lt0) = lt0 {
-                self.gpu.synchronize(stream)?;
-                layer_times.push(lt0.elapsed().as_micros());
-            }
-            // MLA diagnostic: per-layer hidden norm for Mistral (once per session)
-            static CHUNK_DIAG_DONE: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if profile_now
-                && self.config.model_type == "mistral"
-                && !CHUNK_DIAG_DONE.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                self.gpu.synchronize(stream)?;
-                let rw = self.config.residual_width();
-                let last_offset = (proc_count - 1) * rw * fp32;
-                let norm_res = if fp32 == 4 {
-                    self.readback_f32(hidden.offset(last_offset), rw)
-                        .map(|(_, norm)| norm)
-                } else {
-                    self.readback_bf16(hidden.offset(last_offset), rw)
-                        .map(|(_, norm)| norm)
-                };
-                if let Ok(norm) = norm_res {
-                    tracing::info!(
-                        "LAYER_NORM L{i}/{}: hidden_norm={norm:.4}",
-                        self.layers.len()
-                    );
+                // Diagnostic: dump hidden state norm after first 4 and last 4 layers
+                if profile_now && (i < 4 || i >= self.layers.len().saturating_sub(4)) {
+                    self.gpu.synchronize(stream)?;
+                    let rw = self.config.residual_width();
+                    let (_, norm) = if fp32 == 4 {
+                        self.readback_f32(hidden, rw.min(64))?
+                    } else {
+                        self.readback_bf16(hidden, rw.min(64))?
+                    };
+                    tracing::info!("L{i} hidden[0] norm={norm:.4}");
+                }
+                // Per-layer numerical-divergence dump (env-gated, zero overhead when
+                // unset). `ATLAS_NEMO_DUMP=<dir>` writes the LAST token's full
+                // post-layer residual-stream hidden vector for every layer as
+                // headerless little-endian f32: `<dir>/atlas_L{i}.bin`. Overwrites
+                // on every call so the final chunk's last token wins (methodology
+                // §3 gotcha #5). Compared 1:1 against the HF CPU/GPU oracle.
+                if is_last_chunk
+                    && let Ok(dir) = std::env::var("ATLAS_NEMO_DUMP")
+                    && !dir.is_empty()
+                {
+                    self.gpu.synchronize(stream)?;
+                    // Rows of the residual stream are residual_width() wide (4*h for
+                    // the Qwen4 hyperconnection models); dump the whole last row.
+                    let rw = self.config.residual_width();
+                    let last_start = (proc_count - 1) * rw;
+                    let (vals, _) = if self.config.use_fp32_residual() {
+                        self.readback_f32(hidden.offset(last_start * fp32), rw)?
+                    } else {
+                        self.readback_bf16(hidden.offset(last_start * fp32), rw)?
+                    };
+                    let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+                    std::fs::create_dir_all(&dir).ok();
+                    let path = std::path::Path::new(&dir).join(format!("atlas_L{i}.bin"));
+                    std::fs::write(&path, &bytes).ok();
                     if i == self.layers.len() - 1 {
-                        CHUNK_DIAG_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        tracing::info!(
+                            "ATLAS_NEMO_DUMP: wrote {} per-layer hidden \
+                         vectors ({rw} f32 each) to {dir}",
+                            self.layers.len()
+                        );
                     }
                 }
-            }
-            // Diagnostic: dump hidden state norm after first 4 and last 4 layers
-            if profile_now && (i < 4 || i >= self.layers.len().saturating_sub(4)) {
-                self.gpu.synchronize(stream)?;
-                let rw = self.config.residual_width();
-                let (_, norm) = if fp32 == 4 {
-                    self.readback_f32(hidden, rw.min(64))?
-                } else {
-                    self.readback_bf16(hidden, rw.min(64))?
-                };
-                tracing::info!("L{i} hidden[0] norm={norm:.4}");
-            }
-            // Per-layer numerical-divergence dump (env-gated, zero overhead when
-            // unset). `ATLAS_NEMO_DUMP=<dir>` writes the LAST token's full
-            // post-layer residual-stream hidden vector for every layer as
-            // headerless little-endian f32: `<dir>/atlas_L{i}.bin`. Overwrites
-            // on every call so the final chunk's last token wins (methodology
-            // §3 gotcha #5). Compared 1:1 against the HF CPU/GPU oracle.
-            if is_last_chunk
-                && let Ok(dir) = std::env::var("ATLAS_NEMO_DUMP")
-                && !dir.is_empty()
-            {
-                self.gpu.synchronize(stream)?;
-                // Rows of the residual stream are residual_width() wide (4*h for
-                // the Qwen4 hyperconnection models); dump the whole last row.
-                let rw = self.config.residual_width();
-                let last_start = (proc_count - 1) * rw;
-                let (vals, _) = if self.config.use_fp32_residual() {
-                    self.readback_f32(hidden.offset(last_start * fp32), rw)?
-                } else {
-                    self.readback_bf16(hidden.offset(last_start * fp32), rw)?
-                };
-                let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                std::fs::create_dir_all(&dir).ok();
-                let path = std::path::Path::new(&dir).join(format!("atlas_L{i}.bin"));
-                std::fs::write(&path, &bytes).ok();
-                if i == self.layers.len() - 1 {
-                    tracing::info!(
-                        "ATLAS_NEMO_DUMP: wrote {} per-layer hidden \
-                         vectors ({rw} f32 each) to {dir}",
-                        self.layers.len()
+                // Last-chunk diagnostic: log LAST token's hidden norm at every layer.
+                if profile_now
+                    && is_last_chunk
+                    && proc_count > 1
+                    && (chunk_start + chunk_len) > 16384
+                {
+                    self.gpu.synchronize(stream)?;
+                    let rw = self.config.residual_width();
+                    let last_start = (proc_count - 1) * rw;
+                    let (vals, norm) = if fp32 == 4 {
+                        self.readback_f32(hidden.offset(last_start * fp32), rw.min(16))?
+                    } else {
+                        self.readback_bf16(hidden.offset(last_start * fp32), rw.min(16))?
+                    };
+                    let lt = self.config.layer_type(i);
+                    tracing::warn!(
+                        "DIAG L{i} ({lt:?}) last_tok_norm={norm:.4} first2={:.4?}",
+                        &vals[..2.min(vals.len())]
                     );
                 }
-            }
-            // Last-chunk diagnostic: log LAST token's hidden norm at every layer.
-            if profile_now && is_last_chunk && proc_count > 1 && (chunk_start + chunk_len) > 16384 {
-                self.gpu.synchronize(stream)?;
-                let rw = self.config.residual_width();
-                let last_start = (proc_count - 1) * rw;
-                let (vals, norm) = if fp32 == 4 {
-                    self.readback_f32(hidden.offset(last_start * fp32), rw.min(16))?
-                } else {
-                    self.readback_bf16(hidden.offset(last_start * fp32), rw.min(16))?
-                };
-                let lt = self.config.layer_type(i);
-                tracing::warn!(
-                    "DIAG L{i} ({lt:?}) last_tok_norm={norm:.4} first2={:.4?}",
-                    &vals[..2.min(vals.len())]
-                );
             }
         }
         crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
@@ -518,6 +547,7 @@ impl TransformerModel {
         };
         let env_set = |key: &str| std::env::var(key).is_ok_and(|v| !v.is_empty());
         let reader = [
+            (self.loop_runtime.is_some(), "loop_adapter"),
             (expert_major, "expert_major"),
             (
                 dflash_reads_final_layer(&self.dflash_capture_layers, last),

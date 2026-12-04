@@ -81,10 +81,12 @@ PY
   # Ensure `.dockerignore` inside the exported bundle permits `vendor/` and `.cargo/` for `Dockerfile.offline`.
   printf "\n!vendor/\n!vendor/**\n!.cargo/\n!.cargo/**\n!OFFLINE_SOURCE_AUDIT.json\n" >> "${BUNDLE_DIR}/.dockerignore"
 
-  echo "[4/4] Re-auditing sealed offline bundle (verifying zero GPU kernel blobs)..."
+  echo "[4/4] Re-auditing sealed offline bundle (verifying zero GPU kernel blobs & supply-chain safety)..."
   python3 "${BUNDLE_DIR}/repro-kit/scripts/audit_zero_prebuilt_kernels.py" \
     --root "${BUNDLE_DIR}" \
     --json-out "${BUNDLE_DIR}/OFFLINE_SOURCE_AUDIT.json"
+  python3 "${BUNDLE_DIR}/repro-kit/scripts/audit_supply_chain_and_backdoors.py" \
+    --root "${BUNDLE_DIR}"
 
   if command -v docker >/dev/null 2>&1; then
     echo "[info] Ensuring digest-pinned upstream CUDA 13.0 & Rust 1.93.1 base layers are present locally..."

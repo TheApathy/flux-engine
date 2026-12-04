@@ -159,6 +159,7 @@ impl MoeLayer {
         use super::qwen4_prefill_compact::qwen4_moe_w4a4 as w4a4;
         if !crate::layers::qwen4_hyper::prefill_fused::mhc_w4a4_gate_enabled()
             || !crate::layers::qwen4_hyper::prefill_fused::mhc_bm64_mxfp8_enabled()
+            || self.active_loop_lora().is_some()
         {
             return Ok(None);
         }
@@ -522,6 +523,7 @@ impl MoeLayer {
                     stream,
                 )?;
             } else if qwen4_compact_active
+                && self.active_loop_lora().is_none()
                 && (super::qwen4_shared_v7::selected()
                     || crate::layers::qwen4_fakequant::current()?.moe_shared_v7)
             {
@@ -529,7 +531,7 @@ impl MoeLayer {
                 deferred_shared_w4a8 =
                     self.run_qwen4_shared_v7_prefill(input, num_tokens, ctx, stream)?;
             } else {
-                use_overlap = overlap_eligible;
+                use_overlap = overlap_eligible && self.active_loop_lora().is_none();
                 let aux = if use_overlap {
                     self.prefill_stream
                 } else {
@@ -644,6 +646,7 @@ impl MoeLayer {
                 .and_then(|c| c.wide)
                 .and_then(|w| w.w4a4_v32);
             if num_experts == 256
+                && self.active_loop_lora().is_none()
                 && self.correction_bias_dev.is_none()
                 && !super::dump::enabled()
                 && (atlas_core::device::active_sm_count() > 64 || num_tokens >= 3072)
@@ -668,7 +671,8 @@ impl MoeLayer {
                 )?
             {
                 router_topk_fused = true;
-            } else if self.correction_bias_dev.is_none()
+            } else if self.active_loop_lora().is_none()
+                && self.correction_bias_dev.is_none()
                 && !super::dump::enabled()
                 && crate::layers::qwen4_fast_proj::nvfp4::try_launch_router_w4a4_topk_512_k10(
                     ctx.gpu,
@@ -796,6 +800,9 @@ impl MoeLayer {
         }
         crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
         if !router_topk_fused {
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_router(router_in, gate_logits, n as usize, stream)?;
+            }
             super::dump::dump_gate_logits(ctx.gpu, stream, gate_logits, n, num_experts)?;
         }
         prof_step!("gate_gemm");

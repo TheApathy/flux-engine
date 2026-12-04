@@ -19,6 +19,7 @@ mod decode;
 mod helpers;
 mod init;
 mod init_kernel_dispatch;
+mod loop_clone;
 // `innerq_driver` calls the CUDA Driver API directly via `atlas_core::registry`,
 // which is itself gated on the `cuda` feature. Mirror that gate here so the
 // metal-only build of spark-model (`--no-default-features --features metal`)

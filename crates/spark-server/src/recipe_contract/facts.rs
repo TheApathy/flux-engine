@@ -22,6 +22,9 @@ pub const CLI_NUMERICS: &[&str] = &[
     "--kernel-target",
     "--mtp-vocab",
     "--mtp-quantization",
+    "--loop-adapter",
+    "--loop-passes",
+    "--loop-cd-weight",
 ];
 
 /// The serve flags the recipe constrains at startup, copied out of `ServeArgs`.

@@ -11,6 +11,7 @@ use spark_runtime::weights::{WeightDtype, WeightStore};
 use super::*;
 
 /// MoE layer weights.
+#[derive(Clone)]
 pub struct MoeWeights {
     /// Router gate: `[num_experts, hidden_size]` BF16.
     pub gate: DenseWeight,

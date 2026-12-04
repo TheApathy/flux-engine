@@ -141,3 +141,7 @@ ATLAS_GLM53_DSA_SUCCESSOR_COFETCH	NUMERICS	opt-in 1-hop non-cascading successor 
 ATLAS_SPHERE_SPARSE_ATTN	NUMERICS	opt-in clean-room SphereIndex zero-copy sparse paged decode attention (layers/ops/sphere_index.rs)
 ATLAS_SPHERE_SPARSE_PREFILL	NUMERICS	opt-in 128-token mean-query SphereIndex block-sparse continuation prefill on layers >= 2 (layers/ops/sphere_index.rs)
 ATLAS_SPHERE_RESIDENT_TOKENS	NUMERICS	active resident KV token window budget W for SphereIndex sparse attention/prefill (layers/ops/sphere_index.rs)
+ATLAS_LOOP_ADAPTER	NUMERICS	ckpt_final v3 latent-looping LoRA + DFlash bridge sidecar path (cli.rs)
+ATLAS_LOOP_PASSES	NUMERICS	number of latent core passes T over layers [core_start..core_end) (cli.rs)
+ATLAS_LOOP_CD_WEIGHT	NUMERICS	LoopCD contrast weight omega (cli.rs)
+ATLAS_LOOP_CD_MODE	NUMERICS	LoopCD contrast application mode (hidden/logits) (serve_phases/loop_adapter.rs)

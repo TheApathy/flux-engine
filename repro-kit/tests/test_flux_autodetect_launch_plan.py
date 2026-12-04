@@ -1812,3 +1812,96 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
             )
             with self.assertRaises(ValueError):
                 flux_autodetect._stage_ple_to_ram(bad_src, root / "shm" / "bad")
+
+    def test_qwen4_35b_tri_precision_and_dflash2_autopair(self):
+        base_35b = _qsa_model_info()
+        base_35b.update(
+            {
+                "name": "Qwen4-35B-A3B-NVFP4",
+                "path": "/models/Qwen4-35B-A3B-NVFP4",
+                "kernel_target": "qwen4-35b-a3b",
+                "quantization": "NVFP4",
+                "speculative": {
+                    "mode": "dflash",
+                    "drafter_path": "/models/Qwen4-35B-A3B-DFlash2",
+                    "gamma": 15,
+                    "num_drafts": 15,
+                    "native_mtp_k": 0,
+                },
+            }
+        )
+
+        def plan_for(quant, env=None, mode="auto"):
+            m = dict(base_35b)
+            m["quantization"] = quant
+            m["speculative"] = dict(base_35b["speculative"])
+            with (
+                mock.patch.dict(os.environ, env or {}, clear=True),
+                mock.patch.object(
+                    flux_autodetect, "detect_hardware_topology", return_value=_hardware_info()
+                ),
+                mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+            ):
+                return flux_autodetect.build_launch_plan(m, mode, [])
+
+        nvfp4_plan = plan_for("NVFP4")
+        self.assertTrue(nvfp4_plan["speculative_enabled"])
+        self.assertEqual(nvfp4_plan["env"]["ATLAS_QWEN4_FAST_PROJ_NVFP4"], "all")
+        self.assertEqual(nvfp4_plan["env"]["ATLAS_QWEN4_PREFILL_MOE_W4A4"], "1")
+        self.assertEqual(nvfp4_plan["env"]["ATLAS_SPEC_VERIFY"], "gumbel")
+        self.assertEqual(nvfp4_plan["env"]["ATLAS_DFLASH_EARLY_STAGE1"], "1")
+        self.assertEqual(nvfp4_plan["env"]["ATLAS_DFLASH_ASYNC"], "0")
+
+        fp8_plan = plan_for("FP8")
+        self.assertTrue(fp8_plan["speculative_enabled"])
+        self.assertEqual(fp8_plan["env"]["ATLAS_QWEN4_FAST_PROJ_NVFP4"], "0")
+        self.assertEqual(fp8_plan["env"]["ATLAS_QWEN4_PREFILL_MOE_W4A4"], "0")
+        self.assertEqual(fp8_plan["env"]["ATLAS_QWEN4_PREFILL_FAST_PROJ"], "all")
+        self.assertEqual(fp8_plan["env"]["ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8"], "ssm,attn")
+        self.assertEqual(fp8_plan["env"]["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
+
+        bf16_plan = plan_for("FP8", env={"FLUX_PRECISION": "bf16"})
+        self.assertFalse(bf16_plan["speculative_enabled"])
+        self.assertEqual(bf16_plan["env"]["ATLAS_QWEN4_PREFILL_FAST_PROJ"], "0")
+        self.assertEqual(bf16_plan["env"]["ATLAS_QWEN4_ATTN_PREFILL_BATCH"], "1")
+        self.assertEqual(bf16_plan["env"]["ATLAS_QWEN4_GDN_BF16"], "1")
+        self.assertEqual(bf16_plan["env"]["ATLAS_QWEN4_ATTN_BF16"], "1")
+        self.assertEqual(bf16_plan["env"]["ATLAS_QWEN4_ROUTER_BF16"], "1")
+        self.assertNotIn("ATLAS_QWEN4_SHARED_BF16", bf16_plan["env"])
+        self.assertEqual(bf16_plan["env"]["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
+
+    def test_loop_adapter_cli_forwarding_and_kv_pool_scaling(self):
+        def build_qsa(env=None):
+            with (
+                mock.patch.dict(os.environ, env or {}, clear=True),
+                mock.patch.object(
+                    flux_autodetect, "detect_hardware_topology", return_value=_hardware_info()
+                ),
+                mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+            ):
+                return flux_autodetect.build_launch_plan(_qsa_model_info(), "auto", [])
+
+        base_plan = build_qsa(env={"FLUX_CONCURRENCY": "2"})
+        base_pool = int(_arg_value(base_plan["command"], "--kv-pool-tokens"))
+        loop_plan = build_qsa(
+            env={
+                "FLUX_CONCURRENCY": "2",
+                "FLUX_LOOP_ADAPTER": "/models/Looped-Qwen3.8-Flash-Next",
+                "FLUX_LOOP_PASSES": "4",
+                "FLUX_LOOP_CD_WEIGHT": "0.35",
+            }
+        )
+        self.assertEqual(
+            _arg_value(loop_plan["command"], "--loop-adapter"),
+            "/models/Looped-Qwen3.8-Flash-Next",
+        )
+        self.assertEqual(_arg_value(loop_plan["command"], "--loop-passes"), "4")
+        self.assertEqual(_arg_value(loop_plan["command"], "--loop-cd-weight"), "0.35")
+        loop_pool = int(_arg_value(loop_plan["command"], "--kv-pool-tokens"))
+        self.assertLess(loop_pool, base_pool)
+
+
+if __name__ == "__main__":
+    import unittest
+
+    unittest.main()

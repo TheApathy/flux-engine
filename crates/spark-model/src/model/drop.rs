@@ -123,6 +123,13 @@ impl Drop for TransformerModel {
                 );
             }
         }
+        if let Some(ref lr) = self.loop_runtime
+            && let Err(error) = lr.release_cross_seq_resources(self.gpu.as_ref())
+        {
+            tracing::error!(
+                "TransformerModel::drop: loop_runtime cross-sequence resource release failed: {error:#}"
+            );
+        }
 
         if let Some(ple) = &self.qwen4_ple
             && let Err(error) = ple.destroy_owned_resources(self.gpu.as_ref())

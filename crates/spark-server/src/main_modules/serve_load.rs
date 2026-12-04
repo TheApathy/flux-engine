@@ -292,6 +292,7 @@ pub(crate) fn load_model(
     // ModelOpt-exported checkpoints drop a sibling `hf_quant_config.json`
     // whose TOP LEVEL is already the quantization block.
     serve_phases::merge_sidecar_quant_config(&model_dir, &mut config);
+    serve_phases::resolve_loop_config(&args, &mut config)?;
 
     // GLM-5.3 has two deliberately disjoint physical sources. An explicit
     // GGUF directory always wins; otherwise the presence of both EXL3 marker

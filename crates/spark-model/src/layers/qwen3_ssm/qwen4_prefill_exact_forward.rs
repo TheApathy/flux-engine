@@ -89,7 +89,9 @@ impl Qwen3SsmLayer {
         let fused_ba = fp8_ssm
             && matches!(s.gates, 64 | 96)
             && crate::layers::qwen4_fast_proj::fp8_tensor_scales()
-            && super::qwen4_ba_gemm::fused_act_selected();
+            && super::qwen4_ba_gemm::fused_act_selected()
+            && self.active_loop_lora().is_none()
+            && !self.has_custom_loop_ba();
         let amax_hand_off = {
             use crate::layers::qwen4_fast_proj as fp;
             crate::layers::qwen4_fp8_act_amax::Arm::enter(
@@ -102,6 +104,7 @@ impl Qwen3SsmLayer {
         let skip_mixed_bf16 = crate::layers::qwen4_hyper::prefill_fused::SkipMixedBf16Arm::enter(
             check.is_none()
                 && fused_ba
+                && self.active_loop_lora().is_none()
                 && crate::layers::qwen4_fast_proj::nvfp4::ba_nvfp4_ready(ctx.gpu),
         );
         // The full-row GDN core reads only the packed rows in norm_output;
@@ -191,17 +194,27 @@ impl Qwen3SsmLayer {
             )?;
         }
         drop(qkvz_pad_guard);
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_qkvz(
+                input,
+                deinterleaved,
+                rows,
+                ctx.config.ssm_qkv_size(),
+                s.qkvz,
+                stream,
+            )?;
+        }
         mark("proj_qkvz", stream);
         drop(amax_hand_off);
         if !fused_ba {
-            if super::qwen4_ba_gemm::selected() {
+            if super::qwen4_ba_gemm::selected() && !self.has_custom_loop_ba() {
                 self.qwen4_ba_gates_gemm(input, gates, rows, ctx, stream)?;
             } else {
                 ops::dense_gemv_ba_gates_batchn(
                     ctx.gpu,
                     self.ba_gates_batchn_exact_k,
                     input,
-                    &self.ssm.in_proj_ba,
+                    self.active_in_proj_ba(),
                     self.ssm.a_log.weight,
                     self.ssm.dt_bias.weight,
                     gates,
@@ -255,7 +268,11 @@ impl Qwen3SsmLayer {
         } else {
             None
         };
-        let norm_fp8 = if use_fi { selected_norm_fp8 } else { None };
+        let norm_fp8 = if use_fi && self.active_loop_lora().is_none() {
+            selected_norm_fp8
+        } else {
+            None
+        };
         // =3: the FI kernel itself writes the e4m3 out-projection rows.
         let nf8 = match norm_fp8 {
             Some(super::qwen4_gdn_norm_fp8::Mode::FiStatic) => {
@@ -265,11 +282,12 @@ impl Qwen3SsmLayer {
         };
         let output = ctx.buffers.moe_output();
         let mut did_strip_out_proj = false;
-        let want_strip_or_tc_fused = norm_fp8 == Some(super::qwen4_gdn_norm_fp8::Mode::Static)
-            || (check.is_none()
-                && super::qwen4_gdn_fi::dtype() == Some(super::qwen4_gdn_fi::FiDtype::F16)
-                && (crate::layers::qwen4_fast_proj::nvfp4::mode()?.is_enabled()
-                    || super::qwen4_gdn_fi::tc_fuse_nvfp4_requested()));
+        let want_strip_or_tc_fused = self.active_loop_lora().is_none()
+            && (norm_fp8 == Some(super::qwen4_gdn_norm_fp8::Mode::Static)
+                || (check.is_none()
+                    && super::qwen4_gdn_fi::dtype() == Some(super::qwen4_gdn_fi::FiDtype::F16)
+                    && (crate::layers::qwen4_fast_proj::nvfp4::mode()?.is_enabled()
+                        || super::qwen4_gdn_fi::tc_fuse_nvfp4_requested())));
         if use_fi && want_strip_or_tc_fused {
             let out_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
                 ctx.buffers.sizes().moe_output / (h * 2),
@@ -286,6 +304,9 @@ impl Qwen3SsmLayer {
                 stream,
             )?;
             drop(out_pad_guard);
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_out(normed, output, rows, stream)?;
+            }
         }
         if !did_strip_out_proj {
             if use_fi {
@@ -459,6 +480,9 @@ impl Qwen3SsmLayer {
                 )?;
             }
             drop(out_pad_guard);
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_out(normed, output, rows, stream)?;
+            }
         }
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm

@@ -159,6 +159,18 @@ impl AuthConfig {
     /// each token. Returns an error if the file is empty after parsing or
     /// contains a malformed scoped prefix (`inference:` with empty secret).
     pub fn from_file(path: &Path) -> Result<Self> {
+        #[cfg(unix)]
+        if let Ok(meta) = std::fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = meta.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                tracing::warn!(
+                    path = %path.display(),
+                    mode = format_args!("{mode:04o}"),
+                    "auth tokens file is group/world-accessible; recommend chmod 0600"
+                );
+            }
+        }
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("reading auth tokens file {}", path.display()))?;
         let mut entries = Vec::new();
@@ -311,7 +323,7 @@ pub fn required_scope(method: &Method, path: &str) -> Option<TokenScope> {
 /// (`ring::hmac::verify`, eliminating secret-length timing leakage and avoiding
 /// deprecated `ring::constant_time`) combined with a non-short-circuiting
 /// length check. Returns `1` iff `a == b`, else `0`.
-fn ct_eq(a: &[u8], b: &[u8]) -> u8 {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> u8 {
     static KEY: std::sync::OnceLock<ring::hmac::Key> = std::sync::OnceLock::new();
     let key = KEY.get_or_init(|| {
         let rng = ring::rand::SystemRandom::new();

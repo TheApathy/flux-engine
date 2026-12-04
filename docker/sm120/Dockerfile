@@ -17,7 +17,7 @@
 #     -t ghcr.io/theapathy/flux-engine:sm120 .
 #
 # Run (1x discrete GPU, auto-detect model & VRAM budget):
-#   docker run --rm --gpus all --ipc=host --shm-size=16g -p 8899:8899 \
+#   docker run --rm --gpus all --ipc=host --shm-size=16g -p 127.0.0.1:8899:8899 \
 #     -v /path/to/models:/models:ro \
 #     ghcr.io/theapathy/flux-engine:sm120
 #

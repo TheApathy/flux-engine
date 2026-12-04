@@ -11,14 +11,14 @@ description = "Flux Engine: CUDA/Metal kernel PTX/metallib artifacts compiled fr
 atlas-core = { workspace = true }
 
 [build-dependencies]
-toml = "0.8"
+toml = "1.2"
 # SHA-256 of each kernel source/include for the PTX cache manifest.
 ring = { workspace = true }
 
 [dev-dependencies]
 ring = { workspace = true }
 # tests/build_profile.rs exercises the build-time [[dflash.profile]] parser.
-toml = "0.8"
+toml = "1.2"
 
 [lints]
 workspace = true

@@ -85,6 +85,7 @@ impl TransformerModel {
         self.clear_conv_ckpt_stale(seq.slot_idx);
         self.mark_live_state_clean(seq.slot_idx);
         super::verify_qwen4_batched::reset_dedup_slot(seq.slot_idx);
+        self.checkpoint_extra_loop_ssm_states(seq.slot_idx, stream)?;
         if let Some(ple) = &self.qwen4_ple {
             ple.checkpoint(seq.slot_idx, self.gpu.as_ref(), stream)?;
         }
@@ -189,6 +190,7 @@ impl TransformerModel {
         self.clear_h_ckpt_stale(seq.slot_idx);
         self.mark_live_state_clean(seq.slot_idx);
         super::verify_qwen4_batched::reset_dedup_slot(seq.slot_idx);
+        self.rollback_and_checkpoint_extra_loop_ssm_states(seq.slot_idx, num_accepted, stream)?;
         if let Some(ple) = &self.qwen4_ple {
             ple.rollback_and_checkpoint(seq.slot_idx, num_accepted, self.gpu.as_ref(), stream)?;
         }
@@ -376,6 +378,7 @@ impl TransformerModel {
         if let Some(ple) = &self.qwen4_ple {
             ple.restore_checkpoint(seq.slot_idx, self.gpu.as_ref(), stream)?;
         }
+        self.restore_extra_loop_ssm_states(seq.slot_idx, stream)?;
         Ok(())
     }
 
@@ -575,7 +578,7 @@ impl TransformerModel {
 
     /// `ATLAS_QWEN4_K5_CMULTI`: a request may commit or restore only a QSA
     /// journal it armed itself (an unarmed journal always passes).
-    fn check_qsa_journal_commit(&self, seq: &SequenceState) -> Result<()> {
+    pub(super) fn check_qsa_journal_commit(&self, seq: &SequenceState) -> Result<()> {
         if !self.qwen4_k5_cmulti_enforced() {
             return Ok(());
         }
@@ -1029,6 +1032,9 @@ impl TransformerModel {
         k: usize,
         last_inter_slot: usize,
     ) -> Result<()> {
+        if self.loop_runtime.is_some() {
+            return self.commit_verify_state_looped(seq, num_accepted, k, last_inter_slot);
+        }
         use crate::layer::SsmLayerState;
 
         // Notify SSM layers that verify completed on GPU (covering CUDA-graph
@@ -1961,7 +1967,7 @@ impl TransformerModel {
         });
     }
 
-    fn clear_h_ckpt_stale(&self, slot_idx: usize) {
+    pub(super) fn clear_h_ckpt_stale(&self, slot_idx: usize) {
         with_model_slot_tracking(self.instance_key(), |state| {
             state.h_ckpt_stale.remove(&slot_idx);
         });
@@ -1973,13 +1979,13 @@ impl TransformerModel {
         })
     }
 
-    fn mark_live_state_clean(&self, slot_idx: usize) {
+    pub(super) fn mark_live_state_clean(&self, slot_idx: usize) {
         with_model_slot_tracking(self.instance_key(), |state| {
             state.live_state_clean.insert(slot_idx);
         });
     }
 
-    fn clear_live_state_clean(&self, slot_idx: usize) {
+    pub(super) fn clear_live_state_clean(&self, slot_idx: usize) {
         with_model_slot_tracking(self.instance_key(), |state| {
             state.live_state_clean.remove(&slot_idx);
         });
@@ -1997,7 +2003,7 @@ impl TransformerModel {
         });
     }
 
-    fn clear_conv_ckpt_stale(&self, slot_idx: usize) {
+    pub(super) fn clear_conv_ckpt_stale(&self, slot_idx: usize) {
         with_model_slot_tracking(self.instance_key(), |state| {
             state.conv_ckpt_stale.remove(&slot_idx);
         });

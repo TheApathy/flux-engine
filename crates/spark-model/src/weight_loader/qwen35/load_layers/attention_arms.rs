@@ -321,6 +321,12 @@ pub(super) fn build_full_attention_nvfp4(
                 (o_dense, o_nvfp4),
             ] = load_qkvo_tp(config, load_bf16_then_nvfp4)?;
             o_bf16_source = Some(o_dense);
+            if config.is_qwen4_exp()
+                && tp_size == 1
+                && crate::layers::qwen4_decode_bf16_arms::attn_bf16_selected()?
+            {
+                attn_bf16_decode = Some((q_dense, k_dense, v_dense, o_dense));
+            }
             tracing::info!(
                 "Layer {i}: Q/K/V/O quantized, {:.1} GB free",
                 gpu.free_memory()? as f64 / (1024.0 * 1024.0 * 1024.0)

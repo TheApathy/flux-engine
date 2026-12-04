@@ -25,10 +25,10 @@ fn main() -> Result<()> {
         // other just pulled (O_DIRECT, but the device has its own cache).
         let mut rng = StdRng::seed_from_u64(0x9E37_79B9 + rep as u64);
         let a: Vec<(usize, usize)> = (0..rows)
-            .map(|_| (rng.gen_range(0..128), rng.gen_range(0..2_500_012)))
+            .map(|_| (rng.random_range(0..128), rng.random_range(0..2_500_012)))
             .collect();
         let b: Vec<(usize, usize)> = (0..rows)
-            .map(|_| (rng.gen_range(0..128), rng.gen_range(0..2_500_012)))
+            .map(|_| (rng.random_range(0..128), rng.random_range(0..2_500_012)))
             .collect();
         let (first, second) = if rep % 2 == 0 { (&a, &b) } else { (&b, &a) };
         let t = Instant::now();

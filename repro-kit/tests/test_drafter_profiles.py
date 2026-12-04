@@ -110,6 +110,22 @@ class DrafterProfileExportTests(unittest.TestCase):
             self.assertFalse(rows[experimental]["qualified"], experimental)
             self.assertFalse(rows[experimental]["launcher_default"], experimental)
 
+    def test_qwen4_35b_radixark_dflash2_uses_layer_attn_hc_and_is_default(self):
+        rows = {
+            r["name"]: r
+            for r in flux_autodetect.load_drafter_profiles()
+            if r["target_model"] == "qwen4-35b-a3b"
+        }
+        radixark = rows["radixark-qwen4-35b-dflash2-b8"]
+        self.assertEqual(radixark["kind"], "dflash2")
+        self.assertTrue(radixark["qualified"])
+        self.assertTrue(radixark["launcher_default"])
+        self.assertEqual(radixark["capture_mode"], "qwen4_layer_attn_hc")
+
+        default_row = flux_autodetect.launcher_default_drafter_profile("qwen4-35b-a3b")
+        self.assertIsNotNone(default_row)
+        self.assertEqual(default_row["name"], "radixark-qwen4-35b-dflash2-b8")
+
     def test_missing_export_turns_discovery_off(self):
         saved = flux_autodetect._DRAFTER_PROFILES
         saved_file = flux_autodetect.DRAFTER_PROFILES_FILE

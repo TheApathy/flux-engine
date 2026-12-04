@@ -38,6 +38,12 @@ pub trait TransformerLayer: Send + Sync {
         None
     }
 
+    /// Mutable `&mut dyn Any` downcast hook used at model construction time
+    /// (e.g. attaching per-pass `Looped-Qwen3.8-Flash-Next` LoRAs).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
     /// Qwen4 attention-side hyperconnection mixer (`layers[i].attn_hyper_connection`),
     /// used by `DflashCaptureMode::Qwen4LayerAttnHc` to contract layer `t`'s 4H
     /// residual through layer `t + 1`'s attention hyperconnection mixer.

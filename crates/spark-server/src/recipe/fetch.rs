@@ -63,6 +63,47 @@ pub(super) fn repo() -> &'static str {
     .as_str()
 }
 
+fn is_valid_repo_slug(s: &str) -> bool {
+    let Some((owner, name)) = s.split_once('/') else {
+        return false;
+    };
+    let ok_seg = |seg: &str| {
+        !seg.is_empty()
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    ok_seg(owner) && ok_seg(name)
+}
+
+/// Whether remote GitHub recipe queries are suppressed (`HF_HUB_OFFLINE=1`,
+/// `TRANSFORMERS_OFFLINE=1`, or `FLUX_RECIPES_REPO=offline|off|none|0|false`).
+#[must_use]
+pub(crate) fn remote_fetch_disabled() -> bool {
+    let truthy = |k: &str| {
+        std::env::var(k).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+    };
+    if truthy("HF_HUB_OFFLINE") || truthy("TRANSFORMERS_OFFLINE") {
+        return true;
+    }
+    std::env::var("FLUX_RECIPES_REPO")
+        .ok()
+        .or_else(|| std::env::var("ATLAS_RECIPES_REPO").ok())
+        .is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "off" | "none" | "false" | "offline"
+            )
+        })
+}
+
 /// [`repo`] over an explicit input, so the rule can be tested.
 ///
 /// Pure over the ENVIRONMENT for the same reason `atlas_home::resolve_from` is:
@@ -70,7 +111,7 @@ pub(super) fn repo() -> &'static str {
 /// race another test's read.
 pub(super) fn resolve_repo(env: Option<String>) -> String {
     match env {
-        Some(v) if !v.trim().is_empty() => v.trim().to_string(),
+        Some(v) if is_valid_repo_slug(v.trim()) => v.trim().to_string(),
         _ => DEFAULT_REPO.to_string(),
     }
 }

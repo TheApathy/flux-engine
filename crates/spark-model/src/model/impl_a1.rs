@@ -278,10 +278,10 @@ impl TransformerModel {
                 .as_deref()
                 != Some("1");
         let compact_dense_dflash = !config.is_qwen4_exp() && dflash_enabled && !self_speculative;
-        let native_qwen4_mtp =
-            (qwen4_mtp_proposer.is_some() && !dflash_enabled && !self_speculative)
+        let native_qwen4_mtp = config.loop_config.is_none()
+            && ((qwen4_mtp_proposer.is_some() && !dflash_enabled && !self_speculative)
                 || compact_qwen4_dflash
-                || compact_dense_dflash;
+                || compact_dense_dflash);
         let ssm_pool = SsmStatePool::new_with_mode(
             &config,
             max_batch_size,
@@ -1405,6 +1405,7 @@ impl TransformerModel {
             use_fp32_logits,
             logits_fp32_buf,
             embed_scale_kernel,
+            loop_runtime: None,
         })
     }
 

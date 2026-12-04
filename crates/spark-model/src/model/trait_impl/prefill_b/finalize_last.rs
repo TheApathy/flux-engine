@@ -146,6 +146,18 @@ impl TransformerModel {
 
             // ── 7. LM head on last token → logits ──
             self.lm_head(normed, stream)?;
+            if let Some(ref rt) = self.loop_runtime
+                && rt.cfg.extra_passes() > 0
+                && rt.cfg.loop_cd_weight > 0.0
+                && rt.cfg.loop_cd_mode == atlas_core::config::LoopCdMode::Logits
+            {
+                let ref_base = match rt.cfg.loop_cd_ref {
+                    atlas_core::config::LoopCdRef::First => rt.scratch.m0_4h_bf16,
+                    atlas_core::config::LoopCdRef::Prev => rt.scratch.m_penult_4h_bf16,
+                };
+                let ref_row = ref_base.offset((proc_count - 1) * persistent_width * fp32);
+                self.apply_loop_cd_logits_single(Some(ref_row), last_residual, stream)?;
+            }
 
             // Per-layer divergence dump: full logits vector + top-10 token IDs.
             if let Ok(dir) = std::env::var("ATLAS_NEMO_DUMP")

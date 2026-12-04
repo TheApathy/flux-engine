@@ -315,7 +315,7 @@ fn frozen_neutral_sampler(logits: &[f32], params: &SamplingParams, seed: u64) ->
         weights.truncate(cutoff);
     }
     let sum: f32 = weights.iter().map(|entry| entry.1).sum();
-    let uniform = rand::rngs::StdRng::seed_from_u64(seed).r#gen::<f32>();
+    let uniform = rand::rngs::StdRng::seed_from_u64(seed).random::<f32>();
     let threshold = uniform * sum;
     let mut cumulative = 0.0f32;
     for &(token, weight) in &weights {
@@ -360,7 +360,7 @@ fn dflash_rng_anchor_matches_frozen_ordinary_seeded_draws() {
     use rand::{Rng as _, SeedableRng as _};
 
     for seed in [0, 1, 7, 42, 0x5eed, u64::MAX] {
-        let frozen = rand::rngs::StdRng::seed_from_u64(seed).r#gen::<f32>();
+        let frozen = rand::rngs::StdRng::seed_from_u64(seed).random::<f32>();
         assert_eq!(sampling_uniform_from_seed(seed), frozen);
         assert_eq!(sampling_uniforms_from_seed(seed, 7)[0], frozen);
     }

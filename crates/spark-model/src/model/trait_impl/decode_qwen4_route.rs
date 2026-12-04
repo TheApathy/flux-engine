@@ -24,7 +24,7 @@ impl TransformerModel {
             lm_head_nvfp4: self.lm_head_nvfp4.is_some(),
             ..ProcessFacts::from_env(
                 self.config.is_qwen4_exp(),
-                !qwen4_native_batch_runtime_eligible(self.profile),
+                !qwen4_native_batch_runtime_eligible(self.profile) || self.loop_runtime.is_some(),
                 self.config.vocab_size,
                 self.config.qwen4_qsa,
             )

@@ -26,6 +26,7 @@ use crate::weight_map::{ExpertWeight, Fp8ExpertWeight, Fp8Weight, MoeWeights, Qu
 /// Enables GPU-side expert dispatch: the batched GEMV kernel reads
 /// expert_id from device memory, then indexes these tables to find
 /// the correct weight pointers — no CPU involvement needed.
+#[derive(Clone, Copy)]
 pub(crate) struct ExpertPtrTable {
     /// [num_experts] u64 device pointers to each expert's B_packed.
     pub(crate) packed_ptrs: DevicePtr,
@@ -40,6 +41,7 @@ pub(crate) struct ExpertPtrTable {
 /// FP8 experts use 2 pointer arrays (weight + block_scale) instead of
 /// NVFP4's 3 (packed + scale + scale2). The fused FP8 MoE kernel indexes
 /// these tables by expert_id to load the correct FP8 weight matrix.
+#[derive(Clone, Copy)]
 pub(crate) struct Fp8ExpertPtrTable {
     /// [num_experts] u64 device pointers to each expert's FP8 weight.
     pub(crate) weight_ptrs: DevicePtr,
@@ -319,6 +321,7 @@ pub struct MoeLayer {
     // path. Used to test whether the kernel choice is the dominant cause
     // of low DFlash drafter acceptance on FP4/FP8 targets.
     pub is_dflash_capture_layer: bool,
+    pub(crate) loop_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::MoePassLora>>>,
 }
 
 // ── Sub-files (split for ≤500 LoC) ────────────────────────────────────────
@@ -338,6 +341,7 @@ mod helpers_a;
 mod helpers_b;
 mod helpers_c;
 mod init;
+mod loop_clone;
 mod qwen4_compact_check;
 mod qwen4_compact_compare;
 mod qwen4_compact_contract;

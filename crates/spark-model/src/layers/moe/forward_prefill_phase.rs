@@ -135,6 +135,9 @@ impl MoeLayer {
             }
 
             // Shared activation (SiLU or GeGLU) + down GEMM on aux stream
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_shared_gate_up(input, shared_gate_out, shared_up_out, n as usize, aux)?;
+            }
             ops::silu_mul(
                 ctx.gpu,
                 self.moe_act_mul,
@@ -181,6 +184,9 @@ impl MoeLayer {
                     shared_inter,
                     aux,
                 )?;
+            }
+            if let Some(lora) = self.active_loop_lora() {
+                lora.add_shared_down(shared_gate_out, shared_down_out, n as usize, aux)?;
             }
             Ok(())
         })();

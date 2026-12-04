@@ -579,133 +579,152 @@ impl TransformerModel {
             self.profile,
         )?;
         self.pp_stage_enter(hidden, proc_count, stream)?;
-        for (i, layer) in self.layers.iter().enumerate() {
-            if i == 1
-                && let Some(ple) = &self.qwen4_ple
-            {
-                crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
-                let row_bytes = self.config.residual_width() * 2;
-                let mut prior = seq.tokens.clone();
-                prior.extend_from_slice(&tokens[..seq_len_start.min(tokens.len())]);
-                let parity_prior = prior.clone();
-                let ple_batch_env = std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH");
-                if ple.prefill_batch_active(ple_batch_env.ok().as_deref()) {
-                    ple.forward_prefill(
-                        proc_tokens,
-                        &prior,
+        let loop_cd_ref_4h = if let Some(ref rt) = self.loop_runtime {
+            self.prefill_qwen4_looped_layers(
+                rt,
+                tokens,
+                proc_tokens,
+                hidden,
+                residual,
+                proc_count,
+                seq_len_start,
+                layer_kv_write_start,
+                seq,
+                &mut kv_cache,
+                &ctx,
+                None,
+                stream,
+            )?
+        } else {
+            for (i, layer) in self.layers.iter().enumerate() {
+                if i == 1
+                    && let Some(ple) = &self.qwen4_ple
+                {
+                    crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
+                    let row_bytes = self.config.residual_width() * 2;
+                    let mut prior = seq.tokens.clone();
+                    prior.extend_from_slice(&tokens[..seq_len_start.min(tokens.len())]);
+                    let parity_prior = prior.clone();
+                    let ple_batch_env = std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH");
+                    if ple.prefill_batch_active(ple_batch_env.ok().as_deref()) {
+                        ple.forward_prefill(
+                            proc_tokens,
+                            &prior,
+                            hidden,
+                            seq.slot_idx,
+                            seq_len_start == 0,
+                            self.gpu.as_ref(),
+                            stream,
+                            None,
+                        )?;
+                    } else {
+                        for (row, &token) in proc_tokens.iter().enumerate() {
+                            ple.forward_token(
+                                token,
+                                &prior,
+                                hidden.offset(row * row_bytes),
+                                seq.slot_idx,
+                                seq_len_start == 0 && row == 0,
+                                self.gpu.as_ref(),
+                                stream,
+                            )?;
+                            prior.push(token);
+                        }
+                    }
+                    ple.capture_post_prefill_parity(
                         hidden,
+                        tokens,
+                        &parity_prior,
+                        proc_tokens,
+                        seq_len_start,
                         seq.slot_idx,
                         seq_len_start == 0,
                         self.gpu.as_ref(),
                         stream,
-                        None,
                     )?;
-                } else {
-                    for (row, &token) in proc_tokens.iter().enumerate() {
-                        ple.forward_token(
-                            token,
-                            &prior,
-                            hidden.offset(row * row_bytes),
-                            seq.slot_idx,
-                            seq_len_start == 0 && row == 0,
-                            self.gpu.as_ref(),
+                }
+                {
+                    use crate::layers::qwen4_prefill_moe::last_layer_crop::CropGuard;
+                    let _crop = last_layer_crop
+                        .filter(|_| i + 1 == self.layers.len())
+                        .map(CropGuard::enter);
+                    layer
+                        .prefill(
+                            hidden,
+                            residual,
+                            proc_count,
+                            seq.layer_states[i].as_mut(),
+                            &mut kv_cache,
+                            seq_len_start,
+                            &mut seq.block_table,
+                            &mut seq.disk_block_ids,
+                            &mut seq.disk_last_offloaded_per_layer,
+                            layer_kv_write_start,
+                            &ctx,
                             stream,
-                        )?;
-                        prior.push(token);
+                        )
+                        .map_err(|e| anyhow::anyhow!("Prefill layer {i} failed: {e}"))?;
+                }
+                if readers_every_layer || self.dflash_capture_layers.contains(&i) {
+                    crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
+                }
+                // DFlash prefill capture: writes layer i's hidden output for
+                // all `proc_count` tokens into the seq's accumulator at absolute
+                // positions [seq_len_start .. seq_len_start + proc_count].
+                // No-op when DFlash is disabled.
+                self.try_dflash_prefill_capture_layer(seq, i, seq_len_start, proc_count, stream)?;
+
+                // MLA diagnostic: dump per-layer hidden state norm (once per session)
+                static DIAG_DONE: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if self.profile
+                    && self.config.model_type == "mistral"
+                    && !DIAG_DONE.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    self.gpu.synchronize(stream)?;
+                    // Read last token's hidden state (matching residual width and dtype)
+                    let rw = self.config.residual_width();
+                    let last_offset = (proc_count - 1) * rw * fp32;
+                    let norm_res = if fp32 == 4 {
+                        self.readback_f32(hidden.offset(last_offset), rw)
+                            .map(|(_, norm)| norm)
+                    } else {
+                        self.readback_bf16(hidden.offset(last_offset), rw)
+                            .map(|(_, norm)| norm)
+                    };
+                    if let Ok(norm) = norm_res {
+                        tracing::info!("LAYER_NORM L{i}: hidden_norm={norm:.4}");
+                        if i == self.layers.len() - 1 {
+                            DIAG_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
                     }
                 }
-                ple.capture_post_prefill_parity(
-                    hidden,
-                    tokens,
-                    &parity_prior,
-                    proc_tokens,
-                    seq_len_start,
-                    seq.slot_idx,
-                    seq_len_start == 0,
-                    self.gpu.as_ref(),
-                    stream,
-                )?;
-            }
-            {
-                use crate::layers::qwen4_prefill_moe::last_layer_crop::CropGuard;
-                let _crop = last_layer_crop
-                    .filter(|_| i + 1 == self.layers.len())
-                    .map(CropGuard::enter);
-                layer
-                    .prefill(
-                        hidden,
-                        residual,
-                        proc_count,
-                        seq.layer_states[i].as_mut(),
-                        &mut kv_cache,
-                        seq_len_start,
-                        &mut seq.block_table,
-                        &mut seq.disk_block_ids,
-                        &mut seq.disk_last_offloaded_per_layer,
-                        layer_kv_write_start,
-                        &ctx,
-                        stream,
-                    )
-                    .map_err(|e| anyhow::anyhow!("Prefill layer {i} failed: {e}"))?;
-            }
-            if readers_every_layer || self.dflash_capture_layers.contains(&i) {
-                crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
-            }
-            // DFlash prefill capture: writes layer i's hidden output for
-            // all `proc_count` tokens into the seq's accumulator at absolute
-            // positions [seq_len_start .. seq_len_start + proc_count].
-            // No-op when DFlash is disabled.
-            self.try_dflash_prefill_capture_layer(seq, i, seq_len_start, proc_count, stream)?;
 
-            // MLA diagnostic: dump per-layer hidden state norm (once per session)
-            static DIAG_DONE: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if self.profile
-                && self.config.model_type == "mistral"
-                && !DIAG_DONE.load(std::sync::atomic::Ordering::Relaxed)
-            {
-                self.gpu.synchronize(stream)?;
-                // Read last token's hidden state (matching residual width and dtype)
-                let rw = self.config.residual_width();
-                let last_offset = (proc_count - 1) * rw * fp32;
-                let norm_res = if fp32 == 4 {
-                    self.readback_f32(hidden.offset(last_offset), rw)
-                        .map(|(_, norm)| norm)
-                } else {
-                    self.readback_bf16(hidden.offset(last_offset), rw)
-                        .map(|(_, norm)| norm)
-                };
-                if let Ok(norm) = norm_res {
-                    tracing::info!("LAYER_NORM L{i}: hidden_norm={norm:.4}");
-                    if i == self.layers.len() - 1 {
-                        DIAG_DONE.store(true, std::sync::atomic::Ordering::Relaxed);
+                // Diagnostic: check last token's hidden state norm at every layer.
+                // This is what goes to the LM head — divergence here causes bad logits.
+                if diag_prefill {
+                    self.gpu.synchronize(stream)?;
+                    let rw = self.config.residual_width();
+                    let last_offset = (proc_count - 1) * rw * fp32;
+                    let (last_vals, last_norm) = if fp32 == 4 {
+                        self.readback_f32(hidden.offset(last_offset), rw.min(64))?
+                    } else {
+                        self.readback_bf16(hidden.offset(last_offset), rw.min(64))?
+                    };
+                    let last_nan = last_vals.iter().filter(|v| v.is_nan()).count();
+                    let last_inf = last_vals.iter().filter(|v| v.is_infinite()).count();
+                    let lt = self.config.layer_type(i);
+                    // Print every 4th layer + first/last to keep output manageable
+                    if i % 4 == 0 || i == self.layers.len() - 1 || last_nan > 0 || last_inf > 0 {
+                        tracing::warn!(
+                            "DIAG L{i} ({lt:?}) last_tok: norm={last_norm:.4} nan={last_nan} inf={last_inf} first4={:.4?}",
+                            &last_vals[..4.min(last_vals.len())]
+                        );
                     }
                 }
             }
-
-            // Diagnostic: check last token's hidden state norm at every layer.
-            // This is what goes to the LM head — divergence here causes bad logits.
-            if diag_prefill {
-                self.gpu.synchronize(stream)?;
-                let rw = self.config.residual_width();
-                let last_offset = (proc_count - 1) * rw * fp32;
-                let (last_vals, last_norm) = if fp32 == 4 {
-                    self.readback_f32(hidden.offset(last_offset), rw.min(64))?
-                } else {
-                    self.readback_bf16(hidden.offset(last_offset), rw.min(64))?
-                };
-                let last_nan = last_vals.iter().filter(|v| v.is_nan()).count();
-                let last_inf = last_vals.iter().filter(|v| v.is_infinite()).count();
-                let lt = self.config.layer_type(i);
-                // Print every 4th layer + first/last to keep output manageable
-                if i % 4 == 0 || i == self.layers.len() - 1 || last_nan > 0 || last_inf > 0 {
-                    tracing::warn!(
-                        "DIAG L{i} ({lt:?}) last_tok: norm={last_norm:.4} nan={last_nan} inf={last_inf} first4={:.4?}",
-                        &last_vals[..4.min(last_vals.len())]
-                    );
-                }
-            }
-        }
+            None
+        };
 
         crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
         crate::layers::moe::qwen4_moe_status::flush(self.gpu.as_ref(), stream)?;
@@ -727,6 +746,7 @@ impl TransformerModel {
 
             // ── 6. LM head on last token → logits ──
             self.lm_head(normed, stream)?;
+            self.apply_loop_cd_logits_single(loop_cd_ref_4h, last_residual, stream)?;
         }
 
         // ── 7. Update sequence state ──

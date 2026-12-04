@@ -165,6 +165,22 @@ impl Qwen4HyperConnection {
         )
     }
 
+    pub(crate) fn clone_aliasing_weights(&self, gpu: &dyn GpuBackend) -> Result<Self> {
+        Self::new_with_bf16(
+            self.norm,
+            self.down,
+            self.up,
+            self.inject,
+            self.down_bf16,
+            self.up_bf16,
+            self.inject_bf16,
+            self.hidden_size,
+            self.hc_count,
+            self.rank,
+            gpu,
+        )
+    }
+
     /// Same as [`Self::new`], additionally taking the loader's retained
     /// BF16 copies (`ATLAS_QWEN4_HC_BF16=1`). Every `*_bf16` argument is
     /// `None` on the default path, which behaves exactly as [`Self::new`].
@@ -1255,6 +1271,80 @@ impl Qwen4HyperConnection {
             .arg_u32(num_tokens as u32)
             .launch(stream)?;
         Ok(mixed)
+    }
+
+    /// Tensor-Core `w4a16_gemm` mix-only `4H -> H` contraction for DFlash prefill capture:
+    /// preserves `hyper` and `self.saved_inject`, using `residual` as transient norm scratch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mix_only_prefill_tc(
+        &self,
+        hyper: DevicePtr,
+        residual: DevicePtr,
+        out_mixed: DevicePtr,
+        num_tokens: usize,
+        buffers: &BufferArena,
+        gpu: &dyn GpuBackend,
+        eps: f32,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        pending::flush(gpu, stream)?;
+        if num_tokens < 16 || self.w4a16_gemm_k.0 == 0 {
+            return self
+                .mix_only_rows_nvfp4(hyper, num_tokens, out_mixed, buffers, gpu, eps, stream);
+        }
+        let r = self.residual_width();
+        let (down_out, _) = self.resolve_prefill_down_and_inject_scratch(num_tokens, buffers)?;
+        KernelLaunch::new(gpu, self.group_norm_k)
+            .grid([num_tokens as u32, self.hc_count as u32, 1])
+            .block([self.hidden_size.min(1024) as u32, 1, 1])
+            .arg_ptr(hyper)
+            .arg_ptr(self.norm.weight)
+            .arg_ptr(residual)
+            .arg_u32(self.hidden_size as u32)
+            .arg_u32(self.hc_count as u32)
+            .arg_f32(eps)
+            .launch(stream)?;
+        ops::w4a16_gemm(
+            gpu,
+            self.w4a16_gemm_k,
+            residual,
+            &self.down,
+            down_out,
+            num_tokens as u32,
+            self.rank as u32,
+            r as u32,
+            stream,
+        )?;
+        KernelLaunch::new(gpu, self.silu_div_k)
+            .grid([div_ceil((num_tokens * self.rank) as u32, 256), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(down_out)
+            .arg_u32((num_tokens * self.rank) as u32)
+            .arg_f32(self.hc_count as f32)
+            .launch(stream)?;
+        let mix_logits = buffers.qkv_output();
+        ops::w4a16_gemm(
+            gpu,
+            self.w4a16_gemm_k,
+            down_out,
+            &self.up,
+            mix_logits,
+            num_tokens as u32,
+            r as u32,
+            self.rank as u32,
+            stream,
+        )?;
+        KernelLaunch::new(gpu, self.mix_k)
+            .grid([num_tokens as u32, div_ceil(self.hidden_size as u32, 256), 1])
+            .block([256, 1, 1])
+            .arg_ptr(residual)
+            .arg_ptr(mix_logits)
+            .arg_ptr(DevicePtr::NULL)
+            .arg_ptr(out_mixed)
+            .arg_u32(self.hidden_size as u32)
+            .arg_u32(self.hc_count as u32)
+            .launch(stream)?;
+        Ok(out_mixed)
     }
 
     /// Arbitrary-length, byte-exact prefill preparation. Projection weights
