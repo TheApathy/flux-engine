@@ -8,10 +8,10 @@
 
 namespace hc_bm64_mxfp8 {
 
-constexpr int kRank2 = Qwen4FlashNextShape::kMhcRank;              // 320
-constexpr int kRankHalf = Qwen4FlashNextShape::kMhcRankHalf;       // 160
-constexpr int kRankGroups4 = Qwen4FlashNextShape::kMhcRankNvfp4Groups;  // 20
-constexpr int kRankGroups8 = Qwen4FlashNextShape::kMhcRankMxfp8Groups;  // 10
+constexpr int kRank2 = HcActiveShape::kMhcRank;              // 320 or 256
+constexpr int kRankHalf = HcActiveShape::kMhcRankHalf;       // 160 or 128
+constexpr int kRankGroups4 = HcActiveShape::kMhcRankNvfp4Groups;  // 20 or 16
+constexpr int kRankGroups8 = HcActiveShape::kMhcRankMxfp8Groups;  // 10 or 8
 constexpr int kBlocksK = kHidden / 32;                             // 80
 constexpr int kBH2 = 32;
 constexpr int kBN2 = kStreams * kBH2;                              // 128
@@ -279,7 +279,8 @@ __device__ __forceinline__ float produce_rows_inject_bm64_mxfp8(
         }
     };
 
-    static_assert(kSteps1 == 40 && kSlots == 16, "kBK=64 producer assumes 40 steps, 16 slots");
+    static_assert((kSteps1 == 40 || kSteps1 == 32) && kSlots == 16,
+                  "kBK=64 producer assumes 32 or 40 steps, 16 slots");
     load_stage(0, 0);
     load_stage(1, 1);
     load_stage(2, 2);
@@ -429,20 +430,27 @@ __device__ __forceinline__ void multiply_rows_mxfp8_u32(
         }
     };
 
-    static_assert(kSteps1 == 40 && kStagesB == 3, "period-6 unroll assumes kSteps1=40, kStagesB=3");
-    for (int step0 = 0; step0 < 36; step0 += 6) {
+    static_assert((kSteps1 == 40 || kSteps1 == 32) && kStagesB == 3,
+                  "period-6 unroll assumes kSteps1 in {32, 40}, kStagesB=3");
+    constexpr int kMainEnd1 = (kSteps1 / 6) * 6;
+    for (int step0 = 0; step0 < kMainEnd1; step0 += 6) {
 #pragma unroll
         for (int u = 0; u < 6; ++u) {
             step_mma(step0 + u, u & 1, u % kStagesB, (u + 2) % kStagesB);
         }
     }
-    step_mma(36, 0, 0, 2);
-    step_mma(37, 1, 1, 0);
-    step_mma(38, 0, 2, 1);
-    step_mma(39, 1, 0, 2);
+    if constexpr (kSteps1 == 40) {
+        step_mma(36, 0, 0, 2);
+        step_mma(37, 1, 1, 0);
+        step_mma(38, 0, 2, 1);
+        step_mma(39, 1, 0, 2);
+    } else {
+        step_mma(30, 0, 0, 2);
+        step_mma(31, 1, 1, 0);
+    }
 }
 
-template <bool kAmax, bool kMxfp8Gate, bool kW4a4Gate = false, typename Shape = Qwen4FlashNextShape, bool kDiscardCore = false, bool kNvfp4Proj = false, bool kHasCore = true>
+template <bool kAmax, bool kMxfp8Gate, bool kW4a4Gate = false, typename Shape = HcActiveShape, bool kDiscardCore = false, bool kNvfp4Proj = false, bool kHasCore = true>
 __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -575,7 +583,7 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
             const int lane = tid & 31;
             float fv[16];
             float amax16 = 0.0f;
-            if (lane < 20) {
+            if (lane < kRankGroups4) {
                 const __nv_bfloat162* src =
                     reinterpret_cast<const __nv_bfloat162*>(sdown_own + r_local * kRank2 + lane * 16);
 #pragma unroll
@@ -589,7 +597,7 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
             const float amax32 = fmaxf(amax16, __shfl_xor_sync(0xffffffffu, amax16, 1));
             uint4 q16 = make_uint4(0u, 0u, 0u, 0u);
             unsigned char ss = 0u;
-            if (lane < 20 && amax32 > 0.0f) {
+            if (lane < kRankGroups4 && amax32 > 0.0f) {
                 const unsigned int bits = __float_as_uint(__fmul_rn(amax32, 1.0f / 448.0f));
                 const int k = (bits <= 0x00800000u)
                                   ? -127
@@ -604,8 +612,8 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
                 ss = static_cast<unsigned char>(k + 127);
             }
             __syncthreads();
-            if (lane < 20) {
-                reinterpret_cast<uint4*>(smem + kOffDownFp8)[r_local * 20 + lane] = q16;
+            if (lane < kRankGroups4) {
+                reinterpret_cast<uint4*>(smem + kOffDownFp8)[r_local * kRankGroups4 + lane] = q16;
                 if ((lane & 1) == 0) {
                     (smem + kOffDownSc8)[r_local * 12 + (lane >> 1)] = ss;
                 }
@@ -650,15 +658,15 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
         const uint4* fp1 = reinterpret_cast<const uint4*>(cluster.map_shared_rank(smem + kOffDownFp8, 1));
         const uint4* fp2 = reinterpret_cast<const uint4*>(cluster.map_shared_rank(smem + kOffDownFp8, 2));
         const uint4* fp3 = reinterpret_cast<const uint4*>(cluster.map_shared_rank(smem + kOffDownFp8, 3));
-        for (int idx = tid; idx < kBM * (kRank2 / 16); idx += kThreads) {
-            const int row = idx / 20;
-            const int rem = idx - row * 20;
+        for (int idx = tid; idx < kBM * kRankGroups4; idx += kThreads) {
+            const int row = idx / kRankGroups4;
+            const int rem = idx - row * kRankGroups4;
             const int kb = rem >> 1;
             const int ch = rem & 1;
             const int sr = row >> 4;
             const int rl = row & 15;
             const uint4* src = (sr == 0) ? fp0 : ((sr == 1) ? fp1 : ((sr == 2) ? fp2 : fp3));
-            const uint4 v = src[rl * 20 + rem];
+            const uint4 v = src[rl * kRankGroups4 + rem];
             const unsigned int dst = sbase + kOffA2 +
                                      static_cast<unsigned int>(kb * (kBM * 32) + row * 32) +
                                      static_cast<unsigned int>((ch ^ ((row >> 2) & 1)) << 4);
@@ -700,23 +708,30 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
         const uint8_t* const s_src = up_scales + slice * static_cast<size_t>(kStageSB2);
         const unsigned int sb_slot = sbase + kOffB2 + static_cast<unsigned int>(slot * kStageB2);
         const unsigned int ssb_slot = sbase + kOffSB2 + static_cast<unsigned int>(slot * kStageSB2);
-        // 20,480 B = 1,280 x 16 B -> 2.5 cp.async.16 per thread (512 threads)
+        static_assert(kStageB2 == 20480 || kStageB2 == 16384, "supported kStageB2 sizes");
         hc_bm64_upmix::cp16_hint_u32(
             sb_slot + static_cast<unsigned int>(tid * 16), q_src + static_cast<size_t>(tid) * 16u, true, pol_el_up);
         hc_bm64_upmix::cp16_hint_u32(
             sb_slot + static_cast<unsigned int>((tid + kThreads) * 16),
             q_src + static_cast<size_t>(tid + kThreads) * 16u, true, pol_el_up);
-        if (tid < 256) {
-            hc_bm64_upmix::cp16_hint_u32(
-                sb_slot + static_cast<unsigned int>((tid + 2 * kThreads) * 16),
-                q_src + static_cast<size_t>(tid + 2 * kThreads) * 16u, true, pol_el_up);
-        }
-        // 1,024 B = 64 x 16 B -> threads 256..319 load scales alongside threads 0..255.
-        if (tid >= 256 && tid < 320) {
-            const int sc_i = tid - 256;
-            hc_bm64_upmix::cp16_hint_u32(
-                ssb_slot + static_cast<unsigned int>(sc_i * 16),
-                s_src + static_cast<size_t>(sc_i) * 16u, true, pol_el_up);
+        if constexpr (kStageB2 == 20480) {
+            if (tid < 256) {
+                hc_bm64_upmix::cp16_hint_u32(
+                    sb_slot + static_cast<unsigned int>((tid + 2 * kThreads) * 16),
+                    q_src + static_cast<size_t>(tid + 2 * kThreads) * 16u, true, pol_el_up);
+            }
+            if (tid >= 256 && tid < 320) {
+                const int sc_i = tid - 256;
+                hc_bm64_upmix::cp16_hint_u32(
+                    ssb_slot + static_cast<unsigned int>(sc_i * 16),
+                    s_src + static_cast<size_t>(sc_i) * 16u, true, pol_el_up);
+            }
+        } else {
+            if (tid < 64) {
+                hc_bm64_upmix::cp16_hint_u32(
+                    ssb_slot + static_cast<unsigned int>(tid * 16),
+                    s_src + static_cast<size_t>(tid) * 16u, true, pol_el_up);
+            }
         }
         cp_async_commit();
     };
@@ -769,8 +784,9 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
     for (int g = 0; g < 2; ++g) {
         const int warp_id = s + 4 * g;
 
+        constexpr int kHTilesPerGroup = (kHidden / kBH2) / 8;
 #pragma unroll 1
-        for (int ti = 0; ti < 10; ++ti) {
+        for (int ti = 0; ti < kHTilesPerGroup; ++ti) {
             const int warp = tid >> 5;
             const int lane = tid & 31;
             const int wm = warp >> 2;
@@ -790,7 +806,7 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
 
             bool has_next_ht = false;
             int next_ht = ht;
-            if (ti + 1 < 10) {
+            if (ti + 1 < kHTilesPerGroup) {
                 has_next_ht = true;
                 next_ht = warp_id + 8 * (ti + 1);
             } else if (g == 0) {
@@ -1309,7 +1325,7 @@ __device__ __forceinline__ void inject_upmix_bm64_mxfp8_body(
     }
 }
 
-template <bool kAmax, bool kFp4, typename Shape = Qwen4FlashNextShape, bool kNvfp4Proj = false, bool kSharedMxfp8 = false>
+template <bool kAmax, bool kFp4, typename Shape = HcActiveShape, bool kNvfp4Proj = false, bool kSharedMxfp8 = false>
 __device__ __forceinline__ void combine_inject_upmix_bm64_mxfp8_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -1546,7 +1562,7 @@ qwen4_hc_inject_upmix_bm64_mxfp8_nvfp4(
     }
     hc_bm64_upmix::check_bm64_smem();
     extern __shared__ __align__(16) unsigned char smem[];
-    hc_bm64_mxfp8::inject_upmix_bm64_mxfp8_body<false, false, false, Qwen4FlashNextShape, false, true>(
+    hc_bm64_mxfp8::inject_upmix_bm64_mxfp8_body<false, false, false, HcActiveShape, false, true>(
         smem, hyper, core, residual, reinterpret_cast<const unsigned char*>(folded),
         up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
         nullptr, a_packed, a_scale_128x4, nullptr, nullptr, a_scale2_out);
@@ -1564,7 +1580,7 @@ qwen4_hc_nopending_upmix_bm64_mxfp8_nvfp4(
     }
     hc_bm64_upmix::check_bm64_smem();
     extern __shared__ __align__(16) unsigned char smem[];
-    hc_bm64_mxfp8::inject_upmix_bm64_mxfp8_body<false, false, false, Qwen4FlashNextShape, false, true, false>(
+    hc_bm64_mxfp8::inject_upmix_bm64_mxfp8_body<false, false, false, HcActiveShape, false, true, false>(
         smem, hyper, nullptr, residual, reinterpret_cast<const unsigned char*>(folded),
         up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
         nullptr, a_packed, a_scale_128x4, nullptr, nullptr, a_scale2_out);
@@ -1586,7 +1602,7 @@ qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_gatepre_nvfp4(
     }
     hc_bm64_upmix::check_bm64_smem();
     extern __shared__ __align__(16) unsigned char smem[];
-    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, Qwen4FlashNextShape, true, false>(
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, HcActiveShape, true, false>(
         smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
         shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
         up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
@@ -1604,7 +1620,7 @@ qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre(QWEN4_HC_BM64_COMBINE
     }
     hc_bm64_upmix::check_bm64_smem();
     extern __shared__ __align__(16) unsigned char smem[];
-    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, Qwen4FlashNextShape, false, true>(
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, HcActiveShape, false, true>(
         smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
         shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
         up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
@@ -1624,7 +1640,7 @@ qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre_amax(
     }
     hc_bm64_upmix::check_bm64_smem();
     extern __shared__ __align__(16) unsigned char smem[];
-    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<true, true, Qwen4FlashNextShape, false, true>(
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<true, true, HcActiveShape, false, true>(
         smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
         shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
         up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,
@@ -1647,7 +1663,7 @@ qwen4_hc_combine_inject_upmix_bm64_mxfp8_fp4_shfp8_gatepre_nvfp4(
     }
     hc_bm64_upmix::check_bm64_smem();
     extern __shared__ __align__(16) unsigned char smem[];
-    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, Qwen4FlashNextShape, true, true>(
+    hc_bm64_mxfp8::combine_inject_upmix_bm64_mxfp8_body<false, true, HcActiveShape, true, true>(
         smem, hyper, residual, moe_rows, expert_output, slot_scales, token_to_perm, topk_weights,
         shared_out, gate_scalars, reinterpret_cast<const unsigned char*>(folded),
         up_packed, up_scales, norm_w, mixed, num_tokens, scale2_down, scale2_inject, alpha_up, eps,

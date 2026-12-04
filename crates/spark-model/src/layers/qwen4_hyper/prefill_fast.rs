@@ -32,16 +32,8 @@ impl Qwen4HyperConnection {
     ) -> Result<DevicePtr> {
         anyhow::ensure!(num_tokens > 0, "empty Qwen4 hyperconnection prefill");
         let r = self.residual_width();
-        let down_bytes = num_tokens * self.rank * 2;
-        let inject_bytes = num_tokens * self.hc_count * 2;
-        anyhow::ensure!(
-            down_bytes + inject_bytes <= buffers.sizes().gate_logits,
-            "Qwen4 fast hyper scratch exceeds gate-logit arena"
-        );
-        anyhow::ensure!(
-            num_tokens * r * 2 <= buffers.sizes().qkv_output,
-            "Qwen4 fast hyper logits exceed QKV arena"
-        );
+        let (down_out, inject_logits) =
+            self.resolve_prefill_down_and_inject_scratch(num_tokens, buffers)?;
         anyhow::ensure!(
             num_tokens * self.hidden_size * 2 <= buffers.sizes().norm_output,
             "Qwen4 fast mixed rows exceed norm arena"
@@ -68,7 +60,6 @@ impl Qwen4HyperConnection {
                 .launch(stream)?;
         }
 
-        let down_out = buffers.gate_logits();
         qwen4_fast_proj::dequant_gemm(
             gpu, residual, &self.down, down_out, num_tokens, self.rank, r, stream,
         )?;
@@ -81,7 +72,6 @@ impl Qwen4HyperConnection {
             .launch(stream)?;
 
         let mix_logits = buffers.qkv_output();
-        let inject_logits = down_out.offset(down_bytes);
         let mixed = buffers.norm_output();
         if self.upmix_admitted(down_out, residual, mixed)? {
             // ATLAS_QWEN4_PREFILL_MHC_FUSED=upmix: the mix runs in the up

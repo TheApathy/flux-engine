@@ -2068,6 +2068,7 @@ mod runtime {
 
     pub(super) struct ResidentPleTable {
         pub(super) gather_k: KernelHandle,
+        pub(super) gather_vec8_k: KernelHandle,
         pub(super) shard_dtype: ResidentPleShardDtype,
         pub(super) weight_scale: f32,
         pub(super) head_dim: u32,
@@ -2451,6 +2452,14 @@ mod runtime {
                         gpu.kernel("qwen4_hyper", "qwen4_ple_gather_bf16_rows")?
                     }
                 };
+                let gather_vec8_k = match shard_dtype {
+                    ResidentPleShardDtype::Fp8E4m3 => crate::layers::try_kernel(
+                        gpu,
+                        "qwen4_hyper",
+                        "qwen4_ple_gather_fp8_rows_vec8",
+                    ),
+                    ResidentPleShardDtype::Bf16 => KernelHandle(0),
+                };
                 let ptrs_dev = gpu.alloc(PLE_NUM_SHARDS * 8)?;
                 if let Err(err) = gpu.copy_h2d(&shard_ptrs_bytes, ptrs_dev) {
                     let _ = gpu.free(ptrs_dev);
@@ -2468,6 +2477,7 @@ mod runtime {
                 (
                     PleTableBackend::Resident(ResidentPleTable {
                         gather_k,
+                        gather_vec8_k,
                         shard_dtype,
                         weight_scale,
                         head_dim: head_dim as u32,
@@ -2588,7 +2598,13 @@ mod runtime {
                 fused_kernels,
             )?);
             prewarm_request_scratch(max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS));
-            if !self.is_resident_gpu() {
+            if self.is_resident_gpu() {
+                let layout = crate::layers::qwen4_ple_pipeline::StagingLayout {
+                    record_bytes: PLE_RESIDENT_SEL_BYTES,
+                    max_rows: max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS),
+                };
+                let _staging = crate::layers::qwen4_ple_pipeline::staging(gpu, layout, 16)?;
+            } else {
                 prewarm_packed_blocks(
                     max_prefill_tokens.div_ceil(crate::layers::qwen4_ple_pipeline::BLOCK_TOKENS),
                 );
@@ -2799,16 +2815,35 @@ mod runtime {
                         .checked_mul(self.ple_embed as u32)
                         .context("Qwen4 PLE resident gather grid overflow")?;
                     match res.shard_dtype {
-                        ResidentPleShardDtype::Fp8E4m3 => KernelLaunch::new(gpu, res.gather_k)
-                            .grid([items.div_ceil(256), 1, 1])
-                            .block([256, 1, 1])
-                            .arg_ptr(self.scales_dev)
-                            .arg_ptr(records_or_sels_dev)
-                            .arg_f32(res.weight_scale)
-                            .arg_ptr(embedding)
-                            .arg_u32(num_rows)
-                            .arg_u32(res.head_dim)
-                            .launch(stream),
+                        ResidentPleShardDtype::Fp8E4m3 => {
+                            if res.gather_vec8_k.0 != 0
+                                && (res.head_dim & 7) == 0
+                                && embedding.0.is_multiple_of(16)
+                            {
+                                let vec_items = items / 8;
+                                KernelLaunch::new(gpu, res.gather_vec8_k)
+                                    .grid([vec_items.div_ceil(256), 1, 1])
+                                    .block([256, 1, 1])
+                                    .arg_ptr(self.scales_dev)
+                                    .arg_ptr(records_or_sels_dev)
+                                    .arg_f32(res.weight_scale)
+                                    .arg_ptr(embedding)
+                                    .arg_u32(num_rows)
+                                    .arg_u32(res.head_dim)
+                                    .launch(stream)
+                            } else {
+                                KernelLaunch::new(gpu, res.gather_k)
+                                    .grid([items.div_ceil(256), 1, 1])
+                                    .block([256, 1, 1])
+                                    .arg_ptr(self.scales_dev)
+                                    .arg_ptr(records_or_sels_dev)
+                                    .arg_f32(res.weight_scale)
+                                    .arg_ptr(embedding)
+                                    .arg_u32(num_rows)
+                                    .arg_u32(res.head_dim)
+                                    .launch(stream)
+                            }
+                        }
                         ResidentPleShardDtype::Bf16 => KernelLaunch::new(gpu, res.gather_k)
                             .grid([items.div_ceil(256), 1, 1])
                             .block([256, 1, 1])
@@ -3142,7 +3177,18 @@ mod runtime {
                 "Qwen4 PLE shared scratch is poisoned after an unfenceable GPU failure"
             );
             let total_rows = num_tokens * QWEN4_PLE_HEADS;
-            let mut records;
+            let resident_sel_bytes = total_rows * PLE_RESIDENT_SEL_BYTES;
+            let mut resident_staging_guard = if self.is_resident_gpu() {
+                let layout = crate::layers::qwen4_ple_pipeline::StagingLayout {
+                    record_bytes: PLE_RESIDENT_SEL_BYTES,
+                    max_rows: scratch.max_tokens * QWEN4_PLE_HEADS,
+                };
+                Some(crate::layers::qwen4_ple_pipeline::staging(gpu, layout, 16)?)
+            } else {
+                None
+            };
+            let mut resident_half: Option<(usize, bool)> = None;
+            let mut records = Vec::new();
             let mut scales = Vec::new();
             match &self.table {
                 PleTableBackend::Resident(_) => {
@@ -3155,8 +3201,16 @@ mod runtime {
                         prior_tokens,
                         &mut req_scratch.buf,
                     );
-                    records = vec![0u8; total_rows * PLE_RESIDENT_SEL_BYTES];
-                    pack_resident_selections_le(&req_scratch.buf[..total_rows], &mut records);
+                    let staging = resident_staging_guard
+                        .as_mut()
+                        .and_then(|g| g.as_mut())
+                        .context("Qwen4 resident PLE prefill staging missing")?;
+                    let half = staging.acquire(gpu)?;
+                    resident_half = Some((half, false));
+                    pack_resident_selections_le(
+                        &req_scratch.buf[..total_rows],
+                        &mut staging.buffer(half)[..resident_sel_bytes],
+                    );
                 }
                 PleTableBackend::Offload(offload) => {
                     records = vec![0u8; total_rows * PLE_RECORD_BYTES];
@@ -3234,12 +3288,23 @@ mod runtime {
                     "Qwen4 PLE scratch predecessor wait failed; shared scratch poisoned",
                 ));
             }
+            let resident_async = self.is_resident_gpu() && parity_capture_config()?.is_none();
             let execution = (|| -> Result<()> {
                 if self.is_resident_gpu() {
-                    gpu.copy_h2d_group_on_stream(
-                        &[HostToDeviceCopy::new(&records, scratch.records_dev)],
+                    let (half, released) = resident_half
+                        .as_mut()
+                        .context("Qwen4 resident PLE staging half missing")?;
+                    let staging = resident_staging_guard
+                        .as_mut()
+                        .and_then(|g| g.as_mut())
+                        .context("Qwen4 resident PLE prefill staging missing")?;
+                    gpu.copy_h2d_async(
+                        &staging.buffer(*half)[..resident_sel_bytes],
+                        scratch.records_dev,
                         stream,
                     )?;
+                    staging.release(gpu, *half, stream)?;
+                    *released = true;
                     self.launch_dequant_rows(
                         scratch.records_dev,
                         scratch.scales_dev,
@@ -3303,6 +3368,9 @@ mod runtime {
                         gpu,
                         stream,
                     )?;
+                    if resident_async {
+                        return Ok(());
+                    }
                     return gpu.synchronize(stream);
                 }
                 KernelLaunch::new(gpu, scratch.prepare_k)
@@ -3345,12 +3413,24 @@ mod runtime {
                     .arg_u32(self.residual_width() as u32)
                     .arg_u32(u32::from(reset_state))
                     .launch(stream)?;
+                if resident_async {
+                    return Ok(());
+                }
                 gpu.synchronize(stream)
             })();
             if let Err(error) = execution {
                 let fence = gpu
                     .synchronize(stream)
-                    .and_then(|()| gpu.record_event(self.scratch_event, stream));
+                    .and_then(|()| gpu.record_event(self.scratch_event, stream))
+                    .and_then(|()| {
+                        if let Some((half, false)) = resident_half
+                            && let Some(staging) =
+                                resident_staging_guard.as_mut().and_then(|g| g.as_mut())
+                        {
+                            staging.release(gpu, half, stream)?;
+                        }
+                        Ok(())
+                    });
                 return match fence {
                     Ok(()) => Err(error.context(
                         "Qwen4 PLE whole-prompt execution failed after shared scratch was fenced",

@@ -140,8 +140,13 @@ __device__ __forceinline__ uint4 decode8_nvfp4_bf16(uint32_t p4, uint32_t s_byte
     return make_uint2(w0, w1);
 }
 
+#ifdef QWEN4_MHC_35B
+constexpr int kRank = 256;
+constexpr int kHidden = 2048;
+#else
 constexpr int kRank = 320;
 constexpr int kHidden = 2560;
+#endif
 constexpr int kStreams = 4;
 constexpr int kWidth = kHidden * kStreams;
 constexpr int kBH = 32;
@@ -1109,9 +1114,10 @@ __device__ __forceinline__ void upmix_roof_mxfp8_gate_body(
     const int warp = tid >> 5;
     const int lane = tid & 31;
     const uint64_t mixed_ef = STREAM_OUT ? policy_evict_first() : 0ull;
-    float g[10];
+    constexpr int kGateTerms = kHidden / 256;
+    float g[kGateTerms];
 #pragma unroll
-    for (int i = 0; i < 10; ++i) {
+    for (int i = 0; i < kGateTerms; ++i) {
         g[i] = __bfloat162float(shared_gate[tid + i * 256]);
     }
     // Double-buffered 2-row-per-barrier warp sums (`s_dot[2][16]`, 128 B at smem+16).
@@ -1124,7 +1130,7 @@ __device__ __forceinline__ void upmix_roof_mxfp8_gate_body(
         float d0 = 0.0f;
         float d1 = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < kGateTerms; ++i) {
             const __nv_bfloat16 v0 =
                 STREAM_OUT ? ld_cg_bf16_ef(x0 + tid + i * 256, mixed_ef) : ld_cg_bf16(x0 + tid + i * 256);
             const __nv_bfloat16 v1 =
@@ -1161,7 +1167,7 @@ __device__ __forceinline__ void upmix_roof_mxfp8_gate_body(
         const __nv_bfloat16* x0 = mixed + (size_t)r * kHidden;
         float d0 = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 10; ++i) {
+        for (int i = 0; i < kGateTerms; ++i) {
             const __nv_bfloat16 v0 =
                 STREAM_OUT ? ld_cg_bf16_ef(x0 + tid + i * 256, mixed_ef) : ld_cg_bf16(x0 + tid + i * 256);
             const float n0 = __bfloat162float(v0);
@@ -1560,7 +1566,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_upmix_fp8_act_from_bf
     unsigned char* __restrict__ a8_out,
     float* __restrict__ a_scale_out,
     unsigned int rows) {
-    constexpr unsigned int kCols = 2560u;
+    constexpr unsigned int kCols = static_cast<unsigned int>(kHidden);
     const unsigned int bt = threadIdx.x;
     const float fp8_amax = fmaxf(__uint_as_float(amax_bits[0]), 1e-30f);
     const float fp8_inv = 448.0f / fp8_amax;
@@ -1579,7 +1585,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_upmix_fp8_act_from_bf
 #pragma unroll
         for (int pass = 0; pass < 2; ++pass) {
             const unsigned int idx = pass * 256u + bt;
-            if (pass == 0 || idx < (kCols / 8u)) {
+            if (idx < (kCols / 8u)) {
                 uint4 w;
                 asm volatile("ld.global.ca.L2::cache_hint.v4.u32 {%0, %1, %2, %3}, [%4], %5;\n"
                              : "=r"(w.x), "=r"(w.y), "=r"(w.z), "=r"(w.w)
@@ -1604,7 +1610,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_upmix_fp8_act_from_bf
         }
         if (src_aligned128) {
             __syncthreads();
-            if (bt < 40u) {
+            if (bt < (kCols * 2u / 128u)) {
                 asm volatile("discard.global.L2 [%0], 128;\n"
                              :: "l"(reinterpret_cast<const unsigned char*>(x_row) + bt * 128u)
                              : "memory");

@@ -5,7 +5,7 @@
 
 namespace hc_2cta {
 
-template <typename Shape = Qwen4FlashNextShape>
+template <typename Shape = HcActiveShape>
 struct Hc2CtaLayout {
     static constexpr int kBM2 = 32;
     static constexpr int kThreads2 = 256;
@@ -21,7 +21,7 @@ struct Hc2CtaLayout {
     static constexpr int kMoeRows2 = kBM2 / Shape::kMhcStreams;
 };
 
-using DefaultLayout2 = Hc2CtaLayout<Qwen4FlashNextShape>;
+using DefaultLayout2 = Hc2CtaLayout<HcActiveShape>;
 constexpr int kBM2 = DefaultLayout2::kBM2;
 constexpr int kThreads2 = DefaultLayout2::kThreads2;
 constexpr int kProd2 = DefaultLayout2::kProd2;
@@ -34,7 +34,11 @@ constexpr int kSmemA2 = DefaultLayout2::kSmemA2;
 constexpr int kOffRstd2 = DefaultLayout2::kOffRstd2;
 constexpr int kSmemBytes2 = DefaultLayout2::kSmemBytes2;
 constexpr int kMoeRows2 = DefaultLayout2::kMoeRows2;
+#ifdef QWEN4_MHC_35B
+static_assert(kSmemBytes2 == 39040, "2-CTA/SM 35B PostPreMx dynamic SMEM budget");
+#else
 static_assert(kSmemBytes2 == 47232, "2-CTA/SM PostPreMx dynamic SMEM budget");
+#endif
 
 __device__ __forceinline__ unsigned int swz64(int row, int col_bf16) {
     const int chunk = col_bf16 >> 3;
@@ -169,8 +173,9 @@ __device__ __forceinline__ void load_b_2cta(unsigned int sbase, const __nv_bfloa
     const int n0 = mt >> 2;
     const int part8 = (mt & 3) * 8;
     const unsigned int sb_slot = sbase + bslot * (kNPad2 * 64);
+    constexpr int kRankChunks32 = kRankBase / 32;
 #pragma unroll
-    for (int j = 0; j < 10; ++j) {
+    for (int j = 0; j < kRankChunks32; ++j) {
         const int n = n0 + j * 32;
         const __nv_bfloat16* src = wsrc + (size_t)n * kHidden + part8 + q * kBK;
         cp16_keep_u32(sb_slot + swz64(n, part8), src, true, pol_el);
@@ -228,8 +233,9 @@ __device__ __forceinline__ void multiply_rows_2cta(
             asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                          : "=r"(a[0]), "=r"(a[1]), "=r"(a[2]), "=r"(a[3])
                          : "r"(sa_buf + swz64(ar, ac)));
+            constexpr int kEvenFrags2 = kFrags2 & ~1;
 #pragma unroll
-            for (int f = 0; f < 20; f += 2) {
+            for (int f = 0; f < kEvenFrags2; f += 2) {
                 const int n = wn * (kFrags2 * 8) + f * 8 + (lane & 7) + ((lane >> 4) << 3);
                 const int bc = kk + ((lane >> 3) & 1) * 8;
                 unsigned int r[4];
@@ -239,14 +245,14 @@ __device__ __forceinline__ void multiply_rows_2cta(
                 mma_bf16(acc[f], a, r[0], r[1]);
                 mma_bf16(acc[f + 1], a, r[2], r[3]);
             }
-            {
-                const int n = wn * (kFrags2 * 8) + 20 * 8 + (lane & 7);
+            if constexpr ((kFrags2 & 1) != 0) {
+                const int n = wn * (kFrags2 * 8) + kEvenFrags2 * 8 + (lane & 7);
                 const int bc = kk + ((lane >> 3) & 1) * 8;
                 unsigned int r0, r1;
                 asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n"
                              : "=r"(r0), "=r"(r1)
                              : "r"(sb_buf + swz64(n, bc)));
-                mma_bf16(acc[20], a, r0, r1);
+                mma_bf16(acc[kEvenFrags2], a, r0, r1);
             }
         }
         // All 4 consumer warps must finish reading `sB[q & 1]` before any
@@ -256,7 +262,7 @@ __device__ __forceinline__ void multiply_rows_2cta(
 }
 
 template <bool kL2Hint, bool kPreloadedB = false, bool kPreloadedH = false, bool kAlwaysInject = false,
-          typename Shape = Qwen4FlashNextShape>
+          typename Shape = HcActiveShape>
 __device__ __forceinline__ void prepare_tile_2cta(
     unsigned char* smem, unsigned int sbase, const Operands& op,
     const __nv_bfloat16* __restrict__ folded, const Outputs& out,
@@ -371,8 +377,9 @@ __device__ __forceinline__ void moe_form_rows_mx16_2cta(const MoeRows& m, const 
                         : 0u;
     }
     const int byte_shift = ((lane >> 1) & 3) * 8;
+    constexpr int kHiddenPasses = kHidden / 512;
 #pragma unroll 1
-    for (int u = 0; u < 5; ++u) {
+    for (int u = 0; u < kHiddenPasses; ++u) {
         const int h0 = (u * 32 + lane) * 16;
         const int word_lane = u * 4 + (lane >> 3);
         Vec8 sh0, sh1, out0, out1;
@@ -391,7 +398,7 @@ __device__ __forceinline__ void moe_form_rows_mx16_2cta(const MoeRows& m, const 
         }
 #pragma unroll
         for (int k = 0; k < kTopk; ++k) {
-            if (k == 5) {
+            if (k == (kTopk / 2)) {
                 sh0.raw = ld16_ef_plain(sh_row + h0, pol);
                 sh1.raw = ld16_ef_plain(sh_row + h0 + 8, pol);
             }
@@ -421,7 +428,7 @@ __device__ __forceinline__ void moe_form_rows_mx16_2cta(const MoeRows& m, const 
 #pragma unroll
         for (int k = 0; k < kTopk; ++k) {
             const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
-            if (lane < 20) {
+            if (lane < (kHidden / 128)) {
                 const unsigned char* p =
                     static_cast<const unsigned char*>(m.slots) + sk * kHidden + (size_t)lane * 128;
                 asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");

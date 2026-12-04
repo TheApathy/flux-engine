@@ -25,8 +25,13 @@
 
 namespace {
 
+#ifdef QWEN4_MHC_35B
+constexpr int kRank = 256;
+constexpr int kHidden = 2048;
+#else
 constexpr int kRank = 320;
 constexpr int kHidden = 2560;
+#endif
 constexpr int kStreams = 4;
 constexpr int kBM = 64;
 constexpr int kBH = 32;

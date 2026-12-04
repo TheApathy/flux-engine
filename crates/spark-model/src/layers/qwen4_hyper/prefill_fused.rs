@@ -111,6 +111,7 @@ const CLUSTER_THREADS: u32 = 512;
 const CLUSTER_TILE_ROWS_BM32: u32 = 32;
 const CLUSTER_THREADS_BM32: u32 = 256;
 const CLUSTER_STREAMS: u32 = 4;
+#[cfg(test)]
 const STRIP_W4_TOPK: u32 = 10;
 /// Single-kernel fused 4-CTA cluster mHC selector (`default OFF` on GB10:
 /// strict 0-ULP verified, but `BM=32` 1-CTA/SM amplifies L2 weight reads on
@@ -469,12 +470,37 @@ fn prep_up_mxfp8_kernel(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
     *K.get_or_init(|| gpu.kernel("qwen4_hc_fused", "qwen4_hc_prep_up_mxfp8").ok())
 }
 
-/// Byte offset of `up_s` (`[80][2][128][8]` UE8M0 = 163,840 B) after `up_q`
-/// (`[80][2][128][160]` E4M3 = 3,276,800 B) inside `s.up`.
-const UP_MXFP8_SCALE_OFF: usize = 3_276_800;
-const UP_MXFP8_TOTAL_BYTES: usize = UP_MXFP8_SCALE_OFF + 163_840;
-/// Total byte size of `folded_mxfp8` (`[4][324][2560]` E4M3 + `[4][80][352]` UE8M0).
-const FOLDED_MXFP8_TOTAL_BYTES: usize = 4 * 324 * 2560 + 4 * 80 * 352;
+/// Byte offset of `up_s` (`[H/32][2][128][8]` UE8M0) after `up_q`
+/// (`[H/32][2][128][rank/2]` E4M3) inside `s.up`.
+const fn up_mxfp8_scale_off(h: usize, rank: usize) -> usize {
+    (h / 32) * 2 * 128 * (rank / 2)
+}
+
+const fn up_mxfp8_total_bytes(h: usize, rank: usize) -> usize {
+    up_mxfp8_scale_off(h, rank) + (h / 32) * 2 * 128 * 8
+}
+
+/// Total byte size of `folded_mxfp8` (`[hc][rank+hc][H]` E4M3 + `[hc][H/32][n_pad]` UE8M0).
+const fn folded_mxfp8_total_bytes(h: usize, hc: usize, rank: usize) -> usize {
+    let n_total = rank + hc;
+    let n_pad = n_total.div_ceil(32) * 32;
+    hc * n_total * h + hc * (h / 32) * n_pad
+}
+
+/// Total threads launched by `qwen4_hc_prep_weights_mxfp8` (main MX32 blocks + pad-zeroing words).
+const fn prep_mxfp8_threads(h: usize, hc: usize, rank: usize) -> u32 {
+    let n_total = rank + hc;
+    let n_pad = n_total.div_ceil(32) * 32;
+    let blocks_k = h / 32;
+    let main_threads = (n_total / 4) * hc * blocks_k;
+    let pad_words = hc * blocks_k * ((n_pad - n_total) / 4);
+    (main_threads + pad_words) as u32
+}
+
+#[cfg(test)]
+const UP_MXFP8_SCALE_OFF: usize = up_mxfp8_scale_off(2560, 320);
+#[cfg(test)]
+const UP_MXFP8_TOTAL_BYTES: usize = up_mxfp8_total_bytes(2560, 320);
 const MHC_MXFP8_WEIGHT_CACHE_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MHC_MXFP8_WEIGHT_CACHE";
 const MHC_NVFP4_PROJ_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MHC_NVFP4_PROJ";
 
@@ -1347,7 +1373,7 @@ fn bm64_upmix_admit(
     a: &Bm64UpmixAdmit,
     pending: Option<&PendingInject>,
 ) -> Option<(DevicePtr, Option<UpmixMxfp8Request>)> {
-    if (a.h, a.hc, a.rank) != (2560, 4, 320)
+    if !super::is_canonical_mhc_geometry(a.h, a.hc, a.rank)
         || a.num_tokens == 0
         || u32::try_from(a.num_tokens).is_err()
     {
@@ -1497,10 +1523,8 @@ fn bm64_combine_admit(
     {
         return None;
     }
-    if (a.h, a.hc, a.rank) != (2560, 4, 320)
-        || u32::try_from(a.num_tokens).is_err()
-        || a.mxfp8_req.is_some()
-    {
+    let expected_topk = super::canonical_mhc_topk(a.h, a.hc, a.rank)?;
+    if u32::try_from(a.num_tokens).is_err() || a.mxfp8_req.is_some() {
         return None;
     }
     let p = pending?;
@@ -1508,7 +1532,7 @@ fn bm64_combine_admit(
     if p.hyper != a.hyper
         || p.residual != a.residual
         || p.rows != a.num_tokens
-        || c.topk != STRIP_W4_TOPK
+        || c.topk != expected_topk
         || c.slot_scales.is_null()
         || !c.slot_corrections.is_null()
         || c.gate_scalars.is_null()
@@ -1616,10 +1640,10 @@ fn strip_w4_folded_admit(
     pending: Option<&PendingInject>,
     postpre_selected: bool,
 ) -> bool {
-    if (a.h, a.hc, a.rank) != (2560, 4, 320)
-        || a.num_tokens == 0
-        || u32::try_from(a.num_tokens).is_err()
-    {
+    let Some(expected_topk) = super::canonical_mhc_topk(a.h, a.hc, a.rank) else {
+        return false;
+    };
+    if a.num_tokens == 0 || u32::try_from(a.num_tokens).is_err() {
         return false;
     }
     let aligned16 = |ptr: DevicePtr| !ptr.is_null() && ptr.0.is_multiple_of(16);
@@ -1649,7 +1673,7 @@ fn strip_w4_folded_admit(
     };
     if !postpre_selected
         || c.mxfp4
-        || c.topk != STRIP_W4_TOPK
+        || c.topk != expected_topk
         || c.gate_scalars.is_null()
         || !c.slot_corrections.is_null()
         || !aligned16(c.expert_out)
@@ -1811,7 +1835,7 @@ impl Qwen4HyperConnection {
                 "strip w4 formed MoE rows",
             )?;
             let r = self.hidden_size * self.hc_count;
-            let routing_bytes = l.strip_rows * (STRIP_W4_TOPK as usize) * 4;
+            let routing_bytes = l.strip_rows * (c.topk as usize) * 4;
             let outputs = [
                 (l.down, l.strip_rows * self.rank * 2),
                 (l.hyper, l.strip_rows * r * 2),
@@ -1827,7 +1851,7 @@ impl Qwen4HyperConnection {
                 let dst = grow_strip_scratch(
                     &STRIP_ROUTING_COPY,
                     gpu,
-                    cap_rows * (STRIP_W4_TOPK as usize) * 4,
+                    cap_rows * (c.topk as usize) * 4,
                     "strip w4 routing copy",
                 )?;
                 gpu.copy_d2d_async(c.token_to_perm, dst, routing_bytes, stream)?;
@@ -1913,7 +1937,7 @@ impl Qwen4HyperConnection {
             layout.selector,
             "bm64 combine formed MoE rows",
         )?;
-        let routing_bytes = l.num_tokens * (STRIP_W4_TOPK as usize) * 4;
+        let routing_bytes = l.num_tokens * (c.topk as usize) * 4;
         let writes = [
             (l.hyper, l.num_tokens * r * 2),
             (l.residual, l.num_tokens * r * 2),
@@ -1929,7 +1953,7 @@ impl Qwen4HyperConnection {
             let dst = grow_combine_scratch(
                 &STRIP_ROUTING_COPY,
                 gpu,
-                cap_rows * (STRIP_W4_TOPK as usize) * 4,
+                cap_rows * (c.topk as usize) * 4,
                 layout.selector,
                 "bm64 combine routing copy",
             )?;
@@ -1957,7 +1981,7 @@ impl Qwen4HyperConnection {
         }
         let amax_idx = usize::from(l.amax_slot.is_some());
         let (up_q_ptr, up_s_ptr) = if let Some(up_mx) = l.up_mxfp8 {
-            (up_mx, up_mx.offset(UP_MXFP8_SCALE_OFF))
+            (up_mx, up_mx.offset(up_mxfp8_scale_off(h, rank)))
         } else {
             (self.up.weight, self.up.weight_scale)
         };
@@ -2016,7 +2040,7 @@ impl Qwen4HyperConnection {
         }
         if !l.mx_weights_cached {
             let (folded_dead_bytes, up_dead_pair) = if let Some(up_mx) = l.up_mxfp8 {
-                (hc * n * h, (up_mx, UP_MXFP8_TOTAL_BYTES))
+                (hc * n * h, (up_mx, up_mxfp8_total_bytes(h, rank)))
             } else {
                 (hc * n * h * 2, (DevicePtr::NULL, 0))
             };
@@ -2070,9 +2094,10 @@ impl Qwen4HyperConnection {
     ) -> Result<DevicePtr> {
         let (h, hc, rank) = (self.hidden_size, self.hc_count, self.rank);
         ensure!(
-            (h, hc, rank) == (2560, 4, 320),
-            "{SELECTOR}: requires H2560/S4/R320, got H{h}/S{hc}/R{rank}"
+            super::is_canonical_mhc_geometry(h, hc, rank),
+            "{SELECTOR}: requires canonical Qwen4 mHC geometry (H2560/S4/R320 or H2048/S4/R256), got H{h}/S{hc}/R{rank}"
         );
+        super::pending::set_active_hidden(h as u32);
         ensure!(num_tokens > 0, "{SELECTOR}: empty prefill");
         let inject = self
             .inject
@@ -2256,13 +2281,16 @@ impl Qwen4HyperConnection {
                     active_sms
                 },
             };
+            let up_mx_scale_off = up_mxfp8_scale_off(h, rank);
+            let up_mx_total_bytes = up_mxfp8_total_bytes(h, rank);
+            let folded_mx_total_bytes = folded_mxfp8_total_bytes(h, hc, rank);
             let (bm64_mxfp8_admitted, bm64_mxfp8_combine_admitted, bm64_mxfp8_nopending_admitted) =
                 if fused_prep
                     && strip_w4_k.is_none()
                     && bm64_eligible
                     && mhc_bm64_mxfp8_enabled()
                     && bm32_mode == MhcBm32Mode::Off
-                    && (h, hc, rank) == (2560, 4, 320)
+                    && super::is_canonical_mhc_geometry(h, hc, rank)
                     && !self.down.weight.is_null()
                     && !self.down.weight_scale.is_null()
                     && self.down.weight_scale_2.is_finite()
@@ -2272,7 +2300,7 @@ impl Qwen4HyperConnection {
                     && !self.up.weight.is_null()
                     && !self.up.weight_scale.is_null()
                     && self.up.weight_scale_2.is_finite()
-                    && s.up_bytes >= UP_MXFP8_TOTAL_BYTES
+                    && s.up_bytes >= up_mx_total_bytes
                     && let Some(pk_mx) = prep_mxfp8_kernel(gpu)
                     && let Some(pu_mx) = prep_up_mxfp8_kernel(gpu)
                 {
@@ -2372,9 +2400,7 @@ impl Qwen4HyperConnection {
                     });
                 if let Some((pk_mx, pu_mx)) = mx_prep {
                     let cache_key: Option<MhcMxfp8CacheKey> = if mhc_mxfp8_weight_cache_enabled()
-                        && h == 2560
-                        && hc == 4
-                        && rank == 320
+                        && super::is_canonical_mhc_geometry(h, hc, rank)
                     {
                         Some((
                             (gpu as *const dyn GpuBackend as *const ()) as usize,
@@ -2397,11 +2423,9 @@ impl Qwen4HyperConnection {
                         mx_weights_cached = true;
                     } else {
                         let (dst_folded, dst_up, persist_key) = if let Some(key) = cache_key {
-                            if let Ok(slab) =
-                                gpu.alloc(FOLDED_MXFP8_TOTAL_BYTES + UP_MXFP8_TOTAL_BYTES)
-                            {
+                            if let Ok(slab) = gpu.alloc(folded_mx_total_bytes + up_mx_total_bytes) {
                                 let f_ptr = slab;
-                                let u_ptr = slab.offset(FOLDED_MXFP8_TOTAL_BYTES);
+                                let u_ptr = slab.offset(folded_mx_total_bytes);
                                 (f_ptr, u_ptr, Some(key))
                             } else {
                                 (s.folded, s.up, None)
@@ -2409,9 +2433,9 @@ impl Qwen4HyperConnection {
                         } else {
                             (s.folded, s.up, None)
                         };
-                        // 81*4*80 main threads + 4*80*7 pad words = 28,160 threads (110 blocks x 256).
+                        let prep_mx_threads = prep_mxfp8_threads(h, hc, rank);
                         KernelLaunch::new(gpu, pk_mx)
-                            .grid([div_ceil(28_160, 256), 1, 1])
+                            .grid([div_ceil(prep_mx_threads, 256), 1, 1])
                             .block([256, 1, 1])
                             .arg_ptr(self.down.weight)
                             .arg_ptr(self.down.weight_scale)
@@ -2423,9 +2447,9 @@ impl Qwen4HyperConnection {
                             .arg_u32(h as u32)
                             .arg_u32(hc as u32)
                             .launch(stream)?;
-                        // Pre-transcode up [4, 2560, 320] NVFP4 -> pre-swizzled MXFP8 (3.28 MiB).
+                        // Pre-transcode up [4, H, rank] NVFP4 -> pre-swizzled MXFP8.
                         KernelLaunch::new(gpu, pu_mx)
-                            .grid([80, 1, 1])
+                            .grid([(h / 32) as u32, 1, 1])
                             .block([256, 1, 1])
                             .arg_ptr(self.up.weight)
                             .arg_ptr(self.up.weight_scale)
@@ -2571,7 +2595,7 @@ impl Qwen4HyperConnection {
                         }
                     };
                     let (up_q_ptr, up_s_ptr) = if bm64_mxfp8_admitted.is_some() {
-                        (mx_up_ptr, mx_up_ptr.offset(UP_MXFP8_SCALE_OFF))
+                        (mx_up_ptr, mx_up_ptr.offset(up_mx_scale_off))
                     } else {
                         (self.up.weight, self.up.weight_scale)
                     };
@@ -2638,10 +2662,7 @@ impl Qwen4HyperConnection {
                     }
                     if !(bm64_mxfp8_admitted.is_some() && mx_weights_cached) {
                         let (folded_dead_bytes, up_dead_pair) = if bm64_mxfp8_admitted.is_some() {
-                            (
-                                hc * n * h, // 3.27 MiB MXFP8 folded slab
-                                (s.up, UP_MXFP8_TOTAL_BYTES),
-                            )
+                            (hc * n * h, (s.up, up_mx_total_bytes))
                         } else {
                             (hc * n * h * 2, (DevicePtr::NULL, 0))
                         };
@@ -2741,7 +2762,7 @@ impl Qwen4HyperConnection {
                         .arg_ptr(residual)
                         .arg_ptr(mx_folded_ptr)
                         .arg_ptr(mx_up_ptr)
-                        .arg_ptr(mx_up_ptr.offset(UP_MXFP8_SCALE_OFF))
+                        .arg_ptr(mx_up_ptr.offset(up_mx_scale_off))
                         .arg_ptr(self.norm.weight)
                         .arg_ptr(mixed_kernel_arg)
                         .arg_u32(rows)
@@ -2763,7 +2784,7 @@ impl Qwen4HyperConnection {
                         super::prefill_upmix_roof::discard_dead_l2(
                             [
                                 (s.folded, hc * n * h),
-                                (s.up, UP_MXFP8_TOTAL_BYTES),
+                                (s.up, up_mx_total_bytes),
                                 (DevicePtr::NULL, 0),
                                 (DevicePtr::NULL, 0),
                             ],

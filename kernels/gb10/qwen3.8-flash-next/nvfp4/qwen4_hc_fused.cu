@@ -157,8 +157,13 @@ constexpr int BH = 32;
 constexpr int BN = 128;  // BH * 4 streams
 constexpr int BK = 32;
 constexpr int LDS = BK + 8;  // 80-byte rows: conflict-free ldmatrix
+#ifdef QWEN4_MHC_35B
+constexpr int RANK = 256;
+constexpr int HID = 2048;
+#else
 constexpr int RANK = 320;
 constexpr int HID = 2560;
+#endif
 }  // namespace hcmix
 
 __device__ __forceinline__ void cp_async16(void* smem, const void* gmem, bool pred) {
@@ -568,10 +573,12 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_up(
     if (amax_zero != nullptr && blockIdx.x == 0u && threadIdx.x == 0u) {
         *amax_zero = 0u;
     }
-    if (rank == 320u && hidden == 2560u && hc == 4u) {
+    if ((rank == 320u && hidden == 2560u && hc == 4u) ||
+        (rank == 256u && hidden == 2048u && hc == 4u)) {
         const float lut_lane = HC_DQ_E2M1_LUT[threadIdx.x & 15u];
         const unsigned int ug = blockIdx.x * blockDim.x + threadIdx.x;
-        if (ug >= 204800u) return;
+        const unsigned int total_ug = hc * hidden * (rank / 16u);
+        if (ug >= total_ug) return;
         const uint2 p8 = *reinterpret_cast<const uint2*>(up_packed + (unsigned long long)ug * 8ull);
         __nv_fp8_e4m3 fp8;
         *reinterpret_cast<unsigned char*>(&fp8) = up_scales[ug];
@@ -664,21 +671,30 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_weights_mxfp8(
     unsigned int hidden,
     unsigned int hc
 ) {
-    if (rank != 320u || hidden != 2560u || hc != 4u) __trap();
-    constexpr unsigned int kNTotal = 324u;
-    constexpr unsigned int kNPad = 352u;
-    constexpr unsigned int kBlocksK = 80u;  // 2560 / 32
-    constexpr unsigned long long kScaleOff = 4ull * kNTotal * 2560ull;  // 3,317,760 B
-    constexpr unsigned int kMainThreads = 81u * 4u * kBlocksK;          // 25,920
-    constexpr unsigned int kPadWords = 4u * kBlocksK * ((kNPad - kNTotal) / 4u);  // 2,240
+#ifdef QWEN4_MHC_35B
+    constexpr unsigned int kRank = 256u;
+    constexpr unsigned int kHidden = 2048u;
+#else
+    constexpr unsigned int kRank = 320u;
+    constexpr unsigned int kHidden = 2560u;
+#endif
+    if (rank != kRank || hidden != kHidden || hc != 4u) __trap();
+    constexpr unsigned int kNTotal = kRank + 4u;
+    constexpr unsigned int kFrags = ((kNTotal + 31u) / 32u) * 2u;
+    constexpr unsigned int kNPad = 2u * kFrags * 8u;
+    constexpr unsigned int kBlocksK = kHidden / 32u;
+    constexpr unsigned long long kScaleOff = 4ull * kNTotal * kHidden;
+    constexpr unsigned int kMainThreads = (kNTotal / 4u) * 4u * kBlocksK;
+    constexpr unsigned int kPadWordsPerRow = (kNPad - kNTotal) / 4u;
+    constexpr unsigned int kPadWords = 4u * kBlocksK * kPadWordsPerRow;
 
     const unsigned int g = blockIdx.x * blockDim.x + threadIdx.x;
     unsigned char* const folded_s = folded_mxfp8 + kScaleOff;
     if (g >= kMainThreads) {
         const unsigned int p = g - kMainThreads;
         if (p < kPadWords) {
-            const unsigned int skb = p / 7u;
-            const unsigned int w = p - skb * 7u;
+            const unsigned int skb = p / kPadWordsPerRow;
+            const unsigned int w = p - skb * kPadWordsPerRow;
             *reinterpret_cast<unsigned int*>(folded_s + (unsigned long long)skb * kNPad + kNTotal + w * 4u) = 0u;
         }
         return;
@@ -689,11 +705,11 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_weights_mxfp8(
     const unsigned int rem = g - n4 * (4u * kBlocksK);
     const unsigned int s = rem / kBlocksK;
     const unsigned int kb = rem - s * kBlocksK;
-    const unsigned int gi0 = s * 160u + kb * 2u;
+    const unsigned int gi0 = s * (kHidden / 16u) + kb * 2u;
     const unsigned int n_base = n4 * 4u;
-    const unsigned int r_base = (n4 < 80u) ? n_base : 0u;
-    const unsigned char* const pk = (n4 < 80u) ? down_packed : inject_packed;
-    const unsigned char* const sc = (n4 < 80u) ? down_scales : inject_scales;
+    const unsigned int r_base = (n4 < (kRank / 4u)) ? n_base : 0u;
+    const unsigned char* const pk = (n4 < (kRank / 4u)) ? down_packed : inject_packed;
+    const unsigned char* const sc = (n4 < (kRank / 4u)) ? down_scales : inject_scales;
 
     const uint4* const nw_vec = reinterpret_cast<const uint4*>(norm_w + (unsigned long long)gi0 * 16ull);
     float nw[32];
@@ -710,9 +726,10 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_weights_mxfp8(
     }
 
     unsigned int s4_packed = 0u;
+    constexpr unsigned long long kGroupsPerWidth = (4ull * kHidden) / 16ull;
 #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const unsigned long long grp0 = (unsigned long long)(r_base + (unsigned int)k) * 640ull + gi0;
+        const unsigned long long grp0 = (unsigned long long)(r_base + (unsigned int)k) * kGroupsPerWidth + gi0;
         const uint2 p8_0 = *reinterpret_cast<const uint2*>(pk + grp0 * 8ull);
         const uint2 p8_1 = *reinterpret_cast<const uint2*>(pk + (grp0 + 1ull) * 8ull);
         __nv_fp8_e4m3 fp8_0, fp8_1;
@@ -765,7 +782,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_weights_mxfp8(
         const unsigned int q7 = hc_prep_pack_e4m3x4(fv[28] * inv, fv[29] * inv, fv[30] * inv, fv[31] * inv);
 
         uint4* const dst = reinterpret_cast<uint4*>(
-            folded_mxfp8 + ((unsigned long long)s * kNTotal + n_base + (unsigned int)k) * 2560ull
+            folded_mxfp8 + ((unsigned long long)s * kNTotal + n_base + (unsigned int)k) * (unsigned long long)kHidden
             + (unsigned long long)kb * 32ull);
         uint64_t pol_el;
         asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;\n" : "=l"(pol_el));
@@ -846,22 +863,32 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_up_mxfp8(
     unsigned int hidden,
     unsigned int hc
 ) {
-    if (rank != 320u || hidden != 2560u || hc != 4u) __trap();
-    constexpr unsigned int kRankHalf = 160u;
-    constexpr unsigned int kRankGroups4 = 20u;
-    constexpr unsigned int kStageB2 = 128u * kRankHalf;        // 20,480 B
-    constexpr unsigned int kStageSB2 = 128u * 8u;              //  1,024 B
-    constexpr unsigned long long kUpScaleOff = 80ull * 2ull * kStageB2;  // 3,276,800 B
+#ifdef QWEN4_MHC_35B
+    constexpr unsigned int kRank = 256u;
+    constexpr unsigned int kHidden = 2048u;
+#else
+    constexpr unsigned int kRank = 320u;
+    constexpr unsigned int kHidden = 2560u;
+#endif
+    if (rank != kRank || hidden != kHidden || hc != 4u) __trap();
+    constexpr unsigned int kRankHalf = kRank / 2u;
+    constexpr unsigned int kRankGroups4 = kRank / 16u;
+    constexpr unsigned int kHTiles = kHidden / 32u;
+    constexpr unsigned int kStageB2 = 128u * kRankHalf;
+    constexpr unsigned int kStageSB2 = 128u * 8u;
+    constexpr unsigned long long kUpScaleOff = (unsigned long long)kHTiles * 2ull * kStageB2;
 
     const unsigned int ht = blockIdx.x;
-    if (ht >= 80u) return;
+    if (ht >= kHTiles) return;
     const unsigned int kh = threadIdx.x >> 7;     // 0..1
     const unsigned int br = threadIdx.x & 127u;   // 0..127
     const unsigned int bst = br >> 5;             // 0..3
     const unsigned int bh = br & 31u;             // 0..31
-    const unsigned long long row_id = static_cast<unsigned long long>(bst) * 2560ull + ht * 32ull + bh;
-    const unsigned char* const p_row = up_packed + row_id * kRankHalf + static_cast<unsigned long long>(kh) * 80ull;
-    const unsigned char* const s_row = up_scales + row_id * kRankGroups4 + static_cast<unsigned long long>(kh) * 10ull;
+    const unsigned long long row_id = static_cast<unsigned long long>(bst) * kHidden + ht * 32ull + bh;
+    const unsigned char* const p_row =
+        up_packed + row_id * kRankHalf + static_cast<unsigned long long>(kh) * (kRankHalf / 2u);
+    const unsigned char* const s_row =
+        up_scales + row_id * kRankGroups4 + static_cast<unsigned long long>(kh) * (kRankGroups4 / 2u);
 
     const unsigned long long slice = static_cast<unsigned long long>(ht) * 2ull + kh;
     unsigned char* const q_dst_row = up_mxfp8 + slice * kStageB2 + static_cast<unsigned long long>(br) * kRankHalf;
@@ -871,8 +898,9 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_hc_prep_up_mxfp8(
 
     unsigned int sc_lo = 0u;
     unsigned int sc_hi = 0u;
+    constexpr unsigned int kKbHalf = kRank / 64u;
 #pragma unroll
-    for (unsigned int kb = 0u; kb < 5u; ++kb) {
+    for (unsigned int kb = 0u; kb < kKbHalf; ++kb) {
         const uint4 p16 = *reinterpret_cast<const uint4*>(p_row + kb * 16u);
         const unsigned int s0 = static_cast<unsigned int>(s_row[kb * 2u]);
         const unsigned int s1 = static_cast<unsigned int>(s_row[kb * 2u + 1u]);

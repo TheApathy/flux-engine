@@ -28,8 +28,10 @@ __device__ __forceinline__ void moe_form_rows_mx16(const MoeRows& m, const float
                         : 0u;
     }
     const int byte_shift = ((lane >> 1) & 3) * 8;
+    constexpr int kHiddenPasses = kHidden / 512;
+    constexpr int kHalfTopk = kTopk / 2;
 #pragma unroll 1
-    for (int u = 0; u < 5; ++u) {
+    for (int u = 0; u < kHiddenPasses; ++u) {
         const int h0 = (u * 32 + lane) * 16;
         const int word_lane = u * 4 + (lane >> 3);
         Vec8 sh0, sh1, out0, out1;
@@ -61,18 +63,18 @@ __device__ __forceinline__ void moe_form_rows_mx16(const MoeRows& m, const float
         } else {
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
-                uint4 raw[5];
+                uint4 raw[kHalfTopk];
 #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    const int k = half * 5 + j;
+                for (int j = 0; j < kHalfTopk; ++j) {
+                    const int k = half * kHalfTopk + j;
                     const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
                     raw[j] = load_row16_stream<false>(
                         reinterpret_cast<const __nv_bfloat16*>(static_cast<const uint8_t*>(m.slots) + sk * kHidden + h0),
                         pol);
                 }
 #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    const int k = half * 5 + j;
+                for (int j = 0; j < kHalfTopk; ++j) {
+                    const int k = half * kHalfTopk + j;
                     const uint32_t ek = (__shfl_sync(0xffffffffu, s_word[k], word_lane) >> byte_shift) & 0xffu;
                     const float wk = __shfl_sync(0xffffffffu, my_w, k);
                     const float ws = wk * __uint_as_float(ek << 23);
@@ -105,7 +107,7 @@ __device__ __forceinline__ void moe_form_rows_mx16(const MoeRows& m, const float
 #pragma unroll
             for (int k = 0; k < kTopk; ++k) {
                 const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
-                if (dlane < 20) {
+                if (dlane < (kHidden / 128)) {
                     const unsigned char* p =
                         static_cast<const unsigned char*>(m.slots) + sk * kHidden + (size_t)dlane * 128;
                     asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
@@ -190,8 +192,10 @@ __device__ __forceinline__ void moe_form_rows_mxfp4(const MoeRows& m, const floa
                         : 0u;
     }
     const int byte_shift = ((lane >> 1) & 3) * 8;
+    constexpr int kHiddenPasses = kHidden / 512;
+    constexpr int kHalfTopk = kTopk / 2;
 #pragma unroll 1
-    for (int u = 0; u < 5; ++u) {
+    for (int u = 0; u < kHiddenPasses; ++u) {
         const int h0 = (u * 32 + lane) * 16;
         const int word_lane = u * 4 + (lane >> 3);
         Vec8 sh0, sh1, out0, out1;
@@ -227,17 +231,17 @@ __device__ __forceinline__ void moe_form_rows_mxfp4(const MoeRows& m, const floa
         } else {
 #pragma unroll
             for (int half = 0; half < 2; ++half) {
-                uint2 raw[5];
+                uint2 raw[kHalfTopk];
 #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    const int k = half * 5 + j;
+                for (int j = 0; j < kHalfTopk; ++j) {
+                    const int k = half * kHalfTopk + j;
                     const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
                     raw[j] = load_row8_stream(
                         static_cast<const uint8_t*>(m.slots) + sk * (kHidden / 2) + (h0 >> 1), pol);
                 }
 #pragma unroll
-                for (int j = 0; j < 5; ++j) {
-                    const int k = half * 5 + j;
+                for (int j = 0; j < kHalfTopk; ++j) {
+                    const int k = half * kHalfTopk + j;
                     const uint32_t ek = (__shfl_sync(0xffffffffu, s_word[k], word_lane) >> byte_shift) & 0xffu;
                     const float wk = __shfl_sync(0xffffffffu, my_w, k);
                     const float ws = wk * __uint_as_float(ek << 23);
@@ -299,7 +303,7 @@ __device__ __forceinline__ void moe_form_rows_mxfp4(const MoeRows& m, const floa
 #pragma unroll
             for (int k = 0; k < kTopk; ++k) {
                 const size_t sk = (size_t)(uint32_t)__shfl_sync(0xffffffffu, my_perm, k);
-                if (dlane < 10) {
+                if (dlane < ((kHidden / 2) / 128)) {
                     const unsigned char* p =
                         static_cast<const unsigned char*>(m.slots) + sk * (kHidden / 2) + (size_t)dlane * 128;
                     asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
@@ -328,7 +332,7 @@ __device__ __forceinline__ void moe_prologue_gatepre(const MoeRows& m, const flo
     }
 }
 
-template <bool kMx, typename Shape = Qwen4FlashNextShape>
+template <bool kMx, typename Shape = HcActiveShape>
 __device__ __forceinline__ void combine_moe_tile_gatepre(unsigned char* smem, const MoeRows& m,
                                                          const float* gate_scalars, __nv_bfloat16* hyper,
                                                          __nv_bfloat16* residual, const __nv_bfloat16* folded,
@@ -385,7 +389,7 @@ __device__ __forceinline__ void combine_moe_tile_gatepre(unsigned char* smem, co
     }
 }
 
-template <bool kMx, typename Shape = Qwen4FlashNextShape>
+template <bool kMx, typename Shape = HcActiveShape>
 __device__ __forceinline__ void moe_rows_block_gatepre(__nv_bfloat16* moe_rows, const void* slots,
                                                        const uint8_t* slot_scales, const int* token_to_perm,
                                                        const float* topk_weights, const __nv_bfloat16* shared_out,

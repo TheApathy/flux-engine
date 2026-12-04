@@ -34,8 +34,8 @@ impl Qwen4HyperConnection {
         residual: DevicePtr,
     ) -> Result<()> {
         ensure!(
-            self.hidden_size == 2560 && self.hc_count == 4,
-            "HC16 requires canonical Flash-Next geometry"
+            (self.hidden_size == 2560 || self.hidden_size == 2048) && self.hc_count == 4,
+            "HC16 requires canonical Qwen4 geometry"
         );
         let hidden = span(hidden, ROWS * self.residual_width() * 2)?;
         let packed = span(packed, ROWS * self.hidden_size * 2)?;

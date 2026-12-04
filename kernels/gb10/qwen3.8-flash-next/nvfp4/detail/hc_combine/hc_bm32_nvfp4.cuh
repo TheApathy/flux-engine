@@ -28,10 +28,10 @@ namespace hc_bm32_nvfp4 {
 constexpr int kBM32 = hc_2cta::kBM2;            // 32
 constexpr int kThreads32 = hc_2cta::kThreads2;  // 256
 constexpr int kBH32 = 32;
-constexpr int kRank32 = Qwen4FlashNextShape::kMhcRank;
-constexpr int kRankHalf = Qwen4FlashNextShape::kMhcRankHalf;
-constexpr int kRankGroups = Qwen4FlashNextShape::kMhcRankNvfp4Groups;
-constexpr int kSmemBytes = hc_2cta::kSmemBytes2;  // 47,232 B (2 CTAs/SM exact)
+constexpr int kRank32 = HcActiveShape::kMhcRank;
+constexpr int kRankHalf = HcActiveShape::kMhcRankHalf;
+constexpr int kRankGroups = HcActiveShape::kMhcRankNvfp4Groups;
+constexpr int kSmemBytes = hc_2cta::kSmemBytes2;  // 47,232 B (Flash-Next) or 39,040 B (35B)
 
 // Phase 1 DSMEM handoff inside [41472 .. 47104) (between sQ [0..41472) and sRstd [47104..47232))
 constexpr int kOffDownOwn = kBM32 * kNTotal * 4;
@@ -56,7 +56,11 @@ static_assert(kOffRstd4 + kBM32 * kStreams * 4 <= kOffDownFp4,
               "bm32_nvfp4 Phase 2 DSMEM dst disjoint from Phase 1 handoff");
 static_assert(kOffDotAcc4 + 4 * 8 * 32 * 4 <= kSmemBytes,
               "bm32_nvfp4 Phase 2 SMEM fits within 47,232 B 2-CTA/SM budget");
+#ifdef QWEN4_MHC_35B
+static_assert(kSmemBytes <= 47232, "35B bm32_nvfp4 fits inside 47232 B launcher smem");
+#else
 static_assert(kSmemBytes == 47232, "launcher passes 47232 bytes of dynamic smem for bm32_nvfp4");
+#endif
 
 __device__ __forceinline__ void check_bm32_nvfp4_smem() {
     unsigned int dyn;
@@ -251,7 +255,7 @@ __device__ __forceinline__ float produce_rows_inject_bm32(
 }
 
 template <bool kAmax, bool kMxfp8Gate, bool kCoreNormalL2 = false, bool kPreloadedB = false, bool kPreloadedH = false,
-          typename Shape = Qwen4FlashNextShape>
+          typename Shape = HcActiveShape>
 __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -371,7 +375,7 @@ __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
             const int lane = tid & 31;
             float fv[16];
             float gmax = 0.0f;
-            if (lane < 20) {
+            if (lane < kRankGroups) {
                 const __nv_bfloat162* src =
                     reinterpret_cast<const __nv_bfloat162*>(sdown_own + r_local * kRank32 + lane * 16);
 #pragma unroll
@@ -390,7 +394,7 @@ __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
             const float s2_row = pos ? __fdiv_rn(rmax, 6.0f * 448.0f) : 0.0f;
             unsigned int q0 = 0u, q1 = 0u;
             unsigned char sc_byte = 0u;
-            if (lane < 20 && pos && gmax > 0.0f) {
+            if (lane < kRankGroups && pos && gmax > 0.0f) {
                 const float sf_f = fminf(__fmul_rn(gmax, inv_s2_over_6), 448.0f);
                 unsigned int sf_b = static_cast<unsigned int>(cvt_f32_to_e4m3(sf_f)) & 0x7fu;
                 if (cvt_e4m3_to_f32(static_cast<unsigned char>(sf_b)) < sf_f && sf_b < 0x7eu) ++sf_b;
@@ -401,9 +405,9 @@ __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
                 q1 = quant8_e2m1(fv + 8, q_inv);
             }
             __syncthreads();
-            if (lane < 20) {
-                reinterpret_cast<uint2*>(smem + kOffDownFp4)[r_local * 20 + lane] = make_uint2(q0, q1);
-                (smem + kOffDownSc)[r_local * 20 + lane] = sc_byte;
+            if (lane < kRankGroups) {
+                reinterpret_cast<uint2*>(smem + kOffDownFp4)[r_local * kRankGroups + lane] = make_uint2(q0, q1);
+                (smem + kOffDownSc)[r_local * kRankGroups + lane] = sc_byte;
             }
             if (lane == 0) {
                 reinterpret_cast<float*>(smem + kOffDownS2)[r_local] = s2_row;
@@ -438,25 +442,27 @@ __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
         const uint4* fp1 = reinterpret_cast<const uint4*>(cluster.map_shared_rank(smem + kOffDownFp4, 1));
         const uint4* fp2 = reinterpret_cast<const uint4*>(cluster.map_shared_rank(smem + kOffDownFp4, 2));
         const uint4* fp3 = reinterpret_cast<const uint4*>(cluster.map_shared_rank(smem + kOffDownFp4, 3));
-        for (int idx = tid; idx < kBM32 * (kRankHalf / 16); idx += kThreads32) {
-            const int row = idx / 10;
-            const int c = idx - row * 10;
+        constexpr int kA4VecsPerRow = kRankHalf / 16;
+        constexpr int kSA4WordsPerRow = kRankGroups / 4;
+        for (int idx = tid; idx < kBM32 * kA4VecsPerRow; idx += kThreads32) {
+            const int row = idx / kA4VecsPerRow;
+            const int c = idx - row * kA4VecsPerRow;
             const int sr = row >> 3;
             const int rl = row & 7;
             const uint4* src = (sr == 0) ? fp0 : ((sr == 1) ? fp1 : ((sr == 2) ? fp2 : fp3));
-            reinterpret_cast<uint4*>(smem + kOffA4)[idx] = src[rl * 10 + c];
+            reinterpret_cast<uint4*>(smem + kOffA4)[idx] = src[rl * kA4VecsPerRow + c];
         }
-        if (tid < kBM32 * (kRankGroups / 4)) {
+        if (tid < kBM32 * kSA4WordsPerRow) {
             const uint32_t* sc0 = reinterpret_cast<const uint32_t*>(cluster.map_shared_rank(smem + kOffDownSc, 0));
             const uint32_t* sc1 = reinterpret_cast<const uint32_t*>(cluster.map_shared_rank(smem + kOffDownSc, 1));
             const uint32_t* sc2 = reinterpret_cast<const uint32_t*>(cluster.map_shared_rank(smem + kOffDownSc, 2));
             const uint32_t* sc3 = reinterpret_cast<const uint32_t*>(cluster.map_shared_rank(smem + kOffDownSc, 3));
-            const int row = tid / 5;
-            const int c = tid - row * 5;
+            const int row = tid / kSA4WordsPerRow;
+            const int c = tid - row * kSA4WordsPerRow;
             const int sr = row >> 3;
             const int rl = row & 7;
             const uint32_t* src = (sr == 0) ? sc0 : ((sr == 1) ? sc1 : ((sr == 2) ? sc2 : sc3));
-            reinterpret_cast<uint32_t*>(smem + kOffSA4)[tid] = src[rl * 5 + c];
+            reinterpret_cast<uint32_t*>(smem + kOffSA4)[tid] = src[rl * kSA4WordsPerRow + c];
         }
         if (tid < kBM32) {
             const float* s20 = reinterpret_cast<const float*>(cluster.map_shared_rank(smem + kOffDownS2, 0));
@@ -538,13 +544,15 @@ __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
             }
         }
 
+        constexpr int kHTilesPerGroup = (kHidden / kBH32) / 8;
+        constexpr int kKSteps4 = kRank32 / 64;
 #pragma unroll 1
-        for (int ti = 0; ti < 10; ++ti) {
+        for (int ti = 0; ti < kHTilesPerGroup; ++ti) {
             const int ht = warp_id + 8 * ti;
             const int h0 = ht * kBH32;
             bool has_next = false;
             int next_ht = ht;
-            if (ti + 1 < 10) {
+            if (ti + 1 < kHTilesPerGroup) {
                 has_next = true;
                 next_ht = warp_id + 8 * (ti + 1);
             } else if (g == 0) {
@@ -564,7 +572,7 @@ __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
             const int fr1 = fr0 + 8;
             const int m_sfa = wm * 16 + group_id + 8 * (lane & 1);
 #pragma unroll 1
-            for (int kt = 0; kt < 5; ++kt) {
+            for (int kt = 0; kt < kKSteps4; ++kt) {
                 const int byte_base = kt * 32 + tid4 * 4;
                 const int sc_base = kt * 4;
                 const unsigned int a0 = *reinterpret_cast<const unsigned int*>(smem + kOffA4 + fr0 * kRankHalf + byte_base);
@@ -818,7 +826,7 @@ __device__ __forceinline__ void inject_upmix_bm32_nvfp4_body(
     }
 }
 
-template <bool kAmax, typename Shape = Qwen4FlashNextShape>
+template <bool kAmax, typename Shape = HcActiveShape>
 __device__ __forceinline__ void combine_inject_upmix_bm32_nvfp4_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,

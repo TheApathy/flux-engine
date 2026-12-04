@@ -17,7 +17,11 @@
 
 namespace {
 
+#ifdef QWEN4_MHC_35B
+constexpr unsigned int kHidden = 2048;
+#else
 constexpr unsigned int kHidden = 2560;
+#endif
 constexpr unsigned int kStreams = 4;
 constexpr unsigned int kWidth = kHidden * kStreams;
 constexpr unsigned int kThreads = 256;

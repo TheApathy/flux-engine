@@ -87,6 +87,7 @@ __device__ __forceinline__ float produce_rows(unsigned char* smem, const Operand
         }
         produce_stage(0, 0, 0, 0);
         load_stage(4, 0);
+#pragma unroll 1
         for (int q0 = 0; q0 < kSteps; q0 += kSlots) {
 #pragma unroll
             for (int u = 0; u < kSlots; ++u) {
@@ -154,6 +155,7 @@ __device__ __forceinline__ float produce_rows(unsigned char* smem, const Operand
         load(0);
         produce(0, 0, 0);
         load(1);
+#pragma unroll 1
         for (int q0 = 0; q0 < kSteps; q0 += kSlots) {
 #pragma unroll
             for (int u = 0; u < kSlots; ++u) {
@@ -192,8 +194,9 @@ __device__ __forceinline__ void preload_b_stage(unsigned char* smem, const __nv_
     const int n0 = mt >> 2;
     const int part8 = (mt & 3) * 8;
     const __nv_bfloat16* w_q0 = wsrc + (size_t)n0 * kHidden + part8 + q * kBK;
+    constexpr int kRankChunks64 = kRankBase / 64;
 #pragma unroll
-    for (int j = 0; j < 5; ++j) {
+    for (int j = 0; j < kRankChunks64; ++j) {
         const int n = n0 + j * 64;
         const __nv_bfloat16* src = w_q0 + (size_t)(j * 64 * kHidden);
         cp_async16_keep(&sB[bslot][n][part8], src, true, policy_evict_last());
@@ -224,13 +227,14 @@ __device__ __forceinline__ void multiply_rows(unsigned char* smem, const __nv_bf
     const int part8 = (mt & 3) * 8;
     const __nv_bfloat16* w_base0 = wsrc + (size_t)n0 * kHidden + part8;
     const bool ok5 = (n0 + kRankBase) < kNTotal;
+    constexpr int kRankChunks64 = kRankBase / 64;
     auto load_b = [&](int q, int bslot) {
         const __nv_bfloat16* src = w_base0 + q * kBK;
 #pragma unroll
-        for (int j = 0; j < 5; ++j) {
+        for (int j = 0; j < kRankChunks64; ++j) {
             const int n = n0 + j * 64;
             cp_async16_keep(&sB[bslot][n][part8], src, true, policy_evict_last());
-            if (j < 4 || ok5) {
+            if (j < (kRankChunks64 - 1) || ok5) {
                 asm("add.s64 %0, %0, %1;" : "+l"(src) : "l"((long long)(64 * kHidden * sizeof(__nv_bfloat16))));
             }
         }
@@ -271,15 +275,25 @@ __device__ __forceinline__ void multiply_rows(unsigned char* smem, const __nv_bf
             }
         }
     };
-    static_assert(kSteps == 80 && kStagesB == 3, "period-6 unroll assumes kSteps=80, kStagesB=3");
-    for (int q0 = 0; q0 < 78; q0 += 6) {
+    static_assert((kSteps == 80 || kSteps == 64) && kStagesB == 3,
+                  "period-6 unroll assumes kSteps in {64, 80}, kStagesB=3");
+    constexpr int kMainEnd = (kSteps / 6) * 6;
+#pragma unroll 1
+    for (int q0 = 0; q0 < kMainEnd; q0 += 6) {
 #pragma unroll
         for (int u = 0; u < 6; ++u) {
             step_mma(q0 + u, u & 1, u % kStagesB, (u + 2) % kStagesB);
         }
     }
-    step_mma(78, 0, 0, 2);
-    step_mma(79, 1, 1, 0);
+    if constexpr (kSteps == 80) {
+        step_mma(78, 0, 0, 2);
+        step_mma(79, 1, 1, 0);
+    } else {
+        step_mma(60, 0, 0, 2);
+        step_mma(61, 1, 1, 0);
+        step_mma(62, 0, 2, 1);
+        step_mma(63, 1, 0, 2);
+    }
 }
 
 struct Outputs {
@@ -293,7 +307,7 @@ struct Outputs {
 };
 
 template <bool kL2Hint, bool kPipe3 = false, bool kPreloadedB = false, bool kPreloadedH = kPreloadedB,
-          typename Shape = Qwen4FlashNextShape>
+          typename Shape = HcActiveShape>
 __device__ __forceinline__ void prepare_tile(unsigned char* smem, const Operands& op,
                                              const __nv_bfloat16* __restrict__ folded, const Outputs& out,
                                              unsigned int num_tokens, unsigned int hidden_size, float eps,
@@ -571,15 +585,16 @@ __device__ __forceinline__ void moe_form_rows(const MoeRows& m, const MoeScratch
         Vec8 sh, out;
         sh.raw = load16_evict_first(m.shared_out + (size_t)t * kHidden + h0);
         float acc[8];
+        constexpr int kHalfTopk = kTopk / 2;
 #pragma unroll
         for (int i = 0; i < 8; ++i) acc[i] = 0.0f;
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
-            uint4 raw[5];
-            uint32_t e[5];
+            uint4 raw[kHalfTopk];
+            uint32_t e[kHalfTopk];
 #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                const int k = half * 5 + j;
+            for (int j = 0; j < kHalfTopk; ++j) {
+                const int k = half * kHalfTopk + j;
                 const size_t slot = (size_t)sc.perm[r * kTopk + k];
                 if constexpr (kMx) {
                     const uint2 q = load8_stream(static_cast<const uint8_t*>(m.slots) + slot * kHidden + h0);
@@ -591,8 +606,8 @@ __device__ __forceinline__ void moe_form_rows(const MoeRows& m, const MoeScratch
                 }
             }
 #pragma unroll
-            for (int j = 0; j < 5; ++j) {
-                const int k = half * 5 + j;
+            for (int j = 0; j < kHalfTopk; ++j) {
+                const int k = half * kHalfTopk + j;
                 const float w = sc.wts[r * kTopk + k];
                 decode_slot8<kMx>(raw[j], e[j], w, acc);
             }
@@ -623,7 +638,7 @@ __device__ __forceinline__ void moe_prologue(const MoeRows& m, const MoeScratch&
 // postpre: rank s forms rows 16 s .. 16 s + 15 of the tile, then the tile runs
 // the inject pass on the formed rows. The prologue's scratch sits in the
 // tile's routing slots and (dot) the operand ring, idle until prepare_tile.
-template <bool kMx, typename Shape = Qwen4FlashNextShape>
+template <bool kMx, typename Shape = HcActiveShape>
 __device__ __forceinline__ void combine_moe_tile(unsigned char* smem, const MoeRows& m,
                                                  __nv_bfloat16* hyper, __nv_bfloat16* residual,
                                                  const __nv_bfloat16* folded, const Outputs& out,
@@ -776,7 +791,7 @@ qwen4_hc_combine_moe_gemm_mx(
 // Lever `postsplit`: only the row formation, 16 rows per block (grid
 // ceil(T / 16), block 512); qwen4_hc_inject_gemm_ws_l2h then injects
 // `moe_rows` as a pending core output. `slot_scales` null: bf16 slot rows.
-template <bool kMx, typename Shape = Qwen4FlashNextShape>
+template <bool kMx, typename Shape = HcActiveShape>
 __device__ __forceinline__ void moe_rows_block(__nv_bfloat16* moe_rows, const void* slots,
                                                const uint8_t* slot_scales, const int* token_to_perm,
                                                const float* topk_weights, const __nv_bfloat16* shared_out,

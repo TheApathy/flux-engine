@@ -25,11 +25,10 @@ namespace hc_bm32_mxfp8 {
 constexpr int kBM32 = hc_2cta::kBM2;               // 32
 constexpr int kThreads32 = hc_2cta::kThreads2;     // 256
 constexpr int kBH32 = 32;
-constexpr int kRank32 = Qwen4FlashNextShape::kMhcRank;
-constexpr int kRankHalf = Qwen4FlashNextShape::kMhcRankHalf;
-constexpr int kRankGroups4 = Qwen4FlashNextShape::kMhcRankNvfp4Groups;
-constexpr int kRankGroups8 = Qwen4FlashNextShape::kMhcRankMxfp8Groups;
-constexpr int kSmemBytes = hc_2cta::kSmemBytes2;   // 47,232 B (2 CTAs/SM exact)
+constexpr int kRank32 = HcActiveShape::kMhcRank;
+constexpr int kRankHalf = HcActiveShape::kMhcRankHalf;
+constexpr int kRankGroups4 = HcActiveShape::kMhcRankNvfp4Groups;
+constexpr int kRankGroups8 = HcActiveShape::kMhcRankMxfp8Groups;
 
 // Phase 1 DSMEM handoff inside [41472 .. 47104) (between sQ [0..41472) and sRstd [47104..47232))
 constexpr int kOffDownOwn = kBM32 * kNTotal * 4;
@@ -40,7 +39,7 @@ static_assert(kOffDownOwn + (kBM32 / kStreams) * kRank32 * 2 <= hc_2cta::kOffRst
 static_assert(kOffDownSc8 + (kBM32 / kStreams) * 12 <= hc_2cta::kOffRstd2,
               "bm32_mxfp8 quantized handoff fits between sQ and sRstd");
 
-// Phase 2 SMEM layout (active after DSMEM copy + cluster.sync(); exact 47,232 B!)
+// Phase 2 SMEM layout (active after DSMEM copy + cluster.sync(); <= 47,232 B!)
 constexpr int kOffA8 = 0;
 constexpr int kOffSA8 = kOffA8 + kBM32 * kRank32;
 constexpr int kOffRstd8 = kOffSA8 + kBM32 * 12;
@@ -50,11 +49,17 @@ constexpr int kOffH8 = kOffSB8 + kStreams * kBH32 * 8;
 constexpr int kOffO8 = kOffH8 + kBM32 * kStreams * kBH32 * 2;
 constexpr int kOffWarpDot8 = kOffO8 + kBM32 * kBH32 * 2;
 constexpr int kOffDotAcc8 = kOffWarpDot8 + 2 * kBM32 * 4;
+constexpr int kPhase2Bytes8 = kOffDotAcc8 + 4 * 8 * 32 * 4;
+constexpr int kSmemBytes = kPhase2Bytes8 > hc_2cta::kSmemBytes2 ? kPhase2Bytes8 : hc_2cta::kSmemBytes2;
 static_assert(kOffRstd8 + kBM32 * kStreams * 4 <= kOffDownFp8,
               "bm32_mxfp8 Phase 2 DSMEM dst disjoint from Phase 1 handoff");
-static_assert(kOffDotAcc8 + 4 * 8 * 32 * 4 <= kSmemBytes,
+static_assert(kPhase2Bytes8 <= kSmemBytes,
               "bm32_mxfp8 Phase 2 SMEM fits within 47,232 B 2-CTA/SM budget");
+#ifdef QWEN4_MHC_35B
+static_assert(kSmemBytes <= 47232, "35B bm32_mxfp8 fits inside 47232 B launcher smem");
+#else
 static_assert(kSmemBytes == 47232, "launcher passes 47232 bytes of dynamic smem for bm32_mxfp8");
+#endif
 
 __device__ __forceinline__ void check_bm32_mxfp8_smem() {
     unsigned int dyn;
@@ -168,7 +173,7 @@ __device__ __forceinline__ void mma_mxfp8_m16n8k32(
 }
 
 template <bool kAmax, bool kMxfp8Gate, bool kCoreNormalL2 = false, bool kPreloadedB = false, bool kPreloadedH = false,
-          typename Shape = Qwen4FlashNextShape>
+          typename Shape = HcActiveShape>
 __device__ __forceinline__ void inject_upmix_bm32_mxfp8_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,
@@ -284,13 +289,13 @@ __device__ __forceinline__ void inject_upmix_bm32_mxfp8_body(
         __syncthreads();
 
         // 8 warps quantize 8 owned `down` rows in-place -> MXFP8 (E4M3 + block-32 UE8M0).
-        // Lanes 0..19 handle 2 lanes per 32-element block (16 elems/lane).
+        // Lanes 0..(kRankGroups4-1) handle 2 lanes per 32-element block (16 elems/lane).
         {
             const int r_local = tid >> 5;
             const int lane = tid & 31;
             float fv[16];
             float amax16 = 0.0f;
-            if (lane < 20) {
+            if (lane < kRankGroups4) {
                 const __nv_bfloat162* src =
                     reinterpret_cast<const __nv_bfloat162*>(sdown_own + r_local * kRank32 + lane * 16);
 #pragma unroll
@@ -304,7 +309,7 @@ __device__ __forceinline__ void inject_upmix_bm32_mxfp8_body(
             const float amax32 = fmaxf(amax16, __shfl_xor_sync(0xffffffffu, amax16, 1));
             uint4 q16 = make_uint4(0u, 0u, 0u, 0u);
             unsigned char ss = 0u;
-            if (lane < 20 && amax32 > 0.0f) {
+            if (lane < kRankGroups4 && amax32 > 0.0f) {
                 int e;
                 const float m = frexpf(__fmul_rn(amax32, 1.0f / 448.0f), &e);
                 int k = (m == 0.5f) ? e - 1 : e;
@@ -317,8 +322,8 @@ __device__ __forceinline__ void inject_upmix_bm32_mxfp8_body(
                 ss = static_cast<unsigned char>(k + 127);
             }
             __syncthreads();
-            if (lane < 20) {
-                reinterpret_cast<uint4*>(smem + kOffDownFp8)[r_local * 20 + lane] = q16;
+            if (lane < kRankGroups4) {
+                reinterpret_cast<uint4*>(smem + kOffDownFp8)[r_local * kRankGroups4 + lane] = q16;
                 if ((lane & 1) == 0) {
                     (smem + kOffDownSc8)[r_local * 12 + (lane >> 1)] = ss;
                 }
@@ -440,8 +445,9 @@ __device__ __forceinline__ void inject_upmix_bm32_mxfp8_body(
             }
         }
 
+        constexpr int kHTilesPerGroup = (kHidden / kBH32) / 8;
 #pragma unroll 1
-        for (int ti = 0; ti < 10; ++ti) {
+        for (int ti = 0; ti < kHTilesPerGroup; ++ti) {
             const int ht = warp_id + 8 * ti;
 
             float acc[kStreams][4];
@@ -733,7 +739,7 @@ __device__ __forceinline__ void inject_upmix_bm32_mxfp8_body(
     }
 }
 
-template <bool kAmax, typename Shape = Qwen4FlashNextShape>
+template <bool kAmax, typename Shape = HcActiveShape>
 __device__ __forceinline__ void combine_inject_upmix_bm32_mxfp8_body(
     unsigned char* smem,
     __nv_bfloat16* __restrict__ hyper,

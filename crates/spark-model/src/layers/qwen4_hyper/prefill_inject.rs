@@ -51,7 +51,8 @@ use crate::layers::qwen4_fast_proj;
 
 pub(crate) const SELECTOR: &str = "ATLAS_QWEN4_PREFILL_MHC_FUSED";
 
-const FUSED_HIDDEN: usize = 2560;
+const FUSED_HIDDEN_FN: usize = 2560;
+const FUSED_HIDDEN_35B: usize = 2048;
 const FUSED_STREAMS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -168,7 +169,8 @@ pub(super) fn disjoint(a: DevicePtr, a_bytes: usize, b: DevicePtr, b_bytes: usiz
 
 impl Qwen4HyperConnection {
     fn canonical_fused_geometry(&self) -> bool {
-        self.hidden_size == FUSED_HIDDEN && self.hc_count == FUSED_STREAMS
+        (self.hidden_size == FUSED_HIDDEN_FN || self.hidden_size == FUSED_HIDDEN_35B)
+            && self.hc_count == FUSED_STREAMS
     }
 
     fn deferral_selected(&self, boundary: Boundary) -> Result<bool> {
@@ -203,6 +205,7 @@ impl Qwen4HyperConnection {
         gpu: &dyn GpuBackend,
         stream: u64,
     ) -> Result<()> {
+        pending::set_active_hidden(self.hidden_size as u32);
         if self.deferral_selected(boundary)? {
             return pending::defer(PendingInject {
                 hyper,

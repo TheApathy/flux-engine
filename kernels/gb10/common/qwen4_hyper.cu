@@ -117,6 +117,82 @@ extern "C" __global__ void qwen4_ple_gather_bf16_rows(
     output[linear] = __ldg(&base[(unsigned long long)row * head_dim + dim]);
 }
 
+// Vectorized 8-element (uint2 FP8 -> uint4 BF16) resident-table gather for
+// `head_dim % 8 == 0` (e.g. `head_dim == 128`, `ple_embed == 2048` on Qwen4-35B-A3B).
+// Eliminates per-element 32-bit integer divisions and scalar byte transactions
+// while preserving 0-ULP bit-identical rounding to `qwen4_ple_gather_fp8_rows`.
+extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gather_fp8_rows_vec8(
+    const unsigned long long* __restrict__ shard_ptrs,
+    const unsigned int* __restrict__ selections,
+    float weight_scale,
+    __nv_bfloat16* __restrict__ output,
+    unsigned int num_tokens,
+    unsigned int head_dim) {
+    const unsigned int vecs_per_head = head_dim >> 3;
+    if (vecs_per_head == 0u || (head_dim & 7u) != 0u) return;
+    const unsigned int vecs_per_tok = 16u * vecs_per_head;
+    const unsigned int vec_idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int total_vecs = num_tokens * vecs_per_tok;
+    if (vec_idx >= total_vecs) return;
+
+    unsigned int token;
+    unsigned int head;
+    unsigned int v;
+    if (head_dim == 128u) {
+        token = vec_idx >> 8;
+        head = (vec_idx >> 4) & 15u;
+        v = vec_idx & 15u;
+    } else {
+        token = vec_idx / vecs_per_tok;
+        const unsigned int rem = vec_idx - token * vecs_per_tok;
+        head = rem / vecs_per_head;
+        v = rem - head * vecs_per_head;
+    }
+
+    const unsigned int pair_idx = token * 16u + head;
+    unsigned int shard;
+    unsigned int row;
+    if (((unsigned long long)selections & 7ull) == 0ull) {
+        const uint2 sel = __ldg(&reinterpret_cast<const uint2*>(selections)[pair_idx]);
+        shard = sel.x;
+        row = sel.y;
+    } else {
+        shard = __ldg(&selections[pair_idx * 2u]);
+        row = __ldg(&selections[pair_idx * 2u + 1u]);
+    }
+    if (shard >= 128u) return;
+
+    const unsigned char* base =
+        reinterpret_cast<const unsigned char*>(__ldg(&shard_ptrs[shard]));
+    const unsigned char* src = base + (unsigned long long)row * head_dim + (v << 3);
+
+    unsigned char raw_bytes[8];
+    if (((unsigned long long)src & 7ull) == 0ull) {
+        const uint2 packed = __ldg(reinterpret_cast<const uint2*>(src));
+        *reinterpret_cast<unsigned int*>(&raw_bytes[0]) = packed.x;
+        *reinterpret_cast<unsigned int*>(&raw_bytes[4]) = packed.y;
+    } else {
+        #pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            raw_bytes[e] = __ldg(&src[e]);
+        }
+    }
+
+    unsigned int out_words[4];
+    #pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        __nv_fp8_e4m3 f0, f1;
+        *(unsigned char*)&f0 = raw_bytes[2 * p];
+        *(unsigned char*)&f1 = raw_bytes[2 * p + 1];
+        const __nv_bfloat16 b0 = __float2bfloat16((float)f0 * weight_scale);
+        const __nv_bfloat16 b1 = __float2bfloat16((float)f1 * weight_scale);
+        const __nv_bfloat162 b01 = __halves2bfloat162(b0, b1);
+        out_words[p] = *reinterpret_cast<const unsigned int*>(&b01);
+    }
+    reinterpret_cast<uint4*>(output)[vec_idx] =
+        make_uint4(out_words[0], out_words[1], out_words[2], out_words[3]);
+}
+
 __device__ __forceinline__ float warp_sum(float v);
 
 // Complete one-token PLE join. The projection GEMVs are dispatched through
@@ -929,21 +1005,27 @@ qwen4_hc_inject_group_norm_v2(
     unsigned int hidden_size,
     unsigned int hc_count,
     float eps) {
-    if (hidden_size != 2560u || hc_count != 4u || blockDim.x != 320u) return;
+    if (hc_count != 4u
+        || !((hidden_size == 2560u && blockDim.x == 320u)
+             || (hidden_size == 2048u && blockDim.x == 256u))) {
+        return;
+    }
     const unsigned int token = blockIdx.x;
     const unsigned int stream_id = blockIdx.y;
     const unsigned int tid = threadIdx.x;
     const unsigned int lane = tid & 31u;
     const unsigned int warp = tid >> 5;
 
+    const unsigned long long h_u64 = (unsigned long long)hidden_size;
+    const unsigned long long r_width = h_u64 * 4ull;
     const unsigned long long stream_base =
-        ((unsigned long long)token * 4ull + (unsigned long long)stream_id) * 2560ull;
-    const unsigned long long core_base = (unsigned long long)token * 2560ull;
-    const unsigned long long weight_base = (unsigned long long)stream_id * 2560ull;
+        ((unsigned long long)token * 4ull + (unsigned long long)stream_id) * h_u64;
+    const unsigned long long core_base = (unsigned long long)token * h_u64;
+    const unsigned long long weight_base = (unsigned long long)stream_id * h_u64;
 
     const __nv_bfloat16 raw_scale = (inject_opt != nullptr)
         ? __ldg(inject_opt + (unsigned long long)token * 4ull + stream_id)
-        : __ldg(residual + (unsigned long long)token * 10240ull + 10236ull + stream_id);
+        : __ldg(residual + (unsigned long long)token * r_width + (r_width - 4ull) + stream_id);
     const float scale = __bfloat162float(raw_scale);
 
     const uint4 h_vec = reinterpret_cast<const uint4*>(hyper + stream_base)[tid];
@@ -991,7 +1073,7 @@ qwen4_hc_inject_group_norm_v2(
         for (int e = 0; e < 8; ++e) {
             const float x1 = smem_x[tid][e];
             float s = x[e] * x[e] + x1 * x1;
-            if (tid < 64u) {
+            if (hidden_size == 2560u && tid < 64u) {
                 const float x2 = smem_x[128u + tid][e];
                 s += x2 * x2;
             }
@@ -1021,7 +1103,7 @@ qwen4_hc_inject_group_norm_v2(
         float tot = partial[lane];
         tot = warp_sum(tot);
         if (lane == 0u) {
-            const float inv = rsqrtf(tot / 2560.0f + eps);
+            const float inv = rsqrtf(tot / (float)hidden_size + eps);
             inv_shared = inv;
             if (rstd_out != nullptr) {
                 rstd_out[(unsigned long long)token * 4ull + stream_id] = inv;
@@ -1350,7 +1432,8 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
 
     float q2v[4], k2v[4];
     float dotv[4];
-    if (hidden_size == 2560u) {
+    if (hidden_size == 2560u || hidden_size == 2048u) {
+        const float h_f32 = (float)hidden_size;
         float q_reg[4][3], k_reg[4][3];
         float nq_reg[4][3], nk_reg[4][3];
         #pragma unroll
@@ -1360,7 +1443,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
             #pragma unroll
             for (unsigned int s = 0; s < 3u; ++s) {
                 const unsigned int h = h0 + s * QWEN4_PLE_PREPARE_THREADS;
-                if (h < 2560u) {
+                if (h < hidden_size) {
                     const float q = __bfloat162float(__ldg(&hyper[base + h]));
                     const float k = __bfloat162float(__ldg(&key[base + h]));
                     q_reg[r][s] = q;
@@ -1385,7 +1468,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
             #pragma unroll
             for (unsigned int s = 0; s < 3u; ++s) {
                 const unsigned int h = h0 + s * QWEN4_PLE_PREPARE_THREADS;
-                if (h < 2560u) {
+                if (h < hidden_size) {
                     const unsigned int i = weight_base + h;
                     nq_reg[r][s] = __bfloat162float(__ldg(&norm_query[i]));
                     nk_reg[r][s] = __bfloat162float(__ldg(&norm_key[i]));
@@ -1396,8 +1479,8 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
 
         float q_tot = __shfl_sync(0xffffffffu, warp_sum(q_parts[lane]), 0);
         float k_tot = __shfl_sync(0xffffffffu, warp_sum(k_parts[lane]), 0);
-        const float inv_q = rsqrtf(q_tot / 2560.0f + eps);
-        const float inv_k = rsqrtf(k_tot / 2560.0f + eps);
+        const float inv_q = rsqrtf(q_tot / h_f32 + eps);
+        const float inv_k = rsqrtf(k_tot / h_f32 + eps);
 
         #pragma unroll
         for (unsigned int r = 0; r < 4u; ++r) {
@@ -1406,7 +1489,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
             #pragma unroll
             for (unsigned int s = 0; s < 3u; ++s) {
                 const unsigned int h = h0 + s * QWEN4_PLE_PREPARE_THREADS;
-                if (h < 2560u) {
+                if (h < hidden_size) {
                     const float q = q_reg[r][s] * inv_q * (1.0f + nq_reg[r][s]);
                     const float k = k_reg[r][s] * inv_k * (1.0f + nk_reg[r][s]);
                     dot += q * k;
@@ -1415,7 +1498,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
             dotv[r] = warp_sum(dot);
         }
 
-        const unsigned long long value_base = (unsigned long long)token * 2560ull;
+        const unsigned long long value_base = (unsigned long long)token * (unsigned long long)hidden_size;
         float val_reg[4][3];
         if (lane == 0) {
             #pragma unroll
@@ -1427,7 +1510,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
             #pragma unroll
             for (unsigned int s = 0; s < 3u; ++s) {
                 const unsigned int h = h0 + s * QWEN4_PLE_PREPARE_THREADS;
-                if (h < 2560u) {
+                if (h < hidden_size) {
                     val_reg[r][s] = __bfloat162float(__ldg(&value[value_base + h]));
                 }
             }
@@ -1435,7 +1518,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
         __syncthreads();
 
         float sum_dot = __shfl_sync(0xffffffffu, warp_sum(d_parts[lane]), 0);
-        sum_dot /= sqrtf(2560.0f);
+        sum_dot /= sqrtf(h_f32);
         const float root = copysignf(sqrtf(fmaxf(fabsf(sum_dot), 1.0e-6f)), sum_dot);
         const float g_val = 1.0f / (1.0f + expf(-root));
 
@@ -1447,7 +1530,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
             #pragma unroll
             for (unsigned int s = 0; s < 3u; ++s) {
                 const unsigned int h = h0 + s * QWEN4_PLE_PREPARE_THREADS;
-                if (h < 2560u) {
+                if (h < hidden_size) {
                     const float gv = g_val * val_reg[r][s];
                     gv2 += gv * gv;
                 }
@@ -1464,7 +1547,7 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_ple_gate_prefill(
             sum = warp_sum(sum);
             if (lane == 0) {
                 const unsigned long long out = ((unsigned long long)token * 4ull + stream_id) * 2ull;
-                *reinterpret_cast<float2*>(&gate[out]) = make_float2(g_val, rsqrtf(sum / 2560.0f + eps));
+                *reinterpret_cast<float2*>(&gate[out]) = make_float2(g_val, rsqrtf(sum / h_f32 + eps));
             }
         }
         return;

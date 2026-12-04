@@ -31,7 +31,9 @@ use super::Qwen4HyperConnection;
 use super::pending::{MoeCombine, PendingInject};
 use super::prefill_fused::reference_rows;
 use super::prefill_inject::{SELECTOR, disjoint, selection};
-use super::prefill_inject_gemm_admit::{HIDDEN, RANK, STREAMS, gemm_order_verified};
+#[cfg(test)]
+use super::prefill_inject_gemm_admit::{HIDDEN, RANK};
+use super::prefill_inject_gemm_admit::{STREAMS, gemm_order_verified_for};
 
 const TILE_ROWS: u32 = 64;
 const TILE_ROWS_CLUSTER_FUSE: u32 = 32;
@@ -274,10 +276,9 @@ fn cluster_fuse_admitted_mode(
     pending: Option<&PendingInject>,
     postpre_selected: bool,
 ) -> Option<ClusterFuseMode> {
-    if geometry != (HIDDEN, STREAMS, RANK)
-        || launch.num_tokens == 0
-        || u32::try_from(launch.num_tokens).is_err()
-    {
+    let (h, hc, rank) = geometry;
+    let expected_topk = super::canonical_mhc_topk(h, hc, rank)?;
+    if launch.num_tokens == 0 || u32::try_from(launch.num_tokens).is_err() {
         return None;
     }
     let aligned16 = |p: DevicePtr| !p.is_null() && p.0.is_multiple_of(16);
@@ -302,11 +303,11 @@ fn cluster_fuse_admitted_mode(
     {
         return None;
     }
-    let row_bytes = HIDDEN * STREAMS * 2;
+    let row_bytes = h * hc * 2;
     let hyper_bytes = launch.num_tokens * row_bytes;
-    let mixed_bytes = launch.num_tokens * HIDDEN * 2;
-    let folded_bytes = STREAMS * (RANK + STREAMS) * HIDDEN * 2;
-    let up_bytes = STREAMS * HIDDEN * RANK * 2;
+    let mixed_bytes = launch.num_tokens * h * 2;
+    let folded_bytes = hc * (rank + hc) * h * 2;
+    let up_bytes = hc * h * rank * 2;
     let prep_buffers = [(launch.folded, folded_bytes), (launch.up, up_bytes)];
     let io_writes = [
         (launch.hyper, hyper_bytes),
@@ -345,14 +346,14 @@ fn cluster_fuse_admitted_mode(
         || c.slot_scales.is_null()
         || !c.slot_corrections.is_null()
         || c.gate_scalars.is_null()
-        || !post_admitted(&c)
+        || !post_admitted(&c, expected_topk)
     {
         return None;
     }
-    let k = TOPK as usize;
+    let k = expected_topk as usize;
     let strict_reads = [
-        (c.expert_out, launch.num_tokens * k * HIDDEN),
-        (c.slot_scales, launch.num_tokens * k * HIDDEN / 32),
+        (c.expert_out, launch.num_tokens * k * h),
+        (c.slot_scales, launch.num_tokens * k * h / 32),
         (c.topk_weights, launch.num_tokens * k * 4),
         (c.gate_scalars, launch.num_tokens * 4),
     ];
@@ -378,7 +379,8 @@ fn cluster_fuse_admitted_mode(
 
 /// Rows each `qwen4_hc_moe_rows` block forms (`kMoeRows`).
 const MOE_ROWS: u32 = 16;
-/// The kernels' fixed routing width (`kTopk`).
+/// Flash-Next routing width (`kTopk`) for unit tests.
+#[cfg(test)]
 const TOPK: u32 = 10;
 
 type GrowOnly = Mutex<Option<(usize, DevicePtr)>>;
@@ -419,23 +421,25 @@ fn postpre_reads_disjoint(
     c: &MoeCombine,
     rows: usize,
     slot_rows: usize,
+    hidden: usize,
+    expected_topk: u32,
     writes: &[(DevicePtr, usize)],
 ) -> bool {
-    let k = TOPK as usize;
+    let k = expected_topk as usize;
     let gate_read = if !c.gate_scalars.is_null() {
         (c.gate_scalars, rows * 4)
     } else {
-        (c.gate_input, rows * HIDDEN * 2)
+        (c.gate_input, rows * hidden * 2)
     };
     let expert_elem_bytes = if !c.slot_scales.is_null() { 1 } else { 2 };
     let mut reads = vec![
-        (c.expert_out, slot_rows * k * HIDDEN * expert_elem_bytes),
+        (c.expert_out, slot_rows * k * hidden * expert_elem_bytes),
         (c.topk_weights, rows * k * 4),
-        (c.shared_out, rows * HIDDEN * 2),
+        (c.shared_out, rows * hidden * 2),
         gate_read,
     ];
     if !c.slot_scales.is_null() {
-        reads.push((c.slot_scales, slot_rows * k * HIDDEN / 32));
+        reads.push((c.slot_scales, slot_rows * k * hidden / 32));
     }
     reads.iter().all(|&(r, r_bytes)| {
         writes
@@ -446,7 +450,7 @@ fn postpre_reads_disjoint(
 
 /// Pointer shapes the row formation reads with 16-byte (slot and shared
 /// rows) and 4-byte (routing) vectors; the kernels trap on another top-k.
-fn post_admitted(c: &MoeCombine) -> bool {
+fn post_admitted(c: &MoeCombine, expected_topk: u32) -> bool {
     let gate_ok = if !c.gate_scalars.is_null() {
         c.gate_scalars.0.is_multiple_of(4)
     } else {
@@ -455,7 +459,7 @@ fn post_admitted(c: &MoeCombine) -> bool {
             && c.shared_gate.0.is_multiple_of(2)
     };
     !c.mxfp4
-        && c.topk == TOPK
+        && c.topk == expected_topk
         && c.slot_corrections.is_null()
         && (c.slot_scales.is_null() || c.slot_scales.0.is_multiple_of(4))
         && [c.expert_out, c.shared_out]
@@ -492,7 +496,7 @@ impl Qwen4HyperConnection {
     ) -> Result<bool> {
         let [folded, rstd, down] = outputs;
         Ok(selection()?.injgemm
-            && (self.hidden_size, self.hc_count, self.rank) == (HIDDEN, STREAMS, RANK)
+            && super::is_canonical_mhc_geometry(self.hidden_size, self.hc_count, self.rank)
             && pending.is_none_or(|p| {
                 p.hyper == hyper
                     && p.residual == residual
@@ -508,7 +512,12 @@ impl Qwen4HyperConnection {
             && num_tokens > 0
             && u32::try_from(num_tokens).is_ok()
             && (super::prefill_fused::level() != 0
-                || gemm_order_verified(reference_rows(num_tokens))?))
+                || gemm_order_verified_for(
+                    self.hidden_size,
+                    self.hc_count,
+                    self.rank,
+                    reference_rows(num_tokens),
+                )?))
     }
 
     /// Apply `pending`, then write rstd, `down` and the residual tail's inject
@@ -603,10 +612,20 @@ impl Qwen4HyperConnection {
             (residual, num_tokens * row_bytes),
             (rstd, num_tokens * self.hc_count * 4),
         ];
+        let expected_topk =
+            super::canonical_mhc_topk(self.hidden_size, self.hc_count, self.rank).unwrap_or(10);
         let post_selected = |c: &MoeCombine| {
-            post_admitted(c)
+            post_admitted(c, expected_topk)
                 && (sel.postsplit
-                    || (sel.postpre && postpre_reads_disjoint(c, num_tokens, slot_rows, &outputs)))
+                    || (sel.postpre
+                        && postpre_reads_disjoint(
+                            c,
+                            num_tokens,
+                            slot_rows,
+                            self.hidden_size,
+                            expected_topk,
+                            &outputs,
+                        )))
         };
         let mode = match pending.map(|p| (p, p.combine)) {
             Some((_, Some(c))) if post_selected(&c) => {
@@ -621,7 +640,7 @@ impl Qwen4HyperConnection {
                     "the formed MoE rows",
                 )?;
                 if sel.postpre {
-                    let routing_bytes = num_tokens * TOPK as usize * 4;
+                    let routing_bytes = num_tokens * (c.topk as usize) * 4;
                     let routing = if gatepre
                         && outputs.iter().all(|&(w, w_bytes)| {
                             disjoint(c.token_to_perm, routing_bytes, w, w_bytes)
@@ -631,7 +650,7 @@ impl Qwen4HyperConnection {
                         let routing = grow_only(
                             &ROUTING_COPY,
                             gpu,
-                            cap_rows * TOPK as usize * 4,
+                            cap_rows * (c.topk as usize) * 4,
                             "the postpre routing copy",
                         )?;
                         gpu.copy_d2d_async(c.token_to_perm, routing, routing_bytes, stream)?;
@@ -764,7 +783,12 @@ impl Qwen4HyperConnection {
             return Ok(None);
         }
         if super::prefill_fused::level() == 0
-            && !gemm_order_verified(reference_rows(launch.num_tokens))?
+            && !gemm_order_verified_for(
+                self.hidden_size,
+                self.hc_count,
+                self.rank,
+                reference_rows(launch.num_tokens),
+            )?
         {
             return Ok(None);
         }
@@ -863,7 +887,7 @@ impl Qwen4HyperConnection {
                 let row_bytes = self.hidden_size * self.hc_count * 2;
                 let hyper_bytes = launch.num_tokens * row_bytes;
                 let mixed_bytes = launch.num_tokens * self.hidden_size * 2;
-                let routing_bytes = launch.num_tokens * TOPK as usize * 4;
+                let routing_bytes = launch.num_tokens * (c.topk as usize) * 4;
                 let writes = [
                     (launch.hyper, hyper_bytes),
                     (launch.residual, hyper_bytes),
@@ -879,7 +903,7 @@ impl Qwen4HyperConnection {
                     let routing = grow_only(
                         &ROUTING_COPY,
                         gpu,
-                        cap_rows * TOPK as usize * 4,
+                        cap_rows * (c.topk as usize) * 4,
                         "the postpre routing copy",
                     )?;
                     gpu.copy_d2d_async(c.token_to_perm, routing, routing_bytes, stream)?;
@@ -1139,9 +1163,9 @@ mod tests {
     fn post_admitted_rejects_slot_corrections() {
         let l = sample_launch(1024);
         let mut c = sample_moe_pending(&l).combine.expect("combine");
-        assert!(post_admitted(&c));
+        assert!(post_admitted(&c, TOPK));
         c.slot_corrections = DevicePtr(0xe0_0000_0000);
-        assert!(!post_admitted(&c));
+        assert!(!post_admitted(&c, TOPK));
     }
 
     #[test]
