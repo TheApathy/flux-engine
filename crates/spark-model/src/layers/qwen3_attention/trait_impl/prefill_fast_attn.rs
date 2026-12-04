@@ -522,7 +522,7 @@ impl Qwen3AttentionLayer {
         let k_offset = 2 * nq * hd;
         if layer_kv_dtype == KvCacheDtype::Bf16
             && !yarn_active
-            && nq == 24
+            && matches!(nq, 16 | 24)
             && nkv == 2
             && let Some(fp8_mode) = prefill_fp8::mode()?
         {
@@ -929,7 +929,7 @@ impl Qwen3AttentionLayer {
                     && self.v_norm_weight.is_none()
                     && !self.attn.q_norm.weight.is_null()
                     && !self.attn.k_norm.weight.is_null()
-                    && nq == 24
+                    && matches!(nq, 16 | 24)
                     && nkv == 2
                     && hd == qwen4_attn_prep::HEAD_DIM
                     && ctx.config.rotary_dim() == 64
@@ -947,7 +947,7 @@ impl Qwen3AttentionLayer {
                     && fp8_prep_fused_active
                     && qsa_sparse_active
                     && e4m3_out_selected
-                    && attn_width == prefill_fp8::E4M3_OUT_COLS
+                    && attn_width == prefill_fp8::e4m3_out_cols_for_heads(nq)
                     && ctx.config.hidden_size > 0
                     && ctx.config.hidden_size.is_multiple_of(16)
                     && !self.attn.o_proj.weight.is_null()
@@ -1199,7 +1199,12 @@ impl Qwen3AttentionLayer {
             && qwen4_fast_proj::fp8_selection()?.attn
             && qwen4_fast_proj::fp8_tensor_scales()
             && num_tokens >= crate::layers::qwen4_qsa::prefill_fp8::E4M3_OUT_MIN_ROWS
-            && attn_width == crate::layers::qwen4_qsa::prefill_fp8::E4M3_OUT_COLS
+            && matches!(ctx.config.num_attention_heads, 16 | 24)
+            && ctx.config.num_key_value_heads == 2
+            && attn_width
+                == crate::layers::qwen4_qsa::prefill_fp8::e4m3_out_cols_for_heads(
+                    ctx.config.num_attention_heads,
+                )
             && ctx.config.hidden_size > 0
             && ctx.config.hidden_size.is_multiple_of(16)
             && !self.attn.o_proj.weight.is_null()

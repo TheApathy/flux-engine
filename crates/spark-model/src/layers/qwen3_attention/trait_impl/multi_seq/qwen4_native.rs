@@ -73,10 +73,12 @@ impl Qwen3AttentionLayer {
         anyhow::ensure!(
             ctx.config.is_qwen4_exp()
                 && ctx.config.hc_count == 4
-                && ctx.config.hidden_size == 2_560
-                && ctx.config.residual_width() == 10_240
+                && matches!(
+                    (ctx.config.hidden_size, ctx.config.residual_width()),
+                    (2_560, 10_240) | (2_048, 8_192)
+                )
                 && !ctx.config.use_fp32_residual(),
-            "native Qwen4 attention requires the canonical BF16 Flash-Next geometry"
+            "native Qwen4 attention requires the canonical BF16 Qwen4 geometry"
         );
         anyhow::ensure!(
             matches!(self.kv_dtype, KvCacheDtype::Bf16 | KvCacheDtype::Nvfp4)
@@ -523,10 +525,12 @@ impl Qwen3AttentionLayer {
         anyhow::ensure!(
             ctx.config.is_qwen4_exp()
                 && ctx.config.hc_count == 4
-                && ctx.config.hidden_size == 2_560
-                && ctx.config.residual_width() == 10_240
+                && matches!(
+                    (ctx.config.hidden_size, ctx.config.residual_width()),
+                    (2_560, 10_240) | (2_048, 8_192)
+                )
                 && !ctx.config.use_fp32_residual(),
-            "native Qwen4 target MLP requires the canonical BF16 Flash-Next geometry"
+            "native Qwen4 target MLP requires the canonical BF16 Qwen4 geometry"
         );
         anyhow::ensure!(
             !ctx.graph_capture

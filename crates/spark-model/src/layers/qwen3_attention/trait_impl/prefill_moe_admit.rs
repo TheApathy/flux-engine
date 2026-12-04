@@ -154,9 +154,21 @@ impl Qwen3AttentionLayer {
                 "{} requires both exact K16 projection kernels",
                 qwen4_prefill_moe::EXACT_QKV16_SELECTOR
             );
+            let nkv = self
+                .num_kv_heads_override
+                .unwrap_or(ctx.config.num_key_value_heads);
+            let hd = self.head_dim_override.unwrap_or(ctx.config.head_dim);
+            let qkv_elems = attn_width
+                .checked_mul(2)
+                .and_then(|qg| {
+                    nkv.checked_mul(hd)
+                        .and_then(|kv| kv.checked_mul(2))
+                        .and_then(|kv2| qg.checked_add(kv2))
+                })
+                .ok_or_else(|| anyhow::anyhow!("QKV row overflow"))?;
             ensure!(
                 admitted_rows * core_bytes <= ctx.buffers.sizes().norm_output
-                    && admitted_rows * 13_312 * 2 <= ctx.buffers.sizes().qkv_output
+                    && admitted_rows * qkv_elems * 2 <= ctx.buffers.sizes().qkv_output
                     && (!exact_o16
                         || admitted_rows * attn_row_bytes <= ctx.buffers.sizes().ssm_qkvz),
                 "{} scratch is undersized",

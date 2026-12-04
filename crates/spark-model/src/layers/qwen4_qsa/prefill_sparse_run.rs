@@ -19,7 +19,7 @@ use super::prefill_sparse::{
     kernels, score_v2_kernels, scratch, topk_v2_bf16_variant, topk_v2_variant, topk_variant,
     v2_selected,
 };
-use super::{COMPRESS_RATIO, INDEX_DIM, INDEX_HEADS, QUERY_HEADS, Qwen4QsaIndexer};
+use super::{COMPRESS_RATIO, INDEX_DIM, INDEX_HEADS, Qwen4QsaIndexer};
 use crate::layer::AttnMetadataDev;
 use crate::layers::{ops, qwen4_attn_prep};
 
@@ -1243,7 +1243,7 @@ impl Qwen4QsaIndexer {
         let local_query_heads = if c.num_query_heads > 0 {
             c.num_query_heads
         } else {
-            local_kv_heads * (QUERY_HEADS / KV_HEADS)
+            local_kv_heads * (super::QUERY_HEADS / KV_HEADS)
         };
         let gqa_group = local_query_heads / local_kv_heads;
         ensure!(
@@ -1265,7 +1265,7 @@ impl Qwen4QsaIndexer {
         let t4_fits_scratch = t4_counts_off + t4_tiles * 4 <= run_bytes;
         let kbc64_t4_plan = if c.e4m3
             && v2
-            && gqa_group == 12
+            && matches!(gqa_group, 8 | 12)
             && local_kv_heads == KV_HEADS
             && kv_cache.block_size().is_power_of_two()
             && t4_fits_scratch
@@ -1399,7 +1399,7 @@ impl Qwen4QsaIndexer {
             _ => ATTN_THREADS,
         };
         let row = (local_query_heads * HEAD_DIM) as u32;
-        if c.e4m3 && gqa_group == 12 {
+        if c.e4m3 && matches!(gqa_group, 8 | 12) {
             ensure!(
                 v2,
                 "{}: requires {}=1",
@@ -1570,6 +1570,13 @@ impl Qwen4QsaIndexer {
         let layer = c.attn_layer_idx;
         let sc = prefill_fp8::scales(layer)?;
         let q8 = prefill_fp8::q8_scratch(gpu, c.rows)?;
+        #[allow(non_snake_case)]
+        let QUERY_HEADS = if c.num_query_heads == 0 {
+            super::QUERY_HEADS
+        } else {
+            c.num_query_heads
+        };
+        let gqa_group = (QUERY_HEADS / KV_HEADS) as u32;
         let (k8, v8) = prefill_fp8::shadow(gpu, layer, kv_cache)?;
         let page8 = u64::try_from(prefill_fp8::shadow_block_bytes(kv_cache)?)?;
         let tok8 = (KV_HEADS * HEAD_DIM) as u32;
@@ -1637,7 +1644,7 @@ impl Qwen4QsaIndexer {
             let _ = crate::layers::qwen4_fp8_act_amax::take_armed();
             crate::layers::qwen4_fp8_act_amax::clear();
             let e4m3_scale = prefill_fp8::e4m3_out_scale_for_v_prescales(sc.v)?;
-            let out_cols = prefill_fp8::E4M3_OUT_COLS;
+            let out_cols = QUERY_HEADS * HEAD_DIM;
             let (_, ws, a8, _) = crate::layers::qwen4_fast_proj::fp8_scratch(
                 gpu,
                 c.hidden_size as usize,
@@ -1683,6 +1690,7 @@ impl Qwen4QsaIndexer {
                             out_scale_h1: e4m3_scale.head_out_scale[1],
                             a_scale_out: a_scale2,
                             a_scale_val: e4m3_scale.a_scale / 6.0,
+                            gqa_group,
                             local_kv_heads: KV_HEADS as u32,
                             cap: super::QSA_PREFILL_T4_CAP as u32,
                             out_scale_128x4: Some(a_scale),
@@ -1722,6 +1730,7 @@ impl Qwen4QsaIndexer {
                             out_scale_h1: e4m3_scale.head_out_scale[1],
                             a_scale_out: a_scale_ptr,
                             a_scale_val: e4m3_scale.a_scale,
+                            gqa_group,
                             local_kv_heads: KV_HEADS as u32,
                             cap: super::QSA_PREFILL_T4_CAP as u32,
                             out_scale_128x4: None,
@@ -1861,6 +1870,7 @@ impl Qwen4QsaIndexer {
                     out_scale_h1: 1.0 / sc.v[1],
                     a_scale_out: DevicePtr(0),
                     a_scale_val: 0.0,
+                    gqa_group,
                     local_kv_heads: KV_HEADS as u32,
                     cap: super::QSA_PREFILL_T4_CAP as u32,
                     out_scale_128x4: None,

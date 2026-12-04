@@ -38,14 +38,25 @@
 #include <math_constants.h>
 #include <stdint.h>
 
+#ifndef QWEN4_QSA_GROUP
+#define QWEN4_QSA_GROUP 12
+#endif
+static_assert(QWEN4_QSA_GROUP == 12 || QWEN4_QSA_GROUP == 8,
+              "QWEN4_QSA_GROUP must be 12 (Qwen3.8-Flash-Next) or 8 (Qwen4-35B-A3B)");
+
 namespace {
 
 constexpr int kHd = 256;
-constexpr int kGroup = 12;
+constexpr int kGroup = QWEN4_QSA_GROUP;
 constexpr int kBc = 32;
 constexpr int kTrows = 10;
 constexpr int kM = kGroup * kTrows;
-constexpr int kWarps = (kM + 15) / 16;
+// T=10 tile loaders (`load_tile_pipe`, `load_tile_pipe_2cta`, `load_tile_qk_pipe`) and Sub-CTA
+// splits (`SUB = 2, 4`) unroll over 8 warps = 256 threads; warps with `warp * 16 >= kM` have
+// `warp_rows == 0` and `ra.live == rb.live == false`, participating in cooperative `cp.async`
+// tile loads and barriers while skipping all MMAs.
+constexpr int kWarps = 8;
+static_assert(kM <= kWarps * 16, "T=10 MMA rows must fit within 8 warps");
 constexpr int kThreads = kWarps * 32;
 constexpr int kCap = (kTrows * 513 + 3) / 4 * 4;
 constexpr unsigned int kRatio = 4;
@@ -5212,8 +5223,10 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_qsa_sparse_attention_bf1
 namespace {
 
 constexpr unsigned int kTrowsT4 = 4u;
-constexpr unsigned int kMT4 = kTrowsT4 * static_cast<unsigned int>(kGroup);  // 48 live Q rows
-constexpr unsigned int kThreadsT4 = 192u;                                    // 3 warp-pairs = 6 warps
+constexpr unsigned int kMT4 = kTrowsT4 * static_cast<unsigned int>(kGroup);  // 48 (GQA=12) or 32 (GQA=8)
+static_assert(kMT4 % 16u == 0u, "kMT4 must be an exact multiple of 16 MMA rows");
+constexpr unsigned int kWarpPairsT4 = kMT4 / 16u;                            // 3 (GQA=12) or 2 (GQA=8)
+constexpr unsigned int kThreadsT4 = kWarpPairsT4 * 64u;                      // 192 (GQA=12) or 128 (GQA=8)
 constexpr unsigned int kCapT4 = (kTrowsT4 * 513u + 3u) / 4u * 4u;            // 2052
 constexpr unsigned int kBc64 = 64u;
 constexpr unsigned int kBlocksPerTile64 = kBc64 / kRatio;                    // 16
@@ -5241,12 +5254,20 @@ __device__ __forceinline__ RowInfo row_info_t4(unsigned int m, unsigned int r0, 
 }
 
 __device__ __forceinline__ void warp_pair_barrier_64_t4(unsigned int w_pair) {
-    if (w_pair == 0u) {
-        asm volatile("bar.sync 1, 64;" ::: "memory");
-    } else if (w_pair == 1u) {
-        asm volatile("bar.sync 2, 64;" ::: "memory");
+    if constexpr (kWarpPairsT4 == 2u) {
+        if (w_pair == 0u) {
+            asm volatile("bar.sync 1, 64;" ::: "memory");
+        } else {
+            asm volatile("bar.sync 2, 64;" ::: "memory");
+        }
     } else {
-        asm volatile("bar.sync 3, 64;" ::: "memory");
+        if (w_pair == 0u) {
+            asm volatile("bar.sync 1, 64;" ::: "memory");
+        } else if (w_pair == 1u) {
+            asm volatile("bar.sync 2, 64;" ::: "memory");
+        } else {
+            asm volatile("bar.sync 3, 64;" ::: "memory");
+        }
     }
 }
 
@@ -5539,8 +5560,8 @@ extern "C" __global__ void __launch_bounds__(kThreadsT4, 2) FN_NAME( \
     float scale_log2_h0, float scale_log2_h1, float out_scale_h0, float out_scale_h1, \
     float* __restrict__ a_scale_out, float a_scale_val, unsigned int cap EXTRA_PARAM) { \
  \
-    constexpr unsigned int kSMxBytes = 3u * 2u * 8u * 8u;   /* 384 B (float2[3][2][8]) */ \
-    constexpr unsigned int kSABytes = 3u * 2u * 32u * 16u;  /* 3,072 B (uint4[3][2][32]) */ \
+    constexpr unsigned int kSMxBytes = kWarpPairsT4 * 2u * 8u * 8u;   /* float2[kWarpPairsT4][2][8] */ \
+    constexpr unsigned int kSABytes = kWarpPairsT4 * 2u * 32u * 16u;  /* uint4[kWarpPairsT4][2][32] */ \
  \
     extern __shared__ __align__(16) unsigned char smem_raw[]; \
     unsigned char* const buf_k = smem_raw; \

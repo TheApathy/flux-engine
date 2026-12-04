@@ -57,8 +57,10 @@ impl DeviceKernels {
         let expected_k_offset = 2 * nq * head_dim;
         let expected_row_stride = (2 * nq + 2 * nkv) * head_dim;
         ensure!(
-            matches!((nq, nkv), (24, 2) | (12, 1) | (6, 1))
-                && head_dim == 256
+            matches!(
+                (nq, nkv),
+                (24, 2) | (12, 1) | (6, 1) | (16, 2) | (8, 1) | (4, 1)
+            ) && head_dim == 256
                 && k_offset_bf16 == expected_k_offset
                 && row_stride_bf16 == expected_row_stride,
             "device16 MRoPE requires canonical packed QKV geometry"

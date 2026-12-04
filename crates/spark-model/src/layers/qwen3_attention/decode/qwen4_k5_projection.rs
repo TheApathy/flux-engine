@@ -188,7 +188,11 @@ const fn qwen4_k16_target_attention_geometry(
     num_kv_heads: u32,
     head_dim: u32,
 ) -> bool {
-    is_qwen4_exp && hidden_size == 2560 && num_q_heads == 24 && num_kv_heads == 2 && head_dim == 256
+    is_qwen4_exp
+        && matches!(
+            (hidden_size, num_q_heads, num_kv_heads, head_dim),
+            (2560, 24, 2, 256) | (2048, 16, 2, 256)
+        )
 }
 
 fn qwen4_qkv_projection_extents(

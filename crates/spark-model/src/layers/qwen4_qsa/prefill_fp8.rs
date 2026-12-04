@@ -86,8 +86,16 @@ pub const E4M3_2CTA_SUB_FACTOR: u32 = 2;
 pub const E4M3_2CTA_SMEM: usize = 2 * 2 * TILE8 + 64 * 128 + 512 + 2048 + 64;
 /// Minimum chunk row count for direct static-prescaled E4M3 QSA output.
 pub const E4M3_OUT_MIN_ROWS: usize = 256;
-/// Contiguous output width (`24 * 256 = 6144`) expected by `qkpv_e4m3_pipe` and `o_proj`.
+/// Contiguous output width (`24 * 256 = 6144` max) expected by `qkpv_e4m3_pipe` and `o_proj`.
 pub const E4M3_OUT_COLS: usize = QUERY_HEADS * HEAD_DIM;
+
+/// Contiguous output width (`num_query_heads * 256`, i.e. `4096` for GQA=8 `Qwen4-35B-A3B`
+/// and `6144` for GQA=12 `Qwen3.8-Flash-Next`) produced by the E4M3 QSA core for `o_proj`.
+#[inline]
+#[must_use]
+pub const fn e4m3_out_cols_for_heads(num_query_heads: usize) -> usize {
+    num_query_heads * HEAD_DIM
+}
 /// Maximum finite representable magnitude in OCP FP8 E4M3FN.
 pub const E4M3_MAX: f32 = 448.0;
 /// V has no norm to bound it; |v| <= 9.4 on layers 0/5/11 leaves 6x headroom at x8.
