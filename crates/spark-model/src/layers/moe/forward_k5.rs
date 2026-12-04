@@ -365,17 +365,47 @@ const fn batched_verify_router_tc_admits(
 }
 
 /// Byte offset of `token_to_perm` inside `gate_logits`, matching `forward_prefill`
-/// and `qwen4_compact_ops::run_qwen4_compact` (`launch_fused_sort_plan`).
+/// and `qwen4_compact_ops::run_qwen4_compact` (`launch_fused_sort_plan`) for both
+/// `Qwen3.8-Flash-Next` (`E=512, top_k=10, inter=640`) and `Qwen4-35B-A3B`
+/// (`E=256, top_k=8, inter=512`).
 #[must_use]
-fn compact_token_to_perm_offset(rows: usize, gatepre: bool) -> usize {
-    let expanded = rows * 10;
-    let base_perm_off = expanded * 8 + 513 * 4;
-    let gatepre_perm_off = base_perm_off.max(rows * 640);
-    if gatepre && gatepre_perm_off + expanded * 4 <= rows * 512 * 2 {
+fn compact_token_to_perm_offset_for_shape(
+    rows: usize,
+    top_k: usize,
+    num_experts: usize,
+    inter: usize,
+    gatepre: bool,
+) -> usize {
+    let expanded = rows * top_k;
+    let base_perm_off = expanded * 8 + (num_experts + 1) * 4;
+    let gatepre_perm_off = base_perm_off.max(rows * inter);
+    if gatepre && gatepre_perm_off + expanded * 4 <= rows * num_experts * 2 {
         gatepre_perm_off
     } else {
         base_perm_off
     }
+}
+
+#[cfg(test)]
+#[must_use]
+fn compact_token_to_perm_offset(rows: usize, gatepre: bool) -> usize {
+    compact_token_to_perm_offset_for_shape(rows, 10, 512, 640, gatepre)
+}
+
+/// Exact Qwen4 compact-MoE batched-verify geometry check (`Qwen3.8-Flash-Next`
+/// or `Qwen4-35B-A3B`).
+#[must_use]
+const fn batched_verify_tc_moe_shape_admits(
+    hidden_size: usize,
+    moe_inter: usize,
+    shared_inter: usize,
+    num_experts: usize,
+    top_k: usize,
+) -> bool {
+    matches!(
+        (hidden_size, moe_inter, shared_inter, num_experts, top_k),
+        (2560, 640, 640, 512, 10) | (2048, 512, 512, 256, 8)
+    )
 }
 
 /// Verify that `[ptr, ptr + bytes)` (16-byte aligned) is strictly disjoint from all `peers`.
@@ -393,14 +423,24 @@ fn verify_tc_moe_region_disjoint(
     })
 }
 
-/// Verify that `output` (`[rows, 2560]` BF16) is well-aligned and strictly disjoint
+/// Verify that `output` (`[rows, hidden_size]` BF16) is well-aligned and strictly disjoint
 /// from every arena buffer touched by the compact W4A8 + shared-expert pipeline.
+fn verify_tc_moe_output_disjoint_for_hidden(
+    output: DevicePtr,
+    rows: usize,
+    hidden_size: usize,
+    peers: &[(DevicePtr, usize)],
+) -> bool {
+    verify_tc_moe_region_disjoint(output, rows * hidden_size * 2, peers)
+}
+
+#[cfg(test)]
 fn verify_tc_moe_output_disjoint(
     output: DevicePtr,
     rows: usize,
     peers: &[(DevicePtr, usize)],
 ) -> bool {
-    verify_tc_moe_region_disjoint(output, rows * 2560 * 2, peers)
+    verify_tc_moe_output_disjoint_for_hidden(output, rows, 2560, peers)
 }
 
 /// Tight upper bound on distinct worklist groups across `num_experts` experts
@@ -1242,17 +1282,18 @@ impl MoeLayer {
         let Some(wide) = wide else {
             return Ok(None);
         };
+        let h = ctx.config.hidden_size;
+        let moe_inter = ctx.config.moe_intermediate_size;
+        let shared_inter = ctx.config.shared_expert_intermediate_size;
+        let num_experts = ctx.config.num_experts;
+        let top_k = ctx.config.num_experts_per_tok;
         if prefill_receipt_active
             || !crate::layers::qwen4_hyper::batched_verify_tc_dense_scope_active()
             || rows > NATIVE_TARGET_MOE_MAX_TILE
             || input != ctx.buffers.norm_output()
             || output != ctx.buffers.moe_output()
             || crate::layers::qwen4_oracle::root().is_some()
-            || ctx.config.hidden_size != 2560
-            || ctx.config.moe_intermediate_size != 640
-            || ctx.config.shared_expert_intermediate_size != 640
-            || ctx.config.num_experts != 512
-            || ctx.config.num_experts_per_tok != 10
+            || !batched_verify_tc_moe_shape_admits(h, moe_inter, shared_inter, num_experts, top_k)
             || ctx.config.ep_world_size > 4
             || ctx.config.tp_world_size > 4
             || self.weights.router_pre_norm.is_some()
@@ -1270,9 +1311,9 @@ impl MoeLayer {
         let pretranscode = shared_w4a8
             && super::qwen4_shared_v7::pretranscode_active_for(rows)
             && wide.w4a8_tag == "v28";
-        let shared_fast_v2_act_bytes = rows * 640 * 2;
+        let shared_fast_v2_act_bytes = rows * shared_inter * 2;
         let legacy_ssm_deinterleaved_need = if !shared_w4a8 {
-            rows * 640 * 2
+            rows * shared_inter * 2
         } else if pretranscode {
             SHARED_W4A8_PRETRANSCODE_SCRATCH_BYTES
         } else {
@@ -1284,9 +1325,11 @@ impl MoeLayer {
             legacy_ssm_deinterleaved_need
         };
         let sizes = ctx.buffers.sizes();
-        let perm_off = compact_token_to_perm_offset(rows, gatepre);
-        if sizes.moe_output < rows * 2560 * 2
-            || sizes.gate_logits < perm_off + rows * 10 * 4
+        let perm_off =
+            compact_token_to_perm_offset_for_shape(rows, top_k, num_experts, moe_inter, gatepre);
+        let out_bytes = rows * h * 2;
+        if sizes.moe_output < out_bytes
+            || sizes.gate_logits < perm_off + rows * top_k * 4
             || sizes.ssm_deinterleaved < ssm_deinterleaved_need
         {
             return Ok(None);
@@ -1310,13 +1353,14 @@ impl MoeLayer {
             ),
             (ctx.buffers.moe_worklist_total(), 4),
         ];
-        if !verify_tc_moe_output_disjoint(output, rows, &peers) {
+        if !verify_tc_moe_output_disjoint_for_hidden(output, rows, h, &peers) {
             return Ok(None);
         }
         if ssm_deinterleaved_need > 0
-            && !verify_tc_moe_output_disjoint(
+            && !verify_tc_moe_output_disjoint_for_hidden(
                 output,
                 rows,
+                h,
                 &[(ctx.buffers.ssm_deinterleaved(), ssm_deinterleaved_need)],
             )
         {
@@ -1324,7 +1368,9 @@ impl MoeLayer {
         }
         let ss_ptr = ctx.buffers.moe_gate_scalars();
         let ss_bytes = rows * 4;
-        if gatepre && !verify_tc_moe_output_disjoint(output, rows, &[(ss_ptr, ss_bytes)]) {
+        if gatepre
+            && !verify_tc_moe_output_disjoint_for_hidden(output, rows, h, &[(ss_ptr, ss_bytes)])
+        {
             return Ok(None);
         }
         let slot_storage = super::qwen4_prefill_compact::dispatch_slot_storage(
@@ -1334,7 +1380,7 @@ impl MoeLayer {
         let ss_arena_ok = !ss_ptr.is_null()
             && sizes.moe_gate_scalars >= ss_bytes
             && verify_tc_moe_region_disjoint(ss_ptr, ss_bytes, &peers)
-            && verify_tc_moe_region_disjoint(ss_ptr, ss_bytes, &[(output, rows * 2560 * 2)]);
+            && verify_tc_moe_region_disjoint(ss_ptr, ss_bytes, &[(output, out_bytes)]);
         let fused_unpermute_blend = slot_storage.is_mxfp8()
             && !slot_storage.has_corrections()
             && wide.w4a8_quant_gate.is_some()
@@ -1342,7 +1388,7 @@ impl MoeLayer {
             && ss_arena_ok;
         let shared_fast_v2 = shared_fast_v2_base
             && sizes.ssm_deinterleaved >= shared_fast_v2_act_bytes
-            && sizes.attn_output >= rows * 2560 * 2
+            && sizes.attn_output >= out_bytes
             && verify_tc_moe_region_disjoint(
                 ctx.buffers.ssm_deinterleaved(),
                 shared_fast_v2_act_bytes,
@@ -1351,7 +1397,7 @@ impl MoeLayer {
             && verify_tc_moe_region_disjoint(
                 ctx.buffers.ssm_deinterleaved(),
                 shared_fast_v2_act_bytes,
-                &[(output, rows * 2560 * 2)],
+                &[(output, out_bytes)],
             )
             && (!(gatepre || fused_unpermute_blend)
                 || verify_tc_moe_region_disjoint(
@@ -1365,9 +1411,10 @@ impl MoeLayer {
                     || !super::qwen4_moe_status::is_capture_ready(rows, !fused_sort_plan, true)))
                 || sizes.ssm_deinterleaved < legacy_ssm_deinterleaved_need
                 || (legacy_ssm_deinterleaved_need > 0
-                    && !verify_tc_moe_output_disjoint(
+                    && !verify_tc_moe_output_disjoint_for_hidden(
                         output,
                         rows,
+                        h,
                         &[(
                             ctx.buffers.ssm_deinterleaved(),
                             legacy_ssm_deinterleaved_need,
@@ -1426,7 +1473,7 @@ impl MoeLayer {
             && verify_tc_moe_region_disjoint(
                 ctx.buffers.ssm_deinterleaved(),
                 shared_overlap_bytes,
-                &[(output, rows * 2560 * 2)],
+                &[(output, out_bytes)],
             )
             && (!(gatepre || fused_unpermute_blend)
                 || verify_tc_moe_region_disjoint(
@@ -1616,7 +1663,13 @@ impl MoeLayer {
         let sorted_token_ids = gate_logits;
         let sorted_expert_ids = gate_logits.offset(te * 4);
         let expert_offsets = gate_logits.offset(te * 4 * 2);
-        let perm_off = compact_token_to_perm_offset(rows, plan.gatepre);
+        let perm_off = compact_token_to_perm_offset_for_shape(
+            rows,
+            ctx.config.num_experts_per_tok,
+            ctx.config.num_experts,
+            ctx.config.moe_intermediate_size,
+            plan.gatepre,
+        );
         let token_to_perm = gate_logits.offset(perm_off);
         let is_ep = ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
         if is_ep
@@ -2991,6 +3044,35 @@ mod native_target_tile_tests {
             DevicePtr(0x1000_0004),
             rows,
             &disjoint_peers
+        ));
+
+        // Qwen4-35B-A3B shape `(2048, 512, 512, 256, 8)` is admitted alongside
+        // Qwen3.8-Flash-Next `(2560, 640, 640, 512, 10)` and matches
+        // `qwen4_compact_ops` `token_to_perm` placement (`base_perm_off` on `E=256`).
+        assert!(super::batched_verify_tc_moe_shape_admits(
+            2560, 640, 640, 512, 10
+        ));
+        assert!(super::batched_verify_tc_moe_shape_admits(
+            2048, 512, 512, 256, 8
+        ));
+        assert!(!super::batched_verify_tc_moe_shape_admits(
+            2048, 640, 640, 256, 8
+        ));
+        for r in [4usize, 8, 16, 64, 128, 256] {
+            let expected_35b = r * 8 * 8 + 257 * 4;
+            for gatepre in [false, true] {
+                assert_eq!(
+                    super::compact_token_to_perm_offset_for_shape(r, 8, 256, 512, gatepre),
+                    expected_35b,
+                    "r={r} gatepre={gatepre}"
+                );
+            }
+        }
+        assert!(super::verify_tc_moe_output_disjoint_for_hidden(
+            output,
+            rows,
+            2048,
+            &[(output.offset(rows * 2048 * 2), 4096)],
         ));
     }
 

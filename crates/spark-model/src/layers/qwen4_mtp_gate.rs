@@ -55,7 +55,7 @@ pub fn mtp_vocab_prune_selected() -> bool {
             static VOCAB_PRUNE_LOGGED: std::sync::Once = std::sync::Once::new();
             VOCAB_PRUNE_LOGGED.call_once(|| {
                 tracing::info!(
-                    "mtp_gate: MTP_VOCAB_PRUNED_96000 hidden_size=2560 default_confidence_threshold=0.85"
+                    "mtp_gate: MTP_VOCAB_PRUNED_96000 default_confidence_threshold=0.85"
                 );
             });
         }

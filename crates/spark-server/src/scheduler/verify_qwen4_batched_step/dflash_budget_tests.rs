@@ -912,3 +912,143 @@ fn dflash_rejection_upward_quantization_preserves_exact_markov_marginal_tv_zero(
         );
     }
 }
+
+#[test]
+fn dflash_pcum_compact_resident_moe_keeps_full_gamma_at_c1_to_c4_and_scales_above_c4() {
+    use crate::scheduler::stochastic_verify_walk::SpecVerifyPolicy;
+
+    // Live Wave-2 GB10 (`sm_count = 48`) selector profile where raw top-16
+    // softmax probabilities are ~0.35..0.45 (`0.38 * 0.36 = 0.1368 < 0.25`),
+    // which previously clamped greedy gamma=7 -> 2 and T=1.0 Rejection -> 1..3.
+    let wave2_probs = [0.42f32, 0.38, 0.36, 0.35, 0.34, 0.33, 0.32];
+
+    for c in [1usize, 2, 3, 4] {
+        assert_eq!(
+            dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+                0.0,
+                c,
+                SpecVerifyPolicy::Rejection,
+                48,
+                true,
+            ),
+            0.0,
+            "Qwen4-35B-A3B greedy C={c} must disable p_cum truncation"
+        );
+        assert_eq!(
+            dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+                1.0,
+                c,
+                SpecVerifyPolicy::Rejection,
+                48,
+                true,
+            ),
+            0.0,
+            "Qwen4-35B-A3B Rejection T=1.0 C={c} must disable p_cum truncation"
+        );
+        assert_eq!(
+            dflash_pcum_keep_len_and_frontier_for_target_cohort_with_policy(
+                7,
+                &wave2_probs,
+                0.0,
+                c,
+                SpecVerifyPolicy::Rejection,
+                None,
+                true,
+            )
+            .0,
+            7,
+            "greedy C={c} must preserve full gamma=7 (K=8)"
+        );
+        assert_eq!(
+            dflash_pcum_keep_len_and_frontier_for_target_cohort_with_policy(
+                7,
+                &wave2_probs,
+                1.0,
+                c,
+                SpecVerifyPolicy::Rejection,
+                None,
+                true,
+            )
+            .0,
+            7,
+            "Rejection C={c} must preserve full gamma=7 (K=8)"
+        );
+        // Explicit ATLAS_QWEN4_DFLASH_PCUM_THRESH override still wins when set.
+        assert_eq!(
+            dflash_pcum_keep_len_and_frontier_for_target_cohort_with_policy(
+                7,
+                &wave2_probs,
+                0.0,
+                c,
+                SpecVerifyPolicy::Rejection,
+                Some(0.25),
+                true,
+            )
+            .0,
+            1,
+        );
+    }
+
+    // Wide cohorts (C = 8..64) engage light tail pruning on compact MoE.
+    assert_eq!(
+        dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+            0.0,
+            8,
+            SpecVerifyPolicy::Rejection,
+            48,
+            true,
+        ),
+        0.05
+    );
+    assert_eq!(
+        dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+            0.0,
+            16,
+            SpecVerifyPolicy::Rejection,
+            48,
+            true,
+        ),
+        0.10
+    );
+    assert_eq!(
+        dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+            1.0,
+            8,
+            SpecVerifyPolicy::Rejection,
+            48,
+            true,
+        ),
+        0.15
+    );
+    assert_eq!(
+        dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+            1.0,
+            16,
+            SpecVerifyPolicy::Rejection,
+            48,
+            true,
+        ),
+        0.25
+    );
+    // Flash-Next (`target_is_compact_moe = false`) defaults remain 100% unchanged.
+    assert_eq!(
+        dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+            0.0,
+            1,
+            SpecVerifyPolicy::Rejection,
+            48,
+            false,
+        ),
+        0.25
+    );
+    assert_eq!(
+        dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+            1.0,
+            1,
+            SpecVerifyPolicy::Rejection,
+            48,
+            false,
+        ),
+        0.55
+    );
+}

@@ -117,4 +117,19 @@ fn legacy_k5_or_k9_declines_without_recurrent_intermediates_for_suppressed_prefi
             Some(Qwen4ExactSsmRowsRoute::LegacyK5OrK9)
         );
     }
+
+    // Native K16 geometry admits both Qwen3.8-Flash-Next (nv=48, conv=10240, qkvz=16384)
+    // and Qwen4-35B-A3B (nv=32, conv=8192, qkvz=12288), rejecting mismatched shapes.
+    assert!(super::is_qwen4_native_k16_ssm_geometry(
+        true, 2_560, 10_240, 16, 128, 48, 128, 4, 16_384, 96
+    ));
+    assert!(super::is_qwen4_native_k16_ssm_geometry(
+        true, 2_048, 8_192, 16, 128, 32, 128, 4, 12_288, 64
+    ));
+    assert!(!super::is_qwen4_native_k16_ssm_geometry(
+        false, 2_048, 8_192, 16, 128, 32, 128, 4, 12_288, 64
+    ));
+    assert!(!super::is_qwen4_native_k16_ssm_geometry(
+        true, 2_048, 8_192, 16, 128, 48, 128, 4, 12_288, 64
+    ));
 }

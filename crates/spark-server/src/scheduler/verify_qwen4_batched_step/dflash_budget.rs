@@ -221,15 +221,29 @@ const DFLASH_PCUM_DEFAULT_GUMBEL_C4: f32 = 0.06;
 const DFLASH_PCUM_DEFAULT_GUMBEL_C8: f32 = 0.10;
 const DFLASH_PCUM_DEFAULT_GUMBEL_HIGH_C: f32 = 0.13;
 /// Calibrated default cumulative selector threshold for greedy (`T == 0`)
-/// DFlash2 frames (keeps `K = 8` on high-acceptance code, narrows uncertain prose).
+/// DFlash2 frames on wide/NVMe-streamed MoE targets (`Qwen3.8-Flash-Next`).
 const DFLASH_PCUM_DEFAULT_GREEDY: f32 = 0.25;
+/// Compact GPU-resident MoE (`Qwen4-35B-A3B`: `40L, E=256, H=2048, I=512`,
+/// GPU-resident PLE) `p_cum` defaults: marginal verify cost from `K = 3 -> 8`
+/// with `_k128`/`_k32` worklist MoE is ~1-2 ms, so `C <= 4` disables `p_cum`
+/// truncation (`0.0`, steady single `K = 8` verify CUDA graph, `TV = 0`
+/// lossless) for both greedy (`T == 0`) and maximal-coupling `Rejection`
+/// (`T > 0`), while `C > 4` applies light tail pruning (`0.05..0.10` greedy,
+/// `0.15..0.25` `Rejection`).
+const DFLASH_PCUM_COMPACT_MOE_GREEDY_C4: f32 = 0.0;
+const DFLASH_PCUM_COMPACT_MOE_GREEDY_C8: f32 = 0.05;
+const DFLASH_PCUM_COMPACT_MOE_GREEDY_HIGH_C: f32 = 0.10;
+const DFLASH_PCUM_COMPACT_MOE_REJECTION_C4: f32 = 0.0;
+const DFLASH_PCUM_COMPACT_MOE_REJECTION_C8: f32 = 0.15;
+const DFLASH_PCUM_COMPACT_MOE_REJECTION_HIGH_C: f32 = 0.25;
 
 #[must_use]
-pub(super) const fn dflash_pcum_default_for_cohort_with_policy_for_sm(
+pub(super) const fn dflash_pcum_default_for_target_cohort_with_policy_for_sm(
     temperature: f32,
     cohort_size: usize,
     policy: crate::scheduler::stochastic_verify_walk::SpecVerifyPolicy,
     sm_count: u32,
+    target_is_compact_moe: bool,
 ) -> f32 {
     if temperature.is_finite() && temperature > 0.0 {
         match policy {
@@ -238,6 +252,12 @@ pub(super) const fn dflash_pcum_default_for_cohort_with_policy_for_sm(
                     match cohort_size {
                         0..=24 => DFLASH_PCUM_DEFAULT_REJECTION_HIGH_SM_C24,
                         _ => DFLASH_PCUM_DEFAULT_REJECTION_HIGH_SM_WIDE,
+                    }
+                } else if target_is_compact_moe {
+                    match cohort_size {
+                        0..=4 => DFLASH_PCUM_COMPACT_MOE_REJECTION_C4,
+                        5..=8 => DFLASH_PCUM_COMPACT_MOE_REJECTION_C8,
+                        _ => DFLASH_PCUM_COMPACT_MOE_REJECTION_HIGH_C,
                     }
                 } else {
                     match cohort_size {
@@ -255,9 +275,31 @@ pub(super) const fn dflash_pcum_default_for_cohort_with_policy_for_sm(
                 _ => DFLASH_PCUM_DEFAULT_GUMBEL_HIGH_C,
             },
         }
+    } else if target_is_compact_moe {
+        match cohort_size {
+            0..=4 => DFLASH_PCUM_COMPACT_MOE_GREEDY_C4,
+            5..=8 => DFLASH_PCUM_COMPACT_MOE_GREEDY_C8,
+            _ => DFLASH_PCUM_COMPACT_MOE_GREEDY_HIGH_C,
+        }
     } else {
         DFLASH_PCUM_DEFAULT_GREEDY
     }
+}
+
+#[must_use]
+pub(super) const fn dflash_pcum_default_for_cohort_with_policy_for_sm(
+    temperature: f32,
+    cohort_size: usize,
+    policy: crate::scheduler::stochastic_verify_walk::SpecVerifyPolicy,
+    sm_count: u32,
+) -> f32 {
+    dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+        temperature,
+        cohort_size,
+        policy,
+        sm_count,
+        false,
+    )
 }
 
 #[must_use]
@@ -314,20 +356,27 @@ fn dflash_pcum_thresh_override() -> Option<f32> {
 /// Draft `0` is always retained (`keep >= 1`, so `K_s >= 2`) to preserve
 /// batched CUDA-graph and `KEEP_LATE` eligibility.
 #[must_use]
-pub(in super::super) fn dflash_pcum_keep_len_and_frontier_for_cohort_with_policy(
+pub(in super::super) fn dflash_pcum_keep_len_and_frontier_for_target_cohort_with_policy(
     draft_len: usize,
     probs: &[f32],
     temperature: f32,
     cohort_size: usize,
     policy: crate::scheduler::stochastic_verify_walk::SpecVerifyPolicy,
     env_override: Option<f32>,
+    target_is_compact_moe: bool,
 ) -> (usize, f32) {
     if draft_len <= 1 || probs.is_empty() {
         return (draft_len, 1.0);
     }
     let tau = match env_override {
         Some(v) => v,
-        None => dflash_pcum_default_for_cohort_with_policy(temperature, cohort_size, policy),
+        None => dflash_pcum_default_for_target_cohort_with_policy_for_sm(
+            temperature,
+            cohort_size,
+            policy,
+            atlas_core::device::active_sm_count(),
+            target_is_compact_moe,
+        ),
     };
     if !tau.is_finite() || tau <= 0.0 {
         return (draft_len, 1.0);
@@ -351,6 +400,26 @@ pub(in super::super) fn dflash_pcum_keep_len_and_frontier_for_cohort_with_policy
         }
     }
     (keep, p_cum)
+}
+
+#[must_use]
+pub(in super::super) fn dflash_pcum_keep_len_and_frontier_for_cohort_with_policy(
+    draft_len: usize,
+    probs: &[f32],
+    temperature: f32,
+    cohort_size: usize,
+    policy: crate::scheduler::stochastic_verify_walk::SpecVerifyPolicy,
+    env_override: Option<f32>,
+) -> (usize, f32) {
+    dflash_pcum_keep_len_and_frontier_for_target_cohort_with_policy(
+        draft_len,
+        probs,
+        temperature,
+        cohort_size,
+        policy,
+        env_override,
+        false,
+    )
 }
 
 /// Pure kept-draft count (`1..=draft_len`) under cumulative selector confidence
@@ -437,13 +506,23 @@ fn dflash_pcum_target_len_and_frontier(
     {
         return (before, 1.0);
     }
-    dflash_pcum_keep_len_and_frontier_for_cohort_with_policy(
+    let target_is_compact_moe = a
+        .seq
+        .proposer_state
+        .as_ref()
+        .and_then(|s| {
+            s.as_any()
+                .downcast_ref::<spark_model::layers::dflash_head::DflashProposerState>()
+        })
+        .is_some_and(spark_model::layers::dflash_head::DflashProposerState::target_is_compact_moe);
+    dflash_pcum_keep_len_and_frontier_for_target_cohort_with_policy(
         before,
         probs,
         a.temperature,
         cohort_size,
         policy,
         env_override,
+        target_is_compact_moe,
     )
 }
 

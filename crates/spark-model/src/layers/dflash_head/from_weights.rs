@@ -144,10 +144,10 @@ fn dflash_rope_table(config: &DflashConfig, rotary_dim: usize) -> (f32, f32, Vec
         let beta_fast = scaling.beta_fast.unwrap_or(32.0);
         let beta_slow = scaling.beta_slow.unwrap_or(1.0);
         let orig_max_pos = scaling.original_max_position_embeddings.unwrap_or(4096) as f32;
-        let is_qwen4_flash_next_drafter =
-            config.num_target_layers == 48 && config.hidden_size == 2560;
+        let is_qwen4_drafter = (config.num_target_layers == 48 && config.hidden_size == 2560)
+            || (config.num_target_layers == 40 && config.hidden_size == 2048);
         attention_factor = scaling.attention_factor.unwrap_or_else(|| {
-            if is_qwen4_flash_next_drafter || factor <= 1.0 {
+            if is_qwen4_drafter || factor <= 1.0 {
                 1.0
             } else {
                 1.0 + 0.1 * factor.ln()
@@ -1685,6 +1685,7 @@ impl BlockDiffusionDraftHead {
             q_row_bases_released: std::sync::atomic::AtomicBool::new(false),
             skip_ctx_fc_cache,
             target_is_moe: None,
+            target_is_compact_moe: false,
         };
 
         tracing::info!(
@@ -1861,6 +1862,15 @@ mod tests {
         for (a, b) in dflash_inv.iter().zip(synced_inv.iter()) {
             assert!((a - b).abs() <= 1e-9, "mismatch {a} vs {b}");
         }
+
+        // Qwen4-35B-A3B DFlash2 (40 target layers, hidden_size=2048, head_dim=128)
+        // also uses unit YaRN attention_factor=1.0 when unspecified.
+        let mut qwen4_35b_dflash = dflash_cfg.clone();
+        qwen4_35b_dflash.num_target_layers = 40;
+        qwen4_35b_dflash.hidden_size = 2048;
+        qwen4_35b_dflash.head_dim = 128;
+        let (_, attn_factor_35b, _) = dflash_rope_table(&qwen4_35b_dflash, 128);
+        assert_eq!(attn_factor_35b, 1.0);
     }
 
     #[test]

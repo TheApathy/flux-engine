@@ -881,19 +881,19 @@ const QWEN4_ROUTED_SLAB_EXPERTS: usize = 512;
 const QWEN4_ROUTED_SLAB_HIDDEN: usize = 2560;
 const QWEN4_ROUTED_SLAB_INTER: usize = 640;
 const QWEN4_ROUTED_SLAB_PROJECTIONS: usize = 3;
+#[cfg(test)]
 const QWEN4_ROUTED_SLAB_QUANTIZED_WEIGHTS: usize = 73_728 / QWEN4_ROUTED_SLAB_LAYERS;
+#[cfg(test)]
 const QWEN4_ROUTED_SLAB_COMPONENT_VIEWS: usize = 147_456 / QWEN4_ROUTED_SLAB_LAYERS;
 const QWEN4_ROUTED_SLAB_PACKED_PAYLOAD: usize = 1_258_291_200;
 const QWEN4_ROUTED_SLAB_SCALE_PAYLOAD: usize = 157_286_400;
 const QWEN4_ROUTED_SLAB_PAYLOAD: usize = 1_415_577_600;
 const QWEN4_ROUTED_SLAB_ALLOCATION: usize =
     QWEN4_ROUTED_SLAB_PAYLOAD + 2 * ROUTED_TRANSPOSE_SLAB_ALIGNMENT;
-const QWEN4_PHASE_B_QUANTIZED_WEIGHTS: usize = 1_024;
-const QWEN4_PHASE_B_COMPONENT_BUFFERS: usize = 2_048;
-const QWEN4_PHASE_B_REQUESTED_BYTES: usize = 943_718_400;
-const QWEN4_PHASE_D_QUANTIZED_WEIGHTS: usize = 512;
-const QWEN4_PHASE_D_COMPONENT_BUFFERS: usize = 1_024;
-const QWEN4_PHASE_D_REQUESTED_BYTES: usize = 471_859_200;
+const QWEN4_35B_ROUTED_SLAB_LAYERS: usize = 40;
+const QWEN4_35B_ROUTED_SLAB_EXPERTS: usize = 256;
+const QWEN4_35B_ROUTED_SLAB_HIDDEN: usize = 2048;
+const QWEN4_35B_ROUTED_SLAB_INTER: usize = 512;
 
 fn routed_slab_align_up(bytes: usize) -> Result<usize> {
     bytes
@@ -1102,11 +1102,24 @@ pub(super) fn canonical_qwen4_routed_slab_selected(
         && config.ep_rank == 0
 }
 
-fn validate_canonical_qwen4_routed_experts(experts: &[ExpertWeight]) -> Result<()> {
+pub(super) fn qwen4_35b_routed_slab_selected(
+    config: &atlas_core::config::ModelConfig,
+    keep_originals: bool,
+) -> bool {
+    !keep_originals
+        && config.is_qwen4_exp()
+        && config.num_hidden_layers == QWEN4_35B_ROUTED_SLAB_LAYERS
+        && config.num_experts == QWEN4_35B_ROUTED_SLAB_EXPERTS
+        && config.hidden_size == QWEN4_35B_ROUTED_SLAB_HIDDEN
+        && config.moe_intermediate_size == QWEN4_35B_ROUTED_SLAB_INTER
+        && config.ep_world_size == 1
+        && config.ep_rank == 0
+}
+
+fn validate_routed_experts_for_count(experts: &[ExpertWeight], expected: usize) -> Result<()> {
     anyhow::ensure!(
-        experts.len() == QWEN4_ROUTED_SLAB_EXPERTS,
-        "canonical Qwen4 routed transpose requires {} experts, got {}",
-        QWEN4_ROUTED_SLAB_EXPERTS,
+        experts.len() == expected,
+        "canonical Qwen4 routed transpose requires {expected} experts, got {}",
         experts.len()
     );
     for (expert_index, expert) in experts.iter().enumerate() {
@@ -1122,6 +1135,10 @@ fn validate_canonical_qwen4_routed_experts(experts: &[ExpertWeight]) -> Result<(
         }
     }
     Ok(())
+}
+
+fn validate_canonical_qwen4_routed_experts(experts: &[ExpertWeight]) -> Result<()> {
+    validate_routed_experts_for_count(experts, QWEN4_ROUTED_SLAB_EXPERTS)
 }
 
 fn moe_slab_transpose_gpu_enabled() -> bool {
@@ -1558,6 +1575,21 @@ impl MoeLayer {
                     "canonical Qwen4 routed transpose slabs are already installed"
                 );
                 Some(RoutedExpertSlabLayout::canonical_qwen4()?)
+            } else if bounded.is_none() && qwen4_35b_routed_slab_selected(config, keep_originals) {
+                validate_routed_experts_for_count(
+                    &self.weights.experts,
+                    QWEN4_35B_ROUTED_SLAB_EXPERTS,
+                )?;
+                anyhow::ensure!(
+                    self.routed_gate_up_transpose_slab.is_none()
+                        && self.routed_down_transpose_slab.is_none(),
+                    "Qwen4-35B-A3B routed transpose slabs are already installed"
+                );
+                Some(RoutedExpertSlabLayout::build(
+                    QWEN4_35B_ROUTED_SLAB_EXPERTS,
+                    QWEN4_35B_ROUTED_SLAB_HIDDEN,
+                    QWEN4_35B_ROUTED_SLAB_INTER,
+                )?)
             } else {
                 None
             };
@@ -1873,6 +1905,8 @@ impl MoeLayer {
         }
 
         if let Some(layout) = routed_slab_layout {
+            let phase_b_requested_bytes = layout.gate.payload_bytes + layout.up.payload_bytes;
+            let phase_d_requested_bytes = layout.down.payload_bytes;
             tracing::info!(
                 target: "atlas_transposed_expert_slab",
                 schema = "atlas.moe-transposed-expert-slab.v2",
@@ -1880,10 +1914,10 @@ impl MoeLayer {
                 keep_originals = false,
                 managed = false,
                 slab_count = 2,
-                experts = QWEN4_ROUTED_SLAB_EXPERTS,
+                experts = num_experts,
                 projections = QWEN4_ROUTED_SLAB_PROJECTIONS,
-                quantized_weights = QWEN4_ROUTED_SLAB_QUANTIZED_WEIGHTS,
-                component_views = QWEN4_ROUTED_SLAB_COMPONENT_VIEWS,
+                quantized_weights = num_experts * QWEN4_ROUTED_SLAB_PROJECTIONS,
+                component_views = num_experts * QWEN4_ROUTED_SLAB_PROJECTIONS * 2,
                 packed_payload_bytes = layout.packed_payload_bytes,
                 scale_payload_bytes = layout.scale_payload_bytes,
                 payload_bytes = layout.payload_bytes,
@@ -1894,12 +1928,12 @@ impl MoeLayer {
                 alignment_bytes = ROUTED_TRANSPOSE_SLAB_ALIGNMENT,
                 base_unexposed = true,
                 individual_pair_allocations = 0,
-                phase_b_freed_quantized_weights = QWEN4_PHASE_B_QUANTIZED_WEIGHTS,
-                phase_b_freed_component_buffers = QWEN4_PHASE_B_COMPONENT_BUFFERS,
-                phase_b_freed_requested_bytes = QWEN4_PHASE_B_REQUESTED_BYTES,
-                phase_d_freed_quantized_weights = QWEN4_PHASE_D_QUANTIZED_WEIGHTS,
-                phase_d_freed_component_buffers = QWEN4_PHASE_D_COMPONENT_BUFFERS,
-                phase_d_freed_requested_bytes = QWEN4_PHASE_D_REQUESTED_BYTES,
+                phase_b_freed_quantized_weights = num_experts * 2,
+                phase_b_freed_component_buffers = num_experts * 4,
+                phase_b_freed_requested_bytes = phase_b_requested_bytes,
+                phase_d_freed_quantized_weights = num_experts,
+                phase_d_freed_component_buffers = num_experts * 2,
+                phase_d_freed_requested_bytes = phase_d_requested_bytes,
                 "TRANSPOSED_EXPERT_SLAB MOE_TRANSPOSE_ROUTED_SLAB_READY"
             );
         }
@@ -2627,6 +2661,23 @@ mod tests {
         config = canonical_qwen4_config();
         config.num_experts -= 1;
         assert!(!canonical_qwen4_routed_slab_selected(&config, false));
+
+        // Qwen4-35B-A3B `(L=40, E=256, H=2048, I=512)` selects its exact 2-slab
+        // routed layout (`432.0 MiB/layer`, `0` internal padding waste) and TS4E-128.
+        let mut qwen4_35b = canonical_qwen4_config();
+        qwen4_35b.num_hidden_layers = QWEN4_35B_ROUTED_SLAB_LAYERS;
+        qwen4_35b.num_experts = QWEN4_35B_ROUTED_SLAB_EXPERTS;
+        qwen4_35b.hidden_size = QWEN4_35B_ROUTED_SLAB_HIDDEN;
+        qwen4_35b.moe_intermediate_size = QWEN4_35B_ROUTED_SLAB_INTER;
+        assert!(qwen4_35b_routed_slab_selected(&qwen4_35b, false));
+        assert!(!qwen4_35b_routed_slab_selected(&qwen4_35b, true));
+        let layout_35b = RoutedExpertSlabLayout::build(256, 2048, 512).expect("35B slab layout");
+        assert_eq!(layout_35b.gate.pair_stride, 589_824);
+        assert_eq!(layout_35b.down.pair_stride, 589_824);
+        assert_eq!(layout_35b.payload_bytes, 452_984_832);
+        assert_eq!(layout_35b.allocation_bytes, 452_984_832 + 512);
+        assert!(ts4e128_layout(2048, 512).is_ok());
+        assert!(ts4e128_layout(512, 2048).is_ok());
     }
 
     #[test]

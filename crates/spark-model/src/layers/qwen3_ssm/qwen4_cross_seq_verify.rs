@@ -2270,7 +2270,7 @@ impl Qwen3SsmLayer {
             KernelHandle(0)
         };
         let splitv4_plan = plan_cross_seq_splitv4_with_policy(
-            super::qwen4_gdn_split_v_enabled_for_single_seq(),
+            super::qwen4_gdn_split_v_enabled_for_cohort(n, nv),
             n,
             lazy,
             needs_scaled_fp16,

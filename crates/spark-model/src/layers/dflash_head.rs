@@ -1271,6 +1271,9 @@ pub struct DflashProposerState {
     /// Whether the bound target model is MoE (`Some(true)`), dense (`Some(false)`),
     /// or unspecified (`None`, e.g. unit-test fixtures without `sync_target_config`).
     pub(super) target_is_moe: Option<bool>,
+    /// True when bound to a compact GPU-resident MoE target (`num_experts in 2..=256`,
+    /// `hidden_size <= 2048`, `moe_intermediate_size <= 512`, e.g. `Qwen4-35B-A3B`).
+    pub(super) target_is_compact_moe: bool,
 }
 
 fn checked_ctx_capture_debt(
@@ -1634,6 +1637,7 @@ impl DflashProposerState {
             ctx_fc_bytes: 0,
             ctx_kv_bytes: 0,
             target_is_moe: None,
+            target_is_compact_moe: false,
         }
     }
 
@@ -1642,6 +1646,12 @@ impl DflashProposerState {
     #[must_use]
     pub fn target_is_moe(&self) -> Option<bool> {
         self.target_is_moe
+    }
+
+    /// Whether the bound target model is a compact GPU-resident MoE (`Qwen4-35B-A3B`).
+    #[must_use]
+    pub fn target_is_compact_moe(&self) -> bool {
+        self.target_is_compact_moe
     }
 
     /// Clamp the recorded valid length of `last_rejection_q` to at most
@@ -1781,6 +1791,7 @@ impl DflashProposerState {
             ctx_fc_bytes: _,
             ctx_kv_bytes: _,
             target_is_moe: _,
+            target_is_compact_moe: _,
         } = self;
 
         *last_num_drafted = 0;
@@ -1986,6 +1997,7 @@ mod context_debt_contract_tests {
             ctx_fc_bytes: 64,
             ctx_kv_bytes: 0,
             target_is_moe: None,
+            target_is_compact_moe: false,
         }
     }
 
@@ -2617,6 +2629,8 @@ pub struct BlockDiffusionDraftHead {
     /// Whether the bound target model is MoE (`Some(true)` when `num_experts > 1`),
     /// dense (`Some(false)`), or unspecified (`None` before `sync_target_config`).
     pub(crate) target_is_moe: Option<bool>,
+    /// True when bound to a compact GPU-resident MoE target (`Qwen4-35B-A3B`).
+    pub(crate) target_is_compact_moe: bool,
 }
 
 impl BlockDiffusionDraftHead {
@@ -2831,6 +2845,21 @@ pub fn dflash_dense_pcum_opt_in() -> bool {
     #[cfg(test)]
     let raw = raw_owned.as_deref();
     parse_dflash_dense_pcum_opt_in(raw)
+}
+
+/// True when `target_config` is a compact GPU-resident MoE target (`2..=256`
+/// routed experts, `hidden_size <= 2048`, `moe_intermediate_size <= 512`,
+/// e.g. 40-layer `Qwen4-35B-A3B` with GPU-resident PLE), where marginal `K = 3 -> 8`
+/// target verification cost is ~1-2 ms and `C <= 4` runs best at full `K = 8`
+/// without `p_cum` truncation.
+#[must_use]
+pub const fn is_compact_resident_moe_target(
+    target_config: &atlas_core::config::ModelConfig,
+) -> bool {
+    target_config.num_experts > 1
+        && target_config.num_experts <= 256
+        && target_config.hidden_size <= 2048
+        && target_config.moe_intermediate_size <= 512
 }
 
 /// Whether DFlash2 `p_cum` confidence truncation (and its `batch_out_probs`
@@ -3312,6 +3341,8 @@ impl DraftProposer for BlockDiffusionDraftHead {
             gpu.memset(ds.ctx_hidden_acc, 0, total)?;
             let memset_us = memset_t0.elapsed().as_secs_f64() * 1e6;
             ds.reset_all_transient_state(Some(initial_ring), self.num_layers);
+            ds.target_is_moe = self.target_is_moe;
+            ds.target_is_compact_moe = self.target_is_compact_moe;
             if std::env::var("ATLAS_PREFILL_PHASE_PROFILE").ok().as_deref() == Some("1") {
                 tracing::info!(
                     "DFLASH ALLOC_STATE | ctx_total_bytes={:.2}GB pool_hit=true alloc={:.1}ms memset={:.1}ms",
@@ -3452,6 +3483,7 @@ impl DraftProposer for BlockDiffusionDraftHead {
             ctx_fc_bytes,
             ctx_kv_bytes,
             target_is_moe: self.target_is_moe,
+            target_is_compact_moe: self.target_is_compact_moe,
         });
         allocations.commit();
         Ok(state)
@@ -3483,6 +3515,7 @@ impl DraftProposer for BlockDiffusionDraftHead {
             dstate.last_draft_probs.clear();
             dstate.pending_draft_probs_gamma = 0;
             dstate.target_is_moe = self.target_is_moe;
+            dstate.target_is_compact_moe = self.target_is_compact_moe;
             dstate.invalidate_rejection_q();
             if dstate.ctx_valid_from_abs > 0 && position <= dstate.ctx_valid_from_abs {
                 self.resolve_async_inflight_impl(ctx.gpu, Some(dstate))?;
@@ -3826,6 +3859,7 @@ impl DraftProposer for BlockDiffusionDraftHead {
         gpu: &dyn GpuBackend,
     ) -> Result<()> {
         self.target_is_moe = Some(target_config.num_experts > 1);
+        self.target_is_compact_moe = is_compact_resident_moe_target(target_config);
         self.sync_target_qwen4_yarn(target_config, gpu)
     }
 
@@ -4234,6 +4268,7 @@ mod seq_buf_pool_tests {
             q_row_bases_released: std::sync::atomic::AtomicBool::new(false),
             skip_ctx_fc_cache: false,
             target_is_moe: None,
+            target_is_compact_moe: false,
         })
     }
 
@@ -4686,6 +4721,22 @@ mod seq_buf_pool_tests {
         assert!(!dflash_pcum_enabled_for_target(Some(true), Some("0")));
         assert!(!dflash_pcum_enabled_for_target(None, Some("0.0")));
         assert!(dflash_pcum_enabled_for_target(Some(true), Some("0.55")));
+
+        // Compact resident MoE target classifier admits Qwen4-35B-A3B (E=256, H=2048, I=512)
+        // and rejects Qwen3.8-Flash-Next (E=512, H=2560, I=640) as well as dense models.
+        let mut cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.num_experts = 256;
+        cfg.hidden_size = 2048;
+        cfg.moe_intermediate_size = 512;
+        assert!(super::is_compact_resident_moe_target(&cfg));
+        cfg.num_experts = 512;
+        cfg.hidden_size = 2560;
+        cfg.moe_intermediate_size = 640;
+        assert!(!super::is_compact_resident_moe_target(&cfg));
+        cfg.num_experts = 0;
+        cfg.hidden_size = 2048;
+        cfg.moe_intermediate_size = 512;
+        assert!(!super::is_compact_resident_moe_target(&cfg));
     }
 
     #[test]

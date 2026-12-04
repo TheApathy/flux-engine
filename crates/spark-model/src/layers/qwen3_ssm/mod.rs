@@ -1937,6 +1937,7 @@ pub(super) fn parse_gdn_split_v_policy(raw: Option<&str>) -> GdnSplitVPolicy {
 /// workloads on GPUs with `sm_count > 64` (saturating 188-SM SM120 / SM103
 /// with 192 CTAs instead of 48).
 #[must_use]
+#[cfg(test)]
 pub(super) const fn resolve_gdn_split_v_enabled_with_policy(
     policy: GdnSplitVPolicy,
     sm_count: u32,
@@ -1951,20 +1952,56 @@ pub(super) const fn resolve_gdn_split_v_enabled_with_policy(
 }
 
 #[must_use]
+pub(super) const fn resolve_gdn_split_v_enabled_for_heads(
+    policy: GdnSplitVPolicy,
+    sm_count: u32,
+    num_seqs: usize,
+    nv: usize,
+    h_format: KeepLateHFormat,
+) -> bool {
+    if !matches!(h_format, KeepLateHFormat::Fp32) || num_seqs == 0 || nv == 0 {
+        return false;
+    }
+    match policy {
+        GdnSplitVPolicy::Disabled => false,
+        GdnSplitVPolicy::Auto => {
+            (sm_count > GDN_SPLIT_V_SM_THRESHOLD && num_seqs == 1)
+                || (sm_count > 0 && num_seqs == 1 && nv <= 32 && nv < sm_count as usize)
+        }
+        GdnSplitVPolicy::Enabled => num_seqs == 1,
+    }
+}
+
+#[must_use]
+pub(super) const fn resolve_gdn_split_v_cohort_enabled_for_heads(
+    policy: GdnSplitVPolicy,
+    sm_count: u32,
+    num_seqs: usize,
+    nv: usize,
+    h_format: KeepLateHFormat,
+) -> bool {
+    if !matches!(h_format, KeepLateHFormat::Fp32) || num_seqs == 0 || num_seqs > 4 || nv == 0 {
+        return false;
+    }
+    match policy {
+        GdnSplitVPolicy::Disabled => false,
+        GdnSplitVPolicy::Auto => {
+            sm_count > GDN_SPLIT_V_SM_THRESHOLD
+                || (sm_count > 0 && nv <= 32 && nv.saturating_mul(num_seqs) < sm_count as usize)
+        }
+        GdnSplitVPolicy::Enabled => true,
+    }
+}
+
+#[cfg(test)]
+#[must_use]
 pub(super) const fn resolve_gdn_split_v_enabled(
     policy: GdnSplitVPolicy,
     sm_count: u32,
     num_seqs: usize,
     h_format: KeepLateHFormat,
 ) -> bool {
-    if !matches!(h_format, KeepLateHFormat::Fp32) || num_seqs == 0 {
-        return false;
-    }
-    match policy {
-        GdnSplitVPolicy::Disabled => false,
-        GdnSplitVPolicy::Auto => sm_count > GDN_SPLIT_V_SM_THRESHOLD && num_seqs == 1,
-        GdnSplitVPolicy::Enabled => num_seqs == 1,
-    }
+    resolve_gdn_split_v_enabled_for_heads(policy, sm_count, num_seqs, 48, h_format)
 }
 
 fn gdn_split_v_policy() -> GdnSplitVPolicy {
@@ -1976,16 +2013,44 @@ fn gdn_split_v_policy() -> GdnSplitVPolicy {
 }
 
 /// Whether Split-V (`SPLIT_V = 4`) multi-CTA GDN decode/verify is active for
-/// canonical FP32 single-sequence (`C = 1`) execution on the current GPU.
+/// canonical FP32 single-sequence (`C = 1`) execution with `nv` value heads on
+/// the current GPU (engages automatically on `> 64` SMs or when `nv < sm_count`,
+/// e.g. `nv = 32` on 48-SM GB10 -> `128` CTAs across all 48 SMs).
 #[must_use]
-pub fn qwen4_gdn_split_v_enabled_for_single_seq() -> bool {
-    resolve_gdn_split_v_enabled_with_policy(
+pub fn qwen4_gdn_split_v_enabled_for_single_seq_heads(nv: usize) -> bool {
+    if crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled().is_enabled() {
+        return false;
+    }
+    resolve_gdn_split_v_enabled_for_heads(
         gdn_split_v_policy(),
         atlas_core::device::active_sm_count(),
         1,
+        nv,
         KeepLateHFormat::Fp32,
-        crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled(),
     )
+}
+
+/// Whether Split-V (`SPLIT_V = 4`) multi-CTA GDN verify is active for a cohort
+/// of `num_seqs` sequences with `nv` value heads on the current GPU.
+#[must_use]
+pub fn qwen4_gdn_split_v_enabled_for_cohort(num_seqs: usize, nv: usize) -> bool {
+    if crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled().is_enabled() {
+        return false;
+    }
+    resolve_gdn_split_v_cohort_enabled_for_heads(
+        gdn_split_v_policy(),
+        atlas_core::device::active_sm_count(),
+        num_seqs,
+        nv,
+        KeepLateHFormat::Fp32,
+    )
+}
+
+/// Whether Split-V (`SPLIT_V = 4`) multi-CTA GDN decode/verify is active for
+/// canonical FP32 single-sequence (`C = 1`, `nv = 48`) execution on the current GPU.
+#[must_use]
+pub fn qwen4_gdn_split_v_enabled_for_single_seq() -> bool {
+    qwen4_gdn_split_v_enabled_for_single_seq_heads(48)
 }
 
 fn log_qwen4_gdn_h_fp16_engaged() {
@@ -4696,6 +4761,38 @@ mod gdn_lazy_retain_lane_tests {
             188,
             1,
             KeepLateHFormat::ScaledFp8,
+        ));
+
+        // On 48-SM GB10, `nv = 32` (`Qwen4-35B-A3B`) engages Split-V=4 at C=1
+        // (`32 < 48` SMs -> 128 CTAs across all 48 SMs), while C>=2 (`32 * 2 >= 48`)
+        // and `nv = 48` (`Qwen3.8-Flash-Next`) stay unsplit.
+        assert!(super::resolve_gdn_split_v_enabled_for_heads(
+            GdnSplitVPolicy::Auto,
+            48,
+            1,
+            32,
+            KeepLateHFormat::Fp32,
+        ));
+        assert!(super::resolve_gdn_split_v_cohort_enabled_for_heads(
+            GdnSplitVPolicy::Auto,
+            48,
+            1,
+            32,
+            KeepLateHFormat::Fp32,
+        ));
+        assert!(!super::resolve_gdn_split_v_cohort_enabled_for_heads(
+            GdnSplitVPolicy::Auto,
+            48,
+            2,
+            32,
+            KeepLateHFormat::Fp32,
+        ));
+        assert!(!super::resolve_gdn_split_v_cohort_enabled_for_heads(
+            GdnSplitVPolicy::Auto,
+            48,
+            1,
+            48,
+            KeepLateHFormat::Fp32,
         ));
     }
 
