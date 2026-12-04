@@ -129,7 +129,7 @@ impl Qwen3AttentionLayer {
         // Under NVFP4 paged KV (1M single-Spark) or YaRN scaling, the sparse core streams
         // directly from the native paged KV cache without allocating an FP8 shadow.
         let e4m3 = prefill_fp8::mode()?.is_some()
-            && nq == 24
+            && matches!(nq, 16 | 24)
             && ctx.config.num_key_value_heads == 2
             && kv_cache.dtype_for_layer(self.attn_layer_idx)
                 == spark_runtime::kv_cache::KvCacheDtype::Bf16

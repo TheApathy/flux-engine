@@ -26,6 +26,12 @@
 #include <cuda_fp8.h>
 #include <stdint.h>
 
+#ifndef QWEN4_ATTN_NQ
+#define QWEN4_ATTN_NQ 24
+#endif
+static_assert(QWEN4_ATTN_NQ == 24 || QWEN4_ATTN_NQ == 16,
+              "QWEN4_ATTN_NQ must be 24 (Qwen3.8-Flash-Next) or 16 (Qwen4-35B-A3B)");
+
 namespace {
 
 __device__ __forceinline__ uint8_t to_e4m3(float x) {
@@ -414,8 +420,9 @@ __device__ __forceinline__ void attn_prep_fused_fp8_impl(
     float s_v0,
     float s_v1) {
     constexpr unsigned int kHeadDim = 256;
-    constexpr unsigned int kNq = 24;
+    constexpr unsigned int kNq = QWEN4_ATTN_NQ;
     constexpr unsigned int kNkv = 2;
+    constexpr unsigned int kGroup = kNq / kNkv;
     if (nq != kNq || nkv != kNkv || rotary_dim != 64u || blockDim.x != kHeadDim) __trap();
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
@@ -429,7 +436,10 @@ __device__ __forceinline__ void attn_prep_fused_fp8_impl(
     const uint4 qw_u4 = __ldg(reinterpret_cast<const uint4*>(q_norm_w + e));
     const uint4 q0_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 0u) * kHeadDim + e);
     const uint4 q1_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 8u) * kHeadDim + e);
-    const uint4 q2_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 16u) * kHeadDim + e);
+    uint4 q2_u4 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (kNq == 24u) {
+        q2_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 16u) * kHeadDim + e);
+    }
 
     uint4 kw_u4 = make_uint4(0u, 0u, 0u, 0u);
     uint4 kv_u4 = make_uint4(0u, 0u, 0u, 0u);
@@ -479,19 +489,21 @@ __device__ __forceinline__ void attn_prep_fused_fp8_impl(
     uint8_t* row_q8 = q8 + (unsigned long long)row * (kNq * kHeadDim);
     const unsigned int h0 = warp_id + 0u;
     const unsigned int h1 = warp_id + 8u;
-    const unsigned int h2 = warp_id + 16u;
     prep_one_head_warp<kWriteQkBf16, true>(
         q0_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
-        (h0 >= 12u) ? s_q1 : s_q0,
+        (h0 >= kGroup) ? s_q1 : s_q0,
         row_qkv + h0 * kHeadDim, nullptr, row_q8 + h0 * kHeadDim, allow_discard);
     prep_one_head_warp<kWriteQkBf16, true>(
         q1_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
-        (h1 >= 12u) ? s_q1 : s_q0,
+        (h1 >= kGroup) ? s_q1 : s_q0,
         row_qkv + h1 * kHeadDim, nullptr, row_q8 + h1 * kHeadDim, allow_discard);
-    prep_one_head_warp<kWriteQkBf16, true>(
-        q2_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
-        (h2 >= 12u) ? s_q1 : s_q0,
-        row_qkv + h2 * kHeadDim, nullptr, row_q8 + h2 * kHeadDim, allow_discard);
+    if constexpr (kNq == 24u) {
+        const unsigned int h2 = warp_id + 16u;
+        prep_one_head_warp<kWriteQkBf16, true>(
+            q2_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
+            (h2 >= kGroup) ? s_q1 : s_q0,
+            row_qkv + h2 * kHeadDim, nullptr, row_q8 + h2 * kHeadDim, allow_discard);
+    }
 
     const long long slot = s_slot;
     if (warp_id < 2u) {
@@ -678,7 +690,8 @@ __device__ __forceinline__ void attn_prep_fused_fp8_q_only_impl(
     float s_q0,
     float s_q1) {
     constexpr unsigned int kHeadDim = 256;
-    constexpr unsigned int kNq = 24;
+    constexpr unsigned int kNq = QWEN4_ATTN_NQ;
+    constexpr unsigned int kGroup = kNq / 2u;
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid >> 5;
@@ -690,7 +703,10 @@ __device__ __forceinline__ void attn_prep_fused_fp8_q_only_impl(
     const uint4 qw_u4 = __ldg(reinterpret_cast<const uint4*>(q_norm_w + e));
     const uint4 q0_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 0u) * kHeadDim + e);
     const uint4 q1_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 8u) * kHeadDim + e);
-    const uint4 q2_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 16u) * kHeadDim + e);
+    uint4 q2_u4 = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (kNq == 24u) {
+        q2_u4 = ld_global_v4_u32_evict_first(row_qkv + (warp_id + 16u) * kHeadDim + e);
+    }
 
     __shared__ float s_cos[32];
     __shared__ float s_sin[32];
@@ -726,19 +742,21 @@ __device__ __forceinline__ void attn_prep_fused_fp8_q_only_impl(
     uint8_t* row_q8 = q8 + (unsigned long long)row * (kNq * kHeadDim);
     const unsigned int h0 = warp_id + 0u;
     const unsigned int h1 = warp_id + 8u;
-    const unsigned int h2 = warp_id + 16u;
     prep_one_head_warp<false>(
         q0_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
-        (h0 >= 12u) ? s_q1 : s_q0,
+        (h0 >= kGroup) ? s_q1 : s_q0,
         row_qkv + h0 * kHeadDim, nullptr, row_q8 + h0 * kHeadDim);
     prep_one_head_warp<false>(
         q1_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
-        (h1 >= 12u) ? s_q1 : s_q0,
+        (h1 >= kGroup) ? s_q1 : s_q0,
         row_qkv + h1 * kHeadDim, nullptr, row_q8 + h1 * kHeadDim);
-    prep_one_head_warp<false>(
-        q2_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
-        (h2 >= 12u) ? s_q1 : s_q0,
-        row_qkv + h2 * kHeadDim, nullptr, row_q8 + h2 * kHeadDim);
+    if constexpr (kNq == 24u) {
+        const unsigned int h2 = warp_id + 16u;
+        prep_one_head_warp<false>(
+            q2_u4, qw_gain, c_rot, s_rot, lane_id, e, eps,
+            (h2 >= kGroup) ? s_q1 : s_q0,
+            row_qkv + h2 * kHeadDim, nullptr, row_q8 + h2 * kHeadDim);
+    }
 }
 
 }  // namespace

@@ -62,8 +62,8 @@ fn exact_zero_env(name: &str) -> Result<bool> {
 }
 
 fn exact_layer_map(config: &ModelConfig) -> bool {
-    config.num_hidden_layers == 48
-        && (0..48).all(|l| {
+    matches!(config.num_hidden_layers, 40 | 48)
+        && (0..config.num_hidden_layers).all(|l| {
             let full = FULL_ATTENTION_LAYERS.contains(&l);
             config.layer_type(l)
                 == if full {
@@ -139,14 +139,17 @@ impl Qwen4K5DeviceAttentionPlan {
             "{SELECTOR} requires row-exact hyper and legacy two-way paged splits"
         );
         let c = config;
+        let shape = (
+            c.hidden_size,
+            c.num_attention_heads,
+            c.num_key_value_heads,
+            c.head_dim,
+        );
         ensure!(
             c.is_qwen4_exp()
-                && c.hidden_size == 2_560
-                && c.num_attention_heads == 24
-                && c.num_key_value_heads == 2
-                && c.head_dim == 256
+                && matches!(shape, (2_560, 24, 2, 256) | (2_048, 16, 2, 256))
                 && exact_layer_map(c),
-            "{SELECTOR} requires exact Qwen3.8-Flash-Next target geometry"
+            "{SELECTOR} requires exact Qwen4 target geometry"
         );
         let m = metadata;
         ensure!(
@@ -204,7 +207,8 @@ impl Qwen3AttentionLayer {
     ) -> Result<()> {
         let num_tokens = plan.num_rows;
         ensure!(
-            self.attn_layer_idx < FULL_ATTENTION_LAYERS.len(),
+            self.attn_layer_idx < ctx.config.num_hidden_layers / 4
+                && self.attn_layer_idx < FULL_ATTENTION_LAYERS.len(),
             "{SELECTOR} bad attn ordinal"
         );
         let a = &self.attn;
@@ -230,8 +234,9 @@ impl Qwen3AttentionLayer {
             k.qg_for_rows(num_tokens).0 != 0 && k.dual_kv_for_rows(num_tokens).0 != 0,
             "{SELECTOR} exact K{num_tokens} QKV kernels are unavailable"
         );
+        let qkv_elems = 2 * (ctx.config.num_attention_heads + ctx.config.num_key_value_heads);
         let qkv_ok = num_tokens
-            .checked_mul((24 + 2) * 256 * 4)
+            .checked_mul(qkv_elems * ctx.config.head_dim * 2)
             .is_some_and(|b| b <= ctx.buffers.sizes().qkv_output);
         ensure!(qkv_ok, "{SELECTOR} QKV arena too small");
         ensure!(

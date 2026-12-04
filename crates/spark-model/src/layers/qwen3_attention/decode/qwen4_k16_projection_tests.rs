@@ -57,11 +57,15 @@ fn k16_target_geometry_and_projection_extents_are_exact() {
         "ENGAGED ATLAS_QWEN4_K16_EXACT: M16 qg+dual_kv+qk_norm"
     );
     assert!(qwen4_k16_target_attention_geometry(true, 2560, 24, 2, 256));
+    assert!(qwen4_k16_target_attention_geometry(true, 2048, 16, 2, 256));
     assert!(!qwen4_k16_target_attention_geometry(true, 2560, 20, 4, 128));
     for geometry in [
         (false, 2560, 24, 2, 256),
+        (false, 2048, 16, 2, 256),
         (true, 2559, 24, 2, 256),
         (true, 2560, 23, 2, 256),
+        (true, 2560, 16, 2, 256),
+        (true, 2048, 24, 2, 256),
         (true, 2560, 24, 4, 256),
         (true, 2560, 24, 2, 128),
     ] {
@@ -81,6 +85,19 @@ fn k16_target_geometry_and_projection_extents_are_exact() {
             row_stride_bf16: 13312,
             row_bytes: 26624,
             total_bytes: 425984,
+        })
+    );
+    assert_eq!(
+        qwen4_qkv_projection_extents(16, 2, 256, 16),
+        Some(Qwen4QkvProjectionExtents {
+            q_dim: 4096,
+            q_proj_dim: 8192,
+            kv_dim: 512,
+            q_proj_bytes: 16384,
+            kv_bytes: 1024,
+            row_stride_bf16: 9216,
+            row_bytes: 18432,
+            total_bytes: 294912,
         })
     );
     assert_eq!(qwen4_qkv_projection_extents(u32::MAX, 2, 256, 16), None);

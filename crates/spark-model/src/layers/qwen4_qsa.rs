@@ -507,8 +507,23 @@ pub const QSA_PREFILL_T4_CAP: usize = (QSA_PREFILL_T4_TILE_ROWS * 513).div_ceil(
 /// (`(16 + 2052) * 4 = 8,272 B`).
 pub const QSA_PREFILL_T4_PLAN_SMEM: usize = (16 + QSA_PREFILL_T4_CAP) * 4;
 /// Threads per CTA (`6` warps = `3` warp-pairs = `48` exact M-rows) for
-/// `qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4` (all 256 Q cols in `qf[8][4]` regs!).
+/// `qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4` on GQA=12 (`Qwen3.8-Flash-Next`).
 pub const QSA_PREFILL_KBC64_T4_THREADS: u32 = 192;
+/// Threads per CTA (`4` warps = `2` warp-pairs = `32` exact M-rows) for
+/// `qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4` on GQA=8 (`Qwen4-35B-A3B`).
+pub const QSA_PREFILL_KBC64_T4_THREADS_G8: u32 = 128;
+
+/// Resolve the exact CTA thread count (`64` per 16-row MMA warp-pair) for
+/// `qwen4_qsa_prefill_attn_fp8_qkpv_*_kbc64_t4` from the local GQA group ratio.
+#[inline]
+#[must_use]
+pub const fn qsa_prefill_kbc64_t4_threads(gqa_group: u32) -> Option<u32> {
+    match gqa_group {
+        12 => Some(QSA_PREFILL_KBC64_T4_THREADS),
+        8 => Some(QSA_PREFILL_KBC64_T4_THREADS_G8),
+        _ => None,
+    }
+}
 /// Dynamic shared memory for `qwen4_qsa_prefill_attn_fp8_qkpv_e4m3_kbc64_t4`:
 /// `16,384` B (`buf_k`) + `16,384` B (`buf_v`) + `384` B (`s_mx`) + `3,072` B (`s_a`)
 /// + `128` B (`s_ent[2][16]`) = `36,352 B <= 49,152 B` (2 CTAs/SM, 0 Q SMEM reloads).
@@ -679,6 +694,7 @@ pub struct QsaPrefillKbc64T4Args {
     pub out_scale_h1: f32,
     pub a_scale_out: DevicePtr,
     pub a_scale_val: f32,
+    pub gqa_group: u32,
     pub local_kv_heads: u32,
     pub cap: u32,
     /// Optional `128x4` UE4M3 block-scale destination when launching
@@ -710,10 +726,16 @@ pub fn launch_qsa_prefill_attn_kbc64_t4(
         "QSA kBc=64 T=4 requires 1 or 2 local KV heads, got {}",
         args.local_kv_heads
     );
+    let block_threads = qsa_prefill_kbc64_t4_threads(args.gqa_group).ok_or_else(|| {
+        anyhow::anyhow!(
+            "QSA kBc=64 T=4 requires GQA group 8 or 12, got {}",
+            args.gqa_group
+        )
+    })?;
     let tiles = (args.rows as usize).div_ceil(QSA_PREFILL_T4_TILE_ROWS) as u32;
     let kl = KernelLaunch::new(gpu, kernel)
         .grid([tiles, args.local_kv_heads, 1])
-        .block([QSA_PREFILL_KBC64_T4_THREADS, 1, 1])
+        .block([block_threads, 1, 1])
         .shared_mem(QSA_PREFILL_KBC64_T4_SMEM as u32)
         .arg_ptr(args.q8)
         .arg_ptr(args.kc8)
@@ -4735,8 +4757,9 @@ mod batch_verify_lane_range_tests {
     fn qsa_prefill_kbc64_t4_policy_auto_enables_above_64_sms_and_fits_2cta_smem() {
         use super::{
             QSA_PREFILL_KBC64_SELECTOR, QSA_PREFILL_KBC64_SM_THRESHOLD, QSA_PREFILL_KBC64_T4_SMEM,
-            QSA_PREFILL_KBC64_T4_THREADS, QSA_PREFILL_T4_CAP, QSA_PREFILL_T4_PLAN_SMEM,
-            QSA_PREFILL_T4_TILE_ROWS, QsaPrefillKbc64Policy, parse_qsa_prefill_kbc64_policy,
+            QSA_PREFILL_KBC64_T4_THREADS, QSA_PREFILL_KBC64_T4_THREADS_G8, QSA_PREFILL_T4_CAP,
+            QSA_PREFILL_T4_PLAN_SMEM, QSA_PREFILL_T4_TILE_ROWS, QsaPrefillKbc64Policy,
+            parse_qsa_prefill_kbc64_policy, qsa_prefill_kbc64_t4_threads,
             resolve_qsa_prefill_kbc64_enabled,
         };
 
@@ -4746,6 +4769,11 @@ mod batch_verify_lane_range_tests {
         assert_eq!(QSA_PREFILL_T4_CAP, 2052);
         assert_eq!(QSA_PREFILL_T4_PLAN_SMEM, 8_272);
         assert_eq!(QSA_PREFILL_KBC64_T4_THREADS, 192);
+        assert_eq!(QSA_PREFILL_KBC64_T4_THREADS_G8, 128);
+        assert_eq!(qsa_prefill_kbc64_t4_threads(12), Some(192));
+        assert_eq!(qsa_prefill_kbc64_t4_threads(8), Some(128));
+        assert_eq!(qsa_prefill_kbc64_t4_threads(6), None);
+        assert_eq!(qsa_prefill_kbc64_t4_threads(16), None);
         assert_eq!(QSA_PREFILL_KBC64_T4_SMEM, 36_352);
         const {
             assert!(

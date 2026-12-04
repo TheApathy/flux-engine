@@ -74,7 +74,7 @@ impl Qwen3AttentionLayer {
         let k_offset = 2 * nq * hd;
         if layer_kv_dtype == KvCacheDtype::Bf16
             && !yarn_active
-            && nq == 24
+            && matches!(nq, 16 | 24)
             && nkv == 2
             && let Some(mode) = prefill_fp8::mode()?
         {
@@ -214,8 +214,10 @@ impl Qwen3AttentionLayer {
         stream: u64,
     ) -> Result<()> {
         ensure!(
-            nq as usize * HEAD_DIM == prefill_fp8::q8_bytes(1) && nkv == 2,
-            "{}: requires 24 query and 2 KV heads",
+            matches!(nq, 16 | 24)
+                && nkv == 2
+                && (nq as usize) * HEAD_DIM <= prefill_fp8::q8_bytes(1),
+            "{}: requires 16 or 24 query and 2 KV heads",
             prefill_fp8::SELECTOR
         );
         ensure!(

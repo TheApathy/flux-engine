@@ -131,3 +131,34 @@ fn plan_rejects_out_of_range_widths_and_position_overflow() -> Result<()> {
     assert!(Qwen4K5DeviceAttentionPlan::from_validated_rows(9, usize::MAX - 2).is_err());
     Ok(())
 }
+
+#[test]
+fn exact_layer_map_admits_both_48_layer_flash_next_and_40_layer_35b_a3b() {
+    use atlas_core::config::{LayerType, ModelConfig};
+
+    let mut cfg48 = ModelConfig::qwen3_next_80b_nvfp4();
+    cfg48.num_hidden_layers = 48;
+    cfg48.layer_types = (0..48)
+        .map(|l| {
+            if l % 4 == 3 {
+                LayerType::FullAttention
+            } else {
+                LayerType::LinearAttention
+            }
+        })
+        .collect();
+    assert!(super::exact_layer_map(&cfg48));
+
+    let mut cfg40 = cfg48.clone();
+    cfg40.num_hidden_layers = 40;
+    cfg40.layer_types.truncate(40);
+    assert!(super::exact_layer_map(&cfg40));
+
+    let mut cfg36 = cfg40.clone();
+    cfg36.num_hidden_layers = 36;
+    cfg36.layer_types.truncate(36);
+    assert!(!super::exact_layer_map(&cfg36));
+
+    cfg40.layer_types[3] = LayerType::LinearAttention;
+    assert!(!super::exact_layer_map(&cfg40));
+}
