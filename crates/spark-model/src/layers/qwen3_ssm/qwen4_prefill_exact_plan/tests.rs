@@ -113,3 +113,39 @@ fn tp2_8_24_head_geometry_scales_conv_and_value_arenas_proportionally() {
     assert_eq!(p_tp2.bytes[3], p_tp1.bytes[3] / 2);
     assert_eq!(p_tp2.bytes[4], p_tp1.bytes[4] / 2);
 }
+
+#[test]
+fn qwen4_35b_a3b_16_32_geometry_and_tp_shards_are_exact() {
+    let p_35b = Plan::new_for_heads(2048, 2048, [usize::MAX; 6], 16, 32).unwrap();
+    assert_eq!(p_35b.hidden_size, 2_048);
+    assert_eq!(p_35b.residual_width, 8_192);
+    assert_eq!(p_35b.shape.nk, 16);
+    assert_eq!(p_35b.shape.nv, 32);
+    assert_eq!(p_35b.shape.key_dim, 2_048);
+    assert_eq!(p_35b.shape.value_dim, 4_096);
+    assert_eq!(p_35b.shape.conv_dim, 8_192);
+    assert_eq!(p_35b.shape.qkvz, 12_288);
+    assert_eq!(p_35b.shape.gates, 64);
+    assert_eq!(p_35b.shape.h_state_bytes, 32 * 128 * 128 * 4);
+    assert_eq!(p_35b.shape.conv_state_bytes, 8_192 * 4 * 4);
+    assert_eq!(p_35b.bytes[0], 2048 * 2_048 * 2);
+    assert_eq!(p_35b.bytes[1], 2048 * 12_288 * 2);
+    assert_eq!(p_35b.bytes[3], 2048 * 64 * 4);
+    assert_eq!(p_35b.bytes[4], 2048 * 4_096 * 2);
+    assert_eq!(p_35b.bytes[5], 2048 * 2_048 * 2);
+    assert_eq!(p_35b.residual_bytes, 2048 * 8_192 * 2);
+
+    let p_tp2 = Plan::new_for_heads(2048, 2048, [usize::MAX; 6], 8, 16).unwrap();
+    assert_eq!(p_tp2.hidden_size, 2_048);
+    assert_eq!(p_tp2.shape.conv_dim, 4_096);
+    assert_eq!(p_tp2.shape.value_dim, 2_048);
+    assert_eq!(p_tp2.shape.qkvz, 6_144);
+    assert_eq!(p_tp2.shape.gates, 32);
+
+    let p_tp4 = Plan::new_for_heads(2048, 2048, [usize::MAX; 6], 4, 8).unwrap();
+    assert_eq!(p_tp4.hidden_size, 2_048);
+    assert_eq!(p_tp4.shape.conv_dim, 2_048);
+    assert_eq!(p_tp4.shape.value_dim, 1_024);
+    assert_eq!(p_tp4.shape.qkvz, 3_072);
+    assert_eq!(p_tp4.shape.gates, 16);
+}

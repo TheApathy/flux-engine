@@ -284,6 +284,7 @@ impl Qwen3SsmLayer {
                 .ok()
                 .as_deref()
                 != Some("1")
+            && !super::qwen4_gdn_fi_policy::use_fi(super::qwen4_gdn_fi::selected(), num_tokens)
         {
             let row_bytes = ctx.config.residual_width() * 2;
             // K=3 stays on the exact hyper/QKVZ/MoE families already
@@ -513,32 +514,46 @@ impl Qwen3SsmLayer {
         };
 
         // ── 2+3. QKVZ GEMM (+ deinterleave if needed) ──
+        let mut qkvz_done = false;
         if flashinfer_ssm {
             #[cfg(all(feature = "cuda", target_os = "linux"))]
             self.launch_flashinfer_ssm_qkvz(ctx, k, normed, proj_dst, stream)?;
             #[cfg(not(all(feature = "cuda", target_os = "linux")))]
             unreachable!("non-CUDA FlashInfer SSM route passed preflight");
-        } else if let Some(fp8) = self.qkvz_fp8 {
-            ops::fp8_gemm_n128(
-                ctx.gpu,
-                self.fp8_gemm_k,
-                normed,
-                fp8,
-                proj_dst,
-                k,
-                qkvz_size as u32,
-                h as u32,
-                stream,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("ssm prefill: QKVZ FP8 GEMM failed (M={k}, N={qkvz_size}): {e}")
-            })?;
-        } else if let Some(ref nvfp4_t) = self.qkvz_nvfp4_t {
-            if k > 128 {
-                self.qkvz_prefill_m128_dispatch(
-                    ctx,
+            qkvz_done = true;
+        } else if qwen4_hyper.is_some()
+            && self.sequential_qkvz
+            && let Some(ref nvfp4) = self.qkvz_nvfp4
+        {
+            let fast_ssm = crate::layers::qwen4_fast_proj::selection()?.ssm;
+            let nvfp4_on = crate::layers::qwen4_fast_proj::nvfp4::mode()?.is_enabled();
+            if fast_ssm || nvfp4_on {
+                let qkvz_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
+                    ctx.buffers.sizes().ssm_deinterleaved / (qkvz_size * bf16),
+                );
+                if fast_ssm {
+                    let fp8_ssm = crate::layers::qwen4_fast_proj::fp8_selection()?.ssm;
+                    crate::layers::qwen4_fast_proj::proj_gemm_ex(
+                        ctx.gpu, fp8_ssm, normed, nvfp4, proj_dst, num_tokens, qkvz_size, h,
+                        qkvz_size, None, stream,
+                    )?;
+                    qkvz_done = true;
+                } else {
+                    qkvz_done = crate::layers::qwen4_fast_proj::nvfp4::try_gemm_bf16(
+                        ctx.gpu, normed, nvfp4, proj_dst, num_tokens, qkvz_size, h, qkvz_size,
+                        None, false, stream,
+                    )?;
+                }
+                drop(qkvz_pad_guard);
+            }
+        }
+        if !qkvz_done {
+            if let Some(fp8) = self.qkvz_fp8 {
+                ops::fp8_gemm_n128(
+                    ctx.gpu,
+                    self.fp8_gemm_k,
                     normed,
-                    nvfp4_t,
+                    fp8,
                     proj_dst,
                     k,
                     qkvz_size as u32,
@@ -546,16 +561,47 @@ impl Qwen3SsmLayer {
                     stream,
                 )
                 .map_err(|e| {
-                    anyhow::anyhow!(
-                        "ssm prefill: QKVZ m128 GEMM failed (M={k}, N={qkvz_size}): {e}"
-                    )
+                    anyhow::anyhow!("ssm prefill: QKVZ FP8 GEMM failed (M={k}, N={qkvz_size}): {e}")
                 })?;
-            } else {
-                ops::w4a16_gemm_n128(
+            } else if let Some(ref nvfp4_t) = self.qkvz_nvfp4_t {
+                if k > 128 {
+                    self.qkvz_prefill_m128_dispatch(
+                        ctx,
+                        normed,
+                        nvfp4_t,
+                        proj_dst,
+                        k,
+                        qkvz_size as u32,
+                        h as u32,
+                        stream,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "ssm prefill: QKVZ m128 GEMM failed (M={k}, N={qkvz_size}): {e}"
+                        )
+                    })?;
+                } else {
+                    ops::w4a16_gemm_n128(
+                        ctx.gpu,
+                        self.w4a16_gemm_t_k,
+                        normed,
+                        nvfp4_t,
+                        proj_dst,
+                        k,
+                        qkvz_size as u32,
+                        h as u32,
+                        stream,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!("ssm prefill: QKVZ GEMM failed (M={k}, N={qkvz_size}): {e}")
+                    })?;
+                }
+            } else if let Some(ref nvfp4) = self.qkvz_nvfp4 {
+                ops::w4a16_gemm(
                     ctx.gpu,
-                    self.w4a16_gemm_t_k,
+                    self.w4a16_gemm_k,
                     normed,
-                    nvfp4_t,
+                    nvfp4,
                     proj_dst,
                     k,
                     qkvz_size as u32,
@@ -565,34 +611,19 @@ impl Qwen3SsmLayer {
                 .map_err(|e| {
                     anyhow::anyhow!("ssm prefill: QKVZ GEMM failed (M={k}, N={qkvz_size}): {e}")
                 })?;
+            } else {
+                ops::dense_gemm(
+                    ctx.gpu,
+                    self.dense_gemm_k,
+                    normed,
+                    self.bf16_qkvz()?,
+                    proj_dst,
+                    k,
+                    qkvz_size as u32,
+                    h as u32,
+                    stream,
+                )?;
             }
-        } else if let Some(ref nvfp4) = self.qkvz_nvfp4 {
-            ops::w4a16_gemm(
-                ctx.gpu,
-                self.w4a16_gemm_k,
-                normed,
-                nvfp4,
-                proj_dst,
-                k,
-                qkvz_size as u32,
-                h as u32,
-                stream,
-            )
-            .map_err(|e| {
-                anyhow::anyhow!("ssm prefill: QKVZ GEMM failed (M={k}, N={qkvz_size}): {e}")
-            })?;
-        } else {
-            ops::dense_gemm(
-                ctx.gpu,
-                self.dense_gemm_k,
-                normed,
-                self.bf16_qkvz()?,
-                proj_dst,
-                k,
-                qkvz_size as u32,
-                h as u32,
-                stream,
-            )?;
         }
         if !self.sequential_qkvz {
             ops::deinterleave_qkvz(
@@ -624,10 +655,14 @@ impl Qwen3SsmLayer {
         let ba_size = ctx.config.ssm_ba_size(); // 64 (or 96 on Qwen3.8-27B)
         let gates_buf = ctx.buffers.ssm_gates();
         let gate_stride = nv * 2; // FP32 elements per token
-        let ba_used_tc = if qwen4_hyper.is_none() {
-            self.try_dense_ba_gates_gemm(normed, gates_buf, num_tokens, ctx, stream)?
+        let ba_used_tc = if qwen4_hyper.is_some()
+            && super::qwen4_ba_gemm::selected()
+            && super::qwen4_gdn_fi::ba_planar_kernel_ready(ctx.gpu)
+        {
+            self.qwen4_ba_gates_gemm(normed, gates_buf, num_tokens, ctx, stream)?;
+            true
         } else {
-            false
+            self.try_dense_ba_gates_gemm(normed, gates_buf, num_tokens, ctx, stream)?
         };
         if !ba_used_tc {
             ops::dense_gemm_ba_gates_prefill(
@@ -772,12 +807,21 @@ impl Qwen3SsmLayer {
         // this investigation a conclusion was drawn about a branch that was not
         // running (a silently-unqualified flag, and a mistyped kernel symbol),
         // so the branch now identifies itself rather than being inferred.
+        let qwen4_fi_eligible = ctx.config.output_gate_type == "sigmoid"
+            && self.sequential_qkvz
+            && gdn_c143.is_none()
+            && !flashinfer_ssm
+            && !exact_rowwise_prefill
+            && super::qwen4_gdn_fi_policy::use_fi(super::qwen4_gdn_fi::selected(), num_tokens);
+
         {
             use std::sync::atomic::{AtomicBool, Ordering};
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 let which = if exact_rowwise_prefill {
                     "rowwise_exact"
+                } else if qwen4_fi_eligible {
+                    "qwen4_gdn_fi"
                 } else {
                     "batched_bf16_wy"
                 };
@@ -790,6 +834,8 @@ impl Qwen3SsmLayer {
                 );
             }
         }
+
+        let mut did_fi_out_proj = false;
 
         // Input: deinterleaved [N, qkvz_size], output: conv_out [N, conv_dim]
         // Conv1d processes QKV channels (first conv_dim of each token's qkvz_size)
@@ -856,6 +902,95 @@ impl Qwen3SsmLayer {
             } else {
                 None
             };
+        } else if qwen4_fi_eligible {
+            let mut norm_fp8 = super::qwen4_gdn_norm_fp8::mode()?;
+            if norm_fp8 == Some(super::qwen4_gdn_norm_fp8::Mode::FiStatic)
+                && super::qwen4_gdn_fi::use_native_tc_for_heads(nk, nv)
+            {
+                norm_fp8 = Some(super::qwen4_gdn_norm_fp8::Mode::Static);
+            }
+            let want_strip_or_tc_fused = norm_fp8 == Some(super::qwen4_gdn_norm_fp8::Mode::Static)
+                || (super::qwen4_gdn_fi::dtype() == Some(super::qwen4_gdn_fi::FiDtype::F16)
+                    && (crate::layers::qwen4_fast_proj::nvfp4::mode()?.is_enabled()
+                        || super::qwen4_gdn_fi::tc_fuse_nvfp4_requested()));
+            if want_strip_or_tc_fused {
+                let out_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
+                    ctx.buffers.sizes().moe_output / (h * bf16),
+                );
+                did_fi_out_proj = self.try_qwen4_gdn_fi_strip_norm_fp8_out_proj(
+                    ssm_state,
+                    deinterleaved,
+                    gates_buf,
+                    ctx.buffers.ssm_conv_out_f32(),
+                    out_proj_buf,
+                    num_tokens,
+                    eps,
+                    ctx,
+                    stream,
+                )?;
+                drop(out_pad_guard);
+            }
+            if did_fi_out_proj {
+                prof!("gdn_fi_fused_out_proj", t0);
+                t0 = if ctx.profile {
+                    ctx.gpu.synchronize(stream)?;
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+            } else {
+                let nf8 = match norm_fp8 {
+                    Some(super::qwen4_gdn_norm_fp8::Mode::FiStatic) => {
+                        Some(self.qwen4_gdn_nf8_scratch(num_tokens, ctx)?)
+                    }
+                    _ => None,
+                };
+                self.qwen4_gdn_fi_core(
+                    ssm_state,
+                    deinterleaved,
+                    gates_buf,
+                    ctx.buffers.ssm_conv_out_f32(),
+                    norm_fp8.is_none().then_some(normed_out_buf),
+                    nf8.map(|s| s.fi_outputs()),
+                    num_tokens,
+                    eps,
+                    ctx,
+                    stream,
+                )?;
+                prof!("gdn_fi_core", t0);
+                t0 = if ctx.profile {
+                    ctx.gpu.synchronize(stream)?;
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
+                if let Some(s_nf8) = nf8 {
+                    let out_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
+                        ctx.buffers.sizes().moe_output / (h * bf16),
+                    );
+                    self.qwen4_gdn_nf8_out_proj(s_nf8, out_proj_buf, num_tokens, ctx, stream)?;
+                    drop(out_pad_guard);
+                    did_fi_out_proj = true;
+                } else if let Some(mode) = norm_fp8 {
+                    let out_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
+                        ctx.buffers.sizes().moe_output / (h * bf16),
+                    );
+                    self.qwen4_gdn_norm_fp8_out_proj(
+                        mode,
+                        ctx.buffers
+                            .ssm_conv_out_f32()
+                            .offset(num_tokens * conv_dim * bf16),
+                        z_base,
+                        out_proj_buf,
+                        num_tokens,
+                        eps,
+                        ctx,
+                        stream,
+                    )?;
+                    drop(out_pad_guard);
+                    did_fi_out_proj = true;
+                }
+            }
         } else {
             let l2_policy = super::gdn_l2_window::gdn_l2_window_policy()?;
             let l2_geom = super::gdn_l2_window::GdnL2WindowGeometry {
@@ -1354,22 +1489,68 @@ impl Qwen3SsmLayer {
             };
         }
 
-        // ── 10. Output projection GEMM: Qwen3.8 [M,6144] × [5120,6144]ᵀ ──
-        if flashinfer_ssm {
-            #[cfg(all(feature = "cuda", target_os = "linux"))]
-            self.launch_flashinfer_ssm_output(ctx, k, normed_out_buf, out_proj_buf, stream)?;
-            #[cfg(not(all(feature = "cuda", target_os = "linux")))]
-            unreachable!("non-CUDA FlashInfer SSM route passed preflight");
-        } else {
-            self.prefill_out_proj_dispatch(
-                ctx,
-                normed_out_buf,
-                out_proj_buf,
-                k,
-                h,
-                value_dim,
-                stream,
-            )?;
+        // ── 10. Output projection GEMM: Qwen3.8 [M,6144] × [5120,6144]ᵀ / Qwen4-35B [M,4096] × [2048,4096]ᵀ ──
+        if !did_fi_out_proj {
+            if flashinfer_ssm {
+                #[cfg(all(feature = "cuda", target_os = "linux"))]
+                self.launch_flashinfer_ssm_output(ctx, k, normed_out_buf, out_proj_buf, stream)?;
+                #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+                unreachable!("non-CUDA FlashInfer SSM route passed preflight");
+            } else {
+                let mut out_done = false;
+                if qwen4_hyper.is_some() && self.out_proj_dense.is_none() {
+                    let fast_ssm = crate::layers::qwen4_fast_proj::selection()?.ssm;
+                    let nvfp4_on = crate::layers::qwen4_fast_proj::nvfp4::mode()?.is_enabled();
+                    if fast_ssm || nvfp4_on {
+                        let out_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
+                            ctx.buffers.sizes().moe_output / (h * bf16),
+                        );
+                        if fast_ssm {
+                            let fp8_ssm = crate::layers::qwen4_fast_proj::fp8_selection()?.ssm;
+                            crate::layers::qwen4_fast_proj::proj_gemm_ex(
+                                ctx.gpu,
+                                fp8_ssm,
+                                normed_out_buf,
+                                &self.ssm.out_proj,
+                                out_proj_buf,
+                                num_tokens,
+                                h,
+                                value_dim,
+                                h,
+                                None,
+                                stream,
+                            )?;
+                            out_done = true;
+                        } else {
+                            out_done = crate::layers::qwen4_fast_proj::nvfp4::try_gemm_bf16(
+                                ctx.gpu,
+                                normed_out_buf,
+                                &self.ssm.out_proj,
+                                out_proj_buf,
+                                num_tokens,
+                                h,
+                                value_dim,
+                                h,
+                                None,
+                                false,
+                                stream,
+                            )?;
+                        }
+                        drop(out_pad_guard);
+                    }
+                }
+                if !out_done {
+                    self.prefill_out_proj_dispatch(
+                        ctx,
+                        normed_out_buf,
+                        out_proj_buf,
+                        k,
+                        h,
+                        value_dim,
+                        stream,
+                    )?;
+                }
+            }
         }
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm
@@ -1377,13 +1558,15 @@ impl Qwen3SsmLayer {
             comm.all_reduce_async(out_proj_buf.0, num_tokens * h * bf16, stream)?;
         }
 
-        prof!("out_proj", t0);
-        t0 = if ctx.profile {
-            ctx.gpu.synchronize(stream)?;
-            Some(std::time::Instant::now())
-        } else {
-            None
-        };
+        if !did_fi_out_proj {
+            prof!("out_proj", t0);
+            t0 = if ctx.profile {
+                ctx.gpu.synchronize(stream)?;
+                Some(std::time::Instant::now())
+            } else {
+                None
+            };
+        }
 
         // ── 11. Batched residual/hyper injection + MoE ──
         if let Some((attn_hyper, mlp_hyper)) = qwen4_hyper {

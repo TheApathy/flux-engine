@@ -55,20 +55,19 @@ pub(crate) fn admit_request(config: &ModelConfig, rows: usize, start: usize) -> 
             && crate::layers::qwen4_prefill_moe::hyper_selected()?,
         "{SELECTOR} requires ATLAS_QWEN4_PREFILL_MOE_BATCH=1 and ATLAS_QWEN4_PREFILL_HC_EXACT=1"
     );
+    let expected_hr = Plan::hidden_and_residual_for_heads(
+        config.linear_num_key_heads,
+        config.linear_num_value_heads,
+    );
     anyhow::ensure!(
         config.is_qwen4_exp()
-            && config.hidden_size == Plan::H
-            && config.residual_width() == 10_240
-            && matches!(
-                (config.linear_num_key_heads, config.linear_num_value_heads),
-                (16, 48) | (8, 24) | (4, 12)
-            )
+            && expected_hr == Some((config.hidden_size, config.residual_width()))
             && config.linear_key_head_dim == 128
             && config.linear_value_head_dim == 128
             && config.linear_conv_kernel_dim == 4
             && config.output_gate_type == "sigmoid"
             && !config.use_fp32_residual(),
-        "{SELECTOR} requires canonical Flash-Next FP32 recurrence and BF16 sigmoid output"
+        "{SELECTOR} requires canonical Qwen4 FP32 recurrence and BF16 sigmoid output"
     );
     validate_request(
         rows,
@@ -118,8 +117,8 @@ impl Qwen3SsmLayer {
         anyhow::ensure!(
             attn.inject.is_some()
                 && mlp.inject.is_some()
-                && attn.residual_width() == 10_240
-                && mlp.residual_width() == 10_240,
+                && attn.residual_width() == plan.residual_width
+                && mlp.residual_width() == plan.residual_width,
             "exact SSM requires canonical injecting hyperconnections"
         );
         let eps = ctx.config.rms_norm_eps as f32;
