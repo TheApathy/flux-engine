@@ -66,26 +66,37 @@ fn moe_t_lanes_down_t8_selected() -> bool {
 static MOE_T_LANES_DOWN_T8_LAUNCHED: std::sync::Once = std::sync::Once::new();
 static MOE_T_LANES_TS4E_DECODE_LAUNCHED: std::sync::Once = std::sync::Once::new();
 
-fn ts4e_t8_decode_kernels(gpu: &dyn GpuBackend) -> Result<(KernelHandle, KernelHandle)> {
-    static KERNELS: std::sync::OnceLock<std::result::Result<(KernelHandle, KernelHandle), String>> =
-        std::sync::OnceLock::new();
-    KERNELS
-        .get_or_init(|| {
-            let module = "moe_shared_expert_fused_t";
-            let gu = gpu
-                .kernel(module, "moe_expert_gate_up_shared_t_lanes_t8_k160_ts4e")
-                .map_err(|e| {
-                    format!("{module}::moe_expert_gate_up_shared_t_lanes_t8_k160_ts4e: {e}")
-                })?;
-            let dn = gpu
-                .kernel(module, "moe_expert_silu_down_shared_t_lanes_t8_k40_ts4e")
-                .map_err(|e| {
-                    format!("{module}::moe_expert_silu_down_shared_t_lanes_t8_k40_ts4e: {e}")
-                })?;
-            Ok((gu, dn))
-        })
-        .clone()
-        .map_err(|e| anyhow::anyhow!("ATLAS_MOE_SCALE_TS4E M=1 decode kernel load failed: {e}"))
+fn ts4e_t8_decode_kernels(
+    gpu: &dyn GpuBackend,
+    h: u32,
+    inter: u32,
+) -> Result<(KernelHandle, KernelHandle)> {
+    type Slot = std::sync::OnceLock<std::result::Result<(KernelHandle, KernelHandle), String>>;
+    static K_160_40: Slot = Slot::new();
+    static K_128_32: Slot = Slot::new();
+    let resolve = || -> std::result::Result<(KernelHandle, KernelHandle), String> {
+        let module = "moe_shared_expert_fused_t";
+        let gu_sym = format!("moe_expert_gate_up_shared_t_lanes_t8_k{}_ts4e", h / 16);
+        let dn_sym = format!(
+            "moe_expert_silu_down_shared_t_lanes_t8_k{}_ts4e",
+            inter / 16
+        );
+        let gu = gpu
+            .kernel(module, &gu_sym)
+            .map_err(|e| format!("{module}::{gu_sym}: {e}"))?;
+        let dn = gpu
+            .kernel(module, &dn_sym)
+            .map_err(|e| format!("{module}::{dn_sym}: {e}"))?;
+        Ok((gu, dn))
+    };
+    let res = match (h, inter) {
+        (ops::T_LANES_GATE_UP_T8_K, ops::T_LANES_T8_K) => K_160_40.get_or_init(resolve).clone(),
+        (ops::T_LANES_GATE_UP_T8_K_2048, ops::T_LANES_T8_K_512) => {
+            K_128_32.get_or_init(resolve).clone()
+        }
+        _ => resolve(),
+    };
+    res.map_err(|e| anyhow::anyhow!("ATLAS_MOE_SCALE_TS4E M=1 decode kernel load failed: {e}"))
 }
 
 impl MoeLayer {
@@ -144,21 +155,19 @@ impl MoeLayer {
             == RoutedScaleLayout::Ts4e128
         {
             anyhow::ensure!(
-                h == ops::T_LANES_GATE_UP_T8_K && inter == ops::T_LANES_T8_K,
-                "Atlas-TS4E-128 M=1 decode requires H={} and inter={} (got H={h}, inter={inter}); set ATLAS_MOE_SCALE_TS4E=0",
-                ops::T_LANES_GATE_UP_T8_K,
-                ops::T_LANES_T8_K,
+                ops::t_lanes_gate_up_t8_k_supported(h) && ops::t_lanes_t8_down_k_supported(inter),
+                "Atlas-TS4E-128 M=1 decode requires (H, inter) in {{(2560, 640), (2048, 512)}} (got H={h}, inter={inter}); set ATLAS_MOE_SCALE_TS4E=0",
             );
-            let (gu_k, dn_k) = ts4e_t8_decode_kernels(ctx.gpu)?;
+            let (gu_k, dn_k) = ts4e_t8_decode_kernels(ctx.gpu, h, inter)?;
             anyhow::ensure!(
                 gu_k.0 != 0 && dn_k.0 != 0,
                 "Atlas-TS4E-128 M=1 decode kernels are absent from moe_shared_expert_fused_t; set ATLAS_MOE_SCALE_TS4E=0"
             );
             MOE_T_LANES_TS4E_DECODE_LAUNCHED.call_once(|| {
-                    tracing::info!(
-                        "ENGAGED ATLAS_TS4E128_M1_DECODE: t8_k160_ts4e + t8_k40_ts4e launched (H={h}, inter={inter})"
-                    );
-                });
+                tracing::info!(
+                    "ENGAGED ATLAS_TS4E128_M1_DECODE: t8_ts4e launched (H={h}, inter={inter})"
+                );
+            });
             (
                 gu_k,
                 ops::T_LANES_T8_OUT_BLOCK,
@@ -171,7 +180,7 @@ impl MoeLayer {
             let gu_t8_k = self.moe_expert_gate_up_shared_t_lanes_t8_k;
             let (gu_k, gu_ob, gu_th) = if moe_t_lanes_gate_up_t8_selected()
                 && gu_t8_k.0 != 0
-                && h == ops::T_LANES_GATE_UP_T8_K
+                && ops::t_lanes_gate_up_t8_k_supported(h)
             {
                 MOE_T_LANES_GATE_UP_T8_LAUNCHED.call_once(|| {
                     tracing::info!(
@@ -187,21 +196,23 @@ impl MoeLayer {
                 )
             };
             let dn_t8_k = self.moe_expert_silu_down_shared_t_lanes_t8_k;
-            let (dn_k, dn_ob, dn_th) =
-                if moe_t_lanes_down_t8_selected() && dn_t8_k.0 != 0 && inter == ops::T_LANES_T8_K {
-                    MOE_T_LANES_DOWN_T8_LAUNCHED.call_once(|| {
-                        tracing::info!(
-                            "ENGAGED ATLAS_MOE_T_LANES_DOWN_T8: t8 M=1 down launched (k={inter})"
-                        );
-                    });
-                    (dn_t8_k, ops::T_LANES_T8_OUT_BLOCK, ops::T_LANES_T8_THREADS)
-                } else {
-                    (
-                        self.moe_expert_silu_down_shared_t_lanes_k,
-                        ops::T_LANES_OUT_BLOCK,
-                        ops::T_LANES_THREADS,
-                    )
-                };
+            let (dn_k, dn_ob, dn_th) = if moe_t_lanes_down_t8_selected()
+                && dn_t8_k.0 != 0
+                && ops::t_lanes_t8_down_k_supported(inter)
+            {
+                MOE_T_LANES_DOWN_T8_LAUNCHED.call_once(|| {
+                    tracing::info!(
+                        "ENGAGED ATLAS_MOE_T_LANES_DOWN_T8: t8 M=1 down launched (k={inter})"
+                    );
+                });
+                (dn_t8_k, ops::T_LANES_T8_OUT_BLOCK, ops::T_LANES_T8_THREADS)
+            } else {
+                (
+                    self.moe_expert_silu_down_shared_t_lanes_k,
+                    ops::T_LANES_OUT_BLOCK,
+                    ops::T_LANES_THREADS,
+                )
+            };
             (gu_k, gu_ob, gu_th, dn_k, dn_ob, dn_th)
         } else {
             (

@@ -26,7 +26,10 @@ use anyhow::{Context, Result, bail, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, PinnedHostBuffer};
 use spark_storage::ple_offload::{ParkedPleCache, PleNvfp4Row, PleOffloadReader};
 
-use super::{PLE_EMBED, PLE_MAX_SPEC_ROWS, PLE_RECORD_BYTES, Qwen4PleLayer};
+use super::{
+    PLE_MAX_SPEC_ROWS, PLE_RECORD_BYTES, PLE_RESIDENT_SEL_BYTES, PleTableBackend, Qwen4PleLayer,
+    pack_resident_selections_le,
+};
 use crate::layers::ops;
 use crate::layers::qwen4_ple::{QWEN4_PLE_HEADS, Qwen4PleHasher};
 
@@ -1305,7 +1308,11 @@ pub(super) struct Qwen4PleVerifyScratch {
 }
 
 impl Qwen4PleVerifyScratch {
-    pub(super) fn allocate(gpu: &dyn GpuBackend, residual: usize) -> Result<Self> {
+    pub(super) fn allocate(
+        gpu: &dyn GpuBackend,
+        ple_embed: usize,
+        residual: usize,
+    ) -> Result<Self> {
         // The pinned staging buffers free themselves on drop if a later step fails.
         let staging = gpu.alloc_host_pinned(
             PLE_MAX_BATCH_ROWS * (ROW_RECORD_BYTES + ROW_SCALE_BYTES) + RAGGED_DESC_MAX_BYTES,
@@ -1338,9 +1345,9 @@ impl Qwen4PleVerifyScratch {
             PLE_MAX_BATCH_ROWS * ROW_RECORD_BYTES,
             PLE_MAX_BATCH_ROWS * ROW_SCALE_BYTES + RAGGED_DESC_MAX_BYTES,
             PLE_INLINE_SLOT_BYTES,
-            PLE_MAX_BATCH_ROWS * PLE_EMBED * 2,
+            PLE_MAX_BATCH_ROWS * ple_embed * 2,
             PLE_MAX_BATCH_ROWS * residual * 2,
-            PLE_MAX_BATCH_ROWS * PLE_EMBED * 2,
+            PLE_MAX_BATCH_ROWS * ple_embed * 2,
         ];
         let mut ptrs = Vec::with_capacity(sizes.len());
         for bytes in sizes {
@@ -1497,19 +1504,25 @@ impl Qwen4PleLayer {
     pub(crate) fn initialize_verify_scratch(&self, gpu: &dyn GpuBackend) -> Result<()> {
         let mut verify = self.verify.lock();
         if verify.is_none() {
-            *verify = Some(Qwen4PleVerifyScratch::allocate(gpu, self.residual_width())?);
+            *verify = Some(Qwen4PleVerifyScratch::allocate(
+                gpu,
+                self.ple_embed,
+                self.residual_width(),
+            )?);
         }
         drop(verify);
-        let mut worker = self.warm_worker.lock();
-        if worker.is_none()
-            && let Ok(spawned) = PleWarmWorker::spawn(
-                Arc::clone(&self.hasher),
-                Arc::clone(&self.reader),
-                Arc::clone(&self.parked_cache),
-                Arc::clone(&self.io_poisoned),
-            )
-        {
-            *worker = Some(spawned);
+        if let PleTableBackend::Offload(offload) = &self.table {
+            let mut worker = self.warm_worker.lock();
+            if worker.is_none()
+                && let Ok(spawned) = PleWarmWorker::spawn(
+                    Arc::clone(&self.hasher),
+                    Arc::clone(&offload.reader),
+                    Arc::clone(&offload.parked_cache),
+                    Arc::clone(&self.io_poisoned),
+                )
+            {
+                *worker = Some(spawned);
+            }
         }
         Ok(())
     }
@@ -1637,9 +1650,9 @@ impl Qwen4PleLayer {
             );
         }
 
-        let record_bytes = row_count * ROW_RECORD_BYTES;
+        let record_bytes;
         let scale_base = PLE_MAX_BATCH_ROWS * ROW_RECORD_BYTES;
-        let scale_bytes = row_count * ROW_SCALE_BYTES;
+        let scale_bytes;
 
         let mut verify = self.verify.lock();
         verify
@@ -1647,44 +1660,60 @@ impl Qwen4PleLayer {
             .context("Qwen4 PLE verify scratch was not initialized")?
             .wait_staging_free(gpu)?;
 
-        let staged_from_cache = {
-            let staging = verify
-                .as_mut()
-                .context("Qwen4 PLE verify scratch was not initialized")?
-                .staging
-                .as_mut_slice();
-            let (records_part, scales_part) = staging.split_at_mut(scale_base);
-            self.parked_cache.try_fill_staging(
-                &request,
-                &mut records_part[..record_bytes],
-                &mut scales_part[..scale_bytes],
-            )?
-        };
-        if !staged_from_cache {
-            drop(verify);
-            let Some(mut reader) = self.reader.try_lock_for(self.io_timeout) else {
-                self.io_poisoned
-                    .store(true, std::sync::atomic::Ordering::Release);
-                bail!(
-                    "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
-                );
-            };
-            let records = reader.read_rows_windowed(&request)?;
-            ensure!(
-                records.len() == row_count * QWEN4_PLE_HEADS,
-                "Qwen4 native concurrent PLE read {} rows, expected {}",
-                records.len(),
-                row_count * QWEN4_PLE_HEADS
-            );
-            drop(reader);
+        match &self.table {
+            PleTableBackend::Resident(_) => {
+                record_bytes = row_count * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                scale_bytes = 0;
+                let staging = verify
+                    .as_mut()
+                    .context("Qwen4 PLE verify scratch was not initialized")?
+                    .staging
+                    .as_mut_slice();
+                pack_resident_selections_le(&request, &mut staging[..record_bytes]);
+            }
+            PleTableBackend::Offload(offload) => {
+                record_bytes = row_count * ROW_RECORD_BYTES;
+                scale_bytes = row_count * ROW_SCALE_BYTES;
+                let staged_from_cache = {
+                    let staging = verify
+                        .as_mut()
+                        .context("Qwen4 PLE verify scratch was not initialized")?
+                        .staging
+                        .as_mut_slice();
+                    let (records_part, scales_part) = staging.split_at_mut(scale_base);
+                    offload.parked_cache.try_fill_staging(
+                        &request,
+                        &mut records_part[..record_bytes],
+                        &mut scales_part[..scale_bytes],
+                    )?
+                };
+                if !staged_from_cache {
+                    drop(verify);
+                    let Some(mut reader) = offload.reader.try_lock_for(offload.io_timeout) else {
+                        self.io_poisoned
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        bail!(
+                            "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
+                        );
+                    };
+                    let records = reader.read_rows_windowed(&request)?;
+                    ensure!(
+                        records.len() == row_count * QWEN4_PLE_HEADS,
+                        "Qwen4 native concurrent PLE read {} rows, expected {}",
+                        records.len(),
+                        row_count * QWEN4_PLE_HEADS
+                    );
+                    drop(reader);
 
-            verify = self.verify.lock();
-            let staging = verify
-                .as_mut()
-                .context("Qwen4 PLE verify scratch was not initialized")?
-                .staging
-                .as_mut_slice();
-            pack_records_to_staging(staging, &records, scale_base);
+                    verify = self.verify.lock();
+                    let staging = verify
+                        .as_mut()
+                        .context("Qwen4 PLE verify scratch was not initialized")?
+                        .staging
+                        .as_mut_slice();
+                    pack_records_to_staging(staging, &records, scale_base);
+                }
+            }
         }
         let scratch = verify
             .as_mut()
@@ -1702,17 +1731,19 @@ impl Qwen4PleLayer {
             stream,
         )?;
 
+        let ple_embed = self.ple_embed;
         let residual = self.residual_width();
-        let embed_row = PLE_EMBED * 2;
+        let embed_row = ple_embed * 2;
         let key_row = residual * 2;
         let exec_res: Result<()> = (|| {
-            spark_runtime::kernel_args::KernelLaunch::new(gpu, self.dequant_k)
-                .grid([(PLE_EMBED as u32).div_ceil(256), row_count as u32, 1])
-                .block([256, 1, 1])
-                .arg_ptr(scratch.records_dev)
-                .arg_ptr(scratch.scales_dev)
-                .arg_ptr(scratch.embedding_rows)
-                .launch(stream)?;
+            self.launch_dequant_rows(
+                scratch.records_dev,
+                scratch.scales_dev,
+                scratch.embedding_rows,
+                row_count as u32,
+                gpu,
+                stream,
+            )?;
             if self.dense_gemv_batchn_tf_k.0 != 0 && batched_projections_selected() {
                 ops::dense_gemv_batchn_tf(
                     gpu,
@@ -1722,7 +1753,7 @@ impl Qwen4PleLayer {
                     scratch.key_rows,
                     row_count as u32,
                     residual as u32,
-                    PLE_EMBED as u32,
+                    ple_embed as u32,
                     stream,
                 )?;
                 ops::dense_gemv_batchn_tf(
@@ -1732,8 +1763,8 @@ impl Qwen4PleLayer {
                     &self.value_proj,
                     scratch.value_rows,
                     row_count as u32,
-                    PLE_EMBED as u32,
-                    PLE_EMBED as u32,
+                    ple_embed as u32,
+                    ple_embed as u32,
                     stream,
                 )?;
             } else {
@@ -1822,52 +1853,68 @@ impl Qwen4PleLayer {
             context.push(token);
         }
 
-        let record_bytes = rows * ROW_RECORD_BYTES;
+        let record_bytes;
         let scale_base = PLE_MAX_BATCH_ROWS * ROW_RECORD_BYTES;
-        let scale_bytes = rows * ROW_SCALE_BYTES;
+        let scale_bytes;
 
         let mut slot = self.verify.lock();
         slot.as_mut()
             .context("Qwen4 PLE verify scratch was not initialized")?
             .wait_staging_free(gpu)?;
 
-        let staged_from_cache = {
-            let staging = slot
-                .as_mut()
-                .context("Qwen4 PLE verify scratch was not initialized")?
-                .staging
-                .as_mut_slice();
-            let (records_part, scales_part) = staging.split_at_mut(scale_base);
-            self.parked_cache.try_fill_staging(
-                &request,
-                &mut records_part[..record_bytes],
-                &mut scales_part[..scale_bytes],
-            )?
-        };
-        if !staged_from_cache {
-            drop(slot);
-            let Some(mut reader) = self.reader.try_lock_for(self.io_timeout) else {
-                self.io_poisoned
-                    .store(true, std::sync::atomic::Ordering::Release);
-                bail!(
-                    "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
-                );
-            };
-            let records = reader.read_rows_verify(&request)?;
-            drop(reader);
-            ensure!(
-                records.len() == rows * QWEN4_PLE_HEADS,
-                "Qwen4 PLE verify batch read {} rows, expected {}",
-                records.len(),
-                rows * QWEN4_PLE_HEADS
-            );
-            slot = self.verify.lock();
-            let staging = slot
-                .as_mut()
-                .context("Qwen4 PLE verify scratch was not initialized")?
-                .staging
-                .as_mut_slice();
-            pack_records_to_staging(staging, &records, scale_base);
+        match &self.table {
+            PleTableBackend::Resident(_) => {
+                record_bytes = rows * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                scale_bytes = 0;
+                let staging = slot
+                    .as_mut()
+                    .context("Qwen4 PLE verify scratch was not initialized")?
+                    .staging
+                    .as_mut_slice();
+                pack_resident_selections_le(&request, &mut staging[..record_bytes]);
+            }
+            PleTableBackend::Offload(offload) => {
+                record_bytes = rows * ROW_RECORD_BYTES;
+                scale_bytes = rows * ROW_SCALE_BYTES;
+                let staged_from_cache = {
+                    let staging = slot
+                        .as_mut()
+                        .context("Qwen4 PLE verify scratch was not initialized")?
+                        .staging
+                        .as_mut_slice();
+                    let (records_part, scales_part) = staging.split_at_mut(scale_base);
+                    offload.parked_cache.try_fill_staging(
+                        &request,
+                        &mut records_part[..record_bytes],
+                        &mut scales_part[..scale_bytes],
+                    )?
+                };
+                if !staged_from_cache {
+                    drop(slot);
+                    let Some(mut reader) = offload.reader.try_lock_for(offload.io_timeout) else {
+                        self.io_poisoned
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        bail!(
+                            "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
+                        );
+                    };
+                    let records = reader.read_rows_verify(&request)?;
+                    drop(reader);
+                    ensure!(
+                        records.len() == rows * QWEN4_PLE_HEADS,
+                        "Qwen4 PLE verify batch read {} rows, expected {}",
+                        records.len(),
+                        rows * QWEN4_PLE_HEADS
+                    );
+                    slot = self.verify.lock();
+                    let staging = slot
+                        .as_mut()
+                        .context("Qwen4 PLE verify scratch was not initialized")?
+                        .staging
+                        .as_mut_slice();
+                    pack_records_to_staging(staging, &records, scale_base);
+                }
+            }
         }
         let scratch = slot
             .as_mut()
@@ -1889,17 +1936,19 @@ impl Qwen4PleLayer {
         // Dequantize and project every row first (independent of the conv
         // history), then fuse rows in order: the same per-row kernels and inputs
         // as forward_token's interleaved dequant -> project -> fuse sequence.
+        let ple_embed = self.ple_embed;
         let residual = self.residual_width();
-        let embed_row = PLE_EMBED * 2;
+        let embed_row = ple_embed * 2;
         let key_row = residual * 2;
         let exec_res: Result<()> = (|| {
-            spark_runtime::kernel_args::KernelLaunch::new(gpu, self.dequant_k)
-                .grid([(PLE_EMBED as u32).div_ceil(256), rows as u32, 1])
-                .block([256, 1, 1])
-                .arg_ptr(scratch.records_dev)
-                .arg_ptr(scratch.scales_dev)
-                .arg_ptr(scratch.embedding_rows)
-                .launch(stream)?;
+            self.launch_dequant_rows(
+                scratch.records_dev,
+                scratch.scales_dev,
+                scratch.embedding_rows,
+                rows as u32,
+                gpu,
+                stream,
+            )?;
             spark_runtime::cublaslt::stage_timer::mark("ple_dequant", stream);
             if self.dense_gemv_batchn_tf_k.0 != 0 && batched_projections_selected() {
                 ops::dense_gemv_batchn_tf(
@@ -1910,7 +1959,7 @@ impl Qwen4PleLayer {
                     scratch.key_rows,
                     rows as u32,
                     residual as u32,
-                    PLE_EMBED as u32,
+                    ple_embed as u32,
                     stream,
                 )?;
                 ops::dense_gemv_batchn_tf(
@@ -1920,8 +1969,8 @@ impl Qwen4PleLayer {
                     &self.value_proj,
                     scratch.value_rows,
                     rows as u32,
-                    PLE_EMBED as u32,
-                    PLE_EMBED as u32,
+                    ple_embed as u32,
+                    ple_embed as u32,
                     stream,
                 )?;
             } else {
@@ -1978,6 +2027,9 @@ impl Qwen4PleLayer {
     /// repeat token hashing or `read_rows_verify`.
     #[allow(dead_code)]
     pub fn warm_cross_seq_verify(&self, seqs: &[(&[u32], &[u32])]) -> Result<Vec<PleNvfp4Row>> {
+        let PleTableBackend::Offload(offload) = &self.table else {
+            return Ok(Vec::new());
+        };
         let total_rows: usize = seqs.iter().map(|(t, _)| t.len()).sum();
         if total_rows == 0 || total_rows > PLE_MAX_BATCH_ROWS {
             return Ok(Vec::new());
@@ -1991,23 +2043,17 @@ impl Qwen4PleLayer {
                 context.push(token);
             }
         }
-        read_verify_with_parked_cache(&self.parked_cache, &self.reader, &request)
+        read_verify_with_parked_cache(&offload.parked_cache, &offload.reader, &request)
     }
 
-    /// Submit a cross-sequence PLE pre-read to the persistent background
-    /// [`PleWarmWorker`], spawning the worker lazily if not pre-spawned.
-    ///
-    /// Performs zero hashing, zero [`ParkedPleCache`] probing/copying, and zero
-    /// storage I/O on the caller thread so layer 0 launches immediately while
-    /// PLE lookup and any miss reads overlap layer 0's GPU execution. Signals
-    /// immediate preemption of any in-flight or queued `DraftAhead` task;
-    /// dropping the ticket before [`PleWarmTicket::wait`] drains the response
-    /// so the worker never desynchronizes.
     pub fn submit_warm_cross_seq_verify(&self, seqs: Vec<PleWarmSeq>) -> Result<PleWarmTicket<'_>> {
         ensure!(
             !self.io_poisoned.load(Ordering::Acquire),
             "Qwen4 PLE I/O is poisoned; process restart is required"
         );
+        let PleTableBackend::Offload(offload) = &self.table else {
+            return Ok(PleWarmTicket::immediate(Vec::new()));
+        };
         let total_rows: usize = seqs.iter().map(|s| s.draft().len()).sum();
         if total_rows == 0 || total_rows > PLE_MAX_BATCH_ROWS {
             return Ok(PleWarmTicket::immediate(Vec::new()));
@@ -2015,24 +2061,17 @@ impl Qwen4PleLayer {
         submit_warm_verify_with(&self.warm_worker, PleVerifyJob::Seqs(seqs), || {
             PleWarmWorker::spawn(
                 Arc::clone(&self.hasher),
-                Arc::clone(&self.reader),
-                Arc::clone(&self.parked_cache),
+                Arc::clone(&offload.reader),
+                Arc::clone(&offload.parked_cache),
                 Arc::clone(&self.io_poisoned),
             )
         })
     }
 
-    /// Submit a non-blocking, keyed reusable `Verify` pre-read to the
-    /// persistent background [`PleWarmWorker`] right after draft proposal
-    /// finishes so storage I/O overlaps with tick-end host work, KV
-    /// allocation, metadata upload, and Layer 0.
-    ///
-    /// If the next [`Self::submit_warm_cross_seq_verify`] presents the exact
-    /// same `Vec<PleWarmSeq>` key, it adopts this in-flight (or completed)
-    /// worker response directly with zero preemption and zero extra I/O; on
-    /// any key mismatch the stale prefetch is replaced in-place or drained
-    /// cleanly while still warming `ParkedPleCache` / `RecordCache`.
     pub fn submit_verify_prefetch(&self, seqs: Vec<PleWarmSeq>) {
+        let PleTableBackend::Offload(offload) = &self.table else {
+            return;
+        };
         let total_rows: usize = seqs.iter().map(|s| s.draft().len()).sum();
         if total_rows == 0
             || total_rows > PLE_MAX_BATCH_ROWS
@@ -2046,8 +2085,8 @@ impl Qwen4PleLayer {
         if guard.is_none() {
             match PleWarmWorker::spawn(
                 Arc::clone(&self.hasher),
-                Arc::clone(&self.reader),
-                Arc::clone(&self.parked_cache),
+                Arc::clone(&offload.reader),
+                Arc::clone(&offload.parked_cache),
                 Arc::clone(&self.io_poisoned),
             ) {
                 Ok(worker) => *guard = Some(worker),
@@ -2061,22 +2100,13 @@ impl Qwen4PleLayer {
         }
     }
 
-    /// Asynchronously warm [`ParkedPleCache`] with the PLE rows for per-sequence
-    /// `(tokens, prior_tokens)` windows on the persistent background
-    /// [`PleWarmWorker`] without touching any GPU staging buffers, hashing on
-    /// the scheduler thread, or blocking the caller.
-    ///
-    /// Copies only the compact token windows (`<= PLE_MAX_BATCH_ROWS` tokens)
-    /// and hands them to the background worker's preemptible low-priority slot,
-    /// where each sequence hashes with its own rolling 2-token `prior_tokens`
-    /// context matching [`Self::forward_cross_seq_verify`] identically across
-    /// all 8 bigram and 8 trigram heads. If the cache is disabled, a foreground
-    /// verify ticket is active, or the worker is busy with verify, returns
-    /// immediately with zero blocking waits.
     pub fn submit_draft_ahead_seqs(&self, seqs: &[(&[u32], &[u32])]) {
+        let PleTableBackend::Offload(offload) = &self.table else {
+            return;
+        };
         if seqs.is_empty()
-            || !self.draft_ahead_enabled
-            || !self.parked_cache.is_enabled()
+            || !offload.draft_ahead_enabled
+            || !offload.parked_cache.is_enabled()
             || self.io_poisoned.load(Ordering::Acquire)
         {
             return;
@@ -2091,8 +2121,8 @@ impl Qwen4PleLayer {
         if guard.is_none() {
             match PleWarmWorker::spawn(
                 Arc::clone(&self.hasher),
-                Arc::clone(&self.reader),
-                Arc::clone(&self.parked_cache),
+                Arc::clone(&offload.reader),
+                Arc::clone(&offload.parked_cache),
                 Arc::clone(&self.io_poisoned),
             ) {
                 Ok(worker) => *guard = Some(worker),
@@ -2222,9 +2252,9 @@ impl Qwen4PleLayer {
             "Qwen4 PLE I/O is poisoned; process restart is required"
         );
 
-        let record_bytes = total_rows * ROW_RECORD_BYTES;
+        let record_bytes;
         let scale_base = PLE_MAX_BATCH_ROWS * ROW_RECORD_BYTES;
-        let scale_bytes = total_rows * ROW_SCALE_BYTES;
+        let scale_bytes;
 
         let fuse_flag = row_stride.is_multiple_of(2) && fuse_verify_rows_selected();
         let has_uniform_k = self.fuse_verify_rows_k.0 != 0;
@@ -2253,16 +2283,10 @@ impl Qwen4PleLayer {
             .context("Qwen4 PLE verify scratch was not initialized")?
             .wait_staging_free(gpu)?;
 
-        match pre_read {
-            Some(r) if r.len() == total_rows * QWEN4_PLE_HEADS => {
-                let staging = slot
-                    .as_mut()
-                    .context("Qwen4 PLE verify scratch was not initialized")?
-                    .staging
-                    .as_mut_slice();
-                pack_records_to_staging(staging, &r, scale_base);
-            }
-            _ => {
+        match &self.table {
+            PleTableBackend::Resident(_) => {
+                record_bytes = total_rows * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                scale_bytes = 0;
                 let mut request = Vec::with_capacity(total_rows * QWEN4_PLE_HEADS);
                 for &(tokens, prior_tokens, _) in seqs {
                     let mut context = RollingWindow::from_prior(prior_tokens);
@@ -2272,43 +2296,76 @@ impl Qwen4PleLayer {
                         context.push(token);
                     }
                 }
-                let staged_from_cache = {
-                    let staging = slot
-                        .as_mut()
-                        .context("Qwen4 PLE verify scratch was not initialized")?
-                        .staging
-                        .as_mut_slice();
-                    let (records_part, scales_part) = staging.split_at_mut(scale_base);
-                    self.parked_cache.try_fill_staging(
-                        &request,
-                        &mut records_part[..record_bytes],
-                        &mut scales_part[..scale_bytes],
-                    )?
-                };
-                if !staged_from_cache {
-                    drop(slot);
-                    let Some(mut reader) = self.reader.try_lock_for(self.io_timeout) else {
-                        self.io_poisoned
-                            .store(true, std::sync::atomic::Ordering::Release);
-                        bail!(
-                            "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
-                        );
-                    };
-                    let records = reader.read_rows_verify(&request)?;
-                    drop(reader);
-                    ensure!(
-                        records.len() == total_rows * QWEN4_PLE_HEADS,
-                        "Qwen4 PLE cross-seq verify batch read {} rows, expected {}",
-                        records.len(),
-                        total_rows * QWEN4_PLE_HEADS
-                    );
-                    slot = self.verify.lock();
-                    let staging = slot
-                        .as_mut()
-                        .context("Qwen4 PLE verify scratch was not initialized")?
-                        .staging
-                        .as_mut_slice();
-                    pack_records_to_staging(staging, &records, scale_base);
+                let staging = slot
+                    .as_mut()
+                    .context("Qwen4 PLE verify scratch was not initialized")?
+                    .staging
+                    .as_mut_slice();
+                pack_resident_selections_le(&request, &mut staging[..record_bytes]);
+            }
+            PleTableBackend::Offload(offload) => {
+                record_bytes = total_rows * ROW_RECORD_BYTES;
+                scale_bytes = total_rows * ROW_SCALE_BYTES;
+                match pre_read {
+                    Some(r) if r.len() == total_rows * QWEN4_PLE_HEADS => {
+                        let staging = slot
+                            .as_mut()
+                            .context("Qwen4 PLE verify scratch was not initialized")?
+                            .staging
+                            .as_mut_slice();
+                        pack_records_to_staging(staging, &r, scale_base);
+                    }
+                    _ => {
+                        let mut request = Vec::with_capacity(total_rows * QWEN4_PLE_HEADS);
+                        for &(tokens, prior_tokens, _) in seqs {
+                            let mut context = RollingWindow::from_prior(prior_tokens);
+                            for &token in tokens {
+                                let selections =
+                                    self.hasher.select_decode(token, context.as_slice());
+                                request.extend(selections.iter().map(|s| (s.shard, s.row)));
+                                context.push(token);
+                            }
+                        }
+                        let staged_from_cache = {
+                            let staging = slot
+                                .as_mut()
+                                .context("Qwen4 PLE verify scratch was not initialized")?
+                                .staging
+                                .as_mut_slice();
+                            let (records_part, scales_part) = staging.split_at_mut(scale_base);
+                            offload.parked_cache.try_fill_staging(
+                                &request,
+                                &mut records_part[..record_bytes],
+                                &mut scales_part[..scale_bytes],
+                            )?
+                        };
+                        if !staged_from_cache {
+                            drop(slot);
+                            let Some(mut reader) = offload.reader.try_lock_for(offload.io_timeout)
+                            else {
+                                self.io_poisoned
+                                    .store(true, std::sync::atomic::Ordering::Release);
+                                bail!(
+                                    "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
+                                );
+                            };
+                            let records = reader.read_rows_verify(&request)?;
+                            drop(reader);
+                            ensure!(
+                                records.len() == total_rows * QWEN4_PLE_HEADS,
+                                "Qwen4 PLE cross-seq verify batch read {} rows, expected {}",
+                                records.len(),
+                                total_rows * QWEN4_PLE_HEADS
+                            );
+                            slot = self.verify.lock();
+                            let staging = slot
+                                .as_mut()
+                                .context("Qwen4 PLE verify scratch was not initialized")?
+                                .staging
+                                .as_mut_slice();
+                            pack_records_to_staging(staging, &records, scale_base);
+                        }
+                    }
                 }
             }
         }
@@ -2349,9 +2406,6 @@ impl Qwen4PleLayer {
             && proj_route == PleCrossSeqProjRoute::CublasBf16Gemm
             && scratch.registered_prep_stream != effective_prep_stream
         {
-            // Give `effective_prep_stream` a dedicated cuBLASLt workspace so
-            // concurrent `key_proj`/`value_proj` GEMMs never race on the global
-            // workspace with Layer-0 cuBLASLt launches on `stream`.
             match spark_runtime::cublaslt::register_stream_workspace(effective_prep_stream) {
                 Ok(()) => scratch.registered_prep_stream = effective_prep_stream,
                 Err(err) => {
@@ -2381,28 +2435,27 @@ impl Qwen4PleLayer {
             spark_runtime::cublaslt::stage_timer::mark("ple_upload", stream);
         }
 
+        let ple_embed = self.ple_embed;
         let residual = self.residual_width();
-        let embed_row = PLE_EMBED * 2;
+        let embed_row = ple_embed * 2;
         let key_row = residual * 2;
         let exec_res: Result<()> = (|| {
-            spark_runtime::kernel_args::KernelLaunch::new(gpu, self.dequant_k)
-                .grid([(PLE_EMBED as u32).div_ceil(256), total_rows as u32, 1])
-                .block([256, 1, 1])
-                .arg_ptr(scratch.records_dev)
-                .arg_ptr(scratch.scales_dev)
-                .arg_ptr(scratch.embedding_rows)
-                .launch(effective_prep_stream)?;
+            self.launch_dequant_rows(
+                scratch.records_dev,
+                scratch.scales_dev,
+                scratch.embedding_rows,
+                total_rows as u32,
+                gpu,
+                effective_prep_stream,
+            )?;
             if !overlapping {
                 spark_runtime::cublaslt::stage_timer::mark("ple_dequant", stream);
             }
             match proj_route {
                 PleCrossSeqProjRoute::CublasBf16Gemm => {
                     if overlapping {
-                        // Use the side-stream-workspace-isolated typed cuBLASLt path
-                        // (`Bf16 -> Bf16`, FP32 accumulation) so concurrent Layer-0
-                        // GEMMs on `stream` cannot collide on `ctx.workspace`.
                         let rows_u32 = total_rows as u32;
-                        let embed_u32 = PLE_EMBED as u32;
+                        let embed_u32 = ple_embed as u32;
                         let residual_u32 = residual as u32;
                         spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
                             scratch.embedding_rows.0,
@@ -2435,16 +2488,13 @@ impl Qwen4PleLayer {
                             effective_prep_stream,
                         )?;
                     } else {
-                        // Exact transpose & output layout parity with `dense_gemv_batchn_tf`:
-                        // both compute `out[M, N] = act[M, K] @ weight[N, K]^T` in BF16 row-major
-                        // with FP32 accumulation (same call as prefill PLE in `qwen4_ple.rs`).
                         ops::cublas_bf16_proj_dense(
                             scratch.embedding_rows,
                             &self.key_proj,
                             scratch.key_rows,
                             total_rows as u32,
                             residual as u32,
-                            PLE_EMBED as u32,
+                            ple_embed as u32,
                             stream,
                         )?;
                         ops::cublas_bf16_proj_dense(
@@ -2452,8 +2502,8 @@ impl Qwen4PleLayer {
                             &self.value_proj,
                             scratch.value_rows,
                             total_rows as u32,
-                            PLE_EMBED as u32,
-                            PLE_EMBED as u32,
+                            ple_embed as u32,
+                            ple_embed as u32,
                             stream,
                         )?;
                     }
@@ -2469,7 +2519,7 @@ impl Qwen4PleLayer {
                             },
                             rows = total_rows,
                             residual,
-                            embed = PLE_EMBED,
+                            embed = ple_embed,
                             "QWEN4_BATCHED_VERIFY_TC_DENSE_ENGAGED"
                         );
                     });
@@ -2483,7 +2533,7 @@ impl Qwen4PleLayer {
                         scratch.key_rows,
                         total_rows as u32,
                         residual as u32,
-                        PLE_EMBED as u32,
+                        ple_embed as u32,
                         effective_prep_stream,
                     )?;
                     ops::dense_gemv_batchn_tf(
@@ -2493,8 +2543,8 @@ impl Qwen4PleLayer {
                         &self.value_proj,
                         scratch.value_rows,
                         total_rows as u32,
-                        PLE_EMBED as u32,
-                        PLE_EMBED as u32,
+                        ple_embed as u32,
+                        ple_embed as u32,
                         effective_prep_stream,
                     )?;
                 }
@@ -2643,9 +2693,6 @@ impl Qwen4PleLayer {
         upload_stream: u64,
     ) -> Result<()> {
         let records_slice = scratch.staging.pinned_slice_range(0, upload.record_bytes)?;
-        let scales_slice = scratch
-            .staging
-            .pinned_slice_range(upload.scale_base, upload.scale_upload_bytes)?;
         // SAFETY: `scratch.staging` is backend-owned page-locked memory owned
         // by this layer, `wait_staging_free` proved the previous upload
         // completed before `staging` was rewritten, and these eager copies are
@@ -2656,9 +2703,15 @@ impl Qwen4PleLayer {
         unsafe {
             gpu.copy_h2d_pinned_async(records_slice, scratch.records_dev, upload_stream)?;
         }
-        // SAFETY: same lifetime and fence invariant as the records copy above.
-        let second_res =
-            unsafe { gpu.copy_h2d_pinned_async(scales_slice, scratch.scales_dev, upload_stream) };
+        let second_res = if upload.scale_upload_bytes > 0 {
+            let scales_slice = scratch
+                .staging
+                .pinned_slice_range(upload.scale_base, upload.scale_upload_bytes)?;
+            // SAFETY: same lifetime and fence invariant as the records copy above.
+            unsafe { gpu.copy_h2d_pinned_async(scales_slice, scratch.scales_dev, upload_stream) }
+        } else {
+            Ok(())
+        };
         let record_res = gpu.record_event(scratch.upload_done, upload_stream);
         match (second_res, record_res) {
             (Ok(()), Ok(())) => Ok(()),
@@ -2739,11 +2792,14 @@ impl Qwen4PleLayer {
         Ok(())
     }
 
-    /// True when PLE shards are served from read-only `mmap` views (`--ple-ram` /
-    /// `ATLAS_PLE_MMAP=1`) rather than disk `pread64` / `io_uring`.
+    /// True when PLE shards are served from GPU-resident `WeightStore` memory or
+    /// read-only `mmap` views (`--ple-ram` / `ATLAS_PLE_MMAP=1`) rather than disk I/O.
     #[must_use]
     pub fn is_mmap_backed(&self) -> bool {
-        self.reader.lock().has_mmap()
+        match &self.table {
+            PleTableBackend::Resident(_) => true,
+            PleTableBackend::Offload(offload) => offload.reader.lock().has_mmap(),
+        }
     }
 
     /// Whether `ATLAS_QWEN4_PLE_UNIFIED_GRAPH` permits capturing PLE inside one
@@ -2808,7 +2864,7 @@ impl Qwen4PleLayer {
             && scratch.prep_done != 0;
         if proj_route == PleCrossSeqProjRoute::CublasBf16Gemm {
             let residual = self.residual_width() as u32;
-            let embed = PLE_EMBED as u32;
+            let embed = self.ple_embed as u32;
             let rows_u32 = rows as u32;
             if want_overlap && let Some(ps) = prep_stream {
                 if scratch.registered_prep_stream != ps {
@@ -2824,8 +2880,6 @@ impl Qwen4PleLayer {
                     }
                 }
                 if want_overlap {
-                    // Pin both cuBLASLt algorithms strictly outside graph capture so
-                    // `gemm_act_weight_t_typed_pinned` does zero lazy initialization inside capture.
                     let key_pin = spark_runtime::cublaslt::pinned_algo_config(
                         embed,
                         residual,
@@ -2855,10 +2909,10 @@ impl Qwen4PleLayer {
         Ok(want_overlap)
     }
 
-    /// Hash and pack `tokens` inline on the main thread from `mmap`-backed PLE shards
-    /// (`<3 µs`, zero `PleWarmWorker` wakeup, zero `wait_staging_free` single-slot stall)
+    /// Hash and pack `tokens` inline on the main thread from GPU-resident or `mmap`-backed
+    /// PLE shards (`<3 µs`, zero `PleWarmWorker` wakeup, zero `wait_staging_free` stall)
     /// and issue 1 single pinned H2D into `inline_dev` before launching/capturing the
-    /// unified 48-layer C=1 verify CUDA graph.
+    /// unified C=1 verify CUDA graph.
     pub fn upload_verify_records_inline_mmap(
         &self,
         tokens: &[u32],
@@ -2891,9 +2945,7 @@ impl Qwen4PleLayer {
             context.push(token);
         }
 
-        let record_bytes = rows * ROW_RECORD_BYTES;
-        let scale_bytes = rows * ROW_SCALE_BYTES;
-        let upload_bytes = PLE_INLINE_SCALE_BASE + scale_bytes;
+        let upload_bytes;
 
         let mut slot_guard = self.verify.lock();
         let scratch = slot_guard
@@ -2908,32 +2960,46 @@ impl Qwen4PleLayer {
             }
         }
         let slot_base = slot_idx * PLE_INLINE_SLOT_BYTES;
-        let staged_from_cache = {
-            let slot_slice = &mut scratch.inline_staging.as_mut_slice()
-                [slot_base..slot_base + PLE_INLINE_SLOT_BYTES];
-            let (records_part, scales_part) = slot_slice.split_at_mut(PLE_INLINE_SCALE_BASE);
-            self.parked_cache.try_fill_staging(
-                &request,
-                &mut records_part[..record_bytes],
-                &mut scales_part[..scale_bytes],
-            )?
-        };
-        if !staged_from_cache {
-            drop(slot_guard);
-            let records = self.reader.lock().read_rows_verify(&request)?;
-            ensure!(
-                records.len() == rows * QWEN4_PLE_HEADS,
-                "Qwen4 PLE inline mmap read {} rows, expected {}",
-                records.len(),
-                rows * QWEN4_PLE_HEADS
-            );
-            slot_guard = self.verify.lock();
-            let scratch = slot_guard
-                .as_mut()
-                .context("Qwen4 PLE verify scratch was not initialized")?;
-            let slot_slice = &mut scratch.inline_staging.as_mut_slice()
-                [slot_base..slot_base + PLE_INLINE_SLOT_BYTES];
-            pack_records_to_staging(slot_slice, &records, PLE_INLINE_SCALE_BASE);
+        match &self.table {
+            PleTableBackend::Resident(_) => {
+                upload_bytes = rows * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                let slot_slice =
+                    &mut scratch.inline_staging.as_mut_slice()[slot_base..slot_base + upload_bytes];
+                pack_resident_selections_le(&request, slot_slice);
+            }
+            PleTableBackend::Offload(offload) => {
+                let record_bytes = rows * ROW_RECORD_BYTES;
+                let scale_bytes = rows * ROW_SCALE_BYTES;
+                upload_bytes = PLE_INLINE_SCALE_BASE + scale_bytes;
+                let staged_from_cache = {
+                    let slot_slice = &mut scratch.inline_staging.as_mut_slice()
+                        [slot_base..slot_base + PLE_INLINE_SLOT_BYTES];
+                    let (records_part, scales_part) =
+                        slot_slice.split_at_mut(PLE_INLINE_SCALE_BASE);
+                    offload.parked_cache.try_fill_staging(
+                        &request,
+                        &mut records_part[..record_bytes],
+                        &mut scales_part[..scale_bytes],
+                    )?
+                };
+                if !staged_from_cache {
+                    drop(slot_guard);
+                    let records = offload.reader.lock().read_rows_verify(&request)?;
+                    ensure!(
+                        records.len() == rows * QWEN4_PLE_HEADS,
+                        "Qwen4 PLE inline mmap read {} rows, expected {}",
+                        records.len(),
+                        rows * QWEN4_PLE_HEADS
+                    );
+                    slot_guard = self.verify.lock();
+                    let scratch = slot_guard
+                        .as_mut()
+                        .context("Qwen4 PLE verify scratch was not initialized")?;
+                    let slot_slice = &mut scratch.inline_staging.as_mut_slice()
+                        [slot_base..slot_base + PLE_INLINE_SLOT_BYTES];
+                    pack_records_to_staging(slot_slice, &records, PLE_INLINE_SCALE_BASE);
+                }
+            }
         }
         let scratch = slot_guard
             .as_mut()
@@ -2942,10 +3008,7 @@ impl Qwen4PleLayer {
         gpu.stream_wait_event(stream, self.scratch_event)?;
         // SAFETY: `inline_staging` is backend-owned page-locked memory owned by this
         // layer; `slot_idx` rotates across 4 independent slots and any still-in-flight
-        // prior upload on `slot_idx` completed before this slot was overwritten. This
-        // upload always executes outside CUDA graph capture before the unified graph,
-        // and the error branch below drains `stream` (or poisons `scratch_poisoned`)
-        // if recording `inline_upload_done[slot_idx]` fails after DMA enqueue.
+        // prior upload on `slot_idx` completed before this slot was overwritten.
         unsafe {
             gpu.copy_h2d_pinned_async(
                 scratch
@@ -2985,21 +3048,23 @@ impl Qwen4PleLayer {
         gpu: &dyn GpuBackend,
         exec_stream: u64,
     ) -> Result<()> {
+        let ple_embed = self.ple_embed;
         let residual = self.residual_width();
-        let embed_row = PLE_EMBED * 2;
+        let embed_row = ple_embed * 2;
         let key_row = residual * 2;
-        spark_runtime::kernel_args::KernelLaunch::new(gpu, self.dequant_k)
-            .grid([(PLE_EMBED as u32).div_ceil(256), rows as u32, 1])
-            .block([256, 1, 1])
-            .arg_ptr(scratch.inline_dev)
-            .arg_ptr(scratch.inline_dev.offset(PLE_INLINE_SCALE_BASE))
-            .arg_ptr(scratch.embedding_rows)
-            .launch(exec_stream)?;
+        self.launch_dequant_rows(
+            scratch.inline_dev,
+            scratch.inline_dev.offset(PLE_INLINE_SCALE_BASE),
+            scratch.embedding_rows,
+            rows as u32,
+            gpu,
+            exec_stream,
+        )?;
         match proj_route {
             PleCrossSeqProjRoute::CublasBf16Gemm => {
                 if overlapping {
                     let rows_u32 = rows as u32;
-                    let embed_u32 = PLE_EMBED as u32;
+                    let embed_u32 = ple_embed as u32;
                     let residual_u32 = residual as u32;
                     spark_runtime::cublaslt::gemm_act_weight_t_typed_pinned(
                         scratch.embedding_rows.0,
@@ -3038,7 +3103,7 @@ impl Qwen4PleLayer {
                         scratch.key_rows,
                         rows as u32,
                         residual as u32,
-                        PLE_EMBED as u32,
+                        ple_embed as u32,
                         exec_stream,
                     )?;
                     ops::cublas_bf16_proj_dense(
@@ -3046,8 +3111,8 @@ impl Qwen4PleLayer {
                         &self.value_proj,
                         scratch.value_rows,
                         rows as u32,
-                        PLE_EMBED as u32,
-                        PLE_EMBED as u32,
+                        ple_embed as u32,
+                        ple_embed as u32,
                         exec_stream,
                     )?;
                 }
@@ -3061,7 +3126,7 @@ impl Qwen4PleLayer {
                     scratch.key_rows,
                     rows as u32,
                     residual as u32,
-                    PLE_EMBED as u32,
+                    ple_embed as u32,
                     exec_stream,
                 )?;
                 ops::dense_gemv_batchn_tf(
@@ -3071,8 +3136,8 @@ impl Qwen4PleLayer {
                     &self.value_proj,
                     scratch.value_rows,
                     rows as u32,
-                    PLE_EMBED as u32,
-                    PLE_EMBED as u32,
+                    ple_embed as u32,
+                    ple_embed as u32,
                     exec_stream,
                 )?;
             }
@@ -3174,7 +3239,7 @@ impl Qwen4PleLayer {
             )?;
         }
         let residual = self.residual_width();
-        let embed_row = PLE_EMBED * 2;
+        let embed_row = self.ple_embed * 2;
         let key_row = residual * 2;
         if self.fuse_verify_rows_k.0 != 0
             && row_stride.is_multiple_of(2)

@@ -529,11 +529,8 @@ impl TransformerModel {
                 let mut prior = seq.tokens.clone();
                 prior.extend_from_slice(&tokens[..seq_len_start.min(tokens.len())]);
                 let parity_prior = prior.clone();
-                if std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH")
-                    .ok()
-                    .as_deref()
-                    == Some("1")
-                {
+                let ple_batch_env = std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH");
+                if ple.prefill_batch_active(ple_batch_env.ok().as_deref()) {
                     ple.forward_prefill(
                         proc_tokens,
                         &prior,

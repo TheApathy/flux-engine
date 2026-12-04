@@ -29,28 +29,32 @@ pub(crate) fn is_native_flash_next(
     let [architecture] = architectures else {
         return false;
     };
-    drafter_profiles_for("qwen3.8-flash-next").any(|profile| {
-        if !matches!(
-            profile.admission,
-            DrafterAdmission::Exact | DrafterAdmission::Quorum
-        ) {
-            return false;
-        }
-        let id = &profile.drafter;
-        id.architecture == Some(architecture.as_str())
-            && id
-                .model_type
-                .is_none_or(|expected| model_type == Some(expected))
-            && id.hidden_size == Some(hidden_size)
-            && id.intermediate_size == Some(intermediate_size)
-            && id.num_hidden_layers == Some(num_hidden_layers)
-            && id.num_target_layers == Some(num_target_layers)
-            && id.num_attention_heads == Some(num_attention_heads)
-            && id.num_key_value_heads == Some(num_key_value_heads)
-            && id.head_dim == Some(head_dim)
-            && id.vocab_size == Some(vocab_size)
-            && id.target_layer_ids == Some(target_layer_ids)
-    })
+    drafter_profiles_for("qwen3.8-flash-next")
+        .chain(drafter_profiles_for("qwen4-35b-a3b"))
+        .any(|profile| {
+            if !matches!(
+                profile.admission,
+                DrafterAdmission::Exact | DrafterAdmission::Quorum
+            ) {
+                return false;
+            }
+            let id = &profile.drafter;
+            id.architecture == Some(architecture.as_str())
+                && id
+                    .model_type
+                    .is_none_or(|expected| model_type == Some(expected))
+                && id.hidden_size == Some(hidden_size)
+                && id.intermediate_size == Some(intermediate_size)
+                && id.num_hidden_layers == Some(num_hidden_layers)
+                && id
+                    .num_target_layers
+                    .is_none_or(|expected| expected == num_target_layers)
+                && id.num_attention_heads == Some(num_attention_heads)
+                && id.num_key_value_heads == Some(num_key_value_heads)
+                && id.head_dim == Some(head_dim)
+                && id.vocab_size == Some(vocab_size)
+                && id.target_layer_ids == Some(target_layer_ids)
+        })
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

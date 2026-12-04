@@ -1622,8 +1622,15 @@ pub const GDN_H_FP8_ENV: &str = "ATLAS_QWEN4_GDN_H_FP8";
 /// (`16,384 B` E4M3 payload + `128 * 2 B` FP16 scales = `16,640 B`).
 pub(super) const GDN_H_FP8_HEAD_BYTES: usize = 16_384 + 128 * 2;
 /// Minimum active verify cohort size (`C >= 2`) required to store `h_state` as
-/// in-place per-head Scaled-FP16 (`C == 1` remains 100% 0-ULP FP32).
+/// in-place per-head Scaled-FP16 when explicitly forced (`ATLAS_QWEN4_GDN_H_FP16=1`);
+/// `C == 1` always remains 100% 0-ULP FP32.
 pub(super) const GDN_H_FP16_MIN_COHORT: usize = 2;
+/// Default minimum active verify cohort size (`C >= 9`, i.e. `C = 16+` sustained
+/// / burst) in `auto` mode (`ATLAS_QWEN4_GDN_H_FP16` unset / `"auto"`), keeping
+/// `C = 1..8` reasoning and agentic cohorts on canonical 0-ULP FP32 `h_state`
+/// across all 36 DeltaNet layers with zero extra VRAM (since Scaled-FP16 lives
+/// in-place inside the pre-allocated 64 KiB/head FP32 slot).
+pub(super) const GDN_H_FP16_AUTO_MIN_COHORT: usize = 9;
 /// Environment override for staggered multi-step `KEEP_LATE` flush period `M`
 /// (clamped to `1..=64`; auto mode uses `1` at `C = 1` and `2` at `C >= 2`).
 pub const GDN_KEEP_LATE_FLUSH_PERIOD_ENV: &str = "ATLAS_QWEN4_GDN_KEEP_LATE_FLUSH_PERIOD";
@@ -1807,11 +1814,53 @@ fn gdn_keep_late_flush_period_for_cohort(cohort_seqs: usize, retain_capacity: us
     )
 }
 
-/// Parse `ATLAS_QWEN4_GDN_H_FP16` (default ON unless trimmed value is `"0"`).
+/// Cohort-threshold mode for `ATLAS_QWEN4_GDN_H_FP16`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GdnHFp16Mode {
+    /// Explicitly disabled (`"0"` / `"false"` / `"off"`): pure FP32 across all cohorts.
+    Disabled,
+    /// Default (`None` / `""` / `"auto"`): pure FP32 for `C = 1..8`, Scaled-FP16 at `C >= 9`.
+    Auto,
+    /// Explicitly forced (`"1"` / `"true"` / `"on"`): Scaled-FP16 at `C >= 2`.
+    Forced,
+}
+
+/// Parse `ATLAS_QWEN4_GDN_H_FP16` into [`GdnHFp16Mode`].
+#[inline]
+#[must_use]
+pub(super) fn parse_gdn_h_fp16_mode(raw: Option<&str>) -> GdnHFp16Mode {
+    match raw.map(str::trim) {
+        None | Some("" | "auto" | "AUTO") => GdnHFp16Mode::Auto,
+        Some("0" | "false" | "FALSE" | "off" | "OFF" | "no" | "NO") => GdnHFp16Mode::Disabled,
+        Some(_) => GdnHFp16Mode::Forced,
+    }
+}
+
+/// Pure cohort-aware eligibility resolver for [`GdnHFp16Mode`].
+#[inline]
+#[must_use]
+pub(super) const fn resolve_gdn_h_fp16_for_cohort(mode: GdnHFp16Mode, cohort_seqs: usize) -> bool {
+    match mode {
+        GdnHFp16Mode::Disabled => false,
+        GdnHFp16Mode::Auto => cohort_seqs >= GDN_H_FP16_AUTO_MIN_COHORT,
+        GdnHFp16Mode::Forced => cohort_seqs >= GDN_H_FP16_MIN_COHORT,
+    }
+}
+
+/// Parse `ATLAS_QWEN4_GDN_H_FP16` (default ON unless trimmed value is `"0"`/`"false"`/`"off"`).
+#[cfg(test)]
 #[inline]
 #[must_use]
 pub(super) fn parse_gdn_h_fp16_enabled(raw: Option<&str>) -> bool {
-    raw.map(str::trim) != Some("0")
+    !matches!(parse_gdn_h_fp16_mode(raw), GdnHFp16Mode::Disabled)
+}
+
+fn gdn_h_fp16_mode() -> GdnHFp16Mode {
+    static MODE: std::sync::OnceLock<GdnHFp16Mode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var(GDN_H_FP16_ENV).ok();
+        parse_gdn_h_fp16_mode(raw.as_deref())
+    })
 }
 
 /// Process-constant gate for Tier-3 in-place per-head Scaled-FP16 `h_state`
@@ -1820,11 +1869,19 @@ pub fn gdn_h_fp16_enabled() -> bool {
     if crate::layers::deterministic_batch::deterministic_batch_enabled() {
         return false;
     }
-    static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *GATE.get_or_init(|| {
-        let raw = std::env::var(GDN_H_FP16_ENV).ok();
-        parse_gdn_h_fp16_enabled(raw.as_deref())
-    })
+    !matches!(gdn_h_fp16_mode(), GdnHFp16Mode::Disabled)
+}
+
+/// Cohort-aware runtime gate for Scaled-FP16 `h_state` compression:
+/// keeps `C = 1..8` on canonical 0-ULP FP32 in `auto` mode while engaging
+/// Scaled-FP16 automatically at `C >= 9` (`C = 16+` sustained/burst) or `C >= 2`
+/// when `ATLAS_QWEN4_GDN_H_FP16=1`.
+#[must_use]
+pub fn gdn_h_fp16_enabled_for_cohort(cohort_seqs: usize) -> bool {
+    if crate::layers::deterministic_batch::deterministic_batch_enabled() {
+        return false;
+    }
+    resolve_gdn_h_fp16_for_cohort(gdn_h_fp16_mode(), cohort_seqs)
 }
 
 /// Parse `ATLAS_QWEN4_GDN_H_FP8` (default OFF; opt-in via `"1"`, `"true"`, `"on"`).
@@ -3367,7 +3424,7 @@ impl Qwen3SsmLayer {
         );
         let h_plan = plan_keep_late_h_format_ex_with_policy(
             entry.h_format,
-            gdn_h_fp16_enabled(),
+            gdn_h_fp16_enabled_for_cohort(cohort_seqs),
             gdn_h_fp8_enabled(),
             cohort_seqs,
             base_flush_now,
@@ -3511,11 +3568,44 @@ impl Qwen3SsmLayer {
     }
 }
 
+/// Resolve the effective `ExactFlatSsmRoute` row count for Qwen4 `gdn_seq_lazy`
+/// admission, or `None` when Qwen4 verify will not execute
+/// `ssm_forward_qwen4_exact_rows` with `batch_gdn` (for example when
+/// `RowSerialOracle` or per-row SSM decode runs and leaves `gdn_lazy_retain`
+/// unpopulated).
+#[must_use]
+const fn qwen4_gdn_seq_lazy_route_tokens(
+    num_tokens: usize,
+    hybrid_admitted: bool,
+    batch_ssm: bool,
+    batch_gdn: bool,
+    short_row_lazy_gate: bool,
+    k16_native_exact: bool,
+) -> Option<usize> {
+    if num_tokens == 16 && k16_native_exact {
+        return Some(16);
+    }
+    if num_tokens < 2
+        || num_tokens > crate::layers::QWEN4_HYBRID_MAX_ROWS
+        || !hybrid_admitted
+        || !batch_ssm
+        || !batch_gdn
+    {
+        return None;
+    }
+    if num_tokens < 4 {
+        if short_row_lazy_gate { Some(4) } else { None }
+    } else {
+        Some(num_tokens)
+    }
+}
+
 impl Qwen3SsmLayer {
     /// Pure mirror of the lazy ExactSequence dispatch decision — MUST equal
-    /// what `trait_decode_batched.rs` does for the same `num_tokens`, because
-    /// the async commit uses this to decide replay-vs-copy. Everything here is
-    /// process-constant env + kernel handles + num_tokens (graph-safe).
+    /// what `trait_decode_batched.rs` (non-Qwen4) or `qwen4_k5_ssm.rs` (Qwen4)
+    /// does for the same `num_tokens`, because the async commit uses this to
+    /// decide replay-vs-copy. Everything here is process-constant env + kernel
+    /// handles + num_tokens (graph-safe).
     pub(super) fn gdn_seq_lazy_engaged_inner(&self, num_tokens: usize) -> bool {
         let is_qwen4 = self.qwen4_attn_hyper.is_some() && self.qwen4_mlp_hyper.is_some();
         let lazy_requested = (is_qwen4 && replay_ssm_enabled())
@@ -3523,18 +3613,32 @@ impl Qwen3SsmLayer {
         if !lazy_requested || !(2..=GDN_LAZY_MAX_K).contains(&num_tokens) {
             return false;
         }
-        let qwen4_short_rows = is_qwen4
-            && (2..4).contains(&num_tokens)
-            && crate::layers::qwen4_hybrid_rows(num_tokens)
-            && std::env::var("ATLAS_QWEN4_K5_BATCH_SSM").ok().as_deref() == Some("1")
-            && std::env::var("ATLAS_QWEN4_K5_BATCH_GDN").ok().as_deref() == Some("1")
-            && (replay_ssm_enabled()
+        let route_tokens = if is_qwen4 {
+            let batch_ssm = std::env::var("ATLAS_QWEN4_K5_BATCH_SSM").ok().as_deref() == Some("1");
+            let batch_gdn = std::env::var("ATLAS_QWEN4_K5_BATCH_GDN").ok().as_deref() == Some("1");
+            let short_row_lazy_gate = replay_ssm_enabled()
                 || crate::layers::qwen4_verify_fast_host_selected()
                 || std::env::var("ATLAS_QWEN4_GDN_COMMIT_NO_MIRROR")
                     .ok()
                     .as_deref()
-                    == Some("1"));
-        let route_tokens = if qwen4_short_rows { 4 } else { num_tokens };
+                    == Some("1");
+            let k16_native_exact = qwen4_k5_ssm::qwen4_k16_batched_verify_requested()
+                .unwrap_or(false)
+                && qwen4_k5_ssm::qwen4_k16_exact_requested().unwrap_or(false);
+            let Some(tokens) = qwen4_gdn_seq_lazy_route_tokens(
+                num_tokens,
+                crate::layers::qwen4_hybrid_rows(num_tokens),
+                batch_ssm,
+                batch_gdn,
+                short_row_lazy_gate,
+                k16_native_exact,
+            ) else {
+                return false;
+            };
+            tokens
+        } else {
+            num_tokens
+        };
         std::env::var("ATLAS_SSM_GDN_NOSNAP").ok().as_deref() != Some("1")
             && self.gdn_f32_sequence_lazyfinal_k.0 != 0
             && self.gdn_f32_sequence_nosnap_k.0 != 0
@@ -4113,6 +4217,39 @@ mod gdn_lazy_retain_lane_tests {
         assert!(parse_gdn_h_fp16_enabled(Some("")));
         assert!(!parse_gdn_h_fp16_enabled(Some("0")));
         assert!(!parse_gdn_h_fp16_enabled(Some(" 0 ")));
+        assert_eq!(super::GDN_H_FP16_AUTO_MIN_COHORT, 9);
+        assert_eq!(
+            super::parse_gdn_h_fp16_mode(None),
+            super::GdnHFp16Mode::Auto
+        );
+        assert_eq!(
+            super::parse_gdn_h_fp16_mode(Some("auto")),
+            super::GdnHFp16Mode::Auto
+        );
+        assert_eq!(
+            super::parse_gdn_h_fp16_mode(Some("1")),
+            super::GdnHFp16Mode::Forced
+        );
+        assert_eq!(
+            super::parse_gdn_h_fp16_mode(Some("0")),
+            super::GdnHFp16Mode::Disabled
+        );
+        for c in 1..=8 {
+            assert!(!super::resolve_gdn_h_fp16_for_cohort(
+                super::GdnHFp16Mode::Auto,
+                c
+            ));
+        }
+        for c in [9usize, 16, 64] {
+            assert!(super::resolve_gdn_h_fp16_for_cohort(
+                super::GdnHFp16Mode::Auto,
+                c
+            ));
+        }
+        assert!(super::resolve_gdn_h_fp16_for_cohort(
+            super::GdnHFp16Mode::Forced,
+            2
+        ));
 
         // ABI flag bits match CUDA header defines and stay pairwise disjoint.
         assert_eq!(GDN_FUSED_FLAG_LOAD_SCALED_FP16, 16);
@@ -4728,5 +4865,60 @@ mod gdn_lazy_retain_lane_tests {
             KeepLateHFormat::Fp32,
             DeterministicBatchPolicy::Disabled,
         ));
+    }
+
+    #[test]
+    fn qwen4_gdn_seq_lazy_refuses_unpopulated_row_serial_or_non_batched_routes() {
+        use crate::layers::qwen3_ssm::qwen4_gdn_seq_lazy_route_tokens;
+        for rows in 2..=15 {
+            assert_eq!(
+                qwen4_gdn_seq_lazy_route_tokens(rows, false, true, true, true, false),
+                None,
+                "hybrid off must disable Qwen4 seq_lazy at rows={rows}"
+            );
+            assert_eq!(
+                qwen4_gdn_seq_lazy_route_tokens(rows, true, false, true, true, false),
+                None,
+                "K5_BATCH_SSM off must disable Qwen4 seq_lazy at rows={rows}"
+            );
+            assert_eq!(
+                qwen4_gdn_seq_lazy_route_tokens(rows, true, true, false, true, false),
+                None,
+                "K5_BATCH_GDN off must disable Qwen4 seq_lazy at rows={rows}"
+            );
+        }
+        for rows in 10..=15 {
+            assert_eq!(
+                qwen4_gdn_seq_lazy_route_tokens(rows, true, true, true, true, false),
+                None,
+                "RowSerialOracle widths 10..=15 must never arm Qwen4 seq_lazy (rows={rows})"
+            );
+        }
+        assert_eq!(
+            qwen4_gdn_seq_lazy_route_tokens(2, true, true, true, true, false),
+            Some(4)
+        );
+        assert_eq!(
+            qwen4_gdn_seq_lazy_route_tokens(3, true, true, true, true, false),
+            Some(4)
+        );
+        assert_eq!(
+            qwen4_gdn_seq_lazy_route_tokens(2, true, true, true, false, false),
+            None
+        );
+        for rows in 4..=9 {
+            assert_eq!(
+                qwen4_gdn_seq_lazy_route_tokens(rows, true, true, true, false, false),
+                Some(rows)
+            );
+        }
+        assert_eq!(
+            qwen4_gdn_seq_lazy_route_tokens(16, false, false, false, false, true),
+            Some(16)
+        );
+        assert_eq!(
+            qwen4_gdn_seq_lazy_route_tokens(16, true, true, true, true, false),
+            None
+        );
     }
 }

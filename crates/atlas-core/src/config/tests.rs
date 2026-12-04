@@ -246,6 +246,81 @@ fn test_qwen38_flash_next_alias_rejects_wrong_nested_type() {
 }
 
 #[test]
+fn test_parse_qwen4_moe_35b_a3b_config_and_reject_wrong_nested_type() {
+    let json = r#"{
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "image_token_id": 248056,
+        "video_token_id": 248057,
+        "text_config": {
+            "model_type": "qwen4_moe_text",
+            "hidden_size": 2048,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 256,
+            "num_experts_per_tok": 8,
+            "moe_intermediate_size": 512,
+            "shared_expert_intermediate_size": 512,
+            "vocab_size": 248320,
+            "eos_token_id": 248044,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention"
+            ],
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 2048,
+            "ple_conv_kernel_size": 4,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "ngram_vocab_size_base": 10000000,
+            "make_ngram_vocab_size_divisible_by": 512,
+            "split_ngram_parts": 128,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "output_gate_type": "sigmoid",
+            "mtp_num_hidden_layers": 1,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25,
+                "mrope_interleaved": true,
+                "mrope_section": [11, 11, 10]
+            }
+        }
+    }"#;
+    let cfg = parse_config(json).expect("official Qwen4-35B-A3B config must parse");
+    assert_eq!(cfg.model_type, "qwen4_exp");
+    assert!(cfg.is_qwen4_exp());
+    assert_eq!(cfg.hidden_size, 2048);
+    assert_eq!(cfg.residual_width(), 8192);
+    assert_eq!(cfg.hc_lowrank, 256);
+    assert_eq!(cfg.num_experts, 256);
+    assert_eq!(cfg.num_experts_per_tok, 8);
+    assert_eq!(cfg.gqa_ratio(), 8);
+    assert_eq!(cfg.ple_embed_dim, 2048);
+
+    let bad = r#"{
+        "model_type": "qwen4_moe",
+        "text_config": { "model_type": "qwen4_exp_text" }
+    }"#;
+    let err = parse_config(bad).expect_err("qwen4_moe must validate nested model_type");
+    assert!(err.to_string().contains("qwen4_moe_text"));
+}
+
+#[test]
 fn test_parse_qwen35_nested_config() {
     let json = r#"{
         "model_type": "qwen3_5_moe",

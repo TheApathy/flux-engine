@@ -486,7 +486,9 @@ mod runtime {
         PleActiveDecodeRow, PleWarmSeq, PleWarmTicket, ple_verify_batch_selected,
     };
 
-    const PLE_EMBED: usize = 2560;
+    const DEFAULT_OFFLOAD_PLE_EMBED: usize = 2560;
+    const PLE_NUM_SHARDS: usize = 128;
+    const PLE_RESIDENT_SEL_BYTES: usize = 8;
     const PLE_RECORD_BYTES: usize = 90;
     const PLE_IO_QUEUE_DEPTH: usize = 256;
     const PLE_IO_QUEUE_DEPTH_ENV: &str = "ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH";
@@ -1200,6 +1202,7 @@ mod runtime {
         fn allocate(
             gpu: &dyn GpuBackend,
             max_tokens: usize,
+            ple_embed: usize,
             residual_width: usize,
             fused_kernels: Option<[KernelHandle; 3]>,
         ) -> Result<Self> {
@@ -1209,7 +1212,7 @@ mod runtime {
                 "Qwen4 PLE prefill arena token bound is invalid: {max_tokens}"
             );
             let dequant_items = max_tokens
-                .checked_mul(PLE_EMBED)
+                .checked_mul(ple_embed)
                 .context("Qwen4 PLE prefill dequant extent overflow")?;
             ensure!(
                 dequant_items <= u32::MAX as usize,
@@ -1219,7 +1222,7 @@ mod runtime {
                 max_tokens,
                 QWEN4_PLE_HEADS,
                 PLE_RECORD_BYTES,
-                PLE_EMBED,
+                ple_embed,
                 residual_width,
                 fused_kernels.is_some(),
             )
@@ -1867,6 +1870,7 @@ mod runtime {
     }
 
     enum PleReadKind {
+        ResidentImmediate,
         Whole(std::thread::JoinHandle<Result<Vec<PleNvfp4Row>>>),
         Blocks(PleBlockRead),
     }
@@ -1959,6 +1963,7 @@ mod runtime {
                 poisoned,
             } = read;
             let read = match kind? {
+                PleReadKind::ResidentImmediate => return Ok(Self::Whole(Vec::new())),
                 PleReadKind::Whole(thread) => {
                     return Ok(Self::Whole(join_read_thread(
                         thread, io_timeout, &poisoned,
@@ -2016,6 +2021,7 @@ mod runtime {
     impl PlePrefillRead {
         pub(crate) fn join(self) -> Result<Vec<PleNvfp4Row>> {
             match self.kind? {
+                PleReadKind::ResidentImmediate => Ok(Vec::new()),
                 PleReadKind::Whole(thread) => {
                     join_read_thread(thread, self.io_timeout, &self.poisoned)
                 }
@@ -2054,20 +2060,53 @@ mod runtime {
         }
     }
 
-    /// Atlas-native sparse PLE runtime. Only the 16 selected NVFP4 rows are
-    /// staged per token; the 320M-row table remains in the O_DIRECT sidecar.
-    pub struct Qwen4PleLayer {
-        hasher: Arc<Qwen4PleHasher>,
-        reader: Arc<Mutex<PleOffloadReader>>,
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum ResidentPleShardDtype {
+        Fp8E4m3,
+        Bf16,
+    }
+
+    pub(super) struct ResidentPleTable {
+        pub(super) gather_k: KernelHandle,
+        pub(super) shard_dtype: ResidentPleShardDtype,
+        pub(super) weight_scale: f32,
+        pub(super) head_dim: u32,
+    }
+
+    pub(super) struct OffloadPleTable {
+        pub(super) reader: Arc<Mutex<PleOffloadReader>>,
         /// Shared lock-free direct-mapped parked PLE record cache owned alongside
         /// `reader` so decode/verify hits skip `reader.lock()` completely.
-        parked_cache: Arc<ParkedPleCache>,
+        pub(super) parked_cache: Arc<ParkedPleCache>,
         /// True when speculative background `DraftAhead` warm-ups are enabled.
         /// Defaults to `reader.has_io_uring()` so fast async `io_uring` hosts
         /// overlap bonus-token reads with drafting, while non-`io_uring`
         /// container runtimes avoid stalling foreground verify on `reader.lock()`.
-        draft_ahead_enabled: bool,
-        io_timeout: std::time::Duration,
+        pub(super) draft_ahead_enabled: bool,
+        pub(super) io_timeout: std::time::Duration,
+    }
+
+    pub(super) enum PleTableBackend {
+        Offload(OffloadPleTable),
+        /// All 128 PLE shards (`shard_0..shard_127.weight`) reside directly in
+        /// `WeightStore` GPU/UMA memory; `scales_dev` holds their immutable
+        /// `[u64; 128]` base pointer array (`1,024 B`).
+        Resident(ResidentPleTable),
+    }
+
+    pub(super) fn pack_resident_selections_le(request: &[(usize, usize)], dst: &mut [u8]) {
+        for (index, &(shard, row)) in request.iter().enumerate() {
+            let base = index * PLE_RESIDENT_SEL_BYTES;
+            dst[base..base + 4].copy_from_slice(&(shard as u32).to_le_bytes());
+            dst[base + 4..base + 8].copy_from_slice(&(row as u32).to_le_bytes());
+        }
+    }
+
+    /// Atlas-native sparse PLE runtime supporting both O_DIRECT NVFP4 sidecars
+    /// and GPU-resident FP8/BF16 shard tables (`Qwen4-35B-A3B`).
+    pub struct Qwen4PleLayer {
+        hasher: Arc<Qwen4PleHasher>,
+        pub(super) table: PleTableBackend,
         io_poisoned: Arc<AtomicBool>,
         scratch_submit: Mutex<()>,
         scratch_event: u64,
@@ -2102,6 +2141,7 @@ mod runtime {
         /// Lazily spawned persistent worker overlapping cross-sequence verify
         /// PLE reads with embedding + layer 0 without per-step thread spawns.
         warm_worker: Mutex<Option<verify_batch::PleWarmWorker>>,
+        pub(super) ple_embed: usize,
         hidden_size: usize,
         hc_count: usize,
         max_batch_size: usize,
@@ -2110,6 +2150,21 @@ mod runtime {
     }
 
     impl Qwen4PleLayer {
+        #[must_use]
+        pub fn is_resident_gpu(&self) -> bool {
+            matches!(self.table, PleTableBackend::Resident(_))
+        }
+
+        #[must_use]
+        pub fn prefill_batch_active(&self, env_raw: Option<&str>) -> bool {
+            self.prefill.is_some()
+                && match env_raw {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => self.is_resident_gpu(),
+                }
+        }
+
         pub(crate) fn batch_verify_lane_ranges(
             &self,
             slot: usize,
@@ -2165,57 +2220,48 @@ mod runtime {
             if !config.is_qwen4_exp() || config.ple_layer_ids.is_empty() {
                 return Ok(None);
             }
-            let manifest = config.ple_offload_manifest.as_deref().context(
-                "Qwen4 PLE checkpoint is missing ple-offload/manifest.json; refusing to run without the position-learning enhancement table",
-            )?;
-            let manifest_override = std::env::var("ATLAS_PLE_OFFLOAD_DIR").ok();
-            let manifest_path = super::resolve_ple_offload_manifest_path_from(
-                manifest,
-                manifest_override.as_deref(),
-            )?;
-            if manifest_override
-                .as_deref()
-                .is_some_and(|v| !v.trim().is_empty())
-            {
-                tracing::info!(
-                    selector = "ATLAS_PLE_OFFLOAD_DIR",
-                    manifest = %manifest_path.display(),
-                    default_manifest = manifest,
-                    "QWEN4_PLE_OFFLOAD_DIR_OVERRIDE"
-                );
-            }
+            let ple_embed = if config.ple_embed_dim > 0 {
+                config.ple_embed_dim
+            } else {
+                config.hidden_size
+            };
             ensure!(
-                config.hidden_size == PLE_EMBED,
-                "Qwen4 PLE hidden size mismatch"
+                config.hidden_size == ple_embed
+                    && ple_embed > 0
+                    && ple_embed.is_multiple_of(QWEN4_PLE_HEADS),
+                "Qwen4 PLE hidden/embed size mismatch: hidden={} ple_embed={ple_embed}",
+                config.hidden_size
             );
             ensure!(config.hc_count == 4, "Qwen4 PLE requires hc_count=4");
+            let head_dim = ple_embed / QWEN4_PLE_HEADS;
             let residual = config.residual_width();
             let allocation = checked_ple_allocation_bytes(max_batch_size, residual)?;
             let prefix = format!("{}.layers.1.ple", config.weight_prefix);
             check_tensor(
                 store,
                 &format!("{prefix}.key_proj.weight"),
-                &[10240, 2560],
+                &[residual, ple_embed],
                 WeightDtype::BF16,
             )?;
             check_tensor(
                 store,
                 &format!("{prefix}.value_proj.weight"),
-                &[2560, 2560],
+                &[ple_embed, ple_embed],
                 WeightDtype::BF16,
             )?;
             check_tensor(
                 store,
                 &format!("{prefix}.conv1d.weight"),
-                &[10240, 1, 4],
+                &[residual, 1, 4],
                 WeightDtype::BF16,
             )?;
             for name in ["norm_key.weight", "norm_query.weight", "norm_conv.weight"] {
                 let full_name = format!("{prefix}.{name}");
                 let w = store.get(&full_name)?;
                 ensure!(
-                    w.shape == [10240] && matches!(w.dtype, WeightDtype::BF16 | WeightDtype::FP32),
-                    "Qwen4 PLE tensor {full_name} must be BF16/FP32 [10240], got {:?} {:?}",
+                    w.shape == [residual]
+                        && matches!(w.dtype, WeightDtype::BF16 | WeightDtype::FP32),
+                    "Qwen4 PLE tensor {full_name} must be BF16/FP32 [{residual}], got {:?} {:?}",
                     w.dtype,
                     w.shape
                 );
@@ -2227,115 +2273,221 @@ mod runtime {
                 read_i64::<QWEN4_PLE_HEADS>(store, &format!("{ep}.ngram_heads_vocab_sizes"), gpu)?;
             let offsets =
                 read_i64::<QWEN4_PLE_HEADS>(store, &format!("{ep}.ngram_heads_offsets"), gpu)?;
-            let hasher = Qwen4PleHasher::new(
-                multipliers,
-                vocab_sizes,
-                offsets,
-                config.eos_token_id,
-                2_500_012,
-            )?;
 
             // The published NVFP4 recipe explicitly ignores `*.ple.*`.
             // Preserve those checkpoint projections in BF16 rather than
             // introducing a second, unsupported quantization pass.
             let key_proj = dense(store, &format!("{prefix}.key_proj.weight"))?;
             let value_proj = dense(store, &format!("{prefix}.value_proj.weight"))?;
-            let page_cache = std::env::var("ATLAS_PLE_PAGE_CACHE").ok().as_deref() == Some("1");
-            let io_mode = if page_cache {
-                PleIoMode::PageCache
-            } else {
-                PleIoMode::Direct
-            };
-            // Flash-Next already leaves only a few GiB of unified-memory
-            // headroom on one Spark. Keep the `PleOffloadReader` private row
-            // cache as an explicit opt-in (`cache_mb = 0` when unset; a
-            // 10-request Weschera gate found no decode benefit and extra
-            // pressure could stall later requests). The separate prefill
-            // chunk-block cache defaults to 188 MiB unless
-            // `ATLAS_PLE_CACHE_MB=0` is set explicitly.
-            let cache_mb = std::env::var("ATLAS_PLE_CACHE_MB")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(0);
-            let io_queue_depth = configured_ple_io_queue_depth()?;
-            let io_timeout = configured_ple_io_timeout()?;
-            tracing::info!(
-                ple_io_queue_depth = io_queue_depth,
-                ple_io_timeout_ms = io_timeout.as_millis(),
-                ple_io_mode = ?io_mode,
-                "configured Qwen4 PLE offload reader"
-            );
-            let reader = PleOffloadReader::open_with_mode(
-                manifest_path.as_path(),
-                io_queue_depth,
-                cache_mb * 1024 * 1024,
-                io_mode,
-                io_timeout,
-            )
-            .with_context(|| {
-                format!(
-                    "open Qwen4 PLE offload manifest {}",
-                    manifest_path.display()
-                )
-            })?;
-            // ATLAS_QWEN4_PLE_WARM_READ=<rows per shard> (default off): touch the reader once at
-            // load (io_uring rings, registered buffers, SSD out of idle) so the first prompt does
-            // not pay the cold-reader cost (~286 ms measured on the first FN request).
-            let mut reader = reader;
-            if let Some(per_shard) = std::env::var("ATLAS_QWEN4_PLE_WARM_READ")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .filter(|&n| n > 0)
+
+            let (table, shard_rows, scales_dev) = if let Some(manifest) =
+                config.ple_offload_manifest.as_deref()
             {
-                let t0 = std::time::Instant::now();
-                let selections: Vec<(usize, usize)> = reader
-                    .shard_rows()
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(shard, &rows)| {
-                        let n = per_shard.min(rows.max(1));
-                        (0..n).map(move |i| (shard, i * rows / n))
-                    })
-                    .collect();
-                // One read per queue-depth batch: a single request may not exceed the reader's
-                // queue depth in unique pages (64 rows x 128 shards = 8192 > 256 failed the build).
-                for batch in selections.chunks(reader.queue_depth().max(1)) {
-                    reader.read_rows(batch)?;
+                ensure!(
+                    ple_embed == DEFAULT_OFFLOAD_PLE_EMBED,
+                    "Qwen4 PLE NVFP4 offload requires ple_embed_dim={DEFAULT_OFFLOAD_PLE_EMBED}, got {ple_embed}"
+                );
+                let manifest_override = std::env::var("ATLAS_PLE_OFFLOAD_DIR").ok();
+                let manifest_path = super::resolve_ple_offload_manifest_path_from(
+                    manifest,
+                    manifest_override.as_deref(),
+                )?;
+                if manifest_override
+                    .as_deref()
+                    .is_some_and(|v| !v.trim().is_empty())
+                {
+                    tracing::info!(
+                        selector = "ATLAS_PLE_OFFLOAD_DIR",
+                        manifest = %manifest_path.display(),
+                        default_manifest = manifest,
+                        "QWEN4_PLE_OFFLOAD_DIR_OVERRIDE"
+                    );
+                }
+                let page_cache = std::env::var("ATLAS_PLE_PAGE_CACHE").ok().as_deref() == Some("1");
+                let io_mode = if page_cache {
+                    PleIoMode::PageCache
+                } else {
+                    PleIoMode::Direct
+                };
+                let cache_mb = std::env::var("ATLAS_PLE_CACHE_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let io_queue_depth = configured_ple_io_queue_depth()?;
+                let io_timeout = configured_ple_io_timeout()?;
+                tracing::info!(
+                    ple_io_queue_depth = io_queue_depth,
+                    ple_io_timeout_ms = io_timeout.as_millis(),
+                    ple_io_mode = ?io_mode,
+                    "configured Qwen4 PLE offload reader"
+                );
+                let mut reader = PleOffloadReader::open_with_mode(
+                    manifest_path.as_path(),
+                    io_queue_depth,
+                    cache_mb * 1024 * 1024,
+                    io_mode,
+                    io_timeout,
+                )
+                .with_context(|| {
+                    format!(
+                        "open Qwen4 PLE offload manifest {}",
+                        manifest_path.display()
+                    )
+                })?;
+                if let Some(per_shard) = std::env::var("ATLAS_QWEN4_PLE_WARM_READ")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .filter(|&n| n > 0)
+                {
+                    let t0 = std::time::Instant::now();
+                    let selections: Vec<(usize, usize)> = reader
+                        .shard_rows()
+                        .iter()
+                        .enumerate()
+                        .flat_map(|(shard, &rows)| {
+                            let n = per_shard.min(rows.max(1));
+                            (0..n).map(move |i| (shard, i * rows / n))
+                        })
+                        .collect();
+                    for batch in selections.chunks(reader.queue_depth().max(1)) {
+                        reader.read_rows(batch)?;
+                    }
+                    tracing::info!(
+                        "QWEN4_PLE_WARM_READ_ENGAGED rows={} ms={:.1}",
+                        selections.len(),
+                        t0.elapsed().as_secs_f64() * 1e3
+                    );
+                }
+                let has_io_uring = reader.has_io_uring();
+                let draft_ahead_enabled = match std::env::var("ATLAS_QWEN4_PLE_DRAFT_AHEAD")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim)
+                {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => has_io_uring,
+                };
+                if !draft_ahead_enabled {
+                    tracing::info!(
+                        has_io_uring,
+                        "QWEN4_PLE_DRAFT_AHEAD_SKIPPED reason={} (override with ATLAS_QWEN4_PLE_DRAFT_AHEAD=1)",
+                        if has_io_uring {
+                            "env_disabled"
+                        } else {
+                            "no_io_uring"
+                        }
+                    );
+                }
+                let rows_per_shard = reader.shard_rows().first().copied().unwrap_or(2_500_012);
+                let parked_cache = reader.parked_cache();
+                let scales_dev = gpu.alloc(QWEN4_PLE_HEADS * 4)?;
+                tracing::info!(
+                    manifest = %manifest_path.display(),
+                    cache_mb,
+                    ?io_mode,
+                    "Qwen4 PLE sparse NVFP4 offload enabled"
+                );
+                (
+                    PleTableBackend::Offload(OffloadPleTable {
+                        reader: Arc::new(Mutex::new(reader)),
+                        parked_cache,
+                        draft_ahead_enabled,
+                        io_timeout,
+                    }),
+                    rows_per_shard,
+                    scales_dev,
+                )
+            } else {
+                let first_name = format!("{ep}.ngram_embedding.shard_0.weight");
+                let first_shard = store.get(&first_name).with_context(|| {
+                    format!(
+                        "Qwen4 PLE checkpoint has neither ple-offload/manifest.json nor resident shard '{first_name}'"
+                    )
+                })?;
+                ensure!(
+                    first_shard.shape.len() == 2
+                        && first_shard.shape[0] > 0
+                        && first_shard.shape[1] == head_dim,
+                    "Qwen4 PLE shard {first_name} must have shape [rows, {head_dim}], got {:?}",
+                    first_shard.shape
+                );
+                let rows_per_shard = first_shard.shape[0];
+                let shard_dtype = match first_shard.dtype {
+                    WeightDtype::FP8E4M3 => ResidentPleShardDtype::Fp8E4m3,
+                    WeightDtype::BF16 => ResidentPleShardDtype::Bf16,
+                    other => anyhow::bail!(
+                        "Qwen4 resident PLE shard {first_name} must be FP8E4M3 or BF16, got {other:?}"
+                    ),
+                };
+                let mut shard_ptrs_bytes = [0u8; PLE_NUM_SHARDS * 8];
+                for shard_idx in 0..PLE_NUM_SHARDS {
+                    let s_name = format!("{ep}.ngram_embedding.shard_{shard_idx}.weight");
+                    let tensor = store.get(&s_name)?;
+                    ensure!(
+                        tensor.shape == [rows_per_shard, head_dim]
+                            && tensor.dtype == first_shard.dtype,
+                        "Qwen4 PLE shard {s_name} mismatch: expected {:?} [{rows_per_shard}, {head_dim}], got {:?} {:?}",
+                        first_shard.dtype,
+                        tensor.dtype,
+                        tensor.shape
+                    );
+                    shard_ptrs_bytes[shard_idx * 8..shard_idx * 8 + 8]
+                        .copy_from_slice(&tensor.ptr.0.to_le_bytes());
+                }
+                let weight_scale = match shard_dtype {
+                    ResidentPleShardDtype::Fp8E4m3 => read_scalar_f32_or_bf16(
+                        store,
+                        &format!("{ep}.ngram_embedding.weight_scale"),
+                        gpu,
+                    )?,
+                    ResidentPleShardDtype::Bf16 => 1.0,
+                };
+                let gather_k = match shard_dtype {
+                    ResidentPleShardDtype::Fp8E4m3 => {
+                        gpu.kernel("qwen4_hyper", "qwen4_ple_gather_fp8_rows")?
+                    }
+                    ResidentPleShardDtype::Bf16 => {
+                        gpu.kernel("qwen4_hyper", "qwen4_ple_gather_bf16_rows")?
+                    }
+                };
+                let ptrs_dev = gpu.alloc(PLE_NUM_SHARDS * 8)?;
+                if let Err(err) = gpu.copy_h2d(&shard_ptrs_bytes, ptrs_dev) {
+                    let _ = gpu.free(ptrs_dev);
+                    return Err(err);
                 }
                 tracing::info!(
-                    "QWEN4_PLE_WARM_READ_ENGAGED rows={} ms={:.1}",
-                    selections.len(),
-                    t0.elapsed().as_secs_f64() * 1e3
+                    shards = PLE_NUM_SHARDS,
+                    rows_per_shard,
+                    head_dim,
+                    ple_embed,
+                    ?shard_dtype,
+                    weight_scale,
+                    "Qwen4 PLE GPU-resident sparse table enabled"
                 );
-            }
-            let has_io_uring = reader.has_io_uring();
-            let draft_ahead_enabled = match std::env::var("ATLAS_QWEN4_PLE_DRAFT_AHEAD")
-                .ok()
-                .as_deref()
-                .map(str::trim)
-            {
-                Some("1") => true,
-                Some("0") => false,
-                _ => has_io_uring,
+                (
+                    PleTableBackend::Resident(ResidentPleTable {
+                        gather_k,
+                        shard_dtype,
+                        weight_scale,
+                        head_dim: head_dim as u32,
+                    }),
+                    rows_per_shard,
+                    ptrs_dev,
+                )
             };
-            if !draft_ahead_enabled {
-                tracing::info!(
-                    has_io_uring,
-                    "QWEN4_PLE_DRAFT_AHEAD_SKIPPED reason={} (override with ATLAS_QWEN4_PLE_DRAFT_AHEAD=1)",
-                    if has_io_uring {
-                        "env_disabled"
-                    } else {
-                        "no_io_uring"
-                    }
-                );
-            }
-            let parked_cache = reader.parked_cache();
+
+            let hasher = Qwen4PleHasher::new(
+                multipliers,
+                vocab_sizes,
+                offsets,
+                config.eos_token_id,
+                shard_rows,
+            )?;
+
             let layer = Self {
                 hasher: Arc::new(hasher),
-                reader: Arc::new(Mutex::new(reader)),
-                parked_cache,
-                draft_ahead_enabled,
-                io_timeout,
+                table,
                 io_poisoned: Arc::new(AtomicBool::new(false)),
                 scratch_submit: Mutex::new(()),
                 scratch_event: gpu.create_event()?,
@@ -2347,10 +2499,10 @@ mod runtime {
                 norm_conv: dense_f32_safe(store, &format!("{prefix}.norm_conv.weight"), gpu)?,
                 conv_weight: dense(store, &format!("{prefix}.conv1d.weight"))?,
                 records_dev: gpu.alloc(QWEN4_PLE_HEADS * PLE_RECORD_BYTES)?,
-                scales_dev: gpu.alloc(QWEN4_PLE_HEADS * 4)?,
-                embedding_dev: gpu.alloc(PLE_EMBED * 2)?,
+                scales_dev,
+                embedding_dev: gpu.alloc(ple_embed * 2)?,
                 key_dev: gpu.alloc(residual * 2)?,
-                value_dev: gpu.alloc(PLE_EMBED * 2)?,
+                value_dev: gpu.alloc(ple_embed * 2)?,
                 conv_state_dev: gpu.alloc(allocation.state)?,
                 conv_checkpoint_dev: gpu.alloc(allocation.checkpoint)?,
                 state_allocation: allocation,
@@ -2376,6 +2528,7 @@ mod runtime {
                 prefill: None,
                 verify: Mutex::new(None),
                 warm_worker: Mutex::new(None),
+                ple_embed,
                 hidden_size: config.hidden_size,
                 hc_count: config.hc_count,
                 max_batch_size,
@@ -2384,12 +2537,6 @@ mod runtime {
             gpu.memset(layer.conv_state_dev, 0, allocation.state)?;
             gpu.memset(layer.conv_checkpoint_dev, 0, allocation.checkpoint)?;
             gpu.memset(layer.conv_intermediate_dev, 0, allocation.intermediate)?;
-            tracing::info!(
-                manifest = %manifest_path.display(),
-                cache_mb,
-                ?io_mode,
-                "Qwen4 PLE sparse NVFP4 offload enabled"
-            );
             Ok(Some(layer))
         }
 
@@ -2403,11 +2550,13 @@ mod runtime {
         ) -> Result<()> {
             use crate::layers::qwen4_ple_fused as fused;
             let fused_selected = fused::selected().map_err(anyhow::Error::msg)?;
-            if std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH")
-                .ok()
-                .as_deref()
-                != Some("1")
-            {
+            let batch_env = std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH");
+            let batch_enabled = match batch_env.ok().as_deref() {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.is_resident_gpu(),
+            };
+            if !batch_enabled {
                 if fused_selected {
                     tracing::info!("{}", fused::refused_line("prefill_batch_off"));
                 }
@@ -2434,21 +2583,24 @@ mod runtime {
             self.prefill = Some(Qwen4PlePrefillScratch::allocate(
                 gpu,
                 max_prefill_tokens,
+                self.ple_embed,
                 self.residual_width(),
                 fused_kernels,
             )?);
             prewarm_request_scratch(max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS));
-            prewarm_packed_blocks(
-                max_prefill_tokens.div_ceil(crate::layers::qwen4_ple_pipeline::BLOCK_TOKENS),
-            );
-            if crate::layers::qwen4_ple_pipeline::async_selected()? {
-                let layout = crate::layers::qwen4_ple_pipeline::StagingLayout {
-                    record_bytes: PLE_RECORD_BYTES,
-                    max_rows: max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS),
-                };
-                let history_bytes = self.residual_width() * PLE_CONV_HISTORY * 2;
-                let _staging =
-                    crate::layers::qwen4_ple_pipeline::staging(gpu, layout, history_bytes)?;
+            if !self.is_resident_gpu() {
+                prewarm_packed_blocks(
+                    max_prefill_tokens.div_ceil(crate::layers::qwen4_ple_pipeline::BLOCK_TOKENS),
+                );
+                if crate::layers::qwen4_ple_pipeline::async_selected()? {
+                    let layout = crate::layers::qwen4_ple_pipeline::StagingLayout {
+                        record_bytes: PLE_RECORD_BYTES,
+                        max_rows: max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS),
+                    };
+                    let history_bytes = self.residual_width() * PLE_CONV_HISTORY * 2;
+                    let _staging =
+                        crate::layers::qwen4_ple_pipeline::staging(gpu, layout, history_bytes)?;
+                }
             }
             if self
                 .prefill
@@ -2460,7 +2612,7 @@ mod runtime {
                         max_prefill_tokens,
                         QWEN4_PLE_HEADS,
                         PLE_RECORD_BYTES,
-                        PLE_EMBED,
+                        self.ple_embed,
                         self.residual_width(),
                         fused_join,
                     )
@@ -2492,10 +2644,6 @@ mod runtime {
                 slot_idx < self.max_batch_size,
                 "PLE slot {slot_idx} out of range"
             );
-            // records/scales/embedding/key/value are shared staging buffers.
-            // Serialize host enqueue order and chain their GPU use across
-            // streams; a warm host-page hit can otherwise overtake unfinished
-            // work that cold O_DIRECT latency happened to hide.
             let _submit = self.scratch_submit.lock();
             ensure!(
                 !self.scratch_poisoned.load(Ordering::Acquire),
@@ -2510,22 +2658,33 @@ mod runtime {
             );
             let mut records = [0u8; QWEN4_PLE_HEADS * PLE_RECORD_BYTES];
             let mut scales = [0u8; QWEN4_PLE_HEADS * 4];
-            if !self
-                .parked_cache
-                .try_fill_staging(&request, &mut records, &mut scales)?
-            {
-                let Some(mut reader) = self.reader.try_lock_for(self.io_timeout) else {
-                    self.io_poisoned.store(true, Ordering::Release);
-                    anyhow::bail!(
-                        "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
-                    );
-                };
-                let rows = reader.read_rows(&request)?;
-                drop(reader);
-                for (head, row) in rows.iter().enumerate() {
-                    let start = head * PLE_RECORD_BYTES;
-                    records[start..start + PLE_RECORD_BYTES].copy_from_slice(&row.record);
-                    scales[head * 4..head * 4 + 4].copy_from_slice(&row.scale2.to_le_bytes());
+            let resident_sel_len = QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+            match &self.table {
+                PleTableBackend::Offload(offload) => {
+                    if !offload.parked_cache.try_fill_staging(
+                        &request,
+                        &mut records,
+                        &mut scales,
+                    )? {
+                        let Some(mut reader) = offload.reader.try_lock_for(offload.io_timeout)
+                        else {
+                            self.io_poisoned.store(true, Ordering::Release);
+                            anyhow::bail!(
+                                "Qwen4 PLE reader lock exceeded its deadline; PLE is poisoned and process restart is required"
+                            );
+                        };
+                        let rows = reader.read_rows(&request)?;
+                        drop(reader);
+                        for (head, row) in rows.iter().enumerate() {
+                            let start = head * PLE_RECORD_BYTES;
+                            records[start..start + PLE_RECORD_BYTES].copy_from_slice(&row.record);
+                            scales[head * 4..head * 4 + 4]
+                                .copy_from_slice(&row.scale2.to_le_bytes());
+                        }
+                    }
+                }
+                PleTableBackend::Resident(_) => {
+                    pack_resident_selections_le(&request, &mut records[..resident_sel_len]);
                 }
             }
             if let Err(error) = gpu.stream_wait_event(stream, self.scratch_event) {
@@ -2535,13 +2694,23 @@ mod runtime {
                 ));
             }
             let execution = (|| -> Result<()> {
-                gpu.copy_h2d_group_on_stream(
-                    &[
-                        HostToDeviceCopy::new(&records, self.records_dev),
-                        HostToDeviceCopy::new(&scales, self.scales_dev),
-                    ],
-                    stream,
-                )?;
+                if self.is_resident_gpu() {
+                    gpu.copy_h2d_group_on_stream(
+                        &[HostToDeviceCopy::new(
+                            &records[..resident_sel_len],
+                            self.records_dev,
+                        )],
+                        stream,
+                    )?;
+                } else {
+                    gpu.copy_h2d_group_on_stream(
+                        &[
+                            HostToDeviceCopy::new(&records, self.records_dev),
+                            HostToDeviceCopy::new(&scales, self.scales_dev),
+                        ],
+                        stream,
+                    )?;
+                }
                 self.launch_decode_row(
                     self.records_dev,
                     self.scales_dev,
@@ -2577,11 +2746,6 @@ mod runtime {
             Ok(())
         }
 
-        /// One decode row's PLE kernels: dequantize the 16 staged records,
-        /// key/value projections, then the conv/fuse update of `hyper` and the
-        /// slot's conv history. The batched verify path issues the same three
-        /// launches (`launch_dequant` / `launch_projections` or the bit-identical
-        /// batched projection / `launch_fuse`) per row.
         #[allow(clippy::too_many_arguments)]
         fn launch_decode_row(
             &self,
@@ -2593,7 +2757,7 @@ mod runtime {
             gpu: &dyn GpuBackend,
             stream: u64,
         ) -> Result<()> {
-            self.launch_dequant(records_dev, scales_dev, self.embedding_dev, gpu, stream)?;
+            self.launch_dequant_rows(records_dev, scales_dev, self.embedding_dev, 1, gpu, stream)?;
             self.launch_projections(
                 self.embedding_dev,
                 self.key_dev,
@@ -2612,25 +2776,54 @@ mod runtime {
             )
         }
 
-        /// Dequantize one row's 16 staged records into a `[PLE_EMBED]` BF16 embedding.
-        fn launch_dequant(
+        /// Dequantize or gather `num_rows` tokens' 16 sparse PLE heads into `[num_rows, ple_embed]` BF16.
+        pub(super) fn launch_dequant_rows(
             &self,
-            records_dev: DevicePtr,
+            records_or_sels_dev: DevicePtr,
             scales_dev: DevicePtr,
             embedding: DevicePtr,
+            num_rows: u32,
             gpu: &dyn GpuBackend,
             stream: u64,
         ) -> Result<()> {
-            KernelLaunch::new(gpu, self.dequant_k)
-                .grid([10, 1, 1])
-                .block([256, 1, 1])
-                .arg_ptr(records_dev)
-                .arg_ptr(scales_dev)
-                .arg_ptr(embedding)
-                .launch(stream)
+            match &self.table {
+                PleTableBackend::Offload(_) => KernelLaunch::new(gpu, self.dequant_k)
+                    .grid([(self.ple_embed as u32).div_ceil(256), num_rows, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(records_or_sels_dev)
+                    .arg_ptr(scales_dev)
+                    .arg_ptr(embedding)
+                    .launch(stream),
+                PleTableBackend::Resident(res) => {
+                    let items = num_rows
+                        .checked_mul(self.ple_embed as u32)
+                        .context("Qwen4 PLE resident gather grid overflow")?;
+                    match res.shard_dtype {
+                        ResidentPleShardDtype::Fp8E4m3 => KernelLaunch::new(gpu, res.gather_k)
+                            .grid([items.div_ceil(256), 1, 1])
+                            .block([256, 1, 1])
+                            .arg_ptr(self.scales_dev)
+                            .arg_ptr(records_or_sels_dev)
+                            .arg_f32(res.weight_scale)
+                            .arg_ptr(embedding)
+                            .arg_u32(num_rows)
+                            .arg_u32(res.head_dim)
+                            .launch(stream),
+                        ResidentPleShardDtype::Bf16 => KernelLaunch::new(gpu, res.gather_k)
+                            .grid([items.div_ceil(256), 1, 1])
+                            .block([256, 1, 1])
+                            .arg_ptr(self.scales_dev)
+                            .arg_ptr(records_or_sels_dev)
+                            .arg_ptr(embedding)
+                            .arg_u32(num_rows)
+                            .arg_u32(res.head_dim)
+                            .launch(stream),
+                    }
+                }
+            }
         }
 
-        /// One row's key (`[residual]`) and value (`[PLE_EMBED]`) projections.
+        /// One row's key (`[residual]`) and value (`[ple_embed]`) projections.
         fn launch_projections(
             &self,
             embedding: DevicePtr,
@@ -2646,7 +2839,7 @@ mod runtime {
                 &self.key_proj,
                 key,
                 self.residual_width() as u32,
-                PLE_EMBED as u32,
+                self.ple_embed as u32,
                 stream,
             )?;
             ops::dense_gemv(
@@ -2655,8 +2848,8 @@ mod runtime {
                 embedding,
                 &self.value_proj,
                 value,
-                PLE_EMBED as u32,
-                PLE_EMBED as u32,
+                self.ple_embed as u32,
+                self.ple_embed as u32,
                 stream,
             )
         }
@@ -2832,10 +3025,17 @@ mod runtime {
             prior_tokens: &[u32],
             yielding: bool,
         ) -> PlePrefillRead {
-            let hasher = Arc::clone(&self.hasher);
-            let reader = Arc::clone(&self.reader);
-            let io_timeout = self.io_timeout;
             let poisoned = Arc::clone(&self.io_poisoned);
+            let PleTableBackend::Offload(offload) = &self.table else {
+                return PlePrefillRead {
+                    kind: Ok(PleReadKind::ResidentImmediate),
+                    io_timeout: std::time::Duration::from_secs(30),
+                    poisoned,
+                };
+            };
+            let hasher = Arc::clone(&self.hasher);
+            let reader = Arc::clone(&offload.reader);
+            let io_timeout = offload.io_timeout;
             let current = current_tokens.to_vec();
             let prior = prior_tokens[prior_tokens.len().saturating_sub(2)..].to_vec();
             if poisoned.load(Ordering::Acquire) {
@@ -2904,7 +3104,7 @@ mod runtime {
             stream: u64,
             prefetched: Option<PlePrefillRead>,
         ) -> Result<()> {
-            if crate::layers::qwen4_ple_pipeline::async_selected()? {
+            if !self.is_resident_gpu() && crate::layers::qwen4_ple_pipeline::async_selected()? {
                 return self.forward_prefill_async(
                     current_tokens,
                     prior_tokens,
@@ -2942,70 +3142,89 @@ mod runtime {
                 "Qwen4 PLE shared scratch is poisoned after an unfenceable GPU failure"
             );
             let total_rows = num_tokens * QWEN4_PLE_HEADS;
-            let mut records = vec![0u8; total_rows * PLE_RECORD_BYTES];
-            let mut scales = vec![0u8; total_rows * std::mem::size_of::<f32>()];
-            match prefetched {
-                Some(read) => {
-                    let rows = read.join()?;
-                    ensure!(
-                        rows.len() == total_rows,
-                        "Qwen4 PLE prefill read extent mismatch"
-                    );
-                    for (index, row) in rows.iter().enumerate() {
-                        let record_start = index * PLE_RECORD_BYTES;
-                        records[record_start..record_start + PLE_RECORD_BYTES]
-                            .copy_from_slice(&row.record);
-                        let scale_start = index * std::mem::size_of::<f32>();
-                        scales[scale_start..scale_start + std::mem::size_of::<f32>()]
-                            .copy_from_slice(&row.scale2.to_le_bytes());
+            let mut records;
+            let mut scales = Vec::new();
+            match &self.table {
+                PleTableBackend::Resident(_) => {
+                    if let Some(read) = prefetched {
+                        let _ = read.join()?;
                     }
-                }
-                None if prefill_stream_selected() => {
-                    visit_prefill_rows(
-                        &self.hasher,
-                        &self.reader,
+                    let mut req_scratch = RequestScratchLease::acquire(total_rows);
+                    self.hasher.select_prefill_pairs_into(
                         current_tokens,
                         prior_tokens,
-                        self.io_timeout,
-                        &self.io_poisoned,
-                        &mut |index, row| {
-                            let record_start = index * PLE_RECORD_BYTES;
-                            records[record_start..record_start + PLE_RECORD_BYTES]
-                                .copy_from_slice(&row.record);
-                            let scale_start = index * std::mem::size_of::<f32>();
-                            scales[scale_start..scale_start + std::mem::size_of::<f32>()]
-                                .copy_from_slice(&row.scale2.to_le_bytes());
-                            Ok(())
-                        },
-                    )?;
-                }
-                None => {
-                    let rows = read_prefill_rows(
-                        &self.hasher,
-                        &self.reader,
-                        current_tokens,
-                        prior_tokens,
-                        false,
-                        self.io_timeout,
-                        &self.io_poisoned,
-                    )?;
-                    ensure!(
-                        rows.len() == total_rows,
-                        "Qwen4 PLE prefill read extent mismatch"
+                        &mut req_scratch.buf,
                     );
-                    for (index, row) in rows.iter().enumerate() {
-                        let record_start = index * PLE_RECORD_BYTES;
-                        records[record_start..record_start + PLE_RECORD_BYTES]
-                            .copy_from_slice(&row.record);
-                        let scale_start = index * std::mem::size_of::<f32>();
-                        scales[scale_start..scale_start + std::mem::size_of::<f32>()]
-                            .copy_from_slice(&row.scale2.to_le_bytes());
+                    records = vec![0u8; total_rows * PLE_RESIDENT_SEL_BYTES];
+                    pack_resident_selections_le(&req_scratch.buf[..total_rows], &mut records);
+                }
+                PleTableBackend::Offload(offload) => {
+                    records = vec![0u8; total_rows * PLE_RECORD_BYTES];
+                    scales = vec![0u8; total_rows * std::mem::size_of::<f32>()];
+                    match prefetched {
+                        Some(read) => {
+                            let rows = read.join()?;
+                            ensure!(
+                                rows.len() == total_rows,
+                                "Qwen4 PLE prefill read extent mismatch"
+                            );
+                            for (index, row) in rows.iter().enumerate() {
+                                let record_start = index * PLE_RECORD_BYTES;
+                                records[record_start..record_start + PLE_RECORD_BYTES]
+                                    .copy_from_slice(&row.record);
+                                let scale_start = index * std::mem::size_of::<f32>();
+                                scales[scale_start..scale_start + std::mem::size_of::<f32>()]
+                                    .copy_from_slice(&row.scale2.to_le_bytes());
+                            }
+                        }
+                        None if prefill_stream_selected() => {
+                            visit_prefill_rows(
+                                &self.hasher,
+                                &offload.reader,
+                                current_tokens,
+                                prior_tokens,
+                                offload.io_timeout,
+                                &self.io_poisoned,
+                                &mut |index, row| {
+                                    let record_start = index * PLE_RECORD_BYTES;
+                                    records[record_start..record_start + PLE_RECORD_BYTES]
+                                        .copy_from_slice(&row.record);
+                                    let scale_start = index * std::mem::size_of::<f32>();
+                                    scales[scale_start..scale_start + std::mem::size_of::<f32>()]
+                                        .copy_from_slice(&row.scale2.to_le_bytes());
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                        None => {
+                            let rows = read_prefill_rows(
+                                &self.hasher,
+                                &offload.reader,
+                                current_tokens,
+                                prior_tokens,
+                                false,
+                                offload.io_timeout,
+                                &self.io_poisoned,
+                            )?;
+                            ensure!(
+                                rows.len() == total_rows,
+                                "Qwen4 PLE prefill read extent mismatch"
+                            );
+                            for (index, row) in rows.iter().enumerate() {
+                                let record_start = index * PLE_RECORD_BYTES;
+                                records[record_start..record_start + PLE_RECORD_BYTES]
+                                    .copy_from_slice(&row.record);
+                                let scale_start = index * std::mem::size_of::<f32>();
+                                scales[scale_start..scale_start + std::mem::size_of::<f32>()]
+                                    .copy_from_slice(&row.scale2.to_le_bytes());
+                            }
+                        }
                     }
                 }
             }
 
             let dequant_items = num_tokens_u32
-                .checked_mul(PLE_EMBED as u32)
+                .checked_mul(self.ple_embed as u32)
                 .context("Qwen4 PLE dequant grid overflow")?;
             let state_stride = self.state_stride_bytes();
             let state = self.conv_state_dev.offset(slot_idx * state_stride);
@@ -3016,28 +3235,43 @@ mod runtime {
                 ));
             }
             let execution = (|| -> Result<()> {
-                gpu.copy_h2d_group_on_stream(
-                    &[
-                        HostToDeviceCopy::new(&records, scratch.records_dev),
-                        HostToDeviceCopy::new(&scales, scratch.scales_dev),
-                    ],
-                    stream,
-                )?;
-                KernelLaunch::new(gpu, scratch.dequant_k)
-                    .grid([dequant_items.div_ceil(256), 1, 1])
-                    .block([256, 1, 1])
-                    .arg_ptr(scratch.records_dev)
-                    .arg_ptr(scratch.scales_dev)
-                    .arg_ptr(scratch.embedding_dev)
-                    .arg_u32(num_tokens_u32)
-                    .launch(stream)?;
+                if self.is_resident_gpu() {
+                    gpu.copy_h2d_group_on_stream(
+                        &[HostToDeviceCopy::new(&records, scratch.records_dev)],
+                        stream,
+                    )?;
+                    self.launch_dequant_rows(
+                        scratch.records_dev,
+                        scratch.scales_dev,
+                        scratch.embedding_dev,
+                        num_tokens_u32,
+                        gpu,
+                        stream,
+                    )?;
+                } else {
+                    gpu.copy_h2d_group_on_stream(
+                        &[
+                            HostToDeviceCopy::new(&records, scratch.records_dev),
+                            HostToDeviceCopy::new(&scales, scratch.scales_dev),
+                        ],
+                        stream,
+                    )?;
+                    KernelLaunch::new(gpu, scratch.dequant_k)
+                        .grid([dequant_items.div_ceil(256), 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(scratch.records_dev)
+                        .arg_ptr(scratch.scales_dev)
+                        .arg_ptr(scratch.embedding_dev)
+                        .arg_u32(num_tokens_u32)
+                        .launch(stream)?;
+                }
                 ops::cublas_bf16_proj_dense(
                     scratch.embedding_dev,
                     &self.key_proj,
                     scratch.key_dev,
                     num_tokens_u32,
                     self.residual_width() as u32,
-                    PLE_EMBED as u32,
+                    self.ple_embed as u32,
                     stream,
                 )?;
                 ops::cublas_bf16_proj_dense(
@@ -3045,8 +3279,8 @@ mod runtime {
                     &self.value_proj,
                     scratch.value_dev,
                     num_tokens_u32,
-                    PLE_EMBED as u32,
-                    PLE_EMBED as u32,
+                    self.ple_embed as u32,
+                    self.ple_embed as u32,
                     stream,
                 )?;
                 if let Some(fused_join) = &scratch.fused {
@@ -3626,7 +3860,7 @@ mod runtime {
             let start = tokens.start;
             let rows = u32::try_from(tokens.len())?;
             let dequant_items = rows
-                .checked_mul(PLE_EMBED as u32)
+                .checked_mul(self.ple_embed as u32)
                 .context("Qwen4 PLE dequant grid overflow")?;
             KernelLaunch::new(gpu, scratch.dequant_k)
                 .grid([dequant_items.div_ceil(256), 1, 1])
@@ -3637,7 +3871,7 @@ mod runtime {
                         .offset(start * QWEN4_PLE_HEADS * PLE_RECORD_BYTES),
                 )
                 .arg_ptr(scratch.scales_dev.offset(start * QWEN4_PLE_HEADS * 4))
-                .arg_ptr(scratch.embedding_dev.offset(start * PLE_EMBED * 2))
+                .arg_ptr(scratch.embedding_dev.offset(start * self.ple_embed * 2))
                 .arg_u32(rows)
                 .launch(stream)
         }
@@ -3663,12 +3897,13 @@ mod runtime {
             let rows = u32::try_from(tokens.len())?;
             let width = self.residual_width();
             let width_u32 = u32::try_from(width)?;
-            let embedding = scratch.embedding_dev.offset(start * PLE_EMBED * 2);
+            let embedding = scratch.embedding_dev.offset(start * self.ple_embed * 2);
             let key = scratch.key_dev.offset(start * width * 2);
-            let value = scratch.value_dev.offset(start * PLE_EMBED * 2);
+            let value = scratch.value_dev.offset(start * self.ple_embed * 2);
             let gated_value = scratch.gated_value_dev.offset(start * width * 4);
             let conv_input = scratch.conv_input_dev.offset(start * width * 4);
             let hyper_rows = hyper.offset(start * width * 2);
+            let ple_embed_u32 = self.ple_embed as u32;
             let project = |weight: &DenseWeight, out: DevicePtr, n: u32| -> Result<()> {
                 match ref_m {
                     None => ops::cublas_bf16_proj_dense(
@@ -3677,7 +3912,7 @@ mod runtime {
                         out,
                         rows,
                         n,
-                        PLE_EMBED as u32,
+                        ple_embed_u32,
                         stream,
                     ),
                     Some(ref_m) => spark_runtime::cublaslt::bf16_gemm_act_weight_t_ref_m(
@@ -3686,14 +3921,14 @@ mod runtime {
                         out.0,
                         rows,
                         n,
-                        PLE_EMBED as u32,
+                        ple_embed_u32,
                         ref_m,
                         stream,
                     ),
                 }
             };
             project(&self.key_proj, key, width_u32)?;
-            project(&self.value_proj, value, PLE_EMBED as u32)?;
+            project(&self.value_proj, value, ple_embed_u32)?;
             if let Some(fused_join) = &scratch.fused {
                 // Chunk-relative taps: the block history commit below is not needed.
                 return self.launch_prefill_fused_join(
@@ -4547,6 +4782,33 @@ mod runtime {
         Ok(std::array::from_fn(|i| {
             i64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().expect("fixed i64 slice"))
         }))
+    }
+
+    fn read_scalar_f32_or_bf16(
+        store: &WeightStore,
+        name: &str,
+        gpu: &dyn GpuBackend,
+    ) -> Result<f32> {
+        let tensor = store.get(name)?;
+        ensure!(
+            tensor.shape.is_empty() || tensor.shape == [1],
+            "{name} must be scalar ([] or [1]), got {:?}",
+            tensor.shape
+        );
+        match tensor.dtype {
+            WeightDtype::FP32 => {
+                let mut bytes = [0u8; 4];
+                gpu.copy_d2h(tensor.ptr, &mut bytes)?;
+                Ok(f32::from_le_bytes(bytes))
+            }
+            WeightDtype::BF16 => {
+                let mut bytes = [0u8; 2];
+                gpu.copy_d2h(tensor.ptr, &mut bytes)?;
+                let bits = u32::from(u16::from_le_bytes(bytes)) << 16;
+                Ok(f32::from_bits(bits))
+            }
+            other => anyhow::bail!("{name} must be FP32 or BF16 scalar, got {other:?}"),
+        }
     }
 
     #[cfg(test)]

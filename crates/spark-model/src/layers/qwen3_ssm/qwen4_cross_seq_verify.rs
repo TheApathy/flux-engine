@@ -2257,8 +2257,8 @@ impl Qwen3SsmLayer {
         let needs_scaled_fp16 = any_scaled_fp16
             || (lazy
                 && use_keep_late
-                && (super::gdn_h_fp16_enabled() || super::gdn_h_fp8_enabled())
-                && n >= super::GDN_H_FP16_MIN_COHORT);
+                && (super::gdn_h_fp16_enabled_for_cohort(n)
+                    || (super::gdn_h_fp8_enabled() && n >= super::GDN_H_FP16_MIN_COHORT)));
         let splitv4_k = if lazy {
             self.qwen4_gdn_verify_fused_lazyfinal_multi_splitv4_k
         } else {

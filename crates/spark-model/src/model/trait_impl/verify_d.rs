@@ -905,31 +905,33 @@ fn is_native_qwen4_dflash_pairing(
     if !config.is_qwen4_exp() || capture_offset != 0 || !capture_mode.is_qwen4_native() {
         return false;
     }
-    atlas_kernels::drafter_profiles_for("qwen3.8-flash-next").any(|profile| {
-        let mode_matches = matches!(
-            (profile.capture_mode, capture_mode),
-            (
-                atlas_kernels::DrafterCaptureMode::Qwen4HyperProjected,
-                atlas_core::config::DflashCaptureMode::Qwen4HyperProjected,
-            ) | (
-                atlas_kernels::DrafterCaptureMode::Qwen4LayerAttnHc,
-                atlas_core::config::DflashCaptureMode::Qwen4LayerAttnHc,
-            ) | (
-                atlas_kernels::DrafterCaptureMode::Qwen4HcMean,
-                atlas_core::config::DflashCaptureMode::Qwen4HcMean,
-            )
-        );
-        mode_matches
-            && profile.drafter.target_layer_ids == Some(capture_layers)
-            && profile.target.hidden_size == Some(config.hidden_size)
-            && profile.target.hidden_size == Some(capture_width)
-            && profile.target.residual_width == Some(config.residual_width())
-            && profile.target.num_layers == Some(config.num_hidden_layers)
-            && profile
-                .target
-                .vocab_sizes
-                .is_some_and(|vocabs| vocabs.contains(&config.vocab_size))
-    })
+    atlas_kernels::drafter_profiles_for("qwen3.8-flash-next")
+        .chain(atlas_kernels::drafter_profiles_for("qwen4-35b-a3b"))
+        .any(|profile| {
+            let mode_matches = matches!(
+                (profile.capture_mode, capture_mode),
+                (
+                    atlas_kernels::DrafterCaptureMode::Qwen4HyperProjected,
+                    atlas_core::config::DflashCaptureMode::Qwen4HyperProjected,
+                ) | (
+                    atlas_kernels::DrafterCaptureMode::Qwen4LayerAttnHc,
+                    atlas_core::config::DflashCaptureMode::Qwen4LayerAttnHc,
+                ) | (
+                    atlas_kernels::DrafterCaptureMode::Qwen4HcMean,
+                    atlas_core::config::DflashCaptureMode::Qwen4HcMean,
+                )
+            );
+            mode_matches
+                && profile.drafter.target_layer_ids == Some(capture_layers)
+                && profile.target.hidden_size == Some(config.hidden_size)
+                && profile.target.hidden_size == Some(capture_width)
+                && profile.target.residual_width == Some(config.residual_width())
+                && profile.target.num_layers == Some(config.num_hidden_layers)
+                && profile
+                    .target
+                    .vocab_sizes
+                    .is_some_and(|vocabs| vocabs.contains(&config.vocab_size))
+        })
 }
 
 impl TransformerModel {
@@ -4116,6 +4118,10 @@ impl TransformerModel {
                 !self.ssm_pool.compact_lazy_h,
                 "Qwen4 row-serial verify (K={k}) requires per-layer H intermediates; \
                  set ATLAS_QWEN4_HYBRID_ALL_K=1 or ATLAS_QWEN4_REPLAY_SSM=0"
+            );
+            anyhow::ensure!(
+                !(layer_type == LayerType::LinearAttention && layer.gdn_seq_lazy_engaged(k)),
+                "Qwen4 row-serial verify (K={k}) cannot engage GDN seq_lazy without populating retain"
             );
             let metadata = ctx.attn_metadata.ok_or_else(|| {
                 anyhow::anyhow!("Qwen4 row-serial verify requires attention metadata (K={k})")

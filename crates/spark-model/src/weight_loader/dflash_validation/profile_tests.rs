@@ -429,6 +429,7 @@ fn only_the_legacy_profiles_pin_an_identity() {
             "qwen3.8-flash-next/native-dflash2",
             "qwen3.8-flash-next/native-v3",
             "qwen3.8-flash-next/pixelml-qwen3dspark",
+            "qwen4-35b-a3b/radixark-qwen4-35b-dflash2-b8",
         ]
     );
 }

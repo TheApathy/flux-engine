@@ -392,7 +392,23 @@ impl Qwen3SsmLayer {
             vd,
             conv_dim,
             stream,
-        )? {
+        )? || (ctx.config.output_gate_type == "sigmoid"
+            && super::qwen4_gdn_fi::try_native_tc_gdn_prefill(
+                ctx.gpu,
+                qkv_base,
+                gate_ptr,
+                out_ptr,
+                ssm_state.h_state,
+                ssm_state.h_is_f16,
+                total,
+                nk,
+                nv,
+                kd,
+                vd,
+                conv_dim,
+                stream,
+            )?)
+        {
         } else if gatecache {
             log_wy32_gatecache_engaged(total);
             let smem_v2 = wy32_gatecache_v2_dynamic_smem_bytes(kd, vd)

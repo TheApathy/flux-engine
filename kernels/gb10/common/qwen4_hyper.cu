@@ -62,6 +62,61 @@ extern "C" __global__ void qwen4_ple_dequant_prefill(
     output[linear] = __float2bfloat16(value);
 }
 
+// Gather 16 sparse FP8 E4M3 PLE n-gram head rows per token directly from
+// 128 GPU-resident shard tables (`[shard_rows, head_dim]` each) into a
+// contiguous `[num_tokens, 16 * head_dim]` BF16 activation matrix.
+// `selections` packs `[num_tokens * 16]` `(shard_idx, row_idx)` u32 pairs.
+extern "C" __global__ void qwen4_ple_gather_fp8_rows(
+    const unsigned long long* __restrict__ shard_ptrs,
+    const unsigned int* __restrict__ selections,
+    float weight_scale,
+    __nv_bfloat16* __restrict__ output,
+    unsigned int num_tokens,
+    unsigned int head_dim) {
+    const unsigned int ple_embed = 16u * head_dim;
+    const unsigned int linear = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int total = num_tokens * ple_embed;
+    if (linear >= total) return;
+    const unsigned int token = linear / ple_embed;
+    const unsigned int rem = linear - token * ple_embed;
+    const unsigned int head = rem / head_dim;
+    const unsigned int dim = rem - head * head_dim;
+    const unsigned int sel_idx = (token * 16u + head) * 2u;
+    const unsigned int shard = __ldg(&selections[sel_idx]);
+    const unsigned int row = __ldg(&selections[sel_idx + 1u]);
+    if (shard >= 128u) return;
+    const unsigned char* base =
+        reinterpret_cast<const unsigned char*>(__ldg(&shard_ptrs[shard]));
+    __nv_fp8_e4m3 raw;
+    *(unsigned char*)&raw =
+        __ldg(&base[(unsigned long long)row * head_dim + dim]);
+    output[linear] = __float2bfloat16((float)raw * weight_scale);
+}
+
+// BF16 resident-table counterpart of `qwen4_ple_gather_fp8_rows`.
+extern "C" __global__ void qwen4_ple_gather_bf16_rows(
+    const unsigned long long* __restrict__ shard_ptrs,
+    const unsigned int* __restrict__ selections,
+    __nv_bfloat16* __restrict__ output,
+    unsigned int num_tokens,
+    unsigned int head_dim) {
+    const unsigned int ple_embed = 16u * head_dim;
+    const unsigned int linear = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned int total = num_tokens * ple_embed;
+    if (linear >= total) return;
+    const unsigned int token = linear / ple_embed;
+    const unsigned int rem = linear - token * ple_embed;
+    const unsigned int head = rem / head_dim;
+    const unsigned int dim = rem - head * head_dim;
+    const unsigned int sel_idx = (token * 16u + head) * 2u;
+    const unsigned int shard = __ldg(&selections[sel_idx]);
+    const unsigned int row = __ldg(&selections[sel_idx + 1u]);
+    if (shard >= 128u) return;
+    const __nv_bfloat16* base =
+        reinterpret_cast<const __nv_bfloat16*>(__ldg(&shard_ptrs[shard]));
+    output[linear] = __ldg(&base[(unsigned long long)row * head_dim + dim]);
+}
+
 __device__ __forceinline__ float warp_sum(float v);
 
 // Complete one-token PLE join. The projection GEMVs are dispatched through

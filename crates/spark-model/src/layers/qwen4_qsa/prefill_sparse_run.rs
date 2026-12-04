@@ -1247,8 +1247,8 @@ impl Qwen4QsaIndexer {
         };
         let gqa_group = local_query_heads / local_kv_heads;
         ensure!(
-            local_query_heads.is_multiple_of(local_kv_heads) && (gqa_group == 12 || gqa_group == 6),
-            "{SELECTOR}: unsupported local GQA ratio {local_query_heads}/{local_kv_heads} (expected 12 or 6)"
+            local_query_heads.is_multiple_of(local_kv_heads) && matches!(gqa_group, 12 | 8 | 6),
+            "{SELECTOR}: unsupported local GQA ratio {local_query_heads}/{local_kv_heads} (expected 12, 8, or 6)"
         );
 
         // Consume `e4m3_out_armed` once for E4M3 chunks so we can decide before
@@ -1393,14 +1393,13 @@ impl Qwen4QsaIndexer {
                     .launch(stream)?;
             }
         }
-        let use_g6 = gqa_group == 6;
-        let attn_threads = if use_g6 {
-            ATTN_THREADS_G6
-        } else {
-            ATTN_THREADS
+        let attn_threads = match gqa_group {
+            6 => ATTN_THREADS_G6,
+            8 => super::prefill_sparse::ATTN_THREADS_G8,
+            _ => ATTN_THREADS,
         };
         let row = (local_query_heads * HEAD_DIM) as u32;
-        if c.e4m3 {
+        if c.e4m3 && gqa_group == 12 {
             ensure!(
                 v2,
                 "{}: requires {}=1",
@@ -1428,11 +1427,13 @@ impl Qwen4QsaIndexer {
             );
         }
         if kv_dtype == KvCacheDtype::Nvfp4 {
-            let nvfp4_kernel = match (use_g6, v2) {
-                (true, true) => k.attn_skip_nvfp4_g6,
-                (true, false) => k.attn_nvfp4_g6,
-                (false, true) => k.attn_skip_nvfp4,
-                (false, false) => k.attn_nvfp4,
+            let nvfp4_kernel = match (gqa_group, v2) {
+                (6, true) => k.attn_skip_nvfp4_g6,
+                (6, false) => k.attn_nvfp4_g6,
+                (8, true) => k.attn_skip_nvfp4_g8,
+                (8, false) => k.attn_nvfp4_g8,
+                (_, true) => k.attn_skip_nvfp4,
+                (_, false) => k.attn_nvfp4,
             };
             ensure!(
                 nvfp4_kernel.0 != 0,
@@ -1462,11 +1463,13 @@ impl Qwen4QsaIndexer {
                 .arg_f32(c.softmax_scale * std::f32::consts::LOG2_E)
                 .launch(stream)?;
         } else {
-            let bf16_kernel = match (use_g6, v2) {
-                (true, true) => k.attn_skip_g6,
-                (true, false) => k.attn_g6,
-                (false, true) => k.attn_skip,
-                (false, false) => k.attn,
+            let bf16_kernel = match (gqa_group, v2) {
+                (6, true) => k.attn_skip_g6,
+                (6, false) => k.attn_g6,
+                (8, true) => k.attn_skip_g8,
+                (8, false) => k.attn_g8,
+                (_, true) => k.attn_skip,
+                (_, false) => k.attn,
             };
             ensure!(
                 bf16_kernel.0 != 0,

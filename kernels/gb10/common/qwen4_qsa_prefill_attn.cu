@@ -822,3 +822,60 @@ extern "C" __global__ void __launch_bounds__(AttnCfg<10, 6>::kThreads, 1)
         q, kc, vc, bt, entries, counts, out, gate, rows, first_pos, q_stride, o_stride,
         gate_stride, page_size, page_stride_bytes, data_section_bytes, tok_stride, scale_log2);
 }
+
+// Qwen4-35B-A3B GQA=8:1 entries (16 Q heads / 2 KV heads = 8 Q heads per KV head).
+extern "C" __global__ void __launch_bounds__(AttnCfg<10, 8>::kThreads, 1)
+    qwen4_qsa_prefill_attn_t10_g8(
+        const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+        const __nv_bfloat16* __restrict__ vc, const int* __restrict__ bt,
+        const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
+        __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ gate,
+        unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
+        unsigned int gate_stride, unsigned int page_size, unsigned long long page_stride,
+        unsigned int tok_stride, float scale_log2) {
+    qsa_prefill_attn<10, false, 8>(q, kc, vc, bt, entries, counts, out, gate, rows, first_pos,
+                                   q_stride, o_stride, gate_stride, page_size, page_stride,
+                                   tok_stride, scale_log2);
+}
+
+extern "C" __global__ void __launch_bounds__(AttnCfg<10, 8>::kThreads, 1)
+    qwen4_qsa_prefill_attn_t10_skip_g8(
+        const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ kc,
+        const __nv_bfloat16* __restrict__ vc, const int* __restrict__ bt,
+        const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
+        __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ gate,
+        unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
+        unsigned int gate_stride, unsigned int page_size, unsigned long long page_stride,
+        unsigned int tok_stride, float scale_log2) {
+    qsa_prefill_attn<10, true, 8>(q, kc, vc, bt, entries, counts, out, gate, rows, first_pos,
+                                  q_stride, o_stride, gate_stride, page_size, page_stride,
+                                  tok_stride, scale_log2);
+}
+
+extern "C" __global__ void __launch_bounds__(AttnCfg<10, 8>::kThreads, 1)
+    qwen4_qsa_prefill_attn_nvfp4_t10_g8(
+        const __nv_bfloat16* __restrict__ q, const unsigned char* __restrict__ kc,
+        const unsigned char* __restrict__ vc, const int* __restrict__ bt,
+        const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
+        __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ gate,
+        unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
+        unsigned int gate_stride, unsigned int page_size, unsigned long long page_stride_bytes,
+        unsigned long long data_section_bytes, unsigned int tok_stride, float scale_log2) {
+    qsa_prefill_attn_nvfp4<10, false, 8>(
+        q, kc, vc, bt, entries, counts, out, gate, rows, first_pos, q_stride, o_stride,
+        gate_stride, page_size, page_stride_bytes, data_section_bytes, tok_stride, scale_log2);
+}
+
+extern "C" __global__ void __launch_bounds__(AttnCfg<10, 8>::kThreads, 1)
+    qwen4_qsa_prefill_attn_nvfp4_t10_skip_g8(
+        const __nv_bfloat16* __restrict__ q, const unsigned char* __restrict__ kc,
+        const unsigned char* __restrict__ vc, const int* __restrict__ bt,
+        const unsigned int* __restrict__ entries, const unsigned int* __restrict__ counts,
+        __nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ gate,
+        unsigned int rows, unsigned int first_pos, unsigned int q_stride, unsigned int o_stride,
+        unsigned int gate_stride, unsigned int page_size, unsigned long long page_stride_bytes,
+        unsigned long long data_section_bytes, unsigned int tok_stride, float scale_log2) {
+    qsa_prefill_attn_nvfp4<10, true, 8>(
+        q, kc, vc, bt, entries, counts, out, gate, rows, first_pos, q_stride, o_stride,
+        gate_stride, page_size, page_stride_bytes, data_section_bytes, tok_stride, scale_log2);
+}

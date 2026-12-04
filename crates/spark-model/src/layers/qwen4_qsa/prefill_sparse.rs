@@ -39,6 +39,7 @@ pub(super) const TILE_ROWS: usize = 10;
 /// Union bound per tile: 512 selected + 1 tail block per row (kernel kCap).
 pub(super) const ATTN_CAP: usize = (TILE_ROWS * (BLOCK_TOPK + 1)).div_ceil(4) * 4;
 pub(super) const ATTN_THREADS: usize = (QUERY_HEADS / KV_HEADS * TILE_ROWS).div_ceil(16) * 32;
+pub(super) const ATTN_THREADS_G8: usize = (8 * TILE_ROWS).div_ceil(16) * 32;
 pub(super) const ATTN_THREADS_G6: usize = (6 * TILE_ROWS).div_ceil(16) * 32;
 pub(super) const ATTN_SMEM: usize = 4 * 32 * HEAD_DIM * 2 + ATTN_CAP * 4;
 pub(super) const SCORE_BATCH_ROWS: usize = 2048;
@@ -289,6 +290,10 @@ pub(super) struct Kernels {
     pub attn_nvfp4_g6: KernelHandle,
     pub attn_skip_g6: KernelHandle,
     pub attn_skip_nvfp4_g6: KernelHandle,
+    pub attn_g8: KernelHandle,
+    pub attn_nvfp4_g8: KernelHandle,
+    pub attn_skip_g8: KernelHandle,
+    pub attn_skip_nvfp4_g8: KernelHandle,
 }
 
 /// Shared-memory tile plan capacity (10 rows share the 4 sink blocks, so union <= 5094 < 5120;
@@ -332,6 +337,26 @@ pub(super) fn kernels(gpu: &dyn GpuBackend) -> Result<&'static Kernels> {
             "qwen4_qsa_prefill_attn",
             "qwen4_qsa_prefill_attn_nvfp4_t10_skip_g6",
         );
+        let attn_g8 = crate::layers::try_kernel(
+            gpu,
+            "qwen4_qsa_prefill_attn",
+            "qwen4_qsa_prefill_attn_t10_g8",
+        );
+        let attn_nvfp4_g8 = crate::layers::try_kernel(
+            gpu,
+            "qwen4_qsa_prefill_attn",
+            "qwen4_qsa_prefill_attn_nvfp4_t10_g8",
+        );
+        let attn_skip_g8 = crate::layers::try_kernel(
+            gpu,
+            "qwen4_qsa_prefill_attn",
+            "qwen4_qsa_prefill_attn_t10_skip_g8",
+        );
+        let attn_skip_nvfp4_g8 = crate::layers::try_kernel(
+            gpu,
+            "qwen4_qsa_prefill_attn",
+            "qwen4_qsa_prefill_attn_nvfp4_t10_skip_g8",
+        );
         let k = Kernels {
             score: load(sel, "qwen4_qsa_prefill_score")?,
             topk: load(sel, "qwen4_qsa_prefill_topk_v2")?,
@@ -346,6 +371,10 @@ pub(super) fn kernels(gpu: &dyn GpuBackend) -> Result<&'static Kernels> {
             attn_nvfp4_g6,
             attn_skip_g6,
             attn_skip_nvfp4_g6,
+            attn_g8,
+            attn_nvfp4_g8,
+            attn_skip_g8,
+            attn_skip_nvfp4_g8,
         };
         for handle in [
             k.attn_nvfp4,
@@ -354,6 +383,10 @@ pub(super) fn kernels(gpu: &dyn GpuBackend) -> Result<&'static Kernels> {
             k.attn_nvfp4_g6,
             k.attn_skip_g6,
             k.attn_skip_nvfp4_g6,
+            k.attn_g8,
+            k.attn_nvfp4_g8,
+            k.attn_skip_g8,
+            k.attn_skip_nvfp4_g8,
         ] {
             if handle.0 != 0 {
                 gpu.set_kernel_max_dynamic_shared_memory(handle, ATTN_SMEM as u32)

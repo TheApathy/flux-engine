@@ -735,16 +735,8 @@ impl Qwen3SsmLayer {
         // Until the remaining defect is found, refuse rather than corrupt.
         // `ATLAS_QWEN4_SSM_PREFILL_ROWWISE=1` is the qualified fast path and is
         // named in the error so the operator has somewhere to go.
-        if qwen4_hyper.is_some() && !exact_rowwise_prefill {
-            let route = if exact_f32_prefill {
-                "batched_f32_sequence"
-            } else {
-                "batched_bf16_wy"
-            };
-            // Only cite the row-window when it actually applies: this route is
-            // measured wrong even at k=25, which is inside 4..=32, so claiming
-            // the window as the cause there would be a false explanation.
-            let window = if exact_f32_prefill && !(4..=32).contains(&num_tokens) {
+        if qwen4_hyper.is_some() && !exact_rowwise_prefill && exact_f32_prefill {
+            let window = if !(4..=32).contains(&num_tokens) {
                 format!(
                     " Its FP32 sequence kernels are additionally used outside \
                      their qualified 4..=32 row window (see exact_flat_ssm_route); \
@@ -754,12 +746,9 @@ impl Qwen3SsmLayer {
                 String::new()
             };
             anyhow::bail!(
-                "Qwen4 batched SSM prefill is unqualified and produces incorrect \
-                 output (route={route}, k={k}): measured to answer a 22-token \
-                 \"what is 2+2\" with unrelated prose.{window} Use \
-                 ATLAS_QWEN4_SSM_PREFILL_ROWWISE=1 — batched everything except the \
-                 recurrence, exact against the per-token oracle, and 2.6x faster — \
-                 or unset ATLAS_QWEN4_SSM_PREFILL_BATCH/_FP32 for the per-token path."
+                "Qwen4 batched_f32_sequence SSM prefill is unqualified (k={k}).{window} \
+                 Unset ATLAS_QWEN4_SSM_PREFILL_FP32 for the batched TC/WY + sigmoid-norm \
+                 prefill route, or set ATLAS_QWEN4_SSM_PREFILL_ROWWISE=1."
             );
         }
 
@@ -897,23 +886,19 @@ impl Qwen3SsmLayer {
                     let gates_w = gates_buf.offset(win.gate_beta_byte_offset);
                     let gdn_out_w = gdn_out_buf.offset(win.output_byte_offset);
 
-                    let conv_fast_used = if qwen4_hyper.is_none() {
-                        self.try_prefill_conv1d_l2norm_fast(
-                            ssm_state,
-                            deinterleaved_w,
-                            conv_out_w,
-                            win_k,
-                            conv_dim as u32,
-                            (key_dim * 2) as u32,
-                            kd as u32,
-                            d_conv as u32,
-                            qkvz_size as u32,
-                            ctx,
-                            stream,
-                        )?
-                    } else {
-                        false
-                    };
+                    let conv_fast_used = self.try_prefill_conv1d_l2norm_fast(
+                        ssm_state,
+                        deinterleaved_w,
+                        conv_out_w,
+                        win_k,
+                        conv_dim as u32,
+                        (key_dim * 2) as u32,
+                        kd as u32,
+                        d_conv as u32,
+                        qkvz_size as u32,
+                        ctx,
+                        stream,
+                    )?;
                     if !conv_fast_used {
                         ops::conv1d_update_prefill(
                             ctx.gpu,
@@ -960,23 +945,19 @@ impl Qwen3SsmLayer {
                     None
                 };
             } else {
-                let conv_fast_used = if qwen4_hyper.is_none() {
-                    self.try_prefill_conv1d_l2norm_fast(
-                        ssm_state,
-                        deinterleaved,
-                        conv_out_buf,
-                        k,
-                        conv_dim as u32,
-                        (key_dim * 2) as u32,
-                        kd as u32,
-                        d_conv as u32,
-                        qkvz_size as u32,
-                        ctx,
-                        stream,
-                    )?
-                } else {
-                    false
-                };
+                let conv_fast_used = self.try_prefill_conv1d_l2norm_fast(
+                    ssm_state,
+                    deinterleaved,
+                    conv_out_buf,
+                    k,
+                    conv_dim as u32,
+                    (key_dim * 2) as u32,
+                    kd as u32,
+                    d_conv as u32,
+                    qkvz_size as u32,
+                    ctx,
+                    stream,
+                )?;
                 if conv_fast_used {
                     prof!("conv1d+l2_norm_fast", t0);
                     t0 = if ctx.profile {
@@ -1094,6 +1075,24 @@ impl Qwen3SsmLayer {
                     stream,
                 )? {
                     __gdn_path = "fi_bf16";
+                } else if ctx.config.output_gate_type == "sigmoid"
+                    && super::qwen4_gdn_fi::try_native_tc_gdn_prefill(
+                        ctx.gpu,
+                        conv_out_buf,
+                        gates_buf,
+                        gdn_out_buf,
+                        ssm_state.h_state,
+                        ssm_state.h_is_f16,
+                        k,
+                        nk,
+                        nv,
+                        kd,
+                        vd,
+                        conv_dim,
+                        stream,
+                    )?
+                {
+                    __gdn_path = "native_tc_bf16";
                 } else if gatecache {
                     __gdn_path = "wy32_gatecache";
                     let smem_v1 = super::trait_prefill_gdn::wy32_dynamic_smem_bytes(kd, vd, true)
@@ -1312,21 +1311,40 @@ impl Qwen3SsmLayer {
             }
 
             // ── 9. Gated RMS norm (batched: all tokens × heads in one launch) ──
-            ops::gated_rms_norm_prefill(
-                ctx.gpu,
-                self.gated_rms_norm_prefill_k,
-                gdn_out_buf,
-                z_base,
-                &self.ssm.norm,
-                normed_out_buf,
-                nv as u32,
-                vd as u32,
-                eps,
-                k,
-                value_dim as u32,
-                qkvz_size as u32,
-                stream,
-            )?;
+            if ctx.config.output_gate_type == "sigmoid" {
+                let norm_sig_k = ctx
+                    .gpu
+                    .kernel("qwen4_gdn_fi_glue", "qwen4_gated_rms_norm_bf16in_multi_seq")?;
+                KernelLaunch::new(ctx.gpu, norm_sig_k)
+                    .grid([nv as u32, k, 1])
+                    .block([vd.min(1024) as u32, 1, 1])
+                    .arg_ptr(gdn_out_buf)
+                    .arg_ptr(z_base)
+                    .arg_ptr(self.ssm.norm.weight)
+                    .arg_ptr(normed_out_buf)
+                    .arg_u32(vd as u32)
+                    .arg_f32(eps)
+                    .arg_u32(value_dim as u32)
+                    .arg_u32(qkvz_size as u32)
+                    .arg_u32(value_dim as u32)
+                    .launch(stream)?;
+            } else {
+                ops::gated_rms_norm_prefill(
+                    ctx.gpu,
+                    self.gated_rms_norm_prefill_k,
+                    gdn_out_buf,
+                    z_base,
+                    &self.ssm.norm,
+                    normed_out_buf,
+                    nv as u32,
+                    vd as u32,
+                    eps,
+                    k,
+                    value_dim as u32,
+                    qkvz_size as u32,
+                    stream,
+                )?;
+            }
             prof!("gated_rms_norm", t0);
             t0 = if ctx.profile {
                 ctx.gpu.synchronize(stream)?;

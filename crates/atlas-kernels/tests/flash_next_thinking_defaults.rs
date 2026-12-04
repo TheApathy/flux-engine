@@ -99,7 +99,9 @@ fn no_other_model_opts_into_the_answer_reserve() {
     for entry in std::fs::read_dir(&gb10).unwrap() {
         let dir = entry.unwrap().path();
         let model = dir.file_name().unwrap().to_string_lossy().into_owned();
-        if model == "qwen3.8-flash-next" || !dir.join("MODEL.toml").exists() {
+        if matches!(model.as_str(), "qwen3.8-flash-next" | "qwen4-35b-a3b")
+            || !dir.join("MODEL.toml").exists()
+        {
             continue;
         }
         assert_eq!(

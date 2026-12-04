@@ -32,6 +32,7 @@ flux_autodetect = _load_flux_autodetect()
 # find_companion_drafter's hard-coded tuple before the table.
 LEGACY_COMPANION_TARGETS = {
     "qwen3.8-flash-next",
+    "qwen4-35b-a3b",
     "qwen3.8-27b",
     "qwen3.6-27b",
     "qwen3.5-27b",

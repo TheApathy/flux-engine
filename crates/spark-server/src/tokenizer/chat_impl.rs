@@ -20,19 +20,41 @@ fn qwen38_reasoning_effort(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// Normalize OpenAI-style effort names to Qwen4's checkpoint vocabulary
+/// (`xhigh | high | low | off`).
+fn qwen4_reasoning_effort(effort: &str) -> Option<&'static str> {
+    match effort {
+        "xhigh" | "max" => Some("xhigh"),
+        "high" | "medium" => Some("high"),
+        "low" | "minimal" => Some("low"),
+        "off" | "none" => Some("off"),
+        _ => None,
+    }
+}
+
 fn has_native_qwen_xml_tool_template(model_type: &str, template: &str) -> bool {
     model_type == "qwen4_exp"
-        && template.contains("if tools and tools is iterable")
         && template.contains("<tool_call>")
-        && template.contains("<function=example_function_name>")
+        && ((template.contains("if tools and tools is iterable")
+            && template.contains("<function=example_function_name>"))
+            || (template.contains("render_tools(tools)")
+                && template.contains("<function={function-name}>")))
 }
 
 impl ChatTokenizer {
-    // The Jinja-template override directory constant is defined and used
-    // in `tokenizer/jinja_helpers.rs` as `TEMPLATE_OVERRIDE_DIR`
-    // (`pub(super) const ...`). The duplicate associated constant here was
-    // dead code — kept the helper-module version as the single source of
-    // truth.
+    /// Resolve `tokenizer.json` at checkpoint root or inside `tokenizer-compat/`
+    /// (used by Qwen4 checkpoints that ship `tiktoken.model` at root).
+    pub(crate) fn resolve_tokenizer_json_path(model_dir: &Path) -> std::path::PathBuf {
+        let primary = model_dir.join("tokenizer.json");
+        if primary.exists() {
+            return primary;
+        }
+        let compat = model_dir.join("tokenizer-compat/tokenizer.json");
+        if compat.exists() {
+            return compat;
+        }
+        primary
+    }
 
     pub fn from_model_dir(
         model_dir: &Path,
@@ -41,7 +63,7 @@ impl ChatTokenizer {
         model_type: &str,
         repo_root: Option<&Path>,
     ) -> Result<Self> {
-        let tokenizer_path = model_dir.join("tokenizer.json");
+        let tokenizer_path = Self::resolve_tokenizer_json_path(model_dir);
         let mut tokenizer = Tokenizer::from_file(&tokenizer_path)
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
         tokenizer
@@ -56,6 +78,8 @@ impl ChatTokenizer {
             checkpoint_tmpl,
             supports_thinking,
         );
+        let qwen4_reasoning_effort =
+            super::jinja_helpers::has_qwen4_reasoning_effort_contract(&chat_template);
         let jinja_env = super::jinja_helpers::build_jinja_env(&chat_template)?;
 
         // Load OpenAI-variant template if it exists (jinja-templates/openai/{model_type}.jinja).
@@ -94,6 +118,7 @@ impl ChatTokenizer {
             jinja_env,
             openai_jinja_env,
             qwen38_reasoning_effort,
+            qwen4_reasoning_effort,
             native_qwen_xml_tools,
             bos_token,
             eos_token,
@@ -220,10 +245,69 @@ impl ChatTokenizer {
         self.native_qwen_xml_tools
     }
 
-    /// Whether the request's reasoning effort reaches the template as the
-    /// Qwen3.8 `xhigh | medium | low` vocabulary (dense Qwen3.8, Flash-Next).
+    /// Whether the request's reasoning effort reaches the template as a native
+    /// Qwen3.8 (`xhigh | medium | low`) or Qwen4 (`xhigh | high | low | off`)
+    /// template variable rather than a server-side token cap.
     pub fn renders_qwen38_reasoning_effort(&self) -> bool {
-        self.qwen38_reasoning_effort
+        self.qwen38_reasoning_effort || self.qwen4_reasoning_effort
+    }
+
+    fn resolve_reasoning_effort(
+        &self,
+        enable_thinking: bool,
+        requested_reasoning_effort: Option<&str>,
+    ) -> minijinja::Value {
+        if enable_thinking {
+            if self.qwen4_reasoning_effort {
+                if let Some(effort) = requested_reasoning_effort {
+                    match qwen4_reasoning_effort(effort) {
+                        // Guard against conflicting `enable_thinking=true` + `off`
+                        // raising inside the Qwen4 Jinja template; let it default.
+                        Some("off") | None => minijinja::Value::UNDEFINED,
+                        Some(mapped) => minijinja::Value::from(mapped),
+                    }
+                } else {
+                    match std::env::var("ATLAS_REASONING_EFFORT") {
+                        Ok(v) if !v.is_empty() => qwen4_reasoning_effort(&v)
+                            .filter(|&e| e != "off")
+                            .map(minijinja::Value::from)
+                            .unwrap_or(minijinja::Value::UNDEFINED),
+                        _ => minijinja::Value::UNDEFINED,
+                    }
+                }
+            } else if self.qwen38_reasoning_effort
+                && let Some(effort) = requested_reasoning_effort
+            {
+                qwen38_reasoning_effort(effort)
+                    .map(minijinja::Value::from)
+                    .unwrap_or(minijinja::Value::UNDEFINED)
+            } else if let Some(effort) = requested_reasoning_effort {
+                // Mistral's template strictly raises on values outside `['none', 'high']`;
+                // leave undefined so it defaults to `"high"` when enabled. Other templates
+                // (e.g. `glm5_next.jinja`) accept OpenAI effort strings directly.
+                if self
+                    .chat_template
+                    .contains("reasoning_effort must be either")
+                    && effort != "high"
+                    && effort != "none"
+                {
+                    minijinja::Value::UNDEFINED
+                } else {
+                    minijinja::Value::from(effort)
+                }
+            } else {
+                match std::env::var("ATLAS_REASONING_EFFORT") {
+                    Ok(v) if !v.is_empty() => v.into(),
+                    _ => minijinja::Value::UNDEFINED,
+                }
+            }
+        } else if self.qwen4_reasoning_effort {
+            // Qwen4 validates `reasoning_effort not in ('xhigh', 'high', 'low', 'off')`
+            // even when `enable_thinking == false`, so `"none"` would raise.
+            "off".into()
+        } else {
+            "none".into()
+        }
     }
 
     /// Create a stateful streaming decoder wrapper. Each `step(token_id)` returns
@@ -314,36 +398,8 @@ impl ChatTokenizer {
         // A request-scoped effort takes precedence for Qwen3.8. Other model
         // families retain the established ATLAS_REASONING_EFFORT behavior
         // because their accepted effort vocabularies differ.
-        let reasoning_effort: minijinja::Value = if enable_thinking {
-            if self.qwen38_reasoning_effort
-                && let Some(effort) = requested_reasoning_effort
-            {
-                qwen38_reasoning_effort(effort)
-                    .map(minijinja::Value::from)
-                    .unwrap_or(minijinja::Value::UNDEFINED)
-            } else if let Some(effort) = requested_reasoning_effort {
-                // Mistral's template strictly raises on values outside `['none', 'high']`;
-                // leave undefined so it defaults to `"high"` when enabled. Other templates
-                // (e.g. `glm5_next.jinja`) accept OpenAI effort strings directly.
-                if self
-                    .chat_template
-                    .contains("reasoning_effort must be either")
-                    && effort != "high"
-                    && effort != "none"
-                {
-                    minijinja::Value::UNDEFINED
-                } else {
-                    minijinja::Value::from(effort)
-                }
-            } else {
-                match std::env::var("ATLAS_REASONING_EFFORT") {
-                    Ok(v) if !v.is_empty() => v.into(),
-                    _ => minijinja::Value::UNDEFINED,
-                }
-            }
-        } else {
-            "none".into()
-        };
+        let reasoning_effort =
+            self.resolve_reasoning_effort(enable_thinking, requested_reasoning_effort);
         let preserve_thinking = preserve_thinking
             .map(minijinja::Value::from)
             .unwrap_or(minijinja::Value::UNDEFINED);
@@ -477,33 +533,8 @@ impl ChatTokenizer {
                 .map(minijinja::Value::from_serialize);
             // Same fix as apply_chat_template_jinja above: undefined lets each
             // template apply its own default. Hardcoding "high" 400s on Qwen3.8.
-            let reasoning_effort: minijinja::Value = if enable_thinking {
-                if self.qwen38_reasoning_effort
-                    && let Some(effort) = requested_reasoning_effort
-                {
-                    qwen38_reasoning_effort(effort)
-                        .map(minijinja::Value::from)
-                        .unwrap_or(minijinja::Value::UNDEFINED)
-                } else if let Some(effort) = requested_reasoning_effort {
-                    if self
-                        .chat_template
-                        .contains("reasoning_effort must be either")
-                        && effort != "high"
-                        && effort != "none"
-                    {
-                        minijinja::Value::UNDEFINED
-                    } else {
-                        minijinja::Value::from(effort)
-                    }
-                } else {
-                    match std::env::var("ATLAS_REASONING_EFFORT") {
-                        Ok(v) if !v.is_empty() => v.into(),
-                        _ => minijinja::Value::UNDEFINED,
-                    }
-                }
-            } else {
-                "none".into()
-            };
+            let reasoning_effort =
+                self.resolve_reasoning_effort(enable_thinking, requested_reasoning_effort);
             let preserve_thinking = preserve_thinking
                 .map(minijinja::Value::from)
                 .unwrap_or(minijinja::Value::UNDEFINED);

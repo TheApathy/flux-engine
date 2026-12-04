@@ -1244,7 +1244,7 @@ pub(crate) fn init_rest_store(model_dir: &std::path::Path) -> Result<()> {
     }
     // The same file `ChatTokenizer::from_model_dir` loads, so the
     // fingerprint is taken over the bytes actually in use.
-    let tokenizer_path = model_dir.join("tokenizer.json");
+    let tokenizer_path = crate::tokenizer::ChatTokenizer::resolve_tokenizer_json_path(model_dir);
     let tokenizer_json = std::fs::read(&tokenizer_path).with_context(|| {
         format!(
             "ATLAS_REST_STORE is set but {} could not be read to validate the store",

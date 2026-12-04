@@ -551,41 +551,92 @@ impl Qwen3AttentionLayer {
         let attn_out = ctx.buffers.attn_output();
         let inv_sqrt_d = self.effective_attn_scale(hd);
         let gate_base = qg_out.offset(q_dim * bf16);
-        let gate_fused = match gate_fused_route {
-            Qwen38PrefillAttnGateRoute::Complete => {
-                ops::prefill_attention_64_gate_fused(
+        let qsa_sparse = meta.num_seqs == 1
+            && self.mla.is_none()
+            && self.qsa_sparse_prefill_selected(0, num_tokens)?;
+        let mut kv_written_early = false;
+        if qsa_sparse {
+            let write_start = kv_write_start;
+            let write_count = num_tokens.saturating_sub(write_start);
+            if write_count > 0 {
+                let k_offset = write_start * kv_dim * bf16;
+                let v_offset = write_start * kv_dim * bf16;
+                let slot_offset = write_start * 8;
+                self.write_kv_cache(
                     ctx.gpu,
-                    self.prefill_attn_64_gate_fused_k,
-                    q_contiguous,
-                    k_contiguous,
-                    v_contiguous,
-                    attn_out,
-                    gate_base,
-                    n,
-                    1,
-                    nq,
+                    k_contiguous.offset(k_offset),
+                    v_contiguous.offset(v_offset),
+                    kv_cache,
+                    meta.slot.offset(slot_offset),
+                    write_count as u32,
                     nkv,
                     hd,
-                    inv_sqrt_d,
-                    true,
-                    self.sliding_window.unwrap_or(0),
-                    q_proj_dim as u32,
+                    bs as u32,
+                    nkv * hd,
+                    nkv * hd,
                     stream,
-                )
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "fused flash_attn_64+gate failed: n={n} nq={nq} nkv={nkv} hd={hd}: {e}"
-                    )
-                })?;
-                mark_qwen38_prefill_attn_gate_engaged();
-                true
+                    ctx.graph_capture,
+                )?;
             }
-            Qwen38PrefillAttnGateRoute::Missing => unreachable!(
-                "missing fused attention dependencies were rejected before cache mutation"
-            ),
-            Qwen38PrefillAttnGateRoute::Disabled | Qwen38PrefillAttnGateRoute::Ineligible => false,
+            kv_written_early = true;
+            self.prefill_qsa_sparse_split(
+                normed,
+                q_contiguous,
+                q_dim,
+                gate_base,
+                q_proj_dim,
+                attn_out,
+                q_dim,
+                num_tokens,
+                0,
+                kv_cache,
+                ctx,
+                stream,
+            )?;
+        }
+        let gate_fused = if qsa_sparse {
+            true
+        } else {
+            match gate_fused_route {
+                Qwen38PrefillAttnGateRoute::Complete => {
+                    ops::prefill_attention_64_gate_fused(
+                        ctx.gpu,
+                        self.prefill_attn_64_gate_fused_k,
+                        q_contiguous,
+                        k_contiguous,
+                        v_contiguous,
+                        attn_out,
+                        gate_base,
+                        n,
+                        1,
+                        nq,
+                        nkv,
+                        hd,
+                        inv_sqrt_d,
+                        true,
+                        self.sliding_window.unwrap_or(0),
+                        q_proj_dim as u32,
+                        stream,
+                    )
+                    .map_err(|e| {
+                        anyhow::anyhow!(
+                            "fused flash_attn_64+gate failed: n={n} nq={nq} nkv={nkv} hd={hd}: {e}"
+                        )
+                    })?;
+                    mark_qwen38_prefill_attn_gate_engaged();
+                    true
+                }
+                Qwen38PrefillAttnGateRoute::Missing => unreachable!(
+                    "missing fused attention dependencies were rejected before cache mutation"
+                ),
+                Qwen38PrefillAttnGateRoute::Disabled | Qwen38PrefillAttnGateRoute::Ineligible => {
+                    false
+                }
+            }
         };
-        let mut attn_label = if gate_fused {
+        let mut attn_label = if qsa_sparse {
+            "qsa_sparse_prefill+sigmoid_gate"
+        } else if gate_fused {
             "flash_attn_64+sigmoid_gate"
         } else {
             "flash_attn_64"
@@ -673,7 +724,7 @@ impl Qwen3AttentionLayer {
         // ── 8. Write K/V to paged cache (after contiguous Flash Attention) ──
         let write_start = kv_write_start;
         let write_count = num_tokens.saturating_sub(write_start);
-        if write_count > 0 {
+        if write_count > 0 && !kv_written_early {
             let k_offset = write_start * kv_dim * bf16;
             let v_offset = write_start * kv_dim * bf16;
             let slot_offset = write_start * 8;

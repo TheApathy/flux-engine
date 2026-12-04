@@ -18,6 +18,7 @@ use crate::layers::qwen4_qsa::Qwen4QsaIndexer;
 
 static ATTN_PREFILL_BATCH: OnceLock<bool> = OnceLock::new();
 static QSA_PREFILL_GEMM: OnceLock<bool> = OnceLock::new();
+static PREFILL_QSA_TILE: OnceLock<bool> = OnceLock::new();
 static ATTN_PREFILL_HYBRID_OFF: OnceLock<bool> = OnceLock::new();
 static HYPER_PREFILL_GEMM: OnceLock<bool> = OnceLock::new();
 
@@ -210,6 +211,39 @@ impl Qwen3AttentionLayer {
                         ctx.gpu,
                         stream,
                     )?;
+                } else if env_eq_cached(&PREFILL_QSA_TILE, "ATLAS_QWEN4_PREFILL_QSA_TILE", "1")
+                    && base_meta.num_seqs == 1
+                    && seq_len_start.is_multiple_of(4)
+                    && num_tokens > 0
+                    && (seq_len_start + num_tokens <= 2048
+                        || self.qsa_sparse_prefill_selected(seq_len_start, num_tokens)?)
+                {
+                    let tile_cap = crate::layers::qwen4_prefill_moe::max_chunk_rows().max(2048);
+                    let mut off = 0usize;
+                    while off < num_tokens {
+                        let tile_n = (num_tokens - off).min(tile_cap);
+                        let tile_meta = crate::layer::AttnMetadataDev {
+                            positions: base_meta.positions.offset(off * 4),
+                            positions_h: base_meta.positions_h.offset(off * 4),
+                            positions_w: base_meta.positions_w.offset(off * 4),
+                            slot: base_meta.slot.offset(off * 8),
+                            ..base_meta
+                        };
+                        qsa.update_prefill_exact_tile(
+                            mixed_attn.offset(off * h * 2),
+                            seq_len_start + off,
+                            tile_n,
+                            kv_cache,
+                            tile_meta,
+                            h as u32,
+                            eps,
+                            ctx.config.rope_theta as f32,
+                            ctx.config.rotary_dim() as u32,
+                            ctx.gpu,
+                            stream,
+                        )?;
+                        off += tile_n;
+                    }
                 } else {
                     for t in 0..num_tokens {
                         let token_meta = crate::layer::AttnMetadataDev {

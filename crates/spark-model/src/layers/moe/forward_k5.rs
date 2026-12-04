@@ -471,10 +471,13 @@ struct Ts4eWorklistKernels {
     dn_tiers: [KernelHandle; 4],
 }
 
-fn ts4e_worklist_kernels(gpu: &dyn GpuBackend) -> Ts4eWorklistKernels {
-    static K: std::sync::OnceLock<Ts4eWorklistKernels> = std::sync::OnceLock::new();
-    *K.get_or_init(|| {
+fn ts4e_worklist_kernels(gpu: &dyn GpuBackend, h: u32, inter: u32) -> Ts4eWorklistKernels {
+    static K_160_40: std::sync::OnceLock<Ts4eWorklistKernels> = std::sync::OnceLock::new();
+    static K_128_32: std::sync::OnceLock<Ts4eWorklistKernels> = std::sync::OnceLock::new();
+    let resolve = || {
         let module = "moe_shared_expert_fused_t";
+        let gu_k16 = h / 16;
+        let dn_k16 = inter / 16;
         let load = |name: &str| gpu.kernel(module, name).unwrap_or(KernelHandle(0));
         Ts4eWorklistKernels {
             gu_wl_r2: load("moe_expert_gate_up_worklist_t_lanes_rows_r2_ts4e"),
@@ -486,19 +489,32 @@ fn ts4e_worklist_kernels(gpu: &dyn GpuBackend) -> Ts4eWorklistKernels {
                 load("moe_expert_gate_up_worklist_t_lanes_rows_r10_ts4e"),
             ],
             gu_t8_tiers: [
-                load("moe_expert_gate_up_worklist_t8_r3_k160_ts4e"),
-                load("moe_expert_gate_up_worklist_t8_r5_k160_ts4e"),
-                load("moe_expert_gate_up_worklist_t8_r8_k160_ts4e"),
+                load(&format!("moe_expert_gate_up_worklist_t8_r3_k{gu_k16}_ts4e")),
+                load(&format!("moe_expert_gate_up_worklist_t8_r5_k{gu_k16}_ts4e")),
+                load(&format!("moe_expert_gate_up_worklist_t8_r8_k{gu_k16}_ts4e")),
                 KernelHandle(0),
             ],
             dn_tiers: [
-                load("moe_expert_down_act_shared_t_lanes_rows_t8_r3_k40_ts4e"),
-                load("moe_expert_down_act_shared_t_lanes_rows_t8_r5_k40_ts4e"),
-                load("moe_expert_down_act_shared_t_lanes_rows_t8_r8_k40_ts4e"),
-                load("moe_expert_down_act_shared_t_lanes_rows_t8_r10_k40_ts4e"),
+                load(&format!(
+                    "moe_expert_down_act_shared_t_lanes_rows_t8_r3_k{dn_k16}_ts4e"
+                )),
+                load(&format!(
+                    "moe_expert_down_act_shared_t_lanes_rows_t8_r5_k{dn_k16}_ts4e"
+                )),
+                load(&format!(
+                    "moe_expert_down_act_shared_t_lanes_rows_t8_r8_k{dn_k16}_ts4e"
+                )),
+                load(&format!(
+                    "moe_expert_down_act_shared_t_lanes_rows_t8_r10_k{dn_k16}_ts4e"
+                )),
             ],
         }
-    })
+    };
+    match (h, inter) {
+        (ops::T_LANES_GATE_UP_T8_K, ops::T_LANES_T8_K) => *K_160_40.get_or_init(resolve),
+        (ops::T_LANES_GATE_UP_T8_K_2048, ops::T_LANES_T8_K_512) => *K_128_32.get_or_init(resolve),
+        _ => resolve(),
+    }
 }
 
 /// The exact unified-layout MoE worklist kernels chunk each distinct expert
@@ -2128,7 +2144,7 @@ impl MoeLayer {
             return false;
         };
         let (gu_ok, dn_ok) = if is_ts4e {
-            let wl = ts4e_worklist_kernels(gpu);
+            let wl = ts4e_worklist_kernels(gpu, h, inter);
             (
                 wl.gu_wl_tiers[gu_t].0 != 0 || wl.gu_t8_tiers[gu_t].0 != 0,
                 wl.dn_tiers[dn_t].0 != 0,
@@ -2215,7 +2231,7 @@ impl MoeLayer {
         };
 
         let use_ts4e = self.routed_scale_layout == RoutedScaleLayout::Ts4e128;
-        let ts4e_wl = use_ts4e.then(|| ts4e_worklist_kernels(ctx.gpu));
+        let ts4e_wl = use_ts4e.then(|| ts4e_worklist_kernels(ctx.gpu, h, inter));
         let max_slots = rows * top_k;
         let e512_k = moe_build_unique_worklist_e512_kernel(ctx.gpu);
         let use_e512 = num_experts <= 512

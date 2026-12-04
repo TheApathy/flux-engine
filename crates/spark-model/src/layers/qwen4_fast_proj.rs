@@ -1366,6 +1366,37 @@ pub(crate) const fn coalesced_nvfp4_batched_verify_shape_eligible(
         && qg.is_none()
 }
 
+/// Short-prefill (`!scope_active`, `1 <= m <= 256`) eligibility for zero-alloc
+/// K-coalesced NVFP4 W4A16 GEMM (`FP32` accumulation, exact 16-element block
+/// scales), avoiding coarse per-tensor FP8 quantization on short reasoning and
+/// chat prompts (`GPQA-Diamond`, `GSM8K`, `MMLU-Pro`) while leaving `>=512`-row
+/// prefill chunks on cached FP8 Tensor Cores.
+#[inline]
+#[must_use]
+pub(crate) const fn coalesced_nvfp4_short_prefill_shape_eligible_with_policy(
+    scope_active: bool,
+    has_prequant_act: bool,
+    enabled: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    ldc: usize,
+    qg: Option<(usize, usize)>,
+    det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
+) -> bool {
+    !det_batch.is_enabled()
+        && !scope_active
+        && !has_prequant_act
+        && enabled
+        && m >= 1
+        && m <= COALESCED_NVFP4_MAX_ROWS
+        && n > 0
+        && k > 0
+        && k.is_multiple_of(32)
+        && ldc == n
+        && qg.is_none()
+}
+
 #[derive(Clone, Copy, Debug)]
 struct W4a16CoalescedV2Kernels {
     n32_m16: KernelHandle,
@@ -2759,6 +2790,23 @@ pub(crate) fn fp8_gemm_ex(
             || (fp8_tensor_scales()
                 && has_cached_weight_tensor(weight, n, k, qg)
                 && fp8_scratch_ready_for_capture(n, m.max(resolve_fp8_pad_m(m, n)), k)));
+    if !prefer_fp8_narrow
+        && coalesced_nvfp4_short_prefill_shape_eligible_with_policy(
+            scope_active,
+            has_prequant_fp8_act(act, m, k, stream),
+            coalesced_nvfp4_dense_enabled(),
+            m,
+            n,
+            k,
+            ldc,
+            qg,
+            det_batch,
+        )
+        && try_coalesced_nvfp4_w4a16_gemm(gpu, act, weight, out, m, n, k, stream)?
+    {
+        let _ = crate::layers::qwen4_fp8_act_amax::take_matching(act, m, k, stream);
+        return Ok(());
+    }
     if !prefer_fp8_narrow
         && coalesced_nvfp4_batched_verify_shape_eligible_with_policy(
             scope_active,
@@ -5032,6 +5080,33 @@ mod tests {
             12_288,
             Some((24, 256))
         ));
+        let det_off = crate::layers::deterministic_batch::DeterministicBatchPolicy::Disabled;
+        let det_on = crate::layers::deterministic_batch::DeterministicBatchPolicy::Enabled;
+        assert!(
+            super::coalesced_nvfp4_short_prefill_shape_eligible_with_policy(
+                false, false, true, 193, 16_384, 2_560, 16_384, None, det_off
+            )
+        );
+        assert!(
+            !super::coalesced_nvfp4_short_prefill_shape_eligible_with_policy(
+                true, false, true, 193, 16_384, 2_560, 16_384, None, det_off
+            )
+        );
+        assert!(
+            !super::coalesced_nvfp4_short_prefill_shape_eligible_with_policy(
+                false, true, true, 193, 16_384, 2_560, 16_384, None, det_off
+            )
+        );
+        assert!(
+            !super::coalesced_nvfp4_short_prefill_shape_eligible_with_policy(
+                false, false, true, 257, 16_384, 2_560, 16_384, None, det_off
+            )
+        );
+        assert!(
+            !super::coalesced_nvfp4_short_prefill_shape_eligible_with_policy(
+                false, false, true, 193, 16_384, 2_560, 16_384, None, det_on
+            )
+        );
         // Empirical GB10 narrow/wide lower crossover: narrow n <= 1024 (moe.router N=512)
         // stays on exact scalar GEMV below 12 rows, while medium/wide n > 1024 (ssm.out /
         // attn.oproj N=2560, plus ssm.qkvz / attn.qkv) engages coalesced/Warp-Split-K NVFP4

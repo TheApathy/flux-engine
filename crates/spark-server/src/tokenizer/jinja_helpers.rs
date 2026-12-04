@@ -90,6 +90,11 @@ fn has_qwen38_reasoning_effort_contract(template: &str) -> bool {
     template.contains("resolved_reasoning_effort") && template.contains("preserve_thinking")
 }
 
+pub(super) fn has_qwen4_reasoning_effort_contract(template: &str) -> bool {
+    template.contains("Supported efforts are xhigh, high, low and off")
+        && template.contains("preserve_thinking")
+}
+
 /// Build a precompiled minijinja Environment from the chat template.
 /// Leaks the template string to 'static — acceptable since one ChatTokenizer
 /// lives for the entire server lifetime.
@@ -351,43 +356,41 @@ pub(super) fn load_openai_template(model_type: &str, repo_root: Option<&Path>) -
         .map(|(raw, _)| convert_python_jinja_to_minijinja(&raw))
 }
 
-/// Load template from tokenizer_config.json in the model directory.
+/// Load template from tokenizer_config.json or standalone chat_template.jinja
+/// in `model_dir` (falling back to `model_dir/tokenizer-compat/` for Qwen4
+/// checkpoints that ship tiktoken at root and HF Jinja compat in a subdir).
 pub(super) fn load_config_template(model_dir: &Path) -> Result<Option<String>> {
-    let config_path = model_dir.join("tokenizer_config.json");
-    if !config_path.exists() {
-        return Ok(None);
-    }
-    let config_json =
-        std::fs::read_to_string(&config_path).context("Failed to read tokenizer_config.json")?;
-    let config: serde_json::Value =
-        serde_json::from_str(&config_json).context("Failed to parse tokenizer_config.json")?;
-    match config.get("chat_template").and_then(|v| v.as_str()) {
-        Some(t) => {
-            let converted = convert_python_jinja_to_minijinja(t);
-            tracing::info!(
-                "Loaded Jinja chat template from tokenizer_config.json ({} chars)",
-                converted.len()
-            );
-            Ok(Some(converted))
-        }
-        None => {
-            // Some models ship chat_template.jinja as a standalone file
-            // (e.g., Nemotron-H Super 120B) instead of embedding it in
-            // tokenizer_config.json.
-            let jinja_path = model_dir.join("chat_template.jinja");
-            if jinja_path.exists() {
-                let raw = std::fs::read_to_string(&jinja_path)
-                    .context("Failed to read chat_template.jinja")?;
-                let converted = convert_python_jinja_to_minijinja(&raw);
+    for candidate_dir in [model_dir, &model_dir.join("tokenizer-compat")] {
+        let config_path = candidate_dir.join("tokenizer_config.json");
+        if config_path.exists() {
+            let config_json = std::fs::read_to_string(&config_path)
+                .with_context(|| format!("Failed to read {}", config_path.display()))?;
+            let config: serde_json::Value = serde_json::from_str(&config_json)
+                .with_context(|| format!("Failed to parse {}", config_path.display()))?;
+            if let Some(t) = config.get("chat_template").and_then(|v| v.as_str()) {
+                let converted = convert_python_jinja_to_minijinja(t);
                 tracing::info!(
-                    "Loaded standalone chat_template.jinja ({} chars)",
+                    "Loaded Jinja chat template from {} ({} chars)",
+                    config_path.display(),
                     converted.len()
                 );
                 return Ok(Some(converted));
             }
-            Ok(None)
+        }
+        let jinja_path = candidate_dir.join("chat_template.jinja");
+        if jinja_path.exists() {
+            let raw = std::fs::read_to_string(&jinja_path)
+                .with_context(|| format!("Failed to read {}", jinja_path.display()))?;
+            let converted = convert_python_jinja_to_minijinja(&raw);
+            tracing::info!(
+                "Loaded standalone {} ({} chars)",
+                jinja_path.display(),
+                converted.len()
+            );
+            return Ok(Some(converted));
         }
     }
+    Ok(None)
 }
 
 /// The `bos_token` string from tokenizer_config.json (plain string or an
@@ -404,13 +407,19 @@ pub(super) fn load_eos_token(model_dir: &Path) -> String {
 }
 
 fn load_config_special_token(model_dir: &Path, key: &str) -> String {
-    let Ok(text) = std::fs::read_to_string(model_dir.join("tokenizer_config.json")) else {
-        return String::new();
-    };
-    let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return String::new();
-    };
-    special_token_from_config(&config, key)
+    for candidate_dir in [model_dir, &model_dir.join("tokenizer-compat")] {
+        let Ok(text) = std::fs::read_to_string(candidate_dir.join("tokenizer_config.json")) else {
+            continue;
+        };
+        let Ok(config) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let tok = special_token_from_config(&config, key);
+        if !tok.is_empty() {
+            return tok;
+        }
+    }
+    String::new()
 }
 
 #[cfg(test)]
@@ -447,6 +456,22 @@ pub(super) fn default_chatml_template(supports_thinking: bool) -> String {
 /// Handles: slice reversal, string methods, etc.
 pub(super) fn convert_python_jinja_to_minijinja(template: &str) -> String {
     let mut t = template.to_string();
+
+    // Strip HuggingFace `{% generation %}` / `{% endgeneration %}` assistant-mask
+    // markers (e.g. Qwen4 `tokenizer-compat/chat_template.jinja`), which carry no
+    // text output during inference rendering and are unknown tags in minijinja.
+    for tag in [
+        "{%- generation -%}",
+        "{%- generation %}",
+        "{% generation -%}",
+        "{% generation %}",
+        "{%- endgeneration -%}",
+        "{%- endgeneration %}",
+        "{% endgeneration -%}",
+        "{% endgeneration %}",
+    ] {
+        t = t.replace(tag, "");
+    }
 
     // messages[::-1] → messages | reverse
     t = t.replace("messages[::-1]", "messages | reverse");

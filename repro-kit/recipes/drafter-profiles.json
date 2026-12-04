@@ -117,6 +117,15 @@
       "qualified": false,
       "launcher_default": false,
       "capture_mode": "residual_slice"
+    },
+    {
+      "target_model": "qwen4-35b-a3b",
+      "name": "radixark-qwen4-35b-dflash2-b8",
+      "kind": "dflash2",
+      "admission": "exact",
+      "qualified": true,
+      "launcher_default": true,
+      "capture_mode": "qwen4_hc_mean"
     }
   ]
 }

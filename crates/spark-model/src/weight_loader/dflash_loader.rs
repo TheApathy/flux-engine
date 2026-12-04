@@ -1153,8 +1153,34 @@ pub fn store_has_markov_head(store: &WeightStore) -> bool {
 /// `BlockDiffusionDraftHead` (layer count, head_dim, vocab_size, the
 /// `target_layer_ids` capture indices).
 pub fn parse_dflash_config(json: &str) -> Result<DflashConfig> {
-    let raw: serde_json::Value =
+    let mut raw: serde_json::Value =
         serde_json::from_str(json).context("Parsing DFlash drafter config.json")?;
+    if let Some(object) = raw.as_object_mut() {
+        if object
+            .get("num_target_layers")
+            .is_some_and(serde_json::Value::is_null)
+        {
+            object.remove("num_target_layers");
+        }
+        if let (Some(scaling), Some(params)) =
+            (object.get("rope_scaling"), object.get("rope_parameters"))
+        {
+            anyhow::ensure!(
+                scaling == params,
+                "DFlash config disagrees between `rope_scaling` and `rope_parameters`"
+            );
+            object.remove("rope_parameters");
+        }
+        if let Some(sub_obj) = object
+            .get_mut("dflash_config")
+            .and_then(serde_json::Value::as_object_mut)
+            && sub_obj
+                .get("num_target_layers")
+                .is_some_and(serde_json::Value::is_null)
+        {
+            sub_obj.remove("num_target_layers");
+        }
+    }
     let root_block_size_explicit = raw
         .as_object()
         .is_some_and(|object| object.contains_key("block_size"));
@@ -2382,5 +2408,67 @@ mod tests {
             }
         }"#;
         assert!(parse_dflash_config(missing_last).is_err());
+    }
+
+    #[test]
+    fn parses_radixark_qwen4_35b_dflash2_null_target_layers_and_dual_rope_blocks() {
+        let raw = r#"{
+            "architectures": ["DFlash2DraftModel"],
+            "model_type": "qwen3",
+            "hidden_size": 2048,
+            "vocab_size": 248320,
+            "draft_vocab_size": 248320,
+            "num_hidden_layers": 5,
+            "tie_word_embeddings": false,
+            "intermediate_size": 6144,
+            "hidden_act": "silu",
+            "rms_norm_eps": 1e-6,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 128,
+            "is_causal": true,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention"
+            ],
+            "sliding_window": 2048,
+            "rope_theta": 10000000,
+            "rope_scaling": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 1.0,
+                "rope_type": "default",
+                "use_fope": false
+            },
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 1.0,
+                "rope_type": "default",
+                "use_fope": false
+            },
+            "block_size": 8,
+            "num_target_layers": null,
+            "dflash_config": {
+                "block_size": 8,
+                "target_layer_ids": [19, 23, 27, 31, 35],
+                "num_target_layers": null,
+                "mask_token_id": 248077,
+                "conv_kernel_size": 2,
+                "conv_group_size": 16,
+                "selector_rank": 256,
+                "selector_top_k": 16,
+                "projector_type": null
+            }
+        }"#;
+        let cfg = parse_dflash_config(raw).expect("RadixArk Qwen4-35B-A3B DFlash2 config");
+        assert!(cfg.is_dflash2());
+        assert!(cfg.is_draft_block_causal());
+        assert_eq!(cfg.num_target_layers, 0);
+        assert_eq!(cfg.resolve_draft_count(None).expect("drafts"), 7);
+        let profile = super::super::dflash_validation::exact_dflash2_profile(&cfg)
+            .expect("matches exact radixark-qwen4-35b-dflash2-b8 profile");
+        assert_eq!(profile.name, "radixark-qwen4-35b-dflash2-b8");
     }
 }

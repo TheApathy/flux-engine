@@ -489,38 +489,46 @@ pub(crate) fn load_moe_qwen35(
                 up_proj: load_bf16_then_nvfp4(&format!("{prefix}.up_proj"), inter, h)?,
                 down_proj: load_bf16_then_nvfp4(&format!("{prefix}.down_proj"), h, inter)?,
             }),
-            Nvfp4Variant::Fp8Dequanted => Ok(ExpertWeight {
-                gate_proj: quantized_from_fp8(
-                    store,
-                    &format!("{prefix}.gate_proj"),
-                    inter,
-                    h,
-                    gpu,
-                    absmax_k,
-                    quantize_k,
-                    stream,
-                )?,
-                up_proj: quantized_from_fp8(
-                    store,
-                    &format!("{prefix}.up_proj"),
-                    inter,
-                    h,
-                    gpu,
-                    absmax_k,
-                    quantize_k,
-                    stream,
-                )?,
-                down_proj: quantized_from_fp8(
-                    store,
-                    &format!("{prefix}.down_proj"),
-                    h,
-                    inter,
-                    gpu,
-                    absmax_k,
-                    quantize_k,
-                    stream,
-                )?,
-            }),
+            Nvfp4Variant::Fp8Dequanted => {
+                let load_and_release =
+                    |proj: &str, out_rows: usize, in_cols: usize| -> Result<QuantizedWeight> {
+                        let proj_prefix = format!("{prefix}.{proj}");
+                        let qw = quantized_from_fp8(
+                            store,
+                            &proj_prefix,
+                            out_rows,
+                            in_cols,
+                            gpu,
+                            absmax_k,
+                            quantize_k,
+                            stream,
+                        )?;
+                        if config.is_qwen4_exp() {
+                            let w_name = format!("{proj_prefix}.weight");
+                            if store.contains(&w_name) {
+                                let (ptr, dtype) = {
+                                    let w = store.get(&w_name)?;
+                                    (w.ptr, w.dtype)
+                                };
+                                store.release_consumed_alias(&w_name, ptr, dtype, gpu)?;
+                            }
+                            let s_name = format!("{proj_prefix}.weight_scale_inv");
+                            if store.contains(&s_name) {
+                                let (ptr, dtype) = {
+                                    let s = store.get(&s_name)?;
+                                    (s.ptr, s.dtype)
+                                };
+                                store.release_consumed_alias(&s_name, ptr, dtype, gpu)?;
+                            }
+                        }
+                        Ok(qw)
+                    };
+                Ok(ExpertWeight {
+                    gate_proj: load_and_release("gate_proj", inter, h)?,
+                    up_proj: load_and_release("up_proj", inter, h)?,
+                    down_proj: load_and_release("down_proj", h, inter)?,
+                })
+            }
             _ => Ok(ExpertWeight {
                 gate_proj: quantized_auto(store, &format!("{prefix}.gate_proj"), gpu, variant)?,
                 up_proj: quantized_auto(store, &format!("{prefix}.up_proj"), gpu, variant)?,

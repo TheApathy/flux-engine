@@ -2941,6 +2941,80 @@ pub(super) fn try_dense_gdn_fi_prefill(
     }
 }
 
+/// Pure shape & state guard for the native clean-room BF16 Tensor-Core Chunk-WY
+/// GDN prefill kernel (`qwen4_gdn_chunk_tc_bf16`).
+#[inline]
+fn native_tc_gdn_shape_eligible(
+    rows: u32,
+    nk: usize,
+    nv: usize,
+    kd: usize,
+    vd: usize,
+    conv_dim: usize,
+    h_is_f16: bool,
+    h_state_non_null: bool,
+) -> bool {
+    usize::try_from(rows).is_ok_and(|r| r > super::qwen4_gdn_fi_policy::SHORT_FALLBACK_MAX_ROWS)
+        && !h_is_f16
+        && h_state_non_null
+        && kd == 128
+        && vd == 128
+        && nk > 0
+        && nv > 0
+        && nv.is_multiple_of(nk)
+        && conv_dim == (nk * 2 + nv) * 128
+}
+
+/// Run the clean-room BF16 Tensor-Core Chunk-WY GDN prefill kernel
+/// (`qwen4_gdn_chunk_tc_bf16`) for general GDN geometries (`kd = vd = 128`,
+/// e.g. `Qwen4-35B-A3B` `nk=16, nv=32, conv_dim=8192`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_native_tc_gdn_prefill(
+    gpu: &dyn GpuBackend,
+    qkv: DevicePtr,
+    gate_beta: DevicePtr,
+    output: DevicePtr,
+    h_state: DevicePtr,
+    h_is_f16: bool,
+    rows: u32,
+    nk: usize,
+    nv: usize,
+    kd: usize,
+    vd: usize,
+    conv_dim: usize,
+    stream: u64,
+) -> Result<bool> {
+    if !native_tc_gdn_enabled()
+        || !native_tc_gdn_shape_eligible(
+            rows,
+            nk,
+            nv,
+            kd,
+            vd,
+            conv_dim,
+            h_is_f16,
+            !h_state.is_null(),
+        )
+    {
+        return Ok(false);
+    }
+    launch_native_tc_chunk(
+        gpu,
+        FiDtype::Bf16,
+        qkv,
+        gate_beta,
+        DevicePtr::NULL,
+        output,
+        h_state,
+        rows as usize,
+        nk as u32,
+        nv as u32,
+        conv_dim as u32,
+        stream,
+    )?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::qwen4_gdn_norm_fp8::{

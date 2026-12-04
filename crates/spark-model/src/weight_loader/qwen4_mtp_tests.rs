@@ -453,3 +453,80 @@ fn checked_packed_offsets_cover_exact_bank_and_reject_overflow() {
     assert!(packed_bf16_expert_offsets(512, 512, 640, 2560).is_err());
     assert!(packed_bf16_expert_offsets(0, 1, usize::MAX, 2).is_err());
 }
+
+#[test]
+fn admits_qwen4_moe_35b_packed_and_official_fp8_expert_banks() {
+    let mut config = exact_config();
+    config.hidden_size = 2_048;
+    config.num_hidden_layers = 40;
+    config.num_attention_heads = 16;
+    config.num_key_value_heads = 2;
+    config.head_dim = 256;
+    config.num_experts = 256;
+    config.num_experts_per_tok = 8;
+    config.moe_intermediate_size = 512;
+    config.shared_expert_intermediate_size = 512;
+    config.hc_count = 4;
+    config.hc_lowrank = 256;
+    config.quantization_config.as_mut().unwrap().quant_algo = "MIXED_PRECISION".into();
+
+    let mut packed_store = fixed_store(&config);
+    add_packed(&mut packed_store, &config);
+    assert_eq!(packed_store.0.len(), 31);
+    assert_eq!(
+        classify_qwen4_mtp_metadata(&packed_store, &config).unwrap(),
+        Some(Qwen4MtpExpertLayout::PackedBf16)
+    );
+
+    let mut bf16_config = config.clone();
+    bf16_config.quantization_config = None;
+    assert_eq!(
+        classify_qwen4_mtp_metadata(&packed_store, &bf16_config).unwrap(),
+        Some(Qwen4MtpExpertLayout::PackedBf16)
+    );
+
+    let mut fp8_config = config;
+    fp8_config.quantization_config = Some(QuantizationConfig {
+        quant_method: "fp8".into(),
+        quant_algo: String::new(),
+        format: String::new(),
+        ignore_modules: Vec::new(),
+        config_groups: Vec::new(),
+    });
+    let mut fp8_store = fixed_store(&fp8_config);
+    for expert in 0..fp8_config.num_experts {
+        for projection in ["gate_proj", "up_proj"] {
+            let p = format!("mtp.layers.0.mlp.experts.{expert}.{projection}");
+            insert(
+                &mut fp8_store,
+                &format!("{p}.weight"),
+                &[512, 2048],
+                WeightDtype::FP8E4M3,
+            );
+            insert(
+                &mut fp8_store,
+                &format!("{p}.weight_scale_inv"),
+                &[4, 16],
+                WeightDtype::FP32,
+            );
+        }
+        let p = format!("mtp.layers.0.mlp.experts.{expert}.down_proj");
+        insert(
+            &mut fp8_store,
+            &format!("{p}.weight"),
+            &[2048, 512],
+            WeightDtype::FP8E4M3,
+        );
+        insert(
+            &mut fp8_store,
+            &format!("{p}.weight_scale_inv"),
+            &[16, 4],
+            WeightDtype::FP32,
+        );
+    }
+    assert_eq!(fp8_store.0.len(), 1_565);
+    assert_eq!(
+        classify_qwen4_mtp_metadata(&fp8_store, &fp8_config).unwrap(),
+        Some(Qwen4MtpExpertLayout::NumberedFp8BlockScaled)
+    );
+}

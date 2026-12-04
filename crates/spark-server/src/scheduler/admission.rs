@@ -344,14 +344,33 @@ fn active_growth_reserve_blocks(
     if watermark == 0 || active.is_empty() || total_blocks == 0 {
         return 0;
     }
-    let any_past_watermark = active
-        .iter()
-        .any(|a| a.seq.seq_len.saturating_add(1) > watermark);
-    if !any_past_watermark {
-        return 0;
-    }
     let watermark_blocks = blocks_for_tokens(watermark, block_size);
-    watermark_blocks.min(total_blocks / 4)
+    let base_reserve = if active
+        .iter()
+        .any(|a| a.seq.seq_len.saturating_add(1) > watermark)
+    {
+        watermark_blocks.min(total_blocks / 4)
+    } else {
+        0
+    };
+    if active.len() < 2 {
+        return base_reserve;
+    }
+    // When multiple active sequences have already grown past `watermark / 2`
+    // while still holding `remaining > watermark` (deep `<think>` cohorts),
+    // reserve their unwatermarked `remaining - watermark` tail so queued long
+    // requests wait cleanly instead of triggering mid-decode `KV_POOL_EXHAUSTED`.
+    let half_watermark = watermark / 2;
+    let multi_tail_blocks = active
+        .iter()
+        .filter(|a| a.seq.seq_len.saturating_add(1) > half_watermark && a.remaining > watermark)
+        .fold(0usize, |acc, a| {
+            acc.saturating_add(blocks_for_tokens(
+                a.remaining.saturating_sub(watermark),
+                block_size,
+            ))
+        });
+    base_reserve.max(multi_tail_blocks.min(total_blocks / 2))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

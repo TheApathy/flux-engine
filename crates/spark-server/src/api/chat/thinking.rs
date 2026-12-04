@@ -135,9 +135,20 @@ pub(super) fn cap_thinking_budget(
         Some(budget) => budget.min(model_ceiling).min(safety_max),
         // A budget the client did not size also keeps answer room, so a large
         // model ceiling cannot spend nearly all of `max_tokens` on reasoning.
-        None => model_ceiling
-            .min(safety_max)
-            .min(omitted_budget_answer_cap(generation_max, answer_reserve)),
+        // Past 40,960 tokens, cap the non-tool 10% safety reserve at
+        // `MAX_PROPORTIONAL_ANSWER_RESERVE` (4,096) so 64K–256K reasoning runs
+        // keep their extra room for `<think>` while still reserving 4,096 tokens
+        // for the final answer.
+        None => {
+            let omitted_safety_max = if tools_active && thinking_in_tools {
+                safety_max
+            } else {
+                safety_max.max(generation_max.saturating_sub(MAX_PROPORTIONAL_ANSWER_RESERVE))
+            };
+            model_ceiling
+                .min(omitted_safety_max)
+                .min(omitted_budget_answer_cap(generation_max, answer_reserve))
+        }
     }
 }
 
@@ -447,9 +458,10 @@ mod tests {
             (16384, 13927, 13927),
             // 15% = 4915, capped at 4096 (was 27853).
             (32768, 28672, 28672),
-            // 15% = 9830, capped at 4096 (was 55706); the unchanged 90%
-            // safety cap (58982) then binds.
-            (65536, 61440, 58982),
+            // 15% = 9830 and 10% = 6554 are both capped at 4096 for omitted
+            // non-tool budgets so 65536 and 131072 keep 61440 and 126976.
+            (65536, 61440, 61440),
+            (131072, 126976, 126976),
         ] {
             assert_eq!(omitted_budget_answer_cap(output, 1024), cap, "cap {output}");
             assert_eq!(

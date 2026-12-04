@@ -1482,6 +1482,11 @@ extern "C" __global__ void __launch_bounds__(T8_THREADS, 3) moe_expert_silu_down
     silu_down_t_lanes_rows_t8_body<5, 40, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ARGS, rows);
 }
 
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3) moe_expert_silu_down_shared_t_lanes_rows_t8_r5_k32(
+    T_LANES_DN_PARAMS, unsigned int rows) {
+    silu_down_t_lanes_rows_t8_body<5, 32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ARGS, rows);
+}
+
 // Eight-threads-per-group K-row gate/up on the unified (transposed) layout
 // (ATLAS_MOE_T_LANES_ROWS_GATE_UP_T8=1).
 // Same 8-thread-per-group register + width-8 shuffle tree and warp-ballot
@@ -1679,6 +1684,11 @@ __device__ __forceinline__ void gate_up_t_lanes_rows_t8_body(T_LANES_GU_PARAMS, 
 extern "C" __global__ void __launch_bounds__(T8_THREADS, 3) moe_expert_gate_up_shared_t_lanes_rows_t8_r5_k160(
     T_LANES_GU_PARAMS, unsigned int rows) {
     gate_up_t_lanes_rows_t8_body<5, 160, T8_OPT, T8_THREADS, 1>(T_LANES_GU_ARGS, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3) moe_expert_gate_up_shared_t_lanes_rows_t8_r5_k128(
+    T_LANES_GU_PARAMS, unsigned int rows) {
+    gate_up_t_lanes_rows_t8_body<5, 128, T8_OPT, T8_THREADS, 1>(T_LANES_GU_ARGS, rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -1990,6 +2000,26 @@ extern "C" __global__ void __launch_bounds__(T8_THREADS, 4) moe_expert_silu_down
     silu_down_t_lanes_t8_body<40, T8_OPT, T8_THREADS, 1, true>(T_LANES_DN_ARGS);
 }
 
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 4) moe_expert_gate_up_shared_t_lanes_t8_k128(
+    T_LANES_GU_PARAMS) {
+    gate_up_t_lanes_t8_body<128, T8_OPT, T8_THREADS, 1>(T_LANES_GU_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 4) moe_expert_silu_down_shared_t_lanes_t8_k32(
+    T_LANES_DN_PARAMS) {
+    silu_down_t_lanes_t8_body<32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 4) moe_expert_gate_up_shared_t_lanes_t8_k128_ts4e(
+    T_LANES_GU_PARAMS) {
+    gate_up_t_lanes_t8_body<128, T8_OPT, T8_THREADS, 1, true>(T_LANES_GU_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 4) moe_expert_silu_down_shared_t_lanes_t8_k32_ts4e(
+    T_LANES_DN_PARAMS) {
+    silu_down_t_lanes_t8_body<32, T8_OPT, T8_THREADS, 1, true>(T_LANES_DN_ARGS);
+}
+
 // ===========================================================================
 // Decode-75 Wave 2 Extensions (Smoking Gun D1 + D4 + Worklist Gate/Up):
 //  1. Complete `t8` 8-thread-per-group warp-shuffle coverage across RMAX={3,5,8}
@@ -2031,6 +2061,30 @@ extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
 moe_expert_silu_down_shared_t_lanes_rows_t8_r8_k40(
     T_LANES_DN_PARAMS, unsigned int rows) {
     silu_down_t_lanes_rows_t8_body<8, 40, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ARGS, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 4)
+moe_expert_gate_up_shared_t_lanes_rows_t8_r3_k128(
+    T_LANES_GU_PARAMS, unsigned int rows) {
+    gate_up_t_lanes_rows_t8_body<3, 128, T8_OPT, T8_THREADS, 1>(T_LANES_GU_ARGS, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 4)
+moe_expert_silu_down_shared_t_lanes_rows_t8_r3_k32(
+    T_LANES_DN_PARAMS, unsigned int rows) {
+    silu_down_t_lanes_rows_t8_body<3, 32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ARGS, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_gate_up_shared_t_lanes_rows_t8_r8_k128(
+    T_LANES_GU_PARAMS, unsigned int rows) {
+    gate_up_t_lanes_rows_t8_body<8, 128, T8_OPT, T8_THREADS, 1>(T_LANES_GU_ARGS, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_silu_down_shared_t_lanes_rows_t8_r8_k32(
+    T_LANES_DN_PARAMS, unsigned int rows) {
+    silu_down_t_lanes_rows_t8_body<8, 32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ARGS, rows);
 }
 
 // Warp-parallel unique-expert worklist compactor for rows <= 40, top_k <= 10 (max_slots <= 400),
@@ -2609,6 +2663,36 @@ moe_expert_gate_up_worklist_t8_r8_k160_ts4e(T_LANES_GU_WL_PARAMS) {
     gate_up_worklist_t8_body<8, 160, T8_OPT, T8_THREADS, 1, true>(T_LANES_GU_WL_ARGS);
 }
 
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3)
+moe_expert_gate_up_worklist_t8_r3_k128(T_LANES_GU_WL_PARAMS) {
+    gate_up_worklist_t8_body<3, 128, T8_OPT, T8_THREADS, 1>(T_LANES_GU_WL_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3)
+moe_expert_gate_up_worklist_t8_r5_k128(T_LANES_GU_WL_PARAMS) {
+    gate_up_worklist_t8_body<5, 128, T8_OPT, T8_THREADS, 1>(T_LANES_GU_WL_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_gate_up_worklist_t8_r8_k128(T_LANES_GU_WL_PARAMS) {
+    gate_up_worklist_t8_body<8, 128, T8_OPT, T8_THREADS, 1>(T_LANES_GU_WL_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3)
+moe_expert_gate_up_worklist_t8_r3_k128_ts4e(T_LANES_GU_WL_PARAMS) {
+    gate_up_worklist_t8_body<3, 128, T8_OPT, T8_THREADS, 1, true>(T_LANES_GU_WL_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3)
+moe_expert_gate_up_worklist_t8_r5_k128_ts4e(T_LANES_GU_WL_PARAMS) {
+    gate_up_worklist_t8_body<5, 128, T8_OPT, T8_THREADS, 1, true>(T_LANES_GU_WL_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_gate_up_worklist_t8_r8_k128_ts4e(T_LANES_GU_WL_PARAMS) {
+    gate_up_worklist_t8_body<8, 128, T8_OPT, T8_THREADS, 1, true>(T_LANES_GU_WL_ARGS);
+}
+
 // Materializes `act_out[i] = (gf / (1 + expf(-gf))) * uf` once per slot so the
 // 40 N-blocks of `silu_down` do not recompute `expf` or re-read `up_out` 40x.
 extern "C" __global__ void __launch_bounds__(256)
@@ -3180,6 +3264,69 @@ moe_expert_down_act_shared_t_lanes_rows_t8_r10_k40_ts4e(
         unique_first_slot, unique_cnt, unique_flat, C,
         sh_act_in, sh_down_t_packed, sh_down_t_scale, sh_down_s2, sh_down_out,
         N, K, top_k, rows);
+}
+
+#define T_LANES_DN_ACT_PARAMS \
+    const float* __restrict__ act_in, \
+    const void* const* __restrict__ packed_t_ptrs, \
+    const void* const* __restrict__ scale_t_ptrs, \
+    const float* __restrict__ scale2_vals, \
+    const unsigned int* __restrict__ expert_indices, \
+    const unsigned int* __restrict__ unique_first_slot, \
+    const unsigned int* __restrict__ unique_cnt, \
+    const unsigned int* __restrict__ unique_flat, \
+    __nv_bfloat16* __restrict__ C, \
+    const float* __restrict__ sh_act_in, \
+    const unsigned char* __restrict__ sh_down_t_packed, \
+    const unsigned char* __restrict__ sh_down_t_scale, \
+    float sh_down_s2, \
+    __nv_bfloat16* __restrict__ sh_down_out, \
+    unsigned int N, unsigned int K, unsigned int top_k, unsigned int rows
+
+#define T_LANES_DN_ACT_ARGS \
+    act_in, packed_t_ptrs, scale_t_ptrs, scale2_vals, expert_indices, \
+    unique_first_slot, unique_cnt, unique_flat, C, \
+    sh_act_in, sh_down_t_packed, sh_down_t_scale, sh_down_s2, sh_down_out, \
+    N, K, top_k, rows
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3)
+moe_expert_down_act_shared_t_lanes_rows_t8_r3_k32(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<3, 32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ACT_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_down_act_shared_t_lanes_rows_t8_r5_k32(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<5, 32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ACT_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_down_act_shared_t_lanes_rows_t8_r8_k32(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<8, 32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ACT_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_down_act_shared_t_lanes_rows_t8_r10_k32(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<10, 32, T8_OPT, T8_THREADS, 1>(T_LANES_DN_ACT_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 3)
+moe_expert_down_act_shared_t_lanes_rows_t8_r3_k32_ts4e(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<3, 32, T8_OPT, T8_THREADS, 1, true>(T_LANES_DN_ACT_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_down_act_shared_t_lanes_rows_t8_r5_k32_ts4e(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<5, 32, T8_OPT, T8_THREADS, 1, true>(T_LANES_DN_ACT_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_down_act_shared_t_lanes_rows_t8_r8_k32_ts4e(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<8, 32, T8_OPT, T8_THREADS, 1, true>(T_LANES_DN_ACT_ARGS);
+}
+
+extern "C" __global__ void __launch_bounds__(T8_THREADS, 2)
+moe_expert_down_act_shared_t_lanes_rows_t8_r10_k32_ts4e(T_LANES_DN_ACT_PARAMS) {
+    down_act_t_lanes_rows_t8_body<10, 32, T8_OPT, T8_THREADS, 1, true>(T_LANES_DN_ACT_ARGS);
 }
 
 #define T_LANES_GU_WL_PARAMS \

@@ -173,9 +173,9 @@ pub const W4A16_EXACT_SW4_MAX_K: u32 = 4096;
 
 /// Widened multi-row chunked shape window admitted in
 /// [`w4a16_gemv_batch_logits_exact_with`] alongside the core wide-N window
-/// (covering mid-width projections such as `ssm_out 2560x6144` up to
-/// `N = 32_768`, `K = 6144`).
-pub const W4A16_EXACT_SW4_CHUNKED_MIN_N: u32 = 2560;
+/// (covering mid-width projections such as Qwen4-35B `ssm_out` / `o_proj`
+/// `2048x4096` and Flash-Next `ssm_out` `2560x6144` up to `N = 32_768`, `K = 6144`).
+pub const W4A16_EXACT_SW4_CHUNKED_MIN_N: u32 = 2048;
 pub const W4A16_EXACT_SW4_CHUNKED_MAX_N: u32 = 32_768;
 pub const W4A16_EXACT_SW4_CHUNKED_MIN_K: u32 = 2048;
 pub const W4A16_EXACT_SW4_CHUNKED_MAX_K: u32 = 6144;
@@ -1088,8 +1088,10 @@ mod sw4_policy_tests {
         assert!(!p(true, false, ExactLmHeadTier::M8, 16_384, 2560));
 
         // Multi-row chunked policy additionally admits mid-width projections
-        // (N in 2560..=32_768, K in 2048..=6144), such as ssm_out 2560x6144,
-        // while still excluding hyper down (N=320) and out-of-window K.
+        // (N in 2048..=32_768, K in 2048..=6144), such as Qwen4-35B ssm_out/o_proj
+        // 2048x4096 and Flash-Next ssm_out 2560x6144, while still excluding
+        // hyper down (N=320) and out-of-window K.
+        assert!(chunked(true, true, ExactLmHeadTier::M8, 2048, 4096));
         assert!(chunked(true, true, ExactLmHeadTier::M8, 2560, 6144));
         assert!(chunked(true, true, ExactLmHeadTier::M8, 248_320, 2560));
         assert!(!chunked(true, true, ExactLmHeadTier::M8, 320, 10_240));

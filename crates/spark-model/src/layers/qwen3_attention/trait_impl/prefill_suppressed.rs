@@ -64,7 +64,7 @@ impl Qwen3AttentionLayer {
                 .copy_h2d_group_on_stream(&[HostToDeviceCopy::new(bytes, seq_lens_base)], stream)?;
         }
 
-        let max_tile = if crate::layers::qwen4_prefill_moe::family_suppressed()
+        let max_tile = if !crate::layers::qwen4_prefill_moe::selected().unwrap_or(true)
             && ctx.ddtree_parent_ids_dev.is_none()
         {
             if crate::layers::qwen4_hybrid_rows(8) {

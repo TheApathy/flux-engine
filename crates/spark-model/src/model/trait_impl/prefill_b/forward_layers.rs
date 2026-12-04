@@ -160,10 +160,11 @@ impl TransformerModel {
             expert_major,
             profile_now,
         )?;
-        let ple_prefill_batch = std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH")
-            .ok()
-            .as_deref()
-            == Some("1");
+        let ple_batch_env = std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH");
+        let ple_prefill_batch = self
+            .qwen4_ple
+            .as_ref()
+            .is_some_and(|ple| ple.prefill_batch_active(ple_batch_env.ok().as_deref()));
         self.pp_stage_enter(hidden, proc_count, stream)?;
         for (i, layer) in self.layers.iter().enumerate() {
             if i == 1

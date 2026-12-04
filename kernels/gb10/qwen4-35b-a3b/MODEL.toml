@@ -1,0 +1,129 @@
+[model]
+name = "qwen4-35b-a3b"
+hf_id = "Qwen/Qwen4-35B-A3B"
+params = "35B+19B PLE"
+active_params = "3B"
+architecture = "Qwen4 MoE Hyperconnection + QSA + GDN + MoE + sparse PLE"
+
+layers_total = 40
+layers_full_attention = 10
+layers_linear_attention = 30
+hidden_dim = 2048
+head_dim = 256
+q_heads = 16
+kv_heads = 2
+v_heads = 32
+experts = 256
+experts_per_token = 8
+vocab_size = 248320
+max_position_embeddings = 262144
+rope_theta = 10000000
+mtp_layers = 1
+
+[[model_types]]
+model_type = "qwen4_exp"
+hidden_size = 2048
+
+[sampling.thinking_text]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.thinking_coding]
+temperature = 1.0
+top_p = 0.95
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.non_thinking]
+temperature = 0.0
+top_p = 0.8
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[sampling.tools]
+temperature = 0.0
+top_p = 0.8
+top_k = 20
+presence_penalty = 0.0
+frequency_penalty = 0.0
+repetition_penalty = 1.0
+min_p = 0.0
+top_n_sigma = 0.0
+
+[behavior]
+tool_call_parser = "qwen3_coder"
+disable_tool_grammar = true
+thinking_default = true
+thinking_in_tools = true
+thinking_sampling_in_tools = true
+honor_eos_inside_thinking = true
+max_thinking_budget = 262144
+thinking_answer_reserve = 0
+default_kv_dtype = "bf16"
+confidence_early_stop = false
+think_loop_min_repeats = 12
+fuzzy_repeat_tolerance_div = 18
+
+# RadixArk SpecForge W=8 DFlash2 drafter for Qwen4-35B-A3B
+# (5L/6144/16Q:2KV/HD128/B8, 5x SWA 2048, taps [19,23,27,31,35], verify K2..=K8).
+[[dflash.profile]]
+name = "radixark-qwen4-35b-dflash2-b8"
+kind = "dflash2"
+admission = "exact"
+qualified = true
+launcher_default = true
+capture_mode = "qwen4_hc_mean"
+verify_k = [2, 8]
+allow_markov = true
+target_hidden_size = 2048
+target_residual_width = 8192
+target_num_layers = 40
+target_vocab_sizes = [248320, 248077]
+architecture = "DFlash2DraftModel"
+model_type = "qwen3"
+hidden_size = 2048
+intermediate_size = 6144
+num_hidden_layers = 5
+num_attention_heads = 16
+num_key_value_heads = 2
+head_dim = 128
+vocab_size = 248320
+draft_vocab_size = 248320
+block_size = 8
+root_block_size_explicit = true
+mask_token_id = 248077
+target_layer_ids = [19, 23, 27, 31, 35]
+conv_kernel_size = 2
+conv_group_size = 16
+selector_rank = 256
+selector_top_k = 16
+layer_types = [
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+    "sliding_attention",
+]
+sliding_window = 2048
+is_causal = true
+tie_word_embeddings = false
+rope_theta = 10000000.0
+rms_norm_eps = 1e-6
+hidden_act = "silu"
+tensor_count = 81
+parameter_count = 395158784
+bare_tensor_names = true

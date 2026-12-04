@@ -142,6 +142,7 @@ class QsaNativeContextLaunchPlanTests(TestCase):
             flux_autodetect.MODEL_PROFILE_DEFAULT_MAX_TOKENS,
             {
                 "qwen3.8-flash-next": 262144,
+                "qwen4-35b-a3b": 262144,
                 "qwen3.8-27b": 262144,
                 "glm5.3-flash": 262144,
                 "deepseek-v4.1": 262144,
@@ -1089,7 +1090,7 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         "ATLAS_CUBLASLT_CACHE": "1",
         "ATLAS_QWEN4_GDN_VERIFY_FUSED": "1",
         "ATLAS_QWEN4_QSA_FUSED_GATE": "1",
-        "ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH": "1",
+        "ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH": "0",
         "ATLAS_CUDA_PDL": "1",
         "ATLAS_CUDA_WFET_SYNC": "1",
         "ATLAS_HISTORY_DRAFTS": "1",

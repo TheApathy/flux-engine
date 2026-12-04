@@ -43,6 +43,9 @@ pub enum Qwen4MtpExpertLayout {
     /// experts; Atlas's W4A16 decode path deliberately does not consume an
     /// activation scale.
     NumberedNvfp4WeightOnly,
+    /// Native HuggingFace block-scaled FP8 (`[128, 128]` `weight` + `weight_scale_inv`),
+    /// as shipped in official Qwen4 FP8 checkpoints (`Qwen/Qwen4-35B-A3B-FP8`).
+    NumberedFp8BlockScaled,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -144,6 +147,53 @@ fn validate_experts<S: MtpMetadataSource + ?Sized>(
 ) -> Result<Qwen4MtpExpertLayout> {
     let h = config.hidden_size;
     let inter = config.moe_intermediate_size;
+    let first_weight = "mtp.layers.0.mlp.experts.0.gate_proj.weight";
+    if store
+        .metadata(first_weight)
+        .is_some_and(|meta| meta.dtype == WeightDtype::FP8E4M3)
+    {
+        ensure!(
+            config
+                .quantization_config
+                .as_ref()
+                .is_some_and(|q| q.quant_method.eq_ignore_ascii_case("fp8")),
+            "Qwen4 MTP block-scaled FP8 experts require quant_method=fp8 metadata"
+        );
+        let gu_scale_shape = [inter.div_ceil(128), h.div_ceil(128)];
+        let down_scale_shape = [h.div_ceil(128), inter.div_ceil(128)];
+        for expert in 0..config.num_experts {
+            for projection in ["gate_proj", "up_proj"] {
+                let p = format!("mtp.layers.0.mlp.experts.{expert}.{projection}");
+                tensor(
+                    store,
+                    &format!("{p}.weight"),
+                    &[inter, h],
+                    WeightDtype::FP8E4M3,
+                )?;
+                tensor(
+                    store,
+                    &format!("{p}.weight_scale_inv"),
+                    &gu_scale_shape,
+                    WeightDtype::FP32,
+                )?;
+            }
+            let p = format!("mtp.layers.0.mlp.experts.{expert}.down_proj");
+            tensor(
+                store,
+                &format!("{p}.weight"),
+                &[h, inter],
+                WeightDtype::FP8E4M3,
+            )?;
+            tensor(
+                store,
+                &format!("{p}.weight_scale_inv"),
+                &down_scale_shape,
+                WeightDtype::FP32,
+            )?;
+        }
+        return Ok(Qwen4MtpExpertLayout::NumberedFp8BlockScaled);
+    }
+
     let first_input_scale = "mtp.layers.0.mlp.experts.0.gate_proj.input_scale";
     let activation_scaled = store.metadata(first_input_scale).is_some();
     for expert in 0..config.num_experts {
@@ -216,35 +266,48 @@ fn validate_exact_flash_next_config(config: &ModelConfig) -> Result<()> {
     let pp = config.pp_world_size.max(1);
     let tp = config.tp_world_size.max(1);
     let kv_tp = config.kv_tp_size();
+    let is_flash_next_125b = config.hidden_size == 2_560
+        && config.num_hidden_layers * pp == 48
+        && config.num_attention_heads * tp == 24
+        && config.num_key_value_heads * kv_tp == 2
+        && config.head_dim == 256
+        && config.num_experts == 512
+        && config.num_experts_per_tok == 10
+        && config.moe_intermediate_size == 640
+        && config.shared_expert_intermediate_size == 640
+        && config.hc_count == 4
+        && config.hc_lowrank == 320;
+    let is_qwen4_moe_35b = config.hidden_size == 2_048
+        && config.num_hidden_layers * pp == 40
+        && config.num_attention_heads * tp == 16
+        && config.num_key_value_heads * kv_tp == 2
+        && config.head_dim == 256
+        && config.num_experts == 256
+        && config.num_experts_per_tok == 8
+        && config.moe_intermediate_size == 512
+        && config.shared_expert_intermediate_size == 512
+        && config.hc_count == 4
+        && config.hc_lowrank == 256;
     ensure!(
         config.is_qwen4_exp()
-            && config.hidden_size == 2_560
-            && config.num_hidden_layers * pp == 48
+            && (is_flash_next_125b || is_qwen4_moe_35b)
             && matches!(config.vocab_size, 248_077 | 248_320)
-            && config.num_attention_heads * tp == 24
-            && config.num_key_value_heads * kv_tp == 2
-            && config.head_dim == 256
-            && config.num_experts == 512
-            && config.num_experts_per_tok == 10
-            && config.moe_intermediate_size == 640
-            && config.shared_expert_intermediate_size == 640
-            && config.hc_count == 4
-            && config.hc_lowrank == 320
             && config.mtp_num_hidden_layers == 1
             && config.indexer_n_heads == 4
             && config.indexer_kv_heads == 1
             && config.indexer_head_dim == 128,
-        "native packed MTP requires the exact Qwen3.8-Flash-Next target geometry"
+        "native packed MTP requires the exact Qwen3.8-Flash-Next or Qwen4-35B-A3B target geometry"
     );
-    let quant = config.quantization_config.as_ref().ok_or_else(|| {
-        anyhow::anyhow!("native packed MTP requires ModelOpt NVFP4 or MIXED_PRECISION metadata")
-    })?;
-    ensure!(
-        quant.quant_method.eq_ignore_ascii_case("modelopt")
+    if let Some(quant) = config.quantization_config.as_ref() {
+        let modelopt_ok = quant.quant_method.eq_ignore_ascii_case("modelopt")
             && (quant.quant_algo.eq_ignore_ascii_case("NVFP4")
-                || quant.quant_algo.eq_ignore_ascii_case("MIXED_PRECISION")),
-        "native packed MTP requires ModelOpt NVFP4 or MIXED_PRECISION metadata"
-    );
+                || quant.quant_algo.eq_ignore_ascii_case("MIXED_PRECISION"));
+        let native_fp8_ok = quant.quant_method.eq_ignore_ascii_case("fp8");
+        ensure!(
+            modelopt_ok || native_fp8_ok,
+            "native Qwen4 MTP requires BF16, native FP8, or ModelOpt NVFP4/MIXED_PRECISION metadata"
+        );
+    }
     Ok(())
 }
 
@@ -293,6 +356,7 @@ pub(crate) fn validate_qwen4_mtp_expert_metadata<S: MtpMetadataSource + ?Sized>(
     let per_expert = match layout {
         Qwen4MtpExpertLayout::NumberedNvfp4 => 12,
         Qwen4MtpExpertLayout::NumberedNvfp4WeightOnly => 9,
+        Qwen4MtpExpertLayout::NumberedFp8BlockScaled => 6,
         Qwen4MtpExpertLayout::PackedBf16 => unreachable!("numbered expert validator"),
     };
     let expected = config
@@ -472,6 +536,7 @@ pub(crate) fn classify_qwen4_mtp_metadata<S: MtpMetadataSource + ?Sized>(
         let per_expert = match layout {
             Qwen4MtpExpertLayout::NumberedNvfp4 => 12,
             Qwen4MtpExpertLayout::NumberedNvfp4WeightOnly => 9,
+            Qwen4MtpExpertLayout::NumberedFp8BlockScaled => 6,
             Qwen4MtpExpertLayout::PackedBf16 => unreachable!("numbered expert validator"),
         };
         let expected = 29usize

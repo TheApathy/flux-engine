@@ -124,8 +124,10 @@ pub(super) fn load_layers(
 
     // Resolve runtime quantization format from the detected on-disk
     // variant. This determines which kernels are used for
-    // decode/prefill/verify.
-    let quant_format = if variant == Nvfp4Variant::Fp8Dequanted {
+    // decode/prefill/verify. Qwen4 checkpoints with FP8 routed experts
+    // (`Qwen/Qwen4-35B-A3B-FP8`) keep QSA/GDN/shared-expert/mHC/PLE in BF16
+    // and run on the Qwen4 NVFP4/BF16 pipeline rather than `native_fp8`.
+    let quant_format = if variant == Nvfp4Variant::Fp8Dequanted && !config.is_qwen4_exp() {
         QuantFormat::Fp8
     } else {
         QuantFormat::Nvfp4
@@ -709,6 +711,7 @@ fn mixed_target_has_consumer(target: &str, format: ModelOptWeightFormat) -> bool
         "mlp.shared_expert.down_proj",
         "mlp.shared_expert.gate_proj",
         "mlp.shared_expert.up_proj",
+        "ple.ple_embedding.ngram_embedding",
     ];
     let nvfp4_layer_suffixes = &[
         "mlp.down_proj",
@@ -986,6 +989,7 @@ mod tests {
         for target in [
             "model.language_model.layers.0.linear_attn.in_proj_qkv",
             "model.language_model.layers.3.self_attn.q_proj",
+            "model.language_model.layers.1.ple.ple_embedding.ngram_embedding",
         ] {
             assert!(
                 mixed_target_has_consumer(target, ModelOptWeightFormat::Fp8),

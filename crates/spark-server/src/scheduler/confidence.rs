@@ -65,10 +65,11 @@ pub const THINK_DEFER_ABS_CEILING: u32 = 2048;
 /// Guaranteed minimum visible-answer runway (in tokens) reserved when
 /// bounding in-fence `</think>` deferral (`LCB/abc400_c` regression fix).
 ///
-/// Reserves `max(256, max_output_tokens / 10)` for `max_output_tokens >= 512`,
-/// and half of `max_output_tokens` (at least 1 when non-zero) for smaller
-/// budgets so short allowances still retain code-fence deferral headroom while
-/// never letting thinking consume 100% of `max_output_tokens`.
+/// Reserves `max(256, min(max_output_tokens / 10, 4096))` for
+/// `max_output_tokens >= 512`, and half of `max_output_tokens` (at least 1
+/// when non-zero) for smaller budgets so short allowances retain code-fence
+/// deferral headroom while large `64K–256K` budgets keep up to `max - 4096`
+/// tokens for `<think>` (matching `thinking::MAX_PROPORTIONAL_ANSWER_RESERVE`).
 #[must_use]
 pub fn min_answer_runway(max_output_tokens: usize) -> usize {
     if max_output_tokens == 0 {
@@ -76,7 +77,7 @@ pub fn min_answer_runway(max_output_tokens: usize) -> usize {
     }
     (max_output_tokens / 2)
         .min(256)
-        .max(max_output_tokens / 10)
+        .max((max_output_tokens / 10).min(4096))
         .max(1)
 }
 

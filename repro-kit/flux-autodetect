@@ -63,6 +63,7 @@ def _passthrough_arity(args, i):
 # thereby override a model's quality profile.
 MODEL_PROFILE_THINKING_BUDGETS = {
     "qwen3.8-flash-next": 262144,
+    "qwen4-35b-a3b": 262144,
     "qwen3.8-27b": 262144,
     "glm5.3-flash": 262144,
     "gemma-4-31b": 262144,
@@ -77,6 +78,7 @@ MODEL_PROFILE_THINKING_BUDGETS = {
 # after the prompt so long prompts never 400.
 MODEL_PROFILE_DEFAULT_MAX_TOKENS = {
     "qwen3.8-flash-next": 262144,
+    "qwen4-35b-a3b": 262144,
     "qwen3.8-27b": 262144,
     "glm5.3-flash": 262144,
     "deepseek-v4.1": 262144,
@@ -770,22 +772,14 @@ def _is_dflash2_drafter(cfg: Dict[str, Any]) -> bool:
     return "dflash2" in archs
 
 
-def _is_qualified_flash_next_dflash2(cfg: Dict[str, Any]) -> bool:
-    """Match the qualified Qwen3.8-Flash-Next incoai-dflash2-b8 DFlash2 geometry.
-
-    Distinguishes the qualified 5L/B8/32Q:8KV incoai-dflash2-b8 checkpoint from
-    unqualified native-v3 (DFlashDraftModel/B16), native-dflash2 (6L/B16), and
-    pixelml-qwen3dspark (Qwen3DSparkModel/B7) drafters so zero-flag discovery
-    never auto-attaches an experimental drafter the engine refuses by default.
-    """
+def _is_qualified_qwen4_dflash2(cfg: Dict[str, Any], kernel_target: str = "qwen3.8-flash-next") -> bool:
+    """Match a qualified Qwen4 DFlash2 companion (`incoai-dflash2-b8` or `radixark-qwen4-35b-dflash2-b8`)."""
     tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
     merged = {**tcfg, **cfg}
     if not _is_dflash2_drafter(merged):
         return False
     dflash_cfg = merged.get("dflash_config") if isinstance(merged.get("dflash_config"), dict) else {}
     hidden_size = int(merged.get("hidden_size") or 0)
-    if hidden_size != 2560:
-        return False
     block_size = int(merged.get("block_size") or dflash_cfg.get("block_size") or 0)
     if block_size != 8:
         return False
@@ -793,11 +787,23 @@ def _is_qualified_flash_next_dflash2(cfg: Dict[str, Any]) -> bool:
     if num_layers is not None and int(num_layers) != 5:
         return False
     t_layers = dflash_cfg.get("target_layer_ids")
-    if t_layers is not None and list(t_layers) != [5, 15, 25, 35, 45]:
-        return False
     if dflash_cfg.get("selector_vocab_size") is not None:
         return False
+    if kernel_target == "qwen4-35b-a3b":
+        if hidden_size != 2048:
+            return False
+        if t_layers is not None and list(t_layers) != [19, 23, 27, 31, 35]:
+            return False
+        return True
+    if hidden_size != 2560:
+        return False
+    if t_layers is not None and list(t_layers) != [5, 15, 25, 35, 45]:
+        return False
     return True
+
+
+def _is_qualified_flash_next_dflash2(cfg: Dict[str, Any]) -> bool:
+    return _is_qualified_qwen4_dflash2(cfg, "qwen3.8-flash-next")
 
 
 # [[dflash.profile]] rows from every kernels/<hw>/*/MODEL.toml, exported by
@@ -897,7 +903,7 @@ def find_companion_drafter(
     req_conc = int(req_conc_raw) if req_conc_raw.isdigit() else 1
     default_profile = launcher_default_drafter_profile(kernel_target)
     flash_next_default_dflash2 = (
-        kernel_target == "qwen3.8-flash-next"
+        kernel_target in ("qwen3.8-flash-next", "qwen4-35b-a3b")
         and default_profile is not None
         and default_profile.get("kind") == "dflash2"
         and req_spec in ("", "dflash", "dflash2")
@@ -935,8 +941,8 @@ def find_companion_drafter(
         if kernel_target != "glm5.3-flash" and "glm" in c_id:
             return
         is_mtp_only = all("mtp" in s.name.lower() for s in st)
-        if kernel_target == "qwen3.8-flash-next":
-            is_qualified_dflash2 = (not is_mtp_only) and _is_qualified_flash_next_dflash2(d_merged)
+        if kernel_target in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
+            is_qualified_dflash2 = (not is_mtp_only) and _is_qualified_qwen4_dflash2(d_merged, kernel_target)
             if req_spec in ("mtp", "native-mtp"):
                 primary_rank = 0 if is_mtp_only else 2
                 sub_rank = 0 if is_mtp_only else (0 if is_qualified_dflash2 else 1)
@@ -1034,6 +1040,19 @@ MODEL_VRAM_PROFILES: Dict[str, Dict[str, Any]] = {
         "kv_kib_per_tok_bf16": 25.61,    # 12 QSA layers BF16 (24.0) + QSA side cache (1.61)
         "kv_kib_per_tok_nvfp4": 14.11,   # 4/12 BF16 + 8/12 NVFP4 (12.50) + QSA side cache (1.61)
         "kv_kib_per_tok_fp8": 17.61,
+        "kv_heads": 2,
+        "is_moe": True,
+        "default_quant": "NVFP4",
+    },
+    "qwen4-35b-a3b": {
+        "weights_gib_1x": 42.5,          # NVFP4 + GPU-resident 19.1 GiB FP8 PLE shards
+        "dflash_gib": 0.8,
+        "scratch_gib": 1.5,
+        "scratch_gib_multi_gpu": 1.5,
+        "scratch_gib_16k_delta": 1.4,
+        "kv_kib_per_tok_bf16": 21.34,    # 10 QSA layers BF16 (20.0) + QSA side cache (1.34)
+        "kv_kib_per_tok_nvfp4": 11.96,
+        "kv_kib_per_tok_fp8": 14.67,
         "kv_heads": 2,
         "is_moe": True,
         "default_quant": "NVFP4",
@@ -2212,11 +2231,25 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
         if drafter:
             kernel_target = "dflash-drafter"
             family = "Speculative Drafter / MTP Checkpoint"
-        elif any(k in mt_l or k in arch_l for k in ("qwen4_exp", "qwen3_8_flash_next", "qwen4exp", "qwen3_8flashnext")) or (
+        elif any(
+            k in mt_l or k in arch_l
+            for k in (
+                "qwen4_moe",
+                "qwen4moe",
+                "qwen4_exp",
+                "qwen3_8_flash_next",
+                "qwen4exp",
+                "qwen3_8flashnext",
+            )
+        ) or (
             hidden_size == 2560 and num_layers == 48 and num_experts >= 256
         ):
-            kernel_target = "qwen3.8-flash-next"
-            family = "Qwen3.8-Flash-Next Hybrid DeltaNet-MoE (QSA / PLE)"
+            if hidden_size == 2048:
+                kernel_target = "qwen4-35b-a3b"
+                family = "Qwen4-35B-A3B Hybrid DeltaNet-MoE (QSA / PLE)"
+            else:
+                kernel_target = "qwen3.8-flash-next"
+                family = "Qwen3.8-Flash-Next Hybrid DeltaNet-MoE (QSA / PLE)"
             binary_key = "primary"
             requires_qwen4_qsa = True
         elif "glm" in mt_l or "glm" in arch_l:
@@ -2328,7 +2361,7 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
             kernel_target = "qwen3.6-35b-a3b"
             family = f"Auto-Mapped ({arch_str})"
             binary_key = "universal" if _safe_is_file(Path(BINARIES["universal"])) else "primary"
-    elif kernel_target == "qwen3.8-flash-next":
+    elif kernel_target in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
         requires_qwen4_qsa = True
 
     profile = MULTI_MODEL_PROFILES.get(kernel_target)
@@ -2418,7 +2451,7 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
     dflash2_auto_max_c = 64 if is_discrete_auto_hw else 16
     default_drafter_row = launcher_default_drafter_profile(kernel_target)
     flash_next_dflash2_auto = (
-        kernel_target == "qwen3.8-flash-next"
+        kernel_target in ("qwen3.8-flash-next", "qwen4-35b-a3b")
         and default_drafter_row is not None
         and default_drafter_row.get("kind") == "dflash2"
         and requested_spec_mode == ""
@@ -2461,7 +2494,7 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
             companion
             and flash_next_dflash2_auto
             and has_in_ckpt_mtp
-            and not _is_qualified_flash_next_dflash2(_read_json(companion / "config.json"))
+            and not _is_qualified_qwen4_dflash2(_read_json(companion / "config.json"), kernel_target)
         ):
             # Only a qualified incoai-dflash2-b8 companion supersedes in-checkpoint Native-MTP
             # during zero-flag auto-discovery; unqualified drafters or external MTP sidecars
@@ -2547,9 +2580,9 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
     # server's parser registry, so valid calls are published as prose.
     qwen_xml_tools = (
         "nemotron" in kernel_target
-        or "qwen3.8-flash-next" in kernel_target
-        or model_type in ("qwen4_exp", "qwen3_8_flash_next")
-        or text_model_type in ("qwen4_exp_text", "qwen3_8_flash_next_text")
+        or kernel_target in ("qwen3.8-flash-next", "qwen4-35b-a3b")
+        or model_type in ("qwen4_exp", "qwen4_moe", "qwen3_8_flash_next")
+        or text_model_type in ("qwen4_exp_text", "qwen4_moe_text", "qwen3_8_flash_next_text")
     )
     tool_call_parser = "qwen3_coder" if qwen_xml_tools else "hermes"
     if profile is not None:
@@ -3231,6 +3264,105 @@ def build_launch_plan(
             for k in list(env_vars.keys()):
                 if "_PLE_" in k or "WEIGHT_CACHE_RESERVE_GB" in k:
                     env_vars.pop(k, None)
+    elif kt == "qwen4-35b-a3b":
+        env_vars.update(
+            {
+                # --- Flash-Next QSA + Resident PLE + Batched Prefill Stack ---
+                "ATLAS_QWEN4_PREFILL_QSA": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_V2": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_PIPE": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_KEY_GEMM": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_TILE": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_PREP_FUSED": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_SCORE_V2": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_FUSED_TOPK": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_IQ_NVFP4": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_IQ_W4A4": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_SCORE_FP8": "1",
+                "ATLAS_QWEN4_PREFILL_QSA_SCORE_BF16": "1",
+                "ATLAS_QWEN4_ATTN_PREFILL_BATCH": "1",
+                "ATLAS_QWEN4_SSM_PREFILL_BATCH": "1",
+                "ATLAS_QWEN4_PREFILL_GDN_TC": "1",
+                "ATLAS_QWEN4_HYPER_PREFILL_GEMM": "1",
+                "ATLAS_PREFILL_CONV_FAST": "1",
+                "ATLAS_NVFP4_MOE_WORKLIST": "1",
+                "ATLAS_QWEN4_PLE_PREFILL_BATCH": "1",
+                "ATLAS_QWEN4_PLE_PREFILL_FUSED": "1",
+                "ATLAS_QWEN4_PLE_VERIFY_BATCH": "1",
+                "ATLAS_PREFILL_KV_ZERO_COALESCE": "1",
+                "ATLAS_PREFILL_LEAN_FINALIZE": "1",
+                "ATLAS_ALLOC_SEQ_ASYNC": "1",
+                # --- Flash-Next Memory Reclamation & Coalesced O_DIRECT Loader ---
+                "ATLAS_FAST_LOAD_DIRECT_IO_TENSOR_CAP": "80000",
+                "FLUX_FAST_LOAD_DIRECT_IO_TENSOR_CAP": "80000",
+                "ATLAS_QWEN4_RELEASE_MXFP8_SOURCES": "1",
+                "ATLAS_QWEN4_RELEASE_BF16_QKVZ": "0",
+                "ATLAS_QWEN4_RELEASE_SPEC_UNUSED": "1",
+                "ATLAS_QWEN4_RELEASE_UNUSED": "1",
+                "ATLAS_SSM_DUMMY_STATE_ONLY": "1",
+                # --- Flash-Next 0-ULP K=2..9 Hybrid Speculative Verify + CUDA Graphs ---
+                "ATLAS_QWEN4_K5_HYBRID": "1",
+                "ATLAS_QWEN4_K4_HYBRID": "1",
+                "ATLAS_QWEN4_HYBRID_ALL_K": "1",
+                "ATLAS_QWEN4_K5_BATCH_ATTN_QKV": "1",
+                "ATLAS_QWEN4_K5_BATCH_CONV": "1",
+                "ATLAS_QWEN4_K5_BATCH_GDN": "1",
+                "ATLAS_QWEN4_K5_BATCH_HYPER": "1",
+                "ATLAS_QWEN4_K5_BATCH_SSM": "1",
+                "ATLAS_QWEN4_K5_NATIVE_MOE": "1",
+                "ATLAS_QWEN4_GDN_VERIFY_FUSED": "1",
+                "ATLAS_SSM_GDN_LAZY": "1",
+                "ATLAS_QWEN4_GDN_COMMIT_NO_MIRROR": "1",
+                "ATLAS_QWEN4_VERIFY_GRAPH": "1",
+                "ATLAS_QWEN4_VERIFY_FAST_HOST": "1",
+                "ATLAS_QWEN4_VERIFY_GNORM_ROWS": "1",
+                "ATLAS_QWEN4_VERIFY_OPROJ_ROWS": "1",
+                "ATLAS_VERIFY_ARGMAX_ROWS": "1",
+                "ATLAS_LM_HEAD_INT8_BLOCK32": "1",
+                # --- Flash-Next QSA + mHC + Lane-Parallel Transposed MoE Decode ---
+                "ATLAS_QWEN4_QSA_FUSED_GATE": "1",
+                "ATLAS_QWEN4_QSA_ATTN_V2": "1",
+                "ATLAS_QWEN4_QSA_GRAPH_SAFE": "1",
+                "ATLAS_QWEN4_QSA_SCORE_V2": "1",
+                "ATLAS_QWEN4_QSA_SELECT_PAR": "1",
+                "ATLAS_QWEN4_QSA_SELECT_V3": "1",
+                "ATLAS_QWEN4_QSA_VERIFY_ROWS": "1",
+                "ATLAS_QWEN4_HC_GEMV_V2": "1",
+                "ATLAS_QWEN4_HC_DUAL_ROWS": "1",
+                "ATLAS_QWEN4_HC_TAIL_ROWS": "1",
+                "ATLAS_UNIFIED_MOE_LAYOUT": "1",
+                "ATLAS_MOE_T_LANES": "1",
+                "ATLAS_MOE_T_LANES_WORKLIST": "1",
+                "ATLAS_MOE_T_LANES_DOWN_T8": "1",
+                "ATLAS_MOE_T_LANES_ROWS_DOWN_T8": "1",
+                "ATLAS_QWEN4_MOE_DEDUP": "1",
+                "ATLAS_QWEN4_MOE_DOWN_ACT": "1",
+                "ATLAS_W4A16_EXACT_ROWPAR": "1",
+                "ATLAS_W4A16_EXACT_SW4": "1",
+                "ATLAS_W4A16_EXACT_SWK": "1",
+                "ATLAS_W4A16_GEMV_RT2": "1",
+                # --- Blackwell SM121a Execution & Speculative Drafter Stack ---
+                "ATLAS_CUDA_PDL": "1",
+                "ATLAS_CUDA_WFET_SYNC": "1",
+                "ATLAS_CUBLASLT_CACHE": "1",
+                "ATLAS_SAMPLER_DEVICE_TOPK": "auto",
+                "ATLAS_SPEC_VERIFY": "gumbel",
+                "ATLAS_DFLASH_ASYNC": "0",
+                "ATLAS_DFLASH_SPEC_CYCLE_V2": "1",
+                "ATLAS_HISTORY_DRAFTS": "1",
+                "ATLAS_MTP_THINK_SPEC": "1",
+                "ATLAS_QWEN4_MTP_CHAIN": "1",
+                "ATLAS_QWEN4_MTP_CONF": "0.6",
+                "ATLAS_QWEN4_MTP_CONF_EARLY": "1",
+                "ATLAS_QWEN4_MTP_BATCH_REPLAY": "1",
+                "ATLAS_QWEN4_MTP_KEEP_LAST_ROW": "1",
+                "ATLAS_QWEN4_MTP_KV_ONLY_REPLAY": "1",
+                "ATLAS_QWEN4_MTP_LASTK_SKIP_INTERMEDIATE": "1",
+                "ATLAS_MTP_LASTK_DEFER": "1",
+                "ATLAS_QWEN4_MTP_UNIFIED_T": "1",
+                "ATLAS_QWEN4_MTP_GRAPH": "1",
+            }
+        )
     elif profile is not None:
         # The model's own recipe replaces the Flash-Next mode env.
         rec_name = profile["recipe_file"]
@@ -3274,6 +3406,8 @@ def build_launch_plan(
     elif hw_sm_family == "gb10-sm121a":
         if kt == "qwen3.8-flash-next" and mode_key in ("auto", "max-prefill", "ultra-prefill"):
             _apply_hw_overlay("flux-gb10-ultra-prefill.env")
+        elif kt == "qwen4-35b-a3b" and mode_key in ("auto", "max-prefill", "ultra-prefill"):
+            env_vars["ATLAS_GB10_FAST_PREFILL"] = "1"
     elif hw_recipe not in ("flux-v9-max-prefill.env", "flux-nextgen-max-prefill-decode.env"):
         _apply_hw_overlay(hw_recipe)
         if hw_sm_family == "blackwell-sm103a":
@@ -4047,7 +4181,7 @@ def build_launch_plan(
         # `=qkpv`) whenever NVFP4 / non-BF16 KV is selected.
         env_vars["ATLAS_QWEN4_PREFILL_QSA_FP8"] = "0"
         env_vars["FLUX_QWEN4_PREFILL_QSA_FP8"] = "0"
-    if discrete_ts4e_enabled and not explicit_ts4e:
+    if discrete_ts4e_enabled and not explicit_ts4e and kt == "qwen3.8-flash-next":
         # Lossless 0-ULP Atlas-TS4E-128 compressed MoE scales reclaim 3.37 GiB / ep_size
         # on discrete GPUs (1x and multi-GPU) for NVFP4 KV, >256K context, or <=100 GiB DFlash2.
         env_vars["ATLAS_MOE_SCALE_TS4E"] = "1"
@@ -4111,8 +4245,13 @@ def build_launch_plan(
     ):
         env_vars.setdefault("ATLAS_FAST_START", "0")
         env_vars.setdefault("FLUX_FAST_START", env_vars["ATLAS_FAST_START"])
+        model_quant = str(
+            model_info.get("quant") or model_info.get("quantization") or ""
+        ).upper()
         routed_groups_refused_spec = (
-            _cli_bool_flag_enabled(extra_args, "--self-speculative")
+            kt != "qwen3.8-flash-next"
+            or (model_quant != "" and model_quant != "NVFP4")
+            or _cli_bool_flag_enabled(extra_args, "--self-speculative")
             or _cli_bool_flag_enabled(extra_args, "--ngram-speculative")
             or world_size > 1
         )
@@ -4194,10 +4333,18 @@ def build_launch_plan(
             env_vars["FLUX_QWEN4_BOUNDED_TRANSPOSE_OWNERS"] = "0"
             env_vars.pop("ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB", None)
             env_vars.pop("FLUX_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB", None)
-            if "RUST_LOG" not in os.environ and not (custom_env and "RUST_LOG" in custom_env):
-                env_vars["RUST_LOG"] = env_vars.get("RUST_LOG", "").replace(
+            if (
+                "RUST_LOG" not in os.environ
+                and not (custom_env and "RUST_LOG" in custom_env)
+                and "RUST_LOG" in env_vars
+            ):
+                cleaned_rust_log = env_vars["RUST_LOG"].replace(
                     ",atlas_bounded_transpose_allocation=debug", ""
                 )
+                if cleaned_rust_log:
+                    env_vars["RUST_LOG"] = cleaned_rust_log
+                else:
+                    env_vars.pop("RUST_LOG", None)
         if concurrency > 1:
             if not any(
                 k in os.environ or (custom_env and k in custom_env)
@@ -4234,7 +4381,8 @@ def build_launch_plan(
                     env_vars["ATLAS_QWEN4_VERIFY_GRAPH"],
                 )
             if (
-                env_vars.get("ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNERS") != "1"
+                kt == "qwen3.8-flash-next"
+                and env_vars.get("ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNERS") != "1"
                 and not any(
                     k in os.environ or (custom_env and k in custom_env)
                     for k in ("ATLAS_MOE_SCALE_TS4E", "FLUX_MOE_SCALE_TS4E")
@@ -4260,7 +4408,8 @@ def build_launch_plan(
                 env_vars["ATLAS_SCHED_BURST_GATHER_MS"] = "3"
                 env_vars["FLUX_SCHED_BURST_GATHER_MS"] = "3"
         elif (
-            mode_key in ("auto", "nextgen")
+            kt == "qwen3.8-flash-next"
+            and mode_key in ("auto", "nextgen")
             and hw_recipe != "nvidia-hopper-sm90.env"
             and topo not in ("sm90", "hopper-sm90")
         ):
@@ -4461,10 +4610,7 @@ def build_launch_plan(
         _set_dflash_default("SPEC_VERIFY", "rejection", force_over_base_recipe=True)
         _set_dflash_default("QWEN4_DFLASH_REJECT_TEMP_SCALE", "1.15")
 
-        if kt == "qwen3.8-flash-next":
-            # Certified Qwen3.8-Flash-Next DFlash2 (incoai-dflash2-b8) runtime
-            # defaults at both C=1 and C=2..16; every lever yields to explicit
-            # user env / --set / --recipe overrides.
+        if kt in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
             explicit_cli_dflash_quant = any(
                 a == "--dflash-quantization" or a.startswith("--dflash-quantization=")
                 for a in extra_args
@@ -4476,6 +4622,7 @@ def build_launch_plan(
             _set_dflash_default("MEMLEAN_DRAFTER_BF16", "1")
             _set_dflash_default("THINK_SPEC", "1")
             _set_dflash_default("QWEN4_HYBRID_ALL_K", "1")
+        if kt == "qwen3.8-flash-next":
             if (
                 env_vars.get("ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNERS") != "1"
                 and (
@@ -4871,6 +5018,17 @@ def build_launch_plan(
                 "--draft-model", str(spec["drafter_path"]),
                 "--dflash-gamma", str(eff_gamma),
             ])
+            if (
+                kt == "qwen4-35b-a3b"
+                and "--mtp-vocab" not in extra_args
+                and not any(a.startswith("--mtp-vocab=") for a in extra_args)
+                and not _dflash_explicit_override("FLUX_MTP_VOCAB", "ATLAS_MTP_VOCAB")
+            ):
+                # Qwen4 DFlash2 uses NVFP4 CoalescedTc + CandidateSelector at H=2048;
+                # full 248K vocab (`--mtp-vocab 0`) preserves </think> (248069),
+                # <tool_call> (248058), <|im_end|> (248046), and rare BPE tokens.
+                env_vars["FLUX_MTP_VOCAB"] = "0"
+                cmd.extend(["--mtp-vocab", "0"])
             if (
                 qsa_concurrency
                 and is_discrete_vram_known

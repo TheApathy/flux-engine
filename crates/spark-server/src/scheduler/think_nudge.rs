@@ -62,9 +62,12 @@ const MIN_ROOM_AFTER_NUDGE: usize = 256;
 /// next step serial, so this only bounds a logic error).
 const MAX_START_WAIT: u32 = 64;
 
-/// The two model families the nudge is qualified for.
+/// The Qwen3.8 / Qwen4 model families the nudge is qualified for.
 pub fn model_supported(model: &str) -> bool {
-    matches!(model, "qwen3.8-flash-next" | "qwen3.8-27b")
+    matches!(
+        model,
+        "qwen3.8-flash-next" | "qwen4-35b-a3b" | "qwen3.8-27b"
+    )
 }
 
 /// Detector and pacing knobs for thinking-nudge detection.

@@ -21,10 +21,14 @@ pub const T_LANES_T8_ACT_STRIDE: u32 = 18;
 /// for the t8 gate/up (1 uint32 of padding makes the eight lane-threads' reads
 /// bank-conflict free).
 pub const T_LANES_T8_A32_STRIDE: u32 = 9;
-/// The t8 down is compiled for K = 16 * 40 (Flash-Next moe_intermediate_size).
+/// The t8 down is compiled for K = 16 * 40 (Flash-Next) and K = 16 * 32 (Qwen4-35B-A3B).
 pub const T_LANES_T8_K: u32 = 640;
-/// The t8 gate/up is compiled for K = 16 * 160 (Flash-Next hidden_size).
+/// Qwen4-35B-A3B `moe_intermediate_size` (`16 * 32`).
+pub const T_LANES_T8_K_512: u32 = 512;
+/// The t8 gate/up is compiled for K = 16 * 160 (Flash-Next) and K = 16 * 128 (Qwen4-35B-A3B).
 pub const T_LANES_GATE_UP_T8_K: u32 = 2560;
+/// Qwen4-35B-A3B `hidden_size` (`16 * 128`).
+pub const T_LANES_GATE_UP_T8_K_2048: u32 = 2048;
 /// Row cap of the r3 t8 twin (`_t8_r3_k40` / `_t8_r3_k160`).
 pub const T_LANES_T8_R3_MAX_ROWS: u32 = 3;
 /// Row cap of the r5 t8 twin (`_t8_r5_k40` / `_t8_r5_k160`).
@@ -36,16 +40,30 @@ pub const T_LANES_T8_R10_MAX_ROWS: u32 = 10;
 /// Narrowest verify width served by the standalone r5 twin.
 pub const T_LANES_T8_MIN_ROWS: u32 = 4;
 
+/// True when `k` matches a compiled t8 `down_proj` K dimension (`640` or `512`).
+#[must_use]
+pub const fn t_lanes_t8_down_k_supported(k: u32) -> bool {
+    k == T_LANES_T8_K || k == T_LANES_T8_K_512
+}
+
+/// True when `k` matches a compiled t8 `gate_up` K dimension (`2560` or `2048`).
+#[must_use]
+pub const fn t_lanes_gate_up_t8_k_supported(k: u32) -> bool {
+    k == T_LANES_GATE_UP_T8_K || k == T_LANES_GATE_UP_T8_K_2048
+}
+
 /// Shapes the r5 t8 down was compiled for and wins at; anything else keeps the
 /// rows twins unless the r3/r8 tier bundle is active.
+#[must_use]
 pub const fn t_lanes_t8_admits(rows: u32, k: u32) -> bool {
-    rows >= T_LANES_T8_MIN_ROWS && rows <= T_LANES_T8_MAX_ROWS && k == T_LANES_T8_K
+    rows >= T_LANES_T8_MIN_ROWS && rows <= T_LANES_T8_MAX_ROWS && t_lanes_t8_down_k_supported(k)
 }
 
 /// Select the `[r3, r5, r8, r10]` tier (`0` for 2..=3, `1` for 4..=5, `2` for 6..=8, `3` for 9..=10)
-/// for the t8 down when `k == T_LANES_T8_K`.
+/// for the t8 down when `k` is compiled (`640` or `512`).
+#[must_use]
 pub const fn t_lanes_t8_tier_admits(rows: u32, k: u32) -> Option<usize> {
-    if k != T_LANES_T8_K {
+    if !t_lanes_t8_down_k_supported(k) {
         return None;
     }
     match rows {
@@ -58,19 +76,22 @@ pub const fn t_lanes_t8_tier_admits(rows: u32, k: u32) -> Option<usize> {
 }
 
 /// Dynamic shared memory of the t8 down: `rows` padded act rows of width `k`.
+#[must_use]
 pub const fn t_lanes_t8_smem_bytes(rows: u32, k: u32) -> u32 {
     rows * (k / 16) * T_LANES_T8_ACT_STRIDE * 4
 }
 
-/// Shapes the r5 t8 gate/up was compiled for (`_t8_r5_k160`, K=2560, 4..5 rows).
+/// Shapes the r5 t8 gate/up was compiled for (`_t8_r5_k160` / `_t8_r5_k128`, 4..5 rows).
+#[must_use]
 pub const fn t_lanes_gate_up_t8_admits(rows: u32, k: u32) -> bool {
-    rows >= T_LANES_T8_MIN_ROWS && rows <= T_LANES_T8_MAX_ROWS && k == T_LANES_GATE_UP_T8_K
+    rows >= T_LANES_T8_MIN_ROWS && rows <= T_LANES_T8_MAX_ROWS && t_lanes_gate_up_t8_k_supported(k)
 }
 
 /// Select the `[r3, r5, r8, r10]` tier (`0` for 2..=3, `1` for 4..=5, `2` for 6..=8, `3` for 9..=10)
-/// for the t8 gate/up when `k == T_LANES_GATE_UP_T8_K`.
+/// for the t8 gate/up when `k` is compiled (`2560` or `2048`).
+#[must_use]
 pub const fn t_lanes_gate_up_t8_tier_admits(rows: u32, k: u32) -> Option<usize> {
-    if k != T_LANES_GATE_UP_T8_K {
+    if !t_lanes_gate_up_t8_k_supported(k) {
         return None;
     }
     match rows {
@@ -111,14 +132,18 @@ mod tests {
     fn t8_admits_only_the_widths_it_wins() {
         assert!(t_lanes_t8_admits(4, 640));
         assert!(t_lanes_t8_admits(5, 640));
+        assert!(t_lanes_t8_admits(4, 512));
+        assert!(t_lanes_t8_admits(5, 512));
         assert!(!t_lanes_t8_admits(T_LANES_T8_MIN_ROWS - 1, 640));
         assert!(!t_lanes_t8_admits(1, 640));
         assert!(!t_lanes_t8_admits(T_LANES_T8_MAX_ROWS + 1, 640));
-        assert!(!t_lanes_t8_admits(5, 512));
+        assert!(!t_lanes_t8_admits(5, 768));
         assert!(t_lanes_gate_up_t8_admits(4, 2560));
         assert!(t_lanes_gate_up_t8_admits(5, 2560));
+        assert!(t_lanes_gate_up_t8_admits(4, 2048));
+        assert!(t_lanes_gate_up_t8_admits(5, 2048));
         assert!(!t_lanes_gate_up_t8_admits(3, 2560));
-        assert!(!t_lanes_gate_up_t8_admits(5, 2048));
+        assert!(!t_lanes_gate_up_t8_admits(5, 3072));
         assert_eq!(t_lanes_t8_tier_admits(2, 640), Some(0));
         assert_eq!(t_lanes_t8_tier_admits(3, 640), Some(0));
         assert_eq!(t_lanes_t8_tier_admits(4, 640), Some(1));
@@ -126,11 +151,15 @@ mod tests {
         assert_eq!(t_lanes_t8_tier_admits(6, 640), Some(2));
         assert_eq!(t_lanes_t8_tier_admits(8, 640), Some(2));
         assert_eq!(t_lanes_t8_tier_admits(10, 640), Some(3));
+        assert_eq!(t_lanes_t8_tier_admits(8, 512), Some(2));
+        assert_eq!(t_lanes_t8_tier_admits(10, 512), Some(3));
         assert_eq!(t_lanes_t8_tier_admits(11, 640), None);
         assert_eq!(t_lanes_gate_up_t8_tier_admits(3, 2560), Some(0));
         assert_eq!(t_lanes_gate_up_t8_tier_admits(5, 2560), Some(1));
         assert_eq!(t_lanes_gate_up_t8_tier_admits(8, 2560), Some(2));
         assert_eq!(t_lanes_gate_up_t8_tier_admits(10, 2560), Some(3));
+        assert_eq!(t_lanes_gate_up_t8_tier_admits(5, 2048), Some(1));
+        assert_eq!(t_lanes_gate_up_t8_tier_admits(8, 2048), Some(2));
     }
 
     #[test]

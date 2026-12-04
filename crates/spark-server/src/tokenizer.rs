@@ -122,6 +122,9 @@ pub struct ChatTokenizer {
     /// detected from the template contract rather than from `model_type`:
     /// Qwen3.5/3.6/3.8 dense checkpoints all report `qwen3_5`.
     qwen38_reasoning_effort: bool,
+    /// The checkpoint template consumes Qwen4's four-level `reasoning_effort`
+    /// vocabulary (`xhigh | high | low | off`) and raises on `"none"`.
+    qwen4_reasoning_effort: bool,
     /// True only for qwen4_exp checkpoints whose own Jinja template renders
     /// the native Qwen XML tool schema/instructions.  The API uses this to
     /// avoid adding a second full parser prompt while leaving every older
@@ -204,6 +207,7 @@ mod tests {
             jinja_env,
             openai_jinja_env: None,
             qwen38_reasoning_effort: false,
+            qwen4_reasoning_effort: false,
             native_qwen_xml_tools: false,
             bos_token: String::new(),
             eos_token: String::new(),

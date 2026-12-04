@@ -14,7 +14,7 @@ use crate::layers::qwen4_qsa::prefill_sparse::{self, SparseChunk};
 impl Qwen3AttentionLayer {
     /// True when this chunk's attention core must be the QSA-sparse one: the
     /// selector is on and some row of the chunk lies past the dense window.
-    pub(super) fn qsa_sparse_prefill_selected(
+    pub(in crate::layers::qwen3_attention) fn qsa_sparse_prefill_selected(
         &self,
         seq_len_start: usize,
         rows: usize,
@@ -157,6 +157,77 @@ impl Qwen3AttentionLayer {
             rotary_dim: ctx.config.rotary_dim() as u32,
             softmax_scale: self.effective_attn_scale(hd as u32),
             e4m3,
+            num_query_heads: nq,
+        };
+        qsa.prefill_sparse_attention(&chunk, kv_cache, metadata, ctx.gpu, stream)
+    }
+
+    /// Run the QSA-sparse attention core when `Q` and `gate` live in separate
+    /// buffers (`cache_skip.rs` / `paged.rs`), writing the gated `[rows, nq*hd]`
+    /// output into `raw_outputs`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::layers::qwen3_attention) fn prefill_qsa_sparse_split(
+        &self,
+        packed_inputs: DevicePtr,
+        q: DevicePtr,
+        q_stride: usize,
+        gate: DevicePtr,
+        gate_stride: usize,
+        raw_outputs: DevicePtr,
+        out_row_elems: usize,
+        rows: usize,
+        seq_len_start: usize,
+        kv_cache: &PagedKvCache,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let metadata = ctx.attn_metadata.ok_or_else(|| {
+            anyhow::anyhow!("{}: requires paged metadata", prefill_sparse::SELECTOR)
+        })?;
+        let qsa = self.qwen4_qsa.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("{}: requires the QSA indexer", prefill_sparse::SELECTOR)
+        })?;
+        ensure!(
+            metadata.qwen4_qsa_required,
+            "{}: requires --qwen4-qsa (the side cache must hold this chunk's index keys)",
+            prefill_sparse::SELECTOR
+        );
+        let nq = self
+            .num_q_heads_override
+            .unwrap_or(ctx.config.num_attention_heads);
+        let hd = self.head_dim_override.unwrap_or(ctx.config.head_dim);
+        ensure!(
+            self.active_bitfp4_kv(u32::try_from(hd)?, u32::try_from(kv_cache.block_size())?)
+                .is_none(),
+            "ATLAS_BITFP4_KV=1 is incompatible with QSA sparse prefill over legacy token-major \
+             NVFP4 KV cache (layer {}); unset ATLAS_BITFP4_KV or disable QSA sparse prefill",
+            self.attn_layer_idx
+        );
+        ensure!(
+            out_row_elems == nq * hd,
+            "{}: the sparse core writes a contiguous [rows, nq*hd] output",
+            prefill_sparse::SELECTOR
+        );
+        let chunk = SparseChunk {
+            hidden: packed_inputs,
+            q,
+            q_stride: u32::try_from(q_stride)?,
+            out: raw_outputs,
+            gate,
+            gate_stride: u32::try_from(gate_stride)?,
+            rows,
+            start: seq_len_start,
+            attn_layer_idx: self.attn_layer_idx,
+            hidden_size: ctx.config.hidden_size as u32,
+            eps: ctx.config.rms_norm_eps as f32,
+            rope_theta: self
+                .rope_theta_override
+                .unwrap_or(ctx.config.rope_theta as f32),
+            rotary_dim: self
+                .rotary_dim_override
+                .unwrap_or(ctx.config.rotary_dim() as u32),
+            softmax_scale: self.effective_attn_scale(hd as u32),
+            e4m3: false,
             num_query_heads: nq,
         };
         qsa.prefill_sparse_attention(&chunk, kv_cache, metadata, ctx.gpu, stream)

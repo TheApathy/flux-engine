@@ -81,35 +81,37 @@ impl MoeLayer {
 
         let _ = num_experts;
         let rms_norm_k = gpu.kernel("norm", "rms_norm")?;
+        let gu_k16 = config.hidden_size / 16;
+        let dn_k16 = config.moe_intermediate_size / 16;
         let gu_t8_r3 = crate::layers::try_kernel(
             gpu,
             "moe_shared_expert_fused_t",
-            "moe_expert_gate_up_shared_t_lanes_rows_t8_r3_k160",
+            &format!("moe_expert_gate_up_shared_t_lanes_rows_t8_r3_k{gu_k16}"),
         );
         let gu_t8_r5 = crate::layers::try_kernel(
             gpu,
             "moe_shared_expert_fused_t",
-            "moe_expert_gate_up_shared_t_lanes_rows_t8_r5_k160",
+            &format!("moe_expert_gate_up_shared_t_lanes_rows_t8_r5_k{gu_k16}"),
         );
         let gu_t8_r8 = crate::layers::try_kernel(
             gpu,
             "moe_shared_expert_fused_t",
-            "moe_expert_gate_up_shared_t_lanes_rows_t8_r8_k160",
+            &format!("moe_expert_gate_up_shared_t_lanes_rows_t8_r8_k{gu_k16}"),
         );
         let dn_t8_r3 = crate::layers::try_kernel(
             gpu,
             "moe_shared_expert_fused_t",
-            "moe_expert_silu_down_shared_t_lanes_rows_t8_r3_k40",
+            &format!("moe_expert_silu_down_shared_t_lanes_rows_t8_r3_k{dn_k16}"),
         );
         let dn_t8_r5 = crate::layers::try_kernel(
             gpu,
             "moe_shared_expert_fused_t",
-            "moe_expert_silu_down_shared_t_lanes_rows_t8_r5_k40",
+            &format!("moe_expert_silu_down_shared_t_lanes_rows_t8_r5_k{dn_k16}"),
         );
         let dn_t8_r8 = crate::layers::try_kernel(
             gpu,
             "moe_shared_expert_fused_t",
-            "moe_expert_silu_down_shared_t_lanes_rows_t8_r8_k40",
+            &format!("moe_expert_silu_down_shared_t_lanes_rows_t8_r8_k{dn_k16}"),
         );
         Ok(Self {
             weights,
@@ -295,12 +297,12 @@ impl MoeLayer {
             moe_expert_gate_up_shared_t_lanes_t8_k: crate::layers::try_kernel(
                 gpu,
                 "moe_shared_expert_fused_t",
-                "moe_expert_gate_up_shared_t_lanes_t8_k160",
+                &format!("moe_expert_gate_up_shared_t_lanes_t8_k{gu_k16}"),
             ),
             moe_expert_silu_down_shared_t_lanes_t8_k: crate::layers::try_kernel(
                 gpu,
                 "moe_shared_expert_fused_t",
-                "moe_expert_silu_down_shared_t_lanes_t8_k40",
+                &format!("moe_expert_silu_down_shared_t_lanes_t8_k{dn_k16}"),
             ),
             moe_expert_gate_up_shared_t_lanes_rows_k: crate::layers::try_kernel(
                 gpu,
@@ -361,17 +363,17 @@ impl MoeLayer {
                 crate::layers::try_kernel(
                     gpu,
                     "moe_shared_expert_fused_t",
-                    "moe_expert_gate_up_worklist_t8_r3_k160",
+                    &format!("moe_expert_gate_up_worklist_t8_r3_k{gu_k16}"),
                 ),
                 crate::layers::try_kernel(
                     gpu,
                     "moe_shared_expert_fused_t",
-                    "moe_expert_gate_up_worklist_t8_r5_k160",
+                    &format!("moe_expert_gate_up_worklist_t8_r5_k{gu_k16}"),
                 ),
                 crate::layers::try_kernel(
                     gpu,
                     "moe_shared_expert_fused_t",
-                    "moe_expert_gate_up_worklist_t8_r8_k160",
+                    &format!("moe_expert_gate_up_worklist_t8_r8_k{gu_k16}"),
                 ),
                 KernelHandle(0),
             ],
@@ -430,22 +432,22 @@ impl MoeLayer {
                 crate::layers::try_kernel(
                     gpu,
                     "moe_shared_expert_fused_t",
-                    "moe_expert_down_act_shared_t_lanes_rows_t8_r3_k40",
+                    &format!("moe_expert_down_act_shared_t_lanes_rows_t8_r3_k{dn_k16}"),
                 ),
                 crate::layers::try_kernel(
                     gpu,
                     "moe_shared_expert_fused_t",
-                    "moe_expert_down_act_shared_t_lanes_rows_t8_r5_k40",
+                    &format!("moe_expert_down_act_shared_t_lanes_rows_t8_r5_k{dn_k16}"),
                 ),
                 crate::layers::try_kernel(
                     gpu,
                     "moe_shared_expert_fused_t",
-                    "moe_expert_down_act_shared_t_lanes_rows_t8_r8_k40",
+                    &format!("moe_expert_down_act_shared_t_lanes_rows_t8_r8_k{dn_k16}"),
                 ),
                 crate::layers::try_kernel(
                     gpu,
                     "moe_shared_expert_fused_t",
-                    "moe_expert_down_act_shared_t_lanes_rows_t8_r10_k40",
+                    &format!("moe_expert_down_act_shared_t_lanes_rows_t8_r10_k{dn_k16}"),
                 ),
             ],
             moe_t8_worklist_buf: std::sync::OnceLock::new(),

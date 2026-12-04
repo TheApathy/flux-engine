@@ -158,4 +158,6 @@ fn min_answer_runway_scales_cleanly_across_small_and_large_budgets() {
     assert_eq!(min_answer_runway(2048), 256);
     assert_eq!(min_answer_runway(4096), 409);
     assert_eq!(min_answer_runway(32768), 3276);
+    assert_eq!(min_answer_runway(65536), 4096);
+    assert_eq!(min_answer_runway(131072), 4096);
 }
