@@ -527,7 +527,7 @@ extern "C" __global__ __launch_bounds__(512, 2) void qwen4_shared_pretranscode_v
     unsigned char* __restrict__ bt_gateup, unsigned char* __restrict__ sf_gateup,
     unsigned char* __restrict__ bt_down, unsigned char* __restrict__ sf_down
 ) {
-    v28_shared_pretranscode_impl<Qwen4FlashNextShape>(tables, bt_gateup, sf_gateup, bt_down, sf_down);
+    v28_shared_pretranscode_impl<Qwen4DefaultShape>(tables, bt_gateup, sf_gateup, bt_down, sf_down);
 }
 
 extern "C" __global__ __launch_bounds__(512, 1) void qwen4_shared_w4a8_gateup_k32_v28(
