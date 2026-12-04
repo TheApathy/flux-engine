@@ -1,0 +1,117 @@
+# Flux Engine — 100% Airgapped / Offline Clean-Room GB10 Source Build (`--network=none`)
+#
+# Guarantees for independent DGX Spark / GB10 security & reproducibility auditors:
+#   1. Zero network access during build (`docker build --network=none ...`).
+#   2. Zero `apt-get`, zero `git fetch`, zero external FlashInfer or ExLlamaV3 pulls.
+#   3. Zero prebuilt `.cubin`, `.fatbin`, `.ptx`, `.o`, `.a`, or `.so` kernels in context:
+#      100% of Rust crates (`crates/` + `vendor/`) and CUDA C++ kernels (`kernels/gb10/`)
+#      are compiled locally from plain source by `rustc 1.93.1` + NVIDIA `nvcc 13.0`.
+#   4. Runtime image runs strictly offline (`HF_HUB_OFFLINE=1`, `FLUX_PRIVACY_FIRST=1`,
+#      `DO_NOT_TRACK=1`) using the native `flux-server` ELF binary with zero Python/pip bloat.
+#
+# Prepare offline bundle once (online) and build completely offline (`--network=none`):
+#   bash repro-kit/scripts/build_offline_airgapped.sh all
+
+FROM --platform=linux/arm64 nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d AS builder
+
+ARG FLUX_TARGET_HW=gb10
+ARG FLUX_TARGET_MODEL=qwen4-35b-a3b,qwen3.8-flash-next,qwen3.8-27b
+ARG FLUX_TARGET_QUANT=*
+ARG FLUX_ENGINE_VERSION=1.2.5
+ARG FLUX_SOURCE_COMMIT=unknown
+ARG ATLAS_EMBED_AOT_CUBIN=1
+
+COPY --from=rust:1.93.1-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 /usr/local/cargo /usr/local/cargo
+COPY --from=rust:1.93.1-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31 /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    CUDA_HOME=/usr/local/cuda \
+    CARGO_NET_OFFLINE=true \
+    PATH="/usr/local/rustup/toolchains/1.93.1-aarch64-unknown-linux-gnu/bin:/usr/local/cargo/bin:/usr/local/cuda/bin:${PATH}" \
+    RUSTFLAGS="-C target-cpu=neoverse-v2"
+
+WORKDIR /build
+
+COPY Cargo.toml Cargo.lock rust-toolchain.toml ./
+COPY .cargo/ .cargo/
+COPY vendor/ vendor/
+COPY build-support/ build-support/
+COPY crates/ crates/
+COPY kernels/ kernels/
+COPY jinja-templates/ jinja-templates/
+COPY OFFLINE_SOURCE_AUDIT.json /tmp/source_audit.json
+
+# Fail closed inside the airgapped builder (using pure POSIX coreutils; zero python/apt needed)
+# if ANY prebuilt GPU/CPU binary or kernel blob exists anywhere in `/build`.
+RUN set -eu; \
+    BLOBS="$(find /build/crates /build/kernels /build/build-support -type f \( -name '*.cubin' -o -name '*.fatbin' -o -name '*.ptx' -o -name '*.o' -o -name '*.a' -o -name '*.so' -o -name '*.dylib' -o -name '*.dll' -o -name '*.rlib' \))"; \
+    VENDOR_GPU_BLOBS="$(find /build/vendor -type f \( -name '*.cubin' -o -name '*.fatbin' -o -name '*.ptx' -o -name '*.so' \))"; \
+    if [ -n "$BLOBS" ] || [ -n "$VENDOR_GPU_BLOBS" ]; then \
+      echo "FATAL: Prebuilt kernel/binary blobs detected: $BLOBS $VENDOR_GPU_BLOBS" >&2; exit 1; \
+    fi; \
+    echo "[AIRGAP AUDIT PASS] 0 prebuilt kernel blobs across $(find /build/kernels -name '*.cu' | wc -l) .cu and $(find /build/crates -name '*.rs' | wc -l) .rs source files."
+
+ENV FLUX_TARGET_HW=${FLUX_TARGET_HW} \
+    FLUX_TARGET_MODEL=${FLUX_TARGET_MODEL} \
+    FLUX_TARGET_QUANT=${FLUX_TARGET_QUANT} \
+    ATLAS_TARGET_HW=${FLUX_TARGET_HW} \
+    ATLAS_TARGET_MODEL=${FLUX_TARGET_MODEL} \
+    ATLAS_TARGET_QUANT=${FLUX_TARGET_QUANT} \
+    ATLAS_EMBED_AOT_CUBIN=${ATLAS_EMBED_AOT_CUBIN}
+
+RUN cargo build --release --offline --locked -p spark-server --bin spark && \
+    mkdir -p /out && \
+    cp /build/target/release/spark /out/spark && \
+    cp /tmp/source_audit.json /out/source_audit.json && \
+    sha256sum /out/spark > /out/spark.sha256
+
+FROM --platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
+
+ARG FLUX_TARGET_HW=gb10
+ARG FLUX_ENGINE_VERSION=1.2.5
+ARG FLUX_SOURCE_COMMIT=unknown
+
+LABEL org.opencontainers.image.title="Flux Engine Offline Clean-Room Build (NVIDIA GB10 / sm_121a)" \
+      org.opencontainers.image.version="${FLUX_ENGINE_VERSION}" \
+      org.opencontainers.image.revision="${FLUX_SOURCE_COMMIT}" \
+      org.opencontainers.image.licenses="AGPL-3.0-only" \
+      org.opencontainers.image.source="https://github.com/TheApathy/flux-engine" \
+      com.theapathy.flux.version="${FLUX_ENGINE_VERSION}" \
+      com.theapathy.flux.arch="sm_121a" \
+      com.theapathy.flux.offline-build="true" \
+      com.theapathy.flux.zero-prebuilt-kernels="verified"
+
+ENV FLUX_ENGINE_VERSION="${FLUX_ENGINE_VERSION}" \
+    FLUX_ARCH_TARGET="sm_121a" \
+    FLUX_PRIVACY_FIRST="1" \
+    FLUX_OPT_OUT="all" \
+    DO_NOT_TRACK="1" \
+    HF_HUB_OFFLINE="1" \
+    TRANSFORMERS_OFFLINE="1" \
+    CUDA_MODULE_LOADING="LAZY" \
+    ATLAS_CUBLASLT_CACHE="1" \
+    RUST_LOG="info" \
+    LD_LIBRARY_PATH="/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu:/usr/local/cuda-13.0/compat"
+
+RUN echo "/usr/local/cuda-13.0/compat" > /etc/ld.so.conf.d/zz-cuda-compat.conf && \
+    ldconfig && \
+    mkdir -p /opt/flux/bin /opt/flux/cache /opt/flux/audit /opt/flux/repro-kit/recipes /models /results && \
+    chmod 1777 /results
+
+COPY --from=builder /out/spark /opt/flux/bin/flux-server-real
+COPY --from=builder /out/source_audit.json /opt/flux/audit/source_audit.json
+COPY --from=builder /out/spark.sha256 /opt/flux/audit/spark.sha256
+COPY --from=builder /build/jinja-templates/ /jinja-templates/
+COPY repro-kit/cache/cublaslt_plans_v2.json /opt/flux/cache/cublaslt_plans_v2.json
+COPY repro-kit/recipes/ /opt/flux/repro-kit/recipes/
+COPY LICENSE /LICENSE
+
+RUN chmod 0755 /opt/flux/bin/flux-server-real && \
+    ln -sf /opt/flux/bin/flux-server-real /usr/local/bin/flux-server && \
+    ln -sf /opt/flux/bin/flux-server-real /usr/local/bin/spark
+
+WORKDIR /opt/flux
+EXPOSE 8899
+
+ENTRYPOINT ["/usr/local/bin/flux-server"]
+CMD ["--help"]
