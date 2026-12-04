@@ -523,10 +523,22 @@ impl BufferSizes {
                 } else {
                     0
                 }),
-            gate_logits: if config.num_experts > 0 {
-                mul!(m, config.num_experts, bf16)
-            } else {
-                256
+            gate_logits: {
+                let moe_bytes = if config.num_experts > 0 {
+                    mul!(m, config.num_experts, bf16)
+                } else {
+                    256
+                };
+                // Qwen4 mHC `prepare_prefill` stages `down [M, hc_lowrank]` +
+                // `inject [M, hc_count]` in `gate_logits` (`qwen4_hyper.rs:1171`).
+                // On Qwen4-35B (`num_experts=256`, `hc_lowrank=256`, `hc_count=4`),
+                // `260 > 256`, so size for the larger of MoE router logits and mHC staging.
+                let hc_bytes = if config.hc_lowrank > 0 && config.hc_count > 1 {
+                    mul!(m, add!(config.hc_lowrank, config.hc_count), bf16)
+                } else {
+                    0
+                };
+                moe_bytes.max(hc_bytes)
             },
             moe_output: mul!(m, h, bf16),
             logits: mul!(logits_tokens, config.vocab_size, bf16), // BF16 from LM head kernel
