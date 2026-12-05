@@ -1,6 +1,6 @@
 # Independent DGX Spark / GB10 Evaluator Guide: Pinned-Commit, Zero-Prebuilt-Kernel, 100% Offline Build & Verification
 
-> **Applies to:** Flux Engine **`v1.2.8`** (`Cargo.toml` `[workspace.package] version = "1.2.8"`, offline image tag `flux-engine:v1.2.8-gb10-offline`). `repro-kit/scripts/build_offline_airgapped.sh` derives the image tag and `FLUX_ENGINE_VERSION` build-arg from `Cargo.toml`, so the guide stays valid for any pinned commit.
+> **Applies to:** Flux Engine **`v1.2.9`** (`Cargo.toml` `[workspace.package] version = "1.2.9"`, offline image tag `flux-engine:v1.2.9-gb10-offline`). `repro-kit/scripts/build_offline_airgapped.sh` derives the image tag and `FLUX_ENGINE_VERSION` build-arg from `Cargo.toml`, so the guide stays valid for any pinned commit.
 
 This document provides a strict, auditable protocol for third-party security and performance teams evaluating **Flux Engine** on an isolated or airgapped **NVIDIA DGX Spark (Grace Blackwell GB10, `sm_121a`)** system.
 
@@ -83,7 +83,7 @@ docker run -d --rm --name flux-airgap-test \
   -e ATLAS_QWEN4_PREFILL_MOE_COMPACT=1 \
   -e ATLAS_QWEN4_PREFILL_MOE_V28Q=2 \
   -e ATLAS_QWEN4_PREFILL_MOE_W4A4=1 \
-  flux-engine:v1.2.8-gb10-offline \
+  flux-engine:v1.2.9-gb10-offline \
   serve --model-from-path /models/Qwen4-35B-A3B-NVFP4 --host 127.0.0.1 --port 8899 \
   --qwen4-qsa --speculative --num-drafts 6 --mtp-vocab 96000 --max-seq-len 147456
 

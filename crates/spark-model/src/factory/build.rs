@@ -1627,19 +1627,39 @@ pub fn build_model(
             });
             let budget_blocks = sizing_plan.effective_budget_blocks;
             let reachable = sizing_plan.reachable_blocks;
-            let n = if kv_pool_tokens.is_some() {
+            let n = if let Some(req_tokens) = kv_pool_tokens {
+                let effective_tokens = if kv_pool_uncapped {
+                    let max_budget_tokens = budget_blocks
+                        .saturating_sub(max_batch_size.max(1) + 1)
+                        .saturating_mul(kv_block_size.max(1));
+                    let one_seq_tokens =
+                        max_seq_len.div_ceil(kv_block_size.max(1)) * kv_block_size.max(1);
+                    if req_tokens > max_budget_tokens && max_budget_tokens >= one_seq_tokens {
+                        tracing::info!(
+                            "KV_POOL auto-clamped natural kv_pool_tokens from {} to {} to fit post-load budget ({} blocks)",
+                            req_tokens,
+                            max_budget_tokens,
+                            budget_blocks,
+                        );
+                        max_budget_tokens
+                    } else {
+                        req_tokens
+                    }
+                } else {
+                    req_tokens
+                };
                 let pool = super::kv_pool::plan_kv_pool_with_prefix_cache(
                     budget_blocks,
                     max_seq_len,
                     max_batch_size,
                     kv_block_size,
-                    kv_pool_tokens,
-                    prefix_cache.is_active(),
+                    Some(effective_tokens),
+                    prefix_cache.is_active() || kv_pool_uncapped,
                 )?;
                 tracing::info!(
                     "KV_POOL mode=shared kv_pool_tokens={} blocks={} ({} tok/block, incl. {} spare + 1 dummy) \
-                     slots={} max_seq_len={} per_slot_blocks_would_be={} budget_blocks={} prefix_cache={}",
-                    kv_pool_tokens.unwrap_or(0),
+                     slots={} max_seq_len={} per_slot_blocks_would_be={} budget_blocks={} prefix_cache={} uncapped={}",
+                    effective_tokens,
                     pool.blocks,
                     kv_block_size,
                     max_batch_size.max(1),
@@ -1648,6 +1668,7 @@ pub fn build_model(
                     super::kv_pool::reachable_blocks(max_seq_len, max_batch_size, kv_block_size),
                     budget_blocks,
                     prefix_cache.is_active(),
+                    kv_pool_uncapped,
                 );
                 pool.blocks
             } else {

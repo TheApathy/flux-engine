@@ -13,7 +13,8 @@
 #   ./bench/llm-inference-bench/run-lil-bench.sh repetition   # Greedy 8K needle-checksum stability probe
 #   ./bench/llm-inference-bench/run-lil-bench.sh gsm8k        # Full 1,319-item GSM8K accuracy benchmark
 #   ./bench/llm-inference-bench/run-lil-bench.sh mmlu-pro     # Stratified 1,000-item MMLU-Pro accuracy benchmark
-#   ./bench/llm-inference-bench/run-lil-bench.sh gpqa         # 198-item GPQA Diamond accuracy benchmark
+#   ./bench/llm-inference-bench/run-lil-bench.sh gpqa         # 198-item GPQA Diamond accuracy benchmark (T=0)
+#   ./bench/llm-inference-bench/run-lil-bench.sh gpqa-accuracy # 198-item GPQA Diamond Qwen4 model-card sampling (T=1.0, top_p=0.95)
 #   ./bench/llm-inference-bench/run-lil-bench.sh tool-eval    # Community tool-eval-bench suite
 #
 #   # 2. Or pass any llm_decode_bench.py flags directly:
@@ -49,6 +50,8 @@ Built-in Turnkey Profiles:
   gsm8k           Run the pinned 1,319-item GSM8K accuracy benchmark (--test-profile gsm8k)
   mmlu-pro        Run the pinned 1,000-item MMLU-Pro accuracy benchmark (--test-profile mmlu-pro)
   gpqa            Run the 198-item GPQA Diamond accuracy benchmark (--test-profile gpqa-diamond)
+  gpqa-accuracy   Run C=32 speedrun GPQA Diamond with Qwen4 model-card sampling (--speedrun --accuracy-sampling)
+  gsm8k-accuracy  Run C=32 speedrun GSM8K with Qwen4 model-card sampling (--speedrun --accuracy-sampling)
   tool-eval       Run the community tool-eval-bench suite (--tool-eval)
 
 Environment Overrides:
@@ -269,6 +272,30 @@ case "${PROFILE}" in
             --output "${OUT_FILE}"
             "$@"
         )
+        ;;
+    gpqa-accuracy|gsm8k-accuracy)
+        SUITE_NAME="${PROFILE%-accuracy}"
+        if [[ "${SUITE_NAME}" == "gpqa" ]]; then
+            SUITE_NAME="gpqa-diamond"
+        fi
+        shift || true
+        LIL_WRAPPER="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../repro-kit" && pwd)/lil-bench"
+        preflight_server 0
+        CMD=(
+            python3 "${LIL_WRAPPER}"
+            accuracy "${SUITE_NAME}" --speedrun --accuracy-sampling
+            --host "${HOST}"
+            --port "${PORT}"
+            --model "${MODEL}"
+            --output "${OUTPUT_DIR}/lil-${SUITE_NAME}-accuracy-${STAMP}.json"
+            "$@"
+        )
+        echo "[lil-bench] Endpoint: http://${HOST}:${PORT} (model: ${MODEL})" >&2
+        echo "[lil-bench] Command:  ${CMD[*]}" >&2
+        if [[ "${DRY_RUN}" == "1" ]]; then
+            exit 0
+        fi
+        exec "${CMD[@]}"
         ;;
     speedrun)
         shift || true

@@ -1691,14 +1691,14 @@ impl TransformerModel {
             "cross-sequence verify requires canonical BF16 Qwen4 (2560/10240 or 2048/8192) geometry"
         );
         ensure!(
-            (self.config.tp_world_size <= 4
+            (self.config.tp_world_size <= 8
                 && (self.config.ep_world_size <= 1
                     || self.config.ep_world_size == self.config.tp_world_size)
                 && self.config.pp_world_size <= 1)
                 || (self.config.tp_world_size == 1
                     && self.config.ep_world_size == 1
                     && self.config.pp_world_size >= 2),
-            "cross-sequence verify supports TP1..TP4 (+ matching EP) with PP1, or PP>=2 with TP1/EP1"
+            "cross-sequence verify supports TP1..TP8 (+ matching EP) with PP1, or PP>=2 with TP1/EP1"
         );
         let active_proposer = self.active_proposer();
         let active_proposer_kind = active_proposer.map(|proposer| proposer.kind());

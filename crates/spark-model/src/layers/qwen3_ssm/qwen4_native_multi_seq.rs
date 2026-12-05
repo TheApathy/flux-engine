@@ -208,10 +208,10 @@ impl Qwen3SsmLayer {
         ensure!(
             !ctx.graph_capture
                 && ctx.ssm_multi_seq_ptr_table_override.is_none()
-                && ctx.config.tp_world_size <= 4
+                && ctx.config.tp_world_size <= 8
                 && (ctx.config.ep_world_size <= 1
                     || ctx.config.ep_world_size == ctx.config.tp_world_size),
-            "Qwen4 native multi-seq SSM requires eager TP<=4 (+ matching EP) target execution"
+            "Qwen4 native multi-seq SSM requires eager TP<=8 (+ matching EP) target execution"
         );
         ensure!(
             ctx.config.is_qwen4_exp()

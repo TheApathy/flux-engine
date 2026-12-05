@@ -110,21 +110,21 @@ pub(crate) fn validate_qwen4_concurrency(c: Qwen4Concurrency<'_>) -> Result<(), 
                 .into(),
         );
     }
-    if !matches!(c.tp_size, 1 | 2 | 4) {
+    if !matches!(c.tp_size, 1 | 2 | 4 | 6 | 8) {
         return Err(format!(
-            "Qwen4 concurrency supports TP=1, TP=2, or TP=4 (got TP={}); use PP=3 for 3x Spark",
+            "Qwen4 concurrency supports TP=1, TP=2, TP=4, TP=6, or TP=8 (got TP={}); use PP=3 for 3x Spark or PP=6 for 6x Spark",
             c.tp_size
         ));
     }
-    if !matches!(c.ep_size, 1 | 2 | 4) {
+    if !matches!(c.ep_size, 1 | 2 | 4 | 6 | 8) {
         return Err(format!(
-            "Qwen4 concurrency supports EP=1, EP=2, or EP=4 (got EP={}); use PP=3 for 3x Spark",
+            "Qwen4 concurrency supports EP=1, EP=2, EP=4, EP=6, or EP=8 (got EP={}); use PP=3 for 3x Spark or PP=6 for 6x Spark",
             c.ep_size
         ));
     }
-    if c.world_size == 0 || c.world_size > 4 {
+    if c.world_size == 0 || c.world_size > 8 {
         return Err(format!(
-            "Qwen4 concurrency supports 1..=4 distributed ranks (got world_size={})",
+            "Qwen4 concurrency supports 1..=8 distributed ranks (got world_size={})",
             c.world_size
         ));
     }
@@ -321,8 +321,8 @@ fn validate_batched_k5_with_dflash_cap(
     if !c.qsa {
         return Err("owned native K5 batching requires --qwen4-qsa".into());
     }
-    if c.world_size > 4 {
-        return Err("owned native K5 batching supports 1..=4 Spark ranks (world_size <= 4)".into());
+    if c.world_size > 8 {
+        return Err("owned native K5 batching supports 1..=8 Spark ranks (world_size <= 8)".into());
     }
     if c.serial_k5.gate || c.serial_k5.cross_request_verify {
         return Err(
@@ -824,7 +824,7 @@ mod tests {
         assert!(
             validate_qwen4_concurrency(c)
                 .unwrap_err()
-                .contains("TP=1, TP=2, or TP=4")
+                .contains("TP=1, TP=2, TP=4, TP=6, or TP=8")
         );
         let mut c = serial_k5_c(4);
         c.max_seq_len = 1_048_577;
@@ -1019,9 +1019,21 @@ mod tests {
         tp4.ep_size = 4;
         validate_qwen4_concurrency(tp4).unwrap();
 
-        let mut world5 = dflash_c(8);
-        world5.world_size = 5;
-        assert!(validate_qwen4_concurrency(world5).is_err());
+        let mut tp6 = dflash_c(16);
+        tp6.world_size = 6;
+        tp6.tp_size = 6;
+        tp6.ep_size = 6;
+        validate_qwen4_concurrency(tp6).unwrap();
+
+        let mut tp8 = dflash_c(16);
+        tp8.world_size = 8;
+        tp8.tp_size = 8;
+        tp8.ep_size = 8;
+        validate_qwen4_concurrency(tp8).unwrap();
+
+        let mut world9 = dflash_c(8);
+        world9.world_size = 9;
+        assert!(validate_qwen4_concurrency(world9).is_err());
         let mut serial_gate = dflash_c(8);
         serial_gate.serial_k5.gate = true;
         assert!(validate_qwen4_concurrency(serial_gate).is_err());
@@ -1082,8 +1094,11 @@ mod tests {
         let mut c = batched_native_mtp_c4();
         c.kv_cache_dtype = "fp8";
         assert!(validate_qwen4_concurrency(c).is_err());
+        let mut pp6 = batched_native_mtp_c4();
+        pp6.world_size = 6;
+        validate_qwen4_concurrency(pp6).unwrap();
         let mut c = batched_native_mtp_c4();
-        c.world_size = 5;
+        c.world_size = 9;
         assert!(validate_qwen4_concurrency(c).is_err());
         let mut c = batched_native_mtp_c4();
         c.max_seq_len = 1_048_577;

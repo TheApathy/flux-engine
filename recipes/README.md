@@ -2,7 +2,7 @@
 
 # Operating Modes & Recipes (`recipes/`)
 
-Flux Engine ships curated operating recipes for **NVIDIA Grace Blackwell GB10 (`sm_121a`)**, **discrete NVIDIA Blackwell SM120 (`sm_120a`)**, and **multi-Spark (`2×`/`3×`/`4×`)** topologies covering bulk context prefill, low-TTFT interactive serving, `K=5` speculative decoding, ultra-long-context reasoning, concurrency, model-specific profiles, and schema-1 TOML recipe contracts.
+Flux Engine ships curated operating recipes for **NVIDIA Grace Blackwell GB10 (`sm_121a`)**, **discrete NVIDIA Blackwell SM120 (`sm_120a`)**, and **multi-Spark (`2×`/`3×`/`4×`/`6×`/`8×`)** topologies covering bulk context prefill, low-TTFT interactive serving, `K=5` speculative decoding, `Qwen4-35B-A3B` high-accuracy (`BF16` LM-head + `MXFP8` router/QSA), ultra-long-context reasoning, concurrency, model-specific profiles, and schema-1 TOML recipe contracts.
 
 All recipes support **dual-namespace environment configuration** via [`scripts/flux_env_bridge.sh`](../scripts/flux_env_bridge.sh):
 1. **`FLUX_*` Selectors:** Users, systemd units, and containers can set `FLUX_MODE=<mode>` or individual `FLUX_*` variables (e.g., `FLUX_QWEN4_PREFILL_WIDE=16384`, `FLUX_QWEN4_PREFILL_MOE_V28Q=2`).
@@ -91,8 +91,8 @@ source scripts/flux_env_bridge.sh --mode max-prefill
 | Category | Files |
 |---|---|
 | **Next-Gen & High-Concurrency (GB10)** | `flux-nextgen-max-prefill-decode.env`, `flux-nextgen-1m-nvfp4.env`, `flux-nextgen-c128-concurrency.env`, `flux-qwen4-native-262k-bf16.env`, `flux-qwen4-native-262k-w4096-bf16-owner16.env`, `flux-qwen4-native-concurrency-c8.env`, `flux-qwen4-native-concurrency-c8-owner16.env` |
-| **Multi-Spark Clusters (`2×`/`3×`/`4×`)** | `2x-spark-cluster.env`, `2x-spark-tp2-disagg.env`, `3x-spark-pp3-disagg.env`, `4x-spark-cluster.env` |
-| **Model-Specific Profiles** | `flux-qwen38-27b-dflash2.env`, `flux-dsv41-k124.env`, `flux-gemma4-31b.env`, `flux-glm53-exl3.env` |
+| **Multi-Spark Clusters (`2×`/`3×`/`4×`/`6×`/`8×`)** | `2x-spark-cluster.env`, `2x-spark-tp2-disagg.env`, `3x-spark-pp3-disagg.env`, `4x-spark-cluster.env`, `6x-spark-cluster.env` (`TP=6` / `PP=6`, up to `16.78M` BF16 / `33.55M` NVFP4 KV tokens), `8x-spark-cluster.env` (`TP=8` / `PP=8`, up to `25.17M` BF16 / `50.33M` NVFP4 KV tokens) |
+| **Model-Specific & High-Accuracy Profiles** | `flux-qwen4-35b-accuracy.env` (`Qwen4-35B-A3B` `BF16` LM-head + `MXFP8` router/QSA QAD profile — `85.35%` `GPQA-Diamond`), `flux-qwen38-27b-dflash2.env`, `flux-dsv41-k124.env`, `flux-gemma4-31b.env`, `flux-glm53-exl3.env` |
 | **Discrete Blackwell & Experimental Hardware** | `nvidia-blackwell-sm120.env` (SM120 discrete GPUs), `nvidia-hopper-sm90.env` *(experimental placeholder)* |
 | **Schema-1 TOML Recipe Contracts** | `qwen38-flash-next-qad5500-hybrid-default.toml`, `qwen38-flash-next-qad5500-hybrid-c1-harness.toml`, `qwen38-flash-next-fp8-dense.toml`, `qwen38-flash-next-native-dense.toml` |
 | **Paired CLI Argv Templates** | `flux-serve.argv`, `flux-serve-w4096.argv` |

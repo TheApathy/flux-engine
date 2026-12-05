@@ -89,7 +89,7 @@ class NativeConcurrencyContractTests(unittest.TestCase):
         for marker in (
             "target_only || native_mtp_bootstrap || dflash_bootstrap",
             "native Qwen4 decode is target-only; disable speculative decoding",
-            "native Qwen4 decode requires TP1..TP4 (+ matching EP) with PP1, or PP>=2 with TP1/EP1",
+            "native Qwen4 decode requires TP1..TP8 (+ matching EP) with PP1, or PP>=2 with TP1/EP1",
             "native Qwen4 decode requires resident BF16 KV (or NVFP4) without high-speed swap",
             "validate_kv_block_ownership_prefix_cache(",
             "native Qwen4 decode does not admit prefix-cache ownership",

@@ -666,13 +666,20 @@ pub(crate) fn run_preload(
         return Ok(None);
     }
     let block = super::preflight::kv_block_bytes_all_layers_for_args(config, args)?;
+    let kv_uncapped = matches!(
+        std::env::var("FLUX_KV_POOL_UNCAPPED")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
     let addressable = match args.kv_pool_tokens {
         Some(tokens) => spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
             tokens,
             args.max_seq_len,
             args.max_batch_size,
             args.block_size,
-            args.enable_prefix_caching,
+            args.enable_prefix_caching || kv_uncapped,
         )
         .checked_mul(block)
         .ok_or_else(|| anyhow::anyhow!("KV pool byte overflow"))?,

@@ -191,6 +191,13 @@ fn qwen4_qsa_physical_blocks(args: &cli::ServeArgs) -> Result<usize> {
         args.block_size >= 4 && args.block_size.is_multiple_of(4),
         "Qwen4 QSA requires --block-size divisible by 4"
     );
+    let kv_uncapped = matches!(
+        std::env::var("FLUX_KV_POOL_UNCAPPED")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
     let physical_blocks = match args.kv_pool_tokens {
         // The side cache follows the physical pool, so a shared pool
         // (`--kv-pool-tokens`) reserves for the pool, not every slot.
@@ -199,7 +206,7 @@ fn qwen4_qsa_physical_blocks(args: &cli::ServeArgs) -> Result<usize> {
             args.max_seq_len,
             args.max_batch_size,
             args.block_size,
-            args.enable_prefix_caching,
+            args.enable_prefix_caching || kv_uncapped,
         ),
         None => {
             let blocks_per_seq = args.max_seq_len.div_ceil(args.block_size);
@@ -1075,13 +1082,20 @@ pub(crate) fn startup_projection(
     is_discrete: bool,
 ) -> Result<StartupProjection> {
     let block_bytes = kv_block_bytes_all_layers_for_args(config, args)?;
+    let kv_uncapped = matches!(
+        std::env::var("FLUX_KV_POOL_UNCAPPED")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
     let addressable = match args.kv_pool_tokens {
         Some(tokens) => spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
             tokens,
             args.max_seq_len,
             args.max_batch_size,
             args.block_size,
-            args.enable_prefix_caching,
+            args.enable_prefix_caching || kv_uncapped,
         )
         .checked_mul(block_bytes)
         .context("KV pool byte overflow")?,

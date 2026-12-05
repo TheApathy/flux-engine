@@ -83,14 +83,14 @@ impl Qwen3AttentionLayer {
         anyhow::ensure!(
             matches!(self.kv_dtype, KvCacheDtype::Bf16 | KvCacheDtype::Nvfp4)
                 && !ctx.graph_capture
-                && ctx.config.tp_world_size <= 4
+                && ctx.config.tp_world_size <= 8
                 && (ctx.config.ep_world_size <= 1
                     || ctx.config.ep_world_size == ctx.config.tp_world_size)
                 && ctx.tree_aware_attn.is_none()
                 && ctx.ddtree_parent_ids_dev.is_none()
                 && ctx.self_spec_sparse_draft.is_none()
                 && ctx.ffn_defer.is_none(),
-            "native Qwen4 attention requires eager BF16/NVFP4 TP<=4 (+ matching EP) target execution"
+            "native Qwen4 attention requires eager BF16/NVFP4 TP<=8 (+ matching EP) target execution"
         );
         anyhow::ensure!(
             self.mrope_interleaved,
@@ -534,12 +534,12 @@ impl Qwen3AttentionLayer {
         );
         anyhow::ensure!(
             !ctx.graph_capture
-                && ctx.config.tp_world_size <= 4
+                && ctx.config.tp_world_size <= 8
                 && (ctx.config.ep_world_size <= 1
                     || ctx.config.ep_world_size == ctx.config.tp_world_size)
                 && ctx.self_spec_sparse_draft.is_none()
                 && ctx.ffn_defer.is_none(),
-            "native Qwen4 target MLP is eager TP<=4 (+ matching EP) target-only"
+            "native Qwen4 target MLP is eager TP<=8 (+ matching EP) target-only"
         );
         anyhow::ensure!(
             matches!(self.ffn, crate::layers::FfnComponent::Moe(_)),

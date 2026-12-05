@@ -2444,8 +2444,8 @@ impl MoeLayer {
                 && !ctx.graph_capture
                 && !super::qwen4_moe_status::is_capturing(ctx.gpu, stream)
                 && !super::dump::enabled()
-                && ctx.config.ep_world_size <= 4
-                && ctx.config.tp_world_size <= 4
+                && ctx.config.ep_world_size <= 8
+                && ctx.config.tp_world_size <= 8
                 && ctx.config.moe_intermediate_size == shape.inter
                 && ctx.config.num_experts == shape.experts
                 && ctx.config.num_experts_per_tok == shape.top_k

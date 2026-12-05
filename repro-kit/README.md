@@ -1,4 +1,4 @@
-# Flux Engine — Production Container (`ghcr.io/theapathy/flux-engine:v1.2.8` / `:gb10` / `:sm120` / `:latest`)
+# Flux Engine — Production Container (`ghcr.io/theapathy/flux-engine:v1.2.9` / `:gb10` / `:sm120` / `:latest`)
 
 **Native Rust/CUDA (`sm_121a` / `sm_120a`) Inference Engine for NVIDIA Blackwell & DGX Spark (GB10)**  
 *Zero-Config Local Model Auto-Detection · OpenAI & Anthropic Compatible Server · Built-in `lil-bench` (Matrix, Concurrency Sweeps & Estonia 136.6K) · Automated SVG/PNG & Markdown Model Cards · Full Diagnostics & Privacy Opt-Out*
@@ -8,20 +8,20 @@
 ## 1. Container Image Tags & Installation
 
 ```bash
-# Multi-arch v1.2.8 tags (automatically selects linux/arm64 on GB10 and linux/amd64 on SM120)
-docker pull ghcr.io/theapathy/flux-engine:v1.2.8
+# Multi-arch v1.2.9 tags (automatically selects linux/arm64 on GB10 and linux/amd64 on SM120)
+docker pull ghcr.io/theapathy/flux-engine:v1.2.9
 docker pull ghcr.io/theapathy/flux-engine:latest
 
 # Or pin an explicit architecture tag
-docker pull ghcr.io/theapathy/flux-engine:v1.2.8-gb10   # linux/arm64 (NVIDIA GB10 / DGX Spark)
-docker pull ghcr.io/theapathy/flux-engine:v1.2.8-sm120  # linux/amd64 (RTX 50-series / RTX PRO 6000)
+docker pull ghcr.io/theapathy/flux-engine:v1.2.9-gb10   # linux/arm64 (NVIDIA GB10 / DGX Spark)
+docker pull ghcr.io/theapathy/flux-engine:v1.2.9-sm120  # linux/amd64 (RTX 50-series / RTX PRO 6000)
 ```
 
 | Image Reference | Architecture | CUDA / OS Runtime | Included Capabilities |
 | :--- | :--- | :--- | :--- |
-| `ghcr.io/theapathy/flux-engine:v1.2.8` (`:latest`) | Multi-arch (`linux/arm64` + `linux/amd64`) | CUDA 13.0 / Ubuntu 24.04 | Signed multi-arch OCI index resolving to `v1.2.8-gb10` on ARM64 and `v1.2.8-sm120` on x86_64 |
-| `ghcr.io/theapathy/flux-engine:v1.2.8-gb10` (`:gb10`) | `linux/arm64` (`sm_121a`) | CUDA 13.0 / Ubuntu 24.04 | GB10 production release (`docker/gb10/Dockerfile` packages `flux-server-real` with FlashInfer FA2, pre-seeded `cublaslt_plans_v2.json`, `flux` CLI, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
-| `ghcr.io/theapathy/flux-engine:v1.2.8-sm120` (`:sm120`) | `linux/amd64` (`sm_120a`) | CUDA 13.0 / Ubuntu 24.04 | Discrete Blackwell SM120 production release (`docker/sm120/Dockerfile` packages `flux-server-real` with FlashInfer FA2, NCCL multi-GPU, `flux` CLI, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
+| `ghcr.io/theapathy/flux-engine:v1.2.9` (`:latest`) | Multi-arch (`linux/arm64` + `linux/amd64`) | CUDA 13.0 / Ubuntu 24.04 | Signed multi-arch OCI index resolving to `v1.2.9-gb10` on ARM64 and `v1.2.9-sm120` on x86_64 |
+| `ghcr.io/theapathy/flux-engine:v1.2.9-gb10` (`:gb10`) | `linux/arm64` (`sm_121a`) | CUDA 13.0 / Ubuntu 24.04 | GB10 production release (`docker/gb10/Dockerfile` packages `flux-server-real` with FlashInfer FA2, pre-seeded `cublaslt_plans_v2.json`, `flux` CLI, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
+| `ghcr.io/theapathy/flux-engine:v1.2.9-sm120` (`:sm120`) | `linux/amd64` (`sm_120a`) | CUDA 13.0 / Ubuntu 24.04 | Discrete Blackwell SM120 production release (`docker/sm120/Dockerfile` packages `flux-server-real` with FlashInfer FA2, NCCL multi-GPU, `flux` CLI, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
 
 See the [qualification runbook](QWEN4_R9_QUALIFICATION.md) and
 [exact-image release wrapper](R15_EXACT_IMAGE_RELEASE.md) for receipt verification
@@ -194,6 +194,7 @@ docker exec -it <container_name> lil-bench prefill
 
 # Accuracy evaluation (gsm8k, mmlu-pro, gpqa-diamond, or all):
 docker exec -it <container_name> lil-bench accuracy gsm8k
+docker exec -it <container_name> lil-bench accuracy gpqa-diamond --speedrun --accuracy-sampling
 
 # Full unified suite (matrix + coding + concurrency 1,2,4,8 + estonia + cards):
 docker exec -it <container_name> lil-bench suite
@@ -246,6 +247,9 @@ Run `flux list-models` or `flux inspect` to verify how any local directory in `/
 | `2x-spark-1m` | Dual-Spark 1M BF16 KV | 2x DGX Spark 1M (`1,048,576`) lossless BF16 context | `recipes/2x-spark-tp2-disagg.env`, `--max-seq-len 1048576 --rope-yarn-factor 4` |
 | `3x-spark` | Triple-Spark PP=3 / Disagg | 3x DGX Spark pipeline ring or 1P+2D disaggregation | `recipes/3x-spark-pp3-disagg.env`, `min_seq_len=262144` |
 | `4x-spark` | Quad-Spark TP=4+EP=4 / PP=4 | 4x DGX Spark cluster (`FLUX_PP_SIZE=4` for PP=4 ring) | `recipes/4x-spark-cluster.env`, `min_seq_len=262144` |
+| `6x-spark` (`tp6` / `pp6`) | Hexa-Spark TP=6+EP=6 / PP=6 | 6x DGX Spark cluster with natural physics-based KV pool scaling | `recipes/6x-spark-cluster.env`, up to `12.58M` (`TP=6`) / `16.78M` (`PP=6`) BF16 KV or `33.55M` NVFP4 KV |
+| `8x-spark` (`tp8` / `pp8`) | Octa-Spark TP=8+EP=8 / PP=8 | 8x DGX Spark cluster with natural physics-based KV pool scaling | `recipes/8x-spark-cluster.env`, up to `16.78M` (`TP=8`) / `25.17M` (`PP=8`) BF16 KV or `50.33M` NVFP4 KV |
+| `accuracy` (`high-accuracy` / `qad`) | BF16 LM-Head + MXFP8 Router/QSA | Peak reasoning accuracy on `JMNI-Labs/Qwen4-35B-A3B-NVFP4-Hybrid` (`85.35%` `GPQA-Diamond`) | `recipes/flux-qwen4-35b-accuracy.env`, `ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16`, `ATLAS_LM_HEAD_INT8_BLOCK32=0` |
 | `512k` | Extended 512K (`W=4096`) | Extended 512K RoPE/YaRN context for non-QSA models *(refused on `Qwen3.8-Flash-Next`)* | `--max-seq-len 524288` with automatic YaRN scaling |
 | `1m` / `yarn` | Extended 1M (`W=4096`) | Extended 1M RoPE/YaRN context for non-QSA models *(refused on `Qwen3.8-Flash-Next`; use `1m-nvfp4` or `2x-spark-1m`)* | `--max-seq-len 1048576 --rope-yarn-factor 4` |
 | `exact` | Exact Full | Strict reference validation | `recipes/flux-exact-reference.env`, full `O(N^2)` attention, speculation disabled |

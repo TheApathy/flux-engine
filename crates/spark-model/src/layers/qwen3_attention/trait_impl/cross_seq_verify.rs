@@ -421,13 +421,13 @@ impl Qwen3AttentionLayer {
                     ctx.graph_capture,
                     any_qsa_non_dense_prefix
                 )
-                && ctx.config.tp_world_size <= 4
-                && ctx.config.ep_world_size <= 4
+                && ctx.config.tp_world_size <= 8
+                && ctx.config.ep_world_size <= 8
                 && ctx.ddtree_parent_ids_dev.is_none()
                 && ctx.tree_aware_attn.is_none()
                 && ctx.ffn_defer.is_none()
                 && ctx.self_spec_sparse_draft.is_none(),
-            "cross-sequence Qwen4 attention verify requires flat-chain TP<=4/EP<=4 (graph capture requires DenseAll or QSA dense-prefix)"
+            "cross-sequence Qwen4 attention verify requires flat-chain TP<=8/EP<=8 (graph capture requires DenseAll or QSA dense-prefix)"
         );
         let max_k = frame.max_k();
         let rows = frame.rows();

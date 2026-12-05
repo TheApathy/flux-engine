@@ -4,6 +4,18 @@
 
 ---
 
+## [v1.2.9] — 2026-12-05 (`Qwen4-35B-A3B-NVFP4-Hybrid` `85.35%` `GPQA-Diamond` Accuracy Recipe, Natural `TP=1..8` / `TP=6` KV Pool Scaling, & `6x/8x-spark` Cluster Profiles)
+
+- **`GPQA-Diamond` Surges `78.28% → 85.35%` (`+7.07 pp`, `169 / 198`) via `JMNI-Labs/Qwen4-35B-A3B-NVFP4-Hybrid` + `FLUX_MODE=accuracy` (`GB10`, `BF16` KV, `C=32` `Native-MTP`, `0` errors / `0` truncations / `0` `hit_max_tokens`):**
+  - **Domain Breakdown (`198` graduate science items, Wilson 95% CI `79.76%–89.60%`):** **`Physics` `95.35%`** (`82 / 86`, `+5.82 pp`), **`Chemistry` `79.57%`** (`74 / 93`, `+8.60 pp`), **`Biology` `68.42%`** (`13 / 19`, `+5.26 pp`).
+  - **GSM8K (`1,319` items):** **`97.27%`** (`1,283 / 1,319` at `T=0`) and **`96.21%`** (`1,269 / 1,319` single-sample at `T=1.0, top_p=0.95, top_k=20`, `0` errors / `0` truncations), alongside **`MMLU-Pro` `81.40%`** (`814 / 1,000`) and **`Estonia 136.6K` `5/5 PASS`** (`100.0%`).
+  - **Reproducible `FLUX_MODE=accuracy` & `flux-qwen4-35b-accuracy.env` Recipe:** Retains the exact 16-bit `BF16` target `lm_head` (`ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16`, `ATLAS_LM_HEAD_INT8_BLOCK32=0`) while drafters keep `NVFP4`, disables online 4-bit re-quantization of `MXFP8` GDN/QSA/router/indexer/mHC projections (`ATLAS_QWEN4_FAST_PROJ_NVFP4=0`, `ATLAS_QWEN4_PREFILL_ROUTER_W4A4=0`, `ATLAS_QWEN4_PREFILL_QSA_IQ_W4A4=0`, `ATLAS_QWEN4_PREFILL_MOE_W4A4=0`), enables `FLUX_THINK_NUDGE=on`, ranks `-Hybrid`/`-QAD` checkpoints first in `flux-autodetect`, and adds `lil-bench accuracy --accuracy-sampling` (`T=1.0, top_p=0.95, top_k=20`).
+- **Natural Physics-Based KV Cache Pool Scaling Across `TP=1..8` & `PP=1..8` (Including `6x-spark` `TP=6` / `PP=6` and `8x-spark`):**
+  - Added `calculate_uma_kv_budget()` + `_EXTENDED_KV_POOL_TIERS` (up to `64M` tokens) in `repro-kit/flux-autodetect`, modeling resident `PLE` (`19.1 GiB`) separately from sharded decoder/MoE weights so KV pools scale smoothly with `MemAvailable` and topology: `1×` Spark `Qwen4-35B` scales naturally to **`768K–2.10M` `BF16`** (`1.57M–4.19M` `NVFP4`), `6x-spark` (`PP=6` on 48-layer Qwen / `TP=6+EP=6` on 384-expert `DeepSeek-V4.1`) unlocks **`16.78M` `BF16` / `33.55M` `NVFP4`** (and `524K–1.57M` MLA KV), and `8x-spark` scales up to **`25.17M` `BF16` / `41.94M` `NVFP4`**.
+  - Uncapped shared KV pool allocation past `C × max_seq_len` when `FLUX_KV_POOL_UNCAPPED=1` is active (with safe post-load budget auto-clamping above the `16 GiB` GB10 UMA floor in `build.rs`, `preflight.rs`, and `fit_estimate.rs`), and lifted `Qwen4` distributed concurrency/kernel topology gates from `1..=4` to **`1..=8` ranks** (`TP=1, 2, 4, 6, 8` and `PP=2..8`).
+
+---
+
 ## [v1.2.8] — 2026-12-05 (`Qwen4-35B-A3B` Full-Split Accuracy & `Estonia 136.6K` Certification, `C=32` Speedrun Auto-Sizing, `FLUX_KV_ADMIT_WATERMARK` Bridge, & Refreshed Cards)
 
 - **Live-Certified Full-Split Greedy `T=0` Accuracy & `Estonia 136.6K` Speedrun (`Qwen4-35B-A3B-NVFP4`, `GB10`, `BF16` KV, `2,522` evaluations, `2,678,787` tokens, `0` truncations / `0` errors / `0` panics):**

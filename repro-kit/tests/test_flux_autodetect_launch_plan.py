@@ -2173,12 +2173,13 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         self.assertEqual(p32["env"]["FLUX_KV_POOL_TOKENS"], "786432")
         self.assertEqual(p32["env"]["ATLAS_KV_ADMIT_WATERMARK"], "12288")
 
-        # Desktop Spark with 88 GiB MemAvailable (<98 GiB Flash-Next threshold, >=72 GiB 35B threshold)
-        # still provisions 384K @ C=16 and 768K @ C=32 for 43 GiB Qwen4-35B-A3B-NVFP4.
+        # Desktop Spark with 88 GiB MemAvailable naturally scales Qwen4-35B-A3B-NVFP4
+        # to 786,432 (768K) BF16 tokens at C=16..32, 92 GiB scales to 1,048,576 (1M) BF16,
+        # and a clean headless 118 GiB Spark scales to 2,097,152 (2M) BF16 tokens.
         hw_88 = dict(_hardware_info(), mem_available_gib=88.0)
         m_88 = dict(base_35b)
         m_88["speculative"] = dict(base_35b["speculative"])
-        for conc_88, exp_pool, exp_wm in ((16, "393216", "32768"), (32, "786432", "12288")):
+        for conc_88, exp_pool, exp_wm in ((16, "786432", "32768"), (32, "786432", "12288")):
             with (
                 mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": str(conc_88)}, clear=True),
                 mock.patch.object(flux_autodetect, "detect_hardware_topology", return_value=hw_88),
@@ -2187,6 +2188,83 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
                 p_88 = flux_autodetect.build_launch_plan(m_88, "auto", [])
             self.assertEqual(p_88["env"]["FLUX_KV_POOL_TOKENS"], exp_pool)
             self.assertEqual(p_88["env"]["ATLAS_KV_ADMIT_WATERMARK"], exp_wm)
+
+        hw_94 = dict(_hardware_info(), mem_available_gib=94.0)
+        with (
+            mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": "16"}, clear=True),
+            mock.patch.object(flux_autodetect, "detect_hardware_topology", return_value=hw_94),
+            mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+        ):
+            p_94 = flux_autodetect.build_launch_plan(dict(m_88, speculative=dict(base_35b["speculative"])), "auto", [])
+        self.assertEqual(p_94["env"]["FLUX_KV_POOL_TOKENS"], "1048576")
+
+        hw_118 = dict(_hardware_info(), mem_available_gib=118.0)
+        with (
+            mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": "16"}, clear=True),
+            mock.patch.object(flux_autodetect, "detect_hardware_topology", return_value=hw_118),
+            mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+        ):
+            p_118 = flux_autodetect.build_launch_plan(dict(m_88, speculative=dict(base_35b["speculative"])), "auto", [])
+        self.assertGreaterEqual(int(p_118["env"]["FLUX_KV_POOL_TOKENS"]), 2097152)
+
+        # Multi-Spark natural scaling up to 6x-spark (TP=6 / PP=6) and 8x-spark (TP=8):
+        # 1) 48-layer Qwen3.8-Flash-Next at 6x-spark defaults to PP=6 and unlocks >=16M BF16 / >=32M NVFP4 KV!
+        fn_6x = _qsa_model_info()
+        fn_6x["num_hidden_layers"] = 48
+        with (
+            mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": "16"}, clear=True),
+            mock.patch.object(flux_autodetect, "detect_hardware_topology", return_value=hw_118),
+            mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+        ):
+            p_6x_bf16 = flux_autodetect.build_launch_plan(fn_6x, "6x-spark", [])
+        self.assertEqual(_arg_value(p_6x_bf16["command"], "--world-size"), "6")
+        self.assertEqual(_arg_value(p_6x_bf16["command"], "--pp-size"), "6")
+        self.assertGreaterEqual(int(p_6x_bf16["env"]["FLUX_KV_POOL_TOKENS"]), 16777216)
+        self.assertEqual(p_6x_bf16["env"].get("FLUX_KV_POOL_UNCAPPED"), "1")
+
+        # 2) DeepSeek-V4.1 (384 experts, MLA KV) at 6x-spark selects TP=6 + EP=6 and natural multi-million KV pool!
+        ds_6x = _qsa_model_info()
+        ds_6x.update(
+            {
+                "name": "DeepSeek-V4.1-Flash",
+                "path": "/models/DeepSeek-V4.1-Flash",
+                "kernel_target": "deepseek-v4.1",
+                "num_hidden_layers": 40,
+                "num_attention_heads": 60,
+                "num_key_value_heads": 1,
+                "num_experts": 384,
+                "quantization": "NVFP4",
+                "max_position_embeddings": 131072,
+                "recommended_max_seq_len": 131072,
+                "requires_qwen4_qsa": False,
+                "speculative": {"mode": "none", "drafter_path": None, "gamma": 0, "native_mtp_k": 0},
+            }
+        )
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(flux_autodetect, "detect_hardware_topology", return_value=hw_118),
+            mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+        ):
+            p_ds_tp6 = flux_autodetect.build_launch_plan(ds_6x, "6x-spark", [])
+        self.assertEqual(_arg_value(p_ds_tp6["command"], "--world-size"), "6")
+        self.assertEqual(_arg_value(p_ds_tp6["command"], "--tp-size"), "6")
+        self.assertEqual(_arg_value(p_ds_tp6["command"], "--ep-size"), "6")
+        self.assertGreaterEqual(int(p_ds_tp6["env"]["FLUX_KV_POOL_TOKENS"]), 524288)
+        self.assertEqual(p_ds_tp6["env"].get("FLUX_KV_POOL_UNCAPPED"), "1")
+
+        # 3) High-accuracy QAD/Hybrid recipe (FLUX_MODE=accuracy) enables BF16 target lm_head,
+        # disables 4-bit online re-quantization of MXFP8 projections, and turns on FLUX_THINK_NUDGE.
+        with (
+            mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": "32"}, clear=True),
+            mock.patch.object(flux_autodetect, "detect_hardware_topology", return_value=hw_88),
+            mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+        ):
+            p_acc = flux_autodetect.build_launch_plan(dict(m_88, speculative=dict(base_35b["speculative"])), "accuracy", [])
+        self.assertEqual(p_acc["env"]["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
+        self.assertEqual(p_acc["env"]["ATLAS_LM_HEAD_INT8_BLOCK32"], "0")
+        self.assertEqual(p_acc["env"]["ATLAS_QWEN4_FAST_PROJ_NVFP4"], "0")
+        self.assertEqual(p_acc["env"]["ATLAS_QWEN4_PREFILL_ROUTER_W4A4"], "0")
+        self.assertEqual(p_acc["env"]["FLUX_THINK_NUDGE"], "on")
 
         m_wm = dict(base_35b)
         m_wm["speculative"] = dict(base_35b["speculative"])

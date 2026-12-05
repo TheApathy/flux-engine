@@ -82,14 +82,14 @@ impl TransformerModel {
             && config.ep_world_size == 1
             && ((config.pp_world_size == 1 && self.comm.is_none())
                 || (config.pp_world_size >= 2 && self.comm.is_some())))
-            || ((2..=4).contains(&config.tp_world_size)
+            || ((2..=8).contains(&config.tp_world_size)
                 && (config.ep_world_size <= 1 || config.ep_world_size == config.tp_world_size)
                 && config.pp_world_size == 1
                 && self.comm.is_some());
         require(
             topology_ok,
             R::Topology,
-            "native Qwen4 decode requires TP1..TP4 (+ matching EP) with PP1, or PP>=2 with TP1/EP1",
+            "native Qwen4 decode requires TP1..TP8 (+ matching EP) with PP1, or PP>=2 with TP1/EP1",
         )?;
         let target_only =
             !self.self_speculative && (!self.any_proposer() || self.speculation_forced_disabled);

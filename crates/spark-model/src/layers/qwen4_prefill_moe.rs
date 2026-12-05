@@ -480,7 +480,7 @@ pub(crate) fn admit_request(config: &ModelConfig, rows: usize, start: usize) -> 
             && canonical_trunk
             && !config.use_fp32_residual()
             && (config.ep_world_size <= 1 || config.ep_world_size == config.tp_world_size)
-            && config.tp_world_size <= 4,
+            && config.tp_world_size <= 8,
         "{SELECTOR} requires a canonical BF16-residual Qwen4 MoE geometry"
     );
     plan::validate_exact_qkv16_composition(
@@ -566,7 +566,7 @@ pub(crate) fn validate(ctx: &ForwardContext, rows: usize, start: usize) -> Resul
     crate::layers::moe::qwen4_prefill_compact::validate_context(ctx, rows)?;
     ensure!(
         (ctx.config.ep_world_size <= 1 || ctx.config.ep_world_size == ctx.config.tp_world_size)
-            && ctx.config.tp_world_size <= 4
+            && ctx.config.tp_world_size <= 8
             && !ctx.graph_capture
             && ctx.ddtree_parent_ids_dev.is_none()
             && ctx.tree_aware_attn.is_none()

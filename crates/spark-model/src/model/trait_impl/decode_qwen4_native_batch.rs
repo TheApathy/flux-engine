@@ -464,14 +464,14 @@ impl TransformerModel {
             && self.config.ep_world_size == 1
             && ((self.config.pp_world_size == 1 && self.comm.is_none())
                 || (self.config.pp_world_size >= 2 && self.comm.is_some())))
-            || ((2..=4).contains(&self.config.tp_world_size)
+            || ((2..=8).contains(&self.config.tp_world_size)
                 && (self.config.ep_world_size <= 1
                     || self.config.ep_world_size == self.config.tp_world_size)
                 && self.config.pp_world_size == 1
                 && self.comm.is_some());
         anyhow::ensure!(
             topology_ok,
-            "native Qwen4 decode requires TP1..TP4 (+ matching EP) with PP1, or PP>=2 with TP1/EP1"
+            "native Qwen4 decode requires TP1..TP8 (+ matching EP) with PP1, or PP>=2 with TP1/EP1"
         );
         let target_only =
             !self.self_speculative && (!self.any_proposer() || self.speculation_forced_disabled);

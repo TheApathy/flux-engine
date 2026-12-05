@@ -823,10 +823,12 @@ Built-in Presets (replicates our exact evaluation & model card pipeline):
   lil-bench prefill [--prefill-contexts 8k,16k,32k,64k,128k] [--output /results/prefill-sweep.json]
       Runs a dedicated prefill-only sweep across all context depths.
 
-  lil-bench accuracy [gsm8k|mmlu-pro|gpqa-diamond|all] [--concurrency 1] [--speedrun] [--output /results/accuracy-{suite}.json]
+  lil-bench accuracy [gsm8k|mmlu-pro|gpqa-diamond|all] [--concurrency 1] [--speedrun] [--accuracy-sampling] [--output /results/accuracy-{suite}.json]
       Runs the built-in standardized accuracy evaluation suite (default output: /results/accuracy-{suite}.json,
       expanding to accuracy-<profile>.json per profile when suite=all). Pass --speedrun to auto-scale concurrency
-      from the server KV pool (up to C=32) with tuned per-profile max_tokens caps (8K / 12K / 32K). In air-gapped
+      from the server KV pool (up to C=32) with tuned per-profile max_tokens caps (8K / 12K / 32K). Pass
+      --accuracy-sampling to apply Qwen4 model-card thinking sampling (temperature=1.0, top_p=0.95; server top_k=20)
+      to break greedy T=0 self-doubt loops, or --server-sampling to leave server defaults untouched. In air-gapped
       mode (HF_HUB_OFFLINE=1), 'accuracy all' automatically skips gpqa-diamond unless gpqa_diamond.jsonl is cached.
 
   lil-bench suite [--output-dir /results]
@@ -1127,6 +1129,11 @@ def main() -> int:
         requested_output = Path(str(out_path_s))
         profile_runs = {"gsm8k": "1319", "mmlu-pro": "1000", "gpqa-diamond": "198"}
         acc_max_tokens, rest = extract_flag(rest, "--max-tokens", None)
+        acc_sampling = "--accuracy-sampling" in rest
+        srv_sampling = "--server-sampling" in rest
+        rest = [a for a in rest if a not in ("--accuracy-sampling", "--server-sampling")]
+        explicit_temp, rest = extract_flag(rest, "--temperature", None)
+        explicit_top_p, rest = extract_flag(rest, "--top-p", None)
         server_acc_cap = _accuracy_max_tokens(host, port) if acc_max_tokens is None else None
         rc = 0
         for profile in profiles:
@@ -1146,6 +1153,18 @@ def main() -> int:
                 )
             )
             req_timeout = "0" if (speedrun or (str(conc).isdigit() and int(str(conc)) > 1)) else "3600"
+            sampling_flags: List[str] = []
+            if srv_sampling:
+                pass
+            elif explicit_temp is not None or explicit_top_p is not None:
+                if explicit_temp is not None:
+                    sampling_flags.extend(["--completion-stats-temperature", str(explicit_temp)])
+                if explicit_top_p is not None:
+                    sampling_flags.extend(["--completion-stats-top-p", str(explicit_top_p)])
+            elif acc_sampling:
+                sampling_flags.extend(["--completion-stats-temperature", "1.0", "--completion-stats-top-p", "0.95"])
+            elif "--completion-stats-temperature" not in rest and "--completion-stats-top-p" not in rest:
+                sampling_flags.extend(["--completion-stats-temperature", "0", "--completion-stats-top-p", "1"])
             cmd = [
                 sys.executable, str(LIL_SCRIPT),
                 "--host", str(host), "--port", str(port),
@@ -1153,8 +1172,7 @@ def main() -> int:
                 "--test-profile", profile,
                 "--profile-concurrency", str(conc),
                 "--profile-runs", profile_runs[profile],
-                "--completion-stats-temperature", "0",
-                "--completion-stats-top-p", "1",
+                *sampling_flags,
                 "--completion-stats-seed", "20261018",
                 "--completion-stats-stall-timeout", "600",
                 "--completion-stats-request-timeout", req_timeout,

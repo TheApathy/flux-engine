@@ -405,6 +405,32 @@ MODES_CATALOG = {
         "min_seq_len": 262144,
         "request_timeout": 1800,
     },
+    "6x-spark": {
+        "summary": "6x DGX Spark natural KV-scaled cluster profile: TP=6 + EP=6 for 6-divisible architectures (e.g. DeepSeek-V4.1 384 experts / MLA KV, Gemma-4) or PP=6 pipeline ring (8 layers/Spark on 48-layer Qwen3.8-Flash-Next, 16M BF16 / 32M NVFP4 KV pool).",
+        "when_to_use": "Six-Spark ConnectX-7 200GbE QSFP/RoCEv2 deployments for maximum multi-node KV pool capacity (up to 16M-32M tokens) and sharded throughput.",
+        "switch_env": "FLUX_MODE=6x-spark",
+        "switch_flag": "--mode 6x-spark",
+        "recipe_file": "6x-spark-cluster.env",
+        "min_seq_len": 262144,
+        "request_timeout": 1800,
+    },
+    "8x-spark": {
+        "summary": "8x DGX Spark TP=8 + EP=8 (or FLUX_PP_SIZE=8 pipeline ring) natural KV-scaled cluster profile (7M-24M BF16 / 12M-40M NVFP4 KV pool).",
+        "when_to_use": "Eight-Spark ConnectX-7 200GbE RoCEv2 deployments.",
+        "switch_env": "FLUX_MODE=8x-spark",
+        "switch_flag": "--mode 8x-spark",
+        "recipe_file": "8x-spark-cluster.env",
+        "min_seq_len": 262144,
+        "request_timeout": 1800,
+    },
+    "accuracy": {
+        "summary": "High-accuracy QAD/Hybrid reasoning profile: keeps exact 16-bit BF16 target lm_head (while drafters use NVFP4), disables online 4-bit re-quantization of MXFP8 GDN/QSA/router/indexer layers, and enables FLUX_THINK_NUDGE=on.",
+        "when_to_use": "GPQA-Diamond, AIME, MMLU-Pro, GSM8K, LiveCodeBench, and hard scientific/math reasoning where maximum logit fidelity and anti-circling thinking nudges are prioritized.",
+        "switch_env": "FLUX_MODE=accuracy",
+        "switch_flag": "--mode accuracy",
+        "recipe_file": "flux-qwen4-35b-accuracy.env",
+        "request_timeout": 1800,
+    },
 }
 
 MODE_ALIASES = {
@@ -491,6 +517,16 @@ MODE_ALIASES = {
     "4x-spark": "4x-spark",
     "tp4": "4x-spark",
     "pp4": "4x-spark",
+    "6x-spark": "6x-spark",
+    "tp6": "6x-spark",
+    "pp6": "6x-spark",
+    "8x-spark": "8x-spark",
+    "tp8": "8x-spark",
+    "pp8": "8x-spark",
+    "accuracy": "accuracy",
+    "high-accuracy": "accuracy",
+    "qad": "accuracy",
+    "flare-qad": "accuracy",
 }
 
 
@@ -1046,7 +1082,8 @@ MODEL_VRAM_PROFILES: Dict[str, Dict[str, Any]] = {
         "default_quant": "NVFP4",
     },
     "qwen4-35b-a3b": {
-        "weights_gib_1x": 42.5,          # NVFP4 + GPU-resident 19.1 GiB FP8 PLE shards
+        "weights_gib_1x": 42.5,          # NVFP4 (23.4 GiB sharded decoder/MoE + 19.1 GiB GPU-resident FP8 PLE)
+        "ple_resident_gib": 19.1,
         "dflash_gib": 0.8,
         "scratch_gib": 1.5,
         "scratch_gib_multi_gpu": 1.5,
@@ -1251,6 +1288,14 @@ _DISCRETE_KV_POOL_TIERS = (
     4096, 8192, 16384, 32768, 65536, 98304, 131072, 163840, 196608,
     262144, 393216, 524288, 786432, 1048576, 1310720, 1572864, 2097152,
     3145728, 4194304, 6291456, 8388608, 12582912, 16777216,
+)
+
+_EXTENDED_KV_POOL_TIERS = (
+    4096, 8192, 16384, 32768, 65536, 98304, 131072, 163840, 196608,
+    262144, 393216, 524288, 786432, 1048576, 1310720, 1572864, 2097152,
+    2621440, 3145728, 4194304, 4718592, 5242880, 6291456, 7340032, 8388608,
+    10485760, 12582912, 14680064, 16777216, 20971520, 25165824, 33554432,
+    41943040, 50331648, 67108864,
 )
 
 
@@ -1465,7 +1510,7 @@ def detect_hardware_topology() -> Dict[str, Any]:
         "uma_page_cache_gib": round(page_cache_gib, 1),
         "hardware_default_seq_len": hw_default_seq_len,
         "hardware_max_seq_len_fp8_kv": hw_max_seq_len,
-        "recommended_tp_size": gpu_count if gpu_count in (2, 4, 8) else 1,
+        "recommended_tp_size": gpu_count if gpu_count in (2, 4, 6, 8) else 1,
         "hardware_recipe": hw_recipe,
     }
     topo_info["container_image"] = recommended_container_image(topo_info)
@@ -1568,6 +1613,7 @@ def estimate_model_vram_spec(model_info: Dict[str, Any]) -> Dict[str, Any]:
                 "weights_gib_pp2",
                 "weights_gib_pp3",
                 "weights_gib_pp4",
+                "ple_resident_gib",
             ):
                 if wk in spec:
                     spec[wk] = round(float(spec[wk]) * scale, 2)
@@ -1622,17 +1668,39 @@ def _shard_weights_per_gpu(spec: Dict[str, Any], tp_size: int, ep_size: int, pp_
     base = float(spec["weights_gib_1x"])
     if tp_size == 1 and ep_size == 1 and pp_size == 1:
         return base
+    ple_gib = float(spec.get("ple_resident_gib") or 0.0)
+    sharded_base = max(1.0, base - ple_gib) if ple_gib > 0.0 else base
     if pp_size > 1:
-        per_stage = base / float(pp_size) + 1.0
+        per_stage = sharded_base / float(pp_size) + 1.0
         if tp_size > 1 or ep_size > 1:
             if spec.get("is_moe"):
-                return round((per_stage * 0.85) / float(max(1, ep_size)) + (per_stage * 0.15) / float(max(1, tp_size)), 2)
-            return round(per_stage / float(max(1, tp_size)) + 0.5, 2)
-        return round(per_stage, 2)
+                sharded = (per_stage * 0.85) / float(max(1, ep_size)) + (per_stage * 0.15) / float(max(1, tp_size))
+                return round(ple_gib + sharded, 2)
+            return round(ple_gib + per_stage / float(max(1, tp_size)) + 0.5, 2)
+        return round(ple_gib + per_stage, 2)
     if spec.get("is_moe"):
         # ~85% routed expert weights scale with EP; ~15% attention/dense/embed scale with TP.
-        return round((base * 0.85) / float(max(1, ep_size)) + (base * 0.15) / float(max(1, tp_size)) + 0.8, 2)
-    return round(base / float(max(1, tp_size)) + 0.6, 2)
+        return round(
+            ple_gib
+            + (sharded_base * 0.85) / float(max(1, ep_size))
+            + (sharded_base * 0.15) / float(max(1, tp_size))
+            + 0.8,
+            2,
+        )
+    return round(ple_gib + sharded_base / float(max(1, tp_size)) + 0.6, 2)
+
+
+def _snap_extended_kv_pool_tokens(max_kv_tokens: int) -> int:
+    """Snap a natural UMA / multi-node KV token budget to the largest clean milestone <= max_kv_tokens."""
+    if max_kv_tokens <= 0:
+        return 0
+    best = 0
+    for tier in _EXTENDED_KV_POOL_TIERS:
+        if tier <= max_kv_tokens:
+            best = tier
+        else:
+            break
+    return best if best > 0 else (max_kv_tokens // 16) * 16
 
 
 def _snap_kv_pool_tokens(max_kv_tokens: int) -> int:
@@ -1844,8 +1912,8 @@ def calculate_discrete_vram_budget(
     min_gpus = 1
     if per_gpu_vram_gib > 0.0:
         min_gpus = 8
-        for cand_n in (1, 2, 4, 8):
-            c_tp = cand_n if cand_n in (1, 2, 4, 8) else 1
+        for cand_n in (1, 2, 4, 6, 8):
+            c_tp = cand_n
             c_ep = c_tp if spec.get("is_moe") else 1
             c_scratch = float(spec.get("scratch_gib_multi_gpu", spec["scratch_gib"]) if cand_n > 1 else spec["scratch_gib"])
             c_w = _shard_weights_per_gpu(spec, c_tp, c_ep, 1)
@@ -1914,6 +1982,104 @@ def calculate_discrete_vram_budget(
         "fits": fits,
         "min_gpus_recommended": min_gpus,
         "fit_reason": fit_reason,
+    }
+
+
+def calculate_uma_kv_budget(
+    model_info: Dict[str, Any],
+    hw: Dict[str, Any],
+    *,
+    tp_size: int = 1,
+    ep_size: int = 1,
+    pp_size: int = 1,
+    kv_cache_dtype: str = "bf16",
+    kv_high_precision_layers: str = "auto",
+    speculative_enabled: bool = False,
+    spec_mode: str = "none",
+    concurrency: int = 1,
+    max_seq_len: int = 131072,
+    max_prefill_tokens: int = 8192,
+) -> Dict[str, Any]:
+    """
+    Natural physics-based UMA KV pool calculator across 1x..8x DGX Spark topologies
+    (TP=1..8, EP=1..8, PP=1..8, including 6-Spark TP=6 and PP=6 clusters).
+    Preserves the 16 GiB GB10 UMA MemAvailable safety floor plus BufferArena and
+    per-slot SSM/PLE/QSA state reserves.
+    """
+    mem_avail_gib = float(hw.get("mem_available_gib") or 0.0)
+    if mem_avail_gib <= 0.0:
+        # Synthetic hardware mocks without /proc/meminfo default to standard desktop 128 GiB Spark.
+        mem_avail_gib = 104.0
+
+    kt_l = str(model_info.get("kernel_target") or "").strip().lower()
+    spec = estimate_model_vram_spec(model_info)
+    world_size = max(1, (tp_size if tp_size == ep_size else tp_size * ep_size) * pp_size)
+    weights_per_gpu = _shard_weights_per_gpu(spec, tp_size, ep_size, pp_size)
+    drafter_gib = float(spec.get("dflash_gib", 0.0)) if (speculative_enabled and spec_mode == "dflash") else 0.0
+    scratch_gib = float(
+        spec.get("scratch_gib_multi_gpu", spec["scratch_gib"]) if world_size > 1 else spec["scratch_gib"]
+    )
+    if max_prefill_tokens > 8192 and spec.get("is_moe"):
+        delta_per_8k = float(spec.get("scratch_gib_16k_delta", 1.5))
+        scratch_gib += ((float(max_prefill_tokens) / 8192.0) - 1.0) * delta_per_8k
+
+    kv_heads = max(1, int(spec.get("kv_heads", 2)))
+    kv_shard_div = float(min(max(1, tp_size), kv_heads) * max(1, pp_size))
+    ssm_shard_div = float(max(1, tp_size) * max(1, pp_size))
+    if concurrency > 1:
+        extra_slots = min(max(1, int(concurrency)), 128) - 1
+        if kt_l in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
+            ssm_per_slot = (0.09 if kt_l == "qwen4-35b-a3b" else 0.11) / ssm_shard_div
+            spec_per_slot = (
+                (0.14 / float(max(1, pp_size))) + (0.04 / ssm_shard_div)
+                if speculative_enabled
+                else 0.0
+            )
+            seq_factor = min(max(4096, int(max_seq_len)), 262144) / 262144.0
+            qsa_per_slot = (0.14 * seq_factor) / kv_shard_div
+            scratch_gib += float(extra_slots) * (ssm_per_slot + spec_per_slot + qsa_per_slot)
+        else:
+            scratch_gib += float(extra_slots) * (0.12 / ssm_shard_div)
+
+    uma_floor_gib = 16.0
+    cuda_runtime_gib = 1.8
+    raw_free_gib = mem_avail_gib - uma_floor_gib - cuda_runtime_gib - weights_per_gpu - drafter_gib - scratch_gib
+    kv_alloc_ratio = 0.88 if raw_free_gib > 0.0 else 0.0
+    free_kv_gib = raw_free_gib * kv_alloc_ratio if raw_free_gib > 0.0 else 0.0
+
+    kv_dtype_l = (kv_cache_dtype or "bf16").lower()
+    if kt_l == "qwen3.8-flash-next":
+        base_kv_kib = _qwen4_kv_kib_per_tok(kv_dtype_l, kv_high_precision_layers)
+    elif kt_l in ("qwen3.8-27b", "qwen3.6-27b", "qwen3.5-27b"):
+        base_kv_kib = _qwen27b_kv_kib_per_tok(kv_dtype_l, kv_high_precision_layers)
+    elif kv_dtype_l == "nvfp4":
+        base_kv_kib = float(spec["kv_kib_per_tok_nvfp4"])
+    elif kv_dtype_l == "fp8":
+        base_kv_kib = float(spec["kv_kib_per_tok_fp8"])
+    else:
+        base_kv_kib = float(spec["kv_kib_per_tok_bf16"])
+
+    kv_kib_per_tok_gpu = max(1.0, base_kv_kib / kv_shard_div)
+    if free_kv_gib > 0.0:
+        raw_tokens = int((free_kv_gib * 1024.0 * 1024.0) / kv_kib_per_tok_gpu)
+        max_kv_tokens = (raw_tokens // 4096) * 4096 if raw_tokens >= 4096 else (raw_tokens // 16) * 16
+    else:
+        max_kv_tokens = 0
+
+    rec_kv_tokens = _snap_extended_kv_pool_tokens(max_kv_tokens)
+    return {
+        "uma": True,
+        "world_size": world_size,
+        "mem_available_gib": round(mem_avail_gib, 1),
+        "uma_floor_gib": uma_floor_gib,
+        "model_weights_per_gpu_gib": round(weights_per_gpu, 2),
+        "drafter_gib": round(drafter_gib, 2),
+        "scratch_overhead_gib": round(scratch_gib, 2),
+        "free_uma_for_kv_per_gpu_gib": round(free_kv_gib, 2),
+        "kv_kib_per_token_per_gpu": round(kv_kib_per_tok_gpu, 2),
+        "max_kv_pool_tokens": max_kv_tokens,
+        "recommended_kv_pool_tokens": rec_kv_tokens,
+        "fits": (free_kv_gib >= 0.5) and (max_kv_tokens >= 4096),
     }
 
 
@@ -2716,11 +2882,15 @@ def select_best_model(models: List[Dict[str, Any]], query: Optional[str] = None)
         name_l = m.get("name", "").lower()
         canonical_score = (
             3
-            if "qwen3.8-flash-next-nvfp4-qad5500-hybrid" in name_l
+            if (
+                "qwen3.8-flash-next-nvfp4-qad5500-hybrid" in name_l
+                or "qwen4-35b-a3b-nvfp4-hybrid" in name_l
+                or ("qwen4-35b" in name_l and ("hybrid" in name_l or "qad" in name_l or "flare" in name_l))
+            )
             else (
                 2
-                if "qwen3.8-flash-next-nvfp4-offload" in name_l
-                else (1 if ("qwen3.8" in name_l or "qwen3.6" in name_l) else 0)
+                if ("qwen3.8-flash-next-nvfp4-offload" in name_l or "qwen4-35b-a3b-nvfp4" in name_l)
+                else (1 if ("qwen4" in name_l or "qwen3.8" in name_l or "qwen3.6" in name_l) else 0)
             )
         )
         is_hybrid_or_moe = 1 if (m.get("num_experts", 0) > 0 or m.get("hidden_size", 0) >= 2048) else 0
@@ -3269,7 +3439,7 @@ def build_launch_plan(
     recipe_file_loaded: Optional[str] = None
     if kt == "qwen3.8-flash-next":
         rec_name = recipe.get("recipe_file", "flux-nextgen-max-prefill-decode.env")
-        if mode_key in ("2x-spark", "2x-spark-1m", "3x-spark", "4x-spark"):
+        if mode_key in ("2x-spark", "2x-spark-1m", "3x-spark", "4x-spark", "6x-spark", "8x-spark"):
             env_vars.update(_load_recipe_env("flux-nextgen-max-prefill-decode.env"))
         env_vars.update(_load_recipe_env(rec_name))
         recipe_file_loaded = rec_name
@@ -3278,6 +3448,25 @@ def build_launch_plan(
             for k in list(env_vars.keys()):
                 if "_PLE_" in k or "WEIGHT_CACHE_RESERVE_GB" in k:
                     env_vars.pop(k, None)
+        if mode_key == "accuracy":
+            env_vars.update(
+                {
+                    "ATLAS_LM_HEAD_INT8_BLOCK32": "0",
+                    "FLUX_LM_HEAD_INT8_BLOCK32": "0",
+                    "ATLAS_QWEN4_TARGET_LMHEAD_MODE": "bf16",
+                    "FLUX_QWEN4_TARGET_LMHEAD_MODE": "bf16",
+                    "ATLAS_QWEN4_FAST_PROJ_NVFP4": "0",
+                    "ATLAS_QWEN4_PREFILL_BA_NVFP4": "0",
+                    "ATLAS_QWEN4_PREFILL_ROUTER_W4A4": "0",
+                    "ATLAS_QWEN4_PREFILL_QSA_IQ_NVFP4": "0",
+                    "ATLAS_QWEN4_PREFILL_QSA_IQ_W4A4": "0",
+                    "ATLAS_QWEN4_PREFILL_SHARED_W4A4": "0",
+                    "ATLAS_QWEN4_PREFILL_MOE_W4A4": "0",
+                    "ATLAS_QWEN4_PREFILL_MHC_W4A4_GATE": "0",
+                    "ATLAS_QWEN4_PREFILL_MHC_NVFP4_PROJ": "0",
+                }
+            )
+            env_vars.setdefault("FLUX_THINK_NUDGE", "on")
     elif kt == "qwen4-35b-a3b":
         qwen4_35b_quant = str(
             model_info.get("quant") or model_info.get("quantization") or ""
@@ -3287,6 +3476,7 @@ def build_launch_plan(
             or os.environ.get("FLUX_PRECISION")
             or ""
         ).strip().lower()
+        is_qwen4_35b_accuracy_mode = mode_key == "accuracy" or req_precision in ("high", "accuracy", "qad")
         is_qwen4_35b_bf16_mode = (
             req_precision == "bf16"
             or mode_key == "exact"
@@ -3486,6 +3676,29 @@ def build_launch_plan(
                     "ATLAS_QWEN4_RELEASE_BF16_QKVZ": "1",
                 }
             )
+            if is_qwen4_35b_accuracy_mode:
+                # High-accuracy QAD/Hybrid recipe: retain exact 16-bit BF16 target lm_head,
+                # native MXFP8 GDN/QSA projections (zero 4-bit online re-quantization),
+                # full-precision router/indexer/mHC gates, V28Q W4A8 MoE prefill (no W4A4),
+                # and automatic anti-circling thinking nudges.
+                env_vars.update(
+                    {
+                        "ATLAS_LM_HEAD_INT8_BLOCK32": "0",
+                        "FLUX_LM_HEAD_INT8_BLOCK32": "0",
+                        "ATLAS_QWEN4_TARGET_LMHEAD_MODE": "bf16",
+                        "FLUX_QWEN4_TARGET_LMHEAD_MODE": "bf16",
+                        "ATLAS_QWEN4_FAST_PROJ_NVFP4": "0",
+                        "ATLAS_QWEN4_PREFILL_BA_NVFP4": "0",
+                        "ATLAS_QWEN4_PREFILL_ROUTER_W4A4": "0",
+                        "ATLAS_QWEN4_PREFILL_QSA_IQ_NVFP4": "0",
+                        "ATLAS_QWEN4_PREFILL_QSA_IQ_W4A4": "0",
+                        "ATLAS_QWEN4_PREFILL_SHARED_W4A4": "0",
+                        "ATLAS_QWEN4_PREFILL_MOE_W4A4": "0",
+                        "ATLAS_QWEN4_PREFILL_MHC_W4A4_GATE": "0",
+                        "ATLAS_QWEN4_PREFILL_MHC_NVFP4_PROJ": "0",
+                    }
+                )
+                env_vars.setdefault("FLUX_THINK_NUDGE", "on")
         elif is_qwen4_35b_bf16_mode:
             # 16-bit BF16 upper-bound Tensor-Core tier (FLUX_PRECISION=bf16 or FLUX_MODE=exact):
             # 100% 16-bit BF16 cuBLASLt dense projections + BF16 Flash-Attention/QSA +
@@ -3605,7 +3818,11 @@ def build_launch_plan(
             }
         env_vars.update(overlay)
 
-    if topo == "4x-spark":
+    if topo == "8x-spark":
+        _apply_hw_overlay("8x-spark-cluster.env")
+    elif topo == "6x-spark":
+        _apply_hw_overlay("6x-spark-cluster.env")
+    elif topo == "4x-spark":
         _apply_hw_overlay("4x-spark-cluster.env")
     elif topo == "3x-spark":
         _apply_hw_overlay("3x-spark-pp3-disagg.env")
@@ -3718,6 +3935,36 @@ def build_launch_plan(
         # 128 local experts/Spark (~22 GiB weights/Spark), fused MoE, W=8 DFlash2 C=1..16.
         tp_size = 4
         ep_size = 4
+    elif mode_key == "6x-spark" and tp_size == 1 and ep_size == 1 and pp_size == 1:
+        # 6x Spark auto-selects TP=6 (+ EP=6) when model heads/experts divide by 6
+        # (e.g. DeepSeek-V4.1 384 experts / MLA KV, Gemma-4), or PP=6 when layers
+        # divide by 6 (e.g. 48-layer Qwen3.8-Flash-Next -> 8 layers/Spark).
+        n_q = int(model_info.get("num_attention_heads") or 0)
+        n_kv = int(model_info.get("num_key_value_heads") or MODEL_VRAM_PROFILES.get(kt, {}).get("kv_heads", 2))
+        n_lk = int(model_info.get("linear_num_key_heads") or (16 if bool(model_info.get("requires_qwen4_qsa")) else 0))
+        n_exp = int(model_info.get("num_experts") or 0)
+        n_lay = int(model_info.get("num_hidden_layers") or 0)
+        is_moe_6 = bool(n_exp > 0 or MODEL_VRAM_PROFILES.get(kt, {}).get("is_moe", False))
+        tp6_ok = (
+            (n_q == 0 or n_q % 6 == 0)
+            and (n_lk == 0 or n_lk % 6 == 0)
+            and (n_kv > 0 and (n_kv % 6 == 0 or 6 % n_kv == 0))
+        )
+        if tp6_ok and (not bool(model_info.get("requires_qwen4_qsa")) or n_lk % 6 == 0):
+            tp_size = 6
+            ep_size = 6 if (is_moe_6 and (n_exp == 0 or n_exp % 6 == 0)) else 1
+        elif n_lay > 0 and n_lay % 6 == 0:
+            pp_size = 6
+        else:
+            tp_size = 6
+            ep_size = 6 if (is_moe_6 and (n_exp == 0 or n_exp % 6 == 0)) else 1
+    elif mode_key == "8x-spark" and tp_size == 1 and ep_size == 1 and pp_size == 1:
+        is_moe_8 = bool(
+            model_info.get("num_experts", 0) > 0
+            or MODEL_VRAM_PROFILES.get(kt, {}).get("is_moe", False)
+        )
+        tp_size = 8
+        ep_size = 8 if is_moe_8 else 1
     elif (
         single_host_multi_gpu
         and not explicit_tp
@@ -3728,14 +3975,20 @@ def build_launch_plan(
         and ep_size == 1
         and pp_size == 1
     ):
-        # Single-host discrete multi-GPU (e.g. 2x RTX 5090, 2x RTX PRO 5000, 2x/4x RTX PRO 6000):
-        # auto-select TP=2 / TP=4 (+ EP=TP for MoE models), capping Qwen4 QSA at world_size<=4.
+        # Single-host discrete multi-GPU (e.g. 2x RTX 5090, 2x RTX PRO 5000, 2x/4x/6x/8x RTX PRO 6000):
+        # auto-select TP (+ EP=TP for MoE models), falling back to PP=6 when 6 GPUs host a 48-layer QSA model.
         is_moe_model = bool(
             model_info.get("num_experts", 0) > 0
             or MODEL_VRAM_PROFILES.get(kt, {}).get("is_moe", False)
         )
-        if det_gpu_count in (2, 4, 8):
-            auto_tp = min(det_gpu_count, 4) if bool(model_info.get("requires_qwen4_qsa")) else det_gpu_count
+        if det_gpu_count == 6 and bool(model_info.get("requires_qwen4_qsa")):
+            if int(model_info.get("num_hidden_layers") or 0) % 6 == 0:
+                pp_size = 6
+            else:
+                tp_size = 4
+                ep_size = 4 if is_moe_model else 1
+        elif det_gpu_count in (2, 4, 6, 8):
+            auto_tp = min(det_gpu_count, 4) if (bool(model_info.get("requires_qwen4_qsa")) and det_gpu_count == 8) else det_gpu_count
             tp_size = auto_tp
             ep_size = auto_tp if is_moe_model else 1
         elif det_gpu_count == 3 and int(model_info.get("num_hidden_layers") or 0) % 3 == 0:
@@ -3748,6 +4001,8 @@ def build_launch_plan(
         2 if mode_key in ("2x-spark", "2x-spark-1m") else 1,
         3 if mode_key == "3x-spark" else 1,
         4 if mode_key == "4x-spark" else 1,
+        6 if mode_key == "6x-spark" else 1,
+        8 if mode_key == "8x-spark" else 1,
     )
     if world_size > 1:
         # Routed weight grouping is single-rank TP1/EP1 only (`weights.rs`).
@@ -3912,7 +4167,7 @@ def build_launch_plan(
         or (profile is not None and profile["speculation"] == "none")
     )
     dflash_topo_ok = (world_size == 1) or (
-        tp_size in (2, 4) and ep_size in (1, tp_size) and pp_size == 1 and world_size == tp_size
+        tp_size in (2, 4, 6, 8) and ep_size in (1, tp_size) and pp_size == 1 and world_size == tp_size
     )
     dflash_active_for_pool = (
         spec.get("mode") == "dflash"
@@ -4197,6 +4452,23 @@ def build_launch_plan(
     high_uma = is_uma_hw and mem_avail_gib >= 112.0
     tight_uma = is_uma_hw and 0.0 < mem_avail_gib < 98.0
     qwen4_35b_tight_uma = is_uma_hw and 0.0 < mem_avail_gib < 72.0
+    auto_selected_kv_pool = False
+    uma_budget: Optional[Dict[str, Any]] = None
+    if is_uma_hw and vram_budget is None:
+        uma_budget = calculate_uma_kv_budget(
+            model_info,
+            hw,
+            tp_size=tp_size,
+            ep_size=ep_size,
+            pp_size=pp_size,
+            kv_cache_dtype=kv_cache_dtype,
+            kv_high_precision_layers=kv_hp_layers_for_budget,
+            speculative_enabled=dflash_active_for_pool,
+            spec_mode="dflash" if dflash_active_for_pool else str(spec.get("mode") or "none"),
+            concurrency=concurrency,
+            max_seq_len=max_seq_len,
+            max_prefill_tokens=16384 if concurrency == 1 else (4096 if concurrency > 16 else 8192),
+        )
     if kv_pool_tokens is None and vram_budget is not None:
         rec_pool = min(vram_budget["recommended_kv_pool_tokens"], vram_budget["max_kv_pool_tokens"])
         should_auto_pool_discrete = mode_key != "256k" and (
@@ -4210,59 +4482,65 @@ def build_launch_plan(
         )
         if should_auto_pool_discrete and rec_pool >= max_seq_len:
             kv_pool_tokens = max(rec_pool, max_seq_len)
+            auto_selected_kv_pool = True
     elif (
         kv_pool_tokens is None
-        and qsa_concurrency
         and not explicit_seq
         and mode_key != "256k"
+        and (
+            qsa_concurrency
+            or (is_uma_hw and world_size >= 2 and not requires_qsa)
+            or (is_uma_hw and kt == "qwen4-35b-a3b" and mode_key == "high-kv")
+        )
     ):
-        if world_size >= 2:
-            # Multi-Spark (2x-4x GB10 UMA) live-calibrated KV pool sizing across
-            # headless (>=112 GiB free), desktop (98-112 GiB), and tight (<98 GiB)
-            # hosts. Sized against live rank-0 READY MemAvailable & budget_blocks
-            # (with >=16 GiB UMA safety headroom; unlocks >4M pools under
-            # --enable-prefix-caching, C>16, or >256K context).
+        auto_selected_kv_pool = True
+        natural_uma_pool = uma_budget["recommended_kv_pool_tokens"] if uma_budget is not None else 0
+        has_live_uma_telemetry = mem_avail_gib > 0.0 or world_size >= 2
+        if (not requires_qsa or kt == "qwen4-35b-a3b" or world_size >= 5) and has_live_uma_telemetry:
+            # Natural physics-based UMA KV pool scaling across 1x..8x Spark (TP=1..8 / PP=1..8,
+            # including 6x-spark TP=6 and PP=6): scales continuously with MemAvailable,
+            # sharded weights per rank, and KV KiB/token (~1M-2M BF16 / 1.5M-4M NVFP4 on 1x
+            # Qwen4-35B, and up to 16M-40M across 6x/8x Spark clusters).
+            if ple_ram_stage and world_size == 1 and concurrency <= 16:
+                kv_pool_tokens = max_seq_len
+            elif natural_uma_pool >= max_seq_len:
+                kv_pool_tokens = max(natural_uma_pool, max_seq_len)
+            else:
+                kv_pool_tokens = max(262144 if kv_cache_dtype == "bf16" else 524288, max_seq_len)
+        elif world_size >= 2:
+            # 2x-4x GB10 UMA live-calibrated anchor milestones for 74 GiB Qwen3.8-Flash-Next
+            # across headless (>=112 GiB free), desktop (98-112 GiB), and tight (<98 GiB) hosts.
             if pp_size >= 4:
-                # 4x Spark PP=4 (~20.5 GiB weights/rank, 6 KiB/tok BF16 / ~3.2 KiB NVFP4;
-                # live rank-0 budget_blocks=732K -> 11.18M BF16 max above 16 GiB floor).
                 pool = (
                     (16777216 if high_uma else (8388608 if tight_uma else 12582912))
                     if kv_cache_dtype == "nvfp4"
                     else (10485760 if high_uma else (4194304 if tight_uma else 6291456))
                 )
             elif ep_size >= 4:
-                # 4x Spark TP=4 + EP=4 + W=8 DFlash2 (~24.7 GiB weights/rank,
-                # 12 KiB/tok BF16 / ~6.3 KiB NVFP4; live 4M BF16 left 40.2 GiB free).
                 pool = (
                     (10485760 if high_uma else (6291456 if tight_uma else 7340032))
                     if kv_cache_dtype == "nvfp4"
                     else (5242880 if high_uma else (3145728 if tight_uma else 4194304))
                 )
             elif pp_size == 3:
-                # 3x Spark PP=3 (~27.2 GiB weights/rank, 8 KiB/tok BF16 / ~4.2 KiB NVFP4;
-                # live rank-0 budget_blocks=506K -> 7.72M BF16 max above 16 GiB floor).
                 pool = (
                     (12582912 if high_uma else (6291456 if tight_uma else 8388608))
                     if kv_cache_dtype == "nvfp4"
                     else (7340032 if high_uma else (3145728 if tight_uma else 5242880))
                 )
             elif pp_size == 2:
-                # 2x Spark PP=2 (~38 GiB weights/rank, no DFlash2 drafter, 12 KiB/tok BF16).
                 pool = (
                     (8388608 if high_uma else (4194304 if tight_uma else 6291456))
                     if kv_cache_dtype == "nvfp4"
                     else (4718592 if high_uma else (2097152 if tight_uma else 3145728))
                 )
             elif ep_size >= 2:
-                # 2x Spark TP=2 + EP=2 + W=8 DFlash2 (~39 GiB weights/rank,
-                # 12 KiB/tok BF16 / ~6.3 KiB NVFP4; live 4M BF16 left 23.7 GiB free).
                 pool = (
                     (7340032 if high_uma else (4194304 if tight_uma else 5242880))
                     if kv_cache_dtype == "nvfp4"
                     else (4194304 if high_uma else (2097152 if tight_uma else 2621440))
                 )
             else:
-                # 2x/4x Spark TP=2/4, EP=1 (full experts replicated, 12 KiB/tok BF16).
                 pool = (
                     (3145728 if high_uma else (1572864 if tight_uma else 2097152))
                     if kv_cache_dtype == "nvfp4"
@@ -4270,24 +4548,15 @@ def build_launch_plan(
                 )
             kv_pool_tokens = max(pool, max_seq_len)
         elif ple_ram_stage and concurrency <= 16:
-            # RAM-staged PLE keeps the 26.8 GiB PLE table in tmpfs; pair with a
-            # 128K (131,056) mixed NVFP4 KV pool (~1.6 GiB) so C=1..16 runs with
-            # zero MEM_FLOOR_BREACH on 128 GiB GB10 UMA.
             kv_pool_tokens = max_seq_len
         elif concurrency <= 16:
-            # 1x GB10 UMA dynamic pool sizing:
-            #   - Clean headless 128 GiB Spark (>=112 GiB free): 512K BF16 (12.0 GiB) or 1M NVFP4 (12.6 GiB)
-            #   - Desktop Spark / default (98-112 GiB free; >=72 GiB on 43 GiB Qwen4-35B NVFP4): 384K BF16 or 768K NVFP4
-            #   - Tight host (<98 GiB free; <72 GiB on Qwen4-35B NVFP4): 256K BF16 or 512K NVFP4
-            eff_tight = qwen4_35b_tight_uma if (kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4) else tight_uma
             if kv_cache_dtype == "nvfp4":
-                pool = 1048576 if high_uma else (524288 if eff_tight else 786432)
+                pool = 1048576 if high_uma else (524288 if tight_uma else 786432)
             else:
-                pool = 524288 if high_uma else (262144 if eff_tight else 393216)
+                pool = 524288 if high_uma else (262144 if tight_uma else 393216)
             kv_pool_tokens = max(pool, max_seq_len)
         else:
             if kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4 and not qwen4_35b_tight_uma:
-                # 768K BF16 tokens = 15.0 GiB on 10 QSA layers (leaves ~22-26 GiB UMA free at C=32).
                 kv_pool_tokens = max(
                     1048576 if kv_cache_dtype == "nvfp4" else (786432 if concurrency <= 32 else 524288),
                     max_seq_len,
@@ -4370,6 +4639,15 @@ def build_launch_plan(
                 f"FLUX_MAX_SEQ_LEN ({max_seq_len}) sequence"
             )
         env_vars["FLUX_KV_POOL_TOKENS"] = str(kv_pool_tokens)
+        if (
+            auto_selected_kv_pool
+            and kv_pool_tokens > max(1, concurrency) * max_seq_len
+            and "FLUX_KV_POOL_UNCAPPED" not in os.environ
+            and not (custom_env and "FLUX_KV_POOL_UNCAPPED" in custom_env)
+        ):
+            # Unlock physical allocation of natural large shared KV pools (> C * max_seq_len)
+            # while preserving the 16 GiB GB10 UMA MemAvailable safety floor in build.rs.
+            env_vars["FLUX_KV_POOL_UNCAPPED"] = "1"
         # Under a shared KV pool (--kv-pool-tokens), depth-aware admission's
         # default watermark (`max_seq_len`, e.g. 262,144) reserves the full
         # max_tokens per request up front, collapsing a C=16 server to C=1..2
@@ -4854,14 +5132,14 @@ def build_launch_plan(
         in ("mtp", "native-mtp")
     )
     dflash_topology_supported = (world_size == 1) or (
-        tp_size in (2, 4) and ep_size in (1, tp_size) and pp_size == 1 and world_size == tp_size
+        tp_size in (2, 4, 6, 8) and ep_size in (1, tp_size) and pp_size == 1 and world_size == tp_size
     )
     if spec.get("mode") == "dflash" and not dflash_topology_supported:
         # DFlash captures intermediate hidden states across layers and is
-        # qualified for 1x Spark and lockstep TP=2/4 (EP=1 or EP=TP, PP=1).
-        # Under PP>1 (3x/4x Spark), fall back cleanly to native K=5 MTP.
+        # qualified for 1x Spark and lockstep TP=2/4/6/8 (EP=1 or EP=TP, PP=1).
+        # Under PP>1 (3x/4x/6x Spark), fall back cleanly to native K=5 MTP.
         model_info = dict(model_info)
-        if requires_qsa and world_size <= 4:
+        if requires_qsa and world_size <= 8:
             model_info["speculative"] = {
                 "mode": "native-mtp",
                 "drafter_path": None,
@@ -4886,7 +5164,7 @@ def build_launch_plan(
         if (
             kt == "qwen4-35b-a3b"
             and concurrency > spec_concurrency_ceiling
-            and world_size <= 4
+            and world_size <= 8
             and str(env_vars.get("FLUX_SPEC_MODE") or os.environ.get("FLUX_SPEC_MODE") or "").strip() == ""
         ):
             # Above GB10 UMA's 16-slot DFlash2 ring ceiling (e.g. C=32..64), fall back
@@ -4908,7 +5186,7 @@ def build_launch_plan(
             (128 if explicit_mtp_spec else 64) if adaptive_k_effective else 32
         )
     wide_concurrency_target_only = qsa_concurrency and (
-        concurrency > spec_concurrency_ceiling or world_size > 4
+        concurrency > spec_concurrency_ceiling or world_size > 8
     )
     disable_spec = (
         bool(recipe.get("disable_speculation"))
@@ -5174,10 +5452,10 @@ def build_launch_plan(
                 "Qwen4 concurrency requires --kv-cache-dtype bf16 or nvfp4; "
                 "remove FLUX_KV_CACHE_DTYPE or set it to bf16 or nvfp4"
             )
-        if world_size > 4:
+        if world_size > 8:
             raise ValueError(
-                f"Qwen4 concurrency supports 1..=4 distributed ranks (got world_size={world_size}); "
-                "use 2x Spark TP=2, 3x Spark PP=3, or 4x Spark PP=4"
+                f"Qwen4 concurrency supports 1..=8 distributed ranks (got world_size={world_size}); "
+                "use 2x Spark TP=2, 3x Spark PP=3, 4x Spark TP=4/PP=4, 6x Spark PP=6, or 8x Spark TP=8/PP=8"
             )
         # Native C2-C128 batching is the server default while
         # ATLAS_QWEN4_NATIVE_BATCH is unset; 0 is the explicit serial opt-out.

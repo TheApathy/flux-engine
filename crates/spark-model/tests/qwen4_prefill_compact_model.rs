@@ -78,7 +78,7 @@ fn optional_bundle_is_loaded_only_when_explicitly_selected() {
     assert!(policy.contains("qwen4_moe_compact_gemm_k32"));
     assert!(policy.contains("ATLAS_QWEN4_PREFILL_MOE_BATCH"));
     assert!(policy.contains("pub(crate) fn validate_context("));
-    assert!(policy.contains("config.tp_world_size <= 4"));
+    assert!(policy.contains("config.tp_world_size <= 8"));
 }
 
 #[test]

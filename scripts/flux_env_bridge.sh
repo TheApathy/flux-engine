@@ -48,6 +48,9 @@ Options:
                           - 2x-spark          (2-node TP=2 disaggregated cluster profile)
                           - 3x-spark          (3-node PP=3 disaggregated cluster profile)
                           - 4x-spark          (4-node cluster profile)
+                          - 6x-spark          (6-node TP=6 / PP=6 natural KV pool cluster profile)
+                          - 8x-spark          (8-node TP=8 / PP=8 natural KV pool cluster profile)
+                          - accuracy          (Qwen4-35B-A3B BF16 LM-head + MXFP8 router/QSA QAD profile)
   -f, --env-file <FILE> Load an explicit .env recipe file instead of a named mode.
   --list-modes          List all available operating modes and their recipe paths.
   --print-env           Print all active FLUX_* and ATLAS_* environment variables after translation.
@@ -145,6 +148,9 @@ Available Flux Engine Operating Modes (recipes/):
   12. 2x-spark            -> recipes/2x-spark-tp2-disagg.env            (argv: recipes/flux-serve.argv)
   13. 3x-spark            -> recipes/3x-spark-pp3-disagg.env            (argv: recipes/flux-serve.argv)
   14. 4x-spark            -> recipes/4x-spark-cluster.env               (argv: recipes/flux-serve.argv)
+  15. 6x-spark            -> recipes/6x-spark-cluster.env               (argv: recipes/flux-serve.argv)
+  16. 8x-spark            -> recipes/8x-spark-cluster.env               (argv: recipes/flux-serve.argv)
+  17. accuracy            -> recipes/flux-qwen4-35b-accuracy.env        (argv: recipes/flux-serve.argv)
 EOF
     return 0
 fi
@@ -229,9 +235,24 @@ elif [[ -n "${_flux_selected_mode}" ]]; then
             _flux_recipe_file="${_flux_recipes_dir}/4x-spark-cluster.env"
             _flux_argv_file="${_flux_recipes_dir}/flux-serve.argv"
             ;;
+        6x-spark|tp6|ep6|pp6|6x-cluster)
+            _flux_canonical_mode="6x-spark"
+            _flux_recipe_file="${_flux_recipes_dir}/6x-spark-cluster.env"
+            _flux_argv_file="${_flux_recipes_dir}/flux-serve.argv"
+            ;;
+        8x-spark|tp8|ep8|pp8|8x-cluster)
+            _flux_canonical_mode="8x-spark"
+            _flux_recipe_file="${_flux_recipes_dir}/8x-spark-cluster.env"
+            _flux_argv_file="${_flux_recipes_dir}/flux-serve.argv"
+            ;;
+        accuracy|high-accuracy|qad|flare-qad)
+            _flux_canonical_mode="accuracy"
+            _flux_recipe_file="${_flux_recipes_dir}/flux-qwen4-35b-accuracy.env"
+            _flux_argv_file="${_flux_recipes_dir}/flux-serve.argv"
+            ;;
         *)
             echo "[flux_env_bridge] ERROR: Unknown Flux operating mode '${_flux_selected_mode}'." >&2
-            echo "  Valid modes: max-prefill, nextgen, interactive-w4096, fast-prefill, k5-decode, long-context-136k, exact-reference, 256k, 1m-nvfp4, c8, c128, 2x-spark, 3x-spark, 4x-spark" >&2
+            echo "  Valid modes: max-prefill, nextgen, interactive-w4096, fast-prefill, k5-decode, long-context-136k, exact-reference, accuracy, 256k, 1m-nvfp4, c8, c128, 2x-spark, 3x-spark, 4x-spark, 6x-spark, 8x-spark" >&2
             return 2
             ;;
     esac

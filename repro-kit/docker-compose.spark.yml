@@ -13,7 +13,7 @@
 name: flux-repro-kit
 
 x-common-gpu: &common-gpu
-  image: ${FLUX_IMAGE:-ghcr.io/theapathy/flux-engine:v1.2.8}
+  image: ${FLUX_IMAGE:-ghcr.io/theapathy/flux-engine:v1.2.9}
   ulimits:
     memlock: -1
     stack: 67108864

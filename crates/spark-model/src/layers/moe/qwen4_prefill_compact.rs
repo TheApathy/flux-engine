@@ -1056,9 +1056,9 @@ pub(crate) fn admit_request(config: &ModelConfig, rows: usize, start: usize) -> 
     ensure!(
         shape_from_config(config).is_some()
             && !config.use_fp32_residual()
-            && config.ep_world_size <= 4
-            && config.tp_world_size <= 4,
-        "{SELECTOR} requires canonical Flash-Next or Qwen4-35B-A3B (TP<=4, EP<=4)"
+            && config.ep_world_size <= 8
+            && config.tp_world_size <= 8,
+        "{SELECTOR} requires canonical Flash-Next or Qwen4-35B-A3B (TP<=8, EP<=8)"
     );
     // Singleton chunks retain shipping decode and do not engage compact GEMM.
     ensure!(
@@ -1839,8 +1839,8 @@ pub(crate) fn validate_context(ctx: &ForwardContext, rows: usize) -> Result<()> 
         return Ok(());
     }
     ensure!(
-        ctx.config.ep_world_size <= 4 && ctx.config.tp_world_size <= 4,
-        "{SELECTOR} requires TP<=4 and EP<=4 execution"
+        ctx.config.ep_world_size <= 8 && ctx.config.tp_world_size <= 8,
+        "{SELECTOR} requires TP<=8 and EP<=8 execution"
     );
     if rows == 1 {
         return Ok(());

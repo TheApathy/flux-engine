@@ -174,11 +174,11 @@ pub fn validate(admission: Admission<'_>) -> Result<(), &'static str> {
         return Err("native Qwen4 attention requires BF16/NVFP4 KV and BF16 residual storage");
     }
     if admission.tp_world_size == 0
-        || admission.tp_world_size > 4
+        || admission.tp_world_size > 8
         || !(admission.ep_world_size <= 1 || admission.ep_world_size == admission.tp_world_size)
         || ((admission.tp_world_size > 1 || admission.ep_world_size > 1) && !admission.comm_present)
     {
-        return Err("native Qwen4 attention supports TP<=4 with EP=1 or EP=TP (and comm when >1)");
+        return Err("native Qwen4 attention supports TP<=8 with EP=1 or EP=TP (and comm when >1)");
     }
     if admission.graph_capture {
         return Err("native Qwen4 attention is eager-only in the first increment");

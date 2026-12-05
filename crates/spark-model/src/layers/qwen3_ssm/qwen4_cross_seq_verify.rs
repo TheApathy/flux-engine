@@ -534,14 +534,14 @@ impl Qwen3SsmLayer {
         ensure!(
             ctx.config.is_qwen4_exp()
                 && fused_graph_safe
-                && ctx.config.tp_world_size <= 4
+                && ctx.config.tp_world_size <= 8
                 && (ctx.config.ep_world_size <= 1
                     || ctx.config.ep_world_size == ctx.config.tp_world_size)
                 && ctx.ddtree_parent_ids_dev.is_none()
                 && ctx.tree_aware_attn.is_none()
                 && ctx.ffn_defer.is_none()
                 && ctx.self_spec_sparse_draft.is_none(),
-            "cross-sequence Qwen4 SSM verify is flat-chain TP<=4 (+ matching EP) (and requires fused multi-seq GDN under graph capture)"
+            "cross-sequence Qwen4 SSM verify is flat-chain TP<=8 (+ matching EP) (and requires fused multi-seq GDN under graph capture)"
         );
         let mut checked_ks = 0u16;
         for s in 0..frame.seqs() {

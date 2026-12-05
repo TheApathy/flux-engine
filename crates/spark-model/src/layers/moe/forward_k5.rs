@@ -646,8 +646,8 @@ impl MoeLayer {
             "Qwen4 exact MoE requires 4, 5 or 9 rows (2..=9 with ATLAS_QWEN4_HYBRID_ALL_K or 2..=256 on the unified _t_lanes route)"
         );
         anyhow::ensure!(
-            ctx.config.ep_world_size <= 4 && ctx.config.tp_world_size <= 4,
-            "Qwen4 exact NVFP4 MoE supports TP<=4 and EP<=4"
+            ctx.config.ep_world_size <= 8 && ctx.config.tp_world_size <= 8,
+            "Qwen4 exact NVFP4 MoE supports TP<=8 and EP<=8"
         );
         // Under ATLAS_UNIFIED_MOE_LAYOUT the untransposed expert weights are
         // freed and the gate/up/down pointer tables below go stale; only the
@@ -1378,8 +1378,8 @@ impl MoeLayer {
             || output != ctx.buffers.moe_output()
             || crate::layers::qwen4_oracle::root().is_some()
             || !batched_verify_tc_moe_shape_admits(h, moe_inter, shared_inter, num_experts, top_k)
-            || ctx.config.ep_world_size > 4
-            || ctx.config.tp_world_size > 4
+            || ctx.config.ep_world_size > 8
+            || ctx.config.tp_world_size > 8
             || self.weights.router_pre_norm.is_some()
             || self.pre_expert_norm.is_some()
             || self.correction_bias_dev.is_some()
@@ -2046,9 +2046,9 @@ impl MoeLayer {
         );
         anyhow::ensure!(
             ctx.config.is_qwen4_exp()
-                && ctx.config.tp_world_size <= 4
-                && ctx.config.ep_world_size <= 4,
-            "native Qwen4 exact MoE requires TP<=4/EP<=4 target execution"
+                && ctx.config.tp_world_size <= 8
+                && ctx.config.ep_world_size <= 8,
+            "native Qwen4 exact MoE requires TP<=8/EP<=8 target execution"
         );
         anyhow::ensure!(
             self.t_lanes_rows_route(),
