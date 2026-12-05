@@ -30,6 +30,7 @@ impl MoeLayer {
             pre_expert_norm: self.pre_expert_norm,
             pre_expert_norm_k: self.pre_expert_norm_k,
             dense_gemv: self.dense_gemv,
+            dense_gemv_batchn: self.dense_gemv_batchn,
             w4a16_gemv: self.w4a16_gemv,
             w4a16_gemv_rows: self.w4a16_gemv_rows,
             w4a16_gemv_exact_m4: self.w4a16_gemv_exact_m4,

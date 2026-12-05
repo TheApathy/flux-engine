@@ -20,7 +20,7 @@
 //! device leases until process teardown.
 
 use super::direct_io::{self, O_DIRECT_ALIGN};
-use crate::gpu::{DevicePtr, GpuBackend, PinnedHostBuffer};
+use crate::gpu::{DevicePtr, GpuBackend, PinnedH2dCopy, PinnedHostBuffer};
 use crate::weights::evict_page_cache;
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::{BTreeMap, VecDeque};
@@ -347,16 +347,39 @@ pub(super) struct ZeroCopySubmitter<'a> {
     in_flight: VecDeque<InFlightSlot>,
     free_events: Vec<u64>,
     free_dest_vecs: Vec<Vec<DevicePtr>>,
+    coalesced_copies: Vec<PlannedCopy>,
     event_timeout: Duration,
     poisoned: bool,
 }
 
 /// One validated device copy inside a single `8 MiB` pinned slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct PlannedCopy {
     pub(super) src_offset: usize,
     pub(super) len: usize,
     pub(super) owning_base: DevicePtr,
     pub(super) view_offset: usize,
+}
+
+/// Merge adjacent [`PlannedCopy`] runs targeting the same owning base when both
+/// the pinned source range and device destination range are byte-contiguous.
+pub(super) fn coalesce_contiguous_copies(copies: &[PlannedCopy], out: &mut Vec<PlannedCopy>) {
+    out.clear();
+    for &copy in copies {
+        if copy.len == 0 {
+            continue;
+        }
+        if let Some(prev) = out.last_mut()
+            && prev.owning_base == copy.owning_base
+            && prev.src_offset.checked_add(prev.len) == Some(copy.src_offset)
+            && prev.view_offset.checked_add(prev.len) == Some(copy.view_offset)
+            && let Some(merged_len) = prev.len.checked_add(copy.len)
+        {
+            prev.len = merged_len;
+            continue;
+        }
+        out.push(copy);
+    }
 }
 
 impl<'a> ZeroCopySubmitter<'a> {
@@ -372,6 +395,7 @@ impl<'a> ZeroCopySubmitter<'a> {
             in_flight: VecDeque::with_capacity(ZERO_COPY_RING_SLOTS),
             free_events: Vec::with_capacity(ZERO_COPY_RING_SLOTS),
             free_dest_vecs: Vec::with_capacity(ZERO_COPY_RING_SLOTS),
+            coalesced_copies: Vec::with_capacity(64),
             event_timeout: EVENT_TIMEOUT,
             poisoned: false,
         })
@@ -468,11 +492,16 @@ impl<'a> ZeroCopySubmitter<'a> {
                 .ok_or_else(|| anyhow::anyhow!("zero-copy destination address overflow"))?;
         }
 
+        coalesce_contiguous_copies(copies, &mut self.coalesced_copies);
+        if self.coalesced_copies.is_empty() {
+            return Ok(Some(buf));
+        }
+
         self.poisoned = true;
         let event = self.acquire_event()?;
         let mut destinations = self.free_dest_vecs.pop().unwrap_or_default();
         destinations.clear();
-        destinations.reserve(copies.len());
+        destinations.reserve(self.coalesced_copies.len());
         let mut slot = InFlightSlot {
             buffer: Some(buf),
             flight: SlotFlight::Untracked {
@@ -482,10 +511,8 @@ impl<'a> ZeroCopySubmitter<'a> {
         };
         let mut submitted_any = false;
         let result: Result<()> = (|| {
-            for copy in copies {
-                if copy.len == 0 {
-                    continue;
-                }
+            let mut batch = Vec::with_capacity(self.coalesced_copies.len());
+            for &copy in &self.coalesced_copies {
                 let chunk_dst = DevicePtr(
                     copy.owning_base
                         .0
@@ -502,19 +529,23 @@ impl<'a> ZeroCopySubmitter<'a> {
                     .as_ref()
                     .expect("live slot owns its pinned buffer")
                     .pinned_slice_range(copy.src_offset, copy.len)?;
+                batch.push(PinnedH2dCopy {
+                    src: pinned,
+                    dst: chunk_dst,
+                });
+            }
+            if !batch.is_empty() {
                 submitted_any = true;
                 // SAFETY: (1) `retain_h2d_destination` and `SlotFlight::Untracked`
                 // precede submission so `owning_base` cannot be freed while DMA
-                // runs; (2) `pinned` borrows `slot.buffer`, which stays alive
-                // until `poll_complete` observes positive event completion, and
-                // `InFlightSlot::drop` calls `std::mem::forget(buffer)` on any
-                // error, timeout, or unwind while `flight != Idle`.
+                // runs; (2) every `PinnedHostSlice` borrows `slot.buffer`, which
+                // stays alive until `poll_complete` observes positive event
+                // completion, and `InFlightSlot::drop` calls
+                // `std::mem::forget(buffer)` on any error, timeout, or unwind
+                // while `flight != Idle`.
                 unsafe {
-                    self.gpu
-                        .copy_h2d_pinned_async(pinned, chunk_dst, self.stream)?;
+                    self.gpu.copy_h2d_pinned_batch_async(&batch, self.stream)?;
                 }
-            }
-            if submitted_any {
                 self.gpu.record_event(event, self.stream)?;
                 let destinations = match std::mem::take(&mut slot.flight) {
                     SlotFlight::Untracked { destinations, .. } => destinations,
@@ -1121,11 +1152,87 @@ mod tests {
             let first = pool.take(0, 0).expect("take first");
             assert!(!first.managed);
             assert_eq!(gpu.read_alloc(first.ptr).unwrap().len(), 64);
-            // Leave remaining two unconsumed and cancel.
+            // Wait deterministically for the worker to pre-allocate the
+            // remaining two requests before cancelling so no thread-start race
+            // can leave them unallocated.
+            {
+                let mut guard = pool.state.lock().expect("alloc-ahead mutex poisoned");
+                while guard.results[1].is_none() || guard.results[2].is_none() {
+                    guard = pool
+                        .has_ready
+                        .wait(guard)
+                        .expect("alloc-ahead condvar poisoned");
+                }
+            }
             pool.cancel();
         });
         let released = pool.release_unconsumed(&gpu);
         assert_eq!(released, 2);
         Ok(())
+    }
+
+    #[test]
+    fn coalesce_contiguous_copies_merges_adjacent_same_base_ranges() {
+        let a = DevicePtr(0x1000);
+        let b = DevicePtr(0x2000);
+        let input = [
+            PlannedCopy {
+                src_offset: 0,
+                len: 64,
+                owning_base: a,
+                view_offset: 256,
+            },
+            PlannedCopy {
+                src_offset: 64,
+                len: 0,
+                owning_base: a,
+                view_offset: 320,
+            },
+            PlannedCopy {
+                src_offset: 64,
+                len: 128,
+                owning_base: a,
+                view_offset: 320,
+            },
+            // Contiguous in src, different base -> must not merge.
+            PlannedCopy {
+                src_offset: 192,
+                len: 64,
+                owning_base: b,
+                view_offset: 256,
+            },
+            // Same base, non-contiguous view_offset -> must not merge.
+            PlannedCopy {
+                src_offset: 256,
+                len: 64,
+                owning_base: b,
+                view_offset: 512,
+            },
+        ];
+        let mut out = Vec::new();
+        coalesce_contiguous_copies(&input, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                PlannedCopy {
+                    src_offset: 0,
+                    len: 192,
+                    owning_base: a,
+                    view_offset: 256,
+                },
+                PlannedCopy {
+                    src_offset: 192,
+                    len: 64,
+                    owning_base: b,
+                    view_offset: 256,
+                },
+                PlannedCopy {
+                    src_offset: 256,
+                    len: 64,
+                    owning_base: b,
+                    view_offset: 512,
+                },
+            ]
+        );
     }
 }

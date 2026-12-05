@@ -94,6 +94,11 @@ pub const DEFAULT_DIRECT_IO_TENSOR_CAP: usize = usize::MAX;
 const MAX_HEADER_PARSE_THREADS: usize = 8;
 
 const DIRECT_IO_TENSOR_CAP_ENV: &str = "ATLAS_FAST_LOAD_DIRECT_IO_TENSOR_CAP";
+const ALLOC_AHEAD_ENV: &str = "ATLAS_FAST_LOAD_ALLOC_AHEAD";
+
+fn alloc_ahead_enabled() -> bool {
+    std::env::var(ALLOC_AHEAD_ENV).ok().as_deref() == Some("1")
+}
 
 fn effective_direct_io_tensor_cap(
     configured_cap: usize,
@@ -977,16 +982,19 @@ fn load_shards_zerocopy<'a>(
             .filter(|(idx, _)| layout.offsets[*idx].is_none())
             .map(|(idx, tensor)| (idx, tensor.abs_offset, tensor.len))
             .collect();
-        for &(idx, _, len) in &tensors_for_reader {
-            if !routed_load
-                .as_deref()
-                .is_some_and(|load| load.contains_name(&tensors[idx].name))
-            {
-                alloc_requests.push(AllocRequest {
-                    shard_idx,
-                    tensor_idx: idx,
-                    bytes: len,
-                });
+        let use_alloc_ahead = alloc_ahead_enabled();
+        if use_alloc_ahead {
+            for &(idx, _, len) in &tensors_for_reader {
+                if !routed_load
+                    .as_deref()
+                    .is_some_and(|load| load.contains_name(&tensors[idx].name))
+                {
+                    alloc_requests.push(AllocRequest {
+                        shard_idx,
+                        tensor_idx: idx,
+                        bytes: len,
+                    });
+                }
             }
         }
         let wants_direct = try_direct_io && tensors.len() <= direct_io_tensor_cap;
@@ -1073,11 +1081,7 @@ fn load_shards_zerocopy<'a>(
     }
 
     let max_run_bytes = jobs.iter().map(|j| j.run_len).max().unwrap_or(1).max(1);
-    let needs_lazy_routed_lookahead = routed_load
-        .as_deref()
-        .is_some_and(|load| !load.all_allocated())
-        && jobs.len() >= 128;
-    let desired_ring_slots = if needs_lazy_routed_lookahead {
+    let desired_ring_slots = if routed_load.is_some() && jobs.len() >= 128 {
         zerocopy_ring::ZERO_COPY_ROUTED_RING_SLOTS
     } else {
         zerocopy_ring::ZERO_COPY_RING_SLOTS

@@ -324,22 +324,6 @@ impl Qwen3AttentionLayer {
                 && self.v_norm_weight.is_none(),
             "Qwen4 exact QKV requires per-head Q/K norms and no V norm"
         );
-        let q_weight = self
-            .q_weight
-            .as_ref()
-            .and_then(|weight| weight.as_nvfp4())
-            .ok_or_else(|| anyhow::anyhow!("Qwen4 exact Q requires ordinary NVFP4"))?;
-        let k_weight = self
-            .k_weight
-            .as_ref()
-            .and_then(|weight| weight.as_nvfp4())
-            .ok_or_else(|| anyhow::anyhow!("Qwen4 exact K requires ordinary NVFP4"))?;
-        let v_weight = self
-            .v_weight
-            .as_ref()
-            .and_then(|weight| weight.as_nvfp4())
-            .ok_or_else(|| anyhow::anyhow!("Qwen4 exact V requires ordinary NVFP4"))?;
-
         let h = ctx.config.hidden_size as u32;
         let nq = self
             .num_q_heads_override
@@ -370,86 +354,61 @@ impl Qwen3AttentionLayer {
             extents.total_bytes <= ctx.buffers.sizes().qkv_output,
             "Qwen4 exact QKV staging exceeds QKV arena"
         );
-        // Preflight the widest slab first before issuing any GPU work.
-        let first_slab = if route == Qwen4ExactQkvRowsRoute::K32 {
-            16
-        } else if rows == 33 {
-            17
-        } else {
-            rows.min(32)
-        };
-        let check_rows = first_slab.max(4);
-        ensure!(
-            self.w4a16_exact_qkv_kernels.qg_for_rows(check_rows).0 != 0
-                && self.w4a16_exact_qkv_kernels.dual_kv_for_rows(check_rows).0 != 0,
-            "Qwen4 exact QKV kernels are unavailable"
-        );
 
-        let wide_pair = if route != Qwen4ExactQkvRowsRoute::K32 {
-            WideExactQkvTier::for_rows(rows).and_then(|tier| wide_exact_qkv_kernels(ctx.gpu, tier))
-        } else {
-            None
-        };
-        if let Some((qg_kernel, dual_kv_kernel)) = wide_pair {
-            launch_wide_qg_exact(
-                ctx.gpu,
-                qg_kernel,
-                normed,
-                q_weight,
-                qkv,
-                rows as u32,
-                extents.q_proj_dim,
-                h,
-                nq,
-                hd,
-                extents.row_stride_bf16,
-                stream,
-            )?;
-            let wide_k_base = qkv.offset(extents.q_proj_bytes);
-            let wide_v_base = wide_k_base.offset(extents.kv_bytes);
-            launch_wide_dual_kv_exact(
-                ctx.gpu,
-                dual_kv_kernel,
-                normed,
-                k_weight,
-                wide_k_base,
-                v_weight,
-                wide_v_base,
-                rows as u32,
-                extents.kv_dim,
-                h,
-                extents.row_stride_bf16,
-                stream,
+        if let (Some(q_bf16), Some(k_bf16), Some(v_bf16)) = (
+            self.q_dense_bf16_decode.as_ref(),
+            self.k_dense_bf16_decode.as_ref(),
+            self.v_dense_bf16_decode.as_ref(),
+        ) {
+            self.project_bf16_qkv_rows(
+                normed, rows, ctx, &extents, qkv, q_bf16, k_bf16, v_bf16, h, nq, hd, stream,
             )?;
         } else {
-            let mut row_start = 0usize;
-            while row_start < rows {
-                let rem = rows - row_start;
-                let projection_rows = if route == Qwen4ExactQkvRowsRoute::K32 {
-                    16.min(rem)
-                } else if rem == 33 {
-                    17
-                } else {
-                    rem.min(32)
-                };
-                // The M4 tier keeps MAX_M=4 accumulators and guards every row with
-                // `row < M`, so M=2..=3 run it bit-exactly with idle accumulators.
-                let kernel_rows = projection_rows.max(4);
-                let qg_kernel = self.w4a16_exact_qkv_kernels.qg_for_rows(kernel_rows);
-                let dual_kv_kernel = self.w4a16_exact_qkv_kernels.dual_kv_for_rows(kernel_rows);
-                ensure!(
-                    qg_kernel.0 != 0 && dual_kv_kernel.0 != 0,
-                    "Qwen4 exact QKV kernels are unavailable for slab M={projection_rows}"
-                );
-                let chunk_input = normed.offset(row_start * h as usize * 2);
-                let chunk_output = qkv.offset(row_start * extents.row_bytes);
-                ops::w4a16_gemv_qg_exact(
+            let q_weight = self
+                .q_weight
+                .as_ref()
+                .and_then(|weight| weight.as_nvfp4())
+                .ok_or_else(|| anyhow::anyhow!("Qwen4 exact Q requires ordinary NVFP4"))?;
+            let k_weight = self
+                .k_weight
+                .as_ref()
+                .and_then(|weight| weight.as_nvfp4())
+                .ok_or_else(|| anyhow::anyhow!("Qwen4 exact K requires ordinary NVFP4"))?;
+            let v_weight = self
+                .v_weight
+                .as_ref()
+                .and_then(|weight| weight.as_nvfp4())
+                .ok_or_else(|| anyhow::anyhow!("Qwen4 exact V requires ordinary NVFP4"))?;
+
+            // Preflight the widest slab first before issuing any GPU work.
+            let first_slab = if route == Qwen4ExactQkvRowsRoute::K32 {
+                16
+            } else if rows == 33 {
+                17
+            } else {
+                rows.min(32)
+            };
+            let check_rows = first_slab.max(4);
+            ensure!(
+                self.w4a16_exact_qkv_kernels.qg_for_rows(check_rows).0 != 0
+                    && self.w4a16_exact_qkv_kernels.dual_kv_for_rows(check_rows).0 != 0,
+                "Qwen4 exact QKV kernels are unavailable"
+            );
+
+            let wide_pair = if route != Qwen4ExactQkvRowsRoute::K32 {
+                WideExactQkvTier::for_rows(rows)
+                    .and_then(|tier| wide_exact_qkv_kernels(ctx.gpu, tier))
+            } else {
+                None
+            };
+            if let Some((qg_kernel, dual_kv_kernel)) = wide_pair {
+                launch_wide_qg_exact(
                     ctx.gpu,
                     qg_kernel,
-                    chunk_input,
+                    normed,
                     q_weight,
-                    chunk_output,
-                    projection_rows as u32,
+                    qkv,
+                    rows as u32,
                     extents.q_proj_dim,
                     h,
                     nq,
@@ -457,23 +416,76 @@ impl Qwen3AttentionLayer {
                     extents.row_stride_bf16,
                     stream,
                 )?;
-                let k_base = chunk_output.offset(extents.q_proj_bytes);
-                let v_base = k_base.offset(extents.kv_bytes);
-                ops::w4a16_gemv_dual_kv_exact(
+                let wide_k_base = qkv.offset(extents.q_proj_bytes);
+                let wide_v_base = wide_k_base.offset(extents.kv_bytes);
+                launch_wide_dual_kv_exact(
                     ctx.gpu,
                     dual_kv_kernel,
-                    chunk_input,
+                    normed,
                     k_weight,
-                    k_base,
+                    wide_k_base,
                     v_weight,
-                    v_base,
-                    projection_rows as u32,
+                    wide_v_base,
+                    rows as u32,
                     extents.kv_dim,
                     h,
                     extents.row_stride_bf16,
                     stream,
                 )?;
-                row_start += projection_rows;
+            } else {
+                let mut row_start = 0usize;
+                while row_start < rows {
+                    let rem = rows - row_start;
+                    let projection_rows = if route == Qwen4ExactQkvRowsRoute::K32 {
+                        16.min(rem)
+                    } else if rem == 33 {
+                        17
+                    } else {
+                        rem.min(32)
+                    };
+                    // The M4 tier keeps MAX_M=4 accumulators and guards every row with
+                    // `row < M`, so M=2..=3 run it bit-exactly with idle accumulators.
+                    let kernel_rows = projection_rows.max(4);
+                    let qg_kernel = self.w4a16_exact_qkv_kernels.qg_for_rows(kernel_rows);
+                    let dual_kv_kernel = self.w4a16_exact_qkv_kernels.dual_kv_for_rows(kernel_rows);
+                    ensure!(
+                        qg_kernel.0 != 0 && dual_kv_kernel.0 != 0,
+                        "Qwen4 exact QKV kernels are unavailable for slab M={projection_rows}"
+                    );
+                    let chunk_input = normed.offset(row_start * h as usize * 2);
+                    let chunk_output = qkv.offset(row_start * extents.row_bytes);
+                    ops::w4a16_gemv_qg_exact(
+                        ctx.gpu,
+                        qg_kernel,
+                        chunk_input,
+                        q_weight,
+                        chunk_output,
+                        projection_rows as u32,
+                        extents.q_proj_dim,
+                        h,
+                        nq,
+                        hd,
+                        extents.row_stride_bf16,
+                        stream,
+                    )?;
+                    let k_base = chunk_output.offset(extents.q_proj_bytes);
+                    let v_base = k_base.offset(extents.kv_bytes);
+                    ops::w4a16_gemv_dual_kv_exact(
+                        ctx.gpu,
+                        dual_kv_kernel,
+                        chunk_input,
+                        k_weight,
+                        k_base,
+                        v_weight,
+                        v_base,
+                        projection_rows as u32,
+                        extents.kv_dim,
+                        h,
+                        extents.row_stride_bf16,
+                        stream,
+                    )?;
+                    row_start += projection_rows;
+                }
             }
         }
 
@@ -540,6 +552,166 @@ impl Qwen3AttentionLayer {
             once.call_once(|| tracing::warn!("{receipt}"));
         }
         Ok(Some((qkv, extents.row_bytes)))
+    }
+
+    /// Multi-row BF16 QKV projection (`ATLAS_QWEN4_ATTN_BF16=1`) into the exact
+    /// strided `[Q|gate|K|V]` arena consumed by `rms_norm_qk_batched`.
+    /// Uses `dense_gemv_bf16_batchn` with scratch staging when `rows in 2..=25`,
+    /// the arena sizes fit, and `normed` does not alias scratch; otherwise
+    /// falls back to per-row `dense_gemv_bf16` + a single batched `deinterleave_qg`.
+    #[allow(clippy::too_many_arguments)]
+    fn project_bf16_qkv_rows(
+        &self,
+        normed: DevicePtr,
+        rows: usize,
+        ctx: &ForwardContext,
+        extents: &Qwen4QkvProjectionExtents,
+        qkv: DevicePtr,
+        q_bf16: &crate::weight_map::DenseWeight,
+        k_bf16: &crate::weight_map::DenseWeight,
+        v_bf16: &crate::weight_map::DenseWeight,
+        h: u32,
+        nq: u32,
+        hd: u32,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            !q_bf16.weight.is_null() && !k_bf16.weight.is_null() && !v_bf16.weight.is_null(),
+            "ATLAS_QWEN4_ATTN_BF16 decode q/k/v copy is null"
+        );
+        let q_scratch = ctx.buffers.ssm_deinterleaved();
+        let kv_scratch = ctx.buffers.norm_output();
+        let in_bytes = rows * h as usize * 2;
+        let q_total = rows * extents.q_proj_bytes;
+        let kv_total = rows * extents.kv_bytes;
+        let overlaps = |a: DevicePtr, a_len: usize, b: DevicePtr, b_len: usize| -> bool {
+            let a_end = a.0.saturating_add(a_len as u64);
+            let b_end = b.0.saturating_add(b_len as u64);
+            a.0 < b_end && b.0 < a_end
+        };
+        let can_batchn = (2..=25).contains(&rows)
+            && self.dense_gemv_batchn_k.0 != 0
+            && q_total <= ctx.buffers.sizes().ssm_deinterleaved
+            && kv_total <= ctx.buffers.sizes().norm_output
+            && !overlaps(normed, in_bytes, q_scratch, q_total)
+            && !overlaps(normed, in_bytes, kv_scratch, kv_total);
+        if can_batchn {
+            ops::dense_gemv_batchn(
+                ctx.gpu,
+                self.dense_gemv_batchn_k,
+                normed,
+                q_bf16,
+                q_scratch,
+                rows as u32,
+                extents.q_proj_dim,
+                h,
+                stream,
+            )?;
+            ops::deinterleave_qg(
+                ctx.gpu,
+                self.deinterleave_qg_k,
+                q_scratch,
+                rows as u32,
+                nq,
+                hd,
+                extents.q_proj_dim,
+                stream,
+            )?;
+            for row in 0..rows {
+                ctx.gpu.copy_d2d_async(
+                    q_scratch.offset(row * extents.q_proj_bytes),
+                    qkv.offset(row * extents.row_bytes),
+                    extents.q_proj_bytes,
+                    stream,
+                )?;
+            }
+            ops::dense_gemv_batchn(
+                ctx.gpu,
+                self.dense_gemv_batchn_k,
+                normed,
+                k_bf16,
+                kv_scratch,
+                rows as u32,
+                extents.kv_dim,
+                h,
+                stream,
+            )?;
+            for row in 0..rows {
+                ctx.gpu.copy_d2d_async(
+                    kv_scratch.offset(row * extents.kv_bytes),
+                    qkv.offset(row * extents.row_bytes + extents.q_proj_bytes),
+                    extents.kv_bytes,
+                    stream,
+                )?;
+            }
+            ops::dense_gemv_batchn(
+                ctx.gpu,
+                self.dense_gemv_batchn_k,
+                normed,
+                v_bf16,
+                kv_scratch,
+                rows as u32,
+                extents.kv_dim,
+                h,
+                stream,
+            )?;
+            for row in 0..rows {
+                ctx.gpu.copy_d2d_async(
+                    kv_scratch.offset(row * extents.kv_bytes),
+                    qkv.offset(row * extents.row_bytes + extents.q_proj_bytes + extents.kv_bytes),
+                    extents.kv_bytes,
+                    stream,
+                )?;
+            }
+        } else {
+            for row in 0..rows {
+                let row_in = normed.offset(row * h as usize * 2);
+                let row_q = qkv.offset(row * extents.row_bytes);
+                let row_k = row_q.offset(extents.q_proj_bytes);
+                let row_v = row_k.offset(extents.kv_bytes);
+                ops::dense_gemv(
+                    ctx.gpu,
+                    self.dense_gemv_k,
+                    row_in,
+                    q_bf16,
+                    row_q,
+                    extents.q_proj_dim,
+                    h,
+                    stream,
+                )?;
+                ops::dense_gemv(
+                    ctx.gpu,
+                    self.dense_gemv_k,
+                    row_in,
+                    k_bf16,
+                    row_k,
+                    extents.kv_dim,
+                    h,
+                    stream,
+                )?;
+                ops::dense_gemv(
+                    ctx.gpu,
+                    self.dense_gemv_k,
+                    row_in,
+                    v_bf16,
+                    row_v,
+                    extents.kv_dim,
+                    h,
+                    stream,
+                )?;
+            }
+            ops::deinterleave_qg(
+                ctx.gpu,
+                self.deinterleave_qg_k,
+                qkv,
+                rows as u32,
+                nq,
+                hd,
+                extents.row_stride_bf16,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     /// Projects `rows` (`2..=9`) MTP inputs into the strided `[Q|gate|K|V]`
@@ -1359,6 +1531,7 @@ impl Qwen3AttentionLayer {
             rows,
             ctx.graph_capture,
         ) || !self.gated
+            || self.q_dense_bf16_decode.is_some()
             || self.attn.q_norm_full.is_some()
             || self.attn.k_norm_full.is_some()
             || self.v_norm_weight.is_some()

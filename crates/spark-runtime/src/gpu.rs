@@ -221,6 +221,14 @@ impl<'a> PinnedHostSlice<'a> {
     }
 }
 
+/// One async host-to-device transfer from page-locked [`PinnedHostSlice`]
+/// storage to a device pointer.
+#[derive(Clone, Copy)]
+pub struct PinnedH2dCopy<'a> {
+    pub src: PinnedHostSlice<'a>,
+    pub dst: DevicePtr,
+}
+
 /// GPU backend trait — SBIO IORouter for all CUDA operations.
 ///
 /// Implementations: `AtlasCudaBackend` (production), `MockGpuBackend` (tests).
@@ -613,6 +621,27 @@ pub trait GpuBackend: Send + Sync {
                 width_bytes,
                 stream,
             )?;
+        }
+        Ok(())
+    }
+
+    /// Submit a batch of async host-to-device copies from backend-owned
+    /// page-locked storage onto `stream` without intermediate synchronization.
+    ///
+    /// # Safety
+    /// Every [`PinnedH2dCopy::src`] slice must remain valid and unmutated until
+    /// `stream` completes (and across any graph replay if captured).
+    unsafe fn copy_h2d_pinned_batch_async(
+        &self,
+        copies: &[PinnedH2dCopy<'_>],
+        stream: u64,
+    ) -> Result<()> {
+        for copy in copies {
+            // SAFETY: Caller upholds `copy_h2d_pinned_async` lifetime invariants
+            // for every slice in `copies`.
+            unsafe {
+                self.copy_h2d_pinned_async(copy.src, copy.dst, stream)?;
+            }
         }
         Ok(())
     }

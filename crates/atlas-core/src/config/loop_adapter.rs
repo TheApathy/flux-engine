@@ -379,4 +379,62 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn supports_40_layer_qwen4_35b_a3b_and_rejects_48_layer_overflow() {
+        let mut meta_40 = sample_meta();
+        meta_40.core_start = 12;
+        meta_40.core_end = 28;
+        meta_40.coda_lora_layers = 6;
+        meta_40.dflash_tap_layers = vec![19, 23, 27, 31, 35];
+
+        let cfg = LoopAdapterConfig::from_metadata(
+            PathBuf::from("ckpt_final.safetensors"),
+            PathBuf::from("ckpt_final.json"),
+            meta_40,
+            40,
+            Some(4),
+            Some(0.25),
+            LoopCdMode::Hidden,
+        )
+        .unwrap();
+        assert_eq!(cfg.core_start, 12);
+        assert_eq!(cfg.core_end, 28);
+        assert_eq!(cfg.core_len(), 16);
+        assert_eq!(cfg.extra_passes(), 3);
+        assert_eq!(cfg.pass_conditioning_indices(1), (0, 2));
+        assert_eq!(cfg.pass_conditioning_indices(3), (2, 0));
+
+        // A 48-layer adapter (core_end=32, coda_lora_layers=10 -> 42 > 40) must fail closed on 40 layers.
+        let mut bad_coda = sample_meta();
+        bad_coda.coda_lora_layers = 10;
+        assert!(
+            LoopAdapterConfig::from_metadata(
+                PathBuf::new(),
+                PathBuf::new(),
+                bad_coda,
+                40,
+                None,
+                None,
+                LoopCdMode::Hidden,
+            )
+            .is_err()
+        );
+
+        let mut bad_core = sample_meta();
+        bad_core.core_end = 41;
+        bad_core.coda_lora_layers = 0;
+        assert!(
+            LoopAdapterConfig::from_metadata(
+                PathBuf::new(),
+                PathBuf::new(),
+                bad_core,
+                40,
+                None,
+                None,
+                LoopCdMode::Hidden,
+            )
+            .is_err()
+        );
+    }
 }

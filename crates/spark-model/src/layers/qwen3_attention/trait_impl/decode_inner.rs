@@ -369,33 +369,47 @@ impl Qwen3AttentionLayer {
                 );
             });
             let o_out = ctx.buffers.norm_output();
-            let tc_dense_fp8 = crate::layers::qwen4_hyper::batched_verify_tc_dense_scope_active()
-                && crate::layers::qwen4_hyper::batched_verify_tc_component_active(
-                    crate::layers::qwen4_hyper::BatchedVerifyTcComponent::Fp8Dense,
-                    num_tokens,
-                    ctx.graph_capture,
-                );
-            if !(tc_dense_fp8
-                && self.try_qwen4_oproj_direct_nvfp4(
-                    raw_rows, o_out, num_tokens, h, attn_width, ctx, stream,
-                )?)
-            {
-                ops::w4a16_gemv_batch_logits_exact_with(
+            if let Some(o_bf16) = self.o_dense_bf16_decode.as_ref() {
+                self.project_bf16_o_rows(
                     ctx.gpu,
-                    self.w4a16_exact_o_proj_kernels,
                     raw_rows,
-                    &self.attn.o_proj,
+                    o_bf16,
                     o_out,
                     num_tokens as u32,
                     ctx.config.hidden_size as u32,
                     attn_width as u32,
                     stream,
-                    ops::w4a16_exact_rt2_for_rows(
-                        ops::w4a16_gemv_rt2_enabled(),
-                        ops::w4a16_exact_rt2_min_rows(),
-                        num_tokens as u32,
-                    ),
                 )?;
+            } else {
+                let tc_dense_fp8 =
+                    crate::layers::qwen4_hyper::batched_verify_tc_dense_scope_active()
+                        && crate::layers::qwen4_hyper::batched_verify_tc_component_active(
+                            crate::layers::qwen4_hyper::BatchedVerifyTcComponent::Fp8Dense,
+                            num_tokens,
+                            ctx.graph_capture,
+                        );
+                if !(tc_dense_fp8
+                    && self.try_qwen4_oproj_direct_nvfp4(
+                        raw_rows, o_out, num_tokens, h, attn_width, ctx, stream,
+                    )?)
+                {
+                    ops::w4a16_gemv_batch_logits_exact_with(
+                        ctx.gpu,
+                        self.w4a16_exact_o_proj_kernels,
+                        raw_rows,
+                        &self.attn.o_proj,
+                        o_out,
+                        num_tokens as u32,
+                        ctx.config.hidden_size as u32,
+                        attn_width as u32,
+                        stream,
+                        ops::w4a16_exact_rt2_for_rows(
+                            ops::w4a16_gemv_rt2_enabled(),
+                            ops::w4a16_exact_rt2_min_rows(),
+                            num_tokens as u32,
+                        ),
+                    )?;
+                }
             }
             if ctx.config.tp_world_size > 1
                 && let Some(comm) = ctx.comm
@@ -1054,7 +1068,18 @@ impl Qwen3AttentionLayer {
         }
         if oproj_rows {
             let o_out = ctx.buffers.norm_output();
-            if !(tc_dense_fp8
+            if let Some(o_bf16) = self.o_dense_bf16_decode.as_ref() {
+                self.project_bf16_o_rows(
+                    ctx.gpu,
+                    raw_rows,
+                    o_bf16,
+                    o_out,
+                    num_seqs as u32,
+                    h as u32,
+                    attn_width as u32,
+                    stream,
+                )?;
+            } else if !(tc_dense_fp8
                 && self.try_qwen4_oproj_direct_nvfp4(
                     raw_rows, o_out, num_seqs, h, attn_width, ctx, stream,
                 )?)
@@ -1887,13 +1912,62 @@ impl Qwen3AttentionLayer {
             && self.mla.is_none()
             && self.o_dense_bf16.is_none()
             && self.o_weight.as_ref().and_then(|w| w.as_fp8()).is_none()
-            && !self.attn.o_proj.is_null()
-            && matches!(
-                self.w4a16_exact_o_proj_kernels.route_for_rows(rows as u32),
-                Some(ops::ExactLmHeadRoute::Exact(_))
-            )
+            && (self.o_dense_bf16_decode.is_some()
+                || (!self.attn.o_proj.is_null()
+                    && matches!(
+                        self.w4a16_exact_o_proj_kernels.route_for_rows(rows as u32),
+                        Some(ops::ExactLmHeadRoute::Exact(_))
+                    )))
             && rows * attn_row_bytes <= ctx.buffers.sizes().ssm_qkvz
             && rows * core_bytes <= ctx.buffers.sizes().norm_output
+    }
+
+    /// Multi-row BF16 O-projection for `ATLAS_QWEN4_ATTN_BF16=1` during `C=1`
+    /// speculative verify, using `dense_gemv_bf16_batchn` for `2..=25` rows
+    /// and falling back to per-row `dense_gemv_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    fn project_bf16_o_rows(
+        &self,
+        gpu: &dyn spark_runtime::gpu::GpuBackend,
+        input: spark_runtime::gpu::DevicePtr,
+        weight: &crate::weight_map::DenseWeight,
+        output: spark_runtime::gpu::DevicePtr,
+        rows: u32,
+        n: u32,
+        k: u32,
+        stream: u64,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !weight.weight.is_null(),
+            "ATLAS_QWEN4_ATTN_BF16 decode o copy is null"
+        );
+        if (2..=25).contains(&rows) && self.dense_gemv_batchn_k.0 != 0 {
+            ops::dense_gemv_batchn(
+                gpu,
+                self.dense_gemv_batchn_k,
+                input,
+                weight,
+                output,
+                rows,
+                n,
+                k,
+                stream,
+            )?;
+        } else {
+            for row in 0..rows as usize {
+                ops::dense_gemv(
+                    gpu,
+                    self.dense_gemv_k,
+                    input.offset(row * k as usize * 2),
+                    weight,
+                    output.offset(row * n as usize * 2),
+                    n,
+                    k,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

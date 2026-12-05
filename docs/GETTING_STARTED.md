@@ -1,6 +1,6 @@
 # Apathy Flux Engine — Getting Started, Benchmark Reproduction & Diagnostics Guide
 
-**Container Image:** `ghcr.io/theapathy/flux-engine:v1.0.3` *(multi-arch `:v1.0.3` & `:latest`, plus per-arch `:v1.0.3-gb10`, `:gb10`, `:v1.0.3-sm120`, `:sm120`)*  
+**Container Image:** `ghcr.io/theapathy/flux-engine:v1.2.7` *(multi-arch `:v1.2.7` & `:latest`, plus per-arch `:v1.2.7-gb10`, `:gb10`, `:v1.2.7-sm120`, `:sm120`)*  
 **Target Hardware:** NVIDIA DGX Spark (`GB10` / `sm_121a`, 128 GB Unified LPDDR5x), Multi-Spark (`2x` / `4x`), or discrete Blackwell (`sm_120a`) GPUs  
 **Privacy Policy:** 100% Air-Gapped Local Execution by Default (`FLUX_OPT_OUT=all` — zero external telemetry, host/prompt logs redacted)
 
@@ -679,7 +679,7 @@ Dividing `completion_tokens` by the delta in `atlas_spec_decode_verify_total` gi
 ### Gotcha 11: `K=5` Decode Stuck at `~30 tok/s` on Legacy `9.15.3` With Default Sampling
 - **Symptom:** On legacy `9.15.3` images, `Qwen3.8-Flash-Next` decodes at `29–33 tok/s` sustained, below the `35–41 tok/s` of speculation off and far below current `v1.0.3` numbers. A `temperature: 0` request with thinking off on the same server is much faster.
 - **Root Cause:** Legacy `9.15.3` defaults (thinking on at `temperature 1.0`, or `temperature 0.7` + `presence_penalty 1.5`) kept MTP acceptance at about `2.1–2.4` tokens/step, and the draft-confidence gate was off so every step paid for a full `K=5` verify (`60–71 ms`: about `14 steps/s x 2.1 ≈ 30 tok/s`).
-- **Fix:** Upgrade to **`v1.0.3`** (fixed since `9.15.3.1`), which uses greedy / thinking-off defaults and enables `FLUX_QWEN4_MTP_CONF=0.6` + `FLUX_QWEN4_MTP_CONF_EARLY=1`. If pinned to legacy `9.15.3`, pass `-e ATLAS_QWEN4_MTP_CONF=0.6 -e ATLAS_QWEN4_MTP_CONF_EARLY=1` and send `"temperature": 0, "chat_template_kwargs": {"enable_thinking": false}` with each request.
+- **Fix:** Upgrade to **`:gb10` / `v1.2.7`** (fixed since `9.15.3.1`), which uses greedy / thinking-off defaults and enables `FLUX_QWEN4_MTP_CONF=0.6` + `FLUX_QWEN4_MTP_CONF_EARLY=1`. If pinned to legacy `9.15.3`, pass `-e ATLAS_QWEN4_MTP_CONF=0.6 -e ATLAS_QWEN4_MTP_CONF_EARLY=1` and send `"temperature": 0, "chat_template_kwargs": {"enable_thinking": false}` with each request.
 
 ---
 

@@ -79,6 +79,7 @@ pub struct MoeLayer {
     pub pre_expert_norm: Option<crate::weight_map::DenseWeight>,
     pre_expert_norm_k: spark_runtime::gpu::KernelHandle,
     dense_gemv: KernelHandle,
+    dense_gemv_batchn: KernelHandle,
     w4a16_gemv: KernelHandle,
     /// Row-parallel K1 GEMV (`w4a16_gemv_rows`) for the exact-rows router; zero if absent.
     w4a16_gemv_rows: KernelHandle,

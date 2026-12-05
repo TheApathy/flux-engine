@@ -410,10 +410,6 @@ impl RoutedBackingLoad {
         self.by_name.contains_key(name)
     }
 
-    pub(super) fn all_allocated(&self) -> bool {
-        self.groups.iter().all(|group| group.base.is_some())
-    }
-
     pub(super) fn destination(
         &mut self,
         shard: &Path,

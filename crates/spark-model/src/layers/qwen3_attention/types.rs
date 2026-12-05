@@ -162,6 +162,7 @@ pub struct Qwen3AttentionLayer {
     pub(super) rms_norm_k: KernelHandle,
     pub(super) rms_norm_residual_k: KernelHandle,
     pub(super) dense_gemv_k: KernelHandle,
+    pub(super) dense_gemv_batchn_k: KernelHandle,
     pub(super) w4a16_gemv_k: KernelHandle,
     /// Exact K1-order gated-Q + dual-KV M17 kernels. The pair is atomic:
     /// either missing handle sends the whole QKV phase to ordinary K1 rows.

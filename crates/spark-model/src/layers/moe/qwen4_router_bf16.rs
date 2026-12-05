@@ -73,12 +73,12 @@ pub(crate) fn decide_router_precision(
     }
     let refusals = [
         (
-            launch.use_native_mtp,
-            "native MTP verifies through the exact NVFP4-router MoE; disable speculation",
+            launch.use_native_mtp && launch.multi_batch,
+            "native MTP multi-row decode needs the exact NVFP4-router MoE; use --max-batch-size 1",
         ),
         (
-            launch.has_dflash,
-            "DFlash verify rows need the exact NVFP4-router MoE; drop --dflash",
+            launch.has_dflash && launch.multi_batch,
+            "DFlash multi-row verify needs the exact NVFP4-router MoE; use --max-batch-size 1",
         ),
         (
             launch.self_speculative,
@@ -149,9 +149,9 @@ pub(crate) fn admit_launch(
     decide_router_precision(selected, launch)
 }
 
-/// Per-layer rule inside the shared Qwen3.5/Qwen4 loader. The MTP layer goes
-/// through the same loader, but only under native MTP, which `admit_launch`
-/// refuses; refusing it here too keeps a bypass loud.
+/// Per-layer rule inside the shared Qwen3.5/Qwen4 loader. The MTP draft layer
+/// stays on its own NVFP4 weights while the target layers use BF16 when
+/// selected.
 pub(crate) fn layer_router_precision(
     selected: bool,
     is_qwen4: bool,
@@ -164,10 +164,9 @@ pub(crate) fn layer_router_precision(
         is_qwen4,
         "{QWEN4_ROUTER_BF16_ENV}=1 is a qwen4_exp control; unset it for this model"
     );
-    ensure!(
-        !is_mtp_layer,
-        "{QWEN4_ROUTER_BF16_ENV}=1 refused: the MTP layer verifies through the exact NVFP4-router MoE"
-    );
+    if is_mtp_layer {
+        return Ok(RouterPrecision::Nvfp4);
+    }
     Ok(RouterPrecision::Bf16)
 }
 
@@ -347,11 +346,8 @@ mod tests {
     }
 
     #[test]
-    fn selector_refuses_other_models_and_nvfp4_only_consumers() {
-        assert!(decide_router_precision(true, RouterLaunch::default()).is_err());
-        assert!(layer_router_precision(true, false, false).is_err());
-        assert!(layer_router_precision(true, true, true).is_err());
-        let blocked = [
+    fn c1_native_mtp_and_dflash_select_bf16_and_keep_mtp_layer_nvfp4() {
+        for launch in [
             RouterLaunch {
                 use_native_mtp: true,
                 ..qwen4()
@@ -360,8 +356,37 @@ mod tests {
                 has_dflash: true,
                 ..qwen4()
             },
+        ] {
+            assert_eq!(
+                decide_router_precision(true, launch).unwrap(),
+                RouterPrecision::Bf16,
+                "{launch:?}"
+            );
+        }
+        assert_eq!(
+            layer_router_precision(true, true, true).unwrap(),
+            RouterPrecision::Nvfp4
+        );
+    }
+
+    #[test]
+    fn selector_refuses_other_models_and_nvfp4_only_consumers() {
+        assert!(decide_router_precision(true, RouterLaunch::default()).is_err());
+        assert!(layer_router_precision(true, false, false).is_err());
+        assert!(layer_router_precision(true, false, true).is_err());
+        let blocked = [
             RouterLaunch {
                 self_speculative: true,
+                ..qwen4()
+            },
+            RouterLaunch {
+                use_native_mtp: true,
+                multi_batch: true,
+                ..qwen4()
+            },
+            RouterLaunch {
+                has_dflash: true,
+                multi_batch: true,
                 ..qwen4()
             },
             RouterLaunch {

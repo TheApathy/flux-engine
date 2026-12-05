@@ -120,6 +120,7 @@ impl MoeLayer {
             pre_expert_norm: None,
             pre_expert_norm_k: rms_norm_k,
             dense_gemv: gpu.kernel("gemv", "dense_gemv_bf16")?,
+            dense_gemv_batchn: super::super::try_kernel(gpu, "gemv", "dense_gemv_bf16_batchn"),
             w4a16_gemv: gpu.kernel("w4a16_gemv", "w4a16_gemv")?,
             w4a16_gemv_rows: gpu
                 .kernel("w4a16_gemv", "w4a16_gemv_rows")

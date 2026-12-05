@@ -187,6 +187,7 @@ impl Qwen3AttentionLayer {
                 gpu.kernel("norm", "rms_norm_residual")?
             },
             dense_gemv_k: gpu.kernel("gemv", "dense_gemv_bf16")?,
+            dense_gemv_batchn_k: super::super::try_kernel(gpu, "gemv", "dense_gemv_bf16_batchn"),
             w4a16_gemv_k: gpu.kernel("w4a16_gemv", "w4a16_gemv")?,
             w4a16_exact_qkv_kernels: crate::layers::ops::W4a16ExactAttentionKernels::new(
                 super::super::try_kernel(

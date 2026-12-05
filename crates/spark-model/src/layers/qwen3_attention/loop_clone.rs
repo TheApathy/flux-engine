@@ -112,6 +112,7 @@ impl Qwen3AttentionLayer {
             rms_norm_k: self.rms_norm_k,
             rms_norm_residual_k: self.rms_norm_residual_k,
             dense_gemv_k: self.dense_gemv_k,
+            dense_gemv_batchn_k: self.dense_gemv_batchn_k,
             w4a16_gemv_k: self.w4a16_gemv_k,
             w4a16_exact_qkv_kernels: self.w4a16_exact_qkv_kernels,
             w4a16_exact_qkv_m17_astage_kernels: self.w4a16_exact_qkv_m17_astage_kernels,

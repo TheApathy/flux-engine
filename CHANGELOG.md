@@ -4,6 +4,27 @@
 
 ---
 
+## [v1.2.7] — 2026-12-05 (Coalesced `cuMemcpyBatchAsync_v2` Fast Boot, Pure 16-Bit `BF16` Speculative Verify, Batched `C=16` `DFlash2`, `LoopCD` `Qwen4-35B-A3B`)
+
+- **Live-Certified `Qwen4-35B-A3B` on `1× NVIDIA DGX Spark` (`GB10`, `sm_121a`, 128 GiB LPDDR5X @ 273 GB/s, `flux-engine:v1.2.7-gb10`, `lil-bench v0.7.9`):**
+  - **Coalesced `cuMemcpyBatchAsync_v2` Fast Boot (`crates/spark-runtime/src/fast_weights/`):**
+    - Collapsed ~61k–64k per-tensor `cuMemcpyHtoDAsync` calls into `coalesce_contiguous_copies` + batched `GpuBackend::copy_h2d_pinned_batch_async` (`cuMemcpyBatchAsync_v2` / constant-stride `cudaMemcpy2DAsync`), gated `AllocAheadPool` behind opt-in `ATLAS_FAST_LOAD_ALLOC_AHEAD=1` (eliminating GB10 UMA `mmap_lock` contention and fixing the `alloc_ahead_delivers_in_order_and_releases_unconsumed` CI thread-start race), and restored the 36-slot zero-copy ring (`ZERO_COPY_ROUTED_RING_SLOTS`).
+    - All 7 `NVFP4` shards (`42.49 GB`, `124,417` tensors) load inside `fast_weights` in **`5.35 s`** (`Shards 1–3` with `124,288` tensors in **`2.20 s`**); total `spark` boot **`12.04–12.18 s`** (**`12.55 s`** E2E, `39.7 GiB` `MemAvailable`, warm **`12.29 s`**). `FP8` boot improved **`16.60 s → 15.71 s`** (`16.38 s` E2E).
+  - **Pure 16-Bit `BF16` Speculative Verify Arms (`FLUX_PRECISION=bf16`, `C=1`, `TP=EP=PP=1`):**
+    - Wired `GDN_BF16` (`qkvz` + `out_proj`), `ATTN_BF16` (`q, k, v, o`), `ROUTER_BF16`, and `SHARED_BF16` (where resident) for `K=5` `Native-MTP` and `K<=16` `DFlash2` target verification while keeping `mtp.*` draft layer #40 on `NVFP4`, and enabled `QWEN4_{GDN,ATTN,ROUTER}_BF16` + `TARGET_LMHEAD_MODE=bf16` in `repro-kit/flux-autodetect`.
+    - **Cold Prefill (`4K → 64K`):** **`5,982`** (`4K`) · **`6,190`** (`8K`) · **`6,334`** (`16K`, `2.56 s` TTFT) · **`6,276`** (`32K`) · **`6,142 tok/s`** (`64K`).
+    - **Sustained Decode (`0..64K`, `Native-MTP`) & `--coding-peak`:** **`53.8–63.4 tok/s`** sustained (`0..64K` mean **`60.1 tok/s`**, `loop_detected=False`) and **`70.5` mean / `70.6` median / `72.5` max tok/s** `--coding-peak` — cleanly ordered **`BF16 < FP8 < NVFP4`** across both tables (`1.89×–1.98×` to `FP8`, `2.00×–2.12×` to `NVFP4`). `16K` needle PASS (`6.47 s` E2E; `NVFP4` `3.11 s` E2E).
+  - **Batched Multi-Concurrency `DFlash2` (`C=1..16`, `Qwen4-35B-A3B-NVFP4`, `gamma=7`):**
+    - Extended `C>=2` `DFlash2` UMA guards (`QWEN4_FP8_WEIGHT_CACHE_FLOOR_MARGIN_MIB` + `SSM_DECODE_RING="0"`) to `qwen4-35b-a3b` in `repro-kit/flux-autodetect`:
+      - `ctx=0`: `C=1` `61.4` · `C=2` **`151.3`** · `C=4` **`212.5`** · `C=8` **`325.4`** · **`C=16` `523.9 tok/s`** (`279.9 steps/s`).
+      - `ctx=8192`: `C=1` `52.2` · `C=2` **`124.2`** · `C=4` **`197.0`** · `C=8` **`281.5`** · **`C=16` `421.3 tok/s`** (`197.6 steps/s`), alongside `C=32` `Native-MTP` **`756.5 tok/s`**.
+  - **`LoopCD` / `--loop-adapter` Generalization (`40`-Layer `Qwen4-35B-A3B` & `48`-Layer `Qwen3.8-Flash-Next`):**
+    - Generalized `flux-autodetect` `loop_layer_scale` to compute scale from `model_info["num_hidden_layers"]` and adapter `ckpt_final.json` (`core_end - core_start` / `num_passes`) with `40`-layer `Qwen4-35B-A3B` unit & launch-plan tests.
+- **Ops, Release & Housekeeping:**
+  - Workspace version bumped to `1.2.7` (`Cargo.toml`, `Cargo.lock`, `docker/gb10/Dockerfile{,.offline}`), integrated Dependabot PR #20 (`anthropics/claude-code-action` `v1.0.292`), and updated `repro-kit/README.md`, `repro-kit/docker-compose.spark.yml`, `repro-kit/INDEPENDENT_OFFLINE_AUDIT.md`, `docs/GETTING_STARTED.md`, `README.md`, and `assets/qwen4-35b-gb10-{hero.png,benchmarks.svg}`.
+
+---
+
 ## [v1.2.6] — 2026-12-04 (Qwen4-35B-A3B Tri-Precision Upper-Bound Prefill, 30-Layer GDN Warp Spec, Steady 12.2 s Boot & Release Hardening)
 
 - **Live-Certified `Qwen4-35B-A3B` on `1× NVIDIA DGX Spark` (`GB10`, `sm_121a`, 128 GiB LPDDR5X @ 273 GB/s, `flux-engine:v1.2.6-gb10`, `lil-bench v0.7.9`):**

@@ -667,10 +667,6 @@ impl MoeLayer {
                  and the _t_lanes_rows kernels"
             );
         }
-        let nvfp4 = self
-            .gate_nvfp4
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Qwen4 exact MoE requires an NVFP4 router"))?;
         let h = ctx.config.hidden_size as u32;
         let inter = ctx.config.moe_intermediate_size as u32;
         let num_experts = ctx.config.num_experts as u32;
@@ -736,50 +732,27 @@ impl MoeLayer {
         let router_in = self.router_input(input, rows as u32, h, ctx, stream)?;
         let gate_logits = ctx.buffers.gate_logits();
 
-        // Inside batched-verify TC dense scopes (`rows in 4..=256`, `hidden % 32 == 0`),
-        // route `[rows, H] x [num_experts, H]^T` onto the 1-launch K-coalesced NVFP4
-        // Tensor Core GEMM (`w4a16_gemm_coalesced_n16_m*` / `n8_sk8_m16` / `n32_sk4_m16`).
-        // This eliminates both multi-pass scalar GEMV and uncoalesced `w4a16_gemm_pipe`
-        // latency across all 48 layers with zero extra VRAM and full CUDA-graph safety.
-        // Rows <= 3 and all `C=1` probes (`scope_active == false`) remain on the
-        // bit-exact scalar GEMV path below.
-        let use_rowpar = ops::w4a16_exact_rowpar_selected(self.w4a16_gemv_rows, num_experts);
-        let ran_tc_router = !use_rowpar
-            && batched_verify_router_tc_admits_with_policy(
-                crate::layers::qwen4_hyper::batched_verify_tc_dense_scope_active(),
-                crate::layers::qwen4_hyper::batched_verify_tc_dense_enabled(),
-                crate::layers::qwen4_hyper::batched_verify_tc_dense_min_rows_override(),
-                rows,
-                num_experts,
-                h,
-                crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled(),
-            )
-            && super::qwen4_router_pipe::try_launch_batched_verify_router_gemm(
-                ctx.gpu,
-                router_in,
-                nvfp4,
-                gate_logits,
-                rows as u32,
-                num_experts,
-                h,
-                stream,
-            )?;
-
-        if !ran_tc_router {
-            // Preserve ordinary K=1 lane ownership and BF16 rounding exactly:
-            // row-parallel K1 for small N (<= W4A16_EXACT_ROWPAR_MAX_N), single-read
-            // exact multi-row GEMV (`m4/m8/m17/m32`) for wide N=512, or one K1 launch per row.
-            let exact_kernels = ops::W4a16ExactLmHeadKernels::new(
-                self.w4a16_gemv_exact_m4,
-                self.w4a16_gemv_exact_m8,
-                self.w4a16_gemv_exact_m17,
-                self.w4a16_gemv_exact_m32,
-            )
-            .with_rowpar(self.w4a16_gemv_rows);
-            if use_rowpar {
-                ops::w4a16_gemv_rows(
+        if let Some(nvfp4) = self.gate_nvfp4.as_ref() {
+            // Inside batched-verify TC dense scopes (`rows in 4..=256`, `hidden % 32 == 0`),
+            // route `[rows, H] x [num_experts, H]^T` onto the 1-launch K-coalesced NVFP4
+            // Tensor Core GEMM (`w4a16_gemm_coalesced_n16_m*` / `n8_sk8_m16` / `n32_sk4_m16`).
+            // This eliminates both multi-pass scalar GEMV and uncoalesced `w4a16_gemm_pipe`
+            // latency across all 48 layers with zero extra VRAM and full CUDA-graph safety.
+            // Rows <= 3 and all `C=1` probes (`scope_active == false`) remain on the
+            // bit-exact scalar GEMV path below.
+            let use_rowpar = ops::w4a16_exact_rowpar_selected(self.w4a16_gemv_rows, num_experts);
+            let ran_tc_router = !use_rowpar
+                && batched_verify_router_tc_admits_with_policy(
+                    crate::layers::qwen4_hyper::batched_verify_tc_dense_scope_active(),
+                    crate::layers::qwen4_hyper::batched_verify_tc_dense_enabled(),
+                    crate::layers::qwen4_hyper::batched_verify_tc_dense_min_rows_override(),
+                    rows,
+                    num_experts,
+                    h,
+                    crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled(),
+                )
+                && super::qwen4_router_pipe::try_launch_batched_verify_router_gemm(
                     ctx.gpu,
-                    self.w4a16_gemv_rows,
                     router_in,
                     nvfp4,
                     gate_logits,
@@ -788,29 +761,85 @@ impl MoeLayer {
                     h,
                     stream,
                 )?;
-            } else if matches!(
-                exact_kernels.route_for_rows(rows as u32),
-                Some(ops::ExactLmHeadRoute::Exact(_))
-            ) {
-                ops::w4a16_gemv_batch_logits_exact_with(
+
+            if !ran_tc_router {
+                // Preserve ordinary K=1 lane ownership and BF16 rounding exactly:
+                // row-parallel K1 for small N (<= W4A16_EXACT_ROWPAR_MAX_N), single-read
+                // exact multi-row GEMV (`m4/m8/m17/m32`) for wide N=512, or one K1 launch per row.
+                let exact_kernels = ops::W4a16ExactLmHeadKernels::new(
+                    self.w4a16_gemv_exact_m4,
+                    self.w4a16_gemv_exact_m8,
+                    self.w4a16_gemv_exact_m17,
+                    self.w4a16_gemv_exact_m32,
+                )
+                .with_rowpar(self.w4a16_gemv_rows);
+                if use_rowpar {
+                    ops::w4a16_gemv_rows(
+                        ctx.gpu,
+                        self.w4a16_gemv_rows,
+                        router_in,
+                        nvfp4,
+                        gate_logits,
+                        rows as u32,
+                        num_experts,
+                        h,
+                        stream,
+                    )?;
+                } else if matches!(
+                    exact_kernels.route_for_rows(rows as u32),
+                    Some(ops::ExactLmHeadRoute::Exact(_))
+                ) {
+                    ops::w4a16_gemv_batch_logits_exact_with(
+                        ctx.gpu,
+                        exact_kernels,
+                        router_in,
+                        nvfp4,
+                        gate_logits,
+                        rows as u32,
+                        num_experts,
+                        h,
+                        stream,
+                        false,
+                    )?;
+                } else {
+                    for row in 0..rows {
+                        ops::w4a16_gemv(
+                            ctx.gpu,
+                            self.w4a16_gemv,
+                            router_in.offset(row * h as usize * 2),
+                            nvfp4,
+                            gate_logits.offset(row * num_experts as usize * 2),
+                            num_experts,
+                            h,
+                            stream,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            anyhow::ensure!(
+                !self.weights.gate.weight.is_null(),
+                "BF16 exact MoE router weight is null"
+            );
+            if (2..=25).contains(&rows) && self.dense_gemv_batchn.0 != 0 {
+                ops::dense_gemv_batchn(
                     ctx.gpu,
-                    exact_kernels,
+                    self.dense_gemv_batchn,
                     router_in,
-                    nvfp4,
+                    &self.weights.gate,
                     gate_logits,
                     rows as u32,
                     num_experts,
                     h,
                     stream,
-                    false,
                 )?;
             } else {
                 for row in 0..rows {
-                    ops::w4a16_gemv(
+                    ops::dense_gemv(
                         ctx.gpu,
-                        self.w4a16_gemv,
+                        self.dense_gemv,
                         router_in.offset(row * h as usize * 2),
-                        nvfp4,
+                        &self.weights.gate,
                         gate_logits.offset(row * num_experts as usize * 2),
                         num_experts,
                         h,
@@ -892,6 +921,22 @@ impl MoeLayer {
                 stream,
             )?;
             spark_runtime::cublaslt::stage_timer::mark("v_experts", stream);
+            let is_ep =
+                ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
+            if !is_ep && let Some(ref sh) = self.weights.shared_bf16 {
+                self.shared_verify_rows_bf16(
+                    sh,
+                    ctx,
+                    input,
+                    shared_gate_out,
+                    shared_up_out,
+                    shared_down_out,
+                    rows as u32,
+                    h,
+                    ctx.config.shared_expert_intermediate_size as u32,
+                    stream,
+                )?;
+            }
             ops::moe_weighted_sum_blend_batch3(
                 ctx.gpu,
                 self.moe_weighted_sum_blend_batch3,
@@ -1124,6 +1169,23 @@ impl MoeLayer {
             }
         }
         let is_ep = ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
+        if !is_ep
+            && !shared_down_out.is_null()
+            && let Some(ref sh) = self.weights.shared_bf16
+        {
+            self.shared_verify_rows_bf16(
+                sh,
+                ctx,
+                input,
+                shared_gate_out,
+                shared_up_out,
+                shared_down_out,
+                rows as u32,
+                h,
+                ctx.config.shared_expert_intermediate_size as u32,
+                stream,
+            )?;
+        }
         let shared_for_blend = if is_ep && !shared_down_out.is_null() {
             let zero_bytes = rows * h as usize * 2;
             anyhow::ensure!(
@@ -1202,7 +1264,9 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<Option<BatchedVerifyTcMoePlan>> {
-        if crate::layers::deterministic_batch::deterministic_batch_enabled() {
+        if crate::layers::deterministic_batch::deterministic_batch_enabled()
+            || self.weights.shared_bf16.is_some()
+        {
             return Ok(None);
         }
         let policy = super::qwen4_prefill_compact::batched_verify_tc_moe_policy()?;

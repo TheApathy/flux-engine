@@ -238,8 +238,8 @@ impl Qwen3SsmLayer {
             "Qwen4 exact SSM requires sequential QKVZ"
         );
         anyhow::ensure!(
-            self.qkvz_nvfp4.is_some(),
-            "Qwen4 exact SSM requires NVFP4 QKVZ"
+            self.qkvz_dense_decode_only.is_some() || self.qkvz_nvfp4.is_some(),
+            "Qwen4 exact SSM requires BF16 or NVFP4 QKVZ"
         );
         anyhow::ensure!(
             !state.h_is_f16 && !state.h_state.is_null() && !state.conv_state.is_null(),
@@ -351,10 +351,6 @@ impl Qwen3SsmLayer {
             self.sequential_qkvz,
             "Qwen4 exact SSM requires sequential QKVZ"
         );
-        let qkvz = self
-            .qkvz_nvfp4
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Qwen4 exact SSM requires NVFP4 QKVZ"))?;
         anyhow::ensure!(
             !h_intermediate.is_null() && !conv_intermediate.is_null(),
             "Qwen4 exact SSM requires recurrent intermediates"
@@ -380,49 +376,67 @@ impl Qwen3SsmLayer {
         let coalesced_enabled = crate::layers::qwen4_fast_proj::coalesced_nvfp4_dense_enabled();
         let det_batch =
             crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled();
-        let qkvz_coalesced = ssm_k5_tc_coalesced_eligible_with_policy(
-            tc_scope,
-            coalesced_enabled,
-            rows,
-            qkvz_size,
-            h,
-            det_batch,
-        ) && crate::layers::qwen4_fast_proj::try_coalesced_nvfp4_w4a16_gemm(
-            ctx.gpu,
-            input,
-            qkvz,
-            deinterleaved,
-            rows,
-            qkvz_size,
-            h,
-            stream,
-        )?;
-        if qkvz_coalesced {
-            static QKVZ_COALESCED_LOGGED: std::sync::Once = std::sync::Once::new();
-            QKVZ_COALESCED_LOGGED.call_once(|| {
-                let route = crate::layers::qwen4_fast_proj::coalesced_nvfp4_dispatch_symbol(
-                    rows, qkvz_size, h,
-                );
-                tracing::info!(
-                    component = "ssm_k5_qkvz",
-                    route,
-                    rows,
-                    n = qkvz_size,
-                    k = h,
-                    "QWEN4_K5_SSM_TC_COALESCED_ENGAGED"
-                );
-            });
-        } else {
-            self.project_nvfp4_rows_exact_or_k1(
+        if let Some(ref dense_qkvz) = self.qkvz_dense_decode_only {
+            self.project_bf16_rows_exact_or_k1(
                 ctx.gpu,
                 input,
-                qkvz,
+                dense_qkvz,
                 deinterleaved,
                 rows as u32,
                 qkvz_size as u32,
                 h as u32,
                 stream,
             )?;
+        } else {
+            let qkvz = self
+                .qkvz_nvfp4
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Qwen4 exact SSM requires NVFP4 QKVZ"))?;
+            let qkvz_coalesced = ssm_k5_tc_coalesced_eligible_with_policy(
+                tc_scope,
+                coalesced_enabled,
+                rows,
+                qkvz_size,
+                h,
+                det_batch,
+            )
+                && crate::layers::qwen4_fast_proj::try_coalesced_nvfp4_w4a16_gemm(
+                    ctx.gpu,
+                    input,
+                    qkvz,
+                    deinterleaved,
+                    rows,
+                    qkvz_size,
+                    h,
+                    stream,
+                )?;
+            if qkvz_coalesced {
+                static QKVZ_COALESCED_LOGGED: std::sync::Once = std::sync::Once::new();
+                QKVZ_COALESCED_LOGGED.call_once(|| {
+                    let route = crate::layers::qwen4_fast_proj::coalesced_nvfp4_dispatch_symbol(
+                        rows, qkvz_size, h,
+                    );
+                    tracing::info!(
+                        component = "ssm_k5_qkvz",
+                        route,
+                        rows,
+                        n = qkvz_size,
+                        k = h,
+                        "QWEN4_K5_SSM_TC_COALESCED_ENGAGED"
+                    );
+                });
+            } else {
+                self.project_nvfp4_rows_exact_or_k1(
+                    ctx.gpu,
+                    input,
+                    qkvz,
+                    deinterleaved,
+                    rows as u32,
+                    qkvz_size as u32,
+                    h as u32,
+                    stream,
+                )?;
+            }
         }
         spark_runtime::cublaslt::stage_timer::mark("v_qkvz", stream);
 
@@ -1005,49 +1019,63 @@ impl Qwen3SsmLayer {
         }
 
         let output = ctx.buffers.moe_output();
-        let out_coalesced = ssm_k5_tc_coalesced_eligible_with_policy(
-            tc_scope,
-            coalesced_enabled,
-            rows,
-            h,
-            value_dim,
-            det_batch,
-        ) && crate::layers::qwen4_fast_proj::try_coalesced_nvfp4_w4a16_gemm(
-            ctx.gpu,
-            normed,
-            &self.ssm.out_proj,
-            output,
-            rows,
-            h,
-            value_dim,
-            stream,
-        )?;
-        if out_coalesced {
-            static OUT_COALESCED_LOGGED: std::sync::Once = std::sync::Once::new();
-            OUT_COALESCED_LOGGED.call_once(|| {
-                let route = crate::layers::qwen4_fast_proj::coalesced_nvfp4_dispatch_symbol(
-                    rows, h, value_dim,
-                );
-                tracing::info!(
-                    component = "ssm_k5_out_proj",
-                    route,
-                    rows,
-                    n = h,
-                    k = value_dim,
-                    "QWEN4_K5_SSM_TC_COALESCED_ENGAGED"
-                );
-            });
-        } else {
-            self.project_nvfp4_rows_exact_or_k1(
+        if let Some(ref dense_out) = self.out_proj_dense_decode_only {
+            self.project_bf16_rows_exact_or_k1(
                 ctx.gpu,
                 normed,
-                &self.ssm.out_proj,
+                dense_out,
                 output,
                 rows as u32,
                 h as u32,
                 value_dim as u32,
                 stream,
             )?;
+        } else {
+            let out_coalesced = ssm_k5_tc_coalesced_eligible_with_policy(
+                tc_scope,
+                coalesced_enabled,
+                rows,
+                h,
+                value_dim,
+                det_batch,
+            )
+                && crate::layers::qwen4_fast_proj::try_coalesced_nvfp4_w4a16_gemm(
+                    ctx.gpu,
+                    normed,
+                    &self.ssm.out_proj,
+                    output,
+                    rows,
+                    h,
+                    value_dim,
+                    stream,
+                )?;
+            if out_coalesced {
+                static OUT_COALESCED_LOGGED: std::sync::Once = std::sync::Once::new();
+                OUT_COALESCED_LOGGED.call_once(|| {
+                    let route = crate::layers::qwen4_fast_proj::coalesced_nvfp4_dispatch_symbol(
+                        rows, h, value_dim,
+                    );
+                    tracing::info!(
+                        component = "ssm_k5_out_proj",
+                        route,
+                        rows,
+                        n = h,
+                        k = value_dim,
+                        "QWEN4_K5_SSM_TC_COALESCED_ENGAGED"
+                    );
+                });
+            } else {
+                self.project_nvfp4_rows_exact_or_k1(
+                    ctx.gpu,
+                    normed,
+                    &self.ssm.out_proj,
+                    output,
+                    rows as u32,
+                    h as u32,
+                    value_dim as u32,
+                    stream,
+                )?;
+            }
         }
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm
@@ -1056,6 +1084,58 @@ impl Qwen3SsmLayer {
         }
         spark_runtime::cublaslt::stage_timer::mark("v_ssm_out", stream);
         Ok(output)
+    }
+
+    /// Project a row-major BF16 `[M, K]` slab through a row-major BF16 `[N, K]`
+    /// weight retained by `ATLAS_QWEN4_GDN_BF16=1`, using `dense_gemv_bf16_batchn`
+    /// when loaded and falling back to per-row `dense_gemv_bf16`.
+    #[allow(clippy::too_many_arguments)]
+    fn project_bf16_rows_exact_or_k1(
+        &self,
+        gpu: &dyn GpuBackend,
+        input: DevicePtr,
+        weight: &crate::weight_map::DenseWeight,
+        output: DevicePtr,
+        rows: u32,
+        n: u32,
+        k: u32,
+        stream: u64,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !weight.weight.is_null(),
+            "BF16 SSM projection weight is null"
+        );
+        anyhow::ensure!(
+            n > 0 && k > 0,
+            "BF16 SSM projection dimensions must be non-zero"
+        );
+        if (2..=25).contains(&rows) && self.dense_gemv_batchn_k.0 != 0 {
+            ops::dense_gemv_batchn(
+                gpu,
+                self.dense_gemv_batchn_k,
+                input,
+                weight,
+                output,
+                rows,
+                n,
+                k,
+                stream,
+            )?;
+        } else {
+            for row in 0..rows {
+                ops::dense_gemv(
+                    gpu,
+                    self.dense_gemv_k,
+                    input.offset(row as usize * k as usize * 2),
+                    weight,
+                    output.offset(row as usize * n as usize * 2),
+                    n,
+                    k,
+                    stream,
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 

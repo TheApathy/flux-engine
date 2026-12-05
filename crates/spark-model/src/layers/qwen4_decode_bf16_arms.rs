@@ -27,9 +27,11 @@
 //!   with higher priority than the existing (prefill-shared) `q_weight`
 //!   / `k_weight` / `v_weight` / `o_weight` / `o_dense_bf16` fields.
 //!
-//! Qualified only for C1 (batch=1, M=1), target-only, no speculation, no
-//! n-gram drafting (n-gram drafting is decided outside the factory and
-//! is not covered — same caveat as the router control).
+//! Qualified only for C1 (`max_batch_size == 1`, `TP=1, EP=1`), target-only or
+//! `C=1` speculative verify (Native-MTP / DFlash, target layers only); no
+//! self-speculative verify, no multi-batch, no `ATLAS_QWEN4_NATIVE_BATCH`, and
+//! no n-gram drafting (n-gram drafting is decided outside the factory and is
+//! not covered — same caveat as the router control).
 
 use anyhow::{Result, bail};
 
@@ -105,12 +107,12 @@ pub(crate) fn decide(env_name: &str, selected: bool, launch: DecodeBf16Launch) -
     }
     let refusals = [
         (
-            launch.use_native_mtp,
-            "native MTP verifies through the exact NVFP4 decode path; disable speculation",
+            launch.use_native_mtp && launch.multi_batch,
+            "native MTP multi-row decode needs the exact NVFP4 decode path; use --max-batch-size 1",
         ),
         (
-            launch.has_dflash,
-            "DFlash verify rows need the exact NVFP4 decode path; drop --dflash",
+            launch.has_dflash && launch.multi_batch,
+            "DFlash multi-row verify needs the exact NVFP4 decode path; use --max-batch-size 1",
         ),
         (
             launch.self_speculative,
@@ -258,8 +260,8 @@ mod tests {
     }
 
     #[test]
-    fn every_nvfp4_only_consumer_is_refused() {
-        let blocked = [
+    fn c1_native_mtp_and_dflash_engage() {
+        for launch in [
             DecodeBf16Launch {
                 use_native_mtp: true,
                 ..qwen4()
@@ -268,8 +270,33 @@ mod tests {
                 has_dflash: true,
                 ..qwen4()
             },
+        ] {
+            assert!(
+                decide(QWEN4_GDN_BF16_ENV, true, launch).unwrap(),
+                "{launch:?}"
+            );
+            assert!(
+                decide(QWEN4_ATTN_BF16_ENV, true, launch).unwrap(),
+                "{launch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_nvfp4_only_consumer_is_refused() {
+        let blocked = [
             DecodeBf16Launch {
                 self_speculative: true,
+                ..qwen4()
+            },
+            DecodeBf16Launch {
+                use_native_mtp: true,
+                multi_batch: true,
+                ..qwen4()
+            },
+            DecodeBf16Launch {
+                has_dflash: true,
+                multi_batch: true,
                 ..qwen4()
             },
             DecodeBf16Launch {

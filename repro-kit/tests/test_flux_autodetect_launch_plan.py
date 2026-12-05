@@ -1925,18 +1925,36 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
                 return flux_autodetect.build_launch_plan(m, "auto", [])
 
         bf16 = {"FLUX_PRECISION": "bf16"}
-        # Speculative bf16: BF16 target LM head (INT8 head off, it preempts BF16),
-        # but no GDN/ATTN/ROUTER/SHARED arm (each refuses native MTP and DFlash).
-        for label, spec, extra in (
-            ("native-mtp", mtp_spec, {}),
-            ("dflash", dflash_spec, {}),
-            ("native-mtp-c4", mtp_spec, {"FLUX_CONCURRENCY": "4"}),
+        # C=1 speculative bf16: BF16 target LM head (INT8 head off) AND C=1
+        # target-layer BF16 verify arms (GDN/ATTN/ROUTER, plus SHARED off-FP8).
+        for label, spec, quant, expected_arms in (
+            ("native-mtp-nvfp4", mtp_spec, "NVFP4", arms),
+            ("dflash-nvfp4", dflash_spec, "NVFP4", arms),
+            ("native-mtp-fp8", mtp_spec, "FP8", arms[:3]),
+            ("dflash-fp8", dflash_spec, "FP8", arms[:3]),
         ):
             with self.subTest(label):
-                plan = plan_for(spec, env={**bf16, **extra})
+                plan = plan_for(spec, env=bf16, quant=quant)
                 env = plan["env"]
                 self.assertTrue(plan["speculative_enabled"])
                 self.assertEqual("--dflash" in plan["command"], spec["mode"] == "dflash")
+                self.assertEqual(env["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
+                self.assertEqual(env["ATLAS_LM_HEAD_INT8_BLOCK32"], "0")
+                self.assertEqual(env["FLUX_LM_HEAD_INT8_BLOCK32"], "0")
+                for arm in expected_arms:
+                    self.assertEqual(env[arm], "1")
+                    self.assertEqual(env[arm.replace("ATLAS_", "FLUX_", 1)], "1")
+                for arm in set(arms) - set(expected_arms):
+                    self.assertNotIn(arm, env)
+                    self.assertNotIn(arm.replace("ATLAS_", "FLUX_", 1), env)
+
+        # Multi-batch speculative bf16 (C>=2): BF16 target LM head stays on,
+        # while GDN/ATTN/ROUTER/SHARED arms remain C=1 only.
+        for label, spec in (("native-mtp-c4", mtp_spec), ("dflash-c4", dflash_spec)):
+            with self.subTest(label):
+                plan = plan_for(spec, env={**bf16, "FLUX_CONCURRENCY": "4"})
+                env = plan["env"]
+                self.assertTrue(plan["speculative_enabled"])
                 self.assertEqual(env["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
                 self.assertEqual(env["ATLAS_LM_HEAD_INT8_BLOCK32"], "0")
                 self.assertEqual(env["FLUX_LM_HEAD_INT8_BLOCK32"], "0")
@@ -2006,6 +2024,149 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         self.assertEqual(_arg_value(loop_plan["command"], "--loop-cd-weight"), "0.35")
         loop_pool = int(_arg_value(loop_plan["command"], "--kv-pool-tokens"))
         self.assertLess(loop_pool, base_pool)
+
+    def test_loop_adapter_scales_kv_pool_with_actual_layer_count_and_core_len(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        def build_model(num_layers, env):
+            m = _qsa_model_info()
+            m["num_hidden_layers"] = num_layers
+            if num_layers == 40:
+                m["name"] = "Qwen4-35B-A3B-NVFP4"
+                m["kernel_target"] = "qwen4-35b-a3b"
+                m["quantization"] = "NVFP4"
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(
+                    flux_autodetect, "detect_hardware_topology", return_value=_hardware_info()
+                ),
+                mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+            ):
+                return flux_autodetect.build_launch_plan(m, "auto", [])
+
+        base_40 = int(
+            _arg_value(
+                build_model(40, {"FLUX_CONCURRENCY": "2", "FLUX_KV_CACHE_DTYPE": "nvfp4"})["command"],
+                "--kv-pool-tokens",
+            )
+        )
+        loop_48 = int(
+            _arg_value(
+                build_model(
+                    48,
+                    {
+                        "FLUX_CONCURRENCY": "2",
+                        "FLUX_KV_CACHE_DTYPE": "nvfp4",
+                        "FLUX_LOOP_ADAPTER": "/models/Looped-48L",
+                        "FLUX_LOOP_PASSES": "4",
+                    },
+                )["command"],
+                "--kv-pool-tokens",
+            )
+        )
+        loop_40 = int(
+            _arg_value(
+                build_model(
+                    40,
+                    {
+                        "FLUX_CONCURRENCY": "2",
+                        "FLUX_KV_CACHE_DTYPE": "nvfp4",
+                        "FLUX_LOOP_ADAPTER": "/models/Looped-40L",
+                        "FLUX_LOOP_PASSES": "4",
+                    },
+                )["command"],
+                "--kv-pool-tokens",
+            )
+        )
+        # 40-layer model has a larger fractional loop expansion ((40+48)/40 = 2.2x)
+        # than 48-layer ((48+48)/48 = 2.0x), so its scaled KV pool is strictly smaller.
+        self.assertLess(loop_40, base_40)
+        self.assertLess(loop_40, loop_48)
+
+        # When ckpt_final.json is present on disk, core_len and num_passes come from metadata.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            adapter_dir = Path(tmpdir)
+            (adapter_dir / "ckpt_final.json").write_text(
+                json.dumps(
+                    {
+                        "version": 3,
+                        "arch": "qwen4_exp",
+                        "core_start": 14,
+                        "core_end": 26,
+                        "num_passes": 3,
+                        "coda_lora_layers": 6,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            meta_pool = int(
+                _arg_value(
+                    build_model(
+                        40,
+                        {
+                            "FLUX_CONCURRENCY": "2",
+                            "FLUX_KV_CACHE_DTYPE": "nvfp4",
+                            "FLUX_LOOP_ADAPTER": str(adapter_dir),
+                        },
+                    )["command"],
+                    "--kv-pool-tokens",
+                )
+            )
+            # (40 + 12*(3-1)) / 40 = 1.6x < 2.2x, so metadata-derived pool is larger than default 4x16.
+            self.assertGreater(meta_pool, loop_40)
+            self.assertLess(meta_pool, base_40)
+
+    def test_qwen4_35b_dflash2_multi_concurrency_uma_guards(self):
+        base_35b = _qsa_model_info()
+        base_35b.update(
+            {
+                "name": "Qwen4-35B-A3B-NVFP4",
+                "path": "/models/Qwen4-35B-A3B-NVFP4",
+                "kernel_target": "qwen4-35b-a3b",
+                "num_hidden_layers": 40,
+                "quantization": "NVFP4",
+                "speculative": {
+                    "mode": "dflash",
+                    "drafter_path": "/models/Qwen4-35B-A3B-DFlash2",
+                    "gamma": 7,
+                    "num_drafts": 7,
+                    "native_mtp_k": 0,
+                },
+            }
+        )
+
+        def plan_for(conc):
+            m = dict(base_35b)
+            m["speculative"] = dict(base_35b["speculative"])
+            with (
+                mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": str(conc)}, clear=True),
+                mock.patch.object(
+                    flux_autodetect, "detect_hardware_topology", return_value=_hardware_info()
+                ),
+                mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+            ):
+                return flux_autodetect.build_launch_plan(m, "auto", [])
+
+        p1 = plan_for(1)
+        self.assertNotIn("ATLAS_SSM_DECODE_RING", p1["env"])
+        self.assertEqual(p1["env"]["ATLAS_QWEN4_FP8_WEIGHT_CACHE_FLOOR_MARGIN_MIB"], "1024")
+
+        for conc, expected_margin in ((2, "2048"), (4, "2048"), (8, "4608"), (16, "4608")):
+            with self.subTest(concurrency=conc):
+                p = plan_for(conc)
+                self.assertEqual(p["env"]["ATLAS_QWEN4_BATCHED_K5"], "1")
+                self.assertEqual(p["env"]["ATLAS_QWEN4_BATCHED_ADAPTIVE_K"], "1")
+                self.assertEqual(p["env"]["ATLAS_SPEC_VERIFY"], "gumbel")
+                self.assertEqual(p["env"]["ATLAS_SSM_DECODE_RING"], "0")
+                self.assertEqual(
+                    p["env"]["ATLAS_QWEN4_FP8_WEIGHT_CACHE_FLOOR_MARGIN_MIB"],
+                    expected_margin,
+                )
+                self.assertIn("--dflash", p["command"])
+                self.assertEqual(_arg_value(p["command"], "--dflash-gamma"), "7")
+                self.assertEqual(_arg_value(p["command"], "--mtp-vocab"), "0")
 
 
 if __name__ == "__main__":

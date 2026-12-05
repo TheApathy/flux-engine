@@ -176,7 +176,7 @@ pub(super) fn build_full_attention_nvfp4(
             // `attn.o_proj`) above are untouched, so prefill is
             // unchanged. `tp_size == 1` is guaranteed by the admission
             // refusal of multi-rank launches.
-            if config.is_qwen4_exp() && tp_size == 1 {
+            if config.is_qwen4_exp() && tp_size == 1 && config.weight_prefix != "mtp" {
                 let attn_bf16_engaged =
                     crate::layers::qwen4_decode_bf16_arms::attn_bf16_selected()?;
                 if attn_bf16_engaged {
@@ -323,6 +323,7 @@ pub(super) fn build_full_attention_nvfp4(
             o_bf16_source = Some(o_dense);
             if config.is_qwen4_exp()
                 && tp_size == 1
+                && config.weight_prefix != "mtp"
                 && crate::layers::qwen4_decode_bf16_arms::attn_bf16_selected()?
             {
                 attn_bf16_decode = Some((q_dense, k_dense, v_dense, o_dense));
@@ -367,7 +368,9 @@ pub(super) fn build_full_attention_nvfp4(
 
     if let Some((q_bf16, k_bf16, v_bf16, o_bf16)) = attn_bf16_decode {
         layer.set_qkvo_dense_bf16_decode_only(q_bf16, k_bf16, v_bf16, o_bf16);
-    } else if config.is_qwen4_exp() && crate::layers::qwen4_decode_bf16_arms::attn_bf16_selected()?
+    } else if config.is_qwen4_exp()
+        && config.weight_prefix != "mtp"
+        && crate::layers::qwen4_decode_bf16_arms::attn_bf16_selected()?
     {
         // `ATLAS_QWEN4_ATTN_BF16=1` only engages inside the
         // `CompressedTensors | Standard` arm above (the census row-#5

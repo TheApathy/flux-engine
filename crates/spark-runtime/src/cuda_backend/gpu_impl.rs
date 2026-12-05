@@ -24,9 +24,11 @@
 //!   impl; callers reclaim memory via `free` / `free_all_allocations` and
 //!   explicitly destroy streams, events, and graphs once GPU work drains.
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use atlas_core::registry::{RawCudaFunc, cuda_error_text};
@@ -42,8 +44,8 @@ use super::{
     cuStreamEndCapture, cuStreamSynchronize, cuStreamWaitEvent,
 };
 use crate::gpu::{
-    DevicePtr, GpuBackend, GraphHandle, HostToDeviceCopy, KernelHandle, PinnedHostBuffer,
-    PinnedHostSlice, PinnedHostStorage,
+    DevicePtr, GpuBackend, GraphHandle, HostToDeviceCopy, KernelHandle, PinnedH2dCopy,
+    PinnedHostBuffer, PinnedHostSlice, PinnedHostStorage,
 };
 
 static PINNED_HOST_POOL: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
@@ -871,6 +873,128 @@ impl GpuBackend for AtlasCudaBackend {
         Ok(())
     }
 
+    unsafe fn copy_h2d_pinned_batch_async(
+        &self,
+        copies: &[PinnedH2dCopy<'_>],
+        stream: u64,
+    ) -> Result<()> {
+        if copies.is_empty() {
+            return Ok(());
+        }
+        if copies.len() == 1 {
+            // SAFETY: Caller guarantees `copies[0].src` stays valid and unmutated
+            // until `stream` completes.
+            return unsafe { self.copy_h2d_pinned_async(copies[0].src, copies[0].dst, stream) };
+        }
+        if stream != 0
+            && let Some(handled) = unsafe { try_cu_memcpy_batch_h2d_async(copies, stream)? }
+            && handled
+        {
+            return Ok(());
+        }
+        // Fallback when CUDA 13.0 `cuMemcpyBatchAsync_v2` is unavailable or
+        // unsupported: coalesce any constant-stride 2D runs into
+        // `cudaMemcpy2DAsync(..., cudaMemcpyHostToDevice)` and submit singles
+        // via `copy_h2d_pinned_async`.
+        unsafe extern "C" {
+            fn cudaMemcpy2DAsync(
+                dst: *mut c_void,
+                dpitch: usize,
+                src: *const c_void,
+                spitch: usize,
+                width: usize,
+                height: usize,
+                kind: i32,
+                stream: u64,
+            ) -> i32;
+        }
+        let mut visited = vec![false; copies.len()];
+        for idx in 0..copies.len() {
+            if visited[idx] {
+                continue;
+            }
+            visited[idx] = true;
+            let first = copies[idx];
+            let width = first.src.len();
+            if width == 0 {
+                continue;
+            }
+            let s0 = first.src.as_bytes().as_ptr() as usize;
+            let d0 = first.dst.0;
+            // Match either contiguous strided runs (step=1) or interleaved
+            // per-projection MoE runs (e.g. down/gate/up, step<=4).
+            let mut matched_2d = false;
+            for step in 1..=4usize {
+                let Some(next_idx) = idx.checked_add(step) else {
+                    break;
+                };
+                if next_idx >= copies.len() || visited[next_idx] {
+                    continue;
+                }
+                let second = copies[next_idx];
+                if second.src.len() != width {
+                    continue;
+                }
+                let s1 = second.src.as_bytes().as_ptr() as usize;
+                let d1 = second.dst.0;
+                if let (Some(src_pitch), Some(dst_pitch)) = (s1.checked_sub(s0), d1.checked_sub(d0))
+                    && src_pitch >= width
+                    && dst_pitch >= width as u64
+                    && let Ok(dst_pitch_usize) = usize::try_from(dst_pitch)
+                {
+                    let mut height = 2usize;
+                    while let Some(probe_idx) = idx.checked_add(height * step)
+                        && probe_idx < copies.len()
+                        && !visited[probe_idx]
+                    {
+                        let probe = copies[probe_idx];
+                        if probe.src.len() != width {
+                            break;
+                        }
+                        let expected_src = s0.checked_add(height * src_pitch);
+                        let expected_dst = d0.checked_add((height as u64) * dst_pitch);
+                        if expected_src != Some(probe.src.as_bytes().as_ptr() as usize)
+                            || expected_dst != Some(probe.dst.0)
+                        {
+                            break;
+                        }
+                        height += 1;
+                    }
+                    for row in 1..height {
+                        visited[idx + row * step] = true;
+                    }
+                    // `kind = 1` is `cudaMemcpyHostToDevice`.
+                    // SAFETY: Caller guarantees every `PinnedHostSlice` in the
+                    // run stays valid until `stream` completes.
+                    let status = unsafe {
+                        cudaMemcpy2DAsync(
+                            d0 as *mut c_void,
+                            dst_pitch_usize,
+                            s0 as *const c_void,
+                            src_pitch,
+                            width,
+                            height,
+                            1,
+                            stream,
+                        )
+                    };
+                    if status != 0 {
+                        bail!("cudaMemcpy2DAsync (H2D) failed: status {status}");
+                    }
+                    matched_2d = true;
+                    break;
+                }
+            }
+            if !matched_2d {
+                // SAFETY: Caller upholds `copy_h2d_pinned_async` lifetime invariants.
+                unsafe {
+                    self.copy_h2d_pinned_async(first.src, first.dst, stream)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn begin_capture(&self, stream: u64) -> Result<()> {
         // CU_STREAM_CAPTURE_MODE_RELAXED = 2
         // Relaxed mode allows NCCL's internal streams to operate during
@@ -1232,6 +1356,147 @@ pub(super) fn h2d_legacy_drain_selected() -> bool {
             );
         }
         on
+    })
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuMemLocation {
+    loc_type: u32,
+    id: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CuMemcpyAttributes {
+    src_access_order: u32,
+    src_loc_hint: CuMemLocation,
+    dst_loc_hint: CuMemLocation,
+    flags: u32,
+}
+
+type CuMemcpyBatchAsyncV2Fn = unsafe extern "C" fn(
+    dsts: *const u64,
+    srcs: *const u64,
+    sizes: *const usize,
+    count: usize,
+    attrs: *const CuMemcpyAttributes,
+    attrs_idxs: *const usize,
+    num_attrs: usize,
+    stream: u64,
+) -> i32;
+
+fn resolve_cu_memcpy_batch_async_v2() -> Option<CuMemcpyBatchAsyncV2Fn> {
+    static SYMBOL: OnceLock<Option<CuMemcpyBatchAsyncV2Fn>> = OnceLock::new();
+    *SYMBOL.get_or_init(|| {
+        // SAFETY: `dlsym(RTLD_DEFAULT, ...)` probes the already-loaded CUDA
+        // driver library for the CUDA 13.0 `cuMemcpyBatchAsync_v2` symbol.
+        let ptr = unsafe { libc::dlsym(libc::RTLD_DEFAULT, c"cuMemcpyBatchAsync_v2".as_ptr()) };
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: `cuMemcpyBatchAsync_v2` in `cuda.h` matches `CuMemcpyBatchAsyncV2Fn`.
+            Some(unsafe { std::mem::transmute::<*mut c_void, CuMemcpyBatchAsyncV2Fn>(ptr) })
+        }
+    })
+}
+
+#[derive(Default)]
+struct BatchCopyScratch {
+    dsts: Vec<u64>,
+    srcs: Vec<u64>,
+    sizes: Vec<usize>,
+}
+
+thread_local! {
+    static BATCH_COPY_SCRATCH: RefCell<BatchCopyScratch> = RefCell::new(BatchCopyScratch::default());
+}
+
+/// Submit `copies` on `stream` via CUDA 13.0's `cuMemcpyBatchAsync_v2` when
+/// available. Returns `Ok(Some(true))` when submitted, `Ok(Some(false))` /
+/// `Ok(None)` when unsupported so the caller falls back cleanly.
+unsafe fn try_cu_memcpy_batch_h2d_async(
+    copies: &[PinnedH2dCopy<'_>],
+    stream: u64,
+) -> Result<Option<bool>> {
+    static BATCH_DISABLED: AtomicBool = AtomicBool::new(false);
+    static BATCH_CONFIRMED: AtomicBool = AtomicBool::new(false);
+
+    if BATCH_DISABLED.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let Some(func) = resolve_cu_memcpy_batch_async_v2() else {
+        BATCH_DISABLED.store(true, Ordering::Relaxed);
+        return Ok(None);
+    };
+    const CU_MEMCPY_SRC_ACCESS_ORDER_STREAM: u32 = 1;
+    const CU_MEM_LOCATION_TYPE_NONE: u32 = 0;
+    let attrs = CuMemcpyAttributes {
+        src_access_order: CU_MEMCPY_SRC_ACCESS_ORDER_STREAM,
+        src_loc_hint: CuMemLocation {
+            loc_type: CU_MEM_LOCATION_TYPE_NONE,
+            id: 0,
+        },
+        dst_loc_hint: CuMemLocation {
+            loc_type: CU_MEM_LOCATION_TYPE_NONE,
+            id: 0,
+        },
+        flags: 0,
+    };
+    let attr_idx = 0usize;
+
+    BATCH_COPY_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        scratch.dsts.clear();
+        scratch.srcs.clear();
+        scratch.sizes.clear();
+        scratch.dsts.reserve(copies.len());
+        scratch.srcs.reserve(copies.len());
+        scratch.sizes.reserve(copies.len());
+        for copy in copies {
+            let len = copy.src.len();
+            if len == 0 {
+                continue;
+            }
+            scratch.dsts.push(copy.dst.0);
+            scratch
+                .srcs
+                .push(copy.src.as_bytes().as_ptr() as usize as u64);
+            scratch.sizes.push(len);
+        }
+        if scratch.dsts.is_empty() {
+            return Ok(Some(true));
+        }
+        // SAFETY: Caller guarantees every `PinnedHostSlice` in `copies` stays
+        // valid and unmutated until `stream` completes; `dsts`/`srcs`/`sizes`
+        // have identical length `count` and `attrs`/`attr_idx` have length 1.
+        let status = unsafe {
+            func(
+                scratch.dsts.as_ptr(),
+                scratch.srcs.as_ptr(),
+                scratch.sizes.as_ptr(),
+                scratch.dsts.len(),
+                &attrs,
+                &attr_idx,
+                1,
+                stream,
+            )
+        };
+        if status == 0 {
+            BATCH_CONFIRMED.store(true, Ordering::Relaxed);
+            return Ok(Some(true));
+        }
+        // If the driver rejects batch memcpy on first probe (e.g. unsupported
+        // on older/emulated drivers), fall back cleanly to 2D/1D H2D copies.
+        if !BATCH_CONFIRMED.load(Ordering::Relaxed) && matches!(status, 1 | 3 | 500 | 801) {
+            tracing::debug!(
+                "cuMemcpyBatchAsync_v2 unavailable on first probe (status {status}); \
+                 falling back to 2D/per-slice pinned H2D"
+            );
+            BATCH_DISABLED.store(true, Ordering::Relaxed);
+            return Ok(Some(false));
+        }
+        bail!("cuMemcpyBatchAsync_v2 failed: status {status}");
     })
 }
 

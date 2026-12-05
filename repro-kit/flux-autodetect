@@ -4294,7 +4294,7 @@ def build_launch_plan(
         and "--kv-pool-tokens" not in extra_args
         and not any(a.startswith("--kv-pool-tokens=") for a in extra_args)
     ):
-        eff_loop_passes = 4
+        eff_loop_passes: Optional[int] = None
         for idx_ea, arg_ea in enumerate(extra_args):
             if arg_ea == "--loop-passes" and idx_ea + 1 < len(extra_args) and extra_args[idx_ea + 1].isdigit():
                 eff_loop_passes = int(extra_args[idx_ea + 1])
@@ -4304,9 +4304,45 @@ def build_launch_plan(
                     eff_loop_passes = int(tail)
         if loop_passes_val.isdigit():
             eff_loop_passes = int(loop_passes_val)
+
+        core_layers = 16.0
+        adapter_raw = loop_adapter_val
+        if not adapter_raw:
+            for idx_ea, arg_ea in enumerate(extra_args):
+                if arg_ea == "--loop-adapter" and idx_ea + 1 < len(extra_args):
+                    adapter_raw = extra_args[idx_ea + 1]
+                    break
+                if arg_ea.startswith("--loop-adapter="):
+                    adapter_raw = arg_ea.split("=", 1)[1]
+                    break
+        if adapter_raw:
+            adapter_p = Path(adapter_raw)
+            meta_p = (
+                adapter_p / "ckpt_final.json"
+                if adapter_p.is_dir()
+                else adapter_p.with_suffix(".json")
+            )
+            if meta_p.is_file():
+                try:
+                    adapter_meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    adapter_meta = None
+                if isinstance(adapter_meta, dict):
+                    c_start = adapter_meta.get("core_start")
+                    c_end = adapter_meta.get("core_end")
+                    if isinstance(c_start, int) and isinstance(c_end, int) and c_end > c_start:
+                        core_layers = float(c_end - c_start)
+                    if eff_loop_passes is None:
+                        m_passes = adapter_meta.get("num_passes")
+                        if isinstance(m_passes, int) and m_passes >= 2:
+                            eff_loop_passes = m_passes
+        if eff_loop_passes is None:
+            eff_loop_passes = 4
         if eff_loop_passes > 1:
-            # Extra latent core passes [16, 32) add 16*(T-1) effective KV/SSM layers on top of 48 base layers.
-            loop_layer_scale = (48.0 + 16.0 * (eff_loop_passes - 1)) / 48.0
+            base_layers = float(int(model_info.get("num_hidden_layers") or 48))
+            # Extra latent core passes [core_start, core_end) add core_layers*(T-1)
+            # effective KV/SSM layers on top of the target's base layers.
+            loop_layer_scale = (base_layers + core_layers * (eff_loop_passes - 1)) / base_layers
             scaled_pool = _snap_kv_pool_tokens(int(kv_pool_tokens / loop_layer_scale))
             kv_pool_tokens = max(max_seq_len, scaled_pool)
     if kv_pool_tokens is not None:
@@ -4877,16 +4913,16 @@ def build_launch_plan(
     if (
         kt == "qwen4-35b-a3b"
         and is_qwen4_35b_bf16_mode
-        and (disable_spec or spec.get("mode", "none") == "none")
+        and (disable_spec or spec.get("mode", "none") in ("none", "native-mtp", "dflash"))
         and concurrency == 1
         and tp_size == 1
         and ep_size == 1
         and pp_size == 1
     ):
-        # GDN/ATTN/ROUTER/SHARED BF16 arms are refused at load by
-        # native MTP, DFlash, self-spec, max_batch_size>1, TP/EP>1 and
-        # ATLAS_QWEN4_NATIVE_BATCH=1 (qwen4_decode_bf16_arms::decide,
-        # qwen4_router_bf16 / qwen4_shared_bf16 decide_*), so keep them C1 spec-off.
+        # GDN/ATTN/ROUTER/SHARED BF16 arms support C=1 target-only decode AND
+        # C=1 speculative verification (native MTP / DFlash target layers; the
+        # MTP draft layer stays on its own NVFP4 weights). Refused at load by
+        # self-spec, max_batch_size>1, TP/EP>1 and ATLAS_QWEN4_NATIVE_BATCH=1.
         _bf16_arms = ["QWEN4_GDN_BF16", "QWEN4_ATTN_BF16", "QWEN4_ROUTER_BF16"]
         if qwen4_35b_quant != "FP8":
             _bf16_arms.append("QWEN4_SHARED_BF16")
@@ -4969,11 +5005,12 @@ def build_launch_plan(
                 # Reclaim 3.37 GiB / ep_size via lossless Atlas-TS4E-128 on GB10 UMA
                 # and discrete GPUs (1x and multi-GPU) alongside DFlash2.
                 _set_dflash_default("MOE_SCALE_TS4E", "1", force_over_base_recipe=True)
+        if kt in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
             if concurrency >= 2:
-                # Leave 2 GiB headroom above the 6,656 MiB UMA floor at C=2..4 and
-                # 4.5 GiB at C>=8 for multi-stream DFlash capture/noise rings
-                # (100 MiB/slot), batched verify CUDA graphs, and C=16 burst prefill
-                # scratch, while C=1 keeps 1024 MiB so all 120/120 FP8 weights cache.
+                # Leave 2 GiB headroom above the UMA floor at C=2..4 and 4.5 GiB at
+                # C>=8 for multi-stream DFlash capture/noise rings, batched verify
+                # CUDA graphs, and burst prefill scratch, while C=1 keeps 1024 MiB
+                # so FP8 weights stay cached.
                 fp8_margin = "4608" if concurrency >= 8 else "2048"
                 _set_dflash_default(
                     "QWEN4_FP8_WEIGHT_CACHE_FLOOR_MARGIN_MIB",
@@ -4981,13 +5018,14 @@ def build_launch_plan(
                     force_over_base_recipe=True,
                 )
                 _set_dflash_default("SSM_DECODE_RING", "0", force_over_base_recipe=True)
-                if is_discrete_vram_known and concurrency > 48:
+                if kt == "qwen3.8-flash-next" and is_discrete_vram_known and concurrency > 48:
                     # At C>48 under 256-row adaptive-K (K=4 / 3 drafts), disabling
                     # cumulative probability pruning avoids over-shortening already
                     # short K=4 frames (+168 tok/s at C=64 on 1x 96 GB SM120).
                     _set_dflash_default("QWEN4_DFLASH_PCUM_THRESH", "0", force_over_base_recipe=True)
             elif (
-                concurrency == 1
+                kt == "qwen3.8-flash-next"
+                and concurrency == 1
                 and not is_uma_hw
                 and (
                     hw_sm_family == "blackwell-sm120a"

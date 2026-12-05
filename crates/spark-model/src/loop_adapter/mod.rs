@@ -347,4 +347,57 @@ mod tests {
         assert!((gs1 - (0.2f32 + 0.1 + 0.02).tanh()).abs() < 1e-6);
         assert!((gm1 - (0.5f32 + 0.1 + 0.06)).abs() < 1e-6);
     }
+
+    #[test]
+    fn workspace_entry_and_coda_geometry_match_40_layer_qwen4_35b_a3b() {
+        let meta = CkptFinalMetadataV3 {
+            version: 3,
+            arch: "qwen4_exp".to_string(),
+            core_start: 12,
+            core_end: 28,
+            num_passes: 4,
+            mode: "gated_workspace".to_string(),
+            mixer_rank: 128,
+            entry_rank: 128,
+            lora_rank: 16,
+            lora_alpha: 32.0,
+            coda_lora_layers: 6,
+            per_pass_conditioning: true,
+            enable_dflash_bridges: true,
+            dflash_tap_layers: vec![19, 23, 27, 31, 35],
+            loop_cd_omega: 0.25,
+            loop_cd_ref: LoopCdRef::Prev,
+            loop_cd_rms_match: true,
+            loop_cd_thinking: true,
+        };
+        let cfg = LoopAdapterConfig::from_metadata(
+            PathBuf::new(),
+            PathBuf::new(),
+            meta,
+            40,
+            Some(4),
+            None,
+            LoopCdMode::Hidden,
+        )
+        .unwrap();
+        assert_eq!(cfg.core_len(), 16);
+        assert_eq!(cfg.extra_passes(), 3);
+        let entry = WorkspaceEntryWeights {
+            norm_s_f32: DevicePtr::NULL,
+            norm_a_f32: DevicePtr::NULL,
+            entry_a_f32: DevicePtr::NULL,
+            entry_b_f32: DevicePtr::NULL,
+            rank: 128,
+            g_state_base: 0.1,
+            g_state_pass: vec![0.05, 0.10, 0.15],
+            g_state_rem: vec![0.01, 0.02, 0.03],
+            g_mix_base: 0.4,
+            g_mix_pass: vec![0.02, 0.04, 0.06],
+            g_mix_rem: vec![0.03, 0.05, 0.07],
+        };
+        // T=4, pass=2 -> p_idx=1, rem_idx=1
+        let (gs2, gm2) = entry.effective_gates(&cfg, 2);
+        assert!((gs2 - (0.1f32 + 0.10 + 0.02).tanh()).abs() < 1e-6);
+        assert!((gm2 - (0.4f32 + 0.04 + 0.05)).abs() < 1e-6);
+    }
 }

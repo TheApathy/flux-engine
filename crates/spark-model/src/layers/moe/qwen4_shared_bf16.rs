@@ -104,12 +104,12 @@ pub(crate) fn decide_shared_precision(
     }
     let refusals = [
         (
-            launch.use_native_mtp,
-            "native MTP verifies through the exact NVFP4 shared-expert kernels; disable speculation",
+            launch.use_native_mtp && launch.multi_batch,
+            "native MTP multi-row decode needs the exact NVFP4 shared-expert kernels; use --max-batch-size 1",
         ),
         (
-            launch.has_dflash,
-            "DFlash verify rows need the exact NVFP4 shared-expert kernels; drop --dflash",
+            launch.has_dflash && launch.multi_batch,
+            "DFlash multi-row verify needs the exact NVFP4 shared-expert kernels; use --max-batch-size 1",
         ),
         (
             launch.self_speculative,
@@ -190,9 +190,9 @@ pub(crate) fn admit_launch(
     decide_shared_precision(selected, launch)
 }
 
-/// Per-layer rule inside the shared Qwen3.5/Qwen4 loader. The MTP layer goes
-/// through the same loader, but only under native MTP, which `admit_launch`
-/// refuses; refusing it here too keeps a bypass loud.
+/// Per-layer rule inside the shared Qwen3.5/Qwen4 loader. The MTP draft layer
+/// stays on its own NVFP4 shared-expert weights while the target layers use
+/// BF16 when selected.
 pub(crate) fn layer_shared_precision(
     selected: bool,
     is_qwen4: bool,
@@ -205,10 +205,9 @@ pub(crate) fn layer_shared_precision(
         is_qwen4,
         "{QWEN4_SHARED_BF16_ENV}=1 is a qwen4_exp control; unset it for this model"
     );
-    ensure!(
-        !is_mtp_layer,
-        "{QWEN4_SHARED_BF16_ENV}=1 refused: the MTP layer verifies through the exact NVFP4 shared-expert kernels"
-    );
+    if is_mtp_layer {
+        return Ok(SharedPrecision::Nvfp4);
+    }
     Ok(SharedPrecision::Bf16)
 }
 
@@ -285,6 +284,89 @@ impl super::MoeLayer {
             stream,
         )
     }
+
+    /// Multi-row (`1..=16`) counterpart of [`Self::shared_decode_bf16`] for
+    /// `C=1` speculative verify, overwriting the NVFP4 shared expert's
+    /// `[rows, h]` slice in `shared_out` using `dense_gemv_bf16_batchn` when
+    /// loaded (falling back to per-row `dense_gemv_bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shared_verify_rows_bf16(
+        &self,
+        sh: &crate::weight_map::SharedExpertBf16,
+        ctx: &crate::layer::ForwardContext,
+        expert_input: spark_runtime::gpu::DevicePtr,
+        shared_gate_scratch: spark_runtime::gpu::DevicePtr,
+        shared_up_scratch: spark_runtime::gpu::DevicePtr,
+        shared_out: spark_runtime::gpu::DevicePtr,
+        rows: u32,
+        h: u32,
+        inter: u32,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            !sh.gate.weight.is_null() && !sh.up.weight.is_null() && !sh.down.weight.is_null(),
+            "{QWEN4_SHARED_BF16_ENV}=1 verify weight pointer is null"
+        );
+        if rows <= 1 {
+            return self.shared_decode_bf16(
+                sh,
+                ctx,
+                expert_input,
+                shared_gate_scratch,
+                shared_up_scratch,
+                shared_out,
+                h,
+                inter,
+                stream,
+            );
+        }
+        let proj_rows = |input: spark_runtime::gpu::DevicePtr,
+                         weight: &crate::weight_map::DenseWeight,
+                         output: spark_runtime::gpu::DevicePtr,
+                         n: u32,
+                         k: u32|
+         -> Result<()> {
+            if (2..=25).contains(&rows) && self.dense_gemv_batchn.0 != 0 {
+                super::ops::dense_gemv_batchn(
+                    ctx.gpu,
+                    self.dense_gemv_batchn,
+                    input,
+                    weight,
+                    output,
+                    rows,
+                    n,
+                    k,
+                    stream,
+                )
+            } else {
+                for row in 0..rows as usize {
+                    super::ops::dense_gemv(
+                        ctx.gpu,
+                        self.dense_gemv,
+                        input.offset(row * k as usize * 2),
+                        weight,
+                        output.offset(row * n as usize * 2),
+                        n,
+                        k,
+                        stream,
+                    )?;
+                }
+                Ok(())
+            }
+        };
+        proj_rows(expert_input, &sh.gate, shared_gate_scratch, inter, h)?;
+        proj_rows(expert_input, &sh.up, shared_up_scratch, inter, h)?;
+        super::ops::moe_silu_mul(
+            ctx.gpu,
+            self.moe_silu_mul,
+            shared_gate_scratch,
+            shared_up_scratch,
+            shared_gate_scratch,
+            rows * inter,
+            stream,
+        )?;
+        proj_rows(shared_gate_scratch, &sh.down, shared_out, h, inter)
+    }
 }
 
 #[cfg(test)]
@@ -345,11 +427,8 @@ mod tests {
     }
 
     #[test]
-    fn selector_refuses_other_models_and_nvfp4_only_consumers() {
-        assert!(decide_shared_precision(true, SharedLaunch::default()).is_err());
-        assert!(layer_shared_precision(true, false, false).is_err());
-        assert!(layer_shared_precision(true, true, true).is_err());
-        let blocked = [
+    fn c1_native_mtp_and_dflash_select_bf16_and_keep_mtp_layer_nvfp4() {
+        for launch in [
             SharedLaunch {
                 use_native_mtp: true,
                 ..qwen4()
@@ -358,8 +437,37 @@ mod tests {
                 has_dflash: true,
                 ..qwen4()
             },
+        ] {
+            assert_eq!(
+                decide_shared_precision(true, launch).unwrap(),
+                SharedPrecision::Bf16,
+                "{launch:?}"
+            );
+        }
+        assert_eq!(
+            layer_shared_precision(true, true, true).unwrap(),
+            SharedPrecision::Nvfp4
+        );
+    }
+
+    #[test]
+    fn selector_refuses_other_models_and_nvfp4_only_consumers() {
+        assert!(decide_shared_precision(true, SharedLaunch::default()).is_err());
+        assert!(layer_shared_precision(true, false, false).is_err());
+        assert!(layer_shared_precision(true, false, true).is_err());
+        let blocked = [
             SharedLaunch {
                 self_speculative: true,
+                ..qwen4()
+            },
+            SharedLaunch {
+                use_native_mtp: true,
+                multi_batch: true,
+                ..qwen4()
+            },
+            SharedLaunch {
+                has_dflash: true,
+                multi_batch: true,
                 ..qwen4()
             },
             SharedLaunch {
