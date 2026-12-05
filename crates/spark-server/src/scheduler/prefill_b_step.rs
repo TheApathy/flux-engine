@@ -41,7 +41,14 @@ pub fn prefill_request(
     let req_enable_thinking = req.enable_thinking();
     let req_thinking_budget = req.thinking_budget();
     if req_enable_thinking {
-        tracing::info!("Thinking enabled, budget={:?}", req_thinking_budget);
+        static LAST_LOGGED_BUDGET_B: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(u64::MAX);
+        let key = req_thinking_budget.map_or(u64::MAX - 1, u64::from);
+        if LAST_LOGGED_BUDGET_B.swap(key, std::sync::atomic::Ordering::Relaxed) != key {
+            tracing::info!("Thinking enabled, budget={:?}", req_thinking_budget);
+        } else {
+            tracing::debug!("Thinking enabled, budget={:?}", req_thinking_budget);
+        }
     }
     let req_require_tool_call = req.require_tool_call();
     let req_suppress_tool_call = req.suppress_tool_call();

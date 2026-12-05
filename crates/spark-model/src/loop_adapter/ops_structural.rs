@@ -3,7 +3,9 @@
 //! Structural cross-pass FFI wrappers (`HCWorkspaceEntry`, `HCCrossPassMixer`,
 //! `dflash_bridges`, `LoopCD-Hidden`, and `LoopCD-Logits`) around `csrc/loop_adapter_ops.cu`.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
+#[cfg(not(atlas_loop_ops))]
+use anyhow::bail;
 use spark_runtime::gpu::DevicePtr;
 
 #[cfg(atlas_loop_ops)]

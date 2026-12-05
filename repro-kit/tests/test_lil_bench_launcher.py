@@ -217,6 +217,78 @@ class LilBenchPromptModeTests(unittest.TestCase):
         self.assertIn("Cold TTFT (s)", md)
         self.assertIn("| 1.45 | 2.88 |", md)
 
+    def test_accuracy_speedrun_uses_tuned_caps_and_pool_concurrency(self):
+        orig_ctx = L._server_context_len
+        orig_conc = L._speedrun_concurrency
+        try:
+            L._server_context_len = lambda host, port: 65536
+            L._speedrun_concurrency = lambda host, port: 32
+            calls = []
+            orig_argv, orig_run = sys.argv, L.run_lil_cmd
+            try:
+                with tempfile.TemporaryDirectory() as directory:
+                    sys.argv = [
+                        "lil-bench", "accuracy", "all", "--speedrun",
+                        "--model", "Qwen4-35B-A3B-NVFP4",
+                        "--output", str(Path(directory) / "accuracy-all.json"),
+                    ]
+                    L.run_lil_cmd = lambda command, output, options: calls.append(command) or 0
+                    rc = L.main()
+            finally:
+                sys.argv, L.run_lil_cmd = orig_argv, orig_run
+        finally:
+            L._server_context_len = orig_ctx
+            L._speedrun_concurrency = orig_conc
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(calls), 3)
+        by_prof = {
+            cmd[cmd.index("--test-profile") + 1]: (
+                cmd[cmd.index("--profile-concurrency") + 1],
+                cmd[cmd.index("--max-tokens") + 1],
+                cmd[cmd.index("--completion-stats-request-timeout") + 1],
+            )
+            for cmd in calls
+        }
+        self.assertEqual(
+            by_prof,
+            {
+                "gsm8k": ("32", "8192", "0"),
+                "mmlu-pro": ("32", "12288", "0"),
+                "gpqa-diamond": ("32", "32768", "0"),
+            },
+        )
+
+    def test_card_renders_accuracy_certification_section(self):
+        import json as _json
+        acc_json = {
+            "metadata": {
+                "model": "Qwen4-35B-A3B-NVFP4",
+                "version": "0.7.9",
+                "test_profile": "gsm8k",
+                "fixed_concurrency": 32,
+            },
+            "selected_concurrency": 32,
+            "selected_summary": {
+                "attempted": 1319,
+                "completed": 1319,
+                "correct": 1283,
+                "correct_rate": 1283 / 1319,
+                "truncated": 0,
+                "hit_max_tokens": 0,
+                "completion_tokens": {"avg": 269.0, "p90": 393.0},
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "gsm8k.json"
+            src.write_text(_json.dumps(acc_json))
+            L.generate_cards(Path(tmp) / "card", [src], {"host": True}, title_override="")
+            svg = (Path(tmp) / "card.svg").read_text()
+            md = (Path(tmp) / "MODEL_CARD.md").read_text()
+        self.assertIn("ACCURACY &amp; LONG-CONTEXT CERTIFICATION", svg)
+        self.assertIn("97.27%", svg)
+        self.assertIn("## Accuracy & Long-Context Certification", md)
+        self.assertIn("| `gsm8k` | `C=32` | `1,283 / 1,319` | **97.27%** |", md)
+
 
 if __name__ == "__main__":
     unittest.main()

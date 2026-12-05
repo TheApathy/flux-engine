@@ -158,6 +158,36 @@ def _accuracy_max_tokens(host: str, port: str) -> int:
     return max(1024, min(ACCURACY_MAX_TOKENS_CAP, ctx - ACCURACY_PROMPT_HEADROOM))
 
 
+SPEEDRUN_PROFILE_MAX_TOKENS: Dict[str, int] = {
+    "gsm8k": 8192,
+    "mmlu-pro": 12288,
+    "gpqa-diamond": 32768,
+}
+
+
+def _speedrun_concurrency(host: str, port: str) -> int:
+    """Best-effort high-throughput concurrency for --speedrun based on server KV pool."""
+    try:
+        with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=2.0) as resp:
+            text = resp.read().decode("utf-8", errors="replace")
+        for line in text.splitlines():
+            if line.startswith("vllm:cache_config_info") and 'kv_cache_size_tokens="' in line:
+                tok_s = line.split('kv_cache_size_tokens="', 1)[1].split('"', 1)[0]
+                if tok_s.isdigit():
+                    pool = int(tok_s)
+                    if pool >= 524288:
+                        return 32
+                    if pool >= 262144:
+                        return 16
+                    return 8
+    except Exception:
+        pass
+    env_c = os.environ.get("FLUX_CONCURRENCY", "").strip()
+    if env_c.isdigit() and int(env_c) > 0:
+        return int(env_c)
+    return 32
+
+
 _LOG_TEXT_KEYS = (
     "output_excerpt",
     "content_preview",
@@ -460,15 +490,31 @@ def generate_cards(out_prefix: Path, json_paths: List[Path], opts: Dict[str, boo
         if isinstance(peak, (int, float)) and peak > 0:
             coding_peaks.append(float(peak))
     estonia_runs = []
+    accuracy_rows: List[Dict[str, Any]] = []
     for r in runs:
         meta = r.get("metadata") if isinstance(r.get("metadata"), dict) else {}
+        prof = str(meta.get("test_profile") or r.get("test_profile") or "").strip().lower()
         if (
             r.get("estonia_profile")
             or r.get("estonia")
-            or r.get("test_profile") == "estonia"
-            or meta.get("test_profile") == "estonia"
+            or prof == "estonia"
         ):
             estonia_runs.append(r.get("estonia_profile") or r.get("estonia") or r)
+        sel = r.get("selected_summary")
+        if prof in ("gsm8k", "mmlu-pro", "gpqa-diamond", "estonia") and isinstance(sel, dict):
+            ct = sel.get("completion_tokens") if isinstance(sel.get("completion_tokens"), dict) else {}
+            accuracy_rows.append({
+                "profile": prof,
+                "concurrency": int(r.get("selected_concurrency") or meta.get("fixed_concurrency") or 1),
+                "attempted": int(sel.get("attempted") or 0),
+                "completed": int(sel.get("completed") or 0),
+                "correct": int(sel.get("correct") or 0),
+                "rate_pct": float(sel.get("correct_rate") or 0.0) * 100.0,
+                "avg_tok": float(ct.get("avg") or 0.0),
+                "p90_tok": float(ct.get("p90") or 0.0),
+                "truncated": int(sel.get("truncated") or 0),
+                "hit_max_tokens": int(sel.get("hit_max_tokens") or 0),
+            })
 
     concs = sorted({d["concurrency"] for d in decode}) if decode else [1]
     ctxs = sorted({d["context"] for d in decode}) if decode else [0]
@@ -477,7 +523,8 @@ def generate_cards(out_prefix: Path, json_paths: List[Path], opts: Dict[str, boo
     W = 1280
     prefill_rows_h = max(1, len(prefill)) * 34 + 60
     matrix_rows_h = max(1, len(concs)) * 48 + 80
-    H = 260 + prefill_rows_h + matrix_rows_h + 150
+    acc_rows_h = (len(accuracy_rows) * 32 + 76) if accuracy_rows else 0
+    H = 260 + prefill_rows_h + matrix_rows_h + (acc_rows_h + 16 if acc_rows_h else 0) + 150
 
     pf_vals = [p["mean_tok_s"] for p in prefill] or [0, 1]
     pf_min, pf_max = min(pf_vals), max(pf_vals)
@@ -596,7 +643,28 @@ def generate_cards(out_prefix: Path, json_paths: List[Path], opts: Dict[str, boo
                 st = (cell.get("status") if cell else "n/a") or "skip"
                 lines.append(f'<text class="td-sub" x="{cx + (cell_w-8)//2}" y="{ry+25}" text-anchor="middle">{html.escape(str(st)[:14])}</text>')
 
-    foot_y = mx_y + matrix_rows_h + 28
+    acc_bottom_y = mx_y + matrix_rows_h
+    if accuracy_rows:
+        ac_y = acc_bottom_y + 16
+        lines.append(f'<rect class="panel" x="24" y="{ac_y}" width="{W-48}" height="{acc_rows_h}" rx="10"/>')
+        lines.append(f'<text class="sec" x="44" y="{ac_y+28}">ACCURACY &amp; LONG-CONTEXT CERTIFICATION (GREEDY T=0)</text>')
+        lines.append(f'<text class="th" x="44" y="{ac_y+52}">PROFILE</text>')
+        lines.append(f'<text class="th" x="240" y="{ac_y+52}">CONC</text>')
+        lines.append(f'<text class="th" x="360" y="{ac_y+52}">SCORE</text>')
+        lines.append(f'<text class="th" x="540" y="{ac_y+52}">ACCURACY</text>')
+        lines.append(f'<text class="th" x="720" y="{ac_y+52}">OUT TOK (AVG / P90)</text>')
+        lines.append(f'<text class="th" x="980" y="{ac_y+52}">TRUNC / MAX_TOK</text>')
+        for idx_a, ar in enumerate(accuracy_rows):
+            ary = ac_y + 76 + idx_a * 32
+            lines.append(f'<text class="td" x="44" y="{ary}">{html.escape(ar["profile"])}</text>')
+            lines.append(f'<text class="td-sub" x="240" y="{ary}">C={ar["concurrency"]}</text>')
+            lines.append(f'<text class="td" x="360" y="{ary}">{ar["correct"]:,} / {ar["attempted"]:,}</text>')
+            lines.append(f'<text class="td" x="540" y="{ary}" fill="#10b981">{ar["rate_pct"]:.2f}%</text>')
+            lines.append(f'<text class="td-sub" x="720" y="{ary}">{ar["avg_tok"]:,.0f} / {ar["p90_tok"]:,.0f}</text>')
+            lines.append(f'<text class="td-sub" x="980" y="{ary}">{ar["truncated"]} / {ar["hit_max_tokens"]}</text>')
+        acc_bottom_y = ac_y + acc_rows_h
+
+    foot_y = acc_bottom_y + 28
     lines.append(
         f'<text class="foot" x="44" y="{foot_y}">Generated by Flux Engine lil-bench ({ts})  ·  '
         f'100% Local Execution (Zero External Telemetry)</text>'
@@ -692,6 +760,21 @@ def generate_cards(out_prefix: Path, json_paths: List[Path], opts: Dict[str, boo
             "",
         ])
 
+    if accuracy_rows:
+        md.extend([
+            "## Accuracy & Long-Context Certification",
+            "",
+            "| Profile | Concurrency | Score | Accuracy | Avg / P90 Tokens | Truncated / Hit Max |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        for ar in accuracy_rows:
+            md.append(
+                f"| `{ar['profile']}` | `C={ar['concurrency']}` | `{ar['correct']:,} / {ar['attempted']:,}` | "
+                f"**{ar['rate_pct']:.2f}%** | `{ar['avg_tok']:,.0f} / {ar['p90_tok']:,.0f}` | "
+                f"`{ar['truncated']} / {ar['hit_max_tokens']}` |"
+            )
+        md.append("")
+
     md.extend([
         "## 6. Visual Benchmark Cards",
         "",
@@ -740,10 +823,11 @@ Built-in Presets (replicates our exact evaluation & model card pipeline):
   lil-bench prefill [--prefill-contexts 8k,16k,32k,64k,128k] [--output /results/prefill-sweep.json]
       Runs a dedicated prefill-only sweep across all context depths.
 
-  lil-bench accuracy [gsm8k|mmlu-pro|gpqa-diamond|all] [--concurrency 1] [--output /results/accuracy-{suite}.json]
+  lil-bench accuracy [gsm8k|mmlu-pro|gpqa-diamond|all] [--concurrency 1] [--speedrun] [--output /results/accuracy-{suite}.json]
       Runs the built-in standardized accuracy evaluation suite (default output: /results/accuracy-{suite}.json,
-      expanding to accuracy-<profile>.json per profile when suite=all). In air-gapped mode (HF_HUB_OFFLINE=1),
-      'accuracy all' automatically skips gpqa-diamond unless gpqa_diamond.jsonl is locally cached.
+      expanding to accuracy-<profile>.json per profile when suite=all). Pass --speedrun to auto-scale concurrency
+      from the server KV pool (up to C=32) with tuned per-profile max_tokens caps (8K / 12K / 32K). In air-gapped
+      mode (HF_HUB_OFFLINE=1), 'accuracy all' automatically skips gpqa-diamond unless gpqa_diamond.jsonl is cached.
 
   lil-bench suite [--output-dir /results]
       Runs the complete evaluation suite (matrix + coding peak + concurrency C=1,2,4,8 + estonia)
@@ -1005,7 +1089,10 @@ def main() -> int:
         if rest and not rest[0].startswith("-"):
             suite = rest[0]
             rest = rest[1:]
-        conc, rest = extract_flag(rest, "--concurrency", "1")
+        speedrun, rest = extract_bool_flag(rest, "--speedrun")
+        conc, rest = extract_flag(rest, "--concurrency", None)
+        if conc is None:
+            conc = str(_speedrun_concurrency(host, port)) if speedrun else "1"
         aliases = {
             "gsm-8k": "gsm8k",
             "gsm8k": "gsm8k",
@@ -1040,8 +1127,7 @@ def main() -> int:
         requested_output = Path(str(out_path_s))
         profile_runs = {"gsm8k": "1319", "mmlu-pro": "1000", "gpqa-diamond": "198"}
         acc_max_tokens, rest = extract_flag(rest, "--max-tokens", None)
-        if acc_max_tokens is None:
-            acc_max_tokens = str(_accuracy_max_tokens(host, port))
+        server_acc_cap = _accuracy_max_tokens(host, port) if acc_max_tokens is None else None
         rc = 0
         for profile in profiles:
             if len(profiles) == 1:
@@ -1050,6 +1136,16 @@ def main() -> int:
                 stem = requested_output.stem.removesuffix("-all")
                 raw_output = requested_output.with_name(f"{stem}-{profile}.json")
             out_p = _resolve_out_path(str(raw_output))
+            prof_max_tokens = (
+                str(acc_max_tokens)
+                if acc_max_tokens is not None
+                else str(
+                    min(int(server_acc_cap), SPEEDRUN_PROFILE_MAX_TOKENS.get(profile, int(server_acc_cap)))
+                    if speedrun
+                    else int(server_acc_cap)
+                )
+            )
+            req_timeout = "0" if (speedrun or (str(conc).isdigit() and int(str(conc)) > 1)) else "3600"
             cmd = [
                 sys.executable, str(LIL_SCRIPT),
                 "--host", str(host), "--port", str(port),
@@ -1061,8 +1157,8 @@ def main() -> int:
                 "--completion-stats-top-p", "1",
                 "--completion-stats-seed", "20261018",
                 "--completion-stats-stall-timeout", "600",
-                "--completion-stats-request-timeout", "3600",
-                "--max-tokens", str(acc_max_tokens),
+                "--completion-stats-request-timeout", req_timeout,
+                "--max-tokens", prof_max_tokens,
                 "--display-mode", "plain",
                 "--no-hw-monitor",
                 "--no-resume",

@@ -2168,6 +2168,39 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
                 self.assertEqual(_arg_value(p["command"], "--dflash-gamma"), "7")
                 self.assertEqual(_arg_value(p["command"], "--mtp-vocab"), "0")
 
+        p32 = plan_for(32)
+        self.assertEqual(p32["env"]["FLUX_MAX_SEQ_LEN"], "65536")
+        self.assertEqual(p32["env"]["FLUX_KV_POOL_TOKENS"], "786432")
+        self.assertEqual(p32["env"]["ATLAS_KV_ADMIT_WATERMARK"], "12288")
+
+        m_wm = dict(base_35b)
+        m_wm["speculative"] = dict(base_35b["speculative"])
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"FLUX_CONCURRENCY": "32", "FLUX_KV_ADMIT_WATERMARK": "16384"},
+                clear=True,
+            ),
+            mock.patch.object(
+                flux_autodetect, "detect_hardware_topology", return_value=_hardware_info()
+            ),
+            mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+        ):
+            p_wm = flux_autodetect.build_launch_plan(m_wm, "auto", [])
+        self.assertEqual(p_wm["env"]["ATLAS_KV_ADMIT_WATERMARK"], "16384")
+        self.assertEqual(p_wm["env"]["FLUX_KV_ADMIT_WATERMARK"], "16384")
+
+        fn = _qsa_model_info()
+        with (
+            mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": "32"}, clear=True),
+            mock.patch.object(
+                flux_autodetect, "detect_hardware_topology", return_value=_hardware_info()
+            ),
+            mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+        ):
+            fn32 = flux_autodetect.build_launch_plan(fn, "auto", [])
+        self.assertEqual(fn32["env"]["FLUX_MAX_SEQ_LEN"], "8192")
+
 
 if __name__ == "__main__":
     import unittest

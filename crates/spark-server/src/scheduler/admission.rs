@@ -15,16 +15,23 @@
 
 use super::*;
 
-/// Resolve the admission watermark once at scheduler start.
-pub(super) fn resolve_admit_watermark(max_seq_len: usize) -> usize {
+pub(super) fn parse_admit_watermark_values(
+    atlas_raw: Option<&str>,
+    flux_raw: Option<&str>,
+    max_seq_len: usize,
+) -> usize {
     let default = if max_seq_len > 0 {
         max_seq_len
     } else {
         usize::MAX
     };
-    match std::env::var("ATLAS_KV_ADMIT_WATERMARK") {
-        Err(_) => default,
-        Ok(v) => match v.parse::<usize>() {
+    let chosen = atlas_raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| flux_raw.map(str::trim).filter(|s| !s.is_empty()));
+    match chosen {
+        None => default,
+        Some(v) => match v.parse::<usize>() {
             Ok(w) => {
                 if w < default {
                     tracing::warn!(
@@ -43,6 +50,13 @@ pub(super) fn resolve_admit_watermark(max_seq_len: usize) -> usize {
             }
         },
     }
+}
+
+/// Resolve the admission watermark once at scheduler start.
+pub(super) fn resolve_admit_watermark(max_seq_len: usize) -> usize {
+    let atlas_raw = std::env::var("ATLAS_KV_ADMIT_WATERMARK").ok();
+    let flux_raw = std::env::var("FLUX_KV_ADMIT_WATERMARK").ok();
+    parse_admit_watermark_values(atlas_raw.as_deref(), flux_raw.as_deref(), max_seq_len)
 }
 
 /// Draft rows one verify frame may write past a request's emitted depth.
@@ -1764,5 +1778,17 @@ mod tests {
         assert_eq!(admitted_first_tokens, vec![2, 3, 4]);
         assert!(pending.0.lock().requests.is_empty());
         assert_eq!(gate.waiting(), 0);
+    }
+
+    #[test]
+    fn parse_admit_watermark_honors_flux_alias_and_atlas_precedence() {
+        assert_eq!(parse_admit_watermark_values(None, None, 65536), 65536);
+        assert_eq!(parse_admit_watermark_values(None, Some("12288"), 65536), 12288);
+        assert_eq!(
+            parse_admit_watermark_values(Some("8192"), Some("12288"), 65536),
+            8192
+        );
+        assert_eq!(parse_admit_watermark_values(Some(""), Some("16384"), 65536), 16384);
+        assert_eq!(parse_admit_watermark_values(None, Some("bad"), 65536), 65536);
     }
 }

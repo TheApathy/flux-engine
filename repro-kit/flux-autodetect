@@ -3836,6 +3836,16 @@ def build_launch_plan(
         rec_seq = int(model_info.get("recommended_max_seq_len", 131072))
         if concurrency <= 16:
             max_seq_len = min(rec_seq, 262144)
+        elif kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4:
+            # Qwen4-35B-A3B NVFP4 is 43 GiB with 10 QSA layers (20 KiB/tok BF16 KV),
+            # leaving >=22 GiB UMA free with a 768K pool and 64K max_seq_len at C=17..32.
+            if concurrency <= 32:
+                max_seq_len = min(rec_seq, 65536)
+            else:
+                max_seq_len = max(
+                    16384,
+                    min(rec_seq, (1048576 if world_size >= 2 else 524288) // concurrency),
+                )
         else:
             max_seq_len = max(8192, min(rec_seq, (524288 if world_size >= 2 else 262144) // concurrency))
     else:
@@ -4274,7 +4284,13 @@ def build_launch_plan(
                 pool = 524288 if high_uma else (262144 if tight_uma else 393216)
             kv_pool_tokens = max(pool, max_seq_len)
         else:
-            if high_uma:
+            if kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4 and not tight_uma:
+                # 768K BF16 tokens = 15.0 GiB on 10 QSA layers (leaves ~22-26 GiB UMA free at C=32).
+                kv_pool_tokens = max(
+                    1048576 if kv_cache_dtype == "nvfp4" else (786432 if concurrency <= 32 else 524288),
+                    max_seq_len,
+                )
+            elif high_uma:
                 kv_pool_tokens = max(
                     524288 if kv_cache_dtype == "nvfp4" else 262144,
                     max_seq_len,
@@ -4359,12 +4375,30 @@ def build_launch_plan(
         # 32,768 tokens per request on >=384K pools (unthrottling C=12..16 for
         # high-max_tokens reasoning workloads like GSM8K/MMLU-Pro/LAVD/GPQA),
         # 40,960 under --ple-ram, 65,536 on tight <=256K pools, or 2,048 at C>16.
-        if not any(
-            k in os.environ or (custom_env and k in custom_env)
-            for k in ("ATLAS_KV_ADMIT_WATERMARK", "FLUX_KV_ADMIT_WATERMARK")
-        ):
+        explicit_atlas_wm = str(
+            (custom_env or {}).get("ATLAS_KV_ADMIT_WATERMARK")
+            or os.environ.get("ATLAS_KV_ADMIT_WATERMARK")
+            or ""
+        ).strip()
+        explicit_flux_wm = str(
+            (custom_env or {}).get("FLUX_KV_ADMIT_WATERMARK")
+            or os.environ.get("FLUX_KV_ADMIT_WATERMARK")
+            or ""
+        ).strip()
+        if explicit_atlas_wm or explicit_flux_wm:
+            chosen_wm = explicit_atlas_wm or explicit_flux_wm
+            env_vars["ATLAS_KV_ADMIT_WATERMARK"] = chosen_wm
+            env_vars["FLUX_KV_ADMIT_WATERMARK"] = explicit_flux_wm or chosen_wm
+        else:
             if concurrency > 16:
-                default_watermark = "4096" if kv_pool_tokens >= 524288 else "2048"
+                if (
+                    kt == "qwen4-35b-a3b"
+                    and kv_pool_tokens >= 786432
+                    and concurrency <= 32
+                ):
+                    default_watermark = "12288"
+                else:
+                    default_watermark = "4096" if kv_pool_tokens >= 524288 else "2048"
             elif kv_pool_tokens >= 393216:
                 default_watermark = "32768"
             elif ple_ram_stage:

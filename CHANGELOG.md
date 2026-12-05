@@ -20,6 +20,12 @@
       - `ctx=8192`: `C=1` `52.2` · `C=2` **`124.2`** · `C=4` **`197.0`** · `C=8` **`281.5`** · **`C=16` `421.3 tok/s`** (`197.6 steps/s`), alongside `C=32` `Native-MTP` **`756.5 tok/s`**.
   - **`LoopCD` / `--loop-adapter` Generalization (`40`-Layer `Qwen4-35B-A3B` & `48`-Layer `Qwen3.8-Flash-Next`):**
     - Generalized `flux-autodetect` `loop_layer_scale` to compute scale from `model_info["num_hidden_layers"]` and adapter `ckpt_final.json` (`core_end - core_start` / `num_passes`) with `40`-layer `Qwen4-35B-A3B` unit & launch-plan tests.
+  - **Full-Split Accuracy & `Estonia 136.6K` Speedrun Certification (`Qwen4-35B-A3B-NVFP4`, `T=0`, `BF16` KV, `2,522` items, `0` truncations / `0` errors):**
+    - **GSM8K (`1,319` items, `C=32` `Native-MTP`):** **`97.27%`** (`1,283 / 1,319`, Wilson 95% CI `96.24%–98.02%`, `653.0 tok/s` wall-clock in `9m 02s`).
+    - **MMLU-Pro (`1,000` stratified items, `C=32` `Native-MTP`):** **`81.40%`** (`814 / 1,000`, CI `78.87%–83.69%`; `math` `93.8%`, `biology` `93.3%`, `CS` `91.2%`, `physics` `89.8%`, `business` `89.4%`).
+    - **GPQA-Diamond (`198` items, `C=32` `Native-MTP`, `FLUX_THINK_NUDGE=on`):** **`78.28%`** (`155 / 198`, CI `72.03%–83.46%`; `Physics` **`89.5%`** [`77/86`], `Chemistry` `71.0%`, `Biology` `63.2%`).
+    - **Estonia `136.6K` (`5` runs, `136,554` prompt tokens, `C=1` `DFlash2`):** **`5/5 PASS (100.0%)`**, `0` decoys, **`12,165 tok/s`** cold prefill (`11.23 s` scout / `10.99 s` avg TTFT) and **`101.8 tok/s`** per-request decode (`100.4` agg, `36.2 s` avg E2E).
+    - **High-Concurrency Speedrun & Watermark Fixes:** Auto-sized `qwen4-35b-a3b` `NVFP4` at `C=17..32` (`max_seq_len=65536`, `kv_pool_tokens=786432`, `admit_watermark=12288`), bridged `FLUX_KV_ADMIT_WATERMARK` in `repro-kit/flux-autodetect` and `scheduler::admission::resolve_admit_watermark`, added `lil-bench accuracy --speedrun` (`run-lil-bench.sh speedrun`) + `lil-bench card` accuracy certification tables, and deduplicated per-request `SAMPLER_DEVICE_TOPK` / `Thinking enabled` `INFO` logs.
 - **Ops, Release & Housekeeping:**
   - Workspace version bumped to `1.2.7` (`Cargo.toml`, `Cargo.lock`, `docker/gb10/Dockerfile{,.offline}`), integrated Dependabot PR #20 (`anthropics/claude-code-action` `v1.0.292`), and updated `repro-kit/README.md`, `repro-kit/docker-compose.spark.yml`, `repro-kit/INDEPENDENT_OFFLINE_AUDIT.md`, `docs/GETTING_STARTED.md`, `README.md`, and `assets/qwen4-35b-gb10-{hero.png,benchmarks.svg}`.
 

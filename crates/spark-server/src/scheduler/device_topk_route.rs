@@ -454,11 +454,21 @@ pub(super) fn note_route(a: &ActiveSeq, route: TopkRoute, elapsed: std::time::Du
     };
     static LAST: std::sync::OnceLock<parking_lot::Mutex<BoundedSessionRoutes>> =
         std::sync::OnceLock::new();
-    let changed = LAST
-        .get_or_init(|| parking_lot::Mutex::new(BoundedSessionRoutes::new(LAST_ROUTE_MAX_SESSIONS)))
-        .lock()
-        .record_changed(a.session_hash, reason);
+    static SEEN_ROUTES: std::sync::OnceLock<
+        parking_lot::Mutex<std::collections::HashSet<(&'static str, &'static str)>>,
+    > = std::sync::OnceLock::new();
+    let (had_session, changed) = {
+        let mut guard = LAST
+            .get_or_init(|| parking_lot::Mutex::new(BoundedSessionRoutes::new(LAST_ROUTE_MAX_SESSIONS)))
+            .lock();
+        let had = guard.map.contains_key(&a.session_hash);
+        (had, guard.record_changed(a.session_hash, reason))
+    };
     if changed {
+        let first_for_route = SEEN_ROUTES
+            .get_or_init(|| parking_lot::Mutex::new(std::collections::HashSet::new()))
+            .lock()
+            .insert((label, reason));
         let (d, h) = (
             DEVICE_ROWS.load(Ordering::Relaxed),
             HOST_ROWS.load(Ordering::Relaxed),
@@ -466,15 +476,27 @@ pub(super) fn note_route(a: &ActiveSeq, route: TopkRoute, elapsed: std::time::Du
         let us = |total: &AtomicU64, rows: u64| {
             total.load(Ordering::Relaxed) as f64 / 1000.0 / rows.max(1) as f64
         };
-        tracing::info!(
-            "SAMPLER_DEVICE_TOPK session={:016x} idx={} route={label} reason={reason} device_rows={d} device_us_per_row={:.1} host_rows={h} host_us_per_row={:.1} f2_certified={} f2_host_full={}",
-            a.session_hash,
-            a.output_tokens.len(),
-            us(&DEVICE_NS, d),
-            us(&HOST_NS, h),
-            F2_CERTIFIED.load(Ordering::Relaxed),
-            F2_HOST_FULL.load(Ordering::Relaxed),
-        );
+        if first_for_route || had_session {
+            tracing::info!(
+                "SAMPLER_DEVICE_TOPK session={:016x} idx={} route={label} reason={reason} device_rows={d} device_us_per_row={:.1} host_rows={h} host_us_per_row={:.1} f2_certified={} f2_host_full={}",
+                a.session_hash,
+                a.output_tokens.len(),
+                us(&DEVICE_NS, d),
+                us(&HOST_NS, h),
+                F2_CERTIFIED.load(Ordering::Relaxed),
+                F2_HOST_FULL.load(Ordering::Relaxed),
+            );
+        } else {
+            tracing::debug!(
+                "SAMPLER_DEVICE_TOPK session={:016x} idx={} route={label} reason={reason} device_rows={d} device_us_per_row={:.1} host_rows={h} host_us_per_row={:.1} f2_certified={} f2_host_full={}",
+                a.session_hash,
+                a.output_tokens.len(),
+                us(&DEVICE_NS, d),
+                us(&HOST_NS, h),
+                F2_CERTIFIED.load(Ordering::Relaxed),
+                F2_HOST_FULL.load(Ordering::Relaxed),
+            );
+        }
     }
 }
 

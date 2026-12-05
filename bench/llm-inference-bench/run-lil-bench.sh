@@ -270,6 +270,26 @@ case "${PROFILE}" in
             "$@"
         )
         ;;
+    speedrun)
+        shift || true
+        LIL_WRAPPER="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../repro-kit" && pwd)/lil-bench"
+        preflight_server 0
+        CMD=(
+            python3 "${LIL_WRAPPER}"
+            accuracy all --speedrun
+            --host "${HOST}"
+            --port "${PORT}"
+            --model "${MODEL}"
+            --output "${OUTPUT_DIR}/lil-speedrun-all-${STAMP}.json"
+            "$@"
+        )
+        echo "[lil-bench] Endpoint: http://${HOST}:${PORT} (model: ${MODEL})" >&2
+        echo "[lil-bench] Command:  ${CMD[*]}" >&2
+        if [[ "${DRY_RUN}" == "1" ]]; then
+            exit 0
+        fi
+        exec "${CMD[@]}"
+        ;;
     tool-eval)
         shift || true
         OUT_FILE="${OUTPUT_DIR}/lil-tool-eval-${STAMP}.json"
