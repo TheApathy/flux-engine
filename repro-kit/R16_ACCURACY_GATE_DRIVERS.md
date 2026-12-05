@@ -34,7 +34,7 @@ its self-attested hash cannot substitute a different qualification authority.
 Direct standalone invocation is intentionally not a release path.
 
 Lil is pinned to v0.7.9, scorer version 2, and source SHA-256
-`11f36dcf276b0d3ef7da3144d16b50c4bf6737fee211ded4f13b348962545fc2`.
+`a9351069fb1bc439f98fb65e80dbb066627f2641f5a8acc5cf3f4586c1f3af6b`.
 The normal evaluator dependencies (`httpx` and `rich`) must be installed on the
 qualification host. No dependency installation occurs in the driver. The
 dataset bytes are verified against the existing pinned hashes, copied into a

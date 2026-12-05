@@ -23,11 +23,15 @@ FROM --platform=linux/arm64 nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a5
 ARG FLUX_TARGET_HW=gb10
 ARG FLUX_TARGET_MODEL=*
 ARG FLUX_TARGET_QUANT=*
-ARG FLUX_ENGINE_VERSION=1.2.5
+ARG FLUX_ENGINE_VERSION=1.2.6
 ARG ATLAS_EMBED_AOT_CUBIN=1
+# Optional parallelism caps (unset/empty = auto: all cores for rustc,
+# min(cores, 16) concurrent nvcc jobs in crates/atlas-kernels/build.rs).
+ARG CARGO_BUILD_JOBS
+ARG ATLAS_NVCC_JOBS
 
-RUN apt-get update -qq && \
-    apt-get install -y -qq --no-install-recommends \
+RUN apt-get -o Acquire::Retries=5 update -qq && \
+    apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends \
       ca-certificates curl build-essential pkg-config git cmake libclang-dev && \
     rm -rf /var/lib/apt/lists/*
 
@@ -80,6 +84,9 @@ ENV FLUX_TARGET_HW=${FLUX_TARGET_HW} \
 RUN --mount=type=cache,id=flux-cargo-registry-arm64,target=/usr/local/cargo/registry \
     --mount=type=cache,id=flux-cargo-git-arm64,target=/usr/local/cargo/git \
     --mount=type=cache,id=flux-cargo-target-gb10,target=/build/target \
+    if [ -z "${CARGO_BUILD_JOBS:-}" ]; then unset CARGO_BUILD_JOBS; else export CARGO_BUILD_JOBS; fi && \
+    if [ -z "${ATLAS_NVCC_JOBS:-}" ]; then unset ATLAS_NVCC_JOBS; else export ATLAS_NVCC_JOBS; fi && \
+    echo "cargo jobs=${CARGO_BUILD_JOBS:-auto} nvcc jobs=${ATLAS_NVCC_JOBS:-auto}" && \
     cargo build --release --locked -p spark-server && \
     mkdir -p /out && \
     cp /build/target/release/spark /out/spark
@@ -88,7 +95,7 @@ RUN --mount=type=cache,id=flux-cargo-registry-arm64,target=/usr/local/cargo/regi
 FROM --platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
 
 ARG FLUX_TARGET_HW=gb10
-ARG FLUX_ENGINE_VERSION=1.2.5
+ARG FLUX_ENGINE_VERSION=1.2.6
 
 LABEL org.opencontainers.image.title="Flux Engine (NVIDIA GB10 / linux-arm64)" \
       org.opencontainers.image.description="Native Rust/CUDA inference engine for NVIDIA DGX Spark (GB10 sm_121a), with FlashInfer FA2 prefill, pre-seeded cuBLASLt plans, model auto-detection, OpenAI/Anthropic APIs, and local qualification tools." \
@@ -128,8 +135,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # libs, CUDA 13.0 runtime libraries, libturbojpeg for multimodal JPEG decoding,
 # and Python 3 + stdlib/bench helpers for flux-autodetect and qualification tools.
 RUN apt-mark unhold libcublas-13-0 libnccl2 2>/dev/null || true && \
-    apt-get update -qq && \
-    apt-get install -y -qq --no-install-recommends --allow-change-held-packages \
+    apt-get -o Acquire::Retries=5 update -qq && \
+    apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends --allow-change-held-packages \
       ca-certificates \
       curl \
       jq \

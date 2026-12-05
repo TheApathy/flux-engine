@@ -77,9 +77,12 @@ fn gemm_uses_original_weights_and_existing_handle_only() {
         "self.w4a16_gemm_k",
         "self.qkvz_nvfp4",
         "&self.ssm.out_proj",
-        "Plan::QKVZ",
-        "Plan::H",
-        "Plan::VALUE_DIM",
+        // GEMM extents derive from the live config (Qwen3.8 nv=48 and
+        // Qwen4-35B nv=32 alike) rather than the 48-head exact-plan constants.
+        "SsmShape::from_heads(",
+        "ctx.config.hidden_size",
+        "s.qkvz",
+        "s.value_dim",
     ] {
         assert!(code.contains(required), "missing {required}");
     }

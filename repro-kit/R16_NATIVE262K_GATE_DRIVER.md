@@ -31,7 +31,7 @@ remain inherited from the suite's regular-file captures, not `/dev/null`.
 
 The source-pinned lifecycle helper is the exact `mmlu-pro` implementation with
 the mandatory QSA launch repair and finite managed accuracy deadline, SHA-256
-`dfae597a00c668ee5e3b2f02042c39df6035fa48cbb887cea53a3cb50a41b032`.
+`df7edd496dcc72355ab5003169b73ab1a3663c976c4c7303873605d30c72d94c`.
 This gate uses its own server launch policy rather than the accuracy helper's
 server context manager; the updated pin does not change that launch policy.
 The endpoint helper is pinned to SHA-256

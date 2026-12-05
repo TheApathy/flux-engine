@@ -91,8 +91,19 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
         )
         self.assertIn("Some(budget) => budget.min(model_ceiling).min(safety_max),", cap)
         # Omitted budgets: model ceiling, safety cap and the MODEL.toml answer
-        # reserve (0 = off, the pre-9.15.5 policy).
-        self.assertIn("None => model_ceiling\n            .min(safety_max)", cap)
+        # reserve (0 = off, the pre-9.15.5 policy). Past 40,960 tokens the
+        # non-tool 10% reserve is capped at MAX_PROPORTIONAL_ANSWER_RESERVE;
+        # thinking-in-tools keeps the strict 70% safety cap.
+        self.assertIn(
+            "let omitted_safety_max = if tools_active && thinking_in_tools {\n"
+            "                safety_max\n"
+            "            } else {\n"
+            "                safety_max.max(generation_max.saturating_sub(MAX_PROPORTIONAL_ANSWER_RESERVE))\n"
+            "            };",
+            cap,
+        )
+        self.assertIn("model_ceiling\n                .min(omitted_safety_max)", cap)
+        self.assertIn("const MAX_PROPORTIONAL_ANSWER_RESERVE: u32 = 4096;", self.policy)
         self.assertIn("omitted_budget_answer_cap(generation_max, answer_reserve)", cap)
         self.assertIn("if answer_reserve == 0 {\n        return u32::MAX;", self.policy)
         self.assertIn("max_tokens.min(tool_max_tokens)", self.policy)
@@ -141,7 +152,7 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
                 "crates/spark-server/src/cli.rs",
                 # cli.rs re-pinned after adding opt-in --prefix-cache-dir;
                 # thinking-budget flags and measurement paths unchanged.
-                "96946aeb22d158af34d94aa469e67520951fe2a1eb09d8362c5c226841fd5941",
+                "d3a27824d2f21fe0de1acd9ad4d005d022605eb4efa18af2ac2f58cd5fec0235",
             ),
             (
                 "crates/spark-server/src/api/completions.rs",

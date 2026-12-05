@@ -36,7 +36,7 @@ NATIVE_CONTEXT_REQUIRED_GATE_AUTHORITY = MappingProxyType(
                 ),
                 "program": (
                     "repro-kit/r15-gates/native-262k-w4096-owner16",
-                    "dc6ab71e3ee4aaaface2d52bb27f2b73356b51a2fee1614c5b73d613085f26f8",
+                    "1efd83d8889b3a8e7e0ac1482b100dc52b560f43f581ecc051c469411eba678b",
                 ),
                 "recipe": (
                     "repro-kit/recipes/flux-qwen4-native-262k-w4096-bf16-owner16.env",
@@ -46,7 +46,7 @@ NATIVE_CONTEXT_REQUIRED_GATE_AUTHORITY = MappingProxyType(
                     (
                         "--lifecycle-program",
                         "repro-kit/r15-gates/mmlu-pro",
-                        "dfae597a00c668ee5e3b2f02042c39df6035fa48cbb887cea53a3cb50a41b032",
+                        "df7edd496dcc72355ab5003169b73ab1a3663c976c4c7303873605d30c72d94c",
                     ),
                     (
                         "--endpoint-program",

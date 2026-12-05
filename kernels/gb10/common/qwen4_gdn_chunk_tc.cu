@@ -224,9 +224,20 @@ __device__ __forceinline__ void cp_async_commit() {
     asm volatile("cp.async.commit_group;\n");
 }
 
+__device__ __forceinline__ void cp_async_4(void* smem_ptr, const void* gmem_ptr, bool pred) {
+    uint32_t s = smem_u32(smem_ptr);
+    int bytes = pred ? 4 : 0;
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;\n" :: "r"(s), "l"(gmem_ptr), "r"(bytes));
+}
+
 template <int N>
 __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
+}
+
+// Named barrier `id` over the first `nthreads` threads that reach it (whole warps only).
+__device__ __forceinline__ void tc_named_bar(unsigned int id, unsigned int nthreads) {
+    asm volatile("bar.sync %0, %1;\n" :: "r"(id), "r"(nthreads) : "memory");
 }
 
 __device__ __forceinline__ float tc_mul_rn(float lhs, float rhs) {
@@ -490,6 +501,23 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
         }
     };
 
+    // Raw gate / beta of the upcoming chunk are prefetched one chunk ahead with 4-byte
+    // cp.async straight into sG / sBeta (both dead during Step 8), in the same commit group
+    // as the raw Q/K/V rows, so their L2/LPDDR5X latency hides behind Step 8's MMAs and no
+    // register is held across the chunk loop. Rows >= n_tok are zero-filled (src-size 0),
+    // and warp 0 applies the unchanged clamp + __logf before its prefix scan: bit-identical.
+    auto prefetch_gate_beta = [&](unsigned int chunk_t0) {
+        if (tid < GDN_C) {
+            const bool ok = chunk_t0 + (unsigned int)tid < num_tokens;
+            const unsigned long long r_idx =
+                ok ? ((unsigned long long)(chunk_t0 + tid) * gate_stride + vh) : 0ull;
+            const float* const b_src =
+                (beta_in != nullptr) ? (beta_in + r_idx) : (gate_in + r_idx + num_v_heads);
+            cp_async_4(&sG[tid], gate_in + r_idx, ok);
+            cp_async_4(&sBeta[tid], ok ? b_src : gate_in, ok);
+        }
+    };
+
     if constexpr (FUSE_CONV) {
         // Cache constant conv_weight slices for (Q_kh, K_kh, V_vh) once in SMEM
         // (3 * 64 = 192 uint4 = 3,072 B) instead of reloading via __ldg every chunk.
@@ -507,6 +535,7 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
         load_raw_head_nocommit(sRawQ, kh * GDN_DK, 0u, false);
         load_raw_head_nocommit(sRawK, k_base_off + kh * GDN_DK, 0u, false);
         load_raw_v_split_nocommit(v_base_off + vh * GDN_DV, 0u);
+        prefetch_gate_beta(0u);
         cp_async_commit();
     }
 
@@ -602,25 +631,15 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
                 }
             };
 
-            if (tid < GDN_C) {
-                float lg = 0.0f, bt = 0.0f;
-                if (tid < n_tok) {
-                    unsigned long long r_idx = (unsigned long long)(t0 + tid) * gate_stride + vh;
-                    float g = fminf(fmaxf(tc_ld_cs_f32(&gate_in[r_idx]), 1e-20f), 1.0f);
-                    lg = __logf(g);
-                    bt = (beta_in != nullptr)
-                             ? tc_ld_cs_f32(&beta_in[r_idx])
-                             : tc_ld_cs_f32(&gate_in[r_idx + num_v_heads]);
-                }
-                sG[tid] = lg;
-                sBeta[tid] = bt;
-            }
+            // sG / sBeta already hold this chunk's raw gate / beta (zero past n_tok).
             cp_async_wait<0>();
             __syncthreads();
 
             if (wid == 0) {
-                float x0 = sG[lane];
-                float x1 = sG[lane + 32];
+                float x0 = 0.0f;
+                float x1 = 0.0f;
+                if (lane < n_tok) x0 = __logf(fminf(fmaxf(sG[lane], 1e-20f), 1.0f));
+                if (lane + 32 < n_tok) x1 = __logf(fminf(fmaxf(sG[lane + 32], 1e-20f), 1.0f));
                 #pragma unroll
                 for (int off = 1; off < 32; off <<= 1) {
                     float u0 = __shfl_up_sync(0xffffffffu, x0, off);
@@ -823,139 +842,175 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
         __syncthreads();
 
         // ── 3. Exact FP32 block-recursive inversion of (I + M) in sT32[64][65] ──
-        // Stage 3A: 4 warps across the 2 half-CTAs (wid 0,1 -> blocks 0,16; wid 8,9 -> blocks 32,48)
-        // invert the 4 diagonal 16x16 blocks in registers via warp-shuffle forward substitution
-        // (zero intermediate SMEM reads/RAW stalls) and sync per half-CTA.
-        if ((wid & 6) == 0 && lane < 16) {
-            const int b = ((wid >> 3) * 2 + (wid & 1)) * 16;
-            const int c = lane;
-            float t[16];
+        // Executed by warps 0..3 ONLY (one per SM sub-partition) and ordered by the 128-thread
+        // named barrier 1, so the 12 other warps never wait inside this latency-bound stage:
+        // warps 4..15 instead issue their T-independent Step-7 Q @ S_w Tensor-Core MMAs into
+        // o_acc right now (identical operands and accumulation order -> bit-identical O), and
+        // warps 0..3 issue theirs in Step 7 as before. The per-tile FP32/TF32 arithmetic of
+        // every inversion stage is unchanged; only the warp -> tile mapping differs.
+        float o_acc[4][4];
+        #pragma unroll
+        for (int m = 0; m < 4; ++m)
+            o_acc[m][0] = o_acc[m][1] = o_acc[m][2] = o_acc[m][3] = 0.0f;
+        const bool inv_warp = (wid < 4);
+        const int qs_a_r_off = lane & 15;
+        const int qs_a_c_off = (lane >> 4) * 8;
+        auto accumulate_q_s = [&]() {
             #pragma unroll
-            for (int i = 0; i < 16; ++i) t[i] = (i == c) ? 1.0f : 0.0f;
-            if (c == 0) sT32[b * T32_LD + b] = 1.0f;
-            #pragma unroll
-            for (int r = 1; r < 16; ++r) {
-                const float m_rc = (c < r) ? sT32[(b + r) * T32_LD + (b + c)] : 0.0f;
-                float sum = 0.0f;
+            for (int ks = 0; ks < 8; ++ks) {
+                uint32_t b0, b1;
+                state_tile_to_b_frag<ElemT>(S[ks], gid, tig, b0, b1);
                 #pragma unroll
-                for (int k = 0; k < r; ++k) {
-                    const float m_rk = __shfl_sync(0x0000ffffu, m_rc, k);
-                    sum = __fmaf_rn(m_rk, t[k], sum);
+                for (int m = 0; m < 4; ++m) {
+                    uint32_t a0, a1, a2, a3;
+                    ldmatrix_x4(a0, a1, a2, a3,
+                                smem_u32(sQ + swz128_h(m * 16 + qs_a_r_off, ks * 16 + qs_a_c_off)));
+                    TcOps<ElemT>::mma(o_acc[m], a0, a1, a2, a3, b0, b1);
                 }
-                if (c < r) t[r] = -sum;
-                if (c <= r) sT32[(b + r) * T32_LD + (b + c)] = t[r];
             }
-        }
-        {
-            const unsigned int half_bar = 1u + static_cast<unsigned int>(tid >> 8);
-            asm volatile("bar.sync %0, 256;\n" :: "r"(half_bar) : "memory");
-        }
+        };
+        if (inv_warp) {
+            // Stage 3A: warp w (lanes 0..15) inverts diagonal 16x16 block b = 16w in registers via
+            // warp-shuffle forward substitution. All 15 sub-diagonal M rows are fetched up front
+            // (independent of the in-place T stores) so the FMA chain never waits on SMEM.
+            if (lane < 16) {
+                const int b = wid * 16;
+                const int c = lane;
+                float mrow[16];
+                mrow[0] = 0.0f;
+                #pragma unroll
+                for (int r = 1; r < 16; ++r)
+                    mrow[r] = (c < r) ? sT32[(b + r) * T32_LD + (b + c)] : 0.0f;
+                float t[16];
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) t[i] = (i == c) ? 1.0f : 0.0f;
+                if (c == 0) sT32[b * T32_LD + b] = 1.0f;
+                #pragma unroll
+                for (int r = 1; r < 16; ++r) {
+                    const float m_rc = mrow[r];
+                    float sum = 0.0f;
+                    #pragma unroll
+                    for (int k = 0; k < r; ++k) {
+                        const float m_rk = __shfl_sync(0x0000ffffu, m_rc, k);
+                        sum = __fmaf_rn(m_rk, t[k], sum);
+                    }
+                    if (c < r) t[r] = -sum;
+                    if (c <= r) sT32[(b + r) * T32_LD + (b + c)] = t[r];
+                }
+            }
+            tc_named_bar(1u, 128u);
 
-        // Stage 3B: TF32 Tensor-Core 16x16 P = T11 @ M10 and Q = (-P) @ T00 per half-CTA.
-        if ((wid & 7) < 2) {
-            const int pair = wid >> 3;
+            // Stage 3B: TF32 Tensor-Core 16x16 P = T11 @ M10 and Q = (-P) @ T00 per 32x32 pair
+            // (warps 0,1 -> pair 0 = blocks 0/16; warps 2,3 -> pair 1 = blocks 32/48).
+            const int pair = wid >> 1;
             const int n_tile = wid & 1;
-            const int b0 = pair * 32;
-            const int b1 = b0 + 16;
-            const int c_base = n_tile * 8;
-            float p_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int k0 = 0; k0 < 16; k0 += 8) {
-                const unsigned int a0 = f32_to_tf32(sT32[(b1 + gid) * T32_LD + (b1 + k0 + tig)]);
-                const unsigned int a1 = f32_to_tf32(sT32[(b1 + gid + 8) * T32_LD + (b1 + k0 + tig)]);
-                const unsigned int a2 = f32_to_tf32(sT32[(b1 + gid) * T32_LD + (b1 + k0 + tig + 4)]);
-                const unsigned int a3 = f32_to_tf32(sT32[(b1 + gid + 8) * T32_LD + (b1 + k0 + tig + 4)]);
-                const unsigned int lb0 = f32_to_tf32(sT32[(b1 + k0 + tig) * T32_LD + (b0 + c_base + gid)]);
-                const unsigned int lb1 = f32_to_tf32(sT32[(b1 + k0 + tig + 4) * T32_LD + (b0 + c_base + gid)]);
-                mma_tf32_m16n8k8(p_acc, a0, a1, a2, a3, lb0, lb1);
+            const int pb0 = pair * 32;
+            const int pb1 = pb0 + 16;
+            const int pc_base = n_tile * 8;
+            {
+                float p_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int k0 = 0; k0 < 16; k0 += 8) {
+                    const unsigned int a0 = f32_to_tf32(sT32[(pb1 + gid) * T32_LD + (pb1 + k0 + tig)]);
+                    const unsigned int a1 = f32_to_tf32(sT32[(pb1 + gid + 8) * T32_LD + (pb1 + k0 + tig)]);
+                    const unsigned int a2 = f32_to_tf32(sT32[(pb1 + gid) * T32_LD + (pb1 + k0 + tig + 4)]);
+                    const unsigned int a3 = f32_to_tf32(sT32[(pb1 + gid + 8) * T32_LD + (pb1 + k0 + tig + 4)]);
+                    const unsigned int lb0 = f32_to_tf32(sT32[(pb1 + k0 + tig) * T32_LD + (pb0 + pc_base + gid)]);
+                    const unsigned int lb1 = f32_to_tf32(sT32[(pb1 + k0 + tig + 4) * T32_LD + (pb0 + pc_base + gid)]);
+                    mma_tf32_m16n8k8(p_acc, a0, a1, a2, a3, lb0, lb1);
+                }
+                sT32[(pb0 + gid) * T32_LD + (pb1 + pc_base + tig * 2)]         = -p_acc[0];
+                sT32[(pb0 + gid) * T32_LD + (pb1 + pc_base + tig * 2 + 1)]     = -p_acc[1];
+                sT32[(pb0 + gid + 8) * T32_LD + (pb1 + pc_base + tig * 2)]     = -p_acc[2];
+                sT32[(pb0 + gid + 8) * T32_LD + (pb1 + pc_base + tig * 2 + 1)] = -p_acc[3];
             }
-            sT32[(b0 + gid) * T32_LD + (b1 + c_base + tig * 2)]         = -p_acc[0];
-            sT32[(b0 + gid) * T32_LD + (b1 + c_base + tig * 2 + 1)]     = -p_acc[1];
-            sT32[(b0 + gid + 8) * T32_LD + (b1 + c_base + tig * 2)]     = -p_acc[2];
-            sT32[(b0 + gid + 8) * T32_LD + (b1 + c_base + tig * 2 + 1)] = -p_acc[3];
-        }
-        {
-            const unsigned int half_bar = 1u + static_cast<unsigned int>(tid >> 8);
-            asm volatile("bar.sync %0, 256;\n" :: "r"(half_bar) : "memory");
-        }
-        if ((wid & 7) < 2) {
-            const int pair = wid >> 3;
-            const int n_tile = wid & 1;
-            const int b0 = pair * 32;
-            const int b1 = b0 + 16;
-            const int c_base = n_tile * 8;
-            float q_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int k0 = 0; k0 < 16; k0 += 8) {
-                const unsigned int a0 = f32_to_tf32(sT32[(b0 + gid) * T32_LD + (b1 + k0 + tig)]);
-                const unsigned int a1 = f32_to_tf32(sT32[(b0 + gid + 8) * T32_LD + (b1 + k0 + tig)]);
-                const unsigned int a2 = f32_to_tf32(sT32[(b0 + gid) * T32_LD + (b1 + k0 + tig + 4)]);
-                const unsigned int a3 = f32_to_tf32(sT32[(b0 + gid + 8) * T32_LD + (b1 + k0 + tig + 4)]);
-                const unsigned int lb0 = f32_to_tf32(sT32[(b0 + k0 + tig) * T32_LD + (b0 + c_base + gid)]);
-                const unsigned int lb1 = f32_to_tf32(sT32[(b0 + k0 + tig + 4) * T32_LD + (b0 + c_base + gid)]);
-                mma_tf32_m16n8k8(q_acc, a0, a1, a2, a3, lb0, lb1);
+            tc_named_bar(1u, 128u);
+            {
+                float q_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                #pragma unroll
+                for (int k0 = 0; k0 < 16; k0 += 8) {
+                    const unsigned int a0 = f32_to_tf32(sT32[(pb0 + gid) * T32_LD + (pb1 + k0 + tig)]);
+                    const unsigned int a1 = f32_to_tf32(sT32[(pb0 + gid + 8) * T32_LD + (pb1 + k0 + tig)]);
+                    const unsigned int a2 = f32_to_tf32(sT32[(pb0 + gid) * T32_LD + (pb1 + k0 + tig + 4)]);
+                    const unsigned int a3 = f32_to_tf32(sT32[(pb0 + gid + 8) * T32_LD + (pb1 + k0 + tig + 4)]);
+                    const unsigned int lb0 = f32_to_tf32(sT32[(pb0 + k0 + tig) * T32_LD + (pb0 + pc_base + gid)]);
+                    const unsigned int lb1 = f32_to_tf32(sT32[(pb0 + k0 + tig + 4) * T32_LD + (pb0 + pc_base + gid)]);
+                    mma_tf32_m16n8k8(q_acc, a0, a1, a2, a3, lb0, lb1);
+                }
+                sT32[(pb1 + gid) * T32_LD + (pb0 + pc_base + tig * 2)]         = q_acc[0];
+                sT32[(pb1 + gid) * T32_LD + (pb0 + pc_base + tig * 2 + 1)]     = q_acc[1];
+                sT32[(pb1 + gid + 8) * T32_LD + (pb0 + pc_base + tig * 2)]     = q_acc[2];
+                sT32[(pb1 + gid + 8) * T32_LD + (pb0 + pc_base + tig * 2 + 1)] = q_acc[3];
             }
-            sT32[(b1 + gid) * T32_LD + (b0 + c_base + tig * 2)]         = q_acc[0];
-            sT32[(b1 + gid) * T32_LD + (b0 + c_base + tig * 2 + 1)]     = q_acc[1];
-            sT32[(b1 + gid + 8) * T32_LD + (b0 + c_base + tig * 2)]     = q_acc[2];
-            sT32[(b1 + gid + 8) * T32_LD + (b0 + c_base + tig * 2 + 1)] = q_acc[3];
-        }
-        {
-            const unsigned int half_bar = 1u + static_cast<unsigned int>(tid >> 8);
-            asm volatile("bar.sync %0, 256;\n" :: "r"(half_bar) : "memory");
-        }
-        if ((wid & 7) < 2) {
-            const int pair = wid >> 3;
-            const int n_tile = wid & 1;
-            const int b0 = pair * 32;
-            const int b1 = b0 + 16;
-            const int c_base = n_tile * 8;
-            sT32[(b0 + gid) * T32_LD + (b1 + c_base + tig * 2)]         = 0.0f;
-            sT32[(b0 + gid) * T32_LD + (b1 + c_base + tig * 2 + 1)]     = 0.0f;
-            sT32[(b0 + gid + 8) * T32_LD + (b1 + c_base + tig * 2)]     = 0.0f;
-            sT32[(b0 + gid + 8) * T32_LD + (b1 + c_base + tig * 2 + 1)] = 0.0f;
-        }
-        __syncthreads();
+            tc_named_bar(1u, 128u);
+            sT32[(pb0 + gid) * T32_LD + (pb1 + pc_base + tig * 2)]         = 0.0f;
+            sT32[(pb0 + gid) * T32_LD + (pb1 + pc_base + tig * 2 + 1)]     = 0.0f;
+            sT32[(pb0 + gid + 8) * T32_LD + (pb1 + pc_base + tig * 2)]     = 0.0f;
+            sT32[(pb0 + gid + 8) * T32_LD + (pb1 + pc_base + tig * 2 + 1)] = 0.0f;
+            tc_named_bar(1u, 128u);
 
-        // Stage 3C: TF32 Tensor-Core 32x32 P = T11 @ M10 and Q = (-P) @ T00 (8 warps, 1 tile each).
-        if (wid < 8) {
-            const int r_base = (wid >> 2) * 16;
-            const int c_base = (wid & 3) * 8;
-            float p_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int k0 = 0; k0 < 32; k0 += 8) {
-                const unsigned int a0 = f32_to_tf32(sT32[(32 + r_base + gid) * T32_LD + (32 + k0 + tig)]);
-                const unsigned int a1 = f32_to_tf32(sT32[(32 + r_base + gid + 8) * T32_LD + (32 + k0 + tig)]);
-                const unsigned int a2 = f32_to_tf32(sT32[(32 + r_base + gid) * T32_LD + (32 + k0 + tig + 4)]);
-                const unsigned int a3 = f32_to_tf32(sT32[(32 + r_base + gid + 8) * T32_LD + (32 + k0 + tig + 4)]);
-                const unsigned int lb0 = f32_to_tf32(sT32[(32 + k0 + tig) * T32_LD + (c_base + gid)]);
-                const unsigned int lb1 = f32_to_tf32(sT32[(32 + k0 + tig + 4) * T32_LD + (c_base + gid)]);
-                mma_tf32_m16n8k8(p_acc, a0, a1, a2, a3, lb0, lb1);
+            // Stage 3C: TF32 Tensor-Core 32x32 P = T11 @ M10 and Q = (-P) @ T00; warp w owns the
+            // two 16x8 tiles (r_base = 0 / 16, c_base = 8w) of the 8-tile 32x32 product.
+            const int cc_base = wid * 8;
+            {
+                float p_acc[2][4];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    p_acc[h][0] = p_acc[h][1] = p_acc[h][2] = p_acc[h][3] = 0.0f;
+                #pragma unroll
+                for (int k0 = 0; k0 < 32; k0 += 8) {
+                    const unsigned int lb0 = f32_to_tf32(sT32[(32 + k0 + tig) * T32_LD + (cc_base + gid)]);
+                    const unsigned int lb1 = f32_to_tf32(sT32[(32 + k0 + tig + 4) * T32_LD + (cc_base + gid)]);
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int r_base = h * 16;
+                        const unsigned int a0 = f32_to_tf32(sT32[(32 + r_base + gid) * T32_LD + (32 + k0 + tig)]);
+                        const unsigned int a1 = f32_to_tf32(sT32[(32 + r_base + gid + 8) * T32_LD + (32 + k0 + tig)]);
+                        const unsigned int a2 = f32_to_tf32(sT32[(32 + r_base + gid) * T32_LD + (32 + k0 + tig + 4)]);
+                        const unsigned int a3 = f32_to_tf32(sT32[(32 + r_base + gid + 8) * T32_LD + (32 + k0 + tig + 4)]);
+                        mma_tf32_m16n8k8(p_acc[h], a0, a1, a2, a3, lb0, lb1);
+                    }
+                }
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int r_base = h * 16;
+                    sT32[(r_base + gid) * T32_LD + (32 + cc_base + tig * 2)]         = -p_acc[h][0];
+                    sT32[(r_base + gid) * T32_LD + (32 + cc_base + tig * 2 + 1)]     = -p_acc[h][1];
+                    sT32[(r_base + gid + 8) * T32_LD + (32 + cc_base + tig * 2)]     = -p_acc[h][2];
+                    sT32[(r_base + gid + 8) * T32_LD + (32 + cc_base + tig * 2 + 1)] = -p_acc[h][3];
+                }
             }
-            sT32[(r_base + gid) * T32_LD + (32 + c_base + tig * 2)]         = -p_acc[0];
-            sT32[(r_base + gid) * T32_LD + (32 + c_base + tig * 2 + 1)]     = -p_acc[1];
-            sT32[(r_base + gid + 8) * T32_LD + (32 + c_base + tig * 2)]     = -p_acc[2];
-            sT32[(r_base + gid + 8) * T32_LD + (32 + c_base + tig * 2 + 1)] = -p_acc[3];
-        }
-        __syncthreads();
-        if (wid < 8) {
-            const int r_base = (wid >> 2) * 16;
-            const int c_base = (wid & 3) * 8;
-            float q_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            #pragma unroll
-            for (int k0 = 0; k0 < 32; k0 += 8) {
-                const unsigned int a0 = f32_to_tf32(sT32[(r_base + gid) * T32_LD + (32 + k0 + tig)]);
-                const unsigned int a1 = f32_to_tf32(sT32[(r_base + gid + 8) * T32_LD + (32 + k0 + tig)]);
-                const unsigned int a2 = f32_to_tf32(sT32[(r_base + gid) * T32_LD + (32 + k0 + tig + 4)]);
-                const unsigned int a3 = f32_to_tf32(sT32[(r_base + gid + 8) * T32_LD + (32 + k0 + tig + 4)]);
-                const unsigned int lb0 = f32_to_tf32(sT32[(k0 + tig) * T32_LD + (c_base + gid)]);
-                const unsigned int lb1 = f32_to_tf32(sT32[(k0 + tig + 4) * T32_LD + (c_base + gid)]);
-                mma_tf32_m16n8k8(q_acc, a0, a1, a2, a3, lb0, lb1);
+            tc_named_bar(1u, 128u);
+            {
+                float q_acc[2][4];
+                #pragma unroll
+                for (int h = 0; h < 2; ++h)
+                    q_acc[h][0] = q_acc[h][1] = q_acc[h][2] = q_acc[h][3] = 0.0f;
+                #pragma unroll
+                for (int k0 = 0; k0 < 32; k0 += 8) {
+                    const unsigned int lb0 = f32_to_tf32(sT32[(k0 + tig) * T32_LD + (cc_base + gid)]);
+                    const unsigned int lb1 = f32_to_tf32(sT32[(k0 + tig + 4) * T32_LD + (cc_base + gid)]);
+                    #pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        const int r_base = h * 16;
+                        const unsigned int a0 = f32_to_tf32(sT32[(r_base + gid) * T32_LD + (32 + k0 + tig)]);
+                        const unsigned int a1 = f32_to_tf32(sT32[(r_base + gid + 8) * T32_LD + (32 + k0 + tig)]);
+                        const unsigned int a2 = f32_to_tf32(sT32[(r_base + gid) * T32_LD + (32 + k0 + tig + 4)]);
+                        const unsigned int a3 = f32_to_tf32(sT32[(r_base + gid + 8) * T32_LD + (32 + k0 + tig + 4)]);
+                        mma_tf32_m16n8k8(q_acc[h], a0, a1, a2, a3, lb0, lb1);
+                    }
+                }
+                #pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int r_base = h * 16;
+                    sT32[(32 + r_base + gid) * T32_LD + (cc_base + tig * 2)]         = q_acc[h][0];
+                    sT32[(32 + r_base + gid) * T32_LD + (cc_base + tig * 2 + 1)]     = q_acc[h][1];
+                    sT32[(32 + r_base + gid + 8) * T32_LD + (cc_base + tig * 2)]     = q_acc[h][2];
+                    sT32[(32 + r_base + gid + 8) * T32_LD + (cc_base + tig * 2 + 1)] = q_acc[h][3];
+                }
             }
-            sT32[(32 + r_base + gid) * T32_LD + (c_base + tig * 2)]         = q_acc[0];
-            sT32[(32 + r_base + gid) * T32_LD + (c_base + tig * 2 + 1)]     = q_acc[1];
-            sT32[(32 + r_base + gid + 8) * T32_LD + (c_base + tig * 2)]     = q_acc[2];
-            sT32[(32 + r_base + gid + 8) * T32_LD + (c_base + tig * 2 + 1)] = q_acc[3];
+        } else {
+            accumulate_q_s();
         }
         __syncthreads();
 
@@ -1105,24 +1160,13 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
             cp_async_commit();
         }
         {
-            float o_acc[4][4];
-            #pragma unroll
-            for (int m = 0; m < 4; ++m)
-                o_acc[m][0] = o_acc[m][1] = o_acc[m][2] = o_acc[m][3] = 0.0f;
+            // Warps 4..15 already accumulated Q @ S_w into o_acc during Stage 3.
+            if (inv_warp) {
+                accumulate_q_s();
+            }
 
             const int a_r_off = lane & 15;
             const int a_c_off = (lane >> 4) * 8;
-            #pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                uint32_t b0, b1;
-                state_tile_to_b_frag<ElemT>(S[ks], gid, tig, b0, b1);
-                #pragma unroll
-                for (int m = 0; m < 4; ++m) {
-                    uint32_t a0, a1, a2, a3;
-                    ldmatrix_x4(a0, a1, a2, a3, smem_u32(sQ + swz128_h(m * 16 + a_r_off, ks * 16 + a_c_off)));
-                    TcOps<ElemT>::mma(o_acc[m], a0, a1, a2, a3, b0, b1);
-                }
-            }
             #pragma unroll
             for (int m = 0; m < 4; ++m) {
                 const float sc0 = sExpG[m * 16 + gid] * inv_sqrt_d;
@@ -1286,6 +1330,7 @@ __device__ __forceinline__ void qwen4_gdn_chunk_tc_body(
                 load_raw_head_nocommit(sRawQ, kh * GDN_DK, t0 + GDN_C, false);
                 load_raw_head_nocommit(sRawK, k_base_off + kh * GDN_DK, t0 + GDN_C, false);
                 load_raw_v_split_nocommit(v_base_off + vh * GDN_DV, t0 + GDN_C);
+                prefetch_gate_beta(t0 + GDN_C);
                 cp_async_commit();
             }
         }

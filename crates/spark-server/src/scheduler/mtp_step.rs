@@ -325,6 +325,31 @@ pub(super) fn save_hidden_for_active_proposer(
     }
 }
 
+/// Verify only the leading drafts selected by the per-sequence DFlash width
+/// downshift (`dflash_gamma_downshift`). The drafter's full block stays
+/// proposed; a narrower prefix is an ordinary shorter flat frame, so the
+/// exact verifier commits the same text with fewer target rows.
+fn downshift_dflash_frame<'d>(
+    model: &dyn Model,
+    a: &ActiveSeq,
+    drafts: &'d [u32],
+    depth_key: u64,
+) -> &'d [u32] {
+    let route = super::dflash_gamma_downshift::FrameRoute {
+        proposer_is_dflash: model.proposer_is_dflash(),
+        live_seqs: super::adaptive_depth::step_live_seqs(),
+        is_ep: model.is_ep(),
+        has_tree_payload: a.pending_tree_payload.is_some(),
+        has_sampled_proposal: a.pending_dflash_sampled_proposal.is_some(),
+    };
+    let width = super::dflash_gamma_downshift::frame_width(depth_key, drafts.len(), route);
+    if width >= drafts.len() {
+        return drafts;
+    }
+    super::stochastic_verify_walk::truncate_seq_rejection_q(a, width);
+    &drafts[..width]
+}
+
 fn dispatch_verify(
     model: &dyn Model,
     a: &mut ActiveSeq,
@@ -335,6 +360,7 @@ fn dispatch_verify(
 ) {
     let depth_key = a.depth_controller_key();
     let _depth_session = super::adaptive_depth::ActiveDepthSessionGuard::new(depth_key);
+    let drafts = downshift_dflash_frame(model, a, drafts, depth_key);
     let seq_drafts = resolve_seq_drafts(model, depth_policy, depth_key, num_drafts);
     let next_num_drafts = if num_drafts == 0 {
         0

@@ -119,8 +119,20 @@ class CensusTests(unittest.TestCase):
         self.assertEqual(result["counts"], {"clamp_absent": 1, "clamp_present": 1, "ambiguous": 0})
 
     def test_two_clamp_free_twins_cannot_be_attributed(self):
-        result = self.run_census(elf(ptx(clamped=False), ptx(clamped=False)))
-        self.assertEqual(result["verdict"], C.INCOMPLETE)
+        # Without a second clamp-free override in the tree (or without a tree)
+        # two clamp-free twins cannot be attributed.
+        raw = elf(ptx(clamped=False), ptx(clamped=False))
+        self.assertEqual(self.run_census(raw, source=None)["verdict"], C.INCOMPLETE)
+        self.assertEqual(self.run_census(raw, source=self.copy_tree())["verdict"], C.INCOMPLETE)
+
+    def test_one_clamp_free_twin_per_allowed_override_is_fix_present(self):
+        overrides = len(C.source_marker(TREE)["clamp_free_targets"])
+        self.assertEqual(overrides, len(C.CLAMP_FREE_OVERRIDES))
+        twins = [ptx(clamped=False)] * overrides
+        result = self.run_census(elf(ptx(clamped=True), *twins))
+        self.assertEqual(result["verdict"], C.FIX_PRESENT, result["reasons"])
+        too_many = self.run_census(elf(*twins, ptx(clamped=False)))
+        self.assertEqual(too_many["verdict"], C.INCOMPLETE)
 
     def test_no_entry_is_incomplete(self):
         self.assertEqual(self.run_census(elf(other_module()))["verdict"], C.INCOMPLETE)

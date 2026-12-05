@@ -99,12 +99,16 @@ class Qwen4K2DelegationSourceTests(unittest.TestCase):
         source = (IMPL / "mod.rs").read_text(encoding="utf-8")
         wrapper = body(source, "fn decode_verify_graphed(")
         # Owned native K5 batching checks a latched verify failure and opens
-        # the verify frame before the same dispatch.
+        # the verify frame before the same dispatch. A loaded latent-looping
+        # adapter (Issue #18) diverts the opened frame to the multi-pass
+        # verifier; without one the stock dispatch is unchanged.
         self.assertEqual(
             wrapper,
             "crate::model::verify_failure::check()?;self.try_drain_dflash_early_stage1()?;"
             "self.ep_head_sync_for_verify(seq)?;"
             "self.begin_verify_frame(seq,tokens.len())?;"
+            "ifself.loop_runtime.is_some(){"
+            "letv=self.decode_verify_looped(tokens,seq,_stream)?;returnOk([v[0],v[1]]);}"
             "self.decode_verify_graphed_dispatch(tokens,seq,_stream)",
         )
         for required in ("self.config.residual_width()", "self.qwen4_verify_ple(",

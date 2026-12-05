@@ -798,11 +798,19 @@ pub fn step_verify_dflash(
     // ATLAS_MTP_ACCEPT_LOG=1 committed-acceptance receipt inputs, at entry.
     let thinking_entry = a.inside_thinking;
     let emitted_before = a.output_tokens.len();
+    let proposer_is_dflash_frame = model.proposer_is_dflash();
     let record_settled = |a: &ActiveSeq,
                           verified_rows: usize,
                           accepted: usize,
                           consumed_rows: usize,
                           terminal: bool| {
+        if proposer_is_dflash_frame {
+            super::dflash_gamma_downshift::record_settled(
+                a.depth_controller_key(),
+                drafts.len(),
+                accepted,
+            );
+        }
         super::spec_accept_log::record_settled_frame(
             &super::spec_accept_log::CommittedFrameReceipt {
                 verified_rows,

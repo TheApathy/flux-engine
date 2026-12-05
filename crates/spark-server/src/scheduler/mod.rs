@@ -27,6 +27,7 @@ mod deferred_prefill_tail;
 mod deterministic_batch_route;
 mod device_topk_route;
 mod device_topk_spec;
+mod dflash_gamma_downshift;
 mod emit_step;
 mod exact_gpu_accept;
 mod exact_greedy_admission;

@@ -1881,6 +1881,102 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         self.assertNotIn("ATLAS_QWEN4_SHARED_BF16", exact_plan["env"])
         self.assertEqual(exact_plan["env"]["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
 
+    def test_qwen4_35b_bf16_precision_arms_per_spec_mode(self):
+        mtp_spec = {
+            "mode": "native-mtp",
+            "drafter_path": None,
+            "gamma": 4,
+            "num_drafts": 4,
+            "native_mtp_k": 5,
+            "mtp_layers": 1,
+        }
+        dflash_spec = {
+            "mode": "dflash",
+            "drafter_path": "/models/Qwen4-35B-A3B-DFlash2",
+            "gamma": 15,
+            "num_drafts": 15,
+            "native_mtp_k": 0,
+        }
+        arms = (
+            "ATLAS_QWEN4_GDN_BF16",
+            "ATLAS_QWEN4_ATTN_BF16",
+            "ATLAS_QWEN4_ROUTER_BF16",
+            "ATLAS_QWEN4_SHARED_BF16",
+        )
+
+        def plan_for(spec, env=None, quant="NVFP4"):
+            m = _qsa_model_info()
+            m.update(
+                {
+                    "name": f"Qwen4-35B-A3B-{quant}",
+                    "path": f"/models/Qwen4-35B-A3B-{quant}",
+                    "kernel_target": "qwen4-35b-a3b",
+                    "quantization": quant,
+                    "speculative": dict(spec),
+                }
+            )
+            with (
+                mock.patch.dict(os.environ, env or {}, clear=True),
+                mock.patch.object(
+                    flux_autodetect, "detect_hardware_topology", return_value=_hardware_info()
+                ),
+                mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+            ):
+                return flux_autodetect.build_launch_plan(m, "auto", [])
+
+        bf16 = {"FLUX_PRECISION": "bf16"}
+        # Speculative bf16: BF16 target LM head (INT8 head off, it preempts BF16),
+        # but no GDN/ATTN/ROUTER/SHARED arm (each refuses native MTP and DFlash).
+        for label, spec, extra in (
+            ("native-mtp", mtp_spec, {}),
+            ("dflash", dflash_spec, {}),
+            ("native-mtp-c4", mtp_spec, {"FLUX_CONCURRENCY": "4"}),
+        ):
+            with self.subTest(label):
+                plan = plan_for(spec, env={**bf16, **extra})
+                env = plan["env"]
+                self.assertTrue(plan["speculative_enabled"])
+                self.assertEqual("--dflash" in plan["command"], spec["mode"] == "dflash")
+                self.assertEqual(env["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
+                self.assertEqual(env["ATLAS_LM_HEAD_INT8_BLOCK32"], "0")
+                self.assertEqual(env["FLUX_LM_HEAD_INT8_BLOCK32"], "0")
+                for arm in arms:
+                    self.assertNotIn(arm, env)
+                    self.assertNotIn(arm.replace("ATLAS_", "FLUX_", 1), env)
+
+        # Spec-off C1 bf16: every arm plus BF16 LM head, INT8 head off.
+        off = plan_for(mtp_spec, env={**bf16, "FLUX_SPEC_MODE": "none"})
+        self.assertFalse(off["speculative_enabled"])
+        self.assertEqual(off["env"]["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "bf16")
+        self.assertEqual(off["env"]["ATLAS_LM_HEAD_INT8_BLOCK32"], "0")
+        for arm in arms:
+            self.assertEqual(off["env"][arm], "1")
+            self.assertEqual(off["env"][arm.replace("ATLAS_", "FLUX_", 1)], "1")
+        off_fp8 = plan_for(mtp_spec, env={**bf16, "FLUX_SPEC_MODE": "none"}, quant="FP8")
+        self.assertNotIn("ATLAS_QWEN4_SHARED_BF16", off_fp8["env"])
+        self.assertEqual(off_fp8["env"]["ATLAS_QWEN4_GDN_BF16"], "1")
+
+        # Explicit user env always wins.
+        user = plan_for(
+            mtp_spec,
+            env={
+                **bf16,
+                "ATLAS_LM_HEAD_INT8_BLOCK32": "1",
+                "ATLAS_QWEN4_TARGET_LMHEAD_MODE": "fp8",
+            },
+        )
+        self.assertEqual(user["env"]["ATLAS_LM_HEAD_INT8_BLOCK32"], "1")
+        self.assertEqual(user["env"]["ATLAS_QWEN4_TARGET_LMHEAD_MODE"], "fp8")
+
+        # Non-bf16 plans are unchanged.
+        for spec in (mtp_spec, dflash_spec):
+            with self.subTest(f"default-{spec['mode']}"):
+                env = plan_for(spec)["env"]
+                self.assertNotIn("ATLAS_QWEN4_TARGET_LMHEAD_MODE", env)
+                self.assertEqual(env["ATLAS_LM_HEAD_INT8_BLOCK32"], "1")
+                for arm in arms:
+                    self.assertNotIn(arm, env)
+
     def test_loop_adapter_cli_forwarding_and_kv_pool_scaling(self):
         def build_qsa(env=None):
             with (

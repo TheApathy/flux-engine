@@ -42,6 +42,13 @@ concurrency:
   group: container-release-${{ github.ref_name }}
   cancel-in-progress: false
 
+# GitHub-hosted runners have 16 GB RAM; v1.2.5's SM120 build OOM'd
+# (`cannot allocate memory`) compiling atlas-kernels. Cap parallel rustc and
+# nvcc jobs inside the image build and add swap on the runner (see below).
+env:
+  CONTAINER_CARGO_BUILD_JOBS: "2"
+  CONTAINER_ATLAS_NVCC_JOBS: "2"
+
 jobs:
   preflight:
     name: Container Release Preflight & Signed-Tag Gate
@@ -241,6 +248,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Add 16 GiB swap (SM120 runner OOM guard)
+        run: |
+          set -euo pipefail
+          free -h
+          swap_dir=/mnt
+          if ! sudo test -w "$swap_dir" || [ "$(df --output=avail -BG "$swap_dir" | tail -1 | tr -dc 0-9)" -lt 24 ]; then
+            swap_dir=/
+          fi
+          swapfile="${swap_dir%/}/flux-swapfile"
+          sudo fallocate -l 16G "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count=16384 status=none
+          sudo chmod 600 "$swapfile"
+          sudo mkswap "$swapfile"
+          sudo swapon "$swapfile"
+          free -h
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -282,6 +304,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             FLUX_ENGINE_VERSION=${{ needs.preflight.outputs.engine_version }}
+            CARGO_BUILD_JOBS=${{ env.CONTAINER_CARGO_BUILD_JOBS }}
+            ATLAS_NVCC_JOBS=${{ env.CONTAINER_ATLAS_NVCC_JOBS }}
             FLUX_TARGET_MODEL=${{ github.event_name == 'workflow_dispatch' && inputs.target_model || '*' }}
           sbom: true
           provenance: mode=max
@@ -300,6 +324,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             FLUX_ENGINE_VERSION=${{ needs.preflight.outputs.engine_version }}
+            CARGO_BUILD_JOBS=${{ env.CONTAINER_CARGO_BUILD_JOBS }}
+            ATLAS_NVCC_JOBS=${{ env.CONTAINER_ATLAS_NVCC_JOBS }}
             FLUX_TARGET_MODEL=${{ github.event_name == 'workflow_dispatch' && inputs.target_model || '*' }}
           cache-from: type=gha,scope=flux-sm120
           cache-to: type=gha,scope=flux-sm120,mode=max
@@ -382,6 +408,21 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Add 16 GiB swap (GB10 runner OOM guard)
+        run: |
+          set -euo pipefail
+          free -h
+          swap_dir=/mnt
+          if ! sudo test -w "$swap_dir" || [ "$(df --output=avail -BG "$swap_dir" | tail -1 | tr -dc 0-9)" -lt 24 ]; then
+            swap_dir=/
+          fi
+          swapfile="${swap_dir%/}/flux-swapfile"
+          sudo fallocate -l 16G "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count=16384 status=none
+          sudo chmod 600 "$swapfile"
+          sudo mkswap "$swapfile"
+          sudo swapon "$swapfile"
+          free -h
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -423,6 +464,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             FLUX_ENGINE_VERSION=${{ needs.preflight.outputs.engine_version }}
+            CARGO_BUILD_JOBS=${{ env.CONTAINER_CARGO_BUILD_JOBS }}
+            ATLAS_NVCC_JOBS=${{ env.CONTAINER_ATLAS_NVCC_JOBS }}
             FLUX_TARGET_MODEL=${{ github.event_name == 'workflow_dispatch' && inputs.target_model || '*' }}
           sbom: true
           provenance: mode=max
@@ -441,6 +484,8 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             FLUX_ENGINE_VERSION=${{ needs.preflight.outputs.engine_version }}
+            CARGO_BUILD_JOBS=${{ env.CONTAINER_CARGO_BUILD_JOBS }}
+            ATLAS_NVCC_JOBS=${{ env.CONTAINER_ATLAS_NVCC_JOBS }}
             FLUX_TARGET_MODEL=${{ github.event_name == 'workflow_dispatch' && inputs.target_model || '*' }}
           cache-from: type=gha,scope=flux-gb10
           cache-to: type=gha,scope=flux-gb10,mode=max

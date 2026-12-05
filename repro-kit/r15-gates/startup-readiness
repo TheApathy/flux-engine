@@ -22,7 +22,7 @@ import types
 import urllib.parse
 
 GATE = "startup-readiness"
-LIFECYCLE_SHA256 = "dfae597a00c668ee5e3b2f02042c39df6035fa48cbb887cea53a3cb50a41b032"
+LIFECYCLE_SHA256 = "df7edd496dcc72355ab5003169b73ab1a3663c976c4c7303873605d30c72d94c"
 MODES = ("none", "native-mtp-k5")
 K5_DRAFTS = 4
 PROBE_TIMEOUT = 30

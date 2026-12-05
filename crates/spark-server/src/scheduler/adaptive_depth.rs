@@ -610,6 +610,13 @@ pub(super) fn set_step_live_seqs(live: usize) {
     CURRENT_STEP_LIVE_SEQS.store(live.max(1), Ordering::Relaxed);
 }
 
+/// Live sequence count recorded for the current scheduler step.
+#[inline]
+#[must_use]
+pub(super) fn step_live_seqs() -> usize {
+    CURRENT_STEP_LIVE_SEQS.load(Ordering::Relaxed)
+}
+
 /// Pure concurrency gate: single-sequence adaptive depth applies only for solo
 /// `live <= 1` steps.
 #[inline]

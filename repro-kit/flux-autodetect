@@ -4851,13 +4851,42 @@ def build_launch_plan(
     if (
         kt == "qwen4-35b-a3b"
         and is_qwen4_35b_bf16_mode
+        and tp_size == 1
+        and ep_size == 1
+        and pp_size == 1
+    ):
+        # BF16 target LM head is honored on every single-rank route (C1 decode,
+        # batched decode, native-MTP verify, DFlash2 verify, batched verify <=256
+        # rows) and its weight is retained in every release mode while the mode is
+        # bf16, so it is safe for native-mtp / dflash / none and any C.
+        # `ATLAS_LM_HEAD_INT8_BLOCK32=1` (base Qwen4 recipe) preempts the BF16 head
+        # on every route (`impl_a3.rs` checks INT8 first), so turn it off unless the
+        # user set it explicitly. The MTP/DFlash drafters keep their NVFP4 head.
+        if not any(
+            k in env_vars
+            for k in ("ATLAS_QWEN4_TARGET_LMHEAD_BF16", "FLUX_QWEN4_TARGET_LMHEAD_BF16")
+        ):
+            env_vars.setdefault("ATLAS_QWEN4_TARGET_LMHEAD_MODE", "bf16")
+        _int8_keys = ("ATLAS_LM_HEAD_INT8_BLOCK32", "FLUX_LM_HEAD_INT8_BLOCK32")
+        if not any(
+            k in os.environ or k in (custom_env or {}) or k in user_recipe_env
+            for k in _int8_keys
+        ):
+            for _int8_key in _int8_keys:
+                env_vars[_int8_key] = "0"
+    if (
+        kt == "qwen4-35b-a3b"
+        and is_qwen4_35b_bf16_mode
         and (disable_spec or spec.get("mode", "none") == "none")
         and concurrency == 1
         and tp_size == 1
         and ep_size == 1
         and pp_size == 1
     ):
-        env_vars.setdefault("ATLAS_QWEN4_TARGET_LMHEAD_MODE", "bf16")
+        # GDN/ATTN/ROUTER/SHARED BF16 arms are refused at load by
+        # native MTP, DFlash, self-spec, max_batch_size>1, TP/EP>1 and
+        # ATLAS_QWEN4_NATIVE_BATCH=1 (qwen4_decode_bf16_arms::decide,
+        # qwen4_router_bf16 / qwen4_shared_bf16 decide_*), so keep them C1 spec-off.
         _bf16_arms = ["QWEN4_GDN_BF16", "QWEN4_ATTN_BF16", "QWEN4_ROUTER_BF16"]
         if qwen4_35b_quant != "FP8":
             _bf16_arms.append("QWEN4_SHARED_BF16")

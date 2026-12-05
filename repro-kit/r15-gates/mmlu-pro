@@ -24,7 +24,7 @@ import types
 import urllib.parse
 
 GATE = "mmlu-pro"
-LIL_SHA256 = "11f36dcf276b0d3ef7da3144d16b50c4bf6737fee211ded4f13b348962545fc2"
+LIL_SHA256 = "a9351069fb1bc439f98fb65e80dbb066627f2641f5a8acc5cf3f4586c1f3af6b"
 CONTRACTS = {
     "mmlu-pro": (
         "mmlu_pro_1000",

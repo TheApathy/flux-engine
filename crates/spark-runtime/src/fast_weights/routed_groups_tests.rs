@@ -615,6 +615,7 @@ fn tiny_load(count: usize) -> RoutedBackingLoad {
                 shape: vec![16],
                 dtype: WeightDtype::UInt8,
                 abs_offset: 0,
+                copied: false,
             }],
             base: None,
         });
@@ -623,7 +624,7 @@ fn tiny_load(count: usize) -> RoutedBackingLoad {
         groups,
         by_name,
         registry: Some(RoutedGroupRegistry::default()),
-        copied: HashSet::new(),
+        copied_count: 0,
         payload_bytes: PAYLOAD_BYTES,
     }
 }

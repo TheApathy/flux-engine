@@ -24,18 +24,31 @@
 # Run (2x / 4x single-host multi-GPU dry-run to inspect TP=2/TP=4 launch snippet):
 #   docker run --rm --gpus all -v /path/to/models:/models:ro \
 #     ghcr.io/theapathy/flux-engine:sm120 inspect
+#
+# Memory-bounded build (e.g. 16 GB GitHub-hosted runners): cap rustc and nvcc
+# parallelism so `atlas-kernels` never hits `cannot allocate memory`:
+#   docker build --platform linux/amd64 \
+#     --build-arg CARGO_BUILD_JOBS=2 --build-arg ATLAS_NVCC_JOBS=2 \
+#     -f docker/sm120/Dockerfile -t ghcr.io/theapathy/flux-engine:sm120 .
 
 # ── Build stage (linux/amd64, CUDA 13.0 devel) ───────────────────
+# Pinned to CUDA 13.0.0 (PTX ISA 9.0) so embedded PTX fallbacks load cleanly on
+# stock Driver 580.x hosts (CUDA 13.5+ emits PTX ISA 9.2, which 580.x rejects).
+# Kernels are compiled for `sm_120a` (FLUX_TARGET_HW=rtx6000 / rtx5090 / ...).
 FROM --platform=linux/amd64 nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d AS builder
 
 ARG FLUX_TARGET_HW=rtx6000
 ARG FLUX_TARGET_MODEL=*
 ARG FLUX_TARGET_QUANT=*
-ARG FLUX_ENGINE_VERSION=1.1.0
+ARG FLUX_ENGINE_VERSION=1.2.6
 ARG ATLAS_EMBED_AOT_CUBIN=1
+# Optional parallelism caps (unset/empty = auto: all cores for rustc,
+# min(cores, 16) concurrent nvcc jobs in crates/atlas-kernels/build.rs).
+ARG CARGO_BUILD_JOBS
+ARG ATLAS_NVCC_JOBS
 
-RUN apt-get update -qq && \
-    apt-get install -y -qq --no-install-recommends \
+RUN apt-get -o Acquire::Retries=5 update -qq && \
+    apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends \
       ca-certificates curl build-essential pkg-config git cmake libclang-dev && \
     rm -rf /var/lib/apt/lists/*
 
@@ -89,6 +102,9 @@ ENV FLUX_TARGET_HW=${FLUX_TARGET_HW} \
 RUN --mount=type=cache,id=flux-cargo-registry-amd64,target=/usr/local/cargo/registry \
     --mount=type=cache,id=flux-cargo-git-amd64,target=/usr/local/cargo/git \
     --mount=type=cache,id=flux-cargo-target-sm120,target=/build/target \
+    if [ -z "${CARGO_BUILD_JOBS:-}" ]; then unset CARGO_BUILD_JOBS; else export CARGO_BUILD_JOBS; fi && \
+    if [ -z "${ATLAS_NVCC_JOBS:-}" ]; then unset ATLAS_NVCC_JOBS; else export ATLAS_NVCC_JOBS; fi && \
+    echo "cargo jobs=${CARGO_BUILD_JOBS:-auto} nvcc jobs=${ATLAS_NVCC_JOBS:-auto}" && \
     cargo build --release --locked -p spark-server && \
     mkdir -p /out && \
     cp /build/target/release/spark /out/spark
@@ -97,7 +113,7 @@ RUN --mount=type=cache,id=flux-cargo-registry-amd64,target=/usr/local/cargo/regi
 FROM --platform=linux/amd64 nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
 
 ARG FLUX_TARGET_HW=rtx6000
-ARG FLUX_ENGINE_VERSION=1.1.0
+ARG FLUX_ENGINE_VERSION=1.2.6
 
 LABEL org.opencontainers.image.title="Flux Engine (Blackwell SM120 / linux-amd64)" \
       org.opencontainers.image.description="Native Rust/CUDA inference engine for discrete NVIDIA Blackwell SM120 GPUs (RTX 50-series & RTX PRO 5000/6000), with FlashInfer FA2 prefill, single- and multi-GPU NCCL serving, and local qualification tools." \
@@ -138,8 +154,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
 # RDMA userspace libs, CUDA 13.0 runtime libraries, libturbojpeg for multimodal
 # JPEG decoding, and Python 3 + stdlib/bench helpers for flux-autodetect.
 RUN apt-mark unhold libcublas-13-0 libnccl2 2>/dev/null || true && \
-    apt-get update -qq && \
-    apt-get install -y -qq --no-install-recommends --allow-change-held-packages \
+    apt-get -o Acquire::Retries=5 update -qq && \
+    apt-get -o Acquire::Retries=5 install -y -qq --no-install-recommends --allow-change-held-packages \
       ca-certificates \
       curl \
       jq \
@@ -172,7 +188,7 @@ RUN apt-mark unhold libcublas-13-0 libnccl2 2>/dev/null || true && \
       { echo "ERROR: NCCL $NCCL_VER < 2.28 — symmetric memory APIs unavailable" >&2; exit 1; } && \
     echo "/usr/local/cuda-13.0/compat" > /etc/ld.so.conf.d/zz-cuda-compat.conf && \
     ldconfig && \
-    mkdir -p /opt/flux/bin /opt/flux/scripts /opt/flux/repro-kit/recipes /opt/flux/llm-inference-bench /models /results && \
+    mkdir -p /opt/flux/bin /opt/flux/cache /opt/flux/scripts /opt/flux/repro-kit/recipes /opt/flux/llm-inference-bench /models /results && \
     chmod 1777 /results
 
 # Explicit allowlist COPY into runtime stage — never copies local workspace notes.
@@ -208,7 +224,10 @@ RUN chmod 0755 \
 WORKDIR /opt/flux
 EXPOSE 8899
 
-HEALTHCHECK --interval=30s --timeout=5s --start-period=150s --retries=3 \
+# Same 10s probe cadence as docker/gb10/Dockerfile (so `healthy` is reported
+# within ~10s of readiness); the longer start period only suppresses failures
+# while 96 GB discrete hosts stage large Flash-Next PLE / NVFP4 checkpoints.
+HEALTHCHECK --interval=10s --timeout=5s --start-period=150s --retries=3 \
     CMD curl -sf http://127.0.0.1:${FLUX_PORT:-8899}/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/flux"]

@@ -201,11 +201,15 @@ fn build_expert_scalar_slab_layout(
     })
 }
 
-/// Read contiguous runs of candidate scalars once, then scatter their exact
-/// four-byte payloads into the aligned host image that will be copied to the
-/// device slab. QAD5500 stores each shard's thousands of scalar entries
-/// contiguously, so this also replaces thousands of four-byte `pread` calls
-/// with one bounded read per run.
+/// Coalesce scalar runs separated by small gaps (`<= 64 KiB`) into one bounded
+/// `pread` instead of multiple small syscalls/buffers per shard.
+const SCALAR_SLAB_MAX_GAP_BYTES: u64 = 64 * 1024;
+
+/// Read contiguous (or nearly contiguous) runs of candidate scalars once, then
+/// scatter their exact four-byte payloads into the aligned host image that will
+/// be copied to the device slab. QAD5500 stores each shard's thousands of
+/// scalar entries contiguously (or separated by 8-byte scalars), so this
+/// replaces thousands of four-byte `pread` calls with a single bounded read.
 fn read_expert_scalar_slab(
     raw_fd: std::os::unix::io::RawFd,
     using_direct: bool,
@@ -229,16 +233,37 @@ fn read_expert_scalar_slab(
         let mut run_file_end = run_file_start
             .checked_add(tensors[idx].len as u64)
             .ok_or_else(|| anyhow::anyhow!("fast-loader scalar slab file range overflow"))?;
+        let mut last_candidate_end = idx + 1;
         idx += 1;
-        while idx < tensors.len()
-            && layout.offsets[idx].is_some()
-            && tensors[idx].abs_offset == run_file_end
-        {
-            run_file_end = run_file_end
+        while idx < tensors.len() {
+            if layout.offsets[idx].is_none() {
+                // Allow skipping small non-candidate gaps if another candidate follows soon.
+                let mut lookahead = idx + 1;
+                while lookahead < tensors.len() && layout.offsets[lookahead].is_none() {
+                    lookahead += 1;
+                }
+                if lookahead < tensors.len()
+                    && tensors[lookahead].abs_offset >= run_file_end
+                    && tensors[lookahead].abs_offset - run_file_end <= SCALAR_SLAB_MAX_GAP_BYTES
+                {
+                    idx = lookahead;
+                    continue;
+                }
+                break;
+            }
+            if tensors[idx].abs_offset < run_file_end
+                || tensors[idx].abs_offset - run_file_end > SCALAR_SLAB_MAX_GAP_BYTES
+            {
+                break;
+            }
+            run_file_end = tensors[idx]
+                .abs_offset
                 .checked_add(tensors[idx].len as u64)
                 .ok_or_else(|| anyhow::anyhow!("fast-loader scalar slab file range overflow"))?;
             idx += 1;
+            last_candidate_end = idx;
         }
+        idx = last_candidate_end;
 
         let run_len = usize::try_from(run_file_end - run_file_start)
             .context("fast-loader scalar slab run is too large to address")?;
@@ -246,10 +271,11 @@ fn read_expert_scalar_slab(
             direct_io::read_tensor_aligned(raw_fd, run_file_start, run_len, using_direct)?;
         let run = &buf.as_slice()[slice_start..slice_start + run_len];
         for (tensor_idx, meta) in (run_start_idx..idx).zip(&tensors[run_start_idx..idx]) {
+            let Some(dst_offset) = layout.offsets[tensor_idx] else {
+                continue;
+            };
             let src_offset = usize::try_from(meta.abs_offset - run_file_start)
                 .context("fast-loader scalar slab source offset is too large")?;
-            let dst_offset = layout.offsets[tensor_idx]
-                .expect("scalar slab run must contain only candidate tensors");
             host[dst_offset..dst_offset + meta.len]
                 .copy_from_slice(&run[src_offset..src_offset + meta.len]);
         }
@@ -488,14 +514,11 @@ impl WeightLoader for FastSafetensorsLoader {
         }
 
         let shards_to_tensors: Option<HashMap<String, HashSet<String>>> =
-            tensor_to_shard.as_ref().map(|map| {
+            tensor_to_shard.map(|map| {
                 let mut grouped: HashMap<String, HashSet<String>> =
                     HashMap::with_capacity(shard_files.len());
                 for (tensor_name, shard_file) in map {
-                    grouped
-                        .entry(shard_file.clone())
-                        .or_default()
-                        .insert(tensor_name.clone());
+                    grouped.entry(shard_file).or_default().insert(tensor_name);
                 }
                 grouped
             });
@@ -855,9 +878,11 @@ fn load_shard_expert_scalar_slab<'a>(
             .expect("scalar bounce copier initialized above");
         bounce.copy(&host, base)?;
         bounce.drain()?;
-        // Release unusually large scalar-slab bounce buffers (> 4 MiB, e.g.
+        // Release unusually large scalar-slab bounce buffers (> 16 MiB, e.g.
         // Shard 23's 18.8 MiB 73k-scalar slab) immediately after draining.
-        if layout.allocation_bytes > 4 * 1024 * 1024 {
+        // Smaller slabs (e.g. 6.2-7.7 MiB on Qwen4-35B) stay pooled across
+        // scalar shards and drop as soon as the scalar shards finish.
+        if layout.allocation_bytes > 16 * 1024 * 1024 {
             *scalar_bounce = None;
         }
     }
@@ -915,9 +940,17 @@ fn load_shards_zerocopy<'a>(
     mut routed_load: Option<&mut RoutedBackingLoad>,
 ) -> Result<()> {
     use zerocopy_ring::{
-        CancelPoolOnDrop, PlannedCopy, ReadJob, ShardFdSlot, ZERO_COPY_READ_WORKERS,
-        ZeroCopyReaderPool, ZeroCopySubmitter, allocate_pinned_ring, build_shard_jobs,
+        AllocAheadPool, AllocRequest, CancelAllocAheadOnDrop, CancelPoolOnDrop, PlannedCopy,
+        ReadJob, ShardFdSlot, ZERO_COPY_READ_WORKERS, ZeroCopyReaderPool, ZeroCopySubmitter,
+        allocate_pinned_ring_seed, build_shard_jobs,
     };
+
+    struct ReleaseAllocAheadOnDrop<'r>(&'r AllocAheadPool, &'r dyn GpuBackend);
+    impl Drop for ReleaseAllocAheadOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.release_unconsumed(self.1);
+        }
+    }
 
     let total_shards = parsed_shards.len();
     if total_shards == 0 {
@@ -928,15 +961,34 @@ fn load_shards_zerocopy<'a>(
     let mut shard_fds: Vec<ShardFdSlot> = Vec::with_capacity(total_shards);
     let mut jobs: Vec<ReadJob> = Vec::new();
     let mut shard_has_jobs: Vec<bool> = vec![false; total_shards];
+    let mut alloc_requests: Vec<AllocRequest> = Vec::new();
+    let mut total_scalar_tensors = 0usize;
+    let mut last_scalar_shard: Option<usize> = None;
 
     for (shard_idx, (shard_path, _file_size, tensors)) in parsed_shards.iter().enumerate() {
         let layout = build_expert_scalar_slab_layout(tensors)?;
+        total_scalar_tensors = total_scalar_tensors.saturating_add(layout.tensor_count);
+        if layout.tensor_count > 0 {
+            last_scalar_shard = Some(shard_idx);
+        }
         let tensors_for_reader: Vec<(usize, u64, usize)> = tensors
             .iter()
             .enumerate()
             .filter(|(idx, _)| layout.offsets[*idx].is_none())
             .map(|(idx, tensor)| (idx, tensor.abs_offset, tensor.len))
             .collect();
+        for &(idx, _, len) in &tensors_for_reader {
+            if !routed_load
+                .as_deref()
+                .is_some_and(|load| load.contains_name(&tensors[idx].name))
+            {
+                alloc_requests.push(AllocRequest {
+                    shard_idx,
+                    tensor_idx: idx,
+                    bytes: len,
+                });
+            }
+        }
         let wants_direct = try_direct_io && tensors.len() <= direct_io_tensor_cap;
         if try_direct_io && !wants_direct {
             tracing::info!(
@@ -956,6 +1008,7 @@ fn load_shards_zerocopy<'a>(
         jobs.extend(shard_jobs);
         scalar_layouts.push(layout);
     }
+    host_scalars.reserve(total_scalar_tensors);
 
     // Handle shards that have zero reader jobs (e.g., empty or scalar-only).
     let finish_shard_progress = |shard_idx: usize, offload_logged: bool| -> Result<()> {
@@ -1020,19 +1073,28 @@ fn load_shards_zerocopy<'a>(
     }
 
     let max_run_bytes = jobs.iter().map(|j| j.run_len).max().unwrap_or(1).max(1);
-    let desired_ring_slots = if routed_load.is_some() && jobs.len() >= 128 {
+    let needs_lazy_routed_lookahead = routed_load
+        .as_deref()
+        .is_some_and(|load| !load.all_allocated())
+        && jobs.len() >= 128;
+    let desired_ring_slots = if needs_lazy_routed_lookahead {
         zerocopy_ring::ZERO_COPY_ROUTED_RING_SLOTS
     } else {
         zerocopy_ring::ZERO_COPY_RING_SLOTS
     };
-    let pinned_slots = allocate_pinned_ring(gpu, jobs.len(), max_run_bytes, desired_ring_slots)?;
-    let pool = ZeroCopyReaderPool::new(pinned_slots);
+    let (pinned_seed, remaining_ring_slots, ring_slot_bytes) =
+        allocate_pinned_ring_seed(gpu, jobs.len(), max_run_bytes, desired_ring_slots)?;
+    let pool = ZeroCopyReaderPool::new(pinned_seed);
+    let alloc_ahead = AllocAheadPool::new(alloc_requests);
     let mut submitter = ZeroCopySubmitter::new(gpu)?;
     let num_workers = jobs.len().min(ZERO_COPY_READ_WORKERS);
+    let num_alloc_workers = alloc_ahead.worker_count();
 
     let jobs_ref = &jobs;
     let shard_fds_ref = &shard_fds;
     let pool_ref = &pool;
+    let alloc_ahead_ref = &alloc_ahead;
+    let release_alloc_on_err = ReleaseAllocAheadOnDrop(alloc_ahead_ref, gpu);
 
     let run_result: Result<()> = std::thread::scope(|scope| {
         for _ in 0..num_workers {
@@ -1040,8 +1102,34 @@ fn load_shards_zerocopy<'a>(
                 pool_ref.worker_loop(jobs_ref, shard_fds_ref);
             });
         }
+        for _ in 0..num_alloc_workers {
+            scope.spawn(move || {
+                alloc_ahead_ref.worker_loop(gpu);
+            });
+        }
+        if remaining_ring_slots > 0 {
+            scope.spawn(move || {
+                if let Err(err) = gpu.bind_to_thread() {
+                    pool_ref.record_error(err);
+                    return;
+                }
+                for _ in 0..remaining_ring_slots {
+                    if pool_ref.is_cancelled() {
+                        return;
+                    }
+                    match gpu.alloc_host_pinned(ring_slot_bytes) {
+                        Ok(buf) => pool_ref.return_one(buf),
+                        Err(err) => {
+                            pool_ref.record_error(err);
+                            return;
+                        }
+                    }
+                }
+            });
+        }
 
         let _cancel_on_drop = CancelPoolOnDrop(pool_ref);
+        let _cancel_alloc_on_drop = CancelAllocAheadOnDrop(alloc_ahead_ref);
         let mut reclaimed = Vec::with_capacity(desired_ring_slots);
         let mut planned_copies: Vec<PlannedCopy> = Vec::with_capacity(64);
         let mut active_tensor: Option<ActiveTensor> = None;
@@ -1081,6 +1169,9 @@ fn load_shards_zerocopy<'a>(
                     offload_logged,
                     allocation_audit,
                 )?;
+                if last_scalar_shard == Some(idx) {
+                    *scalar_bounce = None;
+                }
                 if !shard_has_jobs[idx] {
                     finish_shard_progress(idx, *offload_logged)?;
                 }
@@ -1128,6 +1219,19 @@ fn load_shards_zerocopy<'a>(
                             allocation_audit.record(bytes, false);
                         }
                         (base, offset, false)
+                    } else if let Some(prefetched) =
+                        alloc_ahead_ref.take_if_scheduled(job.shard_idx, slice.tensor_idx)?
+                    {
+                        if prefetched.managed && !*offload_logged {
+                            tracing::warn!(
+                                "GPU alloc failed for {} ({} bytes) — switching to managed (UVM) memory",
+                                meta.name,
+                                meta.len
+                            );
+                            *offload_logged = true;
+                        }
+                        allocation_audit.record(meta.len, prefetched.managed);
+                        (prefetched.ptr, 0usize, prefetched.managed)
                     } else {
                         let (p, is_managed) = match gpu.alloc(meta.len) {
                             Ok(p) => (p, false),
@@ -1242,6 +1346,7 @@ fn load_shards_zerocopy<'a>(
     });
 
     run_result?;
+    std::mem::forget(release_alloc_on_err);
     submitter.drain()?;
     Ok(())
 }

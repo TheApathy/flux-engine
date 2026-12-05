@@ -17,7 +17,7 @@ FROM --platform=linux/arm64 nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a5
 ARG FLUX_TARGET_HW=gb10
 ARG FLUX_TARGET_MODEL=qwen4-35b-a3b,qwen3.8-flash-next,qwen3.8-27b
 ARG FLUX_TARGET_QUANT=*
-ARG FLUX_ENGINE_VERSION=1.2.5
+ARG FLUX_ENGINE_VERSION=1.2.6
 ARG FLUX_SOURCE_COMMIT=unknown
 ARG ATLAS_EMBED_AOT_CUBIN=1
 
@@ -68,7 +68,7 @@ RUN cargo build --release --offline --locked -p spark-server --bin spark && \
 FROM --platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
 
 ARG FLUX_TARGET_HW=gb10
-ARG FLUX_ENGINE_VERSION=1.2.5
+ARG FLUX_ENGINE_VERSION=1.2.6
 ARG FLUX_SOURCE_COMMIT=unknown
 
 LABEL org.opencontainers.image.title="Flux Engine Offline Clean-Room Build (NVIDIA GB10 / sm_121a)" \

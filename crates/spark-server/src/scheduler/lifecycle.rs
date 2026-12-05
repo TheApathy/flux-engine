@@ -164,6 +164,7 @@ pub(super) fn finish_sequence_with_cache(
     // request can inherit the old id when it reaches the stale expected seq_len.
     spec_timing::retire_request();
     super::adaptive_depth::retire_seq(a.depth_controller_key());
+    super::dflash_gamma_downshift::retire_seq(a.depth_controller_key());
     super::verify_dflash_step::prune_branch_audit_stash(a.session_hash);
     proposal_lifecycle::clear(
         &mut a.pending_drafts,
@@ -295,6 +296,7 @@ pub fn send_error(model: &dyn Model, a: &mut ActiveSeq, msg: &str) {
     flush_deferred_emit(a);
     spec_timing::retire_request();
     super::adaptive_depth::retire_seq(a.depth_controller_key());
+    super::dflash_gamma_downshift::retire_seq(a.depth_controller_key());
     super::verify_dflash_step::prune_branch_audit_stash(a.session_hash);
     super::lookup_receipt::emit(a, "error");
     proposal_lifecycle::clear(

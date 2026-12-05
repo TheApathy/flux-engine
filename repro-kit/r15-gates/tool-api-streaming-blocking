@@ -40,7 +40,7 @@ GATE_RECEIPT_SCHEMA = "flux-r15-container-gate-receipt/1"
 GATE_VALIDATOR_SCHEMA = "flux-r15-gate-validator/1"
 FAILURE_SCHEMA = "flux-r16-tool-api-gate-failure/1"
 # Tracked helpers, executed only from their verified bytes.
-LIFECYCLE_SHA256 = "dfae597a00c668ee5e3b2f02042c39df6035fa48cbb887cea53a3cb50a41b032"  # r15-gates/mmlu-pro
+LIFECYCLE_SHA256 = "df7edd496dcc72355ab5003169b73ab1a3663c976c4c7303873605d30c72d94c"  # r15-gates/mmlu-pro
 MICROGATE_SHA256 = "649050eed8a7da789b5fdc75e07227b046c5196b2d9f4ae5f185140864b77f31"  # tool_eval_runaway_microgate.py
 MANIFEST_SHA256 = "e4e34779eac6d0c5a224cb8122ca34d75dcae0f35eb49cdbd45592ce6bfce0b4"  # examples/tool-eval-runaway-manifest.example.json
 CHAT_ROUTE = "/v1/chat/completions"

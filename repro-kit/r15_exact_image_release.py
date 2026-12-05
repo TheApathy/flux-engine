@@ -2086,7 +2086,7 @@ PROFILE_MEASUREMENT_CONTRACT = {
     # re-pinned after adding opt-in --prefix-cache-dir (FLUX_PREFIX_CACHE_DIR);
     # completions timing and CLI measurement flags are unchanged.
     "completions_source_sha256": "713620d8ff9dd45dbb468a71168164ef4a8b72fa5eae152a2cd93ff078e77181",
-    "cli_source_sha256": "96946aeb22d158af34d94aa469e67520951fe2a1eb09d8362c5c226841fd5941",
+    "cli_source_sha256": "d3a27824d2f21fe0de1acd9ad4d005d022605eb4efa18af2ac2f58cd5fec0235",
 }
 PROFILE_PROVENANCE_KEYS = (
     "source_revision",
@@ -5225,12 +5225,12 @@ def main(argv: list[str] | None = None) -> int:
 
 
 NATIVE_CONTEXT_PROGRAMS = {
-    "native-262k": ("repro-kit/r15-gates/native-262k", "f974ac95e95b3871ade9f38e011bef8c5e6b2401f702ccfa7b828dca03091aa3"),
+    "native-262k": ("repro-kit/r15-gates/native-262k", "c5e67d0a8904b46d6f49120602606c0d410f67cb34e9785de1c216ec53794419"),
     "native-262k-w4096-owner16": (
-        "repro-kit/r15-gates/native-262k-w4096-owner16", "dc6ab71e3ee4aaaface2d52bb27f2b73356b51a2fee1614c5b73d613085f26f8"),
+        "repro-kit/r15-gates/native-262k-w4096-owner16", "1efd83d8889b3a8e7e0ac1482b100dc52b560f43f581ecc051c469411eba678b"),
 }
 NATIVE_CONTEXT_REQUIRED_MODULE = "repro-kit/r16_native_context_required.py"
-NATIVE_CONTEXT_REQUIRED_MODULE_SHA256 = "be2ad639d3d624c34cd0871226165d3ef50e5c9de7539ac439745e1ec06e7e86"
+NATIVE_CONTEXT_REQUIRED_MODULE_SHA256 = "fcd43ac5c853d4a70168f37a9b3bf411c124a346776fe4d787fb4b9241615ff0"
 
 
 def _native_context_required_module():

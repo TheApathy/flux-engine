@@ -190,8 +190,18 @@ class Qwen4TwoPhaseTransposeSourceTests(unittest.TestCase):
     def test_requested_lifetime_model_not_physical_or_whole_startup_peak(self):
         text = source(HELPERS)
         layers = integer_constant(text, "QWEN4_ROUTED_SLAB_LAYERS")
-        gate_up = integer_constant(text, "QWEN4_PHASE_B_REQUESTED_BYTES")
-        down = integer_constant(text, "QWEN4_PHASE_D_REQUESTED_BYTES")
+        # The receipt derives the freed bytes from the slab layout (so the
+        # 40x256 Qwen4-35B-A3B geometry reports its own sizes) instead of the
+        # former Flash-Next-only QWEN4_PHASE_{B,D}_REQUESTED_BYTES literals.
+        receipt = inner(text)
+        self.assertIn(
+            "let phase_b_requested_bytes = layout.gate.payload_bytes + layout.up.payload_bytes;",
+            receipt,
+        )
+        self.assertIn("let phase_d_requested_bytes = layout.down.payload_bytes;", receipt)
+        # Canonical 48x512 Flash-Next per-layer payloads (gate+up, down).
+        gate_up = 943_718_400
+        down = 471_859_200
         old_one_layer = requested_routed_peak(1, gate_up, down, False)
         split_one_layer = requested_routed_peak(1, gate_up, down, True)
         self.assertEqual(old_one_layer[0] - split_one_layer[0], 450 * 1024 * 1024)

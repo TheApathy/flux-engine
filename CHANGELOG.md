@@ -4,6 +4,55 @@
 
 ---
 
+## [v1.2.6] — 2026-12-04 (Qwen4-35B-A3B Tri-Precision Upper-Bound Prefill, 30-Layer GDN Warp Spec, Steady 12.2 s Boot & Release Hardening)
+
+- **Live-Certified `Qwen4-35B-A3B` on `1× NVIDIA DGX Spark` (`GB10`, `sm_121a`, 128 GiB LPDDR5X @ 273 GB/s, `flux-engine:v1.2.6-gb10`, `lil-bench v0.7.9`):**
+  - **Cold Prefill (`4K → 128K`):**
+    - `NVFP4 + DFlash2`: **`12,744`** (`4K`) · **`14,903`** (`8K`) · **`15,821 tok/s`** (`16K`, `1.02 s` TTFT, `+431 tok/s` / `+2.8%` over `v1.2.5`) · **`14,969`** (`32K`) · **`14,093`** (`64K`) · **`12,371 tok/s`** (`128K`).
+    - `NVFP4 + Native-MTP` / peak without resident `DFlash2`: **`13,409`** (`4K`) · **`15,265`** (`8K`) · **`16,069–16,425 tok/s`** (`16K`, `0.99–1.01 s` TTFT) · **`15,239`** (`32K`) · **`14,292`** (`64K`) · **`12,530–13,056 tok/s`** (`128K`). `16K` needle exact match PASS (`1.78 s`).
+    - `FP8 + DFlash2`: **`10,335`** (`4K`) · **`11,417`** (`8K`) · **`12,008 tok/s`** (`16K`, `1.35 s` TTFT) · **`11,561`** (`32K`) · **`11,090 tok/s`** (`64K`).
+    - `BF16` (`FLUX_PRECISION=bf16`): **`7,210`** (`4K`) · **`7,515`** (`8K`) · **`7,654 tok/s`** (`16K`, `2.12 s` TTFT) · **`7,568`** (`32K`) · **`7,360 tok/s`** (`64K`).
+  - **Linear Tri-Precision Scaling (`BF16 → FP8 → NVFP4`, with genuine `BF16` LM-head `INT8_BLOCK32=0`):**
+
+    | Precision (`FLUX_PRECISION`) | 16K Cold Prefill (`tok/s`) | vs `BF16` | `lil-bench --coding-peak` (5× 2K, mean / peak `tok/s`) | Sustained `0..64K/128K` Mean |
+    |---|---:|---:|---:|---:|
+    | `BF16` (`bf16`) | `7,654` (`2.12 s`) | `1.00×` | `95.5 / 97.9` | `80.9` (`0..64K`, MTP) |
+    | `FP8` + `DFlash2` | `12,008` (`1.35 s`) | `1.57×` | `133.5 / 137.1–143.6` | `72.6` (`0..64K`) |
+    | `NVFP4` + `DFlash2` / `NVFP4` | `15,821 / 16,069–16,425` (`1.02 / 0.99 s`) | `2.07×–2.15×` | `140.9 / 147.5–153.5` (`203.8` DFlash2 peak) | `77.4` (`0..128K`) |
+
+  - **Steady Cold/Warm Boot (`50 ms` `/v1/models` poll):** **`12.22–12.23 s`** `spark` boot (`12.64–12.69 s` E2E, `39.1–39.7 GiB` `MemAvailable`) on `NVFP4` (eliminating the `v1.2.5` `21.84–22.88 s` warm-boot spike; all 3 boots steady at `12.22–12.38 s`), **`16.60 s`** (`17.23 s` E2E) on `FP8`, and **`18.98 s`** (`19.61 s` E2E) on `BF16`.
+- **30-Layer GDN Prefill, Adaptive `DFlash2`, Loader & `BF16` Precision Advances:**
+  - **GDN Stage-3 warp specialization (`kernels/gb10/common/qwen4_gdn_chunk_tc.cu`):** Consolidated `(I + M)^{-1}` block-recursive inversion onto warps `0..3` (`bar.sync 1, 128`, cutting hardware barriers `16 → 2`) while warps `4..15` overlap Step-7 `Q @ S_w` Tensor-Core MMAs, plus async `cp.async.ca` `gate`/`beta` prefetch behind Step 8 — `128` regs, `0 B` spills on `sm_121a`, delivering `+431 tok/s` (`+2.8%`) on `16K` `NVFP4 + DFlash2` prefill.
+  - **Adaptive `DFlash2` `GammaDownshift` (`ATLAS_DFLASH2_ADAPTIVE_GAMMA`, default ON):** Added per-sequence `GammaDownshift` (`crates/spark-server/src/scheduler/dflash_gamma_downshift.rs`) to step flat single-sequence `DFlash2` down to `7` (`K=8`) or `5` (`K=6`) on sustained low acceptance and snap back to full `gamma` on full-block hits / recovery, lifting sustained filler (`77.40` vs `76.81 tok/s`) while preserving `--coding-peak`.
+  - **Fast slabbed cold/warm boot (`crates/spark-runtime/src/fast_weights/`):** Added bounded 2-worker `AllocAheadPool` (`128`-req / `2 GiB` lookahead), 4-slot seed `allocate_pinned_ring_seed` overlapping `O_DIRECT` reads with pinned-ring growth, pooled CUDA events/vectors in `ZeroCopySubmitter`, `<=64 KiB` gap coalescing, zero-alloc `RoutedBackingLoad` for the `40 × 256` (`Qwen435b40x256`, `360`-group eager) routed-expert geometry (`18,119,393,280`-byte payload), and pipelined `quantize_to_nvfp4_with_max_buf` + `LayerFp8Scratch` (`crates/spark-model/src/weight_map/{quant_helpers,loaders_fp8,ssm_qwen35}.rs`).
+  - **`BF16` tier honesty (`repro-kit/flux-autodetect`):** Under `FLUX_PRECISION=bf16`, `flux-autodetect` now sets `ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16` and disables the recipe-wide `ATLAS_LM_HEAD_INT8_BLOCK32` head across all speculation modes (previously pre-empting `BF16` with `INT8` at `108.8 / 118.1`, now cleanly ordered `95.5 / 97.9 < 133.5 < 140.9`). Explicit user overrides are kept; fully 16-bit GDN / attention / router / shared-expert decode arms remain limited to `C=1` with speculation off.
+- **Release & Container Hardening:**
+  - Fixed the `v1.2.5` multi-arch container release: the `SM120` job hit `cannot allocate memory` compiling `atlas-kernels` on a 16 GB GitHub runner, and the `GB10` job failed on a transient NVIDIA apt mirror `Packages.gz` sync. `.github/workflows/container-release.yml` adds a `16 GiB` runner swapfile and passes `CARGO_BUILD_JOBS=2` / `ATLAS_NVCC_JOBS=2`, and `docker/{gb10,sm120}/Dockerfile` wire both build-args plus `apt-get -o Acquire::Retries=5`.
+  - `docker/sm120/Dockerfile` now matches `docker/gb10/Dockerfile`: `FLUX_ENGINE_VERSION=1.2.6` (was a stale `1.1.0`), documented CUDA `13.0.0` (PTX ISA 9.0) pin for Driver `580.x`, `/opt/flux/cache` seed directory, and a `10 s` `HEALTHCHECK` cadence. Dependabot PR #10 (`cuda:13.5.0` base images) is deliberately **not** applied (`cuda:13.5` refuses startup on R580 hosts).
+  - `repro-kit/scripts/build_offline_airgapped.sh` derives the image tag and `FLUX_ENGINE_VERSION` from `Cargo.toml` (`flux-engine:v1.2.6-gb10-offline`), and `repro-kit/INDEPENDENT_OFFLINE_AUDIT.md` now covers `v1.2.6`, three digest-pinned base images, and the `audit_supply_chain_and_backdoors.py` gate.
+  - Workspace version bumped to `1.2.6` (`Cargo.toml`, `Cargo.lock` workspace members, `docker/gb10/Dockerfile{,.offline}`, `docker/sm120/Dockerfile`); folded in PR #19 workflow bumps (`ci.yml`, `docs.yml`, `release.yml`, `claude*.yml`) and updated `qwen4_ssm_prefill_gemm_model` + offline CI contract pins (`1,674` pytest passing).
+
+---
+
+## [v1.2.5] — 2026-12-04 (Qwen4-35B-A3B Bring-Up: 16K Prefill in Under 1 s, DFlash2 203.8 tok/s, C=32 Native-MTP, Looped-Qwen3.8 + LoopCD & Airgapped Provenance)
+
+- **New Target: `Qwen4-35B-A3B` (`qwen4_moe_text`, 40 layers = 30 GDN linear-attention + 10 QSA full-attention, `H=2048`, 256 experts top-8; `NVFP4`, `FP8`, `BF16`):**
+  - **Prefill campaign (`655 → 16,332 tok/s`, `24.9×`):** Wave-2 → Wave-4B clean-room `sm_121a` stack: wide 16K prefill, `NVFP4`/`FP8` fast projections, fused TC conv + GDN + gated-RMSNorm `FP8`, strip-mined GDN (`FI_STRIP_ROWS=512`), `SLOT_MXFP4` + `bm64` fused mHC MoE combine (`DIRECT_ACCUM=0`), `8,192`-row L2-resident `NVFP4` GEMM strips (`launch_nvfp4_gemm_l2_strips`, `ssm.proj_qkvz` `163.3 → 105.5 ms` at 16K), GQA=8 `FP8=qkpv` `KBC64` QSA with 2-CTA E4M3 scoring, and `V28Q` W4A8 / MXFP4 W4A4 compact MoE. Out-of-the-box (no `--extra-env`): **`16,331.8 tok/s`** peak at 16K (`991.8 ms` GPU layer span), **`16,020.7`** at 8K, **`14,751.7`** at 32K, and **`13,909.9`** at 64K; `100%` cold needles at every length.
+  - **Auto-paired `DFlash2` decode (`Qwen4LayerAttnHc` + TC ring capture + Gumbel sampling):** **`154.5` ON / `155.2` OFF / `203.8 tok/s` peak**, ahead of SGLang's `136.7 / 136.9 / 183.7 tok/s` on the same host (`+13%` mean / `+11%` peak); thinking-math `\boxed{10}` and XML tool calls PASS.
+  - **Native-MTP default & cross-sequence batched verify (`C=1..32`):** **`756.5 tok/s`** at `C=32` (`ctx=0`) and **`557.7 tok/s`** at `ctx=8k` (`8.72×` over `C=1`). Fixes along the way: `slot_layout_for_hidden` in batched-verify TC MoE (no more hard-coded `2560`-wide slot rows), `Qwen435bShape` shared pre-transcode scratch (`C=8` `rows=428` `CUDA 700`), `GDN_LAZYFINAL=0` for `rows <= 64` prompts, `(2048, 8192)` admission in the batched-verify gates, and `ATLAS_BOUNDED_HOST_COPY=1` for CUDA-graphed batched verify.
+  - Linear `BF16` / `FP8` / `NVFP4` precision tiers, `Qwen4-35B-A3B` UI telemetry, and a `v1.2.5` GB10 cuBLASLt plan-cache seed.
+- **Looped-Qwen3.8-Flash-Next v3 & `LoopCD` (Issue #18):**
+  - `--loop-adapter <DIR|.safetensors>` loads `ckpt_final.json` **`version = 3`** (`arch = "qwen4_exp"`, `mode = "gated_workspace"`) latent-looping adapters: a core layer span `[core_start, core_end)` re-run for `--loop-passes T` (`1..=num_passes`, `2..=8`), per-pass conditioning, per-pass LoRA adapters (`lora_rank <= 32`, `lora_alpha`) plus optional coda LoRA layers, and optional DFlash bridge taps.
+  - `--loop-cd-weight ω` enables `LoopCD` contrastive decoding: `ATLAS_LOOP_CD_MODE=hidden` (default; outlier-masked contrast on the `4·H` residual before the coda) or `logits` (`(1 + ω)·logits_T − ω·logits_ref`), referenced against the penultimate (`prev`) or first (`first`) pass per `ckpt_final.json`. Container launcher: `FLUX_LOOP_ADAPTER`, `FLUX_LOOP_PASSES`, `FLUX_LOOP_CD_WEIGHT`.
+- **Security, Supply Chain & Airgapped Provenance:**
+  - New `repro-kit/scripts/audit_zero_prebuilt_kernels.py` (zero `.cubin`/`.fatbin`/`.ptx`/`.o`/`.a`/`.so` blobs, by extension and magic header) and `repro-kit/scripts/audit_supply_chain_and_backdoors.py` (Trojan-Source bidi, reverse-shell/miner/obfuscated payloads, `Cargo.lock` crates.io + SHA-256 provenance, Dockerfile digest pinning, `build.rs` network safety).
+  - `docker/gb10/Dockerfile.offline` + `repro-kit/scripts/build_offline_airgapped.sh`: `--network=none` / `unshare -rn` source builds against a vendored, checksummed crate bundle, with zero `apt-get`, zero `git fetch`, and an in-builder fail-closed blob scan.
+  - Hardening: warn on group/world-readable auth token files, validated `FLUX_RECIPES_REPO` slugs, remote recipe fetch disabled under `HF_HUB_OFFLINE` / `TRANSFORMERS_OFFLINE`, and loopback-only (`127.0.0.1`) port publishing in the Dockerfile examples.
+- **Serving & Accuracy (`feat/prod-quality-v125`):** unconstrained `tool_choice=auto`, clean multi-turn `<think>` handling, L2 persistent NVMe hybrid prefix-snapshot cache (`--prefix-cache-dir`), Turbo2 paged decode + Turbo8 high-precision tier + WHT-INT4 swap compression, clean-room SphereIndex sparse decode with 128-token block-sparse prefill, W4A4 prefill min-rows accuracy floor, zero-VRAM 1-hop successor co-fetch for QSA/DSA, `INT8-B32` `lm_head`, and a `/version` endpoint.
+- **Dependencies:** folded in Dependabot PRs #12–#17 (Rust minor/patch group, `toml 1.2.3`, `criterion 0.8.2`, `base64 0.23.1`, GitHub Actions bumps).
+
+---
+
 ## [v1.2.4] — 2026-12-02 (Clean-Room GB10 9,111 tok/s 16K Cold Prefill — Waves 25–30)
 
 - **Certified `9,111 tok/s` `lil-bench v0.7.9` 16K Cold Prefill on `1× NVIDIA GB10` (`sm_121a`, Zero External `.o`, `ATLAS_QWEN4_PREFILL_ATTN_FI=0`):**

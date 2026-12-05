@@ -1,0 +1,112 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 600" width="1160" height="600" role="img" aria-label="Qwen4-35B-A3B on one NVIDIA GB10: tri-precision cold prefill and decode benchmarks">
+  <rect x="2" y="2" width="1156" height="596" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="2"/>
+  <text x="36" y="38" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="800" fill="#F0F6FC">Qwen4-35B-A3B on 1× NVIDIA DGX Spark (GB10, sm_121a)</text>
+  <text x="36" y="60" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" fill="#8B949E">128 GiB LPDDR5X @ 273 GB/s · Flux Engine v1.2.6 · lil-bench v0.7.9 HTTP E2E · cold, prefix cache off</text>
+  <rect x="36" y="80" width="700" height="470" rx="12" fill="#0b0f15" stroke="#21262d" stroke-width="1.4"/>
+  <text x="52" y="108" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#34D399">Cold Prefill (tok/s) — linear BF16 → FP8 → NVFP4 scaling</text>
+  <line x1="52" y1="118" x2="720" y2="118" stroke="#21262d" stroke-width="1"/>
+  <rect x="52" y="130" width="12" height="12" rx="2" fill="#34D399"/>
+  <text x="70" y="140" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">NVFP4 + DFlash2</text>
+  <rect x="204.0" y="130" width="12" height="12" rx="2" fill="#38BDF8"/>
+  <text x="222.0" y="140" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">FP8 + DFlash2</text>
+  <rect x="341.6" y="130" width="12" height="12" rx="2" fill="#C084FC"/>
+  <text x="359.6" y="140" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">BF16 tier</text>
+  <line x1="100" y1="492.0" x2="704" y2="492.0" stroke="#1f2630" stroke-width="1"/>
+  <text x="92" y="496.0" text-anchor="end" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#6E7681">0</text>
+  <line x1="100" y1="435.3" x2="704" y2="435.3" stroke="#1f2630" stroke-width="1"/>
+  <text x="92" y="439.3" text-anchor="end" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#6E7681">3,000</text>
+  <line x1="100" y1="378.7" x2="704" y2="378.7" stroke="#1f2630" stroke-width="1"/>
+  <text x="92" y="382.7" text-anchor="end" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#6E7681">6,000</text>
+  <line x1="100" y1="322.0" x2="704" y2="322.0" stroke="#1f2630" stroke-width="1"/>
+  <text x="92" y="326.0" text-anchor="end" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#6E7681">9,000</text>
+  <line x1="100" y1="265.3" x2="704" y2="265.3" stroke="#1f2630" stroke-width="1"/>
+  <text x="92" y="269.3" text-anchor="end" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#6E7681">12,000</text>
+  <line x1="100" y1="208.7" x2="704" y2="208.7" stroke="#1f2630" stroke-width="1"/>
+  <text x="92" y="212.7" text-anchor="end" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#6E7681">15,000</text>
+  <line x1="100" y1="152.0" x2="704" y2="152.0" stroke="#1f2630" stroke-width="1"/>
+  <text x="92" y="156.0" text-anchor="end" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#6E7681">18,000</text>
+  <rect x="107.3" y="251.3" width="26" height="240.7" rx="3" fill="#34D399" opacity="0.92"/>
+  <text x="120.3" y="246.3" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">12.7K</text>
+  <rect x="137.3" y="296.8" width="26" height="195.2" rx="3" fill="#38BDF8" opacity="0.92"/>
+  <text x="150.3" y="291.8" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">10.3K</text>
+  <rect x="167.3" y="355.8" width="26" height="136.2" rx="3" fill="#C084FC" opacity="0.92"/>
+  <text x="180.3" y="350.8" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">7.2K</text>
+  <text x="150.3" y="510" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">4K</text>
+  <rect x="208.0" y="210.5" width="26" height="281.5" rx="3" fill="#34D399" opacity="0.92"/>
+  <text x="221.0" y="205.5" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">14.9K</text>
+  <rect x="238.0" y="276.3" width="26" height="215.7" rx="3" fill="#38BDF8" opacity="0.92"/>
+  <text x="251.0" y="271.3" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">11.4K</text>
+  <rect x="268.0" y="350.1" width="26" height="141.9" rx="3" fill="#C084FC" opacity="0.92"/>
+  <text x="281.0" y="345.1" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">7.5K</text>
+  <text x="251.0" y="510" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">8K</text>
+  <rect x="308.7" y="193.2" width="26" height="298.8" rx="3" fill="#34D399" opacity="0.92"/>
+  <text x="321.7" y="188.2" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">15.8K</text>
+  <rect x="338.7" y="265.2" width="26" height="226.8" rx="3" fill="#38BDF8" opacity="0.92"/>
+  <text x="351.7" y="260.2" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">12.0K</text>
+  <rect x="368.7" y="347.4" width="26" height="144.6" rx="3" fill="#C084FC" opacity="0.92"/>
+  <text x="381.7" y="342.4" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">7.7K</text>
+  <text x="351.7" y="510" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">16K</text>
+  <rect x="409.3" y="209.3" width="26" height="282.7" rx="3" fill="#34D399" opacity="0.92"/>
+  <text x="422.3" y="204.3" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">15.0K</text>
+  <rect x="439.3" y="273.6" width="26" height="218.4" rx="3" fill="#38BDF8" opacity="0.92"/>
+  <text x="452.3" y="268.6" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">11.6K</text>
+  <rect x="469.3" y="349.0" width="26" height="143.0" rx="3" fill="#C084FC" opacity="0.92"/>
+  <text x="482.3" y="344.0" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">7.6K</text>
+  <text x="452.3" y="510" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">32K</text>
+  <rect x="510.0" y="225.8" width="26" height="266.2" rx="3" fill="#34D399" opacity="0.92"/>
+  <text x="523.0" y="220.8" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">14.1K</text>
+  <rect x="540.0" y="282.5" width="26" height="209.5" rx="3" fill="#38BDF8" opacity="0.92"/>
+  <text x="553.0" y="277.5" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">11.1K</text>
+  <rect x="570.0" y="353.0" width="26" height="139.0" rx="3" fill="#C084FC" opacity="0.92"/>
+  <text x="583.0" y="348.0" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">7.4K</text>
+  <text x="553.0" y="510" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">64K</text>
+  <rect x="610.7" y="258.3" width="26" height="233.7" rx="3" fill="#34D399" opacity="0.92"/>
+  <text x="623.7" y="253.3" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="8.6" font-weight="700" fill="#E6EDF3">12.4K</text>
+  <text x="653.7" y="486" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="9" fill="#6E7681">—</text>
+  <text x="683.7" y="486" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="9" fill="#6E7681">—</text>
+  <text x="653.7" y="510" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">128K</text>
+  <line x1="341.3" y1="181.8" x2="398.0" y2="181.8" stroke="#FBBF24" stroke-width="2" stroke-dasharray="5 3"/>
+  <text x="373.8" y="175.8" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="800" fill="#FBBF24">16,425 peak · 0.99 s</text>
+  <text x="52" y="536" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#8B949E">16K: 7,654 (BF16) → 12,008 (FP8, 1.57×) → 15,821 / 16,425 (NVFP4, 2.07×–2.15×) · — = not measured (UMA cap)</text>
+  <rect x="752" y="80" width="372" height="470" rx="12" fill="#0b0f15" stroke="#21262d" stroke-width="1.4"/>
+  <text x="768" y="108" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#38BDF8">Decode, Concurrency &amp; Cold Boot</text>
+  <line x1="768" y1="118" x2="1108" y2="118" stroke="#21262d" stroke-width="1"/>
+  <text x="768" y="142" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">DFlash2 peak (C=1)</text>
+  <rect x="768" y="148" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="148" width="226.8" height="16" rx="4" fill="#34D399" opacity="0.92"/>
+  <text x="1002.8" y="160" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">203.8 tok/s</text>
+  <text x="768" y="186" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">SGLang DFlash2 peak</text>
+  <rect x="768" y="192" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="192" width="204.4" height="16" rx="4" fill="#6E7681" opacity="0.92"/>
+  <text x="980.4" y="204" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">183.7 tok/s</text>
+  <text x="768" y="230" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">coding-peak NVFP4 (mean/pk)</text>
+  <rect x="768" y="236" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="236" width="164.1" height="16" rx="4" fill="#34D399" opacity="0.92"/>
+  <text x="940.1" y="248" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">140.9 / 147.5–153.5</text>
+  <text x="768" y="274" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">coding-peak FP8 (mean/pk)</text>
+  <rect x="768" y="280" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="280" width="152.6" height="16" rx="4" fill="#38BDF8" opacity="0.92"/>
+  <text x="928.6" y="292" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">133.5 / 137.1–143.6</text>
+  <text x="768" y="318" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">coding-peak BF16 (mean/pk)</text>
+  <rect x="768" y="324" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="324" width="108.9" height="16" rx="4" fill="#C084FC" opacity="0.92"/>
+  <text x="884.9" y="336" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">95.5 / 97.9 tok/s</text>
+  <text x="768" y="362" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">Native-MTP C=32</text>
+  <rect x="768" y="368" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="368" width="231.5" height="16" rx="4" fill="#FBBF24" opacity="0.92"/>
+  <text x="1007.5" y="380" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">756.5 tok/s</text>
+  <text x="768" y="406" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">Native-MTP C=32 @8k</text>
+  <rect x="768" y="412" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="412" width="170.7" height="16" rx="4" fill="#F59E0B" opacity="0.92"/>
+  <text x="946.7" y="424" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">557.7 tok/s</text>
+  <text x="768" y="450" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">spark boot NVFP4 43 GiB (lower=better)</text>
+  <rect x="768" y="456" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="456" width="142.6" height="16" rx="4" fill="#34D399" opacity="0.92"/>
+  <text x="918.6" y="468" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">12.22–12.23 s</text>
+  <text x="768" y="494" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.8" font-weight="700" fill="#C9D1D9">spark boot FP8 / BF16 56 GiB</text>
+  <rect x="768" y="500" width="340" height="16" rx="4" fill="#161b22"/>
+  <rect x="768" y="500" width="221.3" height="16" rx="4" fill="#C084FC" opacity="0.92"/>
+  <text x="997.3" y="512" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">16.60 s / 18.98 s</text>
+  <text x="768" y="536" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#8B949E">DFlash2 ON/OFF 154.5 / 155.2 · +13% mean vs SGLang</text>
+  <text x="36" y="578" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" fill="#6E7681">30 GDN + 10 QSA layers · 256 experts top-8 · H=2048 · NVFP4 W4A4 MoE · FP8 compact W4A8 MoE · BF16 16-bit Tensor-Core tier · github.com/TheApathy/flux-engine</text>
+</svg>

@@ -18,15 +18,19 @@
   <a href="LICENSE"><img alt="License: AGPL-3.0-only" src="https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square"></a>
 </p>
 
+<p align="center">
+  <a href="#qwen4-35b-a3b"><img src="assets/qwen4-35b-gb10-hero.png" alt="Flux Engine V1.2.6 — Qwen4-35B-A3B on one NVIDIA DGX Spark (GB10): 16,425 tok/s NVFP4 16K cold prefill (0.99 s), 756.5 tok/s C=32 decode, 203.8 tok/s DFlash2 peak (153.5 lil-bench), 12.2 s boot; FP8 12,008 / 143.6 tok/s, BF16 7,654 / 97.9 tok/s" width="880" /></a>
+</p>
+
 ---
 
 ## Overview
 
-**Flux Engine** (`v1.0.3`, `AGPL-3.0-only`) is an independently maintained Rust + CUDA/PTX LLM inference engine built on [`MonumentalSystems/atlas`](https://github.com/MonumentalSystems/atlas) and [`Avarok-Cybersecurity/atlas`](https://github.com/Avarok-Cybersecurity/atlas) via [`TheApathy/apathy-atlas`](https://github.com/TheApathy/apathy-atlas).
+**Flux Engine** (`v1.2.6`, `AGPL-3.0-only`) is an independently maintained Rust + CUDA/PTX LLM inference engine built on [`MonumentalSystems/atlas`](https://github.com/MonumentalSystems/atlas) and [`Avarok-Cybersecurity/atlas`](https://github.com/Avarok-Cybersecurity/atlas) via [`TheApathy/apathy-atlas`](https://github.com/TheApathy/apathy-atlas).
 
 - **Native Rust + Blackwell CUDA/PTX:** Single native inference binary (`flux-server` has zero Python runtime dependency; optional container launcher `flux-autodetect`, PLE repacker, and benchmark harnesses use Python 3). Compiles target-specific kernels with static dispatch for **GB10 (`sm_121a`, 128 GB UMA)**, discrete **SM120** (RTX 50-series / RTX PRO 5000 & 6000), Phase-A **SM103**, and experimental Apple Silicon **Metal**.
 - **Drop-In Serving & Operations:** OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and Ollama model-discovery (`/api/tags`, `/api/show`) endpoints with SSE streaming, continuous batching, lossless greedy speculative verification (`MTP` / `DFlash2` on BF16 KV), radix prefix caching, structured JSON/EBNF output (`xgrammar`), Prometheus `/metrics`, Ratatui TUI, and Web UI.
-- **Multi-Model Coverage:** `Qwen3.8-Flash-Next`, `Qwen3.8-27B`, `DeepSeek-V4.1`, `GLM-5.3-Flash`, `Gemma-4`, `Qwen3.6-35B-A3B`, `Qwen3.5`, `Mistral-Small-4`, `MiniMax-M2.7`, and `Nemotron-3` ([`docs/compatibility/model-matrix.yaml`](docs/compatibility/model-matrix.yaml)).
+- **Multi-Model Coverage:** `Qwen4-35B-A3B`, `Qwen3.8-Flash-Next`, `Looped-Qwen3.8-Flash-Next` (`LoopCD`), `Qwen3.8-27B`, `DeepSeek-V4.1`, `GLM-5.3-Flash`, `Gemma-4`, `Qwen3.6-35B-A3B`, `Qwen3.5`, `Mistral-Small-4`, `MiniMax-M2.7`, and `Nemotron-3` ([`docs/compatibility/model-matrix.yaml`](docs/compatibility/model-matrix.yaml)).
 - **Formally Checked & Signed Supply Chain:** 19 Z3 SMT symbolic model proofs (UNSAT), a 99,596-state Python TLA+-style BFS scheduler model checker, a CI zero-spill PTX/SASS gate on 28 flagship kernels (`21 sm_121a` + `7 sm_120a`), SSH-signed commits/tags, SLSA Build L3 provenance on source releases, keyless Cosign + Rekor & GitHub Artifact Attestations on GHCR containers, and deterministic SPDX 2.3 SBOMs ([`SIGNING.md`](SIGNING.md)).
 
 ## Documentation & Navigation
@@ -38,15 +42,65 @@
 | **Benchmarks & Specs** | [Profile Tables](#why-the-defaults-are-baked-in) · [`repro-kit/`](repro-kit/README.md) · [`BENCHMARK_VERIFICATION.md`](docs/verification/BENCHMARK_VERIFICATION.md) · [`ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`docs/KERNEL-PROFILE.md`](docs/KERNEL-PROFILE.md) |
 | **Engineering & Security** | [`AGENTS.md`](AGENTS.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) · [`SIGNING.md`](SIGNING.md) · [`.github/SECURITY.md`](.github/SECURITY.md) · [`CHANGELOG.md`](CHANGELOG.md) · [`CREDITS.md`](CREDITS.md) |
 
-## Qualified Performance (`v1.0.3` — `GB10` & Discrete `SM120`)
+## Qualified Performance (`v1.2.6` — `GB10` & Discrete `SM120`)
 
 | Hardware / Model | Measured Result | Verification |
 |---|---|---|
+| **GB10 (`sm_121a`) · `Qwen4-35B-A3B`** (`35B` / `3B` active, `NVFP4` · `FP8` · `BF16`) — `v1.2.6` | **15,821 tok/s** `16K` cold prefill (`1.02 s`, `NVFP4 + DFlash2`; **16,069–16,425** w/o `DFlash2`, `0.99 s`) · **12,371** @ `128K` (**12,530–13,056** w/o `DFlash2`) · **203.8 tok/s** `DFlash2` peak (`140.9 / 147.5–153.5` `--coding-peak`) · **756.5 tok/s** `C=32` Native-MTP · **12.22–12.23 s** `spark` boot (`12.64 s` E2E) | Linear tri-precision prefill **7,654 → 12,008 → 15,821 / 16,425 tok/s** (`BF16 → FP8 → NVFP4`) & `--coding-peak` **95.5 → 133.5 → 140.9 tok/s**; `16K` needle PASS (`1.78 s`); see [Qwen4-35B-A3B](#qwen4-35b-a3b) |
 | **GB10 (`sm_121a`) · `Qwen3.8-Flash-Next-NVFP4`** (`125B + 51B` PLE, `6B` active) — Prefill | **6,501 tok/s** (`16K` peak) · **6,359** (`32K`) · **5,937** (`128K`) · **5,525** (`255K`) · **12,056** warm 8K cache | `w16384` default (peak prefill uses local `fi_gdn` AOT); interactive `w4096` delivers **4,991–5,448 tok/s** (`>= 9.7 GiB` free UMA) |
 | **GB10 (`sm_121a`) · `Qwen3.8-Flash-Next-NVFP4`** — Speculative Decode | **91.3 tok/s** (`K=5` MTP code) · **113.4** (`DFlash2 W=8` arith, **89.1** code, **86.1** math) · **43.1** (`K=1` oracle) · **580.7** (`C=8` `K=5`) | `0` greedy token divergence vs `K=1` (BF16 KV); **97.27%** GSM8K (`1,283/1,319`, plain `K=1`); **5/5 PASS** `262K` & `136.5K` needle |
 | **GB10 (`sm_121a`) · `Qwen3.8-27B-NVFP4`** (dense hybrid + `DFlash` / `DFlash2`) | **81.1 tok/s** (`DFlash2` arith) · **64.0** (`DFlash γ=15`, `BF16` KV) · **72.4** (`FP8` KV, lossy) · **172.6** (`C=8` hoisted) | Prefill **1,773 tok/s** (`2K`) / **1,636 tok/s** (`8K`); BF16-KV `DFlash γ=15`: `5/5` bit-identical repeat determinism |
 | **SM120 (`1× RTX PRO 6000 WS`, `600 W`) · `Qwen3.8-Flash-Next-NVFP4`** | **30,869** srv / **30,102** cli `16K` W4A8 (**34,308** opt-in W4A4) · **661** `C=1` arith (**678** opt-in NVFP4 `lm_head`; **370** code) · **3,406** `C=64` steady (**2,024** wall; **3,687** `C=16` arith wall) | **`1M` YaRN4: 3/3 PASS** (`1,011,019` tok in `82.1 s`, `12,319 tok/s`); `1.46M–2.30M` NVFP4 KV pool (peak prefill uses local `fi_gdn` AOT) |
 | **SM120 (`1× RTX PRO 6000 WS`, `600 W`) · `Qwen3.8-27B-NVFP4`** | **16,248** srv / **15,727** cli `8K` prefill · **497.1** `C=1` arith (**300.0** code) · **1,073.8** `C=8` arith wall (**711.4** mixed) · **1,974.8** `C=64` plain steady (**1,479.8** wall) | `C=1` edit **312.3**; `C=64` plain steady at `454 W` · [full profile tables](#why-the-defaults-are-baked-in) |
+
+Rows below the `Qwen4-35B-A3B` row are `v1.0.3` measurements, kept for reference.
+
+<a id="qwen4-35b-a3b"></a>
+
+## Flagship: `Qwen4-35B-A3B` on One DGX Spark (`v1.2.6`)
+
+Measured end-to-end over HTTP (`lil-bench v0.7.9`, cold, prefix cache off) on **`1× NVIDIA DGX Spark`** (`GB10`, `sm_121a`, 128 GiB LPDDR5X @ 273 GB/s). `Qwen4-35B-A3B` has 40 layers (30 Gated-DeltaNet linear-attention + 10 QSA full-attention, `H=2048`, 256 routed experts top-8 + shared expert, hyper-connections, PLE n-gram table, built-in MTP). The same checkpoint family runs at all three precisions, and prefill scales roughly linearly with weight width:
+
+| Precision | Launch | 16K Cold Prefill (`tok/s`) | vs `BF16` | `lil-bench --coding-peak` (5× 2K, mean / peak `tok/s`) | `spark` / E2E Boot |
+|---|---|---:|---:|---:|---:|
+| **`BF16`** prefill compute (16-bit Tensor-Core tier + genuine `BF16` LM-head `INT8_BLOCK32=0`) | `FLUX_PRECISION=bf16` on the 56 GiB 33-shard checkpoint | **7,654** (`2.12 s` TTFT) | `1.00×` | **95.5 / 97.9** † | **18.98 s** (`19.61 s`) |
+| **`FP8`** + `DFlash2` (56 GiB, 33 shards) | `Qwen/Qwen4-35B-A3B-FP8` (default tier) | **12,008** (`1.35 s` TTFT) | `1.57×` | **133.5 / 137.1–143.6** | **16.60 s** (`17.23 s`) |
+| **`NVFP4`** + `DFlash2` / `NVFP4` (43 GiB) | `Qwen4-35B-A3B-NVFP4` (ModelOpt) | **15,821** (`1.02 s`, `DFlash2`) / **16,069–16,425** (`0.99 s` peak) | `2.07×–2.15×` | **140.9 / 147.5–153.5** | **12.22–12.23 s** (`12.64 s`) |
+
+† `BF16`-tier decode was measured with Native-MTP and genuine `BF16` target `lm_head` (`ATLAS_LM_HEAD_INT8_BLOCK32=0`). Speculative verify still runs the `NVFP4` GDN, attention, router and shared-expert decode arms; fully 16-bit decode arms are honored only at `C=1` with speculation off.
+
+- **Cold prefill sweep (`4K → 128K`, `lil-bench v0.7.9`):**
+  - `NVFP4 + DFlash2`: **12,744** (`4K`) · **14,903** (`8K`) · **15,821** (`16K`) · **14,969** (`32K`) · **14,093** (`64K`) · **12,371 tok/s** (`128K`); without `DFlash2`: **13,409** (`4K`) · **15,265** (`8K`) · **16,069–16,425** (`16K`, `0.99 s`) · **15,239** (`32K`) · **14,292** (`64K`) · **12,530–13,056 tok/s** (`128K`). `16K` needle PASS (`1.78 s`).
+  - `FP8 + DFlash2`: **10,335** (`4K`) · **11,417** (`8K`) · **12,008** (`16K`) · **11,561** (`32K`) · **11,090 tok/s** (`64K`).
+  - `BF16` (`FLUX_PRECISION=bf16`): **7,210** (`4K`) · **7,515** (`8K`) · **7,654** (`16K`) · **7,568** (`32K`) · **7,360 tok/s** (`64K`).
+- **Auto-paired `DFlash2` decode** (`Qwen4LayerAttnHc` + TC ring capture + Gumbel sampling + adaptive `GammaDownshift`): **154.5** (`ON`) / **155.2** (`OFF`) / **203.8 tok/s** peak (`77.4 tok/s` mean sustained filler across `0..128K`). SGLang on the same host measures **136.7 / 136.9 / 183.7 tok/s** (Flux: `+13%` mean, `+11%` peak).
+- **Native-MTP concurrency (`C=1..32`)**, cross-sequence batched verify with CUDA graphs: **756.5 tok/s** at `C=32` (`ctx=0`) and **557.7 tok/s** at `ctx=8k`, `8.72×` over `C=1`.
+- **Cold & warm boot:** `AllocAheadPool` + eager `360`-group `RoutedBackingLoad` streaming over the `8 MiB` `O_DIRECT` zero-copy ring keeps `NVFP4` cold and warm boots flat at **12.22–12.38 s** `spark` (**12.64–12.81 s** E2E, `39.1–39.7 GiB` `MemAvailable`, eliminating the `22.9 s` warm-boot spike); `BF16`/`FP8` checkpoints reuse `LayerFp8Scratch`.
+
+<p align="center">
+  <img src="assets/qwen4-35b-gb10-benchmarks.svg" alt="Qwen4-35B-A3B on one NVIDIA GB10: BF16 / FP8 / NVFP4 cold prefill from 4K to 128K, DFlash2 and coding-peak decode, C=32 Native-MTP concurrency, and cold boot (v1.2.6)" width="880" />
+</p>
+
+```bash
+# Qwen4-35B-A3B on GB10: auto-detects NVFP4 / FP8 and auto-pairs a qualified DFlash2
+# companion found under /models (FLUX_DRAFT_MODEL makes the choice explicit)
+docker run --rm --gpus all --ipc=host \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  -p 127.0.0.1:8899:8899 \
+  -v "$MODELS_ROOT:/models:ro" \
+  -e FLUX_MODEL=/models/Qwen4-35B-A3B-NVFP4 \
+  -e FLUX_DRAFT_MODEL=/models/Qwen4-35B-A3B-DFlash2 \
+  ghcr.io/theapathy/flux-engine:v1.2.6-gb10
+
+# BF16 upper-bound compute tier on the same host (FP8 checkpoint, 16-bit Tensor Cores)
+docker run --rm --gpus all --ipc=host \
+  --ulimit memlock=-1 --ulimit stack=67108864 \
+  -p 127.0.0.1:8899:8899 \
+  -v "$MODELS_ROOT:/models:ro" \
+  -e FLUX_MODEL=/models/Qwen4-35B-A3B-FP8 \
+  -e FLUX_PRECISION=bf16 \
+  ghcr.io/theapathy/flux-engine:v1.2.6-gb10
+```
 
 <a id="serve-it-now"></a>
 
@@ -54,7 +108,7 @@
 
 ### 1. Run with Docker (GHCR)
 
-Mount your local models directory at `/models` — the entrypoint auto-detects the checkpoint architecture, quantization config, PLE shards, vision towers, and companion `DFlash2`/`MTP` drafters. Official signed multi-arch images (`:v1.0.3` / `:latest`) resolve automatically to **GB10 (`linux/arm64`, `:v1.0.3-gb10`)** and **SM120 (`linux/amd64`, `:v1.0.3-sm120`)**, with statically compiled FlashInfer FA2 prefill and tuned deterministic recipes built in. *(Pure-source GHCR builds fall back cleanly to the native CUDA GDN prefill path; for peak FlashInfer GDN AOT prefill throughput, see [`crates/spark-model/csrc/fi_gdn/NOTICE`](crates/spark-model/csrc/fi_gdn/NOTICE).)*
+Mount your local models directory at `/models` — the entrypoint auto-detects the checkpoint architecture, quantization config, PLE shards, vision towers, and companion `DFlash2`/`MTP` drafters. Official signed multi-arch images (`:v1.2.6` / `:latest`) resolve automatically to **GB10 (`linux/arm64`, `:v1.2.6-gb10`)** and **SM120 (`linux/amd64`, `:v1.2.6-sm120`)**, with statically compiled FlashInfer FA2 prefill and tuned deterministic recipes built in. *(Pure-source GHCR builds fall back cleanly to the native CUDA GDN prefill path; for peak FlashInfer GDN AOT prefill throughput, see [`crates/spark-model/csrc/fi_gdn/NOTICE`](crates/spark-model/csrc/fi_gdn/NOTICE).)*
 
 ```bash
 # NVIDIA GB10 / DGX Spark (linux/arm64) — auto-detects model & recipe under /models
@@ -62,14 +116,14 @@ docker run --rm --gpus all --ipc=host \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -p 127.0.0.1:8899:8899 \
   -v "$MODELS_ROOT:/models:ro" \
-  ghcr.io/theapathy/flux-engine:v1.0.3-gb10
+  ghcr.io/theapathy/flux-engine:v1.2.6-gb10
 
 # Discrete Blackwell SM120 (RTX 5090 / RTX PRO 6000, linux/amd64)
 docker run --rm --gpus all --ipc=host \
   --ulimit memlock=-1 --ulimit stack=67108864 \
   -p 127.0.0.1:8899:8899 \
   -v "$MODELS_ROOT:/models:ro" \
-  ghcr.io/theapathy/flux-engine:v1.0.3-sm120
+  ghcr.io/theapathy/flux-engine:v1.2.6-sm120
 ```
 
 Verify the running server:
@@ -89,7 +143,7 @@ docker run --rm --gpus all --ipc=host \
   -p 127.0.0.1:8899:8899 \
   -v "$MODELS_ROOT:/models:ro" \
   -e FLUX_CONCURRENCY=16 \
-  ghcr.io/theapathy/flux-engine:v1.0.3-gb10
+  ghcr.io/theapathy/flux-engine:v1.2.6-gb10
 
 # Serve a specific checkpoint with an explicit companion drafter
 docker run --rm --gpus all --ipc=host \
@@ -111,14 +165,14 @@ docker run --rm --gpus all -v "$MODELS_ROOT:/models:ro" \
 > **One-time PLE offload preparation for `JMNI-Labs/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid`:** Upstream Flash-Next checkpoints ship with resident `ple_embed_tokens` (~99 GiB full checkpoint on disk, of which ~25 GiB is PLE). On single `96 GB` SM120 or `128 GB` GB10 hosts, materialize the `ple-offload/` NVFP4 passthrough shards in `<45 s` once before first serve:
 > ```bash
 > docker run --rm -v "$MODELS_ROOT:/models" --entrypoint /usr/local/bin/repack-ple \
->   ghcr.io/theapathy/flux-engine:v1.0.3 --mode offload --source /models/Qwen3.8-Flash-Next-NVFP4
+>   ghcr.io/theapathy/flux-engine:v1.2.6 --mode offload --source /models/Qwen3.8-Flash-Next-NVFP4
 > ```
 > To eliminate cloud/loopback disk IOPS during prefill on discrete SM120 hosts, pass `--shm-size=32g -e FLUX_PLE_RAM_STAGE=1` to stage `ple-offload/` into `/dev/shm`.
 
 </details>
 
 <details>
-<summary><b>Container environment variables</b> (<code>FLUX_*</code> reference — 17 options)</summary>
+<summary><b>Container environment variables</b> (<code>FLUX_*</code> reference — 21 options)</summary>
 
 | Environment Variable | Default | Purpose |
 |---|---|---|
@@ -139,6 +193,10 @@ docker run --rm --gpus all -v "$MODELS_ROOT:/models:ro" \
 | `FLUX_CPU_AFFINITY` | unset (`5-9,15-19` in multi-Spark cluster recipes) | CPU core pinning mask applied via `os.sched_setaffinity` |
 | `FLUX_PLE_RAM_STAGE` | `0` *(opt-in)* | Stage `ple-offload/` shards into `/dev/shm` `tmpfs` (`--shm-size=32g` required) |
 | `FLUX_PLE_RAM_DIR` | `/dev/shm/flux-ple-offload` | Base `tmpfs` directory for `--ple-ram` / `FLUX_PLE_RAM_STAGE=1` |
+| `FLUX_PRECISION` | unset *(checkpoint quantization)* | `bf16` selects the 16-bit BF16 upper-bound compute tier (`Qwen4-35B-A3B`), with no FP8/FP4 activation quantization |
+| `FLUX_LOOP_ADAPTER` | unset | `Looped-Qwen3.8-Flash-Next` v3 adapter directory or `.safetensors` (`--loop-adapter`) |
+| `FLUX_LOOP_PASSES` | adapter `num_passes` | Latent core passes `T` (`--loop-passes`, `1..=num_passes`) |
+| `FLUX_LOOP_CD_WEIGHT` | adapter `loop_cd_omega` | `LoopCD` contrast weight `ω` (`--loop-cd-weight`; `0` disables, `> 0` requires `T >= 2`) |
 
 See [`FLAGS.md`](docs/FLAGS.md), [`docs/CONTAINER_GUIDE.md`](docs/CONTAINER_GUIDE.md), and [`docs/OPERATOR-GUIDE.md`](docs/OPERATOR-GUIDE.md) for the complete CLI and environment reference.
 
@@ -160,7 +218,7 @@ docker run --rm --gpus all --ipc=host \
   --ulimit memlock=-1 \
   -v "$PWD/results:/results" \
   -v "$MODELS_ROOT:/models:ro" \
-  ghcr.io/theapathy/flux-engine:v1.0.3-gb10 \
+  ghcr.io/theapathy/flux-engine:v1.2.6-gb10 \
   bench run \
     --config /opt/flux/repro-kit/benchmark-config.yaml \
     --output /results/results.json
@@ -315,7 +373,7 @@ match `K=1` non-speculative greedy decode **2,560 / 2,560 tokens bit-for-bit**.
 | Operator quickstart, build gotchas, OpenAI query examples, and GB10 UMA guide | [`docs/OPERATOR-GUIDE.md`](docs/OPERATOR-GUIDE.md) · [`docs/README.md`](docs/README.md) |
 | HTTP API matrix (`OpenAI`, `Anthropic`, `Ollama`) & Claude Code / agent setup | [`docs/API.md`](docs/API.md) · [`docs/CLAUDE_CODE.md`](docs/CLAUDE_CODE.md) · [`llms.txt`](llms.txt) |
 | Contributor & coding-agent guide (`CLAUDE.md`) | [`CLAUDE.md`](CLAUDE.md) · [`CONTRIBUTING.md`](CONTRIBUTING.md) |
-| Universal container guide (`ghcr.io/theapathy/flux-engine:v1.0.3`) & auto-detection | [`docs/CONTAINER_GUIDE.md`](docs/CONTAINER_GUIDE.md) |
+| Universal container guide (`ghcr.io/theapathy/flux-engine:v1.2.6`) & auto-detection | [`docs/CONTAINER_GUIDE.md`](docs/CONTAINER_GUIDE.md) |
 | Benchmark methodology, roofline physics & quality-gate verification | [`docs/verification/`](docs/verification/README.md) · [`BENCHMARK_VERIFICATION.md`](docs/verification/BENCHMARK_VERIFICATION.md) |
 | Turnkey `local-inference-lab/llm-inference-bench` (`v0.7.9`) runner & reference reports | [`bench/llm-inference-bench/`](bench/llm-inference-bench/) & [`bench/llm-inference-bench/README.md`](bench/llm-inference-bench/README.md) |
 | Engine card, model card, & kernel profile (`1,348 ms/8K`) | [`ENGINE-CARD.md`](docs/ENGINE-CARD.md) · [`MODEL-CARD.md`](docs/MODEL-CARD.md) · [`docs/KERNEL-PROFILE.md`](docs/KERNEL-PROFILE.md) |
@@ -479,6 +537,7 @@ Every model below runs on NVIDIA GB10 (`sm_121a`) with hand-tuned
 
 | Family | Model | Checkpoint / HuggingFace ID | Params / Active | Architecture |
 |---|---|---|---:|---|
+| **Qwen4** | **Qwen4-35B-A3B** (`NVFP4` / `FP8` / `BF16` compute) | `Qwen/Qwen4-35B-A3B-FP8` / ModelOpt `Qwen4-35B-A3B-NVFP4` *(+ `Qwen4-35B-A3B-DFlash2`)* | 35B / 3B | 30 GDN + 10 QSA, 256-expert top-8 MoE + shared expert, hyper-connections, PLE n-gram table, built-in MTP, auto-paired `DFlash2` |
 | **Qwen3.8-Flash-Next** | **Qwen3.8-Flash-Next-NVFP4** | `JMNI-Labs/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` / `Blackfrost-AI/CYBER-FROST-3.8-NVFP4-V2` / `nvidia/Qwen3.8-Flash-Next-NVFP4` *(+ `ple-offload/`)* | 125B+51B PLE / 6B | 36 GDN + 12 QSA + 512+1 MoE top-10 + 4-stream mHC + built-in `K=5` MTP |
 | **Qwen3.8** | **Qwen3.8-27B-NVFP4** | `nvidia/Qwen3.8-27B-NVFP4` *(+ `z-lab/Qwen3.8-27B-DFlash2`)* | 27B dense | 48 GDN + 16 GQA, dense FFN, MRoPE, `DFlash` / `DFlash2` speculative decode |
 | **DeepSeek-V4.1** | **DeepSeek-V4.1-Flash-Next** | `deepseek-ai/DeepSeek-V4.1-Flash-Next` (`deepseek_v41`) | 284B CB3 MoE / MLA | Multi-Head Latent Attention (`head_dim=512`, `qk_rope_head_dim=64`, `q_lora_rank=1280`, MQA `kv_heads=1`) + 384-expert CB3 MoE + Engram + DSpark |
@@ -508,6 +567,7 @@ Measured end-to-end through the HTTP API on a single NVIDIA GB10 (`sm_121a`,
 
 | Model | Mode / Recipe | Prefill (`tok/s`) | Decode (`tok/s`) | Notes |
 |---|---|---:|---:|---|
+| **Qwen4-35B-A3B** (`v1.2.6`) | `NVFP4` / `FP8` / `BF16` + `DFlash2` / Native-MTP | **15,821** @ 16K (`NVFP4+DFlash2`, **16,069–16,425** w/o `DFlash2`) \| **12,008** (`FP8`) \| **7,654** (`BF16`) \| **12,371–13,056** @ 128K | **203.8** (`DFlash2` peak, `154.5` mean) \| **140.9 / 147.5–153.5** (`--coding-peak`) \| **756.5** (`C=32`) | **12.22–12.23 s** `spark` boot (`12.64 s` E2E, `43 GiB` `NVFP4`); [details](#qwen4-35b-a3b) |
 | **Qwen3.8-Flash-Next-NVFP4** | `max-prefill` (`w16384`, `K=5` MTP / `DFlash2 W=8`) | **5,994** @ 8K \| **6,501** @ 16K \| **6,359** @ 32K \| **5,937** @ 128K | **91.3** (`K=5` code) \| **113.4** (`DFlash2` arith, **89.1** code, **86.1** math) \| **43.1** (`K=1` oracle) | Greedy verify `0-ULP` vs `K=1` (BF16 KV); GSM8K `97.27%` (`1,283/1,319`, plain `K=1`); warm 8K cache `12,056 eff. tok/s` |
 | **Qwen3.8-Flash-Next-NVFP4** | `interactive` (`w4096`) | **5,448** @ 8K \| **5,327** @ 16K \| **5,063** @ 128K | **91.3** peak code (`62.6–64.0` mixed) | `5/5 >= 5,000 tok/s` (`8K..128K`), `>= 9,890 MiB` (`>= 9.7 GiB`) free UMA floor |
 | **Qwen3.8-Flash-Next-NVFP4** | Native Concurrency (`C=5 / C=8` batched `K=5`, `C=16` `DFlash2`) | — | **420.3** (`C=5` code) \| **580.7** (`C=8` `K=5`) \| **234.5** (`C=16` `DFlash2`) | `295.7 tok/s` (`C=5` prose), `85.5 tok/s` (`C=8` `K=1` QSA) |
@@ -612,6 +672,31 @@ DRAFT=/path/to/z-lab-Qwen3.8-27B-DFlash2 \
   --num-drafts 1 \
   --tool-call-parser qwen3_coder
 ```
+
+### Recipe E — `Looped-Qwen3.8-Flash-Next` v3 + `LoopCD` contrastive decoding (Issue #18)
+
+`--loop-adapter` loads a latent-looping adapter (`ckpt_final.safetensors` + `ckpt_final.json` with `"version": 3`, `"arch": "qwen4_exp"`, `"mode": "gated_workspace"`). The adapter re-runs a core layer span `[core_start, core_end)` for `T` passes (`--loop-passes`, `1..=num_passes`, at most `8`) with per-pass conditioning and LoRA adapters (plus optional coda LoRA layers). `--loop-cd-weight ω` turns on `LoopCD`, which contrasts the final pass against a reference pass (`prev` = `T-2` or `first` = pass `0`, set in `ckpt_final.json`). `ω = 0` disables the contrast, and any `ω > 0` needs `T >= 2`.
+
+```bash
+# Host binary: T=4 latent passes + LoopCD (omega = 0.5) on the hidden stream
+ATLAS_LOOP_CD_MODE=hidden \
+./target/release/flux-server serve /path/to/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid \
+  --loop-adapter /path/to/looped-qwen3.8-flash-next-v3 \
+  --loop-passes 4 \
+  --loop-cd-weight 0.5
+
+# Container: same knobs through FLUX_LOOP_* (forwarded by flux-autodetect)
+docker run --rm --gpus all --ipc=host --ulimit memlock=-1 \
+  -p 127.0.0.1:8899:8899 \
+  -v "$MODELS_ROOT:/models:ro" \
+  -e FLUX_MODEL=/models/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid \
+  -e FLUX_LOOP_ADAPTER=/models/looped-qwen3.8-flash-next-v3 \
+  -e FLUX_LOOP_PASSES=4 \
+  -e FLUX_LOOP_CD_WEIGHT=0.5 \
+  ghcr.io/theapathy/flux-engine:v1.2.6-gb10
+```
+
+`ATLAS_LOOP_CD_MODE=logits` applies the contrast after `lm_head` instead (`(1 + ω)·logits_T − ω·logits_ref`). The same flags are also read from `ATLAS_LOOP_ADAPTER` / `ATLAS_LOOP_PASSES` / `ATLAS_LOOP_CD_WEIGHT`.
 
 ### Hitting the Endpoint
 

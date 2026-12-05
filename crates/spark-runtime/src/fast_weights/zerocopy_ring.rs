@@ -39,8 +39,17 @@ pub(super) const ZERO_COPY_RING_SLOTS: usize = 14;
 /// MoE checkpoints (e.g. Qwen3.8-Flash-Next) so all 4 Gen5 NVMe workers stay
 /// saturated across `~58 ms` bursts of lazy `29.5 MiB` `cuMemAlloc` calls.
 pub(super) const ZERO_COPY_ROUTED_RING_SLOTS: usize = 36;
+/// Maximum byte gap between two consecutive tensors coalesced into one `O_DIRECT`
+/// read job (e.g. skipped scalar runs in Shards 1-2). Gap bytes are read into
+/// the ring slot and ignored when submitting H2D slices.
+const ZERO_COPY_MAX_GAP_BYTES: u64 = 64 * 1024;
 /// Concurrent `O_DIRECT` reader threads.
 pub(super) const ZERO_COPY_READ_WORKERS: usize = 4;
+/// Concurrent context-bound workers that pre-allocate non-grouped GPU tensor
+/// destinations ahead of the copy thread so `cuMemAlloc` latency overlaps I/O.
+pub(super) const ALLOC_AHEAD_WORKERS: usize = 2;
+const ALLOC_AHEAD_MAX_LOOKAHEAD_REQUESTS: usize = 128;
+const ALLOC_AHEAD_MAX_LOOKAHEAD_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 const POLL_INTERVAL: Duration = Duration::from_millis(2);
@@ -115,13 +124,16 @@ pub(super) fn build_shard_jobs(
         pos += 1;
         while pos < tensors_for_reader.len() {
             let (next_idx, next_off, next_len) = tensors_for_reader[pos];
-            if next_len > ZERO_COPY_RUN_BYTES {
+            if next_len > ZERO_COPY_RUN_BYTES || next_off < run_end {
                 break;
             }
-            let Some(candidate_end) = run_end.checked_add(next_len as u64) else {
+            if next_off - run_end > ZERO_COPY_MAX_GAP_BYTES {
+                break;
+            }
+            let Some(candidate_end) = next_off.checked_add(next_len as u64) else {
                 break;
             };
-            if next_off != run_end || (candidate_end - run_start) > ZERO_COPY_RUN_BYTES as u64 {
+            if (candidate_end - run_start) > ZERO_COPY_RUN_BYTES as u64 {
                 break;
             }
             slices.push(JobSlice {
@@ -264,34 +276,54 @@ impl Drop for InFlightSlot {
     }
 }
 
+enum PollOutcome {
+    Pending,
+    Idle,
+    Completed {
+        event: u64,
+        destinations: Vec<DevicePtr>,
+    },
+}
+
 impl InFlightSlot {
-    fn poll_complete(&mut self, gpu: &dyn GpuBackend) -> Result<bool> {
+    fn poll_complete(&mut self, gpu: &dyn GpuBackend) -> Result<PollOutcome> {
         let event = match &self.flight {
-            SlotFlight::Idle => return Ok(true),
+            SlotFlight::Idle => return Ok(PollOutcome::Idle),
             SlotFlight::Untracked { event, .. } => bail!(
                 "zero-copy H2D completion tracking uncertain for event {event:#x}; resources retained"
             ),
             SlotFlight::Recorded { event, .. } => *event,
         };
         if !gpu.poll_event(event)? {
-            return Ok(false);
+            return Ok(PollOutcome::Pending);
         }
         let destinations = match std::mem::take(&mut self.flight) {
             SlotFlight::Recorded { destinations, .. } => destinations,
             _ => Vec::new(),
         };
-        for destination in destinations {
-            gpu.release_h2d_destination(destination)?;
+        for destination in &destinations {
+            gpu.release_h2d_destination(*destination)?;
         }
-        gpu.destroy_event(event)?;
-        Ok(true)
+        Ok(PollOutcome::Completed {
+            event,
+            destinations,
+        })
     }
 
-    fn wait_bounded(&mut self, gpu: &dyn GpuBackend, deadline: Instant) -> Result<()> {
+    fn wait_bounded(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        deadline: Instant,
+    ) -> Result<Option<(u64, Vec<DevicePtr>)>> {
         let mut polls = 0u32;
         loop {
-            if self.poll_complete(gpu)? {
-                return Ok(());
+            match self.poll_complete(gpu)? {
+                PollOutcome::Idle => return Ok(None),
+                PollOutcome::Completed {
+                    event,
+                    destinations,
+                } => return Ok(Some((event, destinations))),
+                PollOutcome::Pending => {}
             }
             if Instant::now() >= deadline {
                 bail!("zero-copy H2D event timed out; source/event/destinations retained");
@@ -313,6 +345,8 @@ pub(super) struct ZeroCopySubmitter<'a> {
     gpu: &'a dyn GpuBackend,
     stream: u64,
     in_flight: VecDeque<InFlightSlot>,
+    free_events: Vec<u64>,
+    free_dest_vecs: Vec<Vec<DevicePtr>>,
     event_timeout: Duration,
     poisoned: bool,
 }
@@ -336,17 +370,40 @@ impl<'a> ZeroCopySubmitter<'a> {
             gpu,
             stream,
             in_flight: VecDeque::with_capacity(ZERO_COPY_RING_SLOTS),
+            free_events: Vec::with_capacity(ZERO_COPY_RING_SLOTS),
+            free_dest_vecs: Vec::with_capacity(ZERO_COPY_RING_SLOTS),
             event_timeout: EVENT_TIMEOUT,
             poisoned: false,
         })
     }
 
+    fn acquire_event(&mut self) -> Result<u64> {
+        match self.free_events.pop() {
+            Some(event) => Ok(event),
+            None => self.gpu.create_event(),
+        }
+    }
+
+    fn recycle_completed(&mut self, completed: Option<(u64, Vec<DevicePtr>)>) {
+        if let Some((event, mut destinations)) = completed {
+            self.free_events.push(event);
+            destinations.clear();
+            self.free_dest_vecs.push(destinations);
+        }
+    }
+
     /// Reclaim any completed slots without blocking and return their buffers.
     pub(super) fn reclaim_ready(&mut self, out: &mut Vec<PinnedHostBuffer>) -> Result<()> {
         while let Some(front) = self.in_flight.front_mut() {
-            if !front.poll_complete(self.gpu)? {
-                break;
-            }
+            let completed = match front.poll_complete(self.gpu)? {
+                PollOutcome::Pending => break,
+                PollOutcome::Idle => None,
+                PollOutcome::Completed {
+                    event,
+                    destinations,
+                } => Some((event, destinations)),
+            };
+            self.recycle_completed(completed);
             if let Some(mut done) = self.in_flight.pop_front()
                 && let Some(buf) = done.buffer.take()
             {
@@ -362,12 +419,16 @@ impl<'a> ZeroCopySubmitter<'a> {
             return Ok(None);
         };
         let deadline = Instant::now() + self.event_timeout;
-        if let Err(err) = front.wait_bounded(self.gpu, deadline) {
-            self.poisoned = true;
-            // Keep `front` quarantined on drop.
-            drop(front);
-            return Err(err);
-        }
+        let completed = match front.wait_bounded(self.gpu, deadline) {
+            Ok(completed) => completed,
+            Err(err) => {
+                self.poisoned = true;
+                // Keep `front` quarantined on drop.
+                drop(front);
+                return Err(err);
+            }
+        };
+        self.recycle_completed(completed);
         Ok(front.buffer.take())
     }
 
@@ -408,12 +469,15 @@ impl<'a> ZeroCopySubmitter<'a> {
         }
 
         self.poisoned = true;
-        let event = self.gpu.create_event()?;
+        let event = self.acquire_event()?;
+        let mut destinations = self.free_dest_vecs.pop().unwrap_or_default();
+        destinations.clear();
+        destinations.reserve(copies.len());
         let mut slot = InFlightSlot {
             buffer: Some(buf),
             flight: SlotFlight::Untracked {
                 event,
-                destinations: Vec::with_capacity(copies.len()),
+                destinations,
             },
         };
         let mut submitted_any = false;
@@ -472,7 +536,7 @@ impl<'a> ZeroCopySubmitter<'a> {
             }
             Ok(()) => {
                 slot.flight = SlotFlight::Idle;
-                let _ = self.gpu.destroy_event(event);
+                self.free_events.push(event);
                 self.poisoned = false;
                 Ok(slot.buffer.take())
             }
@@ -511,10 +575,13 @@ impl<'a> ZeroCopySubmitter<'a> {
                     "backend panicked while draining zero-copy pinned H2D"
                 ))
             });
-            if let Err(err) = result
-                && first_error.is_none()
-            {
-                first_error = Some(err);
+            match result {
+                Ok(completed) => self.recycle_completed(completed),
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
             }
         }
         if let Some(err) = first_error {
@@ -528,6 +595,9 @@ impl<'a> ZeroCopySubmitter<'a> {
 impl Drop for ZeroCopySubmitter<'_> {
     fn drop(&mut self) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.drain()));
+        for event in self.free_events.drain(..) {
+            let _ = self.gpu.destroy_event(event);
+        }
     }
 }
 
@@ -567,6 +637,23 @@ impl ZeroCopyReaderPool {
 
     pub(super) fn cancel(&self) {
         let mut guard = self.state.lock().expect("zero-copy pool mutex poisoned");
+        guard.cancelled = true;
+        self.can_read.notify_all();
+        self.has_ready.notify_all();
+    }
+
+    pub(super) fn is_cancelled(&self) -> bool {
+        self.state
+            .lock()
+            .expect("zero-copy pool mutex poisoned")
+            .cancelled
+    }
+
+    pub(super) fn record_error(&self, err: anyhow::Error) {
+        let mut guard = self.state.lock().expect("zero-copy pool mutex poisoned");
+        if guard.first_error.is_none() {
+            guard.first_error = Some(err);
+        }
         guard.cancelled = true;
         self.can_read.notify_all();
         self.has_ready.notify_all();
@@ -666,7 +753,9 @@ impl ZeroCopyReaderPool {
                 }
                 if let Some(item) = guard.ready.remove(&job_idx) {
                     guard.next_deliver = job_idx + 1;
-                    self.can_read.notify_all();
+                    if !guard.free_slots.is_empty() {
+                        self.can_read.notify_all();
+                    }
                     return Ok(item);
                 }
                 if guard.cancelled {
@@ -703,30 +792,223 @@ impl Drop for CancelPoolOnDrop<'_> {
     }
 }
 
-/// Allocate the bounded pinned ring once for the entire checkpoint load.
-pub(super) fn allocate_pinned_ring(
+/// Allocate the initial seed pinned slots and return `(seed, remaining, slot_bytes)`
+/// so reader workers can start immediately while remaining slots grow in parallel.
+pub(super) fn allocate_pinned_ring_seed(
     gpu: &dyn GpuBackend,
     job_count: usize,
     max_run_bytes: usize,
     max_slots: usize,
-) -> Result<Vec<PinnedHostBuffer>> {
+) -> Result<(Vec<PinnedHostBuffer>, usize, usize)> {
     let slot_count = job_count.clamp(1, max_slots.max(1));
     let slot_bytes = max_run_bytes
         .min(ZERO_COPY_RUN_BYTES)
         .checked_add(2 * O_DIRECT_ALIGN)
         .ok_or_else(|| anyhow::anyhow!("zero-copy pinned slot size overflow"))?;
-    let mut slots = Vec::with_capacity(slot_count);
-    for _ in 0..slot_count {
+    let seed_count = slot_count.min(ZERO_COPY_READ_WORKERS);
+    let mut slots = Vec::with_capacity(seed_count);
+    for _ in 0..seed_count {
         slots.push(gpu.alloc_host_pinned(slot_bytes)?);
     }
     tracing::info!(
         target: "atlas_weight_allocation_audit",
         slot_count,
+        seed_count,
         slot_bytes,
         requested_pool_bytes = slot_count * slot_bytes,
         "FAST_WEIGHT_ZEROCOPY_PINNED_RING"
     );
-    Ok(slots)
+    Ok((slots, slot_count - seed_count, slot_bytes))
+}
+
+/// One non-grouped device allocation scheduled in copy order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct AllocRequest {
+    pub(super) shard_idx: usize,
+    pub(super) tensor_idx: usize,
+    pub(super) bytes: usize,
+}
+
+/// Pre-allocated destination returned by [`AllocAheadPool`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PrefetchedAlloc {
+    pub(super) ptr: DevicePtr,
+    pub(super) managed: bool,
+}
+
+struct AllocAheadState {
+    results: Vec<Option<Result<PrefetchedAlloc>>>,
+    next_claim: usize,
+    next_take: usize,
+    claimed_bytes: usize,
+    taken_bytes: usize,
+    cancelled: bool,
+}
+
+/// Bounded lookahead device-allocation pool that overlaps `cuMemAlloc` with
+/// `O_DIRECT` disk reads and H2D DMAs while preserving exact copy-order fallback
+/// and cleanup on error.
+pub(super) struct AllocAheadPool {
+    requests: Vec<AllocRequest>,
+    state: Mutex<AllocAheadState>,
+    can_alloc: Condvar,
+    has_ready: Condvar,
+}
+
+impl AllocAheadPool {
+    pub(super) fn new(requests: Vec<AllocRequest>) -> Self {
+        let mut results = Vec::with_capacity(requests.len());
+        results.resize_with(requests.len(), || None);
+        Self {
+            requests,
+            state: Mutex::new(AllocAheadState {
+                results,
+                next_claim: 0,
+                next_take: 0,
+                claimed_bytes: 0,
+                taken_bytes: 0,
+                cancelled: false,
+            }),
+            can_alloc: Condvar::new(),
+            has_ready: Condvar::new(),
+        }
+    }
+
+    pub(super) fn worker_count(&self) -> usize {
+        self.requests.len().min(ALLOC_AHEAD_WORKERS)
+    }
+
+    pub(super) fn cancel(&self) {
+        let mut guard = self.state.lock().expect("alloc-ahead mutex poisoned");
+        guard.cancelled = true;
+        self.can_alloc.notify_all();
+        self.has_ready.notify_all();
+    }
+
+    pub(super) fn worker_loop(&self, gpu: &dyn GpuBackend) {
+        let bound = gpu.bind_to_thread();
+        loop {
+            let (idx, bytes) = {
+                let mut guard = self.state.lock().expect("alloc-ahead mutex poisoned");
+                loop {
+                    if guard.cancelled || guard.next_claim >= self.requests.len() {
+                        return;
+                    }
+                    let idx = guard.next_claim;
+                    let in_flight_reqs = idx.saturating_sub(guard.next_take);
+                    let in_flight_bytes = guard.claimed_bytes.saturating_sub(guard.taken_bytes);
+                    if in_flight_reqs == 0
+                        || (in_flight_reqs < ALLOC_AHEAD_MAX_LOOKAHEAD_REQUESTS
+                            && in_flight_bytes < ALLOC_AHEAD_MAX_LOOKAHEAD_BYTES)
+                    {
+                        let bytes = self.requests[idx].bytes;
+                        guard.next_claim = idx + 1;
+                        guard.claimed_bytes = guard.claimed_bytes.saturating_add(bytes);
+                        break (idx, bytes);
+                    }
+                    guard = self
+                        .can_alloc
+                        .wait(guard)
+                        .expect("alloc-ahead condvar poisoned");
+                }
+            };
+
+            let result = match &bound {
+                Ok(()) => match gpu.alloc(bytes) {
+                    Ok(ptr) => Ok(PrefetchedAlloc {
+                        ptr,
+                        managed: false,
+                    }),
+                    Err(_) => gpu
+                        .alloc_managed(bytes)
+                        .map(|ptr| PrefetchedAlloc { ptr, managed: true }),
+                },
+                Err(error) => Err(anyhow::anyhow!(
+                    "alloc-ahead worker could not bind backend context: {error:#}"
+                )),
+            };
+
+            let mut guard = self.state.lock().expect("alloc-ahead mutex poisoned");
+            let failed = result.is_err();
+            guard.results[idx] = Some(result);
+            if failed {
+                guard.cancelled = true;
+                self.can_alloc.notify_all();
+            }
+            self.has_ready.notify_all();
+            if failed {
+                return;
+            }
+        }
+    }
+
+    pub(super) fn take_if_scheduled(
+        &self,
+        shard_idx: usize,
+        tensor_idx: usize,
+    ) -> Result<Option<PrefetchedAlloc>> {
+        if self.requests.is_empty() {
+            return Ok(None);
+        }
+        self.take(shard_idx, tensor_idx).map(Some)
+    }
+
+    pub(super) fn take(&self, shard_idx: usize, tensor_idx: usize) -> Result<PrefetchedAlloc> {
+        let mut guard = self.state.lock().expect("alloc-ahead mutex poisoned");
+        let idx = guard.next_take;
+        let request = self
+            .requests
+            .get(idx)
+            .context("alloc-ahead schedule exhausted before copy order")?;
+        ensure!(
+            request.shard_idx == shard_idx && request.tensor_idx == tensor_idx,
+            "alloc-ahead schedule diverged from copy order at request {idx}"
+        );
+        let req_bytes = request.bytes;
+        loop {
+            if let Some(res) = guard.results[idx].take() {
+                guard.next_take = idx + 1;
+                guard.taken_bytes = guard.taken_bytes.saturating_add(req_bytes);
+                self.can_alloc.notify_all();
+                return res;
+            }
+            ensure!(
+                !(guard.cancelled && idx >= guard.next_claim),
+                "alloc-ahead cancelled before request {idx}"
+            );
+            guard = self
+                .has_ready
+                .wait(guard)
+                .expect("alloc-ahead condvar poisoned");
+        }
+    }
+
+    /// Free any pre-allocated destinations never consumed by the copy thread
+    /// (called after workers have joined on a failed load).
+    pub(super) fn release_unconsumed(&self, gpu: &dyn GpuBackend) -> usize {
+        let mut guard = self.state.lock().expect("alloc-ahead mutex poisoned");
+        let mut freed = 0usize;
+        for slot in &mut guard.results {
+            if let Some(Ok(prefetched)) = slot.take() {
+                match gpu.free(prefetched.ptr) {
+                    Ok(()) => freed += 1,
+                    Err(error) => tracing::warn!(
+                        "failed to free unconsumed alloc-ahead destination {}: {error:#}",
+                        prefetched.ptr
+                    ),
+                }
+            }
+        }
+        freed
+    }
+}
+
+pub(super) struct CancelAllocAheadOnDrop<'a>(pub(super) &'a AllocAheadPool);
+
+impl Drop for CancelAllocAheadOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
 }
 
 #[cfg(test)]
@@ -798,6 +1080,52 @@ mod tests {
         let b_bytes = gpu.read_alloc(dst_b).unwrap();
         assert_eq!(&b_bytes[0..4], &[0, 0, 0, 0]);
         assert_eq!(&b_bytes[4..24], &(32u8..52u8).collect::<Vec<_>>()[..]);
+        Ok(())
+    }
+
+    #[test]
+    fn build_shard_jobs_coalesces_small_gaps_without_copying_gap_bytes() {
+        let tensors = vec![(0, 100u64, 512usize), (1, 100 + 512 + 4096, 1024usize)];
+        let jobs = build_shard_jobs(0, &tensors);
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].file_offset, 100);
+        assert_eq!(jobs[0].run_len, 512 + 4096 + 1024);
+        assert_eq!(jobs[0].slices.len(), 2);
+        assert_eq!(jobs[0].slices[0].rel_offset_in_run, 0);
+        assert_eq!(jobs[0].slices[1].rel_offset_in_run, 512 + 4096);
+    }
+
+    #[test]
+    fn alloc_ahead_delivers_in_order_and_releases_unconsumed() -> Result<()> {
+        let gpu = MockGpuBackend::new();
+        let reqs = vec![
+            AllocRequest {
+                shard_idx: 0,
+                tensor_idx: 0,
+                bytes: 64,
+            },
+            AllocRequest {
+                shard_idx: 0,
+                tensor_idx: 1,
+                bytes: 128,
+            },
+            AllocRequest {
+                shard_idx: 1,
+                tensor_idx: 0,
+                bytes: 256,
+            },
+        ];
+        let pool = AllocAheadPool::new(reqs);
+        std::thread::scope(|scope| {
+            scope.spawn(|| pool.worker_loop(&gpu));
+            let first = pool.take(0, 0).expect("take first");
+            assert!(!first.managed);
+            assert_eq!(gpu.read_alloc(first.ptr).unwrap().len(), 64);
+            // Leave remaining two unconsumed and cancel.
+            pool.cancel();
+        });
+        let released = pool.release_unconsumed(&gpu);
+        assert_eq!(released, 2);
         Ok(())
     }
 }

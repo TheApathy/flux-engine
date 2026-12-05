@@ -22,13 +22,15 @@ rsqrt of k_dim, which the census uses as structural controls.
 The ELF does not say which kernel target owns which PTX string, and a
 multi-target binary legitimately embeds a clamped twin for other models. The
 attribution therefore rests on a source invariant that `--source-root`
-checks: the Flash-Next override is the only file that defines
-ATLAS_GDN_MULTI_SEQ_NO_STATE_NORM, so a clamp-free twin can only have been
-compiled for the Flash-Next target.
+checks: only the clamp-free Qwen4-family overrides (Flash-Next, and the
+Qwen4-35B-A3B twin of the same file) define ATLAS_GDN_MULTI_SEQ_NO_STATE_NORM,
+so a clamp-free twin can only have been compiled for one of those targets,
+each of which needs the C1-matching recurrence.
 
 Verdicts:
-* FIX_PRESENT: exactly one clamp-free entry (any number of clamped twins of
-  other targets are reported, not judged).
+* FIX_PRESENT: exactly one clamp-free entry, or (with `--source-root`) no
+  more clamp-free entries than clamp-free target overrides in the tree (any
+  number of clamped twins of other targets are reported, not judged).
 * FIX_ABSENT: at least one entry and none is clamp-free, so a Flash-Next
   target in this binary would run the clamped twin.
 * DIAGNOSTIC_INCOMPLETE: anything else (no entry, an entry matching neither
@@ -72,6 +74,11 @@ STRUCTURE_MARKERS = {
 }
 # Source contract of the fix (paths relative to the tree root).
 SOURCE_OVERRIDE = Path("kernels/gb10/qwen3.8-flash-next/nvfp4/gated_delta_rule_f32_multi_seq.cu")
+# Every override allowed to define the macro. Flash-Next must always be one.
+CLAMP_FREE_OVERRIDES = (
+    SOURCE_OVERRIDE,
+    Path("kernels/gb10/qwen4-35b-a3b/nvfp4/gated_delta_rule_f32_multi_seq.cu"),
+)
 SOURCE_COMMON = Path("kernels/gb10/common/gated_delta_rule_f32_multi_seq.cu")
 SOURCE_LOADER = Path("crates/spark-model/src/layers/qwen3_ssm/init.rs")
 OVERRIDE_DEFINE = "#define ATLAS_GDN_MULTI_SEQ_NO_STATE_NORM 1"
@@ -243,21 +250,31 @@ def source_marker(root):
         loader = (root / SOURCE_LOADER).read_text()
     except OSError as error:
         return {"present": False, "reasons": [str(error)], "checks": checks}
-    define_at, include_at = override.find(OVERRIDE_DEFINE), override.find(OVERRIDE_INCLUDE)
-    checks["override_defines_before_include"] = 0 <= define_at < include_at
-    checks["common_guard"] = COMMON_GUARD in common
-    checks["loader_module_and_entry"] = bool(
-        re.search(r'"' + MODULE + r'",\s*"' + ENTRY + r'"', loader)
-    )
     definers = sorted(
         str(path.relative_to(root))
         for path in (root / "kernels").rglob("*")
         if path.suffix in (".cu", ".cuh") and path.is_file() and not path.is_symlink()
         and re.search(r"^\s*#\s*define\s+ATLAS_GDN_MULTI_SEQ_NO_STATE_NORM\b", path.read_text(errors="replace"), re.M)
     )
-    checks["define_unique_to_flash_next"] = definers == [str(SOURCE_OVERRIDE)]
+    allowed = {str(path) for path in CLAMP_FREE_OVERRIDES}
+    sources = [override]
+    for relative in definers:
+        if relative != str(SOURCE_OVERRIDE) and relative in allowed:
+            sources.append((root / relative).read_text())
+    checks["override_defines_before_include"] = all(
+        0 <= text.find(OVERRIDE_DEFINE) < text.find(OVERRIDE_INCLUDE) for text in sources
+    )
+    checks["common_guard"] = COMMON_GUARD in common
+    checks["loader_module_and_entry"] = bool(
+        re.search(r'"' + MODULE + r'",\s*"' + ENTRY + r'"', loader)
+    )
+    # Key kept for report compatibility: the define is confined to the allowed
+    # clamp-free overrides, and Flash-Next is always among them.
+    checks["define_unique_to_flash_next"] = (
+        str(SOURCE_OVERRIDE) in definers and set(definers) <= allowed
+    )
     present = all(checks.values())
-    return {"present": present, "checks": checks,
+    return {"present": present, "checks": checks, "clamp_free_targets": definers,
             "reasons": [] if present else [name for name, ok in checks.items() if not ok]}
 
 
@@ -268,11 +285,23 @@ def bind_source(result, root):
             result["verdict"] = INCOMPLETE
             result["reasons"].append("attribution unproven: pass --source-root of the built tree")
         return result
-    result["source_marker"] = source_marker(root)
-    if not result["source_marker"]["present"] and result["verdict"] != INCOMPLETE:
-        result["verdict"] = INCOMPLETE
-        result["reasons"].append("the source tree does not carry the fix contract: "
-                                 + ", ".join(result["source_marker"]["reasons"]))
+    marker = result["source_marker"] = source_marker(root)
+    if not marker["present"]:
+        if result["verdict"] != INCOMPLETE:
+            result["verdict"] = INCOMPLETE
+            result["reasons"].append("the source tree does not carry the fix contract: "
+                                     + ", ".join(marker["reasons"]))
+        return result
+    counts = result.get("counts", {})
+    absent = counts.get("clamp_absent", 0)
+    if (result["verdict"] == INCOMPLETE and counts.get("ambiguous", 1) == 0
+            and 1 < absent <= len(marker["clamp_free_targets"])):
+        result["verdict"] = FIX_PRESENT
+        result["reasons"] = [
+            f"{absent} clamp-free batched GDN twins are embedded, at most one per clamp-free "
+            f"target override ({', '.join(marker['clamp_free_targets'])}); "
+            f"{counts.get('clamp_present', 0)} clamped twin(s) of other targets are not judged"
+        ]
     return result
 
 

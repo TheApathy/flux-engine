@@ -32,6 +32,7 @@ enum RoutedTargetGeometry {
 }
 
 impl RoutedTargetGeometry {
+    #[allow(dead_code)]
     const fn layers(self) -> usize {
         match self {
             Self::FlashNext48x512 => LAYERS,
@@ -39,6 +40,7 @@ impl RoutedTargetGeometry {
         }
     }
 
+    #[allow(dead_code)]
     const fn experts(self) -> usize {
         match self {
             Self::FlashNext48x512 => EXPERTS,
@@ -46,6 +48,7 @@ impl RoutedTargetGeometry {
         }
     }
 
+    #[allow(dead_code)]
     const fn components(self) -> usize {
         match self {
             Self::FlashNext48x512 => COMPONENTS,
@@ -106,6 +109,7 @@ struct View {
     shape: Vec<usize>,
     dtype: WeightDtype,
     abs_offset: u64,
+    copied: bool,
 }
 
 struct PlanGroup {
@@ -121,8 +125,14 @@ pub(super) struct RoutedBackingLoad {
     groups: Vec<PlanGroup>,
     by_name: HashMap<String, (usize, usize)>,
     registry: Option<RoutedGroupRegistry>,
-    copied: HashSet<String>,
+    copied_count: usize,
     payload_bytes: usize,
+}
+
+fn is_canonical_decimal(s: &str) -> bool {
+    !s.is_empty()
+        && (s == "0" || !s.starts_with('0'))
+        && s.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 fn align(bytes: usize) -> Result<usize> {
@@ -144,27 +154,38 @@ fn parse_member(meta: &TensorMeta) -> Result<Option<ParsedRoutedMember>> {
     let Some(tail) = meta.name.strip_prefix(PREFIX) else {
         return Ok(None);
     };
-    let Some((layer, tail)) = tail.split_once(".mlp.experts.") else {
+    let Some((layer_str, tail)) = tail.split_once(".mlp.experts.") else {
         return Ok(None);
     };
-    let parts: Vec<_> = tail.split('.').collect();
-    if !matches!(parts.last(), Some(&"weight") | Some(&"weight_scale")) {
+    let mut split = tail.split('.');
+    let p0 = split.next();
+    let p1 = split.next();
+    let p2 = split.next();
+    let has_fourth = split.next().is_some();
+    if !matches!(tail.rsplit('.').next(), Some("weight" | "weight_scale")) {
         return Ok(None);
     }
     ensure!(
-        parts.len() == 3,
+        !has_fourth && p0.is_some() && p1.is_some() && p2.is_some(),
         "invalid grouped routed name '{}'",
         meta.name
     );
-    let layer: usize = layer.parse().context("invalid grouped routed layer")?;
-    let expert: usize = parts[0].parse().context("invalid grouped routed expert")?;
-    let projection = match parts[1] {
+    let (expert_str, proj_str, suffix_str) = (
+        p0.expect("checked above"),
+        p1.expect("checked above"),
+        p2.expect("checked above"),
+    );
+    let layer: usize = layer_str.parse().context("invalid grouped routed layer")?;
+    let expert: usize = expert_str
+        .parse()
+        .context("invalid grouped routed expert")?;
+    let projection = match proj_str {
         "gate_proj" => RoutedProjection::Gate,
         "up_proj" => RoutedProjection::Up,
         "down_proj" => RoutedProjection::Down,
         _ => anyhow::bail!("unsupported grouped routed projection"),
     };
-    let scale = parts[2] == "weight_scale";
+    let scale = suffix_str == "weight_scale";
     let divisor = if scale { 16 } else { 2 };
     let dtype = if scale {
         WeightDtype::FP8E4M3
@@ -203,12 +224,7 @@ fn parse_member(meta: &TensorMeta) -> Result<Option<ParsedRoutedMember>> {
     );
     // Disallow alternate spellings that could map distinct names onto one slot.
     ensure!(
-        meta.name
-            == format!(
-                "{PREFIX}{layer}.mlp.experts.{expert}.{}.{}",
-                projection.name(),
-                if scale { "weight_scale" } else { "weight" }
-            ),
+        is_canonical_decimal(layer_str) && is_canonical_decimal(expert_str),
         "noncanonical grouped routed name"
     );
     Ok(Some(ParsedRoutedMember {
@@ -269,10 +285,11 @@ impl RoutedBackingLoad {
     fn from_inventory_refs<'a>(
         inventories: impl IntoIterator<Item = (&'a Path, &'a [TensorMeta])>,
     ) -> Result<Self> {
-        let mut groups: Vec<PlanGroup> = Vec::new();
-        let mut current: HashMap<(PathBuf, usize, RoutedProjection), usize> = HashMap::new();
-        let mut by_name = HashMap::new();
-        let mut slots = HashSet::new();
+        let mut groups: Vec<PlanGroup> = Vec::with_capacity(360);
+        let mut current: HashMap<(PathBuf, usize, RoutedProjection), usize> =
+            HashMap::with_capacity(360);
+        let mut by_name = HashMap::with_capacity(QWEN4_35B_COMPONENTS);
+        let mut slots = HashSet::with_capacity(QWEN4_35B_COMPONENTS);
         let mut payload = 0usize;
         let mut expected_geometry: Option<RoutedTargetGeometry> = None;
         for (shard, tensors) in inventories {
@@ -350,6 +367,7 @@ impl RoutedBackingLoad {
                     shape: meta.shape.clone(),
                     dtype: meta.dtype,
                     abs_offset: meta.abs_offset,
+                    copied: false,
                 });
             }
         }
@@ -383,9 +401,17 @@ impl RoutedBackingLoad {
             groups,
             by_name,
             registry: Some(RoutedGroupRegistry::default()),
-            copied: HashSet::new(),
+            copied_count: 0,
             payload_bytes: geometry.payload_bytes(),
         })
+    }
+
+    pub(super) fn contains_name(&self, name: &str) -> bool {
+        self.by_name.contains_key(name)
+    }
+
+    pub(super) fn all_allocated(&self) -> bool {
+        self.groups.iter().all(|group| group.base.is_some())
     }
 
     pub(super) fn destination(
@@ -412,10 +438,9 @@ impl RoutedBackingLoad {
             "grouped routed metadata changed after preflight"
         );
         let (offset, needs_base) = (view.offset, group.base.is_none());
-        ensure!(
-            self.copied.insert(meta.name.clone()),
-            "grouped routed view copied twice"
-        );
+        ensure!(!view.copied, "grouped routed view copied twice");
+        self.groups[group_index].views[view_index].copied = true;
+        self.copied_count += 1;
         // Eager mode materialized every base before the first shard read, so
         // this first-view path then finds its base already present.
         let allocated = if needs_base {
@@ -476,7 +501,7 @@ impl RoutedBackingLoad {
 
     pub(super) fn finish(mut self) -> Result<RoutedGroupRegistry> {
         ensure!(
-            self.copied.len() == self.by_name.len()
+            self.copied_count == self.by_name.len()
                 && self.groups.iter().all(|group| group.base.is_some()),
             "grouped routed copies are incomplete"
         );

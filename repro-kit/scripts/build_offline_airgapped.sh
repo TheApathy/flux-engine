@@ -19,7 +19,10 @@ SHORT_SHA="${COMMIT_SHA:0:12}"
 BUNDLE_DIR="${2:-/tmp/flux-offline-bundle-${SHORT_SHA}}"
 MODE="${1:-all}"
 TARGET_MODELS="${FLUX_TARGET_MODEL:-qwen4-35b-a3b,qwen3.8-flash-next,qwen3.8-27b}"
-IMAGE_TAG="${FLUX_OFFLINE_IMAGE_TAG:-flux-engine:v1.2.5-gb10-offline}"
+# Single source of truth: `[workspace.package] version` in Cargo.toml.
+ENGINE_VERSION="${FLUX_ENGINE_VERSION:-$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' "${REPO_ROOT}/Cargo.toml" | head -n1)}"
+ENGINE_VERSION="${ENGINE_VERSION:-1.2.6}"
+IMAGE_TAG="${FLUX_OFFLINE_IMAGE_TAG:-flux-engine:v${ENGINE_VERSION}-gb10-offline}"
 
 CUDA_DEVEL_IMAGE="nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d"
 CUDA_RUNTIME_IMAGE="nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3"
@@ -109,7 +112,7 @@ build_docker_offline() {
   DOCKER_BUILDKIT=1 docker build \
     --network=none \
     --platform linux/arm64 \
-    --build-arg FLUX_ENGINE_VERSION=1.2.5 \
+    --build-arg FLUX_ENGINE_VERSION="${ENGINE_VERSION}" \
     --build-arg FLUX_SOURCE_COMMIT="${pinned_sha}" \
     --build-arg FLUX_TARGET_MODEL="${TARGET_MODELS}" \
     -f "${BUNDLE_DIR}/docker/gb10/Dockerfile.offline" \
