@@ -4,6 +4,21 @@
 
 ---
 
+## [v1.2.8] — 2026-12-05 (`Qwen4-35B-A3B` Full-Split Accuracy & `Estonia 136.6K` Certification, `C=32` Speedrun Auto-Sizing, `FLUX_KV_ADMIT_WATERMARK` Bridge, & Refreshed Cards)
+
+- **Live-Certified Full-Split Greedy `T=0` Accuracy & `Estonia 136.6K` Speedrun (`Qwen4-35B-A3B-NVFP4`, `GB10`, `BF16` KV, `2,522` evaluations, `2,678,787` tokens, `0` truncations / `0` errors / `0` panics):**
+  - **GSM8K (`1,319` items, `C=32` `Native-MTP`):** **`97.27%`** (`1,283 / 1,319`, Wilson 95% CI `96.24%–98.02%`, `653.0 tok/s` wall-clock in `9m 02.4s`).
+  - **MMLU-Pro (`1,000` stratified 10-option items, `C=32` `Native-MTP`):** **`81.40%`** (`814 / 1,000`, CI `78.87%–83.69%`; `math` **`93.8%`**, `biology` **`93.3%`**, `CS` **`91.2%`**, `physics` **`89.8%`**, `business` **`89.4%`**).
+  - **GPQA-Diamond (`198` graduate science items, `C=32` `Native-MTP`, `FLUX_THINK_NUDGE=on`):** **`78.28%`** (`155 / 198`, CI `72.03%–83.46%`; `Physics` **`89.5%`** [`77/86`], `Chemistry` **`71.0%`**, `Biology` **`63.2%`**).
+  - **Estonia `136.6K` (`5` runs, `136,554` prompt tokens, `Latvia` decoy, `C=1` `DFlash2`):** **`5/5 PASS (100.0%)`**, `0` decoys, **`12,165 tok/s`** cold prefill (`11.23 s` scout / `10.99 s` avg TTFT) and **`101.8 tok/s`** per-request decode (`100.4` agg, `36.2 s` avg E2E).
+- **High-Concurrency Speedrun, Admission Watermark & Telemetry Fixes:**
+  - Auto-sized `qwen4-35b-a3b` `NVFP4` at `C=17..32` (`FLUX_MAX_SEQ_LEN=65536`, `FLUX_KV_POOL_TOKENS=786432`, `ATLAS_KV_ADMIT_WATERMARK=12288`) instead of clamping `max_seq_len` to `8,192`.
+  - Bridged `FLUX_KV_ADMIT_WATERMARK` into `ATLAS_KV_ADMIT_WATERMARK` in both `repro-kit/flux-autodetect` and `crates/spark-server/src/scheduler/admission.rs` (`parse_admit_watermark_values`).
+  - Added `lil-bench accuracy --speedrun` (`run-lil-bench.sh speedrun`) with pool-aware `C=32` auto-probing, per-profile `8K/12K/32K` caps, queue-safe `--completion-stats-request-timeout 0`, and `lil-bench card` accuracy certification SVG/Markdown tables.
+  - Deduplicated high-QPS `SAMPLER_DEVICE_TOPK` (`reason=greedy`) and identical `Thinking enabled, budget=` `INFO` logs (`device_topk_route.rs`, `prefill_{a,b}_step.rs`), cleared the `loop_adapter` `unused_imports` warning (`ops_structural.rs`), refreshed `assets/qwen4-35b-gb10-{hero.png,benchmarks.svg}`, and bumped workspace/container metadata to `1.2.8`.
+
+---
+
 ## [v1.2.7] — 2026-12-05 (Coalesced `cuMemcpyBatchAsync_v2` Fast Boot, Pure 16-Bit `BF16` Speculative Verify, Batched `C=16` `DFlash2`, `LoopCD` `Qwen4-35B-A3B`)
 
 - **Live-Certified `Qwen4-35B-A3B` on `1× NVIDIA DGX Spark` (`GB10`, `sm_121a`, 128 GiB LPDDR5X @ 273 GB/s, `flux-engine:v1.2.7-gb10`, `lil-bench v0.7.9`):**

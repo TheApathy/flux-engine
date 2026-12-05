@@ -459,7 +459,9 @@ pub(super) fn note_route(a: &ActiveSeq, route: TopkRoute, elapsed: std::time::Du
     > = std::sync::OnceLock::new();
     let (had_session, changed) = {
         let mut guard = LAST
-            .get_or_init(|| parking_lot::Mutex::new(BoundedSessionRoutes::new(LAST_ROUTE_MAX_SESSIONS)))
+            .get_or_init(|| {
+                parking_lot::Mutex::new(BoundedSessionRoutes::new(LAST_ROUTE_MAX_SESSIONS))
+            })
             .lock();
         let had = guard.map.contains_key(&a.session_hash);
         (had, guard.record_changed(a.session_hash, reason))

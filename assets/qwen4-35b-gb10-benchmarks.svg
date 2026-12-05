@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 600" width="1160" height="600" role="img" aria-label="Qwen4-35B-A3B on one NVIDIA GB10: tri-precision cold prefill and decode benchmarks">
-  <rect x="2" y="2" width="1156" height="596" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="2"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 696" width="1160" height="696" role="img" aria-label="Qwen4-35B-A3B on one NVIDIA GB10: tri-precision cold prefill, decode, concurrency, cold boot, and greedy T=0 accuracy benchmarks">
+  <rect x="2" y="2" width="1156" height="692" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="2"/>
   <text x="36" y="38" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="21" font-weight="800" fill="#F0F6FC">Qwen4-35B-A3B on 1× NVIDIA DGX Spark (GB10, sm_121a)</text>
-  <text x="36" y="60" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" fill="#8B949E">128 GiB LPDDR5X @ 273 GB/s · Flux Engine v1.2.7 · lil-bench v0.7.9 HTTP E2E · cold, prefix cache off</text>
+  <text x="36" y="60" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="12" fill="#8B949E">128 GiB LPDDR5X @ 273 GB/s · Flux Engine v1.2.8 · lil-bench v0.7.9 HTTP E2E · cold, prefix cache off</text>
   <rect x="36" y="80" width="700" height="470" rx="12" fill="#0b0f15" stroke="#21262d" stroke-width="1.4"/>
   <text x="52" y="108" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#34D399">Cold Prefill (tok/s) — linear BF16 → FP8 → NVFP4 scaling</text>
   <line x1="52" y1="118" x2="720" y2="118" stroke="#21262d" stroke-width="1"/>
@@ -67,7 +67,7 @@
   <text x="653.7" y="510" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="11" font-weight="700" fill="#C9D1D9">128K</text>
   <line x1="341.3" y1="181.8" x2="398.0" y2="181.8" stroke="#FBBF24" stroke-width="2" stroke-dasharray="5 3"/>
   <text x="373.8" y="175.8" text-anchor="middle" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" font-weight="800" fill="#FBBF24">16,425 peak · 0.99 s</text>
-  <text x="52" y="536" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#8B949E">16K: 6,334 (BF16) → 12,008 (FP8, 1.90×) → 15,821 / 16,425 (NVFP4, 2.50×–2.59×) · — = not measured (UMA cap)</text>
+  <text x="52" y="536" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#8B949E">16K: 6,334 (BF16) → 12,008 (FP8, 1.90×) → 15,821 / 16,425 (NVFP4, 2.59×) · 136.6K Estonia: 12,165 tok/s (11.23 s)</text>
   <rect x="752" y="80" width="372" height="470" rx="12" fill="#0b0f15" stroke="#21262d" stroke-width="1.4"/>
   <text x="768" y="108" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#38BDF8">Decode, Concurrency &amp; Cold Boot</text>
   <line x1="768" y1="118" x2="1108" y2="118" stroke="#21262d" stroke-width="1"/>
@@ -108,5 +108,19 @@
   <rect x="768" y="500" width="210.0" height="16" rx="4" fill="#C084FC" opacity="0.92"/>
   <text x="986.0" y="512" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#F0F6FC">15.71 s / 24.21 s</text>
   <text x="768" y="536" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10" fill="#8B949E">5.35 s NVFP4 slab load · +13% DFlash2 vs SGLang</text>
-  <text x="36" y="578" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" fill="#6E7681">30 GDN + 10 QSA layers · 256 experts top-8 · H=2048 · NVFP4 W4A4 MoE · FP8 compact W4A8 MoE · BF16 16-bit prefill + verify · github.com/TheApathy/flux-engine</text>
+  <rect x="36" y="562" width="1088" height="96" rx="12" fill="#0b0f15" stroke="#21262d" stroke-width="1.4"/>
+  <text x="52" y="586" font-family="'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="800" fill="#34D399">Certified Greedy T=0 Accuracy &amp; 136.6K Long-Context Speedrun (NVFP4 · BF16 KV · 2,522 items · 0 truncations)</text>
+  <rect x="52" y="596" width="252" height="50" rx="8" fill="#111824" stroke="#1f2937"/>
+  <text x="66" y="616" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#8B949E">GSM8K (1,319 · C=32 MTP)</text>
+  <text x="66" y="636" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="13" font-weight="800" fill="#34D399">97.27% <tspan font-size="10" font-weight="500" fill="#C9D1D9">(1,283/1,319 · 653 tok/s)</tspan></text>
+  <rect x="316" y="596" width="260" height="50" rx="8" fill="#111824" stroke="#1f2937"/>
+  <text x="330" y="616" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#8B949E">MMLU-Pro (1,000 · C=32 MTP)</text>
+  <text x="330" y="636" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="13" font-weight="800" fill="#34D399">81.40% <tspan font-size="10" font-weight="500" fill="#C9D1D9">(814/1,000 · Math 93.8%)</tspan></text>
+  <rect x="588" y="596" width="264" height="50" rx="8" fill="#111824" stroke="#1f2937"/>
+  <text x="602" y="616" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#8B949E">GPQA-Diamond (198 · C=32 MTP)</text>
+  <text x="602" y="636" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="13" font-weight="800" fill="#38BDF8">78.28% <tspan font-size="10" font-weight="500" fill="#C9D1D9">(155/198 · Physics 89.5%)</tspan></text>
+  <rect x="864" y="596" width="244" height="50" rx="8" fill="#111824" stroke="#1f2937"/>
+  <text x="878" y="616" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" font-weight="700" fill="#8B949E">Estonia 136.6K (6-Hop · DFlash2)</text>
+  <text x="878" y="636" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="13" font-weight="800" fill="#FBBF24">5/5 PASS <tspan font-size="10" font-weight="500" fill="#C9D1D9">(12.2K pf / 101.8 dec)</tspan></text>
+  <text x="36" y="680" font-family="'JetBrains Mono', 'Fira Code', 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace" font-size="10.5" fill="#6E7681">30 GDN + 10 QSA layers · 256 experts top-8 · H=2048 · NVFP4 W4A4 MoE · FP8 compact W4A8 MoE · BF16 16-bit prefill + verify · github.com/TheApathy/flux-engine</text>
 </svg>

@@ -1783,12 +1783,21 @@ mod tests {
     #[test]
     fn parse_admit_watermark_honors_flux_alias_and_atlas_precedence() {
         assert_eq!(parse_admit_watermark_values(None, None, 65536), 65536);
-        assert_eq!(parse_admit_watermark_values(None, Some("12288"), 65536), 12288);
+        assert_eq!(
+            parse_admit_watermark_values(None, Some("12288"), 65536),
+            12288
+        );
         assert_eq!(
             parse_admit_watermark_values(Some("8192"), Some("12288"), 65536),
             8192
         );
-        assert_eq!(parse_admit_watermark_values(Some(""), Some("16384"), 65536), 16384);
-        assert_eq!(parse_admit_watermark_values(None, Some("bad"), 65536), 65536);
+        assert_eq!(
+            parse_admit_watermark_values(Some(""), Some("16384"), 65536),
+            16384
+        );
+        assert_eq!(
+            parse_admit_watermark_values(None, Some("bad"), 65536),
+            65536
+        );
     }
 }

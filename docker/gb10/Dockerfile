@@ -23,7 +23,7 @@ FROM --platform=linux/arm64 nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a5
 ARG FLUX_TARGET_HW=gb10
 ARG FLUX_TARGET_MODEL=*
 ARG FLUX_TARGET_QUANT=*
-ARG FLUX_ENGINE_VERSION=1.2.7
+ARG FLUX_ENGINE_VERSION=1.2.8
 ARG ATLAS_EMBED_AOT_CUBIN=1
 # Optional parallelism caps (unset/empty = auto: all cores for rustc,
 # min(cores, 16) concurrent nvcc jobs in crates/atlas-kernels/build.rs).
@@ -95,7 +95,7 @@ RUN --mount=type=cache,id=flux-cargo-registry-arm64,target=/usr/local/cargo/regi
 FROM --platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
 
 ARG FLUX_TARGET_HW=gb10
-ARG FLUX_ENGINE_VERSION=1.2.7
+ARG FLUX_ENGINE_VERSION=1.2.8
 
 LABEL org.opencontainers.image.title="Flux Engine (NVIDIA GB10 / linux-arm64)" \
       org.opencontainers.image.description="Native Rust/CUDA inference engine for NVIDIA DGX Spark (GB10 sm_121a), with FlashInfer FA2 prefill, pre-seeded cuBLASLt plans, model auto-detection, OpenAI/Anthropic APIs, and local qualification tools." \
