@@ -2173,6 +2173,21 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         self.assertEqual(p32["env"]["FLUX_KV_POOL_TOKENS"], "786432")
         self.assertEqual(p32["env"]["ATLAS_KV_ADMIT_WATERMARK"], "12288")
 
+        # Desktop Spark with 88 GiB MemAvailable (<98 GiB Flash-Next threshold, >=72 GiB 35B threshold)
+        # still provisions 384K @ C=16 and 768K @ C=32 for 43 GiB Qwen4-35B-A3B-NVFP4.
+        hw_88 = dict(_hardware_info(), mem_available_gib=88.0)
+        m_88 = dict(base_35b)
+        m_88["speculative"] = dict(base_35b["speculative"])
+        for conc_88, exp_pool, exp_wm in ((16, "393216", "32768"), (32, "786432", "12288")):
+            with (
+                mock.patch.dict(os.environ, {"FLUX_CONCURRENCY": str(conc_88)}, clear=True),
+                mock.patch.object(flux_autodetect, "detect_hardware_topology", return_value=hw_88),
+                mock.patch.object(flux_autodetect, "_load_recipe_env", return_value={}),
+            ):
+                p_88 = flux_autodetect.build_launch_plan(m_88, "auto", [])
+            self.assertEqual(p_88["env"]["FLUX_KV_POOL_TOKENS"], exp_pool)
+            self.assertEqual(p_88["env"]["ATLAS_KV_ADMIT_WATERMARK"], exp_wm)
+
         m_wm = dict(base_35b)
         m_wm["speculative"] = dict(base_35b["speculative"])
         with (

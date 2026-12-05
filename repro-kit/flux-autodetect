@@ -4196,6 +4196,7 @@ def build_launch_plan(
     mem_avail_gib = float(hw.get("mem_available_gib") or 0.0)
     high_uma = is_uma_hw and mem_avail_gib >= 112.0
     tight_uma = is_uma_hw and 0.0 < mem_avail_gib < 98.0
+    qwen4_35b_tight_uma = is_uma_hw and 0.0 < mem_avail_gib < 72.0
     if kv_pool_tokens is None and vram_budget is not None:
         rec_pool = min(vram_budget["recommended_kv_pool_tokens"], vram_budget["max_kv_pool_tokens"])
         should_auto_pool_discrete = mode_key != "256k" and (
@@ -4276,15 +4277,16 @@ def build_launch_plan(
         elif concurrency <= 16:
             # 1x GB10 UMA dynamic pool sizing:
             #   - Clean headless 128 GiB Spark (>=112 GiB free): 512K BF16 (12.0 GiB) or 1M NVFP4 (12.6 GiB)
-            #   - Desktop Spark / default (98-112 GiB free):     384K BF16 (9.0 GiB)  or 768K NVFP4 (9.5 GiB)
-            #   - Tight host (<98 GiB free):                     256K BF16 (6.0 GiB)  or 512K NVFP4 (6.3 GiB)
+            #   - Desktop Spark / default (98-112 GiB free; >=72 GiB on 43 GiB Qwen4-35B NVFP4): 384K BF16 or 768K NVFP4
+            #   - Tight host (<98 GiB free; <72 GiB on Qwen4-35B NVFP4): 256K BF16 or 512K NVFP4
+            eff_tight = qwen4_35b_tight_uma if (kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4) else tight_uma
             if kv_cache_dtype == "nvfp4":
-                pool = 1048576 if high_uma else (524288 if tight_uma else 786432)
+                pool = 1048576 if high_uma else (524288 if eff_tight else 786432)
             else:
-                pool = 524288 if high_uma else (262144 if tight_uma else 393216)
+                pool = 524288 if high_uma else (262144 if eff_tight else 393216)
             kv_pool_tokens = max(pool, max_seq_len)
         else:
-            if kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4 and not tight_uma:
+            if kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4 and not qwen4_35b_tight_uma:
                 # 768K BF16 tokens = 15.0 GiB on 10 QSA layers (leaves ~22-26 GiB UMA free at C=32).
                 kv_pool_tokens = max(
                     1048576 if kv_cache_dtype == "nvfp4" else (786432 if concurrency <= 32 else 524288),
