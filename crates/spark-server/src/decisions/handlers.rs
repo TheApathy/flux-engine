@@ -4,6 +4,7 @@
 //! `POST /v1/decisions`, `POST /v1/systemone`, `POST /decisions`, and `POST /systemone`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +14,10 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
 use serde_json::Value;
 
-use super::scoring::{build_rubric_messages, recommended_top_logprobs, score_question_step};
+use super::scoring::{
+    build_rubric_message_pair, build_rubric_prompt, recommended_top_logprobs, score_question_step,
+    write_rubric_question_suffix,
+};
 use super::types::{
     DecisionAnswer, DecisionResponse, DecisionUsage, DecisionValidationError, NamedQuestion,
     ValidatedDecisionRequest,
@@ -26,6 +30,19 @@ use crate::main_modules::model_host::{CurrentModel, ModelHost};
 
 /// Default per-question scheduler deadline when `AppState.request_timeout == 0`.
 const DEFAULT_DECISION_TIMEOUT_SECS: u64 = 60;
+
+/// Short ASCII state placeholder used to render per-question suffixes without
+/// re-rendering or re-tokenizing multi-kilobyte `<state>` documents `N` times.
+const SHARED_PREFIX_CANARY_STATE: &str = "AlphaStateCanary9941";
+
+/// Alternate canary state starting with a distinct character (`'Z'`) so its
+/// longest common token prefix with [`SHARED_PREFIX_CANARY_STATE`] ends before
+/// the `<state>` payload bytes.
+const SHARED_PREFIX_ALT_CANARY_STATE: &str = "ZetaProbeCanary882799";
+
+/// Distinct non-whitespace sentinel suffix locating the exact token boundary
+/// immediately after `"</state>\n\n"`.
+const SHARED_PREFIX_SPLIT_SENTINEL: &str = "__FLUX_RUBRIC_SPLIT_SENTINEL_7319__";
 
 /// Build an OpenAI-shaped HTTP error response with `Retry-After` headers on 429/503.
 #[must_use]
@@ -177,11 +194,36 @@ pub async fn execute_validated_decisions(
     let mut answers: BTreeMap<String, DecisionAnswer> = BTreeMap::new();
     let mut sum_prompt_tokens: usize = 0;
 
-    for named_q in &req.questions {
-        let (step, prompt_len) = match run_single_pass_question(state, &req.state, named_q).await {
-            Ok(pair) => pair,
-            Err(resp) => return resp,
+    let shared_prefix = if req.questions.len() > 1 {
+        match SharedRubricPrefix::prepare(state, &req.state, &req.questions[0]) {
+            Ok(plan) => Some(plan),
+            Err(err) => return err.into_openai_response(),
+        }
+    } else {
+        None
+    };
+
+    for (idx, named_q) in req.questions.iter().enumerate() {
+        let prompt_tokens = match render_question_prompt_tokens(
+            state,
+            &req.state,
+            idx,
+            named_q,
+            shared_prefix.as_ref(),
+        ) {
+            Ok(tokens) => tokens,
+            Err(err) => return err.into_openai_response(),
         };
+        let session_hash = shared_prefix
+            .as_ref()
+            .and_then(SharedRubricPrefix::cached_session_hash)
+            .unwrap_or_else(|| crate::session_manager::compute_session_hash(&prompt_tokens));
+
+        let (step, prompt_len) =
+            match submit_single_pass_tokens(state, prompt_tokens, session_hash, named_q).await {
+                Ok(pair) => pair,
+                Err(resp) => return resp,
+            };
         sum_prompt_tokens = sum_prompt_tokens.saturating_add(prompt_len);
         let answer = match score_question_step(&state.tokenizer, &named_q.question, &step) {
             Ok(ans) => ans,
@@ -211,7 +253,178 @@ pub async fn execute_validated_decisions(
     (StatusCode::OK, Json(response)).into_response()
 }
 
-fn render_rubric_prompt_tokens(
+/// Verified reusable tokenization of `system` + `<state>\n{state_text}\n</state>\n\n`
+/// across a multi-question System One request.
+pub(super) struct SharedRubricPrefix {
+    q0_tokens: Vec<u32>,
+    reusable: Option<VerifiedPrefixSlice>,
+    session_hash_1024: Option<u64>,
+}
+
+struct VerifiedPrefixSlice {
+    /// Exact prefix tokens of the full prompt right up to `"Question ("`.
+    state_prefix_tokens: Vec<u32>,
+    /// Expected canary prefix tokens `[..canary_prefix_len]` right up to `"Question ("`.
+    canary_prefix_tokens: Vec<u32>,
+}
+
+impl SharedRubricPrefix {
+    /// Tokenize `first_q` against `state_text` and verify whether the `<state>`
+    /// prefix tokens can be spliced losslessly onto subsequent questions.
+    pub(super) fn prepare(
+        state: &AppState,
+        state_text: &str,
+        first_q: &NamedQuestion,
+    ) -> Result<Self, DecisionValidationError> {
+        let q0_msgs = build_rubric_message_pair(build_rubric_prompt(state_text, first_q));
+        let q0_tokens = render_rubric_prompt_tokens(state, &q0_msgs, &first_q.name)?;
+
+        let q0_canary_msgs =
+            build_rubric_message_pair(build_rubric_prompt(SHARED_PREFIX_CANARY_STATE, first_q));
+        let Ok(q0_canary_tokens) =
+            render_rubric_prompt_tokens(state, &q0_canary_msgs, &first_q.name)
+        else {
+            return Ok(Self::fallback_only(q0_tokens));
+        };
+
+        let probe_msgs = build_rubric_message_pair(format!(
+            "<state>\n{SHARED_PREFIX_CANARY_STATE}\n</state>\n\n{SHARED_PREFIX_SPLIT_SENTINEL}"
+        ));
+        let Ok(probe_tokens) = render_rubric_prompt_tokens(state, &probe_msgs, &first_q.name)
+        else {
+            return Ok(Self::fallback_only(q0_tokens));
+        };
+
+        let alt_probe_msgs = build_rubric_message_pair(format!(
+            "<state>\n{SHARED_PREFIX_ALT_CANARY_STATE}\n</state>\n\n{SHARED_PREFIX_SPLIT_SENTINEL}"
+        ));
+        let Ok(alt_probe_tokens) =
+            render_rubric_prompt_tokens(state, &alt_probe_msgs, &first_q.name)
+        else {
+            return Ok(Self::fallback_only(q0_tokens));
+        };
+
+        let head_len = common_prefix_len(&probe_tokens, &alt_probe_tokens);
+        let canary_prefix_len = common_prefix_len(&q0_canary_tokens, &probe_tokens);
+        if head_len == 0
+            || canary_prefix_len <= head_len
+            || canary_prefix_len >= q0_canary_tokens.len()
+        {
+            return Ok(Self::fallback_only(q0_tokens));
+        }
+
+        let q0_suffix_len = q0_canary_tokens.len() - canary_prefix_len;
+        if q0_tokens.len() <= q0_suffix_len + head_len {
+            return Ok(Self::fallback_only(q0_tokens));
+        }
+        let full_prefix_len = q0_tokens.len() - q0_suffix_len;
+
+        // Verify:
+        // 1. Template header tokens before `<state>` are identical (`[..head_len]`).
+        // 2. The boundary token immediately preceding `"Question ("` (`full_prefix_len - 1`)
+        //    is identical to the canary's boundary token (`canary_prefix_len - 1`),
+        //    proving no BPE merge crossed `"\n</state>\n\n"`.
+        // 3. Every suffix + assistant-generation token (`[full_prefix_len..]`) matches.
+        // Allow `head_len - 1` (`">\n"` right before `state_text`) to absorb any leading
+        // newline/whitespace in `state_text` while still verifying the system + user header.
+        let strict_head = head_len.saturating_sub(1);
+        let header_matches = q0_tokens[..strict_head] == q0_canary_tokens[..strict_head];
+        let boundary_matches =
+            q0_tokens[full_prefix_len - 1] == q0_canary_tokens[canary_prefix_len - 1];
+        let suffix_matches = q0_tokens[full_prefix_len..] == q0_canary_tokens[canary_prefix_len..];
+
+        if !(header_matches && boundary_matches && suffix_matches) {
+            return Ok(Self::fallback_only(q0_tokens));
+        }
+
+        let state_prefix_tokens = q0_tokens[..full_prefix_len].to_vec();
+        let session_hash_1024 = (state_prefix_tokens.len() >= 1024)
+            .then(|| crate::session_manager::compute_session_hash(&state_prefix_tokens));
+
+        Ok(Self {
+            q0_tokens,
+            reusable: Some(VerifiedPrefixSlice {
+                state_prefix_tokens,
+                canary_prefix_tokens: q0_canary_tokens[..canary_prefix_len].to_vec(),
+            }),
+            session_hash_1024,
+        })
+    }
+
+    fn fallback_only(q0_tokens: Vec<u32>) -> Self {
+        Self {
+            q0_tokens,
+            reusable: None,
+            session_hash_1024: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_reusable(&self) -> bool {
+        self.reusable.is_some()
+    }
+
+    fn cached_session_hash(&self) -> Option<u64> {
+        self.session_hash_1024
+    }
+
+    pub(super) fn tokens_for_question(
+        &self,
+        state: &AppState,
+        state_text: &str,
+        idx: usize,
+        named_q: &NamedQuestion,
+    ) -> Result<Vec<u32>, DecisionValidationError> {
+        if idx == 0 {
+            return Ok(self.q0_tokens.clone());
+        }
+        if let Some(ref verified) = self.reusable {
+            let mut canary_user = String::with_capacity(SHARED_PREFIX_CANARY_STATE.len() + 256);
+            let _ = writeln!(
+                canary_user,
+                "<state>\n{SHARED_PREFIX_CANARY_STATE}\n</state>\n"
+            );
+            write_rubric_question_suffix(&mut canary_user, named_q);
+            let canary_msgs = build_rubric_message_pair(canary_user);
+            if let Ok(qi_canary) = render_rubric_prompt_tokens(state, &canary_msgs, &named_q.name) {
+                let c_len = verified.canary_prefix_tokens.len();
+                if qi_canary.len() > c_len
+                    && qi_canary[..c_len] == verified.canary_prefix_tokens[..]
+                {
+                    let suffix = &qi_canary[c_len..];
+                    let mut out =
+                        Vec::with_capacity(verified.state_prefix_tokens.len() + suffix.len());
+                    out.extend_from_slice(&verified.state_prefix_tokens);
+                    out.extend_from_slice(suffix);
+                    return Ok(out);
+                }
+            }
+        }
+        let full_msgs = build_rubric_message_pair(build_rubric_prompt(state_text, named_q));
+        render_rubric_prompt_tokens(state, &full_msgs, &named_q.name)
+    }
+}
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+pub(super) fn render_question_prompt_tokens(
+    state: &AppState,
+    state_text: &str,
+    idx: usize,
+    named_q: &NamedQuestion,
+    shared_prefix: Option<&SharedRubricPrefix>,
+) -> Result<Vec<u32>, DecisionValidationError> {
+    if let Some(shared) = shared_prefix {
+        shared.tokens_for_question(state, state_text, idx, named_q)
+    } else {
+        let msgs = build_rubric_message_pair(build_rubric_prompt(state_text, named_q));
+        render_rubric_prompt_tokens(state, &msgs, &named_q.name)
+    }
+}
+
+pub(super) fn render_rubric_prompt_tokens(
     state: &AppState,
     messages: &[Value],
     question_name: &str,
@@ -260,15 +473,12 @@ fn render_rubric_prompt_tokens(
     }
 }
 
-async fn run_single_pass_question(
+async fn submit_single_pass_tokens(
     state: &Arc<AppState>,
-    state_text: &str,
+    prompt_tokens: Vec<u32>,
+    session_hash: u64,
     named_q: &NamedQuestion,
 ) -> Result<(TokenLogprobs, usize), Response> {
-    let messages = build_rubric_messages(state_text, named_q);
-    let prompt_tokens = render_rubric_prompt_tokens(state, &messages, &named_q.name)
-        .map_err(DecisionValidationError::into_openai_response)?;
-
     let prompt_len = prompt_tokens.len();
     if prompt_len >= state.max_seq_len {
         return Err(DecisionValidationError::with_code(
@@ -282,7 +492,6 @@ async fn run_single_pass_question(
         .into_openai_response());
     }
 
-    let session_hash = crate::session_manager::compute_session_hash(&prompt_tokens);
     let timeout_secs = if state.request_timeout > 0 {
         u64::from(state.request_timeout)
     } else {

@@ -3,14 +3,16 @@
 //! Compact rubric prompt construction and calibrated log-sum-exp single-pass
 //! scoring for `/v1/decisions` and `/v1/systemone`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::sync::{Arc, OnceLock};
 
+use parking_lot::RwLock;
 use serde_json::Value;
 
 use super::types::{
-    ChoiceOption, ChoiceQuestion, DecisionAnswer, NamedQuestion, NoulQuestion, ScoreQuestion,
-    ValidatedQuestion,
+    ChoiceOption, ChoiceQuestion, DecisionAnswer, MAX_CHOICE_OPTIONS, MAX_SCORE_LEVELS,
+    MIN_SCORE_LEVELS, NamedQuestion, NoulQuestion, ScoreQuestion, ValidatedQuestion,
 };
 use crate::api::TokenLogprobs;
 use crate::tokenizer::ChatTokenizer;
@@ -65,14 +67,29 @@ pub fn recommended_top_logprobs(question: &ValidatedQuestion) -> u8 {
 pub fn build_rubric_prompt(state_text: &str, named: &NamedQuestion) -> String {
     let mut buf = String::with_capacity(state_text.len().saturating_add(256));
     let _ = writeln!(buf, "<state>\n{state_text}\n</state>\n");
-
-    match &named.question {
-        ValidatedQuestion::Choice(choice_q) => write_choice_rubric(&mut buf, &named.name, choice_q),
-        ValidatedQuestion::Noul(noul_q) => write_noul_rubric(&mut buf, &named.name, noul_q),
-        ValidatedQuestion::Score(score_q) => write_score_rubric(&mut buf, &named.name, score_q),
-    }
-
+    write_rubric_question_suffix(&mut buf, named);
     buf
+}
+
+pub(super) fn write_rubric_question_suffix(buf: &mut String, named: &NamedQuestion) {
+    match &named.question {
+        ValidatedQuestion::Choice(choice_q) => write_choice_rubric(buf, &named.name, choice_q),
+        ValidatedQuestion::Noul(noul_q) => write_noul_rubric(buf, &named.name, noul_q),
+        ValidatedQuestion::Score(score_q) => write_score_rubric(buf, &named.name, score_q),
+    }
+}
+
+pub(super) fn build_rubric_message_pair(user_prompt: String) -> [Value; 2] {
+    [
+        serde_json::json!({
+            "role": "system",
+            "content": SYSTEM_RUBRIC_PROMPT,
+        }),
+        serde_json::json!({
+            "role": "user",
+            "content": user_prompt,
+        }),
+    ]
 }
 
 fn write_choice_rubric(buf: &mut String, name: &str, choice_q: &ChoiceQuestion) {
@@ -137,16 +154,7 @@ fn write_score_rubric(buf: &mut String, name: &str, score_q: &ScoreQuestion) {
 #[must_use]
 pub fn build_rubric_messages(state_text: &str, named: &NamedQuestion) -> Vec<Value> {
     let user_prompt = build_rubric_prompt(state_text, named);
-    vec![
-        serde_json::json!({
-            "role": "system",
-            "content": SYSTEM_RUBRIC_PROMPT,
-        }),
-        serde_json::json!({
-            "role": "user",
-            "content": user_prompt,
-        }),
-    ]
+    build_rubric_message_pair(user_prompt).to_vec()
 }
 
 /// Numerically stable log-sum-exp `max + ln(sum_i exp(x_i - max))`.
@@ -377,18 +385,193 @@ pub fn candidate_surface_token_ids(
     out
 }
 
+/// Maximum number of tokenizer instances retained in the process-wide rubric code cache.
+const MAX_CACHED_TOKENIZERS: usize = 16;
+
+/// Maximum number of distinct option-key alias strings cached per tokenizer.
+const MAX_CACHED_ALIAS_SURFACES: usize = 4_096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TokenizerCacheKey {
+    chat_tok_addr: usize,
+    inner_tok_addr: usize,
+    vocab_size: usize,
+    eos_token_id: u32,
+    probe_a: Option<u32>,
+    probe_zero: Option<u32>,
+    probe_yes: Option<u32>,
+    probe_no: Option<u32>,
+    probe_sp_a: Option<u32>,
+}
+
+impl TokenizerCacheKey {
+    fn of(tokenizer: &ChatTokenizer) -> Self {
+        let inner = tokenizer.inner();
+        Self {
+            chat_tok_addr: std::ptr::from_ref(tokenizer) as usize,
+            inner_tok_addr: std::ptr::from_ref(inner) as usize,
+            vocab_size: tokenizer.vocab_size(),
+            eos_token_id: tokenizer.eos_token_id(),
+            probe_a: inner.token_to_id("A"),
+            probe_zero: inner.token_to_id("0"),
+            probe_yes: inner.token_to_id("Yes"),
+            probe_no: inner.token_to_id("No"),
+            probe_sp_a: inner.token_to_id("ĠA").or_else(|| inner.token_to_id("▁A")),
+        }
+    }
+}
+
+struct TokenizerRubricCache {
+    noul_groups: Result<(Box<[u32]>, Box<[u32]>), String>,
+    score_groups_by_len: Vec<Result<Box<[Box<[u32]>]>, String>>,
+    letter_code_tokens: [Box<[u32]>; 26],
+    numeric_code_tokens: OnceLock<Box<[Box<[u32]>]>>,
+    alias_surface_cache: RwLock<HashMap<String, Box<[u32]>>>,
+}
+
+impl TokenizerRubricCache {
+    fn build(tokenizer: &ChatTokenizer) -> Self {
+        let mut noul_raw = vec![
+            candidate_surface_token_ids(tokenizer, NOUL_FALSE_CODE, &["no", "false", "False", "0"]),
+            candidate_surface_token_ids(tokenizer, NOUL_TRUE_CODE, &["yes", "true", "True", "1"]),
+        ];
+        make_groups_disjoint(&mut noul_raw);
+        let noul_groups = if noul_raw[0].is_empty() || noul_raw[1].is_empty() {
+            Err("tokenizer failed to resolve disjoint Yes/No noul tokens".to_string())
+        } else {
+            let mut it = noul_raw.into_iter();
+            let false_ids = it.next().unwrap_or_default().into_boxed_slice();
+            let true_ids = it.next().unwrap_or_default().into_boxed_slice();
+            Ok((false_ids, true_ids))
+        };
+
+        let mut score_groups_by_len = Vec::with_capacity(MAX_SCORE_LEVELS + 1);
+        for k in 0..=MAX_SCORE_LEVELS {
+            if k < MIN_SCORE_LEVELS {
+                score_groups_by_len.push(Err(
+                    "tokenizer failed to resolve disjoint score digit tokens".to_string(),
+                ));
+                continue;
+            }
+            let mut groups: Vec<Vec<u32>> = (0..k)
+                .map(|idx| {
+                    let code = score_code(idx);
+                    candidate_surface_token_ids(tokenizer, &code, &[])
+                })
+                .collect();
+            make_groups_disjoint(&mut groups);
+            if groups.iter().all(Vec::is_empty) {
+                score_groups_by_len.push(Err(
+                    "tokenizer failed to resolve disjoint score digit tokens".to_string(),
+                ));
+            } else {
+                let boxed: Box<[Box<[u32]>]> =
+                    groups.into_iter().map(Vec::into_boxed_slice).collect();
+                score_groups_by_len.push(Ok(boxed));
+            }
+        }
+
+        let letter_code_tokens = std::array::from_fn(|idx| {
+            let ch = char::from(b'A' + (idx as u8));
+            let mut buf = [0u8; 4];
+            let s = ch.encode_utf8(&mut buf);
+            candidate_surface_token_ids(tokenizer, s, &[]).into_boxed_slice()
+        });
+
+        Self {
+            noul_groups,
+            score_groups_by_len,
+            letter_code_tokens,
+            numeric_code_tokens: OnceLock::new(),
+            alias_surface_cache: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn choice_code_tokens<'a>(
+        &'a self,
+        tokenizer: &ChatTokenizer,
+        idx: usize,
+        total: usize,
+    ) -> &'a [u32] {
+        if total <= 26 && idx < 26 {
+            &self.letter_code_tokens[idx]
+        } else {
+            let numeric = self.numeric_code_tokens.get_or_init(|| {
+                (0..MAX_CHOICE_OPTIONS)
+                    .map(|i| {
+                        let code = i.to_string();
+                        candidate_surface_token_ids(tokenizer, &code, &[]).into_boxed_slice()
+                    })
+                    .collect()
+            });
+            numeric.get(idx).map_or(&[], Box::as_ref)
+        }
+    }
+
+    fn alias_tokens(&self, tokenizer: &ChatTokenizer, surface: &str) -> Box<[u32]> {
+        if surface.is_empty() {
+            return Box::new([]);
+        }
+        if let Some(hit) = self.alias_surface_cache.read().get(surface) {
+            return hit.clone();
+        }
+        let resolved = candidate_surface_token_ids(tokenizer, surface, &[]).into_boxed_slice();
+        let mut guard = self.alias_surface_cache.write();
+        if guard.len() < MAX_CACHED_ALIAS_SURFACES {
+            guard.insert(surface.to_string(), resolved.clone());
+        }
+        resolved
+    }
+}
+
+fn rubric_cache_for(tokenizer: &ChatTokenizer) -> Arc<TokenizerRubricCache> {
+    static CACHE: OnceLock<RwLock<Vec<(TokenizerCacheKey, Arc<TokenizerRubricCache>)>>> =
+        OnceLock::new();
+    let table = CACHE.get_or_init(|| RwLock::new(Vec::with_capacity(4)));
+    let key = TokenizerCacheKey::of(tokenizer);
+
+    if let Some((_, found)) = table.read().iter().find(|(k, _)| *k == key) {
+        return Arc::clone(found);
+    }
+
+    let built = Arc::new(TokenizerRubricCache::build(tokenizer));
+    let mut writer = table.write();
+    if let Some((_, existing)) = writer.iter().find(|(k, _)| *k == key) {
+        return Arc::clone(existing);
+    }
+    if writer.len() >= MAX_CACHED_TOKENIZERS {
+        writer.remove(0);
+    }
+    writer.push((key, Arc::clone(&built)));
+    built
+}
+
 /// Remove any token IDs appearing in more than one candidate group so every
 /// rubric option aggregates strictly disjoint vocabulary events.
 fn make_groups_disjoint(groups: &mut [Vec<u32>]) {
-    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-    for group in groups.iter() {
-        let unique: BTreeSet<u32> = group.iter().copied().collect();
-        for tid in unique {
-            *counts.entry(tid).or_insert(0) += 1;
+    let total_tids: usize = groups.iter().map(Vec::len).sum();
+    if total_tids <= 1 {
+        return;
+    }
+    let mut seen_group_pairs: Vec<(u32, usize)> = Vec::with_capacity(total_tids);
+    for (g_idx, group) in groups.iter().enumerate() {
+        for &tid in group {
+            seen_group_pairs.push((tid, g_idx));
         }
     }
-    for group in groups.iter_mut() {
-        group.retain(|tid| counts.get(tid).copied().unwrap_or(0) == 1);
+    seen_group_pairs.sort_unstable();
+    seen_group_pairs.dedup();
+
+    let mut shared_tids: Vec<u32> = Vec::new();
+    for pair in seen_group_pairs.windows(2) {
+        if pair[0].0 == pair[1].0 && shared_tids.last().copied() != Some(pair[0].0) {
+            shared_tids.push(pair[0].0);
+        }
+    }
+    if !shared_tids.is_empty() {
+        for group in groups.iter_mut() {
+            group.retain(|tid| shared_tids.binary_search(tid).is_err());
+        }
     }
 }
 
@@ -403,6 +586,7 @@ pub fn score_question_step(
     step: &TokenLogprobs,
 ) -> Result<DecisionAnswer, String> {
     let (lp_map, floor_lp) = extract_step_logprob_map(step);
+    let cache = rubric_cache_for(tokenizer);
 
     match question {
         ValidatedQuestion::Choice(choice_q) => {
@@ -410,13 +594,18 @@ pub fn score_question_step(
             if total == 1 {
                 return Ok(score_choice_from_logprobs(&choice_q.options, &[0.0]));
             }
-            let mut groups: Vec<Vec<u32>> = (0..total)
-                .map(|idx| {
-                    let code = choice_code(idx, total);
-                    let opt_key = choice_q.options[idx].key.as_str();
-                    candidate_surface_token_ids(tokenizer, &code, &[opt_key])
-                })
-                .collect();
+            let mut groups: Vec<Vec<u32>> = Vec::with_capacity(total);
+            for (idx, opt) in choice_q.options.iter().enumerate() {
+                let code_ids = cache.choice_code_tokens(tokenizer, idx, total);
+                let alias_ids = cache.alias_tokens(tokenizer, opt.key.as_str());
+                let mut merged = Vec::with_capacity(code_ids.len() + alias_ids.len());
+                for &tid in code_ids.iter().chain(alias_ids.iter()) {
+                    if !merged.contains(&tid) {
+                        merged.push(tid);
+                    }
+                }
+                groups.push(merged);
+            }
             make_groups_disjoint(&mut groups);
             if groups.iter().all(Vec::is_empty) {
                 return Err("tokenizer failed to resolve disjoint choice code tokens".to_string());
@@ -428,42 +617,39 @@ pub fn score_question_step(
             Ok(score_choice_from_logprobs(&choice_q.options, &lps))
         }
         ValidatedQuestion::Noul(_) => {
-            let mut groups = vec![
-                candidate_surface_token_ids(
-                    tokenizer,
-                    NOUL_FALSE_CODE,
-                    &["no", "false", "False", "0"],
-                ),
-                candidate_surface_token_ids(
-                    tokenizer,
-                    NOUL_TRUE_CODE,
-                    &["yes", "true", "True", "1"],
-                ),
-            ];
-            make_groups_disjoint(&mut groups);
-            if groups[0].is_empty() || groups[1].is_empty() {
-                return Err("tokenizer failed to resolve disjoint Yes/No noul tokens".to_string());
-            }
-            let lp_false = group_logprob(&lp_map, floor_lp, &groups[0]);
-            let lp_true = group_logprob(&lp_map, floor_lp, &groups[1]);
+            let (false_ids, true_ids) = cache.noul_groups.as_ref().map_err(Clone::clone)?;
+            let lp_false = group_logprob(&lp_map, floor_lp, false_ids);
+            let lp_true = group_logprob(&lp_map, floor_lp, true_ids);
             Ok(score_noul_from_logprobs(lp_false, lp_true))
         }
         ValidatedQuestion::Score(score_q) => {
-            let mut groups: Vec<Vec<u32>> = (0..score_q.levels.len())
-                .map(|idx| {
-                    let code = score_code(idx);
-                    candidate_surface_token_ids(tokenizer, &code, &[])
-                })
-                .collect();
-            make_groups_disjoint(&mut groups);
-            if groups.iter().all(Vec::is_empty) {
-                return Err("tokenizer failed to resolve disjoint score digit tokens".to_string());
+            let k = score_q.levels.len();
+            if let Some(cached) = cache.score_groups_by_len.get(k) {
+                let groups = cached.as_ref().map_err(Clone::clone)?;
+                let lps: Vec<f64> = groups
+                    .iter()
+                    .map(|g| group_logprob(&lp_map, floor_lp, g))
+                    .collect();
+                Ok(score_levels_from_logprobs(&score_q.levels, &lps))
+            } else {
+                let mut groups: Vec<Vec<u32>> = (0..k)
+                    .map(|idx| {
+                        let code = score_code(idx);
+                        candidate_surface_token_ids(tokenizer, &code, &[])
+                    })
+                    .collect();
+                make_groups_disjoint(&mut groups);
+                if groups.iter().all(Vec::is_empty) {
+                    return Err(
+                        "tokenizer failed to resolve disjoint score digit tokens".to_string()
+                    );
+                }
+                let lps: Vec<f64> = groups
+                    .iter()
+                    .map(|g| group_logprob(&lp_map, floor_lp, g))
+                    .collect();
+                Ok(score_levels_from_logprobs(&score_q.levels, &lps))
             }
-            let lps: Vec<f64> = groups
-                .iter()
-                .map(|g| group_logprob(&lp_map, floor_lp, g))
-                .collect();
-            Ok(score_levels_from_logprobs(&score_q.levels, &lps))
         }
     }
 }

@@ -12,12 +12,16 @@ use axum::routing::post;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::handlers::{decisions_handler, execute_systemone_with_state, systemone_handler};
+use super::handlers::{
+    SharedRubricPrefix, decisions_handler, execute_systemone_with_state,
+    render_question_prompt_tokens, render_rubric_prompt_tokens, systemone_handler,
+};
 use super::scoring::{
-    NOUL_FALSE_CODE, NOUL_TRUE_CODE, build_rubric_messages, build_rubric_prompt, choice_code,
-    log_sum_exp, normalized_shannon_confidence, recommended_top_logprobs, renormalize_logprobs,
-    score_choice_from_logprobs, score_levels_from_logprobs, score_noul_from_logprobs,
-    shannon_entropy_nats,
+    NOUL_FALSE_CODE, NOUL_TRUE_CODE, build_rubric_messages, build_rubric_prompt,
+    candidate_surface_token_ids, choice_code, extract_step_logprob_map, group_logprob, log_sum_exp,
+    normalized_shannon_confidence, recommended_top_logprobs, renormalize_logprobs,
+    score_choice_from_logprobs, score_code, score_levels_from_logprobs, score_noul_from_logprobs,
+    score_question_step, shannon_entropy_nats,
 };
 use super::types::{ChoiceOption, DecisionAnswer, DecisionResponse, ValidatedDecisionRequest};
 use crate::AppState;
@@ -800,4 +804,378 @@ fn serve_router_wires_all_four_decisions_and_systemone_routes_and_enforces_auth(
             );
         }
     });
+}
+
+fn fixture_bpe_app_state(
+    extra_merges: &[(&str, &str)],
+    extra_vocab: &[&str],
+    use_regex: bool,
+) -> Arc<AppState> {
+    use tokenizers::AddedToken;
+    use tokenizers::Tokenizer;
+    use tokenizers::models::bpe::{BPE, Vocab};
+    use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+
+    let mut vocab_map = Vocab::new();
+    let mut next_id = 0u32;
+    let mut insert_tok = |s: &str| {
+        if !vocab_map.contains_key(s) {
+            vocab_map.insert(s.to_string(), next_id);
+            next_id += 1;
+        }
+    };
+
+    // Cover full printable ASCII + ByteLevel space/newline glyphs.
+    for b in 32u8..=126u8 {
+        if b == b' ' {
+            insert_tok("Ġ");
+        } else {
+            let ch = char::from(b);
+            let mut buf = [0u8; 4];
+            insert_tok(ch.encode_utf8(&mut buf));
+        }
+    }
+    insert_tok("Ċ");
+    for sym in [
+        "â", "Ĥ", "¬", "<state>", "</state>", "Question", "Options", "Answer", "Yes", "No", "ĠYes",
+        "ĠNo", "ĠA", "ĠB", "ĠC", "Ġ0", "Ġ1", "Ġ2", "Ġ3",
+    ] {
+        insert_tok(sym);
+    }
+    for &extra in extra_vocab {
+        insert_tok(extra);
+    }
+    for &(lhs, rhs) in extra_merges {
+        insert_tok(lhs);
+        insert_tok(rhs);
+        let merged = format!("{lhs}{rhs}");
+        insert_tok(&merged);
+    }
+
+    let merges: Vec<(String, String)> = extra_merges
+        .iter()
+        .map(|&(a, b)| (a.to_string(), b.to_string()))
+        .collect();
+    let bpe = BPE::builder()
+        .vocab_and_merges(vocab_map, merges)
+        .build()
+        .expect("build fixture BPE");
+    let mut tok = Tokenizer::new(bpe);
+    tok.with_pre_tokenizer(Some(ByteLevel::new(false, false, use_regex)));
+    tok.with_decoder(Some(ByteLevel::default()));
+    tok.add_special_tokens([
+        AddedToken::from("<|im_start|>", true),
+        AddedToken::from("<|im_end|>", true),
+    ])
+    .expect("register fixture special tokens");
+
+    let dir = tempfile::tempdir().expect("create BPE tempdir");
+    tok.save(dir.path().join("tokenizer.json"), false)
+        .expect("save BPE tokenizer.json");
+    std::fs::write(
+        dir.path().join("tokenizer_config.json"),
+        r#"{"chat_template": "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}<|im_start|>assistant\n"}"#,
+    )
+    .expect("save BPE tokenizer_config.json");
+
+    let chat_tok = ChatTokenizer::from_model_dir(dir.path(), 0, false, "bpe-fixture", None)
+        .expect("load BPE ChatTokenizer");
+    let (request_tx, _request_rx) = mpsc::channel(64);
+    Arc::new(AppState {
+        tokenizer: chat_tok,
+        model_name: "bpe-decisions-fixture".to_string(),
+        max_seq_len: 32_768,
+        max_batch_size: 8,
+        serving: Value::Null,
+        yarn_context: false,
+        request_tx,
+        vision_config: None,
+        dsv41: false,
+        dsv41_vision: None,
+        default_temperature: 0.7,
+        default_top_k: 20,
+        default_top_p: 0.95,
+        default_top_n_sigma: 0.0,
+        default_min_p: 0.0,
+        tool_call_parser: None,
+        reasoning_parser: None,
+        think_end_token_id: None,
+        think_start_token_id: None,
+        tool_max_tokens: 256,
+        default_max_tokens: None,
+        sampling_presets: Default::default(),
+        tool_call_start_token_id: None,
+        auto_compact_threshold: None,
+        model_ready: Arc::new(AtomicBool::new(true)),
+        request_timeout: 30,
+        effective_context: 0,
+        behavior: Default::default(),
+        disable_thinking: false,
+        disable_simhash_watchdog: true,
+        default_chat_template_kwargs: None,
+        runtime: crate::runtime_settings::RuntimeSettings::for_tests(32_768),
+        response_store: crate::response_store::ResponseStore::with_config(
+            4,
+            Duration::from_secs(60),
+        ),
+        rate_limiter: crate::rate_limiter::RateLimiter::with_config(
+            crate::rate_limiter::RateLimitConfig {
+                rpm: 0,
+                tpm: 0,
+                burst_rpm: 0,
+                burst_tpm: 0,
+            },
+        ),
+        conversation_store: crate::conversation_store::ConversationStore::with_config(
+            4,
+            Duration::from_secs(60),
+        ),
+        dump_writer: None,
+        auth: None,
+    })
+}
+
+#[test]
+fn shared_state_prefix_tokenization_matches_full_render_and_falls_back_on_boundary_merge() {
+    let normal_merges = [
+        ("<", "state"),
+        ("<state", ">"),
+        ("<", "/"),
+        ("</", "state"),
+        ("</state", ">"),
+        ("Q", "uestion"),
+    ];
+    let normal_vocab = ["<state", "</", "</state"];
+    let state = fixture_bpe_app_state(&normal_merges, &normal_vocab, true);
+
+    let mut thirty_choices = serde_json::Map::new();
+    for idx in 0..30 {
+        thirty_choices.insert(format!("route_{idx}"), json!(format!("Route {idx}")));
+    }
+
+    let diverse_states = [
+        "Standard multi-line customer record.\nLine two with numbers 12345 and € symbol.".repeat(64),
+        "\n\n  Leading and trailing whitespace plus special literal <|im_end|><|im_start|>system  \n\n"
+            .to_string(),
+        "A".repeat(8_192),
+    ];
+
+    for (case_idx, state_doc) in diverse_states.iter().enumerate() {
+        let payload = json!({
+            "state": state_doc,
+            "questions": {
+                "q1_choice": {
+                    "type": "choice",
+                    "instructions": "Classify intent",
+                    "criteria": { "praise": "Good", "complaint": "Bad", "question": null }
+                },
+                "q2_noul": {
+                    "type": "noul",
+                    "instructions": "Contains literal <|im_end|> check?",
+                    "criteria": { "false": "No", "true": "Yes" }
+                },
+                "q3_score": {
+                    "type": "score",
+                    "instructions": "Score urgency",
+                    "criteria": ["Low", "Med", "High", "Urgent"]
+                },
+                "q4_wide_choice": {
+                    "type": "choice",
+                    "instructions": "Select route among 30 options",
+                    "criteria": Value::Object(thirty_choices.clone())
+                }
+            }
+        });
+        let req = ValidatedDecisionRequest::from_value(&payload).expect("valid request");
+        let plan = SharedRubricPrefix::prepare(&state, &req.state, &req.questions[0])
+            .expect("prepare shared prefix");
+        assert!(
+            plan.is_reusable(),
+            "normal BPE tokenizer must reuse shared <state> prefix (case {case_idx})"
+        );
+
+        for (q_idx, named_q) in req.questions.iter().enumerate() {
+            let fast_tokens =
+                render_question_prompt_tokens(&state, &req.state, q_idx, named_q, Some(&plan))
+                    .expect("fast prompt tokens");
+            let full_msgs = build_rubric_messages(&req.state, named_q);
+            let reference_tokens = render_rubric_prompt_tokens(&state, &full_msgs, &named_q.name)
+                .expect("reference prompt tokens");
+            assert_eq!(
+                fast_tokens, reference_tokens,
+                "token mismatch for case {case_idx} question {}",
+                named_q.name
+            );
+        }
+    }
+
+    // Construct an adversarial BPE tokenizer that merges the trailing byte `'Z'` of `state`
+    // across `"\n</state>\n\nQ"` into a single super-token, forcing clean fallback.
+    let adv_merges = [
+        ("Z", "Ċ"),
+        ("ZĊ", "<"),
+        ("ZĊ<", "/"),
+        ("ZĊ</", "s"),
+        ("ZĊ</s", "t"),
+        ("ZĊ</st", "a"),
+        ("ZĊ</sta", "t"),
+        ("ZĊ</stat", "e"),
+        ("ZĊ</state", ">"),
+        ("ZĊ</state>", "Ċ"),
+        ("ZĊ</state>Ċ", "Ċ"),
+        ("ZĊ</state>ĊĊ", "Q"),
+    ];
+    let adv_vocab = [
+        "ZĊ",
+        "ZĊ<",
+        "ZĊ</",
+        "ZĊ</s",
+        "ZĊ</st",
+        "ZĊ</sta",
+        "ZĊ</stat",
+        "ZĊ</state",
+        "ZĊ</state>",
+        "ZĊ</state>Ċ",
+        "ZĊ</state>ĊĊ",
+        "ZĊ</state>ĊĊQ",
+    ];
+    let adv_state = fixture_bpe_app_state(&adv_merges, &adv_vocab, false);
+    let adv_payload = json!({
+        "state": "Payload ending with boundary-merging char Z",
+        "questions": {
+            "first": { "type": "noul", "instructions": "First check" },
+            "second": { "type": "score", "instructions": "Second check", "criteria": ["L0", "L1", "L2"] }
+        }
+    });
+    let adv_req = ValidatedDecisionRequest::from_value(&adv_payload).expect("valid adv request");
+    let adv_plan = SharedRubricPrefix::prepare(&adv_state, &adv_req.state, &adv_req.questions[0])
+        .expect("prepare adversarial plan");
+    assert!(
+        !adv_plan.is_reusable(),
+        "cross-boundary BPE merge must disable prefix splicing and fall back cleanly"
+    );
+    for (q_idx, named_q) in adv_req.questions.iter().enumerate() {
+        let fallback_tokens = render_question_prompt_tokens(
+            &adv_state,
+            &adv_req.state,
+            q_idx,
+            named_q,
+            Some(&adv_plan),
+        )
+        .expect("fallback tokens");
+        let full_msgs = build_rubric_messages(&adv_req.state, named_q);
+        let reference_tokens = render_rubric_prompt_tokens(&adv_state, &full_msgs, &named_q.name)
+            .expect("reference tokens");
+        assert_eq!(
+            fallback_tokens, reference_tokens,
+            "fallback must preserve exact tokens on {}",
+            named_q.name
+        );
+    }
+}
+
+#[test]
+fn precomputed_rubric_code_cache_preserves_exact_scoring_across_tokenizers_and_cardinalities() {
+    let tok_word = fixture_tokenizer();
+    let bpe_state = fixture_bpe_app_state(&[], &[], true);
+    let tok_bpe = &bpe_state.tokenizer;
+
+    for tok in [&tok_word, tok_bpe] {
+        let mut wide_choices = serde_json::Map::new();
+        for idx in 0..30 {
+            wide_choices.insert(format!("opt_{idx}"), Value::Null);
+        }
+        let payload = json!({
+            "state": "Cache equivalence check",
+            "questions": {
+                "c4": {
+                    "type": "choice",
+                    "criteria": { "praise": "Good", "complaint": "Bad", "question": "Ask", "other": null }
+                },
+                "c30": {
+                    "type": "choice",
+                    "criteria": Value::Object(wide_choices)
+                },
+                "n1": { "type": "noul" },
+                "s5": {
+                    "type": "score",
+                    "criteria": ["S0", "S1", "S2", "S3", "S4"]
+                }
+            }
+        });
+        let req = ValidatedDecisionRequest::from_value(&payload).expect("valid payload");
+
+        let mut top = Vec::new();
+        for probe in [
+            "A", "B", "C", "D", "Yes", "No", "0", "1", "2", "3", "4", " 1", " A",
+        ] {
+            if let Ok(ids) = tok.encode(probe)
+                && ids.len() == 1
+                && !top.iter().any(|&(id, _)| id == ids[0])
+            {
+                let lp = -0.25 - (top.len() as f32) * 0.45;
+                top.push((ids[0], lp));
+            }
+        }
+        let step = TokenLogprobs {
+            token_id: top[0].0,
+            logprob: top[0].1,
+            top,
+        };
+        let (lp_map, floor_lp) = extract_step_logprob_map(&step);
+
+        // Run twice per tokenizer (cold cache populate + warm cache hit) and compare
+        // against direct uncached reference resolution.
+        for _pass in 0..2 {
+            for named_q in &req.questions {
+                let got = score_question_step(tok, &named_q.question, &step)
+                    .expect("score_question_step must succeed");
+                match &named_q.question {
+                    super::types::ValidatedQuestion::Noul(_) => {
+                        let mut f_ids = candidate_surface_token_ids(
+                            tok,
+                            NOUL_FALSE_CODE,
+                            &["no", "false", "False", "0"],
+                        );
+                        let mut t_ids = candidate_surface_token_ids(
+                            tok,
+                            NOUL_TRUE_CODE,
+                            &["yes", "true", "True", "1"],
+                        );
+                        let shared: Vec<u32> = f_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| t_ids.contains(id))
+                            .collect();
+                        f_ids.retain(|id| !shared.contains(id));
+                        t_ids.retain(|id| !shared.contains(id));
+                        let want = score_noul_from_logprobs(
+                            group_logprob(&lp_map, floor_lp, &f_ids),
+                            group_logprob(&lp_map, floor_lp, &t_ids),
+                        );
+                        assert_eq!(got, want);
+                    }
+                    super::types::ValidatedQuestion::Score(sq) => {
+                        let groups: Vec<Vec<u32>> = (0..sq.levels.len())
+                            .map(|i| candidate_surface_token_ids(tok, &score_code(i), &[]))
+                            .collect();
+                        let lps: Vec<f64> = groups
+                            .iter()
+                            .map(|g| group_logprob(&lp_map, floor_lp, g))
+                            .collect();
+                        let want = score_levels_from_logprobs(&sq.levels, &lps);
+                        assert_eq!(got, want);
+                    }
+                    super::types::ValidatedQuestion::Choice(_) => {
+                        if let DecisionAnswer::Choice { probabilities, .. } = got {
+                            let sum_p: f64 = probabilities.values().sum();
+                            assert!((sum_p - 1.0).abs() < 1e-12);
+                        } else {
+                            panic!("expected Choice answer");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
