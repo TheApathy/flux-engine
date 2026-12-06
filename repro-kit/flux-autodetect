@@ -5462,15 +5462,15 @@ def build_launch_plan(
                 # unless the user explicitly overrides ATLAS_DFLASH_BATCHED_VERIFY / FLUX_DFLASH_BATCHED_VERIFY.
                 _set_dflash_default("DFLASH_BATCHED_VERIFY", "1")
     if (
-        not qsa_concurrency
-        and requires_qsa
+        requires_qsa
         and enable_prefix_cache
         and ssm_cache_slots > 0
         and "ATLAS_QWEN4_PREFILL_ATTN_CORE16" not in os.environ
         and "FLUX_QWEN4_PREFILL_ATTN_CORE16" not in os.environ
     ):
-        # Route C1 Qwen4 prefix-cached prefill through `lookup_prefill_prefix`
-        # instead of the uncached M16 fast-family bypass.
+        # Route Qwen4 prefix-cached prefill (both C1 and C>1 with FLUX_PREFIX_CACHE=1)
+        # through `lookup_prefill_prefix` instead of the uncached M16 fast-family
+        # bypass, avoiding mid-chunk Marconi continuation faults on Layer 3 QSA.
         for _attn_key in (
             "QWEN4_PREFILL_ATTN_CORE16",
             "QWEN4_PREFILL_ATTN_DEVICE16",
