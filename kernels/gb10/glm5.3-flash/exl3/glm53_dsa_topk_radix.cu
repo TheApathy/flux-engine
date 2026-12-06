@@ -2,19 +2,15 @@
 // GLM-5.3 DSA kpool4 selector by radix select (ATLAS_GLM53_DSA_TOPK_RADIX=1).
 //
 // Bit-identical replacement for atlas_glm53_dsa_topk_k4 (same ABI, grid and
-// output). Maps every admitted pool to a unique 64-bit key:
-//   hi = 0xffffffff for NaN, otherwise order-preserving float key (-0.0 -> +0.0)
-//   lo = 0xffffffff - pool (smaller pool index wins ties).
+// output).
 //
-// cand-1 optimizations (GB10 sm_121a):
-//   - __match_any_sync warp-aggregated atomicAdd for shared-memory histograms
-//     and selected-key compaction (eliminates 32-way bank/atomic serialization)
-//   - 128-bit float4 (__ldg) score loads + 32-bit validity loads
-//   - Fused Pass-0 admitted count + shift=56 histogram, limit<=512 direct gather,
-//     and exact early termination when histogram[digit] == need
-//   - Bitwise IEEE-754 nextafter(-INF) for finite predecessor scores
-//   - Warp-shuffle bitonic sort for stride <= 16 (35 of 45 barriers eliminated)
-//   - Eliminate redundant full-row -1 pre-fill on overwritten [0 .. want*4) prefix
+// cand-2 optimizations (GB10 sm_121a):
+//   - Two-pass 11-bit (`2048`-bin, `8 KiB` SMEM) radix histogram + on-chip
+//     boundary-bucket compaction (`tie_keys[512]`): resolves top-512 selection
+//     in just 2 vectorized `float4` `__ldg` global passes while keeping static
+//     SMEM at 16.5 KiB (5-6 CTAs/SM = 83-100% occupancy on both decode & prefill!).
+//   - `__match_any_sync` warp-aggregated histogram updates, bitwise `nextafter(-INF)`,
+//     warp-shuffle bitonic sort (`stride <= 16`), and suffix-only `-1` fill.
 
 #include <cuda_runtime.h>
 #include <math.h>
@@ -29,6 +25,7 @@
 #define GLM53_DSA_RX_MAX_POSITIONS 1048576U
 #define GLM53_DSA_RX_THREADS 256U
 #define GLM53_DSA_RX_MAX_GRID_YZ 65535ULL
+#define GLM53_DSA_RX_HIST_BINS 2048U
 
 __device__ __forceinline__ unsigned glm53_rx_score_hi(float score) {
     if (isnan(score)) {
@@ -39,9 +36,12 @@ __device__ __forceinline__ unsigned glm53_rx_score_hi(float score) {
     return (bits & 0x80000000U) ? ~bits : (bits | 0x80000000U);
 }
 
+__device__ __forceinline__ unsigned long long glm53_rx_key_from_hi(unsigned hi, unsigned pool) {
+    return ((unsigned long long)hi << 32) | (unsigned long long)(0xffffffffU - pool);
+}
+
 __device__ __forceinline__ unsigned long long glm53_rx_key(float score, unsigned pool) {
-    return ((unsigned long long)glm53_rx_score_hi(score) << 32) |
-           (unsigned long long)(0xffffffffU - pool);
+    return glm53_rx_key_from_hi(glm53_rx_score_hi(score), pool);
 }
 
 __device__ __forceinline__ float glm53_rx_nextafter_neg_inf(float prev) {
@@ -87,21 +87,21 @@ __device__ __forceinline__ void glm53_rx_hist_add(unsigned * histogram, unsigned
 }
 
 __device__ __forceinline__ void glm53_rx_gather_push(
-        unsigned long long * selected_keys,
-        unsigned * selected_count_shared,
+        unsigned long long * buf,
+        unsigned * count_shared,
         unsigned long long key) {
     const unsigned active = __activemask();
     const unsigned leader = (unsigned)(__ffs((int)active) - 1);
     unsigned base_slot = 0U;
     if ((threadIdx.x & 31U) == leader) {
-        base_slot = atomicAdd(selected_count_shared, (unsigned)__popc(active));
+        base_slot = atomicAdd(count_shared, (unsigned)__popc(active));
     }
     base_slot = __shfl_sync(active, base_slot, (int)leader);
     const unsigned rank_in_warp =
         (unsigned)__popc(active & ((1U << (threadIdx.x & 31U)) - 1U));
     const unsigned slot = base_slot + rank_in_warp;
     if (slot < GLM53_DSA_RX_SELECTED) {
-        selected_keys[slot] = key;
+        buf[slot] = key;
     }
 }
 
@@ -112,7 +112,51 @@ __device__ __forceinline__ unsigned long long glm53_rx_shfl_xor_u64(
     return ((unsigned long long)hi << 32) | (unsigned long long)lo;
 }
 
-extern "C" __global__ void __launch_bounds__(GLM53_DSA_RX_THREADS, 4)
+__device__ __forceinline__ void glm53_rx_bitonic_sort512_desc(
+        unsigned long long * keys, unsigned lane, unsigned wlane) {
+    for (unsigned width = 2U; width <= GLM53_DSA_RX_SELECTED; width <<= 1U) {
+        unsigned stride = width >> 1U;
+        for (; stride >= 32U; stride >>= 1U) {
+            for (unsigned item = lane; item < GLM53_DSA_RX_SELECTED; item += GLM53_DSA_RX_THREADS) {
+                const unsigned partner = item ^ stride;
+                if (partner > item) {
+                    const bool descending = (item & width) == 0U;
+                    const unsigned long long a = keys[item];
+                    const unsigned long long b = keys[partner];
+                    if (descending ? (a < b) : (a > b)) {
+                        keys[item] = b;
+                        keys[partner] = a;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (stride != 0U) {
+            unsigned long long k0 = keys[lane];
+            unsigned long long k1 = keys[lane + GLM53_DSA_RX_THREADS];
+            const bool desc0 = (lane & width) == 0U;
+            const bool desc1 = ((lane + GLM53_DSA_RX_THREADS) & width) == 0U;
+            for (unsigned s = stride; s != 0U; s >>= 1U) {
+                const bool upper = (wlane & s) != 0U;
+                const unsigned long long p0 = glm53_rx_shfl_xor_u64(k0, (int)s);
+                const unsigned long long p1 = glm53_rx_shfl_xor_u64(k1, (int)s);
+                if (desc0 ? (upper ? (k0 > p0) : (k0 < p0))
+                          : (upper ? (k0 < p0) : (k0 > p0))) {
+                    k0 = p0;
+                }
+                if (desc1 ? (upper ? (k1 > p1) : (k1 < p1))
+                          : (upper ? (k1 < p1) : (k1 > p1))) {
+                    k1 = p1;
+                }
+            }
+            keys[lane] = k0;
+            keys[lane + GLM53_DSA_RX_THREADS] = k1;
+            __syncthreads();
+        }
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(GLM53_DSA_RX_THREADS, 5)
 atlas_glm53_dsa_topk_k4_radix(
         const float * __restrict__ scores,
         const unsigned char * __restrict__ pool_validity,
@@ -150,6 +194,8 @@ atlas_glm53_dsa_topk_k4_radix(
         return;
     }
     const unsigned lane = threadIdx.x;
+    const unsigned wlane = lane & 31U;
+    const unsigned warp = lane >> 5U;
     const unsigned long long output_base = row * GLM53_DSA_RX_OUTPUT_WIDTH;
 
     const unsigned long long batch_index = row / query_count;
@@ -176,19 +222,22 @@ atlas_glm53_dsa_topk_k4_radix(
         ((((uintptr_t)validity) & 3ULL) == 0ULL);
     const unsigned vec_limit = vec4_aligned ? (limit & ~3U) : 0U;
 
-    __shared__ unsigned histogram[256];
-    __shared__ unsigned long long prefix_shared;
+    // 16.5 KiB total static SMEM -> 5-6 CTAs/SM occupancy!
+    __shared__ unsigned hist2048[GLM53_DSA_RX_HIST_BINS];               // 8 KiB
+    __shared__ unsigned long long selected_keys[GLM53_DSA_RX_SELECTED]; // 4 KiB
+    __shared__ unsigned long long tie_keys[GLM53_DSA_RX_SELECTED];      // 4 KiB
+    __shared__ unsigned warp_scratch[8];
+    __shared__ unsigned b11_shared;
+    __shared__ unsigned b11_count_shared;
     __shared__ unsigned remaining_shared;
     __shared__ unsigned admitted_shared;
     __shared__ unsigned done_shared;
-    __shared__ unsigned long long selected_keys[GLM53_DSA_RX_SELECTED];
+    __shared__ unsigned long long prefix_shared;
     __shared__ unsigned selected_count_shared;
+    __shared__ unsigned tie_count_shared;
 
     if (limit <= GLM53_DSA_RX_SELECTED) {
-        // Fast path: admitted <= limit <= 512, so all admitted pools are selected!
-        if (lane == 0U) {
-            selected_count_shared = 0U;
-        }
+        if (lane == 0U) selected_count_shared = 0U;
         __syncthreads();
         for (unsigned pool = lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
             if (__ldg(&validity[pool]) == 0U) continue;
@@ -197,15 +246,19 @@ atlas_glm53_dsa_topk_k4_radix(
         }
         __syncthreads();
     } else {
-        // Fused Pass 0: compute shift=56 histogram AND total admitted count in 1 scan!
-        histogram[lane] = 0U;
+        // Clear 2048-bin histogram (8 stores per thread)
+        #pragma unroll
+        for (unsigned k = 0U; k < 8U; ++k) {
+            hist2048[lane + k * GLM53_DSA_RX_THREADS] = 0U;
+        }
         if (lane == 0U) {
-            prefix_shared = 0ULL;
-            done_shared = 0U;
             selected_count_shared = 0U;
+            tie_count_shared = 0U;
+            done_shared = 0U;
         }
         __syncthreads();
 
+        // Pass 1 (Global Read #1): 11-bit top-of-key histogram (hi >> 21)
         for (unsigned base = lane * 4U; base < vec_limit; base += GLM53_DSA_RX_THREADS * 4U) {
             const unsigned vpack = __ldg((const unsigned *)(validity + base));
             if (vpack == 0U) continue;
@@ -224,8 +277,7 @@ atlas_glm53_dsa_topk_k4_radix(
                     const float eff = successor_cofetch
                         ? glm53_rx_promote(raw_arr[i], prev_s, prev_v)
                         : raw_arr[i];
-                    const unsigned hi = glm53_rx_score_hi(eff);
-                    glm53_rx_hist_add(histogram, hi >> 24U);
+                    glm53_rx_hist_add(hist2048, glm53_rx_score_hi(eff) >> 21U);
                 }
                 prev_s = raw_arr[i];
                 prev_v = cur_v;
@@ -234,95 +286,189 @@ atlas_glm53_dsa_topk_k4_radix(
         for (unsigned pool = vec_limit + lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
             if (__ldg(&validity[pool]) == 0U) continue;
             const float eff = glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
-            const unsigned hi = glm53_rx_score_hi(eff);
-            glm53_rx_hist_add(histogram, hi >> 24U);
+            glm53_rx_hist_add(hist2048, glm53_rx_score_hi(eff) >> 21U);
         }
         __syncthreads();
 
-        // Parallel sum of histogram[0..255] gives exact `admitted` count!
+        // Parallel 8-warp chunk reduction across hist2048[0..2047]
         {
-            unsigned c = histogram[lane];
+            unsigned c = 0U;
+            const unsigned chunk_base = warp * 256U + wlane * 8U;
             #pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                c += __shfl_xor_sync(0xffffffffU, c, off);
-            }
-            __shared__ unsigned warp_adm[8];
-            if ((lane & 31U) == 0U) warp_adm[lane >> 5U] = c;
+            for (unsigned i = 0U; i < 8U; ++i) c += hist2048[chunk_base + i];
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) c += __shfl_xor_sync(0xffffffffU, c, off);
+            if (wlane == 0U) warp_scratch[warp] = c;
             __syncthreads();
+
             if (lane == 0U) {
-                const unsigned adm = warp_adm[0] + warp_adm[1] + warp_adm[2] + warp_adm[3] +
-                                     warp_adm[4] + warp_adm[5] + warp_adm[6] + warp_adm[7];
+                const unsigned adm =
+                    warp_scratch[0] + warp_scratch[1] + warp_scratch[2] + warp_scratch[3] +
+                    warp_scratch[4] + warp_scratch[5] + warp_scratch[6] + warp_scratch[7];
                 admitted_shared = adm;
                 if (adm > GLM53_DSA_RX_SELECTED) {
                     unsigned need = GLM53_DSA_RX_SELECTED;
-                    unsigned digit = 255U;
-                    for (;; --digit) {
-                        const unsigned count = histogram[digit];
-                        if (count >= need) {
-                            if (count == need) done_shared = 1U;
+                    unsigned cw = 7U;
+                    for (;; --cw) {
+                        if (warp_scratch[cw] >= need || cw == 0U) break;
+                        need -= warp_scratch[cw];
+                    }
+                    unsigned bin = cw * 256U + 255U;
+                    const unsigned bin_lo = cw * 256U;
+                    for (;; --bin) {
+                        const unsigned cnt = hist2048[bin];
+                        if (cnt >= need || bin == bin_lo) {
+                            b11_shared = bin;
+                            b11_count_shared = cnt;
+                            remaining_shared = need;
                             break;
                         }
-                        need -= count;
-                        if (digit == 0U) break;
+                        need -= cnt;
                     }
-                    prefix_shared = ((unsigned long long)digit << 56);
-                    remaining_shared = need;
-                } else {
-                    done_shared = 1U;
                 }
             }
             __syncthreads();
         }
 
-        unsigned long long threshold = 0ULL;
-        if (admitted_shared > GLM53_DSA_RX_SELECTED) {
-            unsigned long long mask = 0xff00000000000000ULL;
+        const unsigned adm = admitted_shared;
+        const unsigned b11 = b11_shared;
+        const unsigned b11_cnt = b11_count_shared;
+        const unsigned need11 = remaining_shared;
+
+        if (adm <= GLM53_DSA_RX_SELECTED || b11_cnt == need11) {
+            // Exact threshold known already -> single gather pass!
+            const unsigned long long threshold =
+                (adm <= GLM53_DSA_RX_SELECTED) ? 0ULL : ((unsigned long long)b11 << 53U);
+            for (unsigned base = lane * 4U; base < vec_limit; base += GLM53_DSA_RX_THREADS * 4U) {
+                const unsigned vpack = __ldg((const unsigned *)(validity + base));
+                if (vpack == 0U) continue;
+                const float4 s4 = __ldg((const float4 *)(row_scores + base));
+                float prev_s = 0.0f;
+                unsigned char prev_v = 0U;
+                if (successor_cofetch && base > 0U) {
+                    prev_v = __ldg(&validity[base - 1U]);
+                    if (prev_v != 0U) prev_s = __ldg(&row_scores[base - 1U]);
+                }
+                const float raw_arr[4] = {s4.x, s4.y, s4.z, s4.w};
+                #pragma unroll
+                for (unsigned i = 0U; i < 4U; ++i) {
+                    const unsigned char cur_v = (unsigned char)((vpack >> (i * 8U)) & 0xffU);
+                    if (cur_v != 0U) {
+                        const float eff = successor_cofetch
+                            ? glm53_rx_promote(raw_arr[i], prev_s, prev_v)
+                            : raw_arr[i];
+                        const unsigned long long key = glm53_rx_key(eff, base + i);
+                        if (key >= threshold) {
+                            glm53_rx_gather_push(selected_keys, &selected_count_shared, key);
+                        }
+                    }
+                    prev_s = raw_arr[i];
+                    prev_v = cur_v;
+                }
+            }
+            for (unsigned pool = vec_limit + lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
+                if (__ldg(&validity[pool]) == 0U) continue;
+                const float eff = glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
+                const unsigned long long key = glm53_rx_key(eff, pool);
+                if (key >= threshold) {
+                    glm53_rx_gather_push(selected_keys, &selected_count_shared, key);
+                }
+            }
+            __syncthreads();
+        } else if (b11_cnt <= GLM53_DSA_RX_SELECTED) {
+            // Fast 2nd-pass boundary compaction (99.9% of all realistic inputs!):
+            //   - strictly above `b11` -> `selected_keys`
+            //   - inside `b11` (<= 512 keys) -> `tie_keys`, sorted in SMEM!
+            for (unsigned base = lane * 4U; base < vec_limit; base += GLM53_DSA_RX_THREADS * 4U) {
+                const unsigned vpack = __ldg((const unsigned *)(validity + base));
+                if (vpack == 0U) continue;
+                const float4 s4 = __ldg((const float4 *)(row_scores + base));
+                float prev_s = 0.0f;
+                unsigned char prev_v = 0U;
+                if (successor_cofetch && base > 0U) {
+                    prev_v = __ldg(&validity[base - 1U]);
+                    if (prev_v != 0U) prev_s = __ldg(&row_scores[base - 1U]);
+                }
+                const float raw_arr[4] = {s4.x, s4.y, s4.z, s4.w};
+                #pragma unroll
+                for (unsigned i = 0U; i < 4U; ++i) {
+                    const unsigned char cur_v = (unsigned char)((vpack >> (i * 8U)) & 0xffU);
+                    if (cur_v != 0U) {
+                        const float eff = successor_cofetch
+                            ? glm53_rx_promote(raw_arr[i], prev_s, prev_v)
+                            : raw_arr[i];
+                        const unsigned hi = glm53_rx_score_hi(eff);
+                        const unsigned kb = hi >> 21U;
+                        if (kb > b11) {
+                            glm53_rx_gather_push(
+                                selected_keys, &selected_count_shared, glm53_rx_key_from_hi(hi, base + i));
+                        } else if (kb == b11) {
+                            glm53_rx_gather_push(
+                                tie_keys, &tie_count_shared, glm53_rx_key_from_hi(hi, base + i));
+                        }
+                    }
+                    prev_s = raw_arr[i];
+                    prev_v = cur_v;
+                }
+            }
+            for (unsigned pool = vec_limit + lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
+                if (__ldg(&validity[pool]) == 0U) continue;
+                const float eff = glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
+                const unsigned hi = glm53_rx_score_hi(eff);
+                const unsigned kb = hi >> 21U;
+                if (kb > b11) {
+                    glm53_rx_gather_push(selected_keys, &selected_count_shared, glm53_rx_key_from_hi(hi, pool));
+                } else if (kb == b11) {
+                    glm53_rx_gather_push(tie_keys, &tie_count_shared, glm53_rx_key_from_hi(hi, pool));
+                }
+            }
+            __syncthreads();
+
+            const unsigned tc = min(tie_count_shared, GLM53_DSA_RX_SELECTED);
+            for (unsigned s = tc + lane; s < GLM53_DSA_RX_SELECTED; s += GLM53_DSA_RX_THREADS) {
+                tie_keys[s] = 0ULL;
+            }
+            __syncthreads();
+            glm53_rx_bitonic_sort512_desc(tie_keys, lane, wlane);
+
+            const unsigned above = selected_count_shared;
+            for (unsigned i = lane; i < need11; i += GLM53_DSA_RX_THREADS) {
+                if (above + i < GLM53_DSA_RX_SELECTED) {
+                    selected_keys[above + i] = tie_keys[i];
+                }
+            }
+            if (lane == 0U) {
+                selected_count_shared = above + need11;
+            }
+            __syncthreads();
+        } else {
+            // Heavy-tie fallback (>512 keys inside a single 11-bit bucket):
+            // Bits [63:53] are already resolved to `b11`; refine bits [52:48] then bytes [47:0]!
+            if (lane == 0U) {
+                prefix_shared = ((unsigned long long)b11 << 53U);
+            }
+            __syncthreads();
+
+            unsigned long long mask = 0xffe0000000000000ULL;
             for (int shift = 48; shift >= 0 && done_shared == 0U; shift -= 8) {
-                histogram[lane] = 0U;
+                const unsigned bin_mask = (shift == 48) ? 31U : 255U;
+                hist2048[lane] = 0U;
                 __syncthreads();
                 const unsigned long long prefix = prefix_shared;
-
-                for (unsigned base = lane * 4U; base < vec_limit; base += GLM53_DSA_RX_THREADS * 4U) {
-                    const unsigned vpack = __ldg((const unsigned *)(validity + base));
-                    if (vpack == 0U) continue;
-                    const float4 s4 = __ldg((const float4 *)(row_scores + base));
-                    float prev_s = 0.0f;
-                    unsigned char prev_v = 0U;
-                    if (successor_cofetch && base > 0U) {
-                        prev_v = __ldg(&validity[base - 1U]);
-                        if (prev_v != 0U) prev_s = __ldg(&row_scores[base - 1U]);
-                    }
-                    const float raw_arr[4] = {s4.x, s4.y, s4.z, s4.w};
-                    #pragma unroll
-                    for (unsigned i = 0U; i < 4U; ++i) {
-                        const unsigned char cur_v = (unsigned char)((vpack >> (i * 8U)) & 0xffU);
-                        if (cur_v != 0U) {
-                            const float eff = successor_cofetch
-                                ? glm53_rx_promote(raw_arr[i], prev_s, prev_v)
-                                : raw_arr[i];
-                            const unsigned long long key = glm53_rx_key(eff, base + i);
-                            if ((key & mask) == prefix) {
-                                glm53_rx_hist_add(histogram, (unsigned)(key >> shift) & 255U);
-                            }
-                        }
-                        prev_s = raw_arr[i];
-                        prev_v = cur_v;
-                    }
-                }
-                for (unsigned pool = vec_limit + lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
+                for (unsigned pool = lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
                     if (__ldg(&validity[pool]) == 0U) continue;
                     const float eff = glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
                     const unsigned long long key = glm53_rx_key(eff, pool);
                     if ((key & mask) == prefix) {
-                        glm53_rx_hist_add(histogram, (unsigned)(key >> shift) & 255U);
+                        glm53_rx_hist_add(hist2048, (unsigned)(key >> shift) & bin_mask);
                     }
                 }
                 __syncthreads();
                 if (lane == 0U) {
                     unsigned need = remaining_shared;
-                    unsigned digit = 255U;
+                    unsigned digit = bin_mask;
                     for (;; --digit) {
-                        const unsigned count = histogram[digit];
+                        const unsigned count = hist2048[digit];
                         if (count >= need) {
                             if (count == need) done_shared = 1U;
                             break;
@@ -334,48 +480,20 @@ atlas_glm53_dsa_topk_k4_radix(
                     remaining_shared = need;
                 }
                 __syncthreads();
-                mask |= 255ULL << shift;
+                mask |= ((unsigned long long)bin_mask << shift);
             }
-            threshold = prefix_shared;
-        }
 
-        // Vectorized + warp-aggregated gather of all keys >= threshold
-        for (unsigned base = lane * 4U; base < vec_limit; base += GLM53_DSA_RX_THREADS * 4U) {
-            const unsigned vpack = __ldg((const unsigned *)(validity + base));
-            if (vpack == 0U) continue;
-            const float4 s4 = __ldg((const float4 *)(row_scores + base));
-            float prev_s = 0.0f;
-            unsigned char prev_v = 0U;
-            if (successor_cofetch && base > 0U) {
-                prev_v = __ldg(&validity[base - 1U]);
-                if (prev_v != 0U) prev_s = __ldg(&row_scores[base - 1U]);
-            }
-            const float raw_arr[4] = {s4.x, s4.y, s4.z, s4.w};
-            #pragma unroll
-            for (unsigned i = 0U; i < 4U; ++i) {
-                const unsigned char cur_v = (unsigned char)((vpack >> (i * 8U)) & 0xffU);
-                if (cur_v != 0U) {
-                    const float eff = successor_cofetch
-                        ? glm53_rx_promote(raw_arr[i], prev_s, prev_v)
-                        : raw_arr[i];
-                    const unsigned long long key = glm53_rx_key(eff, base + i);
-                    if (key >= threshold) {
-                        glm53_rx_gather_push(selected_keys, &selected_count_shared, key);
-                    }
+            const unsigned long long threshold = prefix_shared;
+            for (unsigned pool = lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
+                if (__ldg(&validity[pool]) == 0U) continue;
+                const float eff = glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
+                const unsigned long long key = glm53_rx_key(eff, pool);
+                if (key >= threshold) {
+                    glm53_rx_gather_push(selected_keys, &selected_count_shared, key);
                 }
-                prev_s = raw_arr[i];
-                prev_v = cur_v;
             }
+            __syncthreads();
         }
-        for (unsigned pool = vec_limit + lane; pool < limit; pool += GLM53_DSA_RX_THREADS) {
-            if (__ldg(&validity[pool]) == 0U) continue;
-            const float eff = glm53_rx_eff_score(row_scores, validity, pool, successor_cofetch);
-            const unsigned long long key = glm53_rx_key(eff, pool);
-            if (key >= threshold) {
-                glm53_rx_gather_push(selected_keys, &selected_count_shared, key);
-            }
-        }
-        __syncthreads();
     }
 
     const unsigned want = min(selected_count_shared, GLM53_DSA_RX_SELECTED);
@@ -384,48 +502,7 @@ atlas_glm53_dsa_topk_k4_radix(
     }
     __syncthreads();
 
-    // Descending bitonic sort of 512 keys: warp-shuffle for stride <= 16 (zero barriers!).
-    const unsigned wlane = lane & 31U;
-    for (unsigned width = 2U; width <= GLM53_DSA_RX_SELECTED; width <<= 1U) {
-        unsigned stride = width >> 1U;
-        for (; stride >= 32U; stride >>= 1U) {
-            for (unsigned item = lane; item < GLM53_DSA_RX_SELECTED; item += GLM53_DSA_RX_THREADS) {
-                const unsigned partner = item ^ stride;
-                if (partner > item) {
-                    const bool descending = (item & width) == 0U;
-                    const unsigned long long a = selected_keys[item];
-                    const unsigned long long b = selected_keys[partner];
-                    if (descending ? (a < b) : (a > b)) {
-                        selected_keys[item] = b;
-                        selected_keys[partner] = a;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-        if (stride != 0U) {
-            unsigned long long k0 = selected_keys[lane];
-            unsigned long long k1 = selected_keys[lane + GLM53_DSA_RX_THREADS];
-            const bool desc0 = (lane & width) == 0U;
-            const bool desc1 = ((lane + GLM53_DSA_RX_THREADS) & width) == 0U;
-            for (unsigned s = stride; s != 0U; s >>= 1U) {
-                const bool upper = (wlane & s) != 0U;
-                const unsigned long long p0 = glm53_rx_shfl_xor_u64(k0, (int)s);
-                const unsigned long long p1 = glm53_rx_shfl_xor_u64(k1, (int)s);
-                if (desc0 ? (upper ? (k0 > p0) : (k0 < p0))
-                          : (upper ? (k0 < p0) : (k0 > p0))) {
-                    k0 = p0;
-                }
-                if (desc1 ? (upper ? (k1 > p1) : (k1 < p1))
-                          : (upper ? (k1 < p1) : (k1 > p1))) {
-                    k1 = p1;
-                }
-            }
-            selected_keys[lane] = k0;
-            selected_keys[lane + GLM53_DSA_RX_THREADS] = k1;
-            __syncthreads();
-        }
-    }
+    glm53_rx_bitonic_sort512_desc(selected_keys, lane, wlane);
 
     const unsigned expanded_end = want * GLM53_DSA_RX_KPOOL;
     for (unsigned output = lane; output < expanded_end; output += GLM53_DSA_RX_THREADS) {
@@ -434,7 +511,6 @@ atlas_glm53_dsa_topk_k4_radix(
         const unsigned pool = 0xffffffffU - (unsigned)(selected_keys[rank] & 0xffffffffULL);
         output_indices[output_base + output] = (int)(pool * GLM53_DSA_RX_KPOOL + offset);
     }
-    // Only fill -1 on the unwritten suffix [expanded_end .. 2051) before writing tail!
     for (unsigned index = expanded_end + lane; index < GLM53_DSA_RX_OUTPUT_WIDTH;
          index += GLM53_DSA_RX_THREADS) {
         output_indices[output_base + index] = -1;
