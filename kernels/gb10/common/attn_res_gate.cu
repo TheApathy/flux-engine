@@ -8,19 +8,19 @@
 //      Warp-reduced `UpcastMode::FullLayer` RMSNorm (FP32 variance accumulation)
 //      + `scaled_query` dot product + numerically stable online softmax +
 //      weighted residual combination across `S <= 16` source block pointers,
-//      with single-pass on-chip register + shared-memory source caching.
+//      with single-pass hybrid shared-memory + register source caching.
 //   2. `atlas_attn_res_message_gate_bf16` / `atlas_attn_res_message_gate_f32`:
 //      Fused low-rank `MessageGates` update combining projected hidden state and
 //      sublayer message (`SharedAcrossGates` or `PerGate`) with
-//      `forget_gain_weights` (`[2, hidden_dim, rank]`) to compute sigmoid gates
-//      `f`, `g` and `h_next = f * h_prev + g * sublayer_out`.
+//      `forget_gain_weights` (`[2, hidden_dim, rank]`) via warp-specialized
+//      128-bit (`uint4`/`float4`) activation prefetch and compacted vector stores.
 
 #include <cuda_bf16.h>
 #include <math_constants.h>
 
 static constexpr unsigned int ATLAS_ATTN_RES_MAX_SOURCES = 16u;
 static constexpr unsigned int ATLAS_ATTN_RES_SMEM_CACHE_U128 = 2560u; // 40 KiB (10x H=2048 BF16)
-static constexpr unsigned int ATLAS_ATTN_RES_REG_TAIL_U128 = 6u;
+static constexpr unsigned int ATLAS_ATTN_RES_REG_TAIL_U128 = 6u;      // +6 regs = 16/16 single-pass!
 static constexpr unsigned int ATLAS_MSG_GATE_TILE_K = 256u;
 
 __device__ __forceinline__ void attn_res_unpack_bf16x2(
@@ -46,15 +46,19 @@ __device__ __forceinline__ void attn_res_accum_sq_dot_bf16x8(
     float& sum_sq,
     float& raw_dot
 ) {
-    float x0, x1, x2, x3, x4, x5, x6, x7;
+    float x0, x1;
     attn_res_unpack_bf16x2(xv.x, x0, x1);
-    attn_res_unpack_bf16x2(xv.y, x2, x3);
-    attn_res_unpack_bf16x2(xv.z, x4, x5);
-    attn_res_unpack_bf16x2(xv.w, x6, x7);
-    sum_sq += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3
-            + x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
-    raw_dot += x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3
-             + x4 * q4 + x5 * q5 + x6 * q6 + x7 * q7;
+    sum_sq += x0 * x0 + x1 * x1;
+    raw_dot += x0 * q0 + x1 * q1;
+    attn_res_unpack_bf16x2(xv.y, x0, x1);
+    sum_sq += x0 * x0 + x1 * x1;
+    raw_dot += x0 * q2 + x1 * q3;
+    attn_res_unpack_bf16x2(xv.z, x0, x1);
+    sum_sq += x0 * x0 + x1 * x1;
+    raw_dot += x0 * q4 + x1 * q5;
+    attn_res_unpack_bf16x2(xv.w, x0, x1);
+    sum_sq += x0 * x0 + x1 * x1;
+    raw_dot += x0 * q6 + x1 * q7;
 }
 
 __device__ __forceinline__ void attn_res_mad_bf16x8(
@@ -63,19 +67,35 @@ __device__ __forceinline__ void attn_res_mad_bf16x8(
     float& acc0, float& acc1, float& acc2, float& acc3,
     float& acc4, float& acc5, float& acc6, float& acc7
 ) {
-    float v0, v1, v2, v3, v4, v5, v6, v7;
+    float v0, v1;
     attn_res_unpack_bf16x2(xv.x, v0, v1);
-    attn_res_unpack_bf16x2(xv.y, v2, v3);
-    attn_res_unpack_bf16x2(xv.z, v4, v5);
-    attn_res_unpack_bf16x2(xv.w, v6, v7);
     acc0 += w * v0;
     acc1 += w * v1;
-    acc2 += w * v2;
-    acc3 += w * v3;
-    acc4 += w * v4;
-    acc5 += w * v5;
-    acc6 += w * v6;
-    acc7 += w * v7;
+    attn_res_unpack_bf16x2(xv.y, v0, v1);
+    acc2 += w * v0;
+    acc3 += w * v1;
+    attn_res_unpack_bf16x2(xv.z, v0, v1);
+    acc4 += w * v0;
+    acc5 += w * v1;
+    attn_res_unpack_bf16x2(xv.w, v0, v1);
+    acc6 += w * v0;
+    acc7 += w * v1;
+}
+
+__device__ __forceinline__ float attn_res_dot_bf16x8_smem(
+    const uint4& wv,
+    const float* s_z
+) {
+    float w0, w1;
+    attn_res_unpack_bf16x2(wv.x, w0, w1);
+    float acc = s_z[0] * w0 + s_z[1] * w1;
+    attn_res_unpack_bf16x2(wv.y, w0, w1);
+    acc += s_z[2] * w0 + s_z[3] * w1;
+    attn_res_unpack_bf16x2(wv.z, w0, w1);
+    acc += s_z[4] * w0 + s_z[5] * w1;
+    attn_res_unpack_bf16x2(wv.w, w0, w1);
+    acc += s_z[6] * w0 + s_z[7] * w1;
+    return acc;
 }
 
 __device__ __forceinline__ float attn_res_warp_reduce_sum(float val) {
@@ -208,11 +228,11 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
                     reinterpret_cast<unsigned long long>(scaled_query)
                     | reinterpret_cast<unsigned long long>(out);
                 if (!unaligned16 && ((qo_bits & 15ull) == 0ull)) {
-                    s_align_mode = 3; // 16-byte aligned
+                    s_align_mode = 3;
                 } else if (!unaligned8 && ((qo_bits & 7ull) == 0ull)) {
-                    s_align_mode = 2; // 8-byte aligned
+                    s_align_mode = 2;
                 } else if (!unaligned4 && ((qo_bits & 3ull) == 0ull)) {
-                    s_align_mode = 1; // 4-byte aligned
+                    s_align_mode = 1;
                 } else {
                     s_align_mode = 0;
                 }
@@ -238,8 +258,6 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
     const unsigned int lane_id = tid & 31u;
     const unsigned int num_warps = (blockDim.x + 31u) >> 5;
 
-    // Fast Path 1: Single-group 4-way pipelined uint4 single-pass cache
-    // (`10` sources in 40 KiB smem + `6` sources in registers = 16/16 cached for H=2048, blk=256!)
     if (align_mode == 3 && ((hidden_dim & 7u) == 0u) && ((hidden_dim >> 3) <= blockDim.x)
         && ((blockDim.x & 31u) == 0u)) {
         const unsigned int vec8_dim = hidden_dim >> 3;
@@ -305,6 +323,33 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
                         s_red_sq[s + 3u][warp_id] = sq3;
                         s_red_dot[s + 3u][warp_id] = dt3;
                     }
+                }
+                if (s + 1u < smem_s) {
+                    uint4 xv0 = make_uint4(0u, 0u, 0u, 0u);
+                    uint4 xv1 = make_uint4(0u, 0u, 0u, 0u);
+                    if (tid < vec8_dim) {
+                        xv0 = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s + 0u]) + tid);
+                        xv1 = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s + 1u]) + tid);
+                        s_src_cache[(s + 0u) * vec8_dim + tid] = xv0;
+                        s_src_cache[(s + 1u) * vec8_dim + tid] = xv1;
+                    }
+                    float sq0 = 0.0f, dt0 = 0.0f;
+                    float sq1 = 0.0f, dt1 = 0.0f;
+                    if (tid < vec8_dim) {
+                        attn_res_accum_sq_dot_bf16x8(xv0, q0, q1, q2, q3, q4, q5, q6, q7, sq0, dt0);
+                        attn_res_accum_sq_dot_bf16x8(xv1, q0, q1, q2, q3, q4, q5, q6, q7, sq1, dt1);
+                    }
+                    sq0 = attn_res_warp_reduce_sum(sq0);
+                    dt0 = attn_res_warp_reduce_sum(dt0);
+                    sq1 = attn_res_warp_reduce_sum(sq1);
+                    dt1 = attn_res_warp_reduce_sum(dt1);
+                    if (lane_id == 0u) {
+                        s_red_sq[s + 0u][warp_id] = sq0;
+                        s_red_dot[s + 0u][warp_id] = dt0;
+                        s_red_sq[s + 1u][warp_id] = sq1;
+                        s_red_dot[s + 1u][warp_id] = dt1;
+                    }
+                    s += 2u;
                 }
                 for (; s < smem_s; ++s) {
                     float sq = 0.0f, dt = 0.0f;
@@ -401,8 +446,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
             return;
         }
 
-        // Fast Path 2: Multi-group 4-way pipelined uint4 Pass 1 + smem cache + full-CTA Pass 2
-        // Covers e.g. H=2048 at blockDim.x=512 or 1024, H=4096 at blockDim.x=1024.
+        // Multi-group (`blk=512, 1024`): all groups issue 4x uint4 bursts in parallel!
         if (tid < num_groups * grp_threads) {
             const unsigned int grp_id = tid / grp_threads;
             const unsigned int grp_tid = tid - grp_id * grp_threads;
@@ -487,7 +531,6 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
         attn_res_finalize_softmax_from_smem(
             s_red_sq, s_red_dot, s_weights, num_sources, vec8_warps, hidden_dim, eps);
 
-        // Engage all active threads in Pass 2 (`uint2` when hidden_dim/4 <= blockDim.x, else `uint32_t`).
         const unsigned int vec4_dim = hidden_dim >> 2;
         if (vec4_dim <= blockDim.x) {
             if (tid < vec4_dim) {
@@ -548,7 +591,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
         return;
     }
 
-    // General Path (arbitrary hidden_dim > 8*blockDim.x, odd hidden_dim, or unaligned pointers)
+    // General Path (`hidden_dim > 8*blockDim.x`, odd `hidden_dim`, or unaligned pointers)
     if (align_mode == 3) {
         const unsigned int vec8_dim = hidden_dim >> 3;
         const unsigned int vec8_elems = vec8_dim << 3;
@@ -559,21 +602,17 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
 
         for (unsigned int s = 0u; s < num_sources; ++s) {
             const uint4* x128 = reinterpret_cast<const uint4*>(s_ptrs[s]);
-            float sum_sq = 0.0f;
-            float raw_dot = 0.0f;
+            float sum_sq = 0.0f, raw_dot = 0.0f;
             for (unsigned int i = tid; i < vec8_dim; i += blockDim.x) {
                 const uint4 qv = __ldg(q128 + i);
                 const uint4 xv = __ldg(x128 + i);
-                if (s < smem_s) {
-                    s_src_cache[s * vec8_dim + i] = xv;
-                }
+                if (s < smem_s) s_src_cache[s * vec8_dim + i] = xv;
                 float q0, q1, q2, q3, q4, q5, q6, q7;
                 attn_res_unpack_bf16x2(qv.x, q0, q1);
                 attn_res_unpack_bf16x2(qv.y, q2, q3);
                 attn_res_unpack_bf16x2(qv.z, q4, q5);
                 attn_res_unpack_bf16x2(qv.w, q6, q7);
-                attn_res_accum_sq_dot_bf16x8(
-                    xv, q0, q1, q2, q3, q4, q5, q6, q7, sum_sq, raw_dot);
+                attn_res_accum_sq_dot_bf16x8(xv, q0, q1, q2, q3, q4, q5, q6, q7, sum_sq, raw_dot);
             }
             for (unsigned int d = vec8_elems + tid; d < hidden_dim; d += blockDim.x) {
                 const float xv = __bfloat162float(__ldg(s_ptrs[s] + d));
@@ -634,8 +673,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
 
         for (unsigned int s = 0u; s < num_sources; ++s) {
             const unsigned int* x32 = reinterpret_cast<const unsigned int*>(s_ptrs[s]);
-            float sum_sq = 0.0f;
-            float raw_dot = 0.0f;
+            float sum_sq = 0.0f, raw_dot = 0.0f;
             for (unsigned int i = tid; i < half_dim; i += blockDim.x) {
                 float x0, x1, q0, q1;
                 attn_res_unpack_bf16x2(__ldg(x32 + i), x0, x1);
@@ -689,8 +727,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
     } else {
         for (unsigned int s = 0u; s < num_sources; ++s) {
             const __nv_bfloat16* x = s_ptrs[s];
-            float sum_sq = 0.0f;
-            float raw_dot = 0.0f;
+            float sum_sq = 0.0f, raw_dot = 0.0f;
             for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
                 const float xv = __bfloat162float(__ldg(x + d));
                 const float qv = __bfloat162float(__ldg(scaled_query + d));
@@ -792,8 +829,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
 
         for (unsigned int s = 0u; s < num_sources; ++s) {
             const float4* x128 = reinterpret_cast<const float4*>(s_ptrs[s]);
-            float sum_sq = 0.0f;
-            float raw_dot = 0.0f;
+            float sum_sq = 0.0f, raw_dot = 0.0f;
             for (unsigned int i = tid; i < vec4_dim; i += blockDim.x) {
                 const float4 qv = __ldg(q128 + i);
                 const float4 xv = __ldg(x128 + i);
@@ -821,8 +857,7 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
     } else {
         for (unsigned int s = 0u; s < num_sources; ++s) {
             const float* x = s_ptrs[s];
-            float sum_sq = 0.0f;
-            float raw_dot = 0.0f;
+            float sum_sq = 0.0f, raw_dot = 0.0f;
             for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
                 const float xv = __ldg(x + d);
                 const float qv = __ldg(scaled_query + d);
@@ -850,7 +885,6 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
         const unsigned int vec4_dim = hidden_dim >> 2;
         const unsigned int vec4_elems = vec4_dim << 2;
         float4* out128 = reinterpret_cast<float4*>(out);
-
         for (unsigned int i = tid; i < vec4_dim; i += blockDim.x) {
             float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             #pragma unroll 4
@@ -884,12 +918,6 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
 
 // Fused Low-Rank MessageGate Update (BF16 I/O, FP32 accumulation).
 //
-// Combines low-rank state and message projections (`[rows, rank]`) with
-// `forget_gain_weights` (`[2, hidden_dim, rank]`) to compute sigmoid forget
-// gate `f` and gain gate `g`, updating `h_next = f * h_prev + g * sublayer_out`.
-// For `SharedAcrossGates`, pass `gain_state_proj == forget_state_proj` and
-// `gain_msg_proj == forget_msg_proj`.
-//
 // Grid:  (rows, ceil(hidden_dim / 256), 1)
 // Block: (256, 1, 1)
 extern "C" __global__ void atlas_attn_res_message_gate_bf16(
@@ -907,24 +935,19 @@ extern "C" __global__ void atlas_attn_res_message_gate_bf16(
 ) {
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
-    const unsigned int d = blockIdx.y * blockDim.x + tid;
+    const unsigned int d_base = blockIdx.y * blockDim.x;
+    const unsigned int d = d_base + tid;
     if (row >= rows || hidden_dim == 0u || rank == 0u) {
         return;
     }
 
-    // Issue activation DRAM loads immediately to overlap latency with projection & weight math.
-    const unsigned long long elem_idx =
-        static_cast<unsigned long long>(row) * static_cast<unsigned long long>(hidden_dim) + d;
-    float hp = 0.0f;
-    float so = 0.0f;
-    if (d < hidden_dim) {
-        hp = __bfloat162float(__ldg(h_prev + elem_idx));
-        so = __bfloat162float(__ldg(sublayer_out + elem_idx));
-    }
-
+    __shared__ __align__(16) uint4 s_act[64];
     __shared__ float s_zf[ATLAS_MSG_GATE_TILE_K];
     __shared__ float s_zg[ATLAS_MSG_GATE_TILE_K];
 
+    const unsigned long long row_off =
+        static_cast<unsigned long long>(row) * static_cast<unsigned long long>(hidden_dim);
+    const unsigned long long elem_idx = row_off + d;
     const unsigned long long row_rank_off =
         static_cast<unsigned long long>(row) * static_cast<unsigned long long>(rank);
     const unsigned long long gate_stride =
@@ -939,88 +962,111 @@ extern "C" __global__ void atlas_attn_res_message_gate_bf16(
     const bool same_gate_latents =
         (gain_state_proj == forget_state_proj) && (gain_msg_proj == forget_msg_proj);
 
-    float f_logit = 0.0f;
-    float g_logit = 0.0f;
+    const __nv_bfloat16* hp_tile = h_prev + row_off + d_base;
+    const __nv_bfloat16* so_tile = sublayer_out + row_off + d_base;
+    __nv_bfloat16* hn_tile = h_next + row_off + d_base;
+    const unsigned long long tile_align_bits =
+        reinterpret_cast<unsigned long long>(hp_tile)
+        | reinterpret_cast<unsigned long long>(so_tile)
+        | reinterpret_cast<unsigned long long>(hn_tile)
+        | reinterpret_cast<unsigned long long>(
+            forget_gain_weights + static_cast<unsigned long long>(d_base) * rank)
+        | reinterpret_cast<unsigned long long>(
+            forget_gain_weights + gate_stride + static_cast<unsigned long long>(d_base) * rank);
 
-    // Single-tile (`rank == 16`, 16B-aligned) pipelined ULDS fast path:
-    // issue activation, latent, AND weight `__ldg` loads all BEFORE `__syncthreads()`!
-    if (rank == 16u) {
-        const unsigned long long wf_wg_bits = (d < hidden_dim)
-            ? (reinterpret_cast<unsigned long long>(wf_row)
-               | reinterpret_cast<unsigned long long>(wg_row))
-            : 0ull;
-        uint4 wfv0 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 wfv1 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 wgv0 = make_uint4(0u, 0u, 0u, 0u);
-        uint4 wgv1 = make_uint4(0u, 0u, 0u, 0u);
-        const bool aligned16 = (d < hidden_dim) && ((wf_wg_bits & 15ull) == 0ull);
-        if (aligned16) {
-            const uint4* wf128 = reinterpret_cast<const uint4*>(wf_row);
-            const uint4* wg128 = reinterpret_cast<const uint4*>(wg_row);
-            wfv0 = __ldg(wf128 + 0u);
-            wfv1 = __ldg(wf128 + 1u);
-            wgv0 = __ldg(wg128 + 0u);
-            wgv1 = __ldg(wg128 + 1u);
+    // Warp-specialized 128-bit coalesced fast path for full 256-wide tiles (`rank = 8, 16, ...`):
+    //   - Warp 0 loads 256 BF16s of `h_prev` (`LDG.E.128`)
+    //   - Warp 1 loads 256 BF16s of `sublayer_out` (`LDG.E.128`)
+    //   - Warps 2..7 load `s_zf` / `s_zg` in parallel
+    //   - All 8 warps prefetch `wf` / `wg` (`LDG.E.128`) before the single `__syncthreads()`
+    //   - Each warp packs & writes `h_next` via 4-lane `STG.E.128` (`uint4`) with zero extra sync.
+    if ((rank <= ATLAS_MSG_GATE_TILE_K) && ((rank & 7u) == 0u)
+        && blockDim.x == 256u && (d_base + 256u <= hidden_dim)
+        && ((tile_align_bits & 15ull) == 0ull)) {
+        if (tid < 32u) {
+            s_act[tid] = __ldg(reinterpret_cast<const uint4*>(hp_tile) + tid);
+        } else if (tid < 64u) {
+            s_act[tid] = __ldg(reinterpret_cast<const uint4*>(so_tile) + (tid - 32u));
         }
-        if (tid < 16u) {
-            const unsigned long long idx = row_rank_off + tid;
+        for (unsigned int k = (tid + 192u) & 255u; k < rank; k += 256u) {
+            const unsigned long long idx = row_rank_off + k;
             const float fs = __bfloat162float(__ldg(forget_state_proj + idx));
             const float fm =
                 (forget_msg_proj != nullptr) ? __bfloat162float(__ldg(forget_msg_proj + idx)) : 0.0f;
             const float zf = fs + fm;
-            s_zf[tid] = zf;
+            s_zf[k] = zf;
             if (same_gate_latents) {
-                s_zg[tid] = zf;
+                s_zg[k] = zf;
             } else {
                 const float gs = __bfloat162float(__ldg(gain_state_proj + idx));
                 const float gm =
                     (gain_msg_proj != nullptr) ? __bfloat162float(__ldg(gain_msg_proj + idx)) : 0.0f;
-                s_zg[tid] = gs + gm;
+                s_zg[k] = gs + gm;
             }
         }
-        __syncthreads();
 
-        if (d < hidden_dim) {
-            if (aligned16) {
-                float a0, a1, a2, a3, a4, a5, a6, a7;
-                float b0, b1, b2, b3, b4, b5, b6, b7;
-                attn_res_unpack_bf16x2(wfv0.x, a0, a1);
-                attn_res_unpack_bf16x2(wfv0.y, a2, a3);
-                attn_res_unpack_bf16x2(wfv0.z, a4, a5);
-                attn_res_unpack_bf16x2(wfv0.w, a6, a7);
-                attn_res_unpack_bf16x2(wgv0.x, b0, b1);
-                attn_res_unpack_bf16x2(wgv0.y, b2, b3);
-                attn_res_unpack_bf16x2(wgv0.z, b4, b5);
-                attn_res_unpack_bf16x2(wgv0.w, b6, b7);
-                f_logit = s_zf[0] * a0 + s_zf[1] * a1 + s_zf[2] * a2 + s_zf[3] * a3
-                        + s_zf[4] * a4 + s_zf[5] * a5 + s_zf[6] * a6 + s_zf[7] * a7;
-                g_logit = s_zg[0] * b0 + s_zg[1] * b1 + s_zg[2] * b2 + s_zg[3] * b3
-                        + s_zg[4] * b4 + s_zg[5] * b5 + s_zg[6] * b6 + s_zg[7] * b7;
+        const uint4* wf128 = reinterpret_cast<const uint4*>(wf_row);
+        const uint4* wg128 = reinterpret_cast<const uint4*>(wg_row);
+        float f_logit = 0.0f;
+        float g_logit = 0.0f;
 
-                attn_res_unpack_bf16x2(wfv1.x, a0, a1);
-                attn_res_unpack_bf16x2(wfv1.y, a2, a3);
-                attn_res_unpack_bf16x2(wfv1.z, a4, a5);
-                attn_res_unpack_bf16x2(wfv1.w, a6, a7);
-                attn_res_unpack_bf16x2(wgv1.x, b0, b1);
-                attn_res_unpack_bf16x2(wgv1.y, b2, b3);
-                attn_res_unpack_bf16x2(wgv1.z, b4, b5);
-                attn_res_unpack_bf16x2(wgv1.w, b6, b7);
-                f_logit += s_zf[8] * a0 + s_zf[9] * a1 + s_zf[10] * a2 + s_zf[11] * a3
-                         + s_zf[12] * a4 + s_zf[13] * a5 + s_zf[14] * a6 + s_zf[15] * a7;
-                g_logit += s_zg[8] * b0 + s_zg[9] * b1 + s_zg[10] * b2 + s_zg[11] * b3
-                         + s_zg[12] * b4 + s_zg[13] * b5 + s_zg[14] * b6 + s_zg[15] * b7;
-            } else {
-                for (unsigned int kk = 0u; kk < 16u; ++kk) {
-                    f_logit += s_zf[kk] * __bfloat162float(__ldg(wf_row + kk));
-                    g_logit += s_zg[kk] * __bfloat162float(__ldg(wg_row + kk));
-                }
+        if (rank == 16u) {
+            const uint4 wfv0 = __ldg(wf128 + 0u);
+            const uint4 wfv1 = __ldg(wf128 + 1u);
+            const uint4 wgv0 = __ldg(wg128 + 0u);
+            const uint4 wgv1 = __ldg(wg128 + 1u);
+            __syncthreads();
+            f_logit = attn_res_dot_bf16x8_smem(wfv0, s_zf + 0u)
+                    + attn_res_dot_bf16x8_smem(wfv1, s_zf + 8u);
+            g_logit = attn_res_dot_bf16x8_smem(wgv0, s_zg + 0u)
+                    + attn_res_dot_bf16x8_smem(wgv1, s_zg + 8u);
+        } else {
+            const uint4 wfv0 = __ldg(wf128 + 0u);
+            const uint4 wgv0 = __ldg(wg128 + 0u);
+            __syncthreads();
+            f_logit = attn_res_dot_bf16x8_smem(wfv0, s_zf + 0u);
+            g_logit = attn_res_dot_bf16x8_smem(wgv0, s_zg + 0u);
+            const unsigned int vecs = rank >> 3;
+            for (unsigned int v = 1u; v < vecs; ++v) {
+                const uint4 wfv = __ldg(wf128 + v);
+                const uint4 wgv = __ldg(wg128 + v);
+                const unsigned int k0 = v << 3;
+                f_logit += attn_res_dot_bf16x8_smem(wfv, s_zf + k0);
+                g_logit += attn_res_dot_bf16x8_smem(wgv, s_zg + k0);
             }
-            const float f = attn_res_sigmoid_f32(f_logit);
-            const float g = attn_res_sigmoid_f32(g_logit);
-            h_next[elem_idx] = __float2bfloat16(f * hp + g * so);
+        }
+
+        const __nv_bfloat16* s_hp_bf16 = reinterpret_cast<const __nv_bfloat16*>(s_act);
+        const float hp_v = __bfloat162float(s_hp_bf16[tid]);
+        const float so_v = __bfloat162float(s_hp_bf16[tid + 256u]);
+        const float f = attn_res_sigmoid_f32(f_logit);
+        const float g = attn_res_sigmoid_f32(g_logit);
+        const float out_val = f * hp_v + g * so_v;
+
+        const unsigned int lane_id = tid & 31u;
+        const float pair_hi = __shfl_down_sync(0xFFFFFFFFu, out_val, 1);
+        const unsigned int packed2 = attn_res_pack_bf16x2(out_val, pair_hi);
+        uint4 out_v4;
+        out_v4.x = __shfl_sync(0xFFFFFFFFu, packed2, (lane_id << 3) + 0u);
+        out_v4.y = __shfl_sync(0xFFFFFFFFu, packed2, (lane_id << 3) + 2u);
+        out_v4.z = __shfl_sync(0xFFFFFFFFu, packed2, (lane_id << 3) + 4u);
+        out_v4.w = __shfl_sync(0xFFFFFFFFu, packed2, (lane_id << 3) + 6u);
+        if (lane_id < 4u) {
+            reinterpret_cast<uint4*>(hn_tile + (tid & ~31u))[lane_id] = out_v4;
         }
         return;
     }
+
+    // General path (partial edge tile, odd/unaligned hidden_dim or rank, or rank > 256)
+    float hp = 0.0f;
+    float so = 0.0f;
+    if (d < hidden_dim) {
+        hp = __bfloat162float(__ldg(h_prev + elem_idx));
+        so = __bfloat162float(__ldg(sublayer_out + elem_idx));
+    }
+
+    float f_logit = 0.0f;
+    float g_logit = 0.0f;
 
     for (unsigned int k_base = 0u; k_base < rank; k_base += ATLAS_MSG_GATE_TILE_K) {
         unsigned int tile_len = rank - k_base;
@@ -1062,24 +1108,8 @@ extern "C" __global__ void atlas_attn_res_message_gate_bf16(
                     const uint4 wfv = __ldg(wf128 + v);
                     const uint4 wgv = __ldg(wg128 + v);
                     const unsigned int k0 = v << 3;
-                    float a0, a1, a2, a3, a4, a5, a6, a7;
-                    float b0, b1, b2, b3, b4, b5, b6, b7;
-                    attn_res_unpack_bf16x2(wfv.x, a0, a1);
-                    attn_res_unpack_bf16x2(wfv.y, a2, a3);
-                    attn_res_unpack_bf16x2(wfv.z, a4, a5);
-                    attn_res_unpack_bf16x2(wfv.w, a6, a7);
-                    attn_res_unpack_bf16x2(wgv.x, b0, b1);
-                    attn_res_unpack_bf16x2(wgv.y, b2, b3);
-                    attn_res_unpack_bf16x2(wgv.z, b4, b5);
-                    attn_res_unpack_bf16x2(wgv.w, b6, b7);
-                    f_logit += s_zf[k0 + 0u] * a0 + s_zf[k0 + 1u] * a1
-                             + s_zf[k0 + 2u] * a2 + s_zf[k0 + 3u] * a3
-                             + s_zf[k0 + 4u] * a4 + s_zf[k0 + 5u] * a5
-                             + s_zf[k0 + 6u] * a6 + s_zf[k0 + 7u] * a7;
-                    g_logit += s_zg[k0 + 0u] * b0 + s_zg[k0 + 1u] * b1
-                             + s_zg[k0 + 2u] * b2 + s_zg[k0 + 3u] * b3
-                             + s_zg[k0 + 4u] * b4 + s_zg[k0 + 5u] * b5
-                             + s_zg[k0 + 6u] * b6 + s_zg[k0 + 7u] * b7;
+                    f_logit += attn_res_dot_bf16x8_smem(wfv, s_zf + k0);
+                    g_logit += attn_res_dot_bf16x8_smem(wgv, s_zg + k0);
                 }
                 kk = vecs << 3;
             } else if ((tile_len >= 2u) && ((wf_wg_bits & 3ull) == 0ull)) {
@@ -1132,23 +1162,19 @@ extern "C" __global__ void atlas_attn_res_message_gate_f32(
 ) {
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
-    const unsigned int d = blockIdx.y * blockDim.x + tid;
+    const unsigned int d_base = blockIdx.y * blockDim.x;
+    const unsigned int d = d_base + tid;
     if (row >= rows || hidden_dim == 0u || rank == 0u) {
         return;
     }
 
-    const unsigned long long elem_idx =
-        static_cast<unsigned long long>(row) * static_cast<unsigned long long>(hidden_dim) + d;
-    float hp = 0.0f;
-    float so = 0.0f;
-    if (d < hidden_dim) {
-        hp = __ldg(h_prev + elem_idx);
-        so = __ldg(sublayer_out + elem_idx);
-    }
-
+    __shared__ __align__(16) float4 s_act[128];
     __shared__ float s_zf[ATLAS_MSG_GATE_TILE_K];
     __shared__ float s_zg[ATLAS_MSG_GATE_TILE_K];
 
+    const unsigned long long row_off =
+        static_cast<unsigned long long>(row) * static_cast<unsigned long long>(hidden_dim);
+    const unsigned long long elem_idx = row_off + d;
     const unsigned long long row_rank_off =
         static_cast<unsigned long long>(row) * static_cast<unsigned long long>(rank);
     const unsigned long long gate_stride =
@@ -1163,74 +1189,86 @@ extern "C" __global__ void atlas_attn_res_message_gate_f32(
     const bool same_gate_latents =
         (gain_state_proj == forget_state_proj) && (gain_msg_proj == forget_msg_proj);
 
-    float f_logit = 0.0f;
-    float g_logit = 0.0f;
+    const float* hp_tile = h_prev + row_off + d_base;
+    const float* so_tile = sublayer_out + row_off + d_base;
+    float* hn_tile = h_next + row_off + d_base;
+    const unsigned long long tile_align_bits =
+        reinterpret_cast<unsigned long long>(hp_tile)
+        | reinterpret_cast<unsigned long long>(so_tile)
+        | reinterpret_cast<unsigned long long>(hn_tile)
+        | reinterpret_cast<unsigned long long>(
+            forget_gain_weights + static_cast<unsigned long long>(d_base) * rank)
+        | reinterpret_cast<unsigned long long>(
+            forget_gain_weights + gate_stride + static_cast<unsigned long long>(d_base) * rank);
 
-    if (rank <= 32u && ((blockDim.x & 31u) == 0u)) {
-        const unsigned int lane_id = tid & 31u;
-        float zf_lane = 0.0f;
-        float zg_lane = 0.0f;
-        if (lane_id < rank) {
-            const unsigned long long idx = row_rank_off + lane_id;
+    if ((rank <= ATLAS_MSG_GATE_TILE_K) && ((rank & 3u) == 0u)
+        && blockDim.x == 256u && (d_base + 256u <= hidden_dim)
+        && ((tile_align_bits & 15ull) == 0ull)) {
+        if (tid < 64u) {
+            s_act[tid] = __ldg(reinterpret_cast<const float4*>(hp_tile) + tid);
+        } else if (tid < 128u) {
+            s_act[tid] = __ldg(reinterpret_cast<const float4*>(so_tile) + (tid - 64u));
+        }
+        for (unsigned int k = (tid + 128u) & 255u; k < rank; k += 256u) {
+            const unsigned long long idx = row_rank_off + k;
             const float fs = __ldg(forget_state_proj + idx);
             const float fm = (forget_msg_proj != nullptr) ? __ldg(forget_msg_proj + idx) : 0.0f;
-            zf_lane = fs + fm;
+            const float zf = fs + fm;
+            s_zf[k] = zf;
             if (same_gate_latents) {
-                zg_lane = zf_lane;
+                s_zg[k] = zf;
             } else {
                 const float gs = __ldg(gain_state_proj + idx);
                 const float gm = (gain_msg_proj != nullptr) ? __ldg(gain_msg_proj + idx) : 0.0f;
-                zg_lane = gs + gm;
+                s_zg[k] = gs + gm;
             }
         }
 
-        const unsigned long long wf_wg_bits = (d < hidden_dim)
-            ? (reinterpret_cast<unsigned long long>(wf_row)
-               | reinterpret_cast<unsigned long long>(wg_row))
-            : 0ull;
-        const bool warp_aligned16 =
-            (rank >= 4u) && !__any_sync(0xFFFFFFFFu, (wf_wg_bits & 15ull) != 0ull);
-        unsigned int kk = 0u;
-        if (warp_aligned16) {
-            const unsigned int vecs = rank >> 2;
-            for (unsigned int v = 0u; v < vecs; ++v) {
-                float4 wfv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                float4 wgv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-                if (d < hidden_dim) {
-                    wfv = __ldg(reinterpret_cast<const float4*>(wf_row) + v);
-                    wgv = __ldg(reinterpret_cast<const float4*>(wg_row) + v);
-                }
-                const unsigned int k0 = v << 2;
-                const float zf0 = __shfl_sync(0xFFFFFFFFu, zf_lane, k0 + 0u);
-                const float zf1 = __shfl_sync(0xFFFFFFFFu, zf_lane, k0 + 1u);
-                const float zf2 = __shfl_sync(0xFFFFFFFFu, zf_lane, k0 + 2u);
-                const float zf3 = __shfl_sync(0xFFFFFFFFu, zf_lane, k0 + 3u);
-                const float zg0 = __shfl_sync(0xFFFFFFFFu, zg_lane, k0 + 0u);
-                const float zg1 = __shfl_sync(0xFFFFFFFFu, zg_lane, k0 + 1u);
-                const float zg2 = __shfl_sync(0xFFFFFFFFu, zg_lane, k0 + 2u);
-                const float zg3 = __shfl_sync(0xFFFFFFFFu, zg_lane, k0 + 3u);
-                if (d < hidden_dim) {
-                    f_logit += zf0 * wfv.x + zf1 * wfv.y + zf2 * wfv.z + zf3 * wfv.w;
-                    g_logit += zg0 * wgv.x + zg1 * wgv.y + zg2 * wgv.z + zg3 * wgv.w;
-                }
-            }
-            kk = vecs << 2;
+        const float4* wf128 = reinterpret_cast<const float4*>(wf_row);
+        const float4* wg128 = reinterpret_cast<const float4*>(wg_row);
+        const float4 wfv0 = __ldg(wf128 + 0u);
+        const float4 wgv0 = __ldg(wg128 + 0u);
+        __syncthreads();
+
+        float f_logit = s_zf[0] * wfv0.x + s_zf[1] * wfv0.y + s_zf[2] * wfv0.z + s_zf[3] * wfv0.w;
+        float g_logit = s_zg[0] * wgv0.x + s_zg[1] * wgv0.y + s_zg[2] * wgv0.z + s_zg[3] * wgv0.w;
+        const unsigned int vecs = rank >> 2;
+        for (unsigned int v = 1u; v < vecs; ++v) {
+            const float4 wfv = __ldg(wf128 + v);
+            const float4 wgv = __ldg(wg128 + v);
+            const unsigned int k0 = v << 2;
+            f_logit += s_zf[k0 + 0u] * wfv.x + s_zf[k0 + 1u] * wfv.y
+                     + s_zf[k0 + 2u] * wfv.z + s_zf[k0 + 3u] * wfv.w;
+            g_logit += s_zg[k0 + 0u] * wgv.x + s_zg[k0 + 1u] * wgv.y
+                     + s_zg[k0 + 2u] * wgv.z + s_zg[k0 + 3u] * wgv.w;
         }
-        for (; kk < rank; ++kk) {
-            const float zfk = __shfl_sync(0xFFFFFFFFu, zf_lane, kk);
-            const float zgk = __shfl_sync(0xFFFFFFFFu, zg_lane, kk);
-            if (d < hidden_dim) {
-                f_logit += zfk * __ldg(wf_row + kk);
-                g_logit += zgk * __ldg(wg_row + kk);
-            }
-        }
-        if (d < hidden_dim) {
-            const float f = attn_res_sigmoid_f32(f_logit);
-            const float g = attn_res_sigmoid_f32(g_logit);
-            h_next[elem_idx] = f * hp + g * so;
+
+        const float* s_hp_f32 = reinterpret_cast<const float*>(s_act);
+        const float f = attn_res_sigmoid_f32(f_logit);
+        const float g = attn_res_sigmoid_f32(g_logit);
+        const float out_val = f * s_hp_f32[tid] + g * s_hp_f32[tid + 256u];
+
+        const unsigned int lane_id = tid & 31u;
+        float4 out_v4;
+        out_v4.x = __shfl_sync(0xFFFFFFFFu, out_val, (lane_id << 2) + 0u);
+        out_v4.y = __shfl_sync(0xFFFFFFFFu, out_val, (lane_id << 2) + 1u);
+        out_v4.z = __shfl_sync(0xFFFFFFFFu, out_val, (lane_id << 2) + 2u);
+        out_v4.w = __shfl_sync(0xFFFFFFFFu, out_val, (lane_id << 2) + 3u);
+        if (lane_id < 8u) {
+            reinterpret_cast<float4*>(hn_tile + (tid & ~31u))[lane_id] = out_v4;
         }
         return;
     }
+
+    float hp = 0.0f;
+    float so = 0.0f;
+    if (d < hidden_dim) {
+        hp = __ldg(h_prev + elem_idx);
+        so = __ldg(sublayer_out + elem_idx);
+    }
+
+    float f_logit = 0.0f;
+    float g_logit = 0.0f;
 
     for (unsigned int k_base = 0u; k_base < rank; k_base += ATLAS_MSG_GATE_TILE_K) {
         unsigned int tile_len = rank - k_base;
