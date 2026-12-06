@@ -1,4 +1,4 @@
-# Flux Engine — Production Container (`ghcr.io/theapathy/flux-engine:v1.2.9` / `:gb10` / `:sm120` / `:latest`)
+# Flux Engine — Production Container (`ghcr.io/theapathy/flux-engine:v1.3.0` / `:gb10` / `:sm120` / `:latest`)
 
 **Native Rust/CUDA (`sm_121a` / `sm_120a`) Inference Engine for NVIDIA Blackwell & DGX Spark (GB10)**  
 *Zero-Config Local Model Auto-Detection · OpenAI & Anthropic Compatible Server · Built-in `lil-bench` (Matrix, Concurrency Sweeps & Estonia 136.6K) · Automated SVG/PNG & Markdown Model Cards · Full Diagnostics & Privacy Opt-Out*
@@ -8,20 +8,20 @@
 ## 1. Container Image Tags & Installation
 
 ```bash
-# Multi-arch v1.2.9 tags (automatically selects linux/arm64 on GB10 and linux/amd64 on SM120)
-docker pull ghcr.io/theapathy/flux-engine:v1.2.9
+# Multi-arch v1.3.0 tags (automatically selects linux/arm64 on GB10 and linux/amd64 on SM120)
+docker pull ghcr.io/theapathy/flux-engine:v1.3.0
 docker pull ghcr.io/theapathy/flux-engine:latest
 
 # Or pin an explicit architecture tag
-docker pull ghcr.io/theapathy/flux-engine:v1.2.9-gb10   # linux/arm64 (NVIDIA GB10 / DGX Spark)
-docker pull ghcr.io/theapathy/flux-engine:v1.2.9-sm120  # linux/amd64 (RTX 50-series / RTX PRO 6000)
+docker pull ghcr.io/theapathy/flux-engine:v1.3.0-gb10   # linux/arm64 (NVIDIA GB10 / DGX Spark)
+docker pull ghcr.io/theapathy/flux-engine:v1.3.0-sm120  # linux/amd64 (RTX 50-series / RTX PRO 6000)
 ```
 
 | Image Reference | Architecture | CUDA / OS Runtime | Included Capabilities |
 | :--- | :--- | :--- | :--- |
-| `ghcr.io/theapathy/flux-engine:v1.2.9` (`:latest`) | Multi-arch (`linux/arm64` + `linux/amd64`) | CUDA 13.0 / Ubuntu 24.04 | Signed multi-arch OCI index resolving to `v1.2.9-gb10` on ARM64 and `v1.2.9-sm120` on x86_64 |
-| `ghcr.io/theapathy/flux-engine:v1.2.9-gb10` (`:gb10`) | `linux/arm64` (`sm_121a`) | CUDA 13.0 / Ubuntu 24.04 | GB10 production release (`docker/gb10/Dockerfile` packages `flux-server-real` with FlashInfer FA2, pre-seeded `cublaslt_plans_v2.json`, `flux` CLI, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
-| `ghcr.io/theapathy/flux-engine:v1.2.9-sm120` (`:sm120`) | `linux/amd64` (`sm_120a`) | CUDA 13.0 / Ubuntu 24.04 | Discrete Blackwell SM120 production release (`docker/sm120/Dockerfile` packages `flux-server-real` with FlashInfer FA2, NCCL multi-GPU, `flux` CLI, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
+| `ghcr.io/theapathy/flux-engine:v1.3.0` (`:latest`) | Multi-arch (`linux/arm64` + `linux/amd64`) | CUDA 13.0 / Ubuntu 24.04 | Signed multi-arch OCI index resolving to `v1.3.0-gb10` on ARM64 and `v1.3.0-sm120` on x86_64 |
+| `ghcr.io/theapathy/flux-engine:v1.3.0-gb10` (`:gb10`) | `linux/arm64` (`sm_121a`) | CUDA 13.0 / Ubuntu 24.04 | GB10 production release (`docker/gb10/Dockerfile` packages `flux-server-real` with FlashInfer FA2, pre-seeded `cublaslt_plans_v2.json`, `flux` CLI, `repack-ple` & `repack-qwen4-ple`, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
+| `ghcr.io/theapathy/flux-engine:v1.3.0-sm120` (`:sm120`) | `linux/amd64` (`sm_120a`) | CUDA 13.0 / Ubuntu 24.04 | Discrete Blackwell SM120 production release (`docker/sm120/Dockerfile` packages `flux-server-real` with FlashInfer FA2, NCCL multi-GPU, `flux` CLI, `repack-ple` & `repack-qwen4-ple`, `flux-bench`, `flux-lens`, `lil-bench`, `recipes/`) |
 
 See the [qualification runbook](QWEN4_R9_QUALIFICATION.md) and
 [exact-image release wrapper](R15_EXACT_IMAGE_RELEASE.md) for receipt verification
@@ -96,6 +96,11 @@ docker run --rm \
 docker run --rm ghcr.io/theapathy/flux-engine:gb10 export-repacker > repack_qwen38_flash_next_ple_nvfp4.py
 chmod +x repack_qwen38_flash_next_ple_nvfp4.py
 python3 repack_qwen38_flash_next_ple_nvfp4.py --self-test
+
+# 3. Repack Qwen4-35B-A3B resident 19.1 GiB FP8 PLE -> 5.07 GiB D4S4 (2.125 bpw, 3.76x smaller):
+docker run --rm -v /path/to/your/models:/models:rw \
+  ghcr.io/theapathy/flux-engine:gb10 \
+  repack-qwen4-ple --source /models/Qwen4-35B-A3B-NVFP4-Hybrid --output /models/Qwen4-35B-A3B-NVFP4-D4S4 --mode d4s4
 ```
 
 ---
@@ -110,6 +115,7 @@ Once the container is running, query it from your host, web UI (OpenWebUI, Curso
 | `/v1/completions` | `POST` | OpenAI Completions | Raw prompt completion & exact token-targeted benchmarking |
 | `/v1/responses` | `POST` | OpenAI Responses API | Modern OpenAI Responses schema |
 | `/v1/messages` | `POST` | Anthropic Messages API | Native Anthropic SDK / Claude Code compatible endpoint |
+| `/v1/decisions` (`/v1/systemone`) | `POST` | Zero-Decode Calibrated Rubric API | Single-prefill-pass (`output_tokens: 0`) probabilities & certainty across `choice` (`1..255`), `noul`, and `score` (`2..10`) questions |
 | `/v1/models` | `GET` | OpenAI Models API | Returns loaded model ID, context window, and active configuration |
 | `/tokenize` | `POST` | Tokenizer Utility | Returns exact token IDs and token count for any prompt string |
 | `/health` | `GET` | Readiness Probe | Returns HTTP `200 OK` when weights and CUDA graphs are ready |

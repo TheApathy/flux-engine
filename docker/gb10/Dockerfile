@@ -23,7 +23,7 @@ FROM --platform=linux/arm64 nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a5
 ARG FLUX_TARGET_HW=gb10
 ARG FLUX_TARGET_MODEL=*
 ARG FLUX_TARGET_QUANT=*
-ARG FLUX_ENGINE_VERSION=1.2.9
+ARG FLUX_ENGINE_VERSION=1.3.0
 ARG ATLAS_EMBED_AOT_CUBIN=1
 # Optional parallelism caps (unset/empty = auto: all cores for rustc,
 # min(cores, 16) concurrent nvcc jobs in crates/atlas-kernels/build.rs).
@@ -95,7 +95,7 @@ RUN --mount=type=cache,id=flux-cargo-registry-arm64,target=/usr/local/cargo/regi
 FROM --platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
 
 ARG FLUX_TARGET_HW=gb10
-ARG FLUX_ENGINE_VERSION=1.2.9
+ARG FLUX_ENGINE_VERSION=1.3.0
 
 LABEL org.opencontainers.image.title="Flux Engine (NVIDIA GB10 / linux-arm64)" \
       org.opencontainers.image.description="Native Rust/CUDA inference engine for NVIDIA DGX Spark (GB10 sm_121a), with FlashInfer FA2 prefill, pre-seeded cuBLASLt plans, model auto-detection, OpenAI/Anthropic APIs, and local qualification tools." \
@@ -181,6 +181,7 @@ COPY repro-kit/flux-bench /usr/local/bin/flux-bench
 COPY repro-kit/flux_lens.py /usr/local/bin/flux-lens
 COPY repro-kit/lil-bench /usr/local/bin/lil-bench
 COPY repro-kit/scripts/repack_qwen38_flash_next_ple_nvfp4.py /opt/flux/scripts/repack_qwen38_flash_next_ple_nvfp4.py
+COPY repro-kit/scripts/repack_qwen4_ple_d4s4.py /opt/flux/scripts/repack_qwen4_ple_d4s4.py
 COPY repro-kit/llm-inference-bench /opt/flux/llm-inference-bench
 COPY repro-kit/recipes/ /opt/flux/repro-kit/recipes/
 COPY repro-kit/benchmark-config.yaml repro-kit/model-manifest.json repro-kit/METHODOLOGY.md repro-kit/README.md repro-kit/SOURCE_AND_LICENSES.md repro-kit/FLUX_LENS.md /opt/flux/repro-kit/
@@ -194,14 +195,16 @@ RUN chmod 0755 \
       /usr/local/bin/flux-bench \
       /usr/local/bin/flux-lens \
       /usr/local/bin/lil-bench \
-      /opt/flux/scripts/repack_qwen38_flash_next_ple_nvfp4.py && \
+      /opt/flux/scripts/repack_qwen38_flash_next_ple_nvfp4.py \
+      /opt/flux/scripts/repack_qwen4_ple_d4s4.py && \
     ln -sf /opt/flux/bin/flux-server-real /opt/flux/bin/flux-server-universal && \
     ln -sf /opt/flux/bin/flux-server-real /opt/flux/bin/flux-server-glm53 && \
     ln -sf /opt/flux/bin/flux-server-real /opt/flux/bin/flux-server-qwen38-27b && \
     ln -sf /opt/flux/bin/flux-server-real /usr/local/bin/flux-server && \
     ln -sf /opt/flux/bin/flux-server-real /usr/local/bin/spark && \
     ln -sf /usr/local/bin/flux /usr/local/bin/flux-autodetect && \
-    ln -sf /opt/flux/scripts/repack_qwen38_flash_next_ple_nvfp4.py /usr/local/bin/repack-ple
+    ln -sf /opt/flux/scripts/repack_qwen38_flash_next_ple_nvfp4.py /usr/local/bin/repack-ple && \
+    ln -sf /opt/flux/scripts/repack_qwen4_ple_d4s4.py /usr/local/bin/repack-qwen4-ple
 
 WORKDIR /opt/flux
 EXPOSE 8899

@@ -1700,6 +1700,28 @@ pub fn build_model(
             .with_per_block_aux(aux_block_bytes)?;
             let (n, kv_placement) = kv_carveout::extend(gpu.as_ref(), kv_shape, n);
             let max_kv_tokens = n * kv_block_size;
+            let total_kv_pool_bytes =
+                n.saturating_mul(bytes_per_block.saturating_add(aux_block_bytes));
+            let vmm_mode = super::kv_pool::kv_vmm_mode_from_env()?;
+            if matches!(vmm_mode, super::kv_pool::KvVmmMode::OnDemand { .. }) {
+                let one_seq_blocks =
+                    super::kv_pool::reachable_blocks(max_seq_len, 1, kv_block_size).min(n);
+                let initial_required_bytes =
+                    one_seq_blocks.saturating_mul(bytes_per_block.saturating_add(aux_block_bytes));
+                let vmm_plan = super::kv_pool::plan_kv_vmm_commit(
+                    vmm_mode,
+                    total_kv_pool_bytes,
+                    initial_required_bytes,
+                );
+                tracing::info!(
+                    "KV_VMM_SPARSE_PLAN reserved_mib={} initial_committed_mib={} chunk_mib={} blocks={} one_seq_blocks={}",
+                    vmm_plan.reserved_bytes >> 20,
+                    vmm_plan.initial_committed_bytes >> 20,
+                    vmm_plan.chunk_bytes >> 20,
+                    n,
+                    one_seq_blocks,
+                );
+            }
             let kv_gib = (n.saturating_mul(bytes_per_block)) as f64 / (1024.0 * 1024.0 * 1024.0);
             let (kv_dtype_desc, turboquant_active) = format_kv_pool_dtype_summary(&kv_config);
             tracing::info!(

@@ -7802,6 +7802,7 @@ Subcommands:
   export-recipe [MODE]         Print the full .env recipe for a mode (max-prefill, interactive, fast, decode, long-context, exact)
                                 so you can save, customize, and pass it back via `--env-file` or `--recipe`
   repack-ple <src> <dst>        Stream Qwen3.8-Flash-Next 51B PLE table to NVFP4 (`--mode offload` or `--mode resident`, or `--self-test`)
+  repack-qwen4-ple [flags...]   Compress Qwen4-35B-A3B 20B PLE table to D4S4 2.125 bpw (`--mode d4s4` -> 5.07 GiB) or NVFP4 (`--self-test`)
   export-repacker               Print `/opt/flux/scripts/repack_qwen38_flash_next_ple_nvfp4.py` to stdout for host execution
   agents                       Print ready-to-copy configs for `Claude Code`, `ohmypi`, `Codex`, `Antigravity` & custom harnesses
   inspect [model] [flags...]   Inspect a local model directory (supports --mode, --recipe, --set) and output JSON launch plan
@@ -7854,6 +7855,19 @@ def _find_repacker_script() -> Optional[Path]:
     return None
 
 
+def _find_qwen4_ple_repacker_script() -> Optional[Path]:
+    here = Path(__file__).resolve().parent
+    for cand in (
+        Path("/opt/flux/scripts/repack_qwen4_ple_d4s4.py"),
+        Path("/usr/local/bin/repack-qwen4-ple"),
+        here / "scripts" / "repack_qwen4_ple_d4s4.py",
+        here.parent / "repro-kit" / "scripts" / "repack_qwen4_ple_d4s4.py",
+    ):
+        if _safe_is_file(cand):
+            return cand
+    return None
+
+
 def _find_lens_script() -> Optional[Path]:
     for candidate in (
         Path(__file__).resolve().with_name("flux_lens.py"),
@@ -7892,6 +7906,7 @@ def main() -> int:
     KNOWN_SUBCOMMANDS = {
         "wizard", "guide", "advisor", "mode-guide",
         "modes", "list-recipes", "recipes", "repack-ple", "repack_ple", "repack",
+        "repack-qwen4-ple", "repack_qwen4_ple", "repack-ple-d4s4",
         "export-repacker", "print-repacker", "show-repacker",
         "export-recipe", "show-recipe", "print-recipe", "recipe",
         "agents", "harnesses", "harness-config", "agent-config",
@@ -7941,6 +7956,13 @@ def main() -> int:
         print_recipes_catalog()
         return 0
 
+    if sub in ("repack-qwen4-ple", "repack_qwen4_ple", "repack-ple-d4s4"):
+        repacker = _find_qwen4_ple_repacker_script()
+        if not repacker:
+            print("[flux] ERROR: repack_qwen4_ple_d4s4.py not found in /opt/flux/scripts/.", file=sys.stderr)
+            return 1
+        return subprocess.call([sys.executable, str(repacker)] + rest)
+
     if sub in ("repack-ple", "repack_ple", "repack"):
         repacker = _find_repacker_script()
         if not repacker:
@@ -7982,6 +8004,8 @@ def main() -> int:
   FLUX_GAMMA                 Override speculative draft length (e.g. 4 for MTP or 15 for DFlash)
   FLUX_DFLASH_LOOKUP         DFlash context-lookup drafter: off (default) | sam | retrieval. Lossless; 27B DFlash2 only.
                              retrieval was faster on 27B edit/32K runs but can cost ~3.7 ms/step on a miss at 262K.
+  FLUX_DFLASH_WEAVER_TREE    Set to '1' to enable Weaver dynamic multi-branch DFlash2 tree speculation (budget via ATLAS_DFLASH_TREE_BUDGET=1..16)
+  FLUX_KV_VMM_SPARSE         On-demand CUDA VMM KV pool backing: '0' (default) | '1' (32 MiB granules) | '<N>M' (graph-stable VA, 0 wasted UMA)
   FLUX_MODE                  Execution recipe: auto | max-prefill | interactive | fast | decode | long-context | agent | 256k | 512k | 1m | exact | nextgen | 1m-nvfp4 | c128 | high-kv | 2x-spark | 2x-spark-1m | 3x-spark | 4x-spark
   FLUX_RECIPE_FILE           Path or name of a custom .env recipe file to layer onto the active mode
   FLUX_KERNEL_TARGET         Override kernel target (qwen3.8-flash-next, qwen3.8-27b, qwen3.6-27b, qwen3.5-35b-a3b, deepseek-v4.1, glm5.3-flash, gemma-4-26b-a4b)

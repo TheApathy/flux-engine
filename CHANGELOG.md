@@ -4,6 +4,23 @@
 
 ---
 
+## [v1.3.0] — 2026-12-06 (`Weaver` `M<=16` `DFlash2` Tree Speculation, `D4S4` `2.125 bpw` PLE Compression, CUDA VMM `SparseGpuBuffer` KV Pool, Typed Kernel Codegen + `Slang` / `Metal 4`, `BlockAttnRes`, & Zero-Decode `/v1/decisions` + `Pi` Extension)
+
+- **`DFlash2` + `Weaver` Dynamic Multi-Branch Tree Speculation (`GDN_MAX_TREE_SIZE = 16`, `crates/spark-model/src/layers/dflash_head/weaver_tree.rs`):**
+  - Added `WeaverTreeShape` & `WeaverTreeBuilder` expanding `[block_steps, top_k]` `DFlash2` candidates best-first into pruned `<= 16`-node token trees (`prune_sigma = 1.5`, DFS pre-order preserving flat-chain prefix, `u16` & `[N, N]` causal/transitive ancestor masks, `DDTree` payload bridge), with lossless `TargetVerification::{Greedy, GumbelMax}` (`logprob + T·Gumbel` keyed on `(seed, path_hash, token)`) and opt-in runtime gate `FLUX_DFLASH_WEAVER_TREE=1` (`ATLAS_DFLASH_TREE_BUDGET=1..16`).
+- **`D4S4` (`2.125 bpw` 4D `D4` Checkerboard Lattice + `WHT64`) & `NVFP4` Resident PLE Compression (`repack_qwen4_ple_d4s4.py`, `qwen4_ple/d4s4.rs`, `qwen4_ple_d4s4.cu`):**
+  - Compresses `Qwen4-35B-A3B`'s `19.1 GiB` FP8 PLE n-gram table by **`3.76×` (`7.53×` vs BF16) down to `5.07 GiB` resident** (`256` lowest-energy `D4` integer 4-vectors + per-64-column `E4M3` scale + per-tensor `F32` global + integer `WHT64`), with bit-exact golden SHA-256 decode parity across Python, Rust, and the `sm_121a` warp-butterfly `qwen4_ple_d4s4_gather_bf16` CUDA kernel (`flux repack-qwen4-ple`).
+- **Virtual-Memory `SparseGpuBuffer` & CUDA Driver VMM On-Demand KV Pool (`spark-runtime/src/sparse_buffer.rs`, `cuda_backend/vmm_sparse.rs`, `factory/kv_pool.rs`):**
+  - Reserves contiguous virtual GPU address space (`cuMemAddressReserve`) up front so CUDA-graph device pointers never move, while mapping physical `2 MiB`+ `CUmemGenericAllocationHandle` slabs on demand (`map_until` / `trim_to`, atomic OOM rollback, RAII `Drop`), wired via `FLUX_KV_VMM_SPARSE=1|<N>M` (`KV_VMM_SPARSE_PLAN`).
+- **Compile-Time Typed Kernel Signatures, `Slang` (`Vulkan` SPIR-V & `WebGPU` WGSL) Targets, & `Metal 4` Sparse Residency (`crates/atlas-kernels/`, `kernels/slang/common/`, `metal_backend/sparse_residency.rs`):**
+  - Extracts `731` CUDA, `30+` Metal, and `4` Slang kernel parameter lists into compile-time `KernelSignature` registries (`validate_launch_args` catching arity and pointer-vs-scalar mismatches), adds `slang-vulkan` (`spirv_1_6`) / `slang-webgpu` (`wgsl`) targets + `.slang` compute shaders (`rms_norm`, `rope_apply`, `swiglu`, `gemv_q8`), and adds `MetalSparsePageTracker`, `ResidencySetPlan`, and `ThermalThrottlePolicy` / `ThermalGuard`.
+- **Moonshot / Uzu-Inspired Block Attention Residuals (`AttnRes`, `atlas-core/src/config/attn_res.rs`, `spark-model/src/layers/attn_res.rs`, `attn_res_gate.cu`):**
+  - Implements `BlockAttnResConfig`, `AttnResHistory` (`ATTN_RES_MAX_SOURCES = 16`), depth-wise RMSNorm + `scaled_query` softmax residual read, and low-rank `MessageGates` (`SharedAcrossGates` / `PerGate`) with zero-spill `sm_121a` `atlas_attn_res_{read,message_gate}_{bf16,f32}` kernels (`< 2.2e-6` FP32 / `< 3.8e-3` BF16 error vs FP64 oracle).
+- **Zero-Decode Single-Pass `/v1/decisions` (`/v1/systemone`) API & `@theapathy/flux-pi-extension` (`crates/spark-server/src/decisions/`, `clients/flux-pi-extension/`):**
+  - Serves TypeSafe System One multi-question calibrated rubrics (`choice` `1..255`, `noul` binary probability, `score` `2..10` expected level + Shannon certainty + legend) in a single prefill forward pass (`output_tokens: 0`), plus a turnkey TypeScript `pi` / `ohmypi` provider plugin (`clients/flux-pi-extension/`).
+
+---
+
 ## [v1.2.9] — 2026-12-05 (`Qwen4-35B-A3B-NVFP4-Hybrid` `85.35%` `GPQA-Diamond` Accuracy Recipe, Natural `TP=1..8` / `TP=6` KV Pool Scaling, & `6x/8x-spark` Cluster Profiles)
 
 - **`GPQA-Diamond` Surges `78.28% → 85.35%` (`+7.07 pp`, `169 / 198`) via `JMNI-Labs/Qwen4-35B-A3B-NVFP4-Hybrid` + `FLUX_MODE=accuracy` (`GB10`, `BF16` KV, `C=32` `Native-MTP`, `0` errors / `0` truncations / `0` `hit_max_tokens`):**

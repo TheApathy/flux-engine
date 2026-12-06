@@ -21,7 +21,7 @@ MODE="${1:-all}"
 TARGET_MODELS="${FLUX_TARGET_MODEL:-qwen4-35b-a3b,qwen3.8-flash-next,qwen3.8-27b}"
 # Single source of truth: `[workspace.package] version` in Cargo.toml.
 ENGINE_VERSION="${FLUX_ENGINE_VERSION:-$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p}' "${REPO_ROOT}/Cargo.toml" | head -n1)}"
-ENGINE_VERSION="${ENGINE_VERSION:-1.2.9}"
+ENGINE_VERSION="${ENGINE_VERSION:-1.3.0}"
 IMAGE_TAG="${FLUX_OFFLINE_IMAGE_TAG:-flux-engine:v${ENGINE_VERSION}-gb10-offline}"
 
 CUDA_DEVEL_IMAGE="nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d"
