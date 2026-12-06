@@ -18,8 +18,122 @@
 // is position t-1's choice, which is why this is one block, not a grid.
 
 #include <cuda_bf16.h>
+#include <stdint.h>
 
 #define DF2_TOPK 16
+#define DF2_GATE_SMEM_MAX 512
+
+union Df2SelBf16x2 {
+    unsigned int u;
+    __nv_bfloat162 b2;
+};
+
+__device__ __forceinline__ float2 df2_sel_u32_to_f32x2(unsigned int u) {
+    Df2SelBf16x2 p;
+    p.u = u;
+    return __bfloat1622float2(p.b2);
+}
+
+__device__ __forceinline__ void df2_sel_store_gate_pair(
+    float* dst,
+    unsigned int pu,
+    unsigned int hu
+) {
+    const float2 pf = df2_sel_u32_to_f32x2(pu);
+    const float2 hf = df2_sel_u32_to_f32x2(hu);
+    dst[0] = __fmul_rn(pf.x, hf.x);
+    dst[1] = __fmul_rn(pf.y, hf.y);
+}
+
+template <int BLOCK_THREADS>
+__device__ __forceinline__ void df2_sel_stage_gate(
+    float* __restrict__ s_gate,
+    const __nv_bfloat16* __restrict__ pr,
+    const __nv_bfloat16* __restrict__ hr,
+    int rank,
+    unsigned int k
+) {
+    if (((rank & 7) == 0) && ((((uintptr_t)pr | (uintptr_t)hr) & 15u) == 0u)) {
+        const uint4* pr4 = reinterpret_cast<const uint4*>(pr);
+        const uint4* hr4 = reinterpret_cast<const uint4*>(hr);
+        const int vec8 = rank >> 3;
+        for (int i = (int)k; i < vec8; i += BLOCK_THREADS) {
+            const uint4 pv = __ldg(&pr4[i]);
+            const uint4 hv = __ldg(&hr4[i]);
+            float* g = s_gate + (i << 3);
+            df2_sel_store_gate_pair(g + 0, pv.x, hv.x);
+            df2_sel_store_gate_pair(g + 2, pv.y, hv.y);
+            df2_sel_store_gate_pair(g + 4, pv.z, hv.z);
+            df2_sel_store_gate_pair(g + 6, pv.w, hv.w);
+        }
+    } else if (((rank & 3) == 0) && ((((uintptr_t)pr | (uintptr_t)hr) & 7u) == 0u)) {
+        const uint2* pr2 = reinterpret_cast<const uint2*>(pr);
+        const uint2* hr2 = reinterpret_cast<const uint2*>(hr);
+        const int vec4 = rank >> 2;
+        for (int i = (int)k; i < vec4; i += BLOCK_THREADS) {
+            const uint2 pv = __ldg(&pr2[i]);
+            const uint2 hv = __ldg(&hr2[i]);
+            float* g = s_gate + (i << 2);
+            df2_sel_store_gate_pair(g + 0, pv.x, hv.x);
+            df2_sel_store_gate_pair(g + 2, pv.y, hv.y);
+        }
+    } else {
+        for (int r = (int)k; r < rank; r += BLOCK_THREADS) {
+            s_gate[r] = __fmul_rn(__bfloat162float(__ldg(&pr[r])), __bfloat162float(__ldg(&hr[r])));
+        }
+    }
+}
+
+__device__ __forceinline__ float df2_sel_dot_staged(
+    const float* __restrict__ s_gate,
+    const __nv_bfloat16* __restrict__ sr,
+    int rank
+) {
+    float acc = 0.0f;
+    if (((rank & 7) == 0) && (((uintptr_t)sr & 15u) == 0u)) {
+        const uint4* sr4 = reinterpret_cast<const uint4*>(sr);
+        const float4* g4 = reinterpret_cast<const float4*>(s_gate);
+        const int vec8 = rank >> 3;
+        #pragma unroll 4
+        for (int i = 0; i < vec8; ++i) {
+            const uint4 sv = __ldg(&sr4[i]);
+            const float4 ga = g4[(i << 1) + 0];
+            const float4 gb = g4[(i << 1) + 1];
+            const float2 s0 = df2_sel_u32_to_f32x2(sv.x);
+            const float2 s1 = df2_sel_u32_to_f32x2(sv.y);
+            const float2 s2 = df2_sel_u32_to_f32x2(sv.z);
+            const float2 s3 = df2_sel_u32_to_f32x2(sv.w);
+            acc = __fmaf_rn(ga.x, s0.x, acc);
+            acc = __fmaf_rn(ga.y, s0.y, acc);
+            acc = __fmaf_rn(ga.z, s1.x, acc);
+            acc = __fmaf_rn(ga.w, s1.y, acc);
+            acc = __fmaf_rn(gb.x, s2.x, acc);
+            acc = __fmaf_rn(gb.y, s2.y, acc);
+            acc = __fmaf_rn(gb.z, s3.x, acc);
+            acc = __fmaf_rn(gb.w, s3.y, acc);
+        }
+    } else if (((rank & 3) == 0) && (((uintptr_t)sr & 7u) == 0u)) {
+        const uint2* sr2 = reinterpret_cast<const uint2*>(sr);
+        const float4* g4 = reinterpret_cast<const float4*>(s_gate);
+        const int vec4 = rank >> 2;
+        #pragma unroll 4
+        for (int i = 0; i < vec4; ++i) {
+            const uint2 sv = __ldg(&sr2[i]);
+            const float4 ga = g4[i];
+            const float2 s0 = df2_sel_u32_to_f32x2(sv.x);
+            const float2 s1 = df2_sel_u32_to_f32x2(sv.y);
+            acc = __fmaf_rn(ga.x, s0.x, acc);
+            acc = __fmaf_rn(ga.y, s0.y, acc);
+            acc = __fmaf_rn(ga.z, s1.x, acc);
+            acc = __fmaf_rn(ga.w, s1.y, acc);
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) {
+            acc = __fmaf_rn(s_gate[r], __bfloat162float(__ldg(&sr[r])), acc);
+        }
+    }
+    return acc;
+}
 
 extern "C" __global__ void dflash2_selector_walk(
     const float* __restrict__ unary,            // [gamma, 16]
@@ -32,6 +146,7 @@ extern "C" __global__ void dflash2_selector_walk(
     int gamma,
     int rank
 ) {
+    __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
     __shared__ float s_score[DF2_TOPK];
     __shared__ unsigned int s_prev;
 
@@ -45,13 +160,18 @@ extern "C" __global__ void dflash2_selector_walk(
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
 
         float acc = 0.0f;
-        if (k < DF2_TOPK) {
+        if (rank > 0 && rank <= DF2_GATE_SMEM_MAX) {
+            df2_sel_stage_gate<DF2_TOPK>(s_gate, pr, hr, rank, k);
+            __syncthreads();
+            if (k < DF2_TOPK) {
+                const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
+                const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
+                s_score[k] = unary[(size_t)t * DF2_TOPK + k] + acc;
+            }
+        } else if (k < DF2_TOPK) {
             const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
             const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
-            // gate[r] = pred[prev][r] * hidden[t][r]; score contribution is
-            // gate[r] * succ[cand][r]. Recomputed per thread rather than
-            // staged in shared: rank is 256, and a shared gate would need a
-            // second barrier inside the sequential loop for no bandwidth win.
             for (int r = 0; r < rank; ++r) {
                 acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
                      * __bfloat162float(sr[r]);
@@ -106,6 +226,7 @@ extern "C" __global__ void dflash2_selector_walk_probabilistic(
     int gamma,
     int rank
 ) {
+    __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
     __shared__ float s_score[DF2_TOPK];
     __shared__ float s_probability[DF2_TOPK];
     __shared__ float s_max;
@@ -120,15 +241,24 @@ extern "C" __global__ void dflash2_selector_walk_probabilistic(
     __syncthreads();
 
     for (int t = 0; t < gamma; ++t) {
+        const __nv_bfloat16* pr = pred + (size_t)s_prev * (size_t)rank;
+        const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
+        const bool staged = (rank > 0 && rank <= DF2_GATE_SMEM_MAX);
+        if (staged) {
+            df2_sel_stage_gate<DF2_TOPK>(s_gate, pr, hr, rank, k);
+            __syncthreads();
+        }
         if (k < DF2_TOPK) {
-            const __nv_bfloat16* pr = pred + (size_t)s_prev * (size_t)rank;
-            const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
             const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
             const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
             float acc = 0.0f;
-            for (int r = 0; r < rank; ++r) {
-                acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
-                     * __bfloat162float(sr[r]);
+            if (staged) {
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
+            } else {
+                for (int r = 0; r < rank; ++r) {
+                    acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
+                         * __bfloat162float(sr[r]);
+                }
             }
             float score = unary[(size_t)t * DF2_TOPK + k] + acc;
             bool hard_masked = false;
@@ -307,6 +437,7 @@ extern "C" __global__ void dflash2_selector_walk_batched(
     path       += (size_t)b * (size_t)gamma;
     const unsigned int anchor_id = anchor_ids[b];
 
+    __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
     __shared__ float s_score[DF2_TOPK];
     __shared__ unsigned int s_prev;
 
@@ -320,7 +451,16 @@ extern "C" __global__ void dflash2_selector_walk_batched(
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
 
         float acc = 0.0f;
-        if (k < DF2_TOPK) {
+        if (rank > 0 && rank <= DF2_GATE_SMEM_MAX) {
+            df2_sel_stage_gate<DF2_TOPK>(s_gate, pr, hr, rank, k);
+            __syncthreads();
+            if (k < DF2_TOPK) {
+                const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
+                const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
+                s_score[k] = unary[(size_t)t * DF2_TOPK + k] + acc;
+            }
+        } else if (k < DF2_TOPK) {
             const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
             const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
             for (int r = 0; r < rank; ++r) {
@@ -418,6 +558,7 @@ extern "C" __global__ void dflash2_selector_walk_gumbel_batched(
     const bool use_gumbel = (temp > 0.0f) && isfinite(temp);
     const float eff_temp = use_gumbel ? fmaxf(temp, 1.0e-6f) : 1.0f;
 
+    __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
     __shared__ float s_score[DF2_TOPK];
     __shared__ unsigned int s_cand[DF2_TOPK];
     __shared__ float s_scaled[DF2_TOPK];
@@ -435,12 +576,21 @@ extern "C" __global__ void dflash2_selector_walk_gumbel_batched(
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
 
         float acc = 0.0f;
+        const bool staged = (rank > 0 && rank <= DF2_GATE_SMEM_MAX);
+        if (staged) {
+            df2_sel_stage_gate<DF2_TOPK>(s_gate, pr, hr, rank, k);
+            __syncthreads();
+        }
         if (k < DF2_TOPK) {
             const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
             const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
-            for (int r = 0; r < rank; ++r) {
-                acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
-                     * __bfloat162float(sr[r]);
+            if (staged) {
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
+            } else {
+                for (int r = 0; r < rank; ++r) {
+                    acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
+                         * __bfloat162float(sr[r]);
+                }
             }
             s_score[k] = unary[(size_t)t * DF2_TOPK + k] + acc;
             s_cand[k] = cand;
@@ -596,6 +746,7 @@ extern "C" __global__ void dflash2_selector_walk_gumbel_batched_k32(
     const bool use_gumbel = (temp > 0.0f) && isfinite(temp);
     const float eff_temp = use_gumbel ? fmaxf(temp, 1.0e-6f) : 1.0f;
 
+    __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
     __shared__ float s_score[DF2_TOPK_MAX];
     __shared__ unsigned int s_cand[DF2_TOPK_MAX];
     __shared__ float s_scaled[DF2_TOPK_MAX];
@@ -613,12 +764,21 @@ extern "C" __global__ void dflash2_selector_walk_gumbel_batched_k32(
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
 
         float acc = 0.0f;
+        const bool staged = (rank > 0 && rank <= DF2_GATE_SMEM_MAX);
+        if (staged) {
+            df2_sel_stage_gate<DF2_TOPK_MAX>(s_gate, pr, hr, rank, k);
+            __syncthreads();
+        }
         if ((int)k < top_k_shortlist) {
             const unsigned int cand = candidates[(size_t)t * stride_k + k];
             const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
-            for (int r = 0; r < rank; ++r) {
-                acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
-                     * __bfloat162float(sr[r]);
+            if (staged) {
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
+            } else {
+                for (int r = 0; r < rank; ++r) {
+                    acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
+                         * __bfloat162float(sr[r]);
+                }
             }
             s_score[k] = unary[(size_t)t * stride_k + k] + acc;
             s_cand[k] = cand;
@@ -1050,6 +1210,7 @@ extern "C" __global__ void dflash2_selector_walk_probabilistic_batched(
     const bool use_prob = (temp > 0.0f) && isfinite(temp);
     const float eff_temp = use_prob ? fmaxf(temp, 1.0e-6f) : 1.0f;
 
+    __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
     __shared__ float s_score[DF2_TOPK_MAX];
     __shared__ unsigned int s_cand[DF2_TOPK_MAX];
     __shared__ float s_scaled[DF2_TOPK_MAX];
@@ -1068,12 +1229,21 @@ extern "C" __global__ void dflash2_selector_walk_probabilistic_batched(
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
 
         float acc = 0.0f;
+        const bool staged = (rank > 0 && rank <= DF2_GATE_SMEM_MAX);
+        if (staged) {
+            df2_sel_stage_gate<DF2_TOPK_MAX>(s_gate, pr, hr, rank, k);
+            __syncthreads();
+        }
         if ((int)k < top_k_shortlist) {
             const unsigned int cand = candidates[(size_t)t * stride_k + k];
             const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
-            for (int r = 0; r < rank; ++r) {
-                acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
-                     * __bfloat162float(sr[r]);
+            if (staged) {
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
+            } else {
+                for (int r = 0; r < rank; ++r) {
+                    acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
+                         * __bfloat162float(sr[r]);
+                }
             }
             s_score[k] = unary[(size_t)t * stride_k + k] + acc;
             s_cand[k] = cand;
@@ -1346,6 +1516,7 @@ extern "C" __global__ void __launch_bounds__(32) dflash2_selector_walk_ngram_bat
         && isfinite(margin_thresh) && (margin_thresh > 0.0f)
         && (eff_max_bonus > 0.0f);
 
+    __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
     __shared__ float s_score[DF2_TOPK_MAX];
     __shared__ unsigned int s_cand[DF2_TOPK_MAX];
     __shared__ unsigned int s_hist[4]; // [h_{t-4}, h_{t-3}, h_{t-2}, h_{t-1}=s_prev]
@@ -1370,13 +1541,22 @@ extern "C" __global__ void __launch_bounds__(32) dflash2_selector_walk_ngram_bat
         const __nv_bfloat16* pr = pred + (size_t)prev_tok * (size_t)rank;
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
 
+        const bool staged = (rank > 0 && rank <= DF2_GATE_SMEM_MAX);
+        if (staged) {
+            df2_sel_stage_gate<DF2_TOPK_MAX>(s_gate, pr, hr, rank, k);
+            __syncthreads();
+        }
         if ((int)k < top_k_shortlist) {
             const unsigned int cand = candidates[(size_t)t * stride_k + k];
             const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
             float acc = 0.0f;
-            for (int r = 0; r < rank; ++r) {
-                acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
-                     * __bfloat162float(sr[r]);
+            if (staged) {
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
+            } else {
+                for (int r = 0; r < rank; ++r) {
+                    acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
+                         * __bfloat162float(sr[r]);
+                }
             }
             s_score[k] = unary[(size_t)t * stride_k + k] + acc;
             s_cand[k] = cand;
