@@ -10,6 +10,8 @@
 
 #![deny(clippy::all)]
 
+pub mod e8_nvfp4;
 pub mod fp8;
 pub mod nvfp4;
+pub mod sparse_nvfp4_eora;
 pub mod traits;
