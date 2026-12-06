@@ -45,6 +45,16 @@ pub const ATTN_RES_MESSAGE_GATE_F32_KERNEL: &str = "atlas_attn_res_message_gate_
 const MESSAGE_GATE_BLOCK_DIM_X: u32 = 256;
 const READ_KERNEL_MAX_THREADS: usize = 1024;
 const WARP_SIZE: usize = 32;
+/// BF16 elements per 128-bit (`uint4`) load/store in `atlas_attn_res_read_bf16`.
+const READ_VEC8_ELEMENTS: usize = 8;
+/// Minimum `uint4`-aligned hidden width using the 1-`uint4`-per-thread CTA heuristic.
+const READ_VEC8_MIN_HIDDEN_DIM: usize = 2048;
+/// Minimum threads per CTA on the 1-`uint4`-per-thread path (8 warps on SM121a).
+const READ_VEC8_MIN_THREADS: usize = 256;
+/// Maximum threads per CTA on the 1-`uint4`-per-thread path to preserve >= 2 CTAs/SM.
+const READ_VEC8_MAX_THREADS: usize = 512;
+/// Row threshold (`<= 48` GB10 SMs) below which multi-group 1024-thread CTAs maximize decode MLP.
+const READ_MULTI_GROUP_MAX_ROWS: usize = 48;
 
 /// Precision upcast policy for RMSNorm inside [`BlockAttnResLayer::attn_res_read`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -685,10 +695,20 @@ impl AttnResReadLaunchParams {
         let rows_u32 = to_u32("rows", rows)?;
         let hidden_u32 = to_u32("hidden_dim", hidden_dim)?;
         let sources_u32 = to_u32("num_sources", num_sources)?;
-        let block_x = hidden_dim
-            .min(READ_KERNEL_MAX_THREADS)
-            .next_multiple_of(WARP_SIZE)
-            .clamp(WARP_SIZE, READ_KERNEL_MAX_THREADS) as u32;
+        let block_threads = if rows > READ_MULTI_GROUP_MAX_ROWS
+            && hidden_dim >= READ_VEC8_MIN_HIDDEN_DIM
+            && hidden_dim.is_multiple_of(READ_VEC8_ELEMENTS)
+        {
+            (hidden_dim / READ_VEC8_ELEMENTS)
+                .next_multiple_of(WARP_SIZE)
+                .clamp(READ_VEC8_MIN_THREADS, READ_VEC8_MAX_THREADS)
+        } else {
+            hidden_dim
+                .min(READ_KERNEL_MAX_THREADS)
+                .next_multiple_of(WARP_SIZE)
+                .clamp(WARP_SIZE, READ_KERNEL_MAX_THREADS)
+        };
+        let block_x = to_u32("block_x", block_threads)?;
         Ok(Self {
             grid: [rows_u32, 1, 1],
             block: [block_x, 1, 1],
@@ -2243,5 +2263,30 @@ mod tests {
         )
         .expect("launch gate bf16");
         assert_eq!(gpu.launch_count(), 2);
+
+        // Verify 128-bit (`uint4`) CTA sizing across decode (`rows <= 48`) and prefill (`rows > 48`).
+        let p_dec_2048 =
+            AttnResReadLaunchParams::try_new(16, 16, 2048, 1e-6).expect("decode H=2048 params");
+        assert_eq!(
+            p_dec_2048.block,
+            [1024, 1, 1],
+            "small-row decode H=2048 uses 4x multi-group 1024-thread CTA"
+        );
+        let p_pre_2048 =
+            AttnResReadLaunchParams::try_new(16, 2048, 2048, 1e-6).expect("prefill H=2048 params");
+        assert_eq!(
+            p_pre_2048.block,
+            [256, 1, 1],
+            "prefill H=2048 should map 1 uint4/thread"
+        );
+        let p_pre_4096 =
+            AttnResReadLaunchParams::try_new(16, 2048, 4096, 1e-6).expect("prefill H=4096 params");
+        assert_eq!(
+            p_pre_4096.block,
+            [512, 1, 1],
+            "prefill H=4096 should map 1 uint4/thread"
+        );
+        let p_2050 = AttnResReadLaunchParams::try_new(16, 2048, 2050, 1e-6).expect("H=2050 params");
+        assert_eq!(p_2050.block, [1024, 1, 1], "odd/non-vec8 H=2050 falls back");
     }
 }

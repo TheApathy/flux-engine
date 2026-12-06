@@ -263,23 +263,67 @@ def quantize_d4s4(
     g = np.float32(global_scale)
 
     rms = np.sqrt(np.mean(groups.astype(np.float64) ** 2, axis=1)).astype(np.float32)
-    base = f32_to_e4m3(rms * np.float32(D4S4_RMS_FACTOR) / g).astype(np.int32)
+    amax = np.abs(groups).max(axis=1) if n_groups else np.empty(0, dtype=np.float32)
+    base_rms = f32_to_e4m3(rms * np.float32(D4S4_RMS_FACTOR) / g).astype(np.int32)
+    base_amax = f32_to_e4m3(amax / (np.float32(3.0) * g)).astype(np.int32)
     vectors = groups.reshape(n_groups, D4S4_GROUP // LATTICE_DIM, LATTICE_DIM)
+    vec_f64 = vectors.astype(np.float64)
 
     best_err = np.full(n_groups, np.inf, dtype=np.float64)
     best_codes = np.zeros((n_groups, D4S4_GROUP // LATTICE_DIM), dtype=np.uint8)
     best_scale = np.zeros(n_groups, dtype=np.uint8)
-    for delta in range(-scale_search, scale_search + 1):
-        scale_code = np.clip(base + delta, 1, E4M3_MAX_CODE).astype(np.uint8)
-        s = FP8_E4M3_LUT[scale_code] * g
-        normalized = (vectors / s[:, None, None]).reshape(-1, LATTICE_DIM)
-        idx = _nearest_codewords(normalized).reshape(n_groups, -1)
-        recon = D4_CODEBOOK_F32[idx] * s[:, None, None]
-        err = ((recon - vectors).astype(np.float64) ** 2).sum(axis=(1, 2))
-        better = err < best_err
-        best_err = np.where(better, err, best_err)
-        best_codes[better] = idx[better]
-        best_scale[better] = scale_code[better]
+    tested_bits = np.zeros((n_groups, 32), dtype=np.uint8)
+    group_arange = np.arange(n_groups)
+
+    # Shell 10 in D4_CODEBOOK keeps the first 87 of 192 lexicographic points (predominantly c0 <= 0),
+    # so searching both +s (0x00) and -s (0x80) unlocks -D4_CODEBOOK at zero bit overhead.
+    for sign_bit in (0, 0x80):
+        sign_err = np.full(n_groups, np.inf, dtype=np.float64)
+        sign_codes = np.zeros((n_groups, D4S4_GROUP // LATTICE_DIM), dtype=np.uint8)
+
+        def eval_sign_mag(cand_mag: np.ndarray) -> None:
+            sc_all = np.clip(cand_mag, 1, E4M3_MAX_CODE).astype(np.uint8) | np.uint8(sign_bit)
+            byte_idx = sc_all >> 3
+            bit_mask = np.uint8(1) << (sc_all & np.uint8(7))
+            already = (tested_bits[group_arange, byte_idx] & bit_mask) != 0
+            active = (rms > 0.0) & (~already)
+            if not np.any(active):
+                return
+            act_idx = np.flatnonzero(active)
+            sc = sc_all[act_idx]
+            tested_bits[act_idx, sc >> 3] |= np.uint8(1) << (sc & np.uint8(7))
+            s = FP8_E4M3_LUT[sc] * g
+            normalized = (vectors[act_idx] / s[:, None, None]).reshape(-1, LATTICE_DIM)
+            idx = _nearest_codewords(normalized).reshape(act_idx.shape[0], -1)
+            recon = D4_CODEBOOK_F32[idx] * s[:, None, None]
+            err = ((recon.astype(np.float64) - vec_f64[act_idx]) ** 2).sum(axis=(1, 2))
+            s_better = err < sign_err[act_idx]
+            if np.any(s_better):
+                swin = act_idx[s_better]
+                sign_err[swin] = err[s_better]
+                sign_codes[swin] = idx[s_better]
+            g_better = err < best_err[act_idx]
+            if np.any(g_better):
+                win = act_idx[g_better]
+                best_err[win] = err[g_better]
+                best_codes[win] = idx[g_better]
+                best_scale[win] = sc[g_better]
+
+        for delta in range(-scale_search, scale_search + 1):
+            eval_sign_mag(base_rms + delta)
+        eval_sign_mag(base_amax)
+        eval_sign_mag(base_amax + 1)
+
+        # Alternating MMSE least-squares refinement: s* = dot(y, c) / dot(c, c) snapped to E4M3.
+        for _ in range(2):
+            cb = D4_CODEBOOK_F32[sign_codes].astype(np.float64)
+            num = (vec_f64 * cb).sum(axis=(1, 2))
+            den = (cb**2).sum(axis=(1, 2))
+            s_ls = np.abs(np.where(den > 0.0, num / den, 0.0)).astype(np.float32)
+            ls_mag = np.clip(f32_to_e4m3(s_ls / g).astype(np.int32), 1, E4M3_MAX_CODE)
+            eval_sign_mag(ls_mag - 1)
+            eval_sign_mag(ls_mag)
+            eval_sign_mag(ls_mag + 1)
 
     zero = rms == 0.0
     best_codes[zero] = 0

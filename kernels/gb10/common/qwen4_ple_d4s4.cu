@@ -26,6 +26,7 @@
 // One warp decodes one 64-column group; lane l owns columns 2l and 2l + 1.
 
 #include <cuda_bf16.h>
+#include <stdint.h>
 
 #define D4S4_WARPS_PER_BLOCK 4
 #define D4S4_GROUP 64
@@ -117,6 +118,19 @@ __device__ __forceinline__ float d4s4_e4m3_to_f32(unsigned int b) {
     return __int_as_float(__float_as_int(mag) | (int)sign);
 }
 
+extern "C" __global__ __launch_bounds__(32 * D4S4_WARPS_PER_BLOCK, 8) void qwen4_ple_d4s4_gather_bf16(
+    const unsigned int* __restrict__ row_ids,
+    const unsigned char* __restrict__ codes,
+    const unsigned char* __restrict__ scales,
+    __nv_bfloat16* __restrict__ out,
+    float global_scale,
+    unsigned int table_rows,
+    unsigned int width,
+    unsigned int padded_width,
+    unsigned int out_stride,
+    unsigned int hadamard
+);
+
 extern "C" __global__ void qwen4_ple_d4s4_gather_bf16(
     const unsigned int* __restrict__ row_ids,  // [n_rows] PLE table rows to gather
     const unsigned char* __restrict__ codes,   // [table_rows, padded_width / 4]
@@ -129,12 +143,6 @@ extern "C" __global__ void qwen4_ple_d4s4_gather_bf16(
     unsigned int out_stride,    // elements between output rows (>= width)
     unsigned int hadamard       // 0 or 64
 ) {
-    __shared__ char4 codebook[D4S4_CODEBOOK_ENTRIES];
-    for (unsigned int i = threadIdx.x; i < D4S4_CODEBOOK_ENTRIES; i += blockDim.x) {
-        codebook[i] = kD4Codebook[i];
-    }
-    __syncthreads();
-
     const unsigned int lane = threadIdx.x & 31u;
     const unsigned int group = blockIdx.y * D4S4_WARPS_PER_BLOCK + (threadIdx.x >> 5);
     const unsigned int n_groups = padded_width / D4S4_GROUP;
@@ -142,36 +150,44 @@ extern "C" __global__ void qwen4_ple_d4s4_gather_bf16(
         return;  // whole warp exits together: no shuffle participates
     }
     const unsigned int out_row = blockIdx.x;
-    const unsigned int row = row_ids[out_row];
+    const unsigned int row = __ldg(&row_ids[out_row]);
     const unsigned int col = group * D4S4_GROUP + 2u * lane;
 
     float x0 = 0.0f;
     float x1 = 0.0f;
     if (row < table_rows) {
-        const unsigned long long code_stride = padded_width / 4u;
-        const unsigned char code =
-            codes[(unsigned long long)row * code_stride + group * D4S4_CODES_PER_GROUP + (lane >> 1)];
-        const char4 c = codebook[code];
-        int e0 = (lane & 1u) ? (int)c.z : (int)c.x;
-        int e1 = (lane & 1u) ? (int)c.w : (int)c.y;
+        const unsigned long long group_idx = (unsigned long long)row * n_groups + group;
+        const unsigned int scale_byte = __ldg(&scales[group_idx]);
+        const unsigned char* group_codes = codes + group_idx * D4S4_CODES_PER_GROUP;
 
-        const float s = __fmul_rn(
-            d4s4_e4m3_to_f32(scales[(unsigned long long)row * n_groups + group]), global_scale);
+        unsigned int code;
+        if (((uintptr_t)codes & 15u) == 0u) {
+            const uint4 v = __ldg(reinterpret_cast<const uint4*>(group_codes));
+            const unsigned int q = lane >> 3;
+            const unsigned int w = (q < 2u) ? ((q == 0u) ? v.x : v.y) : ((q == 2u) ? v.z : v.w);
+            code = __byte_perm(w, 0u, ((lane >> 1) & 3u) | 0x4440u);
+        } else {
+            code = __ldg(&group_codes[lane >> 1]);
+        }
+
+        const uint32_t packed = *reinterpret_cast<const uint32_t*>(&kD4Codebook[code]);
+        const uint32_t pair16 = (lane & 1u) ? (packed >> 16) : packed;
+        int e0 = ((int)(pair16 << 24)) >> 24;
+        int e1 = ((int)(pair16 << 16)) >> 24;
+
+        const float s = __fmul_rn(d4s4_e4m3_to_f32(scale_byte), global_scale);
         float t = s;
         if (hadamard == 64u) {
-            // Stride 1 lives inside the lane; strides 2..32 pair lane with lane ^ (stride / 2).
-            const int lo = e0 + e1;
-            const int hi = e0 - e1;
-            e0 = lo;
-            e1 = hi;
+            // SWAR int16x2 FWHT64: |coord| <= 192 across all 6 butterfly stages, so packing
+            // (lo, hi) as ((hi << 16) + lo) halves warp shuffles and integer adds with zero overflow.
+            unsigned int eh = (unsigned int)(((e0 - e1) << 16) + (e0 + e1));
 #pragma unroll
             for (unsigned int mask = 1u; mask < 32u; mask <<= 1) {
-                const int o0 = __shfl_xor_sync(0xffffffffu, e0, (int)mask);
-                const int o1 = __shfl_xor_sync(0xffffffffu, e1, (int)mask);
-                const bool upper = (lane & mask) != 0u;
-                e0 = upper ? (o0 - e0) : (e0 + o0);
-                e1 = upper ? (o1 - e1) : (e1 + o1);
+                const unsigned int other = __shfl_xor_sync(0xffffffffu, eh, (int)mask);
+                eh = (lane & mask) ? (other - eh) : (eh + other);
             }
+            e0 = (int)(short)(eh & 0xFFFFu);
+            e1 = ((int)(eh + 0x8000u)) >> 16;
             t = __fmul_rn(s, 0.125f);
         }
         x0 = __fmul_rn((float)e0, t);
@@ -179,10 +195,14 @@ extern "C" __global__ void qwen4_ple_d4s4_gather_bf16(
     }
 
     __nv_bfloat16* dst = out + (unsigned long long)out_row * out_stride;
-    if (col < width) {
-        dst[col] = __float2bfloat16_rn(x0);
-    }
-    if (col + 1u < width) {
-        dst[col + 1u] = __float2bfloat16_rn(x1);
+    if (col + 1u < width && (((uintptr_t)(dst + col) & 3u) == 0u)) {
+        *reinterpret_cast<__nv_bfloat162*>(dst + col) = __floats2bfloat162_rn(x0, x1);
+    } else {
+        if (col < width) {
+            dst[col] = __float2bfloat16_rn(x0);
+        }
+        if (col + 1u < width) {
+            dst[col + 1u] = __float2bfloat16_rn(x1);
+        }
     }
 }
