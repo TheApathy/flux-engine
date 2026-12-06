@@ -3027,10 +3027,16 @@ mod w4a4_admission;
 #[cfg(test)]
 mod w4a4_admission_tests;
 mod w4a4_shadow;
+pub mod weaver_tree;
 
 // Re-export DDTree payload so the scheduler can carry it as Option<DDTreePayload>
 // in ActiveSeq (M3 milestone — pure plumbing, no behavior change).
 pub use ddtree::TreePayload as DDTreePayload;
+// Weaver multi-branch tree speculation (ATLAS_DFLASH_WEAVER_TREE=1).
+pub use weaver_tree::{
+    AcceptedTreePath, DraftCandidates, GDN_MAX_TREE_SIZE, TargetVerification, TreeSlot, WeaverTree,
+    WeaverTreeBuilder, WeaverTreeMode, WeaverTreeShape, extract_accepted_tree_path,
+};
 
 // ── Kernel profiler accumulator (ATLAS_DFLASH_KERNEL_PROFILE=1) ──
 // Per-kernel μs accumulated across all drafter layers in one propose()

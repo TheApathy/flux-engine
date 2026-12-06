@@ -951,6 +951,63 @@ impl BlockDiffusionDraftHead {
         dstate.last_num_drafted = drafts.len();
         dstate.first_propose_done = true;
 
+        // ── ATLAS_DFLASH_WEAVER_TREE=1: Weaver multi-branch tree (default off) ──
+        //
+        // Weaves a budgeted (<= GDN_MAX_TREE_SIZE = 16) token tree out of the
+        // block's per-row top-k: best-first expansion with cumulative-score
+        // `prune_sigma` pruning (see `weaver_tree.rs`). The primary branch is
+        // the flat top-1 chain prefix at slots 0..depth; extra slots fork at
+        // low-confidence rows. Greedy (`T = 0`) requests only: sampled requests
+        // need a sparse-q frame per chain row, so they keep the flat chain.
+        // Flag unset ⇒ this block is skipped and output is bit-identical.
+        let weaver_mode = super::weaver_tree::WeaverTreeMode::from_env();
+        if weaver_mode.tree_budget().is_some() && !requires_sampled_q && drafts.len() >= 2 {
+            const WEAVER_TOP_K: usize = 4;
+            let n = drafts.len();
+            let payload = self
+                .extract_topk_from_logits(ctx.gpu, _stream, n, WEAVER_TOP_K)
+                .and_then(|(tokens, logits)| {
+                    super::weaver_tree::weaver_payload_for_mode(
+                        weaver_mode,
+                        n,
+                        WEAVER_TOP_K,
+                        tokens,
+                        logits,
+                        budget.tree_nodes,
+                        position as u64,
+                    )
+                });
+            match payload {
+                Ok(Some(payload)) => {
+                    static WEAVER_DBG: std::sync::atomic::AtomicUsize =
+                        std::sync::atomic::AtomicUsize::new(0);
+                    let dbg = WEAVER_DBG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if dbg < 8 {
+                        tracing::info!(
+                            "DFlash WEAVER #{dbg}: γ={n} nodes={} tokens[..min(10)]={:?} \
+                             parents[..min(10)]={:?}",
+                            payload.tree_token_ids.len(),
+                            &payload.tree_token_ids[..payload.tree_token_ids.len().min(10)],
+                            &payload.parent_indices[..payload.parent_indices.len().min(10)],
+                        );
+                    }
+                    dstate.pending_tree_payload = Some(payload);
+                    return Ok(drafts);
+                }
+                Ok(None) => {
+                    dstate.pending_tree_payload = None;
+                    return Ok(drafts);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "DFlash WEAVER tree build failed ({error:#}); flat chain fallback"
+                    );
+                    dstate.pending_tree_payload = None;
+                    return Ok(drafts);
+                }
+            }
+        }
+
         // ── ATLAS_DFLASH_BRANCH=1: entropy-gated top-2 cliff branch (default off) ──
         //
         // Coding acceptance dies because the linear γ=16 chain hits ONE

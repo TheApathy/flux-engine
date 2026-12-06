@@ -524,7 +524,7 @@ pub const PADDING_PARENT: i32 = 0;
 /// One request's tree payload as carried through the verifier bridge (M3+).
 /// `tree_token_ids[i]` is compact non-root node `i + 1`; `parent_indices[i]`
 /// indexes into the SAME non-root list (or -1 for root).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreePayload {
     pub tree_token_ids: Vec<u32>,
     pub parent_indices: Vec<i32>,
