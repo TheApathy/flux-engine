@@ -26,6 +26,7 @@
 // One warp decodes one 64-column group; lane l owns columns 2l and 2l + 1.
 
 #include <cuda_bf16.h>
+#include <stdint.h>
 
 #define D4S4_WARPS_PER_BLOCK 4
 #define D4S4_GROUP 64
@@ -129,34 +130,41 @@ extern "C" __global__ void qwen4_ple_d4s4_gather_bf16(
     unsigned int out_stride,    // elements between output rows (>= width)
     unsigned int hadamard       // 0 or 64
 ) {
-    __shared__ char4 codebook[D4S4_CODEBOOK_ENTRIES];
-    for (unsigned int i = threadIdx.x; i < D4S4_CODEBOOK_ENTRIES; i += blockDim.x) {
-        codebook[i] = kD4Codebook[i];
-    }
-    __syncthreads();
-
     const unsigned int lane = threadIdx.x & 31u;
-    const unsigned int group = blockIdx.y * D4S4_WARPS_PER_BLOCK + (threadIdx.x >> 5);
+    const unsigned int warps_per_block = blockDim.x >> 5;
+    const unsigned int group = blockIdx.y * warps_per_block + (threadIdx.x >> 5);
     const unsigned int n_groups = padded_width / D4S4_GROUP;
     if (group >= n_groups) {
         return;  // whole warp exits together: no shuffle participates
     }
     const unsigned int out_row = blockIdx.x;
-    const unsigned int row = row_ids[out_row];
+    const unsigned int row = __ldg(&row_ids[out_row]);
     const unsigned int col = group * D4S4_GROUP + 2u * lane;
 
     float x0 = 0.0f;
     float x1 = 0.0f;
     if (row < table_rows) {
-        const unsigned long long code_stride = padded_width / 4u;
-        const unsigned char code =
-            codes[(unsigned long long)row * code_stride + group * D4S4_CODES_PER_GROUP + (lane >> 1)];
-        const char4 c = codebook[code];
+        const unsigned long long group_idx = (unsigned long long)row * n_groups + group;
+        const unsigned int scale_byte = __ldg(&scales[group_idx]);
+        const unsigned char* group_codes = codes + group_idx * D4S4_CODES_PER_GROUP;
+
+        unsigned int code;
+        if (((uintptr_t)codes & 3u) == 0u) {
+            unsigned int w = 0u;
+            if (lane < 4u) {
+                w = __ldg(reinterpret_cast<const unsigned int*>(group_codes) + lane);
+            }
+            w = __shfl_sync(0xffffffffu, w, (int)(lane >> 3));
+            code = __byte_perm(w, 0u, ((lane >> 1) & 3u) | 0x4440u);
+        } else {
+            code = __ldg(&group_codes[lane >> 1]);
+        }
+
+        const char4 c = kD4Codebook[code];
         int e0 = (lane & 1u) ? (int)c.z : (int)c.x;
         int e1 = (lane & 1u) ? (int)c.w : (int)c.y;
 
-        const float s = __fmul_rn(
-            d4s4_e4m3_to_f32(scales[(unsigned long long)row * n_groups + group]), global_scale);
+        const float s = __fmul_rn(d4s4_e4m3_to_f32(scale_byte), global_scale);
         float t = s;
         if (hadamard == 64u) {
             // Stride 1 lives inside the lane; strides 2..32 pair lane with lane ^ (stride / 2).
@@ -179,10 +187,14 @@ extern "C" __global__ void qwen4_ple_d4s4_gather_bf16(
     }
 
     __nv_bfloat16* dst = out + (unsigned long long)out_row * out_stride;
-    if (col < width) {
-        dst[col] = __float2bfloat16_rn(x0);
-    }
-    if (col + 1u < width) {
-        dst[col + 1u] = __float2bfloat16_rn(x1);
+    if (col + 1u < width && (((uintptr_t)(dst + col) & 3u) == 0u)) {
+        *reinterpret_cast<__nv_bfloat162*>(dst + col) = __floats2bfloat162_rn(x0, x1);
+    } else {
+        if (col < width) {
+            dst[col] = __float2bfloat16_rn(x0);
+        }
+        if (col + 1u < width) {
+            dst[col + 1u] = __float2bfloat16_rn(x1);
+        }
     }
 }
