@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Atlas tree-aware Gated Delta Rule — DDTree M8A kernel (sequential).
+// Atlas tree-aware Gated Delta Rule — DDTree M8A kernel (on-chip H + DFS persistence).
 //
 // Verifies up to T = num_tokens spec tokens whose state-load dependency
 // follows a tree topology, not the linear chain assumed by gdn_wy{2,3,17}.
@@ -8,25 +8,26 @@
 // == -1) or h_state_inter[parent_ids[i]] (an earlier token's OUTPUT state),
 // then writes its own OUTPUT state to h_state_inter[i] for descendants.
 //
-// Algorithm (per token i, per (vh, b) block):
-//   parent = parent_ids[i];
-//   H_in   = (parent < 0) ? h_state : h_state_inter[parent];
-//   hk_i   = sum_k H_in[k][tid] * k_i[k];                   // single pass
-//   v_new  = (v_i[tid] - g_i * hk_i) * beta_i;
-//   H_out[k][tid] = g_i * H_in[k][tid] + k_i[k] * v_new;    // write
-//   qd_i  += sum_k H_out[k][tid] * q_i[k];
-//   output[i][tid] = qd_i * rsqrt(k_dim);
-//   h_state_inter[i][k][tid] = H_out[k][tid];
-//
-// Memory traffic: 2 * T passes over H per (vh, b), vs 2 passes for wy3.
-// Not a perf win on its own — the throughput unlock is the verifier being
-// able to follow non-flat tree branches at higher accept rates.
+// Optimization (GB10 / sm_121a):
+//   For the standard GDN head shape (k_dim == 128, v_dim <= 128, blockDim.x == 128),
+//   each CTA stages the 64 KiB [k_dim, v_dim] FP32 state H on-chip across
+//   40 per-thread FP32 registers (`h_reg[0..39]`) + 88 shared-memory rows
+//   (`s_H[88 * 128]` = 45,056 B, within the 48 KiB static smem cap and allowing
+//   2 CTAs/SM inside GB10's 100 KiB/SM smem budget with 0 register spills):
+//     1. Single-pass H load: PASS 1 loads H_in once into `(h_reg, s_H)` and
+//        PASS 2 updates it in-place without re-reading H_in from global memory.
+//     2. DFS chain persistence: whenever `t > 0 && parent_ids[t] == (int)(t - 1)`
+//        (true on ~75-100% of DFS tree edges), H_{t-1} is already live on-chip
+//        in `(h_reg, s_H)`, skipping the H_in DRAM read completely.
+//   Preserves exact ascending j = 0, 4, ..., 124 FP32 FMA accumulation order.
 //
 // Grid: (num_v_heads, batch, 1)   Block: (128, 1, 1)
 
 #include <cuda_bf16.h>
 #include "gdn_reduce.cuh"
 #define BLOCK_SIZE 128
+#define GDN_TREE_REG_K 40u
+#define GDN_TREE_SMEM_K (128u - GDN_TREE_REG_K)
 
 extern "C" __global__ void gated_delta_rule_tree(
     float* __restrict__ h_state,                // [batch, vh, k_dim, v_dim] — read-only here, NOT updated
@@ -54,106 +55,242 @@ extern "C" __global__ void gated_delta_rule_tree(
 ) {
     const unsigned int vh = blockIdx.x;
     const unsigned int b = blockIdx.y;
-    if (vh >= num_v_heads || b >= batch_size) return;
+    if (vh >= num_v_heads || b >= batch_size || num_tokens == 0) return;
 
     const unsigned int tid = threadIdx.x;
     const unsigned int hr = num_v_heads / num_k_heads;
     const unsigned int kh = vh / hr;
     const unsigned int hv = k_dim * v_dim;
+    const unsigned int vh_off = (b * num_v_heads + vh) * hv;
 
     // h_state base for this (b, vh). h_state stays as the immutable pre-tree
     // starting state — caller commits the chosen accepted slot post-verify
     // by copying from h_state_inter[<chosen index>] back to h_state.
-    float* H_root = h_state + ((b * num_v_heads + vh) * hv);
+    const float* H_root = h_state + vh_off;
 
-    // wy17-compatible layout: per-token slot at
-    //   h_state_inter + t * inter_stride_floats + (b * nv + vh) * hv
-    // i.e. token-major pool with per-(b,vh) sub-region inside each token slice.
-    float* H_inter_per_vh_offset = h_state_inter + ((b * num_v_heads + vh) * hv);
+    // On-chip state tile (88 * 128 * 4B = 45,056 B) + per-token k, q (1,024 B) = 46,080 B.
+    __shared__ float s_H[GDN_TREE_SMEM_K * BLOCK_SIZE];
+    __shared__ float sk[BLOCK_SIZE], sq[BLOCK_SIZE];
 
-    // Shared per-token scratch for k, q (one token at a time — keep smem small
-    // since we're processing T sequentially). 128 == k_dim.
-    __shared__ float sk[128], sq[128];
-    __shared__ float smem_warp[4];
-    __shared__ float kd_dummy; (void)kd_dummy;
+    if (k_dim == 128u && v_dim <= 128u && blockDim.x == BLOCK_SIZE) {
+        float h_reg[GDN_TREE_REG_K];
+        const float inv_sqrt_k = rsqrtf((float)k_dim);
+        int cur_parent = __ldg(&parent_ids[0]);
 
-    // Sequential per-token loop.
+        for (unsigned int t = 0; t < num_tokens; ++t) {
+            const unsigned int bt = b * num_tokens + t;
+            const __nv_bfloat16* qt = query + bt * qk_stride + kh * 128u;
+            const __nv_bfloat16* kt = key   + bt * qk_stride + kh * 128u;
+            const __nv_bfloat16* vt = value + bt * v_stride  + vh * v_dim;
+            const float gt  = fminf(fmaxf(__ldg(&gate[bt * gb_stride + vh]), 0.0f), 1.0f);
+            const float btt = __ldg(&beta[bt * gb_stride + vh]);
+
+            const int parent = cur_parent;
+            const int next_parent = (t + 1u < num_tokens) ? __ldg(&parent_ids[t + 1u]) : -2;
+            cur_parent = next_parent;
+
+            sk[tid] = (float)__ldg(&kt[tid]);
+            sq[tid] = (float)__ldg(&qt[tid]);
+            __syncthreads();
+
+            if (tid < v_dim) {
+                const float vi = (float)__ldg(&vt[tid]);
+                float* H_out = h_state_inter + t * inter_stride_floats + vh_off;
+                const bool reuse_onchip = (t > 0u) && (parent == (int)(t - 1u));
+                const bool keep_for_next = (next_parent == (int)t);
+
+                float hk = 0.0f;
+                if (!reuse_onchip) {
+                    const float* H_in = (parent < 0)
+                        ? H_root
+                        : (h_state_inter + ((unsigned int)parent) * inter_stride_floats + vh_off);
+
+                    #pragma unroll
+                    for (unsigned int j = 0; j < GDN_TREE_REG_K; j += 4) {
+                        float h0 = __ldg(&H_in[(j + 0) * v_dim + tid]);
+                        float h1 = __ldg(&H_in[(j + 1) * v_dim + tid]);
+                        float h2 = __ldg(&H_in[(j + 2) * v_dim + tid]);
+                        float h3 = __ldg(&H_in[(j + 3) * v_dim + tid]);
+                        h_reg[j + 0] = h0;
+                        h_reg[j + 1] = h1;
+                        h_reg[j + 2] = h2;
+                        h_reg[j + 3] = h3;
+                        hk += h0 * sk[j] + h1 * sk[j + 1] + h2 * sk[j + 2] + h3 * sk[j + 3];
+                    }
+
+                    #pragma unroll 4
+                    for (unsigned int j = GDN_TREE_REG_K; j < 128u; j += 4) {
+                        float h0 = __ldg(&H_in[(j + 0) * v_dim + tid]);
+                        float h1 = __ldg(&H_in[(j + 1) * v_dim + tid]);
+                        float h2 = __ldg(&H_in[(j + 2) * v_dim + tid]);
+                        float h3 = __ldg(&H_in[(j + 3) * v_dim + tid]);
+                        const unsigned int sj = (j - GDN_TREE_REG_K) * BLOCK_SIZE + tid;
+                        s_H[sj + 0 * BLOCK_SIZE] = h0;
+                        s_H[sj + 1 * BLOCK_SIZE] = h1;
+                        s_H[sj + 2 * BLOCK_SIZE] = h2;
+                        s_H[sj + 3 * BLOCK_SIZE] = h3;
+                        hk += h0 * sk[j] + h1 * sk[j + 1] + h2 * sk[j + 2] + h3 * sk[j + 3];
+                    }
+                } else {
+                    #pragma unroll
+                    for (unsigned int j = 0; j < GDN_TREE_REG_K; j += 4) {
+                        float h0 = h_reg[j + 0];
+                        float h1 = h_reg[j + 1];
+                        float h2 = h_reg[j + 2];
+                        float h3 = h_reg[j + 3];
+                        hk += h0 * sk[j] + h1 * sk[j + 1] + h2 * sk[j + 2] + h3 * sk[j + 3];
+                    }
+
+                    #pragma unroll 4
+                    for (unsigned int j = GDN_TREE_REG_K; j < 128u; j += 4) {
+                        const unsigned int sj = (j - GDN_TREE_REG_K) * BLOCK_SIZE + tid;
+                        float h0 = s_H[sj + 0 * BLOCK_SIZE];
+                        float h1 = s_H[sj + 1 * BLOCK_SIZE];
+                        float h2 = s_H[sj + 2 * BLOCK_SIZE];
+                        float h3 = s_H[sj + 3 * BLOCK_SIZE];
+                        hk += h0 * sk[j] + h1 * sk[j + 1] + h2 * sk[j + 2] + h3 * sk[j + 3];
+                    }
+                }
+
+                const float v_new = (vi - gt * hk) * btt;
+                float qd = 0.0f;
+
+                #pragma unroll
+                for (unsigned int j = 0; j < GDN_TREE_REG_K; j += 4) {
+                    float h0 = gt * h_reg[j + 0] + sk[j    ] * v_new;
+                    float h1 = gt * h_reg[j + 1] + sk[j + 1] * v_new;
+                    float h2 = gt * h_reg[j + 2] + sk[j + 2] * v_new;
+                    float h3 = gt * h_reg[j + 3] + sk[j + 3] * v_new;
+
+                    h_reg[j + 0] = h0;
+                    h_reg[j + 1] = h1;
+                    h_reg[j + 2] = h2;
+                    h_reg[j + 3] = h3;
+
+                    H_out[(j + 0) * v_dim + tid] = h0;
+                    H_out[(j + 1) * v_dim + tid] = h1;
+                    H_out[(j + 2) * v_dim + tid] = h2;
+                    H_out[(j + 3) * v_dim + tid] = h3;
+
+                    qd += h0 * sq[j]   + h1 * sq[j + 1]
+                        + h2 * sq[j + 2] + h3 * sq[j + 3];
+                }
+
+                #pragma unroll 4
+                for (unsigned int j = GDN_TREE_REG_K; j < 128u; j += 4) {
+                    const unsigned int sj = (j - GDN_TREE_REG_K) * BLOCK_SIZE + tid;
+                    float h0 = gt * s_H[sj + 0 * BLOCK_SIZE] + sk[j    ] * v_new;
+                    float h1 = gt * s_H[sj + 1 * BLOCK_SIZE] + sk[j + 1] * v_new;
+                    float h2 = gt * s_H[sj + 2 * BLOCK_SIZE] + sk[j + 2] * v_new;
+                    float h3 = gt * s_H[sj + 3 * BLOCK_SIZE] + sk[j + 3] * v_new;
+
+                    if (keep_for_next) {
+                        s_H[sj + 0 * BLOCK_SIZE] = h0;
+                        s_H[sj + 1 * BLOCK_SIZE] = h1;
+                        s_H[sj + 2 * BLOCK_SIZE] = h2;
+                        s_H[sj + 3 * BLOCK_SIZE] = h3;
+                    }
+
+                    H_out[(j + 0) * v_dim + tid] = h0;
+                    H_out[(j + 1) * v_dim + tid] = h1;
+                    H_out[(j + 2) * v_dim + tid] = h2;
+                    H_out[(j + 3) * v_dim + tid] = h3;
+
+                    qd += h0 * sq[j]   + h1 * sq[j + 1]
+                        + h2 * sq[j + 2] + h3 * sq[j + 3];
+                }
+
+                output[bt * num_v_heads * v_dim + vh * v_dim + tid] =
+                    __float2bfloat16(qd * inv_sqrt_k);
+            }
+            if (t + 1u < num_tokens) {
+                __syncthreads();
+            }
+        }
+        return;
+    }
+
+    // General fallback for non-128 shapes (e.g. k_dim=64, v_dim=64).
     for (unsigned int t = 0; t < num_tokens; ++t) {
-        // Per-token pointers.
-        const __nv_bfloat16* qt = query + (b * num_tokens + t) * qk_stride + kh * k_dim;
-        const __nv_bfloat16* kt = key   + (b * num_tokens + t) * qk_stride + kh * k_dim;
-        const __nv_bfloat16* vt = value + (b * num_tokens + t) * v_stride  + vh * v_dim;
-        // Gate clamp matches gated_delta_rule_wy / wy3 for bit-equivalent
-        // outputs across kernels.
-        const float gt  = fminf(fmaxf(gate[(b * num_tokens + t) * gb_stride + vh], 0.0f), 1.0f);
-        const float btt = beta[(b * num_tokens + t) * gb_stride + vh];
+        const unsigned int bt = b * num_tokens + t;
+        const __nv_bfloat16* qt = query + bt * qk_stride + kh * k_dim;
+        const __nv_bfloat16* kt = key   + bt * qk_stride + kh * k_dim;
+        const __nv_bfloat16* vt = value + bt * v_stride  + vh * v_dim;
+        const float gt  = fminf(fmaxf(__ldg(&gate[bt * gb_stride + vh]), 0.0f), 1.0f);
+        const float btt = __ldg(&beta[bt * gb_stride + vh]);
 
-        // Choose source state: root or parent's intermediate.
-        const int parent = parent_ids[t];
-        float* H_in;
-        if (parent < 0) {
-            H_in = H_root;
+        const int parent = __ldg(&parent_ids[t]);
+        const float* H_in = (parent < 0)
+            ? H_root
+            : (h_state_inter + ((unsigned int)parent) * inter_stride_floats + vh_off);
+        float* H_out = h_state_inter + t * inter_stride_floats + vh_off;
+
+        if (k_dim <= BLOCK_SIZE) {
+            for (unsigned int i = tid; i < k_dim; i += blockDim.x) {
+                sk[i] = (float)__ldg(&kt[i]);
+                sq[i] = (float)__ldg(&qt[i]);
+            }
+            __syncthreads();
+
+            for (unsigned int col = tid; col < v_dim; col += blockDim.x) {
+                const float vi = (float)__ldg(&vt[col]);
+                float hk = 0.0f;
+                unsigned int j = 0;
+                for (; j + 3 < k_dim; j += 4) {
+                    float h0 = __ldg(&H_in[(j + 0) * v_dim + col]);
+                    float h1 = __ldg(&H_in[(j + 1) * v_dim + col]);
+                    float h2 = __ldg(&H_in[(j + 2) * v_dim + col]);
+                    float h3 = __ldg(&H_in[(j + 3) * v_dim + col]);
+                    hk += h0 * sk[j] + h1 * sk[j + 1] + h2 * sk[j + 2] + h3 * sk[j + 3];
+                }
+                for (; j < k_dim; ++j) {
+                    hk += __ldg(&H_in[j * v_dim + col]) * sk[j];
+                }
+
+                const float v_new = (vi - gt * hk) * btt;
+                float qd = 0.0f;
+                j = 0;
+                for (; j + 3 < k_dim; j += 4) {
+                    float h0 = gt * __ldg(&H_in[(j + 0) * v_dim + col]) + sk[j    ] * v_new;
+                    float h1 = gt * __ldg(&H_in[(j + 1) * v_dim + col]) + sk[j + 1] * v_new;
+                    float h2 = gt * __ldg(&H_in[(j + 2) * v_dim + col]) + sk[j + 2] * v_new;
+                    float h3 = gt * __ldg(&H_in[(j + 3) * v_dim + col]) + sk[j + 3] * v_new;
+
+                    H_out[(j + 0) * v_dim + col] = h0;
+                    H_out[(j + 1) * v_dim + col] = h1;
+                    H_out[(j + 2) * v_dim + col] = h2;
+                    H_out[(j + 3) * v_dim + col] = h3;
+
+                    qd += h0 * sq[j]   + h1 * sq[j + 1]
+                        + h2 * sq[j + 2] + h3 * sq[j + 3];
+                }
+                for (; j < k_dim; ++j) {
+                    float h0 = gt * __ldg(&H_in[j * v_dim + col]) + sk[j] * v_new;
+                    H_out[j * v_dim + col] = h0;
+                    qd += h0 * sq[j];
+                }
+
+                output[bt * num_v_heads * v_dim + vh * v_dim + col] =
+                    __float2bfloat16(qd * rsqrtf((float)k_dim));
+            }
+            __syncthreads();
         } else {
-            // Parent must be < t (DAG invariant — enforced host-side).
-            H_in = h_state_inter
-                 + ((unsigned int)parent) * inter_stride_floats
-                 + ((b * num_v_heads + vh) * hv);
-        }
-        float* H_out = h_state_inter
-                     + t * inter_stride_floats
-                     + ((b * num_v_heads + vh) * hv);
-        (void)H_inter_per_vh_offset; // legacy var name preserved for diff clarity
-
-        // Cache k, q into shared (one token).
-        if (tid < k_dim) {
-            sk[tid] = (float)kt[tid];
-            sq[tid] = (float)qt[tid];
-        }
-        __syncthreads();
-
-        if (tid < v_dim) {
-            float vi = (float)vt[tid];
-
-            // ── PASS 1: read H_in, compute hk = H_in^T @ k ──
-            float hk = 0.0f;
-            #pragma unroll 4
-            for (unsigned int j = 0; j < k_dim; j += 4) {
-                float h0 = H_in[(j+0) * v_dim + tid];
-                float h1 = H_in[(j+1) * v_dim + tid];
-                float h2 = H_in[(j+2) * v_dim + tid];
-                float h3 = H_in[(j+3) * v_dim + tid];
-                hk += h0*sk[j] + h1*sk[j+1] + h2*sk[j+2] + h3*sk[j+3];
+            for (unsigned int col = tid; col < v_dim; col += blockDim.x) {
+                const float vi = (float)__ldg(&vt[col]);
+                float hk = 0.0f;
+                for (unsigned int j = 0; j < k_dim; ++j) {
+                    hk += __ldg(&H_in[j * v_dim + col]) * (float)__ldg(&kt[j]);
+                }
+                const float v_new = (vi - gt * hk) * btt;
+                float qd = 0.0f;
+                for (unsigned int j = 0; j < k_dim; ++j) {
+                    float h0 = gt * __ldg(&H_in[j * v_dim + col]) + (float)__ldg(&kt[j]) * v_new;
+                    H_out[j * v_dim + col] = h0;
+                    qd += h0 * (float)__ldg(&qt[j]);
+                }
+                output[bt * num_v_heads * v_dim + vh * v_dim + col] =
+                    __float2bfloat16(qd * rsqrtf((float)k_dim));
             }
-
-            float v_new = (vi - gt * hk) * btt;
-
-            // ── PASS 2: write H_out = gt*H_in + k ⊗ v_new, compute qd ──
-            float qd = 0.0f;
-            #pragma unroll 4
-            for (unsigned int j = 0; j < k_dim; j += 4) {
-                float h0 = H_in[(j+0) * v_dim + tid];
-                float h1 = H_in[(j+1) * v_dim + tid];
-                float h2 = H_in[(j+2) * v_dim + tid];
-                float h3 = H_in[(j+3) * v_dim + tid];
-
-                h0 = gt * h0 + sk[j  ] * v_new;
-                h1 = gt * h1 + sk[j+1] * v_new;
-                h2 = gt * h2 + sk[j+2] * v_new;
-                h3 = gt * h3 + sk[j+3] * v_new;
-
-                H_out[(j+0) * v_dim + tid] = h0;
-                H_out[(j+1) * v_dim + tid] = h1;
-                H_out[(j+2) * v_dim + tid] = h2;
-                H_out[(j+3) * v_dim + tid] = h3;
-
-                qd += h0 * sq[j]   + h1 * sq[j+1]
-                    + h2 * sq[j+2] + h3 * sq[j+3];
-            }
-
-            float s = rsqrtf((float)k_dim);
-            output[(b * num_tokens + t) * num_v_heads * v_dim + vh * v_dim + tid] =
-                __float2bfloat16(qd * s);
         }
-        __syncthreads();
     }
 }
