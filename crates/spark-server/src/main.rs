@@ -37,6 +37,7 @@ mod citation;
 mod cli;
 mod conversation_store;
 mod debug_log;
+pub mod decisions;
 mod display_carveout;
 pub mod dsv41;
 mod error_hints;
