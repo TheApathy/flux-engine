@@ -8,9 +8,84 @@ use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-/// Canonicalize a hardware target name or convenience SM alias.
+/// Supported Slang multi-target compute backends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SlangBackendTarget {
+    /// Vulkan SPIR-V 1.6 (`slangc -target spirv -profile spirv_1_6`).
+    VulkanSpirv,
+    /// WebGPU WGSL (`slangc -target wgsl -profile wgsl`).
+    WebGpuWgsl,
+}
+
+impl SlangBackendTarget {
+    /// Parse a hardware target or vendor token into a Slang backend target.
+    pub(crate) fn from_hw_or_vendor(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vulkan" | "slang-vulkan" | "spirv" | "spirv_1_6" => Some(Self::VulkanSpirv),
+            "webgpu" | "slang-webgpu" | "wgsl" => Some(Self::WebGpuWgsl),
+            _ => None,
+        }
+    }
+
+    /// Canonical hardware directory / target identifier.
+    pub(crate) fn canonical_hw(self) -> &'static str {
+        match self {
+            Self::VulkanSpirv => "slang-vulkan",
+            Self::WebGpuWgsl => "slang-webgpu",
+        }
+    }
+
+    /// Canonical `HARDWARE.toml` vendor string.
+    pub(crate) fn vendor(self) -> &'static str {
+        self.canonical_hw()
+    }
+
+    /// Default Slang `-profile` architecture string.
+    pub(crate) fn default_profile(self) -> &'static str {
+        match self {
+            Self::VulkanSpirv => "spirv_1_6",
+            Self::WebGpuWgsl => "wgsl",
+        }
+    }
+
+    /// Slang `-target` CLI argument.
+    #[allow(dead_code)]
+    pub(crate) fn slang_target_flag(self) -> &'static str {
+        match self {
+            Self::VulkanSpirv => "spirv",
+            Self::WebGpuWgsl => "wgsl",
+        }
+    }
+
+    /// Compiled artifact extension without leading dot.
+    #[allow(dead_code)]
+    pub(crate) fn output_extension(self) -> &'static str {
+        match self {
+            Self::VulkanSpirv => "spv",
+            Self::WebGpuWgsl => "wgsl",
+        }
+    }
+
+    /// Whether compiled artifacts are UTF-8 text (`wgsl`) or binary (`spv`).
+    #[allow(dead_code)]
+    pub(crate) fn output_is_text(self) -> bool {
+        match self {
+            Self::VulkanSpirv => false,
+            Self::WebGpuWgsl => true,
+        }
+    }
+}
+
+/// Returns `true` when `vendor` selects a Slang multi-target backend.
+#[allow(dead_code)]
+pub(crate) fn is_slang_vendor(vendor: Option<&str>) -> bool {
+    vendor.is_some_and(|v| SlangBackendTarget::from_hw_or_vendor(v).is_some())
+}
+
+/// Canonicalize a hardware target name or convenience SM / Slang alias.
 ///
-/// Maps `sm120` -> `rtx6000`, `sm121` -> `gb10`, and `sm103` -> `gb300`
+/// Maps `sm120` -> `rtx6000`, `sm121` -> `gb10`, `sm103` -> `gb300`,
+/// `vulkan` / `spirv` -> `slang-vulkan`, and `webgpu` / `wgsl` -> `slang-webgpu`
 /// (case-insensitive after trimming). Any other name is returned trimmed.
 pub(crate) fn canonical_hw_name(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
@@ -18,6 +93,8 @@ pub(crate) fn canonical_hw_name(raw: &str) -> Cow<'_, str> {
         "sm120" => Cow::Borrowed("rtx6000"),
         "sm121" => Cow::Borrowed("gb10"),
         "sm103" => Cow::Borrowed("gb300"),
+        "vulkan" | "slang-vulkan" | "spirv" | "spirv_1_6" => Cow::Borrowed("slang-vulkan"),
+        "webgpu" | "slang-webgpu" | "wgsl" => Cow::Borrowed("slang-webgpu"),
         _ => Cow::Borrowed(trimmed),
     }
 }
@@ -94,6 +171,28 @@ pub(crate) fn resolve_hw_chain(kernels_root: &Path, hw_name: &str) -> Result<HwC
         }
         let hw_dir = kernels_root.join(&current);
         if !hw_dir.is_dir() {
+            if hw_dirs.is_empty()
+                && let Some(slang_target) = SlangBackendTarget::from_hw_or_vendor(&current)
+            {
+                let slang_root = kernels_root.join("slang");
+                if slang_root.is_dir() {
+                    let optional_toml = slang_root.join("HARDWARE.toml");
+                    let hw_toml_paths = if optional_toml.is_file() {
+                        vec![optional_toml]
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(HwChain {
+                        hw: slang_target.canonical_hw().to_owned(),
+                        arch: slang_target.default_profile().to_owned(),
+                        vendor: Some(slang_target.vendor().to_owned()),
+                        use_fp32_residual: None,
+                        hw_dirs: vec![slang_root],
+                        hw_names: vec![slang_target.canonical_hw().to_owned()],
+                        hw_toml_paths,
+                    });
+                }
+            }
             return Err(format!(
                 "Hardware kernel directory not found: {}",
                 hw_dir.display()
@@ -298,4 +397,14 @@ pub(crate) fn collect_cu_files_layered(
     quant: &str,
 ) -> Vec<PathBuf> {
     collect_kernel_files_layered(hw_dirs, model, quant, "cu")
+}
+
+/// Collect `.slang` compute shaders across the inheritance chain (convenience wrapper).
+#[allow(dead_code)]
+pub(crate) fn collect_slang_files_layered(
+    hw_dirs: &[PathBuf],
+    model: &str,
+    quant: &str,
+) -> Vec<PathBuf> {
+    collect_kernel_files_layered(hw_dirs, model, quant, "slang")
 }

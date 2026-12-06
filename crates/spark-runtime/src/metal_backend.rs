@@ -2,7 +2,7 @@
 
 //! Apple Metal GPU backend.
 //!
-//! Implements [`GpuBackend`] on top of the Metal framework via the
+//! Implements [`crate::gpu::GpuBackend`] on top of the Metal framework via the
 //! `objc2-metal` bindings. Apple Silicon is unified-memory (UMA), so
 //! every `MTLBuffer` is allocated with `StorageModeShared` and host
 //! `memcpy` against `buffer.contents()` is the canonical H2D/D2H path
@@ -23,7 +23,7 @@
 //!
 //! A stream handle directly indexes a slab of `Arc<Mutex<MetalStream>>`
 //! (`queue`, `in_flight`). Handle 0 is the default stream and is materialized
-//! eagerly in [`MetalGpuBackend::new`]. Each per-stream mutex serializes
+//! eagerly in `MetalGpuBackend::new`. Each per-stream mutex serializes
 //! encoder creation through `endEncoding()` and command-buffer commits so
 //! multiple threads never concurrently encode onto the same
 //! `MTLCommandBuffer`. `synchronize(stream)` commits the in-flight
@@ -38,36 +38,58 @@
 //! through the slab + a `(module, fn_name)` HashMap so repeated
 //! `kernel()` calls are O(1) cached.
 
+/// Cross-platform Metal 4 sparse heap tracker, residency-set planner, and thermal guard.
+pub mod sparse_residency;
+
+#[cfg(feature = "metal")]
 use std::collections::{BTreeMap, HashMap};
+#[cfg(feature = "metal")]
 use std::ffi::c_void;
+#[cfg(feature = "metal")]
 use std::ptr::NonNull;
+#[cfg(feature = "metal")]
 use std::sync::Arc;
 
+#[cfg(feature = "metal")]
 use anyhow::{Result, anyhow, bail};
+#[cfg(feature = "metal")]
 use objc2::rc::Retained;
+#[cfg(feature = "metal")]
 use objc2::runtime::ProtocolObject;
+#[cfg(feature = "metal")]
 use objc2_foundation::{NSRange, NSString};
+#[cfg(feature = "metal")]
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
     MTLEvent, MTLLibrary, MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize,
 };
+#[cfg(feature = "metal")]
 use parking_lot::Mutex;
 
+#[cfg(feature = "metal")]
 use crate::gpu::{
     DevicePtr, GpuBackend, KernelArg, KernelHandle, PinnedHostBuffer, PinnedHostStorage,
 };
 
 // ── Internal type aliases (Retained<ProtocolObject<dyn _>> is verbose) ────
 
+#[cfg(feature = "metal")]
 type ObjDevice = Retained<ProtocolObject<dyn MTLDevice>>;
+#[cfg(feature = "metal")]
 type ObjBuffer = Retained<ProtocolObject<dyn MTLBuffer>>;
+#[cfg(feature = "metal")]
 type ObjQueue = Retained<ProtocolObject<dyn MTLCommandQueue>>;
+#[cfg(feature = "metal")]
 type ObjCmdBuf = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+#[cfg(feature = "metal")]
 type ObjLibrary = Retained<ProtocolObject<dyn MTLLibrary>>;
+#[cfg(feature = "metal")]
 type ObjPipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
+#[cfg(feature = "metal")]
 type ObjSharedEvent = Retained<ProtocolObject<dyn MTLSharedEvent>>;
 
+#[cfg(feature = "metal")]
 struct MetalPinnedHostStorage {
     _buffer: ObjBuffer,
     ptr: NonNull<u8>,
@@ -79,12 +101,15 @@ struct MetalPinnedHostStorage {
 // buffer's zero-initialized UMA backing store and remains valid for `bytes`
 // bytes until `_buffer` drops, while `PinnedHostBuffer` enforces Rust's `&` /
 // `&mut` aliasing rules on slice access.
+#[cfg(feature = "metal")]
 unsafe impl Send for MetalPinnedHostStorage {}
 // SAFETY: Shared (`&`) access to `MetalPinnedHostStorage` only exposes
 // immutable slice views over `ptr..ptr + bytes` and the thread-safe `MTLBuffer`
 // handle; exclusive mutation requires `&mut PinnedHostBuffer`.
+#[cfg(feature = "metal")]
 unsafe impl Sync for MetalPinnedHostStorage {}
 
+#[cfg(feature = "metal")]
 impl PinnedHostStorage for MetalPinnedHostStorage {
     fn ptr(&self) -> NonNull<u8> {
         self.ptr
@@ -97,6 +122,7 @@ impl PinnedHostStorage for MetalPinnedHostStorage {
 
 // ── Stream + slab types ──────────────────────────────────────────────────
 
+#[cfg(feature = "metal")]
 struct MetalStream {
     queue: ObjQueue,
     /// In-flight command buffer accumulating encoded work. Committed +
@@ -105,6 +131,7 @@ struct MetalStream {
     in_flight: Option<ObjCmdBuf>,
 }
 
+#[cfg(feature = "metal")]
 impl MetalStream {
     /// Return (or create) the in-flight command buffer while the caller holds
     /// this stream's mutex.
@@ -132,6 +159,7 @@ impl MetalStream {
 /// Tracks one outstanding shared event so `record_event` can write the
 /// next signal value and `stream_wait_event` can wait on the same
 /// counter.
+#[cfg(feature = "metal")]
 struct EventSlot {
     event: ObjSharedEvent,
     /// Monotonic value sequence — record_event signals `next`, then
@@ -142,10 +170,12 @@ struct EventSlot {
 
 /// Key for the pipeline cache. Stored as owned strings because the
 /// `&str` arguments to `kernel()` come from arbitrary call sites.
+#[cfg(feature = "metal")]
 type PipelineKey = (String, String);
 
 // ── MetalGpuBackend struct + state ───────────────────────────────────────
 
+#[cfg(feature = "metal")]
 pub struct MetalGpuBackend {
     device: ObjDevice,
     /// Side table mapping a buffer's base gpuAddress to the owning
@@ -174,13 +204,16 @@ pub struct MetalGpuBackend {
 // container and non-thread-safe `MTLCommandBuffer` is protected by a
 // `parking_lot::Mutex` (per-stream `Arc<Mutex<MetalStream>>` for command
 // buffers).
+#[cfg(feature = "metal")]
 unsafe impl Send for MetalGpuBackend {}
 // SAFETY: Concurrent callers share immutable `MTLDevice`/`MTLLibrary` handles
 // (thread-safe per Metal docs) while all mutable state (`allocations`,
 // `pipeline_cache`, `pipeline_slab`, `events`) and per-stream
 // `MTLCommandBuffer` encoding/commit transitions are serialized by mutexes.
+#[cfg(feature = "metal")]
 unsafe impl Sync for MetalGpuBackend {}
 
+#[cfg(feature = "metal")]
 impl MetalGpuBackend {
     /// Initialize the Metal backend with the embedded metallib modules.
     ///
@@ -315,6 +348,7 @@ impl MetalGpuBackend {
 
 // ── GpuBackend impl ──────────────────────────────────────────────────────
 
+#[cfg(feature = "metal")]
 impl GpuBackend for MetalGpuBackend {
     fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
         // StorageModeShared is the UMA-friendly mode: `contents()`
@@ -835,6 +869,7 @@ impl GpuBackend for MetalGpuBackend {
 /// Probe `hw.memsize` via libc::sysctl on macOS. Returns the total
 /// system RAM in bytes — on Apple Silicon UMA this is also the upper
 /// bound on Metal-addressable memory.
+#[cfg(feature = "metal")]
 fn sysctl_memsize() -> Option<usize> {
     use std::ffi::CString;
     let name = CString::new("hw.memsize").ok()?;
@@ -857,5 +892,5 @@ fn sysctl_memsize() -> Option<usize> {
 
 // ── Smoke test ───────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, feature = "metal"))]
 mod tests;

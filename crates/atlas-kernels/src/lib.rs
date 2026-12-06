@@ -16,6 +16,8 @@
 //! comma-separated list of exact directories, or `*`; `ATLAS_TARGET_QUANT=*`
 //! expands all quantizations. Multi-target builds are available at runtime.
 
+use std::fmt;
+
 use atlas_core::target::KernelTarget;
 
 mod behavior_defaults;
@@ -30,6 +32,412 @@ pub use drafter_profile::{
 // Auto-generated: per-target PTX constants, ptx_modules() function,
 // and all_ptx_sets() for multi-target builds.
 include!(concat!(env!("OUT_DIR"), "/target_ptx.rs"));
+
+// Auto-generated: compile-time extracted typed kernel signatures for the
+// active hardware target's common kernel layer.
+include!(concat!(env!("OUT_DIR"), "/kernel_signatures.rs"));
+
+// ═══════════════════════════════════════════════════════════════════
+// Compile-time typed kernel signatures & launch argument verification
+// ═══════════════════════════════════════════════════════════════════
+
+/// Source shading/compute language from which a [`KernelSignature`] was parsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelSourceLanguage {
+    /// NVIDIA CUDA (`extern "C" __global__ void ...`).
+    Cuda,
+    /// Apple Metal Shading Language (`kernel void ...`).
+    Metal,
+    /// Slang compute shader (`[shader("compute")] void ...`).
+    Slang,
+}
+
+impl fmt::Display for KernelSourceLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Cuda => f.write_str("cuda"),
+            Self::Metal => f.write_str("metal"),
+            Self::Slang => f.write_str("slang"),
+        }
+    }
+}
+
+/// Static ABI classification for one formal launch parameter of a GPU kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelParamKind {
+    /// Device buffer pointer or global storage buffer binding.
+    DevicePtr,
+    /// Signed 32-bit integer scalar (`int`, `int32_t`).
+    ScalarI32,
+    /// Unsigned 32-bit integer scalar (`unsigned int`, `uint`, `uint32_t`).
+    ScalarU32,
+    /// Signed 64-bit integer scalar (`long`, `long long`, `int64_t`).
+    ScalarI64,
+    /// Unsigned 64-bit integer scalar (`unsigned long`, `unsigned long long`, `uint64_t`, `size_t`).
+    ScalarU64,
+    /// Single-precision IEEE-754 float scalar (`float`).
+    ScalarF32,
+    /// Double-precision IEEE-754 float scalar (`double`).
+    ScalarF64,
+    /// Boolean scalar (`bool`).
+    ScalarBool,
+    /// By-value struct, vector value type, or constant parameter block.
+    ByValStruct,
+    /// Unclassified or unsupported parameter type spelling.
+    Unknown,
+}
+
+impl KernelParamKind {
+    /// Returns `true` when this parameter expects a device pointer or buffer binding.
+    #[must_use]
+    pub const fn is_pointer(self) -> bool {
+        matches!(self, Self::DevicePtr)
+    }
+
+    /// Returns `true` when this parameter expects a primitive scalar passed by value.
+    #[must_use]
+    pub const fn is_scalar(self) -> bool {
+        matches!(
+            self,
+            Self::ScalarI32
+                | Self::ScalarU32
+                | Self::ScalarI64
+                | Self::ScalarU64
+                | Self::ScalarF32
+                | Self::ScalarF64
+                | Self::ScalarBool
+        )
+    }
+
+    /// Returns the native byte width for primitive scalar kinds, or `None` otherwise.
+    #[must_use]
+    pub const fn scalar_byte_width(self) -> Option<usize> {
+        match self {
+            Self::ScalarBool => Some(1),
+            Self::ScalarI32 | Self::ScalarU32 | Self::ScalarF32 => Some(4),
+            Self::ScalarI64 | Self::ScalarU64 | Self::ScalarF64 => Some(8),
+            Self::DevicePtr | Self::ByValStruct | Self::Unknown => None,
+        }
+    }
+}
+
+impl fmt::Display for KernelParamKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DevicePtr => f.write_str("DevicePtr"),
+            Self::ScalarI32 => f.write_str("ScalarI32"),
+            Self::ScalarU32 => f.write_str("ScalarU32"),
+            Self::ScalarI64 => f.write_str("ScalarI64"),
+            Self::ScalarU64 => f.write_str("ScalarU64"),
+            Self::ScalarF32 => f.write_str("ScalarF32"),
+            Self::ScalarF64 => f.write_str("ScalarF64"),
+            Self::ScalarBool => f.write_str("ScalarBool"),
+            Self::ByValStruct => f.write_str("ByValStruct"),
+            Self::Unknown => f.write_str("Unknown"),
+        }
+    }
+}
+
+/// Runtime ABI classification of a single argument passed to a kernel launch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelArgKind {
+    /// Device buffer pointer / storage buffer binding.
+    DevicePtr,
+    /// Signed 32-bit integer scalar (`i32`).
+    ScalarI32,
+    /// Unsigned 32-bit integer scalar (`u32`).
+    ScalarU32,
+    /// Signed 64-bit integer scalar (`i64`).
+    ScalarI64,
+    /// Unsigned 64-bit integer scalar (`u64`).
+    ScalarU64,
+    /// Single-precision IEEE-754 float scalar (`f32`).
+    ScalarF32,
+    /// Double-precision IEEE-754 float scalar (`f64`).
+    ScalarF64,
+    /// Boolean scalar (`bool`).
+    ScalarBool,
+    /// Typed by-value struct argument.
+    ByValStruct,
+    /// Untyped scalar or by-value byte slice (e.g. Metal `setBytes`) with explicit byte length.
+    RawBytes {
+        /// Exact length in bytes of the serialized value payload.
+        byte_len: usize,
+    },
+}
+
+impl KernelArgKind {
+    /// Returns `true` when this launch argument carries a device pointer or buffer binding.
+    #[must_use]
+    pub const fn is_pointer(self) -> bool {
+        matches!(self, Self::DevicePtr)
+    }
+}
+
+impl fmt::Display for KernelArgKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DevicePtr => f.write_str("DevicePtr"),
+            Self::ScalarI32 => f.write_str("ScalarI32"),
+            Self::ScalarU32 => f.write_str("ScalarU32"),
+            Self::ScalarI64 => f.write_str("ScalarI64"),
+            Self::ScalarU64 => f.write_str("ScalarU64"),
+            Self::ScalarF32 => f.write_str("ScalarF32"),
+            Self::ScalarF64 => f.write_str("ScalarF64"),
+            Self::ScalarBool => f.write_str("ScalarBool"),
+            Self::ByValStruct => f.write_str("ByValStruct"),
+            Self::RawBytes { byte_len } => write!(f, "RawBytes({byte_len})"),
+        }
+    }
+}
+
+/// Static specification of one formal launch parameter in a [`KernelSignature`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KernelParamSpec {
+    /// Parameter identifier from the source declaration (empty if unnamed).
+    pub name: &'static str,
+    /// Classified ABI parameter kind.
+    pub kind: KernelParamKind,
+    /// Normalized type spelling from the source declaration.
+    pub raw_type: &'static str,
+}
+
+/// Compile-time extracted signature for a GPU compute kernel entry point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct KernelSignature {
+    /// Entry-point symbol name passed to the backend launcher.
+    pub name: &'static str,
+    /// Expected number of caller-supplied launch arguments.
+    pub arity: usize,
+    /// Ordered formal launch parameter specifications.
+    pub params: &'static [KernelParamSpec],
+}
+
+/// A [`KernelSignature`] paired with its source module stem and shading language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModuleKernelSignature {
+    /// Source module stem (filename without extension, e.g. `"rms_norm"`).
+    pub module: &'static str,
+    /// Source language (`Cuda`, `Metal`, or `Slang`).
+    pub language: KernelSourceLanguage,
+    /// Extracted launch signature.
+    pub signature: KernelSignature,
+}
+
+/// Error returned by [`validate_launch_args`] when runtime arguments disagree with a [`KernelSignature`].
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum KernelSignatureError {
+    /// The signature's declared `arity` disagrees with `params.len()`.
+    MalformedSignature {
+        /// Kernel entry-point symbol name.
+        kernel: &'static str,
+        /// Declared `arity` field on the signature.
+        declared_arity: usize,
+        /// Actual length of `params`.
+        params_len: usize,
+    },
+    /// Caller passed too few or too many arguments.
+    ArityMismatch {
+        /// Kernel entry-point symbol name.
+        kernel: &'static str,
+        /// Expected launch parameter count.
+        expected: usize,
+        /// Supplied launch argument count.
+        actual: usize,
+    },
+    /// Caller passed a mismatched argument kind (including pointer-vs-scalar FFI mismatches).
+    KindMismatch {
+        /// Kernel entry-point symbol name.
+        kernel: &'static str,
+        /// Zero-based parameter index.
+        index: usize,
+        /// Formal parameter identifier (empty if unnamed).
+        param_name: &'static str,
+        /// Expected static parameter kind.
+        expected: KernelParamKind,
+        /// Supplied runtime argument kind.
+        actual: KernelArgKind,
+    },
+    /// The formal parameter has [`KernelParamKind::Unknown`] and cannot be verified safely.
+    UnclassifiedParam {
+        /// Kernel entry-point symbol name.
+        kernel: &'static str,
+        /// Zero-based parameter index.
+        index: usize,
+        /// Formal parameter identifier (empty if unnamed).
+        param_name: &'static str,
+        /// Normalized source type spelling that was not recognized.
+        raw_type: &'static str,
+    },
+}
+
+impl fmt::Display for KernelSignatureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::MalformedSignature {
+                kernel,
+                declared_arity,
+                params_len,
+            } => write!(
+                f,
+                "malformed signature for kernel '{kernel}': declared arity {declared_arity} != params length {params_len}"
+            ),
+            Self::ArityMismatch {
+                kernel,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "arity mismatch for kernel '{kernel}': expected {expected} args, got {actual}"
+            ),
+            Self::KindMismatch {
+                kernel,
+                index,
+                param_name,
+                expected,
+                actual,
+            } => {
+                let label = if param_name.is_empty() {
+                    "<unnamed>"
+                } else {
+                    param_name
+                };
+                if expected.is_pointer() != actual.is_pointer() {
+                    write!(
+                        f,
+                        "pointer/scalar mismatch for kernel '{kernel}' arg {index} ('{label}'): expected {expected}, got {actual}"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "type mismatch for kernel '{kernel}' arg {index} ('{label}'): expected {expected}, got {actual}"
+                    )
+                }
+            }
+            Self::UnclassifiedParam {
+                kernel,
+                index,
+                param_name,
+                raw_type,
+            } => {
+                let label = if param_name.is_empty() {
+                    "<unnamed>"
+                } else {
+                    param_name
+                };
+                write!(
+                    f,
+                    "unclassified parameter for kernel '{kernel}' arg {index} ('{label}'): raw type '{raw_type}'"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for KernelSignatureError {}
+
+/// Validate runtime launch argument kinds against a compile-time [`KernelSignature`].
+///
+/// Rejects arity mismatches, pointer-vs-scalar inversions, scalar width/type
+/// mismatches, and unclassified (`Unknown`) formal parameters deterministically.
+///
+/// # Errors
+///
+/// Returns [`KernelSignatureError`] if `sig.arity != sig.params.len()`,
+/// `args.len() != sig.arity`, a parameter is [`KernelParamKind::Unknown`], or
+/// any argument kind is incompatible with the corresponding formal parameter.
+pub fn validate_launch_args(
+    sig: &KernelSignature,
+    args: &[KernelArgKind],
+) -> Result<(), KernelSignatureError> {
+    if sig.arity != sig.params.len() {
+        return Err(KernelSignatureError::MalformedSignature {
+            kernel: sig.name,
+            declared_arity: sig.arity,
+            params_len: sig.params.len(),
+        });
+    }
+    if args.len() != sig.arity {
+        return Err(KernelSignatureError::ArityMismatch {
+            kernel: sig.name,
+            expected: sig.arity,
+            actual: args.len(),
+        });
+    }
+    for (index, (param, &actual)) in sig.params.iter().zip(args.iter()).enumerate() {
+        let matched = match (param.kind, actual) {
+            (KernelParamKind::Unknown, _) => {
+                return Err(KernelSignatureError::UnclassifiedParam {
+                    kernel: sig.name,
+                    index,
+                    param_name: param.name,
+                    raw_type: param.raw_type,
+                });
+            }
+            (KernelParamKind::DevicePtr, KernelArgKind::DevicePtr)
+            | (KernelParamKind::ScalarI32, KernelArgKind::ScalarI32)
+            | (KernelParamKind::ScalarU32, KernelArgKind::ScalarU32)
+            | (KernelParamKind::ScalarI64, KernelArgKind::ScalarI64)
+            | (KernelParamKind::ScalarU64, KernelArgKind::ScalarU64)
+            | (KernelParamKind::ScalarF32, KernelArgKind::ScalarF32)
+            | (KernelParamKind::ScalarF64, KernelArgKind::ScalarF64)
+            | (KernelParamKind::ScalarBool, KernelArgKind::ScalarBool)
+            | (KernelParamKind::ByValStruct, KernelArgKind::ByValStruct) => true,
+            (KernelParamKind::DevicePtr, KernelArgKind::RawBytes { .. }) => false,
+            (KernelParamKind::ByValStruct, KernelArgKind::RawBytes { byte_len }) => byte_len > 0,
+            (kind, KernelArgKind::RawBytes { byte_len }) => {
+                kind.scalar_byte_width() == Some(byte_len)
+            }
+            _ => false,
+        };
+        if !matched {
+            return Err(KernelSignatureError::KindMismatch {
+                kernel: sig.name,
+                index,
+                param_name: param.name,
+                expected: param.kind,
+                actual,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Return all compile-time parsed kernel signatures for the active hardware target.
+#[must_use]
+pub fn kernel_signatures() -> &'static [ModuleKernelSignature] {
+    KERNEL_SIGNATURES
+}
+
+/// Look up a compile-time kernel signature by `(module, name)`.
+#[must_use]
+pub fn find_kernel_signature(module: &str, name: &str) -> Option<&'static KernelSignature> {
+    KERNEL_SIGNATURES
+        .iter()
+        .find(|entry| entry.module == module && entry.signature.name == name)
+        .map(|entry| &entry.signature)
+}
+
+/// Look up the first compile-time kernel signature matching entry-point `name`.
+#[must_use]
+pub fn find_kernel_signature_by_name(name: &str) -> Option<&'static KernelSignature> {
+    KERNEL_SIGNATURES
+        .iter()
+        .find(|entry| entry.signature.name == name)
+        .map(|entry| &entry.signature)
+}
+
+const _: () = {
+    const fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+    assert_send_sync_static::<KernelSourceLanguage>();
+    assert_send_sync_static::<KernelParamKind>();
+    assert_send_sync_static::<KernelArgKind>();
+    assert_send_sync_static::<KernelParamSpec>();
+    assert_send_sync_static::<KernelSignature>();
+    assert_send_sync_static::<ModuleKernelSignature>();
+    assert_send_sync_static::<KernelSignatureError>();
+};
 
 // ═══════════════════════════════════════════════════════════════════
 // Target-aware PTX grouping
@@ -372,6 +780,10 @@ pub fn ptx_for_config(model_type: &str, hidden_size: usize) -> Option<TargetPtxS
     });
     wildcard.and_then(|idx| targets.into_iter().nth(idx))
 }
+
+#[cfg(test)]
+#[path = "../build_parse.rs"]
+mod build_parse;
 
 #[cfg(test)]
 #[path = "../build_codegen.rs"]
