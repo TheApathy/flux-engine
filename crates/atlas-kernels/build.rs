@@ -153,6 +153,8 @@ fn main() {
 
     println!("cargo:rerun-if-env-changed=ATLAS_SKIP_BUILD");
     println!("cargo:rerun-if-env-changed=ATLAS_NVCC");
+    println!("cargo:rerun-if-env-changed=ATLAS_SLANGC");
+    println!("cargo:rerun-if-env-changed=FLUX_SLANGC");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     // Without these the cargo cache short-circuits when only the target
     // selection env vars change, leaving an out-of-date kernel registry
@@ -209,6 +211,16 @@ fn main() {
         };
         std::fs::write(out_dir.join("drafter_profiles.rs"), profiles)
             .expect("write drafter_profiles.rs");
+    }
+    // Compile-time kernel signature extraction reads only kernel sources (no
+    // external GPU compiler needed), so emit it before ATLAS_SKIP_BUILD too.
+    {
+        let signatures = build_codegen::generate_kernel_signatures_rs_for_hw(
+            &hw_chain.hw_dirs,
+            hw_chain.vendor.as_deref(),
+        );
+        std::fs::write(out_dir.join("kernel_signatures.rs"), signatures)
+            .expect("write kernel_signatures.rs");
     }
     if matches!(
         env::var("ATLAS_SKIP_BUILD").as_deref(),
@@ -674,6 +686,51 @@ fn resolve_targets(hw_chain: &build_hw::HwChain) -> Vec<Target> {
         }
     }
     let available_models: Vec<String> = available_set.into_iter().collect();
+    if available_models.is_empty()
+        && build_hw::is_slang_vendor(hw_chain.vendor.as_deref())
+        && hw_chain.hw_dirs.iter().any(|d| d.join("common").is_dir())
+    {
+        let pb = build_parse::ParsedBehavior::default();
+        return vec![Target {
+            hw: hw_chain.hw.clone(),
+            model: "common".to_owned(),
+            quant: "common".to_owned(),
+            arch: hw_chain.arch.clone(),
+            hw_dirs: hw_chain.hw_dirs.clone(),
+            include_dirs: Vec::new(),
+            extra_flags: Vec::new(),
+            module_overrides: HashMap::new(),
+            sampling_thinking_text: SamplingCat::default(),
+            sampling_thinking_coding: SamplingCat::default(),
+            sampling_non_thinking: SamplingCat::default(),
+            sampling_tools: SamplingCat::default(),
+            behavior_thinking_in_tools: pb.thinking_in_tools,
+            behavior_max_thinking_budget: pb.max_thinking_budget,
+            behavior_thinking_default: pb.thinking_default,
+            behavior_honor_eos_inside_thinking: pb.honor_eos_inside_thinking,
+            behavior_fp8_kv_calibration_tokens: pb.fp8_kv_calibration_tokens,
+            behavior_default_kv_dtype: pb.default_kv_dtype,
+            behavior_default_num_drafts: pb.default_num_drafts,
+            behavior_disable_tool_steering: pb.disable_tool_steering,
+            behavior_tool_call_parser: pb.tool_call_parser,
+            behavior_enable_loop_watchdog: pb.enable_loop_watchdog,
+            behavior_think_loop_min_repeats: pb.think_loop_min_repeats,
+            behavior_think_loop_scan_window: pb.think_loop_scan_window,
+            behavior_confidence_early_stop: pb.confidence_early_stop,
+            behavior_confidence_run_length: pb.confidence_run_length,
+            behavior_fuzzy_repeat_tolerance_div: pb.fuzzy_repeat_tolerance_div,
+            behavior_max_inter_tool_prose: pb.max_inter_tool_prose,
+            behavior_tscg: pb.tscg,
+            behavior_disable_tool_grammar: pb.disable_tool_grammar,
+            behavior_rollback_resteer: pb.rollback_resteer,
+            behavior_rom_head: pb.rom_head,
+            behavior_preserve_thinking: pb.preserve_thinking,
+            behavior_thinking_answer_reserve: pb.thinking_answer_reserve,
+            behavior_thinking_sampling_in_tools: pb.thinking_sampling_in_tools,
+            model_type_matches: Vec::new(),
+            dflash: None,
+        }];
+    }
     let models = resolve_model_names(&model_spec, available_models)
         .unwrap_or_else(|e| panic!("Invalid ATLAS_TARGET_MODEL={model_spec:?}: {e}"));
 
