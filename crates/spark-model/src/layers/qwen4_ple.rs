@@ -2067,6 +2067,35 @@ mod runtime {
     pub(super) enum ResidentPleShardDtype {
         Fp8E4m3,
         Bf16,
+        D4s4,
+    }
+
+    pub(super) struct D4s4ShardDeviceSlice {
+        pub(super) codes_ptr: DevicePtr,
+        pub(super) scales_ptr: DevicePtr,
+        pub(super) global_scale: f32,
+    }
+
+    pub(super) enum D4s4ResidentLayout {
+        Consolidated {
+            codes_dev: DevicePtr,
+            scales_dev: DevicePtr,
+            global_scale: f32,
+            total_rows: u32,
+            owned_buffers: AtomicBool,
+        },
+        Sharded {
+            shards: Vec<D4s4ShardDeviceSlice>,
+            staged_shards: Mutex<Vec<u16>>,
+        },
+    }
+
+    pub(super) struct ResidentD4s4State {
+        pub(super) rows_per_shard: usize,
+        pub(super) padded_width: usize,
+        pub(super) rotation: super::d4s4::PleRotation,
+        pub(super) resident_bytes: usize,
+        pub(super) layout: D4s4ResidentLayout,
     }
 
     pub(super) struct ResidentPleTable {
@@ -2075,6 +2104,7 @@ mod runtime {
         pub(super) shard_dtype: ResidentPleShardDtype,
         pub(super) weight_scale: f32,
         pub(super) head_dim: u32,
+        pub(super) d4s4: Option<ResidentD4s4State>,
     }
 
     pub(super) struct OffloadPleTable {
@@ -2157,6 +2187,112 @@ mod runtime {
         #[must_use]
         pub fn is_resident_gpu(&self) -> bool {
             matches!(self.table, PleTableBackend::Resident(_))
+        }
+
+        #[must_use]
+        pub fn is_d4s4_resident(&self) -> bool {
+            matches!(
+                &self.table,
+                PleTableBackend::Resident(res) if res.shard_dtype == ResidentPleShardDtype::D4s4
+            )
+        }
+
+        #[must_use]
+        pub fn d4s4_resident_bytes(&self) -> Option<usize> {
+            match &self.table {
+                PleTableBackend::Resident(res) => res.d4s4.as_ref().map(|d| d.resident_bytes),
+                PleTableBackend::Offload(_) => None,
+            }
+        }
+
+        #[must_use]
+        pub(super) fn is_sharded_d4s4(&self) -> bool {
+            matches!(
+                &self.table,
+                PleTableBackend::Resident(res)
+                    if matches!(
+                        res.d4s4.as_ref().map(|d| &d.layout),
+                        Some(D4s4ResidentLayout::Sharded { .. })
+                    )
+            )
+        }
+
+        #[must_use]
+        pub(super) fn resident_selection_bytes(&self) -> usize {
+            if self.is_d4s4_resident() {
+                super::d4s4::D4S4_RESIDENT_SEL_BYTES
+            } else {
+                PLE_RESIDENT_SEL_BYTES
+            }
+        }
+
+        pub(super) fn pack_resident_selections(
+            &self,
+            request: &[(usize, usize)],
+            dst: &mut [u8],
+        ) -> Result<()> {
+            let PleTableBackend::Resident(res) = &self.table else {
+                anyhow::bail!("pack_resident_selections called on non-resident PLE backend");
+            };
+            if let Some(d4s4) = &res.d4s4 {
+                let needed = request.len() * super::d4s4::D4S4_RESIDENT_SEL_BYTES;
+                ensure!(
+                    dst.len() >= needed,
+                    "D4S4 selection staging slice too short ({} < {needed})",
+                    dst.len()
+                );
+                match &d4s4.layout {
+                    D4s4ResidentLayout::Consolidated { total_rows, .. } => {
+                        for (index, &(shard, row)) in request.iter().enumerate() {
+                            let linear = shard
+                                .checked_mul(d4s4.rows_per_shard)
+                                .and_then(|base| base.checked_add(row))
+                                .context("D4S4 consolidated row index overflow")?;
+                            let row_id = u32::try_from(linear)
+                                .context("D4S4 consolidated row index exceeds u32")?;
+                            ensure!(
+                                row_id < *total_rows,
+                                "D4S4 consolidated row index {row_id} out of range ({total_rows})"
+                            );
+                            let base = index * 4;
+                            dst[base..base + 4].copy_from_slice(&row_id.to_le_bytes());
+                        }
+                    }
+                    D4s4ResidentLayout::Sharded {
+                        shards,
+                        staged_shards,
+                    } => {
+                        let mut shard_ids = staged_shards.lock();
+                        shard_ids.clear();
+                        shard_ids.reserve(request.len());
+                        for (index, &(shard, row)) in request.iter().enumerate() {
+                            ensure!(
+                                shard < shards.len() && row < d4s4.rows_per_shard,
+                                "D4S4 sharded selection ({shard}, {row}) out of range ({}x{})",
+                                shards.len(),
+                                d4s4.rows_per_shard
+                            );
+                            let shard_u16 =
+                                u16::try_from(shard).context("D4S4 shard index exceeds u16")?;
+                            let row_id =
+                                u32::try_from(row).context("D4S4 row index exceeds u32")?;
+                            shard_ids.push(shard_u16);
+                            let base = index * 4;
+                            dst[base..base + 4].copy_from_slice(&row_id.to_le_bytes());
+                        }
+                    }
+                }
+                Ok(())
+            } else {
+                let needed = request.len() * PLE_RESIDENT_SEL_BYTES;
+                ensure!(
+                    dst.len() >= needed,
+                    "resident PLE selection staging slice too short ({} < {needed})",
+                    dst.len()
+                );
+                pack_resident_selections_le(request, dst);
+                Ok(())
+            }
         }
 
         #[must_use]
@@ -2402,6 +2538,8 @@ mod runtime {
                     rows_per_shard,
                     scales_dev,
                 )
+            } else if has_resident_d4s4_tensors(store, &ep) {
+                load_resident_d4s4_table(store, &ep, head_dim, &vocab_sizes, &offsets, gpu, false)?
             } else {
                 let first_name = format!("{ep}.ngram_embedding.shard_0.weight");
                 let first_shard = store.get(&first_name).with_context(|| {
@@ -2446,6 +2584,9 @@ mod runtime {
                         gpu,
                     )?,
                     ResidentPleShardDtype::Bf16 => 1.0,
+                    ResidentPleShardDtype::D4s4 => {
+                        unreachable!("D4S4 shards are loaded via load_resident_d4s4_table")
+                    }
                 };
                 let gather_k = match shard_dtype {
                     ResidentPleShardDtype::Fp8E4m3 => {
@@ -2453,6 +2594,9 @@ mod runtime {
                     }
                     ResidentPleShardDtype::Bf16 => {
                         gpu.kernel("qwen4_hyper", "qwen4_ple_gather_bf16_rows")?
+                    }
+                    ResidentPleShardDtype::D4s4 => {
+                        unreachable!("D4S4 shards are loaded via load_resident_d4s4_table")
                     }
                 };
                 let gather_vec8_k = match shard_dtype {
@@ -2462,6 +2606,7 @@ mod runtime {
                         "qwen4_ple_gather_fp8_rows_vec8",
                     ),
                     ResidentPleShardDtype::Bf16 => KernelHandle(0),
+                    ResidentPleShardDtype::D4s4 => KernelHandle(0),
                 };
                 let ptrs_dev = gpu.alloc(PLE_NUM_SHARDS * 8)?;
                 if let Err(err) = gpu.copy_h2d(&shard_ptrs_bytes, ptrs_dev) {
@@ -2484,6 +2629,7 @@ mod runtime {
                         shard_dtype,
                         weight_scale,
                         head_dim: head_dim as u32,
+                        d4s4: None,
                     }),
                     rows_per_shard,
                     ptrs_dev,
@@ -2603,7 +2749,7 @@ mod runtime {
             prewarm_request_scratch(max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS));
             if self.is_resident_gpu() {
                 let layout = crate::layers::qwen4_ple_pipeline::StagingLayout {
-                    record_bytes: PLE_RESIDENT_SEL_BYTES,
+                    record_bytes: self.resident_selection_bytes(),
                     max_rows: max_prefill_tokens.saturating_mul(QWEN4_PLE_HEADS),
                 };
                 let _staging = crate::layers::qwen4_ple_pipeline::staging(gpu, layout, 16)?;
@@ -2677,7 +2823,7 @@ mod runtime {
             );
             let mut records = [0u8; QWEN4_PLE_HEADS * PLE_RECORD_BYTES];
             let mut scales = [0u8; QWEN4_PLE_HEADS * 4];
-            let resident_sel_len = QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+            let resident_sel_len = QWEN4_PLE_HEADS * self.resident_selection_bytes();
             match &self.table {
                 PleTableBackend::Offload(offload) => {
                     if !offload.parked_cache.try_fill_staging(
@@ -2703,7 +2849,7 @@ mod runtime {
                     }
                 }
                 PleTableBackend::Resident(_) => {
-                    pack_resident_selections_le(&request, &mut records[..resident_sel_len]);
+                    self.pack_resident_selections(&request, &mut records[..resident_sel_len])?;
                 }
             }
             if let Err(error) = gpu.stream_wait_event(stream, self.scratch_event) {
@@ -2856,6 +3002,94 @@ mod runtime {
                             .arg_u32(num_rows)
                             .arg_u32(res.head_dim)
                             .launch(stream),
+                        ResidentPleShardDtype::D4s4 => {
+                            let d4s4 = res
+                                .d4s4
+                                .as_ref()
+                                .context("Qwen4 D4S4 resident table state missing")?;
+                            let gather_rows = (num_rows as usize)
+                                .checked_mul(QWEN4_PLE_HEADS)
+                                .context("Qwen4 D4S4 gather row count overflow")?;
+                            let padded_width_u32 = u32::try_from(d4s4.padded_width)
+                                .context("Qwen4 D4S4 padded_width exceeds u32")?;
+                            let hadamard = d4s4.rotation.kernel_arg();
+                            match &d4s4.layout {
+                                D4s4ResidentLayout::Consolidated {
+                                    codes_dev,
+                                    scales_dev: d4s4_scales_dev,
+                                    global_scale,
+                                    total_rows,
+                                    ..
+                                } => {
+                                    let (grid, block) = super::d4s4::d4s4_launch_dims_for(
+                                        d4s4.padded_width,
+                                        gather_rows,
+                                    )?;
+                                    KernelLaunch::new(gpu, res.gather_k)
+                                        .grid(grid)
+                                        .block(block)
+                                        .arg_ptr(records_or_sels_dev)
+                                        .arg_ptr(*codes_dev)
+                                        .arg_ptr(*d4s4_scales_dev)
+                                        .arg_ptr(embedding)
+                                        .arg_f32(*global_scale)
+                                        .arg_u32(*total_rows)
+                                        .arg_u32(res.head_dim)
+                                        .arg_u32(padded_width_u32)
+                                        .arg_u32(res.head_dim)
+                                        .arg_u32(hadamard)
+                                        .launch(stream)
+                                }
+                                D4s4ResidentLayout::Sharded {
+                                    shards,
+                                    staged_shards,
+                                } => {
+                                    let shard_ids = staged_shards.lock();
+                                    ensure!(
+                                        shard_ids.len() == gather_rows,
+                                        "Qwen4 D4S4 staged shard list length {} != expected {gather_rows}",
+                                        shard_ids.len()
+                                    );
+                                    let table_rows = u32::try_from(d4s4.rows_per_shard)
+                                        .context("Qwen4 D4S4 rows_per_shard exceeds u32")?;
+                                    let head_dim_bytes = (res.head_dim as usize) * 2;
+                                    let mut run_start = 0usize;
+                                    while run_start < gather_rows {
+                                        let shard_idx = usize::from(shard_ids[run_start]);
+                                        let mut run_end = run_start + 1;
+                                        while run_end < gather_rows
+                                            && usize::from(shard_ids[run_end]) == shard_idx
+                                        {
+                                            run_end += 1;
+                                        }
+                                        let shard_slice = shards
+                                            .get(shard_idx)
+                                            .context("Qwen4 D4S4 shard index out of bounds")?;
+                                        let run_len = run_end - run_start;
+                                        let (grid, block) = super::d4s4::d4s4_launch_dims_for(
+                                            d4s4.padded_width,
+                                            run_len,
+                                        )?;
+                                        KernelLaunch::new(gpu, res.gather_k)
+                                            .grid(grid)
+                                            .block(block)
+                                            .arg_ptr(records_or_sels_dev.offset(run_start * 4))
+                                            .arg_ptr(shard_slice.codes_ptr)
+                                            .arg_ptr(shard_slice.scales_ptr)
+                                            .arg_ptr(embedding.offset(run_start * head_dim_bytes))
+                                            .arg_f32(shard_slice.global_scale)
+                                            .arg_u32(table_rows)
+                                            .arg_u32(res.head_dim)
+                                            .arg_u32(padded_width_u32)
+                                            .arg_u32(res.head_dim)
+                                            .arg_u32(hadamard)
+                                            .launch(stream)?;
+                                        run_start = run_end;
+                                    }
+                                    Ok(())
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3180,10 +3414,11 @@ mod runtime {
                 "Qwen4 PLE shared scratch is poisoned after an unfenceable GPU failure"
             );
             let total_rows = num_tokens * QWEN4_PLE_HEADS;
-            let resident_sel_bytes = total_rows * PLE_RESIDENT_SEL_BYTES;
+            let sel_elem_bytes = self.resident_selection_bytes();
+            let resident_sel_bytes = total_rows * sel_elem_bytes;
             let mut resident_staging_guard = if self.is_resident_gpu() {
                 let layout = crate::layers::qwen4_ple_pipeline::StagingLayout {
-                    record_bytes: PLE_RESIDENT_SEL_BYTES,
+                    record_bytes: sel_elem_bytes,
                     max_rows: scratch.max_tokens * QWEN4_PLE_HEADS,
                 };
                 Some(crate::layers::qwen4_ple_pipeline::staging(gpu, layout, 16)?)
@@ -3210,10 +3445,10 @@ mod runtime {
                         .context("Qwen4 resident PLE prefill staging missing")?;
                     let half = staging.acquire(gpu)?;
                     resident_half = Some((half, false));
-                    pack_resident_selections_le(
+                    self.pack_resident_selections(
                         &req_scratch.buf[..total_rows],
                         &mut staging.buffer(half)[..resident_sel_bytes],
-                    );
+                    )?;
                 }
                 PleTableBackend::Offload(offload) => {
                     records = vec![0u8; total_rows * PLE_RECORD_BYTES];
@@ -4181,6 +4416,23 @@ mod runtime {
             {
                 errors.push(format!("verify batch scratch: {error:#}"));
             }
+            if let PleTableBackend::Resident(res) = &self.table
+                && let Some(d4s4) = &res.d4s4
+                && let D4s4ResidentLayout::Consolidated {
+                    codes_dev,
+                    scales_dev,
+                    owned_buffers,
+                    ..
+                } = &d4s4.layout
+                && owned_buffers.swap(false, Ordering::AcqRel)
+            {
+                if let Err(error) = gpu.free(*scales_dev) {
+                    errors.push(format!("d4s4 consolidated scales: {error:#}"));
+                }
+                if let Err(error) = gpu.free(*codes_dev) {
+                    errors.push(format!("d4s4 consolidated codes: {error:#}"));
+                }
+            }
             self.warm_worker.lock().take();
             if let Err(error) = gpu.destroy_event(self.scratch_event) {
                 errors.push(format!("scratch event: {error:#}"));
@@ -4894,6 +5146,331 @@ mod runtime {
         }
     }
 
+    fn read_scalar_i64(store: &WeightStore, name: &str, gpu: &dyn GpuBackend) -> Result<i64> {
+        let tensor = store.get(name)?;
+        ensure!(
+            (tensor.shape.is_empty() || tensor.shape == [1]) && tensor.dtype == WeightDtype::Int64,
+            "{name} must be Int64 scalar ([] or [1]), got {:?} {:?}",
+            tensor.dtype,
+            tensor.shape
+        );
+        let mut bytes = [0u8; 8];
+        gpu.copy_d2h(tensor.ptr, &mut bytes)?;
+        Ok(i64::from_le_bytes(bytes))
+    }
+
+    fn has_resident_d4s4_tensors(store: &WeightStore, ep: &str) -> bool {
+        const SUFFIXES: [&str; 3] = ["d4s4_codes", "d4s4_scales", "d4s4_global_scale"];
+        SUFFIXES.into_iter().any(|suffix| {
+            store.contains(&format!("{ep}.ngram_embedding.shard_0.{suffix}"))
+                || store.contains(&format!("{ep}.ngram_embedding.{suffix}"))
+        })
+    }
+
+    fn load_resident_d4s4_table(
+        store: &WeightStore,
+        ep: &str,
+        head_dim: usize,
+        vocab_sizes: &[i64; QWEN4_PLE_HEADS],
+        offsets: &[i64; QWEN4_PLE_HEADS],
+        gpu: &dyn GpuBackend,
+        force_sharded_override: bool,
+    ) -> Result<(PleTableBackend, usize, DevicePtr)> {
+        const SUFFIXES: [&str; 3] = ["d4s4_codes", "d4s4_scales", "d4s4_global_scale"];
+        let has_sharded = SUFFIXES
+            .into_iter()
+            .any(|s| store.contains(&format!("{ep}.ngram_embedding.shard_0.{s}")));
+        let has_unsharded = SUFFIXES
+            .into_iter()
+            .any(|s| store.contains(&format!("{ep}.ngram_embedding.{s}")));
+        ensure!(
+            !(has_sharded && has_unsharded),
+            "Qwen4 PLE checkpoint mixes sharded and unsharded D4S4 tensors under '{ep}.ngram_embedding'"
+        );
+
+        let shard_bases: Vec<String> = if has_sharded {
+            let mut bases = Vec::new();
+            let mut shard_idx = 0usize;
+            while store.contains(&format!(
+                "{ep}.ngram_embedding.shard_{shard_idx}.d4s4_codes"
+            )) {
+                bases.push(format!("{ep}.ngram_embedding.shard_{shard_idx}"));
+                shard_idx += 1;
+            }
+            ensure!(
+                !bases.is_empty(),
+                "Qwen4 D4S4 PLE missing '{ep}.ngram_embedding.shard_0.d4s4_codes'"
+            );
+            let probe_limit = PLE_NUM_SHARDS.max(bases.len().saturating_add(4));
+            for probe in bases.len()..probe_limit {
+                for suffix in ["d4s4_codes", "d4s4_scales", "d4s4_global_scale", "weight"] {
+                    let stray = format!("{ep}.ngram_embedding.shard_{probe}.{suffix}");
+                    ensure!(
+                        !store.contains(&stray),
+                        "Qwen4 D4S4 PLE shard gap before '{stray}' (contiguous shards: {})",
+                        bases.len()
+                    );
+                }
+            }
+            bases
+        } else {
+            vec![format!("{ep}.ngram_embedding")]
+        };
+
+        let hadamard_name = format!("{ep}.ngram_embedding.d4s4_hadamard");
+        let rotation = if store.contains(&hadamard_name) {
+            let raw = read_scalar_i64(store, &hadamard_name, gpu)?;
+            let raw_u32 =
+                u32::try_from(raw).with_context(|| format!("invalid {hadamard_name}: {raw}"))?;
+            super::d4s4::PleRotation::try_from(raw_u32)
+                .with_context(|| format!("unsupported {hadamard_name}"))?
+        } else {
+            super::d4s4::PleRotation::Hadamard64
+        };
+
+        let padded_width = super::d4s4::PleQuantMode::D4s4.padded_width(head_dim, rotation);
+        let code_cols = padded_width / super::d4s4::D4_DIM;
+        let scale_cols = padded_width / super::d4s4::D4S4_GROUP;
+
+        let first_codes_name = format!("{}.d4s4_codes", shard_bases[0]);
+        let first_codes = store.get(&first_codes_name)?;
+        ensure!(
+            first_codes.dtype == WeightDtype::UInt8
+                && first_codes.shape.len() == 2
+                && first_codes.shape[0] > 0
+                && first_codes.shape[1] == code_cols,
+            "Qwen4 D4S4 tensor {first_codes_name} must be UInt8 [rows, {code_cols}], got {:?} {:?}",
+            first_codes.dtype,
+            first_codes.shape
+        );
+        let rows_per_shard = first_codes.shape[0];
+        let num_shards = shard_bases.len();
+        let total_rows = num_shards
+            .checked_mul(rows_per_shard)
+            .context("Qwen4 D4S4 total table row count overflow")?;
+        let required_rows = usize::try_from(
+            offsets[QWEN4_PLE_HEADS - 1]
+                .checked_add(vocab_sizes[QWEN4_PLE_HEADS - 1])
+                .context("Qwen4 PLE head offset+vocab overflow")?,
+        )
+        .context("Qwen4 PLE head extent must be non-negative")?;
+        ensure!(
+            total_rows >= required_rows,
+            "Qwen4 D4S4 PLE table has {total_rows} rows ({num_shards}x{rows_per_shard}), need >= {required_rows}"
+        );
+
+        let mut shards = Vec::with_capacity(num_shards);
+        let mut gscale_meta = Vec::with_capacity(num_shards);
+        for base in &shard_bases {
+            let full_weight = format!("{base}.weight");
+            ensure!(
+                !store.contains(&full_weight),
+                "Qwen4 D4S4 checkpoint must not retain unquantized PLE weight '{full_weight}'"
+            );
+            let codes_name = format!("{base}.d4s4_codes");
+            let scales_name = format!("{base}.d4s4_scales");
+            let gscale_name = format!("{base}.d4s4_global_scale");
+            check_tensor(
+                store,
+                &codes_name,
+                &[rows_per_shard, code_cols],
+                WeightDtype::UInt8,
+            )?;
+            check_tensor(
+                store,
+                &scales_name,
+                &[rows_per_shard, scale_cols],
+                WeightDtype::FP8E4M3,
+            )?;
+            let codes_ptr = store.get(&codes_name)?.ptr;
+            let scales_ptr = store.get(&scales_name)?.ptr;
+            let gscale_tensor = store.get(&gscale_name)?;
+            let global_scale = read_scalar_f32_or_bf16(store, &gscale_name, gpu)?;
+            ensure!(
+                global_scale.is_finite() && global_scale > 0.0,
+                "Qwen4 D4S4 {gscale_name} must be finite and positive, got {global_scale}"
+            );
+            shards.push(D4s4ShardDeviceSlice {
+                codes_ptr,
+                scales_ptr,
+                global_scale,
+            });
+            gscale_meta.push((gscale_tensor.ptr, gscale_tensor.dtype));
+        }
+
+        let shard_codes_bytes = rows_per_shard
+            .checked_mul(code_cols)
+            .context("Qwen4 D4S4 shard codes byte size overflow")?;
+        let shard_scales_bytes = rows_per_shard
+            .checked_mul(scale_cols)
+            .context("Qwen4 D4S4 shard scales byte size overflow")?;
+        let resident_bytes = num_shards
+            .checked_mul(shard_codes_bytes + shard_scales_bytes + 4)
+            .context("Qwen4 D4S4 resident byte size overflow")?;
+        let gather_k = gpu.kernel(super::d4s4::D4S4_MODULE, super::d4s4::D4S4_GATHER_KERNEL)?;
+
+        let uniform_global_scale = shards
+            .iter()
+            .all(|s| s.global_scale.to_bits() == shards[0].global_scale.to_bits());
+        let force_sharded = force_sharded_override
+            || std::env::var("ATLAS_QWEN4_PLE_D4S4_SHARDED")
+                .ok()
+                .as_deref()
+                == Some("1");
+
+        let (layout, layout_label) = if !force_sharded
+            && uniform_global_scale
+            && let Ok(total_rows_u32) = u32::try_from(total_rows)
+        {
+            if num_shards == 1 {
+                (
+                    D4s4ResidentLayout::Consolidated {
+                        codes_dev: shards[0].codes_ptr,
+                        scales_dev: shards[0].scales_ptr,
+                        global_scale: shards[0].global_scale,
+                        total_rows: total_rows_u32,
+                        owned_buffers: AtomicBool::new(false),
+                    },
+                    "consolidated_single_shard",
+                )
+            } else {
+                let total_codes_bytes = num_shards
+                    .checked_mul(shard_codes_bytes)
+                    .context("Qwen4 D4S4 consolidated codes byte size overflow")?;
+                let total_scales_bytes = num_shards
+                    .checked_mul(shard_scales_bytes)
+                    .context("Qwen4 D4S4 consolidated scales byte size overflow")?;
+                let headroom = total_codes_bytes
+                    .saturating_add(total_scales_bytes)
+                    .saturating_add(256 << 20);
+                if gpu.free_memory().unwrap_or(0) >= headroom {
+                    let codes_dev = gpu.alloc(total_codes_bytes)?;
+                    let scales_dev = match gpu.alloc(total_scales_bytes) {
+                        Ok(ptr) => ptr,
+                        Err(err) => {
+                            let _ = gpu.free(codes_dev);
+                            return Err(err);
+                        }
+                    };
+                    let copy_res = (|| -> Result<()> {
+                        let stream = gpu.default_stream();
+                        for (idx, shard) in shards.iter().enumerate() {
+                            gpu.copy_d2d_async(
+                                shard.codes_ptr,
+                                codes_dev.offset(idx * shard_codes_bytes),
+                                shard_codes_bytes,
+                                stream,
+                            )?;
+                            gpu.copy_d2d_async(
+                                shard.scales_ptr,
+                                scales_dev.offset(idx * shard_scales_bytes),
+                                shard_scales_bytes,
+                                stream,
+                            )?;
+                        }
+                        gpu.synchronize(stream)
+                    })();
+                    if let Err(err) = copy_res {
+                        let _ = gpu.free(scales_dev);
+                        let _ = gpu.free(codes_dev);
+                        return Err(err);
+                    }
+                    for ((base, shard), (gscale_ptr, gscale_dtype)) in shard_bases
+                        .iter()
+                        .zip(shards.iter())
+                        .zip(gscale_meta.iter())
+                    {
+                        let _ = store.release_consumed_alias(
+                            &format!("{base}.d4s4_codes"),
+                            shard.codes_ptr,
+                            WeightDtype::UInt8,
+                            gpu,
+                        )?;
+                        let _ = store.release_consumed_alias(
+                            &format!("{base}.d4s4_scales"),
+                            shard.scales_ptr,
+                            WeightDtype::FP8E4M3,
+                            gpu,
+                        )?;
+                        let _ = store.release_consumed_alias(
+                            &format!("{base}.d4s4_global_scale"),
+                            *gscale_ptr,
+                            *gscale_dtype,
+                            gpu,
+                        )?;
+                    }
+                    if store.contains(&hadamard_name) {
+                        let h_tensor = store.get(&hadamard_name)?;
+                        let _ = store.release_consumed_alias(
+                            &hadamard_name,
+                            h_tensor.ptr,
+                            h_tensor.dtype,
+                            gpu,
+                        )?;
+                    }
+                    (
+                        D4s4ResidentLayout::Consolidated {
+                            codes_dev,
+                            scales_dev,
+                            global_scale: shards[0].global_scale,
+                            total_rows: total_rows_u32,
+                            owned_buffers: AtomicBool::new(true),
+                        },
+                        "consolidated",
+                    )
+                } else {
+                    (
+                        D4s4ResidentLayout::Sharded {
+                            shards,
+                            staged_shards: Mutex::new(Vec::new()),
+                        },
+                        "sharded_tight_vram",
+                    )
+                }
+            }
+        } else {
+            (
+                D4s4ResidentLayout::Sharded {
+                    shards,
+                    staged_shards: Mutex::new(Vec::new()),
+                },
+                "sharded",
+            )
+        };
+
+        let resident_mib = resident_bytes as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            shards = num_shards,
+            rows_per_shard,
+            head_dim,
+            padded_width,
+            hadamard = rotation.kernel_arg(),
+            layout = layout_label,
+            "QWEN4_PLE_D4S4_ENGAGED shards={} resident_mib={:.2}",
+            num_shards,
+            resident_mib,
+        );
+
+        Ok((
+            PleTableBackend::Resident(ResidentPleTable {
+                gather_k,
+                gather_vec8_k: KernelHandle(0),
+                shard_dtype: ResidentPleShardDtype::D4s4,
+                weight_scale: 1.0,
+                head_dim: head_dim as u32,
+                d4s4: Some(ResidentD4s4State {
+                    rows_per_shard,
+                    padded_width,
+                    rotation,
+                    resident_bytes,
+                    layout,
+                }),
+            }),
+            rows_per_shard,
+            DevicePtr::NULL,
+        ))
+    }
+
     #[cfg(test)]
     mod parity_capture_tests {
         use super::*;
@@ -5097,6 +5674,756 @@ mod runtime {
             fs::remove_dir(foreign_stage).unwrap();
             fs::remove_dir(displaced_frame).unwrap();
             fs::remove_dir(root).unwrap();
+        }
+    }
+
+    #[cfg(test)]
+    mod d4s4_e2e_tests {
+        use super::*;
+        use crate::layers::qwen4_ple::d4s4::{PleD4s4Table, PleRotation, e4m3_to_f32};
+        use half::bf16;
+        use spark_runtime::cuda_backend::AtlasCudaBackend;
+        use spark_runtime::weights::WeightTensor;
+        use std::collections::HashMap;
+
+        const TEST_SHARDS: usize = PLE_NUM_SHARDS;
+        const TEST_ROWS_PER_SHARD: usize = 64;
+        const TEST_HEAD_DIM: usize = 128;
+        const TEST_HIDDEN: usize = TEST_HEAD_DIM * QWEN4_PLE_HEADS;
+        const TEST_HC: usize = 4;
+        const TEST_RESIDUAL: usize = TEST_HIDDEN * TEST_HC;
+        const TEST_VOCAB_PER_HEAD: i64 = 512;
+
+        fn try_test_gpu() -> Option<AtlasCudaBackend> {
+            let ptx = atlas_kernels::ptx_for_model("qwen4-35b-a3b")
+                .or_else(|| atlas_kernels::ptx_for_model("flash-next"))
+                .or_else(|| atlas_kernels::all_ptx_sets().into_iter().next())?;
+            AtlasCudaBackend::new(0, &ptx.modules).ok()
+        }
+
+        fn test_model_config() -> ModelConfig {
+            let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+            cfg.model_type = "qwen4_exp".to_string();
+            cfg.hidden_size = TEST_HIDDEN;
+            cfg.ple_embed_dim = TEST_HIDDEN;
+            cfg.hc_count = TEST_HC;
+            cfg.ple_layer_ids = vec![1];
+            cfg.weight_prefix = "model.language_model".to_string();
+            cfg.eos_token_id = 99;
+            cfg.rms_norm_eps = 1e-6;
+            cfg
+        }
+
+        fn bf16_to_le_bytes(vals: &[bf16]) -> Vec<u8> {
+            vals.iter()
+                .flat_map(|v| v.to_bits().to_le_bytes())
+                .collect()
+        }
+
+        fn bytes_to_bf16_vec(bytes: &[u8]) -> Vec<bf16> {
+            bytes
+                .chunks_exact(2)
+                .map(|c| bf16::from_bits(u16::from_le_bytes([c[0], c[1]])))
+                .collect()
+        }
+
+        fn deterministic_f32(seed: u64, len: usize, scale: f32) -> Vec<f32> {
+            let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
+            (0..len)
+                .map(|_| {
+                    state ^= state >> 12;
+                    state ^= state << 25;
+                    state ^= state >> 27;
+                    let word = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                    let unit = ((word >> 40) as f32) / ((1u32 << 24) as f32) * 2.0 - 1.0;
+                    unit * scale
+                })
+                .collect()
+        }
+
+        fn f32_to_e4m3_rne(val: f32) -> u8 {
+            if val == 0.0 {
+                return 0;
+            }
+            let sign = if val.is_sign_negative() { 0x80u8 } else { 0u8 };
+            let mag = val.abs();
+            let mut best = 0u8;
+            let mut best_diff = f32::INFINITY;
+            for code in 0u8..=126u8 {
+                let cand = e4m3_to_f32(code);
+                let diff = (mag - cand).abs();
+                if diff < best_diff {
+                    best_diff = diff;
+                    best = code;
+                }
+            }
+            best | sign
+        }
+
+        fn upload_tensor(
+            gpu: &dyn GpuBackend,
+            map: &mut HashMap<String, WeightTensor>,
+            name: String,
+            shape: Vec<usize>,
+            dtype: WeightDtype,
+            bytes: &[u8],
+        ) -> Result<()> {
+            let ptr = gpu.alloc(bytes.len().max(16))?;
+            gpu.copy_h2d(bytes, ptr)?;
+            map.insert(name, WeightTensor { ptr, shape, dtype });
+            Ok(())
+        }
+
+        fn populate_common_ple_weights(
+            gpu: &dyn GpuBackend,
+            map: &mut HashMap<String, WeightTensor>,
+        ) -> Result<()> {
+            let prefix = "model.language_model.layers.1.ple";
+            let key_vals: Vec<bf16> = deterministic_f32(11, TEST_RESIDUAL * TEST_HIDDEN, 0.035)
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect();
+            let val_vals: Vec<bf16> = deterministic_f32(22, TEST_HIDDEN * TEST_HIDDEN, 0.04)
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect();
+            let conv_vals: Vec<bf16> = deterministic_f32(33, TEST_RESIDUAL * 4, 0.20)
+                .into_iter()
+                .map(bf16::from_f32)
+                .collect();
+            upload_tensor(
+                gpu,
+                map,
+                format!("{prefix}.key_proj.weight"),
+                vec![TEST_RESIDUAL, TEST_HIDDEN],
+                WeightDtype::BF16,
+                &bf16_to_le_bytes(&key_vals),
+            )?;
+            upload_tensor(
+                gpu,
+                map,
+                format!("{prefix}.value_proj.weight"),
+                vec![TEST_HIDDEN, TEST_HIDDEN],
+                WeightDtype::BF16,
+                &bf16_to_le_bytes(&val_vals),
+            )?;
+            upload_tensor(
+                gpu,
+                map,
+                format!("{prefix}.conv1d.weight"),
+                vec![TEST_RESIDUAL, 1, 4],
+                WeightDtype::BF16,
+                &bf16_to_le_bytes(&conv_vals),
+            )?;
+            for (seed, norm_name) in [
+                (44u64, "norm_key.weight"),
+                (55u64, "norm_query.weight"),
+                (66u64, "norm_conv.weight"),
+            ] {
+                let norm_vals: Vec<bf16> = deterministic_f32(seed, TEST_RESIDUAL, 0.15)
+                    .into_iter()
+                    .map(|v| bf16::from_f32(0.1 + v))
+                    .collect();
+                upload_tensor(
+                    gpu,
+                    map,
+                    format!("{prefix}.{norm_name}"),
+                    vec![TEST_RESIDUAL],
+                    WeightDtype::BF16,
+                    &bf16_to_le_bytes(&norm_vals),
+                )?;
+            }
+            let ep = format!("{prefix}.ple_embedding");
+            let mult_bytes: Vec<u8> = [10007i64, 10009, 10037]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect();
+            let vocab_bytes: Vec<u8> = [TEST_VOCAB_PER_HEAD; QWEN4_PLE_HEADS]
+                .into_iter()
+                .flat_map(i64::to_le_bytes)
+                .collect();
+            let offset_bytes: Vec<u8> = (0..QWEN4_PLE_HEADS)
+                .map(|h| (h as i64) * TEST_VOCAB_PER_HEAD)
+                .flat_map(i64::to_le_bytes)
+                .collect();
+            upload_tensor(
+                gpu,
+                map,
+                format!("{ep}.layer_multipliers"),
+                vec![3],
+                WeightDtype::Int64,
+                &mult_bytes,
+            )?;
+            upload_tensor(
+                gpu,
+                map,
+                format!("{ep}.ngram_heads_vocab_sizes"),
+                vec![QWEN4_PLE_HEADS],
+                WeightDtype::Int64,
+                &vocab_bytes,
+            )?;
+            upload_tensor(
+                gpu,
+                map,
+                format!("{ep}.ngram_heads_offsets"),
+                vec![QWEN4_PLE_HEADS],
+                WeightDtype::Int64,
+                &offset_bytes,
+            )?;
+            Ok(())
+        }
+
+        struct TrajectoryOutputs {
+            prefill_hyper: Vec<bf16>,
+            decode_hypers: Vec<Vec<bf16>>,
+            verify_hyper: Vec<bf16>,
+            final_live_state: Vec<u8>,
+            final_checkpoint_state: Vec<u8>,
+        }
+
+        fn run_layer_trajectory(
+            layer: &mut Qwen4PleLayer,
+            gpu: &dyn GpuBackend,
+        ) -> Result<TrajectoryOutputs> {
+            let stream = gpu.default_stream();
+            layer.initialize_prefill(gpu, 16)?;
+            layer.initialize_verify_scratch(gpu)?;
+
+            let prefill_tokens = [13u32, 14, 99, 15, 16, 17];
+            let prefill_prior = [7u32, 8];
+            let init_prefill: Vec<bf16> =
+                deterministic_f32(101, prefill_tokens.len() * TEST_RESIDUAL, 0.5)
+                    .into_iter()
+                    .map(bf16::from_f32)
+                    .collect();
+            let prefill_bytes = bf16_to_le_bytes(&init_prefill);
+            let prefill_dev = gpu.alloc(prefill_bytes.len())?;
+            gpu.copy_h2d(&prefill_bytes, prefill_dev)?;
+            layer.forward_prefill(
+                &prefill_tokens,
+                &prefill_prior,
+                prefill_dev,
+                0,
+                true,
+                gpu,
+                stream,
+                None,
+            )?;
+            gpu.synchronize(stream)?;
+            let mut out_prefill = vec![0u8; prefill_bytes.len()];
+            gpu.copy_d2h(prefill_dev, &mut out_prefill)?;
+            gpu.free(prefill_dev)?;
+
+            let mut history = prefill_prior.to_vec();
+            history.extend_from_slice(&prefill_tokens);
+            let mut decode_hypers = Vec::new();
+            for (step, &tok) in [21u32, 22, 23].iter().enumerate() {
+                let init_dec: Vec<bf16> = deterministic_f32(200 + step as u64, TEST_RESIDUAL, 0.5)
+                    .into_iter()
+                    .map(bf16::from_f32)
+                    .collect();
+                let dec_bytes = bf16_to_le_bytes(&init_dec);
+                let dec_dev = gpu.alloc(dec_bytes.len())?;
+                gpu.copy_h2d(&dec_bytes, dec_dev)?;
+                layer.forward_token(tok, &history, dec_dev, 0, false, gpu, stream)?;
+                gpu.synchronize(stream)?;
+                let mut out_dec = vec![0u8; dec_bytes.len()];
+                gpu.copy_d2h(dec_dev, &mut out_dec)?;
+                gpu.free(dec_dev)?;
+                decode_hypers.push(bytes_to_bf16_vec(&out_dec));
+                history.push(tok);
+            }
+
+            layer.checkpoint(0, gpu, stream)?;
+            let draft_tokens = [31u32, 32, 33, 34];
+            let init_ver: Vec<bf16> =
+                deterministic_f32(303, draft_tokens.len() * TEST_RESIDUAL, 0.5)
+                    .into_iter()
+                    .map(bf16::from_f32)
+                    .collect();
+            let ver_bytes = bf16_to_le_bytes(&init_ver);
+            let ver_dev = gpu.alloc(ver_bytes.len())?;
+            gpu.copy_h2d(&ver_bytes, ver_dev)?;
+            layer.forward_tokens_verify(
+                &draft_tokens,
+                &history,
+                ver_dev,
+                TEST_RESIDUAL * 2,
+                0,
+                gpu,
+                stream,
+            )?;
+            layer.rollback_and_checkpoint(0, 2, gpu, stream)?;
+            gpu.synchronize(stream)?;
+            let mut out_ver = vec![0u8; ver_bytes.len()];
+            gpu.copy_d2h(ver_dev, &mut out_ver)?;
+            gpu.free(ver_dev)?;
+
+            let (_, final_live_state, final_checkpoint_state) =
+                layer.parity_snapshot(0, gpu, stream)?;
+            Ok(TrajectoryOutputs {
+                prefill_hyper: bytes_to_bf16_vec(&out_prefill),
+                decode_hypers,
+                verify_hyper: bytes_to_bf16_vec(&out_ver),
+                final_live_state,
+                final_checkpoint_state,
+            })
+        }
+
+        fn cosine_similarity(a: &[bf16], b: &[bf16]) -> f64 {
+            assert_eq!(a.len(), b.len(), "cosine vector length mismatch");
+            let mut dot = 0.0f64;
+            let mut na = 0.0f64;
+            let mut nb = 0.0f64;
+            for (&x, &y) in a.iter().zip(b.iter()) {
+                let xf = f64::from(x.to_f32());
+                let yf = f64::from(y.to_f32());
+                dot += xf * yf;
+                na += xf * xf;
+                nb += yf * yf;
+            }
+            dot / (na.sqrt() * nb.sqrt())
+        }
+
+        #[test]
+        fn d4s4_e2e_bit_exact_vs_decoded_bf16_and_sharded_parity() -> Result<()> {
+            let Some(gpu) = try_test_gpu() else {
+                eprintln!("skipping D4S4 E2E GPU test: CUDA/PTX unavailable");
+                return Ok(());
+            };
+            let cfg = test_model_config();
+            let total_rows = TEST_SHARDS * TEST_ROWS_PER_SHARD;
+            let raw_table = deterministic_f32(777, total_rows * TEST_HEAD_DIM, 0.08);
+            let quantized = PleD4s4Table::quantize_d4s4_f32(
+                total_rows,
+                TEST_HEAD_DIM,
+                PleRotation::Hadamard64,
+                &raw_table,
+            )?;
+
+            let expected_d4s4_bytes = TEST_SHARDS * (TEST_ROWS_PER_SHARD * (32 + 2) + 4);
+            let ep = "model.language_model.layers.1.ple.ple_embedding";
+
+            // 1. Consolidated D4S4 layer (default on GB10 UMA).
+            let d4s4_traj = {
+                let mut map = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map)?;
+                let code_row_bytes = TEST_HEAD_DIM / 4;
+                let scale_row_bytes = TEST_HEAD_DIM / 64;
+                for shard in 0..TEST_SHARDS {
+                    let r0 = shard * TEST_ROWS_PER_SHARD;
+                    let r1 = r0 + TEST_ROWS_PER_SHARD;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_codes"),
+                        vec![TEST_ROWS_PER_SHARD, code_row_bytes],
+                        WeightDtype::UInt8,
+                        &quantized.codes()[r0 * code_row_bytes..r1 * code_row_bytes],
+                    )?;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_scales"),
+                        vec![TEST_ROWS_PER_SHARD, scale_row_bytes],
+                        WeightDtype::FP8E4M3,
+                        &quantized.scales()[r0 * scale_row_bytes..r1 * scale_row_bytes],
+                    )?;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_global_scale"),
+                        vec![1],
+                        WeightDtype::FP32,
+                        &quantized.global_scale().to_le_bytes(),
+                    )?;
+                }
+                upload_tensor(
+                    &gpu,
+                    &mut map,
+                    format!("{ep}.ngram_embedding.d4s4_hadamard"),
+                    vec![1],
+                    WeightDtype::Int64,
+                    &64i64.to_le_bytes(),
+                )?;
+                let store = WeightStore::from_map(map);
+                let bytes_before = store.total_bytes();
+                let mut layer = Qwen4PleLayer::load(&store, &cfg, &gpu, 2)?
+                    .expect("Qwen4PleLayer must engage for D4S4");
+                assert!(layer.is_resident_gpu());
+                assert!(layer.is_d4s4_resident());
+                assert!(!layer.is_sharded_d4s4());
+                assert_eq!(layer.d4s4_resident_bytes(), Some(expected_d4s4_bytes));
+                assert_eq!(
+                    bytes_before - store.total_bytes(),
+                    expected_d4s4_bytes + 8,
+                    "consolidation must release all 128 per-shard D4S4 aliases from WeightStore"
+                );
+                let traj = run_layer_trajectory(&mut layer, &gpu)?;
+                layer.destroy_owned_resources(&gpu)?;
+                gpu.free_all_allocations()?;
+                traj
+            };
+
+            // 2. Sharded D4S4 layer (tight-VRAM / non-consolidated fallback).
+            let sharded_traj = {
+                let code_row_bytes = TEST_HEAD_DIM / 4;
+                let scale_row_bytes = TEST_HEAD_DIM / 64;
+                let vocab_sizes = [TEST_VOCAB_PER_HEAD; QWEN4_PLE_HEADS];
+                let offsets: [i64; QWEN4_PLE_HEADS] =
+                    std::array::from_fn(|h| (h as i64) * TEST_VOCAB_PER_HEAD);
+                let mut map2 = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map2)?;
+                for shard in 0..TEST_SHARDS {
+                    let r0 = shard * TEST_ROWS_PER_SHARD;
+                    let r1 = r0 + TEST_ROWS_PER_SHARD;
+                    upload_tensor(
+                        &gpu,
+                        &mut map2,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_codes"),
+                        vec![TEST_ROWS_PER_SHARD, code_row_bytes],
+                        WeightDtype::UInt8,
+                        &quantized.codes()[r0 * code_row_bytes..r1 * code_row_bytes],
+                    )?;
+                    upload_tensor(
+                        &gpu,
+                        &mut map2,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_scales"),
+                        vec![TEST_ROWS_PER_SHARD, scale_row_bytes],
+                        WeightDtype::FP8E4M3,
+                        &quantized.scales()[r0 * scale_row_bytes..r1 * scale_row_bytes],
+                    )?;
+                    upload_tensor(
+                        &gpu,
+                        &mut map2,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_global_scale"),
+                        vec![1],
+                        WeightDtype::FP32,
+                        &quantized.global_scale().to_le_bytes(),
+                    )?;
+                }
+                let store2 = WeightStore::from_map(map2);
+                let (sharded_table, _, _) = load_resident_d4s4_table(
+                    &store2,
+                    ep,
+                    TEST_HEAD_DIM,
+                    &vocab_sizes,
+                    &offsets,
+                    &gpu,
+                    true,
+                )?;
+                // Build standard BF16 layer shell then install `sharded_table` to run identical trajectory.
+                let mut map_shell = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map_shell)?;
+                let dummy_bf16 = vec![0u8; TEST_ROWS_PER_SHARD * TEST_HEAD_DIM * 2];
+                for shard in 0..TEST_SHARDS {
+                    upload_tensor(
+                        &gpu,
+                        &mut map_shell,
+                        format!("{ep}.ngram_embedding.shard_{shard}.weight"),
+                        vec![TEST_ROWS_PER_SHARD, TEST_HEAD_DIM],
+                        WeightDtype::BF16,
+                        &dummy_bf16,
+                    )?;
+                }
+                let store_shell = WeightStore::from_map(map_shell);
+                let mut sharded_layer =
+                    Qwen4PleLayer::load(&store_shell, &cfg, &gpu, 2)?.expect("shell layer");
+                sharded_layer.table = sharded_table;
+                assert!(sharded_layer.is_sharded_d4s4());
+                assert!(!sharded_layer.unified_graph_eligible(4, TEST_RESIDUAL * 2, 0));
+                let traj = run_layer_trajectory(&mut sharded_layer, &gpu)?;
+                sharded_layer.destroy_owned_resources(&gpu)?;
+                gpu.free_all_allocations()?;
+                traj
+            };
+
+            // 3. Exact-decoded BF16 reference layer (`gather_bf16` CPU reference).
+            let bf16_decoded_traj = {
+                let mut map = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map)?;
+                let all_ids: Vec<u32> = (0..total_rows as u32).collect();
+                let mut decoded = vec![bf16::ZERO; total_rows * TEST_HEAD_DIM];
+                quantized.gather_bf16(&all_ids, &mut decoded)?;
+                for shard in 0..TEST_SHARDS {
+                    let s0 = shard * TEST_ROWS_PER_SHARD * TEST_HEAD_DIM;
+                    let s1 = s0 + TEST_ROWS_PER_SHARD * TEST_HEAD_DIM;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.weight"),
+                        vec![TEST_ROWS_PER_SHARD, TEST_HEAD_DIM],
+                        WeightDtype::BF16,
+                        &bf16_to_le_bytes(&decoded[s0..s1]),
+                    )?;
+                }
+                let store = WeightStore::from_map(map);
+                let mut layer = Qwen4PleLayer::load(&store, &cfg, &gpu, 2)?
+                    .expect("BF16 Qwen4PleLayer must load");
+                assert!(!layer.is_d4s4_resident());
+                let traj = run_layer_trajectory(&mut layer, &gpu)?;
+                layer.destroy_owned_resources(&gpu)?;
+                gpu.free_all_allocations()?;
+                traj
+            };
+
+            // Bit-exact (0-ULP) parity across prefill, decode, verify, and conv state!
+            assert_eq!(d4s4_traj.prefill_hyper, bf16_decoded_traj.prefill_hyper);
+            assert_eq!(d4s4_traj.decode_hypers, bf16_decoded_traj.decode_hypers);
+            assert_eq!(d4s4_traj.verify_hyper, bf16_decoded_traj.verify_hyper);
+            assert_eq!(
+                d4s4_traj.final_live_state,
+                bf16_decoded_traj.final_live_state
+            );
+            assert_eq!(
+                d4s4_traj.final_checkpoint_state,
+                bf16_decoded_traj.final_checkpoint_state
+            );
+
+            assert_eq!(sharded_traj.prefill_hyper, d4s4_traj.prefill_hyper);
+            assert_eq!(sharded_traj.decode_hypers, d4s4_traj.decode_hypers);
+            assert_eq!(sharded_traj.verify_hyper, d4s4_traj.verify_hyper);
+            assert_eq!(sharded_traj.final_live_state, d4s4_traj.final_live_state);
+            Ok(())
+        }
+
+        #[test]
+        fn d4s4_e2e_quantized_forward_parity_vs_original_fp8_and_bf16() -> Result<()> {
+            let Some(gpu) = try_test_gpu() else {
+                eprintln!("skipping D4S4 vs FP8/BF16 parity test: CUDA/PTX unavailable");
+                return Ok(());
+            };
+            let cfg = test_model_config();
+            let total_rows = TEST_SHARDS * TEST_ROWS_PER_SHARD;
+            let raw_f32 = deterministic_f32(2026, total_rows * TEST_HEAD_DIM, 0.08);
+            let ep = "model.language_model.layers.1.ple.ple_embedding";
+
+            // Original BF16 PLE table forward trajectory.
+            let bf16_orig_traj = {
+                let mut map = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map)?;
+                let bf16_table: Vec<bf16> = raw_f32.iter().copied().map(bf16::from_f32).collect();
+                for shard in 0..TEST_SHARDS {
+                    let s0 = shard * TEST_ROWS_PER_SHARD * TEST_HEAD_DIM;
+                    let s1 = s0 + TEST_ROWS_PER_SHARD * TEST_HEAD_DIM;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.weight"),
+                        vec![TEST_ROWS_PER_SHARD, TEST_HEAD_DIM],
+                        WeightDtype::BF16,
+                        &bf16_to_le_bytes(&bf16_table[s0..s1]),
+                    )?;
+                }
+                let store = WeightStore::from_map(map);
+                let mut layer = Qwen4PleLayer::load(&store, &cfg, &gpu, 2)?.expect("BF16 layer");
+                let traj = run_layer_trajectory(&mut layer, &gpu)?;
+                layer.destroy_owned_resources(&gpu)?;
+                gpu.free_all_allocations()?;
+                traj
+            };
+
+            // Original FP8E4M3 + BF16 weight_scale PLE table forward trajectory.
+            let fp8_scale = bf16::from_f32(0.005126953125).to_f32();
+            let fp8_bytes: Vec<u8> = raw_f32
+                .iter()
+                .map(|&v| f32_to_e4m3_rne(v / fp8_scale))
+                .collect();
+            let fp8_dequant_f32: Vec<f32> = fp8_bytes
+                .iter()
+                .map(|&b| e4m3_to_f32(b) * fp8_scale)
+                .collect();
+            let fp8_orig_traj = {
+                let mut map = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map)?;
+                for shard in 0..TEST_SHARDS {
+                    let s0 = shard * TEST_ROWS_PER_SHARD * TEST_HEAD_DIM;
+                    let s1 = s0 + TEST_ROWS_PER_SHARD * TEST_HEAD_DIM;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.weight"),
+                        vec![TEST_ROWS_PER_SHARD, TEST_HEAD_DIM],
+                        WeightDtype::FP8E4M3,
+                        &fp8_bytes[s0..s1],
+                    )?;
+                }
+                upload_tensor(
+                    &gpu,
+                    &mut map,
+                    format!("{ep}.ngram_embedding.weight_scale"),
+                    vec![1],
+                    WeightDtype::BF16,
+                    &bf16::from_f32(fp8_scale).to_bits().to_le_bytes(),
+                )?;
+                let store = WeightStore::from_map(map);
+                let mut layer = Qwen4PleLayer::load(&store, &cfg, &gpu, 2)?.expect("FP8 layer");
+                let traj = run_layer_trajectory(&mut layer, &gpu)?;
+                layer.destroy_owned_resources(&gpu)?;
+                gpu.free_all_allocations()?;
+                traj
+            };
+
+            // Repacked D4S4 (quantized from FP8 source, matching Qwen4-35B-A3B-NVFP4-Hybrid -> D4S4).
+            let quantized = PleD4s4Table::quantize_d4s4_f32(
+                total_rows,
+                TEST_HEAD_DIM,
+                PleRotation::Hadamard64,
+                &fp8_dequant_f32,
+            )?;
+            let d4s4_traj = {
+                let mut map = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map)?;
+                let code_row_bytes = TEST_HEAD_DIM / 4;
+                let scale_row_bytes = TEST_HEAD_DIM / 64;
+                for shard in 0..TEST_SHARDS {
+                    let r0 = shard * TEST_ROWS_PER_SHARD;
+                    let r1 = r0 + TEST_ROWS_PER_SHARD;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_codes"),
+                        vec![TEST_ROWS_PER_SHARD, code_row_bytes],
+                        WeightDtype::UInt8,
+                        &quantized.codes()[r0 * code_row_bytes..r1 * code_row_bytes],
+                    )?;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_scales"),
+                        vec![TEST_ROWS_PER_SHARD, scale_row_bytes],
+                        WeightDtype::FP8E4M3,
+                        &quantized.scales()[r0 * scale_row_bytes..r1 * scale_row_bytes],
+                    )?;
+                    upload_tensor(
+                        &gpu,
+                        &mut map,
+                        format!("{ep}.ngram_embedding.shard_{shard}.d4s4_global_scale"),
+                        vec![1],
+                        WeightDtype::FP32,
+                        &quantized.global_scale().to_le_bytes(),
+                    )?;
+                }
+                let store = WeightStore::from_map(map);
+                let mut layer = Qwen4PleLayer::load(&store, &cfg, &gpu, 2)?.expect("D4S4 layer");
+                let traj = run_layer_trajectory(&mut layer, &gpu)?;
+                layer.destroy_owned_resources(&gpu)?;
+                gpu.free_all_allocations()?;
+                traj
+            };
+
+            let cos_prefill_bf16 =
+                cosine_similarity(&d4s4_traj.prefill_hyper, &bf16_orig_traj.prefill_hyper);
+            let cos_prefill_fp8 =
+                cosine_similarity(&d4s4_traj.prefill_hyper, &fp8_orig_traj.prefill_hyper);
+            let cos_verify_bf16 =
+                cosine_similarity(&d4s4_traj.verify_hyper, &bf16_orig_traj.verify_hyper);
+            let cos_verify_fp8 =
+                cosine_similarity(&d4s4_traj.verify_hyper, &fp8_orig_traj.verify_hyper);
+
+            assert!(
+                cos_prefill_bf16 > 0.99 && cos_prefill_fp8 > 0.99,
+                "D4S4 prefill cosine too low: vs_bf16={cos_prefill_bf16:.6}, vs_fp8={cos_prefill_fp8:.6}"
+            );
+            assert!(
+                cos_verify_bf16 > 0.99 && cos_verify_fp8 > 0.99,
+                "D4S4 verify cosine too low: vs_bf16={cos_verify_bf16:.6}, vs_fp8={cos_verify_fp8:.6}"
+            );
+            for step in 0..3 {
+                let cos_dec_bf16 = cosine_similarity(
+                    &d4s4_traj.decode_hypers[step],
+                    &bf16_orig_traj.decode_hypers[step],
+                );
+                let cos_dec_fp8 = cosine_similarity(
+                    &d4s4_traj.decode_hypers[step],
+                    &fp8_orig_traj.decode_hypers[step],
+                );
+                assert!(
+                    cos_dec_bf16 > 0.99 && cos_dec_fp8 > 0.99,
+                    "D4S4 decode[{step}] cosine too low: vs_bf16={cos_dec_bf16:.6}, vs_fp8={cos_dec_fp8:.6}"
+                );
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn d4s4_load_fails_closed_when_raw_weight_coexists_or_scales_missing() -> Result<()> {
+            let Some(gpu) = try_test_gpu() else {
+                return Ok(());
+            };
+            let cfg = test_model_config();
+            let ep = "model.language_model.layers.1.ple.ple_embedding";
+
+            // Missing `.d4s4_scales` must fail closed.
+            {
+                let mut map = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map)?;
+                upload_tensor(
+                    &gpu,
+                    &mut map,
+                    format!("{ep}.ngram_embedding.d4s4_codes"),
+                    vec![8192, 32],
+                    WeightDtype::UInt8,
+                    &vec![0u8; 8192 * 32],
+                )?;
+                let store = WeightStore::from_map(map);
+                let err = Qwen4PleLayer::load(&store, &cfg, &gpu, 1)
+                    .err()
+                    .expect("missing d4s4_scales must fail");
+                assert!(
+                    format!("{err:#}").contains("d4s4_scales"),
+                    "unexpected error: {err:#}"
+                );
+                gpu.free_all_allocations()?;
+            }
+
+            // Coexisting `.weight` alongside `.d4s4_*` must fail closed.
+            {
+                let mut map = HashMap::new();
+                populate_common_ple_weights(&gpu, &mut map)?;
+                upload_tensor(
+                    &gpu,
+                    &mut map,
+                    format!("{ep}.ngram_embedding.d4s4_codes"),
+                    vec![8192, 32],
+                    WeightDtype::UInt8,
+                    &vec![0u8; 8192 * 32],
+                )?;
+                upload_tensor(
+                    &gpu,
+                    &mut map,
+                    format!("{ep}.ngram_embedding.d4s4_scales"),
+                    vec![8192, 2],
+                    WeightDtype::FP8E4M3,
+                    &vec![1u8; 8192 * 2],
+                )?;
+                upload_tensor(
+                    &gpu,
+                    &mut map,
+                    format!("{ep}.ngram_embedding.d4s4_global_scale"),
+                    vec![1],
+                    WeightDtype::FP32,
+                    &0.01f32.to_le_bytes(),
+                )?;
+                upload_tensor(
+                    &gpu,
+                    &mut map,
+                    format!("{ep}.ngram_embedding.weight"),
+                    vec![8192, 128],
+                    WeightDtype::FP8E4M3,
+                    &vec![0u8; 8192 * 128],
+                )?;
+                let store = WeightStore::from_map(map);
+                let err = Qwen4PleLayer::load(&store, &cfg, &gpu, 1)
+                    .err()
+                    .expect("coexisting raw .weight must fail");
+                assert!(
+                    format!("{err:#}").contains("unquantized PLE weight"),
+                    "unexpected error: {err:#}"
+                );
+                gpu.free_all_allocations()?;
+            }
+            Ok(())
         }
     }
 }

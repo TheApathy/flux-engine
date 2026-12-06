@@ -37,12 +37,19 @@ Group-16 E2M1 nibbles (low nibble = even column) + one ``F8_E4M3`` scale per
 dequantized f32 group of 64 is passed through the float FWHT (same butterfly
 order) and multiplied by 0.125.
 
-Output
-------
-``<output>/ple-d4s4/manifest.json`` plus one safetensors shard per source PLE
-tensor (``ple-<mode>-NNNN.safetensors``) holding ``codes`` (U8), ``scales``
-(F8_E4M3) and ``global_scale`` (F32 [1]). Every shard's SHA-256 and byte size
-are recorded in the manifest, which is written last (atomic rename).
+Checkpoint Repack Layout
+------------------------
+When ``--output`` is a checkpoint directory (the default), unchanged
+``.safetensors`` shards that contain zero quantized PLE tensors are symlinked
+via ``os.symlink`` by default (``--symlink-unchanged-shards``, or copied when
+``--copy-unchanged-shards`` is given), while shards containing PLE tensors are
+stream-repacked with ``.{mode}_codes`` (U8), ``.{mode}_scales`` (F8_E4M3), and
+``.{mode}_global_scale`` (F32 [1]) tensors alongside an updated
+``model.safetensors.index.json`` and ``ple_d4s4_manifest.json``.
+
+When ``--output`` ends with ``ple-d4s4`` (sidecar layout), one safetensors
+shard per source PLE tensor (``ple-<mode>-NNNN.safetensors``) plus
+``manifest.json`` is written inside ``ple-d4s4/``.
 
 Projection for Qwen4-35B-A3B (19.1 GiB FP8 PLE table, row width 128):
 D4S4 -> 19.1 * 2.125 / 8 = ~5.07 GiB resident (~3.76x vs FP8, ~7.53x vs BF16);
@@ -60,12 +67,17 @@ import json
 import math
 import os
 import re
+import shutil
 import struct
 import sys
 import tempfile
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator
+
+for _blas_env in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "BLIS_NUM_THREADS"):
+    os.environ.setdefault(_blas_env, "1")
 
 import numpy as np
 
@@ -73,11 +85,14 @@ D4S4_FORMAT_TAG = "qwen4-ple-d4s4-v1"
 NVFP4_FORMAT_TAG = "qwen4-ple-nvfp4-v1"
 MANIFEST_DIR = "ple-d4s4"
 MANIFEST_NAME = "manifest.json"
+CHECKPOINT_MANIFEST_NAME = "ple_d4s4_manifest.json"
 
 D4S4_GROUP = 64
 NVFP4_GROUP = 16
 HADAMARD_BLOCK = 64
 CODEBOOK_ENTRIES = 256
+# Shells 0, 2, 4, 6, 8 occupy indices 0..168 (sign-symmetric); shell 10 starts at 169.
+D4_SHELL10_START = 169
 LATTICE_DIM = 4
 # Inverse-normalization factor of H_64: (H_64 / 8)^2 = I, and 1/8 is exact in f32.
 HADAMARD_NORM = np.float32(0.125)
@@ -91,15 +106,20 @@ D4S4_RMS_FACTOR = 0.8
 # The largest initial guess maps to this E4M3 value so that a +3-code search
 # window still stays below E4M3_MAX (288 -> 320 -> 352 -> 384).
 D4S4_GUESS_CEILING = 288.0
-DEFAULT_SCALE_SEARCH = 3
-# Vectors per nearest-neighbour matmul batch (256 MiB of f32 scores).
-NN_BATCH_VECTORS = 1 << 18
+DEFAULT_SCALE_SEARCH = 1
+# L2-cache-friendly vectors per nearest-neighbour matmul batch (2048 * 256 * 4 B = 2 MiB).
+NN_BATCH_VECTORS = 2048
 QWEN4_35B_FP8_PLE_GIB = 19.1
+COPY_STREAM_BLOCK = 1 << 22
 
-PLE_WEIGHT_RE = re.compile(r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)(?:\.shard_(?P<shard>\d+))?\.weight$")
+PLE_WEIGHT_RE = re.compile(
+    r"^(?P<prefix>.*\.ple\.ple_embedding\.ngram_embedding)(?:\.shard_(?P<shard>\d+))?\.weight$"
+)
+LAYER_INDEX_RE = re.compile(r"(?:^|\.)layers\.(?P<layer>\d+)\.")
+SHARED_EXPERT_RE = re.compile(r"(?:^|\.)shared_experts?(?:\.|$)")
 
 DTYPE_BYTES = {
-    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1,
+    "BOOL": 1, "U8": 1, "I8": 1, "F8_E4M3": 1, "F8_E5M2": 1, "F8_E8M0": 1,
     "I16": 2, "U16": 2, "F16": 2, "BF16": 2,
     "I32": 4, "U32": 4, "F32": 4,
     "I64": 8, "U64": 8, "F64": 8,
@@ -237,8 +257,8 @@ def _nearest_codewords(vectors: np.ndarray) -> np.ndarray:
 def d4s4_group_guess(x: np.ndarray, hadamard: int) -> np.ndarray:
     """Per-group initial scale guess (float32) used to derive the global scale."""
     groups = _rotate_groups(_pad_columns(x, padded_width(x.shape[1])), hadamard)
-    rms = np.sqrt(np.mean(groups.astype(np.float64) ** 2, axis=1))
-    return (rms * D4S4_RMS_FACTOR).astype(np.float32)
+    rms = np.sqrt(np.mean(groups * groups, axis=1, dtype=np.float32))
+    return (rms * np.float32(D4S4_RMS_FACTOR)).astype(np.float32)
 
 
 def d4s4_global_scale(max_guess: float) -> float:
@@ -262,70 +282,75 @@ def quantize_d4s4(
     n_groups = groups.shape[0]
     g = np.float32(global_scale)
 
-    rms = np.sqrt(np.mean(groups.astype(np.float64) ** 2, axis=1)).astype(np.float32)
+    rms = np.sqrt(np.mean(groups * groups, axis=1, dtype=np.float32))
     amax = np.abs(groups).max(axis=1) if n_groups else np.empty(0, dtype=np.float32)
     base_rms = f32_to_e4m3(rms * np.float32(D4S4_RMS_FACTOR) / g).astype(np.int32)
     base_amax = f32_to_e4m3(amax / (np.float32(3.0) * g)).astype(np.int32)
     vectors = groups.reshape(n_groups, D4S4_GROUP // LATTICE_DIM, LATTICE_DIM)
-    vec_f64 = vectors.astype(np.float64)
 
-    best_err = np.full(n_groups, np.inf, dtype=np.float64)
+    best_err = np.full(n_groups, np.inf, dtype=np.float32)
     best_codes = np.zeros((n_groups, D4S4_GROUP // LATTICE_DIM), dtype=np.uint8)
     best_scale = np.zeros(n_groups, dtype=np.uint8)
     tested_bits = np.zeros((n_groups, 32), dtype=np.uint8)
     group_arange = np.arange(n_groups)
 
-    # Shell 10 in D4_CODEBOOK keeps the first 87 of 192 lexicographic points (predominantly c0 <= 0),
-    # so searching both +s (0x00) and -s (0x80) unlocks -D4_CODEBOOK at zero bit overhead.
-    for sign_bit in (0, 0x80):
-        sign_err = np.full(n_groups, np.inf, dtype=np.float64)
-        sign_codes = np.zeros((n_groups, D4S4_GROUP // LATTICE_DIM), dtype=np.uint8)
+    def eval_candidates(cand_mag: np.ndarray, sign_bit: int, mask: np.ndarray) -> None:
+        sc_all = np.clip(cand_mag, 1, E4M3_MAX_CODE).astype(np.uint8) | np.uint8(sign_bit)
+        byte_idx = sc_all >> 3
+        bit_mask = np.uint8(1) << (sc_all & np.uint8(7))
+        active = mask & ((tested_bits[group_arange, byte_idx] & bit_mask) == 0)
+        if not np.any(active):
+            return
+        act_idx = np.flatnonzero(active)
+        sc = sc_all[act_idx]
+        tested_bits[act_idx, sc >> 3] |= np.uint8(1) << (sc & np.uint8(7))
+        s = FP8_E4M3_LUT[sc] * g
+        inv_s = np.float32(1.0) / s
+        normalized = (vectors[act_idx] * inv_s[:, None, None]).reshape(-1, LATTICE_DIM)
+        idx = _nearest_codewords(normalized).reshape(act_idx.shape[0], -1)
+        diff = D4_CODEBOOK_F32[idx] * s[:, None, None] - vectors[act_idx]
+        err = (diff * diff).sum(axis=(1, 2))
+        g_better = err < best_err[act_idx]
+        if np.any(g_better):
+            win = act_idx[g_better]
+            best_err[win] = err[g_better]
+            best_codes[win] = idx[g_better]
+            best_scale[win] = sc[g_better]
 
-        def eval_sign_mag(cand_mag: np.ndarray) -> None:
-            sc_all = np.clip(cand_mag, 1, E4M3_MAX_CODE).astype(np.uint8) | np.uint8(sign_bit)
-            byte_idx = sc_all >> 3
-            bit_mask = np.uint8(1) << (sc_all & np.uint8(7))
-            already = (tested_bits[group_arange, byte_idx] & bit_mask) != 0
-            active = (rms > 0.0) & (~already)
-            if not np.any(active):
-                return
-            act_idx = np.flatnonzero(active)
-            sc = sc_all[act_idx]
-            tested_bits[act_idx, sc >> 3] |= np.uint8(1) << (sc & np.uint8(7))
-            s = FP8_E4M3_LUT[sc] * g
-            normalized = (vectors[act_idx] / s[:, None, None]).reshape(-1, LATTICE_DIM)
-            idx = _nearest_codewords(normalized).reshape(act_idx.shape[0], -1)
-            recon = D4_CODEBOOK_F32[idx] * s[:, None, None]
-            err = ((recon.astype(np.float64) - vec_f64[act_idx]) ** 2).sum(axis=(1, 2))
-            s_better = err < sign_err[act_idx]
-            if np.any(s_better):
-                swin = act_idx[s_better]
-                sign_err[swin] = err[s_better]
-                sign_codes[swin] = idx[s_better]
-            g_better = err < best_err[act_idx]
-            if np.any(g_better):
-                win = act_idx[g_better]
-                best_err[win] = err[g_better]
-                best_codes[win] = idx[g_better]
-                best_scale[win] = sc[g_better]
+    nonzero = rms > 0.0
+    for delta in range(-scale_search, scale_search + 1):
+        eval_candidates(base_rms + delta, 0, nonzero)
+    eval_candidates(base_amax, 0, nonzero & (base_amax > base_rms + scale_search))
 
-        for delta in range(-scale_search, scale_search + 1):
-            eval_sign_mag(base_rms + delta)
-        eval_sign_mag(base_amax)
-        eval_sign_mag(base_amax + 1)
+    # MMSE least-squares scale refinement: s* = dot(y, c) / dot(c, c) snapped to E4M3.
+    act_ls = np.flatnonzero(nonzero)
+    if act_ls.size:
+        cb = D4_CODEBOOK_F32[best_codes[act_ls]]
+        num = (vectors[act_ls] * cb).sum(axis=(1, 2))
+        den = (cb * cb).sum(axis=(1, 2))
+        s_ls = np.zeros(n_groups, dtype=np.float32)
+        s_ls[act_ls] = np.abs(np.where(den > 0.0, num / den, 0.0))
+        ls_mag = np.clip(f32_to_e4m3(s_ls / g).astype(np.int32), 1, E4M3_MAX_CODE)
+        eval_candidates(ls_mag, 0, nonzero)
+        if scale_search > 0:
+            eval_candidates(ls_mag - 1, 0, nonzero)
+            eval_candidates(ls_mag + 1, 0, nonzero)
 
-        # Alternating MMSE least-squares refinement: s* = dot(y, c) / dot(c, c) snapped to E4M3.
-        for _ in range(2):
-            cb = D4_CODEBOOK_F32[sign_codes].astype(np.float64)
-            num = (vec_f64 * cb).sum(axis=(1, 2))
-            den = (cb**2).sum(axis=(1, 2))
-            s_ls = np.abs(np.where(den > 0.0, num / den, 0.0)).astype(np.float32)
-            ls_mag = np.clip(f32_to_e4m3(s_ls / g).astype(np.int32), 1, E4M3_MAX_CODE)
-            eval_sign_mag(ls_mag - 1)
-            eval_sign_mag(ls_mag)
-            eval_sign_mag(ls_mag + 1)
+    # Shells 0..8 (codes 0..168) are 100% sign-symmetric (-c is already in D4_CODEBOOK);
+    # shell 10 (codes >= 169) keeps the first 87 of 192 lexicographic points, so testing
+    # -s (0x80) on groups reaching shell 10 unlocks -D4_CODEBOOK at zero bit overhead.
+    need_neg = nonzero & (
+        (best_codes >= D4_SHELL10_START).any(axis=1)
+        | (amax > FP8_E4M3_LUT[best_scale & 0x7F] * g * np.float32(2.8))
+    )
+    if np.any(need_neg):
+        cur_mag = (best_scale & 0x7F).astype(np.int32)
+        eval_candidates(cur_mag, 0x80, need_neg)
+        if scale_search > 0:
+            eval_candidates(cur_mag - 1, 0x80, need_neg)
+            eval_candidates(cur_mag + 1, 0x80, need_neg)
 
-    zero = rms == 0.0
+    zero = ~nonzero
     best_codes[zero] = 0
     best_scale[zero] = 0
     codes = best_codes.reshape(rows, wp // LATTICE_DIM)
@@ -401,7 +426,7 @@ def dequantize_nvfp4(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Mode dispatch
+# Mode dispatch & protection policy
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -424,6 +449,51 @@ MODES = {
     "d4s4": ModeSpec("d4s4", D4S4_FORMAT_TAG, D4S4_GROUP, LATTICE_DIM),
     "nvfp4": ModeSpec("nvfp4", NVFP4_FORMAT_TAG, NVFP4_GROUP, 2),
 }
+
+
+def parse_protect_layers(csv_spec: str | list[int] | tuple[int, ...] | set[int] | None) -> list[int]:
+    """Parse ``--protect-layers`` CSV (e.g. ``'0,1,38,39'``) into sorted non-negative layer ids."""
+    if csv_spec is None:
+        return []
+    if isinstance(csv_spec, (list, tuple, set)):
+        layers = [int(x) for x in csv_spec]
+    else:
+        raw = str(csv_spec).strip()
+        if not raw:
+            return []
+        layers = []
+        for token in raw.split(","):
+            part = token.strip()
+            if not part:
+                continue
+            if not part.isdigit():
+                raise ValueError(f"invalid layer index {part!r} in --protect-layers {csv_spec!r}")
+            layers.append(int(part))
+    if any(layer < 0 for layer in layers):
+        raise ValueError(f"--protect-layers must be non-negative, got {layers!r}")
+    return sorted(set(layers))
+
+
+def is_protected_sensitive_tensor(
+    name: str,
+    protect_layers: set[int],
+    protect_shared_expert: bool,
+) -> bool:
+    """Return True when ``name`` belongs to a protected MoE/decoder layer or shared expert.
+
+    PLE ``ngram_embedding`` tables (which reside under ``layers.1.ple.ple_embedding``)
+    are never treated as MoE/decoder layer weights so ``--protect-layers 0,1,38,39``
+    protects layer-1 MoE/attention weights while still repacking the PLE table to D4S4.
+    """
+    if ".ple.ple_embedding.ngram_embedding" in name:
+        return False
+    if protect_shared_expert and SHARED_EXPERT_RE.search(name):
+        return True
+    if protect_layers:
+        match = LAYER_INDEX_RE.search(name)
+        if match and int(match.group("layer")) in protect_layers:
+            return True
+    return False
 
 
 def chunk_reference_scale(mode: str, x: np.ndarray, hadamard: int) -> float:
@@ -492,18 +562,33 @@ def decode_rows(fd: int, data_base: int, info: dict[str, Any], start: int, end: 
     raise TypeError(f"unsupported PLE source dtype {dtype}")
 
 
-def write_safetensors(destination: Path, entries: list[tuple[str, str, list[int], bytes]], metadata: dict[str, str]) -> None:
+def format_safetensors_header(
+    specs: list[tuple[str, str, list[int], int]], metadata: dict[str, str]
+) -> tuple[bytes, dict[str, tuple[int, int]]]:
     header: dict[str, Any] = {"__metadata__": metadata}
-    offset = 0
-    for name, dtype, shape, data in entries:
-        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [offset, offset + len(data)]}
-        offset += len(data)
+    offsets: dict[str, tuple[int, int]] = {}
+    cursor = 0
+    for name, dtype, shape, byte_len in specs:
+        end = cursor + byte_len
+        header[name] = {"dtype": dtype, "shape": list(shape), "data_offsets": [cursor, end]}
+        offsets[name] = (cursor, end)
+        cursor = end
     header_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
-    header_bytes += b" " * ((8 - len(header_bytes) % 8) % 8)
+    # Pad so (8 + len(header_bytes)) is 64-byte aligned (also satisfies safetensors 8-byte rule).
+    rem = (8 + len(header_bytes)) % 64
+    if rem:
+        header_bytes += b" " * (64 - rem)
+    return struct.pack("<Q", len(header_bytes)) + header_bytes, offsets
+
+
+def write_safetensors(
+    destination: Path, entries: list[tuple[str, str, list[int], bytes]], metadata: dict[str, str]
+) -> None:
+    specs = [(name, dtype, shape, len(data)) for name, dtype, shape, data in entries]
+    prefix_bytes, _ = format_safetensors_header(specs, metadata)
     tmp = destination.with_name(destination.name + ".partial")
     with tmp.open("wb") as f:
-        f.write(struct.pack("<Q", len(header_bytes)))
-        f.write(header_bytes)
+        f.write(prefix_bytes)
         for _, _, _, data in entries:
             f.write(data)
     os.replace(tmp, destination)
@@ -512,13 +597,13 @@ def write_safetensors(destination: Path, entries: list[tuple[str, str, list[int]
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 22), b""):
+        for block in iter(lambda: f.read(COPY_STREAM_BLOCK), b""):
             digest.update(block)
     return digest.hexdigest()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# Source discovery
+# Source discovery & parallel worker helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
 
@@ -532,9 +617,15 @@ class TensorRef:
 @dataclass(frozen=True)
 class PleSource:
     name: str
+    prefix: str
     shard: int | None
     weight: TensorRef
     scale: TensorRef | None
+    scale_name: str | None
+
+    @property
+    def base_name(self) -> str:
+        return self.name.removesuffix(".weight")
 
     @property
     def rows(self) -> int:
@@ -570,15 +661,18 @@ def discover_ple_sources(index: dict[str, TensorRef]) -> list[PleSource]:
         if ref.info["dtype"] not in ("F8_E4M3", "BF16", "F16", "F32"):
             raise TypeError(f"{name}: unsupported PLE dtype {ref.info['dtype']} (already quantized?)")
         base = name.removesuffix(".weight")
+        prefix = match["prefix"]
         scale = None
+        scale_name = None
         if ref.info["dtype"] == "F8_E4M3":
-            for candidate in (f"{base}.weight_scale", f"{base}.weight_scale_inv", f"{match['prefix']}.weight_scale"):
+            for candidate in (f"{base}.weight_scale", f"{base}.weight_scale_inv", f"{prefix}.weight_scale"):
                 if candidate in index:
                     scale = index[candidate]
+                    scale_name = candidate
                     break
         shard = int(match["shard"]) if match["shard"] is not None else None
-        sources.append(PleSource(name, shard, ref, scale))
-    sources.sort(key=lambda s: (s.name.rsplit(".shard_", 1)[0], -1 if s.shard is None else s.shard))
+        sources.append(PleSource(name, prefix, shard, ref, scale, scale_name))
+    sources.sort(key=lambda s: (s.prefix, -1 if s.shard is None else s.shard))
     return sources
 
 
@@ -610,63 +704,173 @@ def iter_source_chunks(src: PleSource, chunk_rows: int) -> Iterator[tuple[int, n
             yield start, (x * _scale_multiplier(src, start, end)).astype(np.float32, copy=False)
 
 
+def _worker_init() -> None:
+    for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[var] = "1"
+
+
+def _source_reference_worker(args: tuple[PleSource, str, int, int]) -> float:
+    src, mode, hadamard, chunk_rows = args
+    return max((chunk_reference_scale(mode, x, hadamard) for _, x in iter_source_chunks(src, chunk_rows)), default=0.0)
+
+
+def _quantize_source_worker(
+    args: tuple[PleSource, str, float, int, int, int]
+) -> tuple[bytes, bytes]:
+    src, mode, global_scale, hadamard, chunk_rows, scale_search = args
+    spec = MODES[mode]
+    wp = spec.padded(src.width, hadamard)
+    codes = np.empty((src.rows, wp // spec.cols_per_code_byte), dtype=np.uint8)
+    scales = np.empty((src.rows, wp // spec.group), dtype=np.uint8)
+    for start, x in iter_source_chunks(src, chunk_rows):
+        c, s = quantize(mode, x, global_scale, hadamard, scale_search)
+        codes[start : start + x.shape[0]] = c
+        scales[start : start + x.shape[0]] = s
+    return codes.tobytes(), scales.tobytes()
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Repack driver
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+def is_sidecar_output(output: Path) -> bool:
+    return output.name == MANIFEST_DIR
+
+
 def resolve_manifest_dir(output: Path) -> Path:
-    return output if output.name == MANIFEST_DIR else output / MANIFEST_DIR
+    return output
 
 
-def repack(
-    source: Path,
-    output: Path,
-    mode: str = "d4s4",
-    hadamard: int = HADAMARD_BLOCK,
-    chunk_rows: int = 65536,
-    scale_search: int = DEFAULT_SCALE_SEARCH,
-    verbose: bool = True,
+def resolve_manifest_path(output: Path) -> Path:
+    return output / (MANIFEST_NAME if is_sidecar_output(output) else CHECKPOINT_MANIFEST_NAME)
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    tmp = dst.with_name(dst.name + ".partial")
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+
+
+def _replace_with_symlink(target: Path | str, link_path: Path) -> None:
+    if link_path.exists() or link_path.is_symlink():
+        link_path.unlink()
+    os.symlink(target, link_path)
+
+
+def _sync_non_safetensors_assets(source: Path, output: Path, symlink_blobs: bool) -> None:
+    skip_names = {
+        "model.safetensors.index.json",
+        "consolidated.safetensors.index.json",
+        CHECKPOINT_MANIFEST_NAME,
+        MANIFEST_DIR,
+    }
+    for item in sorted(source.iterdir()):
+        if item.name in skip_names or item.name.endswith(".safetensors") or item.name.startswith(".git"):
+            continue
+        dst = output / item.name
+        if item.is_dir():
+            dst.mkdir(parents=True, exist_ok=True)
+            for sub in sorted(item.iterdir()):
+                if sub.is_file():
+                    _copy_file_atomic(sub, dst / sub.name)
+        elif item.is_file():
+            if symlink_blobs and item.stat().st_size > (64 << 20):
+                _replace_with_symlink(item.resolve(), dst)
+            else:
+                _copy_file_atomic(item, dst)
+    compat_tok = output / "tokenizer-compat" / "tokenizer.json"
+    root_tok = output / "tokenizer.json"
+    if compat_tok.is_file() and not (root_tok.exists() or root_tok.is_symlink()):
+        _replace_with_symlink(Path("tokenizer-compat") / "tokenizer.json", root_tok)
+
+
+def _copy_raw_tensor_stream(
+    src_fd: int, src_offset: int, byte_len: int, dst_f: Any, hasher: Any
+) -> None:
+    remaining = byte_len
+    pos = src_offset
+    while remaining > 0:
+        step = min(remaining, COPY_STREAM_BLOCK)
+        chunk = os.pread(src_fd, step, pos)
+        if not chunk:
+            raise EOFError(f"unexpected EOF reading {step} bytes at offset {pos}")
+        dst_f.write(chunk)
+        hasher.update(chunk)
+        pos += len(chunk)
+        remaining -= len(chunk)
+
+
+def _resolve_worker_count(workers: int, total_rows: int, n_sources: int) -> int:
+    if workers > 0:
+        return min(workers, max(1, n_sources))
+    if total_rows < 65536 or n_sources <= 1:
+        return 1
+    return min(os.cpu_count() or 1, 16, n_sources)
+
+
+def _repack_sidecar(
+    sources: list[PleSource],
+    out_dir: Path,
+    mode: str,
+    hadamard: int,
+    chunk_rows: int,
+    scale_search: int,
+    protected_layers: list[int],
+    protect_shared_expert: bool,
+    preserved_tensors: list[str],
+    workers: int,
+    verbose: bool,
 ) -> dict[str, Any]:
-    """Repack every PLE table in ``source`` and return the written manifest."""
-    if mode not in MODES:
-        raise ValueError(f"unknown mode {mode!r}")
-    if hadamard not in (0, HADAMARD_BLOCK):
-        raise ValueError(f"--hadamard must be 0 or 64, got {hadamard}")
-    if chunk_rows <= 0:
-        raise ValueError("chunk_rows must be positive")
     spec = MODES[mode]
-    sources = discover_ple_sources(index_checkpoint(source))
-    if not sources:
-        raise ValueError(f"no *.ple.ple_embedding.ngram_embedding[.shard_N].weight tensors in {source}")
-    out_dir = resolve_manifest_dir(output)
     out_dir.mkdir(parents=True, exist_ok=True)
-
     tensors = []
     totals = {"logical_params": 0, "source_bytes": 0, "packed_bytes": 0}
-    for ordinal, src in enumerate(sources):
+    total_rows = sum(s.rows for s in sources)
+    eff_workers = _resolve_worker_count(workers, total_rows, len(sources))
+
+    if eff_workers > 1:
+        with ProcessPoolExecutor(max_workers=eff_workers, initializer=_worker_init) as pool:
+            refs = list(pool.map(_source_reference_worker, [(s, mode, hadamard, chunk_rows) for s in sources]))
+    else:
+        refs = [_source_reference_worker((s, mode, hadamard, chunk_rows)) for s in sources]
+
+    prefix_max_ref: dict[str, float] = {}
+    for src, ref_val in zip(sources, refs):
+        prefix_max_ref[src.prefix] = max(prefix_max_ref.get(src.prefix, 0.0), ref_val)
+
+    tasks = [
+        (src, mode, global_scale_for(mode, prefix_max_ref[src.prefix]), hadamard, chunk_rows, scale_search)
+        for src in sources
+    ]
+
+    def iter_quantized() -> Iterator[tuple[int, PleSource, float, bytes, bytes]]:
+        if eff_workers > 1:
+            with ProcessPoolExecutor(max_workers=eff_workers, initializer=_worker_init) as pool:
+                for ordinal, (task, (c_bytes, s_bytes)) in enumerate(
+                    zip(tasks, pool.map(_quantize_source_worker, tasks))
+                ):
+                    yield ordinal, task[0], task[2], c_bytes, s_bytes
+        else:
+            for ordinal, task in enumerate(tasks):
+                c_bytes, s_bytes = _quantize_source_worker(task)
+                yield ordinal, task[0], task[2], c_bytes, s_bytes
+
+    for ordinal, src, global_scale, c_bytes, s_bytes in iter_quantized():
         width = src.width
         wp = spec.padded(width, hadamard)
-        reference = max((chunk_reference_scale(mode, x, hadamard) for _, x in iter_source_chunks(src, chunk_rows)), default=0.0)
-        global_scale = global_scale_for(mode, reference)
-        codes = np.empty((src.rows, wp // spec.cols_per_code_byte), dtype=np.uint8)
-        scales = np.empty((src.rows, wp // spec.group), dtype=np.uint8)
-        for start, x in iter_source_chunks(src, chunk_rows):
-            c, s = quantize(mode, x, global_scale, hadamard, scale_search)
-            codes[start : start + x.shape[0]] = c
-            scales[start : start + x.shape[0]] = s
         file_name = f"ple-{mode}-{ordinal:04d}.safetensors"
         path = out_dir / file_name
         write_safetensors(
             path,
             [
-                ("codes", "U8", list(codes.shape), codes.tobytes()),
-                ("scales", "F8_E4M3", list(scales.shape), scales.tobytes()),
+                ("codes", "U8", [src.rows, wp // spec.cols_per_code_byte], c_bytes),
+                ("scales", "F8_E4M3", [src.rows, wp // spec.group], s_bytes),
                 ("global_scale", "F32", [1], np.array([global_scale], dtype=np.float32).tobytes()),
             ],
             {"format": spec.format_tag, "source_name": src.name, "hadamard": str(hadamard)},
         )
-        packed = codes.nbytes + scales.nbytes + 4
+        packed = len(c_bytes) + len(s_bytes) + 4
         source_bytes = src.rows * width * DTYPE_BYTES[src.weight.info["dtype"]]
         totals["logical_params"] += src.rows * width
         totals["source_bytes"] += source_bytes
@@ -686,7 +890,10 @@ def repack(
             }
         )
         if verbose:
-            print(f"[{ordinal + 1}/{len(sources)}] {src.name} -> {file_name} ({src.rows}x{width}, global={global_scale:.6g})", flush=True)
+            print(
+                f"[{ordinal + 1}/{len(sources)}] {src.name} -> {file_name} ({src.rows}x{width}, global={global_scale:.6g})",
+                flush=True,
+            )
 
     params = totals["logical_params"]
     manifest = {
@@ -694,7 +901,14 @@ def repack(
         "mode": mode,
         "hadamard": hadamard,
         "group_size": spec.group,
-        "codebook": {"lattice": "D4", "entries": CODEBOOK_ENTRIES, "sha256": codebook_sha256()} if mode == "d4s4" else None,
+        "codebook": {"lattice": "D4", "entries": CODEBOOK_ENTRIES, "sha256": codebook_sha256()}
+        if mode == "d4s4"
+        else None,
+        "protection_policy": {
+            "protected_layers": protected_layers,
+            "protect_shared_expert": bool(protect_shared_expert),
+            "preserved_higher_precision_tensors": len(preserved_tensors),
+        },
         "tensors": tensors,
         "stats": {
             **totals,
@@ -704,9 +918,298 @@ def repack(
             "projected_qwen4_35b_resident_gib": projected_resident_gib(mode),
         },
     }
+    manifest_path = out_dir / MANIFEST_NAME
     tmp = out_dir / (MANIFEST_NAME + ".partial")
     tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
-    os.replace(tmp, out_dir / MANIFEST_NAME)
+    os.replace(tmp, manifest_path)
+    return manifest
+
+
+def repack(
+    source: Path,
+    output: Path,
+    mode: str = "d4s4",
+    hadamard: int = HADAMARD_BLOCK,
+    chunk_rows: int = 65536,
+    scale_search: int = DEFAULT_SCALE_SEARCH,
+    symlink_unchanged_shards: bool = True,
+    protect_layers: str | list[int] | tuple[int, ...] | set[int] | None = None,
+    protect_shared_expert: bool = False,
+    workers: int = 0,
+    verbose: bool = True,
+) -> dict[str, Any]:
+    """Repack every PLE table in ``source`` into ``output`` and return the written manifest."""
+    if mode not in MODES:
+        raise ValueError(f"unknown mode {mode!r}")
+    if hadamard not in (0, HADAMARD_BLOCK):
+        raise ValueError(f"--hadamard must be 0 or 64, got {hadamard}")
+    if chunk_rows <= 0:
+        raise ValueError("chunk_rows must be positive")
+    if source.resolve() == output.resolve():
+        raise ValueError("--output must be a distinct directory from --source")
+
+    protected_layers = parse_protect_layers(protect_layers)
+    protected_layer_set = set(protected_layers)
+
+    index = index_checkpoint(source)
+    sources = discover_ple_sources(index)
+    if not sources:
+        raise ValueError(f"no *.ple.ple_embedding.ngram_embedding[.shard_N].weight tensors in {source}")
+
+    preserved_tensors = sorted(
+        name
+        for name, ref in index.items()
+        if is_protected_sensitive_tensor(name, protected_layer_set, protect_shared_expert)
+        and ref.info["dtype"] in ("BF16", "F16", "F32", "F8_E4M3", "F8_E5M2", "F8_E8M0")
+    )
+
+    if is_sidecar_output(output):
+        return _repack_sidecar(
+            sources=sources,
+            out_dir=output,
+            mode=mode,
+            hadamard=hadamard,
+            chunk_rows=chunk_rows,
+            scale_search=scale_search,
+            protected_layers=protected_layers,
+            protect_shared_expert=protect_shared_expert,
+            preserved_tensors=preserved_tensors,
+            workers=workers,
+            verbose=verbose,
+        )
+
+    spec = MODES[mode]
+    output.mkdir(parents=True, exist_ok=True)
+    _sync_non_safetensors_assets(source, output, symlink_unchanged_shards)
+
+    ple_by_name = {s.name: s for s in sources}
+    consumed_scales = {s.scale_name for s in sources if s.scale_name is not None}
+
+    total_rows = sum(s.rows for s in sources)
+    eff_workers = _resolve_worker_count(workers, total_rows, len(sources))
+    if verbose:
+        print(
+            f"Scanning {len(sources)} PLE shard(s) ({total_rows:,} rows) with {eff_workers} worker(s)...",
+            flush=True,
+        )
+
+    if eff_workers > 1:
+        with ProcessPoolExecutor(max_workers=eff_workers, initializer=_worker_init) as pool:
+            refs = list(pool.map(_source_reference_worker, [(s, mode, hadamard, chunk_rows) for s in sources]))
+    else:
+        refs = [_source_reference_worker((s, mode, hadamard, chunk_rows)) for s in sources]
+
+    prefix_max_ref: dict[str, float] = {}
+    for src, ref_val in zip(sources, refs):
+        prefix_max_ref[src.prefix] = max(prefix_max_ref.get(src.prefix, 0.0), ref_val)
+    prefix_global_scale = {prefix: global_scale_for(mode, r) for prefix, r in prefix_max_ref.items()}
+
+    shard_files = sorted(source.glob("*.safetensors"))
+    emitted_hadamard_prefixes: set[str] = set()
+    weight_map: dict[str, str] = {}
+    total_index_bytes = 0
+    symlinked_shards: list[str] = []
+    copied_shards: list[str] = []
+    repacked_shards: list[str] = []
+    tensor_entries: list[dict[str, Any]] = []
+    totals = {"logical_params": 0, "source_bytes": 0, "packed_bytes": 0}
+    completed_ple = 0
+
+    for src_shard in shard_files:
+        header, data_base = read_safetensors_header(src_shard)
+        tensor_names = [k for k in header if k != "__metadata__"]
+        shard_ple_sources = [ple_by_name[k] for k in tensor_names if k in ple_by_name]
+        shard_ple_sources.sort(key=lambda s: (s.prefix, -1 if s.shard is None else s.shard))
+        has_consumed_scale_only = any(k in consumed_scales for k in tensor_names)
+        dst_shard = output / src_shard.name
+
+        if not shard_ple_sources and not has_consumed_scale_only:
+            if symlink_unchanged_shards:
+                _replace_with_symlink(src_shard.resolve(), dst_shard)
+                symlinked_shards.append(src_shard.name)
+                action = "symlinked"
+            else:
+                _copy_file_atomic(src_shard, dst_shard)
+                copied_shards.append(src_shard.name)
+                action = "copied"
+            for t_name in tensor_names:
+                info = header[t_name]
+                b0, b1 = info["data_offsets"]
+                total_index_bytes += int(b1 - b0)
+                weight_map[t_name] = src_shard.name
+            if verbose:
+                print(f"[shard] {src_shard.name}: {action} ({len(tensor_names)} unchanged tensors)", flush=True)
+            continue
+
+        repacked_shards.append(src_shard.name)
+        kept_passthrough = [
+            t_name for t_name in tensor_names if t_name not in ple_by_name and t_name not in consumed_scales
+        ]
+        out_specs: list[tuple[str, str, list[int], int]] = []
+        for t_name in kept_passthrough:
+            info = header[t_name]
+            b0, b1 = info["data_offsets"]
+            out_specs.append((t_name, info["dtype"], list(info["shape"]), int(b1 - b0)))
+
+        hadamard_tensors_for_shard: list[tuple[str, bytes]] = []
+        for ple_src in shard_ple_sources:
+            wp = spec.padded(ple_src.width, hadamard)
+            base = ple_src.base_name
+            c_len = ple_src.rows * (wp // spec.cols_per_code_byte)
+            s_len = ple_src.rows * (wp // spec.group)
+            out_specs.append((f"{base}.{mode}_codes", "U8", [ple_src.rows, wp // spec.cols_per_code_byte], c_len))
+            out_specs.append((f"{base}.{mode}_scales", "F8_E4M3", [ple_src.rows, wp // spec.group], s_len))
+            out_specs.append((f"{base}.{mode}_global_scale", "F32", [1], 4))
+            if ple_src.prefix not in emitted_hadamard_prefixes:
+                emitted_hadamard_prefixes.add(ple_src.prefix)
+                h_name = f"{ple_src.prefix}.{mode}_hadamard"
+                out_specs.append((h_name, "I64", [1], 8))
+                hadamard_tensors_for_shard.append((h_name, np.array([hadamard], dtype=np.int64).tobytes()))
+
+        meta = dict(header.get("__metadata__") or {})
+        meta["format"] = meta.get("format", "pt")
+        meta["ple_format"] = spec.format_tag
+        meta["ple_hadamard"] = str(hadamard)
+        prefix_bytes, _ = format_safetensors_header(out_specs, meta)
+
+        tmp_shard = dst_shard.with_name(dst_shard.name + ".partial")
+        shard_hasher = hashlib.sha256()
+        hadamard_payload_map = dict(hadamard_tensors_for_shard)
+
+        shard_tasks = [
+            (ple_src, mode, prefix_global_scale[ple_src.prefix], hadamard, chunk_rows, scale_search)
+            for ple_src in shard_ple_sources
+        ]
+        shard_workers = _resolve_worker_count(
+            workers, sum(s.rows for s in shard_ple_sources), len(shard_ple_sources)
+        )
+
+        with tmp_shard.open("wb") as out_f:
+            out_f.write(prefix_bytes)
+            shard_hasher.update(prefix_bytes)
+
+            if kept_passthrough:
+                with src_shard.open("rb") as src_f:
+                    src_fd = src_f.fileno()
+                    for t_name in kept_passthrough:
+                        info = header[t_name]
+                        b0, b1 = info["data_offsets"]
+                        _copy_raw_tensor_stream(src_fd, data_base + int(b0), int(b1 - b0), out_f, shard_hasher)
+
+            def iter_shard_quantized() -> Iterator[tuple[PleSource, float, bytes, bytes]]:
+                if shard_workers > 1:
+                    with ProcessPoolExecutor(max_workers=shard_workers, initializer=_worker_init) as pool:
+                        for task, (c_bytes, s_bytes) in zip(
+                            shard_tasks, pool.map(_quantize_source_worker, shard_tasks)
+                        ):
+                            yield task[0], task[2], c_bytes, s_bytes
+                else:
+                    for task in shard_tasks:
+                        c_bytes, s_bytes = _quantize_source_worker(task)
+                        yield task[0], task[2], c_bytes, s_bytes
+
+            pending_shard_entries: list[dict[str, Any]] = []
+            for ple_src, g_scale, c_bytes, s_bytes in iter_shard_quantized():
+                completed_ple += 1
+                wp = spec.padded(ple_src.width, hadamard)
+                base = ple_src.base_name
+                g_bytes = np.array([g_scale], dtype=np.float32).tobytes()
+                for blob in (c_bytes, s_bytes, g_bytes):
+                    out_f.write(blob)
+                    shard_hasher.update(blob)
+                h_key = f"{ple_src.prefix}.{mode}_hadamard"
+                if h_key in hadamard_payload_map:
+                    h_blob = hadamard_payload_map.pop(h_key)
+                    out_f.write(h_blob)
+                    shard_hasher.update(h_blob)
+
+                packed = len(c_bytes) + len(s_bytes) + 4
+                source_bytes = ple_src.rows * ple_src.width * DTYPE_BYTES[ple_src.weight.info["dtype"]]
+                totals["logical_params"] += ple_src.rows * ple_src.width
+                totals["source_bytes"] += source_bytes
+                totals["packed_bytes"] += packed
+                pending_shard_entries.append(
+                    {
+                        "source_name": ple_src.name,
+                        "codes_name": f"{base}.{mode}_codes",
+                        "scales_name": f"{base}.{mode}_scales",
+                        "global_scale_name": f"{base}.{mode}_global_scale",
+                        "shard": ple_src.shard,
+                        "file": src_shard.name,
+                        "rows": ple_src.rows,
+                        "width": ple_src.width,
+                        "padded_width": wp,
+                        "global_scale": g_scale,
+                        "source_dtype": ple_src.weight.info["dtype"],
+                        "packed_bytes": packed,
+                    }
+                )
+                if verbose:
+                    print(
+                        f"[{completed_ple}/{len(sources)}] {ple_src.name} -> {src_shard.name} "
+                        f"({ple_src.rows}x{ple_src.width}, global={g_scale:.6g})",
+                        flush=True,
+                    )
+
+        os.replace(tmp_shard, dst_shard)
+        shard_size = dst_shard.stat().st_size
+        shard_digest = shard_hasher.hexdigest()
+        for entry in pending_shard_entries:
+            entry["bytes"] = shard_size
+            entry["sha256"] = shard_digest
+            tensor_entries.append(entry)
+
+        for t_name, _, _, byte_len in out_specs:
+            weight_map[t_name] = src_shard.name
+            total_index_bytes += byte_len
+
+    index_payload = {
+        "metadata": {
+            "total_size": total_index_bytes,
+            "ple_format": spec.format_tag,
+            "ple_packed_bytes": totals["packed_bytes"],
+        },
+        "weight_map": dict(sorted(weight_map.items())),
+    }
+    tmp_idx = output / "model.safetensors.index.json.partial"
+    tmp_idx.write_text(json.dumps(index_payload, indent=2) + "\n")
+    os.replace(tmp_idx, output / "model.safetensors.index.json")
+
+    tensor_entries.sort(key=lambda e: (e["source_name"].rsplit(".shard_", 1)[0], -1 if e["shard"] is None else e["shard"]))
+    params = totals["logical_params"]
+    manifest = {
+        "format": spec.format_tag,
+        "mode": mode,
+        "hadamard": hadamard,
+        "group_size": spec.group,
+        "codebook": {"lattice": "D4", "entries": CODEBOOK_ENTRIES, "sha256": codebook_sha256()}
+        if mode == "d4s4"
+        else None,
+        "backbone_shards": {
+            "unchanged_policy": "symlink" if symlink_unchanged_shards else "copy",
+            "symlinked": symlinked_shards,
+            "copied": copied_shards,
+            "repacked": repacked_shards,
+        },
+        "protection_policy": {
+            "protected_layers": protected_layers,
+            "protect_shared_expert": bool(protect_shared_expert),
+            "preserved_higher_precision_tensors": len(preserved_tensors),
+            "preserved_tensor_samples": preserved_tensors[:32],
+        },
+        "tensors": tensor_entries,
+        "stats": {
+            **totals,
+            "bits_per_weight": 8.0 * totals["packed_bytes"] / params,
+            "ratio_vs_fp8": params / totals["packed_bytes"],
+            "ratio_vs_bf16": 2.0 * params / totals["packed_bytes"],
+            "projected_qwen4_35b_resident_gib": projected_resident_gib(mode),
+        },
+    }
+    manifest_path = resolve_manifest_path(output)
+    tmp_manifest = output / (manifest_path.name + ".partial")
+    tmp_manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    os.replace(tmp_manifest, manifest_path)
     return manifest
 
 
@@ -715,14 +1218,20 @@ def load_packed(manifest_dir: Path, entry: dict[str, Any], verify: bool = True) 
     if verify and sha256_file(path) != entry["sha256"]:
         raise ValueError(f"{path}: SHA-256 mismatch")
     header, base = read_safetensors_header(path)
-    raw = path.read_bytes()
+    codes_key = entry.get("codes_name", "codes")
+    scales_key = entry.get("scales_name", "scales")
+    global_key = entry.get("global_scale_name", "global_scale")
 
-    def tensor(name: str, dtype: np.dtype) -> np.ndarray:
-        info = header[name]
-        b, e = info["data_offsets"]
-        return np.frombuffer(raw[base + b : base + e], dtype=dtype).reshape(info["shape"])
+    with path.open("rb") as f:
+        fd = f.fileno()
 
-    return tensor("codes", np.uint8), tensor("scales", np.uint8), float(tensor("global_scale", np.float32)[0])
+        def tensor(name: str, dtype: np.dtype) -> np.ndarray:
+            info = header[name]
+            b, e = info["data_offsets"]
+            raw = os.pread(fd, int(e - b), base + int(b))
+            return np.frombuffer(raw, dtype=dtype).reshape(info["shape"]).copy()
+
+        return tensor(codes_key, np.uint8), tensor(scales_key, np.uint8), float(tensor(global_key, np.float32)[0])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -755,14 +1264,16 @@ def golden_decode_bf16(mode: str, hadamard: int) -> bytes:
     spec = MODES[mode]
     wp = spec.padded(width, hadamard)
     r = np.arange(rows, dtype=np.uint32)[:, None]
-    codes = ((np.arange(wp // spec.cols_per_code_byte, dtype=np.uint32)[None, :] * 37 + r * 11 + 5) % 256).astype(np.uint8)
+    codes = ((np.arange(wp // spec.cols_per_code_byte, dtype=np.uint32)[None, :] * 37 + r * 11 + 5) % 256).astype(
+        np.uint8
+    )
     scales = ((np.arange(wp // spec.group, dtype=np.uint32)[None, :] * 13 + r * 7 + 40) % 120 + 1).astype(np.uint8)
     values = dequantize(mode, codes, scales, 0.0123, width, hadamard)
     return f32_to_bf16_bits(values).astype("<u2").tobytes()
 
 
 def write_synthetic_checkpoint(directory: Path, rows: int = 2048, width: int = 128) -> dict[str, np.ndarray]:
-    """Write a 2-shard Qwen4-style checkpoint (FP8+scale shard, BF16 shard)."""
+    """Write a Qwen4-style checkpoint with an unchanged backbone shard + a PLE shard."""
     prefix = "model.language_model.layers.2.ple.ple_embedding.ngram_embedding"
     x0 = heavy_tailed_table(rows, width, 40)
     x1 = heavy_tailed_table(rows, width, 41)
@@ -772,15 +1283,33 @@ def write_synthetic_checkpoint(directory: Path, rows: int = 2048, width: int = 1
     bf16 = f32_to_bf16_bits(x1)
     ref1 = (bf16.astype(np.uint32) << 16).view(np.float32)
     write_safetensors(
-        directory / "model-00001-of-00001.safetensors",
+        directory / "model-00001-of-00002.safetensors",
+        [
+            (
+                "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+                "BF16",
+                [4, 4],
+                np.ones(16, dtype=np.uint16).tobytes(),
+            ),
+            (
+                "model.language_model.layers.2.ple.key_proj.weight",
+                "BF16",
+                [4, 4],
+                np.zeros(16, dtype=np.uint16).tobytes(),
+            ),
+        ],
+        {"format": "pt"},
+    )
+    write_safetensors(
+        directory / "model-00002-of-00002.safetensors",
         [
             (f"{prefix}.shard_0.weight", "F8_E4M3", [rows, width], q0.tobytes()),
             (f"{prefix}.shard_0.weight_scale", "F32", [], np.array([fp8_scale], dtype=np.float32).tobytes()),
             (f"{prefix}.shard_1.weight", "BF16", [rows, width], bf16.tobytes()),
-            ("model.language_model.layers.2.ple.key_proj.weight", "BF16", [4, 4], np.zeros(16, dtype=np.uint16).tobytes()),
         ],
         {"format": "pt"},
     )
+    (directory / "config.json").write_text(json.dumps({"model_type": "qwen4_moe"}) + "\n")
     return {f"{prefix}.shard_0.weight": ref0, f"{prefix}.shard_1.weight": ref1}
 
 
@@ -802,7 +1331,16 @@ def self_test() -> dict[str, Any]:
         refs = write_synthetic_checkpoint(src)
         for mode, hadamard in (("d4s4", 64), ("d4s4", 0), ("nvfp4", 64)):
             out = root / f"out-{mode}-{hadamard}"
-            manifest = repack(src, out, mode=mode, hadamard=hadamard, chunk_rows=700, verbose=False)
+            manifest = repack(
+                src,
+                out,
+                mode=mode,
+                hadamard=hadamard,
+                chunk_rows=700,
+                protect_layers="0,1",
+                protect_shared_expert=True,
+                verbose=False,
+            )
             mdir = resolve_manifest_dir(out)
             cos, sq = [], []
             for entry in manifest["tensors"]:
@@ -835,11 +1373,46 @@ def self_test() -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--source", type=Path, help="Qwen4 checkpoint directory containing *.safetensors")
-    parser.add_argument("--output", type=Path, help="Destination root (manifest goes to OUTPUT/ple-d4s4/)")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Destination checkpoint directory (or OUTPUT/ple-d4s4 for standalone sidecar layout)",
+    )
     parser.add_argument("--mode", choices=sorted(MODES), default="d4s4")
     parser.add_argument("--hadamard", type=int, choices=(0, HADAMARD_BLOCK), default=HADAMARD_BLOCK)
     parser.add_argument("--chunk-rows", type=int, default=65536)
-    parser.add_argument("--scale-search", type=int, default=DEFAULT_SCALE_SEARCH, help="E4M3 scale-code search radius (d4s4)")
+    parser.add_argument(
+        "--scale-search",
+        type=int,
+        default=DEFAULT_SCALE_SEARCH,
+        help="E4M3 scale-code search radius (d4s4)",
+    )
+    backbone_group = parser.add_mutually_exclusive_group()
+    backbone_group.add_argument(
+        "--symlink-unchanged-shards",
+        dest="symlink_unchanged_shards",
+        action="store_true",
+        help="Symlink safetensors shards with zero quantized PLE tensors (default)",
+    )
+    backbone_group.add_argument(
+        "--copy-unchanged-shards",
+        dest="symlink_unchanged_shards",
+        action="store_false",
+        help="Copy unchanged safetensors shards instead of symlinking them",
+    )
+    parser.set_defaults(symlink_unchanged_shards=True)
+    parser.add_argument(
+        "--protect-layers",
+        type=str,
+        default="",
+        help="Comma-separated sensitive MoE/decoder layer indices to preserve in higher precision (e.g. 0,1,38,39)",
+    )
+    parser.add_argument(
+        "--protect-shared-expert",
+        action="store_true",
+        help="Record and preserve higher-precision shared_expert weights in mixed checkpoints",
+    )
+    parser.add_argument("--workers", type=int, default=0, help="Parallel worker processes (0 = auto)")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args(argv)
     if args.self_test:
@@ -851,10 +1424,28 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"source directory does not exist: {args.source}")
     if args.scale_search < 0:
         parser.error("--scale-search must be >= 0")
-    manifest = repack(args.source.resolve(), args.output.resolve(), args.mode, args.hadamard, args.chunk_rows, args.scale_search)
+    try:
+        protected_layers = parse_protect_layers(args.protect_layers)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    # Keep resolved source, but preserve output path without dereferencing non-existent leaf symlinks.
+    manifest = repack(
+        source=args.source.resolve(),
+        output=args.output.expanduser().absolute(),
+        mode=args.mode,
+        hadamard=args.hadamard,
+        chunk_rows=args.chunk_rows,
+        scale_search=args.scale_search,
+        symlink_unchanged_shards=args.symlink_unchanged_shards,
+        protect_layers=protected_layers,
+        protect_shared_expert=args.protect_shared_expert,
+        workers=args.workers,
+    )
     stats = manifest["stats"]
+    manifest_path = resolve_manifest_path(args.output.expanduser().absolute())
     print(
-        f"wrote {resolve_manifest_dir(args.output) / MANIFEST_NAME}: {len(manifest['tensors'])} tensors, "
+        f"wrote {manifest_path}: {len(manifest['tensors'])} tensors, "
         f"{stats['bits_per_weight']:.3f} bpw, {stats['ratio_vs_fp8']:.2f}x vs FP8, {stats['ratio_vs_bf16']:.2f}x vs BF16",
         flush=True,
     )

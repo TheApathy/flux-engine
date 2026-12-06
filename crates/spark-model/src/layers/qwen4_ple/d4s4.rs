@@ -50,10 +50,32 @@ pub const NVFP4_FORMAT: &str = "qwen4-ple-nvfp4-v1";
 pub const MANIFEST_DIR: &str = "ple-d4s4";
 /// Manifest file name inside [`MANIFEST_DIR`].
 pub const MANIFEST_FILE: &str = "manifest.json";
+/// Compiled CUDA module hosting [`D4S4_GATHER_KERNEL`].
+pub const D4S4_MODULE: &str = "qwen4_ple_d4s4";
 /// CUDA entry point that gathers and dequantizes D4S4 rows to BF16.
 pub const D4S4_GATHER_KERNEL: &str = "qwen4_ple_d4s4_gather_bf16";
 /// Warps per block of [`D4S4_GATHER_KERNEL`]; must match `D4S4_WARPS_PER_BLOCK` in the `.cu`.
 pub const D4S4_WARPS_PER_BLOCK: u32 = 4;
+/// Byte width of one D4S4 gather row index (`u32`).
+pub const D4S4_RESIDENT_SEL_BYTES: usize = std::mem::size_of::<u32>();
+
+/// Launch geometry `(grid, block)` of [`D4S4_GATHER_KERNEL`] for `n_rows` gathered rows
+/// of a D4S4 table with `padded_width` columns.
+///
+/// # Errors
+///
+/// Fails when `padded_width` is zero, not a multiple of [`D4S4_GROUP`], or `n_rows`
+/// exceeds `u32::MAX`.
+pub fn d4s4_launch_dims_for(padded_width: usize, n_rows: usize) -> Result<([u32; 3], [u32; 3])> {
+    ensure!(
+        padded_width > 0 && padded_width.is_multiple_of(D4S4_GROUP),
+        "D4S4 padded_width {padded_width} must be a positive multiple of {D4S4_GROUP}"
+    );
+    let groups = u32::try_from(padded_width / D4S4_GROUP).context("D4S4 group count fits u32")?;
+    let grid_x = u32::try_from(n_rows).context("gathered row count exceeds u32")?;
+    let grid_y = groups.div_ceil(D4S4_WARPS_PER_BLOCK);
+    Ok(([grid_x, grid_y, 1], [32 * D4S4_WARPS_PER_BLOCK, 1, 1]))
+}
 
 /// `1 / 8`, the normalization of `H_64`; a power of two, so multiplying by it is exact.
 const HADAMARD_NORM: f32 = 0.125;
@@ -790,6 +812,171 @@ impl PleD4s4Table {
         Ok(())
     }
 
+    /// Quantizes row-major `values` (`[rows, width]`) into a resident [`PleD4s4Table`].
+    ///
+    /// Uses the same D4 checkerboard codebook, optional Hadamard-64 rotation, E4M3FN
+    /// group scale search, and per-tensor `global_scale` contract as the Python repacker.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `rows == 0`, `width == 0`, `values.len() != rows * width`, or `values`
+    /// contains non-finite numbers.
+    pub fn quantize_d4s4_f32(
+        rows: usize,
+        width: usize,
+        rotation: PleRotation,
+        values: &[f32],
+    ) -> Result<Self> {
+        const RMS_FACTOR: f32 = 0.8;
+        const GUESS_CEILING: f32 = 288.0;
+        const E4M3_MAX_CODE: u8 = 126;
+
+        ensure!(
+            rows > 0 && width > 0,
+            "D4S4 table dimensions must be positive"
+        );
+        ensure!(
+            values.len() == rows.saturating_mul(width),
+            "values length {} != {rows} x {width}",
+            values.len()
+        );
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "D4S4 input contains non-finite values"
+        );
+
+        let padded_width = PleQuantMode::D4s4.padded_width(width, rotation);
+        let groups_per_row = padded_width / D4S4_GROUP;
+        let total_groups = rows * groups_per_row;
+        let mut rotated_groups = vec![[0.0f32; D4S4_GROUP]; total_groups];
+        let mut max_guess = 0.0f32;
+
+        for (r, row_vals) in values.chunks_exact(width).enumerate() {
+            for g in 0..groups_per_row {
+                let mut block = [0.0f32; D4S4_GROUP];
+                let base = g * D4S4_GROUP;
+                let valid = width.saturating_sub(base).min(D4S4_GROUP);
+                block[..valid].copy_from_slice(&row_vals[base..base + valid]);
+                if rotation == PleRotation::Hadamard64 {
+                    fwht64(&mut block);
+                    for v in &mut block {
+                        *v *= HADAMARD_NORM;
+                    }
+                }
+                let sq_sum: f64 = block.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+                let rms = (sq_sum / D4S4_GROUP as f64).sqrt() as f32;
+                let guess = rms * RMS_FACTOR;
+                if guess > max_guess {
+                    max_guess = guess;
+                }
+                rotated_groups[r * groups_per_row + g] = block;
+            }
+        }
+
+        let global_scale = if max_guess > 0.0 && max_guess.is_finite() {
+            max_guess / GUESS_CEILING
+        } else {
+            1.0
+        };
+
+        let pos_e4m3: [f32; 127] = std::array::from_fn(|code| e4m3_to_f32(code as u8));
+        let f32_to_e4m3_pos = |mag: f32| -> u8 {
+            if mag <= 0.0 {
+                return 1;
+            }
+            let mut idx = 0usize;
+            while idx < usize::from(E4M3_MAX_CODE) {
+                let mid = 0.5 * (pos_e4m3[idx] + pos_e4m3[idx + 1]);
+                if mag < mid || (mag == mid && idx.is_multiple_of(2)) {
+                    break;
+                }
+                idx += 1;
+            }
+            (idx as u8).clamp(1, E4M3_MAX_CODE)
+        };
+
+        let codebook = d4_codebook();
+        let vecs_per_group = D4S4_GROUP / D4_DIM;
+        let mut codes = Vec::with_capacity(total_groups * vecs_per_group);
+        let mut scales = Vec::with_capacity(total_groups);
+
+        for group in &rotated_groups {
+            let sq_sum: f64 = group.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+            if sq_sum == 0.0 {
+                codes.extend(std::iter::repeat_n(0u8, vecs_per_group));
+                scales.push(0u8);
+                continue;
+            }
+            let rms = (sq_sum / D4S4_GROUP as f64).sqrt() as f32;
+            let amax = group.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
+            let base_rms = i32::from(f32_to_e4m3_pos(rms * RMS_FACTOR / global_scale));
+            let base_amax = i32::from(f32_to_e4m3_pos(amax / (3.0 * global_scale)));
+
+            let mut best_err = f64::INFINITY;
+            let mut best_scale = 1u8;
+            let mut best_codes = [0u8; D4S4_GROUP / D4_DIM];
+
+            let eval_scale = |sc: u8| -> (f64, [u8; D4S4_GROUP / D4_DIM]) {
+                let s = e4m3_to_f32(sc) * global_scale;
+                let inv_s = 1.0f32 / s;
+                let mut g_codes = [0u8; D4S4_GROUP / D4_DIM];
+                let mut err = 0.0f64;
+                for (q, vec4) in group.chunks_exact(D4_DIM).enumerate() {
+                    let u = [
+                        vec4[0] * inv_s,
+                        vec4[1] * inv_s,
+                        vec4[2] * inv_s,
+                        vec4[3] * inv_s,
+                    ];
+                    let mut best_c = 0u8;
+                    let mut best_d = f32::INFINITY;
+                    for (ci, cw) in codebook.iter().enumerate() {
+                        let d0 = u[0] - f32::from(cw[0]);
+                        let d1 = u[1] - f32::from(cw[1]);
+                        let d2 = u[2] - f32::from(cw[2]);
+                        let d3 = u[3] - f32::from(cw[3]);
+                        let dist = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
+                        if dist < best_d {
+                            best_d = dist;
+                            best_c = ci as u8;
+                        }
+                    }
+                    g_codes[q] = best_c;
+                    let cw = codebook[usize::from(best_c)];
+                    for k in 0..D4_DIM {
+                        let diff = f64::from(cw[k]) * f64::from(s) - f64::from(vec4[k]);
+                        err += diff * diff;
+                    }
+                }
+                (err, g_codes)
+            };
+
+            for sign_bit in [0u8, 0x80u8] {
+                for cand in [base_rms - 1, base_rms, base_rms + 1, base_amax] {
+                    let sc = (cand.clamp(1, i32::from(E4M3_MAX_CODE)) as u8) | sign_bit;
+                    let (err, g_codes) = eval_scale(sc);
+                    if err < best_err {
+                        best_err = err;
+                        best_scale = sc;
+                        best_codes = g_codes;
+                    }
+                }
+            }
+
+            codes.extend_from_slice(&best_codes);
+            scales.push(best_scale);
+        }
+
+        Self::from_parts(
+            PleQuantMode::D4s4,
+            rotation,
+            width,
+            global_scale,
+            codes,
+            scales,
+        )
+    }
+
     /// Launch geometry `(grid, block)` of [`D4S4_GATHER_KERNEL`] for `n_rows` gathered rows.
     ///
     /// # Panics
@@ -802,10 +989,7 @@ impl PleD4s4Table {
             PleQuantMode::D4s4,
             "the gather kernel only decodes D4S4 tables"
         );
-        let groups = (self.padded_width / D4S4_GROUP) as u32;
-        let grid_x = u32::try_from(n_rows).expect("gathered row count fits u32");
-        let grid_y = groups.div_ceil(D4S4_WARPS_PER_BLOCK);
-        ([grid_x, grid_y, 1], [32 * D4S4_WARPS_PER_BLOCK, 1, 1])
+        d4s4_launch_dims_for(self.padded_width, n_rows).expect("valid D4S4 launch geometry")
     }
 }
 
