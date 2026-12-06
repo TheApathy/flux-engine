@@ -84,6 +84,132 @@ __device__ __forceinline__ void df2_sel_stage_gate(
     }
 }
 
+__device__ __forceinline__ void df2_sel_prefetch_row_l1(
+    const __nv_bfloat16* ptr,
+    int rank
+) {
+    const char* p = reinterpret_cast<const char*>(ptr);
+    const int nbytes = rank << 1;
+    #pragma unroll 4
+    for (int off = 0; off < nbytes; off += 128) {
+        asm volatile("prefetch.global.L1 [%0];" :: "l"(p + off));
+    }
+}
+
+__device__ __forceinline__ void df2_sel_prefetch_row_l2(
+    const __nv_bfloat16* ptr,
+    int rank
+) {
+    const char* p = reinterpret_cast<const char*>(ptr);
+    const int nbytes = rank << 1;
+    #pragma unroll 4
+    for (int off = 0; off < nbytes; off += 128) {
+        asm volatile("prefetch.global.L2 [%0];" :: "l"(p + off));
+    }
+}
+
+__device__ __forceinline__ void df2_sel_accum_u4(
+    float& acc,
+    const uint4& sv,
+    const float4& ga,
+    const float4& gb
+) {
+    const float2 s0 = df2_sel_u32_to_f32x2(sv.x);
+    const float2 s1 = df2_sel_u32_to_f32x2(sv.y);
+    const float2 s2 = df2_sel_u32_to_f32x2(sv.z);
+    const float2 s3 = df2_sel_u32_to_f32x2(sv.w);
+    acc = __fmaf_rn(ga.x, s0.x, acc);
+    acc = __fmaf_rn(ga.y, s0.y, acc);
+    acc = __fmaf_rn(ga.z, s1.x, acc);
+    acc = __fmaf_rn(ga.w, s1.y, acc);
+    acc = __fmaf_rn(gb.x, s2.x, acc);
+    acc = __fmaf_rn(gb.y, s2.y, acc);
+    acc = __fmaf_rn(gb.z, s3.x, acc);
+    acc = __fmaf_rn(gb.w, s3.y, acc);
+}
+
+__device__ __forceinline__ void df2_sel_accum_u2(
+    float& acc,
+    const uint2& sv,
+    const float4& ga
+) {
+    const float2 s0 = df2_sel_u32_to_f32x2(sv.x);
+    const float2 s1 = df2_sel_u32_to_f32x2(sv.y);
+    acc = __fmaf_rn(ga.x, s0.x, acc);
+    acc = __fmaf_rn(ga.y, s0.y, acc);
+    acc = __fmaf_rn(ga.z, s1.x, acc);
+    acc = __fmaf_rn(ga.w, s1.y, acc);
+}
+
+__device__ __forceinline__ float df2_sel_dot_staged_r260_pinned(
+    const float* __restrict__ s_gate,
+    const uint2* __restrict__ sr2,
+    const uint2& d0,
+    const uint2& d1,
+    const uint2& d2,
+    const uint2& d3,
+    const uint2& d4
+) {
+    const float4* g4 = reinterpret_cast<const float4*>(s_gate);
+    float acc = 0.0f;
+
+    df2_sel_accum_u2(acc, d0, g4[0]);
+    #pragma unroll 8
+    for (int i = 1; i < 16; ++i) df2_sel_accum_u2(acc, __ldg(&sr2[i]), g4[i]);
+
+    df2_sel_accum_u2(acc, d1, g4[16]);
+    #pragma unroll 8
+    for (int i = 17; i < 32; ++i) df2_sel_accum_u2(acc, __ldg(&sr2[i]), g4[i]);
+
+    df2_sel_accum_u2(acc, d2, g4[32]);
+    #pragma unroll 8
+    for (int i = 33; i < 48; ++i) df2_sel_accum_u2(acc, __ldg(&sr2[i]), g4[i]);
+
+    df2_sel_accum_u2(acc, d3, g4[48]);
+    #pragma unroll 8
+    for (int i = 49; i < 64; ++i) df2_sel_accum_u2(acc, __ldg(&sr2[i]), g4[i]);
+
+    df2_sel_accum_u2(acc, d4, g4[64]);
+    return acc;
+}
+
+__device__ __forceinline__ float df2_sel_dot_staged_r256_pinned(
+    const float* __restrict__ s_gate,
+    const uint4* __restrict__ sr4,
+    const uint4& c0,
+    const uint4& c1,
+    const uint4& c2,
+    const uint4& c3
+) {
+    const float4* g4 = reinterpret_cast<const float4*>(s_gate);
+    float acc = 0.0f;
+
+    df2_sel_accum_u4(acc, c0, g4[0], g4[1]);
+    #pragma unroll
+    for (int i = 1; i < 8; ++i) {
+        df2_sel_accum_u4(acc, __ldg(&sr4[i]), g4[(i << 1) + 0], g4[(i << 1) + 1]);
+    }
+
+    df2_sel_accum_u4(acc, c1, g4[16], g4[17]);
+    #pragma unroll
+    for (int i = 9; i < 16; ++i) {
+        df2_sel_accum_u4(acc, __ldg(&sr4[i]), g4[(i << 1) + 0], g4[(i << 1) + 1]);
+    }
+
+    df2_sel_accum_u4(acc, c2, g4[32], g4[33]);
+    #pragma unroll
+    for (int i = 17; i < 24; ++i) {
+        df2_sel_accum_u4(acc, __ldg(&sr4[i]), g4[(i << 1) + 0], g4[(i << 1) + 1]);
+    }
+
+    df2_sel_accum_u4(acc, c3, g4[48], g4[49]);
+    #pragma unroll
+    for (int i = 25; i < 32; ++i) {
+        df2_sel_accum_u4(acc, __ldg(&sr4[i]), g4[(i << 1) + 0], g4[(i << 1) + 1]);
+    }
+    return acc;
+}
+
 __device__ __forceinline__ float df2_sel_dot_staged(
     const float* __restrict__ s_gate,
     const __nv_bfloat16* __restrict__ sr,
@@ -94,23 +220,9 @@ __device__ __forceinline__ float df2_sel_dot_staged(
         const uint4* sr4 = reinterpret_cast<const uint4*>(sr);
         const float4* g4 = reinterpret_cast<const float4*>(s_gate);
         const int vec8 = rank >> 3;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int i = 0; i < vec8; ++i) {
-            const uint4 sv = __ldg(&sr4[i]);
-            const float4 ga = g4[(i << 1) + 0];
-            const float4 gb = g4[(i << 1) + 1];
-            const float2 s0 = df2_sel_u32_to_f32x2(sv.x);
-            const float2 s1 = df2_sel_u32_to_f32x2(sv.y);
-            const float2 s2 = df2_sel_u32_to_f32x2(sv.z);
-            const float2 s3 = df2_sel_u32_to_f32x2(sv.w);
-            acc = __fmaf_rn(ga.x, s0.x, acc);
-            acc = __fmaf_rn(ga.y, s0.y, acc);
-            acc = __fmaf_rn(ga.z, s1.x, acc);
-            acc = __fmaf_rn(ga.w, s1.y, acc);
-            acc = __fmaf_rn(gb.x, s2.x, acc);
-            acc = __fmaf_rn(gb.y, s2.y, acc);
-            acc = __fmaf_rn(gb.z, s3.x, acc);
-            acc = __fmaf_rn(gb.w, s3.y, acc);
+            df2_sel_accum_u4(acc, __ldg(&sr4[i]), g4[(i << 1) + 0], g4[(i << 1) + 1]);
         }
     } else if (((rank & 3) == 0) && (((uintptr_t)sr & 7u) == 0u)) {
         const uint2* sr2 = reinterpret_cast<const uint2*>(sr);
@@ -147,52 +259,85 @@ extern "C" __global__ void dflash2_selector_walk(
     int rank
 ) {
     __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
-    __shared__ float s_score[DF2_TOPK];
-    __shared__ unsigned int s_prev;
-
     const unsigned int k = threadIdx.x;   // one thread per candidate
+    if (k >= DF2_TOPK) return;
 
-    if (k == 0) s_prev = anchor_id;
-    __syncthreads();
+    const unsigned int WMASK = 0xFFFFu;
+    unsigned int prev_tok = anchor_id;
+
+    if (rank > 0) {
+        const int pf_limit = (gamma < 16) ? gamma : 16;
+        for (int t_pf = 1; t_pf < pf_limit; ++t_pf) {
+            const unsigned int pf_cand = __ldg(&candidates[(size_t)t_pf * DF2_TOPK + k]);
+            df2_sel_prefetch_row_l2(succ + (size_t)pf_cand * (size_t)rank, rank);
+        }
+    }
 
     for (int t = 0; t < gamma; ++t) {
-        const __nv_bfloat16* pr = pred + (size_t)s_prev * (size_t)rank;
+        const __nv_bfloat16* pr = pred + (size_t)prev_tok * (size_t)rank;
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
+
+        const unsigned int cand = __ldg(&candidates[(size_t)t * DF2_TOPK + k]);
+        const float u_val = __ldg(&unary[(size_t)t * DF2_TOPK + k]);
+        const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+        const bool r256_aligned = (rank == 256) && (((uintptr_t)sr & 15u) == 0u);
+        const bool r260_aligned = (rank == 260) && (((uintptr_t)sr & 7u) == 0u);
+        uint4 c0 = {0, 0, 0, 0}, c1 = {0, 0, 0, 0}, c2 = {0, 0, 0, 0}, c3 = {0, 0, 0, 0};
+        uint2 d4 = {0, 0};
+        if (r256_aligned) {
+            const uint4* sr4 = reinterpret_cast<const uint4*>(sr);
+            c0 = __ldg(&sr4[0]);
+            c1 = __ldg(&sr4[8]);
+            c2 = __ldg(&sr4[16]);
+            c3 = __ldg(&sr4[24]);
+        } else if (r260_aligned) {
+            const uint2* sr2 = reinterpret_cast<const uint2*>(sr);
+            const uint2 d0 = __ldg(&sr2[0]);
+            const uint2 d1 = __ldg(&sr2[16]);
+            const uint2 d2 = __ldg(&sr2[32]);
+            const uint2 d3 = __ldg(&sr2[48]);
+            d4 = __ldg(&sr2[64]);
+            c0.x = d0.x; c0.y = d0.y;
+            c1.x = d1.x; c1.y = d1.y;
+            c2.x = d2.x; c2.y = d2.y;
+            c3.x = d3.x; c3.y = d3.y;
+        } else if (rank > 0) {
+            df2_sel_prefetch_row_l1(sr, rank);
+        }
 
         float acc = 0.0f;
         if (rank > 0 && rank <= DF2_GATE_SMEM_MAX) {
             df2_sel_stage_gate<DF2_TOPK>(s_gate, pr, hr, rank, k);
-            __syncthreads();
-            if (k < DF2_TOPK) {
-                const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
-                const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+            __syncwarp(WMASK);
+            if (r256_aligned) {
+                acc = df2_sel_dot_staged_r256_pinned(s_gate, reinterpret_cast<const uint4*>(sr), c0, c1, c2, c3);
+            } else if (r260_aligned) {
+                acc = df2_sel_dot_staged_r260_pinned(
+                    s_gate, reinterpret_cast<const uint2*>(sr),
+                    make_uint2(c0.x, c0.y), make_uint2(c1.x, c1.y),
+                    make_uint2(c2.x, c2.y), make_uint2(c3.x, c3.y), d4);
+            } else {
                 acc = df2_sel_dot_staged(s_gate, sr, rank);
-                s_score[k] = unary[(size_t)t * DF2_TOPK + k] + acc;
             }
-        } else if (k < DF2_TOPK) {
-            const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
-            const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+        } else {
             for (int r = 0; r < rank; ++r) {
                 acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
                      * __bfloat162float(sr[r]);
             }
-            s_score[k] = unary[(size_t)t * DF2_TOPK + k] + acc;
         }
-        __syncthreads();
+        const float my_score = u_val + acc;
 
-        if (k == 0) {
-            float best = s_score[0];
-            int best_k = 0;
-            #pragma unroll
-            for (int j = 1; j < DF2_TOPK; ++j) {
-                if (s_score[j] > best) { best = s_score[j]; best_k = j; }
-            }
-            const unsigned int chosen =
-                candidates[(size_t)t * DF2_TOPK + best_k];
-            path[t] = chosen;
-            s_prev = chosen;
+        float best = __shfl_sync(WMASK, my_score, 0);
+        int best_k = 0;
+        #pragma unroll
+        for (int j = 1; j < DF2_TOPK; ++j) {
+            const float sj = __shfl_sync(WMASK, my_score, j);
+            if (sj > best) { best = sj; best_k = j; }
         }
-        __syncthreads();
+        prev_tok = __shfl_sync(WMASK, cand, best_k);
+        if (k == 0u) {
+            path[t] = prev_tok;
+        }
     }
 }
 
@@ -227,47 +372,104 @@ extern "C" __global__ void dflash2_selector_walk_probabilistic(
     int rank
 ) {
     __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
-    __shared__ float s_score[DF2_TOPK];
     __shared__ float s_probability[DF2_TOPK];
-    __shared__ float s_max;
-    __shared__ float s_sum;
     __shared__ int s_order[DF2_TOPK];
-    __shared__ int s_order_count;
-    __shared__ unsigned int s_keep_mask;
-    __shared__ unsigned int s_prev;
+    __shared__ float s_uniforms[32];
+    __shared__ unsigned int s_mod_ids[32];
+    __shared__ float s_mod_vals[32];
 
     const unsigned int k = threadIdx.x;
-    if (k == 0) s_prev = anchor_id;
-    __syncthreads();
+    if (k >= DF2_TOPK) return;
 
+    const unsigned int WMASK = 0xFFFFu;
+    unsigned int prev_tok = anchor_id;
+
+    if ((int)k < gamma && k < 32u) {
+        s_uniforms[k] = __ldg(&uniforms[k]);
+    }
+    if ((int)(k + 16u) < gamma && (k + 16u) < 32u) {
+        s_uniforms[k + 16u] = __ldg(&uniforms[k + 16u]);
+    }
+    const bool cached_mods = (q_modifier_count >= 0 && q_modifier_count <= 32);
+    if (cached_mods) {
+        if ((int)k < q_modifier_count) {
+            s_mod_ids[k] = __ldg(&q_modifier_token_ids[k]);
+            s_mod_vals[k] = __ldg(&q_modifier_values[k]);
+        }
+        if ((int)(k + 16u) < q_modifier_count) {
+            s_mod_ids[k + 16u] = __ldg(&q_modifier_token_ids[k + 16u]);
+            s_mod_vals[k + 16u] = __ldg(&q_modifier_values[k + 16u]);
+        }
+    }
+    if (rank > 0) {
+        const int pf_limit = (gamma < 16) ? gamma : 16;
+        for (int t_pf = 1; t_pf < pf_limit; ++t_pf) {
+            const unsigned int pf_cand = __ldg(&candidates[(size_t)t_pf * DF2_TOPK + k]);
+            df2_sel_prefetch_row_l2(succ + (size_t)pf_cand * (size_t)rank, rank);
+        }
+    }
+    __syncwarp(WMASK);
+
+    const bool staged = (rank > 0 && rank <= DF2_GATE_SMEM_MAX);
     for (int t = 0; t < gamma; ++t) {
-        const __nv_bfloat16* pr = pred + (size_t)s_prev * (size_t)rank;
+        const __nv_bfloat16* pr = pred + (size_t)prev_tok * (size_t)rank;
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
-        const bool staged = (rank > 0 && rank <= DF2_GATE_SMEM_MAX);
+
+        const unsigned int cand = __ldg(&candidates[(size_t)t * DF2_TOPK + k]);
+        const float u_val = __ldg(&unary[(size_t)t * DF2_TOPK + k]);
+        const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+        const bool r256_aligned = (rank == 256) && (((uintptr_t)sr & 15u) == 0u);
+        const bool r260_aligned = (rank == 260) && (((uintptr_t)sr & 7u) == 0u);
+        uint4 c0 = {0, 0, 0, 0}, c1 = {0, 0, 0, 0}, c2 = {0, 0, 0, 0}, c3 = {0, 0, 0, 0};
+        uint2 d4 = {0, 0};
+        if (r256_aligned) {
+            const uint4* sr4 = reinterpret_cast<const uint4*>(sr);
+            c0 = __ldg(&sr4[0]);
+            c1 = __ldg(&sr4[8]);
+            c2 = __ldg(&sr4[16]);
+            c3 = __ldg(&sr4[24]);
+        } else if (r260_aligned) {
+            const uint2* sr2 = reinterpret_cast<const uint2*>(sr);
+            const uint2 d0 = __ldg(&sr2[0]);
+            const uint2 d1 = __ldg(&sr2[16]);
+            const uint2 d2 = __ldg(&sr2[32]);
+            const uint2 d3 = __ldg(&sr2[48]);
+            d4 = __ldg(&sr2[64]);
+            c0.x = d0.x; c0.y = d0.y;
+            c1.x = d1.x; c1.y = d1.y;
+            c2.x = d2.x; c2.y = d2.y;
+            c3.x = d3.x; c3.y = d3.y;
+        } else if (rank > 0) {
+            df2_sel_prefetch_row_l1(sr, rank);
+        }
+
+        float acc = 0.0f;
         if (staged) {
             df2_sel_stage_gate<DF2_TOPK>(s_gate, pr, hr, rank, k);
-            __syncthreads();
-        }
-        if (k < DF2_TOPK) {
-            const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
-            const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
-            float acc = 0.0f;
-            if (staged) {
-                acc = df2_sel_dot_staged(s_gate, sr, rank);
+            __syncwarp(WMASK);
+            if (r256_aligned) {
+                acc = df2_sel_dot_staged_r256_pinned(s_gate, reinterpret_cast<const uint4*>(sr), c0, c1, c2, c3);
+            } else if (r260_aligned) {
+                acc = df2_sel_dot_staged_r260_pinned(
+                    s_gate, reinterpret_cast<const uint2*>(sr),
+                    make_uint2(c0.x, c0.y), make_uint2(c1.x, c1.y),
+                    make_uint2(c2.x, c2.y), make_uint2(c3.x, c3.y), d4);
             } else {
-                for (int r = 0; r < rank; ++r) {
-                    acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
-                         * __bfloat162float(sr[r]);
-                }
+                acc = df2_sel_dot_staged(s_gate, sr, rank);
             }
-            float score = unary[(size_t)t * DF2_TOPK + k] + acc;
-            bool hard_masked = false;
-            // Preserve request order: duplicate logit_bias entries use the same
-            // sequential f32 addition semantics as the target sampler. Internal
-            // negative-infinity entries are hard masks and dominate every bias.
+        } else {
+            for (int r = 0; r < rank; ++r) {
+                acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
+                     * __bfloat162float(sr[r]);
+            }
+        }
+
+        float score = u_val + acc;
+        bool hard_masked = false;
+        if (cached_mods) {
             for (int modifier = 0; modifier < q_modifier_count; ++modifier) {
-                if (q_modifier_token_ids[modifier] == cand) {
-                    const float value = q_modifier_values[modifier];
+                if (s_mod_ids[modifier] == cand) {
+                    const float value = s_mod_vals[modifier];
                     if (isinf(value) && value < 0.0f) {
                         hard_masked = true;
                     } else {
@@ -275,140 +477,122 @@ extern "C" __global__ void dflash2_selector_walk_probabilistic(
                     }
                 }
             }
-            s_score[k] = hard_masked ? -INFINITY : score;
-            q_candidates[(size_t)t * DF2_TOPK + k] = cand;
-        }
-        __syncthreads();
-
-        // Establish one deterministic score order for top-k and top-p:
-        // score descending, then token id ascending. Candidate output remains
-        // in its original raw-top16 order; zero q records every filtered slot.
-        if (k == 0) {
-            unsigned int ordered_mask = 0u;
-            int count = 0;
-            #pragma unroll
-            for (int rank_index = 0; rank_index < DF2_TOPK; ++rank_index) {
-                int best = -1;
-                #pragma unroll
-                for (int j = 0; j < DF2_TOPK; ++j) {
-                    if ((ordered_mask & (1u << j)) != 0u || !isfinite(s_score[j])) continue;
-                    if (best < 0 || s_score[j] > s_score[best] ||
-                        (s_score[j] == s_score[best] &&
-                         candidates[(size_t)t * DF2_TOPK + j] <
-                             candidates[(size_t)t * DF2_TOPK + best])) {
-                        best = j;
+        } else {
+            for (int modifier = 0; modifier < q_modifier_count; ++modifier) {
+                if (__ldg(&q_modifier_token_ids[modifier]) == cand) {
+                    const float value = __ldg(&q_modifier_values[modifier]);
+                    if (isinf(value) && value < 0.0f) {
+                        hard_masked = true;
+                    } else {
+                        score += value;
                     }
                 }
-                if (best < 0) break;
-                s_order[count++] = best;
-                ordered_mask |= 1u << best;
-            }
-            s_order_count = count;
-            if (count == 0) {
-                s_max = nanf("");
-                s_keep_mask = 0u;
-            } else {
-                s_max = s_score[s_order[0]];
-                const unsigned int limit =
-                    top_k == 0u ? (unsigned int)count : min(top_k, (unsigned int)count);
-                unsigned int keep_mask = 0u;
-                for (unsigned int rank_index = 0; rank_index < limit; ++rank_index) {
-                    keep_mask |= 1u << s_order[rank_index];
-                }
-                s_keep_mask = keep_mask;
             }
         }
-        __syncthreads();
+        const float final_score = hard_masked ? -INFINITY : score;
+        q_candidates[(size_t)t * DF2_TOPK + k] = cand;
 
-        if (k < DF2_TOPK) {
-            s_probability[k] = (s_keep_mask & (1u << k)) != 0u
-                ? expf((s_score[k] - s_max) / temperature)
-                : 0.0f;
-        }
-        __syncthreads();
+        const bool my_finite = isfinite(final_score);
+        const unsigned int finite_mask = __ballot_sync(WMASK, my_finite);
+        const int finite_cnt = __popc(finite_mask);
 
-        if (k == 0 && s_order_count > 0) {
-            unsigned int keep_mask = s_keep_mask;
-            const float min_weight = min_p * s_probability[s_order[0]];
-            #pragma unroll
-            for (int rank_index = 0; rank_index < DF2_TOPK; ++rank_index) {
-                if (rank_index >= s_order_count) break;
-                const int index = s_order[rank_index];
-                if ((keep_mask & (1u << index)) != 0u &&
-                    s_probability[index] < min_weight) {
-                    keep_mask &= ~(1u << index);
+        int my_rank = 0;
+        #pragma unroll
+        for (int j = 0; j < DF2_TOPK; ++j) {
+            const float sj = __shfl_sync(WMASK, final_score, j);
+            const unsigned int cj = __shfl_sync(WMASK, cand, j);
+            if (((finite_mask & (1u << j)) != 0u) && my_finite && (j != (int)k)) {
+                if (sj > final_score ||
+                    (sj == final_score && (cj < cand || (cj == cand && j < (int)k)))) {
+                    ++my_rank;
                 }
             }
+        }
 
+        float raw_prob = 0.0f;
+        bool kept_minp = false;
+        if (finite_cnt > 0) {
+            const unsigned int top0_mask = __ballot_sync(WMASK, my_finite && (my_rank == 0));
+            const int top0_lane = __ffs(top0_mask) - 1;
+            const float max_score = __shfl_sync(WMASK, final_score, top0_lane);
+            const unsigned int limit =
+                (top_k == 0u) ? (unsigned int)finite_cnt : min(top_k, (unsigned int)finite_cnt);
+            const bool in_topk = my_finite && ((unsigned int)my_rank < limit);
+            raw_prob = in_topk ? expf((final_score - max_score) / temperature) : 0.0f;
+            const float top0_prob = __shfl_sync(WMASK, raw_prob, top0_lane);
+            const float min_weight = min_p * top0_prob;
+            kept_minp = in_topk && !(raw_prob < min_weight);
+        }
+        unsigned int keep_mask = __ballot_sync(WMASK, kept_minp);
+
+        if (my_finite) {
+            s_order[my_rank] = (int)k;
+            s_probability[my_rank] = kept_minp ? raw_prob : 0.0f;
+        }
+        __syncwarp(WMASK);
+
+        float k0_final_sum = nanf("");
+        if (finite_cnt > 0 && k == 0u) {
             float pre_top_p_sum = 0.0f;
             #pragma unroll
-            for (int rank_index = 0; rank_index < DF2_TOPK; ++rank_index) {
-                if (rank_index >= s_order_count) break;
-                const int index = s_order[rank_index];
-                if ((keep_mask & (1u << index)) != 0u) {
-                    pre_top_p_sum += s_probability[index];
-                }
+            for (int ri = 0; ri < DF2_TOPK; ++ri) {
+                if (ri < finite_cnt) pre_top_p_sum += s_probability[ri];
             }
             if (top_p < 1.0f) {
                 float cumulative = 0.0f;
                 unsigned int nucleus_mask = 0u;
-                #pragma unroll
-                for (int rank_index = 0; rank_index < DF2_TOPK; ++rank_index) {
-                    if (rank_index >= s_order_count) break;
-                    const int index = s_order[rank_index];
-                    if ((keep_mask & (1u << index)) == 0u) continue;
-                    nucleus_mask |= 1u << index;
-                    cumulative += s_probability[index] / pre_top_p_sum;
+                #pragma unroll 1
+                for (int ri = 0; ri < finite_cnt; ++ri) {
+                    const float p_ri = s_probability[ri];
+                    if (p_ri == 0.0f && ((keep_mask & (1u << s_order[ri])) == 0u)) continue;
+                    const int idx = s_order[ri];
+                    if ((keep_mask & (1u << idx)) == 0u) continue;
+                    nucleus_mask |= 1u << idx;
+                    cumulative += p_ri / pre_top_p_sum;
                     if (cumulative >= top_p) break;
                 }
                 keep_mask = nucleus_mask;
-            }
-            s_keep_mask = keep_mask;
-
-            float final_sum = 0.0f;
-            #pragma unroll
-            for (int rank_index = 0; rank_index < DF2_TOPK; ++rank_index) {
-                if (rank_index >= s_order_count) break;
-                const int index = s_order[rank_index];
-                if ((keep_mask & (1u << index)) != 0u) {
-                    final_sum += s_probability[index];
+                float final_sum = 0.0f;
+                #pragma unroll
+                for (int ri = 0; ri < DF2_TOPK; ++ri) {
+                    if (ri >= finite_cnt) break;
+                    const int idx = s_order[ri];
+                    if ((keep_mask & (1u << idx)) != 0u) {
+                        final_sum += s_probability[ri];
+                    }
                 }
+                k0_final_sum = final_sum;
+            } else {
+                k0_final_sum = pre_top_p_sum;
             }
-            s_sum = final_sum;
-        } else if (k == 0) {
-            s_sum = nanf("");
         }
-        __syncthreads();
+        keep_mask = __shfl_sync(WMASK, keep_mask, 0);
+        const float final_sum = __shfl_sync(WMASK, k0_final_sum, 0);
 
-        if (k < DF2_TOPK) {
-            s_probability[k] = (s_keep_mask & (1u << k)) != 0u
-                ? s_probability[k] / s_sum
-                : (s_order_count > 0 ? 0.0f : nanf(""));
-            q_probabilities[(size_t)t * DF2_TOPK + k] = s_probability[k];
-        }
-        __syncthreads();
+        const float post_prob = ((keep_mask & (1u << k)) != 0u)
+            ? (raw_prob / final_sum)
+            : (finite_cnt > 0 ? 0.0f : nanf(""));
+        q_probabilities[(size_t)t * DF2_TOPK + k] = post_prob;
 
-        if (k == 0) {
-            const float uniform = uniforms[t];
-            float cumulative = 0.0f;
-            int selected = 0;
-            int last_nonzero = 0;
-            #pragma unroll
-            for (int j = 0; j < DF2_TOPK; ++j) {
-                if (s_probability[j] > 0.0f) last_nonzero = j;
-                cumulative += s_probability[j];
-                if (cumulative > uniform) {
-                    selected = j;
-                    break;
-                }
-                selected = last_nonzero;
+        const float uniform = (t < 32) ? s_uniforms[t] : __ldg(&uniforms[t]);
+        float cumulative = 0.0f;
+        int selected = 0;
+        int last_nonzero = 0;
+        #pragma unroll
+        for (int j = 0; j < DF2_TOPK; ++j) {
+            const float pj = __shfl_sync(WMASK, post_prob, j);
+            if (pj > 0.0f) last_nonzero = j;
+            cumulative += pj;
+            if (cumulative > uniform) {
+                selected = j;
+                break;
             }
-            const unsigned int chosen =
-                candidates[(size_t)t * DF2_TOPK + selected];
-            path[t] = chosen;
-            s_prev = chosen;
+            selected = last_nonzero;
         }
-        __syncthreads();
+        prev_tok = __shfl_sync(WMASK, cand, selected);
+        if (k == 0u) {
+            path[t] = prev_tok;
+        }
     }
 }
 
@@ -438,52 +622,85 @@ extern "C" __global__ void dflash2_selector_walk_batched(
     const unsigned int anchor_id = anchor_ids[b];
 
     __shared__ __align__(16) float s_gate[DF2_GATE_SMEM_MAX];
-    __shared__ float s_score[DF2_TOPK];
-    __shared__ unsigned int s_prev;
-
     const unsigned int k = threadIdx.x;   // one thread per candidate
+    if (k >= DF2_TOPK) return;
 
-    if (k == 0) s_prev = anchor_id;
-    __syncthreads();
+    const unsigned int WMASK = 0xFFFFu;
+    unsigned int prev_tok = anchor_id;
+
+    if (rank > 0) {
+        const int pf_limit = (gamma < 16) ? gamma : 16;
+        for (int t_pf = 1; t_pf < pf_limit; ++t_pf) {
+            const unsigned int pf_cand = __ldg(&candidates[(size_t)t_pf * DF2_TOPK + k]);
+            df2_sel_prefetch_row_l2(succ + (size_t)pf_cand * (size_t)rank, rank);
+        }
+    }
 
     for (int t = 0; t < gamma; ++t) {
-        const __nv_bfloat16* pr = pred + (size_t)s_prev * (size_t)rank;
+        const __nv_bfloat16* pr = pred + (size_t)prev_tok * (size_t)rank;
         const __nv_bfloat16* hr = hidden + (size_t)t * (size_t)rank;
+
+        const unsigned int cand = __ldg(&candidates[(size_t)t * DF2_TOPK + k]);
+        const float u_val = __ldg(&unary[(size_t)t * DF2_TOPK + k]);
+        const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+        const bool r256_aligned = (rank == 256) && (((uintptr_t)sr & 15u) == 0u);
+        const bool r260_aligned = (rank == 260) && (((uintptr_t)sr & 7u) == 0u);
+        uint4 c0 = {0, 0, 0, 0}, c1 = {0, 0, 0, 0}, c2 = {0, 0, 0, 0}, c3 = {0, 0, 0, 0};
+        uint2 d4 = {0, 0};
+        if (r256_aligned) {
+            const uint4* sr4 = reinterpret_cast<const uint4*>(sr);
+            c0 = __ldg(&sr4[0]);
+            c1 = __ldg(&sr4[8]);
+            c2 = __ldg(&sr4[16]);
+            c3 = __ldg(&sr4[24]);
+        } else if (r260_aligned) {
+            const uint2* sr2 = reinterpret_cast<const uint2*>(sr);
+            const uint2 d0 = __ldg(&sr2[0]);
+            const uint2 d1 = __ldg(&sr2[16]);
+            const uint2 d2 = __ldg(&sr2[32]);
+            const uint2 d3 = __ldg(&sr2[48]);
+            d4 = __ldg(&sr2[64]);
+            c0.x = d0.x; c0.y = d0.y;
+            c1.x = d1.x; c1.y = d1.y;
+            c2.x = d2.x; c2.y = d2.y;
+            c3.x = d3.x; c3.y = d3.y;
+        } else if (rank > 0) {
+            df2_sel_prefetch_row_l1(sr, rank);
+        }
 
         float acc = 0.0f;
         if (rank > 0 && rank <= DF2_GATE_SMEM_MAX) {
             df2_sel_stage_gate<DF2_TOPK>(s_gate, pr, hr, rank, k);
-            __syncthreads();
-            if (k < DF2_TOPK) {
-                const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
-                const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+            __syncwarp(WMASK);
+            if (r256_aligned) {
+                acc = df2_sel_dot_staged_r256_pinned(s_gate, reinterpret_cast<const uint4*>(sr), c0, c1, c2, c3);
+            } else if (r260_aligned) {
+                acc = df2_sel_dot_staged_r260_pinned(
+                    s_gate, reinterpret_cast<const uint2*>(sr),
+                    make_uint2(c0.x, c0.y), make_uint2(c1.x, c1.y),
+                    make_uint2(c2.x, c2.y), make_uint2(c3.x, c3.y), d4);
+            } else {
                 acc = df2_sel_dot_staged(s_gate, sr, rank);
-                s_score[k] = unary[(size_t)t * DF2_TOPK + k] + acc;
             }
-        } else if (k < DF2_TOPK) {
-            const unsigned int cand = candidates[(size_t)t * DF2_TOPK + k];
-            const __nv_bfloat16* sr = succ + (size_t)cand * (size_t)rank;
+        } else {
             for (int r = 0; r < rank; ++r) {
                 acc += __bfloat162float(pr[r]) * __bfloat162float(hr[r])
                      * __bfloat162float(sr[r]);
             }
-            s_score[k] = unary[(size_t)t * DF2_TOPK + k] + acc;
         }
-        __syncthreads();
+        const float my_score = u_val + acc;
 
-        if (k == 0) {
-            float best = s_score[0];
-            int best_k = 0;
-            #pragma unroll
-            for (int j = 1; j < DF2_TOPK; ++j) {
-                if (s_score[j] > best) { best = s_score[j]; best_k = j; }
-            }
-            const unsigned int chosen =
-                candidates[(size_t)t * DF2_TOPK + best_k];
-            path[t] = chosen;
-            s_prev = chosen;
+        float best = __shfl_sync(WMASK, my_score, 0);
+        int best_k = 0;
+        #pragma unroll
+        for (int j = 1; j < DF2_TOPK; ++j) {
+            const float sj = __shfl_sync(WMASK, my_score, j);
+            if (sj > best) { best = sj; best_k = j; }
         }
-        __syncthreads();
+        prev_tok = __shfl_sync(WMASK, cand, best_k);
+        if (k == 0u) {
+            path[t] = prev_tok;
+        }
     }
 }
 
