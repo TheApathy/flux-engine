@@ -685,6 +685,18 @@ impl TransformerModel {
                         effective_seq_len_start,
                     } => (proc_start, proc_count, effective_seq_len_start),
                     proc_range::ProcRange::EarlyReturn(ptr) => {
+                        if is_last_chunk {
+                            if let Some(ticket) = lineage_ticket.take() {
+                                crate::layers::qwen4_prefill_moe::attn16::commit_fast_lineage(
+                                    &mut seq.qwen4_prefill_lineage,
+                                    ticket,
+                                    tokens,
+                                    chunk_start,
+                                    chunk_end,
+                                )?;
+                            }
+                            return Ok(ptr);
+                        }
                         if marconi_fast_cont_base && let Some(ticket) = lineage_ticket.take() {
                             self.upload_marconi_prefix_blocks_for_early_return(
                                 seq, total, bs, stream,

@@ -583,7 +583,9 @@ impl BufferSizes {
                     == Some("1")
             {
                 mul!(
-                    mm.min(8256).max(qwen4_cross_seq_rows).max(decode_meta.rows()),
+                    mm.min(8256)
+                        .max(qwen4_cross_seq_rows)
+                        .max(decode_meta.rows()),
                     widths.ssm_qkvz,
                     bf16
                 )

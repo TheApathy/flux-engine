@@ -281,8 +281,17 @@ impl TransformerModel {
             self.config.is_qwen4_exp() && self.config.qwen4_qsa && seq.qwen4_qsa_required;
         if let Some(snap_id) = snap_saved {
             if self.tokens_have_vision_pad(tokens) {
+                self.leaf_logits_cache.invalidate(snap_id);
                 self.ssm_snapshots.free(snap_id);
             } else {
+                self.leaf_logits_cache.save(
+                    snap_id,
+                    tokens,
+                    seq.session_hash,
+                    self.decode_logits_ptr(),
+                    self.gpu.as_ref(),
+                    stream,
+                )?;
                 tracing::info!(
                     "Saved SSM snapshot {} for {} tokens ({} blocks) [chunk]",
                     snap_id,
@@ -306,6 +315,7 @@ impl TransformerModel {
                 }
                 super::super::super::block_mgmt::cache_acquires_disk_refs(&acquired);
                 if let Some(old) = displaced {
+                    self.leaf_logits_cache.invalidate(old);
                     self.ssm_snapshots.free(old);
                 }
             }

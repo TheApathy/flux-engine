@@ -107,6 +107,7 @@ impl TransformerModel {
         let Some(snap_id) = snap_result else {
             return Ok(());
         };
+        self.leaf_logits_cache.invalidate(snap_id);
 
         let boundary_blocks = &seq.block_table[..end_block];
         let boundary_disk = if seq.disk_block_ids.len() >= end_block {
@@ -144,6 +145,7 @@ impl TransformerModel {
                 &noncausal_spans,
             )
         {
+            self.leaf_logits_cache.invalidate(old);
             self.ssm_snapshots.free(old);
         }
         tracing::info!(

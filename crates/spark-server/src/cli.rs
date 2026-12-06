@@ -167,10 +167,16 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
                 .to_string(),
         );
     }
-    if args.dflash && args.enable_prefix_caching {
+    if args.dflash && args.enable_prefix_caching && !args.experimental_dflash_prefix_caching {
         problems.push(
             "--dflash cannot be combined with --enable-prefix-caching: the combination has a \
              known SM12.x correctness regression on multi-turn cache hits"
+                .to_string(),
+        );
+    }
+    if args.experimental_dflash_prefix_caching && !(args.dflash && args.enable_prefix_caching) {
+        problems.push(
+            "--experimental-dflash-prefix-caching requires both --dflash and --enable-prefix-caching"
                 .to_string(),
         );
     }
@@ -728,6 +734,11 @@ pub struct ServeArgs {
     /// and one-token transition boundaries stay on ordinary decode.
     #[arg(long, default_value_t = false)]
     pub experimental_dflash_probabilistic: bool,
+
+    /// Admit DFlash2 alongside Marconi prefix caching (`advance_marconi_skip`).
+    /// Default-off; requires `--dflash` and `--enable-prefix-caching`.
+    #[arg(long, default_value_t = false)]
+    pub experimental_dflash_prefix_caching: bool,
 
     /// DFlash verifier strategy. `flat` is the only release-supported method.
     /// `ddtree` is rejected until every tree failure path fails closed instead

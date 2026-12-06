@@ -1158,6 +1158,15 @@ impl TransformerModel {
         } else {
             DevicePtr::NULL
         };
+        let leaf_logits_bytes =
+            config
+                .vocab_size
+                .saturating_mul(if use_fp32_logits { 4 } else { 2 });
+        let leaf_logits_cache = super::leaf_logits_cache::LeafLogitsCache::new(
+            ssm_snapshots.num_slots,
+            leaf_logits_bytes,
+            gpu.as_ref(),
+        )?;
 
         // Embedding scale (Gemma-4: sqrt(hidden_size)). Only load if model uses it.
         let embed_scale_kernel = if config.embed_scale > 0.0 {
@@ -1329,6 +1338,7 @@ impl TransformerModel {
             ),
             ssm_pool,
             ssm_snapshots,
+            leaf_logits_cache,
             max_blocks_per_seq,
             dummy_kv_block,
             profile,

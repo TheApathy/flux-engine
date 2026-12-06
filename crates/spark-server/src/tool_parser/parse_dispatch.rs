@@ -410,19 +410,6 @@ fn parse_tool_calls_impl(text: &str) -> (Option<String>, Vec<ToolCall>) {
         }
     }
 
-    // Fallback 0b: bare Mistral-style `fn_name{json}` without [TOOL_CALLS]/[ARGS].
-    // Pass-8 regression: Mistral-Small-4 NVFP4 emits e.g.
-    //   `I'll check the current weather in Paris for you.get_weather{"city": "Paris"}`
-    // The model dropped the [TOOL_CALLS] prefix in its quantized form but still
-    // produces identifier-{json}. Scan for identifier patterns followed by a
-    // balanced JSON object and promote them to tool calls.
-    if calls.is_empty() {
-        let (bc_content, bc_calls) = parse_bare_identifier_json_calls(text);
-        if !bc_calls.is_empty() {
-            return (bc_content, bc_calls);
-        }
-    }
-
     // Fallback 1: look for <tools>JSON</tools> wrapper (some models use this
     // instead of <tool_call>).
     if calls.is_empty() {
@@ -463,7 +450,10 @@ fn parse_tool_calls_impl(text: &str) -> (Option<String>, Vec<ToolCall>) {
     }
 
     // Fallback 2b: look for bare <function> or <function= tags without <tool_call> wrapper.
-    // Models at lower quantization sometimes omit the wrapper tags.
+    // Models at lower quantization sometimes omit the wrapper tags. Must run BEFORE
+    // Fallback 0b (`parse_bare_identifier_json_calls`) so Go/Rust struct literals
+    // such as `struct{}` or `Receipt{}` inside `<parameter=content>` are never
+    // hijacked as bogus bare `identifier{}` tool calls.
     if calls.is_empty() {
         let (bare_content, bare_calls) = parse_bare_function_calls(text);
         if !bare_calls.is_empty() {
@@ -507,6 +497,21 @@ fn parse_tool_calls_impl(text: &str) -> (Option<String>, Vec<ToolCall>) {
                 Some(trimmed.to_string())
             };
             return (content, bare_invoke_calls);
+        }
+    }
+
+    // Fallback 0b: bare Mistral-style `fn_name{json}` without [TOOL_CALLS]/[ARGS].
+    // Pass-8 regression: Mistral-Small-4 NVFP4 emits e.g.
+    //   `I'll check the current weather in Paris for you.get_weather{"city": "Paris"}`
+    // The model dropped the [TOOL_CALLS] prefix in its quantized form but still
+    // produces identifier-{json}. Scan for identifier patterns followed by a
+    // balanced JSON object and promote them to tool calls AFTER all structured
+    // bare tag formats (`<tools>`, `call:`, `<function=...>`, `<invoke name=...>`)
+    // have been checked.
+    if calls.is_empty() {
+        let (bc_content, bc_calls) = parse_bare_identifier_json_calls(text);
+        if !bc_calls.is_empty() {
+            return (bc_content, bc_calls);
         }
     }
 

@@ -334,6 +334,8 @@ pub struct TransformerModel {
     pub(super) ssm_pool: SsmStatePool,
     /// SSM state snapshot pool for Marconi prefix caching.
     pub(super) ssm_snapshots: SsmSnapshotPool,
+    /// Exact full-prompt leaf logits cache paired with `ssm_snapshots` slots.
+    pub(super) leaf_logits_cache: super::leaf_logits_cache::LeafLogitsCache,
     /// Fixed max blocks per sequence (max_seq_len / block_size + 1).
     /// Used as constant stride in attention metadata for CUDA graph compatibility.
     pub(super) max_blocks_per_seq: u32,

@@ -162,6 +162,7 @@ impl TransformerModel {
         // leak the parked arm's ctx accumulator + fc/K/V caches on every
         // request, which is the same unbounded-UMA failure the single-arm
         // free below was written to fix.
+        self.leaf_logits_cache.clear_seq_slot(seq.slot_idx);
         if let Some(proposer) = self.active_proposer() {
             let res = match seq.proposer_state.as_deref_mut() {
                 Some(ps) => proposer.resolve_async_inflight(self.gpu.as_ref(), Some(ps)),

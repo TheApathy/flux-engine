@@ -48,6 +48,19 @@ impl TransformerModel {
                 // to Phase 5 (`prefill_b.rs`) which appends the chunk's tokens once.
                 seq.seq_len = chunk_start + chunk_len;
                 if is_last_chunk {
+                    if self.leaf_logits_cache.take_and_restore_seq_slot(
+                        seq.slot_idx,
+                        tokens,
+                        seq.session_hash,
+                        self.decode_logits_ptr(),
+                        self.gpu.as_ref(),
+                        stream,
+                    )? {
+                        self.advance_dflash_marconi_skip(seq, chunk_start + chunk_len)?;
+                        seq.tokens
+                            .extend_from_slice(&tokens[chunk_start..chunk_start + chunk_len]);
+                        return Ok(ProcRange::EarlyReturn(self.decode_logits_ptr()));
+                    }
                     // Need to process at least the last token for logits.
                     // Advance DFlash past the skipped prefix up to the recomputed
                     // final token so capture lands cleanly at `chunk_start + chunk_len - 1`.

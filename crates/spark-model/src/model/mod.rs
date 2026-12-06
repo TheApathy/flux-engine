@@ -43,6 +43,7 @@ pub mod k16_commit_parity;
 pub(crate) mod k16_route_receipt;
 pub(crate) mod k1_stage_diag;
 pub(crate) mod k8a_lastk_defer;
+pub(crate) mod leaf_logits_cache;
 pub(crate) mod prefix_snapshot;
 pub mod prompt_logprobs;
 pub(crate) mod proposer_rotary;

@@ -132,6 +132,7 @@ impl TransformerModel {
         let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let bs = kv_cache.block_size();
         if chunk_start == 0 {
+            self.leaf_logits_cache.clear_seq_slot(seq.slot_idx);
             let require_qsa = self.seq_requires_qsa_populated_prefix(seq);
             let mut prefix_match =
                 if seq.collect_prompt_logprobs || self.tokens_have_vision_pad(tokens) {
@@ -143,14 +144,30 @@ impl TransformerModel {
                 };
             let multi_rank = self.multi_rank_prefill_active();
             let has_ssm = self.config.num_ssm_layers() > 0;
+            let exact_leaf_reusable = !multi_rank
+                && has_ssm
+                && !seq.collect_prompt_logprobs
+                && self.loop_runtime.is_none()
+                && !self.mtp_lastk_capture_active()
+                && prefix_match.matched_tokens == total
+                && prefix_match.ssm_snapshot_tokens == total
+                && prefix_match.ssm_snapshot.is_some_and(|snap_id| {
+                    self.ssm_snapshots
+                        .session_matches(snap_id, seq.session_hash)
+                        && self
+                            .leaf_logits_cache
+                            .matches(snap_id, tokens, seq.session_hash)
+                });
             // When a warm replay of an identical multi-block prompt hits its own
             // leaf SSM snapshot (`snap_tok == total`), `should_restore_ssm_snapshot`
             // forbids restoring at `total` (which would leave 0 tokens to emit
-            // final logits). Probe `tokens[..total - 1]` so any surviving earlier
+            // final logits) unless exact leaf logits were cached alongside `snap_id`.
+            // Otherwise probe `tokens[..total - 1]` so any surviving earlier
             // Marconi checkpoint (e.g. the penultimate prefill chunk boundary)
             // seeds instant suffix replay (respecting `PC_WRITE_FLOOR`).
             if !multi_rank
                 && has_ssm
+                && !exact_leaf_reusable
                 && bs > 0
                 && prefix_match.matched_tokens > bs
                 && prefix_match.ssm_snapshot.is_some_and(|_| {
@@ -251,7 +268,8 @@ impl TransformerModel {
                 snap_tok > 0
                     && snap_tok <= matched
                     && matched <= total
-                    && super::should_restore_ssm_snapshot(snap_tok, matched, total)
+                    && (super::should_restore_ssm_snapshot(snap_tok, matched, total)
+                        || (exact_leaf_reusable && snap_tok == total && matched == total))
                     && self
                         .ssm_snapshots
                         .session_matches(snap_id, seq.session_hash)
@@ -314,6 +332,14 @@ impl TransformerModel {
                     self.gpu.as_ref(),
                     stream,
                 )?;
+                if exact_leaf_reusable && resolved_snap_tok == total {
+                    self.leaf_logits_cache.arm_seq_slot(
+                        seq.slot_idx,
+                        snap_id,
+                        tokens,
+                        seq.session_hash,
+                    );
+                }
                 if resolved_snap_tok < matched {
                     tracing::info!(
                         "Marconi intermediate hit: restored from checkpoint at token {} \

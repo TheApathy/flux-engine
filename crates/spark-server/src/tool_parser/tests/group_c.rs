@@ -522,3 +522,43 @@ fn fuzzy_repair_no_false_positive_on_distinct_names() {
     assert_eq!(v.errors.len(), 1);
     assert!(v.errors[0].contains("Unknown tool"));
 }
+
+#[test]
+fn bare_qwen3_function_write_file_with_go_struct_literals_not_hijacked_by_bare_identifier() {
+    let input = "Let's implement the transfer ledger in Go.\n\
+<function=write_file>\n\
+<parameter=path>ledger.go</parameter>\n\
+<parameter=content>\n\
+package ledger\n\
+\n\
+type Receipt struct{}\n\
+type Result struct{}\n\
+\n\
+func Transfer() (Receipt, Result) {\n\
+\tdone := make(chan struct{})\n\
+\t_ = done\n\
+\treturn Receipt{}, Result{}\n\
+}\n\
+</parameter>\n\
+</function>";
+    let (content, calls) = parse_tool_calls(input);
+    assert_eq!(
+        calls.len(),
+        1,
+        "expected write_file tool call, got {calls:?}"
+    );
+    assert_eq!(calls[0].function.name, "write_file");
+    let args: serde_json::Value =
+        serde_json::from_str(&calls[0].function.arguments).expect("valid JSON args");
+    assert_eq!(args["path"], "ledger.go");
+    let go_src = args["content"].as_str().expect("content string");
+    assert!(go_src.contains("chan struct{}"), "go_src={go_src}");
+    assert!(
+        go_src.contains("return Receipt{}, Result{}"),
+        "go_src={go_src}"
+    );
+    assert_eq!(
+        content.as_deref(),
+        Some("Let's implement the transfer ledger in Go.")
+    );
+}

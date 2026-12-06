@@ -1028,7 +1028,7 @@ pub(crate) fn load_model(
              or omit --mtp-gate."
         );
     }
-    if args.dflash && args.enable_prefix_caching {
+    if args.dflash && args.enable_prefix_caching && !args.experimental_dflash_prefix_caching {
         anyhow::bail!(
             "--dflash cannot be combined with --enable-prefix-caching: the combination has a \
              known SM12.x correctness regression on multi-turn cache hits"
