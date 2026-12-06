@@ -32,6 +32,7 @@ pub mod progress;
 pub mod radix_tree;
 pub mod sampler;
 pub mod scratch_init;
+pub mod sparse_buffer;
 pub mod startup_ledger;
 pub mod weights;
 pub mod wht_int4;
