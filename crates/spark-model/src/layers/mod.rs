@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
+pub mod attn_res;
 pub mod deepseek_v41_attn;
 pub mod deepseek_v41_engram;
 pub mod deepseek_vision;
@@ -52,6 +53,13 @@ pub mod qwen4_verify_lanes;
 pub mod shared_splitk;
 pub mod vision_encoder;
 
+pub use attn_res::{
+    ATTN_RES_KERNEL_MODULE, ATTN_RES_MESSAGE_GATE_BF16_KERNEL, ATTN_RES_MESSAGE_GATE_F32_KERNEL,
+    ATTN_RES_READ_BF16_KERNEL, ATTN_RES_READ_F32_KERNEL, AttnResDeviceHistory, AttnResError,
+    AttnResHistory, AttnResMessageGateLaunchParams, AttnResReadLaunchParams, BlockAttnResLayer,
+    MessageGateProjections, MessageGateWeights, UpcastMode, launch_attn_res_message_gate_bf16,
+    launch_attn_res_message_gate_f32, launch_attn_res_read_bf16, launch_attn_res_read_f32,
+};
 pub use dense_ffn::{DenseFfnLayer, FfnActivation};
 pub use dflash_head::{
     BlockDiffusionDraftHead, DDTreePayload, DflashLayer, DflashProposerState, DflashQuantization,
