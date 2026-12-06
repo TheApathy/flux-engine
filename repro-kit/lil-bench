@@ -65,6 +65,20 @@ def _resolve_out_path(path_s: str) -> Path:
 
 LIL_ROOT = _resolve_lil_root()
 LIL_SCRIPT = LIL_ROOT / "llm_decode_bench.py"
+
+
+def _resolve_bon_script() -> Path:
+    for cand in (
+        Path(__file__).resolve().parent / "scripts" / "eval_best_of_n_decisions.py",
+        Path("/opt/flux/repro-kit/scripts/eval_best_of_n_decisions.py"),
+        Path("/opt/flux/scripts/eval_best_of_n_decisions.py"),
+    ):
+        if cand.is_file():
+            return cand
+    return Path(__file__).resolve().parent / "scripts" / "eval_best_of_n_decisions.py"
+
+
+BON_SCRIPT = _resolve_bon_script()
 os.environ.setdefault("LLM_BENCH_NO_UPDATE_CHECK", "1")
 
 STABLE_ENGINE_VERSION = "1.1.0"
@@ -823,12 +837,14 @@ Built-in Presets (replicates our exact evaluation & model card pipeline):
   lil-bench prefill [--prefill-contexts 8k,16k,32k,64k,128k] [--output /results/prefill-sweep.json]
       Runs a dedicated prefill-only sweep across all context depths.
 
-  lil-bench accuracy [gsm8k|mmlu-pro|gpqa-diamond|all] [--concurrency 1] [--speedrun] [--accuracy-sampling] [--output /results/accuracy-{suite}.json]
+  lil-bench accuracy [gsm8k|mmlu-pro|gpqa-diamond|all] [--concurrency 1] [--speedrun] [--accuracy-sampling] [--best-of-n N] [--decisions-verify] [--output /results/accuracy-{suite}.json]
       Runs the built-in standardized accuracy evaluation suite (default output: /results/accuracy-{suite}.json,
       expanding to accuracy-<profile>.json per profile when suite=all). Pass --speedrun to auto-scale concurrency
       from the server KV pool (up to C=32) with tuned per-profile max_tokens caps (8K / 12K / 32K). Pass
       --accuracy-sampling to apply Qwen4 model-card thinking sampling (temperature=1.0, top_p=0.95; server top_k=20)
-      to break greedy T=0 self-doubt loops, or --server-sampling to leave server defaults untouched. In air-gapped
+      to break greedy T=0 self-doubt loops, or --server-sampling to leave server defaults untouched. Pass
+      --best-of-n <N> (default 4) and/or --decisions-verify to run Best-of-N (T=1.0, top_p=0.95, top_k=20, C=32)
+      with zero-decode POST /v1/decisions tie-breaking across contested candidates. In air-gapped
       mode (HF_HUB_OFFLINE=1), 'accuracy all' automatically skips gpqa-diamond unless gpqa_diamond.jsonl is cached.
 
   lil-bench suite [--output-dir /results]
@@ -1092,9 +1108,16 @@ def main() -> int:
             suite = rest[0]
             rest = rest[1:]
         speedrun, rest = extract_bool_flag(rest, "--speedrun")
+        best_of_n_s, rest = extract_flag(rest, "--best-of-n", None)
+        decisions_verify, rest = extract_bool_flag(rest, "--decisions-verify")
+        no_decisions_verify, rest = extract_bool_flag(rest, "--no-decisions-verify")
+        use_bon_harness = (best_of_n_s is not None) or decisions_verify or no_decisions_verify
         conc, rest = extract_flag(rest, "--concurrency", None)
         if conc is None:
-            conc = str(_speedrun_concurrency(host, port)) if speedrun else "1"
+            if use_bon_harness:
+                conc = str(_speedrun_concurrency(host, port)) if speedrun else "32"
+            else:
+                conc = str(_speedrun_concurrency(host, port)) if speedrun else "1"
         aliases = {
             "gsm-8k": "gsm8k",
             "gsm8k": "gsm8k",
@@ -1125,7 +1148,10 @@ def main() -> int:
         else:
             print(f"[lil-bench] ERROR: unknown accuracy profile {suite!r}", file=sys.stderr)
             return 2
-        out_path_s, rest = extract_flag(rest, "--output", f"/results/accuracy-{suite}.json")
+        default_acc_out = (
+            f"/results/accuracy-bon-{suite}.json" if use_bon_harness else f"/results/accuracy-{suite}.json"
+        )
+        out_path_s, rest = extract_flag(rest, "--output", default_acc_out)
         requested_output = Path(str(out_path_s))
         profile_runs = {"gsm8k": "1319", "mmlu-pro": "1000", "gpqa-diamond": "198"}
         acc_max_tokens, rest = extract_flag(rest, "--max-tokens", None)
@@ -1134,8 +1160,65 @@ def main() -> int:
         rest = [a for a in rest if a not in ("--accuracy-sampling", "--server-sampling")]
         explicit_temp, rest = extract_flag(rest, "--temperature", None)
         explicit_top_p, rest = extract_flag(rest, "--top-p", None)
+        explicit_top_k, rest = extract_flag(rest, "--top-k", None)
         server_acc_cap = _accuracy_max_tokens(host, port) if acc_max_tokens is None else None
         rc = 0
+        if use_bon_harness:
+            bon_n = str(best_of_n_s) if best_of_n_s is not None else "4"
+            bon_temp = str(explicit_temp) if explicit_temp is not None else "1.0"
+            bon_top_p = str(explicit_top_p) if explicit_top_p is not None else "0.95"
+            bon_top_k = str(explicit_top_k) if explicit_top_k is not None else "20"
+            verify_flag = "--no-decisions-verify" if no_decisions_verify else "--decisions-verify"
+            for profile in profiles:
+                if len(profiles) == 1:
+                    raw_output = requested_output
+                else:
+                    stem = requested_output.stem.removesuffix("-all")
+                    raw_output = requested_output.with_name(f"{stem}-{profile}.json")
+                out_p = _resolve_out_path(str(raw_output))
+                prof_max_tokens = (
+                    str(acc_max_tokens)
+                    if acc_max_tokens is not None
+                    else str(
+                        min(
+                            int(server_acc_cap),
+                            SPEEDRUN_PROFILE_MAX_TOKENS.get(profile, int(server_acc_cap)),
+                        )
+                    )
+                )
+                cmd = [
+                    sys.executable,
+                    str(BON_SCRIPT),
+                    profile,
+                    "--host",
+                    str(host),
+                    "--port",
+                    str(port),
+                    "--model",
+                    str(model),
+                    "--best-of-n",
+                    bon_n,
+                    "--concurrency",
+                    str(conc),
+                    "--temperature",
+                    bon_temp,
+                    "--top-p",
+                    bon_top_p,
+                    "--top-k",
+                    bon_top_k,
+                    "--max-tokens",
+                    prof_max_tokens,
+                    verify_flag,
+                    "--opt-out-host-info" if opts.get("host") else "--include-host-info",
+                    "--opt-out-prompt-logs" if opts.get("logs") else "--include-prompt-logs",
+                    "--output",
+                    str(out_p),
+                    *rest,
+                ]
+                rc = run_lil_cmd(cmd, out_p, opts) or rc
+            return rc
+        if explicit_top_k is not None:
+            rest = [*rest, "--completion-stats-top-k", str(explicit_top_k)]
         for profile in profiles:
             if len(profiles) == 1:
                 raw_output = requested_output
