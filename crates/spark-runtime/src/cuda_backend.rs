@@ -19,6 +19,8 @@ mod bounded_copy;
 mod display_carveout;
 mod gpu_impl;
 mod transform_cache_identity;
+#[cfg(unix)]
+pub mod vmm_sparse;
 mod wfet_sync;
 
 /// Process-wide CUDA primary context handle populated by [`AtlasCudaBackend::new`],

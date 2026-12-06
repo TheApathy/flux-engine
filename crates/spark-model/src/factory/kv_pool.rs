@@ -197,6 +197,115 @@ pub fn shared_pool_tokens(
     })
 }
 
+/// Env var selecting on-demand CUDA VMM backing for the KV pool (preferred).
+pub const FLUX_KV_VMM_SPARSE_ENV: &str = "FLUX_KV_VMM_SPARSE";
+/// Legacy alias of [`FLUX_KV_VMM_SPARSE_ENV`].
+pub const ATLAS_KV_VMM_SPARSE_ENV: &str = "ATLAS_KV_VMM_SPARSE";
+/// Physical chunk size selected by `FLUX_KV_VMM_SPARSE=1`.
+pub const DEFAULT_KV_VMM_CHUNK_BYTES: usize = 32 << 20;
+
+/// How the KV pool's device memory is backed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KvVmmMode {
+    /// One eager allocation of the whole pool (legacy).
+    #[default]
+    Disabled,
+    /// Reserve the whole pool as virtual address space and commit physical
+    /// chunks of `chunk_bytes` on demand (`SparseGpuBuffer::map_until`). The
+    /// chunk is rounded up to the driver granularity at allocation time.
+    OnDemand { chunk_bytes: usize },
+}
+
+/// Parses a `FLUX_KV_VMM_SPARSE` value: unset, empty, `0`, `off`, `false`
+/// disable; `1`, `on`, `true` enable with [`DEFAULT_KV_VMM_CHUNK_BYTES`];
+/// `<n>M` / `<n>MiB` (case-insensitive, `n > 0`) enable with `n` MiB chunks.
+pub fn parse_kv_vmm_mode(raw: Option<&str>) -> Result<KvVmmMode> {
+    let Some(raw) = raw.map(str::trim) else {
+        return Ok(KvVmmMode::Disabled);
+    };
+    let lower = raw.to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "0" | "off" | "false" | "no" => return Ok(KvVmmMode::Disabled),
+        "1" | "on" | "true" | "yes" => {
+            return Ok(KvVmmMode::OnDemand {
+                chunk_bytes: DEFAULT_KV_VMM_CHUNK_BYTES,
+            });
+        }
+        _ => {}
+    }
+    let digits = lower
+        .strip_suffix("mib")
+        .or_else(|| lower.strip_suffix('m'))
+        .map(str::trim);
+    let Some(mib) = digits.and_then(|d| d.parse::<usize>().ok()) else {
+        bail!("invalid {FLUX_KV_VMM_SPARSE_ENV} value {raw:?}: expected 0, 1, or <chunk_mib>M");
+    };
+    if mib == 0 {
+        bail!("invalid {FLUX_KV_VMM_SPARSE_ENV} value {raw:?}: chunk size must be > 0 MiB");
+    }
+    let Some(chunk_bytes) = mib.checked_mul(1 << 20) else {
+        bail!("invalid {FLUX_KV_VMM_SPARSE_ENV} value {raw:?}: chunk size overflows");
+    };
+    Ok(KvVmmMode::OnDemand { chunk_bytes })
+}
+
+/// Resolves [`KvVmmMode`] through `lookup`, preferring `FLUX_KV_VMM_SPARSE`
+/// over `ATLAS_KV_VMM_SPARSE`.
+pub fn kv_vmm_mode_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<KvVmmMode> {
+    let raw = lookup(FLUX_KV_VMM_SPARSE_ENV).or_else(|| lookup(ATLAS_KV_VMM_SPARSE_ENV));
+    parse_kv_vmm_mode(raw.as_deref())
+}
+
+/// Resolves [`KvVmmMode`] from the process environment.
+pub fn kv_vmm_mode_from_env() -> Result<KvVmmMode> {
+    kv_vmm_mode_from_lookup(|key| std::env::var(key).ok())
+}
+
+/// Virtual reservation vs. initial physical commitment of the KV pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvVmmCommitPlan {
+    /// Virtual bytes reserved up front (the maximum pool size, chunk-aligned).
+    pub reserved_bytes: usize,
+    /// Physical bytes committed at startup.
+    pub initial_committed_bytes: usize,
+    /// Physical commit step (`reserved_bytes` when VMM is disabled).
+    pub chunk_bytes: usize,
+}
+
+/// Plans the KV pool backing for `max_pool_bytes` of maximum capacity of
+/// which `initial_required_bytes` must be usable at startup (for example one
+/// full `max_seq_len` sequence plus the dummy block).
+///
+/// With [`KvVmmMode::Disabled`] the whole pool is committed eagerly. With
+/// [`KvVmmMode::OnDemand`] the reservation is rounded up to whole chunks and
+/// only the chunks covering `initial_required_bytes` are committed.
+pub fn plan_kv_vmm_commit(
+    mode: KvVmmMode,
+    max_pool_bytes: usize,
+    initial_required_bytes: usize,
+) -> KvVmmCommitPlan {
+    match mode {
+        KvVmmMode::Disabled => KvVmmCommitPlan {
+            reserved_bytes: max_pool_bytes,
+            initial_committed_bytes: max_pool_bytes,
+            chunk_bytes: max_pool_bytes,
+        },
+        KvVmmMode::OnDemand { chunk_bytes } => {
+            let chunk = chunk_bytes.max(1);
+            let round = |bytes: usize| {
+                spark_runtime::sparse_buffer::round_up_to_multiple(bytes, chunk)
+                    .unwrap_or(usize::MAX / chunk * chunk)
+            };
+            let reserved_bytes = round(max_pool_bytes);
+            KvVmmCommitPlan {
+                reserved_bytes,
+                initial_committed_bytes: round(initial_required_bytes).min(reserved_bytes),
+                chunk_bytes: chunk,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,5 +415,94 @@ mod tests {
             mtp_kv_pool_blocks(8_192, 2, BS, Some(1 << 20)),
             mtp_kv_pool_blocks(8_192, 2, BS, None)
         );
+    }
+
+    const MIB: usize = 1 << 20;
+
+    #[test]
+    fn kv_pool_vmm_mode_parsing() {
+        assert_eq!(parse_kv_vmm_mode(None).unwrap(), KvVmmMode::Disabled);
+        for off in ["", "0", " off ", "FALSE", "no"] {
+            assert_eq!(parse_kv_vmm_mode(Some(off)).unwrap(), KvVmmMode::Disabled);
+        }
+        for on in ["1", "on", "True", "yes"] {
+            assert_eq!(
+                parse_kv_vmm_mode(Some(on)).unwrap(),
+                KvVmmMode::OnDemand {
+                    chunk_bytes: DEFAULT_KV_VMM_CHUNK_BYTES
+                }
+            );
+        }
+        for (raw, mib) in [("2M", 2), ("64m", 64), ("32MiB", 32), (" 128 mib", 128)] {
+            assert_eq!(
+                parse_kv_vmm_mode(Some(raw)).unwrap(),
+                KvVmmMode::OnDemand {
+                    chunk_bytes: mib * MIB
+                },
+                "{raw}"
+            );
+        }
+        for bad in ["0M", "2", "-1M", "2G", "abc", "M", "99999999999999999999M"] {
+            assert!(parse_kv_vmm_mode(Some(bad)).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn kv_pool_vmm_mode_prefers_flux_over_atlas() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+        assert_eq!(
+            kv_vmm_mode_from_lookup(env(&[])).unwrap(),
+            KvVmmMode::Disabled
+        );
+        assert_eq!(
+            kv_vmm_mode_from_lookup(env(&[("ATLAS_KV_VMM_SPARSE", "4M")])).unwrap(),
+            KvVmmMode::OnDemand {
+                chunk_bytes: 4 * MIB
+            }
+        );
+        assert_eq!(
+            kv_vmm_mode_from_lookup(env(&[
+                ("ATLAS_KV_VMM_SPARSE", "4M"),
+                ("FLUX_KV_VMM_SPARSE", "0"),
+            ]))
+            .unwrap(),
+            KvVmmMode::Disabled
+        );
+    }
+
+    #[test]
+    fn kv_pool_vmm_commit_plan() {
+        let plan = plan_kv_vmm_commit(KvVmmMode::Disabled, 100 * MIB, 3 * MIB);
+        assert_eq!(
+            plan,
+            KvVmmCommitPlan {
+                reserved_bytes: 100 * MIB,
+                initial_committed_bytes: 100 * MIB,
+                chunk_bytes: 100 * MIB,
+            }
+        );
+
+        let on_demand = KvVmmMode::OnDemand {
+            chunk_bytes: 32 * MIB,
+        };
+        let plan = plan_kv_vmm_commit(on_demand, 100 * MIB, 33 * MIB);
+        assert_eq!(plan.reserved_bytes, 128 * MIB);
+        assert_eq!(plan.initial_committed_bytes, 64 * MIB);
+        assert_eq!(plan.chunk_bytes, 32 * MIB);
+
+        // Initial commitment never exceeds the reservation.
+        let plan = plan_kv_vmm_commit(on_demand, 40 * MIB, 500 * MIB);
+        assert_eq!(plan.reserved_bytes, 64 * MIB);
+        assert_eq!(plan.initial_committed_bytes, 64 * MIB);
+
+        let plan = plan_kv_vmm_commit(on_demand, 40 * MIB, 0);
+        assert_eq!(plan.initial_committed_bytes, 0);
     }
 }
