@@ -26,10 +26,7 @@ use anyhow::{Context, Result, bail, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, PinnedHostBuffer};
 use spark_storage::ple_offload::{ParkedPleCache, PleNvfp4Row, PleOffloadReader};
 
-use super::{
-    PLE_MAX_SPEC_ROWS, PLE_RECORD_BYTES, PLE_RESIDENT_SEL_BYTES, PleTableBackend, Qwen4PleLayer,
-    pack_resident_selections_le,
-};
+use super::{PLE_MAX_SPEC_ROWS, PLE_RECORD_BYTES, PleTableBackend, Qwen4PleLayer};
 use crate::layers::ops;
 use crate::layers::qwen4_ple::{QWEN4_PLE_HEADS, Qwen4PleHasher};
 
@@ -1662,14 +1659,14 @@ impl Qwen4PleLayer {
 
         match &self.table {
             PleTableBackend::Resident(_) => {
-                record_bytes = row_count * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                record_bytes = row_count * QWEN4_PLE_HEADS * self.resident_selection_bytes();
                 scale_bytes = 0;
                 let staging = verify
                     .as_mut()
                     .context("Qwen4 PLE verify scratch was not initialized")?
                     .staging
                     .as_mut_slice();
-                pack_resident_selections_le(&request, &mut staging[..record_bytes]);
+                self.pack_resident_selections(&request, &mut staging[..record_bytes])?;
             }
             PleTableBackend::Offload(offload) => {
                 record_bytes = row_count * ROW_RECORD_BYTES;
@@ -1864,14 +1861,14 @@ impl Qwen4PleLayer {
 
         match &self.table {
             PleTableBackend::Resident(_) => {
-                record_bytes = rows * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                record_bytes = rows * QWEN4_PLE_HEADS * self.resident_selection_bytes();
                 scale_bytes = 0;
                 let staging = slot
                     .as_mut()
                     .context("Qwen4 PLE verify scratch was not initialized")?
                     .staging
                     .as_mut_slice();
-                pack_resident_selections_le(&request, &mut staging[..record_bytes]);
+                self.pack_resident_selections(&request, &mut staging[..record_bytes])?;
             }
             PleTableBackend::Offload(offload) => {
                 record_bytes = rows * ROW_RECORD_BYTES;
@@ -2285,7 +2282,7 @@ impl Qwen4PleLayer {
 
         match &self.table {
             PleTableBackend::Resident(_) => {
-                record_bytes = total_rows * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                record_bytes = total_rows * QWEN4_PLE_HEADS * self.resident_selection_bytes();
                 scale_bytes = 0;
                 let mut request = Vec::with_capacity(total_rows * QWEN4_PLE_HEADS);
                 for &(tokens, prior_tokens, _) in seqs {
@@ -2301,7 +2298,7 @@ impl Qwen4PleLayer {
                     .context("Qwen4 PLE verify scratch was not initialized")?
                     .staging
                     .as_mut_slice();
-                pack_resident_selections_le(&request, &mut staging[..record_bytes]);
+                self.pack_resident_selections(&request, &mut staging[..record_bytes])?;
             }
             PleTableBackend::Offload(offload) => {
                 record_bytes = total_rows * ROW_RECORD_BYTES;
@@ -2820,6 +2817,7 @@ impl Qwen4PleLayer {
         Self::unified_graph_selected()
             && ple_verify_batch_selected()
             && self.is_mmap_backed()
+            && !self.is_sharded_d4s4()
             && (1..=PLE_MAX_SPEC_ROWS).contains(&rows)
             && slot_idx < self.max_batch_size
             && row_stride.is_multiple_of(2)
@@ -2962,10 +2960,10 @@ impl Qwen4PleLayer {
         let slot_base = slot_idx * PLE_INLINE_SLOT_BYTES;
         match &self.table {
             PleTableBackend::Resident(_) => {
-                upload_bytes = rows * QWEN4_PLE_HEADS * PLE_RESIDENT_SEL_BYTES;
+                upload_bytes = rows * QWEN4_PLE_HEADS * self.resident_selection_bytes();
                 let slot_slice =
                     &mut scratch.inline_staging.as_mut_slice()[slot_base..slot_base + upload_bytes];
-                pack_resident_selections_le(&request, slot_slice);
+                self.pack_resident_selections(&request, slot_slice)?;
             }
             PleTableBackend::Offload(offload) => {
                 let record_bytes = rows * ROW_RECORD_BYTES;

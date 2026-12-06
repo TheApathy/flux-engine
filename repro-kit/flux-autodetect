@@ -1547,6 +1547,46 @@ def detect_intranode_nccl_env(hw: Dict[str, Any]) -> Tuple[Dict[str, str], str]:
     return nccl_env, transport
 
 
+QWEN4_35B_D4S4_PLE_RESIDENT_GIB = 5.1
+
+
+def has_ple_d4s4_checkpoint(model_dir: Path) -> bool:
+    """Detect D4S4 (~2.125 bpw, ~5.07 GiB resident) PLE checkpoints via manifest or safetensors index."""
+    for manifest_cand in (
+        model_dir / "ple_d4s4_manifest.json",
+        model_dir / "ple-d4s4" / "manifest.json",
+    ):
+        if _safe_is_file(manifest_cand):
+            meta = _read_json(manifest_cand)
+            mode = str(meta.get("mode") or "").strip().lower()
+            fmt = str(meta.get("format") or "").strip().lower()
+            if mode == "nvfp4" or "nvfp4" in fmt:
+                return False
+            return True
+    idx_file = model_dir / "model.safetensors.index.json"
+    if _safe_is_file(idx_file):
+        try:
+            idx_raw = idx_file.read_text(encoding="utf-8", errors="replace")
+            if ".d4s4_codes" in idx_raw:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _is_ple_d4s4_model(model_info: Dict[str, Any]) -> bool:
+    if bool(model_info.get("ple_d4s4")):
+        return True
+    if str(model_info.get("ple_format") or "").strip().lower() == "d4s4":
+        return True
+    raw_path = str(model_info.get("path") or "").strip()
+    if raw_path:
+        eff_dir, _ = resolve_hf_or_model_dir(Path(raw_path))
+        if _safe_is_dir(eff_dir) and has_ple_d4s4_checkpoint(eff_dir):
+            return True
+    return False
+
+
 def _quant_weight_scale(quant: str, default_quant: str) -> float:
     """Scale baseline weight GiB when checkpoint quantization differs from the profile's default."""
     q = (quant or default_quant or "NVFP4").upper()
@@ -1605,6 +1645,24 @@ def estimate_model_vram_spec(model_info: Dict[str, Any]) -> Dict[str, Any]:
     if not use_arch_estimate and known is not None:
         spec = dict(known)
         scale = _quant_weight_scale(quant, str(spec.get("default_quant", "NVFP4")))
+        if _is_ple_d4s4_model(model_info) and "ple_resident_gib" in spec:
+            orig_ple = float(spec["ple_resident_gib"])
+            non_ple_base = max(0.0, float(spec["weights_gib_1x"]) - orig_ple)
+            if scale != 1.0:
+                for wk in (
+                    "weights_gib_tp2_ep2",
+                    "weights_gib_tp4_ep4",
+                    "weights_gib_pp2",
+                    "weights_gib_pp3",
+                    "weights_gib_pp4",
+                ):
+                    if wk in spec:
+                        spec[wk] = round(float(spec[wk]) * scale, 2)
+            spec["ple_resident_gib"] = QWEN4_35B_D4S4_PLE_RESIDENT_GIB
+            spec["weights_gib_1x"] = round(
+                non_ple_base * scale + QWEN4_35B_D4S4_PLE_RESIDENT_GIB, 2
+            )
+            return spec
         if scale != 1.0:
             for wk in (
                 "weights_gib_1x",
@@ -1875,7 +1933,22 @@ def calculate_discrete_vram_budget(
     # headroom directly from per-GPU VRAM, then apply a single clean allocator ratio
     # (`min(gpu_mem_util, 0.95)`) to the remaining free VRAM (never double-penalizing
     # static weights with `gpu_mem_util` and a second 10% token haircut).
-    cuda_headroom_gib = min(1.5, per_gpu_vram_gib * 0.10) if per_gpu_vram_gib <= 24.0 else 1.5
+    is_d4s4_35b_single_32g = (
+        kt_l == "qwen4-35b-a3b"
+        and _is_ple_d4s4_model(model_info)
+        and world_size == 1
+        and 28.0 <= per_gpu_vram_gib <= 36.0
+    )
+    if is_d4s4_35b_single_32g and max_prefill_tokens <= 8192 and concurrency == 1:
+        # On 1x 32 GB SM120 (RTX 5090), ATLAS_QWEN4_RELEASE_UNUSED=1 + RELEASE_MXFP8_SOURCES=1
+        # reclaim ~1.76 GiB of unused BF16 lm_head/MTP weights during build, leaving 28.5 GiB
+        # resident weights + ~0.8 GiB net scratch + 1.0 GiB discrete OOM guard headroom.
+        scratch_gib = min(scratch_gib, 0.8)
+    cuda_headroom_gib = (
+        1.0
+        if is_d4s4_35b_single_32g
+        else (min(1.5, per_gpu_vram_gib * 0.10) if per_gpu_vram_gib <= 24.0 else 1.5)
+    )
     usable_per_gpu = max(0.0, per_gpu_vram_gib - cuda_headroom_gib)
     min_required_per_gpu = weights_per_gpu + drafter_gib + scratch_gib
     raw_free_gib = usable_per_gpu - min_required_per_gpu
@@ -1916,6 +1989,8 @@ def calculate_discrete_vram_budget(
             c_tp = cand_n
             c_ep = c_tp if spec.get("is_moe") else 1
             c_scratch = float(spec.get("scratch_gib_multi_gpu", spec["scratch_gib"]) if cand_n > 1 else spec["scratch_gib"])
+            if cand_n == 1 and is_d4s4_35b_single_32g:
+                c_scratch = min(c_scratch, 0.8)
             c_w = _shard_weights_per_gpu(spec, c_tp, c_ep, 1)
             if (usable_per_gpu - (c_w + c_scratch)) >= 0.75:
                 min_gpus = cand_n
@@ -1972,6 +2047,7 @@ def calculate_discrete_vram_budget(
         "gpu_memory_utilization": round(float(gpu_mem_util), 2),
         "usable_vram_per_gpu_gib": round(usable_per_gpu, 2),
         "model_weights_per_gpu_gib": round(weights_per_gpu, 2),
+        "ple_resident_gib": round(float(spec.get("ple_resident_gib") or 0.0), 2),
         "drafter_vram_gib": round(drafter_gib, 2),
         "scratch_overhead_gib": round(scratch_gib, 2),
         "required_min_vram_per_gpu_gib": round(min_required_per_gpu, 2),
@@ -2073,6 +2149,7 @@ def calculate_uma_kv_budget(
         "mem_available_gib": round(mem_avail_gib, 1),
         "uma_floor_gib": uma_floor_gib,
         "model_weights_per_gpu_gib": round(weights_per_gpu, 2),
+        "ple_resident_gib": round(float(spec.get("ple_resident_gib") or 0.0), 2),
         "drafter_gib": round(drafter_gib, 2),
         "scratch_overhead_gib": round(scratch_gib, 2),
         "free_uma_for_kv_per_gpu_gib": round(free_kv_gib, 2),
@@ -2195,13 +2272,14 @@ def recommend_models_for_hardware(hw: Dict[str, Any]) -> Dict[str, Any]:
             "tier": "1x-sm120-32gb",
             "container_image": image,
             "recommended_models": [
+                "Qwen4-35B-A3B-NVFP4-D4S4 (~28.5 GB resident weights w/ 5.1 GB D4S4 PLE)",
                 "Qwen3.8-27B-NVFP4 (~15.5 GB weights -> ~10+ GB free VRAM for large KV pool)",
                 "Qwen3.6-35B-A3B-NVFP4 (~20 GB weights)",
                 "Gemma-4-26B-A4B-NVFP4 (~16 GB weights)",
                 "Gemma-4-31B-NVFP4 (~19 GB weights)",
             ],
             "notes": [
-                "RTX 5090 (32 GB GDDR7): fits Qwen3.8-27B-NVFP4 with ~10+ GB free VRAM for a large KV pool; "
+                "RTX 5090 (32 GB GDDR7): fits Qwen4-35B-A3B-NVFP4-D4S4 (~28.5 GB resident) and Qwen3.8-27B-NVFP4 (~15.5 GB weights -> ~10+ GB free VRAM for a large KV pool); "
                 "Qwen3.8-Flash-Next requires >=96 GB or 4x 32 GB."
             ],
         }
@@ -2374,6 +2452,7 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
         if _safe_is_dir(model_dir / cand):
             ple_dir = str(model_dir / cand)
             break
+    ple_d4s4 = has_ple_d4s4_checkpoint(model_dir) if _safe_is_dir(model_dir) else False
 
     safetensors = sorted(model_dir.glob("*.safetensors")) if _safe_is_dir(model_dir) else []
     valid_safetensors = [p for p in safetensors if _safe_exists(p)]
@@ -2789,6 +2868,9 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
         "requires_qwen4_qsa": requires_qwen4_qsa,
         "has_vision": has_vision,
         "ple_dir": ple_dir,
+        "ple_d4s4": ple_d4s4,
+        "ple_format": "d4s4" if ple_d4s4 else ("offload" if ple_dir else ("resident" if kernel_target == "qwen4-35b-a3b" else None)),
+        "ple_resident_gib": QWEN4_35B_D4S4_PLE_RESIDENT_GIB if ple_d4s4 else (19.1 if (kernel_target == "qwen4-35b-a3b" and not ple_dir) else 0.0),
         "safetensors_count": len(valid_safetensors),
         "broken_symlinks": broken_links,
         "kernel_target": kernel_target,
@@ -2875,7 +2957,7 @@ def select_best_model(models: List[Dict[str, Any]], query: Optional[str] = None)
 
     def _rank_key(m: Dict[str, Any]) -> Tuple[int, int, int, int, int, int, int]:
         target_match = 1 if m.get("kernel_target", "").lower() == preferred_target else 0
-        ple_score = 1 if m.get("ple_dir") else 0
+        ple_score = 1 if (m.get("ple_dir") or m.get("ple_d4s4")) else 0
         q_str = str(m.get("quantization", "")).upper()
         quant_score = 3 if q_str == "NVFP4" else (2 if q_str in ("FP8", "MODELOPT") else 1)
         spec_score = 1 if m.get("speculative", {}).get("mode") != "none" else 0
@@ -2884,8 +2966,9 @@ def select_best_model(models: List[Dict[str, Any]], query: Optional[str] = None)
             3
             if (
                 "qwen3.8-flash-next-nvfp4-qad5500-hybrid" in name_l
+                or "qwen4-35b-a3b-nvfp4-d4s4" in name_l
                 or "qwen4-35b-a3b-nvfp4-hybrid" in name_l
-                or ("qwen4-35b" in name_l and ("hybrid" in name_l or "qad" in name_l or "flare" in name_l))
+                or ("qwen4-35b" in name_l and ("d4s4" in name_l or "hybrid" in name_l or "qad" in name_l or "flare" in name_l))
             )
             else (
                 2
@@ -4033,6 +4116,7 @@ def build_launch_plan(
                 env_vars[nk] = nv
 
     requires_qsa = bool(model_info.get("requires_qwen4_qsa"))
+    is_ple_d4s4 = _is_ple_d4s4_model(model_info)
     native_max_pos = int(model_info.get("max_position_embeddings") or 131072)
     qsa_concurrency = requires_qsa and concurrency > 1
 
@@ -4092,10 +4176,12 @@ def build_launch_plan(
         if concurrency <= 16:
             max_seq_len = min(rec_seq, 262144)
         elif kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4:
-            # Qwen4-35B-A3B NVFP4 is 43 GiB with 10 QSA layers (20 KiB/tok BF16 KV),
-            # leaving >=22 GiB UMA free with a 768K pool and 64K max_seq_len at C=17..32.
+            # Qwen4-35B-A3B NVFP4 is 43 GiB (or 28.5 GiB w/ D4S4 5.1 GiB PLE) with 10 QSA layers,
+            # leaving >=22 GiB UMA free at C=17..32 and >=36 GiB UMA free at C=33..64 under D4S4.
             if concurrency <= 32:
                 max_seq_len = min(rec_seq, 65536)
+            elif is_ple_d4s4 and concurrency <= 64:
+                max_seq_len = min(rec_seq, 32768)
             else:
                 max_seq_len = max(
                     16384,
@@ -4313,6 +4399,7 @@ def build_launch_plan(
         and (
             (world_size == 1 and per_gpu_vram_gib <= 100.0 and (nvfp4_1m_mode or mode_key == "high-kv"))
             or (per_gpu_vram_gib <= 48.0 and kv_cache_dtype != "bf16")
+            or (world_size == 1 and per_gpu_vram_gib <= 36.0 and is_ple_d4s4)
         )
         and not any(
             k in os.environ or (custom_env and k in custom_env)
@@ -4557,10 +4644,16 @@ def build_launch_plan(
             kv_pool_tokens = max(pool, max_seq_len)
         else:
             if kt == "qwen4-35b-a3b" and is_qwen4_35b_nvfp4 and not qwen4_35b_tight_uma:
-                kv_pool_tokens = max(
-                    1048576 if kv_cache_dtype == "nvfp4" else (786432 if concurrency <= 32 else 524288),
-                    max_seq_len,
-                )
+                if is_ple_d4s4:
+                    kv_pool_tokens = max(
+                        1572864 if kv_cache_dtype == "nvfp4" else 1048576,
+                        max_seq_len,
+                    )
+                else:
+                    kv_pool_tokens = max(
+                        1048576 if kv_cache_dtype == "nvfp4" else (786432 if concurrency <= 32 else 524288),
+                        max_seq_len,
+                    )
             elif high_uma:
                 kv_pool_tokens = max(
                     524288 if kv_cache_dtype == "nvfp4" else 262144,
@@ -5153,12 +5246,22 @@ def build_launch_plan(
     dflash_qsa_mode = spec.get("mode") == "dflash"
     if dflash_qsa_mode:
         # Batched DFlash2 fits 16 x K8 = 128 rows on GB10 UMA, and up to
-        # 256 rows on discrete Blackwell GPUs (32xK8=256, 48xK5=240, 64xK4=256).
+        # 256 rows on discrete Blackwell GPUs (32xK8=256, 48xK5=240, 64xK4=256)
+        # or on GB10 UMA when D4S4 PLE frees +14.0 GiB resident memory for C<=64.
         adaptive_rows_raw = str(
             env_vars.get("ATLAS_QWEN4_ADAPTIVE_MAX_ROWS")
             or os.environ.get("ATLAS_QWEN4_ADAPTIVE_MAX_ROWS")
             or ""
         ).strip()
+        if (
+            kt == "qwen4-35b-a3b"
+            and is_ple_d4s4
+            and 16 < concurrency <= 64
+            and not adaptive_rows_raw
+        ):
+            env_vars["ATLAS_QWEN4_ADAPTIVE_MAX_ROWS"] = "256"
+            env_vars["FLUX_QWEN4_ADAPTIVE_MAX_ROWS"] = "256"
+            adaptive_rows_raw = "256"
         adaptive_rows_256 = adaptive_rows_raw.isdigit() and int(adaptive_rows_raw) >= 256
         spec_concurrency_ceiling = 64 if (is_discrete_vram_known or adaptive_rows_256) else 16
         if (
