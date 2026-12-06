@@ -7,6 +7,7 @@ pub mod deepseek_vision;
 pub mod dense_ffn;
 pub mod deterministic_batch;
 pub mod dflash_head;
+pub mod early_exit_cd;
 pub mod ep_dispatch;
 pub mod fp8_calibration;
 pub mod glm53_dflash2_head;
@@ -63,6 +64,10 @@ pub use attn_res::{
 pub use dense_ffn::{DenseFfnLayer, FfnActivation};
 pub use dflash_head::{
     BlockDiffusionDraftHead, DDTreePayload, DflashLayer, DflashProposerState, DflashQuantization,
+};
+pub use early_exit_cd::{
+    DEFAULT_EARLY_EXIT_CD_ALPHA, DEFAULT_EARLY_EXIT_CD_OMEGA, EarlyExitCdConfig, EarlyExitCdError,
+    EarlyExitCdStats, apply_contrastive_logits_batched_in_place, apply_contrastive_logits_in_place,
 };
 pub use glm53_dflash2_head::{
     Glm53Dflash2RuntimeGeometry, Glm53Dflash2ScratchPlan, Glm53Dflash2ScratchRegion,
