@@ -52,7 +52,16 @@ fn shipped_check_needs_mxfp8_with_the_declared_shape() {
         scale: None,
         ..ok.clone()
     };
-    assert!(check_shipped("gate_proj", &bf16, (640, 2560)).is_err());
+    assert!(
+        check_shipped("gate_proj", &bf16, (640, 2560)).is_ok(),
+        "native BF16 shared_expert (Qwen4-35B-A3B) is exact"
+    );
+    let bf16_with_scale = Shipped {
+        weight: Some(D::BF16),
+        scale: Some(D::UInt8),
+        ..ok.clone()
+    };
+    assert!(check_shipped("gate_proj", &bf16_with_scale, (640, 2560)).is_err());
     let missing = Shipped {
         weight: None,
         scale: None,

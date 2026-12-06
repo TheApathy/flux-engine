@@ -383,24 +383,49 @@ impl TransformerModel {
 
             let logits_ptr = if tile_rows >= 2 {
                 if let Some(mixer) = &self.qwen4_final_mixer {
-                    let mixed = mixer.prepare_batched(
-                        tile_hidden,
-                        tile_residual,
-                        tile_rows,
-                        &self.buffers,
-                        self.gpu.as_ref(),
-                        self.config.rms_norm_eps as f32,
-                        stream,
-                    )?;
+                    let mixed = if crate::layers::qwen4_prefill_native::selected()? {
+                        mixer.prepare_prefill_exact_packed(
+                            tile_hidden,
+                            tile_residual,
+                            tile_rows,
+                            &self.buffers,
+                            self.gpu.as_ref(),
+                            self.config.rms_norm_eps as f32,
+                            stream,
+                        )?
+                    } else {
+                        mixer.prepare_batched(
+                            tile_hidden,
+                            tile_residual,
+                            tile_rows,
+                            &self.buffers,
+                            self.gpu.as_ref(),
+                            self.config.rms_norm_eps as f32,
+                            stream,
+                        )?
+                    };
                     self.final_norm_rows(mixed, normed, tile_rows as u32, stream)?;
                 } else {
                     self.final_norm_rows(tile_hidden, normed, tile_rows as u32, stream)?;
                 }
                 self.lm_head_batched(normed, tile_rows as u32, stream)?
             } else {
-                let final_input = self
-                    .qwen4_final_hidden_nvfp4(tile_hidden, tile_residual, stream)?
-                    .unwrap_or(tile_hidden);
+                let final_input = if let Some(mixer) = &self.qwen4_final_mixer
+                    && crate::layers::qwen4_prefill_native::selected()?
+                {
+                    Some(mixer.prepare_prefill_exact_packed(
+                        tile_hidden,
+                        tile_residual,
+                        1,
+                        &self.buffers,
+                        self.gpu.as_ref(),
+                        self.config.rms_norm_eps as f32,
+                        stream,
+                    )?)
+                } else {
+                    self.qwen4_final_hidden_nvfp4(tile_hidden, tile_residual, stream)?
+                }
+                .unwrap_or(tile_hidden);
                 self.final_norm_rows(final_input, normed, 1, stream)?;
                 let ptr = self.lm_head(normed, stream)?;
                 if let Some(ref rt) = self.loop_runtime

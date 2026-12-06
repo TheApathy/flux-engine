@@ -38,11 +38,6 @@ impl Qwen4HyperConnection {
             num_tokens * self.hidden_size * 2 <= buffers.sizes().norm_output,
             "Qwen4 fast mixed rows exceed norm arena"
         );
-        let inject = self
-            .inject
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("fast HC requires an injecting hyperconnection"))?;
-
         // A pending injection (ATLAS_QWEN4_PREFILL_MHC_FUSED) is applied by
         // the same pass that normalizes; take_fusable_pending admitted it.
         if let Some(p) = pending {
@@ -73,62 +68,78 @@ impl Qwen4HyperConnection {
 
         let mix_logits = buffers.qkv_output();
         let mixed = buffers.norm_output();
-        if self.upmix_admitted(down_out, residual, mixed)? {
-            // ATLAS_QWEN4_PREFILL_MHC_FUSED=upmix: the mix runs in the up
-            // projection's epilogue; the 10240-wide logits never reach DRAM.
-            qwen4_fast_proj::dequant_gemm(
-                gpu,
-                residual,
-                inject,
-                inject_logits,
-                num_tokens,
-                self.hc_count,
-                r,
-                stream,
-            )?;
-            self.upmix_prefill(
-                down_out,
-                residual,
-                inject_logits,
-                mixed,
-                num_tokens,
-                gpu,
-                stream,
-            )?;
+        if let Some(inject) = self.inject.as_ref() {
+            if self.upmix_admitted(down_out, residual, mixed)? {
+                // ATLAS_QWEN4_PREFILL_MHC_FUSED=upmix: the mix runs in the up
+                // projection's epilogue; the 10240-wide logits never reach DRAM.
+                qwen4_fast_proj::dequant_gemm(
+                    gpu,
+                    residual,
+                    inject,
+                    inject_logits,
+                    num_tokens,
+                    self.hc_count,
+                    r,
+                    stream,
+                )?;
+                self.upmix_prefill(
+                    down_out,
+                    residual,
+                    inject_logits,
+                    mixed,
+                    num_tokens,
+                    gpu,
+                    stream,
+                )?;
+            } else {
+                qwen4_fast_proj::dequant_gemm(
+                    gpu, down_out, &self.up, mix_logits, num_tokens, r, self.rank, stream,
+                )?;
+                qwen4_fast_proj::dequant_gemm(
+                    gpu,
+                    residual,
+                    inject,
+                    inject_logits,
+                    num_tokens,
+                    self.hc_count,
+                    r,
+                    stream,
+                )?;
+                KernelLaunch::new(gpu, self.mix_k)
+                    .grid([num_tokens as u32, div_ceil(self.hidden_size as u32, 256), 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(residual)
+                    .arg_ptr(mix_logits)
+                    .arg_ptr(inject_logits)
+                    .arg_ptr(mixed)
+                    .arg_u32(self.hidden_size as u32)
+                    .arg_u32(self.hc_count as u32)
+                    .launch(stream)?;
+            }
+            KernelLaunch::new(gpu, self.save_inject_k)
+                .grid([div_ceil((num_tokens * self.hc_count) as u32, 256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(residual)
+                .arg_ptr(inject_logits)
+                .arg_u32(self.hidden_size as u32)
+                .arg_u32(self.hc_count as u32)
+                .arg_u32(num_tokens as u32)
+                .launch(stream)?;
         } else {
             qwen4_fast_proj::dequant_gemm(
                 gpu, down_out, &self.up, mix_logits, num_tokens, r, self.rank, stream,
-            )?;
-            qwen4_fast_proj::dequant_gemm(
-                gpu,
-                residual,
-                inject,
-                inject_logits,
-                num_tokens,
-                self.hc_count,
-                r,
-                stream,
             )?;
             KernelLaunch::new(gpu, self.mix_k)
                 .grid([num_tokens as u32, div_ceil(self.hidden_size as u32, 256), 1])
                 .block([256, 1, 1])
                 .arg_ptr(residual)
                 .arg_ptr(mix_logits)
-                .arg_ptr(inject_logits)
+                .arg_ptr(DevicePtr::NULL)
                 .arg_ptr(mixed)
                 .arg_u32(self.hidden_size as u32)
                 .arg_u32(self.hc_count as u32)
                 .launch(stream)?;
         }
-        KernelLaunch::new(gpu, self.save_inject_k)
-            .grid([div_ceil((num_tokens * self.hc_count) as u32, 256), 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(residual)
-            .arg_ptr(inject_logits)
-            .arg_u32(self.hidden_size as u32)
-            .arg_u32(self.hc_count as u32)
-            .arg_u32(num_tokens as u32)
-            .launch(stream)?;
         // Exact-layout compatibility: mixed rows also live in each residual
         // row's first H elements (the attention tile packer reads them there).
         // Callers whose consumer reads only `mixed` may skip it (`stage`).

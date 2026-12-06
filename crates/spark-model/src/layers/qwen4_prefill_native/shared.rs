@@ -82,17 +82,22 @@ impl Shipped {
     }
 }
 
-/// MXFP8 = E4M3 values + UInt8 (UE8M0) block scales; block-128 FP8 ships
-/// BF16/F32 scales and is refused (the receipt claims an exact MXFP8 source).
+/// MXFP8 = E4M3 values + UInt8 (UE8M0) block scales, or native unquantized BF16
+/// (`scale: None`, as shipped on Qwen4-35B-A3B); block-128 FP8 ships BF16/F32
+/// scales and is refused.
 pub(crate) fn check_shipped(
     projection: &str,
     shipped: &Shipped,
     (n, k): (usize, usize),
 ) -> Result<()> {
+    let valid_dtype = matches!(
+        (shipped.weight, shipped.scale),
+        (Some(WeightDtype::FP8E4M3), Some(WeightDtype::UInt8)) | (Some(WeightDtype::BF16), None)
+    );
     ensure!(
-        shipped.weight == Some(WeightDtype::FP8E4M3) && shipped.scale == Some(WeightDtype::UInt8),
-        "{SELECTOR}: shared_expert.{projection} is not shipped as MXFP8 (weight {:?}, scale {:?}); \
-         the native shared route needs the exact MXFP8 source",
+        valid_dtype,
+        "{SELECTOR}: shared_expert.{projection} is not shipped as MXFP8 or native BF16 (weight {:?}, scale {:?}); \
+         the native shared route needs an exact MXFP8 or BF16 source",
         shipped.weight,
         shipped.scale
     );
@@ -204,20 +209,45 @@ fn free_all(gpu: &dyn GpuBackend, ptrs: &[DevicePtr]) {
     }
 }
 
-/// Dequantize the three MXFP8 projections; frees what it built on failure.
-fn build_owned(store: &WeightStore, prefix: &str, gpu: &dyn GpuBackend) -> Result<[DevicePtr; 3]> {
+/// Materialize the three BF16 projections from MXFP8 or native BF16; frees what it built on failure.
+fn build_owned(
+    store: &WeightStore,
+    prefix: &str,
+    hidden: usize,
+    inter: usize,
+    gpu: &dyn GpuBackend,
+) -> Result<[DevicePtr; 3]> {
     let mut built: Vec<DevicePtr> = Vec::with_capacity(3);
-    for projection in PROJECTIONS {
-        match crate::weight_map::dequant_mxfp8_to_bf16(
-            store,
-            &format!("{prefix}.{projection}"),
-            gpu,
-        ) {
-            Ok(w) => built.push(w.weight),
+    let stream = gpu.default_stream();
+    for (projection, (n, k)) in PROJECTIONS.iter().zip(shapes(hidden, inter)) {
+        let full = format!("{prefix}.{projection}");
+        let is_native_bf16 = store
+            .get(&format!("{full}.weight"))
+            .is_ok_and(|t| t.dtype == WeightDtype::BF16)
+            && store.get(&format!("{full}.weight_scale")).is_err();
+        let res: Result<DevicePtr> = if is_native_bf16 {
+            (|| {
+                let src = store.get(&format!("{full}.weight"))?;
+                let bytes = n * k * 2;
+                let dst = gpu.alloc(bytes)?;
+                if let Err(e) = gpu
+                    .copy_d2d_async(src.ptr, dst, bytes, stream)
+                    .and_then(|()| gpu.synchronize(stream))
+                {
+                    let _ = gpu.free(dst);
+                    return Err(e);
+                }
+                Ok(dst)
+            })()
+        } else {
+            crate::weight_map::dequant_mxfp8_to_bf16(store, &full, gpu).map(|w| w.weight)
+        };
+        match res {
+            Ok(ptr) => built.push(ptr),
             Err(e) => {
                 free_all(gpu, &built);
                 return Err(e)
-                    .with_context(|| format!("{SELECTOR}: shared: dequant {prefix}.{projection}"));
+                    .with_context(|| format!("{SELECTOR}: shared: build {prefix}.{projection}"));
             }
         }
     }
@@ -254,7 +284,10 @@ pub(crate) fn register_layer(
     }
     let (ptrs, source) = match alias {
         Some(ptrs) => (ptrs, Source::Alias),
-        None => (build_owned(store, &prefix, gpu)?, Source::Owned),
+        None => (
+            build_owned(store, &prefix, hidden, inter, gpu)?,
+            Source::Owned,
+        ),
     };
     let entry = SharedBf16 {
         gate: ptrs[0],
