@@ -12,6 +12,7 @@ use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Json, Response};
+use futures::StreamExt as _;
 use serde_json::Value;
 
 use super::scoring::{
@@ -19,8 +20,8 @@ use super::scoring::{
     write_rubric_question_suffix,
 };
 use super::types::{
-    DecisionAnswer, DecisionResponse, DecisionUsage, DecisionValidationError, NamedQuestion,
-    ValidatedDecisionRequest,
+    DecisionAnswer, DecisionResponse, DecisionUsage, DecisionValidationError,
+    MAX_DECISION_QUESTIONS, NamedQuestion, ValidatedDecisionRequest,
 };
 use crate::AppState;
 use crate::api::inference_impl::try_admit_scheduler;
@@ -184,6 +185,56 @@ pub async fn execute_systemone_with_state(state: &Arc<AppState>, body: &[u8]) ->
     execute_validated_decisions(state, validated).await
 }
 
+struct PreparedQuestion {
+    named_q: NamedQuestion,
+    prompt_tokens: Vec<u32>,
+    session_hash: u64,
+}
+
+/// Resolve bounded scheduler fan-out width (`1..=MAX_DECISION_QUESTIONS`) from
+/// resolved batch capacity and admission channel capacity.
+pub(super) fn decision_concurrency(state: &AppState) -> usize {
+    let channel_cap = state.request_tx.max_capacity().max(1);
+    let configured_batch = state
+        .serving
+        .get("concurrency")
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(state.max_batch_size);
+    let effective = if configured_batch == 0 {
+        channel_cap
+    } else {
+        configured_batch.min(channel_cap)
+    };
+    effective.clamp(1, MAX_DECISION_QUESTIONS)
+}
+
+/// Detect whether radix KV prefix caching is advertised on `state.serving`,
+/// enabling a question-0 scout pass to populate shared `<state>` KV blocks
+/// before fanning out questions `1..N` concurrently.
+pub(super) fn prefix_cache_scout_enabled(state: &AppState) -> bool {
+    state
+        .serving
+        .get("enable_prefix_caching")
+        .or_else(|| state.serving.get("prefix_caching"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+async fn evaluate_prepared_question(
+    state: Arc<AppState>,
+    pq: PreparedQuestion,
+) -> Result<(String, DecisionAnswer, usize), Response> {
+    let (step, prompt_len) =
+        submit_single_pass_tokens(&state, pq.prompt_tokens, pq.session_hash, &pq.named_q).await?;
+    let answer =
+        score_question_step(&state.tokenizer, &pq.named_q.question, &step).map_err(|msg| {
+            let param = format!("questions.{}", pq.named_q.name);
+            openai_status_error_response(StatusCode::INTERNAL_SERVER_ERROR, msg, Some(&param), None)
+        })?;
+    Ok((pq.named_q.name, answer, prompt_len))
+}
+
 /// Execute a validated System One decision request via single-pass zero-decode
 /// logprobs (`max_tokens = 1`, `temperature = 0.0`, `enable_thinking = false`),
 /// reporting `output_tokens = 0`.
@@ -191,11 +242,14 @@ pub async fn execute_validated_decisions(
     state: &Arc<AppState>,
     req: ValidatedDecisionRequest,
 ) -> Response {
-    let mut answers: BTreeMap<String, DecisionAnswer> = BTreeMap::new();
-    let mut sum_prompt_tokens: usize = 0;
+    let ValidatedDecisionRequest {
+        model: _,
+        state: state_text,
+        questions,
+    } = req;
 
-    let shared_prefix = if req.questions.len() > 1 {
-        match SharedRubricPrefix::prepare(state, &req.state, &req.questions[0]) {
+    let shared_prefix = if questions.len() > 1 {
+        match SharedRubricPrefix::prepare(state, &state_text, &questions[0]) {
             Ok(plan) => Some(plan),
             Err(err) => return err.into_openai_response(),
         }
@@ -203,41 +257,83 @@ pub async fn execute_validated_decisions(
         None
     };
 
-    for (idx, named_q) in req.questions.iter().enumerate() {
+    // Pre-tokenize and length-check all questions deterministically in request order
+    // so validation errors fail fast before any scheduler slot is consumed and so
+    // concurrent batch admission enqueues ready prompts back-to-back.
+    let mut prepared: Vec<PreparedQuestion> = Vec::with_capacity(questions.len());
+    for (idx, named_q) in questions.into_iter().enumerate() {
         let prompt_tokens = match render_question_prompt_tokens(
             state,
-            &req.state,
+            &state_text,
             idx,
-            named_q,
+            &named_q,
             shared_prefix.as_ref(),
         ) {
             Ok(tokens) => tokens,
             Err(err) => return err.into_openai_response(),
         };
+        let prompt_len = prompt_tokens.len();
+        if prompt_len >= state.max_seq_len {
+            return DecisionValidationError::with_code(
+                format!(
+                    "rubric prompt length {prompt_len} exceeds model max_seq_len {}",
+                    state.max_seq_len
+                ),
+                Some("state"),
+                "context_length_exceeded",
+            )
+            .into_openai_response();
+        }
         let session_hash = shared_prefix
             .as_ref()
             .and_then(SharedRubricPrefix::cached_session_hash)
             .unwrap_or_else(|| crate::session_manager::compute_session_hash(&prompt_tokens));
+        prepared.push(PreparedQuestion {
+            named_q,
+            prompt_tokens,
+            session_hash,
+        });
+    }
 
-        let (step, prompt_len) =
-            match submit_single_pass_tokens(state, prompt_tokens, session_hash, named_q).await {
-                Ok(pair) => pair,
+    let mut answers: BTreeMap<String, DecisionAnswer> = BTreeMap::new();
+    let mut sum_prompt_tokens: usize = 0;
+    let concurrency = decision_concurrency(state);
+
+    if concurrency <= 1 || prepared.len() <= 1 {
+        for pq in prepared {
+            let (name, answer, prompt_len) =
+                match evaluate_prepared_question(Arc::clone(state), pq).await {
+                    Ok(triple) => triple,
+                    Err(resp) => return resp,
+                };
+            sum_prompt_tokens = sum_prompt_tokens.saturating_add(prompt_len);
+            answers.insert(name, answer);
+        }
+    } else {
+        let mut iter = prepared.into_iter();
+        if prefix_cache_scout_enabled(state)
+            && let Some(scout) = iter.next()
+        {
+            let (name, answer, prompt_len) =
+                match evaluate_prepared_question(Arc::clone(state), scout).await {
+                    Ok(triple) => triple,
+                    Err(resp) => return resp,
+                };
+            sum_prompt_tokens = sum_prompt_tokens.saturating_add(prompt_len);
+            answers.insert(name, answer);
+        }
+
+        let mut in_flight = futures::stream::iter(iter)
+            .map(|pq| evaluate_prepared_question(Arc::clone(state), pq))
+            .buffer_unordered(concurrency);
+        while let Some(result) = in_flight.next().await {
+            let (name, answer, prompt_len) = match result {
+                Ok(triple) => triple,
                 Err(resp) => return resp,
             };
-        sum_prompt_tokens = sum_prompt_tokens.saturating_add(prompt_len);
-        let answer = match score_question_step(&state.tokenizer, &named_q.question, &step) {
-            Ok(ans) => ans,
-            Err(msg) => {
-                let param = format!("questions.{}", named_q.name);
-                return openai_status_error_response(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    msg,
-                    Some(&param),
-                    None,
-                );
-            }
-        };
-        answers.insert(named_q.name.clone(), answer);
+            sum_prompt_tokens = sum_prompt_tokens.saturating_add(prompt_len);
+            answers.insert(name, answer);
+        }
     }
 
     let response = DecisionResponse {

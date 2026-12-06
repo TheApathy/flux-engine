@@ -14,7 +14,8 @@ use tokio::sync::mpsc;
 
 use super::handlers::{
     SharedRubricPrefix, decisions_handler, execute_systemone_with_state,
-    render_question_prompt_tokens, render_rubric_prompt_tokens, systemone_handler,
+    execute_validated_decisions, render_question_prompt_tokens, render_rubric_prompt_tokens,
+    systemone_handler,
 };
 use super::scoring::{
     NOUL_FALSE_CODE, NOUL_TRUE_CODE, build_rubric_messages, build_rubric_prompt,
@@ -1178,4 +1179,389 @@ fn precomputed_rubric_code_cache_preserves_exact_scoring_across_tokenizers_and_c
             }
         }
     }
+}
+
+fn fixture_app_state_with_serving(
+    max_seq_len: usize,
+    max_batch_size: usize,
+    channel_cap: usize,
+    serving: Value,
+) -> (
+    Arc<AppState>,
+    mpsc::Receiver<InferenceRequest>,
+    ChatTokenizer,
+) {
+    let tokenizer = fixture_tokenizer();
+    let tok_clone = fixture_tokenizer();
+    let (request_tx, request_rx) = mpsc::channel(channel_cap);
+    let state = Arc::new(AppState {
+        tokenizer,
+        model_name: "qwen3.8-decisions-fixture".to_string(),
+        max_seq_len,
+        max_batch_size,
+        serving,
+        yarn_context: false,
+        request_tx,
+        vision_config: None,
+        dsv41: false,
+        dsv41_vision: None,
+        default_temperature: 0.7,
+        default_top_k: 20,
+        default_top_p: 0.95,
+        default_top_n_sigma: 0.0,
+        default_min_p: 0.0,
+        tool_call_parser: None,
+        reasoning_parser: None,
+        think_end_token_id: None,
+        think_start_token_id: None,
+        tool_max_tokens: 256,
+        default_max_tokens: None,
+        sampling_presets: Default::default(),
+        tool_call_start_token_id: None,
+        auto_compact_threshold: None,
+        model_ready: Arc::new(AtomicBool::new(true)),
+        request_timeout: 30,
+        effective_context: 0,
+        behavior: Default::default(),
+        disable_thinking: false,
+        disable_simhash_watchdog: true,
+        default_chat_template_kwargs: None,
+        runtime: crate::runtime_settings::RuntimeSettings::for_tests(max_seq_len),
+        response_store: crate::response_store::ResponseStore::with_config(
+            4,
+            Duration::from_secs(60),
+        ),
+        rate_limiter: crate::rate_limiter::RateLimiter::with_config(
+            crate::rate_limiter::RateLimitConfig {
+                rpm: 0,
+                tpm: 0,
+                burst_rpm: 0,
+                burst_tpm: 0,
+            },
+        ),
+        conversation_store: crate::conversation_store::ConversationStore::with_config(
+            4,
+            Duration::from_secs(60),
+        ),
+        dump_writer: None,
+        auth: None,
+    });
+    (state, request_rx, tok_clone)
+}
+
+fn deterministic_mock_step_for_prompt(prompt_tokens: &[u32], tok: &ChatTokenizer) -> TokenLogprobs {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &t in prompt_tokens {
+        hash ^= u64::from(t);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let probes = ["A", "B", "C", "D", "Yes", "No", "0", "1", "2", "3", "4"];
+    let mut top = Vec::with_capacity(probes.len());
+    for (idx, p) in probes.iter().enumerate() {
+        let tid = tok.encode(p).expect("encode fixture token")[0];
+        let mixed = hash
+            .wrapping_add((idx as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            .rotate_left(13);
+        let frac = ((mixed & 0xffff) as f32) / 65535.0;
+        top.push((tid, -0.2 - frac * 4.0));
+    }
+    top.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    TokenLogprobs {
+        token_id: top[0].0,
+        logprob: top[0].1,
+        top,
+    }
+}
+
+#[test]
+fn concurrent_fan_out_batches_up_to_concurrency_and_preserves_c1_through_c16_determinism() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    let payload = json!({
+        "state": " Enterprise customer telemetry report with twelve independent rubric checks. ".repeat(32),
+        "questions": {
+            "q01_c": { "type": "choice", "criteria": { "praise": "Good", "complaint": "Bad", "question": "Ask" } },
+            "q02_n": { "type": "noul", "instructions": "Check 2" },
+            "q03_s": { "type": "score", "criteria": ["L0", "L1", "L2", "L3"] },
+            "q04_c": { "type": "choice", "criteria": { "praise": "Pos", "complaint": "Neg" } },
+            "q05_n": { "type": "noul", "criteria": { "false": "F", "true": "T" } },
+            "q06_s": { "type": "score", "criteria": ["S0", "S1", "S2"] },
+            "q07_c": { "type": "choice", "criteria": { "praise": null, "complaint": null, "question": null, "other": null } },
+            "q08_n": { "type": "noul", "instructions": "Check 8" },
+            "q09_s": { "type": "score", "criteria": ["A0", "A1", "A2", "A3", "A4"] },
+            "q10_c": { "type": "choice", "criteria": { "complaint": "Issue", "praise": "Kudos" } },
+            "q11_n": { "type": "noul", "instructions": "Check 11" },
+            "q12_s": { "type": "score", "criteria": ["Low", "High"] }
+        }
+    });
+    let validated = ValidatedDecisionRequest::from_value(&payload).expect("valid 12-q request");
+
+    rt.block_on(async {
+        let mut baseline_c1: Option<DecisionResponse> = None;
+
+        for concurrency in 1usize..=16 {
+            let (state, mut request_rx, tok) = fixture_app_state_with_serving(
+                8192,
+                concurrency,
+                concurrency.max(32),
+                json!({ "concurrency": concurrency }),
+            );
+
+            let sched = tokio::spawn(async move {
+                let mut max_batch_seen = 0usize;
+                let mut total_served = 0usize;
+                while let Some(first) = request_rx.recv().await {
+                    for _ in 0..4 {
+                        tokio::task::yield_now().await;
+                    }
+                    let mut batch = vec![first];
+                    while batch.len() < concurrency {
+                        match request_rx.try_recv() {
+                            Ok(req) => batch.push(req),
+                            Err(_) => break,
+                        }
+                    }
+                    max_batch_seen = max_batch_seen.max(batch.len());
+                    total_served += batch.len();
+
+                    // Respond in reverse arrival order to exercise out-of-order completion!
+                    for req in batch.into_iter().rev() {
+                        match req {
+                            InferenceRequest::Blocking {
+                                prompt_tokens,
+                                response_tx,
+                                ..
+                            } => {
+                                let lp = deterministic_mock_step_for_prompt(&prompt_tokens, &tok);
+                                let _ = response_tx.send(Ok(InferenceResponse {
+                                    output_tokens: vec![lp.token_id],
+                                    thinking_output_boundary: None,
+                                    finish_reason: "length".to_string(),
+                                    time_to_first_token_ms: 1.0,
+                                    decode_time_ms: 0.0,
+                                    logprobs: vec![lp],
+                                    reasoning_tokens: 0,
+                                    cached_prompt_tokens: 0,
+                                    think_nudges: 0,
+                                    stop_cause: None,
+                                }));
+                            }
+                            InferenceRequest::Streaming { .. } => {
+                                panic!("decisions must not use streaming")
+                            }
+                        }
+                    }
+                    if total_served == 12 {
+                        break;
+                    }
+                }
+                max_batch_seen
+            });
+
+            let resp = execute_validated_decisions(&state, validated.clone()).await;
+            let max_batch_seen = sched.await.expect("join scheduler");
+            let (status, val) = response_json(resp).await;
+            assert_eq!(status, StatusCode::OK, "C={concurrency} failed: {val}");
+            let parsed: DecisionResponse =
+                serde_json::from_value(val).expect("deserialize DecisionResponse");
+
+            let expected_peak_batch = concurrency.min(12);
+            assert_eq!(
+                max_batch_seen, expected_peak_batch,
+                "C={concurrency} must batch {expected_peak_batch} concurrent questions together"
+            );
+            assert_eq!(parsed.usage.output_tokens, 0);
+            assert_eq!(parsed.answers, parsed.decisions);
+
+            if let Some(ref want) = baseline_c1 {
+                assert_eq!(
+                    &parsed, want,
+                    "DecisionResponse diverged at C={concurrency} vs C=1"
+                );
+            } else {
+                baseline_c1 = Some(parsed);
+            }
+        }
+    });
+}
+
+#[test]
+fn prefix_cache_scout_warmup_populates_question_zero_before_concurrent_fan_out() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    let payload = json!({
+        "state": "Shared prefix document for radix KV cache warmup verification. ".repeat(24),
+        "questions": {
+            "q1": { "type": "noul", "instructions": "First scout question" },
+            "q2": { "type": "noul", "instructions": "Second question" },
+            "q3": { "type": "score", "criteria": ["L0", "L1", "L2"] },
+            "q4": { "type": "choice", "criteria": { "praise": "Good", "complaint": "Bad" } },
+            "q5": { "type": "noul", "instructions": "Fifth question" },
+            "q6": { "type": "score", "criteria": ["S0", "S1", "S2", "S3"] }
+        }
+    });
+    let validated = ValidatedDecisionRequest::from_value(&payload).expect("valid 6-q request");
+
+    rt.block_on(async {
+        let (state, mut request_rx, tok) = fixture_app_state_with_serving(
+            8192,
+            8,
+            32,
+            json!({ "concurrency": 8, "enable_prefix_caching": true }),
+        );
+
+        let sched = tokio::spawn(async move {
+            // Wave 0 (Scout): exactly 1 request must be in flight until we respond!
+            let scout_req = request_rx.recv().await.expect("receive scout request");
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                request_rx.try_recv().is_err(),
+                "questions 1..N must wait for prefix-cache scout question 0 to finish"
+            );
+            match scout_req {
+                InferenceRequest::Blocking {
+                    prompt_tokens,
+                    response_tx,
+                    ..
+                } => {
+                    let lp = deterministic_mock_step_for_prompt(&prompt_tokens, &tok);
+                    let _ = response_tx.send(Ok(InferenceResponse {
+                        output_tokens: vec![lp.token_id],
+                        thinking_output_boundary: None,
+                        finish_reason: "length".to_string(),
+                        time_to_first_token_ms: 1.0,
+                        decode_time_ms: 0.0,
+                        logprobs: vec![lp],
+                        reasoning_tokens: 0,
+                        cached_prompt_tokens: 0,
+                        think_nudges: 0,
+                        stop_cause: None,
+                    }));
+                }
+                InferenceRequest::Streaming { .. } => panic!("unexpected streaming"),
+            }
+
+            // Wave 1 (Fan-out): remaining 5 questions must arrive concurrently!
+            let first_fan = request_rx.recv().await.expect("receive fan-out wave");
+            for _ in 0..4 {
+                tokio::task::yield_now().await;
+            }
+            let mut fan_batch = vec![first_fan];
+            while let Ok(req) = request_rx.try_recv() {
+                fan_batch.push(req);
+            }
+            let fan_len = fan_batch.len();
+            for req in fan_batch {
+                if let InferenceRequest::Blocking {
+                    prompt_tokens,
+                    response_tx,
+                    ..
+                } = req
+                {
+                    let lp = deterministic_mock_step_for_prompt(&prompt_tokens, &tok);
+                    let _ = response_tx.send(Ok(InferenceResponse {
+                        output_tokens: vec![lp.token_id],
+                        thinking_output_boundary: None,
+                        finish_reason: "length".to_string(),
+                        time_to_first_token_ms: 1.0,
+                        decode_time_ms: 0.0,
+                        logprobs: vec![lp],
+                        reasoning_tokens: 0,
+                        cached_prompt_tokens: 0,
+                        think_nudges: 0,
+                        stop_cause: None,
+                    }));
+                }
+            }
+            fan_len
+        });
+
+        let resp = execute_validated_decisions(&state, validated).await;
+        let fan_len = sched.await.expect("join scout scheduler");
+        assert_eq!(
+            fan_len, 5,
+            "all 5 remaining questions must fan out concurrently"
+        );
+        let (status, val) = response_json(resp).await;
+        assert_eq!(status, StatusCode::OK, "scout response failed: {val}");
+        let parsed: DecisionResponse = serde_json::from_value(val).expect("parse response");
+        assert_eq!(parsed.answers.len(), 6);
+        assert_eq!(parsed.usage.output_tokens, 0);
+    });
+}
+
+#[test]
+fn concurrent_execution_preserves_fail_fast_http_errors_and_send_bounds() {
+    fn assert_send_future<F: std::future::Future + Send>(_: F) {}
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build tokio runtime");
+
+    rt.block_on(async {
+        let (state_check, _rx_check, _) = fixture_app_state(4096);
+        let dummy_req = ValidatedDecisionRequest::from_value(&json!({
+            "state": "check send",
+            "questions": { "q1": { "type": "noul" } }
+        }))
+        .expect("valid dummy req");
+        let fut = execute_validated_decisions(&state_check, dummy_req);
+        assert_send_future(fut);
+
+        // 1. Fail-fast context_length_exceeded before admitting ANY question to scheduler.
+        let (tiny_state, mut tiny_rx, _) = fixture_app_state(12);
+        let long_req = ValidatedDecisionRequest::from_value(&json!({
+            "state": "word ".repeat(30),
+            "questions": {
+                "q1": { "type": "noul" },
+                "q2": { "type": "noul" }
+            }
+        }))
+        .expect("valid long req");
+        let (status, err_val) =
+            response_json(execute_validated_decisions(&tiny_state, long_req).await).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(err_val["error"]["code"], "context_length_exceeded");
+        assert!(
+            tiny_rx.try_recv().is_err(),
+            "no request should enter scheduler when pre-check fails"
+        );
+
+        // 2. Fail-fast 500 propagation when one concurrent question fails in scheduler.
+        let (err_state, mut err_rx, _) =
+            fixture_app_state_with_serving(4096, 4, 16, json!({ "concurrency": 4 }));
+        let multi_req = ValidatedDecisionRequest::from_value(&json!({
+            "state": "test fail fast",
+            "questions": {
+                "q1": { "type": "noul" },
+                "q2": { "type": "noul" },
+                "q3": { "type": "noul" }
+            }
+        }))
+        .expect("valid multi req");
+        let err_sched = tokio::spawn(async move {
+            if let Some(InferenceRequest::Blocking { response_tx, .. }) = err_rx.recv().await {
+                let _ = response_tx.send(Err(anyhow::anyhow!("simulated GPU fault")));
+            }
+        });
+        let (status, err_val) =
+            response_json(execute_validated_decisions(&err_state, multi_req).await).await;
+        err_sched.await.expect("join err scheduler");
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            err_val["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("simulated GPU fault")
+        );
+    });
 }
