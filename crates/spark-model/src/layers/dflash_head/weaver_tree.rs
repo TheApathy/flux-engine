@@ -56,6 +56,8 @@
 //! multi-branch construction with `ATLAS_DFLASH_TREE_BUDGET` nodes (default
 //! 16). The default `0` keeps the bit-identical v1.2.9 flat chain.
 
+use std::fmt;
+
 use anyhow::{Context, Result, bail, ensure};
 
 use super::ddtree::TreePayload;
@@ -81,6 +83,13 @@ const GUMBEL_STD: f32 = 1.282_549_8;
 /// near-tie would be pruned. With the default sigma this keeps any branch
 /// within 1.5 nats (≈4.5× likelihood) of the best path at its depth.
 const SIGMA_FLOOR: f32 = 1.0;
+
+/// Maximum frontier anchors in one expansion round (`1` root + `GDN_MAX_TREE_SIZE` slots).
+const MAX_FRONTIER: usize = GDN_MAX_TREE_SIZE + 1;
+/// Fast-path stack capacity for per-round proposals (covers default/common shapes).
+const FAST_PROPOSAL_CAP: usize = 32;
+/// Worst-case per-round proposals (`MAX_FRONTIER * GDN_MAX_TREE_SIZE = 272`).
+const MAX_PROPOSAL_CAP: usize = MAX_FRONTIER * GDN_MAX_TREE_SIZE;
 
 // ── Runtime gate ────────────────────────────────────────────────────────────
 
@@ -314,7 +323,9 @@ impl DraftCandidates {
                 continue;
             }
             let lse = max + row.iter().map(|l| (l - max).exp()).sum::<f32>().ln();
-            row.iter_mut().for_each(|l| *l -= lse);
+            for l in row.iter_mut() {
+                *l -= lse;
+            }
         }
         Self::try_new(block_steps, top_k, token_ids, logprobs)
     }
@@ -331,27 +342,44 @@ impl DraftCandidates {
 
     /// Token ids and log-probabilities of row `step`.
     pub fn row(&self, step: usize) -> (&[u32], &[f32]) {
-        let range = step * self.top_k..(step + 1) * self.top_k;
-        (&self.token_ids[range.clone()], &self.logprobs[range])
+        let start = step * self.top_k;
+        let end = start + self.top_k;
+        (&self.token_ids[start..end], &self.logprobs[start..end])
     }
 
-    /// Standard deviation of row `step`'s finite log-probabilities.
+    /// Standard deviation of row `step`'s finite log-probabilities (zero-alloc,
+    /// preserving exact sequential FP32 sum order).
+    #[inline]
     fn row_std(&self, step: usize) -> f32 {
         let (_, scores) = self.row(step);
-        let finite: Vec<f32> = scores.iter().copied().filter(|s| s.is_finite()).collect();
-        if finite.len() < 2 {
+        let mut count = 0usize;
+        let mut sum = 0.0f32;
+        for &s in scores {
+            if s.is_finite() {
+                count += 1;
+                sum += s;
+            }
+        }
+        if count < 2 {
             return 0.0;
         }
-        let n = finite.len() as f32;
-        let mean = finite.iter().sum::<f32>() / n;
-        (finite.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / n).sqrt()
+        let n = count as f32;
+        let mean = sum / n;
+        let mut sq_sum = 0.0f32;
+        for &s in scores {
+            if s.is_finite() {
+                let diff = s - mean;
+                sq_sum += diff * diff;
+            }
+        }
+        (sq_sum / n).sqrt()
     }
 }
 
 // ── Tree ────────────────────────────────────────────────────────────────────
 
 /// One drafted node of a Weaver tree.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TreeSlot {
     /// Drafted token.
     pub token_id: u32,
@@ -370,15 +398,49 @@ pub struct TreeSlot {
     pub path_hash: u64,
 }
 
+impl TreeSlot {
+    const EMPTY: Self = Self {
+        token_id: 0,
+        parent_slot: None,
+        depth: 0,
+        path_logprob: 0.0,
+        edge_logprob: 0.0,
+        key_score: 0.0,
+        path_hash: 0,
+    };
+}
+
 /// A linearized Weaver token tree (DFS pre-order, `len <= GDN_MAX_TREE_SIZE`).
-#[derive(Debug, Clone, PartialEq)]
+///
+/// Stored entirely inline without heap allocations (`GDN_MAX_TREE_SIZE = 16`).
+#[derive(Clone)]
 pub struct WeaverTree {
-    slots: Vec<TreeSlot>,
-    token_ids: Vec<u32>,
-    parent_indices: Vec<i32>,
-    depths: Vec<u32>,
-    ancestor_mask: Vec<u16>,
+    slots: [TreeSlot; GDN_MAX_TREE_SIZE],
+    token_ids: [u32; GDN_MAX_TREE_SIZE],
+    parent_indices: [i32; GDN_MAX_TREE_SIZE],
+    depths: [u32; GDN_MAX_TREE_SIZE],
+    ancestor_mask: [u16; GDN_MAX_TREE_SIZE],
+    len: usize,
     root_hash: u64,
+}
+
+impl PartialEq for WeaverTree {
+    fn eq(&self, other: &Self) -> bool {
+        self.len == other.len && self.root_hash == other.root_hash && self.slots() == other.slots()
+    }
+}
+
+impl fmt::Debug for WeaverTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeaverTree")
+            .field("slots", &self.slots())
+            .field("token_ids", &self.token_ids())
+            .field("parent_indices", &self.parent_indices())
+            .field("depths", &self.depths())
+            .field("ancestor_mask", &self.ancestor_mask())
+            .field("root_hash", &self.root_hash)
+            .finish()
+    }
 }
 
 impl WeaverTree {
@@ -397,7 +459,7 @@ impl WeaverTree {
             n <= GDN_MAX_TREE_SIZE,
             "tree payload has {n} nodes, GDN tree verify admits <= {GDN_MAX_TREE_SIZE}"
         );
-        let mut slots: Vec<TreeSlot> = Vec::with_capacity(n);
+        let mut slots = [TreeSlot::EMPTY; GDN_MAX_TREE_SIZE];
         for (i, (&token_id, &parent)) in payload
             .tree_token_ids
             .iter()
@@ -415,7 +477,7 @@ impl WeaverTree {
                 Some(p)
             };
             ensure!(
-                !slots
+                !slots[..i]
                     .iter()
                     .any(|s| s.parent_slot == parent_slot && s.token_id == token_id),
                 "tree payload node {i} duplicates sibling token {token_id}"
@@ -424,7 +486,7 @@ impl WeaverTree {
                 None => (1, root_hash),
                 Some(p) => (slots[p].depth + 1, slots[p].path_hash),
             };
-            slots.push(TreeSlot {
+            slots[i] = TreeSlot {
                 token_id,
                 parent_slot,
                 depth,
@@ -432,108 +494,135 @@ impl WeaverTree {
                 edge_logprob: 0.0,
                 key_score: 0.0,
                 path_hash: child_path_hash(parent_hash, token_id),
-            });
+            };
         }
-        Ok(Self::from_ordered_slots(slots, root_hash))
+        Ok(Self::from_ordered_array(slots, n, root_hash))
     }
 
-    /// Assemble derived arrays from topologically ordered slots.
-    fn from_ordered_slots(slots: Vec<TreeSlot>, root_hash: u64) -> Self {
-        let token_ids = slots.iter().map(|s| s.token_id).collect();
-        let parent_indices = slots
-            .iter()
-            .map(|s| s.parent_slot.map_or(-1, |p| p as i32))
-            .collect();
-        let depths = slots.iter().map(|s| s.depth).collect();
-        let mut ancestor_mask: Vec<u16> = Vec::with_capacity(slots.len());
-        for (i, slot) in slots.iter().enumerate() {
-            let inherited = slot.parent_slot.map_or(0, |p| ancestor_mask[p]);
-            ancestor_mask.push(inherited | (1u16 << i));
+    /// Assemble derived inline arrays from `slots[..len]` in topological order.
+    #[inline]
+    fn from_ordered_array(
+        slots: [TreeSlot; GDN_MAX_TREE_SIZE],
+        len: usize,
+        root_hash: u64,
+    ) -> Self {
+        let mut token_ids = [0u32; GDN_MAX_TREE_SIZE];
+        let mut parent_indices = [0i32; GDN_MAX_TREE_SIZE];
+        let mut depths = [0u32; GDN_MAX_TREE_SIZE];
+        let mut ancestor_mask = [0u16; GDN_MAX_TREE_SIZE];
+
+        for i in 0..len {
+            let slot = &slots[i];
+            token_ids[i] = slot.token_id;
+            depths[i] = slot.depth;
+            let (parent_idx, inherited) = match slot.parent_slot {
+                None => (-1, 0u16),
+                Some(p) => (p as i32, ancestor_mask[p]),
+            };
+            parent_indices[i] = parent_idx;
+            ancestor_mask[i] = inherited | (1u16 << i);
         }
+
         Self {
             slots,
             token_ids,
             parent_indices,
             depths,
             ancestor_mask,
+            len,
             root_hash,
         }
     }
 
     /// Number of drafted nodes.
+    #[inline]
     pub fn len(&self) -> usize {
-        self.slots.len()
+        self.len
     }
 
     /// Whether the tree has no drafted nodes.
+    #[inline]
     pub fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.len == 0
     }
 
     /// Per-node detail.
+    #[inline]
     pub fn slots(&self) -> &[TreeSlot] {
-        &self.slots
+        &self.slots[..self.len]
     }
 
     /// Linearized drafted tokens.
+    #[inline]
     pub fn token_ids(&self) -> &[u32] {
-        &self.token_ids
+        &self.token_ids[..self.len]
     }
 
     /// Parent index per node, `-1` for root children (DDTree / GDN convention).
+    #[inline]
     pub fn parent_indices(&self) -> &[i32] {
-        &self.parent_indices
+        &self.parent_indices[..self.len]
     }
 
     /// Depth per node (`1` for root children); equals
     /// `ddtree_gdn_contract::path_lengths(parent_indices)`.
+    #[inline]
     pub fn depths(&self) -> &[u32] {
-        &self.depths
+        &self.depths[..self.len]
     }
 
     /// Ancestor bitmask rows: bit `j` of row `i` is set iff node `i` may attend
     /// node `j` (`j` is `i` or an ancestor of `i`).
+    #[inline]
     pub fn ancestor_mask(&self) -> &[u16] {
-        &self.ancestor_mask
+        &self.ancestor_mask[..self.len]
     }
 
     /// Whether node `i` attends node `j` under tree-causal attention.
+    #[inline]
     pub fn attends(&self, i: usize, j: usize) -> bool {
-        i < self.len() && j < self.len() && self.ancestor_mask[i] & (1u16 << j) != 0
+        i < self.len && j < self.len && (self.ancestor_mask[i] & (1u16 << j)) != 0
     }
 
     /// Dense row-major `[N, N]` boolean ancestor mask.
     pub fn dense_ancestor_mask(&self) -> Vec<bool> {
-        let n = self.len();
-        (0..n * n)
-            .map(|idx| self.attends(idx / n, idx % n))
-            .collect()
+        let n = self.len;
+        let mut out = Vec::with_capacity(n * n);
+        for &row_mask in &self.ancestor_mask[..n] {
+            for j in 0..n {
+                out.push((row_mask & (1u16 << j)) != 0);
+            }
+        }
+        out
     }
 
     /// Deepest node depth (`0` for an empty tree).
     pub fn max_depth(&self) -> u32 {
-        self.depths.iter().copied().max().unwrap_or(0)
+        self.depths().iter().copied().max().unwrap_or(0)
     }
 
     /// Hash seeding the root's children noise.
+    #[inline]
     pub fn root_hash(&self) -> u64 {
         self.root_hash
     }
 
     /// Children of `parent` (`None` = root), in slot order.
     pub fn children(&self, parent: Option<usize>) -> impl Iterator<Item = usize> + '_ {
-        self.slots
+        let target = parent.map_or(-1, |p| p as i32);
+        let start = parent.map_or(0, |p| (p + 1).min(self.len));
+        self.parent_indices[start..self.len]
             .iter()
             .enumerate()
-            .filter(move |(_, s)| s.parent_slot == parent)
-            .map(|(i, _)| i)
+            .filter(move |(_, p)| **p == target)
+            .map(move |(off, _)| start + off)
     }
 
     /// Copy into the DDTree payload the scheduler and verify path consume.
     pub fn to_payload(&self) -> TreePayload {
         TreePayload {
-            tree_token_ids: self.token_ids.clone(),
-            parent_indices: self.parent_indices.clone(),
+            tree_token_ids: self.token_ids().to_vec(),
+            parent_indices: self.parent_indices().to_vec(),
         }
     }
 }
@@ -547,11 +636,30 @@ enum Anchor {
     Slot(usize),
 }
 
-/// A proposed child awaiting pruning and budget admission.
-#[derive(Debug, Clone, PartialEq)]
+/// Compact stack proposal awaiting pruning and budget admission.
+#[derive(Clone, Copy)]
 struct Proposal {
+    key_score: f32,
+    path_logprob: f32,
+    edge_logprob: f32,
+    token_id: u32,
+    depth: u8,
     parent: Anchor,
-    slot: TreeSlot,
+    parent_hash: u64,
+    cached_child_hash: u64,
+}
+
+impl Proposal {
+    const EMPTY: Self = Self {
+        key_score: 0.0,
+        path_logprob: 0.0,
+        edge_logprob: 0.0,
+        token_id: 0,
+        depth: 0,
+        parent: Anchor::Root,
+        parent_hash: 0,
+        cached_child_hash: 0,
+    };
 }
 
 /// Builds [`WeaverTree`]s from DFlash2 block candidates.
@@ -578,91 +686,222 @@ impl WeaverTreeBuilder {
     pub fn build(&self, candidates: &DraftCandidates, root_hash: u64) -> Result<WeaverTree> {
         let shape = &self.shape;
         let depth_cap = shape.max_depth.min(candidates.block_steps());
-        let step_sigma: Vec<f32> = (0..depth_cap)
-            .map(|d| {
-                let noise = shape.noise_scale * GUMBEL_STD;
-                (candidates.row_std(d).powi(2) + noise * noise)
-                    .sqrt()
-                    .max(SIGMA_FLOOR)
-            })
-            .collect();
 
-        let mut slots: Vec<TreeSlot> = Vec::with_capacity(shape.tree_budget);
-        let mut expanded: Vec<bool> = Vec::with_capacity(shape.tree_budget);
-        let mut root_expanded = false;
-        let mut best_key_at_depth = vec![f32::NEG_INFINITY; depth_cap + 1];
-
-        for _round in 0..shape.rounds {
-            if slots.len() >= shape.tree_budget {
-                break;
-            }
-            // Frontier: unexpanded anchors that can still grow, best key first.
-            let mut frontier: Vec<(Anchor, f32)> = Vec::new();
-            if !root_expanded {
-                frontier.push((Anchor::Root, 0.0));
-            }
-            frontier.extend(
-                slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, s)| !expanded[*i] && (s.depth as usize) < depth_cap)
-                    .map(|(i, s)| (Anchor::Slot(i), s.key_score)),
-            );
-            if frontier.is_empty() {
-                break;
-            }
-            frontier.sort_by(|a, b| b.1.total_cmp(&a.1));
-            frontier.truncate(shape.expand_per_round);
-
-            let mut proposals: Vec<Proposal> = Vec::new();
-            for &(anchor, _) in &frontier {
-                match anchor {
-                    Anchor::Root => root_expanded = true,
-                    Anchor::Slot(i) => expanded[i] = true,
-                }
-                proposals.extend(self.propose_children(candidates, &slots, anchor, root_hash));
-            }
-
-            for p in &proposals {
-                let d = p.slot.depth as usize;
-                best_key_at_depth[d] = best_key_at_depth[d].max(p.slot.key_score);
-            }
-            if let Some(sigma) = shape.prune_sigma {
-                proposals.retain(|p| {
-                    let d = p.slot.depth as usize;
-                    best_key_at_depth[d] - p.slot.key_score <= sigma * step_sigma[d - 1]
-                });
-            }
-            // Stable sort keeps frontier order, then candidate rank, on ties.
-            proposals.sort_by(|a, b| b.slot.key_score.total_cmp(&a.slot.key_score));
-            for proposal in proposals {
-                if slots.len() >= shape.tree_budget {
-                    break;
-                }
-                let mut slot = proposal.slot;
-                slot.parent_slot = match proposal.parent {
-                    Anchor::Root => None,
-                    Anchor::Slot(p) => Some(p),
-                };
-                slots.push(slot);
-                expanded.push(false);
+        let mut prune_thresh = [0.0f32; WEAVER_MAX_DEPTH];
+        if let Some(sigma) = shape.prune_sigma {
+            let noise = shape.noise_scale * GUMBEL_STD;
+            let noise_sq = noise * noise;
+            for (d, thresh) in prune_thresh[..depth_cap].iter_mut().enumerate() {
+                let row_s = candidates.row_std(d);
+                let step_sigma = (row_s * row_s + noise_sq).sqrt().max(SIGMA_FLOOR);
+                *thresh = sigma * step_sigma;
             }
         }
 
-        Ok(WeaverTree::from_ordered_slots(
-            dfs_preorder(slots),
-            root_hash,
-        ))
+        let mut slots = [TreeSlot::EMPTY; GDN_MAX_TREE_SIZE];
+        let mut n_slots = 0usize;
+        let mut expanded_mask = 0u16;
+        let mut root_expanded = false;
+        let mut best_key_at_depth = [f32::NEG_INFINITY; WEAVER_MAX_DEPTH + 1];
+
+        for _round in 0..shape.rounds {
+            if n_slots >= shape.tree_budget {
+                break;
+            }
+
+            // Frontier: unexpanded anchors that can still grow, best key first.
+            let mut frontier = [(Anchor::Root, 0.0f32); MAX_FRONTIER];
+            let mut n_frontier = 0usize;
+            if !root_expanded {
+                frontier[0] = (Anchor::Root, 0.0);
+                n_frontier = 1;
+            }
+            for (i, s) in slots[..n_slots].iter().enumerate() {
+                if (expanded_mask & (1u16 << i)) == 0 && (s.depth as usize) < depth_cap {
+                    frontier[n_frontier] = (Anchor::Slot(i), s.key_score);
+                    n_frontier += 1;
+                }
+            }
+            if n_frontier == 0 {
+                break;
+            }
+
+            // Stable descending insertion sort preserves insertion order on ties.
+            for i in 1..n_frontier {
+                let item = frontier[i];
+                let mut j = i;
+                while j > 0 && item.1.total_cmp(&frontier[j - 1].1).is_gt() {
+                    frontier[j] = frontier[j - 1];
+                    j -= 1;
+                }
+                frontier[j] = item;
+            }
+            let n_expand = n_frontier.min(shape.expand_per_round);
+            let remaining_budget = shape.tree_budget - n_slots;
+            let k_keep = shape.expand_width.min(remaining_budget);
+
+            if n_expand * k_keep <= FAST_PROPOSAL_CAP {
+                let mut proposals = [Proposal::EMPTY; FAST_PROPOSAL_CAP];
+                let n_prop = self.expand_round(
+                    candidates,
+                    &slots[..n_slots],
+                    &frontier[..n_expand],
+                    k_keep,
+                    root_hash,
+                    &mut root_expanded,
+                    &mut expanded_mask,
+                    &mut proposals,
+                );
+                self.admit_proposals(
+                    &mut proposals[..n_prop],
+                    &prune_thresh,
+                    &mut best_key_at_depth,
+                    &mut slots,
+                    &mut n_slots,
+                );
+            } else {
+                let mut proposals = [Proposal::EMPTY; MAX_PROPOSAL_CAP];
+                let n_prop = self.expand_round(
+                    candidates,
+                    &slots[..n_slots],
+                    &frontier[..n_expand],
+                    k_keep,
+                    root_hash,
+                    &mut root_expanded,
+                    &mut expanded_mask,
+                    &mut proposals,
+                );
+                self.admit_proposals(
+                    &mut proposals[..n_prop],
+                    &prune_thresh,
+                    &mut best_key_at_depth,
+                    &mut slots,
+                    &mut n_slots,
+                );
+            }
+        }
+
+        let ordered = dfs_preorder(&slots[..n_slots]);
+        Ok(WeaverTree::from_ordered_array(ordered, n_slots, root_hash))
     }
 
-    /// Up to `expand_width` best children of `anchor`, by edge key.
-    fn propose_children(
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn expand_round(
+        &self,
+        candidates: &DraftCandidates,
+        slots: &[TreeSlot],
+        frontier: &[(Anchor, f32)],
+        k_keep: usize,
+        root_hash: u64,
+        root_expanded: &mut bool,
+        expanded_mask: &mut u16,
+        out: &mut [Proposal],
+    ) -> usize {
+        let mut n_prop = 0usize;
+        for &(anchor, _) in frontier {
+            match anchor {
+                Anchor::Root => *root_expanded = true,
+                Anchor::Slot(i) => *expanded_mask |= 1u16 << i,
+            }
+            n_prop += self.propose_children_into(
+                candidates,
+                slots,
+                anchor,
+                k_keep,
+                root_hash,
+                &mut out[n_prop..],
+            );
+        }
+        n_prop
+    }
+
+    #[inline]
+    fn admit_proposals(
+        &self,
+        proposals: &mut [Proposal],
+        prune_thresh: &[f32; WEAVER_MAX_DEPTH],
+        best_key_at_depth: &mut [f32; WEAVER_MAX_DEPTH + 1],
+        slots: &mut [TreeSlot; GDN_MAX_TREE_SIZE],
+        n_slots: &mut usize,
+    ) {
+        for p in proposals.iter() {
+            let d = p.depth as usize;
+            best_key_at_depth[d] = best_key_at_depth[d].max(p.key_score);
+        }
+
+        let n_survive = if self.shape.prune_sigma.is_some() {
+            let mut write = 0usize;
+            for read in 0..proposals.len() {
+                let p = proposals[read];
+                let d = p.depth as usize;
+                if best_key_at_depth[d] - p.key_score <= prune_thresh[d - 1] {
+                    proposals[write] = p;
+                    write += 1;
+                }
+            }
+            write
+        } else {
+            proposals.len()
+        };
+
+        let survivors = &mut proposals[..n_survive];
+        // Stable descending insertion sort keeps frontier order, then candidate rank, on ties.
+        for i in 1..survivors.len() {
+            let item = survivors[i];
+            let mut j = i;
+            while j > 0
+                && item
+                    .key_score
+                    .total_cmp(&survivors[j - 1].key_score)
+                    .is_gt()
+            {
+                survivors[j] = survivors[j - 1];
+                j -= 1;
+            }
+            survivors[j] = item;
+        }
+
+        let noisy = self.shape.noise_scale != 0.0;
+        for p in survivors.iter() {
+            if *n_slots >= self.shape.tree_budget {
+                break;
+            }
+            let path_hash = if noisy {
+                p.cached_child_hash
+            } else {
+                child_path_hash(p.parent_hash, p.token_id)
+            };
+            slots[*n_slots] = TreeSlot {
+                token_id: p.token_id,
+                parent_slot: match p.parent {
+                    Anchor::Root => None,
+                    Anchor::Slot(idx) => Some(idx),
+                },
+                depth: u32::from(p.depth),
+                path_logprob: p.path_logprob,
+                edge_logprob: p.edge_logprob,
+                key_score: p.key_score,
+                path_hash,
+            };
+            *n_slots += 1;
+        }
+    }
+
+    /// Up to `k_keep` (`<= GDN_MAX_TREE_SIZE`) best children of `anchor`, by edge key.
+    #[inline]
+    fn propose_children_into(
         &self,
         candidates: &DraftCandidates,
         slots: &[TreeSlot],
         anchor: Anchor,
+        k_keep: usize,
         root_hash: u64,
-    ) -> Vec<Proposal> {
+        out: &mut [Proposal],
+    ) -> usize {
+        if k_keep == 0 {
+            return 0;
+        }
         let (depth, path_logprob, key_score, parent_hash) = match anchor {
             Anchor::Root => (0usize, 0.0f32, 0.0f32, root_hash),
             Anchor::Slot(i) => {
@@ -671,74 +910,171 @@ impl WeaverTreeBuilder {
             }
         };
         let (tokens, scores) = candidates.row(depth);
-        let mut children: Vec<(f32, u32, f32)> = tokens
-            .iter()
-            .zip(scores)
-            .filter(|(_, lp)| lp.is_finite())
-            .map(|(&token, &lp)| (self.edge_key(lp, parent_hash, token), token, lp))
-            .collect();
-        children.sort_by(|a, b| b.0.total_cmp(&a.0));
-        children.truncate(self.shape.expand_width);
-        children
-            .into_iter()
-            .map(|(edge_key, token_id, edge_logprob)| Proposal {
-                parent: anchor,
-                slot: TreeSlot {
-                    token_id,
-                    parent_slot: None,
-                    depth: depth as u32 + 1,
-                    path_logprob: path_logprob + edge_logprob,
-                    edge_logprob,
-                    key_score: key_score + edge_key,
-                    path_hash: child_path_hash(parent_hash, token_id),
-                },
-            })
-            .collect()
-    }
+        let child_depth = (depth + 1) as u8;
 
-    /// `logprob + T * G(seed, parent, token)`; exactly `logprob` when `T = 0`.
-    fn edge_key(&self, logprob: f32, parent_hash: u64, token: u32) -> f32 {
+        // Maintain top `k_keep` children in descending `edge_key` order (ties stay in rank order).
+        let mut top = [(0.0f32, 0u32, 0.0f32, 0u64); GDN_MAX_TREE_SIZE];
+        let mut filled = 0usize;
+
         if self.shape.noise_scale == 0.0 {
-            logprob
+            for (&token, &lp) in tokens.iter().zip(scores) {
+                if !lp.is_finite() {
+                    continue;
+                }
+                if filled == k_keep && lp.total_cmp(&top[k_keep - 1].0).is_le() {
+                    continue;
+                }
+                let mut pos = filled;
+                if filled < k_keep {
+                    filled += 1;
+                } else {
+                    pos = k_keep - 1;
+                }
+                while pos > 0 && lp.total_cmp(&top[pos - 1].0).is_gt() {
+                    top[pos] = top[pos - 1];
+                    pos -= 1;
+                }
+                top[pos] = (lp, token, lp, 0);
+            }
         } else {
-            logprob + self.shape.noise_scale * gumbel_noise(self.shape.seed, parent_hash, token)
+            let scale = self.shape.noise_scale;
+            let seed = self.shape.seed;
+            for (&token, &lp) in tokens.iter().zip(scores) {
+                if !lp.is_finite() {
+                    continue;
+                }
+                let c_hash = child_path_hash(parent_hash, token);
+                let edge_key = lp + scale * gumbel_noise_from_child_hash(seed, c_hash);
+                if filled == k_keep && edge_key.total_cmp(&top[k_keep - 1].0).is_le() {
+                    continue;
+                }
+                let mut pos = filled;
+                if filled < k_keep {
+                    filled += 1;
+                } else {
+                    pos = k_keep - 1;
+                }
+                while pos > 0 && edge_key.total_cmp(&top[pos - 1].0).is_gt() {
+                    top[pos] = top[pos - 1];
+                    pos -= 1;
+                }
+                top[pos] = (edge_key, token, lp, c_hash);
+            }
         }
+
+        for (idx, &(edge_key, token_id, edge_logprob, c_hash)) in top[..filled].iter().enumerate() {
+            out[idx] = Proposal {
+                key_score: key_score + edge_key,
+                path_logprob: path_logprob + edge_logprob,
+                edge_logprob,
+                token_id,
+                depth: child_depth,
+                parent: anchor,
+                parent_hash,
+                cached_child_hash: c_hash,
+            };
+        }
+        filled
     }
 }
 
 /// Reorder topologically ordered slots into DFS pre-order, visiting children
 /// in descending key (ties by insertion order), and remap parent indices.
-fn dfs_preorder(slots: Vec<TreeSlot>) -> Vec<TreeSlot> {
+///
+/// Uses a zero-heap stack CSR adjacency representation (`n <= GDN_MAX_TREE_SIZE`).
+#[inline]
+fn dfs_preorder(slots: &[TreeSlot]) -> [TreeSlot; GDN_MAX_TREE_SIZE] {
     let n = slots.len();
-    let mut children: Vec<Vec<usize>> = vec![Vec::new(); n + 1];
+    let mut out = [TreeSlot::EMPTY; GDN_MAX_TREE_SIZE];
+    if n == 0 {
+        return out;
+    }
+
+    // Bucket `n` holds root children; buckets `0..n` hold each slot's children.
+    let mut counts = [0u8; GDN_MAX_TREE_SIZE + 1];
+    for s in slots {
+        counts[s.parent_slot.unwrap_or(n)] += 1;
+    }
+
+    let mut offsets = [0u8; GDN_MAX_TREE_SIZE + 2];
+    for p in 0..=n {
+        offsets[p + 1] = offsets[p] + counts[p];
+    }
+
+    let mut write_pos = offsets;
+    let mut child_buf = [0u8; GDN_MAX_TREE_SIZE];
     for (i, s) in slots.iter().enumerate() {
-        children[s.parent_slot.map_or(n, |p| p)].push(i);
+        let p = s.parent_slot.unwrap_or(n);
+        let pos = write_pos[p] as usize;
+        child_buf[pos] = i as u8;
+        write_pos[p] += 1;
     }
-    for list in &mut children {
-        list.sort_by(|&a, &b| slots[b].key_score.total_cmp(&slots[a].key_score));
+
+    // Stable descending insertion sort within each bucket that has >= 2 children.
+    for p in 0..=n {
+        let start = offsets[p] as usize;
+        let end = offsets[p + 1] as usize;
+        if end - start > 1 {
+            let bucket = &mut child_buf[start..end];
+            for i in 1..bucket.len() {
+                let idx = bucket[i];
+                let key = slots[idx as usize].key_score;
+                let mut j = i;
+                while j > 0
+                    && key
+                        .total_cmp(&slots[bucket[j - 1] as usize].key_score)
+                        .is_gt()
+                {
+                    bucket[j] = bucket[j - 1];
+                    j -= 1;
+                }
+                bucket[j] = idx;
+            }
+        }
     }
-    let mut order: Vec<usize> = Vec::with_capacity(n);
-    let mut stack: Vec<usize> = children[n].iter().rev().copied().collect();
-    while let Some(i) = stack.pop() {
-        order.push(i);
-        stack.extend(children[i].iter().rev().copied());
+
+    let mut order = [0u8; GDN_MAX_TREE_SIZE];
+    let mut order_len = 0usize;
+    let mut stack = [0u8; GDN_MAX_TREE_SIZE];
+    let mut sp = 0usize;
+
+    let root_start = offsets[n] as usize;
+    let root_end = offsets[n + 1] as usize;
+    for &c in child_buf[root_start..root_end].iter().rev() {
+        stack[sp] = c;
+        sp += 1;
     }
-    let mut new_index = vec![0usize; n];
-    for (new, &old) in order.iter().enumerate() {
-        new_index[old] = new;
+
+    while sp > 0 {
+        sp -= 1;
+        let u = stack[sp];
+        order[order_len] = u;
+        order_len += 1;
+
+        let start = offsets[u as usize] as usize;
+        let end = offsets[u as usize + 1] as usize;
+        for &c in child_buf[start..end].iter().rev() {
+            stack[sp] = c;
+            sp += 1;
+        }
     }
-    order
-        .into_iter()
-        .map(|old| {
-            let mut slot = slots[old].clone();
-            slot.parent_slot = slot.parent_slot.map(|p| new_index[p]);
-            slot
-        })
-        .collect()
+
+    let mut new_index = [0usize; GDN_MAX_TREE_SIZE];
+    for (new, &old) in order[..n].iter().enumerate() {
+        new_index[old as usize] = new;
+    }
+
+    for (new, &old) in order[..n].iter().enumerate() {
+        let mut slot = slots[old as usize];
+        slot.parent_slot = slot.parent_slot.map(|p| new_index[p]);
+        out[new] = slot;
+    }
+    out
 }
 
 // ── Keyed Gumbel noise ──────────────────────────────────────────────────────
 
+#[inline]
 fn splitmix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -747,19 +1083,26 @@ fn splitmix64(x: u64) -> u64 {
 }
 
 /// Hash of the path `parent → token`; chains from the tree's root hash.
+#[inline]
 pub fn child_path_hash(parent_hash: u64, token: u32) -> u64 {
     splitmix64(parent_hash ^ splitmix64(u64::from(token) ^ 0xD1B5_4A32_D192_ED03))
+}
+
+#[inline]
+fn gumbel_noise_from_child_hash(seed: u64, c_hash: u64) -> f32 {
+    let bits = splitmix64(seed ^ c_hash.rotate_left(23));
+    // 53 mantissa bits, centered so `u` is strictly inside (0, 1).
+    let u = ((bits >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
+    (-(-u.ln()).ln()) as f32
 }
 
 /// Standard Gumbel sample keyed by `(seed, parent path hash, token)`.
 ///
 /// Deterministic, so the drafter and the target can draw identical noise for
 /// the same candidate at the same tree position.
+#[inline]
 pub fn gumbel_noise(seed: u64, parent_hash: u64, token: u32) -> f32 {
-    let bits = splitmix64(seed ^ child_path_hash(parent_hash, token).rotate_left(23));
-    // 53 mantissa bits, centered so `u` is strictly inside (0, 1).
-    let u = ((bits >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-    (-(-u.ln()).ln()) as f32
+    gumbel_noise_from_child_hash(seed, child_path_hash(parent_hash, token))
 }
 
 // ── Verification ────────────────────────────────────────────────────────────
@@ -819,6 +1162,7 @@ impl TargetVerification<'_> {
     }
 
     /// The target's token for `row`, whose path hash is `row_hash`.
+    #[inline]
     fn token_at(&self, row: usize, row_hash: u64) -> u32 {
         match self {
             Self::Greedy { argmax_tokens } => argmax_tokens[row],
@@ -830,16 +1174,25 @@ impl TargetVerification<'_> {
             } => {
                 let row_logits = &logits[row * vocab_size..(row + 1) * vocab_size];
                 let mut best = (0u32, f32::NEG_INFINITY);
-                for (v, &logit) in row_logits.iter().enumerate() {
-                    let token = v as u32;
-                    let key = if *temperature == 0.0 {
-                        logit
-                    } else {
-                        logit + temperature * gumbel_noise(*seed, row_hash, token)
-                    };
-                    // Strict `>` keeps the lowest token id on exact ties.
-                    if key > best.1 {
-                        best = (token, key);
+                let temp = *temperature;
+                if temp == 0.0 {
+                    for (v, &logit) in row_logits.iter().enumerate() {
+                        if logit > best.1 {
+                            best = (v as u32, logit);
+                        }
+                    }
+                } else {
+                    let s = *seed;
+                    for (v, &logit) in row_logits.iter().enumerate() {
+                        if logit == f32::NEG_INFINITY {
+                            continue;
+                        }
+                        let token = v as u32;
+                        let key = logit + temp * gumbel_noise(s, row_hash, token);
+                        // Strict `>` keeps the lowest token id on exact ties.
+                        if key > best.1 {
+                            best = (token, key);
+                        }
                     }
                 }
                 best.0
@@ -867,7 +1220,8 @@ impl AcceptedTreePath {
 
     /// All tokens committed this step: accepted drafts then the bonus.
     pub fn committed_tokens(&self) -> Vec<u32> {
-        let mut out = self.accepted_tokens.clone();
+        let mut out = Vec::with_capacity(self.accepted_tokens.len() + 1);
+        out.extend_from_slice(&self.accepted_tokens);
         out.push(self.bonus_token);
         out
     }
@@ -885,26 +1239,47 @@ pub fn extract_accepted_tree_path(
     tree: &WeaverTree,
     target: &TargetVerification<'_>,
 ) -> Result<AcceptedTreePath> {
-    target.validate(tree.len() + 1)?;
-    let mut accepted_tokens = Vec::new();
-    let mut accepted_nodes = Vec::new();
+    let n = tree.len;
+    target.validate(n + 1)?;
+
+    let mut acc_tokens = [0u32; GDN_MAX_TREE_SIZE];
+    let mut acc_nodes = [0usize; GDN_MAX_TREE_SIZE];
+    let mut acc_len = 0usize;
+
+    let parents = &tree.parent_indices[..n];
+    let tokens = &tree.token_ids[..n];
+    let slots = &tree.slots[..n];
+
     let mut current: Option<usize> = None;
     loop {
-        let (row, row_hash) = match current {
-            None => (0, tree.root_hash()),
-            Some(i) => (i + 1, tree.slots()[i].path_hash),
+        let (row, row_hash, want_parent, start) = match current {
+            None => (0, tree.root_hash, -1i32, 0usize),
+            Some(i) => (i + 1, slots[i].path_hash, i as i32, i + 1),
         };
         let want = target.token_at(row, row_hash);
-        match tree
-            .children(current)
-            .find(|&c| tree.token_ids()[c] == want)
-        {
+        let mut found = None;
+        for c in start..n {
+            if parents[c] == want_parent && tokens[c] == want {
+                found = Some(c);
+                break;
+            }
+        }
+        match found {
             Some(child) => {
-                accepted_tokens.push(want);
-                accepted_nodes.push(child);
+                acc_tokens[acc_len] = want;
+                acc_nodes[acc_len] = child;
+                acc_len += 1;
                 current = Some(child);
             }
             None => {
+                let (accepted_tokens, accepted_nodes) = if acc_len == 0 {
+                    (Vec::new(), Vec::new())
+                } else {
+                    (
+                        acc_tokens[..acc_len].to_vec(),
+                        acc_nodes[..acc_len].to_vec(),
+                    )
+                };
                 return Ok(AcceptedTreePath {
                     accepted_tokens,
                     accepted_nodes,
