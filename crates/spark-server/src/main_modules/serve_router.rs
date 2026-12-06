@@ -208,7 +208,10 @@ pub(crate) async fn build_and_serve(
         .route("/v1/messages", post(anthropic::messages))
         .route("/v1/messages/count_tokens", post(api::count_tokens))
         .route("/v1/apply-template", post(api::apply_template))
-        .route("/v1/decisions", post(api::decisions_endpoint))
+        .route("/v1/decisions", post(crate::decisions::decisions_handler))
+        .route("/v1/systemone", post(crate::decisions::systemone_handler))
+        .route("/decisions", post(crate::decisions::decisions_handler))
+        .route("/systemone", post(crate::decisions::systemone_handler))
         .route("/v1/memory", get(api::memory_telemetry))
         .route(
             "/v1/kv_cache/prefetch",
