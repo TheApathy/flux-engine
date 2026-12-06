@@ -842,6 +842,11 @@ pub(crate) fn default_conv_kernel() -> usize {
     4
 }
 
+pub mod attn_res;
+pub use attn_res::{
+    ATTN_RES_DEFAULT_EPSILON, ATTN_RES_MAX_SOURCES, AttnResConfigError, BlockAttnResConfig,
+    MessageGateConfig, MessageProjectionSharing, QkvReadMode,
+};
 mod dispatch;
 mod factory;
 mod glm5_next;
