@@ -18,6 +18,8 @@ mod allocation_lifetime;
 mod bounded_copy;
 mod display_carveout;
 mod gpu_impl;
+#[cfg(unix)]
+pub mod pdl;
 mod transform_cache_identity;
 #[cfg(unix)]
 pub mod vmm_sparse;
