@@ -5479,19 +5479,6 @@ def build_launch_plan(
         ):
             env_vars[f"ATLAS_{_attn_key}"] = "0"
             env_vars[f"FLUX_{_attn_key}"] = "0"
-    elif (
-        requires_qsa
-        and qsa_concurrency
-        and enable_prefix_cache
-        and ssm_cache_slots > 0
-        and "ATLAS_QWEN4_MARCONI_FAST_CONT" not in os.environ
-        and "FLUX_QWEN4_MARCONI_FAST_CONT" not in os.environ
-    ):
-        # At C>1 with MULTI_CHUNK=1 (which requires CORE16=1), keep cold prefill
-        # on M16/wide fast-prefill while routing Marconi prefix-cache hits onto
-        # the exact suppressed continuation path (`_prefix_hit_suppressed`).
-        env_vars["ATLAS_QWEN4_MARCONI_FAST_CONT"] = "0"
-        env_vars["FLUX_QWEN4_MARCONI_FAST_CONT"] = "0"
     if profile is not None and profile["speculation"] == "none" and draft_override not in ("", "none", "off", "0", "false"):
         raise ValueError(f"{profile['label']} serves target-only; unset FLUX_DRAFT_MODEL")
     if (

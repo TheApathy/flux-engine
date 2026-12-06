@@ -345,11 +345,14 @@ impl BufferSizes {
                 .as_deref()
                 == Some("1")
             && std::env::var_os("ATLAS_QWEN4_ORACLE_DUMP").is_none();
+        let suppressed_moe_floor_rows = k_max.min(8256);
         let expert_gate_out = mul!(expert_inter, bf16);
         let expert_up_out = if qwen4_moe_w4a8 && config.num_experts > 0 {
-            // W4A8 route (rows > 128) only uses expert_up_out for FP8 act + scales (k_max * 2640 B).
+            // W4A8 route (rows > 128) uses expert_up_out for FP8 act + scales (k_max * 2640 B),
+            // while suppressed continuations (e.g. non-chunk-aligned Marconi cache hits up to 8K)
+            // fall back to ordinary BF16 expert_up_out; floor at min(k_max, 8256) rows.
             mul!(k_max, 2640).max(mul!(
-                128,
+                suppressed_moe_floor_rows,
                 config.num_experts_per_tok,
                 config.moe_intermediate_size,
                 bf16
@@ -361,9 +364,10 @@ impl BufferSizes {
         // For LatentMoE (Super 120B), routed experts output in latent space.
         let moe_out_dim = config.moe_input_size();
         let expert_down_out = if qwen4_moe_slot_mxfp8 && config.num_experts > 0 {
-            // MXFP8 slot route (rows > 128) stores 1-byte e4m3 slots + e8m0 scales (expanded * 2640 B).
+            // MXFP8 slot route (rows > 128) stores 1-byte e4m3 slots + e8m0 scales (expanded * 2640 B);
+            // floor at min(k_max, 8256) BF16 rows so suppressed Marconi continuations never overrun.
             mul!(k_max, config.num_experts_per_tok, 2640).max(mul!(
-                128,
+                suppressed_moe_floor_rows,
                 config.num_experts_per_tok,
                 moe_out_dim,
                 bf16
@@ -579,7 +583,7 @@ impl BufferSizes {
                     == Some("1")
             {
                 mul!(
-                    64.max(qwen4_cross_seq_rows).max(decode_meta.rows()),
+                    mm.min(8256).max(qwen4_cross_seq_rows).max(decode_meta.rows()),
                     widths.ssm_qkvz,
                     bf16
                 )
