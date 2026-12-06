@@ -148,6 +148,7 @@ impl TransformerModel {
         // Zero arena buffers to clear stale data from prior request.
         self.buffers.zero_all(self.gpu.as_ref(), stream)?;
 
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let mut kv_cache = self.kv_cache.lock();
 
         // ── 1. Embed ALL tokens → [total_len, H] contiguous ──
@@ -183,7 +184,7 @@ impl TransformerModel {
 
         // ── 2. Prefix cache lookup + block allocation for full sequence ──
         let bs = kv_cache.block_size();
-        let prefix_match = if self.tokens_have_vision_pad(tokens) {
+        let prefix_match = if seq.collect_prompt_logprobs || self.tokens_have_vision_pad(tokens) {
             spark_runtime::prefix_cache::PrefixMatch::empty()
         } else {
             self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
@@ -560,6 +561,10 @@ impl TransformerModel {
         seq.seq_len = total_len;
 
         crate::layers::moe::qwen4_moe_status::flush(self.gpu.as_ref(), stream)?;
+
+        if seq.collect_prompt_logprobs {
+            self.collect_chunk_prompt_logprobs(tokens, seq, proc_start, proc_count, 0, stream)?;
+        }
 
         // ── 6. Final norm on LAST token only ──
         let last_hidden = hidden.offset((proc_count - 1) * h * fp32);

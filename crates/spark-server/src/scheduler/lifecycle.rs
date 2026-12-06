@@ -227,6 +227,7 @@ pub(super) fn finish_sequence_with_cache(
                         time_to_first_token_ms: ttft_ms,
                         decode_time_ms: decode_ms,
                         logprobs: std::mem::take(&mut a.logprobs_data),
+                        prompt_logprobs: std::mem::take(&mut a.seq.prompt_logprobs),
                         reasoning_tokens: a.thinking_tokens,
                         cached_prompt_tokens: a.cached_prompt_tokens,
                         think_nudges,

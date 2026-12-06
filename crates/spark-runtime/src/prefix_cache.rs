@@ -10,6 +10,7 @@
 //! - `NoPrefixCaching`: no-ops (zero overhead when disabled)
 //! - `RadixTree` (see `crate::radix_tree`): full radix tree with LRU eviction
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -102,6 +103,71 @@ pub fn cache_miss_count() -> u64 {
 }
 pub fn cache_hit_tokens_total() -> u64 {
     CACHE_HIT_TOKENS.load(Ordering::Relaxed)
+}
+
+// ── Per-request `cache_salt` isolation (OpenAI / vLLM / RigMark extension) ──
+
+thread_local! {
+    static ACTIVE_CACHE_SALT: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Deterministically hash an optional `cache_salt` string into a 64-bit cache-isolation key.
+///
+/// Returns `0` when `salt` is `None` or empty (`""`), preserving 100% identical
+/// behavior for unsalted requests. Any non-empty string maps to a non-zero `u64`.
+#[must_use]
+pub fn hash_cache_salt(salt: Option<&str>) -> u64 {
+    let Some(s) = salt.filter(|s| !s.is_empty()) else {
+        return 0;
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in s.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    // SplitMix64 finalizer for avalanche across all 64 bits.
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h ^= h >> 27;
+    h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h ^= h >> 31;
+    if h == 0 { 1 } else { h }
+}
+
+/// Return the `cache_salt` hash active on the current thread (`0` when unsalted).
+#[inline]
+#[must_use]
+pub fn current_cache_salt() -> u64 {
+    ACTIVE_CACHE_SALT.with(Cell::get)
+}
+
+/// RAII guard scoping a deterministic `cache_salt` hash around [`PrefixCache`] operations.
+#[must_use]
+pub struct ScopedCacheSalt {
+    prev: u64,
+}
+
+impl ScopedCacheSalt {
+    /// Set `salt` as the active thread-local `cache_salt` until dropped.
+    #[inline]
+    pub fn enter(salt: u64) -> Self {
+        let prev = ACTIVE_CACHE_SALT.with(|c| c.replace(salt));
+        Self { prev }
+    }
+}
+
+impl Drop for ScopedCacheSalt {
+    #[inline]
+    fn drop(&mut self) {
+        ACTIVE_CACHE_SALT.with(|c| c.set(self.prev));
+    }
+}
+
+/// Execute `f` with `salt` active as the thread-local `cache_salt`.
+#[inline]
+pub fn with_cache_salt<R>(salt: u64, f: impl FnOnce() -> R) -> R {
+    let _guard = ScopedCacheSalt::enter(salt);
+    f()
 }
 
 /// Result of evicting LRU cached blocks (Phase 6.1.e).

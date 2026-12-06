@@ -140,6 +140,9 @@ pub(super) struct RadixTreeInner {
     /// Indices of deleted nodes available for reuse.
     free_nodes: Vec<NodeId>,
     root: NodeId,
+    /// Per-salt sentinel root nodes for non-zero `cache_salt` isolation (`0` uses `root`).
+    /// Reclaimed automatically onto `free_nodes` once their last child block is evicted.
+    salt_roots: HashMap<u64, NodeId>,
     access_counter: u64,
     /// Active sub-block child pins acquired by `walk_and_pin`, keyed by
     /// `(parent_node_id, suffix_tokens)` so `release_matched`/`release` unpins
@@ -176,11 +179,50 @@ impl RadixTreeInner {
             nodes: vec![root],
             free_nodes: Vec::new(),
             root: 0,
+            salt_roots: HashMap::new(),
             access_counter: 0,
             subblock_pins: HashMap::new(),
             orphaned_phys: Vec::new(),
             orphaned_disk: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn root_for_salt(&self, cache_salt: u64) -> Option<NodeId> {
+        if cache_salt == 0 {
+            Some(self.root)
+        } else {
+            self.salt_roots.get(&cache_salt).copied()
+        }
+    }
+
+    fn ensure_root_for_salt(&mut self, cache_salt: u64) -> NodeId {
+        if cache_salt == 0 {
+            return self.root;
+        }
+        if let Some(&id) = self.salt_roots.get(&cache_salt) {
+            return id;
+        }
+        let node = RadixNode {
+            children: HashMap::new(),
+            block_idx: u32::MAX,     // sentinel — salt root has no block
+            disk_block_id: u32::MAX, // sentinel — salt root has no disk slot
+            context_hash: cache_salt,
+            ref_count: 0,
+            last_access: 0,
+            parent: None,
+            parent_key: None,
+            partial_suffix: None,
+            partial_suffix_refs: 0,
+            pending_displaced_partials: Vec::new(),
+            min_commit_blocks: 0,
+            has_noncausal: false,
+            qsa_populated: true,
+            protection: ProtectionClass::Cached,
+        };
+        let id = self.alloc_node(node);
+        self.salt_roots.insert(cache_salt, id);
+        id
     }
 
     pub(super) fn next_access(&mut self) -> u64 {
@@ -207,19 +249,22 @@ impl RadixTreeInner {
     /// that were inserted before HSS engaged (caller's responsibility to
     /// filter / treat MAX as "no disk-side ref to bump"). Snapshot lookup is
     /// now handled by the separate SsmSnapshotIndex after the walk completes.
-    pub(super) fn walk(
+    pub(super) fn walk_salted(
         &self,
         tokens: &[u32],
         block_size: usize,
         qsa_filter: QsaFilter,
+        cache_salt: u64,
     ) -> (Vec<u32>, Vec<u32>, usize) {
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return (Vec::new(), Vec::new(), 0);
+        };
         let require_qsa = matches!(qsa_filter, QsaFilter::RequirePopulated);
-        let mut current = self.root;
         let mut matched_blocks = Vec::new();
         let mut matched_disk = Vec::new();
         let mut matched_min_commit = Vec::new();
         let mut matched_tokens = 0;
-        let mut parent_ctx_hash: u64 = 0; // root context hash
+        let mut parent_ctx_hash: u64 = cache_salt;
 
         let num_full_blocks = tokens.len() / block_size;
         for i in 0..num_full_blocks {
@@ -314,20 +359,23 @@ impl RadixTreeInner {
     /// sub-block child match or `partial_suffix` match — so concurrent `evict`
     /// cannot free any physical KV block returned in the match before the
     /// caller calls `release` / `release_matched`.
-    pub(super) fn walk_and_pin(
+    pub(super) fn walk_and_pin_salted(
         &mut self,
         tokens: &[u32],
         block_size: usize,
         qsa_filter: QsaFilter,
+        cache_salt: u64,
     ) -> (Vec<u32>, Vec<u32>, usize) {
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return (Vec::new(), Vec::new(), 0);
+        };
         let require_qsa = matches!(qsa_filter, QsaFilter::RequirePopulated);
-        let mut current = self.root;
         let mut matched_nodes = Vec::new();
         let mut matched_blocks = Vec::new();
         let mut matched_disk = Vec::new();
         let mut matched_min_commit = Vec::new();
         let mut matched_tokens = 0;
-        let mut parent_ctx_hash: u64 = 0;
+        let mut parent_ctx_hash: u64 = cache_salt;
 
         let num_full_blocks = tokens.len() / block_size;
         for i in 0..num_full_blocks {
@@ -455,17 +503,20 @@ impl RadixTreeInner {
 
     /// Mark full-block nodes along `tokens` as QSA-populated only where the
     /// stored physical `block_idx` equals `block_table[i]`.
-    pub(super) fn mark_blocks_qsa_populated(
+    pub(super) fn mark_blocks_qsa_populated_salted(
         &mut self,
         tokens: &[u32],
         block_table: &[u32],
         block_size: usize,
+        cache_salt: u64,
     ) {
         if block_size == 0 {
             return;
         }
-        let mut current = self.root;
-        let mut parent_ctx_hash: u64 = 0;
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return;
+        };
+        let mut parent_ctx_hash: u64 = cache_salt;
         let num_blocks = (tokens.len() / block_size).min(block_table.len());
         for i in 0..num_blocks {
             let chunk = &tokens[i * block_size..(i + 1) * block_size];
@@ -484,9 +535,17 @@ impl RadixTreeInner {
     }
 
     /// Increment ref_count on all nodes along the matched path.
-    pub(super) fn inc_refs(&mut self, tokens: &[u32], block_size: usize, num_matched: usize) {
+    pub(super) fn inc_refs_salted(
+        &mut self,
+        tokens: &[u32],
+        block_size: usize,
+        num_matched: usize,
+        cache_salt: u64,
+    ) {
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return;
+        };
         let access = self.next_access();
-        let mut current = self.root;
         let num_blocks = num_matched / block_size;
 
         for i in 0..num_blocks {
@@ -509,17 +568,20 @@ impl RadixTreeInner {
 
     /// Tag all live full-block nodes matching `tokens` with TripleKV `class`.
     /// Returns the number of nodes tagged along the matched prefix.
-    pub(super) fn set_prefix_protection(
+    pub(super) fn set_prefix_protection_salted(
         &mut self,
         tokens: &[u32],
         block_size: usize,
         class: ProtectionClass,
+        cache_salt: u64,
     ) -> usize {
         if block_size == 0 {
             return 0;
         }
-        let mut current = self.root;
-        let mut parent_ctx_hash: u64 = 0;
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return 0;
+        };
+        let mut parent_ctx_hash: u64 = cache_salt;
         let mut tagged = 0usize;
         let num_full_blocks = tokens.len() / block_size;
         for i in 0..num_full_blocks {
@@ -542,16 +604,19 @@ impl RadixTreeInner {
     }
 
     /// Return the [`ProtectionClass`] of each live full-block node matching `tokens`.
-    pub(super) fn prefix_protection(
+    pub(super) fn prefix_protection_salted(
         &self,
         tokens: &[u32],
         block_size: usize,
+        cache_salt: u64,
     ) -> Vec<ProtectionClass> {
         if block_size == 0 {
             return Vec::new();
         }
-        let mut current = self.root;
-        let mut parent_ctx_hash: u64 = 0;
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return Vec::new();
+        };
+        let mut parent_ctx_hash: u64 = cache_salt;
         let mut classes = Vec::new();
         let num_full_blocks = tokens.len() / block_size;
         for i in 0..num_full_blocks {
@@ -574,42 +639,46 @@ impl RadixTreeInner {
 
     /// Decrement ref_count on all nodes along the matched path (including any
     /// sub-block child or `partial_suffix` pin acquired by `walk_and_pin`).
-    pub(super) fn dec_refs(&mut self, tokens: &[u32], block_size: usize) {
-        self.dec_refs_matched(tokens, block_size, tokens.len());
+    pub(super) fn dec_refs_salted(&mut self, tokens: &[u32], block_size: usize, cache_salt: u64) {
+        self.dec_refs_matched_salted(tokens, block_size, tokens.len(), cache_salt);
     }
 
     /// Decrement the nodes acquired by a lookup of `num_matched` tokens,
     /// including any sub-block child or `partial_suffix` pin when
     /// `num_matched % block_size != 0`.
-    pub(super) fn dec_refs_matched(
+    pub(super) fn dec_refs_matched_salted(
         &mut self,
         tokens: &[u32],
         block_size: usize,
         num_matched: usize,
+        cache_salt: u64,
     ) {
         if block_size == 0 {
             return;
         }
-        self.dec_refs_tail(tokens, block_size, 0, num_matched);
+        self.dec_refs_tail_salted(tokens, block_size, 0, num_matched, cache_salt);
     }
 
     /// Decrement `ref_count` on full-block nodes in `[keep_blocks, prev_full_blocks)`
     /// AND unpin any sub-block tail at `prev_matched_tokens` (when
     /// `prev_matched_tokens % block_size != 0` and `prev_full_blocks >= keep_blocks`).
-    pub(super) fn dec_refs_tail(
+    pub(super) fn dec_refs_tail_salted(
         &mut self,
         tokens: &[u32],
         block_size: usize,
         keep_blocks: usize,
         prev_matched_tokens: usize,
+        cache_salt: u64,
     ) {
         if block_size == 0 {
             return;
         }
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return;
+        };
         let prev = prev_matched_tokens.min(tokens.len());
         let prev_full_blocks = prev / block_size;
         let has_subblock = !prev.is_multiple_of(block_size);
-        let mut current = self.root;
         let mut reached_full = 0usize;
 
         for i in 0..prev_full_blocks {
@@ -662,17 +731,24 @@ impl RadixTreeInner {
     /// Decrement `ref_count` on full-block nodes in `[start_block, end_block)`
     /// along `tokens`. Used when paired hybrid lookup trims deeper KV blocks
     /// down to `PC_WRITE_FLOOR` (`ssm_snapshot_tokens / block_size`).
-    pub(super) fn dec_refs_range(
+    pub(super) fn dec_refs_range_salted(
         &mut self,
         tokens: &[u32],
         block_size: usize,
         start_block: usize,
         end_block: usize,
+        cache_salt: u64,
     ) {
         if block_size == 0 || start_block >= end_block {
             return;
         }
-        self.dec_refs_tail(tokens, block_size, start_block, end_block * block_size);
+        self.dec_refs_tail_salted(
+            tokens,
+            block_size,
+            start_block,
+            end_block * block_size,
+            cache_salt,
+        );
     }
 
     fn record_displaced_partial(
@@ -708,17 +784,20 @@ impl RadixTreeInner {
     /// Reconstruct up to `max_candidates` live cached token sequences diverging
     /// at the deepest full-block match of `tokens`, ordered by `last_access`
     /// descending so recent multi-turn sessions are probed first.
-    pub(super) fn candidate_cached_sequences(
+    pub(super) fn candidate_cached_sequences_salted(
         &self,
         tokens: &[u32],
         block_size: usize,
         max_candidates: usize,
+        cache_salt: u64,
     ) -> (usize, Vec<Vec<u32>>) {
         if block_size == 0 || max_candidates == 0 {
             return (0, Vec::new());
         }
-        let mut current = self.root;
-        let mut parent_ctx_hash: u64 = 0;
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            return (0, Vec::new());
+        };
+        let mut parent_ctx_hash: u64 = cache_salt;
         let mut matched_full_blocks = 0usize;
         let num_full_blocks = tokens.len() / block_size;
 
@@ -816,25 +895,28 @@ impl RadixTreeInner {
     /// cache's baseline ref (=1) alive across the release. Without this the
     /// very first sequence to cache a prompt immediately renders its own
     /// cache entry un-findable on exit (`walk` requires `ref_count > 0`).
-    pub(super) fn insert(
+    pub(super) fn insert_salted(
         &mut self,
         tokens: &[u32],
         block_table: &[u32],
         disk_block_ids: &[u32],
         block_size: usize,
         matched_tokens: usize,
+        cache_salt: u64,
     ) -> Vec<u32> {
-        self.insert_with_spans(
+        self.insert_with_spans_salted(
             tokens,
             block_table,
             disk_block_ids,
             block_size,
             matched_tokens,
             &[],
+            cache_salt,
         )
     }
 
-    pub(super) fn insert_with_spans(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_with_spans_salted(
         &mut self,
         tokens: &[u32],
         block_table: &[u32],
@@ -842,12 +924,17 @@ impl RadixTreeInner {
         block_size: usize,
         matched_tokens: usize,
         noncausal_spans: &[crate::prefix_cache::NonCausalSpan],
+        cache_salt: u64,
     ) -> Vec<u32> {
-        let access = self.next_access();
-        let mut current = self.root;
-        let mut parent_ctx_hash: u64 = 0; // root context hash
         let num_full_blocks = tokens.len() / block_size;
         let num_blocks = num_full_blocks.min(block_table.len());
+        if num_blocks == 0 {
+            return Vec::new();
+        }
+        let access = self.next_access();
+        let start_root = self.ensure_root_for_salt(cache_salt);
+        let mut current = start_root;
+        let mut parent_ctx_hash: u64 = cache_salt;
         let hss_active = !disk_block_ids.is_empty();
         debug_assert!(
             !hss_active || disk_block_ids.len() == block_table.len(),
@@ -936,7 +1023,7 @@ impl RadixTreeInner {
         if remainder > 0
             && !partial_touches_noncausal
             && block_table.len() > num_full_blocks
-            && current != self.root
+            && current != start_root
         {
             let partial_toks = tokens[partial_start..].to_vec();
             let partial_block = block_table[num_full_blocks];
@@ -1057,6 +1144,19 @@ impl RadixTreeInner {
                         && let Some(key) = self.nodes[node_id].parent_key.clone()
                     {
                         self.nodes[parent_id].children.remove(&key);
+                        if parent_id != self.root
+                            && self.nodes[parent_id].parent.is_none()
+                            && self.nodes[parent_id].block_idx == u32::MAX
+                            && self.nodes[parent_id].children.is_empty()
+                            && self.nodes[parent_id].partial_suffix.is_none()
+                            && self.nodes[parent_id].partial_suffix_refs == 0
+                        {
+                            let salt = self.nodes[parent_id].context_hash;
+                            self.salt_roots.remove(&salt);
+                            self.nodes[parent_id].context_hash = 0;
+                            self.nodes[parent_id].qsa_populated = false;
+                            self.free_nodes.push(parent_id);
+                        }
                     }
 
                     self.nodes[node_id].block_idx = u32::MAX;
@@ -1084,5 +1184,10 @@ impl RadixTreeInner {
             .enumerate()
             .filter(|(id, n)| *id != self.root && n.block_idx != u32::MAX)
             .count()
+    }
+
+    #[cfg(test)]
+    pub(super) fn salt_root_count(&self) -> usize {
+        self.salt_roots.len()
     }
 }

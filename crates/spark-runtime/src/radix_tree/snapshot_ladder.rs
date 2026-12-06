@@ -36,7 +36,7 @@
 use std::sync::OnceLock;
 
 use super::snapshot::SsmSnapshotIndex;
-use super::{hash_token_prefix, prefix_hash_push, prefix_hash_seed};
+use super::{hash_token_prefix_salted, prefix_hash_push, prefix_hash_seed_salted};
 
 /// Conversations whose ladders are kept at once.
 pub(super) const LADDER_PATHS: usize = 4;
@@ -101,20 +101,32 @@ impl Ladder {
 impl SsmSnapshotIndex {
     /// Recompute the rungs of the path ending at `tokens` (a save just made
     /// at `tokens.len()`). No-op when the ladder is off.
-    pub(super) fn stamp_ladder(&mut self, tokens: &[u32], session_hash: u64) {
-        self.stamp_ladder_with_spans(tokens, session_hash, &[]);
+    pub(super) fn stamp_ladder_salted(
+        &mut self,
+        tokens: &[u32],
+        session_hash: u64,
+        cache_salt: u64,
+    ) {
+        self.stamp_ladder_with_spans_salted(tokens, session_hash, &[], cache_salt);
     }
 
-    pub(super) fn stamp_ladder_with_spans(
+    pub(super) fn stamp_ladder_with_spans_salted(
         &mut self,
         tokens: &[u32],
         session_hash: u64,
         noncausal_spans: &[crate::prefix_cache::NonCausalSpan],
+        cache_salt: u64,
     ) {
         let Some(base) = ssm_snap_ladder_base() else {
             return;
         };
-        self.stamp_ladder_with_base_and_spans(tokens, session_hash, base, noncausal_spans);
+        self.stamp_ladder_with_base_and_spans_salted(
+            tokens,
+            session_hash,
+            base,
+            noncausal_spans,
+            cache_salt,
+        );
     }
 
     #[cfg(test)]
@@ -124,15 +136,16 @@ impl SsmSnapshotIndex {
         session_hash: u64,
         base: usize,
     ) {
-        self.stamp_ladder_with_base_and_spans(tokens, session_hash, base, &[]);
+        self.stamp_ladder_with_base_and_spans_salted(tokens, session_hash, base, &[], 0);
     }
 
-    pub(super) fn stamp_ladder_with_base_and_spans(
+    pub(super) fn stamp_ladder_with_base_and_spans_salted(
         &mut self,
         tokens: &[u32],
         session_hash: u64,
         base: usize,
         noncausal_spans: &[crate::prefix_cache::NonCausalSpan],
+        cache_salt: u64,
     ) {
         if base == 0 {
             return;
@@ -146,13 +159,14 @@ impl SsmSnapshotIndex {
         let mut by_depth: Vec<usize> = (0..self.entries.len())
             .filter(|&i| {
                 let tok = self.entries[i].token_count;
-                tok <= frontier
+                self.entries[i].cache_salt == cache_salt
+                    && tok <= frontier
                     && !crate::prefix_cache::is_interior_of_noncausal_span(tok, noncausal_spans)
             })
             .collect();
         by_depth.sort_unstable_by_key(|&i| self.entries[i].token_count);
         let mut on_path: Vec<(usize, u64)> = Vec::with_capacity(by_depth.len());
-        let (mut hash, mut pos) = (prefix_hash_seed(), 0);
+        let (mut hash, mut pos) = (prefix_hash_seed_salted(cache_salt), 0);
         for i in by_depth {
             let entry = &self.entries[i];
             while pos < entry.token_count {
@@ -184,9 +198,9 @@ impl SsmSnapshotIndex {
             }
         }
         let key = if session_hash != 0 {
-            session_hash
+            session_hash ^ cache_salt.rotate_left(17)
         } else {
-            hash_token_prefix(tokens, frontier.min(PATH_KEY_TOKENS))
+            hash_token_prefix_salted(tokens, frontier.min(PATH_KEY_TOKENS), cache_salt)
         };
         self.ladder.set(key, rungs);
     }

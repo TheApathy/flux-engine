@@ -132,8 +132,18 @@ impl SessionSsmManager {
 /// tradeoff that distinct sessions sharing an identical >1,024-token system
 /// prompt prefix hash to the same bucket.
 pub fn compute_session_hash(prompt_tokens: &[u32]) -> u64 {
+    compute_session_hash_with_salt(prompt_tokens, None)
+}
+
+/// Compute a session hash mixing an optional `cache_salt` for strict per-salt
+/// SSM snapshot isolation (identical to [`compute_session_hash`] when `cache_salt`
+/// is `None` or empty).
+pub fn compute_session_hash_with_salt(prompt_tokens: &[u32], cache_salt: Option<&str>) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if let Some(salt) = cache_salt.filter(|s| !s.is_empty()) {
+        salt.hash(&mut hasher);
+    }
     let n = prompt_tokens.len().min(1024);
     for &tok in &prompt_tokens[..n] {
         tok.hash(&mut hasher);

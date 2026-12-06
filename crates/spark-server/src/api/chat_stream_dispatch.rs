@@ -89,10 +89,12 @@ pub(super) async fn dispatch_streaming(
     // here (where `req.messages` is in scope) and pass it into the
     // streaming function for the ToolCallEnd hook.
     let f44_cache = f39_build_failure_cache(&req.messages);
+    let cache_salt = spark_runtime::prefix_cache::hash_cache_salt(req.cache_salt.as_deref());
     match chat_completions_stream(
         state,
         prompt_tokens,
         session_hash,
+        cache_salt,
         image_pixels,
         max_tokens,
         req.min_tokens,

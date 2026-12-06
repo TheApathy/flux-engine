@@ -38,6 +38,18 @@ pub(crate) const fn prefix_hash_seed() -> u64 {
     0xcbf29ce484222325 // FNV-1a basis
 }
 
+pub(crate) const fn prefix_hash_seed_salted(cache_salt: u64) -> u64 {
+    if cache_salt == 0 {
+        prefix_hash_seed()
+    } else {
+        let mut h = prefix_hash_seed() ^ 0x5341_4c54_5f56_3100;
+        h ^= cache_salt;
+        h = h.wrapping_mul(0x100000001b3);
+        h ^= cache_salt >> 32;
+        h.wrapping_mul(0x100000001b3)
+    }
+}
+
 pub(crate) const fn prefix_hash_push(mut h: u64, token: u32) -> u64 {
     h ^= token as u64;
     h.wrapping_mul(0x100000001b3)
@@ -46,8 +58,13 @@ pub(crate) const fn prefix_hash_push(mut h: u64, token: u32) -> u64 {
 /// FNV-1a-ish stable hash for the first `count` tokens — used to key
 /// snapshots independently of the radix tree (allows the same prefix
 /// hash to be reproduced across requests).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn hash_token_prefix(tokens: &[u32], count: usize) -> u64 {
-    let mut h = prefix_hash_seed();
+    hash_token_prefix_salted(tokens, count, 0)
+}
+
+pub(crate) fn hash_token_prefix_salted(tokens: &[u32], count: usize, cache_salt: u64) -> u64 {
+    let mut h = prefix_hash_seed_salted(cache_salt);
     for &t in &tokens[..count] {
         h = prefix_hash_push(h, t);
     }
@@ -93,13 +110,14 @@ impl RadixTree {
             crate::prefix_cache::record_cache_miss();
             return PrefixMatch::empty();
         }
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         let (matched_blocks, matched_disk_block_ids, matched_tokens) = self
             .inner
             .lock()
-            .walk_and_pin(tokens, block_size, qsa_filter);
+            .walk_and_pin_salted(tokens, block_size, qsa_filter, cache_salt);
         let (ssm_snapshot, ssm_snapshot_tokens) = if matched_tokens > 0 {
             let mut idx = self.snapshot_index.lock();
-            match idx.lookup(tokens, matched_tokens, session_hash) {
+            match idx.lookup_salted(tokens, matched_tokens, session_hash, cache_salt) {
                 Some((snap_id, tok_count)) => (Some(snap_id), tok_count),
                 None => (None, 0),
             }
@@ -137,9 +155,11 @@ impl RadixTree {
             crate::prefix_cache::record_cache_miss();
             return PrefixMatch::empty();
         }
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         let (matched_blocks, mut matched_disk_block_ids, full_matched_tokens, full_blocks) = {
             let mut inner = self.inner.lock();
-            let (mut blocks, mut disk, raw_matched) = inner.walk(tokens, block_size, qsa_filter);
+            let (mut blocks, mut disk, raw_matched) =
+                inner.walk_salted(tokens, block_size, qsa_filter, cache_salt);
             let full_blocks = raw_matched / block_size;
             let full_matched = full_blocks * block_size;
             // Strip any unaligned sub-block partial suffix: hybrid prefill/decode
@@ -147,14 +167,20 @@ impl RadixTree {
             blocks.truncate(full_blocks);
             disk.truncate(full_blocks);
             if full_matched > 0 {
-                inner.inc_refs(tokens, block_size, full_matched);
+                inner.inc_refs_salted(tokens, block_size, full_matched, cache_salt);
             }
             (blocks, disk, full_matched, full_blocks)
         };
 
         let (ssm_snapshot, ssm_snapshot_tokens) = if full_matched_tokens > 0 {
             let mut idx = self.snapshot_index.lock();
-            match idx.lookup_aligned(tokens, full_matched_tokens, block_size, session_hash) {
+            match idx.lookup_aligned_salted(
+                tokens,
+                full_matched_tokens,
+                block_size,
+                session_hash,
+                cache_salt,
+            ) {
                 Some((snap_id, tok_count)) => (Some(snap_id), tok_count),
                 None => (None, 0),
             }
@@ -184,9 +210,13 @@ impl RadixTree {
                 // `matched_blocks` so recomputing `[snap_tok..]` allocates private
                 // blocks rather than overwriting shared cached KV/QSA pages.
                 let snap_blocks = snap_tok / block_size;
-                self.inner
-                    .lock()
-                    .dec_refs_range(tokens, block_size, snap_blocks, full_blocks);
+                self.inner.lock().dec_refs_range_salted(
+                    tokens,
+                    block_size,
+                    snap_blocks,
+                    full_blocks,
+                    cache_salt,
+                );
                 prefix_match.matched_blocks.truncate(snap_blocks);
                 if !prefix_match.matched_disk_block_ids.is_empty() {
                     prefix_match.matched_disk_block_ids.truncate(snap_blocks);
@@ -202,9 +232,12 @@ impl RadixTree {
                     full_matched_tokens,
                     prefix_match.matched_blocks.len(),
                 );
-                self.inner
-                    .lock()
-                    .dec_refs_matched(tokens, block_size, full_matched_tokens);
+                self.inner.lock().dec_refs_matched_salted(
+                    tokens,
+                    block_size,
+                    full_matched_tokens,
+                    cache_salt,
+                );
             }
             crate::prefix_cache::record_cache_miss();
             PrefixMatch::empty()
@@ -224,9 +257,15 @@ impl RadixTree {
         if block_size == 0 || tokens.len() < block_size {
             return None;
         }
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         let (raw_prefix_tokens, candidates) = {
             let inner = self.inner.lock();
-            inner.candidate_cached_sequences(tokens, block_size, MAX_BYTE_RESUME_CANDIDATES)
+            inner.candidate_cached_sequences_salted(
+                tokens,
+                block_size,
+                MAX_BYTE_RESUME_CANDIDATES,
+                cache_salt,
+            )
         };
         let mut best: Option<ByteResumeMatch> = None;
         for cand in &candidates {
@@ -276,11 +315,13 @@ impl RadixTree {
             let safe_cap = healed.block_aligned_cached_tokens(block_size);
             if !healed.is_block_aligned(block_size) && pm.matched_tokens > safe_cap {
                 let safe_blocks = safe_cap / block_size;
-                self.inner.lock().dec_refs_tail(
+                let cache_salt = crate::prefix_cache::current_cache_salt();
+                self.inner.lock().dec_refs_tail_salted(
                     &healed.rewritten_tokens,
                     block_size,
                     safe_blocks,
                     pm.matched_tokens,
+                    cache_salt,
                 );
                 pm.matched_blocks.truncate(safe_blocks);
                 if !pm.matched_disk_block_ids.is_empty() {
@@ -323,15 +364,19 @@ impl RadixTree {
         block_size: usize,
         class: ProtectionClass,
     ) -> usize {
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         self.inner
             .lock()
-            .set_prefix_protection(tokens, block_size, class)
+            .set_prefix_protection_salted(tokens, block_size, class, cache_salt)
     }
 
     /// Inspect the [`ProtectionClass`] assigned to each live full-block node matching `tokens`.
     #[must_use]
     pub fn prefix_protection(&self, tokens: &[u32], block_size: usize) -> Vec<ProtectionClass> {
-        self.inner.lock().prefix_protection(tokens, block_size)
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        self.inner
+            .lock()
+            .prefix_protection_salted(tokens, block_size, cache_salt)
     }
 
     /// Evict up to `num_blocks` cached blocks evaluated at monotonic instant `now`.
@@ -343,6 +388,11 @@ impl RadixTree {
             physical,
             disk_block_ids,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn salt_root_count(&self) -> usize {
+        self.inner.lock().salt_root_count()
     }
 }
 
@@ -379,9 +429,13 @@ impl PrefixCache for RadixTree {
     }
 
     fn mark_blocks_qsa_populated(&self, tokens: &[u32], block_table: &[u32], block_size: usize) {
-        self.inner
-            .lock()
-            .mark_blocks_qsa_populated(tokens, block_table, block_size);
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        self.inner.lock().mark_blocks_qsa_populated_salted(
+            tokens,
+            block_table,
+            block_size,
+            cache_salt,
+        );
     }
 
     fn peek_matched_tokens(
@@ -394,6 +448,7 @@ impl PrefixCache for RadixTree {
         if block_size == 0 {
             return 0;
         }
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         let (paired, qsa_filter) = match mode {
             PrefixProbeMode::Attention => (false, QsaFilter::Any),
             PrefixProbeMode::AttentionQsa => (false, QsaFilter::RequirePopulated),
@@ -402,7 +457,8 @@ impl PrefixCache for RadixTree {
         };
         let raw_matched = {
             let inner = self.inner.lock();
-            let (_blocks, _disk, matched) = inner.walk(tokens, block_size, qsa_filter);
+            let (_blocks, _disk, matched) =
+                inner.walk_salted(tokens, block_size, qsa_filter, cache_salt);
             matched
         };
         if !paired {
@@ -413,7 +469,8 @@ impl PrefixCache for RadixTree {
             return 0;
         }
         let mut idx = self.snapshot_index.lock();
-        match idx.lookup_aligned(tokens, full_matched, block_size, session_hash) {
+        match idx.lookup_aligned_salted(tokens, full_matched, block_size, session_hash, cache_salt)
+        {
             Some((_snap_id, tok_count)) if tok_count > 0 && tok_count <= full_matched => tok_count,
             _ => 0,
         }
@@ -423,13 +480,15 @@ impl PrefixCache for RadixTree {
         if block_size == 0 {
             return Vec::new();
         }
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         let mut inner = self.inner.lock();
-        let (mut blocks, _disk, raw_matched) = inner.walk(tokens, block_size, QsaFilter::Any);
+        let (mut blocks, _disk, raw_matched) =
+            inner.walk_salted(tokens, block_size, QsaFilter::Any, cache_salt);
         let full_blocks = raw_matched / block_size;
         let full_matched = full_blocks * block_size;
         blocks.truncate(full_blocks);
         if full_matched > 0 {
-            inner.inc_refs(tokens, block_size, full_matched);
+            inner.inc_refs_salted(tokens, block_size, full_matched, cache_salt);
         }
         blocks
     }
@@ -442,12 +501,14 @@ impl PrefixCache for RadixTree {
         block_size: usize,
         matched_tokens: usize,
     ) -> Vec<u32> {
-        self.inner.lock().insert(
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        self.inner.lock().insert_salted(
             tokens,
             block_table,
             disk_block_ids,
             block_size,
             matched_tokens,
+            cache_salt,
         )
     }
 
@@ -461,19 +522,27 @@ impl PrefixCache for RadixTree {
         session_hash: u64,
         matched_tokens: usize,
     ) -> (Option<usize>, Vec<u32>) {
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         // Phase 1: insert tree nodes (lock inner, then release)
-        let newly_acquired = self.inner.lock().insert(
+        let newly_acquired = self.inner.lock().insert_salted(
             tokens,
             block_table,
             disk_block_ids,
             block_size,
             matched_tokens,
+            cache_salt,
         );
         // Phase 2: register snapshot in index (lock snapshot_index, inner NOT held)
-        let prefix_hash = hash_token_prefix(tokens, tokens.len());
+        let prefix_hash = hash_token_prefix_salted(tokens, tokens.len(), cache_salt);
         let mut idx = self.snapshot_index.lock();
-        let displaced = idx.insert(prefix_hash, snapshot_id, session_hash, tokens.len());
-        idx.stamp_ladder(tokens, session_hash);
+        let displaced = idx.insert_salted(
+            prefix_hash,
+            snapshot_id,
+            session_hash,
+            tokens.len(),
+            cache_salt,
+        );
+        idx.stamp_ladder_salted(tokens, session_hash, cache_salt);
         (displaced, newly_acquired)
     }
 
@@ -490,21 +559,32 @@ impl PrefixCache for RadixTree {
         // Intermediate snapshots go directly into the index with the correct
         // token boundary (tokens.len()). Tree nodes are already inserted by
         // a prior `insert()` call, which handled the ref_count bookkeeping.
-        let prefix_hash = hash_token_prefix(tokens, tokens.len());
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        let prefix_hash = hash_token_prefix_salted(tokens, tokens.len(), cache_salt);
         let mut idx = self.snapshot_index.lock();
-        let displaced = idx.insert(prefix_hash, snapshot_id, session_hash, tokens.len());
-        idx.stamp_ladder(tokens, session_hash);
+        let displaced = idx.insert_salted(
+            prefix_hash,
+            snapshot_id,
+            session_hash,
+            tokens.len(),
+            cache_salt,
+        );
+        idx.stamp_ladder_salted(tokens, session_hash, cache_salt);
         displaced
     }
 
     fn release(&self, tokens: &[u32], block_size: usize) {
-        self.inner.lock().dec_refs(tokens, block_size);
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        self.inner
+            .lock()
+            .dec_refs_salted(tokens, block_size, cache_salt);
     }
 
     fn release_matched(&self, tokens: &[u32], block_size: usize, matched_tokens: usize) {
+        let cache_salt = crate::prefix_cache::current_cache_salt();
         self.inner
             .lock()
-            .dec_refs_matched(tokens, block_size, matched_tokens);
+            .dec_refs_matched_salted(tokens, block_size, matched_tokens, cache_salt);
     }
 
     fn evict(&self, num_blocks: usize) -> EvictedBlocks {
@@ -555,13 +635,15 @@ impl PrefixCache for RadixTree {
         matched_tokens: usize,
         noncausal_spans: &[NonCausalSpan],
     ) -> Vec<u32> {
-        self.inner.lock().insert_with_spans(
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        self.inner.lock().insert_with_spans_salted(
             tokens,
             block_table,
             disk_block_ids,
             block_size,
             matched_tokens,
             noncausal_spans,
+            cache_salt,
         )
     }
 
@@ -576,21 +658,29 @@ impl PrefixCache for RadixTree {
         matched_tokens: usize,
         noncausal_spans: &[NonCausalSpan],
     ) -> (Option<usize>, Vec<u32>) {
-        let newly_acquired = self.inner.lock().insert_with_spans(
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        let newly_acquired = self.inner.lock().insert_with_spans_salted(
             tokens,
             block_table,
             disk_block_ids,
             block_size,
             matched_tokens,
             noncausal_spans,
+            cache_salt,
         );
         if is_interior_of_noncausal_span(tokens.len(), noncausal_spans) {
             return (Some(snapshot_id), newly_acquired);
         }
-        let prefix_hash = hash_token_prefix(tokens, tokens.len());
+        let prefix_hash = hash_token_prefix_salted(tokens, tokens.len(), cache_salt);
         let mut idx = self.snapshot_index.lock();
-        let displaced = idx.insert(prefix_hash, snapshot_id, session_hash, tokens.len());
-        idx.stamp_ladder_with_spans(tokens, session_hash, noncausal_spans);
+        let displaced = idx.insert_salted(
+            prefix_hash,
+            snapshot_id,
+            session_hash,
+            tokens.len(),
+            cache_salt,
+        );
+        idx.stamp_ladder_with_spans_salted(tokens, session_hash, noncausal_spans, cache_salt);
         (displaced, newly_acquired)
     }
 
@@ -608,10 +698,17 @@ impl PrefixCache for RadixTree {
         if is_interior_of_noncausal_span(tokens.len(), noncausal_spans) {
             return Some(snapshot_id);
         }
-        let prefix_hash = hash_token_prefix(tokens, tokens.len());
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        let prefix_hash = hash_token_prefix_salted(tokens, tokens.len(), cache_salt);
         let mut idx = self.snapshot_index.lock();
-        let displaced = idx.insert(prefix_hash, snapshot_id, session_hash, tokens.len());
-        idx.stamp_ladder_with_spans(tokens, session_hash, noncausal_spans);
+        let displaced = idx.insert_salted(
+            prefix_hash,
+            snapshot_id,
+            session_hash,
+            tokens.len(),
+            cache_salt,
+        );
+        idx.stamp_ladder_with_spans_salted(tokens, session_hash, noncausal_spans, cache_salt);
         displaced
     }
 

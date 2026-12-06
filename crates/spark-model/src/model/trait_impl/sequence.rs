@@ -30,6 +30,7 @@ use crate::weight_map::{DenseWeight, MtpWeights, QuantizedWeight};
 
 impl TransformerModel {
     pub(super) fn cache_sequence_dispatch(&self, seq: &SequenceState) {
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let bs = self.kv_cache.lock().block_size();
         // Only cache if the sequence has block-aligned content worth caching.
         // Sequences shorter than one block have no reusable KV blocks.
@@ -238,8 +239,11 @@ impl TransformerModel {
         // Release prefix cache refs before freeing blocks.
         // dec_ref only frees blocks whose ref_count hits 0
         // (i.e., blocks not shared with the prefix cache).
-        self.prefix_cache
-            .release(&seq.tokens, self.kv_cache.lock().block_size());
+        {
+            let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
+            self.prefix_cache
+                .release(&seq.tokens, self.kv_cache.lock().block_size());
+        }
         if !seq.block_table.is_empty() {
             self.kv_cache.lock().free_blocks(&seq.block_table);
             seq.block_table.clear();
@@ -406,6 +410,10 @@ impl TransformerModel {
         }
 
         self.free_chunked_prefill_meta(seq)?;
+        seq.cache_salt = 0;
+        seq.collect_prompt_logprobs = false;
+        seq.collect_prompt_top_logprobs = 0;
+        seq.prompt_logprobs.clear();
 
         Ok(())
     }

@@ -636,7 +636,10 @@ async fn sample_and_dispatch(
     let intervention_ledger = req
         .report_interventions
         .then(|| std::sync::Arc::new(std::sync::Mutex::new(req.intervention_ledger.clone())));
-    let session_hash = crate::session_manager::compute_session_hash(&prompt_tokens);
+    let session_hash = crate::session_manager::compute_session_hash_with_salt(
+        &prompt_tokens,
+        req.cache_salt.as_deref(),
+    );
     let tools_count = req.tools.as_ref().map_or(0, |t| t.len());
     tracing::info!(
         "Session {session_hash:#x}: {prompt_tokens} prompt tokens, tools={tools_active} ({tools_count} defined)",

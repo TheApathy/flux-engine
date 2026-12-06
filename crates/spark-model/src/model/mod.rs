@@ -44,6 +44,7 @@ pub(crate) mod k16_route_receipt;
 pub(crate) mod k1_stage_diag;
 pub(crate) mod k8a_lastk_defer;
 pub(crate) mod prefix_snapshot;
+pub mod prompt_logprobs;
 pub(crate) mod proposer_rotary;
 pub mod qwen4_k5_cmulti;
 pub(crate) mod qwen4_mtp_hidden;

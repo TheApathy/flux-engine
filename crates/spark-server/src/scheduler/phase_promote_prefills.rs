@@ -71,8 +71,10 @@ pub(super) fn promote_completed_prefills(
             continue;
         };
         // deepseek_v41: a first <think> is an ordinary token for the Python engine.
-        let spontaneous_think =
-            !p.enable_thinking && think_start_token == Some(first) && !crate::dsv41::serving();
+        let spontaneous_think = !p.enable_thinking
+            && !p.seq.collect_prompt_logprobs
+            && think_start_token == Some(first)
+            && !crate::dsv41::serving();
         let use_legacy_tool_call =
             p.require_tool_call && p.grammar_state.is_none() && tool_call_start_token.is_some();
         let eos_suppressed_outside_thinking = eos_is_suppressed_by_non_thinking_guards(

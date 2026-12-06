@@ -61,6 +61,7 @@ struct ShortBatchCandidate {
     single_chunk_budget: usize,
     has_images: bool,
     has_disagg: bool,
+    collect_prompt_logprobs: bool,
 }
 
 /// Hard capacity limits governing one batched short-prefill round.
@@ -98,6 +99,7 @@ fn select_short_batch_prefix(
         }
         if cand.has_images
             || cand.has_disagg
+            || cand.collect_prompt_logprobs
             || cand.prompt_len < 2
             || cand.prompt_len > cand.single_chunk_budget
         {
@@ -267,6 +269,7 @@ fn run_qwen4_short_prefill_bursts(
                     single_chunk_budget,
                     has_images: request_has_images(req),
                     has_disagg: crate::api::disagg::has_pending_prefill_export(req.session_hash()),
+                    collect_prompt_logprobs: req.collect_prompt_logprobs(),
                 }
             })
             .collect();
@@ -340,6 +343,7 @@ fn run_qwen4_short_prefill_bursts(
                     }
                 };
             seq.session_hash = prep.session_hash;
+            seq.cache_salt = prep.cache_salt;
             seq.qwen4_qsa_required = prefill_request_can_reach_qwen4_qsa(total, prep.max_tokens);
             super::qwen4_batch_route::record_request_admission(model, &seq, total, prep.max_tokens);
             claimed.push(ClaimedShortBatchItem {
@@ -965,6 +969,7 @@ mod tests {
         let req = InferenceRequest::Streaming {
             prompt_tokens,
             session_hash: 0,
+            cache_salt: 0,
             image_pixels: Vec::new(),
             max_tokens: 8,
             min_tokens: 0,
@@ -1299,6 +1304,7 @@ mod tests {
             single_chunk_budget: 2048,
             has_images: false,
             has_disagg: false,
+            collect_prompt_logprobs: false,
         };
         let limits = ShortBatchLimits {
             max_streams: 32,
@@ -1330,6 +1336,10 @@ mod tests {
         let mut disagg_front = vec![cand(64); 4];
         disagg_front[0].has_disagg = true;
         assert_eq!(select_short_batch_prefix(&disagg_front, limits), 0);
+
+        let mut prompt_lp_mid = vec![cand(64); 4];
+        prompt_lp_mid[2].collect_prompt_logprobs = true;
+        assert_eq!(select_short_batch_prefix(&prompt_lp_mid, limits), 2);
 
         // Multi-chunk request (prompt_len > single_chunk_budget) stops collection.
         let mut multi_chunk = vec![cand(64); 4];

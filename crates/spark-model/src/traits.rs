@@ -90,6 +90,21 @@ pub enum Qwen4PrefillLineage {
     Ordinary,
 }
 
+/// Teacher-forced log-probability summary for a single prompt token (`i >= 1`),
+/// computed in exact FP64 `log_softmax` over the full target vocabulary at
+/// preceding hidden position `i - 1`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptTokenLogprob {
+    /// Target prompt token ID (`prompt_tokens[i]`).
+    pub token_id: u32,
+    /// Exact `log P(token_id | prompt_tokens[0..i])` (`<= 0.0`).
+    pub logprob: f64,
+    /// 1-based rank of `token_id` in descending vocabulary logit order (`>= 1`).
+    pub rank: u32,
+    /// Optional top-`K` `(token_id, logprob)` entries at position `i - 1`.
+    pub top_logprobs: Box<[(u32, f64)]>,
+}
+
 /// Sequence state tracked across decode steps.
 pub struct SequenceState {
     /// Token IDs generated so far (including prompt).
@@ -140,6 +155,18 @@ pub struct SequenceState {
     /// prefill. The model uses this to tag saved snapshots and verify ownership
     /// before restoring. 0 = no session tracking (legacy behavior).
     pub session_hash: u64,
+    /// Deterministic `cache_salt` hash (`0` when unsalted) isolating prefix-cache
+    /// lookups, insertions, and snapshots across requests with distinct salts.
+    pub cache_salt: u64,
+    /// Opt-in request flag: when `true`, prefill computes exact teacher-forced
+    /// full-vocabulary `log_softmax` for every prompt token (`1..prompt_len`) in
+    /// bounded `<= 32`-row tiles without allocating full-prompt `[L, V]` logits.
+    pub collect_prompt_logprobs: bool,
+    /// Number of top-`K` prompt logprob alternatives (`0..=20`) to retain per
+    /// prompt position when `collect_prompt_logprobs` is `true`.
+    pub collect_prompt_top_logprobs: u8,
+    /// Collected teacher-forced prompt logprobs (`len == prompt_len`, index `0` is `None`).
+    pub prompt_logprobs: Vec<Option<PromptTokenLogprob>>,
     /// Exact generation of the shared QSA/recurrent verify frame owned by this sequence.
     pub verify_frame: Option<verify_owner::Frame>,
     /// Persistent paged metadata for chunked prefill, allocated lazily on the
@@ -243,6 +270,10 @@ impl SequenceState {
             slot_idx,
             marconi_skip_to: 0,
             session_hash: 0,
+            cache_salt: 0,
+            collect_prompt_logprobs: false,
+            collect_prompt_top_logprobs: 0,
+            prompt_logprobs: Vec::new(),
             verify_frame: None,
             chunked_prefill_meta: None,
             qwen4_prefill_lineage: Qwen4PrefillLineage::Unset,

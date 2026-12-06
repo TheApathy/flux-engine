@@ -166,19 +166,22 @@ pub(super) fn continue_in_progress_prefills(
     // batched path still uses ordinary residual semantics.  Advance one
     // prompt at a time until that path has explicit highway support.
     let serialize_hc = model.hc_mult() > 0;
+    let any_prompt_logprobs = prefilling.iter().any(|p| p.seq.collect_prompt_logprobs);
     let can_batch_prefill_only = !q12_dispatch_disabled
         && !serialize_hc
+        && !any_prompt_logprobs
         && prefilling.len() >= 2
         && active.is_empty()
         && !model.is_ep();
-    let can_batch_mixed = can_batch_mixed_step(
-        q12_dispatch_disabled,
-        serialize_hc,
-        prefilling.len(),
-        active.len(),
-        spec_active,
-        model.is_ep(),
-    );
+    let can_batch_mixed = !any_prompt_logprobs
+        && can_batch_mixed_step(
+            q12_dispatch_disabled,
+            serialize_hc,
+            prefilling.len(),
+            active.len(),
+            spec_active,
+            model.is_ep(),
+        );
 
     if can_batch_prefill_only {
         ledger.taint();

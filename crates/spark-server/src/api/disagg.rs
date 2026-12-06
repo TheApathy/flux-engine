@@ -507,6 +507,9 @@ fn build_blocking_request(
     InferenceRequest::Blocking {
         prompt_tokens,
         session_hash,
+        cache_salt: 0,
+        collect_prompt_logprobs: false,
+        prompt_top_logprobs: 0,
         image_pixels: Vec::new(),
         max_tokens,
         min_tokens: 0,

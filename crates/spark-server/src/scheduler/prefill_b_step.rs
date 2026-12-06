@@ -38,6 +38,9 @@ pub fn prefill_request(
     let logit_bias = req.logit_bias().to_vec();
     let req_min_tokens = req.min_tokens();
     let req_session_hash = req.session_hash();
+    let req_cache_salt = req.cache_salt();
+    let req_collect_prompt_logprobs = req.collect_prompt_logprobs();
+    let req_prompt_top_logprobs = req.prompt_top_logprobs();
     let req_enable_thinking = req.enable_thinking();
     let req_thinking_budget = req.thinking_budget();
     if req_enable_thinking {
@@ -139,6 +142,9 @@ pub fn prefill_request(
             }
         };
     seq.session_hash = req_session_hash;
+    seq.cache_salt = req_cache_salt;
+    seq.collect_prompt_logprobs = req_collect_prompt_logprobs;
+    seq.collect_prompt_top_logprobs = req_prompt_top_logprobs;
     seq.qwen4_qsa_required = prefill_request_can_reach_qwen4_qsa(prompt_tokens.len(), max_tokens);
     super::qwen4_batch_route::record_request_admission(
         model,
@@ -153,8 +159,12 @@ pub fn prefill_request(
         // Empty input invalidates the prior request's published images.
         model.prepare_vision_embed(&image_pixels)?;
 
-        let mut first_start = model.resume_conversation(&mut seq, &prompt_tokens)?;
-        if first_start == 0 {
+        let mut first_start = if seq.collect_prompt_logprobs {
+            0
+        } else {
+            model.resume_conversation(&mut seq, &prompt_tokens)?
+        };
+        if first_start == 0 && !seq.collect_prompt_logprobs {
             first_start = super::nvme_prefix_cache::try_restore_before_prefill(
                 model,
                 &mut seq,
@@ -279,8 +289,10 @@ pub fn prefill_request(
     // Spontaneous <think>: if the first token is <think> and thinking was not
     // requested, suppress it and enter thinking mode on the ActiveSeq.
     // deepseek_v41: a first <think> is an ordinary token for the Python engine.
-    let spontaneous_think =
-        !req_enable_thinking && think_start_token == Some(first) && !crate::dsv41::serving();
+    let spontaneous_think = !req_enable_thinking
+        && !seq.collect_prompt_logprobs
+        && think_start_token == Some(first)
+        && !crate::dsv41::serving();
     // When grammar is active, disable legacy require_tool_call (grammar handles EOS).
     let use_legacy_tool_call =
         req_require_tool_call && grammar_state.is_none() && tool_call_start_token.is_some();

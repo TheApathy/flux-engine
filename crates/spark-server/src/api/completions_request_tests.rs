@@ -160,6 +160,7 @@ async fn blocking_completion_request_preserves_tokens_and_shared_scheduler_ledge
                         time_to_first_token_ms: 5.0,
                         decode_time_ms: 30.0,
                         logprobs: vec![],
+                        prompt_logprobs: vec![],
                         reasoning_tokens: 0,
                         cached_prompt_tokens: 0,
                         think_nudges: 0,
@@ -774,6 +775,7 @@ async fn completions_with_policy_honors_raw_no_think_prefix_and_fails_closed_on_
                     time_to_first_token_ms: 1.0,
                     decode_time_ms: 1.0,
                     logprobs: vec![],
+                    prompt_logprobs: vec![],
                     reasoning_tokens: 0,
                     cached_prompt_tokens: 0,
                     think_nudges: 0,
@@ -830,6 +832,7 @@ async fn completions_with_policy_honors_raw_no_think_prefix_and_fails_closed_on_
                     time_to_first_token_ms: 1.0,
                     decode_time_ms: 1.0,
                     logprobs: vec![],
+                    prompt_logprobs: vec![],
                     reasoning_tokens: 0,
                     cached_prompt_tokens: 0,
                     think_nudges: 0,
@@ -1023,4 +1026,526 @@ fn canonical_greedy_collapse_is_zero_ulp_identical_in_runtime_sampler() {
             "row {row_idx} diverged between (T={temperature}, top_k=1) and canonical (T=0.0, top_k=1)"
         );
     }
+}
+
+#[test]
+fn sparkbench_completion_request_deserializes_all_protocol_fields() {
+    let rigmark: CompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b",
+        "prompt": [10, 20, 30, 40],
+        "add_special_tokens": false,
+        "max_tokens": 8,
+        "ignore_eos": true,
+        "temperature": 0.0,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "cache_salt": "rigmark-run-42",
+    }))
+    .expect("RigMark payload must deserialize cleanly");
+    assert_eq!(rigmark.add_special_tokens, Some(false));
+    assert_eq!(rigmark.cache_salt.as_deref(), Some("rigmark-run-42"));
+    assert!(rigmark.stream_options.is_some_and(|o| o.include_usage));
+    assert!(!rigmark.echo);
+    assert_eq!(rigmark.logprobs, None);
+    assert_eq!(rigmark.prompt_logprobs, None);
+
+    let fidelity_echo: CompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b",
+        "prompt": "hello world",
+        "max_tokens": 1,
+        "temperature": 0,
+        "echo": true,
+        "logprobs": 1,
+    }))
+    .expect("fidelity echo+logprobs payload must deserialize cleanly");
+    assert!(fidelity_echo.echo);
+    assert_eq!(fidelity_echo.logprobs, Some(1));
+    assert_eq!(fidelity_echo.prompt_logprobs, None);
+
+    let bool_true: CompletionRequest =
+        serde_json::from_value(json!({"prompt": "hi", "logprobs": true})).unwrap();
+    assert_eq!(bool_true.logprobs, Some(1));
+    let bool_false: CompletionRequest =
+        serde_json::from_value(json!({"prompt": "hi", "logprobs": false})).unwrap();
+    assert_eq!(bool_false.logprobs, None);
+
+    let fidelity_prompt_lp: CompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b",
+        "prompt": "hello world",
+        "max_tokens": 1,
+        "temperature": 0,
+        "prompt_logprobs": 0,
+    }))
+    .expect("fidelity prompt_logprobs=0 payload must deserialize cleanly");
+    assert!(!fidelity_prompt_lp.echo);
+    assert_eq!(fidelity_prompt_lp.prompt_logprobs, Some(0));
+
+    let chat_salted: crate::openai::ChatCompletionRequest = serde_json::from_value(json!({
+        "model": "qwen4-35b-a3b",
+        "messages": [{"role": "user", "content": "hi"}],
+        "cache_salt": "chat-salt-99",
+    }))
+    .expect("ChatCompletionRequest must accept cache_salt");
+    assert_eq!(chat_salted.cache_salt.as_deref(), Some("chat-salt-99"));
+
+    let tok_req: crate::openai::TokenizeRequest = serde_json::from_value(json!({
+        "prompt": "hello",
+        "add_special_tokens": false,
+    }))
+    .expect("TokenizeRequest must accept add_special_tokens");
+    assert_eq!(tok_req.add_special_tokens, Some(false));
+}
+
+#[tokio::test]
+async fn fidelity_echo_logprobs_and_prompt_logprobs_match_sparkmodelbench_verbatim() {
+    use spark_model::traits::PromptTokenLogprob;
+
+    fn whitespace_thinking_state() -> (Arc<AppState>, mpsc::Receiver<InferenceRequest>) {
+        let directory = tempfile::tempdir().unwrap();
+        let vocabulary = ["[UNK]", "hello", "answer", "world", "<think>", "</think>"]
+            .into_iter()
+            .enumerate()
+            .map(|(id, token)| (token.to_string(), id as u32))
+            .collect();
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab(vocabulary)
+            .unk_token("[UNK]".into())
+            .build()
+            .unwrap();
+        let mut raw_tok = tokenizers::Tokenizer::new(model);
+        raw_tok.with_pre_tokenizer(Some(tokenizers::pre_tokenizers::whitespace::Whitespace));
+        raw_tok
+            .add_special_tokens([
+                tokenizers::AddedToken::from("<think>", true),
+                tokenizers::AddedToken::from("</think>", true),
+            ])
+            .unwrap();
+        raw_tok
+            .save(directory.path().join("tokenizer.json"), false)
+            .unwrap();
+        std::fs::write(
+            directory.path().join("tokenizer_config.json"),
+            r#"{"chat_template":"{{ messages }}"}"#,
+        )
+        .unwrap();
+        let tokenizer = crate::tokenizer::ChatTokenizer::from_model_dir(
+            directory.path(),
+            0,
+            true,
+            "fidelity-fixture",
+            None,
+        )
+        .unwrap();
+        let (base, _) = state();
+        let (request_tx, request_rx) = mpsc::channel(4);
+        let st = Arc::new(AppState {
+            tokenizer,
+            model_name: base.model_name.clone(),
+            max_seq_len: base.max_seq_len,
+            max_batch_size: base.max_batch_size,
+            serving: base.serving.clone(),
+            yarn_context: base.yarn_context,
+            request_tx,
+            vision_config: None,
+            dsv41: false,
+            dsv41_vision: None,
+            default_temperature: 0.7,
+            default_top_k: 0,
+            default_top_p: 1.0,
+            default_top_n_sigma: 0.0,
+            default_min_p: 0.0,
+            tool_call_parser: None,
+            reasoning_parser: None,
+            think_end_token_id: None,
+            think_start_token_id: None,
+            tool_max_tokens: 16,
+            default_max_tokens: None,
+            sampling_presets: Default::default(),
+            tool_call_start_token_id: None,
+            auto_compact_threshold: None,
+            model_ready: Arc::new(AtomicBool::new(true)),
+            request_timeout: 0,
+            effective_context: 0,
+            behavior: Default::default(),
+            disable_thinking: false,
+            disable_simhash_watchdog: true,
+            default_chat_template_kwargs: None,
+            runtime: crate::runtime_settings::RuntimeSettings::for_tests(128),
+            response_store: crate::response_store::ResponseStore::with_config(
+                4,
+                Duration::from_secs(60),
+            ),
+            rate_limiter: crate::rate_limiter::RateLimiter::with_config(
+                crate::rate_limiter::RateLimitConfig {
+                    rpm: 0,
+                    tpm: 0,
+                    burst_rpm: 0,
+                    burst_tpm: 0,
+                },
+            ),
+            conversation_store: crate::conversation_store::ConversationStore::with_config(
+                4,
+                Duration::from_secs(60),
+            ),
+            dump_writer: None,
+            auth: None,
+        });
+        (st, request_rx)
+    }
+
+    // Thinking-capable tokenizer under AutoPrepend: `echo: true` or `prompt_logprobs`
+    // MUST automatically enforce RawNoThinkPrefix (zero `<think></think>\n\n` injected).
+    let (st_echo, mut rx_echo) = whitespace_thinking_state();
+    let prompt_text = "hello answer world";
+    let expected_raw_ids = st_echo.tokenizer.encode(prompt_text).unwrap();
+    let prepended_ids = st_echo
+        .tokenizer
+        .encode(&format!("<think></think>\n\n{prompt_text}"))
+        .unwrap();
+    assert_eq!(expected_raw_ids, vec![1, 2, 3]);
+    assert_ne!(expected_raw_ids, prepended_ids);
+
+    let req_echo: CompletionRequest = serde_json::from_value(json!({
+        "model": "completion-fixture",
+        "prompt": prompt_text,
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "echo": true,
+        "logprobs": 1,
+        "report_interventions": true,
+    }))
+    .unwrap();
+
+    let raw_ids_clone = expected_raw_ids.clone();
+    let handler = completions_with_policy(
+        st_echo,
+        Ok(Json(req_echo)),
+        Ok(CompletionsThinkPrefixPolicy::AutoPrepend),
+    );
+    let scheduler = async move {
+        let InferenceRequest::Blocking {
+            prompt_tokens,
+            collect_prompt_logprobs,
+            prompt_top_logprobs,
+            top_logprobs,
+            response_tx,
+            ..
+        } = rx_echo.recv().await.unwrap()
+        else {
+            panic!("expected blocking request");
+        };
+        assert_eq!(
+            prompt_tokens, raw_ids_clone,
+            "echo=true must bypass <think></think> injection even under AutoPrepend"
+        );
+        assert!(collect_prompt_logprobs);
+        assert_eq!(prompt_top_logprobs, 1);
+        assert_eq!(top_logprobs, Some(1));
+
+        let prompt_lps = vec![
+            None,
+            Some(PromptTokenLogprob {
+                token_id: raw_ids_clone[1],
+                logprob: -1.25,
+                rank: 2,
+                top_logprobs: Box::new([(2, -0.45)]),
+            }),
+            Some(PromptTokenLogprob {
+                token_id: raw_ids_clone[2],
+                logprob: -2.50,
+                rank: 3,
+                top_logprobs: Box::new([(1, -0.30)]),
+            }),
+        ];
+        let gen_lp = crate::api::TokenLogprobs {
+            token_id: 2,
+            logprob: -0.5,
+            top: vec![(2, -0.5)],
+        };
+        assert!(
+            response_tx
+                .send(Ok(InferenceResponse {
+                    output_tokens: vec![2],
+                    thinking_output_boundary: None,
+                    finish_reason: "length".into(),
+                    time_to_first_token_ms: 2.0,
+                    decode_time_ms: 0.0,
+                    logprobs: vec![gen_lp],
+                    prompt_logprobs: prompt_lps,
+                    reasoning_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    think_nudges: 0,
+                    stop_cause: None,
+                }))
+                .is_ok()
+        );
+    };
+
+    let (resp_echo, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(handler, scheduler)
+    })
+    .await
+    .unwrap();
+    assert_eq!(resp_echo.status(), StatusCode::OK);
+    let body_echo = axum::body::to_bytes(resp_echo.into_body(), 16384)
+        .await
+        .unwrap();
+    let val_echo: Value = serde_json::from_slice(&body_echo).unwrap();
+
+    // Verify exact `fidelity.py::_extract_echo_logprobs` invariants:
+    let p_count = val_echo["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+    let c_count = val_echo["usage"]["completion_tokens"].as_u64().unwrap() as usize;
+    assert_eq!(p_count, 3);
+    assert_eq!(c_count, 1);
+    assert_eq!(
+        val_echo["choices"][0]["text"],
+        format!("{prompt_text}answer")
+    );
+    assert_eq!(val_echo["interventions"]["events"], json!([]));
+
+    let token_lps = val_echo["choices"][0]["logprobs"]["token_logprobs"]
+        .as_array()
+        .expect("choices[0].logprobs.token_logprobs must be a JSON array");
+    assert_eq!(token_lps.len(), p_count + c_count);
+    assert!(token_lps[0].is_null(), "index 0 must be null");
+    assert_eq!(token_lps[1].as_f64(), Some(-1.25));
+    assert_eq!(token_lps[2].as_f64(), Some(-2.50));
+    assert_eq!(token_lps[3].as_f64(), Some(-0.5));
+    for item in &token_lps[1..] {
+        let v = item.as_f64().expect("finite float logprob");
+        assert!(v.is_finite() && v <= 0.0);
+    }
+
+    // Now test `prompt_logprobs: 0` fallback shape (`fidelity.py::_extract_prompt_logprobs`):
+    let (st_plp, mut rx_plp) = whitespace_thinking_state();
+    let req_plp: CompletionRequest = serde_json::from_value(json!({
+        "model": "completion-fixture",
+        "prompt": prompt_text,
+        "max_tokens": 1,
+        "temperature": 0.0,
+        "prompt_logprobs": 0,
+    }))
+    .unwrap();
+    let raw_ids_clone2 = expected_raw_ids.clone();
+    let handler_plp = completions_with_policy(
+        st_plp,
+        Ok(Json(req_plp)),
+        Ok(CompletionsThinkPrefixPolicy::AutoPrepend),
+    );
+    let scheduler_plp = async move {
+        let InferenceRequest::Blocking {
+            prompt_tokens,
+            collect_prompt_logprobs,
+            prompt_top_logprobs,
+            response_tx,
+            ..
+        } = rx_plp.recv().await.unwrap()
+        else {
+            panic!("expected blocking request");
+        };
+        assert_eq!(prompt_tokens, raw_ids_clone2);
+        assert!(collect_prompt_logprobs);
+        assert_eq!(prompt_top_logprobs, 0);
+        let prompt_lps = vec![
+            None,
+            Some(PromptTokenLogprob {
+                token_id: raw_ids_clone2[1],
+                logprob: -0.75,
+                rank: 1,
+                top_logprobs: Box::new([]),
+            }),
+            Some(PromptTokenLogprob {
+                token_id: raw_ids_clone2[2],
+                logprob: -1.50,
+                rank: 2,
+                top_logprobs: Box::new([]),
+            }),
+        ];
+        assert!(
+            response_tx
+                .send(Ok(InferenceResponse {
+                    output_tokens: vec![2],
+                    thinking_output_boundary: None,
+                    finish_reason: "length".into(),
+                    time_to_first_token_ms: 1.5,
+                    decode_time_ms: 0.0,
+                    logprobs: vec![],
+                    prompt_logprobs: prompt_lps,
+                    reasoning_tokens: 0,
+                    cached_prompt_tokens: 0,
+                    think_nudges: 0,
+                    stop_cause: None,
+                }))
+                .is_ok()
+        );
+    };
+    let (resp_plp, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(handler_plp, scheduler_plp)
+    })
+    .await
+    .unwrap();
+    assert_eq!(resp_plp.status(), StatusCode::OK);
+    let body_plp = axum::body::to_bytes(resp_plp.into_body(), 16384)
+        .await
+        .unwrap();
+    let val_plp: Value = serde_json::from_slice(&body_plp).unwrap();
+
+    let raw_plp = val_plp["choices"][0]["prompt_logprobs"]
+        .as_array()
+        .expect("choices[0].prompt_logprobs must be a JSON array");
+    assert_eq!(raw_plp.len(), 3);
+    assert!(raw_plp[0].is_null());
+    for (pos, expected_lp) in [(1usize, -0.75f64), (2usize, -1.50f64)] {
+        let obj = raw_plp[pos].as_object().expect("dict entry");
+        // Critical `fidelity.py:86-92` contract: `len(row) == 1` at `prompt_logprobs == 0`!
+        assert_eq!(obj.len(), 1);
+        let (_, entry) = obj.iter().next().unwrap();
+        assert_eq!(entry["logprob"].as_f64(), Some(expected_lp));
+    }
+}
+
+#[tokio::test]
+async fn rigmark_streaming_cache_salt_and_include_usage_wire_contract() {
+    use spark_runtime::prefix_cache::{PrefixCache, hash_cache_salt, with_cache_salt};
+    use spark_runtime::radix_tree::RadixTree;
+
+    // 1. Verify RadixTree + session_hash isolation across (tokens, salt-A) vs (tokens, salt-B):
+    let tree = RadixTree::new();
+    let bs = 4usize;
+    let prompt_ids: Vec<u32> = vec![1, 2, 1, 2, 1, 2, 1, 2];
+    let salt_a = "rigmark-salt-A";
+    let salt_b = "rigmark-salt-B";
+    let salt_a_hash = hash_cache_salt(Some(salt_a));
+    let salt_b_hash = hash_cache_salt(Some(salt_b));
+    let sess_a = crate::session_manager::compute_session_hash_with_salt(&prompt_ids, Some(salt_a));
+    let sess_b = crate::session_manager::compute_session_hash_with_salt(&prompt_ids, Some(salt_b));
+    assert_ne!(salt_a_hash, salt_b_hash);
+    assert_ne!(sess_a, sess_b);
+
+    // Pre-populate unsalted cache with the EXACT SAME tokens -> salted cold call MUST still miss!
+    let _ = tree.insert_with_snapshot(&prompt_ids, &[10, 11], &[], bs, 1, 0x99, 0);
+    tree.release(&prompt_ids, bs);
+
+    // Cold under salt-A -> miss (cached_tokens == 0), then insert
+    let cold_a = with_cache_salt(salt_a_hash, || {
+        let m = tree.lookup_paired(&prompt_ids, bs, sess_a);
+        assert_eq!(m.matched_tokens, 0);
+        let _ = tree.insert_with_snapshot(&prompt_ids, &[20, 21], &[], bs, 2, sess_a, 0);
+        tree.release(&prompt_ids, bs);
+        m.matched_tokens
+    });
+    assert_eq!(cold_a, 0);
+
+    // Warm under salt-A -> hit (cached_tokens == 8 > 0)
+    let warm_a = with_cache_salt(salt_a_hash, || {
+        let m = tree.lookup_paired(&prompt_ids, bs, sess_a);
+        let matched = m.matched_tokens;
+        tree.release_matched(&prompt_ids, bs, matched);
+        matched
+    });
+    assert_eq!(warm_a, 8);
+
+    // Cold under salt-B on IDENTICAL tokens -> miss (cached_tokens == 0)!
+    let cold_b = with_cache_salt(salt_b_hash, || {
+        tree.lookup_paired(&prompt_ids, bs, sess_b).matched_tokens
+    });
+    assert_eq!(cold_b, 0);
+
+    // 2. Verify `/v1/completions` SSE framing with `stream_options: {"include_usage": true}` + `cache_salt`:
+    let (st, mut rx) = state();
+    let req: CompletionRequest = serde_json::from_value(json!({
+        "model": "completion-fixture",
+        "prompt": [1, 2, 1, 2],
+        "add_special_tokens": false,
+        "max_tokens": 2,
+        "ignore_eos": true,
+        "temperature": 0.0,
+        "stream": true,
+        "stream_options": {"include_usage": true},
+        "cache_salt": salt_a,
+    }))
+    .unwrap();
+    let response = completions(CurrentModel(st), Ok(Json(req))).await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let InferenceRequest::Streaming {
+        prompt_tokens,
+        session_hash,
+        cache_salt,
+        token_tx,
+        ..
+    } = rx.recv().await.unwrap()
+    else {
+        panic!("expected streaming request");
+    };
+    assert_eq!(prompt_tokens, vec![1, 2, 1, 2]);
+    assert_eq!(cache_salt, salt_a_hash);
+    assert_eq!(
+        session_hash,
+        crate::session_manager::compute_session_hash_with_salt(&[1, 2, 1, 2], Some(salt_a))
+    );
+
+    assert!(token_tx.send(StreamEvent::Token(2)).await.is_ok());
+    assert!(
+        token_tx
+            .send(StreamEvent::Done {
+                finish_reason: "length".into(),
+                prompt_tokens: 4,
+                completion_token_ids: vec![2],
+                completion_tokens: 1,
+                time_to_first_token_ms: 0.8,
+                decode_time_ms: 0.0,
+                reasoning_tokens: 0,
+                cached_prompt_tokens: 4,
+                think_nudges: 0,
+                stop_cause: None,
+            })
+            .await
+            .is_ok()
+    );
+    drop(token_tx);
+
+    let bytes = axum::body::to_bytes(response.into_body(), 16384)
+        .await
+        .unwrap();
+    let sse_text = std::str::from_utf8(&bytes).unwrap();
+    let mut saw_done_sentinel = false;
+    let mut finish_reason: Option<String> = None;
+    let mut parsed_prompt_tokens: Option<u64> = None;
+    let mut parsed_cached_tokens: Option<u64> = None;
+    let mut saw_empty_choices_usage_chunk = false;
+
+    for line in sse_text.lines() {
+        let Some(payload) = line.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = payload.trim();
+        if payload == "[DONE]" {
+            saw_done_sentinel = true;
+            break;
+        }
+        let chunk: Value = serde_json::from_str(payload).unwrap();
+        let choices = chunk["choices"].as_array().unwrap();
+        if let Some(first_choice) = choices.first()
+            && let Some(fr) = first_choice["finish_reason"].as_str()
+        {
+            finish_reason = Some(fr.to_string());
+        }
+        if let Some(usage) = chunk.get("usage").and_then(Value::as_object) {
+            if choices.is_empty() {
+                saw_empty_choices_usage_chunk = true;
+            }
+            parsed_prompt_tokens = usage.get("prompt_tokens").and_then(Value::as_u64);
+            parsed_cached_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(Value::as_u64);
+        }
+    }
+
+    assert!(saw_done_sentinel);
+    assert!(saw_empty_choices_usage_chunk);
+    assert_eq!(finish_reason.as_deref(), Some("length"));
+    assert_eq!(parsed_prompt_tokens, Some(4));
+    assert_eq!(parsed_cached_tokens, Some(4));
 }

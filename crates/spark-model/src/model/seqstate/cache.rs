@@ -83,9 +83,9 @@ fn store() -> Option<&'static StateStore> {
         .as_ref()
 }
 
-fn scope(fingerprint: [u8; DIGEST_BYTES]) -> Scope {
+fn scope(cache_salt: u64, fingerprint: [u8; DIGEST_BYTES]) -> Scope {
     Scope {
-        tenant: TENANT,
+        tenant: if cache_salt == 0 { TENANT } else { cache_salt },
         fingerprint,
     }
 }
@@ -121,7 +121,7 @@ impl TransformerModel {
         }
         let fingerprint = self.qwen4_seqstate_fingerprint(&self.kv_cache.lock());
         let bytes = blob.len();
-        match store.put(scope(fingerprint), seq.tokens.clone(), blob) {
+        match store.put(scope(seq.cache_salt, fingerprint), seq.tokens.clone(), blob) {
             Ok(events) => {
                 tracing::info!(
                     "QWEN4_SEQSTATE_CACHE_SAVED tokens={} bytes={bytes} events={events:?}",
@@ -146,6 +146,7 @@ impl TransformerModel {
             return Ok(0);
         };
         if !self.config.is_qwen4_exp()
+            || seq.collect_prompt_logprobs
             || !seq.block_table.is_empty()
             || seq.seq_len != 0
             || self.tokens_have_vision_pad(prompt)
@@ -156,7 +157,7 @@ impl TransformerModel {
             let kv = self.kv_cache.lock();
             self.qwen4_seqstate_fingerprint(&kv)
         };
-        let Some(hit) = store.lookup(&scope(fingerprint), prompt) else {
+        let Some(hit) = store.lookup(&scope(seq.cache_salt, fingerprint), prompt) else {
             return Ok(0);
         };
         if !resume_usable(hit.tokens, prompt.len()) {
@@ -175,6 +176,7 @@ impl TransformerModel {
                 .num_blocks as usize
         };
         let session_hash = seq.session_hash;
+        let cache_salt = seq.cache_salt;
         let mut reader: &[u8] = &blob;
         // A failed import returned its blocks but may have half-written the
         // slot's recurrent state: the caller fails this prefill (and frees
@@ -186,6 +188,7 @@ impl TransformerModel {
         seq.prompt_len = prompt.len();
         seq.cached_prefix_tokens = hit.tokens;
         seq.session_hash = session_hash;
+        seq.cache_salt = cache_salt;
         tracing::info!(
             "QWEN4_SEQSTATE_CACHE_HIT tokens={} of {} blocks={num_blocks}",
             hit.tokens,

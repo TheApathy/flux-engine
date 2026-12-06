@@ -348,6 +348,7 @@ impl TransformerModel {
             (true, false) => PrefixProbeMode::PairedHybrid,
             (true, true) => PrefixProbeMode::PairedHybridQsa,
         };
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         self.prefix_cache
             .peek_matched_tokens(tokens, bs, seq.session_hash, mode)
     }
@@ -539,6 +540,7 @@ impl TransformerModel {
         if num_ple_layers > 0 && self.ssm_snapshots.ple_conv_snapshots.len() != num_ple_layers {
             return Ok(None);
         }
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let prefix_tokens = prefix_slice.len();
         let require_qsa = self.config.qwen4_qsa && seq.qwen4_qsa_required;
         let probe = if require_qsa {
@@ -875,6 +877,7 @@ impl TransformerModel {
         if !self.prefix_cache.is_active() || self.tokens_have_vision_pad(prefix_tokens) {
             return Ok(());
         }
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let bs = self.kv_cache.lock().block_size();
         if bs == 0 || prefix_tokens.is_empty() || !prefix_tokens.len().is_multiple_of(bs) {
             return Ok(());

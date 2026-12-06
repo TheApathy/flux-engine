@@ -8,11 +8,12 @@
 
 use crate::prefix_cache::EvictedSnapshot;
 
-use super::hash_token_prefix;
+use super::hash_token_prefix_salted;
 
 pub(super) struct SnapshotEntry {
     snapshot_id: usize,
     session_hash: u64,
+    pub(super) cache_salt: u64,
     pub(super) token_count: usize,
     pub(super) prefix_hash: u64,
     last_access: u64,
@@ -41,6 +42,7 @@ impl SsmSnapshotIndex {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn insert(
         &mut self,
         prefix_hash: u64,
@@ -48,9 +50,21 @@ impl SsmSnapshotIndex {
         session_hash: u64,
         token_count: usize,
     ) -> Option<usize> {
+        self.insert_salted(prefix_hash, snapshot_id, session_hash, token_count, 0)
+    }
+
+    pub(super) fn insert_salted(
+        &mut self,
+        prefix_hash: u64,
+        snapshot_id: usize,
+        session_hash: u64,
+        token_count: usize,
+        cache_salt: u64,
+    ) -> Option<usize> {
         for entry in &mut self.entries {
             if entry.prefix_hash == prefix_hash
                 && entry.session_hash == session_hash
+                && entry.cache_salt == cache_salt
                 && entry.token_count == token_count
             {
                 let old = entry.snapshot_id;
@@ -64,6 +78,7 @@ impl SsmSnapshotIndex {
         self.entries.push(SnapshotEntry {
             snapshot_id,
             session_hash,
+            cache_salt,
             token_count,
             prefix_hash,
             last_access: self.access_counter,
@@ -73,28 +88,41 @@ impl SsmSnapshotIndex {
     }
 
     /// Find deepest snapshot matching session within matched_tokens range.
+    #[cfg(test)]
     pub(super) fn lookup(
         &mut self,
         tokens: &[u32],
         matched_tokens: usize,
         session_hash: u64,
     ) -> Option<(usize, usize)> {
-        self.lookup_aligned(tokens, matched_tokens, 1, session_hash)
+        self.lookup_salted(tokens, matched_tokens, session_hash, 0)
+    }
+
+    pub(super) fn lookup_salted(
+        &mut self,
+        tokens: &[u32],
+        matched_tokens: usize,
+        session_hash: u64,
+        cache_salt: u64,
+    ) -> Option<(usize, usize)> {
+        self.lookup_aligned_salted(tokens, matched_tokens, 1, session_hash, cache_salt)
     }
 
     /// Find deepest snapshot matching `session_hash` within `matched_tokens`
     /// whose token boundary is an exact multiple of `alignment` (`>= 1`).
-    pub(super) fn lookup_aligned(
+    pub(super) fn lookup_aligned_salted(
         &mut self,
         tokens: &[u32],
         matched_tokens: usize,
         alignment: usize,
         session_hash: u64,
+        cache_salt: u64,
     ) -> Option<(usize, usize)> {
         let align = alignment.max(1);
         let mut best_idx: Option<(usize, usize, usize)> = None; // (entry_idx, snapshot_id, token_count)
         for (idx, entry) in self.entries.iter().enumerate() {
-            if entry.token_count == 0
+            if entry.cache_salt != cache_salt
+                || entry.token_count == 0
                 || entry.token_count > matched_tokens
                 || !entry.token_count.is_multiple_of(align)
             {
@@ -103,7 +131,7 @@ impl SsmSnapshotIndex {
             if session_hash != 0 && entry.session_hash != 0 && entry.session_hash != session_hash {
                 continue;
             }
-            let h = hash_token_prefix(tokens, entry.token_count);
+            let h = hash_token_prefix_salted(tokens, entry.token_count, cache_salt);
             if h != entry.prefix_hash {
                 continue;
             }

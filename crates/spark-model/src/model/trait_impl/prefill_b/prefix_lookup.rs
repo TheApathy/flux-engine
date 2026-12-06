@@ -129,32 +129,53 @@ impl TransformerModel {
         kv_cache: &mut PagedKvCache,
         stream: u64,
     ) -> Result<(usize, bool)> {
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let bs = kv_cache.block_size();
         if chunk_start == 0 {
             let require_qsa = self.seq_requires_qsa_populated_prefix(seq);
-            let mut prefix_match = if self.tokens_have_vision_pad(tokens) {
-                spark_runtime::prefix_cache::PrefixMatch::empty()
-            } else if require_qsa {
-                self.lookup_prefill_prefix_qsa(tokens, bs, seq.session_hash)
-            } else {
-                self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
-            };
-            // F83 (2026-04-30): on multi-rank (EP or TP), head and worker have
-            // independent local prefix caches whose match counts can
-            // diverge (eviction order differences, async insert
-            // timing). If we proceed with different `matched` per
-            // rank, the chunked prefill computes different proc_count
-            // values → MoE/TP collective sizes mismatch → collective
-            // deadlock. Sync via rooted broadcasts (one per rank,
-            // accumulating min): all ranks agree on the min match.
-            // If `matched_min < local_matched`, release the extra
-            // matched blocks (the lookup inc_ref'd them — undo so
-            // they're not leaked) and re-walk for the agreed count.
-            // UNCONDITIONAL on multi-rank active, even if local
-            // matched_tokens == 0, so rooted broadcasts on each rank
-            // always find a matching receiver.
+            let mut prefix_match =
+                if seq.collect_prompt_logprobs || self.tokens_have_vision_pad(tokens) {
+                    spark_runtime::prefix_cache::PrefixMatch::empty()
+                } else if require_qsa {
+                    self.lookup_prefill_prefix_qsa(tokens, bs, seq.session_hash)
+                } else {
+                    self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
+                };
             let multi_rank = self.multi_rank_prefill_active();
             let has_ssm = self.config.num_ssm_layers() > 0;
+            // When a warm replay of an identical multi-block prompt hits its own
+            // leaf SSM snapshot (`snap_tok == total`), `should_restore_ssm_snapshot`
+            // forbids restoring at `total` (which would leave 0 tokens to emit
+            // final logits). Probe `tokens[..total - 1]` so any surviving earlier
+            // Marconi checkpoint (e.g. the penultimate prefill chunk boundary)
+            // seeds instant suffix replay (respecting `PC_WRITE_FLOOR`).
+            if !multi_rank
+                && has_ssm
+                && bs > 0
+                && prefix_match.matched_tokens > bs
+                && prefix_match.ssm_snapshot.is_some_and(|_| {
+                    !super::should_restore_ssm_snapshot(
+                        prefix_match.ssm_snapshot_tokens,
+                        prefix_match.matched_tokens,
+                        total,
+                    )
+                })
+            {
+                let cap = total.saturating_sub(1);
+                let shallower = if require_qsa {
+                    self.lookup_prefill_prefix_qsa(&tokens[..cap], bs, seq.session_hash)
+                } else {
+                    self.lookup_prefill_prefix(&tokens[..cap], bs, seq.session_hash)
+                };
+                if shallower.paired_ssm_tokens().is_some() {
+                    self.prefix_cache
+                        .release_matched(tokens, bs, prefix_match.matched_tokens);
+                    prefix_match = shallower;
+                } else if shallower.matched_tokens > 0 {
+                    self.prefix_cache
+                        .release_matched(&tokens[..cap], bs, shallower.matched_tokens);
+                }
+            }
             if multi_rank {
                 let local = u32::try_from(prefix_match.matched_tokens)?;
                 let agreed = self.prefill_rank_min_u32(local)? as usize;

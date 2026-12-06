@@ -929,6 +929,16 @@ impl TransformerModel {
                 stream,
             )?;
         }
+        if seq.collect_prompt_logprobs {
+            self.collect_chunk_prompt_logprobs(
+                tokens,
+                seq,
+                effective_seq_len_start,
+                proc_count,
+                0,
+                stream,
+            )?;
+        }
 
         // ── Phase 5: update sequence state incrementally ──
         // Always add chunk tokens exactly once: `EarlyReturn` records skipped

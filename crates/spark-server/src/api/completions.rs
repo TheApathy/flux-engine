@@ -181,6 +181,41 @@ fn validate_completion_input(req: &CompletionRequest) -> Result<(), Response> {
             None,
         ));
     }
+    if let Some(lp) = req.logprobs
+        && lp > 20
+    {
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            "logprobs must be at most 20".into(),
+            Some("logprobs"),
+            None,
+        ));
+    }
+    if let Some(plp) = req.prompt_logprobs
+        && plp > 20
+    {
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            "prompt_logprobs must be at most 20".into(),
+            Some("prompt_logprobs"),
+            None,
+        ));
+    }
+    if req.stream && (req.echo || req.logprobs.is_some() || req.prompt_logprobs.is_some()) {
+        let param = if req.echo {
+            "echo"
+        } else if req.prompt_logprobs.is_some() {
+            "prompt_logprobs"
+        } else {
+            "logprobs"
+        };
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            format!("{param} is currently supported only for blocking completions"),
+            Some(param),
+            None,
+        ));
+    }
     if let Some(temperature) = req.temperature
         && !(0.0..=2.0).contains(&temperature)
     {
@@ -409,10 +444,20 @@ pub(crate) fn resolve_prompt_tokens_with_audit_and_policy(
     let CompletionPrompt::Text(text) = &req.prompt else {
         unreachable!("token prompts returned above")
     };
+    let effective_policy = if req.echo || req.prompt_logprobs.is_some() {
+        CompletionsThinkPrefixPolicy::RawNoThinkPrefix
+    } else {
+        think_prefix_policy
+    };
     if dsv41 {
+        let skip_bos =
+            req.add_special_tokens == Some(false) || req.echo || req.prompt_logprobs.is_some();
         return tokenizer
             .encode(text)
             .map(|t| {
+                if skip_bos {
+                    return t;
+                }
                 let bos = tokenizer.inner().token_to_id(crate::dsv41::encoding::BOS);
                 if bos.is_some_and(|bos| t.first() != Some(&bos)) {
                     crate::openai::record_shared_intervention(
@@ -425,7 +470,7 @@ pub(crate) fn resolve_prompt_tokens_with_audit_and_policy(
             })
             .map_err(|e| format!("Tokenization error: {e}"));
     }
-    let inject_thinking = think_prefix_policy == CompletionsThinkPrefixPolicy::AutoPrepend
+    let inject_thinking = effective_policy == CompletionsThinkPrefixPolicy::AutoPrepend
         && tokenizer.supports_thinking()
         && !text.contains("</think>");
     let raw_prompt = if inject_thinking {
@@ -486,6 +531,189 @@ fn completion_output_with_audit_and_policy(
         );
     }
     cleaned
+}
+
+fn decode_single_token_str(tokenizer: &crate::tokenizer::ChatTokenizer, token_id: u32) -> String {
+    match tokenizer.decode_with_special(&[token_id]) {
+        Ok(s) if !s.is_empty() => s,
+        _ => tokenizer
+            .inner()
+            .id_to_token(token_id)
+            .unwrap_or_else(|| format!("token_{token_id}")),
+    }
+}
+
+pub(crate) fn build_completion_logprobs(
+    tokenizer: &crate::tokenizer::ChatTokenizer,
+    prompt_tokens: &[u32],
+    prompt_logprobs: &[Option<spark_model::traits::PromptTokenLogprob>],
+    output_tokens: &[u32],
+    gen_logprobs: &[TokenLogprobs],
+    echo: bool,
+    top_k: usize,
+) -> crate::openai::CompletionLogprobs {
+    use std::collections::BTreeMap;
+
+    let cap = if echo {
+        prompt_tokens.len() + output_tokens.len()
+    } else {
+        output_tokens.len()
+    };
+    let mut tokens = Vec::with_capacity(cap);
+    let mut token_logprobs = Vec::with_capacity(cap);
+    let mut top_logprobs = Vec::with_capacity(cap);
+    let mut text_offset = Vec::with_capacity(cap);
+    let mut running_chars = 0usize;
+
+    if echo {
+        for (i, &tok_id) in prompt_tokens.iter().enumerate() {
+            let tok_str = decode_single_token_str(tokenizer, tok_id);
+            text_offset.push(running_chars);
+            running_chars += tok_str.chars().count();
+            tokens.push(tok_str);
+
+            if i == 0 {
+                token_logprobs.push(None);
+                top_logprobs.push(None);
+            } else if let Some(Some(plp)) = prompt_logprobs.get(i) {
+                let lp = if plp.logprob.is_finite() {
+                    plp.logprob.min(0.0)
+                } else {
+                    -100.0
+                };
+                token_logprobs.push(Some(lp));
+                if top_k == 0 {
+                    top_logprobs.push(None);
+                } else {
+                    let mut map = BTreeMap::new();
+                    for &(alt_id, alt_lp) in plp.top_logprobs.iter().take(top_k) {
+                        let key = decode_single_token_str(tokenizer, alt_id);
+                        let clean_lp = if alt_lp.is_finite() {
+                            alt_lp.min(0.0)
+                        } else {
+                            -100.0
+                        };
+                        map.entry(key)
+                            .and_modify(|existing: &mut f64| {
+                                if clean_lp > *existing {
+                                    *existing = clean_lp;
+                                }
+                            })
+                            .or_insert(clean_lp);
+                    }
+                    top_logprobs.push(Some(map));
+                }
+            } else {
+                token_logprobs.push(None);
+                top_logprobs.push(None);
+            }
+        }
+    }
+
+    for (j, &tok_id) in output_tokens.iter().enumerate() {
+        let tok_str = decode_single_token_str(tokenizer, tok_id);
+        text_offset.push(running_chars);
+        running_chars += tok_str.chars().count();
+
+        if let Some(glp) = gen_logprobs.get(j) {
+            let raw_lp = f64::from(glp.logprob);
+            let lp = if raw_lp.is_finite() {
+                raw_lp.min(0.0)
+            } else {
+                -100.0
+            };
+            token_logprobs.push(Some(lp));
+            if top_k == 0 {
+                top_logprobs.push(None);
+            } else {
+                let mut map = BTreeMap::new();
+                for &(alt_id, alt_lp_f32) in glp.top.iter().take(top_k) {
+                    let key = decode_single_token_str(tokenizer, alt_id);
+                    let raw_alt = f64::from(alt_lp_f32);
+                    let clean_lp = if raw_alt.is_finite() {
+                        raw_alt.min(0.0)
+                    } else {
+                        -100.0
+                    };
+                    map.entry(key)
+                        .and_modify(|existing: &mut f64| {
+                            if clean_lp > *existing {
+                                *existing = clean_lp;
+                            }
+                        })
+                        .or_insert(clean_lp);
+                }
+                if map.is_empty() {
+                    map.insert(tok_str.clone(), lp);
+                }
+                top_logprobs.push(Some(map));
+            }
+        } else {
+            token_logprobs.push(None);
+            top_logprobs.push(None);
+        }
+        tokens.push(tok_str);
+    }
+
+    crate::openai::CompletionLogprobs {
+        tokens,
+        token_logprobs,
+        top_logprobs,
+        text_offset,
+    }
+}
+
+pub(crate) fn build_vllm_prompt_logprobs(
+    tokenizer: &crate::tokenizer::ChatTokenizer,
+    prompt_tokens: &[u32],
+    prompt_logprobs: &[Option<spark_model::traits::PromptTokenLogprob>],
+    top_k: usize,
+) -> Vec<Option<std::collections::BTreeMap<String, crate::openai::PromptLogprobEntry>>> {
+    use crate::openai::PromptLogprobEntry;
+    use std::collections::BTreeMap;
+
+    let mut out = Vec::with_capacity(prompt_tokens.len());
+    for (i, &tok_id) in prompt_tokens.iter().enumerate() {
+        if i == 0 {
+            out.push(None);
+            continue;
+        }
+        let Some(Some(plp)) = prompt_logprobs.get(i) else {
+            out.push(None);
+            continue;
+        };
+        let mut row = BTreeMap::new();
+        let target_lp = if plp.logprob.is_finite() {
+            plp.logprob.min(0.0)
+        } else {
+            -100.0
+        };
+        row.insert(
+            tok_id.to_string(),
+            PromptLogprobEntry {
+                logprob: target_lp,
+                rank: Some(plp.rank),
+                decoded_token: Some(decode_single_token_str(tokenizer, tok_id)),
+            },
+        );
+        if top_k > 0 {
+            for (idx, &(alt_id, alt_lp)) in plp.top_logprobs.iter().take(top_k).enumerate() {
+                let clean_lp = if alt_lp.is_finite() {
+                    alt_lp.min(0.0)
+                } else {
+                    -100.0
+                };
+                row.entry(alt_id.to_string())
+                    .or_insert_with(|| PromptLogprobEntry {
+                        logprob: clean_lp,
+                        rank: Some((idx + 1) as u32),
+                        decoded_token: Some(decode_single_token_str(tokenizer, alt_id)),
+                    });
+            }
+        }
+        out.push(Some(row));
+    }
+    out
 }
 
 /// Prepend `bos` unless the ids already start with it (app.py `add_bos`).
@@ -637,6 +865,14 @@ pub(crate) async fn completions_with_policy(
             return openai_error_response(StatusCode::INTERNAL_SERVER_ERROR, message);
         }
     };
+    // Teacher-forced scoring (`echo` or `prompt_logprobs`) always operates on
+    // raw verbatim prompt text without `<think></think>\n\n` injection or
+    // output think-tag/whitespace stripping.
+    let think_prefix_policy = if req.echo || req.prompt_logprobs.is_some() {
+        CompletionsThinkPrefixPolicy::RawNoThinkPrefix
+    } else {
+        think_prefix_policy
+    };
     let intervention_ledger = req.report_interventions.then(|| {
         Arc::new(std::sync::Mutex::new(
             crate::openai::InterventionLedger::default(),
@@ -721,10 +957,20 @@ pub(crate) async fn completions_with_policy(
         now,
     );
 
+    let cache_salt_hash = spark_runtime::prefix_cache::hash_cache_salt(req.cache_salt.as_deref());
+    let session_hash = crate::session_manager::compute_session_hash_with_salt(
+        &prompt_tokens,
+        req.cache_salt.as_deref(),
+    );
+
     if req.stream {
+        let stream_include_usage = req.stream_options.is_some_and(|o| o.include_usage);
         return match completions_stream(
             state,
             prompt_tokens,
+            session_hash,
+            cache_salt_hash,
+            stream_include_usage,
             max_tokens,
             temperature,
             top_k,
@@ -753,10 +999,22 @@ pub(crate) async fn completions_with_policy(
 
     // ── Blocking path ──
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let session_hash = crate::session_manager::compute_session_hash(&prompt_tokens);
+    let collect_prompt_logprobs =
+        (req.echo && req.logprobs.is_some()) || req.prompt_logprobs.is_some();
+    let prompt_top_logprobs = req
+        .logprobs
+        .unwrap_or(0)
+        .max(req.prompt_logprobs.unwrap_or(0))
+        .min(20) as u8;
+    let gen_top_logprobs = req.logprobs.map(|k| k.min(20) as u8);
+    let saved_prompt_tokens = (req.echo || req.logprobs.is_some() || req.prompt_logprobs.is_some())
+        .then(|| prompt_tokens.clone());
     let request = InferenceRequest::Blocking {
         prompt_tokens,
         session_hash,
+        cache_salt: cache_salt_hash,
+        collect_prompt_logprobs,
+        prompt_top_logprobs,
         image_pixels: Vec::new(),
         max_tokens,
         min_tokens: 0,
@@ -785,7 +1043,7 @@ pub(crate) async fn completions_with_policy(
         disable_mtp: false,
         grammar_spec: None,
         seed: req.seed,
-        top_logprobs: None,
+        top_logprobs: gen_top_logprobs,
         timeout_at,
         decode_timeout_at,
         intervention_ledger: intervention_ledger.clone(),
@@ -830,6 +1088,58 @@ pub(crate) async fn completions_with_policy(
         intervention_ledger.as_ref(),
         think_prefix_policy,
     );
+    let final_text = if req.echo {
+        let prompt_text = match (&req.prompt_token_ids, &req.prompt) {
+            (None, crate::openai::CompletionPrompt::Text(s)) => s.clone(),
+            _ => match state
+                .tokenizer
+                .decode(saved_prompt_tokens.as_deref().unwrap_or(&[]))
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::error!("completion prompt echo detokenization error: {e:#}");
+                    return openai_error_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "Internal detokenization error".to_string(),
+                    );
+                }
+            },
+        };
+        format!("{prompt_text}{output_text}")
+    } else {
+        output_text
+    };
+    if collect_prompt_logprobs && response.prompt_logprobs.len() != prompt_len {
+        tracing::error!(
+            got = response.prompt_logprobs.len(),
+            expected = prompt_len,
+            "model did not populate teacher-forced prompt_logprobs"
+        );
+        return openai_error_response(
+            StatusCode::NOT_IMPLEMENTED,
+            "Teacher-forced prompt_logprobs are not supported by the active model runtime"
+                .to_string(),
+        );
+    }
+    let choice_logprobs = req.logprobs.map(|k| {
+        build_completion_logprobs(
+            &state.tokenizer,
+            saved_prompt_tokens.as_deref().unwrap_or(&[]),
+            &response.prompt_logprobs,
+            &response.output_tokens,
+            &response.logprobs,
+            req.echo,
+            k as usize,
+        )
+    });
+    let choice_prompt_logprobs = req.prompt_logprobs.map(|k| {
+        build_vllm_prompt_logprobs(
+            &state.tokenizer,
+            saved_prompt_tokens.as_deref().unwrap_or(&[]),
+            &response.prompt_logprobs,
+            k as usize,
+        )
+    });
     let completion_token_ids = if req.return_token_ids {
         response.output_tokens.clone()
     } else {
@@ -864,11 +1174,13 @@ pub(crate) async fn completions_with_policy(
     Json(
         CompletionResponse::new(
             &state.model_name,
-            output_text,
+            final_text,
             usage,
             &response.finish_reason,
             completion_token_ids,
         )
+        .with_logprobs(choice_logprobs)
+        .with_prompt_logprobs(choice_prompt_logprobs)
         .with_interventions(crate::openai::snapshot_shared_interventions(
             intervention_ledger.as_ref(),
         )),
@@ -881,6 +1193,9 @@ pub(crate) async fn completions_with_policy(
 pub(super) async fn completions_stream(
     state: Arc<AppState>,
     prompt_tokens: Vec<u32>,
+    session_hash: u64,
+    cache_salt: u64,
+    stream_include_usage: bool,
     max_tokens: usize,
     temperature: f32,
     top_k: u32,
@@ -904,11 +1219,11 @@ pub(super) async fn completions_stream(
     let (token_tx, token_rx) = tokio::sync::mpsc::channel::<StreamEvent>(1024);
     let prompt_len = prompt_tokens.len();
 
-    let session_hash = crate::session_manager::compute_session_hash(&prompt_tokens);
     let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let request = InferenceRequest::Streaming {
         prompt_tokens,
         session_hash,
+        cache_salt,
         image_pixels: Vec::new(),
         max_tokens,
         min_tokens: 0,
@@ -1190,13 +1505,25 @@ pub(super) async fn completions_stream(
                 } else {
                     finish_reason.as_str()
                 };
-                let chunk =
-                    CompletionChunk::done_chunk(&model, &id, effective_finish_reason, usage)
-                        .with_interventions(crate::openai::snapshot_shared_interventions(
-                            intervention_ledger.as_ref(),
-                        ));
-                let json = serde_json::to_string(&chunk).unwrap_or_default();
-                events.push(Ok(Event::default().data(json)));
+                let ledger_snap =
+                    crate::openai::snapshot_shared_interventions(intervention_ledger.as_ref());
+                if stream_include_usage {
+                    let final_chunk =
+                        CompletionChunk::final_chunk_no_usage(&model, &id, effective_finish_reason)
+                            .with_interventions(ledger_snap);
+                    let final_json = serde_json::to_string(&final_chunk).unwrap_or_default();
+                    events.push(Ok(Event::default().data(final_json)));
+
+                    let usage_chunk = CompletionChunk::usage_only_chunk(&model, &id, usage);
+                    let usage_json = serde_json::to_string(&usage_chunk).unwrap_or_default();
+                    events.push(Ok(Event::default().data(usage_json)));
+                } else {
+                    let chunk =
+                        CompletionChunk::done_chunk(&model, &id, effective_finish_reason, usage)
+                            .with_interventions(ledger_snap);
+                    let json = serde_json::to_string(&chunk).unwrap_or_default();
+                    events.push(Ok(Event::default().data(json)));
+                }
             }
             StreamEvent::Error(msg) => {
                 events.push(Ok(completion_stream_error(&cancel_guard, msg)));
@@ -1827,6 +2154,7 @@ mod completion_output_intervention_tests {
                             time_to_first_token_ms: 1.0,
                             decode_time_ms: 1.0,
                             logprobs: vec![],
+                            prompt_logprobs: vec![],
                             reasoning_tokens: 0,
                             cached_prompt_tokens: 0,
                             think_nudges: 0,
@@ -1876,6 +2204,7 @@ mod completion_output_intervention_tests {
                             time_to_first_token_ms: 1.0,
                             decode_time_ms: 1.0,
                             logprobs: vec![],
+                            prompt_logprobs: vec![],
                             reasoning_tokens: 0,
                             cached_prompt_tokens: 0,
                             think_nudges: 0,

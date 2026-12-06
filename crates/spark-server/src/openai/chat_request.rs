@@ -203,6 +203,10 @@ pub struct ChatCompletionRequest {
     /// field is accepted and ignored.
     #[serde(default)]
     pub prompt_cache_key: Option<String>,
+    /// Optional per-request prefix-cache isolation salt (`cache_salt`, RigMark / vLLM).
+    /// Two requests share prefix/radix cache blocks iff their `cache_salt` matches.
+    #[serde(default)]
+    pub cache_salt: Option<String>,
     /// Deprecated (per OpenAI spec) — replaced by `safety_identifier` and
     /// `prompt_cache_key`. Accepted for back-compat with older SDK versions.
     #[serde(default)]

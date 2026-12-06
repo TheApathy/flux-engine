@@ -1537,6 +1537,7 @@ impl TransformerModel {
         if self.tokens_have_vision_pad(tokens) {
             return;
         }
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let noncausal_spans = seq.rotary_positions.noncausal_spans();
         let save_aligned_ssm = bs > 0 && tokens.len() >= bs && tokens.len().is_multiple_of(bs);
         let mut snap_saved = None;

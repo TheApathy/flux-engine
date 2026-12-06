@@ -238,6 +238,7 @@ pub fn lower_responses_to_chat(
         metadata: r.metadata,
         safety_identifier: None,
         prompt_cache_key: None,
+        cache_salt: None,
         user: None,
         modalities: None,
         audio: None,
