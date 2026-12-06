@@ -180,93 +180,311 @@ __device__ __forceinline__ uint32_t key_of(float f) {
 }
 __device__ __forceinline__ bool selectable(float f) { return f != -INFINITY && !isnan(f); }
 
-// Inclusive block scan over SEL_THREADS ints; returns inclusive prefix, *total = block sum.
-__device__ int block_scan(int x, int* scratch, int* total) {
+// Inclusive block scan over SEL_THREADS ints using ping-pong scratch[2 * 16] (2 barriers, no trailing sync).
+__device__ __forceinline__ int block_scan_step(int x, int* scratch_pair, int& ping, int* total) {
+    int* s = scratch_pair + (ping & 1) * (SEL_THREADS / 32);
+    ++ping;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
         const int y = __shfl_up_sync(0xffffffffu, x, o);
         if (lane >= o) x += y;
     }
-    if (lane == 31) scratch[warp] = x;
+    if (lane == 31) s[warp] = x;
     __syncthreads();
     if (warp == 0) {
-        int w = lane < SEL_THREADS / 32 ? scratch[lane] : 0;
+        int w = lane < SEL_THREADS / 32 ? s[lane] : 0;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
             const int y = __shfl_up_sync(0xffffffffu, w, o);
             if (lane >= o) w += y;
         }
-        if (lane < SEL_THREADS / 32) scratch[lane] = w;
+        if (lane < SEL_THREADS / 32) s[lane] = w;
     }
     __syncthreads();
-    const int r = x + (warp > 0 ? scratch[warp - 1] : 0);
-    *total = scratch[SEL_THREADS / 32 - 1];
-    __syncthreads();
+    const int r = x + (warp > 0 ? s[warp - 1] : 0);
+    *total = s[SEL_THREADS / 32 - 1];
     return r;
+}
+
+// Warp-aggregated histogram update: collapses matching byte buckets across active lanes into 1 atomicAdd.
+__device__ __forceinline__ void warp_hist_add(int* hist, int bucket, bool valid) {
+    const unsigned int active = __ballot_sync(0xffffffffu, valid);
+    if (active == 0u) return;
+    if (valid) {
+        const unsigned int peers = __match_any_sync(active, bucket);
+        const int leader = __ffs(peers) - 1;
+        if ((threadIdx.x & 31) == leader) {
+            atomicAdd(&hist[bucket], __popc(peers));
+        }
+    }
 }
 
 // Select the k largest selectable values of row[0..n). Returns the threshold key and how many
 // entries EQUAL to it are taken (lowest columns first). k is clamped to the selectable count.
-struct Threshold { uint32_t key; int take_eq; int k; };
+// When take_eq == 0x7fffffff, all entries with key >= th.key are taken (no boundary tie scan needed).
+struct Threshold {
+    uint32_t key;
+    int take_eq;
+    int k;
+};
+constexpr int NO_TIE_SENTINEL = 0x7fffffff;
 
-__device__ Threshold radix_threshold(const float* row, int n, int kmax, int* hist, int* scratch) {
-    int cnt = 0;
-    for (int i = threadIdx.x; i < n; i += SEL_THREADS) cnt += selectable(row[i]);
-    int total;
-    block_scan(cnt, scratch, &total);
-    const int k = min(kmax, total);
+__device__ __forceinline__ Threshold radix_threshold(const float* row, int n, int kmax, int* hist, int* /*scratch*/) {
+    if (kmax <= 0 || n <= 0) return Threshold{ 0u, 0, 0 };
+
     __shared__ uint32_t s_prefix;
     __shared__ int s_remaining;
-    if (threadIdx.x == 0) { s_prefix = 0; s_remaining = k; }
-    uint32_t mask = 0;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    __shared__ int s_k;
+    __shared__ int s_done;     // 0 = continue, 1 = take_all_selectable, 2 = exact bucket no-tie, 3 = final with tie
+
+    const bool aligned4 = (((uintptr_t)row & 15u) == 0u);
+    const int n4 = aligned4 ? (n >> 2) : 0;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    const int tail_start = n4 << 2;
+
+    // Pass 0 (shift = 24): fuse total selectable count with top-byte radix histogram.
+    for (int i = threadIdx.x; i < 256; i += SEL_THREADS) hist[i] = 0;
+    __syncthreads();
+
+    for (int i0 = 0; i0 < n4; i0 += SEL_THREADS) {
+        const int idx4 = i0 + threadIdx.x;
+        const float4 v = (idx4 < n4) ? __ldg(&row4[idx4])
+                                     : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        const bool s0 = selectable(v.x);
+        const bool s1 = selectable(v.y);
+        const bool s2 = selectable(v.z);
+        const bool s3 = selectable(v.w);
+        if (__any_sync(0xffffffffu, s0 || s1 || s2 || s3)) {
+            warp_hist_add(hist, s0 ? (int)(key_of(v.x) >> 24) : 0, s0);
+            warp_hist_add(hist, s1 ? (int)(key_of(v.y) >> 24) : 0, s1);
+            warp_hist_add(hist, s2 ? (int)(key_of(v.z) >> 24) : 0, s2);
+            warp_hist_add(hist, s3 ? (int)(key_of(v.w) >> 24) : 0, s3);
+        }
+    }
+    for (int i0 = tail_start; i0 < n; i0 += SEL_THREADS) {
+        const int i = i0 + threadIdx.x;
+        const float f = (i < n) ? __ldg(&row[i]) : -INFINITY;
+        const bool ok = selectable(f);
+        warp_hist_add(hist, ok ? (int)(key_of(f) >> 24) : 0, ok);
+    }
+    __syncthreads();
+
+    if (threadIdx.x < 32) {
+        const int lane = threadIdx.x;
+        const int d_base = 255 - 8 * lane;
+        int chunk_sum = 0;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) chunk_sum += hist[d_base - j];
+        int psum = chunk_sum;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) {
+            const int y = __shfl_up_sync(0xffffffffu, psum, o);
+            if (lane >= o) psum += y;
+        }
+        const int total = __shfl_sync(0xffffffffu, psum, 31);
+        const int k = min(kmax, total);
+        if (k <= 0) {
+            if (lane == 0) { s_k = 0; s_prefix = 0u; s_remaining = 0; s_done = 1; }
+        } else if (total <= kmax) {
+            if (lane == 0) { s_k = k; s_prefix = 0u; s_remaining = NO_TIE_SENTINEL; s_done = 1; }
+        } else {
+            const unsigned int hit = __ballot_sync(0xffffffffu, psum >= k);
+            const int win_lane = __ffs(hit) - 1;
+            if (lane == win_lane) {
+                int rem = k - (psum - chunk_sum);
+                int chosen_d = d_base - 7;
+                int chosen_cnt = hist[d_base - 7];
+                for (int j = 0; j < 8; ++j) {
+                    const int hj = hist[d_base - j];
+                    if (hj >= rem) {
+                        chosen_d = d_base - j;
+                        chosen_cnt = hj;
+                        break;
+                    }
+                    rem -= hj;
+                }
+                s_k = k;
+                s_prefix = ((uint32_t)chosen_d << 24);
+                s_remaining = (chosen_cnt == rem) ? NO_TIE_SENTINEL : rem;
+                s_done = (chosen_cnt == rem) ? 2 : 0;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (s_k == 0) return Threshold{ 0u, 0, 0 };
+    if (s_done == 1) return Threshold{ 0u, NO_TIE_SENTINEL, s_k };
+    if (s_done == 2) return Threshold{ s_prefix, NO_TIE_SENTINEL, s_k };
+
+    uint32_t mask = 0xff000000u;
+    for (int shift = 16; shift >= 0; shift -= 8) {
         for (int i = threadIdx.x; i < 256; i += SEL_THREADS) hist[i] = 0;
         __syncthreads();
         const uint32_t prefix = s_prefix;
-        if (k > 0)
-            for (int i = threadIdx.x; i < n; i += SEL_THREADS) {
-                const float f = row[i];
-                if (!selectable(f)) continue;
-                const uint32_t key = key_of(f);
-                if ((key & mask) == prefix) atomicAdd(&hist[(key >> shift) & 255], 1);
+
+        for (int i0 = 0; i0 < n4; i0 += SEL_THREADS) {
+            const int idx4 = i0 + threadIdx.x;
+            const float4 v = (idx4 < n4) ? __ldg(&row4[idx4])
+                                         : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+            const uint32_t k0 = key_of(v.x), k1 = key_of(v.y), k2 = key_of(v.z), k3 = key_of(v.w);
+            const bool m0 = selectable(v.x) && ((k0 & mask) == prefix);
+            const bool m1 = selectable(v.y) && ((k1 & mask) == prefix);
+            const bool m2 = selectable(v.z) && ((k2 & mask) == prefix);
+            const bool m3 = selectable(v.w) && ((k3 & mask) == prefix);
+            if (__any_sync(0xffffffffu, m0 || m1 || m2 || m3)) {
+                warp_hist_add(hist, m0 ? (int)((k0 >> shift) & 255u) : 0, m0);
+                warp_hist_add(hist, m1 ? (int)((k1 >> shift) & 255u) : 0, m1);
+                warp_hist_add(hist, m2 ? (int)((k2 >> shift) & 255u) : 0, m2);
+                warp_hist_add(hist, m3 ? (int)((k3 >> shift) & 255u) : 0, m3);
             }
+        }
+        for (int i0 = tail_start; i0 < n; i0 += SEL_THREADS) {
+            const int i = i0 + threadIdx.x;
+            const float f = (i < n) ? __ldg(&row[i]) : -INFINITY;
+            const uint32_t key = key_of(f);
+            const bool m = selectable(f) && ((key & mask) == prefix);
+            warp_hist_add(hist, m ? (int)((key >> shift) & 255u) : 0, m);
+        }
         __syncthreads();
-        if (threadIdx.x == 0 && k > 0) {
-            int rem = s_remaining, d = 255;
-            for (; d > 0; --d) {
-                if (hist[d] >= rem) break;
-                rem -= hist[d];
+
+        if (threadIdx.x < 32) {
+            const int lane = threadIdx.x;
+            const int d_base = 255 - 8 * lane;
+            int chunk_sum = 0;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) chunk_sum += hist[d_base - j];
+            int psum = chunk_sum;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, psum, o);
+                if (lane >= o) psum += y;
             }
-            s_remaining = rem;
-            s_prefix = prefix | ((uint32_t)d << shift);
+            const int rem0 = s_remaining;
+            const unsigned int hit = __ballot_sync(0xffffffffu, psum >= rem0);
+            const int win_lane = hit ? (__ffs(hit) - 1) : 31;
+            if (lane == win_lane) {
+                int rem = rem0 - (psum - chunk_sum);
+                int chosen_d = d_base - 7;
+                int chosen_cnt = hist[d_base - 7];
+                for (int j = 0; j < 8; ++j) {
+                    const int hj = hist[d_base - j];
+                    if (hj >= rem) {
+                        chosen_d = d_base - j;
+                        chosen_cnt = hj;
+                        break;
+                    }
+                    rem -= hj;
+                }
+                s_prefix = prefix | ((uint32_t)chosen_d << shift);
+                if (chosen_cnt == rem) {
+                    s_remaining = NO_TIE_SENTINEL;
+                    s_done = 2;
+                } else {
+                    s_remaining = rem;
+                    if (shift == 0) s_done = 3;
+                }
+            }
         }
         mask |= 255u << shift;
         __syncthreads();
+        if (s_done == 2) return Threshold{ s_prefix, NO_TIE_SENTINEL, s_k };
     }
-    return Threshold{ s_prefix, s_remaining, k };
+    return Threshold{ s_prefix, s_remaining, s_k };
 }
 
 // Walk the row in ASCENDING column order and call emit(col, slot) for each selected column.
 template <typename Emit>
-__device__ void emit_selected(const float* row, int n, Threshold th, int* scratch, Emit emit) {
+__device__ __forceinline__ void emit_selected(const float* row, int n, Threshold th, int* scratch, Emit emit) {
     if (th.k == 0) return;
-    int base_out = 0, base_eq = 0;
-    for (int c0 = 0; c0 < n; c0 += SEL_THREADS) {
-        const int c = c0 + threadIdx.x;
-        const float f = c < n ? row[c] : -INFINITY;
-        const bool ok = selectable(f);
-        const uint32_t key = ok ? key_of(f) : 0;
-        const bool gt = ok && key > th.key;
-        const bool eq = ok && key == th.key;
-        int eq_total;
-        const int eq_incl = block_scan(eq ? 1 : 0, scratch, &eq_total);
-        const bool take = gt || (eq && base_eq + eq_incl - 1 < th.take_eq);
+    const bool has_tie = (th.take_eq != NO_TIE_SENTINEL);
+    int base_out = 0, base_eq = 0, ping = 0;
+    const bool aligned4 = (((uintptr_t)row & 15u) == 0u);
+    const int n4 = aligned4 ? (n >> 2) : 0;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+
+    for (int i0 = 0; i0 < n4; i0 += SEL_THREADS) {
+        if (base_out >= th.k) return;
+        const int idx4 = i0 + threadIdx.x;
+        const int c_base = idx4 << 2;
+        const float4 v = (idx4 < n4) ? __ldg(&row4[idx4])
+                                     : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        const float fs[4] = { v.x, v.y, v.z, v.w };
+        bool take[4];
+        int take_cnt = 0;
+
+        if (!has_tie) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool t = selectable(fs[j]) && (key_of(fs[j]) >= th.key);
+                take[j] = t;
+                take_cnt += t;
+            }
+        } else {
+            bool gt[4], eq[4];
+            int eq_cnt = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const bool ok = selectable(fs[j]);
+                const uint32_t key = ok ? key_of(fs[j]) : 0u;
+                gt[j] = ok && key > th.key;
+                eq[j] = ok && key == th.key;
+                eq_cnt += eq[j];
+            }
+            int eq_rank = base_eq;
+            if (base_eq < th.take_eq) {
+                int eq_total;
+                const int eq_incl = block_scan_step(eq_cnt, scratch, ping, &eq_total);
+                eq_rank = base_eq + eq_incl - eq_cnt;
+                base_eq += eq_total;
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                bool t = gt[j];
+                if (eq[j]) {
+                    t = (eq_rank < th.take_eq);
+                    ++eq_rank;
+                }
+                take[j] = t;
+                take_cnt += t;
+            }
+        }
+
         int out_total;
-        const int out_incl = block_scan(take ? 1 : 0, scratch, &out_total);
+        const int out_incl = block_scan_step(take_cnt, scratch, ping, &out_total);
+        int slot = base_out + out_incl - take_cnt;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            if (take[j]) emit(c_base + j, slot++);
+        }
+        base_out += out_total;
+    }
+
+    for (int c0 = (n4 << 2); c0 < n; c0 += SEL_THREADS) {
+        if (base_out >= th.k) return;
+        const int c = c0 + threadIdx.x;
+        const float f = c < n ? __ldg(&row[c]) : -INFINITY;
+        const bool ok = selectable(f);
+        bool take = false;
+        if (!has_tie) {
+            take = ok && (key_of(f) >= th.key);
+        } else {
+            const uint32_t key = ok ? key_of(f) : 0u;
+            const bool gt = ok && key > th.key;
+            const bool eq = ok && key == th.key;
+            int eq_rank = base_eq;
+            if (base_eq < th.take_eq) {
+                int eq_total;
+                const int eq_incl = block_scan_step(eq ? 1 : 0, scratch, ping, &eq_total);
+                eq_rank = base_eq + eq_incl - (eq ? 1 : 0);
+                base_eq += eq_total;
+            }
+            take = gt || (eq && eq_rank < th.take_eq);
+        }
+        int out_total;
+        const int out_incl = block_scan_step(take ? 1 : 0, scratch, ping, &out_total);
         if (take) emit(c, base_out + out_incl - 1);
         base_out += out_total;
-        base_eq += eq_total;
     }
 }
 
@@ -284,36 +502,132 @@ dsv41_index_score(const __nv_bfloat16* Q, const __nv_bfloat16* IK, const float* 
 }
 
 // One row's top-k over score columns [0, n): ascending selected columns, then -1.
-__device__ void topk_row(const float* row, long long* out, int n, int kmax, int* hist, int* scratch)
+__device__ __forceinline__ void topk_row(const float* row, long long* out, int n, int kmax, int* hist, int* scratch)
 {
-    for (int i = threadIdx.x; i < TOPK; i += SEL_THREADS) out[i] = -1;
+    if (((uintptr_t)out & 15u) == 0u) {
+        for (int i = threadIdx.x; i < TOPK / 2; i += SEL_THREADS)
+            reinterpret_cast<longlong2*>(out)[i] = make_longlong2(-1ll, -1ll);
+    } else {
+        for (int i = threadIdx.x; i < TOPK; i += SEL_THREADS) out[i] = -1;
+    }
     const Threshold th = radix_threshold(row, n, min(kmax, TOPK), hist, scratch);
     __syncthreads();
     emit_selected(row, n, th, scratch, [&](int c, int slot) { out[slot] = c; });
 }
 
 // One row's candidate mask over score columns [0, n). brow holds ceil(n / block_size) floats.
-__device__ void candidates_row(const float* row, float* brow, uint32_t* crow, int n, long long lens,
+__device__ __forceinline__ void candidates_row(const float* row, float* brow, uint32_t* crow, int n, long long lens,
                                int topk_blocks, int block_size, int* hist, int* scratch)
 {
     const int nb = (n + block_size - 1) / block_size;
-    const long long last = lens >= 1 ? (lens - 1) / block_size : -1;   // floor, as torch's //
-    for (int b = threadIdx.x; b < nb; b += SEL_THREADS) {
-        float m = -INFINITY;
-        for (int i = 0; i < block_size; ++i) {
-            const int c = b * block_size + i;
-            if (c < n) m = fmaxf(m, row[c]);
+    const long long last64 = lens >= 1 ? (lens - 1) / block_size : -1;   // floor, as torch's //
+    const int last = (last64 >= 0 && last64 < (long long)nb) ? (int)last64 : -1;
+    const bool aligned_row4 = (((uintptr_t)row & 15u) == 0u);
+
+    if (block_size == 8 && (n & 7) == 0 && aligned_row4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        for (int b = threadIdx.x; b < nb; b += SEL_THREADS) {
+            const float4 v0 = __ldg(&row4[2 * b]);
+            const float4 v1 = __ldg(&row4[2 * b + 1]);
+            float m = -INFINITY;
+            m = fmaxf(m, v0.x); m = fmaxf(m, v0.y); m = fmaxf(m, v0.z); m = fmaxf(m, v0.w);
+            m = fmaxf(m, v1.x); m = fmaxf(m, v1.y); m = fmaxf(m, v1.z); m = fmaxf(m, v1.w);
+            brow[b] = (b == last) ? INFINITY : m;
         }
-        brow[b] = b == last ? INFINITY : m;
+    } else if ((block_size & 3) == 0 && (n % block_size) == 0 && aligned_row4) {
+        const float4* row4 = reinterpret_cast<const float4*>(row);
+        const int qpb = block_size >> 2;
+        for (int b = threadIdx.x; b < nb; b += SEL_THREADS) {
+            float m = -INFINITY;
+            for (int q = 0; q < qpb; ++q) {
+                const float4 v = __ldg(&row4[b * qpb + q]);
+                m = fmaxf(m, v.x); m = fmaxf(m, v.y); m = fmaxf(m, v.z); m = fmaxf(m, v.w);
+            }
+            brow[b] = (b == last) ? INFINITY : m;
+        }
+    } else {
+        for (int b = threadIdx.x; b < nb; b += SEL_THREADS) {
+            float m = -INFINITY;
+            for (int i = 0; i < block_size; ++i) {
+                const int c = b * block_size + i;
+                if (c < n) m = fmaxf(m, __ldg(&row[c]));
+            }
+            brow[b] = (b == last) ? INFINITY : m;
+        }
     }
-    for (int w = threadIdx.x; w < n / 256; w += SEL_THREADS) crow[w] = 0u;
+
+    const bool direct_ballot = (block_size == 8) && ((n & 255) == 0);
+    if (!direct_ballot) {
+        for (int w = threadIdx.x; w < n / 256; w += SEL_THREADS) crow[w] = 0u;
+    }
     __syncthreads();
+
     const Threshold th = radix_threshold(brow, nb, topk_blocks, hist, scratch);
     __syncthreads();
-    emit_selected(brow, nb, th, scratch, [&](int b, int) {
-        for (int c = b * block_size; c < min(n, (b + 1) * block_size); c += 8)   // its 8-col bits
-            atomicOr(&crow[c >> 8], 1u << ((c >> 3) & 31));
-    });
+
+    if (direct_ballot) {
+        const int n_words = n >> 8;
+        if (th.k == 0) {
+            for (int w = threadIdx.x; w < n_words; w += SEL_THREADS) crow[w] = 0u;
+            return;
+        }
+        const bool has_tie = (th.take_eq != NO_TIE_SENTINEL);
+        int base_eq = 0, ping = 0;
+        for (int b0 = 0; b0 < nb; b0 += SEL_THREADS) {
+            const int b = b0 + threadIdx.x;
+            const float f = (b < nb) ? brow[b] : -INFINITY;
+            const bool ok = selectable(f);
+            bool take = false;
+            if (!has_tie) {
+                take = ok && (key_of(f) >= th.key);
+            } else {
+                const uint32_t key = ok ? key_of(f) : 0u;
+                const bool gt = ok && key > th.key;
+                const bool eq = ok && key == th.key;
+                int eq_rank = base_eq;
+                if (base_eq < th.take_eq) {
+                    int eq_total;
+                    const int eq_incl = block_scan_step(eq ? 1 : 0, scratch, ping, &eq_total);
+                    eq_rank = base_eq + eq_incl - (eq ? 1 : 0);
+                    base_eq += eq_total;
+                }
+                take = gt || (eq && eq_rank < th.take_eq);
+            }
+            const uint32_t word = __ballot_sync(0xffffffffu, take);
+            const int w = b >> 5;
+            if ((threadIdx.x & 31) == 0 && w < n_words) crow[w] = word;
+        }
+        return;
+    }
+
+    if (th.k == 0) return;
+    const bool has_tie = (th.take_eq != NO_TIE_SENTINEL);
+    int base_eq = 0, ping = 0;
+    for (int b0 = 0; b0 < nb; b0 += SEL_THREADS) {
+        const int b = b0 + threadIdx.x;
+        const float f = (b < nb) ? brow[b] : -INFINITY;
+        const bool ok = selectable(f);
+        bool take = false;
+        if (!has_tie) {
+            take = ok && (key_of(f) >= th.key);
+        } else {
+            const uint32_t key = ok ? key_of(f) : 0u;
+            const bool gt = ok && key > th.key;
+            const bool eq = ok && key == th.key;
+            int eq_rank = base_eq;
+            if (base_eq < th.take_eq) {
+                int eq_total;
+                const int eq_incl = block_scan_step(eq ? 1 : 0, scratch, ping, &eq_total);
+                eq_rank = base_eq + eq_incl - (eq ? 1 : 0);
+                base_eq += eq_total;
+            }
+            take = gt || (eq && eq_rank < th.take_eq);
+        }
+        if (take) {
+            for (int c = b * block_size; c < min(n, (b + 1) * block_size); c += 8)
+                atomicOr(&crow[c >> 8], 1u << ((c >> 3) & 31));
+        }
+    }
 }
 
 // One block per row. OUT_IDX: [T, 512] int64, ascending selected columns then -1.
@@ -322,18 +636,18 @@ extern "C" __global__ void __launch_bounds__(SEL_THREADS)
 dsv41_index_topk(const float* SCORE, long long* OUT_IDX, int n_pad, int kmax)
 {
     __shared__ int hist[256];
-    __shared__ int scratch[SEL_THREADS / 32];
+    __shared__ int scratch[2 * (SEL_THREADS / 32)];
     topk_row(SCORE + (size_t)blockIdx.x * n_pad, OUT_IDX + (size_t)blockIdx.x * TOPK, n_pad, kmax, hist, scratch);
 }
 
 // Layer 20 only. BLOCK_SCORE: [T, n_pad/block_size] fp32 scratch. CAND: [T, n_pad/256] u32 bits.
 // block_size must be a multiple of 8 (the bit granularity).
-extern "C" __global__ void __launch_bounds__(SEL_THREADS)
+extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
 dsv41_select_candidates(const float* SCORE, float* BLOCK_SCORE, uint32_t* CAND, int n_pad,
                         long long pos0, int ratio, int topk_blocks, int block_size)
 {
     __shared__ int hist[256];
-    __shared__ int scratch[SEL_THREADS / 32];
+    __shared__ int scratch[2 * (SEL_THREADS / 32)];
     const int t = blockIdx.x;
     const int nb = (n_pad + block_size - 1) / block_size;
     candidates_row(SCORE + (size_t)t * n_pad, BLOCK_SCORE + (size_t)t * nb, CAND + (size_t)t * (n_pad / 256), n_pad,
@@ -615,19 +929,19 @@ extern "C" __global__ void __launch_bounds__(SEL_THREADS)
 dsv41_index_topk_dev(const float* SCORE, long long* OUT_IDX, int ld, const int* DSTART, int ratio)
 {
     __shared__ int hist[256];
-    __shared__ int scratch[SEL_THREADS / 32];
+    __shared__ int scratch[2 * (SEL_THREADS / 32)];
     const long long n_c = (DSTART[0] + (long long)gridDim.x) / ratio;
     // kmax = TOPK: the dynamic path's min(TOPK, n_c) is implied, because radix_threshold clamps k
     // to the finite count, and at most n_c columns are finite.
     topk_row(SCORE + (size_t)blockIdx.x * ld, OUT_IDX + (size_t)blockIdx.x * TOPK, score_width_of(n_c), TOPK, hist, scratch);
 }
 
-extern "C" __global__ void __launch_bounds__(SEL_THREADS)
+extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
 dsv41_select_candidates_dev(const float* SCORE, float* BLOCK_SCORE, uint32_t* CAND, int ld,
                             const int* DSTART, int ratio, int topk_blocks, int block_size)
 {
     __shared__ int hist[256];
-    __shared__ int scratch[SEL_THREADS / 32];
+    __shared__ int scratch[2 * (SEL_THREADS / 32)];
     const int t = blockIdx.x;
     const long long start = DSTART[0];
     const int n = score_width_of((start + (long long)gridDim.x) / ratio);
