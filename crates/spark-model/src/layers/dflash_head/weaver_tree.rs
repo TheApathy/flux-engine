@@ -459,7 +459,7 @@ impl WeaverTree {
             n <= GDN_MAX_TREE_SIZE,
             "tree payload has {n} nodes, GDN tree verify admits <= {GDN_MAX_TREE_SIZE}"
         );
-        let mut slots = [TreeSlot::EMPTY; GDN_MAX_TREE_SIZE];
+        let mut tree = Self::empty_with_root(root_hash);
         for (i, (&token_id, &parent)) in payload
             .tree_token_ids
             .iter()
@@ -477,16 +477,16 @@ impl WeaverTree {
                 Some(p)
             };
             ensure!(
-                !slots[..i]
+                !tree.slots[..i]
                     .iter()
                     .any(|s| s.parent_slot == parent_slot && s.token_id == token_id),
                 "tree payload node {i} duplicates sibling token {token_id}"
             );
             let (depth, parent_hash) = match parent_slot {
                 None => (1, root_hash),
-                Some(p) => (slots[p].depth + 1, slots[p].path_hash),
+                Some(p) => (tree.slots[p].depth + 1, tree.slots[p].path_hash),
             };
-            slots[i] = TreeSlot {
+            tree.slots[i] = TreeSlot {
                 token_id,
                 parent_slot,
                 depth,
@@ -496,40 +496,36 @@ impl WeaverTree {
                 path_hash: child_path_hash(parent_hash, token_id),
             };
         }
-        Ok(Self::from_ordered_array(slots, n, root_hash))
+        tree.len = n;
+        tree.populate_derived_metadata();
+        Ok(tree)
     }
 
-    /// Assemble derived inline arrays from `slots[..len]` in topological order.
+    /// Assemble derived inline arrays in place on `self.slots[..self.len]`.
     #[inline]
-    fn from_ordered_array(
-        slots: [TreeSlot; GDN_MAX_TREE_SIZE],
-        len: usize,
-        root_hash: u64,
-    ) -> Self {
-        let mut token_ids = [0u32; GDN_MAX_TREE_SIZE];
-        let mut parent_indices = [0i32; GDN_MAX_TREE_SIZE];
-        let mut depths = [0u32; GDN_MAX_TREE_SIZE];
-        let mut ancestor_mask = [0u16; GDN_MAX_TREE_SIZE];
-
-        for i in 0..len {
-            let slot = &slots[i];
-            token_ids[i] = slot.token_id;
-            depths[i] = slot.depth;
+    fn populate_derived_metadata(&mut self) {
+        for i in 0..self.len {
+            let slot = &self.slots[i];
+            self.token_ids[i] = slot.token_id;
+            self.depths[i] = slot.depth;
             let (parent_idx, inherited) = match slot.parent_slot {
                 None => (-1, 0u16),
-                Some(p) => (p as i32, ancestor_mask[p]),
+                Some(p) => (p as i32, self.ancestor_mask[p]),
             };
-            parent_indices[i] = parent_idx;
-            ancestor_mask[i] = inherited | (1u16 << i);
+            self.parent_indices[i] = parent_idx;
+            self.ancestor_mask[i] = inherited | (1u16 << i);
         }
+    }
 
+    #[inline]
+    fn empty_with_root(root_hash: u64) -> Self {
         Self {
-            slots,
-            token_ids,
-            parent_indices,
-            depths,
-            ancestor_mask,
-            len,
+            slots: [TreeSlot::EMPTY; GDN_MAX_TREE_SIZE],
+            token_ids: [0u32; GDN_MAX_TREE_SIZE],
+            parent_indices: [0i32; GDN_MAX_TREE_SIZE],
+            depths: [0u32; GDN_MAX_TREE_SIZE],
+            ancestor_mask: [0u16; GDN_MAX_TREE_SIZE],
+            len: 0,
             root_hash,
         }
     }
@@ -587,13 +583,24 @@ impl WeaverTree {
     /// Dense row-major `[N, N]` boolean ancestor mask.
     pub fn dense_ancestor_mask(&self) -> Vec<bool> {
         let n = self.len;
-        let mut out = Vec::with_capacity(n * n);
-        for &row_mask in &self.ancestor_mask[..n] {
-            for j in 0..n {
-                out.push((row_mask & (1u16 << j)) != 0);
-            }
+        if n == 0 {
+            return Vec::new();
         }
-        out
+        let mut buf = [false; GDN_MAX_TREE_SIZE * GDN_MAX_TREE_SIZE];
+        if n == GDN_MAX_TREE_SIZE {
+            for (i, &row_mask) in self.ancestor_mask.iter().enumerate() {
+                let row: [bool; GDN_MAX_TREE_SIZE] =
+                    std::array::from_fn(|j| (row_mask & (1u16 << j)) != 0);
+                buf[i * GDN_MAX_TREE_SIZE..(i + 1) * GDN_MAX_TREE_SIZE].copy_from_slice(&row);
+            }
+            return buf.to_vec();
+        }
+        for (i, &row_mask) in self.ancestor_mask[..n].iter().enumerate() {
+            let row: [bool; GDN_MAX_TREE_SIZE] =
+                std::array::from_fn(|j| (row_mask & (1u16 << j)) != 0);
+            buf[i * n..(i + 1) * n].copy_from_slice(&row[..n]);
+        }
+        buf[..n * n].to_vec()
     }
 
     /// Deepest node depth (`0` for an empty tree).
@@ -781,8 +788,10 @@ impl WeaverTreeBuilder {
             }
         }
 
-        let ordered = dfs_preorder(&slots[..n_slots]);
-        Ok(WeaverTree::from_ordered_array(ordered, n_slots, root_hash))
+        let mut tree = WeaverTree::empty_with_root(root_hash);
+        dfs_preorder_into(&slots[..n_slots], &mut tree);
+        tree.populate_derived_metadata();
+        Ok(tree)
     }
 
     #[inline]
@@ -944,7 +953,14 @@ impl WeaverTreeBuilder {
                     continue;
                 }
                 let c_hash = child_path_hash(parent_hash, token);
-                let edge_key = lp + scale * gumbel_noise_from_child_hash(seed, c_hash);
+                let bits = gumbel_hash_bits(seed, c_hash);
+                if filled == k_keep {
+                    let max_g = GUMBEL_CLZ_UPPER[(!bits).leading_zeros() as usize];
+                    if (lp + scale * max_g).total_cmp(&top[k_keep - 1].0).is_le() {
+                        continue;
+                    }
+                }
+                let edge_key = lp + scale * gumbel_from_bits(bits);
                 if filled == k_keep && edge_key.total_cmp(&top[k_keep - 1].0).is_le() {
                     continue;
                 }
@@ -978,16 +994,30 @@ impl WeaverTreeBuilder {
     }
 }
 
-/// Reorder topologically ordered slots into DFS pre-order, visiting children
-/// in descending key (ties by insertion order), and remap parent indices.
+/// Reorder topologically ordered slots into DFS pre-order directly into `tree`,
+/// visiting children in descending key (ties by insertion order), and remap parent indices.
 ///
 /// Uses a zero-heap stack CSR adjacency representation (`n <= GDN_MAX_TREE_SIZE`).
 #[inline]
-fn dfs_preorder(slots: &[TreeSlot]) -> [TreeSlot; GDN_MAX_TREE_SIZE] {
+fn dfs_preorder_into(slots: &[TreeSlot], tree: &mut WeaverTree) {
     let n = slots.len();
-    let mut out = [TreeSlot::EMPTY; GDN_MAX_TREE_SIZE];
+    tree.len = n;
     if n == 0 {
-        return out;
+        return;
+    }
+
+    // Fast path for flat chains (`parent_slot == None` at 0 and `Some(i - 1)` at `i > 0`),
+    // which are already in canonical DFS pre-order.
+    let mut is_flat_chain = slots[0].parent_slot.is_none();
+    for (i, s) in slots.iter().enumerate().skip(1) {
+        if s.parent_slot != Some(i - 1) {
+            is_flat_chain = false;
+            break;
+        }
+    }
+    if is_flat_chain {
+        tree.slots[..n].copy_from_slice(slots);
+        return;
     }
 
     // Bucket `n` holds root children; buckets `0..n` hold each slot's children.
@@ -1067,14 +1097,132 @@ fn dfs_preorder(slots: &[TreeSlot]) -> [TreeSlot; GDN_MAX_TREE_SIZE] {
     for (new, &old) in order[..n].iter().enumerate() {
         let mut slot = slots[old as usize];
         slot.parent_slot = slot.parent_slot.map(|p| new_index[p]);
-        out[new] = slot;
+        tree.slots[new] = slot;
     }
-    out
 }
 
 // ── Keyed Gumbel noise ──────────────────────────────────────────────────────
 
-#[inline]
+/// Exact IEEE-754 upper bound (+2 ULPs) on `gumbel_from_bits(bits)` indexed by
+/// `(!bits).leading_zeros()`, exploiting monotonicity of `-ln(-ln(u(bits)))`.
+const GUMBEL_CLZ_UPPER: [f32; 65] = [
+    f32::from_bits(0x3EBBA797),
+    f32::from_bits(0x3F9F79A3),
+    f32::from_bits(0x4000DBDC),
+    f32::from_bits(0x402F643F),
+    f32::from_bits(0x405CCB3A),
+    f32::from_bits(0x4084D528),
+    f32::from_bits(0x409B23BC),
+    f32::from_bits(0x40B16213),
+    f32::from_bits(0x40C7985B),
+    f32::from_bits(0x40DDCAA0),
+    f32::from_bits(0x40F3FAE3),
+    f32::from_bits(0x41051514),
+    f32::from_bits(0x41102C75),
+    f32::from_bits(0x411B43B7),
+    f32::from_bits(0x41265AE8),
+    f32::from_bits(0x41317212),
+    f32::from_bits(0x413C8937),
+    f32::from_bits(0x4147A05B),
+    f32::from_bits(0x4152B77D),
+    f32::from_bits(0x415DCE9F),
+    f32::from_bits(0x4168E5C1),
+    f32::from_bits(0x4173FCE3),
+    f32::from_bits(0x417F1404),
+    f32::from_bits(0x41851594),
+    f32::from_bits(0x418AA125),
+    f32::from_bits(0x41902CB5),
+    f32::from_bits(0x4195B846),
+    f32::from_bits(0x419B43D7),
+    f32::from_bits(0x41A0CF68),
+    f32::from_bits(0x41A65AF8),
+    f32::from_bits(0x41ABE689),
+    f32::from_bits(0x41B1721A),
+    f32::from_bits(0x41B6FDAB),
+    f32::from_bits(0x41BC893B),
+    f32::from_bits(0x41C214CC),
+    f32::from_bits(0x41C7A05D),
+    f32::from_bits(0x41CD2BEE),
+    f32::from_bits(0x41D2B77E),
+    f32::from_bits(0x41D8430F),
+    f32::from_bits(0x41DDCEA0),
+    f32::from_bits(0x41E35A31),
+    f32::from_bits(0x41E8E5C1),
+    f32::from_bits(0x41EE7152),
+    f32::from_bits(0x41F3FCE3),
+    f32::from_bits(0x41F98874),
+    f32::from_bits(0x41FF1404),
+    f32::from_bits(0x42024FCC),
+    f32::from_bits(0x42051594),
+    f32::from_bits(0x4207DB5C),
+    f32::from_bits(0x420AA125),
+    f32::from_bits(0x420D66ED),
+    f32::from_bits(0x42102CB5),
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+    f32::INFINITY,
+];
+
+/// Compile-time `ln(x)` on `[1.0, 2.0)` accurate to 53 bits (for `LN_TAB_128` init).
+const fn const_ln_1_to_2(x: f64) -> f64 {
+    let s = (x - 1.0) / (x + 1.0);
+    let s2 = s * s;
+    let mut term = s;
+    let mut sum = s;
+    let mut k = 3;
+    while k <= 35 {
+        term *= s2;
+        sum += term / (k as f64);
+        k += 2;
+    }
+    2.0 * sum
+}
+
+const LN_TAB_128: [(f64, f64); 128] = {
+    let mut arr = [(0.0f64, 0.0f64); 128];
+    let mut i = 0;
+    while i < 128 {
+        let c = 1.0 + (i as f64 + 0.5) / 128.0;
+        let inv_c = ((1.0 / c) as f32) as f64;
+        let neg_ln_inv_c = if 2.0 * inv_c >= 2.0 {
+            0.0
+        } else {
+            std::f64::consts::LN_2 - const_ln_1_to_2(2.0 * inv_c)
+        };
+        arr[i] = (inv_c, neg_ln_inv_c);
+        i += 1;
+    }
+    arr
+};
+
+#[inline(always)]
+fn fast_ln_tab128(x: f64) -> f64 {
+    const LN2: f64 = std::f64::consts::LN_2;
+    let bx = x.to_bits();
+    let k = (((bx >> 52) & 0x7FF) as i64) - 1023;
+    let idx = ((bx >> 45) & 127) as usize;
+    let m = f64::from_bits((bx & 0x000F_FFFF_FFFF_FFFF) | 0x3FF0_0000_0000_0000);
+    let (inv_c, neg_ln_inv_c) = LN_TAB_128[idx];
+    let r = m.mul_add(inv_c, -1.0);
+    let r2 = r * r;
+    let p = r.mul_add(0.2, -0.25);
+    let q = r.mul_add(p, 1.0 / 3.0);
+    let tail = r2 * r.mul_add(q, -0.5);
+    let ln_m = neg_ln_inv_c + (r + tail);
+    (k as f64).mul_add(LN2, ln_m)
+}
+
+#[inline(always)]
 fn splitmix64(x: u64) -> u64 {
     let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -1083,17 +1231,38 @@ fn splitmix64(x: u64) -> u64 {
 }
 
 /// Hash of the path `parent → token`; chains from the tree's root hash.
-#[inline]
+#[inline(always)]
 pub fn child_path_hash(parent_hash: u64, token: u32) -> u64 {
     splitmix64(parent_hash ^ splitmix64(u64::from(token) ^ 0xD1B5_4A32_D192_ED03))
 }
 
-#[inline]
-fn gumbel_noise_from_child_hash(seed: u64, c_hash: u64) -> f32 {
-    let bits = splitmix64(seed ^ c_hash.rotate_left(23));
-    // 53 mantissa bits, centered so `u` is strictly inside (0, 1).
-    let u = ((bits >> 11) as f64 + 0.5) / (1u64 << 53) as f64;
-    (-(-u.ln()).ln()) as f32
+#[inline(always)]
+fn gumbel_hash_bits(seed: u64, c_hash: u64) -> u64 {
+    splitmix64(seed ^ c_hash.rotate_left(23))
+}
+
+/// Tablemaker's-dilemma exact Gumbel evaluation from 64 hash bits:
+/// matches `(-(-u.ln()).ln()) as f32` bit-for-bit across all inputs while
+/// avoiding `libm` calls on 99.99%+ of evaluations.
+#[inline(always)]
+fn gumbel_from_bits(bits: u64) -> f32 {
+    const INV_2P53: f64 = 1.0 / ((1u64 << 53) as f64);
+    let u = ((bits >> 11) as f64 + 0.5) * INV_2P53;
+    let neg_ln_u = -fast_ln_tab128(u);
+    if neg_ln_u <= 0.0 {
+        return (-(-u.ln()).ln()) as f32;
+    }
+    let y = -fast_ln_tab128(neg_ln_u);
+
+    let by = y.to_bits();
+    let exp = (by >> 52) & 0x7FF;
+    let low29 = by & 0x1FFF_FFFF;
+    if !((1023 - 14)..=(1023 + 8)).contains(&exp)
+        || low29.wrapping_sub(0x1000_0000).wrapping_add(2048) <= 4096
+    {
+        return (-(-u.ln()).ln()) as f32;
+    }
+    y as f32
 }
 
 /// Standard Gumbel sample keyed by `(seed, parent path hash, token)`.
@@ -1102,7 +1271,7 @@ fn gumbel_noise_from_child_hash(seed: u64, c_hash: u64) -> f32 {
 /// the same candidate at the same tree position.
 #[inline]
 pub fn gumbel_noise(seed: u64, parent_hash: u64, token: u32) -> f32 {
-    gumbel_noise_from_child_hash(seed, child_path_hash(parent_hash, token))
+    gumbel_from_bits(gumbel_hash_bits(seed, child_path_hash(parent_hash, token)))
 }
 
 // ── Verification ────────────────────────────────────────────────────────────
@@ -1184,11 +1353,16 @@ impl TargetVerification<'_> {
                 } else {
                     let s = *seed;
                     for (v, &logit) in row_logits.iter().enumerate() {
-                        if logit == f32::NEG_INFINITY {
+                        if !logit.is_finite() && logit != f32::INFINITY {
                             continue;
                         }
                         let token = v as u32;
-                        let key = logit + temp * gumbel_noise(s, row_hash, token);
+                        let bits = gumbel_hash_bits(s, child_path_hash(row_hash, token));
+                        let max_g = GUMBEL_CLZ_UPPER[(!bits).leading_zeros() as usize];
+                        if max_g.is_finite() && logit + temp * max_g <= best.1 {
+                            continue;
+                        }
+                        let key = logit + temp * gumbel_from_bits(bits);
                         // Strict `>` keeps the lowest token id on exact ties.
                         if key > best.1 {
                             best = (token, key);
