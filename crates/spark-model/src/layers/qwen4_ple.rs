@@ -4,6 +4,9 @@
 
 use anyhow::{Context, Result, ensure};
 
+/// Resident D4S4 (~2.125 bpw) / NVFP4 PLE tables and their CPU reference decode.
+pub mod d4s4;
+
 pub const QWEN4_PLE_HEADS: usize = 16;
 
 const PLE_CONV_HISTORY: usize = 9;
