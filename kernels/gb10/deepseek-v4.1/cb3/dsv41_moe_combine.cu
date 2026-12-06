@@ -55,46 +55,25 @@ extern "C" __global__ void dsv41_swiglu_weighted(
     float limit
 ) {
     const unsigned long long total = (unsigned long long)rows * inter;
-
-    // Fast path: 64-bit float2 loads + full-cacheline 32-bit __nv_bfloat162 stores (128B/warp),
-    // keeping 50% of launched CTAs active so MUFU.EX2 + IEEE fdiv stay saturated across small &
-    // large row counts while eliminating partial-cacheline cold-L2 RFO writes and 64-bit udiv.
-    if ((inter & 1u) == 0u &&
-        ((((uintptr_t)gate | (uintptr_t)up) & 7u) == 0u) &&
-        (((uintptr_t)h & 3u) == 0u)) {
-        const unsigned int inter2 = inter >> 1;
-        const unsigned long long total2 = total >> 1;
-        const unsigned long long idx64 = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
-        if (idx64 >= total2) return;
-
-        unsigned int row;
-        if (total2 <= 0xffffffffull) {
-            const unsigned int idx32 = (unsigned int)idx64;
-            if ((inter2 & (inter2 - 1u)) == 0u) {
-                row = idx32 >> (__ffs((int)inter2) - 1);
-            } else if ((inter2 & 255u) == 0u && blockDim.x == 256u) {
-                row = blockIdx.x / (inter2 >> 8);
-            } else {
-                row = idx32 / inter2;
-            }
-        } else {
-            row = (unsigned int)(idx64 / inter2);
-        }
-
-        const float2 g2 = __ldg(reinterpret_cast<const float2*>(gate) + idx64);
-        const float2 u2 = __ldg(reinterpret_cast<const float2*>(up) + idx64);
-        const float w = __ldg(&row_weight[row]);
-        reinterpret_cast<__nv_bfloat162*>(h)[idx64] = __halves2bfloat162(
-            swiglu_weighted_elem(g2.x, u2.x, w, limit),
-            swiglu_weighted_elem(g2.y, u2.y, w, limit));
-        return;
-    }
-
     const unsigned long long idx = blockIdx.x * (unsigned long long)blockDim.x + threadIdx.x;
     if (idx >= total) return;
-    const unsigned int row = (total <= 0xffffffffull)
-        ? ((unsigned int)idx / inter)
-        : (unsigned int)(idx / inter);
+
+    // Avoid expensive 64-bit integer division (`idx / inter`) when total fits in 32 bits;
+    // when inter is a power of 2 or multiple of 256, `row` reduces to a bitshift or CTA-uniform scalar!
+    unsigned int row;
+    if (total <= 0xffffffffull) {
+        const unsigned int idx32 = (unsigned int)idx;
+        if ((inter & (inter - 1u)) == 0u) {
+            row = idx32 >> (__ffs((int)inter) - 1);
+        } else if ((inter & 255u) == 0u && blockDim.x == 256u) {
+            row = blockIdx.x / (inter >> 8);
+        } else {
+            row = idx32 / inter;
+        }
+    } else {
+        row = (unsigned int)(idx / inter);
+    }
+
     h[idx] = swiglu_weighted_elem(__ldg(&gate[idx]), __ldg(&up[idx]), __ldg(&row_weight[row]), limit);
 }
 

@@ -229,7 +229,33 @@ struct Threshold {
     int k;
 };
 constexpr int NO_TIE_SENTINEL = 0x7fffffff;
+constexpr int SMEM_BROW_CAP = 8192;
+constexpr int TOPK_CAND_CAP = 5504;
 
+struct TopkFastSmem {
+    union {
+        int hist13[8192];
+        struct {
+            uint32_t cand_key[TOPK_CAND_CAP];
+            uint32_t cand_col[TOPK_CAND_CAP];
+        };
+    };
+    int hist8[256];
+    uint32_t sel_col[TOPK];
+    int scratch[2 * (SEL_THREADS / 32)];
+};
+
+template <bool FROM_SMEM>
+__device__ __forceinline__ float load_score_elem(const float* p, int idx) {
+    return FROM_SMEM ? p[idx] : __ldg(&p[idx]);
+}
+
+template <bool FROM_SMEM>
+__device__ __forceinline__ float4 load_score_vec4(const float4* p, int idx4) {
+    return FROM_SMEM ? p[idx4] : __ldg(&p[idx4]);
+}
+
+template <bool FROM_SMEM = false>
 __device__ __forceinline__ Threshold radix_threshold(const float* row, int n, int kmax, int* hist, int* /*scratch*/) {
     if (kmax <= 0 || n <= 0) return Threshold{ 0u, 0, 0 };
 
@@ -249,7 +275,7 @@ __device__ __forceinline__ Threshold radix_threshold(const float* row, int n, in
 
     for (int i0 = 0; i0 < n4; i0 += SEL_THREADS) {
         const int idx4 = i0 + threadIdx.x;
-        const float4 v = (idx4 < n4) ? __ldg(&row4[idx4])
+        const float4 v = (idx4 < n4) ? load_score_vec4<FROM_SMEM>(row4, idx4)
                                      : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
         const bool s0 = selectable(v.x);
         const bool s1 = selectable(v.y);
@@ -264,7 +290,7 @@ __device__ __forceinline__ Threshold radix_threshold(const float* row, int n, in
     }
     for (int i0 = tail_start; i0 < n; i0 += SEL_THREADS) {
         const int i = i0 + threadIdx.x;
-        const float f = (i < n) ? __ldg(&row[i]) : -INFINITY;
+        const float f = (i < n) ? load_score_elem<FROM_SMEM>(row, i) : -INFINITY;
         const bool ok = selectable(f);
         warp_hist_add(hist, ok ? (int)(key_of(f) >> 24) : 0, ok);
     }
@@ -325,7 +351,7 @@ __device__ __forceinline__ Threshold radix_threshold(const float* row, int n, in
 
         for (int i0 = 0; i0 < n4; i0 += SEL_THREADS) {
             const int idx4 = i0 + threadIdx.x;
-            const float4 v = (idx4 < n4) ? __ldg(&row4[idx4])
+            const float4 v = (idx4 < n4) ? load_score_vec4<FROM_SMEM>(row4, idx4)
                                          : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
             const uint32_t k0 = key_of(v.x), k1 = key_of(v.y), k2 = key_of(v.z), k3 = key_of(v.w);
             const bool m0 = selectable(v.x) && ((k0 & mask) == prefix);
@@ -341,7 +367,7 @@ __device__ __forceinline__ Threshold radix_threshold(const float* row, int n, in
         }
         for (int i0 = tail_start; i0 < n; i0 += SEL_THREADS) {
             const int i = i0 + threadIdx.x;
-            const float f = (i < n) ? __ldg(&row[i]) : -INFINITY;
+            const float f = (i < n) ? load_score_elem<FROM_SMEM>(row, i) : -INFINITY;
             const uint32_t key = key_of(f);
             const bool m = selectable(f) && ((key & mask) == prefix);
             warp_hist_add(hist, m ? (int)((key >> shift) & 255u) : 0, m);
@@ -501,25 +527,326 @@ dsv41_index_score(const __nv_bfloat16* Q, const __nv_bfloat16* IK, const float* 
     index_score_body<true, HEAD_SUM_ORDER>(Q, IK, W, CAND, OUT, n_keys, n_pad, pos0, ratio, cand_ld, sq, sbuf);
 }
 
-// One row's top-k over score columns [0, n): ascending selected columns, then -1.
-__device__ __forceinline__ void topk_row(const float* row, long long* out, int n, int kmax, int* hist, int* scratch)
-{
-    if (((uintptr_t)out & 15u) == 0u) {
-        for (int i = threadIdx.x; i < TOPK / 2; i += SEL_THREADS)
-            reinterpret_cast<longlong2*>(out)[i] = make_longlong2(-1ll, -1ll);
-    } else {
-        for (int i = threadIdx.x; i < TOPK; i += SEL_THREADS) out[i] = -1;
+// In-CTA bitonic sort of 512 uint32_t values using warp shuffles for stride < 32.
+__device__ __forceinline__ uint32_t bitonic_sort_512(uint32_t val, uint32_t* s_buf) {
+    const int tid = threadIdx.x;
+    for (int size = 2; size <= 32; size <<= 1) {
+        const bool dir_asc = ((tid & size) == 0);
+#pragma unroll
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, val, stride);
+            const bool is_lo = ((tid & stride) == 0);
+            if (is_lo ? ((val > other) == dir_asc) : ((val < other) == dir_asc)) {
+                val = other;
+            }
+        }
     }
-    const Threshold th = radix_threshold(row, n, min(kmax, TOPK), hist, scratch);
-    __syncthreads();
-    emit_selected(row, n, th, scratch, [&](int c, int slot) { out[slot] = c; });
+    for (int size = 64; size <= 512; size <<= 1) {
+        const bool dir_asc = ((tid & size) == 0);
+        for (int stride = size >> 1; stride >= 32; stride >>= 1) {
+            s_buf[tid] = val;
+            __syncthreads();
+            const int lo = tid & ~stride;
+            const int hi = tid | stride;
+            const uint32_t vlo = s_buf[lo];
+            const uint32_t vhi = s_buf[hi];
+            const bool swap = dir_asc ? (vlo > vhi) : (vlo < vhi);
+            if (swap) {
+                val = (tid == lo) ? vhi : vlo;
+            }
+            __syncthreads();
+        }
+#pragma unroll
+        for (int stride = 16; stride > 0; stride >>= 1) {
+            const uint32_t other = __shfl_xor_sync(0xffffffffu, val, stride);
+            const bool is_lo = ((tid & stride) == 0);
+            if (is_lo ? ((val > other) == dir_asc) : ((val < other) == dir_asc)) {
+                val = other;
+            }
+        }
+    }
+    return val;
 }
 
-// One row's candidate mask over score columns [0, n). brow holds ceil(n / block_size) floats.
-__device__ __forceinline__ void candidates_row(const float* row, float* brow, uint32_t* crow, int n, long long lens,
-                               int topk_blocks, int block_size, int* hist, int* scratch)
+// One row's top-k over score columns [0, n): ascending selected columns, then -1.
+// Uses 2-pass 13-bit radix histogram (8192 bins) + shared-memory bucket compaction & bitonic sort.
+__device__ __forceinline__ void topk_row_fast(const float* row, long long* out, int n, int kmax, TopkFastSmem& smem)
+{
+    const int k_req = min(kmax, TOPK);
+    if (k_req <= 0 || n <= 0) {
+        out[threadIdx.x] = -1ll;
+        return;
+    }
+
+    if (n <= 2048 || (((uintptr_t)row & 15u) != 0u) || ((n & 3) != 0)) {
+        for (int i = threadIdx.x; i < TOPK; i += SEL_THREADS) out[i] = -1ll;
+        const Threshold th = radix_threshold<false>(row, n, k_req, smem.hist8, smem.scratch);
+        __syncthreads();
+        emit_selected(row, n, th, smem.scratch, [&](int c, int slot) { out[slot] = c; });
+        return;
+    }
+
+    __shared__ int s_b13;
+    __shared__ int s_rem;
+    __shared__ int s_chosen_cnt;
+    __shared__ int s_k;
+    __shared__ int s_cand_cnt;
+    __shared__ int s_sel_cnt;
+    __shared__ uint32_t s_th_key;
+    __shared__ int s_has_tie;
+
+    // Pass 1: 13-bit top radix histogram (8192 bins = 32 KiB) + total selectable count.
+    int4* h13_v4 = reinterpret_cast<int4*>(smem.hist13);
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        h13_v4[threadIdx.x + u * SEL_THREADS] = make_int4(0, 0, 0, 0);
+    }
+    __syncthreads();
+
+    const int n4 = n >> 2;
+    const float4* row4 = reinterpret_cast<const float4*>(row);
+    for (int i0 = 0; i0 < n4; i0 += SEL_THREADS) {
+        const int idx4 = i0 + threadIdx.x;
+        const float4 v = (idx4 < n4) ? __ldg(&row4[idx4])
+                                     : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        const bool s0 = selectable(v.x);
+        const bool s1 = selectable(v.y);
+        const bool s2 = selectable(v.z);
+        const bool s3 = selectable(v.w);
+        if (__any_sync(0xffffffffu, s0 || s1 || s2 || s3)) {
+            warp_hist_add(smem.hist13, s0 ? (int)(key_of(v.x) >> 19) : 0, s0);
+            warp_hist_add(smem.hist13, s1 ? (int)(key_of(v.y) >> 19) : 0, s1);
+            warp_hist_add(smem.hist13, s2 ? (int)(key_of(v.z) >> 19) : 0, s2);
+            warp_hist_add(smem.hist13, s3 ? (int)(key_of(v.w) >> 19) : 0, s3);
+        }
+    }
+    __syncthreads();
+
+    // Parallel 512-thread descending scan over hist13[8191 .. 0] (16 bins per thread).
+    const int d_base = 8191 - 16 * threadIdx.x;
+    int t_sum = 0;
+#pragma unroll
+    for (int j = 0; j < 16; ++j) t_sum += smem.hist13[d_base - j];
+    int ping = 0, total = 0;
+    const int t_incl = block_scan_step(t_sum, smem.scratch, ping, &total);
+    const int k = min(k_req, total);
+    if (k <= 0) {
+        out[threadIdx.x] = -1ll;
+        return;
+    }
+
+    smem.sel_col[threadIdx.x] = 0xffffffffu;
+    const int t_excl = t_incl - t_sum;
+    if (t_excl < k && t_incl >= k) {
+        int rem = k - t_excl;
+        int chosen_b = d_base - 15;
+        int chosen_cnt = smem.hist13[d_base - 15];
+        for (int j = 0; j < 16; ++j) {
+            const int hj = smem.hist13[d_base - j];
+            if (hj >= rem) {
+                chosen_b = d_base - j;
+                chosen_cnt = hj;
+                break;
+            }
+            rem -= hj;
+        }
+        s_b13 = chosen_b;
+        s_rem = rem;
+        s_chosen_cnt = chosen_cnt;
+        s_k = k;
+        s_cand_cnt = 0;
+        s_sel_cnt = 0;
+    }
+    __syncthreads();
+
+    // Pathological >5504-way single-13-bit-bucket collision fallback.
+    if (s_chosen_cnt > TOPK_CAND_CAP) {
+        out[threadIdx.x] = -1ll;
+        const Threshold th = radix_threshold<false>(row, n, k, smem.hist8, smem.scratch);
+        __syncthreads();
+        emit_selected(row, n, th, smem.scratch, [&](int c, int slot) { out[slot] = c; });
+        return;
+    }
+
+    const uint32_t b13_u = (uint32_t)s_b13;
+    const bool exact_b13 = (s_chosen_cnt == s_rem);
+
+    // Pass 2: Stream SCORE once from L2.
+    // Entries strictly above b13 (or >= b13 when exact_b13) go straight into sel_col[0..k);
+    // entries in boundary bucket b13 go into cand_key/cand_col[0..chosen_cnt).
+    for (int i0 = 0; i0 < n4; i0 += SEL_THREADS) {
+        const int idx4 = i0 + threadIdx.x;
+        const float4 v = (idx4 < n4) ? __ldg(&row4[idx4])
+                                     : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        const float fs[4] = { v.x, v.y, v.z, v.w };
+        uint32_t ks[4];
+        bool to_sel[4], to_cand[4];
+        int my_sel = 0, my_cand = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const bool ok = selectable(fs[j]);
+            const uint32_t kv = ok ? key_of(fs[j]) : 0u;
+            ks[j] = kv;
+            const uint32_t top = kv >> 19;
+            const bool s = ok && (exact_b13 ? (top >= b13_u) : (top > b13_u));
+            const bool c = ok && (!exact_b13) && (top == b13_u);
+            to_sel[j] = s;
+            to_cand[j] = c;
+            my_sel += (int)s;
+            my_cand += (int)c;
+        }
+
+        if (__any_sync(0xffffffffu, my_sel > 0)) {
+            const int lane = threadIdx.x & 31;
+            int scan = my_sel;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, scan, o);
+                if (lane >= o) scan += y;
+            }
+            int wbase = 0;
+            if (lane == 31) wbase = atomicAdd(&s_sel_cnt, scan);
+            wbase = __shfl_sync(0xffffffffu, wbase, 31);
+            int dst = wbase + scan - my_sel;
+            const uint32_t c_base = (uint32_t)(idx4 << 2);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (to_sel[j]) smem.sel_col[dst++] = c_base + (uint32_t)j;
+            }
+        }
+
+        if (__any_sync(0xffffffffu, my_cand > 0)) {
+            const int lane = threadIdx.x & 31;
+            int scan = my_cand;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, scan, o);
+                if (lane >= o) scan += y;
+            }
+            int wbase = 0;
+            if (lane == 31) wbase = atomicAdd(&s_cand_cnt, scan);
+            wbase = __shfl_sync(0xffffffffu, wbase, 31);
+            int dst = wbase + scan - my_cand;
+            const uint32_t c_base = (uint32_t)(idx4 << 2);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (to_cand[j]) {
+                    smem.cand_key[dst] = ks[j];
+                    smem.cand_col[dst] = c_base + (uint32_t)j;
+                    ++dst;
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    if (!exact_b13) {
+        const int cand_total = s_cand_cnt;
+        if (threadIdx.x == 0) {
+            s_th_key = b13_u << 19;
+            s_has_tie = -1;
+        }
+        __syncthreads();
+
+        const int shifts[3] = { 11, 3, 0 };
+        const uint32_t masks[3] = { 0xfff80000u, 0xfffff800u, 0xfffffff8u };
+        const uint32_t bmasks[3] = { 255u, 255u, 7u };
+
+        for (int pass = 0; pass < 3; ++pass) {
+            if (threadIdx.x < 256) smem.hist8[threadIdx.x] = 0;
+            __syncthreads();
+            const uint32_t prefix = s_th_key;
+            const uint32_t mask = masks[pass];
+            const int shift = shifts[pass];
+            const uint32_t bmask = bmasks[pass];
+
+            for (int i0 = 0; i0 < cand_total; i0 += SEL_THREADS) {
+                const int i = i0 + threadIdx.x;
+                const uint32_t key = (i < cand_total) ? smem.cand_key[i] : 0u;
+                const bool m = (i < cand_total) && ((key & mask) == prefix);
+                warp_hist_add(smem.hist8, m ? (int)((key >> shift) & bmask) : 0, m);
+            }
+            __syncthreads();
+
+            if (threadIdx.x < 32) {
+                const int lane = threadIdx.x;
+                const int db = 255 - 8 * lane;
+                int chunk_sum = 0;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) chunk_sum += smem.hist8[db - j];
+                int psum = chunk_sum;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_up_sync(0xffffffffu, psum, o);
+                    if (lane >= o) psum += y;
+                }
+                const int rem0 = s_rem;
+                const unsigned int hit = __ballot_sync(0xffffffffu, psum >= rem0);
+                const int win_lane = hit ? (__ffs(hit) - 1) : 31;
+                if (lane == win_lane) {
+                    int rem = rem0 - (psum - chunk_sum);
+                    int cd = db - 7;
+                    int ccnt = smem.hist8[db - 7];
+                    for (int j = 0; j < 8; ++j) {
+                        const int hj = smem.hist8[db - j];
+                        if (hj >= rem) {
+                            cd = db - j;
+                            ccnt = hj;
+                            break;
+                        }
+                        rem -= hj;
+                    }
+                    s_th_key = prefix | ((uint32_t)cd << shift);
+                    s_rem = rem;
+                    if (ccnt == rem) {
+                        s_has_tie = 0;
+                    } else if (pass == 2) {
+                        s_has_tie = 1;
+                    }
+                }
+            }
+            __syncthreads();
+            if (s_has_tie >= 0) break;
+        }
+
+        if (s_has_tie == 1) {
+            out[threadIdx.x] = -1ll;
+            const Threshold th{ s_th_key, s_rem, s_k };
+            __syncthreads();
+            emit_selected(row, n, th, smem.scratch, [&](int c, int slot) { out[slot] = c; });
+            return;
+        }
+
+        const uint32_t th_key = s_th_key;
+        for (int i0 = 0; i0 < cand_total; i0 += SEL_THREADS) {
+            const int i = i0 + threadIdx.x;
+            const bool take = (i < cand_total) && (smem.cand_key[i] >= th_key);
+            const unsigned int mask = __ballot_sync(0xffffffffu, take);
+            if (mask != 0u) {
+                const int lane = threadIdx.x & 31;
+                int base = 0;
+                if (lane == 0) base = atomicAdd(&s_sel_cnt, __popc(mask));
+                base = __shfl_sync(0xffffffffu, base, 0);
+                if (take) {
+                    const int off = __popc(mask & ((1u << lane) - 1u));
+                    smem.sel_col[base + off] = smem.cand_col[i];
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint32_t sorted_col = bitonic_sort_512(smem.sel_col[threadIdx.x], smem.sel_col);
+    out[threadIdx.x] = (sorted_col == 0xffffffffu) ? -1ll : (long long)sorted_col;
+}
+
+// One row's candidate mask over score columns [0, n). Stages brow in s_brow when nb <= 8192.
+__device__ __forceinline__ void candidates_row(const float* row, float* brow, float* s_brow, uint32_t* crow, int n,
+                               long long lens, int topk_blocks, int block_size, int* hist, int* scratch)
 {
     const int nb = (n + block_size - 1) / block_size;
+    const bool use_smem = (nb <= SMEM_BROW_CAP);
+    float* wbrow = use_smem ? s_brow : brow;
     const long long last64 = lens >= 1 ? (lens - 1) / block_size : -1;   // floor, as torch's //
     const int last = (last64 >= 0 && last64 < (long long)nb) ? (int)last64 : -1;
     const bool aligned_row4 = (((uintptr_t)row & 15u) == 0u);
@@ -532,7 +859,7 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, ui
             float m = -INFINITY;
             m = fmaxf(m, v0.x); m = fmaxf(m, v0.y); m = fmaxf(m, v0.z); m = fmaxf(m, v0.w);
             m = fmaxf(m, v1.x); m = fmaxf(m, v1.y); m = fmaxf(m, v1.z); m = fmaxf(m, v1.w);
-            brow[b] = (b == last) ? INFINITY : m;
+            wbrow[b] = (b == last) ? INFINITY : m;
         }
     } else if ((block_size & 3) == 0 && (n % block_size) == 0 && aligned_row4) {
         const float4* row4 = reinterpret_cast<const float4*>(row);
@@ -543,7 +870,7 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, ui
                 const float4 v = __ldg(&row4[b * qpb + q]);
                 m = fmaxf(m, v.x); m = fmaxf(m, v.y); m = fmaxf(m, v.z); m = fmaxf(m, v.w);
             }
-            brow[b] = (b == last) ? INFINITY : m;
+            wbrow[b] = (b == last) ? INFINITY : m;
         }
     } else {
         for (int b = threadIdx.x; b < nb; b += SEL_THREADS) {
@@ -552,7 +879,7 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, ui
                 const int c = b * block_size + i;
                 if (c < n) m = fmaxf(m, __ldg(&row[c]));
             }
-            brow[b] = (b == last) ? INFINITY : m;
+            wbrow[b] = (b == last) ? INFINITY : m;
         }
     }
 
@@ -562,7 +889,9 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, ui
     }
     __syncthreads();
 
-    const Threshold th = radix_threshold(brow, nb, topk_blocks, hist, scratch);
+    const Threshold th = use_smem
+        ? radix_threshold<true>(s_brow, nb, topk_blocks, hist, scratch)
+        : radix_threshold<false>(brow, nb, topk_blocks, hist, scratch);
     __syncthreads();
 
     if (direct_ballot) {
@@ -575,7 +904,7 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, ui
         int base_eq = 0, ping = 0;
         for (int b0 = 0; b0 < nb; b0 += SEL_THREADS) {
             const int b = b0 + threadIdx.x;
-            const float f = (b < nb) ? brow[b] : -INFINITY;
+            const float f = (b < nb) ? wbrow[b] : -INFINITY;
             const bool ok = selectable(f);
             bool take = false;
             if (!has_tie) {
@@ -605,7 +934,7 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, ui
     int base_eq = 0, ping = 0;
     for (int b0 = 0; b0 < nb; b0 += SEL_THREADS) {
         const int b = b0 + threadIdx.x;
-        const float f = (b < nb) ? brow[b] : -INFINITY;
+        const float f = (b < nb) ? wbrow[b] : -INFINITY;
         const bool ok = selectable(f);
         bool take = false;
         if (!has_tie) {
@@ -632,12 +961,11 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, ui
 
 // One block per row. OUT_IDX: [T, 512] int64, ascending selected columns then -1.
 // kmax = min(512, n_c) -- the caller passes it so a short bucket cannot ask for more.
-extern "C" __global__ void __launch_bounds__(SEL_THREADS)
+extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
 dsv41_index_topk(const float* SCORE, long long* OUT_IDX, int n_pad, int kmax)
 {
-    __shared__ int hist[256];
-    __shared__ int scratch[2 * (SEL_THREADS / 32)];
-    topk_row(SCORE + (size_t)blockIdx.x * n_pad, OUT_IDX + (size_t)blockIdx.x * TOPK, n_pad, kmax, hist, scratch);
+    __shared__ __align__(16) TopkFastSmem smem;
+    topk_row_fast(SCORE + (size_t)blockIdx.x * n_pad, OUT_IDX + (size_t)blockIdx.x * TOPK, n_pad, kmax, smem);
 }
 
 // Layer 20 only. BLOCK_SCORE: [T, n_pad/block_size] fp32 scratch. CAND: [T, n_pad/256] u32 bits.
@@ -646,11 +974,12 @@ extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
 dsv41_select_candidates(const float* SCORE, float* BLOCK_SCORE, uint32_t* CAND, int n_pad,
                         long long pos0, int ratio, int topk_blocks, int block_size)
 {
+    __shared__ __align__(16) float s_brow[SMEM_BROW_CAP];
     __shared__ int hist[256];
     __shared__ int scratch[2 * (SEL_THREADS / 32)];
     const int t = blockIdx.x;
     const int nb = (n_pad + block_size - 1) / block_size;
-    candidates_row(SCORE + (size_t)t * n_pad, BLOCK_SCORE + (size_t)t * nb, CAND + (size_t)t * (n_pad / 256), n_pad,
+    candidates_row(SCORE + (size_t)t * n_pad, BLOCK_SCORE + (size_t)t * nb, s_brow, CAND + (size_t)t * (n_pad / 256), n_pad,
                    (pos0 + t + 1) / ratio, topk_blocks, block_size, hist, scratch);
 }
 
@@ -925,28 +1254,28 @@ dsv41_index_score_dev(const __nv_bfloat16* Q, const __nv_bfloat16* IK, const flo
     index_score_body<true, HEAD_SUM_ORDER>(Q, IK, W, CAND, OUT, (int)n_c, ld, start, ratio, cand_ld, sq, sbuf);
 }
 
-extern "C" __global__ void __launch_bounds__(SEL_THREADS)
+extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
 dsv41_index_topk_dev(const float* SCORE, long long* OUT_IDX, int ld, const int* DSTART, int ratio)
 {
-    __shared__ int hist[256];
-    __shared__ int scratch[2 * (SEL_THREADS / 32)];
+    __shared__ __align__(16) TopkFastSmem smem;
     const long long n_c = (DSTART[0] + (long long)gridDim.x) / ratio;
     // kmax = TOPK: the dynamic path's min(TOPK, n_c) is implied, because radix_threshold clamps k
     // to the finite count, and at most n_c columns are finite.
-    topk_row(SCORE + (size_t)blockIdx.x * ld, OUT_IDX + (size_t)blockIdx.x * TOPK, score_width_of(n_c), TOPK, hist, scratch);
+    topk_row_fast(SCORE + (size_t)blockIdx.x * ld, OUT_IDX + (size_t)blockIdx.x * TOPK, score_width_of(n_c), TOPK, smem);
 }
 
 extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
 dsv41_select_candidates_dev(const float* SCORE, float* BLOCK_SCORE, uint32_t* CAND, int ld,
                             const int* DSTART, int ratio, int topk_blocks, int block_size)
 {
+    __shared__ __align__(16) float s_brow[SMEM_BROW_CAP];
     __shared__ int hist[256];
     __shared__ int scratch[2 * (SEL_THREADS / 32)];
     const int t = blockIdx.x;
     const long long start = DSTART[0];
     const int n = score_width_of((start + (long long)gridDim.x) / ratio);
     const int nb_ld = (ld + block_size - 1) / block_size;
-    candidates_row(SCORE + (size_t)t * ld, BLOCK_SCORE + (size_t)t * nb_ld, CAND + (size_t)t * (ld / 256), n,
+    candidates_row(SCORE + (size_t)t * ld, BLOCK_SCORE + (size_t)t * nb_ld, s_brow, CAND + (size_t)t * (ld / 256), n,
                    (start + t + 1) / ratio, topk_blocks, block_size, hist, scratch);
 }
 
