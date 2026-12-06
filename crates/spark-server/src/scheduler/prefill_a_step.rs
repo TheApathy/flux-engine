@@ -58,6 +58,9 @@ pub(super) struct PreparedPrefillRequest {
     pub logit_bias: Vec<(u32, f32)>,
     pub min_tokens: usize,
     pub session_hash: u64,
+    pub cache_salt: u64,
+    pub collect_prompt_logprobs: bool,
+    pub prompt_top_logprobs: u8,
     pub enable_thinking: bool,
     pub thinking_budget: Option<u32>,
     pub require_tool_call: bool,
@@ -103,6 +106,9 @@ pub(super) fn prepare_prefill_request(
     let logit_bias = req.logit_bias().to_vec();
     let min_tokens = req.min_tokens();
     let session_hash = req.session_hash();
+    let cache_salt = req.cache_salt();
+    let collect_prompt_logprobs = req.collect_prompt_logprobs();
+    let prompt_top_logprobs = req.prompt_top_logprobs();
     let enable_thinking = req.enable_thinking();
     let thinking_budget = req.thinking_budget();
     if enable_thinking {
@@ -202,6 +208,9 @@ pub(super) fn prepare_prefill_request(
         logit_bias,
         min_tokens,
         session_hash,
+        cache_salt,
+        collect_prompt_logprobs,
+        prompt_top_logprobs,
         enable_thinking,
         thinking_budget,
         require_tool_call,
@@ -334,6 +343,9 @@ pub fn start_chunked_prefill_with_defer(
             }
         };
     seq.session_hash = req_session_hash;
+    seq.cache_salt = prep.cache_salt;
+    seq.collect_prompt_logprobs = prep.collect_prompt_logprobs;
+    seq.collect_prompt_top_logprobs = prep.prompt_top_logprobs;
     // Qwen4 dense attention is exact below 2048 tokens. Avoid building all
     // twelve QSA side indexes when the immutable request budget cannot cross
     // that boundary; requests that can cross it still index the entire prefix.
@@ -384,8 +396,12 @@ pub fn start_chunked_prefill_with_defer(
             // Empty input invalidates the prior request's published images.
             model.prepare_vision_embed(&image_pixels)?;
 
-            let mut first_start = model.resume_conversation(&mut seq, &prep.prompt_tokens)?;
-            if first_start == 0 {
+            let mut first_start = if seq.collect_prompt_logprobs {
+                0
+            } else {
+                model.resume_conversation(&mut seq, &prep.prompt_tokens)?
+            };
+            if first_start == 0 && !seq.collect_prompt_logprobs {
                 first_start = super::nvme_prefix_cache::try_restore_before_prefill(
                     model,
                     &mut seq,
@@ -733,6 +749,9 @@ pub(super) fn finalize_prefill_first_token(
         logit_bias,
         min_tokens: req_min_tokens,
         session_hash: req_session_hash,
+        cache_salt: _,
+        collect_prompt_logprobs: _,
+        prompt_top_logprobs: _,
         enable_thinking: req_enable_thinking,
         thinking_budget: req_thinking_budget,
         require_tool_call: req_require_tool_call,
@@ -805,8 +824,10 @@ pub(super) fn finalize_prefill_first_token(
     };
 
     // deepseek_v41: a first <think> is an ordinary token for the Python engine.
-    let spontaneous_think =
-        !req_enable_thinking && think_start_token == Some(first) && !crate::dsv41::serving();
+    let spontaneous_think = !req_enable_thinking
+        && !seq.collect_prompt_logprobs
+        && think_start_token == Some(first)
+        && !crate::dsv41::serving();
     // When grammar is active, disable legacy require_tool_call (grammar handles EOS).
     let use_legacy_tool_call =
         req_require_tool_call && grammar_state.is_none() && tool_call_start_token.is_some();

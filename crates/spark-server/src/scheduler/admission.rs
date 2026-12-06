@@ -1205,6 +1205,7 @@ mod tests {
         let req = InferenceRequest::Streaming {
             prompt_tokens,
             session_hash: 0,
+            cache_salt: 0,
             image_pixels: Vec::new(),
             max_tokens,
             min_tokens: 0,

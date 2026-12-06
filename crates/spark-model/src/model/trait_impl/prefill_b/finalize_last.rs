@@ -55,6 +55,7 @@ impl TransformerModel {
         hidden_stream_offset_tokens: usize,
         stream: u64,
     ) -> Result<DevicePtr> {
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let h = self.config.hidden_size;
         let fp32 = if self.config.use_fp32_residual() {
             4usize

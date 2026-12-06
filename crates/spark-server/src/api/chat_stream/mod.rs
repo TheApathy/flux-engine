@@ -58,6 +58,7 @@ pub(crate) async fn chat_completions_stream(
     state: Arc<AppState>,
     prompt_tokens: Vec<u32>,
     session_hash: u64,
+    cache_salt: u64,
     image_pixels: Vec<(Vec<f32>, usize, usize)>,
     max_tokens: usize,
     min_tokens: usize,
@@ -154,6 +155,7 @@ pub(crate) async fn chat_completions_stream(
     let request = InferenceRequest::Streaming {
         prompt_tokens,
         session_hash,
+        cache_salt,
         image_pixels,
         max_tokens,
         min_tokens,

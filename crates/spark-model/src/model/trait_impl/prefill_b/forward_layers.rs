@@ -161,6 +161,7 @@ impl TransformerModel {
             use_decode_path,
             expert_major,
             profile_now,
+            seq.collect_prompt_logprobs,
         )?;
         let ple_batch_env = std::env::var("ATLAS_QWEN4_PLE_PREFILL_BATCH");
         let ple_prefill_batch = self
@@ -535,6 +536,7 @@ impl TransformerModel {
         use_decode_path: bool,
         expert_major: bool,
         profile_now: bool,
+        collect_prompt_logprobs: bool,
     ) -> Result<Option<crate::layers::qwen4_prefill_moe::last_layer_crop::Crop>> {
         use crate::layers::qwen4_prefill_moe::last_layer_crop::{self, Decision, Request};
         // A crop left noted by a failed chunk must not suppress this chunk's readers.
@@ -547,6 +549,7 @@ impl TransformerModel {
         };
         let env_set = |key: &str| std::env::var(key).is_ok_and(|v| !v.is_empty());
         let reader = [
+            (collect_prompt_logprobs, "prompt_logprobs"),
             (self.loop_runtime.is_some(), "loop_adapter"),
             (expert_major, "expert_major"),
             (

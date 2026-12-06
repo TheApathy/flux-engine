@@ -131,6 +131,9 @@ impl TransformerModel {
         }
         if n <= 1 {
             // Single token: use decode path (CUDA graph optimized)
+            if seq.collect_prompt_logprobs && seq.prompt_logprobs.is_empty() && !tokens.is_empty() {
+                seq.prompt_logprobs.push(None);
+            }
             for &token in tokens {
                 self.decode(token, seq, stream)?;
             }
@@ -196,11 +199,12 @@ impl TransformerModel {
             }
         }
 
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let mut kv_cache = self.kv_cache.lock();
 
         // ── 1. Prefix cache lookup (BEFORE embedding — Marconi may skip tokens) ──
         let bs = kv_cache.block_size();
-        let prefix_match = if self.tokens_have_vision_pad(tokens) {
+        let prefix_match = if seq.collect_prompt_logprobs || self.tokens_have_vision_pad(tokens) {
             spark_runtime::prefix_cache::PrefixMatch::empty()
         } else {
             self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
@@ -577,6 +581,7 @@ impl TransformerModel {
             false,
             false,
             self.profile,
+            seq.collect_prompt_logprobs,
         )?;
         self.pp_stage_enter(hidden, proc_count, stream)?;
         let loop_cd_ref_4h = if let Some(ref rt) = self.loop_runtime {
@@ -734,6 +739,16 @@ impl TransformerModel {
         }
 
         if self.config.pp_rank == 0 {
+            if seq.collect_prompt_logprobs {
+                self.collect_chunk_prompt_logprobs(
+                    tokens,
+                    seq,
+                    seq_len_start,
+                    proc_count,
+                    0,
+                    stream,
+                )?;
+            }
             // ── 5. Final norm on LAST token only ──
             let persistent_width = self.config.residual_width();
             let last_hidden = hidden.offset((proc_count - 1) * persistent_width * fp32);

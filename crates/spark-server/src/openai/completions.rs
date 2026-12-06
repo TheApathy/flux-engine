@@ -53,6 +53,30 @@ pub struct CompletionRequest {
     pub logit_bias: Option<std::collections::HashMap<String, f32>>,
     #[serde(default)]
     pub stream: bool,
+    /// Stream options (OpenAI-compatible). When `include_usage=true`,
+    /// a final `choices: []` chunk with populated `usage` is emitted before
+    /// `[DONE]` (matching RigMark and OpenAI SDK streaming expectations).
+    #[serde(default)]
+    pub stream_options: Option<StreamOptions>,
+    /// Echo back the prompt in addition to the completion (`echo=true`),
+    /// prefixing `choices[0].text` and `choices[0].logprobs` with prompt tokens.
+    #[serde(default)]
+    pub echo: bool,
+    /// OpenAI `/v1/completions` `logprobs`: include log-probabilities on the
+    /// `logprobs` most likely tokens (`0..=20`, or boolean `true -> 1`, `false -> None`).
+    #[serde(default, deserialize_with = "deserialize_completion_logprobs")]
+    pub logprobs: Option<u32>,
+    /// vLLM / SGLang `prompt_logprobs`: return teacher-forced log-probabilities
+    /// for each prompt token (`0..=20` top alternatives) in `choices[0].prompt_logprobs`.
+    #[serde(default)]
+    pub prompt_logprobs: Option<u32>,
+    /// Optional per-request prefix-cache isolation salt (`cache_salt`, RigMark / vLLM).
+    /// Requests share prefix/radix cache blocks iff their `cache_salt` matches.
+    #[serde(default)]
+    pub cache_salt: Option<String>,
+    /// vLLM / HuggingFace compatibility flag (`add_special_tokens`).
+    #[serde(default)]
+    pub add_special_tokens: Option<bool>,
     /// Emit the exact scheduler-owned completion token IDs on the response
     /// choice. This Flux extension is opt-in so the default OpenAI-compatible
     /// wire shape stays unchanged. Blocking completions only.
@@ -98,6 +122,29 @@ pub enum CompletionPrompt {
 impl Default for CompletionPrompt {
     fn default() -> Self {
         Self::Text(String::new())
+    }
+}
+
+/// Deserialize `/v1/completions` `logprobs`, accepting `null`, an integer count,
+/// or boolean shorthand (`true` -> `Some(1)`, `false` -> `None`).
+fn deserialize_completion_logprobs<'de, D>(d: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+    let v = Option::<serde_json::Value>::deserialize(d)?;
+    match v {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Bool(false)) => Ok(None),
+        Some(serde_json::Value::Bool(true)) => Ok(Some(1)),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .and_then(|u| u32::try_from(u).ok())
+            .map(Some)
+            .ok_or_else(|| D::Error::custom("logprobs must be a non-negative integer (0..=20)")),
+        Some(other) => Err(D::Error::custom(format!(
+            "logprobs must be an integer, boolean, or null, got {other}"
+        ))),
     }
 }
 
@@ -225,11 +272,36 @@ pub struct CompletionResponse {
     pub interventions: Option<InterventionLedger>,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct CompletionLogprobs {
+    pub tokens: Vec<String>,
+    pub token_logprobs: Vec<Option<f64>>,
+    pub top_logprobs: Vec<Option<std::collections::BTreeMap<String, f64>>>,
+    pub text_offset: Vec<usize>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct PromptLogprobEntry {
+    pub logprob: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rank: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decoded_token: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct CompletionChoice {
     pub index: usize,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logprobs: Option<CompletionLogprobs>,
     pub finish_reason: String,
+    /// Teacher-forced prompt logprobs (`vLLM`-compatible `prompt_logprobs` array).
+    /// Index `0` is `null`; indices `1..prompt_tokens` map `"<token_id>"` to
+    /// [`PromptLogprobEntry`]. Omitted unless `prompt_logprobs` was requested.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_logprobs:
+        Option<Vec<Option<std::collections::BTreeMap<String, PromptLogprobEntry>>>>,
     /// Exact scheduler-owned generated-token sequence. Empty unless the
     /// request opted into `return_token_ids`; omitted from the default wire
     /// shape so existing clients remain byte-compatible.
@@ -253,12 +325,33 @@ impl CompletionResponse {
             choices: vec![CompletionChoice {
                 index: 0,
                 text,
+                logprobs: None,
                 finish_reason: finish_reason.to_string(),
+                prompt_logprobs: None,
                 token_ids,
             }],
             usage,
             interventions: None,
         }
+    }
+
+    pub(crate) fn with_logprobs(mut self, logprobs: Option<CompletionLogprobs>) -> Self {
+        if let Some(choice) = self.choices.first_mut() {
+            choice.logprobs = logprobs;
+        }
+        self
+    }
+
+    pub(crate) fn with_prompt_logprobs(
+        mut self,
+        prompt_logprobs: Option<
+            Vec<Option<std::collections::BTreeMap<String, PromptLogprobEntry>>>,
+        >,
+    ) -> Self {
+        if let Some(choice) = self.choices.first_mut() {
+            choice.prompt_logprobs = prompt_logprobs;
+        }
+        self
     }
 
     pub(crate) fn with_interventions(mut self, ledger: Option<InterventionLedger>) -> Self {
@@ -470,6 +563,38 @@ impl CompletionChunk {
         }
     }
 
+    /// Final choice chunk without usage (`stream_options.include_usage=true`
+    /// OpenAI framing: finish chunk followed by `choices: []` usage chunk).
+    pub fn final_chunk_no_usage(model: &str, id: &str, finish_reason: &str) -> Self {
+        Self {
+            id: id.to_string(),
+            object: "text_completion".to_string(),
+            created: unix_timestamp(),
+            model: model.to_string(),
+            choices: vec![CompletionChunkChoice {
+                index: 0,
+                text: String::new(),
+                finish_reason: Some(finish_reason.to_string()),
+            }],
+            usage: None,
+            interventions: None,
+        }
+    }
+
+    /// Trailing usage-only chunk (`choices: []`) emitted right before `[DONE]`
+    /// when `stream_options.include_usage == true`.
+    pub fn usage_only_chunk(model: &str, id: &str, usage: Usage) -> Self {
+        Self {
+            id: id.to_string(),
+            object: "text_completion".to_string(),
+            created: unix_timestamp(),
+            model: model.to_string(),
+            choices: Vec::new(),
+            usage: Some(usage),
+            interventions: None,
+        }
+    }
+
     pub(crate) fn with_interventions(mut self, ledger: Option<InterventionLedger>) -> Self {
         self.interventions = ledger;
         self
@@ -491,6 +616,10 @@ pub struct TokenizeRequest {
     /// callers can count the exact prompt that `/v1/chat/completions` renders.
     #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// Optional compatibility flag (`add_special_tokens`).
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub add_special_tokens: Option<bool>,
 }
 
 /// Response body for POST /tokenize.

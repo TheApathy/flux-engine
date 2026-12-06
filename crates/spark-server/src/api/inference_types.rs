@@ -83,6 +83,12 @@ pub enum InferenceRequest {
         prompt_tokens: Vec<u32>,
         /// Session hash for SSM snapshot isolation (hash of first 64 prompt tokens).
         session_hash: u64,
+        /// Deterministic `cache_salt` hash (`0` when unsalted) isolating prefix-cache entries.
+        cache_salt: u64,
+        /// Opt-in teacher-forced prompt logprobs collection (`echo` + `logprobs` or `prompt_logprobs`).
+        collect_prompt_logprobs: bool,
+        /// Number of top-`K` alternatives (`0..=20`) to retain per prompt position.
+        prompt_top_logprobs: u8,
         /// Preprocessed image data: (pixels `[P,1536]` f32, grid_h, grid_w) per image.
         image_pixels: Vec<(Vec<f32>, usize, usize)>,
         max_tokens: usize,
@@ -154,6 +160,8 @@ pub enum InferenceRequest {
         prompt_tokens: Vec<u32>,
         /// Session hash for SSM snapshot isolation (hash of first 64 prompt tokens).
         session_hash: u64,
+        /// Deterministic `cache_salt` hash (`0` when unsalted) isolating prefix-cache entries.
+        cache_salt: u64,
         /// Preprocessed image data: (pixels `[P,1536]` f32, grid_h, grid_w) per image.
         image_pixels: Vec<(Vec<f32>, usize, usize)>,
         max_tokens: usize,
@@ -254,6 +262,9 @@ pub struct InferenceResponse {
     pub decode_time_ms: f64,
     /// Per-token logprobs (populated when top_logprobs is requested).
     pub logprobs: Vec<TokenLogprobs>,
+    /// Teacher-forced prompt logprobs (`len == prompt_tokens.len()`, index `0` is `None`).
+    /// Empty unless `collect_prompt_logprobs` was requested.
+    pub prompt_logprobs: Vec<Option<spark_model::traits::PromptTokenLogprob>>,
     /// Number of generated tokens that were inside the thinking/reasoning
     /// block (counted AS PART OF `output_tokens.len()`). Reported to clients
     /// as `usage.completion_tokens_details.reasoning_tokens`.

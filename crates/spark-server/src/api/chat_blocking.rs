@@ -133,11 +133,15 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
     let mut total_cached_prompt_tokens = 0u32;
     let mut total_think_nudges = 0u32;
 
+    let cache_salt = spark_runtime::prefix_cache::hash_cache_salt(req.cache_salt.as_deref());
     for choice_idx in 0..n {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let request = InferenceRequest::Blocking {
             prompt_tokens: prompt_tokens.clone(),
             session_hash,
+            cache_salt,
+            collect_prompt_logprobs: false,
+            prompt_top_logprobs: 0,
             image_pixels: image_pixels.clone(),
             max_tokens,
             min_tokens: req.min_tokens,
@@ -432,6 +436,7 @@ mod guard_stop_reason_tests {
             time_to_first_token_ms: 0.0,
             decode_time_ms: 0.0,
             logprobs: vec![],
+            prompt_logprobs: vec![],
             reasoning_tokens: 0,
             cached_prompt_tokens: 0,
             think_nudges: 0,

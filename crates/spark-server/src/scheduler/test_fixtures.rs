@@ -182,6 +182,9 @@ pub(super) fn blocking_request(
     let req = InferenceRequest::Blocking {
         prompt_tokens,
         session_hash: 0,
+        cache_salt: 0,
+        collect_prompt_logprobs: false,
+        prompt_top_logprobs: 0,
         image_pixels: Vec::new(),
         max_tokens: 8,
         min_tokens: 0,

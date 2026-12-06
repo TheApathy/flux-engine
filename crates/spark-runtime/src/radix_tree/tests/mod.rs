@@ -5,6 +5,7 @@
 
 mod basic;
 mod byte_resume_and_floor;
+mod cache_salt;
 mod hybrid_hit;
 mod noncausal_spans;
 mod snapshot;

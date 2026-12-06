@@ -32,6 +32,7 @@ impl TransformerModel {
         {
             return Ok(());
         }
+        let _salt = spark_runtime::prefix_cache::ScopedCacheSalt::enter(seq.cache_salt);
         let bs = kv_cache.block_size();
         let end_token = chunk_start + chunk_len;
         let end_block = end_token / bs;

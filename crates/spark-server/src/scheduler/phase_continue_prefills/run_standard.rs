@@ -125,6 +125,7 @@ pub(super) fn run_standard_chunk_loop(
     // decode-batch path.
     let no_mix_bisect = no_mix_bisect_enabled();
     let can_mix = !no_mix_bisect
+        && !p.seq.collect_prompt_logprobs
         && !active.is_empty()
         && !model.is_ep()
         && !use_mtp

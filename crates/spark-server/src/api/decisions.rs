@@ -405,6 +405,9 @@ async fn run_single_step_logprobs(
     let infer_req = InferenceRequest::Blocking {
         prompt_tokens,
         session_hash,
+        cache_salt: 0,
+        collect_prompt_logprobs: false,
+        prompt_top_logprobs: 0,
         image_pixels: Vec::new(),
         max_tokens: 1,
         min_tokens: 0,

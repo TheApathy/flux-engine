@@ -229,6 +229,14 @@ pub(crate) fn registered_model_digest() -> Option<String> {
     digest_cell().read().clone()
 }
 
+fn salted_model_digest(model_digest: String, cache_salt: u64) -> String {
+    if cache_salt == 0 {
+        model_digest
+    } else {
+        format!("{model_digest}#salt={cache_salt:016x}")
+    }
+}
+
 /// Probe L2 NVMe before prefill begins on `prompt_tokens`.
 ///
 /// Leaves at least 1 trailing prompt token uncached so prefill always computes
@@ -240,12 +248,17 @@ pub(crate) fn try_restore_before_prefill(
     seq: &mut SequenceState,
     prompt_tokens: &[u32],
 ) -> usize {
+    if seq.collect_prompt_logprobs {
+        return 0;
+    }
     let Some(cache) = active() else {
         return 0;
     };
-    let Some((model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta() else {
+    let Some((raw_model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta()
+    else {
         return 0;
     };
+    let model_digest = salted_model_digest(raw_model_digest, seq.cache_salt);
     let bs = block_size_u32 as usize;
     let Some(grid) = cache.effective_grid(bs) else {
         return 0;
@@ -394,9 +407,11 @@ pub(crate) fn cap_chunk_len_to_unsaved_grid(
     let Some(cache) = active() else {
         return chunk_len;
     };
-    let Some((model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta() else {
+    let Some((raw_model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta()
+    else {
         return chunk_len;
     };
+    let model_digest = salted_model_digest(raw_model_digest, seq.cache_salt);
     let bs = block_size_u32 as usize;
     let Some(grid) = cache.effective_grid(bs) else {
         return chunk_len;
@@ -442,9 +457,11 @@ pub(crate) fn write_behind_at_prefill_boundary(
     let Some(cache) = active() else {
         return;
     };
-    let Some((model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta() else {
+    let Some((raw_model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta()
+    else {
         return;
     };
+    let model_digest = salted_model_digest(raw_model_digest, seq.cache_salt);
     let bs = block_size_u32 as usize;
     let Some(grid) = cache.effective_grid(bs) else {
         return;
@@ -473,9 +490,11 @@ pub(crate) fn write_behind_on_finish(model: &dyn Model, seq: &SequenceState) {
     let Some(cache) = active() else {
         return;
     };
-    let Some((model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta() else {
+    let Some((raw_model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta()
+    else {
         return;
     };
+    let model_digest = salted_model_digest(raw_model_digest, seq.cache_salt);
     let bs = block_size_u32 as usize;
     let Some(grid) = cache.effective_grid(bs) else {
         return;

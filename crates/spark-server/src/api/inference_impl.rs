@@ -103,6 +103,33 @@ impl InferenceRequest {
         }
     }
 
+    pub fn cache_salt(&self) -> u64 {
+        match self {
+            InferenceRequest::Blocking { cache_salt, .. }
+            | InferenceRequest::Streaming { cache_salt, .. } => *cache_salt,
+        }
+    }
+
+    pub fn collect_prompt_logprobs(&self) -> bool {
+        match self {
+            InferenceRequest::Blocking {
+                collect_prompt_logprobs,
+                ..
+            } => *collect_prompt_logprobs,
+            InferenceRequest::Streaming { .. } => false,
+        }
+    }
+
+    pub fn prompt_top_logprobs(&self) -> u8 {
+        match self {
+            InferenceRequest::Blocking {
+                prompt_top_logprobs,
+                ..
+            } => *prompt_top_logprobs,
+            InferenceRequest::Streaming { .. } => 0,
+        }
+    }
+
     pub fn intervention_ledger(&self) -> Option<crate::openai::SharedInterventionLedger> {
         match self {
             InferenceRequest::Blocking {
