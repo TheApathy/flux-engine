@@ -10,6 +10,7 @@
 
 #![deny(clippy::all)]
 
+pub mod dfloat4;
 pub mod fp8;
 pub mod nvfp4;
 pub mod traits;
