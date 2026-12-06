@@ -12,6 +12,7 @@
 
 pub mod dfloat4;
 pub mod e8_nvfp4;
+pub mod fluxquant4_zero_prune;
 pub mod fp8;
 pub mod nvfp4;
 pub mod sparse_nvfp4_eora;

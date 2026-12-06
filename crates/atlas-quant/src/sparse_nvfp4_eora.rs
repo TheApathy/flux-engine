@@ -573,7 +573,7 @@ pub fn fit_hessian_eora_fp8(
     )
 }
 
-fn fit_hessian_eora_fp8_with_chol(
+pub(crate) fn fit_hessian_eora_fp8_with_chol(
     residual: &[f32],
     rows: usize,
     cols: usize,
