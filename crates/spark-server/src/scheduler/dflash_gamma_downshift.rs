@@ -86,6 +86,31 @@ impl GammaDownshiftConfig {
         mid_width: 7,
         deep_width: 5,
     };
+
+    /// Calibrated defaults for `block_size = 8` (`proposed` in `5..=7`, e.g.
+    /// `Qwen4-35B-A3B-DFlash2`): keep full `K = 8` on code/structured, and
+    /// step down to `gamma = 4` (`K = 5`, `r5` `t8` worklist tier) on
+    /// sustained low-acceptance prose or `<think>` spans, snapping back to
+    /// full width immediately on any `4/4` hit or `ema >= 2.45`.
+    pub(super) const BLOCK8: Self = Self {
+        warmup_frames: 4,
+        low_streak_frames: 4,
+        ema_alpha: 0.3,
+        downshift_below: 2.15,
+        deep_below: 1.75,
+        snap_back_at: 2.45,
+        mid_width: 4,
+        deep_width: 4,
+    };
+
+    #[must_use]
+    pub(super) const fn for_max_proposed(max_proposed: usize) -> Self {
+        if max_proposed <= 7 {
+            Self::BLOCK8
+        } else {
+            Self::DEFAULT
+        }
+    }
 }
 
 impl Default for GammaDownshiftConfig {
@@ -293,6 +318,7 @@ impl FrameRoute {
 #[derive(Debug)]
 struct Entry {
     controller: GammaDownshift,
+    max_proposed: usize,
     last_used: u64,
 }
 
@@ -305,7 +331,11 @@ struct Store {
 }
 
 impl Store {
-    fn touch_or_insert(&mut self, seq_key: u64) -> &mut GammaDownshift {
+    fn touch_or_insert(
+        &mut self,
+        seq_key: u64,
+        proposed_hint: usize,
+    ) -> (&mut GammaDownshift, usize) {
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
         if !self.per_seq.contains_key(&seq_key)
@@ -320,10 +350,12 @@ impl Store {
         }
         let entry = self.per_seq.entry(seq_key).or_insert(Entry {
             controller: GammaDownshift::new(),
+            max_proposed: proposed_hint,
             last_used: tick,
         });
+        entry.max_proposed = entry.max_proposed.max(proposed_hint);
         entry.last_used = tick;
-        &mut entry.controller
+        (&mut entry.controller, entry.max_proposed)
     }
 }
 
@@ -339,14 +371,16 @@ fn store() -> &'static Mutex<Store> {
 /// ineligible, or the sequence's controller is at full width.
 #[must_use]
 pub(super) fn frame_width(seq_key: u64, proposed: usize, route: FrameRoute) -> usize {
-    let cfg = GammaDownshiftConfig::DEFAULT;
-    if proposed <= cfg.mid_width || !route.eligible() || !enabled() {
+    if !route.eligible() || !enabled() {
         return proposed;
     }
-    let width = store()
-        .lock()
-        .touch_or_insert(seq_key)
-        .width(&cfg, proposed);
+    let mut guard = store().lock();
+    let (controller, max_proposed) = guard.touch_or_insert(seq_key, proposed);
+    let cfg = GammaDownshiftConfig::for_max_proposed(max_proposed);
+    if proposed <= cfg.mid_width {
+        return proposed;
+    }
+    let width = controller.width(&cfg, proposed);
     width.clamp(1, proposed)
 }
 
@@ -355,9 +389,9 @@ pub(super) fn record_settled(seq_key: u64, drafted: usize, accepted: usize) {
     if drafted == 0 || !enabled() {
         return;
     }
-    let cfg = GammaDownshiftConfig::DEFAULT;
     let mut guard = store().lock();
-    let controller = guard.touch_or_insert(seq_key);
+    let (controller, max_proposed) = guard.touch_or_insert(seq_key, drafted);
+    let cfg = GammaDownshiftConfig::for_max_proposed(max_proposed);
     let before = controller.tier();
     controller.observe(&cfg, drafted, accepted);
     let after = controller.tier();

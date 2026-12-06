@@ -48,6 +48,15 @@ pub(in super::super) const fn resolve_c1_lm_head_nvfp4_mode_for_sm(
 #[inline]
 #[must_use]
 pub(in super::super) fn resolve_c1_lm_head_nvfp4_mode(sampled: bool) -> LmHeadNvfp4Mode {
+    static FORCE_TC: OnceLock<bool> = OnceLock::new();
+    let force_tc = *FORCE_TC.get_or_init(|| {
+        std::env::var("ATLAS_DFLASH_LM_HEAD_TC")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "on"))
+    });
+    if force_tc {
+        return LmHeadNvfp4Mode::CoalescedTc;
+    }
     resolve_c1_lm_head_nvfp4_mode_for_sm(sampled, atlas_core::device::active_sm_count())
 }
 

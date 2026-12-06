@@ -263,11 +263,11 @@ fn only_single_sequence_flat_dflash_frames_are_eligible() {
 fn store_evicts_least_recently_used_controller() {
     let mut store = Store::default();
     for key in 0..MAX_TRACKED_SEQS as u64 {
-        store.touch_or_insert(key);
+        store.touch_or_insert(key, GAMMA);
     }
     // Refresh key 0 so key 1 becomes the oldest.
-    store.touch_or_insert(0).observe(&CFG, 15, 0);
-    store.touch_or_insert(u64::MAX);
+    store.touch_or_insert(0, GAMMA).0.observe(&CFG, 15, 0);
+    store.touch_or_insert(u64::MAX, GAMMA);
     assert_eq!(store.per_seq.len(), MAX_TRACKED_SEQS);
     assert!(store.per_seq.contains_key(&0));
     assert!(!store.per_seq.contains_key(&1));
@@ -312,4 +312,30 @@ fn per_sequence_controllers_are_isolated_and_retired() {
     retire_seq(low);
     assert_eq!(frame_width(low, GAMMA, route), GAMMA);
     retire_seq(high);
+}
+
+#[test]
+fn block8_gamma7_downshifts_to_r5_k5_and_snaps_back_on_full_hit() {
+    let route = FrameRoute {
+        proposer_is_dflash: true,
+        live_seqs: 1,
+        is_ep: false,
+        has_tree_payload: false,
+        has_sampled_proposal: false,
+    };
+    if !enabled() {
+        return;
+    }
+    let seq = 0xB8_0007;
+    for _ in 0..4 {
+        assert_eq!(frame_width(seq, 7, route), 7);
+        record_settled(seq, 7, 1);
+    }
+    assert_eq!(frame_width(seq, 7, route), 4);
+    // Settled narrow frames keep max_proposed=7 and stay at 4 until a 4/4 hit.
+    record_settled(seq, 4, 1);
+    assert_eq!(frame_width(seq, 7, route), 4);
+    record_settled(seq, 4, 4);
+    assert_eq!(frame_width(seq, 7, route), 7);
+    retire_seq(seq);
 }
