@@ -15,8 +15,10 @@
 //      `f`, `g` and `h_next = f * h_prev + g * sublayer_out`.
 
 #include <cuda_bf16.h>
+#include <math_constants.h>
 
 static constexpr unsigned int ATLAS_ATTN_RES_MAX_SOURCES = 16u;
+static constexpr unsigned int ATLAS_ATTN_RES_Q_SMEM_BF16 = 4096u;
 static constexpr unsigned int ATLAS_MSG_GATE_TILE_K = 256u;
 
 __device__ __forceinline__ void attn_res_unpack_bf16x2(
@@ -29,12 +31,32 @@ __device__ __forceinline__ void attn_res_unpack_bf16x2(
 }
 
 __device__ __forceinline__ unsigned int attn_res_pack_bf16x2(float v0, float v1) {
-    unsigned int lo = static_cast<unsigned int>(__bfloat16_as_ushort(__float2bfloat16(v0)));
-    unsigned int hi = static_cast<unsigned int>(__bfloat16_as_ushort(__float2bfloat16(v1)));
-    return lo | (hi << 16);
+    const __nv_bfloat162 b2 = __floats2bfloat162_rn(v0, v1);
+    unsigned int out;
+    __builtin_memcpy(&out, &b2, sizeof(unsigned int));
+    return out;
+}
+
+__device__ __forceinline__ void attn_res_accum_sq_dot_bf16x8(
+    const uint4& xv,
+    float q0, float q1, float q2, float q3,
+    float q4, float q5, float q6, float q7,
+    float& sum_sq,
+    float& raw_dot
+) {
+    float x0, x1, x2, x3, x4, x5, x6, x7;
+    attn_res_unpack_bf16x2(xv.x, x0, x1);
+    attn_res_unpack_bf16x2(xv.y, x2, x3);
+    attn_res_unpack_bf16x2(xv.z, x4, x5);
+    attn_res_unpack_bf16x2(xv.w, x6, x7);
+    sum_sq += x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3
+            + x4 * x4 + x5 * x5 + x6 * x6 + x7 * x7;
+    raw_dot += x0 * q0 + x1 * q1 + x2 * q2 + x3 * q3
+             + x4 * q4 + x5 * q5 + x6 * q6 + x7 * q7;
 }
 
 __device__ __forceinline__ float attn_res_warp_reduce_sum(float val) {
+    #pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         val += __shfl_xor_sync(0xFFFFFFFFu, val, offset);
     }
@@ -45,11 +67,82 @@ __device__ __forceinline__ float attn_res_sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+// Finalize batched per-warp `s_red_sq[s][w]` and `s_red_dot[s][w]` into
+// normalized softmax weights `s_weights[0..num_sources-1]`.
+__device__ __forceinline__ void attn_res_finalize_softmax_from_smem(
+    const float (&s_red_sq)[ATLAS_ATTN_RES_MAX_SOURCES][33],
+    const float (&s_red_dot)[ATLAS_ATTN_RES_MAX_SOURCES][33],
+    float (&s_weights)[ATLAS_ATTN_RES_MAX_SOURCES],
+    unsigned int num_sources,
+    unsigned int active_warps,
+    unsigned int hidden_dim,
+    float eps
+) {
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp_id = tid >> 5;
+    const unsigned int lane_id = tid & 31u;
+    const float inv_hidden = 1.0f / static_cast<float>(hidden_dim);
+
+    __syncthreads();
+    if ((blockDim.x & 31u) == 0u) {
+        if (warp_id == 0u) {
+            float my_alpha = -CUDART_INF_F;
+            for (unsigned int s = 0u; s < num_sources; ++s) {
+                float sq = (lane_id < active_warps) ? s_red_sq[s][lane_id] : 0.0f;
+                float dt = (lane_id < active_warps) ? s_red_dot[s][lane_id] : 0.0f;
+                sq = attn_res_warp_reduce_sum(sq);
+                dt = attn_res_warp_reduce_sum(dt);
+                if (lane_id == s) {
+                    my_alpha = dt * rsqrtf(sq * inv_hidden + eps);
+                }
+            }
+            float max_a = my_alpha;
+            #pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                max_a = fmaxf(max_a, __shfl_xor_sync(0xFFFFFFFFu, max_a, offset));
+            }
+            const float exp_a = (lane_id < num_sources) ? expf(my_alpha - max_a) : 0.0f;
+            float sum_e = exp_a;
+            #pragma unroll
+            for (int offset = 8; offset > 0; offset >>= 1) {
+                sum_e += __shfl_xor_sync(0xFFFFFFFFu, sum_e, offset);
+            }
+            if (lane_id < num_sources) {
+                s_weights[lane_id] = exp_a / sum_e;
+            }
+        }
+    } else if (tid == 0u) {
+        float max_a = -CUDART_INF_F;
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            float sq = 0.0f;
+            float dt = 0.0f;
+            for (unsigned int i = 0u; i < blockDim.x; ++i) {
+                sq += s_red_sq[s][i];
+                dt += s_red_dot[s][i];
+            }
+            const float a = dt * rsqrtf(sq * inv_hidden + eps);
+            s_weights[s] = a;
+            max_a = fmaxf(max_a, a);
+        }
+        float sum_e = 0.0f;
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            const float e = expf(s_weights[s] - max_a);
+            s_weights[s] = e;
+            sum_e += e;
+        }
+        const float inv_sum = 1.0f / sum_e;
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            s_weights[s] *= inv_sum;
+        }
+    }
+    __syncthreads();
+}
+
 // Depth-wise Attention Residual Read (BF16 I/O, FullLayer FP32 math).
 //
 // Grid:  (rows, 1, 1)
 // Block: (block_x, 1, 1) where `block_x` is a multiple of 32 in [32, 1024].
-extern "C" __global__ void atlas_attn_res_read_bf16(
+extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
     const __nv_bfloat16* const* __restrict__ source_ptrs,
     const __nv_bfloat16* __restrict__ scaled_query,
     __nv_bfloat16* __restrict__ output,
@@ -65,184 +158,330 @@ extern "C" __global__ void atlas_attn_res_read_bf16(
         return;
     }
 
+    __shared__ __align__(16) uint4 s_q_u128[ATLAS_ATTN_RES_Q_SMEM_BF16 / 8u];
     __shared__ const __nv_bfloat16* s_ptrs[ATLAS_ATTN_RES_MAX_SOURCES];
-    __shared__ float s_alpha[ATLAS_ATTN_RES_MAX_SOURCES];
     __shared__ float s_weights[ATLAS_ATTN_RES_MAX_SOURCES];
-    __shared__ float s_warp_sq[32];
-    __shared__ float s_warp_dot[32];
-    __shared__ int s_all_aligned;
-    __shared__ float s_max_alpha;
-    __shared__ float s_inv_denom;
+    __shared__ float s_red_sq[ATLAS_ATTN_RES_MAX_SOURCES][33];
+    __shared__ float s_red_dot[ATLAS_ATTN_RES_MAX_SOURCES][33];
+    __shared__ int s_align_mode;
 
     const unsigned long long row_off =
         static_cast<unsigned long long>(row) * static_cast<unsigned long long>(hidden_dim);
     __nv_bfloat16* out = output + row_off;
+    __nv_bfloat16* s_q_bf16 = reinterpret_cast<__nv_bfloat16*>(s_q_u128);
 
-    if (tid < num_sources) {
-        s_ptrs[tid] = source_ptrs[tid] + row_off;
-    }
-    __syncthreads();
-
-    if (tid == 0u) {
-        int aligned = ((reinterpret_cast<unsigned long long>(scaled_query) & 3ull) == 0ull)
-            && ((reinterpret_cast<unsigned long long>(out) & 3ull) == 0ull);
-        for (unsigned int s = 0u; s < num_sources; ++s) {
-            if ((reinterpret_cast<unsigned long long>(s_ptrs[s]) & 3ull) != 0ull) {
-                aligned = 0;
+    const bool q_aligned16 = ((reinterpret_cast<unsigned long long>(scaled_query) & 15ull) == 0ull);
+    if (hidden_dim <= ATLAS_ATTN_RES_Q_SMEM_BF16) {
+        if (q_aligned16 && ((hidden_dim & 7u) == 0u)) {
+            const unsigned int q_vec8 = hidden_dim >> 3;
+            const uint4* q128 = reinterpret_cast<const uint4*>(scaled_query);
+            for (unsigned int i = tid; i < q_vec8; i += blockDim.x) {
+                s_q_u128[i] = __ldg(q128 + i);
+            }
+        } else {
+            for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
+                s_q_bf16[d] = __ldg(scaled_query + d);
             }
         }
-        s_all_aligned = aligned;
+    }
+
+    if (blockDim.x >= 32u) {
+        if (tid < 32u) {
+            unsigned long long addr_bits = 0ull;
+            if (tid < num_sources) {
+                const __nv_bfloat16* p = source_ptrs[tid] + row_off;
+                s_ptrs[tid] = p;
+                addr_bits = reinterpret_cast<unsigned long long>(p);
+            }
+            const int unaligned16 = __any_sync(0xFFFFFFFFu, (addr_bits & 15ull) != 0ull);
+            const int unaligned4 = __any_sync(0xFFFFFFFFu, (addr_bits & 3ull) != 0ull);
+            if (tid == 0u) {
+                const unsigned long long qo_bits =
+                    reinterpret_cast<unsigned long long>(scaled_query)
+                    | reinterpret_cast<unsigned long long>(out);
+                if (!unaligned16 && ((qo_bits & 15ull) == 0ull)) {
+                    s_align_mode = 2;
+                } else if (!unaligned4 && ((qo_bits & 3ull) == 0ull)) {
+                    s_align_mode = 1;
+                } else {
+                    s_align_mode = 0;
+                }
+            }
+        }
+    } else if (tid == 0u) {
+        unsigned long long all_bits =
+            reinterpret_cast<unsigned long long>(scaled_query)
+            | reinterpret_cast<unsigned long long>(out);
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            const __nv_bfloat16* p = source_ptrs[s] + row_off;
+            s_ptrs[s] = p;
+            all_bits |= reinterpret_cast<unsigned long long>(p);
+        }
+        s_align_mode = ((all_bits & 15ull) == 0ull) ? 2 : (((all_bits & 3ull) == 0ull) ? 1 : 0);
     }
     __syncthreads();
 
+    const int align_mode = s_align_mode;
     const unsigned int warp_id = tid >> 5;
     const unsigned int lane_id = tid & 31u;
-    const unsigned int num_warps = (blockDim.x + 31u) >> 5;
-    const unsigned int half_dim = hidden_dim >> 1;
-    const bool use_vec2 = (s_all_aligned != 0);
+    unsigned int active_red_warps = (blockDim.x + 31u) >> 5;
+    const __nv_bfloat16* q_src =
+        (hidden_dim <= ATLAS_ATTN_RES_Q_SMEM_BF16) ? s_q_bf16 : scaled_query;
 
-    float online_max = 0.0f;
-    float online_sum = 0.0f;
+    if (align_mode == 2 && ((hidden_dim & 7u) == 0u) && ((hidden_dim >> 3) <= blockDim.x)
+        && ((blockDim.x & 31u) == 0u)) {
+        // Multi-group pipelined uint4 path: partition warps across sources when blockDim.x > vec8_dim.
+        const unsigned int vec8_dim = hidden_dim >> 3;
+        const unsigned int vec8_warps = (vec8_dim + 31u) >> 5;
+        const unsigned int grp_threads = vec8_warps << 5;
+        const unsigned int num_groups = blockDim.x / grp_threads;
+        active_red_warps = vec8_warps;
 
-    for (unsigned int s = 0u; s < num_sources; ++s) {
-        const __nv_bfloat16* x = s_ptrs[s];
-        float sum_sq = 0.0f;
-        float raw_dot = 0.0f;
+        if (tid < num_groups * grp_threads) {
+            const unsigned int grp_id = tid / grp_threads;
+            const unsigned int grp_tid = tid - grp_id * grp_threads;
+            const unsigned int grp_warp = grp_tid >> 5;
 
-        if (use_vec2) {
-            const unsigned int* x32 = reinterpret_cast<const unsigned int*>(x);
-            const unsigned int* q32 = reinterpret_cast<const unsigned int*>(scaled_query);
+            float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+            float q4 = 0.0f, q5 = 0.0f, q6 = 0.0f, q7 = 0.0f;
+            if (grp_tid < vec8_dim) {
+                const uint4 qv = (hidden_dim <= ATLAS_ATTN_RES_Q_SMEM_BF16)
+                    ? s_q_u128[grp_tid]
+                    : __ldg(reinterpret_cast<const uint4*>(scaled_query) + grp_tid);
+                attn_res_unpack_bf16x2(qv.x, q0, q1);
+                attn_res_unpack_bf16x2(qv.y, q2, q3);
+                attn_res_unpack_bf16x2(qv.z, q4, q5);
+                attn_res_unpack_bf16x2(qv.w, q6, q7);
+            }
+
+            const unsigned int stride4 = num_groups << 2;
+            unsigned int s = grp_id;
+            for (; s + 3u * num_groups < num_sources; s += stride4) {
+                uint4 xv0 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv1 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv2 = make_uint4(0u, 0u, 0u, 0u);
+                uint4 xv3 = make_uint4(0u, 0u, 0u, 0u);
+                if (grp_tid < vec8_dim) {
+                    xv0 = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s]) + grp_tid);
+                    xv1 = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s + num_groups]) + grp_tid);
+                    xv2 = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s + 2u * num_groups]) + grp_tid);
+                    xv3 = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s + 3u * num_groups]) + grp_tid);
+                }
+                float sq0 = 0.0f, dt0 = 0.0f;
+                float sq1 = 0.0f, dt1 = 0.0f;
+                float sq2 = 0.0f, dt2 = 0.0f;
+                float sq3 = 0.0f, dt3 = 0.0f;
+                if (grp_tid < vec8_dim) {
+                    attn_res_accum_sq_dot_bf16x8(xv0, q0, q1, q2, q3, q4, q5, q6, q7, sq0, dt0);
+                    attn_res_accum_sq_dot_bf16x8(xv1, q0, q1, q2, q3, q4, q5, q6, q7, sq1, dt1);
+                    attn_res_accum_sq_dot_bf16x8(xv2, q0, q1, q2, q3, q4, q5, q6, q7, sq2, dt2);
+                    attn_res_accum_sq_dot_bf16x8(xv3, q0, q1, q2, q3, q4, q5, q6, q7, sq3, dt3);
+                }
+                sq0 = attn_res_warp_reduce_sum(sq0);
+                dt0 = attn_res_warp_reduce_sum(dt0);
+                sq1 = attn_res_warp_reduce_sum(sq1);
+                dt1 = attn_res_warp_reduce_sum(dt1);
+                sq2 = attn_res_warp_reduce_sum(sq2);
+                dt2 = attn_res_warp_reduce_sum(dt2);
+                sq3 = attn_res_warp_reduce_sum(sq3);
+                dt3 = attn_res_warp_reduce_sum(dt3);
+                if (lane_id == 0u) {
+                    s_red_sq[s][grp_warp] = sq0;
+                    s_red_dot[s][grp_warp] = dt0;
+                    s_red_sq[s + num_groups][grp_warp] = sq1;
+                    s_red_dot[s + num_groups][grp_warp] = dt1;
+                    s_red_sq[s + 2u * num_groups][grp_warp] = sq2;
+                    s_red_dot[s + 2u * num_groups][grp_warp] = dt2;
+                    s_red_sq[s + 3u * num_groups][grp_warp] = sq3;
+                    s_red_dot[s + 3u * num_groups][grp_warp] = dt3;
+                }
+            }
+            for (; s < num_sources; s += num_groups) {
+                float sum_sq = 0.0f;
+                float raw_dot = 0.0f;
+                if (grp_tid < vec8_dim) {
+                    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s]) + grp_tid);
+                    attn_res_accum_sq_dot_bf16x8(
+                        xv, q0, q1, q2, q3, q4, q5, q6, q7, sum_sq, raw_dot);
+                }
+                sum_sq = attn_res_warp_reduce_sum(sum_sq);
+                raw_dot = attn_res_warp_reduce_sum(raw_dot);
+                if (lane_id == 0u) {
+                    s_red_sq[s][grp_warp] = sum_sq;
+                    s_red_dot[s][grp_warp] = raw_dot;
+                }
+            }
+        }
+    } else if (align_mode == 2) {
+        const unsigned int vec8_dim = hidden_dim >> 3;
+        const unsigned int vec8_elems = vec8_dim << 3;
+        const uint4* q128 = reinterpret_cast<const uint4*>(q_src);
+
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            const uint4* x128 = reinterpret_cast<const uint4*>(s_ptrs[s]);
+            float sum_sq = 0.0f;
+            float raw_dot = 0.0f;
+            for (unsigned int i = tid; i < vec8_dim; i += blockDim.x) {
+                const uint4 qv = q128[i];
+                const uint4 xv = __ldg(x128 + i);
+                float q0, q1, q2, q3, q4, q5, q6, q7;
+                attn_res_unpack_bf16x2(qv.x, q0, q1);
+                attn_res_unpack_bf16x2(qv.y, q2, q3);
+                attn_res_unpack_bf16x2(qv.z, q4, q5);
+                attn_res_unpack_bf16x2(qv.w, q6, q7);
+                attn_res_accum_sq_dot_bf16x8(
+                    xv, q0, q1, q2, q3, q4, q5, q6, q7, sum_sq, raw_dot);
+            }
+            for (unsigned int d = vec8_elems + tid; d < hidden_dim; d += blockDim.x) {
+                const float xv = __bfloat162float(__ldg(s_ptrs[s] + d));
+                const float qv = __bfloat162float(q_src[d]);
+                sum_sq += xv * xv;
+                raw_dot += xv * qv;
+            }
+            if ((blockDim.x & 31u) == 0u) {
+                sum_sq = attn_res_warp_reduce_sum(sum_sq);
+                raw_dot = attn_res_warp_reduce_sum(raw_dot);
+                if (lane_id == 0u) {
+                    s_red_sq[s][warp_id] = sum_sq;
+                    s_red_dot[s][warp_id] = raw_dot;
+                }
+            } else if (tid < 32u) {
+                s_red_sq[s][tid] = sum_sq;
+                s_red_dot[s][tid] = raw_dot;
+            }
+        }
+    } else if (align_mode == 1) {
+        const unsigned int half_dim = hidden_dim >> 1;
+        const unsigned int half_elems = half_dim << 1;
+        const unsigned int* q32 = reinterpret_cast<const unsigned int*>(q_src);
+
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            const unsigned int* x32 = reinterpret_cast<const unsigned int*>(s_ptrs[s]);
+            float sum_sq = 0.0f;
+            float raw_dot = 0.0f;
             for (unsigned int i = tid; i < half_dim; i += blockDim.x) {
                 float x0, x1, q0, q1;
-                attn_res_unpack_bf16x2(x32[i], x0, x1);
+                attn_res_unpack_bf16x2(__ldg(x32 + i), x0, x1);
                 attn_res_unpack_bf16x2(q32[i], q0, q1);
                 sum_sq += x0 * x0 + x1 * x1;
                 raw_dot += x0 * q0 + x1 * q1;
             }
-            if ((hidden_dim & 1u) != 0u && tid == 0u) {
-                const float xv = __bfloat162float(x[hidden_dim - 1u]);
-                const float qv = __bfloat162float(scaled_query[hidden_dim - 1u]);
+            for (unsigned int d = half_elems + tid; d < hidden_dim; d += blockDim.x) {
+                const float xv = __bfloat162float(__ldg(s_ptrs[s] + d));
+                const float qv = __bfloat162float(q_src[d]);
                 sum_sq += xv * xv;
                 raw_dot += xv * qv;
             }
-        } else {
-            for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
-                const float xv = __bfloat162float(x[d]);
-                const float qv = __bfloat162float(scaled_query[d]);
-                sum_sq += xv * xv;
-                raw_dot += xv * qv;
-            }
-        }
-
-        if (blockDim.x >= 32u) {
-            sum_sq = attn_res_warp_reduce_sum(sum_sq);
-            raw_dot = attn_res_warp_reduce_sum(raw_dot);
-            if (num_warps > 1u) {
+            if ((blockDim.x & 31u) == 0u) {
+                sum_sq = attn_res_warp_reduce_sum(sum_sq);
+                raw_dot = attn_res_warp_reduce_sum(raw_dot);
                 if (lane_id == 0u) {
-                    s_warp_sq[warp_id] = sum_sq;
-                    s_warp_dot[warp_id] = raw_dot;
+                    s_red_sq[s][warp_id] = sum_sq;
+                    s_red_dot[s][warp_id] = raw_dot;
                 }
-                __syncthreads();
-                if (warp_id == 0u) {
-                    float w_sq = (lane_id < num_warps) ? s_warp_sq[lane_id] : 0.0f;
-                    float w_dot = (lane_id < num_warps) ? s_warp_dot[lane_id] : 0.0f;
-                    w_sq = attn_res_warp_reduce_sum(w_sq);
-                    w_dot = attn_res_warp_reduce_sum(w_dot);
-                    if (lane_id == 0u) {
-                        const float inv_rms = rsqrtf(w_sq / static_cast<float>(hidden_dim) + eps);
-                        const float alpha = w_dot * inv_rms;
-                        s_alpha[s] = alpha;
-                        if (s == 0u) {
-                            online_max = alpha;
-                            online_sum = 1.0f;
-                        } else {
-                            const float next_max = fmaxf(online_max, alpha);
-                            online_sum = online_sum * expf(online_max - next_max)
-                                + expf(alpha - next_max);
-                            online_max = next_max;
-                        }
-                    }
-                }
-            } else if (tid == 0u) {
-                const float inv_rms = rsqrtf(sum_sq / static_cast<float>(hidden_dim) + eps);
-                const float alpha = raw_dot * inv_rms;
-                s_alpha[s] = alpha;
-                if (s == 0u) {
-                    online_max = alpha;
-                    online_sum = 1.0f;
-                } else {
-                    const float next_max = fmaxf(online_max, alpha);
-                    online_sum = online_sum * expf(online_max - next_max)
-                        + expf(alpha - next_max);
-                    online_max = next_max;
-                }
-            }
-        } else {
-            s_warp_sq[tid] = sum_sq;
-            s_warp_dot[tid] = raw_dot;
-            __syncthreads();
-            if (tid == 0u) {
-                float total_sq = 0.0f;
-                float total_dot = 0.0f;
-                for (unsigned int i = 0u; i < blockDim.x; ++i) {
-                    total_sq += s_warp_sq[i];
-                    total_dot += s_warp_dot[i];
-                }
-                const float inv_rms = rsqrtf(total_sq / static_cast<float>(hidden_dim) + eps);
-                const float alpha = total_dot * inv_rms;
-                s_alpha[s] = alpha;
-                if (s == 0u) {
-                    online_max = alpha;
-                    online_sum = 1.0f;
-                } else {
-                    const float next_max = fmaxf(online_max, alpha);
-                    online_sum = online_sum * expf(online_max - next_max)
-                        + expf(alpha - next_max);
-                    online_max = next_max;
-                }
+            } else if (tid < 32u) {
+                s_red_sq[s][tid] = sum_sq;
+                s_red_dot[s][tid] = raw_dot;
             }
         }
-        __syncthreads();
+    } else {
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            const __nv_bfloat16* x = s_ptrs[s];
+            float sum_sq = 0.0f;
+            float raw_dot = 0.0f;
+            for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
+                const float xv = __bfloat162float(__ldg(x + d));
+                const float qv = __bfloat162float(q_src[d]);
+                sum_sq += xv * xv;
+                raw_dot += xv * qv;
+            }
+            if ((blockDim.x & 31u) == 0u) {
+                sum_sq = attn_res_warp_reduce_sum(sum_sq);
+                raw_dot = attn_res_warp_reduce_sum(raw_dot);
+                if (lane_id == 0u) {
+                    s_red_sq[s][warp_id] = sum_sq;
+                    s_red_dot[s][warp_id] = raw_dot;
+                }
+            } else if (tid < 32u) {
+                s_red_sq[s][tid] = sum_sq;
+                s_red_dot[s][tid] = raw_dot;
+            }
+        }
     }
 
-    if (tid == 0u) {
-        s_max_alpha = online_max;
-        s_inv_denom = 1.0f / online_sum;
-    }
-    __syncthreads();
+    attn_res_finalize_softmax_from_smem(
+        s_red_sq, s_red_dot, s_weights, num_sources, active_red_warps, hidden_dim, eps);
 
-    if (tid < num_sources) {
-        s_weights[tid] = expf(s_alpha[tid] - s_max_alpha) * s_inv_denom;
-    }
-    __syncthreads();
+    if (align_mode == 2) {
+        const unsigned int vec8_dim = hidden_dim >> 3;
+        const unsigned int vec8_elems = vec8_dim << 3;
+        uint4* out128 = reinterpret_cast<uint4*>(out);
 
-    if (use_vec2) {
-        unsigned int* out32 = reinterpret_cast<unsigned int*>(out);
-        for (unsigned int i = tid; i < half_dim; i += blockDim.x) {
-            float acc0 = 0.0f;
-            float acc1 = 0.0f;
+        for (unsigned int i = tid; i < vec8_dim; i += blockDim.x) {
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
+            #pragma unroll 4
             for (unsigned int s = 0u; s < num_sources; ++s) {
-                const unsigned int* x32 = reinterpret_cast<const unsigned int*>(s_ptrs[s]);
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(s_ptrs[s]) + i);
+                const float w = s_weights[s];
+                float v0, v1, v2, v3, v4, v5, v6, v7;
+                attn_res_unpack_bf16x2(xv.x, v0, v1);
+                attn_res_unpack_bf16x2(xv.y, v2, v3);
+                attn_res_unpack_bf16x2(xv.z, v4, v5);
+                attn_res_unpack_bf16x2(xv.w, v6, v7);
+                acc0 += w * v0;
+                acc1 += w * v1;
+                acc2 += w * v2;
+                acc3 += w * v3;
+                acc4 += w * v4;
+                acc5 += w * v5;
+                acc6 += w * v6;
+                acc7 += w * v7;
+            }
+            uint4 ov;
+            ov.x = attn_res_pack_bf16x2(acc0, acc1);
+            ov.y = attn_res_pack_bf16x2(acc2, acc3);
+            ov.z = attn_res_pack_bf16x2(acc4, acc5);
+            ov.w = attn_res_pack_bf16x2(acc6, acc7);
+            out128[i] = ov;
+        }
+        for (unsigned int d = vec8_elems + tid; d < hidden_dim; d += blockDim.x) {
+            float acc = 0.0f;
+            for (unsigned int s = 0u; s < num_sources; ++s) {
+                acc += s_weights[s] * __bfloat162float(__ldg(s_ptrs[s] + d));
+            }
+            out[d] = __float2bfloat16(acc);
+        }
+    } else if (align_mode == 1) {
+        const unsigned int half_dim = hidden_dim >> 1;
+        const unsigned int half_elems = half_dim << 1;
+        unsigned int* out32 = reinterpret_cast<unsigned int*>(out);
+
+        for (unsigned int i = tid; i < half_dim; i += blockDim.x) {
+            float acc0 = 0.0f, acc1 = 0.0f;
+            #pragma unroll 4
+            for (unsigned int s = 0u; s < num_sources; ++s) {
                 float v0, v1;
-                attn_res_unpack_bf16x2(x32[i], v0, v1);
+                attn_res_unpack_bf16x2(
+                    __ldg(reinterpret_cast<const unsigned int*>(s_ptrs[s]) + i), v0, v1);
                 const float w = s_weights[s];
                 acc0 += w * v0;
                 acc1 += w * v1;
             }
             out32[i] = attn_res_pack_bf16x2(acc0, acc1);
         }
-        if ((hidden_dim & 1u) != 0u && tid == 0u) {
+        for (unsigned int d = half_elems + tid; d < hidden_dim; d += blockDim.x) {
             float acc = 0.0f;
             for (unsigned int s = 0u; s < num_sources; ++s) {
-                acc += s_weights[s] * __bfloat162float(s_ptrs[s][hidden_dim - 1u]);
+                acc += s_weights[s] * __bfloat162float(__ldg(s_ptrs[s] + d));
             }
-            out[hidden_dim - 1u] = __float2bfloat16(acc);
+            out[d] = __float2bfloat16(acc);
         }
     } else {
         for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
             float acc = 0.0f;
             for (unsigned int s = 0u; s < num_sources; ++s) {
-                acc += s_weights[s] * __bfloat162float(s_ptrs[s][d]);
+                acc += s_weights[s] * __bfloat162float(__ldg(s_ptrs[s] + d));
             }
             out[d] = __float2bfloat16(acc);
         }
@@ -253,7 +492,7 @@ extern "C" __global__ void atlas_attn_res_read_bf16(
 //
 // Grid:  (rows, 1, 1)
 // Block: (block_x, 1, 1) where `block_x` is a multiple of 32 in [32, 1024].
-extern "C" __global__ void atlas_attn_res_read_f32(
+extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
     const float* const* __restrict__ source_ptrs,
     const float* __restrict__ scaled_query,
     float* __restrict__ output,
@@ -270,128 +509,141 @@ extern "C" __global__ void atlas_attn_res_read_f32(
     }
 
     __shared__ const float* s_ptrs[ATLAS_ATTN_RES_MAX_SOURCES];
-    __shared__ float s_alpha[ATLAS_ATTN_RES_MAX_SOURCES];
     __shared__ float s_weights[ATLAS_ATTN_RES_MAX_SOURCES];
-    __shared__ float s_warp_sq[32];
-    __shared__ float s_warp_dot[32];
-    __shared__ float s_max_alpha;
-    __shared__ float s_inv_denom;
+    __shared__ float s_red_sq[ATLAS_ATTN_RES_MAX_SOURCES][33];
+    __shared__ float s_red_dot[ATLAS_ATTN_RES_MAX_SOURCES][33];
+    __shared__ int s_aligned16;
 
     const unsigned long long row_off =
         static_cast<unsigned long long>(row) * static_cast<unsigned long long>(hidden_dim);
     float* out = output + row_off;
 
-    if (tid < num_sources) {
-        s_ptrs[tid] = source_ptrs[tid] + row_off;
+    if (blockDim.x >= 32u) {
+        if (tid < 32u) {
+            unsigned long long addr_bits = 0ull;
+            if (tid < num_sources) {
+                const float* p = source_ptrs[tid] + row_off;
+                s_ptrs[tid] = p;
+                addr_bits = reinterpret_cast<unsigned long long>(p);
+            }
+            const int unaligned16 = __any_sync(0xFFFFFFFFu, (addr_bits & 15ull) != 0ull);
+            if (tid == 0u) {
+                const unsigned long long qo_bits =
+                    reinterpret_cast<unsigned long long>(scaled_query)
+                    | reinterpret_cast<unsigned long long>(out);
+                s_aligned16 = (!unaligned16 && ((qo_bits & 15ull) == 0ull)) ? 1 : 0;
+            }
+        }
+    } else if (tid == 0u) {
+        unsigned long long all_bits =
+            reinterpret_cast<unsigned long long>(scaled_query)
+            | reinterpret_cast<unsigned long long>(out);
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            const float* p = source_ptrs[s] + row_off;
+            s_ptrs[s] = p;
+            all_bits |= reinterpret_cast<unsigned long long>(p);
+        }
+        s_aligned16 = ((all_bits & 15ull) == 0ull) ? 1 : 0;
     }
     __syncthreads();
 
     const unsigned int warp_id = tid >> 5;
     const unsigned int lane_id = tid & 31u;
-    const unsigned int num_warps = (blockDim.x + 31u) >> 5;
 
-    float online_max = 0.0f;
-    float online_sum = 0.0f;
+    if (s_aligned16 != 0) {
+        const unsigned int vec4_dim = hidden_dim >> 2;
+        const unsigned int vec4_elems = vec4_dim << 2;
+        const float4* q128 = reinterpret_cast<const float4*>(scaled_query);
 
-    for (unsigned int s = 0u; s < num_sources; ++s) {
-        const float* x = s_ptrs[s];
-        float sum_sq = 0.0f;
-        float raw_dot = 0.0f;
-        for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
-            const float xv = x[d];
-            const float qv = scaled_query[d];
-            sum_sq += xv * xv;
-            raw_dot += xv * qv;
-        }
-
-        if (blockDim.x >= 32u) {
-            sum_sq = attn_res_warp_reduce_sum(sum_sq);
-            raw_dot = attn_res_warp_reduce_sum(raw_dot);
-            if (num_warps > 1u) {
-                if (lane_id == 0u) {
-                    s_warp_sq[warp_id] = sum_sq;
-                    s_warp_dot[warp_id] = raw_dot;
-                }
-                __syncthreads();
-                if (warp_id == 0u) {
-                    float w_sq = (lane_id < num_warps) ? s_warp_sq[lane_id] : 0.0f;
-                    float w_dot = (lane_id < num_warps) ? s_warp_dot[lane_id] : 0.0f;
-                    w_sq = attn_res_warp_reduce_sum(w_sq);
-                    w_dot = attn_res_warp_reduce_sum(w_dot);
-                    if (lane_id == 0u) {
-                        const float inv_rms = rsqrtf(w_sq / static_cast<float>(hidden_dim) + eps);
-                        const float alpha = w_dot * inv_rms;
-                        s_alpha[s] = alpha;
-                        if (s == 0u) {
-                            online_max = alpha;
-                            online_sum = 1.0f;
-                        } else {
-                            const float next_max = fmaxf(online_max, alpha);
-                            online_sum = online_sum * expf(online_max - next_max)
-                                + expf(alpha - next_max);
-                            online_max = next_max;
-                        }
-                    }
-                }
-            } else if (tid == 0u) {
-                const float inv_rms = rsqrtf(sum_sq / static_cast<float>(hidden_dim) + eps);
-                const float alpha = raw_dot * inv_rms;
-                s_alpha[s] = alpha;
-                if (s == 0u) {
-                    online_max = alpha;
-                    online_sum = 1.0f;
-                } else {
-                    const float next_max = fmaxf(online_max, alpha);
-                    online_sum = online_sum * expf(online_max - next_max)
-                        + expf(alpha - next_max);
-                    online_max = next_max;
-                }
-            }
-        } else {
-            s_warp_sq[tid] = sum_sq;
-            s_warp_dot[tid] = raw_dot;
-            __syncthreads();
-            if (tid == 0u) {
-                float total_sq = 0.0f;
-                float total_dot = 0.0f;
-                for (unsigned int i = 0u; i < blockDim.x; ++i) {
-                    total_sq += s_warp_sq[i];
-                    total_dot += s_warp_dot[i];
-                }
-                const float inv_rms = rsqrtf(total_sq / static_cast<float>(hidden_dim) + eps);
-                const float alpha = total_dot * inv_rms;
-                s_alpha[s] = alpha;
-                if (s == 0u) {
-                    online_max = alpha;
-                    online_sum = 1.0f;
-                } else {
-                    const float next_max = fmaxf(online_max, alpha);
-                    online_sum = online_sum * expf(online_max - next_max)
-                        + expf(alpha - next_max);
-                    online_max = next_max;
-                }
-            }
-        }
-        __syncthreads();
-    }
-
-    if (tid == 0u) {
-        s_max_alpha = online_max;
-        s_inv_denom = 1.0f / online_sum;
-    }
-    __syncthreads();
-
-    if (tid < num_sources) {
-        s_weights[tid] = expf(s_alpha[tid] - s_max_alpha) * s_inv_denom;
-    }
-    __syncthreads();
-
-    for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
-        float acc = 0.0f;
         for (unsigned int s = 0u; s < num_sources; ++s) {
-            acc += s_weights[s] * s_ptrs[s][d];
+            const float4* x128 = reinterpret_cast<const float4*>(s_ptrs[s]);
+            float sum_sq = 0.0f;
+            float raw_dot = 0.0f;
+            for (unsigned int i = tid; i < vec4_dim; i += blockDim.x) {
+                const float4 qv = __ldg(q128 + i);
+                const float4 xv = __ldg(x128 + i);
+                sum_sq += xv.x * xv.x + xv.y * xv.y + xv.z * xv.z + xv.w * xv.w;
+                raw_dot += xv.x * qv.x + xv.y * qv.y + xv.z * qv.z + xv.w * qv.w;
+            }
+            for (unsigned int d = vec4_elems + tid; d < hidden_dim; d += blockDim.x) {
+                const float xv = __ldg(s_ptrs[s] + d);
+                const float qv = __ldg(scaled_query + d);
+                sum_sq += xv * xv;
+                raw_dot += xv * qv;
+            }
+            if ((blockDim.x & 31u) == 0u) {
+                sum_sq = attn_res_warp_reduce_sum(sum_sq);
+                raw_dot = attn_res_warp_reduce_sum(raw_dot);
+                if (lane_id == 0u) {
+                    s_red_sq[s][warp_id] = sum_sq;
+                    s_red_dot[s][warp_id] = raw_dot;
+                }
+            } else if (tid < 32u) {
+                s_red_sq[s][tid] = sum_sq;
+                s_red_dot[s][tid] = raw_dot;
+            }
         }
-        out[d] = acc;
+    } else {
+        for (unsigned int s = 0u; s < num_sources; ++s) {
+            const float* x = s_ptrs[s];
+            float sum_sq = 0.0f;
+            float raw_dot = 0.0f;
+            for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
+                const float xv = __ldg(x + d);
+                const float qv = __ldg(scaled_query + d);
+                sum_sq += xv * xv;
+                raw_dot += xv * qv;
+            }
+            if ((blockDim.x & 31u) == 0u) {
+                sum_sq = attn_res_warp_reduce_sum(sum_sq);
+                raw_dot = attn_res_warp_reduce_sum(raw_dot);
+                if (lane_id == 0u) {
+                    s_red_sq[s][warp_id] = sum_sq;
+                    s_red_dot[s][warp_id] = raw_dot;
+                }
+            } else if (tid < 32u) {
+                s_red_sq[s][tid] = sum_sq;
+                s_red_dot[s][tid] = raw_dot;
+            }
+        }
+    }
+
+    attn_res_finalize_softmax_from_smem(
+        s_red_sq, s_red_dot, s_weights, num_sources, (blockDim.x + 31u) >> 5, hidden_dim, eps);
+
+    if (s_aligned16 != 0) {
+        const unsigned int vec4_dim = hidden_dim >> 2;
+        const unsigned int vec4_elems = vec4_dim << 2;
+        float4* out128 = reinterpret_cast<float4*>(out);
+
+        for (unsigned int i = tid; i < vec4_dim; i += blockDim.x) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            #pragma unroll 4
+            for (unsigned int s = 0u; s < num_sources; ++s) {
+                const float4 xv = __ldg(reinterpret_cast<const float4*>(s_ptrs[s]) + i);
+                const float w = s_weights[s];
+                acc.x += w * xv.x;
+                acc.y += w * xv.y;
+                acc.z += w * xv.z;
+                acc.w += w * xv.w;
+            }
+            out128[i] = acc;
+        }
+        for (unsigned int d = vec4_elems + tid; d < hidden_dim; d += blockDim.x) {
+            float acc = 0.0f;
+            for (unsigned int s = 0u; s < num_sources; ++s) {
+                acc += s_weights[s] * __ldg(s_ptrs[s] + d);
+            }
+            out[d] = acc;
+        }
+    } else {
+        for (unsigned int d = tid; d < hidden_dim; d += blockDim.x) {
+            float acc = 0.0f;
+            for (unsigned int s = 0u; s < num_sources; ++s) {
+                acc += s_weights[s] * __ldg(s_ptrs[s] + d);
+            }
+            out[d] = acc;
+        }
     }
 }
 
