@@ -18,7 +18,7 @@
 # ── Build stage (linux/arm64, CUDA 13.0 devel) ───────────────────
 # Pinned to CUDA 13.0.0 (PTX ISA 9.0) so embedded PTX fallbacks load cleanly on
 # stock DGX OS / Driver 580.x hosts (CUDA 13.5+ emits PTX ISA 9.2, which 580.x rejects).
-FROM --platform=linux/arm64 nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d AS builder
+FROM --platform=linux/arm64 nvidia/cuda:13.5.0-devel-ubuntu24.04@sha256:d3fa71793540a2b76ab227ee00016e754da2758b7a51b49bc8a72543af5a8bc2 AS builder
 
 ARG FLUX_TARGET_HW=gb10
 ARG FLUX_TARGET_MODEL=*
@@ -92,7 +92,7 @@ RUN --mount=type=cache,id=flux-cargo-registry-arm64,target=/usr/local/cargo/regi
     cp /build/target/release/spark /out/spark
 
 # ── Runtime stage (linux/arm64, CUDA 13.0 runtime) ───────────────
-FROM --platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
+FROM --platform=linux/arm64 nvidia/cuda:13.5.0-runtime-ubuntu24.04@sha256:ba4d4e8475ced890fb26f9661daf8dae7cce9827613682eb8b8379c5ecd94eba
 
 ARG FLUX_TARGET_HW=gb10
 ARG FLUX_ENGINE_VERSION=1.3.0
