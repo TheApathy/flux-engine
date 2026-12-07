@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Quantization helpers (NVFP4, FP8, W4A16).
+//! Quantization helpers (NVFP4, FP8, W4A16, DFloat4, E8-NVFP4).
 //!
 //! Scaffolding crate that names the quant formats Atlas supports and
 //! exposes type-level descriptors (e.g. group sizes, scale dtypes).
@@ -10,7 +10,11 @@
 
 #![deny(clippy::all)]
 
+pub mod dfloat4;
+pub mod e8_nvfp4;
+pub mod fluxquant4_zero_prune;
 pub mod fp8;
 pub mod nvfp4;
+pub mod sparse_nvfp4_eora;
 pub mod swiglu_gauge;
 pub mod traits;
