@@ -43,7 +43,7 @@ jobs:
       id-token: write
     steps:
       - name: Harden runner (eBPF egress block — Anthropic + GitHub + Ubuntu apt only)
-        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: block
           allowed-endpoints: >
@@ -91,7 +91,7 @@ jobs:
 
       - name: Run Claude Code (Read-Only Opus Audit)
         if: steps.auth.outputs.configured == 'true'
-        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1.0.292
+        uses: anthropics/claude-code-action@8691f69327002595490e21392d8cf8d0308763df # v1.0.294
         env:
           CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1"
           DISABLE_TELEMETRY: "1"
