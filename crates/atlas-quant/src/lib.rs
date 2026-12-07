@@ -12,4 +12,5 @@
 
 pub mod fp8;
 pub mod nvfp4;
+pub mod swiglu_gauge;
 pub mod traits;
