@@ -175,7 +175,6 @@ impl TransformerModel {
                 && has_ssm
                 && !seq.collect_prompt_logprobs
                 && self.loop_runtime.is_none()
-                && !self.mtp_lastk_capture_active()
                 && prefix_match.matched_tokens == total
                 && prefix_match.ssm_snapshot_tokens == total
                 && prefix_match.ssm_snapshot.is_some_and(|snap_id| {

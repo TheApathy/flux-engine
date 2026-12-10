@@ -1599,7 +1599,8 @@ pub fn build_model(
             } else {
                 0
             };
-            let (guard_mem_available, safety_floor_bytes) = kv_pool_memory_guard(
+            let floor_override = startup_ledger::floor_override_selected();
+            let (guard_mem_available, safety_floor_bytes) = kv_pool_memory_guard_with_override(
                 is_unified_memory,
                 actual_free,
                 total_vram,
@@ -1607,6 +1608,7 @@ pub fn build_model(
                     .then(startup_ledger::mem_available_bytes)
                     .flatten(),
                 declared_floor,
+                floor_override,
             );
             let aux_block_bytes = qwen4_qsa_auxiliary_block_bytes(&config, &kv_config)?;
             let step6_reserve_bytes =
@@ -2495,6 +2497,7 @@ mod tests {
 }
 
 const UMA_PREFIX_KV_SAFETY_FLOOR_BYTES: usize = 16 * 1024 * 1024 * 1024;
+const UMA_PREFIX_KV_MIN_OVERRIDE_FLOOR_BYTES: usize = 6 * 1024 * 1024 * 1024;
 const DISCRETE_PREFIX_KV_MAX_RESERVE_BYTES: usize = 1024 * 1024 * 1024;
 const KV_POOL_UNCAPPED_ENV: &str = "FLUX_KV_POOL_UNCAPPED";
 const KV_MAX_TOKENS_ENV: &str = "FLUX_KV_MAX_TOKENS";
@@ -2503,10 +2506,34 @@ const KV_MAX_TOKENS_ENV: &str = "FLUX_KV_MAX_TOKENS";
 ///
 /// - On UMA (`is_unified_memory == true`, e.g. GB10): preserves the 16 GiB
 ///   `UMA_PREFIX_KV_SAFETY_FLOOR_BYTES` (or higher declared floor) checked against
-///   host `/proc/meminfo` `MemAvailable`.
+///   host `/proc/meminfo` `MemAvailable`, unless `floor_override` is explicitly
+///   enabled (`ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1`), in which case the declared
+///   floor is honored down to `UMA_PREFIX_KV_MIN_OVERRIDE_FLOOR_BYTES` (6 GiB).
 /// - On discrete GPUs (`is_unified_memory == false`): sizes the prefix/KV pool
 ///   directly from GPU VRAM (`actual_free_vram`) minus a discrete VRAM reserve of
 ///   `min(1 GiB, total_vram / 16)`.
+fn kv_pool_memory_guard_with_override(
+    is_unified_memory: bool,
+    actual_free_vram: usize,
+    total_vram: usize,
+    host_mem_available: Option<usize>,
+    declared_uma_floor: usize,
+    floor_override: bool,
+) -> (Option<usize>, usize) {
+    if is_unified_memory {
+        let floor = if floor_override && declared_uma_floor > 0 {
+            declared_uma_floor.max(UMA_PREFIX_KV_MIN_OVERRIDE_FLOOR_BYTES)
+        } else {
+            UMA_PREFIX_KV_SAFETY_FLOOR_BYTES.max(declared_uma_floor)
+        };
+        (host_mem_available, floor)
+    } else {
+        let discrete_reserve = DISCRETE_PREFIX_KV_MAX_RESERVE_BYTES.min(total_vram / 16);
+        (Some(actual_free_vram), discrete_reserve)
+    }
+}
+
+#[cfg(test)]
 fn kv_pool_memory_guard(
     is_unified_memory: bool,
     actual_free_vram: usize,
@@ -2514,15 +2541,14 @@ fn kv_pool_memory_guard(
     host_mem_available: Option<usize>,
     declared_uma_floor: usize,
 ) -> (Option<usize>, usize) {
-    if is_unified_memory {
-        (
-            host_mem_available,
-            UMA_PREFIX_KV_SAFETY_FLOOR_BYTES.max(declared_uma_floor),
-        )
-    } else {
-        let discrete_reserve = DISCRETE_PREFIX_KV_MAX_RESERVE_BYTES.min(total_vram / 16);
-        (Some(actual_free_vram), discrete_reserve)
-    }
+    kv_pool_memory_guard_with_override(
+        is_unified_memory,
+        actual_free_vram,
+        total_vram,
+        host_mem_available,
+        declared_uma_floor,
+        false,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2918,6 +2944,39 @@ mod kv_pool_sizing_tests {
         assert_eq!(
             kv_pool_memory_guard(true, 40 * GIB, 128 * GIB, Some(64 * GIB), 20 * GIB),
             (Some(64 * GIB), 20 * GIB)
+        );
+    }
+
+    #[test]
+    fn uma_floor_override_honors_declared_floor_with_6gib_minimum() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        assert_eq!(
+            kv_pool_memory_guard_with_override(
+                true,
+                22 * GIB,
+                128 * GIB,
+                Some(22 * GIB),
+                6_656 * MIB,
+                true,
+            ),
+            (Some(22 * GIB), 6_656 * MIB)
+        );
+        assert_eq!(
+            kv_pool_memory_guard_with_override(
+                true,
+                22 * GIB,
+                128 * GIB,
+                Some(22 * GIB),
+                2 * GIB,
+                true,
+            ),
+            (Some(22 * GIB), UMA_PREFIX_KV_MIN_OVERRIDE_FLOOR_BYTES)
+        );
+        assert_eq!(
+            kv_pool_memory_guard_with_override(true, 22 * GIB, 128 * GIB, Some(22 * GIB), 0, true),
+            (Some(22 * GIB), UMA_PREFIX_KV_SAFETY_FLOOR_BYTES)
         );
     }
 

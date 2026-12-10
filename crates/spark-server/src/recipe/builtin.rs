@@ -47,6 +47,14 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/qwen3.8-flash-next-native-mtp-safe-local.yaml"),
     ),
     (
+        "qwen3.8/qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local",
+        include_str!("builtin/qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local.yaml"),
+    ),
+    (
+        "qwen4/qwen4-35b-a3b-qtip-dspark16-local",
+        include_str!("builtin/qwen4-35b-a3b-qtip-dspark16-local.yaml"),
+    ),
+    (
         "glm5.3/glm-5.3-flash-exl3-local",
         include_str!("builtin/glm-5.3-flash-exl3-local.yaml"),
     ),
@@ -152,6 +160,11 @@ mod tests {
                 "Qwen3.8-Flash-Next-NVFP4-Offload",
                 Some("qwen3.8-flash-next"),
             ),
+            (
+                "Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid",
+                Some("qwen3.8-flash-next"),
+            ),
+            ("Qwen4-35B-A3B-NVFP4-Hybrid", Some("qwen4-35b-a3b")),
             ("AEON-Q36-27B-Full", Some("qwen3.6-27b")),
             ("GLM-5.3-Flash-exl3-2.05bpw", None),
             ("GLM-5.3-Flash-FQ4", None),

@@ -56,6 +56,7 @@ impl TransformerModel {
                         self.gpu.as_ref(),
                         stream,
                     )? {
+                        seq.mtp_lastk_host_filled = 0;
                         self.advance_dflash_marconi_skip(seq, chunk_start + chunk_len)?;
                         seq.tokens
                             .extend_from_slice(&tokens[chunk_start..chunk_start + chunk_len]);

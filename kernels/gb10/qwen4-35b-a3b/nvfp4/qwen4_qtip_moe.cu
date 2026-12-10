@@ -11,8 +11,10 @@
 // Exported entry points:
 //   - `qwen4_qtip_had64_prerot_k2048`         — Exact Sylvester Had-64 + per-token FP16 scaling (`K=2048`)
 //   - `qwen4_qtip_build_buckets`              — Zero-sync 1-CTA bucketer (`indices_dev`, `weights_dev`) + optional `pf_tiles` & `inter_amax` zeroing
+//   - `qwen4_qtip_prerot_and_buckets`         — Fused concurrent Had-64 pre-rotation (`blockIdx.x >= 1`) + 1-CTA bucketer (`blockIdx.x == 0`)
 //   - `qwen4_qtip_buckets_from_offsets`       — Zero-sync 1-CTA bucketer from `moe_sort_by_expert`'s `expert_offsets`
 //   - `qwen4_qtip_reduce_slots8_bf16`         — Vectorized 128-bit weighted 8-slot BF16 reduction (`[M, 8, 2048] -> [M, 2048]`)
+//   - `qwen4_qtip_reduce_slots8_blend_bf16`   — Fused 8-slot BF16 reduction + sigmoid-gated shared-expert blend (`[M, 8, 2048] + [M, 2048] -> [M, 2048]`)
 //   - `qwen4_qtip_stage1_b{4,5,6,7}_m{8,16,24,32}`   — Small-M (`M=1..=64`) W13 + SwiGLU (`cnt==1` warp-dot + TC `mma.m16n8k16`)
 //   - `qwen4_qtip_stage2_b{4,5,6,7}_m{8,16,24,32}`   — Small-M (`M=1..=64`) W2 + in-warp Had-64 (`cnt==1` warp-dot + TC `mma.m16n8k16`)
 //   - `qwen4_qtip_stage1_pf64_8w_b{4,5,6,7}`         — Prefill (`M=65..=8192`) 8-warp `PF64_8W` W13 + fused in-SMEM FP16 Had-64
@@ -327,14 +329,6 @@ __device__ __forceinline__ void stage1_tc_body(
     int I_r,
     int n_blks
 ) {
-    const int tid = threadIdx.x;
-    const int kwid = tid >> 5;
-    const int lane = tid & 31;
-
-    __shared__ uint32_t sLUT[256];
-    sLUT[tid] = d_lut256[tid];
-    sLUT[tid + 128] = d_lut256[tid + 128];
-
     const int aidx = blockIdx.y;
     if (aidx >= qtip_ld_cg_i32(num_active)) return;
     const int e = qtip_ld_cg_i32(active_exps + aidx);
@@ -343,6 +337,14 @@ __device__ __forceinline__ void stage1_tc_body(
     if (c0_start >= cnt) return;
     const int off_base = qtip_ld_cg_i32(active_offsets + aidx);
     const int n_blk = blockIdx.x;
+
+    const int tid = threadIdx.x;
+    const int kwid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ uint32_t sLUT[256];
+    sLUT[tid] = d_lut256[tid];
+    sLUT[tid + 128] = d_lut256[tid + 128];
 
     constexpr int U4_PAIR = 2 * BITS_X2;
     constexpr int BURST_K = 2;
@@ -1330,21 +1332,25 @@ __device__ __forceinline__ void stage2_pf64_8w_body(
     }
 }
 
-} // namespace qwen4_qtip
+struct BuildBucketsSmem {
+    int s_cnt[256];
+    int s_off[256];
+    int s_wc[8];
+    int s_wa[8];
+    int s_nact;
+    uint16_t s_act_ids[256];
+    int s_active_exps[256];
+    int s_tier_cnt[3];
+    int s_tile_off[257];
+};
 
-// ============================================================================
-// 1. Exact Sylvester Had-64 Pre-Rotation + Per-Token FP16 Scaling (`K = 2048`)
-//    Grid: `(M, 1, 1)`, Block: `(256, 1, 1)`.
-// ============================================================================
-extern "C" __global__ __launch_bounds__(256)
-void qwen4_qtip_had64_prerot_k2048(
+__device__ __forceinline__ void had64_prerot_row_k2048(
     const __nv_bfloat16* __restrict__ X,
     __half2* __restrict__ X_had64_h2,
     float* __restrict__ X_sc,
-    int M
+    float* sw,
+    int m
 ) {
-    const int m = blockIdx.x;
-    if (m >= M) return;
     const int tid = threadIdx.x;
     const int wid = tid >> 5;
     const int lane = tid & 31;
@@ -1356,7 +1362,7 @@ void qwen4_qtip_had64_prerot_k2048(
         const int blk64 = wid * 4 + q;
         float a = __bfloat162float(row[blk64 * 64 + lane]);
         float b = __bfloat162float(row[blk64 * 64 + 32 + lane]);
-        qwen4_qtip::qtip_had64_warp(a, b, lane);
+        qtip_had64_warp(a, b, lane);
         hv[2 * q]     = a;
         hv[2 * q + 1] = b;
         am = fmaxf(am, fmaxf(fabsf(a), fabsf(b)));
@@ -1365,7 +1371,6 @@ void qwen4_qtip_had64_prerot_k2048(
     for (int o = 16; o > 0; o >>= 1) {
         am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
     }
-    __shared__ float sw[8];
     if (lane == 0) sw[wid] = am;
     __syncthreads();
     if (wid == 0) {
@@ -1394,6 +1399,182 @@ void qwen4_qtip_had64_prerot_k2048(
     }
 }
 
+__device__ __forceinline__ void build_buckets_body(
+    const uint32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_wts,
+    int32_t* __restrict__ active_exps,
+    int32_t* __restrict__ active_offsets,
+    int32_t* __restrict__ num_active_out,
+    int32_t* __restrict__ exp_counts,
+    int32_t* __restrict__ exp_toks,
+    int32_t* __restrict__ exp_slots,
+    float* __restrict__ exp_wts,
+    MoePfTile* __restrict__ pf_tiles,
+    float* __restrict__ inter_amax,
+    BuildBucketsSmem& sm,
+    int M,
+    int max_tiles,
+    int zero_amax_picks
+) {
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+    const int total = M * 8;
+
+    sm.s_cnt[tid] = 0;
+    __syncthreads();
+
+    for (int i = tid; i < total; i += 256) {
+        const int e = static_cast<int>(topk_ids[i]);
+        if (e >= 0 && e < 256) atomicAdd(&sm.s_cnt[e], 1);
+    }
+    __syncthreads();
+
+    const int cnt = sm.s_cnt[tid];
+    exp_counts[tid] = cnt;
+
+    const int act = (cnt > 0) ? 1 : 0;
+    int c_scan = cnt;
+    int a_scan = act;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int vc = __shfl_up_sync(0xffffffffu, c_scan, off);
+        const int va = __shfl_up_sync(0xffffffffu, a_scan, off);
+        if (lane >= off) { c_scan += vc; a_scan += va; }
+    }
+    if (lane == 31) { sm.s_wc[wid] = c_scan; sm.s_wa[wid] = a_scan; }
+    __syncthreads();
+
+    if (wid == 0) {
+        int wc = (lane < 8) ? sm.s_wc[lane] : 0;
+        int wa = (lane < 8) ? sm.s_wa[lane] : 0;
+        #pragma unroll
+        for (int off = 1; off < 8; off <<= 1) {
+            const int vc = __shfl_up_sync(0xffffffffu, wc, off);
+            const int va = __shfl_up_sync(0xffffffffu, wa, off);
+            if (lane >= off) { wc += vc; wa += va; }
+        }
+        if (lane < 8) { sm.s_wc[lane] = wc; sm.s_wa[lane] = wa; }
+    }
+    __syncthreads();
+
+    const int c_base = (wid > 0) ? sm.s_wc[wid - 1] : 0;
+    const int a_base = (wid > 0) ? sm.s_wa[wid - 1] : 0;
+    const int my_off = c_base + c_scan - cnt;
+    const int my_pos = a_base + a_scan - act;
+    sm.s_off[tid] = my_off;
+
+    if (tid == 255) {
+        const int na = a_base + a_scan;
+        *num_active_out = na;
+        sm.s_nact = na;
+    }
+    if (act) sm.s_act_ids[my_pos] = static_cast<uint16_t>(tid);
+    __syncthreads();
+
+    const int n_act_tot = sm.s_nact;
+    if (M >= 32 && n_act_tot > 1 && n_act_tot <= 64) {
+        if (act) {
+            int rk = 0;
+            #pragma unroll 4
+            for (int j = 0; j < n_act_tot; ++j) {
+                const int oe = static_cast<int>(sm.s_act_ids[j]);
+                const int oc = sm.s_cnt[oe];
+                if (oc > cnt || (oc == cnt && oe < tid)) ++rk;
+            }
+            active_exps[rk] = tid;
+            active_offsets[rk] = my_off;
+            sm.s_active_exps[rk] = tid;
+        }
+    } else if (M > 24) {
+        if (tid < 3) sm.s_tier_cnt[tid] = 0;
+        __syncthreads();
+        const int tier = (cnt >= 32) ? 0 : ((cnt >= 16) ? 1 : 2);
+        int t_local = 0;
+        if (act) t_local = atomicAdd(&sm.s_tier_cnt[tier], 1);
+        __syncthreads();
+        if (act) {
+            const int t_base = (tier == 0)
+                ? 0
+                : ((tier == 1) ? sm.s_tier_cnt[0] : (sm.s_tier_cnt[0] + sm.s_tier_cnt[1]));
+            const int pos_hf = t_base + t_local;
+            active_exps[pos_hf] = tid;
+            active_offsets[pos_hf] = my_off;
+            sm.s_active_exps[pos_hf] = tid;
+        }
+    } else if (act) {
+        active_exps[my_pos] = tid;
+        active_offsets[my_pos] = my_off;
+        sm.s_active_exps[my_pos] = tid;
+    }
+    __syncthreads();
+
+    for (int i = tid; i < total; i += 256) {
+        const int e = static_cast<int>(topk_ids[i]);
+        if (e >= 0 && e < 256) {
+            const int dst = atomicAdd(&sm.s_off[e], 1);
+            exp_toks[dst]  = i >> 3;
+            exp_slots[dst] = i & 7;
+            exp_wts[dst]   = topk_wts[i];
+        }
+    }
+
+    if (pf_tiles != nullptr && max_tiles > 0) {
+        int nt = 0;
+        if (tid < n_act_tot) {
+            const int ae = sm.s_active_exps[tid];
+            nt = (sm.s_cnt[ae] + 63) / 64;
+        }
+        sm.s_tile_off[tid] = nt;
+        __syncthreads();
+        if (tid == 0) {
+            int sum = 0;
+            for (int i = 0; i < 256; ++i) {
+                const int v = sm.s_tile_off[i];
+                sm.s_tile_off[i] = sum;
+                sum += v;
+            }
+            sm.s_tile_off[256] = sum;
+        }
+        __syncthreads();
+        const int base = sm.s_tile_off[tid];
+        for (int t = 0; t < nt; ++t) {
+            if (base + t < max_tiles) {
+                pf_tiles[base + t] = MoePfTile{tid, t * 64};
+            }
+        }
+        const int tot = sm.s_tile_off[256];
+        for (int idx = tot + tid; idx < max_tiles; idx += 256) {
+            pf_tiles[idx] = MoePfTile{-1, 0};
+        }
+    }
+
+    if (inter_amax != nullptr && zero_amax_picks > 0) {
+        for (int i = tid; i < zero_amax_picks; i += 256) {
+            inter_amax[i] = 0.0f;
+        }
+    }
+}
+
+} // namespace qwen4_qtip
+
+// ============================================================================
+// 1. Exact Sylvester Had-64 Pre-Rotation + Per-Token FP16 Scaling (`K = 2048`)
+//    Grid: `(M, 1, 1)`, Block: `(256, 1, 1)`.
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_qtip_had64_prerot_k2048(
+    const __nv_bfloat16* __restrict__ X,
+    __half2* __restrict__ X_had64_h2,
+    float* __restrict__ X_sc,
+    int M
+) {
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    __shared__ float sw[8];
+    qwen4_qtip::had64_prerot_row_k2048(X, X_had64_h2, X_sc, sw, m);
+}
+
 // ============================================================================
 // 2. Zero-Sync 1-CTA Bucketer (`indices_dev`, `weights_dev`) + Optional `pf_tiles`
 //    Grid: `(1, 1, 1)`, Block: `(256, 1, 1)`.
@@ -1415,152 +1596,55 @@ void qwen4_qtip_build_buckets(
     int max_tiles,
     int zero_amax_picks
 ) {
-    const int tid = threadIdx.x;
-    const int wid = tid >> 5;
-    const int lane = tid & 31;
-    const int total = M * 8;
+    __shared__ qwen4_qtip::BuildBucketsSmem sm;
+    qwen4_qtip::build_buckets_body(
+        topk_ids, topk_wts, active_exps, active_offsets, num_active_out,
+        exp_counts, exp_toks, exp_slots, exp_wts, pf_tiles, inter_amax,
+        sm, M, max_tiles, zero_amax_picks
+    );
+}
 
-    __shared__ int s_cnt[256];
-    __shared__ int s_off[256];
-    __shared__ int s_wc[8];
-    __shared__ int s_wa[8];
-    __shared__ int s_nact;
-    __shared__ uint16_t s_act_ids[256];
-    __shared__ int s_active_exps[256];
+// ============================================================================
+// 2b. Fused Concurrent Had-64 Pre-Rotation + 1-CTA Bucketer
+//     Grid: `(M + 1, 1, 1)`, Block: `(256, 1, 1)`.
+//     - `blockIdx.x == 0`: runs `build_buckets_body`
+//     - `blockIdx.x >= 1`: runs `had64_prerot_row_k2048` on row `blockIdx.x - 1`
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_qtip_prerot_and_buckets(
+    const __nv_bfloat16* __restrict__ X,
+    __half2* __restrict__ X_had64_h2,
+    float* __restrict__ X_sc,
+    const uint32_t* __restrict__ topk_ids,
+    const float* __restrict__ topk_wts,
+    int32_t* __restrict__ active_exps,
+    int32_t* __restrict__ active_offsets,
+    int32_t* __restrict__ num_active_out,
+    int32_t* __restrict__ exp_counts,
+    int32_t* __restrict__ exp_toks,
+    int32_t* __restrict__ exp_slots,
+    float* __restrict__ exp_wts,
+    qwen4_qtip::MoePfTile* __restrict__ pf_tiles,
+    float* __restrict__ inter_amax,
+    int M,
+    int max_tiles,
+    int zero_amax_picks
+) {
+    __shared__ union {
+        float sw[8];
+        qwen4_qtip::BuildBucketsSmem bkt;
+    } smem;
 
-    s_cnt[tid] = 0;
-    __syncthreads();
-
-    for (int i = tid; i < total; i += 256) {
-        const int e = static_cast<int>(topk_ids[i]);
-        if (e >= 0 && e < 256) atomicAdd(&s_cnt[e], 1);
-    }
-    __syncthreads();
-
-    const int cnt = s_cnt[tid];
-    exp_counts[tid] = cnt;
-
-    const int act = (cnt > 0) ? 1 : 0;
-    int c_scan = cnt;
-    int a_scan = act;
-    #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) {
-        const int vc = __shfl_up_sync(0xffffffffu, c_scan, off);
-        const int va = __shfl_up_sync(0xffffffffu, a_scan, off);
-        if (lane >= off) { c_scan += vc; a_scan += va; }
-    }
-    if (lane == 31) { s_wc[wid] = c_scan; s_wa[wid] = a_scan; }
-    __syncthreads();
-
-    if (wid == 0) {
-        int wc = (lane < 8) ? s_wc[lane] : 0;
-        int wa = (lane < 8) ? s_wa[lane] : 0;
-        #pragma unroll
-        for (int off = 1; off < 8; off <<= 1) {
-            const int vc = __shfl_up_sync(0xffffffffu, wc, off);
-            const int va = __shfl_up_sync(0xffffffffu, wa, off);
-            if (lane >= off) { wc += vc; wa += va; }
-        }
-        if (lane < 8) { s_wc[lane] = wc; s_wa[lane] = wa; }
-    }
-    __syncthreads();
-
-    const int c_base = (wid > 0) ? s_wc[wid - 1] : 0;
-    const int a_base = (wid > 0) ? s_wa[wid - 1] : 0;
-    const int my_off = c_base + c_scan - cnt;
-    const int my_pos = a_base + a_scan - act;
-    s_off[tid] = my_off;
-
-    if (tid == 255) {
-        const int na = a_base + a_scan;
-        *num_active_out = na;
-        s_nact = na;
-    }
-    if (act) s_act_ids[my_pos] = static_cast<uint16_t>(tid);
-    __syncthreads();
-
-    const int n_act_tot = s_nact;
-    if (M >= 32 && n_act_tot > 1 && n_act_tot <= 64) {
-        if (act) {
-            int rk = 0;
-            #pragma unroll 4
-            for (int j = 0; j < n_act_tot; ++j) {
-                const int oe = static_cast<int>(s_act_ids[j]);
-                const int oc = s_cnt[oe];
-                if (oc > cnt || (oc == cnt && oe < tid)) ++rk;
-            }
-            active_exps[rk] = tid;
-            active_offsets[rk] = my_off;
-            s_active_exps[rk] = tid;
-        }
-    } else if (M > 24) {
-        __shared__ int s_tier_cnt[3];
-        if (tid < 3) s_tier_cnt[tid] = 0;
-        __syncthreads();
-        const int tier = (cnt >= 32) ? 0 : ((cnt >= 16) ? 1 : 2);
-        int t_local = 0;
-        if (act) t_local = atomicAdd(&s_tier_cnt[tier], 1);
-        __syncthreads();
-        if (act) {
-            const int t_base = (tier == 0)
-                ? 0
-                : ((tier == 1) ? s_tier_cnt[0] : (s_tier_cnt[0] + s_tier_cnt[1]));
-            const int pos_hf = t_base + t_local;
-            active_exps[pos_hf] = tid;
-            active_offsets[pos_hf] = my_off;
-            s_active_exps[pos_hf] = tid;
-        }
-    } else if (act) {
-        active_exps[my_pos] = tid;
-        active_offsets[my_pos] = my_off;
-        s_active_exps[my_pos] = tid;
-    }
-    __syncthreads();
-
-    for (int i = tid; i < total; i += 256) {
-        const int e = static_cast<int>(topk_ids[i]);
-        if (e >= 0 && e < 256) {
-            const int dst = atomicAdd(&s_off[e], 1);
-            exp_toks[dst]  = i >> 3;
-            exp_slots[dst] = i & 7;
-            exp_wts[dst]   = topk_wts[i];
-        }
-    }
-
-    if (pf_tiles != nullptr && max_tiles > 0) {
-        int nt = 0;
-        if (tid < n_act_tot) {
-            const int ae = s_active_exps[tid];
-            nt = (s_cnt[ae] + 63) / 64;
-        }
-        __shared__ int s_tile_off[257];
-        s_tile_off[tid] = nt;
-        __syncthreads();
-        if (tid == 0) {
-            int sum = 0;
-            for (int i = 0; i < 256; ++i) {
-                const int v = s_tile_off[i];
-                s_tile_off[i] = sum;
-                sum += v;
-            }
-            s_tile_off[256] = sum;
-        }
-        __syncthreads();
-        const int base = s_tile_off[tid];
-        for (int t = 0; t < nt; ++t) {
-            if (base + t < max_tiles) {
-                pf_tiles[base + t] = qwen4_qtip::MoePfTile{tid, t * 64};
-            }
-        }
-        const int tot = s_tile_off[256];
-        for (int idx = tot + tid; idx < max_tiles; idx += 256) {
-            pf_tiles[idx] = qwen4_qtip::MoePfTile{-1, 0};
-        }
-    }
-
-    if (inter_amax != nullptr && zero_amax_picks > 0) {
-        for (int i = tid; i < zero_amax_picks; i += 256) {
-            inter_amax[i] = 0.0f;
+    if (blockIdx.x == 0) {
+        qwen4_qtip::build_buckets_body(
+            topk_ids, topk_wts, active_exps, active_offsets, num_active_out,
+            exp_counts, exp_toks, exp_slots, exp_wts, pf_tiles, inter_amax,
+            smem.bkt, M, max_tiles, zero_amax_picks
+        );
+    } else {
+        const int m = static_cast<int>(blockIdx.x) - 1;
+        if (m < M) {
+            qwen4_qtip::had64_prerot_row_k2048(X, X_had64_h2, X_sc, smem.sw, m);
         }
     }
 }
@@ -1735,6 +1819,97 @@ void qwen4_qtip_reduce_slots8_bf16(
         a4 += f2.x; a5 += f2.y;
         a6 += f3.x; a7 += f3.y;
     }
+
+    uint4 packed;
+    __nv_bfloat162* dst_b2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+    dst_b2[0] = __floats2bfloat162_rn(a0, a1);
+    dst_b2[1] = __floats2bfloat162_rn(a2, a3);
+    dst_b2[2] = __floats2bfloat162_rn(a4, a5);
+    dst_b2[3] = __floats2bfloat162_rn(a6, a7);
+    *reinterpret_cast<uint4*>(out_bf16 + static_cast<int64_t>(tok) * 2048 + tid * 8) = packed;
+}
+
+// ============================================================================
+// 4b. Fused 8-Slot BF16 Reduction + Sigmoid-Gated Shared-Expert Blend
+//     `out[tok] = sum_{s=0..7} slot_out[tok, s] + sigmoid(dot(normed[tok], gate_w)) * shared_out[tok]`
+//     Grid: `(M, 1, 1)`, Block: `(256, 1, 1)`.
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256)
+void qwen4_qtip_reduce_slots8_blend_bf16(
+    const __nv_bfloat16* __restrict__ slot_out_bf16,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const __nv_bfloat16* __restrict__ normed,
+    const __nv_bfloat16* __restrict__ gate_weight,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int M
+) {
+    const int tok = blockIdx.x;
+    if (tok >= M) return;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5;
+    const int lane = tid & 31;
+
+    __shared__ float s_dot[8];
+    float gate_scale = 1.0f;
+    if (gate_weight != nullptr) {
+        const uint4 n_raw = *reinterpret_cast<const uint4*>(normed + static_cast<int64_t>(tok) * 2048 + tid * 8);
+        const uint4 g_raw = *reinterpret_cast<const uint4*>(gate_weight + tid * 8);
+        const __nv_bfloat162* nb2 = reinterpret_cast<const __nv_bfloat162*>(&n_raw);
+        const __nv_bfloat162* gb2 = reinterpret_cast<const __nv_bfloat162*>(&g_raw);
+        float local_dot = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 nf = __bfloat1622float2(nb2[j]);
+            const float2 gf = __bfloat1622float2(gb2[j]);
+            local_dot = fmaf(nf.x, gf.x, local_dot);
+            local_dot = fmaf(nf.y, gf.y, local_dot);
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            local_dot += __shfl_xor_sync(0xffffffffu, local_dot, off);
+        }
+        if (lane == 0) s_dot[wid] = local_dot;
+        __syncthreads();
+        if (wid == 0) {
+            float v = (lane < 8) ? s_dot[lane] : 0.0f;
+            #pragma unroll
+            for (int off = 4; off > 0; off >>= 1) {
+                v += __shfl_xor_sync(0xffffffffu, v, off);
+            }
+            if (lane == 0) s_dot[0] = 1.0f / (1.0f + __expf(-v));
+        }
+        __syncthreads();
+        gate_scale = s_dot[0];
+    }
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    const int64_t tok_base = static_cast<int64_t>(tok) * 8 * 2048 + tid * 8;
+    #pragma unroll
+    for (int slt = 0; slt < 8; ++slt) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(slot_out_bf16 + tok_base + slt * 2048);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const float2 f2 = __bfloat1622float2(b2[2]);
+        const float2 f3 = __bfloat1622float2(b2[3]);
+        a0 += f0.x; a1 += f0.y;
+        a2 += f1.x; a3 += f1.y;
+        a4 += f2.x; a5 += f2.y;
+        a6 += f3.x; a7 += f3.y;
+    }
+
+    const uint4 sh_raw = *reinterpret_cast<const uint4*>(shared_out + static_cast<int64_t>(tok) * 2048 + tid * 8);
+    const __nv_bfloat162* sh_b2 = reinterpret_cast<const __nv_bfloat162*>(&sh_raw);
+    const float2 s0 = __bfloat1622float2(sh_b2[0]);
+    const float2 s1 = __bfloat1622float2(sh_b2[1]);
+    const float2 s2 = __bfloat1622float2(sh_b2[2]);
+    const float2 s3 = __bfloat1622float2(sh_b2[3]);
+    a0 = fmaf(gate_scale, s0.x, a0); a1 = fmaf(gate_scale, s0.y, a1);
+    a2 = fmaf(gate_scale, s1.x, a2); a3 = fmaf(gate_scale, s1.y, a3);
+    a4 = fmaf(gate_scale, s2.x, a4); a5 = fmaf(gate_scale, s2.y, a5);
+    a6 = fmaf(gate_scale, s3.x, a6); a7 = fmaf(gate_scale, s3.y, a7);
 
     uint4 packed;
     __nv_bfloat162* dst_b2 = reinterpret_cast<__nv_bfloat162*>(&packed);

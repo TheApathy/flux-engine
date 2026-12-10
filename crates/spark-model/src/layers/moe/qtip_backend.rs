@@ -421,9 +421,12 @@ pub(crate) struct QtipQwen4RoutedExperts {
 #[derive(Clone, Copy)]
 struct QtipQwen4Kernels {
     had64_prerot_k2048: KernelHandle,
+    #[allow(dead_code)]
     build_buckets: KernelHandle,
+    prerot_and_buckets: KernelHandle,
     buckets_from_offsets: KernelHandle,
     reduce_slots8_bf16: KernelHandle,
+    reduce_slots8_blend_bf16: KernelHandle,
     /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
     stage1_small: [[KernelHandle; 4]; 4],
     /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
@@ -614,8 +617,10 @@ pub(crate) fn ensure_qtip_runtime_ready(
     let kernels = QtipQwen4Kernels {
         had64_prerot_k2048: req("qwen4_qtip_had64_prerot_k2048")?,
         build_buckets: req("qwen4_qtip_build_buckets")?,
+        prerot_and_buckets: req("qwen4_qtip_prerot_and_buckets")?,
         buckets_from_offsets: req("qwen4_qtip_buckets_from_offsets")?,
         reduce_slots8_bf16: req("qwen4_qtip_reduce_slots8_bf16")?,
+        reduce_slots8_blend_bf16: req("qwen4_qtip_reduce_slots8_blend_bf16")?,
         stage1_small,
         stage2_small,
         stage1_pf64_8w,
@@ -946,7 +951,25 @@ impl MoeLayer {
         )
     }
 
-    /// Launches Had-64 input rotation + QTIP Stage 1 (`W13`) + Stage 2 (`W2`).
+    /// Launches standalone Had-64 input pre-rotation (`K = 2048`) into `rt.x_had_h2()`.
+    fn launch_qtip_had64_prerot(
+        rt: &QtipRuntimeState,
+        input: DevicePtr,
+        rows: usize,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        KernelLaunch::new(gpu, rt.kernels.had64_prerot_k2048)
+            .grid([rows as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(input)
+            .arg_ptr(rt.x_had_h2())
+            .arg_ptr(rt.x_had_sc())
+            .arg_i32(rows as i32)
+            .launch(stream)
+    }
+
+    /// Launches QTIP Stage 1 (`W13`) + Stage 2 (`W2`) using pre-rotated inputs in `rt.x_had_h2()`.
     ///
     /// - For `rows <= 64`: dispatches the fast small-M `M_TILE in {8, 16, 24, 32}` kernels
     ///   (`cnt == 1` warp-dot + TC `mma.m16n8k16`) using FP32 `inter_f32` + `inter_amax`.
@@ -956,10 +979,9 @@ impl MoeLayer {
     ///   to `out_bf16[(off_base + c) * 2048 + h]` (prefill ABI). Otherwise, Stage 2 multiplies by
     ///   `exp_wts` and scatters to `out_bf16[(tok * 8 + slt) * 2048 + h]` (decode/verify ABI).
     #[allow(clippy::too_many_arguments)]
-    fn launch_qtip_stages(
+    fn launch_qtip_gemms(
         qtip: &QtipQwen4RoutedExperts,
         rt: &QtipRuntimeState,
-        input: DevicePtr,
         exp_toks: DevicePtr,
         exp_slots_opt: DevicePtr,
         exp_wts_opt: DevicePtr,
@@ -974,16 +996,6 @@ impl MoeLayer {
         let w2_bi = bits_x2_table_index(qtip.w2_bits_x2)?;
         let inter_i32 = qtip.inter_size as i32;
         let n_blks_i32 = (qtip.inter_size / 16) as i32;
-
-        // 1. Exact Sylvester Had-64 input pre-rotation + per-token FP16 scale (`K = 2048`).
-        KernelLaunch::new(gpu, rt.kernels.had64_prerot_k2048)
-            .grid([rows as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(input)
-            .arg_ptr(rt.x_had_h2())
-            .arg_ptr(rt.x_had_sc())
-            .arg_i32(rows as i32)
-            .launch(stream)?;
 
         if rows <= QTIP_SMALL_M_MAX_ROWS {
             ensure!(
@@ -1162,10 +1174,10 @@ impl MoeLayer {
             .arg_i32(zero_amax_picks)
             .launch(stream)?;
 
-        Self::launch_qtip_stages(
+        Self::launch_qtip_had64_prerot(&rt, input, rows, ctx.gpu, stream)?;
+        Self::launch_qtip_gemms(
             qtip,
             &rt,
-            input,
             sorted_token_ids,
             DevicePtr::NULL,
             DevicePtr::NULL,
@@ -1264,11 +1276,14 @@ impl MoeLayer {
         };
         let zero_amax_picks = if is_small_m { picks as i32 } else { 0i32 };
 
-        // 1. Zero-sync 1-CTA bucketing (`indices_dev`, `weights_dev` -> active experts, CSR buckets,
-        //    and optional `PF64` tile list / zeroed `inter_amax`).
-        KernelLaunch::new(ctx.gpu, rt.kernels.build_buckets)
-            .grid([1, 1, 1])
+        // 1. Fused concurrent Had-64 pre-rotation (`blockIdx.x >= 1`) + 1-CTA bucketing
+        //    (`blockIdx.x == 0`) in one launch so the 1-CTA bucketer overlaps with Had-64.
+        KernelLaunch::new(ctx.gpu, rt.kernels.prerot_and_buckets)
+            .grid([(rows + 1) as u32, 1, 1])
             .block([256, 1, 1])
+            .arg_ptr(input)
+            .arg_ptr(rt.x_had_h2())
+            .arg_ptr(rt.x_had_sc())
             .arg_ptr(indices_dev)
             .arg_ptr(weights_dev)
             .arg_ptr(rt.active_exps())
@@ -1293,12 +1308,11 @@ impl MoeLayer {
             .arg_i32(zero_amax_picks)
             .launch(stream)?;
 
-        // 2. QTIP routed expert GEMMs (`Had-64 -> W13 + SwiGLU -> W2` into pre-weighted slots).
+        // 2. QTIP routed expert GEMMs (`W13 + SwiGLU -> W2` into pre-weighted slots).
         let slot_out_bf16 = ctx.buffers.expert_down_out();
-        Self::launch_qtip_stages(
+        Self::launch_qtip_gemms(
             qtip,
             &rt,
-            input,
             rt.exp_toks(),
             rt.exp_slots(),
             rt.exp_wts(),
@@ -1310,32 +1324,23 @@ impl MoeLayer {
             stream,
         )?;
 
-        // 3. Vectorized 8-slot BF16 reduction (`[rows, 8, 2048] -> output [rows, 2048]`).
-        KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
-            .grid([rows as u32, 1, 1])
-            .block([256, 1, 1])
-            .arg_ptr(slot_out_bf16)
-            .arg_ptr(output)
-            .arg_i32(rows as i32)
-            .launch(stream)?;
         let stage_prof = crate::model::decode_stages::enabled();
-        if stage_prof {
-            spark_runtime::cublaslt::stage_timer::mark("qtip_routed", stream);
-        }
-
-        // 4. EP all-reduce (if multi-GPU EP) before adding shared expert so shared is not doubled.
-        if is_ep && let Some(comm) = ctx.comm {
-            if ctx.graph_capture {
-                comm.all_reduce(output.0, rows * h * 2)?;
-            } else {
-                comm.all_reduce_async(output.0, rows * h * 2, stream)?;
-            }
-        }
-
-        // 5. Shared expert + sigmoid gate blend (`output += sigmoid(dot(input, gate)) * shared`).
         let has_shared =
             ctx.config.shared_expert_intermediate_size > 0 && !shared_down_out.is_null();
-        if has_shared {
+        let gate_w = self.weights.shared_expert_gate.weight;
+        let can_fuse_reduce_blend = !is_ep
+            && has_shared
+            && slot_out_bf16.0.is_multiple_of(16)
+            && shared_down_out.0.is_multiple_of(16)
+            && input.0.is_multiple_of(16)
+            && output.0.is_multiple_of(16)
+            && (gate_w.is_null() || gate_w.0.is_multiple_of(16));
+
+        if can_fuse_reduce_blend {
+            if stage_prof {
+                spark_runtime::cublaslt::stage_timer::mark("qtip_routed", stream);
+            }
+            // 3. Shared expert (writes `shared_down_out`, disjoint from `slot_out_bf16`).
             self.run_qtip_shared_expert(
                 input,
                 shared_gate_out,
@@ -1345,30 +1350,78 @@ impl MoeLayer {
                 ctx,
                 stream,
             )?;
-            if self.weights.shared_expert_gate.weight.is_null() {
-                ops::residual_add(
-                    ctx.gpu,
-                    self.residual_add,
-                    output,
-                    shared_down_out,
-                    (rows * h) as u32,
-                    stream,
-                )?;
-            } else {
-                ops::moe_batched_blend(
-                    ctx.gpu,
-                    self.moe_batched_blend,
-                    output,
-                    shared_down_out,
-                    input,
-                    self.weights.shared_expert_gate.weight,
-                    h as u32,
-                    rows as u32,
-                    stream,
-                )?;
-            }
+            // 4. Fused 8-slot BF16 reduction + sigmoid-gated shared-expert blend in one write.
+            KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_blend_bf16)
+                .grid([rows as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(slot_out_bf16)
+                .arg_ptr(shared_down_out)
+                .arg_ptr(input)
+                .arg_ptr(gate_w)
+                .arg_ptr(output)
+                .arg_i32(rows as i32)
+                .launch(stream)?;
             if stage_prof {
                 spark_runtime::cublaslt::stage_timer::mark("qtip_shared", stream);
+            }
+        } else {
+            // 3. Vectorized 8-slot BF16 reduction (`[rows, 8, 2048] -> output [rows, 2048]`).
+            KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
+                .grid([rows as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(slot_out_bf16)
+                .arg_ptr(output)
+                .arg_i32(rows as i32)
+                .launch(stream)?;
+            if stage_prof {
+                spark_runtime::cublaslt::stage_timer::mark("qtip_routed", stream);
+            }
+
+            // 4. EP all-reduce (if multi-GPU EP) before adding shared expert so shared is not doubled.
+            if is_ep && let Some(comm) = ctx.comm {
+                if ctx.graph_capture {
+                    comm.all_reduce(output.0, rows * h * 2)?;
+                } else {
+                    comm.all_reduce_async(output.0, rows * h * 2, stream)?;
+                }
+            }
+
+            // 5. Shared expert + sigmoid gate blend (`output += sigmoid(dot(input, gate)) * shared`).
+            if has_shared {
+                self.run_qtip_shared_expert(
+                    input,
+                    shared_gate_out,
+                    shared_up_out,
+                    shared_down_out,
+                    rows,
+                    ctx,
+                    stream,
+                )?;
+                if gate_w.is_null() {
+                    ops::residual_add(
+                        ctx.gpu,
+                        self.residual_add,
+                        output,
+                        shared_down_out,
+                        (rows * h) as u32,
+                        stream,
+                    )?;
+                } else {
+                    ops::moe_batched_blend(
+                        ctx.gpu,
+                        self.moe_batched_blend,
+                        output,
+                        shared_down_out,
+                        input,
+                        gate_w,
+                        h as u32,
+                        rows as u32,
+                        stream,
+                    )?;
+                }
+                if stage_prof {
+                    spark_runtime::cublaslt::stage_timer::mark("qtip_shared", stream);
+                }
             }
         }
 
