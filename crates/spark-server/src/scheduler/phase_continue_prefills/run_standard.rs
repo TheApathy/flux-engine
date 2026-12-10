@@ -116,6 +116,12 @@ pub(super) fn run_standard_chunk_loop(
         p.chunk_offset,
         raw_chunk_len,
     );
+    let chunk_len = model.cap_chunk_len_for_marconi_tail_checkpoint(
+        &p.seq,
+        &p.prompt_tokens,
+        p.chunk_offset,
+        chunk_len,
+    );
     let is_last = p.chunk_offset + chunk_len >= p.prompt_tokens.len();
 
     // ── Mixed forward: fuse prefill chunk + decode in one pass ──

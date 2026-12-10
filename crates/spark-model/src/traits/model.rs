@@ -1442,6 +1442,21 @@ pub trait Model: Send + Sync {
         Vec::new()
     }
 
+    /// Cap a final prefill chunk `[chunk_start .. chunk_start + chunk_len)` to
+    /// the last complete KV page boundary `(total / block_size) * block_size`
+    /// when a hybrid SSM/GDN model has prefix caching and Marconi snapshots
+    /// enabled and the prompt ends partway through a KV page. Returns
+    /// `chunk_len` unchanged when no split is needed.
+    fn cap_chunk_len_for_marconi_tail_checkpoint(
+        &self,
+        _seq: &SequenceState,
+        _prompt_tokens: &[u32],
+        _chunk_start: usize,
+        chunk_len: usize,
+    ) -> usize {
+        chunk_len
+    }
+
     /// EP broadcast: send a command (u32) to all worker ranks.
     ///
     /// Called by rank 0 before each model operation to synchronize workers.

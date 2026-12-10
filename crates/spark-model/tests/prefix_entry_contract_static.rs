@@ -138,7 +138,8 @@ fn validate_marconi_save_elision(
 ) -> Result<(), String> {
     const PRIMARY_SAVE: &str = "letsnap_result=matchself.ssm_snapshots.save(";
     const LEAF_GUARD: &str = "ifself.prefix_cache.is_active()&&self.ssm_snapshots.is_enabled()&&save_aligned_ssm{letsnap_result=matchself.ssm_snapshots.save(";
-    const CHECKPOINT_GUARD: &str = "ifself.ssm_checkpoint_interval==0||!self.prefix_cache.is_active()||!self.ssm_snapshots.is_enabled(){returnOk(());}";
+    const CHECKPOINT_GUARD: &str =
+        "if!self.prefix_cache.is_active()||!self.ssm_snapshots.is_enabled(){returnOk(());}";
 
     for (route, source, expected_saves) in [
         ("direct finalize", compact(direct_finalize), 2),

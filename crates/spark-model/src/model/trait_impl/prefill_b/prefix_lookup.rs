@@ -19,7 +19,7 @@ use crate::traits::SequenceState;
 /// clean full prefill on partial prefix matches (`matched < total`).
 #[inline]
 #[must_use]
-pub(super) fn marconi_exact_only_enabled() -> bool {
+pub(in crate::model) fn marconi_exact_only_enabled() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         std::env::var("ATLAS_MARCONI_EXACT_ONLY")
@@ -410,10 +410,26 @@ impl TransformerModel {
                 false
             };
             if matched > 0 && !skip && has_ssm {
+                let reason = if let Some(raw_id) = prefix_match.ssm_snapshot {
+                    if !self.ssm_snapshots.session_matches(raw_id, seq.session_hash) {
+                        "checkpoint_evicted_or_session_mismatch"
+                    } else if prefix_match.ssm_snapshot_tokens == matched && matched == total {
+                        "exact_full_prompt_bypassed"
+                    } else {
+                        "checkpoint_unrestorable"
+                    }
+                } else {
+                    "checkpoint_never_saved_or_evicted"
+                };
                 tracing::info!(
-                    "Prefix cache hit: {} tokens ({} blocks) but no SSM snapshot — recomputing recurrent state",
+                    matched_tokens = matched,
+                    matched_blocks = prefix_match.matched_blocks.len(),
+                    total_tokens = total,
+                    reason,
+                    "Prefix cache hit: {} tokens ({} blocks) but no SSM snapshot ({}) — recomputing recurrent state",
                     matched,
                     prefix_match.matched_blocks.len(),
+                    reason,
                 );
             } else if super::attention_only_prefix_skip(matched, skip, has_ssm) {
                 // F82 (2026-04-30): attention-only cache-hit skip. A hybrid

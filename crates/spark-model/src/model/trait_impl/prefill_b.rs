@@ -44,6 +44,9 @@ mod stage_batched;
 mod upload_meta;
 mod upload_paged;
 
+pub(super) use prefix_lookup::marconi_exact_only_enabled;
+pub(super) use save_checkpoint::marconi_tail_checkpoint_cap;
+
 /// Whether an SSM snapshot may seed this prefill.
 ///
 /// An exact full-prompt snapshot contains recurrent state *after* the last

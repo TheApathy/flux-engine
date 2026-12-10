@@ -180,6 +180,12 @@ pub fn prefill_request(
             first_start,
             rem,
         );
+        let capped = model.cap_chunk_len_for_marconi_tail_checkpoint(
+            &seq,
+            &prompt_tokens,
+            first_start,
+            capped,
+        );
 
         let logits = if capped < rem {
             model.ep_broadcast_cmd(0xFFFFFFF0)?;

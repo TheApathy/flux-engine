@@ -1535,6 +1535,34 @@ impl Model for TransformerModel {
         }
         crate::layers::qwen4_prefill_moe::interleave_widths()
     }
+    fn cap_chunk_len_for_marconi_tail_checkpoint(
+        &self,
+        seq: &SequenceState,
+        prompt_tokens: &[u32],
+        chunk_start: usize,
+        chunk_len: usize,
+    ) -> usize {
+        if self.config.num_ssm_layers() == 0
+            || !self.prefix_cache.is_active()
+            || !self.ssm_snapshots.is_enabled()
+            || prefill_b::marconi_exact_only_enabled()
+            || seq.collect_prompt_logprobs
+            || seq.hss_window_start() > 0
+            || self.is_mla()
+            || self.tokens_have_vision_pad(prompt_tokens)
+        {
+            return chunk_len;
+        }
+        let bs = self.kv_cache.lock().block_size();
+        let fast_widths = self.fast_prefill_chunk_widths();
+        prefill_b::marconi_tail_checkpoint_cap(
+            chunk_start,
+            chunk_len,
+            prompt_tokens.len(),
+            bs,
+            &fast_widths,
+        )
+    }
     fn decode_logits_fp32(&self) -> bool {
         self.decode_logits_fp32_dispatch()
     }

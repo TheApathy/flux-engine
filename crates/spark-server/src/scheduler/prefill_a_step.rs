@@ -422,6 +422,12 @@ pub fn start_chunked_prefill_with_defer(
                 first_start,
                 first_len,
             );
+            let capped_first_len = model.cap_chunk_len_for_marconi_tail_checkpoint(
+                &seq,
+                &prep.prompt_tokens,
+                first_start,
+                capped_first_len,
+            );
             let split_within_initial_budget =
                 capped_first_len < first_len && initial_budget_end >= total;
             if capped_first_len < first_len {
@@ -496,6 +502,12 @@ pub fn start_chunked_prefill_with_defer(
                         &prep.prompt_tokens,
                         chunk_offset,
                         raw_next_len,
+                    );
+                    let next_len = model.cap_chunk_len_for_marconi_tail_checkpoint(
+                        &seq,
+                        &prep.prompt_tokens,
+                        chunk_offset,
+                        next_len,
                     );
                     let next_is_last = chunk_offset + next_len >= total;
                     model.ep_broadcast_cmd(0xFFFFFFF0)?;
