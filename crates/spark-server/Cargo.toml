@@ -75,7 +75,7 @@ libc = "0.2"
 # DeepSeek-V4.1 image input (crate::dsv41::vision) and the runtime dlopen of
 # libturbojpeg for JPEG parity with Pillow (optional at runtime).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-libloading = "0.8"
+libloading = "0.9"
 tokio-stream = "0.1"
 futures = "0.3"
 rayon = "1.12"
