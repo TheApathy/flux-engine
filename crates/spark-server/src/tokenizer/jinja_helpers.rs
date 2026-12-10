@@ -101,8 +101,11 @@ pub(super) fn has_qwen4_reasoning_effort_contract(template: &str) -> bool {
 pub(super) fn build_jinja_env(chat_template: &str) -> Result<minijinja::Environment<'static>> {
     let template_static: &'static str = Box::leak(chat_template.to_string().into_boxed_str());
     let mut env = minijinja::Environment::new();
-    env.set_lstrip_blocks(true);
-    env.set_trim_blocks(true);
+    let syntax = minijinja::syntax::SyntaxConfig::builder()
+        .lstrip_blocks(true)
+        .trim_blocks(true)
+        .build()?;
+    env.set_syntax(syntax);
 
     env.add_function(
         "raise_exception",
@@ -622,7 +625,7 @@ mod hf_tojson_tests {
         .unwrap();
         let env = build_jinja_env(tmpl).unwrap();
         let t = env.get_template("chat").unwrap();
-        t.render(minijinja::context! { x => minijinja::Value::from_serialize(&x) })
+        t.render(minijinja::context! { x => minijinja::Value::from(minijinja::value::Serde(&x)) })
             .unwrap()
     }
 
@@ -695,7 +698,9 @@ mod bos_token_tests {
         let tmpl = env.get_template("chat").unwrap();
         let map: serde_json::Value = serde_json::json!({"a": 1, "b": 2});
         let out = tmpl
-            .render(minijinja::context! { d => minijinja::Value::from_serialize(&map) })
+            .render(
+                minijinja::context! { d => minijinja::Value::from(minijinja::value::Serde(&map)) },
+            )
             .unwrap();
         assert_eq!(out, "a,b|1,2");
     }

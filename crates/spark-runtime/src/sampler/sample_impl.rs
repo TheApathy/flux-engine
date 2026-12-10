@@ -170,7 +170,7 @@ pub(super) fn sample_seeded_impl(
 /// stream. Keeping this helper next to the ordinary sampler prevents the two
 /// seeded paths from silently choosing different RNG algorithms.
 pub fn sampling_uniform_from_seed(seed: u64) -> f32 {
-    use rand::{Rng as _, SeedableRng as _};
+    use rand::{RngExt as _, SeedableRng as _};
 
     rand::rngs::StdRng::seed_from_u64(seed).random::<f32>()
 }
@@ -181,7 +181,7 @@ pub fn sampling_uniform_from_seed(seed: u64) -> f32 {
 /// `f64` approximations, because selector CDF boundaries are part of the
 /// execution contract.
 pub fn sampling_uniforms_from_seed(seed: u64, count: usize) -> Vec<f32> {
-    use rand::{Rng as _, SeedableRng as _};
+    use rand::{RngExt as _, SeedableRng as _};
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
     (0..count).map(|_| rng.random::<f32>()).collect()

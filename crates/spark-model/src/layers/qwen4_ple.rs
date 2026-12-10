@@ -6224,7 +6224,7 @@ mod runtime {
             };
 
             // Original FP8E4M3 + BF16 weight_scale PLE table forward trajectory.
-            let fp8_scale = bf16::from_f32(0.005126953125).to_f32();
+            let fp8_scale = bf16::from_f32(21.0 / 4096.0).to_f32();
             let fp8_bytes: Vec<u8> = raw_f32
                 .iter()
                 .map(|&v| f32_to_e4m3_rne(v / fp8_scale))

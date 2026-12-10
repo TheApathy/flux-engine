@@ -18,12 +18,13 @@ fn render(messages: &[Value], thinking: bool, tools: Option<&[Value]>) -> String
     let env = jinja_helpers::build_jinja_env(&source).expect("real GLM template compiles");
     let normalized = normalize_tool_call_arguments(messages);
     let tools = tools
-        .map(minijinja::Value::from_serialize)
+        .map(|v| minijinja::Value::from(minijinja::value::Serde(v)))
         .unwrap_or(minijinja::Value::UNDEFINED);
+    let messages_val = minijinja::Value::from(minijinja::value::Serde(&*normalized));
     env.get_template("chat")
         .unwrap()
         .render(minijinja::context! {
-            messages => normalized, tools => tools, add_generation_prompt => true,
+            messages => messages_val, tools => tools, add_generation_prompt => true,
             enable_thinking => thinking, reasoning_effort => if thinking { "high" } else { "none" },
             disable_tool_steering => false, add_vision_id => false,
         })

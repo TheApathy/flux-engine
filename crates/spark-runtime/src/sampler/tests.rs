@@ -276,7 +276,7 @@ fn prepared_full_vocab_distribution_does_not_move_rounding_mass_to_argmax() {
 }
 
 fn frozen_neutral_sampler(logits: &[f32], params: &SamplingParams, seed: u64) -> u32 {
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
 
     if params.temperature <= 0.0 {
         return first_max_index(logits);
@@ -357,7 +357,7 @@ fn prepared_sampler_preserves_seeded_neutral_token_path() {
 
 #[test]
 fn dflash_rng_anchor_matches_frozen_ordinary_seeded_draws() {
-    use rand::{Rng as _, SeedableRng as _};
+    use rand::{RngExt as _, SeedableRng as _};
 
     for seed in [0, 1, 7, 42, 0x5eed, u64::MAX] {
         let frozen = rand::rngs::StdRng::seed_from_u64(seed).random::<f32>();

@@ -247,10 +247,10 @@ lazy_static! {
 pub fn record_prefill_chunk(width: usize, band: &str, ewma_ms: f64, error_ms: f64) {
     let width = width.to_string();
     PREFILL_CHUNK_MS
-        .with_label_values(&[&width, band])
+        .with_label_values(&[width.as_str(), band])
         .set(ewma_ms);
     PREFILL_CHUNK_PREDICTION_ERROR_MS
-        .with_label_values(&[&width, band])
+        .with_label_values(&[width.as_str(), band])
         .set(error_ms);
     PREFILL_CHUNK_PREDICTION_ABS_ERROR_MS.observe(error_ms.abs());
 }
@@ -595,7 +595,7 @@ mod tests {
         record_interleave_decision("skip");
         let names: Vec<String> = prometheus::gather()
             .iter()
-            .map(|family| family.get_name().to_string())
+            .map(|family| family.name().to_string())
             .collect();
         for name in [
             "atlas_prefill_chunk_ms",

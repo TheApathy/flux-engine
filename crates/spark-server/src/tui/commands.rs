@@ -151,7 +151,7 @@ fn cmd_status(app: &mut App) {
 fn cmd_metrics(app: &mut App, filter: &str) {
     let mut n = 0;
     for mf in prometheus::gather() {
-        if !filter.is_empty() && !mf.get_name().contains(filter) {
+        if !filter.is_empty() && !mf.name().contains(filter) {
             continue;
         }
         let kind = mf.get_field_type();
@@ -167,7 +167,7 @@ fn cmd_metrics(app: &mut App, filter: &str) {
             let labels: Vec<String> = m
                 .get_label()
                 .iter()
-                .map(|l| format!("{}={}", l.get_name(), l.get_value()))
+                .map(|l| format!("{}={}", l.name(), l.value()))
                 .collect();
             let suffix = if labels.is_empty() {
                 String::new()
@@ -176,7 +176,7 @@ fn cmd_metrics(app: &mut App, filter: &str) {
             };
             app.ops
                 .output
-                .push(format!("  {}{suffix} = {v}", mf.get_name()));
+                .push(format!("  {}{suffix} = {v}", mf.name()));
             n += 1;
             if n >= 40 {
                 app.ops

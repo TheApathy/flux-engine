@@ -75,7 +75,7 @@ libc = "0.2"
 # DeepSeek-V4.1 image input (crate::dsv41::vision) and the runtime dlopen of
 # libturbojpeg for JPEG parity with Pillow (optional at runtime).
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
-libloading = "0.8"
+libloading = "0.9"
 tokio-stream = "0.1"
 futures = "0.3"
 rayon = "1.12"
@@ -90,12 +90,12 @@ toml = "1.2"
 # `preserve_order`: minijinja stores `Value` maps as IndexMap (insertion
 # order) instead of BTreeMap, so `tojson` in chat templates keeps the tool
 # schema's key order like HF transformers.
-minijinja = { version = "2", features = ["builtins", "adjacent_loop_items", "json", "loop_controls", "preserve_order"] }
+minijinja = { version = "3", features = ["builtins", "adjacent_loop_items", "json", "loop_controls", "preserve_order", "serde"] }
 # Pure-Rust grammar-constrained decoding (`crates/xgrammar`).
 xgrammar = { path = "../xgrammar" }
 # REST-style retrieval draft store (CPU-only suffix-array lookup).
 rest-store = { path = "../rest-store" }
-prometheus = { version = "0.13", default-features = false }
+prometheus = { version = "0.14", default-features = false }
 lazy_static = "1"
 tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
 # Blocking HTTP client for the TUI Library recipe fetcher and issue reporter,

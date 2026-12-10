@@ -427,7 +427,7 @@ mod tests {
             json!({"role": "user", "content": "Now uname -r"}),
         ];
         let normalized = normalize_tool_call_arguments(&messages);
-        let messages_val = minijinja::Value::from_serialize(&normalized);
+        let messages_val = minijinja::Value::from(minijinja::value::Serde(&normalized));
         let ctx = minijinja::context! {
             messages => messages_val,
             tools => minijinja::Value::UNDEFINED,
@@ -500,7 +500,7 @@ mod tests {
             json!({"role": "tool", "content": null}),
             json!({"role": "user", "content": "Thanks."}),
         ];
-        let messages_val = minijinja::Value::from_serialize(&messages);
+        let messages_val = minijinja::Value::from(minijinja::value::Serde(&messages));
         let ctx = minijinja::context! {
             messages => messages_val,
             tools => minijinja::Value::UNDEFINED,

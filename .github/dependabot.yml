@@ -63,3 +63,8 @@ updates:
       docker-base-images:
         patterns:
           - "*"
+    ignore:
+      # Pinned to CUDA 13.0.0 (PTX ISA 9.0) for stock NVIDIA Driver 580.x compatibility
+      # (CUDA 13.5+ emits PTX ISA 9.2, which Driver 580.x rejects).
+      - dependency-name: "nvidia/cuda"
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]

@@ -534,8 +534,8 @@ mod native_tool_prompt_tests {
         env.get_template("chat")
             .unwrap()
             .render(minijinja::context! {
-                messages => minijinja::Value::from_serialize(&messages),
-                tools => minijinja::Value::from_serialize(&tools),
+                messages => minijinja::Value::from(minijinja::value::Serde(&messages)),
+                tools => minijinja::Value::from(minijinja::value::Serde(&tools)),
                 add_generation_prompt => true,
                 enable_thinking => false,
                 preserve_thinking => false,

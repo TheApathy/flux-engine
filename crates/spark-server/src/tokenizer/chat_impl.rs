@@ -370,11 +370,11 @@ impl ChatTokenizer {
         // depend on `.items()`, so the parsed dict round-trips fine.
         let messages_for_render = normalize_tool_call_arguments(messages);
         let escaped = self.escape_request(&messages_for_render, tools);
-        let messages_val = minijinja::Value::from_serialize(&*escaped.messages);
+        let messages_val = minijinja::Value::from(minijinja::value::Serde(&*escaped.messages));
         let tools_val = escaped
             .tools
             .as_deref()
-            .map(minijinja::Value::from_serialize);
+            .map(|v| minijinja::Value::from(minijinja::value::Serde(v)));
 
         // Pass enable_thinking as-is to the template. The Qwen3.5 template uses it
         // to emit <think>\n (thinking) or <think>\n\n</think>\n\n (no thinking).
@@ -526,11 +526,11 @@ impl ChatTokenizer {
             // (`map has no method named items` on the second turn).
             let messages_for_render = normalize_tool_call_arguments(messages);
             let escaped = self.escape_request(&messages_for_render, tools);
-            let messages_val = minijinja::Value::from_serialize(&*escaped.messages);
+            let messages_val = minijinja::Value::from(minijinja::value::Serde(&*escaped.messages));
             let tools_val = escaped
                 .tools
                 .as_deref()
-                .map(minijinja::Value::from_serialize);
+                .map(|v| minijinja::Value::from(minijinja::value::Serde(v)));
             // Same fix as apply_chat_template_jinja above: undefined lets each
             // template apply its own default. Hardcoding "high" 400s on Qwen3.8.
             let reasoning_effort =

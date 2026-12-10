@@ -7,7 +7,7 @@ use super::candidate_order::{
     CandidateOrder, order_candidates, parse_candidate_order, resolve_candidate_order, total_desc,
 };
 use super::sample_impl::{PreparedSamplingDistribution, prepare_sampling_distribution_ordered};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 const ROWS: usize = 10_000;
 

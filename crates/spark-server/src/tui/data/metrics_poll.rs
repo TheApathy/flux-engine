@@ -206,13 +206,13 @@ impl StatsModel {
         // TTFT histogram via the prometheus proto (bucket bounds + counts).
         self.ttft_buckets.clear();
         for mf in prometheus::gather() {
-            if mf.get_name() != "atlas_time_to_first_token_seconds" {
+            if mf.name() != "atlas_time_to_first_token_seconds" {
                 continue;
             }
             if let Some(m) = mf.get_metric().first() {
                 for b in m.get_histogram().get_bucket() {
                     self.ttft_buckets
-                        .push((b.get_upper_bound(), b.get_cumulative_count()));
+                        .push((b.upper_bound(), b.cumulative_count()));
                 }
             }
         }
@@ -267,16 +267,16 @@ fn spec_accept_from_gather() -> Vec<(String, u64, u64)> {
     use std::collections::BTreeMap;
     let mut per_k: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for mf in prometheus::gather() {
-        if mf.get_name() != "atlas_spec_decode_verify_total" {
+        if mf.name() != "atlas_spec_decode_verify_total" {
             continue;
         }
         for m in mf.get_metric() {
             let mut k = String::new();
             let mut outcome = String::new();
             for l in m.get_label() {
-                match l.get_name() {
-                    "k" => k = l.get_value().to_string(),
-                    "outcome" => outcome = l.get_value().to_string(),
+                match l.name() {
+                    "k" => k = l.value().to_string(),
+                    "outcome" => outcome = l.value().to_string(),
                     _ => {}
                 }
             }

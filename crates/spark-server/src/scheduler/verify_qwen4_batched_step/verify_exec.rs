@@ -831,7 +831,7 @@ fn accept_and_emit_row(
     );
     crate::metrics::SPEC_DECODE_VERIFY
         .with_label_values(&[
-            &metric_k,
+            metric_k.as_ref(),
             if num_accepted == drafts.len() {
                 "accept_all"
             } else {

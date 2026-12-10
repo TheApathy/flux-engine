@@ -1843,12 +1843,16 @@ mod tests {
         bad.fair_inflight = bad.nominal_inflight + 1;
         assert!(bad.validate().is_err());
 
-        let mut bad_cooldown = ThermalThrottlePolicy::default();
-        bad_cooldown.serious_cooldown = Duration::from_millis(1);
+        let bad_cooldown = ThermalThrottlePolicy {
+            serious_cooldown: Duration::from_millis(1),
+            ..Default::default()
+        };
         assert!(bad_cooldown.validate().is_err());
 
-        let mut bad_hysteresis = ThermalThrottlePolicy::default();
-        bad_hysteresis.recovery_hysteresis_samples = 0;
+        let bad_hysteresis = ThermalThrottlePolicy {
+            recovery_hysteresis_samples: 0,
+            ..Default::default()
+        };
         assert!(bad_hysteresis.validate().is_err());
 
         // Cross-platform capability probe returns cleanly on Linux as well as macOS.

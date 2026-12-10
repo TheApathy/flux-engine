@@ -137,7 +137,7 @@ const SEARCH_PATHS: &[&str] = &[
 impl CuFile {
     pub fn load() -> Result<Self, String> {
         let mut last_err = String::new();
-        for path in SEARCH_PATHS {
+        for &path in SEARCH_PATHS {
             // SAFETY: Loading NVIDIA's `libcufile.so` shared library from
             // standard loader search paths; library initialization routines
             // are standard C shared-object constructors.

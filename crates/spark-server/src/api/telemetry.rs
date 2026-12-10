@@ -171,15 +171,15 @@ pub async fn experts_usage(State(host): State<Arc<ModelHost>>) -> Response {
     let mut spec_by_k: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     let mut moe_frames: BTreeMap<String, u64> = BTreeMap::new();
     for mf in prometheus::gather() {
-        match mf.get_name() {
+        match mf.name() {
             "atlas_spec_decode_verify_total" => {
                 for m in mf.get_metric() {
                     let mut k = String::new();
                     let mut outcome = String::new();
                     for l in m.get_label() {
-                        match l.get_name() {
-                            "k" => k = l.get_value().to_string(),
-                            "outcome" => outcome = l.get_value().to_string(),
+                        match l.name() {
+                            "k" => k = l.value().to_string(),
+                            "outcome" => outcome = l.value().to_string(),
                             _ => {}
                         }
                     }
@@ -196,9 +196,9 @@ pub async fn experts_usage(State(host): State<Arc<ModelHost>>) -> Response {
                     let mut route = String::new();
                     let mut reason = String::new();
                     for l in m.get_label() {
-                        match l.get_name() {
-                            "route" => route = l.get_value().to_string(),
-                            "reason" => reason = l.get_value().to_string(),
+                        match l.name() {
+                            "route" => route = l.value().to_string(),
+                            "reason" => reason = l.value().to_string(),
                             _ => {}
                         }
                     }

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::sampler::sample_impl::sample_seeded_impl;
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 
 fn bf16_bits(v: f32) -> u16 {
     (v.to_bits() >> 16) as u16
