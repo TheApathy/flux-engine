@@ -470,6 +470,8 @@ pub(super) struct ShortBatchDflashStreamSummary {
     pub ctx_slot_bytes: usize,
     pub ctx_allocation_bytes: usize,
     pub ctx_hidden_acc: DevicePtr,
+    pub ctx_hc4_acc: DevicePtr,
+    pub ctx_hc4_slot_bytes: usize,
     pub ring_append_ok: bool,
 }
 
@@ -479,6 +481,8 @@ pub(super) struct ShortBatchDflashPreflightInputs {
     pub capture_layers_len: usize,
     pub capture_mode: DflashCaptureMode,
     pub has_hc_mean_kernel: bool,
+    pub has_layer_attn_hc: bool,
+    pub has_final_mixer: bool,
     pub has_strided_copy_kernel: bool,
     pub capture_width: usize,
     pub residual_width: usize,
@@ -490,10 +494,13 @@ pub(super) struct ShortBatchDflashPreflightInputs {
 /// Verified DFlash capture parameters for one short-batch round.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ShortBatchDflashCapture {
+    pub capture_mode: DflashCaptureMode,
     pub capture_width: usize,
     pub capture_row_bytes: usize,
     pub ctx_slot_bytes: usize,
     pub ctx_hidden_accs: Vec<DevicePtr>,
+    pub ctx_hc4_accs: Vec<DevicePtr>,
+    pub ctx_hc4_slot_bytes: usize,
 }
 
 /// Read-only preflight disposition for DFlash capture during batched short-prefill.
@@ -518,8 +525,12 @@ pub(super) fn validate_short_batch_dflash_preflight(
     if inputs.capture_layers_len == 0 {
         return ShortBatchDflashPlan::Inactive;
     }
-    if inputs.capture_mode != DflashCaptureMode::Qwen4HcMean
-        || !inputs.has_hc_mean_kernel
+    let mode_supported = match inputs.capture_mode {
+        DflashCaptureMode::Qwen4HcMean => inputs.has_hc_mean_kernel,
+        DflashCaptureMode::Qwen4LayerAttnHc => inputs.has_layer_attn_hc,
+        _ => false,
+    };
+    if !mode_supported
         || !inputs.has_strided_copy_kernel
         || inputs.capture_width == 0
         || inputs.residual_width != inputs.capture_width.saturating_mul(4)
@@ -540,10 +551,15 @@ pub(super) fn validate_short_batch_dflash_preflight(
     let Some(ctx_slot_bytes) = inputs.capture_layers_len.checked_mul(capture_row_bytes) else {
         return ShortBatchDflashPlan::Unsupported;
     };
+    let Some(expected_hc4_slot_bytes) = inputs.residual_width.checked_mul(2) else {
+        return ShortBatchDflashPlan::Unsupported;
+    };
 
     let mut total_rows = 0usize;
     let mut ctx_hidden_accs = Vec::with_capacity(stream_states.len());
-    let mut ctx_spans: Vec<(u64, usize)> = Vec::with_capacity(stream_states.len());
+    let mut ctx_hc4_accs = Vec::with_capacity(stream_states.len());
+    let mut ctx_spans: Vec<(u64, usize)> = Vec::with_capacity(stream_states.len() * 2);
+    let mut any_hc4 = false;
     for entry in stream_states {
         let Some(s) = entry else {
             return ShortBatchDflashPlan::Unsupported;
@@ -573,12 +589,32 @@ pub(super) fn validate_short_batch_dflash_preflight(
         {
             return ShortBatchDflashPlan::Unsupported;
         }
+        ctx_spans.push((s.ctx_hidden_acc.0, span_bytes));
+        if !s.ctx_hc4_acc.is_null() {
+            any_hc4 = true;
+            if !inputs.has_final_mixer
+                || s.ctx_hc4_slot_bytes != expected_hc4_slot_bytes
+                || !s.ctx_hc4_acc.0.is_multiple_of(16)
+            {
+                return ShortBatchDflashPlan::Unsupported;
+            }
+            let Some(hc4_bytes) = s.ctx_capacity.checked_mul(expected_hc4_slot_bytes) else {
+                return ShortBatchDflashPlan::Unsupported;
+            };
+            if ctx_spans
+                .iter()
+                .any(|&(base, bytes)| !ranges_disjoint(base, bytes, s.ctx_hc4_acc.0, hc4_bytes))
+            {
+                return ShortBatchDflashPlan::Unsupported;
+            }
+            ctx_spans.push((s.ctx_hc4_acc.0, hc4_bytes));
+        }
         let Some(next_rows) = total_rows.checked_add(s.chunk_len) else {
             return ShortBatchDflashPlan::Unsupported;
         };
         total_rows = next_rows;
         ctx_hidden_accs.push(s.ctx_hidden_acc);
-        ctx_spans.push((s.ctx_hidden_acc.0, span_bytes));
+        ctx_hc4_accs.push(s.ctx_hc4_acc);
     }
 
     if i32::try_from(total_rows).is_err() || u32::try_from(total_rows).is_err() {
@@ -608,10 +644,13 @@ pub(super) fn validate_short_batch_dflash_preflight(
     }
 
     ShortBatchDflashPlan::Supported(ShortBatchDflashCapture {
+        capture_mode: inputs.capture_mode,
         capture_width: inputs.capture_width,
         capture_row_bytes,
         ctx_slot_bytes,
         ctx_hidden_accs,
+        ctx_hc4_accs,
+        ctx_hc4_slot_bytes: if any_hc4 { expected_hc4_slot_bytes } else { 0 },
     })
 }
 
@@ -772,17 +811,24 @@ impl TransformerModel {
             return Ok(None);
         }
 
-        // Non-mutating prefix-cache probe: if any slice has a prefix hit, release
-        // its acquired ref immediately and fall back to sequential prefill while
-        // every SequenceState is still completely untouched.
+        // Non-mutating prefix-cache probe: if any slice has an actionable prefix hit,
+        // release its acquired ref immediately and fall back to sequential prefill while
+        // every SequenceState is still completely untouched. Under `ATLAS_MARCONI_EXACT_ONLY=1`,
+        // partial prefix matches (`matched_tokens < prompt_tokens.len()`) are bypassed for SSM
+        // models anyway, so do not abort short-batch on partial hits.
         if self.prefix_cache.is_active() {
+            let exact_only =
+                crate::model::trait_impl::prefill_b::prefix_lookup::marconi_exact_only_enabled()
+                    && self.config.num_ssm_layers() > 0;
             for slice in streams.iter() {
                 let hit =
                     self.lookup_prefill_prefix(slice.prompt_tokens, bs, slice.seq.session_hash);
                 if hit.matched_tokens > 0 {
                     self.prefix_cache
                         .release_matched(slice.prompt_tokens, bs, hit.matched_tokens);
-                    return Ok(None);
+                    if !exact_only || hit.matched_tokens == slice.prompt_tokens.len() {
+                        return Ok(None);
+                    }
                 }
             }
         }
@@ -1126,6 +1172,29 @@ impl TransformerModel {
 
         crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
         crate::layers::moe::qwen4_moe_status::flush(self.gpu.as_ref(), stream)?;
+
+        // Capture post-final-layer 4-stream HC residual (`ctx_hc4_acc`) for Q4-DSpark-16
+        // streams before finalizing or mutating `hidden[0..total_rows]`.
+        if let Some(ref dflash) = dflash_capture
+            && dflash.ctx_hc4_slot_bytes > 0
+            && let Some(mixer) = self.qwen4_final_mixer.as_ref()
+        {
+            for (b, sl) in layout.slices.iter().enumerate() {
+                let dst = dflash.ctx_hc4_accs[b];
+                if !dst.is_null() {
+                    let src = hidden.offset(sl.row_offset * dflash.ctx_hc4_slot_bytes);
+                    mixer.group_norm_into(
+                        src,
+                        dst,
+                        sl.len,
+                        self.gpu.as_ref(),
+                        self.config.rms_norm_eps as f32,
+                        stream,
+                    )?;
+                }
+            }
+        }
+
         crate::layers::qwen4_fp8_act_amax::oproj_chunk_receipt(0, total_rows);
         if let Some(receipt) = prefill_receipt {
             receipt.finish()?;
@@ -1285,15 +1354,25 @@ impl TransformerModel {
                     ctx_slot_bytes: dstate.ctx_slot_bytes,
                     ctx_allocation_bytes: dstate.ctx_allocation_bytes,
                     ctx_hidden_acc: dstate.ctx_hidden_acc,
+                    ctx_hc4_acc: dstate.ctx_hc4_acc,
+                    ctx_hc4_slot_bytes: dstate.ctx_hc4_slot_bytes,
                     ring_append_ok,
                 })
             })
             .collect();
+        let has_layer_attn_hc = self.dflash_capture_layers.iter().all(|&l| {
+            self.layers
+                .get(l + 1)
+                .and_then(|layer| layer.qwen4_attn_hyper())
+                .is_some()
+        });
         validate_short_batch_dflash_preflight(
             ShortBatchDflashPreflightInputs {
                 capture_layers_len: self.dflash_capture_layers.len(),
                 capture_mode: self.dflash_capture_mode,
                 has_hc_mean_kernel: self.qwen4_hc_mean_rows_kernel.0 != 0,
+                has_layer_attn_hc,
+                has_final_mixer: self.qwen4_final_mixer.is_some(),
                 has_strided_copy_kernel: self.strided_copy_rows_kernel.0 != 0,
                 capture_width: self.dflash_capture_width,
                 residual_width: self.config.residual_width(),
@@ -1317,30 +1396,61 @@ impl TransformerModel {
         let total_rows = layout.total_rows;
         let h = dflash.capture_width;
         let norm_output = self.buffers.norm_output();
-        let rows_i32 =
-            i32::try_from(total_rows).context("short-batch qwen4_hc_mean_rows rows overflow")?;
-        let rows_u32 = u32::try_from(total_rows)
-            .context("short-batch qwen4_hc_mean_rows grid rows overflow")?;
-        let h_i32 = i32::try_from(h).context("short-batch qwen4_hc_mean_rows hidden overflow")?;
-        let half_h_u32 = u32::try_from(h.div_ceil(2))
-            .context("short-batch qwen4_hc_mean_rows grid_x overflow")?;
-        let grid_x = spark_runtime::kernel_args::div_ceil(half_h_u32, 256);
-        spark_runtime::kernel_args::KernelLaunch::new(
-            self.gpu.as_ref(),
-            self.qwen4_hc_mean_rows_kernel,
-        )
-        .grid([grid_x, rows_u32, 1])
-        .block([256, 1, 1])
-        .arg_ptr(hidden)
-        .arg_ptr(norm_output)
-        .arg_i32(rows_i32)
-        .arg_i32(h_i32)
-        .launch(stream)
-        .with_context(|| {
-            format!(
-                "Qwen4 short-batch layer {layer_idx} DFlash HC mean (total_rows={total_rows}) failed"
-            )
-        })?;
+        match dflash.capture_mode {
+            DflashCaptureMode::Qwen4HcMean => {
+                let rows_i32 = i32::try_from(total_rows)
+                    .context("short-batch qwen4_hc_mean_rows rows overflow")?;
+                let rows_u32 = u32::try_from(total_rows)
+                    .context("short-batch qwen4_hc_mean_rows grid rows overflow")?;
+                let h_i32 =
+                    i32::try_from(h).context("short-batch qwen4_hc_mean_rows hidden overflow")?;
+                let half_h_u32 = u32::try_from(h.div_ceil(2))
+                    .context("short-batch qwen4_hc_mean_rows grid_x overflow")?;
+                let grid_x = spark_runtime::kernel_args::div_ceil(half_h_u32, 256);
+                spark_runtime::kernel_args::KernelLaunch::new(
+                    self.gpu.as_ref(),
+                    self.qwen4_hc_mean_rows_kernel,
+                )
+                .grid([grid_x, rows_u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(hidden)
+                .arg_ptr(norm_output)
+                .arg_i32(rows_i32)
+                .arg_i32(h_i32)
+                .launch(stream)
+                .with_context(|| {
+                    format!(
+                        "Qwen4 short-batch layer {layer_idx} DFlash HC mean (total_rows={total_rows}) failed"
+                    )
+                })?;
+            }
+            DflashCaptureMode::Qwen4LayerAttnHc => {
+                let next_layer = layer_idx + 1;
+                let mixer = self
+                    .layers
+                    .get(next_layer)
+                    .and_then(|layer| layer.qwen4_attn_hyper())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "Qwen4 short-batch Qwen4LayerAttnHc missing layers[{next_layer}].qwen4_attn_hyper()"
+                        )
+                    })?;
+                mixer.mix_only_prefill_tc(
+                    hidden,
+                    self.buffers.residual(),
+                    norm_output,
+                    total_rows,
+                    &self.buffers,
+                    self.gpu.as_ref(),
+                    self.config.rms_norm_eps as f32,
+                    stream,
+                )?;
+                self.apply_dflash_bridge_if_any(layer_idx, norm_output, total_rows, stream)?;
+            }
+            other => {
+                anyhow::bail!("unsupported short-batch DFlash capture mode: {other:?}");
+            }
+        }
 
         let cap_slot_offset = cap_slot
             .checked_mul(dflash.capture_row_bytes)
@@ -1789,6 +1899,8 @@ mod tests {
             capture_layers_len: N_CAP,
             capture_mode: DflashCaptureMode::Qwen4HcMean,
             has_hc_mean_kernel: true,
+            has_layer_attn_hc: true,
+            has_final_mixer: true,
             has_strided_copy_kernel: true,
             capture_width: H,
             residual_width: 4 * H,
@@ -1804,6 +1916,8 @@ mod tests {
             ctx_slot_bytes: SLOT_BYTES,
             ctx_allocation_bytes: ALLOC_BYTES,
             ctx_hidden_acc: DevicePtr(0x10_0000_0000 + (idx as u64) * (ALLOC_BYTES as u64 + 4096)),
+            ctx_hc4_acc: DevicePtr::NULL,
+            ctx_hc4_slot_bytes: 0,
             ring_append_ok: true,
         };
         let streams = vec![Some(mk_stream(0, 64)), Some(mk_stream(1, 128))];
@@ -1822,6 +1936,7 @@ mod tests {
         assert_eq!(
             validate_short_batch_dflash_preflight(base_inputs, &streams),
             ShortBatchDflashPlan::Supported(ShortBatchDflashCapture {
+                capture_mode: DflashCaptureMode::Qwen4HcMean,
                 capture_width: H,
                 capture_row_bytes: CAP_ROW_BYTES,
                 ctx_slot_bytes: SLOT_BYTES,
@@ -1829,6 +1944,41 @@ mod tests {
                     streams[0].unwrap().ctx_hidden_acc,
                     streams[1].unwrap().ctx_hidden_acc,
                 ],
+                ctx_hc4_accs: vec![DevicePtr::NULL, DevicePtr::NULL],
+                ctx_hc4_slot_bytes: 0,
+            })
+        );
+
+        // Supported for Qwen4LayerAttnHc (Q4-DSpark-16) with per-stream ctx_hc4_acc buffers.
+        let hc4_slot_bytes = 4 * H * 2;
+        let hc4_alloc_bytes = CTX_CAP * hc4_slot_bytes;
+        let mut dspark_streams = streams.clone();
+        for (idx, s) in dspark_streams.iter_mut().enumerate() {
+            let st = s.as_mut().unwrap();
+            st.ctx_hc4_acc =
+                DevicePtr(0x20_0000_0000 + (idx as u64) * (hc4_alloc_bytes as u64 + 4096));
+            st.ctx_hc4_slot_bytes = hc4_slot_bytes;
+        }
+        let dspark_inputs = ShortBatchDflashPreflightInputs {
+            capture_mode: DflashCaptureMode::Qwen4LayerAttnHc,
+            ..base_inputs
+        };
+        assert_eq!(
+            validate_short_batch_dflash_preflight(dspark_inputs, &dspark_streams),
+            ShortBatchDflashPlan::Supported(ShortBatchDflashCapture {
+                capture_mode: DflashCaptureMode::Qwen4LayerAttnHc,
+                capture_width: H,
+                capture_row_bytes: CAP_ROW_BYTES,
+                ctx_slot_bytes: SLOT_BYTES,
+                ctx_hidden_accs: vec![
+                    dspark_streams[0].unwrap().ctx_hidden_acc,
+                    dspark_streams[1].unwrap().ctx_hidden_acc,
+                ],
+                ctx_hc4_accs: vec![
+                    dspark_streams[0].unwrap().ctx_hc4_acc,
+                    dspark_streams[1].unwrap().ctx_hc4_acc,
+                ],
+                ctx_hc4_slot_bytes: hc4_slot_bytes,
             })
         );
 
@@ -1844,6 +1994,7 @@ mod tests {
             },
             ShortBatchDflashPreflightInputs {
                 capture_mode: DflashCaptureMode::Qwen4LayerAttnHc,
+                has_layer_attn_hc: false,
                 ..base_inputs
             },
             ShortBatchDflashPreflightInputs {

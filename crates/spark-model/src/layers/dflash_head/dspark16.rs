@@ -520,12 +520,30 @@ impl Dspark16Head {
             },
         };
 
-        // Quantize 32K sub-vocab LM-head to NVFP4 (when `quantization == Nvfp4`) or
-        // row-scaled FP8 E4M3 (unless explicitly forced BF16 via `ATLAS_DSPARK16_LM_HEAD_BF16=1`).
+        // Quantize 32K sub-vocab LM-head to row-scaled FP8 E4M3 (when `ATLAS_DSPARK16_LM_HEAD_FP8=1`
+        // or FP8 drafter quantization), NVFP4 (when `quantization == Nvfp4`), or keep BF16 when
+        // explicitly forced via `ATLAS_DSPARK16_LM_HEAD_BF16=1`.
         let force_bf16_lm_head =
             std::env::var("ATLAS_DSPARK16_LM_HEAD_BF16").ok().as_deref() == Some("1");
+        let force_fp8_lm_head =
+            std::env::var("ATLAS_DSPARK16_LM_HEAD_FP8").ok().as_deref() == Some("1");
         let (lm_head_nvfp4, lm_head_fp8) = if force_bf16_lm_head {
             (None, None)
+        } else if force_fp8_lm_head && has_fp8_gemm && quantize_fp8_k.0 != 0 {
+            let fp8 = quantize_to_fp8(
+                &weights.lm_head,
+                weights.draft_vocab_size,
+                hidden_size,
+                gpu,
+                quantize_fp8_k,
+                qstream,
+            )?;
+            alloc_tx.adopt(fp8.weight);
+            alloc_tx.adopt(fp8.row_scale);
+            track(fp8.weight);
+            track(fp8.row_scale);
+            quantized_bf16_sources.push(weights.lm_head.weight);
+            (None, Some(fp8))
         } else if quantization == DflashQuantization::Nvfp4 {
             let absmax_k = gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?;
             let qk = gpu.kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4")?;

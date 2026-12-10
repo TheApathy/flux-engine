@@ -309,6 +309,53 @@ __device__ __forceinline__ float qtip_dot_row16_f32(
     return acc0 + acc1;
 }
 
+template <int BITS_X2>
+__device__ __forceinline__ float qtip_dot_row16_f32_lut4(
+    const uint32_t* __restrict__ tile_u32,
+    int r,
+    const uint32_t* __restrict__ sLUT4_u32,
+    int bank_q,
+    const __half2* __restrict__ sx
+) {
+    constexpr int WORDS = 4 * BITS_X2;
+    const int start_bit = (8 * r + 1) * BITS_X2 - 16;
+    const int widx = start_bit >> 5;
+    const int bsh = start_bit & 31;
+    const uint32_t w0 = (widx >= 0) ? tile_u32[widx] : 0u;
+    const uint32_t w1 = tile_u32[widx + 1];
+    const uint32_t w2 = (widx + 2 < WORDS) ? tile_u32[widx + 2] : 0u;
+    const uint32_t lo32 = __funnelshift_r(w0, w1, bsh);
+    const uint32_t hi32 = __funnelshift_r(w1, w2, bsh);
+    uint32_t ex32 = 0u;
+    if constexpr (BITS_X2 == 7) {
+        const uint32_t w3 = (widx + 3 < WORDS) ? tile_u32[widx + 3] : 0u;
+        ex32 = __funnelshift_r(w2, w3, bsh);
+    }
+
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int bit_off = j * BITS_X2;
+        uint32_t win;
+        if (bit_off == 0) {
+            win = lo32 & 0xFFFFu;
+        } else if (bit_off < 32) {
+            win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
+        } else if constexpr (BITS_X2 == 7) {
+            win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+        } else {
+            win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+        }
+        const uint32_t u = qtip_decode_hyb2048_u32_lut4(win, sLUT4_u32, bank_q);
+        const float2 wf = __half22float2(qtip_u32_as_half2(u));
+        const float2 xf = __half22float2(sx[j]);
+        acc0 = fmaf(wf.x, xf.x, acc0);
+        acc1 = fmaf(wf.y, xf.y, acc1);
+    }
+    return acc0 + acc1;
+}
+
 // ============================================================================
 // Small-M (`M = 1..=64`) QTIP Stage 1 (`W13` + SwiGLU + `inter_amax`)
 // ============================================================================
@@ -341,10 +388,15 @@ __device__ __forceinline__ void stage1_tc_body(
     const int tid = threadIdx.x;
     const int kwid = tid >> 5;
     const int lane = tid & 31;
+    const int bank_q = lane & 3;
 
-    __shared__ uint32_t sLUT[256];
-    sLUT[tid] = d_lut256[tid];
-    sLUT[tid + 128] = d_lut256[tid + 128];
+    alignas(16) __shared__ uint32_t sLUT4[256 * 4];
+    {
+        const uint32_t lv0 = d_lut256[tid];
+        const uint32_t lv1 = d_lut256[tid + 128];
+        reinterpret_cast<uint4*>(sLUT4)[tid] = make_uint4(lv0, lv0, lv0, lv0);
+        reinterpret_cast<uint4*>(sLUT4)[tid + 128] = make_uint4(lv1, lv1, lv1, lv1);
+    }
 
     constexpr int U4_PAIR = 2 * BITS_X2;
     constexpr int BURST_K = 2;
@@ -387,8 +439,8 @@ __device__ __forceinline__ void stage1_tc_body(
             __syncwarp();
 
             const __half2* sx_burst = &s_X[kwid][0][0];
-            acc += qtip_dot_row16_f32<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT, sx_burst);
-            acc += qtip_dot_row16_f32<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT, sx_burst + 8);
+            acc += qtip_dot_row16_f32_lut4<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT4, bank_q, sx_burst);
+            acc += qtip_dot_row16_f32_lut4<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT4, bank_q, sx_burst + 8);
             __syncwarp();
         }
         float* s_red = reinterpret_cast<float*>(&s_W[0][0][0]);
@@ -467,48 +519,36 @@ __device__ __forceinline__ void stage1_tc_body(
             }
             __syncwarp();
 
-            qtip_store_row16_sW<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT, &s_W[kwid][lane][0], (lane >> 2) & 1);
+            qtip_store_row16_sW_lut4<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT4, bank_q, &s_W[kwid][lane][0], (lane >> 2) & 1);
             __syncwarp();
             {
-                uint32_t a0, a1, a2, a3, b0, b1;
+                uint32_t a0, a1, a2, a3, u0, u1, u2, u3, b0, b1;
                 qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[kwid][ld_r][ld_c]);
+                qtip_ldmatrix_x4(u0, u1, u2, u3, &s_W[kwid][16 + ld_r][ld_c]);
                 #pragma unroll
                 for (int g = 0; g < NG; ++g) {
                     if (g == 0 || nc > g * 8) {
                         qtip_ldmatrix_x2(b0, b1, &s_X[kwid][g * 8 + xb_r][xb_c0]);
                         qtip_mma_m16n8k16_f32_f16(acc0[g][0], acc0[g][1], acc0[g][2], acc0[g][3], a0, a1, a2, a3, b0, b1);
-                    }
-                }
-                qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[kwid][16 + ld_r][ld_c]);
-                #pragma unroll
-                for (int g = 0; g < NG; ++g) {
-                    if (g == 0 || nc > g * 8) {
-                        qtip_ldmatrix_x2(b0, b1, &s_X[kwid][g * 8 + xb_r][xb_c0]);
-                        qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], a0, a1, a2, a3, b0, b1);
+                        qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], u0, u1, u2, u3, b0, b1);
                     }
                 }
             }
             __syncwarp();
 
-            qtip_store_row16_sW<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT, &s_W[kwid][lane][0], (lane >> 2) & 1);
+            qtip_store_row16_sW_lut4<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT4, bank_q, &s_W[kwid][lane][0], (lane >> 2) & 1);
             __syncwarp();
             {
                 const int xb_c1 = xb_c0 ^ 8;
-                uint32_t a0, a1, a2, a3, b0, b1;
+                uint32_t a0, a1, a2, a3, u0, u1, u2, u3, b0, b1;
                 qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[kwid][ld_r][ld_c]);
+                qtip_ldmatrix_x4(u0, u1, u2, u3, &s_W[kwid][16 + ld_r][ld_c]);
                 #pragma unroll
                 for (int g = 0; g < NG; ++g) {
                     if (g == 0 || nc > g * 8) {
                         qtip_ldmatrix_x2(b0, b1, &s_X[kwid][g * 8 + xb_r][xb_c1]);
                         qtip_mma_m16n8k16_f32_f16(acc0[g][0], acc0[g][1], acc0[g][2], acc0[g][3], a0, a1, a2, a3, b0, b1);
-                    }
-                }
-                qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[kwid][16 + ld_r][ld_c]);
-                #pragma unroll
-                for (int g = 0; g < NG; ++g) {
-                    if (g == 0 || nc > g * 8) {
-                        qtip_ldmatrix_x2(b0, b1, &s_X[kwid][g * 8 + xb_r][xb_c1]);
-                        qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], a0, a1, a2, a3, b0, b1);
+                        qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], u0, u1, u2, u3, b0, b1);
                     }
                 }
             }
@@ -617,7 +657,7 @@ __device__ __forceinline__ void stage2_tc_body(
 
     W2_q += (static_cast<int64_t>(e) * 64 + h_blk) * G_DOWN * U4_PAIR;
 
-    __shared__ uint32_t sLUT[256];
+    alignas(16) __shared__ uint32_t sLUT4[256 * 4];
     alignas(16) __shared__ __half2 s_I[M_TILE][K_TILE_H2];
     __shared__ float s_Isc[M_TILE];
     __shared__ int s_toks[M_TILE];
@@ -626,8 +666,13 @@ __device__ __forceinline__ void stage2_tc_body(
     alignas(16) __shared__ __half2 s_W[4][32][8];
     __shared__ uint4 s_B[4][BURST_U4];
 
-    sLUT[tid] = d_lut256[tid];
-    sLUT[tid + 128] = d_lut256[tid + 128];
+    const int bank_q = lane & 3;
+    {
+        const uint32_t lv0 = d_lut256[tid];
+        const uint32_t lv1 = d_lut256[tid + 128];
+        reinterpret_cast<uint4*>(sLUT4)[tid] = make_uint4(lv0, lv0, lv0, lv0);
+        reinterpret_cast<uint4*>(sLUT4)[tid + 128] = make_uint4(lv1, lv1, lv1, lv1);
+    }
 
     const int r_in_tile = lane & 15;
     const int tile_half = lane >> 4;
@@ -690,8 +735,8 @@ __device__ __forceinline__ void stage2_tc_body(
                 }
                 __syncwarp();
                 const int k16_0 = b_loc * 2;
-                acc += qtip_dot_row16_f32<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT, &s_I[0][k16_0 * 8]);
-                acc += qtip_dot_row16_f32<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT, &s_I[0][(k16_0 + 1) * 8]);
+                acc += qtip_dot_row16_f32_lut4<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT4, bank_q, &s_I[0][k16_0 * 8]);
+                acc += qtip_dot_row16_f32_lut4<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT4, bank_q, &s_I[0][(k16_0 + 1) * 8]);
                 __syncwarp();
             }
             if (kt + 1 < N_KTILES) __syncthreads();
@@ -799,49 +844,37 @@ __device__ __forceinline__ void stage2_tc_body(
                 }
                 __syncwarp();
 
-                qtip_store_row16_sW<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT, &s_W[wid][lane][0], sw_l);
+                qtip_store_row16_sW_lut4<BITS_X2>(my_sB + tile_half * WORDS_TILE, r_in_tile, sLUT4, bank_q, &s_W[wid][lane][0], sw_l);
                 __syncwarp();
                 {
                     const int i_col0 = b_loc * 16 + i_half_off;
-                    uint32_t a0, a1, a2, a3, b0, b1;
+                    uint32_t a0, a1, a2, a3, u0, u1, u2, u3, b0, b1;
                     qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][ld_r][ld_c]);
+                    qtip_ldmatrix_x4(u0, u1, u2, u3, &s_W[wid][16 + ld_r][ld_c]);
                     #pragma unroll
                     for (int g = 0; g < NG; ++g) {
                         if (g == 0 || nc > g * 8) {
                             qtip_ldmatrix_x2(b0, b1, &s_I[g * 8 + xb_r][i_col0]);
                             qtip_mma_m16n8k16_f32_f16(acc0[g][0], acc0[g][1], acc0[g][2], acc0[g][3], a0, a1, a2, a3, b0, b1);
-                        }
-                    }
-                    qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][16 + ld_r][ld_c]);
-                    #pragma unroll
-                    for (int g = 0; g < NG; ++g) {
-                        if (g == 0 || nc > g * 8) {
-                            qtip_ldmatrix_x2(b0, b1, &s_I[g * 8 + xb_r][i_col0]);
-                            qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], a0, a1, a2, a3, b0, b1);
+                            qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], u0, u1, u2, u3, b0, b1);
                         }
                     }
                 }
                 __syncwarp();
 
-                qtip_store_row16_sW<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT, &s_W[wid][lane][0], sw_l);
+                qtip_store_row16_sW_lut4<BITS_X2>(my_sB + (2 + tile_half) * WORDS_TILE, r_in_tile, sLUT4, bank_q, &s_W[wid][lane][0], sw_l);
                 __syncwarp();
                 {
                     const int i_col1 = b_loc * 16 + i_half_off + 8;
-                    uint32_t a0, a1, a2, a3, b0, b1;
+                    uint32_t a0, a1, a2, a3, u0, u1, u2, u3, b0, b1;
                     qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][ld_r][ld_c]);
+                    qtip_ldmatrix_x4(u0, u1, u2, u3, &s_W[wid][16 + ld_r][ld_c]);
                     #pragma unroll
                     for (int g = 0; g < NG; ++g) {
                         if (g == 0 || nc > g * 8) {
                             qtip_ldmatrix_x2(b0, b1, &s_I[g * 8 + xb_r][i_col1]);
                             qtip_mma_m16n8k16_f32_f16(acc0[g][0], acc0[g][1], acc0[g][2], acc0[g][3], a0, a1, a2, a3, b0, b1);
-                        }
-                    }
-                    qtip_ldmatrix_x4(a0, a1, a2, a3, &s_W[wid][16 + ld_r][ld_c]);
-                    #pragma unroll
-                    for (int g = 0; g < NG; ++g) {
-                        if (g == 0 || nc > g * 8) {
-                            qtip_ldmatrix_x2(b0, b1, &s_I[g * 8 + xb_r][i_col1]);
-                            qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], a0, a1, a2, a3, b0, b1);
+                            qtip_mma_m16n8k16_f32_f16(acc1[g][0], acc1[g][1], acc1[g][2], acc1[g][3], u0, u1, u2, u3, b0, b1);
                         }
                     }
                 }

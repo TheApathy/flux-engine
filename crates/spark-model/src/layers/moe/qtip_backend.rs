@@ -607,6 +607,8 @@ pub(crate) fn ensure_qtip_runtime_ready(
         for (mi, &mt) in QTIP_SMALL_M_TILES.iter().enumerate() {
             stage1_small[bi][mi] = req(&format!("qwen4_qtip_stage1_b{bits_x2}_m{mt}"))?;
             stage2_small[bi][mi] = req(&format!("qwen4_qtip_stage2_b{bits_x2}_m{mt}"))?;
+            let _ = gpu.set_kernel_preferred_shared_memory_carveout(stage1_small[bi][mi], 100);
+            let _ = gpu.set_kernel_preferred_shared_memory_carveout(stage2_small[bi][mi], 100);
         }
         stage1_pf64_8w[bi] = req(&format!("qwen4_qtip_stage1_pf64_8w_b{bits_x2}"))?;
         stage2_pf64_8w[bi] = req(&format!("qwen4_qtip_stage2_pf64_8w_b{bits_x2}"))?;

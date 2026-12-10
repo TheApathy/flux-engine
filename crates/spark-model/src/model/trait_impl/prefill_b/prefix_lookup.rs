@@ -19,7 +19,7 @@ use crate::traits::SequenceState;
 /// clean full prefill on partial prefix matches (`matched < total`).
 #[inline]
 #[must_use]
-fn marconi_exact_only_enabled() -> bool {
+pub(super) fn marconi_exact_only_enabled() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         std::env::var("ATLAS_MARCONI_EXACT_ONLY")

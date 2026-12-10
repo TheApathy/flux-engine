@@ -524,7 +524,7 @@ fn launch_pass1_and_refine(
     } else {
         let mut m0 = 0usize;
         while m0 < rows {
-            let mc = (rows - m0).min(16);
+            let mc = (rows - m0).min(24);
             launch_strip(m0, mc)?;
             m0 += mc;
         }
