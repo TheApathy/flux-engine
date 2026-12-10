@@ -9,7 +9,7 @@
 #     atlas-80b serve nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4
 
 # ── Build stage ──────────────────────────────────────────────────
-FROM nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d AS builder
+FROM nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266 AS builder
 
 RUN apt-get update -qq && \
     apt-get install -y -qq curl build-essential pkg-config git cmake libclang-dev && \
@@ -44,7 +44,7 @@ ENV ATLAS_TARGET_QUANT=nvfp4
 RUN cargo build --release -p spark-server
 
 # ── Runtime stage ────────────────────────────────────────────────
-FROM nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3
+FROM nvidia/cuda:13.0.3-runtime-ubuntu24.04@sha256:76f46f3e649824ebd3685d3d86c42b0ea62af04f59242f419f56cd5804a72efb
 
 LABEL org.opencontainers.image.licenses="AGPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/TheApathy/flux-engine"
