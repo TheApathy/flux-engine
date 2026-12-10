@@ -2047,6 +2047,19 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        if let Some(fq4) = self.fq4_routed() {
+            qwen4_prefill_compact::validate_context(ctx, rows)?;
+            SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
+            return self
+                .forward_fq4_prefill_compact(&fq4, input, offsets, sorted_ids, rows, ctx, stream);
+        }
+        if let Some(qtip) = self.qtip_prefill() {
+            qwen4_prefill_compact::validate_context(ctx, rows)?;
+            SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
+            return self.forward_qtip_prefill_compact(
+                &qtip, input, offsets, sorted_ids, rows, ctx, stream,
+            );
+        }
         qwen4_prefill_compact::validate_context(ctx, rows)?;
         self.validate_qwen4_prefill_moe()?;
         ensure!(

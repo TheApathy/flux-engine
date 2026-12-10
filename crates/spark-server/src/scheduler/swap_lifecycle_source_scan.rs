@@ -163,8 +163,8 @@ pub(super) fn victim_selector(source: &str) -> Option<String> {
     // Pinned length and FNV-1a fingerprint of `scheduler/mod.rs`. Update only
     // after verifying that the swap-out block and `grammar_state` ownership
     // invariants checked below remain intact.
-    const SOURCE_LEN: usize = 74_930;
-    const SOURCE_FNV1A: u64 = 0xdb0584ea1c72424d;
+    const SOURCE_LEN: usize = 75_459;
+    const SOURCE_FNV1A: u64 = 0x87d6f7fbd0cc9277;
     if source.matches(START).count() != 1 || source.matches(END).count() != 1 {
         return None;
     }

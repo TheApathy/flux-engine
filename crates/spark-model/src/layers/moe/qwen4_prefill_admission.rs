@@ -53,6 +53,32 @@ impl MoeLayer {
                 && self.fp8_shared_expert.is_none(),
             "Qwen4 MoE-only prefill rejects native FP8 expert fallback"
         );
+        if self.has_fq4_routed() || self.has_qtip_prefill() {
+            ensure!(
+                self.weights.router_pre_norm.is_none()
+                    && self.pre_expert_norm.is_none()
+                    && self.correction_bias_dev.is_none()
+                    && self.weights.correction_bias.is_none()
+                    && !self.gelu_activation,
+                "Qwen4 MoE-only prefill rejects alternate routing/activation"
+            );
+            ensure!(
+                self.weights.shared_expert_gate.weight != DevicePtr::NULL,
+                "Qwen4 MoE-only prefill requires the shared expert gate"
+            );
+            ensure!(
+                [
+                    self.moe_topk_batched.0,
+                    self.moe_sort_by_expert.0,
+                    self.moe_unpermute_reduce.0,
+                    self.moe_batched_blend.0,
+                ]
+                .into_iter()
+                .all(|k| k != 0),
+                "Qwen4 FQ4 prefill requires routing, sort, reduce, and blend kernels"
+            );
+            return Ok(());
+        }
         if transposed {
             let tables = self.gate_ptrs_t.as_ref().is_some_and(table_valid)
                 && self.up_ptrs_t.as_ref().is_some_and(table_valid)

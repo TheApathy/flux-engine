@@ -39,8 +39,9 @@ impl Glm53Exl3Model {
             "GLM EXL3 verifier needs 2..={max_rows} rows in this execution scope"
         );
         let rows = u32::try_from(input_rows)?;
-        let graph_groups =
-            self.ffn_graphs
+        let graph_groups = self.all_custom_routed_support_ffn_graphs()
+            && self
+                .ffn_graphs
                 .eligible(self.gpu.as_ref(), rows, stream, capture.is_some())?;
         let (position, nonce) = {
             let mut state = self.state.lock().unwrap();
@@ -107,42 +108,149 @@ impl Glm53Exl3Model {
             },
         )?;
         let time_events = wide_timing_enabled()?;
-        let mut events = schedule.events().iter();
+        let graph_binding = super::super::ffn_graph::Binding {
+            stream,
+            owners: [
+                self.wide_workspace_allocation.0,
+                self.scratch_allocation.0,
+                if self.moe_tables_allocation.0 != 0 {
+                    self.moe_tables_allocation.0
+                } else {
+                    self.arena.0
+                },
+            ],
+        };
+        if graph_groups {
+            ensure!(
+                self.arena.0 != 0 && self.logits.0 != 0,
+                "GLM FFN graphs require live arena and logits allocations"
+            );
+        }
+        let mut events = schedule.events().iter().peekable();
         while let Some(event) = events.next() {
-            if graph_groups
-                && let crate::layers::Glm53TargetEvent::PostAttention { layer } = event
-                && (3..=44).contains(layer)
-            {
+            if graph_groups {
                 use crate::layers::{Glm53TargetEvent, Glm53TargetFfnKind};
-                ensure!(
-                    events.next()
-                        == Some(&Glm53TargetEvent::Ffn {
-                            layer: *layer,
-                            kind: Glm53TargetFfnKind::Moe
-                        })
-                        && events.next() == Some(&Glm53TargetEvent::PostFfn { layer: *layer }),
-                    "GLM FFN graph schedule group changed"
-                );
-                super::super::ffn_graph::with_failure_owner(
-                    || {
-                        self.ffn_graphs.execute(
-                            &dispatcher,
-                            self.gpu.as_ref(),
-                            rows,
-                            *layer,
-                            super::super::ffn_graph::Binding {
-                                stream,
-                                owners: [
-                                    self.wide_workspace_allocation.0,
-                                    self.scratch_allocation.0,
-                                    self.moe_tables_allocation.0,
-                                ],
+                match event {
+                    Glm53TargetEvent::ExpandMhc => {
+                        ensure!(
+                            events.next() == Some(&Glm53TargetEvent::PreAttention { layer: 0 }),
+                            "GLM FFN graph schedule prologue changed"
+                        );
+                        super::super::ffn_graph::with_failure_owner(
+                            || {
+                                self.ffn_graphs.execute_prologue(
+                                    &dispatcher,
+                                    self.gpu.as_ref(),
+                                    rows,
+                                    graph_binding,
+                                )
                             },
-                        )
-                    },
-                    || self.poison_verify(stream),
-                )?;
-                continue;
+                            || self.poison_verify(stream),
+                        )?;
+                        continue;
+                    }
+                    Glm53TargetEvent::PostAttention { layer } if (0..=2).contains(layer) => {
+                        ensure!(
+                            events.next()
+                                == Some(&Glm53TargetEvent::Ffn {
+                                    layer: *layer,
+                                    kind: Glm53TargetFfnKind::Dense,
+                                })
+                                && events.next()
+                                    == Some(&Glm53TargetEvent::PostFfn { layer: *layer })
+                                && events.next()
+                                    == Some(&Glm53TargetEvent::PreAttention { layer: *layer + 1 }),
+                            "GLM FFN graph schedule dense group changed"
+                        );
+                        super::super::ffn_graph::with_failure_owner(
+                            || {
+                                self.ffn_graphs.execute_dense(
+                                    &dispatcher,
+                                    self.gpu.as_ref(),
+                                    rows,
+                                    *layer,
+                                    graph_binding,
+                                )
+                            },
+                            || self.poison_verify(stream),
+                        )?;
+                        continue;
+                    }
+                    Glm53TargetEvent::PostAttention { layer } if (3..=43).contains(layer) => {
+                        ensure!(
+                            events.next()
+                                == Some(&Glm53TargetEvent::Ffn {
+                                    layer: *layer,
+                                    kind: Glm53TargetFfnKind::Moe,
+                                })
+                                && events.next()
+                                    == Some(&Glm53TargetEvent::PostFfn { layer: *layer }),
+                            "GLM FFN graph schedule group changed"
+                        );
+                        let capture_slot = if let Some(&&Glm53TargetEvent::CaptureWidenedMhc {
+                            layer: capture_layer,
+                            slot,
+                        }) = events.peek()
+                        {
+                            ensure!(
+                                capture_layer == *layer,
+                                "GLM FFN graph schedule capture layer mismatch"
+                            );
+                            let _ = events.next();
+                            Some(slot)
+                        } else {
+                            None
+                        };
+                        ensure!(
+                            events.next()
+                                == Some(&Glm53TargetEvent::PreAttention { layer: *layer + 1 }),
+                            "GLM FFN graph schedule next pre-attention changed"
+                        );
+                        super::super::ffn_graph::with_failure_owner(
+                            || {
+                                self.ffn_graphs.execute(
+                                    &dispatcher,
+                                    self.gpu.as_ref(),
+                                    rows,
+                                    *layer,
+                                    capture_slot,
+                                    graph_binding,
+                                )
+                            },
+                            || self.poison_verify(stream),
+                        )?;
+                        continue;
+                    }
+                    Glm53TargetEvent::PostAttention { layer: 44 } => {
+                        ensure!(
+                            events.next()
+                                == Some(&Glm53TargetEvent::Ffn {
+                                    layer: 44,
+                                    kind: Glm53TargetFfnKind::Moe,
+                                })
+                                && events.next() == Some(&Glm53TargetEvent::PostFfn { layer: 44 })
+                                && events.next() == Some(&Glm53TargetEvent::OrderedMean)
+                                && events.next() == Some(&Glm53TargetEvent::FinalNormF32)
+                                && events.next() == Some(&Glm53TargetEvent::LmHeadF32),
+                            "GLM FFN graph schedule final group changed"
+                        );
+                        super::super::ffn_graph::with_failure_owner(
+                            || {
+                                self.ffn_graphs.execute(
+                                    &dispatcher,
+                                    self.gpu.as_ref(),
+                                    rows,
+                                    44,
+                                    None,
+                                    graph_binding,
+                                )
+                            },
+                            || self.poison_verify(stream),
+                        )?;
+                        continue;
+                    }
+                    _ => {}
+                }
             }
             let event_started = std::time::Instant::now();
             dispatcher

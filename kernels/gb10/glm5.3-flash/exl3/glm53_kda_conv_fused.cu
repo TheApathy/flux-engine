@@ -104,3 +104,115 @@ atlas_glm53_kda_conv_f32_stage_fused(
     staged_state[state_base + 2ULL] = s2;
     staged_state[state_base + 3ULL] = s3;
 }
+
+#define GF_CONV_TILE_T 128U
+
+// Token-chunked parallel fused conv: partitions the token dimension into
+// GF_CONV_TILE_T-token tiles along blockIdx.y (batch * tiles_per_batch) so
+// prefill saturates all SMs instead of serialising all tokens in 96 blocks.
+// Tile 0 reads its initial state from persistent_state; every subsequent tile
+// (token_start >= 128 >= 3) loads its exact 3-token causal halo from
+// combined[token_start - 3 .. token_start - 1]. Only the final tile per batch
+// writes the 4-tap staged_state. Every output and staged_state element is
+// bit-identical to `atlas_glm53_kda_conv_f32_stage_fused`.
+extern "C" __global__ void __launch_bounds__(GF_CONV_THREADS, 6)
+atlas_glm53_kda_conv_f32_stage_fused_tiled(
+        const __nv_bfloat16 * __restrict__ combined,
+        const float * __restrict__ q_weight,
+        const float * __restrict__ k_weight,
+        const float * __restrict__ v_weight,
+        const float * __restrict__ persistent_state,
+        float * __restrict__ staged_state,
+        __nv_bfloat16 * __restrict__ q_output,
+        __nv_bfloat16 * __restrict__ k_output,
+        __nv_bfloat16 * __restrict__ v_output,
+        unsigned int batch, unsigned int query_count) {
+    if (combined == nullptr || q_weight == nullptr || k_weight == nullptr ||
+        v_weight == nullptr || persistent_state == nullptr ||
+        staged_state == nullptr || q_output == nullptr || k_output == nullptr ||
+        v_output == nullptr ||
+        batch == 0U || batch > GF_CONV_MAX_BATCH ||
+        query_count == 0U || query_count > GF_CONV_MAX_QUERIES ||
+        blockDim.x != GF_CONV_THREADS || blockDim.y != 1U || blockDim.z != 1U ||
+        gridDim.x != 32U || gridDim.z != GF_CONV_STREAMS) {
+        return;
+    }
+    const unsigned int tiles_per_batch =
+        (query_count + GF_CONV_TILE_T - 1U) / GF_CONV_TILE_T;
+    if (gridDim.y != batch * tiles_per_batch) {
+        return;
+    }
+
+    const unsigned int stream_index = blockIdx.z;
+    const unsigned int batch_index = blockIdx.y / tiles_per_batch;
+    const unsigned int tile_index = blockIdx.y % tiles_per_batch;
+    const unsigned int channel = blockIdx.x * blockDim.x + threadIdx.x;
+    if (channel >= GF_CONV_CHANNELS) {
+        return;
+    }
+    const unsigned int token_start = tile_index * GF_CONV_TILE_T;
+    if (token_start >= query_count) {
+        return;
+    }
+    const unsigned int token_end = min(token_start + GF_CONV_TILE_T, query_count);
+
+    const float *weight = stream_index == 0U ? q_weight :
+        (stream_index == 1U ? k_weight : v_weight);
+    __nv_bfloat16 *output = stream_index == 0U ? q_output :
+        (stream_index == 1U ? k_output : v_output);
+
+    const unsigned long long state_base =
+        (((unsigned long long) batch_index * GF_CONV_STREAMS + stream_index) *
+             GF_CONV_CHANNELS + channel) * GF_CONV_KERNEL;
+    const unsigned long long batch_row_base =
+        (unsigned long long) batch_index * query_count;
+
+    float s0, s1, s2, s3;
+    if (token_start == 0U) {
+        s0 = persistent_state[state_base + 0ULL];
+        s1 = persistent_state[state_base + 1ULL];
+        s2 = persistent_state[state_base + 2ULL];
+        s3 = persistent_state[state_base + 3ULL];
+    } else {
+        // GF_CONV_TILE_T == 128 >= 3, so non-zero tiles have token_start >= 3
+        // and read their exact 3-token causal halo from `combined`. `s0` is
+        // overwritten by `s1` on the first iteration (token_start < token_end).
+        s0 = 0.0f;
+        s1 = (float) combined[
+            ((batch_row_base + token_start - 3U) * GF_CONV_STREAMS + stream_index) *
+                GF_CONV_CHANNELS + channel];
+        s2 = (float) combined[
+            ((batch_row_base + token_start - 2U) * GF_CONV_STREAMS + stream_index) *
+                GF_CONV_CHANNELS + channel];
+        s3 = (float) combined[
+            ((batch_row_base + token_start - 1U) * GF_CONV_STREAMS + stream_index) *
+                GF_CONV_CHANNELS + channel];
+    }
+
+    const unsigned long long weight_base =
+        (unsigned long long) channel * GF_CONV_KERNEL;
+    const float w0 = weight[weight_base + 0ULL];
+    const float w1 = weight[weight_base + 1ULL];
+    const float w2 = weight[weight_base + 2ULL];
+    const float w3 = weight[weight_base + 3ULL];
+
+    for (unsigned int token = token_start; token < token_end; ++token) {
+        const unsigned long long row = batch_row_base + token;
+        const float newest = (float) combined[
+            (row * GF_CONV_STREAMS + stream_index) * GF_CONV_CHANNELS + channel];
+        s0 = s1;
+        s1 = s2;
+        s2 = s3;
+        s3 = newest;
+        const float correlation = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        const float activated = correlation / (1.0f + __expf(-correlation));
+        output[row * GF_CONV_CHANNELS + channel] = __float2bfloat16(activated);
+    }
+
+    if (tile_index + 1U == tiles_per_batch) {
+        staged_state[state_base + 0ULL] = s0;
+        staged_state[state_base + 1ULL] = s1;
+        staged_state[state_base + 2ULL] = s2;
+        staged_state[state_base + 3ULL] = s3;
+    }
+}

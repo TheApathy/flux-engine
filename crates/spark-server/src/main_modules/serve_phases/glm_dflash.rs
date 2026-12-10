@@ -3,8 +3,9 @@
 //! GLM-5.3 speculative-decoding admission at serve time.
 //!
 //! GLM speculates only through its own DFlash2 drafter and policy verifier on
-//! the EXL3 checkpoint. The proposal block is pinned by the checkpoint (8);
-//! the verify width is bounded separately by `--glm-dflash-max-drafts`.
+//! the EXL3 or FluxQuant-4 (`fq4-k288`) checkpoint. The proposal block is pinned
+//! by the checkpoint (8); the verify width is bounded separately by
+//! `--glm-dflash-max-drafts`.
 
 use anyhow::{Result, bail, ensure};
 use spark_model::weight_loader::DsparkVerifyMode;
@@ -25,6 +26,7 @@ pub(in crate::main_modules) struct GlmDflashRuntimeOptions<'a> {
     pub ddtree_budget: Option<usize>,
     pub has_donor_model: bool,
     pub mtp_gate: Option<&'a str>,
+    pub ngram_arbiter: bool,
 }
 
 fn validate_runtime_options(options: GlmDflashRuntimeOptions<'_>) -> Result<()> {
@@ -101,6 +103,11 @@ pub(in crate::main_modules) fn resolve_glm_dflash(
             max_drafts.is_none(),
             "--glm-dflash-max-drafts applies only to GLM-5.3"
         );
+        ensure!(
+            !(dflash && runtime.ngram_arbiter),
+            "--ngram-speculative cannot be combined with --dflash on {model_type}; \
+             hybrid n-gram + DFlash2 is currently supported only on GLM-5.3"
+        );
         return Ok(None);
     }
     if speculative {
@@ -114,11 +121,16 @@ pub(in crate::main_modules) fn resolve_glm_dflash(
             max_drafts.is_none(),
             "--glm-dflash-max-drafts requires --dflash"
         );
+        ensure!(
+            !runtime.ngram_arbiter,
+            "GLM-5.3 has no standalone K=2 --ngram-speculative path; pass --dflash \
+             --ngram-speculative for lossless hybrid n-gram + DFlash2"
+        );
         return Ok(None);
     }
     ensure!(
         is_glm53_exl3,
-        "GLM-5.3 DFlash2 requires the EXL3 checkpoint; serve the GGUF target-only"
+        "GLM-5.3 DFlash2 requires the EXL3 or FluxQuant-4 checkpoint; serve the GGUF target-only"
     );
     validate_runtime_options(runtime)?;
     ensure!(
@@ -171,6 +183,7 @@ mod tests {
             ddtree_budget: None,
             has_donor_model: false,
             mtp_gate: None,
+            ngram_arbiter: false,
         }
     }
 
@@ -279,6 +292,41 @@ mod tests {
                 },
             )
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn hybrid_ngram_with_dflash_is_admitted_only_for_glm53_dflash2() {
+        let with_ngram = GlmDflashRuntimeOptions {
+            ngram_arbiter: true,
+            ..runtime()
+        };
+        assert_eq!(
+            resolve("glm5_next", true, true, false, Some(8), Some(4), with_ngram).unwrap(),
+            Some(4)
+        );
+        // Standalone --ngram on GLM without --dflash is refused.
+        assert!(resolve("glm5_next", true, false, false, None, None, with_ngram).is_err());
+        // GGUF GLM cannot run DFlash2 + ngram.
+        assert!(
+            resolve(
+                "glm5_next",
+                false,
+                true,
+                false,
+                Some(8),
+                Some(4),
+                with_ngram
+            )
+            .is_err()
+        );
+        // Non-GLM models refuse --dflash + --ngram-speculative so scheduler precedence cannot shadow one.
+        assert!(resolve("qwen3_next", false, true, false, Some(15), None, with_ngram).is_err());
+        assert!(resolve("qwen4_exp", false, true, false, Some(15), None, with_ngram).is_err());
+        // Standalone --ngram on non-GLM models remains untouched here.
+        assert_eq!(
+            resolve("qwen3_next", false, false, false, None, None, with_ngram).unwrap(),
+            None
         );
     }
 }

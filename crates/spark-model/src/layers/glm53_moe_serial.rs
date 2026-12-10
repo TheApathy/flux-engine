@@ -9,7 +9,8 @@
 //! path earns no performance credit.
 
 use anyhow::{Context, Result, bail};
-use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
 use spark_runtime::weights::gguf::GgmlType;
 
 use super::glm53_moe_overlap::{self, Glm53MoeOverlap};
@@ -106,6 +107,7 @@ pub struct Glm53SerialMoeKernels {
     activations: Glm53ActivationKernels,
     exl3_moe: Option<Glm53Exl3MoeKernels>,
     exl3_cast: Option<Glm53Exl3CastKernels>,
+    shared_mxfp8_dual_swiglu: Option<[KernelHandle; 3]>,
     /// The grouped kernels, loaded ALONGSIDE the serial ones rather than
     /// instead of them. One struct, two methods, so the A/B is on one binary
     /// and a regression localises in a single run.
@@ -131,6 +133,7 @@ impl Glm53SerialMoeKernels {
             activations: Glm53ActivationKernels::load(gpu)?,
             exl3_moe: None,
             exl3_cast: None,
+            shared_mxfp8_dual_swiglu: None,
             // Only the eleven types the grouped kernel is DEFINED for. Q3_K has
             // no grouped definition, so a Q3_K bank falls to the serial path by
             // failing to resolve here rather than by resolving a symbol that was
@@ -173,6 +176,20 @@ impl Glm53SerialMoeKernels {
         let mut kernels = Self::load(gpu)?;
         kernels.exl3_moe = Some(Glm53Exl3MoeKernels::load_with_route_policy(gpu, policy)?);
         kernels.exl3_cast = Some(Glm53Exl3CastKernels::load(gpu)?);
+        kernels.shared_mxfp8_dual_swiglu = Some([
+            gpu.kernel(
+                "glm53_kda",
+                "atlas_glm53_mxfp8_shared_gate_up_swiglu_m1_sm121",
+            )?,
+            gpu.kernel(
+                "glm53_kda",
+                "atlas_glm53_mxfp8_shared_gate_up_swiglu_m5_sm121",
+            )?,
+            gpu.kernel(
+                "glm53_kda",
+                "atlas_glm53_mxfp8_shared_gate_up_swiglu_m8_sm121",
+            )?,
+        ]);
         Ok(kernels)
     }
 
@@ -575,6 +592,76 @@ impl Glm53SerialMoeKernels {
     ) -> Result<()> {
         self.exl3_expert_rows(
             gpu, 1, weights, input, gate, up, swiglu, output, scratch, stream,
+        )
+    }
+
+    /// Run only the shared expert branch (`gate -> up -> SwiGLU_10 -> down`) across `rows` tokens.
+    ///
+    /// When `rows <= 8` and both `gate` and `up` are bound as native small-M `MXFP8`, fuses
+    /// `gate + up + clamped SwiGLU_10` into a single SM121 GEMV launch (cutting 2 launches and
+    /// eliminating intermediate `gate`/`up` DRAM traffic per MoE layer, bit-exact to the split path).
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_shared_exl3_rows(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        weights: &Glm53Exl3ExpertWeights,
+        input: GgmlIqBuffer,
+        gate: GgmlIqBuffer,
+        up: GgmlIqBuffer,
+        swiglu: GgmlIqBuffer,
+        output: GgmlIqBuffer,
+        scratch: Glm53Exl3ProjectionScratch,
+        stream: u64,
+    ) -> Result<()> {
+        if (1..=8).contains(&rows)
+            && let Some(dual_kernels) = self.shared_mxfp8_dual_swiglu
+            && let (Some(gate_mxfp8), Some(up_mxfp8)) =
+                (weights.gate.native_mxfp8(), weights.up.native_mxfp8())
+            && gate_mxfp8.gemv_m1_kernel.is_some()
+            && up_mxfp8.gemv_m1_kernel.is_some()
+            && weights.gate.size_k() == HIDDEN
+            && weights.gate.size_n() == SHARED_INTERMEDIATE
+            && weights.up.size_k() == HIDDEN
+            && weights.up.size_n() == SHARED_INTERMEDIATE
+            && input.ptr != DevicePtr::NULL
+            && input.ptr.0.is_multiple_of(16)
+            && input.bytes == usize::try_from(rows)? * (HIDDEN as usize) * 2
+            && swiglu.ptr != DevicePtr::NULL
+            && swiglu.bytes == usize::try_from(rows)? * (SHARED_INTERMEDIATE as usize) * 2
+            && gate_mxfp8.weight_e4m3.ptr.0.is_multiple_of(16)
+            && up_mxfp8.weight_e4m3.ptr.0.is_multiple_of(16)
+        {
+            let dual_kernel = match rows {
+                1 => dual_kernels[0],
+                2..=5 => dual_kernels[1],
+                _ => dual_kernels[2],
+            };
+            KernelLaunch::new(gpu, dual_kernel)
+                .grid([SHARED_INTERMEDIATE.div_ceil(8), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(input.ptr)
+                .arg_ptr(gate_mxfp8.weight_e4m3.ptr)
+                .arg_ptr(gate_mxfp8.weight_scale_128x4.ptr)
+                .arg_ptr(up_mxfp8.weight_e4m3.ptr)
+                .arg_ptr(up_mxfp8.weight_scale_128x4.ptr)
+                .arg_ptr(swiglu.ptr)
+                .arg_u32(rows)
+                .arg_u32(SHARED_INTERMEDIATE)
+                .arg_u32(HIDDEN)
+                .launch(stream)?;
+            return self.exl3_linear_rows(
+                gpu,
+                rows,
+                &weights.down,
+                swiglu,
+                output,
+                scratch,
+                stream,
+            );
+        }
+        self.exl3_expert_rows(
+            gpu, rows, weights, input, gate, up, swiglu, output, scratch, stream,
         )
     }
 

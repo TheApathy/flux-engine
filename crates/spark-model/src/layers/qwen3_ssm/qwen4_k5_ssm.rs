@@ -16,9 +16,10 @@ pub(super) enum Qwen4ExactSsmRowsRoute {
 impl Qwen4ExactSsmRowsRoute {
     fn admits(self, rows: usize) -> bool {
         match self {
-            // 2..=9 via `qwen4_hybrid_rows`, plus 1 for anchor-only slots inside
+            // 2..=16 via `qwen4_hybrid_rows`, plus 1 for anchor-only slots inside
             // ragged cross-sequence frames (`qwen4_hybrid_cross_seq_rows`);
-            // the projection/conv/GDN sequence kernels are row-count parameterized.
+            // the projection/conv/GDN sequence kernels are row-count parameterized
+            // up to `GDN_LAZY_MAX_K = 16`.
             Self::LegacyK5OrK9 => (1..=crate::layers::QWEN4_HYBRID_MAX_ROWS).contains(&rows),
             Self::NativeK16 => rows == 16,
         }

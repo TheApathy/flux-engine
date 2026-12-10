@@ -37,6 +37,7 @@ engram-tokenizer = ["dep:tokenizers"]
 [dependencies]
 atlas-core = { workspace = true }
 atlas-kernels = { workspace = true }
+atlas-quant = { workspace = true }
 # `default-features = false` so the metal feature can opt out of
 # spark-runtime's `cuda` default — otherwise the dep line silently
 # re-enables cudarc on every build.
@@ -93,6 +94,11 @@ required-features = ["cuda"]
 [[example]]
 name = "dspark_argmax_add_microtest"
 path = "examples/dspark_argmax_add_microtest.rs"
+required-features = ["cuda"]
+
+[[example]]
+name = "dsv41_fq4_layer0_microtest"
+path = "examples/dsv41_fq4_layer0_microtest.rs"
 required-features = ["cuda"]
 
 # Live raw-BF16 parity oracle for the exact dynamic-M NVFP4 LM-head GEMV.

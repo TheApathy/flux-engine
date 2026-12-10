@@ -1753,22 +1753,33 @@ impl BlockDiffusionDraftHead {
             return Ok(None);
         }
 
-        let lm_stride = self.target_vocab_size.min(self.vocab_size);
-        if lm_stride == 0 || lm_stride > u32::MAX as usize {
-            return Ok(None);
-        }
-        let Some(needed_logits_bytes) = m_out
-            .checked_mul(lm_stride)
-            .and_then(|elems| elems.checked_mul(bf16))
-        else {
-            return Ok(None);
+        let lm_stride = if let Some(ds) = self.dspark16.as_ref() {
+            if m_out > ds.max_out_rows {
+                return Ok(None);
+            }
+            ds.draft_vocab_size
+        } else {
+            if !self.lm_head_path_valid(policy.lm_head_nvfp4) {
+                return Ok(None);
+            }
+            let stride = self
+                .active_hot_vocab_lm_head_for_request(policy.lm_head_nvfp4)
+                .map(|hot| hot.vocab as usize)
+                .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size));
+            if stride == 0 || stride > u32::MAX as usize {
+                return Ok(None);
+            }
+            let Some(needed_logits_bytes) = m_out
+                .checked_mul(stride)
+                .and_then(|elems| elems.checked_mul(bf16))
+            else {
+                return Ok(None);
+            };
+            if ctx.buffers.logits().is_null() || ctx.buffers.sizes().logits < needed_logits_bytes {
+                return Ok(None);
+            }
+            stride
         };
-        if ctx.buffers.logits().is_null() || ctx.buffers.sizes().logits < needed_logits_bytes {
-            return Ok(None);
-        }
-        if !self.lm_head_path_valid(policy.lm_head_nvfp4) {
-            return Ok(None);
-        }
         if let Some(sel) = &self.selector
             && (sel.top_k != super::DDTREE_TOP_K_MAX
                 || super::forward_block::checked_topk_layout(
@@ -2042,12 +2053,13 @@ impl BlockDiffusionDraftHead {
             staged_specs_buf[..b].copy_from_slice(&gumbel_specs_buf[..b]);
         }
 
-        let writes_out_probs = matches!(
-            selector_mode,
-            BatchedSelectorMode::GumbelK32 { .. }
-                | BatchedSelectorMode::ProbabilisticRejection { .. }
-                | BatchedSelectorMode::GreedyNgramBatched { .. }
-        );
+        let writes_out_probs = self.dspark16.is_some()
+            || matches!(
+                selector_mode,
+                BatchedSelectorMode::GumbelK32 { .. }
+                    | BatchedSelectorMode::ProbabilisticRejection { .. }
+                    | BatchedSelectorMode::GreedyNgramBatched { .. }
+            );
 
         // Select execution stream and double-buffered output slot.
         // When `ATLAS_DFLASH_ASYNC=1` is active and eligible (and secondary
@@ -2080,6 +2092,9 @@ impl BlockDiffusionDraftHead {
         let batch_out_probs_out = self.scratch.batch_out_probs_for_slot(output_slot);
 
         // ── Stage 1: Batched incremental PostRope context append ──
+        for dstate in dstates.iter_mut() {
+            dstate.flush_pending_hc4_batch_frame(gpu, exec_stream)?;
+        }
         for (s, plan) in plans.iter().enumerate() {
             if plan.invalidate_prev {
                 invalidate_dstate_ctx_kv_ranges(dstates[s]);
@@ -2164,10 +2179,18 @@ impl BlockDiffusionDraftHead {
             n_attn_scratch,
             max_sel_rows,
             lm_stride,
-            logits_bytes: ctx.buffers.sizes().logits,
+            logits_bytes: self.dspark16.as_ref().map_or_else(
+                || ctx.buffers.sizes().logits,
+                |ds| ds.max_out_rows * ds.draft_vocab_size * 2,
+            ),
             rejection_mode,
             available_rejection_sinks,
         });
+        if let Some(ds) = self.dspark16.as_ref()
+            && padded_b * gamma_eff > ds.max_out_rows
+        {
+            padded_b = b;
+        }
         if rejection_mode
             && padded_b > b
             && !assign_padded_rejection_q_sinks(
@@ -2215,10 +2238,20 @@ impl BlockDiffusionDraftHead {
                 mask_id,
                 |l, s| dstates[s].ctx_k_cache[l].0,
                 |l, s| dstates[s].ctx_v_cache[l].0,
-                (use_gumbel_selector || rejection_mode).then_some(&staged_specs_buf[..padded_b]),
+                (use_gumbel_selector || rejection_mode || self.dspark16.is_some())
+                    .then_some(&staged_specs_buf[..padded_b]),
                 rejection_mode.then_some(&q_row_bases_buf[..padded_b]),
                 exec_stream,
             )?;
+            if self.dspark16.is_some() {
+                self.dspark16_upload_hist_batched(
+                    gpu,
+                    dstates,
+                    last_tokens,
+                    padded_b,
+                    exec_stream,
+                )?;
+            }
             if matches!(
                 selector_mode,
                 BatchedSelectorMode::GreedyNgramBatched { .. }
@@ -2302,8 +2335,12 @@ impl BlockDiffusionDraftHead {
             gpu.launch_graph(graph, exec_stream)?;
         } else if graph_enabled {
             crate::layers::qwen4_fast_proj::warm_coalesced_nvfp4_kernels(gpu);
-            let bf16_lm_head_fallback = (lm_head_tag == LM_HEAD_PATH_TAG_BF16
-                && self.lm_head_shared_nvfp4_exact.is_none())
+            let bf16_lm_head_fallback = (self.dspark16.is_none()
+                && lm_head_tag == LM_HEAD_PATH_TAG_BF16
+                && self.lm_head_shared_nvfp4_exact.is_none()
+                && self
+                    .active_hot_vocab_lm_head_for_request(policy.lm_head_nvfp4)
+                    .is_none())
             .then_some((logits_out, lm_stride as u32));
             self.prewarm_stage2_cublas(
                 padded_m_total_u32,
@@ -2898,6 +2935,39 @@ impl BlockDiffusionDraftHead {
             self.scratch.stream_acc
         };
 
+        if self.dspark16.is_some() {
+            ops::rms_norm(
+                gpu,
+                self.kernels.rms_norm,
+                compact_stream,
+                &self.norm,
+                self.scratch.norm_buf,
+                m_out as u32,
+                h,
+                self.rms_norm_eps,
+                stream,
+            )?;
+            let gumbel_ptrs = Some(super::dspark16::Dspark16GumbelPtrs {
+                seeds: meta_ptrs.batch_gumbel_seeds,
+                step0_pos: meta_ptrs.batch_gumbel_step0_pos,
+                temps: meta_ptrs.batch_gumbel_temps,
+                top_ks: meta_ptrs.batch_gumbel_top_ks,
+                top_ps: meta_ptrs.batch_gumbel_top_ps,
+                min_ps: meta_ptrs.batch_gumbel_min_ps,
+            });
+            self.dspark16_run_head(
+                gpu,
+                self.scratch.norm_buf,
+                b,
+                gamma_eff,
+                draft_tokens_out,
+                batch_out_probs_out,
+                gumbel_ptrs,
+                stream,
+            )?;
+            return Ok(());
+        }
+
         // 5–6. Final RMSNorm + shared LM head (Tensor Core coalesced NVFP4
         //      W4A16 GEMM across all C>=2 cohorts, including m_out > 32)
         //      directly into `ctx.buffers.logits()` (zero extra VRAM),
@@ -2916,6 +2986,7 @@ impl BlockDiffusionDraftHead {
         )?;
 
         // 7–8. Candidate selector walk (batched K<=32 / K=16) OR row-parallel argmax.
+        let hot_lm_head = self.active_hot_vocab_lm_head_for_request(lm_head_nvfp4);
         if let Some(sel) = &self.selector {
             let max_sel_rows = self.gamma.max(DFLASH_BATCH_MAX_SEL_ROWS);
             let use_radix_topk = matches!(
@@ -2967,6 +3038,19 @@ impl BlockDiffusionDraftHead {
                     topk_layout.num_rows,
                     topk_layout.vocab,
                     topk_layout.k as u32,
+                    stream,
+                )?;
+            }
+            if let Some(hot) = hot_lm_head {
+                let remap_count = u32::try_from(m_out.saturating_mul(shortlist_k))
+                    .map_err(|_| anyhow::anyhow!("hot-vocab batched remap count exceeds u32"))?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    self.scratch.topk_tokens_dev,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
                     stream,
                 )?;
             }
@@ -3105,26 +3189,42 @@ impl BlockDiffusionDraftHead {
                     )?;
                 }
             }
-        } else if matches!(selector_mode, BatchedSelectorMode::ArgmaxRows) {
-            ops::argmax_bf16_rows(
-                gpu,
-                self.kernels.argmax_rows,
-                logits_out,
-                draft_tokens_out,
-                lm_stride as u32,
-                lm_stride as u32,
-                m_out as u32,
-                stream,
-            )?;
         } else {
-            let logit_row_bytes = lm_stride * bf16;
-            for i in 0..m_out {
-                ops::argmax_bf16(
+            if matches!(selector_mode, BatchedSelectorMode::ArgmaxRows) {
+                ops::argmax_bf16_rows(
                     gpu,
-                    self.kernels.argmax,
-                    logits_out.offset(i * logit_row_bytes),
-                    draft_tokens_out.offset(i * size_of::<u32>()),
+                    self.kernels.argmax_rows,
+                    logits_out,
+                    draft_tokens_out,
                     lm_stride as u32,
+                    lm_stride as u32,
+                    m_out as u32,
+                    stream,
+                )?;
+            } else {
+                let logit_row_bytes = lm_stride * bf16;
+                for i in 0..m_out {
+                    ops::argmax_bf16(
+                        gpu,
+                        self.kernels.argmax,
+                        logits_out.offset(i * logit_row_bytes),
+                        draft_tokens_out.offset(i * size_of::<u32>()),
+                        lm_stride as u32,
+                        stream,
+                    )?;
+                }
+            }
+            if let Some(hot) = hot_lm_head {
+                let remap_count = u32::try_from(m_out).map_err(|_| {
+                    anyhow::anyhow!("hot-vocab batched argmax remap count exceeds u32")
+                })?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    draft_tokens_out,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
                     stream,
                 )?;
             }
@@ -3303,6 +3403,33 @@ impl BlockDiffusionDraftHead {
                         stream,
                     )?;
                 }
+            }
+
+            if self.has_dspark16_fc_hc4() {
+                let hc4_slot_bytes = 4 * self.hidden_size * bf16;
+                for sl in slices {
+                    let dstate: &DflashProposerState = dstates[sl.seq_idx];
+                    if dstate.ctx_hc4_acc.is_null() {
+                        continue;
+                    }
+                    let ring = dstate.ctx_ring_state()?;
+                    let gather = ring.plan_gather(sl.abs_start, sl.count)?;
+                    for span in gather.spans() {
+                        let src = dstate.ctx_hc4_acc.offset(span.src_slot * hc4_slot_bytes);
+                        let dst = self
+                            .scratch
+                            .mlp_intermediate
+                            .offset((sl.chunk_offset + span.dst_slot) * hc4_slot_bytes);
+                        gpu.copy_d2d_async(src, dst, span.slot_count * hc4_slot_bytes, stream)?;
+                    }
+                }
+                self.dspark16_add_fc_hc4_rows(
+                    gpu,
+                    self.scratch.mlp_intermediate,
+                    self.scratch.fc_proj,
+                    chunk_rows,
+                    stream,
+                )?;
             }
 
             ops::rms_norm(

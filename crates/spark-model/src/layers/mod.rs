@@ -2356,9 +2356,9 @@ impl FfnComponent {
         Ok(())
     }
 
-    /// Exact Qwen4 speculative FFN for the qualified five- and nine-row
-    /// verifier tiles. Native MoE kernels are row-count parameterized; the
-    /// legacy split fallback remains limited to five rows.
+    /// Exact Qwen4 speculative FFN for the qualified verifier tiles (`2..=16`
+    /// with all-K/fast-host/recondition). Native MoE kernels are row-count
+    /// parameterized; the legacy split fallback remains limited to five rows.
     pub fn forward_qwen4_exact_rows(
         &self,
         input: DevicePtr,
@@ -2374,7 +2374,7 @@ impl FfnComponent {
                 || (all_k_admitted
                     && ((2..=QWEN4_HYBRID_MAX_ROWS).contains(&rows)
                         || (rows == 1 && QWEN4_CROSS_SEQ_RAGGED_SCOPE.with(std::cell::Cell::get)))),
-            "Qwen4 exact FFN requires 4, 5 or 9 rows (2..=9 with all-K/fast-host/recondition, or 1 in ragged scope)"
+            "Qwen4 exact FFN requires 4, 5 or 9 rows (2..={QWEN4_HYBRID_MAX_ROWS} with all-K/fast-host/recondition, or 1 in ragged scope)"
         );
         let native = qwen4_k5_native_moe_selected();
         // Only K=5 has a split fallback; every other width needs the native
@@ -2614,9 +2614,9 @@ pub(crate) fn qwen4_k5_native_moe_selected() -> bool {
 /// K=9; with it set, `ATLAS_QWEN4_K4_HYBRID=1` additionally admits K=4
 /// (`--num-drafts 3`), and any of `ATLAS_QWEN4_HYBRID_ALL_K=1`,
 /// `ATLAS_QWEN4_VERIFY_FAST_HOST=1`, or `qwen4_mtp_rows::recondition_engaged()`
-/// admits every K in `2..=9`. Process-constant for `rows >= 2` (so graph
-/// capture sees one answer), while `rows == 1` additionally checks the
-/// thread-local `QWEN4_CROSS_SEQ_RAGGED_SCOPE`.
+/// admits every K in `2..=16` (`QWEN4_HYBRID_MAX_ROWS`). Process-constant for
+/// `rows >= 2` (so graph capture sees one answer), while `rows == 1`
+/// additionally checks the thread-local `QWEN4_CROSS_SEQ_RAGGED_SCOPE`.
 pub(crate) fn qwen4_hybrid_rows(rows: usize) -> bool {
     if rows == 1 && QWEN4_CROSS_SEQ_RAGGED_SCOPE.with(std::cell::Cell::get) {
         return qwen4_hybrid_cross_seq_rows(rows);
@@ -2658,7 +2658,9 @@ pub(crate) fn qwen4_hybrid_all_k() -> bool {
         *GATE.get_or_init(|| {
             let on = read_live();
             if on {
-                tracing::info!("ENGAGED ATLAS_QWEN4_HYBRID_ALL_K: exact hybrid verify rows 2..=9");
+                tracing::info!(
+                    "ENGAGED ATLAS_QWEN4_HYBRID_ALL_K: exact hybrid verify rows 2..={QWEN4_HYBRID_MAX_ROWS}"
+                );
             }
             on
         })
@@ -2700,15 +2702,16 @@ pub(crate) fn qwen4_verify_fast_host_selected() -> bool {
 }
 
 /// Largest verify width the all-K hybrid admits (the native exact MoE dedup
-/// tier and the exact projection tiers cover it; K9 was already qualified).
-pub(crate) const QWEN4_HYBRID_MAX_ROWS: usize = 9;
+/// tier, the m17 exact projection tier, GDN `GDN_LAZY_MAX_K = 16`, and QSA
+/// journaled verify all cover `2..=16`).
+pub(crate) const QWEN4_HYBRID_MAX_ROWS: usize = 16;
 
 /// Largest active-request frame admitted by the target-only native Qwen4
 /// route and wide cross-sequence batched verify (`C=64 x K=4` or `C=32 x K=8`
 /// on `> 64`-SM GPUs). Exact projection, hyperconnection, PLE, recurrent
 /// pointer-table and arena contracts are all provisioned to this same ceiling.
 /// This is separate from per-sequence speculative verifier width, which
-/// remains capped at K9 above.
+/// remains capped at K16 above.
 pub(crate) const QWEN4_NATIVE_MAX_ROWS: usize = 256;
 
 pub(crate) const fn qwen4_hybrid_rows_policy(rows: usize, k5: bool, k4: bool, all_k: bool) -> bool {
@@ -2757,22 +2760,22 @@ mod qwen4_hybrid_rows_tests {
     }
 
     #[test]
-    fn all_k_admits_exactly_two_through_nine() {
-        for rows in 0..=17 {
+    fn all_k_admits_exactly_two_through_sixteen() {
+        for rows in 0..=18 {
             assert_eq!(
                 p(rows, true, false, true),
-                (2..=9).contains(&rows),
+                (2..=16).contains(&rows),
                 "rows={rows}"
             );
         }
     }
 
     #[test]
-    fn cross_seq_all_k_admits_one_through_nine_for_ragged_slots() {
-        for rows in 0..=17 {
+    fn cross_seq_all_k_admits_one_through_sixteen_for_ragged_slots() {
+        for rows in 0..=18 {
             assert_eq!(
                 cp(rows, true, false, true),
-                (1..=9).contains(&rows),
+                (1..=16).contains(&rows),
                 "rows={rows}"
             );
             assert_eq!(

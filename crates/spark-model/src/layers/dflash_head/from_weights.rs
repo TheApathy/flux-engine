@@ -475,6 +475,11 @@ impl BlockDiffusionDraftHead {
             } else {
                 KernelHandle(0)
             },
+            dflash_remap_hot_vocab_ids: crate::layers::try_kernel(
+                gpu,
+                "dflash2_selector",
+                "dflash_remap_hot_vocab_ids",
+            ),
             split_ctx_h128_batched: if head_dim == 128 {
                 crate::layers::try_kernel(
                     gpu,
@@ -580,6 +585,26 @@ impl BlockDiffusionDraftHead {
             } else {
                 crate::layers::try_kernel(gpu, "fp8_gemm_dflash", "fp8_gemm_t_m16_n64_rowscale")
             },
+            fp8_gemm_coalesced_m16: crate::layers::try_kernel(
+                gpu,
+                "w4a16",
+                "fp8_gemm_coalesced_m16",
+            ),
+            fp8_gemm_coalesced_m32: crate::layers::try_kernel(
+                gpu,
+                "w4a16",
+                "fp8_gemm_coalesced_m32",
+            ),
+            fp8_gemm_coalesced_m64: crate::layers::try_kernel(
+                gpu,
+                "w4a16",
+                "fp8_gemm_coalesced_m64",
+            ),
+            fp8_gemm_coalesced_m128: crate::layers::try_kernel(
+                gpu,
+                "w4a16",
+                "fp8_gemm_coalesced_m128",
+            ),
         };
         if weights.markov.is_some() {
             tracing::info!(
@@ -989,11 +1014,12 @@ impl BlockDiffusionDraftHead {
                 );
             }
             _ if weights.config.is_draft_block_causal() => {
+                let sw = weights.config.sliding_window.unwrap_or(0) as u32;
                 tracing::info!(
                     "DFlash checkpoint declares causal draft block attention across all \
-                     {num_layers} full-attention layers"
+                     {num_layers} layers (sliding_window={sw})"
                 );
-                (vec![0; num_layers], vec![true; num_layers])
+                (vec![sw; num_layers], vec![true; num_layers])
             }
             _ => (Vec::new(), Vec::new()),
         };
@@ -1008,7 +1034,7 @@ impl BlockDiffusionDraftHead {
         // load-time quantizer while exact ModelOpt payloads pass through their
         // already-packed weights/scales directly. The top-level BF16 `fc`
         // projection is runtime-quantized in both NVFP4 cases.
-        let (layers, fc_nvfp4, fc_fp8, fc_after, quantized_bf16_sources) = match quantization {
+        let (layers, fc_nvfp4, fc_fp8, fc_after, mut quantized_bf16_sources) = match quantization {
             DflashQuantization::Bf16 => {
                 let layers: Vec<DflashLayerQuantWeights> = weights
                     .layers
@@ -1514,7 +1540,9 @@ impl BlockDiffusionDraftHead {
         // and the DFlash2 candidate selector consume its activations too.
         let mut lm_head_shared_fp8 = None;
         let norm = weights.norm;
-        if std::env::var("ATLAS_DFLASH_LM_HEAD_FP8").ok().as_deref() == Some("1") {
+        if weights.dspark16.is_none()
+            && std::env::var("ATLAS_DFLASH_LM_HEAD_FP8").ok().as_deref() == Some("1")
+        {
             let absmax_k = crate::layers::try_kernel(gpu, "quantize_nvfp4", "nvfp4_global_absmax");
             let tofp8_k = crate::layers::try_kernel(gpu, "w4a16", "bf16_to_fp8");
             if kernels.fp8_gemm_t.0 == 0 || absmax_k.0 == 0 || tofp8_k.0 == 0 {
@@ -1616,6 +1644,23 @@ impl BlockDiffusionDraftHead {
             None
         };
 
+        let dspark16 = if let Some(dspark16_weights) = weights.dspark16 {
+            let has_fp8_gemm =
+                kernels.fp8_gemm_coalesced_m16.0 != 0 || kernels.fp8_gemm_dflash.0 != 0;
+            Some(super::dspark16::Dspark16Head::from_weights(
+                dspark16_weights,
+                hidden_size,
+                ctx_window,
+                max_sel_rows,
+                quantization,
+                has_fp8_gemm,
+                gpu,
+                &mut quantized_bf16_sources,
+            )?)
+        } else {
+            None
+        };
+
         // Batched DFlash2 exclusively reads/writes per-layer PostRope
         // `ctx_{k,v}_cache` and never touches per-sequence `ctx_fc_cache`
         // (saving 10-20 MiB/seq across concurrent cohorts).
@@ -1649,6 +1694,8 @@ impl BlockDiffusionDraftHead {
             lm_head_shared_t_ldb: 0,
             lm_head_shared_nvfp4_exact: None,
             lm_head_exact_kernels: None,
+            lm_head_shared_nvfp4_hot: None,
+            lm_head_shared_fp8_hot: None,
             lm_head_shared_fp8,
             hidden_norm: weights.hidden_norm,
             norm,
@@ -1660,6 +1707,7 @@ impl BlockDiffusionDraftHead {
             markov,
             selector: selector_weights,
             dspine,
+            dspark16,
             layers,
             w4a4_shadow,
             scratch,
@@ -1683,6 +1731,8 @@ impl BlockDiffusionDraftHead {
             fused_event_armed: std::sync::atomic::AtomicBool::new(false),
             batched_noise_graph: Mutex::new(super::batched_propose::BatchedNoiseGraphCache::new()),
             q_row_bases_released: std::sync::atomic::AtomicBool::new(false),
+            lm_head_hot_released: std::sync::atomic::AtomicBool::new(false),
+            lm_head_fp8_hot_released: std::sync::atomic::AtomicBool::new(false),
             skip_ctx_fc_cache,
             target_is_moe: None,
             target_is_compact_moe: false,
@@ -2118,6 +2168,7 @@ mod tests {
             confidence: None,
             selector: None,
             dspine: None,
+            dspark16: None,
         };
         let gpu = MockGpuBackend::new();
         let head = BlockDiffusionDraftHead::from_weights(

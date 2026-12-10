@@ -31,6 +31,7 @@ mod glm53_exl3_linear;
 mod glm53_exl3_native;
 mod glm53_exl3_target;
 mod glm53_exl3_vision;
+pub mod glm53_fq4;
 mod glm53_gguf;
 mod glm53_prefill;
 mod minimax;
@@ -84,18 +85,19 @@ pub use glm53_exl3_device::{
     Glm53Exl3DeviceTensor, load_glm53_exl3_store,
 };
 pub use glm53_exl3_linear::{
-    Glm53Exl3Bf16LinearBuffers, Glm53Exl3Linear, Glm53Exl3LinearBuffers,
-    PreparedGlm53Exl3Bf16Linear, PreparedGlm53Exl3Linear,
+    Glm53Exl3Bf16LinearBuffers, Glm53Exl3Linear, Glm53Exl3LinearBuffers, Glm53NativeMxfp8Linear,
+    Glm53NativeNvfp4Linear, PreparedGlm53Exl3Bf16Linear, PreparedGlm53Exl3Linear,
 };
 pub use glm53_exl3_native::{
     Glm53Exl3NativeDtype, Glm53Exl3NativeLoadError, Glm53Exl3NativeStore, Glm53Exl3NativeTensor,
     materialize_glm53_exl3_native,
 };
 pub use glm53_exl3_target::{
-    GLM53_EXL3_TARGET_EXPERTS, GLM53_EXL3_TARGET_LAYERS, Glm53Exl3AttentionWeights,
-    Glm53Exl3DenseFfnWeights, Glm53Exl3DsaWeights, Glm53Exl3ExpertWeights, Glm53Exl3FfnWeights,
-    Glm53Exl3HyperBranchWeights, Glm53Exl3HyperWeights, Glm53Exl3KdaWeights, Glm53Exl3MoeWeights,
-    Glm53Exl3NormWeights, Glm53Exl3TargetLayerWeights, Glm53Exl3TargetWeights,
+    GLM53_EXL3_TARGET_EXPERTS, GLM53_EXL3_TARGET_LAYERS, Glm53CustomRoutedMoe,
+    Glm53Exl3AttentionWeights, Glm53Exl3DenseFfnWeights, Glm53Exl3DsaWeights,
+    Glm53Exl3ExpertWeights, Glm53Exl3FfnWeights, Glm53Exl3HyperBranchWeights,
+    Glm53Exl3HyperWeights, Glm53Exl3KdaWeights, Glm53Exl3MoeWeights, Glm53Exl3NormWeights,
+    Glm53Exl3TargetLayerWeights, Glm53Exl3TargetWeights,
 };
 pub use glm53_exl3_vision::{
     GLM53_EXL3_VISION_BLOCKS, GLM53_EXL3_VISION_LINEAR_COUNT,

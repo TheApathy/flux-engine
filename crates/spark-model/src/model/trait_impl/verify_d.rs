@@ -414,6 +414,34 @@ const QWEN4_UNIFIED_PLE_VERIFY_GRAPH_BIT: u32 = 1 << 11;
 /// Bit 12: Unified 48-layer verify graph overlaps PLE `dequant + key_proj + value_proj`
 /// on `secondary_stream` concurrently with `embed + Layer 0` via in-graph fork/join events.
 const QWEN4_UNIFIED_PLE_OVERLAP_VERIFY_GRAPH_BIT: u32 = 1 << 12;
+/// Bit 13: Single-sequence `KEEP_LATE` (`single_seq_staged`) fused GDN verify is active.
+const QWEN4_KEEP_LATE_STAGED_VERIFY_GRAPH_BIT: u32 = 1 << 13;
+/// Bit 14: Single-sequence `KEEP_LATE` Split-V=4 fused GDN verify kernel is active.
+const QWEN4_KEEP_LATE_SPLITV4_VERIFY_GRAPH_BIT: u32 = 1 << 14;
+/// Bit 15: Scoped Tensor-Core dense/MoE routing (`ATLAS_QWEN4_C1_TC_VERIFY=1`) is active.
+const QWEN4_TC_DENSE_ACTIVE_VERIFY_GRAPH_BIT: u32 = 1 << 15;
+const QWEN4_LMHEAD_1BIT_REFINE_VERIFY_GRAPH_BIT: u32 = 1 << 16;
+
+/// Encode Qwen4 SSM `KEEP_LATE`, Split-V=4, and TC-dense topology bits for `pack_key`.
+#[inline]
+#[must_use]
+const fn verify_d_ssm_and_tc_graph_bits(
+    keep_late_staged: bool,
+    use_splitv4: bool,
+    qwen4_tc_dense_active: bool,
+) -> u32 {
+    let mut bits = 0u32;
+    if keep_late_staged {
+        bits |= QWEN4_KEEP_LATE_STAGED_VERIFY_GRAPH_BIT;
+        if use_splitv4 {
+            bits |= QWEN4_KEEP_LATE_SPLITV4_VERIFY_GRAPH_BIT;
+        }
+    }
+    if qwen4_tc_dense_active {
+        bits |= QWEN4_TC_DENSE_ACTIVE_VERIFY_GRAPH_BIT;
+    }
+    bits
+}
 
 /// Encode unified 48-layer mmap PLE verify graph topology bits for `pack_key`.
 #[inline]
@@ -499,15 +527,17 @@ const fn verify_d_gumbel_tail_graph_bits(in_graph_gumbel: bool, coalesced_lm_hea
 ///
 /// Strips suffix-only LM-head / Gumbel / rejection-tail bits (bits 5, 6, 9) so
 /// greedy (`T == 0`), Gumbel (`T > 0`), and maximal-coupling rejection verifies
-/// share ONE C=1 Layer-0 prefix graph while preserving route/tree/QSA topology
-/// bits (bits 0..=4, 10) and distinguishing fused vs split embedding kernels (bit 8).
+/// share ONE C=1 Layer-0 prefix graph while preserving route/tree/QSA/SSM/TC
+/// topology bits (bits 0..=4, 10, 13..=15) and distinguishing fused vs split
+/// embedding kernels (bit 8).
 #[inline]
 #[must_use]
 const fn verify_d_layer0_prefix_pack_key(pack_key: u32, embed_fused: bool) -> u32 {
     let shared_topology = pack_key
         & !(QWEN4_IN_GRAPH_GUMBEL_VERIFY_GRAPH_BIT
             | QWEN4_COALESCED_LMHEAD_VERIFY_GRAPH_BIT
-            | QWEN4_IN_GRAPH_REJECTION_VERIFY_GRAPH_BIT);
+            | QWEN4_IN_GRAPH_REJECTION_VERIFY_GRAPH_BIT
+            | QWEN4_LMHEAD_1BIT_REFINE_VERIFY_GRAPH_BIT);
     let embed_bit = if embed_fused {
         QWEN4_LAYER0_EMBED_FUSED_VERIFY_GRAPH_BIT
     } else {
@@ -683,25 +713,39 @@ impl VerifyKgammaEvictionPlan {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QsaRegimeEvictionPolicy {
+    /// Evict cached entries on the target slot whose QSA regime bits differ
+    /// from the new graph key (`<=2048` vs `>2048` vs non-QSA).
+    EvictMismatched,
+    /// Retain mismatched QSA regimes on the same slot and let the per-tier
+    /// LRU cap govern eviction (used when `ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS=1`
+    /// has enough capacity to keep both dense-prefix and sparse-QSA graphs warm).
+    RetainForLru,
+}
+
 /// Plan evictions from `verify_kgamma_graph` before capturing `new_key`:
-/// 1. Evict every cached entry on `new_key.0` (both suffix and Layer-0 prefix)
-///    whose QSA regime bits (`VERIFY_KGAMMA_QSA_REGIME_MASK`) differ from
-///    `new_key.2`, freeing dead pre-2048 / post-2048 / non-QSA regime graphs.
+/// 1. When `qsa_policy == EvictMismatched`, evict every cached entry on
+///    `new_key.0` (both suffix and Layer-0 prefix) whose QSA regime bits
+///    (`VERIFY_KGAMMA_QSA_REGIME_MASK`) differ from `new_key.2`, freeing dead
+///    pre-2048 / post-2048 / non-QSA regime graphs.
 /// 2. Enforce `max_entries_per_tier` on `new_key`'s tier (leaving room for
 ///    `new_key` itself) and trim the sibling tier if the cap shrank under UMA
 ///    pressure, evicting other slots first in oldest-LRU-tick order and never
 ///    evicting `preserve_other_tier_key`.
-fn plan_verify_kgamma_evictions(
+fn plan_verify_kgamma_evictions_with_policy(
     cache: &HashMap<VerifyKgammaGraphKey, GraphHandle>,
     lru: &VerifyKgammaGraphLru,
     new_key: VerifyKgammaGraphKey,
     preserve_other_tier_key: Option<VerifyKgammaGraphKey>,
     max_entries_per_tier: usize,
+    qsa_policy: QsaRegimeEvictionPolicy,
 ) -> VerifyKgammaEvictionPlan {
     let cap = max_entries_per_tier.max(1);
     let new_slot = new_key.0;
     let new_qsa_bits = verify_kgamma_qsa_regime_bits(new_key.2);
     let new_is_layer0 = verify_kgamma_is_layer0_prefix_key(&new_key);
+    let evict_mismatched_qsa = qsa_policy == QsaRegimeEvictionPolicy::EvictMismatched;
 
     let mut qsa_regime_keys = Vec::new();
     let mut same_tier_candidates = Vec::new();
@@ -711,7 +755,10 @@ fn plan_verify_kgamma_evictions(
         if key == new_key {
             continue;
         }
-        if key.0 == new_slot && verify_kgamma_qsa_regime_bits(key.2) != new_qsa_bits {
+        if evict_mismatched_qsa
+            && key.0 == new_slot
+            && verify_kgamma_qsa_regime_bits(key.2) != new_qsa_bits
+        {
             qsa_regime_keys.push(key);
             continue;
         }
@@ -743,7 +790,9 @@ fn plan_verify_kgamma_evictions(
         pk != new_key
             && cache.contains_key(&pk)
             && verify_kgamma_is_layer0_prefix_key(&pk) != new_is_layer0
-            && !(pk.0 == new_slot && verify_kgamma_qsa_regime_bits(pk.2) != new_qsa_bits)
+            && !(evict_mismatched_qsa
+                && pk.0 == new_slot
+                && verify_kgamma_qsa_regime_bits(pk.2) != new_qsa_bits)
     }));
     let other_tier_total = other_tier_candidates.len() + other_tier_preserved;
     if other_tier_total > cap {
@@ -764,6 +813,24 @@ fn plan_verify_kgamma_evictions(
         qsa_regime_keys,
         lru_keys,
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn plan_verify_kgamma_evictions(
+    cache: &HashMap<VerifyKgammaGraphKey, GraphHandle>,
+    lru: &VerifyKgammaGraphLru,
+    new_key: VerifyKgammaGraphKey,
+    preserve_other_tier_key: Option<VerifyKgammaGraphKey>,
+    max_entries_per_tier: usize,
+) -> VerifyKgammaEvictionPlan {
+    plan_verify_kgamma_evictions_with_policy(
+        cache,
+        lru,
+        new_key,
+        preserve_other_tier_key,
+        max_entries_per_tier,
+        QsaRegimeEvictionPolicy::EvictMismatched,
+    )
 }
 
 type VerifyDLayer0WarmKey = (
@@ -873,12 +940,17 @@ fn qwen4_verify_layer_route(
         2 | 3 => Qwen4VerifyLayerRoute::QualifiedBatched,
         5 if k5_hybrid_enabled => Qwen4VerifyLayerRoute::QualifiedBatched,
         4 if k5_hybrid_enabled && k4_hybrid_enabled => Qwen4VerifyLayerRoute::QualifiedBatched,
-        // ATLAS_QWEN4_HYBRID_ALL_K: a confidence-gated chain verifies at any
-        // width up to num_drafts + 1; 4 and 6..=9 join the exact hybrid rows.
-        4 | 6..=9 if k5_hybrid_enabled && all_k_hybrid_enabled => {
+        // Preserve explicit research K16 selection when requested on K=16.
+        16 if k16_batched_requested => Qwen4VerifyLayerRoute::ExperimentalK16Batched,
+        // ATLAS_QWEN4_HYBRID_ALL_K: variable-K chains (including confidence-gated
+        // and Dual-SAM-extended drafts up to QWEN4_HYBRID_MAX_ROWS = 16) verify
+        // on the qualified batched + QSA + unified-PLE-graph path without falling
+        // back to RowSerialOracle or requiring ATLAS_QWEN4_K16_BATCHED_VERIFY=1.
+        4 | 6..=crate::layers::QWEN4_HYBRID_MAX_ROWS
+            if k5_hybrid_enabled && all_k_hybrid_enabled =>
+        {
             Qwen4VerifyLayerRoute::QualifiedBatched
         }
-        16 if k16_batched_requested => Qwen4VerifyLayerRoute::ExperimentalK16Batched,
         _ => Qwen4VerifyLayerRoute::RowSerialOracle,
     };
     Ok(Some(route))
@@ -2240,6 +2312,25 @@ impl TransformerModel {
             self.use_target_high_precision_lm_head(),
             crate::layers::qwen4_fast_proj::coalesced_nvfp4_dense_enabled(),
         );
+        let gumbel_1bit_reqs_ok = !staged_gumbel_reqs.as_ref().is_some_and(|reqs| {
+            reqs.iter()
+                .any(|r| r.temperature < 0.0 || (r.temperature > 0.0 && r.top_k > 128))
+        });
+        let use_lmhead_1bit_refine = !serial.lm_head
+            && !dfs_active
+            && !stage_capture
+            && !receipt_on
+            && !kgamma_debug_dump
+            && !rejection_tail_active
+            && self.config.pp_rank == 0
+            && gumbel_1bit_reqs_ok
+            && self.verify_lmhead_vocab() as usize == self.config.vocab_size
+            && crate::model::qwen4_lm_head_1bit::is_ready_for(
+                self.lm_head_weight.weight,
+                k,
+                self.config.vocab_size,
+                self.config.final_logit_softcapping,
+            );
         let qwen4_layer0_prefix_graph = defer_qwen4_embed
             && qwen4_graph_prefix
             && super::verify_qwen4_batched::qwen4_layer0_prefix_graph_enabled()
@@ -2394,6 +2485,9 @@ impl TransformerModel {
         // Bit 10: `seq.qwen4_qsa_required` active. Prevents a cached non-QSA
         // dense graph (bit 4 = 0, bit 10 = 0) from aliasing a post-2048 sparse
         // QSA graph (bit 4 = 0, bit 10 = 1) on the same slot.
+        // Bit 13: single-sequence `KEEP_LATE` (`single_seq_staged`) active.
+        // Bit 14: single-sequence `KEEP_LATE` Split-V=4 kernel active.
+        // Bit 15: scoped Tensor-Core dense/MoE routing (`qwen4_tc_dense_active`).
         // Opt-in (`ATLAS_QWEN4_C1_TC_VERIFY=1`) scoped TC dense/MoE routing for
         // single-sequence Qwen4 verify (`k >= 6`); default OFF preserves strict
         // C=1 0-ULP bit-exact greedy parity across K=5..8.
@@ -2434,6 +2528,30 @@ impl TransformerModel {
             false
         };
         let qwen4_split_graph_prefix = qwen4_graph_prefix && !qwen4_unified_ple_graph;
+        let (keep_late_staged, keep_late_use_splitv4) = if self.config.is_qwen4_exp() {
+            let h_inter_stride = self.ssm_pool.h_intermediate_stride();
+            self.layers
+                .iter()
+                .enumerate()
+                .find_map(|(i, layer)| {
+                    if self.config.layer_type(i) != LayerType::LinearAttention {
+                        return None;
+                    }
+                    let ssm = layer
+                        .as_any()?
+                        .downcast_ref::<crate::layers::qwen3_ssm::Qwen3SsmLayer>()?;
+                    Some(ssm.single_seq_keep_late_graph_flags(
+                        seq.layer_states[i].as_ref(),
+                        k,
+                        h_inter_stride,
+                        &ctx,
+                        stream,
+                    ))
+                })
+                .unwrap_or((false, false))
+        } else {
+            (false, false)
+        };
         let pack_key =
             super::commit_plan::verify_graph_shape_key(
                 ctx.tree_aware_attn.and_then(|t| t.pack).is_some(),
@@ -2450,10 +2568,20 @@ impl TransformerModel {
                 } else {
                     0
                 }
+                | if use_lmhead_1bit_refine {
+                    QWEN4_LMHEAD_1BIT_REFINE_VERIFY_GRAPH_BIT
+                } else {
+                    0
+                }
                 | verify_d_unified_ple_graph_bits(
                     qwen4_unified_ple_graph,
                     unified_embed_fused,
                     qwen4_unified_ple_overlap,
+                )
+                | verify_d_ssm_and_tc_graph_bits(
+                    keep_late_staged,
+                    keep_late_use_splitv4,
+                    qwen4_tc_dense_active,
                 );
         let cache_key = (seq.slot_idx, k, pack_key, qwen4_k5_attention_topology);
         // Submit C=1 PLE warm-up before Layer 0 on disk-backed PLE so
@@ -2481,6 +2609,12 @@ impl TransformerModel {
         // Drain any unconsumed early-started Stage-1 work on `pstream` BEFORE
         // any layer or verify CUDA graph overwrites `self.dflash_hidden_save`.
         self.try_drain_dflash_early_stage1()?;
+        if let Some(dstate) = seq.proposer_state.as_mut().and_then(|s| {
+            s.as_any_mut()
+                .downcast_mut::<crate::layers::DflashProposerState>()
+        }) {
+            dstate.flush_pending_hc4_batch_frame(self.gpu.as_ref(), stream)?;
+        }
         let mut active_layer0_cache_key: Option<VerifyKgammaGraphKey> = None;
         if qwen4_split_graph_prefix {
             if let Some(token_ids_dev) = layer0_token_ids_dev {
@@ -3193,6 +3327,16 @@ impl TransformerModel {
                             )?;
                         }
                     }
+                    if let Some(hc4_save) = self.dflash_hc4_save
+                        && k <= self.dflash_hidden_save_rows
+                    {
+                        self.gpu.copy_d2d_async(
+                            residual,
+                            hc4_save,
+                            k * persistent_width * bf16,
+                            stream,
+                        )?;
+                    }
                 } else {
                     if let Some(pending) =
                         crate::layers::qwen4_hyper::take_pending_verify_hc_inject()
@@ -3218,6 +3362,16 @@ impl TransformerModel {
                             stream,
                         )?
                         .ok_or_else(|| anyhow::anyhow!("qwen4_exp verify missing final mixer"))?;
+                        if let Some(hc4_save) = self.dflash_hc4_save
+                            && t < self.dflash_hidden_save_rows
+                        {
+                            self.gpu.copy_d2d_async(
+                                residual.offset(row_offset),
+                                hc4_save.offset(t * persistent_width * bf16),
+                                persistent_width * bf16,
+                                stream,
+                            )?;
+                        }
                         if t == 0 {
                             self.gpu
                                 .copy_d2d_async(normed, saved_row0, h * bf16, stream)?;
@@ -3262,6 +3416,33 @@ impl TransformerModel {
             let lm_head_proof = if serial.lm_head {
                 let (_, proof) = self.dflash_k1_lm_head_argmax(normed, k, stream)?;
                 Some(proof)
+            } else if use_lmhead_1bit_refine {
+                if verify_stages {
+                    spark_runtime::cublaslt::stage_timer::set_group("");
+                    spark_runtime::cublaslt::stage_timer::mark("pre_head", stream);
+                }
+                crate::kprof!(self.gpu.as_ref(), stream, "lm_head_1bit_refine", {
+                    if gumbel_tail_active {
+                        crate::model::qwen4_lm_head_1bit::run_gumbel(
+                            self.gpu.as_ref(),
+                            normed,
+                            self.lm_head_weight.weight,
+                            self.target_gumbel_verify_buf,
+                            k,
+                            stream,
+                        )
+                    } else {
+                        crate::model::qwen4_lm_head_1bit::run_argmax(
+                            self.gpu.as_ref(),
+                            normed,
+                            self.lm_head_weight.weight,
+                            self.buffers.scratch(),
+                            k,
+                            stream,
+                        )
+                    }
+                })?;
+                None
             } else {
                 if verify_stages {
                     spark_runtime::cublaslt::stage_timer::set_group("");
@@ -3374,7 +3555,7 @@ impl TransformerModel {
             // logits stride AND the argmax range match exactly what
             // `lm_head_batched` wrote for the K=γ transposed GEMM — full vocab
             // when `ATLAS_TARGET_LMHEAD_VOCAB` truncation is off.
-            if !serial.lm_head {
+            if !serial.lm_head && !use_lmhead_1bit_refine {
                 let vocab = self.verify_lmhead_vocab() as usize;
                 let argmax_out = self.buffers.scratch();
                 if rejection_tail_active {
@@ -3714,6 +3895,16 @@ impl TransformerModel {
             );
         }
 
+        if let Some(dstate) = seq.proposer_state.as_mut().and_then(|s| {
+            s.as_any_mut()
+                .downcast_mut::<crate::layers::DflashProposerState>()
+        }) {
+            dstate.record_dspark16_verify_tokens(&seq.tokens, tokens);
+            if let Some(hc4_save) = self.dflash_hc4_save {
+                dstate.pending_hc4_save = Some(hc4_save);
+            }
+        }
+
         // See decode_verify_graphed for rationale on `seq_len += k` fix.
         for &t in tokens {
             seq.tokens.push(t);
@@ -3982,12 +4173,20 @@ impl TransformerModel {
             let mut lru = self.verify_kgamma_lru.lock();
             lru.retain_live(&cache);
 
-            let plan = plan_verify_kgamma_evictions(
+            let qsa_policy = if super::sequence::verify_graph_retain_across_reqs_enabled()
+                && effective_cap >= 12
+            {
+                QsaRegimeEvictionPolicy::RetainForLru
+            } else {
+                QsaRegimeEvictionPolicy::EvictMismatched
+            };
+            let plan = plan_verify_kgamma_evictions_with_policy(
                 &cache,
                 &lru,
                 new_key,
                 preserve_other_tier_key,
                 effective_cap,
+                qsa_policy,
             );
             if plan.is_empty() {
                 return Ok(());
@@ -4052,6 +4251,8 @@ impl TransformerModel {
         graph: GraphHandle,
         stream: u64,
     ) -> Result<()> {
+        let qsa_required = (key.2 & QWEN4_QSA_REQUIRED_VERIFY_GRAPH_BIT) != 0;
+        self.note_verify_graph_retained_qsa(key.0, qsa_required);
         let replaced = {
             let mut cache = self.verify_kgamma_graph.lock();
             let mut lru = self.verify_kgamma_lru.lock();
@@ -4335,7 +4536,7 @@ mod qwen4_verify_route_tests {
 
         // Pure-dense prefix frames (`seq_len + rows <= 2048`) with fused QSA
         // staging have constant launch topology and admit CUDA graphs.
-        for rows in [2usize, 5, 7, 8, 9] {
+        for rows in [2usize, 5, 7, 8, 9, 10, 12, 16] {
             assert!(
                 qwen4_qsa_graph_route_safe(true, 0, rows, true, false, false),
                 "rows={rows} seq_len=0 must admit dense-prefix graph"
@@ -4402,8 +4603,21 @@ mod qwen4_verify_route_tests {
     }
 
     #[test]
-    fn qsa_gamma15_and_wider_frames_have_no_undo_journal_admission() {
-        for physical_k in [10, 11, 15, 16, 17, 32, 128, usize::MAX] {
+    fn qsa_journal_admits_two_through_sixteen_and_rejects_wider_frames() {
+        for physical_k in 2..=16 {
+            let journal_available = crate::layers::qwen4_qsa::verify_journal_rows(physical_k);
+            assert!(journal_available, "expected journal width {physical_k}");
+            assert_eq!(
+                qwen4_qsa_verify_frame_admission(journal_available, false),
+                Ok(()),
+                "flat K={physical_k} should be admitted"
+            );
+            assert!(
+                qwen4_qsa_verify_frame_admission(journal_available, true).is_err(),
+                "tree K={physical_k} must still be rejected"
+            );
+        }
+        for physical_k in [17, 32, 128, usize::MAX] {
             let journal_available = crate::layers::qwen4_qsa::verify_journal_rows(physical_k);
             assert!(!journal_available, "unexpected journal width {physical_k}");
             assert!(qwen4_qsa_verify_frame_admission(journal_available, false).is_err());
@@ -4424,7 +4638,7 @@ mod qwen4_verify_route_tests {
 
     #[test]
     fn qsa_shortened_and_wider_journal_frames_all_refuse_tree_metadata() {
-        for physical_k in 2..=9 {
+        for physical_k in 2..=16 {
             assert!(
                 qwen4_qsa_verify_frame_admission(true, true).is_err(),
                 "K={physical_k}",
@@ -4565,27 +4779,34 @@ mod qwen4_verify_route_tests {
     }
 
     #[test]
-    fn all_k_hybrid_admits_two_through_nine_only_with_k5() {
+    fn all_k_hybrid_admits_two_through_sixteen_only_with_k5() {
         let r = |frame_k, k5, all_k| {
             qwen4_verify_layer_route(NATIVE_K16, frame_k, k5, false, all_k, false)
                 .unwrap()
                 .unwrap()
         };
-        for frame_k in 2..=9 {
+        for frame_k in 2..=16 {
             assert_eq!(
                 r(frame_k, true, true),
                 Qwen4VerifyLayerRoute::QualifiedBatched,
                 "K={frame_k}"
             );
         }
-        for frame_k in [1, 10, 15, 16, 17] {
+        // Explicit K16 flag still selects ExperimentalK16Batched on K=16.
+        assert_eq!(
+            qwen4_verify_layer_route(NATIVE_K16, 16, true, false, true, true)
+                .unwrap()
+                .unwrap(),
+            Qwen4VerifyLayerRoute::ExperimentalK16Batched
+        );
+        for frame_k in [1, 17, 18] {
             assert_eq!(
                 r(frame_k, true, true),
                 Qwen4VerifyLayerRoute::RowSerialOracle,
                 "all-K leaked to K={frame_k}"
             );
         }
-        for frame_k in [4, 6, 7, 8] {
+        for frame_k in [4, 6, 7, 8, 10, 15, 16] {
             assert_eq!(
                 r(frame_k, false, true),
                 Qwen4VerifyLayerRoute::RowSerialOracle
@@ -5140,6 +5361,20 @@ mod qwen4_verify_route_tests {
         assert!(plan_non_qsa.qsa_regime_keys.contains(&new_sparse_l0_key));
         assert!(plan_non_qsa.lru_keys.is_empty());
         assert_eq!(cache.keys().filter(|k| k.0 == 1).count(), 14);
+
+        // Under RetainForLru with sufficient cap, switching QSA regimes on slot 1
+        // keeps existing dense_prefix graphs resident alongside the new sparse key.
+        let slot1_sparse: VerifyKgammaGraphKey = (1, 7, sparse_suffix, None);
+        let plan_retain = super::plan_verify_kgamma_evictions_with_policy(
+            &cache,
+            &lru,
+            slot1_sparse,
+            None,
+            24,
+            super::QsaRegimeEvictionPolicy::RetainForLru,
+        );
+        assert!(plan_retain.qsa_regime_keys.is_empty());
+        assert!(plan_retain.lru_keys.is_empty());
     }
 
     #[test]
@@ -5589,5 +5824,75 @@ mod qwen4_verify_route_tests {
         assert!(!qwen4_unified_ple_verify_graph_eligible(
             true, 48, false, 1, true, true
         ));
+    }
+
+    #[test]
+    fn verify_d_ssm_and_tc_graph_bits_are_disjoint_and_preserved_in_layer0_prefix() {
+        use super::{
+            QWEN4_COALESCED_LMHEAD_VERIFY_GRAPH_BIT, QWEN4_IN_GRAPH_GUMBEL_VERIFY_GRAPH_BIT,
+            QWEN4_IN_GRAPH_REJECTION_VERIFY_GRAPH_BIT, QWEN4_K16_BATCHED_VERIFY_GRAPH_BIT,
+            QWEN4_KEEP_LATE_SPLITV4_VERIFY_GRAPH_BIT, QWEN4_KEEP_LATE_STAGED_VERIFY_GRAPH_BIT,
+            QWEN4_LAYER0_EMBED_FUSED_VERIFY_GRAPH_BIT, QWEN4_LAYER0_PREFIX_VERIFY_GRAPH_BIT,
+            QWEN4_QSA_DENSE_PREFIX_GRAPH_BIT, QWEN4_QSA_REQUIRED_VERIFY_GRAPH_BIT,
+            QWEN4_TC_DENSE_ACTIVE_VERIFY_GRAPH_BIT, QWEN4_UNIFIED_PLE_OVERLAP_VERIFY_GRAPH_BIT,
+            QWEN4_UNIFIED_PLE_VERIFY_GRAPH_BIT, verify_d_layer0_prefix_pack_key,
+            verify_d_ssm_and_tc_graph_bits,
+        };
+
+        let prior_bits = 0b111
+            | QWEN4_K16_BATCHED_VERIFY_GRAPH_BIT
+            | QWEN4_QSA_DENSE_PREFIX_GRAPH_BIT
+            | QWEN4_IN_GRAPH_GUMBEL_VERIFY_GRAPH_BIT
+            | QWEN4_COALESCED_LMHEAD_VERIFY_GRAPH_BIT
+            | QWEN4_LAYER0_PREFIX_VERIFY_GRAPH_BIT
+            | QWEN4_LAYER0_EMBED_FUSED_VERIFY_GRAPH_BIT
+            | QWEN4_IN_GRAPH_REJECTION_VERIFY_GRAPH_BIT
+            | QWEN4_QSA_REQUIRED_VERIFY_GRAPH_BIT
+            | QWEN4_UNIFIED_PLE_VERIFY_GRAPH_BIT
+            | QWEN4_UNIFIED_PLE_OVERLAP_VERIFY_GRAPH_BIT;
+        let new_bits = QWEN4_KEEP_LATE_STAGED_VERIFY_GRAPH_BIT
+            | QWEN4_KEEP_LATE_SPLITV4_VERIFY_GRAPH_BIT
+            | QWEN4_TC_DENSE_ACTIVE_VERIFY_GRAPH_BIT;
+        assert_eq!(new_bits & prior_bits, 0);
+        assert_eq!(
+            QWEN4_KEEP_LATE_STAGED_VERIFY_GRAPH_BIT & QWEN4_KEEP_LATE_SPLITV4_VERIFY_GRAPH_BIT,
+            0
+        );
+        assert_eq!(
+            QWEN4_KEEP_LATE_STAGED_VERIFY_GRAPH_BIT & QWEN4_TC_DENSE_ACTIVE_VERIFY_GRAPH_BIT,
+            0
+        );
+        assert_eq!(
+            QWEN4_KEEP_LATE_SPLITV4_VERIFY_GRAPH_BIT & QWEN4_TC_DENSE_ACTIVE_VERIFY_GRAPH_BIT,
+            0
+        );
+
+        // `use_splitv4` only sets its bit when `keep_late_staged` is true.
+        assert_eq!(verify_d_ssm_and_tc_graph_bits(false, true, false), 0);
+        assert_eq!(
+            verify_d_ssm_and_tc_graph_bits(false, true, true),
+            QWEN4_TC_DENSE_ACTIVE_VERIFY_GRAPH_BIT
+        );
+
+        let states = [
+            verify_d_ssm_and_tc_graph_bits(false, false, false),
+            verify_d_ssm_and_tc_graph_bits(true, false, false),
+            verify_d_ssm_and_tc_graph_bits(true, true, false),
+            verify_d_ssm_and_tc_graph_bits(false, false, true),
+            verify_d_ssm_and_tc_graph_bits(true, false, true),
+            verify_d_ssm_and_tc_graph_bits(true, true, true),
+        ];
+        let unique: std::collections::HashSet<u32> = states.into_iter().collect();
+        assert_eq!(
+            unique.len(),
+            6,
+            "all 6 valid (keep_late, splitv4, tc) topologies must be distinct"
+        );
+
+        // Layer-0 prefix key MUST preserve all 3 bits because Layer 0 is an SSM layer.
+        for bits in states {
+            let l0 = verify_d_layer0_prefix_pack_key(bits, true);
+            assert_eq!(l0 & new_bits, bits);
+        }
     }
 }

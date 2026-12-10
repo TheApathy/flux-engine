@@ -412,11 +412,11 @@ fn batched_rejection_staging_in_graph_consumption_and_eager_fallback() {
                 .iter()
                 .all(|r| r.temperature == -1.0 && r.q_row_idx == REJECTION_BONUS_Q_ROW_IDX)
         );
-        // Seq 2 (greedy): temp == 0.0, draft rows carry slot*8+r, bonus row carries 0xFFFF.
+        // Seq 2 (greedy): temp == 0.0, draft rows carry slot*16+r, bonus row carries 0xFFFF.
         assert!(staged[6..9].iter().all(|r| r.temperature == 0.0));
-        assert_eq!(staged[6].q_row_idx, 2 * 8);
+        assert_eq!(staged[6].q_row_idx, 2 * 16);
         assert_eq!(staged[6].draft_token, 30);
-        assert_eq!(staged[7].q_row_idx, 2 * 8 + 1);
+        assert_eq!(staged[7].q_row_idx, 2 * 16 + 1);
         assert_eq!(staged[7].draft_token, 31);
         assert_eq!(staged[8].q_row_idx, REJECTION_BONUS_Q_ROW_IDX);
         // Seq 3 (post-think content): temp > 0 and masks (THINK_START, THINK_END).

@@ -399,6 +399,16 @@ pub trait GpuBackend: Send + Sync {
         anyhow::bail!("kernel dynamic shared-memory attributes are unsupported by this backend")
     }
 
+    /// Hint the preferred L1/shared-memory carveout percentage (`0..=100`, or `-1`
+    /// for driver default) on a compiled kernel. Default no-op for non-CUDA backends.
+    fn set_kernel_preferred_shared_memory_carveout(
+        &self,
+        _func: KernelHandle,
+        _carveout_pct: i32,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Launch a kernel on the given CUDA stream, optionally enabling CUDA
     /// Programmatic Dependent Launch (`PDL`) on backends that support it.
     #[allow(clippy::too_many_arguments)]

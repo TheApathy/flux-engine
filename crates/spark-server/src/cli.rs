@@ -106,24 +106,27 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
         ));
     }
 
-    // Self-spec and n-gram own separate scheduler state machines. They cannot
-    // be composed with each other or with target-MTP/DFlash: the scheduler's
-    // precedence would silently shadow the later method while still loading
-    // and advertising it. The one supported composition is native target MTP
-    // as DFlash's explicitly constructed alternate proposer arm.
+    // Self-spec and n-gram own separate scheduler state machines. Self-spec
+    // cannot be composed with any other speculative method. N-gram cannot be
+    // combined with `--speculative` or `--self-speculative`; the single
+    // allowed `--dflash --ngram-speculative` pairing is further gated to
+    // GLM-5.3 DFlash2 at load time so other models fail closed rather than
+    // silently bypassing one mode.
+    let self_conflicts =
+        args.self_speculative && (args.speculative || args.dflash || args.ngram_speculative);
+    let ngram_conflicts = args.ngram_speculative && (args.speculative || args.self_speculative);
     let auxiliary_methods: Vec<&str> = [
-        (args.self_speculative, "--self-speculative"),
-        (args.ngram_speculative, "--ngram-speculative"),
+        (self_conflicts, "--self-speculative"),
+        (ngram_conflicts, "--ngram-speculative"),
     ]
     .into_iter()
-    .filter_map(|(enabled, flag)| enabled.then_some(flag))
+    .filter_map(|(conflict, flag)| conflict.then_some(flag))
     .collect();
-    if !auxiliary_methods.is_empty()
-        && (auxiliary_methods.len() > 1 || args.speculative || args.dflash)
-    {
+    if !auxiliary_methods.is_empty() {
         problems.push(format!(
             "{} cannot be combined with another speculative method; scheduler precedence would \
-             silently bypass one mode (--dflash plus --speculative is the sole supported dual-arm combination)",
+             silently bypass one mode (--dflash plus --speculative is the dual-arm combination; \
+             --dflash plus --ngram-speculative is admitted only on GLM-5.3 DFlash2)",
             auxiliary_methods.join(" and ")
         ));
     }
@@ -160,10 +163,13 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
                 .to_string(),
         );
     }
-    if probabilistic_dflash && (args.speculative || args.mtp_gate.is_some()) {
+    if probabilistic_dflash
+        && (args.speculative || args.mtp_gate.is_some() || args.ngram_speculative)
+    {
         problems.push(
-            "probabilistic DFlash cannot be combined with --speculative or --mtp-gate: the MTP \
-             arm does not produce the sparse-q frame required by exact p/q acceptance"
+            "probabilistic DFlash cannot be combined with --speculative, --mtp-gate, or \
+             --ngram-speculative: the alternate proposer does not produce the sparse-q frame \
+             required by exact p/q acceptance"
                 .to_string(),
         );
     }
@@ -600,8 +606,9 @@ pub struct ServeArgs {
     pub self_speculative: bool,
 
     /// Enable N-gram speculative decoding: CPU-side pattern matching proposer
-    /// with CUDA-graphed K=2 verification. No extra weights needed.
-    #[arg(long, default_value_t = false)]
+    /// (standalone K=2 verification on supported models, or lossless suffix-match
+    /// arbiter alongside `--dflash` on GLM-5.3). No extra weights needed.
+    #[arg(long, alias = "ngram", default_value_t = false)]
     pub ngram_speculative: bool,
 
     /// Enable DFlash block-diffusion speculative decoding (Z Lab,

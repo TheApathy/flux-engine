@@ -52,13 +52,13 @@ pub(crate) const DEVICE_TOPK_BUF_BYTES: usize =
 ///   - `[5120..6144)` `top_ks`:       `[256] u32`
 ///   - `[6144..7168)` `top_ps`:       `[256] f32`
 ///   - `[7168..8192)` `out_tokens`:   `[256] u32`
-const GUMBEL_SEEDS_OFFSET: usize = 0;
-const GUMBEL_POSITIONS_OFFSET: usize = GUMBEL_SEEDS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 8;
-const GUMBEL_TEMPS_OFFSET: usize = GUMBEL_POSITIONS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 8;
-const GUMBEL_TOPKS_OFFSET: usize = GUMBEL_TEMPS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 4;
-const GUMBEL_TOPPS_OFFSET: usize = GUMBEL_TOPKS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 4;
+pub(crate) const GUMBEL_SEEDS_OFFSET: usize = 0;
+pub(crate) const GUMBEL_POSITIONS_OFFSET: usize = GUMBEL_SEEDS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 8;
+pub(crate) const GUMBEL_TEMPS_OFFSET: usize = GUMBEL_POSITIONS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 8;
+pub(crate) const GUMBEL_TOPKS_OFFSET: usize = GUMBEL_TEMPS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 4;
+pub(crate) const GUMBEL_TOPPS_OFFSET: usize = GUMBEL_TOPKS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 4;
 const GUMBEL_H2D_BYTES: usize = GUMBEL_TOPPS_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 4;
-pub(super) const GUMBEL_OUT_OFFSET: usize = GUMBEL_H2D_BYTES;
+pub(crate) const GUMBEL_OUT_OFFSET: usize = GUMBEL_H2D_BYTES;
 pub(crate) const GUMBEL_VERIFY_STAGE_BYTES: usize = GUMBEL_OUT_OFFSET + GUMBEL_VERIFY_MAX_ROWS * 4;
 /// Threads per CTA for `sampler_topk_candidates::target_gumbel_verify_rows_bf16`
 /// (16 warps, matching `__launch_bounds__(512, 3)` in `sampler_topk_candidates.cu`).
@@ -89,9 +89,10 @@ pub const REJECTION_MAX_ROWS: usize = 256;
 #[allow(dead_code)]
 pub const REJECTION_Q_STRIDE: usize = 20;
 
-/// Maximum draft-distribution rows provisioned in GPU `(q_cand_ids, q_probs)`.
+/// Maximum draft-distribution rows provisioned in GPU `(q_cand_ids, q_probs)`
+/// (`64` slots × `16` row stride = `1024` rows, covering variable-K `gamma <= 15` / `K <= 16`).
 #[allow(dead_code)]
-pub const REJECTION_Q_ROW_CAP: usize = 512;
+pub const REJECTION_Q_ROW_CAP: usize = 1024;
 
 /// Byte size of the `q_cand_ids: [REJECTION_Q_ROW_CAP, REJECTION_Q_STRIDE] u32`
 /// slab at offset `0` of `target_rejection_q_buf`.
@@ -100,7 +101,7 @@ pub(crate) const REJECTION_Q_IDS_BYTES: usize = REJECTION_Q_ROW_CAP * REJECTION_
 /// inside `target_rejection_q_buf`.
 pub(crate) const REJECTION_Q_PROBS_OFFSET: usize = REJECTION_Q_IDS_BYTES;
 /// Total byte size of the shared `(q_cand_ids, q_probs)` GPU scratch buffer
-/// (`512 * 20 * (4 + 4) = 81_920` bytes = 80 KiB).
+/// (`1024 * 20 * (4 + 4) = 163_840` bytes = 160 KiB).
 pub(crate) const REJECTION_Q_BUF_BYTES: usize = REJECTION_Q_ROW_CAP * REJECTION_Q_STRIDE * 8;
 
 /// Threads per CTA for `sampler_topk_candidates::target_rejection_verify_rows_bf16`
@@ -2178,7 +2179,7 @@ mod tests {
     fn encode_rejection_verify_chunk_packs_layout_and_validates_inputs() {
         assert_eq!(REJECTION_MAX_ROWS, 256);
         assert_eq!(REJECTION_Q_STRIDE, 20);
-        assert_eq!(REJECTION_Q_ROW_CAP, 512);
+        assert_eq!(REJECTION_Q_ROW_CAP, 1024);
         assert_eq!(REJECTION_H2D_BYTES, 12_288);
         assert_eq!(REJECTION_VERIFY_STAGE_BYTES, 13_312);
 
@@ -2431,8 +2432,8 @@ mod tests {
     #[test]
     fn load_and_single_run_rejection_verify_validate_allocations_and_bounds() {
         assert_eq!(REJECTION_VERIFY_STAGE_BYTES, 13_312);
-        assert_eq!(REJECTION_Q_PROBS_OFFSET, 40_960);
-        assert_eq!(REJECTION_Q_BUF_BYTES, 81_920);
+        assert_eq!(REJECTION_Q_PROBS_OFFSET, 81_920);
+        assert_eq!(REJECTION_Q_BUF_BYTES, 163_840);
 
         let absent = GumbelVerifyMockGpu::new(false);
         let (k, stage, q) = load_batched_rejection_verify(&absent).unwrap();

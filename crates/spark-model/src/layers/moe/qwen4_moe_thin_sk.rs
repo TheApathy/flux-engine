@@ -100,6 +100,9 @@ pub(crate) enum ThinSkPolicy {
     On,
     /// Full-range SM120 override (`"all"`): `rows = 4..=256` on `sm_count > 64`.
     All,
+    /// Forced for `rows = 4..=max_rows` on any SM count (e.g. GB10 `rows <= 16`
+    /// where `v33_thin_sk` wins at `C=1..2` while `v28_m32` wins at `C=4..8`).
+    ForceCapped,
     /// Forced for `rows = 4..=256` on any SM count (explicit A/B override).
     Force,
 }
@@ -156,6 +159,7 @@ impl ThinSkPolicy {
             Self::Off => false,
             Self::Auto | Self::On => sm_count > THIN_SK_HIGH_SM_THRESHOLD && e.rows <= max_rows,
             Self::All => sm_count > THIN_SK_HIGH_SM_THRESHOLD,
+            Self::ForceCapped => e.rows <= max_rows,
             Self::Force => true,
         }
     }
@@ -190,6 +194,7 @@ pub(crate) fn parse_thin_sk_policy(raw: Option<&str>) -> Result<ThinSkPolicy> {
         "auto" => Ok(ThinSkPolicy::Auto),
         "1" | "on" | "true" => Ok(ThinSkPolicy::On),
         "all" => Ok(ThinSkPolicy::All),
+        "capped" | "gb10" => Ok(ThinSkPolicy::ForceCapped),
         "force" => Ok(ThinSkPolicy::Force),
         _ => bail!("{THIN_SK_SELECTOR}: expected 0/off, auto, 1/on, all, or force; got {raw:?}"),
     }

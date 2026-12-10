@@ -1,0 +1,656 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Binary sidecar loader for **`Qwen4-35B-A3B` 3.25-bpw Hadamard-64 QTIP** routed MoE layers
+//! (`q4_qtip_w13_optA_tp1.bin` and `q4_qtip_w2_353b_tp1.bin`).
+//!
+//! Mirrors ALDRISE `qtip_moe_loader.h` bit-for-bit (`QtipMoeFileHdr` = 2048 bytes: 64-byte
+//! fixed header + 1024-byte canonical `HYB-2048` `__half2` LUT + 40 × 24-byte `QtipLayerEntry`
+//! descriptors). Parses both headers once and streams each layer's routed tensors (`W13_q`,
+//! `W13_rs`, `W2_q`, `W2_rs`) to GPU in bounded 16-MiB `pread` chunks with zero `mmap`
+//! page-cache pressure and zero redundant host RAM spikes.
+
+use std::fs::File;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Context, Result, ensure};
+use atlas_core::config::ModelConfig;
+use parking_lot::Mutex;
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
+
+use crate::layers::moe::qtip_backend::{
+    QTIP_MAX_BITS_X2, QTIP_MIN_BITS_X2, QTIP_QWEN4_EXPERTS, QTIP_QWEN4_HAD_SIZE, QTIP_QWEN4_HIDDEN,
+    QTIP_QWEN4_INTER, QTIP_QWEN4_LAYERS, QtipQwen4RoutedExperts, ensure_qtip_runtime_ready,
+    qtip_w2_file_path, qtip_w2_routed_q_bytes, qtip_w2_routed_rs_bytes, qtip_w13_file_path,
+    qtip_w13_routed_q_bytes, qtip_w13_routed_rs_bytes,
+};
+
+/// Little-endian 8-byte magic `"Q36QTIP\x01"` matching `qtip_moe_loader.h::QTIP_MOE_MAGIC`.
+pub(crate) const QTIP_MOE_MAGIC: u64 = 0x5133_3651_5449_5001;
+/// Binary format version (`qtip_moe_loader.h::QTIP_MOE_VERSION`).
+pub(crate) const QTIP_MOE_VERSION: u32 = 1;
+/// Projection kind tag for `W13` (`gate_up_proj`).
+pub(crate) const QTIP_KIND_W13: u32 = 1;
+/// Projection kind tag for `W2` (`down_proj`).
+pub(crate) const QTIP_KIND_W2: u32 = 2;
+/// Canonical `HYB-2048` 1-KB LUT mode tag.
+pub(crate) const QTIP_LUT_MODE_HYB2048: u32 = 1;
+/// Total header byte size (`64 + 1024 + 40 * 24 = 2048`).
+pub(crate) const QTIP_HEADER_BYTES: usize = 64 + 1024 + QTIP_QWEN4_LAYERS * 24;
+
+const QTIP_LUT_ENTRIES: usize = 256;
+const GPU_ALLOC_ALIGN: usize = 256;
+const UPLOAD_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
+/// Per-layer payload descriptor (`24` bytes, matching `qtip_moe_loader.h::QtipLayerEntry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QtipLayerEntry {
+    pub(crate) byte_offset: u64,
+    pub(crate) byte_size: u64,
+    pub(crate) bits_x2: u32,
+    pub(crate) flags: u32,
+}
+
+/// Complete 2048-byte binary file header matching `qtip_moe_loader.h::QtipMoeFileHdr`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct QtipMoeFileHeader {
+    pub(crate) version: u32,
+    pub(crate) kind: u32,
+    pub(crate) num_layers: u32,
+    pub(crate) num_routed: u32,
+    pub(crate) num_shared: u32,
+    pub(crate) moe_inter: u32,
+    pub(crate) hidden_size: u32,
+    pub(crate) had_size: u32,
+    pub(crate) lut_mode: u32,
+    pub(crate) flags: u32,
+    pub(crate) reserved: [u64; 2],
+    pub(crate) lut_hyb2048: [u32; QTIP_LUT_ENTRIES],
+    pub(crate) layers: [QtipLayerEntry; QTIP_QWEN4_LAYERS],
+}
+
+/// Exact payload byte size of one `W13` layer (`256` routed + `1` shared) in `q4_qtip_w13_optA_tp1.bin`.
+#[must_use]
+pub(crate) const fn expected_w13_layer_bytes(bits_x2: u32) -> usize {
+    let u4_pair = (2 * bits_x2) as usize;
+    let q_bytes = 257 * 32 * 128 * u4_pair * 16;
+    let rs_bytes = 257 * 32 * 32 * 2;
+    q_bytes + rs_bytes
+}
+
+/// Exact payload byte size of one `W2` layer (`256` routed + `1` shared) in `q4_qtip_w2_353b_tp1.bin`.
+#[must_use]
+pub(crate) const fn expected_w2_layer_bytes(bits_x2: u32) -> usize {
+    let u4_pair = (2 * bits_x2) as usize;
+    let q_bytes = 257 * 64 * 32 * u4_pair * 16;
+    let rs_bytes = 257 * 2048 * 2;
+    q_bytes + rs_bytes
+}
+
+impl QtipMoeFileHeader {
+    /// Serializes the header into its exact 2048-byte little-endian binary layout.
+    #[allow(dead_code)]
+    #[must_use]
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut out = vec![0u8; QTIP_HEADER_BYTES];
+        out[0..8].copy_from_slice(&QTIP_MOE_MAGIC.to_le_bytes());
+        let u32_fields = [
+            self.version,
+            self.kind,
+            self.num_layers,
+            self.num_routed,
+            self.num_shared,
+            self.moe_inter,
+            self.hidden_size,
+            self.had_size,
+            self.lut_mode,
+            self.flags,
+        ];
+        for (idx, val) in u32_fields.into_iter().enumerate() {
+            let off = 8 + idx * 4;
+            out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        out[48..56].copy_from_slice(&self.reserved[0].to_le_bytes());
+        out[56..64].copy_from_slice(&self.reserved[1].to_le_bytes());
+        for (idx, &val) in self.lut_hyb2048.iter().enumerate() {
+            let off = 64 + idx * 4;
+            out[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        }
+        for (idx, entry) in self.layers.iter().enumerate() {
+            let off = 64 + 1024 + idx * 24;
+            out[off..off + 8].copy_from_slice(&entry.byte_offset.to_le_bytes());
+            out[off + 8..off + 16].copy_from_slice(&entry.byte_size.to_le_bytes());
+            out[off + 16..off + 20].copy_from_slice(&entry.bits_x2.to_le_bytes());
+            out[off + 20..off + 24].copy_from_slice(&entry.flags.to_le_bytes());
+        }
+        out
+    }
+
+    /// Parses and validates a 2048-byte header against `expected_kind` and `file_len`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the slice length, magic, version, kind, dimensions, per-layer
+    /// bitrates, or layer byte ranges are invalid or truncated.
+    pub(crate) fn from_bytes(bytes: &[u8], expected_kind: u32, file_len: u64) -> Result<Self> {
+        ensure!(
+            bytes.len() == QTIP_HEADER_BYTES,
+            "QTIP header must be {QTIP_HEADER_BYTES} bytes, got {}",
+            bytes.len()
+        );
+        let rd_u32 = |off: usize| -> u32 {
+            u32::from_le_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+        };
+        let rd_u64 = |off: usize| -> u64 {
+            u64::from_le_bytes([
+                bytes[off],
+                bytes[off + 1],
+                bytes[off + 2],
+                bytes[off + 3],
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ])
+        };
+
+        let magic = rd_u64(0);
+        ensure!(
+            magic == QTIP_MOE_MAGIC,
+            "invalid QTIP magic: expected {QTIP_MOE_MAGIC:#018x}, got {magic:#018x}"
+        );
+
+        let mut lut_hyb2048 = [0u32; QTIP_LUT_ENTRIES];
+        for (idx, slot) in lut_hyb2048.iter_mut().enumerate() {
+            *slot = rd_u32(64 + idx * 4);
+        }
+
+        let mut layers = [QtipLayerEntry {
+            byte_offset: 0,
+            byte_size: 0,
+            bits_x2: 0,
+            flags: 0,
+        }; QTIP_QWEN4_LAYERS];
+        for (idx, slot) in layers.iter_mut().enumerate() {
+            let off = 64 + 1024 + idx * 24;
+            *slot = QtipLayerEntry {
+                byte_offset: rd_u64(off),
+                byte_size: rd_u64(off + 8),
+                bits_x2: rd_u32(off + 16),
+                flags: rd_u32(off + 20),
+            };
+        }
+
+        let hdr = Self {
+            version: rd_u32(8),
+            kind: rd_u32(12),
+            num_layers: rd_u32(16),
+            num_routed: rd_u32(20),
+            num_shared: rd_u32(24),
+            moe_inter: rd_u32(28),
+            hidden_size: rd_u32(32),
+            had_size: rd_u32(36),
+            lut_mode: rd_u32(40),
+            flags: rd_u32(44),
+            reserved: [rd_u64(48), rd_u64(56)],
+            lut_hyb2048,
+            layers,
+        };
+        hdr.validate(expected_kind, file_len)?;
+        Ok(hdr)
+    }
+
+    fn validate(&self, expected_kind: u32, file_len: u64) -> Result<()> {
+        ensure!(
+            self.version == QTIP_MOE_VERSION,
+            "unsupported QTIP version {} (expected {QTIP_MOE_VERSION})",
+            self.version
+        );
+        ensure!(
+            self.kind == expected_kind,
+            "QTIP sidecar kind mismatch: header={}, expected={expected_kind}",
+            self.kind
+        );
+        ensure!(
+            self.num_layers as usize == QTIP_QWEN4_LAYERS
+                && self.num_routed as usize == QTIP_QWEN4_EXPERTS
+                && self.moe_inter as usize == QTIP_QWEN4_INTER
+                && self.hidden_size as usize == QTIP_QWEN4_HIDDEN
+                && self.had_size as usize == QTIP_QWEN4_HAD_SIZE,
+            "QTIP sidecar geometry mismatch: header=(L={}, E={}, I={}, H={}, had={}), \
+             expected=(L={QTIP_QWEN4_LAYERS}, E={QTIP_QWEN4_EXPERTS}, I={QTIP_QWEN4_INTER}, \
+             H={QTIP_QWEN4_HIDDEN}, had={QTIP_QWEN4_HAD_SIZE})",
+            self.num_layers,
+            self.num_routed,
+            self.moe_inter,
+            self.hidden_size,
+            self.had_size,
+        );
+        ensure!(
+            self.num_shared == 1,
+            "QTIP sidecar expects num_shared=1 (256 routed + 1 shared layout), got {}",
+            self.num_shared
+        );
+        ensure!(
+            (self.flags & 1) != 0,
+            "QTIP sidecar header flags={:#x} missing LSB-first bit0",
+            self.flags
+        );
+        ensure!(
+            self.lut_mode == QTIP_LUT_MODE_HYB2048,
+            "unsupported QTIP lut_mode={} (expected {QTIP_LUT_MODE_HYB2048} HYB-2048)",
+            self.lut_mode
+        );
+        ensure!(
+            self.reserved == [0, 0],
+            "unexpected non-zero reserved QTIP header fields: {:?}",
+            self.reserved
+        );
+        ensure!(
+            file_len >= QTIP_HEADER_BYTES as u64,
+            "QTIP sidecar truncated before header end ({file_len} < {QTIP_HEADER_BYTES})"
+        );
+        for (layer_idx, entry) in self.layers.iter().enumerate() {
+            ensure!(
+                (QTIP_MIN_BITS_X2..=QTIP_MAX_BITS_X2).contains(&entry.bits_x2),
+                "QTIP layer {layer_idx} unsupported bits_x2={} (expected {QTIP_MIN_BITS_X2}..={QTIP_MAX_BITS_X2})",
+                entry.bits_x2
+            );
+            ensure!(
+                (entry.flags & 1) != 0 && (entry.flags & 2) == 0,
+                "QTIP layer {layer_idx} unsupported flags={:#x} (expected Had-64 bit0=1, r16 bit1=0)",
+                entry.flags
+            );
+            let min_bytes = if expected_kind == QTIP_KIND_W13 {
+                expected_w13_layer_bytes(entry.bits_x2) as u64
+            } else {
+                expected_w2_layer_bytes(entry.bits_x2) as u64
+            };
+            ensure!(
+                entry.byte_size >= min_bytes,
+                "QTIP layer {layer_idx} byte_size={} smaller than required {min_bytes}",
+                entry.byte_size
+            );
+            let end = entry
+                .byte_offset
+                .checked_add(entry.byte_size)
+                .context("QTIP layer byte range overflow")?;
+            ensure!(
+                entry.byte_offset >= QTIP_HEADER_BYTES as u64 && end <= file_len,
+                "QTIP layer {layer_idx} range [{}..{end}) exceeds file length {file_len}",
+                entry.byte_offset
+            );
+        }
+        Ok(())
+    }
+}
+
+struct OpenQtipSidecarPair {
+    dir: PathBuf,
+    w13_file: File,
+    w2_file: File,
+    w13_hdr: Box<QtipMoeFileHeader>,
+    w2_hdr: Box<QtipMoeFileHeader>,
+}
+
+static QTIP_SIDECAR_CACHE: OnceLock<Mutex<Option<Arc<OpenQtipSidecarPair>>>> = OnceLock::new();
+
+fn sidecar_cache() -> &'static Mutex<Option<Arc<OpenQtipSidecarPair>>> {
+    QTIP_SIDECAR_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_exact_at_file(file: &File, offset: u64, buf: &mut [u8]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        file.read_exact_at(buf, offset)
+            .with_context(|| format!("pread {} bytes at offset {offset}", buf.len()))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut cloned = file.try_clone()?;
+        cloned.seek(SeekFrom::Start(offset))?;
+        cloned.read_exact(buf)?;
+        Ok(())
+    }
+}
+
+fn open_sidecar_file(path: &Path, expected_kind: u32) -> Result<(File, Box<QtipMoeFileHeader>)> {
+    let file = File::open(path)
+        .with_context(|| format!("opening Qwen4 QTIP sidecar {}", path.display()))?;
+    let file_len = file
+        .metadata()
+        .with_context(|| format!("stat Qwen4 QTIP sidecar {}", path.display()))?
+        .len();
+    let mut hdr_bytes = vec![0u8; QTIP_HEADER_BYTES];
+    read_exact_at_file(&file, 0, &mut hdr_bytes)
+        .with_context(|| format!("reading 2048-byte QTIP header from {}", path.display()))?;
+    let hdr = QtipMoeFileHeader::from_bytes(&hdr_bytes, expected_kind, file_len)
+        .with_context(|| format!("validating QTIP header of {}", path.display()))?;
+    Ok((file, Box::new(hdr)))
+}
+
+fn get_or_open_sidecar_pair(dir: &Path) -> Result<Arc<OpenQtipSidecarPair>> {
+    let mut guard = sidecar_cache().lock();
+    if let Some(existing) = guard.as_ref()
+        && existing.dir == dir
+    {
+        return Ok(Arc::clone(existing));
+    }
+
+    let w13_path = qtip_w13_file_path(dir);
+    let w2_path = qtip_w2_file_path(dir);
+    let (w13_file, w13_hdr) = open_sidecar_file(&w13_path, QTIP_KIND_W13)?;
+    let (w2_file, w2_hdr) = open_sidecar_file(&w2_path, QTIP_KIND_W2)?;
+    ensure!(
+        w13_hdr.lut_hyb2048 == w2_hdr.lut_hyb2048,
+        "QTIP HYB-2048 LUT mismatch between {} and {}",
+        w13_path.display(),
+        w2_path.display()
+    );
+
+    let pair = Arc::new(OpenQtipSidecarPair {
+        dir: dir.to_path_buf(),
+        w13_file,
+        w2_file,
+        w13_hdr,
+        w2_hdr,
+    });
+    *guard = Some(Arc::clone(&pair));
+    Ok(pair)
+}
+
+struct RollbackAllocs<'a> {
+    gpu: &'a dyn GpuBackend,
+    ptrs: Vec<DevicePtr>,
+    total_bytes: usize,
+    committed: bool,
+}
+
+impl<'a> RollbackAllocs<'a> {
+    fn new(gpu: &'a dyn GpuBackend) -> Self {
+        Self {
+            gpu,
+            ptrs: Vec::new(),
+            total_bytes: 0,
+            committed: false,
+        }
+    }
+
+    fn alloc_and_stream_from_file(
+        &mut self,
+        file: &File,
+        file_offset: u64,
+        byte_len: usize,
+        bounce: &mut Vec<u8>,
+    ) -> Result<DevicePtr> {
+        let alloc_len = byte_len.max(GPU_ALLOC_ALIGN);
+        let dst = self.gpu.alloc(alloc_len)?;
+        self.ptrs.push(dst);
+        self.total_bytes += alloc_len;
+
+        let chunk_cap = byte_len.min(UPLOAD_CHUNK_BYTES);
+        if bounce.len() < chunk_cap {
+            bounce.resize(chunk_cap, 0);
+        }
+        let mut copied = 0usize;
+        while copied < byte_len {
+            let chunk = (byte_len - copied).min(UPLOAD_CHUNK_BYTES);
+            let slice = &mut bounce[..chunk];
+            read_exact_at_file(file, file_offset + copied as u64, slice)?;
+            self.gpu.copy_h2d(slice, dst.offset(copied))?;
+            copied += chunk;
+        }
+        Ok(dst)
+    }
+
+    fn commit(mut self) -> usize {
+        self.committed = true;
+        self.total_bytes
+    }
+}
+
+impl Drop for RollbackAllocs<'_> {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for ptr in self.ptrs.drain(..).rev() {
+            let _ = self.gpu.free(ptr);
+        }
+    }
+}
+
+/// Loads layer `layer_idx`'s routed Hadamard-64 QTIP `W13` and `W2` slabs + per-row FP16
+/// scales from `dir`, validates geometry against `config`, initializes the shared QTIP
+/// runtime (kernels + 1-KB `HYB-2048` LUT + `M <= 8192` scratch slab), and returns the
+/// resident GPU handle.
+///
+/// # Errors
+///
+/// Returns an error if either `.bin` file is missing/corrupt/truncated, geometry mismatches
+/// `config` (or `tp_world_size > 1`), or GPU upload/kernel resolution fails.
+pub(crate) fn load_qwen4_qtip_layer(
+    dir: &Path,
+    layer_idx: usize,
+    config: &ModelConfig,
+    gpu: &dyn GpuBackend,
+) -> Result<Arc<QtipQwen4RoutedExperts>> {
+    ensure!(
+        config.tp_world_size <= 1,
+        "QTIP TP=1 sidecar requires tp_world_size == 1, got {}",
+        config.tp_world_size
+    );
+    ensure!(
+        layer_idx < QTIP_QWEN4_LAYERS,
+        "QTIP layer_idx={layer_idx} out of range (expected < {QTIP_QWEN4_LAYERS})"
+    );
+    ensure!(
+        config.hidden_size == QTIP_QWEN4_HIDDEN
+            && config.moe_intermediate_size == QTIP_QWEN4_INTER
+            && config.num_experts == QTIP_QWEN4_EXPERTS,
+        "QTIP sidecar requires Qwen4-35B-A3B geometry (H={QTIP_QWEN4_HIDDEN}, I={QTIP_QWEN4_INTER}, \
+         E={QTIP_QWEN4_EXPERTS}), got (H={}, I={}, E={})",
+        config.hidden_size,
+        config.moe_intermediate_size,
+        config.num_experts
+    );
+
+    let pair = get_or_open_sidecar_pair(dir)?;
+    ensure_qtip_runtime_ready(
+        gpu,
+        config.hidden_size,
+        config.moe_intermediate_size,
+        config.num_experts,
+        config.num_experts_per_tok,
+        &pair.w13_hdr.lut_hyb2048,
+    )?;
+
+    let w13_ent = pair.w13_hdr.layers[layer_idx];
+    let w2_ent = pair.w2_hdr.layers[layer_idx];
+
+    let w13_q_bytes =
+        qtip_w13_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_INTER, w13_ent.bits_x2)?;
+    let w13_rs_bytes = qtip_w13_routed_rs_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_INTER)?;
+    let w2_q_bytes = qtip_w2_routed_q_bytes(
+        QTIP_QWEN4_EXPERTS,
+        QTIP_QWEN4_HIDDEN,
+        QTIP_QWEN4_INTER,
+        w2_ent.bits_x2,
+    )?;
+    let w2_rs_bytes = qtip_w2_routed_rs_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_HIDDEN)?;
+
+    let mut allocs = RollbackAllocs::new(gpu);
+    let mut bounce = Vec::new();
+
+    let w13_q = allocs.alloc_and_stream_from_file(
+        &pair.w13_file,
+        w13_ent.byte_offset,
+        w13_q_bytes,
+        &mut bounce,
+    )?;
+    let w13_rs = allocs.alloc_and_stream_from_file(
+        &pair.w13_file,
+        w13_ent.byte_offset + w13_q_bytes as u64,
+        w13_rs_bytes,
+        &mut bounce,
+    )?;
+    let w2_q = allocs.alloc_and_stream_from_file(
+        &pair.w2_file,
+        w2_ent.byte_offset,
+        w2_q_bytes,
+        &mut bounce,
+    )?;
+    let w2_rs = allocs.alloc_and_stream_from_file(
+        &pair.w2_file,
+        w2_ent.byte_offset + w2_q_bytes as u64,
+        w2_rs_bytes,
+        &mut bounce,
+    )?;
+
+    let total_device_bytes = allocs.commit();
+    tracing::info!(
+        "Layer {layer_idx:02}: loaded Qwen4 QTIP Had-64 routed MoE ({:.2} MiB, E={}, H={}, I={}, w13={:.1}b, w2={:.1}b)",
+        total_device_bytes as f64 / (1024.0 * 1024.0),
+        QTIP_QWEN4_EXPERTS,
+        QTIP_QWEN4_HIDDEN,
+        QTIP_QWEN4_INTER,
+        f64::from(w13_ent.bits_x2) * 0.5,
+        f64::from(w2_ent.bits_x2) * 0.5,
+    );
+
+    Ok(Arc::new(QtipQwen4RoutedExperts {
+        layer_idx,
+        num_experts: QTIP_QWEN4_EXPERTS,
+        hidden_size: QTIP_QWEN4_HIDDEN,
+        inter_size: QTIP_QWEN4_INTER,
+        w13_bits_x2: w13_ent.bits_x2,
+        w2_bits_x2: w2_ent.bits_x2,
+        w13_q,
+        w13_rs,
+        w2_q,
+        w2_rs,
+        total_device_bytes,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_header(
+        kind: u32,
+        bits_schedule: &[u32; QTIP_QWEN4_LAYERS],
+    ) -> (QtipMoeFileHeader, u64) {
+        let mut lut = [0u32; QTIP_LUT_ENTRIES];
+        for (i, slot) in lut.iter_mut().enumerate() {
+            *slot = 0x3C00_0000u32 | (i as u32);
+        }
+        let mut layers = [QtipLayerEntry {
+            byte_offset: 0,
+            byte_size: 0,
+            bits_x2: 0,
+            flags: 0,
+        }; QTIP_QWEN4_LAYERS];
+        let mut cur = QTIP_HEADER_BYTES as u64;
+        for (idx, &bx2) in bits_schedule.iter().enumerate() {
+            let sz = if kind == QTIP_KIND_W13 {
+                expected_w13_layer_bytes(bx2) as u64
+            } else {
+                expected_w2_layer_bytes(bx2) as u64
+            };
+            layers[idx] = QtipLayerEntry {
+                byte_offset: cur,
+                byte_size: sz,
+                bits_x2: bx2,
+                flags: 1,
+            };
+            cur += sz;
+        }
+        let hdr = QtipMoeFileHeader {
+            version: QTIP_MOE_VERSION,
+            kind,
+            num_layers: QTIP_QWEN4_LAYERS as u32,
+            num_routed: QTIP_QWEN4_EXPERTS as u32,
+            num_shared: 1,
+            moe_inter: QTIP_QWEN4_INTER as u32,
+            hidden_size: QTIP_QWEN4_HIDDEN as u32,
+            had_size: QTIP_QWEN4_HAD_SIZE as u32,
+            lut_mode: QTIP_LUT_MODE_HYB2048,
+            flags: 1,
+            reserved: [0, 0],
+            lut_hyb2048: lut,
+            layers,
+        };
+        (hdr, cur)
+    }
+
+    #[test]
+    fn header_round_trip_and_exact_checkpoint_file_sizes() {
+        // Canonical optA W13 schedule: 32 layers at 3.0b (bits_x2=6) + 8 layers at 3.5b (bits_x2=7).
+        let mut w13_sched = [6u32; QTIP_QWEN4_LAYERS];
+        for idx in [8usize, 11, 13, 16, 17, 21, 25, 30] {
+            w13_sched[idx] = 7;
+        }
+        let (w13_hdr, w13_total) = synthetic_header(QTIP_KIND_W13, &w13_sched);
+        assert_eq!(expected_w13_layer_bytes(6), 202_639_360);
+        assert_eq!(expected_w13_layer_bytes(7), 236_324_864);
+        assert_eq!(w13_total, 8_375_060_480);
+
+        let w13_bytes = w13_hdr.to_bytes();
+        assert_eq!(w13_bytes.len(), QTIP_HEADER_BYTES);
+        let parsed_w13 =
+            QtipMoeFileHeader::from_bytes(&w13_bytes, QTIP_KIND_W13, w13_total).unwrap();
+        assert_eq!(parsed_w13, w13_hdr);
+
+        // Canonical W2 schedule: all 40 layers at 3.5b (bits_x2=7).
+        let w2_sched = [7u32; QTIP_QWEN4_LAYERS];
+        let (w2_hdr, w2_total) = synthetic_header(QTIP_KIND_W2, &w2_sched);
+        assert_eq!(expected_w2_layer_bytes(7), 118_951_936);
+        assert_eq!(w2_total, 4_758_079_488);
+
+        let w2_bytes = w2_hdr.to_bytes();
+        let parsed_w2 = QtipMoeFileHeader::from_bytes(&w2_bytes, QTIP_KIND_W2, w2_total).unwrap();
+        assert_eq!(parsed_w2, w2_hdr);
+    }
+
+    #[test]
+    fn header_rejects_corrupt_magic_kind_version_bits_and_truncation() {
+        let sched = [7u32; QTIP_QWEN4_LAYERS];
+        let (hdr, total) = synthetic_header(QTIP_KIND_W2, &sched);
+        let raw = hdr.to_bytes();
+
+        // Wrong kind.
+        assert!(QtipMoeFileHeader::from_bytes(&raw, QTIP_KIND_W13, total).is_err());
+
+        // Truncated file length.
+        assert!(QtipMoeFileHeader::from_bytes(&raw, QTIP_KIND_W2, total - 1).is_err());
+
+        // Short header slice.
+        assert!(QtipMoeFileHeader::from_bytes(&raw[..1024], QTIP_KIND_W2, total).is_err());
+
+        // Bad magic.
+        let mut bad_magic = raw.clone();
+        bad_magic[0] ^= 0xFF;
+        assert!(QtipMoeFileHeader::from_bytes(&bad_magic, QTIP_KIND_W2, total).is_err());
+
+        // Bad version.
+        let mut bad_ver = raw.clone();
+        bad_ver[8..12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(QtipMoeFileHeader::from_bytes(&bad_ver, QTIP_KIND_W2, total).is_err());
+
+        // Unsupported bits_x2 = 8 on layer 0.
+        let mut bad_bits = raw.clone();
+        let l0_bits_off = 64 + 1024 + 16;
+        bad_bits[l0_bits_off..l0_bits_off + 4].copy_from_slice(&8u32.to_le_bytes());
+        assert!(QtipMoeFileHeader::from_bytes(&bad_bits, QTIP_KIND_W2, total).is_err());
+
+        // Non-zero reserved field.
+        let mut bad_res = raw;
+        bad_res[48..56].copy_from_slice(&1u64.to_le_bytes());
+        assert!(QtipMoeFileHeader::from_bytes(&bad_res, QTIP_KIND_W2, total).is_err());
+    }
+}

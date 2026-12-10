@@ -496,6 +496,7 @@ impl BlockDiffusionDraftHead {
             // OOD caveat: self.fc was TRAINED on UN-normalized concat, so this
             // is out-of-distribution and may help or hurt — measured A/B.
             // Variant (a): plain unit-variance (no learned norm weight).
+            dstate.flush_pending_hc4_batch_frame(gpu, stream)?;
             let fc_layernorm = policy.fc_layernorm;
             if new_fc_count > 0 {
                 // Batched fast path (task #64): when NOT applying per-slice
@@ -647,30 +648,16 @@ impl BlockDiffusionDraftHead {
                             .scratch
                             .fc_proj
                             .offset((old_fc_count + span.dst_slot) * self.hidden_size * bf16);
-                        if span.slot_count == 1 && self.kernels.dense_gemv_fp8w.0 != 0 {
-                            ops::dense_gemv_fp8w(
-                                gpu,
-                                self.kernels.dense_gemv_fp8w,
-                                src,
-                                fc_q,
-                                dst,
-                                h,
-                                target_hidden_dim as u32,
-                                stream,
-                            )?;
-                        } else {
-                            ops::fp8_gemm_dflash_rowscale(
-                                gpu,
-                                self.kernels.fp8_gemm_dflash,
-                                src,
-                                fc_q,
-                                dst,
-                                span.slot_count as u32,
-                                h,
-                                target_hidden_dim as u32,
-                                stream,
-                            )?;
-                        }
+                        self.stage_fp8_project(
+                            gpu,
+                            src,
+                            fc_q,
+                            dst,
+                            span.slot_count as u32,
+                            h,
+                            target_hidden_dim as u32,
+                            stream,
+                        )?;
                         projected += span.slot_count;
                     }
                     if projected != new_fc_count {
@@ -756,6 +743,28 @@ impl BlockDiffusionDraftHead {
                             target_hidden_dim as u32,
                             stream,
                         )?,
+                    }
+                }
+                if self.has_dspark16_fc_hc4()
+                    && !dstate.ctx_hc4_acc.is_null()
+                    && dstate.ctx_hc4_slot_bytes > 0
+                {
+                    let hc4_gather = ring.plan_gather(old_fc_end, new_fc_count)?;
+                    for span in hc4_gather.spans() {
+                        let hc4_src = dstate
+                            .ctx_hc4_acc
+                            .offset(span.src_slot * dstate.ctx_hc4_slot_bytes);
+                        let fc_dst = self
+                            .scratch
+                            .fc_proj
+                            .offset((old_fc_count + span.dst_slot) * self.hidden_size * bf16);
+                        self.dspark16_add_fc_hc4_rows(
+                            gpu,
+                            hc4_src,
+                            fc_dst,
+                            span.slot_count,
+                            stream,
+                        )?;
                     }
                 }
                 if old_fc_count == 0 {
@@ -1331,12 +1340,15 @@ impl BlockDiffusionDraftHead {
             // When `p_cum` is active and draft probabilities were produced into
             // `batch_out_probs`, coalesce draft tokens + draft probs into 1
             // `copy_d2h_pair_on_stream` call so `propose()` avoids a second D2H sync.
+            let dspark16_conf_m =
+                self.dspark16.is_some() && super::dspark16::dspark16_conf_m_enabled();
             let pack_probs = dstate.pending_tree_payload.is_none()
                 && dstate.pending_draft_probs_gamma > 0
                 && gamma_eff <= dstate.pending_draft_probs_gamma
                 && gamma_eff <= 64
                 && !self.scratch.batch_out_probs.is_null()
-                && super::dflash_pcum_probs_readback_enabled(self.target_is_moe);
+                && (super::dflash_pcum_probs_readback_enabled(self.target_is_moe)
+                    || dspark16_conf_m);
             if pack_probs {
                 let mut probs_buf = [0u8; 64 * size_of::<f32>()];
                 let probs_bytes = gamma_eff * size_of::<f32>();
@@ -1362,7 +1374,22 @@ impl BlockDiffusionDraftHead {
                 // guarantee while coalescing it to one sync on the producer stream.
                 gpu.copy_d2h_on_stream(self.scratch.draft_tokens_dev, host_buf, stream)?;
             }
-            super::proposal_inputs::decode_token_ids(host_buf, gamma_eff)?
+            let mut drafts = super::proposal_inputs::decode_token_ids(host_buf, gamma_eff)?;
+            if dspark16_conf_m && dstate.last_draft_probs.len() >= gamma_eff {
+                static LOG_CONF_M: std::sync::Once = std::sync::Once::new();
+                LOG_CONF_M.call_once(|| {
+                    tracing::info!(
+                        gamma_eff,
+                        "DSPARK16_CONF_M_ENGAGED selector=ATLAS_DSPARK16_CONF_M widths=[4,5,6,8,10,12,16]"
+                    );
+                });
+                let best_k =
+                    super::dspark16::dspark16_select_conf_k(&dstate.last_draft_probs, gamma_eff);
+                if best_k < drafts.len() {
+                    drafts.truncate(best_k);
+                }
+            }
+            drafts
         };
         // Step 6's stream-ordered D2H completed, so all in-flight pinned H2D
         // transfers on `stream` have drained.

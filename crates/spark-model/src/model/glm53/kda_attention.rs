@@ -44,19 +44,21 @@
 
 use crate::model::glm53::oracle_dump::t;
 
-/// `ATLAS_GLM53_KDA_CONV_FUSED=1`: feed the KDA conv stage the EXL3 combined
-/// `[tokens][3][8192]` projection directly, so `atlas_glm53_kda_split_qkv` does
-/// not have to materialise three dense planes first. Bit-identical.
-fn glm53_kda_conv_fused() -> anyhow::Result<bool> {
+/// `ATLAS_GLM53_KDA_CONV_FUSED`:
+/// - `Some(true)` (`"1"`): force fused conv on both small-M (`<= 8`) and layer-major prefill.
+/// - `Some(false)` (`"0"`): explicitly disable fused conv and use the legacy split + D2D path.
+/// - `None` (unset): enable fused conv+save on small-M (`1..=8`) EXL3 verify/decode,
+///   preserving legacy prefill gating for `rows > 8`.
+fn glm53_kda_conv_fused_opt() -> anyhow::Result<Option<bool>> {
     use std::sync::OnceLock;
-    static ON: OnceLock<std::result::Result<bool, String>> = OnceLock::new();
+    static ON: OnceLock<std::result::Result<Option<bool>, String>> = OnceLock::new();
     ON.get_or_init(|| match std::env::var("ATLAS_GLM53_KDA_CONV_FUSED") {
-        Ok(v) if v == "1" => Ok(true),
-        Ok(v) if v == "0" => Ok(false),
+        Ok(v) if v == "1" => Ok(Some(true)),
+        Ok(v) if v == "0" => Ok(Some(false)),
         Ok(other) => Err(format!(
             "ATLAS_GLM53_KDA_CONV_FUSED must be 0 or 1, got {other:?}"
         )),
-        Err(std::env::VarError::NotPresent) => Ok(false),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(e) => Err(format!("ATLAS_GLM53_KDA_CONV_FUSED: {e}")),
     })
     .clone()
@@ -69,8 +71,9 @@ use spark_runtime::weights::gguf::GgmlType;
 use crate::layers::ops::{
     GLM53_EXL3_MAX_WIDE_ROWS, GgmlIqBuffer, GgmlIqMmqKernels, Glm53Exl3Buffer, Glm53Exl3Projection,
     Glm53Exl3ProjectionBuffers, Glm53Exl3ProjectionScratch, Glm53KdaBetaBuffers, Glm53KdaBetaPlan,
-    Glm53KdaConvBuffers, Glm53KdaConvKernel, Glm53KdaConvPlan, Glm53KdaDecodeBuffers,
-    Glm53KdaDecodeKernel, Glm53KdaDecodePlan, Glm53KdaForgetBuffers, Glm53KdaForgetPlan,
+    Glm53KdaConvBuffers, Glm53KdaConvFusedSaveBuffers, Glm53KdaConvKernel, Glm53KdaConvPlan,
+    Glm53KdaDecodeBuffers, Glm53KdaDecodeKernel, Glm53KdaDecodePlan, Glm53KdaFagabetaBuffers,
+    Glm53KdaFbForgetBuffers, Glm53KdaForgetBuffers, Glm53KdaForgetPlan, Glm53KdaGbGatedNormBuffers,
     Glm53KdaKernels, Glm53KdaNormBuffers, Glm53KdaNormPlan, Glm53KdaPrefillBuffers,
     Glm53KdaPrefillKernel, Glm53KdaPrefillPlan, Glm53KdaQkvBuffers, glm53_exact_verify_active,
     glm53_exact_wide_prefill_active, glm53_layer_major_prefill_active,
@@ -623,233 +626,306 @@ impl Glm53KdaAttentionKernels {
             projection_scratch,
             stream,
         )?;
-        let conv_fused = rows > 1 && glm53_kda_conv_fused()? && glm53_layer_major_prefill_active();
-        if rows > 1 && !conv_fused {
-            self.kda.split_qkv(
-                gpu,
-                rows,
-                Glm53KdaQkvBuffers {
-                    combined_bf16: qkv,
-                    query_bf16: buffers.q_proj_bf16,
-                    key_bf16: buffers.k_proj_bf16,
-                    value_bf16: buffers.v_proj_bf16,
-                },
-                stream,
-            )?;
-        }
-
-        if let Some(prefix) = prefix_rows {
-            // Keep this layer's conv inputs: the verify scratch is shared by
-            // every KDA layer, and a prefix commit re-stages the conv shift
-            // register from them.
-            for (plane, source) in [
-                buffers.q_proj_bf16,
-                buffers.k_proj_bf16,
-                buffers.v_proj_bf16,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let saved = prefix.conv_input(state.ordinal(), plane, rows as usize)?;
-                ensure!(
-                    source.bytes == saved.bytes,
-                    "GLM prefix-commit conv input extent drift"
-                );
-                gpu.copy_d2d_async(source.ptr, saved.ptr, saved.bytes, stream)?;
-            }
-        }
-        let conv_weights = split_conv(&weights.conv)?;
+        let conv_fused_opt = glm53_kda_conv_fused_opt()?;
         let exact_wide = rows > 1 && glm53_exact_wide_prefill_active();
         let batch_exact_carry = exact_wide
             && std::env::var("ATLAS_GLM53_EXACT_WIDE_KDA_BATCH_COPY").as_deref() == Ok("1");
-        if exact_wide && !batch_exact_carry {
-            let slice = |buffer: GgmlIqBuffer, row: usize| -> Result<GgmlIqBuffer> {
-                ensure!(
-                    buffer.bytes == rows as usize * 16_384,
-                    "GLM exact-wide-prefill KDA conv buffer extent drift"
-                );
-                Ok(GgmlIqBuffer {
-                    ptr: buffer.ptr.offset(row * 16_384),
-                    bytes: 16_384,
-                })
+        let small_m_fused_conv = rows <= 8 && !exact_wide && conv_fused_opt != Some(false);
+        if small_m_fused_conv {
+            // Preserve the exact transactional plan validation before launching.
+            Glm53KdaConvPlan::new(
+                1,
+                rows,
+                capacity,
+                position,
+                position
+                    .checked_add(rows)
+                    .context("GLM KDA conv position overflow")?,
+                HEADS,
+                HEAD_DIM,
+                CONV_KERNEL,
+                nonce,
+            )?;
+            let saved_inputs = match prefix_rows {
+                Some(prefix) => Some([
+                    prefix.conv_input(state.ordinal(), 0, rows as usize)?,
+                    prefix.conv_input(state.ordinal(), 1, rows as usize)?,
+                    prefix.conv_input(state.ordinal(), 2, rows as usize)?,
+                ]),
+                None => None,
             };
-            for row in 0..rows as usize {
-                let row_position = position
-                    .checked_add(u32::try_from(row)?)
-                    .context("GLM exact-wide-prefill KDA conv position overflow")?;
-                self.conv.launch_stage(
+            self.decode.launch_conv_fused_save(
+                gpu,
+                rows,
+                Glm53KdaConvFusedSaveBuffers {
+                    combined_qkv_bf16: qkv,
+                    conv_weight_f32: native_buffer(&weights.conv),
+                    persistent_state_f32: conv.persistent_state_f32,
+                    staged_state_f32: conv.staged_state_f32,
+                    q_output_bf16: buffers.q_conv_bf16,
+                    k_output_bf16: buffers.k_conv_bf16,
+                    v_output_bf16: buffers.v_conv_bf16,
+                    saved_inputs,
+                },
+                stream,
+            )?;
+        } else {
+            let conv_fused =
+                rows > 1 && conv_fused_opt == Some(true) && glm53_layer_major_prefill_active();
+            if rows > 1 && !conv_fused {
+                self.kda.split_qkv(
+                    gpu,
+                    rows,
+                    Glm53KdaQkvBuffers {
+                        combined_bf16: qkv,
+                        query_bf16: buffers.q_proj_bf16,
+                        key_bf16: buffers.k_proj_bf16,
+                        value_bf16: buffers.v_proj_bf16,
+                    },
+                    stream,
+                )?;
+            }
+
+            if let Some(prefix) = prefix_rows {
+                // Keep this layer's conv inputs: the verify scratch is shared by
+                // every KDA layer, and a prefix commit re-stages the conv shift
+                // register from them.
+                for (plane, source) in [
+                    buffers.q_proj_bf16,
+                    buffers.k_proj_bf16,
+                    buffers.v_proj_bf16,
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let saved = prefix.conv_input(state.ordinal(), plane, rows as usize)?;
+                    ensure!(
+                        source.bytes == saved.bytes,
+                        "GLM prefix-commit conv input extent drift"
+                    );
+                    gpu.copy_d2d_async(source.ptr, saved.ptr, saved.bytes, stream)?;
+                }
+            }
+            let conv_weights = split_conv(&weights.conv)?;
+            if exact_wide && !batch_exact_carry {
+                let slice = |buffer: GgmlIqBuffer, row: usize| -> Result<GgmlIqBuffer> {
+                    ensure!(
+                        buffer.bytes == rows as usize * 16_384,
+                        "GLM exact-wide-prefill KDA conv buffer extent drift"
+                    );
+                    Ok(GgmlIqBuffer {
+                        ptr: buffer.ptr.offset(row * 16_384),
+                        bytes: 16_384,
+                    })
+                };
+                for row in 0..rows as usize {
+                    let row_position = position
+                        .checked_add(u32::try_from(row)?)
+                        .context("GLM exact-wide-prefill KDA conv position overflow")?;
+                    self.conv.launch_stage(
+                        gpu,
+                        Glm53KdaConvPlan::new(
+                            1,
+                            1,
+                            capacity,
+                            row_position,
+                            row_position + 1,
+                            HEADS,
+                            HEAD_DIM,
+                            CONV_KERNEL,
+                            nonce,
+                        )?,
+                        Glm53KdaConvBuffers {
+                            q_input_bf16: slice(buffers.q_proj_bf16, row)?,
+                            k_input_bf16: slice(buffers.k_proj_bf16, row)?,
+                            v_input_bf16: slice(buffers.v_proj_bf16, row)?,
+                            q_weight_f32: conv_weights[0],
+                            k_weight_f32: conv_weights[1],
+                            v_weight_f32: conv_weights[2],
+                            persistent_state_f32: conv.persistent_state_f32,
+                            staged_state_f32: conv.staged_state_f32,
+                            q_output_bf16: slice(buffers.q_conv_bf16, row)?,
+                            k_output_bf16: slice(buffers.k_conv_bf16, row)?,
+                            v_output_bf16: slice(buffers.v_conv_bf16, row)?,
+                            published_ends_u32: conv.published_ends_u32,
+                            published_nonces_u64: conv.published_nonces_u64,
+                            logical_lengths_u32: conv.logical_lengths_u32,
+                        },
+                        stream,
+                    )?;
+                    gpu.copy_d2d_async(
+                        conv.staged_state_f32.ptr,
+                        conv.persistent_state_f32.ptr,
+                        conv.staged_state_f32.bytes,
+                        stream,
+                    )?;
+                }
+            } else if conv_fused {
+                self.conv.launch_stage_combined(
                     gpu,
                     Glm53KdaConvPlan::new(
                         1,
-                        1,
+                        rows,
                         capacity,
-                        row_position,
-                        row_position + 1,
+                        position,
+                        position
+                            .checked_add(rows)
+                            .context("GLM KDA conv position overflow")?,
                         HEADS,
                         HEAD_DIM,
                         CONV_KERNEL,
                         nonce,
                     )?,
+                    qkv,
                     Glm53KdaConvBuffers {
-                        q_input_bf16: slice(buffers.q_proj_bf16, row)?,
-                        k_input_bf16: slice(buffers.k_proj_bf16, row)?,
-                        v_input_bf16: slice(buffers.v_proj_bf16, row)?,
+                        q_input_bf16: buffers.q_proj_bf16,
+                        k_input_bf16: buffers.k_proj_bf16,
+                        v_input_bf16: buffers.v_proj_bf16,
                         q_weight_f32: conv_weights[0],
                         k_weight_f32: conv_weights[1],
                         v_weight_f32: conv_weights[2],
                         persistent_state_f32: conv.persistent_state_f32,
                         staged_state_f32: conv.staged_state_f32,
-                        q_output_bf16: slice(buffers.q_conv_bf16, row)?,
-                        k_output_bf16: slice(buffers.k_conv_bf16, row)?,
-                        v_output_bf16: slice(buffers.v_conv_bf16, row)?,
+                        q_output_bf16: buffers.q_conv_bf16,
+                        k_output_bf16: buffers.k_conv_bf16,
+                        v_output_bf16: buffers.v_conv_bf16,
                         published_ends_u32: conv.published_ends_u32,
                         published_nonces_u64: conv.published_nonces_u64,
                         logical_lengths_u32: conv.logical_lengths_u32,
                     },
                     stream,
                 )?;
-                gpu.copy_d2d_async(
-                    conv.staged_state_f32.ptr,
-                    conv.persistent_state_f32.ptr,
-                    conv.staged_state_f32.bytes,
+                if batch_exact_carry {
+                    gpu.copy_d2d_async(
+                        conv.staged_state_f32.ptr,
+                        conv.persistent_state_f32.ptr,
+                        conv.staged_state_f32.bytes,
+                        stream,
+                    )?;
+                }
+            } else {
+                self.conv.launch_stage(
+                    gpu,
+                    Glm53KdaConvPlan::new(
+                        1,
+                        rows,
+                        capacity,
+                        position,
+                        position
+                            .checked_add(rows)
+                            .context("GLM KDA conv position overflow")?,
+                        HEADS,
+                        HEAD_DIM,
+                        CONV_KERNEL,
+                        nonce,
+                    )?,
+                    Glm53KdaConvBuffers {
+                        q_input_bf16: buffers.q_proj_bf16,
+                        k_input_bf16: buffers.k_proj_bf16,
+                        v_input_bf16: buffers.v_proj_bf16,
+                        q_weight_f32: conv_weights[0],
+                        k_weight_f32: conv_weights[1],
+                        v_weight_f32: conv_weights[2],
+                        persistent_state_f32: conv.persistent_state_f32,
+                        staged_state_f32: conv.staged_state_f32,
+                        q_output_bf16: buffers.q_conv_bf16,
+                        k_output_bf16: buffers.k_conv_bf16,
+                        v_output_bf16: buffers.v_conv_bf16,
+                        published_ends_u32: conv.published_ends_u32,
+                        published_nonces_u64: conv.published_nonces_u64,
+                        logical_lengths_u32: conv.logical_lengths_u32,
+                    },
                     stream,
                 )?;
-            }
-        } else if conv_fused {
-            self.conv.launch_stage_combined(
-                gpu,
-                Glm53KdaConvPlan::new(
-                    1,
-                    rows,
-                    capacity,
-                    position,
-                    position
-                        .checked_add(rows)
-                        .context("GLM KDA conv position overflow")?,
-                    HEADS,
-                    HEAD_DIM,
-                    CONV_KERNEL,
-                    nonce,
-                )?,
-                qkv,
-                Glm53KdaConvBuffers {
-                    q_input_bf16: buffers.q_proj_bf16,
-                    k_input_bf16: buffers.k_proj_bf16,
-                    v_input_bf16: buffers.v_proj_bf16,
-                    q_weight_f32: conv_weights[0],
-                    k_weight_f32: conv_weights[1],
-                    v_weight_f32: conv_weights[2],
-                    persistent_state_f32: conv.persistent_state_f32,
-                    staged_state_f32: conv.staged_state_f32,
-                    q_output_bf16: buffers.q_conv_bf16,
-                    k_output_bf16: buffers.k_conv_bf16,
-                    v_output_bf16: buffers.v_conv_bf16,
-                    published_ends_u32: conv.published_ends_u32,
-                    published_nonces_u64: conv.published_nonces_u64,
-                    logical_lengths_u32: conv.logical_lengths_u32,
-                },
-                stream,
-            )?;
-            if batch_exact_carry {
-                gpu.copy_d2d_async(
-                    conv.staged_state_f32.ptr,
-                    conv.persistent_state_f32.ptr,
-                    conv.staged_state_f32.bytes,
-                    stream,
-                )?;
-            }
-        } else {
-            self.conv.launch_stage(
-                gpu,
-                Glm53KdaConvPlan::new(
-                    1,
-                    rows,
-                    capacity,
-                    position,
-                    position
-                        .checked_add(rows)
-                        .context("GLM KDA conv position overflow")?,
-                    HEADS,
-                    HEAD_DIM,
-                    CONV_KERNEL,
-                    nonce,
-                )?,
-                Glm53KdaConvBuffers {
-                    q_input_bf16: buffers.q_proj_bf16,
-                    k_input_bf16: buffers.k_proj_bf16,
-                    v_input_bf16: buffers.v_proj_bf16,
-                    q_weight_f32: conv_weights[0],
-                    k_weight_f32: conv_weights[1],
-                    v_weight_f32: conv_weights[2],
-                    persistent_state_f32: conv.persistent_state_f32,
-                    staged_state_f32: conv.staged_state_f32,
-                    q_output_bf16: buffers.q_conv_bf16,
-                    k_output_bf16: buffers.k_conv_bf16,
-                    v_output_bf16: buffers.v_conv_bf16,
-                    published_ends_u32: conv.published_ends_u32,
-                    published_nonces_u64: conv.published_nonces_u64,
-                    logical_lengths_u32: conv.logical_lengths_u32,
-                },
-                stream,
-            )?;
-            if batch_exact_carry {
-                gpu.copy_d2d_async(
-                    conv.staged_state_f32.ptr,
-                    conv.persistent_state_f32.ptr,
-                    conv.staged_state_f32.bytes,
-                    stream,
-                )?;
+                if batch_exact_carry {
+                    gpu.copy_d2d_async(
+                        conv.staged_state_f32.ptr,
+                        conv.persistent_state_f32.ptr,
+                        conv.staged_state_f32.bytes,
+                        stream,
+                    )?;
+                }
             }
         }
 
-        self.linear_exl3_rows(
-            gpu,
-            rows,
-            Glm53Exl3Projection::NativeBf16(&weights.f_a),
-            input,
-            buffers.f_a_bf16,
-            projection_scratch,
-            stream,
-        )?;
-        self.linear_exl3_rows(
-            gpu,
-            rows,
-            Glm53Exl3Projection::NativeBf16(&weights.f_b),
-            buffers.f_a_bf16,
-            buffers.f_b_bf16,
-            projection_scratch,
-            stream,
-        )?;
-        self.kda.forget_gate(
-            gpu,
-            Glm53KdaForgetPlan::new(rows, HEADS, HEAD_DIM)?,
-            Glm53KdaForgetBuffers {
-                projected_bf16: buffers.f_b_bf16,
-                dt_bias_f32: native_buffer(&weights.dt_bias),
-                a_log_f32: native_buffer(&weights.a_log),
-                output_f32: buffers.log_decay_f32,
-            },
-            stream,
-        )?;
+        let fused_small_m_bf16 = can_fuse_small_m_bf16(rows, input, weights);
+        if fused_small_m_bf16 {
+            self.decode.launch_bf16_fagabeta(
+                gpu,
+                rows,
+                Glm53KdaFagabetaBuffers {
+                    input_bf16: input,
+                    w_fa_bf16: native_buffer(&weights.f_a),
+                    w_ga_bf16: native_buffer(&weights.g_a),
+                    w_beta_bf16: native_buffer(&weights.beta),
+                    out_fa_bf16: buffers.f_a_bf16,
+                    out_ga_bf16: buffers.g_a_bf16,
+                    out_beta_bf16: buffers.beta_bf16,
+                },
+                stream,
+            )?;
+            self.decode.launch_bf16_fb_forget(
+                gpu,
+                rows,
+                Glm53KdaFbForgetBuffers {
+                    fa_bf16: buffers.f_a_bf16,
+                    w_fb_bf16: native_buffer(&weights.f_b),
+                    dt_bias_f32: native_buffer(&weights.dt_bias),
+                    a_log_f32: native_buffer(&weights.a_log),
+                    log_decay_f32: buffers.log_decay_f32,
+                },
+                stream,
+            )?;
+        } else {
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.f_a),
+                input,
+                buffers.f_a_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.f_b),
+                buffers.f_a_bf16,
+                buffers.f_b_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.kda.forget_gate(
+                gpu,
+                Glm53KdaForgetPlan::new(rows, HEADS, HEAD_DIM)?,
+                Glm53KdaForgetBuffers {
+                    projected_bf16: buffers.f_b_bf16,
+                    dt_bias_f32: native_buffer(&weights.dt_bias),
+                    a_log_f32: native_buffer(&weights.a_log),
+                    output_f32: buffers.log_decay_f32,
+                },
+                stream,
+            )?;
 
-        self.linear_exl3_rows(
-            gpu,
-            rows,
-            Glm53Exl3Projection::NativeBf16(&weights.beta),
-            input,
-            buffers.beta_proj_bf16,
-            projection_scratch,
-            stream,
-        )?;
-        self.kda.beta(
-            gpu,
-            Glm53KdaBetaPlan::new(rows, HEADS)?,
-            Glm53KdaBetaBuffers {
-                projected_bf16: buffers.beta_proj_bf16,
-                output_bf16: buffers.beta_bf16,
-            },
-            stream,
-        )?;
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.beta),
+                input,
+                buffers.beta_proj_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.kda.beta(
+                gpu,
+                Glm53KdaBetaPlan::new(rows, HEADS)?,
+                Glm53KdaBetaBuffers {
+                    projected_bf16: buffers.beta_proj_bf16,
+                    output_bf16: buffers.beta_bf16,
+                },
+                stream,
+            )?;
+        }
 
         if rows == 1 {
             self.launch_exl3_decode_recurrence(gpu, oop, state, buffers, stream)?;
@@ -930,42 +1006,21 @@ impl Glm53KdaAttentionKernels {
                 ],
             )?;
             if let Some(prefix) = prefix_rows {
-                let decode_plan = Glm53KdaDecodePlan::new(1, HEADS, HEAD_DIM, HEAD_DIM)?;
-                let slice =
-                    |buffer: GgmlIqBuffer, row: usize, per_row: usize| -> Result<GgmlIqBuffer> {
-                        ensure!(
-                            buffer.bytes == rows as usize * per_row,
-                            "GLM prefix-commit KDA row buffer extent drift"
-                        );
-                        Ok(GgmlIqBuffer {
-                            ptr: buffer.ptr.offset(row * per_row),
-                            bytes: per_row,
-                        })
-                    };
-                let mut source = state.persistent();
-                for row in 0..rows as usize {
-                    let destination = if row + 1 == rows as usize {
-                        state.buffer()
-                    } else {
-                        prefix.kda_row(state.ordinal(), row)?
-                    };
-                    self.decode.launch_oop(
-                        gpu,
-                        decode_plan,
-                        source,
-                        Glm53KdaDecodeBuffers {
-                            state_f32: destination,
-                            query_bf16: slice(buffers.q_conv_bf16, row, 16_384)?,
-                            key_bf16: slice(buffers.k_conv_bf16, row, 16_384)?,
-                            value_bf16: slice(buffers.v_conv_bf16, row, 16_384)?,
-                            log_decay_f32: slice(buffers.log_decay_f32, row, 32_768)?,
-                            beta_bf16: slice(buffers.beta_bf16, row, 128)?,
-                            output_bf16: slice(buffers.recurrent_out_bf16, row, 16_384)?,
-                        },
-                        stream,
-                    )?;
-                    source = destination;
-                }
+                let snapshots = prefix.kda_rows_contiguous(state.ordinal(), rows as usize - 1)?;
+                self.decode.launch_prefix_commit_bf16(
+                    gpu,
+                    rows,
+                    state.persistent(),
+                    state.buffer(),
+                    snapshots,
+                    buffers.q_conv_bf16,
+                    buffers.k_conv_bf16,
+                    buffers.v_conv_bf16,
+                    buffers.log_decay_f32,
+                    buffers.beta_bf16,
+                    buffers.recurrent_out_bf16,
+                    stream,
+                )?;
             } else if oop {
                 self.prefill.launch_oop(
                     gpu,
@@ -1009,35 +1064,50 @@ impl Glm53KdaAttentionKernels {
             )?;
         }
 
-        self.linear_exl3_rows(
-            gpu,
-            rows,
-            Glm53Exl3Projection::NativeBf16(&weights.g_a),
-            input,
-            buffers.g_a_bf16,
-            projection_scratch,
-            stream,
-        )?;
-        self.linear_exl3_rows(
-            gpu,
-            rows,
-            Glm53Exl3Projection::NativeBf16(&weights.g_b),
-            buffers.g_a_bf16,
-            buffers.g_b_bf16,
-            projection_scratch,
-            stream,
-        )?;
-        self.kda.gated_norm(
-            gpu,
-            Glm53KdaNormPlan::new(rows, HEADS, HEAD_DIM)?,
-            Glm53KdaNormBuffers {
-                input_bf16: buffers.recurrent_out_bf16,
-                weight_f32: native_buffer(&weights.norm),
-                gate_bf16: buffers.g_b_bf16,
-                output_bf16: buffers.gated_bf16,
-            },
-            stream,
-        )?;
+        if fused_small_m_bf16 {
+            self.decode.launch_bf16_gb_gated_norm(
+                gpu,
+                rows,
+                Glm53KdaGbGatedNormBuffers {
+                    ga_bf16: buffers.g_a_bf16,
+                    w_gb_bf16: native_buffer(&weights.g_b),
+                    recurrent_out_bf16: buffers.recurrent_out_bf16,
+                    norm_weight_f32: native_buffer(&weights.norm),
+                    gated_bf16: buffers.gated_bf16,
+                },
+                stream,
+            )?;
+        } else {
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.g_a),
+                input,
+                buffers.g_a_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.g_b),
+                buffers.g_a_bf16,
+                buffers.g_b_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.kda.gated_norm(
+                gpu,
+                Glm53KdaNormPlan::new(rows, HEADS, HEAD_DIM)?,
+                Glm53KdaNormBuffers {
+                    input_bf16: buffers.recurrent_out_bf16,
+                    weight_f32: native_buffer(&weights.norm),
+                    gate_bf16: buffers.g_b_bf16,
+                    output_bf16: buffers.gated_bf16,
+                },
+                stream,
+            )?;
+        }
         self.linear_exl3_rows(
             gpu,
             rows,
@@ -1048,6 +1118,326 @@ impl Glm53KdaAttentionKernels {
             stream,
         )?;
         Ok(GLM53_EXL3_KDA_KERNEL_LAUNCHES)
+    }
+
+    /// Execute one EXL3/FQ4 KDA layer across `B = 2..=8` independent decode
+    /// sequences: stateless projections and elementwise stages run batched at
+    /// `M = B`, while each sequence's causal convolution and recurrent state
+    /// advance and commit independently on its own slot buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stage_exl3_batched_decode(
+        &self,
+        gpu: &dyn GpuBackend,
+        weights: &Glm53Exl3KdaWeights,
+        input: GgmlIqBuffer,
+        buffers: Glm53KdaScratchBuffers,
+        projection_scratch: Glm53Exl3ProjectionScratch,
+        states: &[Glm53KdaScratchState],
+        convs: &[Glm53KdaConvSlots],
+        positions: &[u32],
+        capacity: u32,
+        nonces: &[u64],
+        output: GgmlIqBuffer,
+        stream: u64,
+    ) -> Result<u32> {
+        let batch = states.len();
+        ensure!(
+            (2..=8).contains(&batch)
+                && convs.len() == batch
+                && positions.len() == batch
+                && nonces.len() == batch,
+            "GLM EXL3 batched decode KDA expects 2..=8 matched sequence slots"
+        );
+        let rows = u32::try_from(batch)?;
+        self.validate_exl3_shapes(weights)?;
+
+        let qkv = buffers.combined_qkv_bf16;
+        self.linear_exl3_rows(
+            gpu,
+            rows,
+            Glm53Exl3Projection::Compressed(&weights.qkv),
+            input,
+            qkv,
+            projection_scratch,
+            stream,
+        )?;
+
+        let fused_small_m_bf16 = can_fuse_small_m_bf16(rows, input, weights);
+        if fused_small_m_bf16 {
+            self.decode.launch_bf16_fagabeta(
+                gpu,
+                rows,
+                Glm53KdaFagabetaBuffers {
+                    input_bf16: input,
+                    w_fa_bf16: native_buffer(&weights.f_a),
+                    w_ga_bf16: native_buffer(&weights.g_a),
+                    w_beta_bf16: native_buffer(&weights.beta),
+                    out_fa_bf16: buffers.f_a_bf16,
+                    out_ga_bf16: buffers.g_a_bf16,
+                    out_beta_bf16: buffers.beta_bf16,
+                },
+                stream,
+            )?;
+            self.decode.launch_bf16_fb_forget(
+                gpu,
+                rows,
+                Glm53KdaFbForgetBuffers {
+                    fa_bf16: buffers.f_a_bf16,
+                    w_fb_bf16: native_buffer(&weights.f_b),
+                    dt_bias_f32: native_buffer(&weights.dt_bias),
+                    a_log_f32: native_buffer(&weights.a_log),
+                    log_decay_f32: buffers.log_decay_f32,
+                },
+                stream,
+            )?;
+        } else {
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.f_a),
+                input,
+                buffers.f_a_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.f_b),
+                buffers.f_a_bf16,
+                buffers.f_b_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.kda.forget_gate(
+                gpu,
+                Glm53KdaForgetPlan::new(rows, HEADS, HEAD_DIM)?,
+                Glm53KdaForgetBuffers {
+                    projected_bf16: buffers.f_b_bf16,
+                    dt_bias_f32: native_buffer(&weights.dt_bias),
+                    a_log_f32: native_buffer(&weights.a_log),
+                    output_f32: buffers.log_decay_f32,
+                },
+                stream,
+            )?;
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.beta),
+                input,
+                buffers.beta_proj_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.kda.beta(
+                gpu,
+                Glm53KdaBetaPlan::new(rows, HEADS)?,
+                Glm53KdaBetaBuffers {
+                    projected_bf16: buffers.beta_proj_bf16,
+                    output_bf16: buffers.beta_bf16,
+                },
+                stream,
+            )?;
+        }
+
+        let conv_fused_opt = glm53_kda_conv_fused_opt()?;
+        let use_fused_conv = conv_fused_opt != Some(false);
+        let conv_weights = if use_fused_conv {
+            None
+        } else {
+            self.kda.split_qkv(
+                gpu,
+                rows,
+                Glm53KdaQkvBuffers {
+                    combined_bf16: qkv,
+                    query_bf16: buffers.q_proj_bf16,
+                    key_bf16: buffers.k_proj_bf16,
+                    value_bf16: buffers.v_proj_bf16,
+                },
+                stream,
+            )?;
+            Some(split_conv(&weights.conv)?)
+        };
+
+        let slice = |buffer: GgmlIqBuffer, row: usize, row_bytes: usize| -> Result<GgmlIqBuffer> {
+            ensure!(
+                buffer.bytes == batch * row_bytes,
+                "GLM EXL3 batched decode KDA buffer extent drift"
+            );
+            Ok(GgmlIqBuffer {
+                ptr: buffer.ptr.offset(row * row_bytes),
+                bytes: row_bytes,
+            })
+        };
+        let oop = kda_oop_enabled();
+        let decode_plan = Glm53KdaDecodePlan::new(1, HEADS, HEAD_DIM, HEAD_DIM)?;
+
+        for row in 0..batch {
+            let conv = convs[row];
+            let state = &states[row];
+            let pos = positions[row];
+            let nonce = nonces[row];
+            let conv_plan = Glm53KdaConvPlan::new(
+                1,
+                1,
+                capacity,
+                pos,
+                pos.checked_add(1)
+                    .context("GLM batched decode KDA conv position overflow")?,
+                HEADS,
+                HEAD_DIM,
+                CONV_KERNEL,
+                nonce,
+            )?;
+            let q_conv_row = slice(buffers.q_conv_bf16, row, 16_384)?;
+            let k_conv_row = slice(buffers.k_conv_bf16, row, 16_384)?;
+            let v_conv_row = slice(buffers.v_conv_bf16, row, 16_384)?;
+            if use_fused_conv {
+                self.decode.launch_conv_fused_save(
+                    gpu,
+                    1,
+                    Glm53KdaConvFusedSaveBuffers {
+                        combined_qkv_bf16: slice(qkv, row, 3 * 16_384)?,
+                        conv_weight_f32: native_buffer(&weights.conv),
+                        persistent_state_f32: conv.persistent_state_f32,
+                        staged_state_f32: conv.staged_state_f32,
+                        q_output_bf16: q_conv_row,
+                        k_output_bf16: k_conv_row,
+                        v_output_bf16: v_conv_row,
+                        saved_inputs: None,
+                    },
+                    stream,
+                )?;
+            } else {
+                let cw = conv_weights.expect("unfused conv weights loaded");
+                self.conv.launch_stage(
+                    gpu,
+                    conv_plan,
+                    Glm53KdaConvBuffers {
+                        q_input_bf16: slice(buffers.q_proj_bf16, row, 16_384)?,
+                        k_input_bf16: slice(buffers.k_proj_bf16, row, 16_384)?,
+                        v_input_bf16: slice(buffers.v_proj_bf16, row, 16_384)?,
+                        q_weight_f32: cw[0],
+                        k_weight_f32: cw[1],
+                        v_weight_f32: cw[2],
+                        persistent_state_f32: conv.persistent_state_f32,
+                        staged_state_f32: conv.staged_state_f32,
+                        q_output_bf16: q_conv_row,
+                        k_output_bf16: k_conv_row,
+                        v_output_bf16: v_conv_row,
+                        published_ends_u32: conv.published_ends_u32,
+                        published_nonces_u64: conv.published_nonces_u64,
+                        logical_lengths_u32: conv.logical_lengths_u32,
+                    },
+                    stream,
+                )?;
+            }
+            gpu.copy_d2d_async(
+                conv.staged_state_f32.ptr,
+                conv.persistent_state_f32.ptr,
+                conv.staged_state_f32.bytes,
+                stream,
+            )?;
+
+            let log_decay_row = slice(buffers.log_decay_f32, row, 32_768)?;
+            let beta_row = slice(buffers.beta_bf16, row, 128)?;
+            let recurrent_out_row = slice(buffers.recurrent_out_bf16, row, 16_384)?;
+            let decode_buffers = |state_f32: GgmlIqBuffer| Glm53KdaDecodeBuffers {
+                state_f32,
+                query_bf16: q_conv_row,
+                key_bf16: k_conv_row,
+                value_bf16: v_conv_row,
+                log_decay_f32: log_decay_row,
+                beta_bf16: beta_row,
+                output_bf16: recurrent_out_row,
+            };
+            if oop {
+                self.decode.launch_oop(
+                    gpu,
+                    decode_plan,
+                    state.persistent(),
+                    decode_buffers(state.persistent()),
+                    stream,
+                )?;
+            } else {
+                state.prime(gpu, stream)?;
+                self.decode
+                    .launch(gpu, decode_plan, decode_buffers(state.buffer()), stream)?;
+                gpu.copy_d2d_async(
+                    state.buffer().ptr,
+                    state.persistent().ptr,
+                    state.buffer().bytes,
+                    stream,
+                )?;
+            }
+        }
+
+        if fused_small_m_bf16 {
+            self.decode.launch_bf16_gb_gated_norm(
+                gpu,
+                rows,
+                Glm53KdaGbGatedNormBuffers {
+                    ga_bf16: buffers.g_a_bf16,
+                    w_gb_bf16: native_buffer(&weights.g_b),
+                    recurrent_out_bf16: buffers.recurrent_out_bf16,
+                    norm_weight_f32: native_buffer(&weights.norm),
+                    gated_bf16: buffers.gated_bf16,
+                },
+                stream,
+            )?;
+        } else {
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.g_a),
+                input,
+                buffers.g_a_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.linear_exl3_rows(
+                gpu,
+                rows,
+                Glm53Exl3Projection::NativeBf16(&weights.g_b),
+                buffers.g_a_bf16,
+                buffers.g_b_bf16,
+                projection_scratch,
+                stream,
+            )?;
+            self.kda.gated_norm(
+                gpu,
+                Glm53KdaNormPlan::new(rows, HEADS, HEAD_DIM)?,
+                Glm53KdaNormBuffers {
+                    input_bf16: buffers.recurrent_out_bf16,
+                    weight_f32: native_buffer(&weights.norm),
+                    gate_bf16: buffers.g_b_bf16,
+                    output_bf16: buffers.gated_bf16,
+                },
+                stream,
+            )?;
+        }
+        self.linear_exl3_rows(
+            gpu,
+            rows,
+            Glm53Exl3Projection::Compressed(&weights.output),
+            buffers.gated_bf16,
+            output,
+            projection_scratch,
+            stream,
+        )?;
+        Ok(GLM53_EXL3_KDA_KERNEL_LAUNCHES)
+    }
+
+    /// Restores a BF16 KDA prefix-commit snapshot into the persistent FP32 state.
+    pub(super) fn restore_kda_snapshot_bf16(
+        &self,
+        gpu: &dyn GpuBackend,
+        snapshot_bf16: GgmlIqBuffer,
+        persistent_f32: GgmlIqBuffer,
+        stream: u64,
+    ) -> Result<()> {
+        self.decode
+            .launch_restore_bf16_to_f32(gpu, snapshot_bf16, persistent_f32, stream)
     }
 
     /// Prefix commit: recompute the conv shift register after the first
@@ -1073,54 +1463,35 @@ impl Glm53KdaAttentionKernels {
             (1..total_rows).contains(&rows) && total_rows <= 8,
             "GLM prefix-commit conv re-stage needs a proper prefix of 2..=8 rows"
         );
-        let conv_weights = split_conv(&weights.conv)?;
-        let slice = |buffer: GgmlIqBuffer| -> Result<GgmlIqBuffer> {
+        let _ = split_conv(&weights.conv)?;
+        for buffer in [
+            buffers.q_conv_bf16,
+            buffers.k_conv_bf16,
+            buffers.v_conv_bf16,
+        ] {
             ensure!(
                 buffer.bytes == total_rows as usize * 16_384,
                 "GLM prefix-commit conv buffer extent drift"
             );
-            Ok(GgmlIqBuffer {
-                ptr: buffer.ptr,
-                bytes: rows as usize * 16_384,
-            })
-        };
-        self.conv.launch_stage(
-            gpu,
-            Glm53KdaConvPlan::new(
-                1,
-                rows,
-                capacity,
-                position,
-                position
-                    .checked_add(rows)
-                    .context("GLM prefix-commit conv position overflow")?,
-                HEADS,
-                HEAD_DIM,
-                CONV_KERNEL,
-                nonce,
-            )?,
-            Glm53KdaConvBuffers {
-                q_input_bf16: saved_inputs[0],
-                k_input_bf16: saved_inputs[1],
-                v_input_bf16: saved_inputs[2],
-                q_weight_f32: conv_weights[0],
-                k_weight_f32: conv_weights[1],
-                v_weight_f32: conv_weights[2],
-                persistent_state_f32: conv.persistent_state_f32,
-                staged_state_f32: conv.staged_state_f32,
-                q_output_bf16: slice(buffers.q_conv_bf16)?,
-                k_output_bf16: slice(buffers.k_conv_bf16)?,
-                v_output_bf16: slice(buffers.v_conv_bf16)?,
-                published_ends_u32: conv.published_ends_u32,
-                published_nonces_u64: conv.published_nonces_u64,
-                logical_lengths_u32: conv.logical_lengths_u32,
-            },
-            stream,
+        }
+        Glm53KdaConvPlan::new(
+            1,
+            rows,
+            capacity,
+            position,
+            position
+                .checked_add(rows)
+                .context("GLM prefix-commit conv position overflow")?,
+            HEADS,
+            HEAD_DIM,
+            CONV_KERNEL,
+            nonce,
         )?;
-        gpu.copy_d2d_async(
-            conv.staged_state_f32.ptr,
-            conv.persistent_state_f32.ptr,
-            conv.staged_state_f32.bytes,
+        self.decode.launch_conv_advance_state(
+            gpu,
+            rows,
+            saved_inputs,
+            conv.persistent_state_f32,
             stream,
         )
     }
@@ -1281,6 +1652,16 @@ impl Glm53KdaAttentionKernels {
                 .launch(gpu, decode_plan, decode_buffers(state.buffer()), stream)
         }
     }
+}
+
+fn can_fuse_small_m_bf16(rows: u32, input: GgmlIqBuffer, weights: &Glm53Exl3KdaWeights) -> bool {
+    (1..=8).contains(&rows)
+        && input.ptr.0.is_multiple_of(16)
+        && weights.f_a.ptr().0.is_multiple_of(16)
+        && weights.g_a.ptr().0.is_multiple_of(16)
+        && weights.beta.ptr().0.is_multiple_of(16)
+        && weights.f_b.ptr().0.is_multiple_of(8)
+        && weights.g_b.ptr().0.is_multiple_of(8)
 }
 
 fn exl3_buffer(buffer: GgmlIqBuffer) -> Glm53Exl3Buffer {

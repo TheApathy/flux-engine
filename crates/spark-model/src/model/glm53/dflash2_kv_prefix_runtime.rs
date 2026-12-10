@@ -38,7 +38,7 @@ impl Attempt<'_> {
         status: GgmlIqBuffer,
     ) -> Result<[u32; 7]> {
         ensure!(
-            path.bytes == 28 && status.bytes == 4,
+            (4..=28).contains(&path.bytes) && path.bytes.is_multiple_of(4) && status.bytes == 4,
             "cached selector extent changed"
         );
         let host = self
@@ -49,19 +49,25 @@ impl Attempt<'_> {
         let gpu = self.target.gpu();
         // A backend copy may enqueue and then fail its fence. These buffers
         // remain heap-owned by the runtime until abort/reset observes completion.
-        gpu.copy_d2h_on_stream(path.ptr, &mut host.path, self.stream)?;
-        gpu.copy_d2h_on_stream(status.ptr, &mut host.status, self.stream)?;
+        gpu.copy_d2h_pair_on_stream(
+            path.ptr,
+            &mut host.path[..path.bytes],
+            status.ptr,
+            &mut host.status,
+            self.stream,
+        )?;
         ensure!(
             u32::from_le_bytes(host.status) == 0,
             "GLM DFlash2 selector rejected device output"
         );
         let mut result = [0u32; 7];
-        for (index, chunk) in host.path.chunks_exact(4).enumerate() {
-            result[index] = u32::from_le_bytes(chunk.try_into().unwrap());
+        for (index, chunk) in host.path[..path.bytes].chunks_exact(4).enumerate() {
+            let token = u32::from_le_bytes(chunk.try_into().context("4-byte proposal token")?);
             ensure!(
-                result[index] < 154_880,
+                token < 154_880,
                 "GLM DFlash2 proposed out-of-vocabulary token"
             );
+            result[index] = token;
         }
         Ok(result)
     }
@@ -141,14 +147,20 @@ impl Glm53Dflash2Runtime {
                 .as_mut()
                 .context("missing owned proposal staging")?;
             host.anchor = anchor.to_le_bytes();
-            gpu.copy_h2d_group_on_stream(
-                &[spark_runtime::gpu::HostToDeviceCopy::new(
-                    &host.anchor,
-                    self.anchor,
-                )],
-                stream,
-            )?;
-            gpu.synchronize(stream)?;
+            // Publish the 4-byte anchor asynchronously via `cuMemsetD32Async`
+            // (`stage_anchor`) so `ATLAS_GLM53_DFLASH2_KV_PREFIX=1` avoids a
+            // pre-proposal stream synchronize; fall back to owned grouped H2D
+            // only if a backend rejects device-side u32 memset.
+            if self.stage_anchor(gpu, anchor, stream).is_err() {
+                gpu.copy_h2d_group_on_stream(
+                    &[spark_runtime::gpu::HostToDeviceCopy::new(
+                        &host.anchor,
+                        self.anchor,
+                    )],
+                    stream,
+                )?;
+                gpu.synchronize(stream)?;
+            }
             let (path, status) = self.enqueue_proposal_with_projection(
                 target,
                 anchor,

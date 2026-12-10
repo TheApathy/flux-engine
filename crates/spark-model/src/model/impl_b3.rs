@@ -662,6 +662,12 @@ impl TransformerModel {
             .map(|w| (w, self.w4a16_exact_lm_head_kernels))
     }
 
+    /// The target's already-resident row-scaled FP8 E4M3 `lm_head`, if enabled,
+    /// for slicing a packed hot-vocab FP8 draft LM head (`ATLAS_DFLASH2_HOT_VOCAB_FP8`).
+    pub fn dflash_lm_head_fp8(&self) -> Option<crate::weight_map::Fp8DenseWeight> {
+        self.lm_head_fp8
+    }
+
     /// Install a DFlash drafter as the PRIMARY proposer (arm 0), DEMOTING
     /// whatever MTP proposer `TransformerModel::new` built to arm 1 rather
     /// than dropping it. The target's hidden-state capture buffer is already
@@ -825,6 +831,73 @@ impl TransformerModel {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Capture post-`final_hc.hc_norm` 4-stream BF16 residual (`[M, 8192]`) into
+    /// `dstate.ctx_hc4_acc` after the final target layer completes in prefill.
+    /// No-op when `qwen4_final_mixer` is absent or `dstate.ctx_hc4_acc` is null.
+    fn try_dflash_prefill_capture_hc4(
+        &self,
+        seq: &mut crate::traits::SequenceState,
+        chunk_start: usize,
+        proc_count: usize,
+        stream: u64,
+    ) -> Result<()> {
+        if proc_count == 0 {
+            return Ok(());
+        }
+        let Some(mixer) = self.qwen4_final_mixer.as_ref() else {
+            return Ok(());
+        };
+        if let Some(ref c) = self.comm
+            && c.rank() != 0
+        {
+            return Ok(());
+        }
+        let Some(dstate) = seq.proposer_state.as_mut().and_then(|ps| {
+            ps.as_any_mut()
+                .downcast_mut::<crate::layers::DflashProposerState>()
+        }) else {
+            return Ok(());
+        };
+        if dstate.ctx_hc4_acc.is_null() || dstate.ctx_hc4_slot_bytes == 0 {
+            return Ok(());
+        }
+        let rw = self.config.residual_width();
+        let bf16 = 2usize;
+        let slot_bytes = rw * bf16;
+        anyhow::ensure!(
+            dstate.ctx_hc4_slot_bytes == slot_bytes,
+            "DFlash HC4 capture slot geometry mismatch: {} != {slot_bytes}",
+            dstate.ctx_hc4_slot_bytes
+        );
+        if dstate.ctx_len < chunk_start
+            && dstate.ctx_len == dstate.ctx_valid_from_abs
+            && seq.cached_prefix_tokens >= chunk_start
+        {
+            dstate.advance_marconi_skip(chunk_start)?;
+        }
+        let append = dstate
+            .ctx_ring_state()?
+            .plan_append_at(chunk_start, proc_count)?;
+        if append.write.spans().is_empty() {
+            return Ok(());
+        }
+        crate::layers::qwen4_hyper::pending::flush(self.gpu.as_ref(), stream)?;
+        let hidden = self.buffers.hidden_states();
+        for span in append.write.spans() {
+            let src = hidden.offset(span.linear_slot * slot_bytes);
+            let dst = dstate.ctx_hc4_acc.offset(span.physical_slot * slot_bytes);
+            mixer.group_norm_into(
+                src,
+                dst,
+                span.slot_count,
+                self.gpu.as_ref(),
+                self.config.rms_norm_eps as f32,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
     /// DFlash prefill capture: copy `proc_count` tokens × hidden_size BF16
     /// from `self.buffers.hidden_states()` (filled by the just-completed
     /// prefill layer) into the per-sequence DFlash accumulator. Called
@@ -851,6 +924,9 @@ impl TransformerModel {
     ) -> Result<()> {
         if self.dflash_capture_layers.is_empty() {
             return Ok(());
+        }
+        if layer_idx + 1 == self.layers.len() {
+            self.try_dflash_prefill_capture_hc4(seq, chunk_start, proc_count, stream)?;
         }
         let slot_idx = match self
             .dflash_capture_layers
@@ -1739,6 +1815,22 @@ impl TransformerModel {
         } else {
             stream
         };
+        if let Some(hc4_save) = self.dflash_hc4_save
+            && !dstate.ctx_hc4_acc.is_null()
+            && dstate.ctx_hc4_slot_bytes > 0
+        {
+            for span in append.write.spans() {
+                let dst = dstate
+                    .ctx_hc4_acc
+                    .offset(span.physical_slot * dstate.ctx_hc4_slot_bytes);
+                self.gpu.copy_d2d_async(
+                    hc4_save,
+                    dst,
+                    span.slot_count * dstate.ctx_hc4_slot_bytes,
+                    copy_stream,
+                )?;
+            }
+        }
         let captured = dstate.commit_serial_decode_capture(
             self.gpu.as_ref(),
             src_base,
@@ -1820,6 +1912,23 @@ impl TransformerModel {
         } else {
             stream
         };
+        if let Some(hc4_save) = self.dflash_hc4_save
+            && !dstate.ctx_hc4_acc.is_null()
+            && dstate.ctx_hc4_slot_bytes > 0
+        {
+            let hc4_src = hc4_save.offset(row * dstate.ctx_hc4_slot_bytes);
+            for span in append.write.spans() {
+                let dst = dstate
+                    .ctx_hc4_acc
+                    .offset(span.physical_slot * dstate.ctx_hc4_slot_bytes);
+                self.gpu.copy_d2d_async(
+                    hc4_src,
+                    dst,
+                    span.slot_count * dstate.ctx_hc4_slot_bytes,
+                    copy_stream,
+                )?;
+            }
+        }
         let captured = dstate.commit_serial_decode_capture(
             self.gpu.as_ref(),
             src_base.offset(src_off),

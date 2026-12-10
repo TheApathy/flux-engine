@@ -187,6 +187,7 @@ pub(super) fn apply_history_fallback_or_graft(
     if num_drafts == 0
         || grammar_masked
         || a.finished
+        || a.self_context.is_dual_sam_frame()
         || a.grammar_state.is_some()
         || a.pending_tree_payload.is_some()
         || a.pending_dflash_sampled_proposal.is_some()
@@ -335,6 +336,9 @@ fn downshift_dflash_frame<'d>(
     drafts: &'d [u32],
     depth_key: u64,
 ) -> &'d [u32] {
+    if a.self_context.is_dual_sam_frame() {
+        return drafts;
+    }
     let route = super::dflash_gamma_downshift::FrameRoute {
         proposer_is_dflash: model.proposer_is_dflash(),
         live_seqs: super::adaptive_depth::step_live_seqs(),
@@ -389,6 +393,7 @@ fn dispatch_verify(
         // leaves the counters alone rather than crediting the next frame's
         // acceptances to retrieval.
         a.draft_origin = DraftOrigin::Proposer;
+        a.self_context.clear_dual_sam_frame_marker();
     }
     match dispatch {
         VerifyDispatch::Generic => {
@@ -467,6 +472,226 @@ pub(super) fn retrieval_chain(
     }
     let chain = crate::rest_store::preempt(&a.seq.tokens, tok, num_drafts)?;
     Some((DraftOrigin::RestStore, chain))
+}
+
+pub(super) use crate::rest_store::self_context::DualSamSettledFrame;
+
+/// Maximum Dual-SAM draft tokens safely admitted by `model` for one verify frame.
+///
+/// On DFlash targets this uses `model.dflash_verify_capacity_k() - 1` clamped by
+/// `ATLAS_DUAL_SAM_MAX_DRAFTS` (up to `15`, i.e. `K = 16`), allowing K=16 Dual-SAM
+/// frames when the target's physical verify capacity is widened even if DFlash2's
+/// trained `gamma` is `7`. Non-DFlash proposers stay within `num_drafts`.
+#[inline]
+pub(super) fn dual_sam_max_drafts_for_model(model: &dyn Model, num_drafts: usize) -> usize {
+    let cfg_max = crate::rest_store::self_context::dual_sam_config().max_drafts;
+    if model.proposer_is_dflash() {
+        match model.dflash_verify_capacity_k() {
+            Some(cap_k) => cap_k.saturating_sub(1).min(cfg_max),
+            None => num_drafts.min(cfg_max),
+        }
+    } else {
+        num_drafts.min(cfg_max)
+    }
+}
+
+/// Dual-SAM is lossless (0-TV) under greedy decoding (`T == 0.0`) or CRN
+/// Gumbel-Max verification (`FLUX_SPEC_VERIFY=gumbel`), neither of which needs
+/// neural draft probabilities `q`. Under GPU rejection sampling at `T > 0`,
+/// keep neural `q` frames intact.
+#[inline]
+fn dual_sam_sampling_compatible(a: &ActiveSeq) -> bool {
+    let greedy = !a.temperature.is_finite() || a.temperature <= 0.0;
+    let crn_gumbel = super::stochastic_verify_walk::spec_verify_policy()
+        == super::stochastic_verify_walk::SpecVerifyPolicy::Gumbel;
+    greedy || crn_gumbel
+}
+
+/// Settle Dual-SAM per-sequence adaptive misfire cooldown and frame markers
+/// after a verify frame's acceptance count is finalized.
+pub(super) fn settle_dual_sam_after_verify(
+    a: &mut ActiveSeq,
+    accepted: usize,
+) -> DualSamSettledFrame {
+    a.self_context.settle_dual_sam_frame(accepted)
+}
+
+/// Clear any in-flight Dual-SAM frame marker (e.g. if reconciliation fails).
+pub(super) fn clear_dual_sam_frame_marker(a: &mut ActiveSeq) {
+    a.self_context.clear_dual_sam_frame_marker();
+}
+
+/// Whether `a`'s pending frame was produced or extended by Dual-SAM.
+pub(super) fn is_dual_sam_frame(a: &ActiveSeq) -> bool {
+    a.self_context.is_dual_sam_frame()
+}
+
+/// Mode 1 — Dual-SAM Pre-empt (`ATLAS_DUAL_SAM=1`):
+///
+/// Queries both `output_sam` (recent repeated JSON schemas / code blocks) and
+/// `prompt_sam` (up to 32K prompt tokens) for up to `min(15, physical_verify_k - 1)`
+/// continuation tokens. When a match yields at least `MIN_PREEMPT_WIDTH` (`4`)
+/// drafts and per-sequence misfire cooldown is `0`, returns `Some` so the caller
+/// skips the DFlash2 GPU forward completely and installs the SAM chain.
+pub(super) fn dual_sam_preempt(
+    model: &dyn Model,
+    a: &mut ActiveSeq,
+    tok: u32,
+    num_drafts: usize,
+) -> Option<(DraftOrigin, Vec<u32>)> {
+    use crate::rest_store::self_context;
+
+    if num_drafts == 0
+        || !self_context::dual_sam_enabled()
+        || a.finished
+        || a.pending_dflash_sampled_proposal.is_some()
+        || model.dflash_draft_sample_method()
+            == spark_model::dflash_sampling::DflashDraftSampleMethod::Probabilistic
+        || !dual_sam_sampling_compatible(a)
+    {
+        return None;
+    }
+    // Keep prompt_sam and output_sam incrementally up to date even on cooldown
+    // frames so the first eligible frame after cooldown needs no catch-up work.
+    a.self_context
+        .sync_dual_sam(&a.seq.tokens, a.seq.prompt_len);
+    if a.self_context.dual_sam_cooldown() > 0 {
+        return None;
+    }
+    let max_drafts = dual_sam_max_drafts_for_model(model, num_drafts);
+    if max_drafts < crate::rest_store::MIN_PREEMPT_WIDTH {
+        return None;
+    }
+
+    const PREEMPT_PROBE_TAIL: usize = 64;
+    let tail_start = a.seq.tokens.len().saturating_sub(PREEMPT_PROBE_TAIL);
+    let mut probe = Vec::with_capacity(a.seq.tokens.len() - tail_start + 1);
+    probe.extend_from_slice(&a.seq.tokens[tail_start..]);
+    probe.push(tok);
+
+    let (source, match_len, chain) =
+        a.self_context
+            .dual_sam_query_with_eos(&probe, max_drafts, &a.eos_tokens)?;
+    if chain.len() < crate::rest_store::MIN_PREEMPT_WIDTH {
+        return None;
+    }
+    a.self_context.mark_dual_sam_preempt();
+    self_context::record_dual_sam_preempt_engaged(source, match_len, chain.len());
+    Some((DraftOrigin::SelfContext, chain))
+}
+
+/// Shared Mode 2 suffix lookup for chain-after-DFlash2 extension.
+/// When `explicit_drafts` is `None`, reads `&a.pending_drafts` via disjoint field borrows.
+fn dual_sam_chain_suffix(
+    model: &dyn Model,
+    a: &mut ActiveSeq,
+    proposal_token: u32,
+    num_drafts: usize,
+    explicit_drafts: Option<&[u32]>,
+) -> Option<Vec<u32>> {
+    use crate::rest_store::self_context;
+
+    if num_drafts == 0
+        || !self_context::dual_sam_chain_enabled()
+        || a.finished
+        || a.pending_tree_payload.is_some()
+        || a.pending_dflash_sampled_proposal.is_some()
+        || model.dflash_draft_sample_method()
+            == spark_model::dflash_sampling::DflashDraftSampleMethod::Probabilistic
+        || !dual_sam_sampling_compatible(a)
+    {
+        return None;
+    }
+    // Never probe placeholder tokens from an in-flight async DFlash propose;
+    // the async collection site in `step_mtp` chains after real drafts arrive.
+    if a.seq
+        .proposer_state
+        .as_ref()
+        .and_then(|s| {
+            s.as_any()
+                .downcast_ref::<spark_model::layers::dflash_head::DflashProposerState>()
+        })
+        .is_some_and(|dstate| dstate.async_placeholder)
+    {
+        return None;
+    }
+
+    let current_len = explicit_drafts.map_or(a.pending_drafts.len(), <[u32]>::len);
+    if current_len == 0 {
+        return None;
+    }
+    let max_drafts = dual_sam_max_drafts_for_model(model, num_drafts);
+    let remaining = max_drafts.saturating_sub(current_len);
+    if remaining == 0 {
+        return None;
+    }
+
+    a.self_context
+        .sync_dual_sam(&a.seq.tokens, a.seq.prompt_len);
+
+    const CHAIN_PROBE_TAIL: usize = 16;
+    let tail_start = a.seq.tokens.len().saturating_sub(CHAIN_PROBE_TAIL);
+    let draft_slice = explicit_drafts.unwrap_or(&a.pending_drafts);
+    let mut probe = Vec::with_capacity(a.seq.tokens.len() - tail_start + 1 + draft_slice.len());
+    probe.extend_from_slice(&a.seq.tokens[tail_start..]);
+    probe.push(proposal_token);
+    probe.extend_from_slice(draft_slice);
+
+    let (source, match_len, extra) =
+        a.self_context
+            .dual_sam_query_with_eos(&probe, remaining, &a.eos_tokens)?;
+    if extra.is_empty() {
+        return None;
+    }
+    self_context::record_dual_sam_chain_engaged(source, match_len, extra.len());
+    Some(extra)
+}
+
+/// Mode 2 — Dual-SAM Chain-After-DFlash2 (`ATLAS_DUAL_SAM=1`, `ATLAS_DUAL_SAM_CHAIN=1`):
+///
+/// Extends a freshly proposed flat DFlash2 chain `drafts` (in place) up to
+/// `min(max_drafts, physical_verify_k - 1)` tokens (up to `15`, i.e. `K = 16`)
+/// by probing `last_16(a.seq.tokens) ++ [proposal_token] ++ drafts` against
+/// `output_sam` and `prompt_sam`.
+pub(super) fn try_dual_sam_chain_after_dflash(
+    model: &dyn Model,
+    a: &mut ActiveSeq,
+    proposal_token: u32,
+    num_drafts: usize,
+    drafts: &mut Vec<u32>,
+) -> bool {
+    let Some(extra) = dual_sam_chain_suffix(model, a, proposal_token, num_drafts, Some(drafts))
+    else {
+        return false;
+    };
+    let dflash_len = drafts.len();
+    if !model.proposer_is_dflash() {
+        notify_qwen4_grafted_suffix(a, &extra);
+    }
+    drafts.extend_from_slice(&extra);
+    a.self_context.mark_dual_sam_chained(dflash_len);
+    true
+}
+
+/// Mode 2 extension directly on `a.pending_drafts` (used after async DFlash2
+/// collection and bootstrap propose).
+pub(super) fn try_dual_sam_chain_on_pending_drafts(
+    model: &dyn Model,
+    a: &mut ActiveSeq,
+    proposal_token: u32,
+    num_drafts: usize,
+) -> bool {
+    let dflash_len = a.pending_drafts.len();
+    let Some(extra) = dual_sam_chain_suffix(model, a, proposal_token, num_drafts, None) else {
+        return false;
+    };
+    if !model.proposer_is_dflash() {
+        notify_qwen4_grafted_suffix(a, &extra);
+    }
+    super::stochastic_verify_walk::truncate_seq_rejection_q(a, dflash_len);
+    a.pending_drafts.extend_from_slice(&extra);
+    a.self_context.mark_dual_sam_chained(dflash_len);
+    true
 }
 
 /// Predicate gating batched native `K=1` post-prefill bootstrap in Phase A.
@@ -932,6 +1157,17 @@ pub fn step_mtp(
             active,
             &collected_async_idxs,
         );
+        if crate::rest_store::self_context::dual_sam_chain_enabled()
+            && !verify_dflash_step::dflash_tree_method_active()
+            && !verify_dflash_step::dflash_portfolio_active()
+        {
+            for &idx in &collected_async_idxs {
+                let a = &mut active[idx];
+                a.self_context.clear_dual_sam_frame_marker();
+                let last_tok = a.last_token;
+                let _ = try_dual_sam_chain_on_pending_drafts(model, a, last_tok, num_drafts);
+            }
+        }
     }
 
     // Clamp flat pending drafts to the model's physical KV ceiling before
@@ -1242,33 +1478,40 @@ pub fn step_mtp(
             if !det_batch.is_enabled() {
                 history_ring::sync_one_validated_tokens(a.session_hash, &a.output_tokens);
             }
-            let retrieved = retrieval_chain(a, tok, num_drafts).or_else(|| {
-                (allow_history_graft && a.grammar_state.is_none())
-                    .then(|| {
-                        history_ring::try_explicit_preempt(
-                            a.session_hash,
-                            &a.seq.tokens,
-                            tok,
-                            a.output_tokens.len(),
-                            a.last_verify_accepted,
-                            num_drafts,
-                        )
-                        .map(|chain| (DraftOrigin::Proposer, chain))
-                    })
-                    .flatten()
-            });
+            let retrieved = dual_sam_preempt(model, a, tok, num_drafts)
+                .or_else(|| retrieval_chain(a, tok, num_drafts))
+                .or_else(|| {
+                    (allow_history_graft && a.grammar_state.is_none())
+                        .then(|| {
+                            history_ring::try_explicit_preempt(
+                                a.session_hash,
+                                &a.seq.tokens,
+                                tok,
+                                a.output_tokens.len(),
+                                a.last_verify_accepted,
+                                num_drafts,
+                            )
+                            .map(|chain| (DraftOrigin::Proposer, chain))
+                        })
+                        .flatten()
+                });
             if let Some((origin, chain)) = retrieved {
                 if install_bootstrap_external_draft(model, a, origin, chain) {
                     tracing::debug!(
                         "retrieval bootstrap ({origin:?}): tok={tok} → drafts={:?}",
                         a.pending_drafts
                     );
+                } else {
+                    clear_dual_sam_frame_marker(a);
                 }
             } else {
                 let _mtp_grammar_mask = mtp_grammar_mask_for(a);
                 match propose_and_install(model, a, tok, num_drafts, _mtp_grammar_mask.as_deref()) {
                     Ok(true) => {
-                        if verify_dflash_step::dflash_pcum_enabled_for_seq(a) {
+                        let dual_sam_chained = !verify_dflash_step::dflash_tree_method_active()
+                            && !verify_dflash_step::dflash_portfolio_active()
+                            && try_dual_sam_chain_on_pending_drafts(model, a, tok, num_drafts);
+                        if !dual_sam_chained && verify_dflash_step::dflash_pcum_enabled_for_seq(a) {
                             verify_qwen4_batched_step::apply_dflash_pcum_truncation(
                                 a,
                                 model.proposer_is_dflash(),
@@ -1280,6 +1523,7 @@ pub fn step_mtp(
                     Err(e) => tracing::error!("run_mtp_propose_multi: {e:#}"),
                 }
                 if seq_drafts < a.pending_drafts.len()
+                    && !a.self_context.is_dual_sam_frame()
                     && a.pending_tree_payload.is_none()
                     && a.pending_dflash_sampled_proposal.is_none()
                 {
@@ -1594,6 +1838,7 @@ pub fn step_mtp(
             // undercounts rather than crediting the wrong frame.
             for &idx in &batched_idxs {
                 active[idx].draft_origin = DraftOrigin::Proposer;
+                active[idx].self_context.clear_dual_sam_frame_marker();
                 super::stochastic_verify_walk::invalidate_seq_rejection_q(&active[idx]);
             }
             step_verify_dflash_batched(model, active, &batched_idxs, num_drafts);

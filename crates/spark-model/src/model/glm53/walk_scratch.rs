@@ -80,12 +80,14 @@ const fn checked_add(a: u64, b: u64) -> u64 {
 pub struct Glm53WideExtent {
     rows: u32,
     score_row_bytes: u64,
+    exl3_reconstruct: bool,
 }
 
 impl Glm53WideExtent {
     pub const DEFAULT: Self = Self {
         rows: GLM53_EXL3_DEFAULT_WIDE_ROWS as u32,
         score_row_bytes: GLM53_DSA_MAX_POOLS * 4,
+        exl3_reconstruct: true,
     };
 
     /// `rows` prompt rows over a `capacity`-position sequence. The default
@@ -111,7 +113,35 @@ impl Glm53WideExtent {
         Ok(Self {
             rows,
             score_row_bytes,
+            exl3_reconstruct: true,
         })
+    }
+
+    /// Exact `rows` and `capacity`-bounded scratch extent for `custom_routed` (`FQ4` / `E8-16`)
+    /// targets whose spine projections are native (`NVFP4` / `MXFP8` / `BF16`) and which have zero
+    /// EXL3 trellis weights, pruning EXL3-only staging (`exl3_reconstruct_scratch`,
+    /// `exl3_moe_scratch`, `exl3_wide_scratch`, `exl3_moe_staged_scratch`) to `256`-byte sentinels
+    /// while keeping all dense, router, shared-expert, KDA, DSA, and `prompt_f32` buffers full-sized.
+    pub fn for_bounded_context(rows: u32, capacity: u32) -> Result<Self> {
+        ensure!(
+            rows.is_power_of_two() && (16..=MAX_WIDE_ROWS).contains(&rows),
+            "GLM wide scratch rows must be a power of two in 16..={MAX_WIDE_ROWS}"
+        );
+        ensure!(
+            capacity > 0 && u64::from(capacity).div_ceil(4) <= GLM53_DSA_MAX_POOLS,
+            "GLM wide scratch capacity {capacity} exceeds the DSA pool space"
+        );
+        let score_row_bytes = u64::from(capacity)
+            .div_ceil(4)
+            .checked_mul(4)
+            .context("GLM wide scratch score row overflow")?;
+        let ext = Self {
+            rows,
+            score_row_bytes,
+            exl3_reconstruct: false,
+        };
+        ext.validate()?;
+        Ok(ext)
     }
 
     pub const fn rows(self) -> u32 {
@@ -215,11 +245,13 @@ const _: () = {
 
 /// Prompt-scope original-basis F16 weight staging (appended; nothing moves).
 const fn exl3_reconstruct_scratch(e: Glm53WideExtent) -> [(&'static str, u64); 3] {
+    let rec_bytes = if e.exl3_reconstruct {
+        GLM53_EXL3_RECONSTRUCT_MAX_BYTES as u64
+    } else {
+        256
+    };
     [
-        (
-            "exl3_reconstruct_weight_f16",
-            GLM53_EXL3_RECONSTRUCT_MAX_BYTES as u64,
-        ),
+        ("exl3_reconstruct_weight_f16", rec_bytes),
         // Prompt-scope F32 activation staging (router logits GEMM input; mHC
         // mixing GEMM output): `e.rows` x 4096 f32 (2048 rows by default).
         (
@@ -227,10 +259,7 @@ const fn exl3_reconstruct_scratch(e: Glm53WideExtent) -> [(&'static str, u64); 3
             checked_mul(e.rows_u64(), 4_096 * 4),
         ),
         // Second reconstruct staging slot so reconstruct(i+1) can overlap GEMM(i).
-        (
-            "exl3_reconstruct_weight_f16_b",
-            GLM53_EXL3_RECONSTRUCT_MAX_BYTES as u64,
-        ),
+        ("exl3_reconstruct_weight_f16_b", rec_bytes),
     ]
 }
 const EXL3_RECONSTRUCT_SCRATCH: [(&str, u64); 3] =
@@ -367,6 +396,20 @@ const EXL3_SCRATCH: [(&str, u64); 4] = [
 /// the active row count by the executor. DFlash K8 consumes the same
 /// first-eight-row prefixes as before.
 const fn exl3_moe_scratch(e: Glm53WideExtent) -> [(&'static str, u64); 10] {
+    if !e.exl3_reconstruct {
+        return [
+            ("exl3_moe_expert_count_i64", 256),
+            ("exl3_moe_token_sorted_i64", 256),
+            ("exl3_moe_weight_sorted_f16", 256),
+            ("exl3_moe_temp_state_g_f16", 256),
+            ("exl3_moe_temp_state_u_f16", 256),
+            ("exl3_moe_temp_intermediate_g_f16", 256),
+            ("exl3_moe_temp_intermediate_u_f16", 256),
+            ("exl3_moe_output_f32", 256),
+            ("exl3_moe_route_status_u32", 256),
+            ("exl3_moe_locks_i32", 256),
+        ];
+    }
     let rows = e.rows_u64();
     [
         ("exl3_moe_expert_count_i64", 2_312),
@@ -398,6 +441,16 @@ const EXL3_MOE_SCRATCH: [(&str, u64); 10] = exl3_moe_scratch(Glm53WideExtent::DE
 /// Staged expert-major descriptors append after all established scratch slots,
 /// so enabling the experiment cannot silently rebind an existing consumer.
 const fn exl3_moe_staged_scratch(e: Glm53WideExtent) -> [(&'static str, u64); 6] {
+    if !e.exl3_reconstruct {
+        return [
+            ("exl3_moe_pair_expert_u32", 256),
+            ("exl3_moe_chunk_expert_u32", 256),
+            ("exl3_moe_chunk_start_u32", 256),
+            ("exl3_moe_chunk_rows_u32", 256),
+            ("exl3_moe_chunk_count_u32", 256),
+            ("exl3_moe_route_private_f32", 256),
+        ];
+    }
     [
         ("exl3_moe_pair_expert_u32", checked_mul(e.moe_pairs(), 4)),
         ("exl3_moe_chunk_expert_u32", checked_mul(e.moe_chunks(), 4)),
@@ -419,6 +472,14 @@ const EXL3_MOE_STAGED_SCRATCH: [(&str, u64); 6] = exl3_moe_staged_scratch(Glm53W
 /// `MAX_WIDE_ROWS`), appended so no established T1 slot moves. Locks retain the
 /// upstream fixed ABI; activation storage scales by `e.rows`.
 const fn exl3_wide_scratch(e: Glm53WideExtent) -> [(&'static str, u64); 4] {
+    if !e.exl3_reconstruct {
+        return [
+            ("exl3_wide_input_f16", 256),
+            ("exl3_wide_output_f16", 256),
+            ("exl3_wide_locks_i32", 256),
+            ("exl3_wide_input_hadamard_f16", 256),
+        ];
+    }
     let rows = e.rows_u64();
     [
         (
@@ -686,7 +747,11 @@ fn layout(
         .enumerate()
         .map(move |(index, (name, bytes))| {
             let bytes = if index == EXL3_MOE_STAGED_OFFSET + EXL3_MOE_STAGED_SCRATCH.len() - 1 {
-                policy.scratch_private_bytes_rows(u64::from(e.rows))
+                if e.exl3_reconstruct {
+                    policy.scratch_private_bytes_rows(u64::from(e.rows))
+                } else {
+                    256
+                }
             } else {
                 bytes
             };

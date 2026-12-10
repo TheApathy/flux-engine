@@ -54,6 +54,7 @@ const SEQ_BUF_POOL_ENV: &str = "ATLAS_QWEN4_SEQ_BUF_POOL";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DflashStateBufferGeometry {
     ctx_allocation_bytes: usize,
+    ctx_hc4_allocation_bytes: usize,
     ctx_capacity: usize,
     ctx_slot_bytes: usize,
     max_ctx_len: usize,
@@ -184,10 +185,12 @@ fn seq_buf_pool_mem_floor_ok() -> bool {
 
 fn free_dflash_state_device_buffers(gpu: &dyn GpuBackend, ds: &mut DflashProposerState) {
     let acc = std::mem::replace(&mut ds.ctx_hidden_acc, DevicePtr::NULL);
+    let hc4 = std::mem::replace(&mut ds.ctx_hc4_acc, DevicePtr::NULL);
     let fc = std::mem::replace(&mut ds.ctx_fc_cache, DevicePtr::NULL);
     let k_ptrs = std::mem::take(&mut ds.ctx_k_cache);
     let v_ptrs = std::mem::take(&mut ds.ctx_v_cache);
     for ptr in std::iter::once(acc)
+        .chain(std::iter::once(hc4))
         .chain(std::iter::once(fc))
         .chain(k_ptrs)
         .chain(v_ptrs)
@@ -203,10 +206,12 @@ fn free_dflash_state_device_buffers_best_effort(
     ds: &mut DflashProposerState,
 ) {
     let acc = std::mem::replace(&mut ds.ctx_hidden_acc, DevicePtr::NULL);
+    let hc4 = std::mem::replace(&mut ds.ctx_hc4_acc, DevicePtr::NULL);
     let fc = std::mem::replace(&mut ds.ctx_fc_cache, DevicePtr::NULL);
     let k_ptrs = std::mem::take(&mut ds.ctx_k_cache);
     let v_ptrs = std::mem::take(&mut ds.ctx_v_cache);
     for ptr in std::iter::once(acc)
+        .chain(std::iter::once(hc4))
         .chain(std::iter::once(fc))
         .chain(k_ptrs)
         .chain(v_ptrs)
@@ -278,6 +283,7 @@ fn reclaim_dflash_state_buffers_with_policy(
                 == ds.selector_q_pinned.as_ref().map(PinnedHostBuffer::len);
         let buffers_complete = owner_head != 0
             && !ds.ctx_hidden_acc.is_null()
+            && (geometry.ctx_hc4_allocation_bytes == 0 || !ds.ctx_hc4_acc.is_null())
             && (geometry.ctx_fc_bytes == 0 || !ds.ctx_fc_cache.is_null())
             && ds.ctx_k_cache.len() == ds.ctx_v_cache.len()
             && ds.ctx_k_cache.iter().all(|p| !p.is_null())
@@ -517,6 +523,10 @@ pub struct DflashKernels {
     /// (`dflash2_selector_walk_ngram_batched`, `ATLAS_DFLASH_NGRAM_BONUS=1`, T=0 only).
     /// Sentinel zero on miss.
     pub dflash2_selector_walk_ngram_batched: KernelHandle,
+    /// In-place remapper converting packed hot-vocab draft token IDs back to
+    /// full-vocabulary IDs (`dflash_remap_hot_vocab_ids` in `dflash2_selector.cu`).
+    /// Sentinel zero on miss.
+    pub dflash_remap_hot_vocab_ids: KernelHandle,
     /// Cross-sequence batched HD=128 split-context attention
     /// (`inferspark_prefill_split_ctx_h128_batched`) reading circular PostRope
     /// per-sequence `ctx_{k,v}_cache` via pointer tables. Sentinel zero on miss.
@@ -599,6 +609,13 @@ pub struct DflashKernels {
     /// `fp8_gemm_dflash::fp8_gemm_t_m16_n64_rowscale` — small-M row-scaled
     /// FP8 GEMM for `DflashQuantization::Fp8`.
     pub fp8_gemm_dflash: KernelHandle,
+    /// `w4a16::fp8_gemm_coalesced_{m16,m32,m64,m128}` — Blackwell SM121a
+    /// coalesced-K Tensor Core row-scaled FP8 GEMM for `DflashQuantization::Fp8`
+    /// and hot-vocab FP8 draft LM-head (`try_kernel`; sentinel 0 on miss).
+    pub fp8_gemm_coalesced_m16: KernelHandle,
+    pub fp8_gemm_coalesced_m32: KernelHandle,
+    pub fp8_gemm_coalesced_m64: KernelHandle,
+    pub fp8_gemm_coalesced_m128: KernelHandle,
 }
 
 /// Per-step scratch buffers for the γ-block forward.
@@ -860,6 +877,89 @@ pub struct MarkovHead {
 pub struct DflashFp8LmHead {
     pub weight: DevicePtr,
     pub input_norm: DenseWeight,
+}
+
+/// Environment selector controlling the packed hot-vocab NVFP4 draft LM head.
+///
+/// - Unset / `"auto"` / `"1"`: defaults to `49_152` rows on 248K-vocab Qwen4/Qwen3.8
+///   layouts (`full_vocab >= 248_077`), packing `[0..prefix_len)` + special-token tail
+///   starting at `248_044`.
+/// - `"0"` / `"off"` / `"false"`: disabled.
+/// - Integer multiple of `128` in `16_384..full_vocab`: explicit hot-vocab row count.
+pub const DFLASH2_HOT_VOCAB_ENV: &str = "ATLAS_DFLASH2_HOT_VOCAB";
+/// Opt-out selector (`"0"`/`"off"`/`"false"` disables; default ON when target
+/// `lm_head_fp8` is resident) slicing the packed hot-vocab draft LM head from
+/// FP8 E4M3 (`fp8_gemm_coalesced_m16`) instead of 4-bit NVFP4.
+pub const DFLASH2_HOT_VOCAB_FP8_ENV: &str = "ATLAS_DFLASH2_HOT_VOCAB_FP8";
+
+const DFLASH2_HOT_VOCAB_DEFAULT: usize = 65_536;
+const DFLASH2_HOT_VOCAB_MIN: usize = 16_384;
+const DFLASH2_HOT_VOCAB_ALIGN: usize = 128;
+const DFLASH2_QWEN248K_MIN_VOCAB: usize = 248_077;
+const DFLASH2_QWEN248K_TAIL_BASE: usize = 248_044;
+const DFLASH2_QWEN248K_MAX_TAIL_LEN: usize = 64;
+
+/// Packed hot-vocabulary NVFP4 draft LM head (`[vocab, hidden]`).
+///
+/// Contiguously packs the frequent BPE prefix `[0..prefix_len)` followed by the
+/// special-token tail `[tail_base..tail_base + (vocab - prefix_len))`. Owns its
+/// `weight.weight` and `weight.weight_scale` device buffers (freed on teardown).
+#[derive(Clone, Copy, Debug)]
+pub struct DflashHotVocabLmHead {
+    pub weight: crate::weight_map::QuantizedWeight,
+    pub vocab: u32,
+    pub prefix_len: u32,
+    pub tail_base: u32,
+}
+
+/// Pure geometry plan for [`DflashHotVocabLmHead`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HotVocabPlan {
+    vocab: u32,
+    prefix_len: u32,
+    tail_base: u32,
+}
+
+fn hot_vocab_env_explicitly_disabled(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("false")
+}
+
+/// Resolve the packed hot-vocab NVFP4 draft LM-head geometry for `full_vocab`
+/// and an optional `ATLAS_DFLASH2_HOT_VOCAB` override.
+#[must_use]
+fn resolve_hot_vocab_plan(raw_env: Option<&str>, full_vocab: usize) -> Option<HotVocabPlan> {
+    if full_vocab < DFLASH2_QWEN248K_MIN_VOCAB {
+        return None;
+    }
+    let hot_vocab = match raw_env.map(str::trim) {
+        None | Some("") => DFLASH2_HOT_VOCAB_DEFAULT,
+        Some(v) if v.eq_ignore_ascii_case("auto") || v == "1" => DFLASH2_HOT_VOCAB_DEFAULT,
+        Some(v) if hot_vocab_env_explicitly_disabled(v) => return None,
+        Some(v) => {
+            let parsed = v.parse::<usize>().ok()?;
+            if parsed < DFLASH2_HOT_VOCAB_MIN
+                || parsed >= full_vocab
+                || !parsed.is_multiple_of(DFLASH2_HOT_VOCAB_ALIGN)
+            {
+                return None;
+            }
+            parsed
+        }
+    };
+    let tail_base = DFLASH2_QWEN248K_TAIL_BASE;
+    let tail_len = full_vocab
+        .checked_sub(tail_base)?
+        .min(DFLASH2_QWEN248K_MAX_TAIL_LEN);
+    let prefix_len = hot_vocab.checked_sub(tail_len)?;
+    if prefix_len == 0 || prefix_len > tail_base {
+        return None;
+    }
+    Some(HotVocabPlan {
+        vocab: u32::try_from(hot_vocab).ok()?,
+        prefix_len: u32::try_from(prefix_len).ok()?,
+        tail_base: u32::try_from(tail_base).ok()?,
+    })
 }
 
 /// Per-drafter-layer Qwen3-style BF16 weights (default path).
@@ -1274,6 +1374,29 @@ pub struct DflashProposerState {
     /// True when bound to a compact GPU-resident MoE target (`num_experts in 2..=256`,
     /// `hidden_size <= 2048`, `moe_intermediate_size <= 512`, e.g. `Qwen4-35B-A3B`).
     pub(super) target_is_compact_moe: bool,
+    /// Optional per-sequence ring mirror of post-layer-39 `final_hc.hc_norm`
+    /// 4-stream HC residuals `[ctx_capacity, 4 * target_hidden]` BF16 for
+    /// ALDRISE `Q4-DSpark-16` `fc_hc4` conditioning (`DevicePtr::NULL` when unused).
+    pub ctx_hc4_acc: DevicePtr,
+    /// Exact byte size allocated for `ctx_hc4_acc` (`0` when unused).
+    pub ctx_hc4_allocation_bytes: usize,
+    /// Width (bytes) of one `ctx_hc4_acc` slot (`4 * target_hidden * 2`).
+    pub ctx_hc4_slot_bytes: usize,
+    /// Pending C=1 verify HC4 capture source buffer set by `verify_d.rs` and
+    /// consumed by [`Self::append_pending_ctx_captures`].
+    pub pending_hc4_save: Option<DevicePtr>,
+    /// Pending batched verify HC4 frame `(hc4_save_base, row_base, k_s, pre_verify_ctx_len)`
+    /// set by `verify_qwen4_batched.rs` and flushed by [`Self::flush_pending_hc4_batch_frame`].
+    pub pending_hc4_batch_frame: Option<(DevicePtr, usize, usize, usize)>,
+    /// Last up to 4 committed tokens immediately prior to the most recent
+    /// verify window, for `Q4-DSpark-16` WideEngram-56 order-3..6 hashing.
+    pub dspark16_pre_verify_tail: [u32; 4],
+    /// Sequence token count immediately prior to the most recent verify window.
+    pub dspark16_pre_verify_len: usize,
+    /// Token window (`[root, draft_1, ..., draft_{k-1}]`) fed to the most recent
+    /// target verify step, used with `last_num_accepted` to reconstruct exact
+    /// 5-token history `{t5, t4, t3, t2, anchor}` for `WideEngram-56`.
+    pub dspark16_verify_window: Vec<u32>,
 }
 
 fn checked_ctx_capture_debt(
@@ -1418,13 +1541,80 @@ impl DflashProposerState {
 
         let append = ring.plan_append_at(ring.absolute_len, pending_rows)?;
         let runs = coalesce_ctx_capture_runs(&source_rows, &append.write)?;
-        for (src_start, dst_start, run_len) in runs {
+        for &(src_start, dst_start, run_len) in &runs {
             let src = captured.offset(src_start * self.ctx_slot_bytes);
             let dst = self.ctx_hidden_acc.offset(dst_start * self.ctx_slot_bytes);
             gpu.copy_d2d_async(src, dst, run_len * self.ctx_slot_bytes, stream)?;
         }
+        if let Some(hc4_save) = self.pending_hc4_save.take()
+            && !self.ctx_hc4_acc.is_null()
+            && self.ctx_hc4_slot_bytes > 0
+        {
+            for &(src_start, dst_start, run_len) in &runs {
+                let src = hc4_save.offset(src_start * self.ctx_hc4_slot_bytes);
+                let dst = self.ctx_hc4_acc.offset(dst_start * self.ctx_hc4_slot_bytes);
+                gpu.copy_d2d_async(src, dst, run_len * self.ctx_hc4_slot_bytes, stream)?;
+            }
+        }
         self.apply_ctx_ring_state(append.next)?;
         Ok(pending_rows)
+    }
+
+    /// Flush any deferred batched-verify HC4 capture rows recorded by
+    /// `verify_qwen4_batched.rs` into this sequence's `ctx_hc4_acc` ring before
+    /// the shared model `dflash_hc4_save` buffer is overwritten or `fc_hc4` runs.
+    pub(crate) fn flush_pending_hc4_batch_frame(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        let Some((hc4_save, row_base, k_s, pre_ctx_len)) = self.pending_hc4_batch_frame.take()
+        else {
+            return Ok(());
+        };
+        if self.ctx_hc4_acc.is_null() || self.ctx_hc4_slot_bytes == 0 || self.ctx_capacity == 0 {
+            return Ok(());
+        }
+        let n_copy = self.ctx_len.saturating_sub(pre_ctx_len).min(k_s);
+        if n_copy == 0 {
+            return Ok(());
+        }
+        let start_slot = pre_ctx_len % self.ctx_capacity;
+        let first_len = n_copy.min(self.ctx_capacity - start_slot);
+        let slot_bytes = self.ctx_hc4_slot_bytes;
+        gpu.copy_d2d_async(
+            hc4_save.offset(row_base * slot_bytes),
+            self.ctx_hc4_acc.offset(start_slot * slot_bytes),
+            first_len * slot_bytes,
+            stream,
+        )?;
+        let rem = n_copy - first_len;
+        if rem > 0 {
+            gpu.copy_d2d_async(
+                hc4_save.offset((row_base + first_len) * slot_bytes),
+                self.ctx_hc4_acc,
+                rem * slot_bytes,
+                stream,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Record the pre-verify 4-token tail and verify token window so `Q4-DSpark-16`
+    /// can reconstruct the exact 5-token `WideEngram-56` history `{t5..t1}` on the
+    /// next proposal step without requiring host token mirrors.
+    pub(crate) fn record_dspark16_verify_tokens(
+        &mut self,
+        pre_verify_tokens: &[u32],
+        verify_window: &[u32],
+    ) {
+        self.dspark16_pre_verify_tail = [0u32; 4];
+        let take = pre_verify_tokens.len().min(4);
+        self.dspark16_pre_verify_tail[4 - take..4]
+            .copy_from_slice(&pre_verify_tokens[pre_verify_tokens.len() - take..]);
+        self.dspark16_pre_verify_len = pre_verify_tokens.len();
+        self.dspark16_verify_window.clear();
+        self.dspark16_verify_window.extend_from_slice(verify_window);
     }
 
     /// Commit one pre-planned serial-decode target-hidden row (`captured_row0`)
@@ -1638,6 +1828,14 @@ impl DflashProposerState {
             ctx_kv_bytes: 0,
             target_is_moe: None,
             target_is_compact_moe: false,
+            ctx_hc4_acc: spark_runtime::gpu::DevicePtr::NULL,
+            ctx_hc4_allocation_bytes: 0,
+            ctx_hc4_slot_bytes: 0,
+            pending_hc4_save: None,
+            pending_hc4_batch_frame: None,
+            dspark16_pre_verify_tail: [0u32; 4],
+            dspark16_pre_verify_len: 0,
+            dspark16_verify_window: Vec::new(),
         }
     }
 
@@ -1683,6 +1881,7 @@ impl DflashProposerState {
             && self.selector_q_pinned.is_some();
         DflashStateBufferGeometry {
             ctx_allocation_bytes: self.ctx_allocation_bytes,
+            ctx_hc4_allocation_bytes: self.ctx_hc4_allocation_bytes,
             ctx_capacity: self.ctx_capacity,
             ctx_slot_bytes: self.ctx_slot_bytes,
             max_ctx_len: self.max_ctx_len,
@@ -1792,6 +1991,14 @@ impl DflashProposerState {
             ctx_kv_bytes: _,
             target_is_moe: _,
             target_is_compact_moe: _,
+            ctx_hc4_acc: _,
+            ctx_hc4_allocation_bytes: _,
+            ctx_hc4_slot_bytes: _,
+            pending_hc4_save,
+            pending_hc4_batch_frame,
+            dspark16_pre_verify_tail,
+            dspark16_pre_verify_len,
+            dspark16_verify_window,
         } = self;
 
         *last_num_drafted = 0;
@@ -1899,6 +2106,15 @@ impl DflashProposerState {
         *last_rejection_q
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        *pending_hc4_save = None;
+        *pending_hc4_batch_frame = None;
+        *dspark16_pre_verify_tail = [0u32; 4];
+        *dspark16_pre_verify_len = 0;
+        dspark16_verify_window.fill(0);
+        dspark16_verify_window.clear();
+        if dspark16_verify_window.capacity() > HOST_VEC_RETAIN_CAP {
+            dspark16_verify_window.shrink_to(0);
+        }
     }
 
     fn scrub_for_retirement(&mut self) {
@@ -1998,6 +2214,14 @@ mod context_debt_contract_tests {
             ctx_kv_bytes: 0,
             target_is_moe: None,
             target_is_compact_moe: false,
+            ctx_hc4_acc: spark_runtime::gpu::DevicePtr::NULL,
+            ctx_hc4_allocation_bytes: 0,
+            ctx_hc4_slot_bytes: 0,
+            pending_hc4_save: None,
+            pending_hc4_batch_frame: None,
+            dspark16_pre_verify_tail: [0u32; 4],
+            dspark16_pre_verify_len: 0,
+            dspark16_verify_window: Vec::new(),
         }
     }
 
@@ -2458,6 +2682,17 @@ pub struct BlockDiffusionDraftHead {
     /// `LmHeadPath` resolution and norm contracts.
     pub lm_head_shared_nvfp4_exact: Option<crate::weight_map::QuantizedWeight>,
     pub lm_head_exact_kernels: Option<crate::layers::ops::W4a16ExactLmHeadKernels>,
+    /// Optional packed hot-vocabulary NVFP4 draft LM head (`ATLAS_DFLASH2_HOT_VOCAB`,
+    /// default `65_536` on 248K-vocab Qwen4/Qwen3.8 layouts). Owns its own
+    /// `weight.weight` and `weight.weight_scale` device buffers, released in
+    /// `release_rejection_resources`.
+    pub lm_head_shared_nvfp4_hot: Option<DflashHotVocabLmHead>,
+    /// Optional packed hot-vocabulary row-scaled FP8 E4M3 draft LM head matching
+    /// `lm_head_shared_nvfp4_hot`'s exact `(vocab, prefix_len, tail_base)` row
+    /// mapping (`ATLAS_DFLASH2_HOT_VOCAB_FP8`, default ON when target `lm_head_fp8`
+    /// is resident). Owns its own `weight` and `row_scale` device buffers,
+    /// released in `release_rejection_resources`.
+    pub lm_head_shared_fp8_hot: Option<crate::weight_map::Fp8DenseWeight>,
     /// Pre-scaled FP8-E4M3 copy of the `--mtp-vocab` lm_head slice and its
     /// paired final-norm weight
     /// (`ATLAS_DFLASH_LM_HEAD_FP8=1`, built at load in `from_weights`):
@@ -2526,6 +2761,10 @@ pub struct BlockDiffusionDraftHead {
     /// Native DSpine (`arXiv:2609.36173`) Adjacent Causal Injection bridge +
     /// Pass-2 exact-sender `serial_table` refiner (`None` for non-DSpine drafters).
     pub dspine: Option<dspine::DspineCodeBridge>,
+    /// Native ALDRISE `Q4-DSpark-16` head (`fc_hc4`, 32K FP8/BF16 LM-head,
+    /// WideEngram-56 + Rank-256 INT8 DP4A Markov selector). `None` for all
+    /// non-DSpark-16 drafters.
+    pub dspark16: Option<dspark16::Dspark16Head>,
     /// Drafter transformer layers (8 for Qwen3.6-35B-A3B-DFlash). Each
     /// layer carries BF16, FP8, or NVFP4 weights — the `forward_block_layer`
     /// helper match-dispatches on the variant.
@@ -2622,6 +2861,10 @@ pub struct BlockDiffusionDraftHead {
     batched_noise_graph: Mutex<batched_propose::BatchedNoiseGraphCache>,
     /// Guards one-time release of `scratch.q_row_bases` during model teardown.
     q_row_bases_released: std::sync::atomic::AtomicBool,
+    /// Guards one-time release of `lm_head_shared_nvfp4_hot` device buffers during teardown.
+    lm_head_hot_released: std::sync::atomic::AtomicBool,
+    /// Guards one-time release of `lm_head_shared_fp8_hot` device buffers during teardown.
+    lm_head_fp8_hot_released: std::sync::atomic::AtomicBool,
     /// When true (batched DFlash2 mode), omit per-sequence `ctx_fc_cache`
     /// allocations (`-10..20 MiB/seq`) since Stage-1/Stage-2 batched proposals
     /// exclusively consume per-layer PostRope `ctx_{k,v}_cache`.
@@ -2750,6 +2993,251 @@ impl BlockDiffusionDraftHead {
         self.kernels.dflash2_selector_walk_gumbel_batched_k32.0 != 0
             && self.gumbel_selector_scratch_ready()
             && !self.scratch.batch_out_probs.is_null()
+    }
+
+    /// Install the packed hot-vocab NVFP4 draft LM head (`ATLAS_DFLASH2_HOT_VOCAB`)
+    /// from the shared target NVFP4 `lm_head` at model load time.
+    ///
+    /// Lossless with respect to committed target output (draft proposals are
+    /// always verified against the full target model) and 100% CUDA-graph-safe.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if device allocation, async D2D copy, or stream
+    /// synchronization fails (any partial allocation is rolled back automatically).
+    pub fn install_hot_vocab_nvfp4_lm_head(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
+        let raw_env = std::env::var(DFLASH2_HOT_VOCAB_ENV).ok();
+        self.install_hot_vocab_nvfp4_lm_head_with_env(gpu, raw_env.as_deref())
+    }
+
+    fn install_hot_vocab_nvfp4_lm_head_with_env(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        raw_env: Option<&str>,
+    ) -> Result<()> {
+        if self.lm_head_shared_nvfp4_hot.is_some()
+            || self.lm_head_shared_fp8.is_some()
+            || self.kernels.dflash_remap_hot_vocab_ids.0 == 0
+            || self.draft_id_to_target_id.is_some()
+            || self.markov.is_some()
+            || self.dspine.is_some()
+            || self.dspark16.is_some()
+            || self.hidden_size == 0
+            || !self.hidden_size.is_multiple_of(16)
+        {
+            return Ok(());
+        }
+        let Some(nvfp4) = self.lm_head_shared_nvfp4_exact else {
+            return Ok(());
+        };
+        if nvfp4.weight.is_null()
+            || nvfp4.weight_scale.is_null()
+            || !nvfp4.weight_scale_2.is_finite()
+        {
+            return Ok(());
+        }
+        let full_vocab = self.target_vocab_size.min(self.vocab_size);
+        let Some(plan) = resolve_hot_vocab_plan(raw_env, full_vocab) else {
+            if let Some(raw) = raw_env
+                && full_vocab >= DFLASH2_QWEN248K_MIN_VOCAB
+                && !hot_vocab_env_explicitly_disabled(raw)
+            {
+                tracing::warn!(
+                    env = DFLASH2_HOT_VOCAB_ENV,
+                    value = raw,
+                    full_vocab,
+                    "ignoring invalid hot-vocab LM-head override; keeping full vocabulary"
+                );
+            }
+            return Ok(());
+        };
+
+        let hot_vocab = plan.vocab as usize;
+        let prefix_len = plan.prefix_len as usize;
+        let tail_base = plan.tail_base as usize;
+        let tail_len = hot_vocab - prefix_len;
+        let row_data_bytes = self.hidden_size / 2;
+        let row_scale_bytes = self.hidden_size / 16;
+
+        let total_data_bytes = hot_vocab
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 data byte size overflow"))?;
+        let total_scale_bytes = hot_vocab
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 scale byte size overflow"))?;
+        let prefix_data_bytes = prefix_len
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 prefix data byte size overflow"))?;
+        let prefix_scale_bytes = prefix_len
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 prefix scale byte size overflow"))?;
+        let tail_base_data_off = tail_base
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 tail data offset overflow"))?;
+        let tail_base_scale_off = tail_base
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 tail scale offset overflow"))?;
+        let tail_data_bytes = tail_len
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 tail data byte size overflow"))?;
+        let tail_scale_bytes = tail_len
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab NVFP4 tail scale byte size overflow"))?;
+
+        let mut alloc_tx = DeviceAllocations::new(gpu);
+        let hot_weight = alloc_tx.alloc(total_data_bytes)?;
+        let hot_scale = alloc_tx.alloc(total_scale_bytes)?;
+
+        let stream = gpu.default_stream();
+        gpu.copy_d2d_async(nvfp4.weight, hot_weight, prefix_data_bytes, stream)?;
+        gpu.copy_d2d_async(nvfp4.weight_scale, hot_scale, prefix_scale_bytes, stream)?;
+        if tail_len > 0 {
+            gpu.copy_d2d_async(
+                nvfp4.weight.offset(tail_base_data_off),
+                hot_weight.offset(prefix_data_bytes),
+                tail_data_bytes,
+                stream,
+            )?;
+            gpu.copy_d2d_async(
+                nvfp4.weight_scale.offset(tail_base_scale_off),
+                hot_scale.offset(prefix_scale_bytes),
+                tail_scale_bytes,
+                stream,
+            )?;
+        }
+        gpu.synchronize(stream)?;
+        alloc_tx.commit();
+
+        self.lm_head_shared_nvfp4_hot = Some(DflashHotVocabLmHead {
+            weight: QuantizedWeight {
+                weight: hot_weight,
+                weight_scale: hot_scale,
+                weight_scale_2: nvfp4.weight_scale_2,
+                input_scale: nvfp4.input_scale,
+            },
+            vocab: plan.vocab,
+            prefix_len: plan.prefix_len,
+            tail_base: plan.tail_base,
+        });
+        self.lm_head_hot_released
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        let mb = (total_data_bytes + total_scale_bytes) as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            "DFLASH_HOT_VOCAB_LM_HEAD_ENGAGED hot_vocab={} prefix_len={} tail_base={} full_vocab={} mb={:.2}",
+            plan.vocab,
+            plan.prefix_len,
+            plan.tail_base,
+            full_vocab,
+            mb,
+        );
+        Ok(())
+    }
+
+    /// Pack a row-scaled FP8 E4M3 hot-vocab draft LM head matching
+    /// `lm_head_shared_nvfp4_hot`'s `(vocab, prefix_len, tail_base)` layout.
+    ///
+    /// Eliminates 4-bit draft LM-head logit noise while keeping DRAM traffic at
+    /// `~134 MB` (at `65,536` rows × `2048` hidden) via `fp8_gemm_coalesced_m16`.
+    pub fn install_hot_vocab_fp8_lm_head(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        src: crate::weight_map::Fp8DenseWeight,
+    ) -> Result<()> {
+        if self.dspark16.is_some() {
+            return Ok(());
+        }
+        let raw_env = std::env::var(DFLASH2_HOT_VOCAB_FP8_ENV).ok();
+        if raw_env
+            .as_deref()
+            .is_some_and(hot_vocab_env_explicitly_disabled)
+        {
+            return Ok(());
+        }
+        let Some(hot) = self.lm_head_shared_nvfp4_hot else {
+            return Ok(());
+        };
+        if self.lm_head_shared_fp8_hot.is_some()
+            || self.kernels.fp8_gemm_coalesced_m16.0 == 0
+            || src.weight.is_null()
+            || src.row_scale.is_null()
+            || self.hidden_size == 0
+            || !self.hidden_size.is_multiple_of(64)
+        {
+            return Ok(());
+        }
+        let hot_vocab = hot.vocab as usize;
+        let prefix_len = hot.prefix_len as usize;
+        let tail_base = hot.tail_base as usize;
+        let tail_len = hot_vocab - prefix_len;
+        let row_data_bytes = self.hidden_size;
+        let row_scale_bytes = std::mem::size_of::<f32>();
+
+        let total_data_bytes = hot_vocab
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 data byte size overflow"))?;
+        let total_scale_bytes = hot_vocab
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 scale byte size overflow"))?;
+        let prefix_data_bytes = prefix_len
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 prefix data overflow"))?;
+        let prefix_scale_bytes = prefix_len
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 prefix scale overflow"))?;
+        let tail_base_data_off = tail_base
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 tail data offset overflow"))?;
+        let tail_base_scale_off = tail_base
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 tail scale offset overflow"))?;
+        let tail_data_bytes = tail_len
+            .checked_mul(row_data_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 tail data overflow"))?;
+        let tail_scale_bytes = tail_len
+            .checked_mul(row_scale_bytes)
+            .ok_or_else(|| anyhow::anyhow!("hot-vocab FP8 tail scale overflow"))?;
+
+        let mut alloc_tx = DeviceAllocations::new(gpu);
+        let hot_weight = alloc_tx.alloc(total_data_bytes)?;
+        let hot_scale = alloc_tx.alloc(total_scale_bytes)?;
+
+        let stream = gpu.default_stream();
+        gpu.copy_d2d_async(src.weight, hot_weight, prefix_data_bytes, stream)?;
+        gpu.copy_d2d_async(src.row_scale, hot_scale, prefix_scale_bytes, stream)?;
+        if tail_len > 0 {
+            gpu.copy_d2d_async(
+                src.weight.offset(tail_base_data_off),
+                hot_weight.offset(prefix_data_bytes),
+                tail_data_bytes,
+                stream,
+            )?;
+            gpu.copy_d2d_async(
+                src.row_scale.offset(tail_base_scale_off),
+                hot_scale.offset(prefix_scale_bytes),
+                tail_scale_bytes,
+                stream,
+            )?;
+        }
+        gpu.synchronize(stream)?;
+        alloc_tx.commit();
+
+        self.lm_head_shared_fp8_hot = Some(crate::weight_map::Fp8DenseWeight {
+            weight: hot_weight,
+            row_scale: hot_scale,
+        });
+        self.lm_head_fp8_hot_released
+            .store(false, std::sync::atomic::Ordering::Release);
+
+        let mb = (total_data_bytes + total_scale_bytes) as f64 / (1024.0 * 1024.0);
+        tracing::info!(
+            "DFLASH_HOT_VOCAB_FP8_LM_HEAD_ENGAGED hot_vocab={} prefix_len={} tail_base={} mb={:.2}",
+            hot.vocab,
+            hot.prefix_len,
+            hot.tail_base,
+            mb,
+        );
+        Ok(())
     }
 
     /// True when the batched probabilistic rejection selector kernel,
@@ -3003,6 +3491,7 @@ pub mod ddtree_gdn_dispatch;
 pub mod dflash3;
 mod draft_budget;
 mod draft_splitk;
+pub(crate) mod dspark16;
 pub mod dspine;
 pub mod echo;
 // Source-pinned by device_transport_tests: lint here, not in the file.
@@ -3246,6 +3735,19 @@ impl DraftProposer for BlockDiffusionDraftHead {
         let initial_ring = ring_window::RingState::new(self.max_seq_len, layout.capacity)?;
         let ctx_slot_bytes = layout.slot_bytes;
         let total = layout.allocation_bytes;
+        let (ctx_hc4_slot_bytes, ctx_hc4_allocation_bytes) = if self.has_dspark16_fc_hc4() {
+            let slot = 4usize
+                .checked_mul(self.target_hidden_size)
+                .and_then(|n| n.checked_mul(bf16))
+                .ok_or_else(|| anyhow::anyhow!("DFlash ctx_hc4 slot bytes overflow"))?;
+            let bytes = layout
+                .capacity
+                .checked_mul(slot)
+                .ok_or_else(|| anyhow::anyhow!("DFlash ctx_hc4 allocation bytes overflow"))?;
+            (slot, bytes)
+        } else {
+            (0, 0)
+        };
         let ctx_fc_bytes = if self.skip_ctx_fc_cache {
             0
         } else {
@@ -3307,6 +3809,7 @@ impl DraftProposer for BlockDiffusionDraftHead {
 
         let geometry = DflashStateBufferGeometry {
             ctx_allocation_bytes: total,
+            ctx_hc4_allocation_bytes,
             ctx_capacity: layout.capacity,
             ctx_slot_bytes,
             max_ctx_len: self.max_seq_len,
@@ -3335,6 +3838,7 @@ impl DraftProposer for BlockDiffusionDraftHead {
                 .downcast_mut::<DflashProposerState>()
                 .ok_or_else(|| anyhow::anyhow!("Pooled state was not DflashProposerState"))?;
             for p in std::iter::once(ds.ctx_hidden_acc)
+                .chain((!ds.ctx_hc4_acc.is_null()).then_some(ds.ctx_hc4_acc))
                 .chain((!ds.ctx_fc_cache.is_null()).then_some(ds.ctx_fc_cache))
                 .chain(ds.ctx_k_cache.iter().copied())
                 .chain(ds.ctx_v_cache.iter().copied())
@@ -3343,8 +3847,11 @@ impl DraftProposer for BlockDiffusionDraftHead {
             }
             let alloc_us = alloc_t0.elapsed().as_secs_f64() * 1e6;
             let memset_t0 = std::time::Instant::now();
-            // Zero ctx_hidden_acc as the defensive cross-tenant baseline.
+            // Zero ctx_hidden_acc (and optional ctx_hc4_acc) as the defensive cross-tenant baseline.
             gpu.memset(ds.ctx_hidden_acc, 0, total)?;
+            if !ds.ctx_hc4_acc.is_null() && ctx_hc4_allocation_bytes > 0 {
+                gpu.memset(ds.ctx_hc4_acc, 0, ctx_hc4_allocation_bytes)?;
+            }
             let memset_us = memset_t0.elapsed().as_secs_f64() * 1e6;
             ds.reset_all_transient_state(Some(initial_ring), self.num_layers);
             ds.target_is_moe = self.target_is_moe;
@@ -3362,10 +3869,18 @@ impl DraftProposer for BlockDiffusionDraftHead {
         }
 
         let ctx_hidden_acc = allocations.alloc(total)?;
+        let ctx_hc4_acc = if ctx_hc4_allocation_bytes > 0 {
+            allocations.alloc(ctx_hc4_allocation_bytes)?
+        } else {
+            DevicePtr::NULL
+        };
         let alloc_us = alloc_t0.elapsed().as_secs_f64() * 1e6;
         let memset_t0 = std::time::Instant::now();
         // Initialize to zero so stale data doesn't leak between sequences.
         gpu.memset(ctx_hidden_acc, 0, total)?;
+        if !ctx_hc4_acc.is_null() && ctx_hc4_allocation_bytes > 0 {
+            gpu.memset(ctx_hc4_acc, 0, ctx_hc4_allocation_bytes)?;
+        }
         let memset_us = memset_t0.elapsed().as_secs_f64() * 1e6;
         if std::env::var("ATLAS_PREFILL_PHASE_PROFILE").ok().as_deref() == Some("1") {
             tracing::info!(
@@ -3490,6 +4005,14 @@ impl DraftProposer for BlockDiffusionDraftHead {
             ctx_kv_bytes,
             target_is_moe: self.target_is_moe,
             target_is_compact_moe: self.target_is_compact_moe,
+            ctx_hc4_acc,
+            ctx_hc4_allocation_bytes,
+            ctx_hc4_slot_bytes,
+            pending_hc4_save: None,
+            pending_hc4_batch_frame: None,
+            dspark16_pre_verify_tail: [0u32; 4],
+            dspark16_pre_verify_len: 0,
+            dspark16_verify_window: Vec::new(),
         });
         allocations.commit();
         Ok(state)
@@ -3886,6 +4409,9 @@ impl DraftProposer for BlockDiffusionDraftHead {
         noise_pass::clear_noise_graph_head_state(self as *const Self as usize, gpu);
         self.batched_noise_graph.lock().clear(gpu);
         drain_dflash_state_pool_for_head(self.pool_head_id(), gpu);
+        if let Some(ds) = self.dspark16.as_ref() {
+            ds.release_gpu_resources(gpu);
+        }
         if !self.scratch.q_row_bases.is_null()
             && !self
                 .q_row_bases_released
@@ -3895,6 +4421,45 @@ impl DraftProposer for BlockDiffusionDraftHead {
             tracing::error!(
                 "BlockDiffusionDraftHead::release_rejection_resources: free(q_row_bases) failed: {error:#}"
             );
+        }
+        if let Some(hot) = self.lm_head_shared_nvfp4_hot
+            && !self
+                .lm_head_hot_released
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            for (label, ptr) in [
+                ("lm_head_shared_nvfp4_hot.weight", hot.weight.weight),
+                (
+                    "lm_head_shared_nvfp4_hot.weight_scale",
+                    hot.weight.weight_scale,
+                ),
+            ] {
+                if !ptr.is_null()
+                    && let Err(error) = gpu.free(ptr)
+                {
+                    tracing::error!(
+                        "BlockDiffusionDraftHead::release_rejection_resources: free({label}) failed: {error:#}"
+                    );
+                }
+            }
+        }
+        if let Some(hot_fp8) = self.lm_head_shared_fp8_hot
+            && !self
+                .lm_head_fp8_hot_released
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            for (label, ptr) in [
+                ("lm_head_shared_fp8_hot.weight", hot_fp8.weight),
+                ("lm_head_shared_fp8_hot.row_scale", hot_fp8.row_scale),
+            ] {
+                if !ptr.is_null()
+                    && let Err(error) = gpu.free(ptr)
+                {
+                    tracing::error!(
+                        "BlockDiffusionDraftHead::release_rejection_resources: free({label}) failed: {error:#}"
+                    );
+                }
+            }
         }
     }
 }
@@ -3999,7 +4564,7 @@ mod seq_buf_pool_tests {
     use crate::dflash_sampling::DflashDraftSampleMethod;
     use crate::speculative::DraftProposer;
     use crate::weight_loader::DrafterCheckpointFamily;
-    use crate::weight_map::DenseWeight;
+    use crate::weight_map::{DenseWeight, QuantizedWeight};
 
     struct CountingGpu {
         inner: MockGpuBackend,
@@ -4138,6 +4703,7 @@ mod seq_buf_pool_tests {
             dflash2_selector_walk_probabilistic: k0,
             dflash2_selector_walk_probabilistic_batched: k0,
             dflash2_selector_walk_ngram_batched: k0,
+            dflash_remap_hot_vocab_ids: k0,
             split_ctx_h128_batched: k0,
             argmax_add: k0,
             topk: k0,
@@ -4158,6 +4724,10 @@ mod seq_buf_pool_tests {
             fp8_gemm_t: k0,
             dense_gemv_fp8w: k0,
             fp8_gemm_dflash: k0,
+            fp8_gemm_coalesced_m16: k0,
+            fp8_gemm_coalesced_m32: k0,
+            fp8_gemm_coalesced_m64: k0,
+            fp8_gemm_coalesced_m128: k0,
         };
         let scratch = DflashScratch {
             stream_buf: p0,
@@ -4238,6 +4808,8 @@ mod seq_buf_pool_tests {
             lm_head_shared_t_ldb: 0,
             lm_head_shared_nvfp4_exact: None,
             lm_head_exact_kernels: None,
+            lm_head_shared_nvfp4_hot: None,
+            lm_head_shared_fp8_hot: None,
             lm_head_shared_fp8: None,
             hidden_norm: w0,
             norm: w0,
@@ -4249,6 +4821,7 @@ mod seq_buf_pool_tests {
             markov: None,
             selector: None,
             dspine: None,
+            dspark16: None,
             layers: Vec::new(),
             w4a4_shadow: None,
             scratch,
@@ -4272,6 +4845,8 @@ mod seq_buf_pool_tests {
             fused_event_armed: std::sync::atomic::AtomicBool::new(false),
             batched_noise_graph: Mutex::new(batched_propose::BatchedNoiseGraphCache::new()),
             q_row_bases_released: std::sync::atomic::AtomicBool::new(false),
+            lm_head_hot_released: std::sync::atomic::AtomicBool::new(false),
+            lm_head_fp8_hot_released: std::sync::atomic::AtomicBool::new(false),
             skip_ctx_fc_cache: false,
             target_is_moe: None,
             target_is_compact_moe: false,
@@ -4775,5 +5350,157 @@ mod seq_buf_pool_tests {
             coalesce_ctx_capture_runs(&sparse_src, &append_sparse.write).unwrap(),
             vec![(0, 4, 3), (5, 7, 2)]
         );
+    }
+
+    #[test]
+    fn hot_vocab_plan_resolves_qwen248k_defaults_overrides_and_rejections() {
+        use super::{HotVocabPlan, resolve_hot_vocab_plan};
+
+        // Default auto engages 65_536 on 248_077 (33 special tokens) and 248_320 (64 tail rows).
+        for raw in [None, Some(""), Some("auto"), Some("AUTO"), Some("1")] {
+            assert_eq!(
+                resolve_hot_vocab_plan(raw, 248_077),
+                Some(HotVocabPlan {
+                    vocab: 65_536,
+                    prefix_len: 65_503,
+                    tail_base: 248_044,
+                }),
+                "raw={raw:?} full_vocab=248_077"
+            );
+            assert_eq!(
+                resolve_hot_vocab_plan(raw, 248_320),
+                Some(HotVocabPlan {
+                    vocab: 65_536,
+                    prefix_len: 65_472,
+                    tail_base: 248_044,
+                }),
+                "raw={raw:?} full_vocab=248_320"
+            );
+        }
+
+        // Explicit disable values turn hot-vocab off.
+        for raw in [
+            Some("0"),
+            Some("off"),
+            Some("OFF"),
+            Some("false"),
+            Some("False"),
+        ] {
+            assert_eq!(resolve_hot_vocab_plan(raw, 248_320), None, "raw={raw:?}");
+        }
+
+        // Explicit valid multiples of 128 in 16_384..full_vocab.
+        assert_eq!(
+            resolve_hot_vocab_plan(Some("65536"), 248_320),
+            Some(HotVocabPlan {
+                vocab: 65_536,
+                prefix_len: 65_472,
+                tail_base: 248_044,
+            })
+        );
+        assert_eq!(
+            resolve_hot_vocab_plan(Some("16384"), 248_077),
+            Some(HotVocabPlan {
+                vocab: 16_384,
+                prefix_len: 16_351,
+                tail_base: 248_044,
+            })
+        );
+
+        // Rejects non-248K vocab, non-multiples of 128, below min, >= full_vocab,
+        // overlapping prefix/tail, and garbage strings.
+        assert_eq!(resolve_hot_vocab_plan(None, 151_936), None);
+        assert_eq!(resolve_hot_vocab_plan(None, 248_076), None);
+        assert_eq!(resolve_hot_vocab_plan(Some("16256"), 248_320), None);
+        assert_eq!(resolve_hot_vocab_plan(Some("49153"), 248_320), None);
+        assert_eq!(resolve_hot_vocab_plan(Some("248320"), 248_320), None);
+        assert_eq!(resolve_hot_vocab_plan(Some("248192"), 248_320), None);
+        assert_eq!(resolve_hot_vocab_plan(Some("not-a-number"), 248_320), None);
+    }
+
+    #[test]
+    fn install_hot_vocab_nvfp4_copies_prefix_and_tail_and_frees_cleanly() {
+        let gpu = CountingGpu::new();
+        let mut head = test_draft_head(1);
+        head.hidden_size = 16;
+        head.target_hidden_size = 16;
+        head.vocab_size = 248_320;
+        head.target_vocab_size = 248_077;
+        head.kernels.dflash_remap_hot_vocab_ids = KernelHandle(99);
+
+        let full_rows = 248_077usize;
+        let row_data = head.hidden_size / 2; // 8 bytes/row
+        let row_scale = head.hidden_size / 16; // 1 byte/row
+        let src_w = gpu.alloc(full_rows * row_data).expect("alloc src_w");
+        let src_s = gpu.alloc(full_rows * row_scale).expect("alloc src_s");
+        let mut host_w = vec![0u8; full_rows * row_data];
+        let mut host_s = vec![0u8; full_rows * row_scale];
+        // Tag row 0, row 65_502 (last prefix), row 248_044 (first special), row 248_076 (last special).
+        for (row, tag) in [
+            (0usize, 0x11u8),
+            (65_502, 0x22),
+            (248_044, 0x33),
+            (248_076, 0x44),
+        ] {
+            host_w[row * row_data..(row + 1) * row_data].fill(tag);
+            host_s[row * row_scale..(row + 1) * row_scale].fill(tag.wrapping_add(1));
+        }
+        gpu.copy_h2d(&host_w, src_w).expect("h2d src_w");
+        gpu.copy_h2d(&host_s, src_s).expect("h2d src_s");
+
+        head.lm_head_shared_nvfp4_exact = Some(QuantizedWeight {
+            weight: src_w,
+            weight_scale: src_s,
+            weight_scale_2: 0.125,
+            input_scale: DevicePtr(0xABCD),
+        });
+
+        head.install_hot_vocab_nvfp4_lm_head_with_env(&gpu, Some("auto"))
+            .expect("install hot vocab");
+        let hot = head
+            .lm_head_shared_nvfp4_hot
+            .expect("hot vocab must be installed");
+        assert_eq!(hot.vocab, 65_536);
+        assert_eq!(hot.prefix_len, 65_503);
+        assert_eq!(hot.tail_base, 248_044);
+        assert_eq!(hot.weight.weight_scale_2.to_bits(), 0.125f32.to_bits());
+        assert_eq!(hot.weight.input_scale, DevicePtr(0xABCD));
+
+        let got_w = gpu
+            .inner
+            .read_alloc(hot.weight.weight)
+            .expect("read hot weight");
+        let got_s = gpu
+            .inner
+            .read_alloc(hot.weight.weight_scale)
+            .expect("read hot scale");
+        assert_eq!(got_w.len(), 65_536 * row_data);
+        assert_eq!(got_s.len(), 65_536 * row_scale);
+        for (hot_row, tag) in [
+            (0usize, 0x11u8),
+            (65_502, 0x22),
+            (65_503, 0x33),
+            (65_535, 0x44),
+        ] {
+            assert_eq!(
+                &got_w[hot_row * row_data..(hot_row + 1) * row_data],
+                &vec![tag; row_data],
+                "weight mismatch at hot_row={hot_row}"
+            );
+            assert_eq!(
+                &got_s[hot_row * row_scale..(hot_row + 1) * row_scale],
+                &vec![tag.wrapping_add(1); row_scale],
+                "scale mismatch at hot_row={hot_row}"
+            );
+        }
+
+        // Teardown frees only hot buffers (idempotently) and leaves shared source intact.
+        head.release_rejection_resources(&gpu);
+        head.release_rejection_resources(&gpu);
+        assert_eq!(gpu.inner.invalid_free_count(), 0);
+        assert_eq!(gpu.inner.alloc_count(), 2, "only shared src_w/src_s remain");
+        gpu.free(src_w).expect("free src_w");
+        gpu.free(src_s).expect("free src_s");
+        assert_eq!(gpu.inner.alloc_count(), 0);
     }
 }

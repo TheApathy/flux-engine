@@ -43,6 +43,8 @@
 //   sliding_window == 0, cache_block_size == 1, blockDim.x == 256, kv_len > 0.
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <stdint.h>
 
 #define GF_BR 32U
 #define GF_BC 32U
@@ -78,31 +80,54 @@ __device__ __forceinline__ void gf_load_kv(
     }
 }
 
-extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
+// Load one [32][512] FP8 E4M3 KV tile + per-row FP32 scales into a padded
+// [32][GF_STRIDE] BF16 smem tile. Rows past the end of the sequence are zeroed.
+__device__ __forceinline__ void gf_load_kv_fp8(
+        const unsigned char *__restrict__ cache_fp8,
+        const float *__restrict__ scales_f32,
+        __nv_bfloat16 *smem,
+        unsigned int kv_start, unsigned int kv_len,
+        unsigned int tid, unsigned int stride) {
+    const unsigned int cpr = GF_HDIM / 8U;             // 64 chunks of 8 elements
+    for (unsigned int idx = tid; idx < GF_BC * cpr; idx += stride) {
+        const unsigned int row = idx / cpr;
+        const unsigned int col = (idx % cpr) * 8U;
+        const unsigned int pos = kv_start + row;
+        uint4 dst_u4 = make_uint4(0U, 0U, 0U, 0U);
+        if (pos < kv_len) {
+            const float scale = __ldg(scales_f32 + pos);
+            const uint2 raw8 = __ldg(reinterpret_cast<const uint2 *>(
+                cache_fp8 + (unsigned long long) pos * GF_HDIM + col));
+            __nv_bfloat162 *dst = reinterpret_cast<__nv_bfloat162 *>(&dst_u4);
+            const unsigned int w[2] = {raw8.x, raw8.y};
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const unsigned short p = (unsigned short)((w[i >> 1] >> ((i & 1) * 16)) & 0xFFFFU);
+                unsigned int h2;
+                asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(h2) : "h"(p));
+                const float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
+                dst[i] = __floats2bfloat162_rn(f2.x * scale, f2.y * scale);
+            }
+        }
+        *((uint4 *) &smem[row * GF_STRIDE + col]) = dst_u4;
+    }
+}
+
+template <bool IS_FP8>
+__device__ __forceinline__ void gf_dense_causal_fast_impl(
         const __nv_bfloat16 *__restrict__ Q,
-        const __nv_bfloat16 *__restrict__ K_cache,
-        const __nv_bfloat16 *__restrict__ V_cache,
+        const void *__restrict__ K_cache,
+        const float *__restrict__ K_scales_f32,
         __nv_bfloat16 *__restrict__ O,
-        const int *__restrict__ block_table,
         const unsigned int q_len,
         const unsigned int kv_len,
         const unsigned int q_offset,
         const unsigned int num_q_heads,
-        const unsigned int num_kv_heads,
         const unsigned int head_dim,
-        const unsigned int cache_block_size,
-        const unsigned int sliding_window,
-        const unsigned int causal_mask_enabled,
         const float inv_sqrt_d) {
-    // Specialisation guards: anything outside the GLM DSA prefill contract
-    // must not silently produce a different answer.
-    if (kv_len == 0U || block_table != nullptr || V_cache != K_cache || num_kv_heads != 1U ||
-        head_dim != GF_HDIM || causal_mask_enabled != 1U || sliding_window != 0U ||
-        cache_block_size != 1U || blockDim.x != GF_THREADS) {
-        return;
-    }
     const unsigned int q_head = blockIdx.x;
-    const unsigned int q_block = blockIdx.y;
+    // Launch longest causal Q blocks first so the tail wave is short blocks.
+    const unsigned int q_block = (gridDim.y - 1U) - blockIdx.y;
     const unsigned int tid = threadIdx.x;
     const unsigned int warp_id = tid / 32U;
     const unsigned int lane_id = tid % 32U;
@@ -121,11 +146,15 @@ extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
     __nv_bfloat16 *smem_Q = reinterpret_cast<__nv_bfloat16 *>(gf_smem);
     __nv_bfloat16 *smem_K = smem_Q + GF_BR * GF_STRIDE;
     __nv_bfloat16 *smem_P = smem_K + GF_BC * GF_STRIDE;
-    float *smem_ml = reinterpret_cast<float *>(smem_P + GF_BR * GF_P_STRIDE);
+    // Disjoint 4-warp tile reductions for QK^T softmax (512 B each = 1,024 B
+    // static smem; total smem = 69,376 + 1,024 = 70,400 B <= 99 KB opt-in cap).
+    __shared__ float smem_tile_red[GF_BR][4];
+    __shared__ float smem_tile_sum[GF_BR][4];
 
     const unsigned int group_id = lane_id >> 2;
     const unsigned int tid_in_group = lane_id & 3U;
     const unsigned int qk_warp_m = (warp_id & 1U) * 16U;
+    const unsigned int qk_nt = warp_id >> 1;
     const unsigned int pv_warp_m = (warp_id & 1U) * 16U;
     const unsigned int pv_n_start = (warp_id >> 1) * GF_NTILES;
 
@@ -158,7 +187,13 @@ extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
             }
         }
         if (num_kv_blocks > 0U) {
-            gf_load_kv(K_cache, smem_K, 0U, kv_len, tid, GF_THREADS);
+            if (IS_FP8) {
+                gf_load_kv_fp8(static_cast<const unsigned char *>(K_cache), K_scales_f32,
+                               smem_K, 0U, kv_len, tid, GF_THREADS);
+            } else {
+                gf_load_kv(static_cast<const __nv_bfloat16 *>(K_cache),
+                           smem_K, 0U, kv_len, tid, GF_THREADS);
+            }
         }
         asm volatile("cp.async.commit_group;");
         asm volatile("cp.async.wait_group 0;");
@@ -170,133 +205,120 @@ extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
         const unsigned int kv_end = min(kv_start + GF_BC, kv_len);
         const unsigned int kv_tile_len = kv_end - kv_start;
 
-        // === QK^T: warps 0-1, 16 Q rows each (warps 2-7 idle; the donor's
-        // V load they used to overlap with no longer exists) ===
-        float acc_s[4][4];
-        if (warp_id < 2U) {
-            #pragma unroll
-            for (int i = 0; i < 4; i++) {
-                acc_s[i][0] = 0; acc_s[i][1] = 0; acc_s[i][2] = 0; acc_s[i][3] = 0;
-            }
+        // === QK^T: all 8 warps active (2 m-tiles x 4 nt-tiles = 8 disjoint
+        // 16x8 output tiles, zero redundant MMA work, zero cross-warp dot
+        // reduction). ===
+        float acc_s0 = 0.f, acc_s1 = 0.f, acc_s2 = 0.f, acc_s3 = 0.f;
+        {
             const unsigned short *sQ = (const unsigned short *) smem_Q;
             const unsigned short *sK = (const unsigned short *) smem_K;
+            const unsigned int ar0 = qk_warp_m + group_id, ar1 = ar0 + 8U;
+            const unsigned int nc = qk_nt * 8U + group_id;
             #pragma unroll
             for (unsigned int ks = 0; ks < (GF_HDIM / 16U); ks++) {
                 const unsigned int kb = ks * 16U;
-                const unsigned int ar0 = qk_warp_m + group_id, ar1 = ar0 + 8U;
                 const unsigned int ac0 = kb + tid_in_group * 2U, ac1 = ac0 + 8U;
-                const unsigned int a0 = *(const unsigned int *) &sQ[ar0 * GF_STRIDE + ac0];
-                const unsigned int a1 = *(const unsigned int *) &sQ[ar1 * GF_STRIDE + ac0];
-                const unsigned int a2 = *(const unsigned int *) &sQ[ar0 * GF_STRIDE + ac1];
-                const unsigned int a3 = *(const unsigned int *) &sQ[ar1 * GF_STRIDE + ac1];
-                #pragma unroll
-                for (int nt = 0; nt < 4; nt++) {
-                    const unsigned int nc = nt * 8U + group_id;
-                    const unsigned int k0 = kb + tid_in_group * 2U, k1 = k0 + 8U;
-                    const unsigned int b0 = ((unsigned int) sK[nc * GF_STRIDE + k0 + 1] << 16) |
-                                            (unsigned int) sK[nc * GF_STRIDE + k0];
-                    const unsigned int b1 = ((unsigned int) sK[nc * GF_STRIDE + k1 + 1] << 16) |
-                                            (unsigned int) sK[nc * GF_STRIDE + k1];
-                    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                                 "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
-                                 : "=f"(acc_s[nt][0]), "=f"(acc_s[nt][1]),
-                                   "=f"(acc_s[nt][2]), "=f"(acc_s[nt][3])
-                                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
-                                   "f"(acc_s[nt][0]), "f"(acc_s[nt][1]),
-                                   "f"(acc_s[nt][2]), "f"(acc_s[nt][3]));
-                }
+                const uint32_t a0 = *(const uint32_t *) &sQ[ar0 * GF_STRIDE + ac0];
+                const uint32_t a1 = *(const uint32_t *) &sQ[ar1 * GF_STRIDE + ac0];
+                const uint32_t a2 = *(const uint32_t *) &sQ[ar0 * GF_STRIDE + ac1];
+                const uint32_t a3 = *(const uint32_t *) &sQ[ar1 * GF_STRIDE + ac1];
+                const uint32_t b0 = *(const uint32_t *) &sK[nc * GF_STRIDE + ac0];
+                const uint32_t b1 = *(const uint32_t *) &sK[nc * GF_STRIDE + ac1];
+                asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                             "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};"
+                             : "=f"(acc_s0), "=f"(acc_s1),
+                               "=f"(acc_s2), "=f"(acc_s3)
+                             : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                               "f"(acc_s0), "f"(acc_s1),
+                               "f"(acc_s2), "f"(acc_s3));
             }
+        }
 
-            const unsigned int row0 = qk_warp_m + group_id, row1 = row0 + 8U;
-            #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
-                acc_s[nt][0] *= inv_sqrt_d; acc_s[nt][1] *= inv_sqrt_d;
-                acc_s[nt][2] *= inv_sqrt_d; acc_s[nt][3] *= inv_sqrt_d;
-                const unsigned int c0 = nt * 8U + tid_in_group * 2U, c1 = c0 + 1U;
-                const unsigned int qr0 = q_offset + q_start + row0;
-                const unsigned int qr1 = q_offset + q_start + row1;
-                if (kv_start + c0 > qr0) acc_s[nt][0] = -1e30f;
-                if (kv_start + c1 > qr0) acc_s[nt][1] = -1e30f;
-                if (kv_start + c0 > qr1) acc_s[nt][2] = -1e30f;
-                if (kv_start + c1 > qr1) acc_s[nt][3] = -1e30f;
-                if (c0 >= kv_tile_len) { acc_s[nt][0] = -1e30f; acc_s[nt][2] = -1e30f; }
-                if (c1 >= kv_tile_len) { acc_s[nt][1] = -1e30f; acc_s[nt][3] = -1e30f; }
-                if (row0 >= q_tile_len) { acc_s[nt][0] = -1e30f; acc_s[nt][1] = -1e30f; }
-                if (row1 >= q_tile_len) { acc_s[nt][2] = -1e30f; acc_s[nt][3] = -1e30f; }
-            }
+        const unsigned int row0 = qk_warp_m + group_id, row1 = row0 + 8U;
+        const unsigned int c0 = qk_nt * 8U + tid_in_group * 2U, c1 = c0 + 1U;
+        acc_s0 *= inv_sqrt_d; acc_s1 *= inv_sqrt_d;
+        acc_s2 *= inv_sqrt_d; acc_s3 *= inv_sqrt_d;
+        {
+            const unsigned int qr0 = q_offset + q_start + row0;
+            const unsigned int qr1 = q_offset + q_start + row1;
+            if (kv_start + c0 > qr0) acc_s0 = -1e30f;
+            if (kv_start + c1 > qr0) acc_s1 = -1e30f;
+            if (kv_start + c0 > qr1) acc_s2 = -1e30f;
+            if (kv_start + c1 > qr1) acc_s3 = -1e30f;
+            if (c0 >= kv_tile_len) { acc_s0 = -1e30f; acc_s2 = -1e30f; }
+            if (c1 >= kv_tile_len) { acc_s1 = -1e30f; acc_s3 = -1e30f; }
+            if (row0 >= q_tile_len) { acc_s0 = -1e30f; acc_s1 = -1e30f; }
+            if (row1 >= q_tile_len) { acc_s2 = -1e30f; acc_s3 = -1e30f; }
+        }
 
-            float rmax0 = -1e30f, rmax1 = -1e30f;
-            #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
-                rmax0 = fmaxf(rmax0, fmaxf(acc_s[nt][0], acc_s[nt][1]));
-                rmax1 = fmaxf(rmax1, fmaxf(acc_s[nt][2], acc_s[nt][3]));
-            }
-            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFF, rmax0, 1));
-            rmax0 = fmaxf(rmax0, __shfl_xor_sync(0xFFFFFFFF, rmax0, 2));
-            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFF, rmax1, 1));
-            rmax1 = fmaxf(rmax1, __shfl_xor_sync(0xFFFFFFFF, rmax1, 2));
-
-            const float mn0 = fmaxf(m_r0, rmax0);
-            if (mn0 != m_r0) {
-                const float eo0 = __expf(m_r0 - mn0);
-                l_r0 *= eo0;
-                #pragma unroll
-                for (int i = 0; i < (int) GF_NTILES; i++) { acc_o[i][0] *= eo0; acc_o[i][1] *= eo0; }
-                m_r0 = mn0;
-            }
-            const float mn1 = fmaxf(m_r1, rmax1);
-            if (mn1 != m_r1) {
-                const float eo1 = __expf(m_r1 - mn1);
-                l_r1 *= eo1;
-                #pragma unroll
-                for (int i = 0; i < (int) GF_NTILES; i++) { acc_o[i][2] *= eo1; acc_o[i][3] *= eo1; }
-                m_r1 = mn1;
-            }
-
-            float sum0 = 0, sum1 = 0;
-            #pragma unroll
-            for (int nt = 0; nt < 4; nt++) {
-                const float p00 = __expf(acc_s[nt][0] - m_r0);
-                const float p01 = __expf(acc_s[nt][1] - m_r0);
-                const float p10 = __expf(acc_s[nt][2] - m_r1);
-                const float p11 = __expf(acc_s[nt][3] - m_r1);
-                sum0 += p00 + p01; sum1 += p10 + p11;
-                const unsigned int c0 = nt * 8U + tid_in_group * 2U;
-                smem_P[row0 * GF_P_STRIDE + c0]      = __float2bfloat16(p00);
-                smem_P[row0 * GF_P_STRIDE + c0 + 1]  = __float2bfloat16(p01);
-                smem_P[row1 * GF_P_STRIDE + c0]      = __float2bfloat16(p10);
-                smem_P[row1 * GF_P_STRIDE + c0 + 1]  = __float2bfloat16(p11);
-            }
-            sum0 += __shfl_xor_sync(0xFFFFFFFF, sum0, 1);
-            sum0 += __shfl_xor_sync(0xFFFFFFFF, sum0, 2);
-            sum1 += __shfl_xor_sync(0xFFFFFFFF, sum1, 1);
-            sum1 += __shfl_xor_sync(0xFFFFFFFF, sum1, 2);
-            l_r0 += sum0; l_r1 += sum1;
-
-            if (tid_in_group == 0U) {
-                smem_ml[row0 * 2U] = m_r0; smem_ml[row0 * 2U + 1U] = l_r0;
-                smem_ml[row1 * 2U] = m_r1; smem_ml[row1 * 2U + 1U] = l_r1;
-            }
+        // Per-tile row max (8 columns per warp), then combine across the 4 nt warps.
+        float tile_rmax0 = fmaxf(acc_s0, acc_s1);
+        float tile_rmax1 = fmaxf(acc_s2, acc_s3);
+        tile_rmax0 = fmaxf(tile_rmax0, __shfl_xor_sync(0xFFFFFFFF, tile_rmax0, 1));
+        tile_rmax0 = fmaxf(tile_rmax0, __shfl_xor_sync(0xFFFFFFFF, tile_rmax0, 2));
+        tile_rmax1 = fmaxf(tile_rmax1, __shfl_xor_sync(0xFFFFFFFF, tile_rmax1, 1));
+        tile_rmax1 = fmaxf(tile_rmax1, __shfl_xor_sync(0xFFFFFFFF, tile_rmax1, 2));
+        if (tid_in_group == 0U) {
+            smem_tile_red[row0][qk_nt] = tile_rmax0;
+            smem_tile_red[row1][qk_nt] = tile_rmax1;
         }
         __syncthreads();
 
-        // Warps 2-7 rescale their accumulators to the current row max.
-        if (warp_id >= 2U) {
-            const unsigned int r0 = pv_warp_m + group_id, r1 = r0 + 8U;
-            const float cm0 = smem_ml[r0 * 2U], cm1 = smem_ml[r1 * 2U];
-            if (cm0 != m_r0) {
-                const float er0 = __expf(m_r0 - cm0);
-                #pragma unroll
-                for (int i = 0; i < (int) GF_NTILES; i++) { acc_o[i][0] *= er0; acc_o[i][1] *= er0; }
-                m_r0 = cm0;
-            }
-            if (cm1 != m_r1) {
-                const float er1 = __expf(m_r1 - cm1);
-                #pragma unroll
-                for (int i = 0; i < (int) GF_NTILES; i++) { acc_o[i][2] *= er1; acc_o[i][3] *= er1; }
-                m_r1 = cm1;
-            }
+        const float rmax0 = fmaxf(-1e30f,
+            fmaxf(fmaxf(smem_tile_red[row0][0], smem_tile_red[row0][1]),
+                  fmaxf(smem_tile_red[row0][2], smem_tile_red[row0][3])));
+        const float rmax1 = fmaxf(-1e30f,
+            fmaxf(fmaxf(smem_tile_red[row1][0], smem_tile_red[row1][1]),
+                  fmaxf(smem_tile_red[row1][2], smem_tile_red[row1][3])));
+
+        const float mn0 = fmaxf(m_r0, rmax0);
+        if (mn0 != m_r0) {
+            const float eo0 = __expf(m_r0 - mn0);
+            l_r0 *= eo0;
+            #pragma unroll
+            for (int i = 0; i < (int) GF_NTILES; i++) { acc_o[i][0] *= eo0; acc_o[i][1] *= eo0; }
+            m_r0 = mn0;
         }
+        const float mn1 = fmaxf(m_r1, rmax1);
+        if (mn1 != m_r1) {
+            const float eo1 = __expf(m_r1 - mn1);
+            l_r1 *= eo1;
+            #pragma unroll
+            for (int i = 0; i < (int) GF_NTILES; i++) { acc_o[i][2] *= eo1; acc_o[i][3] *= eo1; }
+            m_r1 = mn1;
+        }
+
+        // Exponentiate, write disjoint slice of smem_P, and publish 8-col tile sum.
+        const float p00 = __expf(acc_s0 - m_r0);
+        const float p01 = __expf(acc_s1 - m_r0);
+        const float p10 = __expf(acc_s2 - m_r1);
+        const float p11 = __expf(acc_s3 - m_r1);
+        {
+            const uint32_t p0_packed =
+                ((uint32_t) __bfloat16_as_ushort(__float2bfloat16(p00))) |
+                ((uint32_t) __bfloat16_as_ushort(__float2bfloat16(p01)) << 16);
+            const uint32_t p1_packed =
+                ((uint32_t) __bfloat16_as_ushort(__float2bfloat16(p10))) |
+                ((uint32_t) __bfloat16_as_ushort(__float2bfloat16(p11)) << 16);
+            *(uint32_t *) &smem_P[row0 * GF_P_STRIDE + c0] = p0_packed;
+            *(uint32_t *) &smem_P[row1 * GF_P_STRIDE + c0] = p1_packed;
+        }
+        float tile_sum0 = p00 + p01;
+        float tile_sum1 = p10 + p11;
+        tile_sum0 += __shfl_xor_sync(0xFFFFFFFF, tile_sum0, 1);
+        tile_sum0 += __shfl_xor_sync(0xFFFFFFFF, tile_sum0, 2);
+        tile_sum1 += __shfl_xor_sync(0xFFFFFFFF, tile_sum1, 1);
+        tile_sum1 += __shfl_xor_sync(0xFFFFFFFF, tile_sum1, 2);
+        if (tid_in_group == 0U) {
+            smem_tile_sum[row0][qk_nt] = tile_sum0;
+            smem_tile_sum[row1][qk_nt] = tile_sum1;
+        }
+        __syncthreads();
+
+        l_r0 += ((smem_tile_sum[row0][0] + smem_tile_sum[row0][1]) +
+                  smem_tile_sum[row0][2]) + smem_tile_sum[row0][3];
+        l_r1 += ((smem_tile_sum[row1][0] + smem_tile_sum[row1][1]) +
+                  smem_tile_sum[row1][2]) + smem_tile_sum[row1][3];
 
         // === PV MMA (all 8 warps). B operand is the SAME tile as QK's:
         // V_cache == K_cache, and the tile is [position][dim] for both. ===
@@ -333,9 +355,15 @@ extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
         __syncthreads();
 
         if (kv_block + 1U < num_kv_blocks) {
-            gf_load_kv(K_cache, smem_K, (kv_block + 1U) * GF_BC, kv_len, tid, GF_THREADS);
-            asm volatile("cp.async.commit_group;");
-            asm volatile("cp.async.wait_group 0;");
+            if (IS_FP8) {
+                gf_load_kv_fp8(static_cast<const unsigned char *>(K_cache), K_scales_f32,
+                               smem_K, (kv_block + 1U) * GF_BC, kv_len, tid, GF_THREADS);
+            } else {
+                gf_load_kv(static_cast<const __nv_bfloat16 *>(K_cache),
+                           smem_K, (kv_block + 1U) * GF_BC, kv_len, tid, GF_THREADS);
+                asm volatile("cp.async.commit_group;");
+                asm volatile("cp.async.wait_group 0;");
+            }
             __syncthreads();
         }
     }
@@ -343,15 +371,8 @@ extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
     // === Normalise and store ===
     {
         const unsigned int r0 = pv_warp_m + group_id, r1 = r0 + 8U;
-        float il0, il1;
-        if (warp_id < 2U) {
-            il0 = (l_r0 > 0) ? (1.f / l_r0) : 0.f;
-            il1 = (l_r1 > 0) ? (1.f / l_r1) : 0.f;
-        } else {
-            const float lv0 = smem_ml[r0 * 2U + 1U], lv1 = smem_ml[r1 * 2U + 1U];
-            il0 = (lv0 > 0) ? (1.f / lv0) : 0.f;
-            il1 = (lv1 > 0) ? (1.f / lv1) : 0.f;
-        }
+        const float il0 = (l_r0 > 0.f) ? (1.f / l_r0) : 0.f;
+        const float il1 = (l_r1 > 0.f) ? (1.f / l_r1) : 0.f;
         __nv_bfloat16 *ob = O + (unsigned long long) q_head * head_dim;
         #pragma unroll
         for (int nt = 0; nt < (int) GF_NTILES; nt++) {
@@ -373,4 +394,48 @@ extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
             }
         }
     }
+}
+
+extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_bf16(
+        const __nv_bfloat16 *__restrict__ Q,
+        const __nv_bfloat16 *__restrict__ K_cache,
+        const __nv_bfloat16 *__restrict__ V_cache,
+        __nv_bfloat16 *__restrict__ O,
+        const int *__restrict__ block_table,
+        const unsigned int q_len,
+        const unsigned int kv_len,
+        const unsigned int q_offset,
+        const unsigned int num_q_heads,
+        const unsigned int num_kv_heads,
+        const unsigned int head_dim,
+        const unsigned int cache_block_size,
+        const unsigned int sliding_window,
+        const unsigned int causal_mask_enabled,
+        const float inv_sqrt_d) {
+    if (kv_len == 0U || block_table != nullptr || V_cache != K_cache || num_kv_heads != 1U ||
+        head_dim != GF_HDIM || causal_mask_enabled != 1U || sliding_window != 0U ||
+        cache_block_size != 1U || blockDim.x != GF_THREADS) {
+        return;
+    }
+    gf_dense_causal_fast_impl<false>(
+        Q, K_cache, nullptr, O, q_len, kv_len, q_offset, num_q_heads, head_dim, inv_sqrt_d);
+}
+
+extern "C" __global__ void atlas_glm53_dsa_dense_causal_fast_fp8(
+        const __nv_bfloat16 *__restrict__ Q,
+        const unsigned char *__restrict__ K_cache_fp8,
+        const float *__restrict__ K_scales_f32,
+        __nv_bfloat16 *__restrict__ O,
+        const unsigned int q_len,
+        const unsigned int kv_len,
+        const unsigned int q_offset,
+        const unsigned int num_q_heads,
+        const unsigned int head_dim,
+        const float inv_sqrt_d) {
+    if (kv_len == 0U || K_cache_fp8 == nullptr || K_scales_f32 == nullptr ||
+        head_dim != GF_HDIM || blockDim.x != GF_THREADS) {
+        return;
+    }
+    gf_dense_causal_fast_impl<true>(
+        Q, K_cache_fp8, K_scales_f32, O, q_len, kv_len, q_offset, num_q_heads, head_dim, inv_sqrt_d);
 }

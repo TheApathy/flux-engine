@@ -202,6 +202,19 @@ fn default_dspine_refine_weight() -> f32 {
 }
 
 const ROOT_DSPINE_SECOND_PASS_KEY: &str = "_root_code_bridge_second_pass";
+const ROOT_ALDRISE_DSPARK16_KEY: &str = "_root_aldrise_q4_dspark16";
+
+/// Validated metadata for ALDRISE `Q4-DSpark-16` (`model_type = "aldrise_q4_dspark16"`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct AldriseDSpark16Config {
+    pub draft_vocab_size: usize,
+    pub selector_rank: usize,
+    pub has_fc_hc4: bool,
+    pub use_conv: bool,
+    pub engram_slots: usize,
+    pub engram_slots_56: usize,
+    pub engram_gate_dim: usize,
+}
 
 impl std::fmt::Display for DrafterCheckpointFamily {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -370,6 +383,53 @@ impl DflashConfig {
         self.dflash_config.as_ref().is_some_and(|sub| {
             sub.conv_kernel_size > 1 && sub.selector_rank > 0 && sub.selector_top_k > 0
         })
+    }
+
+    /// True when the checkpoint is an ALDRISE `Q4-DSpark-16` drafter
+    /// (`model_type == "aldrise_q4_dspark16"` or architecture `AldriseQ4DSpark16Model`).
+    #[must_use]
+    pub fn is_aldrise_q4_dspark16(&self) -> bool {
+        self.model_type.as_deref() == Some("aldrise_q4_dspark16")
+            || self
+                .architectures
+                .iter()
+                .any(|name| name == "AldriseQ4DSpark16Model")
+    }
+
+    /// Resolve the validated [`AldriseDSpark16Config`] metadata when this
+    /// checkpoint is an ALDRISE `Q4-DSpark-16` drafter.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the checkpoint declares ALDRISE `Q4-DSpark-16` but
+    /// its normalized metadata block is malformed or missing required geometry.
+    pub fn aldrise_q4_dspark16_config(&self) -> Result<Option<AldriseDSpark16Config>> {
+        if !self.is_aldrise_q4_dspark16() {
+            return Ok(None);
+        }
+        let sub = self.dflash_config.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("ALDRISE Q4-DSpark-16 config is missing normalized dflash_config")
+        })?;
+        let val = sub
+            .unknown_fields
+            .get(ROOT_ALDRISE_DSPARK16_KEY)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "ALDRISE Q4-DSpark-16 config is missing normalized {ROOT_ALDRISE_DSPARK16_KEY}"
+                )
+            })?;
+        let parsed: AldriseDSpark16Config = serde_json::from_value(val.clone())
+            .context("Parsing normalized ALDRISE Q4-DSpark-16 metadata")?;
+        anyhow::ensure!(
+            parsed.draft_vocab_size > 0
+                && parsed.draft_vocab_size <= self.vocab_size
+                && parsed.selector_rank == 256,
+            "ALDRISE Q4-DSpark-16 requires 0 < draft_vocab_size <= vocab_size and selector_rank=256; \
+             got draft_vocab_size={}, selector_rank={}",
+            parsed.draft_vocab_size,
+            parsed.selector_rank,
+        );
+        Ok(Some(parsed))
     }
 
     /// Resolve the checkpoint family from explicit HF declarations.
@@ -992,6 +1052,57 @@ pub struct DflashWeights {
     /// checkpoint declares `dflash_config.selected_prefix_code_bridge` and
     /// passes fail-closed version and zero-terminal checks.
     pub dspine: Option<DspineBridgeWeights>,
+
+    /// Native ALDRISE `Q4-DSpark-16` weights (`fc_hc4`, 32K sub-vocab LM head,
+    /// `sub_ids`, Rank-256 Markov codebooks, and optional Dual-Gated 8-Table
+    /// `WideEngram-56`), present iff `config.is_aldrise_q4_dspark16()`.
+    pub dspark16: Option<AldriseDSpark16Weights>,
+}
+
+/// Dual-Gated 8-Table `WideEngram-56` device weights for ALDRISE `Q4-DSpark-16`.
+#[derive(Debug, Clone)]
+pub struct WideEngram56Weights {
+    /// 8 BF16 embedding tables: `[e3_0, e3_1, e4_0, e4_1, e5_0, e5_1, e6_0, e6_1]`,
+    /// each shaped `[slots_{34|56}, selector_rank]`.
+    pub tables: [DenseWeight; 8],
+    /// `[gate_dim, hidden_size]` BF16 query projection for orders 3..4.
+    pub q_proj: DenseWeight,
+    /// `[gate_dim, hidden_size]` BF16 query projection for orders 5..6.
+    pub q_proj_56: DenseWeight,
+    /// `[gate_dim, selector_rank]` BF16 key projection for orders 3..4.
+    pub k_proj: DenseWeight,
+    /// `[gate_dim, selector_rank]` BF16 key projection for orders 5..6.
+    pub k_proj_56: DenseWeight,
+    /// Host-resolved FP32 gate scalars read from `engram.gate_{scale,bias}{,_56}`.
+    pub gate_scale: f32,
+    pub gate_bias: f32,
+    pub gate_scale_56: f32,
+    pub gate_bias_56: f32,
+    pub slots_34: usize,
+    pub slots_56: usize,
+    pub gate_dim: usize,
+}
+
+/// Loaded device weights for ALDRISE `Q4-DSpark-16`.
+#[derive(Debug, Clone)]
+pub struct AldriseDSpark16Weights {
+    /// Optional `[hidden_size, 4 * hidden_size]` BF16 4-stream HC conditioning projection.
+    pub fc_hc4: Option<DenseWeight>,
+    /// `[draft_vocab_size, hidden_size]` BF16 sub-vocab LM head.
+    pub lm_head: DenseWeight,
+    /// `[draft_vocab_size]` I32 device table mapping sub-vocab index -> full vocab token ID.
+    pub sub_ids: spark_runtime::gpu::DevicePtr,
+    /// `[selector_rank, hidden_size]` BF16 hidden modulator projection.
+    pub sel_hidden_proj: DenseWeight,
+    /// `[vocab_size, selector_rank]` BF16 predecessor codebook.
+    pub sel_pred_cb: DenseWeight,
+    /// `[draft_vocab_size, selector_rank]` BF16 successor codebook.
+    pub sel_succ_cb: DenseWeight,
+    /// Optional 8-table `WideEngram-56` module.
+    pub engram: Option<WideEngram56Weights>,
+    pub draft_vocab_size: usize,
+    pub full_vocab_size: usize,
+    pub selector_rank: usize,
 }
 
 /// Loaded device weights for a DSpine `selected_prefix_bridge.*` checkpoint.
@@ -1189,9 +1300,101 @@ pub fn parse_dflash_config(json: &str) -> Result<DflashConfig> {
         .and_then(|object| object.get("code_bridge_second_pass"))
         .filter(|v| !v.is_null())
         .cloned();
+    let root_dspark16_raw = raw.as_object().cloned();
     let mut config: DflashConfig =
         serde_json::from_value(raw).context("Parsing DFlash drafter config.json")?;
     config.root_block_size_explicit = root_block_size_explicit;
+    if config.is_aldrise_q4_dspark16() {
+        let obj = root_dspark16_raw
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("ALDRISE Q4-DSpark-16 config must be a JSON object"))?;
+        let capture_ids: Vec<usize> = obj
+            .get("target_capture_layer_ids")
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()
+            .context("Parsing ALDRISE Q4-DSpark-16 target_capture_layer_ids")?
+            .ok_or_else(|| {
+                anyhow::anyhow!("ALDRISE Q4-DSpark-16 config missing `target_capture_layer_ids`")
+            })?;
+        anyhow::ensure!(
+            !capture_ids.is_empty() && capture_ids.iter().all(|&id| id >= 1),
+            "ALDRISE Q4-DSpark-16 target_capture_layer_ids={capture_ids:?} must be non-empty and >= 1"
+        );
+        // `target_capture_layer_ids` are the `attn_hc` capture layer indices
+        // (`[20, 24, 28, 32, 36]`); Flux `Qwen4LayerAttnHc` taps `layers[tap + 1].attn_hc`,
+        // so store `capture_id - 1` (`[19, 23, 27, 31, 35]`).
+        let target_layer_ids: Vec<usize> = capture_ids.iter().map(|&id| id - 1).collect();
+        let mask_token_id = config.mask_token_id.ok_or_else(|| {
+            anyhow::anyhow!("ALDRISE Q4-DSpark-16 config missing `mask_token_id`")
+        })?;
+        let draft_vocab_size = config.draft_vocab_size.ok_or_else(|| {
+            anyhow::anyhow!("ALDRISE Q4-DSpark-16 config missing `draft_vocab_size`")
+        })?;
+        let use_conv = obj
+            .get("use_conv")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(true);
+        let has_fc_hc4 = obj
+            .get("has_fc_hc4")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let selector_rank = obj
+            .get("selector_rank")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(256);
+        let engram_slots = obj
+            .get("engram_slots")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(0);
+        let engram_slots_56 = obj
+            .get("engram_slots_56")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(engram_slots);
+        let engram_gate_dim = obj
+            .get("engram_gate_dim")
+            .and_then(serde_json::Value::as_u64)
+            .map(|v| v as usize)
+            .unwrap_or(64);
+        let meta = AldriseDSpark16Config {
+            draft_vocab_size,
+            selector_rank,
+            has_fc_hc4,
+            use_conv,
+            engram_slots,
+            engram_slots_56,
+            engram_gate_dim,
+        };
+        let mut unknown_fields = std::collections::BTreeMap::new();
+        unknown_fields.insert(
+            ROOT_ALDRISE_DSPARK16_KEY.to_string(),
+            serde_json::to_value(&meta).context("Serializing ALDRISE Q4-DSpark-16 metadata")?,
+        );
+        config.dflash_config = Some(DflashSubConfig {
+            block_size: config.root_block_size_explicit.then_some(config.block_size),
+            mask_token_id,
+            target_layer_ids,
+            projector_type: None,
+            enable_confidence_head: None,
+            confidence_head_with_markov: None,
+            fc_layernorm: false,
+            conv_kernel_size: if use_conv { 2 } else { 0 },
+            conv_group_size: if use_conv { 16 } else { 0 },
+            selector_rank,
+            selector_top_k: 16,
+            selector_vocab_size: None,
+            unknown_fields,
+        });
+        if config.layer_types.is_none() && config.sliding_window.is_some() {
+            config.layer_types = Some(vec![
+                "sliding_attention".to_string();
+                config.num_hidden_layers
+            ]);
+        }
+    }
     match (
         config.dflash_config.as_ref(),
         config.mask_token_id,
@@ -1312,6 +1515,9 @@ pub fn load_dflash_weights(
     gpu: &dyn GpuBackend,
     _tp_size: usize,
 ) -> Result<Option<DflashWeights>> {
+    if drafter_config.is_aldrise_q4_dspark16() {
+        return load_aldrise_q4_dspark16_weights(drafter_store, drafter_config, gpu);
+    }
     let Some(admission) = validate_dflash_store(drafter_store, drafter_config)? else {
         tracing::debug!("DFlash drafter store has no `fc.weight` — skipping");
         return Ok(None);
@@ -1630,6 +1836,388 @@ pub fn load_dflash_weights(
         confidence,
         selector,
         dspine,
+        dspark16: None,
+    }))
+}
+
+fn read_store_f32_scalar(
+    store: &WeightStore,
+    name: &str,
+    default_val: f32,
+    gpu: &dyn GpuBackend,
+) -> Result<f32> {
+    if let Some(val) = store.cached_scalar_f32(name) {
+        return Ok(val);
+    }
+    let Ok(tensor) = store.get(name) else {
+        return Ok(default_val);
+    };
+    anyhow::ensure!(
+        tensor.dtype == spark_runtime::weights::WeightDtype::FP32 && tensor.num_elements() == 1,
+        "ALDRISE Q4-DSpark-16 scalar `{name}` expected FP32 [1], got {:?} {:?}",
+        tensor.dtype,
+        tensor.shape
+    );
+    let mut bytes = [0u8; 4];
+    gpu.copy_d2h(tensor.ptr, &mut bytes)
+        .with_context(|| format!("ALDRISE Q4-DSpark-16: read scalar `{name}`"))?;
+    Ok(f32::from_le_bytes(bytes))
+}
+
+fn require_bf16_shape(store: &WeightStore, name: &str, expected: &[usize]) -> Result<DenseWeight> {
+    let tensor = store
+        .get(name)
+        .with_context(|| format!("ALDRISE Q4-DSpark-16: missing required tensor `{name}`"))?;
+    anyhow::ensure!(
+        tensor.dtype == spark_runtime::weights::WeightDtype::BF16,
+        "ALDRISE Q4-DSpark-16 tensor `{name}` expected BF16, got {:?}",
+        tensor.dtype
+    );
+    anyhow::ensure!(
+        tensor.shape == expected,
+        "ALDRISE Q4-DSpark-16 tensor `{name}` expected shape {:?}, got {:?}",
+        expected,
+        tensor.shape
+    );
+    Ok(DenseWeight { weight: tensor.ptr })
+}
+
+fn load_aldrise_q4_dspark16_weights(
+    drafter_store: &WeightStore,
+    drafter_config: &DflashConfig,
+    gpu: &dyn GpuBackend,
+) -> Result<Option<DflashWeights>> {
+    if !store_has_dflash_weights(drafter_store) {
+        return Ok(None);
+    }
+    let meta = drafter_config
+        .aldrise_q4_dspark16_config()?
+        .ok_or_else(|| anyhow::anyhow!("ALDRISE Q4-DSpark-16 config missing metadata"))?;
+    let sub = drafter_config
+        .dflash_config
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("ALDRISE Q4-DSpark-16 missing dflash_config"))?;
+    let prefix = if drafter_store.contains("fc.weight") {
+        ""
+    } else {
+        "model."
+    };
+
+    let h = drafter_config.hidden_size;
+    let inter = drafter_config.intermediate_size;
+    let q_out = drafter_config.num_attention_heads * drafter_config.head_dim;
+    let kv_out = drafter_config.num_key_value_heads * drafter_config.head_dim;
+    let hd = drafter_config.head_dim;
+    let target_stack = sub.target_layer_ids.len() * h;
+    let v_full = drafter_config.vocab_size;
+    let v_sub = meta.draft_vocab_size;
+    let rank = meta.selector_rank;
+
+    let fc = require_bf16_shape(
+        drafter_store,
+        &format!("{prefix}fc.weight"),
+        &[h, target_stack],
+    )?;
+    let fc_shape = [h, target_stack];
+    let fc_hc4 = if meta.has_fc_hc4 || drafter_store.contains(&format!("{prefix}fc_hc4.weight")) {
+        Some(require_bf16_shape(
+            drafter_store,
+            &format!("{prefix}fc_hc4.weight"),
+            &[h, 4 * h],
+        )?)
+    } else {
+        None
+    };
+    let hidden_norm =
+        require_bf16_shape(drafter_store, &format!("{prefix}hidden_norm.weight"), &[h])?;
+    let norm = require_bf16_shape(drafter_store, &format!("{prefix}norm.weight"), &[h])?;
+
+    let conv_kernel = sub.conv_kernel_size;
+    let conv_group = sub.conv_group_size;
+    let groups = if meta.use_conv {
+        anyhow::ensure!(
+            conv_kernel == 2 && conv_group > 0 && h.is_multiple_of(conv_group),
+            "ALDRISE Q4-DSpark-16 invalid conv geometry: kernel={conv_kernel}, group={conv_group}, h={h}"
+        );
+        h / conv_group
+    } else {
+        0
+    };
+    let dyn_rows = 2 * conv_kernel * groups;
+
+    let mut layers = Vec::with_capacity(drafter_config.num_hidden_layers);
+    for i in 0..drafter_config.num_hidden_layers {
+        let lp = format!("{prefix}layers.{i}");
+        let attention_conv = if meta.use_conv {
+            Some(DflashConvWeights {
+                base_kernel: require_bf16_shape(
+                    drafter_store,
+                    &format!("{lp}.attention_conv.base_kernel"),
+                    &[2, conv_kernel, h],
+                )?,
+                kernel_projection: require_bf16_shape(
+                    drafter_store,
+                    &format!("{lp}.attention_conv.kernel_projection.weight"),
+                    &[dyn_rows, h],
+                )?,
+                kernel_size: conv_kernel,
+                groups,
+                group_size: conv_group,
+            })
+        } else {
+            None
+        };
+        let mlp_conv = if meta.use_conv {
+            Some(DflashConvWeights {
+                base_kernel: require_bf16_shape(
+                    drafter_store,
+                    &format!("{lp}.mlp_conv.base_kernel"),
+                    &[2, conv_kernel, h],
+                )?,
+                kernel_projection: require_bf16_shape(
+                    drafter_store,
+                    &format!("{lp}.mlp_conv.kernel_projection.weight"),
+                    &[dyn_rows, h],
+                )?,
+                kernel_size: conv_kernel,
+                groups,
+                group_size: conv_group,
+            })
+        } else {
+            None
+        };
+        let projections = DflashLayerProjections::Bf16 {
+            q_proj: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.self_attn.q_proj.weight"),
+                &[q_out, h],
+            )?,
+            k_proj: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.self_attn.k_proj.weight"),
+                &[kv_out, h],
+            )?,
+            v_proj: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.self_attn.v_proj.weight"),
+                &[kv_out, h],
+            )?,
+            o_proj: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.self_attn.o_proj.weight"),
+                &[h, q_out],
+            )?,
+            gate_proj: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.mlp.gate_proj.weight"),
+                &[inter, h],
+            )?,
+            up_proj: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.mlp.up_proj.weight"),
+                &[inter, h],
+            )?,
+            down_proj: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.mlp.down_proj.weight"),
+                &[h, inter],
+            )?,
+        };
+        layers.push(DflashLayerWeights {
+            input_layernorm: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.input_layernorm.weight"),
+                &[h],
+            )?,
+            post_attention_layernorm: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.post_attention_layernorm.weight"),
+                &[h],
+            )?,
+            q_norm: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.self_attn.q_norm.weight"),
+                &[hd],
+            )?,
+            k_norm: require_bf16_shape(
+                drafter_store,
+                &format!("{lp}.self_attn.k_norm.weight"),
+                &[hd],
+            )?,
+            projections,
+            attention_conv,
+            mlp_conv,
+        });
+    }
+
+    let lm_head = require_bf16_shape(
+        drafter_store,
+        &format!("{prefix}lm_head.weight"),
+        &[v_sub, h],
+    )?;
+    let sub_ids_tensor = drafter_store
+        .get(&format!("{prefix}sub_ids"))
+        .context("ALDRISE Q4-DSpark-16: missing required tensor `sub_ids`")?;
+    anyhow::ensure!(
+        sub_ids_tensor.shape == [v_sub] && sub_ids_tensor.dtype.byte_size() == 4,
+        "ALDRISE Q4-DSpark-16 tensor `sub_ids` expected 4-byte [{}], got {:?} {:?}",
+        v_sub,
+        sub_ids_tensor.dtype,
+        sub_ids_tensor.shape
+    );
+    let sel_hidden_proj = require_bf16_shape(
+        drafter_store,
+        &format!("{prefix}sel_hidden_proj.weight"),
+        &[rank, h],
+    )?;
+    let sel_pred_cb = require_bf16_shape(
+        drafter_store,
+        &format!("{prefix}sel_pred_cb.weight"),
+        &[v_full, rank],
+    )?;
+    let sel_succ_cb = require_bf16_shape(
+        drafter_store,
+        &format!("{prefix}sel_succ_cb.weight"),
+        &[v_sub, rank],
+    )?;
+
+    let eng_names = [
+        "engram.e3_0.weight",
+        "engram.e3_1.weight",
+        "engram.e4_0.weight",
+        "engram.e4_1.weight",
+        "engram.e5_0.weight",
+        "engram.e5_1.weight",
+        "engram.e6_0.weight",
+        "engram.e6_1.weight",
+    ];
+    let engram = if drafter_store.contains(&format!("{prefix}{}", eng_names[0])) {
+        let slots_34 = drafter_store
+            .get(&format!("{prefix}{}", eng_names[0]))?
+            .shape[0];
+        let slots_56 = drafter_store
+            .get(&format!("{prefix}{}", eng_names[4]))?
+            .shape[0];
+        anyhow::ensure!(
+            slots_34.is_power_of_two() && slots_56.is_power_of_two(),
+            "ALDRISE Q4-DSpark-16 engram slot counts must be powers of two (got {slots_34}/{slots_56})"
+        );
+        let mut tables = [DenseWeight {
+            weight: spark_runtime::gpu::DevicePtr::NULL,
+        }; 8];
+        for (idx, name) in eng_names.iter().enumerate() {
+            let slots = if idx < 4 { slots_34 } else { slots_56 };
+            tables[idx] =
+                require_bf16_shape(drafter_store, &format!("{prefix}{name}"), &[slots, rank])?;
+        }
+        let q_proj_t = drafter_store
+            .get(&format!("{prefix}engram.q_proj.weight"))
+            .context("ALDRISE Q4-DSpark-16: missing `engram.q_proj.weight`")?;
+        let gate_dim = q_proj_t.shape.first().copied().unwrap_or(0);
+        anyhow::ensure!(
+            gate_dim == 64,
+            "ALDRISE Q4-DSpark-16 WideEngram-56 requires engram_gate_dim=64, got {gate_dim}"
+        );
+        let q_proj = require_bf16_shape(
+            drafter_store,
+            &format!("{prefix}engram.q_proj.weight"),
+            &[gate_dim, h],
+        )?;
+        let q_proj_56 = require_bf16_shape(
+            drafter_store,
+            &format!("{prefix}engram.q_proj_56.weight"),
+            &[gate_dim, h],
+        )?;
+        let k_proj = require_bf16_shape(
+            drafter_store,
+            &format!("{prefix}engram.k_proj.weight"),
+            &[gate_dim, rank],
+        )?;
+        let k_proj_56 = require_bf16_shape(
+            drafter_store,
+            &format!("{prefix}engram.k_proj_56.weight"),
+            &[gate_dim, rank],
+        )?;
+        let gate_scale = read_store_f32_scalar(
+            drafter_store,
+            &format!("{prefix}engram.gate_scale"),
+            4.0,
+            gpu,
+        )?;
+        let gate_bias = read_store_f32_scalar(
+            drafter_store,
+            &format!("{prefix}engram.gate_bias"),
+            0.0,
+            gpu,
+        )?;
+        let gate_scale_56 = read_store_f32_scalar(
+            drafter_store,
+            &format!("{prefix}engram.gate_scale_56"),
+            4.0,
+            gpu,
+        )?;
+        let gate_bias_56 = read_store_f32_scalar(
+            drafter_store,
+            &format!("{prefix}engram.gate_bias_56"),
+            0.0,
+            gpu,
+        )?;
+        Some(WideEngram56Weights {
+            tables,
+            q_proj,
+            q_proj_56,
+            k_proj,
+            k_proj_56,
+            gate_scale,
+            gate_bias,
+            gate_scale_56,
+            gate_bias_56,
+            slots_34,
+            slots_56,
+            gate_dim,
+        })
+    } else {
+        None
+    };
+
+    tracing::info!(
+        "ALDRISE Q4-DSpark-16 weights loaded: {} layers, hidden={}, vocab={} (sub={}), \
+         block_size={}, target_layers={:?}, fc_hc4={}, engram56={}, rank={}",
+        layers.len(),
+        h,
+        v_full,
+        v_sub,
+        drafter_config.resolved_block_size(),
+        sub.target_layer_ids,
+        fc_hc4.is_some(),
+        engram.is_some(),
+        rank,
+    );
+
+    Ok(Some(DflashWeights {
+        config: drafter_config.clone(),
+        fc,
+        fc_shape,
+        hidden_norm,
+        norm,
+        layers,
+        draft_id_to_target_id: None,
+        markov: None,
+        confidence: None,
+        selector: None,
+        dspine: None,
+        dspark16: Some(AldriseDSpark16Weights {
+            fc_hc4,
+            lm_head,
+            sub_ids: sub_ids_tensor.ptr,
+            sel_hidden_proj,
+            sel_pred_cb,
+            sel_succ_cb,
+            engram,
+            draft_vocab_size: v_sub,
+            full_vocab_size: drafter_config.vocab_size,
+            selector_rank: rank,
+        }),
     }))
 }
 

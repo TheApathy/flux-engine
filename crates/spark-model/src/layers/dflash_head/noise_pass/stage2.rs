@@ -44,6 +44,41 @@ impl BlockDiffusionDraftHead {
                 stream,
             )
         } else {
+            let (tile_m, coalesced_k) = if m <= 16 {
+                (16u32, self.kernels.fp8_gemm_coalesced_m16)
+            } else if m <= 32 {
+                (32u32, self.kernels.fp8_gemm_coalesced_m32)
+            } else if m <= 64 {
+                (64u32, self.kernels.fp8_gemm_coalesced_m64)
+            } else {
+                (128u32, self.kernels.fp8_gemm_coalesced_m128)
+            };
+            if m >= 2
+                && coalesced_k.0 != 0
+                && k > 0
+                && k.is_multiple_of(64)
+                && input.0.is_multiple_of(16)
+                && weight.weight.0.is_multiple_of(16)
+                && weight.row_scale.0.is_multiple_of(4)
+                && output.0.is_multiple_of(2)
+            {
+                static FP8_COALESCED_LOGGED: std::sync::Once = std::sync::Once::new();
+                FP8_COALESCED_LOGGED.call_once(|| {
+                    tracing::info!(m, n, k, tile_m, "DFLASH_FP8_COALESCED_ENGAGED");
+                });
+                return ops::fp8_gemm_coalesced_rowscale(
+                    gpu,
+                    coalesced_k,
+                    tile_m,
+                    input,
+                    weight,
+                    output,
+                    m,
+                    n,
+                    k,
+                    stream,
+                );
+            }
             ops::fp8_gemm_dflash_rowscale(
                 gpu,
                 self.kernels.fp8_gemm_dflash,
@@ -173,23 +208,42 @@ impl BlockDiffusionDraftHead {
             {
                 let dyn_width = (2 * conv.kernel_size * conv.groups) as u32;
                 if !warmed_conv_widths.contains(&dyn_width) {
-                    if bf16_proj_cublas_aligned(
-                        self.scratch.norm_buf,
-                        conv.kernel_projection.weight,
-                        self.scratch.conv_dyn,
-                        m_layer,
-                        dyn_width,
-                        h,
-                    ) {
-                        crate::layers::ops::cublas_bf16_proj_dense(
-                            self.scratch.norm_buf,
-                            &conv.kernel_projection,
-                            self.scratch.conv_dyn,
-                            m_layer,
-                            dyn_width,
-                            h,
-                            stream,
-                        )?;
+                    let u_2p = if self.dspark16.is_some() {
+                        let u_cfg = super::super::dspark16::dspark16_2pass_unmask_count();
+                        if u_cfg > 0 && (m_out as usize) > u_cfg {
+                            u_cfg.min(3).min(m_out as usize - 1) as u32
+                        } else {
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    let warm_ms: [u32; 2] = if u_2p > 0 {
+                        [m_layer, u_2p + 1]
+                    } else {
+                        [m_layer, 0]
+                    };
+                    for warm_m in warm_ms {
+                        if warm_m > 0
+                            && bf16_proj_cublas_aligned(
+                                self.scratch.norm_buf,
+                                conv.kernel_projection.weight,
+                                self.scratch.conv_dyn,
+                                warm_m,
+                                dyn_width,
+                                h,
+                            )
+                        {
+                            crate::layers::ops::cublas_bf16_proj_dense(
+                                self.scratch.norm_buf,
+                                &conv.kernel_projection,
+                                self.scratch.conv_dyn,
+                                warm_m,
+                                dyn_width,
+                                h,
+                                stream,
+                            )?;
+                        }
                     }
                     warmed_conv_widths.push(dyn_width);
                 }
@@ -214,6 +268,45 @@ impl BlockDiffusionDraftHead {
                     h,
                     stream,
                 )?;
+            }
+        }
+        if let Some(ds) = &self.dspark16
+            && ds.lm_head_fp8.is_none()
+            && ds.lm_head_nvfp4.is_none()
+        {
+            let v_sub = ds.draft_vocab_size as u32;
+            let u_cfg = super::super::dspark16::dspark16_2pass_unmask_count();
+            let u_2p = if u_cfg > 0 && (m_out as usize) > u_cfg {
+                u_cfg.min(3).min(m_out as usize - 1) as u32
+            } else {
+                0
+            };
+            let warm_ms: [u32; 3] = if u_2p > 0 {
+                [m_out, u_2p, m_out - u_2p]
+            } else {
+                [m_out, 0, 0]
+            };
+            for warm_m in warm_ms {
+                if warm_m > 0
+                    && bf16_proj_cublas_aligned(
+                        self.scratch.norm_buf,
+                        ds.lm_head_bf16.weight,
+                        ds.base_logits_bf16,
+                        warm_m,
+                        v_sub,
+                        h,
+                    )
+                {
+                    crate::layers::ops::cublas_bf16_proj_dense(
+                        self.scratch.norm_buf,
+                        &ds.lm_head_bf16,
+                        ds.base_logits_bf16,
+                        warm_m,
+                        v_sub,
+                        h,
+                        stream,
+                    )?;
+                }
             }
         }
         if let Some((logits_out, lm_vocab)) = bf16_lm_head_fallback
@@ -337,8 +430,114 @@ impl BlockDiffusionDraftHead {
         let noise_positions_dev = meta_dev.offset(DflashNoiseGraphMeta::NOISE_POSITIONS_OFFSET);
         let swa_on = noise_graph_swa_enabled();
 
+        let run_backbone = |b_len: u32| -> Result<()> {
+            for (layer_idx, layer) in self.layers.iter().enumerate() {
+                let layer_window = if swa_on {
+                    self.layer_window_sizes.get(layer_idx).copied().unwrap_or(0)
+                } else {
+                    0
+                };
+                let layer_causal = if swa_on {
+                    self.layer_causal.get(layer_idx).copied().unwrap_or(false)
+                } else {
+                    false
+                };
+                let layer_ctx_attn = match ctx_attn_dispatch {
+                    Stage2CtxAttnDispatch::Linear { kernel, split_kv } => {
+                        Stage2LayerCtxAttn::Linear {
+                            kernel,
+                            ctx_k: dstate.ctx_k_cache[layer_idx],
+                            ctx_v: dstate.ctx_v_cache[layer_idx],
+                            eff_ctx_dev,
+                            split_kv,
+                        }
+                    }
+                    Stage2CtxAttnDispatch::CircularRingH128 {
+                        kernel,
+                        ring_meta,
+                        ring_cap,
+                        split_kv,
+                    } => Stage2LayerCtxAttn::CircularRingH128 {
+                        kernel,
+                        k_ctx_ptr_dev: ring_meta.layer_k_ptr(layer_idx),
+                        v_ctx_ptr_dev: ring_meta.layer_v_ptr(layer_idx),
+                        eff_ctx_dev,
+                        ring_start_dev: ring_meta.ring_start_dev,
+                        ring_cap,
+                        split_kv,
+                    },
+                };
+                match layer {
+                    DflashLayerQuantWeights::Bf16(l) => self.stage2_layer_bf16(
+                        l,
+                        layer_ctx_attn,
+                        noise_positions_dev,
+                        b_len,
+                        h,
+                        q_dim,
+                        kv_dim,
+                        inter,
+                        inv_sqrt_d,
+                        layer_causal,
+                        layer_window,
+                        gpu,
+                        stream,
+                    )?,
+                    DflashLayerQuantWeights::Fp8(l) => self.stage2_layer_fp8(
+                        l,
+                        layer_ctx_attn,
+                        noise_positions_dev,
+                        b_len,
+                        h,
+                        q_dim,
+                        kv_dim,
+                        inter,
+                        inv_sqrt_d,
+                        layer_causal,
+                        layer_window,
+                        gpu,
+                        stream,
+                    )?,
+                    DflashLayerQuantWeights::Nvfp4(l) => self.stage2_layer_nvfp4(
+                        l,
+                        layer_ctx_attn,
+                        noise_positions_dev,
+                        b_len,
+                        h,
+                        q_dim,
+                        kv_dim,
+                        inter,
+                        inv_sqrt_d,
+                        layer_causal,
+                        layer_window,
+                        gpu,
+                        stream,
+                    )?,
+                }
+            }
+            Ok(())
+        };
+
+        let u_2p_cfg = super::super::dspark16::dspark16_2pass_unmask_count();
+        let do_dspark16_2pass = self.dspark16.is_some()
+            && u_2p_cfg > 0
+            && gamma_eff > u_2p_cfg
+            && row_layout.output_start == 1
+            && swa_on
+            && self.layer_causal.first().copied().unwrap_or(false);
+        let u_2p = if do_dspark16_2pass {
+            u_2p_cfg.min(3).min(gamma_eff - 1)
+        } else {
+            0
+        };
+        let bs_p1 = if do_dspark16_2pass {
+            (u_2p + 1) as u32
+        } else {
+            m_rows
+        };
+
         // 1. Noise embeddings at offset 0 of `stream_buf`:
-        //    row 0 = embed[meta.last_token], rows 1..m_rows = embed[mask_id].
+        //    row 0 = embed[meta.last_token], rows 1..bs_p1 = embed[mask_id].
         ops::batched_embed(
             gpu,
             self.kernels.batched_embed,
@@ -349,107 +548,144 @@ impl BlockDiffusionDraftHead {
             h,
             stream,
         )?;
-        if m_rows > 1 {
+        if bs_p1 > 1 {
             ops::batched_embed(
                 gpu,
                 self.kernels.batched_embed,
                 mask_dev,
                 self.embed_tokens_shared,
                 self.scratch.stream_buf.offset(self.hidden_size * bf16),
-                m_rows - 1,
+                bs_p1 - 1,
                 h,
                 stream,
             )?;
         }
 
-        // 2. Fixed-shape m_rows drafter layers with split-KV attention.
-        for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let layer_window = if swa_on {
-                self.layer_window_sizes.get(layer_idx).copied().unwrap_or(0)
-            } else {
-                0
-            };
-            let layer_causal = if swa_on {
-                self.layer_causal.get(layer_idx).copied().unwrap_or(false)
-            } else {
-                false
-            };
-            let layer_ctx_attn = match ctx_attn_dispatch {
-                Stage2CtxAttnDispatch::Linear { kernel, split_kv } => Stage2LayerCtxAttn::Linear {
-                    kernel,
-                    ctx_k: dstate.ctx_k_cache[layer_idx],
-                    ctx_v: dstate.ctx_v_cache[layer_idx],
-                    eff_ctx_dev,
-                    split_kv,
-                },
-                Stage2CtxAttnDispatch::CircularRingH128 {
-                    kernel,
-                    ring_meta,
-                    ring_cap,
-                    split_kv,
-                } => Stage2LayerCtxAttn::CircularRingH128 {
-                    kernel,
-                    k_ctx_ptr_dev: ring_meta.layer_k_ptr(layer_idx),
-                    v_ctx_ptr_dev: ring_meta.layer_v_ptr(layer_idx),
-                    eff_ctx_dev,
-                    ring_start_dev: ring_meta.ring_start_dev,
-                    ring_cap,
-                    split_kv,
-                },
-            };
-            match layer {
-                DflashLayerQuantWeights::Bf16(l) => self.stage2_layer_bf16(
-                    l,
-                    layer_ctx_attn,
-                    noise_positions_dev,
-                    m_rows,
-                    h,
-                    q_dim,
-                    kv_dim,
-                    inter,
-                    inv_sqrt_d,
-                    layer_causal,
-                    layer_window,
-                    gpu,
-                    stream,
-                )?,
-                DflashLayerQuantWeights::Fp8(l) => self.stage2_layer_fp8(
-                    l,
-                    layer_ctx_attn,
-                    noise_positions_dev,
-                    m_rows,
-                    h,
-                    q_dim,
-                    kv_dim,
-                    inter,
-                    inv_sqrt_d,
-                    layer_causal,
-                    layer_window,
-                    gpu,
-                    stream,
-                )?,
-                DflashLayerQuantWeights::Nvfp4(l) => self.stage2_layer_nvfp4(
-                    l,
-                    layer_ctx_attn,
-                    noise_positions_dev,
-                    m_rows,
-                    h,
-                    q_dim,
-                    kv_dim,
-                    inter,
-                    inv_sqrt_d,
-                    layer_causal,
-                    layer_window,
-                    gpu,
-                    stream,
-                )?,
-            }
-        }
+        // 2. Fixed-shape drafter layers with split-KV attention (Pass 1 or full single pass).
+        run_backbone(bs_p1)?;
 
         // 3. Final RMSNorm + LM head over compact noise output slice.
         let output_byte_offset = row_layout.output_start * self.hidden_size * bf16;
         let stream_noise = self.scratch.stream_buf.offset(output_byte_offset);
         let norm_noise = self.scratch.norm_buf.offset(output_byte_offset);
+        if self.dspark16.is_some() {
+            let ds_gumbel = Some(super::super::dspark16::Dspark16GumbelPtrs {
+                seeds: gumbel_ptrs.seeds,
+                step0_pos: gumbel_ptrs.step0_pos,
+                temps: gumbel_ptrs.temps,
+                top_ks: gumbel_ptrs.top_ks,
+                top_ps: gumbel_ptrs.top_ps,
+                min_ps: gumbel_ptrs.min_ps,
+            });
+            if do_dspark16_2pass {
+                static LOG_2PASS: std::sync::Once = std::sync::Once::new();
+                LOG_2PASS.call_once(|| {
+                    tracing::info!(
+                        u_2p,
+                        bs_p1,
+                        m_rows,
+                        gamma_eff,
+                        "DSPARK16_2PASS_DENOISE_ENGAGED"
+                    );
+                });
+                // Pass 1 head: slots [0..u_2p)
+                ops::rms_norm(
+                    gpu,
+                    self.kernels.rms_norm,
+                    stream_noise,
+                    &self.norm,
+                    norm_noise,
+                    u_2p as u32,
+                    h,
+                    self.rms_norm_eps,
+                    stream,
+                )?;
+                self.dspark16_run_head_range(
+                    gpu,
+                    norm_noise,
+                    1,
+                    0,
+                    u_2p,
+                    gamma_eff,
+                    self.scratch.draft_tokens_dev,
+                    self.scratch.batch_out_probs,
+                    ds_gumbel,
+                    stream,
+                )?;
+                // Unmask Pass-1 tokens [0..u_2p) into [anchor, tok0..tok_{u-1}, mask...] and shift d_hist_cur
+                let pass2_tok_ids = self.dspark16_prep_pass2_tokens(
+                    gpu,
+                    last_token_dev,
+                    self.scratch.draft_tokens_dev,
+                    mask_dev,
+                    m_rows as usize,
+                    u_2p,
+                    stream,
+                )?;
+                // Pass 2 backbone on full `m_rows` conditioned on unmasked prefix
+                ops::batched_embed(
+                    gpu,
+                    self.kernels.batched_embed,
+                    pass2_tok_ids,
+                    self.embed_tokens_shared,
+                    self.scratch.stream_buf,
+                    m_rows,
+                    h,
+                    stream,
+                )?;
+                run_backbone(m_rows)?;
+                // Pass 2 head: slots [u_2p..gamma_eff)
+                let p2_row_off = (row_layout.output_start + u_2p) * self.hidden_size * bf16;
+                let stream_p2 = self.scratch.stream_buf.offset(p2_row_off);
+                let norm_p2 = self.scratch.norm_buf.offset(p2_row_off);
+                ops::rms_norm(
+                    gpu,
+                    self.kernels.rms_norm,
+                    stream_p2,
+                    &self.norm,
+                    norm_p2,
+                    (gamma_eff - u_2p) as u32,
+                    h,
+                    self.rms_norm_eps,
+                    stream,
+                )?;
+                self.dspark16_run_head_range(
+                    gpu,
+                    norm_p2,
+                    1,
+                    u_2p,
+                    gamma_eff,
+                    gamma_eff,
+                    self.scratch.draft_tokens_dev,
+                    self.scratch.batch_out_probs,
+                    ds_gumbel,
+                    stream,
+                )?;
+            } else {
+                ops::rms_norm(
+                    gpu,
+                    self.kernels.rms_norm,
+                    stream_noise,
+                    &self.norm,
+                    norm_noise,
+                    gamma_eff as u32,
+                    h,
+                    self.rms_norm_eps,
+                    stream,
+                )?;
+                self.dspark16_run_head(
+                    gpu,
+                    norm_noise,
+                    1,
+                    gamma_eff,
+                    self.scratch.draft_tokens_dev,
+                    self.scratch.batch_out_probs,
+                    ds_gumbel,
+                    stream,
+                )?;
+            }
+            return Ok(());
+        }
         let lm_head_input_norm = match lm_head_path {
             LmHeadPath::Fp8 => {
                 &self
@@ -471,7 +707,10 @@ impl BlockDiffusionDraftHead {
             self.rms_norm_eps,
             stream,
         )?;
-        let lm_vocab = self.target_vocab_size.min(self.vocab_size) as u32;
+        let hot_lm_head = self.active_hot_vocab_lm_head(lm_head_path);
+        let lm_vocab = hot_lm_head
+            .map(|hot| hot.vocab)
+            .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size) as u32);
         match lm_head_path {
             LmHeadPath::Nvfp4 => {
                 self.launch_nvfp4_lm_head(
@@ -502,20 +741,32 @@ impl BlockDiffusionDraftHead {
                 )?;
             }
             LmHeadPath::Bf16 => {
-                self.launch_lm_head_bf16_or_shared_nvfp4_exact(
-                    gpu,
-                    norm_noise,
-                    self.scratch.logits,
-                    gamma_eff,
-                    lm_vocab,
-                    h,
-                    if prefer_tc_lm_head {
-                        LmHeadNvfp4Mode::CoalescedTc
-                    } else {
-                        LmHeadNvfp4Mode::Exact
-                    },
-                    stream,
-                )?;
+                if let Some(hot) = hot_lm_head {
+                    self.launch_hot_vocab_nvfp4_lm_head(
+                        gpu,
+                        norm_noise,
+                        self.scratch.logits,
+                        gamma_eff,
+                        &hot,
+                        h,
+                        stream,
+                    )?;
+                } else {
+                    self.launch_lm_head_bf16_or_shared_nvfp4_exact(
+                        gpu,
+                        norm_noise,
+                        self.scratch.logits,
+                        gamma_eff,
+                        lm_vocab,
+                        h,
+                        if prefer_tc_lm_head {
+                            LmHeadNvfp4Mode::CoalescedTc
+                        } else {
+                            LmHeadNvfp4Mode::Exact
+                        },
+                        stream,
+                    )?;
+                }
             }
         }
         if lm_head_path.restores_unscaled_norm_for_selector(self.selector.is_some()) {
@@ -534,7 +785,9 @@ impl BlockDiffusionDraftHead {
 
         // 4. Tail: selector topk + hidden_projection (+ graphed walk when
         //    available), device-pointer Markov, or per-row argmax.
-        let lm_stride = self.target_vocab_size.min(self.vocab_size);
+        let lm_stride = hot_lm_head
+            .map(|hot| hot.vocab as usize)
+            .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size));
         if let Some(sel) = &self.selector {
             if use_radix_topk {
                 let (num_rows, vocab_u32, k_u32) = validate_selector_shortlist(
@@ -571,6 +824,19 @@ impl BlockDiffusionDraftHead {
                     layout.num_rows,
                     layout.vocab,
                     layout.k as u32,
+                    stream,
+                )?;
+            }
+            if let Some(hot) = hot_lm_head {
+                let remap_count = u32::try_from(gamma_eff.saturating_mul(shortlist_k))
+                    .map_err(|_| anyhow::anyhow!("hot-vocab remap count exceeds u32"))?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    self.scratch.topk_tokens_dev,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
                     stream,
                 )?;
             }
@@ -710,6 +976,19 @@ impl BlockDiffusionDraftHead {
             self.enqueue_markov_sequential_dev(gpu, stream, last_token_dev, gamma_eff)?;
         } else if self.selector.is_none() {
             self.launch_argmax_rows_or_loop(gpu, gamma_eff, lm_stride, stream)?;
+            if let Some(hot) = hot_lm_head {
+                let remap_count = u32::try_from(gamma_eff)
+                    .map_err(|_| anyhow::anyhow!("hot-vocab argmax remap count exceeds u32"))?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    self.scratch.draft_tokens_dev,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
+                    stream,
+                )?;
+            }
         }
         Ok(())
     }

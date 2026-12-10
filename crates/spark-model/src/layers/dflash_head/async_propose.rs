@@ -856,6 +856,7 @@ impl BlockDiffusionDraftHead {
         use crate::layers::ops;
 
         if !(dflash_early_stage1_enabled() || dflash_opt_branch0_enabled())
+            || self.has_dspark16_fc_hc4()
             || self.scratch.early_stage1_fc.is_null()
             || dflash_hidden_save.is_null()
             || capture_done_event == 0
@@ -923,10 +924,11 @@ impl BlockDiffusionDraftHead {
                             target_hidden_dim as u32,
                             pstream,
                         )?;
-                    } else if self.kernels.fp8_gemm_dflash.0 != 0 {
-                        ops::fp8_gemm_dflash_rowscale(
+                    } else if self.kernels.fp8_gemm_dflash.0 != 0
+                        || self.kernels.fp8_gemm_coalesced_m16.0 != 0
+                    {
+                        self.stage_fp8_project(
                             gpu,
-                            self.kernels.fp8_gemm_dflash,
                             dflash_hidden_save,
                             fc_q,
                             fc_dst,
@@ -1116,7 +1118,7 @@ impl BlockDiffusionDraftHead {
         assumed_last_token: u32,
         budget: DflashDraftBudget,
     ) -> Result<bool> {
-        if !dflash_opt_branch0_enabled() {
+        if !dflash_opt_branch0_enabled() || self.dspark16.is_some() {
             return Ok(false);
         }
         self.stage_opt_branch0_from_device_slot_inner(

@@ -94,6 +94,78 @@ impl Glm53Exl3Model {
         Ok(())
     }
 
+    /// Zero ONLY `slot`'s persistent KDA recurrent/conv state and DSA
+    /// pool-validity / tail-carry buffers without disturbing other active slots.
+    pub(in crate::model::glm53) fn reset_slot(&self, slot: usize) -> Result<()> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 reset slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        if self.max_batch == 1 {
+            return self.reset_sequence();
+        }
+        if let Some(stream) = self.slot_poisoned_stream(slot)? {
+            self.gpu
+                .synchronize(stream)
+                .context("GLM poisoned slot stream must drain before reset")?;
+        }
+        self.bump_slot_generation_and_poison(slot, Some(self.gpu.default_stream()))?;
+        if slot == 0 {
+            self.drain_policy_readback()?;
+            self.retry_prepared_vision()?;
+            self.release_prefill_capture_bank()?;
+            if let Some(runtime) = self
+                .dflash2
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                runtime.reset_context(self.gpu.as_ref())?;
+            }
+            self.dflash2.clear_poison();
+        }
+        let context = &self.plan.context;
+        let batch = u64::from(context.batch);
+        let slot_u64 = u64::try_from(slot)?;
+        const KDA_REC_SLOT_BYTES: u64 = 34 * 64 * 128 * 128 * 4;
+        const KDA_CONV_SLOT_BYTES: u64 = 34 * 3 * 8_192 * 4 * 4;
+        self.gpu.memset(
+            DevicePtr(
+                self.arena.0
+                    + context.kda_recurrent_f32.offset_bytes
+                    + slot_u64 * KDA_REC_SLOT_BYTES,
+            ),
+            0,
+            usize::try_from(KDA_REC_SLOT_BYTES).context("GLM EXL3 reset slot KDA rec span")?,
+        )?;
+        self.gpu.memset(
+            DevicePtr(
+                self.arena.0 + context.kda_conv_f32.offset_bytes + slot_u64 * KDA_CONV_SLOT_BYTES,
+            ),
+            0,
+            usize::try_from(KDA_CONV_SLOT_BYTES).context("GLM EXL3 reset slot KDA conv span")?,
+        )?;
+        for region in [
+            context.dsa_pool_validity,
+            context.dsa_tail_keys,
+            context.dsa_tail_gates,
+            context.dsa_tail_validity,
+        ] {
+            let per_slot = region.payload_bytes / batch;
+            if per_slot > 0 {
+                self.gpu.memset(
+                    DevicePtr(self.arena.0 + region.offset_bytes + slot_u64 * per_slot),
+                    0,
+                    usize::try_from(per_slot).context("GLM EXL3 reset slot DSA span")?,
+                )?;
+            }
+        }
+        self.gpu.synchronize(self.gpu.default_stream())?;
+        self.finish_slot_reset(slot)?;
+        Ok(())
+    }
+
     pub(in crate::model::glm53) fn prepare_vision_images(
         &self,
         images: &[(Vec<f32>, usize, usize)],

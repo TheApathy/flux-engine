@@ -3,8 +3,10 @@
 //! Allocation-free semantic views for the EXL3 target token walk.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
+use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use super::{
     GLM53_EXL3_TARGET_LINEAR_COUNT, GLM53_EXL3_TARGET_RAW_COUNT, Glm53Exl3Linear,
@@ -100,11 +102,36 @@ pub struct Glm53Exl3ExpertWeights {
     pub down: Glm53Exl3Linear,
 }
 
+/// Pluggable routed-expert MoE backend for GLM-5.3-Flash (`288` routed experts, `TOP_K = 8`),
+/// used by Matrix-Gauge `FluxQuant-4` (`fq4_dfloat4_moe_sm121`) and the 45-layer `FP8` KL oracle.
+pub trait Glm53CustomRoutedMoe: Send + Sync {
+    /// Returns `true` when `rows <= 8` decode/verify dispatches are position-free and free of
+    /// host synchronizations (e.g., 100%-resident UMA `Glm53Fq4RoutedMoe`).
+    fn supports_ffn_graphs(&self) -> bool {
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn forward_routed_and_combine(
+        &self,
+        gpu: &dyn GpuBackend,
+        layer: usize,
+        rows: u32,
+        input_bf16: DevicePtr,
+        route_ids_u32: DevicePtr,
+        route_weights_f32: DevicePtr,
+        shared_bf16: DevicePtr,
+        output_bf16: DevicePtr,
+        stream: u64,
+    ) -> Result<()>;
+}
+
 pub struct Glm53Exl3MoeWeights {
     pub router: Glm53Exl3NativeTensor,
     pub expert_bias: Glm53Exl3NativeTensor,
     pub experts: Vec<Glm53Exl3ExpertWeights>,
     pub shared: Glm53Exl3ExpertWeights,
+    pub custom_routed: Option<Arc<dyn Glm53CustomRoutedMoe>>,
 }
 
 impl Glm53Exl3TargetWeights {
@@ -311,6 +338,7 @@ fn moe(
         expert_bias: take_native(native, raw, &format!("{m}.gate.e_score_correction_bias"))?,
         experts,
         shared: expert_triplet(catalog, linears, &format!("{m}.shared_experts"))?,
+        custom_routed: None,
     })
 }
 

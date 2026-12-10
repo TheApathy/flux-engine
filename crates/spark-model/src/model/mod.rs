@@ -48,6 +48,7 @@ pub(crate) mod prefix_snapshot;
 pub mod prompt_logprobs;
 pub(crate) mod proposer_rotary;
 pub mod qwen4_k5_cmulti;
+pub(crate) mod qwen4_lm_head_1bit;
 pub(crate) mod qwen4_mtp_hidden;
 pub(crate) mod qwen4_prefill_engagement;
 pub mod qwen4_target_state_receipt;

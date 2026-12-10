@@ -270,7 +270,14 @@ impl Glm53Exl3Model {
                 self.observe_committed_wide_rows(u32::try_from(rows)?, stream)?;
                 logits
             };
-            final_logits = logits.offset((rows - 1) * VOCAB as usize * 2);
+            let last_row_at_zero = layer_major
+                && rows > 1
+                && std::env::var("ATLAS_GLM53_EXL3_LAST_ROW_HEAD").as_deref() != Ok("0");
+            final_logits = if last_row_at_zero {
+                logits
+            } else {
+                logits.offset((rows - 1) * VOCAB as usize * 2)
+            };
         }
         Ok(final_logits)
     }

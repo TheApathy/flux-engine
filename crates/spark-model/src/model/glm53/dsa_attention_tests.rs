@@ -238,6 +238,7 @@ fn cache(gpu: &dyn GpuBackend, position: u32) -> Glm53DsaCacheSlots {
     let pools = (position / 4) as usize;
     Glm53DsaCacheSlots {
         latent_cache_bf16: at(CAPACITY as usize * 512 * 2),
+        latent_scales_f32: None,
         latent_overlay_bf16: at(512 * 2),
         pool_keys_bf16: at(pools.max(1) * 128 * 2),
         pool_validity_u8: at(pools.max(1)),

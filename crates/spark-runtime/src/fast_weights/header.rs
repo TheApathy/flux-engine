@@ -127,6 +127,8 @@ pub(super) fn parse_header(file: &mut File) -> Result<Vec<TensorMeta>> {
             // weights as I8. Signedness is irrelevant to packed FP4 (nibbles are extracted by bit
             // ops), so it stages as UInt8, as in the D lineage's fast loader.
             "I8" => WeightDtype::UInt8,
+            // Raw 4-byte container (`Q4-DSpark-16` `sub_ids` I32 sub-vocab map).
+            "I32" => WeightDtype::FP32,
             other => bail!("Unsupported safetensors dtype '{other}' for tensor {name}"),
         };
         let shape: Vec<usize> = info["shape"]

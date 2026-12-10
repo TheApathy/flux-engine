@@ -103,8 +103,9 @@ pub(in super::super) fn resolve_dflash2_selector_topk(
     (base_k, has_topk_radix, k32_selector_ready)
 }
 
-/// Per-slot row stride in the shared GPU `(q_cand_ids, q_probs)` buffer (`slot_idx * 8`).
-pub(in super::super) const REJECTION_SLOT_STRIDE: usize = 8;
+/// Per-slot row stride in the shared GPU `(q_cand_ids, q_probs)` buffer (`slot_idx * 16`),
+/// covering variable-K / Dual-SAM speculative verify up to `gamma <= 15` (`K <= 16`).
+pub(in super::super) const REJECTION_SLOT_STRIDE: usize = 16;
 
 /// Resolve `(shortlist_k, use_radix_topk)` for maximal-coupling rejection
 /// sampling (`dflash2_selector_walk_probabilistic_batched`), clamping
@@ -136,7 +137,7 @@ pub(in super::super) fn resolve_rejection_shortlist_k(
 /// Resolve per-sequence `(staged_spec, q_row_base, valid_q_record)` for
 /// maximal-coupling rejection sampling:
 /// - Scales active draft temperatures by `(spec.temperature * temp_scale).max(GUMBEL_MIN_TEMPERATURE)`.
-/// - Validates `slot_idx` and `slot_idx * 8 + gamma_eff <= shared_q_row_cap` with `1 <= gamma_eff <= 8`.
+/// - Validates `slot_idx` and `slot_idx * 16 + gamma_eff <= shared_q_row_cap` with `1 <= gamma_eff <= 16`.
 /// - Returns `(None, 0, None)` whenever the sequence is greedy/inactive or the
 ///   slot/gamma bounds do not fit, so the kernel runs exact greedy (`temp = 0.0`)
 ///   and `last_rejection_q` is not marked valid.
@@ -787,7 +788,7 @@ pub(in super::super) fn noise_graph_attn_kgamma_disable_o() -> bool {
 /// (`5x {k_proj, v_proj, k_norm, rope}` bucketed by `new_ctx_count in 1..=8`).
 /// Default ON unless `"0"` / `"off"` / `"false"`.
 const DFLASH_STAGE1_GRAPH_ENV: &str = "ATLAS_DFLASH_STAGE1_GRAPH";
-pub(in super::super) const STAGE1_GRAPH_MAX_ROWS: usize = 8;
+pub(in super::super) const STAGE1_GRAPH_MAX_ROWS: usize = 16;
 
 #[must_use]
 pub(in super::super) fn parse_dflash_stage1_graph_enabled(raw: Option<&str>) -> bool {

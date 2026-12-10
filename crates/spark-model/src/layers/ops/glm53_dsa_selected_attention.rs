@@ -184,6 +184,12 @@ pub struct Glm53DsaSelectedAttentionKernel {
     attention: KernelHandle,
     rows_attention: KernelHandle,
     dense_causal: KernelHandle,
+    dense_causal_fast: Option<KernelHandle>,
+    dense_causal_fast_fp8: Option<KernelHandle>,
+    mma3_bf16: Option<KernelHandle>,
+    mma3_fp8: Option<KernelHandle>,
+    latent_quant_fp8: Option<KernelHandle>,
+    latent_dequant_fp8: Option<KernelHandle>,
     transpose_heads: KernelHandle,
 }
 
@@ -202,11 +208,192 @@ impl Glm53DsaSelectedAttentionKernel {
                 "glm53_dsa_selected_attention",
                 "atlas_glm53_dsa_dense_causal_bf16",
             )?,
+            dense_causal_fast: gpu
+                .kernel(
+                    "glm53_dsa_dense_causal_fast",
+                    "atlas_glm53_dsa_dense_causal_fast_bf16",
+                )
+                .ok(),
+            dense_causal_fast_fp8: gpu
+                .kernel(
+                    "glm53_dsa_dense_causal_fast",
+                    "atlas_glm53_dsa_dense_causal_fast_fp8",
+                )
+                .ok(),
+            mma3_bf16: gpu
+                .kernel(
+                    "glm53_dsa_selected_mma",
+                    "atlas_glm53_dsa_selected_attention_mma3_bf16",
+                )
+                .ok(),
+            mma3_fp8: gpu
+                .kernel(
+                    "glm53_dsa_selected_mma",
+                    "atlas_glm53_dsa_selected_attention_mma3_fp8",
+                )
+                .ok(),
+            latent_quant_fp8: gpu
+                .kernel(
+                    "glm53_dsa_selected_attention",
+                    "atlas_glm53_dsa_latent_quant_fp8",
+                )
+                .ok(),
+            latent_dequant_fp8: gpu
+                .kernel(
+                    "glm53_dsa_selected_attention",
+                    "atlas_glm53_dsa_latent_dequant_fp8",
+                )
+                .ok(),
             transpose_heads: gpu.kernel(
                 "glm53_dsa_selected_attention",
                 "atlas_glm53_dsa_transpose_heads_bf16",
             )?,
         })
+    }
+
+    /// Quantize `[rows, 512]` BF16 latent rows into `[rows, 512]` FP8 E4M3 + `[rows]` FP32 scales.
+    pub fn quant_latent_fp8(
+        &self,
+        gpu: &dyn GpuBackend,
+        src_bf16: DevicePtr,
+        dst_fp8: DevicePtr,
+        dst_scale_f32: DevicePtr,
+        rows: u32,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0
+                && src_bf16 != DevicePtr::NULL
+                && dst_fp8 != DevicePtr::NULL
+                && dst_scale_f32 != DevicePtr::NULL,
+            "GLM DSA FP8 latent quant requires nonzero rows and non-null pointers"
+        );
+        let kernel = self
+            .latent_quant_fp8
+            .context("atlas_glm53_dsa_latent_quant_fp8 kernel unavailable")?;
+        KernelLaunch::new(gpu, kernel)
+            .grid([rows, 1, 1])
+            .block([THREADS, 1, 1])
+            .arg_ptr(src_bf16)
+            .arg_ptr(dst_fp8)
+            .arg_ptr(dst_scale_f32)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+
+    /// Dequantize `[rows, 512]` FP8 E4M3 latent rows + `[rows]` FP32 scales into BF16.
+    pub fn dequant_latent_fp8(
+        &self,
+        gpu: &dyn GpuBackend,
+        src_fp8: DevicePtr,
+        src_scale_f32: DevicePtr,
+        dst_bf16: DevicePtr,
+        rows: u32,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            rows > 0
+                && src_fp8 != DevicePtr::NULL
+                && src_scale_f32 != DevicePtr::NULL
+                && dst_bf16 != DevicePtr::NULL,
+            "GLM DSA FP8 latent dequant requires nonzero rows and non-null pointers"
+        );
+        let kernel = self
+            .latent_dequant_fp8
+            .context("atlas_glm53_dsa_latent_dequant_fp8 kernel unavailable")?;
+        KernelLaunch::new(gpu, kernel)
+            .grid([rows, 1, 1])
+            .block([THREADS, 1, 1])
+            .arg_ptr(src_fp8)
+            .arg_ptr(src_scale_f32)
+            .arg_ptr(dst_bf16)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+
+    /// Execute fast 8-warp Tensor-Core dense causal attention directly over FP8 latent cache + FP32 scales.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_dense_causal_fp8(
+        &self,
+        gpu: &dyn GpuBackend,
+        queries: u32,
+        query_offset: u32,
+        sequence_length: u32,
+        absorbed_query_bf16: DevicePtr,
+        latent_cache_fp8: DevicePtr,
+        latent_scales_f32: DevicePtr,
+        output_weighted_latent_bf16: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            queries > 1
+                && sequence_length <= SELECTED
+                && query_offset
+                    .checked_add(queries)
+                    .is_some_and(|end| end == sequence_length),
+            "GLM DSA FP8 dense causal attention requires Q>1 and an exact <=2051 prefix"
+        );
+        let kernel = self
+            .dense_causal_fast_fp8
+            .context("atlas_glm53_dsa_dense_causal_fast_fp8 kernel unavailable")?;
+        KernelLaunch::new(gpu, kernel)
+            .grid([HEADS, queries.div_ceil(32), 1])
+            .block([THREADS, 1, 1])
+            .shared_mem(69_376)
+            .arg_ptr(absorbed_query_bf16)
+            .arg_ptr(latent_cache_fp8)
+            .arg_ptr(latent_scales_f32)
+            .arg_ptr(output_weighted_latent_bf16)
+            .arg_u32(queries)
+            .arg_u32(sequence_length)
+            .arg_u32(query_offset)
+            .arg_u32(HEADS)
+            .arg_u32(LATENT)
+            .arg_f32(0.0625)
+            .launch(stream)
+    }
+
+    /// Execute Tensor-Core selected attention directly over FP8 E4M3 latent cache + FP32 scales.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_fp8(
+        &self,
+        gpu: &dyn GpuBackend,
+        batch: u32,
+        queries: u32,
+        kv_capacity: u32,
+        absorbed_query_bf16: DevicePtr,
+        latent_cache_fp8: DevicePtr,
+        latent_scales_f32: DevicePtr,
+        selected_indices_i32: DevicePtr,
+        sequence_lengths_u32: DevicePtr,
+        query_positions_u32: DevicePtr,
+        query_validity_u8: DevicePtr,
+        output_weighted_latent_bf16: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        let rows = batch
+            .checked_mul(queries)
+            .and_then(|r| r.checked_mul(2))
+            .context("GLM DSA FP8 selected-attention MMA grid overflow")?;
+        let kernel = self
+            .mma3_fp8
+            .context("atlas_glm53_dsa_selected_attention_mma3_fp8 kernel unavailable")?;
+        KernelLaunch::new(gpu, kernel)
+            .grid([rows, 1, 1])
+            .block([MMA_THREADS, 1, 1])
+            .shared_mem(MMA3_SHARED_BYTES)
+            .arg_ptr(absorbed_query_bf16)
+            .arg_ptr(latent_cache_fp8)
+            .arg_ptr(latent_scales_f32)
+            .arg_ptr(selected_indices_i32)
+            .arg_ptr(sequence_lengths_u32)
+            .arg_ptr(query_positions_u32)
+            .arg_ptr(query_validity_u8)
+            .arg_ptr(output_weighted_latent_bf16)
+            .arg_u32(batch)
+            .arg_u32(queries)
+            .arg_u32(kv_capacity)
+            .launch(stream)
     }
 
     /// Dense causal rank-512 attention for the selector's proven full-coverage
@@ -238,13 +425,14 @@ impl Glm53DsaSelectedAttentionKernel {
         // shared memory on a padded row stride that breaks the donor's 8-way
         // bank conflict. Bit-identical; see glm53_dsa_dense_causal_fast.cu.
         let (kernel, shared) = if dense_fast()? {
-            (
-                gpu.kernel(
+            let fast = match self.dense_causal_fast {
+                Some(k) => k,
+                None => gpu.kernel(
                     "glm53_dsa_dense_causal_fast",
                     "atlas_glm53_dsa_dense_causal_fast_bf16",
                 )?,
-                69_376,
-            )
+            };
+            (fast, 69_376)
         } else {
             (self.dense_causal, 101_120)
         };
@@ -308,7 +496,15 @@ impl Glm53DsaSelectedAttentionKernel {
                     MMA3_SHARED_BYTES,
                 ),
             };
-            return KernelLaunch::new(gpu, gpu.kernel("glm53_dsa_selected_mma", name)?)
+            let kernel = if mma >= 3 {
+                match self.mma3_bf16 {
+                    Some(k) => k,
+                    None => gpu.kernel("glm53_dsa_selected_mma", name)?,
+                }
+            } else {
+                gpu.kernel("glm53_dsa_selected_mma", name)?
+            };
+            return KernelLaunch::new(gpu, kernel)
                 .grid([rows, 1, 1])
                 .block([MMA_THREADS, 1, 1])
                 .shared_mem(shared)

@@ -12,6 +12,8 @@
 pub(crate) mod bounded_transpose;
 mod dump;
 mod forward_prefill_routed;
+pub(crate) mod fq4_backend;
+pub(crate) mod qtip_backend;
 pub use helpers_a::Ts4eRecyclePool;
 
 use anyhow::Result;

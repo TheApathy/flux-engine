@@ -60,9 +60,32 @@ impl Glm53DsaStorage {
         latent: Glm53ContextDtype::Fp8E4M3,
         index: Glm53ContextDtype::Fp8E4M3,
     };
+    /// FP8 E4M3 latent cache with per-row FP32 scales and lossless BF16 pooled index.
+    pub const FP8_LATENT: Self = Self {
+        latent: Glm53ContextDtype::Fp8E4M3,
+        index: Glm53ContextDtype::Bf16,
+    };
+
+    /// Resolve runtime DSA KV storage from `ATLAS_GLM53_DSA_KV_FP8` (`1` => `FP8_LATENT`).
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("ATLAS_GLM53_DSA_KV_FP8") {
+            Ok(v) if v == "1" => Ok(Self::FP8_LATENT),
+            Ok(v) if v == "0" || v.is_empty() => Ok(Self::BF16),
+            Ok(other) => bail!("ATLAS_GLM53_DSA_KV_FP8 must be 0 or 1, got {other:?}"),
+            Err(std::env::VarError::NotPresent) => Ok(Self::BF16),
+            Err(err) => bail!("ATLAS_GLM53_DSA_KV_FP8: {err}"),
+        }
+    }
+
+    pub const fn uses_latent_scales(self) -> bool {
+        matches!(
+            (self.latent, self.index),
+            (Glm53ContextDtype::Fp8E4M3, Glm53ContextDtype::Bf16)
+        )
+    }
 
     fn validate(self) -> Result<()> {
-        if self.latent != self.index {
+        if self.latent != self.index && !self.uses_latent_scales() {
             bail!("GLM-5.3 DSA runtime requires one storage width for latent and index");
         }
         Ok(())
@@ -90,6 +113,8 @@ pub struct Glm53ContextPlan {
     pub kda_recurrent_f32: Glm53ContextRegion,
     pub kda_conv_f32: Glm53ContextRegion,
     pub dsa_latent: Glm53ContextRegion,
+    /// Per-row FP32 dequantization scales when `storage == Glm53DsaStorage::FP8_LATENT` (0 bytes otherwise).
+    pub dsa_latent_scales: Glm53ContextRegion,
     pub dsa_pooled_index: Glm53ContextRegion,
     /// One byte for every completed pooled index key.
     pub dsa_pool_validity: Glm53ContextRegion,
@@ -164,6 +189,21 @@ impl Glm53ContextPlan {
                 ],
             )?,
         )?;
+        let dsa_latent_scales = if storage.uses_latent_scales() {
+            append_region(
+                &mut cursor,
+                checked_product(
+                    "GLM-5.3 DSA latent scales",
+                    &[batch, u64::from(GLM53_DSA_LAYERS), positions, FP32_BYTES],
+                )?,
+            )?
+        } else {
+            Glm53ContextRegion {
+                offset_bytes: cursor,
+                payload_bytes: 0,
+                allocation_bytes: 0,
+            }
+        };
         let dsa_pooled_index = append_region(
             &mut cursor,
             checked_product(
@@ -239,6 +279,7 @@ impl Glm53ContextPlan {
             kda_recurrent_f32,
             kda_conv_f32,
             dsa_latent,
+            dsa_latent_scales,
             dsa_pooled_index,
             dsa_pool_validity,
             dsa_tail_keys,
@@ -255,6 +296,7 @@ impl Glm53ContextPlan {
 
     pub fn dsa_bytes(self) -> u64 {
         self.dsa_latent.allocation_bytes
+            + self.dsa_latent_scales.allocation_bytes
             + self.dsa_pooled_index.allocation_bytes
             + self.dsa_pool_validity.allocation_bytes
             + self.dsa_tail_keys.allocation_bytes

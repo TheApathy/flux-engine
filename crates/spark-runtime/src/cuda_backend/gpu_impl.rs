@@ -676,6 +676,23 @@ impl GpuBackend for AtlasCudaBackend {
         Ok(())
     }
 
+    fn set_kernel_preferred_shared_memory_carveout(
+        &self,
+        func: KernelHandle,
+        carveout_pct: i32,
+    ) -> Result<()> {
+        // CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT = 9.
+        // SAFETY: `func.0` is a loaded `CUfunction` from `self.registry`; attribute 9 takes `i32`.
+        let status = unsafe { super::cuFuncSetAttribute(func.0 as *mut c_void, 9, carveout_pct) };
+        if status != 0 {
+            bail!(
+                "cuFuncSetAttribute(PREFERRED_SHARED_MEMORY_CARVEOUT) failed: {}",
+                cuda_error_text(status)
+            );
+        }
+        Ok(())
+    }
+
     fn synchronize(&self, stream: u64) -> Result<()> {
         if super::bounded_copy::enabled() {
             self.ensure_bounded_wait_outside_capture(stream, "synchronize")?;

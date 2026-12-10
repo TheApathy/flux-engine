@@ -191,10 +191,11 @@ pub fn ssm_dummy_state_only() -> bool {
 ///
 /// Requires the qualified Qwen4 `lazyfinal` + `nosnap` replay GDN verify route
 /// across every width the proposer can emit (`K in 2..=num_intermediates - 1`,
-/// capped at `QWEN4_HYBRID_MAX_ROWS = 9` -> `num_intermediates <= 10` under
-/// `ATLAS_QWEN4_HYBRID_ALL_K=1`), so even shortened frames (`K=2..=4`) keep
-/// `ssm.h_state` step-initial during verify and reconstruct accepted `H` in
-/// place from retained `(conv_rows, gates)` on commit.
+/// capped at `QWEN4_HYBRID_MAX_ROWS = 16` -> `num_intermediates <= 17` under
+/// `ATLAS_QWEN4_HYBRID_ALL_K=1`), so even shortened frames (`K=2..=4`) and
+/// Dual-SAM-extended frames (`K=10..=16`) keep `ssm.h_state` step-initial during
+/// verify and reconstruct accepted `H` in place from retained `(conv_rows, gates)`
+/// on commit.
 pub fn qwen4_compact_ssm_eligible(
     config: &ModelConfig,
     has_mtp: bool,
@@ -202,7 +203,7 @@ pub fn qwen4_compact_ssm_eligible(
 ) -> bool {
     config.is_qwen4_exp()
         && has_mtp
-        && (3..=10).contains(&num_intermediates)
+        && (3..=17).contains(&num_intermediates)
         && std::env::var("ATLAS_DDTREE_TREE_AWARE_VERIFY")
             .ok()
             .as_deref()

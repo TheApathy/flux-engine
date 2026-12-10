@@ -79,6 +79,8 @@ impl WeightDtype {
             safetensors::Dtype::F8_E8M0 => Ok(Self::FP8E8M0),
             // Raw 1-byte container (DeepSeek-V4.1's I8-packed DSpark experts); see fast_weights.
             safetensors::Dtype::I8 => Ok(Self::UInt8),
+            // Raw 4-byte container (`Q4-DSpark-16` `sub_ids` I32 sub-vocab map).
+            safetensors::Dtype::I32 => Ok(Self::FP32),
             other => bail!("Unsupported safetensors dtype: {other:?}"),
         }
     }

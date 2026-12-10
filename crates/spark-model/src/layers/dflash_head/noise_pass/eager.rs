@@ -309,6 +309,58 @@ impl BlockDiffusionDraftHead {
         let noise_byte_offset = (eff_ctx + row_layout.output_start) * self.hidden_size * bf16;
         let stream_noise = self.scratch.stream_buf.offset(noise_byte_offset);
         let norm_noise = self.scratch.norm_buf.offset(noise_byte_offset);
+        if self.dspark16.is_some() {
+            ops::rms_norm(
+                gpu,
+                self.kernels.rms_norm,
+                stream_noise,
+                &self.norm,
+                norm_noise,
+                gamma_eff as u32,
+                h,
+                self.rms_norm_eps,
+                stream,
+            )?;
+            self.dspark16_upload_hist_c1(gpu, dstate, last_token, stream)?;
+            let gumbel_ptrs = if gumbel_spec.is_some() && self.gumbel_selector_scratch_ready() {
+                let head_state_arc = noise_graph_head_state(self as *const Self as usize);
+                let mut state = head_state_arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                state.upload_gumbel_meta_c1(
+                    gpu,
+                    gumbel_spec,
+                    GumbelScratchPtrs::from_scratch(&self.scratch),
+                    Some((last_token, self.scratch.batch_anchor_ids)),
+                    stream,
+                )?;
+                Some(super::super::dspark16::Dspark16GumbelPtrs {
+                    seeds: self.scratch.batch_gumbel_seeds,
+                    step0_pos: self.scratch.batch_gumbel_step0_pos,
+                    temps: self.scratch.batch_gumbel_temps,
+                    top_ks: self.scratch.batch_gumbel_top_ks,
+                    top_ps: self.scratch.batch_gumbel_top_ps,
+                    min_ps: self.scratch.batch_gumbel_min_ps,
+                })
+            } else {
+                None
+            };
+            self.dspark16_run_head(
+                gpu,
+                norm_noise,
+                1,
+                gamma_eff,
+                self.scratch.draft_tokens_dev,
+                self.scratch.batch_out_probs,
+                gumbel_ptrs,
+                stream,
+            )?;
+            if loop_pass == 0 && !self.scratch.batch_out_probs.is_null() {
+                dstate.pending_draft_probs_gamma = gamma_eff;
+            }
+            pinned_h2d_guard.armed = false;
+            return Ok(());
+        }
         let lm_head_path = resolve_lm_head_path(
             lm_head_nvfp4,
             self.lm_head_shared_t.is_some(),
@@ -340,8 +392,14 @@ impl BlockDiffusionDraftHead {
             )?;
         }
         // Capped vocab: the shared lm_head may have fewer rows than the
-        // drafter's vocab_size (e.g. target capped 248320→248077).
-        let lm_vocab = self.target_vocab_size.min(self.vocab_size) as u32;
+        // drafter's vocab_size (e.g. target capped 248320→248077). When the
+        // packed hot-vocab NVFP4 draft LM head is active on `LmHeadPath::Bf16`,
+        // project only its `hot.vocab` rows and remap top-K/argmax IDs back to
+        // full-vocab space immediately afterward.
+        let hot_lm_head = self.active_hot_vocab_lm_head(lm_head_path);
+        let lm_vocab = hot_lm_head
+            .map(|hot| hot.vocab)
+            .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size) as u32);
         // PERF NOTE (2026-05-19): tried switching to `dense_gemm_tc` here —
         // the shape (M=γ_eff≤16, N=vocab=248k, K=2048) looks ideal for the
         // tensor-core kernel (M_TILE=16, m16n8k16 MMA). But A/B benchmark
@@ -403,16 +461,30 @@ impl BlockDiffusionDraftHead {
                     anyhow::Result::<()>::Ok(())
                 })?;
             }
-            LmHeadPath::Bf16 => self.launch_lm_head_bf16_or_shared_nvfp4_exact(
-                gpu,
-                norm_noise,
-                self.scratch.logits,
-                gamma_eff,
-                lm_vocab,
-                h,
-                resolve_c1_lm_head_nvfp4_mode(gumbel_spec.is_some()),
-                stream,
-            )?,
+            LmHeadPath::Bf16 => {
+                if let Some(hot) = hot_lm_head {
+                    self.launch_hot_vocab_nvfp4_lm_head(
+                        gpu,
+                        norm_noise,
+                        self.scratch.logits,
+                        gamma_eff,
+                        &hot,
+                        h,
+                        stream,
+                    )?;
+                } else {
+                    self.launch_lm_head_bf16_or_shared_nvfp4_exact(
+                        gpu,
+                        norm_noise,
+                        self.scratch.logits,
+                        gamma_eff,
+                        lm_vocab,
+                        h,
+                        resolve_c1_lm_head_nvfp4_mode(gumbel_spec.is_some()),
+                        stream,
+                    )?;
+                }
+            }
         }
 
         // The DFlash2 selector projects the ordinary final-normalized hidden,
@@ -456,7 +528,9 @@ impl BlockDiffusionDraftHead {
 
         // ── Step 5: per-row argmax (generic) OR DFlash 2 candidate-selector
         // greedy walk (selector present) → γ_eff token ids ──
-        let lm_stride = self.target_vocab_size.min(self.vocab_size);
+        let lm_stride = hot_lm_head
+            .map(|hot| hot.vocab as usize)
+            .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size));
         if let Some(sel) = &self.selector {
             // CandidateSelector.select at T=0 (reference: z-lab/dflash
             // dflash/model.py): top-k per position, then a sequential greedy
@@ -562,6 +636,19 @@ impl BlockDiffusionDraftHead {
                     layout.num_rows,
                     layout.vocab,
                     layout.k as u32,
+                    stream,
+                )?;
+            }
+            if let Some(hot) = hot_lm_head {
+                let remap_count = u32::try_from(gamma_eff.saturating_mul(shortlist_k))
+                    .map_err(|_| anyhow::anyhow!("hot-vocab remap count exceeds u32"))?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    self.scratch.topk_tokens_dev,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
                     stream,
                 )?;
             }
@@ -920,6 +1007,19 @@ impl BlockDiffusionDraftHead {
             }
         } else {
             self.launch_argmax_rows_or_loop(gpu, gamma_eff, lm_stride, stream)?;
+            if let Some(hot) = hot_lm_head {
+                let remap_count = u32::try_from(gamma_eff)
+                    .map_err(|_| anyhow::anyhow!("hot-vocab argmax remap count exceeds u32"))?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    self.scratch.draft_tokens_dev,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
+                    stream,
+                )?;
+            }
         }
         if debug_dump {
             dump_bf16("final.logits[noise0]", self.scratch.logits, 10)?;
@@ -941,6 +1041,176 @@ impl BlockDiffusionDraftHead {
 
         pinned_h2d_guard.armed = false;
         Ok(())
+    }
+
+    /// Active packed hot-vocab NVFP4 draft LM head for `lm_head_path`, when
+    /// installed, the remap kernel is resolved, and neither Markov nor DSpine
+    /// is active.
+    #[inline]
+    #[must_use]
+    pub(super) fn active_hot_vocab_lm_head(
+        &self,
+        lm_head_path: LmHeadPath,
+    ) -> Option<super::super::DflashHotVocabLmHead> {
+        if lm_head_path == LmHeadPath::Bf16
+            && self.kernels.dflash_remap_hot_vocab_ids.0 != 0
+            && self.markov.is_none()
+            && self.dspine.is_none()
+            && self.dspark16.is_none()
+        {
+            self.lm_head_shared_nvfp4_hot
+        } else {
+            None
+        }
+    }
+
+    /// Resolve `lm_head_nvfp4` to its active [`LmHeadPath`] and return the
+    /// packed hot-vocab NVFP4 draft LM head when engaged.
+    #[inline]
+    #[must_use]
+    pub(in super::super) fn active_hot_vocab_lm_head_for_request(
+        &self,
+        lm_head_nvfp4: bool,
+    ) -> Option<super::super::DflashHotVocabLmHead> {
+        let path = resolve_lm_head_path(
+            lm_head_nvfp4,
+            self.lm_head_shared_t.is_some(),
+            self.kernels.w4a16_gemm_t_m32_n64.0 != 0,
+            self.lm_head_shared_fp8.is_some(),
+        )
+        .ok()?;
+        self.active_hot_vocab_lm_head(path)
+    }
+
+    /// Project the packed hot-vocab NVFP4 draft LM head (`&hot.weight`,
+    /// `hot.vocab` rows) preferring Tensor Core coalesced NVFP4 W4A16 GEMM
+    /// (`LmHeadNvfp4Mode::CoalescedTc`) and never falling back to full-vocab
+    /// BF16 `lm_head_shared` (which would mismatch `dflash_remap_hot_vocab_ids`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) fn launch_hot_vocab_nvfp4_lm_head(
+        &self,
+        gpu: &dyn GpuBackend,
+        norm_noise: DevicePtr,
+        logits_out: DevicePtr,
+        rows: usize,
+        hot: &super::super::DflashHotVocabLmHead,
+        h: u32,
+        stream: u64,
+    ) -> Result<()> {
+        use crate::layers::ops;
+
+        let lm_vocab = hot.vocab;
+        if let Some(fp8_hot) = self.lm_head_shared_fp8_hot
+            && self.kernels.fp8_gemm_coalesced_m16.0 != 0
+            && h.is_multiple_of(64)
+            && (rows == 1 || self.kernels.fp8_gemm_coalesced_m16.0 != 0)
+        {
+            static HOT_FP8_COALESCED_RECEIPT: std::sync::Once = std::sync::Once::new();
+            HOT_FP8_COALESCED_RECEIPT.call_once(|| {
+                tracing::info!(
+                    rows,
+                    hot_vocab = hot.vocab,
+                    prefix_len = hot.prefix_len,
+                    tail_base = hot.tail_base,
+                    hidden = h,
+                    "DFLASH_HOT_VOCAB_FP8_COALESCED_ENGAGED"
+                );
+            });
+            return self.stage_fp8_project(
+                gpu,
+                norm_noise,
+                &fp8_hot,
+                logits_out,
+                rows as u32,
+                lm_vocab,
+                h,
+                stream,
+            );
+        }
+        if should_use_coalesced_nvfp4_lm_head(LmHeadNvfp4Mode::CoalescedTc, rows)
+            && crate::layers::qwen4_fast_proj::try_coalesced_nvfp4_w4a16_gemm(
+                gpu,
+                norm_noise,
+                &hot.weight,
+                logits_out,
+                rows,
+                lm_vocab as usize,
+                h as usize,
+                stream,
+            )?
+        {
+            static HOT_COALESCED_RECEIPT: std::sync::Once = std::sync::Once::new();
+            HOT_COALESCED_RECEIPT.call_once(|| {
+                tracing::info!(
+                    rows,
+                    hot_vocab = hot.vocab,
+                    prefix_len = hot.prefix_len,
+                    tail_base = hot.tail_base,
+                    hidden = h,
+                    "DFLASH_HOT_VOCAB_LM_HEAD_COALESCED_ENGAGED"
+                );
+            });
+            return Ok(());
+        }
+        if let Some(exact_kernels) = self.lm_head_exact_kernels
+            && h.is_multiple_of(16)
+        {
+            if rows == 1 {
+                return ops::w4a16_gemv_or_sw4(
+                    gpu,
+                    self.kernels.w4a16_gemv,
+                    exact_kernels.sw4_m8(),
+                    norm_noise,
+                    &hot.weight,
+                    logits_out,
+                    lm_vocab,
+                    h,
+                    stream,
+                );
+            }
+            if rows >= 2
+                && matches!(
+                    exact_kernels.route_for_rows(rows as u32),
+                    Some(ops::ExactLmHeadRoute::Exact(_))
+                )
+            {
+                return ops::w4a16_gemv_batch_logits_exact(
+                    gpu,
+                    exact_kernels,
+                    norm_noise,
+                    &hot.weight,
+                    logits_out,
+                    rows as u32,
+                    lm_vocab,
+                    h,
+                    stream,
+                );
+            }
+        }
+        if rows == 1 {
+            ops::w4a16_gemv(
+                gpu,
+                self.kernels.w4a16_gemv,
+                norm_noise,
+                &hot.weight,
+                logits_out,
+                lm_vocab,
+                h,
+                stream,
+            )
+        } else {
+            ops::w4a16_gemm(
+                gpu,
+                self.kernels.w4a16_gemm,
+                norm_noise,
+                &hot.weight,
+                logits_out,
+                rows as u32,
+                lm_vocab,
+                h,
+                stream,
+            )
+        }
     }
 
     /// Launch the default `LmHeadPath::Bf16` projection using the target's
@@ -1234,9 +1504,16 @@ impl BlockDiffusionDraftHead {
                 )?;
             }
             LmHeadPath::Bf16 => {
-                self.launch_lm_head_bf16_or_shared_nvfp4_exact(
-                    gpu, norm_out, logits_out, rows, lm_vocab, h, nvfp4_mode, stream,
-                )?;
+                if let Some(hot) = self.active_hot_vocab_lm_head(lm_head_path) {
+                    debug_assert_eq!(lm_vocab, hot.vocab);
+                    self.launch_hot_vocab_nvfp4_lm_head(
+                        gpu, norm_out, logits_out, rows, &hot, h, stream,
+                    )?;
+                } else {
+                    self.launch_lm_head_bf16_or_shared_nvfp4_exact(
+                        gpu, norm_out, logits_out, rows, lm_vocab, h, nvfp4_mode, stream,
+                    )?;
+                }
             }
         }
         if lm_head_path.restores_unscaled_norm_for_selector(self.selector.is_some()) {

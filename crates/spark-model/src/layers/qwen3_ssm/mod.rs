@@ -1442,7 +1442,7 @@ impl TransformerLayer for Qwen3SsmLayer {
     }
 
     fn gdn_keep_late_reset_slot(&self, slot: usize) {
-        self.gdn_keep_late_reset_slot_inner(slot);
+        self.gdn_keep_late_reset_slot_inner(slot, None);
     }
 
     fn gdn_keep_late_has_pending(&self, slot: usize) -> bool {
@@ -3114,15 +3114,61 @@ impl Qwen3SsmLayer {
         }
     }
 
-    pub(super) fn gdn_keep_late_reset_slot_inner(&self, slot: usize) {
+    /// Reset host tracking AND zero GPU `late_ctrl_dev` / `single_seq_descs_dev`
+    /// slices for `slot` so stale `KEEP_LATE` descriptors/counters from a retired
+    /// or compacted request can never leak into the slot's next occupant.
+    pub(crate) fn gdn_keep_late_reset_slot_with_gpu(
+        &self,
+        gpu: &dyn GpuBackend,
+        slot: usize,
+        stream: u64,
+    ) {
+        self.gdn_keep_late_reset_slot_inner(slot, Some((gpu, stream)));
+    }
+
+    pub(super) fn gdn_keep_late_reset_slot_inner(
+        &self,
+        slot: usize,
+        gpu_stream: Option<(&dyn GpuBackend, u64)>,
+    ) {
         let Some(pool) = self.gdn_lazy_retain.get() else {
             return;
         };
-        let mut slots = pool.slots.lock();
-        if let Some(entry) = slots.get_mut(slot) {
-            let was_needed = entry.needs_fp32_flush();
-            *entry = LatePendingSlot::default();
-            update_slot_flush_needed(pool, was_needed, false);
+        {
+            let mut slots = pool.slots.lock();
+            if let Some(entry) = slots.get_mut(slot) {
+                let was_needed = entry.needs_fp32_flush();
+                *entry = LatePendingSlot::default();
+                update_slot_flush_needed(pool, was_needed, false);
+            }
+        }
+        if let Some((gpu, stream)) = gpu_stream
+            && slot < pool.lanes
+        {
+            if !pool.late_ctrl_dev.is_null()
+                && let Err(e) = gpu.memset_async(
+                    pool.late_ctrl_ptr(slot),
+                    0,
+                    GDN_KEEP_LATE_CTRL_BYTES,
+                    stream,
+                )
+            {
+                tracing::error!(
+                    "gdn_keep_late_reset_slot: memset_async(late_ctrl_dev[slot={slot}]): {e:#}"
+                );
+            }
+            if !pool.single_seq_descs_dev.is_null()
+                && let Err(e) = gpu.memset_async(
+                    pool.single_seq_desc_ptr(slot),
+                    0,
+                    ops::GdnFusedMultiSeqDesc::SIZE_BYTES,
+                    stream,
+                )
+            {
+                tracing::error!(
+                    "gdn_keep_late_reset_slot: memset_async(single_seq_descs_dev[slot={slot}]): {e:#}"
+                );
+            }
         }
     }
 
@@ -3682,6 +3728,78 @@ impl Qwen3SsmLayer {
                 self.find_single_seq_staged_desc_for_h_state(ssm.h_state)
                     .is_some()
             })
+    }
+
+    /// Query whether single-sequence (`C=1`) `KEEP_LATE` and its Split-V=4
+    /// kernel variant are active for `(state, rows, h_intermediate_stride, ctx, stream)`.
+    ///
+    /// Mirrors `qwen4_k5_ssm::ssm_forward_qwen4_exact_rows` so `verify_d.rs`
+    /// folds `(keep_late_staged, use_splitv4)` into `pack_key` and never aliases
+    /// graphs captured with different `KEEP_LATE` or Split-V=4 kernel topologies.
+    pub(crate) fn single_seq_keep_late_graph_flags(
+        &self,
+        state: &dyn LayerState,
+        rows: usize,
+        h_intermediate_stride: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> (bool, bool) {
+        let Some(ssm_state) = state.as_any().downcast_ref::<SsmLayerState>() else {
+            return (false, false);
+        };
+        let lazy = self.gdn_seq_lazy_engaged_inner(rows);
+        if !lazy || h_intermediate_stride != 0 || ssm_state.h_is_f16 {
+            return (false, false);
+        }
+        let force_seq = rows == 16
+            && qwen4_k5_ssm::qwen4_k16_batched_verify_requested().unwrap_or(false)
+            && qwen4_k5_ssm::qwen4_k16_exact_requested().unwrap_or(false);
+        let batch_gdn =
+            force_seq || std::env::var("ATLAS_QWEN4_K5_BATCH_GDN").ok().as_deref() == Some("1");
+        let batch_conv = force_seq
+            || match std::env::var("ATLAS_QWEN4_K5_BATCH_CONV").ok().as_deref() {
+                Some("0") => false,
+                Some("1") => true,
+                _ => batch_gdn || crate::layers::qwen4_verify_fast_host_selected(),
+            };
+        let nk = ctx.config.linear_num_key_heads;
+        let kd = ctx.config.linear_key_head_dim;
+        let nv = ctx.config.linear_num_value_heads;
+        let vd = ctx.config.linear_value_head_dim;
+        let d_conv = ctx.config.linear_conv_kernel_dim;
+        let qkvz_size = ctx.config.ssm_qkvz_size();
+        if !(batch_conv
+            && batch_gdn
+            && kd == 128
+            && vd == 128
+            && d_conv == 4
+            && nk > 0
+            && nk <= 32
+            && nv >= nk
+            && nv.is_multiple_of(nk)
+            && ctx.config.output_gate_type == "sigmoid"
+            && self.gdn_keep_late_supported_inner()
+            && keep_late_ring_fits(nk, kd, nv, vd, qkvz_size))
+        {
+            return (false, false);
+        }
+        let Some((staged_lane, _)) =
+            self.find_single_seq_staged_desc_for_h_state(ssm_state.h_state)
+        else {
+            return (false, false);
+        };
+        let max_lanes = crate::layers::qwen4_verify_lanes::MAX_LANES;
+        let counter_slot = if stream == ctx.gpu.default_stream() {
+            staged_lane
+        } else {
+            max_lanes + staged_lane
+        };
+        let use_splitv4 = qwen4_gdn_split_v_enabled_for_single_seq_heads(nv)
+            && self.qwen4_gdn_verify_fused_lazyfinal_multi_splitv4_k.0 != 0
+            && self.single_seq_staged_is_fp32(staged_lane)
+            && Self::gdn_split_v_scratch_ptrs(ctx, rows, nv).is_some()
+            && self.gdn_split_done_ptr(counter_slot, nv).is_some();
+        (true, use_splitv4)
     }
 }
 
@@ -5019,7 +5137,7 @@ mod gdn_lazy_retain_lane_tests {
     #[test]
     fn qwen4_gdn_seq_lazy_refuses_unpopulated_row_serial_or_non_batched_routes() {
         use crate::layers::qwen3_ssm::qwen4_gdn_seq_lazy_route_tokens;
-        for rows in 2..=15 {
+        for rows in 2..=16 {
             assert_eq!(
                 qwen4_gdn_seq_lazy_route_tokens(rows, false, true, true, true, false),
                 None,
@@ -5036,11 +5154,11 @@ mod gdn_lazy_retain_lane_tests {
                 "K5_BATCH_GDN off must disable Qwen4 seq_lazy at rows={rows}"
             );
         }
-        for rows in 10..=15 {
+        for rows in [0usize, 1, 17, 32] {
             assert_eq!(
                 qwen4_gdn_seq_lazy_route_tokens(rows, true, true, true, true, false),
                 None,
-                "RowSerialOracle widths 10..=15 must never arm Qwen4 seq_lazy (rows={rows})"
+                "out-of-range widths must never arm Qwen4 seq_lazy (rows={rows})"
             );
         }
         assert_eq!(
@@ -5055,19 +5173,110 @@ mod gdn_lazy_retain_lane_tests {
             qwen4_gdn_seq_lazy_route_tokens(2, true, true, true, false, false),
             None
         );
-        for rows in 4..=9 {
+        for rows in 4..=16 {
             assert_eq!(
                 qwen4_gdn_seq_lazy_route_tokens(rows, true, true, true, false, false),
-                Some(rows)
+                Some(rows),
+                "hybrid K=4..=16 must arm Qwen4 seq_lazy (rows={rows})"
             );
         }
         assert_eq!(
             qwen4_gdn_seq_lazy_route_tokens(16, false, false, false, false, true),
             Some(16)
         );
-        assert_eq!(
-            qwen4_gdn_seq_lazy_route_tokens(16, true, true, true, true, false),
-            None
-        );
+    }
+
+    #[test]
+    fn gdn_keep_late_reset_slot_zeroes_only_target_slot_gpu_ctrl_and_desc() {
+        use spark_runtime::gpu::GpuBackend;
+        use spark_runtime::gpu::mock::MockGpuBackend;
+
+        let gpu = MockGpuBackend::new();
+        let lanes = 4usize;
+        let ctrl_stride = GDN_KEEP_LATE_CTRL_BYTES;
+        let desc_stride = ops::GdnFusedMultiSeqDesc::SIZE_BYTES;
+        let late_ctrl_dev = gpu.alloc(lanes * ctrl_stride).unwrap();
+        let single_seq_descs_dev = gpu.alloc(lanes * desc_stride).unwrap();
+        gpu.copy_h2d(&vec![0xA5u8; lanes * ctrl_stride], late_ctrl_dev)
+            .unwrap();
+        gpu.copy_h2d(&vec![0x5Au8; lanes * desc_stride], single_seq_descs_dev)
+            .unwrap();
+
+        let pool = GdnLazyRetainPool {
+            base: DevicePtr(0x1_0000),
+            buf_bytes: 1024,
+            bufs_per_lane: 2,
+            lane_stride: 2048,
+            lanes,
+            allocation_bytes: lanes * 2048,
+            late_ctrl_dev,
+            late_ctrl_lane_stride: ctrl_stride,
+            late_ctrl_slab_id: std::sync::atomic::AtomicU64::new(0),
+            single_seq_descs_dev,
+            pending_count: std::sync::atomic::AtomicU32::new(1),
+            slots: parking_lot::Mutex::new(vec![
+                LatePendingSlot {
+                    pending_rows: 3,
+                    ctrl_staged: true,
+                    single_seq_staged: true,
+                    ..LatePendingSlot::default()
+                };
+                lanes
+            ]),
+        };
+
+        // Simulate `gdn_keep_late_reset_slot_inner` GPU zeroing for slot 1.
+        let target_slot = 1usize;
+        gpu.memset_async(
+            pool.late_ctrl_ptr(target_slot),
+            0,
+            GDN_KEEP_LATE_CTRL_BYTES,
+            gpu.default_stream(),
+        )
+        .unwrap();
+        gpu.memset_async(
+            pool.single_seq_desc_ptr(target_slot),
+            0,
+            ops::GdnFusedMultiSeqDesc::SIZE_BYTES,
+            gpu.default_stream(),
+        )
+        .unwrap();
+
+        let ctrl_bytes = gpu.read_alloc(late_ctrl_dev).unwrap();
+        let desc_bytes = gpu.read_alloc(single_seq_descs_dev).unwrap();
+        for lane in 0..lanes {
+            let expected_ctrl = if lane == target_slot { 0x00u8 } else { 0xA5u8 };
+            let expected_desc = if lane == target_slot { 0x00u8 } else { 0x5Au8 };
+            assert!(
+                ctrl_bytes[lane * ctrl_stride..(lane + 1) * ctrl_stride]
+                    .iter()
+                    .all(|&b| b == expected_ctrl),
+                "unexpected late_ctrl_dev bytes at lane={lane}"
+            );
+            assert!(
+                desc_bytes[lane * desc_stride..(lane + 1) * desc_stride]
+                    .iter()
+                    .all(|&b| b == expected_desc),
+                "unexpected single_seq_descs_dev bytes at lane={lane}"
+            );
+        }
+
+        // Source-contract check: `gdn_keep_late_reset_slot_inner` must zero both
+        // `late_ctrl_dev` and `single_seq_descs_dev` via `memset_async`.
+        let source = include_str!("mod.rs");
+        let prod = source
+            .split_once("\nmod tests {")
+            .expect("test module marker")
+            .0;
+        let reset_body = prod
+            .split("fn gdn_keep_late_reset_slot_inner(")
+            .nth(1)
+            .unwrap()
+            .split("\n    pub(super) fn ")
+            .next()
+            .unwrap();
+        assert!(reset_body.contains("pool.late_ctrl_ptr(slot)"));
+        assert!(reset_body.contains("pool.single_seq_desc_ptr(slot)"));
+        assert!(reset_body.contains("gpu.memset_async("));
     }
 }

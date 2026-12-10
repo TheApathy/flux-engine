@@ -186,6 +186,14 @@ pub(crate) fn validate_speculation_admission(
     validate_mtp_gate_request(args.mtp_gate.as_deref(), expected_native_kind, proposer)?;
     match admission {
         NativeMtpAdmission::NotRequested => {}
+        NativeMtpAdmission::DflashOnly
+            if args.ngram_speculative && config.model_type == "glm5_next" =>
+        {
+            tracing::info!(
+                proposer_arms = model.proposer_arm_count(),
+                "SPECULATION_ADMISSION_ENGAGED mode=dflash-ngram"
+            )
+        }
         NativeMtpAdmission::DflashOnly => tracing::info!(
             proposer_arms = model.proposer_arm_count(),
             "SPECULATION_ADMISSION_ENGAGED mode=dflash-only"

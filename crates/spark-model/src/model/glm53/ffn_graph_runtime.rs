@@ -2,7 +2,10 @@
 
 //! I/O adapter for exact, position-free verifier FFN graph groups.
 use super::dispatch::Glm53Dispatcher;
-use super::ffn_graph::{Binding, GraphCache, GraphIo, Key, Setting};
+use super::ffn_graph::{
+    Binding, FixedGraphCache, GraphCache, GraphIo, Key, Setting, VERIFY_AUX_ENTRIES,
+    VerifyAuxStage, verify_aux_slot,
+};
 use crate::layers::ops::{
     glm53_exact_verify_active, glm53_exact_wide_prefill_active, glm53_layer_major_prefill_active,
 };
@@ -24,6 +27,7 @@ pub(super) struct FfnGraphs {
     scalar: bool,
     environment: BTreeMap<OsString, OsString>,
     cache: Mutex<GraphCache>,
+    verify_aux: Mutex<FixedGraphCache<VERIFY_AUX_ENTRIES>>,
 }
 
 /// `ATLAS_GLM53_FFN_GRAPHS_SCALAR`: extend the position-free MoE graph groups
@@ -44,6 +48,17 @@ pub(super) fn parse_scalar_setting(value: Option<&std::ffi::OsStr>, base: bool) 
 }
 
 impl FfnGraphs {
+    pub(super) fn disabled() -> Self {
+        Self {
+            setting: Setting::parse(Some(std::ffi::OsStr::new("0")))
+                .expect("constant 0 is valid FfnGraphs setting"),
+            scalar: false,
+            environment: BTreeMap::new(),
+            cache: Mutex::new(GraphCache::new()),
+            verify_aux: Mutex::new(FixedGraphCache::new()),
+        }
+    }
+
     pub(super) fn from_env() -> Result<Self> {
         let setting = Setting::parse(std::env::var_os("ATLAS_GLM53_FFN_GRAPHS").as_deref())
             .map_err(anyhow::Error::msg)?;
@@ -82,7 +97,7 @@ impl FfnGraphs {
                 );
             }
             tracing::info!(
-                "GLM FFN graphs armed: exact position-free MoE groups, lazy warm/capture/replay, max_entries=336 scalar_walk={scalar}"
+                "GLM FFN graphs armed: exact position-free prologue/dense/MoE+PreAttn/tail groups, lazy warm/capture/replay, max_entries=364 scalar_walk={scalar}"
             );
         }
         Ok(Self {
@@ -90,6 +105,7 @@ impl FfnGraphs {
             scalar,
             environment,
             cache: Mutex::new(GraphCache::new()),
+            verify_aux: Mutex::new(FixedGraphCache::new()),
         })
     }
 
@@ -127,7 +143,7 @@ impl FfnGraphs {
         let key = Key::new_scalar(layer).map_err(anyhow::Error::msg)?;
         let mut io = Adapter {
             gpu,
-            body: Some((dispatcher, layer)),
+            body: Some(GraphBody::ScalarMoe { dispatcher, layer }),
             stream: binding.stream,
         };
         self.cache
@@ -165,7 +181,30 @@ impl FfnGraphs {
         Ok(true)
     }
 
-    pub(super) fn execute(
+    /// Execute fused verification prologue (`ExpandMhc + PreAttention(0)`).
+    pub(super) fn execute_prologue(
+        &self,
+        dispatcher: &Glm53Dispatcher<'_>,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        binding: Binding,
+    ) -> Result<()> {
+        let slot = verify_aux_slot(rows, VerifyAuxStage::Prologue).map_err(anyhow::Error::msg)?;
+        let mut io = Adapter {
+            gpu,
+            body: Some(GraphBody::VerifyPrologue { dispatcher }),
+            stream: binding.stream,
+        };
+        self.verify_aux
+            .lock()
+            .map_err(|_| anyhow::anyhow!("FFN aux graph owner mutex poisoned"))?
+            .execute(slot, binding, &mut io)
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Execute fused verification dense block
+    /// (`PostAttention(L) + Ffn(Dense, L) + PostFfn(L) + PreAttention(L+1)`).
+    pub(super) fn execute_dense(
         &self,
         dispatcher: &Glm53Dispatcher<'_>,
         gpu: &dyn GpuBackend,
@@ -173,10 +212,49 @@ impl FfnGraphs {
         layer: u32,
         binding: Binding,
     ) -> Result<()> {
-        let key = Key::new(rows, layer).map_err(anyhow::Error::msg)?;
+        let slot =
+            verify_aux_slot(rows, VerifyAuxStage::Dense(layer)).map_err(anyhow::Error::msg)?;
         let mut io = Adapter {
             gpu,
-            body: Some((dispatcher, layer)),
+            body: Some(GraphBody::VerifyDense { dispatcher, layer }),
+            stream: binding.stream,
+        };
+        self.verify_aux
+            .lock()
+            .map_err(|_| anyhow::anyhow!("FFN aux graph owner mutex poisoned"))?
+            .execute(slot, binding, &mut io)
+            .map_err(anyhow::Error::msg)
+    }
+
+    /// Execute fused verification MoE block:
+    /// - `layer in 3..=43`: `PostAttention(L) + Ffn(Moe, L) + PostFfn(L) + [CaptureWidenedMhc] + PreAttention(L+1)`
+    /// - `layer == 44`: `PostAttention(44) + Ffn(Moe, 44) + PostFfn(44) + OrderedMean + FinalNormF32 + LmHeadF32`
+    pub(super) fn execute(
+        &self,
+        dispatcher: &Glm53Dispatcher<'_>,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        layer: u32,
+        capture_slot: Option<u32>,
+        binding: Binding,
+    ) -> Result<()> {
+        let key = Key::new(rows, layer).map_err(anyhow::Error::msg)?;
+        let body = if layer == 44 {
+            ensure!(
+                capture_slot.is_none(),
+                "GLM final layer 44 cannot carry a capture tap"
+            );
+            GraphBody::VerifyFinalMoe { dispatcher, layer }
+        } else {
+            GraphBody::VerifyMoe {
+                dispatcher,
+                layer,
+                capture_slot,
+            }
+        };
+        let mut io = Adapter {
+            gpu,
+            body: Some(body),
             stream: binding.stream,
         };
         self.cache
@@ -188,10 +266,12 @@ impl FfnGraphs {
 
     pub(super) fn drain(&self, gpu: &dyn GpuBackend) -> Result<()> {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut aux = self.verify_aux.lock().unwrap_or_else(|e| e.into_inner());
         if self.setting.enabled() {
             let row_counts = cache.row_counts();
             tracing::info!(
                 counts = ?cache.counts(),
+                aux_counts = ?aux.counts(),
                 rows_2_through_8 = ?&row_counts[..super::ffn_graph::SCALAR_ROW_SLOT],
                 scalar_row_1 = ?row_counts[super::ffn_graph::SCALAR_ROW_SLOT],
                 "GLM FFN graphs closed"
@@ -202,29 +282,125 @@ impl FfnGraphs {
             body: None,
             stream: 0,
         };
-        cache.drain(&mut io).map_err(anyhow::Error::msg)
+        cache.drain(&mut io).map_err(anyhow::Error::msg)?;
+        aux.drain(&mut io).map_err(anyhow::Error::msg)
     }
+}
+
+enum GraphBody<'a, 'w> {
+    ScalarMoe {
+        dispatcher: &'a Glm53Dispatcher<'w>,
+        layer: u32,
+    },
+    VerifyPrologue {
+        dispatcher: &'a Glm53Dispatcher<'w>,
+    },
+    VerifyDense {
+        dispatcher: &'a Glm53Dispatcher<'w>,
+        layer: u32,
+    },
+    VerifyMoe {
+        dispatcher: &'a Glm53Dispatcher<'w>,
+        layer: u32,
+        capture_slot: Option<u32>,
+    },
+    VerifyFinalMoe {
+        dispatcher: &'a Glm53Dispatcher<'w>,
+        layer: u32,
+    },
 }
 
 struct Adapter<'a, 'w> {
     gpu: &'a dyn GpuBackend,
-    body: Option<(&'a Glm53Dispatcher<'w>, u32)>,
+    body: Option<GraphBody<'a, 'w>>,
     stream: u64,
 }
 impl GraphIo for Adapter<'_, '_> {
     fn dispatch(&mut self) -> std::result::Result<(), String> {
-        let (dispatcher, layer) = self.body.ok_or("FFN graph cleanup cannot dispatch")?;
-        for event in [
-            Glm53TargetEvent::PostAttention { layer },
-            Glm53TargetEvent::Ffn {
-                layer,
-                kind: Glm53TargetFfnKind::Moe,
-            },
-            Glm53TargetEvent::PostFfn { layer },
-        ] {
+        let body = self
+            .body
+            .as_ref()
+            .ok_or("FFN graph cleanup cannot dispatch")?;
+        let dispatch_one = |dispatcher: &Glm53Dispatcher<'_>, event: &Glm53TargetEvent| {
             dispatcher
-                .dispatch(self.gpu, &event, self.stream)
-                .map_err(|e| format!("{e:#}"))?;
+                .dispatch(self.gpu, event, self.stream)
+                .map_err(|e| format!("{e:#}"))
+        };
+        match *body {
+            GraphBody::ScalarMoe { dispatcher, layer } => {
+                for event in [
+                    Glm53TargetEvent::PostAttention { layer },
+                    Glm53TargetEvent::Ffn {
+                        layer,
+                        kind: Glm53TargetFfnKind::Moe,
+                    },
+                    Glm53TargetEvent::PostFfn { layer },
+                ] {
+                    dispatch_one(dispatcher, &event)?;
+                }
+            }
+            GraphBody::VerifyPrologue { dispatcher } => {
+                for event in [
+                    Glm53TargetEvent::ExpandMhc,
+                    Glm53TargetEvent::PreAttention { layer: 0 },
+                ] {
+                    dispatch_one(dispatcher, &event)?;
+                }
+            }
+            GraphBody::VerifyDense { dispatcher, layer } => {
+                for event in [
+                    Glm53TargetEvent::PostAttention { layer },
+                    Glm53TargetEvent::Ffn {
+                        layer,
+                        kind: Glm53TargetFfnKind::Dense,
+                    },
+                    Glm53TargetEvent::PostFfn { layer },
+                    Glm53TargetEvent::PreAttention { layer: layer + 1 },
+                ] {
+                    dispatch_one(dispatcher, &event)?;
+                }
+            }
+            GraphBody::VerifyMoe {
+                dispatcher,
+                layer,
+                capture_slot,
+            } => {
+                for event in [
+                    Glm53TargetEvent::PostAttention { layer },
+                    Glm53TargetEvent::Ffn {
+                        layer,
+                        kind: Glm53TargetFfnKind::Moe,
+                    },
+                    Glm53TargetEvent::PostFfn { layer },
+                ] {
+                    dispatch_one(dispatcher, &event)?;
+                }
+                if let Some(slot) = capture_slot {
+                    dispatch_one(
+                        dispatcher,
+                        &Glm53TargetEvent::CaptureWidenedMhc { layer, slot },
+                    )?;
+                }
+                dispatch_one(
+                    dispatcher,
+                    &Glm53TargetEvent::PreAttention { layer: layer + 1 },
+                )?;
+            }
+            GraphBody::VerifyFinalMoe { dispatcher, layer } => {
+                for event in [
+                    Glm53TargetEvent::PostAttention { layer },
+                    Glm53TargetEvent::Ffn {
+                        layer,
+                        kind: Glm53TargetFfnKind::Moe,
+                    },
+                    Glm53TargetEvent::PostFfn { layer },
+                    Glm53TargetEvent::OrderedMean,
+                    Glm53TargetEvent::FinalNormF32,
+                    Glm53TargetEvent::LmHeadF32,
+                ] {
+                    dispatch_one(dispatcher, &event)?;
+                }
+            }
         }
         Ok(())
     }
@@ -255,6 +431,9 @@ impl GraphIo for Adapter<'_, '_> {
 #[cfg(test)]
 mod scalar_setting_tests {
     use super::parse_scalar_setting;
+    use crate::layers::{
+        Glm53TargetEvent, Glm53TargetFfnKind, Glm53TargetGeometry, Glm53TargetSchedule,
+    };
     use std::ffi::OsStr;
 
     #[test]
@@ -267,5 +446,97 @@ mod scalar_setting_tests {
         for bad in ["", "true", "2", " 1"] {
             assert!(parse_scalar_setting(Some(OsStr::new(bad)), true).is_err());
         }
+    }
+
+    #[test]
+    fn fused_verify_graph_groups_partition_all_234_schedule_events_exactly() {
+        let schedule = Glm53TargetSchedule::new(Glm53TargetGeometry::exact(8)).unwrap();
+        let mut events = schedule.events().iter().peekable();
+        let mut replayed = Vec::with_capacity(schedule.events().len());
+        let mut graph_launches = 0usize;
+        let mut eager_attention = 0usize;
+
+        while let Some(event) = events.next() {
+            match event {
+                Glm53TargetEvent::ExpandMhc => {
+                    assert_eq!(
+                        events.next(),
+                        Some(&Glm53TargetEvent::PreAttention { layer: 0 })
+                    );
+                    replayed.push(Glm53TargetEvent::ExpandMhc);
+                    replayed.push(Glm53TargetEvent::PreAttention { layer: 0 });
+                    graph_launches += 1;
+                }
+                Glm53TargetEvent::PostAttention { layer } if (0..=2).contains(layer) => {
+                    let ffn = Glm53TargetEvent::Ffn {
+                        layer: *layer,
+                        kind: Glm53TargetFfnKind::Dense,
+                    };
+                    let post = Glm53TargetEvent::PostFfn { layer: *layer };
+                    let next_pre = Glm53TargetEvent::PreAttention { layer: *layer + 1 };
+                    assert_eq!(events.next(), Some(&ffn));
+                    assert_eq!(events.next(), Some(&post));
+                    assert_eq!(events.next(), Some(&next_pre));
+                    replayed.extend([*event, ffn, post, next_pre]);
+                    graph_launches += 1;
+                }
+                Glm53TargetEvent::PostAttention { layer } if (3..=43).contains(layer) => {
+                    let ffn = Glm53TargetEvent::Ffn {
+                        layer: *layer,
+                        kind: Glm53TargetFfnKind::Moe,
+                    };
+                    let post = Glm53TargetEvent::PostFfn { layer: *layer };
+                    assert_eq!(events.next(), Some(&ffn));
+                    assert_eq!(events.next(), Some(&post));
+                    replayed.extend([*event, ffn, post]);
+                    if let Some(&&Glm53TargetEvent::CaptureWidenedMhc {
+                        layer: cap_layer,
+                        slot,
+                    }) = events.peek()
+                    {
+                        assert_eq!(cap_layer, *layer);
+                        let _ = events.next();
+                        replayed.push(Glm53TargetEvent::CaptureWidenedMhc {
+                            layer: *layer,
+                            slot,
+                        });
+                    }
+                    let next_pre = Glm53TargetEvent::PreAttention { layer: *layer + 1 };
+                    assert_eq!(events.next(), Some(&next_pre));
+                    replayed.push(next_pre);
+                    graph_launches += 1;
+                }
+                Glm53TargetEvent::PostAttention { layer: 44 } => {
+                    let ffn = Glm53TargetEvent::Ffn {
+                        layer: 44,
+                        kind: Glm53TargetFfnKind::Moe,
+                    };
+                    let post = Glm53TargetEvent::PostFfn { layer: 44 };
+                    assert_eq!(events.next(), Some(&ffn));
+                    assert_eq!(events.next(), Some(&post));
+                    assert_eq!(events.next(), Some(&Glm53TargetEvent::OrderedMean));
+                    assert_eq!(events.next(), Some(&Glm53TargetEvent::FinalNormF32));
+                    assert_eq!(events.next(), Some(&Glm53TargetEvent::LmHeadF32));
+                    replayed.extend([
+                        *event,
+                        ffn,
+                        post,
+                        Glm53TargetEvent::OrderedMean,
+                        Glm53TargetEvent::FinalNormF32,
+                        Glm53TargetEvent::LmHeadF32,
+                    ]);
+                    graph_launches += 1;
+                }
+                Glm53TargetEvent::Attention { .. } => {
+                    replayed.push(*event);
+                    eager_attention += 1;
+                }
+                other => panic!("unexpected ungraphed non-attention event: {other:?}"),
+            }
+        }
+
+        assert_eq!(replayed.as_slice(), schedule.events());
+        assert_eq!(graph_launches, 46); // 1 prologue + 3 dense + 42 MoE (incl. final tail)
+        assert_eq!(eager_attention, 45);
     }
 }

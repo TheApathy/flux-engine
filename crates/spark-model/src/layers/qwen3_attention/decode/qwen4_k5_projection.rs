@@ -229,17 +229,20 @@ const fn qwen4_exact_qkv_receipt(route: Qwen4ExactQkvRowsRoute) -> Option<&'stat
     }
 }
 
-/// Keep the already-qualified K5/K9 switch independent from the experimental
-/// gamma-15 route. In particular, enabling either switch must not widen the
-/// other one's admitted row set.
+/// Route exact multi-row Qwen4 QKV projections:
+/// - `k16_enabled` explicitly selects the strict `K16` receipt route at `rows == 16`.
+/// - `legacy_k5_k9_enabled` admits `2..=QWEN4_HYBRID_MAX_ROWS` (`2..=16`, using
+///   the `m17` kernel tier for `5..=16` and `m4` for `2..=4`).
 const fn qwen4_exact_qkv_rows_route(
     rows: usize,
     legacy_k5_k9_enabled: bool,
     k16_enabled: bool,
 ) -> Option<Qwen4ExactQkvRowsRoute> {
     match rows {
-        5 | 9 if legacy_k5_k9_enabled => Some(Qwen4ExactQkvRowsRoute::LegacyK5K9),
         16 if k16_enabled => Some(Qwen4ExactQkvRowsRoute::K16),
+        2..=crate::layers::QWEN4_HYBRID_MAX_ROWS if legacy_k5_k9_enabled => {
+            Some(Qwen4ExactQkvRowsRoute::LegacyK5K9)
+        }
         _ => None,
     }
 }
@@ -307,8 +310,9 @@ impl Qwen3AttentionLayer {
                 && legacy_k5_k9_enabled
                 && qwen4_batched_k5_enabled())
         {
-            // K4 (ATLAS_QWEN4_K4_HYBRID) and every K in 2..=9 under
-            // ATLAS_QWEN4_HYBRID_ALL_K share the K5/K9 exact-rows family.
+            // K4 (ATLAS_QWEN4_K4_HYBRID) and every K in 2..=16 under
+            // ATLAS_QWEN4_HYBRID_ALL_K share the exact-rows family
+            // (using the m17 kernel tier for 5..=16).
             Some(Qwen4ExactQkvRowsRoute::LegacyK5K9)
         } else {
             qwen4_exact_qkv_rows_route(rows, legacy_k5_k9_enabled, qwen4_k16_exact_requested()?)
@@ -714,10 +718,10 @@ impl Qwen3AttentionLayer {
         Ok(())
     }
 
-    /// Projects `rows` (`2..=9`) MTP inputs into the strided `[Q|gate|K|V]`
-    /// arena: projects K and V for all `rows` rows in one exact launch and
-    /// projects Q+gate (and `q_norm`) only for the final row when
-    /// `emit_last_row` is true.
+    /// Projects `rows` (`2..=16`) MTP inputs into the strided `[Q|gate|K|V]`
+    /// arena: projects K and V for all `rows` rows in one exact launch (using
+    /// the `m17` kernel tier for `5..=16`) and projects Q+gate (and `q_norm`)
+    /// only for the final row when `emit_last_row` is true.
     pub(in super::super) fn qwen4_k5_project_mtp_qkv_exact(
         &self,
         normed: DevicePtr,

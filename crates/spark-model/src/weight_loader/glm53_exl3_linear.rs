@@ -3,20 +3,105 @@
 //! Typed projection binding for the admitted GLM-5.3 EXL3 device store.
 
 use anyhow::{Context, Result, bail, ensure};
-use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::{Glm53Exl3DeviceStore, Glm53Exl3DeviceTensor, Glm53Exl3Dtype};
 use crate::layers::ops::{
-    Glm53Exl3Buffer, Glm53Exl3CastKernels, Glm53Exl3CastPlan, Glm53Exl3GemmBuffers,
-    Glm53Exl3GemmKernel, Glm53Exl3GemmPlan, Glm53Exl3Output,
+    GLM53_EXL3_DEFAULT_WIDE_ROWS, Glm53Exl3Buffer, Glm53Exl3CastKernels, Glm53Exl3CastPlan,
+    Glm53Exl3GemmBuffers, Glm53Exl3GemmKernel, Glm53Exl3GemmPlan, Glm53Exl3Output,
+    glm53_gemm_row_slices,
 };
 
 const TRELLIS_TILE: u64 = 16;
 
-/// Non-owning, exact device views for one EXL3 linear projection.
+/// Non-owning device views and pre-resolved kernels for a Hadamard-128 input-rotated
+/// `NVFP4` (`E2M1` + `128x4`-swizzled `UE4M3`) rank-2 `[size_n, size_k]` projection.
+#[derive(Clone, Copy, Debug)]
+pub struct Glm53NativeNvfp4Linear {
+    pub weight_e2m1: Glm53Exl3Buffer,
+    pub weight_scale_128x4: Glm53Exl3Buffer,
+    pub weight_s2_bits: u32,
+    pub scratch_rot_bf16: Glm53Exl3Buffer,
+    pub scratch_packed_e2m1: Glm53Exl3Buffer,
+    pub scratch_scale_128x4: Glm53Exl3Buffer,
+    pub scratch_scalars: Glm53Exl3Buffer,
+    pub scratch_max_rows: u32,
+    pub rot_amax_kernel: KernelHandle,
+    pub quant_128x4_kernel: KernelHandle,
+}
+
+impl PartialEq for Glm53NativeNvfp4Linear {
+    fn eq(&self, other: &Self) -> bool {
+        self.weight_e2m1 == other.weight_e2m1
+            && self.weight_scale_128x4 == other.weight_scale_128x4
+            && self.weight_s2_bits == other.weight_s2_bits
+            && self.scratch_rot_bf16 == other.scratch_rot_bf16
+            && self.scratch_packed_e2m1 == other.scratch_packed_e2m1
+            && self.scratch_scale_128x4 == other.scratch_scale_128x4
+            && self.scratch_scalars == other.scratch_scalars
+            && self.scratch_max_rows == other.scratch_max_rows
+            && self.rot_amax_kernel.0 == other.rot_amax_kernel.0
+            && self.quant_128x4_kernel.0 == other.quant_128x4_kernel.0
+    }
+}
+
+impl Eq for Glm53NativeNvfp4Linear {}
+
+/// Non-owning device views and pre-resolved kernels for a native OCP `MXFP8`
+/// (`E4M3` + `128x4`-swizzled `UE8M0` per-32 scales) rank-2 `[size_n, size_k]` projection.
+#[derive(Clone, Copy, Debug)]
+pub struct Glm53NativeMxfp8Linear {
+    pub weight_e4m3: Glm53Exl3Buffer,
+    pub weight_scale_128x4: Glm53Exl3Buffer,
+    pub scratch_e4m3: Glm53Exl3Buffer,
+    pub scratch_scale_128x4: Glm53Exl3Buffer,
+    pub scratch_max_rows: u32,
+    pub quant_128x4_kernel: KernelHandle,
+    pub gemv_m1_kernel: Option<KernelHandle>,
+    pub gemv_m5_kernel: Option<KernelHandle>,
+    pub gemv_m8_kernel: Option<KernelHandle>,
+}
+
+impl PartialEq for Glm53NativeMxfp8Linear {
+    fn eq(&self, other: &Self) -> bool {
+        self.weight_e4m3 == other.weight_e4m3
+            && self.weight_scale_128x4 == other.weight_scale_128x4
+            && self.scratch_e4m3 == other.scratch_e4m3
+            && self.scratch_scale_128x4 == other.scratch_scale_128x4
+            && self.scratch_max_rows == other.scratch_max_rows
+            && self.quant_128x4_kernel.0 == other.quant_128x4_kernel.0
+            && self.gemv_m1_kernel.map(|k| k.0) == other.gemv_m1_kernel.map(|k| k.0)
+            && self.gemv_m5_kernel.map(|k| k.0) == other.gemv_m5_kernel.map(|k| k.0)
+            && self.gemv_m8_kernel.map(|k| k.0) == other.gemv_m8_kernel.map(|k| k.0)
+    }
+}
+
+impl Eq for Glm53NativeMxfp8Linear {}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Nvfp4GemvKernels {
+    rot_f16: Option<KernelHandle>,
+    m1: Option<KernelHandle>,
+    m5: Option<KernelHandle>,
+    m8: Option<KernelHandle>,
+}
+
+impl PartialEq for Nvfp4GemvKernels {
+    fn eq(&self, other: &Self) -> bool {
+        self.rot_f16.map(|k| k.0) == other.rot_f16.map(|k| k.0)
+            && self.m1.map(|k| k.0) == other.m1.map(|k| k.0)
+            && self.m5.map(|k| k.0) == other.m5.map(|k| k.0)
+            && self.m8.map(|k| k.0) == other.m8.map(|k| k.0)
+    }
+}
+
+impl Eq for Nvfp4GemvKernels {}
+
+/// Non-owning, exact device views for one EXL3, native BF16, MXFP8, or NVFP4 projection.
 ///
-/// The [`Glm53Exl3DeviceStore`] that produced this binding must outlive it.
-#[derive(Clone, PartialEq, Eq)]
+/// The device store or spine slab that produced this binding must outlive it.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Glm53Exl3Linear {
     logical_name: String,
     size_k: u32,
@@ -25,6 +110,10 @@ pub struct Glm53Exl3Linear {
     trellis: Glm53Exl3Buffer,
     scale_in: Glm53Exl3Buffer,
     scale_out: Glm53Exl3Buffer,
+    native_bf16: Option<Glm53Exl3Buffer>,
+    native_nvfp4: Option<Glm53NativeNvfp4Linear>,
+    nvfp4_gemv: Nvfp4GemvKernels,
+    native_mxfp8: Option<Glm53NativeMxfp8Linear>,
 }
 
 /// Loaded cooperative kernel plus the immutable plan for one invocation shape.
@@ -36,12 +125,30 @@ pub struct PreparedGlm53Exl3Linear {
     scale_out: Glm53Exl3Buffer,
 }
 
-/// Prepared F16 EXL3 projection wrapped for Atlas's BF16 activation graph.
+/// Prepared F16 EXL3, native BF16, or native NVFP4 projection wrapped for Atlas's BF16 graph.
 pub struct PreparedGlm53Exl3Bf16Linear {
-    linear: PreparedGlm53Exl3Linear,
-    casts: Glm53Exl3CastKernels,
-    input_cast: Glm53Exl3CastPlan,
-    output_cast: Glm53Exl3CastPlan,
+    inner: PreparedGlm53Bf16Inner,
+}
+
+enum PreparedGlm53Bf16Inner {
+    Exl3 {
+        linear: PreparedGlm53Exl3Linear,
+        casts: Glm53Exl3CastKernels,
+        input_cast: Glm53Exl3CastPlan,
+        output_cast: Glm53Exl3CastPlan,
+    },
+    NativeBf16 {
+        plan: Glm53Exl3GemmPlan,
+        weight_bf16: Glm53Exl3Buffer,
+    },
+    NativeNvfp4 {
+        plan: Glm53Exl3GemmPlan,
+        linear: Glm53Exl3Linear,
+    },
+    NativeMxfp8 {
+        plan: Glm53Exl3GemmPlan,
+        linear: Glm53Exl3Linear,
+    },
 }
 
 /// Caller-owned activation and workspace buffers for an EXL3 invocation.
@@ -110,6 +217,401 @@ impl Glm53Exl3Linear {
         self.scale_out
     }
 
+    pub fn native_bf16_buffer(&self) -> Option<Glm53Exl3Buffer> {
+        self.native_bf16
+    }
+
+    pub fn native_nvfp4(&self) -> Option<Glm53NativeNvfp4Linear> {
+        self.native_nvfp4
+    }
+
+    pub fn native_mxfp8(&self) -> Option<Glm53NativeMxfp8Linear> {
+        self.native_mxfp8
+    }
+
+    /// Bind an uncompressed rank-2 BF16 `[size_n, size_k]` projection matrix.
+    pub fn from_native_bf16(
+        logical_name: impl Into<String>,
+        size_k: u32,
+        size_n: u32,
+        bf16: Glm53Exl3Buffer,
+    ) -> Result<Self> {
+        let expected = usize::try_from(size_k)?
+            .checked_mul(usize::try_from(size_n)?)
+            .and_then(|e| e.checked_mul(2))
+            .context("GLM native BF16 projection byte overflow")?;
+        ensure!(
+            size_k != 0 && size_n != 0 && bf16.ptr != DevicePtr::NULL && bf16.bytes == expected,
+            "GLM native BF16 projection extent mismatch"
+        );
+        let empty = Glm53Exl3Buffer {
+            ptr: DevicePtr::NULL,
+            bytes: 0,
+        };
+        Ok(Self {
+            logical_name: logical_name.into(),
+            size_k,
+            size_n,
+            bits: 16,
+            trellis: empty,
+            scale_in: empty,
+            scale_out: empty,
+            native_bf16: Some(bf16),
+            native_nvfp4: None,
+            nvfp4_gemv: Nvfp4GemvKernels::default(),
+            native_mxfp8: None,
+        })
+    }
+
+    /// Attach pre-resolved SM121 small-`M` (`1..=8`) `H_128 -> FP16` + zero-SMEM `NVFP4` GEMV kernels.
+    #[must_use]
+    pub fn with_nvfp4_gemv_kernels(
+        mut self,
+        rot_f16: Option<KernelHandle>,
+        m1: Option<KernelHandle>,
+        m5: Option<KernelHandle>,
+        m8: Option<KernelHandle>,
+    ) -> Self {
+        self.nvfp4_gemv = Nvfp4GemvKernels {
+            rot_f16,
+            m1,
+            m5,
+            m8,
+        };
+        self
+    }
+
+    /// Bind a Hadamard-128 input-rotated `NVFP4` (`E2M1` + `128x4` `UE4M3`) `[size_n, size_k]` matrix.
+    pub fn from_native_nvfp4(
+        logical_name: impl Into<String>,
+        size_k: u32,
+        size_n: u32,
+        nvfp4: Glm53NativeNvfp4Linear,
+    ) -> Result<Self> {
+        ensure!(
+            size_k != 0
+                && size_k.is_multiple_of(128)
+                && size_n != 0
+                && size_n.is_multiple_of(8)
+                && nvfp4.scratch_max_rows != 0,
+            "GLM native NVFP4 projection dimensions unsupported (k={size_k}, n={size_n})"
+        );
+        let expected_e2m1 = usize::try_from(size_n)?
+            .checked_mul(usize::try_from(size_k / 2)?)
+            .context("GLM native NVFP4 E2M1 byte overflow")?;
+        let expected_scales = spark_runtime::cublaslt::block_scale_padded_bytes(
+            size_n,
+            size_k,
+            spark_runtime::cublaslt::NVFP4_BLOCK_SIZE,
+        );
+        ensure!(
+            nvfp4.weight_e2m1.ptr != DevicePtr::NULL
+                && nvfp4.weight_e2m1.bytes == expected_e2m1
+                && nvfp4.weight_scale_128x4.ptr != DevicePtr::NULL
+                && nvfp4.weight_scale_128x4.bytes == expected_scales
+                && nvfp4.scratch_rot_bf16.ptr != DevicePtr::NULL
+                && nvfp4.scratch_packed_e2m1.ptr != DevicePtr::NULL
+                && nvfp4.scratch_scale_128x4.ptr != DevicePtr::NULL
+                && nvfp4.scratch_scalars.ptr != DevicePtr::NULL
+                && nvfp4.scratch_scalars.bytes >= 8,
+            "GLM native NVFP4 projection buffer extent mismatch"
+        );
+        let empty = Glm53Exl3Buffer {
+            ptr: DevicePtr::NULL,
+            bytes: 0,
+        };
+        Ok(Self {
+            logical_name: logical_name.into(),
+            size_k,
+            size_n,
+            bits: 4,
+            trellis: empty,
+            scale_in: empty,
+            scale_out: empty,
+            native_bf16: None,
+            native_nvfp4: Some(nvfp4),
+            nvfp4_gemv: Nvfp4GemvKernels::default(),
+            native_mxfp8: None,
+        })
+    }
+
+    /// Bind a native OCP `MXFP8` (`E4M3` + `128x4` `UE8M0`) `[size_n, size_k]` matrix.
+    pub fn from_native_mxfp8(
+        logical_name: impl Into<String>,
+        size_k: u32,
+        size_n: u32,
+        mxfp8: Glm53NativeMxfp8Linear,
+    ) -> Result<Self> {
+        ensure!(
+            size_k != 0
+                && size_k.is_multiple_of(128)
+                && size_n != 0
+                && size_n.is_multiple_of(8)
+                && mxfp8.scratch_max_rows != 0,
+            "GLM native MXFP8 projection dimensions unsupported (k={size_k}, n={size_n})"
+        );
+        let expected_e4m3 = usize::try_from(size_n)?
+            .checked_mul(usize::try_from(size_k)?)
+            .context("GLM native MXFP8 E4M3 byte overflow")?;
+        let expected_scales = spark_runtime::cublaslt::block_scale_padded_bytes(
+            size_n,
+            size_k,
+            spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+        );
+        ensure!(
+            mxfp8.weight_e4m3.ptr != DevicePtr::NULL
+                && mxfp8.weight_e4m3.bytes == expected_e4m3
+                && mxfp8.weight_scale_128x4.ptr != DevicePtr::NULL
+                && mxfp8.weight_scale_128x4.bytes == expected_scales
+                && mxfp8.scratch_e4m3.ptr != DevicePtr::NULL
+                && mxfp8.scratch_scale_128x4.ptr != DevicePtr::NULL,
+            "GLM native MXFP8 projection buffer extent mismatch"
+        );
+        let empty = Glm53Exl3Buffer {
+            ptr: DevicePtr::NULL,
+            bytes: 0,
+        };
+        Ok(Self {
+            logical_name: logical_name.into(),
+            size_k,
+            size_n,
+            bits: 8,
+            trellis: empty,
+            scale_in: empty,
+            scale_out: empty,
+            native_bf16: None,
+            native_nvfp4: None,
+            nvfp4_gemv: Nvfp4GemvKernels::default(),
+            native_mxfp8: Some(mxfp8),
+        })
+    }
+
+    /// Quantize activations on-the-fly to `MXFP8` (`E4M3` + `UE8M0`) and execute
+    /// `cublaslt::mxfp8_gemm_block_scaled` into BF16 output.
+    pub fn launch_native_mxfp8(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        input_bf16: DevicePtr,
+        output_bf16: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        let mxfp8 = self
+            .native_mxfp8
+            .context("GLM linear is not bound as native MXFP8")?;
+        ensure!(
+            rows != 0 && input_bf16 != DevicePtr::NULL && output_bf16 != DevicePtr::NULL,
+            "GLM native MXFP8 launch requires nonzero rows and non-null pointers"
+        );
+        // Bandwidth-optimal small-M BF16-activation x MXFP8-weight GEMV when `A` fits in SM121 L1:
+        // eliminates the `quant_128x4` launch and avoids E4M3 activation quantization loss.
+        let act_bytes = usize::try_from(rows)?
+            .saturating_mul(usize::try_from(self.size_k)?)
+            .saturating_mul(2);
+        if rows <= 8 && act_bytes <= 98_304 {
+            let gemv_k = match rows {
+                1 => mxfp8.gemv_m1_kernel,
+                2..=5 => mxfp8.gemv_m5_kernel,
+                _ => mxfp8.gemv_m8_kernel,
+            };
+            if let Some(k) = gemv_k {
+                return KernelLaunch::new(gpu, k)
+                    .grid([self.size_n.div_ceil(8), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(input_bf16)
+                    .arg_ptr(mxfp8.weight_e4m3.ptr)
+                    .arg_ptr(mxfp8.weight_scale_128x4.ptr)
+                    .arg_ptr(output_bf16)
+                    .arg_u32(rows)
+                    .arg_u32(self.size_n)
+                    .arg_u32(self.size_k)
+                    .launch(stream);
+            }
+        }
+        let chunk_cap = mxfp8
+            .scratch_max_rows
+            .min(GLM53_EXL3_DEFAULT_WIDE_ROWS as u32)
+            .max(1);
+
+        let mut first = 0u32;
+        while first < rows {
+            let chunk_rows = (rows - first).min(chunk_cap);
+            let e4m3_need = usize::try_from(chunk_rows)? * usize::try_from(self.size_k)?;
+            let scale_need = spark_runtime::cublaslt::block_scale_padded_bytes(
+                chunk_rows,
+                self.size_k,
+                spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+            );
+            ensure!(
+                mxfp8.scratch_e4m3.bytes >= e4m3_need
+                    && mxfp8.scratch_scale_128x4.bytes >= scale_need,
+                "GLM native MXFP8 activation scratch overflow (rows={chunk_rows}, k={})",
+                self.size_k
+            );
+
+            let in_ptr = DevicePtr(input_bf16.0 + u64::from(first) * u64::from(self.size_k) * 2);
+            let out_ptr = DevicePtr(output_bf16.0 + u64::from(first) * u64::from(self.size_n) * 2);
+            let grid = [self.size_k / 128, chunk_rows.div_ceil(4), 1];
+
+            KernelLaunch::new(gpu, mxfp8.quant_128x4_kernel)
+                .grid(grid)
+                .block([128, 1, 1])
+                .arg_ptr(in_ptr)
+                .arg_ptr(mxfp8.scratch_e4m3.ptr)
+                .arg_ptr(mxfp8.scratch_scale_128x4.ptr)
+                .arg_u32(chunk_rows)
+                .arg_u32(self.size_k)
+                .launch(stream)?;
+
+            spark_runtime::cublaslt::mxfp8_gemm_block_scaled(
+                mxfp8.scratch_e4m3.ptr.0,
+                mxfp8.scratch_scale_128x4.ptr.0,
+                mxfp8.weight_e4m3.ptr.0,
+                mxfp8.weight_scale_128x4.ptr.0,
+                out_ptr.0,
+                chunk_rows,
+                self.size_n,
+                self.size_k,
+                self.size_n,
+                1.0,
+                0.0,
+                stream,
+            )?;
+
+            first += chunk_rows;
+        }
+        Ok(())
+    }
+
+    /// Execute `(X H_128^T) (W H_128^T)^T = X W^T` via fused SM121 `H_128` + `NVFP4` quantize and
+    /// zero-sync `cublaslt::nvfp4_gemm_block_scaled` (`CUBLASLT_POINTER_MODE_DEVICE`).
+    pub fn launch_native_nvfp4(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        input_bf16: DevicePtr,
+        output_bf16: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        let nvfp4 = self
+            .native_nvfp4
+            .context("GLM linear is not bound as native NVFP4")?;
+        ensure!(
+            rows != 0 && input_bf16 != DevicePtr::NULL && output_bf16 != DevicePtr::NULL,
+            "GLM native NVFP4 launch requires nonzero rows and non-null pointers"
+        );
+        let weight_s2 = f32::from_bits(nvfp4.weight_s2_bits);
+        // V2 zero-SMEM, zero-barrier FP16x2 FMA small-M GEMV for decode, C=4/C=8 & DFlash2 (`rows <= 8`):
+        // rotates `A_bf16` ONCE into `scratch_rot_bf16` (normalized FP16) + `scratch_scalars` (`d_row_scale`),
+        // then runs 8-warp `uint4` E2M1 GEMV (`231 GB/s` M=1, `184 GB/s` M=5, `124 GB/s` M=8).
+        let rot_f16_need = usize::try_from(rows)? * usize::try_from(self.size_k)? * 2;
+        if rows <= 8
+            && nvfp4.scratch_rot_bf16.bytes >= rot_f16_need
+            && nvfp4.scratch_scalars.bytes >= 32
+        {
+            let gemv_k = match rows {
+                1 => self.nvfp4_gemv.m1,
+                2..=5 => self.nvfp4_gemv.m5,
+                _ => self.nvfp4_gemv.m8,
+            };
+            if let (Some(rot_k), Some(k)) = (self.nvfp4_gemv.rot_f16, gemv_k) {
+                KernelLaunch::new(gpu, rot_k)
+                    .grid([rows, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(input_bf16)
+                    .arg_ptr(nvfp4.scratch_rot_bf16.ptr)
+                    .arg_ptr(nvfp4.scratch_scalars.ptr)
+                    .arg_u32(rows)
+                    .arg_u32(self.size_k)
+                    .launch(stream)?;
+
+                return KernelLaunch::new(gpu, k)
+                    .grid([self.size_n.div_ceil(8), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(nvfp4.scratch_rot_bf16.ptr)
+                    .arg_ptr(nvfp4.scratch_scalars.ptr)
+                    .arg_ptr(nvfp4.weight_e2m1.ptr)
+                    .arg_ptr(nvfp4.weight_scale_128x4.ptr)
+                    .arg_f32(weight_s2)
+                    .arg_ptr(output_bf16)
+                    .arg_u32(rows)
+                    .arg_u32(self.size_n)
+                    .arg_u32(self.size_k)
+                    .launch(stream);
+            }
+        }
+        let chunk_cap = nvfp4
+            .scratch_max_rows
+            .min(GLM53_EXL3_DEFAULT_WIDE_ROWS as u32)
+            .max(1);
+        let d_amax = nvfp4.scratch_scalars.ptr;
+        let d_alpha = DevicePtr(nvfp4.scratch_scalars.ptr.0 + 4);
+
+        let mut first = 0u32;
+        while first < rows {
+            let chunk_rows = (rows - first).min(chunk_cap);
+            let rot_need = usize::try_from(chunk_rows)? * usize::try_from(self.size_k)? * 2;
+            let pack_need = usize::try_from(chunk_rows)? * usize::try_from(self.size_k / 2)?;
+            let scale_need = spark_runtime::cublaslt::block_scale_padded_bytes(
+                chunk_rows,
+                self.size_k,
+                spark_runtime::cublaslt::NVFP4_BLOCK_SIZE,
+            );
+            ensure!(
+                nvfp4.scratch_rot_bf16.bytes >= rot_need
+                    && nvfp4.scratch_packed_e2m1.bytes >= pack_need
+                    && nvfp4.scratch_scale_128x4.bytes >= scale_need,
+                "GLM native NVFP4 activation scratch overflow (rows={chunk_rows}, k={})",
+                self.size_k
+            );
+
+            let in_ptr = DevicePtr(input_bf16.0 + u64::from(first) * u64::from(self.size_k) * 2);
+            let out_ptr = DevicePtr(output_bf16.0 + u64::from(first) * u64::from(self.size_n) * 2);
+
+            gpu.memset_u32_async(d_amax, 0, 1, stream)?;
+
+            let grid = [self.size_k / 128, chunk_rows.div_ceil(4), 1];
+            KernelLaunch::new(gpu, nvfp4.rot_amax_kernel)
+                .grid(grid)
+                .block([128, 1, 1])
+                .arg_ptr(in_ptr)
+                .arg_ptr(nvfp4.scratch_rot_bf16.ptr)
+                .arg_ptr(d_amax)
+                .arg_u32(chunk_rows)
+                .arg_u32(self.size_k)
+                .launch(stream)?;
+
+            KernelLaunch::new(gpu, nvfp4.quant_128x4_kernel)
+                .grid(grid)
+                .block([128, 1, 1])
+                .arg_ptr(nvfp4.scratch_rot_bf16.ptr)
+                .arg_ptr(d_amax)
+                .arg_ptr(nvfp4.scratch_packed_e2m1.ptr)
+                .arg_ptr(nvfp4.scratch_scale_128x4.ptr)
+                .arg_ptr(d_alpha)
+                .arg_f32(weight_s2)
+                .arg_u32(chunk_rows)
+                .arg_u32(self.size_k)
+                .launch(stream)?;
+
+            spark_runtime::cublaslt::nvfp4_gemm_block_scaled(
+                nvfp4.scratch_packed_e2m1.ptr.0,
+                nvfp4.scratch_scale_128x4.ptr.0,
+                nvfp4.weight_e2m1.ptr.0,
+                nvfp4.weight_scale_128x4.ptr.0,
+                out_ptr.0,
+                chunk_rows,
+                self.size_n,
+                self.size_k,
+                self.size_n,
+                spark_runtime::cublaslt::BlockScaleScalars::device_alpha(d_alpha.0),
+                stream,
+            )?;
+            first += chunk_rows;
+        }
+        Ok(())
+    }
+
     /// Resolve the exact pinned kernel and invocation plan before execution.
     pub fn prepare(
         &self,
@@ -164,11 +666,57 @@ impl Glm53Exl3Linear {
         gpu: &dyn GpuBackend,
         rows: u32,
     ) -> Result<PreparedGlm53Exl3Bf16Linear> {
+        if let Some(weight_bf16) = self.native_bf16 {
+            let plan =
+                Glm53Exl3GemmPlan::new(rows, self.size_k, self.size_n, 4, Glm53Exl3Output::F16)?;
+            return Ok(PreparedGlm53Exl3Bf16Linear {
+                inner: PreparedGlm53Bf16Inner::NativeBf16 { plan, weight_bf16 },
+            });
+        }
+        if self.native_nvfp4.is_some() {
+            let plan =
+                Glm53Exl3GemmPlan::new(rows, self.size_k, self.size_n, 4, Glm53Exl3Output::F16)?;
+            let mut linear = self.clone();
+            if linear.nvfp4_gemv.m1.is_none()
+                && linear.nvfp4_gemv.m5.is_none()
+                && linear.nvfp4_gemv.m8.is_none()
+            {
+                linear.nvfp4_gemv = Nvfp4GemvKernels {
+                    rot_f16: gpu
+                        .kernel("fq4_gauge_moe", "glm53_fq4_spine_rot_f16_sm121")
+                        .ok(),
+                    m1: gpu
+                        .kernel("fq4_gauge_moe", "glm53_fq4_spine_nvfp4_gemv_m1_sm121")
+                        .ok(),
+                    m5: gpu
+                        .kernel("fq4_gauge_moe", "glm53_fq4_spine_nvfp4_gemv_m5_sm121")
+                        .ok(),
+                    m8: gpu
+                        .kernel("fq4_gauge_moe", "glm53_fq4_spine_nvfp4_gemv_m8_sm121")
+                        .ok(),
+                };
+            }
+            return Ok(PreparedGlm53Exl3Bf16Linear {
+                inner: PreparedGlm53Bf16Inner::NativeNvfp4 { plan, linear },
+            });
+        }
+        if self.native_mxfp8.is_some() {
+            let plan =
+                Glm53Exl3GemmPlan::new(rows, self.size_k, self.size_n, 4, Glm53Exl3Output::F16)?;
+            return Ok(PreparedGlm53Exl3Bf16Linear {
+                inner: PreparedGlm53Bf16Inner::NativeMxfp8 {
+                    plan,
+                    linear: self.clone(),
+                },
+            });
+        }
         Ok(PreparedGlm53Exl3Bf16Linear {
-            linear: self.prepare(gpu, rows, Glm53Exl3Output::F16)?,
-            casts: Glm53Exl3CastKernels::load(gpu)?,
-            input_cast: Glm53Exl3CastPlan::new(rows, self.size_k)?,
-            output_cast: Glm53Exl3CastPlan::new(rows, self.size_n)?,
+            inner: PreparedGlm53Bf16Inner::Exl3 {
+                linear: self.prepare(gpu, rows, Glm53Exl3Output::F16)?,
+                casts: Glm53Exl3CastKernels::load(gpu)?,
+                input_cast: Glm53Exl3CastPlan::new(rows, self.size_k)?,
+                output_cast: Glm53Exl3CastPlan::new(rows, self.size_n)?,
+            },
         })
     }
 
@@ -181,11 +729,17 @@ impl Glm53Exl3Linear {
         gpu: &dyn GpuBackend,
         rows: u32,
     ) -> Result<PreparedGlm53Exl3Bf16Linear> {
+        if self.native_bf16.is_some() || self.native_nvfp4.is_some() || self.native_mxfp8.is_some()
+        {
+            return self.prepare_bf16(gpu, rows);
+        }
         Ok(PreparedGlm53Exl3Bf16Linear {
-            linear: self.prepare_row_exact(gpu, rows, Glm53Exl3Output::F16)?,
-            casts: Glm53Exl3CastKernels::load(gpu)?,
-            input_cast: Glm53Exl3CastPlan::new(rows, self.size_k)?,
-            output_cast: Glm53Exl3CastPlan::new(rows, self.size_n)?,
+            inner: PreparedGlm53Bf16Inner::Exl3 {
+                linear: self.prepare_row_exact(gpu, rows, Glm53Exl3Output::F16)?,
+                casts: Glm53Exl3CastKernels::load(gpu)?,
+                input_cast: Glm53Exl3CastPlan::new(rows, self.size_k)?,
+                output_cast: Glm53Exl3CastPlan::new(rows, self.size_n)?,
+            },
         })
     }
 }
@@ -220,12 +774,17 @@ impl PreparedGlm53Exl3Linear {
 
 impl PreparedGlm53Exl3Bf16Linear {
     pub fn plan(&self) -> &Glm53Exl3GemmPlan {
-        self.linear.plan()
+        match &self.inner {
+            PreparedGlm53Bf16Inner::Exl3 { linear, .. } => linear.plan(),
+            PreparedGlm53Bf16Inner::NativeBf16 { plan, .. }
+            | PreparedGlm53Bf16Inner::NativeNvfp4 { plan, .. }
+            | PreparedGlm53Bf16Inner::NativeMxfp8 { plan, .. } => plan,
+        }
     }
 
-    /// Convert BF16 input, execute EXL3, and convert its F16 result to BF16.
+    /// Execute the prepared EXL3, native BF16, or native NVFP4 projection into BF16 output.
     ///
-    /// All three launches stay on `stream`; this method does not allocate or
+    /// All launches stay on `stream`; this method does not allocate or
     /// synchronize, so callers retain graph-capture and ownership control.
     pub fn launch(
         &self,
@@ -233,30 +792,67 @@ impl PreparedGlm53Exl3Bf16Linear {
         buffers: Glm53Exl3Bf16LinearBuffers,
         stream: u64,
     ) -> Result<()> {
-        self.casts.bf16_to_f16(
-            gpu,
-            self.input_cast,
-            buffers.input_bf16,
-            buffers.input_f16,
-            stream,
-        )?;
-        self.linear.launch(
-            gpu,
-            Glm53Exl3LinearBuffers {
-                input_f16: buffers.input_f16,
-                output: buffers.output_f16,
-                locks_i32: buffers.locks_i32,
-                input_hadamard_f16: buffers.input_hadamard_f16,
-            },
-            stream,
-        )?;
-        self.casts.f16_to_bf16(
-            gpu,
-            self.output_cast,
-            buffers.output_f16,
-            buffers.output_bf16,
-            stream,
-        )
+        match &self.inner {
+            PreparedGlm53Bf16Inner::Exl3 {
+                linear,
+                casts,
+                input_cast,
+                output_cast,
+            } => {
+                casts.bf16_to_f16(
+                    gpu,
+                    *input_cast,
+                    buffers.input_bf16,
+                    buffers.input_f16,
+                    stream,
+                )?;
+                linear.launch(
+                    gpu,
+                    Glm53Exl3LinearBuffers {
+                        input_f16: buffers.input_f16,
+                        output: buffers.output_f16,
+                        locks_i32: buffers.locks_i32,
+                        input_hadamard_f16: buffers.input_hadamard_f16,
+                    },
+                    stream,
+                )?;
+                casts.f16_to_bf16(
+                    gpu,
+                    *output_cast,
+                    buffers.output_f16,
+                    buffers.output_bf16,
+                    stream,
+                )
+            }
+            PreparedGlm53Bf16Inner::NativeBf16 { plan, weight_bf16 } => {
+                for (first, rows) in glm53_gemm_row_slices(plan.rows) {
+                    spark_runtime::cublaslt::bf16_gemm_act_weight_t(
+                        buffers.input_bf16.ptr.0 + u64::from(first) * u64::from(plan.size_k) * 2,
+                        weight_bf16.ptr.0,
+                        buffers.output_bf16.ptr.0 + u64::from(first) * u64::from(plan.size_n) * 2,
+                        rows,
+                        plan.size_n,
+                        plan.size_k,
+                        stream,
+                    )?;
+                }
+                Ok(())
+            }
+            PreparedGlm53Bf16Inner::NativeNvfp4 { plan, linear } => linear.launch_native_nvfp4(
+                gpu,
+                plan.rows,
+                buffers.input_bf16.ptr,
+                buffers.output_bf16.ptr,
+                stream,
+            ),
+            PreparedGlm53Bf16Inner::NativeMxfp8 { plan, linear } => linear.launch_native_mxfp8(
+                gpu,
+                plan.rows,
+                buffers.input_bf16.ptr,
+                buffers.output_bf16.ptr,
+                stream,
+            ),
+        }
     }
 }
 
@@ -314,6 +910,10 @@ fn bind_parts(
         trellis: buffer(trellis),
         scale_in: buffer(scale_in),
         scale_out: buffer(scale_out),
+        native_bf16: None,
+        native_nvfp4: None,
+        nvfp4_gemv: Nvfp4GemvKernels::default(),
+        native_mxfp8: None,
     })
 }
 

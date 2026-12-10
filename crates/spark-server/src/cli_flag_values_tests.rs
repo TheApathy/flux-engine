@@ -148,16 +148,30 @@ fn auxiliary_spec_modes_cannot_silently_shadow_another_mode() {
     dual_arm.speculative = true;
     assert!(crate::cli::validate_serve_args(&dual_arm).is_ok());
 
+    // `--dflash --ngram-speculative` (and its `--ngram` alias) passes CLI
+    // validation so GLM-5.3 DFlash2 can admit the lossless hybrid arbiter;
+    // non-GLM models still fail closed in `resolve_glm_dflash` at load time.
+    let mut dflash_ngram = base.clone();
+    dflash_ngram.ngram_speculative = true;
+    assert!(crate::cli::validate_serve_args(&dflash_ngram).is_ok());
+    let dflash_ngram_alias =
+        crate::cli::ServeArgs::parse_from(["spark", "org/m", "--dflash", "--ngram"]);
+    assert!(dflash_ngram_alias.ngram_speculative);
+    assert!(crate::cli::validate_serve_args(&dflash_ngram_alias).is_ok());
+
+    let mut triple = dual_arm;
+    triple.ngram_speculative = true;
+    let triple_error = crate::cli::validate_serve_args(&triple).expect_err("refused");
+    assert!(
+        triple_error.contains("--ngram-speculative"),
+        "{triple_error}"
+    );
+
     let mut self_spec = base.clone();
     self_spec.self_speculative = true;
     let self_error = crate::cli::validate_serve_args(&self_spec).expect_err("refused");
     assert!(self_error.contains("--self-speculative"), "{self_error}");
     assert!(self_error.contains("silently bypass"), "{self_error}");
-
-    let mut ngram = base.clone();
-    ngram.ngram_speculative = true;
-    let ngram_error = crate::cli::validate_serve_args(&ngram).expect_err("refused");
-    assert!(ngram_error.contains("--ngram-speculative"), "{ngram_error}");
 
     let mut both = self_spec;
     both.ngram_speculative = true;
@@ -169,7 +183,7 @@ fn auxiliary_spec_modes_cannot_silently_shadow_another_mode() {
         let args = crate::cli::ServeArgs::parse_from(["spark", "org/m", "--speculative", flag]);
         let error = crate::cli::validate_serve_args(&args).expect_err("shadowing refused");
         assert!(error.contains(flag), "{flag}: {error}");
-        assert!(error.contains("sole supported dual-arm"), "{flag}: {error}");
+        assert!(error.contains("dual-arm"), "{flag}: {error}");
     }
 }
 
@@ -256,7 +270,20 @@ fn dflash_draft_sample_method_is_closed_and_non_greedy_cannot_be_inert() {
     ]);
     let error = crate::cli::validate_serve_args(&dual_arm)
         .expect_err("MTP cannot publish a sampled DFlash q frame");
-    assert!(error.contains("MTP arm"), "{error}");
+    assert!(error.contains("sparse-q"), "{error}");
+
+    let prob_ngram = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--dflash",
+        "--ngram",
+        "--dflash-draft-sample-method",
+        "probabilistic",
+        "--experimental-dflash-probabilistic",
+    ]);
+    let error = crate::cli::validate_serve_args(&prob_ngram)
+        .expect_err("n-gram cannot publish a sampled DFlash q frame");
+    assert!(error.contains("--ngram-speculative"), "{error}");
 
     let inert = crate::cli::ServeArgs::parse_from([
         "spark",

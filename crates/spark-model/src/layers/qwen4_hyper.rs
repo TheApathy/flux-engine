@@ -1475,6 +1475,35 @@ impl Qwen4HyperConnection {
         Ok(mixed)
     }
 
+    /// Apply this hyperconnection's per-stream group RMSNorm (`qwen4_hc_group_norm`)
+    /// directly from `hyper` (`[num_tokens, hc_count * hidden_size]` BF16) into
+    /// `out_residual` (`[num_tokens, hc_count * hidden_size]` BF16).
+    /// Used by `Q4-DSpark-16` (`fc_hc4`) prefill capture after the final layer so
+    /// prompt tokens populate `ctx_hc4_acc` identically to verify rows.
+    pub(crate) fn group_norm_into(
+        &self,
+        hyper: DevicePtr,
+        out_residual: DevicePtr,
+        num_tokens: usize,
+        gpu: &dyn GpuBackend,
+        eps: f32,
+        stream: u64,
+    ) -> Result<()> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        KernelLaunch::new(gpu, self.group_norm_k)
+            .grid([num_tokens as u32, self.hc_count as u32, 1])
+            .block([self.hidden_size.min(1024) as u32, 1, 1])
+            .arg_ptr(hyper)
+            .arg_ptr(self.norm.weight)
+            .arg_ptr(out_residual)
+            .arg_u32(self.hidden_size as u32)
+            .arg_u32(self.hc_count as u32)
+            .arg_f32(eps)
+            .launch(stream)
+    }
+
     /// Mix up to 32 contiguous hyperconnection rows while streaming each
     /// projection weight once. The exact M4 kernel preserves K1 lane
     /// ownership, operation order, reduction tree, and BF16 rounding, unlike

@@ -28,7 +28,9 @@ use crate::weight_loader::{
 use super::arena::Glm53ArenaPlan;
 use super::capture_slots::Glm53CaptureSlots;
 use super::dflash2_runtime::Glm53Dflash2Runtime;
-use super::dispatch::{Glm53AttentionBinding, Glm53Dispatcher, Glm53LayerHyperOperands};
+use super::dispatch::{
+    Glm53AttentionBinding, Glm53Dispatcher, Glm53Exl3DispatcherKernels, Glm53LayerHyperOperands,
+};
 use super::dsa_attention::{Glm53DsaCacheSlots, Glm53DsaLayerGeometry};
 use super::kda_attention::Glm53KdaConvSlots;
 use super::kda_state_binding::Glm53KdaScratchState;
@@ -98,6 +100,20 @@ struct WalkState {
     poisoned_stream: Option<u64>,
 }
 
+struct SlotState {
+    live: bool,
+    position: u32,
+    nonce: u64,
+    generation: u64,
+    poisoned_stream: Option<u64>,
+}
+
+struct SlotBuffers {
+    kda_states: Vec<Glm53KdaScratchState>,
+    kda_conv: Vec<Glm53KdaConvSlots>,
+    dsa_cache: Vec<Glm53DsaCacheSlots>,
+}
+
 #[derive(Clone, Copy)]
 enum WalkInput {
     Token(u32),
@@ -137,6 +153,8 @@ pub struct Glm53Exl3Model {
     dsa_verify_backup: Mutex<DevicePtr>,
     schedule: Glm53TargetSchedule,
     logits: DevicePtr,
+    logits_rows: usize,
+    cached_kernels: Glm53Exl3DispatcherKernels,
     dflash2_argmax_allocation: DevicePtr,
     dflash2_argmax_kernel: KernelHandle,
     dflash2_device_argmax: bool,
@@ -145,9 +163,12 @@ pub struct Glm53Exl3Model {
     ffn_graphs: super::ffn_graph_runtime::FfnGraphs,
     exl3_prefill_overlap: Option<Glm53MoeOverlap>,
     capacity: u32,
+    max_batch: u32,
     plan: Glm53ArenaPlan,
     state: Mutex<WalkState>,
     live_sequence: AtomicBool,
+    slot_states: Vec<SlotBuffers>,
+    slots: Mutex<Vec<SlotState>>,
     verify_binding_owner: VerifyBindingOwner,
     verify_readback: Mutex<OwnedReadback>,
     vision_catalog: Option<Glm53Exl3VisionCatalog>,
@@ -236,6 +257,36 @@ impl Glm53Exl3Model {
         Ok(())
     }
 
+    pub fn max_batch(&self) -> u32 {
+        self.max_batch
+    }
+
+    /// Estimate `Glm53WalkScratch` bytes for preflight and preload fit checks
+    /// without allocating any GPU memory.
+    pub fn estimated_walk_scratch_bytes(positions: u32, is_fq4: bool) -> Result<u64> {
+        let route_policy = Glm53Exl3RoutePolicy::parse(
+            std::env::var_os("ATLAS_GLM53_EXL3_ROUTE_PRIVATE").as_deref(),
+            std::env::var_os("ATLAS_GLM53_EXL3_ROUTE_PRIVATE_PREFILL").as_deref(),
+        )?;
+        let configured_rows = super::prefill_exl3::configured_layer_major_rows()?;
+        let wide_extent = if is_fq4 {
+            let layer_major =
+                std::env::var("ATLAS_GLM53_LAYER_MAJOR_PREFILL").as_deref() == Ok("1");
+            let custom_rows = if layer_major {
+                configured_rows.min(2048)
+            } else {
+                16
+            };
+            Glm53WideExtent::for_bounded_context(custom_rows, positions)?
+        } else {
+            Glm53WideExtent::for_rows(configured_rows, positions)?
+        };
+        Ok(Glm53WalkScratch::required_bytes_with_extent(
+            route_policy,
+            wide_extent,
+        ))
+    }
+
     pub fn new(
         gpu: std::sync::Arc<dyn GpuBackend>,
         device_store: Glm53Exl3DeviceStore,
@@ -243,7 +294,46 @@ impl Glm53Exl3Model {
         weights: Glm53Exl3TargetWeights,
         positions: u32,
     ) -> Result<Self> {
-        Self::new_inner(gpu, device_store, native_store, weights, None, positions)
+        Self::new_inner(
+            gpu,
+            device_store,
+            native_store,
+            weights,
+            None,
+            positions,
+            1,
+            true,
+        )
+    }
+
+    pub fn new_fq4(
+        gpu: std::sync::Arc<dyn GpuBackend>,
+        native_store: Glm53Exl3NativeStore,
+        weights: Glm53Exl3TargetWeights,
+        positions: u32,
+    ) -> Result<Self> {
+        Self::new_fq4_batched(gpu, native_store, weights, positions, 1)
+    }
+
+    /// Construct a batched GLM-5.3 FluxQuant-4 target owning `max_batch`
+    /// (`1..=8`) independent sequence slots inside one checked arena.
+    pub fn new_fq4_batched(
+        gpu: std::sync::Arc<dyn GpuBackend>,
+        native_store: Glm53Exl3NativeStore,
+        weights: Glm53Exl3TargetWeights,
+        positions: u32,
+        max_batch: u32,
+    ) -> Result<Self> {
+        Self::new_inner(
+            gpu,
+            Glm53Exl3DeviceStore::empty(),
+            native_store,
+            weights,
+            None,
+            positions,
+            max_batch,
+            false,
+        )
     }
 
     pub fn new_multimodal(
@@ -261,9 +351,12 @@ impl Glm53Exl3Model {
             weights,
             Some(vision_catalog),
             positions,
+            1,
+            true,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_inner(
         gpu: std::sync::Arc<dyn GpuBackend>,
         device_store: Glm53Exl3DeviceStore,
@@ -271,15 +364,44 @@ impl Glm53Exl3Model {
         weights: Glm53Exl3TargetWeights,
         vision_catalog: Option<Glm53Exl3VisionCatalog>,
         positions: u32,
+        max_batch: u32,
+        require_exl3_admission: bool,
     ) -> Result<Self> {
-        Glm53Model::admit(Glm53AdmissionScope::Exl3TargetOnly)?;
+        ensure!(
+            (1..=8).contains(&max_batch),
+            "GLM EXL3 max_batch {max_batch} must be in 1..=8"
+        );
+        if require_exl3_admission {
+            Glm53Model::admit(Glm53AdmissionScope::Exl3TargetOnly)?;
+        }
         let negative_control = super::target_only_admission::negative_control_active()?;
+        ensure!(
+            require_exl3_admission || !negative_control,
+            "GLM-5.3 FQ4 target refuses construction while ATLAS_GLM53_NEGATIVE_CONTROL is set"
+        );
         ensure!(
             !(negative_control && super::kda_attention::kda_oop_enabled()),
             "ATLAS_GLM53_NEGATIVE_CONTROL=skip-kda-commit cannot be combined with ATLAS_GLM53_KDA_OOP=1"
         );
+        let has_custom_routed = weights.layers.iter().any(|l| {
+            matches!(
+                &l.ffn,
+                Glm53Exl3FfnWeights::Moe(moe) if moe.custom_routed.is_some()
+            )
+        });
+        let has_non_graph_custom_routed = weights.layers.iter().any(|l| {
+            matches!(
+                &l.ffn,
+                Glm53Exl3FfnWeights::Moe(moe)
+                    if moe.custom_routed.as_ref().is_some_and(|c| !c.supports_ffn_graphs())
+            )
+        });
         let cublaslt_prewarm = super::cublaslt_prewarm::Setting::from_env()?;
-        let ffn_graphs = super::ffn_graph_runtime::FfnGraphs::from_env()?;
+        let ffn_graphs = if has_non_graph_custom_routed {
+            super::ffn_graph_runtime::FfnGraphs::disabled()
+        } else {
+            super::ffn_graph_runtime::FfnGraphs::from_env()?
+        };
         let route_policy = Glm53Exl3RoutePolicy::parse(
             std::env::var_os("ATLAS_GLM53_EXL3_ROUTE_PRIVATE").as_deref(),
             std::env::var_os("ATLAS_GLM53_EXL3_ROUTE_PRIVATE_PREFILL").as_deref(),
@@ -302,15 +424,48 @@ impl Glm53Exl3Model {
             "GLM EXL3 output norm dtype/shape drift"
         );
         let (moe_tables_allocation, moe_tables) = build_moe_pointer_tables(gpu.as_ref(), &weights)?;
-        let plan = Glm53ArenaPlan::for_context(positions)?;
+        for (index, layer) in weights.layers.iter().enumerate() {
+            ensure!(
+                (index % 4 == 3)
+                    == matches!(
+                        layer.attention,
+                        crate::weight_loader::Glm53Exl3AttentionWeights::Dsa(_)
+                    ),
+                "GLM EXL3 layer {index} attention topology drift"
+            );
+            ensure!(
+                (index < 3) == matches!(layer.ffn, Glm53Exl3FfnWeights::Dense(_)),
+                "GLM EXL3 layer {index} FFN topology drift"
+            );
+            let layer_has_custom_routed = match &layer.ffn {
+                Glm53Exl3FfnWeights::Moe(moe) => moe.custom_routed.is_some(),
+                Glm53Exl3FfnWeights::Dense(_) => false,
+            };
+            if !layer_has_custom_routed {
+                ensure!(
+                    (index >= 3) == moe_tables[index].is_some(),
+                    "GLM EXL3 layer {index} MoE pointer-table topology drift"
+                );
+            }
+        }
+        let plan = Glm53ArenaPlan::for_context_batch_env(max_batch, positions, true)?;
         let arena = gpu
             .alloc(usize::try_from(plan.known_bytes)?)
             .context("GLM EXL3 arena allocation")?;
         gpu.memset(arena, 0, usize::try_from(plan.known_bytes)?)?;
-        let wide_extent = Glm53WideExtent::for_rows(
-            super::prefill_exl3::configured_layer_major_rows()?,
-            positions,
-        )?;
+        let configured_rows = super::prefill_exl3::configured_layer_major_rows()?;
+        let wide_extent = if has_custom_routed {
+            let layer_major =
+                std::env::var("ATLAS_GLM53_LAYER_MAJOR_PREFILL").as_deref() == Ok("1");
+            let custom_rows = if layer_major {
+                configured_rows.min(2048)
+            } else {
+                16
+            };
+            Glm53WideExtent::for_bounded_context(custom_rows, positions)?
+        } else {
+            Glm53WideExtent::for_rows(configured_rows, positions)?
+        };
         let wide_rows = usize::try_from(wide_extent.rows())?;
         let scratch_extent =
             Glm53WalkScratch::required_bytes_with_extent(route_policy, wide_extent);
@@ -354,15 +509,31 @@ impl Glm53Exl3Model {
         let wide_workspace_bytes = usize::try_from(wide_schedule.workspace.arena_bytes)? + 256;
         let wide_workspace_allocation = gpu.alloc(wide_workspace_bytes)?;
         gpu.memset(wide_workspace_allocation, 0, wide_workspace_bytes)?;
-        let logits = gpu.alloc(wide_rows * VOCAB as usize * 2)?;
+        let last_row_head = std::env::var("ATLAS_GLM53_EXL3_LAST_ROW_HEAD").as_deref() != Ok("0");
+        let logits_rows = if last_row_head {
+            DFLASH2_MAX_ROWS.max(max_batch as usize)
+        } else {
+            wide_rows
+        };
+        let logits = gpu.alloc(logits_rows * VOCAB as usize * 2)?;
         let dflash2_argmax_allocation = gpu.alloc(DFLASH2_ARGMAX_BYTES)?;
         gpu.memset(dflash2_argmax_allocation, 0, DFLASH2_ARGMAX_BYTES)?;
         let dflash2_argmax_kernel = gpu.kernel("glm53_kda", "atlas_glm53_argmax_bf16_rows")?;
-        let (kda_states, kda_conv, dsa_cache) = Glm53Model::bind_state(&plan, arena)?;
+        let slot_states = (0..max_batch as usize)
+            .map(|slot| bind_slot_state(&plan, arena, slot))
+            .collect::<Result<Vec<_>>>()?;
+        let kda_states = slot_states[0].kda_states.clone();
+        let kda_conv = slot_states[0].kda_conv.clone();
+        let dsa_cache = slot_states[0].dsa_cache.clone();
         let staged_loaded = std::env::var_os("ATLAS_GLM53_EXL3_MOE_STAGED").as_deref()
             != Some(std::ffi::OsStr::new("0"));
         let exl3_prefill_overlap =
             Glm53MoeOverlap::from_env(gpu.as_ref(), route_policy.prefill_enabled(), staged_loaded)?;
+        let cached_kernels = Glm53Exl3DispatcherKernels::load(
+            gpu.as_ref(),
+            route_policy,
+            exl3_prefill_overlap.as_ref(),
+        )?;
         let (prefix_commit_allocation, prefix_commit, prefix_kda_kernels) =
             if super::prefix_commit::prefix_commit_enabled() {
                 use super::prefix_commit::PrefixCommitBuffers;
@@ -391,6 +562,15 @@ impl Glm53Exl3Model {
             } else {
                 (DevicePtr::NULL, None, None)
             };
+        let initial_slots = (0..max_batch as usize)
+            .map(|_| SlotState {
+                live: false,
+                position: 0,
+                nonce: 1,
+                generation: 1,
+                poisoned_stream: None,
+            })
+            .collect();
         Ok(Self {
             gpu,
             weights,
@@ -412,6 +592,8 @@ impl Glm53Exl3Model {
             dsa_verify_backup: Mutex::new(DevicePtr::NULL),
             schedule: Glm53TargetSchedule::new(Glm53TargetGeometry::exact(1))?,
             logits,
+            logits_rows,
+            cached_kernels,
             dflash2_argmax_allocation,
             dflash2_argmax_kernel,
             dflash2_device_argmax,
@@ -420,6 +602,7 @@ impl Glm53Exl3Model {
             ffn_graphs,
             exl3_prefill_overlap,
             capacity: positions,
+            max_batch,
             plan,
             state: Mutex::new(WalkState {
                 position: 0,
@@ -428,8 +611,10 @@ impl Glm53Exl3Model {
                 poisoned_stream: None,
             }),
             live_sequence: AtomicBool::new(false),
+            slot_states,
+            slots: Mutex::new(initial_slots),
             verify_binding_owner: VerifyBindingOwner::new(),
-            verify_readback: Mutex::new(OwnedReadback::new(wide_rows * VOCAB as usize * 2)?),
+            verify_readback: Mutex::new(OwnedReadback::new(logits_rows * VOCAB as usize * 2)?),
             vision_catalog,
             prepared_vision: Mutex::new(PreparedOwner::new()),
             prefill_capture_bank: Mutex::new(CaptureBankOwner::new()),
@@ -527,6 +712,16 @@ impl Glm53Exl3Model {
         self.prefix_commit.is_some() && self.prefix_kda_kernels.is_some()
     }
 
+    pub(super) fn all_custom_routed_support_ffn_graphs(&self) -> bool {
+        self.weights.layers.iter().all(|l| match &l.ffn {
+            Glm53Exl3FfnWeights::Moe(moe) => moe
+                .custom_routed
+                .as_ref()
+                .is_none_or(|c| c.supports_ffn_graphs()),
+            Glm53Exl3FfnWeights::Dense(_) => true,
+        })
+    }
+
     /// Commit rows `0..rows` of the `total_rows`-row exact verify staged at
     /// `start` from the per-row snapshots: KDA recurrent state from snapshot
     /// `rows-1`, the conv shift register by a re-stage of the accepted rows,
@@ -573,7 +768,7 @@ impl Glm53Exl3Model {
         let kda_row = if extra_row { rows } else { rows - 1 };
         for state in &self.kda_states {
             let snapshot = prefix.kda_row(state.ordinal(), kda_row)?;
-            gpu.copy_d2d_async(snapshot.ptr, state.persistent().ptr, snapshot.bytes, stream)?;
+            kernels.restore_kda_snapshot_bf16(gpu, snapshot, state.persistent(), stream)?;
         }
         let buffers = self.scratch.kda_buffers_rows(total_u32)?;
         let legacy_restage =
@@ -738,6 +933,175 @@ impl Glm53Exl3Model {
         self.live_sequence.store(false, Ordering::Release);
     }
 
+    pub(super) fn claim_sequence_slot(&self) -> Result<usize> {
+        // Prefer slot 0 first so single-sequence paths (DFlash2, state probe) stay on slot 0.
+        if self
+            .live_sequence
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut state = self.state.lock().unwrap();
+            let generation = state
+                .generation
+                .checked_add(1)
+                .context("GLM request generation exhausted")?;
+            state.generation = generation;
+            return Ok(0);
+        }
+        let mut slots = self.slots.lock().unwrap();
+        for (slot_idx, slot) in slots.iter_mut().enumerate().skip(1) {
+            if !slot.live {
+                let generation = slot
+                    .generation
+                    .checked_add(1)
+                    .context("GLM slot generation exhausted")?;
+                slot.generation = generation;
+                slot.live = true;
+                return Ok(slot_idx);
+            }
+        }
+        bail!(
+            "GLM EXL3 all {} sequence slots are live; concurrent request refused",
+            self.max_batch
+        )
+    }
+
+    pub(super) fn release_sequence_slot(&self, slot: usize) {
+        if slot == 0 {
+            self.live_sequence.store(false, Ordering::Release);
+        } else if let Some(entry) = self.slots.lock().unwrap().get_mut(slot) {
+            entry.live = false;
+        }
+    }
+
+    pub(super) fn slot_position(&self, slot: usize) -> Result<u32> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        if slot == 0 {
+            Ok(self.state.lock().unwrap().position)
+        } else {
+            Ok(self.slots.lock().unwrap()[slot].position)
+        }
+    }
+
+    pub(super) fn set_slot_position(&self, slot: usize, pos: u32) -> Result<()> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        if slot == 0 {
+            self.state.lock().unwrap().position = pos;
+        } else {
+            self.slots.lock().unwrap()[slot].position = pos;
+        }
+        Ok(())
+    }
+
+    pub(super) fn slot_poisoned_stream(&self, slot: usize) -> Result<Option<u64>> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        if slot == 0 {
+            Ok(self.state.lock().unwrap().poisoned_stream)
+        } else {
+            Ok(self.slots.lock().unwrap()[slot].poisoned_stream)
+        }
+    }
+
+    pub(super) fn bump_slot_generation_and_poison(
+        &self,
+        slot: usize,
+        poison: Option<u64>,
+    ) -> Result<()> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        if slot == 0 {
+            let mut state = self.state.lock().unwrap();
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .context("GLM request generation exhausted before reset")?;
+            state.poisoned_stream = poison;
+        } else {
+            let mut slots = self.slots.lock().unwrap();
+            let entry = &mut slots[slot];
+            entry.generation = entry
+                .generation
+                .checked_add(1)
+                .context("GLM slot generation exhausted before reset")?;
+            entry.poisoned_stream = poison;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish_slot_reset(&self, slot: usize) -> Result<()> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        if slot == 0 {
+            let mut state = self.state.lock().unwrap();
+            state.position = 0;
+            state.poisoned_stream = None;
+        } else {
+            let mut slots = self.slots.lock().unwrap();
+            let entry = &mut slots[slot];
+            entry.position = 0;
+            entry.poisoned_stream = None;
+        }
+        Ok(())
+    }
+
+    fn next_slot_pos_and_nonce(&self, slot: usize, add_rows: u32) -> Result<(u32, u64)> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        if slot == 0 {
+            let mut state = self.state.lock().unwrap();
+            ensure!(
+                state.poisoned_stream.is_none(),
+                "GLM sequence slot 0 is poisoned; successful reset required"
+            );
+            let position = state.position;
+            ensure!(
+                position
+                    .checked_add(add_rows)
+                    .is_some_and(|end| end <= self.capacity),
+                "GLM EXL3 sequence slot 0 reached capacity"
+            );
+            state.nonce = state.nonce.wrapping_add(1).max(1);
+            Ok((position, state.nonce))
+        } else {
+            let mut slots = self.slots.lock().unwrap();
+            let entry = &mut slots[slot];
+            ensure!(
+                entry.poisoned_stream.is_none(),
+                "GLM sequence slot {slot} is poisoned; successful reset required"
+            );
+            let position = entry.position;
+            ensure!(
+                position
+                    .checked_add(add_rows)
+                    .is_some_and(|end| end <= self.capacity),
+                "GLM EXL3 sequence slot {slot} reached capacity"
+            );
+            entry.nonce = entry.nonce.wrapping_add(1).max(1);
+            Ok((position, entry.nonce))
+        }
+    }
+
     pub(super) fn vocab(&self) -> usize {
         VOCAB as usize
     }
@@ -788,26 +1152,34 @@ impl Glm53Exl3Model {
     }
 
     fn commit_accepted(&self, stream: u64) -> Result<()> {
+        self.commit_accepted_slot(0, stream)
+    }
+
+    fn commit_accepted_slot(&self, slot: usize, stream: u64) -> Result<()> {
         if self.negative_control {
             // Admission gate negative control: the KDA carry never advances.
             // Refused by admission; reachable only on the bring-up escape.
             return Ok(());
         }
-        for state in &self.kda_states {
+        for state in &self.slot_states[slot].kda_states {
             let staged = state.buffer();
             self.gpu
                 .copy_d2d_async(staged.ptr, state.persistent().ptr, staged.bytes, stream)?;
         }
-        self.commit_conv_only(stream)
+        self.commit_conv_only_slot(slot, stream)
     }
 
     /// Conv shift-register commit alone (`ATLAS_GLM53_KDA_OOP=1` one-row walk,
     /// whose recurrence already updated persistent state in place).
     fn commit_conv_only(&self, stream: u64) -> Result<()> {
+        self.commit_conv_only_slot(0, stream)
+    }
+
+    fn commit_conv_only_slot(&self, slot: usize, stream: u64) -> Result<()> {
         if self.negative_control {
             return Ok(());
         }
-        for conv in &self.kda_conv {
+        for conv in &self.slot_states[slot].kda_conv {
             self.gpu.copy_d2d_async(
                 conv.staged_state_f32.ptr,
                 conv.persistent_state_f32.ptr,
@@ -846,11 +1218,11 @@ impl Glm53Exl3Model {
                 )?;
             }
         }
-        let dispatcher = Glm53Dispatcher::new_exl3(
-            self.gpu.as_ref(),
+        let dispatcher = Glm53Dispatcher::new_exl3_cached(
+            &self.cached_kernels,
             1,
             workspace,
-            self.hyper.clone(),
+            &self.hyper,
             GgmlIqBuffer {
                 ptr: self.weights.output_norm.ptr(),
                 bytes: self.weights.output_norm.bytes(),
@@ -877,7 +1249,8 @@ impl Glm53Exl3Model {
                 bytes: VOCAB as usize * 2,
             },
         )?;
-        let graph_groups = self.ffn_graphs.eligible_scalar(self.gpu.as_ref(), stream)?;
+        let graph_groups = self.all_custom_routed_support_ffn_graphs()
+            && self.ffn_graphs.eligible_scalar(self.gpu.as_ref(), stream)?;
         let mut events = self.schedule.events().iter();
         while let Some(event) = events.next() {
             if graph_groups
@@ -905,7 +1278,11 @@ impl Glm53Exl3Model {
                                 owners: [
                                     self.arena.0,
                                     self.scratch_allocation.0,
-                                    self.moe_tables_allocation.0,
+                                    if self.moe_tables_allocation.0 != 0 {
+                                        self.moe_tables_allocation.0
+                                    } else {
+                                        self.wide_workspace_allocation.0
+                                    },
                                 ],
                             },
                         )
@@ -935,6 +1312,117 @@ impl Glm53Exl3Model {
         Ok(self.logits)
     }
 
+    fn walk_input_for_slot(&self, slot: usize, input: WalkInput, stream: u64) -> Result<DevicePtr> {
+        if slot == 0 {
+            return self.walk_input(input, stream);
+        }
+        let (position, nonce) = self.next_slot_pos_and_nonce(slot, 1)?;
+        let workspace = self.workspace()?;
+        match input {
+            WalkInput::Token(token) => self.embed(token, workspace.collapsed, stream)?,
+            WalkInput::ExternalEmbedding(source) => {
+                ensure!(
+                    source != DevicePtr::NULL,
+                    "GLM EXL3 external embedding is null"
+                );
+                self.gpu.copy_d2d_async(
+                    source,
+                    workspace.collapsed.ptr,
+                    HIDDEN as usize * 2,
+                    stream,
+                )?;
+            }
+        }
+        let slot_bufs = &self.slot_states[slot];
+        let dispatcher = Glm53Dispatcher::new_exl3_cached(
+            &self.cached_kernels,
+            1,
+            workspace,
+            &self.hyper,
+            GgmlIqBuffer {
+                ptr: self.weights.output_norm.ptr(),
+                bytes: self.weights.output_norm.bytes(),
+            },
+            self.scratch,
+            self.captures,
+            &self.weights.layers,
+            &self.moe_tables,
+            self.exl3_prefill_overlap.as_ref(),
+            Glm53AttentionBinding {
+                kda_states: slot_bufs.kda_states.clone(),
+                kda_conv: slot_bufs.kda_conv.clone(),
+                dsa_cache: slot_bufs.dsa_cache.clone(),
+                geometry: Glm53DsaLayerGeometry {
+                    position,
+                    capacity: self.capacity,
+                    nonce,
+                },
+                prefix: None,
+            },
+            &self.weights.lm_head,
+            GgmlIqBuffer {
+                ptr: self.logits,
+                bytes: VOCAB as usize * 2,
+            },
+        )?;
+        let graph_groups = self.all_custom_routed_support_ffn_graphs()
+            && self.ffn_graphs.eligible_scalar(self.gpu.as_ref(), stream)?;
+        let mut events = self.schedule.events().iter();
+        while let Some(event) = events.next() {
+            if graph_groups
+                && let crate::layers::Glm53TargetEvent::PostAttention { layer } = event
+                && (3..=44).contains(layer)
+            {
+                use crate::layers::{Glm53TargetEvent, Glm53TargetFfnKind};
+                ensure!(
+                    events.next()
+                        == Some(&Glm53TargetEvent::Ffn {
+                            layer: *layer,
+                            kind: Glm53TargetFfnKind::Moe
+                        })
+                        && events.next() == Some(&Glm53TargetEvent::PostFfn { layer: *layer }),
+                    "GLM FFN graph schedule group changed"
+                );
+                super::ffn_graph::with_failure_owner(
+                    || {
+                        self.ffn_graphs.execute_scalar(
+                            &dispatcher,
+                            self.gpu.as_ref(),
+                            *layer,
+                            super::ffn_graph::Binding {
+                                stream,
+                                owners: [
+                                    self.arena.0,
+                                    self.scratch_allocation.0,
+                                    if self.moe_tables_allocation.0 != 0 {
+                                        self.moe_tables_allocation.0
+                                    } else {
+                                        self.wide_workspace_allocation.0
+                                    },
+                                ],
+                            },
+                        )
+                    },
+                    || {
+                        let _ = self.bump_slot_generation_and_poison(slot, Some(stream));
+                    },
+                )?;
+                continue;
+            }
+            dispatcher
+                .dispatch(self.gpu.as_ref(), event, stream)
+                .with_context(|| format!("GLM EXL3 slot {slot} walk failed at {event:?}"))?;
+        }
+        if super::kda_attention::kda_oop_enabled() {
+            self.commit_conv_only_slot(slot, stream)?;
+        } else {
+            self.commit_accepted_slot(slot, stream)?;
+        }
+        self.gpu.synchronize(stream)?;
+        self.set_slot_position(slot, position + 1)?;
+        Ok(self.logits)
+    }
+
     pub(super) fn walk(&self, token: u32, stream: u64) -> Result<DevicePtr> {
         self.walk_input(WalkInput::Token(token), stream)
     }
@@ -948,6 +1436,317 @@ impl Glm53Exl3Model {
 
     pub fn decode_token(&self, token: u32, stream: u64) -> Result<DevicePtr> {
         self.walk(token, stream)
+    }
+
+    pub fn decode_token_for_slot(&self, slot: usize, token: u32, stream: u64) -> Result<DevicePtr> {
+        self.walk_input_for_slot(slot, WalkInput::Token(token), stream)
+    }
+
+    /// Decode `B = tokens.len()` (`1..=max_batch`, `max_batch <= 8`) active
+    /// sequences in one forward pass.
+    ///
+    /// - `B == 1` delegates directly to `decode_token_for_slot` (preserving
+    ///   100% of scalar FFN graph capture speed).
+    /// - `B >= 2` batches all stateless ops (`ExpandMhc`, `PreAttention`,
+    ///   `PostAttention`, `Ffn` dense + routed MoE, `PostFfn`, `OrderedMean`,
+    ///   `FinalNormF32`, `LmHeadF32`) and attention input/output projections
+    ///   across `rows = B`, while running per-slot KDA conv+recurrence and
+    ///   per-slot DSA cache/pool/score/topk/selected-attention against each
+    ///   slot's independent arena buffers. Writes `[B, VOCAB]` BF16 logits
+    ///   starting at `self.logits_ptr()`.
+    pub fn decode_batch_slots(
+        &self,
+        tokens: &[u32],
+        seq_slots: &[usize],
+        stream: u64,
+    ) -> Result<()> {
+        let batch = tokens.len();
+        ensure!(
+            batch > 0
+                && batch == seq_slots.len()
+                && batch <= self.max_batch as usize
+                && batch <= DFLASH2_MAX_ROWS,
+            "GLM EXL3 decode_batch_slots expects 1..={} matched tokens and slots, got {}/{}",
+            self.max_batch.min(DFLASH2_MAX_ROWS as u32),
+            tokens.len(),
+            seq_slots.len()
+        );
+        if batch == 1 {
+            self.decode_token_for_slot(seq_slots[0], tokens[0], stream)?;
+            return Ok(());
+        }
+        for (i, &slot) in seq_slots.iter().enumerate() {
+            ensure!(
+                slot < self.max_batch as usize,
+                "GLM EXL3 decode_batch_slots slot {slot} outside 0..{}",
+                self.max_batch
+            );
+            for &other in &seq_slots[i + 1..] {
+                ensure!(
+                    slot != other,
+                    "GLM EXL3 decode_batch_slots received duplicate slot {slot}"
+                );
+            }
+        }
+        for &token in tokens {
+            ensure!(
+                token < VOCAB,
+                "GLM EXL3 decode_batch_slots token {token} outside vocabulary"
+            );
+        }
+
+        let mut positions = Vec::with_capacity(batch);
+        let mut nonces = Vec::with_capacity(batch);
+        let mut geometries = Vec::with_capacity(batch);
+        for &slot in seq_slots {
+            let (position, nonce) = self.next_slot_pos_and_nonce(slot, 1)?;
+            positions.push(position);
+            nonces.push(nonce);
+            geometries.push(Glm53DsaLayerGeometry {
+                position,
+                capacity: self.capacity,
+                nonce,
+            });
+        }
+
+        let rows = u32::try_from(batch)?;
+        let schedule = Glm53TargetSchedule::new(Glm53TargetGeometry::exact(rows))?;
+        let aligned_addr = self
+            .wide_workspace_allocation
+            .0
+            .checked_add(255)
+            .context("GLM wide workspace address overflow")?
+            & !255;
+        let padding = usize::try_from(aligned_addr - self.wide_workspace_allocation.0)?;
+        let available = self
+            .wide_workspace_bytes
+            .checked_sub(padding)
+            .context("GLM wide workspace allocation smaller than alignment padding")?;
+        let workspace = Glm53BoundWorkspace::bind(
+            &schedule.workspace,
+            DevicePtr(aligned_addr),
+            u64::try_from(available)?,
+        )?;
+        self.embed_dflash_tokens(tokens, workspace.collapsed, stream)?;
+
+        let lead = &self.slot_states[seq_slots[0]];
+        let dispatcher = Glm53Dispatcher::new_exl3_cached(
+            &self.cached_kernels,
+            rows,
+            workspace,
+            &self.hyper,
+            GgmlIqBuffer {
+                ptr: self.weights.output_norm.ptr(),
+                bytes: self.weights.output_norm.bytes(),
+            },
+            self.scratch,
+            self.captures,
+            &self.weights.layers,
+            &self.moe_tables,
+            self.exl3_prefill_overlap.as_ref(),
+            Glm53AttentionBinding {
+                kda_states: lead.kda_states.clone(),
+                kda_conv: lead.kda_conv.clone(),
+                dsa_cache: lead.dsa_cache.clone(),
+                geometry: geometries[0],
+                prefix: None,
+            },
+            &self.weights.lm_head,
+            GgmlIqBuffer {
+                ptr: self.logits,
+                bytes: batch * VOCAB as usize * 2,
+            },
+        )?;
+
+        for event in schedule.events() {
+            match event {
+                crate::layers::Glm53TargetEvent::Attention {
+                    layer,
+                    kind: crate::layers::Glm53TargetAttentionKind::Kda,
+                } => {
+                    let ordinal = super::dispatch::kda_ordinal(usize::try_from(*layer)?)
+                        .context("GLM batched decode KDA ordinal missing")?;
+                    let kda_states: Vec<Glm53KdaScratchState> = seq_slots
+                        .iter()
+                        .map(|&slot| self.slot_states[slot].kda_states[ordinal])
+                        .collect();
+                    let kda_convs: Vec<Glm53KdaConvSlots> = seq_slots
+                        .iter()
+                        .map(|&slot| self.slot_states[slot].kda_conv[ordinal])
+                        .collect();
+                    dispatcher.dispatch_kda_batched_decode(
+                        self.gpu.as_ref(),
+                        *layer,
+                        &kda_states,
+                        &kda_convs,
+                        &positions,
+                        self.capacity,
+                        &nonces,
+                        stream,
+                    )?;
+                }
+                crate::layers::Glm53TargetEvent::Attention {
+                    layer,
+                    kind: crate::layers::Glm53TargetAttentionKind::Dsa,
+                } => {
+                    let ordinal = super::dispatch::dsa_ordinal(usize::try_from(*layer)?)
+                        .context("GLM batched decode DSA ordinal missing")?;
+                    let dsa_caches: Vec<Glm53DsaCacheSlots> = seq_slots
+                        .iter()
+                        .map(|&slot| self.slot_states[slot].dsa_cache[ordinal])
+                        .collect();
+                    dispatcher.dispatch_dsa_batched_decode(
+                        self.gpu.as_ref(),
+                        *layer,
+                        &dsa_caches,
+                        &geometries,
+                        stream,
+                    )?;
+                }
+                crate::layers::Glm53TargetEvent::CaptureWidenedMhc { .. } => {
+                    // Batched decode (B >= 2) has no DFlash2 capture consumer.
+                }
+                _ => {
+                    dispatcher
+                        .dispatch(self.gpu.as_ref(), event, stream)
+                        .with_context(|| format!("GLM EXL3 batched decode failed at {event:?}"))?;
+                }
+            }
+        }
+        self.gpu.synchronize(stream)?;
+        for (&slot, &position) in seq_slots.iter().zip(&positions) {
+            self.set_slot_position(slot, position + 1)?;
+        }
+        Ok(())
+    }
+
+    /// Prefill `tokens` into `slot` starting at `chunk_start`.
+    ///
+    /// Only resets `slot` when `chunk_start == 0`, allowing chunked prefill
+    /// (`chunk_start > 0`) to continue cleanly without wiping state.
+    pub fn prefill_for_slot(
+        &self,
+        slot: usize,
+        tokens: &[u32],
+        chunk_start: usize,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        ensure!(
+            slot < self.max_batch as usize,
+            "GLM EXL3 prefill slot {slot} outside 0..{}",
+            self.max_batch
+        );
+        ensure!(!tokens.is_empty(), "GLM EXL3 prefill needs a token");
+        let has_vision = self.prepared_vision.lock().unwrap().has_owner();
+        if slot == 0 && chunk_start == 0 && (self.max_batch == 1 || has_vision) {
+            return self.prefill_request(tokens, stream);
+        }
+        if chunk_start == 0 {
+            self.reset_slot(slot)?;
+        }
+        let expected_start = u32::try_from(chunk_start)?;
+        let current_pos = self.slot_position(slot)?;
+        ensure!(
+            current_pos == expected_start,
+            "GLM EXL3 slot {slot} prefill chunk_start={chunk_start} disagrees with position={current_pos}"
+        );
+        let chunk_rows = u32::try_from(tokens.len())?;
+        ensure!(
+            expected_start
+                .checked_add(chunk_rows)
+                .is_some_and(|end| end <= self.capacity),
+            "GLM EXL3 slot {slot} prefill exceeds sequence capacity {}",
+            self.capacity
+        );
+        if let Some(config) = super::prefill_exl3::requested_wide_prefill(false)? {
+            self.prefill_tokens_wide_for_slot(slot, tokens, config, stream)
+        } else {
+            let mut logits = self.logits;
+            for &token in tokens {
+                logits = self.decode_token_for_slot(slot, token, stream)?;
+            }
+            Ok(logits)
+        }
+    }
+
+    pub(super) fn verify_tokens_full_for_slot(
+        &self,
+        slot: usize,
+        tokens: &[u32],
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        let allocated_max =
+            usize::try_from(self.scratch.max_wide_rows())?.min(GLM53_EXL3_MAX_WIDE_ROWS);
+        let max_rows = if glm53_layer_major_prefill_active() {
+            allocated_max
+        } else {
+            8.min(allocated_max)
+        };
+        ensure!(
+            (2..=max_rows).contains(&tokens.len()),
+            "GLM EXL3 slot {slot} wide chunk needs 2..={max_rows} rows"
+        );
+        let rows = u32::try_from(tokens.len())?;
+        let (position, nonce) = self.next_slot_pos_and_nonce(slot, rows)?;
+        let schedule = Glm53TargetSchedule::new(Glm53TargetGeometry::exact(rows))?;
+        let aligned_addr = self
+            .wide_workspace_allocation
+            .0
+            .checked_add(255)
+            .context("GLM wide workspace address overflow")?
+            & !255;
+        let padding = usize::try_from(aligned_addr - self.wide_workspace_allocation.0)?;
+        let available = self
+            .wide_workspace_bytes
+            .checked_sub(padding)
+            .context("GLM wide workspace allocation smaller than alignment padding")?;
+        let workspace = Glm53BoundWorkspace::bind(
+            &schedule.workspace,
+            DevicePtr(aligned_addr),
+            u64::try_from(available)?,
+        )?;
+        self.embed_dflash_tokens(tokens, workspace.collapsed, stream)?;
+        let slot_bufs = &self.slot_states[slot];
+        let dispatcher = Glm53Dispatcher::new_exl3_cached(
+            &self.cached_kernels,
+            rows,
+            workspace,
+            &self.hyper,
+            GgmlIqBuffer {
+                ptr: self.weights.output_norm.ptr(),
+                bytes: self.weights.output_norm.bytes(),
+            },
+            self.scratch,
+            self.captures,
+            &self.weights.layers,
+            &self.moe_tables,
+            self.exl3_prefill_overlap.as_ref(),
+            Glm53AttentionBinding {
+                kda_states: slot_bufs.kda_states.clone(),
+                kda_conv: slot_bufs.kda_conv.clone(),
+                dsa_cache: slot_bufs.dsa_cache.clone(),
+                geometry: Glm53DsaLayerGeometry {
+                    position,
+                    capacity: self.capacity,
+                    nonce,
+                },
+                prefix: None,
+            },
+            &self.weights.lm_head,
+            GgmlIqBuffer {
+                ptr: self.logits,
+                bytes: self.logits_rows * VOCAB as usize * 2,
+            },
+        )?;
+        for event in schedule.events() {
+            dispatcher
+                .dispatch(self.gpu.as_ref(), event, stream)
+                .with_context(|| format!("GLM EXL3 slot {slot} wide chunk failed at {event:?}"))?;
+        }
+        self.commit_accepted_slot(slot, stream)?;
+        self.gpu.synchronize(stream)?;
+        self.set_slot_position(slot, position + rows)?;
+        Ok(self.logits)
     }
 
     /// Consume caller-owned `[rows,4096]` BF16 embeddings through the same
@@ -1050,11 +1849,11 @@ impl Glm53Exl3Model {
             DevicePtr(aligned_addr),
             u64::try_from(available)?,
         )?;
-        let dispatcher = Glm53Dispatcher::new_exl3(
-            self.gpu.as_ref(),
+        let dispatcher = Glm53Dispatcher::new_exl3_cached(
+            &self.cached_kernels,
             rows,
             workspace,
-            self.hyper.clone(),
+            &self.hyper,
             GgmlIqBuffer {
                 ptr: self.weights.output_norm.ptr(),
                 bytes: self.weights.output_norm.bytes(),
@@ -1141,7 +1940,7 @@ impl Glm53Exl3Model {
         argmax_bf16_row(&bytes)
     }
 
-    pub(super) fn argmax_host_on_stream(&self, logits: DevicePtr, stream: u64) -> Result<u32> {
+    pub fn argmax_host_on_stream(&self, logits: DevicePtr, stream: u64) -> Result<u32> {
         let mut bytes = vec![0u8; VOCAB as usize * 2];
         self.copy_policy_logits(logits, bytes.len(), &mut bytes, stream)?;
         argmax_bf16_row(&bytes)
@@ -1158,7 +1957,12 @@ impl Glm53Exl3Model {
         bytes.chunks_exact(row_bytes).map(argmax_bf16_row).collect()
     }
 
-    fn argmax_rows_device(&self, logits: DevicePtr, rows: usize, stream: u64) -> Result<Vec<u32>> {
+    pub(super) fn argmax_rows_device(
+        &self,
+        logits: DevicePtr,
+        rows: usize,
+        stream: u64,
+    ) -> Result<Vec<u32>> {
         ensure!(
             (1..=DFLASH2_MAX_ROWS).contains(&rows),
             "GLM EXL3 device argmax rows must be 1..={DFLASH2_MAX_ROWS}"
@@ -1273,7 +2077,9 @@ impl Glm53Exl3Model {
         gpu.free(logits)?;
         gpu.free(dflash2_argmax_allocation)?;
         gpu.free(wide_workspace_allocation)?;
-        gpu.free(moe_tables_allocation)?;
+        if moe_tables_allocation != DevicePtr::NULL {
+            gpu.free(moe_tables_allocation)?;
+        }
         gpu.free(scratch_allocation)?;
         gpu.free(arena)?;
         drop(weights);
@@ -1296,6 +2102,193 @@ fn argmax_bf16_row(row: &[u8]) -> Result<u32> {
     Ok(best.0)
 }
 
+fn bind_slot_state(plan: &Glm53ArenaPlan, arena: DevicePtr, slot: usize) -> Result<SlotBuffers> {
+    const KDA_ORDINALS: usize = 34;
+    const DSA_ORDINALS: usize = 11;
+    const KDA_RECURRENT_ORDINAL_BYTES: u64 = 64 * 128 * 128 * 4;
+    const CONV_BYTES: u64 = 3 * 8_192 * 4 * 4;
+    const LATENT_ROW: u64 = 512 * 2;
+
+    let slot_u64 = u64::try_from(slot)?;
+    let batch = u64::from(plan.context.batch);
+    ensure!(
+        slot_u64 < batch,
+        "GLM EXL3 slot {slot} exceeds arena batch {batch}"
+    );
+    let layout = super::t1_state_transaction::Glm53T1StateLayout::exact()
+        .map_err(|error| anyhow::anyhow!("GLM T1 layout: {error:?}"))?;
+    let t1 = plan.t1_transaction.offset_bytes;
+    let context = &plan.context;
+    let buf = |offset: u64, bytes: u64| -> Result<GgmlIqBuffer> {
+        let ptr = DevicePtr(
+            arena
+                .0
+                .checked_add(offset)
+                .context("GLM EXL3 slot arena address overflow")?,
+        );
+        Ok(GgmlIqBuffer {
+            ptr,
+            bytes: usize::try_from(bytes)?,
+        })
+    };
+
+    let kda_slot_span = KDA_ORDINALS as u64 * KDA_RECURRENT_ORDINAL_BYTES;
+    let mut slot_context = *context;
+    slot_context.kda_recurrent_f32.offset_bytes = context
+        .kda_recurrent_f32
+        .offset_bytes
+        .checked_add(
+            slot_u64
+                .checked_mul(kda_slot_span)
+                .context("GLM EXL3 KDA recurrent slot span overflow")?,
+        )
+        .context("GLM EXL3 KDA recurrent slot offset overflow")?;
+    slot_context.kda_recurrent_f32.payload_bytes = kda_slot_span;
+    slot_context.kda_recurrent_f32.allocation_bytes = kda_slot_span;
+    let kda_states = (0..KDA_ORDINALS)
+        .map(|ordinal| Glm53KdaScratchState::stage(arena, t1, &layout, &slot_context, ordinal))
+        .collect::<Result<Vec<_>>>()?;
+
+    let conv_slot_span = KDA_ORDINALS as u64 * CONV_BYTES;
+    let conv_persistent = context
+        .kda_conv_f32
+        .offset_bytes
+        .checked_add(
+            slot_u64
+                .checked_mul(conv_slot_span)
+                .context("GLM EXL3 KDA conv slot span overflow")?,
+        )
+        .context("GLM EXL3 KDA conv slot offset overflow")?;
+    let conv_staged = t1 + layout.kda_conv_f32.offset_bytes;
+    let kda_conv = (0..KDA_ORDINALS)
+        .map(|ordinal| {
+            let step = ordinal as u64 * CONV_BYTES;
+            Ok(Glm53KdaConvSlots {
+                persistent_state_f32: buf(conv_persistent + step, CONV_BYTES)?,
+                staged_state_f32: buf(conv_staged + step, CONV_BYTES)?,
+                published_ends_u32: buf(
+                    t1 + layout.published_ends_u32.offset_bytes + ordinal as u64 * 4,
+                    4,
+                )?,
+                published_nonces_u64: buf(
+                    t1 + layout.published_nonces_u64.offset_bytes + ordinal as u64 * 8,
+                    8,
+                )?,
+                logical_lengths_u32: buf(
+                    t1 + layout.logical_lengths_u32.offset_bytes + ordinal as u64 * 4,
+                    4,
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let latent_per_slot = context.dsa_latent.payload_bytes / batch;
+    let latent_per_layer = latent_per_slot / DSA_ORDINALS as u64;
+    let scale_per_slot = context.dsa_latent_scales.payload_bytes / batch;
+    let scale_per_layer = scale_per_slot / DSA_ORDINALS as u64;
+    let pool_per_slot = context.dsa_pooled_index.payload_bytes / batch;
+    let pool_per_layer = pool_per_slot / DSA_ORDINALS as u64;
+    let val_per_slot = context.dsa_pool_validity.payload_bytes / batch;
+    let val_per_layer = val_per_slot / DSA_ORDINALS as u64;
+    let tail_keys_per_slot = context.dsa_tail_keys.payload_bytes / batch;
+    let tail_gates_per_slot = context.dsa_tail_gates.payload_bytes / batch;
+    let tail_val_per_slot = context.dsa_tail_validity.payload_bytes / batch;
+
+    let dsa_cache = (0..DSA_ORDINALS)
+        .map(|ordinal| {
+            let ordinal = ordinal as u64;
+            let latent_scales_f32 = if context.storage.uses_latent_scales() {
+                Some(buf(
+                    context.dsa_latent_scales.offset_bytes
+                        + slot_u64 * scale_per_slot
+                        + ordinal * scale_per_layer,
+                    scale_per_layer,
+                )?)
+            } else {
+                None
+            };
+            Ok(Glm53DsaCacheSlots {
+                latent_cache_bf16: buf(
+                    context.dsa_latent.offset_bytes
+                        + slot_u64 * latent_per_slot
+                        + ordinal * latent_per_layer,
+                    latent_per_layer,
+                )?,
+                latent_scales_f32,
+                latent_overlay_bf16: buf(
+                    t1 + layout.dsa_latent_overlay.offset_bytes + ordinal * LATENT_ROW,
+                    LATENT_ROW,
+                )?,
+                pool_keys_bf16: buf(
+                    context.dsa_pooled_index.offset_bytes
+                        + slot_u64 * pool_per_slot
+                        + ordinal * pool_per_layer,
+                    pool_per_layer,
+                )?,
+                pool_validity_u8: buf(
+                    context.dsa_pool_validity.offset_bytes
+                        + slot_u64 * val_per_slot
+                        + ordinal * val_per_layer,
+                    val_per_layer,
+                )?,
+                prior_tail_keys_bf16: buf(
+                    context.dsa_tail_keys.offset_bytes
+                        + slot_u64 * tail_keys_per_slot
+                        + ordinal * 3 * 128 * 2,
+                    3 * 128 * 2,
+                )?,
+                prior_tail_gates_bf16: buf(
+                    context.dsa_tail_gates.offset_bytes
+                        + slot_u64 * tail_gates_per_slot
+                        + ordinal * 3 * 128 * 2,
+                    3 * 128 * 2,
+                )?,
+                prior_tail_validity_u8: buf(
+                    context.dsa_tail_validity.offset_bytes
+                        + slot_u64 * tail_val_per_slot
+                        + ordinal * 3,
+                    3,
+                )?,
+                out_tail_validity_u8: buf(
+                    t1 + layout.dsa_pool_tail_overlay.offset_bytes + ordinal * 3,
+                    3,
+                )?,
+                sequence_lengths_u32: buf(
+                    t1 + layout.logical_lengths_u32.offset_bytes
+                        + (KDA_ORDINALS as u64 + ordinal) * 4,
+                    4,
+                )?,
+                query_positions_u32: buf(
+                    t1 + layout.published_ends_u32.offset_bytes
+                        + (KDA_ORDINALS as u64 + ordinal) * 4,
+                    4,
+                )?,
+                query_validity_u8: buf(
+                    t1 + layout.dsa_pool_tail_overlay.offset_bytes
+                        + (DSA_ORDINALS as u64 + ordinal) * 3,
+                    1,
+                )?,
+                published_ends_u32: buf(
+                    t1 + layout.published_ends_u32.offset_bytes
+                        + (KDA_ORDINALS as u64 + DSA_ORDINALS as u64 + ordinal) * 4,
+                    4,
+                )?,
+                published_nonces_u64: buf(
+                    t1 + layout.published_nonces_u64.offset_bytes
+                        + (KDA_ORDINALS as u64 + ordinal) * 8,
+                    8,
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(SlotBuffers {
+        kda_states,
+        kda_conv,
+        dsa_cache,
+    })
+}
+
 fn build_moe_pointer_tables(
     gpu: &dyn GpuBackend,
     weights: &Glm53Exl3TargetWeights,
@@ -1307,8 +2300,16 @@ fn build_moe_pointer_tables(
     let moe_layers = weights
         .layers
         .iter()
-        .filter(|layer| matches!(layer.ffn, Glm53Exl3FfnWeights::Moe(_)))
+        .filter(|layer| {
+            matches!(
+                &layer.ffn,
+                Glm53Exl3FfnWeights::Moe(moe) if moe.custom_routed.is_none()
+            )
+        })
         .count();
+    if moe_layers == 0 {
+        return Ok((DevicePtr::NULL, vec![None; weights.layers.len()]));
+    }
     let total = moe_layers
         .checked_mul(TABLES_PER_LAYER * TABLE_BYTES)
         .context("GLM EXL3 MoE pointer table extent overflow")?;
@@ -1319,6 +2320,10 @@ fn build_moe_pointer_tables(
             offsets.push(None);
             continue;
         };
+        if moe.custom_routed.is_some() {
+            offsets.push(None);
+            continue;
+        }
         ensure!(
             moe.experts.len() == EXPERTS,
             "GLM EXL3 MoE expert census drift"

@@ -423,6 +423,7 @@ impl Glm53Model {
                             + ordinal * context.dsa_latent.payload_bytes / DSA_ORDINALS as u64,
                         context.dsa_latent.payload_bytes / DSA_ORDINALS as u64,
                     )?,
+                    latent_scales_f32: None,
                     latent_overlay_bf16: buffer(
                         arena,
                         t1 + layout.dsa_latent_overlay.offset_bytes + ordinal * latent_row,

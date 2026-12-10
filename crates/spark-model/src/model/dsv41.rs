@@ -56,6 +56,7 @@ pub struct V41Lanes {
     pub hook: Box<dyn PassHook + Send + Sync>,
     pub core: Box<dyn AttnCore + Send + Sync>,
     pub moe: Box<dyn V41RoutedMoe + Send + Sync>,
+    pub graph_compatible: bool,
 }
 
 /// The lanes' halves: attention2's sparse core (one object = core + hook, state model-wide)
@@ -74,6 +75,8 @@ fn build_lanes(
 ) -> Result<V41Lanes> {
     use crate::layers::deepseek_v41_attn::core::Dsv41SparseCore;
     use crate::weight_loader::deepseek_v41::cb3_arena::{Cb3ExpertArena, resolve_packed_keep};
+    use crate::weight_loader::deepseek_v41::fq4_arena::{FQ4_PACK_SUBDIR, Fq4ExpertArena};
+    use crate::weight_loader::deepseek_v41::fq4_moe::Fq4RoutedMoe;
     use crate::weight_loader::deepseek_v41::moe_forward::{Cb3RoutedMoe, RouterF32};
     let core = std::sync::Arc::new(Dsv41SparseCore::load(
         shared,
@@ -83,10 +86,46 @@ fn build_lanes(
         max_chunk,
         fwd.freqs_c,
     )?);
+    let stream = gpu.default_stream();
+    let fq4_dir = model_dir.join(FQ4_PACK_SUBDIR);
+    if fq4_dir.join("manifest.json").is_file() {
+        let routers = (0..config.num_hidden_layers)
+            .map(|l| {
+                Ok((
+                    l,
+                    RouterF32::load(store, l, config.hidden_size, gpu, kernels, stream)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let router_biases: Vec<(usize, Vec<f32>)> =
+            routers.iter().map(|(l, r)| (*l, r.bias.clone())).collect();
+        let arena = std::sync::Arc::new(Fq4ExpertArena::load(
+            &fq4_dir,
+            config.num_hidden_layers,
+            Some(&router_biases),
+            shared,
+        )?);
+        let moe = Fq4RoutedMoe::new(
+            shared.clone(),
+            config,
+            arena,
+            routers,
+            MOE_SWIGLU_LIMIT,
+            MOE_ROUTE_SCALE,
+        )?;
+        return Ok(V41Lanes {
+            hook: Box::new(core.clone()),
+            core: Box::new(core),
+            moe: Box::new(moe),
+            graph_compatible: false,
+        });
+    }
+
     let pack_dir = model_dir.join("k154-cb3");
     let manifest = std::fs::read_to_string(pack_dir.join("manifest.json")).with_context(|| {
         format!(
-            "DeepSeek-V4.1 expert pack manifest at {}",
+            "DeepSeek-V4.1 expert pack manifest at {} (or {})",
+            fq4_dir.display(),
             pack_dir.display()
         )
     })?;
@@ -98,7 +137,6 @@ fn build_lanes(
         arena.resident_bytes() as f64 / 1e9,
         arena.packed_keep()
     );
-    let stream = gpu.default_stream();
     let routers = (0..config.num_hidden_layers)
         .map(|l| {
             Ok((
@@ -121,6 +159,7 @@ fn build_lanes(
         hook: Box::new(core.clone()),
         core: Box::new(core),
         moe: Box::new(moe),
+        graph_compatible: true,
     })
 }
 
@@ -182,6 +221,42 @@ impl Dsv41Model {
         max_seq: usize,
         max_chunk: usize,
     ) -> Result<Self> {
+        Self::new_inner(config, store, gpu, model_dir, max_seq, max_chunk, None)
+    }
+
+    /// Builds [`Dsv41Model`] with an explicit custom [`V41RoutedMoe`] implementation (e.g., an
+    /// exact streaming upstream `MXFP4` oracle for 40-layer end-to-end KL divergence validation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_custom_moe(
+        config: &ModelConfig,
+        store: &WeightStore,
+        gpu: SharedGpu,
+        model_dir: &std::path::Path,
+        max_seq: usize,
+        max_chunk: usize,
+        custom_moe: Box<dyn V41RoutedMoe + Send + Sync>,
+    ) -> Result<Self> {
+        Self::new_inner(
+            config,
+            store,
+            gpu,
+            model_dir,
+            max_seq,
+            max_chunk,
+            Some(custom_moe),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_inner(
+        config: &ModelConfig,
+        store: &WeightStore,
+        gpu: SharedGpu,
+        model_dir: &std::path::Path,
+        max_seq: usize,
+        max_chunk: usize,
+        custom_moe: Option<Box<dyn V41RoutedMoe + Send + Sync>>,
+    ) -> Result<Self> {
         gpu.bind_to_thread()?;
         // Nothing is leaked: every owner of device memory (the forward's scratch/tables, each
         // sequence's rings, the logits, the MoE, the arena) holds an Arc to the backend and frees
@@ -231,9 +306,27 @@ impl Dsv41Model {
         }
         fwd.own_allocations(shared.clone());
         fwd.vision = load_vision(store, model_dir, dims.hidden, &shared)?;
-        let lanes = build_lanes(
-            store, config, gpu, kernels, &shared, &fwd, model_dir, max_seq, max_chunk,
-        )?;
+        let lanes = if let Some(moe) = custom_moe {
+            use crate::layers::deepseek_v41_attn::core::Dsv41SparseCore;
+            let core = std::sync::Arc::new(Dsv41SparseCore::load(
+                &shared,
+                store,
+                config,
+                max_seq,
+                max_chunk,
+                fwd.freqs_c,
+            )?);
+            V41Lanes {
+                hook: Box::new(core.clone()),
+                core: Box::new(core),
+                moe,
+                graph_compatible: false,
+            }
+        } else {
+            build_lanes(
+                store, config, gpu, kernels, &shared, &fwd, model_dir, max_seq, max_chunk,
+            )?
+        };
         // Whole-step CUDA graphs for Decode/Verify passes, segmented around the engram gathers
         // (measured full model: -3.21 ms/step, bit-identical to eager over 63 steps; see
         // V41Forward::step_graphed).
@@ -241,10 +334,14 @@ impl Dsv41Model {
         // cross-sequence fault is fixed) -- serve11g / serve11gd ran 7 sequences back to back, plain
         // and DSpark, every response text-equal to eager, +3.5..4.9% decode; the drop gate with
         // graphs passed (window10). ATLAS_DSV41_GRAPH=0 = eager.
-        if std::env::var("ATLAS_DSV41_GRAPH").as_deref() != Ok("0") {
+        if lanes.graph_compatible && std::env::var("ATLAS_DSV41_GRAPH").as_deref() != Ok("0") {
             fwd.enable_graphs(gpu, lanes.hook.as_ref())?;
             tracing::info!(
                 "DeepSeek-V4.1: decode CUDA graphs ON (segmented; ATLAS_DSV41_GRAPH=0 for eager)"
+            );
+        } else if !lanes.graph_compatible {
+            tracing::info!(
+                "DeepSeek-V4.1: tiered UMA + NVMe FluxQuant-4 expert arena active — decode running in eager mode"
             );
         }
         let mode = match std::env::var("ATLAS_DSV41_PREFILL").ok().as_deref() {

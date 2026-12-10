@@ -43,10 +43,29 @@ fn native_k16_ssm_admission_is_exact_and_keeps_shortened_frames_on_parent_routes
             "K16 route widened to rows={rows}, intermediates={has_intermediates}"
         );
     }
+    // Hybrid K5/all-K route admits 1..=16 (`QWEN4_HYBRID_MAX_ROWS = 16`) without
+    // requiring the experimental K16 flag, while still rejecting widths > 16.
+    for rows in 1..=16 {
+        assert_eq!(
+            qwen4_exact_ssm_rows_route(rows, true, true, false, false, true),
+            Some(Qwen4ExactSsmRowsRoute::LegacyK5OrK9),
+            "hybrid SSM route must admit rows={rows}"
+        );
+    }
     assert_eq!(
         qwen4_exact_ssm_rows_route(16, true, true, false, true, true),
+        Some(Qwen4ExactSsmRowsRoute::LegacyK5OrK9),
+        "hybrid K5+all-K admits K=16 on LegacyK5OrK9 when global K16 flag is off"
+    );
+    assert_eq!(
+        qwen4_exact_ssm_rows_route(16, true, true, true, true, true),
+        Some(Qwen4ExactSsmRowsRoute::NativeK16),
+        "explicit global+exact K16 selectors keep NativeK16 priority at K=16"
+    );
+    assert_eq!(
+        qwen4_exact_ssm_rows_route(17, true, true, false, false, true),
         None,
-        "legacy K5 knobs must not arm K16"
+        "widths above QWEN4_HYBRID_MAX_ROWS=16 must be rejected"
     );
 
     for rows in [5, 9] {
@@ -106,7 +125,7 @@ fn native_k16_source_preserves_ordered_live_and_checkpoint_state_contract() {
 
 #[test]
 fn legacy_k5_or_k9_declines_without_recurrent_intermediates_for_suppressed_prefill_tiles() {
-    for rows in [2, 5, 7, 8, 9] {
+    for rows in [2, 5, 7, 8, 9, 12, 16] {
         assert_eq!(
             qwen4_exact_ssm_rows_route(rows, true, true, false, false, false),
             None,

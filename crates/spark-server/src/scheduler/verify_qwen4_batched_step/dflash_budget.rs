@@ -178,8 +178,57 @@ pub(super) fn cohort_live_and_all_non_greedy(active: &[ActiveSeq]) -> (usize, bo
     (live, live > 0 && all_non_greedy)
 }
 
-/// Resolve the cohort draft width for `active`, keeping full `configured`
-/// whenever any live sequence is greedy (`temperature <= 0.0`).
+/// Optional concurrency-indexed DFlash2 draft-width cap for greedy/mixed
+/// cohorts (`ATLAS_DFLASH2_BATCH_SCHEDULE`, e.g. `"2:5,4:4,8:3,12:2"` meaning
+/// `live <= 2 -> gamma <= 5`, `live <= 4 -> gamma <= 4`, `live <= 8 -> gamma <= 3`,
+/// `live <= 12 -> gamma <= 2`). Unset preserves existing behavior.
+const DFLASH2_BATCH_SCHEDULE_ENV: &str = "ATLAS_DFLASH2_BATCH_SCHEDULE";
+
+fn parse_dflash2_batch_schedule(raw: &str) -> Vec<(usize, usize)> {
+    let mut pairs = Vec::new();
+    for item in raw.split(',') {
+        let trimmed = item.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((max_c, gamma)) = trimmed.split_once(':') else {
+            continue;
+        };
+        if let (Ok(c), Ok(g)) = (max_c.trim().parse::<usize>(), gamma.trim().parse::<usize>())
+            && c >= 1
+            && g >= 1
+        {
+            pairs.push((c, g));
+        }
+    }
+    pairs.sort_by_key(|&(c, _)| c);
+    pairs
+}
+
+fn dflash2_batch_schedule_cap(live: usize, configured: usize) -> usize {
+    static SCHEDULE: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
+    let pairs = SCHEDULE.get_or_init(|| {
+        std::env::var(DFLASH2_BATCH_SCHEDULE_ENV)
+            .ok()
+            .map(|raw| parse_dflash2_batch_schedule(&raw))
+            .unwrap_or_default()
+    });
+    if live < 2 || pairs.is_empty() {
+        return configured;
+    }
+    for &(max_c, cap_gamma) in pairs {
+        if live <= max_c {
+            return configured.min(cap_gamma);
+        }
+    }
+    pairs
+        .last()
+        .map_or(configured, |&(_, cap_gamma)| configured.min(cap_gamma))
+}
+
+/// Resolve the cohort draft width for `active`, applying any explicit
+/// `ATLAS_DFLASH2_BATCH_SCHEDULE` cap for `live >= 2` while keeping full
+/// `configured` whenever unset on greedy cohorts (`temperature <= 0.0`).
 #[must_use]
 pub(in super::super) fn dflash_gumbel_cohort_num_drafts(
     model: &dyn Model,
@@ -187,7 +236,12 @@ pub(in super::super) fn dflash_gumbel_cohort_num_drafts(
     configured: usize,
 ) -> usize {
     let (live, all_non_greedy) = cohort_live_and_all_non_greedy(active);
-    dflash_gumbel_num_drafts(model, all_non_greedy, live, configured)
+    let base = dflash_gumbel_num_drafts(model, all_non_greedy, live, configured);
+    if model.proposer_is_dflash() {
+        dflash2_batch_schedule_cap(live, base)
+    } else {
+        base
+    }
 }
 
 /// Optional cumulative selector-probability truncation threshold for DFlash2

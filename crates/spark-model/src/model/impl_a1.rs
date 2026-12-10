@@ -252,7 +252,18 @@ impl TransformerModel {
             dflash_enabled,
             crate::layers::mtp_dloop::TargetFfnTopology::from_num_experts(config.num_experts),
         );
-        let geometry_num_drafts = num_drafts.max(dloop_required_k.saturating_sub(1));
+        // Variable-K Qwen4 DFlash verification (including Dual-SAM extensions up
+        // to `QWEN4_HYBRID_MAX_ROWS = 16` even when base DFlash `gamma = 7`)
+        // requires `ssm_pool.num_intermediates` and persistent verify buffers to
+        // cover `max_k = 16` (`num_intermediates >= 17`).
+        let qwen4_variable_k_min_drafts = if config.is_qwen4_exp() && dflash_enabled {
+            crate::layers::QWEN4_HYBRID_MAX_ROWS.saturating_sub(1)
+        } else {
+            0
+        };
+        let geometry_num_drafts = num_drafts
+            .max(dloop_required_k.saturating_sub(1))
+            .max(qwen4_variable_k_min_drafts);
         let speculative_geometry = checked_ssm_speculative_geometry(
             has_mtp,
             dflash_enabled,
@@ -271,7 +282,7 @@ impl TransformerModel {
         let compact_qwen4_dflash = config.is_qwen4_exp()
             && dflash_enabled
             && !self_speculative
-            && num_intermediates <= 10
+            && num_intermediates <= crate::layers::QWEN4_HYBRID_MAX_ROWS + 1
             && std::env::var("ATLAS_QWEN4_HYBRID_ALL_K").ok().as_deref() == Some("1")
             && std::env::var("ATLAS_DDTREE_TREE_AWARE_VERIFY")
                 .ok()
@@ -997,30 +1008,37 @@ impl TransformerModel {
         } else {
             KernelHandle(0)
         };
-        let (dflash_hidden_save, dflash_hidden_save_rows) = if dflash_capture_layers.is_empty() {
-            (None, 0usize)
-        } else {
-            let n = dflash_capture_layers.len();
-            // Max verify width T = γ+1 (= dflash_kgamma): the K=γ verify
-            // captures hidden state for ALL T input rows via
-            // `try_dflash_capture(token_idx=0..T)`. Track the real flat/tree
-            // capacities instead of hardcoding a historical width, and expand
-            // to the full 128-row cross-sequence frame when batched verify
-            // lanes are armed so batched verify and K=1 bootstrap capture
-            // without aliasing.
-            let k_max = dflash_kgamma.max(ddtree_cap);
-            let dflash_batched_verify =
-                std::env::var("ATLAS_DFLASH_BATCHED_VERIFY").ok().as_deref() == Some("1");
-            let save_rows = k_max.max(if batched_k5_lanes > 1 || dflash_batched_verify {
-                crate::layer::QWEN4_CROSS_SEQ_MAX_ROWS
+        let (dflash_hidden_save, dflash_hc4_save, dflash_hidden_save_rows) =
+            if dflash_capture_layers.is_empty() {
+                (None, None, 0usize)
             } else {
-                0
-            });
-            (
-                Some(gpu.alloc(save_rows * n * dflash_capture_width * 2)?),
-                save_rows,
-            )
-        };
+                let n = dflash_capture_layers.len();
+                // Max verify width T = γ+1 (= dflash_kgamma): the K=γ verify
+                // captures hidden state for ALL T input rows via
+                // `try_dflash_capture(token_idx=0..T)`. Track the real flat/tree
+                // capacities instead of hardcoding a historical width, and expand
+                // to the full 128-row cross-sequence frame when batched verify
+                // lanes are armed so batched verify and K=1 bootstrap capture
+                // without aliasing.
+                let k_max = dflash_kgamma.max(ddtree_cap);
+                let dflash_batched_verify =
+                    std::env::var("ATLAS_DFLASH_BATCHED_VERIFY").ok().as_deref() == Some("1");
+                let save_rows = k_max.max(if batched_k5_lanes > 1 || dflash_batched_verify {
+                    crate::layer::QWEN4_CROSS_SEQ_MAX_ROWS
+                } else {
+                    0
+                });
+                let hc4_save = if config.is_qwen4_exp() && qwen4_final_mixer.is_some() {
+                    Some(gpu.alloc(save_rows * config.residual_width() * 2)?)
+                } else {
+                    None
+                };
+                (
+                    Some(gpu.alloc(save_rows * n * dflash_capture_width * 2)?),
+                    hc4_save,
+                    save_rows,
+                )
+            };
 
         // EP command buffer for token broadcast (4 bytes, u32)
         let ep_cmd_buf = gpu.alloc(4)?;
@@ -1369,6 +1387,7 @@ impl TransformerModel {
                 .map(|_| std::sync::OnceLock::new())
                 .collect(),
             dflash_hidden_save,
+            dflash_hc4_save,
             dflash_hidden_save_rows,
             dflash_batched_ffn_input: parking_lot::Mutex::new(None),
             dflash_capture_layers,
@@ -1431,6 +1450,24 @@ impl TransformerModel {
         if let Some(prev) = self.lm_head_int8_block32.replace(weight) {
             ops::free_lm_head_int8_block32_weight(self.gpu.as_ref(), prev);
         }
+    }
+
+    /// Eagerly builds the tiered 3-bit hot + 1-bit cold Had-32 Pass-1 + exact
+    /// BF16 Top-128 refine LM-head index when `ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1`.
+    pub(crate) fn initialize_qwen4_lm_head_1bit(&self) -> Result<()> {
+        if !crate::model::qwen4_lm_head_1bit::enabled()
+            || self.config.final_logit_softcapping != 0.0
+        {
+            return Ok(());
+        }
+        crate::model::qwen4_lm_head_1bit::ensure_ready(
+            self.gpu.as_ref(),
+            self.lm_head_weight.weight,
+            self.config.vocab_size,
+            self.config.hidden_size,
+            None,
+            0,
+        )
     }
 }
 

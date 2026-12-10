@@ -1375,30 +1375,7 @@ impl BlockDiffusionDraftHead {
                            n: u32,
                            k: u32|
          -> Result<()> {
-            if m == 1 && self.kernels.dense_gemv_fp8w.0 != 0 {
-                ops::dense_gemv_fp8w(
-                    gpu,
-                    self.kernels.dense_gemv_fp8w,
-                    input,
-                    weight,
-                    output,
-                    n,
-                    k,
-                    stream,
-                )
-            } else {
-                ops::fp8_gemm_dflash_rowscale(
-                    gpu,
-                    self.kernels.fp8_gemm_dflash,
-                    input,
-                    weight,
-                    output,
-                    m,
-                    n,
-                    k,
-                    stream,
-                )
-            }
+            self.stage_fp8_project(gpu, input, weight, output, m, n, k, stream)
         };
 
         // 3a. input_layernorm.

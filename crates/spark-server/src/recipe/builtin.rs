@@ -55,6 +55,14 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/glm-5.3-flash-exl3-dflash2-local.yaml"),
     ),
     (
+        "glm5.3/glm-5.3-flash-fq4-local",
+        include_str!("builtin/glm-5.3-flash-fq4-local.yaml"),
+    ),
+    (
+        "glm5.3/glm-5.3-flash-fq4-dflash2-local",
+        include_str!("builtin/glm-5.3-flash-fq4-dflash2-local.yaml"),
+    ),
+    (
         "qwen3.6/aeon-q36-27b-full-local",
         include_str!("builtin/aeon-q36-27b-full-local.yaml"),
     ),
@@ -146,6 +154,7 @@ mod tests {
             ),
             ("AEON-Q36-27B-Full", Some("qwen3.6-27b")),
             ("GLM-5.3-Flash-exl3-2.05bpw", None),
+            ("GLM-5.3-Flash-FQ4", None),
         ];
         let all = recipes();
         for (model, target) in want {
@@ -348,5 +357,39 @@ mod tests {
         assert_eq!(with_builtins(&[]).len(), BUILTIN_YAML.len());
         // And only for checkpoints that are present.
         assert!(with_builtins_for(&[], |_| false).is_empty());
+    }
+
+    #[test]
+    fn glm53_fq4_dflash2_ngram_recipe_parses_with_hybrid_profile() {
+        let all = recipes();
+        let fq4 = all
+            .iter()
+            .find(|r| r.id == "glm5.3/glm-5.3-flash-fq4-dflash2-local")
+            .expect("GLM-5.3-Flash-FQ4 DFlash2+Ngram built-in");
+        assert_eq!(fq4.model, "GLM-5.3-Flash-FQ4");
+        assert_eq!(fq4.quantization, "fq4-e8f16");
+        let args = fq4
+            .serve_args(&Default::default())
+            .expect("valid GLM-5.3-Flash-FQ4 argv");
+        assert!(args.dflash);
+        assert!(args.ngram_speculative);
+        assert_eq!(args.glm_dflash_max_drafts, Some(4));
+        let profile = crate::main_modules::model_profile::profile_for_recipe(fq4)
+            .expect("valid built-in profile")
+            .expect("exact GLM-5.3-Flash-FQ4 profile");
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_FQ4_RESIDENT_EXPERTS")
+                .map(String::as_str),
+            Some("288")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_GLM53_DFLASH2_BF16_MLP")
+                .map(String::as_str),
+            Some("nvfp4")
+        );
     }
 }

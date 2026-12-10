@@ -2,7 +2,7 @@
 
 //! Production `Model` boundary for the single-sequence GLM-5.3 EXL3 target.
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use spark_runtime::gpu::DevicePtr;
 
 use crate::traits::{Model, SequenceState};
@@ -40,7 +40,7 @@ impl Model for Glm53Exl3Model {
     }
 
     fn prefill(&self, tokens: &[u32], seq: &mut SequenceState, stream: u64) -> Result<DevicePtr> {
-        let logits = self.prefill_request(tokens, stream)?;
+        let logits = self.prefill_for_slot(seq.slot_idx, tokens, 0, stream)?;
         seq.tokens = tokens.to_vec();
         seq.seq_len = tokens.len();
         seq.prompt_len = tokens.len();
@@ -54,17 +54,32 @@ impl Model for Glm53Exl3Model {
         seq: &mut SequenceState,
         chunk_start: usize,
         chunk_len: usize,
-        is_last_chunk: bool,
+        _is_last_chunk: bool,
         stream: u64,
     ) -> Result<DevicePtr> {
-        if chunk_start != 0 || chunk_len != tokens.len() || !is_last_chunk {
-            bail!("GLM-5.3 EXL3 has no chunked prefill: the whole prompt must arrive as one chunk");
+        ensure!(
+            chunk_len > 0
+                && chunk_start
+                    .checked_add(chunk_len)
+                    .is_some_and(|end| end <= tokens.len()),
+            "GLM-5.3 EXL3 prefill_chunk [{chunk_start}..+{chunk_len}] out of bounds for {} tokens",
+            tokens.len()
+        );
+        let chunk = &tokens[chunk_start..chunk_start + chunk_len];
+        let logits = self.prefill_for_slot(seq.slot_idx, chunk, chunk_start, stream)?;
+        if chunk_start == 0 {
+            seq.tokens = chunk.to_vec();
+            seq.prompt_len = tokens.len();
+        } else {
+            seq.tokens.extend_from_slice(chunk);
         }
-        self.prefill(tokens, seq, stream)
+        seq.seq_len = chunk_start + chunk_len;
+        seq.kv_valid_tokens = seq.seq_len;
+        Ok(logits)
     }
 
     fn decode(&self, token: u32, seq: &mut SequenceState, stream: u64) -> Result<DevicePtr> {
-        let logits = self.decode_token(token, stream)?;
+        let logits = self.decode_token_for_slot(seq.slot_idx, token, stream)?;
         seq.tokens.push(token);
         seq.seq_len += 1;
         seq.kv_valid_tokens = seq.seq_len;
@@ -77,14 +92,24 @@ impl Model for Glm53Exl3Model {
         seqs: &mut [&mut SequenceState],
         stream: u64,
     ) -> Result<DevicePtr> {
-        if tokens.len() != 1 || seqs.len() != 1 {
+        if tokens.is_empty() || tokens.len() != seqs.len() {
             bail!(
-                "GLM-5.3 EXL3 serves one sequence; decode batch has {} tokens and {} sequences",
+                "GLM-5.3 EXL3 decode batch mismatch: {} tokens and {} sequences",
                 tokens.len(),
                 seqs.len()
             );
         }
-        self.decode(tokens[0], seqs[0], stream)
+        if tokens.len() == 1 {
+            return self.decode(tokens[0], seqs[0], stream);
+        }
+        let seq_slots: Vec<usize> = seqs.iter().map(|s| s.slot_idx).collect();
+        self.decode_batch_slots(tokens, &seq_slots, stream)?;
+        for (&token, seq) in tokens.iter().zip(seqs.iter_mut()) {
+            seq.tokens.push(token);
+            seq.seq_len += 1;
+            seq.kv_valid_tokens = seq.seq_len;
+        }
+        Ok(self.logits_ptr())
     }
 
     fn vocab_size(&self) -> usize {
@@ -96,8 +121,12 @@ impl Model for Glm53Exl3Model {
     }
 
     fn alloc_sequence(&self) -> Result<SequenceState> {
-        self.claim_sequence()?;
-        Ok(SequenceState::for_model_owned_state(ONLY_SLOT))
+        if self.max_batch() == 1 {
+            self.claim_sequence()?;
+            return Ok(SequenceState::for_model_owned_state(ONLY_SLOT));
+        }
+        let slot = self.claim_sequence_slot()?;
+        Ok(SequenceState::for_model_owned_state(slot))
     }
 
     fn copy_logits_to_host(&self, logits_ptr: DevicePtr, dst: &mut [u8]) -> Result<()> {
@@ -109,30 +138,37 @@ impl Model for Glm53Exl3Model {
     }
 
     fn argmax_on_device(&self, logits_ptr: DevicePtr, stream: u64) -> Result<u32> {
-        Glm53Exl3Model::argmax_host_on_stream(self, logits_ptr, stream)
+        self.argmax_rows_device(logits_ptr, 1, stream)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("GLM-5.3 EXL3 device argmax returned empty result"))
     }
 
     fn argmax_batch(&self, logits_ptr: DevicePtr, n: usize, stream: u64) -> Result<Vec<u32>> {
-        if n != 1 {
-            bail!("GLM-5.3 EXL3 serves one sequence; argmax batch was asked for {n}");
+        let max_batch = self.max_batch() as usize;
+        if n == 0 || n > max_batch {
+            bail!("GLM-5.3 EXL3 argmax batch expects 1..={max_batch} rows, got {n}");
         }
-        Ok(vec![self.argmax_on_device(logits_ptr, stream)?])
+        self.argmax_rows_device(logits_ptr, n, stream)
     }
 
     fn hidden_after_norm(&self) -> DevicePtr {
         DevicePtr::NULL
     }
 
-    fn free_sequence(&self, _seq: &mut SequenceState) -> Result<()> {
-        self.release_sequence();
+    fn free_sequence(&self, seq: &mut SequenceState) -> Result<()> {
+        self.release_sequence_slot(seq.slot_idx);
         Ok(())
     }
 
-    fn compact_sequence(&self, _seq: &mut SequenceState, new_slot: usize) -> Result<bool> {
-        if new_slot == ONLY_SLOT {
+    fn compact_sequence(&self, seq: &mut SequenceState, new_slot: usize) -> Result<bool> {
+        if seq.slot_idx == new_slot {
             Ok(true)
-        } else {
+        } else if self.max_batch() == 1 {
             bail!("GLM-5.3 EXL3 cannot compact its only sequence into slot {new_slot}")
+        } else {
+            // Multi-slot GLM-5.3 sequences own fixed KDA/DSA buffers in the arena.
+            Ok(false)
         }
     }
 
@@ -150,6 +186,14 @@ impl Model for Glm53Exl3Model {
 
     fn has_proposer(&self) -> bool {
         self.has_dflash2()
+    }
+
+    fn proposer_is_dflash(&self) -> bool {
+        self.has_dflash2()
+    }
+
+    fn proposer_arm_kind(&self, arm: u8) -> Option<crate::speculative::DraftProposerKind> {
+        (arm == 0 && self.has_dflash2()).then_some(crate::speculative::DraftProposerKind::DFlash)
     }
 
     fn has_self_speculative(&self) -> bool {

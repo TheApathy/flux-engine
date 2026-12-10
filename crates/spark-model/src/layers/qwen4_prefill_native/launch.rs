@@ -93,7 +93,8 @@ pub(crate) fn bf16_dequant_gemm(
     Ok(())
 }
 
-/// Prefill router logits from the resident BF16 gate (`dense_gemm`), the arm
+/// Prefill router logits from the resident BF16 gate (`cuBLASLt` BF16 TC when
+/// aligned and `rows >= 16`, falling back to `dense_gemm`), the arm
 /// `ATLAS_QWEN4_ROUTER_BF16=1` also takes, without removing the NVFP4 copy
 /// that decode keeps using.
 #[allow(clippy::too_many_arguments)]
@@ -108,6 +109,36 @@ pub(crate) fn router_dense_gemm(
     hidden: u32,
     stream: u64,
 ) -> Result<()> {
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
+    if rows >= 16
+        && input.0.is_multiple_of(16)
+        && gate.weight.0.is_multiple_of(16)
+        && logits.0.is_multiple_of(16)
+        && hidden.is_multiple_of(8)
+        && experts.is_multiple_of(8)
+        && spark_runtime::cublaslt::bf16_gemm_act_weight_t_ldc(
+            input.0,
+            gate.weight.0,
+            logits.0,
+            rows,
+            experts,
+            hidden,
+            experts,
+            1.0,
+            stream,
+        )
+        .is_ok()
+    {
+        note_call(
+            Module::Router,
+            "bf16_cublaslt",
+            rows as usize,
+            experts as usize,
+            hidden as usize,
+            1.0,
+        );
+        return Ok(());
+    }
     ensure!(
         dense_gemm.0 != 0,
         "{}: router dense_gemm kernel is not loaded",

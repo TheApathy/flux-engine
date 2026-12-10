@@ -375,20 +375,30 @@ fn c1_gumbel_meta_upload_encodes_active_greedy_and_rotating_slots() {
         705
     );
 
-    // Rejection staging scales draft temp, validates slot*8+gamma bounds, and uploads q_row_base.
+    // Rejection staging scales draft temp, validates slot*16+gamma bounds, and uploads q_row_base.
     let q_row_base_dev = gpu.alloc(64 * 4).unwrap();
     let (scaled, base_row, rec) =
-        super::resolve_rejection_seq_staging(Some(active), Some(5), 4, 512, 0.5);
-    assert_eq!(base_row, 40);
+        super::resolve_rejection_seq_staging(Some(active), Some(5), 4, 1024, 0.5);
+    assert_eq!(base_row, 80);
     assert_eq!(rec, Some((5, active.step0_abs_pos, 4)));
     assert!((scaled.unwrap().temperature - 0.375).abs() < 1.0e-6);
-    // Out-of-bounds slot or missing slot degrades to greedy + None record.
+    // Variable-K gamma=15 (K=16) fits cleanly within REJECTION_SLOT_STRIDE=16 and REJECTION_Q_ROW_CAP=1024.
+    let (scaled15, base_row15, rec15) =
+        super::resolve_rejection_seq_staging(Some(active), Some(63), 15, 1024, 1.0);
+    assert!(scaled15.is_some());
+    assert_eq!(base_row15, 63 * 16);
+    assert_eq!(rec15, Some((63, active.step0_abs_pos, 15)));
+    // Out-of-bounds slot, gamma > 16, or missing slot degrades to greedy + None record.
     assert_eq!(
-        super::resolve_rejection_seq_staging(Some(active), Some(64), 4, 512, 1.0),
+        super::resolve_rejection_seq_staging(Some(active), Some(64), 4, 1024, 1.0),
         (None, 0, None)
     );
     assert_eq!(
-        super::resolve_rejection_seq_staging(Some(active), None, 4, 512, 1.0),
+        super::resolve_rejection_seq_staging(Some(active), Some(0), 17, 1024, 1.0),
+        (None, 0, None)
+    );
+    assert_eq!(
+        super::resolve_rejection_seq_staging(Some(active), None, 4, 1024, 1.0),
         (None, 0, None)
     );
     state
@@ -407,7 +417,7 @@ fn c1_gumbel_meta_upload_encodes_active_greedy_and_rotating_slots() {
                 .try_into()
                 .unwrap()
         ),
-        40
+        80
     );
 }
 

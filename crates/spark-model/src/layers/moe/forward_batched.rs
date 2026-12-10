@@ -16,6 +16,9 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        if self.has_fq4_routed() || self.has_qtip_routed() {
+            return self.forward_prefill(input, num_tokens, ctx, stream);
+        }
         anyhow::ensure!(
             self.routed_scale_layout == RoutedScaleLayout::FlatE4m3,
             "unported MoE path requires FlatE4m3; set ATLAS_MOE_SCALE_TS4E=0"

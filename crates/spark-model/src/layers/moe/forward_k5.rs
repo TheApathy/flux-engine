@@ -656,7 +656,10 @@ impl MoeLayer {
         // kernels, whose rows are byte-identical to the single-row `_t_lanes`
         // decode kernels; ATLAS_MOE_T_LANES must therefore also be on, so the
         // K=1 decode these rows are verified against uses the same arithmetic.
-        let t_rows = self.use_t_layout_for_decode();
+        let fq4_routed = self.fq4_routed();
+        let qtip_routed = self.qtip_routed();
+        let t_rows =
+            fq4_routed.is_none() && qtip_routed.is_none() && self.use_t_layout_for_decode();
         if t_rows {
             anyhow::ensure!(
                 super::forward_phase::t_lanes_selected()
@@ -892,6 +895,46 @@ impl MoeLayer {
         }
 
         spark_runtime::cublaslt::stage_timer::mark("v_router", stream);
+        if let Some(fq4) = fq4_routed {
+            let shared_gate_out = ctx.buffers.logits();
+            let shared_up_out = ctx.buffers.ssm_qkvz();
+            let shared_down_out = ctx.buffers.attn_output();
+            self.forward_fq4_routed_and_shared(
+                &fq4,
+                input,
+                indices_dev,
+                weights_dev,
+                shared_gate_out,
+                shared_up_out,
+                shared_down_out,
+                output,
+                rows,
+                ctx,
+                stream,
+            )?;
+            spark_runtime::cublaslt::stage_timer::mark("v_experts", stream);
+            return Ok(());
+        }
+        if let Some(qtip) = qtip_routed {
+            let shared_gate_out = ctx.buffers.logits();
+            let shared_up_out = ctx.buffers.ssm_qkvz();
+            let shared_down_out = ctx.buffers.attn_output();
+            self.forward_qtip_routed_and_shared(
+                &qtip,
+                input,
+                indices_dev,
+                weights_dev,
+                shared_gate_out,
+                shared_up_out,
+                shared_down_out,
+                output,
+                rows,
+                ctx,
+                stream,
+            )?;
+            spark_runtime::cublaslt::stage_timer::mark("v_experts", stream);
+            return Ok(());
+        }
         if let Some(plan) = tc_moe_plan {
             return self.run_qwen4_batched_verify_tc_moe(
                 plan,
@@ -1266,6 +1309,8 @@ impl MoeLayer {
     ) -> Result<Option<BatchedVerifyTcMoePlan>> {
         if crate::layers::deterministic_batch::deterministic_batch_enabled()
             || self.weights.shared_bf16.is_some()
+            || self.has_fq4_routed()
+            || self.has_qtip_routed()
         {
             return Ok(None);
         }
@@ -2086,38 +2131,61 @@ impl MoeLayer {
             )?;
             remaining -= tile;
         }
-        anyhow::ensure!(
-            self.moe_expert_gate_up_shared_t_lanes_rows_k.0 != 0
-                && self.moe_expert_silu_down_shared_t_lanes_rows_k.0 != 0
-                && self.moe_weighted_sum_blend_batch3.0 != 0,
-            "native Qwen4 exact MoE kernel set is incomplete"
-        );
-        let table_live = |table: &ExpertPtrTable| {
-            !table.packed_ptrs.is_null()
-                && !table.scale_ptrs.is_null()
-                && !table.scale2_vals.is_null()
-        };
-        anyhow::ensure!(
-            self.gate_ptrs_t.as_ref().is_some_and(table_live)
-                && self.up_ptrs_t.as_ref().is_some_and(table_live)
-                && self.down_ptrs_t.as_ref().is_some_and(table_live),
-            "native Qwen4 exact MoE requires persistent unified expert pointer tables"
-        );
-        anyhow::ensure!(
-            self.shared_gate_t
-                .as_ref()
-                .is_some_and(|weight| !weight.is_null())
-                && self
-                    .shared_up_t
+        if !self.has_fq4_routed() && !self.has_qtip_routed() {
+            anyhow::ensure!(
+                self.moe_expert_gate_up_shared_t_lanes_rows_k.0 != 0
+                    && self.moe_expert_silu_down_shared_t_lanes_rows_k.0 != 0
+                    && self.moe_weighted_sum_blend_batch3.0 != 0,
+                "native Qwen4 exact MoE kernel set is incomplete"
+            );
+            let table_live = |table: &ExpertPtrTable| {
+                !table.packed_ptrs.is_null()
+                    && !table.scale_ptrs.is_null()
+                    && !table.scale2_vals.is_null()
+            };
+            anyhow::ensure!(
+                self.gate_ptrs_t.as_ref().is_some_and(table_live)
+                    && self.up_ptrs_t.as_ref().is_some_and(table_live)
+                    && self.down_ptrs_t.as_ref().is_some_and(table_live),
+                "native Qwen4 exact MoE requires persistent unified expert pointer tables"
+            );
+            anyhow::ensure!(
+                self.shared_gate_t
                     .as_ref()
                     .is_some_and(|weight| !weight.is_null())
-                && self
-                    .shared_down_t
+                    && self
+                        .shared_up_t
+                        .as_ref()
+                        .is_some_and(|weight| !weight.is_null())
+                    && self
+                        .shared_down_t
+                        .as_ref()
+                        .is_some_and(|weight| !weight.is_null())
+                    && !self.weights.shared_expert_gate.weight.is_null(),
+                "native Qwen4 exact MoE requires live transposed shared-expert weights"
+            );
+        } else {
+            let shared_live = self.weights.shared_bf16.is_some()
+                || (self
+                    .shared_gate_t
                     .as_ref()
                     .is_some_and(|weight| !weight.is_null())
-                && !self.weights.shared_expert_gate.weight.is_null(),
-            "native Qwen4 exact MoE requires live transposed shared-expert weights"
-        );
+                    && self
+                        .shared_up_t
+                        .as_ref()
+                        .is_some_and(|weight| !weight.is_null())
+                    && self
+                        .shared_down_t
+                        .as_ref()
+                        .is_some_and(|weight| !weight.is_null()))
+                || (!self.weights.shared_expert.gate_proj.is_null()
+                    && !self.weights.shared_expert.up_proj.is_null()
+                    && !self.weights.shared_expert.down_proj.is_null());
+            anyhow::ensure!(
+                shared_live && !self.weights.shared_expert_gate.weight.is_null(),
+                "FQ4 Qwen4 exact MoE requires live shared-expert weights and shared_expert_gate"
+            );
+        }
         let tile_rows = rows.min(NATIVE_TARGET_MOE_MAX_TILE);
         let tile_bf16_extent = |width: usize| {
             tile_rows
@@ -2234,6 +2302,9 @@ impl MoeLayer {
     /// and the multi-row twins are loaded: every multi-row decode/verify MoE
     /// must then use them to stay byte-identical to K=1 decode.
     pub(crate) fn t_lanes_rows_route(&self) -> bool {
+        if self.has_fq4_routed() || self.has_qtip_routed() {
+            return true;
+        }
         self.use_t_layout_for_decode()
             && super::forward_phase::t_lanes_selected()
             && self.moe_expert_gate_up_shared_t_lanes_rows_k.0 != 0

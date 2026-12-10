@@ -12,15 +12,20 @@ fn k16_exact_qkv_admission_is_default_off_narrow_and_strict() {
         assert_eq!(qwen4_exact_qkv_rows_route(rows, false, false), None);
     }
 
+    for rows in 2..=16 {
+        assert_eq!(
+            qwen4_exact_qkv_rows_route(rows, true, false),
+            Some(Qwen4ExactQkvRowsRoute::LegacyK5K9),
+            "exact hybrid QKV should admit rows={rows}"
+        );
+    }
+    for rows in [0, 1, 17, 32, usize::MAX] {
+        assert_eq!(qwen4_exact_qkv_rows_route(rows, true, false), None);
+    }
     assert_eq!(
-        qwen4_exact_qkv_rows_route(5, true, false),
-        Some(Qwen4ExactQkvRowsRoute::LegacyK5K9)
+        qwen4_exact_qkv_rows_route(16, true, true),
+        Some(Qwen4ExactQkvRowsRoute::K16)
     );
-    assert_eq!(
-        qwen4_exact_qkv_rows_route(9, true, false),
-        Some(Qwen4ExactQkvRowsRoute::LegacyK5K9)
-    );
-    assert_eq!(qwen4_exact_qkv_rows_route(16, true, false), None);
 
     assert_eq!(qwen4_exact_qkv_rows_route(5, false, true), None);
     assert_eq!(qwen4_exact_qkv_rows_route(9, false, true), None);

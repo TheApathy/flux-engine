@@ -135,7 +135,6 @@ impl TransformerModel {
         let was_identity_rotary = seq.rotary_positions.is_identity();
         super::verify_qwen4_batched::reset_dedup_slot(seq.slot_idx);
         self.slot_commit_table.lock().invalidate_slot(seq.slot_idx);
-        self.reset_gdn_keep_late_slot(seq.slot_idx);
         // ATLAS_MTP_LASTK_DEFER: a sequence that ends on its first token never runs
         // its deferred MTP replay (its MTP cache allocation is mirrored, host only; the
         // proposer state is freed below).
@@ -182,6 +181,11 @@ impl TransformerModel {
             self.gpu.synchronize_device(),
             "free_sequence before device-buffer reclamation",
         );
+        // Reset KEEP_LATE host tracking and zero GPU `late_ctrl_dev` /
+        // `single_seq_descs_dev` slot slices after `synchronize_device()` so no
+        // in-flight kernel reads them and stale descriptors cannot leak into the
+        // next occupant of `seq.slot_idx`.
+        self.reset_gdn_keep_late_slot(seq.slot_idx);
 
         // Free the DFlash proposer state's per-sequence device buffers.
         // free_state can't (no GpuBackend in scope there); without this,
@@ -342,23 +346,21 @@ impl TransformerModel {
             resident_kv: self.kv_cache.lock().config().cache_blocks_per_seq.is_none(),
             headroom_ok: super::verify_d::verify_kgamma_retain_headroom_ok(),
         });
-        if !retain_verify_graphs {
-            for graph_mutex in [
-                &self.verify2_graph,
-                &self.verify3_graph,
-                &self.verify4_graph,
-            ] {
-                if let Some(graph) = graph_mutex.lock().remove(&seq.slot_idx)
-                    && let Err(e) = self.gpu.destroy_graph(graph)
-                {
-                    tracing::error!(
-                        "free_sequence: destroy_graph(verify[{}]): {e:#}",
-                        seq.slot_idx
-                    );
-                }
+        // `verify2_graph`, `verify3_graph`, and `verify4_graph` are keyed ONLY
+        // by `slot_idx` (NOT by QSA dense <2048 vs sparse >=2048 regime), so
+        // always destroy them on slot retirement even when
+        // `ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS=1` retains `verify_kgamma_graph`.
+        let mut fixed_verify_to_destroy = Vec::new();
+        for graph_mutex in [
+            &self.verify2_graph,
+            &self.verify3_graph,
+            &self.verify4_graph,
+        ] {
+            if let Some(graph) = graph_mutex.lock().remove(&seq.slot_idx) {
+                fixed_verify_to_destroy.push(graph);
             }
         }
-        {
+        let kgamma_to_destroy = {
             let mut cache = self.verify_kgamma_graph.lock();
             let stale_keys = if retain_verify_graphs {
                 self.note_verify_graph_retained_qsa(seq.slot_idx, seq.qwen4_qsa_required);
@@ -386,10 +388,26 @@ impl TransformerModel {
                     lru.remove(key);
                 }
             }
+            let mut removed = Vec::with_capacity(stale_keys.len());
             for key in stale_keys {
-                if let Some(graph) = cache.remove(&key)
-                    && let Err(e) = self.gpu.destroy_graph(graph)
-                {
+                if let Some(graph) = cache.remove(&key) {
+                    removed.push((key, graph));
+                }
+            }
+            removed
+        };
+        if !fixed_verify_to_destroy.is_empty() || !kgamma_to_destroy.is_empty() {
+            self.sync_streams_before_graph_destroy("free_sequence");
+            for graph in fixed_verify_to_destroy {
+                if let Err(e) = self.gpu.destroy_graph(graph) {
+                    tracing::error!(
+                        "free_sequence: destroy_graph(verify[{}]): {e:#}",
+                        seq.slot_idx
+                    );
+                }
+            }
+            for (key, graph) in kgamma_to_destroy {
+                if let Err(e) = self.gpu.destroy_graph(graph) {
                     tracing::error!(
                         "free_sequence: destroy_graph(verify_kgamma_graph[{key:?}]): {e:#}"
                     );
@@ -493,6 +511,12 @@ impl TransformerModel {
             );
         }
 
+        // Zero KEEP_LATE GPU control/descriptor slices for both slots on `stream`
+        // BEFORE the `before_reuse` synchronize barrier so no stale Request A
+        // descriptor can outlive `release_slot(old_slot)`.
+        self.reset_gdn_keep_late_slot(old_slot);
+        self.reset_gdn_keep_late_slot(new_slot);
+
         // copy_slot mutates the destination asynchronously. Commit no host
         // pointers or ownership until that write has completed. A failed
         // barrier cannot safely return to the caller's destination cleanup.
@@ -571,7 +595,7 @@ impl TransformerModel {
                 }
 
                 seq.slot_idx = new_slot;
-                // GPU rejection shortlist rows are indexed by `slot_idx * 8`;
+                // GPU rejection shortlist rows are indexed by `slot_idx * 16`;
                 // invalidate any pending or cached rejection-q slot metadata on
                 // the moved DFlash proposer state(s) before `old_slot` returns
                 // to the pool.
@@ -579,8 +603,6 @@ impl TransformerModel {
                 clear_dflash_rejection_slot_metadata(&mut seq.proposer_state_alt);
                 super::verify_qwen4_batched::reset_dedup_slot(old_slot);
                 super::verify_qwen4_batched::reset_dedup_slot(new_slot);
-                self.reset_gdn_keep_late_slot(old_slot);
-                self.reset_gdn_keep_late_slot(new_slot);
                 // The copy barrier above also makes old_slot safe to publish.
                 self.ssm_pool.release_slot(old_slot);
             },
@@ -630,31 +652,42 @@ impl TransformerModel {
                 }
             }
         }
-        if !retain_verify_graphs {
-            for graph_mutex in [
-                &self.verify2_graph,
-                &self.verify3_graph,
-                &self.verify4_graph,
-            ] {
-                for stale_slot in [old_slot, new_slot] {
-                    if let Some(graph) = graph_mutex.lock().remove(&stale_slot)
-                        && let Err(e) = self.gpu.destroy_graph(graph)
-                    {
-                        tracing::error!(
-                            "compact_sequence: destroy_graph(verify[{stale_slot}]): {e:#}"
-                        );
-                    }
+        // `verify2_graph`, `verify3_graph`, and `verify4_graph` are keyed ONLY
+        // by `slot_idx` (NOT by QSA dense <2048 vs sparse >=2048 regime), so
+        // always destroy them for both compacted slots even when
+        // `ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS=1` retains `verify_kgamma_graph`.
+        let mut fixed_verify_to_destroy = Vec::new();
+        for graph_mutex in [
+            &self.verify2_graph,
+            &self.verify3_graph,
+            &self.verify4_graph,
+        ] {
+            for stale_slot in [old_slot, new_slot] {
+                if let Some(graph) = graph_mutex.lock().remove(&stale_slot) {
+                    fixed_verify_to_destroy.push((stale_slot, graph));
                 }
             }
         }
-        {
+        let kgamma_to_destroy = {
             let mut cache = self.verify_kgamma_graph.lock();
             let stale_keys = if retain_verify_graphs {
-                // Record `old_slot`'s last active QSA regime; leave `new_slot`'s
-                // already-recorded regime untouched so `pre_verify_copy_async_dispatch`
-                // invalidates `new_slot` if the compacted sequence's QSA regime differs.
+                // Record `old_slot`'s last active QSA regime; immediately check
+                // `new_slot`'s retained QSA regime against the compacted sequence
+                // and evict `new_slot`'s graphs if the regime differs.
                 self.note_verify_graph_retained_qsa(old_slot, seq.qwen4_qsa_required);
-                Vec::new()
+                if self.retained_verify_graph_qsa_mismatches(new_slot, seq.qwen4_qsa_required) {
+                    self.clear_verify_graph_qsa_regime(new_slot);
+                    cache
+                        .keys()
+                        .copied()
+                        .filter(|key| key.0 == new_slot)
+                        .collect()
+                } else {
+                    if cache.keys().any(|key| key.0 == new_slot) {
+                        self.note_verify_graph_retained_qsa(new_slot, seq.qwen4_qsa_required);
+                    }
+                    Vec::new()
+                }
             } else {
                 for stale_slot in [old_slot, new_slot] {
                     self.clear_verify_graph_qsa_regime(stale_slot);
@@ -685,10 +718,23 @@ impl TransformerModel {
                     lru.remove(key);
                 }
             }
+            let mut removed = Vec::with_capacity(stale_keys.len());
             for key in stale_keys {
-                if let Some(graph) = cache.remove(&key)
-                    && let Err(e) = self.gpu.destroy_graph(graph)
-                {
+                if let Some(graph) = cache.remove(&key) {
+                    removed.push((key, graph));
+                }
+            }
+            removed
+        };
+        if !fixed_verify_to_destroy.is_empty() || !kgamma_to_destroy.is_empty() {
+            self.sync_streams_before_graph_destroy("compact_sequence");
+            for (stale_slot, graph) in fixed_verify_to_destroy {
+                if let Err(e) = self.gpu.destroy_graph(graph) {
+                    tracing::error!("compact_sequence: destroy_graph(verify[{stale_slot}]): {e:#}");
+                }
+            }
+            for (key, graph) in kgamma_to_destroy {
+                if let Err(e) = self.gpu.destroy_graph(graph) {
                     tracing::error!(
                         "compact_sequence: destroy_graph(verify_kgamma_graph[{key:?}]): {e:#}"
                     );
@@ -1029,6 +1075,19 @@ impl TransformerModel {
         Ok(())
     }
 
+    fn sync_streams_before_graph_destroy(&self, context: &str) {
+        let stream = self.gpu.default_stream();
+        if let Err(e) = self.gpu.synchronize(stream) {
+            tracing::error!("{context}: synchronize(default_stream) before destroy_graph: {e:#}");
+        }
+        if self.secondary_stream != 0
+            && self.secondary_stream != stream
+            && let Err(e) = self.gpu.synchronize(self.secondary_stream)
+        {
+            tracing::error!("{context}: synchronize(secondary_stream) before destroy_graph: {e:#}");
+        }
+    }
+
     pub(super) fn num_free_blocks_dispatch(&self) -> usize {
         self.kv_cache.lock().num_free_blocks()
     }
@@ -1054,7 +1113,7 @@ fn clear_dflash_rejection_slot_metadata(
 /// Keep slot-keyed verify CUDA graphs alive across request retirement and
 /// slot compaction on the same physical slot under resident non-HSS single-GPU
 /// KV (`ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS`, default ON unless `"0"`).
-fn verify_graph_retain_across_reqs_enabled() -> bool {
+pub(super) fn verify_graph_retain_across_reqs_enabled() -> bool {
     static GATE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *GATE.get_or_init(|| {
         std::env::var("ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS")
@@ -1180,5 +1239,35 @@ mod compaction_rejection_tests {
             headroom_ok: false,
             ..ok
         }));
+    }
+
+    #[test]
+    fn free_and_compact_always_destroy_unkeyed_verify234_graphs_and_check_new_slot_qsa() {
+        let source = include_str!("sequence.rs");
+        let prod = source
+            .split_once("\nmod compaction_rejection_tests {")
+            .expect("test module marker")
+            .0;
+        // Neither `free_sequence_dispatch` nor `compact_sequence_dispatch` may
+        // gate `verify2_graph`/`verify3_graph`/`verify4_graph` destruction on
+        // `!retain_verify_graphs`, and both must sync streams before destroying.
+        assert!(
+            !prod.contains("if !retain_verify_graphs"),
+            "verify2/3/4_graph are unkeyed by QSA regime and must always be destroyed"
+        );
+        assert!(
+            prod.contains("self.sync_streams_before_graph_destroy(\"free_sequence\")"),
+            "free_sequence must synchronize streams before destroy_graph"
+        );
+        assert!(
+            prod.contains("self.sync_streams_before_graph_destroy(\"compact_sequence\")"),
+            "compact_sequence must synchronize streams before destroy_graph"
+        );
+        assert!(
+            prod.contains(
+                "self.retained_verify_graph_qsa_mismatches(new_slot, seq.qwen4_qsa_required)"
+            ),
+            "compact_sequence must check new_slot QSA regime under graph retention"
+        );
     }
 }

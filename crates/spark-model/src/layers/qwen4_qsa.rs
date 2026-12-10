@@ -269,9 +269,9 @@ pub fn checked_side_cache_bytes(num_main_blocks: usize, block_size: usize) -> Re
 /// for the parallel kernel. Same group set, same tie rule, same output order:
 /// the token_indices buffer is byte-identical (fn-decode qsa_select_test).
 /// Verify widths whose QSA writes are journaled and committed: K5 always;
-/// every other exact frame (2..=4 rows from confidence-gated drafts, 6..=9
-/// rows from wider drafts) unless `ATLAS_QWEN4_QSA_JOURNAL_ALL_K=0` (A/B
-/// control only: without the journal their rejected suffix can corrupt a
+/// every other exact frame (2..=4 rows from confidence-gated drafts, 6..=16
+/// rows from wider DFlash / Dual-SAM drafts) unless `ATLAS_QWEN4_QSA_JOURNAL_ALL_K=0`
+/// (A/B control only: without the journal their rejected suffix can corrupt a
 /// pooled key, see qwen4_qsa_commit_verify_prefix_rows).
 pub(crate) fn verify_journal_rows(rows: usize) -> bool {
     static ALL_K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1425,6 +1425,7 @@ pub struct Qwen4QsaIndexer {
     verify_rows_stage_pool_rope_store: KernelHandle,
     sparse_attention_bf16_partial_rows: KernelHandle,
     sparse_attention_bf16_partial_rows_v2: KernelHandle,
+    sparse_attention_bf16_partial_rows_gqa8: KernelHandle,
     sparse_attention_nvfp4_partial_rows: KernelHandle,
     sparse_attention_nvfp4_partial_rows_v2: KernelHandle,
     sparse_attention_bf16_reduce_rows: KernelHandle,
@@ -1768,6 +1769,11 @@ impl Qwen4QsaIndexer {
             },
             sparse_attention_bf16_partial_rows_v2: if rows_on && attn_v2_enabled() {
                 try_verify_rows_kernel("qwen4_qsa_sparse_attention_bf16_partial_rows_v2")
+            } else {
+                KernelHandle(0)
+            },
+            sparse_attention_bf16_partial_rows_gqa8: if rows_on && attn_v2_enabled() {
+                try_verify_rows_kernel("qwen4_qsa_sparse_attention_bf16_partial_rows_gqa8")
             } else {
                 KernelHandle(0)
             },
@@ -3624,7 +3630,16 @@ impl Qwen4QsaIndexer {
         let cache = self.cache(gpu, kv_cache)?;
         let k_stride = kv_cache.k_block_stride_bytes_for_layer(attn_layer_idx);
         let v_stride = kv_cache.v_block_stride_bytes_for_layer(attn_layer_idx);
+        let use_gqa8 = kv_dtype == KvCacheDtype::Bf16
+            && head_dim == 256
+            && num_query_heads == num_kv_heads.saturating_mul(8)
+            && self.sparse_attention_bf16_partial_rows_gqa8.0 != 0
+            && !crate::layers::deterministic_batch::deterministic_batch_enabled();
         let (partial_kernel, selected_kernel) = match kv_dtype {
+            KvCacheDtype::Bf16 if use_gqa8 => (
+                self.sparse_attention_bf16_partial_rows_gqa8,
+                SparseRowsKernel::V2,
+            ),
             KvCacheDtype::Bf16 if self.sparse_attention_bf16_partial_rows_v2.0 != 0 => (
                 self.sparse_attention_bf16_partial_rows_v2,
                 SparseRowsKernel::V2,
@@ -3643,8 +3658,13 @@ impl Qwen4QsaIndexer {
             ),
             _ => unreachable!("dtype checked above"),
         };
+        let grid_x = if use_gqa8 {
+            num_kv_heads
+        } else {
+            num_query_heads
+        };
         let mut launch = KernelLaunch::new(gpu, partial_kernel)
-            .grid([num_query_heads, SPARSE_SPLITS as u32, num_rows as u32])
+            .grid([grid_x, SPARSE_SPLITS as u32, num_rows as u32])
             .block([head_dim, 1, 1])
             .arg_ptr(query)
             .arg_ptr(kv_cache.k_cache_ptr(attn_layer_idx, 0))
@@ -3958,10 +3978,19 @@ impl Qwen4QsaIndexer {
 
         let k_stride = kv_cache.k_block_stride_bytes_for_layer(attn_layer_idx);
         let v_stride = kv_cache.v_block_stride_bytes_for_layer(attn_layer_idx);
+        let use_multi_gqa8 = kv_dtype == KvCacheDtype::Bf16
+            && row_mask.is_none()
+            && head_dim == 256
+            && num_query_heads == num_kv_heads.saturating_mul(8)
+            && self.sparse_attention_bf16_partial_rows_gqa8.0 != 0
+            && !crate::layers::deterministic_batch::deterministic_batch_enabled();
         let (partial_kernel, partial_masked) = match (kv_dtype, row_mask.is_some()) {
             (KvCacheDtype::Bf16, true) => (self.sparse_attention_bf16_partial_rows_v2_masked, true),
             (KvCacheDtype::Nvfp4, true) => {
                 (self.sparse_attention_nvfp4_partial_rows_v2_masked, true)
+            }
+            (KvCacheDtype::Bf16, false) if use_multi_gqa8 => {
+                (self.sparse_attention_bf16_partial_rows_gqa8, false)
             }
             (KvCacheDtype::Bf16, false) if self.sparse_attention_bf16_partial_rows_v2.0 != 0 => {
                 (self.sparse_attention_bf16_partial_rows_v2, false)
@@ -4049,8 +4078,13 @@ impl Qwen4QsaIndexer {
                 .batch_partial_sum
                 .offset(row_parts * std::mem::size_of::<f32>());
 
+            let grid_x = if use_multi_gqa8 {
+                num_kv_heads
+            } else {
+                num_query_heads
+            };
             let mut launch = KernelLaunch::new(gpu, partial_kernel)
-                .grid([num_query_heads, SPARSE_SPLITS as u32, chunk_rows as u32])
+                .grid([grid_x, SPARSE_SPLITS as u32, chunk_rows as u32])
                 .block([head_dim, 1, 1])
                 .arg_ptr(chunk_q)
                 .arg_ptr(kv_cache.k_cache_ptr(attn_layer_idx, 0))
@@ -4480,6 +4514,7 @@ mod long_context_tests {
 
     #[test]
     fn side_cache_accounting_includes_every_verify_row() {
+        assert_eq!(VERIFY_MAX_ROWS, 16);
         let blocks = 16_385;
         let layout = QsaCacheLayout::checked(blocks, 16).unwrap();
         assert_eq!(layout.max_compressed_groups, blocks * 4);
@@ -4491,6 +4526,16 @@ mod long_context_tests {
             checked_side_cache_bytes(blocks, 16).unwrap(),
             layout.total_bytes().unwrap()
         );
+        // Journaled verify widths cover 2..=16 (with 0, 1, 17+ rejected).
+        assert!(!super::verify_journal_rows(0));
+        assert!(!super::verify_journal_rows(1));
+        for rows in 2..=16 {
+            assert!(
+                super::verify_journal_rows(rows),
+                "expected QSA verify journal admission for rows={rows}"
+            );
+        }
+        assert!(!super::verify_journal_rows(17));
     }
 
     #[test]
@@ -4586,10 +4631,13 @@ mod verify_journal_lane_tests {
 
     #[test]
     fn one_lane_is_the_historical_single_journal() {
-        // 2 x (9 rows x 128 x BF16) undo + 2 x (9 x u64) offsets + u32 mask.
-        assert_eq!(verify_journal_lane_bytes().unwrap(), 4_756);
-        assert_eq!(journal_lane_offsets(0, 1, 2_304, 72, 4).unwrap(), (0, 0, 0));
-        assert!(journal_lane_offsets(1, 1, 2_304, 72, 4).is_err());
+        // 2 x (16 rows x 128 x BF16) undo + 2 x (16 x u64) offsets + u32 mask.
+        assert_eq!(verify_journal_lane_bytes().unwrap(), 8_452);
+        assert_eq!(
+            journal_lane_offsets(0, 1, 4_096, 128, 4).unwrap(),
+            (0, 0, 0)
+        );
+        assert!(journal_lane_offsets(1, 1, 4_096, 128, 4).is_err());
     }
 
     #[test]

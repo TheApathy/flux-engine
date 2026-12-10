@@ -377,7 +377,10 @@ impl BlockDiffusionDraftHead {
         let meta =
             DflashNoiseGraphMeta::try_new(eff_ctx, last_token, &noise_positions, self.ctx_window)?;
         let ring_start = (needed_start % self.ctx_window) as u32;
-        let lm_stride = self.target_vocab_size.min(self.vocab_size);
+        let hot_lm_head = self.active_hot_vocab_lm_head(lm_head_path);
+        let lm_stride = hot_lm_head
+            .map(|hot| hot.vocab as usize)
+            .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size));
         let rejection_env = spark_runtime::sampler::gumbel::rejection_sampling_enabled();
         let rejection_slot_valid = rejection_slot.filter(|&slot| {
             gamma_eff > 0
@@ -511,6 +514,9 @@ impl BlockDiffusionDraftHead {
                     stream,
                 )?;
             }
+            if self.dspark16.is_some() {
+                self.dspark16_upload_hist_c1(ctx.gpu, dstate, last_token, stream)?;
+            }
             let split_kv_plan = if desired_split_kv > 1
                 && let Some((split_kernel, reduce_kernel)) =
                     state.resolve_split_kv_h128_kernels(ctx.gpu, attn_mode)
@@ -588,8 +594,10 @@ impl BlockDiffusionDraftHead {
             );
         } else if stream != 0 {
             crate::layers::qwen4_fast_proj::warm_coalesced_nvfp4_kernels(ctx.gpu);
-            let bf16_lm_head_fallback = (lm_head_path == LmHeadPath::Bf16
-                && self.lm_head_shared_nvfp4_exact.is_none())
+            let bf16_lm_head_fallback = (self.dspark16.is_none()
+                && lm_head_path == LmHeadPath::Bf16
+                && self.lm_head_shared_nvfp4_exact.is_none()
+                && hot_lm_head.is_none())
             .then_some((self.scratch.logits, lm_stride as u32));
             self.prewarm_stage2_cublas(
                 noise_rows as u32,
@@ -686,7 +694,10 @@ impl BlockDiffusionDraftHead {
             });
         }
 
-        if (use_k32_selector || use_rejection_graph_selector || use_ngram_graph_selector)
+        if (use_k32_selector
+            || use_rejection_graph_selector
+            || use_ngram_graph_selector
+            || (self.dspark16.is_some() && !self.scratch.batch_out_probs.is_null()))
             && self.markov.is_none()
         {
             dstate.pending_draft_probs_gamma = gamma_eff;

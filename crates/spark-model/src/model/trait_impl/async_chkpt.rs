@@ -2027,7 +2027,11 @@ impl TransformerModel {
         });
     }
 
-    fn retained_verify_graph_qsa_mismatches(&self, slot_idx: usize, qsa_required: bool) -> bool {
+    pub(super) fn retained_verify_graph_qsa_mismatches(
+        &self,
+        slot_idx: usize,
+        qsa_required: bool,
+    ) -> bool {
         read_model_slot_tracking(self.instance_key(), |state| {
             state
                 .verify_graph_qsa_regime
@@ -2109,9 +2113,17 @@ impl TransformerModel {
     pub(super) fn reset_gdn_keep_late_slot(&self, slot_idx: usize) {
         self.clear_conv_ckpt_stale(slot_idx);
         invalidate_keep_late_desc_cache_for_model(std::ptr::from_ref(self) as usize);
+        let stream = self.gpu.default_stream();
         for (i, layer) in self.layers.iter().enumerate() {
             if self.config.layer_type(i) == LayerType::LinearAttention {
-                layer.gdn_keep_late_reset_slot(slot_idx);
+                if let Some(ssm) = layer
+                    .as_any()
+                    .and_then(|any| any.downcast_ref::<crate::layers::qwen3_ssm::Qwen3SsmLayer>())
+                {
+                    ssm.gdn_keep_late_reset_slot_with_gpu(self.gpu.as_ref(), slot_idx, stream);
+                } else {
+                    layer.gdn_keep_late_reset_slot(slot_idx);
+                }
             }
         }
     }
@@ -2558,25 +2570,62 @@ impl TransformerModel {
 
     fn invalidate_verify_graphs_for_slot(&self, slot_idx: usize) {
         self.clear_verify_graph_qsa_regime(slot_idx);
+        let mut fixed_to_destroy = Vec::new();
         for graph_mutex in [
             &self.verify2_graph,
             &self.verify3_graph,
             &self.verify4_graph,
         ] {
-            if let Some(graph) = graph_mutex.lock().remove(&slot_idx)
-                && let Err(e) = self.gpu.destroy_graph(graph)
-            {
+            if let Some(graph) = graph_mutex.lock().remove(&slot_idx) {
+                fixed_to_destroy.push(graph);
+            }
+        }
+        let kgamma_to_destroy = {
+            let mut cache = self.verify_kgamma_graph.lock();
+            let stale_keys =
+                super::sequence_graph_cleanup::verify_kgamma_keys_for_slots(&cache, &[slot_idx]);
+            super::verify_graph_receipts::reset_slot(slot_idx);
+            if !stale_keys.is_empty() {
+                let mut lru = self.verify_kgamma_lru.lock();
+                for key in &stale_keys {
+                    lru.remove(key);
+                }
+            }
+            let mut removed = Vec::with_capacity(stale_keys.len());
+            for key in stale_keys {
+                if let Some(graph) = cache.remove(&key) {
+                    removed.push((key, graph));
+                }
+            }
+            removed
+        };
+        if fixed_to_destroy.is_empty() && kgamma_to_destroy.is_empty() {
+            return;
+        }
+        // Synchronize both default and secondary/compute streams BEFORE
+        // calling `cuGraphExecDestroy` so no in-flight launch can reference a
+        // destroyed graph executable.
+        let stream = self.gpu.default_stream();
+        if let Err(e) = self.gpu.synchronize(stream) {
+            tracing::error!(
+                "qsa_regime_change: synchronize(default_stream) before destroy_graph[{slot_idx}]: {e:#}"
+            );
+        }
+        if self.secondary_stream != 0
+            && self.secondary_stream != stream
+            && let Err(e) = self.gpu.synchronize(self.secondary_stream)
+        {
+            tracing::error!(
+                "qsa_regime_change: synchronize(secondary_stream) before destroy_graph[{slot_idx}]: {e:#}"
+            );
+        }
+        for graph in fixed_to_destroy {
+            if let Err(e) = self.gpu.destroy_graph(graph) {
                 tracing::error!("qsa_regime_change: destroy_graph(verify[{slot_idx}]): {e:#}");
             }
         }
-        let mut cache = self.verify_kgamma_graph.lock();
-        let stale_keys =
-            super::sequence_graph_cleanup::verify_kgamma_keys_for_slots(&cache, &[slot_idx]);
-        super::verify_graph_receipts::reset_slot(slot_idx);
-        for key in stale_keys {
-            if let Some(graph) = cache.remove(&key)
-                && let Err(e) = self.gpu.destroy_graph(graph)
-            {
+        for (key, graph) in kgamma_to_destroy {
+            if let Err(e) = self.gpu.destroy_graph(graph) {
                 tracing::error!(
                     "qsa_regime_change: destroy_graph(verify_kgamma_graph[{key:?}]): {e:#}"
                 );
@@ -3088,5 +3137,36 @@ mod keep_late_batch_h2d_tests {
             .is_err()
         );
         assert_eq!(gpu.launch_count(), 1);
+    }
+
+    #[test]
+    fn invalidate_verify_graphs_for_slot_syncs_streams_before_destroy_and_purges_lru() {
+        let source = include_str!("async_chkpt.rs");
+        let prod = source
+            .split_once("\nmod keep_late_batch_h2d_tests {")
+            .expect("test module marker")
+            .0;
+        let body = prod
+            .split("fn invalidate_verify_graphs_for_slot(")
+            .nth(1)
+            .expect("invalidate_verify_graphs_for_slot must exist")
+            .split("\n/// Reusable host staging buffers")
+            .next()
+            .unwrap();
+        let sync_default = body
+            .find("self.gpu.synchronize(stream)")
+            .expect("must synchronize default stream before destroy_graph");
+        let sync_secondary = body
+            .find("self.gpu.synchronize(self.secondary_stream)")
+            .expect("must synchronize secondary stream before destroy_graph");
+        let first_destroy = body
+            .find("self.gpu.destroy_graph(")
+            .expect("must destroy collected graphs");
+        assert!(sync_default < first_destroy);
+        assert!(sync_secondary < first_destroy);
+        assert!(
+            body.contains("self.verify_kgamma_lru.lock()") && body.contains("lru.remove(key)"),
+            "must purge destroyed keys from verify_kgamma_lru"
+        );
     }
 }

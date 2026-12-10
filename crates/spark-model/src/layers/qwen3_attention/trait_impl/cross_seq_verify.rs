@@ -585,10 +585,21 @@ impl Qwen3AttentionLayer {
                 frame.seq_k(s),
             )
         });
+        let det_batch = crate::layers::deterministic_batch::deterministic_batch_enabled();
+        let all_qsa_sparse_graph_safe = ctx.graph_capture
+            && !det_batch
+            && seqs.len() >= 2
+            && self.qwen4_qsa.is_some()
+            && !staging.verify_meta_dev.is_null()
+            && staging.qsa_scratch.is_allocated()
+            && seqs.iter().enumerate().all(|(s, view)| {
+                view.metadata.qwen4_qsa_required
+                    && !qsa_seq_in_dense_prefix(true, view.seq_len, frame.seq_k(s))
+            });
         self.preflight_qwen4_cross_seq_mixer_only_with_qsa_mode(
             frame,
             qsa_required,
-            any_qsa_non_dense_prefix,
+            any_qsa_non_dense_prefix && !all_qsa_sparse_graph_safe,
             ctx,
         )?;
         let attn_hyper = self.qwen4_attn_hyper.as_ref().ok_or_else(|| {
@@ -1439,8 +1450,10 @@ impl Qwen3AttentionLayer {
                     frame.seq_k(s),
                 )
             });
+        let qsa_all_sparse_graph_safe =
+            dense_seqs == 0 && sparse_seqs == seqs.len() && total_score_blocks > 0;
         if any_qsa {
-            if ctx.graph_capture && !qsa_dense_prefix_graph_safe {
+            if ctx.graph_capture && !(qsa_dense_prefix_graph_safe || qsa_all_sparse_graph_safe) {
                 return Ok(false);
             }
             let Some(qsa) = self.qwen4_qsa.as_ref() else {
@@ -1486,12 +1499,17 @@ impl Qwen3AttentionLayer {
             if any_qsa_journal {
                 qsa.prepare_verify_k5_transaction(kv_cache, ctx.gpu)?;
             }
+            let launch_score_blocks = if ctx.graph_capture && qsa_all_sparse_graph_safe {
+                total_score_blocks.max(64).next_power_of_two()
+            } else {
+                total_score_blocks
+            };
             qsa.update_and_select_verify_multi_seq(
                 projected_qk,
                 seqs.len(),
                 max_k,
                 rows,
-                total_score_blocks,
+                launch_score_blocks,
                 max_visible_groups,
                 any_qsa_journal,
                 max_journal_lane,

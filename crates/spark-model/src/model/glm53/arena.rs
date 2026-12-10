@@ -88,11 +88,60 @@ impl Glm53ArenaPlan {
     /// is context-independent and keeps its pinned size, so this cannot be used
     /// to quietly shrink anything else.
     pub fn for_context(positions: u32) -> Result<Self> {
+        Self::for_context_batch(1, positions, false)
+    }
+
+    /// Arena layout for `batch` concurrent sequences (`1..=8`) at `positions`
+    /// context tokens.
+    ///
+    /// When `omit_mhc_expanded` is `true` (EXL3/FQ4 targets whose mHC mixing
+    /// functions are native F32 tensors in the weight store rather than
+    /// dequantized from GGUF Q8_0), the `135 MiB` `mhc_expanded_f32` region is
+    /// omitted (`allocation_bytes == 0`).
+    pub fn for_context_batch(batch: u32, positions: u32, omit_mhc_expanded: bool) -> Result<Self> {
+        Self::for_context_batch_with_storage(
+            batch,
+            positions,
+            omit_mhc_expanded,
+            Glm53DsaStorage::BF16,
+        )
+    }
+
+    /// Arena layout resolving DSA KV storage from `ATLAS_GLM53_DSA_KV_FP8`.
+    pub fn for_context_batch_env(
+        batch: u32,
+        positions: u32,
+        omit_mhc_expanded: bool,
+    ) -> Result<Self> {
+        Self::for_context_batch_with_storage(
+            batch,
+            positions,
+            omit_mhc_expanded,
+            Glm53DsaStorage::from_env()?,
+        )
+    }
+
+    /// Arena layout for `batch` concurrent sequences (`1..=8`) at `positions`
+    /// context tokens with explicit DSA storage (`BF16` or `FP8_LATENT`).
+    pub fn for_context_batch_with_storage(
+        batch: u32,
+        positions: u32,
+        omit_mhc_expanded: bool,
+        storage: Glm53DsaStorage,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=8).contains(&batch),
+            "GLM batch {batch} is outside 1..=8"
+        );
         ensure!(
             positions > 0 && positions <= GLM53_MAX_CONTEXT_TOKENS,
             "GLM context {positions} is outside 1..={GLM53_MAX_CONTEXT_TOKENS}"
         );
-        let context = Glm53ContextPlan::new(1, positions, Glm53DsaStorage::BF16)?;
+        ensure!(
+            storage == Glm53DsaStorage::BF16 || storage == Glm53DsaStorage::FP8_LATENT,
+            "GLM target runtime admits BF16 or FP8_LATENT DSA state only"
+        );
+        let context = Glm53ContextPlan::new(batch, positions, storage)?;
         ensure!(context.dense_kv_bytes == 0, "dense DSA K/V is forbidden");
 
         let schedule = Glm53TargetSchedule::new(Glm53TargetGeometry::exact(1))?;
@@ -103,7 +152,12 @@ impl Glm53ArenaPlan {
         );
 
         let mut cursor = align_up(context.total_bytes)?;
-        let mhc_expanded_f32 = place(&mut cursor, GLM53_MHC_EXPANDED_F32_BYTES)?;
+        let mhc_bytes = if omit_mhc_expanded {
+            0
+        } else {
+            GLM53_MHC_EXPANDED_F32_BYTES
+        };
+        let mhc_expanded_f32 = place(&mut cursor, mhc_bytes)?;
         let t1_transaction = place(&mut cursor, GLM53_T1_TRANSACTION_BYTES)?;
         let transient = place(&mut cursor, GLM53_T1_TRANSIENT_BYTES)?;
         let dflash_captures = place(&mut cursor, GLM53_DFLASH_CAPTURE_BYTES)?;
@@ -124,6 +178,18 @@ impl Glm53ArenaPlan {
     pub fn validate(self) -> Result<()> {
         self.validate_layout()?;
         ensure!(
+            self.context.storage == Glm53DsaStorage::BF16,
+            "GLM target full-1M admission must preserve BF16 DSA state"
+        );
+        ensure!(
+            self.context.batch == 1,
+            "GLM target full-1M admission must preserve batch 1"
+        );
+        ensure!(
+            self.mhc_expanded_f32.allocation_bytes == GLM53_MHC_EXPANDED_F32_BYTES,
+            "GLM target full-1M admission must preserve mHC expansion region"
+        );
+        ensure!(
             self.context.positions == GLM53_MAX_CONTEXT_TOKENS,
             "GLM target admission must preserve full 1M context"
         );
@@ -141,13 +207,21 @@ impl Glm53ArenaPlan {
         Ok(())
     }
 
-    /// Layout validation that holds at any admitted context.
+    /// Layout validation that holds at any admitted context and batch.
     pub fn validate_layout(self) -> Result<()> {
-        let expected_context =
-            Glm53ContextPlan::new(1, self.context.positions, Glm53DsaStorage::BF16)?;
+        ensure!(
+            self.context.storage == Glm53DsaStorage::BF16
+                || self.context.storage == Glm53DsaStorage::FP8_LATENT,
+            "GLM target runtime admits BF16 or FP8_LATENT DSA state only"
+        );
+        let expected_context = Glm53ContextPlan::new(
+            self.context.batch,
+            self.context.positions,
+            self.context.storage,
+        )?;
         ensure!(
             self.context == expected_context,
-            "GLM target BF16 context layout drift"
+            "GLM target context layout drift"
         );
         let expected_workspace = Glm53TargetSchedule::new(Glm53TargetGeometry::exact(1))?.workspace;
         self.workspace.validate()?;
@@ -156,15 +230,12 @@ impl Glm53ArenaPlan {
             "GLM target B1/T1 workspace layout drift"
         );
         ensure!(
-            self.context.storage == Glm53DsaStorage::BF16,
-            "GLM target runtime admits BF16 DSA state only"
-        );
-        ensure!(
             self.mhc_expanded_f32.offset_bytes == self.context.total_bytes,
             "GLM target mHC expansion placement drift"
         );
         ensure!(
-            self.mhc_expanded_f32.allocation_bytes == GLM53_MHC_EXPANDED_F32_BYTES,
+            self.mhc_expanded_f32.allocation_bytes == GLM53_MHC_EXPANDED_F32_BYTES
+                || self.mhc_expanded_f32.allocation_bytes == 0,
             "GLM target mHC expansion size drift"
         );
         ensure!(
@@ -318,5 +389,31 @@ mod tests {
         let mut workspace_region = exact;
         workspace_region.workspace.hidden_b.offset_bytes += 256;
         assert!(workspace_region.validate().is_err());
+    }
+
+    #[test]
+    fn batched_arena_scales_context_and_omits_unused_mhc_expanded_when_requested() {
+        let with_mhc = Glm53ArenaPlan::for_context_batch(1, 131_072, false).unwrap();
+        let without_mhc = Glm53ArenaPlan::for_context_batch(1, 131_072, true).unwrap();
+        assert_eq!(with_mhc, Glm53ArenaPlan::for_context(131_072).unwrap());
+        assert_eq!(without_mhc.mhc_expanded_f32.allocation_bytes, 0);
+        assert_eq!(
+            with_mhc.known_bytes - without_mhc.known_bytes,
+            GLM53_MHC_EXPANDED_F32_BYTES
+        );
+        assert_eq!(
+            without_mhc.t1_transaction.offset_bytes,
+            without_mhc.context.total_bytes
+        );
+
+        let batch4 = Glm53ArenaPlan::for_context_batch(4, 131_072, true).unwrap();
+        assert_eq!(batch4.context.batch, 4);
+        assert_eq!(batch4.context.positions, 131_072);
+        assert_eq!(batch4.context.kda_pool_slots, 5);
+        assert_eq!(batch4.mhc_expanded_f32.allocation_bytes, 0);
+        assert!(batch4.validate_layout().is_ok());
+
+        assert!(Glm53ArenaPlan::for_context_batch(0, 131_072, true).is_err());
+        assert!(Glm53ArenaPlan::for_context_batch(9, 131_072, true).is_err());
     }
 }

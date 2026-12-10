@@ -1522,6 +1522,33 @@ impl MoeLayer {
         keep_originals: bool,
         ts4e_pool: Option<&mut Ts4eRecyclePool>,
     ) -> Result<()> {
+        if self.has_fq4_routed() || self.has_qtip_prefill() {
+            let h = config.hidden_size;
+            let shared_inter = config.shared_expert_intermediate_size;
+            if self.weights.shared_bf16.is_none()
+                && !self.weights.shared_expert.gate_proj.is_null()
+                && shared_inter > 0
+            {
+                self.shared_gate_t =
+                    Some(self.weights.shared_expert.gate_proj.transpose_for_gemm(
+                        gpu,
+                        shared_inter,
+                        h,
+                    )?);
+                self.shared_up_t = Some(self.weights.shared_expert.up_proj.transpose_for_gemm(
+                    gpu,
+                    shared_inter,
+                    h,
+                )?);
+                self.shared_down_t =
+                    Some(self.weights.shared_expert.down_proj.transpose_for_gemm(
+                        gpu,
+                        h,
+                        shared_inter,
+                    )?);
+            }
+            return Ok(());
+        }
         let h = config.hidden_size;
         let inter = config.moe_intermediate_size;
         let shared_inter = config.shared_expert_intermediate_size;

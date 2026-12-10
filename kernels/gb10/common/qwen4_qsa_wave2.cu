@@ -32,7 +32,7 @@ constexpr unsigned int INDEX_HEADS = 4u;
 constexpr unsigned int INDEX_DIM = 128u;
 constexpr unsigned int INDEX_WIDTH = (INDEX_HEADS + 1u) * INDEX_DIM; // 640
 constexpr unsigned int COMPRESS_RATIO = 4u;
-constexpr unsigned int VERIFY_MAX_ROWS = 9u;
+constexpr unsigned int VERIFY_MAX_ROWS = 16u;
 constexpr unsigned long long NO_COMPRESSED_OFFSET = ~0ull;
 
 enum : unsigned int {

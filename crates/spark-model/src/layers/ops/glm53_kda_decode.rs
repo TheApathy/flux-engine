@@ -8,8 +8,14 @@ use super::GgmlIqBuffer;
 
 const HEADS: u32 = 64;
 const HEAD_DIM: u32 = 128;
+const QKV_DIM: u32 = HEADS * HEAD_DIM;
+const HIDDEN: u32 = 4_096;
+const LOW_RANK: u32 = 128;
+const CONV_STREAMS: u32 = 3;
+const CONV_KERNEL: u32 = 4;
 const THREADS: u32 = 128;
 const L2_EPS: f32 = 1.0e-6;
+const NORM_EPS: f32 = 1.0e-5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Glm53KdaDecodePlan {
@@ -68,9 +74,61 @@ pub struct Glm53KdaDecodeBuffers {
     pub output_bf16: GgmlIqBuffer,
 }
 
+/// Buffers for the fused KDA short-conv stage with optional prefix-commit plane saving.
+#[derive(Debug, Clone, Copy)]
+pub struct Glm53KdaConvFusedSaveBuffers {
+    pub combined_qkv_bf16: GgmlIqBuffer,
+    pub conv_weight_f32: GgmlIqBuffer,
+    pub persistent_state_f32: GgmlIqBuffer,
+    pub staged_state_f32: GgmlIqBuffer,
+    pub q_output_bf16: GgmlIqBuffer,
+    pub k_output_bf16: GgmlIqBuffer,
+    pub v_output_bf16: GgmlIqBuffer,
+    pub saved_inputs: Option<[GgmlIqBuffer; 3]>,
+}
+
+/// Buffers for the fused small-M KDA `f_a`, `g_a`, and `beta + sigmoid` BF16 projection.
+#[derive(Debug, Clone, Copy)]
+pub struct Glm53KdaFagabetaBuffers {
+    pub input_bf16: GgmlIqBuffer,
+    pub w_fa_bf16: GgmlIqBuffer,
+    pub w_ga_bf16: GgmlIqBuffer,
+    pub w_beta_bf16: GgmlIqBuffer,
+    pub out_fa_bf16: GgmlIqBuffer,
+    pub out_ga_bf16: GgmlIqBuffer,
+    pub out_beta_bf16: GgmlIqBuffer,
+}
+
+/// Buffers for the fused small-M KDA `f_b + forget_gate` BF16 projection.
+#[derive(Debug, Clone, Copy)]
+pub struct Glm53KdaFbForgetBuffers {
+    pub fa_bf16: GgmlIqBuffer,
+    pub w_fb_bf16: GgmlIqBuffer,
+    pub dt_bias_f32: GgmlIqBuffer,
+    pub a_log_f32: GgmlIqBuffer,
+    pub log_decay_f32: GgmlIqBuffer,
+}
+
+/// Buffers for the fused small-M KDA `g_b + gated_rms_norm` BF16 projection.
+#[derive(Debug, Clone, Copy)]
+pub struct Glm53KdaGbGatedNormBuffers {
+    pub ga_bf16: GgmlIqBuffer,
+    pub w_gb_bf16: GgmlIqBuffer,
+    pub recurrent_out_bf16: GgmlIqBuffer,
+    pub norm_weight_f32: GgmlIqBuffer,
+    pub gated_bf16: GgmlIqBuffer,
+}
+
 pub struct Glm53KdaDecodeKernel {
     decode: KernelHandle,
     decode_oop: KernelHandle,
+    prefix_commit_bf16: KernelHandle,
+    restore_bf16_to_f32: KernelHandle,
+    conv_fused_save: KernelHandle,
+    conv_advance_state: KernelHandle,
+    bf16_fagabeta: [KernelHandle; 3],
+    bf16_fb_forget: [KernelHandle; 3],
+    bf16_gb_gated_norm: [KernelHandle; 3],
 }
 
 impl Glm53KdaDecodeKernel {
@@ -78,7 +136,419 @@ impl Glm53KdaDecodeKernel {
         Ok(Self {
             decode: gpu.kernel("glm53_kda", "atlas_glm53_kda_decode")?,
             decode_oop: gpu.kernel("glm53_kda", "atlas_glm53_kda_decode_oop")?,
+            prefix_commit_bf16: gpu.kernel("glm53_kda", "atlas_glm53_kda_prefix_commit_bf16")?,
+            restore_bf16_to_f32: gpu.kernel("glm53_kda", "atlas_glm53_kda_restore_bf16_to_f32")?,
+            conv_fused_save: gpu.kernel("glm53_kda", "atlas_glm53_kda_conv_fused_save")?,
+            conv_advance_state: gpu.kernel("glm53_kda", "atlas_glm53_kda_conv_advance_state")?,
+            bf16_fagabeta: [
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_fagabeta_m1")?,
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_fagabeta_m5")?,
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_fagabeta_m8")?,
+            ],
+            bf16_fb_forget: [
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_fb_forget_m1")?,
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_fb_forget_m5")?,
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_fb_forget_m8")?,
+            ],
+            bf16_gb_gated_norm: [
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_gb_gated_norm_m1")?,
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_gb_gated_norm_m5")?,
+                gpu.kernel("glm53_kda", "atlas_glm53_kda_bf16_gb_gated_norm_m8")?,
+            ],
         })
+    }
+
+    /// Fused EXL3 KDA short-conv stage reading `[rows, 3, 8192]` directly and optionally
+    /// saving raw BF16 q/k/v planes into prefix-commit buffers in the same kernel launch.
+    pub fn launch_conv_fused_save(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        buffers: Glm53KdaConvFusedSaveBuffers,
+        stream: u64,
+    ) -> Result<()> {
+        if !(1..=8_192).contains(&rows) {
+            bail!("GLM KDA fused conv-save expects 1..=8192 rows, got {rows}");
+        }
+        let plane_bytes = usize::try_from(rows)? * (QKV_DIM as usize) * 2;
+        let combined_bytes = plane_bytes * (CONV_STREAMS as usize);
+        let state_bytes = (CONV_STREAMS as usize) * (QKV_DIM as usize) * (CONV_KERNEL as usize) * 4;
+        for (label, buf, expected) in [
+            (
+                "combined_qkv_bf16",
+                buffers.combined_qkv_bf16,
+                combined_bytes,
+            ),
+            ("conv_weight_f32", buffers.conv_weight_f32, state_bytes),
+            (
+                "persistent_state_f32",
+                buffers.persistent_state_f32,
+                state_bytes,
+            ),
+            ("staged_state_f32", buffers.staged_state_f32, state_bytes),
+            ("q_output_bf16", buffers.q_output_bf16, plane_bytes),
+            ("k_output_bf16", buffers.k_output_bf16, plane_bytes),
+            ("v_output_bf16", buffers.v_output_bf16, plane_bytes),
+        ] {
+            if buf.ptr == DevicePtr::NULL || buf.bytes != expected {
+                bail!("GLM KDA fused conv-save {label} buffer is null or has wrong extent");
+            }
+        }
+        let [q_save, k_save, v_save] = match buffers.saved_inputs {
+            Some(saved) => {
+                for (plane, buf) in saved.iter().enumerate() {
+                    if buf.ptr == DevicePtr::NULL || buf.bytes != plane_bytes {
+                        bail!(
+                            "GLM KDA fused conv-save saved plane {plane} is null or has wrong extent"
+                        );
+                    }
+                }
+                [saved[0].ptr, saved[1].ptr, saved[2].ptr]
+            }
+            None => [DevicePtr::NULL; 3],
+        };
+        KernelLaunch::new(gpu, self.conv_fused_save)
+            .grid([QKV_DIM / 256, CONV_STREAMS, 1])
+            .block([256, 1, 1])
+            .arg_ptr(buffers.combined_qkv_bf16.ptr)
+            .arg_ptr(buffers.conv_weight_f32.ptr)
+            .arg_ptr(buffers.persistent_state_f32.ptr)
+            .arg_ptr(buffers.staged_state_f32.ptr)
+            .arg_ptr(buffers.q_output_bf16.ptr)
+            .arg_ptr(buffers.k_output_bf16.ptr)
+            .arg_ptr(buffers.v_output_bf16.ptr)
+            .arg_ptr(q_save)
+            .arg_ptr(k_save)
+            .arg_ptr(v_save)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+
+    /// Prefix-commit in-place conv shift-register advance from saved raw q/k/v planes.
+    pub fn launch_conv_advance_state(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        saved_inputs: [GgmlIqBuffer; 3],
+        persistent_state_f32: GgmlIqBuffer,
+        stream: u64,
+    ) -> Result<()> {
+        if !(1..=8).contains(&rows) {
+            bail!("GLM KDA conv advance expects 1..=8 rows, got {rows}");
+        }
+        let plane_bytes = usize::try_from(rows)? * (QKV_DIM as usize) * 2;
+        let state_bytes = (CONV_STREAMS as usize) * (QKV_DIM as usize) * (CONV_KERNEL as usize) * 4;
+        for (plane, buf) in saved_inputs.iter().enumerate() {
+            if buf.ptr == DevicePtr::NULL || buf.bytes != plane_bytes {
+                bail!("GLM KDA conv advance saved plane {plane} is null or has wrong extent");
+            }
+        }
+        if persistent_state_f32.ptr == DevicePtr::NULL || persistent_state_f32.bytes != state_bytes
+        {
+            bail!("GLM KDA conv advance persistent state is null or has wrong extent");
+        }
+        KernelLaunch::new(gpu, self.conv_advance_state)
+            .grid([QKV_DIM / 256, CONV_STREAMS, 1])
+            .block([256, 1, 1])
+            .arg_ptr(saved_inputs[0].ptr)
+            .arg_ptr(saved_inputs[1].ptr)
+            .arg_ptr(saved_inputs[2].ptr)
+            .arg_ptr(persistent_state_f32.ptr)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+
+    /// Fused small-M (`1..=8`) BF16 projections for `f_a`, `g_a`, and `beta + sigmoid`.
+    pub fn launch_bf16_fagabeta(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        buffers: Glm53KdaFagabetaBuffers,
+        stream: u64,
+    ) -> Result<()> {
+        if !(1..=8).contains(&rows) {
+            bail!("GLM KDA fused f_a/g_a/beta expects 1..=8 rows, got {rows}");
+        }
+        let rows_usize = rows as usize;
+        for (label, buf, expected, align) in [
+            (
+                "input_bf16",
+                buffers.input_bf16,
+                rows_usize * (HIDDEN as usize) * 2,
+                16u64,
+            ),
+            (
+                "w_fa_bf16",
+                buffers.w_fa_bf16,
+                (LOW_RANK as usize) * (HIDDEN as usize) * 2,
+                16,
+            ),
+            (
+                "w_ga_bf16",
+                buffers.w_ga_bf16,
+                (LOW_RANK as usize) * (HIDDEN as usize) * 2,
+                16,
+            ),
+            (
+                "w_beta_bf16",
+                buffers.w_beta_bf16,
+                (HEADS as usize) * (HIDDEN as usize) * 2,
+                16,
+            ),
+            (
+                "out_fa_bf16",
+                buffers.out_fa_bf16,
+                rows_usize * (LOW_RANK as usize) * 2,
+                2,
+            ),
+            (
+                "out_ga_bf16",
+                buffers.out_ga_bf16,
+                rows_usize * (LOW_RANK as usize) * 2,
+                2,
+            ),
+            (
+                "out_beta_bf16",
+                buffers.out_beta_bf16,
+                rows_usize * (HEADS as usize) * 2,
+                2,
+            ),
+        ] {
+            if buf.ptr == DevicePtr::NULL
+                || buf.bytes != expected
+                || !buf.ptr.0.is_multiple_of(align)
+            {
+                bail!(
+                    "GLM KDA fused f_a/g_a/beta {label} buffer has invalid pointer, alignment, or extent"
+                );
+            }
+        }
+        let kernel = self.bf16_fagabeta[small_m_bucket(rows)];
+        KernelLaunch::new(gpu, kernel)
+            .grid([LOW_RANK + LOW_RANK + HEADS, 1, 1])
+            .block([THREADS, 1, 1])
+            .arg_ptr(buffers.input_bf16.ptr)
+            .arg_ptr(buffers.w_fa_bf16.ptr)
+            .arg_ptr(buffers.w_ga_bf16.ptr)
+            .arg_ptr(buffers.w_beta_bf16.ptr)
+            .arg_ptr(buffers.out_fa_bf16.ptr)
+            .arg_ptr(buffers.out_ga_bf16.ptr)
+            .arg_ptr(buffers.out_beta_bf16.ptr)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+
+    /// Fused small-M (`1..=8`) BF16 projection `f_b` + `forget_gate` -> `log_decay_f32`.
+    pub fn launch_bf16_fb_forget(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        buffers: Glm53KdaFbForgetBuffers,
+        stream: u64,
+    ) -> Result<()> {
+        if !(1..=8).contains(&rows) {
+            bail!("GLM KDA fused f_b+forget expects 1..=8 rows, got {rows}");
+        }
+        let rows_usize = rows as usize;
+        for (label, buf, expected, align) in [
+            (
+                "fa_bf16",
+                buffers.fa_bf16,
+                rows_usize * (LOW_RANK as usize) * 2,
+                2u64,
+            ),
+            (
+                "w_fb_bf16",
+                buffers.w_fb_bf16,
+                (QKV_DIM as usize) * (LOW_RANK as usize) * 2,
+                8,
+            ),
+            (
+                "dt_bias_f32",
+                buffers.dt_bias_f32,
+                (QKV_DIM as usize) * 4,
+                4,
+            ),
+            ("a_log_f32", buffers.a_log_f32, (HEADS as usize) * 4, 4),
+            (
+                "log_decay_f32",
+                buffers.log_decay_f32,
+                rows_usize * (QKV_DIM as usize) * 4,
+                4,
+            ),
+        ] {
+            if buf.ptr == DevicePtr::NULL
+                || buf.bytes != expected
+                || !buf.ptr.0.is_multiple_of(align)
+            {
+                bail!(
+                    "GLM KDA fused f_b+forget {label} buffer has invalid pointer, alignment, or extent"
+                );
+            }
+        }
+        let kernel = self.bf16_fb_forget[small_m_bucket(rows)];
+        KernelLaunch::new(gpu, kernel)
+            .grid([QKV_DIM / 8, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(buffers.fa_bf16.ptr)
+            .arg_ptr(buffers.w_fb_bf16.ptr)
+            .arg_ptr(buffers.dt_bias_f32.ptr)
+            .arg_ptr(buffers.a_log_f32.ptr)
+            .arg_ptr(buffers.log_decay_f32.ptr)
+            .arg_u32(rows)
+            .launch(stream)
+    }
+
+    /// Fused small-M (`1..=8`) BF16 projection `g_b` + strict-F32 gated RMSNorm.
+    pub fn launch_bf16_gb_gated_norm(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        buffers: Glm53KdaGbGatedNormBuffers,
+        stream: u64,
+    ) -> Result<()> {
+        if !(1..=8).contains(&rows) {
+            bail!("GLM KDA fused g_b+gated_norm expects 1..=8 rows, got {rows}");
+        }
+        let rows_usize = rows as usize;
+        for (label, buf, expected, align) in [
+            (
+                "ga_bf16",
+                buffers.ga_bf16,
+                rows_usize * (LOW_RANK as usize) * 2,
+                2u64,
+            ),
+            (
+                "w_gb_bf16",
+                buffers.w_gb_bf16,
+                (QKV_DIM as usize) * (LOW_RANK as usize) * 2,
+                8,
+            ),
+            (
+                "recurrent_out_bf16",
+                buffers.recurrent_out_bf16,
+                rows_usize * (QKV_DIM as usize) * 2,
+                2,
+            ),
+            (
+                "norm_weight_f32",
+                buffers.norm_weight_f32,
+                (HEAD_DIM as usize) * 4,
+                4,
+            ),
+            (
+                "gated_bf16",
+                buffers.gated_bf16,
+                rows_usize * (QKV_DIM as usize) * 2,
+                2,
+            ),
+        ] {
+            if buf.ptr == DevicePtr::NULL
+                || buf.bytes != expected
+                || !buf.ptr.0.is_multiple_of(align)
+            {
+                bail!(
+                    "GLM KDA fused g_b+gated_norm {label} buffer has invalid pointer, alignment, or extent"
+                );
+            }
+        }
+        let kernel = self.bf16_gb_gated_norm[small_m_bucket(rows)];
+        KernelLaunch::new(gpu, kernel)
+            .grid([HEADS, 4, 1])
+            .block([THREADS, 1, 1])
+            .arg_ptr(buffers.ga_bf16.ptr)
+            .arg_ptr(buffers.w_gb_bf16.ptr)
+            .arg_ptr(buffers.recurrent_out_bf16.ptr)
+            .arg_ptr(buffers.norm_weight_f32.ptr)
+            .arg_ptr(buffers.gated_bf16.ptr)
+            .arg_u32(rows)
+            .arg_f32(NORM_EPS)
+            .launch(stream)
+    }
+
+    /// Fused multi-row register-resident recurrence for speculative prefix-commit:
+    /// reads `state_in` once, advances `rows` tokens in registers, streams intermediate
+    /// prefix snapshots in BF16, and writes the final FP32 state to `state_out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_prefix_commit_bf16(
+        &self,
+        gpu: &dyn GpuBackend,
+        rows: u32,
+        state_in: GgmlIqBuffer,
+        state_out: GgmlIqBuffer,
+        snapshots_bf16: GgmlIqBuffer,
+        query_bf16: GgmlIqBuffer,
+        key_bf16: GgmlIqBuffer,
+        value_bf16: GgmlIqBuffer,
+        log_decay_f32: GgmlIqBuffer,
+        beta_bf16: GgmlIqBuffer,
+        output_bf16: GgmlIqBuffer,
+        stream: u64,
+    ) -> Result<()> {
+        let rows_usize = rows as usize;
+        if !(2..=8).contains(&rows) {
+            bail!("GLM KDA fused prefix-commit expects 2..=8 rows, got {rows}");
+        }
+        let state_f32_bytes = (HEADS as usize) * (HEAD_DIM as usize) * (HEAD_DIM as usize) * 4;
+        let snap_bf16_bytes =
+            (rows_usize - 1) * (HEADS as usize) * (HEAD_DIM as usize) * (HEAD_DIM as usize) * 2;
+        let vec_bytes = rows_usize * (HEADS as usize) * (HEAD_DIM as usize) * 2;
+        let decay_bytes = rows_usize * (HEADS as usize) * (HEAD_DIM as usize) * 4;
+        let beta_bytes = rows_usize * (HEADS as usize) * 2;
+        for (label, buf, expected) in [
+            ("state_in", state_in, state_f32_bytes),
+            ("state_out", state_out, state_f32_bytes),
+            ("snapshots_bf16", snapshots_bf16, snap_bf16_bytes),
+            ("query_bf16", query_bf16, vec_bytes),
+            ("key_bf16", key_bf16, vec_bytes),
+            ("value_bf16", value_bf16, vec_bytes),
+            ("log_decay_f32", log_decay_f32, decay_bytes),
+            ("beta_bf16", beta_bf16, beta_bytes),
+            ("output_bf16", output_bf16, vec_bytes),
+        ] {
+            if buf.ptr == DevicePtr::NULL || buf.bytes != expected {
+                bail!("GLM KDA fused prefix-commit {label} buffer is null or has wrong extent");
+            }
+        }
+        KernelLaunch::new(gpu, self.prefix_commit_bf16)
+            .grid([HEADS, 4, 1])
+            .block([THREADS, 1, 1])
+            .arg_ptr(state_in.ptr)
+            .arg_ptr(state_out.ptr)
+            .arg_ptr(snapshots_bf16.ptr)
+            .arg_ptr(query_bf16.ptr)
+            .arg_ptr(key_bf16.ptr)
+            .arg_ptr(value_bf16.ptr)
+            .arg_ptr(log_decay_f32.ptr)
+            .arg_ptr(beta_bf16.ptr)
+            .arg_ptr(output_bf16.ptr)
+            .arg_u32(rows)
+            .arg_f32(L2_EPS)
+            .launch(stream)
+    }
+
+    /// Restores a BF16 KDA prefix-commit snapshot back into the FP32 persistent state.
+    pub fn launch_restore_bf16_to_f32(
+        &self,
+        gpu: &dyn GpuBackend,
+        src_bf16: GgmlIqBuffer,
+        dst_f32: GgmlIqBuffer,
+        stream: u64,
+    ) -> Result<()> {
+        let num_elems = (HEADS as usize) * (HEAD_DIM as usize) * (HEAD_DIM as usize);
+        if src_bf16.ptr == DevicePtr::NULL || src_bf16.bytes != num_elems * 2 {
+            bail!("GLM KDA BF16 snapshot source is null or has wrong extent");
+        }
+        if dst_f32.ptr == DevicePtr::NULL || dst_f32.bytes != num_elems * 4 {
+            bail!("GLM KDA FP32 state destination is null or has wrong extent");
+        }
+        KernelLaunch::new(gpu, self.restore_bf16_to_f32)
+            .grid([256, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(src_bf16.ptr)
+            .arg_ptr(dst_f32.ptr)
+            .arg_u32(num_elems as u32)
+            .launch(stream)
     }
 
     /// Out-of-place recurrence: read `state_in`, write `buffers.state_f32`.
@@ -139,6 +609,14 @@ impl Glm53KdaDecodeKernel {
             .arg_u32(HEAD_DIM)
             .arg_f32(L2_EPS)
             .launch(stream)
+    }
+}
+
+fn small_m_bucket(rows: u32) -> usize {
+    match rows {
+        1 => 0,
+        2..=5 => 1,
+        _ => 2,
     }
 }
 
@@ -350,5 +828,146 @@ mod tests {
         ] {
             assert!(in_place.contains(expression) && body.contains(expression));
         }
+    }
+
+    #[test]
+    fn fused_conv_save_and_advance_validate_before_launch() {
+        let gpu = MockGpuBackend::new();
+        let kernel = Glm53KdaDecodeKernel::load(&gpu).unwrap();
+        let aligned = |bytes: usize| {
+            let ptr = gpu.alloc(bytes + 16).unwrap();
+            GgmlIqBuffer {
+                ptr: DevicePtr((ptr.0 + 15) & !15),
+                bytes,
+            }
+        };
+        let rows = 5u32;
+        let plane = rows as usize * QKV_DIM as usize * 2;
+        let state = (CONV_STREAMS as usize) * (QKV_DIM as usize) * (CONV_KERNEL as usize) * 4;
+        let saved = [aligned(plane), aligned(plane), aligned(plane)];
+        let conv_bufs = Glm53KdaConvFusedSaveBuffers {
+            combined_qkv_bf16: aligned(3 * plane),
+            conv_weight_f32: aligned(state),
+            persistent_state_f32: aligned(state),
+            staged_state_f32: aligned(state),
+            q_output_bf16: aligned(plane),
+            k_output_bf16: aligned(plane),
+            v_output_bf16: aligned(plane),
+            saved_inputs: Some(saved),
+        };
+        assert!(
+            kernel
+                .launch_conv_fused_save(&gpu, 0, conv_bufs, 7)
+                .is_err()
+        );
+        assert!(
+            kernel
+                .launch_conv_fused_save(
+                    &gpu,
+                    rows,
+                    Glm53KdaConvFusedSaveBuffers {
+                        combined_qkv_bf16: GgmlIqBuffer {
+                            ptr: conv_bufs.combined_qkv_bf16.ptr,
+                            bytes: 3 * plane - 2,
+                        },
+                        ..conv_bufs
+                    },
+                    7,
+                )
+                .is_err()
+        );
+        assert_eq!(gpu.launch_count(), 0);
+        kernel
+            .launch_conv_fused_save(&gpu, rows, conv_bufs, 7)
+            .unwrap();
+        kernel
+            .launch_conv_fused_save(
+                &gpu,
+                rows,
+                Glm53KdaConvFusedSaveBuffers {
+                    saved_inputs: None,
+                    ..conv_bufs
+                },
+                7,
+            )
+            .unwrap();
+        kernel
+            .launch_conv_advance_state(&gpu, rows, saved, conv_bufs.persistent_state_f32, 7)
+            .unwrap();
+        assert_eq!(gpu.launch_count(), 3);
+        assert!(
+            kernel
+                .launch_conv_advance_state(&gpu, 9, saved, conv_bufs.persistent_state_f32, 7)
+                .is_err()
+        );
+        assert_eq!(gpu.launch_count(), 3);
+    }
+
+    #[test]
+    fn fused_small_m_bf16_kda_launchers_validate_alignment_and_bucket_rows() {
+        let gpu = MockGpuBackend::new();
+        let kernel = Glm53KdaDecodeKernel::load(&gpu).unwrap();
+        let aligned = |bytes: usize| {
+            let ptr = gpu.alloc(bytes + 16).unwrap();
+            GgmlIqBuffer {
+                ptr: DevicePtr((ptr.0 + 15) & !15),
+                bytes,
+            }
+        };
+        for rows in [1u32, 5, 8] {
+            let r = rows as usize;
+            let fagabeta = Glm53KdaFagabetaBuffers {
+                input_bf16: aligned(r * HIDDEN as usize * 2),
+                w_fa_bf16: aligned(LOW_RANK as usize * HIDDEN as usize * 2),
+                w_ga_bf16: aligned(LOW_RANK as usize * HIDDEN as usize * 2),
+                w_beta_bf16: aligned(HEADS as usize * HIDDEN as usize * 2),
+                out_fa_bf16: aligned(r * LOW_RANK as usize * 2),
+                out_ga_bf16: aligned(r * LOW_RANK as usize * 2),
+                out_beta_bf16: aligned(r * HEADS as usize * 2),
+            };
+            // Misaligned input is refused before launch.
+            assert!(
+                kernel
+                    .launch_bf16_fagabeta(
+                        &gpu,
+                        rows,
+                        Glm53KdaFagabetaBuffers {
+                            input_bf16: GgmlIqBuffer {
+                                ptr: DevicePtr(fagabeta.input_bf16.ptr.0 + 2),
+                                bytes: fagabeta.input_bf16.bytes,
+                            },
+                            ..fagabeta
+                        },
+                        7,
+                    )
+                    .is_err()
+            );
+            kernel
+                .launch_bf16_fagabeta(&gpu, rows, fagabeta, 7)
+                .unwrap();
+
+            let fb_forget = Glm53KdaFbForgetBuffers {
+                fa_bf16: fagabeta.out_fa_bf16,
+                w_fb_bf16: aligned(QKV_DIM as usize * LOW_RANK as usize * 2),
+                dt_bias_f32: aligned(QKV_DIM as usize * 4),
+                a_log_f32: aligned(HEADS as usize * 4),
+                log_decay_f32: aligned(r * QKV_DIM as usize * 4),
+            };
+            kernel
+                .launch_bf16_fb_forget(&gpu, rows, fb_forget, 7)
+                .unwrap();
+
+            let gb_norm = Glm53KdaGbGatedNormBuffers {
+                ga_bf16: fagabeta.out_ga_bf16,
+                w_gb_bf16: aligned(QKV_DIM as usize * LOW_RANK as usize * 2),
+                recurrent_out_bf16: aligned(r * QKV_DIM as usize * 2),
+                norm_weight_f32: aligned(HEAD_DIM as usize * 4),
+                gated_bf16: aligned(r * QKV_DIM as usize * 2),
+            };
+            kernel
+                .launch_bf16_gb_gated_norm(&gpu, rows, gb_norm, 7)
+                .unwrap();
+        }
+        assert_eq!(gpu.launch_count(), 9);
     }
 }

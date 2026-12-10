@@ -34,6 +34,29 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        if let Some(fq4) = self.fq4_routed() {
+            return self.forward_fq4_prefill_compact(
+                &fq4,
+                expert_input,
+                expert_offsets,
+                sorted_token_ids,
+                num_tokens,
+                ctx,
+                stream,
+            );
+        }
+        if let Some(qtip) = self.qtip_prefill() {
+            return self.forward_qtip_prefill_compact(
+                &qtip,
+                expert_input,
+                expert_offsets,
+                sorted_token_ids,
+                num_tokens,
+                ctx,
+                stream,
+            );
+        }
+
         macro_rules! prof_step {
             ($label:expr) => {
                 spark_runtime::cublaslt::stage_timer::mark($label, stream);

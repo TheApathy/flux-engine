@@ -96,15 +96,23 @@ impl PrefillCaptureIo for CaptureIngestIo<'_> {
                 && step.output.bytes == step.rows as usize * HIDDEN as usize * 2,
             "capture FC staging contract drift"
         );
-        dense(
+        if !self.runtime.mlp_nvfp4.try_launch_fc(
+            self.gpu,
             DevicePtr(step.input.address),
-            self.runtime.weights.fc.weight,
             DevicePtr(step.output.address),
             step.rows,
-            HIDDEN,
-            5 * HIDDEN,
             stream,
-        )?;
+        )? {
+            dense(
+                DevicePtr(step.input.address),
+                self.runtime.weights.fc.weight,
+                DevicePtr(step.output.address),
+                step.rows,
+                HIDDEN,
+                5 * HIDDEN,
+                stream,
+            )?;
+        }
         ops::rms_norm(
             self.gpu,
             self.runtime.rms_norm,

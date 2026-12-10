@@ -340,21 +340,27 @@ pub(super) fn validate_identity(config: &DflashConfig, profile: &DrafterProfile)
         );
     }
     if let Some(theta) = id.rope_theta {
-        let rope = config
-            .rope_scaling
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("drafter profile {label} requires rope_parameters"))?;
-        ensure!(
-            config.rope_theta.to_bits() == theta.to_bits()
-                && rope.rope_type.as_deref() == Some("default")
-                && rope.rope_theta.map(f32::to_bits) == Some(theta.to_bits())
-                && rope.factor.is_none()
-                && rope.beta_fast.is_none()
-                && rope.beta_slow.is_none()
-                && rope.original_max_position_embeddings.is_none()
-                && rope.attention_factor.is_none(),
-            "drafter profile {label} requires default RoPE with theta={theta} and no scaling"
-        );
+        if config.is_aldrise_q4_dspark16() && config.rope_scaling.is_none() {
+            ensure!(
+                config.rope_theta.to_bits() == theta.to_bits(),
+                "drafter profile {label} requires default RoPE with theta={theta} and no scaling"
+            );
+        } else {
+            let rope = config.rope_scaling.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("drafter profile {label} requires rope_parameters")
+            })?;
+            ensure!(
+                config.rope_theta.to_bits() == theta.to_bits()
+                    && rope.rope_type.as_deref() == Some("default")
+                    && rope.rope_theta.map(f32::to_bits) == Some(theta.to_bits())
+                    && rope.factor.is_none()
+                    && rope.beta_fast.is_none()
+                    && rope.beta_slow.is_none()
+                    && rope.original_max_position_embeddings.is_none()
+                    && rope.attention_factor.is_none(),
+                "drafter profile {label} requires default RoPE with theta={theta} and no scaling"
+            );
+        }
     }
     if let Some(eps) = id.rms_norm_eps {
         ensure!(

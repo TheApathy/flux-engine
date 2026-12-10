@@ -1,0 +1,1637 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Native **3.25-bpw Hadamard-64 QTIP (`L=16, V=2, HYB-2048`)** routed MoE runtime backend
+//! for **`Qwen4-35B-A3B` (`H=2048, I=512, E=256, topk=8, L=40`)**.
+//!
+//! Architecture & invariants:
+//! - Activated by `ATLAS_QWEN4_QTIP_MOE_DIR=/path/to/qtip_sidecar` containing
+//!   `q4_qtip_w13_optA_tp1.bin` and `q4_qtip_w2_353b_tp1.bin`.
+//! - Stores per-layer resident GPU weights in a process-wide registry keyed by the layer's
+//!   unique `shared_expert_gate.weight` `DevicePtr`, guarded by an `AtomicBool` fast path so
+//!   non-QTIP models incur zero overhead and `MoeLayer::clone_for_loop_pass` shares the handle.
+//! - Pre-allocates a single contiguous 256-byte-aligned GPU scratch slab (`~33.8 MiB` for
+//!   `M <= 8192`) and resolves all CUDA kernel handles + the 1-KB `HYB-2048` LUT once at layer
+//!   load time — **zero per-step `gpu.alloc()`, zero host syncs, zero `copy_d2h`**, 100%
+//!   CUDA-graph-capturable.
+//! - Dispatches the small-M (`M = 1..=64`) decode/verify kernels (`cnt == 1` warp-dot +
+//!   `M_TILE in {8, 16, 24, 32}` TC `mma.m16n8k16`) and the prefill (`M = 65..=8192`)
+//!   8-warp `PF64_8W` kernels with fused in-SMEM FP16 Hadamard-64 and `ld.global.cs` weight loads.
+//! - Preserves Qwen4 top-k routing weights (`norm_topk_prob`), shared-expert execution,
+//!   sigmoid-gated shared-expert blend (`shared_expert_gate`), and EP all-reduce identically.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{Context, Result, ensure};
+use parking_lot::RwLock;
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
+
+use super::{MoeLayer, ops};
+use crate::layer::ForwardContext;
+
+/// Environment variable pointing to the directory containing the QTIP MoE sidecar `.bin` files.
+pub(crate) const QTIP_MOE_DIR_ENV: &str = "ATLAS_QWEN4_QTIP_MOE_DIR";
+/// Optional comma-separated list of layer indices (or inclusive `a-b` ranges) to keep
+/// in native NVFP4 instead of loading QTIP 3.25-bpw routed experts (e.g. `0-3,39`).
+pub(crate) const QTIP_SKIP_LAYERS_ENV: &str = "ATLAS_QWEN4_QTIP_SKIP_LAYERS";
+/// When set to `1`/`true`/`on`, keeps native NVFP4 routed experts resident for
+/// `W4A8` prefill (`M > 64`) while routing decode/verify (`M <= 64`) through QTIP.
+pub(crate) const QTIP_DECODE_ONLY_ENV: &str = "ATLAS_QWEN4_QTIP_DECODE_ONLY";
+/// Canonical W13 (`gate_up_proj`) sidecar filename inside `ATLAS_QWEN4_QTIP_MOE_DIR`.
+pub(crate) const QTIP_W13_FILENAME: &str = "q4_qtip_w13_optA_tp1.bin";
+/// Canonical W2 (`down_proj`) sidecar filename inside `ATLAS_QWEN4_QTIP_MOE_DIR`.
+pub(crate) const QTIP_W2_FILENAME: &str = "q4_qtip_w2_353b_tp1.bin";
+
+/// Canonical `Qwen4-35B-A3B` routed MoE dimensions.
+pub(crate) const QTIP_QWEN4_HIDDEN: usize = 2048;
+pub(crate) const QTIP_QWEN4_INTER: usize = 512;
+pub(crate) const QTIP_QWEN4_EXPERTS: usize = 256;
+pub(crate) const QTIP_QWEN4_TOP_K: usize = 8;
+pub(crate) const QTIP_QWEN4_LAYERS: usize = 40;
+pub(crate) const QTIP_QWEN4_HAD_SIZE: usize = 64;
+pub(crate) const QTIP_QWEN4_MAX_PREFILL_ROWS: usize = 8192;
+pub(crate) const QTIP_SMALL_M_MAX_ROWS: usize = 64;
+pub(crate) const QTIP_MIN_BITS_X2: u32 = 4;
+pub(crate) const QTIP_MAX_BITS_X2: u32 = 7;
+
+const QTIP_CUDA_MODULE: &str = "qwen4_qtip_moe";
+const QTIP_ALIGN_BYTES: usize = 256;
+const QTIP_PF64_M_TILE: usize = 64;
+const QTIP_LUT_ENTRIES: usize = 256;
+const QTIP_SMALL_M_TILES: [u32; 4] = [8, 16, 24, 32];
+const QTIP_BITS_X2_TABLE: [u32; 4] = [4, 5, 6, 7];
+
+/// Resolves `ATLAS_QWEN4_QTIP_MOE_DIR` when set and non-empty.
+#[must_use]
+pub(crate) fn qtip_moe_dir_from_env() -> Option<PathBuf> {
+    std::env::var_os(QTIP_MOE_DIR_ENV)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Parses a comma-separated layer skip list (`"0,1,39"` or `"0-3,39"`) into a 64-bit mask.
+pub(crate) fn parse_qtip_skip_layers(spec: &str) -> Result<u64> {
+    let mut mask = 0u64;
+    for raw in spec.split(',') {
+        let item = raw.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((start_s, end_s)) = item.split_once('-') {
+            let start: usize = start_s
+                .trim()
+                .parse()
+                .with_context(|| format!("{QTIP_SKIP_LAYERS_ENV}: invalid range start {item:?}"))?;
+            let end: usize = end_s
+                .trim()
+                .parse()
+                .with_context(|| format!("{QTIP_SKIP_LAYERS_ENV}: invalid range end {item:?}"))?;
+            ensure!(
+                start <= end && end < QTIP_QWEN4_LAYERS,
+                "{QTIP_SKIP_LAYERS_ENV}: range {item:?} out of bounds 0..{}",
+                QTIP_QWEN4_LAYERS
+            );
+            for l in start..=end {
+                mask |= 1u64 << l;
+            }
+        } else {
+            let idx: usize = item
+                .parse()
+                .with_context(|| format!("{QTIP_SKIP_LAYERS_ENV}: invalid layer index {item:?}"))?;
+            ensure!(
+                idx < QTIP_QWEN4_LAYERS,
+                "{QTIP_SKIP_LAYERS_ENV}: layer index {idx} out of bounds 0..{}",
+                QTIP_QWEN4_LAYERS
+            );
+            mask |= 1u64 << idx;
+        }
+    }
+    Ok(mask)
+}
+
+/// Resolves `ATLAS_QWEN4_QTIP_SKIP_LAYERS` into a bitmask of layers kept in NVFP4.
+pub(crate) fn qtip_skip_layers_mask_from_env() -> Result<u64> {
+    match std::env::var(QTIP_SKIP_LAYERS_ENV) {
+        Ok(spec) if !spec.trim().is_empty() => parse_qtip_skip_layers(&spec),
+        _ => Ok(0),
+    }
+}
+
+/// Returns `true` when `ATLAS_QWEN4_QTIP_DECODE_ONLY` keeps native NVFP4 routed
+/// experts for prefill (`M > 64`) and restricts QTIP to decode/verify (`M <= 64`).
+#[inline]
+#[must_use]
+pub(crate) fn qtip_decode_only_enabled() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var(QTIP_DECODE_ONLY_ENV)
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON" | "yes"))
+    })
+}
+
+/// Returns `<dir>/q4_qtip_w13_optA_tp1.bin`.
+#[must_use]
+pub(crate) fn qtip_w13_file_path(dir: &Path) -> PathBuf {
+    dir.join(QTIP_W13_FILENAME)
+}
+
+/// Returns `<dir>/q4_qtip_w2_353b_tp1.bin`.
+#[must_use]
+pub(crate) fn qtip_w2_file_path(dir: &Path) -> PathBuf {
+    dir.join(QTIP_W2_FILENAME)
+}
+
+/// Returns `true` when both canonical QTIP sidecar `.bin` files exist under `dir`.
+#[must_use]
+pub(crate) fn qtip_sidecar_files_present(dir: &Path) -> bool {
+    qtip_w13_file_path(dir).is_file() && qtip_w2_file_path(dir).is_file()
+}
+
+/// Validates that `bits_x2` is supported by the compiled QTIP CUDA kernels (`4..=7`).
+///
+/// # Errors
+///
+/// Returns an error if `bits_x2` is outside `4..=7`.
+pub(crate) fn bits_x2_table_index(bits_x2: u32) -> Result<usize> {
+    ensure!(
+        (QTIP_MIN_BITS_X2..=QTIP_MAX_BITS_X2).contains(&bits_x2),
+        "unsupported QTIP bits_x2={bits_x2} (expected {QTIP_MIN_BITS_X2}..={QTIP_MAX_BITS_X2})"
+    );
+    Ok((bits_x2 - QTIP_MIN_BITS_X2) as usize)
+}
+
+/// Exact byte count of routed `W13_q` (`[E, I/16, 128, 2 * bits_x2]` `uint4`).
+///
+/// # Errors
+///
+/// Returns an error if geometry is misaligned, `bits_x2` is unsupported, or arithmetic overflows.
+pub(crate) fn qtip_w13_routed_q_bytes(
+    num_experts: usize,
+    inter: usize,
+    bits_x2: u32,
+) -> Result<usize> {
+    let _ = bits_x2_table_index(bits_x2)?;
+    ensure!(
+        num_experts > 0 && inter > 0 && inter.is_multiple_of(16),
+        "QTIP W13 requires positive num_experts ({num_experts}) and inter ({inter}) divisible by 16"
+    );
+    let n_blks = inter / 16;
+    let u4_pair = (2 * bits_x2) as usize;
+    num_experts
+        .checked_mul(n_blks)
+        .and_then(|v| v.checked_mul(128))
+        .and_then(|v| v.checked_mul(u4_pair))
+        .and_then(|v| v.checked_mul(16))
+        .context("QTIP W13_q byte count overflow")
+}
+
+/// Exact byte count of routed `W13_rs` (`[E, I/16, 32]` `__half`).
+///
+/// # Errors
+///
+/// Returns an error if geometry is misaligned or arithmetic overflows.
+pub(crate) fn qtip_w13_routed_rs_bytes(num_experts: usize, inter: usize) -> Result<usize> {
+    ensure!(
+        num_experts > 0 && inter > 0 && inter.is_multiple_of(16),
+        "QTIP W13_rs requires positive num_experts ({num_experts}) and inter ({inter}) divisible by 16"
+    );
+    let n_blks = inter / 16;
+    num_experts
+        .checked_mul(n_blks)
+        .and_then(|v| v.checked_mul(32))
+        .and_then(|v| v.checked_mul(2))
+        .context("QTIP W13_rs byte count overflow")
+}
+
+/// Exact byte count of routed `W2_q` (`[E, H/32, I/16, 2 * bits_x2]` `uint4`).
+///
+/// # Errors
+///
+/// Returns an error if geometry is misaligned, `bits_x2` is unsupported, or arithmetic overflows.
+pub(crate) fn qtip_w2_routed_q_bytes(
+    num_experts: usize,
+    hidden: usize,
+    inter: usize,
+    bits_x2: u32,
+) -> Result<usize> {
+    let _ = bits_x2_table_index(bits_x2)?;
+    ensure!(
+        num_experts > 0
+            && hidden > 0
+            && hidden.is_multiple_of(32)
+            && inter > 0
+            && inter.is_multiple_of(QTIP_QWEN4_HAD_SIZE),
+        "QTIP W2 requires num_experts={num_experts}, hidden={hidden} (% 32 == 0), inter={inter} (% 64 == 0)"
+    );
+    let h_blks = hidden / 32;
+    let g_down = inter / 16;
+    let u4_pair = (2 * bits_x2) as usize;
+    num_experts
+        .checked_mul(h_blks)
+        .and_then(|v| v.checked_mul(g_down))
+        .and_then(|v| v.checked_mul(u4_pair))
+        .and_then(|v| v.checked_mul(16))
+        .context("QTIP W2_q byte count overflow")
+}
+
+/// Exact byte count of routed `W2_rs` (`[E, H]` `__half`).
+///
+/// # Errors
+///
+/// Returns an error if geometry is zero or arithmetic overflows.
+pub(crate) fn qtip_w2_routed_rs_bytes(num_experts: usize, hidden: usize) -> Result<usize> {
+    ensure!(
+        num_experts > 0 && hidden > 0,
+        "QTIP W2_rs requires positive num_experts ({num_experts}) and hidden ({hidden})"
+    );
+    num_experts
+        .checked_mul(hidden)
+        .and_then(|v| v.checked_mul(2))
+        .context("QTIP W2_rs byte count overflow")
+}
+
+#[inline]
+const fn align_up(offset: usize, align: usize) -> usize {
+    let rem = offset % align;
+    if rem == 0 {
+        offset
+    } else {
+        offset + (align - rem)
+    }
+}
+
+/// Byte offsets within the pre-allocated contiguous QTIP scratch slab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct QtipScratchLayout {
+    pub(crate) max_rows: usize,
+    pub(crate) max_picks: usize,
+    pub(crate) small_m_picks: usize,
+    pub(crate) max_pf_tiles: usize,
+    pub(crate) x_had_h2_off: usize,
+    pub(crate) x_had_sc_off: usize,
+    pub(crate) inter_f32_off: usize,
+    pub(crate) inter_amax_off: usize,
+    pub(crate) active_exps_off: usize,
+    pub(crate) active_offsets_off: usize,
+    pub(crate) num_active_off: usize,
+    pub(crate) exp_counts_off: usize,
+    pub(crate) exp_toks_off: usize,
+    pub(crate) exp_slots_off: usize,
+    pub(crate) exp_wts_off: usize,
+    pub(crate) pf_tiles_off: usize,
+    pub(crate) total_bytes: usize,
+}
+
+impl QtipScratchLayout {
+    /// Computes deterministic 256-byte-aligned scratch offsets for
+    /// `(max_rows, hidden, inter, num_experts, top_k)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any dimension is zero, misaligned to Had-64 geometry, or overflows.
+    pub(crate) fn compute(
+        max_rows: usize,
+        hidden: usize,
+        inter: usize,
+        num_experts: usize,
+        top_k: usize,
+    ) -> Result<Self> {
+        ensure!(
+            max_rows > 0 && hidden > 0 && inter > 0 && num_experts > 0 && top_k > 0,
+            "QTIP scratch dimensions must be positive"
+        );
+        ensure!(
+            hidden.is_multiple_of(QTIP_QWEN4_HAD_SIZE) && inter.is_multiple_of(QTIP_QWEN4_HAD_SIZE),
+            "QTIP scratch requires hidden ({hidden}) and inter ({inter}) divisible by {QTIP_QWEN4_HAD_SIZE}"
+        );
+        let max_picks = max_rows
+            .checked_mul(top_k)
+            .context("QTIP scratch max_picks overflow")?;
+        let small_m_rows = max_rows.min(QTIP_SMALL_M_MAX_ROWS);
+        let small_m_picks = small_m_rows
+            .checked_mul(top_k)
+            .context("QTIP scratch small_m_picks overflow")?;
+        // Worst-case `M_TILE=64` tile count across `num_experts` experts with `max_picks` rows:
+        // sum_e ceil(cnt_e / 64) <= floor(max_picks / 64) + num_experts.
+        let max_pf_tiles = (max_picks / QTIP_PF64_M_TILE)
+            .checked_add(num_experts)
+            .context("QTIP scratch max_pf_tiles overflow")?;
+
+        let mut cur = 0usize;
+        let mut alloc = |bytes: usize| -> Result<usize> {
+            let off = align_up(cur, QTIP_ALIGN_BYTES);
+            cur = off
+                .checked_add(bytes.max(QTIP_ALIGN_BYTES))
+                .context("QTIP scratch byte offset overflow")?;
+            Ok(off)
+        };
+
+        // `[max_rows, hidden / 2]` `__half2` (4 bytes each = `hidden * 2` bytes/row).
+        let x_had_h2_off = alloc(
+            max_rows
+                .checked_mul(hidden)
+                .and_then(|v| v.checked_mul(2))
+                .context("x_had_h2 size overflow")?,
+        )?;
+        let x_had_sc_off = alloc(max_rows.checked_mul(4).context("x_had_sc size overflow")?)?;
+        let inter_f32_off = alloc(
+            small_m_picks
+                .checked_mul(inter)
+                .and_then(|v| v.checked_mul(4))
+                .context("inter_f32 size overflow")?,
+        )?;
+        let inter_amax_off = alloc(
+            small_m_picks
+                .checked_mul(4)
+                .context("inter_amax size overflow")?,
+        )?;
+        let active_exps_off = alloc(
+            num_experts
+                .checked_mul(4)
+                .context("active_exps size overflow")?,
+        )?;
+        let active_offsets_off = alloc(
+            num_experts
+                .checked_mul(4)
+                .context("active_offsets size overflow")?,
+        )?;
+        let num_active_off = alloc(4)?;
+        let exp_counts_off = alloc(
+            num_experts
+                .checked_mul(4)
+                .context("exp_counts size overflow")?,
+        )?;
+        let exp_toks_off = alloc(max_picks.checked_mul(4).context("exp_toks size overflow")?)?;
+        let exp_slots_off = alloc(
+            max_picks
+                .checked_mul(4)
+                .context("exp_slots size overflow")?,
+        )?;
+        let exp_wts_off = alloc(max_picks.checked_mul(4).context("exp_wts size overflow")?)?;
+        let pf_tiles_off = alloc(
+            max_pf_tiles
+                .checked_mul(8)
+                .context("pf_tiles size overflow")?,
+        )?;
+        let total_bytes = align_up(cur, QTIP_ALIGN_BYTES);
+
+        Ok(Self {
+            max_rows,
+            max_picks,
+            small_m_picks,
+            max_pf_tiles,
+            x_had_h2_off,
+            x_had_sc_off,
+            inter_f32_off,
+            inter_amax_off,
+            active_exps_off,
+            active_offsets_off,
+            num_active_off,
+            exp_counts_off,
+            exp_toks_off,
+            exp_slots_off,
+            exp_wts_off,
+            pf_tiles_off,
+            total_bytes,
+        })
+    }
+}
+
+/// Resident GPU 3.25-bpw Hadamard-64 QTIP routed experts for one `Qwen4-35B-A3B` MoE layer.
+#[derive(Debug)]
+#[allow(dead_code)]
+pub(crate) struct QtipQwen4RoutedExperts {
+    pub(crate) layer_idx: usize,
+    pub(crate) num_experts: usize,
+    pub(crate) hidden_size: usize,
+    pub(crate) inter_size: usize,
+    pub(crate) w13_bits_x2: u32,
+    pub(crate) w2_bits_x2: u32,
+    pub(crate) w13_q: DevicePtr,
+    pub(crate) w13_rs: DevicePtr,
+    pub(crate) w2_q: DevicePtr,
+    pub(crate) w2_rs: DevicePtr,
+    pub(crate) total_device_bytes: usize,
+}
+
+#[derive(Clone, Copy)]
+struct QtipQwen4Kernels {
+    had64_prerot_k2048: KernelHandle,
+    build_buckets: KernelHandle,
+    buckets_from_offsets: KernelHandle,
+    reduce_slots8_bf16: KernelHandle,
+    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
+    stage1_small: [[KernelHandle; 4]; 4],
+    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
+    stage2_small: [[KernelHandle; 4]; 4],
+    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)]`.
+    stage1_pf64_8w: [KernelHandle; 4],
+    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)]`.
+    stage2_pf64_8w: [KernelHandle; 4],
+}
+
+#[derive(Clone, Copy)]
+struct QtipRuntimeState {
+    kernels: QtipQwen4Kernels,
+    d_lut256: DevicePtr,
+    lut_checksum: u64,
+    scratch_base: DevicePtr,
+    layout: QtipScratchLayout,
+}
+
+impl QtipRuntimeState {
+    #[inline]
+    fn x_had_h2(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.x_had_h2_off)
+    }
+
+    #[inline]
+    fn x_had_sc(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.x_had_sc_off)
+    }
+
+    #[inline]
+    fn inter_f32(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.inter_f32_off)
+    }
+
+    #[inline]
+    fn inter_amax(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.inter_amax_off)
+    }
+
+    #[inline]
+    fn active_exps(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.active_exps_off)
+    }
+
+    #[inline]
+    fn active_offsets(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.active_offsets_off)
+    }
+
+    #[inline]
+    fn num_active(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.num_active_off)
+    }
+
+    #[inline]
+    fn exp_counts(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.exp_counts_off)
+    }
+
+    #[inline]
+    fn exp_toks(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.exp_toks_off)
+    }
+
+    #[inline]
+    fn exp_slots(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.exp_slots_off)
+    }
+
+    #[inline]
+    fn exp_wts(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.exp_wts_off)
+    }
+
+    #[inline]
+    fn pf_tiles(&self) -> DevicePtr {
+        self.scratch_base.offset(self.layout.pf_tiles_off)
+    }
+}
+
+static QTIP_RUNTIME_STATE: OnceLock<QtipRuntimeState> = OnceLock::new();
+static QTIP_ANY_ATTACHED: AtomicBool = AtomicBool::new(false);
+static QTIP_LAYER_REGISTRY: OnceLock<RwLock<HashMap<u64, Arc<QtipQwen4RoutedExperts>>>> =
+    OnceLock::new();
+static QTIP_PREFILL_RECEIPT_LOGGED: AtomicBool = AtomicBool::new(false);
+static QTIP_VERIFY_RECEIPT_LOGGED: AtomicBool = AtomicBool::new(false);
+
+fn layer_registry() -> &'static RwLock<HashMap<u64, Arc<QtipQwen4RoutedExperts>>> {
+    QTIP_LAYER_REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn fnv1a_u32_slice(words: &[u32; QTIP_LUT_ENTRIES]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &w in words {
+        for b in w.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    h
+}
+
+fn upload_lut256(gpu: &dyn GpuBackend, lut: &[u32; QTIP_LUT_ENTRIES]) -> Result<DevicePtr> {
+    let mut bytes = Vec::with_capacity(QTIP_LUT_ENTRIES * 4);
+    for &w in lut {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    let ptr = gpu.alloc(bytes.len().max(QTIP_ALIGN_BYTES))?;
+    if let Err(err) = gpu.copy_h2d(&bytes, ptr) {
+        let _ = gpu.free(ptr);
+        return Err(err);
+    }
+    Ok(ptr)
+}
+
+#[inline]
+const fn small_m_tile_index(rows: usize) -> usize {
+    if rows <= 8 {
+        0
+    } else {
+        // Use M_TILE=16 (index 1) across 9..=64 (including C=4/C=8 batched verify)
+        // for 2x higher SM occupancy than M_TILE=32 while preserving exact c0 looping.
+        1
+    }
+}
+
+/// Initializes the shared QTIP GPU runtime state (kernels, 1-KB `HYB-2048` LUT, and the
+/// single pre-allocated `M <= 8192` Had-64 + bucketer + `PF64_8W` scratch slab).
+///
+/// Called eagerly during layer loading so forward passes and CUDA graph capture perform
+/// zero allocations, zero kernel lookups, and zero host transfers.
+///
+/// # Errors
+///
+/// Returns an error if any required `qwen4_qtip_moe` kernel is missing, LUT mismatches an
+/// already-initialized runtime, or GPU allocation fails.
+pub(crate) fn ensure_qtip_runtime_ready(
+    gpu: &dyn GpuBackend,
+    hidden: usize,
+    inter: usize,
+    num_experts: usize,
+    top_k: usize,
+    lut_hyb2048: &[u32; QTIP_LUT_ENTRIES],
+) -> Result<()> {
+    let lut_checksum = fnv1a_u32_slice(lut_hyb2048);
+    if let Some(existing) = QTIP_RUNTIME_STATE.get() {
+        ensure!(
+            existing.layout.max_rows >= QTIP_QWEN4_MAX_PREFILL_ROWS,
+            "QTIP runtime scratch already initialized with insufficient max_rows"
+        );
+        ensure!(
+            existing.lut_checksum == lut_checksum,
+            "QTIP HYB-2048 LUT checksum mismatch across sidecar loads"
+        );
+        return Ok(());
+    }
+
+    ensure!(
+        hidden == QTIP_QWEN4_HIDDEN
+            && inter == QTIP_QWEN4_INTER
+            && num_experts == QTIP_QWEN4_EXPERTS
+            && top_k == QTIP_QWEN4_TOP_K,
+        "QTIP runtime requires Qwen4-35B-A3B geometry (H={QTIP_QWEN4_HIDDEN}, I={QTIP_QWEN4_INTER}, \
+         E={QTIP_QWEN4_EXPERTS}, top_k={QTIP_QWEN4_TOP_K}), got (H={hidden}, I={inter}, E={num_experts}, top_k={top_k})"
+    );
+
+    let req = |name: &str| -> Result<KernelHandle> {
+        gpu.kernel(QTIP_CUDA_MODULE, name)
+            .with_context(|| format!("missing CUDA kernel {QTIP_CUDA_MODULE}::{name}"))
+    };
+
+    let mut stage1_small = [[KernelHandle(0); 4]; 4];
+    let mut stage2_small = [[KernelHandle(0); 4]; 4];
+    let mut stage1_pf64_8w = [KernelHandle(0); 4];
+    let mut stage2_pf64_8w = [KernelHandle(0); 4];
+    for (bi, &bits_x2) in QTIP_BITS_X2_TABLE.iter().enumerate() {
+        for (mi, &mt) in QTIP_SMALL_M_TILES.iter().enumerate() {
+            stage1_small[bi][mi] = req(&format!("qwen4_qtip_stage1_b{bits_x2}_m{mt}"))?;
+            stage2_small[bi][mi] = req(&format!("qwen4_qtip_stage2_b{bits_x2}_m{mt}"))?;
+        }
+        stage1_pf64_8w[bi] = req(&format!("qwen4_qtip_stage1_pf64_8w_b{bits_x2}"))?;
+        stage2_pf64_8w[bi] = req(&format!("qwen4_qtip_stage2_pf64_8w_b{bits_x2}"))?;
+        let _ = gpu.set_kernel_preferred_shared_memory_carveout(stage1_pf64_8w[bi], 100);
+        let _ = gpu.set_kernel_preferred_shared_memory_carveout(stage2_pf64_8w[bi], 100);
+    }
+
+    let kernels = QtipQwen4Kernels {
+        had64_prerot_k2048: req("qwen4_qtip_had64_prerot_k2048")?,
+        build_buckets: req("qwen4_qtip_build_buckets")?,
+        buckets_from_offsets: req("qwen4_qtip_buckets_from_offsets")?,
+        reduce_slots8_bf16: req("qwen4_qtip_reduce_slots8_bf16")?,
+        stage1_small,
+        stage2_small,
+        stage1_pf64_8w,
+        stage2_pf64_8w,
+    };
+
+    let layout = QtipScratchLayout::compute(
+        QTIP_QWEN4_MAX_PREFILL_ROWS,
+        hidden,
+        inter,
+        num_experts,
+        top_k,
+    )?;
+
+    let d_lut256 = upload_lut256(gpu, lut_hyb2048)?;
+    let scratch_base = match gpu.alloc(layout.total_bytes) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = gpu.free(d_lut256);
+            return Err(err);
+        }
+    };
+    if let Err(err) = gpu.memset(scratch_base, 0, layout.total_bytes) {
+        let _ = gpu.free(scratch_base);
+        let _ = gpu.free(d_lut256);
+        return Err(err);
+    }
+
+    let state = QtipRuntimeState {
+        kernels,
+        d_lut256,
+        lut_checksum,
+        scratch_base,
+        layout,
+    };
+
+    if QTIP_RUNTIME_STATE.set(state).is_err() {
+        let _ = gpu.free(scratch_base);
+        let _ = gpu.free(d_lut256);
+    } else {
+        tracing::info!(
+            "QWEN4_QTIP_RUNTIME_READY scratch_mib={:.2} max_rows={} max_picks={} max_pf_tiles={}",
+            layout.total_bytes as f64 / (1024.0 * 1024.0),
+            layout.max_rows,
+            layout.max_picks,
+            layout.max_pf_tiles,
+        );
+    }
+    Ok(())
+}
+
+fn runtime_state_ready() -> Result<QtipRuntimeState> {
+    QTIP_RUNTIME_STATE
+        .get()
+        .copied()
+        .context("QTIP runtime scratch was not initialized at layer load time")
+}
+
+/// Registers a `QtipQwen4RoutedExperts` handle under `layer_key`.
+///
+/// # Errors
+///
+/// Returns an error if `layer_key` is null.
+pub(crate) fn register_qtip_layer(
+    layer_key: DevicePtr,
+    experts: Arc<QtipQwen4RoutedExperts>,
+) -> Result<()> {
+    ensure!(
+        !layer_key.is_null(),
+        "cannot register QTIP routed experts under a null layer key"
+    );
+    layer_registry().write().insert(layer_key.0, experts);
+    QTIP_ANY_ATTACHED.store(true, Ordering::Release);
+    Ok(())
+}
+
+/// Fast-path lookup for a layer's attached `QtipQwen4RoutedExperts`.
+#[inline]
+#[must_use]
+pub(crate) fn lookup_qtip_layer(layer_key: DevicePtr) -> Option<Arc<QtipQwen4RoutedExperts>> {
+    if !QTIP_ANY_ATTACHED.load(Ordering::Acquire) || layer_key.is_null() {
+        return None;
+    }
+    layer_registry().read().get(&layer_key.0).cloned()
+}
+
+impl MoeLayer {
+    #[inline]
+    fn qtip_layer_key(&self) -> DevicePtr {
+        self.weights.shared_expert_gate.weight
+    }
+
+    /// Attaches loaded 3.25-bpw Hadamard-64 QTIP routed experts to this `MoeLayer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `self.weights.shared_expert_gate.weight` is null.
+    pub(crate) fn attach_qtip_routed(&self, experts: Arc<QtipQwen4RoutedExperts>) -> Result<()> {
+        register_qtip_layer(self.qtip_layer_key(), experts)
+    }
+
+    /// Returns the attached QTIP routed experts for this layer, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn qtip_routed(&self) -> Option<Arc<QtipQwen4RoutedExperts>> {
+        lookup_qtip_layer(self.qtip_layer_key())
+    }
+
+    /// Returns `true` when this layer executes routed experts via Hadamard-64 QTIP.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_qtip_routed(&self) -> bool {
+        self.qtip_routed().is_some()
+    }
+
+    /// Returns the attached QTIP routed experts for prefill dispatch (disabled when
+    /// `ATLAS_QWEN4_QTIP_DECODE_ONLY=1` routes prefill through native NVFP4 `W4A8`).
+    #[inline]
+    #[must_use]
+    pub(crate) fn qtip_prefill(&self) -> Option<Arc<QtipQwen4RoutedExperts>> {
+        if qtip_decode_only_enabled() {
+            None
+        } else {
+            self.qtip_routed()
+        }
+    }
+
+    /// Returns `true` when this layer routes prefill (`M > 64`) through QTIP.
+    #[inline]
+    #[must_use]
+    pub(crate) fn has_qtip_prefill(&self) -> bool {
+        !qtip_decode_only_enabled() && self.has_qtip_routed()
+    }
+
+    /// Executes the shared expert for `rows` tokens into `shared_down_out`, supporting
+    /// `shared_bf16`, transposed NVFP4 (`shared_*_t` / `fast_v2`), and untransposed NVFP4.
+    #[allow(clippy::too_many_arguments)]
+    fn run_qtip_shared_expert(
+        &self,
+        input: DevicePtr,
+        shared_gate_out: DevicePtr,
+        shared_up_out: DevicePtr,
+        shared_down_out: DevicePtr,
+        rows: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let shared_inter = ctx.config.shared_expert_intermediate_size;
+        if shared_inter == 0 {
+            return Ok(());
+        }
+        let h = ctx.config.hidden_size;
+        if let Some(ref sh) = self.weights.shared_bf16 {
+            return self.shared_verify_rows_bf16(
+                sh,
+                ctx,
+                input,
+                shared_gate_out,
+                shared_up_out,
+                shared_down_out,
+                rows as u32,
+                h as u32,
+                shared_inter as u32,
+                stream,
+            );
+        }
+        if let (Some(sg), Some(su), Some(sd)) =
+            (&self.shared_gate_t, &self.shared_up_t, &self.shared_down_t)
+        {
+            if (2..=256).contains(&rows)
+                && !input.is_null()
+                && input.0.is_multiple_of(16)
+                && !shared_gate_out.is_null()
+                && shared_gate_out.0.is_multiple_of(16)
+                && !shared_down_out.is_null()
+                && shared_down_out.0.is_multiple_of(16)
+                && crate::layers::qwen4_fast_proj::shared_expert_nvfp4_t_fast_v2_available(
+                    ctx.gpu, rows,
+                )
+                && crate::layers::qwen4_fast_proj::try_shared_expert_nvfp4_t_fast_v2(
+                    ctx.gpu,
+                    input,
+                    sg,
+                    su,
+                    sd,
+                    shared_gate_out,
+                    shared_down_out,
+                    rows,
+                    shared_inter,
+                    h,
+                    stream,
+                )?
+            {
+                return Ok(());
+            }
+            ops::w4a16_gemm_n128(
+                ctx.gpu,
+                self.w4a16_gemm_t,
+                input,
+                sg,
+                shared_gate_out,
+                rows as u32,
+                shared_inter as u32,
+                h as u32,
+                stream,
+            )?;
+            ops::w4a16_gemm_n128(
+                ctx.gpu,
+                self.w4a16_gemm_t,
+                input,
+                su,
+                shared_up_out,
+                rows as u32,
+                shared_inter as u32,
+                h as u32,
+                stream,
+            )?;
+            ops::silu_mul(
+                ctx.gpu,
+                self.moe_act_mul,
+                shared_gate_out,
+                shared_up_out,
+                shared_gate_out,
+                (rows * shared_inter) as u32,
+                stream,
+            )?;
+            return ops::w4a16_gemm_n128(
+                ctx.gpu,
+                self.w4a16_gemm_t,
+                shared_gate_out,
+                sd,
+                shared_down_out,
+                rows as u32,
+                h as u32,
+                shared_inter as u32,
+                stream,
+            );
+        }
+
+        ensure!(
+            !self.weights.shared_expert.gate_proj.is_null()
+                && !self.weights.shared_expert.up_proj.is_null()
+                && !self.weights.shared_expert.down_proj.is_null(),
+            "QTIP shared expert has neither shared_bf16 nor live NVFP4 weights"
+        );
+        if rows == 1 {
+            ops::w4a16_gemv(
+                ctx.gpu,
+                self.w4a16_gemv,
+                input,
+                &self.weights.shared_expert.gate_proj,
+                shared_gate_out,
+                shared_inter as u32,
+                h as u32,
+                stream,
+            )?;
+            ops::w4a16_gemv(
+                ctx.gpu,
+                self.w4a16_gemv,
+                input,
+                &self.weights.shared_expert.up_proj,
+                shared_up_out,
+                shared_inter as u32,
+                h as u32,
+                stream,
+            )?;
+            ops::silu_mul(
+                ctx.gpu,
+                self.moe_act_mul,
+                shared_gate_out,
+                shared_up_out,
+                shared_gate_out,
+                shared_inter as u32,
+                stream,
+            )?;
+            return ops::w4a16_gemv(
+                ctx.gpu,
+                self.w4a16_gemv,
+                shared_gate_out,
+                &self.weights.shared_expert.down_proj,
+                shared_down_out,
+                h as u32,
+                shared_inter as u32,
+                stream,
+            );
+        }
+        ops::w4a16_gemm(
+            ctx.gpu,
+            self.w4a16_gemm,
+            input,
+            &self.weights.shared_expert.gate_proj,
+            shared_gate_out,
+            rows as u32,
+            shared_inter as u32,
+            h as u32,
+            stream,
+        )?;
+        ops::w4a16_gemm(
+            ctx.gpu,
+            self.w4a16_gemm,
+            input,
+            &self.weights.shared_expert.up_proj,
+            shared_up_out,
+            rows as u32,
+            shared_inter as u32,
+            h as u32,
+            stream,
+        )?;
+        ops::silu_mul(
+            ctx.gpu,
+            self.moe_act_mul,
+            shared_gate_out,
+            shared_up_out,
+            shared_gate_out,
+            (rows * shared_inter) as u32,
+            stream,
+        )?;
+        ops::w4a16_gemm(
+            ctx.gpu,
+            self.w4a16_gemm,
+            shared_gate_out,
+            &self.weights.shared_expert.down_proj,
+            shared_down_out,
+            rows as u32,
+            h as u32,
+            shared_inter as u32,
+            stream,
+        )
+    }
+
+    /// Launches Had-64 input rotation + QTIP Stage 1 (`W13`) + Stage 2 (`W2`).
+    ///
+    /// - For `rows <= 64`: dispatches the fast small-M `M_TILE in {8, 16, 24, 32}` kernels
+    ///   (`cnt == 1` warp-dot + TC `mma.m16n8k16`) using FP32 `inter_f32` + `inter_amax`.
+    /// - For `rows >= 65`: dispatches the 8-warp `PF64_8W` kernels with fused in-SMEM FP16
+    ///   Hadamard-64 into `inter_had_buf` (`ctx.buffers.expert_gate_out()`).
+    /// - When `exp_wts_opt` is `DevicePtr::NULL`, Stage 2 writes unweighted sorted rows directly
+    ///   to `out_bf16[(off_base + c) * 2048 + h]` (prefill ABI). Otherwise, Stage 2 multiplies by
+    ///   `exp_wts` and scatters to `out_bf16[(tok * 8 + slt) * 2048 + h]` (decode/verify ABI).
+    #[allow(clippy::too_many_arguments)]
+    fn launch_qtip_stages(
+        qtip: &QtipQwen4RoutedExperts,
+        rt: &QtipRuntimeState,
+        input: DevicePtr,
+        exp_toks: DevicePtr,
+        exp_slots_opt: DevicePtr,
+        exp_wts_opt: DevicePtr,
+        inter_had_buf: DevicePtr,
+        out_bf16: DevicePtr,
+        rows: usize,
+        picks: usize,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        let w13_bi = bits_x2_table_index(qtip.w13_bits_x2)?;
+        let w2_bi = bits_x2_table_index(qtip.w2_bits_x2)?;
+        let inter_i32 = qtip.inter_size as i32;
+        let n_blks_i32 = (qtip.inter_size / 16) as i32;
+
+        // 1. Exact Sylvester Had-64 input pre-rotation + per-token FP16 scale (`K = 2048`).
+        KernelLaunch::new(gpu, rt.kernels.had64_prerot_k2048)
+            .grid([rows as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(input)
+            .arg_ptr(rt.x_had_h2())
+            .arg_ptr(rt.x_had_sc())
+            .arg_i32(rows as i32)
+            .launch(stream)?;
+
+        if rows <= QTIP_SMALL_M_MAX_ROWS {
+            ensure!(
+                picks <= rt.layout.small_m_picks,
+                "QTIP small-M picks={picks} exceeds small_m_picks={}",
+                rt.layout.small_m_picks,
+            );
+            let max_e = qtip.num_experts.min(picks) as u32;
+            let mt_idx = small_m_tile_index(rows);
+            // 2a. Small-M Stage 1 (`W13` + SwiGLU + `inter_amax`).
+            KernelLaunch::new(gpu, rt.kernels.stage1_small[w13_bi][mt_idx])
+                .grid([n_blks_i32 as u32, max_e, 1])
+                .block([128, 1, 1])
+                .arg_ptr(rt.x_had_h2())
+                .arg_ptr(rt.x_had_sc())
+                .arg_ptr(qtip.w13_q)
+                .arg_ptr(qtip.w13_rs)
+                .arg_ptr(rt.d_lut256)
+                .arg_ptr(rt.active_exps())
+                .arg_ptr(rt.active_offsets())
+                .arg_ptr(rt.num_active())
+                .arg_ptr(rt.exp_counts())
+                .arg_ptr(exp_toks)
+                .arg_ptr(rt.inter_f32())
+                .arg_ptr(rt.inter_amax())
+                .arg_i32(inter_i32)
+                .arg_i32(n_blks_i32)
+                .launch(stream)?;
+
+            // 3a. Small-M Stage 2 (`W2` + in-warp Had-64).
+            KernelLaunch::new(gpu, rt.kernels.stage2_small[w2_bi][mt_idx])
+                .grid([16, max_e, 1])
+                .block([128, 1, 1])
+                .arg_ptr(rt.inter_f32())
+                .arg_ptr(rt.inter_amax())
+                .arg_ptr(qtip.w2_q)
+                .arg_ptr(qtip.w2_rs)
+                .arg_ptr(rt.d_lut256)
+                .arg_ptr(rt.active_exps())
+                .arg_ptr(rt.active_offsets())
+                .arg_ptr(rt.num_active())
+                .arg_ptr(rt.exp_counts())
+                .arg_ptr(exp_toks)
+                .arg_ptr(exp_slots_opt)
+                .arg_ptr(exp_wts_opt)
+                .arg_ptr(out_bf16)
+                .arg_i32(inter_i32)
+                .launch(stream)
+        } else {
+            let n_pf64_slots = ((picks / QTIP_PF64_M_TILE) + qtip.num_experts) as u32;
+            // 2b. Prefill 8-warp `PF64_8W` Stage 1 (`W13` + fused in-SMEM FP16 Had-64).
+            KernelLaunch::new(gpu, rt.kernels.stage1_pf64_8w[w13_bi])
+                .grid([(n_blks_i32 as u32).div_ceil(8), n_pf64_slots, 1])
+                .block([256, 1, 1])
+                .arg_ptr(rt.x_had_h2())
+                .arg_ptr(rt.x_had_sc())
+                .arg_ptr(qtip.w13_q)
+                .arg_ptr(qtip.w13_rs)
+                .arg_ptr(rt.d_lut256)
+                .arg_ptr(rt.pf_tiles())
+                .arg_ptr(rt.active_exps())
+                .arg_ptr(rt.active_offsets())
+                .arg_ptr(rt.exp_counts())
+                .arg_ptr(exp_toks)
+                .arg_ptr(inter_had_buf)
+                .arg_i32(inter_i32)
+                .arg_i32(n_blks_i32)
+                .launch(stream)?;
+
+            // 3b. Prefill 8-warp `PF64_8W` Stage 2 (`W2`, `ld.global.cs`, double-buffered `cp.async`).
+            KernelLaunch::new(gpu, rt.kernels.stage2_pf64_8w[w2_bi])
+                .grid([8, n_pf64_slots, 1])
+                .block([256, 1, 1])
+                .arg_ptr(inter_had_buf)
+                .arg_ptr(qtip.w2_q)
+                .arg_ptr(qtip.w2_rs)
+                .arg_ptr(rt.d_lut256)
+                .arg_ptr(rt.pf_tiles())
+                .arg_ptr(rt.active_exps())
+                .arg_ptr(rt.active_offsets())
+                .arg_ptr(rt.exp_counts())
+                .arg_ptr(exp_toks)
+                .arg_ptr(exp_slots_opt)
+                .arg_ptr(exp_wts_opt)
+                .arg_ptr(out_bf16)
+                .arg_i32(inter_i32)
+                .launch(stream)
+        }
+    }
+
+    /// Prefill routed-MoE dispatch (`M = 1..=8192`) inside `forward_prefill_routed` /
+    /// `run_qwen4_compact`.
+    ///
+    /// Reuses `expert_offsets` and `sorted_token_ids` produced by `moe_sort_by_expert` and
+    /// writes unweighted BF16 sorted expert outputs directly into `ctx.buffers.expert_down_out()`
+    /// so downstream `MoeCombine` / `moe_unpermute_reduce_indexed` and `moe_batched_blend`
+    /// (shared expert + sigmoid gate) run unmodified.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if dimensions exceed pre-allocated scratch or any kernel launch fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_qtip_prefill_compact(
+        &self,
+        qtip: &QtipQwen4RoutedExperts,
+        input: DevicePtr,
+        expert_offsets: DevicePtr,
+        sorted_token_ids: DevicePtr,
+        rows: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let rt = runtime_state_ready()?;
+        let top_k = ctx.config.num_experts_per_tok;
+        let picks = rows
+            .checked_mul(top_k)
+            .context("QTIP prefill picks overflow")?;
+        ensure!(
+            rows > 0 && rows <= rt.layout.max_rows && picks <= rt.layout.max_picks,
+            "QTIP prefill rows={rows} (picks={picks}) exceeds pre-allocated scratch (max_rows={}, max_picks={})",
+            rt.layout.max_rows,
+            rt.layout.max_picks,
+        );
+        ensure!(
+            ctx.config.hidden_size == qtip.hidden_size
+                && ctx.config.moe_intermediate_size == qtip.inter_size
+                && ctx.config.num_experts == qtip.num_experts
+                && top_k == QTIP_QWEN4_TOP_K,
+            "QTIP prefill layer {} geometry mismatch: config=({}, {}, {}, k={top_k}), qtip=({}, {}, {})",
+            qtip.layer_idx,
+            ctx.config.hidden_size,
+            ctx.config.moe_intermediate_size,
+            ctx.config.num_experts,
+            qtip.hidden_size,
+            qtip.inter_size,
+            qtip.num_experts,
+        );
+        let b_sizes = ctx.buffers.sizes();
+        let inter_bytes = picks * qtip.inter_size * 2;
+        let down_bytes = picks * qtip.hidden_size * 2;
+        ensure!(
+            inter_bytes <= b_sizes.expert_gate_out && down_bytes <= b_sizes.expert_down_out,
+            "QTIP prefill arena too small for rows={rows} picks={picks}: need inter={inter_bytes} B / down={down_bytes} B, have ({}, {})",
+            b_sizes.expert_gate_out,
+            b_sizes.expert_down_out,
+        );
+
+        let is_small_m = rows <= QTIP_SMALL_M_MAX_ROWS;
+        let max_tiles = if is_small_m {
+            0i32
+        } else {
+            ((picks / QTIP_PF64_M_TILE) + qtip.num_experts) as i32
+        };
+        let zero_amax_picks = if is_small_m { picks as i32 } else { 0i32 };
+
+        // Build active-expert metadata (+ `PF64` tile list when `rows >= 65`, or zero `inter_amax` when `rows <= 64`).
+        KernelLaunch::new(ctx.gpu, rt.kernels.buckets_from_offsets)
+            .grid([1, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(expert_offsets)
+            .arg_ptr(rt.active_exps())
+            .arg_ptr(rt.active_offsets())
+            .arg_ptr(rt.num_active())
+            .arg_ptr(rt.exp_counts())
+            .arg_ptr(if is_small_m {
+                DevicePtr::NULL
+            } else {
+                rt.pf_tiles()
+            })
+            .arg_ptr(if is_small_m {
+                rt.inter_amax()
+            } else {
+                DevicePtr::NULL
+            })
+            .arg_i32(max_tiles)
+            .arg_i32(zero_amax_picks)
+            .launch(stream)?;
+
+        Self::launch_qtip_stages(
+            qtip,
+            &rt,
+            input,
+            sorted_token_ids,
+            DevicePtr::NULL,
+            DevicePtr::NULL,
+            ctx.buffers.expert_gate_out(),
+            ctx.buffers.expert_down_out(),
+            rows,
+            picks,
+            ctx.gpu,
+            stream,
+        )?;
+
+        if !QTIP_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "QWEN4_QTIP_PREFILL_ENGAGED layer={} rows={rows} mode={} experts={} H={} I={} w13_bx2={} w2_bx2={}",
+                qtip.layer_idx,
+                if is_small_m { "small_m" } else { "pf64_8w" },
+                qtip.num_experts,
+                qtip.hidden_size,
+                qtip.inter_size,
+                qtip.w13_bits_x2,
+                qtip.w2_bits_x2,
+            );
+        }
+        Ok(())
+    }
+
+    /// Decode (`M = 1`) and verify (`M = 2..=256`) routed + shared MoE dispatch given
+    /// router `indices_dev` (`[rows, top_k]` u32) and `weights_dev` (`[rows, top_k]` f32).
+    ///
+    /// Zero allocations, zero host syncs, 100% CUDA-graph-capturable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if buffer sizing or kernel launch fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_qtip_routed_and_shared(
+        &self,
+        qtip: &QtipQwen4RoutedExperts,
+        input: DevicePtr,
+        indices_dev: DevicePtr,
+        weights_dev: DevicePtr,
+        shared_gate_out: DevicePtr,
+        shared_up_out: DevicePtr,
+        shared_down_out: DevicePtr,
+        output: DevicePtr,
+        rows: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let rt = runtime_state_ready()?;
+        let h = ctx.config.hidden_size;
+        let inter = ctx.config.moe_intermediate_size;
+        let top_k = ctx.config.num_experts_per_tok;
+        let picks = rows
+            .checked_mul(top_k)
+            .context("QTIP verify/decode picks overflow")?;
+        ensure!(
+            rows > 0 && rows <= rt.layout.max_rows && picks <= rt.layout.max_picks,
+            "QTIP verify/decode rows={rows} (picks={picks}) exceeds pre-allocated scratch"
+        );
+        ensure!(
+            h == qtip.hidden_size
+                && inter == qtip.inter_size
+                && ctx.config.num_experts == qtip.num_experts
+                && top_k == QTIP_QWEN4_TOP_K,
+            "QTIP verify/decode layer {} geometry mismatch",
+            qtip.layer_idx,
+        );
+        let b_sizes = ctx.buffers.sizes();
+        let inter_bytes = picks * inter * 2;
+        let down_bytes = picks * h * 2;
+        ensure!(
+            inter_bytes <= b_sizes.expert_gate_out && down_bytes <= b_sizes.expert_down_out,
+            "QTIP verify/decode arena too small for rows={rows} picks={picks}"
+        );
+
+        let is_ep = ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
+        if is_ep {
+            let (ep_start, ep_end) = ctx.config.local_expert_range();
+            super::qwen4_compact_ops::launch_ep_mask_remote_weights(
+                ctx.gpu,
+                indices_dev,
+                weights_dev,
+                ep_start,
+                ep_end,
+                picks as u32,
+                stream,
+            )?;
+        }
+
+        let is_small_m = rows <= QTIP_SMALL_M_MAX_ROWS;
+        let max_tiles = if is_small_m {
+            0i32
+        } else {
+            ((picks / QTIP_PF64_M_TILE) + qtip.num_experts) as i32
+        };
+        let zero_amax_picks = if is_small_m { picks as i32 } else { 0i32 };
+
+        // 1. Zero-sync 1-CTA bucketing (`indices_dev`, `weights_dev` -> active experts, CSR buckets,
+        //    and optional `PF64` tile list / zeroed `inter_amax`).
+        KernelLaunch::new(ctx.gpu, rt.kernels.build_buckets)
+            .grid([1, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(indices_dev)
+            .arg_ptr(weights_dev)
+            .arg_ptr(rt.active_exps())
+            .arg_ptr(rt.active_offsets())
+            .arg_ptr(rt.num_active())
+            .arg_ptr(rt.exp_counts())
+            .arg_ptr(rt.exp_toks())
+            .arg_ptr(rt.exp_slots())
+            .arg_ptr(rt.exp_wts())
+            .arg_ptr(if is_small_m {
+                DevicePtr::NULL
+            } else {
+                rt.pf_tiles()
+            })
+            .arg_ptr(if is_small_m {
+                rt.inter_amax()
+            } else {
+                DevicePtr::NULL
+            })
+            .arg_i32(rows as i32)
+            .arg_i32(max_tiles)
+            .arg_i32(zero_amax_picks)
+            .launch(stream)?;
+
+        // 2. QTIP routed expert GEMMs (`Had-64 -> W13 + SwiGLU -> W2` into pre-weighted slots).
+        let slot_out_bf16 = ctx.buffers.expert_down_out();
+        Self::launch_qtip_stages(
+            qtip,
+            &rt,
+            input,
+            rt.exp_toks(),
+            rt.exp_slots(),
+            rt.exp_wts(),
+            ctx.buffers.expert_gate_out(),
+            slot_out_bf16,
+            rows,
+            picks,
+            ctx.gpu,
+            stream,
+        )?;
+
+        // 3. Vectorized 8-slot BF16 reduction (`[rows, 8, 2048] -> output [rows, 2048]`).
+        KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
+            .grid([rows as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(slot_out_bf16)
+            .arg_ptr(output)
+            .arg_i32(rows as i32)
+            .launch(stream)?;
+        let stage_prof = crate::model::decode_stages::enabled();
+        if stage_prof {
+            spark_runtime::cublaslt::stage_timer::mark("qtip_routed", stream);
+        }
+
+        // 4. EP all-reduce (if multi-GPU EP) before adding shared expert so shared is not doubled.
+        if is_ep && let Some(comm) = ctx.comm {
+            if ctx.graph_capture {
+                comm.all_reduce(output.0, rows * h * 2)?;
+            } else {
+                comm.all_reduce_async(output.0, rows * h * 2, stream)?;
+            }
+        }
+
+        // 5. Shared expert + sigmoid gate blend (`output += sigmoid(dot(input, gate)) * shared`).
+        let has_shared =
+            ctx.config.shared_expert_intermediate_size > 0 && !shared_down_out.is_null();
+        if has_shared {
+            self.run_qtip_shared_expert(
+                input,
+                shared_gate_out,
+                shared_up_out,
+                shared_down_out,
+                rows,
+                ctx,
+                stream,
+            )?;
+            if self.weights.shared_expert_gate.weight.is_null() {
+                ops::residual_add(
+                    ctx.gpu,
+                    self.residual_add,
+                    output,
+                    shared_down_out,
+                    (rows * h) as u32,
+                    stream,
+                )?;
+            } else {
+                ops::moe_batched_blend(
+                    ctx.gpu,
+                    self.moe_batched_blend,
+                    output,
+                    shared_down_out,
+                    input,
+                    self.weights.shared_expert_gate.weight,
+                    h as u32,
+                    rows as u32,
+                    stream,
+                )?;
+            }
+            if stage_prof {
+                spark_runtime::cublaslt::stage_timer::mark("qtip_shared", stream);
+            }
+        }
+
+        if !QTIP_VERIFY_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "QWEN4_QTIP_DECODE_VERIFY_ENGAGED layer={} rows={rows} mode={} experts={} H={} I={} w13_bx2={} w2_bx2={}",
+                qtip.layer_idx,
+                if is_small_m { "small_m" } else { "pf64_8w" },
+                qtip.num_experts,
+                qtip.hidden_size,
+                qtip.inter_size,
+                qtip.w13_bits_x2,
+                qtip.w2_bits_x2,
+            );
+        }
+        Ok(())
+    }
+
+    /// Single-token (`M = 1`) decode entry point for `forward.rs` when `self.qtip_routed()` is active.
+    ///
+    /// Runs router GEMV + top-k softmax/sigmoid + QTIP routed MoE + shared expert + sigmoid blend.
+    /// Zero allocations, zero host syncs, 100% CUDA-graph-capturable.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if QTIP weights are absent or any kernel launch fails.
+    pub(crate) fn forward_qtip_decode(
+        &self,
+        input: DevicePtr,
+        output: DevicePtr,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let qtip = self
+            .qtip_routed()
+            .context("forward_qtip_decode called on a non-QTIP MoE layer")?;
+        let h = ctx.config.hidden_size as u32;
+        let num_experts = ctx.config.num_experts as u32;
+        let top_k = ctx.config.num_experts_per_tok as u32;
+        let router_in = self.router_input(input, 1, h, ctx, stream)?;
+        let gate_logits = ctx.buffers.gate_logits();
+        if let Some(ref nvfp4) = self.gate_nvfp4 {
+            ops::w4a16_gemv(
+                ctx.gpu,
+                self.w4a16_gemv,
+                router_in,
+                nvfp4,
+                gate_logits,
+                num_experts,
+                h,
+                stream,
+            )?;
+        } else {
+            ensure!(
+                !self.weights.gate.weight.is_null(),
+                "QTIP decode BF16 router weight is null"
+            );
+            ops::dense_gemv(
+                ctx.gpu,
+                self.dense_gemv,
+                router_in,
+                &self.weights.gate,
+                gate_logits,
+                num_experts,
+                h,
+                stream,
+            )?;
+        }
+        let indices_dev = ctx.buffers.scratch();
+        let weights_dev = indices_dev.offset(top_k as usize * 4);
+        if let Some(bias) = self.correction_bias_dev {
+            ops::moe_topk_sigmoid_batched(
+                ctx.gpu,
+                self.moe_topk_sigmoid_batched_k,
+                gate_logits,
+                bias,
+                indices_dev,
+                weights_dev,
+                num_experts,
+                top_k,
+                ctx.config.norm_topk_prob,
+                1.0,
+                1,
+                stream,
+            )?;
+        } else {
+            ops::moe_topk_softmax_batched(
+                ctx.gpu,
+                self.moe_topk_batched,
+                gate_logits,
+                indices_dev,
+                weights_dev,
+                num_experts,
+                top_k,
+                ctx.config.norm_topk_prob,
+                1,
+                stream,
+            )?;
+        }
+        let shared_gate_out = ctx.buffers.logits();
+        let shared_up_out = ctx.buffers.ssm_qkvz();
+        let shared_down_out = ctx.buffers.attn_output();
+        self.forward_qtip_routed_and_shared(
+            &qtip,
+            input,
+            indices_dev,
+            weights_dev,
+            shared_gate_out,
+            shared_up_out,
+            shared_down_out,
+            output,
+            1,
+            ctx,
+            stream,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen4_35b_qtip_routed_tensor_byte_math_is_exact() {
+        // W13 routed (`E=256, I=512, n_blks=32`):
+        // bits_x2=6 (3.0b): 256 * 32 * 128 * 12 * 16 = 201,326,592 B (192 MiB)
+        // bits_x2=7 (3.5b): 256 * 32 * 128 * 14 * 16 = 234,881,024 B (224 MiB)
+        assert_eq!(
+            qtip_w13_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_INTER, 6).unwrap(),
+            201_326_592
+        );
+        assert_eq!(
+            qtip_w13_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_INTER, 7).unwrap(),
+            234_881_024
+        );
+        assert_eq!(
+            qtip_w13_routed_rs_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_INTER).unwrap(),
+            524_288
+        );
+
+        // W2 routed (`E=256, H=2048, I=512, h_blks=64, g_down=32`):
+        // bits_x2=7 (3.5b): 256 * 64 * 32 * 14 * 16 = 117,440,512 B (112 MiB)
+        assert_eq!(
+            qtip_w2_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_HIDDEN, QTIP_QWEN4_INTER, 7)
+                .unwrap(),
+            117_440_512
+        );
+        assert_eq!(
+            qtip_w2_routed_rs_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_HIDDEN).unwrap(),
+            1_048_576
+        );
+
+        // Total 40-layer routed GPU footprint (32 layers W13=3.0b + 8 layers W13=3.5b, all 40 W2=3.5b):
+        let w13_total = 32 * (201_326_592usize + 524_288) + 8 * (234_881_024usize + 524_288);
+        let w2_total = 40 * (117_440_512usize + 1_048_576);
+        assert_eq!(w13_total + w2_total, 13_082_034_176);
+    }
+
+    #[test]
+    fn qtip_byte_math_rejects_invalid_bits_and_geometry() {
+        assert!(bits_x2_table_index(3).is_err());
+        assert!(bits_x2_table_index(8).is_err());
+        assert!(qtip_w13_routed_q_bytes(0, 512, 6).is_err());
+        assert!(qtip_w13_routed_q_bytes(256, 500, 6).is_err());
+        assert!(qtip_w2_routed_q_bytes(256, 2048, 48, 7).is_err());
+        assert!(qtip_w2_routed_q_bytes(256, 2000, 512, 7).is_err());
+    }
+
+    #[test]
+    fn scratch_layout_256b_aligned_for_m_1_16_64_8192() {
+        for rows in [1usize, 16, 64, QTIP_QWEN4_MAX_PREFILL_ROWS] {
+            let layout = QtipScratchLayout::compute(
+                rows,
+                QTIP_QWEN4_HIDDEN,
+                QTIP_QWEN4_INTER,
+                QTIP_QWEN4_EXPERTS,
+                QTIP_QWEN4_TOP_K,
+            )
+            .unwrap();
+            assert_eq!(layout.max_rows, rows);
+            assert_eq!(layout.max_picks, rows * QTIP_QWEN4_TOP_K);
+            assert_eq!(
+                layout.small_m_picks,
+                rows.min(QTIP_SMALL_M_MAX_ROWS) * QTIP_QWEN4_TOP_K
+            );
+            assert_eq!(
+                layout.max_pf_tiles,
+                (rows * QTIP_QWEN4_TOP_K) / QTIP_PF64_M_TILE + QTIP_QWEN4_EXPERTS
+            );
+            for off in [
+                layout.x_had_h2_off,
+                layout.x_had_sc_off,
+                layout.inter_f32_off,
+                layout.inter_amax_off,
+                layout.active_exps_off,
+                layout.active_offsets_off,
+                layout.num_active_off,
+                layout.exp_counts_off,
+                layout.exp_toks_off,
+                layout.exp_slots_off,
+                layout.exp_wts_off,
+                layout.pf_tiles_off,
+                layout.total_bytes,
+            ] {
+                assert_eq!(off % QTIP_ALIGN_BYTES, 0, "unaligned offset {off}");
+            }
+            assert!(layout.x_had_h2_off < layout.x_had_sc_off);
+            assert!(layout.x_had_sc_off < layout.inter_f32_off);
+            assert!(layout.inter_f32_off < layout.inter_amax_off);
+            assert!(layout.inter_amax_off < layout.active_exps_off);
+            assert!(layout.active_exps_off < layout.active_offsets_off);
+            assert!(layout.active_offsets_off < layout.num_active_off);
+            assert!(layout.num_active_off < layout.exp_counts_off);
+            assert!(layout.exp_counts_off < layout.exp_toks_off);
+            assert!(layout.exp_toks_off < layout.exp_slots_off);
+            assert!(layout.exp_slots_off < layout.exp_wts_off);
+            assert!(layout.exp_wts_off < layout.pf_tiles_off);
+            assert!(layout.pf_tiles_off < layout.total_bytes);
+        }
+
+        let full = QtipScratchLayout::compute(
+            QTIP_QWEN4_MAX_PREFILL_ROWS,
+            QTIP_QWEN4_HIDDEN,
+            QTIP_QWEN4_INTER,
+            QTIP_QWEN4_EXPERTS,
+            QTIP_QWEN4_TOP_K,
+        )
+        .unwrap();
+        assert!(
+            full.total_bytes < 36 * 1024 * 1024,
+            "expected < 36 MiB scratch, got {} B",
+            full.total_bytes
+        );
+    }
+
+    #[test]
+    fn small_m_tile_selection_and_paths() {
+        assert_eq!(small_m_tile_index(1), 0);
+        assert_eq!(small_m_tile_index(8), 0);
+        assert_eq!(small_m_tile_index(9), 1);
+        assert_eq!(small_m_tile_index(16), 1);
+        assert_eq!(small_m_tile_index(17), 1);
+        assert_eq!(small_m_tile_index(24), 1);
+        assert_eq!(small_m_tile_index(25), 1);
+        assert_eq!(small_m_tile_index(64), 1);
+
+        let dir = Path::new("/tmp/qtip_sidecar");
+        assert_eq!(
+            qtip_w13_file_path(dir),
+            PathBuf::from("/tmp/qtip_sidecar/q4_qtip_w13_optA_tp1.bin")
+        );
+        assert_eq!(
+            qtip_w2_file_path(dir),
+            PathBuf::from("/tmp/qtip_sidecar/q4_qtip_w2_353b_tp1.bin")
+        );
+    }
+
+    #[test]
+    fn parse_qtip_skip_layers_handles_indices_and_ranges() {
+        let mask = parse_qtip_skip_layers("0-3, 39").unwrap();
+        assert_eq!(mask, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 39));
+        assert_eq!(parse_qtip_skip_layers("").unwrap(), 0);
+        assert!(parse_qtip_skip_layers("40").is_err());
+        assert!(parse_qtip_skip_layers("5-3").is_err());
+    }
+}

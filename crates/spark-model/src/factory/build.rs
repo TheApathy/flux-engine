@@ -111,7 +111,7 @@ fn release_unused_qwen4_bf16_lm_head(
     has_nvfp4_lm_head: bool,
     gpu: &dyn GpuBackend,
 ) -> Result<(crate::weight_map::DenseWeight, usize)> {
-    if !has_nvfp4_lm_head {
+    if !has_nvfp4_lm_head || crate::model::qwen4_lm_head_1bit::enabled() {
         return Ok((lm_head, 0));
     }
     for key in [
@@ -1935,6 +1935,7 @@ pub fn build_model(
     {
         model.set_lm_head_int8_block32(int8_w);
     }
+    model.initialize_qwen4_lm_head_1bit()?;
     drop(model_state_receipt);
     startup_ledger::record(
         "model-state-pools",
@@ -2002,6 +2003,10 @@ pub fn build_model(
         {
             head.lm_head_shared_nvfp4_exact = Some(nvfp4);
             head.lm_head_exact_kernels = Some(exact_kernels);
+            head.install_hot_vocab_nvfp4_lm_head(model.gpu_backend())?;
+            if let Some(fp8) = model.dflash_lm_head_fp8() {
+                head.install_hot_vocab_fp8_lm_head(model.gpu_backend(), fp8)?;
+            }
         }
         model.set_dflash_proposer(std::sync::Arc::new(head))?;
         startup_ledger::record(

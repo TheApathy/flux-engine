@@ -5393,7 +5393,10 @@ def build_launch_plan(
                 for a in extra_args
             )
             if not explicit_cli_dflash_quant:
-                _set_dflash_default("DFLASH_QUANTIZATION", "nvfp4")
+                _set_dflash_default(
+                    "DFLASH_QUANTIZATION",
+                    "fp8" if kt == "qwen4-35b-a3b" else "nvfp4",
+                )
             _set_dflash_default("DFLASH_NOISE_ONLY", "1")
             _set_dflash_default("DISABLE_TREE_WY", "1")
             _set_dflash_default("MEMLEAN_DRAFTER_BF16", "1")

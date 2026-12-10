@@ -18,6 +18,8 @@
 //! error after the transaction staged target state poisons the model, and
 //! the sequence is retired with the error.
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::helpers::honor_eos_inside_thinking;
 use super::{ActiveSeq, Model, process_decode_logits, send_error, step_decode_only};
 use anyhow::{Context, Result, bail, ensure};
@@ -25,6 +27,61 @@ use spark_model::model::glm53::verify_policy_transaction::{
     PolicyAdvance, VerifyOutcome, VerifyPolicy,
 };
 use spark_runtime::gpu::DevicePtr;
+
+/// Minimum exact suffix match length (including the unfed `last_token`)
+/// required for the GLM-5.3 hybrid n-gram arbiter to pre-empt `DFlash2`.
+pub(super) const GLM53_NGRAM_MIN_MATCH: usize = 3;
+
+/// Minimum continuation length accepted by the partial-match n-gram fallback
+/// when an exact suffix match has fewer than the desired trailing tokens.
+const GLM53_NGRAM_MIN_DRAFTS: usize = 2;
+
+/// Maximum speculative drafts supported by GLM-5.3 verification (`M <= 8` rows).
+const GLM53_NGRAM_MAX_DRAFTS: usize = 7;
+
+/// Upper bound on backward suffix extension so degenerate all-equal histories
+/// exit in O(1) once a long match is found.
+const GLM53_NGRAM_MAX_MATCH: usize = 64;
+
+/// How many hybrid n-gram engagements between periodic info summary logs.
+const NGRAM_LOG_EVERY: u64 = 64;
+
+struct HybridNgramCounters {
+    hits: AtomicU64,
+    proposed: AtomicU64,
+    accepted: AtomicU64,
+    dflash_fallbacks: AtomicU64,
+}
+
+static HYBRID_NGRAM_COUNTERS: HybridNgramCounters = HybridNgramCounters {
+    hits: AtomicU64::new(0),
+    proposed: AtomicU64::new(0),
+    accepted: AtomicU64::new(0),
+    dflash_fallbacks: AtomicU64::new(0),
+};
+
+/// Whether the GLM-5.3 policy driver checks prompt/context n-gram lookup
+/// before calling `DFlash2::propose`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GlmNgramMode {
+    Disabled,
+    Enabled,
+}
+
+/// Which proposer produced the draft tokens verified by a GLM-5.3 step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum GlmProposalSource {
+    Dflash2,
+    Ngram { match_len: usize },
+}
+
+/// Exact suffix-match continuation extracted from the sequence's committed
+/// prompt + generated token history.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct NgramMatch {
+    pub drafts: Vec<u32>,
+    pub match_len: usize,
+}
 
 /// The token ids and sampler settings `step_decode_only` receives.
 pub(super) struct DecodeSettings<'a> {
@@ -35,6 +92,7 @@ pub(super) struct DecodeSettings<'a> {
     pub tool_call_end_token: Option<u32>,
     pub reflection_suppress_ids: &'a [u32],
     pub adaptive_sampling: bool,
+    pub ngram_mode: GlmNgramMode,
 }
 
 /// One scheduler step for the single active GLM sequence.
@@ -104,12 +162,18 @@ fn step_one(
     );
     // Drafts are proposed and verified within one step; nothing carries over.
     active[0].pending_drafts.clear();
-    let drafts = propose(model, &mut active[0], num_drafts, stream)?;
+    let (drafts, source) = propose(
+        model,
+        &mut active[0],
+        num_drafts,
+        settings.ngram_mode,
+        stream,
+    )?;
     if drafts.is_empty() {
         ordinary(model, active, cache_on_finish, settings);
         return Ok(());
     }
-    verify(model, active, &drafts, settings, stream)
+    verify(model, active, &drafts, source, settings, stream)
 }
 
 fn ordinary(
@@ -132,15 +196,134 @@ fn ordinary(
     );
 }
 
+fn token_allowed_by_mask(mask: &[i32], token: u32) -> bool {
+    let idx = token as usize;
+    let word = idx >> 5;
+    let bit = idx & 31;
+    mask.get(word)
+        .is_some_and(|&bits| (bits & (1i32 << bit)) != 0)
+}
+
+/// Find the longest exact `>= GLM53_NGRAM_MIN_MATCH`-gram suffix of the
+/// sequence's logical history `tokens ++ [last_token]` that occurs earlier in
+/// `tokens` with at least `requested` continuation tokens following it.
+///
+/// Ties in match length resolve to the most recent occurrence so iterative
+/// code edits, diffs, and repeated tool outputs prefer the freshest span.
+pub(super) fn lookup_ngram_drafts(
+    tokens: &[u32],
+    last_token: u32,
+    requested: usize,
+    vocab_size: usize,
+    grammar_mask: Option<&[i32]>,
+) -> Option<NgramMatch> {
+    let n = tokens.len();
+    if requested == 0 || n < GLM53_NGRAM_MIN_MATCH + requested {
+        return None;
+    }
+    let prev1 = tokens[n - 1];
+    let prev2 = tokens[n - 2];
+    let mut best_len = 0usize;
+    let mut best_end = 0usize;
+
+    for end in (GLM53_NGRAM_MIN_MATCH..=n - requested).rev() {
+        if tokens[end - 1] != last_token || tokens[end - 2] != prev1 || tokens[end - 3] != prev2 {
+            continue;
+        }
+        let candidate = &tokens[end..end + requested];
+        if candidate.iter().any(|&tok| (tok as usize) >= vocab_size) {
+            continue;
+        }
+        if let Some(mask) = grammar_mask
+            && !token_allowed_by_mask(mask, candidate[0])
+        {
+            continue;
+        }
+        let max_ext = end.min(GLM53_NGRAM_MAX_MATCH);
+        let mut match_len = GLM53_NGRAM_MIN_MATCH;
+        while match_len < max_ext && tokens[end - 1 - match_len] == tokens[n - match_len] {
+            match_len += 1;
+        }
+        if match_len > best_len {
+            best_len = match_len;
+            best_end = end;
+            if best_len == GLM53_NGRAM_MAX_MATCH {
+                break;
+            }
+        }
+    }
+
+    if best_len < GLM53_NGRAM_MIN_MATCH {
+        return None;
+    }
+    Some(NgramMatch {
+        drafts: tokens[best_end..best_end + requested].to_vec(),
+        match_len: best_len,
+    })
+}
+
+/// Effective N-gram draft target for a GLM-5.3 verify step.
+///
+/// Allows expanding N-gram lookups to full-7 (`7.min(remaining - 1).min(cap)`)
+/// when prefix-commit (or an explicit `ATLAS_GLM53_PREFIX_COMMIT_ROWS`) permits
+/// 7 rows, while always respecting `seq_len + 1 + n <= 2047`.
+fn ngram_target_drafts(requested: usize, remaining: usize, seq_len: usize) -> usize {
+    let prefix_commit_on = std::env::var("ATLAS_GLM53_PREFIX_COMMIT").as_deref() == Ok("1");
+    let explicit_rows = std::env::var("ATLAS_GLM53_PREFIX_COMMIT_ROWS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&rows| (1..=GLM53_NGRAM_MAX_DRAFTS).contains(&rows));
+    let prefix_commit_cap = explicit_rows.unwrap_or(GLM53_NGRAM_MAX_DRAFTS);
+
+    let allow_full7 = (prefix_commit_on || explicit_rows.is_some())
+        && prefix_commit_cap >= GLM53_NGRAM_MAX_DRAFTS;
+    let desired = if allow_full7 {
+        GLM53_NGRAM_MAX_DRAFTS
+    } else {
+        requested.min(prefix_commit_cap)
+    };
+    let budget_cap = remaining.saturating_sub(1);
+    let context_cap = spark_model::model::glm53::GLM53_DFLASH2_CONTEXT_CAPACITY
+        .saturating_sub(seq_len.saturating_add(1));
+    desired.min(budget_cap).min(context_cap)
+}
+
+/// Look up an exact suffix match for up to `max_drafts` continuation tokens,
+/// falling back safely down to `GLM53_NGRAM_MIN_DRAFTS` (2) when the history
+/// match has fewer than `max_drafts` trailing tokens.
+fn lookup_ngram_drafts_with_fallback(
+    tokens: &[u32],
+    last_token: u32,
+    max_drafts: usize,
+    vocab_size: usize,
+    grammar_mask: Option<&[i32]>,
+) -> Option<NgramMatch> {
+    if max_drafts == 0 {
+        return None;
+    }
+    if let Some(hit) = lookup_ngram_drafts(tokens, last_token, max_drafts, vocab_size, grammar_mask)
+    {
+        return Some(hit);
+    }
+    let min_drafts = GLM53_NGRAM_MIN_DRAFTS.min(max_drafts);
+    for len in (min_drafts..max_drafts).rev() {
+        if let Some(hit) = lookup_ngram_drafts(tokens, last_token, len, vocab_size, grammar_mask) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
 fn propose(
     model: &dyn Model,
     a: &mut ActiveSeq,
     requested: usize,
+    ngram_mode: GlmNgramMode,
     _stream: u64,
-) -> Result<Vec<u32>> {
+) -> Result<(Vec<u32>, GlmProposalSource)> {
     if a.remaining < 2 {
         // A one-token budget gains nothing from a draft.
-        return Ok(Vec::new());
+        return Ok((Vec::new(), GlmProposalSource::Dflash2));
     }
     ensure!(
         a.seq.tokens.len() == a.seq.seq_len && a.seq.kv_valid_tokens == a.seq.seq_len,
@@ -148,6 +331,23 @@ fn propose(
     );
     let mask = super::spec_step::mtp_grammar_mask_for(a);
     let last_token = a.last_token;
+    let ngram_requested = ngram_target_drafts(requested, a.remaining, a.seq.seq_len);
+    if ngram_mode == GlmNgramMode::Enabled
+        && let Some(hit) = lookup_ngram_drafts_with_fallback(
+            &a.seq.tokens,
+            last_token,
+            ngram_requested,
+            model.vocab_size(),
+            mask.as_deref(),
+        )
+    {
+        return Ok((
+            hit.drafts,
+            GlmProposalSource::Ngram {
+                match_len: hit.match_len,
+            },
+        ));
+    }
     super::proposal_lifecycle::propose_and_install(
         model,
         a,
@@ -161,13 +361,14 @@ fn propose(
         drafts.len() <= requested && drafts.iter().all(|&v| (v as usize) < model.vocab_size()),
         "GLM proposer returned an invalid extent or token"
     );
-    Ok(drafts)
+    Ok((drafts, GlmProposalSource::Dflash2))
 }
 
 fn verify(
     model: &dyn Model,
     active: &mut Vec<ActiveSeq>,
     drafts: &[u32],
+    source: GlmProposalSource,
     settings: &DecodeSettings<'_>,
     stream: u64,
 ) -> Result<()> {
@@ -202,9 +403,13 @@ fn verify(
         emitted.last() == Some(&a.last_token),
         "GLM committed verify disagrees with the ordinary emission"
     );
+    let metric_kind = match source {
+        GlmProposalSource::Dflash2 => "dflash",
+        GlmProposalSource::Ngram { .. } => "ngram",
+    };
     crate::metrics::SPEC_DECODE_VERIFY
         .with_label_values(&[
-            "dflash",
+            metric_kind,
             if accepted == drafts.len() {
                 "accept_all"
             } else {
@@ -214,9 +419,43 @@ fn verify(
         .inc();
     crate::metrics::compat_metrics::record_spec_decode(drafts.len() as u64, accepted as u64);
     crate::metrics::compat_metrics::set_kv_blocks_free(model.num_free_blocks());
+    match source {
+        GlmProposalSource::Ngram { match_len } => {
+            let hits = HYBRID_NGRAM_COUNTERS.hits.fetch_add(1, Ordering::Relaxed) + 1;
+            let proposed = HYBRID_NGRAM_COUNTERS
+                .proposed
+                .fetch_add(drafts.len() as u64, Ordering::Relaxed)
+                + drafts.len() as u64;
+            let total_accepted = HYBRID_NGRAM_COUNTERS
+                .accepted
+                .fetch_add(accepted as u64, Ordering::Relaxed)
+                + accepted as u64;
+            if hits == 1 || hits.is_multiple_of(NGRAM_LOG_EVERY) {
+                let dflash_fallbacks = HYBRID_NGRAM_COUNTERS
+                    .dflash_fallbacks
+                    .load(Ordering::Relaxed);
+                tracing::info!(
+                    ngram_hits = hits,
+                    dflash_fallbacks,
+                    ngram_proposed = proposed,
+                    ngram_accepted = total_accepted,
+                    ngram_accept_rate = total_accepted as f64 / proposed.max(1) as f64,
+                    match_len,
+                    "GLM hybrid n-gram arbiter progress"
+                );
+            }
+        }
+        GlmProposalSource::Dflash2 if settings.ngram_mode == GlmNgramMode::Enabled => {
+            HYBRID_NGRAM_COUNTERS
+                .dflash_fallbacks
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        GlmProposalSource::Dflash2 => {}
+    }
     tracing::debug!(
         start,
         end = a.seq.seq_len,
+        source = metric_kind,
         proposed = drafts.len(),
         accepted,
         output_tokens_added = a.output_tokens.len().saturating_sub(before_output),
@@ -298,3 +537,7 @@ impl VerifyPolicy for OrdinaryDecodePolicy<'_, '_> {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "glm53_policy_driver_tests.rs"]
+mod tests;

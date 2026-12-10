@@ -4,8 +4,12 @@ mod attention_arms;
 mod attn_sliding_window;
 mod dense_dedup;
 mod dense_fp8;
+#[path = "fq4_moe.rs"]
+pub(crate) mod fq4_moe;
 mod linear_attn_arms;
 mod mxfp8_release;
+#[path = "qtip_moe.rs"]
+pub(crate) mod qtip_moe;
 mod tq_plus_weight_rotation;
 
 use anyhow::{Context, Result};
@@ -183,6 +187,51 @@ pub(super) fn load_layers(
         skip
     };
 
+    let fq4_moe_dir = if config.is_qwen4_exp() && config.weight_prefix != "mtp" {
+        crate::layers::moe::fq4_backend::fq4_moe_dir_from_env()
+    } else {
+        None
+    };
+    let qtip_moe_dir = if config.is_qwen4_exp() && config.weight_prefix != "mtp" {
+        crate::layers::moe::qtip_backend::qtip_moe_dir_from_env()
+    } else {
+        None
+    };
+    anyhow::ensure!(
+        !(fq4_moe_dir.is_some() && qtip_moe_dir.is_some()),
+        "cannot enable both {} and {} simultaneously",
+        crate::layers::moe::fq4_backend::FQ4_MOE_DIR_ENV,
+        crate::layers::moe::qtip_backend::QTIP_MOE_DIR_ENV,
+    );
+    if let Some(ref dir) = fq4_moe_dir {
+        tracing::info!(
+            "QWEN4_FQ4_MOE_SIDECAR enabled via {}: {}",
+            crate::layers::moe::fq4_backend::FQ4_MOE_DIR_ENV,
+            dir.display(),
+        );
+    }
+    let qtip_skip_mask = if qtip_moe_dir.is_some() {
+        crate::layers::moe::qtip_backend::qtip_skip_layers_mask_from_env()?
+    } else {
+        0
+    };
+    if let Some(ref dir) = qtip_moe_dir {
+        anyhow::ensure!(
+            crate::layers::moe::qtip_backend::qtip_sidecar_files_present(dir),
+            "{}={} is missing {} or {}",
+            crate::layers::moe::qtip_backend::QTIP_MOE_DIR_ENV,
+            dir.display(),
+            crate::layers::moe::qtip_backend::QTIP_W13_FILENAME,
+            crate::layers::moe::qtip_backend::QTIP_W2_FILENAME,
+        );
+        tracing::info!(
+            "QWEN4_QTIP_MOE_SIDECAR enabled via {}: {} (nvfp4_skip_layers={})",
+            crate::layers::moe::qtip_backend::QTIP_MOE_DIR_ENV,
+            dir.display(),
+            qtip_skip_mask.count_ones(),
+        );
+    }
+
     for (i, lt) in layer_types.iter().enumerate() {
         let lp = config.layer_prefix(i);
         let (input_norm, post_attn_norm) = if config.is_qwen4_exp() {
@@ -213,8 +262,31 @@ pub(super) fn load_layers(
         // AND skips set_fp8_experts so forward dispatch falls through to the
         // NVFP4 path.
         let force_nvfp4_moe = std::env::var("ATLAS_FORCE_NVFP4_MOE").ok().as_deref() == Some("1");
-        let skip_nvfp4_experts = native_fp8 && !force_nvfp4_moe;
-        if skip_nvfp4_experts {
+        let use_fq4_layer = fq4_moe_dir.as_ref().is_some_and(|dir| {
+            crate::layers::moe::fq4_backend::fq4_layer_file_path(dir, i).is_file()
+        });
+        let qtip_decode_only = crate::layers::moe::qtip_backend::qtip_decode_only_enabled();
+        let use_qtip_layer =
+            qtip_moe_dir.is_some() && (i >= 64 || (qtip_skip_mask & (1u64 << i)) == 0);
+        let use_native_fp8_experts =
+            native_fp8 && !force_nvfp4_moe && !use_fq4_layer && !use_qtip_layer;
+        let skip_nvfp4_experts =
+            use_native_fp8_experts || use_fq4_layer || (use_qtip_layer && !qtip_decode_only);
+        if use_qtip_layer {
+            if qtip_decode_only {
+                tracing::info!(
+                    "Layer {i:02}: dual-resident NVFP4 prefill + QTIP Had-64 3.25-bpw decode/verify active"
+                );
+            } else {
+                tracing::info!(
+                    "Layer {i:02}: skipping NVFP4 routed experts (QTIP Had-64 3.25-bpw sidecar active)"
+                );
+            }
+        } else if use_fq4_layer {
+            tracing::info!(
+                "Layer {i:02}: skipping NVFP4 routed experts (FluxQuant-4 3.25-bpw sidecar active)"
+            );
+        } else if use_native_fp8_experts {
             tracing::info!(
                 "FP8: skipping NVFP4 routed experts (FP8 fused MoE batch1/2/3 handles all dispatch)"
             );
@@ -316,7 +388,10 @@ pub(super) fn load_layers(
         }
         let mut moe_layer =
             MoeLayer::new(moe_weights, config.num_experts, gate_nvfp4, gpu, config)?;
-        if let Some(groups) = store.routed_original_groups(&lp) {
+        if !use_fq4_layer
+            && (!use_qtip_layer || qtip_decode_only)
+            && let Some(groups) = store.routed_original_groups(&lp)
+        {
             moe_layer.attach_routed_original_groups(groups)?;
         }
         // ATLAS_QWEN4_DENSE_DEDUP=1: the NVFP4 router and shared expert are
@@ -349,17 +424,34 @@ pub(super) fn load_layers(
         // With native FP8, the FP8 fused MoE kernel handles both prefill and decode.
         // Skip transposition and predequant (saves ~30 GB + CPU time for 122B EP=2).
         // ATLAS_FORCE_NVFP4_MOE=1 inverts: do the prep so NVFP4 path is usable.
-        if (!native_fp8 || force_nvfp4_moe) && !skip_moe_transpose {
+        if !skip_nvfp4_experts && !skip_moe_transpose {
             moe_layer.transpose_for_prefill(gpu, config)?;
         }
-        if !native_fp8 || force_nvfp4_moe {
+        if !skip_nvfp4_experts {
             moe_layer.predequant_for_prefill(gpu, config, stream)?;
         }
 
+        if use_fq4_layer && let Some(ref dir) = fq4_moe_dir {
+            let fq4_experts = fq4_moe::load_qwen4_fq4_layer(dir, i, config, gpu)
+                .with_context(|| format!("Layer {i}: failed to load Qwen4 FQ4 sidecar MoE"))?;
+            moe_layer
+                .attach_fq4_routed(fq4_experts)
+                .with_context(|| format!("Layer {i}: failed to attach Qwen4 FQ4 routed experts"))?;
+        }
+        if use_qtip_layer && let Some(ref dir) = qtip_moe_dir {
+            let qtip_experts = qtip_moe::load_qwen4_qtip_layer(dir, i, config, gpu)
+                .with_context(|| format!("Layer {i}: failed to load Qwen4 QTIP sidecar MoE"))?;
+            moe_layer
+                .attach_qtip_routed(qtip_experts)
+                .with_context(|| {
+                    format!("Layer {i}: failed to attach Qwen4 QTIP routed experts")
+                })?;
+        }
+
         // Native FP8 MoE: load FP8 expert weights for decode/prefill.
-        // Because `skip_nvfp4_experts` skipped loading NVFP4 routed experts,
+        // Because `use_native_fp8_experts` skipped loading NVFP4 routed experts,
         // no NVFP4 fallback exists and every failure here must fail closed.
-        if skip_nvfp4_experts {
+        if use_native_fp8_experts {
             let fp8_experts =
                 load_moe_qwen35_fp8_experts(store, &lp, config.num_experts, gpu, config)
                     .with_context(|| format!("Layer {i}: failed to load native FP8 MoE experts"))?;

@@ -166,6 +166,10 @@ pub struct Glm53HyperKernels {
     post: KernelHandle,
     mean: KernelHandle,
     norm: KernelHandle,
+    pre_mixed: Option<KernelHandle>,
+    pre_mixed2: Option<KernelHandle>,
+    mix_rms: Option<KernelHandle>,
+    post_prompt: Option<KernelHandle>,
 }
 
 impl Glm53HyperKernels {
@@ -183,6 +187,18 @@ impl Glm53HyperKernels {
             post: gpu.kernel("glm53_hyper", "atlas_glm53_hc_post")?,
             mean: gpu.kernel("glm53_hyper", "atlas_glm53_hc_mean")?,
             norm: gpu.kernel("glm53_hyper", "atlas_glm53_rms_norm")?,
+            pre_mixed: gpu
+                .kernel("glm53_prompt_glue", "atlas_glm53_hc_pre_mixed")
+                .ok(),
+            pre_mixed2: gpu
+                .kernel("glm53_prompt_glue", "atlas_glm53_hc_pre_mixed2")
+                .ok(),
+            mix_rms: gpu
+                .kernel("glm53_prompt_glue", "atlas_glm53_hc_mix_rms")
+                .ok(),
+            post_prompt: gpu
+                .kernel("glm53_prompt_glue", "atlas_glm53_hc_post_prompt")
+                .ok(),
         })
     }
 
@@ -304,7 +320,9 @@ impl Glm53HyperKernels {
         if hc_post_prompt_active(plan.tokens)? {
             // Same fold, same fmaf order, same single rounding; 2D grid + float4
             // so the memory-bound fold is not pinned to one block per SM.
-            let kernel = gpu.kernel("glm53_prompt_glue", "atlas_glm53_hc_post_prompt")?;
+            let kernel = self
+                .post_prompt
+                .context("glm53_prompt_glue/atlas_glm53_hc_post_prompt kernel not loaded")?;
             return KernelLaunch::new(gpu, kernel)
                 .grid([HIDDEN / (THREADS * 4), plan.tokens, 1])
                 .block([THREADS, 1, 1])
@@ -478,7 +496,9 @@ impl Glm53HyperKernels {
                 buffers.mixed_f32.bytes >= mixed_bytes + usize::try_from(plan.tokens)? * 4,
                 "GLM hc_mix scratch too small"
             );
-            let mix = gpu.kernel("glm53_prompt_glue", "atlas_glm53_hc_mix_rms")?;
+            let mix = self
+                .mix_rms
+                .context("glm53_prompt_glue/atlas_glm53_hc_mix_rms kernel not loaded")?;
             KernelLaunch::new(gpu, mix)
                 .grid([plan.tokens.div_ceil(4), 1, 1])
                 .block([THREADS, 1, 1])
@@ -491,7 +511,9 @@ impl Glm53HyperKernels {
                 .arg_u32(HC)
                 .arg_f32(NORM_EPS)
                 .launch(stream)?;
-            let kernel = gpu.kernel("glm53_prompt_glue", "atlas_glm53_hc_pre_mixed2")?;
+            let kernel = self
+                .pre_mixed2
+                .context("glm53_prompt_glue/atlas_glm53_hc_pre_mixed2 kernel not loaded")?;
             return KernelLaunch::new(gpu, kernel)
                 .grid([plan.tokens, 1, 1])
                 .block([THREADS, 1, 1])
@@ -521,7 +543,9 @@ impl Glm53HyperKernels {
                 stream,
             )?;
         }
-        let kernel = gpu.kernel("glm53_prompt_glue", "atlas_glm53_hc_pre_mixed")?;
+        let kernel = self
+            .pre_mixed
+            .context("glm53_prompt_glue/atlas_glm53_hc_pre_mixed kernel not loaded")?;
         KernelLaunch::new(gpu, kernel)
             .grid([plan.tokens, 1, 1])
             .block([THREADS, 1, 1])

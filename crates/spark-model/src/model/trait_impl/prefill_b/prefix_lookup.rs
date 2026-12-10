@@ -5,12 +5,39 @@
 
 #![allow(unused_imports, dead_code, clippy::too_many_arguments)]
 
+use std::sync::OnceLock;
+
 use anyhow::Result;
 use spark_runtime::kv_cache::PagedKvCache;
 
 use super::super::super::block_mgmt::reuse_prefix_match_disk_ids;
 use super::super::super::types::TransformerModel;
 use crate::traits::SequenceState;
+
+/// When `ATLAS_MARCONI_EXACT_ONLY=1`, hybrid SSM prefix caching serves only
+/// exact full-prompt leaf-logits replays (`matched == total`) and falls back to
+/// clean full prefill on partial prefix matches (`matched < total`).
+#[inline]
+#[must_use]
+fn marconi_exact_only_enabled() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| {
+        std::env::var("ATLAS_MARCONI_EXACT_ONLY")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON" | "yes"))
+    })
+}
+
+#[inline]
+#[must_use]
+const fn should_bypass_partial_marconi(
+    exact_only: bool,
+    has_ssm: bool,
+    exact_leaf_reusable: bool,
+    matched_tokens: usize,
+) -> bool {
+    exact_only && has_ssm && !exact_leaf_reusable && matched_tokens > 0
+}
 
 /// Which SSM snapshot a rank restores after [`agree_restore`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +185,16 @@ impl TransformerModel {
                             .leaf_logits_cache
                             .matches(snap_id, tokens, seq.session_hash)
                 });
+            if should_bypass_partial_marconi(
+                marconi_exact_only_enabled(),
+                has_ssm,
+                exact_leaf_reusable,
+                prefix_match.matched_tokens,
+            ) {
+                self.prefix_cache
+                    .release_matched(tokens, bs, prefix_match.matched_tokens);
+                prefix_match = spark_runtime::prefix_cache::PrefixMatch::empty();
+            }
             // When a warm replay of an identical multi-block prompt hits its own
             // leaf SSM snapshot (`snap_tok == total`), `should_restore_ssm_snapshot`
             // forbids restoring at `total` (which would leave 0 tokens to emit
@@ -440,5 +477,22 @@ mod qsa_prefix_tests {
         assert_eq!(short_hit.matched_tokens, 64);
         assert_eq!(short_hit.matched_blocks, turn1_blocks);
         cache.release_matched(&prompt_turn2, bs, short_hit.matched_tokens);
+    }
+
+    #[test]
+    fn marconi_exact_only_preserves_exact_leaf_replay_and_bypasses_partial() {
+        assert!(!super::should_bypass_partial_marconi(
+            false, true, false, 1024
+        ));
+        assert!(!super::should_bypass_partial_marconi(
+            true, false, false, 1024
+        ));
+        assert!(!super::should_bypass_partial_marconi(
+            true, true, true, 8192
+        ));
+        assert!(!super::should_bypass_partial_marconi(true, true, false, 0));
+        assert!(super::should_bypass_partial_marconi(
+            true, true, false, 1024
+        ));
     }
 }

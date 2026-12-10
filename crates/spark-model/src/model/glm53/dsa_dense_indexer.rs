@@ -65,6 +65,38 @@ impl Glm53DsaDenseIndexerPlan {
         })
     }
 
+    /// Checked full-coverage plan for `M = 2..=8` batched exact verify: when
+    /// `position + rows <= SELECTED` (2051), every causally visible token is
+    /// covered densely by top-512 pools + 3-slot tail, so indexer query work
+    /// (`indexer_q_b` + `F32IndexProjection`) is dead and safely omitted while
+    /// persistent index keys, gates, pools, and tails remain computed.
+    pub(super) fn for_exact_verify_batched(
+        rows: u32,
+        position: u32,
+        capacity: u32,
+    ) -> Result<Self> {
+        ensure!(
+            (2..=8).contains(&rows),
+            "GLM DSA exact-verify batched rows must be 2..=8"
+        );
+        ensure!(
+            (1..=GLM53_DSA_ABSOLUTE_POSITIONS).contains(&capacity),
+            "GLM DSA exact-verify capacity is outside the absolute position space"
+        );
+        let end = position
+            .checked_add(rows)
+            .context("GLM DSA exact-verify position overflow")?;
+        ensure!(
+            end <= capacity,
+            "GLM DSA exact-verify chunk exceeds capacity"
+        );
+        let dense = end <= SELECTED;
+        Ok(Self {
+            dense,
+            requested: dense,
+        })
+    }
+
     pub(super) fn dense_full_coverage(self) -> bool {
         self.dense
     }

@@ -537,6 +537,13 @@ impl Qwen3AttentionLayer {
 
         spark_runtime::cublaslt::stage_timer::mark("qkv_kvw", stream);
         let inv_sqrt_d = self.effective_attn_scale(hd);
+        let max_seq_len_host = if ctx.graph_capture {
+            // Never bake a capture-time host sequence length into a retained
+            // C=1 QSA dense-prefix CUDA graph; match `decode_inner.rs`.
+            0
+        } else {
+            (seq_len + num_tokens) as u32
+        };
         let fused_dense_gate = self.run_paged_decode_with_gate(
             ctx.gpu,
             qkv,
@@ -556,7 +563,7 @@ impl Qwen3AttentionLayer {
             DevicePtr::NULL,
             DevicePtr::NULL,
             0,
-            (seq_len + num_tokens) as u32,
+            max_seq_len_host,
             self.gated
                 .then(|| (qkv.offset(q_dim as usize * 2), qkv_row_stride_elems)),
             stream,

@@ -331,6 +331,38 @@ pub fn fp8_gemm_dflash_rowscale(
         .launch(stream)
 }
 
+/// Coalesced-K Blackwell Tensor Core FP8 E4M3 row-scaled GEMM (`w4a16` module):
+/// `fp8_gemm_coalesced_{m16,m32,m64,m128}(A, B, row_scale, C, M, N, K)`.
+///
+/// Grid: `(ceil(N/128), ceil(M/tile_m), 1)`, Block: `(512, 1, 1)`.
+/// Caller ensures `k > 0 && k % 64 == 0`, `input % 16 == 0`, `weight % 16 == 0`,
+/// `row_scale % 4 == 0`, and `output % 2 == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn fp8_gemm_coalesced_rowscale(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    tile_m: u32,
+    input: DevicePtr,
+    weight: &Fp8DenseWeight,
+    output: DevicePtr,
+    m: u32,
+    n: u32,
+    k: u32,
+    stream: u64,
+) -> Result<()> {
+    KernelLaunch::new(gpu, kernel)
+        .grid([div_ceil(n, 128), div_ceil(m, tile_m), 1])
+        .block([512, 1, 1])
+        .arg_ptr(input)
+        .arg_ptr(weight.weight)
+        .arg_ptr(weight.row_scale)
+        .arg_ptr(output)
+        .arg_u32(m)
+        .arg_u32(n)
+        .arg_u32(k)
+        .launch(stream)
+}
+
 /// W8A16 GEMV (M=1): C = A @ dequant_lut(B_fp8) * row_scale for FP8 E4M3 weights.
 ///
 /// A: `[1, K]` BF16, B: `[N, K]` FP8 E4M3 bytes, row_scale: `[N]` f32, C: `[1, N]` BF16.

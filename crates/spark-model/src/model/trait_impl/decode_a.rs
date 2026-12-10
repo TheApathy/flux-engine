@@ -435,6 +435,17 @@ impl TransformerModel {
         let final_input = self
             .qwen4_final_hidden(hidden, residual, stream)?
             .unwrap_or(hidden);
+        if self.qwen4_final_mixer.is_some()
+            && let Some(hc4_save) = self.dflash_hc4_save
+            && self.dflash_hidden_save_rows >= 1
+        {
+            self.gpu.copy_d2d_async(
+                residual,
+                hc4_save,
+                self.config.residual_width() * 2,
+                stream,
+            )?;
+        }
         self.final_norm_rows(final_input, normed, 1, stream)?;
         self.capture_k1_stage("final_norm", normed, 1, self.config.hidden_size * 2, stream)?;
 

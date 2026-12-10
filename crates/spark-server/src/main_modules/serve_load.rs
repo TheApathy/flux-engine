@@ -318,12 +318,16 @@ pub(crate) fn load_model(
             None
         };
     let is_glm53_exl3 = glm53_exl3_files.is_some();
+    let is_glm53_fq4_ckpt = config.model_type == "glm5_next"
+        && !is_glm53_exl3
+        && std::env::var_os("ATLAS_GLM53_GGUF_DIR").is_none()
+        && spark_model::weight_loader::glm53_fq4::is_glm53_fq4_checkpoint(&model_dir);
     // GLM-5.3 speculates only through its own DFlash2 drafter and policy
-    // verifier (EXL3 checkpoint, `--dflash --dflash-gamma 8`); the generic
+    // verifier (EXL3 or FQ4 checkpoint, `--dflash --dflash-gamma 8`); the generic
     // MTP/DFlash proposers never run against a GLM target.
     let glm_dflash_max_drafts = serve_phases::resolve_glm_dflash(
         &config.model_type,
-        is_glm53_exl3,
+        is_glm53_exl3 || is_glm53_fq4_ckpt,
         args.dflash,
         args.speculative,
         args.dflash_gamma,
@@ -337,8 +341,10 @@ pub(crate) fn load_model(
             ddtree_budget: args.ddtree_budget,
             has_donor_model: args.dflash_donor_model.is_some(),
             mtp_gate: args.mtp_gate.as_deref(),
+            ngram_arbiter: args.ngram_speculative,
         },
     )?;
+    let glm_dflash_ngram = glm_dflash_max_drafts.is_some() && args.ngram_speculative;
 
     let context_extension = super::context_extension::apply_context_extension(
         &mut config,
@@ -464,7 +470,11 @@ pub(crate) fn load_model(
     // (model_type, hidden_size); a wildcard build contains both, so pick the
     // one matching the physical source rather than whichever sorts first.
     let ptx_set = if config.model_type == "glm5_next" {
-        let required_quant = if is_glm53_exl3 { "exl3" } else { "iq3" };
+        let required_quant = if is_glm53_exl3 || is_glm53_fq4_ckpt {
+            "exl3"
+        } else {
+            "iq3"
+        };
         if ptx_set.target.quant == required_quant {
             ptx_set
         } else {
@@ -709,10 +719,19 @@ pub(crate) fn load_model(
     } else {
         None
     };
+    let glm53_fq4 = config.model_type == "glm5_next"
+        && glm53_exl3.is_none()
+        && spark_model::weight_loader::glm53_fq4::is_glm53_fq4_checkpoint(&model_dir);
+    if glm53_fq4 {
+        let physical_vocab = spark_runtime::weights::gguf::GLM53_GGUF_VOCAB_SIZE;
+        if config.vocab_size != physical_vocab {
+            config.vocab_size = physical_vocab;
+        }
+    }
     let glm53_gguf: Option<(
         spark_runtime::weights::gguf::Glm53QuantProfile,
         spark_runtime::weights::gguf::GgufDeviceStore,
-    )> = if config.model_type == "glm5_next" && glm53_exl3.is_none() {
+    )> = if config.model_type == "glm5_next" && glm53_exl3.is_none() && !glm53_fq4 {
         let profile = spark_runtime::weights::gguf::Glm53QuantProfile::UdIq2Xxs;
         // The GGUF payload does not have to sit beside config.json: search an
         // explicit ATLAS_GLM53_GGUF_DIR, the profile subdirectory, then the
@@ -751,7 +770,7 @@ pub(crate) fn load_model(
     } else {
         None
     };
-    let has_glm53_target_store = glm53_exl3.is_some() || glm53_gguf.is_some();
+    let has_glm53_target_store = glm53_exl3.is_some() || glm53_gguf.is_some() || glm53_fq4;
     // Overlap pure-CPU DFlash drafter resolution + BF16 finiteness attestation
     // (~2.3s on Flash-Next DFlash2) with loading the 40 target shards.
     let dflash_prep_handle = if !has_glm53_target_store {
@@ -972,9 +991,16 @@ pub(crate) fn load_model(
         // placeholder, so the safetensors heuristic would warn about an
         // unrecognized quant_method and a runtime BF16->NVFP4 fallback that
         // never happens.
+        let glm53_quant_label = if glm53_exl3.is_some() {
+            "exl3".to_string()
+        } else if glm53_fq4 {
+            spark_model::weight_loader::glm53_fq4::glm53_fq4_manifest_format(&model_dir)
+                .unwrap_or_else(|| "glm53-fq4".to_string())
+        } else {
+            "gguf".to_string()
+        };
         tracing::info!(
-            "Quantization format: {} (GLM-5.3 target store, weights served as stored; no runtime NVFP4 quantization)",
-            if glm53_exl3.is_some() { "exl3" } else { "gguf" },
+            "Quantization format: {glm53_quant_label} (GLM-5.3 target store, weights served as stored; no runtime NVFP4 quantization)",
         );
     } else {
         let quant_format = spark_model::quant_format::detect_quant_format(&config, &store);
@@ -1070,7 +1096,7 @@ pub(crate) fn load_model(
     crate::recipe_contract::resolved::check_kv(&effective_kv_dtype_str)?;
     // GLM-5.3's DFlash2 drafter is owned by the GLM model (installed by its
     // factory below), not by the generic DFlash builder.
-    let glm53_dflash2_dir = if is_glm53_exl3 && args.dflash {
+    let glm53_dflash2_dir = if (is_glm53_exl3 || glm53_fq4) && args.dflash {
         Some(serve_phases::resolve_dflash_drafter_dir(&args, &ptx_set)?)
     } else {
         None
@@ -1147,9 +1173,42 @@ pub(crate) fn load_model(
             glm53_dflash2_dir.as_deref(),
         )
         .context("building the GLM-5.3 EXL3 model")?
+    } else if glm53_fq4 {
+        spark_model::weight_loader::glm53_fq4::build_glm53_fq4_model_with_dflash2(
+            &model_dir,
+            gpu,
+            args.max_seq_len,
+            glm53_dflash2_dir.as_deref(),
+        )
+        .context("building the GLM-5.3 FluxQuant-4 (288/288 experts) model")?
     } else if let Some((profile, gguf_store)) = glm53_gguf {
         spark_model::factory::build_glm53_model(profile, &config, gguf_store, gpu, args.max_seq_len)
             .context("building the GLM-5.3 model")?
+    } else if config.model_type == "deepseek_v41" {
+        if args.max_batch_size > 1 {
+            tracing::warn!(
+                "DeepSeek-V4.1 serves ONE live sequence (model-wide compressed-KV caches); \
+                 --max-batch-size {} is ignored",
+                args.max_batch_size
+            );
+        }
+        let dsv41_dir = std::env::var_os("ATLAS_DSV41_MODEL_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| model_dir.clone());
+        let max_chunk = std::env::var("ATLAS_DSV41_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(512);
+        let dsv41_model = spark_model::model::dsv41::Dsv41Model::new(
+            &config,
+            &store,
+            gpu,
+            &dsv41_dir,
+            args.max_seq_len,
+            max_chunk,
+        )
+        .context("building the DeepSeek-V4.1 model")?;
+        Box::new(dsv41_model)
     } else {
         serve_phases::build_model(
             &args,
@@ -1192,7 +1251,7 @@ pub(crate) fn load_model(
              pure-attention and qwen4_exp models fail closed"
         );
     }
-    if args.ngram_speculative && !model.supports_ngram_speculative() {
+    if !glm_dflash_ngram && args.ngram_speculative && !model.supports_ngram_speculative() {
         anyhow::bail!(
             "--ngram-speculative was requested, but this backend has no qualified K=2 \
              verify/checkpoint contract"
@@ -1370,8 +1429,8 @@ pub(crate) fn load_model(
     if let Some(limit) = glm_dflash_max_drafts {
         tracing::info!(
             "GLM DFlash2 speculative decoding: ENABLED (block=8, verify_drafts={limit}, \
-             window=2048 checkpoint-pinned, context_capture_capacity={} tokens, \
-             max_sequence={} tokens, drafter installed)",
+             ngram_arbiter={glm_dflash_ngram}, window=2048 checkpoint-pinned, \
+             context_capture_capacity={} tokens, max_sequence={} tokens, drafter installed)",
             spark_model::model::glm53::GLM53_DFLASH2_CONTEXT_CAPACITY,
             spark_model::model::glm53::GLM53_DFLASH2_MAX_SEQUENCE_TOKENS,
         );

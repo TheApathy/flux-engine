@@ -799,30 +799,44 @@ pub fn step_verify_dflash(
     let thinking_entry = a.inside_thinking;
     let emitted_before = a.output_tokens.len();
     let proposer_is_dflash_frame = model.proposer_is_dflash();
-    let record_settled = |a: &ActiveSeq,
-                          verified_rows: usize,
-                          accepted: usize,
-                          consumed_rows: usize,
-                          terminal: bool| {
-        if proposer_is_dflash_frame {
-            super::dflash_gamma_downshift::record_settled(
-                a.depth_controller_key(),
-                drafts.len(),
-                accepted,
+    let record_settled =
+        |a: &ActiveSeq,
+         verified_rows: usize,
+         accepted: usize,
+         consumed_rows: usize,
+         terminal: bool,
+         dual_sam_settled: super::mtp_step::DualSamSettledFrame| {
+            if proposer_is_dflash_frame {
+                match dual_sam_settled {
+                    super::mtp_step::DualSamSettledFrame::None => {
+                        super::dflash_gamma_downshift::record_settled(
+                            a.depth_controller_key(),
+                            drafts.len(),
+                            accepted,
+                        );
+                    }
+                    super::mtp_step::DualSamSettledFrame::Chained { dflash_len } => {
+                        super::dflash_gamma_downshift::record_settled(
+                            a.depth_controller_key(),
+                            dflash_len,
+                            accepted.min(dflash_len),
+                        );
+                    }
+                    super::mtp_step::DualSamSettledFrame::Preempted => {}
+                }
+            }
+            super::spec_accept_log::record_settled_frame(
+                &super::spec_accept_log::CommittedFrameReceipt {
+                    verified_rows,
+                    drafted: drafts.len(),
+                    thinking_entry,
+                    consumed_rows,
+                    accepted,
+                    emitted: a.output_tokens.len().saturating_sub(emitted_before),
+                    terminal,
+                },
             );
-        }
-        super::spec_accept_log::record_settled_frame(
-            &super::spec_accept_log::CommittedFrameReceipt {
-                verified_rows,
-                drafted: drafts.len(),
-                thinking_entry,
-                consumed_rows,
-                accepted,
-                emitted: a.output_tokens.len().saturating_sub(emitted_before),
-                terminal,
-            },
-        );
-    };
+        };
     let sampled = a.pending_dflash_sampled_proposal.take();
     if model.dflash_draft_sample_method()
         == spark_model::dflash_sampling::DflashDraftSampleMethod::Probabilistic
@@ -869,6 +883,7 @@ pub fn step_verify_dflash(
         Ok(result) => result,
         Err(error) => {
             tracing::error!("DFlash pre-verify capacity guard rejected the step: {error:#}");
+            super::mtp_step::clear_dual_sam_frame_marker(a);
             proposal_lifecycle::clear_seq(a);
             return;
         }
@@ -1962,6 +1977,7 @@ pub fn step_verify_dflash(
         DraftOrigin::SelfContext => crate::rest_store::self_context::record_accepted(num_accepted),
         DraftOrigin::Proposer => {}
     }
+    let dual_sam_settled = super::mtp_step::settle_dual_sam_after_verify(a, num_accepted);
 
     // Commit geometry is needed by both ordinary completion and the terminal
     // exits inside the emission walk below.
@@ -2025,7 +2041,14 @@ pub fn step_verify_dflash(
                 }
                 fail_speculative_step(a, "terminal policy verify commit", &e);
             } else {
-                record_settled(a, k_verify, num_accepted, t.consumed_rows, true);
+                record_settled(
+                    a,
+                    k_verify,
+                    num_accepted,
+                    t.consumed_rows,
+                    true,
+                    dual_sam_settled,
+                );
             }
             model.clear_ddtree_parent_ids();
             flush_deferred_emit(a);
@@ -2074,7 +2097,14 @@ pub fn step_verify_dflash(
                     }
                     fail_speculative_step(a, "terminal accepted-draft verify commit", &e);
                 } else {
-                    record_settled(a, k_verify, num_accepted, consumed_rows, true);
+                    record_settled(
+                        a,
+                        k_verify,
+                        num_accepted,
+                        consumed_rows,
+                        true,
+                        dual_sam_settled,
+                    );
                 }
                 model.clear_ddtree_parent_ids();
                 flush_deferred_emit(a);
@@ -2137,7 +2167,14 @@ pub fn step_verify_dflash(
                     }
                     fail_speculative_step(a, "terminal bonus verify commit", &e);
                 } else {
-                    record_settled(a, k_verify, num_accepted, consumed_rows, true);
+                    record_settled(
+                        a,
+                        k_verify,
+                        num_accepted,
+                        consumed_rows,
+                        true,
+                        dual_sam_settled,
+                    );
                 }
                 model.clear_ddtree_parent_ids();
                 flush_deferred_emit(a);
@@ -2476,7 +2513,7 @@ pub fn step_verify_dflash(
     if dflash_proposer_trimmed {
         // Settled: state commit, hidden save and proposer trim succeeded.
         let consumed = a.output_tokens.len().saturating_sub(emitted_before);
-        record_settled(a, k_verify, num_accepted, consumed, false);
+        record_settled(a, k_verify, num_accepted, consumed, false, dual_sam_settled);
     }
     // FIX 1: stamp the sparse accepted path onto the proposer (AFTER
     // trim/after_verify, which clears it) so the next propose's ctx-hidden
@@ -2588,6 +2625,7 @@ pub fn step_verify_dflash(
     } else {
         super::think_budget_nudge::full_forced_draft_chain(a, num_drafts)
             .map(|chain| (DraftOrigin::Proposer, chain))
+            .or_else(|| super::mtp_step::dual_sam_preempt(model, a, proposal_token, num_drafts))
             .or_else(|| retrieval_chain(a, proposal_token, num_drafts))
     };
     let should_propose = !skip_propose && !skip_repropose_diag && retrieved.is_none();
@@ -2633,6 +2671,8 @@ pub fn step_verify_dflash(
                 {
                     mtp_state.notify_external_draft();
                 }
+            } else if used_retrieval {
+                super::mtp_step::clear_dual_sam_frame_marker(a);
             }
             let spec_phase = spec_cycle.propose_complete(spec_phase);
             let propose_us = t_propose.elapsed().as_micros();
@@ -2661,6 +2701,19 @@ pub fn step_verify_dflash(
                     let before_splice = drafts.clone();
                     cfg_jf_splice_drafts(a, drafts);
                     super::think_budget_nudge::splice_forced_drafts(a, drafts);
+                    if !used_retrieval
+                        && should_propose
+                        && !dflash_tree_method_active()
+                        && !dflash_portfolio_active()
+                    {
+                        super::mtp_step::try_dual_sam_chain_after_dflash(
+                            model,
+                            a,
+                            proposal_token,
+                            num_drafts,
+                            drafts,
+                        );
+                    }
                     super::stochastic_verify_walk::truncate_seq_rejection_q_after_splice(
                         a,
                         &before_splice,
@@ -2707,7 +2760,10 @@ pub fn step_verify_dflash(
         // refill it, so drop any topology that predates this frame rather
         // than letting it describe token positions it was not built for.
         a.pending_tree_payload = None;
-    } else if should_propose && dflash_pcum_enabled_for_seq(a) {
+    } else if should_propose
+        && !super::mtp_step::is_dual_sam_frame(a)
+        && dflash_pcum_enabled_for_seq(a)
+    {
         super::verify_qwen4_batched_step::apply_dflash_pcum_truncation(
             a,
             model.proposer_is_dflash(),

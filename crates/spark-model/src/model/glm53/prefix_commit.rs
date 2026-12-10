@@ -16,6 +16,7 @@
 
 use anyhow::{Context, Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use crate::layers::ops::GgmlIqBuffer;
 
@@ -24,14 +25,14 @@ use super::dsa_verify_plan::DsaVerifyPlan;
 
 pub(super) const KDA_ORDINALS: usize = 34;
 pub(super) const DSA_ORDINALS: usize = 11;
-/// Recurrent state of one KDA layer: 64 heads x 128 x 128 f32.
-pub(super) const KDA_ROW_BYTES: usize = 4 * 1024 * 1024;
+/// Recurrent state snapshot of one KDA layer in BF16: 64 heads x 128 x 128 x 2 B.
+pub(super) const KDA_ROW_BYTES: usize = 2 * 1024 * 1024;
 /// Rows 0..=6 of an 8-row pass get a snapshot; the last row lands in staged.
 pub(super) const KDA_SNAPSHOT_ROWS: usize = 7;
 
 /// `ATLAS_GLM53_PREFIX_COMMIT_ROWS=<1..=7>` (default 7): KDA snapshot rows to
-/// allocate, i.e. the widest verify minus one. 7 rows cost 952 MiB; a
-/// `--glm-dflash-max-drafts 3` server needs 3 (408 MiB). A wider verify is refused.
+/// allocate, i.e. the widest verify minus one. 7 BF16 rows cost 476 MiB; a
+/// `--glm-dflash-max-drafts 3` server needs 3 (204 MiB). A wider verify is refused.
 pub(super) fn kda_snapshot_rows_from(value: Option<&str>) -> Result<usize> {
     let Some(value) = value else {
         return Ok(KDA_SNAPSHOT_ROWS);
@@ -113,6 +114,20 @@ impl PrefixCommitBuffers {
         Ok(GgmlIqBuffer {
             ptr: DevicePtr(self.kda.0 + ((ordinal * self.kda_rows + row) * KDA_ROW_BYTES) as u64),
             bytes: KDA_ROW_BYTES,
+        })
+    }
+
+    /// Contiguous BF16 snapshot slice covering rows `0..count` for KDA layer `ordinal`.
+    pub(super) fn kda_rows_contiguous(&self, ordinal: usize, count: usize) -> Result<GgmlIqBuffer> {
+        ensure!(
+            ordinal < KDA_ORDINALS && count > 0 && count <= self.kda_rows,
+            "prefix commit KDA snapshot span ordinal {ordinal}/count {count} out of range \
+             (ATLAS_GLM53_PREFIX_COMMIT_ROWS={})",
+            self.kda_rows
+        );
+        Ok(GgmlIqBuffer {
+            ptr: DevicePtr(self.kda.0 + ((ordinal * self.kda_rows) * KDA_ROW_BYTES) as u64),
+            bytes: count * KDA_ROW_BYTES,
         })
     }
 
@@ -210,6 +225,10 @@ pub(super) fn dsa_cache_buffers(cache: &Glm53DsaCacheSlots) -> [GgmlIqBuffer; 6]
 
 /// Stream-ordered copy of the carry after `rows` rows between the cache and
 /// the row slot: `to_snapshot` saves, otherwise restores.
+///
+/// Collapses up to six tiny `copy_d2d_async` calls into a single GPU launch
+/// (`atlas_glm53_dsa_snapshot_copy`) when available, falling back to
+/// per-span `copy_d2d_async` on targets that do not build the EXL3 kernel.
 pub(super) fn dsa_snapshot_copy(
     gpu: &dyn GpuBackend,
     cache: &Glm53DsaCacheSlots,
@@ -225,11 +244,22 @@ pub(super) fn dsa_snapshot_copy(
         "prefix commit DSA row slot extent drift"
     );
     let buffers = dsa_cache_buffers(cache);
-    for span in dsa_row_spans(position, rows, capacity)? {
+    let spans = dsa_row_spans(position, rows, capacity)?;
+    ensure!(
+        spans.len() <= 6,
+        "prefix commit DSA span count {} exceeds fixed 6-span ABI",
+        spans.len()
+    );
+    let mut args = [(DevicePtr::NULL, DevicePtr::NULL, 0u32); 6];
+    for (index, span) in spans.iter().enumerate() {
         let buffer = buffers[span.slot];
         ensure!(
             span.cache_offset + span.bytes <= buffer.bytes,
             "prefix commit DSA span exceeds its cache buffer"
+        );
+        ensure!(
+            span.snapshot_offset + span.bytes <= slot.bytes,
+            "prefix commit DSA span exceeds its snapshot slot"
         );
         let cache_ptr = buffer.ptr.offset(span.cache_offset);
         let snapshot_ptr = slot.ptr.offset(span.snapshot_offset);
@@ -238,7 +268,21 @@ pub(super) fn dsa_snapshot_copy(
         } else {
             (snapshot_ptr, cache_ptr)
         };
-        gpu.copy_d2d_async(source, destination, span.bytes, stream)?;
+        args[index] = (destination, source, u32::try_from(span.bytes)?);
+    }
+    if let Ok(kernel) = gpu.kernel("glm53_dsa_pool", "atlas_glm53_dsa_snapshot_copy") {
+        let mut launch = KernelLaunch::new(gpu, kernel)
+            .grid([1, 1, 1])
+            .block([256, 1, 1]);
+        for (destination, source, bytes) in args {
+            launch = launch.arg_ptr(destination).arg_ptr(source).arg_u32(bytes);
+        }
+        return launch.launch(stream);
+    }
+    for (destination, source, bytes) in args {
+        if bytes > 0 {
+            gpu.copy_d2d_async(source, destination, bytes as usize, stream)?;
+        }
     }
     Ok(())
 }
@@ -257,7 +301,7 @@ mod tests {
 
     #[test]
     fn layout_is_disjoint_and_bounded() {
-        assert_eq!(PrefixCommitBuffers::kda_bytes(7), 34 * 7 * 4 * 1024 * 1024);
+        assert_eq!(PrefixCommitBuffers::kda_bytes(7), 34 * 7 * 2 * 1024 * 1024);
         let buffers = PrefixCommitBuffers::bind(DevicePtr(0x1000), 7).unwrap();
         assert!(PrefixCommitBuffers::bind(DevicePtr(0x1010), 7).is_err());
         assert!(PrefixCommitBuffers::bind(DevicePtr(0x1000), 0).is_err());
@@ -322,5 +366,43 @@ mod tests {
                 assert!(end <= DSA_ROW_SLOT_BYTES);
             }
         }
+    }
+
+    #[test]
+    fn dsa_snapshot_copy_collapses_all_spans_into_one_gpu_launch() {
+        use spark_runtime::gpu::mock::MockGpuBackend;
+
+        let gpu = MockGpuBackend::new();
+        let alloc = |bytes: usize| GgmlIqBuffer {
+            ptr: gpu.alloc(bytes).expect("mock alloc"),
+            bytes,
+        };
+        let cache = Glm53DsaCacheSlots {
+            latent_cache_bf16: alloc(2_048 * 512 * 2),
+            latent_scales_f32: None,
+            latent_overlay_bf16: alloc(512 * 2),
+            pool_keys_bf16: alloc(512 * 128 * 2),
+            pool_validity_u8: alloc(512),
+            prior_tail_keys_bf16: alloc(3 * 128 * 2),
+            prior_tail_gates_bf16: alloc(3 * 128 * 2),
+            prior_tail_validity_u8: alloc(3),
+            out_tail_validity_u8: alloc(3),
+            sequence_lengths_u32: alloc(4),
+            query_positions_u32: alloc(4),
+            query_validity_u8: alloc(1),
+            published_ends_u32: alloc(4),
+            published_nonces_u64: alloc(8),
+        };
+        let slot = alloc(DSA_ROW_SLOT_BYTES);
+        // Position 3 with 5 rows completes 2 pools -> all 6 spans are active.
+        assert_eq!(dsa_row_spans(3, 5, 2_048).unwrap().len(), 6);
+        let before = gpu.launch_count();
+        dsa_snapshot_copy(&gpu, &cache, slot, 3, 5, 2_048, true, 7).unwrap();
+        dsa_snapshot_copy(&gpu, &cache, slot, 3, 5, 2_048, false, 7).unwrap();
+        assert_eq!(
+            gpu.launch_count() - before,
+            2,
+            "save and restore must each issue exactly one fused snapshot copy launch"
+        );
     }
 }

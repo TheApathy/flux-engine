@@ -299,6 +299,10 @@ extern "C" __global__ __launch_bounds__(128, 6) void atlas_glm53_kda_prefill_rr_
     const unsigned long long state_base =
         (unsigned long long) group * GLM53_KDA_DIM * GLM53_KDA_DIM;
     __shared__ Glm53KdaRrStage stages[2];
+    __shared__ __align__(16) __nv_bfloat16 out_stage[GLM53_KDA_RR_STAGE_TOKENS][GLM53_KDA_RR_BLOCK_COLUMNS];
+    __shared__ float q_scale_sh[GLM53_KDA_RR_STAGE_TOKENS];
+    __shared__ float k_norm_sh[GLM53_KDA_RR_STAGE_TOKENS];
+    __shared__ float beta_sh[GLM53_KDA_RR_STAGE_TOKENS];
 
     float s0[COLUMNS_PER_WARP];
     float s1[COLUMNS_PER_WARP];
@@ -332,20 +336,21 @@ extern "C" __global__ __launch_bounds__(128, 6) void atlas_glm53_kda_prefill_rr_
             asm volatile("cp.async.wait_group 0;");
         }
         __syncthreads();
-        const Glm53KdaRrStage & staged = stages[tile & 1U];
-        for (unsigned int t = 0U; t < count; ++t) {
-            const unsigned int token = first_token + t;
-            const unsigned long long token_group =
-                ((unsigned long long) sequence * tokens + token) * GLM53_KDA_HEADS + head;
-            const unsigned long long vector_base = token_group * GLM53_KDA_DIM;
-            float q0 = __bfloat162float(staged.query[t][r0]);
-            float q1 = __bfloat162float(staged.query[t][r1]);
-            float q2 = __bfloat162float(staged.query[t][r2]);
-            float q3 = __bfloat162float(staged.query[t][r3]);
-            float k0 = __bfloat162float(staged.key[t][r0]);
-            float k1 = __bfloat162float(staged.key[t][r1]);
-            float k2 = __bfloat162float(staged.key[t][r2]);
-            float k3 = __bfloat162float(staged.key[t][r3]);
+        Glm53KdaRrStage & staged = stages[tile & 1U];
+
+        // Compute q/k L2-norm, beta decode, and expf(log_decay) ONCE per CTA
+        // (parallelized across the 4 warps over the tile's tokens) instead of
+        // redundantly in all 4 warps on every token. Exact same arithmetic as
+        // `rr_c8`, overwriting `staged.log_decay` in-place to keep 6 blocks/SM.
+        for (unsigned int t = warp; t < count; t += GLM53_KDA_RR_WARPS) {
+            const float q0 = __bfloat162float(staged.query[t][r0]);
+            const float q1 = __bfloat162float(staged.query[t][r1]);
+            const float q2 = __bfloat162float(staged.query[t][r2]);
+            const float q3 = __bfloat162float(staged.query[t][r3]);
+            const float k0 = __bfloat162float(staged.key[t][r0]);
+            const float k1 = __bfloat162float(staged.key[t][r1]);
+            const float k2 = __bfloat162float(staged.key[t][r2]);
+            const float k3 = __bfloat162float(staged.key[t][r3]);
             float q_squares = (q0 * q0 + q2 * q2) + (q1 * q1 + q3 * q3);
             float k_squares = (k0 * k0 + k2 * k2) + (k1 * k1 + k3 * k3);
             #pragma unroll
@@ -353,27 +358,42 @@ extern "C" __global__ __launch_bounds__(128, 6) void atlas_glm53_kda_prefill_rr_
                 q_squares += __shfl_down_sync(0xffffffffU, q_squares, offset);
                 k_squares += __shfl_down_sync(0xffffffffU, k_squares, offset);
             }
-            const float q_norm = sqrtf(
-                __shfl_sync(0xffffffffU, q_squares, 0) + l2_epsilon);
-            const float k_norm = sqrtf(
-                __shfl_sync(0xffffffffU, k_squares, 0) + l2_epsilon);
-            const float q_scale = (1.0f / sqrtf(128.0f)) / q_norm;
-            q0 *= q_scale;
-            q1 *= q_scale;
-            q2 *= q_scale;
-            q3 *= q_scale;
-            k0 /= k_norm;
-            k1 /= k_norm;
-            k2 /= k_norm;
-            k3 /= k_norm;
-            const float d0 = expf(staged.log_decay[t][r0]);
-            const float d1 = expf(staged.log_decay[t][r1]);
-            const float d2 = expf(staged.log_decay[t][r2]);
-            const float d3 = expf(staged.log_decay[t][r3]);
-            const unsigned int beta_word = staged.beta_word[t];
-            const unsigned short beta_bits = (token_group & 1ULL)
-                ? (unsigned short)(beta_word >> 16U) : (unsigned short)(beta_word & 0xffffU);
-            const float beta_value = __bfloat162float(__ushort_as_bfloat16(beta_bits));
+            if (lane == 0U) {
+                const float q_norm = sqrtf(q_squares + l2_epsilon);
+                const float k_norm = sqrtf(k_squares + l2_epsilon);
+                q_scale_sh[t] = (1.0f / sqrtf(128.0f)) / q_norm;
+                k_norm_sh[t] = k_norm;
+                const unsigned long long token_group =
+                    ((unsigned long long) sequence * tokens + first_token + t) *
+                        GLM53_KDA_HEADS + head;
+                const unsigned int beta_word = staged.beta_word[t];
+                const unsigned short beta_bits = (token_group & 1ULL)
+                    ? (unsigned short)(beta_word >> 16U) : (unsigned short)(beta_word & 0xffffU);
+                beta_sh[t] = __bfloat162float(__ushort_as_bfloat16(beta_bits));
+            }
+            staged.log_decay[t][r0] = expf(staged.log_decay[t][r0]);
+            staged.log_decay[t][r1] = expf(staged.log_decay[t][r1]);
+            staged.log_decay[t][r2] = expf(staged.log_decay[t][r2]);
+            staged.log_decay[t][r3] = expf(staged.log_decay[t][r3]);
+        }
+        __syncthreads();
+
+        for (unsigned int t = 0U; t < count; ++t) {
+            const float q_scale = q_scale_sh[t];
+            const float k_norm = k_norm_sh[t];
+            const float beta_value = beta_sh[t];
+            const float q0 = __bfloat162float(staged.query[t][r0]) * q_scale;
+            const float q1 = __bfloat162float(staged.query[t][r1]) * q_scale;
+            const float q2 = __bfloat162float(staged.query[t][r2]) * q_scale;
+            const float q3 = __bfloat162float(staged.query[t][r3]) * q_scale;
+            const float k0 = __bfloat162float(staged.key[t][r0]) / k_norm;
+            const float k1 = __bfloat162float(staged.key[t][r1]) / k_norm;
+            const float k2 = __bfloat162float(staged.key[t][r2]) / k_norm;
+            const float k3 = __bfloat162float(staged.key[t][r3]) / k_norm;
+            const float d0 = staged.log_decay[t][r0];
+            const float d1 = staged.log_decay[t][r1];
+            const float d2 = staged.log_decay[t][r2];
+            const float d3 = staged.log_decay[t][r3];
 
             #pragma unroll
             for (unsigned int c = 0U; c < COLUMNS_PER_WARP; ++c) {
@@ -401,11 +421,24 @@ extern "C" __global__ __launch_bounds__(128, 6) void atlas_glm53_kda_prefill_rr_
                     result += __shfl_down_sync(0xffffffffU, result, offset);
                 }
                 if (lane == 0U) {
-                    output[vector_base + column] = __float2bfloat16_rn(result);
+                    out_stage[t][warp * COLUMNS_PER_WARP + c] = __float2bfloat16_rn(result);
                 }
             }
         }
         __syncthreads();
+
+        // Coalesced 16B (uint4 = 8 BF16) stores: 4 contiguous threads per token
+        // write all 32 block columns (64 B per row) in one coalesced warp flush.
+        if (threadIdx.x < count * GLM53_KDA_RR_WARPS) {
+            const unsigned int t = threadIdx.x >> 2U;
+            const unsigned int w = threadIdx.x & 3U;
+            const unsigned int token = first_token + t;
+            const unsigned long long token_group =
+                ((unsigned long long) sequence * tokens + token) * GLM53_KDA_HEADS + head;
+            const unsigned long long vector_base = token_group * GLM53_KDA_DIM;
+            *reinterpret_cast<uint4 *>(output + vector_base + block_column + w * COLUMNS_PER_WARP) =
+                *reinterpret_cast<const uint4 *>(&out_stage[t][w * COLUMNS_PER_WARP]);
+        }
     }
 
     #pragma unroll

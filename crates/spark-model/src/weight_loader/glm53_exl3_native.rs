@@ -44,6 +44,36 @@ pub struct Glm53Exl3NativeTensor {
 }
 
 impl Glm53Exl3NativeTensor {
+    /// Construct a validated native tensor view inside an owned device slab.
+    pub fn from_raw_parts(
+        name: impl Into<String>,
+        ptr: DevicePtr,
+        dtype: Glm53Exl3NativeDtype,
+        shape: Vec<u64>,
+        bytes: usize,
+        materialized: bool,
+    ) -> Result<Self> {
+        let elements = shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
+            .context("GLM native tensor element overflow")?;
+        let expected = elements
+            .checked_mul(dtype.byte_size())
+            .context("GLM native tensor byte overflow")?;
+        ensure!(
+            ptr != DevicePtr::NULL && bytes == expected,
+            "GLM native tensor byte extent mismatch"
+        );
+        Ok(Self {
+            name: name.into(),
+            ptr,
+            dtype,
+            shape,
+            bytes,
+            materialized,
+        })
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -133,6 +163,19 @@ pub struct Glm53Exl3NativeLoadError {
 }
 
 impl Glm53Exl3NativeStore {
+    /// Adopt a pre-uploaded device slab and its validated native tensor views.
+    pub fn from_owned_slab(
+        tensors: BTreeMap<String, Glm53Exl3NativeTensor>,
+        slab: DevicePtr,
+        slab_bytes: usize,
+    ) -> Self {
+        Self {
+            tensors,
+            slab,
+            slab_bytes,
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&Glm53Exl3NativeTensor> {
         self.tensors.get(name)
     }

@@ -1092,6 +1092,12 @@ impl Qwen3AttentionLayer {
                         "invalid device-metadata dense-paged topology"
                     );
                     0
+                } else if ctx.graph_capture {
+                    // Never bake a capture-time host sequence length into a
+                    // retained CUDA graph; pass 0 so split-K topology is
+                    // sequence-length invariant across replays (matching
+                    // `decode_inner.rs`).
+                    0
                 } else {
                     host_seq_len
                         .expect("host dense-paged route checked above")

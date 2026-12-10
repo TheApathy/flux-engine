@@ -2325,7 +2325,7 @@ impl Glm53ZeroPruneLayer {
 
     /// Executes the exact **linear-space tile-streaming GPU forward pass**
     /// `Y = Q_out^T (gamma_e B_c (Q_in X) + ΔW_e (Q_in X) + L_e (R_e (Q_in X)))`
-    /// matching `fq4_zero_prune_dfloat4_moe_sm121` (`O(tile + r)` SRAM, `0 B` DRAM workspace).
+    /// matching `fq4_dfloat4_moe_sm121` (`O(tile + r)` SRAM, `0 B` DRAM workspace).
     ///
     /// # Errors
     ///
@@ -2570,6 +2570,20 @@ fn global_e8_orbit_meta() -> &'static E8OrbitMeta {
             zero_code,
         }
     })
+}
+
+/// Returns the `65,536`-entry `code -> orbit_id (0..21)` table for GPU EC encoders.
+#[inline]
+#[must_use]
+pub fn e8_orbit_of_code_table() -> &'static [u8; E8_CODEBOOK_SIZE] {
+    &global_e8_orbit_meta().orbit_of_code
+}
+
+/// Returns the exact `u16` codeword of the zero `0^8` vector in `C_65536`.
+#[inline]
+#[must_use]
+pub fn e8_zero_code() -> u16 {
+    global_e8_orbit_meta().zero_code
 }
 
 /// Exact $O(1)$ Lagrangian Rate-Distortion Conway-Sloane encoder over `65,536` `E8 ∩ E2M1^8` vectors.
@@ -3423,7 +3437,7 @@ fn decode_df4_e2m1x8_local(
 }
 
 /// Decodes one `8 × E2M1` (`u32`) MMA fragment from a `VrE8Tensor` bitstream in a **single 32-bit peek**,
-/// mirroring `vr_e8_decode_e2m1x8` in `fluxquant4_zero_prune_moe.cu` bit-for-bit.
+/// mirroring `decode_vr_e8_e2m1x8` in `fq4_gauge_moe.cu` bit-for-bit.
 #[inline]
 fn decode_vr_e8_e2m1x8_local(
     tile_words: &[u32],
@@ -4353,7 +4367,7 @@ impl Dsv41ZeroPruneLayer {
 
     /// Executes the exact **linear-space tile-streaming GPU forward pass**
     /// `Y = Q_out^T (gamma_e B_c (Q_in X) + ΔW_e (Q_in X) + L_e (R_e (Q_in X)))`
-    /// matching `fq4_zero_prune_vre8_moe_sm121` (`O(tile + r)` SRAM, `0 B` DRAM workspace).
+    /// matching `fq4_vre8_moe_sm121` (`O(tile + r)` SRAM, `0 B` DRAM workspace).
     ///
     /// # Errors
     ///

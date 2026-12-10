@@ -5,11 +5,34 @@
 use anyhow::Result;
 use spark_model::layers::DDTreePayload;
 
-fn validate_frame(
+fn dual_sam_flat_cap() -> Option<usize> {
+    crate::rest_store::self_context::dual_sam_enabled()
+        .then(|| crate::rest_store::self_context::dual_sam_config().max_drafts)
+}
+
+/// Upper bound on flat `drafts_len` for one verify frame.
+///
+/// When `ATLAS_DUAL_SAM=1` (`dual_sam_cap = Some(cap)`), Dual-SAM pre-empt or
+/// chain-after-DFlash2 can emit up to `min(cap, physical_k - 1)` drafts (up to
+/// `15`, i.e. `K = 16`) even when DFlash2's trained `gamma` (`requested_max`)
+/// is `7`. A zero `requested_max` remains fail-closed, and the physical verify
+/// capacity `verify_k <= physical_k` is always enforced unconditionally.
+fn flat_draft_bound(requested_max: usize, physical_k: usize, dual_sam_cap: Option<usize>) -> usize {
+    if requested_max == 0 {
+        return 0;
+    }
+    match dual_sam_cap {
+        Some(cap) => requested_max.max(physical_k.saturating_sub(1).min(cap)),
+        None => requested_max,
+    }
+}
+
+fn validate_frame_with_dual_sam(
     physical_k: Option<usize>,
     requested_max: usize,
     drafts_len: usize,
     tree: Option<&DDTreePayload>,
+    dual_sam_cap: Option<usize>,
 ) -> Result<usize> {
     let physical_k = physical_k
         .ok_or_else(|| anyhow::anyhow!("DFlash model omitted its physical verify capacity"))?;
@@ -18,9 +41,10 @@ fn validate_frame(
         "DFlash model reported zero physical verify capacity"
     );
     anyhow::ensure!(drafts_len > 0, "DFlash verify frame has no draft rows");
+    let effective_max = flat_draft_bound(requested_max, physical_k, dual_sam_cap);
     anyhow::ensure!(
-        drafts_len <= requested_max,
-        "DFlash proposer returned {drafts_len} drafts above caller maximum {requested_max}"
+        drafts_len <= effective_max,
+        "DFlash proposer returned {drafts_len} drafts above caller maximum {effective_max}"
     );
 
     let mut non_root_rows = drafts_len;
@@ -74,6 +98,21 @@ fn validate_frame(
         "DFlash verify K={verify_k} exceeds physical model capacity K={physical_k}"
     );
     Ok(verify_k)
+}
+
+fn validate_frame(
+    physical_k: Option<usize>,
+    requested_max: usize,
+    drafts_len: usize,
+    tree: Option<&DDTreePayload>,
+) -> Result<usize> {
+    validate_frame_with_dual_sam(
+        physical_k,
+        requested_max,
+        drafts_len,
+        tree,
+        dual_sam_flat_cap(),
+    )
 }
 
 fn validate_batch<'a>(
@@ -218,5 +257,25 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(effects.get(), 0);
+    }
+
+    #[test]
+    fn dual_sam_widens_flat_verify_to_k16_within_physical_capacity() {
+        // DFlash2 block_size=8 (requested_max=7) with physical capacity K=16:
+        // without Dual-SAM, 15 drafts are rejected; with Dual-SAM cap=15, K=16 is admitted.
+        assert!(validate_frame_with_dual_sam(Some(16), 7, 15, None, None).is_err());
+        assert_eq!(
+            validate_frame_with_dual_sam(Some(16), 7, 15, None, Some(15)).unwrap(),
+            16
+        );
+        assert_eq!(
+            validate_frame_with_dual_sam(Some(16), 7, 11, None, Some(15)).unwrap(),
+            12
+        );
+        // Physical capacity and Dual-SAM cap still fail closed.
+        assert!(validate_frame_with_dual_sam(Some(8), 7, 8, None, Some(15)).is_err());
+        assert!(validate_frame_with_dual_sam(Some(16), 7, 16, None, Some(15)).is_err());
+        assert!(validate_frame_with_dual_sam(Some(32), 7, 16, None, Some(15)).is_err());
+        assert!(validate_frame_with_dual_sam(Some(16), 0, 4, None, Some(15)).is_err());
     }
 }

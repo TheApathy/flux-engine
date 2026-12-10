@@ -9,7 +9,7 @@ use std::collections::HashSet;
 
 #[test]
 fn k5_k7_k8_k9_plans_classify_dense_boundary_and_sparse_seq_lens() -> Result<()> {
-    for k in [5usize, 7, 8, 9] {
+    for k in [5usize, 7, 8, 9, 12, 16] {
         for seq_len in [64usize, 2_045, 2_052, 8_192] {
             let plan = Qwen4K5DeviceAttentionPlan::from_validated_rows(k, seq_len)?;
             assert_eq!(plan.num_rows, k);
@@ -45,7 +45,9 @@ fn k5_k7_k8_k9_plans_classify_dense_boundary_and_sparse_seq_lens() -> Result<()>
             let topo = plan.topology();
             assert_eq!(topo.num_rows, k as u8);
             assert_eq!(topo.pool_endpoint_mask, expected_mask);
-            assert_eq!(topo.pool_endpoint_mask >> k, 0);
+            if k < 16 {
+                assert_eq!(topo.pool_endpoint_mask >> k, 0);
+            }
             assert!(topo.score_grids[k..].iter().all(|&g| g == 0));
             assert!(
                 topo.routes[k..]
@@ -101,6 +103,14 @@ fn topology_key_distinguishes_row_counts_u16_bit8_and_replay_boundaries() -> Res
     let k9_bit8 = Qwen4K5DeviceAttentionPlan::from_validated_rows(9, 67)?.topology();
     assert_eq!(k9_bit8.pool_endpoint_mask, 1u16 | (1u16 << 4) | (1u16 << 8));
 
+    // K=16 fills all 16 bits of u16 pool_endpoint_mask (bits 0..=15) cleanly.
+    // At seq_len=64, cur_len = 65..=80 => rows 3, 7, 11, 15 are multiples of 4.
+    let k16_bit15 = Qwen4K5DeviceAttentionPlan::from_validated_rows(16, 64)?.topology();
+    assert_eq!(
+        k16_bit15.pool_endpoint_mask,
+        (1u16 << 3) | (1u16 << 7) | (1u16 << 11) | (1u16 << 15)
+    );
+
     // Replay stability across 4-token group strides and invalidation on phase/grid changes.
     for k in [5usize, 7, 8, 9] {
         let t_2992 = Qwen4K5DeviceAttentionPlan::from_validated_rows(k, 2_992)?.topology();
@@ -121,7 +131,8 @@ fn topology_key_distinguishes_row_counts_u16_bit8_and_replay_boundaries() -> Res
 
 #[test]
 fn plan_rejects_out_of_range_widths_and_position_overflow() -> Result<()> {
-    for bad_k in [0usize, 1, VERIFY_MAX_ROWS + 1, 16] {
+    assert_eq!(VERIFY_MAX_ROWS, 16);
+    for bad_k in [0usize, 1, VERIFY_MAX_ROWS + 1, 17, 32] {
         assert!(Qwen4K5DeviceAttentionPlan::from_validated_rows(bad_k, 64).is_err());
     }
     for good_k in 2..=VERIFY_MAX_ROWS {

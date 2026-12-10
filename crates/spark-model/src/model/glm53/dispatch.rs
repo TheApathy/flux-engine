@@ -55,6 +55,9 @@
 //! coefficients are already in the workspace before any FFN work begins. The
 //! composed order is asserted against the sequence above in `dispatch_tests`.
 
+use std::borrow::Cow;
+use std::sync::Arc;
+
 use anyhow::{Context, Result, bail, ensure};
 use spark_runtime::gpu::GpuBackend;
 
@@ -116,7 +119,7 @@ fn glm53_exl3_lm_head_slice(
         Ok(Glm53Exl3LmHeadSlice {
             rows: 1,
             input_row: rows - 1,
-            output_row: rows - 1,
+            output_row: 0,
         })
     } else {
         Ok(Glm53Exl3LmHeadSlice {
@@ -153,7 +156,7 @@ pub(super) const fn kda_ordinal(layer: usize) -> Option<usize> {
 }
 
 /// DSA ordinal of a target layer, or `None` if it is a KDA layer.
-const fn dsa_ordinal(layer: usize) -> Option<usize> {
+pub(super) const fn dsa_ordinal(layer: usize) -> Option<usize> {
     if layer % 4 == 3 && layer < LAYERS {
         Some((layer - 3) / 4)
     } else {
@@ -276,18 +279,63 @@ enum Glm53DispatchCatalog<'w> {
     },
 }
 
+/// Reusable loaded CUDA kernel handles for EXL3/FQ4 walks, cached once on
+/// `Glm53Exl3Model` instead of performing ~140 `gpu.kernel()` lookups per token.
+pub(super) struct Glm53Exl3DispatcherKernels {
+    hyper: Arc<Glm53HyperKernels>,
+    moe: Arc<Glm53SerialMoeKernels>,
+    exl3_fused_moe: bool,
+    dense: Arc<Glm53DenseFfnKernels>,
+    router: Arc<Glm53RouterKernels>,
+    kda: Arc<Glm53KdaAttentionKernels>,
+    dsa: Arc<Glm53DsaAttentionKernels>,
+    walk_dump: Arc<super::walk_dump::Glm53WalkDump>,
+}
+
+impl Glm53Exl3DispatcherKernels {
+    pub(super) fn load(
+        gpu: &dyn GpuBackend,
+        route_policy: crate::layers::ops::Glm53Exl3RoutePolicy,
+        exl3_prefill_overlap: Option<&Glm53MoeOverlap>,
+    ) -> Result<Self> {
+        let moe_mode = std::env::var_os("ATLAS_GLM53_EXL3_MOE");
+        route_policy.validate_moe_mode(moe_mode.as_deref())?;
+        let staged_loaded = std::env::var_os("ATLAS_GLM53_EXL3_MOE_STAGED").as_deref()
+            != Some(std::ffi::OsStr::new("0"));
+        Glm53MoeOverlap::validate_env(
+            exl3_prefill_overlap,
+            route_policy.prefill_enabled(),
+            staged_loaded,
+        )?;
+        let exl3_fused_moe = moe_mode.as_deref() != Some(std::ffi::OsStr::new("serial-reference"));
+        Ok(Self {
+            hyper: Arc::new(Glm53HyperKernels::load(gpu)?),
+            moe: Arc::new(Glm53SerialMoeKernels::load_exl3_with_route_policy(
+                gpu,
+                route_policy,
+            )?),
+            exl3_fused_moe,
+            dense: Arc::new(Glm53DenseFfnKernels::load(gpu)?),
+            router: Arc::new(Glm53RouterKernels::load(gpu)?),
+            kda: Arc::new(Glm53KdaAttentionKernels::load(gpu)?),
+            dsa: Arc::new(Glm53DsaAttentionKernels::load(gpu)?),
+            walk_dump: Arc::new(super::walk_dump::Glm53WalkDump::from_env()),
+        })
+    }
+}
+
 /// Kernels and operands for one walk.
 ///
 /// FFN weights are **borrowed**, never copied: they carry device pointers, and
 /// `glm53_moe_serial`'s own source contract pins `weights: &Glm53MoeWeights`
 /// through execution so a copy cannot silently outlive its store.
 pub struct Glm53Dispatcher<'w> {
-    hyper: Glm53HyperKernels,
+    hyper: Arc<Glm53HyperKernels>,
     plan: Glm53HyperPlan,
     bound: Glm53BoundWorkspace,
-    layers: Vec<Glm53LayerHyperOperands>,
+    layers: Cow<'w, [Glm53LayerHyperOperands]>,
     output_norm: GgmlIqBuffer,
-    moe: Glm53SerialMoeKernels,
+    moe: Arc<Glm53SerialMoeKernels>,
     /// Which MoE path this walk takes. Read once at construction rather than
     /// per layer: 42 of 45 layers are MoE, so an env read in the hot path would
     /// be 42 lookups a token, and a value that could change mid-token would
@@ -296,16 +344,16 @@ pub struct Glm53Dispatcher<'w> {
     exl3_fused_moe: bool,
     exl3_moe_tables: Option<&'w [Option<crate::layers::ops::Glm53Exl3MoePointerTables>]>,
     exl3_prefill_overlap: Option<&'w Glm53MoeOverlap>,
-    dense: Glm53DenseFfnKernels,
-    router: Glm53RouterKernels,
+    dense: Arc<Glm53DenseFfnKernels>,
+    router: Arc<Glm53RouterKernels>,
     scratch: Glm53WalkScratch,
     captures: Glm53CaptureSlots,
     catalog: Glm53DispatchCatalog<'w>,
-    kda: Glm53KdaAttentionKernels,
-    dsa: Glm53DsaAttentionKernels,
+    kda: Arc<Glm53KdaAttentionKernels>,
+    dsa: Arc<Glm53DsaAttentionKernels>,
     attention: Glm53AttentionBinding,
     logits: GgmlIqBuffer,
-    walk_dump: super::walk_dump::Glm53WalkDump,
+    walk_dump: Arc<super::walk_dump::Glm53WalkDump>,
 }
 
 impl<'w> Glm53Dispatcher<'w> {
@@ -386,31 +434,31 @@ impl<'w> Glm53Dispatcher<'w> {
             head_plan.output_bytes
         );
         Ok(Self {
-            hyper: Glm53HyperKernels::load(gpu)?,
+            hyper: Arc::new(Glm53HyperKernels::load(gpu)?),
             // H4096 / hc4 / Sinkhorn20 is the only geometry GLM-5.3 admits; the
             // plan constructor rejects anything else rather than scaling.
             plan: Glm53HyperPlan::new(tokens, 4096, 4, 20)?,
             bound,
-            layers,
+            layers: Cow::Owned(layers),
             output_norm,
-            moe: Glm53SerialMoeKernels::load(gpu)?,
+            moe: Arc::new(Glm53SerialMoeKernels::load(gpu)?),
             moe_path: Glm53MoePath::from_env()?,
             exl3_fused_moe: false,
             exl3_moe_tables: None,
             exl3_prefill_overlap: None,
-            dense: Glm53DenseFfnKernels::load(gpu)?,
-            router: Glm53RouterKernels::load(gpu)?,
+            dense: Arc::new(Glm53DenseFfnKernels::load(gpu)?),
+            router: Arc::new(Glm53RouterKernels::load(gpu)?),
             scratch,
             captures,
             catalog: Glm53DispatchCatalog::Gguf {
                 layers: catalog,
                 lm_head,
             },
-            kda: Glm53KdaAttentionKernels::load(gpu)?,
-            dsa: Glm53DsaAttentionKernels::load(gpu)?,
+            kda: Arc::new(Glm53KdaAttentionKernels::load(gpu)?),
+            dsa: Arc::new(Glm53DsaAttentionKernels::load(gpu)?),
             attention,
             logits,
-            walk_dump: super::walk_dump::Glm53WalkDump::from_env(),
+            walk_dump: Arc::new(super::walk_dump::Glm53WalkDump::from_env()),
         })
     }
 
@@ -430,6 +478,79 @@ impl<'w> Glm53Dispatcher<'w> {
         lm_head: &'w Glm53Exl3Linear,
         logits: GgmlIqBuffer,
     ) -> Result<Self> {
+        let route_policy = scratch.exl3_route_policy();
+        let kernels = Glm53Exl3DispatcherKernels::load(gpu, route_policy, exl3_prefill_overlap)?;
+        Self::new_exl3_inner(
+            &kernels,
+            tokens,
+            bound,
+            Cow::Owned(layers),
+            output_norm,
+            scratch,
+            captures,
+            catalog,
+            moe_tables,
+            exl3_prefill_overlap,
+            attention,
+            lm_head,
+            logits,
+            true,
+        )
+    }
+
+    /// Construct a lightweight per-walk dispatcher reusing pre-loaded kernel
+    /// handles and borrowed layer hyper operands (zero `gpu.kernel()` lookups).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_exl3_cached(
+        kernels: &Glm53Exl3DispatcherKernels,
+        tokens: u32,
+        bound: Glm53BoundWorkspace,
+        layers: &'w [Glm53LayerHyperOperands],
+        output_norm: GgmlIqBuffer,
+        scratch: Glm53WalkScratch,
+        captures: Glm53CaptureSlots,
+        catalog: &'w [Glm53Exl3TargetLayerWeights],
+        moe_tables: &'w [Option<crate::layers::ops::Glm53Exl3MoePointerTables>],
+        exl3_prefill_overlap: Option<&'w Glm53MoeOverlap>,
+        attention: Glm53AttentionBinding,
+        lm_head: &'w Glm53Exl3Linear,
+        logits: GgmlIqBuffer,
+    ) -> Result<Self> {
+        Self::new_exl3_inner(
+            kernels,
+            tokens,
+            bound,
+            Cow::Borrowed(layers),
+            output_norm,
+            scratch,
+            captures,
+            catalog,
+            moe_tables,
+            exl3_prefill_overlap,
+            attention,
+            lm_head,
+            logits,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_exl3_inner(
+        kernels: &Glm53Exl3DispatcherKernels,
+        tokens: u32,
+        bound: Glm53BoundWorkspace,
+        layers: Cow<'w, [Glm53LayerHyperOperands]>,
+        output_norm: GgmlIqBuffer,
+        scratch: Glm53WalkScratch,
+        captures: Glm53CaptureSlots,
+        catalog: &'w [Glm53Exl3TargetLayerWeights],
+        moe_tables: &'w [Option<crate::layers::ops::Glm53Exl3MoePointerTables>],
+        exl3_prefill_overlap: Option<&'w Glm53MoeOverlap>,
+        attention: Glm53AttentionBinding,
+        lm_head: &'w Glm53Exl3Linear,
+        logits: GgmlIqBuffer,
+        validate_topology: bool,
+    ) -> Result<Self> {
         ensure!(
             layers.len() == LAYERS,
             "GLM EXL3 dispatch needs {LAYERS} mHC layers"
@@ -442,18 +563,35 @@ impl<'w> Glm53Dispatcher<'w> {
             moe_tables.len() == LAYERS,
             "GLM EXL3 dispatch needs {LAYERS} MoE pointer-table slots"
         );
-        for (index, layer) in catalog.iter().enumerate() {
+        if validate_topology {
+            for (index, layer) in catalog.iter().enumerate() {
+                ensure!(
+                    (index % 4 == 3)
+                        == matches!(layer.attention, Glm53Exl3AttentionWeights::Dsa(_)),
+                    "GLM EXL3 layer {index} attention topology drift"
+                );
+                ensure!(
+                    (index < 3) == matches!(layer.ffn, Glm53Exl3FfnWeights::Dense(_)),
+                    "GLM EXL3 layer {index} FFN topology drift"
+                );
+                let has_custom_routed = match &layer.ffn {
+                    Glm53Exl3FfnWeights::Moe(moe) => moe.custom_routed.is_some(),
+                    Glm53Exl3FfnWeights::Dense(_) => false,
+                };
+                if !has_custom_routed {
+                    ensure!(
+                        (index >= 3) == moe_tables[index].is_some(),
+                        "GLM EXL3 layer {index} MoE pointer-table topology drift"
+                    );
+                }
+            }
+            let mut ordinals: Vec<usize> =
+                attention.kda_states.iter().map(|s| s.ordinal()).collect();
+            ordinals.sort_unstable();
+            ordinals.dedup();
             ensure!(
-                (index % 4 == 3) == matches!(layer.attention, Glm53Exl3AttentionWeights::Dsa(_)),
-                "GLM EXL3 layer {index} attention topology drift"
-            );
-            ensure!(
-                (index < 3) == matches!(layer.ffn, Glm53Exl3FfnWeights::Dense(_)),
-                "GLM EXL3 layer {index} FFN topology drift"
-            );
-            ensure!(
-                (index >= 3) == moe_tables[index].is_some(),
-                "GLM EXL3 layer {index} MoE pointer-table topology drift"
+                ordinals.len() == KDA_LAYERS,
+                "GLM EXL3 KDA state ordinals overlap"
             );
         }
         ensure!(
@@ -463,13 +601,6 @@ impl<'w> Glm53Dispatcher<'w> {
         ensure!(
             attention.dsa_cache.len() == DSA_LAYERS,
             "GLM EXL3 dispatch needs {DSA_LAYERS} DSA cache slots"
-        );
-        let mut ordinals: Vec<usize> = attention.kda_states.iter().map(|s| s.ordinal()).collect();
-        ordinals.sort_unstable();
-        ordinals.dedup();
-        ensure!(
-            ordinals.len() == KDA_LAYERS,
-            "GLM EXL3 KDA state ordinals overlap"
         );
         attention.geometry.validate()?;
         let max_rows = if glm53_layer_major_prefill_active() {
@@ -481,47 +612,53 @@ impl<'w> Glm53Dispatcher<'w> {
             (1..=max_rows).contains(&tokens),
             "GLM EXL3 dispatch admits 1..={max_rows} target rows in this scope"
         );
-        let head_plan =
-            crate::layers::ops::Glm53Exl3Projection::Compressed(lm_head).plan(tokens)?;
+        let selector = match std::env::var("ATLAS_GLM53_EXL3_LAST_ROW_HEAD") {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                bail!("ATLAS_GLM53_EXL3_LAST_ROW_HEAD is not valid UTF-8")
+            }
+        };
+        let lm_head_slice = glm53_exl3_lm_head_slice(
+            tokens,
+            glm53_layer_major_prefill_active(),
+            selector.as_deref(),
+        )?;
+        let projection = Glm53Exl3Projection::Compressed(lm_head);
+        let head_plan = projection.plan(lm_head_slice.rows)?;
+        let head_row_bytes = projection.plan(1)?.output_bytes;
+        let required_logits_bytes = (usize::try_from(lm_head_slice.output_row)?
+            + usize::try_from(lm_head_slice.rows)?)
+        .checked_mul(head_row_bytes)
+        .context("GLM EXL3 logits extent overflow")?;
         ensure!(
-            head_plan.input == HIDDEN as u32 && logits.bytes >= head_plan.output_bytes,
+            head_plan.input == HIDDEN as u32 && logits.bytes >= required_logits_bytes,
             "GLM EXL3 head/logits geometry drift"
         );
-        let route_policy = scratch.exl3_route_policy();
-        let moe_mode = std::env::var_os("ATLAS_GLM53_EXL3_MOE");
-        route_policy.validate_moe_mode(moe_mode.as_deref())?;
-        let staged_loaded = std::env::var_os("ATLAS_GLM53_EXL3_MOE_STAGED").as_deref()
-            != Some(std::ffi::OsStr::new("0"));
-        Glm53MoeOverlap::validate_env(
-            exl3_prefill_overlap,
-            route_policy.prefill_enabled(),
-            staged_loaded,
-        )?;
-        let exl3_fused_moe = moe_mode.as_deref() != Some(std::ffi::OsStr::new("serial-reference"));
         Ok(Self {
-            hyper: Glm53HyperKernels::load(gpu)?,
+            hyper: Arc::clone(&kernels.hyper),
             plan: Glm53HyperPlan::new(tokens, 4096, 4, 20)?,
             bound,
             layers,
             output_norm,
-            moe: Glm53SerialMoeKernels::load_exl3_with_route_policy(gpu, route_policy)?,
+            moe: Arc::clone(&kernels.moe),
             moe_path: Glm53MoePath::SerialReference,
-            exl3_fused_moe,
+            exl3_fused_moe: kernels.exl3_fused_moe,
             exl3_moe_tables: Some(moe_tables),
             exl3_prefill_overlap,
-            dense: Glm53DenseFfnKernels::load(gpu)?,
-            router: Glm53RouterKernels::load(gpu)?,
+            dense: Arc::clone(&kernels.dense),
+            router: Arc::clone(&kernels.router),
             scratch,
             captures,
             catalog: Glm53DispatchCatalog::Exl3 {
                 layers: catalog,
                 lm_head,
             },
-            kda: Glm53KdaAttentionKernels::load(gpu)?,
-            dsa: Glm53DsaAttentionKernels::load(gpu)?,
+            kda: Arc::clone(&kernels.kda),
+            dsa: Arc::clone(&kernels.dsa),
             attention,
             logits,
-            walk_dump: super::walk_dump::Glm53WalkDump::from_env(),
+            walk_dump: Arc::clone(&kernels.walk_dump),
         })
     }
 
@@ -928,7 +1065,33 @@ impl<'w> Glm53Dispatcher<'w> {
                         else {
                             unreachable!()
                         };
-                        if self.exl3_fused_moe {
+                        if let Some(custom) = &moe.custom_routed {
+                            let proj_scratch =
+                                self.scratch.exl3_projection_scratch_rows(exl3_rows)?;
+                            self.moe.execute_shared_exl3_rows(
+                                gpu,
+                                exl3_rows,
+                                &moe.shared,
+                                moe_buffers.input_bf16,
+                                moe_buffers.shared_gate_bf16,
+                                moe_buffers.shared_up_bf16,
+                                moe_buffers.shared_swiglu_bf16,
+                                moe_buffers.shared_bf16,
+                                proj_scratch,
+                                stream,
+                            )?;
+                            custom.forward_routed_and_combine(
+                                gpu,
+                                index,
+                                exl3_rows,
+                                moe_buffers.input_bf16.ptr,
+                                moe_buffers.route_ids_u32.ptr,
+                                moe_buffers.route_weights_f32.ptr,
+                                moe_buffers.shared_bf16.ptr,
+                                moe_buffers.output_bf16.ptr,
+                                stream,
+                            )
+                        } else if self.exl3_fused_moe {
                             let tables = self
                                 .exl3_moe_tables
                                 .and_then(|tables| tables.get(index))
@@ -1153,6 +1316,90 @@ impl<'w> Glm53Dispatcher<'w> {
                 }
             },
         }
+    }
+
+    /// Execute one KDA attention layer across `B = 2..=8` independent decode slots.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn dispatch_kda_batched_decode(
+        &self,
+        gpu: &dyn GpuBackend,
+        layer: u32,
+        states: &[Glm53KdaScratchState],
+        convs: &[Glm53KdaConvSlots],
+        positions: &[u32],
+        capacity: u32,
+        nonces: &[u64],
+        stream: u64,
+    ) -> Result<()> {
+        let index = usize::try_from(layer)?;
+        let Glm53DispatchCatalog::Exl3 { layers, .. } = &self.catalog else {
+            bail!("GLM batched decode KDA requires EXL3/FQ4 catalog");
+        };
+        let Some(Glm53Exl3AttentionWeights::Kda(weights)) = layers.get(index).map(|l| &l.attention)
+        else {
+            bail!("GLM EXL3 batched decode: layer {layer} is not a KDA layer");
+        };
+        let rows = self.plan.tokens;
+        ensure!(
+            usize::try_from(rows)? == states.len(),
+            "GLM EXL3 batched decode KDA batch/plan mismatch"
+        );
+        self.kda
+            .stage_exl3_batched_decode(
+                gpu,
+                weights,
+                self.bound.collapsed,
+                self.scratch.kda_buffers_rows(rows)?,
+                self.scratch.exl3_projection_scratch_rows(rows)?,
+                states,
+                convs,
+                positions,
+                capacity,
+                nonces,
+                self.bound.hidden_a,
+                stream,
+            )
+            .map(|_| ())
+    }
+
+    /// Execute one DSA attention layer across `B = 2..=8` independent decode slots.
+    pub(super) fn dispatch_dsa_batched_decode(
+        &self,
+        gpu: &dyn GpuBackend,
+        layer: u32,
+        caches: &[Glm53DsaCacheSlots],
+        geometries: &[Glm53DsaLayerGeometry],
+        stream: u64,
+    ) -> Result<()> {
+        let index = usize::try_from(layer)?;
+        let Glm53DispatchCatalog::Exl3 { layers, .. } = &self.catalog else {
+            bail!("GLM batched decode DSA requires EXL3/FQ4 catalog");
+        };
+        let Some(Glm53Exl3AttentionWeights::Dsa(weights)) = layers.get(index).map(|l| &l.attention)
+        else {
+            bail!("GLM EXL3 batched decode: layer {layer} is not a DSA layer");
+        };
+        let rows = self.plan.tokens;
+        ensure!(
+            usize::try_from(rows)? == caches.len(),
+            "GLM EXL3 batched decode DSA batch/plan mismatch"
+        );
+        let dsa_buffers = self.scratch.dsa_buffers_rows(rows)?;
+        let proj_scratch = self.scratch.exl3_projection_scratch_rows(rows)?;
+        super::dsa_attention::with_dsa_dump_layer(layer, || {
+            self.dsa.stage_exl3_batched_decode(
+                gpu,
+                weights,
+                self.bound.collapsed,
+                dsa_buffers,
+                proj_scratch,
+                caches,
+                geometries,
+                self.bound.hidden_a,
+                stream,
+            )
+        })
+        .map(|_| ())
     }
 
     /// Event kinds this dispatcher can execute today.

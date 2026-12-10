@@ -644,6 +644,20 @@ impl E8Nvfp4Codebook {
         &self.direct_words
     }
 
+    /// Borrow the `[131072]` open-addressed `packed_e2m1x8 -> slot` hash keys for GPU encoders.
+    #[inline]
+    #[must_use]
+    pub fn hash_keys_table(&self) -> &[u32; HASH_CAP] {
+        &self.hash_keys
+    }
+
+    /// Borrow the `[131072]` open-addressed `slot -> u16 codeword` hash values for GPU encoders.
+    #[inline]
+    #[must_use]
+    pub fn hash_codes_table(&self) -> &[u16; HASH_CAP] {
+        &self.hash_codes
+    }
+
     /// Decode a `16-bit` codeword directly into packed `8 × E2M1` (`u32`) with **zero FP16 ops**.
     ///
     /// Bit-for-bit identical to `decode_e8_nvfp4_code()` in `e8_nvfp4_gemm.cu`.

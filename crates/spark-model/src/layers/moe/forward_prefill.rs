@@ -173,6 +173,7 @@ impl MoeLayer {
             || rows < min_w4a4_rows
             || rows < 1024
             || self.fp8_gate_weight_ptrs.is_some()
+            || self.has_qtip_prefill()
             || self.pre_expert_norm.is_some()
             || self.weights.router_pre_norm.is_some()
             || self.gate_nvfp4.is_none()
@@ -447,6 +448,7 @@ impl MoeLayer {
             ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
         if has_shared
             && qwen4_compact_active
+            && !self.has_qtip_prefill()
             && !is_ep_prefill_early
             && !super::dump::enabled()
             && self.pre_expert_norm.is_none()
@@ -523,6 +525,7 @@ impl MoeLayer {
                     stream,
                 )?;
             } else if qwen4_compact_active
+                && !self.has_qtip_prefill()
                 && self.active_loop_lora().is_none()
                 && (super::qwen4_shared_v7::selected()
                     || crate::layers::qwen4_fakequant::current()?.moe_shared_v7)
@@ -888,6 +891,8 @@ impl MoeLayer {
         );
         let token_to_perm = gate_logits.offset(perm_off);
         if is_ep_prefill_early
+            || self.has_fq4_routed()
+            || self.has_qtip_prefill()
             || super::dump::enabled()
             || !super::qwen4_router_pipe::fused_sort_plan_active(
                 qwen4_compact_active,

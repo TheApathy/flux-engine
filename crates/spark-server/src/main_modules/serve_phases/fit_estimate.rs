@@ -62,8 +62,10 @@ const DENSE_SERVE_GROWTH_BYTES: i64 = 6_011 * MIB as i64;
 /// Measured residual rows: host RSS, context, drafter rounding.
 const QWEN4_RESIDUAL_BYTES: i64 = 215 * MIB as i64;
 const DENSE_RESIDUAL_BYTES: i64 = 737 * MIB as i64;
-/// Measured DFlash drafter footprint: 5.45 GiB.
+/// Measured DFlash drafter footprint: 5.45 GiB (Qwen4 / dense).
 const DFLASH_DRAFTER_BYTES: i64 = 5_581 * MIB as i64;
+/// Measured GLM-5.3 DFlash-2 drafter footprint: 659 MiB.
+const GLM53_DFLASH2_DRAFTER_BYTES: i64 = 659 * MIB as i64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Family {
@@ -71,6 +73,8 @@ pub(crate) enum Family {
     Qwen4,
     /// Hybrid GDN/attention dense (Qwen3.8-27B).
     HybridDense,
+    /// GLM-5.3-Flash (`glm5_next` FQ4 / EXL3 target-owned arena).
+    Glm53Fq4,
     /// Not calibrated: 27B constants, warn only.
     Other,
 }
@@ -79,6 +83,8 @@ impl Family {
     pub(crate) fn of(config: &ModelConfig) -> Self {
         if config.is_qwen4_exp() {
             Self::Qwen4
+        } else if config.model_type == "glm5_next" {
+            Self::Glm53Fq4
         } else if config.num_ssm_layers() > 0 && config.num_experts == 0 {
             Self::HybridDense
         } else {
@@ -162,45 +168,65 @@ fn term(name: &'static str, bytes: i64, source: TermSource) -> FitTerm {
 }
 
 fn store_term(f: &FitFacts) -> FitTerm {
-    let ppm = match f.family {
-        Family::Qwen4 => QWEN4_STORE_OVERHEAD_PPM,
-        Family::HybridDense | Family::Other => DENSE_STORE_OVERHEAD_PPM,
+    let (ppm, source) = match f.family {
+        Family::Qwen4 => (QWEN4_STORE_OVERHEAD_PPM, TermSource::Measured),
+        Family::Glm53Fq4 => (0, TermSource::Modelled),
+        Family::HybridDense | Family::Other => (DENSE_STORE_OVERHEAD_PPM, TermSource::Measured),
     };
     term(
         "weights-store",
         scale_ppm(f.checkpoint_bytes, PPM + ppm),
-        TermSource::Measured,
+        source,
     )
 }
 
-fn construction_term(f: &FitFacts) -> FitTerm {
+fn construction_term(f: &FitFacts) -> Option<FitTerm> {
     // The correction ratio is the 27B's; FN uses its measured row directly.
+    // GLM-5.3 loads directly into its native/FQ4 arena with no generic
+    // transformer construction overhead.
     let bytes = match f.family {
         Family::Qwen4 => QWEN4_TARGET_LAYERS_BYTES,
+        Family::Glm53Fq4 => return None,
         Family::HybridDense | Family::Other => {
             scale_ppm(f.construction_modelled_bytes, CONSTRUCTION_CORRECTION_PPM)
         }
     };
-    term("construction", bytes, TermSource::Measured)
+    Some(term("construction", bytes, TermSource::Measured))
 }
 
 /// Qwen4 frees the checkpoint BF16 head (its NVFP4 copy is in the transient);
-/// dense keeps a BF16 dequant plus the re-quantized NVFP4 head.
-fn lm_head_term(f: &FitFacts) -> FitTerm {
+/// dense keeps a BF16 dequant plus the re-quantized NVFP4 head; GLM-5.3 keeps
+/// its head inside the resident spine checkpoint.
+fn lm_head_term(f: &FitFacts) -> Option<FitTerm> {
     let bf16 = signed(f.lm_head_elems.saturating_mul(2));
     let bytes = match f.family {
         Family::Qwen4 => -bf16,
+        Family::Glm53Fq4 => return None,
         Family::HybridDense | Family::Other => {
             bf16.saturating_add(signed(f.lm_head_elems.saturating_mul(9) / 16))
         }
     };
-    term("lm-head", bytes, TermSource::Modelled)
+    Some(term("lm-head", bytes, TermSource::Modelled))
 }
 
 fn family_constants(f: &FitFacts) -> Vec<FitTerm> {
+    if f.family == Family::Glm53Fq4 {
+        return f
+            .dflash
+            .then(|| {
+                term(
+                    "dflash-drafter",
+                    GLM53_DFLASH2_DRAFTER_BYTES,
+                    TermSource::Measured,
+                )
+            })
+            .into_iter()
+            .collect();
+    }
     let (growth, residual) = match f.family {
         Family::Qwen4 => (QWEN4_SERVE_GROWTH_BYTES, QWEN4_RESIDUAL_BYTES),
         Family::HybridDense | Family::Other => (DENSE_SERVE_GROWTH_BYTES, DENSE_RESIDUAL_BYTES),
+        Family::Glm53Fq4 => unreachable!(),
     };
     let scratch = (f.family == Family::Qwen4).then(|| {
         term(
@@ -262,16 +288,17 @@ pub(crate) fn estimate_discrete(
         TermSource::Modelled,
     );
     let construction = match f.family {
-        Family::Qwen4 => term(
+        Family::Qwen4 => Some(term(
             "construction",
             QWEN4_TARGET_LAYERS_BYTES,
             TermSource::Measured,
-        ),
-        Family::HybridDense | Family::Other => term(
+        )),
+        Family::Glm53Fq4 => None,
+        Family::HybridDense | Family::Other => Some(term(
             "construction",
             signed(f.construction_modelled_bytes),
             TermSource::Modelled,
-        ),
+        )),
     };
     let modelled = [
         ("qwen4-transient", f.qwen4_transient_bytes),
@@ -283,6 +310,11 @@ pub(crate) fn estimate_discrete(
     .into_iter()
     .filter(|(_, bytes)| *bytes > 0)
     .map(|(name, bytes)| term(name, signed(bytes), TermSource::Modelled));
+    let drafter_bytes = if f.family == Family::Glm53Fq4 {
+        GLM53_DFLASH2_DRAFTER_BYTES
+    } else {
+        DFLASH_DRAFTER_BYTES
+    };
     let extras = [
         (f.family == Family::Qwen4).then(|| {
             term(
@@ -306,12 +338,13 @@ pub(crate) fn estimate_discrete(
             )
         }),
         f.dflash
-            .then(|| term("dflash-drafter", DFLASH_DRAFTER_BYTES, TermSource::Measured)),
+            .then(|| term("dflash-drafter", drafter_bytes, TermSource::Measured)),
     ]
     .into_iter()
     .flatten();
-    let terms = [store, construction, lm_head_term(f)]
+    let terms = [Some(store), construction, lm_head_term(f)]
         .into_iter()
+        .flatten()
         .chain(modelled)
         .chain(extras)
         .collect();
@@ -339,8 +372,9 @@ pub(crate) fn estimate(
     .into_iter()
     .filter(|(_, bytes)| *bytes > 0)
     .map(|(name, bytes)| term(name, signed(bytes), TermSource::Modelled));
-    let terms = [store_term(f), construction_term(f), lm_head_term(f)]
+    let terms = [Some(store_term(f)), construction_term(f), lm_head_term(f)]
         .into_iter()
+        .flatten()
         .chain(modelled)
         .chain(family_constants(f))
         .collect();
@@ -541,6 +575,7 @@ pub(crate) fn resident_bytes(
 /// The serving skip the loader will apply: the offloaded PLE n-gram table
 /// when `ple-offload/manifest.json` exists, plus non-local PP layers / EP experts.
 fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> bool> {
+    let dsv41_skip = config.model_type == "deepseek_v41";
     let ple_prefix = (config.is_qwen4_exp()
         && model_dir.join("ple-offload/manifest.json").is_file())
     .then(|| {
@@ -556,6 +591,9 @@ fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> b
     let ep_skip =
         (config.ep_world_size > 1 && config.num_experts > 0).then(|| config.local_expert_range());
     Box::new(move |name| {
+        if dsv41_skip && spark_model::weight_loader::deepseek_v41::skip_tensor_for_serving(name) {
+            return true;
+        }
         if let Some((pp_start, pp_end, pp_rank)) = pp_skip {
             if name.starts_with("mtp.") && pp_rank > 0 {
                 return true;
@@ -586,11 +624,39 @@ fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> b
 fn checkpoint_resident(config: &ModelConfig, model_dir: &Path) -> Result<ResidentBytes> {
     let skip = preload_skip(config, model_dir);
     let mut tensors = Vec::new();
+    let mut fq4_pack_bytes = 0usize;
     for entry in std::fs::read_dir(model_dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|x| x == "safetensors") {
             tensors.extend(header_tensor_bytes(&read_header(&path)?)?);
+        } else if path.is_dir()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with("fq4-k")
+            && path.join("manifest.json").is_file()
+            && let Ok(summary) =
+                spark_model::weight_loader::deepseek_v41::fq4_arena::read_fq4_pack_summary(&path)
+        {
+            fq4_pack_bytes = fq4_pack_bytes
+                .saturating_add(usize::try_from(summary.total_pack_bytes).unwrap_or(usize::MAX));
         }
+    }
+    if tensors.is_empty() && fq4_pack_bytes > 0 {
+        // Standalone FluxQuant-4 checkpoints store non-routed weights under `spine/*.safetensors`
+        // (quantized to ~0.55x at load via OCP MXFP8 on large projections) plus the `fq4-k*` pack.
+        let spine_dir = model_dir.join("spine");
+        if spine_dir.is_dir() {
+            for entry in std::fs::read_dir(&spine_dir)? {
+                let path = entry?.path();
+                if path.extension().is_some_and(|x| x == "safetensors") {
+                    tensors.extend(header_tensor_bytes(&read_header(&path)?)?);
+                }
+            }
+        }
+        let mut res = resident_bytes(tensors, skip.as_ref());
+        // Spine loads in OCP MXFP8 (~62% of raw BF16 spine size on disk) + 100% resident FQ4 pack.
+        let spine_resident = (res.store as u128 * 62 / 100) as usize;
+        res.store = fq4_pack_bytes.saturating_add(spine_resident);
+        return Ok(res);
     }
     Ok(resident_bytes(tensors, skip.as_ref()))
 }
@@ -665,67 +731,103 @@ pub(crate) fn run_preload(
         );
         return Ok(None);
     }
-    let block = super::preflight::kv_block_bytes_all_layers_for_args(config, args)?;
-    let kv_uncapped = matches!(
-        std::env::var("FLUX_KV_POOL_UNCAPPED")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "YES")
-    );
-    let addressable = match args.kv_pool_tokens {
-        Some(tokens) => spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
-            tokens,
-            args.max_seq_len,
-            args.max_batch_size,
-            args.block_size,
-            args.enable_prefix_caching || kv_uncapped,
+    let facts = if family == Family::Glm53Fq4 {
+        let is_fq4 = spark_model::weight_loader::glm53_fq4::is_glm53_fq4_checkpoint(model_dir);
+        let positions = u32::try_from(args.max_seq_len)
+            .unwrap_or(spark_model::weight_loader::GLM53_MAX_CONTEXT_TOKENS)
+            .clamp(1, spark_model::weight_loader::GLM53_MAX_CONTEXT_TOKENS);
+        let batch = u32::try_from(args.max_batch_size.clamp(1, 8)).unwrap_or(1);
+        let arena_bytes = usize::try_from(
+            spark_model::model::glm53::Glm53ArenaPlan::for_context_batch_env(
+                batch, positions, true,
+            )?
+            .known_bytes,
         )
-        .checked_mul(block)
-        .ok_or_else(|| anyhow::anyhow!("KV pool byte overflow"))?,
-        None => super::preflight::kv_cache_addressable_bytes(
-            args.max_batch_size,
-            args.max_seq_len,
-            args.block_size,
-            block,
-        )?,
-    };
-    let dflash_releases_mtp = args.dflash
-        && !args.speculative
-        && std::env::var("ATLAS_QWEN4_RELEASE_UNUSED").ok().as_deref() == Some("1");
-    let facts = FitFacts {
-        family,
-        checkpoint_bytes: checkpoint,
-        mtp_release_bytes: if family == Family::Qwen4
-            && (super::speculative_draft_count(args).is_none() || dflash_releases_mtp)
-        {
-            resident.mtp
-        } else {
-            0
-        },
-        fp8_weight_cache: fp8_weight_cache_selected(),
-        construction_modelled_bytes: super::weights::construction_overhead_bytes(config).total(),
-        qwen4_transient_bytes: super::preflight::qwen4_construction_transient_bytes(
-            config,
-            super::speculative_draft_count(args).is_some(),
-        )?,
-        lm_head_elems: config.vocab_size.saturating_mul(config.hidden_size),
-        pools_bytes: breakdown
-            .ssm_pool_bytes
-            .saturating_add(breakdown.ssm_snapshot_bytes)
-            .saturating_add(breakdown.ple_history_bytes),
-        arena_bytes: buffer_arena_bytes,
-        kv_bytes: super::preflight::kv_cache_projected_bytes(
-            addressable,
-            mem_available.saturating_sub(checkpoint),
-            inference_reserve,
-            args.gpu_memory_utilization,
-        ),
-        qsa_bytes: breakdown
-            .qsa_side_cache_bytes
-            .saturating_add(breakdown.qsa_fp8_shadow_bytes)
-            .saturating_add(breakdown.batched_k5_lane_bytes),
-        dflash: args.dflash,
+        .unwrap_or(usize::MAX);
+        let walk_scratch_bytes = usize::try_from(
+            spark_model::model::glm53::Glm53Exl3Model::estimated_walk_scratch_bytes(
+                positions, is_fq4,
+            )?,
+        )
+        .unwrap_or(usize::MAX);
+        FitFacts {
+            family,
+            checkpoint_bytes: checkpoint,
+            mtp_release_bytes: 0,
+            fp8_weight_cache: false,
+            construction_modelled_bytes: 0,
+            qwen4_transient_bytes: 0,
+            lm_head_elems: 0,
+            pools_bytes: 0,
+            arena_bytes: arena_bytes.saturating_add(walk_scratch_bytes),
+            kv_bytes: 0,
+            qsa_bytes: 0,
+            dflash: args.dflash,
+        }
+    } else {
+        let block = super::preflight::kv_block_bytes_all_layers_for_args(config, args)?;
+        let kv_uncapped = matches!(
+            std::env::var("FLUX_KV_POOL_UNCAPPED")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "YES")
+        );
+        let addressable = match args.kv_pool_tokens {
+            Some(tokens) => spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
+                tokens,
+                args.max_seq_len,
+                args.max_batch_size,
+                args.block_size,
+                args.enable_prefix_caching || kv_uncapped,
+            )
+            .checked_mul(block)
+            .ok_or_else(|| anyhow::anyhow!("KV pool byte overflow"))?,
+            None => super::preflight::kv_cache_addressable_bytes(
+                args.max_batch_size,
+                args.max_seq_len,
+                args.block_size,
+                block,
+            )?,
+        };
+        let dflash_releases_mtp = args.dflash
+            && !args.speculative
+            && std::env::var("ATLAS_QWEN4_RELEASE_UNUSED").ok().as_deref() == Some("1");
+        FitFacts {
+            family,
+            checkpoint_bytes: checkpoint,
+            mtp_release_bytes: if family == Family::Qwen4
+                && (super::speculative_draft_count(args).is_none() || dflash_releases_mtp)
+            {
+                resident.mtp
+            } else {
+                0
+            },
+            fp8_weight_cache: fp8_weight_cache_selected(),
+            construction_modelled_bytes: super::weights::construction_overhead_bytes(config)
+                .total(),
+            qwen4_transient_bytes: super::preflight::qwen4_construction_transient_bytes(
+                config,
+                super::speculative_draft_count(args).is_some(),
+            )?,
+            lm_head_elems: config.vocab_size.saturating_mul(config.hidden_size),
+            pools_bytes: breakdown
+                .ssm_pool_bytes
+                .saturating_add(breakdown.ssm_snapshot_bytes)
+                .saturating_add(breakdown.ple_history_bytes),
+            arena_bytes: buffer_arena_bytes,
+            kv_bytes: super::preflight::kv_cache_projected_bytes(
+                addressable,
+                mem_available.saturating_sub(checkpoint),
+                inference_reserve,
+                args.gpu_memory_utilization,
+            ),
+            qsa_bytes: breakdown
+                .qsa_side_cache_bytes
+                .saturating_add(breakdown.qsa_fp8_shadow_bytes)
+                .saturating_add(breakdown.batched_k5_lane_bytes),
+            dflash: args.dflash,
+        }
     };
     let est = if let Some(total_vram) = discrete_total_vram {
         estimate_discrete(&facts, mem_available, total_vram)
@@ -935,5 +1037,43 @@ mod discrete_tests {
         };
         let est_tp2 = estimate_discrete(&fn_tp2_4m, 95 * GIB, 96 * GIB);
         assert!(est_tp2.fits(), "{}", est_tp2.render());
+    }
+
+    #[test]
+    fn glm53_fq4_estimate_omits_qwen_phantom_terms_and_uses_659_mib_dflash2() {
+        let mut cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "glm5_next".to_string();
+        assert_eq!(Family::of(&cfg), Family::Glm53Fq4);
+
+        let base = FitFacts {
+            family: Family::Glm53Fq4,
+            checkpoint_bytes: 95 * GIB,
+            mtp_release_bytes: 0,
+            fp8_weight_cache: false,
+            construction_modelled_bytes: 20 * GIB,
+            qwen4_transient_bytes: 0,
+            lm_head_elems: 154_880 * 4_096,
+            pools_bytes: 0,
+            arena_bytes: 5 * GIB,
+            kv_bytes: 0,
+            qsa_bytes: 0,
+            dflash: false,
+        };
+        let est_plain = estimate(&base, 118 * GIB, 12_288 * MIB);
+        assert!(est_plain.term("construction").is_none());
+        assert!(est_plain.term("serve-growth").is_none());
+        assert!(est_plain.term("lm-head").is_none());
+        assert!(est_plain.term("dflash-drafter").is_none());
+        assert_eq!(est_plain.need_bytes(), 100 * GIB);
+        assert!(est_plain.fits(), "{}", est_plain.render());
+
+        let with_dflash = FitFacts {
+            dflash: true,
+            ..base
+        };
+        let est_dflash = estimate(&with_dflash, 118 * GIB, 12_288 * MIB);
+        let dflash_term = est_dflash.term("dflash-drafter").expect("dflash2 row");
+        assert_eq!(dflash_term.bytes, 659 * MIB as i64);
+        assert_eq!(est_dflash.need_bytes(), 100 * GIB + 659 * MIB);
     }
 }

@@ -103,10 +103,42 @@ impl GammaDownshiftConfig {
         deep_width: 4,
     };
 
+    /// Calibrated defaults for `block_size = 16` (`gamma = 15`, e.g.
+    /// `Qwen4-35B-A3B-DSpark16`): full `gamma = 15` (`K = 16`) on code/math,
+    /// stepping down along the `15 -> 7 -> 4` ladder (`K = 8` mid tier,
+    /// `K = 5` deep tier) on sustained low-acceptance prose or `<think>` spans,
+    /// snapping back to full width on any full-frame hit or `ema >= 2.6`.
+    #[allow(dead_code)]
+    pub(super) const BLOCK16: Self = Self {
+        warmup_frames: 4,
+        low_streak_frames: 4,
+        ema_alpha: 0.3,
+        downshift_below: 2.15,
+        deep_below: 1.75,
+        snap_back_at: 2.6,
+        mid_width: 7,
+        deep_width: 4,
+    };
+
+    /// Select the downshift profile for an explicit drafter `block_size`.
+    #[must_use]
+    #[allow(dead_code)]
+    pub(super) const fn for_block_size(block_size: usize) -> Self {
+        if block_size <= 8 {
+            Self::BLOCK8
+        } else if block_size == 16 {
+            Self::BLOCK16
+        } else {
+            Self::DEFAULT
+        }
+    }
+
     #[must_use]
     pub(super) const fn for_max_proposed(max_proposed: usize) -> Self {
         if max_proposed <= 7 {
             Self::BLOCK8
+        } else if max_proposed >= 15 {
+            Self::BLOCK16
         } else {
             Self::DEFAULT
         }
@@ -418,3 +450,40 @@ pub(super) fn retire_seq(seq_key: u64) {
 #[cfg(test)]
 #[path = "dflash_gamma_downshift_tests.rs"]
 mod dflash_gamma_downshift_tests;
+
+#[cfg(test)]
+mod block16_downshift_tests {
+    use super::*;
+
+    #[test]
+    fn block16_ladder_transitions_15_to_7_to_4_and_snaps_back() {
+        let cfg = GammaDownshiftConfig::for_block_size(16);
+        assert_eq!(cfg, GammaDownshiftConfig::BLOCK16);
+        assert_eq!(
+            GammaDownshiftConfig::for_block_size(8),
+            GammaDownshiftConfig::BLOCK8
+        );
+
+        let mut ctl = GammaDownshift::new();
+        assert_eq!(ctl.width(&cfg, 15), 15);
+        // 4 warmup frames accepting 2/15 -> EMA = 2.0 (in [1.75, 2.15)) -> Mid (7).
+        for _ in 0..4 {
+            assert_eq!(ctl.width(&cfg, 15), 15);
+            ctl.observe(&cfg, 15, 2);
+        }
+        assert_eq!(ctl.tier(), GammaTier::Mid);
+        assert_eq!(ctl.width(&cfg, 15), 7);
+
+        // Sustained 1/7 accepts pull EMA below 1.75 -> Deep (4).
+        for _ in 0..4 {
+            ctl.observe(&cfg, 7, 1);
+        }
+        assert_eq!(ctl.tier(), GammaTier::Deep);
+        assert_eq!(ctl.width(&cfg, 15), 4);
+
+        // Full hit (4/4) snaps back to Full (15) immediately.
+        ctl.observe(&cfg, 4, 4);
+        assert_eq!(ctl.tier(), GammaTier::Full);
+        assert_eq!(ctl.width(&cfg, 15), 15);
+    }
+}

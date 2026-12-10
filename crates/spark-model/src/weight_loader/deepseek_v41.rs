@@ -34,6 +34,8 @@ pub mod attn_block;
 pub mod cb3_arena;
 pub mod device_allocs;
 pub mod forward;
+pub mod fq4_arena;
+pub mod fq4_moe;
 pub mod fwd;
 pub mod image_splice;
 pub mod indexer;

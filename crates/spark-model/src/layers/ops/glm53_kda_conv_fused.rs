@@ -12,8 +12,10 @@
 //! pinned ABI alone, and it is deliberate: the two launchers must be compared
 //! by reading them, not by sharing a helper that could be edited once.
 
+use std::sync::OnceLock;
+
 use anyhow::{Context, Result, bail};
-use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::GgmlIqBuffer;
@@ -21,6 +23,48 @@ use super::glm53_kda_conv::{
     CHANNELS, Glm53KdaConvBuffers, Glm53KdaConvKernel, Glm53KdaConvPlan, STREAMS, THREADS,
     validate_buffers,
 };
+
+/// Tokens processed per block along `blockIdx.y` in the tiled fused conv kernel.
+const CONV_TILE_T: u32 = 128;
+/// Minimum total rows (`batch * queries`) before dispatching the token-tiled kernel.
+const TILED_CONV_MIN_ROWS: u64 = 256;
+
+#[derive(Clone, Copy)]
+struct CachedFusedConvKernels {
+    backend_ptr: usize,
+    finalize_handle: u64,
+    fused: KernelHandle,
+    fused_tiled: KernelHandle,
+}
+
+fn cached_fused_conv_kernels(
+    gpu: &dyn GpuBackend,
+    finalize: KernelHandle,
+) -> Result<(KernelHandle, KernelHandle)> {
+    static CACHE: OnceLock<CachedFusedConvKernels> = OnceLock::new();
+    let backend_ptr = std::ptr::from_ref(gpu).cast::<()>().addr();
+    if let Some(entry) = CACHE.get()
+        && entry.backend_ptr == backend_ptr
+        && entry.finalize_handle == finalize.0
+    {
+        return Ok((entry.fused, entry.fused_tiled));
+    }
+    let fused = gpu.kernel(
+        "glm53_kda_conv_fused",
+        "atlas_glm53_kda_conv_f32_stage_fused",
+    )?;
+    let fused_tiled = gpu.kernel(
+        "glm53_kda_conv_fused",
+        "atlas_glm53_kda_conv_f32_stage_fused_tiled",
+    )?;
+    let _ = CACHE.set(CachedFusedConvKernels {
+        backend_ptr,
+        finalize_handle: finalize.0,
+        fused,
+        fused_tiled,
+    });
+    Ok((fused, fused_tiled))
+}
 
 impl Glm53KdaConvKernel {
     /// Run the conv stage directly off the combined `[tokens][3][8192]` EXL3
@@ -84,10 +128,18 @@ impl Glm53KdaConvKernel {
                 bail!("GLM KDA fused conv combined buffer overlaps {name}");
             }
         }
-        let fused = gpu.kernel(
-            "glm53_kda_conv_fused",
-            "atlas_glm53_kda_conv_f32_stage_fused",
-        )?;
+        let (fused, fused_tiled) = cached_fused_conv_kernels(gpu, self.finalize)?;
+        let rows = u64::from(plan.batch) * u64::from(plan.queries);
+        let (stage_kernel, grid_y) = if rows >= TILED_CONV_MIN_ROWS {
+            let tiles_per_batch = plan.queries.div_ceil(CONV_TILE_T);
+            let grid_y = plan
+                .batch
+                .checked_mul(tiles_per_batch)
+                .context("GLM KDA tiled fused conv grid overflow")?;
+            (fused_tiled, grid_y)
+        } else {
+            (fused, plan.batch)
+        };
         gpu.memset_async(
             buffers.published_nonces_u64.ptr,
             0,
@@ -95,8 +147,8 @@ impl Glm53KdaConvKernel {
             stream,
         )?;
         gpu.memset_async(buffers.published_ends_u32.ptr, 0, plan.end_bytes, stream)?;
-        KernelLaunch::new(gpu, fused)
-            .grid([CHANNELS.div_ceil(THREADS), plan.batch, STREAMS])
+        KernelLaunch::new(gpu, stage_kernel)
+            .grid([CHANNELS.div_ceil(THREADS), grid_y, STREAMS])
             .block([THREADS, 1, 1])
             .arg_ptr(combined_bf16.ptr)
             .arg_ptr(buffers.q_weight_f32.ptr)

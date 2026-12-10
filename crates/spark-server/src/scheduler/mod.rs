@@ -571,8 +571,15 @@ pub fn run(
     ) {
         tracing::info!("{receipt}");
     }
+    // GLM-5.3 speculation runs its own policy-before-commit verifier; every
+    // other model takes `step_mtp` unchanged. When `--ngram-speculative` is
+    // paired with `--dflash` on GLM-5.3, the policy driver checks for an exact
+    // suffix match before falling through to DFlash2 instead of routing to the
+    // standalone K=2 `step_ngram` path.
+    let glm_policy = model.requires_verify_policy();
+    let glm_hybrid_ngram = glm_policy && use_mtp && use_ngram_speculative;
     let chunked = max_prefill_tokens > 0;
-    let mut ngram_proposer = if use_ngram_speculative {
+    let mut ngram_proposer = if use_ngram_speculative && !glm_hybrid_ngram {
         Some(NgramProposer::new(4)) // 4-gram context
     } else {
         None
@@ -782,9 +789,6 @@ pub fn run(
         // startup state (which can race the loader or inherit the old model).
         honor_eos_inside_thinking: None,
     };
-    // GLM-5.3 speculation runs its own policy-before-commit verifier; every
-    // other model takes `step_mtp` unchanged.
-    let glm_policy = model.requires_verify_policy();
     let glm_settings = glm53_policy_driver::DecodeSettings {
         think_end_token,
         think_start_token,
@@ -793,6 +797,11 @@ pub fn run(
         tool_call_end_token,
         reflection_suppress_ids: &reflection_suppress_ids,
         adaptive_sampling,
+        ngram_mode: if glm_hybrid_ngram {
+            glm53_policy_driver::GlmNgramMode::Enabled
+        } else {
+            glm53_policy_driver::GlmNgramMode::Disabled
+        },
     };
     let mut snapshot_steps: u64 = 0;
     let mut last_session_eviction = Instant::now();
@@ -1160,7 +1169,7 @@ pub fn run(
                             adaptive_sampling,
                         );
                     }
-                } else if use_ngram_speculative {
+                } else if use_ngram_speculative && !glm_hybrid_ngram {
                     let eligible = active.len() == 1
                         && active[0].grammar_state.is_none()
                         && (!active[0].inside_thinking || think_ctx.enabled)

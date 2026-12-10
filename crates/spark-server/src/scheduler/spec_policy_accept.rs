@@ -1311,6 +1311,10 @@ pub(super) fn resolve_valid_rejection_q_len(
     }
 }
 
+/// Per-slot row stride in the shared GPU `(q_cand_ids, q_probs)` buffer
+/// (must match `spark_model::layers::dflash_head::noise_pass::REJECTION_SLOT_STRIDE`).
+const REJECTION_SLOT_STRIDE: usize = 16;
+
 /// Append `k_verify` contiguous [`spark_model::RejectionVerifyRowSpec`] entries
 /// starting at `row_base` using an explicit `q_fence` (pure testable core).
 #[allow(clippy::too_many_arguments)]
@@ -1331,7 +1335,11 @@ pub(super) fn push_rejection_tail_row_specs_with_fence(
             let valid_q_len =
                 resolve_valid_rejection_q_len(q_fence, a.seq.slot_idx, base_pos, drafts.len());
             for r in 0..k_verify {
-                let q_idx = a.seq.slot_idx.checked_mul(8).and_then(|b| b.checked_add(r));
+                let q_idx = a
+                    .seq
+                    .slot_idx
+                    .checked_mul(REJECTION_SLOT_STRIDE)
+                    .and_then(|b| b.checked_add(r));
                 let is_draft = r < drafts.len()
                     && r + 1 < k_verify
                     && r < valid_q_len
@@ -1361,7 +1369,11 @@ pub(super) fn push_rejection_tail_row_specs_with_fence(
         }
         RejectionTailRowMode::GreedyArgmax => {
             for r in 0..k_verify {
-                let q_idx = a.seq.slot_idx.checked_mul(8).and_then(|b| b.checked_add(r));
+                let q_idx = a
+                    .seq
+                    .slot_idx
+                    .checked_mul(REJECTION_SLOT_STRIDE)
+                    .and_then(|b| b.checked_add(r));
                 let is_draft = r < drafts.len()
                     && r + 1 < k_verify
                     && q_idx
@@ -2408,10 +2420,10 @@ mod fast_argmax_tests {
 #[cfg(test)]
 mod rejection_verify_tests {
     use super::{
-        RejectionTailRowMode, VerifyLogitsFormat, batched_rejection_seq_eligible,
-        classify_rejection_tail_row_mode, dflash_content_accept_rejection_routed,
-        dflash_thinking_rejection_accept_routed, push_rejection_tail_row_specs_with_fence,
-        resolve_valid_rejection_q_len,
+        REJECTION_SLOT_STRIDE, RejectionTailRowMode, VerifyLogitsFormat,
+        batched_rejection_seq_eligible, classify_rejection_tail_row_mode,
+        dflash_content_accept_rejection_routed, dflash_thinking_rejection_accept_routed,
+        push_rejection_tail_row_specs_with_fence, resolve_valid_rejection_q_len,
     };
     use crate::scheduler::device_topk_spec::DeviceRow;
     use crate::scheduler::stochastic_verify_walk::SpecVerifyPolicy;
@@ -2860,7 +2872,7 @@ mod rejection_verify_tests {
 
         // 1. Eligible post-thinking content seq (`slot=3`, `abs_pos=8`, `drafts=[10,11,12]`,
         //    truncated `valid_len=2` fence):
-        //    - r=0,1: draft rows with `q_row_idx = 3*8 + r = 24, 25` and `(THINK_START, THINK_END)` masks
+        //    - r=0,1: draft rows with `q_row_idx = 3*16 + r = 48, 49` and `(THINK_START, THINK_END)` masks
         //    - r=2 (beyond truncated valid_len): `REJECTION_BONUS_Q_ROW_IDX`, `draft_token = 0`
         //    - r=3 (bonus row): `REJECTION_BONUS_Q_ROW_IDX`, `draft_token = 0`
         let a = make_seq(3, false);
@@ -2881,17 +2893,39 @@ mod rejection_verify_tests {
         );
         assert_eq!(reqs.len(), 4);
         assert_eq!(reqs[0].row_idx, 10);
-        assert_eq!(reqs[0].q_row_idx, 24);
+        assert_eq!(reqs[0].q_row_idx, 48);
         assert_eq!(reqs[0].draft_token, 10);
         assert_eq!(reqs[0].mask_tok0, THINK_START);
         assert_eq!(reqs[0].mask_tok1, THINK_END);
         assert_eq!(reqs[0].min_p, 0.05);
-        assert_eq!(reqs[1].q_row_idx, 25);
+        assert_eq!(reqs[1].q_row_idx, 49);
         assert_eq!(reqs[1].draft_token, 11);
         assert_eq!(reqs[2].q_row_idx, REJECTION_BONUS_Q_ROW_IDX);
         assert_eq!(reqs[2].draft_token, 0);
         assert_eq!(reqs[3].q_row_idx, REJECTION_BONUS_Q_ROW_IDX);
         assert_eq!(reqs[3].draft_token, 0);
+
+        // 1b. Variable-K gamma=15 (`k_verify = 16`, `slot = 63`): all 15 draft rows
+        //     (`63 * 16 + 0..15 = 1008..=1022 < 1024`) map cleanly and row 15 is bonus.
+        let a15 = make_seq(63, false);
+        let drafts15: Vec<u32> = (100..115).collect();
+        let mut reqs15 = Vec::new();
+        push_rejection_tail_row_specs_with_fence(
+            &mut reqs15,
+            &a15,
+            &drafts15,
+            0,
+            16,
+            RejectionTailRowMode::Rejection,
+            Some((63, 8, 15)),
+        );
+        assert_eq!(reqs15.len(), 16);
+        for (r, req) in reqs15.iter().take(15).enumerate() {
+            assert_eq!(req.q_row_idx, (63 * REJECTION_SLOT_STRIDE + r) as u32);
+            assert_eq!(req.draft_token, drafts15[r]);
+        }
+        assert_eq!(reqs15[15].q_row_idx, REJECTION_BONUS_Q_ROW_IDX);
+        assert_eq!(reqs15[15].draft_token, 0);
 
         // 2. Stale/mismatched `q` fence (wrong slot or wrong abs_pos) -> valid_len == 0!
         assert_eq!(resolve_valid_rejection_q_len(Some((2, 8, 4)), 3, 8, 3), 0);
@@ -2899,8 +2933,8 @@ mod rejection_verify_tests {
         assert_eq!(resolve_valid_rejection_q_len(None, 3, 8, 3), 0);
         assert_eq!(resolve_valid_rejection_q_len(Some((3, 8, 5)), 3, 8, 3), 3);
 
-        // 3. Slot exceeding `REJECTION_Q_ROW_CAP / 8` fails closed to `REJECTION_BONUS_Q_ROW_IDX`.
-        let high_slot = REJECTION_Q_ROW_CAP / 8;
+        // 3. Slot exceeding `REJECTION_Q_ROW_CAP / REJECTION_SLOT_STRIDE` fails closed to `REJECTION_BONUS_Q_ROW_IDX`.
+        let high_slot = REJECTION_Q_ROW_CAP / REJECTION_SLOT_STRIDE;
         let a_high = make_seq(high_slot, true);
         let mut reqs_high = Vec::new();
         push_rejection_tail_row_specs_with_fence(
@@ -2916,7 +2950,7 @@ mod rejection_verify_tests {
         assert_eq!(reqs_high[0].mask_tok0, REJECTION_NO_MASK_TOKEN);
         assert_eq!(reqs_high[0].mask_tok1, REJECTION_NO_MASK_TOKEN);
 
-        // 4. Greedy row (`T == 0.0`): temp=0.0, draft rows carry slot*8+r + draft_token,
+        // 4. Greedy row (`T == 0.0`): temp=0.0, draft rows carry slot*16+r + draft_token,
         //    bonus row carries `REJECTION_BONUS_Q_ROW_IDX`.
         let mut greedy = make_seq(2, false);
         greedy.temperature = 0.0;
@@ -2935,9 +2969,9 @@ mod rejection_verify_tests {
             None,
         );
         assert_eq!(reqs_g[0].temperature, 0.0);
-        assert_eq!(reqs_g[0].q_row_idx, 16);
+        assert_eq!(reqs_g[0].q_row_idx, 32);
         assert_eq!(reqs_g[0].draft_token, 10);
-        assert_eq!(reqs_g[1].q_row_idx, 17);
+        assert_eq!(reqs_g[1].q_row_idx, 33);
         assert_eq!(reqs_g[1].draft_token, 11);
         assert_eq!(reqs_g[2].q_row_idx, REJECTION_BONUS_Q_ROW_IDX);
         assert_eq!(reqs_g[2].draft_token, 0);

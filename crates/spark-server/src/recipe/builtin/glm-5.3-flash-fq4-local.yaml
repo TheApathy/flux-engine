@@ -1,0 +1,75 @@
+# Built-in recipe: GLM-5.3-Flash FluxQuant-4 (`glm53-fq4-e8f16-k288`), target-only long-context & C=1..8 concurrent serving.
+# Zero-pruning (`288/288` routed experts 100% resident in GB10 UMA, V2 Hadamard-128 NVFP4 spine +
+# FP8-Latent per-row-scaled DSA KV, 64K x 8 = 524K KV pool, 827 tok/s prefill, 47.7 tok/s @ C=8).
+recipe_version: "2"
+model: GLM-5.3-Flash-FQ4
+runtime: atlas
+container: local
+metadata:
+  maintainer: flux-engine
+  category: agent
+  model_params: 320B
+  quantization: fq4-e8f16
+  kv_dtype: fp8
+  description: |
+    GLM-5.3-Flash (KDA + DSA + mHC MoE) in FluxQuant-4 (`glm53-fq4-e8f16-k288`: 288/288 routed
+    experts 100% UMA-resident, 0% pruning, V2 FP16x2 Hadamard-128 NVFP4 spine, FP8-Latent DSA KV,
+    2048-row SMEM-staged flattened CSR MoE prefill; 0.1037/0.1135 KL, 827 tok/s cold prefill,
+    17.9 tok/s C=1, 38.8 tok/s C=4, 47.7 tok/s C=8 across 64K x 8 = 524K KV pool on 1x DGX Spark).
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  max_model_len: 65536
+  max_prefill_tokens: 8192
+  max_batch_size: 8
+  max_num_seqs: 8
+  oom_guard_mb: 6144
+atlas:
+  model_type: glm5_next
+  resident_gb: 88
+  headroom_gb: 7
+  run_alone: true
+  env:
+    ATLAS_FQ4_RESIDENT_EXPERTS: "288"
+    ATLAS_FQ4_WIDTH_PROFILE: "auto"
+    ATLAS_GLM53_CUBLASLT_PREWARM: "1"
+    ATLAS_GLM53_DSA_KV_FP8: "1"
+    ATLAS_GLM53_EXACT_VERIFY: "1"
+    ATLAS_GLM53_EXACT_WIDE_DSA_PRECOMPUTE: "1"
+    ATLAS_GLM53_EXACT_WIDE_KDA_BATCH_COPY: "1"
+    ATLAS_GLM53_EXACT_WIDE_ROWEXACT: "1"
+    ATLAS_GLM53_EXL3_KDA_QKV_GRID_ORDER: "row-x"
+    ATLAS_GLM53_EXL3_LAST_ROW_HEAD: "1"
+    ATLAS_GLM53_EXL3_MOE_PREFILL_DIRECT_COMBINE: "1"
+    ATLAS_GLM53_EXL3_ROUTE_PRIVATE: "1"
+    ATLAS_GLM53_EXL3_ROUTE_PRIVATE_PREFILL: "1"
+    ATLAS_GLM53_FFN_GRAPHS: "1"
+    ATLAS_GLM53_FFN_GRAPHS_SCALAR: "1"
+    ATLAS_GLM53_FQ4_BF16_SPINE: "nvfp4"
+    ATLAS_GLM53_FQ4_MAX_BATCH: "8"
+    ATLAS_GLM53_LAYER_MAJOR_PREFILL: "1"
+    ATLAS_GLM53_LAYER_MAJOR_PREFILL_ROWS: "2048"
+    ATLAS_GLM53_LAYER_MAJOR_VISION_PREFILL: "0"
+    ATLAS_GLM53_PARTIAL_WIDE_REPLAY: "1"
+    ATLAS_GLM53_PHASE_TIMING: "0"
+    ATLAS_GLM53_VISION_FLASH_ATTN: "1"
+    ATLAS_GLM53_WIDE_PREFILL: "1"
+    ATLAS_GLM53_WIDE_PREFILL_ROWS: "8"
+    ATLAS_GLM53_EXL3_MOE_CHUNK_ROWS: "64"
+    ATLAS_GLM53_EXL3_PREFILL_RECONSTRUCT: "1"
+    ATLAS_GLM53_EXL3_RECONSTRUCT_PRECISION: "f16"
+    ATLAS_GLM53_EXL3_RECONSTRUCT_DTYPE: "bf16"
+    ATLAS_GLM53_ROUTER_GEMM: "1"
+    ATLAS_GLM53_HC_PRE_GEMM: "2"
+    ATLAS_GLM53_HC_PRE_WIDE: "1"
+    ATLAS_GLM53_DSA_ABSORB_GEMM: "1"
+    ATLAS_GLM53_DSA_DECODE_MMA: "1"
+    ATLAS_GLM53_DSA_SELECTED_MMA: "3"
+    ATLAS_GLM53_KDA_CONV_FUSED: "1"
+    ATLAS_GLM53_KDA_OOP: "1"
+    ATLAS_GLM53_DSA_DENSE_FAST: "1"
+    ATLAS_GLM53_DSA_DENSE_INDEXER_SKIP: "1"
+    ATLAS_GLM53_HC_POST_PROMPT: "1"
+    ATLAS_GLM53_DSA_SELECTED_ROWS: "1"
+    ATLAS_GLM53_DSA_SCORE_ROWS: "1"
+    ATLAS_GLM53_KDA_RR_PREFETCH: "3"

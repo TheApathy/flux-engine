@@ -408,11 +408,89 @@ fn dflash_batched_proposer_state_reserve(args: &cli::ServeArgs) -> Result<usize>
     )
 }
 
+/// Dedicated preflight reserve for GLM-5.3 (`glm5_next`), which owns its own
+/// KDA/DSA arena (`Glm53ArenaPlan`) and `Glm53WalkScratch` and never allocates
+/// the generic Qwen3.5 `SsmStatePool` or paged KV cache.
+fn preflight_reserve_glm53(args: &cli::ServeArgs, free_mem: usize) -> Result<ReservePreflight> {
+    let max_ctx = spark_model::weight_loader::GLM53_MAX_CONTEXT_TOKENS as usize;
+    anyhow::ensure!(
+        args.max_seq_len > 0 && args.max_seq_len <= max_ctx,
+        "GLM-5.3 --max-seq-len {} is outside 1..={max_ctx}",
+        args.max_seq_len
+    );
+    let positions = u32::try_from(args.max_seq_len).context("GLM-5.3 max_seq_len exceeds u32")?;
+    let batch = u32::try_from(args.max_batch_size.clamp(1, 8))
+        .context("GLM-5.3 max_batch_size conversion")?;
+    let arena_plan =
+        spark_model::model::glm53::Glm53ArenaPlan::for_context_batch_env(batch, positions, true)?;
+    let buffer_arena_bytes =
+        usize::try_from(arena_plan.known_bytes).context("GLM-5.3 arena bytes overflow")?;
+    let walk_scratch_bytes = usize::try_from(
+        spark_model::model::glm53::Glm53Exl3Model::estimated_walk_scratch_bytes(positions, true)?,
+    )
+    .context("GLM-5.3 walk scratch bytes overflow")?;
+    let cuda_headroom_bytes = 512 * MIB;
+    let inference_reserve = checked_preflight_add(
+        walk_scratch_bytes,
+        cuda_headroom_bytes,
+        "GLM-5.3 walk scratch + CUDA headroom",
+    )?;
+    let total_reserve = checked_preflight_add(
+        inference_reserve,
+        buffer_arena_bytes,
+        "GLM-5.3 total reserve",
+    )?;
+    if total_reserve > free_mem {
+        anyhow::bail!(
+            "Preflight failed (GLM-5.3): arena + walk scratch need {:.2} GB \
+             (arena={} MB, scratch+headroom={} MB) for --max-seq-len={} --max-batch-size={}, \
+             but only {:.2} GB is free before weights load.",
+            total_reserve as f64 / (1024.0 * 1024.0 * 1024.0),
+            buffer_arena_bytes / MIB,
+            inference_reserve / MIB,
+            args.max_seq_len,
+            batch,
+            free_mem as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+    }
+    let resolved_prefill = super::resolve_prefill_budget(args, 0)?;
+    tracing::info!(
+        "Preflight reserve (GLM-5.3): arena={} MB (batch={}, positions={}), walk_scratch={} MB, \
+         headroom={} MB (pre-load free: {:.1} GB)",
+        buffer_arena_bytes / MIB,
+        batch,
+        positions,
+        walk_scratch_bytes / MIB,
+        cuda_headroom_bytes / MIB,
+        free_mem as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    Ok(ReservePreflight {
+        inference_reserve,
+        buffer_arena_bytes,
+        gdn_two_phase_bytes: 0,
+        prefill_budget: resolved_prefill.prefill_budget,
+        max_batch_tokens: resolved_prefill.max_batch_tokens,
+        breakdown: ReserveBreakdown {
+            ssm_pool_bytes: 0,
+            ssm_snapshot_bytes: 0,
+            gdn_two_phase_bytes: 0,
+            ple_history_bytes: 0,
+            cuda_headroom_bytes: inference_reserve,
+            qsa_side_cache_bytes: 0,
+            qsa_fp8_shadow_bytes: 0,
+            batched_k5_lane_bytes: 0,
+        },
+    })
+}
+
 pub(crate) fn preflight_reserve(
     args: &cli::ServeArgs,
     config: &ModelConfig,
     free_mem: usize,
 ) -> Result<ReservePreflight> {
+    if config.model_type == "glm5_next" {
+        return preflight_reserve_glm53(args, free_mem);
+    }
     let num_ssm_layers = config.num_ssm_layers();
     let speculative_drafts = super::speculative_draft_count(args);
     let has_mtp = speculative_drafts.is_some();
@@ -1081,40 +1159,48 @@ pub(crate) fn startup_projection(
     floor_bytes: usize,
     is_discrete: bool,
 ) -> Result<StartupProjection> {
-    let block_bytes = kv_block_bytes_all_layers_for_args(config, args)?;
-    let kv_uncapped = matches!(
-        std::env::var("FLUX_KV_POOL_UNCAPPED")
-            .ok()
-            .as_deref()
-            .map(str::trim),
-        Some("1" | "true" | "TRUE" | "yes" | "YES")
-    );
-    let addressable = match args.kv_pool_tokens {
-        Some(tokens) => spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
-            tokens,
-            args.max_seq_len,
-            args.max_batch_size,
-            args.block_size,
-            args.enable_prefix_caching || kv_uncapped,
+    let (target_construction_bytes, kv_projected) = if config.model_type == "glm5_next" {
+        (0, 0)
+    } else {
+        let block_bytes = kv_block_bytes_all_layers_for_args(config, args)?;
+        let kv_uncapped = matches!(
+            std::env::var("FLUX_KV_POOL_UNCAPPED")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "TRUE" | "yes" | "YES")
+        );
+        let addressable = match args.kv_pool_tokens {
+            Some(tokens) => spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
+                tokens,
+                args.max_seq_len,
+                args.max_batch_size,
+                args.block_size,
+                args.enable_prefix_caching || kv_uncapped,
+            )
+            .checked_mul(block_bytes)
+            .context("KV pool byte overflow")?,
+            None => kv_cache_addressable_bytes(
+                args.max_batch_size,
+                args.max_seq_len,
+                args.block_size,
+                block_bytes,
+            )?,
+        };
+        let projected = kv_cache_projected_bytes(
+            addressable,
+            available_bytes,
+            inference_reserve,
+            args.gpu_memory_utilization,
+        );
+        (
+            super::weights::construction_overhead_bytes(config).total(),
+            projected,
         )
-        .checked_mul(block_bytes)
-        .context("KV pool byte overflow")?,
-        None => kv_cache_addressable_bytes(
-            args.max_batch_size,
-            args.max_seq_len,
-            args.block_size,
-            block_bytes,
-        )?,
     };
-    let kv_projected = kv_cache_projected_bytes(
-        addressable,
-        available_bytes,
-        inference_reserve,
-        args.gpu_memory_utilization,
-    );
     Ok(StartupProjection {
         mem_available_bytes: available_bytes,
-        target_construction_bytes: super::weights::construction_overhead_bytes(config).total(),
+        target_construction_bytes,
         qwen4_transient_bytes: qwen4_construction_transient_bytes(
             config,
             super::speculative_draft_count(args).is_some(),
@@ -1707,5 +1793,26 @@ mod discrete_preflight_tests {
             kv_block_bytes_all_layers_for_args(&tp4_config, &args).unwrap(),
             102_400
         );
+    }
+
+    #[test]
+    fn glm53_preflight_bypasses_generic_ssm_pool_for_long_context_and_batched_decode() {
+        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+        config.model_type = "glm5_next".to_string();
+        let mut args = serve_args();
+        args.max_seq_len = 131_072;
+        args.max_batch_size = 4;
+
+        let res_128k_c4 = super::preflight_reserve(&args, &config, 118 * GIB).unwrap();
+        assert_eq!(res_128k_c4.breakdown.ssm_pool_bytes, 0);
+        assert_eq!(res_128k_c4.breakdown.ssm_snapshot_bytes, 0);
+        assert_eq!(res_128k_c4.gdn_two_phase_bytes, 0);
+        assert_eq!(res_128k_c4.breakdown.ple_history_bytes, 0);
+
+        args.max_seq_len = 524_288;
+        args.max_batch_size = 1;
+        let res_512k_c1 = super::preflight_reserve(&args, &config, 118 * GIB).unwrap();
+        assert_eq!(res_512k_c1.breakdown.ssm_pool_bytes, 0);
+        assert!(res_512k_c1.buffer_arena_bytes < 8 * GIB);
     }
 }

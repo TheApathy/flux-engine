@@ -69,6 +69,16 @@ pub struct Glm53Exl3DeviceLoadError {
 }
 
 impl Glm53Exl3DeviceStore {
+    /// Construct an empty device store when all spine weights reside in a native store.
+    pub const fn empty() -> Self {
+        Self {
+            tensors: BTreeMap::new(),
+            slabs: BTreeMap::new(),
+            allocated_bytes: 0,
+            payload_bytes: 0,
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&Glm53Exl3DeviceTensor> {
         self.tensors.get(name)
     }

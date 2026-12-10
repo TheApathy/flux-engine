@@ -197,7 +197,56 @@ impl Glm53Exl3Model {
             if !large_capture {
                 self.observe_committed_wide_rows(u32::try_from(chunk.len())?, stream)?;
             }
-            final_logits = logits.offset((chunk.len() - 1) * VOCAB * BF16_BYTES);
+            let last_row_at_zero = config.layer_major
+                && chunk.len() > 1
+                && std::env::var("ATLAS_GLM53_EXL3_LAST_ROW_HEAD").as_deref() != Ok("0");
+            final_logits = if last_row_at_zero {
+                logits
+            } else {
+                logits.offset((chunk.len() - 1) * VOCAB * BF16_BYTES)
+            };
+        }
+        Ok(final_logits)
+    }
+
+    pub(super) fn prefill_tokens_wide_for_slot(
+        &self,
+        slot: usize,
+        tokens: &[u32],
+        config: WidePrefillConfig,
+        stream: u64,
+    ) -> Result<DevicePtr> {
+        ensure!(!tokens.is_empty(), "GLM EXL3 wide prefill needs a token");
+        let large_capture = slot == 0 && config.layer_major && self.has_dflash2();
+        let mut final_logits = self.logits_ptr();
+        for range in chunk_ranges(tokens.len(), config.rows)? {
+            let chunk = &tokens[range];
+            if chunk.len() == 1 {
+                final_logits = self.decode_token_for_slot(slot, chunk[0], stream)?;
+                continue;
+            }
+            let logits = if large_capture {
+                self.prefill_layer_major_dflash2(chunk, config.rows, stream)?
+            } else if config.layer_major {
+                with_glm53_layer_major_prefill(|| {
+                    self.verify_tokens_full_for_slot(slot, chunk, stream)
+                })?
+            } else {
+                with_glm53_exact_wide_prefill(|| {
+                    self.verify_tokens_full_for_slot(slot, chunk, stream)
+                })?
+            };
+            if slot == 0 && !large_capture {
+                self.observe_committed_wide_rows(u32::try_from(chunk.len())?, stream)?;
+            }
+            let last_row_at_zero = config.layer_major
+                && chunk.len() > 1
+                && std::env::var("ATLAS_GLM53_EXL3_LAST_ROW_HEAD").as_deref() != Ok("0");
+            final_logits = if last_row_at_zero {
+                logits
+            } else {
+                logits.offset((chunk.len() - 1) * VOCAB * BF16_BYTES)
+            };
         }
         Ok(final_logits)
     }

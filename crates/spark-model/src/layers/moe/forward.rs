@@ -15,6 +15,16 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<DevicePtr> {
+        if self.has_fq4_routed() {
+            let output = ctx.buffers.moe_output();
+            self.forward_fq4_decode(input, output, ctx, stream)?;
+            return Ok(output);
+        }
+        if self.has_qtip_routed() {
+            let output = ctx.buffers.moe_output();
+            self.forward_qtip_decode(input, output, ctx, stream)?;
+            return Ok(output);
+        }
         // DEBUG-level dumps below do a blocking `gpu.synchronize` to read a
         // buffer back to the host; that is illegal while `stream` is inside
         // a CUDA graph capture (every SSM/attention layer's FFN routes

@@ -23,9 +23,10 @@ constexpr int OUTPUT_WIDTH = TOKEN_TOPK + COMPRESS_RATIO - 1;
 constexpr int NVFP4_GROUP_SIZE = 16;
 constexpr int VERIFY_K5_ROWS = 5;
 constexpr unsigned int VERIFY_K5_COMPLETE_MASK = (1u << VERIFY_K5_ROWS) - 1u;
-// Widest journaled verify frame (QWEN4_HYBRID_MAX_ROWS on the host). The undo
-// buffers hold this many rows; K5 keeps its own commit kernel below.
-constexpr int VERIFY_MAX_ROWS = 9;
+// Widest journaled verify frame (QWEN4_HYBRID_MAX_ROWS = 16 on the host).
+// The undo buffers and s_q shared memory hold this many rows (16 * 512 * 2 B
+// = 16 KiB SMEM); K5 keeps its own commit kernel below.
+constexpr int VERIFY_MAX_ROWS = 16;
 constexpr unsigned long long NO_COMPRESSED_OFFSET = ~0ull;
 
 __device__ __forceinline__ float fp8e4m3_to_f32(__nv_fp8_storage_t value) {
@@ -185,8 +186,8 @@ extern "C" __global__ void qwen4_qsa_commit_verify_k5_prefix(
     if (d == 0) *valid_mask = 0;
 }
 
-// Same commit for every other exact frame (2..=4 and 6..=9 rows: the
-// confidence-gated widths and wider drafts). Their rejected suffix can also
+// Same commit for every other exact frame (2..=4 and 6..=16 rows: the
+// confidence-gated widths and wider Dual-SAM / DFlash drafts). Their rejected suffix can also
 // cross a compression group in the four-row ring: rows of group g+1 overwrite
 // ring rows that g's ring-3 write pools later, so the journal is just as
 // necessary. Past four rows a frame writes some ring rows twice (rows r and
@@ -2842,5 +2843,237 @@ extern "C" __global__ void __launch_bounds__(1) qwen4_qsa_append_draft_pos(
     }
     for (int i = step_offset; i < max_drafts; ++i) {
         token_indices[base_width + i] = -1;
+    }
+}
+
+// GQA-8 grouped BF16 sparse attention partial kernel for Qwen4-35B-A3B
+// (num_query_heads == num_kv_heads * 8, head_dim == 256, num_splits >= 8).
+// Launches grid [num_kv_heads, num_splits, num_rows] instead of
+// [num_query_heads, num_splits, num_rows], loading each selected K/V vector
+// and walking token_indices/block_table ONCE for all 8 query heads sharing a
+// KV head (8x less KV cache bandwidth). Emits identical (partial_output,
+// partial_max, partial_sum) layout for sparse_attention_bf16_reduce_*_rows.
+extern "C" __global__ void __launch_bounds__(256, 4) qwen4_qsa_sparse_attention_bf16_partial_rows_gqa8(
+    const __nv_bfloat16* __restrict__ query,
+    const __nv_bfloat16* __restrict__ k_cache,
+    const __nv_bfloat16* __restrict__ v_cache,
+    const int* __restrict__ token_indices,
+    const int* __restrict__ block_table,
+    float* __restrict__ partial_output,
+    float* __restrict__ partial_max,
+    float* __restrict__ partial_sum,
+    unsigned long long k_block_stride_elems,
+    unsigned long long v_block_stride_elems,
+    unsigned int block_size,
+    unsigned int num_query_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    float softmax_scale,
+    unsigned int num_splits,
+    unsigned int query_row_stride,
+    unsigned int block_table_row_stride) {
+    const unsigned int kv_head = blockIdx.x;
+    const unsigned int split = blockIdx.y;
+    const unsigned long long row = blockIdx.z;
+    const unsigned int d = threadIdx.x;
+    const unsigned int lane = d & 31u;
+    const unsigned int warp = d >> 5;
+    if (kv_head >= num_kv_heads || num_query_heads != num_kv_heads * 8u || head_dim != 256u
+        || blockDim.x != 256u || num_splits < 8u) {
+        return;
+    }
+
+    __shared__ float s_q[8][256];
+    __shared__ float s_score[8][QSA_V2_MAX_TOKENS_S8];
+    __shared__ unsigned int s_phys[QSA_V2_MAX_TOKENS_S8];
+    __shared__ unsigned short s_tip[QSA_V2_MAX_TOKENS_S8];
+    __shared__ unsigned int s_warp_end[8], s_warp_keep[8], s_warp_off[8];
+    __shared__ int s_n, s_done;
+    __shared__ float s_row_max[8], s_row_sum[8];
+
+    const __nv_bfloat16* row_query = query + row * query_row_stride;
+    const int* row_indices = token_indices + row * OUTPUT_WIDTH;
+    const int* row_bt = block_table + row * block_table_row_stride;
+    const unsigned int q_base_head = kv_head * 8u;
+
+#pragma unroll
+    for (unsigned int h = 0u; h < 8u; ++h) {
+        s_q[h][d] = __bfloat162float(row_query[(unsigned long long)(q_base_head + h) * 256u + d]);
+    }
+    if (d == 0u) {
+        s_n = 0;
+        s_done = 0;
+    }
+    __syncthreads();
+
+    const bool bs_pow2 = block_size != 0u && (block_size & (block_size - 1u)) == 0u;
+    const unsigned int bs_shift = bs_pow2 ? static_cast<unsigned int>(__ffs(block_size) - 1) : 0u;
+    const unsigned int bs_mask = block_size - 1u;
+    const unsigned long long width_u64 = static_cast<unsigned long long>(OUTPUT_WIDTH);
+
+    for (unsigned int round = 0u;; ++round) {
+        const unsigned int idx = round * 256u + warp * 32u + lane;
+        const unsigned long long rank = (unsigned long long)split + (unsigned long long)idx * num_splits;
+        const bool in_range = rank < width_u64;
+        const int tok = in_range ? __ldg(row_indices + rank) : -1;
+        const unsigned int end_mask = __ballot_sync(0xffffffffu, !in_range || tok < 0);
+        const unsigned int live = end_mask ? (__ffs(end_mask) - 1) : 32u;
+        bool keep = false;
+        unsigned int phys_page = 0u;
+        unsigned short tip = 0u;
+        if (lane < live) {
+            const unsigned int utok = static_cast<unsigned int>(tok);
+            const unsigned int logical_page = bs_pow2 ? (utok >> bs_shift) : (utok / block_size);
+            const unsigned int token_in_page = bs_pow2 ? (utok & bs_mask) : (utok % block_size);
+            const int physical_page = __ldg(row_bt + logical_page);
+            if (physical_page >= 0) {
+                keep = true;
+                phys_page = static_cast<unsigned int>(physical_page);
+                tip = static_cast<unsigned short>(token_in_page);
+            }
+        }
+        const unsigned int keep_mask = __ballot_sync(0xffffffffu, keep);
+        if (lane == 0u) {
+            s_warp_end[warp] = live;
+            s_warp_keep[warp] = __popc(keep_mask);
+        }
+        __syncthreads();
+        if (d == 0u) {
+            int off = s_n;
+            bool ended = false;
+            for (int w = 0; w < 8; ++w) {
+                s_warp_off[w] = ended ? 0xffffffffu : (unsigned int)off;
+                if (!ended) {
+                    off += (int)s_warp_keep[w];
+                    if (s_warp_end[w] < 32u) ended = true;
+                }
+            }
+            s_n = off;
+            s_done = ended ? 1 : 0;
+        }
+        __syncthreads();
+        const unsigned int base_off = s_warp_off[warp];
+        if (keep && base_off != 0xffffffffu) {
+            const unsigned int slot = base_off + __popc(keep_mask & ((1u << lane) - 1u));
+            if (slot < (unsigned int)QSA_V2_MAX_TOKENS_S8) {
+                s_phys[slot] = phys_page;
+                s_tip[slot] = tip;
+            }
+        }
+        const int done = s_done;
+        __syncthreads();
+        if (done) break;
+    }
+    if (s_n > QSA_V2_MAX_TOKENS_S8) {
+        asm volatile("trap;");
+        return;
+    }
+    const int n = s_n;
+
+    // 1. Score all 8 query heads from a single K-cache load per selected token.
+    for (int t = (int)warp; t < n; t += 8) {
+        const unsigned long long kb =
+            (unsigned long long)s_phys[t] * k_block_stride_elems +
+            ((unsigned long long)s_tip[t] * num_kv_heads + kv_head) * 256ull;
+        float kv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            kv[j] = __bfloat162float(__ldg(k_cache + kb + lane + 32u * j));
+        }
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            float dot = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                dot += s_q[h][lane + 32u * j] * kv[j];
+            }
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1) {
+                dot += __shfl_down_sync(0xffffffffu, dot, s);
+            }
+            if (lane == 0u) {
+                s_score[h][t] = dot * softmax_scale;
+            }
+        }
+    }
+    __syncthreads();
+
+    // 2. Per-head max, exp weights, and sum (1 warp per query head, zero syncs).
+    {
+        const unsigned int h = warp;
+        float lmax = -CUDART_INF_F;
+        for (int t = (int)lane; t < n; t += 32) {
+            lmax = fmaxf(lmax, s_score[h][t]);
+        }
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1) {
+            lmax = fmaxf(lmax, __shfl_xor_sync(0xffffffffu, lmax, s));
+        }
+        float lsum = 0.0f;
+        if (n > 0) {
+            for (int t = (int)lane; t < n; t += 32) {
+                const float w = __expf(s_score[h][t] - lmax);
+                s_score[h][t] = w;
+                lsum += w;
+            }
+#pragma unroll
+            for (int s = 16; s > 0; s >>= 1) {
+                lsum += __shfl_xor_sync(0xffffffffu, lsum, s);
+            }
+        }
+        if (lane == 0u) {
+            s_row_max[h] = lmax;
+            s_row_sum[h] = lsum;
+        }
+    }
+    __syncthreads();
+
+    // 3. Accumulate all 8 query heads from a single V-cache load per token.
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    int t = 0;
+    for (; t + 4 <= n; t += 4) {
+        const float v0 = __bfloat162float(__ldg(
+            v_cache + (unsigned long long)s_phys[t] * v_block_stride_elems
+            + ((unsigned long long)s_tip[t] * num_kv_heads + kv_head) * 256ull + d));
+        const float v1 = __bfloat162float(__ldg(
+            v_cache + (unsigned long long)s_phys[t + 1] * v_block_stride_elems
+            + ((unsigned long long)s_tip[t + 1] * num_kv_heads + kv_head) * 256ull + d));
+        const float v2 = __bfloat162float(__ldg(
+            v_cache + (unsigned long long)s_phys[t + 2] * v_block_stride_elems
+            + ((unsigned long long)s_tip[t + 2] * num_kv_heads + kv_head) * 256ull + d));
+        const float v3 = __bfloat162float(__ldg(
+            v_cache + (unsigned long long)s_phys[t + 3] * v_block_stride_elems
+            + ((unsigned long long)s_tip[t + 3] * num_kv_heads + kv_head) * 256ull + d));
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            acc[h] += s_score[h][t] * v0 + s_score[h][t + 1] * v1
+                + s_score[h][t + 2] * v2 + s_score[h][t + 3] * v3;
+        }
+    }
+    for (; t < n; ++t) {
+        const float v = __bfloat162float(__ldg(
+            v_cache + (unsigned long long)s_phys[t] * v_block_stride_elems
+            + ((unsigned long long)s_tip[t] * num_kv_heads + kv_head) * 256ull + d));
+#pragma unroll
+        for (int h = 0; h < 8; ++h) {
+            acc[h] += s_score[h][t] * v;
+        }
+    }
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
+    asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
+#endif
+    const unsigned long long row_parts = (unsigned long long)row * num_query_heads * num_splits;
+#pragma unroll
+    for (unsigned int h = 0u; h < 8u; ++h) {
+        const unsigned long long part =
+            row_parts + (unsigned long long)(q_base_head + h) * num_splits + split;
+        partial_output[part * 256ull + d] = acc[h];
+    }
+    if (d < 8u) {
+        const unsigned long long part =
+            row_parts + (unsigned long long)(q_base_head + d) * num_splits + split;
+        partial_max[part] = s_row_max[d];
+        partial_sum[part] = s_row_sum[d];
     }
 }

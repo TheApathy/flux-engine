@@ -22,6 +22,12 @@ fn qwen4_native_startup_receipts_are_exact_and_role_distinct() {
         1
     );
     assert!(!source.contains("\"SPECULATION_ADMISSION_ENGAGED mode=native-only\""));
+    assert_eq!(
+        source
+            .matches("SPECULATION_ADMISSION_ENGAGED mode=dflash-ngram")
+            .count(),
+        1
+    );
 }
 
 fn assess(

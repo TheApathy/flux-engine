@@ -454,6 +454,10 @@ pub struct TransformerModel {
     /// the drafter consumes them via its `fc` projection on the next propose()
     /// call or batched capture retirement. None for non-DFlash runs.
     pub(super) dflash_hidden_save: Option<DevicePtr>,
+    /// Optional `[dflash_hidden_save_rows × residual_width × bf16]` capture of
+    /// the post-layer-39 `final_hc.hc_norm` 4-stream HC residual (`hn_buf`) for
+    /// ALDRISE `Q4-DSpark-16` `fc_hc4` conditioning. `None` when unused.
+    pub(super) dflash_hc4_save: Option<DevicePtr>,
     /// Number of token rows allocated in `dflash_hidden_save` (`0` when `None`).
     /// Sized to `k_max.max(QWEN4_CROSS_SEQ_MAX_ROWS)` when cross-sequence verify
     /// lanes are armed so batched verify and K=1 batched bootstrap capture

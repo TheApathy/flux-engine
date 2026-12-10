@@ -1872,3 +1872,18 @@ extern "C" __global__ void __launch_bounds__(32) dflash2_selector_walk_ngram_bat
         __syncthreads();
     }
 }
+
+extern "C" __global__ void dflash_remap_hot_vocab_ids(
+    unsigned int* __restrict__ ids,
+    unsigned int count,
+    unsigned int prefix_len,
+    unsigned int tail_base
+) {
+    const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx < count) {
+        const unsigned int id = ids[idx];
+        if (id >= prefix_len) {
+            ids[idx] = tail_base + (id - prefix_len);
+        }
+    }
+}

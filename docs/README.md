@@ -40,6 +40,7 @@ Architecture guides, operator runbooks, kernel profiles, and per-model performan
 |---|---|
 | [`../ARCHITECTURE.md`](ARCHITECTURE.md) | Deep walkthrough of the 16-crate Rust workspace and `sm_121a` CUDA/PTX kernel subsystems. |
 | [`FLUX_KERNELS.md`](FLUX_KERNELS.md) | Build-time `(hardware × model × quant)` kernel discovery, `nvcc` compilation, and zero-spill verification. |
+| [`FLUXQUANT4.md`](FLUXQUANT4.md) | **FluxQuant-4 (`fq4-e8f16`)**: zero-pruning sub-2.2 bpw Gosset $E_8$ lattice MoE quantization, adaptive `w2-E8-24`, OCP `MXFP8` spine, Hybrid `DFlash2` + `--dflash --ngram`, and verified GB10 accuracy/speed records. |
 | [`FLUX_SPARK_JOURNEY.md`](FLUX_SPARK_JOURNEY.md) | Architectural evolution from baseline W4A16 to `6,082.2 tok/s` prefill and lossless `K=5` MTP on DGX Spark. |
 | [`SM120_SM103_BRINGUP.md`](SM120_SM103_BRINGUP.md) & [`METAL_BACKEND.md`](METAL_BACKEND.md) | Discrete Blackwell (`sm_120a` / `sm_103a`) bring-up guide and experimental Apple Metal backend reference. |
 | [`HARDWARE.md`](HARDWARE.md) & [`DEPLOYMENT.md`](DEPLOYMENT.md) | Adding hardware targets/model families, unified memory sizing, and single/multi-node deployment. |

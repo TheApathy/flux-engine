@@ -52,6 +52,8 @@ const QWEN4_BATCHED_VERIFY_LAYER0_GRAPH_TAG: usize = 1usize << (usize::BITS - 2)
 /// graphs (which run `project_index_qk_rows` + `verify_rows_stage_pool_rope_store_multi_seq`
 /// alongside exact dense attention) from pure non-QSA dense graphs.
 const QWEN4_BATCHED_VERIFY_QSA_DENSE_PREFIX_BIT: usize = 1usize << 17;
+const QWEN4_BATCHED_VERIFY_QSA_SPARSE_BIT: usize = 1usize << 18;
+const QWEN4_BATCHED_VERIFY_QSA_SPARSE_JOURNAL_BIT: usize = 1usize << 27;
 const QWEN4_BATCHED_VERIFY_GRAPH_CAP: usize = 48;
 /// Base graph cache cap on wide discrete GPUs (`> 64` SMs) covering the
 /// extended 8-bucket superset arity ladder (`[2, 4, 8, 16, 24, 32, 48, 64]`);
@@ -407,9 +409,13 @@ const fn batched_verify_tc_scope_active(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BatchedVerifyTailMode {
     Argmax,
+    Argmax1Bit,
     Gumbel,
+    Gumbel1Bit,
     Rejection,
 }
+
+const QWEN4_BATCHED_VERIFY_LMHEAD_1BIT_BIT: usize = 1 << 28;
 
 /// Coarse power-of-2 block-table stride buckets (`32 / 128 / 512 / full`).
 ///
@@ -660,6 +666,97 @@ fn with_qsa_dense_prefix_graph_bit(
         key.1 |= QWEN4_BATCHED_VERIFY_QSA_DENSE_PREFIX_BIT;
     }
     key
+}
+
+/// Power-of-2 bucket exponent for multi-seq sparse QSA `score_multi_seq_rows_v2`
+/// grid sizing (`64 -> 0`, `128 -> 1`, ..., `65536 -> 10`, clamped to 4 bits).
+#[inline]
+#[must_use]
+fn qsa_sparse_score_bucket_exp(total_score_blocks: u32) -> usize {
+    let bucket = total_score_blocks.max(64).next_power_of_two();
+    (bucket.trailing_zeros().saturating_sub(6) as usize).min(0xF)
+}
+
+#[inline]
+#[must_use]
+fn with_qsa_sparse_graph_bits(
+    mut key: BatchedVerifyGraphKey,
+    qsa_all_sparse: bool,
+    score_bucket_exp: usize,
+    max_k: usize,
+    any_qsa_journal: bool,
+) -> BatchedVerifyGraphKey {
+    if qsa_all_sparse {
+        key.1 |= QWEN4_BATCHED_VERIFY_QSA_SPARSE_BIT
+            | ((score_bucket_exp & 0xF) << 19)
+            | ((max_k & 0xF) << 23)
+            | if any_qsa_journal {
+                QWEN4_BATCHED_VERIFY_QSA_SPARSE_JOURNAL_BIT
+            } else {
+                0
+            };
+    }
+    key
+}
+
+/// True when every leader in the cohort is a sparse-QSA sequence
+/// (`seq_len >= 2048`), with distinct slot indices and fitting inside
+/// pre-allocated multi-seq QSA staging (`batch_logits_floats` + journal lanes).
+/// Returns `Some((score_bucket_exp, any_qsa_journal))` when CUDA graph capture
+/// is safe for the all-sparse QSA multi-seq path.
+fn batched_verify_qsa_all_sparse_graph_eligible(
+    det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
+    num_leaders: usize,
+    has_verify_meta_dev: bool,
+    qsa_scratch: crate::layers::qwen4_qsa::Qwen4CrossSeqQsaScratch,
+    journal_lanes: usize,
+    leaders: impl IntoIterator<Item = (bool, usize, usize, usize)>,
+) -> Option<(usize, bool)> {
+    if det_batch.is_enabled()
+        || !(2..=crate::layers::qwen4_qsa::QSA_CROSS_SEQ_MAX_SEQS).contains(&num_leaders)
+        || !has_verify_meta_dev
+        || !qsa_scratch.is_allocated()
+    {
+        return None;
+    }
+    let mut seen_slots = [usize::MAX; crate::layers::qwen4_qsa::QSA_CROSS_SEQ_MAX_SEQS];
+    let mut seen_len = 0usize;
+    let mut total_logits_floats = 0usize;
+    let mut total_score_blocks = 0u32;
+    let mut any_qsa_journal = false;
+    let mut max_journal_lane = 0usize;
+    for (qsa_required, seq_len, k, slot_idx) in leaders {
+        if !qsa_required
+            || seq_len < crate::layers::qwen4_qsa::VERIFY_ROWS_DENSE_ENDPOINT
+            || !crate::layers::qwen4_qsa::verify_rows_context_safe(seq_len, k)
+            || seen_slots[..seen_len].contains(&slot_idx)
+        {
+            return None;
+        }
+        seen_slots[seen_len] = slot_idx;
+        seen_len += 1;
+        if crate::layers::qwen4_qsa::verify_journal_rows(k) {
+            any_qsa_journal = true;
+            max_journal_lane = max_journal_lane.max(slot_idx);
+        }
+        let max_vis = seq_len.checked_add(k)? / 4;
+        total_logits_floats = total_logits_floats.checked_add(k.checked_mul(max_vis)?)?;
+        let blocks =
+            u32::try_from(max_vis.div_ceil(crate::layers::qwen4_qsa::SCORE_V2_GROUPS_PER_BLOCK))
+                .ok()?;
+        total_score_blocks = total_score_blocks.checked_add(blocks)?;
+    }
+    if seen_len != num_leaders
+        || total_score_blocks == 0
+        || total_logits_floats > qsa_scratch.batch_logits_floats
+        || (any_qsa_journal && max_journal_lane >= journal_lanes)
+    {
+        return None;
+    }
+    Some((
+        qsa_sparse_score_bucket_exp(total_score_blocks),
+        any_qsa_journal,
+    ))
 }
 
 /// Whether `batched_verify_qsa_dense_prefix_eligible` may admit a cohort under
@@ -2502,10 +2599,52 @@ impl TransformerModel {
             }
         };
         drop(hc_fuse_scope);
+        if let Some(hc4_save) = self.dflash_hc4_save
+            && u_rows <= self.dflash_hidden_save_rows
+        {
+            let hc4_bytes = u_rows * self.config.residual_width() * 2;
+            self.gpu
+                .copy_d2d_async(residual, hc4_save, hc4_bytes, stream)?;
+        }
         self.final_norm_rows(normed, normed, u_rows as u32, stream)?;
         if decode_stages {
             spark_runtime::cublaslt::stage_timer::set_group("");
             spark_runtime::cublaslt::stage_timer::mark("final_norm", stream);
+        }
+        let lmhead_1bit_handled = matches!(
+            tail_mode,
+            BatchedVerifyTailMode::Gumbel1Bit | BatchedVerifyTailMode::Argmax1Bit
+        );
+        if lmhead_1bit_handled {
+            match tail_mode {
+                BatchedVerifyTailMode::Gumbel1Bit => {
+                    crate::model::qwen4_lm_head_1bit::run_gumbel(
+                        self.gpu.as_ref(),
+                        normed,
+                        self.lm_head_weight.weight,
+                        self.target_gumbel_verify_buf,
+                        u_rows,
+                        stream,
+                    )?;
+                }
+                BatchedVerifyTailMode::Argmax1Bit => {
+                    crate::model::qwen4_lm_head_1bit::run_argmax(
+                        self.gpu.as_ref(),
+                        normed,
+                        self.lm_head_weight.weight,
+                        argmax_out,
+                        u_rows,
+                        stream,
+                    )?;
+                }
+                _ => unreachable!(),
+            }
+            if decode_stages {
+                spark_runtime::cublaslt::stage_timer::set_group("");
+                spark_runtime::cublaslt::stage_timer::mark("lm_head", stream);
+                crate::model::decode_stages::verify_done(rows, seqs[0].seq_len);
+            }
+            return Ok(());
         }
         self.lm_head_qwen4_batched_verify_rows(normed, u_rows as u32, stream)?;
         if decode_stages {
@@ -2531,7 +2670,7 @@ impl TransformerModel {
                     stream,
                 )?;
             }
-            BatchedVerifyTailMode::Gumbel => {
+            BatchedVerifyTailMode::Gumbel | BatchedVerifyTailMode::Gumbel1Bit => {
                 super::device_topk::launch_target_gumbel_verify_single_run(
                     self.gpu.as_ref(),
                     self.target_gumbel_verify_kernel,
@@ -2543,7 +2682,7 @@ impl TransformerModel {
                     stream,
                 )?;
             }
-            BatchedVerifyTailMode::Argmax => {
+            BatchedVerifyTailMode::Argmax | BatchedVerifyTailMode::Argmax1Bit => {
                 if super::verify_d::verify_argmax_rows_selected() && self.argmax_rows_kernel.0 != 0
                 {
                     ops::argmax_bf16_rows(
@@ -2910,6 +3049,16 @@ impl TransformerModel {
         let residual = self.buffers.residual();
 
         // ── Effects begin: live recurrent/PLE state from each checkpoint ──
+        // Flush any deferred batched-verify HC4 captures before this frame
+        // overwrites `self.dflash_hc4_save`.
+        for seq in seqs.iter_mut() {
+            if let Some(dstate) = seq.proposer_state.as_mut().and_then(|s| {
+                s.as_any_mut()
+                    .downcast_mut::<crate::layers::DflashProposerState>()
+            }) {
+                dstate.flush_pending_hc4_batch_frame(self.gpu.as_ref(), stream)?;
+            }
+        }
         // The flat-tree route flag is single-sequence frame state; a frame
         // without graphs never injects the flat tree, so commit sees none.
         self.dflash_flat_tree_route
@@ -3111,10 +3260,30 @@ impl TransformerModel {
             && staged_gumbel_reqs
                 .as_ref()
                 .is_some_and(|reqs| reqs.iter().any(|r| r.temperature > 0.0));
+        let gumbel_1bit_reqs_ok = !staged_gumbel_reqs.as_ref().is_some_and(|reqs| {
+            reqs.iter()
+                .any(|r| r.temperature < 0.0 || (r.temperature > 0.0 && r.top_k > 128))
+        });
+        let batched_1bit_ready = self.config.pp_rank == 0
+            && !receipt_on
+            && gumbel_1bit_reqs_ok
+            && self.verify_lmhead_vocab() as usize == self.config.vocab_size
+            && crate::model::qwen4_lm_head_1bit::is_ready_for(
+                self.lm_head_weight.weight,
+                u_rows,
+                self.config.vocab_size,
+                self.config.final_logit_softcapping,
+            );
         let tail_mode = if use_rejection_tail {
             BatchedVerifyTailMode::Rejection
         } else if unified_tail_available {
-            BatchedVerifyTailMode::Gumbel
+            if batched_1bit_ready {
+                BatchedVerifyTailMode::Gumbel1Bit
+            } else {
+                BatchedVerifyTailMode::Gumbel
+            }
+        } else if batched_1bit_ready {
+            BatchedVerifyTailMode::Argmax1Bit
         } else {
             BatchedVerifyTailMode::Argmax
         };
@@ -3148,7 +3317,7 @@ impl TransformerModel {
                     stream,
                 )?;
             }
-            BatchedVerifyTailMode::Gumbel => {
+            BatchedVerifyTailMode::Gumbel | BatchedVerifyTailMode::Gumbel1Bit => {
                 let stage = if let Some(ref reqs) = staged_gumbel_reqs {
                     super::device_topk::encode_gumbel_verify_chunk(reqs)?
                 } else {
@@ -3165,7 +3334,7 @@ impl TransformerModel {
                     stream,
                 )?;
             }
-            BatchedVerifyTailMode::Argmax => {
+            BatchedVerifyTailMode::Argmax | BatchedVerifyTailMode::Argmax1Bit => {
                 self.copy_h2d_group_fast(
                     &[HostToDeviceCopy::new(token_ids_bytes, token_ids_dev)],
                     stream,
@@ -3191,6 +3360,27 @@ impl TransformerModel {
                 }),
             );
         let all_dense_attn = all_non_qsa || qsa_dense_prefix;
+        let qsa_all_sparse_info = if !all_dense_attn {
+            batched_verify_qsa_all_sparse_graph_eligible(
+                det_batch,
+                unique_leaders.len(),
+                !staging.verify_meta_dev.is_null(),
+                staging.qsa_scratch,
+                crate::layers::qwen4_verify_lanes::lanes(),
+                unique_leaders.iter().enumerate().map(|(u, &s)| {
+                    (
+                        seqs[s].qwen4_qsa_required,
+                        seqs[s].seq_len,
+                        u_frame.seq_k(u),
+                        seqs[s].slot_idx,
+                    )
+                }),
+            )
+        } else {
+            None
+        };
+        let qsa_all_sparse = qsa_all_sparse_info.is_some();
+        let attn_graph_safe = all_dense_attn || qsa_all_sparse;
         let kv_bf16 = kv_cache.config().dtype == spark_runtime::kv_cache::KvCacheDtype::Bf16;
         // K=1 slots do not stage KEEP_LATE ctrl_ptr; under compact_lazy_h + KEEP_LATE,
         // run eager so mixed K1/K>=2 frames flush pending KEEP_LATE rows cleanly.
@@ -3204,7 +3394,7 @@ impl TransformerModel {
             && !receipt_on
             && self.layers.len() > 1
             && u_frame.seqs() >= 2
-            && all_dense_attn
+            && attn_graph_safe
             && kv_bf16
             && keep_late_graph_safe
             && (!u_frame.is_ragged() || all_suffix_ssm_staged)
@@ -3232,27 +3422,47 @@ impl TransformerModel {
             Some(batched_verify_graph_key_slots(
                 leader_slots.clone(),
                 layer0_ssm_staged,
-                all_dense_attn,
+                attn_graph_safe,
             ))
         } else {
             None
         };
         let suffix_graph_key: Option<BatchedVerifyGraphKey> = if graph_eligible {
-            let graph_slots =
-                batched_verify_graph_key_slots(leader_slots, all_suffix_ssm_staged, all_dense_attn);
-            Some(with_qsa_dense_prefix_graph_bit(
-                batched_verify_graph_key_with_tail_and_bt_bucket(
-                    graph_slots,
-                    u_rows,
-                    all_dense_attn,
-                    tc_scope_active,
-                    argmax_rows_active && tail_mode == BatchedVerifyTailMode::Argmax,
-                    tail_mode == BatchedVerifyTailMode::Gumbel,
-                    tail_mode == BatchedVerifyTailMode::Rejection,
-                    bt_stride_bucket,
+            let graph_slots = batched_verify_graph_key_slots(
+                leader_slots,
+                all_suffix_ssm_staged,
+                attn_graph_safe,
+            );
+            let (sparse_bucket_exp, sparse_journal) = qsa_all_sparse_info.unwrap_or((0, false));
+            let mut key = with_qsa_sparse_graph_bits(
+                with_qsa_dense_prefix_graph_bit(
+                    batched_verify_graph_key_with_tail_and_bt_bucket(
+                        graph_slots,
+                        u_rows,
+                        all_dense_attn,
+                        tc_scope_active,
+                        argmax_rows_active && tail_mode == BatchedVerifyTailMode::Argmax,
+                        matches!(
+                            tail_mode,
+                            BatchedVerifyTailMode::Gumbel | BatchedVerifyTailMode::Gumbel1Bit
+                        ),
+                        tail_mode == BatchedVerifyTailMode::Rejection,
+                        bt_stride_bucket,
+                    ),
+                    qsa_dense_prefix,
                 ),
-                qsa_dense_prefix,
-            ))
+                qsa_all_sparse,
+                sparse_bucket_exp,
+                u_frame.max_k(),
+                sparse_journal,
+            );
+            if matches!(
+                tail_mode,
+                BatchedVerifyTailMode::Gumbel1Bit | BatchedVerifyTailMode::Argmax1Bit
+            ) {
+                key.1 |= QWEN4_BATCHED_VERIFY_LMHEAD_1BIT_BIT;
+            }
+            Some(key)
         } else {
             None
         };
@@ -3899,7 +4109,7 @@ impl TransformerModel {
                     .collect();
                 (plain_tokens, publish_in_graph_rejection.then_some(words))
             }
-            BatchedVerifyTailMode::Gumbel => {
+            BatchedVerifyTailMode::Gumbel | BatchedVerifyTailMode::Gumbel1Bit => {
                 let mut host =
                     [0u8; spark_runtime::sampler::device_topk::GUMBEL_VERIFY_MAX_ROWS * 4];
                 let d2h_slice = &mut host[..u_rows * 4];
@@ -3927,7 +4137,7 @@ impl TransformerModel {
                 }
                 (tokens, None)
             }
-            BatchedVerifyTailMode::Argmax => {
+            BatchedVerifyTailMode::Argmax | BatchedVerifyTailMode::Argmax1Bit => {
                 let mut host = vec![0u8; u_rows * 4];
                 self.gpu.copy_d2h(argmax_out, &mut host)?;
                 let tokens = host
@@ -3965,6 +4175,20 @@ impl TransformerModel {
             }
         }
         for (s, (seq, window)) in seqs.iter_mut().zip(tokens_per_seq).enumerate() {
+            if let Some(dstate) = seq.proposer_state.as_mut().and_then(|st| {
+                st.as_any_mut()
+                    .downcast_mut::<crate::layers::DflashProposerState>()
+            }) {
+                dstate.record_dspark16_verify_tokens(&seq.tokens, window);
+                if let Some(hc4_save) = self.dflash_hc4_save {
+                    dstate.pending_hc4_batch_frame = Some((
+                        hc4_save,
+                        u_frame.row_base(leader_of[s]),
+                        frame.seq_k(s),
+                        dstate.ctx_len,
+                    ));
+                }
+            }
             seq.tokens.extend_from_slice(window);
             seq.seq_len += frame.seq_k(s);
         }

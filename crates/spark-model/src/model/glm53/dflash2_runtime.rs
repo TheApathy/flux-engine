@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result, ensure};
-use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, GraphHandle, KernelHandle};
 use spark_runtime::weights::{SafetensorsLoader, WeightLoader, WeightStore};
 
 use crate::layers::ops::{
@@ -37,6 +37,8 @@ mod kv_prefix;
 mod kv_prefix_owner;
 #[path = "dflash2_kv_prefix_runtime.rs"]
 mod kv_prefix_runtime;
+#[path = "dflash2_nvfp4_mlp.rs"]
+mod nvfp4_mlp;
 #[path = "dflash2_ordered_capture.rs"]
 mod ordered_capture;
 #[path = "dflash2_prefill_capture.rs"]
@@ -83,11 +85,18 @@ pub const GLM53_DFLASH2_MAX_SEQUENCE_TOKENS: usize = GLM53_DFLASH2_CONTEXT_CAPAC
 const MAX_CONTEXT_TOKENS: u32 = GLM53_DFLASH2_CONTEXT_CAPACITY as u32;
 const PHYSICAL_CACHE_BLOCKS: u32 = 129;
 const RESERVE_BYTES: usize = 8 * 1024 * 1024 * 1024;
+/// Five static body graph segments (slot 0: mask embed + L0 pre-attn;
+/// slots 1..=4: L(i-1) post-attn+MLP + L(i) pre-attn) plus one tail segment
+/// per `head_rows` in `1..=7` (slots 5..=11: L4 post-attn+MLP + final norm +
+/// lm_head + topk + selector).
+pub(super) const PROPOSAL_BODY_SLOTS: usize = 5;
+pub(super) const PROPOSAL_GRAPH_SLOTS: usize = PROPOSAL_BODY_SLOTS + PREDICTED_TOKENS as usize;
 
 #[must_use = "GLM DFlash2 runtime owns device allocations and requires explicit free"]
 pub struct Glm53Dflash2Runtime {
     store: WeightStore,
     weights: Glm53Dflash2Weights,
+    mlp_nvfp4: nvfp4_mlp::Dflash2Nvfp4Mlp,
     plan: Glm53Dflash2ScratchPlan,
     arena: DevicePtr,
     kv: Vec<(DevicePtr, DevicePtr)>,
@@ -101,6 +110,8 @@ pub struct Glm53Dflash2Runtime {
     head_hadamard_f16: DevicePtr,
     head_locks: DevicePtr,
     head: PreparedGlm53Exl3Bf16Linear,
+    head_mxfp8: Option<Glm53Exl3Linear>,
+    serving_head_rows: u32,
     attention: Glm53Dflash2AttentionKernels,
     conv: Glm53Dflash2ConvKernel,
     topk: Glm53Dflash2TopkKernel,
@@ -111,6 +122,8 @@ pub struct Glm53Dflash2Runtime {
     serving_projection: CommittedProjection,
     context_tokens: u32,
     kv_prefix: Mutex<KvPrefixState>,
+    proposal_graphs_enabled: bool,
+    proposal_graphs: Mutex<super::ffn_graph::FixedGraphCache<PROPOSAL_GRAPH_SLOTS>>,
 }
 
 impl Glm53Dflash2Runtime {
@@ -169,9 +182,39 @@ impl Glm53Dflash2Runtime {
         let head_hadamard_f16 = gpu.alloc(head_input_bytes)?;
         let head_locks = gpu.alloc(4 * 1024 * 1024)?;
         gpu.memset(head_locks, 0, 4 * 1024 * 1024)?;
+        let head = lm_head.prepare_bf16(gpu, PREDICTED_TOKENS)?;
+        let head_mxfp8 = lm_head.native_mxfp8().map(|_| lm_head.clone());
+        let serving_head_rows =
+            if head_mxfp8.is_some() && super::prefix_commit::prefix_commit_enabled() {
+                let cap = super::prefix_commit::kda_snapshot_rows_from(
+                    std::env::var("ATLAS_GLM53_PREFIX_COMMIT_ROWS")
+                        .ok()
+                        .as_deref(),
+                )?;
+                u32::try_from(cap)?.clamp(1, PREDICTED_TOKENS)
+            } else {
+                PREDICTED_TOKENS
+            };
+        let attention = Glm53Dflash2AttentionKernels::load(gpu)?;
+        let conv = Glm53Dflash2ConvKernel::load(gpu)?;
+        let topk = Glm53Dflash2TopkKernel::load(gpu)?;
+        let selector = Glm53Dflash2SelectorKernel::load(gpu)?;
+        let rms_norm = gpu.kernel("rms_norm_vanilla", "rms_norm_vanilla")?;
+        let residual_add = gpu.kernel("residual_add", "bf16_residual_add")?;
+        let silu_mul = gpu.kernel("residual_add", "silu_mul_separate")?;
+        let mlp_nvfp4 = nvfp4_mlp::Dflash2Nvfp4Mlp::load(gpu, &weights)?;
+        let proposal_graphs_enabled = std::env::var_os("ATLAS_GLM53_FFN_GRAPHS").as_deref()
+            != Some(std::ffi::OsStr::new("0"));
+        if proposal_graphs_enabled {
+            tracing::info!(
+                serving_head_rows,
+                "GLM DFlash2 proposal graphs armed: static body + per-width tail segments (mask-embed/pre-attn/post-attn+MLP/head+selector), lazy warm/capture/replay"
+            );
+        }
         Ok(Self {
             store,
             weights,
+            mlp_nvfp4,
             plan,
             arena,
             kv,
@@ -184,17 +227,21 @@ impl Glm53Dflash2Runtime {
             head_output_f16,
             head_hadamard_f16,
             head_locks,
-            head: lm_head.prepare_bf16(gpu, PREDICTED_TOKENS)?,
-            attention: Glm53Dflash2AttentionKernels::load(gpu)?,
-            conv: Glm53Dflash2ConvKernel::load(gpu)?,
-            topk: Glm53Dflash2TopkKernel::load(gpu)?,
-            selector: Glm53Dflash2SelectorKernel::load(gpu)?,
-            rms_norm: gpu.kernel("rms_norm_vanilla", "rms_norm_vanilla")?,
-            residual_add: gpu.kernel("residual_add", "bf16_residual_add")?,
-            silu_mul: gpu.kernel("residual_add", "silu_mul_separate")?,
+            head,
+            head_mxfp8,
+            serving_head_rows,
+            attention,
+            conv,
+            topk,
+            selector,
+            rms_norm,
+            residual_add,
+            silu_mul,
             serving_projection,
             context_tokens: 0,
             kv_prefix: Mutex::new(KvPrefixState::new(kv_prefix)),
+            proposal_graphs_enabled,
+            proposal_graphs: Mutex::new(super::ffn_graph::FixedGraphCache::new()),
         })
     }
 
@@ -258,15 +305,23 @@ impl Glm53Dflash2Runtime {
         let row_bytes = HIDDEN as usize * 2;
         let destination =
             DevicePtr(projected.ptr.0 + u64::from(destination_position) * row_bytes as u64);
-        dense(
+        if !self.mlp_nvfp4.try_launch_fc(
+            target.gpu(),
             self.capture.input,
-            self.weights.fc.weight,
             destination,
             rows,
-            HIDDEN,
-            5 * HIDDEN,
             stream,
-        )?;
+        )? {
+            dense(
+                self.capture.input,
+                self.weights.fc.weight,
+                destination,
+                rows,
+                HIDDEN,
+                5 * HIDDEN,
+                stream,
+            )?;
+        }
         ops::rms_norm(
             target.gpu(),
             self.rms_norm,
@@ -291,6 +346,7 @@ impl Glm53Dflash2Runtime {
 
     pub fn reset_context(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
         self.reset_kv_prefix(gpu)?;
+        self.reset_poisoned_proposal_graphs(gpu)?;
         self.context_tokens = 0;
         gpu.memset(
             self.region(self.plan.projected_target).ptr,
@@ -387,15 +443,10 @@ impl Glm53Dflash2Runtime {
     }
 
     fn stage_anchor(&self, gpu: &dyn GpuBackend, anchor: u32, stream: u64) -> Result<()> {
-        let bytes = anchor.to_le_bytes();
-        gpu.copy_h2d_group_on_stream(
-            &[spark_runtime::gpu::HostToDeviceCopy::new(
-                &bytes,
-                self.anchor,
-            )],
-            stream,
-        )?;
-        gpu.synchronize(stream)
+        // Publish the 4-byte anchor asynchronously on `stream` via `cuMemsetD32Async`
+        // instead of pageable H2D + host synchronize, avoiding a full CPU/GPU stall
+        // before the proposal body launches.
+        gpu.memset_u32_async(self.anchor, anchor, 1, stream)
     }
 
     fn read_proposal(
@@ -405,33 +456,82 @@ impl Glm53Dflash2Runtime {
         selector_status: GgmlIqBuffer,
         stream: u64,
     ) -> Result<[u32; 7]> {
+        ensure!(
+            (4..=28).contains(&path.bytes)
+                && path.bytes.is_multiple_of(4)
+                && selector_status.bytes == 4,
+            "GLM DFlash2 selector extent drift: path={} status={}",
+            path.bytes,
+            selector_status.bytes
+        );
         let mut bytes = [0u8; 28];
         let mut status = [0u8; 4];
-        gpu.copy_d2h_on_stream(path.ptr, &mut bytes, stream)?;
-        gpu.copy_d2h_on_stream(selector_status.ptr, &mut status, stream)?;
+        gpu.copy_d2h_pair_on_stream(
+            path.ptr,
+            &mut bytes[..path.bytes],
+            selector_status.ptr,
+            &mut status,
+            stream,
+        )?;
         ensure!(
             u32::from_le_bytes(status) == 0,
             "GLM DFlash2 selector rejected device output"
         );
         let mut result = [0u32; 7];
-        for (index, chunk) in bytes.chunks_exact(4).enumerate() {
-            result[index] = u32::from_le_bytes(chunk.try_into().unwrap());
+        for (index, chunk) in bytes[..path.bytes].chunks_exact(4).enumerate() {
+            let token = u32::from_le_bytes(chunk.try_into().context("4-byte proposal token")?);
             ensure!(
-                result[index] < 154_880,
+                token < 154_880,
                 "GLM DFlash2 proposed out-of-vocabulary token"
             );
+            result[index] = token;
         }
         Ok(result)
+    }
+
+    fn reset_poisoned_proposal_graphs(&self, gpu: &dyn GpuBackend) -> Result<()> {
+        let mut cache = self
+            .proposal_graphs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.is_poisoned() {
+            let mut io = ProposalGraphDrainIo { gpu };
+            cache.drain_and_reset(&mut io).map_err(anyhow::Error::msg)?;
+        }
+        self.proposal_graphs.clear_poison();
+        Ok(())
+    }
+
+    fn drain_proposal_graphs(&self, gpu: &dyn GpuBackend) -> Result<()> {
+        let mut cache = self
+            .proposal_graphs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if self.proposal_graphs_enabled {
+            tracing::info!(
+                counts = ?cache.counts(),
+                "GLM DFlash2 proposal graphs closed"
+            );
+        }
+        let mut io = ProposalGraphDrainIo { gpu };
+        cache.drain(&mut io).map_err(anyhow::Error::msg)
     }
 
     /// The caller must retain the enclosing backend owner until this succeeds.
     /// The target preflights this drain before destructuring any model fields.
     pub fn free(self, gpu: &dyn GpuBackend) -> Result<()> {
-        let this = retain_until_drained(self, |runtime| runtime.drain_kv_prefix(gpu))?;
+        let this = retain_until_drained(self, |runtime| {
+            runtime.drain_kv_prefix(gpu)?;
+            runtime.drain_proposal_graphs(gpu)
+        })?;
         let mut weight_ptrs = BTreeSet::new();
         for name in this.store.names() {
-            weight_ptrs.insert(this.store.get(name)?.ptr.0);
+            let ptr = this.store.get(name)?.ptr.0;
+            if !this.mlp_nvfp4.is_reclaimed_store_ptr(ptr) {
+                weight_ptrs.insert(ptr);
+            }
         }
+        this.mlp_nvfp4.free(gpu)?;
         for ptr in [
             this.head_locks,
             this.head_hadamard_f16,
@@ -469,6 +569,15 @@ impl Glm53Dflash2Runtime {
     ) -> GgmlIqBuffer {
         debug_assert!(bytes <= region.bytes);
         exact(DevicePtr(self.arena.0 + region.offset as u64), bytes)
+    }
+
+    pub(super) fn effective_head_rows(&self, requested: Option<u32>, has_observer: bool) -> u32 {
+        if has_observer || self.head_mxfp8.is_none() {
+            return PREDICTED_TOKENS;
+        }
+        requested
+            .unwrap_or(self.serving_head_rows)
+            .clamp(1, PREDICTED_TOKENS)
     }
 }
 
@@ -515,5 +624,32 @@ fn exl(buffer: GgmlIqBuffer) -> Glm53Exl3Buffer {
     Glm53Exl3Buffer {
         ptr: buffer.ptr,
         bytes: buffer.bytes,
+    }
+}
+
+struct ProposalGraphDrainIo<'a> {
+    gpu: &'a dyn GpuBackend,
+}
+
+impl super::ffn_graph::GraphIo for ProposalGraphDrainIo<'_> {
+    fn dispatch(&mut self) -> std::result::Result<(), String> {
+        Err("DFlash2 proposal graph cleanup cannot dispatch".into())
+    }
+    fn begin(&mut self, _: u64) -> std::result::Result<(), String> {
+        Err("DFlash2 proposal graph cleanup cannot begin capture".into())
+    }
+    fn end(&mut self, _: u64) -> std::result::Result<u64, String> {
+        Err("DFlash2 proposal graph cleanup cannot end capture".into())
+    }
+    fn launch(&mut self, _: u64, _: u64) -> std::result::Result<(), String> {
+        Err("DFlash2 proposal graph cleanup cannot launch".into())
+    }
+    fn synchronize(&mut self, stream: u64) -> std::result::Result<(), String> {
+        self.gpu.synchronize(stream).map_err(|e| format!("{e:#}"))
+    }
+    fn destroy(&mut self, graph: u64) -> std::result::Result<(), String> {
+        self.gpu
+            .destroy_graph(GraphHandle(graph))
+            .map_err(|e| format!("{e:#}"))
     }
 }

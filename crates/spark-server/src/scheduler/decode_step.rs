@@ -150,7 +150,8 @@ pub fn step_decode_only(
     // Pin the shared route query before decode mutates row state. Legacy counters are attempts.
     let decode_frame = super::qwen4_batch_route::record_decode_frame(model, &refs);
 
-    let decode_result = model.decode_batch(&tokens, &mut refs, 0);
+    let decode_stream = model.default_stream();
+    let decode_result = model.decode_batch(&tokens, &mut refs, decode_stream);
     super::qwen4_batch_route::record_decode_frame_result(decode_frame, decode_result.is_ok());
     let logits = match decode_result {
         Ok(l) => l,
@@ -180,7 +181,7 @@ pub fn step_decode_only(
     // present, so this is free on the production default-off path.
     if active.len() == 1
         && active[0].inside_thinking
-        && let Err(e) = model.dflash_capture_thinking(&mut active[0].seq, 0)
+        && let Err(e) = model.dflash_capture_thinking(&mut active[0].seq, decode_stream)
     {
         tracing::warn!("dflash_capture_thinking: {e:#}");
     }

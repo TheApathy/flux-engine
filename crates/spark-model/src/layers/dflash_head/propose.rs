@@ -189,6 +189,7 @@ impl BlockDiffusionDraftHead {
                                             span_out: &mut Option<(usize, usize)>,
                                             dstate: &mut DflashProposerState|
          -> Result<()> {
+            dstate.flush_pending_hc4_batch_frame(ctx.gpu, _stream)?;
             let Some(base) = pending.take() else {
                 return Ok(());
             };
@@ -961,7 +962,11 @@ impl BlockDiffusionDraftHead {
         // need a sparse-q frame per chain row, so they keep the flat chain.
         // Flag unset ⇒ this block is skipped and output is bit-identical.
         let weaver_mode = super::weaver_tree::WeaverTreeMode::from_env();
-        if weaver_mode.tree_budget().is_some() && !requires_sampled_q && drafts.len() >= 2 {
+        if self.dspark16.is_none()
+            && weaver_mode.tree_budget().is_some()
+            && !requires_sampled_q
+            && drafts.len() >= 2
+        {
             const WEAVER_TOP_K: usize = 4;
             let n = drafts.len();
             let payload = self

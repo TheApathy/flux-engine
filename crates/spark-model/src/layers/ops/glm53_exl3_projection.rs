@@ -138,7 +138,13 @@ impl Glm53Exl3Projection<'_> {
     pub fn plan(self, rows: u32) -> Result<Glm53Exl3ProjectionPlan> {
         ensure!(rows != 0, "GLM EXL3 projection rows must be nonzero");
         let (input, output, compressed) = match self {
-            Self::Compressed(linear) => (linear.size_k(), linear.size_n(), true),
+            Self::Compressed(linear) => (
+                linear.size_k(),
+                linear.size_n(),
+                linear.native_bf16_buffer().is_none()
+                    && linear.native_nvfp4().is_none()
+                    && linear.native_mxfp8().is_none(),
+            ),
             Self::NativeBf16(tensor) => {
                 ensure!(
                     tensor.dtype() == Glm53Exl3NativeDtype::Bf16 && tensor.shape().len() == 2,
@@ -193,11 +199,11 @@ impl Glm53Exl3Projection<'_> {
         validate_activation("output", buffers.output_bf16, plan.output_bytes)?;
         // Verification needs the tokenwise arithmetic contract without entering
         // the prefill scope, which also publishes persistent convolution state.
+        static EXACT_WIDE_ROWEXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let row_exact_env = *EXACT_WIDE_ROWEXACT
+            .get_or_init(|| std::env::var("ATLAS_GLM53_EXACT_WIDE_ROWEXACT").as_deref() == Ok("1"));
         let exact_arithmetic = glm53_exact_wide_prefill_active() || glm53_exact_verify_active();
-        let exact_wide_row_exact = plan.rows > 1
-            && exact_arithmetic
-            && matches!(self, Self::Compressed(_))
-            && std::env::var("ATLAS_GLM53_EXACT_WIDE_ROWEXACT").as_deref() == Ok("1");
+        let exact_wide_row_exact = plan.rows > 1 && exact_arithmetic && row_exact_env;
         if plan.rows > 1 && exact_arithmetic && !exact_wide_row_exact {
             let one = self.plan(1)?;
             for row in 0..plan.rows as usize {
@@ -222,6 +228,47 @@ impl Glm53Exl3Projection<'_> {
         }
         match self {
             Self::Compressed(linear) => {
+                if let Some(bf16_buf) = linear.native_bf16_buffer() {
+                    ensure!(
+                        bf16_buf.bytes
+                            == usize::try_from(plan.input)?
+                                .checked_mul(usize::try_from(plan.output)?)
+                                .and_then(|elements| elements.checked_mul(2))
+                                .context("GLM native BF16 linear weight extent overflow")?,
+                        "GLM native BF16 linear weight byte extent drift"
+                    );
+                    for (first, rows) in glm53_gemm_row_slices(plan.rows) {
+                        spark_runtime::cublaslt::bf16_gemm_act_weight_t(
+                            buffers.input_bf16.ptr.0 + u64::from(first) * u64::from(plan.input) * 2,
+                            bf16_buf.ptr.0,
+                            buffers.output_bf16.ptr.0
+                                + u64::from(first) * u64::from(plan.output) * 2,
+                            rows,
+                            plan.output,
+                            plan.input,
+                            stream,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                if linear.native_nvfp4().is_some() {
+                    return linear.launch_native_nvfp4(
+                        gpu,
+                        plan.rows,
+                        buffers.input_bf16.ptr,
+                        buffers.output_bf16.ptr,
+                        stream,
+                    );
+                }
+                if linear.native_mxfp8().is_some() {
+                    return linear.launch_native_mxfp8(
+                        gpu,
+                        plan.rows,
+                        buffers.input_bf16.ptr,
+                        buffers.output_bf16.ptr,
+                        stream,
+                    );
+                }
                 let scratch = exact_scratch(plan, buffers.scratch)?;
                 if super::glm53_exl3_reconstruct::reconstruct_prefill_rows(plan.rows)?
                     && super::glm53_exl3_reconstruct::launch_reconstructed(

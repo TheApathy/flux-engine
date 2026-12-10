@@ -26,7 +26,7 @@ fn exl3_last_row_head_selector_is_fail_closed_and_scope_bound() {
     let last = glm53_exl3_lm_head_slice(1_875, true, None).unwrap();
     assert_eq!(last.rows, 1);
     assert_eq!(last.input_row, 1_874);
-    assert_eq!(last.output_row, 1_874);
+    assert_eq!(last.output_row, 0);
 
     let full = glm53_exl3_lm_head_slice(1_875, true, Some("0")).unwrap();
     assert_eq!(full.rows, 1_875);
@@ -344,6 +344,7 @@ fn attention_binding(gpu: &dyn GpuBackend) -> Glm53AttentionBinding {
         dsa_cache: (0..11)
             .map(|_| Glm53DsaCacheSlots {
                 latent_cache_bf16: at(CAPACITY as usize * 512 * 2),
+                latent_scales_f32: None,
                 latent_overlay_bf16: at(512 * 2),
                 pool_keys_bf16: at(pools * 128 * 2),
                 pool_validity_u8: at(pools),
