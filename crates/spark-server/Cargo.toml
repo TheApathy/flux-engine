@@ -95,7 +95,7 @@ minijinja = { version = "2", features = ["builtins", "adjacent_loop_items", "jso
 xgrammar = { path = "../xgrammar" }
 # REST-style retrieval draft store (CPU-only suffix-array lookup).
 rest-store = { path = "../rest-store" }
-prometheus = { version = "0.13", default-features = false }
+prometheus = { version = "0.14", default-features = false }
 lazy_static = "1"
 tower-http = { version = "0.6", features = ["catch-panic", "cors"] }
 # Blocking HTTP client for the TUI Library recipe fetcher and issue reporter,
