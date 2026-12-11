@@ -431,6 +431,30 @@ MODES_CATALOG = {
         "recipe_file": "flux-qwen4-35b-accuracy.env",
         "request_timeout": 1800,
     },
+    "qtip-dspark16": {
+        "summary": "Certified v1.3.3 Qwen4-35B-A3B profile: dual-resident NVFP4 prefill + 3.25-bpw Hadamard-64 QTIP decode MoE sidecar, Q4-DSpark-16 drafter (gamma=15, 32K hot-vocab), tiered 1-bit/BF16 LM-head, and Marconi exact prefix replay.",
+        "when_to_use": "1x DGX Spark (GB10) serving Qwen4-35B-A3B with the QTIP decode MoE sidecar and Q4-DSpark-16 drafter for peak single-stream and concurrent throughput.",
+        "switch_env": "FLUX_MODE=qtip-dspark16",
+        "switch_flag": "--mode qtip-dspark16",
+        "recipe_file": "flux-qwen4-35b-qtip-dspark16.env",
+        "request_timeout": 1800,
+    },
+    "qwen38-27b-v133": {
+        "summary": "Certified v1.3.3 Qwen3.8-27B GB10 profile: FlashInfer FA2 prefill, cuBLASLt NVFP4 dense FFN/projections, exact BF16 LM-head, DFlash2 W16 + adaptive SAM (gamma=15 / batched cap 7), and Marconi exact replay.",
+        "when_to_use": "1x DGX Spark (GB10) serving Qwen3.8-27B-NVFP4 with incoai/Qwen3.8-27B-DFlash2 at full v1.3.3 prefill, decode, and staggered-C4 throughput without extra env overrides.",
+        "switch_env": "FLUX_MODE=qwen38-27b-v133",
+        "switch_flag": "--mode qwen38-27b-v133",
+        "recipe_file": "flux-qwen38-27b-dflash2-v133.env",
+        "request_timeout": 1800,
+    },
+    "flash-next-v133": {
+        "summary": "v1.3.3 Qwen3.8-Flash-Next GB10 profile: tiered 3-bit/1-bit Pass-1 + exact BF16 Top-128 LM-head (H=2560), 16K wide W4A8 MoE prefill, NVFP4 KV, MTP K=5, FP16 GDN state, and Marconi exact replay.",
+        "when_to_use": "1x DGX Spark (GB10) serving Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid with v1.3.3 LM-head and prefix-cache improvements.",
+        "switch_env": "FLUX_MODE=flash-next-v133",
+        "switch_flag": "--mode flash-next-v133",
+        "recipe_file": "flux-qwen38-flash-next-v133.env",
+        "request_timeout": 1800,
+    },
 }
 
 MODE_ALIASES = {
@@ -527,6 +551,15 @@ MODE_ALIASES = {
     "high-accuracy": "accuracy",
     "qad": "accuracy",
     "flare-qad": "accuracy",
+    "qtip-dspark16": "qtip-dspark16",
+    "qtip": "qtip-dspark16",
+    "dspark16": "qtip-dspark16",
+    "v1.3.3": "qtip-dspark16",
+    "v133": "qtip-dspark16",
+    "qwen38-27b-v133": "qwen38-27b-v133",
+    "27b-v133": "qwen38-27b-v133",
+    "flash-next-v133": "flash-next-v133",
+    "fn-v133": "flash-next-v133",
 }
 
 

@@ -1,0 +1,183 @@
+# Built-in recipe: Qwen3.8-27B v1.3.3 certified GB10 serving profile.
+# Delivers zero-flag DFlash2 W16 + adaptive SAM, FlashInfer FA2 prefill,
+# cuBLASLt NVFP4 dense FFN/projections, exact BF16 LM-head + BF16 KV pool,
+# and Marconi exact leaf-logits prefix replay.
+recipe_version: "2"
+model: Qwen3.8-27B-NVFP4
+runtime: atlas
+container: local
+metadata:
+  maintainer: flux-engine
+  category: agent
+  model_params: 27B
+  quantization: nvfp4
+  kv_dtype: bf16
+  description: |
+    NVIDIA ModelOpt QAD mixed FP8+NVFP4 Qwen3.8-27B on 1x DGX Spark (GB10, sm_121a)
+    with FlashInfer FA2 ragged HD256 prefill attention, cuBLASLt NVFP4 dense FFN and
+    attention/SSM projections, exact BF16 LM-head, DFlash2 speculative drafter
+    (incoai/Qwen3.8-27B-DFlash2, NVFP4, gamma=15 W16 single-stream / gamma=7 batched
+    cohort cap, graphed noise + Stage-1 passes, adaptive SAM lookup, in-context n-gram
+    bonus, SM120 coalesced M=16 verify), shared 196,608-token BF16 KV pool (155,648 max
+    context), refcount-exact RadixTree prefix cache, and exact leaf-logits Marconi replay.
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  kernel_target: qwen3.8-27b
+  gpu_memory_utilization: 0.92
+  kv_cache_dtype: bf16
+  kv_high_precision_layers: 0
+  block_size: 16
+  max_model_len: 155648
+  kv_pool_tokens: 196608
+  max_prefill_tokens: 4096
+  prefill_chunk_with_active_decode: 2304
+  decode_gap_target_ms: 1400
+  max_batch_size: 8
+  max_num_seqs: 8
+  oom_guard_mb: 6144
+  request_timeout: 1800
+  swap_space_gb: 0
+  disable_simhash_watchdog: true
+  disable_confidence_early_stop: true
+  enable_prefix_caching: true
+  experimental_dflash_prefix_caching: true
+  ssm_cache_slots: 16
+  ssm_checkpoint_interval: 0
+  tool_call_parser: qwen3_coder
+  tool_max_tokens: 155648
+  default_max_tokens: 155648
+  dflash: true
+  draft_model: /models/drafter-dflash2-incoai
+  dflash_gamma: 15
+  dflash_window_size: 4096
+  dflash_quantization: nvfp4
+  dflash_draft_sample_method: greedy
+  dflash_method: flat
+  mtp_vocab: 248320
+atlas:
+  model_type: qwen3_5
+  resident_gb: 64
+  headroom_gb: 8
+  run_alone: false
+  env:
+    FLUX_MEM_FLOOR_MIB: "6144"
+    ATLAS_MEM_FLOOR_MIB: "6144"
+    ATLAS_MARCONI_EXACT: "1"
+    ATLAS_MARCONI_EXACT_ONLY: "1"
+    ATLAS_BOUNDED_HOST_COPY: "1"
+    ATLAS_H2D_LEGACY_DRAIN: "0"
+    ATLAS_MEMLEAN_SSM_BF16_QKVZ: "1"
+    ATLAS_MEMLEAN_FP8_SOURCES: "1"
+    ATLAS_MEMLEAN_FFN_GATE_UP_ALIAS: "0"
+    ATLAS_MEMLEAN_SHARED_SCRATCH: "1"
+    ATLAS_MEMLEAN_UNUSED_MTP: "1"
+    ATLAS_MEMLEAN_DRAFTER_BF16: "1"
+    ATLAS_DFLASH_ASYNC: "0"
+    ATLAS_DFLASH_METHOD: "flat"
+    ATLAS_DFLASH_CTX_WINDOW: "4096"
+    ATLAS_DFLASH_DRAFT_CAP: "15"
+    ATLAS_DFLASH_BATCHED_DRAFT_CAP: "7"
+    ATLAS_DFLASH2_WIDTH_16: "1"
+    ATLAS_DFLASH2_ADAPTIVE_GAMMA: "0"
+    ATLAS_DFLASH_LOOKUP: "sam"
+    ATLAS_DFLASH_SAM: "1"
+    ATLAS_DFLASH_NOISE_ONLY: "1"
+    ATLAS_DFLASH_NOISE_GRAPH: "1"
+    ATLAS_DFLASH_EARLY_STAGE1: "1"
+    ATLAS_DFLASH_STAGE1_GRAPH: "1"
+    ATLAS_DFLASH_QUANT: "nvfp4"
+    ATLAS_DFLASH_SPEC_CYCLE_V2: "1"
+    ATLAS_DFLASH_SWA: "1"
+    ATLAS_DFLASH_HONOR_IS_CAUSAL: "1"
+    ATLAS_DFLASH_DRAFT_SPLITK: "8"
+    ATLAS_DFLASH_PREFILL_PIPE: "1"
+    ATLAS_DFLASH_CAPTURE_STRIDED: "1"
+    ATLAS_DFLASH_LM_HEAD_NVFP4: "1"
+    ATLAS_DFLASH_LM_HEAD_FP8: "0"
+    ATLAS_DFLASH_FFN_KGAMMA: "1"
+    ATLAS_DFLASH_ATTN_KGAMMA: "1"
+    ATLAS_DFLASH_FREE_SLOTS: "0"
+    ATLAS_DFLASH_FREE_SLOTS_TAIL: "4"
+    ATLAS_DFLASH_RETR_WIDE: "31"
+    ATLAS_DFLASH_KERNEL_PROFILE: "0"
+    ATLAS_DFLASH_TREE_COMMIT: "0"
+    ATLAS_DFLASH_ECHO: "0"
+    ATLAS_DFLASH_NGRAM_BONUS: "1"
+    ATLAS_DFLASH_GRAMMAR_MODE: "verify"
+    ATLAS_DFLASH_BATCHED_VERIFY: "1"
+    ATLAS_DFLASH_BATCHED_VERIFY_GRAPH: "1"
+    ATLAS_MTP_ACCEPT_LOG: "1"
+    ATLAS_FFN_TC: "1"
+    ATLAS_SSM_PROJ_TC: "1"
+    ATLAS_LM_HEAD_TC: "1"
+    ATLAS_DECODE_TC_PARITY: "1"
+    ATLAS_LM_HEAD_T: "1"
+    ATLAS_ACCEPT_FAST_ARGMAX: "1"
+    ATLAS_LM_HEAD_INT8_BLOCK32: "0"
+    ATLAS_PREFILL_FFN_FLASHINFER: "0"
+    ATLAS_FLASHINFER_FFN_EXTRA_M: "1"
+    ATLAS_PREFILL_ATTN_FI: "1"
+    ATLAS_QWEN4_PREFILL_ATTN_FI: "1"
+    ATLAS_GDN_PREFILL_GATECACHE: "1"
+    ATLAS_SSM_PREFILL_PACK: "0"
+    ATLAS_GDN_C143_PREFILL: "0"
+    ATLAS_PREFILL_PROJ_FLASHINFER: "0"
+    ATLAS_PREFILL_SSM_FLASHINFER: "0"
+    ATLAS_PREFILL_FFN_FAST: "0"
+    ATLAS_PREFILL_PROJ_FAST: "0"
+    ATLAS_PREFILL_PROJ_PIPE: "1"
+    ATLAS_PREFILL_FFN_PIPE: "1"
+    ATLAS_SSM_GDN_SEQ_PERSISTENT: "1"
+    ATLAS_SSM_GDN_LAZY: "1"
+    ATLAS_GDN_1D_REPLAY: "1"
+    ATLAS_W4A4_DECODE_SK3: "0"
+    ATLAS_GB10_FAST_PREFILL: "1"
+    ATLAS_27B_PROJ_CUBLASLT_NVFP4: "1"
+    ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4: "1"
+    ATLAS_CUBLASLT_NVFP4: "1"
+    ATLAS_CUBLAS_GEMM: "1"
+    ATLAS_FFN_PREFILL_L2_STRIP: "1024"
+    ATLAS_PREFILL_FUSE_ABSMAX: "1"
+    ATLAS_FFN_PREFILL_FUSED_NORM: "1"
+    ATLAS_SM120_COALESCED_M16: "1"
+    ATLAS_FFN_KGAMMA_CUBLASLT: "1"
+    ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M: "17"
+    ATLAS_ATTN_QKV_EXACT_STRIDED: "1"
+    ATLAS_ATTN_QKV_FUSED: "1"
+    ATLAS_ATTN_QKV_SPLITK: "4"
+    ATLAS_THINK_SPEC: "1"
+    ATLAS_FFN_FUSED_GATEUP: "1"
+    ATLAS_FFN_KGAMMA_M16: "1"
+    ATLAS_FFN_KGAMMA_M128: "1"
+    ATLAS_FFN_KGAMMA_WIDE: "1"
+    ATLAS_FFN_M16_TRANSPOSED: "1"
+    ATLAS_FFN_DOWN_SPLITK: "4"
+    ATLAS_NVFP4_GATE_UP_M128: "1"
+    ATLAS_NO_GEMV_SW: "1"
+    ATLAS_TC_NVFP4_M16: "0"
+    ATLAS_TC_NVFP4_M16_MS_ATTN: "0"
+    ATLAS_SSM_OUT_SPLITK: "4"
+    ATLAS_SSM_QKVZ_SPLITK: "4"
+    ATLAS_SSM_BA_BATCH: "1"
+    ATLAS_WY17_LAZY: "1"
+    ATLAS_WY17_LAZY_COMMIT: "0"
+    ATLAS_WY17_SPLIT: "2"
+    ATLAS_DISABLE_TREE_WY: "1"
+    ATLAS_DSPARK_ASYMMETRIC_ATTN: "1"
+    ATLAS_FLASH_ATTN_KGAMMA_SPLITK: "1"
+    ATLAS_FA2_KGAMMA: "1"
+    ATLAS_PAGED_DECODE_SPLITK: "0"
+    ATLAS_PAGED_DECODE_RAGGED_GQA: "1"
+    ATLAS_MULTISEQ_GRAPHS: "1"
+    ATLAS_PREFILL_INTERLEAVE: "1"
+    ATLAS_PREFILL_INTERLEAVE_DECODE_STEPS: "1"
+    ATLAS_PREFILL_KV_ZERO_COALESCE: "1"
+    ATLAS_ALLOC_SEQ_ASYNC: "1"
+    ATLAS_PREFILL_LEAN_FINALIZE: "1"
+    ATLAS_CUDA_PDL: "1"
+    ATLAS_CUDA_WFET_SYNC: "1"
+    ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS: "1"
+    ATLAS_WEIGHT_CACHE: "0"
+    ATLAS_ATTN_PROJ_CUBLASLT: "1"
+    ATLAS_SSM_PROJ_CUBLASLT: "1"

@@ -35,6 +35,10 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/qwen3.8-27b-dflash2-v15-safe-local.yaml"),
     ),
     (
+        "qwen3.8/qwen3.8-27b-dflash2-v133-local",
+        include_str!("builtin/qwen3.8-27b-dflash2-v133-local.yaml"),
+    ),
+    (
         "qwen3.8/qwen3.8-flash-next-offload-local",
         include_str!("builtin/qwen3.8-flash-next-offload-local.yaml"),
     ),
@@ -49,6 +53,10 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
     (
         "qwen3.8/qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local",
         include_str!("builtin/qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local.yaml"),
+    ),
+    (
+        "qwen3.8/qwen3.8-flash-next-v133-local",
+        include_str!("builtin/qwen3.8-flash-next-v133-local.yaml"),
     ),
     (
         "qwen4/qwen4-35b-a3b-qtip-dspark16-local",
@@ -370,6 +378,83 @@ mod tests {
         assert_eq!(with_builtins(&[]).len(), BUILTIN_YAML.len());
         // And only for checkpoints that are present.
         assert!(with_builtins_for(&[], |_| false).is_empty());
+    }
+
+    #[test]
+    fn qwen38_27b_v133_recipe_parses_with_certified_gb10_profile() {
+        let all = recipes();
+        let v133 = all
+            .iter()
+            .find(|r| r.id == "qwen3.8/qwen3.8-27b-dflash2-v133-local")
+            .expect("Qwen3.8-27B v1.3.3 built-in");
+        assert_eq!(v133.model, "Qwen3.8-27B-NVFP4");
+        let args = v133
+            .serve_args(&Default::default())
+            .expect("valid Qwen3.8-27B v1.3.3 argv");
+        assert_eq!(args.kernel_target.as_deref(), Some("qwen3.8-27b"));
+        assert!(args.dflash);
+        assert_eq!(args.dflash_gamma, Some(15));
+        assert_eq!(args.max_seq_len, 155_648);
+        assert_eq!(args.kv_pool_tokens, Some(196_608));
+        assert_eq!(args.max_prefill_tokens, 4096);
+        assert_eq!(args.prefill_chunk_with_active_decode, 2304);
+        assert_eq!(args.decode_gap_target_ms, 1400);
+        let profile = crate::main_modules::model_profile::profile_for_recipe(v133)
+            .expect("valid built-in profile")
+            .expect("exact Qwen3.8-27B v1.3.3 profile");
+        crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
+            profile.env.get(name).cloned()
+        })
+        .expect("Qwen3.8-27B v1.3.3 built-in env must pass release-flat DFlash rules");
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_DFLASH_BATCHED_DRAFT_CAP")
+                .map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            profile.env.get("ATLAS_PREFILL_ATTN_FI").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile.env.get("ATLAS_W4A4_DECODE_SK3").map(String::as_str),
+            Some("0")
+        );
+    }
+
+    #[test]
+    fn qwen38_flash_next_v133_recipe_enables_1bit_lmhead_and_nvfp4_kv() {
+        let all = recipes();
+        let fn_v133 = all
+            .iter()
+            .find(|r| r.id == "qwen3.8/qwen3.8-flash-next-v133-local")
+            .expect("Qwen3.8-Flash-Next v1.3.3 built-in");
+        assert_eq!(fn_v133.model, "Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid");
+        let args = fn_v133
+            .serve_args(&Default::default())
+            .expect("valid Qwen3.8-Flash-Next v1.3.3 argv");
+        assert_eq!(args.kernel_target.as_deref(), Some("qwen3.8-flash-next"));
+        assert!(args.speculative);
+        assert_eq!(args.num_drafts, 4);
+        assert_eq!(args.max_seq_len, 270_336);
+        let profile = crate::main_modules::model_profile::profile_for_recipe(fn_v133)
+            .expect("valid built-in profile")
+            .expect("exact Qwen3.8-Flash-Next v1.3.3 profile");
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_QWEN4_LMHEAD_1BIT_REFINE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_QWEN4_GDN_H_FP16")
+                .map(String::as_str),
+            Some("1")
+        );
     }
 
     #[test]
