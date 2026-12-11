@@ -39,7 +39,9 @@ pub(crate) const LMHEAD_1BIT_REFINE_ENV: &str = "ATLAS_QWEN4_LMHEAD_1BIT_REFINE"
 pub(crate) const LMHEAD_HOT_VOCAB_FILE_ENV: &str = "ATLAS_QWEN4_LMHEAD_HOT_VOCAB_FILE";
 
 const CUDA_MODULE: &str = "qwen4_lm_head_1bit";
-const QWEN4_HIDDEN: usize = 2048;
+/// Supported hidden sizes compiled into per-target `qwen4_lm_head_1bit.cu`
+/// (`2048` for Qwen4-35B-A3B, `2560` for Qwen3.8-Flash-Next).
+const SUPPORTED_HIDDEN: &[usize] = &[2048, 2560];
 const CTA_GRID: u32 = 240;
 const TOP_R: usize = 128;
 pub(crate) const MAX_ROWS: usize = 64;
@@ -197,10 +199,10 @@ struct ScratchLayout {
 }
 
 impl ScratchLayout {
-    fn compute(max_rows: usize) -> Self {
+    fn compute(max_rows: usize, hidden: usize) -> Self {
         let mut off = 0usize;
         let x_had_h2_off = off;
-        off = align_up(off + max_rows * 1024 * 4, ALIGN_BYTES);
+        off = align_up(off + max_rows * (hidden / 2) * 4, ALIGN_BYTES);
         let x_sc_off = off;
         off = align_up(off + max_rows * 4, ALIGN_BYTES);
         let cta_top32_off = off;
@@ -235,6 +237,7 @@ struct LmHead1BitKernels {
 #[derive(Clone, Copy)]
 struct LmHead1BitState {
     lm_bf16_key: u64,
+    hidden: usize,
     vocab_size: usize,
     padded_vocab_size: usize,
     hot_total: usize,
@@ -283,12 +286,13 @@ pub(crate) fn ensure_ready(
         );
         return Ok(());
     }
-    if hidden != QWEN4_HIDDEN || lm_bf16.is_null() || vocab_size < 256 {
+    if !SUPPORTED_HIDDEN.contains(&hidden) || lm_bf16.is_null() || vocab_size < 256 {
         tracing::warn!(
             hidden,
             vocab_size,
             lm_bf16_null = lm_bf16.is_null(),
-            "ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1 ignored (requires resident BF16 H=2048, V>=256)"
+            "ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1 ignored (requires resident BF16 H in {:?}, V>=256)",
+            SUPPORTED_HIDDEN
         );
         return Ok(());
     }
@@ -327,10 +331,11 @@ pub(crate) fn ensure_ready(
     let hot_total = part.hot_ids.len();
     let cold_rows = part.cold_ids.len();
 
-    let q3_bytes = (hot_total / 32) * 16 * 3 * 32 * 16;
-    let s3_bytes = (hot_total / 32) * 16 * 32 * 4;
+    let num_sg = hidden / 128;
+    let q3_bytes = (hot_total / 32) * num_sg * 3 * 32 * 16;
+    let s3_bytes = (hot_total / 32) * num_sg * 32 * 4;
     let hot_ids_bytes = hot_total * 4;
-    let q1_bytes = (cold_rows / 32) * 16 * 32 * 16;
+    let q1_bytes = (cold_rows / 32) * num_sg * 32 * 16;
     let rs1_bytes = cold_rows * 2;
     let cold_ids_bytes = cold_rows * 4;
 
@@ -405,13 +410,14 @@ pub(crate) fn ensure_ready(
     }
 
     // 3. Allocate fixed verify scratch for M <= 64.
-    let scratch = ScratchLayout::compute(MAX_ROWS);
+    let scratch = ScratchLayout::compute(MAX_ROWS, hidden);
     let scratch_base = gpu.alloc(scratch.total_bytes)?;
     gpu.memset(scratch_base, 0, scratch.total_bytes)?;
     gpu.synchronize(stream)?;
 
     let state = LmHead1BitState {
         lm_bf16_key: lm_bf16.0,
+        hidden,
         vocab_size,
         padded_vocab_size: hot_total + cold_rows,
         hot_total,
@@ -497,7 +503,7 @@ fn launch_pass1_and_refine(
         } else {
             st.kernels.tc_top32_m24
         };
-        let xh_ptr = x_had_h2.offset(m0 * 1024 * 4);
+        let xh_ptr = x_had_h2.offset(m0 * (st.hidden / 2) * 4);
         let xs_ptr = x_sc.offset(m0 * 4);
         let cta_ptr = cta_top32.offset(m0 * (CTA_GRID as usize) * 32 * 8);
         KernelLaunch::new(gpu, kernel)
@@ -672,12 +678,14 @@ mod tests {
 
     #[test]
     fn scratch_layout_aligned_and_compact() {
-        let s = ScratchLayout::compute(MAX_ROWS);
-        assert_eq!(s.x_had_h2_off % ALIGN_BYTES, 0);
-        assert_eq!(s.x_sc_off % ALIGN_BYTES, 0);
-        assert_eq!(s.cta_top32_off % ALIGN_BYTES, 0);
-        assert_eq!(s.cand_ids_off % ALIGN_BYTES, 0);
-        assert_eq!(s.cand_vals_off % ALIGN_BYTES, 0);
-        assert!(s.total_bytes < 6 * 1024 * 1024);
+        for &h in SUPPORTED_HIDDEN {
+            let s = ScratchLayout::compute(MAX_ROWS, h);
+            assert_eq!(s.x_had_h2_off % ALIGN_BYTES, 0);
+            assert_eq!(s.x_sc_off % ALIGN_BYTES, 0);
+            assert_eq!(s.cta_top32_off % ALIGN_BYTES, 0);
+            assert_eq!(s.cand_ids_off % ALIGN_BYTES, 0);
+            assert_eq!(s.cand_vals_off % ALIGN_BYTES, 0);
+            assert!(s.total_bytes < 6 * 1024 * 1024);
+        }
     }
 }

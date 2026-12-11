@@ -22,9 +22,9 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
 use crate::layers::moe::qtip_backend::{
     QTIP_MAX_BITS_X2, QTIP_MIN_BITS_X2, QTIP_QWEN4_EXPERTS, QTIP_QWEN4_HAD_SIZE, QTIP_QWEN4_HIDDEN,
-    QTIP_QWEN4_INTER, QTIP_QWEN4_LAYERS, QtipQwen4RoutedExperts, ensure_qtip_runtime_ready,
-    qtip_w2_file_path, qtip_w2_routed_q_bytes, qtip_w2_routed_rs_bytes, qtip_w13_file_path,
-    qtip_w13_routed_q_bytes, qtip_w13_routed_rs_bytes,
+    QTIP_QWEN4_INTER, QTIP_QWEN4_LAYERS, QtipMoeGeometry, QtipQwen4RoutedExperts,
+    ensure_qtip_runtime_ready, qtip_w2_file_path, qtip_w2_routed_q_bytes, qtip_w2_routed_rs_bytes,
+    qtip_w13_file_path, qtip_w13_routed_q_bytes, qtip_w13_routed_rs_bytes,
 };
 
 /// Little-endian 8-byte magic `"Q36QTIP\x01"` matching `qtip_moe_loader.h::QTIP_MOE_MAGIC`.
@@ -74,19 +74,13 @@ pub(crate) struct QtipMoeFileHeader {
 /// Exact payload byte size of one `W13` layer (`256` routed + `1` shared) in `q4_qtip_w13_optA_tp1.bin`.
 #[must_use]
 pub(crate) const fn expected_w13_layer_bytes(bits_x2: u32) -> usize {
-    let u4_pair = (2 * bits_x2) as usize;
-    let q_bytes = 257 * 32 * 128 * u4_pair * 16;
-    let rs_bytes = 257 * 32 * 32 * 2;
-    q_bytes + rs_bytes
+    QtipMoeGeometry::QWEN4_35B.w13_layer_bytes(bits_x2)
 }
 
 /// Exact payload byte size of one `W2` layer (`256` routed + `1` shared) in `q4_qtip_w2_353b_tp1.bin`.
 #[must_use]
 pub(crate) const fn expected_w2_layer_bytes(bits_x2: u32) -> usize {
-    let u4_pair = (2 * bits_x2) as usize;
-    let q_bytes = 257 * 64 * 32 * u4_pair * 16;
-    let rs_bytes = 257 * 2048 * 2;
-    q_bytes + rs_bytes
+    QtipMoeGeometry::QWEN4_35B.w2_layer_bytes(bits_x2)
 }
 
 impl QtipMoeFileHeader {
@@ -213,11 +207,14 @@ impl QtipMoeFileHeader {
             "QTIP sidecar kind mismatch: header={}, expected={expected_kind}",
             self.kind
         );
+        let matched = QtipMoeGeometry::match_dims(
+            self.num_layers as usize,
+            self.hidden_size as usize,
+            self.moe_inter as usize,
+            self.num_routed as usize,
+        );
         ensure!(
-            self.num_layers as usize == QTIP_QWEN4_LAYERS
-                && self.num_routed as usize == QTIP_QWEN4_EXPERTS
-                && self.moe_inter as usize == QTIP_QWEN4_INTER
-                && self.hidden_size as usize == QTIP_QWEN4_HIDDEN
+            matched == Some(QtipMoeGeometry::QWEN4_35B)
                 && self.had_size as usize == QTIP_QWEN4_HAD_SIZE,
             "QTIP sidecar geometry mismatch: header=(L={}, E={}, I={}, H={}, had={}), \
              expected=(L={QTIP_QWEN4_LAYERS}, E={QTIP_QWEN4_EXPERTS}, I={QTIP_QWEN4_INTER}, \

@@ -52,6 +52,82 @@ pub(crate) const QTIP_QWEN4_EXPERTS: usize = 256;
 pub(crate) const QTIP_QWEN4_TOP_K: usize = 8;
 pub(crate) const QTIP_QWEN4_LAYERS: usize = 40;
 pub(crate) const QTIP_QWEN4_HAD_SIZE: usize = 64;
+/// Maximum layer index supported by the 64-bit QTIP skip-layer mask
+/// (covers both 40-layer Qwen4-35B-A3B and 48-layer Qwen3.8-Flash-Next).
+pub(crate) const QTIP_MAX_LAYERS: usize = 64;
+
+/// Parameterized QTIP MoE geometry covering both `Qwen4-35B-A3B` and `Qwen3.8-Flash-Next`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QtipMoeGeometry {
+    pub num_layers: usize,
+    pub hidden: usize,
+    pub inter: usize,
+    pub num_routed: usize,
+    pub top_k: usize,
+}
+
+impl QtipMoeGeometry {
+    pub const QWEN4_35B: Self = Self {
+        num_layers: QTIP_QWEN4_LAYERS,
+        hidden: QTIP_QWEN4_HIDDEN,
+        inter: QTIP_QWEN4_INTER,
+        num_routed: QTIP_QWEN4_EXPERTS,
+        top_k: QTIP_QWEN4_TOP_K,
+    };
+
+    pub const QWEN38_FLASH_NEXT: Self = Self {
+        num_layers: 48,
+        hidden: 2560,
+        inter: 640,
+        num_routed: 512,
+        top_k: 10,
+    };
+
+    /// Match a supported QTIP MoE geometry from `(num_layers, hidden, inter, num_routed)`.
+    #[must_use]
+    pub const fn match_dims(
+        num_layers: usize,
+        hidden: usize,
+        inter: usize,
+        num_routed: usize,
+    ) -> Option<Self> {
+        if num_layers == Self::QWEN4_35B.num_layers
+            && hidden == Self::QWEN4_35B.hidden
+            && inter == Self::QWEN4_35B.inter
+            && num_routed == Self::QWEN4_35B.num_routed
+        {
+            Some(Self::QWEN4_35B)
+        } else if num_layers == Self::QWEN38_FLASH_NEXT.num_layers
+            && hidden == Self::QWEN38_FLASH_NEXT.hidden
+            && inter == Self::QWEN38_FLASH_NEXT.inter
+            && num_routed == Self::QWEN38_FLASH_NEXT.num_routed
+        {
+            Some(Self::QWEN38_FLASH_NEXT)
+        } else {
+            None
+        }
+    }
+
+    /// Expected `W13` payload byte size (`num_routed + 1` experts) for `bits_x2`.
+    #[must_use]
+    pub const fn w13_layer_bytes(self, bits_x2: u32) -> usize {
+        let experts = self.num_routed + 1;
+        let u4_pair = (2 * bits_x2) as usize;
+        let q_bytes = experts * (self.inter / 16) * (self.hidden / 16) * u4_pair * 16;
+        let rs_bytes = experts * (self.inter / 16) * 32 * 2;
+        q_bytes + rs_bytes
+    }
+
+    /// Expected `W2` payload byte size (`num_routed + 1` experts) for `bits_x2`.
+    #[must_use]
+    pub const fn w2_layer_bytes(self, bits_x2: u32) -> usize {
+        let experts = self.num_routed + 1;
+        let u4_pair = (2 * bits_x2) as usize;
+        let q_bytes = experts * (self.hidden / 32) * (self.inter / 16) * u4_pair * 16;
+        let rs_bytes = experts * self.hidden * 2;
+        q_bytes + rs_bytes
+    }
+}
 pub(crate) const QTIP_QWEN4_MAX_PREFILL_ROWS: usize = 8192;
 pub(crate) const QTIP_SMALL_M_MAX_ROWS: usize = 64;
 pub(crate) const QTIP_MIN_BITS_X2: u32 = 4;
@@ -90,9 +166,9 @@ pub(crate) fn parse_qtip_skip_layers(spec: &str) -> Result<u64> {
                 .parse()
                 .with_context(|| format!("{QTIP_SKIP_LAYERS_ENV}: invalid range end {item:?}"))?;
             ensure!(
-                start <= end && end < QTIP_QWEN4_LAYERS,
+                start <= end && end < QTIP_MAX_LAYERS,
                 "{QTIP_SKIP_LAYERS_ENV}: range {item:?} out of bounds 0..{}",
-                QTIP_QWEN4_LAYERS
+                QTIP_MAX_LAYERS
             );
             for l in start..=end {
                 mask |= 1u64 << l;
@@ -102,9 +178,9 @@ pub(crate) fn parse_qtip_skip_layers(spec: &str) -> Result<u64> {
                 .parse()
                 .with_context(|| format!("{QTIP_SKIP_LAYERS_ENV}: invalid layer index {item:?}"))?;
             ensure!(
-                idx < QTIP_QWEN4_LAYERS,
+                idx < QTIP_MAX_LAYERS,
                 "{QTIP_SKIP_LAYERS_ENV}: layer index {idx} out of bounds 0..{}",
-                QTIP_QWEN4_LAYERS
+                QTIP_MAX_LAYERS
             );
             mask |= 1u64 << idx;
         }
@@ -1683,10 +1759,34 @@ mod tests {
 
     #[test]
     fn parse_qtip_skip_layers_handles_indices_and_ranges() {
-        let mask = parse_qtip_skip_layers("0-3, 39").unwrap();
-        assert_eq!(mask, (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 39));
+        let mask = parse_qtip_skip_layers("0-3, 39, 47").unwrap();
+        assert_eq!(
+            mask,
+            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 39) | (1 << 47)
+        );
         assert_eq!(parse_qtip_skip_layers("").unwrap(), 0);
-        assert!(parse_qtip_skip_layers("40").is_err());
+        assert!(parse_qtip_skip_layers("64").is_err());
         assert!(parse_qtip_skip_layers("5-3").is_err());
+    }
+
+    #[test]
+    fn qtip_moe_geometry_supports_qwen4_35b_and_qwen38_flash_next() {
+        assert_eq!(
+            QtipMoeGeometry::match_dims(40, 2048, 512, 256),
+            Some(QtipMoeGeometry::QWEN4_35B)
+        );
+        assert_eq!(
+            QtipMoeGeometry::match_dims(48, 2560, 640, 512),
+            Some(QtipMoeGeometry::QWEN38_FLASH_NEXT)
+        );
+        assert_eq!(QtipMoeGeometry::match_dims(32, 4096, 1024, 64), None);
+        assert!(
+            QtipMoeGeometry::QWEN38_FLASH_NEXT.w13_layer_bytes(6)
+                > QtipMoeGeometry::QWEN4_35B.w13_layer_bytes(6)
+        );
+        assert!(
+            QtipMoeGeometry::QWEN38_FLASH_NEXT.w2_layer_bytes(6)
+                > QtipMoeGeometry::QWEN4_35B.w2_layer_bytes(6)
+        );
     }
 }
