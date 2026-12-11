@@ -77,8 +77,11 @@ fn dispatcher_passes_the_bound_policy_instead_of_resizing_from_live_environment(
     let dispatch = source("model/glm53/dispatch.rs");
     let constructor = body(&dispatch, "new_exl3");
     assert!(constructor.contains("scratch.exl3_route_policy()"));
-    assert!(constructor.contains("Glm53SerialMoeKernels::load_exl3_with_route_policy("));
+    assert!(constructor.contains("Glm53Exl3DispatcherKernels::load(gpu,route_policy,"));
     assert!(!constructor.contains("Glm53SerialMoeKernels::load_exl3(gpu)"));
+    let dispatch_loader = body(&dispatch, "load");
+    assert!(dispatch_loader.contains("Glm53SerialMoeKernels::load_exl3_with_route_policy("));
+    assert!(!dispatch_loader.contains("Glm53SerialMoeKernels::load_exl3(gpu)"));
     let serial = source("layers/glm53_moe_serial.rs");
     let loader = body(&serial, "load_exl3_with_route_policy");
     assert!(!loader.contains("std::env::"));

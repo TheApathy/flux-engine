@@ -118,7 +118,7 @@ class QsaVerifyAdmissionSourceTests(unittest.TestCase):
         self.assertIn("rows==VERIFY_K5_ROWS||((2..=VERIFY_MAX_ROWS).contains(&rows)&&all_k)", predicate)
         self.assertIn('std::env::var("ATLAS_QWEN4_QSA_JOURNAL_ALL_K").as_deref()!=Ok("0")', predicate)
         constants = compact((MODEL / "layers/mod.rs").read_text(encoding="utf-8"))
-        self.assertIn("constQWEN4_HYBRID_MAX_ROWS:usize=9;", constants)
+        self.assertIn("constQWEN4_HYBRID_MAX_ROWS:usize=16;", constants)
         commit = body((MODEL / "model/trait_impl/async_chkpt.rs").read_text(encoding="utf-8"),
                       "fn commit_qwen4_qsa_k5_only_dispatch(")
         self.assertIn("if!crate::layers::qwen4_qsa::verify_journal_rows(k){returnOk(());}", commit)
@@ -149,7 +149,7 @@ class QsaVerifyAdmissionSourceTests(unittest.TestCase):
         tests = body(self.source, "mod qwen4_verify_route_tests")
         for name in (
             "qsa_transaction_accepts_only_journaled_flat_frames",
-            "qsa_gamma15_and_wider_frames_have_no_undo_journal_admission",
+            "qsa_journal_admits_two_through_sixteen_and_rejects_wider_frames",
             "qsa_k5_still_requires_flat_frames_when_always_journaled",
             "qsa_shortened_and_wider_journal_frames_all_refuse_tree_metadata",
             "qsa_disabled_journal_never_admits_a_rejectable_suffix",
@@ -158,7 +158,7 @@ class QsaVerifyAdmissionSourceTests(unittest.TestCase):
             self.assertIn("qwen4_qsa_verify_frame_admission(", test)
             self.assertNotIn("set_var(", test)
             self.assertNotIn("remove_var(", test)
-        self.assertIn("[10,11,15,16,17,32,128,usize::MAX]", tests)
+        self.assertIn("[17,32,128,usize::MAX]", tests)
         scope = body(tests, "fn qsa_transaction_scope_leaves_nonqwen_nonqsa_and_single_rows_unchanged(")
         for expected in ("qwen4_qsa_verify_frame_required(false,false,physical_k)",
                          "qwen4_qsa_verify_frame_required(false,true,physical_k)",

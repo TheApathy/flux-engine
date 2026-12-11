@@ -65,7 +65,7 @@ class MtpSafeGroupedSourceTests(unittest.TestCase):
         self.assertEqual(layer_prefix("mtp", 0), "mtp.layers.0")
         self.assertFalse(layer_prefix("mtp", 0).startswith(TARGET_PREFIX))
         self.assertIn("let lp = config.layer_prefix(i);", self.attach)
-        self.assertIn("if let Some(groups) = store.routed_original_groups(&lp)", self.attach)
+        self.assertIn("let Some(groups) = store.routed_original_groups(&lp)", self.attach)
         self.assertIn('format!("{PREFIX}{layer}")', self.plan)
         self.assertIn('store.routed_original_groups("mtp.layers.0").is_none()', self.owner_tests)
 

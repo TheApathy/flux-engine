@@ -3737,7 +3737,7 @@ mod wide_verify_hidden_save_tests {
         assert!(metric.contains("model.proposer_arm_kind(model.proposer_arm())"));
         assert!(metric.contains("draft_origin,"));
         assert!(metric.contains("k_verify,"));
-        assert!(metric.contains("&metric_k,"));
+        assert!(metric.contains("metric_k.as_ref(),"));
     }
 
     #[test]
