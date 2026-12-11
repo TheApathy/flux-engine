@@ -12,10 +12,12 @@ use anyhow::Result;
 
 use crate::group::GroupKey;
 
+pub mod host_ram;
 pub mod io_uring;
 pub mod posix;
 
 pub use self::io_uring::IoUringBackend;
+pub use host_ram::{HostRamBackend, HostRamTierIndex, TieredSwapBackend};
 pub use posix::PosixBackend;
 
 /// One read request: pull `group` from disk, land it at `dst_dev_ptr`.

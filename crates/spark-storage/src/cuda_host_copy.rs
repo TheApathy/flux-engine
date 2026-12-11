@@ -56,17 +56,56 @@ impl PinnedBuffer {
 
     /// Borrow a prefix as a non-forgeable page-locked source descriptor.
     pub fn pinned_slice(&self, bytes: usize) -> Result<PinnedHostSlice<'_>> {
-        if bytes > self.bytes {
+        self.pinned_subslice(0, bytes)
+    }
+
+    /// Borrow a checked `[offset .. offset + bytes]` subslice as a page-locked source descriptor.
+    pub fn pinned_subslice(&self, offset: usize, bytes: usize) -> Result<PinnedHostSlice<'_>> {
+        let end = offset.checked_add(bytes).ok_or_else(|| {
+            anyhow::anyhow!("pinned subslice offset {offset} + length {bytes} overflowed")
+        })?;
+        if end > self.bytes {
             bail!(
-                "pinned slice length {bytes} exceeds allocation length {}",
+                "pinned subslice [{offset}..{end}) exceeds allocation length {}",
                 self.bytes
             );
         }
+        // SAFETY: `end <= self.bytes`, so adding `offset` stays within the single
+        // `cuMemAllocHost_v2` allocation owned by `self`.
+        let ptr = unsafe { self.ptr.as_ptr().cast::<u8>().add(offset).cast::<c_void>() };
         Ok(PinnedHostSlice {
-            ptr: self.ptr.as_ptr().cast_const(),
+            ptr: ptr.cast_const(),
             bytes,
             _owner: std::marker::PhantomData,
         })
+    }
+
+    /// Copy `src` into `[offset .. offset + src.len()]` of this page-locked allocation.
+    pub fn write_at(&mut self, offset: usize, src: &[u8]) -> Result<()> {
+        let end = offset.checked_add(src.len()).ok_or_else(|| {
+            anyhow::anyhow!(
+                "pinned write_at offset {offset} + len {} overflowed",
+                src.len()
+            )
+        })?;
+        if end > self.bytes {
+            bail!(
+                "pinned write_at [{offset}..{end}) exceeds allocation length {}",
+                self.bytes
+            );
+        }
+        if !src.is_empty() {
+            // SAFETY: `self` is uniquely borrowed (`&mut self`), `end <= self.bytes`, and
+            // `src` is a separate non-overlapping slice.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr(),
+                    self.ptr.as_ptr().cast::<u8>().add(offset),
+                    src.len(),
+                );
+            }
+        }
+        Ok(())
     }
 }
 

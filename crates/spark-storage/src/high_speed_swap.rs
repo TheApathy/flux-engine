@@ -7,7 +7,8 @@
 
 use anyhow::{Context, Result};
 
-use crate::backend::IoUringBackend;
+use crate::backend::host_ram::host_kv_tier_bytes_from_env;
+use crate::backend::{IoUringBackend, TieredSwapBackend};
 use crate::config::HighSpeedSwapConfig;
 use crate::cuda_min::{CudaCtx, DeviceBuffer};
 use crate::eviction::EvictionPolicy;
@@ -27,7 +28,7 @@ pub struct HighSpeedSwap {
     predictor: Predictor,
     // Must drop before `pool`: it may own pending H2D transfers targeting
     // scratch-pool device allocations and drains them in its Drop.
-    backend: IoUringBackend,
+    backend: TieredSwapBackend,
     pool: ScratchPool,
     attn: TiledAttention,
     eviction: EvictionPolicy,
@@ -121,7 +122,8 @@ impl HighSpeedSwap {
             );
         }
         let layout = Layout::create(&cfg.dir, group_layout).context("create layout")?;
-        let backend = IoUringBackend::new(layout, cfg.qd as usize)?;
+        let nvme = IoUringBackend::new(layout, cfg.qd as usize)?;
+        let backend = TieredSwapBackend::new(nvme, host_kv_tier_bytes_from_env())?;
         let pool = ScratchPool::new(ScratchDims {
             num_slots: cfg.resident_blocks,
             num_kv_heads: model.num_kv_heads,
@@ -225,6 +227,8 @@ impl HighSpeedSwap {
                     self.has_projection[layer * max_blocks + block_idx] = false;
                 }
             }
+            self.backend
+                .invalidate_block(self.model.num_layers, id, self.model.num_kv_heads);
         }
         new_rc
     }

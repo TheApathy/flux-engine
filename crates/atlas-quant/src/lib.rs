@@ -10,6 +10,7 @@
 
 #![deny(clippy::all)]
 
+pub mod bit_budget;
 pub mod dfloat4;
 pub mod e8_nvfp4;
 pub mod fluxquant4_zero_prune;
@@ -18,3 +19,4 @@ pub mod nvfp4;
 pub mod sparse_nvfp4_eora;
 pub mod swiglu_gauge;
 pub mod traits;
+pub mod trellis;

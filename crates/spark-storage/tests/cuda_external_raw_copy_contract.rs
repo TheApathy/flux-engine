@@ -162,9 +162,12 @@ fn storage_h2d_callers_preserve_grouping_and_owner_lifetimes() {
     assert!(STORAGE_BACKEND.contains("order their H2D copies before later work"));
     assert!(STORAGE_BACKEND.contains("must keep the backend and every destination"));
     assert!(
-        STORAGE_HSS_OWNER.find("\n    backend: IoUringBackend")
+        STORAGE_HSS_OWNER.find("\n    backend: TieredSwapBackend")
             < STORAGE_HSS_OWNER.find("\n    pool: ScratchPool")
     );
+    let storage_host_ram = include_str!("../src/backend/host_ram.rs");
+    assert!(storage_host_ram.contains("impl Drop for HostRamBackend"));
+    assert!(storage_host_ram.contains("std::process::abort()"));
 }
 
 #[test]
