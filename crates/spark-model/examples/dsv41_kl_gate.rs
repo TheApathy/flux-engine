@@ -669,7 +669,7 @@ fn compute_kl_metrics(ref_u16: &[u16], cand_u16: &[u16], n_pos: usize) -> KlRepo
 }
 
 fn main() -> Result<()> {
-    let model_dir = Path::new("/home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
+    let model_dir = Path::new("/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
     let cache_dir = PathBuf::from("/tmp/dsv41_kl_oracle_cache");
     fs::create_dir_all(&cache_dir)?;
 

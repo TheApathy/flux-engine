@@ -708,8 +708,8 @@ fn compute_kl_metrics(ref_u16: &[u16], cand_u16: &[u16], n_pos: usize) -> KlRepo
 }
 
 fn main() -> Result<()> {
-    let model_dir = Path::new("/home/flocka/models/GLM-5.3-Flash-FQ4");
-    let meta_dir = Path::new("/home/flocka/models/GLM-5.3-Flash-meta");
+    let model_dir = Path::new("/models/GLM-5.3-Flash-FQ4");
+    let meta_dir = Path::new("/models/GLM-5.3-Flash-meta");
     let cache_dir = PathBuf::from("/tmp/glm53_kl_oracle_cache");
     fs::create_dir_all(&cache_dir)?;
 

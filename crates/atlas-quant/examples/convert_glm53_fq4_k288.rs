@@ -8,7 +8,7 @@
 //! `F8_E4M3` + `BF16` + `F32`) in shard-locality order so every shard is downloaded at most once,
 //! immediately dropping Linux page cache (`POSIX_FADV_DONTNEED`) so GB10 unified memory stays clean.
 //!
-//! Outputs into `/home/flocka/models/GLM-5.3-Flash-FQ4/`:
+//! Outputs into `/models/GLM-5.3-Flash-FQ4/`:
 //!   1. `config.json`, `tokenizer.json`, `tokenizer_config.json`, `chat_template.jinja`
 //!   2. `spine/spine-global.safetensors` + `spine/spine-layer-{00..44}.safetensors` (`~17.8 GB`
 //!      exact BF16/F32 non-routed-expert KDA + DSA + mHC + Dense FFN + SharedExperts + Routers)
@@ -2671,8 +2671,8 @@ fn parse_layers_arg(spec: &str) -> Result<Vec<usize>> {
 }
 
 fn main() -> Result<()> {
-    let mut meta_dir = PathBuf::from("/home/flocka/models/GLM-5.3-Flash-meta");
-    let mut out_root = PathBuf::from("/home/flocka/models/GLM-5.3-Flash-FQ4");
+    let mut meta_dir = PathBuf::from("/models/GLM-5.3-Flash-meta");
+    let mut out_root = PathBuf::from("/models/GLM-5.3-Flash-FQ4");
     let mut cache_dir = PathBuf::from("/tmp/glm53_shard_cache");
     let mut layers = (0..NUM_LAYERS).collect::<Vec<_>>();
     let mut tile_k = 1024usize;

@@ -684,8 +684,7 @@ fn parse_layers(spec: &str) -> Result<Vec<usize>> {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let mut model_dir =
-        PathBuf::from("/home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
+    let mut model_dir = PathBuf::from("/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
     let mut layers: Vec<usize> = (0..NUM_LAYERS).collect();
     let mut smoke_out: Option<PathBuf> = None;
 

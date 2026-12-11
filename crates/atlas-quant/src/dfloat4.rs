@@ -2902,7 +2902,7 @@ mod tests {
         use std::fs::File;
         use std::io::{Read, Seek, SeekFrom};
 
-        let path = "/home/flocka/models/Qwen4-35B-A3B-NVFP4/model-00001-of-00007.safetensors";
+        let path = "/models/Qwen4-35B-A3B-NVFP4/model-00001-of-00007.safetensors";
         let Ok(mut file) = File::open(path) else {
             return;
         };

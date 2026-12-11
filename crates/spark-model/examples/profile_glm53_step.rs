@@ -595,7 +595,7 @@ fn dump_calibration_activations(backend: Arc<dyn GpuBackend>) -> Result<()> {
 
     let dump_dir = std::env::var("ATLAS_GLM53_DUMP_MOE_ACTS")
         .unwrap_or_else(|_| "/tmp/glm53_imatrix_acts".to_string());
-    let model_dir = Path::new("/home/flocka/models/GLM-5.3-Flash-FQ4");
+    let model_dir = Path::new("/models/GLM-5.3-Flash-FQ4");
     let tokenizer = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json"))
         .map_err(|e| anyhow::anyhow!("loading tokenizer.json: {e}"))?;
 
@@ -676,8 +676,8 @@ fn dump_calibration_activations(backend: Arc<dyn GpuBackend>) -> Result<()> {
 }
 
 fn bench_spec_pipeline(backend: Arc<dyn GpuBackend>) -> Result<()> {
-    let model_dir = Path::new("/home/flocka/models/GLM-5.3-Flash-FQ4");
-    let draft_dir = Path::new("/home/flocka/models/GLM-5.3-Flash-DFlash2-bf582e4");
+    let model_dir = Path::new("/models/GLM-5.3-Flash-FQ4");
+    let draft_dir = Path::new("/models/GLM-5.3-Flash-DFlash2-bf582e4");
     let t_load = Instant::now();
     let model =
         build_glm53_fq4_concrete_with_dflash2(model_dir, backend.clone(), 2048, Some(draft_dir))?;
@@ -831,8 +831,7 @@ fn main() -> Result<()> {
     // Benchmark 1 real MoE layer (`layer-03.safetensors`) via a 1-layer temporary manifest!
     let tmp_pack = Path::new("/tmp/glm53_1layer_prof");
     std::fs::create_dir_all(tmp_pack.join("layers"))?;
-    let l3_real =
-        Path::new("/home/flocka/models/GLM-5.3-Flash-FQ4/fq4-k288/layers/layer-03.safetensors");
+    let l3_real = Path::new("/models/GLM-5.3-Flash-FQ4/fq4-k288/layers/layer-03.safetensors");
     let l3_link = tmp_pack.join("layers/layer-03.safetensors");
     let _ = std::fs::remove_file(&l3_link);
     std::os::unix::fs::symlink(l3_real, &l3_link)?;
