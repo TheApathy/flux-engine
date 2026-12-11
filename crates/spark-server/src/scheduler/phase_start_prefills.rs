@@ -344,7 +344,8 @@ fn run_qwen4_short_prefill_bursts(
                 };
             seq.session_hash = prep.session_hash;
             seq.cache_salt = prep.cache_salt;
-            seq.qwen4_qsa_required = prefill_request_can_reach_qwen4_qsa(total, prep.max_tokens);
+            seq.qwen4_qsa_required = model.has_qwen4_qsa()
+                && prefill_request_can_reach_qwen4_qsa(total, prep.max_tokens);
             super::qwen4_batch_route::record_request_admission(model, &seq, total, prep.max_tokens);
             claimed.push(ClaimedShortBatchItem {
                 prep,

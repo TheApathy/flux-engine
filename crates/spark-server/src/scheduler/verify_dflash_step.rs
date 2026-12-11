@@ -2922,34 +2922,46 @@ fn dflash_masked_accept(
         return None; // masked argmax below assumes BF16 rows
     }
     let vocab = model.vocab_size();
-    let mut row_buf = vec![0u8; vocab * 2];
+    let mut row_buf: Vec<u8> = Vec::new();
 
     let gs = a.grammar_state.as_mut().expect("checked above");
+    let history_before = gs.num_history_steps();
     let mut accepted = 0usize;
     let mut bonus: Option<u32> = None;
     for i in 0..verified.len() {
         let target_tok = if gs.fill_bitmask() {
-            if let Err(e) =
-                model.copy_logits_to_host(logits_base.offset(i * vocab * 2), &mut row_buf)
-            {
-                tracing::warn!(
-                    "DFlash grammar verify: logits D2H failed ({e:#}); unmasked fallback"
-                );
-                if accepted > 0 {
-                    gs.rollback(accepted);
+            // If the unmasked GPU argmax is already admitted by the current
+            // grammar bitmask, it is identically the masked argmax — skip both
+            // the per-row logits D2H transfer and the full-vocab CPU scan.
+            if bitmask_allows_token(gs.bitmask_data(), verified[i]) {
+                verified[i]
+            } else {
+                if row_buf.is_empty() {
+                    row_buf.resize(vocab * 2, 0);
                 }
-                return None;
-            }
-            match masked_argmax_bf16(&row_buf, gs.bitmask_data(), vocab) {
-                Some(t) => t,
-                None => {
-                    // Degenerate empty allowed set (dead grammar state):
-                    // keep the unmasked argmax — emit_token tolerates the
-                    // failed accept exactly as the pre-fix path did.
+                if let Err(e) =
+                    model.copy_logits_to_host(logits_base.offset(i * vocab * 2), &mut row_buf)
+                {
                     tracing::warn!(
-                        "DFlash grammar verify: mask allowed zero tokens at verify pos {i}"
+                        "DFlash grammar verify: logits D2H failed ({e:#}); unmasked fallback"
                     );
-                    verified[i]
+                    let recorded = gs.num_history_steps() - history_before;
+                    if recorded > 0 {
+                        gs.rollback(recorded);
+                    }
+                    return None;
+                }
+                match masked_argmax_bf16(&row_buf, gs.bitmask_data(), vocab) {
+                    Some(t) => t,
+                    None => {
+                        // Degenerate empty allowed set (dead grammar state):
+                        // keep the unmasked argmax — emit_token tolerates the
+                        // failed accept exactly as the pre-fix path did.
+                        tracing::warn!(
+                            "DFlash grammar verify: mask allowed zero tokens at verify pos {i}"
+                        );
+                        verified[i]
+                    }
                 }
             }
         } else {
@@ -2971,8 +2983,9 @@ fn dflash_masked_accept(
         bonus = Some(target_tok);
         break;
     }
-    if accepted > 0 {
-        gs.rollback(accepted);
+    let recorded = gs.num_history_steps() - history_before;
+    if recorded > 0 {
+        gs.rollback(recorded);
     }
     Some((accepted, bonus?))
 }
@@ -3522,10 +3535,15 @@ fn argmax_bf16_skip_tokens(bytes: &[u8], skip_toks: &[u32], vocab: usize) -> Opt
 /// bitmask allows zero tokens. Bit `tok` set in the i32 bitmask ⇒ allowed;
 /// the pick is the shared first-wins rule
 /// ([`spark_runtime::sampler::argmax_bf16_first_wins`]).
+#[inline]
+fn bitmask_allows_token(bitmask: &[i32], tok: u32) -> bool {
+    let (word, bit) = ((tok / 32) as usize, tok % 32);
+    word < bitmask.len() && (bitmask[word] & (1i32 << bit)) != 0
+}
+
 fn masked_argmax_bf16(bytes: &[u8], bitmask: &[i32], vocab: usize) -> Option<u32> {
     spark_runtime::sampler::argmax_bf16_first_wins(&bytes[..2 * vocab], |tok| {
-        let (word, bit) = ((tok / 32) as usize, tok % 32);
-        word < bitmask.len() && (bitmask[word] & (1i32 << bit)) != 0
+        bitmask_allows_token(bitmask, tok)
     })
 }
 

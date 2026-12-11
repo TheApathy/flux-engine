@@ -701,6 +701,9 @@ impl Qwen3SsmLayer {
             conv_state_bytes: conv_dim * d_conv * 4, // FP32 [conv_dim, d_conv]
             qkvz_fp8: None,
             out_proj_fp8: None,
+            qkv_fp8_scaled: None,
+            z_fp8_scaled: None,
+            out_proj_fp8_scaled: None,
             fp8_gemm_k: gpu.kernel("w4a16", "fp8_gemm_t")?,
             fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_gemm_t_m128")?,
             loop_loras: Vec::new(),
@@ -973,6 +976,19 @@ impl Qwen3SsmLayer {
         }
     }
 
+    /// Install non-owning zero-copy native checkpoint scalar-FP8
+    /// `(weight_e4m3, d_weight_scale)` pointers for prefill GEMMs.
+    pub fn set_native_fp8_prefill_weights(
+        &mut self,
+        qkv: Option<(DevicePtr, DevicePtr)>,
+        z: Option<(DevicePtr, DevicePtr)>,
+        out_proj: Option<(DevicePtr, DevicePtr)>,
+    ) {
+        self.qkv_fp8_scaled = qkv;
+        self.z_fp8_scaled = z;
+        self.out_proj_fp8_scaled = out_proj;
+    }
+
     /// Pre-dequant non-transposed NVFP4 → FP8 for `out_proj` (QKVZ is skipped as
     /// bandwidth-bound). Eliminates per-inference dequant overhead in prefill GEMMs.
     pub fn predequant_for_prefill(
@@ -992,8 +1008,12 @@ impl Qwen3SsmLayer {
         let _ = qkvz_size; // suppress unused warning
         // Use NON-transposed out_proj (ssm.out_proj is [N, K/2] layout).
         // predequant_nvfp4_to_fp8 assumes [N, K/2] input layout.
-        // Skip eager 1.51 GiB FP8 out_proj copy when cuBLASLt NVFP4 replaces FP8 on SM120+.
+        // Skip eager 1.51 GiB FP8 out_proj copy when cuBLASLt NVFP4 or zero-copy
+        // native checkpoint scalar-FP8 replaces it on SM120+.
+        let native_fp8_replaces_out = self.out_proj_fp8_scaled.is_some()
+            && ops::tensor_fp8_prefill_policy().is_ok_and(|p| p.is_enabled());
         if self.out_proj_nvfp4_t.is_some()
+            && !native_fp8_replaces_out
             && !crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_can_replace_fp8(
                 gpu,
                 Some(&self.ssm.out_proj),

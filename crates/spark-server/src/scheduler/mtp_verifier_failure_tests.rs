@@ -319,7 +319,14 @@ fn batched_actual_verifier_errors_reject_both_requests_and_malformed_results() {
                 let mut cache = vec![true, true];
                 let indices = [0, 1];
 
-                step_verify_dflash_batched(&model, &mut active, &indices, 4);
+                let think = super::think_spec_accept::ThinkSpecCtx {
+                    enabled: false,
+                    code_fence_token: None,
+                    reflection_suppress_ids: &[],
+                    adaptive_sampling: false,
+                    honor_eos_inside_thinking: Some(false),
+                };
+                step_verify_dflash_batched(&model, &mut active, &indices, 4, &think);
                 suppress_finished_verify_cache(&active, &indices, &mut cache);
 
                 assert_eq!(model.proposals.load(Ordering::SeqCst), 0);
@@ -355,7 +362,14 @@ fn batched_terminal_eos_commit_failures_are_errors_for_both_requests() {
             let mut cache = vec![true, true];
             let indices = [0, 1];
 
-            step_verify_dflash_batched(&model, &mut active, &indices, 4);
+            let think = super::think_spec_accept::ThinkSpecCtx {
+                enabled: false,
+                code_fence_token: None,
+                reflection_suppress_ids: &[],
+                adaptive_sampling: false,
+                honor_eos_inside_thinking: Some(false),
+            };
+            step_verify_dflash_batched(&model, &mut active, &indices, 4, &think);
             suppress_finished_verify_cache(&active, &indices, &mut cache);
 
             error_then_retire(

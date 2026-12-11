@@ -61,6 +61,24 @@ pub(super) enum FlashInferFfnAvailability {
 /// dead zone.
 pub(crate) const CUBLASLT_NVFP4_MIN_M: u32 = 24;
 
+/// Effective minimum `M` for `try_forward_cublaslt_nvfp4_kgamma`.
+///
+/// Defaults to [`CUBLASLT_NVFP4_MIN_M`] (`24`). Operators may explicitly set
+/// `ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M` (e.g. `8` or `16`) to route single- or
+/// two-sequence `K=8`/`K=16` speculative verify through Blackwell native
+/// NVFP4 cuBLASLt `merged_gate_up` + `down` Tensor Cores.
+#[must_use]
+pub(super) fn kgamma_cublaslt_min_m() -> u32 {
+    static MIN_M: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MIN_M.get_or_init(|| {
+        std::env::var("ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(CUBLASLT_NVFP4_MIN_M)
+    })
+}
+
 /// Dispatch policy for the native cuBLASLt NVFP4 (`VEC16_UE4M3`) dense FFN prefill route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CublasLtNvfp4Policy {
@@ -473,7 +491,7 @@ pub(super) const fn proj_27b_cublaslt_nvfp4_shape_ok(m: u32, n: u32, k: u32) -> 
 }
 
 #[must_use]
-pub(super) fn proj_27b_cublaslt_nvfp4_enabled(cc: Option<(u32, u32)>) -> bool {
+pub(crate) fn proj_27b_cublaslt_nvfp4_enabled(cc: Option<(u32, u32)>) -> bool {
     static POLICY: std::sync::OnceLock<Proj27bCublasLtNvfp4Policy> = std::sync::OnceLock::new();
     let proj_policy = *POLICY.get_or_init(|| {
         let raw = std::env::var("ATLAS_27B_PROJ_CUBLASLT_NVFP4").ok();

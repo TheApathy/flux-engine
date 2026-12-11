@@ -349,7 +349,8 @@ pub fn start_chunked_prefill_with_defer(
     // Qwen4 dense attention is exact below 2048 tokens. Avoid building all
     // twelve QSA side indexes when the immutable request budget cannot cross
     // that boundary; requests that can cross it still index the entire prefix.
-    seq.qwen4_qsa_required = request_can_reach_qwen4_qsa(total, max_tokens);
+    seq.qwen4_qsa_required =
+        model.has_qwen4_qsa() && request_can_reach_qwen4_qsa(total, max_tokens);
     super::qwen4_batch_route::record_request_admission(model, &seq, total, max_tokens);
     pstep_mark!("alloc_sequence");
 

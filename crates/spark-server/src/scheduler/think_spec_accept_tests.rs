@@ -758,11 +758,20 @@ fn batched_dflash_eligibility_allows_post_think_bf16_and_gates_policies() {
     ));
     a.inside_thinking = false;
     a.think_just_ended = true;
+    // Without require_tool_call, think_just_ended is a no-op for content
+    // sampling and clears itself on the next emitted token.
+    assert!(batched_dflash_content_raw_argmax_eligible(
+        &a,
+        &ctx(&[]),
+        false
+    ));
+    a.require_tool_call = true;
     assert!(!batched_dflash_content_raw_argmax_eligible(
         &a,
         &ctx(&[]),
         false
     ));
+    a.require_tool_call = false;
     a.think_just_ended = false;
     a.temperature = 0.6;
     assert!(!batched_dflash_content_raw_argmax_eligible(

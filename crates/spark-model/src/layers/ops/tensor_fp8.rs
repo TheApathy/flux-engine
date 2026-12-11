@@ -1117,6 +1117,77 @@ pub fn try_tensor_fp8_prefill_proj_single(
     label: &'static str,
     stream: u64,
 ) -> Result<bool> {
+    try_tensor_fp8_prefill_proj_single_impl(
+        gpu,
+        act_bf16,
+        weight_e4m3,
+        None,
+        out_bf16,
+        m,
+        n,
+        k,
+        partition_scale,
+        per_block_k_uniform,
+        label,
+        stream,
+    )
+}
+
+/// Route a single `[n, k]` E4M3FN prefill projection with a per-tensor device
+/// `f32` `weight_scale` pointer (e.g. native ModelOpt scalar FP8 checkpoint weights).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "projection dispatcher forwarding activation, weight, device weight scale, output, shape, label, and stream"
+)]
+pub fn try_tensor_fp8_prefill_proj_single_scaled(
+    gpu: &dyn GpuBackend,
+    act_bf16: DevicePtr,
+    weight_e4m3: DevicePtr,
+    weight_scale: DevicePtr,
+    out_bf16: DevicePtr,
+    m: u32,
+    n: u32,
+    k: u32,
+    label: &'static str,
+    stream: u64,
+) -> Result<bool> {
+    if weight_scale.is_null() {
+        return Ok(false);
+    }
+    try_tensor_fp8_prefill_proj_single_impl(
+        gpu,
+        act_bf16,
+        weight_e4m3,
+        Some(weight_scale),
+        out_bf16,
+        m,
+        n,
+        k,
+        1.0,
+        true,
+        label,
+        stream,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal projection dispatcher forwarding optional device weight scale alongside standard Tensor-FP8 args"
+)]
+fn try_tensor_fp8_prefill_proj_single_impl(
+    gpu: &dyn GpuBackend,
+    act_bf16: DevicePtr,
+    weight_e4m3: DevicePtr,
+    weight_scale_opt: Option<DevicePtr>,
+    out_bf16: DevicePtr,
+    m: u32,
+    n: u32,
+    k: u32,
+    partition_scale: f32,
+    per_block_k_uniform: bool,
+    label: &'static str,
+    stream: u64,
+) -> Result<bool> {
     let policy = tensor_fp8_prefill_policy()?;
     if !policy.is_enabled() {
         return Ok(false);
@@ -1182,7 +1253,7 @@ pub fn try_tensor_fp8_prefill_proj_single(
         act_e4m3,
         act_scale: d_act_scale,
         weight_e4m3,
-        weight_scale: d_unit_weight_scale,
+        weight_scale: weight_scale_opt.unwrap_or(d_unit_weight_scale),
         out_bf16,
         gb10_scale_fence_slot: Some(fence_slot),
         m,
@@ -1247,6 +1318,95 @@ pub fn try_tensor_fp8_prefill_proj_qkv(
     q_weight_e4m3: DevicePtr,
     k_weight_e4m3: DevicePtr,
     v_weight_e4m3: DevicePtr,
+    q_out: DevicePtr,
+    k_out: DevicePtr,
+    v_out: DevicePtr,
+    m: u32,
+    q_n: u32,
+    kv_n: u32,
+    k: u32,
+    stream: u64,
+) -> Result<bool> {
+    try_tensor_fp8_prefill_proj_qkv_impl(
+        gpu,
+        act_bf16,
+        q_weight_e4m3,
+        None,
+        k_weight_e4m3,
+        None,
+        v_weight_e4m3,
+        None,
+        q_out,
+        k_out,
+        v_out,
+        m,
+        q_n,
+        kv_n,
+        k,
+        stream,
+    )
+}
+
+/// Same as [`try_tensor_fp8_prefill_proj_qkv`], supplying per-tensor device
+/// `f32` weight scales for `Q`, `K`, and `V`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared-activation Q/K/V Tensor-FP8 dispatcher forwarding three scaled weight/output pairs"
+)]
+pub fn try_tensor_fp8_prefill_proj_qkv_scaled(
+    gpu: &dyn GpuBackend,
+    act_bf16: DevicePtr,
+    q_weight_e4m3: DevicePtr,
+    q_weight_scale: DevicePtr,
+    k_weight_e4m3: DevicePtr,
+    k_weight_scale: DevicePtr,
+    v_weight_e4m3: DevicePtr,
+    v_weight_scale: DevicePtr,
+    q_out: DevicePtr,
+    k_out: DevicePtr,
+    v_out: DevicePtr,
+    m: u32,
+    q_n: u32,
+    kv_n: u32,
+    k: u32,
+    stream: u64,
+) -> Result<bool> {
+    if q_weight_scale.is_null() || k_weight_scale.is_null() || v_weight_scale.is_null() {
+        return Ok(false);
+    }
+    try_tensor_fp8_prefill_proj_qkv_impl(
+        gpu,
+        act_bf16,
+        q_weight_e4m3,
+        Some(q_weight_scale),
+        k_weight_e4m3,
+        Some(k_weight_scale),
+        v_weight_e4m3,
+        Some(v_weight_scale),
+        q_out,
+        k_out,
+        v_out,
+        m,
+        q_n,
+        kv_n,
+        k,
+        stream,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal shared-activation Q/K/V Tensor-FP8 dispatcher supporting optional device weight scales"
+)]
+fn try_tensor_fp8_prefill_proj_qkv_impl(
+    gpu: &dyn GpuBackend,
+    act_bf16: DevicePtr,
+    q_weight_e4m3: DevicePtr,
+    q_weight_scale_opt: Option<DevicePtr>,
+    k_weight_e4m3: DevicePtr,
+    k_weight_scale_opt: Option<DevicePtr>,
+    v_weight_e4m3: DevicePtr,
+    v_weight_scale_opt: Option<DevicePtr>,
     q_out: DevicePtr,
     k_out: DevicePtr,
     v_out: DevicePtr,
@@ -1332,7 +1492,7 @@ pub fn try_tensor_fp8_prefill_proj_qkv(
             act_e4m3,
             act_scale: d_act_scale,
             weight_e4m3: q_weight_e4m3,
-            weight_scale: d_unit_weight_scale,
+            weight_scale: q_weight_scale_opt.unwrap_or(d_unit_weight_scale),
             out_bf16: q_out,
             gb10_scale_fence_slot: Some(fence_slot),
             m,
@@ -1344,7 +1504,7 @@ pub fn try_tensor_fp8_prefill_proj_qkv(
             act_e4m3,
             act_scale: d_act_scale,
             weight_e4m3: k_weight_e4m3,
-            weight_scale: d_unit_weight_scale,
+            weight_scale: k_weight_scale_opt.unwrap_or(d_unit_weight_scale),
             out_bf16: k_out,
             gb10_scale_fence_slot: None,
             m,
@@ -1356,7 +1516,7 @@ pub fn try_tensor_fp8_prefill_proj_qkv(
             act_e4m3,
             act_scale: d_act_scale,
             weight_e4m3: v_weight_e4m3,
-            weight_scale: d_unit_weight_scale,
+            weight_scale: v_weight_scale_opt.unwrap_or(d_unit_weight_scale),
             out_bf16: v_out,
             gb10_scale_fence_slot: None,
             m,
@@ -1406,6 +1566,172 @@ pub fn try_tensor_fp8_prefill_proj_qkv(
             k,
             policy = ?policy,
             "ENGAGED ATLAS_TENSOR_FP8_PREFILL: shared-quant Attention Q/K/V via cublaslt::fp8_gemm_device_scaled"
+        );
+    });
+    Ok(true)
+}
+
+/// Route two side-by-side `[n1, k]` and `[n2, k]` native scalar-FP8 prefill
+/// projections sharing one `[m, k]` BF16 input into a single `[m, n1 + n2]`
+/// row-major BF16 output buffer (`ldc = n1 + n2`, second slice at `+n1*2` bytes).
+///
+/// Used by SSM `in_proj_qkv` + `in_proj_z` to execute directly on zero-copy
+/// checkpoint `F8_E4M3` weights with their distinct per-tensor `F32` scales.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared-activation strided pair Tensor-FP8 dispatcher forwarding two scaled weights into one interleaved output"
+)]
+pub fn try_tensor_fp8_prefill_proj_pair_strided_scaled(
+    gpu: &dyn GpuBackend,
+    act_bf16: DevicePtr,
+    w1_e4m3: DevicePtr,
+    w1_scale: DevicePtr,
+    w2_e4m3: DevicePtr,
+    w2_scale: DevicePtr,
+    out_bf16: DevicePtr,
+    m: u32,
+    n1: u32,
+    n2: u32,
+    k: u32,
+    label: &'static str,
+    stream: u64,
+) -> Result<bool> {
+    let policy = tensor_fp8_prefill_policy()?;
+    if !policy.is_enabled() {
+        return Ok(false);
+    }
+    let cc = gpu.compute_capability();
+    if !supports_tensor_fp8_gemm(cc) {
+        if policy.is_fail_closed() {
+            bail!(
+                "{TENSOR_FP8_PREFILL_ENV_VAR}=1 requires compute capability >= SM89, got {cc:?} ({label})"
+            );
+        }
+        return Ok(false);
+    }
+    let Some(ldc) = n1.checked_add(n2) else {
+        return Ok(false);
+    };
+    if !tensor_fp8_prefill_shape_ok(m, n1, k)
+        || !tensor_fp8_prefill_shape_ok(m, n2, k)
+        || act_bf16.is_null()
+        || w1_e4m3.is_null()
+        || w1_scale.is_null()
+        || w2_e4m3.is_null()
+        || w2_scale.is_null()
+        || out_bf16.is_null()
+    {
+        return Ok(false);
+    }
+    let out2_bf16 = out_bf16.offset((n1 as usize) * 2);
+    let aligned_ptrs = act_bf16.0.is_multiple_of(2)
+        && [w1_e4m3, w2_e4m3, out_bf16, out2_bf16]
+            .into_iter()
+            .all(|p| p.0.is_multiple_of(TENSOR_FP8_GEMM_PTR_ALIGN))
+        && w1_scale.0.is_multiple_of(4)
+        && w2_scale.0.is_multiple_of(4);
+    if !aligned_ptrs {
+        if policy.is_fail_closed() {
+            bail!(
+                "{TENSOR_FP8_PREFILL_ENV_VAR}=1 requires 2B-aligned act_bf16, 16B-aligned weights/outputs, and 4B-aligned scales ({label})"
+            );
+        }
+        return Ok(false);
+    }
+
+    let deferral = TensorFp8EpilogueDeferral::new(1.0, true);
+    let ks = TensorFp8QuantKernels::load_optional(gpu);
+    if !ks.has_bf16_dynamic() {
+        if policy.is_fail_closed() {
+            bail!(
+                "{TENSOR_FP8_PREFILL_ENV_VAR}=1 requires {TENSOR_FP8_QUANT_MODULE} kernels ({label})"
+            );
+        }
+        return Ok(false);
+    }
+
+    let act_bytes = tensor_fp8_e4m3_bytes(m, k)?;
+    let mut guard = tensor_fp8_scratch_lock()
+        .lock()
+        .map_err(|_| anyhow::anyhow!("tensor_fp8 prefill scratch lock poisoned"))?;
+    let Some((act_e4m3, d_absmax, d_act_scale, _d_unit_weight_scale, fence_slot)) =
+        ensure_tensor_fp8_scratch(&mut guard, gpu, act_bytes, stream)?
+    else {
+        if policy.is_fail_closed() {
+            bail!(
+                "{TENSOR_FP8_PREFILL_ENV_VAR}=1 cannot allocate activation scratch during CUDA graph capture ({label})"
+            );
+        }
+        return Ok(false);
+    };
+
+    let pair_gemms = [
+        TensorFp8GemmArgs {
+            act_e4m3,
+            act_scale: d_act_scale,
+            weight_e4m3: w1_e4m3,
+            weight_scale: w1_scale,
+            out_bf16,
+            gb10_scale_fence_slot: Some(fence_slot),
+            m,
+            n: n1,
+            k,
+            ldc,
+        },
+        TensorFp8GemmArgs {
+            act_e4m3,
+            act_scale: d_act_scale,
+            weight_e4m3: w2_e4m3,
+            weight_scale: w2_scale,
+            out_bf16: out2_bf16,
+            gb10_scale_fence_slot: None,
+            m,
+            n: n2,
+            k,
+            ldc,
+        },
+    ];
+    for args in &pair_gemms {
+        if let Err(err) = validate_tensor_fp8_gemm_args(args) {
+            if policy.is_fail_closed() {
+                return Err(err);
+            }
+            return Ok(false);
+        }
+    }
+
+    gpu.memset_async(d_absmax, 0, 4, stream)?;
+    launch_tensor_fp8_absmax_bf16_sm120(gpu, ks.absmax_bf16, act_bf16, d_absmax, m, k, stream)?;
+    launch_bf16_to_tensor_fp8_sm120(
+        gpu,
+        ks.bf16_to_tensor_fp8,
+        &Bf16ToTensorFp8LaunchArgs {
+            input_bf16: act_bf16,
+            out_fp8: act_e4m3,
+            d_absmax_in: d_absmax,
+            d_scale_out: d_act_scale,
+            static_scale: 1.0,
+            rows: m,
+            cols: k,
+        },
+        stream,
+    )?;
+
+    for args in &pair_gemms {
+        deferral.launch_gemm_device_scaled(gpu, args, stream)?;
+    }
+
+    static LOGGED_PAIR: std::sync::Once = std::sync::Once::new();
+    LOGGED_PAIR.call_once(|| {
+        tracing::info!(
+            label,
+            m,
+            n1,
+            n2,
+            k,
+            ldc,
+            policy = ?policy,
+            "ENGAGED ATLAS_TENSOR_FP8_PREFILL: shared-quant native scalar-FP8 pair via cublaslt::fp8_gemm_device_scaled"
         );
     });
     Ok(true)

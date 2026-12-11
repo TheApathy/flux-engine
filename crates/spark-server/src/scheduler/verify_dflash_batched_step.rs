@@ -13,7 +13,8 @@
 //! ## Eligibility (all must hold for every batched sequence)
 //! - `pending_drafts.len() >= 4` (DFlash γ-block) and equal K across the batch;
 //! - no active grammar (`grammar_state` None or terminated);
-//! - not inside `<think>` (no thinking-accept filter in the batched path);
+//! - either content raw-argmax eligible or inside `<think>` with
+//!   `ATLAS_THINK_SPEC=1` and BF16 resident verify logits;
 //! - no tree payload (`pending_tree_payload` None) and no tree/portfolio draft
 //!   method active (flat chain only);
 //! - not finished.
@@ -29,8 +30,29 @@ pub(super) fn dflash_batched_verify_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("ATLAS_DFLASH_BATCHED_VERIFY").ok().as_deref() == Some("1"))
 }
 
+/// Optional draft-width cap (`ATLAS_DFLASH_BATCHED_DRAFT_CAP`) applied when
+/// `>= 2` DFlash sequences are active so single-stream decode can use wide
+/// `K = 16` (`gamma = 15`) blocks while concurrent cohorts stay on bandwidth-
+/// optimal `K = 8` (`gamma = 7`).
+pub(super) fn batched_draft_cap_override() -> Option<usize> {
+    static CAP: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("ATLAS_DFLASH_BATCHED_DRAFT_CAP")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+    })
+}
+
+pub(super) fn effective_batched_draft_width(num_drafts: usize) -> usize {
+    match batched_draft_cap_override() {
+        Some(c) => num_drafts.min(c),
+        None => num_drafts,
+    }
+}
+
 /// Whether per-step batched DFlash verify timing logs are enabled. Read once.
-fn dflash_batched_verify_log_enabled() -> bool {
+pub(super) fn dflash_batched_verify_log_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("ATLAS_DFLASH_BATCHED_VERIFY_LOG")
@@ -55,6 +77,7 @@ pub(super) fn step_verify_dflash_batched(
     active: &mut [ActiveSeq],
     batched_idxs: &[usize],
     num_drafts: usize,
+    think: &ThinkSpecCtx<'_>,
 ) {
     if !batch_indices_valid(batched_idxs, active.len()) {
         tracing::error!(
@@ -190,18 +213,27 @@ pub(super) fn step_verify_dflash_batched(
         let verify_tokens = &tokens_per_seq[batch_pos];
         let verified = &mut verified_per_seq[batch_pos];
         let row_base = batch_pos * verify_tokens.len();
-        if a.think_ended {
+        if !a.inside_thinking && a.think_ended {
             super::verify_dflash_step::dflash_think_mask_verified_at_row(
                 model, a, row_base, verified,
             );
         }
-        if finalize_flat_dflash_verify_commit(model, a, row_base, drafts, verify_tokens, verified) {
+        if finalize_flat_dflash_verify_commit(
+            model,
+            a,
+            row_base,
+            drafts,
+            verify_tokens,
+            verified,
+            think,
+        ) {
             propose_idxs.push(idx);
         }
     }
 
     // ── Phase 2: batched DFlash2 propose across all surviving sequences ──
-    if propose_idxs.len() >= 2 && num_drafts > 0 {
+    let batched_num_drafts = effective_batched_draft_width(num_drafts);
+    if propose_idxs.len() >= 2 && batched_num_drafts > 0 {
         let tokens: Vec<u32> = propose_idxs
             .iter()
             .map(|&idx| active[idx].last_token)
@@ -210,13 +242,18 @@ pub(super) fn step_verify_dflash_batched(
             .iter()
             .map(|&idx| active[idx].seq.seq_len)
             .collect();
-        let batched_res = super::verify_qwen4_batched_step::batch_sequences_mut(
-            active,
-            &propose_idxs,
-        )
-        .and_then(|mut seq_refs| {
-            model.run_mtp_propose_multi_batched(&tokens, &positions, num_drafts, &mut seq_refs, 0)
-        });
+        let batched_res =
+            super::verify_qwen4_batched_step::batch_sequences_mut(active, &propose_idxs).and_then(
+                |mut seq_refs| {
+                    model.run_mtp_propose_multi_batched(
+                        &tokens,
+                        &positions,
+                        batched_num_drafts,
+                        &mut seq_refs,
+                        0,
+                    )
+                },
+            );
         match batched_res {
             Ok(all_drafts) if all_drafts.len() == propose_idxs.len() => {
                 for (&idx, drafts) in propose_idxs.iter().zip(all_drafts) {
@@ -246,17 +283,24 @@ pub(super) fn step_verify_dflash_batched(
 
     let _suppress_single_async = (propose_idxs.len() > 1)
         .then(spark_model::layers::dflash_head::async_propose::SingleSeqAsyncSuppressGuard::enter);
+    let fallback_drafts = if propose_idxs.len() >= 2 {
+        batched_num_drafts
+    } else {
+        num_drafts
+    };
     for &idx in &propose_idxs {
         let a = &mut active[idx];
         let token = a.last_token;
-        if let Err(e) = proposal_lifecycle::propose_and_install(model, a, token, num_drafts, None) {
+        if let Err(e) =
+            proposal_lifecycle::propose_and_install(model, a, token, fallback_drafts, None)
+        {
             tracing::error!("run_mtp_propose_multi (batched dflash): {e:#}");
         }
     }
 }
 
 /// Flat-chain accept + emit + commit + hidden-retire for one sequence,
-/// mirroring the non-tree / non-grammar / non-thinking path of
+/// mirroring the flat content and `ATLAS_THINK_SPEC=1` thinking paths of
 /// `step_verify_dflash` exactly. Returns `true` when the sequence remains live
 /// and ready for draft proposal.
 fn finalize_flat_dflash_verify_commit(
@@ -266,16 +310,10 @@ fn finalize_flat_dflash_verify_commit(
     drafts: &[u32],
     verify_tokens: &[u32],
     verified: &[u32],
+    think: &ThinkSpecCtx<'_>,
 ) -> bool {
     a.last_token_time = Instant::now();
 
-    // Accept-prefix: drafts[i] accepted iff drafts[i] == verified[i]. Pure
-    // helper (unit-tested) so the exact-match contract matches the flat path of
-    // step_verify_dflash bit-for-bit.
-    let num_accepted = flat_accept_prefix(drafts, verified);
-
-    // Roll back the over-extended seq_len / seq.tokens to
-    // pre_verify_len + num_accepted + 1 (accepted drafts + bonus slot).
     let k_tokens = drafts.len() + 1;
     let Some(pre_verify_len) = a.seq.seq_len.checked_sub(k_tokens) else {
         tracing::error!(
@@ -290,30 +328,34 @@ fn finalize_flat_dflash_verify_commit(
         fail_speculative_step(a, "batched verify state extent", error);
         return false;
     };
-    let (target_seq_len, to_drop) = flat_rollback_plan(a.seq.seq_len, drafts.len(), num_accepted);
-    if to_drop > 0 {
-        a.seq.seq_len = target_seq_len;
-        let pop_n = to_drop.min(a.seq.tokens.len());
-        for _ in 0..pop_n {
-            a.seq.tokens.pop();
-        }
-    }
 
-    // Emit accepted drafts.
-    let mut consumed_rows = 0usize;
-    let emit_take = num_accepted.min(drafts.len());
-    for &tok in &drafts[..emit_take] {
-        if emit_token_for_verify(a, tok, None) {
-            consumed_rows += 1;
+    let thinking_frame = think.enabled && a.inside_thinking;
+    let (num_accepted, think_ended_this_step) = if thinking_frame {
+        let Some(outcome) = super::think_spec_accept::run_dflash_thinking_accept_at_row(
+            model, a, row_base, drafts, verified, think,
+        ) else {
+            tracing::error!("batched thinking accept returned None; finishing seq");
+            fail_speculative_step(a, "batched thinking accept", "missing outcome");
+            return false;
+        };
+        let num_accepted = outcome.num_accepted.min(drafts.len());
+        let (target_seq_len, to_drop) =
+            flat_rollback_plan(a.seq.seq_len, drafts.len(), num_accepted);
+        if to_drop > 0 {
+            a.seq.seq_len = target_seq_len;
+            let pop_n = to_drop.min(a.seq.tokens.len());
+            for _ in 0..pop_n {
+                a.seq.tokens.pop();
+            }
         }
-        if a.finished {
+        if a.finished || outcome.bonus.is_none() {
             let _lane = match spark_model::layers::qwen4_verify_lanes::LaneGuard::enter_for_slot(
                 a.seq.slot_idx,
             ) {
                 Ok(guard) => guard,
                 Err(e) => {
-                    tracing::error!("terminal verify-state lane (batched accepted draft): {e:#}");
-                    fail_speculative_step(a, "terminal batched accepted-draft verify lane", &e);
+                    tracing::error!("terminal verify-state lane (batched thinking): {e:#}");
+                    fail_speculative_step(a, "terminal batched thinking verify lane", &e);
                     return false;
                 }
             };
@@ -323,52 +365,112 @@ fn finalize_flat_dflash_verify_commit(
                 pre_verify_len,
                 k_tokens,
                 num_accepted,
-                consumed_rows,
+                outcome.consumed_rows,
                 verify_tokens,
                 false,
                 None,
             ) {
-                tracing::error!("terminal verify-state commit (batched accepted draft): {e:#}");
-                fail_speculative_step(a, "terminal batched accepted-draft verify commit", &e);
+                tracing::error!("terminal verify-state commit (batched thinking): {e:#}");
+                fail_speculative_step(a, "terminal batched thinking verify commit", &e);
             }
             return false;
         }
-    }
+        (
+            num_accepted,
+            super::think_spec_accept::outcome_ended_thinking(a, &outcome),
+        )
+    } else {
+        // Accept-prefix: drafts[i] accepted iff drafts[i] == verified[i]. Pure
+        // helper (unit-tested) so the exact-match contract matches the flat path of
+        // step_verify_dflash bit-for-bit.
+        let num_accepted = flat_accept_prefix(drafts, verified);
 
-    // Bonus token = verified[num_accepted].
-    if let Some(&bonus) = verified.get(num_accepted) {
-        if emit_token_for_verify(a, bonus, None) {
-            consumed_rows += 1;
-        }
-        if a.finished {
-            let _lane = match spark_model::layers::qwen4_verify_lanes::LaneGuard::enter_for_slot(
-                a.seq.slot_idx,
-            ) {
-                Ok(guard) => guard,
-                Err(e) => {
-                    tracing::error!("terminal verify-state lane (batched bonus): {e:#}");
-                    fail_speculative_step(a, "terminal batched bonus verify lane", &e);
-                    return false;
-                }
-            };
-            if let Err(e) = super::verify_dflash_step::reconcile_terminal_verify_state(
-                model,
-                a,
-                pre_verify_len,
-                k_tokens,
-                num_accepted,
-                consumed_rows,
-                verify_tokens,
-                false,
-                None,
-            ) {
-                tracing::error!("terminal verify-state commit (batched bonus): {e:#}");
-                fail_speculative_step(a, "terminal batched bonus verify commit", &e);
+        // Roll back the over-extended seq_len / seq.tokens to
+        // pre_verify_len + num_accepted + 1 (accepted drafts + bonus slot).
+        let (target_seq_len, to_drop) =
+            flat_rollback_plan(a.seq.seq_len, drafts.len(), num_accepted);
+        if to_drop > 0 {
+            a.seq.seq_len = target_seq_len;
+            let pop_n = to_drop.min(a.seq.tokens.len());
+            for _ in 0..pop_n {
+                a.seq.tokens.pop();
             }
-            return false;
         }
-        a.last_token = bonus;
-    }
+
+        // Emit accepted drafts.
+        let mut consumed_rows = 0usize;
+        let emit_take = num_accepted.min(drafts.len());
+        for &tok in &drafts[..emit_take] {
+            if emit_token_for_verify(a, tok, None) {
+                consumed_rows += 1;
+            }
+            if a.finished {
+                let _lane = match spark_model::layers::qwen4_verify_lanes::LaneGuard::enter_for_slot(
+                    a.seq.slot_idx,
+                ) {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        tracing::error!(
+                            "terminal verify-state lane (batched accepted draft): {e:#}"
+                        );
+                        fail_speculative_step(a, "terminal batched accepted-draft verify lane", &e);
+                        return false;
+                    }
+                };
+                if let Err(e) = super::verify_dflash_step::reconcile_terminal_verify_state(
+                    model,
+                    a,
+                    pre_verify_len,
+                    k_tokens,
+                    num_accepted,
+                    consumed_rows,
+                    verify_tokens,
+                    false,
+                    None,
+                ) {
+                    tracing::error!("terminal verify-state commit (batched accepted draft): {e:#}");
+                    fail_speculative_step(a, "terminal batched accepted-draft verify commit", &e);
+                }
+                return false;
+            }
+        }
+
+        // Bonus token = verified[num_accepted].
+        if let Some(&bonus) = verified.get(num_accepted) {
+            if emit_token_for_verify(a, bonus, None) {
+                consumed_rows += 1;
+            }
+            if a.finished {
+                let _lane = match spark_model::layers::qwen4_verify_lanes::LaneGuard::enter_for_slot(
+                    a.seq.slot_idx,
+                ) {
+                    Ok(guard) => guard,
+                    Err(e) => {
+                        tracing::error!("terminal verify-state lane (batched bonus): {e:#}");
+                        fail_speculative_step(a, "terminal batched bonus verify lane", &e);
+                        return false;
+                    }
+                };
+                if let Err(e) = super::verify_dflash_step::reconcile_terminal_verify_state(
+                    model,
+                    a,
+                    pre_verify_len,
+                    k_tokens,
+                    num_accepted,
+                    consumed_rows,
+                    verify_tokens,
+                    false,
+                    None,
+                ) {
+                    tracing::error!("terminal verify-state commit (batched bonus): {e:#}");
+                    fail_speculative_step(a, "terminal batched bonus verify commit", &e);
+                }
+                return false;
+            }
+            a.last_token = bonus;
+        }
+        (num_accepted, false)
+    };
 
     crate::metrics::SPEC_DECODE_VERIFY
         .with_label_values(&[
@@ -398,6 +500,14 @@ fn finalize_flat_dflash_verify_commit(
         tracing::error!("commit_verify_state_async (batched dflash): {e:#}");
         fail_speculative_step(a, "batched verify commit", &e);
         return false;
+    }
+    if think_ended_this_step {
+        if let Err(e) = model.sync_secondary() {
+            tracing::error!("sync_secondary (batched think_end snapshot): {e:#}");
+            fail_speculative_step(a, "batched think_end snapshot sync", &e);
+            return false;
+        }
+        super::rollback::snapshot_boundary_if_ssm(a, model);
     }
 
     // Retire this sequence's accepted target-layer hidden captures from the
@@ -433,7 +543,14 @@ fn finalize_flat_dflash_verify(
     verified: &[u32],
     num_drafts: usize,
 ) {
-    if finalize_flat_dflash_verify_commit(model, a, 0, drafts, verify_tokens, verified) {
+    let think = ThinkSpecCtx {
+        enabled: false,
+        code_fence_token: None,
+        reflection_suppress_ids: &[],
+        adaptive_sampling: false,
+        honor_eos_inside_thinking: Some(false),
+    };
+    if finalize_flat_dflash_verify_commit(model, a, 0, drafts, verify_tokens, verified, &think) {
         let token = a.last_token;
         if let Err(e) = proposal_lifecycle::propose_and_install(model, a, token, num_drafts, None) {
             tracing::error!("run_mtp_propose_multi (batched dflash): {e:#}");
@@ -602,6 +719,7 @@ mod tests {
     fn batched_terminal_returns_reconcile_target_state() {
         let source = include_str!("verify_dflash_batched_step.rs");
         for label in [
+            "terminal verify-state commit (batched thinking)",
             "terminal verify-state commit (batched accepted draft)",
             "terminal verify-state commit (batched bonus)",
         ] {
@@ -622,11 +740,18 @@ mod tests {
         let model = model::recording();
         let mut active = vec![active_seq(ResponseSink::Blocking(None), 4)];
         active[0].pending_drafts = vec![10, 11, 12, 13];
+        let think = super::ThinkSpecCtx {
+            enabled: false,
+            code_fence_token: None,
+            reflection_suppress_ids: &[],
+            adaptive_sampling: false,
+            honor_eos_inside_thinking: Some(false),
+        };
 
-        super::step_verify_dflash_batched(&model, &mut active, &[0, 0], 4);
+        super::step_verify_dflash_batched(&model, &mut active, &[0, 0], 4, &think);
         assert_eq!(active[0].pending_drafts, [10, 11, 12, 13]);
 
-        super::step_verify_dflash_batched(&model, &mut active, &[0, 1], 4);
+        super::step_verify_dflash_batched(&model, &mut active, &[0, 1], 4, &think);
         assert_eq!(active[0].pending_drafts, [10, 11, 12, 13]);
     }
 
@@ -642,8 +767,8 @@ mod tests {
         let body = &source[fn_start..fn_start + fn_end];
         let lane_entries = body.matches("LaneGuard::enter_for_slot(").count();
         assert_eq!(
-            lane_entries, 3,
-            "all 3 batched commit sites (accepted-draft terminal, bonus terminal, normal commit) must enter LaneGuard::enter_for_slot"
+            lane_entries, 4,
+            "all 4 batched commit sites (thinking terminal, accepted-draft terminal, bonus terminal, normal commit) must enter LaneGuard::enter_for_slot"
         );
     }
 }

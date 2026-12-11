@@ -354,6 +354,43 @@ fn downshift_dflash_frame<'d>(
     &drafts[..width]
 }
 
+/// Minimum draft count (`K = 4`) required by flat-chain GDN `ExactSequence`
+/// lazy verification on DFlash proposers. Narrower grammar-truncated tails drop
+/// to `0` so the sequence takes one exact `K = 1` grammar-constrained step.
+const DFLASH_MIN_LAZY_VERIFY_DRAFTS: usize = 3;
+
+#[inline]
+fn clamp_grammar_kept_for_verify(proposer_is_dflash: bool, kept: usize) -> usize {
+    if proposer_is_dflash && kept < DFLASH_MIN_LAZY_VERIFY_DRAFTS {
+        0
+    } else {
+        kept
+    }
+}
+
+fn retained_grammar_drafts(
+    model: &dyn Model,
+    gs: &mut crate::grammar::GrammarState,
+    drafts: &[u32],
+    has_tree_payload: bool,
+) -> usize {
+    // Under `ATLAS_DFLASH_GRAMMAR_MODE=verify` on flat BF16 DFlash verify,
+    // `step_verify_dflash` (`dflash_content_accept` / `dflash_masked_accept`)
+    // already enforces the exact per-position XGrammar bitmask and stops at
+    // the first grammar boundary. Keeping the full frame avoids shattering
+    // `K = 16` into variable widths that miss the captured `VERIFY_GRAPH` or
+    // fall back to `K = 1`.
+    if model.proposer_is_dflash()
+        && !has_tree_payload
+        && !model.decode_logits_fp32()
+        && super::spec_step::dflash_grammar_mode() == super::spec_step::DflashGrammarMode::Verify
+    {
+        return drafts.len();
+    }
+    let kept = truncate_drafts_at_grammar_boundary(gs, drafts);
+    clamp_grammar_kept_for_verify(model.proposer_is_dflash(), kept)
+}
+
 fn dispatch_verify(
     model: &dyn Model,
     a: &mut ActiveSeq,
@@ -1467,6 +1504,11 @@ pub fn step_mtp(
                 live_seqs,
                 num_drafts,
             );
+            let num_drafts = if live_seqs >= 2 && model.proposer_is_dflash() {
+                super::verify_dflash_batched_step::effective_batched_draft_width(num_drafts)
+            } else {
+                num_drafts
+            };
             let depth_key = a.depth_controller_key();
             let seq_drafts = resolve_seq_drafts(model, depth_policy, depth_key, num_drafts);
             let allow_history_graft = deterministic_batch_route::history_graft_allowed_with_policy(
@@ -1686,7 +1728,8 @@ pub fn step_mtp(
             if !a.inside_thinking
                 && let Some(ref mut gs) = a.grammar_state
             {
-                let kept = truncate_drafts_at_grammar_boundary(gs, &drafts);
+                let kept =
+                    retained_grammar_drafts(model, gs, &drafts, a.pending_tree_payload.is_some());
                 if !retain_prefix(
                     &mut drafts,
                     &mut a.pending_tree_payload,
@@ -1763,7 +1806,8 @@ pub fn step_mtp(
             if !a.inside_thinking
                 && let Some(ref mut gs) = a.grammar_state
             {
-                let kept = truncate_drafts_at_grammar_boundary(gs, &drafts);
+                let kept =
+                    retained_grammar_drafts(model, gs, &drafts, a.pending_tree_payload.is_some());
                 if !retain_prefix(
                     &mut drafts,
                     &mut a.pending_tree_payload,
@@ -1785,7 +1829,8 @@ pub fn step_mtp(
     // ── Phase B (opt-in): CROSS-SEQ BATCHED DFLASH VERIFY (#39) ──
     // ATLAS_DFLASH_BATCHED_VERIFY=1: route ELIGIBLE γ-block verifies through
     // ONE batched forward (FFN weights read once across c seqs). Eligible =
-    // drafts.len()>=4, equal K, no grammar, not thinking, no tree payload /
+    // drafts.len()>=4, equal K, no grammar, either raw-argmax content or
+    // BF16-resident thinking (`ATLAS_THINK_SPEC=1`), no tree payload /
     // tree-or-portfolio method, not finished. Others fall through per-seq.
     if batched_dflash_verify_allowed(
         deterministic_batch_route::mtp_cross_seq_verify_allowed(
@@ -1802,21 +1847,36 @@ pub fn step_mtp(
         let mut batch_k: Option<usize> = None;
         let logits_fp32 = model.decode_logits_fp32();
         // Keep the cohort within one single-pass LM-head slab (<= 128 rows) so
-        // post-thinking masking (`dflash_think_mask_verified_at_row`) and the
-        // full-step verify CUDA graph always see every sequence's resident
-        // BF16 logits row.
+        // post-thinking masking (`dflash_think_mask_verified_at_row`), thinking
+        // accept (`run_dflash_thinking_accept_at_row`), and the full-step verify
+        // CUDA graph always see every sequence's resident BF16 logits row.
         const MAX_BATCHED_VERIFY_ROWS: usize = 128;
+        if let Some(cap) = super::verify_dflash_batched_step::batched_draft_cap_override()
+            && !dflash_tree_method_active()
+            && !dflash_portfolio_active()
+        {
+            for &idx in &verify_idxs {
+                let a = &mut active[idx];
+                if a.pending_drafts.len() > cap
+                    && a.pending_tree_payload.is_none()
+                    && a.pending_dflash_sampled_proposal.is_none()
+                    && !a.finished
+                {
+                    a.pending_drafts.truncate(cap);
+                }
+            }
+        }
         for &idx in &verify_idxs {
             let a = &active[idx];
             let dl = a.pending_drafts.len();
-            let thinking = think.enabled && a.inside_thinking;
             let row_budget_ok =
                 (batched_idxs.len() + 1).saturating_mul(dl + 1) <= MAX_BATCHED_VERIFY_ROWS;
+            let phase_eligible = batched_dflash_content_raw_argmax_eligible(a, think, logits_fp32)
+                || batched_dflash_thinking_eligible(a, think, logits_fp32);
             let eligible = dl >= 4
                 && !a.seq.qwen4_qsa_required
                 && !a.finished
-                && !thinking
-                && batched_dflash_content_raw_argmax_eligible(a, think, logits_fp32)
+                && phase_eligible
                 && a.pending_tree_payload.is_none()
                 && a.pending_dflash_sampled_proposal.is_none()
                 && !dflash_tree_method_active()
@@ -1841,7 +1901,7 @@ pub fn step_mtp(
                 active[idx].self_context.clear_dual_sam_frame_marker();
                 super::stochastic_verify_walk::invalidate_seq_rejection_q(&active[idx]);
             }
-            step_verify_dflash_batched(model, active, &batched_idxs, num_drafts);
+            step_verify_dflash_batched(model, active, &batched_idxs, num_drafts, think);
         } else {
             leftover_idxs.extend(batched_idxs);
         }
@@ -1859,7 +1919,12 @@ pub fn step_mtp(
                 if !a.inside_thinking
                     && let Some(ref mut gs) = a.grammar_state
                 {
-                    let kept = truncate_drafts_at_grammar_boundary(gs, &drafts);
+                    let kept = retained_grammar_drafts(
+                        model,
+                        gs,
+                        &drafts,
+                        a.pending_tree_payload.is_some(),
+                    );
                     if !retain_prefix(
                         &mut drafts,
                         &mut a.pending_tree_payload,
@@ -1871,7 +1936,12 @@ pub fn step_mtp(
                     }
                     super::stochastic_verify_walk::truncate_seq_rejection_q(a, drafts.len());
                 }
-                dispatch_verify(model, a, &drafts, num_drafts, think, depth_policy);
+                let step_num_drafts = if live_seqs >= 2 && model.proposer_is_dflash() {
+                    super::verify_dflash_batched_step::effective_batched_draft_width(num_drafts)
+                } else {
+                    num_drafts
+                };
+                dispatch_verify(model, a, &drafts, step_num_drafts, think, depth_policy);
             }
         }
         suppress_finished_verify_cache(active, &verify_idxs, cache_on_finish);
@@ -1908,7 +1978,8 @@ pub fn step_mtp(
             if !a.inside_thinking
                 && let Some(ref mut gs) = a.grammar_state
             {
-                let kept = truncate_drafts_at_grammar_boundary(gs, &drafts);
+                let kept =
+                    retained_grammar_drafts(model, gs, &drafts, a.pending_tree_payload.is_some());
                 if !retain_prefix(
                     &mut drafts,
                     &mut a.pending_tree_payload,

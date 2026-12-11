@@ -12,6 +12,7 @@ const FOUR: &[&str] = &["4"];
 const EIGHT: &[&str] = &["8"];
 const THIRTY_ONE: &[&str] = &["31"];
 const QUANT_MODES: &[&str] = &["bf16", "fp8", "nvfp4"];
+const GRAMMAR_MODES: &[&str] = &["gate", "verify"];
 const UNSET: &[&str] = &[];
 
 const fn rule(
@@ -94,7 +95,7 @@ pub(super) const RELEASE_ENVIRONMENT_RULES: &[EnvironmentRule] = &[
     rule("ATLAS_DFLASH_FREE_SLOTS", ZERO),
     rule("ATLAS_DFLASH_FREE_SLOTS_TAIL", FOUR),
     rule("ATLAS_DFLASH_FUSED", ZERO),
-    rule("ATLAS_DFLASH_GRAMMAR_MODE", UNSET),
+    rule("ATLAS_DFLASH_GRAMMAR_MODE", GRAMMAR_MODES),
     rule("ATLAS_DFLASH_HF_OVERRIDE", UNSET),
     rule("ATLAS_DFLASH_HONOR_IS_CAUSAL", ONE),
     rule("ATLAS_DFLASH_K16_ACCEPTANCE_FIXTURE", UNSET),
