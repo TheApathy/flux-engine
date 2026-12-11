@@ -9,6 +9,7 @@ const ONE: &[&str] = &["1"];
 const ZERO_OR_ONE: &[&str] = &["0", "1"];
 const FLAT: &[&str] = &["flat"];
 const FOUR: &[&str] = &["4"];
+const SEVEN: &[&str] = &["7"];
 const EIGHT: &[&str] = &["8"];
 const THIRTY_ONE: &[&str] = &["31"];
 const QUANT_MODES: &[&str] = &["bf16", "fp8", "nvfp4"];
@@ -45,7 +46,7 @@ pub(super) const RELEASE_ENVIRONMENT_RULES: &[EnvironmentRule] = &[
     rule("ATLAS_DFLASH_ASYNC_PROBE", UNSET),
     rule("ATLAS_DFLASH_ATTN_KGAMMA", ONE),
     rule("ATLAS_DFLASH_ATTN_KGAMMA_DISABLE_O", UNSET),
-    rule("ATLAS_DFLASH_BATCHED_DRAFT_CAP", UNSET),
+    rule("ATLAS_DFLASH_BATCHED_DRAFT_CAP", SEVEN),
     rule("ATLAS_DFLASH_BATCHED_QKV", ZERO_OR_ONE),
     rule("ATLAS_DFLASH_BATCHED_VERIFY", ZERO_OR_ONE),
     rule("ATLAS_DFLASH_BATCHED_VERIFY_GRAPH", ZERO_OR_ONE),
