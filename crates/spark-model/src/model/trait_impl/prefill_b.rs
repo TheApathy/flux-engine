@@ -891,9 +891,12 @@ impl TransformerModel {
         // On DGX Spark SM121, the DMA engine may not properly serialize
         // pinned H2D copy with subsequent compute on the same stream,
         // causing CUDA 700 at >9K tokens. `prefill_b_upload_paged` already
-        // synchronizes `stream` inside `copy_h2d_group_on_stream`, so only
-        // synchronize here when `needs_paged` is false and on chunk 0.
-        if !needs_paged && chunk_start == 0 && !Self::fast_host_h2d_enabled() {
+        // synchronizes `stream` when `fast_host_h2d_enabled()` is false (or
+        // for >8K chunks); synchronize here when `needs_paged` is false and
+        // either on chunk 0 or for any >8K chunk.
+        if (!needs_paged && chunk_start == 0 && !Self::fast_host_h2d_enabled())
+            || (!needs_paged && proc_count > 8192)
+        {
             self.gpu.synchronize(stream)?;
         }
         phase_mark!("sync_meta");

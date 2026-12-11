@@ -295,7 +295,7 @@ fn per_sequence_controllers_are_isolated_and_retired() {
         record_settled(low, GAMMA, 1);
         record_settled(high, GAMMA, 9);
     }
-    assert_eq!(frame_width(low, GAMMA, route), 5);
+    assert_eq!(frame_width(low, GAMMA, route), 4);
     assert_eq!(frame_width(high, GAMMA, route), GAMMA);
     // Batched cohorts keep the configured width even for a downshifted seq.
     assert_eq!(

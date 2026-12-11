@@ -428,18 +428,33 @@ impl BlockDiffusionDraftHead {
         // never used, so ATLAS_DFLASH_LM_HEAD_NVFP4=1 silently measured FP8.
         match lm_head_path {
             LmHeadPath::Nvfp4 => {
-                crate::kprof!(gpu, stream, "draft_lm_head_nvfp4_t", {
-                    self.launch_nvfp4_lm_head(
-                        gpu,
-                        norm_noise,
-                        self.scratch.logits,
-                        gamma_eff as u32,
-                        lm_vocab,
-                        h,
-                        stream,
-                    )?;
-                    anyhow::Result::<()>::Ok(())
-                })?;
+                if let Some(hot) = hot_lm_head {
+                    crate::kprof!(gpu, stream, "draft_lm_head_nvfp4_hot", {
+                        self.launch_hot_vocab_nvfp4_lm_head(
+                            gpu,
+                            norm_noise,
+                            self.scratch.logits,
+                            gamma_eff,
+                            &hot,
+                            h,
+                            stream,
+                        )?;
+                        anyhow::Result::<()>::Ok(())
+                    })?;
+                } else {
+                    crate::kprof!(gpu, stream, "draft_lm_head_nvfp4_t", {
+                        self.launch_nvfp4_lm_head(
+                            gpu,
+                            norm_noise,
+                            self.scratch.logits,
+                            gamma_eff as u32,
+                            lm_vocab,
+                            h,
+                            stream,
+                        )?;
+                        anyhow::Result::<()>::Ok(())
+                    })?;
+                }
             }
             LmHeadPath::Fp8 => {
                 let fp8 = self
@@ -1052,7 +1067,7 @@ impl BlockDiffusionDraftHead {
         &self,
         lm_head_path: LmHeadPath,
     ) -> Option<super::super::DflashHotVocabLmHead> {
-        if lm_head_path == LmHeadPath::Bf16
+        if matches!(lm_head_path, LmHeadPath::Bf16 | LmHeadPath::Nvfp4)
             && self.kernels.dflash_remap_hot_vocab_ids.0 != 0
             && self.markov.is_none()
             && self.dspine.is_none()
@@ -1476,15 +1491,22 @@ impl BlockDiffusionDraftHead {
         )?;
         match lm_head_path {
             LmHeadPath::Nvfp4 => {
-                self.launch_nvfp4_lm_head(
-                    gpu,
-                    norm_out,
-                    logits_out,
-                    rows as u32,
-                    lm_vocab,
-                    h,
-                    stream,
-                )?;
+                if let Some(hot) = self.active_hot_vocab_lm_head(lm_head_path) {
+                    debug_assert_eq!(lm_vocab, hot.vocab);
+                    self.launch_hot_vocab_nvfp4_lm_head(
+                        gpu, norm_out, logits_out, rows, &hot, h, stream,
+                    )?;
+                } else {
+                    self.launch_nvfp4_lm_head(
+                        gpu,
+                        norm_out,
+                        logits_out,
+                        rows as u32,
+                        lm_vocab,
+                        h,
+                        stream,
+                    )?;
+                }
             }
             LmHeadPath::Fp8 => {
                 let fp8 = self

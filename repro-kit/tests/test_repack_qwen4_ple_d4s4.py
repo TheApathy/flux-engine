@@ -12,7 +12,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import numpy as np
+try:
+    import numpy as np
+except ModuleNotFoundError:
+    import pytest
+
+    pytest.skip("numpy is not installed", allow_module_level=True)
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "repro-kit" / "scripts" / "repack_qwen4_ple_d4s4.py"

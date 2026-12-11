@@ -1985,6 +1985,38 @@ impl TransformerModel {
                 kv_cache.num_free_blocks(),
                 evictable_prefix_blocks,
             )?;
+            // Reject any shared or cross-row-aliased writable tail block
+            // before cohort reservation so the scheduler falls back cleanly
+            // to per-sequence verification instead of aborting the cohort.
+            let bs = kv_cache.block_size();
+            let mut writable_blocks = std::collections::HashSet::with_capacity(n * 2);
+            for s in 0..n {
+                let seq = seqs[s];
+                let last = seq
+                    .seq_len
+                    .checked_add(ks[s] - 1)
+                    .context("cross-sequence verify writable KV extent overflow")?;
+                let start_blk = seq.seq_len / bs;
+                let end_blk = last / bs;
+                for logical in start_blk..=end_blk {
+                    if let Some(&physical) = seq.block_table.get(logical) {
+                        ensure!(
+                            (physical as usize) < kv_cache.num_blocks()
+                                && kv_cache.ref_count(physical) == 1,
+                            "cross-sequence verify writable KV block {physical} is outside its pool or shared (ref_count={})",
+                            if (physical as usize) < kv_cache.num_blocks() {
+                                kv_cache.ref_count(physical)
+                            } else {
+                                0
+                            }
+                        );
+                        ensure!(
+                            writable_blocks.insert(physical),
+                            "cross-sequence verify rows alias writable KV block {physical}"
+                        );
+                    }
+                }
+            }
         }
         let _metadata_bytes = frame_metadata_bytes(frame.rows(), max_blocks)
             .context("cross-sequence verify metadata exceeds the 256-row ABI")?;

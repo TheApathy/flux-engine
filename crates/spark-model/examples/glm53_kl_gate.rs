@@ -295,10 +295,10 @@ def get_shard_meta(sname):
         if hdr is None:
             hraw, _ = open_retry(final_url, f"bytes=8-{{8 + hlen - 1}}")
             hdr = json.loads(hraw)
-            htmp = f"{{hfile}}.{{os.getpid()}}.tmp"
-            with open(htmp, "w") as f:
+            h_tmp = f"{{hfile}}.{{os.getpid()}}.tmp"
+            with open(h_tmp, "w") as f:
                 json.dump(hdr, f)
-            os.replace(htmp, hfile)
+            os.replace(h_tmp, hfile)
         val = (final_url, 8 + hlen, hdr)
         hdr_mem[sname] = val
         return val
@@ -708,8 +708,8 @@ fn compute_kl_metrics(ref_u16: &[u16], cand_u16: &[u16], n_pos: usize) -> KlRepo
 }
 
 fn main() -> Result<()> {
-    let model_dir = Path::new("/home/flocka/models/GLM-5.3-Flash-FQ4");
-    let meta_dir = Path::new("/home/flocka/models/GLM-5.3-Flash-meta");
+    let model_dir = Path::new("/models/GLM-5.3-Flash-FQ4");
+    let meta_dir = Path::new("/models/GLM-5.3-Flash-meta");
     let cache_dir = PathBuf::from("/tmp/glm53_kl_oracle_cache");
     fs::create_dir_all(&cache_dir)?;
 

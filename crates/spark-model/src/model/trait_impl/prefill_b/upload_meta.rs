@@ -58,13 +58,21 @@ impl TransformerModel {
         let moe_scratch_bytes = proc_count * self.config.num_experts_per_tok * 4 * 2;
         let meta_offset = (moe_scratch_bytes + 7) & !7;
         let meta_base = self.buffers.scratch().offset(meta_offset);
-        let pinned_offset = if Self::fast_host_h2d_enabled() {
-            self.reserve_pinned_h2d_range(proc_count.saturating_mul(20).saturating_add(64))
-                .unwrap_or(0)
+        let (pinned_offset, needs_offset0_drain) = if Self::fast_host_h2d_enabled() {
+            match self.reserve_pinned_h2d_range(
+                proc_count.saturating_mul(20).saturating_add(64),
+                stream,
+            )? {
+                Some(offset) => (offset, false),
+                None => (0, true),
+            }
         } else {
-            0
+            (0, false)
         };
-        self.prefill_b_upload_meta_at(
+        if needs_offset0_drain {
+            self.gpu.synchronize(stream)?;
+        }
+        let layout = self.prefill_b_upload_meta_at(
             tokens,
             seq,
             chunk_start,
@@ -76,7 +84,11 @@ impl TransformerModel {
             meta_base,
             pinned_offset,
             stream,
-        )
+        )?;
+        if needs_offset0_drain {
+            self.gpu.synchronize(stream)?;
+        }
+        Ok(layout)
     }
 
     /// Build positions + slots metadata for `proc_count` tokens and upload

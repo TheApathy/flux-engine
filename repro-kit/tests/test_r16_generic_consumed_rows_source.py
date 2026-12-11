@@ -55,9 +55,7 @@ def validate_emission(source, batched=False):
     if entry.count("letmutconsumed_rows=0usize;") != 1:
         raise AssertionError("ordinary emission needs one per-frame counter")
     calls = re.findall(r"reconcile_terminal_verify_state\((.*?)\)", entry)
-    expected = ["consumed_rows", "consumed_rows"]
-    if not batched:
-        expected.insert(0, "t.consumed_rows")
+    expected = ["outcome.consumed_rows" if batched else "t.consumed_rows", "consumed_rows", "consumed_rows"]
     if [call.split(",")[5] for call in calls] != expected:
         raise AssertionError("every terminal call must carry its own classified prefix")
 
@@ -137,7 +135,7 @@ class GenericConsumedRowsSourceTests(unittest.TestCase):
         for before, after in (
             ("        consumed_rows,\n        accepted_tree_path,", "        a.output_tokens.len(),\n        accepted_tree_path,"),
             ("                t.consumed_rows,", "                t.num_accepted,"),
-            ("                    consumed_rows,", "                    a.output_tokens.len(),"),
+            ("                    consumed_rows,\n                    &tokens,", "                    a.output_tokens.len(),\n                    &tokens,"),
         ):
             self.assertIn(before, self.generic)
             with self.subTest(mutation=before), self.assertRaises(AssertionError):

@@ -76,6 +76,43 @@ pub(super) fn sm120_coalesced_m16_env_enabled() -> bool {
     })
 }
 
+/// True when `ATLAS_SM120_COALESCED_M16` is explicitly forced ON (`1`/`true`/`on`),
+/// permitting opt-in activation on `<= 64`-SM SM12x devices such as GB10 while
+/// keeping unset auto-mode gated to `sm_count > 64`.
+#[must_use]
+pub(super) fn sm120_coalesced_m16_force_on() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| {
+        matches!(
+            std::env::var("ATLAS_SM120_COALESCED_M16")
+                .ok()
+                .as_deref()
+                .map(str::trim),
+            Some("1" | "true" | "TRUE" | "on" | "ON")
+        )
+    })
+}
+
+#[inline]
+#[must_use]
+const fn effective_sm120_coalesced_sm_count(sm_count: u32, force_on: bool) -> u32 {
+    if force_on && sm_count <= PROJ_27B_CUBLASLT_NVFP4_SM_THRESHOLD {
+        PROJ_27B_CUBLASLT_NVFP4_SM_THRESHOLD + 1
+    } else {
+        sm_count
+    }
+}
+
+/// True when SM120 coalesced NVFP4 kernels may dispatch on a device with
+/// `sm_count` SMs (either `sm_count > 64` in default auto mode or explicit
+/// `ATLAS_SM120_COALESCED_M16=1` opt-in).
+#[must_use]
+pub(crate) fn sm120_coalesced_m16_active_for_sm(sm_count: u32) -> bool {
+    sm120_coalesced_m16_env_enabled()
+        && effective_sm120_coalesced_sm_count(sm_count, sm120_coalesced_m16_force_on())
+            > PROJ_27B_CUBLASLT_NVFP4_SM_THRESHOLD
+}
+
 #[must_use]
 pub(super) fn sm120_wide_sk4_env_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -226,8 +263,12 @@ pub(crate) fn try_coalesced_nvfp4_sm120_small_m_gateup_silu(
     max_m: usize,
     stream: u64,
 ) -> Result<bool> {
+    let sm_count = effective_sm120_coalesced_sm_count(
+        atlas_core::device::active_sm_count(),
+        sm120_coalesced_m16_force_on(),
+    );
     if !sm120_coalesced_m16_env_enabled()
-        || atlas_core::device::active_sm_count() <= PROJ_27B_CUBLASLT_NVFP4_SM_THRESHOLD
+        || sm_count <= PROJ_27B_CUBLASLT_NVFP4_SM_THRESHOLD
         || m == 0
         || (m as usize) > max_m
         || m > 64
@@ -324,7 +365,10 @@ pub(crate) fn try_coalesced_nvfp4_sm120_small_m(
     {
         return Ok(false);
     }
-    let sm_count = atlas_core::device::active_sm_count();
+    let sm_count = effective_sm120_coalesced_sm_count(
+        atlas_core::device::active_sm_count(),
+        sm120_coalesced_m16_force_on(),
+    );
     let route = select_sm120_coalesced_small_m_route(
         sm120_coalesced_m16_env_enabled(),
         sm120_wide_sk4_env_enabled(),

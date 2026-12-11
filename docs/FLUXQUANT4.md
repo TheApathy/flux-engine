@@ -79,13 +79,13 @@ Flux automatically detects FluxQuant-4 checkpoints at load time with no manual `
 ### One-Command Serving (Target-Only — GLM-5.3-Flash & DeepSeek-V4.1-Flash)
 ```bash
 # GLM-5.3-Flash-FQ4 (320B, 288/288 experts 100% UMA-resident, 64K x C=8 = 524K FP8 DSA KV pool)
-spark serve /home/flocka/models/GLM-5.3-Flash-FQ4 \
+spark serve /models/GLM-5.3-Flash-FQ4 \
   --bind 127.0.0.1 --port 8888 \
   --max-seq-len 65536 --max-batch-size 8 --max-num-seqs 8 \
   --oom-guard-mb 6144
 
 # DeepSeek-V4.1-Flash (545B, 384/384 active experts, auto-detects fq4-k384/)
-spark serve /home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K \
+spark serve /models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K \
   --bind 127.0.0.1 --port 8888 \
   --max-seq-len 8192 --max-batch-size 1 \
   --kv-cache-dtype bf16 --oom-guard-mb 6144
@@ -95,12 +95,12 @@ spark serve /home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K \
 ```bash
 FLUX_MEM_FLOOR_MIB=6144 \
 ATLAS_GLM53_UNVALIDATED_BRINGUP=1 \
-spark serve /home/flocka/models/GLM-5.3-Flash-FQ4 \
+spark serve /models/GLM-5.3-Flash-FQ4 \
   --bind 127.0.0.1 --port 8888 \
   --max-seq-len 2048 --max-batch-size 1 \
   --oom-guard-mb 6144 \
   --dflash --ngram \
-  --draft-model /home/flocka/models/GLM-5.3-Flash-DFlash2-bf582e4 \
+  --draft-model /models/GLM-5.3-Flash-DFlash2-bf582e4 \
   --dflash-gamma 8 --glm-dflash-max-drafts 4 --dflash-window-size 2048
 ```
 - Built-in recipe `glm-5.3-flash-fq4-dflash2-local` defaults to `--glm-dflash-max-drafts 4` (`ATLAS_GLM53_PREFIX_COMMIT_ROWS=4`, `ATLAS_GLM53_DFLASH2_BF16_MLP=nvfp4`, `ATLAS_GLM53_DFLASH2_KV_PREFIX=1`) because `M=5` hits the fast `m5` NVFP4 spine GEMV (`184 GB/s`), reads `~30` unique routed experts vs `~46` at `M=8`, and slices `lm_head` to `4` rows (`30.1 tok/s` code, `28.2 tok/s` prose, `792 tok/s` prefill).

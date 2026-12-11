@@ -1005,6 +1005,10 @@ impl TransformerModel {
                 &[],
             );
         }
+        // Physical KV refs for `shared_len..num_blocks` were already bumped above
+        // under the KV lock; drain the radix tree's adoption queue so a later
+        // unrelated insert does not double-bump them.
+        let _ = self.prefix_cache.take_newly_adopted_physical_blocks();
         if has_qsa_payload {
             self.prefix_cache.mark_blocks_qsa_populated(
                 prefix_tokens,

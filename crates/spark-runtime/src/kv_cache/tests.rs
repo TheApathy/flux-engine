@@ -150,6 +150,32 @@ fn test_return_evicted_block() {
 }
 
 #[test]
+fn test_return_evicted_block_preserves_live_sequence_refs_and_skips_double_free() {
+    let gpu = MockGpuBackend::new();
+    let mut cache = PagedKvCache::new(test_config(), 2, &gpu).unwrap();
+
+    let b0 = cache.alloc_block().unwrap();
+    cache.inc_ref(b0); // ref_count = 2 (sequence + prefix cache)
+    assert_eq!(cache.ref_count(b0), 2);
+    assert_eq!(cache.num_free_blocks(), 1);
+
+    // Evicting the cache ref decrements 2 -> 1 without freeing a live sequence's block.
+    cache.return_evicted_block(b0);
+    assert_eq!(cache.ref_count(b0), 1);
+    assert_eq!(cache.num_free_blocks(), 1);
+
+    // Sequence release drops 1 -> 0 and frees the block once.
+    assert!(cache.dec_ref(b0));
+    assert_eq!(cache.ref_count(b0), 0);
+    assert_eq!(cache.num_free_blocks(), 2);
+
+    // A duplicate eviction call on ref_count == 0 must not double-push onto free_blocks.
+    cache.return_evicted_block(b0);
+    assert_eq!(cache.ref_count(b0), 0);
+    assert_eq!(cache.num_free_blocks(), 2);
+}
+
+#[test]
 fn test_read_write_block_roundtrip() {
     let gpu = MockGpuBackend::new();
     let mut cache = PagedKvCache::new(test_config(), 4, &gpu).unwrap();

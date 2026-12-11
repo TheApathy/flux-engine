@@ -328,12 +328,22 @@ impl PagedKvCache {
         }
     }
 
-    /// Return a block to the free pool directly, bypassing ref counting.
-    /// Used by eviction: the radix tree already removed its reference.
+    /// Release the prefix cache's reference on an evicted block, returning it
+    /// to the free pool only once its reference count reaches zero.
     pub fn return_evicted_block(&mut self, block_idx: u32) {
-        debug_assert!((block_idx as usize) < self.num_blocks);
-        self.block_ref_counts[block_idx as usize] = 0;
-        self.free_blocks.push(block_idx);
+        let idx = block_idx as usize;
+        debug_assert!(idx < self.num_blocks);
+        if self.block_ref_counts[idx] == 0 {
+            tracing::warn!(
+                block_idx,
+                "return_evicted_block called on block with ref_count == 0; skipping double-free"
+            );
+            return;
+        }
+        self.block_ref_counts[idx] -= 1;
+        if self.block_ref_counts[idx] == 0 {
+            self.free_blocks.push(block_idx);
+        }
     }
 
     /// Current reference count for a block.

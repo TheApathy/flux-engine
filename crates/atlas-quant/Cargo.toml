@@ -7,6 +7,11 @@ homepage.workspace = true
 description = "Flux Engine: quantization helpers (NVFP4 / FP8 / W4A16) — placeholder layer for future host-side quant routines."
 repository.workspace = true
 
+[features]
+default = []
+# Offline GPU converter examples that link against externally built libfq4_*.so libraries.
+fq4-gpu-tools = []
+
 [dependencies]
 atlas-core = { workspace = true }
 thiserror = { workspace = true }
@@ -14,6 +19,22 @@ thiserror = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 serde_json = { workspace = true }
+
+[[example]]
+name = "convert_dsv41_fq4_k384"
+required-features = ["fq4-gpu-tools"]
+
+[[example]]
+name = "convert_glm53_fq4_k288"
+required-features = ["fq4-gpu-tools"]
+
+[[example]]
+name = "transcode_dsv41_fq4_e8f16"
+required-features = ["fq4-gpu-tools"]
+
+[[example]]
+name = "transcode_glm53_fq4_uma"
+required-features = ["fq4-gpu-tools"]
 
 [lints]
 workspace = true

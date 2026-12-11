@@ -186,6 +186,10 @@ impl TransformerModel {
             &noncausal_spans,
         );
         super::super::super::block_mgmt::cache_acquires_disk_refs(&acquired);
+        super::super::super::block_mgmt::cache_acquires_kv_refs(
+            self.prefix_cache.as_ref(),
+            kv_cache,
+        );
         if let Some(old) = self
             .prefix_cache
             .insert_intermediate_snapshot_with_noncausal_spans(

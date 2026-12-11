@@ -24,8 +24,9 @@ CRATES = ROOT / "crates"
 #   - target_model_exl3.rs / dflash2_runtime.rs: hand-rolled — body runs
 #     without `?`, `end_capture().and_then(destroy_graph)` cleanup on `Err`
 #     (error-path cleanup; does not catch panics).
-#   - ffn_graph_runtime.rs: explicit panic-safe state machine (catch_unwind
-#     around begin/dispatch/end/destroy).
+#   - ffn_graph_runtime.rs / dflash2_proposal.rs: explicit panic-safe state
+#     machine (`ffn_graph::GraphIo` with `catch_unwind` around begin/dispatch/
+#     end/destroy).
 #   - deepseek_v41/forward.rs: `end_capture` always runs before the body's
 #     `Result` propagates, and a failed body destroys any nonzero partial-graph
 #     handle before re-raising (error-path cleanup; does not catch panics).
@@ -34,6 +35,7 @@ CRATES = ROOT / "crates"
 ALLOWLISTED_HAND_ROLLED_CAPTURES = {
     "crates/spark-model/src/model/glm53/target_model_exl3.rs",
     "crates/spark-model/src/model/glm53/dflash2_runtime.rs",
+    "crates/spark-model/src/model/glm53/dflash2_proposal.rs",
     "crates/spark-model/src/model/glm53/ffn_graph_runtime.rs",
     "crates/spark-model/src/weight_loader/deepseek_v41/forward.rs",
 }

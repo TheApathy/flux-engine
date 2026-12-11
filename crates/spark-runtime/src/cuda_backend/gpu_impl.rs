@@ -220,13 +220,43 @@ impl AtlasCudaBackend {
     }
 
     fn ensure_bounded_wait_outside_capture(&self, stream: u64, what: &str) -> Result<()> {
-        if self.stream_is_capturing(stream) {
-            let region = crate::gpu_capture_region::active_capture_region().unwrap_or("unknown");
-            bail!(
-                "{what}: ATLAS_BOUNDED_HOST_COPY refuses a blocking wait during CUDA graph capture (region={region})"
-            );
+        let mut status: u32 = 0;
+        // SAFETY: `&mut status` is a valid writable out-pointer; `stream` is a CUDA stream handle.
+        let rc = unsafe { super::cuStreamIsCapturing(stream, &mut status) };
+        match classify_capture_query(rc, status) {
+            CaptureQuery::NotCapturing => Ok(()),
+            CaptureQuery::Capturing => {
+                let region =
+                    crate::gpu_capture_region::active_capture_region().unwrap_or("unknown");
+                bail!(
+                    "{what}: ATLAS_BOUNDED_HOST_COPY refuses a blocking wait during CUDA graph capture (region={region})"
+                );
+            }
+            CaptureQuery::DriverError(err) => {
+                bail!(
+                    "{what}: cuStreamIsCapturing failed: {}",
+                    cuda_error_text(err)
+                );
+            }
         }
-        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureQuery {
+    NotCapturing,
+    Capturing,
+    DriverError(i32),
+}
+
+#[inline]
+const fn classify_capture_query(rc: i32, status: u32) -> CaptureQuery {
+    if rc != 0 {
+        CaptureQuery::DriverError(rc)
+    } else if status != 0 {
+        CaptureQuery::Capturing
+    } else {
+        CaptureQuery::NotCapturing
     }
 }
 
@@ -1579,5 +1609,22 @@ mod tests {
         assert_eq!(select_pinned_host_pool_slot(&pool, 10 * MIB), None);
         assert_eq!(select_pinned_host_pool_slot(&pool, 32 * MIB), Some(0));
         assert_eq!(select_pinned_host_pool_slot(&pool, 32 * MIB - 1), None);
+    }
+
+    #[test]
+    fn capture_query_distinguishes_driver_error_from_active_capture() {
+        assert_eq!(classify_capture_query(0, 0), CaptureQuery::NotCapturing);
+        assert_eq!(classify_capture_query(0, 1), CaptureQuery::Capturing);
+        assert_eq!(classify_capture_query(0, 2), CaptureQuery::Capturing);
+        // Poisoned CUDA context (e.g. CUDA_ERROR_ILLEGAL_ADDRESS = 700) must
+        // surface as a driver error rather than active CUDA graph capture.
+        assert_eq!(
+            classify_capture_query(700, 0),
+            CaptureQuery::DriverError(700)
+        );
+        assert_eq!(
+            classify_capture_query(700, 1),
+            CaptureQuery::DriverError(700)
+        );
     }
 }

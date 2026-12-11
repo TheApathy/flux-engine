@@ -154,6 +154,10 @@ pub(super) struct RadixTreeInner {
     /// Orphaned HSS disk-block IDs displaced when a `partial_suffix` was
     /// cleared or replaced; drained by `drain_displaced_partials` or `evict`.
     orphaned_disk: Vec<u32>,
+    /// Physical KV block IDs newly adopted into the tree by recent `insert*`
+    /// calls so the caller can `inc_ref` each block in `PagedKvCache` exactly
+    /// once.
+    newly_adopted_phys: Vec<u32>,
 }
 
 impl RadixTreeInner {
@@ -184,6 +188,7 @@ impl RadixTreeInner {
             subblock_pins: HashMap::new(),
             orphaned_phys: Vec::new(),
             orphaned_disk: Vec::new(),
+            newly_adopted_phys: Vec::new(),
         }
     }
 
@@ -781,6 +786,10 @@ impl RadixTreeInner {
         )
     }
 
+    pub(super) fn take_newly_adopted_physical_blocks(&mut self) -> Vec<u32> {
+        std::mem::take(&mut self.newly_adopted_phys)
+    }
+
     /// Reconstruct up to `max_candidates` live cached token sequences diverging
     /// at the deepest full-block match of `tokens`, ordered by `last_access`
     /// descending so recent multi-turn sessions are probed first.
@@ -1007,6 +1016,7 @@ impl RadixTreeInner {
                 self.nodes[current]
                     .children
                     .insert(chunk.to_vec(), child_id);
+                self.newly_adopted_phys.push(block_table[i]);
                 if hss_active && disk_id != u32::MAX {
                     newly_acquired.push(disk_id);
                 }
@@ -1037,7 +1047,11 @@ impl RadixTreeInner {
                 partial_block,
                 partial_disk,
             ));
+            let prior_phys = prior.as_ref().map(|p| p.1);
             let prior_disk = prior.as_ref().map(|p| p.2);
+            if prior_phys != Some(partial_block) {
+                self.newly_adopted_phys.push(partial_block);
+            }
             if let Some((_, old_block, old_disk)) = prior {
                 let disp_phys = (old_block != partial_block).then_some(old_block);
                 let disp_disk =

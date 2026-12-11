@@ -475,20 +475,28 @@ impl TransformerModel {
     }
 
     /// Carve an 8-byte-aligned slice of `bytes` from the dedicated fast-H2D
-    /// ring tail `[h2d_ring_base..buffer.len())` of `self.pinned_staging`.
-    /// Returns `None` if `bytes` exceeds the ring capacity.
+    /// ring tail `[h2d_ring_base..buffer.len())` of `self.pinned_staging` for
+    /// async DMA on `stream`. Returns `Ok(None)` if `bytes` exceeds the ring
+    /// capacity.
     #[inline]
-    pub(in crate::model) fn reserve_pinned_h2d_range(&self, bytes: usize) -> Option<usize> {
+    pub(in crate::model) fn reserve_pinned_h2d_range(
+        &self,
+        bytes: usize,
+        stream: u64,
+    ) -> Result<Option<usize>> {
         let mut stg = self.pinned_staging.lock();
         let first_use = stg.h2d_ring_cursor == stg.h2d_ring_base;
         let prev_aligned = (stg.h2d_ring_cursor + 7) & !7;
-        let start = stg.reserve_h2d_range(bytes)?;
+        let Some(start) = stg.reserve_h2d_range(bytes) else {
+            return Ok(None);
+        };
         let wrapped = !first_use && start < prev_aligned;
-        let drain = self.note_h2d_ring_epoch(self.gpu.default_stream(), first_use, wrapped);
+        let drain = self.note_h2d_ring_epoch(stream, first_use, wrapped);
+        drop(stg);
         for s in drain {
-            let _ = self.gpu.synchronize(s);
+            self.gpu.synchronize(s)?;
         }
-        Some(start)
+        Ok(Some(start))
     }
 
     /// Stage `copies` into disjoint 8-byte-aligned sub-slices of the fast-H2D

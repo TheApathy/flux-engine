@@ -82,6 +82,21 @@ impl Qwen3AttentionLayer {
             )?;
         } else if self.o_weight.as_ref().and_then(|w| w.as_fp8()).is_some() {
             anyhow::bail!("w8a16_gemm kernel not loaded — cannot prefill with FP8 weights");
+        } else if let Some((o_w, o_s)) = self.o_fp8_scaled
+            && ops::try_tensor_fp8_prefill_proj_single_scaled(
+                ctx.gpu,
+                attn_out,
+                o_w,
+                o_s,
+                o_out,
+                n,
+                h,
+                nq * hd,
+                "attn_o_proj",
+                stream,
+            )?
+        {
+            return Ok(o_out);
         } else if let Some(fp8) = self.o_fp8 {
             use crate::layers::PrefillProjectionPipeRoute as Route;
             if ops::try_tensor_fp8_prefill_proj_single(

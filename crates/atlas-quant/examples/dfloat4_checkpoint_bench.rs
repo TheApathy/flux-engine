@@ -243,7 +243,7 @@ fn main() -> Result<()> {
     // -------------------------------------------------------------------------
     // Part 1: Full-Layer 256-Expert Native ModelOpt NVFP4 Lossless Audit (`Qwen4-35B-A3B-NVFP4`)
     // -------------------------------------------------------------------------
-    let qwen4_nvfp4_dir = Path::new("/home/flocka/models/Qwen4-35B-A3B-NVFP4");
+    let qwen4_nvfp4_dir = Path::new("/models/Qwen4-35B-A3B-NVFP4");
     let mut measured_pure_dfloat4_bpw = 4.1800f64;
     let mut measured_ts4e_bpw = 4.2560f64;
 
@@ -368,8 +368,7 @@ fn main() -> Result<()> {
         );
     }
 
-    let aeon_bf16_shard =
-        Path::new("/home/flocka/atlas/models/AEON-Q36-27B-BF16-dequant/model-00000.safetensors");
+    let aeon_bf16_shard = Path::new("/models/AEON-Q36-27B-BF16-dequant/model-00000.safetensors");
     if aeon_bf16_shard.exists() {
         let mut shard = SafetensorsShard::open(aeon_bf16_shard)?;
         let slice_rows = 1024usize;
@@ -403,7 +402,7 @@ fn main() -> Result<()> {
     // -------------------------------------------------------------------------
     // Part 3: Cross-Expert `Cluster-Delta NVFP4 + DFloat4` on Real 64-Expert MoE Layer (`Qwen4-35B-A3B-FP8`)
     // -------------------------------------------------------------------------
-    let qwen4_fp8_dir = Path::new("/home/flocka/models/Qwen4-35B-A3B-FP8");
+    let qwen4_fp8_dir = Path::new("/models/Qwen4-35B-A3B-FP8");
     let mut cd_dual_bpw = 8.20f64;
     let mut cd_dual_sqnr = 30.0f64;
     let mut cd_sub3_bpw = 2.75f64;

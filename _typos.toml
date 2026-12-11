@@ -32,6 +32,7 @@ extend-ignore-re = [
     'taget_layer_ids',
     '\{"a":tru\}',
     'convers\\\\u0061tion',
+    '"Q", "uestion"',
 ]
 extend-ignore-identifiers-re = [
     # `in_proj_ba` is the bias projection in NVFP4 Mamba/SSM checkpoints.
@@ -83,6 +84,11 @@ nd = "nd"
 Nd = "Nd"
 # SLSA / in-toto attestation bundle filename extension (`.intoto.jsonl`).
 intoto = "intoto"
+# PTX predicate-set instruction (`setp.ge.u32`), FP4 unsigned exponent (`Ue`/`ue`), and strategy abbrev (`strat`).
+setp = "setp"
+strat = "strat"
+Ue = "Ue"
+ue = "ue"
 
 [default.extend-identifiers]
 wht_bf16 = "wht_bf16"

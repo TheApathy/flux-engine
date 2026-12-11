@@ -888,7 +888,7 @@ impl DenseFfnLayer {
             prefill_ffn_cublaslt_nvfp4_policy(),
             cc,
             flashinfer_ffn,
-            m,
+            m.max(super::policy::CUBLASLT_NVFP4_MIN_M),
             h,
             inter,
             has_quantizer_128x4,
@@ -930,13 +930,18 @@ impl DenseFfnLayer {
             (g, u, d, merged)
         };
 
-        let want_merged_bytes = if merged_eligible && merged_gate_up.is_some() {
+        let merged_need_bytes = if merged_eligible && merged_gate_up.is_some() {
             (m as usize)
                 .checked_mul(inter as usize)
                 .and_then(|e| e.checked_mul(4))
                 .context("cuBLASLt kgamma merged gate/up output byte overflow")?
         } else {
             0
+        };
+        let want_merged_bytes = if ctx.buffers.sizes().ffn_gate_up_bf16 >= merged_need_bytes {
+            0
+        } else {
+            merged_need_bytes
         };
         let Some((a_packed, a_scale, decode_merged_out, decode_merged_cap)) =
             ensure_decode_ffn_e2m1_scratch(

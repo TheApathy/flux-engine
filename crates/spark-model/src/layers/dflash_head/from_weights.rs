@@ -1271,7 +1271,7 @@ impl BlockDiffusionDraftHead {
                     .sm_count()
                     .filter(|&s| s > 0)
                     .unwrap_or_else(atlas_core::device::active_sm_count);
-                if sm_count > 64 {
+                if crate::layers::dense_ffn::sm120_coalesced_m16_active_for_sm(sm_count) {
                     crate::layers::dense_ffn::warm_coalesced_nvfp4_sm120_kernels(gpu);
                 }
                 let has_coalesced_bf16 =

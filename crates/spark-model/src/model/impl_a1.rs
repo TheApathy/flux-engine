@@ -1118,7 +1118,9 @@ impl TransformerModel {
             "gdn_batch_commit_copy_f32",
         );
         Self::warm_gdn_lazyfinal_splitv4_kernel(gpu.as_ref());
-        if atlas_core::device::active_sm_count() > 64 {
+        if crate::layers::dense_ffn::sm120_coalesced_m16_active_for_sm(
+            atlas_core::device::active_sm_count(),
+        ) {
             crate::layers::dense_ffn::warm_coalesced_nvfp4_sm120_kernels(gpu.as_ref());
         }
         let commit_runtime_flags =

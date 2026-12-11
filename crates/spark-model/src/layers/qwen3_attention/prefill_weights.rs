@@ -430,4 +430,19 @@ impl Qwen3AttentionLayer {
         }
         Ok(())
     }
+
+    /// Install non-owning zero-copy native checkpoint scalar-FP8
+    /// `(weight_e4m3, d_weight_scale)` pointers for prefill GEMMs.
+    pub fn set_native_fp8_prefill_weights(
+        &mut self,
+        q: Option<(DevicePtr, DevicePtr)>,
+        k: Option<(DevicePtr, DevicePtr)>,
+        v: Option<(DevicePtr, DevicePtr)>,
+        o: Option<(DevicePtr, DevicePtr)>,
+    ) {
+        self.q_fp8_scaled = q;
+        self.k_fp8_scaled = k;
+        self.v_fp8_scaled = v;
+        self.o_fp8_scaled = o;
+    }
 }

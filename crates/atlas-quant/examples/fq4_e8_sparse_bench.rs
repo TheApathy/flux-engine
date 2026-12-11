@@ -507,7 +507,7 @@ fn main() {
     println!("308B routed experts @ 2.50 bpw nominal GiB: {e8_308b:.2} GiB");
 
     // Check HauhauCS-Qwen3.6-BF16 first if shard files exist, plus intact BF16 & routed 35B-A3B MoE shards.
-    let hauhau_dir = Path::new("/home/flocka/models/HauhauCS-Qwen3.6-BF16");
+    let hauhau_dir = Path::new("/models/HauhauCS-Qwen3.6-BF16");
     let hauhau_shard = hauhau_dir.join("model-00001-of-00018.safetensors");
     if hauhau_shard.exists()
         && let Some((w, r, c)) = load_bf16_tensor_f32(
@@ -521,9 +521,8 @@ fn main() {
         );
     }
 
-    let bf16_shard = Path::new(
-        "/home/flocka/models/Qwen3.8-Flash-Next-NVFP4-Radix/model-bf16-00011.safetensors",
-    );
+    let bf16_shard =
+        Path::new("/models/Qwen3.8-Flash-Next-NVFP4-Radix/model-bf16-00011.safetensors");
     if bf16_shard.exists() {
         let mut bf16_tensors = Vec::new();
         for layer in [12, 13, 14, 15] {
@@ -543,8 +542,7 @@ fn main() {
         }
     }
 
-    let fp8_shard =
-        Path::new("/home/flocka/models/Qwen4-35B-A3B-FP8/model-00011-of-00033.safetensors");
+    let fp8_shard = Path::new("/models/Qwen4-35B-A3B-FP8/model-00011-of-00033.safetensors");
     if fp8_shard.exists() {
         let mut routed_tensors = Vec::new();
         for exp in 0..8 {

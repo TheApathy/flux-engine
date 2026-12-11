@@ -1184,6 +1184,26 @@ impl DenseFfnLayer {
                 "FlashInfer FFN construction scratch retained the wrong capacity"
             );
         }
+        let prewarm_decode_scratch = ops::w4a4_decode_sk3_enabled() || {
+            #[cfg(feature = "cuda")]
+            {
+                super::policy::kgamma_cublaslt_opt_in(gpu)
+            }
+            #[cfg(not(feature = "cuda"))]
+            {
+                false
+            }
+        };
+        if prewarm_decode_scratch {
+            let _ = super::cublaslt_proj::ensure_decode_ffn_e2m1_scratch(
+                gpu,
+                gpu.default_stream(),
+                256,
+                intermediate,
+                0,
+                true,
+            )?;
+        }
 
         let merged_gate_up = build_flashinfer_merged_gate_up(
             gpu,

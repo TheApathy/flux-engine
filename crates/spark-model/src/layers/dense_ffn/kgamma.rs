@@ -6,8 +6,6 @@ use anyhow::{Context, Result};
 use spark_runtime::gpu::DevicePtr;
 
 use super::layer::{DenseFfnLayer, FfnActivation};
-#[cfg(feature = "cuda")]
-use super::policy::{CUBLASLT_NVFP4_MIN_M, kgamma_cublaslt_opt_in};
 use super::policy::{
     ExactFfnDispatch, ExactFfnMaterializedAvailability, ExactFfnMaterializedRoute,
     ExactFfnPhysicalRoute, FFN_KGAMMA_AUTO_TC_SM_THRESHOLD, FFN_KGAMMA_WIDE_MAX_ROWS, FfnTcPolicy,
@@ -17,6 +15,8 @@ use super::policy::{
     ffn_tc_active_for_rows, ffn_tc_policy, kgamma_fused_gateup_active, kgamma_m32_allowed,
     kgamma_m128_active, kgamma_wide_active, w3_kgamma_applicable, w3_kgamma_applicable_with_policy,
 };
+#[cfg(feature = "cuda")]
+use super::policy::{kgamma_cublaslt_min_m, kgamma_cublaslt_opt_in};
 use super::sm120_coalesced::{
     sm120_coalesced_m16_env_enabled, sm120_coalesced_max_m, try_coalesced_nvfp4_sm120_small_m,
     try_coalesced_nvfp4_sm120_small_m_gateup_silu,
@@ -705,26 +705,15 @@ impl DenseFfnLayer {
             return Ok(false);
         }
 
-        let _e2m1_stream_guard = self.lock_e2m1_use(stream)?;
+        // Use the per-(gpu, stream) decode scratch so W4A4 decode/verify on
+        // the default stream never collides with prefill's stream-bound
+        // `e2m1_scratch` on `prefill_stream` and stays CUDA-graph safe.
         let req_k = (h.max(inter)) as usize;
-        // Match `e2m1_scratch_layout`'s exact `cap_m = m.max(128)` floor so
-        // stream capture never triggers `ensure_e2m1_scratch` reallocation/sync.
-        let min_cap_m = (n as usize).max(128);
-        let (a_packed, a_scale) = if capturing {
-            let slot = self
-                .e2m1_scratch
-                .lock()
-                .map_err(|_| anyhow::anyhow!("W4A4 activation scratch lock poisoned"))?;
-            let Some(s) = slot
-                .as_ref()
-                .filter(|s| s.cap_m >= min_cap_m && s.cap_k >= req_k)
-            else {
-                return Ok(false);
-            };
-            (s.a_packed, s.a_scale)
-        } else {
-            let (ap, asc, _amax) = self.ensure_e2m1_scratch(ctx.gpu, n as usize, req_k)?;
-            (ap, asc)
+        let Some((a_packed, a_scale, _, _)) = super::cublaslt_proj::ensure_decode_ffn_e2m1_scratch(
+            ctx.gpu, stream, n as usize, req_k, 0, !capturing,
+        )?
+        else {
+            return Ok(false);
         };
         if !ops::w4a4_decode_sk3_activation_scratch_ok(a_packed, a_scale) {
             return Ok(false);
@@ -1039,7 +1028,7 @@ impl DenseFfnLayer {
         // unavailable (e.g. SM103). Uses a per-(gpu, stream) decode scratch so
         // it never collides with prefill's stream-bound `e2m1_scratch`.
         #[cfg(feature = "cuda")]
-        if n >= CUBLASLT_NVFP4_MIN_M
+        if n >= kgamma_cublaslt_min_m()
             && (kgamma_cublaslt_opt_in(ctx.gpu) || !wide_m128)
             && self.try_forward_cublaslt_nvfp4_kgamma(
                 input, n, h, inter, gate_out, up_out, ctx, stream,
