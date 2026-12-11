@@ -69,6 +69,15 @@ impl TransformerModel {
             )?;
         }
 
+        // On DGX Spark SM121, async pinned H2D uploads of large (>8K-token)
+        // metadata payloads can race with the immediately following
+        // `fill_slots_from_block_table` kernel on the same stream and trigger
+        // intermittent `CUDA_ERROR_ILLEGAL_ADDRESS` (status 700). Drain the
+        // stream before launching `fill_slots_from_block_table` for >8K chunks.
+        if Self::fast_host_h2d_enabled() && proc_count > 8192 {
+            self.gpu.synchronize(stream)?;
+        }
+
         let block_table_base = seq.chunked_prefill_meta.as_ref().unwrap().block_table;
         ops::fill_slots_from_block_table(
             self.gpu.as_ref(),

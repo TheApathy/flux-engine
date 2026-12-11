@@ -721,12 +721,19 @@ impl TransformerModel {
             .buffers
             .scratch()
             .offset(layout.prefill_meta_offset_bytes);
-        let pinned_offset = if Self::fast_host_h2d_enabled() {
-            self.reserve_pinned_h2d_range(p_rows.saturating_mul(20).saturating_add(64))
-                .unwrap_or(0)
+        let (pinned_offset, needs_offset0_drain) = if Self::fast_host_h2d_enabled() {
+            match self
+                .reserve_pinned_h2d_range(p_rows.saturating_mul(20).saturating_add(64), stream)?
+            {
+                Some(offset) => (offset, false),
+                None => (0, true),
+            }
         } else {
-            0
+            (0, false)
         };
+        if needs_offset0_drain {
+            self.gpu.synchronize(stream)?;
+        }
         let prefill_meta_layout = self.prefill_b_upload_meta_at(
             prefill_tokens,
             prefill_seq,
@@ -740,6 +747,9 @@ impl TransformerModel {
             pinned_offset,
             stream,
         )?;
+        if needs_offset0_drain {
+            self.gpu.synchronize(stream)?;
+        }
         if prefill_meta_layout.needs_paged {
             self.prefill_b_upload_paged(
                 prefill_seq,

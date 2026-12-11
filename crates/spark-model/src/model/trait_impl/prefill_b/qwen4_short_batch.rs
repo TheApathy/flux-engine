@@ -950,7 +950,8 @@ impl TransformerModel {
         // 3b. Reserve pinned staging and upload disjoint per-slice attention
         //     metadata + paged block tables after the MoE routing prefix.
         let (pinned_base, needs_pinned_sync) = if Self::fast_host_h2d_enabled()
-            && let Some(ring_base) = self.reserve_pinned_h2d_range(layout.total_pinned_bytes + 64)
+            && let Some(ring_base) =
+                self.reserve_pinned_h2d_range(layout.total_pinned_bytes + 64, stream)?
         {
             (ring_base, false)
         } else {
