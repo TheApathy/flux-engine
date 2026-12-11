@@ -1063,21 +1063,33 @@ impl TransformerModel {
             0
         };
 
-        // EP: register moe_output buffer with NCCL and provide bf16_add kernel.
+        // EP/TP: register moe_output buffer with NCCL and provide bf16_add + FP8 wire kernels.
         if let Some(ref comm) = comm
-            && comm.world_size() == 2
+            && comm.world_size() >= 2
         {
-            let moe_ptr = buffers.moe_output().0;
-            let moe_bytes = buffers.sizes().moe_output;
-            match comm.register_buffer(moe_ptr, moe_bytes) {
-                Ok(_) => tracing::info!("Registered moe_output ({moe_bytes} B) with NCCL"),
-                Err(e) => tracing::warn!("ncclCommRegister moe_output failed (non-fatal): {e}"),
-            }
-            match gpu.kernel("bf16_add", "bf16_add_inplace") {
-                Ok(k) => comm.set_add_kernel(k.0),
-                Err(e) => {
-                    tracing::warn!("bf16_add_inplace kernel not found (send/recv disabled): {e}")
+            if comm.world_size() == 2 {
+                let moe_ptr = buffers.moe_output().0;
+                let moe_bytes = buffers.sizes().moe_output;
+                match comm.register_buffer(moe_ptr, moe_bytes) {
+                    Ok(_) => tracing::info!("Registered moe_output ({moe_bytes} B) with NCCL"),
+                    Err(e) => {
+                        tracing::warn!("ncclCommRegister moe_output failed (non-fatal): {e}")
+                    }
                 }
+                match gpu.kernel("bf16_add", "bf16_add_inplace") {
+                    Ok(k) => comm.set_add_kernel(k.0),
+                    Err(e) => {
+                        tracing::warn!(
+                            "bf16_add_inplace kernel not found (send/recv disabled): {e}"
+                        )
+                    }
+                }
+            }
+            if let (Ok(q), Ok(dq)) = (
+                gpu.kernel("fp8_wire_allreduce", "fp8_wire_quant_bf16_to_e4m3"),
+                gpu.kernel("fp8_wire_allreduce", "fp8_wire_dequant_add_e4m3_to_bf16"),
+            ) {
+                comm.set_fp8_wire_kernels(q.0, dq.0);
             }
         }
 

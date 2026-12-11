@@ -16,6 +16,8 @@ use anyhow::Result;
 // they `#[link(name = "nccl")]` + `#[link(name = "cuda")]`. On metal
 // builds (single Apple Silicon device) only `SingleGpuBackend` below
 // is needed.
+pub mod fp8_wire;
+
 #[cfg(feature = "cuda")]
 pub mod nccl;
 #[cfg(feature = "cuda")]
@@ -348,6 +350,12 @@ pub trait CommBackend: Send + Sync {
     /// to the comm backend at init time.
     fn set_add_kernel(&self, _handle: u64) {
         // Default: no-op (single GPU or backends that don't need it)
+    }
+
+    /// Provide CUDA kernel handles for the opt-in FP8 E4M3 activation wire AllReduce
+    /// (`fp8_wire_quant_bf16_to_e4m3` and `fp8_wire_dequant_add_e4m3_to_bf16`).
+    fn set_fp8_wire_kernels(&self, _quant_handle: u64, _dequant_add_handle: u64) {
+        // Default: no-op
     }
 
     /// Send tokens to a specific rank (for EP token dispatch).

@@ -569,6 +569,16 @@ pub struct NcclBackend {
     symmetric_allocs: Mutex<HashSet<u64>>,
     /// Kernel handle for bf16_add_inplace (set via set_add_kernel).
     add_kernel: AtomicU64,
+    /// Opt-in FP8 E4M3 wire compression toggle (`ATLAS_TP_FP8_WIRE=1`).
+    fp8_wire_enabled: bool,
+    /// Persistent FP8 E4M3 send staging buffer (`RECV_BUFFER_SIZE / 2`, allocated only when enabled).
+    fp8_send_buf: u64,
+    /// Persistent FP8 E4M3 receive/allgather staging buffer (`RECV_BUFFER_SIZE`, allocated only when enabled).
+    fp8_recv_buf: u64,
+    /// CUDA kernel handle for `fp8_wire_quant_bf16_to_e4m3`.
+    fp8_quant_kernel: AtomicU64,
+    /// CUDA kernel handle for `fp8_wire_dequant_add_e4m3_to_bf16`.
+    fp8_dequant_add_kernel: AtomicU64,
     /// Whether the communicator is in a degraded/unhealthy state.
     unhealthy: AtomicBool,
     /// Number of successful reconnections (for diagnostics).
@@ -826,6 +836,42 @@ impl NcclBackend {
             );
         }
 
+        let fp8_wire_enabled = crate::fp8_wire::fp8_wire_enabled();
+        let mut fp8_send_buf: u64 = 0;
+        let mut fp8_recv_buf: u64 = 0;
+        if fp8_wire_enabled && world_size >= 2 {
+            let send_bytes = RECV_BUFFER_SIZE / 2;
+            // SAFETY: `&mut fp8_send_buf` is a valid aligned out-pointer in the active CUDA context.
+            let s1 = unsafe { cuMemAlloc_v2(&mut fp8_send_buf, send_bytes) };
+            // SAFETY: `&mut fp8_recv_buf` is a valid aligned out-pointer in the active CUDA context.
+            let s2 = if s1 == 0 {
+                unsafe { cuMemAlloc_v2(&mut fp8_recv_buf, RECV_BUFFER_SIZE) }
+            } else {
+                s1
+            };
+            if s1 != 0 || s2 != 0 {
+                if fp8_send_buf != 0 {
+                    // SAFETY: Allocated above and exclusively owned on this error path.
+                    unsafe { cuMemFree_v2(fp8_send_buf) };
+                    fp8_send_buf = 0;
+                }
+                if fp8_recv_buf != 0 {
+                    // SAFETY: Allocated above and exclusively owned on this error path.
+                    unsafe { cuMemFree_v2(fp8_recv_buf) };
+                    fp8_recv_buf = 0;
+                }
+                tracing::warn!(
+                    "ATLAS_TP_FP8_WIRE=1 staging allocation failed (s1={s1}, s2={s2}); falling back to BF16 wire"
+                );
+            } else {
+                tracing::info!(
+                    "ATLAS_TP_FP8_WIRE=1 enabled: allocated FP8 E4M3 wire staging ({} MiB send, {} MiB recv, world_size={world_size})",
+                    send_bytes / (1024 * 1024),
+                    RECV_BUFFER_SIZE / (1024 * 1024),
+                );
+            }
+        }
+
         Ok(Self {
             comm: Mutex::new(Some(comm)),
             rank,
@@ -840,6 +886,11 @@ impl NcclBackend {
             registered_handles: Mutex::new(HashSet::new()),
             symmetric_allocs: Mutex::new(HashSet::new()),
             add_kernel: AtomicU64::new(0),
+            fp8_wire_enabled,
+            fp8_send_buf,
+            fp8_recv_buf,
+            fp8_quant_kernel: AtomicU64::new(0),
+            fp8_dequant_add_kernel: AtomicU64::new(0),
             unhealthy: AtomicBool::new(false),
             reconnect_count: AtomicU64::new(0),
             master_addr: master_addr.to_owned(),
@@ -847,6 +898,183 @@ impl NcclBackend {
             locality,
             p2p_override,
         })
+    }
+
+    /// Returns `true` when BF16 `all_reduce` should use the opt-in FP8 E4M3 block-scaled wire.
+    pub(super) fn use_fp8_wire_allreduce(&self, bytes: usize) -> bool {
+        if !self.fp8_wire_enabled
+            || self.world_size < 2
+            || bytes == 0
+            || !bytes.is_multiple_of(2)
+            || self.fp8_send_buf == 0
+            || self.fp8_recv_buf == 0
+            || self.fp8_quant_kernel.load(Ordering::Relaxed) == 0
+            || self.fp8_dequant_add_kernel.load(Ordering::Relaxed) == 0
+        {
+            return false;
+        }
+        let Ok(layout) = crate::fp8_wire::Fp8WirePacketLayout::for_bf16_bytes(bytes) else {
+            return false;
+        };
+        let recv_slots = if self.world_size == 2 {
+            1
+        } else {
+            self.world_size
+        };
+        layout.total_wire_bytes <= RECV_BUFFER_SIZE / 2
+            && layout
+                .total_wire_bytes
+                .checked_mul(recv_slots)
+                .is_some_and(|total| total <= RECV_BUFFER_SIZE)
+    }
+
+    /// Multi-rank all-reduce over an FP8 E4M3 block-scaled wire while holding `self.comm.lock()`.
+    pub(super) fn all_reduce_fp8_wire_locked(
+        &self,
+        comm: &OwnedNcclComm,
+        ptr: u64,
+        bytes: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let layout = crate::fp8_wire::Fp8WirePacketLayout::for_bf16_bytes(bytes)?;
+        let quant_kernel = self.fp8_quant_kernel.load(Ordering::Relaxed);
+        let dequant_kernel = self.fp8_dequant_add_kernel.load(Ordering::Relaxed);
+        anyhow::ensure!(
+            quant_kernel != 0 && dequant_kernel != 0,
+            "all_reduce_fp8_wire_locked called without FP8 wire kernels"
+        );
+
+        // 1. Quantize local BF16 activations into FP8 E4M3 + FP32 block scales in `fp8_send_buf`.
+        let mut p_src = ptr;
+        let mut p_pkt = self.fp8_send_buf;
+        let mut p_count = i32::try_from(layout.elem_count)?;
+        let mut p_payload_off = i32::try_from(layout.payload_offset)?;
+        let mut quant_params: [*mut c_void; 4] = [
+            &mut p_src as *mut u64 as *mut c_void,
+            &mut p_pkt as *mut u64 as *mut c_void,
+            &mut p_count as *mut i32 as *mut c_void,
+            &mut p_payload_off as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: `quant_kernel` is `fp8_wire_quant_bf16_to_e4m3`, `quant_params` matches
+        // `(u64, u64, i32, i32)`, and `self.fp8_send_buf` is serialized by `self.comm`.
+        let q_status = unsafe {
+            cuLaunchKernel(
+                quant_kernel,
+                u32::try_from(layout.num_blocks)?,
+                1,
+                1,
+                crate::fp8_wire::FP8_WIRE_BLOCK_ELEMS as u32,
+                1,
+                1,
+                0,
+                stream,
+                quant_params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if q_status != 0 {
+            anyhow::bail!("cuLaunchKernel (fp8_wire_quant_bf16_to_e4m3) failed: status {q_status}");
+        }
+
+        // 2. Exchange quantized wire packets across ranks (~1.94x smaller than BF16).
+        let (num_packets, skip_idx): (i32, i32) = if self.world_size == 2 {
+            let partner = (1 - self.rank) as i32;
+            // SAFETY: Thread-local NCCL group closed unconditionally below.
+            nccl::check_nccl(unsafe { nccl::ncclGroupStart() }, "ncclGroupStart")?;
+            let sr = (|| -> Result<()> {
+                nccl::check_nccl(
+                    // SAFETY: `comm` is locked, `fp8_send_buf` covers `total_wire_bytes`, `stream` is live.
+                    unsafe {
+                        nccl::ncclSend(
+                            self.fp8_send_buf as *const c_void,
+                            layout.total_wire_bytes,
+                            NcclDataType::Uint8,
+                            partner,
+                            comm.as_raw(),
+                            stream,
+                        )
+                    },
+                    "ncclSend (fp8_wire)",
+                )?;
+                nccl::check_nccl(
+                    // SAFETY: `comm` is locked, `fp8_recv_buf` covers `total_wire_bytes`, `stream` is live.
+                    unsafe {
+                        nccl::ncclRecv(
+                            self.fp8_recv_buf as *mut c_void,
+                            layout.total_wire_bytes,
+                            NcclDataType::Uint8,
+                            partner,
+                            comm.as_raw(),
+                            stream,
+                        )
+                    },
+                    "ncclRecv (fp8_wire)",
+                )
+            })();
+            // SAFETY: Balances `ncclGroupStart()`.
+            let end_res = nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd");
+            sr.and(end_res)?;
+            (1, -1)
+        } else {
+            // SAFETY: `comm` is locked, `fp8_send_buf` holds `total_wire_bytes`,
+            // `fp8_recv_buf` holds `world_size * total_wire_bytes`, and `stream` is live.
+            let res = unsafe {
+                nccl::ncclAllGather(
+                    self.fp8_send_buf as *const c_void,
+                    self.fp8_recv_buf as *mut c_void,
+                    layout.total_wire_bytes,
+                    NcclDataType::Uint8,
+                    comm.as_raw(),
+                    stream,
+                )
+            };
+            nccl::check_nccl(res, "ncclAllGather (fp8_wire)")?;
+            (i32::try_from(self.world_size)?, i32::try_from(self.rank)?)
+        };
+        self.check_async_error(comm);
+
+        // 3. Dequantize peer packet(s) and accumulate into local BF16 `ptr` in FP32.
+        let threads: u32 = 256;
+        let blocks: u32 = u32::try_from(layout.elem_count)?.div_ceil(threads);
+        let mut p_dst = ptr;
+        let mut p_pkts = self.fp8_recv_buf;
+        let mut p_cnt = i32::try_from(layout.elem_count)?;
+        let mut p_off = i32::try_from(layout.payload_offset)?;
+        let mut p_stride = i32::try_from(layout.total_wire_bytes)?;
+        let mut p_npkt = num_packets;
+        let mut p_skip = skip_idx;
+        let mut dq_params: [*mut c_void; 7] = [
+            &mut p_dst as *mut u64 as *mut c_void,
+            &mut p_pkts as *mut u64 as *mut c_void,
+            &mut p_cnt as *mut i32 as *mut c_void,
+            &mut p_off as *mut i32 as *mut c_void,
+            &mut p_stride as *mut i32 as *mut c_void,
+            &mut p_npkt as *mut i32 as *mut c_void,
+            &mut p_skip as *mut i32 as *mut c_void,
+        ];
+        // SAFETY: `dequant_kernel` is `fp8_wire_dequant_add_e4m3_to_bf16`, `dq_params` matches
+        // `(u64, u64, i32, i32, i32, i32, i32)`, and `self.fp8_recv_buf` is serialized by `self.comm`.
+        let d_status = unsafe {
+            cuLaunchKernel(
+                dequant_kernel,
+                blocks,
+                1,
+                1,
+                threads,
+                1,
+                1,
+                0,
+                stream,
+                dq_params.as_mut_ptr(),
+                ptr::null_mut(),
+            )
+        };
+        if d_status != 0 {
+            anyhow::bail!(
+                "cuLaunchKernel (fp8_wire_dequant_add_e4m3_to_bf16) failed: status {d_status}"
+            );
+        }
+        Ok(())
     }
 
     /// Returns `true` when BF16 `all_reduce` should take the 2-rank RoCE `send/recv`
@@ -1363,6 +1591,16 @@ impl Drop for NcclBackend {
             // SAFETY: `self.recv_buffer` was allocated via `cuMemAlloc_v2` in `NcclBackend::new`
             // and is freed once here during `Drop`.
             unsafe { cuMemFree_v2(self.recv_buffer) };
+        }
+        if self.fp8_send_buf != 0 {
+            // SAFETY: `self.fp8_send_buf` was allocated via `cuMemAlloc_v2` in `NcclBackend::new`
+            // and is freed once here during `Drop`.
+            unsafe { cuMemFree_v2(self.fp8_send_buf) };
+        }
+        if self.fp8_recv_buf != 0 {
+            // SAFETY: `self.fp8_recv_buf` was allocated via `cuMemAlloc_v2` in `NcclBackend::new`
+            // and is freed once here during `Drop`.
+            unsafe { cuMemFree_v2(self.fp8_recv_buf) };
         }
         // SAFETY: `NcclBackend` owns `compute_done_event`, `comm_done_event`,
         // and `comm_stream` and destroys each exactly once during Drop.

@@ -310,6 +310,11 @@ impl SplitAllReduceOps for NcclSplitAllReduceOps<'_> {
         let comm = self.comm.ok_or_else(|| {
             anyhow::anyhow!("NCCL communicator guard missing in launch_all_reduce")
         })?;
+        if self.backend.use_fp8_wire_allreduce(bytes) {
+            return self
+                .backend
+                .all_reduce_fp8_wire_locked(comm, ptr, bytes, comm_stream);
+        }
         if self.backend.use_roce_send_recv_allreduce(bytes) {
             return self
                 .backend
@@ -393,6 +398,9 @@ impl CommBackend for NcclBackend {
         }
         let comm_guard = self.comm.lock();
         let comm = Self::require_comm(&comm_guard, "all_reduce")?;
+        if self.use_fp8_wire_allreduce(bytes) {
+            return self.all_reduce_fp8_wire_locked(comm, ptr, bytes, self.legacy_stream);
+        }
         if self.use_roce_send_recv_allreduce(bytes) {
             return self.all_reduce_2rank_locked(comm, ptr, bytes, self.legacy_stream);
         }
@@ -522,6 +530,18 @@ impl CommBackend for NcclBackend {
                  (native ncclAllReduce active; locality={:?}, world_size={})",
                 self.locality,
                 self.world_size
+            );
+        }
+    }
+
+    fn set_fp8_wire_kernels(&self, quant_handle: u64, dequant_add_handle: u64) {
+        self.fp8_quant_kernel.store(quant_handle, Ordering::Relaxed);
+        self.fp8_dequant_add_kernel
+            .store(dequant_add_handle, Ordering::Relaxed);
+        if self.fp8_wire_enabled && self.world_size >= 2 {
+            tracing::info!(
+                "NCCL backend: FP8 E4M3 wire AllReduce kernels registered (world_size={})",
+                self.world_size,
             );
         }
     }
