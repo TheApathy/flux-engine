@@ -57,27 +57,38 @@ impl TransformerModel {
                 && !self.tokens_have_vision_pad(&seq.tokens)
                 && seq.hss_window_start() == 0
             {
-                let noncausal_spans = seq.rotary_positions.noncausal_spans();
-                let acquired = self.prefix_cache.insert_with_noncausal_spans(
-                    &seq.tokens,
-                    &seq.block_table,
-                    &seq.disk_block_ids,
-                    bs,
-                    seq.prompt_len,
-                    &noncausal_spans,
-                );
-                if self.config.is_qwen4_exp() && self.config.qwen4_qsa && seq.qwen4_qsa_required {
-                    self.prefix_cache
-                        .mark_blocks_qsa_populated(&seq.tokens, &seq.block_table, bs);
-                }
-                super::super::block_mgmt::cache_acquires_disk_refs(&acquired);
-                // Bump KV block ref_counts so the prefix cache "owns" a reference.
-                // This keeps blocks alive after free_sequence drops the sequence's ref.
-                // Eviction (return_evicted_block) releases these refs when nodes are removed.
-                let mut kv = self.kv_cache.lock();
                 let num_cached_blocks = (seq.tokens.len() / bs).min(seq.block_table.len());
-                for &block_idx in &seq.block_table[..num_cached_blocks] {
-                    kv.inc_ref(block_idx);
+                if num_cached_blocks > 0 {
+                    let full_tokens = &seq.tokens[..num_cached_blocks * bs];
+                    let full_table = &seq.block_table[..num_cached_blocks];
+                    let full_disk = if seq.disk_block_ids.len() >= num_cached_blocks {
+                        &seq.disk_block_ids[..num_cached_blocks]
+                    } else {
+                        &[][..]
+                    };
+                    let noncausal_spans = seq.rotary_positions.noncausal_spans();
+                    let acquired = self.prefix_cache.insert_with_noncausal_spans(
+                        full_tokens,
+                        full_table,
+                        full_disk,
+                        bs,
+                        seq.prompt_len.min(full_tokens.len()),
+                        &noncausal_spans,
+                    );
+                    if self.config.is_qwen4_exp() && self.config.qwen4_qsa && seq.qwen4_qsa_required
+                    {
+                        self.prefix_cache
+                            .mark_blocks_qsa_populated(full_tokens, full_table, bs);
+                    }
+                    super::super::block_mgmt::cache_acquires_disk_refs(&acquired);
+                    // Bump KV block ref_counts ONLY for blocks newly adopted by the
+                    // prefix cache during this insert; blocks already owned by the
+                    // tree retain their existing cache refcount.
+                    let mut kv = self.kv_cache.lock();
+                    super::super::block_mgmt::cache_acquires_kv_refs(
+                        self.prefix_cache.as_ref(),
+                        &mut kv,
+                    );
                 }
             }
         }

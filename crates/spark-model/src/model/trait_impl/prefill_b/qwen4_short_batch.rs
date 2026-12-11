@@ -1702,19 +1702,41 @@ impl TransformerModel {
                 &noncausal_spans,
             );
             cache_acquires_disk_refs(&acquired);
+            super::super::super::super::block_mgmt::cache_acquires_kv_refs(
+                self.prefix_cache.as_ref(),
+                kv_cache,
+            );
             if let Some(old) = displaced {
                 self.ssm_snapshots.free(old);
             }
         } else {
-            let acquired = self.prefix_cache.insert_with_noncausal_spans(
-                tokens,
-                &seq.block_table,
-                &seq.disk_block_ids,
-                bs,
-                seq.cached_prefix_tokens,
-                &noncausal_spans,
-            );
-            cache_acquires_disk_refs(&acquired);
+            let full_blocks = if bs > 0 {
+                (tokens.len() / bs).min(seq.block_table.len())
+            } else {
+                0
+            };
+            if full_blocks > 0 {
+                let full_tokens = &tokens[..full_blocks * bs];
+                let full_table = &seq.block_table[..full_blocks];
+                let full_disk = if seq.disk_block_ids.len() >= full_blocks {
+                    &seq.disk_block_ids[..full_blocks]
+                } else {
+                    &[][..]
+                };
+                let acquired = self.prefix_cache.insert_with_noncausal_spans(
+                    full_tokens,
+                    full_table,
+                    full_disk,
+                    bs,
+                    seq.cached_prefix_tokens.min(full_tokens.len()),
+                    &noncausal_spans,
+                );
+                cache_acquires_disk_refs(&acquired);
+                super::super::super::super::block_mgmt::cache_acquires_kv_refs(
+                    self.prefix_cache.as_ref(),
+                    kv_cache,
+                );
+            }
         }
     }
 }

@@ -373,3 +373,25 @@ fn test_ssm_snapshot_overwrite_returns_displaced() {
     assert_eq!(m.ssm_snapshot_tokens, 16);
     tree.release(&tokens, 16);
 }
+
+#[test]
+fn test_newly_adopted_physical_blocks_tracks_exact_cache_ownership() {
+    let tree = RadixTree::new();
+    let p1: Vec<u32> = (0..32).collect();
+
+    // First insert adopts both physical blocks [10, 11].
+    tree.insert(&p1, &[10, 11], &[], 16, 0);
+    assert_eq!(tree.take_newly_adopted_physical_blocks(), vec![10, 11]);
+    // Drained queue is empty.
+    assert!(tree.take_newly_adopted_physical_blocks().is_empty());
+
+    // Re-inserting the same prefix with different sequence blocks [20, 21] does
+    // NOT adopt [20, 21] (existing tree nodes keep [10, 11]).
+    tree.insert(&p1, &[20, 21], &[], 16, 0);
+    assert!(tree.take_newly_adopted_physical_blocks().is_empty());
+
+    // Extending with a third full block adopts ONLY the new block [12].
+    let p2: Vec<u32> = (0..48).collect();
+    tree.insert(&p2, &[10, 11, 12], &[], 16, 32);
+    assert_eq!(tree.take_newly_adopted_physical_blocks(), vec![12]);
+}

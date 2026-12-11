@@ -613,6 +613,10 @@ impl PrefixCache for RadixTree {
         }
     }
 
+    fn take_newly_adopted_physical_blocks(&self) -> Vec<u32> {
+        self.inner.lock().take_newly_adopted_physical_blocks()
+    }
+
     fn evict_snapshot_lru(&self) -> Option<usize> {
         self.snapshot_index.lock().evict_lru()
     }

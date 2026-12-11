@@ -62,6 +62,21 @@ pub(crate) fn cache_acquires_disk_refs(newly_acquired: &[u32]) {
     }
 }
 
+/// Apply the physical KV-block refcount obligation reported by a
+/// `prefix_cache.insert*` call. Every physical block newly adopted by the
+/// prefix cache receives a dedicated `PagedKvCache` reference at insert time
+/// so aborting or freeing the inserting sequence never returns a cached block
+/// to the free pool while the radix tree still references it, and re-inserting
+/// an already-cached block never leaks extra references.
+pub(crate) fn cache_acquires_kv_refs(
+    prefix_cache: &dyn spark_runtime::prefix_cache::PrefixCache,
+    kv_cache: &mut PagedKvCache,
+) {
+    for block_idx in prefix_cache.take_newly_adopted_physical_blocks() {
+        kv_cache.inc_ref(block_idx);
+    }
+}
+
 /// Phase 6.1.e: bump disk-side refcounts for blocks reused from a prefix-cache
 /// hit, and push the disk_block_ids onto the sequence's history. The cache's
 /// own ref keeps these slots alive across eviction; we add the seq's ref so

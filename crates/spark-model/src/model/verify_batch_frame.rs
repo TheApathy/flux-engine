@@ -143,6 +143,60 @@ impl TransformerModel {
                 rows: k_s,
             })
             .collect();
+        // Prepare and validate every writable KV block BEFORE acquiring the
+        // cohort reservation so a shared/aliased writable block or pool error
+        // fails cleanly without installing un-bound lane tickets.
+        let mut per_seq_blocks: Vec<Vec<u32>> = Vec::with_capacity(seqs.len());
+        {
+            let mut kv = self.kv_cache.lock();
+            ensure!(
+                kv.config().cache_blocks_per_seq.is_none(),
+                "native K5 batch ownership requires resident non-HSS KV"
+            );
+            let block_size = kv.block_size();
+            ensure!(block_size > 0, "native K5 batch has zero KV block size");
+            for (seq, &k_s) in seqs.iter_mut().zip(ks.iter()) {
+                let last = seq
+                    .seq_len
+                    .checked_add(k_s - 1)
+                    .context("batch KV lookahead overflow")?;
+                for block in seq.seq_len / block_size..=last / block_size {
+                    ensure_blocks_through_decode(
+                        seq,
+                        block,
+                        &mut kv,
+                        self.prefix_cache.as_ref(),
+                        self.gpu.as_ref(),
+                        self.gpu.default_stream(),
+                    )?;
+                }
+            }
+            let mut cohort_writable = std::collections::HashSet::with_capacity(seqs.len() * 2);
+            for (seq, &k_s) in seqs.iter().zip(ks.iter()) {
+                let last = seq
+                    .seq_len
+                    .checked_add(k_s - 1)
+                    .context("batch KV range overflow")?;
+                let mut blocks = Vec::new();
+                for logical in seq.seq_len / block_size..=last / block_size {
+                    let &physical = seq
+                        .block_table
+                        .get(logical)
+                        .context("batch writable KV block is absent")?;
+                    ensure!(
+                        (physical as usize) < kv.num_blocks() && kv.ref_count(physical) == 1,
+                        "batch writable KV block is outside its pool or shared"
+                    );
+                    ensure!(!blocks.contains(&physical), "batch logical KV blocks alias");
+                    ensure!(
+                        cohort_writable.insert(physical),
+                        "batch rows alias a writable physical KV block"
+                    );
+                    blocks.push(physical);
+                }
+                per_seq_blocks.push(blocks);
+            }
+        }
         let (reservation, tickets) = {
             let mut shared = self.verify_transactions.lock();
             self.verify_batch_transactions
@@ -162,47 +216,13 @@ impl TransformerModel {
             seq.verify_frame = Some(Frame::new_batch(ticket));
         }
         let mut bindings = Vec::with_capacity(seqs.len());
-        let mut kv = self.kv_cache.lock();
-        ensure!(
-            kv.config().cache_blocks_per_seq.is_none(),
-            "native K5 batch ownership requires resident non-HSS KV"
-        );
-        let block_size = kv.block_size();
-        ensure!(block_size > 0, "native K5 batch has zero KV block size");
-        for (seq, &k_s) in seqs.iter_mut().zip(ks.iter()) {
-            let last = seq
-                .seq_len
-                .checked_add(k_s - 1)
-                .context("batch KV lookahead overflow")?;
-            for block in seq.seq_len / block_size..=last / block_size {
-                ensure_blocks_through_decode(
-                    seq,
-                    block,
-                    &mut kv,
-                    self.prefix_cache.as_ref(),
-                    self.gpu.as_ref(),
-                    self.gpu.default_stream(),
-                )?;
-            }
-        }
-        for ((seq, &ticket), &k_s) in seqs.iter().zip(&tickets).zip(ks.iter()) {
-            let last = seq
-                .seq_len
-                .checked_add(k_s - 1)
-                .context("batch KV range overflow")?;
-            let mut blocks = Vec::new();
-            for logical in seq.seq_len / block_size..=last / block_size {
-                let &physical = seq
-                    .block_table
-                    .get(logical)
-                    .context("batch writable KV block is absent")?;
-                ensure!(
-                    (physical as usize) < kv.num_blocks() && kv.ref_count(physical) == 1,
-                    "batch writable KV block is outside its pool or shared"
-                );
-                ensure!(!blocks.contains(&physical), "batch logical KV blocks alias");
-                blocks.push(physical);
-            }
+        let kv = self.kv_cache.lock();
+        for (((seq, &ticket), &k_s), blocks) in seqs
+            .iter()
+            .zip(&tickets)
+            .zip(ks.iter())
+            .zip(per_seq_blocks.iter())
+        {
             let mut ranges = self.batch_recurrent_ranges(seq, k_s)?;
             for layer in 0..kv.num_layers() {
                 ensure!(
@@ -228,7 +248,7 @@ impl TransformerModel {
                         .num_blocks()
                         .checked_mul(stride)
                         .context("batch KV allocation overflow")?;
-                    for &block in &blocks {
+                    for &block in blocks {
                         let actual = if key {
                             kv.k_cache_ptr(layer, block)
                         } else {
@@ -250,7 +270,7 @@ impl TransformerModel {
                     self.gpu.as_ref(),
                     &kv,
                     &self.config,
-                    &blocks,
+                    blocks,
                 )? {
                     ranges.push(range(base, bytes, span, span_bytes));
                 }
@@ -285,7 +305,12 @@ impl TransformerModel {
             .lock()
             .bind(&mut shared, reservation, &bindings)
             .map_err(|error| {
-                super::verify_frame::protocol_error("batch address binding failed", error)
+                // `BatchTransactions::bind` validates geometry/disjointness
+                // before any GPU work runs and leaves the reservation intact
+                // without poisoning the ledger unless it was already poisoned.
+                // Treat non-poisoned bind rejections as admission errors so
+                // cohort cleanup can cancel cleanly without wedging `/health`.
+                super::verify_frame::admission_error("batch address binding failed", error)
             })?;
         if std::env::var("ATLAS_QWEN4_BATCHED_K5_LOG").ok().as_deref() == Some("1") {
             tracing::info!(
@@ -875,10 +900,14 @@ impl TransformerModel {
     }
 
     pub(super) fn abort_owned_verify_batch(&self, seqs: &mut [&mut SequenceState]) -> Result<()> {
-        let lane = seqs
+        let Some(lane) = seqs
             .iter()
             .find_map(|seq| seq.verify_frame.and_then(Frame::batch))
-            .context("batch cleanup has no cohort lane")?;
+        else {
+            // Pre-reserve admission errors return before installing any batch
+            // lane ticket; nothing is reserved to cancel.
+            return Ok(());
+        };
         let mut shared = self.verify_transactions.lock();
         let mut batch = self.verify_batch_transactions.lock();
         let result = batch.cleanup_all(&mut shared, lane.reservation(), |ticket, state| {
