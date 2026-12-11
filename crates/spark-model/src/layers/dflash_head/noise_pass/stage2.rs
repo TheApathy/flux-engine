@@ -713,15 +713,27 @@ impl BlockDiffusionDraftHead {
             .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size) as u32);
         match lm_head_path {
             LmHeadPath::Nvfp4 => {
-                self.launch_nvfp4_lm_head(
-                    gpu,
-                    norm_noise,
-                    self.scratch.logits,
-                    gamma_eff as u32,
-                    lm_vocab,
-                    h,
-                    stream,
-                )?;
+                if let Some(hot) = hot_lm_head {
+                    self.launch_hot_vocab_nvfp4_lm_head(
+                        gpu,
+                        norm_noise,
+                        self.scratch.logits,
+                        gamma_eff,
+                        &hot,
+                        h,
+                        stream,
+                    )?;
+                } else {
+                    self.launch_nvfp4_lm_head(
+                        gpu,
+                        norm_noise,
+                        self.scratch.logits,
+                        gamma_eff as u32,
+                        lm_vocab,
+                        h,
+                        stream,
+                    )?;
+                }
             }
             LmHeadPath::Fp8 => {
                 let fp8 = self

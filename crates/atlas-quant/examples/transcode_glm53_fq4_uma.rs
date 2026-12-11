@@ -4,7 +4,7 @@
 //! for `100%-in-UMA` Zero-Pruning (`288/288` experts = `0%` pruning) `GLM-5.3-Flash` (`320B`)
 //! on 1x NVIDIA DGX Spark (`119.7 GiB` UMA).
 //!
-//! Transcodes `/home/flocka/models/GLM-5.3-Flash-FQ4/fq4-k288/layers/layer-{03..44}.safetensors`
+//! Transcodes `/models/GLM-5.3-Flash-FQ4/fq4-k288/layers/layer-{03..44}.safetensors`
 //! locally on GPU (`~1s/layer`, `0` HuggingFace downloads, `~2 GB` peak temporary disk) from
 //! `3.000 bpw` (`107 GiB`) down to `--target-bpw` (default `2.20 bpw` = `~77.7 GiB` across all
 //! `42 × 288 = 12,096` routed experts), preserving the exact `fq4_dfloat4_moe_sm121` binary ABI
@@ -768,7 +768,7 @@ fn calibrate_rdo_pareto(w1: &UnpackedProj, target_bpw: f64, vp_blend: f32) -> Re
 }
 
 fn main() -> Result<()> {
-    let mut model_dir = PathBuf::from("/home/flocka/models/GLM-5.3-Flash-FQ4");
+    let mut model_dir = PathBuf::from("/models/GLM-5.3-Flash-FQ4");
     let mut target_bpw = 2.04f64; // ~72.3 GiB across 42 MoE layers -> 100% resident inside 91 GiB MemAvailable!
     let mut k_div_override: Option<f32> = None;
     let mut lam_override: Option<f32> = None;

@@ -4,7 +4,7 @@
 //! A 2048-token prefill selects 16 rows per token = 32,768 rows.
 
 use anyhow::{Context, Result, ensure};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use spark_storage::ple_offload::PleOffloadReader;
 use std::path::Path;
 use std::time::{Duration, Instant};

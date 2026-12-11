@@ -544,6 +544,10 @@ pub struct Qwen3SsmLayer {
     // Pre-dequanted FP8 weights for zero-overhead prefill GEMMs
     qkvz_fp8: Option<DevicePtr>,
     out_proj_fp8: Option<DevicePtr>,
+    // Zero-copy native checkpoint scalar-FP8 (E4M3 weight, F32 scale) prefill pointers
+    qkv_fp8_scaled: Option<(DevicePtr, DevicePtr)>,
+    z_fp8_scaled: Option<(DevicePtr, DevicePtr)>,
+    out_proj_fp8_scaled: Option<(DevicePtr, DevicePtr)>,
     fp8_gemm_k: KernelHandle,
     fp8_gemm_t_m128_k: KernelHandle, // M128: halves B re-reads for out_proj at ISL > 128
     pub(crate) loop_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::SsmPassLora>>>,

@@ -12,6 +12,7 @@ const FOUR: &[&str] = &["4"];
 const EIGHT: &[&str] = &["8"];
 const THIRTY_ONE: &[&str] = &["31"];
 const QUANT_MODES: &[&str] = &["bf16", "fp8", "nvfp4"];
+const GRAMMAR_MODES: &[&str] = &["gate", "verify"];
 const UNSET: &[&str] = &[];
 
 const fn rule(
@@ -44,6 +45,7 @@ pub(super) const RELEASE_ENVIRONMENT_RULES: &[EnvironmentRule] = &[
     rule("ATLAS_DFLASH_ASYNC_PROBE", UNSET),
     rule("ATLAS_DFLASH_ATTN_KGAMMA", ONE),
     rule("ATLAS_DFLASH_ATTN_KGAMMA_DISABLE_O", UNSET),
+    rule("ATLAS_DFLASH_BATCHED_DRAFT_CAP", UNSET),
     rule("ATLAS_DFLASH_BATCHED_QKV", ZERO_OR_ONE),
     rule("ATLAS_DFLASH_BATCHED_VERIFY", ZERO_OR_ONE),
     rule("ATLAS_DFLASH_BATCHED_VERIFY_GRAPH", ZERO_OR_ONE),
@@ -94,7 +96,7 @@ pub(super) const RELEASE_ENVIRONMENT_RULES: &[EnvironmentRule] = &[
     rule("ATLAS_DFLASH_FREE_SLOTS", ZERO),
     rule("ATLAS_DFLASH_FREE_SLOTS_TAIL", FOUR),
     rule("ATLAS_DFLASH_FUSED", ZERO),
-    rule("ATLAS_DFLASH_GRAMMAR_MODE", UNSET),
+    rule("ATLAS_DFLASH_GRAMMAR_MODE", GRAMMAR_MODES),
     rule("ATLAS_DFLASH_HF_OVERRIDE", UNSET),
     rule("ATLAS_DFLASH_HONOR_IS_CAUSAL", ONE),
     rule("ATLAS_DFLASH_K16_ACCEPTANCE_FIXTURE", UNSET),
@@ -121,6 +123,7 @@ pub(super) const RELEASE_ENVIRONMENT_RULES: &[EnvironmentRule] = &[
     // non-release experimental profiles, but release-flat pins it OFF.
     rule("ATLAS_DFLASH_LM_HEAD_FP8", ZERO),
     rule("ATLAS_DFLASH_LM_HEAD_NVFP4", ONE),
+    rule("ATLAS_DFLASH_LM_HEAD_TC", UNSET),
     rule("ATLAS_DFLASH_MARGIN_GATE", UNSET),
     rule("ATLAS_DFLASH_MARKOV", UNSET),
     rule("ATLAS_DFLASH_MASK_OVERRIDE", UNSET),
@@ -176,10 +179,12 @@ pub(super) const RELEASE_ENVIRONMENT_RULES: &[EnvironmentRule] = &[
     rule("ATLAS_DFLASH_TPS_ROUTER_MODE", UNSET),
     rule("ATLAS_DFLASH_TPS_ROUTER_PROBE_INTERVAL", UNSET),
     rule("ATLAS_DFLASH_TPS_ROUTER_WIDTHS", UNSET),
+    rule("ATLAS_DFLASH_TREE_BUDGET", UNSET),
     rule("ATLAS_DFLASH_TREE_COMMIT", ZERO),
     rule("ATLAS_DFLASH_TYPICAL_ACCEPT", UNSET),
     rule("ATLAS_DFLASH_TYPICAL_ALPHA", UNSET),
     rule("ATLAS_DFLASH_VERIFY_VIA_K2", UNSET),
+    rule("ATLAS_DFLASH_WEAVER_TREE", UNSET),
     rule("ATLAS_DFLASH_ZERO_LATE_LAYERS", UNSET),
     rule("ATLAS_RETRIEVAL_LMAX", UNSET),
     rule("ATLAS_RETRIEVAL_LMIN", UNSET),

@@ -121,7 +121,7 @@ fn cosine_and_sqnr(a: &[f32], b: &[f32]) -> (f64, f64) {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let model_dir = Path::new("/home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
+    let model_dir = Path::new("/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
     let mut l0_shard = model_dir.join("fq4-k384/layers/layer-00.safetensors");
     let mut fmt_id = "dsv41-fq4-df4-k384".to_string();
     let mut dump_path: Option<String> = None;

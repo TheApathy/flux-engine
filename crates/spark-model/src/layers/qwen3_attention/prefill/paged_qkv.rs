@@ -120,6 +120,38 @@ impl Qwen3AttentionLayer {
         {
             return Ok(());
         }
+        // Native checkpoint scalar-FP8 shared-quant Q/K/V (zero double-quantization).
+        if !dual_kv
+            && !self.k_eq_v
+            && self.q_fp8w_t.is_none()
+            && self.k_fp8w_t.is_none()
+            && self.v_fp8w_t.is_none()
+            && self.q_weight.as_ref().and_then(|w| w.as_fp8()).is_none()
+            && self.k_weight.as_ref().and_then(|w| w.as_fp8()).is_none()
+            && self.v_weight.as_ref().and_then(|w| w.as_fp8()).is_none()
+            && let (Some((q_w, q_s)), Some((k_w, k_s)), Some((v_w, v_s))) =
+                (self.q_fp8_scaled, self.k_fp8_scaled, self.v_fp8_scaled)
+            && ops::try_tensor_fp8_prefill_proj_qkv_scaled(
+                ctx.gpu,
+                normed,
+                q_w,
+                q_s,
+                k_w,
+                k_s,
+                v_w,
+                v_s,
+                qg_out,
+                k_contiguous,
+                v_contiguous,
+                n,
+                q_proj_dim as u32,
+                nkv * hd,
+                h,
+                stream,
+            )?
+        {
+            return Ok(());
+        }
         // Opt-in scalar Tensor-FP8 shared-quant Q/K/V (`ATLAS_TENSOR_FP8_PREFILL=1`
         // or `ATLAS_GB10_FAST_PREFILL=1`) for pre-dequanted uniform-scale E4M3
         // weights (explicitly excludes native 128x128 block-scaled FP8 weights).

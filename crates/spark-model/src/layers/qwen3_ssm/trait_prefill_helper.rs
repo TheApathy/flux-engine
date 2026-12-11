@@ -437,6 +437,21 @@ impl Qwen3SsmLayer {
         let k = u32::try_from(config.hidden_size)
             .context("SSM hidden dimension does not fit the CUDA kernel ABI")?;
 
+        if self.qkv_fp8_scaled.is_some()
+            && self.z_fp8_scaled.is_some()
+            && ops::tensor_fp8_prefill_policy().is_ok_and(|p| p.is_enabled())
+        {
+            static SKIPPED_NATIVE: std::sync::Once = std::sync::Once::new();
+            SKIPPED_NATIVE.call_once(|| {
+                tracing::info!(
+                    n,
+                    k,
+                    "Native scalar-FP8 SSM prefill active: skipping eager SSM QKVZ e4m3 cache"
+                );
+            });
+            return Ok(());
+        }
+
         if crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_can_replace_fp8(
             gpu,
             self.qkvz_nvfp4.as_ref(),
@@ -563,6 +578,24 @@ impl Qwen3SsmLayer {
             )?
         {
             return Ok(());
+        }
+        // Zero-copy native checkpoint scalar-FP8 pair (`in_proj_qkv` + `in_proj_z`)
+        // with distinct per-tensor F32 scales and shared BF16->FP8 activation quant.
+        if self.qkvz_fp8w.is_none()
+            && self.sequential_qkvz
+            && let (Some((qkv_w, qkv_s)), Some((z_w, z_s))) =
+                (self.qkv_fp8_scaled, self.z_fp8_scaled)
+        {
+            let qkv_n = ctx.config.ssm_qkv_size() as u32;
+            let z_n = ctx.config.ssm_z_size() as u32;
+            if qkv_n + z_n == n
+                && ops::try_tensor_fp8_prefill_proj_pair_strided_scaled(
+                    ctx.gpu, normed, qkv_w, qkv_s, z_w, z_s, proj_dst, k, qkv_n, z_n, h,
+                    "ssm_qkvz", stream,
+                )?
+            {
+                return Ok(());
+            }
         }
         // Opt-in scalar Tensor-FP8 prefill (`ATLAS_TENSOR_FP8_PREFILL=1` or
         // `ATLAS_GB10_FAST_PREFILL=1`) when a prepared uniform-scale E4M3 weight
@@ -771,6 +804,22 @@ impl Qwen3SsmLayer {
                 ctx.gpu,
                 normed_out_buf,
                 &self.ssm.out_proj,
+                out_proj_buf,
+                k,
+                h as u32,
+                value_dim as u32,
+                "ssm_out_proj",
+                stream,
+            )?
+        {
+            Ok(())
+        } else if self.out_proj_fp8w.is_none()
+            && let Some((out_w, out_s)) = self.out_proj_fp8_scaled
+            && ops::try_tensor_fp8_prefill_proj_single_scaled(
+                ctx.gpu,
+                normed_out_buf,
+                out_w,
+                out_s,
                 out_proj_buf,
                 k,
                 h as u32,

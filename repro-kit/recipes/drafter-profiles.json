@@ -126,6 +126,15 @@
       "qualified": true,
       "launcher_default": true,
       "capture_mode": "qwen4_layer_attn_hc"
+    },
+    {
+      "target_model": "qwen4-35b-a3b",
+      "name": "aldrise-q4-dspark16",
+      "kind": "dflash2",
+      "admission": "exact",
+      "qualified": true,
+      "launcher_default": false,
+      "capture_mode": "qwen4_layer_attn_hc"
     }
   ]
 }

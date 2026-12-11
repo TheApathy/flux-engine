@@ -641,6 +641,9 @@ impl Model for TransformerModel {
     fn qwen4_batched_k5_armed(&self) -> bool {
         self.qwen4_cross_seq_staging.is_some() && self.loop_runtime.is_none()
     }
+    fn has_qwen4_qsa(&self) -> bool {
+        self.config.is_qwen4_exp() && self.config.qwen4_qsa
+    }
     fn save_hidden_for_mtp_sequence_in_frame(
         &self,
         row_base: usize,

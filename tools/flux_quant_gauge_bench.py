@@ -381,8 +381,8 @@ def load_moe_layer_cpu(
 ) -> MoeLayerSlice:
     reader = SafetensorsSliceReader()
     direct_sfs = sorted(requested_dir.glob("*.safetensors")) if requested_dir.exists() else []
-    fallback_fp8 = Path("/home/flocka/models/Qwen4-35B-A3B-FP8")
-    fallback_dflash = Path("/home/flocka/models/Qwen4-35B-A3B-DFlash2/model.safetensors")
+    fallback_fp8 = Path("/models/Qwen4-35B-A3B-FP8")
+    fallback_dflash = Path("/models/Qwen4-35B-A3B-DFlash2/model.safetensors")
 
     if direct_sfs:
         model_dir = requested_dir
@@ -1081,7 +1081,7 @@ def main() -> None:
     parser.add_argument(
         "--model-dir",
         type=Path,
-        default=Path("/home/flocka/models/HauhauCS-Qwen3.6-BF16"),
+        default=Path("/models/HauhauCS-Qwen3.6-BF16"),
         help="Path to BF16/FP8 MoE safetensors checkpoint directory",
     )
     parser.add_argument("--layer", type=int, default=12, help="MoE layer index to benchmark")

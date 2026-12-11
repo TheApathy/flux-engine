@@ -670,8 +670,7 @@ fn main() -> Result<()> {
     let mut vp_blend = 0.75f32;
     let mut tile_k = 1024usize;
     let mut keep_cache = false;
-    let mut out_dir =
-        PathBuf::from("/home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K/fq4-k384");
+    let mut out_dir = PathBuf::from("/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K/fq4-k384");
     let cache_dir = PathBuf::from("/tmp/dsv41_shard_cache");
 
     let args: Vec<String> = std::env::args().skip(1).collect();

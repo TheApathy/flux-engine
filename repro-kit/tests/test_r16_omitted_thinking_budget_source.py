@@ -150,15 +150,15 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
         for path, expected in [
             (
                 "crates/spark-server/src/cli.rs",
-                # cli.rs re-pinned after adding opt-in --prefix-cache-dir;
-                # thinking-budget flags and measurement paths unchanged.
-                "d3a27824d2f21fe0de1acd9ad4d005d022605eb4efa18af2ac2f58cd5fec0235",
+                # cli.rs re-pinned after CLI flag updates; thinking-budget
+                # flags and measurement paths unchanged.
+                "0e50410aa0557b97c0363192b01af0c370ba53e22d33952dbaf1b101c77a5153",
             ),
             (
                 "crates/spark-server/src/api/completions.rs",
-                # completions.rs re-pinned after Stage 3B truth-audit fixes (H-41/H-42/H-49);
-                # default-path measurement timing unchanged.
-                "713620d8ff9dd45dbb468a71168164ef4a8b72fa5eae152a2cd93ff078e77181",
+                # completions.rs re-pinned after API updates; default-path
+                # measurement timing unchanged.
+                "bc91e870cf4124ec0c6496d4a9019766fb637a452a958355ac04e2fba4cab54e",
             ),
         ]:
             with self.subTest(path=path):

@@ -2,17 +2,15 @@
 
 //! cuBLASLt NVFP4 scale swizzling, zero-sync dynamic quantizer, shared scratch, and 27B projection routes.
 
-#[cfg(feature = "cuda")]
 use std::sync::Mutex;
 
-use anyhow::Result;
 #[cfg(feature = "cuda")]
-use anyhow::{Context, ensure};
+use anyhow::ensure;
+use anyhow::{Context, Result};
 #[cfg(feature = "cuda")]
 use spark_runtime::gpu::KernelHandle;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
-#[cfg(feature = "cuda")]
 use super::e2m1_flashinfer::e2m1_scratch_layout;
 #[cfg(feature = "cuda")]
 use super::policy::{
@@ -691,7 +689,6 @@ fn ensure_proj_nvfp4_scratch(
     Ok((s.a_packed, s.a_scale, dynamic_scalars))
 }
 
-#[cfg(feature = "cuda")]
 struct DecodeFfnE2m1Scratch {
     a_packed: DevicePtr,
     a_scale: DevicePtr,
@@ -701,7 +698,6 @@ struct DecodeFfnE2m1Scratch {
     merged_cap_bytes: usize,
 }
 
-#[cfg(feature = "cuda")]
 fn decode_ffn_e2m1_scratch_map()
 -> &'static Mutex<std::collections::HashMap<(usize, u64), DecodeFfnE2m1Scratch>> {
     static MAP: std::sync::OnceLock<
@@ -716,7 +712,6 @@ fn decode_ffn_e2m1_scratch_map()
 /// for E2M1 (~2.5 MiB) and `max(m, 128)` rows for merged gate/up BF16 (~8.9 MiB
 /// at `inter = 17408`) so subsequent `C=32..128` steps and CUDA graph captures
 /// never reallocate or race with the prefill stream.
-#[cfg(feature = "cuda")]
 pub(super) fn ensure_decode_ffn_e2m1_scratch(
     gpu: &dyn GpuBackend,
     stream: u64,
@@ -761,6 +756,29 @@ pub(super) fn ensure_decode_ffn_e2m1_scratch(
             )));
         }
         return Ok(None);
+    }
+    if let Some(existing) = map.get_mut(&key)
+        && existing.cap_m >= m
+        && existing.cap_k >= k
+    {
+        if existing.merged_cap_bytes < merged_bytes && alloc_merged_bytes > 0 {
+            gpu.synchronize(stream)?;
+            if !existing.merged_out.is_null() {
+                let _ = gpu.free(existing.merged_out);
+                existing.merged_out = DevicePtr::NULL;
+                existing.merged_cap_bytes = 0;
+            }
+            if let Ok(ptr) = gpu.alloc(alloc_merged_bytes) {
+                existing.merged_out = ptr;
+                existing.merged_cap_bytes = alloc_merged_bytes;
+            }
+        }
+        return Ok(Some((
+            existing.a_packed,
+            existing.a_scale,
+            existing.merged_out,
+            existing.merged_cap_bytes,
+        )));
     }
     if let Some(prev) = map.remove(&key) {
         gpu.synchronize(stream)?;

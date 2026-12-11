@@ -1709,10 +1709,7 @@ impl BlockDiffusionDraftHead {
             return Ok(None);
         };
         let gamma_eff = budget.flat;
-        if gamma_eff == 0
-            || gamma_eff > self.gamma
-            || super::retrieval::RetrievalConfig::from_env(gamma_eff).is_some()
-        {
+        if gamma_eff == 0 || gamma_eff > self.gamma {
             return Ok(None);
         }
         let row_layout = DraftRowLayout::for_family(self.checkpoint_family, gamma_eff);
@@ -2503,6 +2500,7 @@ impl BlockDiffusionDraftHead {
                 dstate.draft_budget = Some(budget);
                 dstate.last_num_drafted = gamma_eff;
                 dstate.first_propose_done = true;
+                dstate.retr_used_last = false;
                 dstate.pending_tree_payload = None;
                 dstate.pending_sampled_proposal = None;
                 dstate.active_sampling_request = None;
@@ -2558,6 +2556,7 @@ impl BlockDiffusionDraftHead {
             dstate.draft_budget = Some(budget);
             dstate.last_num_drafted = chain.len();
             dstate.first_propose_done = true;
+            dstate.retr_used_last = false;
             dstate.pending_tree_payload = None;
             dstate.pending_sampled_proposal = None;
             dstate.active_sampling_request = None;

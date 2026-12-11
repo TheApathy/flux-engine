@@ -41,9 +41,11 @@ pub(crate) use cublaslt_proj::{
 pub use e2m1_flashinfer::SharedE2m1Scratch;
 pub use fused_rmsnorm::PreparedRmsNormNvfp4;
 pub use layer::{DenseFfnLayer, DenseFfnWeights, DenseFfnWeightsBf16, FfnActivation};
-pub(crate) use policy::{CUBLASLT_NVFP4_MIN_M, prefill_fuse_absmax_enabled};
+pub(crate) use policy::{
+    CUBLASLT_NVFP4_MIN_M, prefill_fuse_absmax_enabled, proj_27b_cublaslt_nvfp4_enabled,
+};
 pub(crate) use sm120_coalesced::{
-    sm120_coalesced_max_m, try_coalesced_nvfp4_sm120_small_m,
+    sm120_coalesced_m16_active_for_sm, sm120_coalesced_max_m, try_coalesced_nvfp4_sm120_small_m,
     try_coalesced_nvfp4_sm120_small_m_gateup_silu, warm_coalesced_nvfp4_sm120_kernels,
 };
 

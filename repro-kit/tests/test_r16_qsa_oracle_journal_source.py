@@ -233,7 +233,7 @@ class QsaOracleJournalSourceTests(unittest.TestCase):
     def test_route_selector_does_not_enable_unqualified_batching(self):
         route = compact(body(self.verify, "fn qwen4_verify_layer_route("))
         self.assertIn("4ifk5_hybrid_enabled&&k4_hybrid_enabled=>", route)
-        self.assertIn("4|6..=9ifk5_hybrid_enabled&&all_k_hybrid_enabled=>", route)
+        self.assertIn("4|6..=crate::layers::QWEN4_HYBRID_MAX_ROWSifk5_hybrid_enabled&&all_k_hybrid_enabled=>", route)
         self.assertIn("_=>Qwen4VerifyLayerRoute::RowSerialOracle", route)
 
     def test_removed_or_unguarded_hook_is_rejected(self):

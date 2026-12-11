@@ -397,6 +397,26 @@ fn store() -> &'static Mutex<Store> {
     STORE.get_or_init(|| Mutex::new(Store::default()))
 }
 
+/// Optional minimum draft-width floor (`ATLAS_DFLASH2_ADAPTIVE_GAMMA_MIN_WIDTH`)
+/// preventing dense models from downshifting into sub-`K=8` tiers that save
+/// zero weight bandwidth while discarding accepted drafts.
+fn min_width_floor() -> usize {
+    #[cfg(not(test))]
+    {
+        static FLOOR: OnceLock<usize> = OnceLock::new();
+        *FLOOR.get_or_init(|| {
+            std::env::var("ATLAS_DFLASH2_ADAPTIVE_GAMMA_MIN_WIDTH")
+                .ok()
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0)
+        })
+    }
+    #[cfg(test)]
+    {
+        0
+    }
+}
+
 /// Verify width for `seq_key`'s next frame of `proposed` drafts.
 ///
 /// Returns `proposed` unchanged when the downshift is disabled, the route is
@@ -408,7 +428,12 @@ pub(super) fn frame_width(seq_key: u64, proposed: usize, route: FrameRoute) -> u
     }
     let mut guard = store().lock();
     let (controller, max_proposed) = guard.touch_or_insert(seq_key, proposed);
-    let cfg = GammaDownshiftConfig::for_max_proposed(max_proposed);
+    let mut cfg = GammaDownshiftConfig::for_max_proposed(max_proposed);
+    let floor = min_width_floor();
+    if floor > 0 {
+        cfg.mid_width = cfg.mid_width.max(floor);
+        cfg.deep_width = cfg.deep_width.max(floor);
+    }
     if proposed <= cfg.mid_width {
         return proposed;
     }

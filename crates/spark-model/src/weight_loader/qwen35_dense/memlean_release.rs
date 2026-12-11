@@ -155,12 +155,14 @@ impl DenseLean {
         layer_prefix: &str,
         layer: &mut Qwen3SsmLayer,
         qkvz_bf16_bytes: usize,
+        keep_fp8_sources: bool,
         gpu: &dyn GpuBackend,
         stream: u64,
         released: &mut ReleasedBytes,
     ) -> Result<()> {
         let release_qkvz = self.plan.ssm_bf16_qkvz && !self.gdn_bf16_forced;
-        if !release_qkvz && !self.plan.fp8_sources {
+        let release_fp8 = self.plan.fp8_sources && !keep_fp8_sources;
+        if !release_qkvz && !release_fp8 {
             return Ok(());
         }
         gpu.synchronize(stream)?;
@@ -168,7 +170,7 @@ impl DenseLean {
             gpu.free(ptr)?;
             released.bf16_qkvz += qkvz_bf16_bytes;
         }
-        if self.plan.fp8_sources {
+        if release_fp8 {
             for name in SSM_CONVERTED {
                 released.fp8_sources += release_converted_ssm_weight(
                     store,
@@ -185,11 +187,12 @@ impl DenseLean {
         &self,
         store: &WeightStore,
         attn_prefix: &str,
+        keep_fp8_sources: bool,
         gpu: &dyn GpuBackend,
         stream: u64,
         released: &mut ReleasedBytes,
     ) -> Result<()> {
-        if !self.plan.fp8_sources {
+        if !self.plan.fp8_sources || keep_fp8_sources {
             return Ok(());
         }
         gpu.synchronize(stream)?;
@@ -308,7 +311,7 @@ mod tests {
         )
         .unwrap();
         let mut released = ReleasedBytes::default();
-        lean.finish_attention_layer(&store, p, &gpu, 0, &mut released)
+        lean.finish_attention_layer(&store, p, false, &gpu, 0, &mut released)
             .unwrap();
         assert_eq!(released.fp8_sources, 4 * 128);
         assert_eq!(gpu.alloc_count(), 1);
@@ -323,7 +326,7 @@ mod tests {
         let store = store_of(&gpu, &[(q.as_str(), WeightDtype::FP8E4M3, 128)]);
         let lean = DenseLean::new(DenseLoadPlan::default(), false).unwrap();
         let mut released = ReleasedBytes::default();
-        lean.finish_attention_layer(&store, p, &gpu, 0, &mut released)
+        lean.finish_attention_layer(&store, p, false, &gpu, 0, &mut released)
             .unwrap();
         assert_eq!(released, ReleasedBytes::default());
         assert!(store.contains(&q));

@@ -7,8 +7,8 @@
 //! Usage:
 //! ```bash
 //! cargo run --release -p atlas-quant --example convert_qwen4_fq4 -- \
-//!     --fp8-dir /home/flocka/models/Qwen4-35B-A3B-FP8 \
-//!     --out /home/flocka/models/Qwen4-35B-A3B-FQ4-sidecar \
+//!     --fp8-dir /models/Qwen4-35B-A3B-FP8 \
+//!     --out /models/Qwen4-35B-A3B-FQ4-sidecar \
 //!     --layers 0..40
 //! ```
 //!
@@ -63,8 +63,8 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs> {
-    let mut fp8_dir = PathBuf::from("/home/flocka/models/Qwen4-35B-A3B-FP8");
-    let mut out_dir = PathBuf::from("/home/flocka/models/Qwen4-35B-A3B-FQ4-sidecar");
+    let mut fp8_dir = PathBuf::from("/models/Qwen4-35B-A3B-FP8");
+    let mut out_dir = PathBuf::from("/models/Qwen4-35B-A3B-FQ4-sidecar");
     let mut layer_start = 0usize;
     let mut layer_end = NUM_LAYERS;
     let mut threads = std::thread::available_parallelism()

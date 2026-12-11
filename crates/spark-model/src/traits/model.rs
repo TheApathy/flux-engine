@@ -955,6 +955,15 @@ pub trait Model: Send + Sync {
         false
     }
 
+    /// Whether this model actually uses Qwen4 QSA sparse attention side caches.
+    ///
+    /// Non-Qwen4 models always return `false` so long-context requests (`>= 2048`
+    /// tokens) never stamp `SequenceState::qwen4_qsa_required = true` and stay
+    /// eligible for cross-sequence batched DFlash verify.
+    fn has_qwen4_qsa(&self) -> bool {
+        false
+    }
+
     /// Sequence-owned native-MTP hidden handoff out of a cross-sequence
     /// verify frame: like `save_hidden_for_mtp_sequence(token_idx, ..)` with
     /// the sequence's rows starting at `row_base` of the target hidden arena.

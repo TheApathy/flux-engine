@@ -84,13 +84,34 @@ pub(super) fn batched_dflash_content_raw_argmax_eligible(
     !ctx.adaptive_sampling
         && fast_path_seq_eligible(a)
         && !a.inside_thinking
-        && !a.think_just_ended
         && !a.suppress_tool_call
         && !a.require_tool_call
         && a.output_tokens.len() >= a.min_tokens
         && a.grammar_state.is_none()
         && !super::decode_logits_seq::logits_fnv_requires_row()
         && (!a.think_ended || !logits_fp32)
+}
+
+/// Whether a sequence currently inside `<think>` can join cross-sequence
+/// batched DFlash verify (`step_verify_dflash_batched`).
+///
+/// Requires `ATLAS_THINK_SPEC=1` (`ctx.enabled`) and resident BF16 verify
+/// logits (`!logits_fp32`) so `run_dflash_thinking_accept_at_row` can run the
+/// exact thinking accept walk (fast-path raw argmax when neutral-greedy and
+/// outside intervention sets, or per-row D2H into `process_seq_logits` on
+/// slow-path positions) over `row_base..row_base+K`.
+pub(super) fn batched_dflash_thinking_eligible(
+    a: &ActiveSeq,
+    ctx: &ThinkSpecCtx<'_>,
+    logits_fp32: bool,
+) -> bool {
+    ctx.enabled
+        && a.inside_thinking
+        && !logits_fp32
+        && !a.suppress_tool_call
+        && !a.require_tool_call
+        && a.grammar_state.is_none()
+        && !super::decode_logits_seq::logits_fnv_requires_row()
 }
 
 /// Sample and commit one non-thinking MTP bootstrap token through the same
@@ -284,6 +305,33 @@ fn verified_argmax_row(
 /// The `</think>`/`<think>` masks applied by the full walk when
 /// `think_ended` are reproduced here as a skip list; masking to −inf and
 /// skipping are equivalent for argmax selection.
+#[inline]
+fn bitmask_allows_token(bitmask: &[i32], tok: u32) -> bool {
+    let (word, bit) = ((tok / 32) as usize, tok % 32);
+    word < bitmask.len() && (bitmask[word] & (1i32 << bit)) != 0
+}
+
+/// Grammar-aware variant of [`accept_row_fast_path_ok`]: true when the only
+/// active post-logit interventions on a greedy BF16 content row are the
+/// post-thinking skip tokens and the XGrammar bitmask.
+fn accept_row_grammar_fast_path_ok(
+    a: &ActiveSeq,
+    ctx: &ThinkSpecCtx<'_>,
+    logits_format: VerifyLogitsFormat,
+    logits_fnv_requires_row: bool,
+) -> bool {
+    accept_fast_argmax_enabled()
+        && !logits_format.is_fp32()
+        && !logits_fnv_requires_row
+        && fast_path_seq_eligible(a)
+        && !ctx.adaptive_sampling
+        && !crate::dsv41::repetition::active()
+        && !a.inside_thinking
+        && !a.suppress_tool_call
+        && !a.require_tool_call
+        && a.grammar_state.is_some()
+}
+
 fn accept_row_fast_path_ok(
     a: &ActiveSeq,
     ctx: &ThinkSpecCtx<'_>,
@@ -375,8 +423,40 @@ pub(super) fn dflash_content_accept_routed(
 
     for i in 0..verified.len() {
         let fast_path_ok = accept_row_fast_path_ok(a, ctx, logits_format);
-        let fast_row = fast_path_ok
-            .then(|| verified_argmax_row(verified[i], skip, vocab, logits_fnv_requires_row));
+        let grammar_fast_direct: Option<u32> = if !fast_path_ok
+            && accept_row_grammar_fast_path_ok(a, ctx, logits_format, logits_fnv_requires_row)
+        {
+            let raw_tok = verified[i];
+            if (raw_tok as usize) < vocab {
+                let gs = a.grammar_state.as_mut().expect("checked above");
+                if gs.is_terminated() {
+                    (!skip.contains(&raw_tok)).then_some(raw_tok)
+                } else if crate::scheduler::helpers::forced_token_fastpath_enabled()
+                    && let Some(forced) = gs.forced_token()
+                {
+                    let forced_u32 = forced as u32;
+                    (!skip.contains(&forced_u32)).then_some(forced_u32)
+                } else if !gs.fill_bitmask() {
+                    (!skip.contains(&raw_tok)).then_some(raw_tok)
+                } else if !skip.contains(&raw_tok)
+                    && bitmask_allows_token(gs.bitmask_data(), raw_tok)
+                {
+                    Some(raw_tok)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let fast_row = if let Some(tok) = grammar_fast_direct {
+            Some(VerifiedArgmaxRow::Direct(tok))
+        } else {
+            fast_path_ok
+                .then(|| verified_argmax_row(verified[i], skip, vocab, logits_fnv_requires_row))
+        };
         let (target, lp) = match fast_row {
             Some(VerifiedArgmaxRow::Direct(tok)) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();

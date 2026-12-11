@@ -716,11 +716,25 @@ const fn resolve_multiseq_cublaslt_nvfp4(
     }
 }
 
-/// True when `ATLAS_27B_PROJ_CUBLASLT_NVFP4` is enabled (explicitly or auto on SM120/SM103).
+/// True when multi-sequence batched-decode cuBLASLt NVFP4 projections are
+/// enabled. Honors explicit `ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4=0|1` first so
+/// multi-seq batched decode (`C >= 2`) can be configured independently of
+/// prefill `ATLAS_27B_PROJ_CUBLASLT_NVFP4`; falls back to
+/// `ATLAS_27B_PROJ_CUBLASLT_NVFP4` (explicit or auto on SM120/SM103) when unset.
 #[must_use]
 pub fn multiseq_cublaslt_nvfp4_enabled(cc: Option<(u32, u32)>) -> bool {
+    static MULTISEQ: std::sync::OnceLock<MultiseqCublasLtNvfp4Policy> = std::sync::OnceLock::new();
     static PROJ: std::sync::OnceLock<MultiseqCublasLtNvfp4Policy> = std::sync::OnceLock::new();
     static FFN: std::sync::OnceLock<MultiseqCublasLtNvfp4Policy> = std::sync::OnceLock::new();
+    let multiseq_policy = *MULTISEQ.get_or_init(|| {
+        let raw = std::env::var("ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4").ok();
+        parse_multiseq_cublaslt_nvfp4_policy(raw.as_deref())
+    });
+    match multiseq_policy {
+        MultiseqCublasLtNvfp4Policy::Disabled => return false,
+        MultiseqCublasLtNvfp4Policy::Enabled => return true,
+        MultiseqCublasLtNvfp4Policy::Auto => {}
+    }
     let proj_policy = *PROJ.get_or_init(|| {
         let raw = std::env::var("ATLAS_27B_PROJ_CUBLASLT_NVFP4").ok();
         parse_multiseq_cublaslt_nvfp4_policy(raw.as_deref())

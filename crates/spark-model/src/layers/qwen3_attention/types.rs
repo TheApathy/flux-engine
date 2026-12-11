@@ -416,6 +416,11 @@ pub struct Qwen3AttentionLayer {
     pub(super) k_fp8: Option<DevicePtr>,
     pub(super) v_fp8: Option<DevicePtr>,
     pub(super) o_fp8: Option<DevicePtr>,
+    // Zero-copy native checkpoint scalar-FP8 (E4M3 weight, F32 scale) prefill pointers
+    pub(super) q_fp8_scaled: Option<(DevicePtr, DevicePtr)>,
+    pub(super) k_fp8_scaled: Option<(DevicePtr, DevicePtr)>,
+    pub(super) v_fp8_scaled: Option<(DevicePtr, DevicePtr)>,
+    pub(super) o_fp8_scaled: Option<(DevicePtr, DevicePtr)>,
     pub(super) fp8_gemm_k: KernelHandle,
     // FP8×FP8 GEMM
     pub(super) bf16_to_fp8_k: KernelHandle,

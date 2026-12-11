@@ -533,6 +533,13 @@ pub trait PrefixCache: Send + Sync {
         EvictedBlocks::default()
     }
 
+    /// Drain physical KV block IDs newly adopted by the cache during recent
+    /// `insert*` calls so the caller can `inc_ref` each newly-retained block
+    /// in `PagedKvCache` exactly once.
+    fn take_newly_adopted_physical_blocks(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
     /// Evict the least-recently-used SSM snapshot from the snapshot index.
     /// Returns the snapshot ID so the caller can free it in `SsmSnapshotPool`.
     fn evict_snapshot_lru(&self) -> Option<usize>;
@@ -788,6 +795,10 @@ impl<T: PrefixCache + ?Sized> PrefixCache for Arc<T> {
 
     fn drain_displaced_partials(&self) -> EvictedBlocks {
         (**self).drain_displaced_partials()
+    }
+
+    fn take_newly_adopted_physical_blocks(&self) -> Vec<u32> {
+        (**self).take_newly_adopted_physical_blocks()
     }
 
     fn evict_snapshot_lru(&self) -> Option<usize> {

@@ -532,7 +532,35 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                     if flashinfer_attn_proj_requested {
                         layer.prepare_flashinfer_projection_prefill(gpu, i, variant, config)?;
                     }
-                    lean.finish_attention_layer(store, &p, gpu, stream, &mut released)?;
+                    let want_native_fp8_prefill = tp_size == 1
+                        && kv_tp_size == 1
+                        && crate::layers::ops::tensor_fp8_prefill_policy()?.is_enabled()
+                        && !crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_enabled(
+                            gpu.compute_capability(),
+                        );
+                    let mut keep_fp8_sources = false;
+                    if want_native_fp8_prefill {
+                        let kv_dim = num_kv_heads * head_dim;
+                        let q_dim = num_heads * head_dim;
+                        let q_fp8 =
+                            try_native_scalar_fp8(store, &format!("{p}.q_proj"), q_proj_n, h);
+                        let k_fp8 = try_native_scalar_fp8(store, &format!("{p}.k_proj"), kv_dim, h);
+                        let v_fp8 = try_native_scalar_fp8(store, &format!("{p}.v_proj"), kv_dim, h);
+                        let o_fp8 = try_native_scalar_fp8(store, &format!("{p}.o_proj"), h, q_dim);
+                        if q_fp8.is_some() || k_fp8.is_some() || v_fp8.is_some() || o_fp8.is_some()
+                        {
+                            layer.set_native_fp8_prefill_weights(q_fp8, k_fp8, v_fp8, o_fp8);
+                            keep_fp8_sources = true;
+                        }
+                    }
+                    lean.finish_attention_layer(
+                        store,
+                        &p,
+                        keep_fp8_sources,
+                        gpu,
+                        stream,
+                        &mut released,
+                    )?;
 
                     layers.push(Box::new(layer));
                     attn_idx += 1;
@@ -663,6 +691,48 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                         shared_splitk.as_ref(),
                     )?;
                     drop(convert_pass);
+                    let want_native_fp8_prefill = tp_size == 1
+                        && crate::layers::ops::tensor_fp8_prefill_policy()?.is_enabled()
+                        && !crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_enabled(
+                            gpu.compute_capability(),
+                        );
+                    let mut keep_fp8_sources = false;
+                    if want_native_fp8_prefill {
+                        let qkv_fp8 = try_native_scalar_fp8(
+                            store,
+                            &format!("{lp}.linear_attn.in_proj_qkv"),
+                            qkv_rows,
+                            h,
+                        );
+                        let z_fp8 = try_native_scalar_fp8(
+                            store,
+                            &format!("{lp}.linear_attn.in_proj_z"),
+                            z_rows,
+                            h,
+                        );
+                        let out_fp8 = try_native_scalar_fp8(
+                            store,
+                            &format!("{lp}.linear_attn.out_proj"),
+                            h,
+                            value_dim,
+                        );
+                        if (qkv_fp8.is_some() && z_fp8.is_some()) || out_fp8.is_some() {
+                            layer.set_native_fp8_prefill_weights(
+                                if qkv_fp8.is_some() && z_fp8.is_some() {
+                                    qkv_fp8
+                                } else {
+                                    None
+                                },
+                                if qkv_fp8.is_some() && z_fp8.is_some() {
+                                    z_fp8
+                                } else {
+                                    None
+                                },
+                                out_fp8,
+                            );
+                            keep_fp8_sources = true;
+                        }
+                    }
                     if cublaslt_ssm_proj_requested {
                         let _e4m3_pass = spark_runtime::alloc_receipt::pass("ssm/qkvz-e4m3");
                         layer
@@ -697,6 +767,7 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                         &lp,
                         &mut layer,
                         qkvz_size * h * 2,
+                        keep_fp8_sources,
                         gpu,
                         stream,
                         &mut released,
@@ -809,6 +880,30 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
     }
 }
 
+/// Look up a zero-copy native checkpoint scalar-FP8 `(weight_e4m3, d_weight_scale)`
+/// pair in `store` for `{prefix}.weight` (`FP8E4M3 [expected_n, expected_k]`) and
+/// scalar `{prefix}.weight_scale` (`FP32` single element, no `.weight_scale_2`).
+fn try_native_scalar_fp8(
+    store: &WeightStore,
+    prefix: &str,
+    expected_n: usize,
+    expected_k: usize,
+) -> Option<(DevicePtr, DevicePtr)> {
+    if store.contains(&format!("{prefix}.weight_scale_2")) {
+        return None;
+    }
+    let w = store.get(&format!("{prefix}.weight")).ok()?;
+    if w.dtype != WeightDtype::FP8E4M3 || w.shape != [expected_n, expected_k] || w.ptr.is_null() {
+        return None;
+    }
+    let s = store.get(&format!("{prefix}.weight_scale")).ok()?;
+    let scale_elems: usize = s.shape.iter().copied().product();
+    if s.dtype != WeightDtype::FP32 || scale_elems != 1 || s.ptr.is_null() {
+        return None;
+    }
+    Some((w.ptr, s.ptr))
+}
+
 #[cfg(test)]
 mod dequant_release_tests {
     use std::collections::HashMap;
@@ -816,7 +911,9 @@ mod dequant_release_tests {
     use spark_runtime::gpu::{DevicePtr, GpuBackend, mock::MockGpuBackend};
     use spark_runtime::weights::{WeightDtype, WeightStore, WeightTensor};
 
-    use super::{DenseWeight, DequantSourceGeometry, release_owned_dequant_source};
+    use super::{
+        DenseWeight, DequantSourceGeometry, release_owned_dequant_source, try_native_scalar_fp8,
+    };
 
     fn store(name: &str, ptr: DevicePtr, shape: Vec<usize>, dtype: WeightDtype) -> WeightStore {
         WeightStore::from_map(HashMap::from([(
@@ -974,5 +1071,64 @@ mod dequant_release_tests {
             .is_err()
         );
         assert_eq!(gpu.alloc_count(), 4);
+    }
+
+    #[test]
+    fn native_scalar_fp8_accepts_scalar_fp8_and_rejects_nvfp4_or_block_scaled() {
+        let gpu = MockGpuBackend::new();
+        let w_ptr = gpu.alloc(16 * 16).unwrap();
+        let s_ptr = gpu.alloc(4).unwrap();
+        let s2_ptr = gpu.alloc(4).unwrap();
+        let ok_store = WeightStore::from_map(HashMap::from([
+            (
+                "p.weight".to_string(),
+                WeightTensor {
+                    ptr: w_ptr,
+                    shape: vec![16, 16],
+                    dtype: WeightDtype::FP8E4M3,
+                },
+            ),
+            (
+                "p.weight_scale".to_string(),
+                WeightTensor {
+                    ptr: s_ptr,
+                    shape: vec![],
+                    dtype: WeightDtype::FP32,
+                },
+            ),
+        ]));
+        assert_eq!(
+            try_native_scalar_fp8(&ok_store, "p", 16, 16),
+            Some((w_ptr, s_ptr))
+        );
+        assert_eq!(try_native_scalar_fp8(&ok_store, "p", 32, 16), None);
+
+        let nvfp4_store = WeightStore::from_map(HashMap::from([
+            (
+                "p.weight".to_string(),
+                WeightTensor {
+                    ptr: w_ptr,
+                    shape: vec![16, 16],
+                    dtype: WeightDtype::FP8E4M3,
+                },
+            ),
+            (
+                "p.weight_scale".to_string(),
+                WeightTensor {
+                    ptr: s_ptr,
+                    shape: vec![],
+                    dtype: WeightDtype::FP32,
+                },
+            ),
+            (
+                "p.weight_scale_2".to_string(),
+                WeightTensor {
+                    ptr: s2_ptr,
+                    shape: vec![],
+                    dtype: WeightDtype::FP32,
+                },
+            ),
+        ]));
+        assert_eq!(try_native_scalar_fp8(&nvfp4_store, "p", 16, 16), None);
     }
 }

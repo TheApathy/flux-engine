@@ -145,7 +145,8 @@ pub fn prefill_request(
     seq.cache_salt = req_cache_salt;
     seq.collect_prompt_logprobs = req_collect_prompt_logprobs;
     seq.collect_prompt_top_logprobs = req_prompt_top_logprobs;
-    seq.qwen4_qsa_required = prefill_request_can_reach_qwen4_qsa(prompt_tokens.len(), max_tokens);
+    seq.qwen4_qsa_required = model.has_qwen4_qsa()
+        && prefill_request_can_reach_qwen4_qsa(prompt_tokens.len(), max_tokens);
     super::qwen4_batch_route::record_request_admission(
         model,
         &seq,

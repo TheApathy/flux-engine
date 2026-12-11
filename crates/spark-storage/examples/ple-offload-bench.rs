@@ -3,7 +3,7 @@
 //! Cold/hybrid sparse PLE I/O benchmark.
 
 use anyhow::{Context, Result, ensure};
-use rand::{Rng, SeedableRng, rngs::StdRng};
+use rand::{RngExt, SeedableRng, rngs::StdRng};
 use spark_storage::ple_offload::{PleIoMode, PleOffloadReader};
 use std::path::Path;
 use std::time::{Duration, Instant};

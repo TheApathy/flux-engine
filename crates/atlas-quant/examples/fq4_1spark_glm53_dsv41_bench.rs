@@ -5,9 +5,9 @@
 //! resident on **ONE 128 GB (`119.21 GiB` UMA) NVIDIA DGX Spark** with **ZERO WEIGHT PRUNING**.
 //!
 //! Benchmarks range-sought real checkpoint tensors (`< 512 MiB` peak host RSS, pure CPU) across:
-//! 1. `/home/flocka/models/AEON-Q36-27B-Full` (`AEON-Q36-27B-BF16-dequant` native BF16 SwiGLU)
-//! 2. `/home/flocka/models/Qwen4-35B-A3B-FP8` (256-expert routed FP8 SwiGLU MoE)
-//! 3. `/home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K` (`[2304 × 5120]` MXFP8 & MXFP4 experts)
+//! 1. `/models/AEON-Q36-27B-Full` (`AEON-Q36-27B-BF16-dequant` native BF16 SwiGLU)
+//! 2. `/models/Qwen4-35B-A3B-FP8` (256-expert routed FP8 SwiGLU MoE)
+//! 3. `/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K` (`[2304 × 5120]` MXFP8 & MXFP4 experts)
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -438,7 +438,7 @@ fn main() -> Result<()> {
     // =========================================================================
     // [1] SwiGLU Monomial + Cross-Expert Hungarian Alignment (`Git Re-Basin`) Proof on Real Weights
     // =========================================================================
-    let qwen4_fp8_dir = Path::new("/home/flocka/models/Qwen4-35B-A3B-FP8");
+    let qwen4_fp8_dir = Path::new("/models/Qwen4-35B-A3B-FP8");
     let mut ckpt_q4 = ShardedCheckpoint::open(qwen4_fp8_dir)?;
     let num_exp = 16usize; // 1:16 cluster ratio matching C=18 on E=288 (GLM-5.3) & C=24 on E=384 (DSV4.1)
 
@@ -759,8 +759,7 @@ fn main() -> Result<()> {
     // =========================================================================
     // [2] Real Native BF16 (`AEON-Q36-27B-Full` -> `AEON-Q36-27B-BF16-dequant`) Audit
     // =========================================================================
-    let aeon_bf16_path =
-        Path::new("/home/flocka/atlas/models/AEON-Q36-27B-BF16-dequant/model-00000.safetensors");
+    let aeon_bf16_path = Path::new("/models/AEON-Q36-27B-BF16-dequant/model-00000.safetensors");
     if aeon_bf16_path.exists() {
         let mut aeon_shard = SafetensorsShard::open(aeon_bf16_path)?;
         // Read exact [2048, 4096] (`GLM-5.3-Flash` exact single-expert geometry!) in native BF16:
@@ -796,7 +795,7 @@ fn main() -> Result<()> {
     // =========================================================================
     // [3] Real `DeepSeek-V4.1-Flash-Next-DGX-Spark-512K` Exact `[2304 x 5120]` Audit
     // =========================================================================
-    let dsv_dir = Path::new("/home/flocka/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
+    let dsv_dir = Path::new("/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
     let mut dsv_ckpt = ShardedCheckpoint::open(dsv_dir)?;
     let (n_dsv, k_dsv, dsv_shared_w1) = load_dsv41_mxfp8_shared_expert(&mut dsv_ckpt, 0, "w1")?;
     let (_, _, dsv_routed0_w1) = load_dsv41_mxfp4_routed_expert(&mut dsv_ckpt, 0, "w1")?;
