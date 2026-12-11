@@ -146,6 +146,45 @@ class FluxBenchCardTests(unittest.TestCase):
             self.assertIn("144.8", plain)
             self.assertIn("23/24 PASS", plain)
 
+    def test_sparkmodelbench_v2_lanes_schema(self):
+        with tempfile.TemporaryDirectory() as td:
+            rd = Path(td)
+            (rd / "entry.json").write_text(
+                json.dumps({"model_display": "Qwen3.8-27B", "hardware_short": "1x DGX Spark (TP1)"}),
+                encoding="utf-8",
+            )
+            (rd / "result.json").write_text(
+                json.dumps(
+                    {
+                        "lanes": {
+                            "decode": {
+                                "code": {"tokens_s": 77.53},
+                                "prose": {"tokens_s": 27.90},
+                                "structured": {"tokens_s": 134.97},
+                            },
+                            "prefill": {
+                                "8192": {"cold": {"tokens_s": 1998.94}},
+                                "131072": {"cold": {"tokens_s": 1219.88}},
+                            },
+                            "concurrency": {
+                                "1": {"aggregate_tokens_s": 51.30},
+                                "8": {"aggregate_tokens_s": 144.82},
+                            },
+                            "fidelity": {"overall": {"mean_nll": 0.95819}},
+                            "needles": {"passed": 23, "total": 24},
+                            "quality": {"task1": {"passed": True}, "task2": {"passed": False}},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            spec = FB.build_card_spec({}, run_dir=rd)
+            self.assertEqual(len(spec["sections"]), 3)
+            plain = FB.render_card_ansi(spec, width=84, color=False)
+            self.assertIn("1,999", plain)
+            self.assertIn("1,220", plain)
+            self.assertIn("RigMark Quality: 1/2 PASS", plain)
+
 
 if __name__ == "__main__":
     unittest.main()

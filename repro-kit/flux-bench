@@ -1029,61 +1029,109 @@ def build_card_spec(results_data: Dict[str, Any], run_dir: Optional[Path] = None
         engine_disp = str(entry.get("engine_display") or "Flux Engine")
         hw_short = str(entry.get("hardware_short") or "1x DGX Spark (GB10)")
         prec = str(entry.get("precision_short") or "NVFP4 · BF16 KV")
+        lanes = res.get("lanes", {}) if isinstance(res.get("lanes"), dict) else {}
         sections: List[Dict[str, Any]] = []
 
-        # Decode section
+        # Decode section (supports both SparkModelBench v2 `lanes.decode` and legacy `generation`)
         dec_rows = []
-        gen = res.get("generation", {}) if isinstance(res.get("generation"), dict) else {}
-        for key in ("code", "prose", "structured"):
-            entry_g = gen.get(key)
-            if isinstance(entry_g, dict):
-                tps = float(entry_g.get("median_tok_s") or entry_g.get("tok_s") or 0.0)
-                if tps > 0:
-                    dec_rows.append({"label": key, "value": tps, "formatted": _fmt_num(tps, 1)})
+        gen = lanes.get("decode") if isinstance(lanes.get("decode"), dict) else res.get("generation", {})
+        if isinstance(gen, dict):
+            for key in ("code", "prose", "structured"):
+                entry_g = gen.get(key)
+                if isinstance(entry_g, dict):
+                    tps = float(
+                        entry_g.get("tokens_s")
+                        or entry_g.get("median_tok_s")
+                        or entry_g.get("tok_s")
+                        or 0.0
+                    )
+                    if tps > 0:
+                        dec_rows.append({"label": key, "value": tps, "formatted": _fmt_num(tps, 1)})
         if dec_rows:
             sections.append({"title": "Decode · tok/s, one stream", "rows": dec_rows})
 
-        # Prefill section
+        # Prefill section (supports both SparkModelBench v2 `lanes.prefill` dict and list format)
         pf_rows = []
-        prefill = res.get("prefill", [])
-        if isinstance(prefill, list):
-            for row in prefill:
+        prefill_v2 = lanes.get("prefill")
+        if isinstance(prefill_v2, dict):
+            for depth_k in sorted(prefill_v2.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
+                row = prefill_v2[depth_k]
                 if not isinstance(row, dict):
                     continue
-                ptoks = int(row.get("prompt_tokens") or 0)
-                tps = float(row.get("first_tok_s") or row.get("tok_s") or 0.0)
+                cold = row.get("cold") if isinstance(row.get("cold"), dict) else row
+                tps = float(cold.get("tokens_s") or cold.get("first_tok_s") or 0.0)
+                ptoks = int(depth_k) if str(depth_k).isdigit() else 0
                 if ptoks > 0 and tps > 0:
                     lbl = f"{ptoks // 1024}K" if ptoks >= 1024 and ptoks % 1024 == 0 else str(ptoks)
                     pf_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 0)})
+        else:
+            prefill = res.get("prefill", [])
+            if isinstance(prefill, list):
+                for row in prefill:
+                    if not isinstance(row, dict):
+                        continue
+                    ptoks = int(row.get("prompt_tokens") or 0)
+                    tps = float(row.get("first_tok_s") or row.get("tok_s") or 0.0)
+                    if ptoks > 0 and tps > 0:
+                        lbl = f"{ptoks // 1024}K" if ptoks >= 1024 and ptoks % 1024 == 0 else str(ptoks)
+                        pf_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 0)})
         if pf_rows:
             sections.append({"title": "Prefill · tok/s, cold prompt", "rows": pf_rows})
 
-        # Concurrency section
+        # Concurrency section (supports both `lanes.concurrency` dict and `concurrency.json`)
         cc_rows = []
-        cc_levels = conc.get("levels", []) if isinstance(conc, dict) else []
-        if isinstance(cc_levels, list):
-            for row in cc_levels:
-                if not isinstance(row, dict):
+        cc_v2 = lanes.get("concurrency")
+        if isinstance(cc_v2, dict) and cc_v2:
+            for req_k in sorted(cc_v2.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
+                row = cc_v2[req_k]
+                if not isinstance(row, dict) or not str(req_k).isdigit():
                     continue
-                nreq = int(row.get("requests") or row.get("concurrency") or 0)
-                tps = float(row.get("aggregate_tok_s") or row.get("median_aggregate_tok_s") or 0.0)
+                nreq = int(req_k)
+                tps = float(row.get("aggregate_tokens_s") or row.get("aggregate_tok_s") or 0.0)
                 if nreq > 0 and tps > 0:
                     lbl = "1 stream" if nreq == 1 else f"{nreq} streams"
                     cc_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 1)})
+        else:
+            cc_levels = conc.get("levels", []) if isinstance(conc, dict) else []
+            if isinstance(cc_levels, list):
+                for row in cc_levels:
+                    if not isinstance(row, dict):
+                        continue
+                    nreq = int(row.get("requests") or row.get("concurrency") or 0)
+                    tps = float(row.get("aggregate_tok_s") or row.get("median_aggregate_tok_s") or 0.0)
+                    if nreq > 0 and tps > 0:
+                        lbl = "1 stream" if nreq == 1 else f"{nreq} streams"
+                        cc_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 1)})
         if cc_rows:
             sections.append({"title": "Concurrency · total tok/s", "rows": cc_rows})
 
         footer: List[Tuple[str, str]] = []
-        if isinstance(fid, dict) and fid.get("overall_mean_nll") is not None:
-            footer.append(
-                (
-                    f"Fidelity NLL: {float(fid['overall_mean_nll']):.5f} overall "
-                    f"(0 non-finite)",
-                    "primary",
+        fid_sum = lanes.get("fidelity") if isinstance(lanes.get("fidelity"), dict) else (
+            fid.get("summary") if isinstance(fid.get("summary"), dict) else fid
+        )
+        if isinstance(fid_sum, dict):
+            overall_nll = fid_sum.get("overall_mean_nll")
+            if overall_nll is None and isinstance(fid_sum.get("overall"), dict):
+                overall_nll = fid_sum["overall"].get("mean_nll")
+            if overall_nll is not None:
+                footer.append((f"Fidelity NLL: {float(overall_nll):.5f} overall (0 non-finite)", "primary"))
+            elif isinstance(fid_sum.get("short"), dict) and isinstance(fid_sum.get("long_32k"), dict):
+                footer.append(
+                    (
+                        f"Fidelity NLL: {float(fid_sum['short']['mean_nll']):.5f} short / "
+                        f"{float(fid_sum['long_32k']['mean_nll']):.5f} 32K (0 non-finite)",
+                        "primary",
+                    )
                 )
-            )
-        if isinstance(ndl, dict) and ndl.get("passed") is not None and ndl.get("total") is not None:
-            footer.append((f"2-hop Needles: {ndl['passed']}/{ndl['total']} PASS", "primary"))
+        ndl_sum = lanes.get("needles") if isinstance(lanes.get("needles"), dict) else (
+            ndl.get("summary") if isinstance(ndl.get("summary"), dict) else ndl
+        )
+        if isinstance(ndl_sum, dict) and ndl_sum.get("passed") is not None and ndl_sum.get("total") is not None:
+            footer.append((f"2-hop Needles: {ndl_sum['passed']}/{ndl_sum['total']} PASS", "primary"))
+        qual = lanes.get("quality")
+        if isinstance(qual, dict) and qual:
+            q_pass = sum(1 for v in qual.values() if isinstance(v, dict) and v.get("passed"))
+            footer.append((f"RigMark Quality: {q_pass}/{len(qual)} PASS", "primary"))
         footer.append((f"Source: {run_dir.name}", "muted"))
 
         return {
