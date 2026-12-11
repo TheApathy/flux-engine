@@ -978,13 +978,39 @@ impl RadixTreeInner {
                 if self.nodes[child].ref_count == 0 {
                     self.nodes[child].ref_count = 1; // restore cache's ref
                 }
-                if is_seq_owned {
-                    self.nodes[child].ref_count += 1;
-                }
-                if hss_active && self.nodes[child].disk_block_id == u32::MAX && disk_id != u32::MAX
+                // When a full-prefill sequence (`is_seq_owned`) inserts fresh
+                // physical blocks over an idle cached prefix whose node holds
+                // a different physical block (`ref_count <= 1`), adopt the
+                // active sequence's block and orphan the idle duplicate so the
+                // two copies do not both stay pinned and exhaust the KV pool.
+                if is_seq_owned
+                    && self.nodes[child].ref_count <= 1
+                    && self.nodes[child].partial_suffix_refs == 0
+                    && self.nodes[child].block_idx != u32::MAX
+                    && self.nodes[child].block_idx != block_table[i]
+                {
+                    let old_phys = self.nodes[child].block_idx;
+                    let old_disk = self.nodes[child].disk_block_id;
+                    self.orphaned_phys.push(old_phys);
+                    if old_disk != u32::MAX && old_disk != disk_id {
+                        self.orphaned_disk.push(old_disk);
+                    }
+                    self.nodes[child].block_idx = block_table[i];
+                    self.nodes[child].disk_block_id = disk_id;
+                    self.nodes[child].qsa_populated = false;
+                    self.newly_adopted_phys.push(block_table[i]);
+                    if hss_active && disk_id != u32::MAX {
+                        newly_acquired.push(disk_id);
+                    }
+                } else if hss_active
+                    && self.nodes[child].disk_block_id == u32::MAX
+                    && disk_id != u32::MAX
                 {
                     self.nodes[child].disk_block_id = disk_id;
                     newly_acquired.push(disk_id);
+                }
+                if is_seq_owned {
+                    self.nodes[child].ref_count += 1;
                 }
                 parent_ctx_hash = ctx_hash;
                 current = child;

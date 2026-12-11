@@ -2982,9 +2982,11 @@ impl TransformerModel {
                 },
             )?;
             if self.prefix_cache.is_active() && total_new_blocks > kv_cache.num_free_blocks() {
-                let deficit = total_new_blocks - kv_cache.num_free_blocks();
-                let evicted = self.prefix_cache.evict(deficit);
-                super::super::block_mgmt::apply_evicted_blocks(evicted, &mut kv_cache);
+                super::super::block_mgmt::evict_prefix_cache_until_free(
+                    self.prefix_cache.as_ref(),
+                    &mut kv_cache,
+                    total_new_blocks,
+                );
             }
             ensure!(
                 total_new_blocks <= kv_cache.num_free_blocks(),

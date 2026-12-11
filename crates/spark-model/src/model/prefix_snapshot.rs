@@ -763,10 +763,12 @@ impl TransformerModel {
         // allocated blocks on any error.
         let allocated_blocks = {
             let mut kv = self.kv_cache.lock();
-            if kv.num_free_blocks() < num_blocks && self.prefix_cache.is_active() {
-                let deficit = num_blocks - kv.num_free_blocks();
-                let evicted = self.prefix_cache.evict(deficit);
-                apply_evicted_blocks(evicted, &mut kv);
+            if kv.num_free_blocks() < num_blocks {
+                super::block_mgmt::evict_prefix_cache_until_free(
+                    self.prefix_cache.as_ref(),
+                    &mut kv,
+                    num_blocks,
+                );
             }
             if kv.num_free_blocks() < num_blocks {
                 bail!(

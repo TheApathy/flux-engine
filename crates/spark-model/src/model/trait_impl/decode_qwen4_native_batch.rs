@@ -738,9 +738,11 @@ impl TransformerModel {
             .map_err(anyhow::Error::msg)?;
         }
         if prefix_cache_active && blocks_needed > kv_cache.num_free_blocks() {
-            let deficit = blocks_needed - kv_cache.num_free_blocks();
-            let evicted = self.prefix_cache.evict(deficit);
-            super::super::block_mgmt::apply_evicted_blocks(evicted, &mut kv_cache);
+            super::super::block_mgmt::evict_prefix_cache_until_free(
+                self.prefix_cache.as_ref(),
+                &mut kv_cache,
+                blocks_needed,
+            );
         }
         anyhow::ensure!(
             blocks_needed <= kv_cache.num_free_blocks(),

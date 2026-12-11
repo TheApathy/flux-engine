@@ -75,6 +75,35 @@ pub(crate) fn cache_acquires_kv_refs(
     for block_idx in prefix_cache.take_newly_adopted_physical_blocks() {
         kv_cache.inc_ref(block_idx);
     }
+    let displaced = prefix_cache.drain_displaced_partials();
+    apply_evicted_blocks(displaced, kv_cache);
+}
+
+/// Evict prefix-cache leaves until at least `target_free` KV blocks are free
+/// or the prefix cache has no evictable entries left.
+///
+/// A single `evict(deficit)` call can release fewer than `deficit` blocks to
+/// the free pool when an evicted leaf's physical blocks still carry active
+/// sequence references (`ref_count >= 2` decrements without freeing). Looping
+/// until `num_free_blocks() >= target_free` (or `evict` returns empty) reaches
+/// genuinely unreferenced ancestor or older leaves instead of failing with a
+/// spurious KV-pool exhaustion error.
+pub(crate) fn evict_prefix_cache_until_free(
+    prefix_cache: &dyn spark_runtime::prefix_cache::PrefixCache,
+    kv_cache: &mut PagedKvCache,
+    target_free: usize,
+) {
+    if !prefix_cache.is_active() {
+        return;
+    }
+    while kv_cache.num_free_blocks() < target_free {
+        let deficit = target_free - kv_cache.num_free_blocks();
+        let evicted = prefix_cache.evict(deficit);
+        if evicted.is_empty() {
+            break;
+        }
+        apply_evicted_blocks(evicted, kv_cache);
+    }
 }
 
 /// Phase 6.1.e: bump disk-side refcounts for blocks reused from a prefix-cache
@@ -368,8 +397,7 @@ fn ensure_blocks_through_decode_inner(
         let blk = match kv_cache.try_alloc_block() {
             Some(b) => b,
             None => {
-                let evicted = prefix_cache.evict(1);
-                apply_evicted_blocks(evicted, kv_cache);
+                evict_prefix_cache_until_free(prefix_cache, kv_cache, 1);
                 kv_cache.alloc_block().map_err(|e| {
                     anyhow::anyhow!(
                         "alloc failed in ensure_blocks_through_decode: abs={} ws={} bt_len={} \
@@ -543,13 +571,11 @@ fn grow_prefill_block_table(
         // step, where attention reads through the orchestrator's tiled
         // path and slides are correctness-safe.
 
-        // Try alloc; on failure, evict prefix-cache entries and retry once.
+        // Try alloc; on failure, evict prefix-cache entries until a block is freed.
         let blk = match kv_cache.try_alloc_block() {
             Some(b) => b,
             None => {
-                // Ask the prefix cache to free a block via LRU eviction.
-                let evicted = prefix_cache.evict(1);
-                apply_evicted_blocks(evicted, kv_cache);
+                evict_prefix_cache_until_free(prefix_cache, kv_cache, 1);
                 kv_cache.alloc_block()?
             }
         };
@@ -856,5 +882,66 @@ mod tests {
         assert_eq!(seq_d.block_table, vec![7]);
         assert_eq!(gpu.memset_count() - memsets_before, NUM_LAYERS * 2);
         assert_block_byte(&kv, 7, 0x00);
+    }
+
+    #[test]
+    fn full_prefill_over_idle_shared_prefix_reclaims_duplicate_blocks_for_decode() {
+        use spark_runtime::gpu::mock::MockGpuBackend;
+        use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype};
+        use spark_runtime::prefix_cache::PrefixCache;
+        use spark_runtime::radix_tree::RadixTree;
+
+        const BLOCK_SIZE: usize = 16;
+
+        let gpu = MockGpuBackend::new();
+        let config = KvCacheConfig {
+            block_size: BLOCK_SIZE,
+            num_kv_heads: 2,
+            head_dim: 4,
+            num_layers: 2,
+            dtype: KvCacheDtype::Bf16,
+            layer_dtypes: vec![],
+            layer_dims: vec![],
+            cache_blocks_per_seq: None,
+        };
+        // 4 physical blocks total: sequence 0 caches [b0, b1] for a 32-token
+        // prefix and finishes (`ref_count == 1`). Active sequence 1 does a
+        // full prefill of that same 32-token prefix into fresh blocks [b2, b3]
+        // (leaving 0 free blocks) and inserts into the radix tree.
+        let mut kv = PagedKvCache::new(config, 4, &gpu).unwrap();
+        let tree = RadixTree::new();
+
+        let b0 = kv.alloc_block().unwrap();
+        let b1 = kv.alloc_block().unwrap();
+        let prefix_tokens: Vec<u32> = (0..(2 * BLOCK_SIZE) as u32).collect();
+        tree.insert(&prefix_tokens, &[b0, b1], &[], BLOCK_SIZE, 0);
+        cache_acquires_kv_refs(&tree, &mut kv);
+        tree.release(&prefix_tokens, BLOCK_SIZE);
+        kv.free_blocks(&[b0, b1]);
+        assert_eq!(kv.ref_count(b0), 1);
+        assert_eq!(kv.ref_count(b1), 1);
+
+        let b2 = kv.alloc_block().unwrap();
+        let b3 = kv.alloc_block().unwrap();
+        assert_eq!(kv.num_free_blocks(), 0);
+        tree.insert(&prefix_tokens, &[b2, b3], &[], BLOCK_SIZE, 0);
+        cache_acquires_kv_refs(&tree, &mut kv);
+
+        // Replacing the idle duplicate prefix must immediately reclaim [b0, b1]
+        // while keeping [b2, b3] pinned (`ref_count == 2`: sequence + cache).
+        assert_eq!(kv.num_free_blocks(), 2);
+        assert_eq!(kv.ref_count(b0), 0);
+        assert_eq!(kv.ref_count(b1), 0);
+        assert_eq!(kv.ref_count(b2), 2);
+        assert_eq!(kv.ref_count(b3), 2);
+
+        // Sequence 1 can now grow into decode without hitting KV_POOL_EXHAUSTED.
+        let mut seq1 = test_seq(2 * BLOCK_SIZE);
+        seq1.block_table = vec![b2, b3];
+        reserve_decode_rows(&mut seq1, BLOCK_SIZE, &mut kv, &tree, &gpu, 0)
+            .expect("must grow decode after reclaiming idle duplicate prefix");
+        assert_eq!(seq1.block_table.len(), 3);
+        assert_eq!(kv.ref_count(b2), 2);
+        assert_eq!(kv.ref_count(b3), 2);
     }
 }
