@@ -1068,18 +1068,38 @@ mod tests {
         let t2_attn = cache.lookup_qsa(&prompt96, bs, session);
         assert!(t2_attn.is_empty());
 
-        // Turn 2 prefills from token 0 into fresh physical blocks [20..=25]
-        // and calls `mark_blocks_qsa_populated`. Nodes 0..4 still hold Turn 1's
-        // physical blocks [10..=13] != [20..=23], so they MUST remain unpopulated.
+        // While Turn 1 still holds an active reference (`ref_count == 2`),
+        // Turn 2 prefilling from token 0 into fresh physical blocks [20..=25]
+        // CANNOT replace Turn 1's pinned [10..=13]; `mark_blocks_qsa_populated`
+        // must see the physical-block mismatch and leave [10..=13] unpopulated.
+        let active_hit = cache.lookup_paired(prompt64, bs, session);
+        assert_eq!(active_hit.matched_tokens, 64);
         let t2_blocks = [20u32, 21, 22, 23, 24, 25];
         let _ = cache.insert_with_snapshot(&prompt96, &t2_blocks, &[], bs, 2, session, 0);
         cache.mark_blocks_qsa_populated(&prompt96, &t2_blocks, bs);
         cache.release(&prompt96, bs);
+        cache.release_matched(prompt64, bs, active_hit.matched_tokens);
 
         // Turn 3 (`>= 2048`, `qwen4_qsa_required = true`) STILL cannot hit the
         // unpopulated physical prefix blocks [10..=13].
         let t3_paired = cache.lookup_paired_qsa(&prompt96, bs, session);
         assert!(t3_paired.is_empty());
+
+        // Once Turn 1 is idle (`ref_count == 1`), a full-prefill QSA turn
+        // into fresh [26..=31] cleanly replaces the idle unpopulated prefix
+        // blocks (orphaning [10..=13] for immediate reclamation) and marks
+        // the newly adopted [26..=31] QSA-populated.
+        let t2_idle_blocks = [26u32, 27, 28, 29, 30, 31];
+        let _ = cache.insert_with_snapshot(&prompt96, &t2_idle_blocks, &[], bs, 2, session, 0);
+        cache.mark_blocks_qsa_populated(&prompt96, &t2_idle_blocks, bs);
+        cache.release(&prompt96, bs);
+        let displaced = cache.drain_displaced_partials();
+        assert_eq!(displaced.physical.len(), 6);
+
+        let t3_after_replace = cache.lookup_paired_qsa(&prompt96, bs, session);
+        assert_eq!(t3_after_replace.matched_tokens, 96);
+        assert_eq!(t3_after_replace.matched_blocks, t2_idle_blocks);
+        cache.release_matched(&prompt96, bs, t3_after_replace.matched_tokens);
 
         // Evict all 6 cached blocks (proving zero leaked refcounts).
         let evicted = cache.evict(6);
