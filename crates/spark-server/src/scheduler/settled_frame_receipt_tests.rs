@@ -24,8 +24,9 @@ fn generic_route_records_after_trim_and_after_each_terminal_reconcile() {
         "pub fn step_verify_dflash(",
         "\n/// Whether any DFlash TREE",
     );
+    let compact: String = body.chars().filter(|c| !c.is_whitespace()).collect();
     assert_eq!(
-        body.matches("record_settled(a,").count(),
+        compact.matches("record_settled(a,").count(),
         4,
         "1 settled + 3 terminal sites"
     );
@@ -34,13 +35,13 @@ fn generic_route_records_after_trim_and_after_each_terminal_reconcile() {
         .matches("if let Err(e) = reconcile_terminal_verify_state(")
         .count();
     assert_eq!(reconciles, 3);
-    assert!(body.matches(", true);").count() >= 3);
+    assert!(compact.matches(",true,").count() >= 3);
     // The non-terminal record follows the proposer trim and precedes re-propose.
     let trim = body
         .find("model.trim_proposer_state(&mut a.seq, num_accepted, 0)")
         .expect("trim");
     let settled = body
-        .find("record_settled(a, k_verify, num_accepted, consumed, false)")
+        .find("record_settled(a, k_verify, num_accepted, consumed, false,")
         .expect("settled");
     let propose = body
         .find("proposal_lifecycle::propose_and_install_with(")
