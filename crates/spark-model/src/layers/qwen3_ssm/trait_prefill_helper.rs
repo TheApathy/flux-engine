@@ -571,7 +571,8 @@ impl Qwen3SsmLayer {
         use crate::layers::PrefillProjectionPipeRoute as Route;
         // cuBLASLt native NVFP4 (VEC16_UE4M3) supersedes FP8 cuBLASLt on SM120/SM103
         // (and explicit ATLAS_27B_PROJ_CUBLASLT_NVFP4=1) with zero FP8 weight copies.
-        if let Some(ref nvfp4) = self.qkvz_nvfp4
+        if !ops::prefer_native_fp8_for_current_prefill()
+            && let Some(ref nvfp4) = self.qkvz_nvfp4
             && self.qkvz_fp8w.is_none()
             && crate::layers::dense_ffn::try_cublaslt_nvfp4_proj_single(
                 ctx.gpu, normed, nvfp4, proj_dst, k, n, h, "ssm_qkvz", stream,
@@ -798,7 +799,8 @@ impl Qwen3SsmLayer {
                 value_dim as u32,
                 stream,
             )
-        } else if self.out_proj_fp8w.is_none()
+        } else if !ops::prefer_native_fp8_for_current_prefill()
+            && self.out_proj_fp8w.is_none()
             && !self.ssm.out_proj.is_null()
             && crate::layers::dense_ffn::try_cublaslt_nvfp4_proj_single(
                 ctx.gpu,

@@ -16,6 +16,7 @@ mod kgamma;
 mod layer;
 mod policy;
 mod prefill;
+pub mod qtip_sidecar;
 mod sm120_coalesced;
 
 #[cfg(test)]
@@ -44,6 +45,7 @@ pub use layer::{DenseFfnLayer, DenseFfnWeights, DenseFfnWeightsBf16, FfnActivati
 pub(crate) use policy::{
     CUBLASLT_NVFP4_MIN_M, prefill_fuse_absmax_enabled, proj_27b_cublaslt_nvfp4_enabled,
 };
+pub use qtip_sidecar::{DenseFfnQtipSession, DenseFfnQtipSidecar, QTIP_DENSE_MAX_M};
 pub(crate) use sm120_coalesced::{
     sm120_coalesced_m16_active_for_sm, sm120_coalesced_max_m, try_coalesced_nvfp4_sm120_small_m,
     try_coalesced_nvfp4_sm120_small_m_gateup_silu, warm_coalesced_nvfp4_sm120_kernels,

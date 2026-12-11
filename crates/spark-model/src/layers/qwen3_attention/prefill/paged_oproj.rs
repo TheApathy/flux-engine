@@ -32,7 +32,8 @@ impl Qwen3AttentionLayer {
         }
 
         let o_out = ctx.buffers.norm_output();
-        if self.o_fp8w_t.is_none()
+        if !ops::prefer_native_fp8_for_current_prefill()
+            && self.o_fp8w_t.is_none()
             && self.o_weight.as_ref().and_then(|w| w.as_fp8()).is_none()
             && self.o_fp8.is_none()
             && self.o_dense_bf16.is_none()

@@ -833,6 +833,15 @@ impl DenseFfnLayer {
         let h = ctx.config.hidden_size as u32;
         let inter = ctx.config.intermediate_size as u32;
 
+        // Decode/verify-only Hadamard-64 QTIP dense FFN sidecar (`M <= 64`).
+        if !det_batch.is_enabled()
+            && self.activation == FfnActivation::SiLU
+            && (1..=super::qtip_sidecar::QTIP_DENSE_MAX_M).contains(&n)
+            && let Some(ref qtip) = self.qtip_sidecar
+        {
+            return qtip.forward(ctx.gpu, input, ctx.buffers.moe_output(), n, stream);
+        }
+
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
 
@@ -1583,6 +1592,12 @@ impl DenseFfnLayer {
     /// admits `rows in 4..=256` when the transposed tensor-core FFN kernels are
     /// ready so `M = 4, 8, 16, 32, 64` never fall back to per-token loops.
     pub fn exact_kgamma_applicable(&self, rows: u32) -> bool {
+        if self.qtip_sidecar.is_some()
+            && self.activation == FfnActivation::SiLU
+            && (2..=super::qtip_sidecar::QTIP_DENSE_MAX_M).contains(&rows)
+        {
+            return true;
+        }
         self.exact_kgamma_internal_eligible(rows) || self.sm120_auto_tc_kgamma_ready(rows)
     }
 

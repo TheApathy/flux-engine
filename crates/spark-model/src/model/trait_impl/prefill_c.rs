@@ -461,6 +461,8 @@ impl TransformerModel {
             num_seqs: 1,
         };
 
+        let _logprobs_fp8_guard =
+            crate::layers::ops::PromptLogprobsPrefillGuard::enter(seq.collect_prompt_logprobs);
         let ctx = ForwardContext {
             buffers: &self.buffers,
             gpu: self.gpu.as_ref(),

@@ -74,6 +74,15 @@ impl DenseFfnLayer {
             return Ok(output);
         }
 
+        // Decode-only Hadamard-64 QTIP dense FFN sidecar (`ATLAS_DENSE_FFN_QTIP_DIR`).
+        if self.activation == FfnActivation::SiLU
+            && let Some(ref qtip) = self.qtip_sidecar
+        {
+            let output = ctx.buffers.moe_output();
+            qtip.forward(ctx.gpu, input, output, 1, stream)?;
+            return Ok(output);
+        }
+
         // W3 (3-bit) single-token decode GEMV path when W3 weights and kernels
         // are installed on this SiLU layer (`ATLAS_FFN_W3_LAYERS`).
         if self.has_w3_gemv()
@@ -240,6 +249,11 @@ impl DenseFfnLayer {
     /// K=2 speculative: batched GEMV for 2 tokens.
     /// 3 launches: dual batch2 (gate+up) + silu_mul + batch2 (down).
     pub fn forward_k2(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        if self.activation == FfnActivation::SiLU
+            && let Some(ref qtip) = self.qtip_sidecar
+        {
+            return qtip.forward(ctx.gpu, input, ctx.buffers.moe_output(), 2, stream);
+        }
         let h = ctx.config.hidden_size as u32;
         let inter = ctx.config.intermediate_size as u32;
 
@@ -286,6 +300,11 @@ impl DenseFfnLayer {
     /// K=3 speculative: batched GEMV for 3 tokens.
     /// 3 launches: dual batch3 (gate+up) + silu_mul + batch3 (down).
     pub fn forward_k3(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        if self.activation == FfnActivation::SiLU
+            && let Some(ref qtip) = self.qtip_sidecar
+        {
+            return qtip.forward(ctx.gpu, input, ctx.buffers.moe_output(), 3, stream);
+        }
         // Tensor-core M=3 fast path (ATLAS_TC_NVFP4_K3=1):
         //
         // Routes through `w4a16_gemm_t_m16_n64` (small-M, N_TILE=64) for

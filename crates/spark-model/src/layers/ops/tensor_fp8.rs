@@ -173,6 +173,63 @@ pub fn parse_tensor_fp8_prefill_env(
     }
 }
 
+/// Environment variable enabling selective native checkpoint scalar-FP8 prefill
+/// exclusively when scoring prompt logprobs (`collect_prompt_logprobs == true`),
+/// preserving fast cuBLASLt NVFP4 prefill for all standard prompt chunks.
+pub const TENSOR_FP8_LOGPROBS_ONLY_ENV_VAR: &str = "ATLAS_TENSOR_FP8_LOGPROBS_ONLY";
+
+std::thread_local! {
+    static IN_PROMPT_LOGPROBS_PREFILL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Scoped RAII guard marking the current thread's prefill pass as collecting prompt logprobs.
+pub struct PromptLogprobsPrefillGuard {
+    prev: bool,
+}
+
+impl PromptLogprobsPrefillGuard {
+    /// Enter a prompt-logprobs prefill scope; restores the prior flag on drop.
+    #[must_use]
+    pub fn enter(active: bool) -> Self {
+        let prev = IN_PROMPT_LOGPROBS_PREFILL.with(|cell| {
+            let p = cell.get();
+            cell.set(active);
+            p
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for PromptLogprobsPrefillGuard {
+    fn drop(&mut self) {
+        IN_PROMPT_LOGPROBS_PREFILL.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Returns `true` when `ATLAS_TENSOR_FP8_LOGPROBS_ONLY` is enabled (`1|true|yes|on`).
+#[must_use]
+pub fn tensor_fp8_logprobs_only_enabled() -> bool {
+    static GATE: OnceLock<bool> = OnceLock::new();
+    *GATE.get_or_init(|| {
+        std::env::var(TENSOR_FP8_LOGPROBS_ONLY_ENV_VAR)
+            .ok()
+            .is_some_and(|raw| {
+                matches!(
+                    raw.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            })
+    })
+}
+
+/// Returns `true` when the active prefill chunk is scoring prompt logprobs AND
+/// `ATLAS_TENSOR_FP8_LOGPROBS_ONLY=1` is armed, so projections route through
+/// native checkpoint scalar-FP8 instead of cuBLASLt NVFP4.
+#[must_use]
+pub fn prefer_native_fp8_for_current_prefill() -> bool {
+    tensor_fp8_logprobs_only_enabled() && IN_PROMPT_LOGPROBS_PREFILL.with(std::cell::Cell::get)
+}
+
 /// Read and cache the effective `ATLAS_TENSOR_FP8_PREFILL` policy fail-closed.
 pub fn tensor_fp8_prefill_policy() -> Result<TensorFp8PrefillPolicy> {
     static GATE: OnceLock<std::result::Result<TensorFp8PrefillPolicy, &'static str>> =
@@ -1189,7 +1246,8 @@ fn try_tensor_fp8_prefill_proj_single_impl(
     stream: u64,
 ) -> Result<bool> {
     let policy = tensor_fp8_prefill_policy()?;
-    if !policy.is_enabled() {
+    let logprobs_override = weight_scale_opt.is_some() && prefer_native_fp8_for_current_prefill();
+    if !policy.is_enabled() && !logprobs_override {
         return Ok(false);
     }
     let cc = gpu.compute_capability();
@@ -1417,7 +1475,11 @@ fn try_tensor_fp8_prefill_proj_qkv_impl(
     stream: u64,
 ) -> Result<bool> {
     let policy = tensor_fp8_prefill_policy()?;
-    if !policy.is_enabled() {
+    let logprobs_override = q_weight_scale_opt.is_some()
+        && k_weight_scale_opt.is_some()
+        && v_weight_scale_opt.is_some()
+        && prefer_native_fp8_for_current_prefill();
+    if !policy.is_enabled() && !logprobs_override {
         return Ok(false);
     }
     let cc = gpu.compute_capability();
@@ -1597,7 +1659,8 @@ pub fn try_tensor_fp8_prefill_proj_pair_strided_scaled(
     stream: u64,
 ) -> Result<bool> {
     let policy = tensor_fp8_prefill_policy()?;
-    if !policy.is_enabled() {
+    let logprobs_override = prefer_native_fp8_for_current_prefill();
+    if !policy.is_enabled() && !logprobs_override {
         return Ok(false);
     }
     let cc = gpu.compute_capability();
@@ -2801,5 +2864,20 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[test]
+    fn prompt_logprobs_prefill_guard_restores_nested_thread_local_state() {
+        assert!(!IN_PROMPT_LOGPROBS_PREFILL.with(std::cell::Cell::get));
+        {
+            let _outer = PromptLogprobsPrefillGuard::enter(true);
+            assert!(IN_PROMPT_LOGPROBS_PREFILL.with(std::cell::Cell::get));
+            {
+                let _inner = PromptLogprobsPrefillGuard::enter(false);
+                assert!(!IN_PROMPT_LOGPROBS_PREFILL.with(std::cell::Cell::get));
+            }
+            assert!(IN_PROMPT_LOGPROBS_PREFILL.with(std::cell::Cell::get));
+        }
+        assert!(!IN_PROMPT_LOGPROBS_PREFILL.with(std::cell::Cell::get));
     }
 }

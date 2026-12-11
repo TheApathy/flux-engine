@@ -77,6 +77,8 @@ impl TransformerModel {
                 .profile_first_pending
                 .swap(false, std::sync::atomic::Ordering::Relaxed);
 
+        let _logprobs_fp8_guard =
+            crate::layers::ops::PromptLogprobsPrefillGuard::enter(seq.collect_prompt_logprobs);
         let ctx = ForwardContext {
             buffers: &self.buffers,
             gpu: self.gpu.as_ref(),

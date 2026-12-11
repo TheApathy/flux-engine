@@ -371,6 +371,8 @@ pub struct DenseFfnLayer {
     /// `w4a16_gemv_sparse_cols` — column-sparse GEMV for the SPARSE draft
     /// path. Handle 0 disables the sparse draft (falls back to dense GEMV).
     pub(super) w4a16_gemv_sparse_cols_k: KernelHandle,
+    /// Decode-only Hadamard-64 QTIP dense FFN sidecar (`ATLAS_DENSE_FFN_QTIP_DIR`).
+    pub(super) qtip_sidecar: Option<super::qtip_sidecar::DenseFfnQtipSidecar>,
     /// Lazily-allocated per-layer keep_idx / keep_len device scratch for the
     /// sparse draft path. `Mutex` because `forward_draft_sparse` takes `&self`.
     sparse_draft_scratch: Mutex<Option<SparseDraftScratch>>,
@@ -757,6 +759,7 @@ impl DenseFfnLayer {
                 "w4a16_gemv_sparse_cols",
                 "w4a16_gemv_sparse_cols",
             ),
+            qtip_sidecar: None,
             sparse_draft_scratch: Mutex::new(None),
         })
     }
@@ -917,6 +920,17 @@ impl DenseFfnLayer {
             up_proj: up,
             down_proj: down,
         });
+    }
+
+    /// Attach a decode-only Hadamard-64 QTIP dense FFN sidecar to this layer.
+    pub fn set_qtip_sidecar(&mut self, sidecar: super::qtip_sidecar::DenseFfnQtipSidecar) {
+        self.qtip_sidecar = Some(sidecar);
+    }
+
+    /// True when this layer has a decode-only QTIP dense FFN sidecar installed.
+    #[must_use]
+    pub fn has_qtip_sidecar(&self) -> bool {
+        self.qtip_sidecar.is_some()
     }
 
     /// Whether this layer can execute batched `forward_kgamma` (quantized W4/W3

@@ -65,7 +65,8 @@ impl Qwen3AttentionLayer {
         .map_err(anyhow::Error::msg)?;
 
         let qg_out = ctx.buffers.qkv_output();
-        if !dual_kv
+        if !ops::prefer_native_fp8_for_current_prefill()
+            && !dual_kv
             && !self.k_eq_v
             && compatible_weights
             && self.q_fp8w_t.is_none()

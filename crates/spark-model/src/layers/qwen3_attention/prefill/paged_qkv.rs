@@ -92,7 +92,8 @@ impl Qwen3AttentionLayer {
         // Select before Q so an eligible explicit request cannot partially run
         // the parent Q/K/V sequence and then fail or silently fall back.
         let qg_out = ctx.buffers.qkv_output();
-        if !dual_kv
+        if !ops::prefer_native_fp8_for_current_prefill()
+            && !dual_kv
             && !self.k_eq_v
             && compatible_weights
             && self.q_fp8w_t.is_none()

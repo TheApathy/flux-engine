@@ -267,6 +267,7 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
             )
         });
         let mut w3_session = ffn::prepare_w3_session(config, gpu)?;
+        let mut qtip_session = crate::layers::dense_ffn::DenseFfnQtipSession::prepare(config, gpu)?;
         let ffn_context = ffn::DenseFfnLoadContext::new(
             store,
             config,
@@ -296,7 +297,8 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
             let input_norm = dense(store, &format!("{lp}.input_layernorm.weight"))?;
             let post_attn_norm = dense(store, &format!("{lp}.post_attention_layernorm.weight"))?;
 
-            let (ffn, released_gate_up) = ffn_context.load(i, &lp, &mut w3_session)?;
+            let (ffn, released_gate_up) =
+                ffn_context.load(i, &lp, &mut w3_session, &mut qtip_session)?;
             let mut released = crate::memlean::ReleasedBytes {
                 ffn_gate_up: released_gate_up,
                 ..crate::memlean::ReleasedBytes::default()
@@ -532,12 +534,14 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                     if flashinfer_attn_proj_requested {
                         layer.prepare_flashinfer_projection_prefill(gpu, i, variant, config)?;
                     }
+                    let logprobs_only_fp8 = crate::layers::ops::tensor_fp8_logprobs_only_enabled();
                     let want_native_fp8_prefill = tp_size == 1
                         && kv_tp_size == 1
-                        && crate::layers::ops::tensor_fp8_prefill_policy()?.is_enabled()
-                        && !crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_enabled(
-                            gpu.compute_capability(),
-                        );
+                        && (logprobs_only_fp8
+                            || (crate::layers::ops::tensor_fp8_prefill_policy()?.is_enabled()
+                                && !crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_enabled(
+                                    gpu.compute_capability(),
+                                )));
                     let mut keep_fp8_sources = false;
                     if want_native_fp8_prefill {
                         let kv_dim = num_kv_heads * head_dim;
@@ -691,11 +695,13 @@ impl ModelWeightLoader for Qwen35DenseWeightLoader {
                         shared_splitk.as_ref(),
                     )?;
                     drop(convert_pass);
+                    let logprobs_only_fp8 = crate::layers::ops::tensor_fp8_logprobs_only_enabled();
                     let want_native_fp8_prefill = tp_size == 1
-                        && crate::layers::ops::tensor_fp8_prefill_policy()?.is_enabled()
-                        && !crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_enabled(
-                            gpu.compute_capability(),
-                        );
+                        && (logprobs_only_fp8
+                            || (crate::layers::ops::tensor_fp8_prefill_policy()?.is_enabled()
+                                && !crate::layers::dense_ffn::proj_27b_cublaslt_nvfp4_enabled(
+                                    gpu.compute_capability(),
+                                )));
                     let mut keep_fp8_sources = false;
                     if want_native_fp8_prefill {
                         let qkv_fp8 = try_native_scalar_fp8(

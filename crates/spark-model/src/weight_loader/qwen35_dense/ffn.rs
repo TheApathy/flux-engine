@@ -5,7 +5,7 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{GpuBackend, KernelHandle};
 use spark_runtime::weights::WeightStore;
 
-use crate::layers::dense_ffn::{DenseFfnWeights, SharedE2m1Scratch};
+use crate::layers::dense_ffn::{DenseFfnQtipSession, DenseFfnWeights, SharedE2m1Scratch};
 use crate::layers::shared_splitk::SharedSplitkWorkspace;
 use crate::layers::{DenseFfnLayer, FfnComponent};
 use crate::memlean::DenseLoadPlan;
@@ -64,6 +64,7 @@ impl<'a> DenseFfnLoadContext<'a> {
         layer: usize,
         layer_prefix: &str,
         w3_session: &mut Option<W3SidecarSession>,
+        qtip_session: &mut Option<DenseFfnQtipSession>,
     ) -> Result<(FfnComponent, usize)> {
         ensure!(
             !self.lean.ffn_gate_up_alias || self.flashinfer_requested,
@@ -189,6 +190,12 @@ impl<'a> DenseFfnLoadContext<'a> {
             ffn_layer.set_w3_weights(gemv, gemm_t);
             session.mark_installed(layer)?;
             tracing::info!(layer, "W3 FFN sidecar weights installed");
+        }
+        if let Some(qtip_sess) = qtip_session.as_mut()
+            && let Some(qtip) = qtip_sess.upload_layer(layer, self.gpu)?
+        {
+            ffn_layer.set_qtip_sidecar(qtip);
+            tracing::info!(layer, "QTIP dense FFN decode-only sidecar installed");
         }
         Ok((FfnComponent::Dense(ffn_layer), released_gate_up))
     }
