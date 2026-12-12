@@ -1926,7 +1926,7 @@ impl Qwen3AttentionLayer {
     /// speculative verify, using `dense_gemv_bf16_batchn` for `2..=25` rows
     /// and falling back to per-row `dense_gemv_bf16`.
     #[allow(clippy::too_many_arguments)]
-    fn project_bf16_o_rows(
+    pub(super) fn project_bf16_o_rows(
         &self,
         gpu: &dyn spark_runtime::gpu::GpuBackend,
         input: spark_runtime::gpu::DevicePtr,
@@ -1941,7 +1941,7 @@ impl Qwen3AttentionLayer {
             !weight.weight.is_null(),
             "ATLAS_QWEN4_ATTN_BF16 decode o copy is null"
         );
-        if (2..=25).contains(&rows) && self.dense_gemv_batchn_k.0 != 0 {
+        if rows >= 2 && self.dense_gemv_batchn_k.0 != 0 {
             ops::dense_gemv_batchn(
                 gpu,
                 self.dense_gemv_batchn_k,

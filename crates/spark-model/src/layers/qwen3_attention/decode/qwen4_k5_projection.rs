@@ -593,7 +593,7 @@ impl Qwen3AttentionLayer {
             let b_end = b.0.saturating_add(b_len as u64);
             a.0 < b_end && b.0 < a_end
         };
-        let can_batchn = (2..=25).contains(&rows)
+        let can_batchn = rows >= 2
             && self.dense_gemv_batchn_k.0 != 0
             && q_total <= ctx.buffers.sizes().ssm_deinterleaved
             && kv_total <= ctx.buffers.sizes().norm_output

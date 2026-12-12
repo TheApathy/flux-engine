@@ -35,6 +35,7 @@ pub(crate) const QWEN4_HC_BF16_ENV: &str = "ATLAS_QWEN4_HC_BF16";
 
 /// Every launch input the rule reads, captured once so the rule is pure.
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
 pub(crate) struct HcLaunch {
     pub(crate) is_qwen4: bool,
     pub(crate) use_native_mtp: bool,
@@ -78,24 +79,8 @@ pub(crate) fn decide_keep_bf16(selected: bool, launch: HcLaunch) -> Result<bool>
     }
     let refusals = [
         (
-            launch.use_native_mtp,
-            "native MTP verifies through the NVFP4 HC mixer; disable speculation",
-        ),
-        (
-            launch.has_dflash,
-            "DFlash verify rows need the NVFP4 HC mixer; drop --dflash",
-        ),
-        (
             launch.self_speculative,
             "self-speculative verify needs the NVFP4 HC mixer",
-        ),
-        (
-            launch.multi_batch,
-            "multi-row decode needs the NVFP4 HC batched-verify tail; use --max-batch-size 1",
-        ),
-        (
-            launch.native_batch,
-            "native Qwen4 batch decode requires the NVFP4 HC mixer; unset ATLAS_QWEN4_NATIVE_BATCH",
         ),
         (
             launch.multi_rank,
@@ -268,23 +253,7 @@ mod tests {
         assert!(decide_keep_bf16(true, HcLaunch::default()).is_err());
         let blocked = [
             HcLaunch {
-                use_native_mtp: true,
-                ..qwen4()
-            },
-            HcLaunch {
-                has_dflash: true,
-                ..qwen4()
-            },
-            HcLaunch {
                 self_speculative: true,
-                ..qwen4()
-            },
-            HcLaunch {
-                multi_batch: true,
-                ..qwen4()
-            },
-            HcLaunch {
-                native_batch: true,
                 ..qwen4()
             },
             HcLaunch {

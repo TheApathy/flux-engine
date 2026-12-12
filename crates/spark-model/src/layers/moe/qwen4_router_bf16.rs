@@ -29,6 +29,7 @@ pub(crate) enum RouterPrecision {
 
 /// Every launch input the rule reads, captured once so the rule is pure.
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
 pub(crate) struct RouterLaunch {
     pub(crate) is_qwen4: bool,
     pub(crate) use_native_mtp: bool,
@@ -73,24 +74,8 @@ pub(crate) fn decide_router_precision(
     }
     let refusals = [
         (
-            launch.use_native_mtp && launch.multi_batch,
-            "native MTP multi-row decode needs the exact NVFP4-router MoE; use --max-batch-size 1",
-        ),
-        (
-            launch.has_dflash && launch.multi_batch,
-            "DFlash multi-row verify needs the exact NVFP4-router MoE; use --max-batch-size 1",
-        ),
-        (
             launch.self_speculative,
             "self-speculative verify needs the exact NVFP4-router MoE",
-        ),
-        (
-            launch.multi_batch,
-            "multi-row decode needs the exact NVFP4-router MoE; use --max-batch-size 1",
-        ),
-        (
-            launch.native_batch,
-            "native Qwen4 batch decode requires the NVFP4 router; unset ATLAS_QWEN4_NATIVE_BATCH",
         ),
         (
             launch.multi_rank,
@@ -377,24 +362,6 @@ mod tests {
         let blocked = [
             RouterLaunch {
                 self_speculative: true,
-                ..qwen4()
-            },
-            RouterLaunch {
-                use_native_mtp: true,
-                multi_batch: true,
-                ..qwen4()
-            },
-            RouterLaunch {
-                has_dflash: true,
-                multi_batch: true,
-                ..qwen4()
-            },
-            RouterLaunch {
-                multi_batch: true,
-                ..qwen4()
-            },
-            RouterLaunch {
-                native_batch: true,
                 ..qwen4()
             },
             RouterLaunch {

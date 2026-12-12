@@ -1439,6 +1439,7 @@ impl MoeLayer {
         indices_dev: DevicePtr,
         weights_dev: DevicePtr,
         output: DevicePtr,
+        shared_blend: Option<(DevicePtr, DevicePtr)>,
         rows: usize,
         ctx: &ForwardContext,
         stream: u64,
@@ -1524,21 +1525,40 @@ impl MoeLayer {
                 stream,
             )?;
 
-            KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
-                .grid([chunk as u32, 1, 1])
-                .block([256, 1, 1])
-                .arg_ptr(slot_out_bf16)
-                .arg_ptr(out_slice)
-                .arg_i32(chunk as i32)
-                .launch(stream)?;
+            if let Some((shared_down, gate_w)) = shared_blend {
+                let shared_slice = shared_down.offset(off * h * 2);
+                KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_blend_bf16)
+                    .grid([chunk as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(slot_out_bf16)
+                    .arg_ptr(shared_slice)
+                    .arg_ptr(in_slice)
+                    .arg_ptr(gate_w)
+                    .arg_ptr(out_slice)
+                    .arg_i32(chunk as i32)
+                    .launch(stream)?;
+            } else {
+                KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
+                    .grid([chunk as u32, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(slot_out_bf16)
+                    .arg_ptr(out_slice)
+                    .arg_i32(chunk as i32)
+                    .launch(stream)?;
+            }
 
             off += chunk;
         }
 
         if !QTIP_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
             tracing::info!(
-                "QWEN4_QTIP_PREFILL_ENGAGED layer={} rows={rows} mode=chunked_pf64_8w chunk_cap={cap} experts={} H={} I={} w13_bx2={} w2_bx2={}",
+                "QWEN4_QTIP_PREFILL_ENGAGED layer={} rows={rows} mode={} chunk_cap={cap} experts={} H={} I={} w13_bx2={} w2_bx2={}",
                 qtip.layer_idx,
+                if shared_blend.is_some() {
+                    "fused_reduce_blend_pf64"
+                } else {
+                    "chunked_pf64_8w"
+                },
                 qtip.num_experts,
                 qtip.hidden_size,
                 qtip.inter_size,

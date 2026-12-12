@@ -1091,7 +1091,7 @@ impl Qwen3SsmLayer {
     /// weight retained by `ATLAS_QWEN4_GDN_BF16=1`, using `dense_gemv_bf16_batchn`
     /// when loaded and falling back to per-row `dense_gemv_bf16`.
     #[allow(clippy::too_many_arguments)]
-    fn project_bf16_rows_exact_or_k1(
+    pub(super) fn project_bf16_rows_exact_or_k1(
         &self,
         gpu: &dyn GpuBackend,
         input: DevicePtr,
@@ -1110,7 +1110,7 @@ impl Qwen3SsmLayer {
             n > 0 && k > 0,
             "BF16 SSM projection dimensions must be non-zero"
         );
-        if (2..=25).contains(&rows) && self.dense_gemv_batchn_k.0 != 0 {
+        if rows >= 2 && self.dense_gemv_batchn_k.0 != 0 {
             ops::dense_gemv_batchn(
                 gpu,
                 self.dense_gemv_batchn_k,

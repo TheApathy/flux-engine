@@ -827,7 +827,7 @@ impl MoeLayer {
                 !self.weights.gate.weight.is_null(),
                 "BF16 exact MoE router weight is null"
             );
-            if (2..=25).contains(&rows) && self.dense_gemv_batchn.0 != 0 {
+            if rows >= 2 && self.dense_gemv_batchn.0 != 0 {
                 ops::dense_gemv_batchn(
                     ctx.gpu,
                     self.dense_gemv_batchn,
@@ -2123,8 +2123,9 @@ impl MoeLayer {
             "native Qwen4 C{rows} requires the unified ATLAS_MOE_T_LANES exact-row route"
         );
         anyhow::ensure!(
-            self.gate_nvfp4.is_some() && self.w4a16_gemv.0 != 0,
-            "native Qwen4 exact MoE requires the NVFP4 router and K1 router kernel"
+            (self.gate_nvfp4.is_some() && self.w4a16_gemv.0 != 0)
+                || (!self.weights.gate.weight.is_null() && self.dense_gemv.0 != 0),
+            "native Qwen4 exact MoE requires the NVFP4 router or BF16 router with K1 router kernel"
         );
         anyhow::ensure!(
             self.correction_bias_dev.is_none() && self.moe_topk_batched.0 != 0,

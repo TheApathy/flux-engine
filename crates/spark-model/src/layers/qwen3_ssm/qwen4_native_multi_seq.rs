@@ -359,16 +359,29 @@ impl Qwen3SsmLayer {
         // pointers.  This is cross-request batching, not speculative sequence
         // recurrence.
         let deinterleaved = ctx.buffers.ssm_deinterleaved();
-        self.project_nvfp4_rows_exact_or_k1(
-            ctx.gpu,
-            input,
-            qkvz,
-            deinterleaved,
-            rows as u32,
-            qkvz_size as u32,
-            h as u32,
-            stream,
-        )?;
+        if let Some(ref dense_qkvz) = self.qkvz_dense_decode_only {
+            self.project_bf16_rows_exact_or_k1(
+                ctx.gpu,
+                input,
+                dense_qkvz,
+                deinterleaved,
+                rows as u32,
+                qkvz_size as u32,
+                h as u32,
+                stream,
+            )?;
+        } else {
+            self.project_nvfp4_rows_exact_or_k1(
+                ctx.gpu,
+                input,
+                qkvz,
+                deinterleaved,
+                rows as u32,
+                qkvz_size as u32,
+                h as u32,
+                stream,
+            )?;
+        }
         let gates = ctx.buffers.ssm_gates();
         ops::dense_gemv_ba_gates_batchn(
             ctx.gpu,
@@ -464,16 +477,29 @@ impl Qwen3SsmLayer {
             stream,
         )?;
         let output = ctx.buffers.moe_output();
-        self.project_nvfp4_rows_exact_or_k1(
-            ctx.gpu,
-            normed,
-            &self.ssm.out_proj,
-            output,
-            rows as u32,
-            h as u32,
-            value_dim as u32,
-            stream,
-        )?;
+        if let Some(ref dense_out) = self.out_proj_dense_decode_only {
+            self.project_bf16_rows_exact_or_k1(
+                ctx.gpu,
+                normed,
+                dense_out,
+                output,
+                rows as u32,
+                h as u32,
+                value_dim as u32,
+                stream,
+            )?;
+        } else {
+            self.project_nvfp4_rows_exact_or_k1(
+                ctx.gpu,
+                normed,
+                &self.ssm.out_proj,
+                output,
+                rows as u32,
+                h as u32,
+                value_dim as u32,
+                stream,
+            )?;
+        }
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm
         {

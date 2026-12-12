@@ -804,7 +804,18 @@ impl Qwen3SsmLayer {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("cross-sequence SSM verify requires NVFP4 QKVZ"))?;
         let deinterleaved = ctx.buffers.ssm_deinterleaved();
-        if tc_dense_fp8 && ssm_tc_dense_fp8_available(ctx.gpu, qkvz, rows, qkvz_size, h) {
+        if let Some(ref dense_qkvz) = self.qkvz_dense_decode_only {
+            self.project_bf16_rows_exact_or_k1(
+                ctx.gpu,
+                attn_inputs,
+                dense_qkvz,
+                deinterleaved,
+                rows as u32,
+                qkvz_size as u32,
+                h as u32,
+                stream,
+            )?;
+        } else if tc_dense_fp8 && ssm_tc_dense_fp8_available(ctx.gpu, qkvz, rows, qkvz_size, h) {
             // `qwen4_fast_proj` uses its own private scratch and the already-cached
             // FP8 weight table, strictly disjoint from every arena in `ctx.buffers`.
             crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
@@ -956,7 +967,18 @@ impl Qwen3SsmLayer {
 
         // ── Row-parallel: output projection and attention inject ──
         let output = ctx.buffers.moe_output();
-        if tc_dense_fp8
+        if let Some(ref dense_out) = self.out_proj_dense_decode_only {
+            self.project_bf16_rows_exact_or_k1(
+                ctx.gpu,
+                normed,
+                dense_out,
+                output,
+                rows as u32,
+                h as u32,
+                value_dim as u32,
+                stream,
+            )?;
+        } else if tc_dense_fp8
             && crate::layers::qwen4_fast_proj::batched_verify_dense_proj_tc_admits_with_policy(
                 rows,
                 h,

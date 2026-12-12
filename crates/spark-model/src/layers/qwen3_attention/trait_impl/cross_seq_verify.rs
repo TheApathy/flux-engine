@@ -751,7 +751,18 @@ impl Qwen3AttentionLayer {
                 h,
                 crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled(),
             );
-        if oproj_tc_fp8
+        if let Some(o_bf16) = self.o_dense_bf16_decode.as_ref() {
+            self.project_bf16_o_rows(
+                ctx.gpu,
+                staging.raw_rows,
+                o_bf16,
+                o_out,
+                rows as u32,
+                h as u32,
+                attn_width as u32,
+                stream,
+            )?;
+        } else if oproj_tc_fp8
             && self.try_qwen4_oproj_direct_nvfp4(
                 staging.raw_rows,
                 o_out,

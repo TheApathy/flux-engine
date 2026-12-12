@@ -889,13 +889,13 @@ impl MoeLayer {
             )?;
         }
 
-        // Large standalone QTIP or native-FP8 routed prefill chunks (`rows > single_shot_cap`,
-        // e.g. 16K wide chunks): execute routed MoE in `<= cap`-row slices directly into
-        // `moe_output` so the shared `[picks, H]` `expert_down_out` arena never overflows,
-        // then blend `shared_down_out`.
+        // Standalone QTIP prefill (all lengths: fuses `prerot_and_buckets` + `pf64_8w` +
+        // `reduce_slots8_blend_bf16`, skipping `moe_sort_by_expert` and the extra `moe_batched_blend`
+        // read-modify-write!) and large native-FP8 routed prefill chunks (`rows > single_shot_cap`,
+        // e.g. 16K wide chunks) so `expert_down_out` never overflows.
         let chunked_routed_mode = if let Some(qtip) = self.qtip_prefill()
-            && num_tokens > self.qtip_prefill_single_shot_cap(&qtip, ctx)
             && self.pre_expert_norm.is_none()
+            && !super::dump::enabled()
         {
             Some(Ok(qtip))
         } else if self.has_fp8_routed()
@@ -908,6 +908,26 @@ impl MoeLayer {
         };
         if let Some(mode) = chunked_routed_mode {
             let output = ctx.buffers.moe_output();
+            let shared_down_out = ctx.buffers.attn_output();
+            let is_ep_prefill =
+                ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
+            let gate_w = self.weights.shared_expert_gate.weight;
+            let qtip_fused_blend = if mode.is_ok()
+                && has_shared
+                && !is_ep_prefill
+                && !shared_down_out.is_null()
+                && shared_down_out.0.is_multiple_of(16)
+                && input.0.is_multiple_of(16)
+                && output.0.is_multiple_of(16)
+                && (gate_w.is_null() || gate_w.0.is_multiple_of(16))
+            {
+                if use_overlap {
+                    overlap_join_guard.join()?;
+                }
+                Some((shared_down_out, gate_w))
+            } else {
+                None
+            };
             let routed_res = match mode {
                 Ok(qtip) => self.forward_qtip_prefill_chunked(
                     &qtip,
@@ -915,6 +935,7 @@ impl MoeLayer {
                     indices_dev,
                     weights_dev,
                     output,
+                    qtip_fused_blend,
                     num_tokens,
                     ctx,
                     stream,
@@ -937,14 +958,11 @@ impl MoeLayer {
                 self.weights.shared_expert_gate.weight,
                 num_tokens,
             );
-            let shared_down_out = ctx.buffers.attn_output();
             let _ = crate::layers::qwen4_hyper::pending::take_shared_out_mxfp8(
                 shared_down_out,
                 num_tokens,
             );
-            let is_ep_prefill =
-                ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
-            if has_shared && !is_ep_prefill {
+            if has_shared && !is_ep_prefill && qtip_fused_blend.is_none() {
                 if use_overlap {
                     overlap_join_guard.join()?;
                 }

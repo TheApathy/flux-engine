@@ -821,7 +821,7 @@ impl Qwen3AttentionLayer {
     /// K1-order exact M4/M17/M32 route for gated ordinary-NVFP4 attention. QG is
     /// deinterleaved at the exact BF16 output store; dual K/V remains row-major.
     fn ms_qkv_exact(&self, c: &MultiSeqCtx<'_>, m17_astage: bool) -> Result<()> {
-        if attn_qkv_exact_strided_requested()? {
+        if attn_qkv_exact_strided_requested()? && self.q_dense_bf16_decode.is_none() {
             return self.ms_qkv_exact_strided(c, m17_astage);
         }
 
@@ -852,54 +852,80 @@ impl Qwen3AttentionLayer {
         let k_scratch = fwd.buffers.attn_output();
         let v_scratch = k_scratch.offset(n * kv_bytes);
 
-        let mut row_off = 0usize;
-        while row_off < n {
-            let rem = n - row_off;
-            let chunk = if m17_astage {
-                rem
-            } else if rem == 33 {
-                17
-            } else {
-                rem.min(32)
-            };
-            let in_ptr = normed.offset(row_off * h * bf16);
-            ops::w4a16_gemv_qg_exact(
+        if let (Some(q_bf16), Some(k_bf16), Some(v_bf16)) = (
+            self.q_dense_bf16_decode.as_ref(),
+            self.k_dense_bf16_decode.as_ref(),
+            self.v_dense_bf16_decode.as_ref(),
+        ) {
+            self.project_bf16_o_rows(
+                fwd.gpu, normed, q_bf16, q_scratch, n as u32, q_proj_dim, h as u32, stream,
+            )?;
+            ops::deinterleave_qg(
                 fwd.gpu,
-                if m17_astage {
-                    self.w4a16_exact_qkv_m17_astage_kernels.qg()
-                } else {
-                    self.w4a16_exact_qkv_kernels.qg_for_rows(chunk)
-                },
-                in_ptr,
-                q_weight,
-                q_scratch.offset(row_off * q_proj_bytes),
-                chunk as u32,
-                q_proj_dim,
-                h as u32,
+                self.deinterleave_qg_k,
+                q_scratch,
+                n as u32,
                 nq,
                 hd,
                 q_proj_dim,
                 stream,
             )?;
-            ops::w4a16_gemv_dual_kv_exact(
-                fwd.gpu,
-                if m17_astage {
-                    self.w4a16_exact_qkv_m17_astage_kernels.dual_kv()
-                } else {
-                    self.w4a16_exact_qkv_kernels.dual_kv_for_rows(chunk)
-                },
-                in_ptr,
-                k_weight,
-                k_scratch.offset(row_off * kv_bytes),
-                v_weight,
-                v_scratch.offset(row_off * kv_bytes),
-                chunk as u32,
-                kv_dim,
-                h as u32,
-                kv_dim,
-                stream,
+            self.project_bf16_o_rows(
+                fwd.gpu, normed, k_bf16, k_scratch, n as u32, kv_dim, h as u32, stream,
             )?;
-            row_off += chunk;
+            self.project_bf16_o_rows(
+                fwd.gpu, normed, v_bf16, v_scratch, n as u32, kv_dim, h as u32, stream,
+            )?;
+        } else {
+            let mut row_off = 0usize;
+            while row_off < n {
+                let rem = n - row_off;
+                let chunk = if m17_astage {
+                    rem
+                } else if rem == 33 {
+                    17
+                } else {
+                    rem.min(32)
+                };
+                let in_ptr = normed.offset(row_off * h * bf16);
+                ops::w4a16_gemv_qg_exact(
+                    fwd.gpu,
+                    if m17_astage {
+                        self.w4a16_exact_qkv_m17_astage_kernels.qg()
+                    } else {
+                        self.w4a16_exact_qkv_kernels.qg_for_rows(chunk)
+                    },
+                    in_ptr,
+                    q_weight,
+                    q_scratch.offset(row_off * q_proj_bytes),
+                    chunk as u32,
+                    q_proj_dim,
+                    h as u32,
+                    nq,
+                    hd,
+                    q_proj_dim,
+                    stream,
+                )?;
+                ops::w4a16_gemv_dual_kv_exact(
+                    fwd.gpu,
+                    if m17_astage {
+                        self.w4a16_exact_qkv_m17_astage_kernels.dual_kv()
+                    } else {
+                        self.w4a16_exact_qkv_kernels.dual_kv_for_rows(chunk)
+                    },
+                    in_ptr,
+                    k_weight,
+                    k_scratch.offset(row_off * kv_bytes),
+                    v_weight,
+                    v_scratch.offset(row_off * kv_bytes),
+                    chunk as u32,
+                    kv_dim,
+                    h as u32,
+                    kv_dim,
+                    stream,
+                )?;
+                row_off += chunk;
+            }
         }
 
         for row in 0..n {

@@ -42,6 +42,7 @@ pub struct Qwen4HyperConnection {
     /// `gemv/dense_gemv_bf16`; resolved lazily, zero when no `*_bf16` field
     /// above is set.
     dense_gemv_k: KernelHandle,
+    dense_gemv_batchn_k: KernelHandle,
     group_norm_k: KernelHandle,
     silu_div_k: KernelHandle,
     mix_k: KernelHandle,
@@ -230,6 +231,11 @@ impl Qwen4HyperConnection {
             // hard load error instead.
             dense_gemv_k: if bf16_decode {
                 gpu.kernel("gemv", "dense_gemv_bf16")?
+            } else {
+                KernelHandle(0)
+            },
+            dense_gemv_batchn_k: if bf16_decode {
+                crate::layers::try_kernel(gpu, "gemv", "dense_gemv_bf16_batchn")
             } else {
                 KernelHandle(0)
             },
@@ -1705,7 +1711,8 @@ impl Qwen4HyperConnection {
         } else {
             BatchedVerifyTcComponent::FinalMixer
         };
-        if batched_verify_tc_dense_scope_active()
+        if self.down_bf16.is_none()
+            && batched_verify_tc_dense_scope_active()
             && batched_verify_tc_component_active(tc_component, num_tokens, false)
             && let Some(mixed) = self.try_prepare_batched_tc_dense(
                 hyper,
@@ -1735,6 +1742,101 @@ impl Qwen4HyperConnection {
 
         let down_out = buffers.ssm_ba();
         let inject_logits = down_out.offset(down_bytes);
+        if let (Some(down_bf16), Some(up_bf16)) = (self.down_bf16.as_ref(), self.up_bf16.as_ref()) {
+            let project_bf16 = |input: DevicePtr,
+                                weight: &DenseWeight,
+                                output: DevicePtr,
+                                n: u32,
+                                k: u32|
+             -> Result<()> {
+                if num_tokens >= 2 && self.dense_gemv_batchn_k.0 != 0 {
+                    ops::dense_gemv_batchn(
+                        gpu,
+                        self.dense_gemv_batchn_k,
+                        input,
+                        weight,
+                        output,
+                        num_tokens as u32,
+                        n,
+                        k,
+                        stream,
+                    )
+                } else {
+                    for row in 0..num_tokens {
+                        ops::dense_gemv(
+                            gpu,
+                            self.dense_gemv_k,
+                            input.offset(row * k as usize * 2),
+                            weight,
+                            output.offset(row * n as usize * 2),
+                            n,
+                            k,
+                            stream,
+                        )?;
+                    }
+                    Ok(())
+                }
+            };
+            project_bf16(residual, down_bf16, down_out, self.rank as u32, r as u32)?;
+            if let Some(inject_bf16) = self.inject_bf16.as_ref() {
+                project_bf16(
+                    residual,
+                    inject_bf16,
+                    inject_logits,
+                    self.hc_count as u32,
+                    r as u32,
+                )?;
+            }
+            KernelLaunch::new(gpu, self.silu_div_k)
+                .grid([div_ceil((num_tokens * self.rank) as u32, 256), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(down_out)
+                .arg_u32((num_tokens * self.rank) as u32)
+                .arg_f32(self.hc_count as f32)
+                .launch(stream)?;
+            let mix_logits = buffers.qkv_output();
+            let mixed = out_mixed.unwrap_or_else(|| buffers.norm_output());
+            project_bf16(down_out, up_bf16, mix_logits, r as u32, self.rank as u32)?;
+            if self.inject.is_some()
+                && self.mix_save_inject_k.0 != 0
+                && self.hc_count <= 256
+                && (self.hidden_size.is_multiple_of(256) || self.hidden_size % 256 >= self.hc_count)
+            {
+                KernelLaunch::new(gpu, self.mix_save_inject_k)
+                    .grid([num_tokens as u32, div_ceil(self.hidden_size as u32, 256), 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(residual)
+                    .arg_ptr(mix_logits)
+                    .arg_ptr(inject_logits)
+                    .arg_ptr(mixed)
+                    .arg_u32(self.hidden_size as u32)
+                    .arg_u32(self.hc_count as u32)
+                    .launch(stream)?;
+            } else {
+                KernelLaunch::new(gpu, self.mix_k)
+                    .grid([num_tokens as u32, div_ceil(self.hidden_size as u32, 256), 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(residual)
+                    .arg_ptr(mix_logits)
+                    .arg_ptr(inject_logits)
+                    .arg_ptr(mixed)
+                    .arg_u32(self.hidden_size as u32)
+                    .arg_u32(self.hc_count as u32)
+                    .launch(stream)?;
+                if self.inject.is_some() {
+                    KernelLaunch::new(gpu, self.save_inject_k)
+                        .grid([div_ceil((num_tokens * self.hc_count) as u32, 256), 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(residual)
+                        .arg_ptr(inject_logits)
+                        .arg_u32(self.hidden_size as u32)
+                        .arg_u32(self.hc_count as u32)
+                        .arg_u32(num_tokens as u32)
+                        .launch(stream)?;
+                }
+            }
+            return Ok(mixed);
+        }
         let exact_kernels = ops::W4a16ExactLmHeadKernels::new(
             self.w4a16_gemv_exact_m4_k,
             self.w4a16_gemv_exact_m8_k,

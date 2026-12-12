@@ -49,6 +49,7 @@ pub(crate) enum SharedPrecision {
 
 /// Every launch input the rule reads, captured once so the rule is pure.
 #[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
 pub(crate) struct SharedLaunch {
     pub(crate) is_qwen4: bool,
     pub(crate) use_native_mtp: bool,
@@ -104,24 +105,8 @@ pub(crate) fn decide_shared_precision(
     }
     let refusals = [
         (
-            launch.use_native_mtp && launch.multi_batch,
-            "native MTP multi-row decode needs the exact NVFP4 shared-expert kernels; use --max-batch-size 1",
-        ),
-        (
-            launch.has_dflash && launch.multi_batch,
-            "DFlash multi-row verify needs the exact NVFP4 shared-expert kernels; use --max-batch-size 1",
-        ),
-        (
             launch.self_speculative,
             "self-speculative verify needs the exact NVFP4 shared-expert kernels",
-        ),
-        (
-            launch.multi_batch,
-            "multi-row decode needs the exact NVFP4 shared-expert kernels; use --max-batch-size 1",
-        ),
-        (
-            launch.native_batch,
-            "native Qwen4 batch decode requires the NVFP4 shared expert; unset ATLAS_QWEN4_NATIVE_BATCH",
         ),
         (
             launch.multi_rank,
@@ -326,7 +311,7 @@ impl super::MoeLayer {
                          n: u32,
                          k: u32|
          -> Result<()> {
-            if (2..=25).contains(&rows) && self.dense_gemv_batchn.0 != 0 {
+            if rows >= 2 && self.dense_gemv_batchn.0 != 0 {
                 super::ops::dense_gemv_batchn(
                     ctx.gpu,
                     self.dense_gemv_batchn,
@@ -458,24 +443,6 @@ mod tests {
         let blocked = [
             SharedLaunch {
                 self_speculative: true,
-                ..qwen4()
-            },
-            SharedLaunch {
-                use_native_mtp: true,
-                multi_batch: true,
-                ..qwen4()
-            },
-            SharedLaunch {
-                has_dflash: true,
-                multi_batch: true,
-                ..qwen4()
-            },
-            SharedLaunch {
-                multi_batch: true,
-                ..qwen4()
-            },
-            SharedLaunch {
-                native_batch: true,
                 ..qwen4()
             },
             SharedLaunch {

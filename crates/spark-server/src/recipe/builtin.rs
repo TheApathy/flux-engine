@@ -59,6 +59,10 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/qwen3.8-flash-next-v133-local.yaml"),
     ),
     (
+        "qwen3.8/qwen3.8-flash-next-qtip-4bpw-v133-local",
+        include_str!("builtin/qwen3.8-flash-next-qtip-4bpw-v133-local.yaml"),
+    ),
+    (
         "qwen4/qwen4-35b-a3b-qtip-dspark16-local",
         include_str!("builtin/qwen4-35b-a3b-qtip-dspark16-local.yaml"),
     ),
@@ -180,6 +184,7 @@ mod tests {
                 "Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid",
                 Some("qwen3.8-flash-next"),
             ),
+            ("Qwen3.8-Flash-Next-QTIP-4bpw", Some("qwen3.8-flash-next")),
             ("Qwen4-35B-A3B-NVFP4-Hybrid", Some("qwen4-35b-a3b")),
             ("Qwen4-35B-A3B-QTIP-4bpw-LDLQ", Some("qwen4-35b-a3b")),
             ("Qwen4-35B-A3B-QTIP-5bpw", Some("qwen4-35b-a3b")),

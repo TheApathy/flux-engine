@@ -506,6 +506,8 @@ def main():
     ap.add_argument("--damp", type=float, default=0.50, help="LDLQ Hessian diagonal damping fraction (default: 0.50)")
     ap.add_argument("--lut", type=Path, default=None, help="Optional pre-fitted 1024-byte HYB-2048 LUT file")
     ap.add_argument("--arch", type=str, default="sm_121a", help="CUDA nvcc target arch (default: sm_121a)")
+    ap.add_argument("--in-place-qtip", action="store_true", help="Reuse existing non-routed shard 1 in --out and only rewrite QTIP shards + config.json")
+    ap.add_argument("--max-layers", type=int, default=0, help="Optional layer cap for quick verification (0 = all layers)")
     args = ap.parse_args()
 
     bits_x2 = int(round(args.bits * 2))
@@ -538,11 +540,32 @@ def main():
             shard_cache[shard_name] = safe_open(str(args.src / shard_name), framework="pt", device="cuda")
         return shard_cache[shard_name]
 
+    e2m1_lut = torch.tensor(
+        [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+        dtype=torch.float32,
+        device="cuda",
+    )
+
     def load_dequant_gpu(prefix: str) -> torch.Tensor:
-        w_key, s_key = prefix + ".weight", prefix + ".weight_scale_inv"
-        w = get_shard(src_wm[w_key]).get_tensor(w_key).to(torch.float32)
-        if s_key in src_wm:
-            s = get_shard(src_wm[s_key]).get_tensor(s_key).to(torch.float32)
+        w_key = prefix + ".weight"
+        s_inv_key = prefix + ".weight_scale_inv"
+        s_nv_key = prefix + ".weight_scale"
+        s2_nv_key = prefix + ".weight_scale_2"
+        raw_w = get_shard(src_wm[w_key]).get_tensor(w_key)
+        if raw_w.dtype == torch.uint8 and s_nv_key in src_wm:
+            # ModelOpt NVFP4: [N, K/2] uint8 packed E2M1 + [N, K/16] FP8 scale + scalar scale2
+            lo = e2m1_lut[(raw_w & 0x0F).to(torch.int64)]
+            hi = e2m1_lut[((raw_w >> 4) & 0x0F).to(torch.int64)]
+            w = torch.stack([lo, hi], dim=-1).reshape(raw_w.shape[0], raw_w.shape[1] * 2)
+            sc = get_shard(src_wm[s_nv_key]).get_tensor(s_nv_key).to(torch.float32)
+            w = w * sc.repeat_interleave(16, dim=1)
+            if s2_nv_key in src_wm:
+                s2 = get_shard(src_wm[s2_nv_key]).get_tensor(s2_nv_key).to(torch.float32)
+                w = w * s2
+            return w
+        w = raw_w.to(torch.float32)
+        if s_inv_key in src_wm:
+            s = get_shard(src_wm[s_inv_key]).get_tensor(s_inv_key).to(torch.float32)
             if s.ndim == 2:
                 bh, bw = w.shape[0] // s.shape[0], w.shape[1] // s.shape[1]
                 w = w * s.repeat_interleave(bh, dim=0).repeat_interleave(bw, dim=1)
@@ -573,17 +596,51 @@ def main():
         d_lut_f2 = fit_hyb2048_lut(lib, bits_x2, torch.cat(sample_tiles, dim=0).contiguous(), beam=min(args.beam, 16))
         lut_bytes = d_lut_f2.cpu().numpy().astype(np.float16).tobytes()
 
-    if args.out.exists():
-        shutil.rmtree(args.out)
-    args.out.mkdir(parents=True, exist_ok=True)
-    for item in args.src.iterdir():
-        if item.name.endswith(".safetensors") or item.name == "model.safetensors.index.json":
-            continue
-        dst = args.out / item.name
-        if item.is_dir():
-            shutil.copytree(item, dst)
-        else:
-            shutil.copy2(item, dst)
+    if args.max_layers > 0:
+        num_layers = min(num_layers, args.max_layers)
+
+    layers_per_shard = 8
+    n_qtip_shards = (num_layers + layers_per_shard - 1) // layers_per_shard
+    total_shards = 1 + n_qtip_shards
+    new_wm, total_size = {}, 0
+    s1_name = f"model-00001-of-{total_shards:05d}.safetensors"
+
+    if args.in_place_qtip and (args.out / s1_name).exists() and (args.out / "model.safetensors.index.json").exists():
+        old_idx = json.loads((args.out / "model.safetensors.index.json").read_text())
+        with safe_open(str(args.out / s1_name), framework="pt", device="cpu") as sf:
+            for k in sf.keys():
+                t = sf.get_tensor(k)
+                new_wm[k] = s1_name
+                total_size += t.numel() * t.element_size()
+        print(f"Reusing existing non-routed shard {s1_name} ({len(new_wm)} tensors)", flush=True)
+    else:
+        if args.out.exists():
+            shutil.rmtree(args.out)
+        args.out.mkdir(parents=True, exist_ok=True)
+        for item in args.src.iterdir():
+            if item.name.endswith(".safetensors") or item.name == "model.safetensors.index.json":
+                continue
+            dst = args.out / item.name
+            if item.is_dir():
+                shutil.copytree(item, dst)
+            else:
+                shutil.copy2(item, dst)
+
+        # Shard 1: non-routed weights + qtip.hyb2048_lut
+        shard_to_keys = {}
+        for k, sname in src_wm.items():
+            if not ROUTED_EXPERT_RE.match(k):
+                shard_to_keys.setdefault(sname, []).append(k)
+        non_routed = {"qtip.hyb2048_lut": torch.from_numpy(np.frombuffer(lut_bytes, dtype=np.uint8).copy())}
+        for sname, keys in sorted(shard_to_keys.items()):
+            with safe_open(str(args.src / sname), framework="pt", device="cpu") as sf:
+                for k in keys:
+                    non_routed[k] = sf.get_tensor(k)
+        save_file(non_routed, str(args.out / s1_name))
+        for k, t in non_routed.items():
+            new_wm[k] = s1_name
+            total_size += t.numel() * t.element_size()
+        del non_routed
 
     cfg["quantization_config"] = {
         "quant_method": "qtip",
@@ -596,28 +653,6 @@ def main():
         "non_routed_dtype": "bfloat16",
     }
     (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
-
-    layers_per_shard = 8
-    n_qtip_shards = (num_layers + layers_per_shard - 1) // layers_per_shard
-    total_shards = 1 + n_qtip_shards
-    new_wm, total_size = {}, 0
-
-    # Shard 1: non-routed weights + qtip.hyb2048_lut
-    shard_to_keys = {}
-    for k, sname in src_wm.items():
-        if not ROUTED_EXPERT_RE.match(k):
-            shard_to_keys.setdefault(sname, []).append(k)
-    non_routed = {"qtip.hyb2048_lut": torch.from_numpy(np.frombuffer(lut_bytes, dtype=np.uint8).copy())}
-    for sname, keys in sorted(shard_to_keys.items()):
-        with safe_open(str(args.src / sname), framework="pt", device="cpu") as sf:
-            for k in keys:
-                non_routed[k] = sf.get_tensor(k)
-    s1_name = f"model-00001-of-{total_shards:05d}.safetensors"
-    save_file(non_routed, str(args.out / s1_name))
-    for k, t in non_routed.items():
-        new_wm[k] = s1_name
-        total_size += t.numel() * t.element_size()
-    del non_routed
 
     n_blks_i, k_blks_h = inter // 16, hidden // 16
     h_blks_32, g_down = hidden // 32, inter // 16
@@ -691,24 +726,80 @@ def main():
                 rs_2 = rs_f16.view(b_sz, 2, n_blks_i, 16)
                 w13_q_list.append(q13)
                 w13_rs_list.append(torch.cat([rs_2[:, 0], rs_2[:, 1]], dim=2).contiguous().cpu())
+                w13_rec_had = (w_hat_n * rs_f16.to(torch.float32).unsqueeze(1)).view(b_sz, 2, inter, hidden)
                 del wg, wu, w13
 
                 wd = torch.stack([load_dequant_gpu(f"{lp}.mlp.experts.{e}.down_proj") for e in range(e0, e1)], dim=0)
                 w2_had = (wd.view(b_sz, hidden, inter // 64, 64) @ h64).view(b_sz, hidden, inter)
                 rs2_0 = w2_had.pow(2).mean(dim=2, keepdim=True).sqrt().clamp_min(1e-8)
                 w2_norm = w2_had / rs2_0
-                tiles2 = w2_norm.view(b_sz, h_blks_32, 2, 16, g_down, 16).permute(0, 1, 2, 4, 3, 5).contiguous().view(-1, 256)
-                n_t2 = tiles2.shape[0]
-                ob2 = torch.empty((n_t2, tile_bytes), dtype=torch.uint8, device="cuda")
-                od2 = torch.empty((n_t2, 256), dtype=torch.float32, device="cuda")
-                rc = lib.encode_qtip_weighted(bits_x2, tiles2.data_ptr(), d_lut_f2.data_ptr(), 0, n_t2, ob2.data_ptr(), od2.data_ptr(), n_t2, args.beam, 0)
-                assert rc == 0
-                w2_hat_n = od2.view(b_sz, h_blks_32, 2, g_down, 16, 16).permute(0, 1, 2, 4, 3, 5).reshape(b_sz, hidden, inter)
-                rs2_f16 = (torch.sum(w2_had * w2_hat_n, dim=2) / torch.sum(w2_hat_n * w2_hat_n, dim=2).clamp_min(1e-12)).to(torch.float16)
-                q2 = ob2.view(b_sz, h_blks_32, 2, g_down, tile_bytes).permute(0, 1, 3, 2, 4).contiguous().cpu()
+                if l_tilde13 is not None and x_had is not None:
+                    # Per-expert Hadamard-space Hessian H2_e from quantized W13_hat + SiLU
+                    h2_list = []
+                    h2_sum = torch.zeros((inter, inter), dtype=torch.float64, device="cuda")
+                    h2_cnt = 0
+                    for bi in range(b_sz):
+                        e_id = e0 + bi
+                        mask = (top_idx == e_id).any(dim=-1)
+                        n_sel = int(mask.sum().item())
+                        if n_sel >= 16:
+                            xe_h = x_had[mask]
+                            g_act = xe_h @ w13_rec_had[bi, 0].T
+                            u_act = xe_h @ w13_rec_had[bi, 1].T
+                            z_act = F.silu(g_act) * u_act
+                            z_had = (z_act.view(n_sel, inter // 64, 64) @ h64).view(n_sel, inter)
+                            he = (z_had.T @ z_had).to(torch.float64) / n_sel
+                            h2_list.append((he, n_sel))
+                            h2_sum += he
+                            h2_cnt += 1
+                        else:
+                            h2_list.append((None, 0))
+                    h2_mean = (h2_sum / max(h2_cnt, 1)) if h2_cnt > 0 else torch.eye(inter, dtype=torch.float64, device="cuda")
+                    eye_i = torch.eye(inter, dtype=torch.float64, device="cuda")
+                    h2_batch = []
+                    for he, n_sel in h2_list:
+                        if he is not None:
+                            alpha = min(1.0, n_sel / 256.0)
+                            hm = alpha * he + (1.0 - alpha) * h2_mean
+                        else:
+                            hm = h2_mean
+                        dm = torch.diagonal(hm).mean().clamp_min(1e-8)
+                        h2_batch.append(hm + (args.damp * dm) * eye_i)
+                    h2_all = torch.stack(h2_batch, dim=0)
+                    lt2, d2 = cholesky_block16_ldl(h2_all)
+                    h2_f32 = h2_all.to(torch.float32)
+                    tiles_per_e = hidden // 16
+                    n_cb2 = b_sz * tiles_per_e
+                    w2_hat_n = torch.empty_like(w2_norm)
+                    e2_n = torch.empty_like(w2_norm)
+                    q2_all = torch.empty((b_sz, tiles_per_e, g_down, tile_bytes), dtype=torch.uint8, device="cuda")
+                    ob2 = torch.empty((n_cb2, tile_bytes), dtype=torch.uint8, device="cuda")
+                    od2 = torch.empty((n_cb2, 256), dtype=torch.float32, device="cuda")
+                    for cb in range(g_down - 1, -1, -1):
+                        c0, c1 = cb * 16, (cb + 1) * 16
+                        tgt = w2_norm[:, :, c0:c1] - (torch.bmm(e2_n[:, :, c1:], lt2[:, c1:, c0:c1]) if cb < g_down - 1 else 0)
+                        rc = lib.encode_qtip_weighted(bits_x2, tgt.contiguous().view(n_cb2, 256).data_ptr(), d_lut_f2.data_ptr(), d2[:, c0:c1].contiguous().data_ptr(), tiles_per_e, ob2.data_ptr(), od2.data_ptr(), n_cb2, args.beam, 0)
+                        assert rc == 0
+                        q2_all[:, :, cb, :] = ob2.view(b_sz, tiles_per_e, tile_bytes)
+                        q_blk = od2.view(b_sz, hidden, 16)
+                        w2_hat_n[:, :, c0:c1] = q_blk
+                        e2_n[:, :, c0:c1] = q_blk - w2_norm[:, :, c0:c1]
+                    w2_h = torch.bmm(w2_hat_n, h2_f32)
+                    rs2_f16 = (torch.sum(w2_had * w2_h, dim=2) / torch.sum(w2_hat_n * w2_h, dim=2).clamp_min(1e-12)).to(torch.float16)
+                    q2 = q2_all.view(b_sz, h_blks_32, 2, g_down, tile_bytes).permute(0, 1, 3, 2, 4).contiguous().cpu()
+                else:
+                    tiles2 = w2_norm.view(b_sz, h_blks_32, 2, 16, g_down, 16).permute(0, 1, 2, 4, 3, 5).contiguous().view(-1, 256)
+                    n_t2 = tiles2.shape[0]
+                    ob2 = torch.empty((n_t2, tile_bytes), dtype=torch.uint8, device="cuda")
+                    od2 = torch.empty((n_t2, 256), dtype=torch.float32, device="cuda")
+                    rc = lib.encode_qtip_weighted(bits_x2, tiles2.data_ptr(), d_lut_f2.data_ptr(), 0, n_t2, ob2.data_ptr(), od2.data_ptr(), n_t2, args.beam, 0)
+                    assert rc == 0
+                    w2_hat_n = od2.view(b_sz, h_blks_32, 2, g_down, 16, 16).permute(0, 1, 2, 4, 3, 5).reshape(b_sz, hidden, inter)
+                    rs2_f16 = (torch.sum(w2_had * w2_hat_n, dim=2) / torch.sum(w2_hat_n * w2_hat_n, dim=2).clamp_min(1e-12)).to(torch.float16)
+                    q2 = ob2.view(b_sz, h_blks_32, 2, g_down, tile_bytes).permute(0, 1, 3, 2, 4).contiguous().cpu()
                 w2_q_list.append(q2)
                 w2_rs_list.append(rs2_f16.contiguous().cpu())
-                del wd
+                del wd, w13_rec_had
 
             torch.cuda.synchronize()
             tensors[f"{lp}.mlp.experts.qtip_w13_q"] = torch.cat(w13_q_list, dim=0).reshape(-1)
