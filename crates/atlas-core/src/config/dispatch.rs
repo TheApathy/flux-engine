@@ -26,10 +26,14 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         .unwrap_or("");
 
     match top_model_type {
-        "qwen4_exp" | "qwen3_8_flash_next" | "qwen4_moe" => {
-            let text_config = raw
-                .get("text_config")
-                .context("qwen4_exp config missing text_config")?;
+        "qwen4_exp" | "qwen3_8_flash_next" | "qwen4_moe" | "qwen4" | "qwen4_text" => {
+            let text_opt = raw.get("text_config");
+            let is_flat_qwen4_text = top_model_type == "qwen4_text" && text_opt.is_none();
+            let text_config = if is_flat_qwen4_text {
+                &raw
+            } else {
+                text_opt.context("qwen4 config missing text_config")?
+            };
             let nested_model_type = text_config
                 .get("model_type")
                 .and_then(serde_json::Value::as_str)
@@ -46,16 +50,32 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
                     "qwen4_moe requires text_config.model_type=qwen4_moe_text, got {nested_model_type:?}"
                 );
             }
+            if top_model_type == "qwen4" && nested_model_type != "qwen4_text" {
+                anyhow::bail!(
+                    "qwen4 requires text_config.model_type=qwen4_text, got {nested_model_type:?}"
+                );
+            }
             let mut config: ModelConfig = serde_json::from_value(text_config.clone())
                 .context("Failed to parse qwen4_exp text_config")?;
+            if matches!(top_model_type, "qwen4" | "qwen4_text") {
+                anyhow::ensure!(
+                    config.num_experts == 0,
+                    "{top_model_type} is dense Qwen4 and requires num_experts=0, got {}",
+                    config.num_experts
+                );
+            }
             // Atlas implements this architecture under its canonical Qwen4
             // target (`qwen4_exp`), disambiguating individual models via
             // `(model_type, hidden_size)` in MODEL.toml. Canonicalize only
             // after the exact top/nested alias pair has passed validation above.
             config.model_type = "qwen4_exp".to_string();
-            config.nested_config = true;
+            config.nested_config = !is_flat_qwen4_text;
             config.attn_gated = true;
-            config.weight_prefix = "model.language_model".to_string();
+            config.weight_prefix = if is_flat_qwen4_text {
+                "model".to_string()
+            } else {
+                "model.language_model".to_string()
+            };
             config.vision = parse_vision_config(&raw);
             config.norm_topk_prob = true;
 
@@ -230,19 +250,22 @@ fn validate_qwen4_exp(config: &ModelConfig) -> Result<()> {
     {
         anyhow::bail!("qwen4_exp indexer_budget must be divisible by indexer_compress_ratio");
     }
-    if config.ngram_size < 2 || config.heads_per_ngram == 0 {
-        anyhow::bail!("qwen4_exp PLE requires ngram_size >= 2 and heads_per_ngram > 0");
-    }
-    let ngram_heads = (config.ngram_size - 1) * config.heads_per_ngram;
-    if config.ple_embed_dim == 0 || !config.ple_embed_dim.is_multiple_of(ngram_heads) {
-        anyhow::bail!("qwen4_exp ple_embed_dim must be divisible by the n-gram head count");
-    }
-    if config
-        .ple_layer_ids
-        .iter()
-        .any(|&id| id == 0 || id > config.num_hidden_layers)
-    {
-        anyhow::bail!("qwen4_exp ple_layer_ids must be one-indexed decoder layers");
+    let has_ple = config.ple_embed_dim > 0 || !config.ple_layer_ids.is_empty();
+    if config.num_experts > 0 || has_ple {
+        if config.ngram_size < 2 || config.heads_per_ngram == 0 {
+            anyhow::bail!("qwen4_exp PLE requires ngram_size >= 2 and heads_per_ngram > 0");
+        }
+        let ngram_heads = (config.ngram_size - 1) * config.heads_per_ngram;
+        if config.ple_embed_dim == 0 || !config.ple_embed_dim.is_multiple_of(ngram_heads) {
+            anyhow::bail!("qwen4_exp ple_embed_dim must be divisible by the n-gram head count");
+        }
+        if config
+            .ple_layer_ids
+            .iter()
+            .any(|&id| id == 0 || id > config.num_hidden_layers)
+        {
+            anyhow::bail!("qwen4_exp ple_layer_ids must be one-indexed decoder layers");
+        }
     }
     Ok(())
 }

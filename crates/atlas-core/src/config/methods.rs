@@ -291,6 +291,12 @@ impl ModelConfig {
         self.model_type == "qwen4_exp"
     }
 
+    /// True for dense Qwen4 (`qwen4` / `qwen4_text` canonicalized to `qwen4_exp` with `num_experts == 0`).
+    #[must_use]
+    pub fn is_qwen4_dense(&self) -> bool {
+        self.is_qwen4_exp() && self.num_experts == 0
+    }
+
     /// The model-level final RMSNorm is an identity for architectures whose
     /// terminal mixer already performs the final normalization. Qwen4-Exp's
     /// learned model-level hyperconnection mixer owns that normalization and

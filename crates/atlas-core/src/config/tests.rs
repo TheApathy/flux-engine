@@ -805,3 +805,134 @@ fn test_parse_gemma4_config() {
     // Rotary dim
     assert_eq!(cfg.rotary_dim(), 64); // 0.25 * 256
 }
+
+#[test]
+fn test_parse_qwen4_dense_nested_and_flat_variants() {
+    let nested_no_ple = r#"{
+        "architectures": ["Qwen4ForConditionalGeneration"],
+        "model_type": "qwen4",
+        "text_config": {
+            "model_type": "qwen4_text",
+            "hidden_size": 5120,
+            "intermediate_size": 17408,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_num_value_heads": 48,
+            "linear_value_head_dim": 128,
+            "linear_conv_kernel_dim": 4,
+            "num_experts": 0,
+            "vocab_size": 248320,
+            "layer_types": [
+                "linear_attention",
+                "linear_attention",
+                "linear_attention",
+                "full_attention"
+            ],
+            "hc_count": 4,
+            "hc_lowrank": 320,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4,
+            "rope_parameters": {
+                "rope_theta": 10000000,
+                "partial_rotary_factor": 0.25
+            }
+        }
+    }"#;
+    let cfg = parse_config(nested_no_ple).expect("nested qwen4 dense without PLE must parse");
+    assert_eq!(cfg.model_type, "qwen4_exp");
+    assert!(cfg.is_qwen4_exp());
+    assert!(cfg.is_qwen4_dense());
+    assert!(cfg.nested_config);
+    assert_eq!(cfg.weight_prefix, "model.language_model");
+    assert_eq!(cfg.num_experts, 0);
+    assert_eq!(cfg.intermediate_size, 17408);
+
+    let nested_with_ple = r#"{
+        "model_type": "qwen4",
+        "text_config": {
+            "model_type": "qwen4_text",
+            "hidden_size": 4096,
+            "intermediate_size": 14336,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 2,
+            "head_dim": 256,
+            "linear_num_key_heads": 16,
+            "linear_key_head_dim": 128,
+            "linear_num_value_heads": 32,
+            "linear_value_head_dim": 128,
+            "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+            "hc_count": 4,
+            "hc_lowrank": 256,
+            "ple_layer_ids": [2],
+            "ple_embed_dim": 4096,
+            "ngram_size": 3,
+            "heads_per_ngram": 8,
+            "indexer_n_heads": 4,
+            "indexer_kv_heads": 1,
+            "indexer_head_dim": 128,
+            "indexer_budget": 2048,
+            "indexer_compress_ratio": 4
+        }
+    }"#;
+    let cfg_ple = parse_config(nested_with_ple).expect("nested qwen4 dense with PLE must parse");
+    assert!(cfg_ple.is_qwen4_dense());
+    assert_eq!(cfg_ple.ple_layer_ids, vec![2]);
+
+    let flat_qwen4_text = r#"{
+        "model_type": "qwen4_text",
+        "hidden_size": 5120,
+        "intermediate_size": 17408,
+        "num_hidden_layers": 4,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 4,
+        "head_dim": 256,
+        "linear_num_key_heads": 16,
+        "linear_key_head_dim": 128,
+        "linear_num_value_heads": 48,
+        "linear_value_head_dim": 128,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+        "hc_count": 4,
+        "hc_lowrank": 320,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4
+    }"#;
+    let cfg_flat = parse_config(flat_qwen4_text).expect("flat qwen4_text dense must parse");
+    assert!(cfg_flat.is_qwen4_dense());
+    assert!(!cfg_flat.nested_config);
+    assert_eq!(cfg_flat.weight_prefix, "model");
+
+    let wrong_nested = r#"{
+        "model_type": "qwen4",
+        "text_config": { "model_type": "qwen4_moe_text" }
+    }"#;
+    let err_nested = parse_config(wrong_nested).expect_err("wrong nested model_type must fail");
+    assert!(err_nested.to_string().contains("qwen4_text"));
+
+    let missing_qsa = r#"{
+        "model_type": "qwen4",
+        "text_config": {
+            "model_type": "qwen4_text",
+            "hidden_size": 5120,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 24,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "layer_types": ["full_attention"],
+            "hc_count": 4,
+            "hc_lowrank": 320
+        }
+    }"#;
+    let err_qsa = parse_config(missing_qsa).expect_err("missing QSA fields must fail");
+    assert!(err_qsa.to_string().contains("QSA"));
+}

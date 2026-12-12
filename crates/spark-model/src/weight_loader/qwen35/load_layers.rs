@@ -187,17 +187,20 @@ pub(super) fn load_layers(
         skip
     };
 
-    let fq4_moe_dir = if config.is_qwen4_exp() && config.weight_prefix != "mtp" {
-        crate::layers::moe::fq4_backend::fq4_moe_dir_from_env()
-    } else {
-        None
-    };
-    let qtip_moe_dir = if config.is_qwen4_exp() && config.weight_prefix != "mtp" {
-        crate::layers::moe::qtip_backend::qtip_moe_dir_from_env()
-    } else {
-        None
-    };
-    let has_native_qtip = config.is_qwen4_exp()
+    let fq4_moe_dir =
+        if config.num_experts > 0 && config.is_qwen4_exp() && config.weight_prefix != "mtp" {
+            crate::layers::moe::fq4_backend::fq4_moe_dir_from_env()
+        } else {
+            None
+        };
+    let qtip_moe_dir =
+        if config.num_experts > 0 && config.is_qwen4_exp() && config.weight_prefix != "mtp" {
+            crate::layers::moe::qtip_backend::qtip_moe_dir_from_env()
+        } else {
+            None
+        };
+    let has_native_qtip = config.num_experts > 0
+        && config.is_qwen4_exp()
         && config.weight_prefix != "mtp"
         && qtip_moe_dir.is_none()
         && qtip_moe::has_native_qtip_layer(store, &config.layer_prefix(0));
@@ -327,235 +330,259 @@ pub(super) fn load_layers(
                 "ATLAS_FORCE_NVFP4_MOE=1: routing MoE through NVFP4 path (diagnostic — slower)"
             );
         }
-        // Allocation-receipt passes (`STARTUP_ALLOC_RECEIPT ... pass=`): summed
-        // over layers, logged with the enclosing ledger phase.
-        let moe_pass = spark_runtime::alloc_receipt::pass("moe");
-        let moe_weights = load_moe_qwen35(
-            store,
-            &lp,
-            config.num_experts,
-            gpu,
-            config,
-            variant,
-            absmax_k,
-            quantize_k,
-            stream,
-            skip_nvfp4_experts,
-            shared_precision == crate::layers::moe::qwen4_shared_bf16::SharedPrecision::Bf16,
-        )?;
-        // ATLAS_QWEN4_PREFILL_NATIVE=1 family shared: exact-MXFP8 BF16 prefill copy.
-        crate::layers::qwen4_prefill_native::shared::register_layer(
-            store,
-            gpu,
-            config,
-            &lp,
-            moe_weights.shared_expert_gate.weight,
-            // ATLAS_QWEN4_SHARED_BF16=1 already holds the same exact BF16
-            // tensors: alias them (0 new bytes) instead of a second copy.
-            moe_weights
-                .shared_bf16
-                .as_ref()
-                .map(|s| [s.gate.weight, s.up.weight, s.down.weight]),
-        )?;
-        let gate_nvfp4 = if router_precision == RouterPrecision::Bf16 {
-            let key = format!("{lp}.mlp.gate.weight");
-            let stored = store.get(&key)?;
-            validate_stored_bf16_router(
-                &key,
-                StoredRouter {
-                    dtype: stored.dtype,
-                    shape: &stored.shape,
-                    stored_ptr: stored.ptr.0,
-                    loaded_ptr: moe_weights.gate.weight.0,
-                },
-                config.num_experts,
-                h,
-            )?;
-            if i == 0 {
-                tracing::info!(
-                    "QWEN4_ROUTER_BF16_ENGAGED selector={QWEN4_ROUTER_BF16_ENV} layers={} \
-                     experts={} hidden={h} stored={:?} decode=dense_gemv_bf16 prefill=dense_gemm_bf16",
-                    layer_types.len(),
-                    config.num_experts,
-                    stored.dtype
-                );
-            }
-            None
-        } else if config.is_qwen4_exp() {
-            Some(crate::weight_map::quantize_to_nvfp4_cached(
-                &moe_weights.gate,
-                config.num_experts,
-                h,
-                gpu,
-                absmax_k,
-                quantize_k,
-                stream,
-                &format!("{lp}.moe_gate.nvfp4"),
-            )?)
-        } else {
-            Some(quantize_to_nvfp4(
-                &moe_weights.gate,
-                config.num_experts,
-                h,
-                gpu,
-                absmax_k,
-                quantize_k,
-                stream,
-            )?)
-        };
-        if gate_nvfp4.is_some() && config.is_qwen4_exp() {
-            // ATLAS_QWEN4_PREFILL_NATIVE=1: prefill routes on the resident BF16 gate.
-            let retained = crate::layers::qwen4_prefill_native::store_retains_bf16(
-                store,
-                &format!("{lp}.mlp.gate.weight"),
-                moe_weights.gate.weight,
+        let is_dense_mlp_layer = config.num_experts == 0 || config.mlp_only_layers.contains(&i);
+        let ffn = if is_dense_mlp_layer {
+            anyhow::ensure!(
+                !use_qtip_layer && !use_fq4_layer,
+                "Layer {i}: dense MLP layer cannot be paired with routed MoE sidecar"
             );
-            crate::layers::qwen4_prefill_native::register_router(
-                config,
-                moe_weights.gate.weight,
-                config.num_experts,
-                h,
-                retained,
+            let _ffn_pass = spark_runtime::alloc_receipt::pass("ffn");
+            let dense_weights = crate::weight_map::load_dense_ffn(
+                store, &lp, gpu, variant, absmax_k, quantize_k, stream, config,
             )?;
-        }
-        let mut moe_layer =
-            MoeLayer::new(moe_weights, config.num_experts, gate_nvfp4, gpu, config)?;
-        if !use_fq4_layer
-            && (!use_qtip_layer || qtip_decode_only)
-            && !use_native_fp8_experts
-            && let Some(groups) = store.routed_original_groups(&lp)
-        {
-            moe_layer.attach_routed_original_groups(groups)?;
-        }
-        // ATLAS_QWEN4_DENSE_DEDUP=1: the NVFP4 router and shared expert are
-        // built; their BF16 router alias and MXFP8 store originals are unread.
-        if dense_dedup_layers && dense_dedup::is_target_layer_prefix(&lp) {
-            gpu.synchronize(stream)?;
-            let has_nvfp4_router = moe_layer.has_nvfp4_router();
-            let bytes = dense_dedup::DedupBytes {
-                store_originals: dense_dedup::release_router_bf16(
-                    store,
-                    &lp,
-                    &mut moe_layer.weights.gate,
-                    has_nvfp4_router,
-                    gpu,
-                )? + dense_dedup::release_shared_expert_sources(store, &lp, gpu)?,
-                bf16_copies: 0,
-            };
-            dense_dedup::log_layer(&lp, "moe-router-shared", bytes);
-        }
-        if release_mxfp8_sources && dense_dedup::is_target_layer_prefix(&lp) {
-            gpu.synchronize(stream)?;
-            let bytes = mxfp8_release::release_shared_expert(store, &lp, gpu)?;
-            mxfp8_release::log_layer(&lp, "shared-expert", bytes);
-        }
-        // Phase 2.7 Tier C: flag DFlash capture layers so the MoE forward
-        // can dispatch the Frankenstein kernel route (env-var-gated). The
-        // capture-layer indices are already offset-adjusted in factory.rs
-        // before being placed on `config.dflash_capture_layers`.
-        moe_layer.is_dflash_capture_layer = config.dflash_capture_layers.contains(&i);
-        // With native FP8, the FP8 fused MoE kernel handles both prefill and decode.
-        // Skip transposition and predequant (saves ~30 GB + CPU time for 122B EP=2).
-        // ATLAS_FORCE_NVFP4_MOE=1 inverts: do the prep so NVFP4 path is usable.
-        if !skip_nvfp4_experts && !skip_moe_transpose {
-            moe_layer.transpose_for_prefill(gpu, config)?;
-        }
-        if !skip_nvfp4_experts {
-            moe_layer.predequant_for_prefill(gpu, config, stream)?;
-        }
-
-        if use_fq4_layer && let Some(ref dir) = fq4_moe_dir {
-            let fq4_experts = fq4_moe::load_qwen4_fq4_layer(dir, i, config, gpu)
-                .with_context(|| format!("Layer {i}: failed to load Qwen4 FQ4 sidecar MoE"))?;
-            moe_layer
-                .attach_fq4_routed(fq4_experts)
-                .with_context(|| format!("Layer {i}: failed to attach Qwen4 FQ4 routed experts"))?;
-        }
-        if use_native_qtip_layer {
-            let qtip_experts = qtip_moe::load_qwen4_qtip_layer_from_store(
+            let dense_layer = crate::layers::DenseFfnLayer::new(dense_weights, gpu)?;
+            FfnComponent::Dense(dense_layer)
+        } else {
+            // Allocation-receipt passes (`STARTUP_ALLOC_RECEIPT ... pass=`): summed
+            // over layers, logged with the enclosing ledger phase.
+            let moe_pass = spark_runtime::alloc_receipt::pass("moe");
+            let moe_weights = load_moe_qwen35(
                 store,
                 &lp,
-                i,
-                config,
+                config.num_experts,
                 gpu,
-                !qtip_decode_only,
-            )
-            .with_context(|| format!("Layer {i}: failed to load native safetensors QTIP MoE"))?;
-            moe_layer
-                .attach_qtip_routed(qtip_experts)
-                .with_context(|| {
-                    format!("Layer {i}: failed to attach native safetensors QTIP routed experts")
-                })?;
-        } else if use_sidecar_qtip_layer && let Some(ref dir) = qtip_moe_dir {
-            let qtip_experts = qtip_moe::load_qwen4_qtip_layer(dir, i, config, gpu)
-                .with_context(|| format!("Layer {i}: failed to load Qwen4 QTIP sidecar MoE"))?;
-            moe_layer
-                .attach_qtip_routed(qtip_experts)
-                .with_context(|| {
-                    format!("Layer {i}: failed to attach Qwen4 QTIP routed experts")
-                })?;
-        }
-
-        // Native FP8 MoE: load FP8 expert weights for decode/prefill.
-        // Because `use_native_fp8_experts` skipped loading NVFP4 routed experts,
-        // no NVFP4 fallback exists and every failure here must fail closed.
-        if use_native_fp8_experts {
-            let fp8_experts =
-                load_moe_qwen35_fp8_experts(store, &lp, config.num_experts, gpu, config)
-                    .with_context(|| format!("Layer {i}: failed to load native FP8 MoE experts"))?;
-            let sp = format!("{lp}.mlp.shared_expert");
-            use crate::weight_map::Fp8ExpertWeight as FEW;
-            let shared_is_fp8 = store
-                .get(&format!("{sp}.gate_proj.weight"))
-                .is_ok_and(|w| w.dtype == spark_runtime::weights::WeightDtype::FP8E4M3)
-                && store.contains(&format!("{sp}.gate_proj.weight_scale_inv"));
-            let shared_fp8 = if shared_is_fp8 {
-                Some(FEW {
-                    gate_proj: load_fp8_block_scaled_as_fp8weight(
-                        store,
-                        &format!("{sp}.gate_proj"),
-                        gpu,
-                    )
-                    .with_context(|| {
-                        format!("Layer {i}: failed to load shared expert FP8 gate_proj")
-                    })?,
-                    up_proj: load_fp8_block_scaled_as_fp8weight(
-                        store,
-                        &format!("{sp}.up_proj"),
-                        gpu,
-                    )
-                    .with_context(|| {
-                        format!("Layer {i}: failed to load shared expert FP8 up_proj")
-                    })?,
-                    down_proj: load_fp8_block_scaled_as_fp8weight(
-                        store,
-                        &format!("{sp}.down_proj"),
-                        gpu,
-                    )
-                    .with_context(|| {
-                        format!("Layer {i}: failed to load shared expert FP8 down_proj")
-                    })?,
-                })
-            } else {
+                config,
+                variant,
+                absmax_k,
+                quantize_k,
+                stream,
+                skip_nvfp4_experts,
+                shared_precision == crate::layers::moe::qwen4_shared_bf16::SharedPrecision::Bf16,
+            )?;
+            // ATLAS_QWEN4_PREFILL_NATIVE=1 family shared: exact-MXFP8 BF16 prefill copy.
+            crate::layers::qwen4_prefill_native::shared::register_layer(
+                store,
+                gpu,
+                config,
+                &lp,
+                moe_weights.shared_expert_gate.weight,
+                // ATLAS_QWEN4_SHARED_BF16=1 already holds the same exact BF16
+                // tensors: alias them (0 new bytes) instead of a second copy.
+                moe_weights
+                    .shared_bf16
+                    .as_ref()
+                    .map(|s| [s.gate.weight, s.up.weight, s.down.weight]),
+            )?;
+            let gate_nvfp4 = if router_precision == RouterPrecision::Bf16 {
+                let key = format!("{lp}.mlp.gate.weight");
+                let stored = store.get(&key)?;
+                validate_stored_bf16_router(
+                    &key,
+                    StoredRouter {
+                        dtype: stored.dtype,
+                        shape: &stored.shape,
+                        stored_ptr: stored.ptr.0,
+                        loaded_ptr: moe_weights.gate.weight.0,
+                    },
+                    config.num_experts,
+                    h,
+                )?;
+                if i == 0 {
+                    tracing::info!(
+                        "QWEN4_ROUTER_BF16_ENGAGED selector={QWEN4_ROUTER_BF16_ENV} layers={} \
+                         experts={} hidden={h} stored={:?} decode=dense_gemv_bf16 prefill=dense_gemm_bf16",
+                        layer_types.len(),
+                        config.num_experts,
+                        stored.dtype
+                    );
+                }
                 None
+            } else if config.is_qwen4_exp() {
+                Some(crate::weight_map::quantize_to_nvfp4_cached(
+                    &moe_weights.gate,
+                    config.num_experts,
+                    h,
+                    gpu,
+                    absmax_k,
+                    quantize_k,
+                    stream,
+                    &format!("{lp}.moe_gate.nvfp4"),
+                )?)
+            } else {
+                Some(quantize_to_nvfp4(
+                    &moe_weights.gate,
+                    config.num_experts,
+                    h,
+                    gpu,
+                    absmax_k,
+                    quantize_k,
+                    stream,
+                )?)
             };
-            moe_layer
-                .set_fp8_experts(&fp8_experts, shared_fp8, gpu)
-                .with_context(|| format!("Layer {i}: failed to build FP8 expert pointer tables"))?;
-            tracing::info!(
-                "Layer {i}: MoE routed experts loaded as native FP8 (shared_fp8={shared_is_fp8})"
-            );
-        }
+            if gate_nvfp4.is_some() && config.is_qwen4_exp() {
+                // ATLAS_QWEN4_PREFILL_NATIVE=1: prefill routes on the resident BF16 gate.
+                let retained = crate::layers::qwen4_prefill_native::store_retains_bf16(
+                    store,
+                    &format!("{lp}.mlp.gate.weight"),
+                    moe_weights.gate.weight,
+                );
+                crate::layers::qwen4_prefill_native::register_router(
+                    config,
+                    moe_weights.gate.weight,
+                    config.num_experts,
+                    h,
+                    retained,
+                )?;
+            }
+            let mut moe_layer =
+                MoeLayer::new(moe_weights, config.num_experts, gate_nvfp4, gpu, config)?;
+            if !use_fq4_layer
+                && (!use_qtip_layer || qtip_decode_only)
+                && !use_native_fp8_experts
+                && let Some(groups) = store.routed_original_groups(&lp)
+            {
+                moe_layer.attach_routed_original_groups(groups)?;
+            }
+            // ATLAS_QWEN4_DENSE_DEDUP=1: the NVFP4 router and shared expert are
+            // built; their BF16 router alias and MXFP8 store originals are unread.
+            if dense_dedup_layers && dense_dedup::is_target_layer_prefix(&lp) {
+                gpu.synchronize(stream)?;
+                let has_nvfp4_router = moe_layer.has_nvfp4_router();
+                let bytes = dense_dedup::DedupBytes {
+                    store_originals: dense_dedup::release_router_bf16(
+                        store,
+                        &lp,
+                        &mut moe_layer.weights.gate,
+                        has_nvfp4_router,
+                        gpu,
+                    )? + dense_dedup::release_shared_expert_sources(
+                        store, &lp, gpu,
+                    )?,
+                    bf16_copies: 0,
+                };
+                dense_dedup::log_layer(&lp, "moe-router-shared", bytes);
+            }
+            if release_mxfp8_sources && dense_dedup::is_target_layer_prefix(&lp) {
+                gpu.synchronize(stream)?;
+                let bytes = mxfp8_release::release_shared_expert(store, &lp, gpu)?;
+                mxfp8_release::log_layer(&lp, "shared-expert", bytes);
+            }
+            // Phase 2.7 Tier C: flag DFlash capture layers so the MoE forward
+            // can dispatch the Frankenstein kernel route (env-var-gated). The
+            // capture-layer indices are already offset-adjusted in factory.rs
+            // before being placed on `config.dflash_capture_layers`.
+            moe_layer.is_dflash_capture_layer = config.dflash_capture_layers.contains(&i);
+            // With native FP8, the FP8 fused MoE kernel handles both prefill and decode.
+            // Skip transposition and predequant (saves ~30 GB + CPU time for 122B EP=2).
+            // ATLAS_FORCE_NVFP4_MOE=1 inverts: do the prep so NVFP4 path is usable.
+            if !skip_nvfp4_experts && !skip_moe_transpose {
+                moe_layer.transpose_for_prefill(gpu, config)?;
+            }
+            if !skip_nvfp4_experts {
+                moe_layer.predequant_for_prefill(gpu, config, stream)?;
+            }
 
-        if dense_fp8 {
-            anyhow::ensure!(
-                !native_fp8,
-                "ATLAS_QWEN4_DENSE_FP8=1 refused: layer {i} uses the native-FP8 MoE route"
-            );
-            moe_layer.set_qwen4_shared_fp8(dense_fp8::load_shared(store, &lp, config, gpu)?);
-        }
-        let ffn = FfnComponent::Moe(moe_layer);
-        drop(moe_pass);
+            if use_fq4_layer && let Some(ref dir) = fq4_moe_dir {
+                let fq4_experts = fq4_moe::load_qwen4_fq4_layer(dir, i, config, gpu)
+                    .with_context(|| format!("Layer {i}: failed to load Qwen4 FQ4 sidecar MoE"))?;
+                moe_layer.attach_fq4_routed(fq4_experts).with_context(|| {
+                    format!("Layer {i}: failed to attach Qwen4 FQ4 routed experts")
+                })?;
+            }
+            if use_native_qtip_layer {
+                let qtip_experts = qtip_moe::load_qwen4_qtip_layer_from_store(
+                    store,
+                    &lp,
+                    i,
+                    config,
+                    gpu,
+                    !qtip_decode_only,
+                )
+                .with_context(|| {
+                    format!("Layer {i}: failed to load native safetensors QTIP MoE")
+                })?;
+                moe_layer
+                    .attach_qtip_routed(qtip_experts)
+                    .with_context(|| {
+                        format!(
+                            "Layer {i}: failed to attach native safetensors QTIP routed experts"
+                        )
+                    })?;
+            } else if use_sidecar_qtip_layer && let Some(ref dir) = qtip_moe_dir {
+                let qtip_experts = qtip_moe::load_qwen4_qtip_layer(dir, i, config, gpu)
+                    .with_context(|| format!("Layer {i}: failed to load Qwen4 QTIP sidecar MoE"))?;
+                moe_layer
+                    .attach_qtip_routed(qtip_experts)
+                    .with_context(|| {
+                        format!("Layer {i}: failed to attach Qwen4 QTIP routed experts")
+                    })?;
+            }
+
+            // Native FP8 MoE: load FP8 expert weights for decode/prefill.
+            // Because `use_native_fp8_experts` skipped loading NVFP4 routed experts,
+            // no NVFP4 fallback exists and every failure here must fail closed.
+            if use_native_fp8_experts {
+                let fp8_experts =
+                    load_moe_qwen35_fp8_experts(store, &lp, config.num_experts, gpu, config)
+                        .with_context(|| {
+                            format!("Layer {i}: failed to load native FP8 MoE experts")
+                        })?;
+                let sp = format!("{lp}.mlp.shared_expert");
+                use crate::weight_map::Fp8ExpertWeight as FEW;
+                let shared_is_fp8 = store
+                    .get(&format!("{sp}.gate_proj.weight"))
+                    .is_ok_and(|w| w.dtype == spark_runtime::weights::WeightDtype::FP8E4M3)
+                    && store.contains(&format!("{sp}.gate_proj.weight_scale_inv"));
+                let shared_fp8 = if shared_is_fp8 {
+                    Some(FEW {
+                        gate_proj: load_fp8_block_scaled_as_fp8weight(
+                            store,
+                            &format!("{sp}.gate_proj"),
+                            gpu,
+                        )
+                        .with_context(|| {
+                            format!("Layer {i}: failed to load shared expert FP8 gate_proj")
+                        })?,
+                        up_proj: load_fp8_block_scaled_as_fp8weight(
+                            store,
+                            &format!("{sp}.up_proj"),
+                            gpu,
+                        )
+                        .with_context(|| {
+                            format!("Layer {i}: failed to load shared expert FP8 up_proj")
+                        })?,
+                        down_proj: load_fp8_block_scaled_as_fp8weight(
+                            store,
+                            &format!("{sp}.down_proj"),
+                            gpu,
+                        )
+                        .with_context(|| {
+                            format!("Layer {i}: failed to load shared expert FP8 down_proj")
+                        })?,
+                    })
+                } else {
+                    None
+                };
+                moe_layer
+                    .set_fp8_experts(&fp8_experts, shared_fp8, gpu)
+                    .with_context(|| {
+                        format!("Layer {i}: failed to build FP8 expert pointer tables")
+                    })?;
+                tracing::info!(
+                    "Layer {i}: MoE routed experts loaded as native FP8 (shared_fp8={shared_is_fp8})"
+                );
+            }
+
+            if dense_fp8 {
+                anyhow::ensure!(
+                    !native_fp8,
+                    "ATLAS_QWEN4_DENSE_FP8=1 refused: layer {i} uses the native-FP8 MoE route"
+                );
+                moe_layer.set_qwen4_shared_fp8(dense_fp8::load_shared(store, &lp, config, gpu)?);
+            }
+            drop(moe_pass);
+            FfnComponent::Moe(moe_layer)
+        };
 
         match lt {
             LayerType::FullAttention if native_fp8 => {
@@ -776,7 +803,9 @@ pub(super) fn load_layers(
     // `load_layers` with `config.weight_prefix == "mtp"`, which
     // `layer_shared_precision` refuses outright, so `shared_precision` can
     // only be `Bf16` here on a call that has no MTP layer in it.
-    if shared_precision == crate::layers::moe::qwen4_shared_bf16::SharedPrecision::Bf16 {
+    if config.num_experts > 0
+        && shared_precision == crate::layers::moe::qwen4_shared_bf16::SharedPrecision::Bf16
+    {
         // Matches `load_moe_qwen35`'s own `inter`, which also loads the
         // shared expert from `config.moe_intermediate_size` — not
         // `shared_expert_intermediate_size`, despite the name.
