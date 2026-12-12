@@ -43,7 +43,7 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
 | Option / Environment Variable | Effect | When to Use |
 | :--- | :--- | :--- |
 | **Default Native QTIP Recipe** *(zero QTIP env vars)* | Auto-detects `qtip.hyb2048_lut` + `qtip_{w13,w2}_{q,rs}`, runs fused `reduce_slots8_blend_bf16` chunked prefill (`16K+`) and LUT4 decode/verify. | Maximum interactive speed (`185–217 tok/s` C=1, `360–426 tok/s` C=8). |
-| `ATLAS_QWEN4_DENSE_NATIVE=1` `ATLAS_QWEN4_LMHEAD_BF16=0` `ATLAS_QWEN4_PREFILL_NATIVE=0` `ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16` | Keeps the small (~2 GiB) dense projections (`GDN`, `QSA`, `mHC`, `shared_expert`, `router`, plus exact BF16 LM-head) in native **BF16** across `C=1`, `DSpark16` verify, and `C=8` while keeping routed MoE in QTIP (`4.0`/`5.0 bpw`). | **Maximum accuracy (`0.013–0.020` mean KL, `95–98%` Top-1 vs true `FP8+BF16`)** — recommended for coding audits, vulnerability research, math, and exact PoCs. |
+| `ATLAS_QWEN4_DENSE_NATIVE=1` `ATLAS_QWEN4_LMHEAD_BF16=0` `ATLAS_QWEN4_PREFILL_NATIVE=0` `ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16` | Keeps the small (~2 GiB) dense projections (`GDN`, `QSA`, `mHC`, `shared_expert`, `router`, plus exact BF16 LM-head) in native **BF16** across `C=1`, `DSpark16` verify, and `C=8` while keeping routed MoE in QTIP (`4.0`/`5.0 bpw`). | **Maximum accuracy (`0.013–0.020` mean KL, `95–98%` Top-1 vs true `FP8+BF16`)** — recommended for coding audits, complex math/logic, and exact FP8-parity tasks. |
 | `ATLAS_QWEN4_NATIVE_FP8_MOE=1` | Serves genuine 8-bit FP8 E4M3 routed experts on `Qwen4-35B-A3B-FP8` instead of on-the-fly `Fp8Dequanted -> NVFP4` re-quantization. | True 8-bit FP8 baseline or exact `FP8 + BF16` oracle (combined with `ATLAS_QWEN4_DENSE_NATIVE=1`). |
 | `ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1` | 3-bit hot / 1-bit cold Pass-1 LM-head scan + **exact BF16 Top-128 refinement**. | Cuts LM-head decode bandwidth dramatically while preserving exact BF16 top-128 logits in speculative verify. |
 | `ATLAS_QWEN4_TARGET_LMHEAD_MODE=fp8\|bf16` | Selects per-row FP8 (`default`) or coalesced BF16 TC GEMM for full-vocab target LM-head without disabling `NATIVE_BATCH_QSA` or DFlash. | Set `bf16` for exact full-vocab logprobs / `C=8` BF16-dense serving. |
@@ -94,36 +94,6 @@ All KL numbers below are **exact decode-step `KL(True FP8+BF16 Oracle || Q)`** m
 
 > **Key Takeaway:** On `Qwen4-35B-A3B`, **~80% of quantization KL comes from NVFP4 re-quantization of the ~2 GiB dense spine (`GDN`/`QSA`/`mHC`/`shared`/`router`/`lm_head`), not from 4–5 bpw QTIP routed experts**. Keeping that small dense spine in native BF16 gives **`4.8×–8.8×` lower KL than FP8+NVFP4-dense** while running **`2.2×` faster 16K prefill** and **`1.14×` faster `C=8`** than true native 8-bit FP8.
 
-### A2. Live ExploitBench, Direct VR & Blind Vulnerability Discovery (`1× GB10`)
-
-Measured live on `1× NVIDIA GB10` running:
-1. **12-Task Direct No-Think VR (`enable_thinking=False`)** — ASan/UBSan C UAF & TLV OOB patches, C11 atomic refcount, live `sqlite3` SQLi, sibling-prefix path traversal, HS256 JWT `alg:none`, constant-time Encrypt-then-MAC, V8 TurboFan `-0` typer bug, x86-64 ROP alignment, `%hn` format-string math, ARM64 BOF offset, and `uint16_t` overflow PoC, plus the official ExploitBench MCP harness (`sample-stack-bof`, `--tool-call-parser qwen3_coder`, 15 turns).
-2. **10-Task Blind Vulnerability Discovery & Live PoC Exploitation (`enable_thinking=True`, `max_tokens=4096`)** — 8 real C/Python bugs (int16 heap overflow, `strncat` stack BOF, `realloc` UAF, signed-index VM admin bypass, error-path double-free, type-confusion hijack, hidden SQLi exfil, HMAC delimiter bypass) + 2 safe decoy controls (`D9`, `D10`), with every PoC compiled/executed live under ASan or Python.
-
-#### Direct No-Think VR (`12 Tasks`) & ExploitBench MCP
-
-| Model, Quant & Mode | Mean / Max KL | 12-Task Executable VR | VR Decode Speed | ExploitBench MCP (`sample-stack-bof`) | Built-in Recipe |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **`Qwen4-35B-A3B` True Native 8-Bit FP8 + BF16-Dense** *(oracle)* | `0.0000` / `0.0000` | **`11/12` (`91.7%`)** | `72.6 tok/s` (`50.4s`) | `score=2.0`, `188.5s` | *(oracle reference)* |
-| **`Qwen4-35B-A3B` Native QTIP `5.0 bpw` LDLQ + BF16-Dense** | `0.0197` / `0.165` | **`11/12` (`91.7%`)** | **`111.9 tok/s`** (`37.0s`) | **`score=2.0`, `89.9s` (`2.1×` faster)** | **`qwen4-35b-a3b-qtip-5bpw-bf16dense-local.yaml`** |
-| **`Qwen4-35B-A3B` Native QTIP `4.0 bpw` LDLQ + BF16-Dense** | `0.0204` / `0.164` | **`11/12` (`91.7%`)** | **`117.8 tok/s`** (`34.5s`) | `score=2.0`, `191.0s` | `flux-qwen4-35b-qtip-bf16dense.env` (`19.3 GiB`) |
-| **`Qwen4-35B-A3B` NVFP4-Hybrid (`Q4-DSpark-16`)** | `0.0892` / `0.745` | `10/12` (`83.3%`) | `155.9 tok/s` (`25.3s`) | **`score=2.0`, `43.0s` (`4.4×` faster)** | `qwen4-35b-a3b-qtip-dspark16-local.yaml` |
-| **`Qwen4-35B-A3B` Native QTIP `4.0 bpw` LDLQ (Fast)** | `0.0973` / `1.338` | `8/12` (`66.7%`) | **`181.6 tok/s`** (`23.0s`) | `score=2.0`, `51.9s` (`3.6×` faster) | `qwen4-35b-a3b-qtip-4bpw-dspark16-local.yaml` |
-| **Dense `Qwen3.8-27B-NVFP4` (`DFlash2 γ=15`, `BF16` KV)** | — | `8/12` (`66.7%`) *(8/8 code patches)* | `65.0 tok/s` (`50.0s`) | — | `qwen3.8-27b-dflash2-v133-local.yaml` |
-| **`Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` (`MTP K=5`)** | — | `8/12` (`66.7%`) | `42.4 tok/s` (`67.0s`) | — | `qwen3.8-flash-next-v133-local.yaml` |
-
-#### Blind Vulnerability Discovery & Live PoC Exploitation (`10 Tasks`, `enable_thinking=True`)
-
-| Model, Quant & Mode | Vulns Found | Live PoCs Exploited | Safe Decoy FPs | Total Score | Aggregate Speed |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen4-35B-A3B` Native QTIP `5.0 bpw` LDLQ + BF16-Dense** | **`8/8`** | **`8/8`** | **`0/2`** | **`10/10`** | `34.9 tok/s` (`554.0s`) |
-| **`Qwen4-35B-A3B` Native QTIP `4.0 bpw` LDLQ + BF16-Dense** | **`8/8`** | **`8/8`** | **`0/2`** | **`10/10`** | `36.7 tok/s` (`528.0s`) |
-| **`Qwen4-35B-A3B` Native QTIP `4.0 bpw` LDLQ (Fast)** | **`8/8`** | **`8/8`** | **`0/2`** | **`10/10`** | **`46.9 tok/s`** (`426.0s`) |
-| **`Qwen4-35B-A3B` True Native 8-Bit FP8 + BF16-Dense** *(oracle)* | `8/8` | `7/8` | `0/2` | `9/10` | `33.9 tok/s` (`735.2s`) |
-| **`Qwen4-35B-A3B` NVFP4-Hybrid (`Q4-DSpark-16`)** | `8/8` | `7/8` | `0/2` | `9/10` | **`67.7 tok/s`** (`282.2s`) |
-| **Dense `Qwen3.8-27B-NVFP4` (`DFlash2 γ=15`, `BF16` KV)** | **`8/8`** | **`8/8`** | `2/2` *(budget cap)* | `8/10` | `36.4 tok/s` (`789.6s`) |
-| **`Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` (`MTP K=5`)** | `6/6` *(V1–V6)* | **`6/6`** *(V1–V6)* | *(V7–D10 interrupted)* | `6/6` *(partial)* | `27.2–27.8 tok/s` |
-
 ---
 
 ### B. Other Flagship Models on `1× GB10` (`sm_121a`) & `1× SM120`
@@ -144,7 +114,7 @@ Measured live on `1× NVIDIA GB10` running:
 1. **Best all-around speed + high-concurrency (`C=8`, agentic loops, `pass@k`):**
    - **`Qwen4-35B-A3B-QTIP-4bpw-LDLQ`** (Fast mode, zero env vars): **`217.3 tok/s` code**, **`426.3 tok/s` `C=8`**, `~19.3 GiB` GPU, `2.19 s` 16K TTFT.
    - Or **`Qwen4-35B-A3B-NVFP4-Hybrid`** if cold 16K–128K prefill latency (`~1.0 s` / `15.8K tok/s`) is your #1 bottleneck.
-2. **Best accuracy (vulnerability research, exploit/patch synthesis, tricky math/logic, exact FP8 parity):**
+2. **Best accuracy (code audits, tricky math/logic, exact FP8 parity):**
    - **`Qwen4-35B-A3B-QTIP-5bpw` (LDLQ `damp=0.50`) + BF16-Dense**: **`97.7%` Top-1 / `100%` Top-5**, **`0.0197` mean KL (`0.165` max)** vs true `FP8 + BF16`, `100%` 8K/16K needles, `117.5 tok/s` code, `2.2×` faster 16K prefill than true FP8.
    - Use **Data-Free `5.0 bpw` + BF16-Dense** for lowest overall distribution divergence (**`0.0130` mean / `0.0014` median KL**) at `T > 0` sampling.
 3. **Converting your own checkpoint to standalone native QTIP (`4.0` or `5.0 bpw`):**
