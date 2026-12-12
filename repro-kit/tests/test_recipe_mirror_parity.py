@@ -73,6 +73,19 @@ class RecipeMirrorParityTests(unittest.TestCase):
                             "1",
                             f"{path.name}: ATLAS_QWEN4_PREFILL_WIDE requires {req}=1",
                         )
+                if env_map.get("ATLAS_QWEN4_PREFILL_QSA_FP8", "") not in ("", "0", "off"):
+                    self.assertEqual(
+                        env_map.get("ATLAS_QWEN4_PREFILL_QSA_V2"),
+                        "1",
+                        f"{path.name}: ATLAS_QWEN4_PREFILL_QSA_FP8 requires ATLAS_QWEN4_PREFILL_QSA_V2=1",
+                    )
+                if env_map.get("ATLAS_QWEN4_BATCHED_K5") == "1":
+                    for req in ("ATLAS_QWEN4_VERIFY_OPROJ_ROWS", "ATLAS_MOE_T_LANES"):
+                        self.assertEqual(
+                            env_map.get(req),
+                            "1",
+                            f"{path.name}: ATLAS_QWEN4_BATCHED_K5=1 requires {req}=1",
+                        )
 
 
 if __name__ == "__main__":
