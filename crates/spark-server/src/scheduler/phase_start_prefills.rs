@@ -202,6 +202,161 @@ fn drain_pending_for_burst(
     }
 }
 
+/// Compute the combined row budget for one Qwen4 short-batch prefill round.
+///
+/// When no decode row is active, uses the full short-batch ceiling
+/// (`min(SHORT_BATCH_MAX_ROWS, max_prefill_tokens, max_batch_tokens)`). When
+/// active-decode interleave is engaged, caps the combined batch to the tick's
+/// SLO / fixed active-decode chunk width so coalescing queued short prompts
+/// into one `prefill_batch_chunk` never exceeds the tick's decode-gap budget.
+#[must_use]
+fn slo_short_batch_row_budget(
+    chunk_plan: super::prefill_chunk_policy::ChunkPlan,
+    active_decode_interleave: bool,
+    max_prefill_tokens: usize,
+    max_batch_tokens: usize,
+) -> usize {
+    let base = SHORT_BATCH_MAX_ROWS
+        .min(max_prefill_tokens)
+        .min(max_batch_tokens);
+    if !active_decode_interleave {
+        return base;
+    }
+    let mut cap = base;
+    if let Some(fixed_cap) = chunk_plan.cap_with_active_decode {
+        cap = cap.min(fixed_cap);
+    }
+    if chunk_plan.slo.is_some() || chunk_plan.widths.is_some() {
+        let slo_width = chunk_plan
+            .slo
+            .map_or(0, |s| s.rows)
+            .max(chunk_plan.fallback_width);
+        if slo_width > 0 {
+            cap = cap.min(slo_width);
+        }
+    }
+    cap
+}
+
+#[must_use]
+fn is_short_batch_request_eligible(req: &InferenceRequest, row_cap: usize) -> bool {
+    let prompt_len = req.prompt_len();
+    prompt_len >= 2
+        && prompt_len <= row_cap
+        && !request_has_images(req)
+        && !crate::api::disagg::has_pending_prefill_export(req.session_hash())
+        && !req.collect_prompt_logprobs()
+}
+
+/// Strictly FIFO, budget-bounded pending drain for Qwen4 short-batch
+/// coalescing when `complete_all_chunks` is false (e.g., SLO interleave).
+///
+/// Pulls only the leading pending requests that are short-batch eligible and
+/// whose combined prompt rows (together with `req_queue`) fit inside `row_cap`
+/// and `max_batch_size`, passing them through KV admission so rejected tails
+/// return cleanly to the front of `pending`.
+#[allow(clippy::too_many_arguments)]
+fn drain_pending_for_slo_short_batch(
+    model: &dyn Model,
+    pending: &std::sync::Arc<(Mutex<PendingQueue>, Condvar)>,
+    req_queue: &mut VecDeque<InferenceRequest>,
+    active: &[ActiveSeq],
+    prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
+    admit_watermark: usize,
+    max_seq_len: usize,
+    block_size: usize,
+    verify_lookahead: usize,
+    max_batch_size: usize,
+    row_cap: usize,
+    defer_first_stream_event: &mut bool,
+    mid_loop_kv_full: &mut bool,
+) {
+    if *mid_loop_kv_full
+        || !prefilling.is_empty()
+        || req_queue.is_empty()
+        || active.len() + req_queue.len() >= max_batch_size
+        || req_queue.len() >= SHORT_BATCH_MAX_STREAMS
+    {
+        return;
+    }
+    let mut running_rows = 0usize;
+    for req in req_queue.iter() {
+        if !is_short_batch_request_eligible(req, row_cap) {
+            return;
+        }
+        let Some(next_rows) = running_rows.checked_add(req.prompt_len()) else {
+            return;
+        };
+        if next_rows > row_cap {
+            return;
+        }
+        running_rows = next_rows;
+    }
+
+    let slot_cap = max_batch_size
+        .saturating_sub(active.len() + req_queue.len())
+        .min(SHORT_BATCH_MAX_STREAMS.saturating_sub(req_queue.len()));
+    if slot_cap == 0 {
+        return;
+    }
+
+    let drained = {
+        let mut g = pending.0.lock();
+        let mut take_n = 0usize;
+        let mut rows = running_rows;
+        for req in g.requests.iter().take(slot_cap) {
+            if !is_short_batch_request_eligible(req, row_cap) {
+                break;
+            }
+            let Some(next_rows) = rows.checked_add(req.prompt_len()) else {
+                break;
+            };
+            if next_rows > row_cap {
+                break;
+            }
+            rows = next_rows;
+            take_n += 1;
+        }
+        if take_n > 0 {
+            let v: Vec<InferenceRequest> = g.requests.drain(..take_n).collect();
+            pending.1.notify_all();
+            v
+        } else {
+            Vec::new()
+        }
+    };
+    if drained.is_empty() {
+        return;
+    }
+    let reserved_demands: Vec<super::admission::SeqDemand> = req_queue
+        .iter()
+        .map(|queued| super::admission::SeqDemand {
+            current_tokens: queued.prompt_len(),
+            budget_tokens: queued.max_tokens(),
+        })
+        .collect();
+    let admitted = super::admission::gate_admissions_with_reserved(
+        model,
+        pending,
+        drained,
+        active,
+        prefilling,
+        swapped,
+        &reserved_demands,
+        admit_watermark,
+        max_seq_len,
+        block_size,
+        verify_lookahead,
+    );
+    if !admitted.is_empty() {
+        *defer_first_stream_event = true;
+        req_queue.extend(admitted);
+    } else {
+        *mid_loop_kv_full = true;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_qwen4_short_prefill_bursts(
     model: &dyn Model,
@@ -229,6 +384,13 @@ fn run_qwen4_short_prefill_bursts(
     ledger: &mut super::prefill_slo::PrefillTickLedger,
 ) {
     loop {
+        let active_decode_interleave = !complete_all_chunks && !active.is_empty();
+        let row_budget = slo_short_batch_row_budget(
+            chunk_plan,
+            active_decode_interleave,
+            max_prefill_tokens,
+            max_batch_tokens,
+        );
         if complete_all_chunks {
             drain_pending_for_burst(
                 model,
@@ -245,12 +407,28 @@ fn run_qwen4_short_prefill_bursts(
                 defer_first_stream_event,
                 mid_loop_kv_full,
             );
+        } else {
+            drain_pending_for_slo_short_batch(
+                model,
+                pending,
+                req_queue,
+                active,
+                prefilling,
+                swapped,
+                admit_watermark,
+                max_seq_len,
+                block_size,
+                verify_lookahead,
+                max_batch_size,
+                row_budget,
+                defer_first_stream_event,
+                mid_loop_kv_full,
+            );
         }
         if req_queue.len() < SHORT_BATCH_MIN_STREAMS {
             break;
         }
 
-        let active_decode_interleave = !complete_all_chunks && !active.is_empty();
         let candidates: Vec<ShortBatchCandidate> = req_queue
             .iter()
             .map(|req| {
@@ -276,7 +454,7 @@ fn run_qwen4_short_prefill_bursts(
 
         let limits = ShortBatchLimits {
             max_streams: max_batch_size.saturating_sub(active.len() + prefilling.len()),
-            max_total_rows: SHORT_BATCH_MAX_ROWS.min(max_batch_tokens),
+            max_total_rows: row_budget,
             block_size,
             avail_kv_blocks: (model.num_total_blocks() > 0 && block_size > 0)
                 .then(|| model.num_free_blocks()),
@@ -524,7 +702,7 @@ fn run_qwen4_short_prefill_bursts(
             }
         }
 
-        if hit_claim_error {
+        if hit_claim_error || active_decode_interleave {
             break;
         }
     }
@@ -1812,5 +1990,122 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn short_batch_coalesces_pending_under_slo_active_decode_within_chunk_budget() {
+        let m = Qwen4ShortBatchMock::new(512, 512);
+        let pending = empty_pending();
+        let mut active = Vec::new();
+        let mut prefilling = Vec::new();
+        let mut grammar_engine = None;
+        let mut ledger = super::super::prefill_slo::PrefillTickLedger::default();
+
+        // Seed one already-active decoding sequence so active_decode_interleave=true.
+        let (seed_req, _seed_rx) = streaming_request(vec![5; 46]);
+        start_new_requests_with_short_batch(
+            &m,
+            vec![seed_req],
+            &pending,
+            &[],
+            usize::MAX,
+            0,
+            16,
+            0,
+            8,
+            true,
+            2048,
+            4096,
+            super::super::prefill_chunk_policy::ChunkPlan::default(),
+            &[17],
+            3,
+            9,
+            &mut grammar_engine,
+            512,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut active,
+            &mut prefilling,
+            &mut ledger,
+            true,
+        );
+        assert_eq!(active.len(), 1);
+        m.serial_calls.lock().unwrap().clear();
+
+        // Under SLO interleave, admission_batch_cap pops 1 request (46 tok), while
+        // 6 more requests wait in `pending`. With fallback_width=256:
+        // 5 * 46 = 230 <= 256 fit in one short-batch; the 6th (46 -> 276) and
+        // 7th (120) must remain untouched in `pending` in strict FIFO order.
+        let (head_req, _head_rx) = streaming_request(vec![7; 46]);
+        let mut tail_rxs = Vec::new();
+        {
+            let mut g = pending.0.lock();
+            for len in [46usize, 46, 46, 46, 46, 120] {
+                let (req, rx) = streaming_request(vec![9; len]);
+                g.requests.push(req);
+                tail_rxs.push(rx);
+            }
+        }
+
+        let widths = super::super::prefill_chunk_policy::PreparedWidths::new(&[256, 512]).unwrap();
+        let slo_plan = super::super::prefill_chunk_policy::ChunkPlan {
+            cap_with_active_decode: None,
+            widths: Some(widths),
+            slo: Some(super::super::prefill_chunk_policy::SloChunk {
+                rows: 46,
+                remaining: 46,
+            }),
+            fallback_width: 256,
+            carry_align: 16,
+        };
+        let mut slo_ledger = super::super::prefill_slo::PrefillTickLedger::default();
+        start_new_requests_with_short_batch(
+            &m,
+            vec![head_req],
+            &pending,
+            &[],
+            usize::MAX,
+            0,
+            16,
+            0,
+            8,
+            true,
+            2048,
+            4096,
+            slo_plan,
+            &[17],
+            3,
+            9,
+            &mut grammar_engine,
+            512,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut active,
+            &mut prefilling,
+            &mut slo_ledger,
+            true,
+        );
+
+        assert_eq!(
+            *m.batch_calls.lock().unwrap(),
+            vec![vec![46, 46, 46, 46, 46]],
+            "must coalesce 5 short prompts (230 <= 256) into one SLO-bounded short-batch"
+        );
+        assert!(m.serial_calls.lock().unwrap().is_empty());
+        assert_eq!(active.len(), 6);
+        let remaining_lens: Vec<usize> = pending
+            .0
+            .lock()
+            .requests
+            .iter()
+            .map(InferenceRequest::prompt_len)
+            .collect();
+        assert_eq!(remaining_lens, vec![46, 120]);
     }
 }
