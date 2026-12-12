@@ -99,10 +99,15 @@ impl VisionEncoder {
             deepstack_indexes,
             merger,
             k_gemm: gpu.kernel("vision_encoder", "vision_gemm_bias")?,
+            k_add_bias: gpu.kernel("vision_encoder", "vision_add_bias").ok(),
             k_norm: gpu.kernel("vision_encoder", "vision_layer_norm")?,
             k_add: gpu.kernel("vision_encoder", "vision_add_inplace")?,
             k_gelu: gpu.kernel("vision_encoder", "vision_gelu")?,
             k_attn: gpu.kernel("vision_encoder", "vision_attention_rope")?,
+            k_rope_qk: gpu.kernel("vision_encoder", "vision_apply_rope_qk").ok(),
+            k_attn_tiled: gpu
+                .kernel("vision_encoder", "vision_attention_rope_tiled")
+                .ok(),
             k_merge: gpu.kernel("vision_encoder", "vision_spatial_merge")?,
             k_f32_bf16: gpu.kernel("vision_encoder", "vision_f32_to_bf16")?,
             k_copy: gpu.kernel("vision_encoder", "vision_bf16_copy")?,

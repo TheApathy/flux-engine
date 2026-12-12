@@ -533,6 +533,10 @@ fn admit_surface_for_selection(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn parse_allow_vision(raw: Option<&str>) -> bool {
+    raw.map(str::trim) == Some("1")
+}
+
 pub(super) fn admit_surface_for_geometry(
     has_vision: bool,
     sequence_start: usize,
@@ -546,8 +550,13 @@ pub(super) fn admit_surface_for_geometry(
     high_speed_swap: bool,
     geometry: super::ChunkGeometry,
 ) -> Result<()> {
+    let allow_vision = parse_allow_vision(
+        std::env::var("ATLAS_QWEN4_PREFILL_ATTN_CORE16_VISION")
+            .ok()
+            .as_deref(),
+    );
     ensure!(
-        !has_vision,
+        !has_vision || allow_vision,
         "{SELECTOR} does not yet support vision prompts"
     );
     ensure!(
@@ -750,6 +759,15 @@ mod tests;
 #[cfg(test)]
 mod marconi_fast_cont_tests {
     use super::*;
+
+    #[test]
+    fn parse_allow_vision_defaults_off_and_honors_opt_in() {
+        assert!(!parse_allow_vision(None));
+        assert!(!parse_allow_vision(Some("")));
+        assert!(!parse_allow_vision(Some("0")));
+        assert!(parse_allow_vision(Some("1")));
+        assert!(parse_allow_vision(Some(" 1 ")));
+    }
 
     #[test]
     fn parse_marconi_fast_cont_defaults_on_and_honors_disable_values() {

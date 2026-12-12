@@ -62,4 +62,53 @@ impl VisionEncoder {
         );
         Ok(())
     }
+
+    /// Tensor-Core BF16 GEMM + bias: C[M,N] = A[M,K] @ B[N,K]^T + bias[N].
+    /// Falls back to scalar `vision_gemm_bias` if ATLAS_VISION_LEGACY_GEMM=1 or cuBLASLt fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn gemm_bias(
+        &self,
+        a: DevicePtr,
+        b: DevicePtr,
+        bias: DevicePtr,
+        c: DevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
+        gpu: &dyn GpuBackend,
+        stream: u64,
+    ) -> Result<()> {
+        #[cfg(feature = "cuda")]
+        if let Some(k_add_bias) = self.k_add_bias {
+            let legacy = std::env::var("ATLAS_VISION_LEGACY_GEMM").ok().as_deref() == Some("1");
+            if !legacy
+                && m > 0
+                && n > 0
+                && k > 0
+                && spark_runtime::cublaslt::bf16_gemm_act_weight_t(a.0, b.0, c.0, m, n, k, stream)
+                    .is_ok()
+            {
+                let total = m.saturating_mul(n);
+                return KernelLaunch::new(gpu, k_add_bias)
+                    .grid([div_ceil(total, 256), 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(c)
+                    .arg_ptr(bias)
+                    .arg_u32(m)
+                    .arg_u32(n)
+                    .launch(stream);
+            }
+        }
+        KernelLaunch::new(gpu, self.k_gemm)
+            .grid([div_ceil(n, 32), div_ceil(m, 32), 1])
+            .block([32, 32, 1])
+            .arg_ptr(a)
+            .arg_ptr(b)
+            .arg_ptr(bias)
+            .arg_ptr(c)
+            .arg_u32(m)
+            .arg_u32(n)
+            .arg_u32(k)
+            .launch(stream)
+    }
 }

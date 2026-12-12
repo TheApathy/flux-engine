@@ -47,14 +47,17 @@ pub struct VisionEncoder {
     pub deepstack_indexes: Vec<usize>, // [8, 16, 24] (1-indexed, after Nth block)
     pub merger: MergerLayer,           // final merger (after block 27)
     // kernel handles
-    k_gemm: KernelHandle,  // vision_gemm_bias: C[M,N] = A[M,K]@B[N,K]^T + bias
-    k_norm: KernelHandle,  // vision_layer_norm (biased, in-place)
-    k_add: KernelHandle,   // vision_add_inplace
-    k_gelu: KernelHandle,  // vision_gelu (in-place)
-    k_attn: KernelHandle,  // vision_attention_rope (seq-full SDPA + 2D rotary)
-    k_merge: KernelHandle, // vision_spatial_merge (2×2)
-    k_f32_bf16: KernelHandle, // vision_f32_to_bf16
-    k_copy: KernelHandle,  // vision_bf16_copy
+    k_gemm: KernelHandle,               // vision_gemm_bias fallback
+    k_add_bias: Option<KernelHandle>,   // vision_add_bias (post-cuBLASLt BF16 bias add)
+    k_norm: KernelHandle,               // vision_layer_norm (biased, in-place)
+    k_add: KernelHandle,                // vision_add_inplace
+    k_gelu: KernelHandle,               // vision_gelu (in-place)
+    k_attn: KernelHandle,               // vision_attention_rope fallback
+    k_rope_qk: Option<KernelHandle>,    // vision_apply_rope_qk (in-place O(P) RoPE on Q,K)
+    k_attn_tiled: Option<KernelHandle>, // vision_attention_rope_tiled (tiled online-softmax SDPA)
+    k_merge: KernelHandle,              // vision_spatial_merge (2×2)
+    k_f32_bf16: KernelHandle,           // vision_f32_to_bf16
+    k_copy: KernelHandle,               // vision_bf16_copy
     // config
     pub hidden_size: usize,        // 1152
     pub num_heads: usize,          // 16
