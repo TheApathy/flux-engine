@@ -39,6 +39,41 @@ class RecipeMirrorParityTests(unittest.TestCase):
                                  "recipes/" + name + " differs from repro-kit/recipes/" + name
                                  + "; copy the repro-kit file over the mirror")
 
+    def test_builtin_qwen4_prefill_preconditions(self):
+        builtin_dir = KIT.parent / "crates" / "spark-server" / "src" / "recipe" / "builtin"
+        if not builtin_dir.is_dir():
+            self.skipTest("builtin recipes directory not present in exported repro-kit")
+        for path in sorted(builtin_dir.glob("*.yaml")):
+            text = path.read_text(encoding="utf-8")
+            env_map = {}
+            for line in text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("ATLAS_") and ":" in stripped:
+                    k, v = stripped.split(":", 1)
+                    env_map[k.strip()] = v.strip().strip('"').strip("'")
+            with self.subTest(recipe=path.name):
+                if env_map.get("ATLAS_QWEN4_PREFILL_MOE_COMPACT_T") == "1":
+                    self.assertEqual(
+                        env_map.get("ATLAS_UNIFIED_MOE_LAYOUT"),
+                        "1",
+                        f"{path.name}: ATLAS_QWEN4_PREFILL_MOE_COMPACT_T=1 requires ATLAS_UNIFIED_MOE_LAYOUT=1",
+                    )
+                if env_map.get("ATLAS_QWEN4_PREFILL_WIDE", "0") not in ("", "0"):
+                    for req in (
+                        "ATLAS_QWEN4_PREFILL_MULTI_CHUNK",
+                        "ATLAS_QWEN4_K16_EXACT",
+                        "ATLAS_QWEN4_PREFILL_HC_EXACT",
+                        "ATLAS_QWEN4_PREFILL_SSM_EXACT",
+                        "ATLAS_QWEN4_PREFILL_ATTN_CORE16",
+                        "ATLAS_QWEN4_PREFILL_ATTN_QKV16",
+                        "ATLAS_QWEN4_PREFILL_ATTN_O16",
+                    ):
+                        self.assertEqual(
+                            env_map.get(req),
+                            "1",
+                            f"{path.name}: ATLAS_QWEN4_PREFILL_WIDE requires {req}=1",
+                        )
+
 
 if __name__ == "__main__":
     unittest.main()
