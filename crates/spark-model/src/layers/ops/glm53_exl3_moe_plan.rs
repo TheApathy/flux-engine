@@ -70,6 +70,8 @@ impl Glm53Exl3MoePlan {
 
 #[derive(Debug, Clone, Copy)]
 pub struct Glm53Exl3MoePointerTables {
+    /// Uniform routed expert trellis bit-width for this layer (`2`, `3`, or `4`).
+    pub expert_bits: u8,
     pub gate_trellis: Glm53Exl3Buffer,
     pub gate_suh: Glm53Exl3Buffer,
     pub gate_svh: Glm53Exl3Buffer,
@@ -207,6 +209,11 @@ pub(super) fn validate_buffers(plan: Glm53Exl3MoePlan, b: Glm53Exl3MoeBuffers) -
         ("chunk count", b.chunk_count_u32, plan.chunk_count_u32_bytes),
     ];
     let p = b.pointers;
+    ensure!(
+        matches!(p.expert_bits, 2..=4),
+        "GLM EXL3 fused MoE admits uniform K2, K3, or K4 experts, got K{}",
+        p.expert_bits
+    );
     expected.extend([
         (
             "gate trellis table",

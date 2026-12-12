@@ -870,8 +870,7 @@ fn bind_parts(
     ensure_tensor(trellis, Glm53Exl3Dtype::I16, 3, "trellis")?;
     ensure_tensor(scale_in, Glm53Exl3Dtype::F16, 1, "suh")?;
     ensure_tensor(scale_out, Glm53Exl3Dtype::F16, 1, "svh")?;
-    ensure_tensor(mul1, Glm53Exl3Dtype::I32, 0, "mul1")?;
-    ensure!(mul1.byte_len == 4, "GLM EXL3 mul1 marker must be one i32");
+    ensure_mul1_marker(mul1)?;
 
     let size_k = only_dimension(scale_in, "suh")?;
     let size_n = only_dimension(scale_out, "svh")?;
@@ -885,7 +884,7 @@ fn bind_parts(
     );
     let bits = u8::try_from(encoded_bits / TRELLIS_TILE)?;
     ensure!(
-        matches!(bits, 2..=5),
+        matches!(bits, 2..=6),
         "GLM EXL3 projection bit width is unsupported"
     );
     ensure!(
@@ -934,6 +933,18 @@ fn ensure_tensor(
     if tensor.ptr == DevicePtr::NULL || tensor.dtype != dtype || tensor.shape.len() != rank {
         bail!("GLM EXL3 {suffix} device tensor has the wrong pointer, dtype, or rank");
     }
+    Ok(())
+}
+
+fn ensure_mul1_marker(mul1: &Glm53Exl3DeviceTensor) -> Result<()> {
+    let valid_scalar = mul1.ptr != DevicePtr::NULL
+        && mul1.shape.is_empty()
+        && ((mul1.dtype == Glm53Exl3Dtype::I32 && mul1.byte_len == 4)
+            || (mul1.dtype == Glm53Exl3Dtype::F16 && mul1.byte_len == 2));
+    ensure!(
+        valid_scalar,
+        "GLM EXL3 mul1 marker must be a scalar i32 (4 bytes) or f16 (2 bytes)"
+    );
     Ok(())
 }
 
@@ -1035,6 +1046,40 @@ mod tests {
                 Some(&parts[1]),
                 Some(&parts[2]),
                 Some(&parts[3]),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn k6_and_mul1_f16_dense_quartet_binds_and_rejects_bad_mul1_extent() {
+        let trellis = tensor(1, &[256, 256, 96], Glm53Exl3Dtype::I16);
+        let suh = tensor(2, &[4096], Glm53Exl3Dtype::F16);
+        let svh = tensor(3, &[4096], Glm53Exl3Dtype::F16);
+        let mul1_f16 = tensor(4, &[], Glm53Exl3Dtype::F16);
+        let linear = bind_parts(
+            "model.language_model.layers.0.mlp.down_proj",
+            Some(&trellis),
+            Some(&suh),
+            Some(&svh),
+            Some(&mul1_f16),
+        )
+        .unwrap();
+        assert_eq!(
+            (linear.size_k(), linear.size_n(), linear.bits()),
+            (4096, 4096, 6)
+        );
+        assert_eq!(linear.trellis.bytes, 4096 * 4096 * 6 / 8);
+
+        let mut bad_mul1 = mul1_f16;
+        bad_mul1.byte_len = 4;
+        assert!(
+            bind_parts(
+                "down_proj",
+                Some(&trellis),
+                Some(&suh),
+                Some(&svh),
+                Some(&bad_mul1),
             )
             .is_err()
         );

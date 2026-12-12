@@ -97,6 +97,20 @@ pub(super) unsafe fn memcpy_d2d_async(dst: u64, src: u64, bytes: usize, stream: 
 /// Allocate 64 MB to cover all models with headroom.
 pub(crate) const RECV_BUFFER_SIZE: usize = 64 * 1024 * 1024;
 
+/// Per-rank FP8 E4M3 wire send staging buffer size (`32 MiB`, covering up to `~62 MiB` BF16).
+pub(crate) const FP8_SEND_BUFFER_SIZE: usize = RECV_BUFFER_SIZE / 2;
+
+/// Compute the FP8 E4M3 wire receive staging buffer size for `world_size` ranks.
+///
+/// Allocates `world_size.max(2) * FP8_SEND_BUFFER_SIZE` (`64 MiB` for `TP=2`,
+/// `128 MiB` for `TP=4`) so `TP=4` handles up to `~62 MiB` BF16 prefill chunks
+/// (e.g. `4096 × 6144 × 2 = 48 MiB`) on the FP8 wire without falling back to BF16.
+#[must_use]
+pub(crate) const fn fp8_recv_buffer_size(world_size: usize) -> usize {
+    let slots = if world_size > 2 { world_size } else { 2 };
+    slots * FP8_SEND_BUFFER_SIZE
+}
+
 /// Timeout threshold for a single synchronous collective operation.
 /// If a broadcast + stream sync takes longer than this, mark the communicator unhealthy.
 pub(super) const COLLECTIVE_TIMEOUT_SECS: u64 = 30;
@@ -165,6 +179,210 @@ pub(crate) enum P2pAllReduceOverride {
     Auto,
     /// Force the 2-rank send/recv + `bf16_add_inplace` path (`FLUX_FORCE_P2P_ALLREDUCE=1`).
     ForceP2p,
+}
+
+/// Opt-in mode for direct 4-rank P2P FP8 wire AllReduce (`ATLAS_TP_FP8_P2P` / `FLUX_TP_FP8_P2P`).
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Fp8P2pWireMode {
+    /// Default: use `ncclAllGather` for `world_size > 2` unless `P2pAllReduceOverride::ForceP2p` is active.
+    Auto,
+    /// Opt-in direct 4-rank P2P `ncclSend`/`ncclRecv` exchange on single-host PCIe/NVLink topologies.
+    Enabled,
+}
+
+impl Fp8P2pWireMode {
+    /// Resolve [`Fp8P2pWireMode`] from `ATLAS_TP_FP8_P2P` / `FLUX_TP_FP8_P2P`.
+    #[must_use]
+    pub(crate) fn from_env() -> Self {
+        if crate::fp8_wire::fp8_p2p_wire_enabled() {
+            Self::Enabled
+        } else {
+            Self::Auto
+        }
+    }
+}
+
+/// Wire packet exchange transport selected inside [`NcclBackend::all_reduce_fp8_wire_locked`].
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum Fp8WireExchangeMode {
+    /// 2-rank paired `ncclSend`/`ncclRecv` into slot 0 of `fp8_recv_buf`.
+    TwoRankP2p,
+    /// 4-rank single-group direct 3-peer P2P `ncclSend`/`ncclRecv` into slots `0..3` of `fp8_recv_buf`.
+    FourRankP2p,
+    /// General multi-rank `ncclAllGather` into rank-indexed slots `0..world_size`.
+    AllGather,
+}
+
+/// Returns `true` when 4-rank FP8 wire AllReduce should use direct single-group P2P
+/// `ncclSend`/`ncclRecv` across all 3 peers instead of `ncclAllGather`.
+///
+/// Active on `world_size == 4` single-host topologies when either `ForceP2p` or
+/// `ATLAS_TP_FP8_P2P=1` / `FLUX_TP_FP8_P2P=1` ([`Fp8P2pWireMode::Enabled`]) is set.
+#[must_use]
+pub(crate) const fn should_use_fp8_p2p_ring(
+    world_size: usize,
+    locality: HostLocality,
+    p2p_override: P2pAllReduceOverride,
+    fp8_p2p_mode: Fp8P2pWireMode,
+) -> bool {
+    if world_size != 4 || !locality.is_single_host() {
+        return false;
+    }
+    matches!(p2p_override, P2pAllReduceOverride::ForceP2p)
+        || matches!(fp8_p2p_mode, Fp8P2pWireMode::Enabled)
+}
+
+/// Select the FP8 wire packet exchange transport for the given communicator topology.
+#[must_use]
+pub(crate) const fn select_fp8_wire_exchange_mode(
+    world_size: usize,
+    locality: HostLocality,
+    p2p_override: P2pAllReduceOverride,
+    fp8_p2p_mode: Fp8P2pWireMode,
+) -> Fp8WireExchangeMode {
+    if world_size == 2 {
+        Fp8WireExchangeMode::TwoRankP2p
+    } else if should_use_fp8_p2p_ring(world_size, locality, p2p_override, fp8_p2p_mode) {
+        Fp8WireExchangeMode::FourRankP2p
+    } else {
+        Fp8WireExchangeMode::AllGather
+    }
+}
+
+/// Check whether `bf16_bytes` fits in the allocated FP8 send/recv staging buffers for `mode`.
+#[must_use]
+pub(crate) fn fp8_wire_fits_staging(
+    world_size: usize,
+    bf16_bytes: usize,
+    send_cap: usize,
+    recv_cap: usize,
+    mode: Fp8WireExchangeMode,
+) -> bool {
+    if world_size < 2 || bf16_bytes == 0 || !bf16_bytes.is_multiple_of(2) {
+        return false;
+    }
+    let Ok(layout) = crate::fp8_wire::Fp8WirePacketLayout::for_bf16_bytes(bf16_bytes) else {
+        return false;
+    };
+    let recv_slots = match mode {
+        Fp8WireExchangeMode::TwoRankP2p => 1,
+        Fp8WireExchangeMode::FourRankP2p => 3,
+        Fp8WireExchangeMode::AllGather => world_size,
+    };
+    layout.total_wire_bytes <= send_cap
+        && layout
+            .total_wire_bytes
+            .checked_mul(recv_slots)
+            .is_some_and(|total| total <= recv_cap)
+}
+
+/// Deterministic 3-peer P2P exchange schedule for `world_size == 4`.
+///
+/// Returns `[(slot_idx, send_peer, recv_peer); 3]` for steps `1..=3`:
+/// - Step 1 (`slot 0`): send to `(rank + 1) % 4`, recv from `(rank + 3) % 4`
+/// - Step 2 (`slot 1`): send to `(rank + 2) % 4`, recv from `(rank + 2) % 4`
+/// - Step 3 (`slot 2`): send to `(rank + 3) % 4`, recv from `(rank + 1) % 4`
+///
+/// Each step forms a perfect bijective matching across the 4 ranks with zero self-sends,
+/// placing all 3 remote packets into contiguous slots `0..3` of `fp8_recv_buf`.
+pub(crate) fn fp8_p2p_4rank_exchange_plan(rank: usize) -> Result<[(usize, usize, usize); 3]> {
+    anyhow::ensure!(
+        rank < 4,
+        "fp8_p2p_4rank_exchange_plan: rank {rank} out of bounds for world_size=4"
+    );
+    Ok([
+        (0, (rank + 1) % 4, (rank + 3) % 4),
+        (1, (rank + 2) % 4, (rank + 2) % 4),
+        (2, (rank + 3) % 4, (rank + 1) % 4),
+    ])
+}
+
+trait Fp8P2pTransport {
+    fn group_start(&mut self) -> Result<()>;
+    fn group_end(&mut self) -> Result<()>;
+    fn send(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()>;
+    fn recv(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()>;
+}
+
+struct NcclFp8P2pTransport<'a> {
+    comm: &'a OwnedNcclComm,
+}
+
+impl Fp8P2pTransport for NcclFp8P2pTransport<'_> {
+    fn group_start(&mut self) -> Result<()> {
+        // SAFETY: Begins a thread-local NCCL group closed unconditionally by `execute_fp8_p2p_4rank_exchange`.
+        nccl::check_nccl(unsafe { nccl::ncclGroupStart() }, "ncclGroupStart")
+    }
+
+    fn group_end(&mut self) -> Result<()> {
+        // SAFETY: Balances the `ncclGroupStart` opened by `execute_fp8_p2p_4rank_exchange`.
+        nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd")
+    }
+
+    fn send(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+        // SAFETY: `self.comm` is locked, `ptr` spans `bytes` readable device bytes, and `stream` is live.
+        let res = unsafe {
+            nccl::ncclSend(
+                ptr as *const c_void,
+                bytes,
+                NcclDataType::Uint8,
+                peer as i32,
+                self.comm.as_raw(),
+                stream,
+            )
+        };
+        nccl::check_nccl(res, "ncclSend (fp8_wire_p2p4)")
+    }
+
+    fn recv(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+        // SAFETY: `self.comm` is locked, `ptr` spans `bytes` writable device bytes, and `stream` is live.
+        let res = unsafe {
+            nccl::ncclRecv(
+                ptr as *mut c_void,
+                bytes,
+                NcclDataType::Uint8,
+                peer as i32,
+                self.comm.as_raw(),
+                stream,
+            )
+        };
+        nccl::check_nccl(res, "ncclRecv (fp8_wire_p2p4)")
+    }
+}
+
+/// Execute the 4-rank single-group P2P FP8 wire exchange across all 3 peers into slots `0..3`
+/// of `recv_buf`, guaranteeing `group_end` always balances `group_start`.
+fn execute_fp8_p2p_4rank_exchange<T: Fp8P2pTransport>(
+    transport: &mut T,
+    rank: usize,
+    send_buf: u64,
+    recv_buf: u64,
+    packet_bytes: usize,
+    stream: u64,
+) -> Result<()> {
+    let plan = fp8_p2p_4rank_exchange_plan(rank)?;
+    let mut recv_slots = [0u64; 3];
+    for (slot_idx, _, _) in plan {
+        let offset = slot_idx
+            .checked_mul(packet_bytes)
+            .ok_or_else(|| anyhow::anyhow!("fp8_wire_p2p4: recv slot offset overflow"))?;
+        let offset_u64 = u64::try_from(offset)
+            .map_err(|_| anyhow::anyhow!("fp8_wire_p2p4: recv slot offset exceeds u64"))?;
+        recv_slots[slot_idx] = recv_buf
+            .checked_add(offset_u64)
+            .ok_or_else(|| anyhow::anyhow!("fp8_wire_p2p4: recv slot pointer overflow"))?;
+    }
+
+    transport.group_start()?;
+    let body_res = (|| -> Result<()> {
+        for (slot_idx, send_peer, recv_peer) in plan {
+            transport.send(send_buf, packet_bytes, send_peer, stream)?;
+            transport.recv(recv_slots[slot_idx], packet_bytes, recv_peer, stream)?;
+        }
+        Ok(())
+    })();
+    let end_res = transport.group_end();
+    body_res.and(end_res)
 }
 
 /// Inputs to the 2-rank RoCE `send/recv + bf16_add_inplace` vs native `ncclAllReduce`
@@ -571,10 +789,18 @@ pub struct NcclBackend {
     add_kernel: AtomicU64,
     /// Opt-in FP8 E4M3 wire compression toggle (`ATLAS_TP_FP8_WIRE=1`).
     fp8_wire_enabled: bool,
-    /// Persistent FP8 E4M3 send staging buffer (`RECV_BUFFER_SIZE / 2`, allocated only when enabled).
+    /// Opt-in 4-rank P2P FP8 wire exchange mode (`ATLAS_TP_FP8_P2P=1` / `FLUX_TP_FP8_P2P=1`).
+    fp8_p2p_mode: Fp8P2pWireMode,
+    /// Persistent FP8 E4M3 send staging buffer (`FP8_SEND_BUFFER_SIZE`, allocated only when enabled).
     fp8_send_buf: u64,
-    /// Persistent FP8 E4M3 receive/allgather staging buffer (`RECV_BUFFER_SIZE`, allocated only when enabled).
+    /// Persistent FP8 E4M3 receive/allgather staging buffer (`fp8_recv_buffer_size(world_size)`).
     fp8_recv_buf: u64,
+    /// Allocated byte capacity of `fp8_recv_buf` (`0` when FP8 wire staging is not allocated).
+    fp8_recv_buf_bytes: usize,
+    /// Internal `ncclCommRegister` handle for `fp8_send_buf` (deregistered on abort/Drop).
+    fp8_send_buf_handle: Mutex<Option<u64>>,
+    /// Internal `ncclCommRegister` handle for `fp8_recv_buf` (deregistered on abort/Drop).
+    fp8_recv_buf_handle: Mutex<Option<u64>>,
     /// CUDA kernel handle for `fp8_wire_quant_bf16_to_e4m3`.
     fp8_quant_kernel: AtomicU64,
     /// CUDA kernel handle for `fp8_wire_dequant_add_e4m3_to_bf16`.
@@ -837,15 +1063,20 @@ impl NcclBackend {
         }
 
         let fp8_wire_enabled = crate::fp8_wire::fp8_wire_enabled();
+        let fp8_p2p_mode = Fp8P2pWireMode::from_env();
         let mut fp8_send_buf: u64 = 0;
         let mut fp8_recv_buf: u64 = 0;
+        let mut fp8_recv_buf_bytes: usize = 0;
+        let mut fp8_send_buf_handle: Option<u64> = None;
+        let mut fp8_recv_buf_handle: Option<u64> = None;
         if fp8_wire_enabled && world_size >= 2 {
-            let send_bytes = RECV_BUFFER_SIZE / 2;
+            let send_bytes = FP8_SEND_BUFFER_SIZE;
+            let recv_bytes = fp8_recv_buffer_size(world_size);
             // SAFETY: `&mut fp8_send_buf` is a valid aligned out-pointer in the active CUDA context.
             let s1 = unsafe { cuMemAlloc_v2(&mut fp8_send_buf, send_bytes) };
             // SAFETY: `&mut fp8_recv_buf` is a valid aligned out-pointer in the active CUDA context.
             let s2 = if s1 == 0 {
-                unsafe { cuMemAlloc_v2(&mut fp8_recv_buf, RECV_BUFFER_SIZE) }
+                unsafe { cuMemAlloc_v2(&mut fp8_recv_buf, recv_bytes) }
             } else {
                 s1
             };
@@ -864,10 +1095,18 @@ impl NcclBackend {
                     "ATLAS_TP_FP8_WIRE=1 staging allocation failed (s1={s1}, s2={s2}); falling back to BF16 wire"
                 );
             } else {
+                fp8_recv_buf_bytes = recv_bytes;
+                fp8_send_buf_handle =
+                    Self::register_internal_buffer(&comm, fp8_send_buf, send_bytes, "fp8_send_buf");
+                fp8_recv_buf_handle =
+                    Self::register_internal_buffer(&comm, fp8_recv_buf, recv_bytes, "fp8_recv_buf");
+                let exchange_mode =
+                    select_fp8_wire_exchange_mode(world_size, locality, p2p_override, fp8_p2p_mode);
                 tracing::info!(
-                    "ATLAS_TP_FP8_WIRE=1 enabled: allocated FP8 E4M3 wire staging ({} MiB send, {} MiB recv, world_size={world_size})",
+                    "ATLAS_TP_FP8_WIRE=1 enabled: allocated FP8 E4M3 wire staging \
+                     ({} MiB send, {} MiB recv, world_size={world_size}, exchange_mode={exchange_mode:?})",
                     send_bytes / (1024 * 1024),
-                    RECV_BUFFER_SIZE / (1024 * 1024),
+                    recv_bytes / (1024 * 1024),
                 );
             }
         }
@@ -887,8 +1126,12 @@ impl NcclBackend {
             symmetric_allocs: Mutex::new(HashSet::new()),
             add_kernel: AtomicU64::new(0),
             fp8_wire_enabled,
+            fp8_p2p_mode,
             fp8_send_buf,
             fp8_recv_buf,
+            fp8_recv_buf_bytes,
+            fp8_send_buf_handle: Mutex::new(fp8_send_buf_handle),
+            fp8_recv_buf_handle: Mutex::new(fp8_recv_buf_handle),
             fp8_quant_kernel: AtomicU64::new(0),
             fp8_dequant_add_kernel: AtomicU64::new(0),
             unhealthy: AtomicBool::new(false),
@@ -900,12 +1143,42 @@ impl NcclBackend {
         })
     }
 
+    /// Best-effort `ncclCommRegister` for an internal persistent device staging buffer.
+    fn register_internal_buffer(
+        comm: &OwnedNcclComm,
+        ptr: u64,
+        bytes: usize,
+        label: &str,
+    ) -> Option<u64> {
+        let mut handle: *mut c_void = ptr::null_mut();
+        // SAFETY: `comm` is live, `ptr` is a valid `bytes`-byte device allocation on this rank,
+        // and `&mut handle` is a valid aligned out-pointer.
+        let result = unsafe {
+            nccl::ncclCommRegister(comm.as_raw(), ptr as *mut c_void, bytes, &mut handle)
+        };
+        if result != NcclResult::Success {
+            tracing::warn!("ncclCommRegister for {label} failed (non-fatal): {result:?}");
+            None
+        } else {
+            let tracked = (!handle.is_null()).then_some(handle as u64);
+            tracing::info!("Registered {label} ({} KB) with NCCL", bytes / 1024);
+            tracked
+        }
+    }
+
+    /// Exchange transport mode for the FP8 E4M3 activation wire on this communicator.
+    pub(super) const fn fp8_wire_exchange_mode(&self) -> Fp8WireExchangeMode {
+        select_fp8_wire_exchange_mode(
+            self.world_size,
+            self.locality,
+            self.p2p_override,
+            self.fp8_p2p_mode,
+        )
+    }
+
     /// Returns `true` when BF16 `all_reduce` should use the opt-in FP8 E4M3 block-scaled wire.
     pub(super) fn use_fp8_wire_allreduce(&self, bytes: usize) -> bool {
         if !self.fp8_wire_enabled
-            || self.world_size < 2
-            || bytes == 0
-            || !bytes.is_multiple_of(2)
             || self.fp8_send_buf == 0
             || self.fp8_recv_buf == 0
             || self.fp8_quant_kernel.load(Ordering::Relaxed) == 0
@@ -913,19 +1186,13 @@ impl NcclBackend {
         {
             return false;
         }
-        let Ok(layout) = crate::fp8_wire::Fp8WirePacketLayout::for_bf16_bytes(bytes) else {
-            return false;
-        };
-        let recv_slots = if self.world_size == 2 {
-            1
-        } else {
-            self.world_size
-        };
-        layout.total_wire_bytes <= RECV_BUFFER_SIZE / 2
-            && layout
-                .total_wire_bytes
-                .checked_mul(recv_slots)
-                .is_some_and(|total| total <= RECV_BUFFER_SIZE)
+        fp8_wire_fits_staging(
+            self.world_size,
+            bytes,
+            FP8_SEND_BUFFER_SIZE,
+            self.fp8_recv_buf_bytes,
+            self.fp8_wire_exchange_mode(),
+        )
     }
 
     /// Multi-rank all-reduce over an FP8 E4M3 block-scaled wire while holding `self.comm.lock()`.
@@ -977,59 +1244,77 @@ impl NcclBackend {
         }
 
         // 2. Exchange quantized wire packets across ranks (~1.94x smaller than BF16).
-        let (num_packets, skip_idx): (i32, i32) = if self.world_size == 2 {
-            let partner = (1 - self.rank) as i32;
-            // SAFETY: Thread-local NCCL group closed unconditionally below.
-            nccl::check_nccl(unsafe { nccl::ncclGroupStart() }, "ncclGroupStart")?;
-            let sr = (|| -> Result<()> {
-                nccl::check_nccl(
-                    // SAFETY: `comm` is locked, `fp8_send_buf` covers `total_wire_bytes`, `stream` is live.
-                    unsafe {
-                        nccl::ncclSend(
-                            self.fp8_send_buf as *const c_void,
-                            layout.total_wire_bytes,
-                            NcclDataType::Uint8,
-                            partner,
-                            comm.as_raw(),
-                            stream,
-                        )
-                    },
-                    "ncclSend (fp8_wire)",
-                )?;
-                nccl::check_nccl(
-                    // SAFETY: `comm` is locked, `fp8_recv_buf` covers `total_wire_bytes`, `stream` is live.
-                    unsafe {
-                        nccl::ncclRecv(
-                            self.fp8_recv_buf as *mut c_void,
-                            layout.total_wire_bytes,
-                            NcclDataType::Uint8,
-                            partner,
-                            comm.as_raw(),
-                            stream,
-                        )
-                    },
-                    "ncclRecv (fp8_wire)",
-                )
-            })();
-            // SAFETY: Balances `ncclGroupStart()`.
-            let end_res = nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd");
-            sr.and(end_res)?;
-            (1, -1)
-        } else {
-            // SAFETY: `comm` is locked, `fp8_send_buf` holds `total_wire_bytes`,
-            // `fp8_recv_buf` holds `world_size * total_wire_bytes`, and `stream` is live.
-            let res = unsafe {
-                nccl::ncclAllGather(
-                    self.fp8_send_buf as *const c_void,
-                    self.fp8_recv_buf as *mut c_void,
+        let (num_packets, skip_idx): (i32, i32) = match self.fp8_wire_exchange_mode() {
+            Fp8WireExchangeMode::TwoRankP2p => {
+                let partner = (1 - self.rank) as i32;
+                // SAFETY: Thread-local NCCL group closed unconditionally below.
+                nccl::check_nccl(unsafe { nccl::ncclGroupStart() }, "ncclGroupStart")?;
+                let sr = (|| -> Result<()> {
+                    nccl::check_nccl(
+                        // SAFETY: `comm` is locked, `fp8_send_buf` covers `total_wire_bytes`, `stream` is live.
+                        unsafe {
+                            nccl::ncclSend(
+                                self.fp8_send_buf as *const c_void,
+                                layout.total_wire_bytes,
+                                NcclDataType::Uint8,
+                                partner,
+                                comm.as_raw(),
+                                stream,
+                            )
+                        },
+                        "ncclSend (fp8_wire)",
+                    )?;
+                    nccl::check_nccl(
+                        // SAFETY: `comm` is locked, `fp8_recv_buf` covers `total_wire_bytes`, `stream` is live.
+                        unsafe {
+                            nccl::ncclRecv(
+                                self.fp8_recv_buf as *mut c_void,
+                                layout.total_wire_bytes,
+                                NcclDataType::Uint8,
+                                partner,
+                                comm.as_raw(),
+                                stream,
+                            )
+                        },
+                        "ncclRecv (fp8_wire)",
+                    )
+                })();
+                // SAFETY: Balances `ncclGroupStart()`.
+                let end_res = nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd");
+                sr.and(end_res)?;
+                (1, -1)
+            }
+            Fp8WireExchangeMode::FourRankP2p => {
+                // Direct 1-hop all-to-all P2P across 4 PCIe Gen5 / NVLink GPUs in one
+                // ncclGroupStart/End: 3 concurrent sends + 3 recvs into slots 0..3 of
+                // `fp8_recv_buf`, eliminating AllGather synchronization overhead.
+                let mut transport = NcclFp8P2pTransport { comm };
+                execute_fp8_p2p_4rank_exchange(
+                    &mut transport,
+                    self.rank,
+                    self.fp8_send_buf,
+                    self.fp8_recv_buf,
                     layout.total_wire_bytes,
-                    NcclDataType::Uint8,
-                    comm.as_raw(),
                     stream,
-                )
-            };
-            nccl::check_nccl(res, "ncclAllGather (fp8_wire)")?;
-            (i32::try_from(self.world_size)?, i32::try_from(self.rank)?)
+                )?;
+                (3, -1)
+            }
+            Fp8WireExchangeMode::AllGather => {
+                // SAFETY: `comm` is locked, `fp8_send_buf` holds `total_wire_bytes`,
+                // `fp8_recv_buf` holds `world_size * total_wire_bytes`, and `stream` is live.
+                let res = unsafe {
+                    nccl::ncclAllGather(
+                        self.fp8_send_buf as *const c_void,
+                        self.fp8_recv_buf as *mut c_void,
+                        layout.total_wire_bytes,
+                        NcclDataType::Uint8,
+                        comm.as_raw(),
+                        stream,
+                    )
+                };
+                nccl::check_nccl(res, "ncclAllGather (fp8_wire)")?;
+                (i32::try_from(self.world_size)?, i32::try_from(self.rank)?)
+            }
         };
         self.check_async_error(comm);
 
@@ -1097,6 +1382,10 @@ impl NcclBackend {
             "FLUX_COMM_SINGLE_HOST",
             "FLUX_CX7_ROCE",
             "FLUX_FORCE_P2P_ALLREDUCE",
+            "ATLAS_TP_FP8_WIRE",
+            "FLUX_TP_FP8_WIRE",
+            "ATLAS_TP_FP8_P2P",
+            "FLUX_TP_FP8_P2P",
             "NCCL_TIMEOUT",
             "NCCL_WATCHDOG_TIMEOUT",
             "NCCL_IB_DISABLE",
@@ -1187,6 +1476,8 @@ impl NcclBackend {
             }
         }
         *self.recv_buffer_handle.lock() = None;
+        *self.fp8_send_buf_handle.lock() = None;
+        *self.fp8_recv_buf_handle.lock() = None;
 
         if let Some(old_comm) = comm_guard.take() {
             let result = old_comm.abort();
@@ -1240,6 +1531,23 @@ impl NcclBackend {
                 }
                 tracing::info!("Re-registered recv_buffer after reconnect");
             }
+        }
+
+        if self.fp8_send_buf != 0 {
+            *self.fp8_send_buf_handle.lock() = Self::register_internal_buffer(
+                &new_comm,
+                self.fp8_send_buf,
+                FP8_SEND_BUFFER_SIZE,
+                "fp8_send_buf (reconnect)",
+            );
+        }
+        if self.fp8_recv_buf != 0 && self.fp8_recv_buf_bytes > 0 {
+            *self.fp8_recv_buf_handle.lock() = Self::register_internal_buffer(
+                &new_comm,
+                self.fp8_recv_buf,
+                self.fp8_recv_buf_bytes,
+                "fp8_recv_buf (reconnect)",
+            );
         }
 
         *comm_guard = Some(new_comm);
@@ -1548,10 +1856,22 @@ impl Drop for NcclBackend {
         // Deregister all NCCL-registered buffers before destroying the communicator.
         let mut handles = self.registered_handles.lock();
         let mut recv_handle = self.recv_buffer_handle.lock();
+        let mut fp8_send_handle = self.fp8_send_buf_handle.lock();
+        let mut fp8_recv_handle = self.fp8_recv_buf_handle.lock();
         if let Some(ref live_comm) = comm {
             if let Some(h) = recv_handle.take() {
                 // SAFETY: `live_comm` is still live and `h` was returned by
                 // `ncclCommRegister` on this communicator and not yet deregistered.
+                unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), h as *mut c_void) };
+            }
+            if let Some(h) = fp8_send_handle.take() {
+                // SAFETY: `live_comm` is still live and `h` was returned by
+                // `ncclCommRegister` for `fp8_send_buf` on this communicator.
+                unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), h as *mut c_void) };
+            }
+            if let Some(h) = fp8_recv_handle.take() {
+                // SAFETY: `live_comm` is still live and `h` was returned by
+                // `ncclCommRegister` for `fp8_recv_buf` on this communicator.
                 unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), h as *mut c_void) };
             }
             for handle in handles.drain() {
@@ -1561,8 +1881,12 @@ impl Drop for NcclBackend {
             }
         } else {
             *recv_handle = None;
+            *fp8_send_handle = None;
+            *fp8_recv_handle = None;
             handles.clear();
         }
+        drop(fp8_recv_handle);
+        drop(fp8_send_handle);
         drop(recv_handle);
         drop(handles);
 
@@ -2034,5 +2358,318 @@ mod tests {
     fn test_owned_nccl_comm_rejects_null_and_none() {
         assert!(OwnedNcclComm::new(ptr::null_mut()).is_err());
         assert!(NcclBackend::require_comm(&None, "unit_test").is_err());
+    }
+
+    #[test]
+    fn test_should_use_fp8_p2p_ring_topology_and_overrides() {
+        // World sizes other than 4 never select the 4-rank P2P ring.
+        for ws in [0usize, 1, 2, 3, 8] {
+            assert!(!should_use_fp8_p2p_ring(
+                ws,
+                HostLocality::SingleHost,
+                P2pAllReduceOverride::ForceP2p,
+                Fp8P2pWireMode::Enabled,
+            ));
+        }
+
+        // Single-host world_size == 4 requires either ForceP2p or ATLAS_TP_FP8_P2P=1.
+        assert!(!should_use_fp8_p2p_ring(
+            4,
+            HostLocality::SingleHost,
+            P2pAllReduceOverride::Auto,
+            Fp8P2pWireMode::Auto,
+        ));
+        assert!(should_use_fp8_p2p_ring(
+            4,
+            HostLocality::SingleHost,
+            P2pAllReduceOverride::ForceP2p,
+            Fp8P2pWireMode::Auto,
+        ));
+        assert!(should_use_fp8_p2p_ring(
+            4,
+            HostLocality::SingleHost,
+            P2pAllReduceOverride::Auto,
+            Fp8P2pWireMode::Enabled,
+        ));
+        assert!(should_use_fp8_p2p_ring(
+            4,
+            HostLocality::SingleHost,
+            P2pAllReduceOverride::ForceP2p,
+            Fp8P2pWireMode::Enabled,
+        ));
+
+        // Multi-host 4-rank stays on ncclAllGather.
+        assert!(!should_use_fp8_p2p_ring(
+            4,
+            HostLocality::MultiHost,
+            P2pAllReduceOverride::ForceP2p,
+            Fp8P2pWireMode::Enabled,
+        ));
+
+        // Mode selection covers TwoRankP2p, FourRankP2p, and AllGather.
+        assert_eq!(
+            select_fp8_wire_exchange_mode(
+                2,
+                HostLocality::SingleHost,
+                P2pAllReduceOverride::Auto,
+                Fp8P2pWireMode::Auto,
+            ),
+            Fp8WireExchangeMode::TwoRankP2p
+        );
+        assert_eq!(
+            select_fp8_wire_exchange_mode(
+                4,
+                HostLocality::SingleHost,
+                P2pAllReduceOverride::Auto,
+                Fp8P2pWireMode::Enabled,
+            ),
+            Fp8WireExchangeMode::FourRankP2p
+        );
+        assert_eq!(
+            select_fp8_wire_exchange_mode(
+                4,
+                HostLocality::SingleHost,
+                P2pAllReduceOverride::Auto,
+                Fp8P2pWireMode::Auto,
+            ),
+            Fp8WireExchangeMode::AllGather
+        );
+    }
+
+    #[test]
+    fn test_tp4_fp8_wire_staging_capacity_covers_48mib_bf16_prefill() {
+        assert_eq!(FP8_SEND_BUFFER_SIZE, 32 * 1024 * 1024);
+        assert_eq!(fp8_recv_buffer_size(1), 64 * 1024 * 1024);
+        assert_eq!(fp8_recv_buffer_size(2), 64 * 1024 * 1024);
+        assert_eq!(fp8_recv_buffer_size(4), 128 * 1024 * 1024);
+        assert_eq!(fp8_recv_buffer_size(8), 256 * 1024 * 1024);
+
+        let prefill_48mib_bf16 = 4096 * 6144 * 2;
+        assert_eq!(prefill_48mib_bf16, 48 * 1024 * 1024);
+
+        // With scaled 128 MiB recv staging, 48 MiB BF16 fits on TP=4 for both P2P and AllGather.
+        assert!(fp8_wire_fits_staging(
+            4,
+            prefill_48mib_bf16,
+            FP8_SEND_BUFFER_SIZE,
+            fp8_recv_buffer_size(4),
+            Fp8WireExchangeMode::FourRankP2p,
+        ));
+        assert!(fp8_wire_fits_staging(
+            4,
+            prefill_48mib_bf16,
+            FP8_SEND_BUFFER_SIZE,
+            fp8_recv_buffer_size(4),
+            Fp8WireExchangeMode::AllGather,
+        ));
+        // Previously hardcoded 64 MiB recv staging could NOT fit 48 MiB BF16 on TP=4!
+        assert!(!fp8_wire_fits_staging(
+            4,
+            prefill_48mib_bf16,
+            FP8_SEND_BUFFER_SIZE,
+            RECV_BUFFER_SIZE,
+            Fp8WireExchangeMode::AllGather,
+        ));
+        assert!(!fp8_wire_fits_staging(
+            4,
+            prefill_48mib_bf16,
+            FP8_SEND_BUFFER_SIZE,
+            RECV_BUFFER_SIZE,
+            Fp8WireExchangeMode::FourRankP2p,
+        ));
+
+        // 64 MiB BF16 exceeds the 32 MiB send staging buffer (~33 MiB wire with FP32 scales).
+        assert!(!fp8_wire_fits_staging(
+            4,
+            64 * 1024 * 1024,
+            FP8_SEND_BUFFER_SIZE,
+            fp8_recv_buffer_size(4),
+            Fp8WireExchangeMode::FourRankP2p,
+        ));
+    }
+
+    #[test]
+    fn test_tp4_fp8_p2p_peer_ordering_byte_exact_and_group_balance() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        enum P2pOp {
+            GroupStart,
+            GroupEnd,
+            Send {
+                ptr: u64,
+                bytes: usize,
+                peer: usize,
+                stream: u64,
+            },
+            Recv {
+                ptr: u64,
+                bytes: usize,
+                peer: usize,
+                stream: u64,
+            },
+        }
+
+        struct MockFp8P2p {
+            ops: Vec<P2pOp>,
+            group_depth: isize,
+            fail_on_op: Option<usize>,
+            p2p_ops: usize,
+        }
+
+        impl MockFp8P2p {
+            fn new(fail_on_op: Option<usize>) -> Self {
+                Self {
+                    ops: Vec::new(),
+                    group_depth: 0,
+                    fail_on_op,
+                    p2p_ops: 0,
+                }
+            }
+        }
+
+        impl Fp8P2pTransport for MockFp8P2p {
+            fn group_start(&mut self) -> Result<()> {
+                self.group_depth += 1;
+                self.ops.push(P2pOp::GroupStart);
+                Ok(())
+            }
+
+            fn group_end(&mut self) -> Result<()> {
+                self.group_depth -= 1;
+                self.ops.push(P2pOp::GroupEnd);
+                Ok(())
+            }
+
+            fn send(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+                let idx = self.p2p_ops;
+                self.p2p_ops += 1;
+                if self.fail_on_op == Some(idx) {
+                    anyhow::bail!("injected fp8 p2p send failure at {idx}");
+                }
+                self.ops.push(P2pOp::Send {
+                    ptr,
+                    bytes,
+                    peer,
+                    stream,
+                });
+                Ok(())
+            }
+
+            fn recv(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+                let idx = self.p2p_ops;
+                self.p2p_ops += 1;
+                if self.fail_on_op == Some(idx) {
+                    anyhow::bail!("injected fp8 p2p recv failure at {idx}");
+                }
+                self.ops.push(P2pOp::Recv {
+                    ptr,
+                    bytes,
+                    peer,
+                    stream,
+                });
+                Ok(())
+            }
+        }
+
+        assert!(fp8_p2p_4rank_exchange_plan(4).is_err());
+
+        let packet_bytes = 5280usize;
+        let send_base = 0u64;
+        let recv_base = packet_bytes as u64;
+        let mut mem: Vec<Vec<u8>> = (0..4)
+            .map(|r| {
+                let mut buf = vec![0u8; packet_bytes * 4];
+                for (i, b) in buf[..packet_bytes].iter_mut().enumerate() {
+                    *b = ((r * 53 + i * 17 + 11) & 0xFF) as u8;
+                }
+                buf
+            })
+            .collect();
+
+        let mut all_ops = Vec::new();
+        for rank in 0..4 {
+            let mut tr = MockFp8P2p::new(None);
+            execute_fp8_p2p_4rank_exchange(&mut tr, rank, send_base, recv_base, packet_bytes, 42)
+                .expect("4-rank FP8 P2P exchange must succeed");
+            assert_eq!(tr.group_depth, 0);
+            assert_eq!(tr.ops.first(), Some(&P2pOp::GroupStart));
+            assert_eq!(tr.ops.last(), Some(&P2pOp::GroupEnd));
+            // 1 GroupStart + 3*(Send + Recv) + 1 GroupEnd = 8 ops.
+            assert_eq!(tr.ops.len(), 8);
+            all_ops.push(tr.ops);
+        }
+
+        // Snapshot all in-flight sends and match against recvs across all 4 ranks.
+        let mut in_flight: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+        for (rank, ops) in all_ops.iter().enumerate() {
+            for op in ops {
+                if let P2pOp::Send {
+                    ptr, bytes, peer, ..
+                } = op
+                {
+                    assert_ne!(*peer, rank, "self-send forbidden");
+                    let p = *ptr as usize;
+                    in_flight.push((rank, *peer, mem[rank][p..p + *bytes].to_vec()));
+                }
+            }
+        }
+        assert_eq!(in_flight.len(), 12, "4 ranks x 3 peers = 12 P2P sends");
+
+        for (rank, ops) in all_ops.iter().enumerate() {
+            let mut seen_peers = HashSet::new();
+            let mut seen_slots = HashSet::new();
+            for op in ops {
+                if let P2pOp::Recv {
+                    ptr, bytes, peer, ..
+                } = op
+                {
+                    assert_ne!(*peer, rank, "self-recv forbidden");
+                    assert!(seen_peers.insert(*peer), "duplicate recv from peer {peer}");
+                    let slot_idx = (*ptr - recv_base) as usize / packet_bytes;
+                    assert!(slot_idx < 3, "recv slot {slot_idx} must be in 0..3");
+                    assert!(
+                        seen_slots.insert(slot_idx),
+                        "duplicate recv slot {slot_idx}"
+                    );
+
+                    let pos = in_flight
+                        .iter()
+                        .position(|(src, dst, data)| {
+                            *src == *peer && *dst == rank && data.len() == *bytes
+                        })
+                        .expect("every recv must match a unique in-flight send");
+                    let (_, _, payload) = in_flight.remove(pos);
+                    let p = *ptr as usize;
+                    mem[rank][p..p + *bytes].copy_from_slice(&payload);
+                }
+            }
+            assert_eq!(seen_peers.len(), 3);
+            assert_eq!(seen_slots.len(), 3);
+        }
+        assert!(in_flight.is_empty(), "all 12 sends must be consumed");
+
+        // Verify each rank's 3 recv slots contain the exact expected peer packets.
+        for rank in 0..4 {
+            let plan = fp8_p2p_4rank_exchange_plan(rank).unwrap();
+            for (slot_idx, _, recv_peer) in plan {
+                let dst_off = recv_base as usize + slot_idx * packet_bytes;
+                assert_eq!(
+                    &mem[rank][dst_off..dst_off + packet_bytes],
+                    &mem[recv_peer][..packet_bytes],
+                    "rank {rank} slot {slot_idx} must hold exact packet from peer {recv_peer}"
+                );
+            }
+        }
+
+        // Verify group_end always balances group_start when any P2P call fails mid-group.
+        for fail_idx in 0..6 {
+            let mut tr = MockFp8P2p::new(Some(fail_idx));
+            let res =
+                execute_fp8_p2p_4rank_exchange(&mut tr, 0, send_base, recv_base, packet_bytes, 42);
+            assert!(res.is_err());
+            assert_eq!(
+                tr.group_depth, 0,
+                "group_end must balance group_start when op {fail_idx} fails"
+            );
+        }
     }
 }

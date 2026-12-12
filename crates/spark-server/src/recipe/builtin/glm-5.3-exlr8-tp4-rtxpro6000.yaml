@@ -1,0 +1,60 @@
+# Built-in recipe: GLM-5.3 EXLR8 3.22 bpw on 4x RTX PRO 6000 Blackwell (96 GiB, PCIe Gen5, TP=4).
+# Uses FP8 E4M3 P2P wire AllReduce (ATLAS_TP_FP8_WIRE=1, ATLAS_TP_FP8_P2P=1) across 4 single-host
+# PCIe Gen5 GPUs and a 256 GiB pinned host-RAM KV tier (ATLAS_KV_HOST_TIER_GB=256) backing 1M context.
+recipe_version: "2"
+model: GLM-5.3-EXLR8-3.22bpw
+runtime: atlas
+container: local
+min_nodes: 4
+metadata:
+  maintainer: flux-engine
+  category: agent
+  model_params: 320B
+  quantization: exlr8-3.22bpw
+  kv_dtype: fp8
+  description: |
+    GLM-5.3 EXLR8 3.22 bpw (KDA + DSA + mHC MoE) on 4x RTX PRO 6000 Blackwell (96 GiB VRAM each,
+    PCIe Gen5, TP=4). Uses 4-rank direct P2P FP8 E4M3 wire AllReduce (~1.94x wire reduction,
+    128 MiB recv staging covering 48 MiB BF16 prefill chunks) plus a 256 GiB pinned host-RAM
+    KV tier backing 1,048,576-token FP8 KV context.
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  tensor_parallel: 4
+  max_model_len: 1048576
+  max_prefill_tokens: 4096
+  max_batch_size: 1
+  max_num_seqs: 4
+  kv_cache_dtype: fp8
+  high_speed_swap: true
+  kv_host_tier_gb: 256
+  oom_guard_mb: 4096
+atlas:
+  model_type: glm5_next
+  resident_gb: 38
+  headroom_gb: 8
+  run_alone: false
+  env:
+    ATLAS_EXLR8_TARGET_BPW: "3.22"
+    ATLAS_FQ4_RESIDENT_EXPERTS: "288"
+    ATLAS_FQ4_WIDTH_PROFILE: "auto"
+    ATLAS_GLM53_CUBLASLT_PREWARM: "1"
+    ATLAS_GLM53_DSA_ABSORB_GEMM: "1"
+    ATLAS_GLM53_DSA_DENSE_FAST: "1"
+    ATLAS_GLM53_DSA_DENSE_INDEXER_SKIP: "1"
+    ATLAS_GLM53_DSA_KV_FP8: "1"
+    ATLAS_GLM53_DSA_SCORE_ROWS: "1"
+    ATLAS_GLM53_DSA_SELECTED_ROWS: "1"
+    ATLAS_GLM53_EXACT_VERIFY: "1"
+    ATLAS_GLM53_FFN_GRAPHS: "1"
+    ATLAS_GLM53_KDA_CONV_FUSED: "1"
+    ATLAS_GLM53_KDA_RR_PREFETCH: "3"
+    ATLAS_GLM53_LAYER_MAJOR_PREFILL: "1"
+    ATLAS_GLM53_LAYER_MAJOR_PREFILL_ROWS: "2048"
+    ATLAS_GLM53_LAYER_MAJOR_VISION_PREFILL: "0"
+    ATLAS_GLM53_ROUTER_GEMM: "1"
+    ATLAS_GLM53_WIDE_PREFILL: "1"
+    ATLAS_GLM53_WIDE_PREFILL_ROWS: "8"
+    ATLAS_KV_HOST_TIER_GB: "256"
+    ATLAS_TP_FP8_P2P: "1"
+    ATLAS_TP_FP8_WIRE: "1"

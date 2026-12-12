@@ -931,6 +931,8 @@ _CARD_BAR = (0xFF, 0x6B, 0x1A)
 _CARD_PRIMARY = (0xF2, 0xED, 0xE4)
 _CARD_MUTED = (0xA3, 0x9A, 0x8C)
 _CARD_AMBER = (0xFF, 0xC2, 0x4A)
+_CARD_PASS = (0x7A, 0xD9, 0x8A)
+_CARD_FAIL = (0xFF, 0x5E, 0x5B)
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
@@ -945,13 +947,21 @@ _BITMAP_5X7: Dict[str, Tuple[str, ...]] = {
     ",": ("00000", "00000", "00000", "00000", "00110", "00100", "01000"),
     ":": ("00000", "01100", "01100", "00000", "01100", "01100", "00000"),
     "-": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+    "–": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
+    "—": ("00000", "00000", "00000", "11111", "00000", "00000", "00000"),
     "+": ("00000", "00100", "00100", "11111", "00100", "00100", "00000"),
     "/": ("00001", "00010", "00100", "01000", "10000", "00000", "00000"),
     "(": ("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
     ")": ("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
+    "[": ("01110", "01000", "01000", "01000", "01000", "01000", "01110"),
+    "]": ("01110", "00010", "00010", "00010", "00010", "00010", "01110"),
     "=": ("00000", "00000", "11111", "00000", "11111", "00000", "00000"),
     "%": ("11001", "11010", "00100", "01000", "10110", "00110", "00000"),
     "#": ("01010", "11111", "01010", "01010", "11111", "01010", "00000"),
+    "@": ("01110", "10001", "10111", "10101", "10110", "10000", "01110"),
+    "·": ("00000", "00000", "00100", "01110", "00100", "00000", "00000"),
+    "×": ("00000", "10001", "01010", "00100", "01010", "10001", "00000"),
+    "…": ("00000", "00000", "00000", "00000", "00000", "10101", "10101"),
     "0": ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
     "1": ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
     "2": ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
@@ -999,6 +1009,564 @@ def _fmt_num(val: float, decimals: int = 1) -> str:
     return f"{val:,.{decimals}f}"
 
 
+def _tone_rgb(tone: str) -> Tuple[int, int, int]:
+    if tone == "primary":
+        return _CARD_PRIMARY
+    if tone == "amber":
+        return _CARD_AMBER
+    if tone == "pass":
+        return _CARD_PASS
+    if tone == "fail":
+        return _CARD_FAIL
+    return _CARD_MUTED
+
+
+def _parse_depth_tokens(raw: Any) -> Optional[int]:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        return int(round(raw))
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().replace(",", "").replace("_", "").upper()
+    if not s:
+        return None
+    try:
+        if s.isdigit():
+            return int(s)
+        if s.endswith("K"):
+            return int(round(float(s[:-1]) * 1024))
+        if s.endswith("M"):
+            return int(round(float(s[:-1]) * 1024 * 1024))
+    except ValueError:
+        return None
+    return None
+
+
+def _format_depth_label(raw: Any) -> str:
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return ""
+        if s.isdigit():
+            raw = int(s)
+        else:
+            su = s.upper()
+            if (su.endswith("K") or su.endswith("M")) and _parse_depth_tokens(su) is not None:
+                return su
+            return s
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        n = int(round(raw))
+        if n >= 1048576 and n % 1048576 == 0:
+            return f"{n // 1048576}M"
+        if n >= 1024 and n % 1024 == 0:
+            return f"{n // 1024}K"
+        if n >= 1000 and n % 1000 == 0:
+            return f"{n // 1000}K"
+        return str(n)
+    return str(raw).strip()
+
+
+def _format_tok_count(val: Any) -> str:
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return f"{int(round(val)):,}"
+    return str(val).strip()
+
+
+def _extract_tps(val: Any) -> float:
+    if isinstance(val, bool):
+        return 0.0
+    if isinstance(val, (int, float)):
+        return float(val)
+    if isinstance(val, dict):
+        for key in (
+            "tokens_s",
+            "tok_s",
+            "median_tok_s",
+            "median_tps",
+            "aggregate_tokens_s",
+            "aggregate_tok_s",
+            "median_aggregate_tok_s",
+            "total_tok_s",
+            "first_tok_s",
+            "tps",
+            "value",
+        ):
+            v = val.get(key)
+            if v is not None and not isinstance(v, bool):
+                try:
+                    return float(v)
+                except (TypeError, ValueError):
+                    continue
+    return 0.0
+
+
+def _format_stream_label(raw: Any) -> str:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return "1 stream" if raw == 1 else f"{raw} streams"
+    s = str(raw).strip()
+    if s.isdigit():
+        n = int(s)
+        return "1 stream" if n == 1 else f"{n} streams"
+    return s
+
+
+def _stream_sort_key(raw: Any) -> Tuple[int, str]:
+    s = str(raw).strip()
+    head = s.split()[0] if s else ""
+    if head.isdigit():
+        return (int(head), s)
+    return (10**9, s)
+
+
+def _parse_decode_rows(raw: Any) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if isinstance(raw, dict):
+        ordered_keys = [k for k in ("code", "prose", "structured") if k in raw]
+        ordered_keys.extend(k for k in raw.keys() if k not in ordered_keys)
+        for key in ordered_keys:
+            tps = _extract_tps(raw[key])
+            if tps > 0:
+                rows.append({"label": str(key), "value": tps, "formatted": _fmt_num(tps, 1)})
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            lbl = str(item.get("label") or item.get("name") or item.get("workload") or "").strip()
+            tps = _extract_tps(item)
+            if lbl and tps > 0:
+                rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 1)})
+    return rows
+
+
+def _parse_prefill_rows(raw: Any) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if isinstance(raw, dict):
+        keys = list(raw.keys())
+        parsed = [_parse_depth_tokens(k) for k in keys]
+        if all(p is not None for p in parsed):
+            keys = [k for _, k in sorted(zip(parsed, keys), key=lambda t: t[0] or 0)]
+        for k in keys:
+            entry = raw[k]
+            if isinstance(entry, dict) and isinstance(entry.get("cold"), dict):
+                entry = entry["cold"]
+            tps = _extract_tps(entry)
+            lbl = _format_depth_label(k)
+            if lbl and tps > 0:
+                rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 0)})
+    elif isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            raw_depth = (
+                item.get("depth")
+                if item.get("depth") is not None
+                else (
+                    item.get("ctx_label")
+                    if item.get("ctx_label") is not None
+                    else (
+                        item.get("label")
+                        if item.get("label") is not None
+                        else (
+                            item.get("prompt_tokens")
+                            if item.get("prompt_tokens") is not None
+                            else item.get("tokens")
+                        )
+                    )
+                )
+            )
+            if raw_depth is None:
+                continue
+            lbl = _format_depth_label(raw_depth)
+            entry = item.get("cold") if isinstance(item.get("cold"), dict) else item
+            tps = _extract_tps(entry)
+            if lbl and tps > 0:
+                rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 0)})
+    return rows
+
+
+def _parse_concurrency_rows(raw: Any) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    if isinstance(raw, dict):
+        if isinstance(raw.get("levels"), list):
+            raw = raw["levels"]
+        else:
+            for k in sorted(raw.keys(), key=_stream_sort_key):
+                tps = _extract_tps(raw[k])
+                lbl = _format_stream_label(k)
+                if lbl and tps > 0:
+                    rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 1)})
+            return rows
+    if isinstance(raw, list):
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            raw_n = (
+                item.get("streams")
+                if item.get("streams") is not None
+                else (
+                    item.get("requests")
+                    if item.get("requests") is not None
+                    else (
+                        item.get("concurrency")
+                        if item.get("concurrency") is not None
+                        else item.get("label")
+                    )
+                )
+            )
+            if raw_n is None:
+                continue
+            lbl = _format_stream_label(raw_n)
+            tps = _extract_tps(item)
+            if lbl and tps > 0:
+                rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 1)})
+    return rows
+
+
+def _build_title_right(
+    results_data: Dict[str, Any],
+    eng_info: Dict[str, Any],
+    hw_info: Dict[str, Any],
+    default_right: str,
+) -> str:
+    explicit = results_data.get("title_right") or results_data.get("header_right")
+    if explicit:
+        return str(explicit).strip()
+
+    git_ref = (
+        eng_info.get("git_ref")
+        or eng_info.get("git_branch")
+        or results_data.get("git_ref")
+        or results_data.get("git_branch")
+    )
+    git_rev = (
+        eng_info.get("git_rev")
+        or eng_info.get("git_commit")
+        or eng_info.get("commit")
+        or results_data.get("git_rev")
+        or results_data.get("git_commit")
+    )
+    tp = (
+        hw_info.get("tp")
+        if hw_info.get("tp") is not None
+        else (
+            hw_info.get("tensor_parallel")
+            if hw_info.get("tensor_parallel") is not None
+            else (
+                eng_info.get("tp")
+                if eng_info.get("tp") is not None
+                else (
+                    results_data.get("tp")
+                    if results_data.get("tp") is not None
+                    else results_data.get("tensor_parallel")
+                )
+            )
+        )
+    )
+    nodes = (
+        hw_info.get("nodes")
+        if hw_info.get("nodes") is not None
+        else (
+            hw_info.get("node_count")
+            if hw_info.get("node_count") is not None
+            else (
+                eng_info.get("nodes")
+                if eng_info.get("nodes") is not None
+                else (
+                    results_data.get("nodes")
+                    if results_data.get("nodes") is not None
+                    else results_data.get("node_count")
+                )
+            )
+        )
+    )
+
+    if git_ref is None and git_rev is None and tp is None and nodes is None:
+        return default_right
+
+    git_bits: List[str] = []
+    if git_ref:
+        git_bits.append(str(git_ref).strip())
+    if git_rev:
+        rev_s = str(git_rev).strip()
+        if not git_bits or rev_s not in git_bits[0]:
+            git_bits.append(rev_s)
+
+    topo_bits: List[str] = []
+    if tp is not None:
+        tp_s = str(tp).strip()
+        topo_bits.append(tp_s if tp_s.upper().startswith("TP=") else f"TP={tp_s}")
+    if nodes is not None:
+        if isinstance(nodes, int) and not isinstance(nodes, bool):
+            topo_bits.append("1 node" if nodes == 1 else f"{nodes} nodes")
+        elif str(nodes).strip().isdigit():
+            n_int = int(str(nodes).strip())
+            topo_bits.append("1 node" if n_int == 1 else f"{n_int} nodes")
+        else:
+            topo_bits.append(str(nodes).strip())
+
+    git_str = " ".join(git_bits)
+    topo_str = " · ".join(topo_bits)
+    if git_str and topo_str:
+        return f"{git_str} {topo_str}"
+    return topo_str or git_str or default_right
+
+
+def _format_vram_line(vram: Any, hw_info: Dict[str, Any], results_data: Dict[str, Any]) -> Optional[str]:
+    if vram is None:
+        return None
+    if isinstance(vram, str):
+        s = vram.strip()
+        if not s:
+            return None
+        return s if s.upper().startswith("VRAM") else f"VRAM: {s}"
+    if isinstance(vram, (int, float)) and not isinstance(vram, bool):
+        return f"VRAM: {float(vram):.1f} GiB"
+    if not isinstance(vram, dict):
+        return None
+
+    cap = (
+        vram.get("total_per_gpu_gib")
+        if vram.get("total_per_gpu_gib") is not None
+        else (
+            vram.get("capacity_per_gpu_gib")
+            if vram.get("capacity_per_gpu_gib") is not None
+            else (
+                vram.get("capacity_gib")
+                if vram.get("capacity_gib") is not None
+                else vram.get("total_gib")
+            )
+        )
+    )
+    cap_suffix = ""
+    if cap is not None:
+        if isinstance(cap, (int, float)) and not isinstance(cap, bool):
+            cap_f = float(cap)
+            cap_s = str(int(cap_f)) if cap_f.is_integer() else f"{cap_f:.1f}"
+        else:
+            cap_s = str(cap).strip()
+        cap_suffix = f" of {cap_s} GiB" if "gib" not in cap_s.lower() else f" of {cap_s}"
+
+    per_gpu = vram.get("per_gpu_gib") or vram.get("gpus_gib") or vram.get("used_per_gpu_gib")
+    if isinstance(per_gpu, list) and per_gpu:
+        vals = [float(x) for x in per_gpu]
+        if len(vals) == 1:
+            return f"VRAM: {vals[0]:.1f} GiB{cap_suffix}"
+        g0 = vals[0]
+        rest = vals[1:]
+        n = len(vals)
+        grp = str(vram.get("group_label") or (f"GPU 0 / 1-{n - 1}" if n > 2 else "GPU 0 / 1"))
+        if max(rest) - min(rest) <= 0.15:
+            rest_s = f"{(sum(rest) / len(rest)):.1f}"
+        else:
+            rest_s = f"{min(rest):.1f}-{max(rest):.1f}"
+        return f"VRAM ({grp}): {g0:.1f} / {rest_s} GiB{cap_suffix}"
+
+    g0_raw = vram.get("gpu0_gib") if vram.get("gpu0_gib") is not None else vram.get("gpu_0_gib")
+    rest_raw = (
+        vram.get("others_gib")
+        if vram.get("others_gib") is not None
+        else (
+            vram.get("gpu_1_n_gib")
+            if vram.get("gpu_1_n_gib") is not None
+            else (
+                vram.get("workers_gib")
+                if vram.get("workers_gib") is not None
+                else vram.get("rest_gib")
+            )
+        )
+    )
+    if g0_raw is not None and rest_raw is not None:
+        g0_s = f"{float(g0_raw):.1f}" if isinstance(g0_raw, (int, float)) else str(g0_raw).strip()
+        rest_s = f"{float(rest_raw):.1f}" if isinstance(rest_raw, (int, float)) else str(rest_raw).strip()
+        n_gpus = vram.get("num_gpus") or hw_info.get("gpu_count") or hw_info.get("num_gpus") or hw_info.get("tp") or results_data.get("tp")
+        default_grp = f"GPU 0 / 1-{int(n_gpus) - 1}" if n_gpus and int(n_gpus) > 2 else ("GPU 0 / 1" if n_gpus and int(n_gpus) == 2 else "GPU 0 / 1-3")
+        grp = str(vram.get("group_label") or vram.get("label") or default_grp)
+        return f"VRAM ({grp}): {g0_s} / {rest_s} GiB{cap_suffix}"
+
+    used = vram.get("used_gib") if vram.get("used_gib") is not None else vram.get("peak_gib")
+    if used is not None:
+        used_s = f"{float(used):.1f}" if isinstance(used, (int, float)) else str(used).strip()
+        return f"VRAM: {used_s} GiB{cap_suffix}"
+    return None
+
+
+def _format_suspect_chars_line(sc: Any) -> Optional[Tuple[str, str]]:
+    if sc is None:
+        return None
+    if isinstance(sc, str):
+        s = sc.strip()
+        if not s:
+            return None
+        tone = "fail" if "fail" in s.lower() else ("pass" if "pass" in s.lower() else "primary")
+        txt = s if s.lower().startswith("suspect") else f"Suspect characters: {s}"
+        return (txt, tone)
+    if isinstance(sc, bool):
+        return ("Suspect characters: PASS (0 replies)", "pass") if sc else ("Suspect characters: FAIL", "fail")
+    if isinstance(sc, int):
+        if sc == 0:
+            return ("Suspect characters: PASS (0 replies)", "pass")
+        word = "reply" if sc == 1 else "replies"
+        return (f"Suspect characters: FAIL ({sc} {word})", "fail")
+    if isinstance(sc, dict):
+        count = None
+        for ck in ("affected_replies", "fail_replies", "count", "replies", "hits"):
+            if sc.get(ck) is not None and not isinstance(sc.get(ck), bool):
+                count = int(sc[ck])
+                break
+        total = sc.get("total_replies") if sc.get("total_replies") is not None else sc.get("total")
+        detail = sc.get("detail") or sc.get("reason") or sc.get("message")
+        if "passed" in sc:
+            passed = bool(sc["passed"])
+        elif "pass" in sc:
+            passed = bool(sc["pass"])
+        elif "status" in sc:
+            passed = str(sc["status"]).strip().upper() == "PASS"
+        elif count is not None:
+            passed = count == 0
+        else:
+            passed = True
+
+        if detail:
+            det = str(detail).strip()
+        elif count is not None:
+            if passed and count == 0:
+                det = "0 replies"
+            elif total is not None:
+                det = f"{count}/{int(total)} replies"
+            else:
+                word = "reply" if count == 1 else "replies"
+                det = f"{count} {word}"
+        else:
+            det = "0 replies" if passed else ""
+
+        status_word = "PASS" if passed else "FAIL"
+        tone = "pass" if passed else "fail"
+        txt = f"Suspect characters: {status_word} ({det})" if det else f"Suspect characters: {status_word}"
+        return (txt, tone)
+    return None
+
+
+def _build_limits_lines(results_data: Dict[str, Any], hw_info: Dict[str, Any]) -> List[Tuple[str, str]]:
+    limits = results_data.get("limits") if isinstance(results_data.get("limits"), dict) else {}
+    lines: List[Tuple[str, str]] = []
+
+    # 1. max context <N> · KV pool <M> · max concurrent <C>
+    max_ctx = limits.get("max_context") if "max_context" in limits else results_data.get("max_context")
+    kv_pool = (
+        limits.get("kv_pool")
+        if "kv_pool" in limits
+        else (
+            limits.get("kv_pool_tokens")
+            if "kv_pool_tokens" in limits
+            else results_data.get("kv_pool")
+        )
+    )
+    max_conc = (
+        limits.get("max_concurrent")
+        if "max_concurrent" in limits
+        else (
+            limits.get("max_concurrency")
+            if "max_concurrency" in limits
+            else (
+                limits.get("max_streams")
+                if "max_streams" in limits
+                else results_data.get("max_concurrent")
+            )
+        )
+    )
+    cap_parts: List[str] = []
+    if max_ctx is not None:
+        cap_parts.append(f"max context {_format_tok_count(max_ctx)}")
+    if kv_pool is not None:
+        cap_parts.append(f"KV pool {_format_tok_count(kv_pool)}")
+    if max_conc is not None:
+        cap_parts.append(f"max concurrent {max_conc}")
+    if cap_parts:
+        lines.append((" · ".join(cap_parts), "primary"))
+
+    # 2. Decode @ 8K / 32K / 128K / 240K: ... tok/s
+    dec_depth = (
+        limits.get("decode_at_depth")
+        or limits.get("decode_by_depth")
+        or limits.get("long_context_decode")
+        or results_data.get("decode_at_depth")
+        or results_data.get("decode_by_depth")
+        or results_data.get("long_context_decode")
+    )
+    depth_pairs: List[Tuple[str, str]] = []
+    if isinstance(dec_depth, dict) and dec_depth:
+        keys = list(dec_depth.keys())
+        parsed = [_parse_depth_tokens(k) for k in keys]
+        if all(p is not None for p in parsed):
+            keys = [k for _, k in sorted(zip(parsed, keys), key=lambda t: t[0] or 0)]
+        for k in keys:
+            tps = _extract_tps(dec_depth[k])
+            if tps > 0:
+                depth_pairs.append((_format_depth_label(k), _fmt_num(tps, 1)))
+    elif isinstance(dec_depth, list) and dec_depth:
+        for item in dec_depth:
+            if not isinstance(item, dict):
+                continue
+            raw_d = (
+                item.get("depth")
+                if item.get("depth") is not None
+                else (
+                    item.get("ctx_label")
+                    if item.get("ctx_label") is not None
+                    else item.get("prompt_tokens")
+                )
+            )
+            tps = _extract_tps(item)
+            if raw_d is not None and tps > 0:
+                depth_pairs.append((_format_depth_label(raw_d), _fmt_num(tps, 1)))
+    if depth_pairs:
+        d_labels = " / ".join(p[0] for p in depth_pairs)
+        d_vals = " / ".join(p[1] for p in depth_pairs)
+        lines.append((f"Decode @ {d_labels}: {d_vals} tok/s", "primary"))
+
+    # 3. VRAM (GPU 0 / 1-3): ... GiB of ... GiB (or single GPU VRAM: ... GiB)
+    vram_raw = (
+        limits.get("vram")
+        if "vram" in limits
+        else (
+            results_data.get("vram")
+            if "vram" in results_data
+            else hw_info.get("vram")
+        )
+    )
+    vram_line = _format_vram_line(vram_raw, hw_info, results_data)
+    if vram_line:
+        lines.append((vram_line, "primary"))
+
+    # 4. Suspect characters: PASS (0 replies) / FAIL (...)
+    sc_raw = None
+    for container in (
+        limits,
+        results_data,
+        results_data.get("quality") if isinstance(results_data.get("quality"), dict) else {},
+    ):
+        for sk in ("suspect_characters", "suspect_chars"):
+            if sk in container and container[sk] is not None:
+                sc_raw = container[sk]
+                break
+        if sc_raw is not None:
+            break
+    sc_line = _format_suspect_chars_line(sc_raw)
+    if sc_line:
+        lines.append(sc_line)
+
+    notes = limits.get("notes") or results_data.get("notes")
+    if isinstance(notes, list):
+        for note in notes:
+            if str(note).strip():
+                lines.append((str(note).strip(), "muted"))
+
+    return lines
+
+
 def build_card_spec(results_data: Dict[str, Any], run_dir: Optional[Path] = None) -> Dict[str, Any]:
     """Normalize a flux-bench results.json or SparkModelBench run directory into a TUI card spec."""
     # SparkModelBench run directory (result.json + concurrency.json + fidelity.json + needles.json + entry.json)
@@ -1033,79 +1601,30 @@ def build_card_spec(results_data: Dict[str, Any], run_dir: Optional[Path] = None
         sections: List[Dict[str, Any]] = []
 
         # Decode section (supports both SparkModelBench v2 `lanes.decode` and legacy `generation`)
-        dec_rows = []
         gen = lanes.get("decode") if isinstance(lanes.get("decode"), dict) else res.get("generation", {})
-        if isinstance(gen, dict):
-            for key in ("code", "prose", "structured"):
-                entry_g = gen.get(key)
-                if isinstance(entry_g, dict):
-                    tps = float(
-                        entry_g.get("tokens_s")
-                        or entry_g.get("median_tok_s")
-                        or entry_g.get("tok_s")
-                        or 0.0
-                    )
-                    if tps > 0:
-                        dec_rows.append({"label": key, "value": tps, "formatted": _fmt_num(tps, 1)})
+        dec_rows = _parse_decode_rows(gen)
         if dec_rows:
             sections.append({"title": "Decode · tok/s, one stream", "rows": dec_rows})
 
         # Prefill section (supports both SparkModelBench v2 `lanes.prefill` dict and list format)
-        pf_rows = []
-        prefill_v2 = lanes.get("prefill")
-        if isinstance(prefill_v2, dict):
-            for depth_k in sorted(prefill_v2.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
-                row = prefill_v2[depth_k]
-                if not isinstance(row, dict):
-                    continue
-                cold = row.get("cold") if isinstance(row.get("cold"), dict) else row
-                tps = float(cold.get("tokens_s") or cold.get("first_tok_s") or 0.0)
-                ptoks = int(depth_k) if str(depth_k).isdigit() else 0
-                if ptoks > 0 and tps > 0:
-                    lbl = f"{ptoks // 1024}K" if ptoks >= 1024 and ptoks % 1024 == 0 else str(ptoks)
-                    pf_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 0)})
-        else:
-            prefill = res.get("prefill", [])
-            if isinstance(prefill, list):
-                for row in prefill:
-                    if not isinstance(row, dict):
-                        continue
-                    ptoks = int(row.get("prompt_tokens") or 0)
-                    tps = float(row.get("first_tok_s") or row.get("tok_s") or 0.0)
-                    if ptoks > 0 and tps > 0:
-                        lbl = f"{ptoks // 1024}K" if ptoks >= 1024 and ptoks % 1024 == 0 else str(ptoks)
-                        pf_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 0)})
+        prefill_src = lanes.get("prefill") if lanes.get("prefill") else res.get("prefill", [])
+        pf_rows = _parse_prefill_rows(prefill_src)
         if pf_rows:
             sections.append({"title": "Prefill · tok/s, cold prompt", "rows": pf_rows})
 
         # Concurrency section (supports both `lanes.concurrency` dict and `concurrency.json`)
-        cc_rows = []
-        cc_v2 = lanes.get("concurrency")
-        if isinstance(cc_v2, dict) and cc_v2:
-            for req_k in sorted(cc_v2.keys(), key=lambda x: int(x) if str(x).isdigit() else 0):
-                row = cc_v2[req_k]
-                if not isinstance(row, dict) or not str(req_k).isdigit():
-                    continue
-                nreq = int(req_k)
-                tps = float(row.get("aggregate_tokens_s") or row.get("aggregate_tok_s") or 0.0)
-                if nreq > 0 and tps > 0:
-                    lbl = "1 stream" if nreq == 1 else f"{nreq} streams"
-                    cc_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 1)})
-        else:
-            cc_levels = conc.get("levels", []) if isinstance(conc, dict) else []
-            if isinstance(cc_levels, list):
-                for row in cc_levels:
-                    if not isinstance(row, dict):
-                        continue
-                    nreq = int(row.get("requests") or row.get("concurrency") or 0)
-                    tps = float(row.get("aggregate_tok_s") or row.get("median_aggregate_tok_s") or 0.0)
-                    if nreq > 0 and tps > 0:
-                        lbl = "1 stream" if nreq == 1 else f"{nreq} streams"
-                        cc_rows.append({"label": lbl, "value": tps, "formatted": _fmt_num(tps, 1)})
+        cc_src = lanes.get("concurrency") if lanes.get("concurrency") else conc
+        cc_rows = _parse_concurrency_rows(cc_src)
         if cc_rows:
             sections.append({"title": "Concurrency · total tok/s", "rows": cc_rows})
 
         footer: List[Tuple[str, str]] = []
+        hw_meta = res.get("hardware") if isinstance(res.get("hardware"), dict) else {}
+        eng_meta = res.get("engine") if isinstance(res.get("engine"), dict) else {}
+        merged_meta = {**entry, **res}
+        limit_lines = _build_limits_lines(merged_meta, hw_meta)
+        footer.extend(limit_lines)
+
         fid_sum = lanes.get("fidelity") if isinstance(lanes.get("fidelity"), dict) else (
             fid.get("summary") if isinstance(fid.get("summary"), dict) else fid
         )
@@ -1134,50 +1653,184 @@ def build_card_spec(results_data: Dict[str, Any], run_dir: Optional[Path] = None
             footer.append((f"RigMark Quality: {q_pass}/{len(qual)} PASS", "primary"))
         footer.append((f"Source: {run_dir.name}", "muted"))
 
+        title_right = _build_title_right(merged_meta, eng_meta, hw_meta, hw_short)
         return {
-            "title_left": f"{model_disp} · FLUX ENGINE",
-            "title_right": hw_short,
-            "model_line": f"{entry.get('model_display', model_disp)} ({prec})",
-            "hardware_line": f"{hw_short} · {engine_disp}",
-            "runtime_line": str(entry.get("fidelity_label") or prec),
+            "title_left": str(entry.get("title_left") or f"{model_disp} · FLUX ENGINE"),
+            "title_right": title_right,
+            "model_line": str(entry.get("model_line") or f"{entry.get('model_display', model_disp)} ({prec})"),
+            "hardware_line": str(entry.get("hardware_line") or f"{hw_short} · {engine_disp}"),
+            "runtime_line": str(entry.get("runtime_line") or entry.get("fidelity_label") or prec),
             "sections": sections,
-            "footer_title": "Summary",
+            "footer_title": "Limits" if limit_lines else "Summary",
             "footer_lines": footer,
         }
 
-    # Standard flux-bench results.json (live sweep or certified reference)
+    # Standard flux-bench results.json or high-density benchmark card JSON
     model_info = results_data.get("model", {}) if isinstance(results_data.get("model"), dict) else {}
     hw_info = results_data.get("hardware", {}) if isinstance(results_data.get("hardware"), dict) else {}
     eng_info = results_data.get("engine", {}) if isinstance(results_data.get("engine"), dict) else {}
+    rt_info = results_data.get("runtime", {}) if isinstance(results_data.get("runtime"), dict) else {}
+    lanes = results_data.get("lanes", {}) if isinstance(results_data.get("lanes"), dict) else {}
     headline = results_data.get("headline_summary", {}) if isinstance(results_data.get("headline_summary"), dict) else {}
     live_sweep = results_data.get("live_prefill_sweep", [])
 
-    model_id = str(model_info.get("model_id") or "Flux Model")
-    quant = str(model_info.get("quantization") or "NVFP4")
+    model_id = str(model_info.get("checkpoint_id") or model_info.get("model_id") or model_info.get("name") or "Flux Model")
+    quant = model_info.get("quantization")
     gpu = str(hw_info.get("gpu") or "NVIDIA DGX Spark (GB10)")
     arch = str(hw_info.get("nvcc_arch") or "sm_121a")
-    ver = str(eng_info.get("release_version") or PINNED_REFERENCE_VERSION)
+    ver = str(eng_info.get("release_version") or eng_info.get("version") or PINNED_REFERENCE_VERSION)
 
-    sections = []
-    # Decode rows (from headline_summary if present)
+    # Header left / right
+    if results_data.get("title_left") or results_data.get("card_title") or results_data.get("title"):
+        title_left = str(results_data.get("title_left") or results_data.get("card_title") or results_data.get("title")).strip()
+    elif model_info.get("display_name"):
+        title_left = f"{str(model_info['display_name']).strip().upper()} · FLUX ENGINE"
+    elif model_info.get("checkpoint_id"):
+        short_ckpt = str(model_info["checkpoint_id"]).strip().rsplit("/", 1)[-1].upper()
+        title_left = f"{short_ckpt} · FLUX ENGINE"
+    else:
+        title_left = f"FLUX ENGINE v{ver} · BENCHMARK CARD"
+
+    title_right = _build_title_right(results_data, eng_info, hw_info, arch)
+
+    # Subtitle line 1: checkpoint ID + bpw + drafter (or legacy model_id (quant))
+    if results_data.get("model_line") or model_info.get("line") or model_info.get("summary"):
+        model_line = str(results_data.get("model_line") or model_info.get("line") or model_info.get("summary")).strip()
+    else:
+        bpw = model_info.get("bpw")
+        drafter = model_info.get("drafter")
+        if bpw is not None or drafter:
+            m_parts: List[str] = []
+            if bpw is not None:
+                if isinstance(bpw, (int, float)) and not isinstance(bpw, bool):
+                    m_parts.append(f"{bpw:g} bpw")
+                else:
+                    bs = str(bpw).strip()
+                    m_parts.append(bs if "bpw" in bs.lower() else f"{bs} bpw")
+            elif quant:
+                m_parts.append(str(quant).strip())
+            if drafter:
+                if isinstance(drafter, list):
+                    m_parts.append(" + ".join(str(d).strip() for d in drafter if str(d).strip()))
+                else:
+                    m_parts.append(str(drafter).strip())
+            model_line = f"{model_id} ({', '.join(m_parts)})"
+        else:
+            model_line = f"{model_id} ({str(quant or 'NVFP4')})"
+
+    # Subtitle line 2: hardware line
+    if results_data.get("hardware_line") or hw_info.get("line") or hw_info.get("summary"):
+        hardware_line = str(results_data.get("hardware_line") or hw_info.get("line") or hw_info.get("summary")).strip()
+    else:
+        gpu_disp = gpu
+        gpu_count = hw_info.get("gpu_count") if hw_info.get("gpu_count") is not None else hw_info.get("num_gpus")
+        if gpu_count is not None and not isinstance(gpu_count, bool):
+            cnt = int(gpu_count)
+            if not gpu_disp.lower().startswith(f"{cnt}x "):
+                gpu_disp = f"{cnt}x {gpu_disp}"
+        vram_each = (
+            hw_info.get("vram_per_gpu_gib")
+            if hw_info.get("vram_per_gpu_gib") is not None
+            else hw_info.get("vram_gib")
+        )
+        interconnect = hw_info.get("interconnect") or hw_info.get("p2p") or hw_info.get("fabric")
+        if vram_each is not None or interconnect:
+            hw_parts: List[str] = []
+            if vram_each is not None:
+                v_s = f"{vram_each:g}" if isinstance(vram_each, (int, float)) and not isinstance(vram_each, bool) else str(vram_each).strip()
+                prefix_cnt = gpu_disp.split("x ", 1)[0] if "x " in gpu_disp else ""
+                is_multi = (gpu_count is not None and int(gpu_count) > 1) or (prefix_cnt.isdigit() and int(prefix_cnt) > 1)
+                suffix = " GiB VRAM each" if is_multi else " GiB VRAM"
+                hw_parts.append(v_s if "gib" in v_s.lower() else f"{v_s}{suffix}")
+            if interconnect:
+                hw_parts.append(str(interconnect).strip())
+            hardware_line = f"{gpu_disp} ({', '.join(hw_parts)})"
+        else:
+            hardware_line = f"{gpu_disp} ({arch})"
+
+    # Subtitle line 3: runtime stack line
+    explicit_rt = (
+        results_data.get("runtime_line")
+        or rt_info.get("line")
+        or rt_info.get("summary")
+        or eng_info.get("runtime_line")
+    )
+    if explicit_rt:
+        runtime_line = str(explicit_rt).strip()
+    else:
+        wire = rt_info.get("wire") or rt_info.get("p2p_wire") or rt_info.get("comm") or eng_info.get("wire") or eng_info.get("p2p_wire")
+        kv_cache = rt_info.get("kv_cache") or rt_info.get("kv_dtype") or eng_info.get("kv_cache")
+        host_tier = rt_info.get("host_tier") if "host_tier" in rt_info else eng_info.get("host_tier")
+        ctx_lbl = rt_info.get("context") or rt_info.get("ctx") or rt_info.get("max_context") or eng_info.get("context")
+        features = rt_info.get("features") or rt_info.get("tags")
+        has_rt_stack = any(x is not None and x is not False for x in (wire, kv_cache, host_tier, ctx_lbl, features, rt_info.get("engine"), rt_info.get("name")))
+        if has_rt_stack:
+            rt_parts: List[str] = []
+            eng_name = str(rt_info.get("engine") or rt_info.get("name") or eng_info.get("name") or "flux-engine").strip()
+            eng_ver = rt_info.get("version") or eng_info.get("release_version") or eng_info.get("version")
+            if eng_ver and str(eng_ver).strip() not in eng_name:
+                rt_parts.append(f"{eng_name} {str(eng_ver).strip()}")
+            else:
+                rt_parts.append(eng_name)
+            if wire:
+                rt_parts.append(str(wire).strip())
+            if kv_cache and host_tier:
+                kv_s = str(kv_cache).strip()
+                if isinstance(host_tier, bool):
+                    rt_parts.append(f"{kv_s} + host tier" if "host" not in kv_s.lower() else kv_s)
+                else:
+                    rt_parts.append(f"{kv_s} + {str(host_tier).strip()}")
+            elif kv_cache:
+                rt_parts.append(str(kv_cache).strip())
+            elif host_tier:
+                rt_parts.append("host tier" if host_tier is True else str(host_tier).strip())
+            if ctx_lbl is not None:
+                if isinstance(ctx_lbl, (int, float)) and not isinstance(ctx_lbl, bool):
+                    rt_parts.append(f"{_format_depth_label(ctx_lbl)} ctx")
+                else:
+                    cs = str(ctx_lbl).strip()
+                    rt_parts.append(cs if "ctx" in cs.lower() else f"{cs} ctx")
+            if isinstance(features, list):
+                for feat in features:
+                    fs = str(feat).strip()
+                    if fs:
+                        rt_parts.append(fs)
+            runtime_line = " · ".join(rt_parts)
+        else:
+            runtime_line = "flux-bench v0.1 · pure Rust/CUDA native engine"
+
+    sections: List[Dict[str, Any]] = []
+
+    # Decode section (prefer explicit `decode` / `lanes.decode` / `generation`, fall back to headline_summary)
     k5 = headline.get("k5_lossless_speculative_decode", {})
     est = headline.get("estonia_136k_long_context_needle", {})
-    dec_rows = []
-    if isinstance(k5, dict) and k5.get("coding_peak_client_max_tps"):
-        v = float(k5["coding_peak_client_max_tps"])
-        dec_rows.append({"label": "coding peak", "value": v, "formatted": _fmt_num(v, 1)})
-    if isinstance(k5, dict) and k5.get("coding_peak_client_median_tps"):
-        v = float(k5["coding_peak_client_median_tps"])
-        dec_rows.append({"label": "coding med", "value": v, "formatted": _fmt_num(v, 1)})
-    if isinstance(est, dict) and est.get("avg_client_decode_tps"):
-        v = float(est["avg_client_decode_tps"])
-        dec_rows.append({"label": "136K needle", "value": v, "formatted": _fmt_num(v, 1)})
+    dec_src = (
+        results_data.get("decode")
+        if results_data.get("decode")
+        else (lanes.get("decode") if lanes.get("decode") else results_data.get("generation"))
+    )
+    dec_rows = _parse_decode_rows(dec_src) if dec_src else []
+    if not dec_rows:
+        if isinstance(k5, dict) and k5.get("coding_peak_client_max_tps"):
+            v = float(k5["coding_peak_client_max_tps"])
+            dec_rows.append({"label": "coding peak", "value": v, "formatted": _fmt_num(v, 1)})
+        if isinstance(k5, dict) and k5.get("coding_peak_client_median_tps"):
+            v = float(k5["coding_peak_client_median_tps"])
+            dec_rows.append({"label": "coding med", "value": v, "formatted": _fmt_num(v, 1)})
+        if isinstance(est, dict) and est.get("avg_client_decode_tps"):
+            v = float(est["avg_client_decode_tps"])
+            dec_rows.append({"label": "136K needle", "value": v, "formatted": _fmt_num(v, 1)})
     if dec_rows:
         sections.append({"title": "Decode · tok/s, one stream", "rows": dec_rows})
 
-    # Prefill rows (prefer live_prefill_sweep, fall back to w16384 headline_summary)
-    pf_rows = []
-    if isinstance(live_sweep, list) and live_sweep:
+    # Prefill section (prefer explicit `prefill` / `lanes.prefill`, then `live_prefill_sweep`, then w16384 headline_summary)
+    pf_src = (
+        results_data.get("prefill")
+        if results_data.get("prefill")
+        else (lanes.get("prefill") if lanes.get("prefill") else None)
+    )
+    pf_rows = _parse_prefill_rows(pf_src) if pf_src else []
+    if not pf_rows and isinstance(live_sweep, list) and live_sweep:
         for row in live_sweep:
             if not isinstance(row, dict):
                 continue
@@ -1185,7 +1838,7 @@ def build_card_spec(results_data: Dict[str, Any], run_dir: Optional[Path] = None
             v = float(row.get("median_tps") or 0.0)
             if lbl and v > 0:
                 pf_rows.append({"label": lbl, "value": v, "formatted": _fmt_num(v, 0)})
-    else:
+    if not pf_rows:
         w16 = headline.get("w16384_max_prefill", {})
         if isinstance(w16, dict):
             for lbl, key in (
@@ -1201,7 +1854,19 @@ def build_card_spec(results_data: Dict[str, Any], run_dir: Optional[Path] = None
     if pf_rows:
         sections.append({"title": "Prefill · tok/s, cold prompt", "rows": pf_rows})
 
-    footer = []
+    # Concurrency section (optional `concurrency` or `lanes.concurrency`)
+    cc_src = (
+        results_data.get("concurrency")
+        if results_data.get("concurrency")
+        else (lanes.get("concurrency") if lanes.get("concurrency") else None)
+    )
+    cc_rows = _parse_concurrency_rows(cc_src) if cc_src else []
+    if cc_rows:
+        sections.append({"title": "Concurrency · total tok/s", "rows": cc_rows})
+
+    # Footer / Limits block
+    limit_lines = _build_limits_lines(results_data, hw_info)
+    footer: List[Tuple[str, str]] = list(limit_lines)
     if isinstance(k5, dict) and k5.get("mean_acceptance_length"):
         footer.append(
             (
@@ -1218,17 +1883,22 @@ def build_card_spec(results_data: Dict[str, Any], run_dir: Optional[Path] = None
                 "primary",
             )
         )
-    status = str(results_data.get("status") or "PASS")
-    footer.append((f"Verification status: {status}", "muted"))
+    if not limit_lines:
+        status = str(results_data.get("status") or "PASS")
+        footer.append((f"Verification status: {status}", "muted"))
+    elif results_data.get("status") and str(results_data["status"]).upper() != "PASS":
+        footer.append((f"Verification status: {results_data['status']}", "fail"))
+
+    footer_title = str(results_data.get("footer_title") or ("Limits" if limit_lines else "Limits & Gates"))
 
     return {
-        "title_left": f"FLUX ENGINE v{ver} · BENCHMARK CARD",
-        "title_right": arch,
-        "model_line": f"{model_id} ({quant})",
-        "hardware_line": f"{gpu} ({arch})",
-        "runtime_line": f"flux-bench v0.1 · pure Rust/CUDA native engine",
+        "title_left": title_left,
+        "title_right": title_right,
+        "model_line": model_line,
+        "hardware_line": hardware_line,
+        "runtime_line": runtime_line,
         "sections": sections,
-        "footer_title": "Limits & Gates",
+        "footer_title": footer_title,
         "footer_lines": footer,
     }
 
@@ -1256,12 +1926,23 @@ def render_card_ansi(spec: Dict[str, Any], width: int = 80, color: bool = True) 
     c_amber = _ansi_fg(_CARD_AMBER, color)
     c_bar = _ansi_fg(_CARD_BAR, color)
     c_track = _ansi_fg(_CARD_TRACK, color)
+    c_pass = _ansi_fg(_CARD_PASS, color)
+    c_fail = _ansi_fg(_CARD_FAIL, color)
+    tone_colors = {
+        "primary": c_prim,
+        "amber": c_amber,
+        "pass": c_pass,
+        "fail": c_fail,
+        "muted": c_muted,
+    }
 
     def frame(content: str, visible_len: int) -> str:
         pad = max(0, inner_w - visible_len)
         return f"{c_border}│{rst} {content}{' ' * pad} {c_border}│{rst}"
 
     def rule(title: str) -> str:
+        if len(title) > width - 6:
+            title = title[: max(1, width - 7)] + "…"
         prefix = f"─ {title} "
         rem = max(1, (width - 2) - len(prefix))
         return f"{c_border}├─ {c_muted}{title}{c_border} {'─' * rem}┤{rst}"
@@ -1270,14 +1951,17 @@ def render_card_ansi(spec: Dict[str, Any], width: int = 80, color: bool = True) 
 
     tl = str(spec.get("title_left") or "")
     tr = str(spec.get("title_right") or "")
-    gap = max(1, inner_w - len(tl) - len(tr))
+    if len(tr) > inner_w - 2:
+        tr = tr[: max(1, inner_w - 3)] + "…"
     if len(tl) + 1 + len(tr) > inner_w:
         tl = tl[: max(1, inner_w - len(tr) - 2)] + "…"
-        gap = max(1, inner_w - len(tl) - len(tr))
+    gap = max(1, inner_w - len(tl) - len(tr))
     lines.append(frame(f"{c_prim}{tl}{' ' * gap}{c_amber}{tr}{rst}", len(tl) + gap + len(tr)))
 
     for key, clr in (("model_line", c_prim), ("hardware_line", c_muted), ("runtime_line", c_muted)):
         txt = str(spec.get(key) or "")
+        if not txt:
+            continue
         if len(txt) > inner_w:
             txt = txt[: inner_w - 1] + "…"
         lines.append(frame(f"{clr}{txt}{rst}", len(txt)))
@@ -1311,7 +1995,7 @@ def render_card_ansi(spec: Dict[str, Any], width: int = 80, color: bool = True) 
             txt = str(text_item)
             if len(txt) > inner_w:
                 txt = txt[: inner_w - 1] + "…"
-            clr = c_prim if tone == "primary" else (c_amber if tone == "amber" else c_muted)
+            clr = tone_colors.get(tone, c_muted)
             lines.append(frame(f"{clr}{txt}{rst}", len(txt)))
 
     lines.append(f"{c_border}└{'─' * (width - 2)}┘{rst}")
@@ -1342,10 +2026,21 @@ def _render_card_png_stdlib(spec: Dict[str, Any], out_path: Path, width: int = 9
     line_h = 11 * scale
     pad = 16
     inner_x = 24
-    sections = spec.get("sections", [])
+    sections = [s for s in spec.get("sections", []) if s.get("rows")]
     footer_lines = spec.get("footer_lines", [])
+    subtitle_items = [
+        (str(spec.get(k) or ""), rgb)
+        for k, rgb in (("model_line", _CARD_PRIMARY), ("hardware_line", _CARD_MUTED), ("runtime_line", _CARD_MUTED))
+        if str(spec.get(k) or "")
+    ]
 
-    total_rows = 5 + sum(1 + len(s.get("rows", [])) for s in sections) + (1 + len(footer_lines) if footer_lines else 0)
+    total_rows = (
+        1
+        + len(subtitle_items)
+        + 1
+        + sum(1 + len(s.get("rows", [])) for s in sections)
+        + (1 + len(footer_lines) if footer_lines else 0)
+    )
     height = max(240, pad * 2 + total_rows * line_h + 36)
     buf = bytearray(_CARD_BG_OUTER) * (width * height)
 
@@ -1378,16 +2073,21 @@ def _render_card_png_stdlib(spec: Dict[str, Any], out_path: Path, width: int = 9
 
     cx0 = pad + inner_x
     cx1 = width - pad - inner_x
+    max_chars = max(10, (cx1 - cx0) // char_w)
     cy = pad + 18
 
     tl = str(spec.get("title_left") or "")
     tr = str(spec.get("title_right") or "")
+    if len(tr) > max_chars - 2:
+        tr = tr[: max(1, max_chars - 3)] + "…"
+    if len(tl) + 1 + len(tr) > max_chars:
+        tl = tl[: max(1, max_chars - len(tr) - 2)] + "…"
     draw_text(cx0, cy, tl, _CARD_PRIMARY)
     draw_text(max(cx0, cx1 - len(tr) * char_w), cy, tr, _CARD_AMBER)
     cy += line_h
 
-    for key, rgb in (("model_line", _CARD_PRIMARY), ("hardware_line", _CARD_MUTED), ("runtime_line", _CARD_MUTED)):
-        draw_text(cx0, cy, str(spec.get(key) or "")[: (cx1 - cx0) // char_w], rgb)
+    for txt, rgb in subtitle_items:
+        draw_text(cx0, cy, txt[:max_chars], rgb)
         cy += line_h
     cy += 6
 
@@ -1425,8 +2125,7 @@ def _render_card_png_stdlib(spec: Dict[str, Any], out_path: Path, width: int = 9
         fill_rect(cx0 + 20 + len(ft) * char_w, cy + 7, width - pad - 2, cy + 9, _CARD_BORDER)
         cy += line_h
         for text_item, tone in footer_lines:
-            rgb = _CARD_PRIMARY if tone == "primary" else (_CARD_AMBER if tone == "amber" else _CARD_MUTED)
-            draw_text(cx0, cy, str(text_item)[: (cx1 - cx0) // char_w], rgb)
+            draw_text(cx0, cy, str(text_item)[:max_chars], _tone_rgb(tone))
             cy += line_h
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1452,7 +2151,12 @@ def render_card_png(spec: Dict[str, Any], out_path: Path, width: int = 2280) -> 
 
     sections = [s for s in spec.get("sections", []) if s.get("rows")]
     footer_lines = spec.get("footer_lines", [])
-    y = outer_pad + inner_top + 4 * line_h + 14
+    subtitle_items = [
+        (str(spec.get(k) or ""), fill)
+        for k, fill in (("model_line", _CARD_PRIMARY), ("hardware_line", _CARD_MUTED), ("runtime_line", _CARD_MUTED))
+        if str(spec.get(k) or "")
+    ]
+    y = outer_pad + inner_top + (1 + len(subtitle_items)) * line_h + 14
     for sec in sections:
         y += section_hdr_h + len(sec["rows"]) * bar_row_h + section_gap
     if footer_lines:
@@ -1465,18 +2169,33 @@ def render_card_png(spec: Dict[str, Any], out_path: Path, width: int = 2280) -> 
     draw.rectangle([card_x0, card_y0, card_x1, card_y1], fill=_CARD_BG_PANEL, outline=_CARD_BORDER, width=2)
 
     cx0, cx1 = card_x0 + inner_x, card_x1 - inner_x
+    content_w = max(100, cx1 - cx0)
     cur_y = card_y0 + inner_top
 
     def text_w(text: str) -> int:
         bb = draw.textbbox((0, 0), text, font=f_reg)
         return int(bb[2] - bb[0])
 
+    def fit_text(text: str, max_px: int) -> str:
+        if text_w(text) <= max_px:
+            return text
+        lo, hi = 1, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if text_w(text[:mid] + "…") <= max_px:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo] + "…"
+
     tl, tr = str(spec.get("title_left") or ""), str(spec.get("title_right") or "")
-    draw.text((cx0, cur_y), tl, font=f_reg, fill=_CARD_PRIMARY)
-    draw.text((cx1 - text_w(tr), cur_y), tr, font=f_reg, fill=_CARD_AMBER)
+    tr_fit = fit_text(tr, max(120, content_w // 2))
+    tl_fit = fit_text(tl, max(120, content_w - text_w(tr_fit) - 36))
+    draw.text((cx0, cur_y), tl_fit, font=f_reg, fill=_CARD_PRIMARY)
+    draw.text((cx1 - text_w(tr_fit), cur_y), tr_fit, font=f_reg, fill=_CARD_AMBER)
     cur_y += line_h
-    for key, fill in (("model_line", _CARD_PRIMARY), ("hardware_line", _CARD_MUTED), ("runtime_line", _CARD_MUTED)):
-        draw.text((cx0, cur_y), str(spec.get(key) or ""), font=f_reg, fill=fill)
+    for txt, fill in subtitle_items:
+        draw.text((cx0, cur_y), fit_text(txt, content_w), font=f_reg, fill=fill)
         cur_y += line_h
     cur_y += 14
 
@@ -1516,8 +2235,7 @@ def render_card_png(spec: Dict[str, Any], out_path: Path, width: int = 2280) -> 
         draw_rule(str(spec.get("footer_title") or "Limits"), cur_y)
         cur_y += section_hdr_h
         for text_item, tone in footer_lines:
-            rgb = _CARD_PRIMARY if tone == "primary" else (_CARD_AMBER if tone == "amber" else _CARD_MUTED)
-            draw.text((cx0, cur_y), str(text_item), font=f_reg, fill=rgb)
+            draw.text((cx0, cur_y), fit_text(str(text_item), content_w), font=f_reg, fill=_tone_rgb(tone))
             cur_y += line_h
 
     out_path.parent.mkdir(parents=True, exist_ok=True)

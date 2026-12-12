@@ -52,12 +52,12 @@ pub enum TrellisFamily {
         /// Number of weights sharing one scale group (`16` or `64`).
         scale_group: usize,
     },
-    /// QTIP Hadamard-64 LUT4 (`L=16, V=2, HYB-2048`) with `bits_x2` in `4..=7`.
+    /// QTIP Hadamard-64 LUT4 (`L=16, V=2, HYB-2048`) with `bits_x2` in `4..=10`.
     QtipHad64 {
         /// LUT mode identifier (`1` = `HYB-2048`).
         lut_mode: u32,
     },
-    /// EXL3 `mul1` 16×16 trellis with fused Hadamard-128 (`k2/k3/k4/k5`).
+    /// EXL3 `mul1` 16×16 trellis with fused Hadamard-128 (`k2/k3/k4/k5/k6`).
     Exl3Mul1 {
         /// Hadamard transform block size (`128`).
         hadamard_block: usize,
@@ -77,10 +77,12 @@ pub enum TrellisRate {
     K3_25,
     /// `3.5` bpw (`bits_x2 = 7`, QTIP `b7`).
     K3_5,
-    /// `4.0` bpw (`bits_x2 = 8`, EXL3 `k4` / NVFP4 reference).
+    /// `4.0` bpw (`bits_x2 = 8`, EXL3 `k4` / QTIP `b8` / NVFP4 reference).
     K4,
-    /// `5.0` bpw (`bits_x2 = 10`, EXL3 `k5` high-precision head/vision).
+    /// `5.0` bpw (`bits_x2 = 10`, EXL3 `k5` / QTIP `b10` high-precision head/vision).
     K5,
+    /// `6.0` bpw (EXL3 `k6` dense/attention high-precision projections).
+    K6,
 }
 
 impl TrellisRate {
@@ -95,10 +97,11 @@ impl TrellisRate {
             Self::K3_5 => 3.5,
             Self::K4 => 4.0,
             Self::K5 => 5.0,
+            Self::K6 => 6.0,
         }
     }
 
-    /// QTIP half-bit encoding (`bits_x2`), or `None` if not an exact half-bit multiple.
+    /// QTIP half-bit encoding (`bits_x2`), or `None` if not supported by QTIP.
     #[must_use]
     pub const fn qtip_bits_x2(self) -> Option<u32> {
         match self {
@@ -106,11 +109,13 @@ impl TrellisRate {
             Self::K2_5 => Some(5),
             Self::K3 => Some(6),
             Self::K3_5 => Some(7),
+            Self::K4 => Some(8),
+            Self::K5 => Some(10),
             _ => None,
         }
     }
 
-    /// EXL3 integer bit-width (`k2/k3/k4/k5`), or `None` if fractional.
+    /// EXL3 integer bit-width (`k2/k3/k4/k5/k6`), or `None` if fractional.
     #[must_use]
     pub const fn exl3_bits(self) -> Option<u8> {
         match self {
@@ -118,6 +123,7 @@ impl TrellisRate {
             Self::K3 => Some(3),
             Self::K4 => Some(4),
             Self::K5 => Some(5),
+            Self::K6 => Some(6),
             _ => None,
         }
     }
@@ -133,6 +139,7 @@ impl TrellisRate {
             Self::K3_5 => "k3.5",
             Self::K4 => "k4",
             Self::K5 => "k5",
+            Self::K6 => "k6",
         }
     }
 
@@ -141,11 +148,12 @@ impl TrellisRate {
     pub const fn is_supported_by(self, family: TrellisFamily) -> bool {
         match family {
             TrellisFamily::Fq4E8 { .. } => matches!(self, Self::K2_5 | Self::K3_25),
-            TrellisFamily::QtipHad64 { .. } => {
-                matches!(self, Self::K2 | Self::K2_5 | Self::K3 | Self::K3_5)
-            }
+            TrellisFamily::QtipHad64 { .. } => matches!(
+                self,
+                Self::K2 | Self::K2_5 | Self::K3 | Self::K3_5 | Self::K4 | Self::K5
+            ),
             TrellisFamily::Exl3Mul1 { .. } => {
-                matches!(self, Self::K2 | Self::K3 | Self::K4 | Self::K5)
+                matches!(self, Self::K2 | Self::K3 | Self::K4 | Self::K5 | Self::K6)
             }
         }
     }
@@ -617,10 +625,23 @@ mod tests {
 
         assert!(TrellisRate::K2.is_supported_by(qtip));
         assert!(TrellisRate::K3_5.is_supported_by(qtip));
-        assert!(!TrellisRate::K4.is_supported_by(qtip));
+        assert!(TrellisRate::K4.is_supported_by(qtip));
+        assert!(TrellisRate::K5.is_supported_by(qtip));
+        assert!(!TrellisRate::K6.is_supported_by(qtip));
+        assert_eq!(TrellisRate::K4.qtip_bits_x2(), Some(8));
+        assert_eq!(TrellisRate::K5.qtip_bits_x2(), Some(10));
+        assert_eq!(TrellisRate::K6.qtip_bits_x2(), None);
 
         assert!(TrellisRate::K2.is_supported_by(exl3));
         assert!(TrellisRate::K4.is_supported_by(exl3));
+        assert!(TrellisRate::K6.is_supported_by(exl3));
+        assert_eq!(TrellisRate::K6.exl3_bits(), Some(6));
+        assert_eq!(TrellisRate::K6.nominal_bpw(), 6.0);
+        assert_eq!(TrellisRate::K6.label(), "k6");
+        assert!(
+            TrellisRate::K6.estimated_bytes(512, 512, exl3)
+                > TrellisRate::K5.estimated_bytes(512, 512, exl3)
+        );
         assert!(
             TrellisRate::K4.estimated_bytes(512, 512, exl3)
                 > TrellisRate::K2.estimated_bytes(512, 512, exl3)

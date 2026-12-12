@@ -253,8 +253,8 @@ impl Glm53Exl3GemmPlan {
         if rows == 0 || size_k == 0 || size_n == 0 {
             bail!("EXL3 GEMM dimensions must be nonzero");
         }
-        if !matches!(bits, 2..=5) {
-            bail!("GLM-5.3 EXL3 admits only text K2/K3/K4/K5 tensors");
+        if !matches!(bits, 2..=6) {
+            bail!("GLM-5.3 EXL3 admits only text K2/K3/K4/K5/K6 tensors");
         }
         if !size_k.is_multiple_of(128) || !size_n.is_multiple_of(128) {
             bail!("EXL3 fused Hadamard dimensions must be divisible by 128");
@@ -271,7 +271,7 @@ impl Glm53Exl3GemmPlan {
         let gemv_rows_ok = (2..=8).contains(&rows) || (rows == 1 && gemv_m1_enabled());
         let gemv_config = if allow_small_m_gemv
             && gemv_rows_ok
-            && matches!(bits, 2..=4)
+            && matches!(bits, 2..=6)
             && output == Glm53Exl3Output::F16
         {
             Some(if size_n <= 8192 { 0 } else { 1 })
@@ -893,7 +893,17 @@ mod tests {
     fn unsupported_geometry_and_bits_fail_closed() {
         assert!(Glm53Exl3GemmPlan::new(0, 4096, 4096, 2, Glm53Exl3Output::F16).is_err());
         assert!(Glm53Exl3GemmPlan::new(1, 4097, 4096, 2, Glm53Exl3Output::F16).is_err());
-        assert!(Glm53Exl3GemmPlan::new(1, 4096, 4096, 6, Glm53Exl3Output::F16).is_err());
+        assert!(Glm53Exl3GemmPlan::new(1, 4096, 4096, 1, Glm53Exl3Output::F16).is_err());
+        assert!(Glm53Exl3GemmPlan::new(1, 4096, 4096, 7, Glm53Exl3Output::F16).is_err());
+
+        let k6 = Glm53Exl3GemmPlan::new(1, 4096, 4096, 6, Glm53Exl3Output::F16).unwrap();
+        assert_eq!(k6.module(), "glm53_exl3_k6_cb2");
+        assert_eq!(k6.trellis_bytes, 4096 * 4096 * 6 / 8);
+        assert!(k6.symbol().contains("ILi6ELb0ELi2"));
+        let k6_verify = Glm53Exl3GemmPlan::new(4, 4096, 4096, 6, Glm53Exl3Output::F16).unwrap();
+        assert_eq!(k6_verify.gemv_config, Some(0));
+        let k5_wide = Glm53Exl3GemmPlan::new(4, 4096, 24_576, 5, Glm53Exl3Output::F16).unwrap();
+        assert_eq!(k5_wide.gemv_config, Some(1));
     }
 
     #[test]

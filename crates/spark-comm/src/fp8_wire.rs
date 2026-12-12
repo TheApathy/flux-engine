@@ -98,7 +98,26 @@ pub fn fp8_wire_enabled() -> bool {
 
 /// Pure testable helper for [`fp8_wire_enabled`].
 pub fn fp8_wire_enabled_from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> bool {
-    for key in ["ATLAS_TP_FP8_WIRE", "FLUX_TP_FP8_WIRE"] {
+    env_flag_enabled_from_lookup(&["ATLAS_TP_FP8_WIRE", "FLUX_TP_FP8_WIRE"], &mut lookup)
+}
+
+/// Resolve whether direct 4-rank P2P FP8 wire exchange is enabled via `ATLAS_TP_FP8_P2P`
+/// or `FLUX_TP_FP8_P2P`.
+#[must_use]
+pub fn fp8_p2p_wire_enabled() -> bool {
+    fp8_p2p_wire_enabled_from_lookup(|k| std::env::var(k).ok())
+}
+
+/// Pure testable helper for [`fp8_p2p_wire_enabled`].
+pub fn fp8_p2p_wire_enabled_from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> bool {
+    env_flag_enabled_from_lookup(&["ATLAS_TP_FP8_P2P", "FLUX_TP_FP8_P2P"], &mut lookup)
+}
+
+fn env_flag_enabled_from_lookup(
+    keys: &[&str],
+    lookup: &mut impl FnMut(&str) -> Option<String>,
+) -> bool {
+    for key in keys {
         if let Some(raw) = lookup(key) {
             let trimmed = raw.trim();
             if !trimmed.is_empty() {
@@ -268,6 +287,97 @@ mod tests {
         assert!(!fp8_wire_enabled_from_lookup(|k| {
             (k == "ATLAS_TP_FP8_WIRE").then(|| "0".to_string())
         }));
+    }
+
+    #[test]
+    fn p2p_env_toggle_respects_atlas_and_flux_aliases() {
+        assert!(!fp8_p2p_wire_enabled_from_lookup(|_| None));
+        assert!(fp8_p2p_wire_enabled_from_lookup(|k| {
+            (k == "ATLAS_TP_FP8_P2P").then(|| "1".to_string())
+        }));
+        assert!(fp8_p2p_wire_enabled_from_lookup(|k| {
+            (k == "FLUX_TP_FP8_P2P").then(|| "yes".to_string())
+        }));
+        assert!(fp8_p2p_wire_enabled_from_lookup(|k| {
+            (k == "FLUX_TP_FP8_P2P").then(|| "ON".to_string())
+        }));
+        assert!(!fp8_p2p_wire_enabled_from_lookup(|k| {
+            (k == "ATLAS_TP_FP8_P2P").then(|| "0".to_string())
+        }));
+        // Explicit ATLAS_TP_FP8_P2P=0 takes precedence over FLUX_TP_FP8_P2P=1.
+        assert!(!fp8_p2p_wire_enabled_from_lookup(|k| match k {
+            "ATLAS_TP_FP8_P2P" => Some("0".to_string()),
+            "FLUX_TP_FP8_P2P" => Some("1".to_string()),
+            _ => None,
+        }));
+    }
+
+    #[test]
+    fn tp4_prefill_48mib_bf16_packet_geometry() {
+        // 4096 tokens x 6144 hidden x 2 bytes (BF16) = 48 MiB.
+        let bf16_bytes = 4096 * 6144 * 2;
+        assert_eq!(bf16_bytes, 48 * 1024 * 1024);
+        let layout = Fp8WirePacketLayout::for_bf16_bytes(bf16_bytes).unwrap();
+        assert_eq!(layout.elem_count, 4096 * 6144);
+        assert_eq!(layout.num_blocks, (4096 * 6144) / FP8_WIRE_BLOCK_ELEMS);
+        // Fits comfortably in 32 MiB send buffer and 128 MiB TP=4 recv buffer (both 3-slot P2P and 4-slot AllGather).
+        let send_cap = 32 * 1024 * 1024;
+        let tp4_recv_cap = 4 * send_cap;
+        assert!(
+            layout.total_wire_bytes <= send_cap,
+            "48 MiB BF16 wire packet ({} B) must fit in 32 MiB send buffer",
+            layout.total_wire_bytes
+        );
+        assert!(
+            layout.total_wire_bytes * 4 <= tp4_recv_cap,
+            "4x 48 MiB BF16 wire packets ({} B) must fit in 128 MiB TP=4 recv buffer",
+            layout.total_wire_bytes * 4
+        );
+        assert!(layout.compression_ratio() > 1.93);
+    }
+
+    #[test]
+    fn four_rank_fp8_wire_allreduce_roundtrip_accuracy() {
+        let n = 1024;
+        let ranks: Vec<Vec<f32>> = (0..4)
+            .map(|r| {
+                (0..n)
+                    .map(|i| {
+                        let phase = (r as f32 + 1.0) * 0.017;
+                        ((i as f32) * phase + (r as f32)).sin() * (2.0 + r as f32 * 0.5)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let packets: Vec<(Fp8WirePacketLayout, Vec<u8>)> = ranks
+            .iter()
+            .map(|v| quantize_f32_to_wire_packet(v).unwrap())
+            .collect();
+
+        for (local_rank, local_vals) in ranks.iter().enumerate() {
+            let mut reduced = local_vals.clone();
+            for (peer, (layout, pkt)) in packets.iter().enumerate() {
+                if peer == local_rank {
+                    continue;
+                }
+                dequantize_add_wire_packet(&mut reduced, pkt, *layout).unwrap();
+            }
+
+            let mut num_err = 0.0f64;
+            let mut den_ref = 0.0f64;
+            for (i, &got) in reduced.iter().enumerate() {
+                let exact: f32 = ranks.iter().map(|r| r[i]).sum();
+                let diff = f64::from(got - exact);
+                num_err += diff * diff;
+                den_ref += f64::from(exact) * f64::from(exact);
+            }
+            let rel_l2 = (num_err / den_ref).sqrt();
+            assert!(
+                rel_l2 < 0.025,
+                "rank {local_rank} 4-rank FP8 wire AllReduce relative L2 error too high: {rel_l2}"
+            );
+        }
     }
 
     #[test]

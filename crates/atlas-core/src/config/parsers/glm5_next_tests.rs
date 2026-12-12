@@ -326,3 +326,182 @@ fn rejects_malformed_or_incompatible_fp8_metadata() {
     let err = parse_config(&malformed).unwrap_err();
     assert!(format!("{err:#}").contains("must be an object"));
 }
+
+fn exlr8_v4_config(quant_method: &str) -> serde_json::Value {
+    let mut raw: serde_json::Value = serde_json::from_str(GLM53_CONFIG).unwrap();
+    raw["quantization_config"] = serde_json::json!({
+        "quant_method": quant_method,
+        "format_version": "exlr8-v4",
+        "version": "4.0.0",
+        "codebook": "mul1",
+        "dense_codebook": "mul1-f16",
+        "dense_bits": 6,
+        "expert_widths": [2, 3, 4],
+        "target_bpw": 3.22,
+        "bits": 3.22,
+        "modules_to_not_convert": ["model.embed_tokens", "lm_head"]
+    });
+    raw
+}
+
+fn full_glm53_78l_config(vision_model_type: &str) -> serde_json::Value {
+    let mut raw: serde_json::Value = serde_json::from_str(GLM53_CONFIG).unwrap();
+    let layer_types: Vec<&str> = (0..78)
+        .map(|i| {
+            if i % 4 == 3 {
+                "deepseek_sparse_attention"
+            } else {
+                "linear_attention"
+            }
+        })
+        .collect();
+    let kda_layers: Vec<usize> = (0..78).filter(|i| i % 4 != 3).collect();
+    let full_attn_layers: Vec<usize> = (3..78).step_by(4).collect();
+    let mlp_layer_types: Vec<&str> = (0..78)
+        .map(|i| if i < 3 { "dense" } else { "sparse" })
+        .collect();
+    let indexer_types: Vec<&str> = (0..78).map(|_| "full").collect();
+
+    raw["vision_config"]["model_type"] = serde_json::json!(vision_model_type);
+    raw["vision_config"]["out_hidden_size"] = serde_json::json!(6144);
+    raw["text_config"]["hidden_size"] = serde_json::json!(6144);
+    raw["text_config"]["num_hidden_layers"] = serde_json::json!(78);
+    raw["text_config"]["q_lora_rank"] = serde_json::json!(2048);
+    raw["text_config"]["n_routed_experts"] = serde_json::json!(256);
+    raw["text_config"]["layer_types"] = serde_json::json!(layer_types);
+    raw["text_config"]["mlp_layer_types"] = serde_json::json!(mlp_layer_types);
+    raw["text_config"]["indexer_types"] = serde_json::json!(indexer_types);
+    raw["text_config"]["linear_attn_config"]["kda_layers"] = serde_json::json!(kda_layers);
+    raw["text_config"]["linear_attn_config"]["full_attn_layers"] =
+        serde_json::json!(full_attn_layers);
+    raw["quantization_config"] = serde_json::json!({
+        "quant_method": "exlr8-v4",
+        "format_version": "exlr8-v4",
+        "codebook": "mul1-f16",
+        "dense_bits": 6,
+        "expert_widths": [2, 3, 4],
+        "target_bpw": 3.22,
+        "modules_to_not_convert": ["model.embed_tokens", "lm_head"]
+    });
+    raw
+}
+
+#[test]
+fn admits_exlr8_and_exlr8_v4_quantization_contracts_and_rejects_invalid_fields() {
+    for method in ["exlr8", "exlr8-v4"] {
+        let raw = exlr8_v4_config(method);
+        let cfg = parse_config(&raw.to_string()).unwrap();
+        let quant = cfg.quantization_config.unwrap();
+        assert_eq!(quant.quant_method, method);
+        assert!(
+            quant
+                .ignore_modules
+                .contains(&"model.language_model.embed_tokens".to_string())
+        );
+    }
+
+    // Minimal required fields only (optional target_bpw/bits/version/format_version omitted).
+    let mut minimal = exlr8_v4_config("exlr8");
+    let obj = minimal["quantization_config"].as_object_mut().unwrap();
+    obj.remove("target_bpw");
+    obj.remove("bits");
+    obj.remove("version");
+    obj.remove("format_version");
+    obj.remove("dense_codebook");
+    obj.remove("modules_to_not_convert");
+    obj.insert("codebook".into(), serde_json::json!("mul1-f16"));
+    obj.insert("dense_bits".into(), serde_json::json!(4));
+    obj.insert("expert_widths".into(), serde_json::json!([2, 4]));
+    assert!(parse_config(&minimal.to_string()).is_ok());
+
+    for (pointer, replacement, needle) in [
+        (
+            "/quantization_config/codebook",
+            serde_json::json!("mul2"),
+            "codebook",
+        ),
+        (
+            "/quantization_config/dense_bits",
+            serde_json::json!(7),
+            "dense_bits",
+        ),
+        (
+            "/quantization_config/dense_bits",
+            serde_json::json!(1),
+            "dense_bits",
+        ),
+        (
+            "/quantization_config/expert_widths",
+            serde_json::json!([]),
+            "expert_widths",
+        ),
+        (
+            "/quantization_config/expert_widths",
+            serde_json::json!([2, 3, 5]),
+            "expert_widths",
+        ),
+        (
+            "/quantization_config/target_bpw",
+            serde_json::json!(1.9),
+            "target_bpw",
+        ),
+        ("/quantization_config/bits", serde_json::json!(6.5), "bits"),
+        (
+            "/quantization_config/version",
+            serde_json::json!(""),
+            "version",
+        ),
+        (
+            "/quantization_config/format_version",
+            serde_json::json!(""),
+            "format_version",
+        ),
+    ] {
+        let mut mutated = exlr8_v4_config("exlr8-v4");
+        *mutated.pointer_mut(pointer).unwrap() = replacement;
+        let err = parse_config(&mutated.to_string()).unwrap_err();
+        assert!(format!("{err:#}").contains(needle), "{err:#}");
+    }
+}
+
+#[test]
+fn admits_full_78_layer_glm53_geometry_with_glm53v_and_exlr8_v4() {
+    for vision_type in ["glm53v", "glm5_next_vision"] {
+        let raw = full_glm53_78l_config(vision_type);
+        let cfg = parse_config(&raw.to_string()).unwrap();
+        assert_eq!(cfg.num_hidden_layers, 78);
+        assert_eq!(cfg.num_experts, 256);
+        assert_eq!(cfg.hidden_size, 6144);
+        assert_eq!(cfg.num_mtp_modules, 1);
+        assert_eq!(cfg.num_attention_layers(), 19);
+        assert_eq!(cfg.num_ssm_layers(), 59);
+        let glm = cfg.glm5_next.as_ref().unwrap();
+        assert_eq!(glm.mlp_layer_types[2], Glm5NextMlpType::Dense);
+        assert_eq!(glm.mlp_layer_types[3], Glm5NextMlpType::Sparse);
+        assert_eq!(glm.mlp_layer_types[77], Glm5NextMlpType::Sparse);
+        let vision = cfg.vision.as_ref().unwrap();
+        assert_eq!(vision.model_type, vision_type);
+        assert_eq!(vision.out_hidden_size, 6144);
+        let quant = cfg.quantization_config.as_ref().unwrap();
+        assert_eq!(quant.quant_method, "exlr8-v4");
+    }
+
+    // Reject wrong expert count on 78L.
+    let mut wrong_experts = full_glm53_78l_config("glm53v");
+    wrong_experts["text_config"]["n_routed_experts"] = serde_json::json!(288);
+    assert!(parse_config(&wrong_experts.to_string()).is_err());
+
+    // Reject dense layer past 0..=2.
+    let mut wrong_mlp = full_glm53_78l_config("glm53v");
+    wrong_mlp["text_config"]["mlp_layer_types"][3] = serde_json::json!("dense");
+    assert!(parse_config(&wrong_mlp.to_string()).is_err());
+
+    // Reject vision out_hidden_size mismatch against text hidden_size.
+    let mut wrong_vision = full_glm53_78l_config("glm53v");
+    wrong_vision["vision_config"]["out_hidden_size"] = serde_json::json!(4096);
+    let err = parse_config(&wrong_vision.to_string()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unsupported glm5_next vision geometry"),
+        "{err:#}"
+    );
+}

@@ -16,9 +16,9 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
 | **FP8 Block-Scaled (`E4M3` 128×128)** | `8.0` | Yes | Dense, attention, routed/shared MoE | Default Qwen4 FP8 re-quants routed MoE to NVFP4 for speed; set `ATLAS_QWEN4_NATIVE_FP8_MOE=1` for true 8-bit FP8 routed MoE across decode, verify, `C=8`, and `16K+` prefill. |
 | **OCP MXFP8 (`E4M3` + `E8M0`)** | `8.25` | Yes | Qwen4/Flash-Next/GLM-5.3 non-routed spine | Used in hybrid checkpoints (`NVFP4-Hybrid`, `QAD5500-Hybrid`, `FQ4`) to preserve sensitive attention/GDN/shared projections. |
 | **ModelOpt NVFP4 (`E2M1` + `E4M3`/16)** | `4.5` | Yes | Dense, attention, GDN, MoE, LM-head | Fast Blackwell Tensor Core prefill (`W4A4` / `W4A8`, up to `16.4K tok/s` on GB10) and high-concurrency decode. |
-| **Native QTIP Hadamard-64 (`bits_x2=4..10`)** | `2.0–5.0` | Yes (`qtip.hyb2048_lut`) | Qwen4-35B-A3B & Qwen3.8-Flash-Next routed MoE (plus dense FFN sidecar) | Standalone HF `.safetensors` (`qtip_{w13,w2}_{q,rs}`) with zero-spill `sm_121a`/`sm_120a` kernels, fused `reduce_slots8_blend_bf16` chunked prefill, EM-fitted `HYB-2048` codebook, and optional Block-16 LDLQ (`scripts/quantize_qwen4_qtip.py`). Also supports dual-resident decode-only sidecar (`ATLAS_QWEN4_QTIP_MOE_DIR`, `ATLAS_QWEN4_QTIP_DECODE_ONLY=1`). |
+| **Native QTIP Hadamard-64 (`bits_x2=4..10`)** | `2.0–5.0` | Yes (`qtip.hyb2048_lut`) | Qwen4-35B-A3B & Qwen3.8-Flash-Next routed MoE (plus dense FFN sidecar) | Standalone HF `.safetensors` (`qtip_{w13,w2}_{q,rs}`) with zero-spill `sm_121a`/`sm_120a` kernels, fused `reduce_slots8_blend_bf16` chunked prefill, EM-fitted `HYB-2048` codebook, optional Block-16 LDLQ, and convex-Pareto **mixed-bit `--mixed-bpw` / `--width-profile`** (`2.0–5.0 bpw` routed + native BF16/MXFP8 dense via `scripts/quantize_qwen4_qtip.py`). Also supports dual-resident decode-only sidecar (`ATLAS_QWEN4_QTIP_MOE_DIR`, `ATLAS_QWEN4_QTIP_DECODE_ONLY=1`). |
 | **FluxQuant-4 (`FQ4` / `fq4-e8f16`)** | `2.0–3.25` | Yes | `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash-Next`, Qwen4 sidecar | Gosset $E_8$ lattice quantization (`2.0–3.25 bpw`) with zero pruning; see [`FLUXQUANT4.md`](FLUXQUANT4.md). |
-| **EXL3 Trellis (`exl3`)** | `2.05–4.0` | Yes | `GLM-5.3-Flash` and EXL3 dense/MoE checkpoints | Native trellis decode + grouped prefill support on Blackwell. |
+| **EXL3 / EXLR8-v4 Trellis (`exl3`, `exlr8-v4`)** | `2.0–6.0` | Yes | `GLM-5.3-Flash` (`45L`) & `GLM-5.3` (`78L`, `256E`) dense + routed MoE | Native Blackwell `mul1` (`cb=2`) & `mul1-f16` trellis kernels covering **`K2–K6` dense GEMM/GEMV/reconstruct** and **multi-width `K2/K3/K4` routed MoE**, plus `Exlr8Manifest` selective shard/width planning (`ATLAS_EXLR8_TARGET_BPW=3.22`) that loads only chosen expert widths into VRAM. |
 | **Compressed-Tensors / AWQ / GPTQ (`W4A16`)** | `4.0–4.5` | Yes | Standard HuggingFace 4-bit checkpoints | Automatic detection and Blackwell W4A16/NVFP4 execution. |
 
 ---
@@ -30,7 +30,7 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
 | **Qwen4 MoE (`qwen4_exp`)** | `Qwen4-35B-A3B` (`40L`, `256E`, `H=2048`, QSA + GDN + mHC + PLE) | `BF16`, `FP8`, `NVFP4-Hybrid`, **Native QTIP (`4.0`/`5.0 bpw`)**, `FQ4` | `Q4-DSpark-16` (`γ=15`), `DFlash2`, Native MTP, tiered 1-bit/BF16 LM-head, BF16-dense multi-row mode |
 | **Qwen3.8 Flash-Next (`qwen4_exp`)** | `Qwen3.8-Flash-Next` (`125B+51B PLE`, `48L`, `512E`, `H=2560`) | `NVFP4-QAD5500-Hybrid`, `NVFP4-Offload`, **Native QTIP (`4.0`/`5.0 bpw`)** | Native MTP (`K=5`/`K=7`), `DFlash2`, NVMe-streamed PLE, `H=2560` tiered 1-bit/BF16 LM-head |
 | **Qwen3.8 / Qwen3.6 / Qwen3 Dense** | `Qwen3.8-27B`, `AEON-Q36-27B`, Qwen3/Qwen2.5 dense + VL | `BF16`, `FP8`, `NVFP4`, dense FFN QTIP sidecar | `DFlash2` (`γ=15`), `FP8`/`NVFP4` KV cache, Qwen ViT CUDA vision encoder |
-| **GLM-5.3 MoE** | `GLM-5.3-Flash` (`MLA` + sparse MoE, up to `1M` ctx) | `FQ4` (`fq4-e8f16`), `EXL3` (`2.05 bpw`), `NVFP4`, `FP8` | Hybrid `DFlash2` + `--dflash --ngram`, `FP8`/`BF16` MLA KV cache |
+| **GLM-5.3 MoE** | `GLM-5.3-Flash` (`45L`, `288E`) & full `GLM-5.3` (`78L`, `256E`, `glm53v`, up to `1M` ctx) | `FQ4` (`fq4-e8f16`), `EXL3` (`2.05 bpw`), **`EXLR8-v4` (`K2/K3/K4` routed + `K6` dense)**, `NVFP4`, `FP8` | Hybrid `DFlash2` + `--dflash --ngram`, `FP8`/`BF16` MLA KV cache + host-RAM tier (`--kv-host-tier-gb`), `TP=4` FP8 P2P wire |
 | **DeepSeek-V4.1 MoE** | `DeepSeek-V4.1-Flash-Next` (`MLA` + MoE + vision) | `FQ4`, `NVFP4`, `FP8` | Native MTP, `512K` context, CUDA vision encoder |
 | **Gemma-4 / Llama / Mistral / MiniMax-M2** | `Gemma-4 26B-A4B`, `Llama-3.x`, `MiniMax-M2` | `BF16`, `FP8`, `NVFP4`, `W4A16` | Paged attention, prefix caching, `xgrammar` structured outputs |
 
@@ -57,13 +57,14 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
   - `--dflash --ngram` — Hybrid `DFlash2` + n-gram acceleration for `GLM-5.3-Flash`.
 - **KV Cache & Memory Tiering:**
   - `--kv-cache-dtype bf16 | fp8 | nvfp4` (plus `TurboQuant+` KV compression; see [`turboquant-plus.md`](turboquant-plus.md)).
+  - `--kv-host-tier-gb <GB>` (`ATLAS_KV_HOST_TIER_GB`) — Pinned host-RAM KV tier (L2 ahead of NVMe `HighSpeedSwap`), unlocking `1M` extended-context (`--max-seq-len 1048576`) without requiring all blocks to stay HBM-resident.
   - `ATLAS_QWEN4_GDN_H_FP16=1` — Halves GDN recurrent state memory for `C=8..32` concurrent cohorts.
   - Host/NVMe-streamed PLE (`D4S4` / `io_uring`) keeps large per-layer embeddings off GPU VRAM.
 - **Prefix Caching & Exact Replay:**
   - `--enable-prefix-caching --experimental-dflash-prefix-caching` with `ATLAS_MARCONI_EXACT=1` for exact leaf-logit prefix reuse across multi-turn agent sessions.
-- **Multi-GPU, APIs & Structured Output:**
-  - Native `TP=1..8` and `EP=1..8` across single-node and multi-node clusters.
-  - OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), Ollama discovery, `xgrammar` constrained JSON/grammar decoding, and built-in zero-flag recipes (`crates/spark-server/src/recipe/builtin/`).
+- **Multi-GPU, APIs, Recipes & Benchmark Cards:**
+  - Native `TP=1..8` and `EP=1..8` across single-node and multi-node clusters, including **4-rank PCIe Gen5 FP8 P2P wire AllReduce** (`ATLAS_TP_FP8_WIRE=1 ATLAS_TP_FP8_P2P=1`, registered `128 MiB` `TP=4` FP8 staging buffers; built-in recipe `glm-5.3-exlr8-tp4-rtxpro6000.yaml` / `recipes/flux-glm53-exlr8-tp4.env`).
+  - OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), Ollama discovery, `xgrammar` constrained JSON/grammar decoding, and compact ANSI/PNG benchmark cards (`repro-kit/flux-bench card` or `python3 scripts/flux_bench_card.py bench.json --png card.png`).
 
 ---
 
@@ -127,4 +128,10 @@ All KL numbers below are **exact decode-step `KL(True FP8+BF16 Oracle || Q)`** m
      --src /path/to/Qwen4-35B-A3B-FP8 \
      --out /path/to/Qwen4-35B-A3B-QTIP-5bpw \
      --bits 5.0 --beam 16 --calib-dir /path/to/calib_acts --damp 0.50
+
+   # Mixed-bit K2/K3/K4 (3.22 bpw average) routed MoE + native BF16/MXFP8 dense spine:
+   python3 scripts/quantize_qwen4_qtip.py \
+     --src /path/to/Qwen4-35B-A3B-FP8 \
+     --out /path/to/Qwen4-35B-A3B-QTIP-3p22bpw \
+     --mixed-bpw 3.22 --candidate-bpws 2.0,3.0,4.0 --beam 16
    ```

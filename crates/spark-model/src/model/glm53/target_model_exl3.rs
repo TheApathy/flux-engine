@@ -344,6 +344,28 @@ impl Glm53Exl3Model {
         vision_catalog: Glm53Exl3VisionCatalog,
         positions: u32,
     ) -> Result<Self> {
+        Self::new_multimodal_batched(
+            gpu,
+            device_store,
+            native_store,
+            weights,
+            vision_catalog,
+            positions,
+            1,
+        )
+    }
+
+    /// Construct a batched multimodal GLM-5.3 EXL3 target owning `max_batch`
+    /// (`1..=8`) independent sequence slots inside one checked arena.
+    pub fn new_multimodal_batched(
+        gpu: std::sync::Arc<dyn GpuBackend>,
+        device_store: Glm53Exl3DeviceStore,
+        native_store: Glm53Exl3NativeStore,
+        weights: Glm53Exl3TargetWeights,
+        vision_catalog: Glm53Exl3VisionCatalog,
+        positions: u32,
+        max_batch: u32,
+    ) -> Result<Self> {
         Self::new_inner(
             gpu,
             device_store,
@@ -351,7 +373,7 @@ impl Glm53Exl3Model {
             weights,
             Some(vision_catalog),
             positions,
-            1,
+            max_batch,
             true,
         )
     }
@@ -2328,6 +2350,22 @@ fn build_moe_pointer_tables(
             moe.experts.len() == EXPERTS,
             "GLM EXL3 MoE expert census drift"
         );
+        let layer_bits = moe.experts[0].gate.bits();
+        ensure!(
+            matches!(layer_bits, 2..=4),
+            "GLM EXL3 fused MoE admits uniform per-layer K2, K3, or K4 experts, got K{layer_bits}"
+        );
+        for expert in &moe.experts {
+            ensure!(
+                expert.gate.bits() == layer_bits
+                    && expert.up.bits() == layer_bits
+                    && expert.down.bits() == layer_bits,
+                "GLM EXL3 fused MoE requires uniform per-layer K{layer_bits} experts (got gate=K{}, up=K{}, down=K{})",
+                expert.gate.bits(),
+                expert.up.bits(),
+                expert.down.bits()
+            );
+        }
         let base = host.len();
         for select in [
             |expert: &crate::weight_loader::Glm53Exl3ExpertWeights| expert.gate.trellis_buffer(),
@@ -2341,14 +2379,10 @@ fn build_moe_pointer_tables(
             |expert: &crate::weight_loader::Glm53Exl3ExpertWeights| expert.down.scale_out_buffer(),
         ] {
             for expert in &moe.experts {
-                ensure!(
-                    expert.gate.bits() == 2 && expert.up.bits() == 2 && expert.down.bits() == 2,
-                    "GLM EXL3 fused MoE requires uniform K2 experts"
-                );
                 host.extend_from_slice(&select(expert).ptr.0.to_le_bytes());
             }
         }
-        offsets.push(Some(base));
+        offsets.push(Some((base, layer_bits)));
     }
     ensure!(
         host.len() == total,
@@ -2366,7 +2400,8 @@ fn build_moe_pointer_tables(
     let tables = offsets
         .into_iter()
         .map(|offset| {
-            offset.map(|base| Glm53Exl3MoePointerTables {
+            offset.map(|(base, expert_bits)| Glm53Exl3MoePointerTables {
+                expert_bits,
                 gate_trellis: table(base, 0),
                 gate_suh: table(base, 1),
                 gate_svh: table(base, 2),

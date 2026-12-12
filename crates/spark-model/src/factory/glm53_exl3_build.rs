@@ -22,6 +22,19 @@ pub fn build_glm53_exl3_model(
     max_seq_len: usize,
     dflash2_root: Option<&Path>,
 ) -> Result<Box<dyn Model>> {
+    build_glm53_exl3_model_with_max_batch(files, store, gpu, max_seq_len, 1, dflash2_root)
+}
+
+/// Build the server-owned text+vision EXL3 model with an explicit `max_batch`
+/// (`1..=8`) slot capacity.
+pub fn build_glm53_exl3_model_with_max_batch(
+    files: Glm53Exl3Files,
+    store: Glm53Exl3DeviceStore,
+    gpu: std::sync::Arc<dyn GpuBackend>,
+    max_seq_len: usize,
+    max_batch: u32,
+    dflash2_root: Option<&Path>,
+) -> Result<Box<dyn Model>> {
     let positions = match u32::try_from(max_seq_len) {
         Ok(positions) => positions,
         Err(_) => {
@@ -78,8 +91,15 @@ pub fn build_glm53_exl3_model(
         }
     };
     drop(target_catalog);
-    let model =
-        Glm53Exl3Model::new_multimodal(gpu, store, native, weights, vision_catalog, positions)?;
+    let model = Glm53Exl3Model::new_multimodal_batched(
+        gpu,
+        store,
+        native,
+        weights,
+        vision_catalog,
+        positions,
+        max_batch,
+    )?;
     if let Some(root) = dflash2_root {
         model
             .install_dflash2(root)

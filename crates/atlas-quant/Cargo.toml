@@ -14,11 +14,12 @@ fq4-gpu-tools = []
 
 [dependencies]
 atlas-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
-serde_json = { workspace = true }
 
 [[example]]
 name = "convert_dsv41_fq4_k384"

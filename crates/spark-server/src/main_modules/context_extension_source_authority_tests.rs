@@ -13,12 +13,12 @@ const BUILD: &str = include_str!("serve_phases/build.rs");
 // block, pre-GPU ordering, and receipt-minting invariants tested below remain
 // intact.
 const CONTEXT_SHA256: &str = "93e67887199fcd80f628520a98d534d958fb172e60a1f2e992c375e8a73ef154";
-const RUNTIME_SHA256: &str = "0451564f7300e79d1ee5f05c39ca0c8871daa8e1c03c31947786566e2d0f2e05";
+const RUNTIME_SHA256: &str = "d6b1fb16bd06cef1c733f51edf642fbf92de7341f202d81e1d05f28e074cdd3c";
 const ADMISSION_SHA256: &str = "26dda23774bec6106526ae871dd0f7c394f4e9fd648d80feb33a23636b5d5185";
 const SERVE_LOAD_SHA256: &str = "9e391b0e49c849ab87f7f5eb4fc9b2b01ca7249915deb5bb53986f6d4e2703ff";
 const SERVE_PHASES_SHA256: &str =
     "9602d4f4e449212084bff9f5d09b48acedd833b72e02b3dd2142cff06140066b";
-const BUILD_SHA256: &str = "3a9d52b082187d3c4a2d588a6766464cd791692f3c87bbae31b9d3953d711323";
+const BUILD_SHA256: &str = "c71e0a8f10e32e96418579d8178b0429c5a095ff01de9b44a96249b5455c6e82";
 
 const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,

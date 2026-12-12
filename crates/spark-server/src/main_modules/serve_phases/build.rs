@@ -87,6 +87,23 @@ pub(crate) fn build_high_speed_swap_config(
     if !args.high_speed_swap {
         return Ok(None);
     }
+    if let Some(gb) = args.kv_host_tier_gb {
+        anyhow::ensure!(
+            gb.is_finite() && gb >= 0.0,
+            "--kv-host-tier-gb must be finite and >= 0.0, got {gb}"
+        );
+        let formatted = format!("{gb}");
+        if std::env::var("ATLAS_KV_HOST_TIER_GB").ok().as_deref() != Some(formatted.as_str()) {
+            // SAFETY: Propagates `--kv-host-tier-gb` once during model-load setup before
+            // the EP worker or scheduler thread calls `HighSpeedSwap::new_on_stream`.
+            unsafe {
+                std::env::set_var("ATLAS_KV_HOST_TIER_GB", &formatted);
+            }
+        }
+        tracing::info!(
+            "--kv-host-tier-gb={gb}: pinned host-RAM KV tier propagated to ATLAS_KV_HOST_TIER_GB"
+        );
+    }
     let dir = args
         .high_speed_swap_dir
         .clone()
@@ -199,7 +216,10 @@ pub(crate) fn maybe_run_ep_worker(
         if let Some(cfg) = worker_hss_cfg {
             match model_owned.high_speed_swap_dims() {
                 Some(dims) => {
-                    if let Err(e) = spark_storage::install_local(rank as u64, cfg, dims) {
+                    // Use the default CUDA stream (`0`) for orchestrator setup, matching
+                    // `scheduler::mod_helpers::install_high_speed_swap`; never pass `rank`
+                    // as a `CUstream` handle.
+                    if let Err(e) = spark_storage::install_local(0, cfg, dims) {
                         tracing::error!(
                             "EP worker (rank {rank}): --high-speed-swap install failed: {e:#}"
                         );

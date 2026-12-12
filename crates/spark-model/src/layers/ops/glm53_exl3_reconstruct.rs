@@ -165,8 +165,8 @@ pub struct Glm53Exl3ReconstructKernels;
 impl Glm53Exl3ReconstructKernels {
     fn symbol(bits: u8, dtype: StagingDtype, f32_butterfly: bool) -> Result<String> {
         ensure!(
-            matches!(bits, 2..=5),
-            "GLM EXL3 reconstruct admits K2..K5, got K{bits}"
+            matches!(bits, 2..=6),
+            "GLM EXL3 reconstruct admits K2..K6, got K{bits}"
         );
         let precision = if f32_butterfly { "_f32" } else { "" };
         let suffix = match dtype {
@@ -363,8 +363,8 @@ pub fn launch_reconstructed(
 }
 
 fn plan_trellis_bytes(k: u32, n: u32, bits: u8) -> Result<usize> {
-    if !matches!(bits, 2..=5) {
-        bail!("GLM EXL3 reconstruct admits K2..K5");
+    if !matches!(bits, 2..=6) {
+        bail!("GLM EXL3 reconstruct admits K2..K6");
     }
     Ok(usize::try_from(u64::from(k) * u64::from(n))? * usize::from(bits) / 8)
 }
@@ -391,7 +391,19 @@ mod tests {
             Glm53Exl3ReconstructKernels::f32_shared_bytes(4),
             8 * 8 * 64 * 2 + 65_536
         );
-        assert!(Glm53Exl3ReconstructKernels::symbol(6, StagingDtype::F16, false).is_err());
+        assert_eq!(
+            Glm53Exl3ReconstructKernels::symbol(6, StagingDtype::F16, false).unwrap(),
+            "atlas_glm53_exl3_reconstruct_had_k6_cb2"
+        );
+        assert_eq!(
+            Glm53Exl3ReconstructKernels::symbol(6, StagingDtype::Bf16, true).unwrap(),
+            "atlas_glm53_exl3_reconstruct_had_k6_cb2_f32_bf16"
+        );
+        assert_eq!(
+            Glm53Exl3ReconstructKernels::f32_shared_bytes(6),
+            8 * 8 * 96 * 2 + 65_536
+        );
+        assert!(Glm53Exl3ReconstructKernels::symbol(7, StagingDtype::F16, false).is_err());
     }
 
     #[test]

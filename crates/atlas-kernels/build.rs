@@ -937,7 +937,7 @@ fn pinned_exllamav3_flags() -> Vec<String> {
     assert_eq!(digest, LICENSE_SHA256, "unapproved ExLlamaV3 license bytes");
 
     let extension = checkout.join("exllamav3/exllamav3_ext");
-    for bits in [2, 3, 4, 5] {
+    for bits in 2..=6 {
         let compunit = extension.join(format!("quant/comp_units/exl3_comp_unit_{bits}_cb2.cu"));
         assert!(
             compunit.is_file(),
@@ -945,12 +945,14 @@ fn pinned_exllamav3_flags() -> Vec<String> {
             compunit.display()
         );
     }
-    let moe_compunit = extension.join("quant/comp_units/exl3_moe_inst_k2_cb2.cu");
-    assert!(
-        moe_compunit.is_file(),
-        "pinned ExLlamaV3 MoE source is missing: {}",
-        moe_compunit.display()
-    );
+    for bits in 2..=4 {
+        let moe_compunit = extension.join(format!("quant/comp_units/exl3_moe_inst_k{bits}_cb2.cu"));
+        assert!(
+            moe_compunit.is_file(),
+            "pinned ExLlamaV3 MoE source is missing: {}",
+            moe_compunit.display()
+        );
+    }
     let gemv_kernel = extension.join("quant/exl3_gemv_kernel.cuh");
     assert!(
         gemv_kernel.is_file(),

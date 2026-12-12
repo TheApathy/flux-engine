@@ -13,6 +13,7 @@
 pub mod bit_budget;
 pub mod dfloat4;
 pub mod e8_nvfp4;
+pub mod exlr8_manifest;
 pub mod fluxquant4_zero_prune;
 pub mod fp8;
 pub mod nvfp4;

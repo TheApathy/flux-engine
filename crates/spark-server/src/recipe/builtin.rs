@@ -91,6 +91,10 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/glm-5.3-flash-fq4-dflash2-local.yaml"),
     ),
     (
+        "glm5.3/glm-5.3-exlr8-tp4-rtxpro6000",
+        include_str!("builtin/glm-5.3-exlr8-tp4-rtxpro6000.yaml"),
+    ),
+    (
         "qwen3.6/aeon-q36-27b-full-local",
         include_str!("builtin/aeon-q36-27b-full-local.yaml"),
     ),
@@ -503,6 +507,52 @@ mod tests {
                 .get("ATLAS_GLM53_DFLASH2_BF16_MLP")
                 .map(String::as_str),
             Some("nvfp4")
+        );
+    }
+
+    #[test]
+    fn glm53_exlr8_tp4_rtxpro6000_recipe_wires_fp8_p2p_and_host_kv_tier() {
+        let all = recipes();
+        let exlr8 = all
+            .iter()
+            .find(|r| r.id == "glm5.3/glm-5.3-exlr8-tp4-rtxpro6000")
+            .expect("GLM-5.3 EXLR8 TP=4 RTX PRO 6000 built-in");
+        assert_eq!(exlr8.model, "GLM-5.3-EXLR8-3.22bpw");
+        assert_eq!(exlr8.min_nodes, 4);
+        assert_eq!(exlr8.quantization, "exlr8-3.22bpw");
+        assert_eq!(exlr8.kv_dtype, "fp8");
+
+        let args = exlr8
+            .serve_args(&Default::default())
+            .expect("valid GLM-5.3 EXLR8 TP=4 argv");
+        assert_eq!(args.tp_size, 4);
+        assert_eq!(args.world_size, 4);
+        assert_eq!(args.max_seq_len, 1_048_576);
+        assert_eq!(args.kv_cache_dtype, "fp8");
+        assert!(args.high_speed_swap);
+        assert_eq!(args.kv_host_tier_gb, Some(256.0));
+
+        let profile = crate::main_modules::model_profile::profile_for_recipe(exlr8)
+            .expect("valid built-in profile")
+            .expect("exact GLM-5.3 EXLR8 TP=4 profile");
+        assert_eq!(
+            profile.env.get("ATLAS_TP_FP8_WIRE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile.env.get("ATLAS_TP_FP8_P2P").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_EXLR8_TARGET_BPW")
+                .map(String::as_str),
+            Some("3.22")
+        );
+        assert_eq!(
+            profile.env.get("ATLAS_KV_HOST_TIER_GB").map(String::as_str),
+            Some("256")
         );
     }
 }

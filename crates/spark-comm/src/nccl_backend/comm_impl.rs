@@ -540,8 +540,11 @@ impl CommBackend for NcclBackend {
             .store(dequant_add_handle, Ordering::Relaxed);
         if self.fp8_wire_enabled && self.world_size >= 2 {
             tracing::info!(
-                "NCCL backend: FP8 E4M3 wire AllReduce kernels registered (world_size={})",
+                "NCCL backend: FP8 E4M3 wire AllReduce kernels registered \
+                 (world_size={}, locality={:?}, exchange_mode={:?})",
                 self.world_size,
+                self.locality,
+                self.fp8_wire_exchange_mode(),
             );
         }
     }

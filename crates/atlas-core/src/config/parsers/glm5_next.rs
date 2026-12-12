@@ -194,23 +194,43 @@ pub(crate) fn parse_glm5_next(raw: &Value) -> Result<ModelConfig> {
     config.glm5_next = Some(glm);
     config.vision = parse_vision_config(raw);
     if let Some(vision) = &config.vision {
-        let exact = vision.model_type == "glm5_next_vision"
-            && vision.depth == 24
-            && vision.hidden_size == 1024
-            && vision.num_heads == 16
-            && vision.patch_size == 14
-            && vision.temporal_patch_size == 2
-            && vision.spatial_merge_size == 2
-            && vision.intermediate_size == 4096
-            && vision.out_hidden_size == 4096
-            && vision.in_channels == 3
-            && vision.image_size == 448
-            && vision.projection_intermediate_size == 10240
-            && (vision.rms_norm_eps - 1e-5).abs() < f64::EPSILON
-            && vision.swiglu_limit == Some(10.0)
-            && vision.deepstack_visual_indexes.is_empty()
-            && vision.image_pad_token_id == 154854
-            && vision.video_pad_token_id == 154855;
+        let exact = if config.num_hidden_layers == 45 {
+            vision.model_type == "glm5_next_vision"
+                && vision.depth == 24
+                && vision.hidden_size == 1024
+                && vision.num_heads == 16
+                && vision.patch_size == 14
+                && vision.temporal_patch_size == 2
+                && vision.spatial_merge_size == 2
+                && vision.intermediate_size == 4096
+                && vision.out_hidden_size == 4096
+                && vision.in_channels == 3
+                && vision.image_size == 448
+                && vision.projection_intermediate_size == 10240
+                && (vision.rms_norm_eps - 1e-5).abs() < f64::EPSILON
+                && vision.swiglu_limit == Some(10.0)
+                && vision.deepstack_visual_indexes.is_empty()
+                && vision.image_pad_token_id == 154854
+                && vision.video_pad_token_id == 154855
+        } else {
+            matches!(vision.model_type.as_str(), "glm53v" | "glm5_next_vision")
+                && vision.depth > 0
+                && vision.hidden_size > 0
+                && vision.num_heads > 0
+                && vision.hidden_size.is_multiple_of(vision.num_heads)
+                && vision.patch_size == 14
+                && vision.temporal_patch_size == 2
+                && vision.spatial_merge_size == 2
+                && vision.intermediate_size > 0
+                && vision.out_hidden_size == config.hidden_size
+                && vision.in_channels == 3
+                && vision.image_size > 0
+                && vision.projection_intermediate_size > 0
+                && (vision.rms_norm_eps - 1e-5).abs() < f64::EPSILON
+                && vision.deepstack_visual_indexes.is_empty()
+                && vision.image_pad_token_id == 154854
+                && vision.video_pad_token_id == 154855
+        };
         if !exact {
             bail!("unsupported glm5_next vision geometry");
         }
@@ -220,16 +240,17 @@ pub(crate) fn parse_glm5_next(raw: &Value) -> Result<ModelConfig> {
         bail!("glm5_next quantization metadata was not preserved");
     }
     if let Some(quant) = &mut config.quantization_config {
-        let expected = match quantization {
+        let method_matches = match quantization {
             GlmQuantization::None => {
                 bail!("glm5_next parsed quantization metadata without a validated source")
             }
-            GlmQuantization::Fp8 => "fp8",
-            GlmQuantization::Exl3 => "exl3",
+            GlmQuantization::Fp8 => quant.quant_method == "fp8",
+            GlmQuantization::Exl3 => quant.quant_method == "exl3",
+            GlmQuantization::Exlr8 => matches!(quant.quant_method.as_str(), "exlr8" | "exlr8-v4"),
         };
-        if quant.quant_method != expected {
+        if !method_matches {
             bail!(
-                "glm5_next quantization method changed during parsing: expected {expected}, got {}",
+                "glm5_next quantization method changed during parsing: expected {quantization:?}, got {}",
                 quant.quant_method,
             );
         }

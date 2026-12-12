@@ -71,6 +71,13 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if let Some(gb) = args.kv_host_tier_gb
+        && (!gb.is_finite() || gb < 0.0)
+    {
+        problems.push(format!(
+            "--kv-host-tier-gb must be finite and >= 0.0, got {gb}"
+        ));
+    }
     if args.max_queue_depth == Some(0) {
         problems.push(
             "--max-queue-depth must be at least 1 (omit it for the default queue)".to_string(),
@@ -1082,6 +1089,14 @@ pub struct ServeArgs {
     #[arg(long, default_value_t = 64)]
     pub high_speed_swap_cache_blocks_per_seq: u32,
 
+    /// Pinned host-RAM KV cache tier budget in GiB for `--high-speed-swap`
+    /// (`ATLAS_KV_HOST_TIER_GB` / `FLUX_KV_HOST_TIER_GB`). When positive, sets
+    /// `ATLAS_KV_HOST_TIER_GB` so offloaded KV blocks are cached in CUDA
+    /// page-locked host memory and streamed over async H2D DMA before falling
+    /// back to NVMe, backing 1M-context serving without full HBM residency.
+    #[arg(long, env = "ATLAS_KV_HOST_TIER_GB", value_name = "GB")]
+    pub kv_host_tier_gb: Option<f64>,
+
     /// Default request timeout in seconds. 0 = no timeout.
     #[arg(long, default_value_t = 300)]
     pub request_timeout: u32,
@@ -1267,5 +1282,31 @@ mod tests {
             EntryCli::try_parse_from(["spark", "display-carveout", "--lock", "/run/x.lock"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn kv_host_tier_gb_parses_and_validates_cleanly() {
+        let default_args = ServeArgs::parse_from(["spark", "org/model"]);
+        assert_eq!(default_args.kv_host_tier_gb, None);
+        assert!(super::validate_serve_args(&default_args).is_ok());
+
+        let with_tier = ServeArgs::parse_from([
+            "spark",
+            "org/model",
+            "--high-speed-swap",
+            "--kv-host-tier-gb",
+            "256",
+        ]);
+        assert_eq!(with_tier.kv_host_tier_gb, Some(256.0));
+        assert!(super::validate_serve_args(&with_tier).is_ok());
+
+        let mut negative = with_tier.clone();
+        negative.kv_host_tier_gb = Some(-1.0);
+        let err = super::validate_serve_args(&negative).unwrap_err();
+        assert!(err.contains("--kv-host-tier-gb"), "{err}");
+
+        let mut nan_tier = with_tier;
+        nan_tier.kv_host_tier_gb = Some(f64::NAN);
+        assert!(super::validate_serve_args(&nan_tier).is_err());
     }
 }

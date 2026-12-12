@@ -216,6 +216,7 @@ impl Fixture {
     pub fn new(gpu: &TraceGpu, p: Glm53Exl3MoePlan) -> Self {
         let table = || gpu.buffer(p.pointer_table_u64_bytes);
         let pointers = Glm53Exl3MoePointerTables {
+            expert_bits: 2,
             gate_trellis: table(),
             gate_suh: table(),
             gate_svh: table(),

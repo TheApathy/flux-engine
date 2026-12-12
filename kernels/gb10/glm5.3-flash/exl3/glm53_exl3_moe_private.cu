@@ -43,11 +43,11 @@ SOFTWARE.
 
 #include "glm53_exl3_moe_private_hadamard.cuh"
 
-extern "C" __global__
-__launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16)
-void atlas_glm53_exl3_moe_private_k2_n256_cb2(EXL3_MOE_KERNEL_ARGS)
+template <int T_BITS>
+__device__ __forceinline__
+void atlas_glm53_exl3_moe_private_body(EXL3_MOE_KERNEL_ARGS)
 {
-    constexpr int t_bits = 2;
+    constexpr int t_bits = T_BITS;
     constexpr int MOE_TILESIZE_N = 256;
     constexpr int cb = 2;
     const int group_idx = blockIdx.z;
@@ -314,3 +314,33 @@ void atlas_glm53_exl3_moe_private_k2_n256_cb2(EXL3_MOE_KERNEL_ARGS)
         }
     }
 }
+
+#define ATLAS_GLM53_EXL3_MOE_PRIVATE_FORWARD_ARGS \
+    hidden_state, temp_state_g, temp_state_u, temp_intermediate_g, temp_intermediate_u, \
+    output_state, gate_trellis, gate_suh, gate_svh, up_trellis, up_suh, up_svh, \
+    down_trellis, down_suh, down_svh, expert_count, token_sorted, weight_sorted, \
+    hidden_dim, intermediate_dim, num_experts, num_experts_per_tok, max_tokens_per_expert, \
+    concurrency, act_limit, act_function, K_gate, K_up, K_down, locks
+
+extern "C" __global__
+__launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16)
+void atlas_glm53_exl3_moe_private_k2_n256_cb2(EXL3_MOE_KERNEL_ARGS)
+{
+    atlas_glm53_exl3_moe_private_body<2>(ATLAS_GLM53_EXL3_MOE_PRIVATE_FORWARD_ARGS);
+}
+
+extern "C" __global__
+__launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16)
+void atlas_glm53_exl3_moe_private_k3_n256_cb2(EXL3_MOE_KERNEL_ARGS)
+{
+    atlas_glm53_exl3_moe_private_body<3>(ATLAS_GLM53_EXL3_MOE_PRIVATE_FORWARD_ARGS);
+}
+
+extern "C" __global__
+__launch_bounds__(EXL3_GEMM_BASE_THREADS * MOE_TILESIZE_K / 16)
+void atlas_glm53_exl3_moe_private_k4_n256_cb2(EXL3_MOE_KERNEL_ARGS)
+{
+    atlas_glm53_exl3_moe_private_body<4>(ATLAS_GLM53_EXL3_MOE_PRIVATE_FORWARD_ARGS);
+}
+
+#undef ATLAS_GLM53_EXL3_MOE_PRIVATE_FORWARD_ARGS

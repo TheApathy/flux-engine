@@ -35,6 +35,28 @@ const FUSED_MOE_KERNEL_LAUNCHES: u32 = 2;
 const STAGED_MOE_KERNEL_LAUNCHES: u32 = 7;
 pub const GLM53_EXL3_MOE_LOCK_BYTES: usize = (1024 * 1024 + 2 * 1024 + 2 + 64) * size_of::<i32>();
 const MOE_SYMBOL: &str = "_Z15exl3_moe_kernelILi2ELi256ELi2EEvPK6__halfPS0_S3_S3_S3_PfPPKtPS2_S8_S7_S8_S8_S7_S8_S8_PKlSA_S2_iiiiiifiiiiPi";
+const MOE_SYMBOL_K3: &str = "_Z15exl3_moe_kernelILi3ELi256ELi2EEvPK6__halfPS0_S3_S3_S3_PfPPKtPS2_S8_S7_S8_S8_S7_S8_S8_PKlSA_S2_iiiiiifiiiiPi";
+const MOE_SYMBOL_K4: &str = "_Z15exl3_moe_kernelILi4ELi256ELi2EEvPK6__halfPS0_S3_S3_S3_PfPPKtPS2_S8_S7_S8_S8_S7_S8_S8_PKlSA_S2_iiiiiifiiiiPi";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MoeFusedOutput {
+    Shared,
+    Private,
+}
+
+fn load_optional_moe_kernel(
+    gpu: &dyn GpuBackend,
+    module: &str,
+    symbol: &str,
+) -> Result<Option<KernelHandle>> {
+    match gpu.kernel(module, symbol) {
+        Ok(handle) => {
+            gpu.set_kernel_max_dynamic_shared_memory(handle, SHARED_MEMORY_BYTES)?;
+            Ok(Some(handle))
+        }
+        Err(_) => Ok(None),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LargeMConfig {
@@ -140,7 +162,11 @@ pub struct Glm53Exl3MoeKernels {
     pack_routes_private: KernelHandle,
     pack_routes_private_inverse: Option<KernelHandle>,
     fused_moe: KernelHandle,
+    fused_moe_k3: Option<KernelHandle>,
+    fused_moe_k4: Option<KernelHandle>,
     fused_moe_private: KernelHandle,
+    fused_moe_private_k3: Option<KernelHandle>,
+    fused_moe_private_k4: Option<KernelHandle>,
     route_policy: Glm53Exl3RoutePolicy,
     large_m: LargeMConfig,
     staged: Option<Glm53Exl3StagedMoeKernels>,
@@ -311,11 +337,23 @@ impl Glm53Exl3MoeKernels {
             .transpose()?;
         let fused_moe = gpu.kernel("glm53_exl3_moe_k2_cb2", MOE_SYMBOL)?;
         gpu.set_kernel_max_dynamic_shared_memory(fused_moe, SHARED_MEMORY_BYTES)?;
+        let fused_moe_k3 = load_optional_moe_kernel(gpu, "glm53_exl3_moe_k3_cb2", MOE_SYMBOL_K3)?;
+        let fused_moe_k4 = load_optional_moe_kernel(gpu, "glm53_exl3_moe_k4_cb2", MOE_SYMBOL_K4)?;
         let fused_moe_private = gpu.kernel(
             "glm53_exl3_moe_private",
             "atlas_glm53_exl3_moe_private_k2_n256_cb2",
         )?;
         gpu.set_kernel_max_dynamic_shared_memory(fused_moe_private, SHARED_MEMORY_BYTES)?;
+        let fused_moe_private_k3 = load_optional_moe_kernel(
+            gpu,
+            "glm53_exl3_moe_private",
+            "atlas_glm53_exl3_moe_private_k3_n256_cb2",
+        )?;
+        let fused_moe_private_k4 = load_optional_moe_kernel(
+            gpu,
+            "glm53_exl3_moe_private",
+            "atlas_glm53_exl3_moe_private_k4_n256_cb2",
+        )?;
         Ok(Self {
             pack_routes: gpu.kernel("glm53_exl3_moe_route", "atlas_glm53_exl3_pack_routes")?,
             pack_routes_private: gpu.kernel(
@@ -331,7 +369,11 @@ impl Glm53Exl3MoeKernels {
                 })
                 .transpose()?,
             fused_moe,
+            fused_moe_k3,
+            fused_moe_k4,
             fused_moe_private,
+            fused_moe_private_k3,
+            fused_moe_private_k4,
             route_policy,
             large_m,
             staged,
@@ -343,6 +385,26 @@ impl Glm53Exl3MoeKernels {
                 "atlas_glm53_exl3_combine_private_shared",
             )?,
         })
+    }
+
+    fn fused_kernel(&self, expert_bits: u8, mode: MoeFusedOutput) -> Result<KernelHandle> {
+        match (expert_bits, mode) {
+            (2, MoeFusedOutput::Shared) => Ok(self.fused_moe),
+            (2, MoeFusedOutput::Private) => Ok(self.fused_moe_private),
+            (3, MoeFusedOutput::Shared) => self
+                .fused_moe_k3
+                .context("GLM EXL3 fused MoE K3 kernel module was not loaded"),
+            (3, MoeFusedOutput::Private) => self
+                .fused_moe_private_k3
+                .context("GLM EXL3 private fused MoE K3 kernel was not loaded"),
+            (4, MoeFusedOutput::Shared) => self
+                .fused_moe_k4
+                .context("GLM EXL3 fused MoE K4 kernel module was not loaded"),
+            (4, MoeFusedOutput::Private) => self
+                .fused_moe_private_k4
+                .context("GLM EXL3 private fused MoE K4 kernel was not loaded"),
+            (bits, _) => bail!("GLM EXL3 fused MoE admits K2, K3, or K4 experts, got K{bits}"),
+        }
     }
 
     pub fn plan(&self, rows: u32) -> Result<Glm53Exl3MoePlan> {
@@ -377,7 +439,9 @@ impl Glm53Exl3MoeKernels {
             buffers.route_status_u32.bytes,
             stream,
         )?;
-        let direct_combine = direct_combine_scope(plan.rows, self.direct_combine);
+        let expert_bits = buffers.pointers.expert_bits;
+        let use_staged = plan.rows >= 1024 && self.staged.is_some() && expert_bits == 2;
+        let direct_combine = use_staged && direct_combine_scope(plan.rows, self.direct_combine);
         let pack_routes = if direct_combine {
             self.pack_routes_private_inverse
                 .context("GLM direct prefill combine packer was not loaded")?
@@ -403,7 +467,7 @@ impl Glm53Exl3MoeKernels {
         }
         pack.launch(stream)?;
 
-        if plan.rows >= 1024 && self.staged.is_some() {
+        if use_staged {
             self.launch_staged(gpu, plan, buffers, stream)
         } else {
             let p = buffers.pointers;
@@ -413,16 +477,18 @@ impl Glm53Exl3MoeKernels {
             } else {
                 (SMS_PER_GROUP, CONCURRENCY)
             };
-            let fused_moe = if route_private {
-                self.fused_moe_private
+            let output_mode = if route_private {
+                MoeFusedOutput::Private
             } else {
-                self.fused_moe
+                MoeFusedOutput::Shared
             };
+            let fused_moe = self.fused_kernel(expert_bits, output_mode)?;
             let routed_output = if route_private {
                 buffers.route_private_f32
             } else {
                 buffers.output_f32
             };
+            let k_bits = i32::from(expert_bits);
             KernelLaunch::new(gpu, fused_moe)
                 .grid([group_width, 1, concurrency])
                 .block([512, 1, 1])
@@ -453,9 +519,9 @@ impl Glm53Exl3MoeKernels {
                 .arg_i32(concurrency as i32)
                 .arg_f32(10.0)
                 .arg_i32(0)
-                .arg_i32(2)
-                .arg_i32(2)
-                .arg_i32(2)
+                .arg_i32(k_bits)
+                .arg_i32(k_bits)
+                .arg_i32(k_bits)
                 .arg_ptr(buffers.locks_i32.ptr)
                 .launch(stream)
         }
