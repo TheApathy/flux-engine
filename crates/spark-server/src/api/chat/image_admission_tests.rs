@@ -8,12 +8,13 @@ fn text_requests_do_not_inherit_vision_limits() {
 }
 
 #[test]
-fn images_require_real_vision_single_sequence_and_supported_context() {
+fn images_require_real_vision_nonzero_concurrency_and_supported_context() {
     assert!(admission::validate(1, true, 1, false).is_ok());
     assert!(admission::validate(8, true, 1, false).is_ok());
+    assert!(admission::validate(1, true, 2, false).is_ok());
+    assert!(admission::validate(8, true, 16, false).is_ok());
     assert!(admission::validate(1, false, 1, false).is_err());
     assert!(admission::validate(1, true, 0, false).is_err());
-    assert!(admission::validate(1, true, 2, false).is_err());
     assert!(admission::validate(1, true, 1, true).is_err());
     assert!(admission::validate(9, true, 1, false).is_err());
 }

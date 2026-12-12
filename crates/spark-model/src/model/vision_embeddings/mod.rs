@@ -76,8 +76,8 @@ impl VisionEmbeddingState {
             return Ok(false);
         }
         ensure!(
-            self.max_sequences == 1,
-            "Qwen image preparation requires max-concurrent-sequences=1"
+            self.max_sequences >= 1,
+            "Qwen image preparation requires max-concurrent-sequences>=1"
         );
         let layout = layout::ImageLayout::validate(images, geometry, self.max_rows)?;
         let fingerprint = cache.then(|| layout::cache_key(images, geometry, variant));

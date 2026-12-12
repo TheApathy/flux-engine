@@ -18,6 +18,14 @@ impl TransformerModel {
             state.invalidate();
             return Ok(());
         }
+        if let Some(claimed) = self.ssm_pool.claimed_slots()
+            && claimed > 1
+        {
+            state.invalidate();
+            anyhow::bail!(
+                "Qwen image preparation requires exclusive sequence ownership (found {claimed} active slots)"
+            );
+        }
         let Some(ve) = &self.vision_encoder else {
             state.invalidate();
             anyhow::bail!("images supplied without a loaded vision encoder");
