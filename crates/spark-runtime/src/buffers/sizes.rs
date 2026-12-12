@@ -71,6 +71,10 @@ const QWEN4_CROSS_SEQ_WIDE_MIN_BATCH: usize = 24;
 /// unified-memory footprints do not grow, while scaling discrete / `> 64`-SM
 /// servers with `max_batch_size >= 24` (or an explicit valid
 /// `ATLAS_QWEN4_ADAPTIVE_MAX_ROWS` override) up to `256` rows.
+fn qwen4_suppressed_moe_floor_rows(k_max: usize) -> usize {
+    k_max
+}
+
 fn qwen4_cross_seq_row_cap(
     max_batch_size: usize,
     sm_count: u32,
@@ -345,12 +349,15 @@ impl BufferSizes {
                 .as_deref()
                 == Some("1")
             && std::env::var_os("ATLAS_QWEN4_ORACLE_DUMP").is_none();
-        let suppressed_moe_floor_rows = k_max.min(8256);
+        // Any suppressed Qwen4 prefill chunk (e.g. vision prompts suppressing CORE16 or
+        // non-chunk-aligned continuations up to k_max) falls back to ordinary BF16 routed
+        // expert_up_out / expert_down_out across the full chunk, so both arenas must cover
+        // k_max BF16 rows rather than capping below k_max.
+        let suppressed_moe_floor_rows = qwen4_suppressed_moe_floor_rows(k_max);
         let expert_gate_out = mul!(expert_inter, bf16);
         let expert_up_out = if qwen4_moe_w4a8 && config.num_experts > 0 {
             // W4A8 route (rows > 128) uses expert_up_out for FP8 act + scales (k_max * 2640 B),
-            // while suppressed continuations (e.g. non-chunk-aligned Marconi cache hits up to 8K)
-            // fall back to ordinary BF16 expert_up_out; floor at min(k_max, 8256) rows.
+            // while suppressed prefills fall back to ordinary BF16 expert_up_out for up to k_max rows.
             mul!(k_max, 2640).max(mul!(
                 suppressed_moe_floor_rows,
                 config.num_experts_per_tok,
@@ -365,7 +372,7 @@ impl BufferSizes {
         let moe_out_dim = config.moe_input_size();
         let expert_down_out = if qwen4_moe_slot_mxfp8 && config.num_experts > 0 {
             // MXFP8 slot route (rows > 128) stores 1-byte e4m3 slots + e8m0 scales (expanded * 2640 B);
-            // floor at min(k_max, 8256) BF16 rows so suppressed Marconi continuations never overrun.
+            // floor at k_max BF16 rows so >8K suppressed prefills (e.g. vision) never overrun.
             mul!(k_max, config.num_experts_per_tok, 2640).max(mul!(
                 suppressed_moe_floor_rows,
                 config.num_experts_per_tok,
@@ -789,6 +796,18 @@ mod worklist_tests {
                 sizes.ssm_ba
             );
         }
+    }
+
+    #[test]
+    fn qwen4_suppressed_moe_floor_covers_full_16k_chunk_without_overrun() {
+        let k_max = 16_385usize;
+        let top_k = 8usize;
+        let moe_inter = 512usize;
+        let hidden = 2_048usize;
+        let floor = super::qwen4_suppressed_moe_floor_rows(k_max);
+        assert_eq!(floor, k_max);
+        assert!(floor * top_k * moe_inter * 2 >= k_max * top_k * moe_inter * 2);
+        assert!(floor * top_k * hidden * 2 >= k_max * top_k * hidden * 2);
     }
 
     #[test]

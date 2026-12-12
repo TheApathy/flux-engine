@@ -319,3 +319,158 @@ void vision_bf16_copy(
     unsigned int i = blockIdx.x * 256 + threadIdx.x;
     if (i < n) dst[i] = src[i];
 }
+
+
+// ── Row-wise bias add: C[row, col] += bias[col] (BF16 in-place) ──
+// Grid: (ceil(M*N/256), 1, 1)  Block: (256, 1, 1)
+extern "C" __global__
+void vision_add_bias(
+    __nv_bfloat16* __restrict__ C,
+    const __nv_bfloat16* __restrict__ bias,
+    unsigned int M, unsigned int N
+) {
+    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned int total = M * N;
+    if (idx >= total) return;
+    unsigned int col = idx % N;
+    C[idx] = f32_to_bf16(bf16_to_f32(C[idx]) + bf16_to_f32(bias[col]));
+}
+
+// ── In-place 2D RoPE on Q and K slices of QKV[seq, 3*H*D] ──
+// Grid: (seq, H, 1)  Block: (64, 1, 1)  (requires D/2 <= 64, i.e., D <= 128)
+extern "C" __global__
+void vision_apply_rope_qk(
+    __nv_bfloat16* __restrict__ QKV,
+    const __nv_bfloat16* __restrict__ rope_cos,
+    const __nv_bfloat16* __restrict__ rope_sin,
+    unsigned int seq, unsigned int H, unsigned int D
+) {
+    unsigned int t = blockIdx.x;
+    unsigned int h = blockIdx.y;
+    unsigned int d = threadIdx.x;
+    unsigned int half_D = D >> 1;
+    if (t >= seq || h >= H || d >= half_D) return;
+
+    unsigned int stride_qkv = 3 * H * D;
+    float c0 = bf16_to_f32(rope_cos[t * D + d]);
+    float s0 = bf16_to_f32(rope_sin[t * D + d]);
+    float c1 = bf16_to_f32(rope_cos[t * D + d + half_D]);
+    float s1 = bf16_to_f32(rope_sin[t * D + d + half_D]);
+
+    // Rotate Q
+    __nv_bfloat16* q_row = QKV + t * stride_qkv + h * D;
+    float q0 = bf16_to_f32(q_row[d]);
+    float q1 = bf16_to_f32(q_row[d + half_D]);
+    q_row[d]          = f32_to_bf16(q0 * c0 - q1 * s0);
+    q_row[d + half_D] = f32_to_bf16(q1 * c1 + q0 * s1);
+
+    // Rotate K
+    __nv_bfloat16* k_row = QKV + t * stride_qkv + H * D + h * D;
+    float k0 = bf16_to_f32(k_row[d]);
+    float k1 = bf16_to_f32(k_row[d + half_D]);
+    k_row[d]          = f32_to_bf16(k0 * c0 - k1 * s0);
+    k_row[d + half_D] = f32_to_bf16(k1 * c1 + k0 * s1);
+}
+
+// ── Tiled online-softmax Vision SDPA (pre-rotated Q and K in QKV) ──
+// Supports D <= 96 (Qwen3-VL / Qwen4 ViT has D=72).
+// Grid: (ceil(seq/8), H, 1)  Block: (256, 1, 1)  (8 warps = 8 queries/CTA)
+extern "C" __global__
+void vision_attention_rope_tiled(
+    const __nv_bfloat16* __restrict__ QKV,  // [seq, 3*H*D] (Q, K pre-rotated)
+    __nv_bfloat16* __restrict__ O,          // [seq, H*D]
+    unsigned int seq, unsigned int H, unsigned int D
+) {
+    constexpr unsigned int BQ = 8;
+    constexpr unsigned int BK = 32;
+    constexpr unsigned int D_STRIDE = 96;
+
+    unsigned int wid  = threadIdx.x >> 5;
+    unsigned int lane = threadIdx.x & 31;
+    unsigned int qi   = blockIdx.x * BQ + wid;
+    unsigned int h    = blockIdx.y;
+    if (h >= H) return;
+
+    unsigned int stride_qkv = 3 * H * D;
+    float scale = rsqrtf((float)D);
+
+    __shared__ __nv_bfloat16 sK[BK][D_STRIDE];
+    __shared__ __nv_bfloat16 sV[BK][D_STRIDE];
+    __shared__ float scores_w[BQ][BK];
+
+    float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f;
+    if (qi < seq) {
+        const __nv_bfloat16* q_row = QKV + qi * stride_qkv + h * D;
+        if (lane < D)      q0 = bf16_to_f32(q_row[lane]);
+        if (lane + 32 < D) q1 = bf16_to_f32(q_row[lane + 32]);
+        if (lane + 64 < D) q2 = bf16_to_f32(q_row[lane + 64]);
+    }
+
+    float m_i = -1e30f;
+    float l_i = 0.0f;
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f;
+
+    for (unsigned int t = 0; t < seq; t += BK) {
+        unsigned int tile_len = (t + BK <= seq) ? BK : (seq - t);
+        unsigned int total_elems = tile_len * D;
+        for (unsigned int idx = threadIdx.x; idx < total_elems; idx += 256) {
+            unsigned int j = idx / D;
+            unsigned int d = idx % D;
+            unsigned int kj = t + j;
+            const __nv_bfloat16* base = QKV + kj * stride_qkv + h * D;
+            sK[j][d] = base[H * D + d];
+            sV[j][d] = base[2 * H * D + d];
+        }
+        __syncthreads();
+
+        if (qi < seq) {
+            for (unsigned int j = 0; j < tile_len; ++j) {
+                float dot = 0.0f;
+                if (lane < D)      dot += q0 * bf16_to_f32(sK[j][lane]);
+                if (lane + 32 < D) dot += q1 * bf16_to_f32(sK[j][lane + 32]);
+                if (lane + 64 < D) dot += q2 * bf16_to_f32(sK[j][lane + 64]);
+                for (int off = 16; off > 0; off >>= 1)
+                    dot += __shfl_down_sync(0xffffffff, dot, off);
+                if (lane == 0) scores_w[wid][j] = dot * scale;
+            }
+            __syncwarp();
+
+            float s = (lane < tile_len) ? scores_w[wid][lane] : -1e30f;
+            float m_tile = s;
+            for (int off = 16; off > 0; off >>= 1)
+                m_tile = fmaxf(m_tile, __shfl_xor_sync(0xffffffff, m_tile, off));
+
+            float m_new = fmaxf(m_i, m_tile);
+            float alpha = __expf(m_i - m_new);
+            float p_val = (lane < tile_len) ? __expf(s - m_new) : 0.0f;
+            scores_w[wid][lane] = p_val;
+
+            float l_tile = p_val;
+            for (int off = 16; off > 0; off >>= 1)
+                l_tile += __shfl_xor_sync(0xffffffff, l_tile, off);
+
+            l_i = l_i * alpha + l_tile;
+            m_i = m_new;
+            o0 *= alpha;
+            o1 *= alpha;
+            o2 *= alpha;
+            __syncwarp();
+
+            for (unsigned int j = 0; j < tile_len; ++j) {
+                float w = scores_w[wid][j];
+                if (lane < D)      o0 += w * bf16_to_f32(sV[j][lane]);
+                if (lane + 32 < D) o1 += w * bf16_to_f32(sV[j][lane + 32]);
+                if (lane + 64 < D) o2 += w * bf16_to_f32(sV[j][lane + 64]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if (qi < seq) {
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        __nv_bfloat16* o_row = O + qi * H * D + h * D;
+        if (lane < D)      o_row[lane]      = f32_to_bf16(o0 * inv_l);
+        if (lane + 32 < D) o_row[lane + 32] = f32_to_bf16(o1 * inv_l);
+        if (lane + 64 < D) o_row[lane + 64] = f32_to_bf16(o2 * inv_l);
+    }
+}

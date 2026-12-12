@@ -137,17 +137,26 @@ fn glm_target_size(orig_h: u32, orig_w: u32, grid_unit: u32) -> (u32, u32) {
 ///
 /// `MIN_DIM` is read from `ATLAS_VISION_MIN_DIM` (default 512). Set to
 /// 0 to disable upscaling entirely (legacy behaviour).
-fn target_size(orig_h: u32, orig_w: u32, grid_unit: u32) -> (u32, u32) {
-    let min_dim: u32 = std::env::var("ATLAS_VISION_MIN_DIM")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_MIN_DIM);
+fn resolve_max_dim(raw: Option<&str>) -> u32 {
+    raw.and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&v| (224..=MAX_DIM).contains(&v))
+        .unwrap_or(MAX_DIM)
+}
+
+fn target_size_with_bounds(
+    orig_h: u32,
+    orig_w: u32,
+    grid_unit: u32,
+    min_dim: u32,
+    max_dim: u32,
+) -> (u32, u32) {
+    let effective_min = min_dim.min(max_dim);
     let longer = orig_h.max(orig_w) as f32;
-    // Scale the longer side into [min_dim, MAX_DIM]. Compute both bounds
+    // Scale the longer side into [effective_min, max_dim]. Compute both bounds
     // and pick whichever is needed (downscale, no-op, or upscale).
-    let scale_down = (MAX_DIM as f32) / longer;
-    let scale_up = if min_dim > 0 && longer > 0.0 {
-        (min_dim as f32) / longer
+    let scale_down = (max_dim as f32) / longer;
+    let scale_up = if effective_min > 0 && longer > 0.0 {
+        (effective_min as f32) / longer
     } else {
         0.0
     };
@@ -161,6 +170,15 @@ fn target_size(orig_h: u32, orig_w: u32, grid_unit: u32) -> (u32, u32) {
     let target_h = ((orig_h as f32 * scale / grid_unit as f32).round() as u32).max(1) * grid_unit;
     let target_w = ((orig_w as f32 * scale / grid_unit as f32).round() as u32).max(1) * grid_unit;
     (target_h, target_w)
+}
+
+fn target_size(orig_h: u32, orig_w: u32, grid_unit: u32) -> (u32, u32) {
+    let min_dim: u32 = std::env::var("ATLAS_VISION_MIN_DIM")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_MIN_DIM);
+    let max_dim = resolve_max_dim(std::env::var("ATLAS_VISION_MAX_DIM").ok().as_deref());
+    target_size_with_bounds(orig_h, orig_w, grid_unit, min_dim, max_dim)
 }
 
 /// Preprocess a single base64-encoded image for the Qwen3-VL encoder.
@@ -263,6 +281,19 @@ mod tests {
             h.max(w) >= 480,
             "expected longer side >= 480, got h={h} w={w}"
         );
+        assert_eq!(h % 32, 0);
+        assert_eq!(w % 32, 0);
+    }
+
+    #[test]
+    fn resolve_max_dim_clamps_and_falls_back_to_default() {
+        assert_eq!(resolve_max_dim(None), MAX_DIM);
+        assert_eq!(resolve_max_dim(Some("bad")), MAX_DIM);
+        assert_eq!(resolve_max_dim(Some("100")), MAX_DIM);
+        assert_eq!(resolve_max_dim(Some("4096")), MAX_DIM);
+        assert_eq!(resolve_max_dim(Some("896")), 896);
+        let (h, w) = target_size_with_bounds(2000, 3000, 32, DEFAULT_MIN_DIM, 896);
+        assert!(h.max(w) <= 896);
         assert_eq!(h % 32, 0);
         assert_eq!(w % 32, 0);
     }

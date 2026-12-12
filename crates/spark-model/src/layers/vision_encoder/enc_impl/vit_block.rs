@@ -46,45 +46,70 @@ impl VisionEncoder {
             .arg_u32(h)
             .arg_f32(1e-6)
             .launch(stream)?;
-        // 3. QKV GEMM → buf_wide
-        KernelLaunch::new(gpu, self.k_gemm)
-            .grid([div_ceil(qkv_n, 32), div_ceil(p32, 32), 1])
-            .block([32, 32, 1])
-            .arg_ptr(self.buf_h1)
-            .arg_ptr(blk.qkv_w)
-            .arg_ptr(blk.qkv_b)
-            .arg_ptr(self.buf_wide)
-            .arg_u32(p32)
-            .arg_u32(qkv_n)
-            .arg_u32(h)
-            .launch(stream)?;
-        // 4. Attention with 2D rotary pos emb applied inline to Q/K
-        //    (blockDim=32 for correct warp reduction; rope buffers already
-        //    uploaded once per image by `build_rope_cossin`).
-        KernelLaunch::new(gpu, self.k_attn)
-            .grid([p32, self.num_heads as u32, 1])
-            .block([32, 1, 1])
-            .shared_mem(sm_bytes as u32)
-            .arg_ptr(self.buf_wide)
-            .arg_ptr(self.buf_h1)
-            .arg_ptr(self.buf_rope_cos)
-            .arg_ptr(self.buf_rope_sin)
-            .arg_u32(p32)
-            .arg_u32(self.num_heads as u32)
-            .arg_u32(self.head_dim as u32)
-            .launch(stream)?;
+        // 3. QKV GEMM → buf_wide (cuBLASLt BF16 Tensor Core)
+        self.gemm_bias(
+            self.buf_h1,
+            blk.qkv_w,
+            blk.qkv_b,
+            self.buf_wide,
+            p32,
+            qkv_n,
+            h,
+            gpu,
+            stream,
+        )?;
+        // 4. Attention with 2D rotary pos emb
+        let legacy_attn = std::env::var("ATLAS_VISION_LEGACY_ATTN").ok().as_deref() == Some("1");
+        if !legacy_attn
+            && self.head_dim <= 96
+            && self.head_dim.is_multiple_of(2)
+            && let (Some(k_rope_qk), Some(k_attn_tiled)) = (self.k_rope_qk, self.k_attn_tiled)
+        {
+            KernelLaunch::new(gpu, k_rope_qk)
+                .grid([p32, self.num_heads as u32, 1])
+                .block([64, 1, 1])
+                .arg_ptr(self.buf_wide)
+                .arg_ptr(self.buf_rope_cos)
+                .arg_ptr(self.buf_rope_sin)
+                .arg_u32(p32)
+                .arg_u32(self.num_heads as u32)
+                .arg_u32(self.head_dim as u32)
+                .launch(stream)?;
+            KernelLaunch::new(gpu, k_attn_tiled)
+                .grid([div_ceil(p32, 8), self.num_heads as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(self.buf_wide)
+                .arg_ptr(self.buf_h1)
+                .arg_u32(p32)
+                .arg_u32(self.num_heads as u32)
+                .arg_u32(self.head_dim as u32)
+                .launch(stream)?;
+        } else {
+            KernelLaunch::new(gpu, self.k_attn)
+                .grid([p32, self.num_heads as u32, 1])
+                .block([32, 1, 1])
+                .shared_mem(sm_bytes as u32)
+                .arg_ptr(self.buf_wide)
+                .arg_ptr(self.buf_h1)
+                .arg_ptr(self.buf_rope_cos)
+                .arg_ptr(self.buf_rope_sin)
+                .arg_u32(p32)
+                .arg_u32(self.num_heads as u32)
+                .arg_u32(self.head_dim as u32)
+                .launch(stream)?;
+        }
         // 5. proj GEMM → buf_wide (reuse)
-        KernelLaunch::new(gpu, self.k_gemm)
-            .grid([div_ceil(h, 32), div_ceil(p32, 32), 1])
-            .block([32, 32, 1])
-            .arg_ptr(self.buf_h1)
-            .arg_ptr(blk.proj_w)
-            .arg_ptr(blk.proj_b)
-            .arg_ptr(self.buf_wide)
-            .arg_u32(p32)
-            .arg_u32(h)
-            .arg_u32(h)
-            .launch(stream)?;
+        self.gemm_bias(
+            self.buf_h1,
+            blk.proj_w,
+            blk.proj_b,
+            self.buf_wide,
+            p32,
+            h,
+            h,
+            gpu,
+            stream,
+        )?;
         // 6. residual add: buf_wide += buf_h2
         KernelLaunch::new(gpu, self.k_add)
             .grid([div_ceil(n_h as u32, 256), 1, 1])
@@ -123,17 +148,17 @@ impl VisionEncoder {
             .arg_f32(1e-6)
             .launch(stream)?;
         // 10. fc1 GEMM → buf_wide
-        KernelLaunch::new(gpu, self.k_gemm)
-            .grid([div_ceil(inter, 32), div_ceil(p32, 32), 1])
-            .block([32, 32, 1])
-            .arg_ptr(self.buf_h1)
-            .arg_ptr(blk.fc1_w)
-            .arg_ptr(blk.fc1_b)
-            .arg_ptr(self.buf_wide)
-            .arg_u32(p32)
-            .arg_u32(inter)
-            .arg_u32(h)
-            .launch(stream)?;
+        self.gemm_bias(
+            self.buf_h1,
+            blk.fc1_w,
+            blk.fc1_b,
+            self.buf_wide,
+            p32,
+            inter,
+            h,
+            gpu,
+            stream,
+        )?;
         // 11. GELU in-place on buf_wide
         KernelLaunch::new(gpu, self.k_gelu)
             .grid([div_ceil(p32 * inter, 256), 1, 1])
@@ -142,17 +167,17 @@ impl VisionEncoder {
             .arg_u32(p32 * inter)
             .launch(stream)?;
         // 12. fc2 GEMM → buf_h1 (overwrites normed hidden, OK — normed already consumed by fc1)
-        KernelLaunch::new(gpu, self.k_gemm)
-            .grid([div_ceil(h, 32), div_ceil(p32, 32), 1])
-            .block([32, 32, 1])
-            .arg_ptr(self.buf_wide)
-            .arg_ptr(blk.fc2_w)
-            .arg_ptr(blk.fc2_b)
-            .arg_ptr(self.buf_h1)
-            .arg_u32(p32)
-            .arg_u32(h)
-            .arg_u32(inter)
-            .launch(stream)?;
+        self.gemm_bias(
+            self.buf_wide,
+            blk.fc2_w,
+            blk.fc2_b,
+            self.buf_h1,
+            p32,
+            h,
+            inter,
+            gpu,
+            stream,
+        )?;
         // 13. residual add: buf_h1 += buf_h2
         KernelLaunch::new(gpu, self.k_add)
             .grid([div_ceil(n_h as u32, 256), 1, 1])
