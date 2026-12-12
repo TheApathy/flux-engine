@@ -153,6 +153,18 @@ pub fn detect_quant_format(config: &ModelConfig, store: &WeightStore) -> Box<dyn
                 );
                 return Box::new(Fp8BlockScaledFormat::new(ignore));
             }
+            "qtip" => {
+                if store.names().any(|k| k.ends_with(".weight_scale_inv")) {
+                    tracing::info!(
+                        "QuantFormat: qtip (native Hadamard-64 routed MoE + FP8 non-routed)"
+                    );
+                    return Box::new(Fp8BlockScaledFormat::new(ignore));
+                }
+                tracing::info!(
+                    "QuantFormat: qtip (native Hadamard-64 routed MoE + BF16 non-routed)"
+                );
+                return Box::new(Bf16RawFormat::new(ignore));
+            }
             other if !other.is_empty() => {
                 tracing::warn!(
                     "QuantFormat: config declares unrecognized quant_method={other:?}; \

@@ -45,6 +45,28 @@ pub(crate) const QTIP_DECODE_ONLY_ENV: &str = "ATLAS_QWEN4_QTIP_DECODE_ONLY";
 pub(crate) const QTIP_W13_FILENAME: &str = "q4_qtip_w13_optA_tp1.bin";
 /// Canonical W2 (`down_proj`) sidecar filename inside `ATLAS_QWEN4_QTIP_MOE_DIR`.
 pub(crate) const QTIP_W2_FILENAME: &str = "q4_qtip_w2_353b_tp1.bin";
+/// Native safetensors tensor name for the 1-KB `HYB-2048` `__half2` LUT (`[1024]` `U8`).
+pub(crate) const QTIP_LUT_TENSOR_NAME: &str = "qtip.hyb2048_lut";
+/// Per-layer native safetensors tensor name for routed `W13_q` (`U8`).
+#[must_use]
+pub(crate) fn qtip_w13_q_tensor_name(layer_prefix: &str) -> String {
+    format!("{layer_prefix}.mlp.experts.qtip_w13_q")
+}
+/// Per-layer native safetensors tensor name for routed `W13_rs` (`U8`, raw IEEE-754 fp16).
+#[must_use]
+pub(crate) fn qtip_w13_rs_tensor_name(layer_prefix: &str) -> String {
+    format!("{layer_prefix}.mlp.experts.qtip_w13_rs")
+}
+/// Per-layer native safetensors tensor name for routed `W2_q` (`U8`).
+#[must_use]
+pub(crate) fn qtip_w2_q_tensor_name(layer_prefix: &str) -> String {
+    format!("{layer_prefix}.mlp.experts.qtip_w2_q")
+}
+/// Per-layer native safetensors tensor name for routed `W2_rs` (`U8`, raw IEEE-754 fp16).
+#[must_use]
+pub(crate) fn qtip_w2_rs_tensor_name(layer_prefix: &str) -> String {
+    format!("{layer_prefix}.mlp.experts.qtip_w2_rs")
+}
 
 /// Canonical `Qwen4-35B-A3B` routed MoE dimensions.
 pub(crate) const QTIP_QWEN4_HIDDEN: usize = 2048;
@@ -369,6 +391,48 @@ pub(crate) fn qtip_w2_routed_rs_bytes(num_experts: usize, hidden: usize) -> Resu
         .context("QTIP W2_rs byte count overflow")
 }
 
+/// Infers `bits_x2` (`4..=8`) from a routed `W13_q` byte count and validates exact divisibility.
+///
+/// # Errors
+///
+/// Returns an error if geometry is invalid or `byte_len` does not match any supported `bits_x2`.
+pub(crate) fn qtip_infer_bits_x2_from_w13_bytes(
+    num_experts: usize,
+    hidden: usize,
+    inter: usize,
+    byte_len: usize,
+) -> Result<u32> {
+    let unit = qtip_w13_routed_q_bytes(num_experts, hidden, inter, 4)? / 4;
+    ensure!(
+        unit > 0 && byte_len.is_multiple_of(unit),
+        "QTIP W13_q byte_len={byte_len} is not a multiple of unit={unit}"
+    );
+    let bits_x2 = u32::try_from(byte_len / unit).context("QTIP W13_q bits_x2 overflow")?;
+    let _ = bits_x2_table_index(bits_x2)?;
+    Ok(bits_x2)
+}
+
+/// Infers `bits_x2` (`4..=8`) from a routed `W2_q` byte count and validates exact divisibility.
+///
+/// # Errors
+///
+/// Returns an error if geometry is invalid or `byte_len` does not match any supported `bits_x2`.
+pub(crate) fn qtip_infer_bits_x2_from_w2_bytes(
+    num_experts: usize,
+    hidden: usize,
+    inter: usize,
+    byte_len: usize,
+) -> Result<u32> {
+    let unit = qtip_w2_routed_q_bytes(num_experts, hidden, inter, 4)? / 4;
+    ensure!(
+        unit > 0 && byte_len.is_multiple_of(unit),
+        "QTIP W2_q byte_len={byte_len} is not a multiple of unit={unit}"
+    );
+    let bits_x2 = u32::try_from(byte_len / unit).context("QTIP W2_q bits_x2 overflow")?;
+    let _ = bits_x2_table_index(bits_x2)?;
+    Ok(bits_x2)
+}
+
 #[inline]
 const fn align_up(offset: usize, align: usize) -> usize {
     let rem = offset % align;
@@ -531,6 +595,9 @@ pub(crate) struct QtipQwen4RoutedExperts {
     pub(crate) w2_q: DevicePtr,
     pub(crate) w2_rs: DevicePtr,
     pub(crate) total_device_bytes: usize,
+    /// When `true`, no base FP8/NVFP4 routed experts are resident for this layer, so
+    /// QTIP handles prefill (`M > 64`) unconditionally even if `ATLAS_QWEN4_QTIP_DECODE_ONLY=1`.
+    pub(crate) standalone_prefill: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -830,6 +897,14 @@ pub(crate) fn lookup_qtip_layer(layer_key: DevicePtr) -> Option<Arc<QtipQwen4Rou
     layer_registry().read().get(&layer_key.0).cloned()
 }
 
+/// Returns `true` when at least one QTIP routed MoE layer (native safetensors or sidecar)
+/// has been attached in the current process.
+#[inline]
+#[must_use]
+pub(crate) fn qtip_any_attached() -> bool {
+    QTIP_ANY_ATTACHED.load(Ordering::Acquire)
+}
+
 impl MoeLayer {
     #[inline]
     fn qtip_layer_key(&self) -> DevicePtr {
@@ -860,14 +935,16 @@ impl MoeLayer {
     }
 
     /// Returns the attached QTIP routed experts for prefill dispatch (disabled when
-    /// `ATLAS_QWEN4_QTIP_DECODE_ONLY=1` routes prefill through native NVFP4 `W4A8`).
+    /// `ATLAS_QWEN4_QTIP_DECODE_ONLY=1` routes prefill through resident NVFP4/FP8 experts,
+    /// unless this layer is standalone QTIP with no base routed experts resident).
     #[inline]
     #[must_use]
     pub(crate) fn qtip_prefill(&self) -> Option<Arc<QtipQwen4RoutedExperts>> {
-        if qtip_decode_only_enabled() {
-            None
+        let experts = self.qtip_routed()?;
+        if experts.standalone_prefill || !qtip_decode_only_enabled() {
+            Some(experts)
         } else {
-            self.qtip_routed()
+            None
         }
     }
 
@@ -875,7 +952,7 @@ impl MoeLayer {
     #[inline]
     #[must_use]
     pub(crate) fn has_qtip_prefill(&self) -> bool {
-        !qtip_decode_only_enabled() && self.has_qtip_routed()
+        self.qtip_prefill().is_some()
     }
 
     /// Executes the shared expert for `rows` tokens into `shared_down_out`, supporting
@@ -1329,6 +1406,149 @@ impl MoeLayer {
         Ok(())
     }
 
+    /// Maximum single-shot QTIP prefill row count that fits both the pre-allocated QTIP
+    /// scratch slab and the shared `expert_gate_out` / `expert_down_out` prefill arenas.
+    #[must_use]
+    pub(crate) fn qtip_prefill_single_shot_cap(
+        &self,
+        qtip: &QtipQwen4RoutedExperts,
+        ctx: &ForwardContext,
+    ) -> usize {
+        let top_k = ctx.config.num_experts_per_tok.max(1);
+        let b_sizes = ctx.buffers.sizes();
+        let cap_inter = b_sizes.expert_gate_out / (top_k * qtip.inter_size * 2).max(1);
+        let cap_down = b_sizes.expert_down_out / (top_k * qtip.hidden_size * 2).max(1);
+        QTIP_QWEN4_MAX_PREFILL_ROWS
+            .min(cap_inter)
+            .min(cap_down)
+            .max(1)
+    }
+
+    /// Chunked prefill routed-MoE dispatch for arbitrary `rows` (`M > 8192`, e.g. `16K+`
+    /// wide prefill chunks) writing reduced `[rows, H]` BF16 routed output directly into
+    /// `output` in `<= cap`-row slices so `expert_down_out` and QTIP scratch never overflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if geometry mismatches or any kernel launch fails.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_qtip_prefill_chunked(
+        &self,
+        qtip: &QtipQwen4RoutedExperts,
+        input: DevicePtr,
+        indices_dev: DevicePtr,
+        weights_dev: DevicePtr,
+        output: DevicePtr,
+        rows: usize,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let rt = runtime_state_ready()?;
+        let h = ctx.config.hidden_size;
+        let inter = ctx.config.moe_intermediate_size;
+        let top_k = ctx.config.num_experts_per_tok;
+        ensure!(
+            h == qtip.hidden_size
+                && inter == qtip.inter_size
+                && ctx.config.num_experts == qtip.num_experts
+                && top_k == rt.geom.top_k,
+            "QTIP chunked prefill layer {} geometry mismatch",
+            qtip.layer_idx,
+        );
+        let cap = self
+            .qtip_prefill_single_shot_cap(qtip, ctx)
+            .min(rt.layout.max_rows);
+        ensure!(cap > 0, "QTIP chunked prefill arena capacity is zero");
+
+        let slot_out_bf16 = ctx.buffers.expert_down_out();
+        let inter_had_buf = ctx.buffers.expert_gate_out();
+        let mut off = 0usize;
+        while off < rows {
+            let chunk = (rows - off).min(cap);
+            let picks = chunk
+                .checked_mul(top_k)
+                .context("QTIP chunked prefill picks overflow")?;
+            let is_small_m = chunk <= QTIP_SMALL_M_MAX_ROWS;
+            let max_tiles = if is_small_m {
+                0i32
+            } else {
+                ((picks / QTIP_PF64_M_TILE) + qtip.num_experts) as i32
+            };
+            let zero_amax_picks = if is_small_m { picks as i32 } else { 0i32 };
+            let in_slice = input.offset(off * h * 2);
+            let idx_slice = indices_dev.offset(off * top_k * 4);
+            let wts_slice = weights_dev.offset(off * top_k * 4);
+            let out_slice = output.offset(off * h * 2);
+
+            KernelLaunch::new(ctx.gpu, rt.kernels.prerot_and_buckets)
+                .grid([(chunk + 1) as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(in_slice)
+                .arg_ptr(rt.x_had_h2())
+                .arg_ptr(rt.x_had_sc())
+                .arg_ptr(idx_slice)
+                .arg_ptr(wts_slice)
+                .arg_ptr(rt.active_exps())
+                .arg_ptr(rt.active_offsets())
+                .arg_ptr(rt.num_active())
+                .arg_ptr(rt.exp_counts())
+                .arg_ptr(rt.exp_toks())
+                .arg_ptr(rt.exp_slots())
+                .arg_ptr(rt.exp_wts())
+                .arg_ptr(if is_small_m {
+                    DevicePtr::NULL
+                } else {
+                    rt.pf_tiles()
+                })
+                .arg_ptr(if is_small_m {
+                    rt.inter_amax()
+                } else {
+                    DevicePtr::NULL
+                })
+                .arg_i32(chunk as i32)
+                .arg_i32(max_tiles)
+                .arg_i32(zero_amax_picks)
+                .launch(stream)?;
+
+            Self::launch_qtip_gemms(
+                qtip,
+                &rt,
+                rt.exp_toks(),
+                rt.exp_slots(),
+                rt.exp_wts(),
+                inter_had_buf,
+                slot_out_bf16,
+                chunk,
+                picks,
+                ctx.gpu,
+                stream,
+            )?;
+
+            KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
+                .grid([chunk as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(slot_out_bf16)
+                .arg_ptr(out_slice)
+                .arg_i32(chunk as i32)
+                .launch(stream)?;
+
+            off += chunk;
+        }
+
+        if !QTIP_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::info!(
+                "QWEN4_QTIP_PREFILL_ENGAGED layer={} rows={rows} mode=chunked_pf64_8w chunk_cap={cap} experts={} H={} I={} w13_bx2={} w2_bx2={}",
+                qtip.layer_idx,
+                qtip.num_experts,
+                qtip.hidden_size,
+                qtip.inter_size,
+                qtip.w13_bits_x2,
+                qtip.w2_bits_x2,
+            );
+        }
+        Ok(())
+    }
+
     /// Decode (`M = 1`) and verify (`M = 2..=256`) routed + shared MoE dispatch given
     /// router `indices_dev` (`[rows, top_k]` u32) and `weights_dev` (`[rows, top_k]` f32).
     ///
@@ -1712,6 +1932,20 @@ mod tests {
         assert!(bits_x2_table_index(3).is_err());
         assert_eq!(bits_x2_table_index(8).unwrap(), 4);
         assert!(bits_x2_table_index(9).is_err());
+        for b in 4..=8u32 {
+            let w13_b = qtip_w13_routed_q_bytes(256, 2048, 512, b).unwrap();
+            let w2_b = qtip_w2_routed_q_bytes(256, 2048, 512, b).unwrap();
+            assert_eq!(
+                qtip_infer_bits_x2_from_w13_bytes(256, 2048, 512, w13_b).unwrap(),
+                b
+            );
+            assert_eq!(
+                qtip_infer_bits_x2_from_w2_bytes(256, 2048, 512, w2_b).unwrap(),
+                b
+            );
+        }
+        assert!(qtip_infer_bits_x2_from_w13_bytes(256, 2048, 512, 12345).is_err());
+        assert!(qtip_infer_bits_x2_from_w2_bytes(256, 2048, 512, 0).is_err());
         assert!(qtip_w13_routed_q_bytes(0, 2048, 512, 6).is_err());
         assert!(qtip_w13_routed_q_bytes(256, 2000, 512, 6).is_err());
         assert!(qtip_w13_routed_q_bytes(256, 2048, 500, 6).is_err());

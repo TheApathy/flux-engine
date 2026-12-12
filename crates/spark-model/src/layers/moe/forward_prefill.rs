@@ -284,6 +284,14 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
+        super::dump::dump_moe_calib_input(
+            ctx.gpu,
+            stream,
+            input,
+            num_tokens,
+            ctx.config.hidden_size,
+            ctx.config.num_hidden_layers,
+        )?;
         // Small-batch optimization (M <= 16):
         // Bypass the 8-stage padding and launch overhead of grouped GEMM (~260 µs floor)
         // for single-token decode, speculative verify (2 <= M <= 16), and 1-token tail crops.
@@ -876,6 +884,81 @@ impl MoeLayer {
                 total_expanded,
                 stream,
             )?;
+        }
+
+        // Large standalone QTIP prefill chunks (`rows > single_shot_cap`, e.g. 16K wide chunks):
+        // execute routed QTIP in `<= cap`-row slices directly into `moe_output` so the shared
+        // `[picks, H]` `expert_down_out` arena never overflows, then blend `shared_down_out`.
+        if let Some(qtip) = self.qtip_prefill()
+            && num_tokens > self.qtip_prefill_single_shot_cap(&qtip, ctx)
+            && self.pre_expert_norm.is_none()
+        {
+            let output = ctx.buffers.moe_output();
+            let qtip_res = self.forward_qtip_prefill_chunked(
+                &qtip,
+                input,
+                indices_dev,
+                weights_dev,
+                output,
+                num_tokens,
+                ctx,
+                stream,
+            );
+            let join_res = shared_overlap_guard.join();
+            qtip_res?;
+            join_res?;
+            let _ = super::qwen4_compact_ops::take_gate_scalars(
+                input,
+                self.weights.shared_expert_gate.weight,
+                num_tokens,
+            );
+            let shared_down_out = ctx.buffers.attn_output();
+            let _ = crate::layers::qwen4_hyper::pending::take_shared_out_mxfp8(
+                shared_down_out,
+                num_tokens,
+            );
+            let is_ep_prefill =
+                ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
+            if has_shared && !is_ep_prefill {
+                if use_overlap {
+                    overlap_join_guard.join()?;
+                }
+                ops::moe_batched_blend(
+                    ctx.gpu,
+                    self.moe_batched_blend,
+                    output,
+                    shared_down_out,
+                    input,
+                    self.weights.shared_expert_gate.weight,
+                    h,
+                    n,
+                    stream,
+                )?;
+            }
+            if is_ep_prefill && let Some(comm) = ctx.comm {
+                if ctx.graph_capture {
+                    comm.all_reduce(output.0, num_tokens * h as usize * 2)?;
+                } else {
+                    comm.all_reduce_async(output.0, num_tokens * h as usize * 2, stream)?;
+                }
+                if has_shared {
+                    if use_overlap {
+                        overlap_join_guard.join()?;
+                    }
+                    ops::moe_batched_blend(
+                        ctx.gpu,
+                        self.moe_batched_blend,
+                        output,
+                        shared_down_out,
+                        input,
+                        self.weights.shared_expert_gate.weight,
+                        h,
+                        n,
+                        stream,
+                    )?;
+                }
+            }
+            return Ok(());
         }
 
         // 3. Sort tokens by expert → L2-optimized ordering.

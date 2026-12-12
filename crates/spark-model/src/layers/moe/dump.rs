@@ -22,6 +22,50 @@ pub fn enabled() -> bool {
     std::env::var("ATLAS_DUMP_EXPERT_IDS").ok().as_deref() == Some("1")
 }
 
+/// Opt-in MoE calibration input capture (`ATLAS_DUMP_MOE_CALIB_DIR=<dir>`).
+///
+/// When set and `num_tokens >= 32` (prefill batches only), appends the raw
+/// `[num_tokens, hidden_size]` BF16 post-norm MoE input tensor to
+/// `<dir>/layer-{layer_idx:02}.bf16` for offline Hessian / LDLQ quantization.
+/// Single `OnceLock` check when unset (zero hot-path overhead).
+pub fn dump_moe_calib_input(
+    gpu: &dyn GpuBackend,
+    stream: u64,
+    input: DevicePtr,
+    num_tokens: usize,
+    hidden_size: usize,
+    num_layers: usize,
+) -> Result<()> {
+    static CALIB_DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    static LAYER_COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let Some(dir) = CALIB_DIR
+        .get_or_init(|| {
+            std::env::var_os("ATLAS_DUMP_MOE_CALIB_DIR")
+                .filter(|v| !v.is_empty())
+                .map(std::path::PathBuf::from)
+        })
+        .as_ref()
+    else {
+        return Ok(());
+    };
+    if num_tokens < 32 || hidden_size == 0 || num_layers == 0 {
+        return Ok(());
+    }
+    let layer_idx = LAYER_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % num_layers;
+    std::fs::create_dir_all(dir)?;
+    gpu.synchronize(stream)?;
+    let mut host = vec![0u8; num_tokens * hidden_size * 2];
+    gpu.copy_d2h(input, &mut host)?;
+    use std::io::Write;
+    let out_p = dir.join(format!("layer-{layer_idx:02}.bf16"));
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(out_p)?;
+    f.write_all(&host)?;
+    Ok(())
+}
+
 /// Read a `[num_elements]` BF16 row at `ptr + offset_bytes` to a host
 /// `Vec<f32>` (converting BF16 → f32 via shift-left 16).
 fn read_bf16_row(

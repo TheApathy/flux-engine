@@ -21,11 +21,15 @@ use anyhow::{Context, Result, ensure};
 use atlas_core::config::ModelConfig;
 use parking_lot::Mutex;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use spark_runtime::weights::WeightStore;
 
 use crate::layers::moe::qtip_backend::{
-    QTIP_MAX_BITS_X2, QTIP_MIN_BITS_X2, QTIP_QWEN4_HAD_SIZE, QTIP_QWEN4_LAYERS, QtipMoeGeometry,
-    QtipQwen4RoutedExperts, ensure_qtip_runtime_ready, qtip_w2_file_path, qtip_w2_routed_q_bytes,
-    qtip_w2_routed_rs_bytes, qtip_w13_file_path, qtip_w13_routed_q_bytes, qtip_w13_routed_rs_bytes,
+    QTIP_LUT_TENSOR_NAME, QTIP_MAX_BITS_X2, QTIP_MIN_BITS_X2, QTIP_QWEN4_HAD_SIZE,
+    QTIP_QWEN4_LAYERS, QtipMoeGeometry, QtipQwen4RoutedExperts, ensure_qtip_runtime_ready,
+    qtip_infer_bits_x2_from_w2_bytes, qtip_infer_bits_x2_from_w13_bytes, qtip_w2_file_path,
+    qtip_w2_q_tensor_name, qtip_w2_routed_q_bytes, qtip_w2_routed_rs_bytes, qtip_w2_rs_tensor_name,
+    qtip_w13_file_path, qtip_w13_q_tensor_name, qtip_w13_routed_q_bytes, qtip_w13_routed_rs_bytes,
+    qtip_w13_rs_tensor_name,
 };
 
 /// Little-endian 8-byte magic `"Q36QTIP\x01"` matching `qtip_moe_loader.h::QTIP_MOE_MAGIC`.
@@ -606,6 +610,146 @@ pub(crate) fn load_qwen4_qtip_layer(
         w2_q,
         w2_rs,
         total_device_bytes,
+        standalone_prefill: false,
+    }))
+}
+
+/// Returns `true` when `store` carries native safetensors QTIP routed MoE tensors
+/// (`qtip.hyb2048_lut` + `{layer_prefix}.mlp.experts.qtip_{w13,w2}_{q,rs}`).
+#[must_use]
+pub(crate) fn has_native_qtip_layer(store: &WeightStore, layer_prefix: &str) -> bool {
+    store.contains(QTIP_LUT_TENSOR_NAME)
+        && store.contains(&qtip_w13_q_tensor_name(layer_prefix))
+        && store.contains(&qtip_w13_rs_tensor_name(layer_prefix))
+        && store.contains(&qtip_w2_q_tensor_name(layer_prefix))
+        && store.contains(&qtip_w2_rs_tensor_name(layer_prefix))
+}
+
+/// Loads one layer of native safetensors Hadamard-64 QTIP routed MoE experts directly
+/// from `WeightStore` resident GPU tensors (zero extra allocation, zero copy).
+///
+/// # Errors
+///
+/// Returns an error if the model geometry is unsupported, the 1-KB `HYB-2048` LUT or
+/// any per-layer QTIP tensor is missing or has an invalid byte length, or the QTIP CUDA
+/// runtime fails to initialize.
+pub(crate) fn load_qwen4_qtip_layer_from_store(
+    store: &WeightStore,
+    layer_prefix: &str,
+    layer_idx: usize,
+    config: &ModelConfig,
+    gpu: &dyn GpuBackend,
+    standalone_prefill: bool,
+) -> Result<Arc<QtipQwen4RoutedExperts>> {
+    let geom = QtipMoeGeometry::match_dims(
+        config.num_hidden_layers,
+        config.hidden_size,
+        config.moe_intermediate_size,
+        config.num_experts,
+    )
+    .with_context(|| {
+        format!(
+            "Native QTIP requires Qwen4-35B-A3B (L=40, H=2048, I=512, E=256) or \
+             Qwen3.8-Flash-Next (L=48, H=2560, I=640, E=512), \
+             got (L={}, H={}, I={}, E={})",
+            config.num_hidden_layers,
+            config.hidden_size,
+            config.moe_intermediate_size,
+            config.num_experts
+        )
+    })?;
+    ensure!(
+        config.num_experts_per_tok == geom.top_k,
+        "Native QTIP requires top_k={} for {:?}, got {}",
+        geom.top_k,
+        geom,
+        config.num_experts_per_tok
+    );
+    ensure!(
+        layer_idx < geom.num_layers,
+        "Native QTIP layer_idx={layer_idx} out of range (expected < {})",
+        geom.num_layers
+    );
+
+    let lut_t = store.get(QTIP_LUT_TENSOR_NAME)?;
+    let lut_byte_len = lut_t.num_elements() * lut_t.dtype.byte_size();
+    ensure!(
+        lut_byte_len == 1024,
+        "{QTIP_LUT_TENSOR_NAME} must be 1024 bytes (256 x u32), got {lut_byte_len}"
+    );
+    let mut lut_raw = [0u8; 1024];
+    gpu.copy_d2h(lut_t.ptr, &mut lut_raw)?;
+    let mut lut_hyb2048 = [0u32; QTIP_LUT_ENTRIES];
+    for (i, chunk) in lut_raw.chunks_exact(4).enumerate() {
+        lut_hyb2048[i] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    ensure_qtip_runtime_ready(
+        gpu,
+        geom.hidden,
+        geom.inter,
+        geom.num_routed,
+        geom.top_k,
+        &lut_hyb2048,
+    )?;
+
+    let w13_q_key = qtip_w13_q_tensor_name(layer_prefix);
+    let w13_rs_key = qtip_w13_rs_tensor_name(layer_prefix);
+    let w2_q_key = qtip_w2_q_tensor_name(layer_prefix);
+    let w2_rs_key = qtip_w2_rs_tensor_name(layer_prefix);
+
+    let w13_q_t = store.get(&w13_q_key)?;
+    let w13_rs_t = store.get(&w13_rs_key)?;
+    let w2_q_t = store.get(&w2_q_key)?;
+    let w2_rs_t = store.get(&w2_rs_key)?;
+
+    let w13_q_bytes = w13_q_t.num_elements() * w13_q_t.dtype.byte_size();
+    let w13_rs_bytes = w13_rs_t.num_elements() * w13_rs_t.dtype.byte_size();
+    let w2_q_bytes = w2_q_t.num_elements() * w2_q_t.dtype.byte_size();
+    let w2_rs_bytes = w2_rs_t.num_elements() * w2_rs_t.dtype.byte_size();
+
+    let w13_bits_x2 =
+        qtip_infer_bits_x2_from_w13_bytes(geom.num_routed, geom.hidden, geom.inter, w13_q_bytes)
+            .with_context(|| format!("invalid {w13_q_key} byte length"))?;
+    let w2_bits_x2 =
+        qtip_infer_bits_x2_from_w2_bytes(geom.num_routed, geom.hidden, geom.inter, w2_q_bytes)
+            .with_context(|| format!("invalid {w2_q_key} byte length"))?;
+
+    let expected_w13_rs = qtip_w13_routed_rs_bytes(geom.num_routed, geom.inter)?;
+    let expected_w2_rs = qtip_w2_routed_rs_bytes(geom.num_routed, geom.hidden)?;
+    ensure!(
+        w13_rs_bytes == expected_w13_rs,
+        "{w13_rs_key} byte length mismatch: got {w13_rs_bytes}, expected {expected_w13_rs}"
+    );
+    ensure!(
+        w2_rs_bytes == expected_w2_rs,
+        "{w2_rs_key} byte length mismatch: got {w2_rs_bytes}, expected {expected_w2_rs}"
+    );
+
+    let total_device_bytes = w13_q_bytes + w13_rs_bytes + w2_q_bytes + w2_rs_bytes;
+    tracing::info!(
+        "Layer {layer_idx:02}: attached native safetensors QTIP Had-64 routed MoE \
+         ({:.2} MiB, E={}, H={}, I={}, w13={:.1}b, w2={:.1}b, standalone_prefill={standalone_prefill})",
+        total_device_bytes as f64 / (1024.0 * 1024.0),
+        geom.num_routed,
+        geom.hidden,
+        geom.inter,
+        f64::from(w13_bits_x2) * 0.5,
+        f64::from(w2_bits_x2) * 0.5,
+    );
+
+    Ok(Arc::new(QtipQwen4RoutedExperts {
+        layer_idx,
+        num_experts: geom.num_routed,
+        hidden_size: geom.hidden,
+        inter_size: geom.inter,
+        w13_bits_x2,
+        w2_bits_x2,
+        w13_q: w13_q_t.ptr,
+        w13_rs: w13_rs_t.ptr,
+        w2_q: w2_q_t.ptr,
+        w2_rs: w2_rs_t.ptr,
+        total_device_bytes,
+        standalone_prefill,
     }))
 }
 

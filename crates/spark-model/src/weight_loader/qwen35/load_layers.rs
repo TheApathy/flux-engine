@@ -197,11 +197,14 @@ pub(super) fn load_layers(
     } else {
         None
     };
+    let has_native_qtip = config.is_qwen4_exp()
+        && config.weight_prefix != "mtp"
+        && qtip_moe_dir.is_none()
+        && qtip_moe::has_native_qtip_layer(store, &config.layer_prefix(0));
     anyhow::ensure!(
-        !(fq4_moe_dir.is_some() && qtip_moe_dir.is_some()),
-        "cannot enable both {} and {} simultaneously",
+        !(fq4_moe_dir.is_some() && (qtip_moe_dir.is_some() || has_native_qtip)),
+        "cannot enable both {} and QTIP routed MoE simultaneously",
         crate::layers::moe::fq4_backend::FQ4_MOE_DIR_ENV,
-        crate::layers::moe::qtip_backend::QTIP_MOE_DIR_ENV,
     );
     if let Some(ref dir) = fq4_moe_dir {
         tracing::info!(
@@ -210,7 +213,7 @@ pub(super) fn load_layers(
             dir.display(),
         );
     }
-    let qtip_skip_mask = if qtip_moe_dir.is_some() {
+    let qtip_skip_mask = if qtip_moe_dir.is_some() || has_native_qtip {
         crate::layers::moe::qtip_backend::qtip_skip_layers_mask_from_env()?
     } else {
         0
@@ -228,6 +231,11 @@ pub(super) fn load_layers(
             "QWEN4_QTIP_MOE_SIDECAR enabled via {}: {} (nvfp4_skip_layers={})",
             crate::layers::moe::qtip_backend::QTIP_MOE_DIR_ENV,
             dir.display(),
+            qtip_skip_mask.count_ones(),
+        );
+    } else if has_native_qtip {
+        tracing::info!(
+            "QWEN4_QTIP_MOE_NATIVE detected in safetensors checkpoint (skip_layers={})",
             qtip_skip_mask.count_ones(),
         );
     }
@@ -265,9 +273,18 @@ pub(super) fn load_layers(
         let use_fq4_layer = fq4_moe_dir.as_ref().is_some_and(|dir| {
             crate::layers::moe::fq4_backend::fq4_layer_file_path(dir, i).is_file()
         });
-        let qtip_decode_only = crate::layers::moe::qtip_backend::qtip_decode_only_enabled();
-        let use_qtip_layer =
+        let qtip_decode_only_env = crate::layers::moe::qtip_backend::qtip_decode_only_enabled();
+        let use_sidecar_qtip_layer =
             qtip_moe_dir.is_some() && (i >= 64 || (qtip_skip_mask & (1u64 << i)) == 0);
+        let use_native_qtip_layer = has_native_qtip
+            && qtip_moe::has_native_qtip_layer(store, &lp)
+            && (i >= 64 || (qtip_skip_mask & (1u64 << i)) == 0);
+        let use_qtip_layer = use_sidecar_qtip_layer || use_native_qtip_layer;
+        let has_base_routed_experts = store
+            .contains(&format!("{lp}.mlp.experts.0.gate_proj.weight"))
+            || store.contains(&format!("{lp}.mlp.experts.0.gate_proj.weight_packed"))
+            || store.contains(&format!("{lp}.mlp.experts.gate_up_proj"));
+        let qtip_decode_only = qtip_decode_only_env && has_base_routed_experts;
         let use_native_fp8_experts = native_fp8
             && !force_nvfp4_moe
             && !use_fq4_layer
@@ -283,6 +300,10 @@ pub(super) fn load_layers(
                 };
                 tracing::info!(
                     "Layer {i:02}: dual-resident {prefill_kind} prefill + QTIP Had-64 decode/verify active"
+                );
+            } else if use_native_qtip_layer {
+                tracing::info!(
+                    "Layer {i:02}: native safetensors QTIP Had-64 routed MoE active (prefill + decode)"
                 );
             } else {
                 tracing::info!(
@@ -445,7 +466,22 @@ pub(super) fn load_layers(
                 .attach_fq4_routed(fq4_experts)
                 .with_context(|| format!("Layer {i}: failed to attach Qwen4 FQ4 routed experts"))?;
         }
-        if use_qtip_layer && let Some(ref dir) = qtip_moe_dir {
+        if use_native_qtip_layer {
+            let qtip_experts = qtip_moe::load_qwen4_qtip_layer_from_store(
+                store,
+                &lp,
+                i,
+                config,
+                gpu,
+                !qtip_decode_only,
+            )
+            .with_context(|| format!("Layer {i}: failed to load native safetensors QTIP MoE"))?;
+            moe_layer
+                .attach_qtip_routed(qtip_experts)
+                .with_context(|| {
+                    format!("Layer {i}: failed to attach native safetensors QTIP routed experts")
+                })?;
+        } else if use_sidecar_qtip_layer && let Some(ref dir) = qtip_moe_dir {
             let qtip_experts = qtip_moe::load_qwen4_qtip_layer(dir, i, config, gpu)
                 .with_context(|| format!("Layer {i}: failed to load Qwen4 QTIP sidecar MoE"))?;
             moe_layer

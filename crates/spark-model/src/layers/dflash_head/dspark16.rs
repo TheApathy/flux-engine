@@ -262,7 +262,8 @@ pub(super) fn dspark16_select_conf_k(probs: &[f32], gamma_eff: usize) -> usize {
     if gamma_eff <= 3 || probs.len() < gamma_eff {
         return gamma_eff;
     }
-    let is_qtip = crate::layers::moe::qtip_backend::qtip_moe_dir_from_env().is_some();
+    let is_qtip = crate::layers::moe::qtip_backend::qtip_any_attached()
+        || crate::layers::moe::qtip_backend::qtip_moe_dir_from_env().is_some();
     // Measured GB10 verify + DSpark16 1-pass drafter step latencies (ms) for M = 0..=16.
     const COST_QTIP: [f64; 17] = [
         18.0, 18.0, 18.0, 18.4, 19.0, 19.5, 20.1, 20.7, 21.3, 22.4, 23.0, 23.6, 24.2, 24.8, 25.4,

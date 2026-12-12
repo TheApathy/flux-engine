@@ -54,6 +54,14 @@ pub fn detect_nvfp4_variant(
             "fp8" => {
                 return Nvfp4Variant::Fp8Dequanted;
             }
+            "qtip" => {
+                // Standalone QTIP checkpoints keep non-routed projections (QSA, GDN,
+                // router, shared expert, PLE) in BF16 unless FP8 block scales are present.
+                if store.names().any(|k| k.ends_with(".weight_scale_inv")) {
+                    return Nvfp4Variant::Fp8Dequanted;
+                }
+                return Nvfp4Variant::Bf16Raw;
+            }
             other => {
                 // Unrecognized or unspecified quantization method — fall through to
                 // tensor-name heuristic detection.

@@ -68,7 +68,7 @@ fn check_quant_method(config: &ModelConfig) -> Result<()> {
     if qc.quant_method.is_empty() {
         return Ok(());
     }
-    const KNOWN_METHODS: &[&str] = &["compressed-tensors", "modelopt", "fp8"];
+    const KNOWN_METHODS: &[&str] = &["compressed-tensors", "modelopt", "fp8", "qtip"];
     if !KNOWN_METHODS.contains(&qc.quant_method.as_str()) {
         bail!(
             "Pre-flight: checkpoint declares quant_method={:?} which Flux Engine doesn't \
@@ -204,6 +204,13 @@ fn check_expert_count(store: &WeightStore, config: &ModelConfig) -> Result<()> {
         max_expert = Some(max_expert.map_or(idx, |m| m.max(idx)));
     }
     let Some(max_idx) = max_expert else {
+        if store.contains(crate::layers::moe::qtip_backend::QTIP_LUT_TENSOR_NAME) {
+            tracing::info!(
+                "Pre-flight: native safetensors QTIP routed MoE detected (packed per-layer tensors for {} experts)",
+                config.num_experts,
+            );
+            return Ok(());
+        }
         // Config says we're MoE but no expert tensors exist at all —
         // EP=2 may have sharded them all onto another rank, which is
         // legitimate. Warn rather than fail.
