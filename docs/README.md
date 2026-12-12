@@ -10,6 +10,7 @@ Architecture guides, operator runbooks, kernel profiles, and per-model performan
 
 | Document | Purpose |
 |---|---|
+| [`SUPPORTED_FORMATS_AND_QUANTS.md`](SUPPORTED_FORMATS_AND_QUANTS.md) | **Supported Checkpoints, Quant Formats, Options & Expected Performance**: complete guide to `BF16`, `FP8`, `MXFP8`, `NVFP4`, native `QTIP` (`2.0–5.0 bpw`), `FQ4`, `EXL3`, BF16-dense serving, and verified prefill/decode/KL tables. |
 | [`verification/`](verification/README.md) | **Benchmark Methodology & Verification**: [`BENCHMARK_VERIFICATION.md`](verification/BENCHMARK_VERIFICATION.md) — roofline physics, prefix-cache controls, speculative-decode token accounting, and quality-gate proofs. |
 | [`API.md`](API.md) | Verified HTTP API & compatibility matrix (`OpenAI` `/v1/chat/completions` & `/v1/responses`, `Anthropic` `/v1/messages`, `Ollama` discovery, auth, CORS, `xgrammar`, telemetry). |
 | [`CLAUDE_CODE.md`](CLAUDE_CODE.md) | Connecting Claude Code, OpenCode, Cursor, Continue, Cline, and OpenAI/Anthropic SDKs directly to Flux Engine. |
