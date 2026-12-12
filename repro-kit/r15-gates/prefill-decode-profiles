@@ -47,7 +47,7 @@ MEASUREMENT_CONTRACT = {
     # re-pinned after OSS cleanup (SPDX headers, rustfmt, doc/comment scrub);
     # completions timing and CLI measurement flags are unchanged.
     "completions_source_sha256": "bc91e870cf4124ec0c6496d4a9019766fb637a452a958355ac04e2fba4cab54e",
-    "cli_source_sha256": "0e50410aa0557b97c0363192b01af0c370ba53e22d33952dbaf1b101c77a5153",
+    "cli_source_sha256": "cbd1295083254e6d406be88192e75f95f66d54e9275fb25d96f11184105ff926",
 }
 PROVENANCE_KEYS = (
     "source_revision", "source_tree", "source_bundle_manifest_sha256",

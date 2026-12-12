@@ -152,7 +152,7 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
                 "crates/spark-server/src/cli.rs",
                 # cli.rs re-pinned after CLI flag updates; thinking-budget
                 # flags and measurement paths unchanged.
-                "0e50410aa0557b97c0363192b01af0c370ba53e22d33952dbaf1b101c77a5153",
+                "cbd1295083254e6d406be88192e75f95f66d54e9275fb25d96f11184105ff926",
             ),
             (
                 "crates/spark-server/src/api/completions.rs",
