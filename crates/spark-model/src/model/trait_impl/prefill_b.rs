@@ -815,7 +815,8 @@ impl TransformerModel {
                 && proc_count >= 2
                 && proc_start.is_multiple_of(bs)
                 && effective_seq_len_start == proc_start
-                && crate::layers::qwen4_prefill_moe::exact_chunk_window_admitted(
+                && (proc_count.is_multiple_of(16) || is_last_chunk)
+                && crate::layers::qwen4_prefill_moe::marconi_fast_cont_window_admitted(
                     proc_count, proc_start,
                 )?
         } else {
@@ -848,6 +849,11 @@ impl TransformerModel {
                 );
             }
         }
+        let _marconi_fast_cont_window = marconi_fast_cont_admitted.then(|| {
+            crate::layers::qwen4_prefill_moe::MarconiFastContWindowGuard::enter(
+                proc_count, proc_start,
+            )
+        });
         let _prefix_hit_suppressed =
             (seq_used_marconi_skip && self.config.is_qwen4_exp() && !marconi_fast_cont_admitted)
                 .then(crate::layers::qwen4_prefill_moe::attn16::suppress_family);
