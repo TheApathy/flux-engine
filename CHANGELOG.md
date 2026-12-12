@@ -4,6 +4,29 @@
 
 ---
 
+## [v1.3.4] — 2026-12-12 (Merged `#1` SparkModelBench `Qwen4-35B-A3B` `97.5` & `Qwen3.8-27B` `91.3`, Zero-Flag `v1.3.3` Recipes, `Qwen3.8-27B` Logprobs-Only FP8 + Dense QTIP FFN, `Qwen3.8-Flash-Next` QTIP MoE + `H=2560` Tiered 1-Bit/BF16 LM-Head, Mixed-Bit Trellis & KL Allocator, Host-RAM KV Tier, `ATLAS_TP_FP8_WIRE=1`, & `flux-bench card`)
+
+- **SparkModelBench `tp1-128gb` `#1` Results & Zero-Flag Recipes (`crates/spark-server/src/recipe/builtin/`, `recipes/`, `repro-kit/flux-autodetect`):**
+  - Merged **`#1` on `Qwen4-35B-A3B`** (`qwen4-35b-a3b-theapathy-flux-v133`, score **`97.5`**, PR #73) and **`#1` on `Qwen3.8-27B`** (`qwen38-27b-theapathy-flux-v133`, score **`91.3`**, PR #77) on `1× NVIDIA DGX Spark (GB10)`.
+  - Promoted zero-flag built-in serving recipes for `Qwen3.8-27B` ([`qwen3.8-27b-dflash2-v133-local.yaml`](crates/spark-server/src/recipe/builtin/qwen3.8-27b-dflash2-v133-local.yaml), [`flux-qwen38-27b-dflash2-v133.env`](recipes/flux-qwen38-27b-dflash2-v133.env)) and `Qwen3.8-Flash-Next` ([`qwen3.8-flash-next-v133-local.yaml`](crates/spark-server/src/recipe/builtin/qwen3.8-flash-next-v133-local.yaml), [`flux-qwen38-flash-next-v133.env`](recipes/flux-qwen38-flash-next-v133.env)) with `flux-autodetect` mode wiring and automated mirror-parity tests.
+- **`Qwen3.8-27B` Logprobs-Only FP8 Calibration & Dense QTIP FFN Sidecar (`crates/spark-model/src/layers/dense_ffn/qtip_sidecar.rs`, `kernels/gb10/qwen3.8-27b/nvfp4/qwen38_27b_dense_qtip_ffn.cu`):**
+  - Added **`ATLAS_TENSOR_FP8_LOGPROBS_ONLY=1`**, keeping BF16 precision on `echo` / logprob scoring passes while retaining full FP8 tensor throughput on generation prefill. Live GB10 validation on `Qwen3.8-27B` improved fidelity NLL from `1.37325 / 0.63891` (`0.95819` overall) to **`1.36119 / 0.62748` (`0.94649` overall)** with `0` non-finite outputs across `55,671` tokens and zero cold-prefill regression (`1,986 / 1,781 / 1,549 / 1,210 tok/s`).
+  - Added `ATLAS_DENSE_FFN_QTIP_DIR` support with an `sm_121a` dense Hadamard-64 QTIP FFN kernel (`qwen38_27b_dense_qtip_ffn.cu`) and validated binary sidecar header/loader (`qtip_sidecar.rs`).
+- **Full `Qwen3.8-Flash-Next` (`48L, H=2560, I=640, E=512, top_k=10`) Tiered 1-Bit/BF16 LM-Head & QTIP MoE Support:**
+  - Added `H=2560` tiered 1-bit/BF16 LM-head CUDA kernel and runtime ([`qwen4_lm_head_1bit.cu`](kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4_lm_head_1bit.cu), `qwen4_lm_head_1bit.rs`) with 64-layer skip-mask support (`QTIP_MAX_LAYERS = 64`).
+  - Added `Qwen3.8-Flash-Next` QTIP MoE CUDA kernel ([`qwen4_qtip_moe.cu`](kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4_qtip_moe.cu), `sm_121a` AOT-verified) and generalized `QtipMoeGeometry`, `qtip_backend.rs`, and `qtip_moe.rs` to serve both 40-layer `Qwen4-35B-A3B` (2048-byte header) and 48-layer `Qwen3.8-Flash-Next` (2240-byte header) cleanly.
+- **Unified Mixed-Bit Trellis & KL Bit-Budget Allocator (`crates/atlas-quant/src/{trellis.rs,bit_budget.rs}`):**
+  - Implemented unified `k2` / `k3` / `k4` Hadamard-64 trellis quantization (`TrellisTileConfig`, `quantize_matrix_trellis`, `dequantize_matrix_trellis`) and a greedy marginal-KL-per-byte bit-budget allocator (`allocate_layer_bits`) for mixed-precision MoE/dense sidecars.
+- **Host-RAM KV Spill Tier (`crates/spark-storage/src/host_ram.rs`, `ATLAS_KV_HOST_TIER_GB`):**
+  - Added `HostRamSwapBackend` and `TieredSwapBackend` (hot pinned host RAM tier spilling cold KV blocks to NVMe) wired to `ATLAS_KV_HOST_TIER_GB` for high-concurrency and long-context prefix reuse.
+- **FP8 TP All-Reduce Wire Transport (`ATLAS_TP_FP8_WIRE=1`, `kernels/gb10/common/fp8_wire_allreduce.cu`, `crates/spark-comm/src/fp8_wire.rs`):**
+  - Added optional E4M3 FP8 activation compression (`fp8_wire_pack_bf16_to_e4m3`, `fp8_wire_unpack_e4m3_to_bf16`) on the NCCL tensor-parallel all-reduce path to halve inter-GPU activation wire traffic on multi-node PCIe / RoCE links.
+- **Native `flux-bench card` & Automated CI Pin Sync (`repro-kit/flux-bench`, `repro-kit/scripts/sync_ci_pins.py`):**
+  - Added `flux-bench card` rendering ANSI terminal summaries and shareable PNG benchmark cards directly from `lil-bench` and SparkModelBench v2 (`lanes`) JSON outputs.
+  - Added `repro-kit/scripts/sync_ci_pins.py --check/--write` to verify and synchronize all 16 chained source-authority SHA-256 contract pins in one command.
+
+---
+
 ## [v1.3.0] — 2026-12-06 (`Weaver` `M<=16` `DFlash2` Tree Speculation, `D4S4` `2.125 bpw` PLE Compression, CUDA VMM `SparseGpuBuffer` KV Pool, Typed Kernel Codegen + `Slang` / `Metal 4`, `BlockAttnRes`, & Zero-Decode `/v1/decisions` + `Pi` Extension)
 
 - **`DFlash2` + `Weaver` Dynamic Multi-Branch Tree Speculation (`GDN_MAX_TREE_SIZE = 16`, `crates/spark-model/src/layers/dflash_head/weaver_tree.rs`):**
