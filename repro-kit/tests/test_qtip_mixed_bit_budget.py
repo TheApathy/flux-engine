@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import py_compile
+import random
 import shutil
 import subprocess
 import sys
@@ -13,7 +14,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - stdlib-only offline CI runners
+    np = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -320,25 +324,41 @@ class TestQtipBitPackingMath(unittest.TestCase):
 
     def test_lsb_bitpack_and_trellis_window_recurrence(self):
         """Verify packed bitstream yields exact 16-bit windows expected by `qwen4_qtip_moe.cu`."""
-        rng = np.random.default_rng(12345)
+        py_rng = random.Random(12345)
         for bx2 in (4, 5, 6, 7, 8, 10):
             with self.subTest(bits_x2=bx2):
                 s_bits = 16 - bx2
-                syms = rng.integers(0, 1 << bx2, size=(8, 128), dtype=np.uint32)
-                packed = qq.pack_tile_symbols_np(syms, bx2)
-                self.assertEqual(packed.shape, (8, 16 * bx2))
-                wins = qq.extract_tile_windows_np(packed, bx2)
-                self.assertEqual(wins.shape, (8, 128))
+                # Pure-Python reference check (runs on stdlib-only CI runners too).
+                syms_row = [py_rng.randrange(0, 1 << bx2) for _ in range(128)]
+                bitstream = 0
+                for t, sym in enumerate(syms_row):
+                    bitstream |= sym << (t * bx2)
+                packed_bytes = bitstream.to_bytes(16 * bx2, "little")
+                self.assertEqual(len(packed_bytes), 16 * bx2)
+                state_py = 0
+                for t, sym in enumerate(syms_row):
+                    bit_pos = (t + 1) * bx2 - 16
+                    if bit_pos < 0:
+                        win = (bitstream << (-bit_pos)) & 0xFFFF
+                    else:
+                        win = (bitstream >> bit_pos) & 0xFFFF
+                    expected_win = ((sym << s_bits) | state_py) & 0xFFFF
+                    self.assertEqual(win, expected_win)
+                    state_py = expected_win >> bx2
 
-                # Verify exact shift-register trellis recurrence:
-                #   prev_state(0) = 0
-                #   win(t)        = (sym(t) << (16 - bx2)) | prev_state(t)
-                #   prev_state(t+1) = win(t) >> bx2
-                state = np.zeros(8, dtype=np.uint32)
-                for t in range(128):
-                    expected_win = ((syms[:, t] << np.uint32(s_bits)) | state) & np.uint32(0xFFFF)
-                    np.testing.assert_array_equal(wins[:, t], expected_win)
-                    state = expected_win >> np.uint32(bx2)
+                if np is not None:
+                    rng = np.random.default_rng(12345 + bx2)
+                    syms = rng.integers(0, 1 << bx2, size=(8, 128), dtype=np.uint32)
+                    packed = qq.pack_tile_symbols_np(syms, bx2)
+                    self.assertEqual(packed.shape, (8, 16 * bx2))
+                    wins = qq.extract_tile_windows_np(packed, bx2)
+                    self.assertEqual(wins.shape, (8, 128))
+
+                    state = np.zeros(8, dtype=np.uint32)
+                    for t in range(128):
+                        expected_win = ((syms[:, t] << np.uint32(s_bits)) | state) & np.uint32(0xFFFF)
+                        np.testing.assert_array_equal(wins[:, t], expected_win)
+                        state = expected_win >> np.uint32(bx2)
 
 
 class TestSyntaxAndNvccCompile(unittest.TestCase):

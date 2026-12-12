@@ -34,7 +34,10 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - allows stdlib-only offline CI tests without numpy
+    np = None  # type: ignore[assignment]
 
 try:
     import torch

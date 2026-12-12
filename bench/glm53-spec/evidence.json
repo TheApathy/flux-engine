@@ -13,7 +13,7 @@
   "perturbed_prompt_control_differs": false,
   "schema": "atlas.glm53.speculative_admission.v1",
   "scope": "greedy",
-  "spec_source_fnv1a64": "ef16de53d0daef26",
+  "spec_source_fnv1a64": "c42053ce092f42ad",
   "state_binary_sha256": "",
   "state_full_positions_equal": 0,
   "state_gate_passed": false,
