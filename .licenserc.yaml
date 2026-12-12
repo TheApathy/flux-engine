@@ -15,6 +15,7 @@ header:
     - 'kernels/gb10/qwen4-35b-a3b/nvfp4/qwen4_lm_head_1bit.cu'
     - 'kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4_lm_head_1bit.cu'
     - 'kernels/gb10/qwen4-35b-a3b/nvfp4/qwen4_qtip_moe.cu'
+    - 'kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4_qtip_moe.cu'
     - 'kernels/gb10/glm5.3-flash/exl3/glm53_exl3_moe_private.cu'
     - 'kernels/gb10/glm5.3-flash/exl3/glm53_exl3_moe_private_hadamard.cuh'
     - 'repro-kit/llm-inference-bench/**'

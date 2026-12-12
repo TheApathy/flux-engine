@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Native **3.25-bpw Hadamard-64 QTIP (`L=16, V=2, HYB-2048`)** routed MoE runtime backend
-//! for **`Qwen4-35B-A3B` (`H=2048, I=512, E=256, topk=8, L=40`)**.
+//! for **`Qwen4-35B-A3B` (`H=2048, I=512, E=256, topk=8, L=40`)** and
+//! **`Qwen3.8-Flash-Next` (`H=2560, I=640, E=512, topk=10, L=48`)**.
 //!
 //! Architecture & invariants:
 //! - Activated by `ATLAS_QWEN4_QTIP_MOE_DIR=/path/to/qtip_sidecar` containing
@@ -106,6 +107,38 @@ impl QtipMoeGeometry {
         } else {
             None
         }
+    }
+
+    /// Match a supported QTIP MoE geometry from runtime dispatch dimensions
+    /// `(hidden, inter, num_routed, top_k)`.
+    #[must_use]
+    pub const fn match_runtime(
+        hidden: usize,
+        inter: usize,
+        num_routed: usize,
+        top_k: usize,
+    ) -> Option<Self> {
+        if hidden == Self::QWEN4_35B.hidden
+            && inter == Self::QWEN4_35B.inter
+            && num_routed == Self::QWEN4_35B.num_routed
+            && top_k == Self::QWEN4_35B.top_k
+        {
+            Some(Self::QWEN4_35B)
+        } else if hidden == Self::QWEN38_FLASH_NEXT.hidden
+            && inter == Self::QWEN38_FLASH_NEXT.inter
+            && num_routed == Self::QWEN38_FLASH_NEXT.num_routed
+            && top_k == Self::QWEN38_FLASH_NEXT.top_k
+        {
+            Some(Self::QWEN38_FLASH_NEXT)
+        } else {
+            None
+        }
+    }
+
+    /// Expected binary sidecar header byte size (`64 + 1024 + num_layers * 24`).
+    #[must_use]
+    pub const fn header_bytes(self) -> usize {
+        64 + 1024 + self.num_layers * 24
     }
 
     /// Expected `W13` payload byte size (`num_routed + 1` experts) for `bits_x2`.
@@ -240,26 +273,32 @@ pub(crate) fn bits_x2_table_index(bits_x2: u32) -> Result<usize> {
     Ok((bits_x2 - QTIP_MIN_BITS_X2) as usize)
 }
 
-/// Exact byte count of routed `W13_q` (`[E, I/16, 128, 2 * bits_x2]` `uint4`).
+/// Exact byte count of routed `W13_q` (`[E, I/16, H/16, 2 * bits_x2]` `uint4`).
 ///
 /// # Errors
 ///
 /// Returns an error if geometry is misaligned, `bits_x2` is unsupported, or arithmetic overflows.
 pub(crate) fn qtip_w13_routed_q_bytes(
     num_experts: usize,
+    hidden: usize,
     inter: usize,
     bits_x2: u32,
 ) -> Result<usize> {
     let _ = bits_x2_table_index(bits_x2)?;
     ensure!(
-        num_experts > 0 && inter > 0 && inter.is_multiple_of(16),
-        "QTIP W13 requires positive num_experts ({num_experts}) and inter ({inter}) divisible by 16"
+        num_experts > 0
+            && hidden > 0
+            && hidden.is_multiple_of(QTIP_QWEN4_HAD_SIZE)
+            && inter > 0
+            && inter.is_multiple_of(16),
+        "QTIP W13 requires positive num_experts ({num_experts}), hidden ({hidden} % {QTIP_QWEN4_HAD_SIZE} == 0), and inter ({inter} % 16 == 0)"
     );
     let n_blks = inter / 16;
+    let k_blks = hidden / 16;
     let u4_pair = (2 * bits_x2) as usize;
     num_experts
         .checked_mul(n_blks)
-        .and_then(|v| v.checked_mul(128))
+        .and_then(|v| v.checked_mul(k_blks))
         .and_then(|v| v.checked_mul(u4_pair))
         .and_then(|v| v.checked_mul(16))
         .context("QTIP W13_q byte count overflow")
@@ -515,6 +554,7 @@ struct QtipQwen4Kernels {
 
 #[derive(Clone, Copy)]
 struct QtipRuntimeState {
+    geom: QtipMoeGeometry,
     kernels: QtipQwen4Kernels,
     d_lut256: DevicePtr,
     lut_checksum: u64,
@@ -648,8 +688,21 @@ pub(crate) fn ensure_qtip_runtime_ready(
     top_k: usize,
     lut_hyb2048: &[u32; QTIP_LUT_ENTRIES],
 ) -> Result<()> {
+    let geom =
+        QtipMoeGeometry::match_runtime(hidden, inter, num_experts, top_k).with_context(|| {
+            format!(
+                "QTIP runtime requires Qwen4-35B-A3B (H=2048, I=512, E=256, top_k=8) or \
+                 Qwen3.8-Flash-Next (H=2560, I=640, E=512, top_k=10), \
+                 got (H={hidden}, I={inter}, E={num_experts}, top_k={top_k})"
+            )
+        })?;
     let lut_checksum = fnv1a_u32_slice(lut_hyb2048);
     if let Some(existing) = QTIP_RUNTIME_STATE.get() {
+        ensure!(
+            existing.geom == geom,
+            "QTIP runtime geometry mismatch across sidecar loads: initialized={:?}, requested={geom:?}",
+            existing.geom
+        );
         ensure!(
             existing.layout.max_rows >= QTIP_QWEN4_MAX_PREFILL_ROWS,
             "QTIP runtime scratch already initialized with insufficient max_rows"
@@ -660,15 +713,6 @@ pub(crate) fn ensure_qtip_runtime_ready(
         );
         return Ok(());
     }
-
-    ensure!(
-        hidden == QTIP_QWEN4_HIDDEN
-            && inter == QTIP_QWEN4_INTER
-            && num_experts == QTIP_QWEN4_EXPERTS
-            && top_k == QTIP_QWEN4_TOP_K,
-        "QTIP runtime requires Qwen4-35B-A3B geometry (H={QTIP_QWEN4_HIDDEN}, I={QTIP_QWEN4_INTER}, \
-         E={QTIP_QWEN4_EXPERTS}, top_k={QTIP_QWEN4_TOP_K}), got (H={hidden}, I={inter}, E={num_experts}, top_k={top_k})"
-    );
 
     let req = |name: &str| -> Result<KernelHandle> {
         gpu.kernel(QTIP_CUDA_MODULE, name)
@@ -728,6 +772,7 @@ pub(crate) fn ensure_qtip_runtime_ready(
     }
 
     let state = QtipRuntimeState {
+        geom,
         kernels,
         d_lut256,
         lut_checksum,
@@ -1103,9 +1148,9 @@ impl MoeLayer {
                 .arg_i32(n_blks_i32)
                 .launch(stream)?;
 
-            // 3a. Small-M Stage 2 (`W2` + in-warp Had-64).
+            // 3a. Small-M Stage 2 (`W2` + in-warp Had-64; 128 output cols/CTA -> 16 for H=2048, 20 for H=2560).
             KernelLaunch::new(gpu, rt.kernels.stage2_small[w2_bi][mt_idx])
-                .grid([16, max_e, 1])
+                .grid([(qtip.hidden_size / 128) as u32, max_e, 1])
                 .block([128, 1, 1])
                 .arg_ptr(rt.inter_f32())
                 .arg_ptr(rt.inter_amax())
@@ -1143,9 +1188,10 @@ impl MoeLayer {
                 .arg_i32(n_blks_i32)
                 .launch(stream)?;
 
-            // 3b. Prefill 8-warp `PF64_8W` Stage 2 (`W2`, `ld.global.cs`, double-buffered `cp.async`).
+            // 3b. Prefill 8-warp `PF64_8W` Stage 2 (`W2`, `ld.global.cs`, double-buffered `cp.async`;
+            // 256 output cols/CTA -> 8 for H=2048, 10 for H=2560).
             KernelLaunch::new(gpu, rt.kernels.stage2_pf64_8w[w2_bi])
-                .grid([8, n_pf64_slots, 1])
+                .grid([(qtip.hidden_size / 256) as u32, n_pf64_slots, 1])
                 .block([256, 1, 1])
                 .arg_ptr(inter_had_buf)
                 .arg_ptr(qtip.w2_q)
@@ -1201,8 +1247,8 @@ impl MoeLayer {
             ctx.config.hidden_size == qtip.hidden_size
                 && ctx.config.moe_intermediate_size == qtip.inter_size
                 && ctx.config.num_experts == qtip.num_experts
-                && top_k == QTIP_QWEN4_TOP_K,
-            "QTIP prefill layer {} geometry mismatch: config=({}, {}, {}, k={top_k}), qtip=({}, {}, {})",
+                && top_k == rt.geom.top_k,
+            "QTIP prefill layer {} geometry mismatch: config=({}, {}, {}, k={top_k}), qtip=({}, {}, {}, k={})",
             qtip.layer_idx,
             ctx.config.hidden_size,
             ctx.config.moe_intermediate_size,
@@ -1210,6 +1256,7 @@ impl MoeLayer {
             qtip.hidden_size,
             qtip.inter_size,
             qtip.num_experts,
+            rt.geom.top_k,
         );
         let b_sizes = ctx.buffers.sizes();
         let inter_bytes = picks * qtip.inter_size * 2;
@@ -1320,7 +1367,7 @@ impl MoeLayer {
             h == qtip.hidden_size
                 && inter == qtip.inter_size
                 && ctx.config.num_experts == qtip.num_experts
-                && top_k == QTIP_QWEN4_TOP_K,
+                && top_k == rt.geom.top_k,
             "QTIP verify/decode layer {} geometry mismatch",
             qtip.layer_idx,
         );
@@ -1624,15 +1671,17 @@ mod tests {
 
     #[test]
     fn qwen4_35b_qtip_routed_tensor_byte_math_is_exact() {
-        // W13 routed (`E=256, I=512, n_blks=32`):
+        // W13 routed (`E=256, H=2048, I=512, n_blks=32, k_blks=128`):
         // bits_x2=6 (3.0b): 256 * 32 * 128 * 12 * 16 = 201,326,592 B (192 MiB)
         // bits_x2=7 (3.5b): 256 * 32 * 128 * 14 * 16 = 234,881,024 B (224 MiB)
         assert_eq!(
-            qtip_w13_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_INTER, 6).unwrap(),
+            qtip_w13_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_HIDDEN, QTIP_QWEN4_INTER, 6)
+                .unwrap(),
             201_326_592
         );
         assert_eq!(
-            qtip_w13_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_INTER, 7).unwrap(),
+            qtip_w13_routed_q_bytes(QTIP_QWEN4_EXPERTS, QTIP_QWEN4_HIDDEN, QTIP_QWEN4_INTER, 7)
+                .unwrap(),
             234_881_024
         );
         assert_eq!(
@@ -1662,8 +1711,9 @@ mod tests {
     fn qtip_byte_math_rejects_invalid_bits_and_geometry() {
         assert!(bits_x2_table_index(3).is_err());
         assert!(bits_x2_table_index(8).is_err());
-        assert!(qtip_w13_routed_q_bytes(0, 512, 6).is_err());
-        assert!(qtip_w13_routed_q_bytes(256, 500, 6).is_err());
+        assert!(qtip_w13_routed_q_bytes(0, 2048, 512, 6).is_err());
+        assert!(qtip_w13_routed_q_bytes(256, 2000, 512, 6).is_err());
+        assert!(qtip_w13_routed_q_bytes(256, 2048, 500, 6).is_err());
         assert!(qtip_w2_routed_q_bytes(256, 2048, 48, 7).is_err());
         assert!(qtip_w2_routed_q_bytes(256, 2000, 512, 7).is_err());
     }
@@ -1771,22 +1821,54 @@ mod tests {
 
     #[test]
     fn qtip_moe_geometry_supports_qwen4_35b_and_qwen38_flash_next() {
-        assert_eq!(
-            QtipMoeGeometry::match_dims(40, 2048, 512, 256),
-            Some(QtipMoeGeometry::QWEN4_35B)
-        );
-        assert_eq!(
-            QtipMoeGeometry::match_dims(48, 2560, 640, 512),
-            Some(QtipMoeGeometry::QWEN38_FLASH_NEXT)
-        );
+        let g35 = QtipMoeGeometry::QWEN4_35B;
+        let gfn = QtipMoeGeometry::QWEN38_FLASH_NEXT;
+
+        assert_eq!(QtipMoeGeometry::match_dims(40, 2048, 512, 256), Some(g35));
+        assert_eq!(QtipMoeGeometry::match_dims(48, 2560, 640, 512), Some(gfn));
         assert_eq!(QtipMoeGeometry::match_dims(32, 4096, 1024, 64), None);
-        assert!(
-            QtipMoeGeometry::QWEN38_FLASH_NEXT.w13_layer_bytes(6)
-                > QtipMoeGeometry::QWEN4_35B.w13_layer_bytes(6)
+
+        assert_eq!(QtipMoeGeometry::match_runtime(2048, 512, 256, 8), Some(g35));
+        assert_eq!(
+            QtipMoeGeometry::match_runtime(2560, 640, 512, 10),
+            Some(gfn)
         );
-        assert!(
-            QtipMoeGeometry::QWEN38_FLASH_NEXT.w2_layer_bytes(6)
-                > QtipMoeGeometry::QWEN4_35B.w2_layer_bytes(6)
+        assert_eq!(QtipMoeGeometry::match_runtime(2560, 640, 512, 8), None);
+
+        assert_eq!(g35.header_bytes(), 2048);
+        assert_eq!(gfn.header_bytes(), 2240);
+
+        // Flash-Next routed W13 (`E=512, H=2560, I=640, n_blks=40, k_blks=160`):
+        // bits_x2=6 (3.0b): 512 * 40 * 160 * 12 * 16 = 629,145,600 B (600 MiB)
+        assert_eq!(
+            qtip_w13_routed_q_bytes(gfn.num_routed, gfn.hidden, gfn.inter, 6).unwrap(),
+            629_145_600
         );
+        assert_eq!(
+            qtip_w13_routed_rs_bytes(gfn.num_routed, gfn.inter).unwrap(),
+            1_310_720
+        );
+        // Flash-Next routed W2 (`E=512, H=2560, I=640, h_blks=80, g_down=40`):
+        // bits_x2=7 (3.5b): 512 * 80 * 40 * 14 * 16 = 367,001,600 B (350 MiB)
+        assert_eq!(
+            qtip_w2_routed_q_bytes(gfn.num_routed, gfn.hidden, gfn.inter, 7).unwrap(),
+            367_001_600
+        );
+        assert_eq!(
+            qtip_w2_routed_rs_bytes(gfn.num_routed, gfn.hidden).unwrap(),
+            2_621_440
+        );
+        // Flash-Next scratch layout alignment at full M=8192 prefill.
+        let fn_layout = QtipScratchLayout::compute(
+            QTIP_QWEN4_MAX_PREFILL_ROWS,
+            gfn.hidden,
+            gfn.inter,
+            gfn.num_routed,
+            gfn.top_k,
+        )
+        .unwrap();
+        assert_eq!(fn_layout.max_picks, QTIP_QWEN4_MAX_PREFILL_ROWS * 10);
+        assert_eq!(fn_layout.small_m_picks, QTIP_SMALL_M_MAX_ROWS * 10);
+        assert_eq!(fn_layout.total_bytes % QTIP_ALIGN_BYTES, 0);
     }
 }
