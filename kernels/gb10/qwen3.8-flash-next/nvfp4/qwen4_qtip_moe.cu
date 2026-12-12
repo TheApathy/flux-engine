@@ -207,10 +207,14 @@ __device__ __forceinline__ void qtip_store_row16_sW_lut4(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 >= 7) {
-            win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+        } else if (bit_off < 64) {
+            if constexpr (BITS_X2 >= 7) {
+                win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+            } else {
+                win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            }
         } else {
-            win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            win = (ex32 >> (bit_off - 64)) & 0xFFFFu;
         }
         return qtip_decode_hyb2048_u32_lut4(win, sLUT4_u32, bank_q);
     };
@@ -250,10 +254,14 @@ __device__ __forceinline__ void qtip_store_row16_sW(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 >= 7) {
-            win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+        } else if (bit_off < 64) {
+            if constexpr (BITS_X2 >= 7) {
+                win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+            } else {
+                win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            }
         } else {
-            win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            win = (ex32 >> (bit_off - 64)) & 0xFFFFu;
         }
         return qtip_decode_hyb2048_u32(win, sLUT_u32);
     };
@@ -295,10 +303,14 @@ __device__ __forceinline__ float qtip_dot_row16_f32(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 >= 7) {
-            win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+        } else if (bit_off < 64) {
+            if constexpr (BITS_X2 >= 7) {
+                win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+            } else {
+                win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            }
         } else {
-            win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            win = (ex32 >> (bit_off - 64)) & 0xFFFFu;
         }
         const uint32_t u = qtip_decode_hyb2048_u32(win, sLUT_u32);
         const float2 wf = __half22float2(qtip_u32_as_half2(u));
@@ -342,10 +354,14 @@ __device__ __forceinline__ float qtip_dot_row16_f32_lut4(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 >= 7) {
-            win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+        } else if (bit_off < 64) {
+            if constexpr (BITS_X2 >= 7) {
+                win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
+            } else {
+                win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            }
         } else {
-            win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
+            win = (ex32 >> (bit_off - 64)) & 0xFFFFu;
         }
         const uint32_t u = qtip_decode_hyb2048_u32_lut4(win, sLUT4_u32, bank_q);
         const float2 wf = __half22float2(qtip_u32_as_half2(u));
@@ -423,17 +439,29 @@ __device__ __forceinline__ void stage1_tc_body(
         const __half2* px = X_had_h2 + static_cast<int64_t>(tok) * 1280;
         float acc = 0.0f;
         uint4 pref_q = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pref_q2 = make_uint4(0u, 0u, 0u, 0u);
         if (lane < BURST_U4) {
             pref_q = qtip_ld_cs_u4(W13_q + lane);
+        }
+        if constexpr (BURST_U4 > 32) {
+            if (lane + 32 < BURST_U4) pref_q2 = qtip_ld_cs_u4(W13_q + lane + 32);
         }
 
         #pragma unroll 1
         for (int burst = 0; burst < N_BURSTS_W; ++burst) {
             const int k0 = kwid * 32 + burst * BURST_K;
             if (lane < BURST_U4) s_B[kwid][lane] = pref_q;
+            if constexpr (BURST_U4 > 32) {
+                if (lane + 32 < BURST_U4) s_B[kwid][lane + 32] = pref_q2;
+            }
             const int next_b = burst + 1;
-            if (next_b < N_BURSTS_W && lane < BURST_U4) {
-                pref_q = qtip_ld_cs_u4(W13_q + next_b * BURST_U4 + lane);
+            if (next_b < N_BURSTS_W) {
+                if (lane < BURST_U4) pref_q = qtip_ld_cs_u4(W13_q + next_b * BURST_U4 + lane);
+                if constexpr (BURST_U4 > 32) {
+                    if (lane + 32 < BURST_U4) {
+                        pref_q2 = qtip_ld_cs_u4(W13_q + next_b * BURST_U4 + lane + 32);
+                    }
+                }
             }
             if (lane < 16) s_X[kwid][0][lane] = px[k0 * 8 + lane];
             __syncwarp();
@@ -478,8 +506,14 @@ __device__ __forceinline__ void stage1_tc_body(
         const int nc = min(M_TILE, cnt - c0);
         const bool keep_l2 = (c0 + c0_step < cnt) || (gridDim.z > 1);
         uint4 pref_q = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pref_q2 = make_uint4(0u, 0u, 0u, 0u);
         if (lane < BURST_U4) {
             pref_q = keep_l2 ? qtip_ld_ca_u4(W13_q + lane) : qtip_ld_cs_u4(W13_q + lane);
+        }
+        if constexpr (BURST_U4 > 32) {
+            if (lane + 32 < BURST_U4) {
+                pref_q2 = keep_l2 ? qtip_ld_ca_u4(W13_q + lane + 32) : qtip_ld_cs_u4(W13_q + lane + 32);
+            }
         }
         if (tid < nc) s_toks[tid] = qtip_ld_cg_i32(exp_toks + off_base + c0 + tid);
         __syncthreads();
@@ -497,10 +531,21 @@ __device__ __forceinline__ void stage1_tc_body(
         for (int burst = 0; burst < N_BURSTS_W; ++burst) {
             const int x_off = burst * 16;
             if (lane < BURST_U4) s_B[kwid][lane] = pref_q;
+            if constexpr (BURST_U4 > 32) {
+                if (lane + 32 < BURST_U4) s_B[kwid][lane + 32] = pref_q2;
+            }
             const int next_b = burst + 1;
-            if (next_b < N_BURSTS_W && lane < BURST_U4) {
-                pref_q = keep_l2 ? qtip_ld_ca_u4(W13_q + next_b * BURST_U4 + lane)
-                                 : qtip_ld_cs_u4(W13_q + next_b * BURST_U4 + lane);
+            if (next_b < N_BURSTS_W) {
+                if (lane < BURST_U4) {
+                    pref_q = keep_l2 ? qtip_ld_ca_u4(W13_q + next_b * BURST_U4 + lane)
+                                     : qtip_ld_cs_u4(W13_q + next_b * BURST_U4 + lane);
+                }
+                if constexpr (BURST_U4 > 32) {
+                    if (lane + 32 < BURST_U4) {
+                        pref_q2 = keep_l2 ? qtip_ld_ca_u4(W13_q + next_b * BURST_U4 + lane + 32)
+                                          : qtip_ld_cs_u4(W13_q + next_b * BURST_U4 + lane + 32);
+                    }
+                }
             }
             {
                 const int m = lane >> 2;
@@ -680,7 +725,11 @@ __device__ __forceinline__ void stage2_tc_body(
 
     if (cnt == 1) {
         uint4 pref_q = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pref_q2 = make_uint4(0u, 0u, 0u, 0u);
         if (lane < BURST_U4) pref_q = qtip_ld_cs_u4(W2_q + lane);
+        if constexpr (BURST_U4 > 32) {
+            if (lane + 32 < BURST_U4) pref_q2 = qtip_ld_cs_u4(W2_q + lane + 32);
+        }
         __syncthreads();
 
         const float* pin = inter_in + static_cast<int64_t>(off_base) * I_r;
@@ -729,9 +778,19 @@ __device__ __forceinline__ void stage2_tc_body(
             #pragma unroll 1
             for (int b_loc = 0; b_loc < N_BURSTS_KT; ++b_loc) {
                 if (lane < BURST_U4) s_B[wid][lane] = pref_q;
+                if constexpr (BURST_U4 > 32) {
+                    if (lane + 32 < BURST_U4) s_B[wid][lane + 32] = pref_q2;
+                }
                 const int next_b = b_base + b_loc + 1;
-                if (next_b < N_BURSTS_TOT && lane < BURST_U4) {
-                    pref_q = qtip_ld_cs_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+                if (next_b < N_BURSTS_TOT) {
+                    if (lane < BURST_U4) {
+                        pref_q = qtip_ld_cs_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+                    }
+                    if constexpr (BURST_U4 > 32) {
+                        if (lane + 32 < BURST_U4) {
+                            pref_q2 = qtip_ld_cs_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane + 32);
+                        }
+                    }
                 }
                 __syncwarp();
                 const int k16_0 = b_loc * 2;
@@ -766,8 +825,14 @@ __device__ __forceinline__ void stage2_tc_body(
         const int nc = min(M_TILE, cnt - c0);
         const bool keep_l2 = (c0 + c0_step < cnt) || (gridDim.z > 1);
         uint4 pref_q = make_uint4(0u, 0u, 0u, 0u);
+        uint4 pref_q2 = make_uint4(0u, 0u, 0u, 0u);
         if (lane < BURST_U4) {
             pref_q = keep_l2 ? qtip_ld_ca_u4(W2_q + lane) : qtip_ld_cs_u4(W2_q + lane);
+        }
+        if constexpr (BURST_U4 > 32) {
+            if (lane + 32 < BURST_U4) {
+                pref_q2 = keep_l2 ? qtip_ld_ca_u4(W2_q + lane + 32) : qtip_ld_cs_u4(W2_q + lane + 32);
+            }
         }
 
         if (exp_wts != nullptr && tid < nc) {
@@ -837,10 +902,21 @@ __device__ __forceinline__ void stage2_tc_body(
             #pragma unroll 1
             for (int b_loc = 0; b_loc < N_BURSTS_KT; ++b_loc) {
                 if (lane < BURST_U4) s_B[wid][lane] = pref_q;
+                if constexpr (BURST_U4 > 32) {
+                    if (lane + 32 < BURST_U4) s_B[wid][lane + 32] = pref_q2;
+                }
                 const int next_b = b_base + b_loc + 1;
-                if (next_b < N_BURSTS_TOT && lane < BURST_U4) {
-                    pref_q = keep_l2 ? qtip_ld_ca_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane)
-                                     : qtip_ld_cs_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+                if (next_b < N_BURSTS_TOT) {
+                    if (lane < BURST_U4) {
+                        pref_q = keep_l2 ? qtip_ld_ca_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane)
+                                         : qtip_ld_cs_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+                    }
+                    if constexpr (BURST_U4 > 32) {
+                        if (lane + 32 < BURST_U4) {
+                            pref_q2 = keep_l2 ? qtip_ld_ca_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane + 32)
+                                              : qtip_ld_cs_u4(W2_q + static_cast<int64_t>(next_b) * BURST_U4 + lane + 32);
+                        }
+                    }
                 }
                 __syncwarp();
 
@@ -985,8 +1061,14 @@ __device__ __forceinline__ void stage1_pf64_8w_body(
 
     const uint4* w_ptr = W13_q + (static_cast<int64_t>(e) * n_blks + (valid_n ? n_blk : 0)) * 160 * U4_PAIR;
     uint4 pref_q = make_uint4(0u, 0u, 0u, 0u);
+    uint4 pref_q2 = make_uint4(0u, 0u, 0u, 0u);
     if (valid_n && lane < BURST_U4) {
         pref_q = qtip_ld_cs_u4(w_ptr + lane);
+    }
+    if constexpr (BURST_U4 > 32) {
+        if (valid_n && lane + 32 < BURST_U4) {
+            pref_q2 = qtip_ld_cs_u4(w_ptr + lane + 32);
+        }
     }
     __syncthreads();
 
@@ -1041,9 +1123,19 @@ __device__ __forceinline__ void stage1_pf64_8w_body(
             #pragma unroll 1
             for (int b_loc = 0; b_loc < N_BURSTS_KT; ++b_loc) {
                 if (lane < BURST_U4) s_B[wid][lane] = pref_q;
+                if constexpr (BURST_U4 > 32) {
+                    if (lane + 32 < BURST_U4) s_B[wid][lane + 32] = pref_q2;
+                }
                 const int next_b = b_base + b_loc + 1;
-                if (next_b < N_BURSTS_TOT && lane < BURST_U4) {
-                    pref_q = qtip_ld_cs_u4(w_ptr + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+                if (next_b < N_BURSTS_TOT) {
+                    if (lane < BURST_U4) {
+                        pref_q = qtip_ld_cs_u4(w_ptr + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+                    }
+                    if constexpr (BURST_U4 > 32) {
+                        if (lane + 32 < BURST_U4) {
+                            pref_q2 = qtip_ld_cs_u4(w_ptr + static_cast<int64_t>(next_b) * BURST_U4 + lane + 32);
+                        }
+                    }
                 }
                 __syncwarp();
 
@@ -1227,7 +1319,11 @@ __device__ __forceinline__ void stage2_pf64_8w_body(
 
     const uint4* w_ptr = W2_q + (static_cast<int64_t>(e) * 80 + h_blk) * G_DOWN * U4_PAIR;
     uint4 pref_q = make_uint4(0u, 0u, 0u, 0u);
+    uint4 pref_q2 = make_uint4(0u, 0u, 0u, 0u);
     if (lane < BURST_U4) pref_q = qtip_ld_cs_u4(w_ptr + lane);
+    if constexpr (BURST_U4 > 32) {
+        if (lane + 32 < BURST_U4) pref_q2 = qtip_ld_cs_u4(w_ptr + lane + 32);
+    }
     __syncthreads();
 
     constexpr int NG = M_TILE / 8;
@@ -1282,9 +1378,19 @@ __device__ __forceinline__ void stage2_pf64_8w_body(
         #pragma unroll 1
         for (int b_loc = 0; b_loc < N_BURSTS_KT; ++b_loc) {
             if (lane < BURST_U4) s_B[wid][lane] = pref_q;
+            if constexpr (BURST_U4 > 32) {
+                if (lane + 32 < BURST_U4) s_B[wid][lane + 32] = pref_q2;
+            }
             const int next_b = b_base + b_loc + 1;
-            if (next_b < N_BURSTS_TOT && lane < BURST_U4) {
-                pref_q = qtip_ld_cs_u4(w_ptr + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+            if (next_b < N_BURSTS_TOT) {
+                if (lane < BURST_U4) {
+                    pref_q = qtip_ld_cs_u4(w_ptr + static_cast<int64_t>(next_b) * BURST_U4 + lane);
+                }
+                if constexpr (BURST_U4 > 32) {
+                    if (lane + 32 < BURST_U4) {
+                        pref_q2 = qtip_ld_cs_u4(w_ptr + static_cast<int64_t>(next_b) * BURST_U4 + lane + 32);
+                    }
+                }
             }
             __syncwarp();
 
@@ -1982,6 +2088,8 @@ DEFINE_QTIP_FOR_BITS(5)
 DEFINE_QTIP_FOR_BITS(6)
 DEFINE_QTIP_FOR_BITS(7)
 DEFINE_QTIP_FOR_BITS(8)
+DEFINE_QTIP_FOR_BITS(9)
+DEFINE_QTIP_FOR_BITS(10)
 
 #undef DEFINE_QTIP_FOR_BITS
 #undef DEFINE_QTIP_PF64_S2

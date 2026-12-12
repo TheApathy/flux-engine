@@ -23,7 +23,7 @@ use super::*;
 pub fn load_fp8_block_scaled_as_fp8weight(
     store: &WeightStore,
     prefix: &str,
-    _gpu: &dyn GpuBackend,
+    gpu: &dyn GpuBackend,
 ) -> Result<Fp8Weight> {
     let w = store.get(&format!("{prefix}.weight"))?;
     ensure!(
@@ -40,12 +40,14 @@ pub fn load_fp8_block_scaled_as_fp8weight(
     let k = w.shape[1];
     let weight_ptr = w.ptr;
 
-    // Load block scale_inv: BF16 [N/BS, K/BS] — already on GPU from safetensors
+    // Load block scale_inv: BF16 or FP32 [N/BS, K/BS]. FP8 kernels index BF16
+    // block scales, so FP32 scales (as in Qwen4-35B-A3B-FP8) convert via
+    // `dense_f32_safe` (on-device RNE on CUDA, host RNE on mock).
     let scale_key = format!("{prefix}.weight_scale_inv");
     let s = store.get(&scale_key)?;
     ensure!(
-        s.dtype == WeightDtype::BF16,
-        "Expected BF16 for {scale_key}, got {:?}",
+        matches!(s.dtype, WeightDtype::BF16 | WeightDtype::FP32),
+        "Expected BF16 or FP32 for {scale_key}, got {:?}",
         s.dtype,
     );
     let expected_scale_shape = [n.div_ceil(128), k.div_ceil(128)];
@@ -55,17 +57,19 @@ pub fn load_fp8_block_scaled_as_fp8weight(
         expected_scale_shape,
         s.shape,
     );
+    let scale_ptr = dense_f32_safe(store, &scale_key, gpu)?.weight;
 
     tracing::debug!(
-        "FP8 block scales: {prefix} [{n},{k}] scale=[{},{}]",
+        "FP8 block scales: {prefix} [{n},{k}] scale=[{},{}] ({:?})",
         s.shape[0],
         s.shape[1],
+        s.dtype,
     );
 
     // Pass block scales directly — the w8a16_gemv kernel handles 2D indexing
     Ok(Fp8Weight {
         weight: weight_ptr,
-        row_scale: s.ptr, // BF16 [N/BS, K/BS] block scales on GPU
+        row_scale: scale_ptr, // BF16 [N/BS, K/BS] block scales on GPU
         n: n as u32,
         k: k as u32,
     })

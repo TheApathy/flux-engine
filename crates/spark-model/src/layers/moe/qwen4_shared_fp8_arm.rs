@@ -27,10 +27,7 @@ impl MoeLayer {
         if self.qwen4_shared_fp8_active().is_none() {
             return Ok(());
         }
-        let native_fp8_route = self.fp8_gate_weight_ptrs.is_some()
-            && self.fp8_up_weight_ptrs.is_some()
-            && self.fp8_down_weight_ptrs.is_some()
-            && self.fp8_shared_expert.is_some();
+        let native_fp8_route = self.has_fp8_routed();
         ensure!(
             !native_fp8_route && self.use_t_layout_for_decode(),
             "ATLAS_QWEN4_DENSE_FP8=1 refused: this MoE decode route is not unified-T, \

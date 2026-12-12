@@ -658,8 +658,11 @@ impl MoeLayer {
         // K=1 decode these rows are verified against uses the same arithmetic.
         let fq4_routed = self.fq4_routed();
         let qtip_routed = self.qtip_routed();
-        let t_rows =
-            fq4_routed.is_none() && qtip_routed.is_none() && self.use_t_layout_for_decode();
+        let fp8_routed = self.has_fp8_routed();
+        let t_rows = fq4_routed.is_none()
+            && qtip_routed.is_none()
+            && !fp8_routed
+            && self.use_t_layout_for_decode();
         if t_rows {
             anyhow::ensure!(
                 super::forward_phase::t_lanes_selected()
@@ -921,6 +924,25 @@ impl MoeLayer {
             let shared_down_out = ctx.buffers.attn_output();
             self.forward_qtip_routed_and_shared(
                 &qtip,
+                input,
+                indices_dev,
+                weights_dev,
+                shared_gate_out,
+                shared_up_out,
+                shared_down_out,
+                output,
+                rows,
+                ctx,
+                stream,
+            )?;
+            spark_runtime::cublaslt::stage_timer::mark("v_experts", stream);
+            return Ok(());
+        }
+        if fp8_routed {
+            let shared_gate_out = ctx.buffers.logits();
+            let shared_up_out = ctx.buffers.ssm_qkvz();
+            let shared_down_out = ctx.buffers.attn_output();
+            self.forward_fp8_routed_and_shared(
                 input,
                 indices_dev,
                 weights_dev,
@@ -1311,6 +1333,7 @@ impl MoeLayer {
             || self.weights.shared_bf16.is_some()
             || self.has_fq4_routed()
             || self.has_qtip_routed()
+            || self.has_fp8_routed()
         {
             return Ok(None);
         }
@@ -2131,7 +2154,7 @@ impl MoeLayer {
             )?;
             remaining -= tile;
         }
-        if !self.has_fq4_routed() && !self.has_qtip_routed() {
+        if !self.has_fq4_routed() && !self.has_qtip_routed() && !self.has_fp8_routed() {
             anyhow::ensure!(
                 self.moe_expert_gate_up_shared_t_lanes_rows_k.0 != 0
                     && self.moe_expert_silu_down_shared_t_lanes_rows_k.0 != 0
@@ -2302,7 +2325,7 @@ impl MoeLayer {
     /// and the multi-row twins are loaded: every multi-row decode/verify MoE
     /// must then use them to stay byte-identical to K=1 decode.
     pub(crate) fn t_lanes_rows_route(&self) -> bool {
-        if self.has_fq4_routed() || self.has_qtip_routed() {
+        if self.has_fq4_routed() || self.has_qtip_routed() || self.has_fp8_routed() {
             return true;
         }
         self.use_t_layout_for_decode()

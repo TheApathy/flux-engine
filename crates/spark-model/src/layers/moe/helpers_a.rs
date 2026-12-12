@@ -1522,7 +1522,7 @@ impl MoeLayer {
         keep_originals: bool,
         ts4e_pool: Option<&mut Ts4eRecyclePool>,
     ) -> Result<()> {
-        if self.has_fq4_routed() || self.has_qtip_prefill() {
+        if self.has_fq4_routed() || self.has_qtip_prefill() || self.has_fp8_routed() {
             let h = config.hidden_size;
             let shared_inter = config.shared_expert_intermediate_size;
             if self.weights.shared_bf16.is_none()

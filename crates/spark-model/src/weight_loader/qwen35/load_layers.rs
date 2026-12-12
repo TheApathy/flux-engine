@@ -285,7 +285,11 @@ pub(super) fn load_layers(
             || store.contains(&format!("{lp}.mlp.experts.0.gate_proj.weight_packed"))
             || store.contains(&format!("{lp}.mlp.experts.gate_up_proj"));
         let qtip_decode_only = qtip_decode_only_env && has_base_routed_experts;
-        let use_native_fp8_experts = native_fp8
+        let qwen4_native_fp8_moe = config.is_qwen4_exp()
+            && config.weight_prefix != "mtp"
+            && variant == Nvfp4Variant::Fp8Dequanted
+            && crate::layers::moe::fp8_routed_qwen4::qwen4_native_fp8_moe_enabled();
+        let use_native_fp8_experts = (native_fp8 || qwen4_native_fp8_moe)
             && !force_nvfp4_moe
             && !use_fq4_layer
             && (!use_qtip_layer || qtip_decode_only);
@@ -418,6 +422,7 @@ pub(super) fn load_layers(
             MoeLayer::new(moe_weights, config.num_experts, gate_nvfp4, gpu, config)?;
         if !use_fq4_layer
             && (!use_qtip_layer || qtip_decode_only)
+            && !use_native_fp8_experts
             && let Some(groups) = store.routed_original_groups(&lp)
         {
             moe_layer.attach_routed_original_groups(groups)?;
@@ -500,32 +505,46 @@ pub(super) fn load_layers(
                     .with_context(|| format!("Layer {i}: failed to load native FP8 MoE experts"))?;
             let sp = format!("{lp}.mlp.shared_expert");
             use crate::weight_map::Fp8ExpertWeight as FEW;
-            let shared_fp8 = FEW {
-                gate_proj: load_fp8_block_scaled_as_fp8weight(
-                    store,
-                    &format!("{sp}.gate_proj"),
-                    gpu,
-                )
-                .with_context(|| {
-                    format!("Layer {i}: failed to load shared expert FP8 gate_proj")
-                })?,
-                up_proj: load_fp8_block_scaled_as_fp8weight(store, &format!("{sp}.up_proj"), gpu)
+            let shared_is_fp8 = store
+                .get(&format!("{sp}.gate_proj.weight"))
+                .is_ok_and(|w| w.dtype == spark_runtime::weights::WeightDtype::FP8E4M3)
+                && store.contains(&format!("{sp}.gate_proj.weight_scale_inv"));
+            let shared_fp8 = if shared_is_fp8 {
+                Some(FEW {
+                    gate_proj: load_fp8_block_scaled_as_fp8weight(
+                        store,
+                        &format!("{sp}.gate_proj"),
+                        gpu,
+                    )
                     .with_context(|| {
-                    format!("Layer {i}: failed to load shared expert FP8 up_proj")
-                })?,
-                down_proj: load_fp8_block_scaled_as_fp8weight(
-                    store,
-                    &format!("{sp}.down_proj"),
-                    gpu,
-                )
-                .with_context(|| {
-                    format!("Layer {i}: failed to load shared expert FP8 down_proj")
-                })?,
+                        format!("Layer {i}: failed to load shared expert FP8 gate_proj")
+                    })?,
+                    up_proj: load_fp8_block_scaled_as_fp8weight(
+                        store,
+                        &format!("{sp}.up_proj"),
+                        gpu,
+                    )
+                    .with_context(|| {
+                        format!("Layer {i}: failed to load shared expert FP8 up_proj")
+                    })?,
+                    down_proj: load_fp8_block_scaled_as_fp8weight(
+                        store,
+                        &format!("{sp}.down_proj"),
+                        gpu,
+                    )
+                    .with_context(|| {
+                        format!("Layer {i}: failed to load shared expert FP8 down_proj")
+                    })?,
+                })
+            } else {
+                None
             };
             moe_layer
                 .set_fp8_experts(&fp8_experts, shared_fp8, gpu)
                 .with_context(|| format!("Layer {i}: failed to build FP8 expert pointer tables"))?;
-            tracing::info!("Layer {i}: MoE experts loaded as native FP8");
+            tracing::info!(
+                "Layer {i}: MoE routed experts loaded as native FP8 (shared_fp8={shared_is_fp8})"
+            );
         }
 
         if dense_fp8 {

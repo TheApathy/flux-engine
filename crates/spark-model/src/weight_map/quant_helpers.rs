@@ -272,15 +272,24 @@ pub(crate) fn modelopt_mixed_to_bf16(
     gpu: &dyn GpuBackend,
 ) -> Result<DenseWeight> {
     let route = modelopt_mixed_route(config, prefix);
+    let source = store.get(&format!("{prefix}.weight"))?;
+    if route == ModeloptMixedRoute::Auto && source.dtype == WeightDtype::BF16 {
+        ensure!(
+            source.shape == [n, k],
+            "native BF16 tensor {prefix}.weight must have shape [{n},{k}], got {:?}",
+            source.shape
+        );
+        return Ok(DenseWeight { weight: source.ptr });
+    }
     ensure!(
         matches!(
             route,
             ModeloptMixedRoute::Fp8ViaBf16 | ModeloptMixedRoute::Mxfp8ViaBf16
         ),
-        "{prefix} is not a ModelOpt FP8/MXFP8-via-BF16 tensor (route={route:?}); \
-         a BF16-keep control only covers the checkpoint's own FP8/MXFP8 format"
+        "{prefix} is not a ModelOpt FP8/MXFP8-via-BF16 or native BF16 tensor (route={route:?}, dtype={:?}); \
+         a BF16-keep control only covers the checkpoint's own FP8/MXFP8/BF16 format",
+        source.dtype
     );
-    let source = store.get(&format!("{prefix}.weight"))?;
     ensure!(
         source.shape == [n, k],
         "declared FP8 tensor {prefix}.weight must have shape [{n},{k}], got {:?}",

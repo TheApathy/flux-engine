@@ -198,7 +198,7 @@ impl ModelWeightLoader for Qwen3WeightLoader {
                     })?,
                 };
                 moe_layer
-                    .set_fp8_experts(&fp8_experts, shared_fp8, gpu)
+                    .set_fp8_experts(&fp8_experts, Some(shared_fp8), gpu)
                     .with_context(|| format!("Layer {i}: FP8 expert tables failed"))?;
                 tracing::info!("Layer {i}: MoE experts loaded as native FP8");
             }

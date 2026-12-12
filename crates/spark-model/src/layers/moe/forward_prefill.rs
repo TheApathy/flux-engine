@@ -343,10 +343,11 @@ impl MoeLayer {
             )?;
         }
 
-        // FP8 experts: use grouped GEMM for long prefills (>64 tokens),
-        // fall back to per-token fused GEMV for short prefills where
-        // the GEMM launch overhead exceeds the bandwidth savings.
-        if self.fp8_gate_weight_ptrs.is_some() {
+        // Full native FP8 models (both routed and shared experts in FP8): use
+        // `forward_prefill_fp8` for long prefills (>64 tokens), else per-token GEMV.
+        // Hybrid Qwen4 FP8 models (FP8 routed + BF16/NVFP4 shared, `fp8_shared_expert == None`)
+        // stay on the Qwen4 prefill pipeline below and dispatch routed FP8 grouped GEMM there.
+        if self.fp8_gate_weight_ptrs.is_some() && self.fp8_shared_expert.is_some() {
             if self.moe_fp8_grouped_gemm_k.0 != 0 && num_tokens > 64 {
                 return self.forward_prefill_fp8(input, num_tokens, ctx, stream);
             }
@@ -457,6 +458,7 @@ impl MoeLayer {
         if has_shared
             && qwen4_compact_active
             && !self.has_qtip_prefill()
+            && !self.has_fp8_routed()
             && !is_ep_prefill_early
             && !super::dump::enabled()
             && self.pre_expert_norm.is_none()
@@ -534,6 +536,7 @@ impl MoeLayer {
                 )?;
             } else if qwen4_compact_active
                 && !self.has_qtip_prefill()
+                && !self.has_fp8_routed()
                 && self.active_loop_lora().is_none()
                 && (super::qwen4_shared_v7::selected()
                     || crate::layers::qwen4_fakequant::current()?.moe_shared_v7)
@@ -886,26 +889,48 @@ impl MoeLayer {
             )?;
         }
 
-        // Large standalone QTIP prefill chunks (`rows > single_shot_cap`, e.g. 16K wide chunks):
-        // execute routed QTIP in `<= cap`-row slices directly into `moe_output` so the shared
-        // `[picks, H]` `expert_down_out` arena never overflows, then blend `shared_down_out`.
-        if let Some(qtip) = self.qtip_prefill()
+        // Large standalone QTIP or native-FP8 routed prefill chunks (`rows > single_shot_cap`,
+        // e.g. 16K wide chunks): execute routed MoE in `<= cap`-row slices directly into
+        // `moe_output` so the shared `[picks, H]` `expert_down_out` arena never overflows,
+        // then blend `shared_down_out`.
+        let chunked_routed_mode = if let Some(qtip) = self.qtip_prefill()
             && num_tokens > self.qtip_prefill_single_shot_cap(&qtip, ctx)
             && self.pre_expert_norm.is_none()
         {
+            Some(Ok(qtip))
+        } else if self.has_fp8_routed()
+            && num_tokens > self.fp8_prefill_single_shot_cap(ctx)
+            && self.pre_expert_norm.is_none()
+        {
+            Some(Err(()))
+        } else {
+            None
+        };
+        if let Some(mode) = chunked_routed_mode {
             let output = ctx.buffers.moe_output();
-            let qtip_res = self.forward_qtip_prefill_chunked(
-                &qtip,
-                input,
-                indices_dev,
-                weights_dev,
-                output,
-                num_tokens,
-                ctx,
-                stream,
-            );
+            let routed_res = match mode {
+                Ok(qtip) => self.forward_qtip_prefill_chunked(
+                    &qtip,
+                    input,
+                    indices_dev,
+                    weights_dev,
+                    output,
+                    num_tokens,
+                    ctx,
+                    stream,
+                ),
+                Err(()) => self.forward_fp8_prefill_chunked(
+                    input,
+                    indices_dev,
+                    weights_dev,
+                    output,
+                    num_tokens,
+                    ctx,
+                    stream,
+                ),
+            };
             let join_res = shared_overlap_guard.join();
-            qtip_res?;
+            routed_res?;
             join_res?;
             let _ = super::qwen4_compact_ops::take_gate_scalars(
                 input,
@@ -976,6 +1001,7 @@ impl MoeLayer {
         if is_ep_prefill_early
             || self.has_fq4_routed()
             || self.has_qtip_prefill()
+            || self.has_fp8_routed()
             || super::dump::enabled()
             || !super::qwen4_router_pipe::fused_sort_plan_active(
                 qwen4_compact_active,

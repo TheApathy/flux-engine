@@ -56,6 +56,16 @@ impl MoeLayer {
                 stream,
             );
         }
+        if self.has_fp8_routed() {
+            return self.forward_fp8_prefill_routed(
+                expert_input,
+                expert_offsets,
+                sorted_token_ids,
+                num_tokens,
+                ctx,
+                stream,
+            );
+        }
 
         macro_rules! prof_step {
             ($label:expr) => {

@@ -66,13 +66,13 @@ impl MoeLayer {
     pub fn set_fp8_experts(
         &mut self,
         experts: &[Fp8ExpertWeight],
-        shared_expert: Fp8ExpertWeight,
+        shared_expert: Option<Fp8ExpertWeight>,
         gpu: &dyn GpuBackend,
     ) -> Result<()> {
         self.fp8_gate_weight_ptrs = Some(build_fp8_ptr_table(experts, |e| &e.gate_proj, gpu)?);
         self.fp8_up_weight_ptrs = Some(build_fp8_ptr_table(experts, |e| &e.up_proj, gpu)?);
         self.fp8_down_weight_ptrs = Some(build_fp8_ptr_table(experts, |e| &e.down_proj, gpu)?);
-        self.fp8_shared_expert = Some(shared_expert);
+        self.fp8_shared_expert = shared_expert;
         Ok(())
     }
 

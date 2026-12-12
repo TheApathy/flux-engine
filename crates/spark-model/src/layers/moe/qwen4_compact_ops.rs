@@ -2060,6 +2060,11 @@ impl MoeLayer {
                 &qtip, input, offsets, sorted_ids, rows, ctx, stream,
             );
         }
+        if self.has_fp8_routed() {
+            qwen4_prefill_compact::validate_context(ctx, rows)?;
+            SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
+            return self.forward_fp8_prefill_routed(input, offsets, sorted_ids, rows, ctx, stream);
+        }
         qwen4_prefill_compact::validate_context(ctx, rows)?;
         self.validate_qwen4_prefill_moe()?;
         ensure!(

@@ -160,12 +160,23 @@ impl MoeLayer {
         let is_ep = ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
         let k3_sort_bytes = (3 * top_k as usize) * 12 + (num_experts as usize + 1) * 4;
 
-        if let (Some(gp), Some(up), Some(dp), Some(sh)) = (
+        if let (Some(gp), Some(up), Some(dp)) = (
             &self.fp8_gate_weight_ptrs,
             &self.fp8_up_weight_ptrs,
             &self.fp8_down_weight_ptrs,
-            &self.fp8_shared_expert,
         ) {
+            let sh_gate = self
+                .fp8_shared_expert
+                .as_ref()
+                .map_or(&super::fp8_routed_qwen4::NULL_FP8_WEIGHT, |s| &s.gate_proj);
+            let sh_up = self
+                .fp8_shared_expert
+                .as_ref()
+                .map_or(&super::fp8_routed_qwen4::NULL_FP8_WEIGHT, |s| &s.up_proj);
+            let sh_down = self
+                .fp8_shared_expert
+                .as_ref()
+                .map_or(&super::fp8_routed_qwen4::NULL_FP8_WEIGHT, |s| &s.down_proj);
             // FP8 batch3 path
             ops::moe_expert_gate_up_shared_fp8_batch3(
                 ctx.gpu,
@@ -178,9 +189,9 @@ impl MoeLayer {
                 up.scale_ptrs,
                 expert_up_out,
                 indices_dev,
-                &sh.gate_proj,
+                sh_gate,
                 shared_gate_scratch,
-                &sh.up_proj,
+                sh_up,
                 shared_up_scratch,
                 inter,
                 h,
@@ -198,13 +209,24 @@ impl MoeLayer {
                 indices_dev,
                 shared_gate_scratch,
                 shared_up_scratch,
-                &sh.down_proj,
+                sh_down,
                 shared_down_out,
                 h,
                 inter,
                 top_k,
                 stream,
             )?;
+            if self.fp8_shared_expert.is_none() {
+                self.run_non_fp8_shared_expert(
+                    expert_input,
+                    shared_gate_scratch,
+                    shared_up_scratch,
+                    shared_down_out,
+                    3,
+                    ctx,
+                    stream,
+                )?;
+            }
             // EP fix: after silu_down, expert_gate_out is free — use as zero buffer
             let shared_for_blend = if is_ep && !shared_down_out.is_null() {
                 ctx.gpu

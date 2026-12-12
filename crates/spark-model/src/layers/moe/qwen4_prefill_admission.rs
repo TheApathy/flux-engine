@@ -46,14 +46,7 @@ impl MoeLayer {
         super::qwen4_prefill_compact::validate_handles(self.qwen4_compact)?;
         let transposed = self.qwen4_compact.is_some_and(|kernels| kernels.transposed);
         let streamed = self.qwen4_compact.is_some_and(|kernels| kernels.streamed);
-        ensure!(
-            self.fp8_gate_weight_ptrs.is_none()
-                && self.fp8_up_weight_ptrs.is_none()
-                && self.fp8_down_weight_ptrs.is_none()
-                && self.fp8_shared_expert.is_none(),
-            "Qwen4 MoE-only prefill rejects native FP8 expert fallback"
-        );
-        if self.has_fq4_routed() || self.has_qtip_prefill() {
+        if self.has_fq4_routed() || self.has_qtip_prefill() || self.has_fp8_routed() {
             ensure!(
                 self.weights.router_pre_norm.is_none()
                     && self.pre_expert_norm.is_none()
@@ -75,10 +68,17 @@ impl MoeLayer {
                 ]
                 .into_iter()
                 .all(|k| k != 0),
-                "Qwen4 FQ4 prefill requires routing, sort, reduce, and blend kernels"
+                "Qwen4 FQ4/QTIP/FP8 prefill requires routing, sort, reduce, and blend kernels"
             );
             return Ok(());
         }
+        ensure!(
+            self.fp8_gate_weight_ptrs.is_none()
+                && self.fp8_up_weight_ptrs.is_none()
+                && self.fp8_down_weight_ptrs.is_none()
+                && self.fp8_shared_expert.is_none(),
+            "Qwen4 MoE-only prefill rejects native FP8 expert fallback"
+        );
         if transposed {
             let tables = self.gate_ptrs_t.as_ref().is_some_and(table_valid)
                 && self.up_ptrs_t.as_ref().is_some_and(table_valid)
