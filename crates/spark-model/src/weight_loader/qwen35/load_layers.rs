@@ -268,18 +268,25 @@ pub(super) fn load_layers(
         let qtip_decode_only = crate::layers::moe::qtip_backend::qtip_decode_only_enabled();
         let use_qtip_layer =
             qtip_moe_dir.is_some() && (i >= 64 || (qtip_skip_mask & (1u64 << i)) == 0);
-        let use_native_fp8_experts =
-            native_fp8 && !force_nvfp4_moe && !use_fq4_layer && !use_qtip_layer;
+        let use_native_fp8_experts = native_fp8
+            && !force_nvfp4_moe
+            && !use_fq4_layer
+            && (!use_qtip_layer || qtip_decode_only);
         let skip_nvfp4_experts =
             use_native_fp8_experts || use_fq4_layer || (use_qtip_layer && !qtip_decode_only);
         if use_qtip_layer {
             if qtip_decode_only {
+                let prefill_kind = if use_native_fp8_experts {
+                    "FP8"
+                } else {
+                    "NVFP4"
+                };
                 tracing::info!(
-                    "Layer {i:02}: dual-resident NVFP4 prefill + QTIP Had-64 3.25-bpw decode/verify active"
+                    "Layer {i:02}: dual-resident {prefill_kind} prefill + QTIP Had-64 decode/verify active"
                 );
             } else {
                 tracing::info!(
-                    "Layer {i:02}: skipping NVFP4 routed experts (QTIP Had-64 3.25-bpw sidecar active)"
+                    "Layer {i:02}: skipping NVFP4 routed experts (QTIP Had-64 sidecar active)"
                 );
             }
         } else if use_fq4_layer {

@@ -164,14 +164,14 @@ impl QtipMoeGeometry {
 pub(crate) const QTIP_QWEN4_MAX_PREFILL_ROWS: usize = 8192;
 pub(crate) const QTIP_SMALL_M_MAX_ROWS: usize = 64;
 pub(crate) const QTIP_MIN_BITS_X2: u32 = 4;
-pub(crate) const QTIP_MAX_BITS_X2: u32 = 7;
+pub(crate) const QTIP_MAX_BITS_X2: u32 = 8;
 
 const QTIP_CUDA_MODULE: &str = "qwen4_qtip_moe";
 const QTIP_ALIGN_BYTES: usize = 256;
 const QTIP_PF64_M_TILE: usize = 64;
 const QTIP_LUT_ENTRIES: usize = 256;
 const QTIP_SMALL_M_TILES: [u32; 4] = [8, 16, 24, 32];
-const QTIP_BITS_X2_TABLE: [u32; 4] = [4, 5, 6, 7];
+const QTIP_BITS_X2_TABLE: [u32; 5] = [4, 5, 6, 7, 8];
 
 /// Resolves `ATLAS_QWEN4_QTIP_MOE_DIR` when set and non-empty.
 #[must_use]
@@ -542,14 +542,14 @@ struct QtipQwen4Kernels {
     buckets_from_offsets: KernelHandle,
     reduce_slots8_bf16: KernelHandle,
     reduce_slots8_blend_bf16: KernelHandle,
-    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
-    stage1_small: [[KernelHandle; 4]; 4],
-    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
-    stage2_small: [[KernelHandle; 4]; 4],
-    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)]`.
-    stage1_pf64_8w: [KernelHandle; 4],
-    /// Indexed by `[bits_idx (0..4 for bits_x2=4..=7)]`.
-    stage2_pf64_8w: [KernelHandle; 4],
+    /// Indexed by `[bits_idx (0..5 for bits_x2=4..=8)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
+    stage1_small: [[KernelHandle; 4]; 5],
+    /// Indexed by `[bits_idx (0..5 for bits_x2=4..=8)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
+    stage2_small: [[KernelHandle; 4]; 5],
+    /// Indexed by `[bits_idx (0..5 for bits_x2=4..=8)]`.
+    stage1_pf64_8w: [KernelHandle; 5],
+    /// Indexed by `[bits_idx (0..5 for bits_x2=4..=8)]`.
+    stage2_pf64_8w: [KernelHandle; 5],
 }
 
 #[derive(Clone, Copy)]
@@ -719,10 +719,10 @@ pub(crate) fn ensure_qtip_runtime_ready(
             .with_context(|| format!("missing CUDA kernel {QTIP_CUDA_MODULE}::{name}"))
     };
 
-    let mut stage1_small = [[KernelHandle(0); 4]; 4];
-    let mut stage2_small = [[KernelHandle(0); 4]; 4];
-    let mut stage1_pf64_8w = [KernelHandle(0); 4];
-    let mut stage2_pf64_8w = [KernelHandle(0); 4];
+    let mut stage1_small = [[KernelHandle(0); 4]; 5];
+    let mut stage2_small = [[KernelHandle(0); 4]; 5];
+    let mut stage1_pf64_8w = [KernelHandle(0); 5];
+    let mut stage2_pf64_8w = [KernelHandle(0); 5];
     for (bi, &bits_x2) in QTIP_BITS_X2_TABLE.iter().enumerate() {
         for (mi, &mt) in QTIP_SMALL_M_TILES.iter().enumerate() {
             stage1_small[bi][mi] = req(&format!("qwen4_qtip_stage1_b{bits_x2}_m{mt}"))?;
@@ -1710,7 +1710,8 @@ mod tests {
     #[test]
     fn qtip_byte_math_rejects_invalid_bits_and_geometry() {
         assert!(bits_x2_table_index(3).is_err());
-        assert!(bits_x2_table_index(8).is_err());
+        assert_eq!(bits_x2_table_index(8).unwrap(), 4);
+        assert!(bits_x2_table_index(9).is_err());
         assert!(qtip_w13_routed_q_bytes(0, 2048, 512, 6).is_err());
         assert!(qtip_w13_routed_q_bytes(256, 2000, 512, 6).is_err());
         assert!(qtip_w13_routed_q_bytes(256, 2048, 500, 6).is_err());

@@ -196,7 +196,7 @@ __device__ __forceinline__ void qtip_store_row16_sW_lut4(
     const uint32_t lo32 = __funnelshift_r(w0, w1, bsh);
     const uint32_t hi32 = __funnelshift_r(w1, w2, bsh);
     uint32_t ex32 = 0u;
-    if constexpr (BITS_X2 == 7) {
+    if constexpr (BITS_X2 >= 7) {
         const uint32_t w3 = (widx + 3 < WORDS) ? tile_u32[widx + 3] : 0u;
         ex32 = __funnelshift_r(w2, w3, bsh);
     }
@@ -207,7 +207,7 @@ __device__ __forceinline__ void qtip_store_row16_sW_lut4(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 == 7) {
+        } else if constexpr (BITS_X2 >= 7) {
             win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
         } else {
             win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
@@ -239,7 +239,7 @@ __device__ __forceinline__ void qtip_store_row16_sW(
     const uint32_t lo32 = __funnelshift_r(w0, w1, bsh);
     const uint32_t hi32 = __funnelshift_r(w1, w2, bsh);
     uint32_t ex32 = 0u;
-    if constexpr (BITS_X2 == 7) {
+    if constexpr (BITS_X2 >= 7) {
         const uint32_t w3 = (widx + 3 < WORDS) ? tile_u32[widx + 3] : 0u;
         ex32 = __funnelshift_r(w2, w3, bsh);
     }
@@ -250,7 +250,7 @@ __device__ __forceinline__ void qtip_store_row16_sW(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 == 7) {
+        } else if constexpr (BITS_X2 >= 7) {
             win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
         } else {
             win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
@@ -280,7 +280,7 @@ __device__ __forceinline__ float qtip_dot_row16_f32(
     const uint32_t lo32 = __funnelshift_r(w0, w1, bsh);
     const uint32_t hi32 = __funnelshift_r(w1, w2, bsh);
     uint32_t ex32 = 0u;
-    if constexpr (BITS_X2 == 7) {
+    if constexpr (BITS_X2 >= 7) {
         const uint32_t w3 = (widx + 3 < WORDS) ? tile_u32[widx + 3] : 0u;
         ex32 = __funnelshift_r(w2, w3, bsh);
     }
@@ -295,7 +295,7 @@ __device__ __forceinline__ float qtip_dot_row16_f32(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 == 7) {
+        } else if constexpr (BITS_X2 >= 7) {
             win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
         } else {
             win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
@@ -327,7 +327,7 @@ __device__ __forceinline__ float qtip_dot_row16_f32_lut4(
     const uint32_t lo32 = __funnelshift_r(w0, w1, bsh);
     const uint32_t hi32 = __funnelshift_r(w1, w2, bsh);
     uint32_t ex32 = 0u;
-    if constexpr (BITS_X2 == 7) {
+    if constexpr (BITS_X2 >= 7) {
         const uint32_t w3 = (widx + 3 < WORDS) ? tile_u32[widx + 3] : 0u;
         ex32 = __funnelshift_r(w2, w3, bsh);
     }
@@ -342,7 +342,7 @@ __device__ __forceinline__ float qtip_dot_row16_f32_lut4(
             win = lo32 & 0xFFFFu;
         } else if (bit_off < 32) {
             win = __funnelshift_r(lo32, hi32, bit_off) & 0xFFFFu;
-        } else if constexpr (BITS_X2 == 7) {
+        } else if constexpr (BITS_X2 >= 7) {
             win = __funnelshift_r(hi32, ex32, bit_off - 32) & 0xFFFFu;
         } else {
             win = (hi32 >> (bit_off - 32)) & 0xFFFFu;
@@ -1954,7 +1954,7 @@ void qwen4_qtip_reduce_slots8_blend_bf16(
 }
 
 // ============================================================================
-// 5. Instantiated `extern "C"` Entry Points for BITS_X2 in {4, 5, 6, 7}
+// 5. Instantiated `extern "C"` Entry Points for BITS_X2 in {4, 5, 6, 7, 8}
 // ============================================================================
 #define DEFINE_QTIP_S1(B, M, MIN_BLOCKS)                                               \
     extern "C" __global__ __launch_bounds__(128, MIN_BLOCKS)                           \
@@ -2070,6 +2070,7 @@ DEFINE_QTIP_FOR_BITS(4)
 DEFINE_QTIP_FOR_BITS(5)
 DEFINE_QTIP_FOR_BITS(6)
 DEFINE_QTIP_FOR_BITS(7)
+DEFINE_QTIP_FOR_BITS(8)
 
 #undef DEFINE_QTIP_FOR_BITS
 #undef DEFINE_QTIP_PF64_S2
