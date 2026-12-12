@@ -17,6 +17,7 @@ pub mod cublaslt;
 pub mod cuda_backend;
 #[cfg(unix)]
 pub mod fast_weights;
+pub mod gdsf_clock;
 pub mod gpu;
 #[allow(clippy::missing_const_for_thread_local)]
 pub mod gpu_capture_region;

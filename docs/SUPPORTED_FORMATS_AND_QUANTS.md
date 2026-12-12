@@ -32,7 +32,7 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
 | **Qwen3.8 / Qwen3.6 / Qwen3 Dense** | `Qwen3.8-27B`, `AEON-Q36-27B`, Qwen3/Qwen2.5 dense + VL | `BF16`, `FP8`, `NVFP4`, dense FFN QTIP sidecar | `DFlash2` (`γ=15`), `FP8`/`NVFP4` KV cache, Qwen ViT CUDA vision encoder |
 | **GLM-5.3 MoE** | `GLM-5.3-Flash` (`45L`, `288E`) & full `GLM-5.3` (`78L`, `256E`, `glm53v`, up to `1M` ctx) | `FQ4` (`fq4-e8f16`), `EXL3` (`2.05 bpw`), **`EXLR8-v4` (`K2/K3/K4` routed + `K6` dense)**, `NVFP4`, `FP8` | Hybrid `DFlash2` + `--dflash --ngram`, `FP8`/`BF16` MLA KV cache + host-RAM tier (`--kv-host-tier-gb`), `TP=4` FP8 P2P wire |
 | **DeepSeek-V4.1 MoE** | `DeepSeek-V4.1-Flash-Next` (`MLA` + MoE + vision) | `FQ4`, `NVFP4`, `FP8` | Native MTP, `512K` context, CUDA vision encoder |
-| **Gemma-4 / Llama / Mistral / MiniMax-M2** | `Gemma-4 26B-A4B`, `Llama-3.x`, `MiniMax-M2` | `BF16`, `FP8`, `NVFP4`, `W4A16` | Paged attention, prefix caching, `xgrammar` structured outputs |
+| **Gemma-4 / Llama / Mistral / MiniMax-M2 / Looped (`ouro`/`varloop`)** | `Gemma-4 26B-A4B`, `Llama-3.x`, `MiniMax-M2`, `Looped-Qwen3.8-Flash-Next`, native `Ouro`/`varloop` | `BF16`, `FP8`, `NVFP4`, `W4A16`, `LoopCD` / adaptive halting | Paged attention, prefix caching, `xgrammar`, PonderNet/Ouro early-exit compaction + speculative rollback |
 
 ---
 
@@ -55,13 +55,15 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
   - `--dflash --draft-model <path> --dflash-gamma 15 --dflash-quantization nvfp4` — `Q4-DSpark-16` / `DFlash2` (`32K` hot-vocab head, WideEngram-56, retained verify CUDA graphs).
   - `--speculative --num-drafts 4` — Native MTP (`K=5`/`K=7`) with history/n-gram drafting.
   - `--dflash --ngram` — Hybrid `DFlash2` + n-gram acceleration for `GLM-5.3-Flash`.
-- **KV Cache & Memory Tiering:**
+- **KV Cache, Compression & Memory Tiering:**
   - `--kv-cache-dtype bf16 | fp8 | nvfp4` (plus `TurboQuant+` KV compression; see [`turboquant-plus.md`](turboquant-plus.md)).
-  - `--kv-host-tier-gb <GB>` (`ATLAS_KV_HOST_TIER_GB`) — Pinned host-RAM KV tier (L2 ahead of NVMe `HighSpeedSwap`), unlocking `1M` extended-context (`--max-seq-len 1048576`) without requiring all blocks to stay HBM-resident.
+  - `--kv-host-tier-gb <GB>` (`ATLAS_KV_HOST_TIER_GB`) — Pinned host-RAM KV tier (L2 ahead of NVMe `HighSpeedSwap`) with **`Turbo4Bit` (`3.55×` vs BF16, `37.1 dB` SQNR)** and **`Nvfp4Block16` (`3.55×` vs BF16)** host-tier KV page compression, unlocking `1M` extended-context (`--max-seq-len 1048576`) without requiring all blocks to stay HBM-resident.
+  - **Lossless `DFloat4 + CSF` NVFP4 compression** (`16–21%+` lossless VRAM savings on scale+nibbles) and **Zero-Stall Dual-Precision MoE Residency** (hot NVFP4/QTIP-5bpw + VRAM-resident 2.0–2.5 bpw shadow cold experts + `DFlash2`/`MTP` lookahead promotion).
   - `ATLAS_QWEN4_GDN_H_FP16=1` — Halves GDN recurrent state memory for `C=8..32` concurrent cohorts.
   - Host/NVMe-streamed PLE (`D4S4` / `io_uring`) keeps large per-layer embeddings off GPU VRAM.
-- **Prefix Caching & Exact Replay:**
-  - `--enable-prefix-caching --experimental-dflash-prefix-caching` with `ATLAS_MARCONI_EXACT=1` for exact leaf-logit prefix reuse across multi-turn agent sessions.
+- **Prefix Caching, Spine Fusion & Exact Replay:**
+  - `--enable-prefix-caching --experimental-dflash-prefix-caching` with `ATLAS_MARCONI_EXACT=1` and opt-in **Compute-Time Cost-Density GDSF eviction** (`ATLAS_PREFIX_CACHE_POLICY=gdsf`, protecting expensive deep hybrid attention+GDN prefixes with gated D2H offload and ancestor-safe retry promotion).
+  - Zero-spill `sm_121a`/`sm_120a` persistent spine kernels (`qwen4_spine_router_gate_fused.cu`): single-launch PDL `RMSNorm + Packed [E+16, H] Router + Shared-Gate`, `M=1..64` 3-stage PDL decode mHC, and fused `Shared+Routed MoE + Next-Layer FP8 RMSNorm` epilogue.
 - **Multi-GPU, APIs, Recipes & Benchmark Cards:**
   - Native `TP=1..8` and `EP=1..8` across single-node and multi-node clusters, including **4-rank PCIe Gen5 FP8 P2P wire AllReduce** (`ATLAS_TP_FP8_WIRE=1 ATLAS_TP_FP8_P2P=1`, registered `128 MiB` `TP=4` FP8 staging buffers; built-in recipe `glm-5.3-exlr8-tp4-rtxpro6000.yaml` / `recipes/flux-glm53-exlr8-tp4.env`).
   - OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), Ollama discovery, `xgrammar` constrained JSON/grammar decoding, and compact ANSI/PNG benchmark cards (`repro-kit/flux-bench card` or `python3 scripts/flux_bench_card.py bench.json --png card.png`).

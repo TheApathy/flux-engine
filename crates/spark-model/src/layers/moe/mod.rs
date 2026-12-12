@@ -10,6 +10,7 @@
 // submodules. We took ours on this file but need to declare the new files
 // so their pub items are reachable.
 pub(crate) mod bounded_transpose;
+pub mod dual_residency;
 mod dump;
 mod forward_prefill_routed;
 pub(crate) mod fp8_routed_qwen4;

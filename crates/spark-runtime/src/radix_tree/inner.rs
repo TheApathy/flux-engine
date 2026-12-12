@@ -4,9 +4,14 @@
 //! [`super::RadixTree`] public API. Token sequences are chunked at
 //! `block_size` granularity; each node holds one physical KV block index.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::time::Instant;
 
+use crate::gdsf_clock::{
+    AncestorPromotionResult, D2hOffloadGateConfig, D2hOffloadTask, EvictionPolicyKind,
+    GdsfClockPolicy, GdsfMetrics, PrefixBlockCostModel,
+};
 use crate::prefix_cache::ProtectionClass;
 
 type NodeId = usize;
@@ -74,6 +79,14 @@ pub(super) struct RadixNode {
     /// Defaults to [`ProtectionClass::Cached`], preserving exact legacy LRU order
     /// when no nodes are tagged.
     protection: ProtectionClass,
+    /// 1-based full-block depth from the tree root (`0` for root/sentinel nodes).
+    depth_blocks: usize,
+    /// Block size (tokens) associated with this node when inserted.
+    block_size_tokens: usize,
+    /// Cumulative access/hit frequency for GDSF cost-density scoring.
+    hit_count: u64,
+    /// Cached GDSF priority `H(i) = L + (freq * cost_ms) / bytes`.
+    gdsf_priority: f64,
 }
 
 fn block_overlaps_noncausal_span(
@@ -158,10 +171,18 @@ pub(super) struct RadixTreeInner {
     /// calls so the caller can `inc_ref` each block in `PagedKvCache` exactly
     /// once.
     newly_adopted_phys: Vec<u32>,
+    /// Active eviction strategy (defaults to `Lru` so existing behavior is unchanged).
+    eviction_policy: EvictionPolicyKind,
+    /// Compute-time cost-density GDSF clock & gated D2H offload queue.
+    gdsf_clock: GdsfClockPolicy,
 }
 
 impl RadixTreeInner {
-    pub(super) fn new() -> Self {
+    pub(super) fn with_policy_and_offload(
+        eviction_policy: EvictionPolicyKind,
+        cost_model: PrefixBlockCostModel,
+        offload_config: D2hOffloadGateConfig,
+    ) -> Self {
         let root = RadixNode {
             children: HashMap::new(),
             block_idx: u32::MAX,     // sentinel — root has no block
@@ -178,6 +199,10 @@ impl RadixTreeInner {
             has_noncausal: false,
             qsa_populated: true,
             protection: ProtectionClass::Cached,
+            depth_blocks: 0,
+            block_size_tokens: 0,
+            hit_count: 0,
+            gdsf_priority: 0.0,
         };
         Self {
             nodes: vec![root],
@@ -189,7 +214,38 @@ impl RadixTreeInner {
             orphaned_phys: Vec::new(),
             orphaned_disk: Vec::new(),
             newly_adopted_phys: Vec::new(),
+            eviction_policy,
+            gdsf_clock: GdsfClockPolicy::with_offload_config(cost_model, offload_config),
         }
+    }
+
+    pub(super) const fn eviction_policy(&self) -> EvictionPolicyKind {
+        self.eviction_policy
+    }
+
+    pub(super) const fn gdsf_metrics(&self) -> GdsfMetrics {
+        self.gdsf_clock.metrics()
+    }
+
+    pub(super) fn dispatch_d2h_offload_quantum(&mut self) -> Vec<D2hOffloadTask> {
+        self.gdsf_clock.offload_gate_mut().dispatch_quantum()
+    }
+
+    pub(super) fn complete_d2h_offload(&mut self, bytes: u64) {
+        self.gdsf_clock.offload_gate_mut().complete_inflight(bytes);
+    }
+
+    pub(super) fn reset_d2h_offload_quantum(&mut self) {
+        self.gdsf_clock.offload_gate_mut().reset_quantum();
+    }
+
+    fn record_node_hit(&mut self, node_id: NodeId) {
+        let node = &mut self.nodes[node_id];
+        node.hit_count = node.hit_count.saturating_add(1);
+        let freq = node.hit_count;
+        let depth = node.depth_blocks;
+        let block_size = node.block_size_tokens;
+        node.gdsf_priority = self.gdsf_clock.record_hit(freq, depth, block_size);
     }
 
     #[inline]
@@ -224,6 +280,10 @@ impl RadixTreeInner {
             has_noncausal: false,
             qsa_populated: true,
             protection: ProtectionClass::Cached,
+            depth_blocks: 0,
+            block_size_tokens: 0,
+            hit_count: 0,
+            gdsf_priority: 0.0,
         };
         let id = self.alloc_node(node);
         self.salt_roots.insert(cache_salt, id);
@@ -431,6 +491,7 @@ impl RadixTreeInner {
                     ) {
                         self.nodes[node_id].protection = ProtectionClass::Cached;
                     }
+                    self.record_node_hit(node_id);
                 }
             }
             return (matched_blocks, matched_disk, matched_tokens);
@@ -484,6 +545,7 @@ impl RadixTreeInner {
                 ) {
                     self.nodes[node_id].protection = ProtectionClass::Cached;
                 }
+                self.record_node_hit(node_id);
             }
             if let Some((child_id, suffix_key)) = subblock_child {
                 self.nodes[child_id].ref_count += 1;
@@ -494,6 +556,7 @@ impl RadixTreeInner {
                 ) {
                     self.nodes[child_id].protection = ProtectionClass::Cached;
                 }
+                self.record_node_hit(child_id);
                 self.subblock_pins
                     .entry((current, suffix_key))
                     .or_default()
@@ -564,6 +627,7 @@ impl RadixTreeInner {
                 ) {
                     self.nodes[child].protection = ProtectionClass::Cached;
                 }
+                self.record_node_hit(child);
                 current = child;
             } else {
                 break;
@@ -640,6 +704,84 @@ impl RadixTreeInner {
             }
         }
         classes
+    }
+
+    /// Atomically verify and promote every ancestor along `tokens` from root to leaf.
+    ///
+    /// If any ancestor block is missing, leaves all node refcounts and protection tiers
+    /// unchanged and reports the first missing ancestor index so the caller can reload
+    /// the missing lineage and retry cleanly.
+    pub(super) fn promote_prefix_ancestor_safe_salted(
+        &mut self,
+        tokens: &[u32],
+        block_size: usize,
+        class: ProtectionClass,
+        cache_salt: u64,
+    ) -> AncestorPromotionResult {
+        if block_size == 0 {
+            self.gdsf_clock.record_ancestor_retry();
+            return AncestorPromotionResult::NeedsAncestorReload {
+                valid_prefix_blocks: 0,
+                missing_block_index: 0,
+                total_blocks: 0,
+            };
+        }
+        let num_full_blocks = tokens.len() / block_size;
+        if num_full_blocks == 0 {
+            return AncestorPromotionResult::Promoted {
+                pinned_blocks: Vec::new(),
+                lineage_depth: 0,
+            };
+        }
+        let Some(mut current) = self.root_for_salt(cache_salt) else {
+            self.gdsf_clock.record_ancestor_retry();
+            return AncestorPromotionResult::NeedsAncestorReload {
+                valid_prefix_blocks: 0,
+                missing_block_index: 0,
+                total_blocks: num_full_blocks,
+            };
+        };
+
+        let mut lineage_nodes = Vec::with_capacity(num_full_blocks);
+        let mut pinned_blocks = Vec::with_capacity(num_full_blocks);
+        let mut parent_ctx_hash = cache_salt;
+        for i in 0..num_full_blocks {
+            let chunk = &tokens[i * block_size..(i + 1) * block_size];
+            let expected_hash = context_hash_combine(parent_ctx_hash, chunk);
+            match self.nodes[current].children.get(chunk) {
+                Some(&child)
+                    if self.nodes[child].context_hash == expected_hash
+                        && self.nodes[child].ref_count > 0
+                        && self.nodes[child].block_idx != u32::MAX =>
+                {
+                    lineage_nodes.push(child);
+                    pinned_blocks.push(self.nodes[child].block_idx);
+                    parent_ctx_hash = expected_hash;
+                    current = child;
+                }
+                _ => {
+                    self.gdsf_clock.record_ancestor_retry();
+                    return AncestorPromotionResult::NeedsAncestorReload {
+                        valid_prefix_blocks: i,
+                        missing_block_index: i,
+                        total_blocks: num_full_blocks,
+                    };
+                }
+            }
+        }
+
+        let access = self.next_access();
+        for node_id in lineage_nodes {
+            self.nodes[node_id].ref_count += 1;
+            self.nodes[node_id].last_access = access;
+            self.nodes[node_id].protection = class;
+            self.record_node_hit(node_id);
+        }
+        self.gdsf_clock.record_promotion();
+        AncestorPromotionResult::Promoted {
+            pinned_blocks,
+            lineage_depth: num_full_blocks,
+        }
     }
 
     /// Decrement ref_count on all nodes along the matched path (including any
@@ -1012,6 +1154,7 @@ impl RadixTreeInner {
                 if is_seq_owned {
                     self.nodes[child].ref_count += 1;
                 }
+                self.record_node_hit(child);
                 parent_ctx_hash = ctx_hash;
                 current = child;
             } else {
@@ -1021,6 +1164,8 @@ impl RadixTreeInner {
                         (old_disk != u32::MAX && old_disk != disk_id).then_some(old_disk);
                     self.record_displaced_partial(current, disp_phys, disp_disk);
                 }
+                let depth_blocks = i + 1;
+                let gdsf_priority = self.gdsf_clock.initial_priority(depth_blocks, block_size);
                 let node = RadixNode {
                     children: HashMap::new(),
                     block_idx: block_table[i],
@@ -1037,6 +1182,10 @@ impl RadixTreeInner {
                     has_noncausal,
                     qsa_populated: false,
                     protection: ProtectionClass::Cached,
+                    depth_blocks,
+                    block_size_tokens: block_size,
+                    hit_count: 1,
+                    gdsf_priority,
                 };
                 let child_id = self.alloc_node(node);
                 self.nodes[current]
@@ -1133,7 +1282,7 @@ impl RadixTreeInner {
                 break;
             }
 
-            let mut best: Option<(NodeId, u8, u64)> = None;
+            let mut best: Option<(NodeId, ProtectionClass, f64, u64)> = None;
             for (id, node) in self.nodes.iter().enumerate() {
                 if id == self.root {
                     continue;
@@ -1143,23 +1292,46 @@ impl RadixTreeInner {
                     && node.children.is_empty()
                     && node.block_idx != u32::MAX
                 {
-                    let tier = node.protection.eviction_priority(now);
-                    match best {
-                        None => best = Some((id, tier, node.last_access)),
-                        Some((_, best_tier, best_access))
-                            if (tier, node.last_access) < (best_tier, best_access) =>
-                        {
-                            best = Some((id, tier, node.last_access));
+                    let is_better = match best {
+                        None => true,
+                        Some((_, best_prot, best_prio, best_access)) => {
+                            match self.eviction_policy {
+                                EvictionPolicyKind::Lru => {
+                                    (node.protection.eviction_priority(now), node.last_access)
+                                        < (best_prot.eviction_priority(now), best_access)
+                                }
+                                EvictionPolicyKind::GdsfCostDensity => {
+                                    GdsfClockPolicy::compare_candidates(
+                                        node.protection,
+                                        node.gdsf_priority,
+                                        node.last_access,
+                                        best_prot,
+                                        best_prio,
+                                        best_access,
+                                        now,
+                                    ) == Ordering::Less
+                                }
+                            }
                         }
-                        _ => {}
+                    };
+                    if is_better {
+                        best = Some((id, node.protection, node.gdsf_priority, node.last_access));
                     }
                 }
             }
 
             match best {
-                Some((node_id, _, _)) => {
+                Some((node_id, _, victim_priority, _)) => {
                     let block = self.nodes[node_id].block_idx;
                     let disk = self.nodes[node_id].disk_block_id;
+                    let victim_depth = self.nodes[node_id].depth_blocks;
+                    if self.eviction_policy == EvictionPolicyKind::GdsfCostDensity {
+                        let _ = self.gdsf_clock.record_eviction_and_offload(
+                            victim_priority,
+                            block,
+                            victim_depth,
+                        );
+                    }
                     freed_phys.push(block);
                     freed_disk.push(disk);
 
@@ -1208,6 +1380,10 @@ impl RadixTreeInner {
                     self.nodes[node_id].partial_suffix_refs = 0;
                     self.nodes[node_id].qsa_populated = false;
                     self.nodes[node_id].protection = ProtectionClass::Cached;
+                    self.nodes[node_id].depth_blocks = 0;
+                    self.nodes[node_id].block_size_tokens = 0;
+                    self.nodes[node_id].hit_count = 0;
+                    self.nodes[node_id].gdsf_priority = 0.0;
                     self.free_nodes.push(node_id);
                 }
                 None => break,

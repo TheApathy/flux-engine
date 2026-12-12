@@ -52,6 +52,7 @@ pub(crate) mod qwen4_prefill_native;
 pub mod qwen4_qsa;
 pub mod qwen4_verify_lanes;
 pub mod shared_splitk;
+pub mod varloop_halting;
 pub mod vision_encoder;
 
 pub use attn_res::{
@@ -96,6 +97,10 @@ pub use qwen4_mtp::Qwen4MtpHead;
 pub use qwen4_ple::Qwen4PleLayer;
 pub use qwen4_ple::{PleRowSelection, QWEN4_PLE_HEADS, Qwen4PleHasher};
 pub use qwen4_qsa::Qwen4QsaIndexer;
+pub use varloop_halting::{
+    ActiveTokenSet, TokenLoopState, VarLoopHaltingController, VarLoopHaltingError,
+    VarLoopRollbackOutcome, VarLoopStepOutcome, VarLoopVerifySnapshot,
+};
 pub use vision_encoder::{MergerLayer, ViTBlock, VisionEncoder};
 mod glm53_vision_exl3;
 mod glm53_vision_timing;

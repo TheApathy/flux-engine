@@ -520,6 +520,10 @@ pub struct ModelConfig {
     pub adapter_max_rank: usize,
     #[serde(skip)]
     pub loop_config: Option<LoopAdapterConfig>,
+    /// Native variable-depth looped transformer config (`varloop` / Ouro),
+    /// auto-populated from HuggingFace `config.json` with zero external adapter.
+    #[serde(skip)]
+    pub varloop: Option<VarLoopConfig>,
 }
 
 /// Advertised weight-quantization layout, as declared in the HF
@@ -852,6 +856,11 @@ mod factory;
 mod glm5_next;
 pub mod loop_adapter;
 pub use loop_adapter::{CkptFinalMetadataV3, LoopAdapterConfig, LoopCdMode, LoopCdRef};
+pub mod varloop;
+pub use varloop::{
+    DEFAULT_VARLOOP_HALTING_THRESHOLD, LoopStepEmbedding, VarLoopConfig, VarLoopConfigError,
+    VarLoopGateKind, VarLoopKvPolicy, parse_varloop_config,
+};
 mod methods;
 mod parsers;
 #[cfg(test)]
@@ -888,6 +897,9 @@ pub(crate) fn finalize_config(config: &mut ModelConfig, raw: &serde_json::Value)
     if config.quantization_config.is_none() {
         config.quantization_config = parse_quantization_config_checked(raw)?;
     }
+    if config.varloop.is_none() {
+        config.varloop = parse_varloop_config(raw, config.num_hidden_layers)?;
+    }
     validate_config(config)
 }
 
@@ -909,6 +921,10 @@ pub(crate) fn validate_config(config: &ModelConfig) -> Result<()> {
             "SSM model detected but linear_num_key_heads is 0 in config.json. \
              This field is required for SSM/GDN layer initialization."
         );
+    }
+
+    if let Some(ref varloop) = config.varloop {
+        varloop.validate()?;
     }
 
     Ok(())

@@ -11,6 +11,7 @@
 #![deny(clippy::all)]
 
 pub mod bit_budget;
+pub mod csf_nvfp4;
 pub mod dfloat4;
 pub mod e8_nvfp4;
 pub mod exlr8_manifest;

@@ -144,6 +144,7 @@ impl ModelConfig {
             deepseek_vision: None,
             adapter_max_rank: 0,
             loop_config: None,
+            varloop: None,
             pp_rank: 0,
             pp_world_size: 1,
             pp_layer_offset: 0,

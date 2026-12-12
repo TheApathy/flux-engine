@@ -14,6 +14,10 @@ use std::time::Instant;
 use parking_lot::Mutex;
 
 use crate::byte_resume::{ByteResumeMatch, heal_bpe_boundary_drift};
+use crate::gdsf_clock::{
+    AncestorPromotionResult, D2hOffloadGateConfig, D2hOffloadTask, EvictionPolicyKind, GdsfMetrics,
+    PrefixBlockCostModel, eviction_policy_from_env,
+};
 pub use crate::prefix_cache::{DEFAULT_PREFETCH_TTL, ProtectionClass};
 use crate::prefix_cache::{
     EvictedBlocks, EvictedSnapshot, NonCausalSpan, PrefixCache, PrefixMatch, PrefixProbeMode,
@@ -90,12 +94,84 @@ impl Default for RadixTree {
 
 impl RadixTree {
     pub fn new() -> Self {
+        Self::with_eviction_policy(eviction_policy_from_env())
+    }
+
+    /// Construct a radix tree with an explicit eviction policy (`Lru` or `GdsfCostDensity`).
+    #[must_use]
+    pub fn with_eviction_policy(policy: EvictionPolicyKind) -> Self {
+        Self::with_gdsf_config(
+            policy,
+            PrefixBlockCostModel::hybrid_default(),
+            D2hOffloadGateConfig::default(),
+        )
+    }
+
+    /// Construct a radix tree with explicit GDSF cost model and D2H offload gate bounds.
+    #[must_use]
+    pub fn with_gdsf_config(
+        policy: EvictionPolicyKind,
+        cost_model: PrefixBlockCostModel,
+        offload_config: D2hOffloadGateConfig,
+    ) -> Self {
         let strict_floor_env = std::env::var("FLUX_PC_STRICT_SNAPSHOT_FLOOR").as_deref() == Ok("1");
         Self {
-            inner: Mutex::new(RadixTreeInner::new()),
+            inner: Mutex::new(RadixTreeInner::with_policy_and_offload(
+                policy,
+                cost_model,
+                offload_config,
+            )),
             snapshot_index: Mutex::new(SsmSnapshotIndex::new()),
             paired_truncate_to_snapshot_floor: AtomicBool::new(strict_floor_env),
         }
+    }
+
+    /// Active eviction policy configured on this radix tree.
+    #[must_use]
+    pub fn eviction_policy(&self) -> EvictionPolicyKind {
+        self.inner.lock().eviction_policy()
+    }
+
+    /// Live hit, eviction, promotion, and gated D2H offload telemetry snapshot.
+    #[must_use]
+    pub fn gdsf_metrics(&self) -> GdsfMetrics {
+        self.inner.lock().gdsf_metrics()
+    }
+
+    /// Dispatch up to one decode quantum of gated background D2H offload tasks.
+    #[must_use]
+    pub fn dispatch_d2h_offload_quantum(&self) -> Vec<D2hOffloadTask> {
+        self.inner.lock().dispatch_d2h_offload_quantum()
+    }
+
+    /// Mark an in-flight D2H offload transfer of `bytes` as completed.
+    pub fn complete_d2h_offload(&self, bytes: u64) {
+        self.inner.lock().complete_d2h_offload(bytes);
+    }
+
+    /// Start a new decode quantum for the D2H offload gate.
+    pub fn reset_d2h_offload_quantum(&self) {
+        self.inner.lock().reset_d2h_offload_quantum();
+    }
+
+    /// Atomically verify and promote every ancestor along `tokens` from root to leaf.
+    ///
+    /// On [`AncestorPromotionResult::Promoted`], every node along the full-block lineage
+    /// is pinned (`ref_count += 1`) and tagged with `class`; the caller balances those
+    /// pins via [`PrefixCache::release`]. If any ancestor is missing, no partial pins
+    /// are mutated and [`AncestorPromotionResult::NeedsAncestorReload`] is returned so
+    /// the caller can reload missing ancestors and retry cleanly.
+    #[must_use]
+    pub fn promote_prefix_ancestor_safe(
+        &self,
+        tokens: &[u32],
+        block_size: usize,
+        class: ProtectionClass,
+    ) -> AncestorPromotionResult {
+        let cache_salt = crate::prefix_cache::current_cache_salt();
+        self.inner
+            .lock()
+            .promote_prefix_ancestor_safe_salted(tokens, block_size, class, cache_salt)
     }
 
     /// KV walk plus snapshot-index lookup with hit/miss telemetry.

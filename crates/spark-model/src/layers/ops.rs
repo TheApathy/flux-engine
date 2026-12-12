@@ -145,6 +145,8 @@ mod prefill_attn_main_b;
 mod prefill_attn_turbok;
 #[path = "ops/quant_dispatch.rs"]
 mod quant_dispatch;
+#[path = "ops/qwen4_spine_fused.rs"]
+pub mod qwen4_spine_fused;
 #[path = "ops/rmsnorm_nvfp4.rs"]
 mod rmsnorm_nvfp4;
 #[path = "ops/sampling.rs"]

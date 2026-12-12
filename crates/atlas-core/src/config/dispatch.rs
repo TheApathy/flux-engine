@@ -183,6 +183,13 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
         // DeepSeek-V4.1 nests its text config under `text_config`; own parser.
         "deepseek_v41" => super::parse_deepseek_v41(json),
         "minimax_m2" => parse_minimax_m2(&raw),
+        "ouro" | "varloop" => {
+            let mut config: ModelConfig =
+                serde_json::from_str(json).context("Failed to parse varloop config.json")?;
+            config.attn_gated = false;
+            finalize_config(&mut config, &raw)?;
+            Ok(config)
+        }
         _ => {
             // Flat config (qwen3_next, etc.)
             let mut config: ModelConfig =
