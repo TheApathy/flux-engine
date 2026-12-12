@@ -86,6 +86,12 @@ class RecipeMirrorParityTests(unittest.TestCase):
                             "1",
                             f"{path.name}: ATLAS_QWEN4_BATCHED_K5=1 requires {req}=1",
                         )
+                if env_map.get("ATLAS_QWEN4_PREFILL_MHC_GATEPRE") == "1":
+                    self.assertEqual(
+                        env_map.get("ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8"),
+                        "1",
+                        f"{path.name}: ATLAS_QWEN4_PREFILL_MHC_GATEPRE=1 requires ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8=1",
+                    )
 
 
 if __name__ == "__main__":

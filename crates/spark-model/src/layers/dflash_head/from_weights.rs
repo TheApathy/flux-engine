@@ -1223,15 +1223,31 @@ impl BlockDiffusionDraftHead {
                 // H2D+D2H round trip; drafter is 5 layers × 3 FFN projs ~=
                 // 1.3 GB total). Disabled when ffn_kgamma kernel handle
                 // failed to resolve (older cached PTX).
+                let has_coalesced_bf16 =
+                    crate::layers::try_kernel(gpu, "w4a16", "w4a16_gemm_coalesced_n16_sk4_m16").0
+                        != 0
+                        || crate::layers::try_kernel(
+                            gpu,
+                            "w4a16",
+                            "w4a16_gemm_coalesced_v2_n32_m16",
+                        )
+                        .0 != 0;
                 let want_ffn_kgamma_t =
                     crate::layers::dflash_ffn_kgamma_enabled() && kernels.w4a16_gemm_t_m16.0 != 0;
                 if crate::layers::dflash_ffn_kgamma_enabled() && kernels.w4a16_gemm_t_m16.0 == 0 {
-                    tracing::warn!(
-                        "ATLAS_DFLASH_FFN_KGAMMA=1 set but w4a16_gemm_t_m16 \
-                         kernel symbol missing — drafter FFN will use the \
-                         M_TILE=64 (w4a16_gemm) fallback. Rebuild the kernel \
-                         cache to enable the M_TILE=16 specialization."
-                    );
+                    if has_coalesced_bf16 {
+                        tracing::info!(
+                            "ATLAS_DFLASH_FFN_KGAMMA=1: using exact-BF16 coalesced warp-split-K \
+                             drafter FFN kernels (no transposed weights required)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "ATLAS_DFLASH_FFN_KGAMMA=1 set but w4a16_gemm_t_m16 \
+                             kernel symbol missing — drafter FFN will use the \
+                             M_TILE=64 (w4a16_gemm) fallback. Rebuild the kernel \
+                             cache to enable the M_TILE=16 specialization."
+                        );
+                    }
                 }
 
                 // ATLAS_DFLASH_ATTN_KGAMMA=1: same as the FFN kgamma toggle
@@ -1247,12 +1263,19 @@ impl BlockDiffusionDraftHead {
                 let want_attn_kgamma_t =
                     crate::layers::dflash_attn_kgamma_enabled() && kernels.w4a16_gemm_t_m16.0 != 0;
                 if crate::layers::dflash_attn_kgamma_enabled() && kernels.w4a16_gemm_t_m16.0 == 0 {
-                    tracing::warn!(
-                        "ATLAS_DFLASH_ATTN_KGAMMA=1 set but w4a16_gemm_t_m16 \
-                         kernel symbol missing — drafter attention will use \
-                         the M_TILE=64 (w4a16_gemm) fallback. Rebuild the \
-                         kernel cache to enable the M_TILE=16 specialization."
-                    );
+                    if has_coalesced_bf16 {
+                        tracing::info!(
+                            "ATLAS_DFLASH_ATTN_KGAMMA=1: using exact-BF16 coalesced warp-split-K \
+                             drafter attention kernels (no transposed weights required)"
+                        );
+                    } else {
+                        tracing::warn!(
+                            "ATLAS_DFLASH_ATTN_KGAMMA=1 set but w4a16_gemm_t_m16 \
+                             kernel symbol missing — drafter attention will use \
+                             the M_TILE=64 (w4a16_gemm) fallback. Rebuild the \
+                             kernel cache to enable the M_TILE=16 specialization."
+                        );
+                    }
                 }
 
                 // Quantize the top-level `fc` projection first
@@ -1271,18 +1294,11 @@ impl BlockDiffusionDraftHead {
                     .sm_count()
                     .filter(|&s| s > 0)
                     .unwrap_or_else(atlas_core::device::active_sm_count);
-                if crate::layers::dense_ffn::sm120_coalesced_m16_active_for_sm(sm_count) {
+                if crate::layers::dense_ffn::sm120_coalesced_m16_active_for_sm(sm_count)
+                    || has_coalesced_bf16
+                {
                     crate::layers::dense_ffn::warm_coalesced_nvfp4_sm120_kernels(gpu);
                 }
-                let has_coalesced_bf16 =
-                    crate::layers::try_kernel(gpu, "w4a16", "w4a16_gemm_coalesced_n16_sk4_m16").0
-                        != 0
-                        || crate::layers::try_kernel(
-                            gpu,
-                            "w4a16",
-                            "w4a16_gemm_coalesced_v2_n32_m16",
-                        )
-                        .0 != 0;
                 let want_fc_kgamma_t = should_build_fc_nvfp4_t(FcTransposePolicyInput {
                     want_ffn_kgamma_t,
                     want_attn_kgamma_t,

@@ -220,6 +220,16 @@ pub(crate) fn materialize_combine(
             .arg_u32(c.topk)
             .launch(stream);
     }
+    ensure!(
+        !c.mxfp4,
+        "pending MoE combine: MXFP4 slot output requires fused gatepre materialize \
+         (slot_scales={}, slot_corrections={}, gate_scalars={}, hidden={hidden}, topk={}, rows={rows}); \
+         refusing to fall back to MXFP8/BF16 unpermute",
+        !c.slot_scales.is_null(),
+        !c.slot_corrections.is_null(),
+        !c.gate_scalars.is_null(),
+        c.topk,
+    );
     if hidden == 2560 && can_use_fused_v17_materialize(c, rows) {
         let k = UNPERMUTE_BLEND_MX
             .get_or_init(|| {
@@ -554,5 +564,19 @@ mod tests {
         c.slot_corrections = DevicePtr::NULL;
         c.topk = 8;
         assert!(!can_use_fused_v17_materialize(&c, 1360));
+    }
+
+    #[test]
+    fn materialize_combine_refuses_mxfp4_without_gate_scalars() {
+        let mut c = combine();
+        c.slot_scales = DevicePtr(0x70_0000);
+        c.mxfp4 = true;
+        c.gate_scalars = DevicePtr::NULL;
+        let gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
+        let err = materialize_combine(&c, DevicePtr(0x90_0000), 2048, &gpu, 0).unwrap_err();
+        assert!(
+            err.to_string().contains("refusing to fall back"),
+            "unexpected error: {err:#}"
+        );
     }
 }

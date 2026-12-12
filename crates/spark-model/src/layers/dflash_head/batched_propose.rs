@@ -4562,6 +4562,21 @@ impl BlockDiffusionDraftHead {
                 true,
                 stream,
             )?;
+        } else if m_total <= 64
+            && crate::layers::dense_ffn::try_coalesced_nvfp4_sm120_small_m_gateup_silu(
+                gpu,
+                mlp_in,
+                &layer.gate_proj,
+                &layer.up_proj,
+                self.scratch.mlp_intermediate,
+                m_total,
+                inter,
+                h,
+                64,
+                stream,
+            )?
+        {
+            ran_fused_gateup = true;
         } else {
             self.nvfp4_project_coalesced_or_gemm(
                 gpu,

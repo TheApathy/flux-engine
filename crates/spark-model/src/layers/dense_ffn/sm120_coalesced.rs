@@ -249,7 +249,8 @@ pub(crate) fn warm_coalesced_nvfp4_sm120_kernels(gpu: &dyn GpuBackend) {
 
 /// Dispatch fused small/medium-M (`m <= max_m`, up to `64`) NVFP4 W4A16
 /// `silu(A @ Bg^T) * (A @ Bu^T)` through BF16xBF16 MMA intra-CTA warp-split-K
-/// on wide discrete GPUs (`sm_count > 64`). Always returns `Ok(false)` on GB10.
+/// on wide discrete GPUs (`sm_count > 64`). Always returns `Ok(false)` on GB10
+/// unless explicitly opted in via `ATLAS_SM120_COALESCED_M16=1`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_coalesced_nvfp4_sm120_small_m_gateup_silu(
     gpu: &dyn GpuBackend,

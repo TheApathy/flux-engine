@@ -2828,7 +2828,15 @@ impl MoeLayer {
                                 true,
                             )
                         } else if slot_storage.is_mxfp8() {
-                            let use_mxfp4 = !slot_storage.has_corrections()
+                            // MXFP4 slot output (`qwen4_hc_moe_rows_mxfp4*`) requires precomputed
+                            // shared-gate scalars (`ATLAS_QWEN4_PREFILL_MHC_GATEPRE=1`). When
+                            // gatepre is off, keep MXFP8 slots so unfused combine never misreads
+                            // packed 4-bit slots as 8-bit MXFP8.
+                            let gatepre_active =
+                                crate::layers::qwen4_hyper::prefill_inject::selection()
+                                    .is_ok_and(|s| s.gatepre);
+                            let use_mxfp4 = gatepre_active
+                                && !slot_storage.has_corrections()
                                 && w4a4::slot_mxfp4_enabled()
                                 && w4a4_kernels.down_mxfp4_flat.is_some()
                                 && w4a4_kernels.down_mxfp4_ts4e.is_some();
