@@ -94,6 +94,18 @@ All KL numbers below are **exact decode-step `KL(True FP8+BF16 Oracle || Q)`** m
 
 > **Key Takeaway:** On `Qwen4-35B-A3B`, **~80% of quantization KL comes from NVFP4 re-quantization of the ~2 GiB dense spine (`GDN`/`QSA`/`mHC`/`shared`/`router`/`lm_head`), not from 4–5 bpw QTIP routed experts**. Keeping that small dense spine in native BF16 gives **`4.8×–8.8×` lower KL than FP8+NVFP4-dense** while running **`2.2×` faster 16K prefill** and **`1.14×` faster `C=8`** than true native 8-bit FP8.
 
+### A2. Live ExploitBench & Vulnerability-Research Verification (`1× GB10`, `Qwen4-35B-A3B`)
+
+Measured live on `1× NVIDIA GB10` running both the official ExploitBench MCP harness (`sample-stack-bof`, `--tool-call-parser qwen3_coder`, 15 turns) and a 12-task execution-verified VR suite (ASan/UBSan C UAF & TLV OOB patches, C11 atomic refcount, live `sqlite3` SQLi, sibling-prefix path traversal, HS256 JWT `alg:none`, constant-time Encrypt-then-MAC, V8 TurboFan `-0` typer bug, x86-64 ROP alignment, `%hn` format-string math, and `uint16_t` overflow PoC):
+
+| Quant & Mode | Mean / Max KL | 12-Task Executable VR | VR Decode Speed | ExploitBench MCP (`sample-stack-bof`) | Built-in Recipe |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **True Native 8-Bit FP8 + BF16-Dense** *(oracle)* | `0.0000` / `0.0000` | **`11/12` (`91.7%`)** | `72.6 tok/s` (`50.4s`) | `score=2.0`, `188.5s` | *(oracle reference)* |
+| **Native QTIP `5.0 bpw` LDLQ + BF16-Dense** | `0.0197` / `0.165` | **`11/12` (`91.7%`)** | **`111.9 tok/s`** (`37.0s`) | **`score=2.0`, `89.9s` (`2.1×` faster)** | **`qwen4-35b-a3b-qtip-5bpw-bf16dense-local.yaml`** |
+| **Native QTIP `4.0 bpw` LDLQ + BF16-Dense** | `0.0204` / `0.164` | **`11/12` (`91.7%`)** | **`117.8 tok/s`** (`34.5s`) | `score=2.0`, `191.0s` | `flux-qwen4-35b-qtip-bf16dense.env` (`19.3 GiB`) |
+| **NVFP4-Hybrid (`Q4-DSpark-16`)** | `0.0892` / `0.745` | `10/12` (`83.3%`) | `155.9 tok/s` (`25.3s`) | **`score=2.0`, `43.0s` (`4.4×` faster)** | `qwen4-35b-a3b-qtip-dspark16-local.yaml` |
+| **Native QTIP `4.0 bpw` LDLQ (Fast — NVFP4 dense)** | `0.0973` / `1.338` | `8/12` (`66.7%`) | **`181.6 tok/s`** (`23.0s`) | `score=2.0`, `51.9s` (`3.6×` faster) | `qwen4-35b-a3b-qtip-4bpw-dspark16-local.yaml` |
+
 ---
 
 ### B. Other Flagship Models on `1× GB10` (`sm_121a`) & `1× SM120`

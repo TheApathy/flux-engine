@@ -75,6 +75,10 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/qwen4-35b-a3b-qtip-5bpw-dspark16-local.yaml"),
     ),
     (
+        "qwen4/qwen4-35b-a3b-qtip-5bpw-bf16dense-local",
+        include_str!("builtin/qwen4-35b-a3b-qtip-5bpw-bf16dense-local.yaml"),
+    ),
+    (
         "glm5.3/glm-5.3-flash-exl3-local",
         include_str!("builtin/glm-5.3-flash-exl3-local.yaml"),
     ),
