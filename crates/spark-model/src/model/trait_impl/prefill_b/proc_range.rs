@@ -52,6 +52,7 @@ impl TransformerModel {
                         seq.slot_idx,
                         tokens,
                         seq.session_hash,
+                        seq.cache_salt,
                         self.decode_logits_ptr(),
                         self.gpu.as_ref(),
                         stream,
@@ -74,13 +75,15 @@ impl TransformerModel {
                             effective_seq_len_start: chunk_start + chunk_len - 1,
                         });
                     }
-                    let last_tok = tokens[chunk_start + chunk_len - 1];
+                    let last_pos = chunk_start + chunk_len - 1;
+                    let last_tok = tokens[last_pos];
                     if self.config.is_qwen4_exp() {
                         self.embed(last_tok, hidden, stream)?;
+                        self.splice_vision_embeddings(tokens, last_pos, 1, hidden, stream)?;
                         return Ok(ProcRange::Compute {
-                            proc_start: chunk_start + chunk_len - 1,
+                            proc_start: last_pos,
                             proc_count: 1,
-                            effective_seq_len_start: chunk_start + chunk_len - 1,
+                            effective_seq_len_start: last_pos,
                         });
                     }
                     let last_tok_bytes = last_tok.to_le_bytes();
@@ -100,10 +103,11 @@ impl TransformerModel {
                         stream,
                     )?;
                     self.scale_embeddings(hidden, 1usize, stream)?;
+                    self.splice_vision_embeddings(tokens, last_pos, 1, hidden, stream)?;
                     Ok(ProcRange::Compute {
-                        proc_start: chunk_start + chunk_len - 1,
+                        proc_start: last_pos,
                         proc_count: 1,
-                        effective_seq_len_start: chunk_start + chunk_len - 1,
+                        effective_seq_len_start: last_pos,
                     })
                 } else {
                     self.advance_dflash_marconi_skip(seq, chunk_start + chunk_len)?;
@@ -133,6 +137,13 @@ impl TransformerModel {
                             self.embed(token, hidden.offset(row * row_bytes), stream)?;
                         }
                     }
+                    self.splice_vision_embeddings(
+                        tokens,
+                        uncached_start,
+                        uncached_count,
+                        hidden,
+                        stream,
+                    )?;
                     return Ok(ProcRange::Compute {
                         proc_start: uncached_start,
                         proc_count: uncached_count,
@@ -165,6 +176,13 @@ impl TransformerModel {
                     stream,
                 )?;
                 self.scale_embeddings(hidden, uncached_count, stream)?;
+                self.splice_vision_embeddings(
+                    tokens,
+                    uncached_start,
+                    uncached_count,
+                    hidden,
+                    stream,
+                )?;
                 Ok(ProcRange::Compute {
                     proc_start: uncached_start,
                     proc_count: uncached_count,

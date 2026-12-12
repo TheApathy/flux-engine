@@ -74,12 +74,36 @@ impl TransformerModel {
     /// would resurrect the FIRST image's KV/SSM blocks for the SECOND
     /// image. Skip cache lookup AND insert whenever any `image_pad`
     /// token is present in the prefill window.
-    pub(super) fn tokens_have_vision_pad(&self, tokens: &[u32]) -> bool {
-        let pad_id = match self.config.vision.as_ref().map(|v| v.image_pad_token_id) {
+    pub(super) fn vision_pad_token_id(&self) -> u32 {
+        match self.config.vision.as_ref().map(|v| v.image_pad_token_id) {
             Some(id) if id != 0 => id,
             _ => crate::layers::vision_encoder::IMAGE_PAD_TOKEN_ID,
-        };
-        tokens.contains(&pad_id)
+        }
+    }
+
+    pub(super) fn tokens_have_vision_pad(&self, tokens: &[u32]) -> bool {
+        tokens.contains(&self.vision_pad_token_id())
+    }
+
+    /// True when vision-pad tokens are present WITHOUT an applied vision
+    /// content salt on `seq`. Fail-closed: unsalted multimodal callers still
+    /// bypass the prefix cache, while vision-salted requests safely reuse
+    /// their image-isolated radix subtree and Marconi snapshots.
+    pub(super) fn vision_prefix_cache_bypass(
+        &self,
+        tokens: &[u32],
+        seq: &crate::traits::SequenceState,
+    ) -> bool {
+        self.tokens_have_vision_pad(tokens) && !seq.vision_cache_salt_applied
+    }
+
+    /// True when splitting `tokens` at `split_at` would bisect an image-pad run.
+    pub(super) fn split_is_inside_vision_pad(&self, tokens: &[u32], split_at: usize) -> bool {
+        if split_at == 0 || split_at >= tokens.len() {
+            return false;
+        }
+        let pad_id = self.vision_pad_token_id();
+        tokens[split_at - 1] == pad_id && tokens[split_at] == pad_id
     }
 
     pub(super) fn ensure_chunked_prefill_meta<'a>(

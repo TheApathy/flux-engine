@@ -162,7 +162,7 @@ impl TransformerModel {
             self.leaf_logits_cache.clear_seq_slot(seq.slot_idx);
             let require_qsa = self.seq_requires_qsa_populated_prefix(seq);
             let mut prefix_match =
-                if seq.collect_prompt_logprobs || self.tokens_have_vision_pad(tokens) {
+                if seq.collect_prompt_logprobs || self.vision_prefix_cache_bypass(tokens, seq) {
                     spark_runtime::prefix_cache::PrefixMatch::empty()
                 } else if require_qsa {
                     self.lookup_prefill_prefix_qsa(tokens, bs, seq.session_hash)
@@ -180,9 +180,12 @@ impl TransformerModel {
                 && prefix_match.ssm_snapshot.is_some_and(|snap_id| {
                     self.ssm_snapshots
                         .session_matches(snap_id, seq.session_hash)
-                        && self
-                            .leaf_logits_cache
-                            .matches(snap_id, tokens, seq.session_hash)
+                        && self.leaf_logits_cache.matches(
+                            snap_id,
+                            tokens,
+                            seq.session_hash,
+                            seq.cache_salt,
+                        )
                 });
             if should_bypass_partial_marconi(
                 marconi_exact_only_enabled(),
@@ -374,6 +377,7 @@ impl TransformerModel {
                         snap_id,
                         tokens,
                         seq.session_hash,
+                        seq.cache_salt,
                     );
                 }
                 if resolved_snap_tok < matched {

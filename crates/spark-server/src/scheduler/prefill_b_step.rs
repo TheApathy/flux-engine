@@ -159,6 +159,7 @@ pub fn prefill_request(
         // Vision: encode images and store embeddings for prefill token overwrite.
         // Empty input invalidates the prior request's published images.
         model.prepare_vision_embed(&image_pixels)?;
+        model.apply_vision_cache_salt(&mut seq);
 
         let mut first_start = if seq.collect_prompt_logprobs {
             0
