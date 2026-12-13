@@ -226,11 +226,19 @@ fn drain_pending_requests_with_gate_and_srpt(
             return Vec::new();
         }
         let quiet_ms = burst_gather_quiet_ms();
-        if quiet_ms > 0 && max_batch_size > 1 && !g.closed && g.requests.len() < max_batch_size {
+        if quiet_ms > 0
+            && max_batch_size > 1
+            && !g.closed
+            && g.requests.len() < max_batch_size
+            && !g.requests.iter().any(InferenceRequest::has_images)
+        {
             let quiet = std::time::Duration::from_millis(quiet_ms);
             let mut deadline = Instant::now() + std::time::Duration::from_millis(quiet_ms * 5);
             let ingress_cap = Instant::now() + std::time::Duration::from_millis(quiet_ms * 20);
-            while g.requests.len() < max_batch_size && !g.closed {
+            while g.requests.len() < max_batch_size
+                && !g.closed
+                && !g.requests.iter().any(InferenceRequest::has_images)
+            {
                 let now = Instant::now();
                 let in_flight = crate::metrics::in_flight_ingress();
                 if in_flight > 0 && deadline < ingress_cap {
@@ -286,25 +294,47 @@ fn drain_pending_requests_with_gate_and_srpt(
         return Vec::new();
     }
 
-    let infos: Vec<PendingRequestInfo> = g
-        .requests
-        .iter()
-        .enumerate()
-        .map(|(i, req)| PendingRequestInfo {
-            prompt_len: req.prompt_len(),
-            index: i,
-        })
-        .collect();
-    let srpt_enabled =
-        super::prefill_slo::prefill_srpt::SrptConfig::from_env(interleave_active).enabled;
-    let selected = select_pending_with_srpt(
-        policy,
-        &g.requests,
-        &infos,
-        cap,
-        active.is_empty() && prefilling.is_empty(),
-        srpt_enabled,
-    );
+    // Vision embeddings are model-owned rather than per-sequence, so image
+    // requests execute exclusively (drain active/prefilling work first, admit
+    // solo, and hold later requests until the vision turn finishes). Enforce a
+    // strict FIFO barrier at any queued image request so it never mixes with
+    // text batches and cannot be starved by later text arrivals.
+    let selected = if g.requests[0].has_images() {
+        if active.is_empty() && prefilling.is_empty() {
+            vec![0]
+        } else {
+            crate::metrics::compat_metrics::set_scheduler_counts(
+                active.len() + prefilling.len(),
+                g.requests.len(),
+            );
+            return Vec::new();
+        }
+    } else {
+        let text_prefix_len = g
+            .requests
+            .iter()
+            .position(InferenceRequest::has_images)
+            .unwrap_or(g.requests.len());
+        let text_requests = &g.requests[..text_prefix_len];
+        let infos: Vec<PendingRequestInfo> = text_requests
+            .iter()
+            .enumerate()
+            .map(|(i, req)| PendingRequestInfo {
+                prompt_len: req.prompt_len(),
+                index: i,
+            })
+            .collect();
+        let srpt_enabled =
+            super::prefill_slo::prefill_srpt::SrptConfig::from_env(interleave_active).enabled;
+        select_pending_with_srpt(
+            policy,
+            text_requests,
+            &infos,
+            cap,
+            active.is_empty() && prefilling.is_empty(),
+            srpt_enabled,
+        )
+    };
 
     // Remove selected indices from pending (reverse order to preserve indices).
     let mut remove_indices = selected.clone();

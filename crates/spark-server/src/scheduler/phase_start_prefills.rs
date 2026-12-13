@@ -48,10 +48,7 @@ fn is_qwen4_short_batch_model(model: &dyn Model) -> bool {
 
 #[must_use]
 fn request_has_images(req: &InferenceRequest) -> bool {
-    match req {
-        InferenceRequest::Blocking { image_pixels, .. }
-        | InferenceRequest::Streaming { image_pixels, .. } => !image_pixels.is_empty(),
-    }
+    req.has_images()
 }
 
 /// Pure metadata summary for one queued request considered by the short-batch collector.
@@ -156,13 +153,21 @@ fn drain_pending_for_burst(
     defer_first_stream_event: &mut bool,
     mid_loop_kv_full: &mut bool,
 ) {
-    if *mid_loop_kv_full || active.len() + prefilling.len() + req_queue.len() >= max_batch_size {
+    if *mid_loop_kv_full
+        || req_queue.iter().any(InferenceRequest::has_images)
+        || active.len() + prefilling.len() + req_queue.len() >= max_batch_size
+    {
         return;
     }
     let drained = {
         let mut g = pending.0.lock();
         let cap = max_batch_size.saturating_sub(active.len() + prefilling.len() + req_queue.len());
-        let take_n = cap.min(g.requests.len());
+        let text_prefix = g
+            .requests
+            .iter()
+            .position(InferenceRequest::has_images)
+            .unwrap_or(g.requests.len());
+        let take_n = cap.min(text_prefix);
         if take_n > 0 {
             let v: Vec<InferenceRequest> = g.requests.drain(..take_n).collect();
             pending.1.notify_all();
@@ -903,13 +908,20 @@ fn start_new_requests_with_short_batch(
         let prompt_len = req.prompt_len();
         if complete_all_chunks
             && !mid_loop_kv_full
+            && !req.has_images()
+            && !req_queue.iter().any(InferenceRequest::has_images)
             && active.len() + prefilling.len() + 1 + req_queue.len() < max_batch_size
         {
             let drained = {
                 let mut g = pending.0.lock();
                 let cap = max_batch_size
                     .saturating_sub(active.len() + prefilling.len() + 1 + req_queue.len());
-                let take_n = cap.min(g.requests.len());
+                let text_prefix = g
+                    .requests
+                    .iter()
+                    .position(InferenceRequest::has_images)
+                    .unwrap_or(g.requests.len());
+                let take_n = cap.min(text_prefix);
                 if take_n > 0 {
                     let v: Vec<InferenceRequest> = g.requests.drain(..take_n).collect();
                     pending.1.notify_all();

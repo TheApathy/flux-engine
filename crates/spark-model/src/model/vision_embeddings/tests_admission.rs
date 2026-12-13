@@ -110,9 +110,9 @@ fn invalid_pad_counts_shapes_dtypes_and_ranges_fail_before_copy() {
 #[test]
 fn bounds_and_nonfinite_inputs_rejected_without_gpu_work() {
     let gpu = MemoryGpu::new();
-    let mut state = VisionEmbeddingState::new(128, 2);
+    let mut zero_seq = VisionEmbeddingState::new(128, 0);
     assert!(
-        state
+        zero_seq
             .prepare(
                 &gpu,
                 &[image(1.0, 2, 2)],

@@ -94,6 +94,14 @@ pub(crate) fn try_admit_scheduler<T>(
 }
 
 impl InferenceRequest {
+    #[must_use]
+    pub fn has_images(&self) -> bool {
+        match self {
+            InferenceRequest::Blocking { image_pixels, .. }
+            | InferenceRequest::Streaming { image_pixels, .. } => !image_pixels.is_empty(),
+        }
+    }
+
     pub fn think_nudge(
         &self,
     ) -> Option<std::sync::Arc<crate::scheduler::think_nudge::ThinkNudgeConfig>> {

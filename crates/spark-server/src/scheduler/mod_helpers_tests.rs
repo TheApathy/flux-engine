@@ -441,4 +441,69 @@ mod pending_queue {
             vec![1, 3]
         );
     }
+
+    fn vision_blocking_request(
+        prompt: Vec<u32>,
+    ) -> (
+        InferenceRequest,
+        tokio::sync::oneshot::Receiver<anyhow::Result<InferenceResponse>>,
+    ) {
+        let (mut req, rx) = blocking_request(prompt);
+        if let InferenceRequest::Blocking { image_pixels, .. } = &mut req {
+            image_pixels.push((vec![0.5f32; 4], 2, 2));
+        }
+        (req, rx)
+    }
+
+    #[test]
+    fn vision_drain_serializes_exclusively_without_starving_or_mixing_text() {
+        let p = pending();
+        let (t1, _c1) = blocking_request(vec![10; 16]);
+        let (t2, _c2) = blocking_request(vec![20; 16]);
+        let (v1, _c3) = vision_blocking_request(vec![30; 64]);
+        let (t3, _c4) = blocking_request(vec![40; 8]);
+        let (t4, _c5) = blocking_request(vec![50; 8]);
+        p.0.lock().requests.extend([t1, t2, v1, t3, t4]);
+
+        // 1. Idle queue [t1, t2, v1, t3, t4] at C=8 admits only the leading text
+        //    prefix [t1, t2] and stops before v1 (even with SRPT enabled).
+        let batch1 = drain_pending_requests_for_tick(&p, &[], &[], &FifoPolicy, 8, true);
+        let tokens1: Vec<u32> = batch1.iter().map(|r| r.prompt_tokens()[0]).collect();
+        assert_eq!(tokens1, vec![10, 20]);
+        assert!(batch1.iter().all(|r| !r.has_images()));
+        assert_eq!(queued(&p), 3, "v1, t3, t4 remain queued");
+
+        // 2. While text work is active, head-of-line v1 holds the FIFO barrier:
+        //    neither v1 nor the shorter trailing t3/t4 may leapfrog.
+        let busy = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let blocked = drain_pending_requests_for_tick(&p, &busy, &[], &FifoPolicy, 8, true);
+        assert!(
+            blocked.is_empty(),
+            "head-of-line vision request must wait for active text to drain and block trailing text"
+        );
+        assert_eq!(queued(&p), 3);
+
+        // 3. Same barrier while a prefill is still in flight.
+        let in_prefill = vec![crate::scheduler::test_fixtures::prefill_in_progress(
+            ResponseSink::Blocking(None),
+        )];
+        let blocked_prefill =
+            drain_pending_requests_for_tick(&p, &[], &in_prefill, &FifoPolicy, 8, true);
+        assert!(blocked_prefill.is_empty());
+
+        // 4. Once active and prefilling drain, v1 is admitted strictly solo.
+        let solo_vision = drain_pending_requests_for_tick(&p, &[], &[], &FifoPolicy, 8, true);
+        assert_eq!(solo_vision.len(), 1);
+        assert!(solo_vision[0].has_images());
+        assert_eq!(solo_vision[0].prompt_tokens()[0], 30);
+        assert_eq!(queued(&p), 2, "t3 and t4 wait behind the solo vision turn");
+
+        // 5. After the solo vision turn finishes (active/prefilling empty again),
+        //    trailing text requests resume batched concurrency at C>1.
+        let batch2 = drain_pending_requests_for_tick(&p, &[], &[], &FifoPolicy, 8, true);
+        let tokens2: Vec<u32> = batch2.iter().map(|r| r.prompt_tokens()[0]).collect();
+        assert_eq!(tokens2, vec![40, 50]);
+        assert!(batch2.iter().all(|r| !r.has_images()));
+        assert_eq!(queued(&p), 0);
+    }
 }

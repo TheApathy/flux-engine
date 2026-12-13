@@ -820,7 +820,14 @@ pub fn run(
     let mut last_session_eviction = Instant::now();
     const SESSION_EVICTION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
     let mut ple_queue_prefetch = ple_queue_prefetch::QueuePrefetch::from_env();
+    // Exclusive guard for model-owned vision embeddings: while a multimodal
+    // request is prefilling or decoding, hold off admitting or swapping in any
+    // other sequence until `active` and `prefilling` both drain to empty.
+    let mut vision_in_flight = false;
     loop {
+        if active.is_empty() && prefilling.is_empty() {
+            vision_in_flight = false;
+        }
         let det_batch_res = deterministic_batch_route::scheduler_deterministic_batch_policy();
         let det_batch_preview = det_batch_res.as_ref().copied().unwrap_or(
             spark_model::layers::deterministic_batch::DeterministicBatchPolicy::Disabled,
@@ -869,9 +876,15 @@ pub fn run(
             tick_chunk_tokens,
             model.is_mla(),
         );
-        let admit_batch_cap = match legacy_tick.as_ref() {
-            Some(tick) => tick.drain_limit(max_batch_size, active.len(), prefilling.len()),
-            None => tick_plan.admission_batch_cap(max_batch_size, active.len(), prefilling.len()),
+        let admit_batch_cap = if vision_in_flight {
+            0
+        } else {
+            match legacy_tick.as_ref() {
+                Some(tick) => tick.drain_limit(max_batch_size, active.len(), prefilling.len()),
+                None => {
+                    tick_plan.admission_batch_cap(max_batch_size, active.len(), prefilling.len())
+                }
+            }
         };
         // ── Drain pending → start prefill (chunked or full) ──
         let new_reqs = drain_pending_requests_for_tick(
@@ -999,6 +1012,7 @@ pub fn run(
         let chunk_plan = tick_plan.plan;
         let mut tick_ledger = prefill_slo::PrefillTickLedger::default();
         let started = new_reqs.len();
+        let starting_vision = new_reqs.iter().any(InferenceRequest::has_images);
         start_new_requests(
             &*model,
             new_reqs,
@@ -1027,6 +1041,9 @@ pub fn run(
             &mut prefilling,
             &mut tick_ledger,
         );
+        if starting_vision && (!active.is_empty() || !prefilling.is_empty()) {
+            vision_in_flight = true;
+        }
 
         // ── Continue in-progress prefills ──
         // SLO interleave: at most one chunk between decode steps (not on a
@@ -1674,7 +1691,7 @@ pub fn run(
         retire_finished_sequences(&*model, &mut active, &mut cache_on_finish);
 
         // ── Swap-in: resume swapped sequences when blocks free up ──
-        if let Some(ref mut spill) = spill_manager {
+        if !vision_in_flight && let Some(ref mut spill) = spill_manager {
             let mut resumed_any = true;
             while resumed_any && !swapped.is_empty() && active.len() < max_batch_size {
                 resumed_any = false;
