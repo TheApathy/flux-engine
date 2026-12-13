@@ -30,6 +30,7 @@ fn test_config() -> KvCacheConfig {
         layer_dtypes: vec![],
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     }
 }
 
@@ -251,4 +252,51 @@ fn zero_blocks_skips_aliased_v_pool() {
     assert_eq!(runs_alias, 1);
     assert_eq!(memsets_sep, 6);
     assert_eq!(memsets_alias, 3);
+}
+
+#[test]
+fn zero_blocks_zeroes_subspace_sidecar_pools_and_guards_overflow() {
+    use super::PagedKvCache;
+    use crate::gpu::GpuBackend;
+    use crate::gpu::mock::MockGpuBackend;
+
+    let gpu = MockGpuBackend::new();
+    let cfg = KvCacheConfig {
+        block_size: 16,
+        num_kv_heads: 2,
+        head_dim: 128,
+        num_layers: 1,
+        dtype: KvCacheDtype::Turbo3,
+        layer_dtypes: vec![],
+        layer_dims: vec![],
+        cache_blocks_per_seq: None,
+        subspace_rank: 8,
+    };
+    let mut cache = PagedKvCache::new(cfg.clone(), 4, &gpu).unwrap();
+    let (sub_k, sub_v, _, _, _) = cache.subspace_pool_ptrs(0).unwrap();
+    let blk_bytes = crate::kv_cache_subspace::subspace_side_block_bytes(16, 2, 8).unwrap();
+    let canary = vec![0xA5u8; blk_bytes * 4];
+    gpu.copy_h2d(&canary, sub_k).unwrap();
+    gpu.copy_h2d(&canary, sub_v).unwrap();
+
+    let (runs, memsets) = cache.zero_blocks(&[0, 1], &gpu, 0).unwrap();
+    assert_eq!(runs, 1);
+    assert_eq!(memsets, 4);
+
+    let mut read_k = vec![0u8; blk_bytes * 4];
+    let mut read_v = vec![0u8; blk_bytes * 4];
+    gpu.copy_d2h(sub_k, &mut read_k).unwrap();
+    gpu.copy_d2h(sub_v, &mut read_v).unwrap();
+    assert!(read_k[..blk_bytes * 2].iter().all(|&b| b == 0));
+    assert!(read_v[..blk_bytes * 2].iter().all(|&b| b == 0));
+    assert!(read_k[blk_bytes * 2..].iter().all(|&b| b == 0xA5));
+    assert!(read_v[blk_bytes * 2..].iter().all(|&b| b == 0xA5));
+    cache.release(&gpu).unwrap();
+
+    let overflow_cfg = KvCacheConfig {
+        num_kv_heads: usize::MAX / 4,
+        ..cfg.clone()
+    };
+    assert_eq!(overflow_cfg.block_bytes_kv(), usize::MAX);
+    assert!(PagedKvCache::new(cfg, usize::MAX / 4, &gpu).is_err());
 }

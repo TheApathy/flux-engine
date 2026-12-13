@@ -858,6 +858,34 @@ impl Qwen3AttentionLayer {
         max_seq_len_host: u32,
         stream: u64,
     ) -> Result<()> {
+        if let Some((sub_k_pool, sub_v_pool, sub_u_k, sub_u_v, _sub_rank)) =
+            kv_cache.subspace_pool_ptrs(self.attn_layer_idx)
+        {
+            super::super::subspace_kv::run_subspace_paged_decode(
+                self,
+                gpu,
+                q,
+                kv_cache,
+                sub_k_pool,
+                sub_v_pool,
+                sub_u_k,
+                sub_u_v,
+                output,
+                block_table,
+                seq_lens,
+                max_blocks_per_seq,
+                num_seqs,
+                num_q_heads,
+                num_kv_heads,
+                head_dim,
+                block_size,
+                inv_sqrt_d,
+                q_stride,
+                kv_indirection,
+                stream,
+            )?;
+            return Ok(());
+        }
         match self.kv_dtype {
             KvCacheDtype::Nvfp4 => {
                 let num_splits = compute_num_splits(num_q_heads, num_seqs, max_seq_len_host);
@@ -2104,6 +2132,7 @@ mod dynamic_sm_tests {
             layer_dtypes: vec![],
             layer_dims: vec![],
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         let mut kv_cache = PagedKvCache::new(kv_cfg, 2, &gpu).expect("alloc Turbo2 KV cache");
         let blk0 = kv_cache.alloc_block().expect("blk0");

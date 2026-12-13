@@ -1018,6 +1018,8 @@ impl TransformerModel {
             super::super::final_norm::PartialHead::LayerResolutionProbe,
             layer_resolution_probe_enabled(),
         )?;
+        let _quant_view_guard =
+            crate::speculative_quant_verify::enter_quant_view_scope(self.quant_view_mode());
         let staged_gumbel_reqs = self.staged_verify_gumbel_rows.lock().take();
         *self.in_graph_gumbel_verify_tokens.lock() = None;
         let staged_rejection_reqs = self.staged_verify_rejection_rows.lock().take();
@@ -1979,6 +1981,7 @@ impl TransformerModel {
             && !crate::model::decode_stages::enabled()
             && !layer_resolution_probe_enabled()
             && serial_family.is_none()
+            && self.quant_view_mode().is_none()
             && crate::model::k1_stage_diag::graph_capture_allowed()
             && !controlled_verify
             // Host-selected QSA attention changes launch topology across the

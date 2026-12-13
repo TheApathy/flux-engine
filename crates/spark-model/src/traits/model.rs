@@ -729,6 +729,26 @@ pub trait Model: Send + Sync {
     /// Must be called when a sequence is no longer needed.
     fn free_sequence(&self, seq: &mut SequenceState) -> Result<()>;
 
+    /// Dual-view residency metadata for `--quant-draft-bf16-verify` (Theorem #25), if available.
+    fn quant_self_verify_residency(
+        &self,
+    ) -> Option<crate::speculative_quant_verify::DualViewResidency> {
+        None
+    }
+
+    /// Free GPU/UMA memory in bytes reported by the model's GPU backend.
+    fn gpu_free_memory_bytes(&self) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// Set active Theorem #25 precision view (`DraftFastQuant` vs `VerifyExactDense`).
+    fn set_quant_view_mode(&self, _mode: crate::speculative_quant_verify::QuantViewMode) {}
+
+    /// Query active Theorem #25 precision view (`None` when disabled / unset).
+    fn quant_view_mode(&self) -> Option<crate::speculative_quant_verify::QuantViewMode> {
+        None
+    }
+
     /// Qualification-only exact digest of live Qwen4 recurrent state and the
     /// logically committed KV prefix.  The universal default is inert; the
     /// Qwen4 transformer backend fails closed when its receipt env is armed.

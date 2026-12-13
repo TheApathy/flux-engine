@@ -762,6 +762,7 @@ mod tests {
             layer_dtypes: vec![],
             layer_dims: vec![],
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         let block_bytes = config.block_bytes();
         let mut kv = PagedKvCache::new(config, NUM_BLOCKS, &gpu).expect("create mock KV cache");
@@ -903,6 +904,7 @@ mod tests {
             layer_dtypes: vec![],
             layer_dims: vec![],
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         // 4 physical blocks total: sequence 0 caches [b0, b1] for a 32-token
         // prefix and finishes (`ref_count == 1`). Active sequence 1 does a

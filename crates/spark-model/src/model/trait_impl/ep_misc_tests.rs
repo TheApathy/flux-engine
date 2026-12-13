@@ -210,6 +210,7 @@ fn build_synthetic_rank_model(
         layer_dtypes: Vec::new(),
         layer_dims: Vec::new(),
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     let kv_cache = PagedKvCache::new(kv_cfg, 64, gpu.as_ref()).unwrap();
     let is_head = cfg.tp_rank == 0 && cfg.ep_rank == 0 && cfg.pp_rank == 0;

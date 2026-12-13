@@ -542,6 +542,13 @@ __device__ __forceinline__ bool cand_before(float va, uint32_t ia, float vb, uin
     return ia < ib;
 }
 
+__device__ __forceinline__ float unpack_max_val_f32(uint64_t pkt) {
+    if (pkt == 0ULL) return -CUDART_INF_F;
+    uint32_t ord = static_cast<uint32_t>(pkt >> 32);
+    uint32_t bits = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : ~ord;
+    return __uint_as_float(bits);
+}
+
 } // namespace qwen4_lm1bit
 
 // ============================================================================
@@ -876,6 +883,70 @@ extern "C" __global__ void qwen4_lm_head_merge_top128_k(
     }
 }
 
+extern "C" __global__ void qwen4_lm_head_merge_top128_margin_k(
+    const uint64_t* __restrict__ cta_top32, // [M, 240, 32]
+    int32_t* __restrict__ cand_ids,         // [M, 128]
+    float* __restrict__ cand_vals,          // [M, 128]
+    uint32_t* __restrict__ margin_skip,     // [M]
+    float tau,
+    int M
+) {
+    constexpr int B_PER_W = qwen4_lm1bit::CTA_GRID / 8; // 30
+    const int m = blockIdx.x;
+    if (m >= M) return;
+    const int tid = threadIdx.x; // 0..255
+    const int wid = tid >> 5, lane = tid & 31;
+    const int64_t base = static_cast<int64_t>(m) * qwen4_lm1bit::CTA_GRID * 32;
+
+    __shared__ uint64_t s_w[8][4][32];
+    uint64_t r0 = cta_top32[base + (wid * B_PER_W + 0) * 32 + lane];
+    uint64_t r1 = 0ULL, r2 = 0ULL, r3 = 0ULL;
+    #pragma unroll 1
+    for (int blk = 1; blk < B_PER_W; ++blk) {
+        qwen4_lm1bit::warp_merge_top128_desc(
+            r0, r1, r2, r3, cta_top32[base + (wid * B_PER_W + blk) * 32 + lane], lane
+        );
+    }
+    s_w[wid][0][lane] = r0; s_w[wid][1][lane] = r1; s_w[wid][2][lane] = r2; s_w[wid][3][lane] = r3;
+    __syncthreads();
+    if (wid < 4) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            qwen4_lm1bit::warp_merge_top128_desc(r0, r1, r2, r3, s_w[wid + 4][k][lane], lane);
+        }
+        s_w[wid][0][lane] = r0; s_w[wid][1][lane] = r1; s_w[wid][2][lane] = r2; s_w[wid][3][lane] = r3;
+    }
+    __syncthreads();
+    if (wid < 2) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            qwen4_lm1bit::warp_merge_top128_desc(r0, r1, r2, r3, s_w[wid + 2][k][lane], lane);
+        }
+        s_w[wid][0][lane] = r0; s_w[wid][1][lane] = r1; s_w[wid][2][lane] = r2; s_w[wid][3][lane] = r3;
+    }
+    __syncthreads();
+    if (wid == 0) {
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            qwen4_lm1bit::warp_merge_top128_desc(r0, r1, r2, r3, s_w[1][k][lane], lane);
+        }
+        cand_ids[m * 128 + lane]       = (r0 != 0ULL) ? static_cast<int32_t>(r0 & 0xFFFFFFFFull) : -1;
+        cand_ids[m * 128 + 32 + lane]  = (r1 != 0ULL) ? static_cast<int32_t>(r1 & 0xFFFFFFFFull) : -1;
+        cand_ids[m * 128 + 64 + lane]  = (r2 != 0ULL) ? static_cast<int32_t>(r2 & 0xFFFFFFFFull) : -1;
+        cand_ids[m * 128 + 96 + lane]  = (r3 != 0ULL) ? static_cast<int32_t>(r3 & 0xFFFFFFFFull) : -1;
+        const float v0 = qwen4_lm1bit::unpack_max_val_f32(r0);
+        cand_vals[m * 128 + lane]      = v0;
+        cand_vals[m * 128 + 32 + lane] = qwen4_lm1bit::unpack_max_val_f32(r1);
+        cand_vals[m * 128 + 64 + lane] = qwen4_lm1bit::unpack_max_val_f32(r2);
+        cand_vals[m * 128 + 96 + lane] = qwen4_lm1bit::unpack_max_val_f32(r3);
+        const float z2 = __shfl_sync(0xffffffffu, v0, 1);
+        if (lane == 0 && margin_skip != nullptr) {
+            const bool skip = isfinite(tau) && (tau >= 0.0f) && isfinite(v0) && isfinite(z2) && ((v0 - z2) >= tau);
+            margin_skip[m] = skip ? 1u : 0u;
+        }
+    }
+}
+
 // ============================================================================
 // Pass-2 Exact BF16 Top-128 Refinement + Bit-Exact Argmax / Gumbel Sampler
 // ============================================================================
@@ -890,6 +961,48 @@ extern "C" __global__ void qwen4_lm_head_bf16_refine_k(
 ) {
     const int c = blockIdx.x;
     const int m = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int32_t gid = cand_ids[m * r_cand + c];
+    if (gid < 0 || gid >= vocab_size) {
+        if (lane == 0) cand_vals[m * r_cand + c] = -CUDART_INF_F;
+        return;
+    }
+    const uint4* x4 = reinterpret_cast<const uint4*>(X + static_cast<int64_t>(m) * 2048);
+    const uint4* w4 = reinterpret_cast<const uint4*>(lm_bf16 + static_cast<int64_t>(gid) * 2048);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int idx = i * 32 + lane;
+        const uint4 xv = x4[idx];
+        const uint4 wv = w4[idx];
+        const __nv_bfloat162* xb = reinterpret_cast<const __nv_bfloat162*>(&xv);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float2 xf = __bfloat1622float2(xb[k]);
+            const float2 wf = __bfloat1622float2(wb[k]);
+            acc = fmaf(xf.x, wf.x, fmaf(xf.y, wf.y, acc));
+        }
+    }
+    acc = qwen4_lm1bit::warp_sum(acc);
+    if (lane == 0) {
+        cand_vals[m * r_cand + c] = acc;
+    }
+}
+
+extern "C" __global__ void qwen4_lm_head_bf16_refine_masked_k(
+    const __nv_bfloat16* __restrict__ X,       // [M, 2048]
+    const __nv_bfloat16* __restrict__ lm_bf16, // [V, 2048]
+    const int32_t* __restrict__ cand_ids,      // [M, r_cand]
+    const uint32_t* __restrict__ margin_skip,  // [M]
+    float* __restrict__ cand_vals,             // [M, r_cand]
+    int vocab_size,
+    int r_cand
+) {
+    const int m = blockIdx.y;
+    if (margin_skip != nullptr && margin_skip[m] != 0u) return;
+
+    const int c = blockIdx.x;
     const int lane = threadIdx.x;
     const int32_t gid = cand_ids[m * r_cand + c];
     if (gid < 0 || gid >= vocab_size) {

@@ -127,6 +127,14 @@ impl TransformerLayer for Qwen3AttentionLayer {
         self.qwen4_attn_hyper.as_ref()
     }
 
+    fn quant_self_verify_residency(
+        &self,
+        config: &atlas_core::config::ModelConfig,
+    ) -> Option<crate::speculative_quant_verify::DualViewResidency> {
+        self.ffn
+            .quant_self_verify_residency(config.hidden_size, config.moe_intermediate_size)
+    }
+
     fn qwen4_prefill_finish_moe(
         &self,
         hidden: DevicePtr,

@@ -165,6 +165,7 @@ impl MtpHead {
             layer_dtypes: vec![],
             layer_dims: vec![],
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         let mtp_num_blocks = max_seq_len / kv_config.block_size + 1;
         let kv_cache = PagedKvCache::new(kv_config, mtp_num_blocks, gpu)?;
@@ -366,6 +367,7 @@ impl MtpHead {
             layer_dtypes: vec![],
             layer_dims: vec![],
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         let mtp_num_blocks = max_seq_len / kv_config.block_size + 1;
         let kv_cache = PagedKvCache::new(kv_config, mtp_num_blocks, gpu)?;

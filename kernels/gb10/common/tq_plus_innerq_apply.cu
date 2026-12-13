@@ -98,3 +98,75 @@ extern "C" __global__ void tq_plus_innerq_apply_k_ptrs(
         head_data[ch] = __float2bfloat16(v);
     }
 }
+
+// Theorem #14: Online GL(d_nope) symplectic/whitening gauge transform on post-norm
+// RoPE-free dimensions `[nope_offset .. nope_offset + d_nope]` of Q:
+//   q_nope' = M^T q_nope, where mat_mt is [d_nope, d_nope] row-major float32.
+// No-op when active_ptr == nullptr || *active_ptr == 0 || mat_mt == nullptr.
+// Grid: (num_q_heads, 1, 1)  Block: (128, 1, 1)
+extern "C" __global__ void tq_plus_innerq_gl_apply_q_ptrs(
+    __nv_bfloat16* __restrict__ data,
+    const unsigned int head_dim,
+    const unsigned int d_nope,
+    const unsigned int nope_offset,
+    const float* __restrict__ mat_mt,
+    const int* __restrict__ active_ptr
+) {
+    if (active_ptr == nullptr || *active_ptr == 0) return;
+    if (mat_mt == nullptr || d_nope == 0u || d_nope > 256u || nope_offset + d_nope > head_dim) return;
+
+    const unsigned int head = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    __nv_bfloat16* head_nope = data + static_cast<unsigned long long>(head) * head_dim + nope_offset;
+
+    __shared__ float s_x[256];
+    for (unsigned int c = tid; c < d_nope; c += 128u) {
+        s_x[c] = __bfloat162float(head_nope[c]);
+    }
+    __syncthreads();
+
+    for (unsigned int r = tid; r < d_nope; r += 128u) {
+        const float* row = mat_mt + static_cast<unsigned long long>(r) * d_nope;
+        float acc = 0.0f;
+        for (unsigned int c = 0u; c < d_nope; ++c) {
+            acc = fmaf(row[c], s_x[c], acc);
+        }
+        head_nope[r] = __float2bfloat16_rn(acc);
+    }
+}
+
+// Theorem #14: Online GL(d_nope) symplectic/whitening gauge transform on post-norm
+// RoPE-free dimensions `[nope_offset .. nope_offset + d_nope]` of K:
+//   k_nope' = M^{-1} k_nope, where mat_minv is [d_nope, d_nope] row-major float32.
+// No-op when active_ptr == nullptr || *active_ptr == 0 || mat_minv == nullptr.
+// Grid: (num_kv_heads, 1, 1)  Block: (128, 1, 1)
+extern "C" __global__ void tq_plus_innerq_gl_apply_k_ptrs(
+    __nv_bfloat16* __restrict__ data,
+    const unsigned int head_dim,
+    const unsigned int d_nope,
+    const unsigned int nope_offset,
+    const float* __restrict__ mat_minv,
+    const int* __restrict__ active_ptr
+) {
+    if (active_ptr == nullptr || *active_ptr == 0) return;
+    if (mat_minv == nullptr || d_nope == 0u || d_nope > 256u || nope_offset + d_nope > head_dim) return;
+
+    const unsigned int head = blockIdx.x;
+    const unsigned int tid = threadIdx.x;
+    __nv_bfloat16* head_nope = data + static_cast<unsigned long long>(head) * head_dim + nope_offset;
+
+    __shared__ float s_x[256];
+    for (unsigned int c = tid; c < d_nope; c += 128u) {
+        s_x[c] = __bfloat162float(head_nope[c]);
+    }
+    __syncthreads();
+
+    for (unsigned int r = tid; r < d_nope; r += 128u) {
+        const float* row = mat_minv + static_cast<unsigned long long>(r) * d_nope;
+        float acc = 0.0f;
+        for (unsigned int c = 0u; c < d_nope; ++c) {
+            acc = fmaf(row[c], s_x[c], acc);
+        }
+        head_nope[r] = __float2bfloat16_rn(acc);
+    }
+}

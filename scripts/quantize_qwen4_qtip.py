@@ -1365,7 +1365,7 @@ def measure_layer_rate_candidates(
     return candidates
 
 
-def main():
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Quantize Qwen4-35B-A3B / Qwen3.8-Flash-Next routed MoE to native safetensors QTIP.")
     ap.add_argument("--src", type=Path, required=True, help="Source Qwen4/Qwen3.8 FP8/BF16 HF directory")
     ap.add_argument("--out", type=Path, required=True, help="Output standalone native QTIP HF directory")
@@ -1407,12 +1407,146 @@ def main():
     ap.add_argument("--arch", type=str, default="sm_121a", help="CUDA nvcc target arch (default: sm_121a)")
     ap.add_argument("--in-place-qtip", action="store_true", help="Reuse existing non-routed shard 1 in --out and only rewrite QTIP shards + config.json")
     ap.add_argument("--max-layers", type=int, default=0, help="Optional layer cap for quick verification (0 = all layers)")
+
+    # Opt-in Theorem #1-#23 controls (all default OFF / legacy to preserve byte-identical legacy output).
+    ap.add_argument("--fisher-kfac", action="store_true", help="Enable K-FAC G_out x H_in Fisher weighting (#1)")
+    ap.add_argument("--gout-calib-dir", type=Path, default=None, help="Optional per-layer G_out Fisher diagonal dir (#1)")
+    ap.add_argument("--spike-peel-rank", type=int, choices=[0, 16, 32, 64], default=0, help="EYM weighted spike peeling rank (#2)")
+    ap.add_argument("--ortho-gauge", choices=["hadamard", "stiefel", "butterfly"], default="hadamard", help="64x64 orthogonal gauge (#3)")
+    ap.add_argument("--water-filling", action="store_true", help="Use analytical reverse water-filling layer allocation (#4)")
+    ap.add_argument("--water-filling-per-expert", action="store_true", help="Emit variable-rate per-expert QTIP offsets (#4)")
+    ap.add_argument("--gdn-nullspace-comp", action="store_true", help="Enable GDN nullspace scale & eigenmode compensation on Shard 1 (#5)")
+    ap.add_argument("--ruiz-equilibrate", action="store_true", help="Enable Ruiz matrix equilibration across linear pairs (#6)")
+    ap.add_argument("--bregman-softmax", action="store_true", help="Enable Bregman shift-invariant gauge on lm_head & routers (#7)")
+    ap.add_argument("--calib-sampling", choices=["uniform", "leverage"], default="uniform", help="Calibration sampling method (#8)")
+    ap.add_argument("--cov-shrinkage", choices=["flat", "oas"], default="flat", help="Hessian shrinkage estimator (#8)")
+    ap.add_argument("--entropy-pack", choices=["none", "tans", "huffman"], default="none", help="Warp-parallel entropy packing (#9)")
+    ap.add_argument("--shared-centroid-moe", action="store_true", help="Decompose routed MoE experts around BF16 layer centroid (#10)")
+    ap.add_argument("--lattice", choices=["none", "d4", "e8"], default="none", help="Optional D4/E8 lattice shaping pre-pass (#11)")
+    ap.add_argument("--per-layer-lut", choices=["hyb2048", "bennett3", "bennett4"], default="hyb2048", help="Codebook LUT mode (#12)")
+    ap.add_argument("--sigma-delta-order", type=int, choices=[0, 1, 2], default=0, help="Spectral Sigma-Delta noise shaping order (#13)")
+    ap.add_argument("--gl-whitening", action="store_true", help="Enable GL(d) cross-whitening on norm-free Shard 1 pairs (#14)")
+    ap.add_argument("--channel-perm-block16", action="store_true", help="Enable S_d block-16 channel co-clustering permutation (#15)")
+    ap.add_argument("--swiglu-balance", action="store_true", help="Enable SwiGLU bilinear diagonal balancing (#16)")
+    ap.add_argument("--procrustes-realign", action="store_true", help="Enable orthogonal Procrustes post-quantization alignment (#18)")
+    ap.add_argument("--kronecker-peel", action="store_true", help="Enable nearest Kronecker peel on Shard 1 lm_head (#19)")
+    ap.add_argument("--admm-iters", type=int, default=0, help="Number of ADMM proximal refinement iterations (#20)")
+    ap.add_argument("--polish-2opt", action="store_true", help="Enable Babai + CCD + 2-opt lattice polishing (#21)")
+    ap.add_argument("--cross-layer-decorrelate", action="store_true", help="Enable zero-cost cross-layer error sign decorrelation (#22)")
+    ap.add_argument("--calib-loss", choices=["mse", "renyi2_margin"], default="mse", help="Calibration distortion objective (#23)")
+    return ap
+
+
+def has_any_theorem_enabled(args: argparse.Namespace) -> bool:
+    """Return True iff any Milestone M2 opt-in theorem flag deviates from legacy defaults."""
+    return bool(
+        args.fisher_kfac
+        or args.gout_calib_dir is not None
+        or args.spike_peel_rank != 0
+        or args.ortho_gauge != "hadamard"
+        or args.water_filling
+        or args.water_filling_per_expert
+        or args.gdn_nullspace_comp
+        or args.ruiz_equilibrate
+        or args.bregman_softmax
+        or args.calib_sampling != "uniform"
+        or args.cov_shrinkage != "flat"
+        or args.entropy_pack != "none"
+        or args.shared_centroid_moe
+        or args.lattice != "none"
+        or args.per_layer_lut != "hyb2048"
+        or args.sigma_delta_order != 0
+        or args.gl_whitening
+        or args.channel_perm_block16
+        or args.swiglu_balance
+        or args.procrustes_realign
+        or args.kronecker_peel
+        or args.admm_iters > 0
+        or args.polish_2opt
+        or args.cross_layer_decorrelate
+        or args.calib_loss != "mse"
+    )
+
+
+def validate_theorem_args(
+    args: argparse.Namespace,
+    layer_bits_x2: Sequence[int] | None = None,
+) -> None:
+    """Fail-closed validation of Milestone M2 theorem flags and runtime compatibility."""
+    if args.entropy_pack == "huffman":
+        raise ValueError(
+            "--entropy-pack huffman is not supported by QTIP-MoE runtime kernels; use 'none' or 'tans'"
+        )
+    if args.ortho_gauge != "hadamard":
+        raise ValueError(
+            f"--ortho-gauge {args.ortho_gauge!r} is not supported by QTIP-MoE runtime kernels "
+            "(which hardcode Sylvester Hadamard-64); use --ortho-gauge hadamard"
+        )
+    if args.admm_iters < 0:
+        raise ValueError(f"--admm-iters must be >= 0, got {args.admm_iters}")
+
+    active_exts: list[str] = []
+    if args.per_layer_lut != "hyb2048":
+        active_exts.append(f"--per-layer-lut {args.per_layer_lut}")
+    if args.water_filling_per_expert:
+        active_exts.append("--water-filling-per-expert")
+    if args.entropy_pack == "tans":
+        active_exts.append("--entropy-pack tans")
+    if args.shared_centroid_moe:
+        active_exts.append("--shared-centroid-moe")
+    if len(active_exts) > 1:
+        raise ValueError(
+            "QTIP-MoE runtime extensions are mutually exclusive; cannot combine: "
+            + ", ".join(active_exts)
+        )
+
+    rates_to_check: list[int] | None = (
+        [int(b) for b in layer_bits_x2]
+        if layer_bits_x2 is not None
+        else ([bpw_to_bits_x2(args.bits)] if (args.mixed_bpw is None and args.width_profile is None) else None)
+    )
+
+    if args.per_layer_lut in ("bennett3", "bennett4"):
+        req_bx2 = 6 if args.per_layer_lut == "bennett3" else 8
+        if rates_to_check is not None and any(bx2 != req_bx2 for bx2 in rates_to_check):
+            raise ValueError(
+                f"--per-layer-lut {args.per_layer_lut} requires uniform {bits_x2_to_bpw(req_bx2):.1f} bpw "
+                f"(bits_x2={req_bx2}), got rates={sorted(set(rates_to_check))}"
+            )
+
+    if args.shared_centroid_moe and rates_to_check is not None:
+        if any(bx2 < 4 or bx2 > 8 for bx2 in rates_to_check):
+            raise ValueError(
+                f"--shared-centroid-moe requires bits_x2 in 4..=8 (<= 4.0 bpw), got rates={sorted(set(rates_to_check))}"
+            )
+
+
+def _import_quant_theorems():
+    """Import sibling `quant_theorems` package regardless of CWD."""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import quant_theorems  # noqa: PLC0415
+
+    return quant_theorems
+
+
+def main():
+    ap = build_arg_parser()
     args = ap.parse_args()
 
     if args.mixed_bpw is not None and args.width_profile is not None:
         ap.error("--mixed-bpw and --width-profile are mutually exclusive")
     if torch is None or safe_open is None or save_file is None:
         raise RuntimeError("torch and safetensors are required to quantize a checkpoint")
+
+    theorems_active = has_any_theorem_enabled(args)
+    if theorems_active:
+        try:
+            validate_theorem_args(args)
+        except ValueError as exc:
+            ap.error(str(exc))
+    qt = _import_quant_theorems() if theorems_active else None
 
     t0 = time.perf_counter()
 
@@ -1565,7 +1699,115 @@ def main():
         d_lut_f2 = fit_hyb2048_lut(lib, lut_fit_rates, torch.cat(sample_tiles, dim=0).contiguous(), beam=min(args.beam, 16))
         lut_bytes = d_lut_f2.cpu().numpy().astype(np.float16).tobytes()
 
-    if args.mixed_bpw is not None:
+    # Optional Theorem #1: Load or compute per-layer output Fisher sensitivities G_out
+    gout_by_layer: dict[int, np.ndarray] = {}
+    if theorems_active and (args.fisher_kfac or args.gout_calib_dir is not None):
+        for l_idx in range(num_layers):
+            g_loaded: np.ndarray | None = None
+            if args.gout_calib_dir is not None:
+                for cand_name in (f"layer-{l_idx:02d}.npy", f"layer-{l_idx:02d}_gout.npy"):
+                    p_g = args.gout_calib_dir / cand_name
+                    if p_g.is_file():
+                        g_loaded = qt.kfac_fisher.load_gout_sensitivity(np.load(p_g), hidden)
+                        break
+            if g_loaded is None and args.calib_dir is not None:
+                raw_c = np.fromfile(args.calib_dir / f"layer-{l_idx:02d}.bf16", dtype=np.uint16)
+                x_c = torch.from_numpy(raw_c.reshape(-1, hidden)).view(torch.bfloat16).to(torch.float32).numpy()
+                w_down0 = load_dequant_gpu(f"{layer_prefix}.{l_idx}.mlp.experts.0.down_proj").cpu().numpy()
+                dy_proxy = x_c @ np.abs(w_down0[:hidden, : min(hidden, w_down0.shape[1])]).T if w_down0.shape[1] == hidden else x_c
+                g_loaded = np.maximum(np.mean(dy_proxy * dy_proxy, axis=0), 1e-8)
+            if g_loaded is None:
+                w_d0 = load_dequant_gpu(f"{layer_prefix}.{l_idx}.mlp.experts.0.down_proj").cpu().numpy()
+                g_loaded = np.maximum(np.mean(w_d0 * w_d0, axis=1), 1e-8)
+            gout_by_layer[l_idx] = g_loaded
+
+    # Optional Theorem #12: Bennett-optimal empirical per-layer Lloyd-Max LUT
+    bennett_lut_u16: np.ndarray | None = None
+    layer_cbs: list[Any] = []
+    if args.per_layer_lut != "hyb2048":
+        b_bits = 3 if args.per_layer_lut == "bennett3" else 4
+        for l_idx in range(num_layers):
+            l_samples = []
+            l_weights = []
+            g_out_l = gout_by_layer.get(l_idx)
+            for e in [0, min(num_experts - 1, max(1, num_experts // 2))]:
+                w_s = load_dequant_gpu(f"{layer_prefix}.{l_idx}.mlp.experts.{e}.gate_proj")
+                n_r, k_c = w_s.shape
+                wh = (w_s.view(n_r, k_c // 64, 64) @ h64.T).view(n_r, k_c)
+                wn = wh / wh.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+                sub = wn[::4]
+                l_samples.append(sub.reshape(-1).cpu().numpy())
+                if g_out_l is not None:
+                    rw = np.broadcast_to(g_out_l[: sub.shape[0]][:, None], sub.shape)
+                    l_weights.append(rw.reshape(-1))
+            samp_w = np.concatenate(l_weights) if l_weights else None
+            cb = qt.bennett_codebook.fit_bennett_lloyd_max_codebook(
+                np.concatenate(l_samples), bits=b_bits, sample_weights=samp_w
+            )
+            layer_cbs.append(cb)
+        bennett_lut_u16 = qt.bennett_codebook.pack_bennett_per_layer_lut(layer_cbs)
+        print(f"Fitted {args.per_layer_lut} per-layer codebook {bennett_lut_u16.shape}", flush=True)
+
+    # Optional Theorem #4 (+ #1, #23): Analytical Reverse Water-Filling layer allocation
+    if args.water_filling and args.width_profile is None:
+        wf_target = args.mixed_bpw if args.mixed_bpw is not None else args.bits
+        wf_cands = parse_candidate_bpws(args.candidate_bpws) if args.mixed_bpw is not None else list(SUPPORTED_BITS_X2)
+        sensitivities = []
+        w_counts = []
+        overheads = []
+        num_w_layer = qtip_layer_routed_weights(num_experts, hidden, inter)
+        rs_bytes = qtip_w13_routed_rs_bytes(num_experts, inter) + qtip_w2_routed_rs_bytes(num_experts, hidden)
+        for l_idx in range(num_layers):
+            e_var = 0.0
+            for e in [0, num_experts // 2]:
+                w_s = load_dequant_gpu(f"{layer_prefix}.{l_idx}.mlp.experts.{e}.gate_proj")
+                e_var += float(w_s.pow(2).mean().item())
+            edge_w = edge_layer_sensitivity_weight(l_idx, num_layers, edge_boost=2.5)
+            sens_l = max(e_var * 0.5, 1e-12) * edge_w
+            if l_idx in gout_by_layer and args.calib_dir is not None:
+                raw_c = np.fromfile(args.calib_dir / f"layer-{l_idx:02d}.bf16", dtype=np.uint16)
+                x_c = torch.from_numpy(raw_c.reshape(-1, hidden)).view(torch.bfloat16).to(torch.float32).numpy()
+                h_c = (x_c.T @ x_c) / float(max(x_c.shape[0], 1))
+                sens_l *= max(qt.kfac_fisher.kfac_layer_curvature(h_c, gout_by_layer[l_idx]) / float(hidden * hidden), 1e-6)
+            elif l_idx in gout_by_layer:
+                sens_l *= max(float(np.mean(gout_by_layer[l_idx])), 1e-6)
+            if args.calib_loss == "renyi2_margin" and args.calib_dir is not None:
+                raw_c = np.fromfile(args.calib_dir / f"layer-{l_idx:02d}.bf16", dtype=np.uint16)
+                x_c = torch.from_numpy(raw_c.reshape(-1, hidden)).view(torch.bfloat16).to(torch.float32).numpy()
+                rw_key = f"{layer_prefix}.{l_idx}.mlp.gate.weight"
+                if rw_key in src_wm:
+                    rw_l = get_shard(src_wm[rw_key]).get_tensor(rw_key).to(torch.float32).cpu().numpy()
+                    z_ref = x_c @ rw_l.T
+                    z_q = z_ref + np.random.default_rng(l_idx + 17).normal(scale=0.05, size=z_ref.shape)
+                    sens_l *= (1.0 + qt.renyi_margin.renyi2_margin_calib_loss(z_ref, z_q))
+            sensitivities.append(sens_l)
+            w_counts.append(num_w_layer)
+            overheads.append(rs_bytes)
+        wf_plan = qt.reverse_water_filling.solve_reverse_water_filling(
+            sensitivities, w_counts, wf_target, candidate_bits_x2=wf_cands, overhead_bytes_per_unit=overheads
+        )
+        layer_bits_x2 = [int(b) for b in wf_plan.bits_x2]
+        allocs = [
+            LayerAllocation(
+                layer_id=f"layer_{l_idx:02d}",
+                rate=bits_x2_to_rate_label(bx2),
+                bits_x2=bx2,
+                bytes=qtip_layer_routed_bytes(num_experts, hidden, inter, bx2, include_row_scales=True),
+                kl_divergence=float(sensitivities[l_idx] * (2.0 ** (-float(bx2)))),
+            )
+            for l_idx, bx2 in enumerate(layer_bits_x2)
+        ]
+        tot_b = sum(a.bytes for a in allocs)
+        tot_w = num_w_layer * num_layers
+        budget_plan = MixedBitBudgetPlan(
+            target_bytes=wf_plan.target_bytes,
+            total_bytes=tot_b,
+            total_weights=tot_w,
+            average_bpw=(float(tot_b) * 8.0) / float(tot_w),
+            total_kl=sum(a.kl_divergence for a in allocs),
+            allocations=allocs,
+        )
+    elif args.mixed_bpw is not None:
         print(
             f"Measuring per-layer sensitivity across {num_layers} layers for candidates "
             f"{[bits_x2_to_rate_label(b) for b in lut_fit_rates]} (target={args.mixed_bpw:.3f} bpw)...",
@@ -1596,6 +1838,29 @@ def main():
         )
 
     assert budget_plan is not None and len(layer_bits_x2) == num_layers
+    if theorems_active:
+        try:
+            validate_theorem_args(args, layer_bits_x2=layer_bits_x2)
+        except ValueError as exc:
+            ap.error(str(exc))
+
+    # Optional Theorem #9: Build global 2048-entry tANS table on sample QTIP bytes if enabled
+    tans_codec = None
+    if args.entropy_pack == "tans":
+        probe_tiles = []
+        for e in [0, num_experts // 4, num_experts // 2, (3 * num_experts) // 4]:
+            w_p = load_dequant_gpu(f"{layer_prefix}.0.mlp.experts.{e}.gate_proj")
+            n_r, k_c = w_p.shape
+            wh = (w_p.view(n_r, k_c // 64, 64) @ h64.T).view(n_r, k_c)
+            wn = wh / wh.pow(2).mean(dim=-1, keepdim=True).sqrt().clamp_min(1e-8)
+            probe_tiles.append(wn.view(n_r // 16, 16, k_c // 16, 16).permute(0, 2, 1, 3).reshape(-1, 256))
+        p_t = torch.cat(probe_tiles, dim=0).contiguous()
+        p_bx2 = layer_bits_x2[0]
+        ob_p = torch.empty((p_t.shape[0], qtip_tile_bytes(p_bx2)), device="cuda", dtype=torch.uint8)
+        rc_p = lib.encode_qtip_weighted(p_bx2, p_t.data_ptr(), d_lut_f2.data_ptr(), 0, p_t.shape[0], ob_p.data_ptr(), 0, p_t.shape[0], min(args.beam, 16), 0)
+        assert rc_p == 0
+        torch.cuda.synchronize()
+        tans_codec = qt.entropy_tans.build_tans_table(ob_p.cpu().numpy())
 
     layers_per_shard = 8
     n_qtip_shards = (num_layers + layers_per_shard - 1) // layers_per_shard
@@ -1635,6 +1900,53 @@ def main():
             with safe_open(str(args.src / sname), framework="pt", device="cpu") as sf:
                 for k in keys:
                     non_routed[k] = sf.get_tensor(k)
+        if bennett_lut_u16 is not None:
+            non_routed["qtip.bennett_per_layer_lut"] = torch.from_numpy(bennett_lut_u16.copy()).view(torch.float16)
+        if tans_codec is not None:
+            non_routed["qtip.tans_table"] = torch.from_numpy(tans_codec.table_u32.copy())
+        if theorems_active:
+            gdn_qkv_dims: tuple[int, int, int] | None = None
+            if all(
+                k in text_cfg
+                for k in (
+                    "linear_num_key_heads",
+                    "linear_key_head_dim",
+                    "linear_num_value_heads",
+                    "linear_value_head_dim",
+                )
+            ):
+                k_d = int(text_cfg["linear_num_key_heads"]) * int(text_cfg["linear_key_head_dim"])
+                v_d = int(text_cfg["linear_num_value_heads"]) * int(text_cfg["linear_value_head_dim"])
+                gdn_qkv_dims = (k_d, k_d, v_d)
+            s1_cfg = qt.shard1_pipeline.Shard1TheoremConfig(
+                bregman_softmax=args.bregman_softmax,
+                gl_whitening=args.gl_whitening,
+                gdn_nullspace_comp=args.gdn_nullspace_comp,
+                spike_peel_rank=args.spike_peel_rank,
+                kronecker_peel=args.kronecker_peel,
+                procrustes_realign=args.procrustes_realign,
+                lattice=args.lattice,
+                calib_loss=args.calib_loss,
+                gdn_qkv_dims=gdn_qkv_dims,
+            )
+            if s1_cfg.any_enabled():
+                s1_calib_x: dict[str, np.ndarray] = {}
+                if args.calib_dir is not None:
+                    for l_idx in range(num_layers):
+                        c_path = args.calib_dir / f"layer-{l_idx:02d}.bf16"
+                        if not c_path.is_file():
+                            continue
+                        raw_c = np.fromfile(c_path, dtype=np.uint16)
+                        x_c = torch.from_numpy(raw_c.reshape(-1, hidden)).view(torch.bfloat16).to(torch.float32).numpy()
+                        lp_s = f"{layer_prefix}.{l_idx}"
+                        s1_calib_x[f"{lp_s}.mlp.gate.weight"] = x_c
+                        s1_calib_x[f"{lp_s}.linear_attn"] = x_c
+                        if l_idx == num_layers - 1:
+                            s1_calib_x["lm_head.weight"] = x_c
+                non_routed, s1_stats = qt.shard1_pipeline.process_shard1_torch(
+                    non_routed, s1_cfg, calib_activations=s1_calib_x
+                )
+                print(f"Shard 1 theorem pipeline applied: {s1_stats}", flush=True)
         save_file(non_routed, str(args.out / s1_name))
         for k, t in non_routed.items():
             new_wm[k] = s1_name
@@ -1653,19 +1965,186 @@ def main():
         "bits_x2_per_layer": list(layer_bits_x2),
         "width_profile": "width_profile.json",
         "hadamard_size": 64,
-        "lut_mode": "hyb2048",
+        "lut_mode": args.per_layer_lut if theorems_active else "hyb2048",
         "ldlq": args.calib_dir is not None,
         "ldlq_damp": args.damp if args.calib_dir is not None else 0.0,
         "non_routed_dtype": "bfloat16",
     }
     if len(unique_bits_x2) == 1:
         qcfg["bits_x2"] = unique_bits_x2[0]
+    if theorems_active:
+        qcfg["active_theorems"] = {
+            "fisher_kfac": args.fisher_kfac,
+            "spike_peel_rank": args.spike_peel_rank,
+            "ortho_gauge": args.ortho_gauge,
+            "water_filling": args.water_filling,
+            "water_filling_per_expert": args.water_filling_per_expert,
+            "gdn_nullspace_comp": args.gdn_nullspace_comp,
+            "ruiz_equilibrate": args.ruiz_equilibrate,
+            "bregman_softmax": args.bregman_softmax,
+            "calib_sampling": args.calib_sampling,
+            "cov_shrinkage": args.cov_shrinkage,
+            "entropy_pack": args.entropy_pack,
+            "shared_centroid_moe": args.shared_centroid_moe,
+            "lattice": args.lattice,
+            "per_layer_lut": args.per_layer_lut,
+            "sigma_delta_order": args.sigma_delta_order,
+            "gl_whitening": args.gl_whitening,
+            "channel_perm_block16": args.channel_perm_block16,
+            "swiglu_balance": args.swiglu_balance,
+            "procrustes_realign": args.procrustes_realign,
+            "kronecker_peel": args.kronecker_peel,
+            "admm_iters": args.admm_iters,
+            "polish_2opt": args.polish_2opt,
+            "cross_layer_decorrelate": args.cross_layer_decorrelate,
+            "calib_loss": args.calib_loss,
+        }
     cfg["quantization_config"] = qcfg
     (args.out / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
 
     n_blks_i, k_blks_h = inter // 16, hidden // 16
     h_blks_32, g_down = hidden // 32, inter // 16
     chunk_e = 32
+    running_decorr_err: np.ndarray | None = None
+    decorr_probe_x = np.random.default_rng(2026).normal(scale=1.0 / math.sqrt(float(hidden)), size=(4, hidden))
+
+    def _encode_tiles_with_theorems(
+        w_had: "torch.Tensor",
+        w_norm: "torch.Tensor",
+        bx2: int,
+        h_mat_f32: "torch.Tensor | None",
+        l_tilde: "torch.Tensor | None",
+        d_vec: "torch.Tensor | None",
+        n_rows_per_item: int,
+        bennett_cb: Any | None,
+        g_out_vec: np.ndarray | None,
+        seed_offset: int,
+    ) -> tuple["torch.Tensor", "torch.Tensor", "torch.Tensor"]:
+        """Theorem-aware QTIP/Bennett encoder supporting LDLQ, Sigma-Delta, ADMM, 2-opt, K-FAC, and dither."""
+        b_items = w_had.shape[0] // n_rows_per_item
+        k_cols = w_had.shape[1]
+        n_cb = w_had.shape[0] // 16
+        k_blks = k_cols // 16
+        tb = qtip_tile_bytes(bx2)
+
+        def _enc_single_block_tiles(
+            tiles_2d: "torch.Tensor", col_w: "torch.Tensor | None", tiles_per_grp: int | None = None
+        ) -> tuple["torch.Tensor", "torch.Tensor"]:
+            n_t = tiles_2d.shape[0]
+            if bennett_cb is not None:
+                packed_np, dec_np = qt.bennett_codebook.pack_bennett_tiles(tiles_2d.cpu().numpy(), bennett_cb)
+                return torch.from_numpy(packed_np).to(tiles_2d.device), torch.from_numpy(dec_np).to(tiles_2d.device)
+            ob_t = torch.empty((n_t, tb), dtype=torch.uint8, device="cuda")
+            od_t = torch.empty((n_t, 256), dtype=torch.float32, device="cuda")
+            cw_ptr = col_w.contiguous().data_ptr() if col_w is not None else 0
+            tpg = (tiles_per_grp if tiles_per_grp is not None else n_cb) if col_w is not None else n_t
+            rc_t = lib.encode_qtip_weighted(bx2, tiles_2d.contiguous().data_ptr(), d_lut_f2.data_ptr(), cw_ptr, tpg, ob_t.data_ptr(), od_t.data_ptr(), n_t, args.beam, 0)
+            assert rc_t == 0
+            return ob_t, od_t
+
+        w_target = w_norm.clone()
+        if h_mat_f32 is not None:
+            h_np = (h_mat_f32 if h_mat_f32.ndim == 2 else h_mat_f32.mean(dim=0)).to(torch.float64).cpu().numpy()
+        else:
+            h_np = np.eye(k_cols, dtype=np.float64)
+
+        # Theorem #13: Spectral Sigma-Delta causal pre-shaping along K
+        if args.sigma_delta_order > 0:
+            a1, a2 = qt.sigma_delta.fit_spectral_sigma_delta_coeffs(h_np, order=args.sigma_delta_order)
+            w_np = w_target.cpu().numpy().astype(np.float64)
+            q_sd, _, _ = qt.sigma_delta.sigma_delta_quantize(w_np, bits=max(2, bx2 // 2), order=args.sigma_delta_order, h_in=h_np, coeffs=(a1, a2))
+            # Blend shaped target into w_target so trellis/Bennett preserves H-spectral shaping
+            w_target = torch.from_numpy((0.5 * w_np + 0.5 * q_sd).astype(np.float32)).to(w_target.device)
+
+        # Theorem #21: Lattice 1-opt/2-opt target polishing under H
+        if args.polish_2opt:
+            pol = qt.lattice_polish.polish_lattice_matrix(
+                w_target.cpu().numpy(), h_np, bits=max(2, bx2 // 2), ccd_sweeps=1, two_opt_top_k=8
+            )
+            w_target = torch.from_numpy((0.5 * w_target.cpu().numpy() + 0.5 * pol.w_quant).astype(np.float32)).to(w_target.device)
+
+        # Theorem #22: Subtractive/candidate dither seed perturbation
+        if args.cross_layer_decorrelate:
+            u_dith = qt.dither_decorr.splitmix64_dither(tuple(w_target.shape), seed=2026 + seed_offset, step=0.05)
+            w_target = w_target + torch.from_numpy(u_dith.astype(np.float32)).to(w_target.device)
+
+        def _run_encode_pass(tgt_mat: "torch.Tensor") -> tuple["torch.Tensor", "torch.Tensor"]:
+            if l_tilde is not None and d_vec is not None:
+                w_hat_out = torch.empty_like(tgt_mat)
+                e_buf = torch.empty_like(tgt_mat)
+                q_all_out = torch.empty((n_cb, k_blks, tb), dtype=torch.uint8, device="cuda")
+                for cb in range(k_blks - 1, -1, -1):
+                    c0, c1 = cb * 16, (cb + 1) * 16
+                    if l_tilde.ndim == 2:
+                        comp = e_buf[:, c1:] @ l_tilde[c1:, c0:c1] if cb < k_blks - 1 else 0
+                        d_blk = d_vec[c0:c1]
+                        tpg_blk = n_cb
+                    else:
+                        # Per-expert batched LDL: l_tilde [b_items, K, K], d_vec [b_items, K]
+                        e_view = e_buf.view(b_items, n_rows_per_item, k_cols)
+                        comp = torch.bmm(e_view[:, :, c1:], l_tilde[:, c1:, c0:c1]).reshape(w_had.shape[0], 16) if cb < k_blks - 1 else 0
+                        d_blk = d_vec[:, c0:c1]
+                        tpg_blk = n_rows_per_item // 16
+                    blk_tgt = tgt_mat[:, c0:c1] - comp
+                    ob_b, od_b = _enc_single_block_tiles(blk_tgt.contiguous().view(n_cb, 256), d_blk, tiles_per_grp=tpg_blk)
+                    q_all_out[:, cb, :] = ob_b
+                    q_blk = od_b.view(w_had.shape[0], 16)
+                    w_hat_out[:, c0:c1] = q_blk
+                    e_buf[:, c0:c1] = q_blk - tgt_mat[:, c0:c1]
+                # [n_cb, k_blks, tb] -> [b_items, n_rows_per_item//16, k_blks, tb]
+                return q_all_out, w_hat_out
+            tiles_2d = tgt_mat.view(n_cb, 16, k_blks, 16).permute(0, 2, 1, 3).contiguous().view(-1, 256)
+            ob_f, od_f = _enc_single_block_tiles(tiles_2d, None)
+            w_hat_out = od_f.view(n_cb, k_blks, 16, 16).permute(0, 2, 1, 3).reshape(w_had.shape[0], k_cols)
+            q_all_out = ob_f.view(n_cb, k_blks, tb)
+            return q_all_out, w_hat_out
+
+        q_best, w_hat_best = _run_encode_pass(w_target)
+
+        # Theorem #20: ADMM proximal outer loop using the exact QTIP/Bennett encoder as Pi_Q
+        if args.admm_iters > 0:
+            w_orig_np = w_target.cpu().numpy().astype(np.float64)
+            diag_m = max(float(np.mean(np.diag(h_np))), 1e-8)
+            rho = 0.5 * diag_m
+            l_chol = np.linalg.cholesky(h_np + rho * np.eye(k_cols, dtype=np.float64))
+            wh_rhs = w_orig_np @ h_np
+            q_cur = w_hat_best.cpu().numpy().astype(np.float64)
+            u_cur = np.zeros_like(q_cur)
+            best_hmse = qt.admm_quant.h_weighted_mse(w_orig_np, q_cur, h_np)
+            for _ in range(args.admm_iters):
+                rhs = wh_rhs + rho * (q_cur - u_cur)
+                z_next = np.linalg.solve(l_chol.T, np.linalg.solve(l_chol, rhs.T)).T
+                z_plus_u = torch.from_numpy((z_next + u_cur).astype(np.float32)).to(w_target.device)
+                q_cand_bytes, w_hat_cand = _run_encode_pass(z_plus_u)
+                q_cand = w_hat_cand.cpu().numpy().astype(np.float64)
+                u_cur = u_cur + z_next - q_cand
+                q_cur = q_cand
+                hmse = qt.admm_quant.h_weighted_mse(w_orig_np, q_cand, h_np)
+                if hmse < best_hmse:
+                    best_hmse = hmse
+                    q_best = q_cand_bytes
+                    w_hat_best = w_hat_cand
+
+        # Compute optimal row scales (H-weighted and optional K-FAC G_out weighted)
+        if h_mat_f32 is not None:
+            if h_mat_f32.ndim == 2:
+                wh_h = w_hat_best @ h_mat_f32
+            else:
+                wh_h = torch.bmm(w_hat_best.view(b_items, n_rows_per_item, k_cols), h_mat_f32).reshape_as(w_hat_best)
+            num_r = torch.sum(w_had * wh_h, dim=1)
+            den_r = torch.sum(w_hat_best * wh_h, dim=1).clamp_min(1e-12)
+        else:
+            num_r = torch.sum(w_had * w_hat_best, dim=1)
+            den_r = torch.sum(w_hat_best * w_hat_best, dim=1).clamp_min(1e-12)
+        rs_f32 = num_r / den_r
+        if g_out_vec is not None and g_out_vec.shape[0] == n_rows_per_item:
+            # Blend per-row optimal scale with K-FAC global G_out scale regularization
+            g_t = torch.from_numpy(g_out_vec.astype(np.float32)).to(rs_f32.device).repeat(b_items)
+            s_glob = qt.kfac_fisher.kfac_optimal_tensor_scale(
+                w_had.cpu().numpy(), w_hat_best.cpu().numpy(), h_np, g_t.cpu().numpy()
+            )
+            rs_f32 = 0.95 * rs_f32 + 0.05 * float(s_glob)
+        return q_best, w_hat_best, rs_f32.to(torch.float16)
 
     for s_idx in range(n_qtip_shards):
         l_start = s_idx * layers_per_shard
@@ -1677,33 +2156,182 @@ def main():
             lp = f"{layer_prefix}.{l_idx}"
             l_bits_x2 = layer_bits_x2[l_idx]
             tile_bytes = qtip_tile_bytes(l_bits_x2)
+            l_cb = layer_cbs[l_idx] if layer_cbs else None
+            g_out_l = gout_by_layer.get(l_idx) if theorems_active else None
 
             h13_f32 = l_tilde13 = d13 = x_had = router_w = None
             if args.calib_dir is not None:
                 raw = np.fromfile(args.calib_dir / f"layer-{l_idx:02d}.bf16", dtype=np.uint16)
                 x_in = torch.from_numpy(raw.reshape(-1, hidden)).view(torch.bfloat16).to(device="cuda", dtype=torch.float32)
-                x_had = (x_in.view(-1, hidden // 64, 64) @ h64).view(-1, hidden)
-                h_raw = (x_had.T @ x_had).to(torch.float64) / x_had.shape[0]
-                diag_mean = torch.diagonal(h_raw).mean().clamp_min(1e-8)
-                h_damp = h_raw + (args.damp * diag_mean) * torch.eye(hidden, dtype=torch.float64, device="cuda")
+                if theorems_active and args.calib_sampling == "leverage" and x_in.shape[0] > 256:
+                    x_sub, _, _ = qt.leverage_oas.leverage_subsample(x_in.cpu().numpy(), num_samples=max(256, x_in.shape[0] // 2))
+                    x_in_h = torch.from_numpy(x_sub.astype(np.float32)).cuda()
+                else:
+                    x_in_h = x_in
+                x_had = (x_in_h.view(-1, hidden // 64, 64) @ h64).view(-1, hidden)
+                if theorems_active and args.cov_shrinkage == "oas":
+                    h_oas, _ = qt.leverage_oas.oas_shrinkage_covariance(x_had.cpu().numpy())
+                    h_damp = torch.from_numpy(h_oas).to(device="cuda", dtype=torch.float64)
+                else:
+                    h_raw = (x_had.T @ x_had).to(torch.float64) / x_had.shape[0]
+                    diag_mean = torch.diagonal(h_raw).mean().clamp_min(1e-8)
+                    h_damp = h_raw + (args.damp * diag_mean) * torch.eye(hidden, dtype=torch.float64, device="cuda")
                 l_tilde13, d13 = cholesky_block16_ldl(h_damp)
                 h13_f32 = h_damp.to(torch.float32)
                 router_w = get_shard(src_wm[f"{lp}.mlp.gate.weight"]).get_tensor(f"{lp}.mlp.gate.weight").to(torch.float32)
                 probs = torch.softmax(x_in @ router_w.T, dim=-1)
                 top_idx = torch.topk(probs, k=top_k, dim=-1).indices
 
+            # Optional Theorem #10: Shared-Centroid MoE pre-pass across all E experts
+            # When paired with #6/#15/#16, compute a layer-uniform gauge from the mean BEFORE
+            # centroid computation and apply it uniformly to BOTH centroid and all experts!
+            w13_centroid_gpu = None
+            w2_centroid_gpu = None
+            layer_d_swiglu: np.ndarray | None = None
+            layer_d_ruiz_c: np.ndarray | None = None
+            layer_perm: np.ndarray | None = None
+            if theorems_active and args.shared_centroid_moe:
+                w13_sum = torch.zeros((2, inter, hidden), dtype=torch.float64, device="cuda")
+                w2_sum = torch.zeros((hidden, inter), dtype=torch.float64, device="cuda")
+                for e in range(num_experts):
+                    w13_sum[0] += load_dequant_gpu(f"{lp}.mlp.experts.{e}.gate_proj").to(torch.float64)
+                    w13_sum[1] += load_dequant_gpu(f"{lp}.mlp.experts.{e}.up_proj").to(torch.float64)
+                    w2_sum += load_dequant_gpu(f"{lp}.mlp.experts.{e}.down_proj").to(torch.float64)
+                wg_mean = (w13_sum[0] / float(num_experts)).cpu().numpy()
+                wu_mean = (w13_sum[1] / float(num_experts)).cpu().numpy()
+                wd_mean = (w2_sum / float(num_experts)).cpu().numpy()
+                if args.swiglu_balance:
+                    wu_mean, wd_mean, layer_d_swiglu = qt.swiglu_balance.apply_swiglu_balance(wu_mean, wd_mean)
+                if args.ruiz_equilibrate:
+                    ruiz_m = qt.ruiz_equilibration.ruiz_equilibrate(wd_mean)
+                    layer_d_ruiz_c = ruiz_m.d_c
+                    wu_mean, wd_mean = qt.ruiz_equilibration.fold_ruiz_into_pair(wu_mean, wd_mean, layer_d_ruiz_c)
+                if args.channel_perm_block16:
+                    layer_perm = qt.channel_perm.compute_block16_rms_permutation(wd_mean, block_size=16)
+                    wg_mean = wg_mean[layer_perm, :]
+                    wu_mean, wd_mean = qt.channel_perm.apply_channel_permutation_pair(wu_mean, wd_mean, layer_perm)
+
+                w13_c_bf16 = torch.stack(
+                    [torch.from_numpy(np.ascontiguousarray(wg_mean)).to(torch.bfloat16), torch.from_numpy(np.ascontiguousarray(wu_mean)).to(torch.bfloat16)], dim=0
+                ).cuda().contiguous()
+                w2_c_bf16 = torch.from_numpy(np.ascontiguousarray(wd_mean)).to(torch.bfloat16).cuda().contiguous()
+                w13_centroid_gpu = w13_c_bf16.to(torch.float32)
+                w2_centroid_gpu = w2_c_bf16.to(torch.float32)
+                tensors[f"{lp}.mlp.experts.qtip_w13_centroid"] = w13_c_bf16.view(2 * inter, hidden).cpu().contiguous()
+                tensors[f"{lp}.mlp.experts.qtip_w2_centroid"] = w2_c_bf16.cpu().contiguous()
+
+            # Optional Theorem #4: Per-expert reverse water-filling rates
+            expert_bits_arr = None
+            if theorems_active and args.water_filling_per_expert:
+                exp_sens = []
+                exp_wcnt = []
+                for e in range(num_experts):
+                    wg_e = load_dequant_gpu(f"{lp}.mlp.experts.{e}.gate_proj")
+                    s_e = float(wg_e.pow(2).mean().item())
+                    if x_had is not None:
+                        freq_e = float((top_idx == e).any(dim=-1).float().mean().item()) + 1.0 / float(num_experts)
+                        s_e *= freq_e
+                    if g_out_l is not None:
+                        s_e *= max(float(np.mean(g_out_l)), 1e-6)
+                    exp_sens.append(max(s_e, 1e-12))
+                    exp_wcnt.append(3 * hidden * inter)
+                wf_e = qt.reverse_water_filling.solve_reverse_water_filling(
+                    exp_sens, exp_wcnt, bits_x2_to_bpw(l_bits_x2), candidate_bits_x2=SUPPORTED_BITS_X2
+                )
+                expert_bits_arr = wf_e.bits_x2
+
+            # Optional Theorem #22: Choose layer dither seed opposing running error vector
+            layer_seed_off = l_idx * 7
+            if theorems_active and args.cross_layer_decorrelate and running_decorr_err is not None:
+                w_probe = load_dequant_gpu(f"{lp}.mlp.experts.0.down_proj").cpu().numpy().astype(np.float64)
+                best_dot = float("inf")
+                for cand_s in range(4):
+                    u_cand = qt.dither_decorr.splitmix64_dither(w_probe.shape, seed=2026 + l_idx * 7 + cand_s, step=0.05)
+                    dy_c = (u_cand @ decorr_probe_x[:, : w_probe.shape[1]].T).reshape(-1)
+                    d_val = abs(float(np.dot(dy_c[: running_decorr_err.shape[0]], running_decorr_err[: dy_c.shape[0]])))
+                    if d_val < best_dot:
+                        best_dot = d_val
+                        layer_seed_off = l_idx * 7 + cand_s
+
             w13_q_list, w13_rs_list, w2_q_list, w2_rs_list = [], [], [], []
+            w13_per_exp_q: list[np.ndarray] = []
+            w2_per_exp_q: list[np.ndarray] = []
+            layer_err_accum = np.zeros(hidden * 4, dtype=np.float64) if (theorems_active and args.cross_layer_decorrelate) else None
             for e0 in range(0, num_experts, chunk_e):
                 e1 = min(e0 + chunk_e, num_experts)
                 b_sz = e1 - e0
                 wg = torch.stack([load_dequant_gpu(f"{lp}.mlp.experts.{e}.gate_proj") for e in range(e0, e1)], dim=0)
                 wu = torch.stack([load_dequant_gpu(f"{lp}.mlp.experts.{e}.up_proj") for e in range(e0, e1)], dim=0)
+                wd = torch.stack([load_dequant_gpu(f"{lp}.mlp.experts.{e}.down_proj") for e in range(e0, e1)], dim=0)
+
+                if theorems_active and (args.swiglu_balance or args.ruiz_equilibrate or args.channel_perm_block16):
+                    for bi in range(b_sz):
+                        wu_np = wu[bi].cpu().numpy()
+                        wg_np = wg[bi].cpu().numpy()
+                        wd_np = wd[bi].cpu().numpy()
+                        if w13_centroid_gpu is not None:
+                            # Apply the exact layer-uniform gauge so W_bar + Delta_e == T_layer(W_e)
+                            if layer_d_swiglu is not None:
+                                wu_np, wd_np, _ = qt.swiglu_balance.apply_swiglu_balance(wu_np, wd_np, d_gauge=layer_d_swiglu)
+                            if layer_d_ruiz_c is not None:
+                                wu_np, wd_np = qt.ruiz_equilibration.fold_ruiz_into_pair(wu_np, wd_np, layer_d_ruiz_c)
+                            if layer_perm is not None:
+                                wg_np = wg_np[layer_perm, :]
+                                wu_np, wd_np = qt.channel_perm.apply_channel_permutation_pair(wu_np, wd_np, layer_perm)
+                        else:
+                            if args.swiglu_balance:
+                                wu_np, wd_np, _ = qt.swiglu_balance.apply_swiglu_balance(wu_np, wd_np)
+                            if args.ruiz_equilibrate:
+                                ruiz_res = qt.ruiz_equilibration.ruiz_equilibrate(wd_np)
+                                wu_np, wd_np = qt.ruiz_equilibration.fold_ruiz_into_pair(wu_np, wd_np, ruiz_res.d_c)
+                            if args.channel_perm_block16:
+                                perm = qt.channel_perm.compute_block16_rms_permutation(wd_np, block_size=16)
+                                wg_np = wg_np[perm, :]
+                                wu_np, wd_np = qt.channel_perm.apply_channel_permutation_pair(wu_np, wd_np, perm)
+                        wg[bi] = torch.from_numpy(wg_np.astype(np.float32)).cuda()
+                        wu[bi] = torch.from_numpy(wu_np.astype(np.float32)).cuda()
+                        wd[bi] = torch.from_numpy(wd_np.astype(np.float32)).cuda()
+
+                if w13_centroid_gpu is not None:
+                    wg = wg - w13_centroid_gpu[0].unsqueeze(0)
+                    wu = wu - w13_centroid_gpu[1].unsqueeze(0)
+                if w2_centroid_gpu is not None:
+                    wd = wd - w2_centroid_gpu.unsqueeze(0)
+
                 w13 = torch.stack([wg, wu], dim=1)
                 w13_had = (w13.view(b_sz, 2, inter, hidden // 64, 64) @ h64).view(b_sz * 2 * inter, hidden)
                 rs0 = w13_had.pow(2).mean(dim=1, keepdim=True).sqrt().clamp_min(1e-8)
                 w13_norm = w13_had / rs0
 
-                if l_tilde13 is not None:
+                if expert_bits_arr is not None:
+                    # Variable-rate per-expert encoding (#4), preserving Block-16 LDLQ when --calib-dir is set
+                    w13_rec_list = []
+                    for bi in range(b_sz):
+                        e_bx2 = int(expert_bits_arr[e0 + bi])
+                        e_tb = qtip_tile_bytes(e_bx2)
+                        e_norm = w13_norm[bi * 2 * inter : (bi + 1) * 2 * inter]
+                        e_had = w13_had[bi * 2 * inter : (bi + 1) * 2 * inter]
+                        q_all_e, w_hat_e, rs_e = _encode_tiles_with_theorems(
+                            e_had, e_norm, e_bx2, h13_f32, l_tilde13, d13, 2 * inter, None, None, layer_seed_off
+                        )
+                        q13_e = q_all_e.view(1, 2, n_blks_i, k_blks_h, e_tb).permute(0, 2, 3, 1, 4).contiguous().cpu().numpy()
+                        w13_per_exp_q.append(q13_e)
+                        rs_2e = rs_e.view(1, 2, n_blks_i, 16)
+                        w13_rs_list.append(torch.cat([rs_2e[:, 0], rs_2e[:, 1]], dim=2).contiguous().cpu())
+                        w13_rec_list.append((w_hat_e * rs_e.to(torch.float32).unsqueeze(1)).view(2, inter, hidden))
+                    w13_rec_had = torch.stack(w13_rec_list, dim=0)
+                    del wg, wu, w13
+                elif theorems_active:
+                    q_all_13, w_hat_n, rs_f16 = _encode_tiles_with_theorems(
+                        w13_had, w13_norm, l_bits_x2, h13_f32, l_tilde13, d13, 2 * inter, l_cb, None, layer_seed_off
+                    )
+                    q13 = q_all_13.view(b_sz, 2, n_blks_i, k_blks_h, tile_bytes).permute(0, 2, 3, 1, 4).contiguous().cpu()
+                    rs_2 = rs_f16.view(b_sz, 2, n_blks_i, 16)
+                    w13_q_list.append(q13)
+                    w13_rs_list.append(torch.cat([rs_2[:, 0], rs_2[:, 1]], dim=2).contiguous().cpu())
+                    w13_rec_had = (w_hat_n * rs_f16.to(torch.float32).unsqueeze(1)).view(b_sz, 2, inter, hidden)
+                    del wg, wu, w13
+                elif l_tilde13 is not None:
                     r_tot = w13_had.shape[0]
                     n_cb = r_tot // 16
                     w_hat_n = torch.empty_like(w13_norm)
@@ -1723,6 +2351,11 @@ def main():
                     wh_h = w_hat_n @ h13_f32
                     rs_f16 = (torch.sum(w13_had * wh_h, dim=1) / torch.sum(w_hat_n * wh_h, dim=1).clamp_min(1e-12)).to(torch.float16)
                     q13 = q_all.view(b_sz, 2, n_blks_i, k_blks_h, tile_bytes).permute(0, 2, 3, 1, 4).contiguous().cpu()
+                    rs_2 = rs_f16.view(b_sz, 2, n_blks_i, 16)
+                    w13_q_list.append(q13)
+                    w13_rs_list.append(torch.cat([rs_2[:, 0], rs_2[:, 1]], dim=2).contiguous().cpu())
+                    w13_rec_had = (w_hat_n * rs_f16.to(torch.float32).unsqueeze(1)).view(b_sz, 2, inter, hidden)
+                    del wg, wu, w13
                 else:
                     tiles = w13_norm.view(b_sz, 2, n_blks_i, 16, k_blks_h, 16).permute(0, 1, 2, 4, 3, 5).contiguous().view(-1, 256)
                     n_t = tiles.shape[0]
@@ -1733,27 +2366,28 @@ def main():
                     w_hat_n = od.view(b_sz, 2, n_blks_i, k_blks_h, 16, 16).permute(0, 1, 2, 4, 3, 5).reshape(b_sz * 2 * inter, hidden)
                     rs_f16 = (torch.sum(w13_had * w_hat_n, dim=1) / torch.sum(w_hat_n * w_hat_n, dim=1).clamp_min(1e-12)).to(torch.float16)
                     q13 = ob.view(b_sz, 2, n_blks_i, k_blks_h, tile_bytes).permute(0, 2, 3, 1, 4).contiguous().cpu()
+                    rs_2 = rs_f16.view(b_sz, 2, n_blks_i, 16)
+                    w13_q_list.append(q13)
+                    w13_rs_list.append(torch.cat([rs_2[:, 0], rs_2[:, 1]], dim=2).contiguous().cpu())
+                    w13_rec_had = (w_hat_n * rs_f16.to(torch.float32).unsqueeze(1)).view(b_sz, 2, inter, hidden)
+                    del wg, wu, w13
 
-                rs_2 = rs_f16.view(b_sz, 2, n_blks_i, 16)
-                w13_q_list.append(q13)
-                w13_rs_list.append(torch.cat([rs_2[:, 0], rs_2[:, 1]], dim=2).contiguous().cpu())
-                w13_rec_had = (w_hat_n * rs_f16.to(torch.float32).unsqueeze(1)).view(b_sz, 2, inter, hidden)
-                del wg, wu, w13
-
-                wd = torch.stack([load_dequant_gpu(f"{lp}.mlp.experts.{e}.down_proj") for e in range(e0, e1)], dim=0)
                 w2_had = (wd.view(b_sz, hidden, inter // 64, 64) @ h64).view(b_sz, hidden, inter)
                 rs2_0 = w2_had.pow(2).mean(dim=2, keepdim=True).sqrt().clamp_min(1e-8)
                 w2_norm = w2_had / rs2_0
+
+                h2_all = lt2 = d2 = h2_f32 = None
                 if l_tilde13 is not None and x_had is not None:
                     # Per-expert Hadamard-space Hessian H2_e from quantized W13_hat + SiLU
                     h2_list = []
                     h2_sum = torch.zeros((inter, inter), dtype=torch.float64, device="cuda")
                     h2_cnt = 0
+                    min_sel = 1 if (theorems_active and args.cov_shrinkage == "oas") else 16
                     for bi in range(b_sz):
                         e_id = e0 + bi
                         mask = (top_idx == e_id).any(dim=-1)
                         n_sel = int(mask.sum().item())
-                        if n_sel >= 16:
+                        if n_sel >= min_sel:
                             xe_h = x_had[mask]
                             g_act = xe_h @ w13_rec_had[bi, 0].T
                             u_act = xe_h @ w13_rec_had[bi, 1].T
@@ -1769,16 +2403,59 @@ def main():
                     eye_i = torch.eye(inter, dtype=torch.float64, device="cuda")
                     h2_batch = []
                     for he, n_sel in h2_list:
-                        if he is not None:
-                            alpha = min(1.0, n_sel / 256.0)
-                            hm = alpha * he + (1.0 - alpha) * h2_mean
+                        if theorems_active and args.cov_shrinkage == "oas":
+                            h_np, _ = qt.leverage_oas.regularize_hessian_oas(
+                                None if he is None else he.cpu().numpy(),
+                                n_sel,
+                                h2_mean.cpu().numpy(),
+                            )
+                            h2_batch.append(torch.from_numpy(h_np).to(device="cuda", dtype=torch.float64))
                         else:
-                            hm = h2_mean
-                        dm = torch.diagonal(hm).mean().clamp_min(1e-8)
-                        h2_batch.append(hm + (args.damp * dm) * eye_i)
+                            if he is not None:
+                                alpha = min(1.0, n_sel / 256.0)
+                                hm = alpha * he + (1.0 - alpha) * h2_mean
+                            else:
+                                hm = h2_mean
+                            dm = torch.diagonal(hm).mean().clamp_min(1e-8)
+                            h2_batch.append(hm + (args.damp * dm) * eye_i)
                     h2_all = torch.stack(h2_batch, dim=0)
                     lt2, d2 = cholesky_block16_ldl(h2_all)
                     h2_f32 = h2_all.to(torch.float32)
+
+                if expert_bits_arr is not None:
+                    for bi in range(b_sz):
+                        e_bx2 = int(expert_bits_arr[e0 + bi])
+                        e_tb = qtip_tile_bytes(e_bx2)
+                        h2_b = h2_f32[bi] if h2_f32 is not None else None
+                        lt2_b = lt2[bi] if lt2 is not None else None
+                        d2_b = d2[bi] if d2 is not None else None
+                        q_all_2e, w2_hat_e, rs2_e = _encode_tiles_with_theorems(
+                            w2_had[bi], w2_norm[bi], e_bx2, h2_b, lt2_b, d2_b, hidden, None, g_out_l, layer_seed_off
+                        )
+                        q2_e = q_all_2e.view(1, h_blks_32, 2, g_down, e_tb).permute(0, 1, 3, 2, 4).contiguous().cpu().numpy()
+                        w2_per_exp_q.append(q2_e)
+                        w2_rs_list.append(rs2_e.unsqueeze(0).contiguous().cpu())
+                elif theorems_active:
+                    q_all_2, w2_hat_n, rs2_f16 = _encode_tiles_with_theorems(
+                        w2_had.view(b_sz * hidden, inter),
+                        w2_norm.view(b_sz * hidden, inter),
+                        l_bits_x2,
+                        h2_f32,
+                        lt2,
+                        d2,
+                        hidden,
+                        l_cb,
+                        g_out_l,
+                        layer_seed_off,
+                    )
+                    q2 = q_all_2.view(b_sz, h_blks_32, 2, g_down, tile_bytes).permute(0, 1, 3, 2, 4).contiguous().cpu()
+                    w2_q_list.append(q2)
+                    w2_rs_list.append(rs2_f16.view(b_sz, hidden).contiguous().cpu())
+                    if layer_err_accum is not None:
+                        dw2 = (w2_hat_n.view(b_sz, hidden, inter) * rs2_f16.to(torch.float32).view(b_sz, hidden, 1) - w2_had)[0].cpu().numpy().astype(np.float64)
+                        dy_l = (dw2 @ decorr_probe_x[:, :inter].T).reshape(-1)
+                        layer_err_accum += dy_l[: layer_err_accum.shape[0]]
+                elif l_tilde13 is not None and x_had is not None:
                     tiles_per_e = hidden // 16
                     n_cb2 = b_sz * tiles_per_e
                     w2_hat_n = torch.empty_like(w2_norm)
@@ -1798,6 +2475,8 @@ def main():
                     w2_h = torch.bmm(w2_hat_n, h2_f32)
                     rs2_f16 = (torch.sum(w2_had * w2_h, dim=2) / torch.sum(w2_hat_n * w2_h, dim=2).clamp_min(1e-12)).to(torch.float16)
                     q2 = q2_all.view(b_sz, h_blks_32, 2, g_down, tile_bytes).permute(0, 1, 3, 2, 4).contiguous().cpu()
+                    w2_q_list.append(q2)
+                    w2_rs_list.append(rs2_f16.contiguous().cpu())
                 else:
                     tiles2 = w2_norm.view(b_sz, h_blks_32, 2, 16, g_down, 16).permute(0, 1, 2, 4, 3, 5).contiguous().view(-1, 256)
                     n_t2 = tiles2.shape[0]
@@ -1808,15 +2487,37 @@ def main():
                     w2_hat_n = od2.view(b_sz, h_blks_32, 2, g_down, 16, 16).permute(0, 1, 2, 4, 3, 5).reshape(b_sz, hidden, inter)
                     rs2_f16 = (torch.sum(w2_had * w2_hat_n, dim=2) / torch.sum(w2_hat_n * w2_hat_n, dim=2).clamp_min(1e-12)).to(torch.float16)
                     q2 = ob2.view(b_sz, h_blks_32, 2, g_down, tile_bytes).permute(0, 1, 3, 2, 4).contiguous().cpu()
-                w2_q_list.append(q2)
-                w2_rs_list.append(rs2_f16.contiguous().cpu())
+                    w2_q_list.append(q2)
+                    w2_rs_list.append(rs2_f16.contiguous().cpu())
                 del wd, w13_rec_had
 
+            if layer_err_accum is not None:
+                running_decorr_err = layer_err_accum.copy() if running_decorr_err is None else (running_decorr_err + layer_err_accum)
+
             torch.cuda.synchronize()
-            tensors[f"{lp}.mlp.experts.qtip_w13_q"] = torch.cat(w13_q_list, dim=0).reshape(-1)
-            tensors[f"{lp}.mlp.experts.qtip_w13_rs"] = torch.cat(w13_rs_list, dim=0).view(torch.uint8).reshape(-1)
-            tensors[f"{lp}.mlp.experts.qtip_w2_q"] = torch.cat(w2_q_list, dim=0).reshape(-1)
-            tensors[f"{lp}.mlp.experts.qtip_w2_rs"] = torch.cat(w2_rs_list, dim=0).view(torch.uint8).reshape(-1)
+            if expert_bits_arr is not None:
+                wf_tensors = qt.reverse_water_filling.pack_per_expert_qtip_tensors(
+                    w13_per_exp_q, w2_per_exp_q, expert_bits_arr, lp
+                )
+                for k_wf, v_wf in wf_tensors.items():
+                    tensors[k_wf] = torch.from_numpy(v_wf)
+                tensors[f"{lp}.mlp.experts.qtip_w13_rs"] = torch.cat(w13_rs_list, dim=0).view(torch.uint8).reshape(-1)
+                tensors[f"{lp}.mlp.experts.qtip_w2_rs"] = torch.cat(w2_rs_list, dim=0).view(torch.uint8).reshape(-1)
+            elif tans_codec is not None:
+                w13_cat = torch.cat(w13_q_list, dim=0).reshape(-1).numpy()
+                w2_cat = torch.cat(w2_q_list, dim=0).reshape(-1).numpy()
+                tans_tensors = qt.entropy_tans.pack_tans_layer_tensors(
+                    tans_codec, lp, w13_cat, w2_cat, num_experts, hidden, inter, l_bits_x2
+                )
+                for k_t, v_t in tans_tensors.items():
+                    tensors[k_t] = torch.from_numpy(v_t)
+                tensors[f"{lp}.mlp.experts.qtip_w13_rs"] = torch.cat(w13_rs_list, dim=0).view(torch.uint8).reshape(-1)
+                tensors[f"{lp}.mlp.experts.qtip_w2_rs"] = torch.cat(w2_rs_list, dim=0).view(torch.uint8).reshape(-1)
+            else:
+                tensors[f"{lp}.mlp.experts.qtip_w13_q"] = torch.cat(w13_q_list, dim=0).reshape(-1)
+                tensors[f"{lp}.mlp.experts.qtip_w13_rs"] = torch.cat(w13_rs_list, dim=0).view(torch.uint8).reshape(-1)
+                tensors[f"{lp}.mlp.experts.qtip_w2_q"] = torch.cat(w2_q_list, dim=0).reshape(-1)
+                tensors[f"{lp}.mlp.experts.qtip_w2_rs"] = torch.cat(w2_rs_list, dim=0).view(torch.uint8).reshape(-1)
             print(
                 f"  L{l_idx:02d}/{num_layers - 1} ({bits_x2_to_rate_label(l_bits_x2)} / b{l_bits_x2}): "
                 f"{time.perf_counter() - lt0:.1f}s",

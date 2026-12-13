@@ -325,3 +325,270 @@ impl InnerQDriver {
         Ok(true)
     }
 }
+
+/// Configuration for Theorem #14 online `GL(d_nope)` symplectic/whitening gauge.
+#[derive(Debug, Clone, Copy)]
+pub struct InnerQGlConfig {
+    pub d_nope: u32,
+    pub nope_offset: u32,
+    pub reg_eps: f32,
+}
+
+impl InnerQGlConfig {
+    #[must_use]
+    pub fn from_env(head_dim: u32, rotary_dim: u32) -> Option<Self> {
+        let raw = std::env::var("TURBO_INNERQ_GL").ok()?;
+        let on = raw == "1" || raw.eq_ignore_ascii_case("true") || raw.eq_ignore_ascii_case("on");
+        if !on {
+            return None;
+        }
+        let d_nope = head_dim.saturating_sub(rotary_dim);
+        if d_nope == 0 || d_nope > 256 || rotary_dim + d_nope > head_dim {
+            return None;
+        }
+        let reg_eps = std::env::var("TURBO_INNERQ_GL_EPS")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(1e-3);
+        Some(Self {
+            d_nope,
+            nope_offset: rotary_dim,
+            reg_eps,
+        })
+    }
+}
+
+/// Computes a symmetric bi-orthogonal gauge pair `(M^T, M^{-1})` from a `[d, d]`
+/// empirical K covariance matrix `cov` (`cov = L L^T` Cholesky with Tikhonov `reg_eps * I`),
+/// returning `(L^T, L^{-1})` where `(L^T)^T L^{-1} = L L^{-1} = I`, preserving `<q, k>` identically.
+pub fn compute_whitening_gauge_pair(
+    cov: &[f32],
+    d: usize,
+    reg_eps: f32,
+) -> Result<(Vec<f32>, Vec<f32>)> {
+    anyhow::ensure!(d > 0 && d <= 256, "GL d_nope={d} must be in 1..=256");
+    anyhow::ensure!(
+        cov.len() == d * d,
+        "cov length {} does not match {}x{}",
+        cov.len(),
+        d,
+        d
+    );
+    anyhow::ensure!(
+        reg_eps.is_finite() && reg_eps > 0.0,
+        "reg_eps={reg_eps} must be finite and > 0"
+    );
+    // Symmetrize & regularize in f64 for Cholesky stability: A = L * L^T.
+    let mut lower = vec![0.0f64; d * d];
+    for i in 0..d {
+        for j in 0..=i {
+            let sym = 0.5 * (f64::from(cov[i * d + j]) + f64::from(cov[j * d + i]));
+            let mut sum = if i == j {
+                sym + f64::from(reg_eps)
+            } else {
+                sym
+            };
+            for k in 0..j {
+                sum -= lower[i * d + k] * lower[j * d + k];
+            }
+            if i == j {
+                anyhow::ensure!(
+                    sum > 0.0 && sum.is_finite(),
+                    "non-SPD covariance at diag {i}"
+                );
+                lower[i * d + j] = sum.sqrt();
+            } else {
+                lower[i * d + j] = sum / lower[j * d + j];
+            }
+        }
+    }
+    // Invert lower-triangular `L` by forward substitution so `L * L^{-1} = I`.
+    let mut inv_l = vec![0.0f64; d * d];
+    for i in 0..d {
+        let diag = lower[i * d + i];
+        inv_l[i * d + i] = 1.0 / diag;
+        for j in 0..i {
+            let mut acc = 0.0f64;
+            for k in j..i {
+                acc += lower[i * d + k] * inv_l[k * d + j];
+            }
+            inv_l[i * d + j] = -acc / diag;
+        }
+    }
+    // M = L => kernel applies `mat_mt = M^T = L^T` to Q and `mat_minv = L^{-1}` to K.
+    // Check: <M^T q, M^{-1} k> = q^T M M^{-1} k = <q, k>.
+    let mut mat_mt = vec![0.0f32; d * d];
+    let mut mat_minv = vec![0.0f32; d * d];
+    for i in 0..d {
+        for j in 0..d {
+            mat_mt[i * d + j] = lower[j * d + i] as f32;
+            mat_minv[i * d + j] = inv_l[i * d + j] as f32;
+        }
+    }
+    Ok((mat_mt, mat_minv))
+}
+
+/// GPU-resident state for Theorem #14 online `GL(d_nope)` Q/K gauge transforms.
+pub struct InnerQGlDriver {
+    pub config: InnerQGlConfig,
+    pub mat_mt_ptr: spark_runtime::gpu::DevicePtr,
+    pub mat_minv_ptr: spark_runtime::gpu::DevicePtr,
+    pub active_ptr: spark_runtime::gpu::DevicePtr,
+}
+
+impl InnerQGlDriver {
+    pub fn allocate_identity(
+        gpu: &dyn spark_runtime::gpu::GpuBackend,
+        config: InnerQGlConfig,
+    ) -> Result<Self> {
+        let d = config.d_nope as usize;
+        let elems = d.checked_mul(d).context("GL matrix size overflow")?;
+        let mat_bytes = elems.checked_mul(4).context("GL matrix byte overflow")?;
+        let mat_mt_ptr = gpu.alloc(mat_bytes)?;
+        let mat_minv_ptr = match gpu.alloc(mat_bytes) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.free(mat_mt_ptr);
+                return Err(e);
+            }
+        };
+        let active_ptr = match gpu.alloc(4) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = gpu.free(mat_mt_ptr);
+                let _ = gpu.free(mat_minv_ptr);
+                return Err(e);
+            }
+        };
+        let mut eye = vec![0.0f32; elems];
+        for i in 0..d {
+            eye[i * d + i] = 1.0;
+        }
+        let res = (|| -> Result<()> {
+            gpu.copy_h2d(f32_bytes(&eye), mat_mt_ptr)?;
+            gpu.copy_h2d(f32_bytes(&eye), mat_minv_ptr)?;
+            gpu.copy_h2d(i32_bytes(&0), active_ptr)?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = gpu.free(mat_mt_ptr);
+            let _ = gpu.free(mat_minv_ptr);
+            let _ = gpu.free(active_ptr);
+            return Err(e);
+        }
+        Ok(Self {
+            config,
+            mat_mt_ptr,
+            mat_minv_ptr,
+            active_ptr,
+        })
+    }
+
+    pub fn activate_from_covariance(
+        &self,
+        gpu: &dyn spark_runtime::gpu::GpuBackend,
+        cov: &[f32],
+    ) -> Result<()> {
+        let (mt, minv) =
+            compute_whitening_gauge_pair(cov, self.config.d_nope as usize, self.config.reg_eps)?;
+        gpu.copy_h2d(f32_bytes(&mt), self.mat_mt_ptr)?;
+        gpu.copy_h2d(f32_bytes(&minv), self.mat_minv_ptr)?;
+        gpu.copy_h2d(i32_bytes(&1), self.active_ptr)?;
+        Ok(())
+    }
+
+    pub fn launch_apply_q(
+        &self,
+        gpu: &dyn spark_runtime::gpu::GpuBackend,
+        kernel: spark_runtime::gpu::KernelHandle,
+        q_ptr: spark_runtime::gpu::DevicePtr,
+        total_q_heads: u32,
+        head_dim: u32,
+        stream: u64,
+    ) -> Result<()> {
+        if kernel.0 == 0 || total_q_heads == 0 {
+            return Ok(());
+        }
+        if self.config.nope_offset + self.config.d_nope > head_dim {
+            return Ok(());
+        }
+        spark_runtime::kernel_args::KernelLaunch::new(gpu, kernel)
+            .grid([total_q_heads, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(q_ptr)
+            .arg_u32(head_dim)
+            .arg_u32(self.config.d_nope)
+            .arg_u32(self.config.nope_offset)
+            .arg_ptr(self.mat_mt_ptr)
+            .arg_ptr(self.active_ptr)
+            .launch(stream)
+    }
+
+    pub fn launch_apply_k(
+        &self,
+        gpu: &dyn spark_runtime::gpu::GpuBackend,
+        kernel: spark_runtime::gpu::KernelHandle,
+        k_ptr: spark_runtime::gpu::DevicePtr,
+        total_kv_heads: u32,
+        head_dim: u32,
+        stream: u64,
+    ) -> Result<()> {
+        if kernel.0 == 0 || total_kv_heads == 0 {
+            return Ok(());
+        }
+        if self.config.nope_offset + self.config.d_nope > head_dim {
+            return Ok(());
+        }
+        spark_runtime::kernel_args::KernelLaunch::new(gpu, kernel)
+            .grid([total_kv_heads, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(k_ptr)
+            .arg_u32(head_dim)
+            .arg_u32(self.config.d_nope)
+            .arg_u32(self.config.nope_offset)
+            .arg_ptr(self.mat_minv_ptr)
+            .arg_ptr(self.active_ptr)
+            .launch(stream)
+    }
+}
+
+#[cfg(test)]
+mod gl_tests {
+    use super::*;
+
+    #[test]
+    fn whitening_gauge_pair_preserves_inner_product_to_fp32_precision() {
+        let d = 4usize;
+        // Correlated SPD covariance matrix.
+        let mut cov = vec![
+            4.0f32, 1.5, 0.5, 0.2, //
+            1.5, 2.0, 0.4, 0.1, //
+            0.5, 0.4, 1.5, 0.3, //
+            0.2, 0.1, 0.3, 0.8,
+        ];
+        // Symmetrize exact.
+        for i in 0..d {
+            for j in 0..d {
+                cov[i * d + j] = cov[j * d + i];
+            }
+        }
+        let (mt, minv) = compute_whitening_gauge_pair(&cov, d, 1e-4).unwrap();
+        let q = [0.7f32, -1.2, 0.3, 2.1];
+        let k = [-0.5f32, 0.8, 1.9, -0.4];
+        let mut q_prime = [0.0f32; 4];
+        let mut k_prime = [0.0f32; 4];
+        for r in 0..d {
+            for c in 0..d {
+                q_prime[r] += mt[r * d + c] * q[c];
+                k_prime[r] += minv[r * d + c] * k[c];
+            }
+        }
+        let orig_dot: f32 = q.iter().zip(k.iter()).map(|(a, b)| a * b).sum();
+        let xform_dot: f32 = q_prime.iter().zip(k_prime.iter()).map(|(a, b)| a * b).sum();
+        assert!(
+            (orig_dot - xform_dot).abs() < 1e-5,
+            "{orig_dot} vs {xform_dot}"
+        );
+    }
+}

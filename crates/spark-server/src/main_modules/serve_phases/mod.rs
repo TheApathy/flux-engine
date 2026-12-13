@@ -48,7 +48,10 @@ fn speculative_draft_count(args: &crate::cli::ServeArgs) -> Option<usize> {
         // `serve` replaces this with the parsed family-specific value before
         // model construction and runtime logging.
         args.dflash.then_some(args.dflash_gamma.unwrap_or(15)),
-        args.speculative || args.self_speculative || args.ngram_speculative,
+        args.speculative
+            || args.self_speculative
+            || args.ngram_speculative
+            || args.quant_draft_bf16_verify,
         args.num_drafts,
     )
 }

@@ -436,6 +436,17 @@ impl Qwen3AttentionLayer {
         let wide_contiguous =
             batched_meta.is_none() && self.has_wide_prefill_attention(hd) && seq_len_start == 0;
         if self.mla.is_none() && !wide_contiguous {
+            let unsupported_route = if seq_len_start > 0 {
+                "chunked continuation prefill"
+            } else if batched_meta.is_some() {
+                "batched paged prefill"
+            } else {
+                "paged prefill"
+            };
+            super::super::subspace_kv::ensure_subspace_unsupported_route_rejected(
+                kv_cache.subspace_pool_ptrs(self.attn_layer_idx).is_some(),
+                unsupported_route,
+            )?;
             self.write_kv_cache(
                 ctx.gpu,
                 k_contiguous,

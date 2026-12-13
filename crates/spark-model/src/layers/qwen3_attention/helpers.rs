@@ -207,6 +207,17 @@ impl Qwen3AttentionLayer {
         {
             return Ok(());
         }
+        #[cfg(feature = "cuda")]
+        if let Some(gl) = super::INNERQ_GL.get() {
+            gl.launch_apply_q(
+                gpu,
+                self.innerq_gl_apply_q_k,
+                q_ptr,
+                total_q_heads,
+                hd,
+                stream,
+            )?;
+        }
         use spark_runtime::kernel_args::KernelLaunch;
         KernelLaunch::new(gpu, self.wht_bf16_k)
             .grid([total_q_heads, 1, 1])

@@ -40,6 +40,7 @@ impl PagedKvCache {
         v_aliases_k: bool,
         placement: KvPlacement,
     ) -> Result<Self> {
+        crate::kv_cache_subspace::validate_subspace_config(&config)?;
         let cache_id = next_paged_kv_cache_id()?;
         let mut layers: Vec<LayerPool> = Vec::with_capacity(config.num_layers);
         let mut total_bytes: usize = 0;
@@ -50,6 +51,9 @@ impl PagedKvCache {
                 if layer.v_pool != layer.k_pool {
                     let _ = gpu.free(layer.v_pool);
                 }
+                if let Some(mut sub) = layer.subspace {
+                    let _ = sub.release(gpu);
+                }
             }
         };
         for i in 0..config.num_layers {
@@ -57,8 +61,20 @@ impl PagedKvCache {
             // asymmetric (e.g. Bf16KTurbo3V) the K pool is allocated bf16-sized
             // and the V pool is allocated turbo3-sized — avoids the 4× V over-
             // allocation that would result from a single MAX-sized stride.
-            let k_block_bytes = config.k_block_bytes_for_layer(i);
-            let k_pool_bytes = num_blocks * k_block_bytes;
+            let k_block_bytes = match config.checked_k_block_bytes_for_layer(i) {
+                Some(b) => b,
+                None => {
+                    release(&layers);
+                    bail!("KV cache K block size overflow on layer {i}");
+                }
+            };
+            let k_pool_bytes = match num_blocks.checked_mul(k_block_bytes) {
+                Some(b) => b,
+                None => {
+                    release(&layers);
+                    bail!("KV cache K pool size overflow on layer {i}");
+                }
+            };
             let k_pool = match placement.alloc(gpu, KvBuffer::K(i), k_pool_bytes) {
                 Ok(ptr) => ptr,
                 Err(error) => {
@@ -69,8 +85,22 @@ impl PagedKvCache {
             let (v_pool, v_block_bytes, v_pool_bytes) = if v_aliases_k {
                 (k_pool, k_block_bytes, 0)
             } else {
-                let v_block_bytes = config.v_block_bytes_for_layer(i);
-                let v_pool_bytes = num_blocks * v_block_bytes;
+                let v_block_bytes = match config.checked_v_block_bytes_for_layer(i) {
+                    Some(b) => b,
+                    None => {
+                        let _ = gpu.free(k_pool);
+                        release(&layers);
+                        bail!("KV cache V block size overflow on layer {i}");
+                    }
+                };
+                let v_pool_bytes = match num_blocks.checked_mul(v_block_bytes) {
+                    Some(b) => b,
+                    None => {
+                        let _ = gpu.free(k_pool);
+                        release(&layers);
+                        bail!("KV cache V pool size overflow on layer {i}");
+                    }
+                };
                 let v_pool = match placement.alloc(gpu, KvBuffer::V(i), v_pool_bytes) {
                     Ok(ptr) => ptr,
                     Err(error) => {
@@ -92,7 +122,10 @@ impl PagedKvCache {
                     Ok(k_init | v_init)
                 });
             match init_res {
-                Ok(true) => initialised += k_pool_bytes + v_pool_bytes,
+                Ok(true) => {
+                    let kv_layer_bytes = k_pool_bytes.saturating_add(v_pool_bytes);
+                    initialised = initialised.saturating_add(kv_layer_bytes);
+                }
                 Ok(false) => {}
                 Err(error) => {
                     let _ = gpu.free(k_pool);
@@ -103,13 +136,83 @@ impl PagedKvCache {
                     return Err(error);
                 }
             }
-            total_bytes += k_pool_bytes + v_pool_bytes;
+            let kv_layer_bytes = match k_pool_bytes.checked_add(v_pool_bytes) {
+                Some(b) => b,
+                None => {
+                    let _ = gpu.free(k_pool);
+                    if !v_aliases_k {
+                        let _ = gpu.free(v_pool);
+                    }
+                    release(&layers);
+                    bail!("KV cache layer pool byte total overflow on layer {i}");
+                }
+            };
+            total_bytes = match total_bytes.checked_add(kv_layer_bytes) {
+                Some(b) => b,
+                None => {
+                    let _ = gpu.free(k_pool);
+                    if !v_aliases_k {
+                        let _ = gpu.free(v_pool);
+                    }
+                    release(&layers);
+                    bail!("KV cache total byte size overflow on layer {i}");
+                }
+            };
+            let layer_dtype = config.dtype_for_layer(i);
+            let subspace = if config.subspace_rank > 0
+                && crate::kv_cache_subspace::dtype_supports_subspace(layer_dtype)
+            {
+                let (nkv, hd) = config.dims_for_layer(i);
+                match crate::kv_cache_subspace::SubspaceLayerPool::allocate(
+                    gpu,
+                    num_blocks,
+                    config.block_size,
+                    nkv,
+                    hd,
+                    config.subspace_rank,
+                ) {
+                    Ok(sub) => {
+                        let sub_pool_bytes = num_blocks
+                            .checked_mul(sub.sub_block_stride_bytes)
+                            .and_then(|v| v.checked_mul(2));
+                        let sub_basis_bytes = sub.basis_bytes.checked_mul(2);
+                        let sub_total = sub_pool_bytes
+                            .zip(sub_basis_bytes)
+                            .and_then(|(p, b)| p.checked_add(b))
+                            .and_then(|s| total_bytes.checked_add(s));
+                        if let Some(updated) = sub_total {
+                            total_bytes = updated;
+                        } else {
+                            let mut sub_drop = sub;
+                            let _ = sub_drop.release(gpu);
+                            let _ = gpu.free(k_pool);
+                            if !v_aliases_k {
+                                let _ = gpu.free(v_pool);
+                            }
+                            release(&layers);
+                            bail!("KV subspace pool byte total overflow on layer {i}");
+                        }
+                        Some(sub)
+                    }
+                    Err(error) => {
+                        let _ = gpu.free(k_pool);
+                        if !v_aliases_k {
+                            let _ = gpu.free(v_pool);
+                        }
+                        release(&layers);
+                        return Err(error);
+                    }
+                }
+            } else {
+                None
+            };
             layers.push(LayerPool {
                 k_pool,
                 v_pool,
                 k_block_stride: k_block_bytes,
                 v_block_stride: v_block_bytes,
-                dtype: config.dtype_for_layer(i),
+                dtype: layer_dtype,
+                subspace,
             });
         }
 
@@ -194,6 +297,12 @@ impl PagedKvCache {
                     Err(_) => {}
                 }
             }
+            if let Some(ref mut sub) = layer.subspace
+                && let Err(e) = sub.release(gpu)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
         }
         match first_err {
             Some(err) => Err(err),
@@ -234,6 +343,23 @@ impl PagedKvCache {
                     layer.v_pool.offset(v_offset),
                     0,
                     layer.v_block_stride,
+                    stream,
+                )?;
+            }
+            if let Some(sub) = layer.subspace {
+                let sub_off = (block_idx as usize)
+                    .checked_mul(sub.sub_block_stride_bytes)
+                    .ok_or_else(|| anyhow::anyhow!("subspace block offset overflow"))?;
+                gpu.memset_async(
+                    sub.k_sub_pool.offset(sub_off),
+                    0,
+                    sub.sub_block_stride_bytes,
+                    stream,
+                )?;
+                gpu.memset_async(
+                    sub.v_sub_pool.offset(sub_off),
+                    0,
+                    sub.sub_block_stride_bytes,
                     stream,
                 )?;
             }
@@ -283,7 +409,47 @@ impl PagedKvCache {
             gpu.memset_async(pool.offset(span.offset), 0, span.bytes, stream)?;
             memsets += 1;
         }
+        for layer in &self.layers {
+            if let Some(sub) = layer.subspace {
+                for run in &runs {
+                    let off = usize::try_from(run.first)
+                        .ok()
+                        .and_then(|first| first.checked_mul(sub.sub_block_stride_bytes))
+                        .ok_or_else(|| anyhow::anyhow!("subspace block offset overflow"))?;
+                    let bytes = usize::try_from(run.count)
+                        .ok()
+                        .and_then(|count| count.checked_mul(sub.sub_block_stride_bytes))
+                        .ok_or_else(|| anyhow::anyhow!("subspace block byte overflow"))?;
+                    gpu.memset_async(sub.k_sub_pool.offset(off), 0, bytes, stream)?;
+                    gpu.memset_async(sub.v_sub_pool.offset(off), 0, bytes, stream)?;
+                    memsets += 2;
+                }
+            }
+        }
         Ok((runs.len(), memsets))
+    }
+
+    /// Returns `(k_sub_pool, v_sub_pool, u_k, u_v, subspace_rank)` for `layer_idx`
+    /// when Theorem #17 subspace protection is active on this layer.
+    #[must_use]
+    pub fn subspace_pool_ptrs(
+        &self,
+        layer_idx: usize,
+    ) -> Option<(DevicePtr, DevicePtr, DevicePtr, DevicePtr, usize)> {
+        let sub = self.layers.get(layer_idx)?.subspace?;
+        Some((
+            sub.k_sub_pool,
+            sub.v_sub_pool,
+            sub.u_k,
+            sub.u_v,
+            sub.subspace_rank,
+        ))
+    }
+
+    /// Configured KV subspace protection rank (`0` when disabled).
+    #[must_use]
+    pub fn subspace_rank(&self) -> usize {
+        self.config.subspace_rank
     }
 
     /// Try to allocate a free block without failing. Returns None if exhausted.

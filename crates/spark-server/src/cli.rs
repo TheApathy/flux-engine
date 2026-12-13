@@ -103,14 +103,38 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
     // verify drafts that nothing produces unless a speculative method is on.
     // A per-field check cannot see this, which is the whole reason the form
     // validates the WHOLE config after every edit rather than the one row.
-    let any_speculative =
-        args.speculative || args.self_speculative || args.ngram_speculative || args.dflash;
+    let any_speculative = args.speculative
+        || args.self_speculative
+        || args.ngram_speculative
+        || args.dflash
+        || args.quant_draft_bf16_verify;
     if args.num_drafts > 1 && !any_speculative {
         problems.push(format!(
             "--num-drafts {} needs a speculative method: pass one of --speculative, \
-             --self-speculative, --ngram-speculative or --dflash",
+             --self-speculative, --ngram-speculative, --dflash or --quant-draft-bf16-verify",
             args.num_drafts
         ));
+    }
+    if let Ok(parsed_kv_dtype) = args
+        .kv_cache_dtype
+        .parse::<spark_runtime::kv_cache::KvCacheDtype>()
+    {
+        if let Err(err) = spark_runtime::kv_cache_subspace::validate_subspace_rank(
+            args.kv_subspace_rank,
+            parsed_kv_dtype,
+        ) {
+            problems.push(format!("--kv-subspace-rank: {err}"));
+        }
+    } else if !matches!(args.kv_subspace_rank, 0 | 4 | 8 | 16) {
+        problems.push(format!(
+            "--kv-subspace-rank {} must be one of: 0, 4, 8, 16",
+            args.kv_subspace_rank
+        ));
+    }
+    if let Some(tau) = args.margin_refine_tau
+        && let Err(err) = spark_runtime::autoematic::MarginRefineConfig::try_new(tau)
+    {
+        problems.push(format!("--margin-refine-tau: {err}"));
     }
 
     // Self-spec and n-gram own separate scheduler state machines. Self-spec
@@ -119,12 +143,19 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
     // allowed `--dflash --ngram-speculative` pairing is further gated to
     // GLM-5.3 DFlash2 at load time so other models fail closed rather than
     // silently bypassing one mode.
-    let self_conflicts =
-        args.self_speculative && (args.speculative || args.dflash || args.ngram_speculative);
-    let ngram_conflicts = args.ngram_speculative && (args.speculative || args.self_speculative);
+    let self_conflicts = args.self_speculative
+        && (args.speculative
+            || args.dflash
+            || args.ngram_speculative
+            || args.quant_draft_bf16_verify);
+    let ngram_conflicts = args.ngram_speculative
+        && (args.speculative || args.self_speculative || args.quant_draft_bf16_verify);
+    let quant_self_conflicts = args.quant_draft_bf16_verify
+        && (args.speculative || args.self_speculative || args.ngram_speculative || args.dflash);
     let auxiliary_methods: Vec<&str> = [
         (self_conflicts, "--self-speculative"),
         (ngram_conflicts, "--ngram-speculative"),
+        (quant_self_conflicts, "--quant-draft-bf16-verify"),
     ]
     .into_iter()
     .filter_map(|(conflict, flag)| conflict.then_some(flag))
@@ -216,11 +247,13 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
     // no draft/verify worker protocol, while n-gram cannot broadcast a policy
     // walk failure after K=2 verify. Keep both single-rank until that protocol
     // is implemented and qualified.
-    if (args.self_speculative || args.ngram_speculative)
+    if (args.self_speculative || args.ngram_speculative || args.quant_draft_bf16_verify)
         && (args.world_size != 1 || args.tp_size != 1 || args.ep_size != 1 || args.pp_size != 1)
     {
         let mode = if args.self_speculative {
             "--self-speculative"
+        } else if args.quant_draft_bf16_verify {
+            "--quant-draft-bf16-verify"
         } else {
             "--ngram-speculative"
         };
@@ -229,6 +262,19 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
              checkpoint/rollback execution is not qualified",
             args.world_size, args.tp_size, args.ep_size, args.pp_size
         ));
+    }
+    if args.quant_draft_bf16_verify
+        && (args.num_drafts == 0
+            || args.num_drafts > spark_model::speculative_quant_verify::QUANT_VERIFY_MAX_GAMMA)
+    {
+        problems.push(format!(
+            "--quant-draft-bf16-verify requires 1 <= --num-drafts <= {}, got {}",
+            spark_model::speculative_quant_verify::QUANT_VERIFY_MAX_GAMMA,
+            args.num_drafts
+        ));
+    }
+    if args.quant_draft_bf16_verify && args.mtp_gate.is_some() {
+        problems.push("--quant-draft-bf16-verify cannot be combined with --mtp-gate".to_string());
     }
 
     // The DDTree implementation still has several error branches that emit a
@@ -485,6 +531,14 @@ pub struct ServeArgs {
     #[arg(long, default_value = "fp8")]
     pub kv_cache_dtype: String,
 
+    /// Randomized-SVD KV subspace protection rank (Theorem #17: 0 disables, 4/8/16 enabled).
+    #[arg(long, default_value_t = 0)]
+    pub kv_subspace_rank: usize,
+
+    /// Margin-conditioned LM-head BF16 refinement threshold tau (Theorem #24; opt-in).
+    #[arg(long, allow_hyphen_values = true)]
+    pub margin_refine_tau: Option<f32>,
+
     /// Boundary attention layers to keep at BF16 KV cache precision (first N + last N).
     /// Protects attention sink tokens (early layers) and output quality (final layers)
     /// from quantization error while saving memory on middle layers.
@@ -611,6 +665,10 @@ pub struct ServeArgs {
     /// Skips SSM layers during drafting for cheap predictions, then verifies with full model.
     #[arg(long, default_value_t = false)]
     pub self_speculative: bool,
+
+    /// Enable quantized-draft -> exact BF16/NVFP4 self-verify speculative decoding (Theorem #25).
+    #[arg(long, default_value_t = false)]
+    pub quant_draft_bf16_verify: bool,
 
     /// Enable N-gram speculative decoding: CPU-side pattern matching proposer
     /// (standalone K=2 verification on supported models, or lossless suffix-match

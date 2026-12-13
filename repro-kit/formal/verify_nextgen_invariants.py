@@ -1494,6 +1494,557 @@ def prove_wave18_ragged_ple_desc_packing_and_pool_bounds() -> ProofResult:
     )
 
 
+def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
+    """Theorem 20 (Theorem #9): 32-lane warp-independent tANS (R=11, L=2048) state bounds, SMEM <= 48 KB, and lane non-aliasing."""
+    s = z3.Solver()
+    BV = z3.BitVecVal
+    ZERO = BV(0, 32)
+    L_VAL = BV(2048, 32)
+    WARP_LANES = BV(32, 32)
+    HDR_BYTES = BV(128, 32)
+    SMEM_CAP = BV(48 * 1024, 32)  # 49,152 B
+
+    # Part A: Normalized symbol counts `1 <= count_s <= 2048`, occurrence `0 <= k < count_s`,
+    # `y = count_s + k in [1, 4095]`, `nb_bits = 11 - floor_log2(y)`, `next_base = (y << nb_bits) - 2048`:
+    # prove `0 <= next_base < 2048`, `0 <= nb_bits <= 11`, `0 <= next_base + bits < 2048`,
+    # bijective 32-bit LUT packing `sym | (nb_bits << 8) | (next_base << 16)`, and 64-bit SHF.R window safety.
+    count_s = z3.BitVec("count_s", 32)
+    k_occ = z3.BitVec("k_occ", 32)
+    sym = z3.BitVec("sym", 32)
+    bits = z3.BitVec("bits", 32)
+    bit_off = z3.BitVec("bit_off", 32)
+    raw_init_u16 = z3.BitVec("raw_init_u16", 32)
+
+    s.add(z3.UGE(count_s, BV(1, 32)), z3.ULE(count_s, L_VAL))
+    s.add(z3.ULT(k_occ, count_s))
+    s.add(z3.ULT(sym, BV(256, 32)))
+    s.add(z3.ULT(bit_off, BV(32, 32)))
+    s.add(z3.ULT(raw_init_u16, BV(65536, 32)))
+
+    y = count_s + k_occ
+    floor_log2 = BV(0, 32)
+    for b in range(1, 12):
+        floor_log2 = z3.If(z3.UGE(y, BV(1 << b, 32)), BV(b, 32), floor_log2)
+    nb_bits = BV(11, 32) - floor_log2
+    next_base = (y << nb_bits) - L_VAL
+    s.add(z3.ULT(bits, BV(1, 32) << nb_bits))
+
+    next_state = next_base + bits
+    entry = sym | (nb_bits << BV(8, 32)) | (next_base << BV(16, 32))
+    dec_sym = entry & BV(0xFF, 32)
+    dec_nb = z3.LShR(entry, 8) & BV(0xFF, 32)
+    dec_base = z3.LShR(entry, 16)
+    masked_init = raw_init_u16 & BV(0x7FF, 32)
+
+    next_bit_off = bit_off + nb_bits
+    wrapped_bit_off = z3.If(z3.UGE(next_bit_off, BV(32, 32)), next_bit_off - BV(32, 32), next_bit_off)
+
+    part_a_bug = z3.Or(
+        z3.UGT(nb_bits, BV(11, 32)),
+        z3.UGE(next_base, L_VAL),
+        z3.UGE(next_state, L_VAL),
+        (sym & (nb_bits << BV(8, 32))) != ZERO,
+        (sym & (next_base << BV(16, 32))) != ZERO,
+        ((nb_bits << BV(8, 32)) & (next_base << BV(16, 32))) != ZERO,
+        dec_sym != sym,
+        dec_nb != nb_bits,
+        dec_base != next_base,
+        z3.UGE(masked_init, L_VAL),
+        z3.And(z3.ULT(raw_init_u16, L_VAL), masked_init != raw_init_u16),
+        z3.UGE(next_bit_off, BV(64, 32)),
+        z3.UGE(wrapped_bit_off, BV(32, 32)),
+    )
+
+    # Part B: SMEM budget (`<= 48 KB = 49,152 B`) across all QTIP tANS `bits_x2 in 4..=10` kernels
+    # (`8 KB` `sTans[2048]` + `4 KB` `sLUT4` + tile buffers in `qwen4_qtip_moe_ext.cu`).
+    bits_x2 = z3.BitVec("bits_x2", 32)
+    s.add(z3.UGE(bits_x2, BV(4, 32)), z3.ULE(bits_x2, BV(10, 32)))
+    smem_tans = BV(2048 * 4, 32)      # 8,192 B (8 KB)
+    smem_lut4 = BV(256 * 4 * 4, 32)   # 4,096 B
+    smem_sW = BV(4 * 32 * 8 * 4, 32)  # 4,096 B
+    burst_u4 = BV(4, 32) * bits_x2
+    smem_sB = BV(4, 32) * burst_u4 * BV(16, 32)
+    smem_stage1 = smem_tans + smem_lut4 + BV(16 * 4, 32) + smem_sW + BV(4 * 16 * 16 * 4, 32) + smem_sB
+    smem_stage2 = (
+        smem_tans
+        + smem_lut4
+        + BV(16 * 68 * 4, 32)
+        + BV(3 * 16 * 4 + 16 * 4, 32)
+        + smem_sW
+        + smem_sB
+    )
+    part_b_bug = z3.Or(
+        smem_tans != BV(8192, 32),
+        z3.UGT(smem_stage1, SMEM_CAP),
+        z3.UGT(smem_stage2, SMEM_CAP),
+    )
+
+    # Part C: Byte-wise 128 B tile header (`init_state[32]` `[0..64)` + `lane_byte_offsets[32]` `[64..128)`)
+    # at arbitrary unaligned `tile_start` (without assuming `tile_start % 2 == 0`),
+    # pairwise warp-lane offset non-aliasing, and 8 B tail-pad safe `p32[0..1]` prefetch.
+    BV64 = lambda v: z3.BitVecVal(v, 64)
+    tile_start = z3.BitVec("tile_start", 64)
+    tile_end = z3.BitVec("tile_end", 64)
+    blob_len = z3.BitVec("blob_len", 64)
+    l1 = z3.BitVec("lane_1", 32)
+    l2 = z3.BitVec("lane_2", 32)
+    off1_start = z3.BitVec("off1_start", 64)
+    off1_end = z3.BitVec("off1_end", 64)
+    off2_start = z3.BitVec("off2_start", 64)
+    off2_end = z3.BitVec("off2_end", 64)
+
+    s.add(z3.ULT(l1, WARP_LANES), z3.ULT(l2, WARP_LANES), z3.ULT(l1, l2))
+    s.add(z3.ULE(tile_start, BV64(1 << 32)), z3.ULE(tile_end, BV64(1 << 32)))
+    s.add(z3.UGE(tile_end, tile_start + BV64(128)))
+    s.add(z3.ULE(tile_end + BV64(8), blob_len))
+    s.add(z3.ULE(blob_len, BV64(1 << 32)))
+    payload_start = tile_start + BV64(128)
+    payload_len = tile_end - payload_start
+    s.add(z3.ULE(payload_len, BV64(65535)))
+
+    # Monotonic lane offsets: 0 <= off[l1] <= off[l1+1] <= off[l2] <= off[l2+1] <= payload_len
+    s.add(z3.ULE(off1_start, off1_end), z3.ULE(off1_end, off2_start), z3.ULE(off2_start, off2_end), z3.ULE(off2_end, payload_len))
+
+    hdr_init_1 = z3.ZeroExt(32, l1) * BV64(2)
+    hdr_off_1 = BV64(64) + z3.ZeroExt(32, l1) * BV64(2)
+    hdr_init_2 = z3.ZeroExt(32, l2) * BV64(2)
+    hdr_off_2 = BV64(64) + z3.ZeroExt(32, l2) * BV64(2)
+
+    # Byte-wise header address spans (valid for any `tile_start` parity / alignment)
+    abs_init_1 = tile_start + hdr_init_1
+    abs_init_2 = tile_start + hdr_init_2
+    abs_off_1 = tile_start + hdr_off_1
+    abs_off_2 = tile_start + hdr_off_2
+
+    raw_addr1 = payload_start + off1_start
+    aligned_p32_1 = raw_addr1 & ~BV64(3)
+    raw_addr2 = payload_start + off2_start
+    aligned_p32_2 = raw_addr2 & ~BV64(3)
+
+    def spans_overlap(a_lo: z3.BitVecRef, a_len: int, b_lo: z3.BitVecRef, b_len: int) -> z3.BoolRef:
+        return z3.And(z3.ULT(a_lo, b_lo + BV64(b_len)), z3.ULT(b_lo, a_lo + BV64(a_len)))
+
+    # Disjointness of non-empty lane spans [off_start, off_end)
+    lane_spans_overlap = z3.And(z3.ULT(off1_start, off1_end), z3.ULT(off2_start, off2_end), z3.ULT(off1_start, off2_end), z3.ULT(off2_start, off1_end))
+
+    part_c_bug = z3.Or(
+        z3.ULT(abs_init_1, tile_start),
+        z3.UGT(abs_init_1 + BV64(2), tile_start + BV64(64)),
+        z3.UGT(abs_init_1 + BV64(2), payload_start),
+        z3.ULT(abs_off_1, tile_start + BV64(64)),
+        z3.UGT(abs_off_1 + BV64(2), payload_start),
+        z3.ULT(abs_init_2, tile_start),
+        z3.UGT(abs_init_2 + BV64(2), payload_start),
+        z3.ULT(abs_off_2, tile_start + BV64(64)),
+        z3.UGT(abs_off_2 + BV64(2), payload_start),
+        spans_overlap(abs_init_1, 2, abs_init_2, 2),
+        spans_overlap(abs_off_1, 2, abs_off_2, 2),
+        spans_overlap(abs_init_1, 2, abs_off_1, 2),
+        spans_overlap(abs_init_1, 2, abs_off_2, 2),
+        spans_overlap(abs_init_2, 2, abs_off_1, 2),
+        spans_overlap(abs_init_2, 2, abs_off_2, 2),
+        lane_spans_overlap,
+        z3.UGT(payload_start + off2_end, tile_end),
+        z3.UGT(aligned_p32_1, raw_addr1),
+        z3.ULT(aligned_p32_1, tile_start),
+        z3.UGT(aligned_p32_1 + BV64(8), blob_len),
+        z3.UGT(aligned_p32_2 + BV64(8), blob_len),
+    )
+
+    s.add(z3.Or(part_a_bug, part_b_bug, part_c_bug))
+    return _assert_unsat(
+        s,
+        "TansWarpTableSmemAndLaneOffsets",
+        "forall tANS R=11 L=2048 tables, bits_x2 in 4..=10, 32 warp lanes, unaligned tile_start: 0<=next_state<2048, SMEM<=48KB (8KB LUT), byte-wise 128B header + lane spans are non-aliasing inside [tile_start, tile_start+128), and 8B tail pad keeps aligned SHF.R loads in-bounds",
+    )
+
+
+def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
+    """Theorem 21 (Theorem #11): D_4 even-sum parity invariant & D_4/E_8 uint32/uint64 bit-packing bounds."""
+    s = z3.Solver()
+
+    # Part A: Conway-Sloane D_4 even-sum parity invariant and single-flip optimality.
+    f = [z3.Int(f"f_{i}") for i in range(4)]
+    r = [z3.Real(f"r_{i}") for i in range(4)]
+    for i in range(4):
+        s.add(r[i] >= z3.RealVal(-0.5), r[i] <= z3.RealVal(0.5))
+
+    g = [z3.If(r[i] >= 0, f[i] + 1, f[i] - 1) for i in range(4)]
+    abs_r = [z3.If(r[i] >= 0, r[i], -r[i]) for i in range(4)]
+
+    # Deterministic argmax of |r[i]| across i=0..3
+    worst_idx: z3.ArithRef = z3.IntVal(0)
+    worst_val = abs_r[0]
+    for i in range(1, 4):
+        cond = abs_r[i] > worst_val
+        worst_idx = z3.If(cond, z3.IntVal(i), worst_idx)
+        worst_val = z3.If(cond, abs_r[i], worst_val)
+
+    sum_f = z3.Sum(f)
+    need_flip = (sum_f % 2) != 0
+    out_d4 = [
+        z3.If(z3.And(need_flip, worst_idx == i), g[i], f[i])
+        for i in range(4)
+    ]
+    out_sum = z3.Sum(out_d4)
+
+    # Squared distance error of out_d4 vs any alternative single-coordinate flip `alt_j`
+    def sq_err(pts: list[z3.ArithRef]) -> z3.ArithRef:
+        diffs = [(z3.ToReal(f[i]) + r[i]) - z3.ToReal(pts[i]) for i in range(4)]
+        return z3.Sum([d * d for d in diffs])
+
+    err_out = sq_err(out_d4)
+    alt_errs = [
+        sq_err([g[i] if i == j else f[i] for i in range(4)])
+        for j in range(4)
+    ]
+
+    # E_8 coset invariant: doubled coordinates u = 2*v satisfy uniform parity & sum(u) % 4 == 0.
+    coset = z3.Bool("e8_coset")
+    z8 = [z3.Int(f"z8_{i}") for i in range(8)]
+    # Enforce sum(z8) is even (D_8 constraint) via z8_0..z8_7 sum % 2 == 0
+    s.add((z3.Sum(z8) % 2) == 0)
+    u8 = [z3.If(coset, 2 * z8[i] + 1, 2 * z8[i]) for i in range(8)]
+    u8_sum = z3.Sum(u8)
+    e8_parity_bug = z3.Or(
+        (u8_sum % 4) != 0,
+        *[(u8[i] % 2) != (u8[0] % 2) for i in range(1, 8)],
+    )
+
+    part_a_bug = z3.Or(
+        (out_sum % 2) != 0,
+        *[z3.And(need_flip, err_out > alt_errs[j]) for j in range(4)],
+        z3.And(z3.Not(need_flip), err_out != z3.Sum([r[i] * r[i] for i in range(4)])),
+        e8_parity_bug,
+    )
+
+    # Part B: D_4 uint32 (`4 x i8` and `8 x i4` nibbles) packing bounds & exact GPU unpack.
+    BV32 = z3.BitVecVal
+    ZERO32 = BV32(0, 32)
+    c4_a = [z3.BitVec(f"c4a_{i}", 32) for i in range(4)]
+    c4_b = [z3.BitVec(f"c4b_{i}", 32) for i in range(4)]
+    for i in range(4):
+        s.add(c4_a[i] >= BV32(-128, 32), c4_a[i] <= BV32(127, 32))
+        s.add(c4_b[i] >= BV32(-128, 32), c4_b[i] <= BV32(127, 32))
+
+    fields_4a = [(c4_a[i] & BV32(0xFF, 32)) << BV32(8 * i, 32) for i in range(4)]
+    fields_4b = [(c4_b[i] & BV32(0xFF, 32)) << BV32(8 * i, 32) for i in range(4)]
+    pk_d4_a = fields_4a[0] | fields_4a[1] | fields_4a[2] | fields_4a[3]
+    pk_d4_b = fields_4b[0] | fields_4b[1] | fields_4b[2] | fields_4b[3]
+
+    d4_overlap = []
+    for i in range(4):
+        for j in range(i + 1, 4):
+            d4_overlap.append((fields_4a[i] & fields_4a[j]) != ZERO32)
+    # GPU s8_from_u32(w, i): static_cast<int32_t>(w << (24 - 8*i)) >> 24
+    d4_unpack_mismatch = [
+        ((pk_d4_a << BV32(24 - 8 * i, 32)) >> BV32(24, 32)) != c4_a[i]
+        for i in range(4)
+    ]
+
+    # 8 x i4 nibbles in uint32
+    n8_a = [z3.BitVec(f"n8a_{i}", 32) for i in range(8)]
+    n8_b = [z3.BitVec(f"n8b_{i}", 32) for i in range(8)]
+    for i in range(8):
+        s.add(n8_a[i] >= BV32(-8, 32), n8_a[i] <= BV32(7, 32))
+        s.add(n8_b[i] >= BV32(-8, 32), n8_b[i] <= BV32(7, 32))
+    nib_fa = [(n8_a[i] & BV32(0xF, 32)) << BV32(4 * i, 32) for i in range(8)]
+    nib_fb = [(n8_b[i] & BV32(0xF, 32)) << BV32(4 * i, 32) for i in range(8)]
+    pk_nib_a = nib_fa[0]
+    pk_nib_b = nib_fb[0]
+    for i in range(1, 8):
+        pk_nib_a = pk_nib_a | nib_fa[i]
+        pk_nib_b = pk_nib_b | nib_fb[i]
+    nib_overlap = []
+    for i in range(8):
+        for j in range(i + 1, 8):
+            nib_overlap.append((nib_fa[i] & nib_fa[j]) != ZERO32)
+    nib_unpack_mismatch = [
+        ((pk_nib_a << BV32(28 - 4 * i, 32)) >> BV32(28, 32)) != n8_a[i]
+        for i in range(8)
+    ]
+
+    part_b_bug = z3.Or(
+        *d4_overlap,
+        z3.Sum(fields_4a) != pk_d4_a,
+        *d4_unpack_mismatch,
+        z3.And(z3.Or(*[c4_a[i] != c4_b[i] for i in range(4)]), pk_d4_a == pk_d4_b),
+        *nib_overlap,
+        z3.Sum(nib_fa) != pk_nib_a,
+        *nib_unpack_mismatch,
+        z3.And(z3.Or(*[n8_a[i] != n8_b[i] for i in range(8)]), pk_nib_a == pk_nib_b),
+    )
+
+    # Part C: E_8 uint64 (`8 x i8` doubled coords) packing bounds & GPU lo/hi s8 unpack.
+    BV64 = z3.BitVecVal
+    ZERO64 = BV64(0, 64)
+    e8_a = [z3.BitVec(f"e8a_{i}", 64) for i in range(8)]
+    e8_b = [z3.BitVec(f"e8b_{i}", 64) for i in range(8)]
+    for i in range(8):
+        s.add(e8_a[i] >= BV64(-128, 64), e8_a[i] <= BV64(127, 64))
+        s.add(e8_b[i] >= BV64(-128, 64), e8_b[i] <= BV64(127, 64))
+    e8_fa = [(e8_a[i] & BV64(0xFF, 64)) << BV64(8 * i, 64) for i in range(8)]
+    e8_fb = [(e8_b[i] & BV64(0xFF, 64)) << BV64(8 * i, 64) for i in range(8)]
+    pk_e8_a = e8_fa[0]
+    pk_e8_b = e8_fb[0]
+    for i in range(1, 8):
+        pk_e8_a = pk_e8_a | e8_fa[i]
+        pk_e8_b = pk_e8_b | e8_fb[i]
+
+    e8_overlap = []
+    for i in range(8):
+        for j in range(i + 1, 8):
+            e8_overlap.append((e8_fa[i] & e8_fa[j]) != ZERO64)
+
+    lo32 = z3.Extract(31, 0, pk_e8_a)
+    hi32 = z3.LShR(pk_e8_a, 32)
+    hi32_b = z3.Extract(31, 0, hi32)
+    e8_unpack_mismatch = [
+        z3.SignExt(32, (lo32 << BV32(24 - 8 * i, 32)) >> BV32(24, 32)) != e8_a[i]
+        for i in range(4)
+    ] + [
+        z3.SignExt(32, (hi32_b << BV32(24 - 8 * i, 32)) >> BV32(24, 32)) != e8_a[4 + i]
+        for i in range(4)
+    ]
+
+    part_c_bug = z3.Or(
+        *e8_overlap,
+        z3.Sum(e8_fa) != pk_e8_a,
+        *e8_unpack_mismatch,
+        z3.And(z3.Or(*[e8_a[i] != e8_b[i] for i in range(8)]), pk_e8_a == pk_e8_b),
+    )
+
+    s.add(z3.Or(part_a_bug, part_b_bug, part_c_bug))
+    return _assert_unsat(
+        s,
+        "D4E8LatticeParityAndPackingBounds",
+        "forall D_4/E_8 lattice coords: Conway-Sloane D_4 guarantees even-sum parity & single-flip optimality, E_8 doubled coords satisfy sum%4==0, and uint32 (4xi8, 8xi4) / uint64 (8xi8) packing is overlap-free and bijective",
+    )
+
+
+def prove_subspace_kv_slot_addressing_safety() -> ProofResult:
+    """Theorem 22 (Theorem #17): `subspace_rank in {0,4,8,16}` sidecar KV slot addressing non-overflow and non-aliasing."""
+    t0 = time.perf_counter()
+
+    # Mixed-radix step verifier: for ANY unbounded `a_max >= 1, stride >= 1`,
+    # `0 <= a < a_max`, `0 <= b < stride`: `idx = a * stride + b` is strictly in
+    # `[0, a_max * stride)`, bijective, and `stride_elem_bytes`-disjoint.
+    def check_radix_bijection(stride_elem_bytes: int, fixed_stride: int | None, label: str) -> None:
+        s = z3.Solver()
+        a_max = z3.Int("a_max")
+        stride = z3.Int("stride") if fixed_stride is None else z3.IntVal(fixed_stride)
+        a1, a2 = z3.Int("a1"), z3.Int("a2")
+        b1, b2 = z3.Int("b1"), z3.Int("b2")
+        s.add(a_max >= 1)
+        if fixed_stride is None:
+            s.add(stride >= 1)
+        s.add(a1 >= 0, a1 < a_max, a2 >= 0, a2 < a_max)
+        s.add(b1 >= 0, b1 < stride, b2 >= 0, b2 < stride)
+        idx1 = a1 * stride + b1
+        idx2 = a2 * stride + b2
+        total = a_max * stride
+        off1 = idx1 * stride_elem_bytes
+        off2 = idx2 * stride_elem_bytes
+        total_bytes = total * stride_elem_bytes
+        overlap = z3.And(off1 < off2 + stride_elem_bytes, off2 < off1 + stride_elem_bytes)
+        s.add(
+            z3.Or(
+                idx1 < 0,
+                idx1 >= total,
+                off1 < 0,
+                off1 + stride_elem_bytes > total_bytes,
+                z3.And(z3.Or(a1 != a2, b1 != b2), z3.Or(idx1 == idx2, overlap)),
+            )
+        )
+        if s.check() != z3.unsat:
+            raise AssertionError(f"SubspaceKvSlotAddressingSafety {label} failed: {s.model()}")
+
+    # Radix 1: (block_idx, block_off) -> slot_id in [0, num_blocks * block_size)
+    check_radix_bijection(1, None, "slot_id")
+    # Radix 2: (slot_id, head) -> slot_head in [0, total_slots * num_kv_heads)
+    check_radix_bijection(1, None, "slot_head")
+    # Radix 3: (slot_head, j) -> 2-byte BF16 sidecar byte offset for rank in {4, 8, 16}
+    for r in (4, 8, 16):
+        check_radix_bijection(2, r, f"pool_bytes_r{r}")
+        check_radix_bijection(2, r, f"u_bytes_r{r}")
+    # Basis row: (head, d) -> hd_row
+    check_radix_bijection(1, None, "u_head_dim")
+
+    # BitVec(64) overflow & zero-rank & SMEM <= 48 KB verification:
+    sb = z3.Solver()
+    BV = z3.BitVecVal
+    rank = z3.BitVec("subspace_rank", 64)
+    num_blocks = z3.BitVec("num_blocks", 64)
+    block_size = z3.BitVec("block_size", 64)
+    num_kv_heads = z3.BitVec("num_kv_heads", 64)
+    head_dim = z3.BitVec("head_dim", 64)
+    sb.add(z3.Or(rank == BV(0, 64), rank == BV(4, 64), rank == BV(8, 64), rank == BV(16, 64)))
+    sb.add(z3.UGE(num_blocks, BV(1, 64)), z3.ULE(num_blocks, BV(65536, 64)))
+    sb.add(z3.UGE(block_size, BV(1, 64)), z3.ULE(block_size, BV(256, 64)))
+    sb.add(z3.UGE(num_kv_heads, BV(1, 64)), z3.ULE(num_kv_heads, BV(64, 64)))
+    sb.add(z3.UGE(head_dim, BV(1, 64)), z3.ULE(head_dim, BV(512, 64)))
+
+    # 64-bit monotone bound: each factor <= max -> product <= max_product < 2^36 << 2^64 (no u64 wrap)
+    max_pool = BV(65536, 64) * BV(256, 64) * BV(64, 64) * BV(16, 64) * BV(2, 64)
+    max_u = BV(64, 64) * BV(512, 64) * BV(16, 64) * BV(2, 64)
+    hdim_attn = z3.BitVec("hdim_attn", 64)
+    sb.add(z3.Or(hdim_attn == BV(128, 64), hdim_attn == BV(256, 64)))
+    smem_subspace_attn = (
+        BV(16 * 4, 64)                      # smem_lut[16]
+        + hdim_attn * BV(16 * 2, 64)        # smem_u[HDIM * 16] BF16 (<= 8 KB)
+        + BV(16 * 4, 64)                    # smem_qsub[16]
+        + BV(8 * 4 * 2, 64)                 # smem_m[8], smem_l[8]
+        + BV(8, 64) * hdim_attn * BV(4, 64) # smem_o[8][HDIM]
+        + BV(8 * 16 * 4, 64)                # smem_osub[8][16]
+    )
+    sb.add(
+        z3.Or(
+            z3.And(rank == BV(0, 64), (num_blocks * rank) != BV(0, 64)),
+            max_pool != BV(34359738368, 64),
+            max_u != BV(1048576, 64),
+            z3.UGT(max_pool, BV(1 << 40, 64)),
+            z3.UGT(smem_subspace_attn, BV(48 * 1024, 64)),
+        )
+    )
+    if sb.check() != z3.unsat:
+        raise AssertionError(f"SubspaceKvSlotAddressingSafety BitVec check failed: {sb.model()}")
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return ProofResult(
+        name="SubspaceKvSlotAddressingSafety",
+        status="PROVED (UNSAT)",
+        elapsed_ms=round(elapsed_ms, 2),
+        statement="forall subspace_rank in {0,4,8,16}, blocks<=65536, heads<=64, head_dim<=512: sidecar KV & U_{k,v} byte addressing is overflow-free, pairwise disjoint across (slot_id, head, rank), and decode SMEM <= 48 KB",
+    )
+
+
+def prove_quant_draft_exact_verify_marginal_and_qrow_m16() -> ProofResult:
+    """Theorem 23 (Theorem #25): Exact target marginal (KL=0.0000) under Leviathan coupling & M=16 q_row non-aliasing."""
+    t0 = time.perf_counter()
+
+    # Part A1 (pure Real): single-step Leviathan maximal coupling exact marginal (KL = 0.0000)
+    # between fast-quant draft `p_draft` (q) and exact-dense verify `p_target` (p).
+    s_real = z3.Solver()
+    V = 4
+    p0 = [z3.Real(f"p_{v}") for v in range(V)]
+    q0 = [z3.Real(f"q_{v}") for v in range(V)]
+    a0 = [z3.Real(f"a_{v}") for v in range(V)]
+    res0 = [z3.Real(f"res_{v}") for v in range(V)]
+
+    for v in range(V):
+        s_real.add(p0[v] >= 0, q0[v] >= 0)
+    s_real.add(z3.Sum(p0) == 1, z3.Sum(q0) == 1)
+    for v in range(V):
+        s_real.add(
+            z3.If(
+                q0[v] > 0,
+                z3.If(p0[v] <= q0[v], a0[v] * q0[v] == p0[v], a0[v] == 1),
+                a0[v] == 0,
+            )
+        )
+    r0_raw = [z3.If(p0[v] > q0[v], p0[v] - q0[v], z3.RealVal(0)) for v in range(V)]
+    z0 = z3.Sum(r0_raw)
+    rej0 = z3.Sum([q0[v] * (1 - a0[v]) for v in range(V)])
+    for v in range(V):
+        s_real.add(z3.If(z0 > 0, res0[v] * z0 == r0_raw[v], res0[v] == 0))
+    emit0 = [z3.If(z0 > 0, q0[v] * a0[v] + rej0 * res0[v], q0[v] * a0[v]) for v in range(V)]
+
+    # Part A2 (2-step conditional autoregressive coupling over step-0 and step-1 target p1):
+    # given step-1 coupling satisfies emit1[w] == p1[w] by A1, verify the 2-step joint
+    # `q0[u]*a0[u]*p1[w] + rej0*res0[u]*p1[w]` equals `p0[u]*p1[w]` for every (u, w).
+    p1 = [z3.Real(f"p1_{v}") for v in range(V)]
+    for v in range(V):
+        s_real.add(p1[v] >= 0)
+    s_real.add(z3.Sum(p1) == 1)
+
+    joint_bugs = []
+    for u in range(V):
+        step0_acc = q0[u] * a0[u]
+        step0_res = z3.If(z0 > 0, rej0 * res0[u], z3.RealVal(0))
+        for w in range(V):
+            joint_emit = step0_acc * p1[w] + step0_res * p1[w]
+            joint_bugs.append(joint_emit != p0[u] * p1[w])
+
+    s_real.add(
+        z3.Or(
+            rej0 != z0,
+            *[z3.Or(a0[v] < 0, a0[v] > 1) for v in range(V)],
+            *[emit0[v] != p0[v] for v in range(V)],
+            *joint_bugs,
+        )
+    )
+    res_real = s_real.check()
+    if res_real != z3.unsat:
+        raise AssertionError(f"QuantDraftExactVerifyMarginalAndQRowM16 Real check failed: {s_real.model()}")
+
+    # Part B (pure BitVec 32): M=16 `q_row` stride non-aliasing (`QROW_STRIDE=16`, `REJECTION_Q_STRIDE=20`,
+    # `REJECTION_Q_ROW_CAP=1024`, `REJECTION_BONUS_Q_ROW_IDX=0xFFFF`, `REJECTION_Q_BUF_BYTES=163840`).
+    s_bv = z3.Solver()
+    BV = z3.BitVecVal
+    MAX_SLOTS = BV(64, 32)
+    QROW_STRIDE = BV(16, 32)
+    REJ_Q_STRIDE = BV(20, 32)
+    REJ_Q_ROW_CAP = BV(1024, 32)
+    BONUS_SENTINEL = BV(0xFFFF, 32)
+    Q_IDS_BYTES = BV(1024 * 20 * 4, 32)   # 81,920 B
+    Q_BUF_BYTES = BV(1024 * 20 * 8, 32)   # 163,840 B (160 KiB)
+
+    s1, s2 = z3.BitVec("slot_1", 32), z3.BitVec("slot_2", 32)
+    t1, t2 = z3.BitVec("step_1", 32), z3.BitVec("step_2", 32)
+    c1, c2 = z3.BitVec("cand_1", 32), z3.BitVec("cand_2", 32)
+    s_bv.add(z3.ULT(s1, MAX_SLOTS), z3.ULT(s2, MAX_SLOTS))
+    s_bv.add(z3.ULT(t1, QROW_STRIDE), z3.ULT(t2, QROW_STRIDE))
+    s_bv.add(z3.ULT(c1, REJ_Q_STRIDE), z3.ULT(c2, REJ_Q_STRIDE))
+
+    qrow1 = s1 * QROW_STRIDE + t1
+    qrow2 = s2 * QROW_STRIDE + t2
+    slot_base1 = s1 * QROW_STRIDE
+    slot_base2 = s2 * QROW_STRIDE
+    slot_spans_overlap = z3.And(
+        z3.ULT(slot_base1, slot_base2 + QROW_STRIDE),
+        z3.ULT(slot_base2, slot_base1 + QROW_STRIDE),
+    )
+
+    id_off1 = (qrow1 * REJ_Q_STRIDE + c1) * BV(4, 32)
+    id_off2 = (qrow2 * REJ_Q_STRIDE + c2) * BV(4, 32)
+    prob_off1 = Q_IDS_BYTES + id_off1
+    prob_off2 = Q_IDS_BYTES + id_off2
+
+    distinct_coord = z3.Or(s1 != s2, t1 != t2, c1 != c2)
+    id_overlap = z3.And(distinct_coord, z3.ULT(id_off1, id_off2 + BV(4, 32)), z3.ULT(id_off2, id_off1 + BV(4, 32)))
+    prob_overlap = z3.And(distinct_coord, z3.ULT(prob_off1, prob_off2 + BV(4, 32)), z3.ULT(prob_off2, prob_off1 + BV(4, 32)))
+    cross_slab_overlap = z3.And(z3.ULT(id_off1, prob_off2 + BV(4, 32)), z3.ULT(prob_off2, id_off1 + BV(4, 32)))
+
+    s_bv.add(
+        z3.Or(
+            (MAX_SLOTS * QROW_STRIDE) != REJ_Q_ROW_CAP,
+            z3.UGE(qrow1, REJ_Q_ROW_CAP),
+            qrow1 == BONUS_SENTINEL,
+            z3.And(z3.Or(s1 != s2, t1 != t2), qrow1 == qrow2),
+            z3.And(s1 != s2, slot_spans_overlap),
+            (id_off1 & BV(3, 32)) != BV(0, 32),
+            (prob_off1 & BV(3, 32)) != BV(0, 32),
+            z3.UGT(id_off1 + BV(4, 32), Q_IDS_BYTES),
+            z3.ULT(prob_off1, Q_IDS_BYTES),
+            z3.UGT(prob_off1 + BV(4, 32), Q_BUF_BYTES),
+            id_overlap,
+            prob_overlap,
+            cross_slab_overlap,
+        )
+    )
+    res_bv = s_bv.check()
+    if res_bv != z3.unsat:
+        raise AssertionError(f"QuantDraftExactVerifyMarginalAndQRowM16 BitVec check failed: {s_bv.model()}")
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return ProofResult(
+        name="QuantDraftExactVerifyMarginalAndQRowM16",
+        status="PROVED (UNSAT)",
+        elapsed_ms=round(elapsed_ms, 2),
+        statement="forall fast-quant draft q, dense target p, slot<64, step<16, cand<20: Leviathan coupling yields exact target marginal & 2-step joint (KL=0.0000), and slot*16+step / (qrow*20+cand)*4 are non-aliasing inside REJECTION_Q_BUF_BYTES (160 KiB)",
+    )
+
+
 ALL_PROOFS: tuple[Callable[[], ProofResult], ...] = (
     prove_splitmix64_bijection,
     prove_gumbel_speculative_equivalence,
@@ -1514,6 +2065,10 @@ ALL_PROOFS: tuple[Callable[[], ProofResult], ...] = (
     prove_wave18_keep_late_slab_bijection_and_hole_safety,
     prove_wave18_bt_stride_bucket_graph_key_disjointness,
     prove_wave18_ragged_ple_desc_packing_and_pool_bounds,
+    prove_tans_warp_table_smem_and_lane_offsets,
+    prove_d4_e8_lattice_parity_and_packing_bounds,
+    prove_subspace_kv_slot_addressing_safety,
+    prove_quant_draft_exact_verify_marginal_and_qrow_m16,
 )
 
 

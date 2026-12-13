@@ -433,6 +433,7 @@ fn test_high_precision_tier_turbo8_routes_layers_and_reduces_pool_bytes() {
         layer_dtypes: layer_dtypes_bf16,
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     let kv_cfg_turbo8 = KvCacheConfig {
         layer_dtypes: layer_dtypes_turbo8,
@@ -506,4 +507,30 @@ fn test_high_precision_tier_turbo8_routes_layers_and_reduces_pool_bytes() {
     assert_eq!(kv_cfg_set.dtype_for_layer(1), KvCacheDtype::Turbo8);
     assert_eq!(kv_cfg_set.dtype_for_layer(5), KvCacheDtype::Turbo8);
     assert_eq!(kv_cfg_set.dtype_for_layer(9), KvCacheDtype::Turbo8);
+}
+
+#[test]
+fn resolve_kv_cache_config_subspace_admits_auto_bf16_boundary_layers() {
+    let args = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--kv-cache-dtype",
+        "turbo3",
+        "--kv-subspace-rank",
+        "8",
+    ]);
+    let model_cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+    let resolved = super::serve_phases::resolve_kv_cache_config(&args, &model_cfg, "")
+        .expect("auto-HP Bf16 boundary layers must be admitted with --kv-subspace-rank 8");
+    assert_eq!(resolved.subspace_rank, 8);
+    assert!(
+        resolved
+            .layer_dtypes
+            .contains(&spark_runtime::kv_cache::KvCacheDtype::Bf16)
+    );
+    assert!(
+        resolved
+            .layer_dtypes
+            .contains(&spark_runtime::kv_cache::KvCacheDtype::Turbo3)
+    );
 }

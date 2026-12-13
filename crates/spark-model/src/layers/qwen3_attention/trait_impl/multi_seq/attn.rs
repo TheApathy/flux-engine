@@ -853,33 +853,33 @@ impl Qwen3AttentionLayer {
         } = *c;
         let (k_dtype, _) = self.kv_dtype.kv_pair();
         let k_is_turbo = crate::layers::qwen3_attention::helpers::kv_dtype_is_turbo(k_dtype);
+        let subspace_active = kv_cache.subspace_pool_ptrs(self.attn_layer_idx).is_some();
         let total_q_heads = u32::try_from(n)
             .ok()
             .and_then(|rows| rows.checked_mul(nq))
             .ok_or_else(|| anyhow::anyhow!("multi-seq Q head count overflow"))?;
         // Strided Q read: every paged_decode_attn* kernel takes `q_stride` in
         // BF16 elements (`Q + seq_idx * q_stride + q_head * hd`). When
-        // `per_seq_qkv` is 16-byte aligned and K is not Turbo-rotated, read Q
-        // directly from `qkv_buf` with `q_stride_elems = (per_seq_qkv / bf16)`,
-        // avoiding N `cuMemcpyDtoDAsync` calls per attention layer. When K is
-        // Turbo-rotated, pack Q contiguously first so `apply_turbo_q_wht_and_innerq`
-        // rotates only `[n * nq, hd]` without mutating interleaved gate/K/V slices.
-        let (q_contiguous, q_stride_elems) = if per_seq_qkv.is_multiple_of(16) && !k_is_turbo {
-            (qkv_buf, (per_seq_qkv / bf16) as u32)
-        } else {
-            let q_contig = fwd.buffers.ssm_qkvz();
-            for i in 0..n {
-                let q_out_i = qkv_buf.offset(i * per_seq_qkv);
-                fwd.gpu.copy_d2d_async(
-                    q_out_i,
-                    q_contig.offset(i * q_dim as usize * bf16),
-                    q_dim as usize * bf16,
-                    stream,
-                )?;
-            }
-            (q_contig, nq * hd)
-        };
-        if k_is_turbo {
+        // `per_seq_qkv` is 16-byte aligned and K is not externally Turbo-rotated,
+        // read Q directly from `qkv_buf` with `q_stride_elems = (per_seq_qkv / bf16)`.
+        // Subspace decode handles WHT/reconstruction inline on original-domain Q/O.
+        let (q_contiguous, q_stride_elems) =
+            if per_seq_qkv.is_multiple_of(16) && (!k_is_turbo || subspace_active) {
+                (qkv_buf, (per_seq_qkv / bf16) as u32)
+            } else {
+                let q_contig = fwd.buffers.ssm_qkvz();
+                for i in 0..n {
+                    let q_out_i = qkv_buf.offset(i * per_seq_qkv);
+                    fwd.gpu.copy_d2d_async(
+                        q_out_i,
+                        q_contig.offset(i * q_dim as usize * bf16),
+                        q_dim as usize * bf16,
+                        stream,
+                    )?;
+                }
+                (q_contig, nq * hd)
+            };
+        if k_is_turbo && !subspace_active {
             self.apply_turbo_q_wht_and_innerq(fwd.gpu, q_contiguous, total_q_heads, hd, stream)?;
         }
         self.ms_phase_paged_decode_dispatch(
@@ -890,7 +890,9 @@ impl Qwen3AttentionLayer {
             q_stride_elems,
             attn_out,
         )?;
-        self.apply_turbo_out_iwht(fwd.gpu, attn_out, total_q_heads, hd, stream)?;
+        if !subspace_active {
+            self.apply_turbo_out_iwht(fwd.gpu, attn_out, total_q_heads, hd, stream)?;
+        }
         Ok(attn_out)
     }
 

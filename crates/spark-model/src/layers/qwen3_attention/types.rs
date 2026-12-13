@@ -212,6 +212,8 @@ pub struct Qwen3AttentionLayer {
     /// guard launches with `.0 != 0`.
     pub(super) innerq_apply_q_k: KernelHandle,
     pub(super) innerq_apply_k_k: KernelHandle,
+    pub(super) innerq_gl_apply_q_k: KernelHandle,
+    pub(super) innerq_gl_apply_k_k: KernelHandle,
     pub(super) paged_decode_k: KernelHandle,
     pub(super) paged_decode_bf16_gated_k: KernelHandle,
     /// Qwen3.8-only BF16 paged decode ABI with graph-stable DDTree ancestor
@@ -282,6 +284,8 @@ pub struct Qwen3AttentionLayer {
     /// Clean-room `SphereIndex` zero-copy sparse decode + `128`-token mean-query
     /// block-sparse prefill sidecar (`ATLAS_SPHERE_SPARSE_ATTN` / `ATLAS_SPHERE_SPARSE_PREFILL`).
     pub(super) sphere_sparse: Option<super::sphere_sparse::SphereSparseRuntime>,
+    /// Randomized-SVD KV subspace projection + attention kernels (Theorem #17).
+    pub(super) subspace_kv_kernels: Option<super::subspace_kv::SubspaceKvKernels>,
     pub(super) residual_add_k: KernelHandle,
     pub(super) sigmoid_gate_mul_k: KernelHandle,
     pub(super) deinterleave_qg_k: KernelHandle,

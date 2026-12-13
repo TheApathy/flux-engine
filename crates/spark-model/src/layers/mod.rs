@@ -2225,6 +2225,25 @@ impl FfnComponent {
         }
     }
 
+    pub(crate) fn quant_self_verify_residency(
+        &self,
+        hidden: usize,
+        inter: usize,
+    ) -> Option<crate::speculative_quant_verify::DualViewResidency> {
+        let Self::Moe(moe) = self else {
+            return None;
+        };
+        let qtip = moe.qtip_routed()?;
+        let verify_resident_bytes = moe.resident_verify_routed_bytes(hidden, inter);
+        Some(
+            crate::speculative_quant_verify::DualViewResidency::QtipWithResidentVerify {
+                qtip_draft_bytes: qtip.total_device_bytes,
+                verify_resident_bytes,
+                standalone_prefill: qtip.standalone_prefill || !moe.has_resident_verify_routed(),
+            },
+        )
+    }
+
     pub(crate) fn clone_for_loop_pass(&self) -> anyhow::Result<Self> {
         match self {
             Self::Moe(moe) => Ok(Self::Moe(moe.clone_for_loop_pass())),

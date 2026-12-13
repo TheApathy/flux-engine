@@ -5415,6 +5415,7 @@ mod tests {
             layer_dtypes: Vec::new(),
             layer_dims: Vec::new(),
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         let kv_cache = PagedKvCache::new(kv_cfg, 64, gpu.as_ref()).unwrap();
         let model = TransformerModel::new(

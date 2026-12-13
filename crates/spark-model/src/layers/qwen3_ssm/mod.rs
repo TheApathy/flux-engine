@@ -786,6 +786,14 @@ impl TransformerLayer for Qwen3SsmLayer {
         self.qwen4_attn_hyper.as_ref()
     }
 
+    fn quant_self_verify_residency(
+        &self,
+        config: &atlas_core::config::ModelConfig,
+    ) -> Option<crate::speculative_quant_verify::DualViewResidency> {
+        self.ffn
+            .quant_self_verify_residency(config.hidden_size, config.moe_intermediate_size)
+    }
+
     // ── MoE transpose hooks ──
     //
     // These were previously left to the trait's default `Ok(())`, which is a

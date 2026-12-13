@@ -24,6 +24,7 @@ fn config(
         layer_dtypes: vec![],
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     }
 }
 

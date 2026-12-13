@@ -235,6 +235,7 @@ impl TransformerModel {
                 .as_ref()
                 .is_some_and(|c| c.world_size() > 1 && c.rank() != 0);
         let has_mtp = self_speculative
+            || crate::factory::active_quant_self_verify()
             || (use_native_mtp && !mtp_weights.is_empty() && lm_head_nvfp4.is_some())
             || (use_native_mtp && mtp_dense_weights.is_some() && lm_head_nvfp4.is_some())
             || qwen4_mtp_proposer.is_some()
@@ -1310,6 +1311,7 @@ impl TransformerModel {
             lm_head_weight,
             lm_head_fp8: None,
             lm_head_int8_block32: None,
+            lm_head_peel: None,
             lm_head_nvfp4,
             lm_head_nvfp4_t,
             layers,
@@ -1449,7 +1451,13 @@ impl TransformerModel {
             logits_fp32_buf,
             embed_scale_kernel,
             loop_runtime: None,
+            quant_view_mode: std::sync::atomic::AtomicU8::new(0),
         })
+    }
+
+    /// Attach optional Theorem #2 / #19 LM-head EYM spike / Kronecker peel hook.
+    pub(crate) fn set_lm_head_peel(&mut self, peel: crate::factory::LmHeadPeelHook) {
+        self.lm_head_peel = Some(peel);
     }
 
     /// Attach the per-row scaled FP8 E4M3 target `lm_head` weight built by the

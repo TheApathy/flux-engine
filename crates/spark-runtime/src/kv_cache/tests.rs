@@ -17,6 +17,7 @@ fn test_config() -> KvCacheConfig {
         layer_dtypes: vec![],
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     }
 }
 
@@ -351,6 +352,7 @@ fn test_mixed_dtype_pool_allocation() {
         layer_dtypes,
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     let cache = PagedKvCache::new(cfg, 4, &gpu).unwrap();
 
@@ -382,6 +384,7 @@ fn test_mixed_nvfp4_with_turbo8_high_precision_tier_alloc_and_strides() {
         layer_dtypes,
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     let mut layer_dtypes_bf16 = vec![KvCacheDtype::Nvfp4; 6];
     layer_dtypes_bf16[0] = KvCacheDtype::Bf16;
@@ -481,4 +484,33 @@ fn alloc_after_free_round_trip_returns_same_block_lifo() {
     assert_eq!(cache.num_free_blocks(), 0);
     cache.free_block(b3);
     cache.free_block(recycled);
+}
+
+#[test]
+fn test_subspace_sidecar_pool_allocation_sizing_and_release() {
+    let gpu = MockGpuBackend::new();
+    let cfg = KvCacheConfig {
+        dtype: KvCacheDtype::Turbo3,
+        num_layers: 2,
+        subspace_rank: 8,
+        ..test_config()
+    };
+    let expected_sub_block = 2 * 16 * 2 * 8 * 2 * 2; // 2 layers * 2 sides * 16 tok * 2 heads * r=8 * 2B
+    let base_cfg = KvCacheConfig {
+        subspace_rank: 0,
+        ..cfg.clone()
+    };
+    assert_eq!(
+        cfg.block_bytes_kv_all_layers(),
+        base_cfg.block_bytes_kv_all_layers() + expected_sub_block
+    );
+
+    let mut cache = PagedKvCache::new(cfg, 4, &gpu).unwrap();
+    assert_eq!(cache.subspace_rank(), 8);
+    assert!(cache.subspace_pool_ptrs(0).is_some());
+    assert!(cache.subspace_pool_ptrs(1).is_some());
+    cache.zero_block(0, &gpu, 0).unwrap();
+    cache.release(&gpu).unwrap();
+    assert_eq!(gpu.alloc_count(), 0);
+    assert_eq!(gpu.invalid_free_count(), 0);
 }

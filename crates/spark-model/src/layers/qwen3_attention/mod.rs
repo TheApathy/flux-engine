@@ -31,6 +31,7 @@ mod prefill_weights;
 mod qwen4_dense_fp8_arm;
 mod qwen4_device_attention;
 mod sphere_sparse;
+pub(crate) mod subspace_kv;
 mod trait_impl;
 mod types;
 mod yarn;
@@ -43,7 +44,7 @@ pub(crate) use qwen4_device_attention::{
 };
 
 #[cfg(feature = "cuda")]
-pub use innerq_driver::InnerQDriver;
+pub use innerq_driver::{InnerQDriver, InnerQGlConfig, InnerQGlDriver};
 pub use types::{MlaWeights, Qwen3AttentionLayer};
 
 #[cfg(feature = "cuda")]
@@ -55,3 +56,6 @@ use std::sync::OnceLock;
 // just does `qwen3_attention::INNERQ.get()`.
 #[cfg(feature = "cuda")]
 pub static INNERQ: OnceLock<InnerQDriver> = OnceLock::new();
+
+#[cfg(feature = "cuda")]
+pub static INNERQ_GL: OnceLock<InnerQGlDriver> = OnceLock::new();

@@ -657,7 +657,7 @@ impl MoeLayer {
         // decode kernels; ATLAS_MOE_T_LANES must therefore also be on, so the
         // K=1 decode these rows are verified against uses the same arithmetic.
         let fq4_routed = self.fq4_routed();
-        let qtip_routed = self.qtip_routed();
+        let qtip_routed = self.qtip_routed_for_active_view();
         let fp8_routed = self.has_fp8_routed();
         let t_rows = fq4_routed.is_none()
             && qtip_routed.is_none()

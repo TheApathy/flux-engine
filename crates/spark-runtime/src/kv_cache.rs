@@ -280,6 +280,9 @@ pub struct KvCacheConfig {
     /// every block in HBM forever and rely on `--swap-space-gb` for
     /// admission control.
     pub cache_blocks_per_seq: Option<u32>,
+    /// Randomized-SVD / Oja online subspace protection rank (`0` = disabled,
+    /// `4`, `8`, or `16` = active BF16 sidecar pools, Theorem #17).
+    pub subspace_rank: usize,
 }
 
 impl KvCacheConfig {
@@ -292,20 +295,24 @@ impl KvCacheConfig {
         }
     }
 
-    /// Bytes per block (K or V, not both) for a specific dtype and
-    /// (num_kv_heads, head_dim) pair. Per-layer callers pass their layer's
-    /// actual dimensions; homogeneous callers pass the global values.
-    fn block_bytes_dims(&self, dtype: KvCacheDtype, nkv: usize, hd: usize) -> usize {
-        let elems = self.block_size * nkv * hd;
+    /// Checked bytes per block (K or V, not both) for a specific dtype and
+    /// `(num_kv_heads, head_dim)` pair. Returns `None` on `usize` overflow.
+    fn checked_block_bytes_dims(
+        &self,
+        dtype: KvCacheDtype,
+        nkv: usize,
+        hd: usize,
+    ) -> Option<usize> {
+        let elems = self.block_size.checked_mul(nkv)?.checked_mul(hd)?;
         match dtype {
             KvCacheDtype::Bf16
             | KvCacheDtype::Bf16KTurbo4V
             | KvCacheDtype::Bf16KTurbo3V
-            | KvCacheDtype::Bf16KTurbo2V => elems * 2,
+            | KvCacheDtype::Bf16KTurbo2V => elems.checked_mul(2),
             KvCacheDtype::Fp8
             | KvCacheDtype::Fp8KTurbo4V
             | KvCacheDtype::Fp8KTurbo3V
-            | KvCacheDtype::Fp8KTurbo2V => elems,
+            | KvCacheDtype::Fp8KTurbo2V => Some(elems),
             KvCacheDtype::Nvfp4
             | KvCacheDtype::Turbo4
             | KvCacheDtype::Turbo4KTurbo3V
@@ -314,32 +321,35 @@ impl KvCacheConfig {
                 // Same byte layout, different codebook (E2M1 vs Lloyd-Max).
                 let data = elems / 2; // 2 nibbles per byte
                 let num_groups = elems / NVFP4_GROUP_SIZE;
-                data + num_groups // +1 FP8 scale byte per group
+                data.checked_add(num_groups) // +1 FP8 scale byte per group
             }
             KvCacheDtype::Turbo3 | KvCacheDtype::Turbo3KTurbo8V => {
                 // 3-bit WHT + Lloyd-Max (8 levels). Packed: 8 values in 3 bytes.
-                let data = elems * 3 / 8;
+                let data = (elems / 8)
+                    .checked_mul(3)?
+                    .checked_add(((elems % 8) * 3) / 8)?;
                 let num_groups = elems / NVFP4_GROUP_SIZE;
-                data + num_groups
+                data.checked_add(num_groups)
             }
             KvCacheDtype::Turbo2 => {
                 // 2-bit WHT + Lloyd-Max (4 levels). Packed: 4 values per byte.
                 let data = elems / 4;
                 let num_groups = elems / NVFP4_GROUP_SIZE;
-                data + num_groups
+                data.checked_add(num_groups)
             }
             KvCacheDtype::Turbo8 => {
-                // WHT + FP8 E4M3 data + per-group BF16 scales.
-                // 2026-04-28: scales upgraded from FP8 (1 byte) to BF16 (2 bytes)
-                // because FP8's ~12% per-scale relative error compounds
-                // catastrophically across MiniMax M2.7's 58 Turbo8 layers
-                // (gibberish output). BF16 scales (~0.4% relative error)
-                // keep compounding tractable. ~6% extra cache memory for
-                // a 256× precision improvement on the per-group scaling.
                 let num_groups = elems / NVFP4_GROUP_SIZE;
-                elems + num_groups * 2 // 1 byte data + BF16 scale per group
+                elems.checked_add(num_groups.checked_mul(2)?)
             }
         }
+    }
+
+    /// Bytes per block (K or V, not both) for a specific dtype and
+    /// (num_kv_heads, head_dim) pair. Per-layer callers pass their layer's
+    /// actual dimensions; homogeneous callers pass the global values.
+    fn block_bytes_dims(&self, dtype: KvCacheDtype, nkv: usize, hd: usize) -> usize {
+        self.checked_block_bytes_dims(dtype, nkv, hd)
+            .unwrap_or(usize::MAX)
     }
 
     /// V-side bytes per block for a specific (asym-aware) dtype and dims.
@@ -356,6 +366,22 @@ impl KvCacheConfig {
     pub fn k_block_bytes_dims(&self, dtype: KvCacheDtype, nkv: usize, hd: usize) -> usize {
         let (k, _) = dtype.kv_pair();
         self.block_bytes_dims(k, nkv, hd)
+    }
+
+    /// Checked K-side bytes per block for `layer_idx`. Returns `None` on overflow.
+    #[must_use]
+    pub fn checked_k_block_bytes_for_layer(&self, layer_idx: usize) -> Option<usize> {
+        let (nkv, hd) = self.dims_for_layer(layer_idx);
+        let (k, _) = self.dtype_for_layer(layer_idx).kv_pair();
+        self.checked_block_bytes_dims(k, nkv, hd)
+    }
+
+    /// Checked V-side bytes per block for `layer_idx`. Returns `None` on overflow.
+    #[must_use]
+    pub fn checked_v_block_bytes_for_layer(&self, layer_idx: usize) -> Option<usize> {
+        let (nkv, hd) = self.dims_for_layer(layer_idx);
+        let (_, v) = self.dtype_for_layer(layer_idx).kv_pair();
+        self.checked_block_bytes_dims(v, nkv, hd)
     }
 
     /// K-side bytes per block for a specific attention layer.
@@ -408,16 +434,32 @@ impl KvCacheConfig {
     /// Bytes per block per layer (K + V combined), using the uniform dtype and
     /// global KV geometry. Accounts for asymmetric K/V dtypes.
     pub fn block_bytes_kv(&self) -> usize {
-        self.k_block_bytes_dims(self.dtype, self.num_kv_heads, self.head_dim)
-            + self.v_block_bytes_dims(self.dtype, self.num_kv_heads, self.head_dim)
+        let (k, v) = self.dtype.kv_pair();
+        let kb = self.checked_block_bytes_dims(k, self.num_kv_heads, self.head_dim);
+        let vb = self.checked_block_bytes_dims(v, self.num_kv_heads, self.head_dim);
+        kb.zip(vb)
+            .and_then(|(k_bytes, v_bytes)| k_bytes.checked_add(v_bytes))
+            .unwrap_or(usize::MAX)
     }
 
     /// Sum of K+V block bytes across all layers for one block slot.
-    /// Accounts for mixed dtypes when layer_dtypes is set AND asym K/V splits.
+    /// Accounts for mixed dtypes when layer_dtypes is set, asym K/V splits,
+    /// and Theorem #17 subspace sidecar coordinates when `subspace_rank > 0`.
     pub fn block_bytes_kv_all_layers(&self) -> usize {
-        (0..self.num_layers)
-            .map(|i| self.k_block_bytes_for_layer(i) + self.v_block_bytes_for_layer(i))
-            .sum()
+        let base: usize = (0..self.num_layers)
+            .try_fold(0usize, |acc, i| {
+                let k = self.checked_k_block_bytes_for_layer(i)?;
+                let v = self.checked_v_block_bytes_for_layer(i)?;
+                acc.checked_add(k)?.checked_add(v)
+            })
+            .unwrap_or(usize::MAX);
+        if self.subspace_rank == 0 {
+            base
+        } else {
+            let sub = crate::kv_cache_subspace::subspace_block_bytes_all_layers(self)
+                .unwrap_or(usize::MAX);
+            base.saturating_add(sub)
+        }
     }
 
     /// Cache stride in elements (for FP8/BF16 kernels).
@@ -494,6 +536,9 @@ struct LayerPool {
     v_block_stride: usize,
     /// Effective dtype for this layer.
     dtype: KvCacheDtype,
+    /// Optional Theorem #17 subspace sidecar pools (`None` when `subspace_rank == 0`
+    /// or when this boundary layer is `Bf16`).
+    subspace: Option<crate::kv_cache_subspace::SubspaceLayerPool>,
 }
 
 /// Paged KV cache across all attention layers.

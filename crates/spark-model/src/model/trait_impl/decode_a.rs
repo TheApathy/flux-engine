@@ -37,6 +37,13 @@ impl TransformerModel {
         crate::model::verify_failure::check()?;
         self.ensure_verify_sequence_idle(seq)?;
         seq.retire_committed_verify_handoff();
+        let active_quant_view = self.quant_view_mode();
+        if active_quant_view == Some(crate::speculative_quant_verify::QuantViewMode::DraftFastQuant)
+        {
+            self.clear_live_state_clean(seq.slot_idx);
+        }
+        let _quant_view_guard =
+            crate::speculative_quant_verify::enter_quant_view_scope(active_quant_view);
         // ATLAS_QWEN4_DENSE_FP8=1: the native MXFP8 decode arms only run
         // inside this single-token decode (inert when no layer has them).
         let _dense_fp8_scope = crate::layers::qwen4_dense_fp8::DecodeScope::enter();
@@ -199,6 +206,7 @@ impl TransformerModel {
             && self.qwen4_ple.is_none()
             && !serial_debug_dump
             && !layer_fnv
+            && active_quant_view.is_none()
             && crate::model::k1_stage_diag::graph_capture_allowed();
 
         // PLE performs host/NVMe work between layers 0 and 1, so it cannot
@@ -215,6 +223,7 @@ impl TransformerModel {
             && !suppress_graphs
             && !hss_engaged
             && !serial_debug_dump
+            && active_quant_view.is_none()
             && crate::model::k1_stage_diag::graph_capture_allowed()
             && !decode_stages
             && !layer_fnv

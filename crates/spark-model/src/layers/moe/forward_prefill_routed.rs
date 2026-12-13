@@ -46,15 +46,23 @@ impl MoeLayer {
             );
         }
         if let Some(qtip) = self.qtip_prefill() {
-            return self.forward_qtip_prefill_compact(
-                &qtip,
-                expert_input,
-                expert_offsets,
-                sorted_token_ids,
-                num_tokens,
-                ctx,
-                stream,
-            );
+            if Self::qtip_compact_eligible(&qtip, num_tokens) {
+                return self.forward_qtip_prefill_compact(
+                    &qtip,
+                    expert_input,
+                    expert_offsets,
+                    sorted_token_ids,
+                    num_tokens,
+                    ctx,
+                    stream,
+                );
+            }
+            if qtip.standalone_prefill || !self.has_resident_verify_routed() {
+                anyhow::bail!(
+                    "QTIP extension layer {} requires chunked small-M prefill for rows={num_tokens}",
+                    qtip.layer_idx
+                );
+            }
         }
         if self.has_fp8_routed() {
             return self.forward_fp8_prefill_routed(

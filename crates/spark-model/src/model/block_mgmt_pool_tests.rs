@@ -20,6 +20,7 @@ fn pool(gpu: &MockGpuBackend, blocks: usize) -> PagedKvCache {
         layer_dtypes: vec![],
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     PagedKvCache::new(config, blocks, gpu).unwrap()
 }
@@ -181,6 +182,7 @@ fn high_speed_swap_window_is_left_alone() {
         layer_dtypes: vec![],
         layer_dims: vec![],
         cache_blocks_per_seq: Some(2),
+        subspace_rank: 0,
     };
     let mut kv = PagedKvCache::new(config, 4, &gpu).unwrap();
     let mut s = seq(0);

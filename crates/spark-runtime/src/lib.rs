@@ -24,6 +24,7 @@ pub mod gpu_capture_region;
 pub mod kernel_args;
 pub mod kernel_audit;
 pub mod kv_cache;
+pub mod kv_cache_subspace;
 pub mod kv_dequant;
 pub mod kv_spill;
 pub mod metal_backend;

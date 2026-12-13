@@ -59,6 +59,7 @@ fn kv_cache(gpu: &MockGpuBackend, dtype: KvCacheDtype, blocks: usize) -> PagedKv
             layer_dtypes: vec![],
             layer_dims: vec![],
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         },
         blocks,
         gpu,

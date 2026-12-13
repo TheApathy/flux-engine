@@ -104,6 +104,11 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
 }
 
 mod build;
+pub(crate) use build::{LmHeadPeelHook, plan_lm_head_peel_chunks};
+pub use build::{
+    active_kv_subspace_rank, active_quant_self_verify, set_kv_subspace_rank,
+    set_quant_self_verify_enabled,
+};
 mod glm53;
 mod glm53_build;
 mod glm53_exl3_build;

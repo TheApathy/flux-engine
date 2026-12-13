@@ -195,6 +195,7 @@ struct ScratchLayout {
     cta_top32_off: usize,
     cand_ids_off: usize,
     cand_vals_off: usize,
+    margin_skip_off: usize,
     total_bytes: usize,
 }
 
@@ -211,12 +212,15 @@ impl ScratchLayout {
         off = align_up(off + max_rows * TOP_R * 4, ALIGN_BYTES);
         let cand_vals_off = off;
         off = align_up(off + max_rows * TOP_R * 4, ALIGN_BYTES);
+        let margin_skip_off = off;
+        off = align_up(off + max_rows * 4, ALIGN_BYTES);
         Self {
             x_had_h2_off,
             x_sc_off,
             cta_top32_off,
             cand_ids_off,
             cand_vals_off,
+            margin_skip_off,
             total_bytes: off,
         }
     }
@@ -229,7 +233,9 @@ struct LmHead1BitKernels {
     tc_top32_m16: KernelHandle,
     tc_top32_m24: KernelHandle,
     merge_top128: KernelHandle,
+    merge_top128_margin: KernelHandle,
     bf16_refine: KernelHandle,
+    bf16_refine_masked: KernelHandle,
     argmax_top128: KernelHandle,
     gumbel_top128: KernelHandle,
 }
@@ -305,13 +311,29 @@ pub(crate) fn ensure_ready(
     let hot_amax_k = req("qwen4_lm_head_hot_amax_k")?;
     let quant_hot_k = req("qwen4_lm_head_quant_hot_3bit_k")?;
     let quant_cold_k = req("qwen4_lm_head_quant_cold_1bit_k")?;
+    let margin_cfg = super::margin_refine::active_margin_refine_config()
+        .context("invalid margin-refine configuration")?;
+    let merge_top128_margin = gpu
+        .kernel(CUDA_MODULE, "qwen4_lm_head_merge_top128_margin_k")
+        .unwrap_or(KernelHandle(0));
+    let bf16_refine_masked = gpu
+        .kernel(CUDA_MODULE, "qwen4_lm_head_bf16_refine_masked_k")
+        .unwrap_or(KernelHandle(0));
+    if margin_cfg.is_some() {
+        ensure!(
+            merge_top128_margin.0 != 0 && bf16_refine_masked.0 != 0,
+            "margin-gated refine enabled, but {CUDA_MODULE}::qwen4_lm_head_{{merge_top128_margin,bf16_refine_masked}}_k missing"
+        );
+    }
     let kernels = LmHead1BitKernels {
         had32_prerot: req("qwen4_lm_head_had32_prerot_k")?,
         tc_top32_m8: req("qwen4_lm_head_1bit_tc_top32_m8")?,
         tc_top32_m16: req("qwen4_lm_head_1bit_tc_top32_m16")?,
         tc_top32_m24: req("qwen4_lm_head_1bit_tc_top32_m24")?,
         merge_top128: req("qwen4_lm_head_merge_top128_k")?,
+        merge_top128_margin,
         bf16_refine: req("qwen4_lm_head_bf16_refine_k")?,
+        bf16_refine_masked,
         argmax_top128: req("qwen4_lm_head_argmax_top128_k")?,
         gumbel_top128: req("qwen4_lm_head_gumbel_top128_k")?,
     };
@@ -536,26 +558,59 @@ fn launch_pass1_and_refine(
         }
     }
 
-    // 3. Global 240x32 -> Top-128 candidate merge (~12 us).
-    KernelLaunch::new(gpu, st.kernels.merge_top128)
-        .grid([rows as u32, 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(cta_top32)
-        .arg_ptr(cand_ids)
-        .arg_i32(rows as i32)
-        .launch(stream)?;
+    // 3. Global 240x32 -> Top-128 candidate merge + 4. Pass-2 BF16 refine.
+    //    When margin-refine is configured (Theorem #24), rows with finite
+    //    (z1 - z2) >= tau skip Pass-2 BF16 dot products (`margin_skip[m] = 1`).
+    if let Some(margin_cfg) = super::margin_refine::active_margin_refine_config()
+        .context("invalid margin-refine configuration")?
+    {
+        ensure!(
+            st.kernels.merge_top128_margin.0 != 0 && st.kernels.bf16_refine_masked.0 != 0,
+            "margin-gated refine enabled, but {CUDA_MODULE} masked refine kernels are unavailable"
+        );
+        let margin_skip = st.scratch_base.offset(st.scratch.margin_skip_off);
+        KernelLaunch::new(gpu, st.kernels.merge_top128_margin)
+            .grid([rows as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(cta_top32)
+            .arg_ptr(cand_ids)
+            .arg_ptr(cand_vals)
+            .arg_ptr(margin_skip)
+            .arg_f32(margin_cfg.tau())
+            .arg_i32(rows as i32)
+            .launch(stream)?;
 
-    // 4. Exact BF16 Pass-2 dot product over all 128 candidates (~25 us).
-    KernelLaunch::new(gpu, st.kernels.bf16_refine)
-        .grid([TOP_R as u32, rows as u32, 1])
-        .block([32, 1, 1])
-        .arg_ptr(normed_bf16)
-        .arg_ptr(lm_bf16)
-        .arg_ptr(cand_ids)
-        .arg_ptr(cand_vals)
-        .arg_i32(st.vocab_size as i32)
-        .arg_i32(TOP_R as i32)
-        .launch(stream)?;
+        KernelLaunch::new(gpu, st.kernels.bf16_refine_masked)
+            .grid([TOP_R as u32, rows as u32, 1])
+            .block([32, 1, 1])
+            .arg_ptr(normed_bf16)
+            .arg_ptr(lm_bf16)
+            .arg_ptr(cand_ids)
+            .arg_ptr(margin_skip)
+            .arg_ptr(cand_vals)
+            .arg_i32(st.vocab_size as i32)
+            .arg_i32(TOP_R as i32)
+            .launch(stream)?;
+    } else {
+        KernelLaunch::new(gpu, st.kernels.merge_top128)
+            .grid([rows as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(cta_top32)
+            .arg_ptr(cand_ids)
+            .arg_i32(rows as i32)
+            .launch(stream)?;
+
+        KernelLaunch::new(gpu, st.kernels.bf16_refine)
+            .grid([TOP_R as u32, rows as u32, 1])
+            .block([32, 1, 1])
+            .arg_ptr(normed_bf16)
+            .arg_ptr(lm_bf16)
+            .arg_ptr(cand_ids)
+            .arg_ptr(cand_vals)
+            .arg_i32(st.vocab_size as i32)
+            .arg_i32(TOP_R as i32)
+            .launch(stream)?;
+    }
 
     Ok((cand_ids, cand_vals))
 }
@@ -685,6 +740,7 @@ mod tests {
             assert_eq!(s.cta_top32_off % ALIGN_BYTES, 0);
             assert_eq!(s.cand_ids_off % ALIGN_BYTES, 0);
             assert_eq!(s.cand_vals_off % ALIGN_BYTES, 0);
+            assert_eq!(s.margin_skip_off % ALIGN_BYTES, 0);
             assert!(s.total_bytes < 6 * 1024 * 1024);
         }
     }

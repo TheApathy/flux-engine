@@ -1125,12 +1125,76 @@ impl TransformerModel {
                 bail!("FP8 target LM head kernels unavailable and BF16 lm_head was released");
             }
         }
+        self.apply_lm_head_peel_bf16(hidden, logits, num_tokens, v, h, false, stream)?;
         if self.logit_softcap_kernel.0 != 0 {
             let cap = self.config.final_logit_softcapping;
             let total = num_tokens * v;
             self.apply_logit_softcap(logits, total, cap, stream)?;
         }
         Ok(logits)
+    }
+
+    /// Applies EYM spectral spike (`Theorem #2`) / Kronecker peel (`Theorem #19`)
+    /// additive BF16 residual corrections to materialized `logits[num_tokens, v]`,
+    /// failing closed on FP32 output or overflow and chunking rows when `splitk_workspace`
+    /// holds fewer than `num_tokens` rows.
+    fn apply_lm_head_peel_bf16(
+        &self,
+        hidden: DevicePtr,
+        logits: DevicePtr,
+        num_tokens: u32,
+        v: u32,
+        h: u32,
+        is_fp32: bool,
+        stream: u64,
+    ) -> Result<()> {
+        let Some(ref peel) = self.lm_head_peel else {
+            return Ok(());
+        };
+        anyhow::ensure!(
+            !is_fp32,
+            "LmHeadPeelHook is unsupported with FP32 logits output"
+        );
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            peel.kron_ab.is_none() || v as usize == self.config.vocab_size,
+            "LmHeadPeelHook Kronecker peel requires full vocab logits (v={v}, expected {})",
+            self.config.vocab_size
+        );
+        let ws = self.buffers.splitk_workspace();
+        let ws_bytes = self.buffers.sizes().splitk_workspace;
+        anyhow::ensure!(
+            !ws.is_null(),
+            "splitk_workspace is NULL with LmHeadPeelHook active"
+        );
+        let chunks = crate::factory::plan_lm_head_peel_chunks(
+            ws_bytes,
+            peel.min_tmp_f32_elems(),
+            num_tokens,
+        )?;
+        for (row_off, chunk) in chunks {
+            let h_off = (row_off as usize)
+                .checked_mul(h as usize)
+                .and_then(|elems| elems.checked_mul(2))
+                .ok_or_else(|| anyhow::anyhow!("LmHeadPeelHook hidden byte offset overflow"))?;
+            let l_off = (row_off as usize)
+                .checked_mul(v as usize)
+                .and_then(|elems| elems.checked_mul(2))
+                .ok_or_else(|| anyhow::anyhow!("LmHeadPeelHook logits byte offset overflow"))?;
+            peel.dispatch_add_peel(
+                self.gpu.as_ref(),
+                hidden.offset(h_off),
+                logits.offset(l_off),
+                ws,
+                chunk,
+                v,
+                h,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     /// BF16 target LM-head projection (`hidden[num_tokens, h] -> logits[num_tokens, v]`).
@@ -1289,6 +1353,7 @@ impl TransformerModel {
                 }
             }
         }
+        self.apply_lm_head_peel_bf16(hidden, logits, num_tokens, v, h, false, stream)?;
         if self.logit_softcap_kernel.0 != 0 {
             let cap = self.config.final_logit_softcapping;
             let total = num_tokens * v;
@@ -1345,6 +1410,9 @@ impl TransformerModel {
         vocab: u32,
         stream: u64,
     ) -> Result<bool> {
+        if self.lm_head_peel.is_some() {
+            return Ok(false);
+        }
         let policy = ops::LmHeadInt8Block32Policy::from_env()?;
         if policy == ops::LmHeadInt8Block32Policy::Disabled {
             return Ok(false);
@@ -1428,6 +1496,9 @@ impl TransformerModel {
         h: u32,
         stream: u64,
     ) -> Result<Option<DevicePtr>> {
+        if self.lm_head_peel.is_some() {
+            return Ok(None);
+        }
         let policy = ops::LmHeadInt8Block32Policy::from_env()?;
         if policy == ops::LmHeadInt8Block32Policy::Disabled {
             return Ok(None);
@@ -1541,6 +1612,9 @@ impl TransformerModel {
         vocab: u32,
         stream: u64,
     ) -> Result<bool> {
+        if self.lm_head_peel.is_some() {
+            return Ok(false);
+        }
         if self.try_lm_head_int8_block32_fused_argmax(hidden, out_tokens, rows, vocab, stream)? {
             return Ok(true);
         }
@@ -1949,6 +2023,7 @@ impl TransformerModel {
             )?;
         }
         // Apply logit softcapping: logits = cap * tanh(logits / cap)
+        self.apply_lm_head_peel_bf16(hidden, logits, num_tokens, v, h, false, stream)?;
         if self.logit_softcap_kernel.0 != 0 {
             let cap = self.config.final_logit_softcapping;
             let total = num_tokens * v;
@@ -2077,6 +2152,7 @@ impl TransformerModel {
                 stream,
             )?;
         }
+        self.apply_lm_head_peel_bf16(hidden, logits, num_tokens, v, h, false, stream)?;
         if self.logit_softcap_kernel.0 != 0 {
             let cap = self.config.final_logit_softcapping;
             let total = num_tokens * v;
@@ -2210,6 +2286,7 @@ impl TransformerModel {
             )?;
         }
         // Apply logit softcapping: logits = cap * tanh(logits / cap)
+        self.apply_lm_head_peel_bf16(hidden, logits, 1, v, h, fp32, stream)?;
         if self.logit_softcap_kernel.0 != 0 || self.logit_softcap_fp32_kernel.0 != 0 {
             let cap = self.config.final_logit_softcapping;
             self.apply_logit_softcap_dtype(logits, v, cap, fp32, stream)?;
@@ -2412,6 +2489,7 @@ impl TransformerModel {
                     "QWEN4_BATCHED_VERIFY_TC_DENSE_ENGAGED"
                 );
             });
+            self.apply_lm_head_peel_bf16(hidden, logits, num_tokens, v, h, false, stream)?;
             if self.logit_softcap_kernel.0 != 0 {
                 let cap = self.config.final_logit_softcapping;
                 let total = num_tokens * v;
@@ -2604,6 +2682,7 @@ impl TransformerModel {
                 "QWEN4_BATCHED_VERIFY_TC_DENSE_ENGAGED"
             );
         });
+        self.apply_lm_head_peel_bf16(hidden, logits, num_tokens, v, h, false, stream)?;
         if self.logit_softcap_kernel.0 != 0 {
             let cap = self.config.final_logit_softcapping;
             let total = num_tokens * v;

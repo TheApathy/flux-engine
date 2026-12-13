@@ -92,6 +92,7 @@ fn setup_model(
         layer_dtypes: vec![],
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     let num_blocks =
         spark_runtime::kv_cache::PagedKvCache::compute_num_blocks(&kv_config, kv_budget)?;

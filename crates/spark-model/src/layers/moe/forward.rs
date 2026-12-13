@@ -20,7 +20,7 @@ impl MoeLayer {
             self.forward_fq4_decode(input, output, ctx, stream)?;
             return Ok(output);
         }
-        if self.has_qtip_routed() {
+        if self.qtip_routed_for_active_view().is_some() {
             let output = ctx.buffers.moe_output();
             self.forward_qtip_decode(input, output, ctx, stream)?;
             return Ok(output);

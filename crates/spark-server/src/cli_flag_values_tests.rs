@@ -570,3 +570,105 @@ fn environment_cannot_override_the_flat_dflash_runtime_contract() {
         assert!(error.contains(name), "{name}: {error}");
     }
 }
+
+#[test]
+fn theorem_cli_flags_validate_subspace_margin_and_quant_verify_contracts() {
+    use clap::Parser as _;
+
+    // --kv-subspace-rank: valid for Turbo/asym, refused for Bf16 or invalid ranks.
+    let valid_subspace = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--kv-cache-dtype",
+        "turbo3",
+        "--kv-subspace-rank",
+        "8",
+    ]);
+    assert!(crate::cli::validate_serve_args(&valid_subspace).is_ok());
+
+    let bad_rank = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--kv-cache-dtype",
+        "turbo3",
+        "--kv-subspace-rank",
+        "12",
+    ]);
+    assert!(crate::cli::validate_serve_args(&bad_rank).is_err());
+
+    let bad_dtype_for_subspace = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--kv-cache-dtype",
+        "bf16",
+        "--kv-subspace-rank",
+        "8",
+    ]);
+    assert!(crate::cli::validate_serve_args(&bad_dtype_for_subspace).is_err());
+
+    // --margin-refine-tau: non-negative finite ok; negative or NaN refused.
+    let valid_tau =
+        crate::cli::ServeArgs::parse_from(["spark", "org/m", "--margin-refine-tau", "1.25"]);
+    assert!(crate::cli::validate_serve_args(&valid_tau).is_ok());
+
+    for bad in ["-0.5", "nan", "inf"] {
+        let args =
+            crate::cli::ServeArgs::parse_from(["spark", "org/m", "--margin-refine-tau", bad]);
+        assert!(crate::cli::validate_serve_args(&args).is_err(), "{bad}");
+    }
+
+    // --quant-draft-bf16-verify: requires single-rank, gamma <= 15, and mutual exclusion.
+    let valid_qsv = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--quant-draft-bf16-verify",
+        "--num-drafts",
+        "8",
+    ]);
+    assert!(crate::cli::validate_serve_args(&valid_qsv).is_ok());
+
+    let bad_gamma = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--quant-draft-bf16-verify",
+        "--num-drafts",
+        "16",
+    ]);
+    assert!(crate::cli::validate_serve_args(&bad_gamma).is_err());
+
+    let bad_tp = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--quant-draft-bf16-verify",
+        "--tp-size",
+        "2",
+    ]);
+    assert!(crate::cli::validate_serve_args(&bad_tp).is_err());
+
+    for other in [
+        "--speculative",
+        "--self-speculative",
+        "--ngram-speculative",
+        "--dflash",
+    ] {
+        let conflict = crate::cli::ServeArgs::parse_from([
+            "spark",
+            "org/m",
+            "--quant-draft-bf16-verify",
+            other,
+        ]);
+        assert!(
+            crate::cli::validate_serve_args(&conflict).is_err(),
+            "{other}"
+        );
+    }
+
+    let mtp_gate_conflict = crate::cli::ServeArgs::parse_from([
+        "spark",
+        "org/m",
+        "--quant-draft-bf16-verify",
+        "--mtp-gate",
+        "auto",
+    ]);
+    assert!(crate::cli::validate_serve_args(&mtp_gate_conflict).is_err());
+}

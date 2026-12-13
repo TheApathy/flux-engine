@@ -18,6 +18,7 @@ fn kv_cfg(layers: usize, dtype: KvCacheDtype) -> KvCacheConfig {
         layer_dtypes: vec![],
         layer_dims: vec![],
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     }
 }
 

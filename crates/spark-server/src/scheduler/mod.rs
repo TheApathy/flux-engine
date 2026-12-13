@@ -101,6 +101,7 @@ mod verify_dflash_step;
 mod verify_k2_step;
 mod verify_k3_step;
 mod verify_k4_step;
+mod verify_quant_self;
 mod verify_qwen4_batched_step;
 #[cfg(test)]
 mod vision_request_reset_tests;
@@ -162,6 +163,8 @@ use verify_dflash_step::*;
 use verify_k2_step::*;
 use verify_k3_step::*;
 use verify_k4_step::*;
+use verify_quant_self::dispatch_quant_self_verify_frame;
+pub use verify_quant_self::init_quant_self_verify_proposer;
 
 // Re-exports threaded through `use super::*;` in sibling step files —
 // keep these imports here even though `run` itself doesn't reference all
@@ -488,6 +491,7 @@ pub fn run(
     // SLO-budgeted prefill interleave.
     decode_gap_target_ms: u32,
     use_self_speculative: bool,
+    mut quant_self_proposer: Option<spark_model::speculative_quant_verify::QuantSelfVerifyProposer>,
     use_ngram_speculative: bool,
     swap_space_gb: usize,
     high_speed_swap_cfg: Option<spark_storage::HighSpeedSwapConfig>,
@@ -558,7 +562,14 @@ pub fn run(
             "Internal DSpark sampled decoding: HOLD (temperature > 0 routes to ordinary decode until exact target-p/draft-q acceptance is qualified)"
         );
     }
-    let num_drafts = if use_mtp || use_self_speculative || use_ngram_speculative {
+    if force_disable_speculation {
+        quant_self_proposer = None;
+    }
+    let num_drafts = if use_mtp
+        || use_self_speculative
+        || use_ngram_speculative
+        || quant_self_proposer.is_some()
+    {
         num_drafts.max(1)
     } else {
         0
@@ -593,6 +604,7 @@ pub fn run(
     // stream.  Keep its receipt independent so no mode transition or request
     // retirement can reuse an unordered state image.
     let mut self_spec_sync_pending = false;
+    let mut quant_self_sync_pending = false;
     // Throughput-arbitrated speculation gate. `None` unless `--mtp-gate` was
     // passed, so the default path below is exactly the pre-gate `step_mtp`
     // call. `last_gate_arm` tracks the arm the PREVIOUS step actually ran, so
@@ -1033,7 +1045,7 @@ pub fn run(
                 prefill_stream,
                 prefill_event,
                 use_mtp,
-                use_self_speculative,
+                use_self_speculative || quant_self_proposer.is_some(),
                 use_ngram_speculative,
                 think_end_token,
                 think_start_token,
@@ -1260,6 +1272,22 @@ pub fn run(
                             }
                         }
                     }
+                } else if let Some(ref mut qsv_proposer) = quant_self_proposer {
+                    dispatch_quant_self_verify_frame(
+                        &*model,
+                        &mut active,
+                        &mut cache_on_finish,
+                        qsv_proposer,
+                        &mut quant_self_sync_pending,
+                        &think_ctx,
+                        think_end_token,
+                        think_start_token,
+                        code_fence_token,
+                        tool_call_start_token,
+                        tool_call_end_token,
+                        &reflection_suppress_ids,
+                        adaptive_sampling,
+                    );
                 } else if use_mtp {
                     let thinking_step_allowed = if let Some(gate) = spec_gate.as_ref() {
                         mtp_gate::arm_allows_thinking(

@@ -347,6 +347,16 @@ impl Qwen3AttentionLayer {
                 "tq_plus_innerq",
                 "tq_plus_innerq_apply_k",
             ),
+            innerq_gl_apply_q_k: super::super::try_kernel(
+                gpu,
+                "tq_plus_innerq_apply",
+                "tq_plus_innerq_gl_apply_q_ptrs",
+            ),
+            innerq_gl_apply_k_k: super::super::try_kernel(
+                gpu,
+                "tq_plus_innerq_apply",
+                "tq_plus_innerq_gl_apply_k_ptrs",
+            ),
             paged_decode_k: match gpu.kernel(decode_mod, decode_fn) {
                 Ok(h) => h,
                 Err(_)
@@ -901,6 +911,7 @@ impl Qwen3AttentionLayer {
             fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_gemm_t_m128")?,
             fp8_fp8_gemm_t_m128_k: gpu.kernel("w4a16", "fp8_fp8_gemm_t_m128")?,
             sphere_sparse,
+            subspace_kv_kernels: super::subspace_kv::SubspaceKvKernels::try_resolve(gpu),
             fp8_calibration: if fp8_calibration_tokens > 0
                 && matches!(
                     kv_dtype,

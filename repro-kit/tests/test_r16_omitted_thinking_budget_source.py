@@ -150,9 +150,10 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
         for path, expected in [
             (
                 "crates/spark-server/src/cli.rs",
-                # cli.rs re-pinned after CLI flag updates; thinking-budget
-                # flags and measurement paths unchanged.
-                "cbd1295083254e6d406be88192e75f95f66d54e9275fb25d96f11184105ff926",
+                # cli.rs re-pinned after adding opt-in --kv-subspace-rank,
+                # --margin-refine-tau, --quant-draft-bf16-verify (+ --mtp-gate
+                # rejection); thinking-budget flags and measurement paths unchanged.
+                "7e577449c050ae2f31b01bd7fe5f9a2aba2abff03294e603c5ceeb01169288c4",
             ),
             (
                 "crates/spark-server/src/api/completions.rs",

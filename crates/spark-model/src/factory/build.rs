@@ -4,6 +4,39 @@
 //! buffers, KV cache, and (optional) DFlash drafter into a `TransformerModel`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+static KV_SUBSPACE_RANK_OVERRIDE: AtomicUsize = AtomicUsize::new(0);
+static QUANT_SELF_VERIFY_OVERRIDE: AtomicBool = AtomicBool::new(false);
+
+/// Sets whether `--quant-draft-bf16-verify` / `ATLAS_QUANT_DRAFT_BF16_VERIFY=1`
+/// is active so [`build_model`] provisions `num_drafts + 2` SSM intermediates.
+pub fn set_quant_self_verify_enabled(enabled: bool) {
+    QUANT_SELF_VERIFY_OVERRIDE.store(enabled, Ordering::Release);
+}
+
+/// Returns whether Theorem #25 quantized-draft self-verify is enabled.
+#[must_use]
+pub fn active_quant_self_verify() -> bool {
+    QUANT_SELF_VERIFY_OVERRIDE.load(Ordering::Acquire)
+}
+
+/// Sets the runtime KV subspace rank (`Theorem #17`, allowed values `{0, 4, 8, 16}`)
+/// applied by [`build_model`] when constructing `KvCacheConfig`.
+pub fn set_kv_subspace_rank(rank: usize) -> Result<()> {
+    anyhow::ensure!(
+        matches!(rank, 0 | 4 | 8 | 16),
+        "kv_subspace_rank must be one of 0, 4, 8, 16; got {rank}"
+    );
+    KV_SUBSPACE_RANK_OVERRIDE.store(rank, Ordering::Release);
+    Ok(())
+}
+
+/// Returns the active runtime KV subspace rank configured via [`set_kv_subspace_rank`].
+#[must_use]
+pub fn active_kv_subspace_rank() -> usize {
+    KV_SUBSPACE_RANK_OVERRIDE.load(Ordering::Acquire)
+}
 
 use anyhow::{Context, Result};
 use atlas_core::config::{DflashCaptureMode, ModelConfig};
@@ -36,6 +69,7 @@ use qwen4_release_mode::{
 };
 #[path = "qwen4_lmhead_bf16.rs"]
 mod qwen4_lmhead_bf16;
+pub(crate) use qwen4_lmhead_bf16::{LmHeadPeelHook, plan_lm_head_peel_chunks};
 use qwen4_lmhead_bf16::{
     LmHeadPrecision, QWEN4_LMHEAD_BF16_ENV, StoredHead, lm_head_precision_from_env,
     validate_stored_bf16_head,
@@ -1489,6 +1523,14 @@ pub fn build_model(
     } else {
         (config.num_key_value_heads, config.head_dim)
     };
+    let kv_subspace_rank = active_kv_subspace_rank();
+    spark_runtime::kv_cache_subspace::validate_subspace_rank(kv_subspace_rank, kv_dtype)?;
+    for &dt in &layer_dtypes {
+        if dt != KvCacheDtype::Bf16 {
+            spark_runtime::kv_cache_subspace::validate_subspace_rank(kv_subspace_rank, dt)?;
+        }
+    }
+    crate::layers::qwen3_attention::subspace_kv::ensure_subspace_rotation_compat(kv_subspace_rank)?;
     let kv_config = KvCacheConfig {
         block_size: kv_block_size,
         num_kv_heads: kv_num_heads,
@@ -1498,6 +1540,7 @@ pub fn build_model(
         layer_dtypes: layer_dtypes.clone(),
         layer_dims: config.kv_layer_dims.clone(),
         cache_blocks_per_seq: hss_cache_blocks_per_seq,
+        subspace_rank: kv_subspace_rank,
     };
 
     // KV-dtype gating for `--high-speed-swap`.
@@ -1894,6 +1937,12 @@ pub fn build_model(
         prefix_cache.set_paired_truncate_to_snapshot_floor(true);
     }
 
+    let lm_head_peel = qwen4_lmhead_bf16::LmHeadPeelHook::from_store(
+        store,
+        config.vocab_size,
+        config.hidden_size,
+        gpu.as_ref(),
+    )?;
     let model_state_mem_before = startup_ledger::available_device_memory_bytes();
     let model_state_receipt = startup_ledger::scope_guard("model-state-pools");
     let mut model = TransformerModel::new(
@@ -1936,6 +1985,9 @@ pub fn build_model(
         && let Some(int8_w) = int8_guard.into_inner()
     {
         model.set_lm_head_int8_block32(int8_w);
+    }
+    if let Some(peel) = lm_head_peel {
+        model.set_lm_head_peel(peel);
     }
     model.initialize_qwen4_lm_head_1bit()?;
     drop(model_state_receipt);
@@ -2885,6 +2937,7 @@ mod kv_pool_sizing_tests {
                 .collect(),
             layer_dims: Vec::new(),
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         let (desc, turbo) = format_kv_pool_dtype_summary(&cfg);
         assert!(turbo);
@@ -2991,6 +3044,7 @@ mod kv_pool_sizing_tests {
             layer_dtypes: Vec::new(),
             layer_dims: Vec::new(),
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         assert!(qwen4_qsa_fp8_shadows_apply_to_kv_config(&base));
 

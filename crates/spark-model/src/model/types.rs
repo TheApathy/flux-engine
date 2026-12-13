@@ -185,6 +185,7 @@ pub struct TransformerModel {
     /// eagerly quantized at model load when `ATLAS_LM_HEAD_INT8_BLOCK32=1`
     /// (before `QWEN4_RELEASE_*_UNUSED` frees BF16 `lm_head.weight`).
     pub(super) lm_head_int8_block32: Option<ops::Int8Block32DeviceWeight>,
+    pub(super) lm_head_peel: Option<crate::factory::LmHeadPeelHook>,
     pub(super) lm_head_nvfp4: Option<QuantizedWeight>,
     /// Transposed NVFP4 lm_head shared with the DFlash drafter propose path.
     /// Target verification uses the exact row-major family instead. Built at
@@ -617,6 +618,8 @@ pub struct TransformerModel {
     pub(super) embed_scale_kernel: KernelHandle,
     /// Optional `Looped-Qwen3.8-Flash-Next` (`ckpt_final` v3) + `LoopCD` runtime (`Issue #18`).
     pub(super) loop_runtime: Option<crate::loop_adapter::Qwen4LoopRuntime>,
+    /// Active Theorem #25 quantized-draft/exact-verify precision view (`0=unset, 1=draft, 2=verify`).
+    pub(super) quant_view_mode: std::sync::atomic::AtomicU8,
 }
 
 impl TransformerModel {

@@ -1,0 +1,56 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Modular 23-theorem quantization package for Flux Engine QTIP & Shard 1 pipelines."""
+
+from __future__ import annotations
+
+from . import (
+    admm_quant,
+    bennett_codebook,
+    bregman_softmax,
+    channel_perm,
+    dither_decorr,
+    entropy_tans,
+    gdn_nullspace_comp,
+    gl_whitening,
+    kfac_fisher,
+    kronecker_peel,
+    lattice_d4_e8,
+    lattice_polish,
+    leverage_oas,
+    procrustes_align,
+    renyi_margin,
+    reverse_water_filling,
+    ruiz_equilibration,
+    shard1_pipeline,
+    shared_centroid_moe,
+    sigma_delta,
+    spike_peeling,
+    stiefel_butterfly,
+    swiglu_balance,
+)
+
+__all__ = [
+    "admm_quant",
+    "bennett_codebook",
+    "bregman_softmax",
+    "channel_perm",
+    "dither_decorr",
+    "entropy_tans",
+    "gdn_nullspace_comp",
+    "gl_whitening",
+    "kfac_fisher",
+    "kronecker_peel",
+    "lattice_d4_e8",
+    "lattice_polish",
+    "leverage_oas",
+    "procrustes_align",
+    "renyi_margin",
+    "reverse_water_filling",
+    "ruiz_equilibration",
+    "shard1_pipeline",
+    "shared_centroid_moe",
+    "sigma_delta",
+    "spike_peeling",
+    "stiefel_butterfly",
+    "swiglu_balance",
+]

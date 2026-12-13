@@ -556,6 +556,10 @@ impl Qwen3AttentionLayer {
             && self.qsa_sparse_prefill_selected(0, num_tokens)?;
         let mut kv_written_early = false;
         if qsa_sparse {
+            super::super::subspace_kv::ensure_subspace_unsupported_route_rejected(
+                kv_cache.subspace_pool_ptrs(self.attn_layer_idx).is_some(),
+                "QSA sparse prefill",
+            )?;
             let write_start = kv_write_start;
             let write_count = num_tokens.saturating_sub(write_start);
             if write_count > 0 {

@@ -385,6 +385,120 @@ impl AutoEmaticLayerTracker {
     }
 }
 
+/// Environment variable configuring logit-margin-gated dynamic BF16 LM-head
+/// refinement (`tau >= 0.0`, Theorem #24).
+///
+/// Unset or empty disables margin gating (default OFF: every Pass-2 candidate
+/// undergoes full BF16 refinement).
+pub const MARGIN_SPINE_REFINE_TAU_ENV: &str = "ATLAS_MARGIN_SPINE_REFINE_TAU";
+
+/// Error returned when parsing or constructing [`MarginRefineConfig`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MarginRefineError {
+    /// Environment value is not valid UTF-8.
+    NonUtf8,
+    /// Value is not a valid finite float.
+    InvalidFloat(String),
+    /// Threshold `tau` is negative, NaN, or infinite.
+    ThresholdOutOfRange(String),
+}
+
+impl fmt::Display for MarginRefineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonUtf8 => {
+                write!(f, "{MARGIN_SPINE_REFINE_TAU_ENV} must contain valid UTF-8")
+            }
+            Self::InvalidFloat(raw) => {
+                write!(
+                    f,
+                    "{MARGIN_SPINE_REFINE_TAU_ENV} must be a finite float, got {raw:?}"
+                )
+            }
+            Self::ThresholdOutOfRange(raw) => {
+                write!(
+                    f,
+                    "{MARGIN_SPINE_REFINE_TAU_ENV} must be finite and >= 0.0, got {raw}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for MarginRefineError {}
+
+/// Validated configuration for Theorem #24 logit-margin-gated BF16 LM-head
+/// Pass-2 refinement (`qwen4_lm_head_1bit`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarginRefineConfig {
+    tau: f32,
+}
+
+impl MarginRefineConfig {
+    /// Construct a margin-refine gate with finite non-negative threshold `tau`.
+    ///
+    /// # Errors
+    /// Returns [`MarginRefineError::ThresholdOutOfRange`] if `tau` is NaN,
+    /// infinite, or negative.
+    pub fn try_new(tau: f32) -> Result<Self, MarginRefineError> {
+        if !tau.is_finite() || tau < 0.0 {
+            return Err(MarginRefineError::ThresholdOutOfRange(tau.to_string()));
+        }
+        Ok(Self { tau })
+    }
+
+    /// Parse `ATLAS_MARGIN_SPINE_REFINE_TAU` from the process environment.
+    ///
+    /// Returns `Ok(None)` when unset or empty (default OFF).
+    ///
+    /// # Errors
+    /// Fails closed on non-UTF-8, non-numeric, NaN, infinite, or negative values.
+    pub fn from_env() -> Result<Option<Self>, MarginRefineError> {
+        let raw = std::env::var_os(MARGIN_SPINE_REFINE_TAU_ENV);
+        Self::parse_os(raw.as_deref())
+    }
+
+    /// Parse an optional OS string (used by [`Self::from_env`] and tests).
+    ///
+    /// # Errors
+    /// Fails closed on non-UTF-8, invalid floats, or negative/non-finite `tau`.
+    pub fn parse_os(raw: Option<&std::ffi::OsStr>) -> Result<Option<Self>, MarginRefineError> {
+        let Some(os_val) = raw else {
+            return Ok(None);
+        };
+        let utf8 = os_val.to_str().ok_or(MarginRefineError::NonUtf8)?;
+        Self::parse_optional(Some(utf8))
+    }
+
+    /// Parse an optional string value.
+    ///
+    /// # Errors
+    /// Fails closed on invalid floats or negative/non-finite `tau`.
+    pub fn parse_optional(raw: Option<&str>) -> Result<Option<Self>, MarginRefineError> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(None);
+        };
+        let parsed: f32 = trimmed
+            .parse()
+            .map_err(|_| MarginRefineError::InvalidFloat(trimmed.to_owned()))?;
+        Self::try_new(parsed).map(Some)
+    }
+
+    /// Configured logit-margin threshold `tau >= 0.0`.
+    #[must_use]
+    pub const fn tau(self) -> f32 {
+        self.tau
+    }
+
+    /// Returns `true` iff Pass-1 top-2 logits `(z1, z2)` are both finite and
+    /// satisfy `(z1 - z2) >= tau`, permitting Pass-2 BF16 refinement to skip
+    /// this row. Non-finite inputs fail closed to `false` (refine required).
+    #[must_use]
+    pub fn should_skip_bf16_refine(self, z1: f32, z2: f32) -> bool {
+        z1.is_finite() && z2.is_finite() && (z1 - z2) >= self.tau
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -523,5 +637,37 @@ mod tests {
             AutoEmaticGateConfig::parse_os(Some(bad)),
             Err(AutoEmaticGateError::NonUtf8)
         );
+        assert_eq!(
+            MarginRefineConfig::parse_os(Some(bad)),
+            Err(MarginRefineError::NonUtf8)
+        );
+    }
+
+    #[test]
+    fn margin_refine_config_parses_monotonically_and_fails_closed() {
+        assert_eq!(MarginRefineConfig::parse_optional(None).unwrap(), None);
+        assert_eq!(
+            MarginRefineConfig::parse_optional(Some("  ")).unwrap(),
+            None
+        );
+
+        let cfg = MarginRefineConfig::parse_optional(Some("2.5"))
+            .unwrap()
+            .expect("valid tau");
+        assert!((cfg.tau() - 2.5).abs() < 1e-6);
+        assert!(cfg.should_skip_bf16_refine(10.0, 7.5));
+        assert!(cfg.should_skip_bf16_refine(10.0, 5.0));
+        assert!(!cfg.should_skip_bf16_refine(10.0, 7.6));
+        // Non-finite logits must fail closed (do not skip refine).
+        assert!(!cfg.should_skip_bf16_refine(f32::NAN, 0.0));
+        assert!(!cfg.should_skip_bf16_refine(10.0, f32::NAN));
+        assert!(!cfg.should_skip_bf16_refine(f32::INFINITY, 0.0));
+        assert!(!cfg.should_skip_bf16_refine(0.0, f32::NEG_INFINITY));
+
+        assert!(MarginRefineConfig::parse_optional(Some("0.0")).is_ok());
+        assert!(MarginRefineConfig::parse_optional(Some("-0.1")).is_err());
+        assert!(MarginRefineConfig::parse_optional(Some("NaN")).is_err());
+        assert!(MarginRefineConfig::parse_optional(Some("inf")).is_err());
+        assert!(MarginRefineConfig::parse_optional(Some("bad")).is_err());
     }
 }

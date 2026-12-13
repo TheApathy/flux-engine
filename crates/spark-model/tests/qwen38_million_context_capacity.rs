@@ -45,6 +45,7 @@ fn synthetic_1048576_boundary_fits_index_widths() {
         layer_dtypes: Vec::new(),
         layer_dims: Vec::new(),
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     let nvfp4_bytes_per_side_block = u64::try_from(kv_config.block_bytes_for_layer(0)).unwrap();
     assert_eq!(nvfp4_bytes_per_side_block, 9_216);

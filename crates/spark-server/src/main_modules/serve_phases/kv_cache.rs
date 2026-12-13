@@ -757,6 +757,7 @@ pub(crate) struct KvCacheConfig {
     pub(crate) kv_dtype: spark_runtime::kv_cache::KvCacheDtype,
     pub(crate) layer_dtypes: Vec<spark_runtime::kv_cache::KvCacheDtype>,
     pub(crate) hss_cache_blocks_per_seq: Option<u32>,
+    pub(crate) subspace_rank: usize,
 }
 
 pub(crate) fn resolve_kv_cache_config(
@@ -940,10 +941,18 @@ pub(crate) fn resolve_kv_cache_config(
     } else {
         None
     };
+    let subspace_rank = args.kv_subspace_rank;
+    spark_runtime::kv_cache_subspace::validate_subspace_rank(subspace_rank, kv_dtype)?;
+    for &dt in &layer_dtypes {
+        if dt != spark_runtime::kv_cache::KvCacheDtype::Bf16 {
+            spark_runtime::kv_cache_subspace::validate_subspace_rank(subspace_rank, dt)?;
+        }
+    }
     Ok(KvCacheConfig {
         effective_kv_dtype_str,
         kv_dtype,
         layer_dtypes,
         hss_cache_blocks_per_seq,
+        subspace_rank,
     })
 }

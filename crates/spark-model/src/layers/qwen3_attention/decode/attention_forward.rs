@@ -966,27 +966,11 @@ impl Qwen3AttentionLayer {
         };
 
         spark_runtime::cublaslt::stage_timer::mark("qsa", stream);
-        // Turbo KV cache: apply WHT(Q) and post-WHT InnerQ `scale_inv` before paged
-        // decode when K is stored in a rotated Turbo format (including Turbo2).
-        // Both are bypassed when `TQ_PLUS_WEIGHT_ROTATION=1`.
-        self.apply_turbo_q_wht_and_innerq(ctx.gpu, q_out, nq, hd, stream)?;
 
         let attn_out = defer_oproj_out.unwrap_or_else(|| ctx.buffers.attn_output());
         let inv_sqrt_d = self.effective_attn_scale(hd);
 
         // --high-speed-swap dispatch (Phase 6.2.c — proper).
-        // Routes attention through the orchestrator's tile-streaming kernel
-        // when engaged for this layer. Engagement requires:
-        //   • `--high-speed-swap` + `--high-speed-swap-cache-blocks-per-seq`
-        //     CLI flags (PagedKvCache::config().cache_blocks_per_seq.is_some()).
-        //   • The thread-local orchestrator was installed by the scheduler.
-        //   • The layer's KV dtype is one of {BF16, FP8, NVFP4, Turbo3/4/8}
-        //     (every supported quant has a host-side dequant path that
-        //     produces BF16 for the orchestrator's tiled-attention kernel).
-        // For Turbo: WHT(Q) was applied just above (line 1542) and iWHT(out)
-        // is applied just below (line 1669); the cache holds WHT(K)/WHT(V)
-        // so the streaming kernel sees a self-consistent WHT-domain attention
-        // and the bookend kernels recover real-V.
         let use_orchestrator = self.high_speed_swap_engaged(kv_cache);
         anyhow::ensure!(
             device_row.is_none() || !use_orchestrator,
@@ -1011,6 +995,11 @@ impl Qwen3AttentionLayer {
             dispatch_route,
             crate::layers::qwen4_qsa::VerifyRowAttentionRoute::HighSpeedSwap
         ) {
+            super::super::subspace_kv::ensure_subspace_unsupported_route_rejected(
+                kv_cache.subspace_pool_ptrs(self.attn_layer_idx).is_some(),
+                "decode HighSpeedSwap",
+            )?;
+            self.apply_turbo_q_wht_and_innerq(ctx.gpu, q_out, nq, hd, stream)?;
             // Phase 6.3: per-layer K/V offload to disk. The alloc-time
             // helper (`ensure_blocks_through_decode`) already grew
             // `disk_block_ids` and may have already slid the window for
@@ -1053,12 +1042,28 @@ impl Qwen3AttentionLayer {
                 )?;
             }
         } else {
-            let needs_iwht = self.needs_turbo_out_iwht(hd);
+            let subspace_dense_paged =
+                matches!(
+                    dispatch_route,
+                    crate::layers::qwen4_qsa::VerifyRowAttentionRoute::DensePaged
+                ) && kv_cache.subspace_pool_ptrs(self.attn_layer_idx).is_some();
+            if !subspace_dense_paged {
+                // Turbo KV cache: apply WHT(Q) and post-WHT InnerQ `scale_inv`
+                // before paged decode when K is stored in a rotated Turbo
+                // format. Bypassed when subspace paged decode handles WHT/IWHT
+                // inline in the original domain.
+                self.apply_turbo_q_wht_and_innerq(ctx.gpu, q_out, nq, hd, stream)?;
+            }
+            let needs_iwht = !subspace_dense_paged && self.needs_turbo_out_iwht(hd);
             let gate_opt = (self.gated && !needs_iwht).then(|| q_out.offset(q_dim as usize * 2));
             let gate_fused = if matches!(
                 dispatch_route,
                 crate::layers::qwen4_qsa::VerifyRowAttentionRoute::SparseQsa
             ) {
+                super::super::subspace_kv::ensure_subspace_unsupported_route_rejected(
+                    kv_cache.subspace_pool_ptrs(self.attn_layer_idx).is_some(),
+                    "decode SparseQsa",
+                )?;
                 // Only Qwen4 switches to sparse attention at 2048. Without the
                 // model check every other model's host-route decode past 2048
                 // (e.g. Qwen3.8's DFlash bootstrap decode after a long prompt)

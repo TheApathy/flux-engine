@@ -2085,8 +2085,11 @@ PROFILE_MEASUREMENT_CONTRACT = {
     # completions timing and CLI measurement flags are unchanged.
     # re-pinned after adding opt-in --prefix-cache-dir (FLUX_PREFIX_CACHE_DIR);
     # completions timing and CLI measurement flags are unchanged.
+    # re-pinned after adding opt-in --kv-subspace-rank, --margin-refine-tau,
+    # --quant-draft-bf16-verify (+ --mtp-gate rejection); CLI measurement flags
+    # are unchanged.
     "completions_source_sha256": "bc91e870cf4124ec0c6496d4a9019766fb637a452a958355ac04e2fba4cab54e",
-    "cli_source_sha256": "cbd1295083254e6d406be88192e75f95f66d54e9275fb25d96f11184105ff926",
+    "cli_source_sha256": "7e577449c050ae2f31b01bd7fe5f9a2aba2abff03294e603c5ceeb01169288c4",
 }
 PROFILE_PROVENANCE_KEYS = (
     "source_revision",

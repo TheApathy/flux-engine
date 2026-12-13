@@ -33,6 +33,30 @@ impl Qwen3AttentionLayer {
         stream: u64,
         graph_capture: bool,
     ) -> Result<()> {
+        if let Some((sub_k_pool, sub_v_pool, sub_u_k, sub_u_v, _sub_rank)) =
+            kv_cache.subspace_pool_ptrs(self.attn_layer_idx)
+        {
+            super::super::subspace_kv::project_kv_subspace(
+                self,
+                gpu,
+                k,
+                v,
+                sub_k_pool,
+                sub_v_pool,
+                sub_u_k,
+                sub_u_v,
+                slot,
+                num_tokens,
+                num_kv_heads,
+                head_dim,
+                block_size,
+                key_stride,
+                value_stride,
+                kv_cache.subspace_rank(),
+                graph_capture,
+                stream,
+            )?;
+        }
         match self.kv_dtype {
             KvCacheDtype::Nvfp4 => {
                 if let Some((bitfp4_k, flags)) = self.active_bitfp4_kv(head_dim, block_size) {
@@ -100,6 +124,17 @@ impl Qwen3AttentionLayer {
                 {
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
+                    #[cfg(feature = "cuda")]
+                    if let Some(gl) = super::super::INNERQ_GL.get() {
+                        gl.launch_apply_k(
+                            gpu,
+                            self.innerq_gl_apply_k_k,
+                            k,
+                            total_heads,
+                            head_dim,
+                            stream,
+                        )?;
+                    }
                     KernelLaunch::new(gpu, self.wht_bf16_k)
                         .grid([total_heads, 1, 1])
                         .block([32, 1, 1])
@@ -285,6 +320,17 @@ impl Qwen3AttentionLayer {
                 {
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
+                    #[cfg(feature = "cuda")]
+                    if let Some(gl) = super::super::INNERQ_GL.get() {
+                        gl.launch_apply_k(
+                            gpu,
+                            self.innerq_gl_apply_k_k,
+                            k,
+                            total_heads,
+                            head_dim,
+                            stream,
+                        )?;
+                    }
                     KernelLaunch::new(gpu, self.wht_bf16_k)
                         .grid([total_heads, 1, 1])
                         .block([32, 1, 1])

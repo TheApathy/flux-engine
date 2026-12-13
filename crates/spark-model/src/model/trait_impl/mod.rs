@@ -483,6 +483,67 @@ impl Model for TransformerModel {
     fn free_sequence(&self, seq: &mut SequenceState) -> Result<()> {
         self.free_owned_sequence(seq)
     }
+    fn quant_self_verify_residency(
+        &self,
+    ) -> Option<crate::speculative_quant_verify::DualViewResidency> {
+        let mut qtip_draft_bytes = 0usize;
+        let mut verify_resident_bytes = 0usize;
+        let mut standalone_prefill = false;
+        let mut found_qtip = false;
+        for layer in &self.layers {
+            if let Some(res) = layer.quant_self_verify_residency(&self.config) {
+                match res {
+                    crate::speculative_quant_verify::DualViewResidency::DualPlaneNvfp4 {
+                        weight_bytes,
+                    } => {
+                        return Some(
+                            crate::speculative_quant_verify::DualViewResidency::DualPlaneNvfp4 {
+                                weight_bytes,
+                            },
+                        );
+                    }
+                    crate::speculative_quant_verify::DualViewResidency::QtipWithResidentVerify {
+                        qtip_draft_bytes: q_b,
+                        verify_resident_bytes: v_b,
+                        standalone_prefill: sp,
+                    } => {
+                        found_qtip = true;
+                        qtip_draft_bytes = qtip_draft_bytes.saturating_add(q_b);
+                        verify_resident_bytes = verify_resident_bytes.saturating_add(v_b);
+                        standalone_prefill |= sp;
+                    }
+                }
+            }
+        }
+        found_qtip.then_some(
+            crate::speculative_quant_verify::DualViewResidency::QtipWithResidentVerify {
+                qtip_draft_bytes,
+                verify_resident_bytes,
+                standalone_prefill,
+            },
+        )
+    }
+    fn gpu_free_memory_bytes(&self) -> Result<usize> {
+        self.gpu.free_memory()
+    }
+    fn set_quant_view_mode(&self, mode: crate::speculative_quant_verify::QuantViewMode) {
+        let code = match mode {
+            crate::speculative_quant_verify::QuantViewMode::DraftFastQuant => 1,
+            crate::speculative_quant_verify::QuantViewMode::VerifyExactDense => 2,
+        };
+        self.quant_view_mode
+            .store(code, std::sync::atomic::Ordering::Release);
+    }
+    fn quant_view_mode(&self) -> Option<crate::speculative_quant_verify::QuantViewMode> {
+        match self
+            .quant_view_mode
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            1 => Some(crate::speculative_quant_verify::QuantViewMode::DraftFastQuant),
+            2 => Some(crate::speculative_quant_verify::QuantViewMode::VerifyExactDense),
+            _ => None,
+        }
+    }
     fn qwen4_target_state_receipt(
         &self,
         seq: &SequenceState,

@@ -48,7 +48,13 @@ RETIRED = "RETIRED"
 
 MAX_TOKENS = 4
 MIN_RUNWAY = 2  # for MAX_TOKENS=4: min(4//2, 256) = 2 -> forced </think> at emitted == 2
-QROW_STRIDE = 8  # Wave-15 slot-isolated q_row span: [slot * 8, slot * 8 + 8)
+MAX_GAMMA = 15  # Theorem #25: speculative draft horizon gamma <= 15 (M = gamma + 1 <= 16)
+QROW_STRIDE = 16  # Slot-isolated q_row span for gamma <= 15 / M <= 16: [slot * 16, slot * 16 + 16)
+MAX_SLOTS = 64
+REJECTION_Q_ROW_CAP = MAX_SLOTS * QROW_STRIDE  # 1024 (matches device_topk::REJECTION_Q_ROW_CAP)
+
+VIEW_NONE = "NONE"
+VIEW_DRAFT_FAST_QUANT = "DRAFT_FAST_QUANT"
 
 
 @dataclass(frozen=True)
@@ -60,6 +66,7 @@ class StreamState:
     pending_drafts: bool
     draft_spliced: bool
     pending_q_row_base: int
+    draft_view: str
     in_think: bool
     in_fence: bool
     emitted: int
@@ -70,6 +77,7 @@ class StreamState:
 @dataclass(frozen=True)
 class SystemState:
     spec_enabled: bool
+    quant_verify_mode: bool
     s0: StreamState
     s1: StreamState
     last_action: str
@@ -81,11 +89,24 @@ def can_batch_mixed_step(spec_enabled: bool, prefilling_count: int, active_count
 
 
 def check_invariants(st: SystemState) -> None:
+    if QROW_STRIDE < MAX_GAMMA + 1:
+        raise AssertionError(
+            f"Inv_QuantDraftVerifyM16Safety violated (QROW_STRIDE={QROW_STRIDE} < MAX_GAMMA+1={MAX_GAMMA + 1})"
+        )
+    if MAX_SLOTS * QROW_STRIDE > REJECTION_Q_ROW_CAP:
+        raise AssertionError(
+            f"Inv_NoPendingQRowClobber violated (MAX_SLOTS*QROW_STRIDE={MAX_SLOTS * QROW_STRIDE} > REJECTION_Q_ROW_CAP={REJECTION_Q_ROW_CAP})"
+        )
+
     streams = (st.s0, st.s1)
     # Invariant 1: mixed_forward_batch never executes when spec_enabled or pending_drafts exist
     if st.last_action == "mixed_forward_batch":
-        if st.spec_enabled or any(s.pending_drafts for s in streams if s.phase == ACTIVE):
+        if st.spec_enabled or st.quant_verify_mode or any(s.pending_drafts for s in streams if s.phase == ACTIVE):
             raise AssertionError(f"Inv_NoMixedBatchUnderSpec violated in {st}")
+
+    # Invariant 9 (mode part): Inv_QuantDraftVerifyM16Safety — quant_verify_mode implies spec_enabled
+    if st.quant_verify_mode and not st.spec_enabled:
+        raise AssertionError(f"Inv_QuantDraftVerifyM16Safety violated (quant_verify without spec_enabled): {st}")
 
     # Invariant 6 (state part): Inv_NoPendingQRowClobber — slot-isolated q_row ranges are
     # pairwise disjoint across concurrent streams and strictly tied to active `pending_drafts`.
@@ -112,7 +133,11 @@ def check_invariants(st: SystemState) -> None:
 
         # Invariant 6 (per-stream ownership part): Inv_NoPendingQRowClobber
         expected_q_base = slot_id * QROW_STRIDE if (s.pending_drafts and not s.draft_spliced) else -1
-        if s.pending_q_row_base != expected_q_base or (s.pending_drafts and s.phase != ACTIVE):
+        if (
+            s.pending_q_row_base != expected_q_base
+            or (s.pending_drafts and s.phase != ACTIVE)
+            or (s.pending_q_row_base >= 0 and s.pending_q_row_base + QROW_STRIDE > REJECTION_Q_ROW_CAP)
+        ):
             raise AssertionError(f"Inv_NoPendingQRowClobber violated (bad q_row ownership!): {st}")
 
         # Invariant 7 (state part): Inv_SpecGreedyFenceRunwayRespected
@@ -126,6 +151,11 @@ def check_invariants(st: SystemState) -> None:
             raise AssertionError(
                 f"Inv_SplicedDraftNeverReadsStaleQRow violated (spliced draft kept stale q_row!): {st}"
             )
+
+        # Invariant 9 (per-stream view part): Inv_QuantDraftVerifyM16Safety
+        expected_view = VIEW_DRAFT_FAST_QUANT if (st.quant_verify_mode and s.pending_drafts) else VIEW_NONE
+        if s.draft_view != expected_view:
+            raise AssertionError(f"Inv_QuantDraftVerifyM16Safety violated (bad draft_view!): {st}")
 
 
 def check_transition_invariants(prev: SystemState, nxt: SystemState) -> None:
@@ -179,7 +209,7 @@ def check_transition_invariants(prev: SystemState, nxt: SystemState) -> None:
             and prev_s.phase == ACTIVE
             and prev_s.in_think
             and prev_s.emitted >= (MAX_TOKENS - MIN_RUNWAY)
-            and act.startswith(("spec_greedy_verify", "spec_qrow_verify", "emit_", "inject_think_end"))
+            and act.startswith(("spec_greedy_verify", "spec_qrow_verify", "quant_verify_m16", "emit_", "inject_think_end"))
             and nxt_s.in_think
         ):
             raise AssertionError(
@@ -202,6 +232,7 @@ def check_transition_invariants(prev: SystemState, nxt: SystemState) -> None:
                 nxt_s.pending_drafts
                 or nxt_s.draft_spliced
                 or nxt_s.pending_q_row_base != -1
+                or nxt_s.draft_view != VIEW_NONE
                 or nxt_peer != prev_peer
             ):
                 raise AssertionError(
@@ -219,9 +250,26 @@ def check_transition_invariants(prev: SystemState, nxt: SystemState) -> None:
                 raise AssertionError(
                     f"Inv_SplicedDraftNeverReadsStaleQRow violated on {nxt.last_action}: prev={prev} nxt={nxt}"
                 )
+        elif act == "quant_verify_m16":
+            if (
+                not prev.quant_verify_mode
+                or not prev_s.pending_drafts
+                or prev_s.draft_spliced
+                or prev_s.pending_q_row_base != slot_id * QROW_STRIDE
+                or prev_s.draft_view != VIEW_DRAFT_FAST_QUANT
+                or nxt_s.pending_drafts
+                or nxt_s.draft_spliced
+                or nxt_s.pending_q_row_base != -1
+                or nxt_s.draft_view != VIEW_NONE
+            ):
+                raise AssertionError(
+                    f"Inv_QuantDraftVerifyM16Safety violated on {nxt.last_action}: prev={prev} nxt={nxt}"
+                )
 
 
-def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list[tuple[str, StreamState]]:
+def step_single_stream(
+    s: StreamState, slot_id: int, spec_enabled: bool, quant_verify_mode: bool
+) -> list[tuple[str, StreamState]]:
     out: list[tuple[str, StreamState]] = []
     if s.phase == IDLE:
         # Admit with divergent multi-rank resident snapshots (e.g., (2, 1) or (1, 0))
@@ -237,6 +285,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                         pending_drafts=False,
                         draft_spliced=False,
                         pending_q_row_base=-1,
+                        draft_view=VIEW_NONE,
                         in_think=True,
                         in_fence=False,
                         emitted=0,
@@ -264,6 +313,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                             "pending_drafts": False,
                             "draft_spliced": False,
                             "pending_q_row_base": -1,
+                            "draft_view": VIEW_NONE,
                             "slot_allocated": False,
                             "streams_drained": True,
                         }
@@ -282,6 +332,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                             "pending_drafts": False,
                             "draft_spliced": False,
                             "pending_q_row_base": -1,
+                            "draft_view": VIEW_NONE,
                         }
                     ),
                 )
@@ -298,6 +349,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                             "pending_drafts": False,
                             "draft_spliced": False,
                             "pending_q_row_base": -1,
+                            "draft_view": VIEW_NONE,
                             "slot_allocated": False,
                             "streams_drained": True,
                         }
@@ -316,6 +368,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                 "pending_drafts": True,
                                 "draft_spliced": False,
                                 "pending_q_row_base": slot_id * QROW_STRIDE,
+                                "draft_view": VIEW_DRAFT_FAST_QUANT if quant_verify_mode else VIEW_NONE,
                             }
                         ),
                     )
@@ -344,6 +397,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                 "pending_drafts": False,
                                 "draft_spliced": False,
                                 "pending_q_row_base": -1,
+                                "draft_view": VIEW_NONE,
                             }
                         ),
                     )
@@ -352,8 +406,64 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
             # Decode / verify emit step with fence-deferred </think> + hard runway override
             runway_override = s.emitted >= (MAX_TOKENS - MIN_RUNWAY)
 
+            # Theorem #25: Fast-quant draft (`DraftFastQuant`) + batched M <= 16 (gamma <= 15)
+            # exact-dense verify (`VerifyExactDense`) with `QROW_STRIDE = 16`.
+            if quant_verify_mode and s.pending_drafts and s.pending_q_row_base >= 0:
+                if s.in_think:
+                    if not runway_override:
+                        out.append(
+                            (
+                                "quant_verify_m16",
+                                StreamState(
+                                    **{
+                                        **s.__dict__,
+                                        "in_fence": not s.in_fence,
+                                        "emitted": s.emitted + 1,
+                                        "pending_drafts": False,
+                                        "draft_spliced": False,
+                                        "pending_q_row_base": -1,
+                                        "draft_view": VIEW_NONE,
+                                    }
+                                ),
+                            )
+                        )
+                    if (not s.in_fence) or runway_override:
+                        out.append(
+                            (
+                                "quant_verify_m16",
+                                StreamState(
+                                    **{
+                                        **s.__dict__,
+                                        "in_think": False,
+                                        "in_fence": False,
+                                        "emitted": s.emitted + 1,
+                                        "pending_drafts": False,
+                                        "draft_spliced": False,
+                                        "pending_q_row_base": -1,
+                                        "draft_view": VIEW_NONE,
+                                    }
+                                ),
+                            )
+                        )
+                else:
+                    out.append(
+                        (
+                            "quant_verify_m16",
+                            StreamState(
+                                **{
+                                    **s.__dict__,
+                                    "emitted": min(MAX_TOKENS, s.emitted + 2),
+                                    "pending_drafts": False,
+                                    "draft_spliced": False,
+                                    "pending_q_row_base": -1,
+                                    "draft_view": VIEW_NONE,
+                                }
+                            ),
+                        )
+                    )
+
             # Wave-15 GPU q_row maximal-coupling verify: enabled ONLY when PendingGpuRejectionQ is valid (unspliced!)
-            if spec_enabled and s.pending_drafts and s.pending_q_row_base >= 0:
+            if spec_enabled and (not quant_verify_mode) and s.pending_drafts and s.pending_q_row_base >= 0:
                 if s.in_think:
                     if not runway_override:
                         out.append(
@@ -367,6 +477,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                         "pending_drafts": False,
                                         "draft_spliced": False,
                                         "pending_q_row_base": -1,
+                                        "draft_view": VIEW_NONE,
                                     }
                                 ),
                             )
@@ -384,6 +495,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                         "pending_drafts": False,
                                         "draft_spliced": False,
                                         "pending_q_row_base": -1,
+                                        "draft_view": VIEW_NONE,
                                     }
                                 ),
                             )
@@ -399,6 +511,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                     "pending_drafts": False,
                                     "draft_spliced": False,
                                     "pending_q_row_base": -1,
+                                    "draft_view": VIEW_NONE,
                                 }
                             ),
                         )
@@ -420,6 +533,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                         "pending_drafts": False,
                                         "draft_spliced": False,
                                         "pending_q_row_base": -1,
+                                        "draft_view": VIEW_NONE,
                                     }
                                 ),
                             )
@@ -437,6 +551,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                         "pending_drafts": False,
                                         "draft_spliced": False,
                                         "pending_q_row_base": -1,
+                                        "draft_view": VIEW_NONE,
                                     }
                                 ),
                             )
@@ -452,6 +567,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                     "pending_drafts": False,
                                     "draft_spliced": False,
                                     "pending_q_row_base": -1,
+                                    "draft_view": VIEW_NONE,
                                 }
                             ),
                         )
@@ -471,6 +587,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                     "pending_drafts": False,
                                     "draft_spliced": False,
                                     "pending_q_row_base": -1,
+                                    "draft_view": VIEW_NONE,
                                 }
                             ),
                         )
@@ -489,6 +606,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                     "pending_drafts": False,
                                     "draft_spliced": False,
                                     "pending_q_row_base": -1,
+                                    "draft_view": VIEW_NONE,
                                 }
                             ),
                         )
@@ -504,6 +622,7 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
                                 "pending_drafts": False,
                                 "draft_spliced": False,
                                 "pending_q_row_base": -1,
+                                "draft_view": VIEW_NONE,
                             }
                         ),
                     )
@@ -518,10 +637,10 @@ def step_single_stream(s: StreamState, slot_id: int, spec_enabled: bool) -> list
 
 def next_states(st: SystemState) -> list[SystemState]:
     succ: list[SystemState] = []
-    for act, s0_next in step_single_stream(st.s0, 0, st.spec_enabled):
-        succ.append(SystemState(st.spec_enabled, s0_next, st.s1, f"s0:{act}"))
-    for act, s1_next in step_single_stream(st.s1, 1, st.spec_enabled):
-        succ.append(SystemState(st.spec_enabled, st.s0, s1_next, f"s1:{act}"))
+    for act, s0_next in step_single_stream(st.s0, 0, st.spec_enabled, st.quant_verify_mode):
+        succ.append(SystemState(st.spec_enabled, st.quant_verify_mode, s0_next, st.s1, f"s0:{act}"))
+    for act, s1_next in step_single_stream(st.s1, 1, st.spec_enabled, st.quant_verify_mode):
+        succ.append(SystemState(st.spec_enabled, st.quant_verify_mode, st.s0, s1_next, f"s1:{act}"))
 
     # Scheduler-level mixed_forward_batch check (with 2 prefilling + >=1 active generalized check)
     pref_cnt = sum(1 for s in (st.s0, st.s1) if s.phase == PREFILLING)
@@ -542,7 +661,7 @@ def next_states(st: SystemState) -> list[SystemState]:
             if st.s1.phase == ACTIVE
             else st.s1
         )
-        succ.append(SystemState(st.spec_enabled, s0_n, s1_n, "mixed_forward_batch"))
+        succ.append(SystemState(st.spec_enabled, st.quant_verify_mode, s0_n, s1_n, "mixed_forward_batch"))
     return succ
 
 
@@ -559,6 +678,7 @@ def verify_tla_state_space() -> dict[str, int | str | list[str]]:
         pending_drafts=False,
         draft_spliced=False,
         pending_q_row_base=-1,
+        draft_view=VIEW_NONE,
         in_think=False,
         in_fence=False,
         emitted=0,
@@ -566,8 +686,9 @@ def verify_tla_state_space() -> dict[str, int | str | list[str]]:
         streams_drained=True,
     )
     init_states = [
-        SystemState(spec_enabled=False, s0=idle_stream, s1=idle_stream, last_action="init"),
-        SystemState(spec_enabled=True, s0=idle_stream, s1=idle_stream, last_action="init"),
+        SystemState(spec_enabled=False, quant_verify_mode=False, s0=idle_stream, s1=idle_stream, last_action="init"),
+        SystemState(spec_enabled=True, quant_verify_mode=False, s0=idle_stream, s1=idle_stream, last_action="init"),
+        SystemState(spec_enabled=True, quant_verify_mode=True, s0=idle_stream, s1=idle_stream, last_action="init"),
     ]
 
     visited: set[SystemState] = set(init_states)
@@ -607,6 +728,7 @@ def verify_tla_state_space() -> dict[str, int | str | list[str]]:
             "Inv_NoPendingQRowClobber",
             "Inv_SpecGreedyFenceRunwayRespected",
             "Inv_SplicedDraftNeverReadsStaleQRow",
+            "Inv_QuantDraftVerifyM16Safety",
         ],
     }
 

@@ -196,6 +196,7 @@ fn build_hybrid_fixture(qwen4_qsa_mode: bool, enable_l1_cache: bool) -> Syntheti
         layer_dtypes: vec![KvCacheDtype::Nvfp4, KvCacheDtype::Bf16],
         layer_dims: Vec::new(),
         cache_blocks_per_seq: None,
+        subspace_rank: 0,
     };
     let kv_cache = PagedKvCache::new(kv_cfg, num_kv_blocks, gpu.as_ref()).unwrap();
 

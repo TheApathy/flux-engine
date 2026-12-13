@@ -16,7 +16,7 @@ impl MoeLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        if self.has_fq4_routed() || self.has_qtip_routed() {
+        if self.has_fq4_routed() || self.qtip_routed_for_active_view().is_some() {
             return self.forward_prefill(input, num_tokens, ctx, stream);
         }
         anyhow::ensure!(

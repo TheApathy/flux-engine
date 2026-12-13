@@ -51,6 +51,14 @@ pub trait TransformerLayer: Send + Sync {
         None
     }
 
+    /// Per-layer Theorem #25 dual-view residency metadata (if QTIP/DualPlane weights are attached).
+    fn quant_self_verify_residency(
+        &self,
+        _config: &ModelConfig,
+    ) -> Option<crate::speculative_quant_verify::DualViewResidency> {
+        None
+    }
+
     /// Expert-major prefill (`ATLAS_QWEN4_PREFILL_MOE_EXPERT_MAJOR`): run this layer's MoE
     /// sublayer (MLP hyperconnection prepare, routed+shared experts, inject) over `rows` rows
     /// whose mixer already ran slice by slice. Default: unsupported.

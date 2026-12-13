@@ -122,6 +122,7 @@ impl Qwen4MtpHead {
             layer_dtypes: vec![],
             layer_dims: vec![],
             cache_blocks_per_seq: None,
+            subspace_rank: 0,
         };
         let num_blocks = crate::factory::kv_pool::mtp_kv_pool_blocks(
             max_seq_len,

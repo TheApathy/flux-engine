@@ -13,10 +13,18 @@
 //! routes this factory can see; n-gram drafting and batch width are decided
 //! outside it and are not covered here.
 
-use anyhow::{Result, bail, ensure};
-use spark_runtime::weights::WeightDtype;
+use anyhow::{Context, Result, bail, ensure};
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
+use spark_runtime::weights::{WeightDtype, WeightStore};
 
 pub(crate) const QWEN4_LMHEAD_BF16_ENV: &str = "ATLAS_QWEN4_LMHEAD_BF16";
+/// Optional EYM spectral spike tensors (`Theorem #2`) on LM head.
+pub(crate) const LM_HEAD_SPIKE_U: &str = "lm_head.spike_u";
+pub(crate) const LM_HEAD_SPIKE_VT: &str = "lm_head.spike_vt";
+/// Optional Kronecker peel correction tensors (`Theorem #19`) on LM head.
+pub(crate) const LM_HEAD_KRON_A: &str = "lm_head.kron_a";
+pub(crate) const LM_HEAD_KRON_B: &str = "lm_head.kron_b";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LmHeadPrecision {
@@ -205,6 +213,236 @@ pub(crate) fn lm_head_precision_from_env(
     decide_lm_head_precision(selected, inputs)
 }
 
+/// Optional EYM spectral spike (`Theorem #2`) and Kronecker peel (`Theorem #19`)
+/// BF16 low-rank residual hooks on `lm_head`. Absent tensors yield `Ok(None)`
+/// with zero runtime overhead.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LmHeadPeelHook {
+    pub(crate) spike_u: Option<(DevicePtr, DevicePtr, usize)>,
+    pub(crate) kron_ab: Option<(DevicePtr, DevicePtr, usize, usize, usize, usize)>,
+    eym_vt_k: KernelHandle,
+    eym_u_add_k: KernelHandle,
+    kron_s1_k: KernelHandle,
+    kron_s2_add_k: KernelHandle,
+}
+
+impl LmHeadPeelHook {
+    pub(crate) fn from_store(
+        store: &WeightStore,
+        vocab: usize,
+        hidden: usize,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Option<Self>> {
+        let has_spike = store.contains(LM_HEAD_SPIKE_U) || store.contains(LM_HEAD_SPIKE_VT);
+        let has_kron = store.contains(LM_HEAD_KRON_A) || store.contains(LM_HEAD_KRON_B);
+        if !has_spike && !has_kron {
+            return Ok(None);
+        }
+
+        let spike_u = if has_spike {
+            let u = store.get(LM_HEAD_SPIKE_U)?;
+            let vt = store.get(LM_HEAD_SPIKE_VT)?;
+            ensure!(
+                u.shape.len() == 2
+                    && vt.shape.len() == 2
+                    && u.shape[0] == vocab
+                    && vt.shape[1] == hidden,
+                "invalid LM head spike shapes: u={:?}, vt={:?}, expected [{vocab}, R] & [R, {hidden}]",
+                u.shape,
+                vt.shape
+            );
+            let rank = u.shape[1];
+            ensure!(
+                rank > 0 && rank <= 64 && vt.shape[0] == rank,
+                "invalid spike rank {rank}"
+            );
+            Some((u.ptr, vt.ptr, rank))
+        } else {
+            None
+        };
+
+        let kron_ab = if has_kron {
+            let a = store.get(LM_HEAD_KRON_A)?;
+            let b = store.get(LM_HEAD_KRON_B)?;
+            ensure!(
+                a.shape.len() == 2 && b.shape.len() == 2,
+                "invalid Kronecker peel tensor ranks: a={:?}, b={:?}",
+                a.shape,
+                b.shape
+            );
+            let (m1, n1) = (a.shape[0], a.shape[1]);
+            let (m2, n2) = (b.shape[0], b.shape[1]);
+            let kron_vocab = m1
+                .checked_mul(m2)
+                .context("Kronecker peel m1 * m2 overflow")?;
+            let kron_hidden = n1
+                .checked_mul(n2)
+                .context("Kronecker peel n1 * n2 overflow")?;
+            let kron_tmp = n1
+                .checked_mul(m2)
+                .context("Kronecker peel n1 * m2 overflow")?;
+            ensure!(
+                kron_vocab == vocab && kron_hidden == hidden && kron_tmp > 0 && kron_tmp <= 4096,
+                "invalid Kronecker dims ({m1}x{n1})x({m2}x{n2}) for [{vocab}, {hidden}]"
+            );
+            Some((a.ptr, b.ptr, m1, n1, m2, n2))
+        } else {
+            None
+        };
+
+        let eym_vt_k = if spike_u.is_some() {
+            gpu.kernel("eym_spike_gemm", "eym_spike_vt_proj_bf16")?
+        } else {
+            KernelHandle(0)
+        };
+        let eym_u_add_k = if spike_u.is_some() {
+            gpu.kernel("eym_spike_gemm", "eym_spike_u_add_bf16")?
+        } else {
+            KernelHandle(0)
+        };
+        let kron_s1_k = if kron_ab.is_some() {
+            gpu.kernel("kronecker_peel_gemm", "kronecker_peel_stage1_bf16")?
+        } else {
+            KernelHandle(0)
+        };
+        let kron_s2_add_k = if kron_ab.is_some() {
+            gpu.kernel("kronecker_peel_gemm", "kronecker_peel_stage2_add_bf16")?
+        } else {
+            KernelHandle(0)
+        };
+
+        Ok(Some(Self {
+            spike_u,
+            kron_ab,
+            eym_vt_k,
+            eym_u_add_k,
+            kron_s1_k,
+            kron_s2_add_k,
+        }))
+    }
+
+    /// Launches EYM spike (`U @ (V^T @ X)`) and/or Kronecker (`(A kron B) @ X`)
+    /// additive BF16 residual corrections into logits `y`.
+    pub(crate) fn dispatch_add_peel(
+        &self,
+        gpu: &dyn GpuBackend,
+        x: DevicePtr,
+        y: DevicePtr,
+        tmp_f32: DevicePtr,
+        m: u32,
+        vocab: u32,
+        hidden: u32,
+        stream: u64,
+    ) -> Result<()> {
+        if m == 0 {
+            return Ok(());
+        }
+        if let Some((u_ptr, vt_ptr, rank)) = self.spike_u {
+            let r_u32 = u32::try_from(rank)?;
+            KernelLaunch::new(gpu, self.eym_vt_k)
+                .grid([r_u32, m, 1])
+                .block([256, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(vt_ptr)
+                .arg_ptr(tmp_f32)
+                .arg_u32(m)
+                .arg_u32(hidden)
+                .arg_u32(r_u32)
+                .launch(stream)?;
+            KernelLaunch::new(gpu, self.eym_u_add_k)
+                .grid([vocab.div_ceil(256), m, 1])
+                .block([256, 1, 1])
+                .arg_ptr(tmp_f32)
+                .arg_ptr(u_ptr)
+                .arg_ptr(y)
+                .arg_u32(m)
+                .arg_u32(vocab)
+                .arg_u32(r_u32)
+                .arg_f32(1.0)
+                .launch(stream)?;
+        }
+        if let Some((a_ptr, b_ptr, m1, n1, m2, n2)) = self.kron_ab {
+            let (m1_u, n1_u, m2_u, n2_u) = (
+                u32::try_from(m1)?,
+                u32::try_from(n1)?,
+                u32::try_from(m2)?,
+                u32::try_from(n2)?,
+            );
+            let s1_grid_x = n1_u
+                .checked_mul(m2_u)
+                .context("Kronecker peel stage1 grid overflow")?;
+            KernelLaunch::new(gpu, self.kron_s1_k)
+                .grid([s1_grid_x, m, 1])
+                .block([128, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(b_ptr)
+                .arg_ptr(tmp_f32)
+                .arg_u32(m)
+                .arg_u32(n1_u)
+                .arg_u32(m2_u)
+                .arg_u32(n2_u)
+                .launch(stream)?;
+            KernelLaunch::new(gpu, self.kron_s2_add_k)
+                .grid([vocab.div_ceil(256), m, 1])
+                .block([256, 1, 1])
+                .arg_ptr(tmp_f32)
+                .arg_ptr(a_ptr)
+                .arg_ptr(y)
+                .arg_u32(m)
+                .arg_u32(m1_u)
+                .arg_u32(n1_u)
+                .arg_u32(m2_u)
+                .arg_f32(1.0)
+                .launch(stream)?;
+        }
+        Ok(())
+    }
+
+    /// Minimum FP32 scratch elements per row required by `tmp_f32` in [`Self::dispatch_add_peel`].
+    #[must_use]
+    pub(crate) fn min_tmp_f32_elems(&self) -> usize {
+        let spike_r = self.spike_u.map_or(0, |(_, _, r)| r);
+        let kron_tmp = self
+            .kron_ab
+            .and_then(|(_, _, _, n1, m2, _)| n1.checked_mul(m2))
+            .unwrap_or(0);
+        spike_r.max(kron_tmp)
+    }
+}
+
+/// Plans row chunks `(row_offset, chunk_len)` for `LmHeadPeelHook` so `tmp_f32`
+/// never exceeds `ws_bytes`, failing closed on overflow or sub-row workspace.
+pub(crate) fn plan_lm_head_peel_chunks(
+    ws_bytes: usize,
+    per_row_elems: usize,
+    num_tokens: u32,
+) -> Result<Vec<(u32, u32)>> {
+    if num_tokens == 0 {
+        return Ok(Vec::new());
+    }
+    let per_row_bytes = per_row_elems
+        .checked_mul(std::mem::size_of::<f32>())
+        .context("LmHeadPeelHook row temp byte overflow")?;
+    ensure!(
+        per_row_bytes > 0,
+        "LmHeadPeelHook per_row_elems must be positive"
+    );
+    let max_chunk_rows = ws_bytes / per_row_bytes;
+    ensure!(
+        max_chunk_rows > 0,
+        "splitk_workspace ({ws_bytes} B) smaller than single-row LmHeadPeelHook requirement ({per_row_bytes} B)"
+    );
+    let max_chunk_u32 = u32::try_from(max_chunk_rows).unwrap_or(u32::MAX);
+    let mut plan = Vec::new();
+    let mut row_off = 0u32;
+    while row_off < num_tokens {
+        let chunk = (num_tokens - row_off).min(max_chunk_u32);
+        plan.push((row_off, chunk));
+        row_off += chunk;
+    }
+    Ok(plan)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -346,5 +584,123 @@ mod tests {
                 "{inputs:?}"
             );
         }
+    }
+
+    #[test]
+    fn lm_head_peel_hook_validates_checked_dims_and_absent_tensors() {
+        use super::{
+            LM_HEAD_KRON_A, LM_HEAD_KRON_B, LM_HEAD_SPIKE_U, LM_HEAD_SPIKE_VT, LmHeadPeelHook,
+        };
+        use spark_runtime::gpu::GpuBackend;
+        use spark_runtime::gpu::mock::MockGpuBackend;
+        use spark_runtime::weights::{WeightStore, WeightTensor};
+        use std::collections::HashMap;
+
+        let gpu = MockGpuBackend::new();
+        let empty = WeightStore::empty();
+        assert!(
+            LmHeadPeelHook::from_store(&empty, 128, 64, &gpu)
+                .unwrap()
+                .is_none()
+        );
+
+        let ptr = gpu.alloc(256).unwrap();
+        let mut overflow_map = HashMap::new();
+        overflow_map.insert(
+            LM_HEAD_KRON_A.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![usize::MAX, 2],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        overflow_map.insert(
+            LM_HEAD_KRON_B.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![2, 32],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        let overflow_store = WeightStore::from_map(overflow_map);
+        assert!(LmHeadPeelHook::from_store(&overflow_store, 128, 64, &gpu).is_err());
+
+        let mut bad_spike_map = HashMap::new();
+        bad_spike_map.insert(
+            LM_HEAD_SPIKE_U.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![128, 65],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        bad_spike_map.insert(
+            LM_HEAD_SPIKE_VT.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![65, 64],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        let bad_spike = WeightStore::from_map(bad_spike_map);
+        assert!(LmHeadPeelHook::from_store(&bad_spike, 128, 64, &gpu).is_err());
+
+        let mut ok_map = HashMap::new();
+        ok_map.insert(
+            LM_HEAD_SPIKE_U.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![128, 8],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        ok_map.insert(
+            LM_HEAD_SPIKE_VT.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![8, 64],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        ok_map.insert(
+            LM_HEAD_KRON_A.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![16, 4],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        ok_map.insert(
+            LM_HEAD_KRON_B.to_string(),
+            WeightTensor {
+                ptr,
+                shape: vec![8, 16],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        let ok_store = WeightStore::from_map(ok_map);
+        let hook = LmHeadPeelHook::from_store(&ok_store, 128, 64, &gpu)
+            .unwrap()
+            .expect("hook present");
+        assert_eq!(hook.min_tmp_f32_elems(), 32);
+        hook.dispatch_add_peel(&gpu, ptr, ptr, ptr, 0, 128, 64, 0)
+            .unwrap();
+        hook.dispatch_add_peel(&gpu, ptr, ptr, ptr, 1, 128, 64, 0)
+            .unwrap();
+        gpu.free(ptr).unwrap();
+    }
+
+    #[test]
+    fn peel_chunk_planner_chunks_small_workspaces_and_fails_closed() {
+        use super::plan_lm_head_peel_chunks;
+
+        assert!(plan_lm_head_peel_chunks(0, 32, 0).unwrap().is_empty());
+        assert!(plan_lm_head_peel_chunks(127, 32, 1).is_err());
+        assert!(plan_lm_head_peel_chunks(4096, usize::MAX, 1).is_err());
+        assert!(plan_lm_head_peel_chunks(4096, 0, 1).is_err());
+
+        // 128 bytes per row -> 300 bytes fits 2 rows per chunk -> 5 rows = [2, 2, 1].
+        let chunks = plan_lm_head_peel_chunks(300, 32, 5).unwrap();
+        assert_eq!(chunks, vec![(0, 2), (2, 2), (4, 1)]);
     }
 }

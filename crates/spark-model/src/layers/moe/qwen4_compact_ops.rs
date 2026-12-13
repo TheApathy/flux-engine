@@ -2054,11 +2054,19 @@ impl MoeLayer {
                 .forward_fq4_prefill_compact(&fq4, input, offsets, sorted_ids, rows, ctx, stream);
         }
         if let Some(qtip) = self.qtip_prefill() {
-            qwen4_prefill_compact::validate_context(ctx, rows)?;
-            SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
-            return self.forward_qtip_prefill_compact(
-                &qtip, input, offsets, sorted_ids, rows, ctx, stream,
-            );
+            if Self::qtip_compact_eligible(&qtip, rows) {
+                qwen4_prefill_compact::validate_context(ctx, rows)?;
+                SLOT_STORAGE.with(|c| c.set(qwen4_prefill_compact::SlotStorage::Bf16));
+                return self.forward_qtip_prefill_compact(
+                    &qtip, input, offsets, sorted_ids, rows, ctx, stream,
+                );
+            }
+            if qtip.standalone_prefill || !self.has_resident_verify_routed() {
+                anyhow::bail!(
+                    "QTIP extension layer {} requires chunked small-M prefill for rows={rows}",
+                    qtip.layer_idx
+                );
+            }
         }
         if self.has_fp8_routed() {
             qwen4_prefill_compact::validate_context(ctx, rows)?;

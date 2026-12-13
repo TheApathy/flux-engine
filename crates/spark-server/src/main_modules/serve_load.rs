@@ -160,6 +160,15 @@ pub(crate) fn load_model(
     auth: Option<Arc<crate::auth::AuthConfig>>,
 ) -> Result<Option<Prepared>> {
     cli::validate_dflash_runtime_environment(&args).map_err(anyhow::Error::msg)?;
+    if spark_model::speculative_quant_verify::QuantSelfVerifyConfig::parse_enablement_env()
+        .map_err(anyhow::Error::msg)?
+        && !args.quant_draft_bf16_verify
+    {
+        args.quant_draft_bf16_verify = true;
+        cli::validate_serve_args(&args).map_err(|msg| {
+            anyhow::anyhow!("invalid ATLAS_QUANT_DRAFT_BF16_VERIFY config: {msg}")
+        })?;
+    }
     if args.dflash {
         tracing::info!(
             "DFlash method contract: CLI and runtime are pinned to flat; DDTree is fail-closed"
@@ -221,12 +230,17 @@ pub(crate) fn load_model(
                 speculative: args.speculative
                     || args.dflash
                     || args.self_speculative
-                    || args.ngram_speculative,
+                    || args.ngram_speculative
+                    || args.quant_draft_bf16_verify,
                 native_mtp_only: args.speculative
                     && !args.dflash
                     && !args.self_speculative
-                    && !args.ngram_speculative,
-                dflash_only: args.dflash && !args.self_speculative && !args.ngram_speculative,
+                    && !args.ngram_speculative
+                    && !args.quant_draft_bf16_verify,
+                dflash_only: args.dflash
+                    && !args.self_speculative
+                    && !args.ngram_speculative
+                    && !args.quant_draft_bf16_verify,
                 batched_k5: spark_model::layers::qwen4_verify_lanes::batched_k5_selected()?,
                 batched_adaptive_k: spark_model::layers::qwen4_verify_lanes::adaptive_k_selected()?,
                 num_drafts: args.num_drafts,
@@ -243,7 +257,8 @@ pub(crate) fn load_model(
                     native_mtp_only: args.speculative
                         && !args.dflash
                         && !args.self_speculative
-                        && !args.ngram_speculative,
+                        && !args.ngram_speculative
+                        && !args.quant_draft_bf16_verify,
                     num_drafts: args.num_drafts,
                     // Same exact-"1" reads as the scheduler's selectors
                     // (`step_mtp` K2/K3 CSEQ and cross-sequence DFlash).
@@ -508,6 +523,16 @@ pub(crate) fn load_model(
 
     // Apply MODEL.toml [behavior].default_num_drafts unless user passed --num-drafts.
     serve_phases::apply_model_default_num_drafts(&mut args, &ptx_set);
+    if args.quant_draft_bf16_verify
+        && (args.num_drafts == 0
+            || args.num_drafts > spark_model::speculative_quant_verify::QUANT_VERIFY_MAX_GAMMA)
+    {
+        anyhow::bail!(
+            "--quant-draft-bf16-verify requires 1 <= num_drafts <= {}, got {}",
+            spark_model::speculative_quant_verify::QUANT_VERIFY_MAX_GAMMA,
+            args.num_drafts
+        );
+    }
     crate::recipe_contract::resolved::check_num_drafts(args.speculative, args.num_drafts)?;
     let tc_parity_ar_reference_rows =
         serve_phases::admit_tc_parity_ar_reference(&args, &config, ptx_set.target.model)?;
@@ -525,12 +550,15 @@ pub(crate) fn load_model(
              use native --speculative and/or --dflash"
         );
     }
-    let explicit_speculation =
-        args.speculative || args.dflash || args.self_speculative || args.ngram_speculative;
+    let explicit_speculation = args.speculative
+        || args.dflash
+        || args.self_speculative
+        || args.ngram_speculative
+        || args.quant_draft_bf16_verify;
     let qwen4_loaded_serial_control = qwen4_native_loaded_serial_control_requested(
         args.speculative,
         args.dflash,
-        args.self_speculative,
+        args.self_speculative || args.quant_draft_bf16_verify,
         args.ngram_speculative,
         config.is_qwen4_exp(),
     );
@@ -1092,7 +1120,11 @@ pub(crate) fn load_model(
         kv_dtype,
         layer_dtypes,
         hss_cache_blocks_per_seq: _,
+        subspace_rank,
     } = serve_phases::resolve_kv_cache_config(&args, &config, ptx_set.behavior.default_kv_dtype)?;
+    spark_model::factory::set_kv_subspace_rank(subspace_rank)?;
+    spark_model::model::set_margin_refine_tau(args.margin_refine_tau)?;
+    spark_model::factory::set_quant_self_verify_enabled(args.quant_draft_bf16_verify);
     crate::recipe_contract::resolved::check_kv(&effective_kv_dtype_str)?;
     // GLM-5.3's DFlash2 drafter is owned by the GLM model (installed by its
     // factory below), not by the generic DFlash builder.
@@ -1257,6 +1289,22 @@ pub(crate) fn load_model(
              verify/checkpoint contract"
         );
     }
+    let quant_self_proposer = if args.quant_draft_bf16_verify {
+        let residency = model.quant_self_verify_residency().ok_or_else(|| {
+            anyhow::anyhow!(
+                "--quant-draft-bf16-verify requires DualPlaneNvfp4 or decode-only QTIP paired \
+                 with resident BF16/NVFP4/FP8 verify weights"
+            )
+        })?;
+        let free_uma_bytes = model.gpu_free_memory_bytes()?;
+        Some(scheduler::init_quant_self_verify_proposer(
+            args.num_drafts,
+            free_uma_bytes,
+            residency,
+        )?)
+    } else {
+        None
+    };
 
     // `--check-kernels`: every kernel lookup is eager and lives in a layer
     // constructor on the `build_model` path above, so the audit is complete
@@ -1405,6 +1453,7 @@ pub(crate) fn load_model(
         scheduler_model.has_proposer(),
     );
     let use_self_spec = args.self_speculative && scheduler_model.has_self_speculative();
+    let use_quant_draft_bf16_verify = args.quant_draft_bf16_verify;
     let use_ngram_spec = args.ngram_speculative;
     // `DraftProposer::propose` defines `num_drafts` as the actual maximum
     // number of speculative tokens, not verify width K. DFlash currently owns
@@ -1450,6 +1499,8 @@ pub(crate) fn load_model(
         tracing::info!(
             "Self-speculative decoding: ENABLED ({num_drafts} drafts/step, layer-skipping)"
         );
+    } else if use_quant_draft_bf16_verify {
+        tracing::info!("Quantized-draft BF16/NVFP4-verify decoding: ENABLED (gamma={num_drafts})");
     } else if use_speculative {
         tracing::info!("Speculative decoding: ENABLED ({num_drafts} drafts/step)");
         // Loud warnings for known-degenerate gate combinations so users
@@ -1695,6 +1746,7 @@ pub(crate) fn load_model(
                 prefill_chunk_with_active_decode,
                 args.decode_gap_target_ms,
                 use_self_spec,
+                quant_self_proposer,
                 use_ngram_spec,
                 swap_space_gb,
                 high_speed_swap_cfg,
