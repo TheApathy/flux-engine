@@ -215,3 +215,32 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_l2_prefetch_expert_ptrs
         }
     }
 }
+
+// Deduplicated worklist-driven down-projection L2 prefetch kernel.
+// Consumes `unique_first_slot[0..max_worklist_ctas]` produced by `moe_build_unique_worklist_e512`
+// (entries == 0xFFFFFFFFu are skipped), prefetching ONLY `down_ptrs[expert_ids[slot]]`
+// capped at `max_unique_prefetch` experts so active L2 footprint stays within 16 MiB.
+extern "C" __global__ __launch_bounds__(128, 4) void moe_l2_prefetch_worklist_down_ptrs(
+    const uint8_t* const* __restrict__ down_ptrs,
+    const uint32_t* __restrict__ expert_ids,
+    const uint32_t* __restrict__ unique_first_slot,
+    uint32_t max_worklist_ctas,
+    uint32_t down_bytes,
+    uint32_t max_unique_prefetch
+) {
+    if (down_ptrs == nullptr || expert_ids == nullptr || unique_first_slot == nullptr ||
+        down_bytes == 0u || max_worklist_ctas == 0u || max_unique_prefetch == 0u) {
+        return;
+    }
+
+    const uint32_t limit =
+        (max_worklist_ctas < max_unique_prefetch) ? max_worklist_ctas : max_unique_prefetch;
+    for (uint32_t u = blockIdx.y; u < limit; u += gridDim.y) {
+        const uint32_t slot = unique_first_slot[u];
+        if (slot == 0xFFFFFFFFu) {
+            break;
+        }
+        const uint32_t eid = expert_ids[slot];
+        tma_moe_l2_detail::prefetch_range_l2(down_ptrs[eid], down_bytes);
+    }
+}

@@ -957,25 +957,6 @@ impl MoeLayer {
             spark_runtime::cublaslt::stage_timer::mark("v_experts", stream);
             return Ok(());
         }
-        if rows == 1
-            && let (Some(gate_t), Some(up_t), Some(down_t)) = (
-                self.gate_ptrs_t.as_ref(),
-                self.up_ptrs_t.as_ref(),
-                self.down_ptrs_t.as_ref(),
-            )
-        {
-            super::l2_prefetch::try_prefetch_expert_ptrs(
-                ctx.gpu,
-                gate_t.packed_ptrs,
-                up_t.packed_ptrs,
-                down_t.packed_ptrs,
-                indices_dev,
-                (inter * h) / 2,
-                (h * inter) / 2,
-                top_k,
-                stream,
-            )?;
-        }
         if let Some(plan) = tc_moe_plan {
             return self.run_qwen4_batched_verify_tc_moe(
                 plan,
@@ -2547,6 +2528,29 @@ impl MoeLayer {
             None
         };
 
+        // Async side-stream TMA L2 prefetch of deduplicated `down_proj` experts only
+        // (`ATLAS_MOE_L2_PREFETCH=1`, capped to 16 MiB L2 budget), overlapped with `gate_up`.
+        let down_prefetch_tok = if let Some((unique_first_slot, _, _)) = worklist_ptrs {
+            super::l2_prefetch::begin_async_worklist_down_prefetch(
+                ctx.gpu,
+                down_t.packed_ptrs,
+                indices_dev,
+                unique_first_slot,
+                routed_ctas,
+                (h * inter) / 2,
+                stream,
+            )?
+        } else {
+            super::l2_prefetch::begin_async_down_prefetch_ptrs(
+                ctx.gpu,
+                down_t.packed_ptrs,
+                indices_dev,
+                (h * inter) / 2,
+                rows * top_k,
+                stream,
+            )?
+        };
+
         if let (Some(tier), Some((unique_first_slot, unique_cnt, unique_flat))) =
             (gu_tier, worklist_ptrs)
         {
@@ -2737,6 +2741,9 @@ impl MoeLayer {
                 .launch(stream)?;
         }
         spark_runtime::cublaslt::stage_timer::mark("v_gate_up", stream);
+
+        // Join async side-stream `down_proj` prefetch branch before `silu_down` consumes it.
+        super::l2_prefetch::join_async_down_prefetch(ctx.gpu, down_prefetch_tok, stream)?;
 
         let dn_act_k_opt = if let (Some(tier), Some(wl)) = (dn_tier, ts4e_wl) {
             let k = wl.dn_tiers[tier];

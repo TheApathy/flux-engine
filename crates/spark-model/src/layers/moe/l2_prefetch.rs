@@ -21,8 +21,14 @@ pub const KERNEL_PREFETCH_EXPERTS_U8: &str = "moe_l2_prefetch_experts_u8";
 pub const KERNEL_PREFETCH_QTIP_EXPERTS: &str = "moe_l2_prefetch_qtip_experts";
 /// Pointer-table NVFP4/FP8 `(gate_ptrs, up_ptrs, down_ptrs)` L2 prefetch kernel symbol.
 pub const KERNEL_PREFETCH_EXPERT_PTRS: &str = "moe_l2_prefetch_expert_ptrs";
+/// Deduplicated worklist down-projection L2 prefetch kernel symbol.
+pub const KERNEL_PREFETCH_WORKLIST_DOWN_PTRS: &str = "moe_l2_prefetch_worklist_down_ptrs";
 /// Default threads per block (4 warps) matching `__launch_bounds__(128, 4)`.
 pub const DEFAULT_PREFETCH_BLOCK_THREADS: u32 = 128;
+
+/// L2 capacity budget (16 MiB out of GB10's 24 MiB L2) for async `down_proj` prefetching,
+/// leaving ~8 MiB untouched for concurrent `gate_up` weights, scales, and activations.
+pub const L2_DOWN_PREFETCH_BUDGET_BYTES: u32 = 16 * 1024 * 1024;
 
 const TMA_CHUNK_BYTES: u32 = 65_536;
 const MAX_BLOCKS_PER_EXPERT: u32 = 4;
@@ -381,6 +387,164 @@ fn kernel_qtip_experts(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
         gpu.kernel(TMA_MOE_L2_PREFETCH_MODULE, KERNEL_PREFETCH_QTIP_EXPERTS)
             .ok()
     })
+}
+
+fn kernel_worklist_down_ptrs(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
+    static K: OnceLock<Option<KernelHandle>> = OnceLock::new();
+    *K.get_or_init(|| {
+        gpu.kernel(
+            TMA_MOE_L2_PREFETCH_MODULE,
+            KERNEL_PREFETCH_WORKLIST_DOWN_PTRS,
+        )
+        .ok()
+    })
+}
+
+#[derive(Clone, Copy)]
+struct AsyncPrefetchStream {
+    stream: u64,
+    fork_ev: u64,
+    join_ev: u64,
+}
+
+fn async_prefetch_stream(gpu: &dyn GpuBackend) -> Option<AsyncPrefetchStream> {
+    static S: OnceLock<Option<AsyncPrefetchStream>> = OnceLock::new();
+    *S.get_or_init(|| {
+        let stream = gpu.create_stream().ok()?;
+        let fork_ev = gpu.create_event().ok()?;
+        let join_ev = gpu.create_event().ok()?;
+        Some(AsyncPrefetchStream {
+            stream,
+            fork_ev,
+            join_ev,
+        })
+    })
+}
+
+/// Token returned by `begin_async_*_down_prefetch`; must be joined before `silu_down`.
+#[derive(Clone, Copy, Debug)]
+pub struct AsyncDownPrefetchToken {
+    prefetch_stream: u64,
+    join_ev: u64,
+}
+
+/// Forks onto the dedicated async prefetch stream and prefetches ONLY `down_ptrs`
+/// for `total_picks` experts (capped to [`L2_DOWN_PREFETCH_BUDGET_BYTES`]) while
+/// `gate_up` computes concurrently on `main_stream`.
+///
+/// Safe inside CUDA graph capture (creates a parallel DAG branch joined by
+/// [`join_async_down_prefetch`]). Zero-overhead no-op (`Ok(None)`) when disabled.
+pub fn begin_async_down_prefetch_ptrs(
+    gpu: &dyn GpuBackend,
+    down_ptrs: DevicePtr,
+    expert_ids: DevicePtr,
+    down_bytes: u32,
+    total_picks: u32,
+    main_stream: u64,
+) -> Result<Option<AsyncDownPrefetchToken>> {
+    if !env_enabled_cached()
+        || total_picks == 0
+        || down_bytes == 0
+        || down_ptrs.is_null()
+        || expert_ids.is_null()
+    {
+        return Ok(None);
+    }
+    let (Some(k), Some(ps)) = (kernel_expert_ptrs(gpu), async_prefetch_stream(gpu)) else {
+        return Ok(None);
+    };
+    let budget_experts = (L2_DOWN_PREFETCH_BUDGET_BYTES / down_bytes).max(1);
+    let capped_picks = total_picks.min(budget_experts);
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "ENGAGED {ATLAS_MOE_L2_PREFETCH_ENV}=1: async side-stream down_proj TMA L2 prefetch (down={down_bytes}B, picks={capped_picks}/{total_picks}, budget=16MiB)"
+        );
+    });
+    gpu.record_event(ps.fork_ev, main_stream)?;
+    gpu.stream_wait_event(ps.stream, ps.fork_ev)?;
+    KernelLaunch::new(gpu, k)
+        .grid([blocks_for_bytes(down_bytes), capped_picks.min(32), 1])
+        .block([DEFAULT_PREFETCH_BLOCK_THREADS, 1, 1])
+        .arg_ptr(DevicePtr::NULL)
+        .arg_ptr(DevicePtr::NULL)
+        .arg_ptr(down_ptrs)
+        .arg_ptr(expert_ids)
+        .arg_u32(0)
+        .arg_u32(down_bytes)
+        .arg_u32(capped_picks)
+        .launch(ps.stream)?;
+    Ok(Some(AsyncDownPrefetchToken {
+        prefetch_stream: ps.stream,
+        join_ev: ps.join_ev,
+    }))
+}
+
+/// Forks onto the dedicated async prefetch stream and prefetches ONLY deduplicated
+/// `down_ptrs` from `unique_first_slot[0..max_worklist_ctas]` (capped to
+/// [`L2_DOWN_PREFETCH_BUDGET_BYTES`]) while worklist `gate_up` runs on `main_stream`.
+///
+/// Safe inside CUDA graph capture; join via [`join_async_down_prefetch`] before `silu_down`.
+#[allow(clippy::too_many_arguments)]
+pub fn begin_async_worklist_down_prefetch(
+    gpu: &dyn GpuBackend,
+    down_ptrs: DevicePtr,
+    expert_ids: DevicePtr,
+    unique_first_slot: DevicePtr,
+    max_worklist_ctas: u32,
+    down_bytes: u32,
+    main_stream: u64,
+) -> Result<Option<AsyncDownPrefetchToken>> {
+    if !env_enabled_cached()
+        || max_worklist_ctas == 0
+        || down_bytes == 0
+        || down_ptrs.is_null()
+        || expert_ids.is_null()
+        || unique_first_slot.is_null()
+    {
+        return Ok(None);
+    }
+    let (Some(k), Some(ps)) = (kernel_worklist_down_ptrs(gpu), async_prefetch_stream(gpu)) else {
+        return Ok(None);
+    };
+    let max_unique = (L2_DOWN_PREFETCH_BUDGET_BYTES / down_bytes).max(1);
+    let grid_y = max_worklist_ctas.min(max_unique).min(32);
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "ENGAGED {ATLAS_MOE_L2_PREFETCH_ENV}=1: async side-stream worklist down_proj TMA L2 prefetch (down={down_bytes}B, max_unique={max_unique}, ctas={max_worklist_ctas}, budget=16MiB)"
+        );
+    });
+    gpu.record_event(ps.fork_ev, main_stream)?;
+    gpu.stream_wait_event(ps.stream, ps.fork_ev)?;
+    KernelLaunch::new(gpu, k)
+        .grid([blocks_for_bytes(down_bytes), grid_y, 1])
+        .block([DEFAULT_PREFETCH_BLOCK_THREADS, 1, 1])
+        .arg_ptr(down_ptrs)
+        .arg_ptr(expert_ids)
+        .arg_ptr(unique_first_slot)
+        .arg_u32(max_worklist_ctas)
+        .arg_u32(down_bytes)
+        .arg_u32(max_unique)
+        .launch(ps.stream)?;
+    Ok(Some(AsyncDownPrefetchToken {
+        prefetch_stream: ps.stream,
+        join_ev: ps.join_ev,
+    }))
+}
+
+/// Joins an in-flight async `down_proj` prefetch branch back onto `main_stream`.
+#[inline]
+pub fn join_async_down_prefetch(
+    gpu: &dyn GpuBackend,
+    token: Option<AsyncDownPrefetchToken>,
+    main_stream: u64,
+) -> Result<()> {
+    let Some(t) = token else {
+        return Ok(());
+    };
+    gpu.record_event(t.join_ev, t.prefetch_stream)?;
+    gpu.stream_wait_event(main_stream, t.join_ev)
 }
 
 /// Launches `moe_l2_prefetch_expert_ptrs` when `ATLAS_MOE_L2_PREFETCH=1`.

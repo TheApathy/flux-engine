@@ -224,14 +224,12 @@ impl MoeLayer {
                 ops::T_BLOCK,
             )
         };
-        // Optional speculative TMA L2 prefetch of active routed NVFP4 experts (`ATLAS_MOE_L2_PREFETCH=1`).
-        super::l2_prefetch::try_prefetch_expert_ptrs(
+        // Async side-stream TMA L2 prefetch of `down_proj` only (`ATLAS_MOE_L2_PREFETCH=1`),
+        // overlapped concurrently with `gate_up` and joined right before `silu_down`.
+        let down_prefetch_tok = super::l2_prefetch::begin_async_down_prefetch_ptrs(
             ctx.gpu,
-            gate_t.packed_ptrs,
-            up_t.packed_ptrs,
             down_t.packed_ptrs,
             indices_dev,
-            (inter * h) / 2,
             (h * inter) / 2,
             top_k,
             stream,
@@ -269,6 +267,7 @@ impl MoeLayer {
                 stream,
             )?;
         }
+        super::l2_prefetch::join_async_down_prefetch(ctx.gpu, down_prefetch_tok, stream)?;
         ops::moe_expert_silu_down_shared_t_shape(
             ctx.gpu,
             silu_down_k,
