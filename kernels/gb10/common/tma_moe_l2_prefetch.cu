@@ -180,3 +180,38 @@ extern "C" __global__ __launch_bounds__(128, 4) void moe_l2_prefetch_qtip_expert
         }
     }
 }
+
+// Pointer-table MoE L2 prefetch kernel for NVFP4 / FP8 routed expert tables
+// (`gate_ptrs[eid]`, `up_ptrs[eid]`, `down_ptrs[eid]`, each nullable to skip).
+//   gate_ptrs / up_ptrs / down_ptrs : device arrays of per-expert weight pointers
+//   expert_ids                      : [total_picks] uint32_t active expert IDs
+//   gate_up_bytes                   : bytes per expert in gate_ptrs and up_ptrs
+//   down_bytes                      : bytes per expert in down_ptrs
+//   total_picks                     : number of entries in expert_ids (rows * top_k)
+extern "C" __global__ __launch_bounds__(128, 4) void moe_l2_prefetch_expert_ptrs(
+    const uint8_t* const* __restrict__ gate_ptrs,
+    const uint8_t* const* __restrict__ up_ptrs,
+    const uint8_t* const* __restrict__ down_ptrs,
+    const uint32_t* __restrict__ expert_ids,
+    uint32_t gate_up_bytes,
+    uint32_t down_bytes,
+    uint32_t total_picks
+) {
+    if (expert_ids == nullptr || total_picks == 0u) {
+        return;
+    }
+
+    for (uint32_t k = blockIdx.y; k < total_picks; k += gridDim.y) {
+        const uint32_t eid = expert_ids[k];
+
+        if (gate_ptrs != nullptr && gate_up_bytes > 0u) {
+            tma_moe_l2_detail::prefetch_range_l2(gate_ptrs[eid], gate_up_bytes);
+        }
+        if (up_ptrs != nullptr && gate_up_bytes > 0u) {
+            tma_moe_l2_detail::prefetch_range_l2(up_ptrs[eid], gate_up_bytes);
+        }
+        if (down_ptrs != nullptr && down_bytes > 0u) {
+            tma_moe_l2_detail::prefetch_range_l2(down_ptrs[eid], down_bytes);
+        }
+    }
+}

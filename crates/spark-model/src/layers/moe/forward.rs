@@ -274,6 +274,18 @@ impl MoeLayer {
                 .fp8_shared_expert
                 .as_ref()
                 .map_or(&super::fp8_routed_qwen4::NULL_FP8_WEIGHT, |s| &s.down_proj);
+            // Optional speculative TMA L2 prefetch of active FP8 experts (`ATLAS_MOE_L2_PREFETCH=1`).
+            super::l2_prefetch::try_prefetch_expert_ptrs(
+                ctx.gpu,
+                gp.weight_ptrs,
+                up.weight_ptrs,
+                dp.weight_ptrs,
+                indices_dev,
+                inter * h,
+                h * inter,
+                top_k,
+                stream,
+            )?;
             // FP8 path: fused expert gate+up with FP8 weight/scale pointer tables
             prof!("exp_gate_up_fp8", {
                 ops::moe_expert_gate_up_shared_fp8(
@@ -355,6 +367,18 @@ impl MoeLayer {
             // so a layer that takes it (not `use_t_layout_for_decode()`)
             // silently keeps NVFP4 shared-expert numerics, same as if the
             // control were off.
+            // Optional speculative TMA L2 prefetch of active NVFP4 experts (`ATLAS_MOE_L2_PREFETCH=1`).
+            super::l2_prefetch::try_prefetch_expert_ptrs(
+                ctx.gpu,
+                self.gate_ptrs.packed_ptrs,
+                self.up_ptrs.packed_ptrs,
+                self.down_ptrs.packed_ptrs,
+                indices_dev,
+                (inter * h) / 2,
+                (h * inter) / 2,
+                top_k,
+                stream,
+            )?;
             prof!("exp_gate_up", {
                 ops::moe_expert_gate_up_shared(
                     ctx.gpu,

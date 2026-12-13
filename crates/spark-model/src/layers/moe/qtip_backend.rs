@@ -1522,6 +1522,11 @@ impl MoeLayer {
 
             // 2a. Small-M Stage 1 (`W13` + SwiGLU + `inter_amax`).
             if let (Some(ek), Some(bennett_lut)) = (ext_kernels, ext.bennett_lut16) {
+                if (super::qtip_tc_verify::TC_VERIFY_MIN_M..=super::qtip_tc_verify::TC_VERIFY_MAX_M)
+                    .contains(&rows)
+                {
+                    let _ = super::qtip_tc_verify::preflight_tc_verify(gpu);
+                }
                 let b1_idx = bennett_bits_index(qtip.w13_bits_x2)?;
                 KernelLaunch::new(gpu, ek.stage1_bennett[b1_idx][mt_idx])
                     .grid([n_blks_i32 as u32, max_e, 1])
@@ -2175,6 +2180,33 @@ impl MoeLayer {
             ((picks / QTIP_PF64_M_TILE) + qtip.num_experts) as i32
         };
         let zero_amax_picks = if is_small_m { picks as i32 } else { 0i32 };
+
+        // Optional speculative TMA L2 prefetch of active QTIP experts (`ATLAS_MOE_L2_PREFETCH=1`),
+        // overlapped with Had-64 pre-rotation + bucketing below.
+        if !qtip.extensions.is_varrate() && !qtip.extensions.is_tans() {
+            let w13_q_bytes = ((2 * inter * h * qtip.w13_bits_x2 as usize) / 16) as u32;
+            let w13_rs_bytes = (2 * inter * 2) as u32;
+            let w2_q_bytes = ((h * inter * qtip.w2_bits_x2 as usize) / 16) as u32;
+            let w2_rs_bytes = (h * 2) as u32;
+            super::l2_prefetch::try_prefetch_qtip_experts(
+                ctx.gpu,
+                qtip.w13_q,
+                qtip.w13_rs,
+                qtip.w2_q,
+                qtip.w2_rs,
+                indices_dev,
+                u64::from(w13_q_bytes),
+                w13_q_bytes,
+                u64::from(w13_rs_bytes),
+                w13_rs_bytes,
+                u64::from(w2_q_bytes),
+                w2_q_bytes,
+                u64::from(w2_rs_bytes),
+                w2_rs_bytes,
+                picks as u32,
+                stream,
+            )?;
+        }
 
         // 1. Fused concurrent Had-64 pre-rotation (`blockIdx.x >= 1`) + 1-CTA bucketing
         //    (`blockIdx.x == 0`) in one launch so the 1-CTA bucketer overlaps with Had-64.

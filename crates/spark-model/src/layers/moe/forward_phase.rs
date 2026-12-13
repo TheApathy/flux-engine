@@ -224,6 +224,18 @@ impl MoeLayer {
                 ops::T_BLOCK,
             )
         };
+        // Optional speculative TMA L2 prefetch of active routed NVFP4 experts (`ATLAS_MOE_L2_PREFETCH=1`).
+        super::l2_prefetch::try_prefetch_expert_ptrs(
+            ctx.gpu,
+            gate_t.packed_ptrs,
+            up_t.packed_ptrs,
+            down_t.packed_ptrs,
+            indices_dev,
+            (inter * h) / 2,
+            (h * inter) / 2,
+            top_k,
+            stream,
+        )?;
         ops::moe_expert_gate_up_shared_t_shape(
             ctx.gpu,
             gate_up_k,

@@ -957,6 +957,25 @@ impl MoeLayer {
             spark_runtime::cublaslt::stage_timer::mark("v_experts", stream);
             return Ok(());
         }
+        if rows == 1
+            && let (Some(gate_t), Some(up_t), Some(down_t)) = (
+                self.gate_ptrs_t.as_ref(),
+                self.up_ptrs_t.as_ref(),
+                self.down_ptrs_t.as_ref(),
+            )
+        {
+            super::l2_prefetch::try_prefetch_expert_ptrs(
+                ctx.gpu,
+                gate_t.packed_ptrs,
+                up_t.packed_ptrs,
+                down_t.packed_ptrs,
+                indices_dev,
+                (inter * h) / 2,
+                (h * inter) / 2,
+                top_k,
+                stream,
+            )?;
+        }
         if let Some(plan) = tc_moe_plan {
             return self.run_qwen4_batched_verify_tc_moe(
                 plan,

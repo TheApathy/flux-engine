@@ -1283,6 +1283,25 @@ pub(crate) fn load_model(
              pure-attention and qwen4_exp models fail closed"
         );
     }
+    if spark_model::layer_skip_self_verify::parse_layer_skip_enablement_env()
+        .map_err(anyhow::Error::msg)?
+    {
+        let gamma = args.num_drafts.clamp(1, 15);
+        let plan = scheduler::verify_layer_skip_self::build_default_qwen4_skip_plan(
+            config.num_hidden_layers,
+            config.full_attention_interval,
+            gamma,
+        )
+        .map_err(anyhow::Error::msg)?;
+        tracing::info!(
+            "ENGAGED {}=1: lossless layer-skip self-verify plan ready ({}/{} layers skipped, middle={:.1}%, gamma={gamma}, verify_rows={})",
+            spark_model::layer_skip_self_verify::LAYER_SKIP_SELF_VERIFY_ENV,
+            plan.skipped_layers,
+            plan.num_layers,
+            plan.middle_skip_fraction() * 100.0,
+            plan.gamma + 1,
+        );
+    }
     if !glm_dflash_ngram && args.ngram_speculative && !model.supports_ngram_speculative() {
         anyhow::bail!(
             "--ngram-speculative was requested, but this backend has no qualified K=2 \

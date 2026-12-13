@@ -9,6 +9,11 @@
 //! verify and `C=8` concurrent decode.
 
 use std::fmt;
+use std::sync::{Once, OnceLock};
+
+use anyhow::Result;
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
 
 /// Opt-in environment variable enabling the Tensor-Core Bennett-LUT verify path.
 pub const TC_VERIFY_ENV: &str = "ATLAS_QTIP_TC_VERIFY";
@@ -336,6 +341,96 @@ const _: () = {
     assert_send_sync::<TcVerifyRejectReason>();
     assert_send_sync::<TcVerifyEnvError>();
 };
+
+/// Cached process-wide check for `ATLAS_QTIP_TC_VERIFY=1` (zero overhead when off).
+#[inline]
+#[must_use]
+pub fn env_enabled_cached() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(is_tc_verify_enabled)
+}
+
+#[derive(Clone, Copy)]
+struct BennettTcHandles {
+    b3: KernelHandle,
+    b4: KernelHandle,
+}
+
+fn tc_handles(gpu: &dyn GpuBackend) -> Option<BennettTcHandles> {
+    static K: OnceLock<Option<BennettTcHandles>> = OnceLock::new();
+    *K.get_or_init(|| {
+        let b3 = gpu
+            .kernel(TC_VERIFY_CUDA_MODULE, BENNETT3_TC_KERNEL_NAME)
+            .ok()?;
+        let b4 = gpu
+            .kernel(TC_VERIFY_CUDA_MODULE, BENNETT4_TC_KERNEL_NAME)
+            .ok()?;
+        Some(BennettTcHandles { b3, b4 })
+    })
+}
+
+/// Preflights the `qtip_bennett_tc_gemm` kernels when `ATLAS_QTIP_TC_VERIFY=1`.
+///
+/// Returns `Ok(true)` if enabled and both 3-bit and 4-bit Tensor-Core kernels loaded.
+pub fn preflight_tc_verify(gpu: &dyn GpuBackend) -> bool {
+    if !env_enabled_cached() {
+        return false;
+    }
+    let ready = tc_handles(gpu).is_some();
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        if ready {
+            tracing::info!(
+                "ENGAGED {TC_VERIFY_ENV}=1: Blackwell Tensor-Core Bennett-LUT M<=16 GEMM ({TC_VERIFY_CUDA_MODULE})"
+            );
+        } else {
+            tracing::warn!(
+                "{TC_VERIFY_ENV}=1 requested but {TC_VERIFY_CUDA_MODULE} kernels are unavailable on this GPU"
+            );
+        }
+    });
+    ready
+}
+
+/// Launches `bennett3_tc_gemm_m16_bf16` or `bennett4_tc_gemm_m16_bf16` for a validated [`TcVerifyPlan`].
+///
+/// No-op (`Ok(false)`) when `ATLAS_QTIP_TC_VERIFY` is disabled or the kernels are unavailable.
+#[allow(clippy::too_many_arguments)]
+pub fn try_launch_bennett_tc_gemm(
+    gpu: &dyn GpuBackend,
+    plan: &TcVerifyPlan,
+    x_bf16: DevicePtr,
+    w_q: DevicePtr,
+    w_scales_fp16: DevicePtr,
+    lut16_fp16: DevicePtr,
+    y_bf16: DevicePtr,
+    stream: u64,
+) -> Result<bool> {
+    if !env_enabled_cached() {
+        return Ok(false);
+    }
+    let Some(handles) = tc_handles(gpu) else {
+        return Ok(false);
+    };
+    let handle = match plan.kernel() {
+        TcVerifyKernel::Bennett3M16Bf16 => handles.b3,
+        TcVerifyKernel::Bennett4M16Bf16 => handles.b4,
+    };
+    KernelLaunch::new(gpu, handle)
+        .grid(plan.grid_dim())
+        .block(plan.block_dim())
+        .arg_ptr(x_bf16)
+        .arg_ptr(w_q)
+        .arg_ptr(w_scales_fp16)
+        .arg_ptr(lut16_fp16)
+        .arg_ptr(y_bf16)
+        .arg_u32(plan.m_rows() as u32)
+        .arg_u32(plan.n_cols() as u32)
+        .arg_u32(plan.k_dim() as u32)
+        .arg_u32(plan.group_size() as u32)
+        .launch(stream)?;
+    Ok(true)
+}
 
 #[cfg(test)]
 mod tests {

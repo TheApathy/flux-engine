@@ -5,6 +5,11 @@
 //! Opt-in via `ATLAS_MOE_L2_PREFETCH=1` (default OFF, fail-closed on invalid values).
 
 use std::fmt;
+use std::sync::{Once, OnceLock};
+
+use anyhow::Result;
+use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
+use spark_runtime::kernel_args::KernelLaunch;
 
 /// Opt-in environment variable enabling speculative MoE L2 expert prefetching (`"1"`).
 pub const ATLAS_MOE_L2_PREFETCH_ENV: &str = "ATLAS_MOE_L2_PREFETCH";
@@ -14,6 +19,8 @@ pub const TMA_MOE_L2_PREFETCH_MODULE: &str = "tma_moe_l2_prefetch";
 pub const KERNEL_PREFETCH_EXPERTS_U8: &str = "moe_l2_prefetch_experts_u8";
 /// Specialized QTIP `(w13_q, w13_rs, w2_q, w2_rs)` L2 prefetch kernel symbol.
 pub const KERNEL_PREFETCH_QTIP_EXPERTS: &str = "moe_l2_prefetch_qtip_experts";
+/// Pointer-table NVFP4/FP8 `(gate_ptrs, up_ptrs, down_ptrs)` L2 prefetch kernel symbol.
+pub const KERNEL_PREFETCH_EXPERT_PTRS: &str = "moe_l2_prefetch_expert_ptrs";
 /// Default threads per block (4 warps) matching `__launch_bounds__(128, 4)`.
 pub const DEFAULT_PREFETCH_BLOCK_THREADS: u32 = 128;
 
@@ -351,6 +358,139 @@ const _: () = {
     assert_send_sync::<QtipPrefetchPlan>();
     assert_send_sync::<L2PrefetchError>();
 };
+
+/// Cached process-wide check for `ATLAS_MOE_L2_PREFETCH=1` (zero overhead when off).
+#[inline]
+#[must_use]
+pub fn env_enabled_cached() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| PrefetchMode::from_env().is_enabled())
+}
+
+fn kernel_expert_ptrs(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
+    static K: OnceLock<Option<KernelHandle>> = OnceLock::new();
+    *K.get_or_init(|| {
+        gpu.kernel(TMA_MOE_L2_PREFETCH_MODULE, KERNEL_PREFETCH_EXPERT_PTRS)
+            .ok()
+    })
+}
+
+fn kernel_qtip_experts(gpu: &dyn GpuBackend) -> Option<KernelHandle> {
+    static K: OnceLock<Option<KernelHandle>> = OnceLock::new();
+    *K.get_or_init(|| {
+        gpu.kernel(TMA_MOE_L2_PREFETCH_MODULE, KERNEL_PREFETCH_QTIP_EXPERTS)
+            .ok()
+    })
+}
+
+/// Launches `moe_l2_prefetch_expert_ptrs` when `ATLAS_MOE_L2_PREFETCH=1`.
+///
+/// No-op (`Ok(false)`) when disabled or when `total_picks == 0` or the kernel is unavailable.
+#[allow(clippy::too_many_arguments)]
+pub fn try_prefetch_expert_ptrs(
+    gpu: &dyn GpuBackend,
+    gate_ptrs: DevicePtr,
+    up_ptrs: DevicePtr,
+    down_ptrs: DevicePtr,
+    expert_ids: DevicePtr,
+    gate_up_bytes: u32,
+    down_bytes: u32,
+    total_picks: u32,
+    stream: u64,
+) -> Result<bool> {
+    if !env_enabled_cached() || total_picks == 0 || expert_ids.is_null() {
+        return Ok(false);
+    }
+    let Some(k) = kernel_expert_ptrs(gpu) else {
+        return Ok(false);
+    };
+    let max_bytes = gate_up_bytes.max(down_bytes);
+    if max_bytes == 0 {
+        return Ok(false);
+    }
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "ENGAGED {ATLAS_MOE_L2_PREFETCH_ENV}=1: TMA L2 prefetch ({KERNEL_PREFETCH_EXPERT_PTRS}, gate_up={gate_up_bytes}B, down={down_bytes}B, picks={total_picks})"
+        );
+    });
+    let grid_y = total_picks.min(64);
+    KernelLaunch::new(gpu, k)
+        .grid([blocks_for_bytes(max_bytes), grid_y, 1])
+        .block([DEFAULT_PREFETCH_BLOCK_THREADS, 1, 1])
+        .arg_ptr(gate_ptrs)
+        .arg_ptr(up_ptrs)
+        .arg_ptr(down_ptrs)
+        .arg_ptr(expert_ids)
+        .arg_u32(gate_up_bytes)
+        .arg_u32(down_bytes)
+        .arg_u32(total_picks)
+        .launch(stream)?;
+    Ok(true)
+}
+
+/// Launches `moe_l2_prefetch_qtip_experts` when `ATLAS_MOE_L2_PREFETCH=1`.
+///
+/// No-op (`Ok(false)`) when disabled or when `total_picks == 0` or the kernel is unavailable.
+#[allow(clippy::too_many_arguments)]
+pub fn try_prefetch_qtip_experts(
+    gpu: &dyn GpuBackend,
+    w13_q: DevicePtr,
+    w13_rs: DevicePtr,
+    w2_q: DevicePtr,
+    w2_rs: DevicePtr,
+    expert_ids: DevicePtr,
+    w13_q_stride_bytes: u64,
+    w13_q_bytes: u32,
+    w13_rs_stride_bytes: u64,
+    w13_rs_bytes: u32,
+    w2_q_stride_bytes: u64,
+    w2_q_bytes: u32,
+    w2_rs_stride_bytes: u64,
+    w2_rs_bytes: u32,
+    total_picks: u32,
+    stream: u64,
+) -> Result<bool> {
+    if !env_enabled_cached() || total_picks == 0 || expert_ids.is_null() {
+        return Ok(false);
+    }
+    let Some(k) = kernel_qtip_experts(gpu) else {
+        return Ok(false);
+    };
+    let max_bytes = w13_q_bytes
+        .max(w13_rs_bytes)
+        .max(w2_q_bytes)
+        .max(w2_rs_bytes);
+    if max_bytes == 0 {
+        return Ok(false);
+    }
+    static LOGGED: Once = Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "ENGAGED {ATLAS_MOE_L2_PREFETCH_ENV}=1: TMA L2 prefetch ({KERNEL_PREFETCH_QTIP_EXPERTS}, w13_q={w13_q_bytes}B, w2_q={w2_q_bytes}B, picks={total_picks})"
+        );
+    });
+    let grid_y = total_picks.min(64);
+    KernelLaunch::new(gpu, k)
+        .grid([blocks_for_bytes(max_bytes), grid_y, 1])
+        .block([DEFAULT_PREFETCH_BLOCK_THREADS, 1, 1])
+        .arg_ptr(w13_q)
+        .arg_ptr(w13_rs)
+        .arg_ptr(w2_q)
+        .arg_ptr(w2_rs)
+        .arg_ptr(expert_ids)
+        .arg_u64(w13_q_stride_bytes)
+        .arg_u32(w13_q_bytes)
+        .arg_u64(w13_rs_stride_bytes)
+        .arg_u32(w13_rs_bytes)
+        .arg_u64(w2_q_stride_bytes)
+        .arg_u32(w2_q_bytes)
+        .arg_u64(w2_rs_stride_bytes)
+        .arg_u32(w2_rs_bytes)
+        .arg_u32(total_picks)
+        .launch(stream)?;
+    Ok(true)
+}
 
 #[cfg(test)]
 mod tests {
