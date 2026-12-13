@@ -168,6 +168,11 @@ thread_local! {
     static CHUNK_ROWS_OVERRIDE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Scoped single-forward mixed prefill+decode MoE row window (`P` prefill + `D` decode).
     static MIXED_MOE_ROWS: std::cell::Cell<Option<MixedMoeRows>> = const { std::cell::Cell::new(None) };
+    /// Scoped Marconi fast-continuation sub-chunk window (`[start, start + rows)`) carved out
+    /// of an already-admitted outer chunk when a block-aligned SSM snapshot is not aligned to a
+    /// prepared power-of-two width (`512..=W`).
+    static MARCONI_FAST_CONT_WINDOW: std::cell::Cell<Option<MarconiFastContWindow>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Active single-forward mixed prefill+decode MoE row breakdown (`P` prefill
@@ -209,6 +214,55 @@ impl Drop for MixedMoeRowsGuard {
 /// Current mixed prefill+decode MoE row window, if [`MixedMoeRowsGuard`] is active.
 pub(crate) fn active_mixed_moe_rows() -> Option<MixedMoeRows> {
     MIXED_MOE_ROWS.with(std::cell::Cell::get)
+}
+
+/// Active Marconi fast-continuation sub-chunk window (`[start, start + rows)`)
+/// carved out of an admitted aligned chunk after a block-aligned SSM prefix skip
+/// (e.g. a leaf checkpoint at `18480 = 1155 * 16`, not aligned to `512..=W`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MarconiFastContWindow {
+    pub start: usize,
+    pub rows: usize,
+}
+
+impl MarconiFastContWindow {
+    /// True when `[start, start + rows)` is this window or a valid sub-slice
+    /// inside it (supporting expert-major mixer slicing).
+    pub(crate) fn contains(self, rows: usize, start: usize) -> bool {
+        let Some(end) = start.checked_add(rows) else {
+            return false;
+        };
+        let Some(win_end) = self.start.checked_add(self.rows) else {
+            return false;
+        };
+        rows >= 2 && start >= self.start && end <= win_end
+    }
+}
+
+/// Scoped Marconi fast-continuation window guard (sibling to [`MixedMoeRowsGuard`]):
+/// admits the exact `[proc_start, proc_start + proc_count)` suffix carved out of an
+/// already-admitted aligned outer chunk on wide/tail geometry so block-aligned leaf
+/// snapshots (multiples of `bs`, not necessarily `512..=W`) stay on the fast batched
+/// MoE/CORE16 path instead of poisoning the request to the serial ordinary fallback.
+/// Restores prior thread-local state on drop, including early returns and panics.
+pub(crate) struct MarconiFastContWindowGuard(Option<MarconiFastContWindow>);
+
+impl MarconiFastContWindowGuard {
+    pub(crate) fn enter(rows: usize, start: usize) -> Self {
+        let next = (rows >= 2).then_some(MarconiFastContWindow { start, rows });
+        Self(MARCONI_FAST_CONT_WINDOW.with(|c| c.replace(next)))
+    }
+}
+
+impl Drop for MarconiFastContWindowGuard {
+    fn drop(&mut self) {
+        MARCONI_FAST_CONT_WINDOW.with(|c| c.set(self.0));
+    }
+}
+
+/// Current Marconi fast-continuation window, if [`MarconiFastContWindowGuard`] is active.
+pub(crate) fn active_marconi_fast_cont_window() -> Option<MarconiFastContWindow> {
+    MARCONI_FAST_CONT_WINDOW.with(std::cell::Cell::get)
 }
 
 /// `ATLAS_QWEN4_PREFILL_MOE_EXPERT_MAJOR=1` (default off; needs WIDE): each layer runs its
@@ -378,12 +432,52 @@ pub(crate) fn exact_chunk_window_for_geometry(
         && ((start == 0 && end <= g.rows) || (multi_chunk && multi_window(rows, start, end, g)))
 }
 
+/// Pure geometry check for a Marconi fast-continuation suffix window
+/// `[start, start + rows)` carved out of an admitted aligned chunk.
+///
+/// On wide/tail geometry (`g.tail`) with `multi_chunk`, every fast-path kernel
+/// runs any `2..=g.rows` row count at any 4-aligned KV-block offset (QSA
+/// `COMPRESS_RATIO = 4`). Legacy fixed-width geometry keeps its strict check.
+pub(crate) fn marconi_fast_cont_window_for_geometry(
+    rows: usize,
+    start: usize,
+    multi_chunk: bool,
+    g: ChunkGeometry,
+) -> bool {
+    if exact_chunk_window_for_geometry(rows, start, multi_chunk, g) {
+        return true;
+    }
+    let Some(end) = start.checked_add(rows) else {
+        return false;
+    };
+    g.tail
+        && multi_chunk
+        && (2..=g.rows).contains(&rows)
+        && start.is_multiple_of(4)
+        && end <= g.total
+}
+
+pub(crate) fn marconi_fast_cont_window_admitted(rows: usize, start: usize) -> Result<bool> {
+    Ok(marconi_fast_cont_window_for_geometry(
+        rows,
+        start,
+        multi_chunk_selected()?,
+        geometry()?,
+    ))
+}
+
 pub(crate) fn chunk_window_for_selection(rows: usize, start: usize, multi_chunk: bool) -> bool {
     let g = geometry_or_legacy();
     if let Some(mixed) = active_mixed_moe_rows() {
         return start == 0
             && mixed.total_rows() == Some(rows)
             && chunk_window_for_geometry(mixed.prefill_rows, 0, multi_chunk, g);
+    }
+    if let Some(win) = active_marconi_fast_cont_window()
+        && win.contains(rows, start)
+        && marconi_fast_cont_window_for_geometry(rows, start, multi_chunk, g)
+    {
+        return true;
     }
     chunk_window_for_geometry(rows, start, multi_chunk, g)
 }
@@ -393,7 +487,14 @@ pub(crate) fn exact_chunk_window_for_selection(
     start: usize,
     multi_chunk: bool,
 ) -> bool {
-    exact_chunk_window_for_geometry(rows, start, multi_chunk, geometry_or_legacy())
+    let g = geometry_or_legacy();
+    if let Some(win) = active_marconi_fast_cont_window()
+        && win.contains(rows, start)
+        && marconi_fast_cont_window_for_geometry(rows, start, multi_chunk, g)
+    {
+        return true;
+    }
+    exact_chunk_window_for_geometry(rows, start, multi_chunk, g)
 }
 
 pub(crate) fn chunk_window_admitted(rows: usize, start: usize) -> Result<bool> {
@@ -735,6 +836,80 @@ mod tests {
             active_mixed_moe_rows(),
             None,
             "MixedMoeRowsGuard must restore state on unwind"
+        );
+    }
+
+    #[test]
+    fn marconi_fast_cont_window_admits_block_aligned_suffix_and_restores_on_unwind() {
+        let wide = ChunkGeometry {
+            rows: 8192,
+            total: WIDE_TOTAL_ROWS,
+            tail: true,
+        };
+        // Exact repro: leaf checkpoint at 18480 (1155 * 16, 18480 % 512 == 48).
+        assert!(!exact_chunk_window_for_geometry(6096, 18480, true, wide));
+        assert!(marconi_fast_cont_window_for_geometry(
+            6096, 18480, true, wide
+        ));
+        // Interleaved 512-row chunk split at 18480 -> 464 rows, and last-chunk tail 347 rows.
+        assert!(marconi_fast_cont_window_for_geometry(
+            464, 18480, true, wide
+        ));
+        assert!(marconi_fast_cont_window_for_geometry(
+            347, 18480, true, wide
+        ));
+        // Fail-closed: <2 rows, >W rows, non-4-aligned start, multi_chunk=false, or legacy geometry.
+        assert!(!marconi_fast_cont_window_for_geometry(1, 18480, true, wide));
+        assert!(!marconi_fast_cont_window_for_geometry(
+            8193, 18480, true, wide
+        ));
+        assert!(!marconi_fast_cont_window_for_geometry(
+            6096, 18482, true, wide
+        ));
+        assert!(!marconi_fast_cont_window_for_geometry(
+            6096, 18480, false, wide
+        ));
+        assert!(!marconi_fast_cont_window_for_geometry(
+            6096,
+            18480,
+            true,
+            LEGACY_GEOMETRY
+        ));
+
+        // Scoped guard admits exact window (and contained slices) under wide geometry and
+        // stays fail-closed for out-of-window queries or after drop / unwind.
+        assert_eq!(active_marconi_fast_cont_window(), None);
+        {
+            let _override =
+                ChunkRowsOverrideGuard(Some(CHUNK_ROWS_OVERRIDE.with(|c| c.replace(Some(8192)))));
+            let _guard = MarconiFastContWindowGuard::enter(6096, 18480);
+            assert!(exact_chunk_window_for_selection(6096, 18480, true));
+            assert!(chunk_window_for_selection(6096, 18480, true));
+            // Expert-major sub-slice inside [18480, 24576).
+            assert!(exact_chunk_window_for_selection(2048, 18480, true));
+            // Out-of-window queries remain fail-closed.
+            assert!(!exact_chunk_window_for_selection(6097, 18480, true));
+            assert!(!exact_chunk_window_for_selection(6096, 18464, true));
+            assert!(!exact_chunk_window_for_selection(6096, 18480, false));
+        }
+        assert_eq!(active_marconi_fast_cont_window(), None);
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _guard = MarconiFastContWindowGuard::enter(6096, 18480);
+            assert_eq!(
+                active_marconi_fast_cont_window(),
+                Some(MarconiFastContWindow {
+                    start: 18480,
+                    rows: 6096,
+                })
+            );
+            panic!("simulated panic inside marconi fast cont");
+        });
+        assert!(panicked.is_err());
+        assert_eq!(
+            active_marconi_fast_cont_window(),
+            None,
+            "MarconiFastContWindowGuard must restore state on unwind"
         );
     }
 }
