@@ -283,10 +283,13 @@ pub(super) fn load_layers(
             && qtip_moe::has_native_qtip_layer(store, &lp)
             && (i >= 64 || (qtip_skip_mask & (1u64 << i)) == 0);
         let use_qtip_layer = use_sidecar_qtip_layer || use_native_qtip_layer;
+        let has_pretransposed_t_slab =
+            store.contains(&format!("{lp}.mlp.experts.t_slab.gate_weight"));
         let has_base_routed_experts = store
             .contains(&format!("{lp}.mlp.experts.0.gate_proj.weight"))
             || store.contains(&format!("{lp}.mlp.experts.0.gate_proj.weight_packed"))
-            || store.contains(&format!("{lp}.mlp.experts.gate_up_proj"));
+            || store.contains(&format!("{lp}.mlp.experts.gate_up_proj"))
+            || has_pretransposed_t_slab;
         let qtip_decode_only = qtip_decode_only_env && has_base_routed_experts;
         let qwen4_native_fp8_moe = config.is_qwen4_exp()
             && config.weight_prefix != "mtp"
@@ -296,8 +299,14 @@ pub(super) fn load_layers(
             && !force_nvfp4_moe
             && !use_fq4_layer
             && (!use_qtip_layer || qtip_decode_only);
-        let skip_nvfp4_experts =
-            use_native_fp8_experts || use_fq4_layer || (use_qtip_layer && !qtip_decode_only);
+        let use_pretransposed_t_slab = has_pretransposed_t_slab
+            && !use_native_fp8_experts
+            && !use_fq4_layer
+            && (!use_qtip_layer || qtip_decode_only);
+        let skip_nvfp4_experts = use_native_fp8_experts
+            || use_fq4_layer
+            || (use_qtip_layer && !qtip_decode_only)
+            || use_pretransposed_t_slab;
         if use_qtip_layer {
             if qtip_decode_only {
                 let prefill_kind = if use_native_fp8_experts {
@@ -436,7 +445,16 @@ pub(super) fn load_layers(
             }
             let mut moe_layer =
                 MoeLayer::new(moe_weights, config.num_experts, gate_nvfp4, gpu, config)?;
+            if use_pretransposed_t_slab {
+                install_pretransposed_nvfp4_t_slab(store, &lp, config, gpu, &mut moe_layer)?;
+                if i == 0 {
+                    tracing::info!(
+                        "PRETRANSPOSED_NVFP4_T_SLAB active (48L/512E zero-transpose fast boot)"
+                    );
+                }
+            }
             if !use_fq4_layer
+                && !use_pretransposed_t_slab
                 && (!use_qtip_layer || qtip_decode_only)
                 && !use_native_fp8_experts
                 && let Some(groups) = store.routed_original_groups(&lp)
@@ -1139,6 +1157,80 @@ fn load_qwen4_hyper(
         rank,
         gpu,
     )
+}
+
+/// Loads pre-transposed contiguous NVFP4 routed expert T-slabs (`*.mlp.experts.t_slab.*`)
+/// directly from `store` into `moe_layer`, bypassing the boot-time GPU transpose pass.
+fn install_pretransposed_nvfp4_t_slab(
+    store: &WeightStore,
+    lp: &str,
+    config: &ModelConfig,
+    gpu: &dyn GpuBackend,
+    moe_layer: &mut MoeLayer,
+) -> Result<()> {
+    let e = config.num_experts;
+    let h = config.hidden_size;
+    let inter = config.moe_intermediate_size;
+    anyhow::ensure!(
+        e > 0 && h.is_multiple_of(64) && inter.is_multiple_of(64),
+        "pre-transposed NVFP4 T-slab requires 64-aligned (h={h}, inter={inter}) and e={e} > 0"
+    );
+
+    let load_proj = |short: &str, n_dim: usize, k_dim: usize| -> Result<Vec<QuantizedWeight>> {
+        let w_key = format!("{lp}.mlp.experts.t_slab.{short}_weight");
+        let s_key = format!("{lp}.mlp.experts.t_slab.{short}_scale");
+        let s2_key = format!("{lp}.mlp.experts.t_slab.{short}_scale_2");
+        let w_entry = store.get(&w_key)?;
+        let s_entry = store.get(&s_key)?;
+        let s2_entry = store.get(&s2_key)?;
+
+        let expected_w_shape = [e, k_dim / 2, n_dim];
+        let expected_s_shape = [e, k_dim / 16, n_dim];
+        anyhow::ensure!(
+            w_entry.shape == expected_w_shape,
+            "{w_key}: expected shape {:?}, got {:?}",
+            expected_w_shape,
+            w_entry.shape
+        );
+        anyhow::ensure!(
+            s_entry.shape == expected_s_shape,
+            "{s_key}: expected shape {:?}, got {:?}",
+            expected_s_shape,
+            s_entry.shape
+        );
+        anyhow::ensure!(
+            s2_entry.shape == [e],
+            "{s2_key}: expected shape [{e}], got {:?}",
+            s2_entry.shape
+        );
+
+        let mut s2_bytes = vec![0u8; e * 4];
+        gpu.copy_d2h(s2_entry.ptr, &mut s2_bytes)?;
+        let w_stride = (k_dim / 2) * n_dim;
+        let s_stride = (k_dim / 16) * n_dim;
+        let mut out = Vec::with_capacity(e);
+        for idx in 0..e {
+            let off = idx * 4;
+            let scale2 = f32::from_le_bytes([
+                s2_bytes[off],
+                s2_bytes[off + 1],
+                s2_bytes[off + 2],
+                s2_bytes[off + 3],
+            ]);
+            out.push(QuantizedWeight {
+                weight: w_entry.ptr.offset(idx * w_stride),
+                weight_scale: s_entry.ptr.offset(idx * s_stride),
+                weight_scale_2: scale2,
+                input_scale: spark_runtime::gpu::DevicePtr::NULL,
+            });
+        }
+        Ok(out)
+    };
+
+    let gate_t = load_proj("gate", inter, h)?;
+    let up_t = load_proj("up", inter, h)?;
+    let down_t = load_proj("down", h, inter)?;
+    moe_layer.install_pretransposed_routed_slabs(&gate_t, &up_t, &down_t, gpu)
 }
 
 #[cfg(test)]

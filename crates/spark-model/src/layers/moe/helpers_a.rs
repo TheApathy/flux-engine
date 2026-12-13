@@ -1553,6 +1553,45 @@ impl MoeLayer {
         let inter = config.moe_intermediate_size;
         let shared_inter = config.shared_expert_intermediate_size;
         let num_experts = self.weights.experts.len();
+        // Fast path: routed experts were loaded directly from pre-transposed T-slabs on disk
+        // (`*.mlp.experts.t_slab.*`). Only transpose the tiny shared expert if needed.
+        if self.gate_ptrs_t.is_some() && self.up_ptrs_t.is_some() && self.down_ptrs_t.is_some() {
+            if !self.weights.shared_expert.gate_proj.is_null() && shared_inter > 0 {
+                self.shared_gate_t =
+                    Some(self.weights.shared_expert.gate_proj.transpose_for_gemm(
+                        gpu,
+                        shared_inter,
+                        h,
+                    )?);
+                self.shared_up_t = Some(self.weights.shared_expert.up_proj.transpose_for_gemm(
+                    gpu,
+                    shared_inter,
+                    h,
+                )?);
+                self.shared_down_t =
+                    Some(self.weights.shared_expert.down_proj.transpose_for_gemm(
+                        gpu,
+                        h,
+                        shared_inter,
+                    )?);
+                if !keep_originals {
+                    gpu.synchronize(gpu.default_stream())?;
+                    for proj in [
+                        &mut self.weights.shared_expert.gate_proj,
+                        &mut self.weights.shared_expert.up_proj,
+                        &mut self.weights.shared_expert.down_proj,
+                    ] {
+                        if !proj.weight.is_null() {
+                            gpu.free(proj.weight)?;
+                            gpu.free(proj.weight_scale)?;
+                            proj.weight = DevicePtr::NULL;
+                            proj.weight_scale = DevicePtr::NULL;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
         anyhow::ensure!(
             self.routed_bounded_transpose_owners.is_empty(),
             "bounded routed transpose owners are already installed"
@@ -1972,6 +2011,28 @@ impl MoeLayer {
             )?;
         }
 
+        Ok(())
+    }
+
+    /// Installs pre-transposed NVFP4 routed expert pointer tables loaded directly from
+    /// contiguous `*.mlp.experts.t_slab.*` safetensors slabs (zero boot-time transpose).
+    pub fn install_pretransposed_routed_slabs(
+        &mut self,
+        gate_t: &[QuantizedWeight],
+        up_t: &[QuantizedWeight],
+        down_t: &[QuantizedWeight],
+        gpu: &dyn GpuBackend,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            gate_t.len() == up_t.len() && gate_t.len() == down_t.len() && !gate_t.is_empty(),
+            "pre-transposed routed slab length mismatch: gate={}, up={}, down={}",
+            gate_t.len(),
+            up_t.len(),
+            down_t.len()
+        );
+        self.gate_ptrs_t = Some(build_ptr_table_from_qw(gate_t, gpu)?);
+        self.up_ptrs_t = Some(build_ptr_table_from_qw(up_t, gpu)?);
+        self.down_ptrs_t = Some(build_ptr_table_from_qw(down_t, gpu)?);
         Ok(())
     }
 
