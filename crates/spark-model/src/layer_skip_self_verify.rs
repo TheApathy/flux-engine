@@ -341,6 +341,17 @@ impl LayerSkipSelfVerifyState {
         self.phase == LayerSkipPhase::DraftLayerSkip && self.plan.should_skip_layer(idx)
     }
 
+    /// Returns `Some(&self.plan.skip_mask)` during [`LayerSkipPhase::DraftLayerSkip`]
+    /// and `None` during [`LayerSkipPhase::VerifyFullDepth`], allowing callers to
+    /// toggle `model.set_layer_skip_mask(state.active_skip_mask())` in one line.
+    #[must_use]
+    pub fn active_skip_mask(&self) -> Option<&[bool]> {
+        match self.phase {
+            LayerSkipPhase::DraftLayerSkip => Some(&self.plan.skip_mask),
+            LayerSkipPhase::VerifyFullDepth => None,
+        }
+    }
+
     /// Execute exact Leviathan maximal coupling, update counters, and adapt `active_gamma`.
     pub fn verify_draft_block_exact(
         &mut self,
@@ -496,5 +507,33 @@ mod tests {
             (3, 12)
         );
         assert!(s.active_gamma < 8);
+    }
+
+    #[test]
+    fn active_skip_mask_toggles_between_draft_and_verify_phases() {
+        let plan = LayerSkipPlan::build_even_skip_plan(40, &q4(40), true, 0.45, 8).unwrap();
+        let expected_mask = plan.skip_mask.clone();
+        let mut state = LayerSkipSelfVerifyState::new(plan);
+
+        // Initial phase is DraftLayerSkip.
+        assert_eq!(state.active_skip_mask(), Some(expected_mask.as_slice()));
+        for (i, &want) in expected_mask.iter().enumerate() {
+            assert_eq!(state.should_skip_layer(i), want, "draft layer {i}");
+        }
+
+        // Entering VerifyFullDepth clears the active skip mask.
+        state.enter_verify_phase();
+        assert_eq!(state.active_skip_mask(), None);
+        for i in 0..40 {
+            assert!(!state.should_skip_layer(i), "verify layer {i}");
+        }
+
+        // Re-entering DraftLayerSkip restores the validated skip mask.
+        state.enter_draft_phase();
+        assert_eq!(state.active_skip_mask(), Some(expected_mask.as_slice()));
+
+        // Abort rollback forces VerifyFullDepth and clears the active skip mask.
+        state.record_abort_rollback(2);
+        assert_eq!(state.active_skip_mask(), None);
     }
 }

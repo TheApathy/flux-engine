@@ -149,6 +149,31 @@ fn burst_gather_quiet_ms() -> u64 {
     })
 }
 
+/// Default concurrent vision-request slot limit (solo FIFO barrier, zero extra VRAM).
+const DEFAULT_VISION_MAX_SLOTS: usize = 1;
+/// Upper bound for `ATLAS_VISION_MAX_SLOTS`.
+const MAX_VISION_MAX_SLOTS: usize = 8;
+
+/// Parse `ATLAS_VISION_MAX_SLOTS`, defaulting to `1`, clamping valid positive
+/// integers to `1..=8`, and failing closed to `1` on invalid or zero values.
+#[must_use]
+pub(crate) fn parse_vision_max_slots(raw: Option<&str>) -> usize {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_VISION_MAX_SLOTS;
+    };
+    match trimmed.parse::<usize>() {
+        Ok(n) if n >= DEFAULT_VISION_MAX_SLOTS => n.min(MAX_VISION_MAX_SLOTS),
+        _ => DEFAULT_VISION_MAX_SLOTS,
+    }
+}
+
+/// Read `ATLAS_VISION_MAX_SLOTS` from the process environment (default `1`,
+/// clamped to `1..=8`, fail-closed to `1` on invalid values).
+#[must_use]
+pub(crate) fn vision_max_slots_from_env() -> usize {
+    parse_vision_max_slots(std::env::var("ATLAS_VISION_MAX_SLOTS").ok().as_deref())
+}
+
 /// Drain pending request queue and policy-select prefills to start.
 #[cfg(test)]
 pub(super) fn drain_pending_requests(
@@ -171,7 +196,7 @@ pub(super) fn drain_pending_requests_for_tick(
     max_batch_size: usize,
     interleave_active: bool,
 ) -> Vec<InferenceRequest> {
-    drain_pending_requests_with_gate_and_srpt(
+    drain_pending_requests_with_vision_slots(
         pending,
         active,
         prefilling,
@@ -179,6 +204,7 @@ pub(super) fn drain_pending_requests_for_tick(
         max_batch_size,
         &super::queue_gate::QUEUE_GATE,
         interleave_active,
+        vision_max_slots_from_env(),
     )
 }
 
@@ -202,6 +228,7 @@ pub(super) fn drain_pending_requests_with_gate(
     )
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn drain_pending_requests_with_gate_and_srpt(
     pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
     active: &[ActiveSeq],
@@ -210,6 +237,29 @@ fn drain_pending_requests_with_gate_and_srpt(
     max_batch_size: usize,
     gate: &super::queue_gate::QueueGate,
     interleave_active: bool,
+) -> Vec<InferenceRequest> {
+    drain_pending_requests_with_vision_slots(
+        pending,
+        active,
+        prefilling,
+        policy,
+        max_batch_size,
+        gate,
+        interleave_active,
+        DEFAULT_VISION_MAX_SLOTS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn drain_pending_requests_with_vision_slots(
+    pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
+    active: &[ActiveSeq],
+    prefilling: &[PrefillInProgress],
+    policy: &dyn SchedulingPolicy,
+    max_batch_size: usize,
+    gate: &super::queue_gate::QueueGate,
+    interleave_active: bool,
+    max_vision_slots: usize,
 ) -> Vec<InferenceRequest> {
     let (ref mtx, ref cv) = **pending;
     let mut g = mtx.lock();
@@ -294,20 +344,34 @@ fn drain_pending_requests_with_gate_and_srpt(
         return Vec::new();
     }
 
-    // Vision embeddings are model-owned rather than per-sequence, so image
-    // requests execute exclusively (drain active/prefilling work first, admit
-    // solo, and hold later requests until the vision turn finishes). Enforce a
-    // strict FIFO barrier at any queued image request so it never mixes with
-    // text batches and cannot be starved by later text arrivals.
+    // Vision embeddings are bounded by `max_vision_slots` (`ATLAS_VISION_MAX_SLOTS`,
+    // default 1). At `max_vision_slots == 1`, image requests execute exclusively
+    // (drain active/prefilling work first, admit solo, and hold later requests until
+    // the vision turn finishes). When `max_vision_slots > 1`, admit up to
+    // `max_vision_slots - in_flight` leading image requests without mixing text
+    // and vision in the same drain batch.
+    let max_vision_slots = max_vision_slots.clamp(DEFAULT_VISION_MAX_SLOTS, MAX_VISION_MAX_SLOTS);
+    let in_flight = active.len() + prefilling.len();
     let selected = if g.requests[0].has_images() {
-        if active.is_empty() && prefilling.is_empty() {
-            vec![0]
+        if max_vision_slots <= 1 {
+            if active.is_empty() && prefilling.is_empty() {
+                vec![0]
+            } else {
+                crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+                return Vec::new();
+            }
         } else {
-            crate::metrics::compat_metrics::set_scheduler_counts(
-                active.len() + prefilling.len(),
-                g.requests.len(),
-            );
-            return Vec::new();
+            let vision_headroom = max_vision_slots.saturating_sub(in_flight).min(cap);
+            if vision_headroom == 0 {
+                crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+                return Vec::new();
+            }
+            let vision_prefix_len = g
+                .requests
+                .iter()
+                .position(|req| !req.has_images())
+                .unwrap_or(g.requests.len());
+            (0..vision_prefix_len.min(vision_headroom)).collect()
         }
     } else {
         let text_prefix_len = g

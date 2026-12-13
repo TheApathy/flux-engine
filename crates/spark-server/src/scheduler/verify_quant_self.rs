@@ -86,8 +86,110 @@ fn logits_row_to_probs(raw: &[u8], fp32: bool, temperature: f32) -> Result<Vec<f
     Ok(vals)
 }
 
+/// Applies `min_p`, `top_k`, and `top_p` truncation filters in-place to a
+/// probability distribution and renormalizes the surviving mass to `1.0`.
+///
+/// Always retains at least the top-1 token (tie-broken by lowest token index).
+///
+/// # Errors
+/// Returns an error if `probs` is empty, contains negative or non-finite values,
+/// has zero total mass, or if `top_p` / `min_p` are out of valid bounds.
+pub(crate) fn apply_truncation_filters(
+    probs: &mut [f32],
+    top_k: usize,
+    top_p: f32,
+    min_p: f32,
+) -> Result<()> {
+    ensure!(!probs.is_empty(), "empty probability row");
+    ensure!(
+        top_p.is_finite() && top_p > 0.0 && top_p <= 1.0,
+        "invalid top_p: {top_p}"
+    );
+    ensure!(
+        min_p.is_finite() && (0.0..1.0).contains(&min_p),
+        "invalid min_p: {min_p}"
+    );
+
+    let mut max_idx = 0usize;
+    let mut max_prob = -1.0_f32;
+    for (idx, &p) in probs.iter().enumerate() {
+        ensure!(
+            p.is_finite() && p >= 0.0,
+            "negative or non-finite probability"
+        );
+        if p > max_prob {
+            max_prob = p;
+            max_idx = idx;
+        }
+    }
+    ensure!(max_prob > 0.0, "zero probability mass");
+
+    if min_p > 0.0 {
+        let threshold = min_p * max_prob;
+        for (idx, p) in probs.iter_mut().enumerate() {
+            if idx != max_idx && *p < threshold {
+                *p = 0.0;
+            }
+        }
+    }
+
+    let apply_top_k = top_k > 0 && top_k < probs.len();
+    let apply_top_p = top_p < 1.0;
+    if apply_top_k || apply_top_p {
+        let mut active: Vec<(usize, f32)> = probs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &p)| (p > 0.0).then_some((idx, p)))
+            .collect();
+        ensure!(!active.is_empty(), "degenerate filtered probability row");
+
+        let desc_cmp =
+            |a: &(usize, f32), b: &(usize, f32)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+
+        if apply_top_k && top_k < active.len() {
+            active.select_nth_unstable_by(top_k, desc_cmp);
+            for &(idx, _) in &active[top_k..] {
+                probs[idx] = 0.0;
+            }
+            active.truncate(top_k);
+        }
+
+        if apply_top_p {
+            active.sort_unstable_by(desc_cmp);
+            let active_sum: f64 = active.iter().map(|&(_, p)| f64::from(p)).sum();
+            let target = f64::from(top_p) * active_sum;
+            let mut cum = 0.0_f64;
+            let mut keep = 0usize;
+            for &(_, p) in &active {
+                cum += f64::from(p);
+                keep += 1;
+                if cum >= target {
+                    break;
+                }
+            }
+            for &(idx, _) in &active[keep..] {
+                probs[idx] = 0.0;
+            }
+        }
+    }
+
+    let sum: f64 = probs.iter().map(|&p| f64::from(p)).sum();
+    ensure!(
+        sum > 0.0 && sum.is_finite(),
+        "degenerate filtered probability sum"
+    );
+    let inv_sum = 1.0_f64 / sum;
+    for p in probs.iter_mut() {
+        if *p > 0.0 {
+            *p = (f64::from(*p) * inv_sum) as f32;
+        }
+    }
+    Ok(())
+}
+
 fn is_pure_stochastic_coupling(a: &ActiveSeq, think: &ThinkSpecCtx<'_>) -> bool {
-    a.temperature > 0.0
+    a.temperature.is_finite()
+        && a.temperature > 0.0
         && !a.inside_thinking
         && !think.adaptive_sampling
         && a.repetition_penalty == 1.0
@@ -97,22 +199,26 @@ fn is_pure_stochastic_coupling(a: &ActiveSeq, think: &ThinkSpecCtx<'_>) -> bool 
         && a.dry_multiplier <= 0.0
         && a.logit_bias.is_empty()
         && a.top_logprobs.is_none()
-        && a.top_k == 0
-        && (a.top_p >= 1.0 || a.top_p <= 0.0)
-        && a.min_p <= 0.0
+        && a.top_p.is_finite()
+        && a.top_p > 0.0
+        && a.top_p <= 1.0
+        && a.min_p.is_finite()
+        && (0.0..1.0).contains(&a.min_p)
 }
 
 fn copy_draft_probs(
     model: &dyn Model,
     logits: spark_runtime::gpu::DevicePtr,
     vocab: usize,
-    temperature: f32,
+    a: &ActiveSeq,
 ) -> Result<Vec<f32>> {
     let fp32 = model.logits_ptr_is_fp32(logits);
     let elem_bytes = if fp32 { 4 } else { 2 };
     let mut raw = vec![0u8; vocab * elem_bytes];
     model.copy_logits_to_host(logits, &mut raw)?;
-    logits_row_to_probs(&raw, fp32, temperature)
+    let mut probs = logits_row_to_probs(&raw, fp32, a.temperature)?;
+    apply_truncation_filters(&mut probs, a.top_k as usize, a.top_p, a.min_p)?;
+    Ok(probs)
 }
 
 fn verify_stochastic_coupling(
@@ -133,7 +239,9 @@ fn verify_stochastic_coupling(
     for r in 0..=draft_tokens.len() {
         let mut raw = vec![0u8; row_bytes];
         model.copy_logits_to_host(base.offset(r * row_bytes), &mut raw)?;
-        p_rows.push(logits_row_to_probs(&raw, fp32, a.temperature)?);
+        let mut probs = logits_row_to_probs(&raw, fp32, a.temperature)?;
+        apply_truncation_filters(&mut probs, a.top_k as usize, a.top_p, a.min_p)?;
+        p_rows.push(probs);
     }
     let p_refs: Vec<&[f32]> = p_rows.iter().map(Vec::as_slice).collect();
     let q_refs: Vec<&[f32]> = q_rows.iter().map(Vec::as_slice).collect();
@@ -228,7 +336,7 @@ pub fn step_quant_self_verify(
             }
         };
         if stochastic {
-            let Ok(q_probs) = copy_draft_probs(model, logits, vocab, a.temperature) else {
+            let Ok(q_probs) = copy_draft_probs(model, logits, vocab, a) else {
                 break;
             };
             let u = splitmix64_u01(
@@ -492,5 +600,196 @@ mod tests {
         assert!((proposer.mean_accepted() - 6.0).abs() < 1e-6);
         assert!(validate_verify_qrow_bounds(50, 16).is_ok());
         assert!(validate_verify_qrow_bounds(51, 5).is_err());
+    }
+
+    #[test]
+    fn apply_truncation_filters_preserves_sum_and_exact_top_k_top_p_min_p() {
+        // 64-token geometric distribution so top_k=20, top_p=0.95, min_p=0.05 all engage cleanly.
+        let mut raw: Vec<f32> = (0..64).map(|i| 0.78_f32.powi(i)).collect();
+        let norm: f32 = raw.iter().sum();
+        for p in &mut raw {
+            *p /= norm;
+        }
+
+        // 1. min_p=0.05 alone keeps only tokens >= 0.05 * max_prob and renormalizes to 1.0.
+        let mut p_min = raw.clone();
+        apply_truncation_filters(&mut p_min, 0, 1.0, 0.05).expect("min_p filter");
+        let sum_min: f64 = p_min.iter().map(|&x| f64::from(x)).sum();
+        assert!((sum_min - 1.0).abs() < 1e-6, "sum={sum_min}");
+        let min_thresh = 0.05 * raw[0];
+        for (i, (&orig, &filt)) in raw.iter().zip(p_min.iter()).enumerate() {
+            if orig < min_thresh {
+                assert_eq!(filt, 0.0, "token {i} below min_p threshold must be zeroed");
+            } else {
+                assert!(filt > 0.0, "token {i} above min_p threshold must survive");
+            }
+        }
+
+        // 2. top_k=20 alone keeps exactly 20 tokens and renormalizes to 1.0.
+        let mut p_k = raw.clone();
+        apply_truncation_filters(&mut p_k, 20, 1.0, 0.0).expect("top_k filter");
+        let sum_k: f64 = p_k.iter().map(|&x| f64::from(x)).sum();
+        assert!((sum_k - 1.0).abs() < 1e-6, "sum={sum_k}");
+        let kept_k = p_k.iter().filter(|&&x| x > 0.0).count();
+        assert_eq!(kept_k, 20);
+        assert!(p_k[..20].iter().all(|&x| x > 0.0));
+        assert!(p_k[20..].iter().all(|&x| x == 0.0));
+
+        // 3. Combined Qwen-style top_k=20, top_p=0.95, min_p=0.05.
+        let mut p_all = raw.clone();
+        apply_truncation_filters(&mut p_all, 20, 0.95, 0.05).expect("combined filter");
+        let sum_all: f64 = p_all.iter().map(|&x| f64::from(x)).sum();
+        assert!((sum_all - 1.0).abs() < 1e-6, "sum={sum_all}");
+        let kept_all = p_all.iter().filter(|&&x| x > 0.0).count();
+        assert!((1..=20).contains(&kept_all), "kept={kept_all}");
+        assert!(p_all[0] > 0.0, "top-1 must always survive");
+
+        // 4. Extreme top_p and min_p always retain top-1 with probability 1.0.
+        let mut p_extreme = vec![0.1, 0.45, 0.25, 0.2];
+        apply_truncation_filters(&mut p_extreme, 1, 1e-6, 0.9999).expect("extreme filter");
+        assert!((p_extreme[1] - 1.0).abs() < 1e-6);
+        assert_eq!(p_extreme[0], 0.0);
+        assert_eq!(p_extreme[2], 0.0);
+        assert_eq!(p_extreme[3], 0.0);
+
+        // 5. Invalid inputs fail closed.
+        assert!(apply_truncation_filters(&mut [], 20, 0.95, 0.05).is_err());
+        assert!(apply_truncation_filters(&mut [0.5, 0.5], 20, 0.0, 0.0).is_err());
+        assert!(apply_truncation_filters(&mut [0.5, 0.5], 20, 1.1, 0.0).is_err());
+        assert!(apply_truncation_filters(&mut [0.5, 0.5], 20, 0.95, -0.01).is_err());
+        assert!(apply_truncation_filters(&mut [0.5, 0.5], 20, 0.95, 1.0).is_err());
+        assert!(apply_truncation_filters(&mut [f32::NAN, 1.0], 20, 0.95, 0.0).is_err());
+        assert!(apply_truncation_filters(&mut [-0.1, 1.1], 20, 0.95, 0.0).is_err());
+    }
+
+    #[test]
+    fn is_pure_stochastic_coupling_admits_truncation_filters_and_rejects_stateful_penalties() {
+        let mut seq = crate::scheduler::test_fixtures::active_seq(ResponseSink::Blocking(None), 0);
+        let think = ThinkSpecCtx {
+            enabled: false,
+            code_fence_token: None,
+            reflection_suppress_ids: &[],
+            adaptive_sampling: false,
+            honor_eos_inside_thinking: None,
+        };
+
+        // Qwen3.8 default thinking sampling params: temperature=1.0, top_p=0.95, top_k=20.
+        seq.temperature = 1.0;
+        seq.top_k = 20;
+        seq.top_p = 0.95;
+        seq.min_p = 0.0;
+        assert!(is_pure_stochastic_coupling(&seq, &think));
+
+        // Adding min_p in [0.0, 1.0) is also admitted.
+        seq.min_p = 0.05;
+        assert!(is_pure_stochastic_coupling(&seq, &think));
+
+        // Out-of-range top_p / min_p or greedy temperature=0.0 are rejected.
+        seq.top_p = 0.0;
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+        seq.top_p = 0.95;
+        seq.min_p = 1.0;
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+        seq.min_p = 0.05;
+        seq.temperature = 0.0;
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+        seq.temperature = 1.0;
+
+        // Stateful penalties and logprobs remain conservatively rejected.
+        seq.repetition_penalty = 1.1;
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+        seq.repetition_penalty = 1.0;
+
+        seq.presence_penalty = 0.5;
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+        seq.presence_penalty = 0.0;
+
+        seq.dry_multiplier = 0.8;
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+        seq.dry_multiplier = 0.0;
+
+        seq.logit_bias.push((42, 1.0));
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+        seq.logit_bias.clear();
+
+        seq.top_logprobs = Some(5);
+        assert!(!is_pure_stochastic_coupling(&seq, &think));
+    }
+
+    #[test]
+    fn filtered_leviathan_coupling_maintains_exact_zero_kl() {
+        let vocab = 32usize;
+        // Distinct draft (q) and target (p) distributions over 32 tokens.
+        let mut p: Vec<f32> = (0..vocab)
+            .map(|i| (-(i as f32) * 0.22 + ((i % 5) as f32) * 0.15).exp())
+            .collect();
+        let mut q: Vec<f32> = (0..vocab)
+            .map(|i| (-(i as f32) * 0.19 + (((i + 2) % 5) as f32) * 0.25).exp())
+            .collect();
+
+        apply_truncation_filters(&mut p, 20, 0.95, 0.05).expect("filter p");
+        apply_truncation_filters(&mut q, 20, 0.95, 0.05).expect("filter q");
+
+        // 1. Exact analytical marginal of Leviathan maximal coupling equals p_filtered (KL == 0.0000).
+        let overlap: f64 = p
+            .iter()
+            .zip(q.iter())
+            .map(|(&pi, &qi)| f64::from(pi.min(qi)))
+            .sum();
+        let residual: Vec<f64> = p
+            .iter()
+            .zip(q.iter())
+            .map(|(&pi, &qi)| f64::from((pi - qi).max(0.0)))
+            .collect();
+        let res_sum: f64 = residual.iter().sum();
+        assert!(res_sum > 0.0, "p and q must diverge to exercise rejection");
+
+        let mut kl = 0.0_f64;
+        for i in 0..vocab {
+            let pi = f64::from(p[i]);
+            let qi = f64::from(q[i]);
+            let accept = if qi > 0.0 { (pi / qi).min(1.0) } else { 0.0 };
+            let marginal = qi * accept + (1.0 - overlap) * (residual[i] / res_sum);
+            assert!(
+                (marginal - pi).abs() < 1e-6,
+                "token {i}: marginal={marginal} != p_filtered={pi}"
+            );
+            if pi > 0.0 {
+                kl += pi * (pi / marginal).ln();
+            }
+        }
+        assert!(kl.abs() < 1e-7, "analytical KL must be 0.0000, got {kl}");
+
+        // 2. Monte Carlo verification through `leviathan_maximal_coupling_verify` never emits
+        //    a truncated token and converges tightly to `p_filtered`.
+        let trials = 20_000usize;
+        let mut counts = vec![0usize; vocab];
+        let p_rows = [p.as_slice(), p.as_slice()];
+        let q_rows = [q.as_slice()];
+        for seed in 0..trials as u64 {
+            let u_draft = splitmix64_u01(seed.wrapping_add(1), 7);
+            let draft = sample_categorical(&q, u_draft).expect("draft sample");
+            let (accepted, bonus) =
+                leviathan_maximal_coupling_verify(&[draft], &p_rows, &q_rows, seed, 100)
+                    .expect("leviathan verify");
+            let emitted = if accepted == 1 { draft } else { bonus } as usize;
+            assert!(
+                p[emitted] > 0.0,
+                "filtered verify emitted truncated token {emitted}"
+            );
+            counts[emitted] += 1;
+        }
+        let mut empirical_kl = 0.0_f64;
+        for i in 0..vocab {
+            let pi = f64::from(p[i]);
+            if pi > 0.0 {
+                let emp = (counts[i] as f64 / trials as f64).max(1e-12);
+                empirical_kl += pi * (pi / emp).ln();
+            }
+        }
+        assert!(
+            empirical_kl < 0.005,
+            "empirical KL too high: {empirical_kl}"
+        );
     }
 }

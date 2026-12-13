@@ -3,6 +3,7 @@
 //! Sub-modules of `main.rs`, factored out to keep the binary entry-point file ≤500 LoC.
 
 pub(crate) mod app_state;
+pub(crate) mod auto_profile;
 pub(crate) mod byte_count;
 mod context_extension;
 mod deepseek_spec_admission;

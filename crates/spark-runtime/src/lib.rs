@@ -6,6 +6,7 @@ pub mod alloc_receipt;
 pub mod autoematic;
 pub mod buffers;
 pub mod byte_resume;
+pub mod cluster_pd;
 #[cfg(feature = "cuda")]
 pub mod cublaslt;
 // Metal/no-cuda builds get unreachable stubs so spark-model's unconditional

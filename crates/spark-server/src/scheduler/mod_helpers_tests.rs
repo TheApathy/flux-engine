@@ -506,4 +506,139 @@ mod pending_queue {
         assert!(batch2.iter().all(|r| !r.has_images()));
         assert_eq!(queued(&p), 0);
     }
+
+    #[test]
+    fn vision_max_slots_env_parses_clamps_and_fails_closed() {
+        assert_eq!(parse_vision_max_slots(None), 1);
+        assert_eq!(parse_vision_max_slots(Some("")), 1);
+        assert_eq!(parse_vision_max_slots(Some("   ")), 1);
+        assert_eq!(parse_vision_max_slots(Some("0")), 1);
+        assert_eq!(parse_vision_max_slots(Some("-2")), 1);
+        assert_eq!(parse_vision_max_slots(Some("two")), 1);
+        assert_eq!(parse_vision_max_slots(Some("1")), 1);
+        assert_eq!(parse_vision_max_slots(Some(" 2 ")), 2);
+        assert_eq!(parse_vision_max_slots(Some("8")), 8);
+        assert_eq!(parse_vision_max_slots(Some("16")), 8);
+        assert_eq!(
+            parse_vision_max_slots(Some("999999999999999999999999999")),
+            1
+        );
+    }
+
+    #[test]
+    fn vision_drain_with_one_slot_preserves_solo_fifo_barrier() {
+        let p = pending();
+        let gate = super::super::queue_gate::QueueGate::new();
+        let (v1, _c1) = vision_blocking_request(vec![11; 32]);
+        let (v2, _c2) = vision_blocking_request(vec![22; 32]);
+        let (t1, _c3) = blocking_request(vec![33; 8]);
+        p.0.lock().requests.extend([v1, v2, t1]);
+
+        let first =
+            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 1);
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].prompt_tokens()[0], 11);
+        assert_eq!(queued(&p), 2);
+
+        let busy = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let blocked = drain_pending_requests_with_vision_slots(
+            &p,
+            &busy,
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            1,
+        );
+        assert!(blocked.is_empty());
+
+        let second =
+            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 1);
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].prompt_tokens()[0], 22);
+
+        let text =
+            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 1);
+        assert_eq!(text.len(), 1);
+        assert!(!text[0].has_images());
+        assert_eq!(text[0].prompt_tokens()[0], 33);
+        assert_eq!(queued(&p), 0);
+    }
+
+    #[test]
+    fn vision_drain_with_two_slots_admits_pair_and_holds_third_until_slot_frees() {
+        let p = pending();
+        let gate = super::super::queue_gate::QueueGate::new();
+        let (v1, _c1) = vision_blocking_request(vec![101; 32]);
+        let (v2, _c2) = vision_blocking_request(vec![102; 32]);
+        let (v3, _c3) = vision_blocking_request(vec![103; 32]);
+        let (t1, _c4) = blocking_request(vec![104; 8]);
+        p.0.lock().requests.extend([v1, v2, v3, t1]);
+
+        // 1. Idle queue admits 2 concurrent vision requests, holding v3 and t1.
+        let batch1 =
+            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 2);
+        let ids1: Vec<u32> = batch1.iter().map(|r| r.prompt_tokens()[0]).collect();
+        assert_eq!(ids1, vec![101, 102]);
+        assert!(batch1.iter().all(InferenceRequest::has_images));
+        assert_eq!(queued(&p), 2, "v3 and t1 remain queued");
+
+        // 2. While 2 sequences are in flight, v3 is held (and t1 cannot leapfrog).
+        let two_active = vec![
+            active_seq(ResponseSink::Blocking(None), 0),
+            active_seq(ResponseSink::Blocking(None), 1),
+        ];
+        let held_active = drain_pending_requests_with_vision_slots(
+            &p,
+            &two_active,
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            2,
+        );
+        assert!(held_active.is_empty());
+
+        let one_active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let one_prefill = vec![crate::scheduler::test_fixtures::prefill_in_progress(
+            ResponseSink::Blocking(None),
+        )];
+        let held_mixed = drain_pending_requests_with_vision_slots(
+            &p,
+            &one_active,
+            &one_prefill,
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            2,
+        );
+        assert!(held_mixed.is_empty());
+
+        // 3. Once one slot frees (in_flight == 1), v3 is admitted without mixing t1.
+        let batch2 = drain_pending_requests_with_vision_slots(
+            &p,
+            &one_active,
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            2,
+        );
+        let ids2: Vec<u32> = batch2.iter().map(|r| r.prompt_tokens()[0]).collect();
+        assert_eq!(ids2, vec![103]);
+        assert!(batch2[0].has_images());
+        assert_eq!(queued(&p), 1, "t1 remains queued behind v3");
+
+        // 4. Trailing text request drains once vision head-of-line clears.
+        let batch3 =
+            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 2);
+        assert_eq!(batch3.len(), 1);
+        assert!(!batch3[0].has_images());
+        assert_eq!(batch3[0].prompt_tokens()[0], 104);
+        assert_eq!(queued(&p), 0);
+    }
 }

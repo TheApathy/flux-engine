@@ -23,6 +23,10 @@ pub const TC_VERIFY_CUDA_MODULE: &str = "qtip_bennett_tc_gemm";
 pub const BENNETT3_TC_KERNEL_NAME: &str = "bennett3_tc_gemm_m16_bf16";
 /// CUDA kernel symbol for 4-bit Bennett-LUT `m16n8k16` Tensor-Core GEMM.
 pub const BENNETT4_TC_KERNEL_NAME: &str = "bennett4_tc_gemm_m16_bf16";
+/// CUDA kernel symbol for worklist-grouped 3-bit Bennett-LUT `m16n8k16` MoE Tensor-Core GEMM.
+pub const BENNETT3_MOE_TC_KERNEL_NAME: &str = "bennett3_moe_grouped_tc_gemm_m16_bf16";
+/// CUDA kernel symbol for worklist-grouped 4-bit Bennett-LUT `m16n8k16` MoE Tensor-Core GEMM.
+pub const BENNETT4_MOE_TC_KERNEL_NAME: &str = "bennett4_moe_grouped_tc_gemm_m16_bf16";
 /// Minimum batch size `M` admitted to the Tensor-Core verify path (`M = 1` stays on GEMV).
 pub const TC_VERIFY_MIN_M: usize = 2;
 /// Maximum batch size `M` admitted to a single `m16n8k16` M-tile.
@@ -129,6 +133,16 @@ impl TcVerifyKernel {
         }
     }
 
+    /// CUDA entry-point symbol name for the worklist-grouped MoE kernel inside
+    /// [`TC_VERIFY_CUDA_MODULE`].
+    #[must_use]
+    pub const fn grouped_symbol_name(self) -> &'static str {
+        match self {
+            Self::Bennett3M16Bf16 => BENNETT3_MOE_TC_KERNEL_NAME,
+            Self::Bennett4M16Bf16 => BENNETT4_MOE_TC_KERNEL_NAME,
+        }
+    }
+
     /// CUDA module name hosting this kernel.
     #[must_use]
     pub const fn module_name(self) -> &'static str {
@@ -176,6 +190,19 @@ pub enum TcVerifyRejectReason {
     InvalidGroupSize { group_size: usize, k_dim: usize },
     /// Launch grid dimension exceeds `u32::MAX`.
     GridOverflow { grid_x: usize },
+    /// Grouped MoE `max_active_experts` is zero or exceeds `u32::MAX`.
+    InvalidMaxActiveExperts { max_active_experts: usize },
+    /// Per-expert weight stride (`W_q` bytes) is smaller than the minimum packed
+    /// expert footprint or misaligned for 4-bit `uint32_t` loads.
+    InvalidExpertQStride {
+        expert_q_stride_bytes: u64,
+        min_required_bytes: u64,
+    },
+    /// Per-expert scale stride (`W_scales` elements) is smaller than `N * (K / group_size)`.
+    InvalidExpertScaleStride {
+        expert_s_stride_elems: u64,
+        min_required_elems: u64,
+    },
 }
 
 impl fmt::Display for TcVerifyRejectReason {
@@ -206,6 +233,25 @@ impl fmt::Display for TcVerifyRejectReason {
             Self::GridOverflow { grid_x } => {
                 write!(f, "computed grid_x={grid_x} exceeds u32::MAX")
             }
+            Self::InvalidMaxActiveExperts { max_active_experts } => write!(
+                f,
+                "max_active_experts={max_active_experts} must be in 1..={}",
+                u32::MAX
+            ),
+            Self::InvalidExpertQStride {
+                expert_q_stride_bytes,
+                min_required_bytes,
+            } => write!(
+                f,
+                "expert_q_stride_bytes={expert_q_stride_bytes} must be >= {min_required_bytes} (and 4-byte aligned for 4-bit)"
+            ),
+            Self::InvalidExpertScaleStride {
+                expert_s_stride_elems,
+                min_required_elems,
+            } => write!(
+                f,
+                "expert_s_stride_elems={expert_s_stride_elems} must be >= {min_required_elems}"
+            ),
         }
     }
 }
@@ -334,10 +380,167 @@ impl TcVerifyPlan {
     }
 }
 
+/// Validated launch plan for the worklist-grouped `m16n8k16` Bennett-LUT MoE
+/// Tensor-Core kernel (`gridDim.z = max_active_experts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupedTcVerifyPlan {
+    base: TcVerifyPlan,
+    max_active_experts: usize,
+    expert_q_stride_bytes: u64,
+    expert_s_stride_elems: u64,
+    grid_dim: [u32; 3],
+}
+
+impl GroupedTcVerifyPlan {
+    /// Validates grouped MoE geometry, active-expert worklist bound, and per-expert
+    /// weight/scale strides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TcVerifyRejectReason`] describing the first violated invariant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        max_m_rows: usize,
+        max_active_experts: usize,
+        n_cols: usize,
+        k_dim: usize,
+        group_size: usize,
+        bits: u8,
+        expert_q_stride_bytes: u64,
+        expert_s_stride_elems: u64,
+    ) -> Result<Self, TcVerifyRejectReason> {
+        let base = TcVerifyPlan::try_new(max_m_rows, n_cols, k_dim, group_size, bits)?;
+        if max_active_experts == 0 {
+            return Err(TcVerifyRejectReason::InvalidMaxActiveExperts { max_active_experts });
+        }
+        let grid_z = u32::try_from(max_active_experts)
+            .map_err(|_| TcVerifyRejectReason::InvalidMaxActiveExperts { max_active_experts })?;
+
+        let n_u64 = n_cols as u64;
+        let k_u64 = k_dim as u64;
+        let min_q_bytes = n_u64.saturating_mul(k_u64).saturating_mul(u64::from(bits)) / 8;
+        if expert_q_stride_bytes < min_q_bytes
+            || (bits == 4 && !expert_q_stride_bytes.is_multiple_of(4))
+        {
+            return Err(TcVerifyRejectReason::InvalidExpertQStride {
+                expert_q_stride_bytes,
+                min_required_bytes: min_q_bytes,
+            });
+        }
+
+        let num_groups = (k_dim / group_size) as u64;
+        let min_s_elems = n_u64.saturating_mul(num_groups);
+        if expert_s_stride_elems < min_s_elems {
+            return Err(TcVerifyRejectReason::InvalidExpertScaleStride {
+                expert_s_stride_elems,
+                min_required_elems: min_s_elems,
+            });
+        }
+
+        let base_grid = base.grid_dim();
+        Ok(Self {
+            base,
+            max_active_experts,
+            expert_q_stride_bytes,
+            expert_s_stride_elems,
+            grid_dim: [base_grid[0], base_grid[1], grid_z],
+        })
+    }
+
+    /// Selected Tensor-Core kernel variant (`3`-bit or `4`-bit).
+    #[must_use]
+    pub const fn kernel(&self) -> TcVerifyKernel {
+        self.base.kernel()
+    }
+
+    /// CUDA entry-point symbol name for this grouped MoE plan.
+    #[must_use]
+    pub const fn symbol_name(&self) -> &'static str {
+        self.base.kernel().grouped_symbol_name()
+    }
+
+    /// CUDA module name for this plan.
+    #[must_use]
+    pub const fn module_name(&self) -> &'static str {
+        self.base.module_name()
+    }
+
+    /// Admitted batch size upper bound `M` (`2..=16`).
+    #[must_use]
+    pub const fn max_m_rows(&self) -> usize {
+        self.base.m_rows()
+    }
+
+    /// Upper bound on active experts dispatched along `gridDim.z`.
+    #[must_use]
+    pub const fn max_active_experts(&self) -> usize {
+        self.max_active_experts
+    }
+
+    /// Admitted output width `N`.
+    #[must_use]
+    pub const fn n_cols(&self) -> usize {
+        self.base.n_cols()
+    }
+
+    /// Admitted inner dimension `K`.
+    #[must_use]
+    pub const fn k_dim(&self) -> usize {
+        self.base.k_dim()
+    }
+
+    /// Admitted quantization `group_size`.
+    #[must_use]
+    pub const fn group_size(&self) -> usize {
+        self.base.group_size()
+    }
+
+    /// Byte stride between adjacent experts in `W_q`.
+    #[must_use]
+    pub const fn expert_q_stride_bytes(&self) -> u64 {
+        self.expert_q_stride_bytes
+    }
+
+    /// Element stride (`__half` count) between adjacent experts in `W_scales`.
+    #[must_use]
+    pub const fn expert_s_stride_elems(&self) -> u64 {
+        self.expert_s_stride_elems
+    }
+
+    /// CUDA launch grid dimensions `(grid_x, grid_y, max_active_experts)`.
+    #[must_use]
+    pub const fn grid_dim(&self) -> [u32; 3] {
+        self.grid_dim
+    }
+
+    /// CUDA launch block dimensions `(128, 1, 1)`.
+    #[must_use]
+    pub const fn block_dim(&self) -> [u32; 3] {
+        self.base.block_dim()
+    }
+}
+
+/// Device pointers describing a compact grouped MoE worklist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GroupedMoeWorklist {
+    /// `[max_active_experts]` `int32_t` active expert IDs.
+    pub active_exps: DevicePtr,
+    /// `[max_active_experts]` `int32_t` token-slot base offsets in `exp_toks`/`y_bf16`.
+    pub active_offsets: DevicePtr,
+    /// `[1]` `int32_t` active expert count on device.
+    pub num_active: DevicePtr,
+    /// `[num_experts]` `int32_t` assigned token count per expert.
+    pub exp_counts: DevicePtr,
+    /// `[picks]` `int32_t` gathered token row indices into `x_bf16`.
+    pub exp_toks: DevicePtr,
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<TcVerifyKernel>();
     assert_send_sync::<TcVerifyPlan>();
+    assert_send_sync::<GroupedTcVerifyPlan>();
+    assert_send_sync::<GroupedMoeWorklist>();
     assert_send_sync::<TcVerifyRejectReason>();
     assert_send_sync::<TcVerifyEnvError>();
 };
@@ -354,6 +557,8 @@ pub fn env_enabled_cached() -> bool {
 struct BennettTcHandles {
     b3: KernelHandle,
     b4: KernelHandle,
+    b3_moe: KernelHandle,
+    b4_moe: KernelHandle,
 }
 
 fn tc_handles(gpu: &dyn GpuBackend) -> Option<BennettTcHandles> {
@@ -365,13 +570,25 @@ fn tc_handles(gpu: &dyn GpuBackend) -> Option<BennettTcHandles> {
         let b4 = gpu
             .kernel(TC_VERIFY_CUDA_MODULE, BENNETT4_TC_KERNEL_NAME)
             .ok()?;
-        Some(BennettTcHandles { b3, b4 })
+        let b3_moe = gpu
+            .kernel(TC_VERIFY_CUDA_MODULE, BENNETT3_MOE_TC_KERNEL_NAME)
+            .ok()?;
+        let b4_moe = gpu
+            .kernel(TC_VERIFY_CUDA_MODULE, BENNETT4_MOE_TC_KERNEL_NAME)
+            .ok()?;
+        Some(BennettTcHandles {
+            b3,
+            b4,
+            b3_moe,
+            b4_moe,
+        })
     })
 }
 
-/// Preflights the `qtip_bennett_tc_gemm` kernels when `ATLAS_QTIP_TC_VERIFY=1`.
+/// Preflights the `qtip_bennett_tc_gemm` dense and worklist-grouped MoE kernels
+/// when `ATLAS_QTIP_TC_VERIFY=1`.
 ///
-/// Returns `Ok(true)` if enabled and both 3-bit and 4-bit Tensor-Core kernels loaded.
+/// Returns `true` if enabled and all 3-bit and 4-bit Tensor-Core kernels loaded.
 pub fn preflight_tc_verify(gpu: &dyn GpuBackend) -> bool {
     if !env_enabled_cached() {
         return false;
@@ -381,7 +598,7 @@ pub fn preflight_tc_verify(gpu: &dyn GpuBackend) -> bool {
     LOGGED.call_once(|| {
         if ready {
             tracing::info!(
-                "ENGAGED {TC_VERIFY_ENV}=1: Blackwell Tensor-Core Bennett-LUT M<=16 GEMM ({TC_VERIFY_CUDA_MODULE})"
+                "ENGAGED {TC_VERIFY_ENV}=1: Blackwell Tensor-Core Bennett-LUT M<=16 dense + grouped MoE GEMM ({TC_VERIFY_CUDA_MODULE})"
             );
         } else {
             tracing::warn!(
@@ -428,6 +645,59 @@ pub fn try_launch_bennett_tc_gemm(
         .arg_u32(plan.n_cols() as u32)
         .arg_u32(plan.k_dim() as u32)
         .arg_u32(plan.group_size() as u32)
+        .launch(stream)?;
+    Ok(true)
+}
+
+/// Launches `bennett3_moe_grouped_tc_gemm_m16_bf16` or
+/// `bennett4_moe_grouped_tc_gemm_m16_bf16` for a validated [`GroupedTcVerifyPlan`].
+///
+/// Zero overhead (`Ok(false)`) when `ATLAS_QTIP_TC_VERIFY` is disabled or the
+/// grouped kernels are unavailable.
+///
+/// # Errors
+///
+/// Propagates any CUDA kernel launch error from `gpu`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_launch_grouped_bennett_tc_gemm(
+    gpu: &dyn GpuBackend,
+    plan: &GroupedTcVerifyPlan,
+    worklist: GroupedMoeWorklist,
+    w_q: DevicePtr,
+    w_scales_fp16: DevicePtr,
+    lut16_fp16: DevicePtr,
+    x_bf16: DevicePtr,
+    y_bf16: DevicePtr,
+    stream: u64,
+) -> Result<bool> {
+    if !env_enabled_cached() {
+        return Ok(false);
+    }
+    let Some(handles) = tc_handles(gpu) else {
+        return Ok(false);
+    };
+    let handle = match plan.kernel() {
+        TcVerifyKernel::Bennett3M16Bf16 => handles.b3_moe,
+        TcVerifyKernel::Bennett4M16Bf16 => handles.b4_moe,
+    };
+    KernelLaunch::new(gpu, handle)
+        .grid(plan.grid_dim())
+        .block(plan.block_dim())
+        .arg_ptr(worklist.active_exps)
+        .arg_ptr(worklist.active_offsets)
+        .arg_ptr(worklist.num_active)
+        .arg_ptr(worklist.exp_counts)
+        .arg_ptr(worklist.exp_toks)
+        .arg_ptr(w_q)
+        .arg_ptr(w_scales_fp16)
+        .arg_ptr(lut16_fp16)
+        .arg_ptr(x_bf16)
+        .arg_ptr(y_bf16)
+        .arg_u32(plan.n_cols() as u32)
+        .arg_u32(plan.k_dim() as u32)
+        .arg_u32(plan.group_size() as u32)
+        .arg_u64(plan.expert_q_stride_bytes())
+        .arg_u64(plan.expert_s_stride_elems())
         .launch(stream)?;
     Ok(true)
 }
@@ -562,6 +832,79 @@ mod tests {
             Err(TcVerifyRejectReason::InvalidGroupSize {
                 group_size: 96,
                 k_dim: 128
+            })
+        );
+    }
+
+    #[test]
+    fn grouped_plan_admits_valid_moe_shapes_and_strides() {
+        // 3-bit Qwen4 W13-like slice: N=1024, K=2048, group_size=128, max_active=64
+        let q3_stride = (1024u64 * 2048 * 3) / 8;
+        let s3_stride = 1024u64 * (2048 / 128);
+        let p3 = GroupedTcVerifyPlan::try_new(8, 64, 1024, 2048, 128, 3, q3_stride, s3_stride)
+            .expect("valid 3-bit grouped MoE plan");
+        assert_eq!(p3.kernel(), TcVerifyKernel::Bennett3M16Bf16);
+        assert_eq!(p3.symbol_name(), BENNETT3_MOE_TC_KERNEL_NAME);
+        assert_eq!(p3.module_name(), TC_VERIFY_CUDA_MODULE);
+        assert_eq!(p3.max_m_rows(), 8);
+        assert_eq!(p3.max_active_experts(), 64);
+        assert_eq!(p3.n_cols(), 1024);
+        assert_eq!(p3.k_dim(), 2048);
+        assert_eq!(p3.group_size(), 128);
+        assert_eq!(p3.expert_q_stride_bytes(), q3_stride);
+        assert_eq!(p3.expert_s_stride_elems(), s3_stride);
+        assert_eq!(p3.grid_dim(), [128, 1, 64]);
+        assert_eq!(p3.block_dim(), [128, 1, 1]);
+
+        // 4-bit Qwen4 W2-like slice: N=2048, K=512, per-row scale (group_size=512), M=16
+        let q4_stride = (2048u64 * 512 * 4) / 8 + 256; // padded 256-byte aligned stride
+        let s4_stride = 2048u64;
+        let p4 = GroupedTcVerifyPlan::try_new(16, 128, 2048, 512, 512, 4, q4_stride, s4_stride)
+            .expect("valid 4-bit grouped MoE plan");
+        assert_eq!(p4.kernel(), TcVerifyKernel::Bennett4M16Bf16);
+        assert_eq!(p4.symbol_name(), BENNETT4_MOE_TC_KERNEL_NAME);
+        assert_eq!(p4.grid_dim(), [256, 1, 128]);
+    }
+
+    #[test]
+    fn grouped_plan_rejects_invalid_experts_and_strides() {
+        let min_q4 = (512u64 * 2048 * 4) / 8;
+        let min_s = 512u64 * (2048 / 128);
+
+        assert_eq!(
+            GroupedTcVerifyPlan::try_new(1, 32, 512, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 1 })
+        );
+        assert_eq!(
+            GroupedTcVerifyPlan::try_new(17, 32, 512, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 17 })
+        );
+        assert_eq!(
+            GroupedTcVerifyPlan::try_new(8, 0, 512, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::InvalidMaxActiveExperts {
+                max_active_experts: 0
+            })
+        );
+        assert_eq!(
+            GroupedTcVerifyPlan::try_new(8, 32, 512, 2048, 128, 4, min_q4 - 4, min_s),
+            Err(TcVerifyRejectReason::InvalidExpertQStride {
+                expert_q_stride_bytes: min_q4 - 4,
+                min_required_bytes: min_q4,
+            })
+        );
+        // 4-bit stride must be 4-byte aligned for uint32_t loads
+        assert_eq!(
+            GroupedTcVerifyPlan::try_new(8, 32, 512, 2048, 128, 4, min_q4 + 2, min_s),
+            Err(TcVerifyRejectReason::InvalidExpertQStride {
+                expert_q_stride_bytes: min_q4 + 2,
+                min_required_bytes: min_q4,
+            })
+        );
+        assert_eq!(
+            GroupedTcVerifyPlan::try_new(8, 32, 512, 2048, 128, 4, min_q4, min_s - 1),
+            Err(TcVerifyRejectReason::InvalidExpertScaleStride {
+                expert_s_stride_elems: min_s - 1,
+                min_required_elems: min_s,
             })
         );
     }

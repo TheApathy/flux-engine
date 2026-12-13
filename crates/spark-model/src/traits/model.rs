@@ -749,6 +749,19 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Install or clear an active per-layer skip mask for layer-skipping
+    /// self-speculative drafting (`Some(mask)` during `DraftLayerSkip`, `None`
+    /// during `VerifyFullDepth`). Default: no-op.
+    fn set_layer_skip_mask(&self, _mask: Option<&[bool]>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Number of layers currently marked skipped by [`Self::set_layer_skip_mask`].
+    /// Default: `0`.
+    fn active_layer_skip_count(&self) -> usize {
+        0
+    }
+
     /// Qualification-only exact digest of live Qwen4 recurrent state and the
     /// logically committed KV prefix.  The universal default is inert; the
     /// Qwen4 transformer backend fails closed when its receipt env is armed.
@@ -2020,6 +2033,18 @@ mod dflash_capacity_abi_tests {
         }
         let _: fn(&dyn Model, &[u32]) = warm_flat;
         let _: fn(&dyn Model, &[(&[u32], &[u32])]) = warm_seqs;
+    }
+
+    #[test]
+    fn layer_skip_mask_methods_are_object_safe() {
+        fn set_mask(model: &dyn Model, mask: Option<&[bool]>) -> anyhow::Result<()> {
+            model.set_layer_skip_mask(mask)
+        }
+        fn skip_count(model: &dyn Model) -> usize {
+            model.active_layer_skip_count()
+        }
+        let _: fn(&dyn Model, Option<&[bool]>) -> anyhow::Result<()> = set_mask;
+        let _: fn(&dyn Model) -> usize = skip_count;
     }
 }
 

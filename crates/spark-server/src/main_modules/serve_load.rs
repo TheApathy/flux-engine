@@ -612,6 +612,12 @@ pub(crate) fn load_model(
         gpu.compute_capability(),
     )
     .map_err(anyhow::Error::msg)?;
+    let _auto_profile = super::auto_profile::apply_auto_profile_defaults(
+        &config.model_type,
+        config.is_qwen4_exp(),
+        super::auto_profile::sm_arch_from_compute_capability(gpu.compute_capability()),
+    )
+    .map_err(anyhow::Error::msg)?;
 
     // 2a. Resolve TP / EP / PP topology BEFORE preflight reserve & preload fit check
     // so per-rank sharded layers, experts, KV heads, and QSA side-cache sizes are
