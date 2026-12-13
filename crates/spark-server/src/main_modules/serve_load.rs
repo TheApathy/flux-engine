@@ -1296,10 +1296,16 @@ pub(crate) fn load_model(
                  with resident BF16/NVFP4/FP8 verify weights"
             )
         })?;
+        // `free_uma_bytes` is measured post-load (after both dual-view planes are
+        // already resident), whereas `QuantSelfVerifyProposer::try_new` checks
+        // `available >= resident + 16 GiB headroom`. Add back `total_resident_bytes`
+        // so the post-load 16 GiB headroom floor is enforced without double-counting.
         let free_uma_bytes = model.gpu_free_memory_bytes()?;
+        let pre_load_equiv_uma_bytes =
+            free_uma_bytes.saturating_add(residency.total_resident_bytes());
         Some(scheduler::init_quant_self_verify_proposer(
             args.num_drafts,
-            free_uma_bytes,
+            pre_load_equiv_uma_bytes,
             residency,
         )?)
     } else {
