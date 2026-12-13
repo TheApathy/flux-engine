@@ -20,6 +20,7 @@ pub mod bregman_softmax;
 pub mod channel_perm;
 pub mod csf_nvfp4;
 pub mod dfloat4;
+pub mod dict_moe_sub2bit;
 pub mod dither_decorr;
 pub mod e8_nvfp4;
 pub mod exlr8_manifest;

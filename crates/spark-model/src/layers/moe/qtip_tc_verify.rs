@@ -1,0 +1,473 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Opt-in Tensor-Core `m16n8k16` verify and concurrent-decode admission for
+//! Bennett-LUT 3-bit and 4-bit QTIP weights on Blackwell (`sm_121a`/`sm_120a`).
+//!
+//! Activated exclusively when `ATLAS_QTIP_TC_VERIFY=1` is set in the process
+//! environment (default OFF, fail-closed on invalid values). Admits small-batch
+//! shapes (`M in 2..=16`, `K % 64 == 0`, `N % 8 == 0`) targeting `DSpark16`
+//! verify and `C=8` concurrent decode.
+
+use std::fmt;
+
+/// Opt-in environment variable enabling the Tensor-Core Bennett-LUT verify path.
+pub const TC_VERIFY_ENV: &str = "ATLAS_QTIP_TC_VERIFY";
+/// CUDA module name containing the `sm_121a` Bennett-LUT Tensor-Core kernels.
+pub const TC_VERIFY_CUDA_MODULE: &str = "qtip_bennett_tc_gemm";
+/// CUDA kernel symbol for 3-bit Bennett-LUT `m16n8k16` Tensor-Core GEMM.
+pub const BENNETT3_TC_KERNEL_NAME: &str = "bennett3_tc_gemm_m16_bf16";
+/// CUDA kernel symbol for 4-bit Bennett-LUT `m16n8k16` Tensor-Core GEMM.
+pub const BENNETT4_TC_KERNEL_NAME: &str = "bennett4_tc_gemm_m16_bf16";
+/// Minimum batch size `M` admitted to the Tensor-Core verify path (`M = 1` stays on GEMV).
+pub const TC_VERIFY_MIN_M: usize = 2;
+/// Maximum batch size `M` admitted to a single `m16n8k16` M-tile.
+pub const TC_VERIFY_MAX_M: usize = 16;
+/// Required `K` alignment (four `k=16` MMA tiles per K-step).
+pub const TC_VERIFY_K_ALIGN: usize = 64;
+/// Required `N` alignment (one `n=8` MMA tile per CTA).
+pub const TC_VERIFY_N_ALIGN: usize = 8;
+/// Minimum and alignment granularity for quantization `group_size`.
+pub const TC_VERIFY_GROUP_ALIGN: usize = 8;
+/// Threads per CTA (4 warps x 32 lanes, K-sliced across warps).
+pub const TC_VERIFY_BLOCK_THREADS: u32 = 128;
+/// Output columns computed by each CTA (`BN = 8`).
+pub const TC_VERIFY_TILE_N: usize = 8;
+/// Output rows computed by each CTA (`BM = 16`).
+pub const TC_VERIFY_TILE_M: usize = 16;
+
+/// Error returned when `ATLAS_QTIP_TC_VERIFY` contains an unrecognized value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TcVerifyEnvError {
+    raw: String,
+}
+
+impl TcVerifyEnvError {
+    /// Returns the rejected raw environment variable string.
+    #[must_use]
+    pub fn raw_value(&self) -> &str {
+        &self.raw
+    }
+}
+
+impl fmt::Display for TcVerifyEnvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid {TC_VERIFY_ENV} value {:?}; expected 0/1/false/true/off/on",
+            self.raw
+        )
+    }
+}
+
+impl std::error::Error for TcVerifyEnvError {}
+
+/// Parses an optional `ATLAS_QTIP_TC_VERIFY` string with strict fail-closed semantics.
+///
+/// Unset (`None`), `"0"`, `"false"`, and `"off"` evaluate to `Ok(false)`.
+/// `"1"`, `"true"`, and `"on"` evaluate to `Ok(true)`. Any other value returns
+/// an error so callers fail closed.
+///
+/// # Errors
+///
+/// Returns [`TcVerifyEnvError`] if `raw` is `Some` and does not match one of the
+/// recognized boolean tokens (case-insensitive, surrounding ASCII whitespace trimmed).
+pub fn parse_tc_verify_env(raw: Option<&str>) -> Result<bool, TcVerifyEnvError> {
+    let Some(value) = raw else {
+        return Ok(false);
+    };
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("1")
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("on")
+    {
+        Ok(true)
+    } else if trimmed.eq_ignore_ascii_case("0")
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Ok(false)
+    } else {
+        Err(TcVerifyEnvError {
+            raw: value.to_owned(),
+        })
+    }
+}
+
+/// Returns whether the Tensor-Core verify path is opted-in via `ATLAS_QTIP_TC_VERIFY`.
+///
+/// Defaults to `false` when unset and fails closed (`false`) on invalid or
+/// non-UTF-8 environment values.
+#[must_use]
+pub fn is_tc_verify_enabled() -> bool {
+    match std::env::var(TC_VERIFY_ENV) {
+        Ok(val) => parse_tc_verify_env(Some(&val)).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// Selected Blackwell `sm_121a` Tensor-Core Bennett-LUT kernel variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TcVerifyKernel {
+    /// 3-bit Bennett LUT (`8`-entry codebook in 32-byte SMEM) `m16n8k16` GEMM.
+    Bennett3M16Bf16,
+    /// 4-bit Bennett LUT (`16`-entry codebook in 32-byte SMEM) `m16n8k16` GEMM.
+    Bennett4M16Bf16,
+}
+
+impl TcVerifyKernel {
+    /// CUDA entry-point symbol name inside [`TC_VERIFY_CUDA_MODULE`].
+    #[must_use]
+    pub const fn symbol_name(self) -> &'static str {
+        match self {
+            Self::Bennett3M16Bf16 => BENNETT3_TC_KERNEL_NAME,
+            Self::Bennett4M16Bf16 => BENNETT4_TC_KERNEL_NAME,
+        }
+    }
+
+    /// CUDA module name hosting this kernel.
+    #[must_use]
+    pub const fn module_name(self) -> &'static str {
+        TC_VERIFY_CUDA_MODULE
+    }
+
+    /// Quantization bit-width handled by this kernel (`3` or `4`).
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        match self {
+            Self::Bennett3M16Bf16 => 3,
+            Self::Bennett4M16Bf16 => 4,
+        }
+    }
+}
+
+/// Selects the Tensor-Core Bennett-LUT kernel for a given batch size and bit-width.
+///
+/// Admits `m_rows` in `2..=16` and `bits` in `{3, 4}`. Returns `None` outside
+/// these bounds so callers fall back to the SIMT GEMV or prefill GEMM path.
+#[must_use]
+pub fn select_tc_verify_kernel(m_rows: usize, bits: u8) -> Option<TcVerifyKernel> {
+    if !(TC_VERIFY_MIN_M..=TC_VERIFY_MAX_M).contains(&m_rows) {
+        return None;
+    }
+    match bits {
+        3 => Some(TcVerifyKernel::Bennett3M16Bf16),
+        4 => Some(TcVerifyKernel::Bennett4M16Bf16),
+        _ => None,
+    }
+}
+
+/// Reason a GEMM geometry or quantization configuration was rejected by [`TcVerifyPlan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TcVerifyRejectReason {
+    /// Batch size `M` is outside `2..=16`.
+    BatchOutOfRange { m_rows: usize },
+    /// Bit-width is not `3` or `4`.
+    UnsupportedBits { bits: u8 },
+    /// Output width `N` is zero or not a multiple of `8`.
+    InvalidN { n_cols: usize },
+    /// Inner dimension `K` is zero or not a multiple of `64`.
+    InvalidK { k_dim: usize },
+    /// Quantization `group_size` is `< 8`, not a multiple of `8`, or does not divide `K`.
+    InvalidGroupSize { group_size: usize, k_dim: usize },
+    /// Launch grid dimension exceeds `u32::MAX`.
+    GridOverflow { grid_x: usize },
+}
+
+impl fmt::Display for TcVerifyRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::BatchOutOfRange { m_rows } => write!(
+                f,
+                "batch size M={m_rows} outside admitted range {TC_VERIFY_MIN_M}..={TC_VERIFY_MAX_M}"
+            ),
+            Self::UnsupportedBits { bits } => {
+                write!(
+                    f,
+                    "unsupported Bennett-LUT bit-width {bits}; expected 3 or 4"
+                )
+            }
+            Self::InvalidN { n_cols } => write!(
+                f,
+                "output dimension N={n_cols} must be non-zero and divisible by {TC_VERIFY_N_ALIGN}"
+            ),
+            Self::InvalidK { k_dim } => write!(
+                f,
+                "inner dimension K={k_dim} must be non-zero and divisible by {TC_VERIFY_K_ALIGN}"
+            ),
+            Self::InvalidGroupSize { group_size, k_dim } => write!(
+                f,
+                "group_size={group_size} must be >= {TC_VERIFY_GROUP_ALIGN}, divisible by {TC_VERIFY_GROUP_ALIGN}, and divide K={k_dim}"
+            ),
+            Self::GridOverflow { grid_x } => {
+                write!(f, "computed grid_x={grid_x} exceeds u32::MAX")
+            }
+        }
+    }
+}
+
+impl std::error::Error for TcVerifyRejectReason {}
+
+/// Validated launch plan for the `m16n8k16` Tensor-Core Bennett-LUT verify kernel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TcVerifyPlan {
+    kernel: TcVerifyKernel,
+    m_rows: usize,
+    n_cols: usize,
+    k_dim: usize,
+    group_size: usize,
+    grid_dim: [u32; 3],
+    block_dim: [u32; 3],
+}
+
+impl TcVerifyPlan {
+    /// Validates shape and quantization constraints and constructs a launch plan.
+    ///
+    /// Admits `M in 2..=16`, `N > 0 && N % 8 == 0`, `K > 0 && K % 64 == 0`,
+    /// `group_size >= 8 && group_size % 8 == 0 && K % group_size == 0`, and
+    /// `bits in {3, 4}`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TcVerifyRejectReason`] describing the first violated invariant.
+    pub fn try_new(
+        m_rows: usize,
+        n_cols: usize,
+        k_dim: usize,
+        group_size: usize,
+        bits: u8,
+    ) -> Result<Self, TcVerifyRejectReason> {
+        if !(TC_VERIFY_MIN_M..=TC_VERIFY_MAX_M).contains(&m_rows) {
+            return Err(TcVerifyRejectReason::BatchOutOfRange { m_rows });
+        }
+        let Some(kernel) = select_tc_verify_kernel(m_rows, bits) else {
+            return Err(TcVerifyRejectReason::UnsupportedBits { bits });
+        };
+        if n_cols == 0 || !n_cols.is_multiple_of(TC_VERIFY_N_ALIGN) {
+            return Err(TcVerifyRejectReason::InvalidN { n_cols });
+        }
+        if k_dim == 0 || !k_dim.is_multiple_of(TC_VERIFY_K_ALIGN) {
+            return Err(TcVerifyRejectReason::InvalidK { k_dim });
+        }
+        if group_size < TC_VERIFY_GROUP_ALIGN
+            || !group_size.is_multiple_of(TC_VERIFY_GROUP_ALIGN)
+            || !k_dim.is_multiple_of(group_size)
+        {
+            return Err(TcVerifyRejectReason::InvalidGroupSize { group_size, k_dim });
+        }
+
+        let grid_x_usize = n_cols / TC_VERIFY_TILE_N;
+        let grid_x =
+            u32::try_from(grid_x_usize).map_err(|_| TcVerifyRejectReason::GridOverflow {
+                grid_x: grid_x_usize,
+            })?;
+        let grid_y = u32::try_from(m_rows.div_ceil(TC_VERIFY_TILE_M))
+            .expect("m_rows is bounded to 2..=16 so grid_y is always 1");
+
+        Ok(Self {
+            kernel,
+            m_rows,
+            n_cols,
+            k_dim,
+            group_size,
+            grid_dim: [grid_x, grid_y, 1],
+            block_dim: [TC_VERIFY_BLOCK_THREADS, 1, 1],
+        })
+    }
+
+    /// Selected Tensor-Core kernel variant.
+    #[must_use]
+    pub const fn kernel(&self) -> TcVerifyKernel {
+        self.kernel
+    }
+
+    /// CUDA entry-point symbol name for this plan.
+    #[must_use]
+    pub const fn symbol_name(&self) -> &'static str {
+        self.kernel.symbol_name()
+    }
+
+    /// CUDA module name for this plan.
+    #[must_use]
+    pub const fn module_name(&self) -> &'static str {
+        self.kernel.module_name()
+    }
+
+    /// Admitted batch size `M`.
+    #[must_use]
+    pub const fn m_rows(&self) -> usize {
+        self.m_rows
+    }
+
+    /// Admitted output width `N`.
+    #[must_use]
+    pub const fn n_cols(&self) -> usize {
+        self.n_cols
+    }
+
+    /// Admitted inner dimension `K`.
+    #[must_use]
+    pub const fn k_dim(&self) -> usize {
+        self.k_dim
+    }
+
+    /// Admitted quantization `group_size`.
+    #[must_use]
+    pub const fn group_size(&self) -> usize {
+        self.group_size
+    }
+
+    /// CUDA launch grid dimensions `(grid_x, grid_y, grid_z)`.
+    #[must_use]
+    pub const fn grid_dim(&self) -> [u32; 3] {
+        self.grid_dim
+    }
+
+    /// CUDA launch block dimensions `(block_x, block_y, block_z)`.
+    #[must_use]
+    pub const fn block_dim(&self) -> [u32; 3] {
+        self.block_dim
+    }
+}
+
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<TcVerifyKernel>();
+    assert_send_sync::<TcVerifyPlan>();
+    assert_send_sync::<TcVerifyRejectReason>();
+    assert_send_sync::<TcVerifyEnvError>();
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_selector_defaults_off_and_fails_closed() {
+        assert_eq!(parse_tc_verify_env(None), Ok(false));
+        for disabled in ["0", "false", "FALSE", "off", "Off", "  0  "] {
+            assert_eq!(
+                parse_tc_verify_env(Some(disabled)),
+                Ok(false),
+                "expected disabled for {disabled:?}"
+            );
+        }
+        for enabled in ["1", "true", "TRUE", "on", "On", " 1 "] {
+            assert_eq!(
+                parse_tc_verify_env(Some(enabled)),
+                Ok(true),
+                "expected enabled for {enabled:?}"
+            );
+        }
+        for invalid in ["", "   ", "2", "-1", "yes", "no", "enable", "10"] {
+            let err = parse_tc_verify_env(Some(invalid))
+                .expect_err(&format!("expected invalid error for {invalid:?}"));
+            assert_eq!(err.raw_value(), invalid);
+        }
+    }
+
+    #[test]
+    fn select_kernel_admits_m2_to_16_for_3bit_and_4bit() {
+        for m in 2..=16 {
+            assert_eq!(
+                select_tc_verify_kernel(m, 3),
+                Some(TcVerifyKernel::Bennett3M16Bf16),
+                "M={m}, bits=3"
+            );
+            assert_eq!(
+                select_tc_verify_kernel(m, 4),
+                Some(TcVerifyKernel::Bennett4M16Bf16),
+                "M={m}, bits=4"
+            );
+        }
+    }
+
+    #[test]
+    fn select_kernel_rejects_out_of_range_m_and_bits() {
+        for m in [0, 1, 17, 24, 32, 64] {
+            assert_eq!(select_tc_verify_kernel(m, 3), None, "M={m}, bits=3");
+            assert_eq!(select_tc_verify_kernel(m, 4), None, "M={m}, bits=4");
+        }
+        for bits in [0, 1, 2, 5, 6, 8, 16] {
+            assert_eq!(select_tc_verify_kernel(8, bits), None, "M=8, bits={bits}");
+        }
+    }
+
+    #[test]
+    fn plan_admits_qwen4_and_minimum_boundary_shapes() {
+        let p_min = TcVerifyPlan::try_new(2, 8, 64, 64, 3).expect("minimum boundary valid");
+        assert_eq!(p_min.kernel(), TcVerifyKernel::Bennett3M16Bf16);
+        assert_eq!(p_min.symbol_name(), BENNETT3_TC_KERNEL_NAME);
+        assert_eq!(p_min.module_name(), TC_VERIFY_CUDA_MODULE);
+        assert_eq!(p_min.grid_dim(), [1, 1, 1]);
+        assert_eq!(p_min.block_dim(), [128, 1, 1]);
+
+        let p_2048 = TcVerifyPlan::try_new(16, 2048, 2048, 128, 4).expect("Qwen4 2048x2048 valid");
+        assert_eq!(p_2048.kernel(), TcVerifyKernel::Bennett4M16Bf16);
+        assert_eq!(p_2048.symbol_name(), BENNETT4_TC_KERNEL_NAME);
+        assert_eq!(p_2048.grid_dim(), [256, 1, 1]);
+        assert_eq!(p_2048.m_rows(), 16);
+        assert_eq!(p_2048.n_cols(), 2048);
+        assert_eq!(p_2048.k_dim(), 2048);
+        assert_eq!(p_2048.group_size(), 128);
+
+        let p_512 = TcVerifyPlan::try_new(8, 512, 2048, 2048, 3).expect("Qwen4 C=8 512x2048 valid");
+        assert_eq!(p_512.grid_dim(), [64, 1, 1]);
+    }
+
+    #[test]
+    fn plan_rejects_invalid_boundaries() {
+        assert_eq!(
+            TcVerifyPlan::try_new(0, 512, 2048, 128, 4),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 0 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(1, 512, 2048, 128, 4),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 1 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(17, 512, 2048, 128, 4),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 17 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 512, 2048, 128, 2),
+            Err(TcVerifyRejectReason::UnsupportedBits { bits: 2 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 0, 2048, 128, 4),
+            Err(TcVerifyRejectReason::InvalidN { n_cols: 0 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 12, 2048, 128, 4),
+            Err(TcVerifyRejectReason::InvalidN { n_cols: 12 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 512, 0, 128, 4),
+            Err(TcVerifyRejectReason::InvalidK { k_dim: 0 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 512, 96, 32, 4),
+            Err(TcVerifyRejectReason::InvalidK { k_dim: 96 })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 512, 128, 0, 4),
+            Err(TcVerifyRejectReason::InvalidGroupSize {
+                group_size: 0,
+                k_dim: 128
+            })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 512, 128, 4, 4),
+            Err(TcVerifyRejectReason::InvalidGroupSize {
+                group_size: 4,
+                k_dim: 128
+            })
+        );
+        assert_eq!(
+            TcVerifyPlan::try_new(8, 512, 128, 96, 4),
+            Err(TcVerifyRejectReason::InvalidGroupSize {
+                group_size: 96,
+                k_dim: 128
+            })
+        );
+    }
+}

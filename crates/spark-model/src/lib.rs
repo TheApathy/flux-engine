@@ -26,6 +26,7 @@ pub mod full_profile;
 pub mod gatesight;
 mod gpu_lifetime;
 pub mod layer;
+pub mod layer_skip_self_verify;
 pub mod layers;
 pub mod loop_adapter;
 pub mod memlean;

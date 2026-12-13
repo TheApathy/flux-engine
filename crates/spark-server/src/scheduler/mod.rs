@@ -101,6 +101,7 @@ mod verify_dflash_step;
 mod verify_k2_step;
 mod verify_k3_step;
 mod verify_k4_step;
+pub mod verify_layer_skip_self;
 mod verify_quant_self;
 mod verify_qwen4_batched_step;
 #[cfg(test)]

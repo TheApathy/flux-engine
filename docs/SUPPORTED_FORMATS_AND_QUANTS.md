@@ -55,6 +55,8 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
   - `--dflash --draft-model <path> --dflash-gamma 15 --dflash-quantization nvfp4` — `Q4-DSpark-16` / `DFlash2` (`32K` hot-vocab head, WideEngram-56, retained verify CUDA graphs).
   - `--speculative --num-drafts 4` — Native MTP (`K=5`/`K=7`) with history/n-gram drafting.
   - `--quant-draft-bf16-verify --num-drafts <1..15>` — Drafter-free dual-view self-verification (drafts with a decode-only QTIP sidecar or `DualPlaneNvfp4` fast plane and verifies in batched `M <= 16` against resident BF16/FP8/NVFP4 target weights).
+  - `ATLAS_LAYER_SKIP_SELF_VERIFY=1` — Drafter-free layer-skipping self-drafting (skips 35–50% of middle MoE/SSM layers while preserving boundary and attention/QSA layers, then verifies `M <= 16` tokens in one full-depth pass via exact Leviathan maximal coupling for `0.0000` KL).
+  - `ATLAS_MOE_L2_PREFETCH=1` & `ATLAS_QTIP_TC_VERIFY=1` — Blackwell `sm_121a`/`sm_120a` TMA L2 expert prefetching (`cp.async.bulk.prefetch.L2.global`, `1.10×–1.12×` lower MoE read latency) and Tensor-Core `mma.sync.m16n8k16` Bennett/QTIP verify GEMM (`3.07×–6.99×` faster than SIMT at `M=16`).
   - `--dflash --ngram` — Hybrid `DFlash2` + n-gram acceleration for `GLM-5.3-Flash`.
 - **KV Cache, Compression & Memory Tiering:**
   - `--kv-cache-dtype bf16 | fp8 | nvfp4` (plus `TurboQuant+` KV compression and `--kv-subspace-rank 4|8|16` principal-subspace protection; see [`turboquant-plus.md`](turboquant-plus.md)).

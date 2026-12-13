@@ -15,7 +15,9 @@ mod dump;
 mod forward_prefill_routed;
 pub(crate) mod fp8_routed_qwen4;
 pub(crate) mod fq4_backend;
+pub mod l2_prefetch;
 pub(crate) mod qtip_backend;
+pub mod qtip_tc_verify;
 pub use helpers_a::Ts4eRecyclePool;
 
 use anyhow::Result;
