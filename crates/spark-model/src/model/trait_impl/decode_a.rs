@@ -196,6 +196,10 @@ impl TransformerModel {
                 crate::layers::qwen4_qsa::graph_safe_enabled(),
             );
         let layer_fnv = layer_fnv_enabled();
+        let layer_skip_active = self
+            .active_layer_skip_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0;
         let use_graphs = self.loop_runtime.is_none()
             && self.comm.is_none()
             && qsa_graph_capture_allowed
@@ -207,6 +211,7 @@ impl TransformerModel {
             && !serial_debug_dump
             && !layer_fnv
             && active_quant_view.is_none()
+            && !layer_skip_active
             && crate::model::k1_stage_diag::graph_capture_allowed();
 
         // PLE performs host/NVMe work between layers 0 and 1, so it cannot
@@ -224,6 +229,7 @@ impl TransformerModel {
             && !hss_engaged
             && !serial_debug_dump
             && active_quant_view.is_none()
+            && !layer_skip_active
             && crate::model::k1_stage_diag::graph_capture_allowed()
             && !decode_stages
             && !layer_fnv
@@ -357,6 +363,9 @@ impl TransformerModel {
                     )?;
                     spark_runtime::cublaslt::stage_timer::set_group("");
                     spark_runtime::cublaslt::stage_timer::mark("ple", stream);
+                }
+                if self.should_skip_layer(i) {
+                    continue;
                 }
                 if decode_stages {
                     spark_runtime::cublaslt::stage_timer::set_group(if i == 0 {

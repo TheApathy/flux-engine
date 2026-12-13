@@ -8,6 +8,7 @@
 use spark_model::layer_skip_self_verify::{
     LayerSkipError, LayerSkipPhase, LayerSkipPlan, LayerSkipSelfVerifyState, VerifyBlockOutcome,
 };
+use spark_model::traits::Model;
 
 /// Canonical Qwen4-35B-A3B total layer count.
 pub const QWEN4_40L_NUM_LAYERS: usize = 40;
@@ -172,6 +173,59 @@ pub fn abort_layer_skip_verify_accounting(
     LayerSkipTelemetry::from_state(state, verify_overhead_ratio)
 }
 
+/// RAII scope guard that installs a [`LayerSkipSelfVerifyState`]'s active skip mask on
+/// entry and unconditionally clears it (`set_layer_skip_mask(None)`) on drop, including
+/// during panic unwinds, so full-depth verify can never run with a stale skip mask.
+#[must_use = "dropping LayerSkipDraftGuard immediately clears the layer skip mask"]
+pub struct LayerSkipDraftGuard<'a> {
+    model: &'a dyn Model,
+}
+
+impl std::fmt::Debug for LayerSkipDraftGuard<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LayerSkipDraftGuard")
+            .field(
+                "active_layer_skip_count",
+                &self.model.active_layer_skip_count(),
+            )
+            .finish()
+    }
+}
+
+impl<'a> LayerSkipDraftGuard<'a> {
+    /// Install `state.active_skip_mask()` on `model` and return a guard that clears it on drop.
+    ///
+    /// # Errors
+    /// Propagates any error from [`Model::set_layer_skip_mask`] (such as a mask length
+    /// mismatch against the model's layer count) without returning a guard.
+    pub fn enter_draft_scope(
+        model: &'a dyn Model,
+        state: &LayerSkipSelfVerifyState,
+    ) -> anyhow::Result<Self> {
+        model.set_layer_skip_mask(state.active_skip_mask())?;
+        Ok(Self { model })
+    }
+}
+
+impl Drop for LayerSkipDraftGuard<'_> {
+    fn drop(&mut self) {
+        if let Err(err) = self.model.set_layer_skip_mask(None) {
+            tracing::error!("LayerSkipDraftGuard failed to clear layer skip mask on drop: {err:#}");
+        }
+    }
+}
+
+/// Enter a panic-safe layer-skip draft scope on `model` using `state.active_skip_mask()`.
+///
+/// # Errors
+/// Propagates any error from [`Model::set_layer_skip_mask`].
+pub fn enter_draft_scope<'a>(
+    model: &'a dyn Model,
+    state: &LayerSkipSelfVerifyState,
+) -> anyhow::Result<LayerSkipDraftGuard<'a>> {
+    LayerSkipDraftGuard::enter_draft_scope(model, state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -273,5 +327,352 @@ mod tests {
             abort_layer_skip_verify_accounting(&mut state, 4, DEFAULT_VERIFY_OVERHEAD_RATIO);
         assert_eq!(abort_tel.rollback_events, 1);
         assert_eq!(abort_tel.rolled_back_tokens, 4);
+    }
+
+    struct MockLayerSkipModel {
+        num_layers: usize,
+        mask: std::sync::RwLock<Option<Vec<bool>>>,
+        skip_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockLayerSkipModel {
+        fn new(num_layers: usize) -> Self {
+            Self {
+                num_layers,
+                mask: std::sync::RwLock::new(None),
+                skip_count: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn current_mask(&self) -> Option<Vec<bool>> {
+            self.mask.read().expect("mask lock poisoned").clone()
+        }
+    }
+
+    impl Model for MockLayerSkipModel {
+        fn vocab_size(&self) -> usize {
+            64
+        }
+
+        fn prefill(
+            &self,
+            _tokens: &[u32],
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<spark_runtime::gpu::DevicePtr> {
+            unreachable!("prefill not used in layer-skip guard tests")
+        }
+
+        fn prefill_chunk(
+            &self,
+            _tokens: &[u32],
+            _seq: &mut spark_model::traits::SequenceState,
+            _chunk_start: usize,
+            _chunk_len: usize,
+            _is_last: bool,
+            _stream: u64,
+        ) -> anyhow::Result<spark_runtime::gpu::DevicePtr> {
+            unreachable!("prefill_chunk not used in layer-skip guard tests")
+        }
+
+        fn decode(
+            &self,
+            _token: u32,
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<spark_runtime::gpu::DevicePtr> {
+            unreachable!("decode not used in layer-skip guard tests")
+        }
+
+        fn decode_batch(
+            &self,
+            _tokens: &[u32],
+            _seqs: &mut [&mut spark_model::traits::SequenceState],
+            _stream: u64,
+        ) -> anyhow::Result<spark_runtime::gpu::DevicePtr> {
+            unreachable!("decode_batch not used in layer-skip guard tests")
+        }
+
+        fn alloc_sequence(&self) -> anyhow::Result<spark_model::traits::SequenceState> {
+            unreachable!("alloc_sequence not used in layer-skip guard tests")
+        }
+
+        fn free_sequence(
+            &self,
+            _seq: &mut spark_model::traits::SequenceState,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn logits_buffer_ptr(&self) -> spark_runtime::gpu::DevicePtr {
+            spark_runtime::gpu::DevicePtr::NULL
+        }
+
+        fn hidden_after_norm(&self) -> spark_runtime::gpu::DevicePtr {
+            spark_runtime::gpu::DevicePtr::NULL
+        }
+
+        fn decode_verify(
+            &self,
+            _tokens: &[u32],
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<Vec<u32>> {
+            unreachable!("decode_verify not used in layer-skip guard tests")
+        }
+
+        fn checkpoint_ssm_states(
+            &self,
+            _seq: &mut spark_model::traits::SequenceState,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn rollback_ssm_states(
+            &self,
+            _seq: &mut spark_model::traits::SequenceState,
+            _pos: usize,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn generate_speculative(
+            &self,
+            _prompt: &[u32],
+            _params: &spark_runtime::sampler::SamplingParams,
+            _num_drafts: usize,
+        ) -> anyhow::Result<spark_model::engine::GenerateResult> {
+            unreachable!("generate_speculative not used in layer-skip guard tests")
+        }
+
+        fn has_proposer(&self) -> bool {
+            false
+        }
+
+        fn has_self_speculative(&self) -> bool {
+            false
+        }
+
+        fn decode_draft(
+            &self,
+            _token: u32,
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<spark_runtime::gpu::DevicePtr> {
+            unreachable!("decode_draft not used in layer-skip guard tests")
+        }
+
+        fn argmax_on_device(
+            &self,
+            _logits: spark_runtime::gpu::DevicePtr,
+            _stream: u64,
+        ) -> anyhow::Result<u32> {
+            unreachable!("argmax_on_device not used in layer-skip guard tests")
+        }
+
+        fn argmax_batch(
+            &self,
+            _logits: spark_runtime::gpu::DevicePtr,
+            _batch_size: usize,
+            _stream: u64,
+        ) -> anyhow::Result<Vec<u32>> {
+            unreachable!("argmax_batch not used in layer-skip guard tests")
+        }
+
+        fn bind_gpu_to_thread(&self) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn copy_logits_to_host(
+            &self,
+            _logits: spark_runtime::gpu::DevicePtr,
+            _dst: &mut [u8],
+        ) -> anyhow::Result<()> {
+            unreachable!("copy_logits_to_host not used in layer-skip guard tests")
+        }
+
+        fn cache_sequence(&self, _seq: &spark_model::traits::SequenceState) {}
+
+        fn compact_sequence(
+            &self,
+            _seq: &mut spark_model::traits::SequenceState,
+            _new_slot: usize,
+        ) -> anyhow::Result<bool> {
+            Ok(false)
+        }
+
+        fn decode_verify_graphed(
+            &self,
+            _tokens: &[u32; 2],
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<[u32; 2]> {
+            unreachable!("decode_verify_graphed not used in layer-skip guard tests")
+        }
+
+        fn decode_verify_graphed_k3(
+            &self,
+            _tokens: &[u32; 3],
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<[u32; 3]> {
+            unreachable!("decode_verify_graphed_k3 not used in layer-skip guard tests")
+        }
+
+        fn decode_verify_graphed_k4(
+            &self,
+            _tokens: &[u32; 4],
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<[u32; 4]> {
+            unreachable!("decode_verify_graphed_k4 not used in layer-skip guard tests")
+        }
+
+        fn save_hidden_for_mtp(&self, _pos: usize, _stream: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn run_mtp_propose(
+            &self,
+            _token: u32,
+            _pos: usize,
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+        ) -> anyhow::Result<Option<u32>> {
+            Ok(None)
+        }
+
+        fn run_mtp_propose_multi(
+            &self,
+            _token: u32,
+            _pos: usize,
+            _k: usize,
+            _seq: &mut spark_model::traits::SequenceState,
+            _stream: u64,
+            _allowed: Option<&[i32]>,
+        ) -> anyhow::Result<Vec<u32>> {
+            Ok(Vec::new())
+        }
+
+        fn trim_proposer_state(
+            &self,
+            _seq: &mut spark_model::traits::SequenceState,
+            _keep: usize,
+            _stream: u64,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn synchronize_stream(&self, _stream: u64) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn set_layer_skip_mask(&self, mask: Option<&[bool]>) -> anyhow::Result<()> {
+            match mask {
+                Some(slice) => {
+                    anyhow::ensure!(
+                        slice.len() == self.num_layers,
+                        "layer_skip_mask length mismatch: got {}, expected {} layers",
+                        slice.len(),
+                        self.num_layers
+                    );
+                    let skip_count = slice.iter().filter(|&&skip| skip).count();
+                    *self.mask.write().expect("mask lock poisoned") = Some(slice.to_vec());
+                    self.skip_count
+                        .store(skip_count, std::sync::atomic::Ordering::Release);
+                    Ok(())
+                }
+                None => {
+                    *self.mask.write().expect("mask lock poisoned") = None;
+                    self.skip_count
+                        .store(0, std::sync::atomic::Ordering::Release);
+                    Ok(())
+                }
+            }
+        }
+
+        fn active_layer_skip_count(&self) -> usize {
+            self.skip_count.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    #[test]
+    fn layer_skip_draft_guard_installs_flash_next_mask_and_restores_on_drop() {
+        let model = MockLayerSkipModel::new(FLASH_NEXT_48L_NUM_LAYERS);
+        let plan = build_flash_next_48l_skip_plan(12).expect("valid 48L Flash-Next plan");
+        let expected_mask = plan.skip_mask.clone();
+        let mut state = LayerSkipSelfVerifyState::new(plan);
+
+        // VerifyFullDepth installs None (0 skipped layers).
+        state.enter_verify_phase();
+        {
+            let _verify_guard =
+                enter_draft_scope(&model, &state).expect("verify phase scope succeeds");
+            assert_eq!(model.active_layer_skip_count(), 0);
+            assert_eq!(model.current_mask(), None);
+        }
+
+        // DraftLayerSkip installs the exact 21/48 Flash-Next mask and restores None on drop.
+        state.enter_draft_phase();
+        {
+            let _draft_guard =
+                LayerSkipDraftGuard::enter_draft_scope(&model, &state).expect("draft scope enters");
+            assert_eq!(model.active_layer_skip_count(), 21);
+            assert_eq!(
+                model.current_mask().as_deref(),
+                Some(expected_mask.as_slice())
+            );
+        }
+        assert_eq!(model.active_layer_skip_count(), 0);
+        assert_eq!(model.current_mask(), None);
+    }
+
+    #[test]
+    fn layer_skip_draft_guard_restores_none_on_panic_unwind() {
+        let model = MockLayerSkipModel::new(FLASH_NEXT_48L_NUM_LAYERS);
+        let plan = build_flash_next_48l_skip_plan(12).expect("valid 48L Flash-Next plan");
+        let expected_mask = plan.skip_mask.clone();
+        let mut state = LayerSkipSelfVerifyState::new(plan);
+        state.enter_draft_phase();
+
+        let unwind_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _draft_guard =
+                enter_draft_scope(&model, &state).expect("draft scope enters before panic");
+            assert_eq!(model.active_layer_skip_count(), 21);
+            assert_eq!(
+                model.current_mask().as_deref(),
+                Some(expected_mask.as_slice())
+            );
+            panic!("simulated draft failure inside layer-skip scope");
+        }));
+
+        assert!(unwind_result.is_err(), "panic should have been caught");
+        assert_eq!(
+            model.active_layer_skip_count(),
+            0,
+            "guard drop must clear active_layer_skip_count on unwind"
+        );
+        assert_eq!(
+            model.current_mask(),
+            None,
+            "guard drop must restore None mask on unwind"
+        );
+    }
+
+    #[test]
+    fn layer_skip_draft_guard_propagates_mask_length_mismatch() {
+        let wrong_depth_model = MockLayerSkipModel::new(QWEN4_40L_NUM_LAYERS);
+        let plan = build_flash_next_48l_skip_plan(12).expect("valid 48L Flash-Next plan");
+        let mut state = LayerSkipSelfVerifyState::new(plan);
+        state.enter_draft_phase();
+
+        let err = enter_draft_scope(&wrong_depth_model, &state)
+            .expect_err("48L mask on 40L model must fail");
+        assert!(
+            err.to_string().contains("length mismatch"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(wrong_depth_model.active_layer_skip_count(), 0);
+        assert_eq!(wrong_depth_model.current_mask(), None);
     }
 }

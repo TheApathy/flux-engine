@@ -326,6 +326,9 @@ impl TransformerModel {
         }
 
         for (i, layer) in self.layers.iter().enumerate() {
+            if self.should_skip_layer(i) {
+                continue;
+            }
             let t0 = Instant::now();
             layer.decode(
                 hidden,
