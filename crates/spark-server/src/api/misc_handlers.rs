@@ -151,6 +151,8 @@ pub async fn metrics_handler() -> Response {
         atlas_low_entropy_ratio {low_ratio:.4}\n"
     );
 
+    text.push_str(&crate::metrics::render_flux_subsystem_metrics());
+
     (
         [(
             axum::http::header::CONTENT_TYPE,

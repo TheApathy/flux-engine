@@ -206,6 +206,8 @@ async fn run_application(entry: EntryCli) -> Result<()> {
                 .init();
             return display_carveout::run(args);
         }
+        EntryCommand::Doctor(args) => return main_modules::doctor::run(args),
+        EntryCommand::Bench(args) => return main_modules::bench_cmd::run(args),
         EntryCommand::Serve(args) => Cli {
             command: Command::Serve(args),
         },

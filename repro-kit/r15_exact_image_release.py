@@ -2089,7 +2089,7 @@ PROFILE_MEASUREMENT_CONTRACT = {
     # --quant-draft-bf16-verify (+ --mtp-gate rejection); CLI measurement flags
     # are unchanged.
     "completions_source_sha256": "bc91e870cf4124ec0c6496d4a9019766fb637a452a958355ac04e2fba4cab54e",
-    "cli_source_sha256": "7e577449c050ae2f31b01bd7fe5f9a2aba2abff03294e603c5ceeb01169288c4",
+    "cli_source_sha256": "9c6c54b0d90eb96892670942eb2d80a0f77ef1cc50ec8cbe83f2fd322e5f4b17",
 }
 PROFILE_PROVENANCE_KEYS = (
     "source_revision",

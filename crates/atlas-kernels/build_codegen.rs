@@ -157,6 +157,118 @@ pub(super) fn parse_ptx_target_arch(ptx_bytes: &[u8]) -> Option<String> {
     None
 }
 
+/// Portable static `.shared` memory ceiling (48 KiB = `0xc000` bytes) enforced
+/// by `ptxas` on family/baseline SM targets (`sm_*f` and bare `sm_*`).
+/// Architecture-specific `sm_*a` targets (e.g. `sm_120a`, `sm_121a`, `sm_103a`)
+/// allow larger static shared allocations.
+pub(super) const PTXAS_PORTABLE_STATIC_SMEM_LIMIT_BYTES: usize = 48 * 1024;
+
+/// Return the maximum sum of per-`.entry` static `.shared` declarations (in
+/// bytes) across all entry functions in a PTX module.
+///
+/// Module-scope `.shared` declarations (which `nvcc` emits for separate
+/// template instantiations shared across distinct entries) and dynamic
+/// `.extern .shared` declarations are excluded so kernels that fit under
+/// 48 KiB per entry still compile to AOT CUBINs.
+pub(super) fn ptx_max_entry_static_smem(ptx_bytes: &[u8]) -> usize {
+    fn starts_with_directive(trimmed: &str, directive: &str) -> bool {
+        trimmed
+            .strip_prefix(directive)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    }
+
+    fn ptx_scalar_type_bytes(ty: &str) -> Option<usize> {
+        match ty {
+            ".b8" | ".u8" | ".s8" => Some(1),
+            ".b16" | ".u16" | ".s16" | ".f16" | ".bf16" => Some(2),
+            ".b32" | ".u32" | ".s32" | ".f32" => Some(4),
+            ".b64" | ".u64" | ".s64" | ".f64" => Some(8),
+            ".b128" => Some(16),
+            _ => None,
+        }
+    }
+
+    fn parse_shared_decl_bytes(trimmed: &str) -> Option<usize> {
+        if !starts_with_directive(trimmed, ".shared") {
+            return None;
+        }
+        let mut tokens = trimmed.split_whitespace();
+        let _ = tokens.next(); // ".shared"
+        let mut tok = tokens.next()?;
+        if tok == ".align" {
+            let _align = tokens.next()?;
+            tok = tokens.next()?;
+        }
+        let vec_width = if let Some(v) = tok.strip_prefix(".v") {
+            let w = v.parse::<usize>().ok()?;
+            tok = tokens.next()?;
+            w
+        } else {
+            1
+        };
+        let elem_bytes = ptx_scalar_type_bytes(tok)?;
+        let decl = tokens.next()?.trim_end_matches(';');
+        let count = if let Some((_, rest)) = decl.split_once('[') {
+            let inner = rest.split_once(']')?.0.trim();
+            if inner.is_empty() {
+                return None;
+            }
+            inner.parse::<usize>().ok()?
+        } else {
+            1
+        };
+        Some(vec_width.saturating_mul(elem_bytes).saturating_mul(count))
+    }
+
+    let text = std::str::from_utf8(ptx_bytes)
+        .map(std::borrow::Cow::Borrowed)
+        .unwrap_or_else(|_| String::from_utf8_lossy(ptx_bytes));
+
+    let mut max_smem = 0usize;
+    let mut cur_smem = 0usize;
+    let mut in_entry = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if starts_with_directive(trimmed, ".entry")
+            || starts_with_directive(trimmed, ".visible .entry")
+        {
+            if in_entry {
+                max_smem = max_smem.max(cur_smem);
+            }
+            in_entry = true;
+            cur_smem = 0;
+        } else if starts_with_directive(trimmed, ".func")
+            || starts_with_directive(trimmed, ".visible .func")
+        {
+            if in_entry {
+                max_smem = max_smem.max(cur_smem);
+                in_entry = false;
+                cur_smem = 0;
+            }
+        } else if in_entry && let Some(bytes) = parse_shared_decl_bytes(trimmed) {
+            cur_smem = cur_smem.saturating_add(bytes);
+        }
+    }
+    if in_entry {
+        max_smem = max_smem.max(cur_smem);
+    }
+    max_smem
+}
+
+/// Returns `true` when `ptxas -arch=<effective_arch>` will reject this PTX
+/// module because an `.entry` declares more than the portable 48 KiB (`0xc000`)
+/// static shared memory ceiling on non-arch-specific targets (`sm_*f`, `sm_*`).
+///
+/// Such modules remain compiled to PTX and load via the runtime PTX fallback
+/// without invoking `ptxas` or emitting per-module warnings.
+pub(super) fn ptx_exceeds_portable_static_smem(effective_arch: &str, ptx_bytes: &[u8]) -> bool {
+    if effective_arch.ends_with('a') {
+        return false;
+    }
+    ptx_max_entry_static_smem(ptx_bytes) > PTXAS_PORTABLE_STATIC_SMEM_LIMIT_BYTES
+}
+
 /// Generate the target_ptx.rs source with per-target kernel constants and
 /// lookup functions.
 ///

@@ -1001,6 +1001,68 @@ mod tests {
     }
 
     #[test]
+    fn ptx_portable_static_smem_detection_matches_ptxas_policy() {
+        use build_codegen_under_test::{
+            PTXAS_PORTABLE_STATIC_SMEM_LIMIT_BYTES, ptx_exceeds_portable_static_smem,
+            ptx_max_entry_static_smem,
+        };
+
+        // Entry with 90112 bytes (0x16000) of static .shared exceeds 48 KiB on sm_121f/sm_120f/sm_121
+        // but is allowed on arch-specific sm_121a/sm_120a/sm_103a targets.
+        let big_prefill_ptx = b"\
+.version 8.8
+.target sm_121f
+.visible .entry inferspark_prefill_paged_64() {
+\t.shared .align 2 .b8 smem_Q[33792];
+\t.shared .align 2 .b8 smem_K[33792];
+\t.shared .align 2 .b8 smem_V[16896];
+\t.shared .align 2 .b8 smem_P[5120];
+\t.shared .align 4 .b8 smem_ml[512];
+\tret;
+}
+";
+        assert_eq!(ptx_max_entry_static_smem(big_prefill_ptx), 90_112);
+        assert!(ptx_exceeds_portable_static_smem("sm_121f", big_prefill_ptx));
+        assert!(ptx_exceeds_portable_static_smem("sm_120f", big_prefill_ptx));
+        assert!(ptx_exceeds_portable_static_smem("sm_121", big_prefill_ptx));
+        assert!(!ptx_exceeds_portable_static_smem(
+            "sm_121a",
+            big_prefill_ptx
+        ));
+        assert!(!ptx_exceeds_portable_static_smem(
+            "sm_120a",
+            big_prefill_ptx
+        ));
+        assert!(!ptx_exceeds_portable_static_smem(
+            "sm_103a",
+            big_prefill_ptx
+        ));
+
+        // Module-scope .shared (separate template instantiations) and .extern .shared
+        // (dynamic SMEM) must not trigger the per-entry static limit.
+        let module_scope_and_dynamic_ptx = b"\
+.version 8.8
+.target sm_121f
+.shared .align 16 .b8 inst0[48896];
+.shared .align 16 .b8 inst1[48896];
+.extern .shared .align 16 .b8 dyn_smem[];
+.visible .entry fits_in_48k() {
+\t.shared .align 4 .u32 scalar_val;
+\t.shared .align 16 .b8 tile[49148];
+\tret;
+}
+";
+        assert_eq!(
+            ptx_max_entry_static_smem(module_scope_and_dynamic_ptx),
+            PTXAS_PORTABLE_STATIC_SMEM_LIMIT_BYTES
+        );
+        assert!(!ptx_exceeds_portable_static_smem(
+            "sm_121f",
+            module_scope_and_dynamic_ptx
+        ));
+    }
+
+    #[test]
     fn build_obfuscation_round_trips_through_atlas_core_cubin_store() {
         use atlas_core::target::{
             AotCubinEncoding, decode_obf_bytes, lookup_aot_cubin, register_aot_cubin, sha256_bytes,

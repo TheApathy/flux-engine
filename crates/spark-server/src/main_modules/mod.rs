@@ -4,9 +4,11 @@
 
 pub(crate) mod app_state;
 pub(crate) mod auto_profile;
+pub(crate) mod bench_cmd;
 pub(crate) mod byte_count;
 mod context_extension;
 mod deepseek_spec_admission;
+pub(crate) mod doctor;
 pub(crate) mod flashinfer_artifact;
 pub(crate) mod glm53_gguf_resolver;
 mod http_drain;

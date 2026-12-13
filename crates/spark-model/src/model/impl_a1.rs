@@ -1452,6 +1452,8 @@ impl TransformerModel {
             embed_scale_kernel,
             loop_runtime: None,
             quant_view_mode: std::sync::atomic::AtomicU8::new(0),
+            layer_skip_mask: std::sync::RwLock::new(None),
+            active_layer_skip_count: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 

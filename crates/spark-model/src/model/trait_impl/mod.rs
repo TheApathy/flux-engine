@@ -544,6 +544,41 @@ impl Model for TransformerModel {
             _ => None,
         }
     }
+    fn set_layer_skip_mask(&self, mask: Option<&[bool]>) -> Result<()> {
+        match mask {
+            Some(slice) => {
+                anyhow::ensure!(
+                    slice.len() == self.layers.len(),
+                    "layer_skip_mask length mismatch: got {}, expected {} layers",
+                    slice.len(),
+                    self.layers.len()
+                );
+                let skip_count = slice.iter().filter(|&&skip| skip).count();
+                let mut guard = self
+                    .layer_skip_mask
+                    .write()
+                    .expect("layer_skip_mask RwLock poisoned");
+                *guard = Some(slice.to_vec());
+                self.active_layer_skip_count
+                    .store(skip_count, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+            None => {
+                let mut guard = self
+                    .layer_skip_mask
+                    .write()
+                    .expect("layer_skip_mask RwLock poisoned");
+                *guard = None;
+                self.active_layer_skip_count
+                    .store(0, std::sync::atomic::Ordering::Release);
+                Ok(())
+            }
+        }
+    }
+    fn active_layer_skip_count(&self) -> usize {
+        self.active_layer_skip_count
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     fn qwen4_target_state_receipt(
         &self,
         seq: &SequenceState,

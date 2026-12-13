@@ -620,6 +620,13 @@ pub struct TransformerModel {
     pub(super) loop_runtime: Option<crate::loop_adapter::Qwen4LoopRuntime>,
     /// Active Theorem #25 quantized-draft/exact-verify precision view (`0=unset, 1=draft, 2=verify`).
     pub(super) quant_view_mode: std::sync::atomic::AtomicU8,
+    /// Active per-layer skip mask for layer-skipping self-speculative drafting
+    /// (`Some(mask)` during `DraftLayerSkip`, `None` during `VerifyFullDepth`).
+    pub(super) layer_skip_mask: std::sync::RwLock<Option<Vec<bool>>>,
+    /// Cached count of `true` entries in `layer_skip_mask` (`0` when unset or all-false).
+    /// Checked first by [`TransformerModel::should_skip_layer`] via a single relaxed
+    /// atomic load so full-depth execution pays zero lock overhead.
+    pub(super) active_layer_skip_count: std::sync::atomic::AtomicUsize,
 }
 
 impl TransformerModel {
@@ -629,6 +636,29 @@ impl TransformerModel {
     #[inline]
     pub(crate) fn instance_key(&self) -> usize {
         self.qwen4_native_capability_cache.as_ptr() as usize
+    }
+
+    /// Returns `true` when `layer_idx` is currently marked skipped by
+    /// [`Model::set_layer_skip_mask`].
+    ///
+    /// Fast-paths on `active_layer_skip_count == 0` (single relaxed atomic load)
+    /// so full-depth execution pays zero lock overhead.
+    #[inline]
+    #[must_use]
+    pub(crate) fn should_skip_layer(&self, layer_idx: usize) -> bool {
+        if self
+            .active_layer_skip_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            return false;
+        }
+        self.layer_skip_mask
+            .read()
+            .expect("layer_skip_mask RwLock poisoned")
+            .as_ref()
+            .and_then(|mask| mask.get(layer_idx).copied())
+            .unwrap_or(false)
     }
 }
 
@@ -730,3 +760,183 @@ const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<TransformerModel>();
 };
+
+#[cfg(test)]
+mod layer_skip_tests {
+    use super::*;
+    use crate::layer::EmptyLayerState;
+    use crate::layers::MtpQuantization;
+    use spark_runtime::gpu::mock::MockGpuBackend;
+    use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype};
+    use spark_runtime::prefix_cache::NoPrefixCaching;
+
+    struct DummyLayer;
+
+    impl TransformerLayer for DummyLayer {
+        fn decode(
+            &self,
+            _hidden: DevicePtr,
+            _residual: DevicePtr,
+            _state: &mut dyn LayerState,
+            _kv_cache: &mut PagedKvCache,
+            _seq_len: usize,
+            _block_table: &mut Vec<u32>,
+            _disk_block_ids: &mut Vec<u32>,
+            _disk_last_offloaded_per_layer: &mut Vec<u32>,
+            _ctx: &ForwardContext,
+            _stream: u64,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn alloc_state(&self, _gpu: &dyn GpuBackend) -> Result<Box<dyn LayerState>> {
+            Ok(Box::new(EmptyLayerState))
+        }
+    }
+
+    fn build_synthetic_model(num_layers: usize) -> TransformerModel {
+        let gpu = Arc::new(MockGpuBackend::new());
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "qwen3_next".to_string();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 128;
+        cfg.moe_intermediate_size = 64;
+        cfg.vocab_size = 128;
+        cfg.num_hidden_layers = num_layers;
+        cfg.layer_types = vec![LayerType::FullAttention; num_layers];
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 16;
+        cfg.hc_count = 0;
+        cfg.hc_mult = 0;
+
+        let embed = DenseWeight {
+            weight: gpu.alloc(cfg.vocab_size * cfg.hidden_size * 2).unwrap(),
+        };
+        let final_norm = DenseWeight {
+            weight: gpu.alloc(cfg.hidden_size * 2).unwrap(),
+        };
+        let lm_head = DenseWeight {
+            weight: gpu.alloc(cfg.vocab_size * cfg.hidden_size * 2).unwrap(),
+        };
+        let buffers = BufferArena::new(&cfg, 16, 64, 16, 2, gpu.as_ref()).unwrap();
+        let kv_cfg = KvCacheConfig {
+            num_layers: num_layers.max(1),
+            num_kv_heads: 2,
+            head_dim: 16,
+            block_size: 16,
+            dtype: KvCacheDtype::Bf16,
+            layer_dtypes: Vec::new(),
+            layer_dims: Vec::new(),
+            cache_blocks_per_seq: None,
+            subspace_rank: 0,
+        };
+        let kv_cache = PagedKvCache::new(kv_cfg, 32, gpu.as_ref()).unwrap();
+        let layers: Vec<Box<dyn TransformerLayer>> = (0..num_layers)
+            .map(|_| Box::new(DummyLayer) as Box<dyn TransformerLayer>)
+            .collect();
+
+        TransformerModel::new(
+            cfg,
+            embed,
+            final_norm,
+            None,
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            None,
+            lm_head,
+            None,
+            layers,
+            buffers,
+            kv_cache,
+            vec![],
+            None,
+            None,
+            gpu as Arc<dyn GpuBackend>,
+            64,
+            2,
+            MtpQuantization::Bf16,
+            false,
+            Box::new(NoPrefixCaching),
+            0,
+            None,
+            false,
+            0,
+            None,
+            0,
+            0,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn layer_skip_mask_validation_rejects_wrong_length() {
+        let model = build_synthetic_model(4);
+        assert_eq!(model.active_layer_skip_count(), 0);
+        for i in 0..6 {
+            assert!(!model.should_skip_layer(i), "default off for layer {i}");
+        }
+
+        // Shorter and longer masks must fail without mutating state.
+        assert!(model.set_layer_skip_mask(Some(&[true, false])).is_err());
+        assert!(
+            model
+                .set_layer_skip_mask(Some(&[false, true, false, true, false]))
+                .is_err()
+        );
+        assert_eq!(model.active_layer_skip_count(), 0);
+
+        // Install valid mask, then verify rejected update preserves previous mask.
+        model
+            .set_layer_skip_mask(Some(&[false, true, true, false]))
+            .expect("exact length mask accepted");
+        assert_eq!(model.active_layer_skip_count(), 2);
+        assert!(model.set_layer_skip_mask(Some(&[])).is_err());
+        assert_eq!(model.active_layer_skip_count(), 2);
+        assert!(model.should_skip_layer(1));
+        assert!(model.should_skip_layer(2));
+    }
+
+    #[test]
+    fn layer_skip_mask_toggle_and_should_skip_accuracy() {
+        let model = build_synthetic_model(4);
+        let dyn_model: &dyn Model = &model;
+
+        // Toggle ON via &dyn Model.
+        dyn_model
+            .set_layer_skip_mask(Some(&[false, true, false, true]))
+            .expect("valid skip mask");
+        assert_eq!(dyn_model.active_layer_skip_count(), 2);
+        assert!(!model.should_skip_layer(0));
+        assert!(model.should_skip_layer(1));
+        assert!(!model.should_skip_layer(2));
+        assert!(model.should_skip_layer(3));
+        assert!(!model.should_skip_layer(4), "out-of-bounds returns false");
+
+        // All-false mask sets count=0 (hits relaxed atomic fast-path).
+        dyn_model
+            .set_layer_skip_mask(Some(&[false, false, false, false]))
+            .expect("all-false mask");
+        assert_eq!(dyn_model.active_layer_skip_count(), 0);
+        for i in 0..4 {
+            assert!(!model.should_skip_layer(i));
+        }
+
+        // Re-enable, then clear with None.
+        dyn_model
+            .set_layer_skip_mask(Some(&[true, true, true, false]))
+            .expect("3-skip mask");
+        assert_eq!(dyn_model.active_layer_skip_count(), 3);
+        assert!(model.should_skip_layer(0));
+        assert!(model.should_skip_layer(1));
+        assert!(model.should_skip_layer(2));
+        assert!(!model.should_skip_layer(3));
+
+        dyn_model
+            .set_layer_skip_mask(None)
+            .expect("clear skip mask");
+        assert_eq!(dyn_model.active_layer_skip_count(), 0);
+        for i in 0..4 {
+            assert!(!model.should_skip_layer(i));
+        }
+    }
+}

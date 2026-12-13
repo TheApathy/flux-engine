@@ -4,8 +4,20 @@
 
 ---
 
-## [v1.3.4] — 2026-12-12 (Merged `#1` SparkModelBench `Qwen4-35B-A3B` `97.5` & `Qwen3.8-27B` `91.3`, Zero-Flag `v1.3.3` Recipes, `Qwen3.8-27B` Logprobs-Only FP8 + Dense QTIP FFN, `Qwen3.8-Flash-Next` QTIP MoE + `H=2560` Tiered 1-Bit/BF16 LM-Head, Mixed-Bit Trellis & KL Allocator, Host-RAM KV Tier, `ATLAS_TP_FP8_WIRE=1`, & `flux-bench card`)
+## [v1.3.4] — 2026-12-13 (Zero-Config Auto-Profile, `spark doctor`/`bench`, `C>1` Vision, Filtered Stochastic Verify, Frontier `sm_121a` Kernels, & Merged `#1` SparkModelBench Results)
 
+- **Zero-Config Blackwell/`Qwen4` Auto-Profile (`ATLAS_AUTO_PROFILE`):**
+  - Enabled `ATLAS_AUTO_PROFILE` by default for bare `spark serve <model>` launches on Blackwell hosts, automatically selecting tuned runtime defaults while never overriding explicit user or recipe environment variables (`ATLAS_AUTO_PROFILE=0` disables).
+- **Native `spark doctor` & `spark bench` CLI Subcommands:**
+  - Added `spark doctor` for pre-flight hardware, driver, memory, and checkpoint readiness diagnostics and `spark bench` for built-in throughput and latency benchmarking directly from the server binary.
+- **Block-Aligned Marconi Fast Continuation (PR #36) & `C>1` Vision Serving (PR #37):**
+  - Kept Marconi fast prefix continuation engaged on block-aligned snapshots (#36).
+  - Added `C>1` multimodal drain-and-serialize request handling with configurable `ATLAS_VISION_MAX_SLOTS` (#37) so concurrent vision + text workloads share slots cleanly without starving decode.
+- **Filtered Stochastic Speculative Verification:**
+  - Extended lossless Leviathan speculative coupling to support filtered stochastic sampling (`top_k`, `top_p`, and `min_p` with `temperature > 0`).
+- **Frontier Blackwell `sm_121a` Kernels, `QTIP-3p4bpw-WF`, & Cluster Planner:**
+  - Added Tensor-Core Bennett-LUT `M<=16` dense (`6.99×`) and grouped MoE GEMM kernels, CUDA-graph-safe async side-stream TMA L2 expert prefetch, sub-2-bit `DictMoE` (`1.95 bpw`), and lossless layer-skip self-verify (`0.0000` KL).
+  - Added the `Qwen3.8-Flash-Next-QTIP-3p4bpw-WF` (`3.396 bpw`, `55.98 GB`) water-filling quantization profile and a `TP`/`EP`/`PP` + Disaggregated Prefill/Decode (`PD`) cluster planner.
 - **SparkModelBench `tp1-128gb` `#1` Results & Zero-Flag Recipes (`crates/spark-server/src/recipe/builtin/`, `recipes/`, `repro-kit/flux-autodetect`):**
   - Merged **`#1` on `Qwen4-35B-A3B`** (`qwen4-35b-a3b-theapathy-flux-v133`, score **`97.5`**, PR #73) and **`#1` on `Qwen3.8-27B`** (`qwen38-27b-theapathy-flux-v133`, score **`91.3`**, PR #77) on `1× NVIDIA DGX Spark (GB10)`.
   - Promoted zero-flag built-in serving recipes for `Qwen3.8-27B` ([`qwen3.8-27b-dflash2-v133-local.yaml`](crates/spark-server/src/recipe/builtin/qwen3.8-27b-dflash2-v133-local.yaml), [`flux-qwen38-27b-dflash2-v133.env`](recipes/flux-qwen38-27b-dflash2-v133.env)) and `Qwen3.8-Flash-Next` ([`qwen3.8-flash-next-v133-local.yaml`](crates/spark-server/src/recipe/builtin/qwen3.8-flash-next-v133-local.yaml), [`flux-qwen38-flash-next-v133.env`](recipes/flux-qwen38-flash-next-v133.env)) with `flux-autodetect` mode wiring and automated mirror-parity tests.

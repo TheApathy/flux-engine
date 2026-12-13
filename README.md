@@ -322,9 +322,15 @@ binary that will refuse `--kernel-target qwen3.8-flash-next`:
 atlas-kernels: compiled N kernels for target 0 (gb10, qwen3.8-flash-next, nvfp4)
 ```
 
-Then serve with the self-verifying launcher (uses the checkpoint's built-in `mtp.*` head directly; or set `MTP_DIR=/path/to/external-mtp` to override):
+Then serve directly with zero-config `spark serve <model>` (or with the self-verifying launcher below). On Blackwell/`Qwen4` hosts, `ATLAS_AUTO_PROFILE` is on by default — selecting tuned runtime defaults without ever overriding explicit user or recipe environment variables (`ATLAS_AUTO_PROFILE=0` disables). Use `spark doctor` for pre-flight hardware/checkpoint diagnostics and `spark bench` for quick throughput/latency checks; concurrent multimodal (`C>1`) vision requests drain-and-serialize automatically with configurable `ATLAS_VISION_MAX_SLOTS`:
 
 ```bash
+# Zero-config native CLI (auto-profiled on Blackwell/Qwen4)
+./target/release/spark doctor
+./target/release/spark serve /path/to/Qwen4-35B-A3B-NVFP4-Hybrid
+./target/release/spark bench --endpoint http://127.0.0.1:8888
+
+# Or launch with the self-verifying wrapper (uses built-in mtp.* directly; set MTP_DIR=/path/to/external-mtp to override):
 MODEL_DIR=/path/to/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid \
   ./bench/qwen38-flash-next-gb10/serve.sh
 ```

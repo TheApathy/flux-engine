@@ -417,6 +417,10 @@ pub enum EntryCommand {
     /// Run a command (`flux-server serve ...`) with the GB10 display carveout as
     /// extra KV memory.
     DisplayCarveout(crate::display_carveout::DisplayCarveoutArgs),
+    /// Print host, memory, GPU/CUDA, auto-profile, and optional model diagnostics.
+    Doctor(crate::main_modules::doctor::DoctorArgs),
+    /// Run a warmup + timed `/v1/chat/completions` benchmark against a running server.
+    Bench(crate::main_modules::bench_cmd::BenchArgs),
 }
 
 /// Arguments for the `serve` subcommand.

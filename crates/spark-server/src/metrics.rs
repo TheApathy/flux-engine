@@ -2,7 +2,8 @@
 
 //! Prometheus metrics for Atlas Spark.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use lazy_static::lazy_static;
 use prometheus::{
@@ -300,6 +301,107 @@ pub fn record_prefill_progress(
     tracing::info!(
         "PREFILL_PROGRESS schema=1 session={session_hash:016x} completed_tokens={completed_tokens} prompt_tokens={prompt_tokens} chunk_tokens={chunk_tokens}"
     );
+}
+
+// ── Flux subsystem lock-free observability gauges ──
+
+static AUTO_PROFILE_APPLIED: AtomicUsize = AtomicUsize::new(0);
+static UMA_FREE_BYTES: AtomicU64 = AtomicU64::new(0);
+static VISION_QUEUE_WAIT_MS_BITS: AtomicU64 = AtomicU64::new(0);
+static STOCHASTIC_SPEC_ACCEPT_RATE_BITS: AtomicU64 = AtomicU64::new(0);
+static LAYER_SKIP_ACTIVE_GAMMA: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn sanitize_non_negative_ms(ms: f64) -> f64 {
+    if ms.is_finite() { ms.max(0.0) } else { 0.0 }
+}
+
+#[inline]
+fn sanitize_unit_rate(rate: f64) -> f64 {
+    if rate.is_finite() {
+        rate.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// Record the number of auto-profile defaults applied at startup.
+pub fn record_auto_profile_applied(count: usize) {
+    AUTO_PROFILE_APPLIED.store(count, Ordering::Relaxed);
+}
+
+/// Record the latest observed free UMA / GPU memory in bytes.
+pub fn record_uma_free_bytes(bytes: u64) {
+    UMA_FREE_BYTES.store(bytes, Ordering::Relaxed);
+}
+
+/// Record the latest vision drain-and-serialize queue wait time in milliseconds.
+pub fn record_vision_queue_wait_ms(ms: f64) {
+    VISION_QUEUE_WAIT_MS_BITS.store(sanitize_non_negative_ms(ms).to_bits(), Ordering::Relaxed);
+}
+
+/// Record the EMA acceptance rate (clamped to `0.0..=1.0`) for filtered
+/// stochastic speculative verification.
+pub fn record_stochastic_spec_accept_rate(rate: f64) {
+    STOCHASTIC_SPEC_ACCEPT_RATE_BITS.store(sanitize_unit_rate(rate).to_bits(), Ordering::Relaxed);
+}
+
+/// Record the active draft depth `gamma` for layer-skip self-verify (`0` when inactive).
+pub fn record_layer_skip_active_gamma(gamma: usize) {
+    LAYER_SKIP_ACTIVE_GAMMA.store(gamma, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FluxSubsystemSnapshot {
+    auto_profile_applied: usize,
+    uma_free_bytes: u64,
+    vision_queue_wait_ms: f64,
+    stochastic_spec_accept_rate: f64,
+    layer_skip_active_gamma: usize,
+}
+
+fn render_flux_subsystem_snapshot(s: &FluxSubsystemSnapshot) -> String {
+    let mut out = String::with_capacity(640);
+    let _ = write!(
+        out,
+        "\
+# HELP flux_auto_profile_applied Number of auto-profile defaults applied at startup\n\
+# TYPE flux_auto_profile_applied gauge\n\
+flux_auto_profile_applied {}\n\
+# HELP flux_uma_free_bytes Latest observed free UMA / GPU memory bytes\n\
+# TYPE flux_uma_free_bytes gauge\n\
+flux_uma_free_bytes {}\n\
+# HELP flux_vision_queue_wait_ms Vision drain-and-serialize queue wait time in milliseconds\n\
+# TYPE flux_vision_queue_wait_ms gauge\n\
+flux_vision_queue_wait_ms {:.3}\n\
+# HELP flux_stochastic_spec_accept_rate EMA acceptance rate for filtered stochastic speculative verification\n\
+# TYPE flux_stochastic_spec_accept_rate gauge\n\
+flux_stochastic_spec_accept_rate {:.4}\n\
+# HELP flux_layer_skip_active_gamma Active draft depth gamma for layer-skip self-verify (0 when inactive)\n\
+# TYPE flux_layer_skip_active_gamma gauge\n\
+flux_layer_skip_active_gamma {}\n",
+        s.auto_profile_applied,
+        s.uma_free_bytes,
+        s.vision_queue_wait_ms,
+        s.stochastic_spec_accept_rate,
+        s.layer_skip_active_gamma,
+    );
+    out
+}
+
+/// Render the lock-free Flux subsystem gauges in Prometheus text exposition format.
+#[must_use]
+pub fn render_flux_subsystem_metrics() -> String {
+    let snapshot = FluxSubsystemSnapshot {
+        auto_profile_applied: AUTO_PROFILE_APPLIED.load(Ordering::Relaxed),
+        uma_free_bytes: UMA_FREE_BYTES.load(Ordering::Relaxed),
+        vision_queue_wait_ms: f64::from_bits(VISION_QUEUE_WAIT_MS_BITS.load(Ordering::Relaxed)),
+        stochastic_spec_accept_rate: f64::from_bits(
+            STOCHASTIC_SPEC_ACCEPT_RATE_BITS.load(Ordering::Relaxed),
+        ),
+        layer_skip_active_gamma: LAYER_SKIP_ACTIVE_GAMMA.load(Ordering::Relaxed),
+    };
+    render_flux_subsystem_snapshot(&snapshot)
 }
 
 /// Compact `vllm:*` OpenMetrics compatibility counters and gauges.
@@ -741,5 +843,70 @@ mod tests {
         assert!(rendered.contains("vllm:prefix_cache_queries_total 9\n"));
         assert!(rendered.contains("vllm:prefix_cache_hits_total 4\n"));
         assert!(rendered.contains("vllm:cache_config_info{block_size=\"16\",num_gpu_blocks=\"64\",kv_cache_size_tokens=\"1024\"} 1\n"));
+    }
+
+    #[test]
+    fn flux_subsystem_metrics_render_help_type_and_updated_values() {
+        record_auto_profile_applied(5);
+        record_uma_free_bytes(102_005_473_280);
+        record_vision_queue_wait_ms(14.25);
+        record_stochastic_spec_accept_rate(0.8125);
+        record_layer_skip_active_gamma(4);
+
+        let rendered = render_flux_subsystem_metrics();
+        for expected in [
+            "# HELP flux_auto_profile_applied ",
+            "# TYPE flux_auto_profile_applied gauge\n",
+            "flux_auto_profile_applied 5\n",
+            "# HELP flux_uma_free_bytes ",
+            "# TYPE flux_uma_free_bytes gauge\n",
+            "flux_uma_free_bytes 102005473280\n",
+            "# HELP flux_vision_queue_wait_ms ",
+            "# TYPE flux_vision_queue_wait_ms gauge\n",
+            "flux_vision_queue_wait_ms 14.250\n",
+            "# HELP flux_stochastic_spec_accept_rate ",
+            "# TYPE flux_stochastic_spec_accept_rate gauge\n",
+            "flux_stochastic_spec_accept_rate 0.8125\n",
+            "# HELP flux_layer_skip_active_gamma ",
+            "# TYPE flux_layer_skip_active_gamma gauge\n",
+            "flux_layer_skip_active_gamma 4\n",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "missing {expected:?} in:\n{rendered}"
+            );
+        }
+
+        // Verify resetting layer-skip gamma to 0 reflects inactive state.
+        record_layer_skip_active_gamma(0);
+        let inactive = render_flux_subsystem_metrics();
+        assert!(
+            inactive.contains("flux_layer_skip_active_gamma 0\n"),
+            "expected inactive gamma=0 in:\n{inactive}"
+        );
+    }
+
+    #[test]
+    fn flux_subsystem_metrics_sanitize_non_finite_and_out_of_range_floats() {
+        assert_eq!(sanitize_non_negative_ms(-3.5), 0.0);
+        assert_eq!(sanitize_non_negative_ms(f64::NAN), 0.0);
+        assert_eq!(sanitize_non_negative_ms(f64::INFINITY), 0.0);
+        assert_eq!(sanitize_non_negative_ms(7.5), 7.5);
+
+        assert_eq!(sanitize_unit_rate(-0.2), 0.0);
+        assert_eq!(sanitize_unit_rate(1.5), 1.0);
+        assert_eq!(sanitize_unit_rate(f64::NAN), 0.0);
+        assert_eq!(sanitize_unit_rate(f64::NEG_INFINITY), 0.0);
+        assert_eq!(sanitize_unit_rate(0.625), 0.625);
+
+        let rendered = render_flux_subsystem_snapshot(&FluxSubsystemSnapshot {
+            auto_profile_applied: 0,
+            uma_free_bytes: 0,
+            vision_queue_wait_ms: sanitize_non_negative_ms(f64::NAN),
+            stochastic_spec_accept_rate: sanitize_unit_rate(2.0),
+            layer_skip_active_gamma: 0,
+        });
+        assert!(rendered.contains("flux_vision_queue_wait_ms 0.000\n"));
+        assert!(rendered.contains("flux_stochastic_spec_accept_rate 1.0000\n"));
     }
 }

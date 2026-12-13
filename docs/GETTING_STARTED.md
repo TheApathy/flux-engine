@@ -1,6 +1,6 @@
 # Apathy Flux Engine — Getting Started, Benchmark Reproduction & Diagnostics Guide
 
-**Container Image:** `ghcr.io/theapathy/flux-engine:v1.3.0` *(multi-arch `:v1.3.0` & `:latest`, plus per-arch `:v1.3.0-gb10`, `:gb10`, `:v1.3.0-sm120`, `:sm120`)*  
+**Container Image:** `ghcr.io/theapathy/flux-engine:v1.3.4` *(multi-arch `:v1.3.4` & `:latest`, plus per-arch `:v1.3.4-gb10`, `:gb10`, `:v1.3.4-sm120`, `:sm120`)*  
 **Target Hardware:** NVIDIA DGX Spark (`GB10` / `sm_121a`, 128 GB Unified LPDDR5x), Multi-Spark (`2x` / `4x`), or discrete Blackwell (`sm_120a`) GPUs  
 **Privacy Policy:** 100% Air-Gapped Local Execution by Default (`FLUX_OPT_OUT=all` — zero external telemetry, host/prompt logs redacted)
 
@@ -268,9 +268,15 @@ docker run --rm --gpus all --ipc=host \
 - **`selected_model.ple_dir: "/models/.../ple-offload"`** — Confirms your repacked `ple-offload/` sidecar directory was detected. If `ple_dir` is `null` on `Qwen3.8-Flash-Next` or `CYBER-FROST-3.8`, stop and run the repacker in [Section 1](#1-downloading--preparing-models-critical-ple-offload-step).
 - **`selected_model.speculative`** — Confirms `"mode": "native-mtp"` (`gamma: 5`) or `"mode": "dflash"` (`gamma: 15`) is paired and active.
 
+> [!TIP]
+> **Native CLI (`spark doctor` & `spark bench`):** When running the native `spark` binary directly on a host, run `spark doctor` for pre-flight GPU, driver, memory, and checkpoint checks, and `spark bench` for built-in throughput and latency probes.
+
 ---
 
 ## 3. Serve Any Model & Operating Mode
+
+> [!NOTE]
+> **Zero-Config `spark serve <model>` & `C>1` Vision Serving (`v1.3.4`):** Running `spark serve <model>` directly on Blackwell/`Qwen4` hosts enables `ATLAS_AUTO_PROFILE` by default — applying tuned hardware defaults without ever overriding explicit user or recipe environment variables (`ATLAS_AUTO_PROFILE=0` disables). Under `C>1` concurrency, multimodal vision requests automatically drain-and-serialize with configurable slot capacity via `ATLAS_VISION_MAX_SLOTS`.
 
 ### A. Serve `JMNI-Labs/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` or Stock `Qwen3.8-Flash-Next-NVFP4-Offload`
 *(Add optional `--security-opt seccomp=unconfined` if you want kernel `io_uring` async NVMe PLE DMA instead of the default `pread64` fallback.)*

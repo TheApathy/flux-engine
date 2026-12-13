@@ -1090,6 +1090,11 @@ fn find_ptxas() -> Option<PathBuf> {
 enum CubinOutcome {
     Cached(AotCubinArtifact),
     Compiled(AotCubinArtifact),
+    /// Expected PTX-native module whose `.entry` static `.shared` memory
+    /// exceeds the portable 48 KiB (`0xc000`) `ptxas` ceiling on `sm_*f` /
+    /// baseline `sm_*` targets. Kept as PTX for runtime loading without
+    /// invoking `ptxas` or emitting per-module warnings.
+    PtxOnly,
     Skipped(String),
 }
 
@@ -1209,6 +1214,7 @@ fn compile_aot_cubins_parallel(
 
     let mut cubin_cached = 0usize;
     let mut cubin_compiled = 0usize;
+    let mut cubin_ptx_only = 0usize;
     let mut cubin_skipped = 0usize;
     for (mod_idx, outcome) in outcomes {
         match outcome {
@@ -1220,6 +1226,9 @@ fn compile_aot_cubins_parallel(
                 modules[mod_idx].aot_cubin = Some(artifact);
                 cubin_compiled += 1;
             }
+            CubinOutcome::PtxOnly => {
+                cubin_ptx_only += 1;
+            }
             CubinOutcome::Skipped(reason) => {
                 println!(
                     "cargo:warning=atlas-kernels: skipping AOT CUBIN for {} (PTX fallback): {reason}",
@@ -1230,10 +1239,17 @@ fn compile_aot_cubins_parallel(
         }
     }
 
-    println!(
-        "cargo:warning=atlas-kernels: target {target_idx} ({}, {}, {}): AOT CUBIN {cubin_cached} cached, {cubin_compiled} compiled, {cubin_skipped} skipped",
-        target.hw, target.model, target.quant
-    );
+    if cubin_ptx_only > 0 {
+        println!(
+            "cargo:warning=atlas-kernels: target {target_idx} ({}, {}, {}): AOT CUBIN {cubin_cached} cached, {cubin_compiled} compiled, {cubin_ptx_only} ptx-only (>48 KiB smem), {cubin_skipped} skipped",
+            target.hw, target.model, target.quant
+        );
+    } else {
+        println!(
+            "cargo:warning=atlas-kernels: target {target_idx} ({}, {}, {}): AOT CUBIN {cubin_cached} cached, {cubin_compiled} compiled, {cubin_skipped} skipped",
+            target.hw, target.model, target.quant
+        );
+    }
 }
 
 fn run_single_cubin_job(
@@ -1249,14 +1265,14 @@ fn run_single_cubin_job(
         Ok(bytes) => bytes,
         Err(e) => return CubinOutcome::Skipped(format!("failed to read PTX: {e}")),
     };
-    let ptx_len = raw_ptx.len();
-    let digest = ring::digest::digest(&ring::digest::SHA256, &raw_ptx);
-    let mut ptx_sha256 = [0u8; 32];
-    ptx_sha256.copy_from_slice(digest.as_ref());
 
     if !job.is_cached {
         let effective_arch = build_codegen::parse_ptx_target_arch(&raw_ptx)
             .unwrap_or_else(|| fallback_arch.to_owned());
+        if build_codegen::ptx_exceeds_portable_static_smem(&effective_arch, &raw_ptx) {
+            let _ = std::fs::remove_file(&job.cubin_file);
+            return CubinOutcome::PtxOnly;
+        }
         let tmp_cubin = ptx_dir.join(format!("t{target_idx}__{}.cubin.tmp", job.stem));
         let mut cmd = std::process::Command::new(ptxas);
         cmd.arg(format!("-arch={effective_arch}")).arg("-O3");
@@ -1292,6 +1308,11 @@ fn run_single_cubin_job(
             }
         }
     }
+
+    let ptx_len = raw_ptx.len();
+    let digest = ring::digest::digest(&ring::digest::SHA256, &raw_ptx);
+    let mut ptx_sha256 = [0u8; 32];
+    ptx_sha256.copy_from_slice(digest.as_ref());
 
     if obfuscate {
         let raw_cubin = match std::fs::read(&job.cubin_file) {

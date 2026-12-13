@@ -892,6 +892,133 @@ pub(crate) fn ensure_qtip_ext_ready(gpu: &dyn GpuBackend) -> Result<()> {
     Ok(())
 }
 
+/// Builds a validated [`super::qtip_tc_verify::GroupedTcVerifyPlan`] for a
+/// QTIP Bennett-LUT Stage-1 (`W13`) layer geometry (`N = 2 * inter_size`,
+/// `K = hidden_size`, per-row scale `group_size = hidden_size`).
+///
+/// # Errors
+///
+/// Returns [`super::qtip_tc_verify::TcVerifyRejectReason`] if `rows` is outside
+/// `2..=16`, `w13_bits_x2` is not 3-bit (`6`) or 4-bit (`8`), or geometry/stride
+/// invariants are violated.
+pub(crate) fn bennett_stage1_grouped_tc_plan(
+    qtip: &QtipQwen4RoutedExperts,
+    rows: usize,
+    max_active_experts: usize,
+) -> std::result::Result<
+    super::qtip_tc_verify::GroupedTcVerifyPlan,
+    super::qtip_tc_verify::TcVerifyRejectReason,
+> {
+    let bits = match qtip.w13_bits_x2 {
+        6 => 3u8,
+        8 => 4u8,
+        other => {
+            return Err(
+                super::qtip_tc_verify::TcVerifyRejectReason::UnsupportedBits {
+                    bits: (other / 2) as u8,
+                },
+            );
+        }
+    };
+    let n_cols = qtip.inter_size.saturating_mul(2);
+    let k_dim = qtip.hidden_size;
+    let q_stride =
+        qtip_w13_routed_q_bytes(1, k_dim, qtip.inter_size, qtip.w13_bits_x2).unwrap_or(0) as u64;
+    let s_stride = (qtip_w13_routed_rs_bytes(1, qtip.inter_size).unwrap_or(0) / 2) as u64;
+    super::qtip_tc_verify::GroupedTcVerifyPlan::try_new(
+        rows,
+        max_active_experts,
+        n_cols,
+        k_dim,
+        k_dim,
+        bits,
+        q_stride,
+        s_stride,
+    )
+}
+
+/// Builds a validated [`super::qtip_tc_verify::GroupedTcVerifyPlan`] for a
+/// QTIP Bennett-LUT Stage-2 (`W2`) layer geometry (`N = hidden_size`,
+/// `K = inter_size`, per-row scale `group_size = inter_size`).
+///
+/// # Errors
+///
+/// Returns [`super::qtip_tc_verify::TcVerifyRejectReason`] if `rows` is outside
+/// `2..=16`, `w2_bits_x2` is not 3-bit (`6`) or 4-bit (`8`), or geometry/stride
+/// invariants are violated.
+pub(crate) fn bennett_stage2_grouped_tc_plan(
+    qtip: &QtipQwen4RoutedExperts,
+    rows: usize,
+    max_active_experts: usize,
+) -> std::result::Result<
+    super::qtip_tc_verify::GroupedTcVerifyPlan,
+    super::qtip_tc_verify::TcVerifyRejectReason,
+> {
+    let bits = match qtip.w2_bits_x2 {
+        6 => 3u8,
+        8 => 4u8,
+        other => {
+            return Err(
+                super::qtip_tc_verify::TcVerifyRejectReason::UnsupportedBits {
+                    bits: (other / 2) as u8,
+                },
+            );
+        }
+    };
+    let n_cols = qtip.hidden_size;
+    let k_dim = qtip.inter_size;
+    let q_stride = qtip_w2_routed_q_bytes(1, n_cols, k_dim, qtip.w2_bits_x2).unwrap_or(0) as u64;
+    let s_stride = (qtip_w2_routed_rs_bytes(1, n_cols).unwrap_or(0) / 2) as u64;
+    super::qtip_tc_verify::GroupedTcVerifyPlan::try_new(
+        rows,
+        max_active_experts,
+        n_cols,
+        k_dim,
+        k_dim,
+        bits,
+        q_stride,
+        s_stride,
+    )
+}
+
+/// Dispatches an unfused Bennett-LUT grouped MoE projection straight to
+/// `bennett3/4_moe_grouped_tc_gemm_m16_bf16` when `ATLAS_QTIP_TC_VERIFY=1`
+/// and `plan` is valid, without altering QTIP's fused SwiGLU / Had-64 path.
+///
+/// Returns `Ok(false)` with zero overhead when `ATLAS_QTIP_TC_VERIFY` is off
+/// or the Blackwell TC kernels are unavailable on `gpu`.
+///
+/// # Errors
+///
+/// Propagates any CUDA kernel launch error from `gpu`.
+#[allow(clippy::too_many_arguments, dead_code)]
+pub(crate) fn try_bennett_tc_grouped_proj(
+    gpu: &dyn GpuBackend,
+    plan: &super::qtip_tc_verify::GroupedTcVerifyPlan,
+    worklist: super::qtip_tc_verify::GroupedMoeWorklist,
+    w_q: DevicePtr,
+    w_scales_fp16: DevicePtr,
+    lut16_fp16: DevicePtr,
+    x_bf16: DevicePtr,
+    y_bf16: DevicePtr,
+    stream: u64,
+) -> Result<bool> {
+    if !super::qtip_tc_verify::env_enabled_cached() {
+        return Ok(false);
+    }
+    super::qtip_tc_verify::try_launch_grouped_bennett_tc_gemm(
+        gpu,
+        plan,
+        worklist,
+        w_q,
+        w_scales_fp16,
+        lut16_fp16,
+        x_bf16,
+        y_bf16,
+        stream,
+    )
+}
+
 fn bennett_bits_index(bits_x2: u32) -> Result<usize> {
     match bits_x2 {
         6 => Ok(0),
@@ -1524,8 +1651,33 @@ impl MoeLayer {
             if let (Some(ek), Some(bennett_lut)) = (ext_kernels, ext.bennett_lut16) {
                 if (super::qtip_tc_verify::TC_VERIFY_MIN_M..=super::qtip_tc_verify::TC_VERIFY_MAX_M)
                     .contains(&rows)
+                    && super::qtip_tc_verify::env_enabled_cached()
                 {
-                    let _ = super::qtip_tc_verify::preflight_tc_verify(gpu);
+                    let tc_ready = super::qtip_tc_verify::preflight_tc_verify(gpu);
+                    if tc_ready
+                        && let (Ok(plan_w13), Ok(plan_w2)) = (
+                            bennett_stage1_grouped_tc_plan(qtip, rows, max_e as usize),
+                            bennett_stage2_grouped_tc_plan(qtip, rows, max_e as usize),
+                        )
+                    {
+                        static LOGGED_GROUPED_TC: std::sync::Once = std::sync::Once::new();
+                        LOGGED_GROUPED_TC.call_once(|| {
+                            tracing::info!(
+                                layer = qtip.layer_idx,
+                                m = plan_w13.max_m_rows(),
+                                w13_n = plan_w13.n_cols(),
+                                w13_k = plan_w13.k_dim(),
+                                w13_bits = plan_w13.kernel().bits(),
+                                w13_kernel = plan_w13.symbol_name(),
+                                w2_n = plan_w2.n_cols(),
+                                w2_k = plan_w2.k_dim(),
+                                w2_bits = plan_w2.kernel().bits(),
+                                w2_kernel = plan_w2.symbol_name(),
+                                max_active_experts = plan_w13.max_active_experts(),
+                                "grouped TC Bennett-LUT verification plan admitted (keeping fused SwiGLU/Had-64 QTIP numerical path)"
+                            );
+                        });
+                    }
                 }
                 let b1_idx = bennett_bits_index(qtip.w13_bits_x2)?;
                 KernelLaunch::new(gpu, ek.stage1_bennett[b1_idx][mt_idx])
@@ -2761,5 +2913,106 @@ mod tests {
         qtip.extensions.bennett_lut16 = Some(DevicePtr(0x1000));
         assert!(MoeLayer::qtip_compact_eligible(&qtip, 64));
         assert!(!MoeLayer::qtip_compact_eligible(&qtip, 65));
+    }
+
+    #[test]
+    fn qtip_tc_verify_grouped_bennett_plan_and_proj_entrypoint() {
+        use super::super::qtip_tc_verify::{
+            BENNETT3_MOE_TC_KERNEL_NAME, BENNETT4_MOE_TC_KERNEL_NAME, GroupedMoeWorklist,
+            TcVerifyRejectReason,
+        };
+        use spark_runtime::gpu::mock::MockGpuBackend;
+
+        let make_qtip = |hidden_size: usize,
+                         inter_size: usize,
+                         num_experts: usize,
+                         w13_bits_x2: u32,
+                         w2_bits_x2: u32| {
+            QtipQwen4RoutedExperts {
+                layer_idx: 0,
+                num_experts,
+                hidden_size,
+                inter_size,
+                w13_q: DevicePtr::NULL,
+                w13_rs: DevicePtr::NULL,
+                w2_q: DevicePtr::NULL,
+                w2_rs: DevicePtr::NULL,
+                total_device_bytes: 0,
+                w13_bits_x2,
+                w2_bits_x2,
+                standalone_prefill: true,
+                extensions: QtipLayerExtensions {
+                    bennett_lut16: Some(DevicePtr(0x1000)),
+                    ..QtipLayerExtensions::default()
+                },
+            }
+        };
+
+        // Qwen4-35B 3-bit W13 / 4-bit W2 at M=8, max_active=64.
+        let q4 = make_qtip(2048, 512, 256, 6, 8);
+        let p1 = bennett_stage1_grouped_tc_plan(&q4, 8, 64).expect("Qwen4 3-bit W13 valid");
+        assert_eq!(p1.symbol_name(), BENNETT3_MOE_TC_KERNEL_NAME);
+        assert_eq!(p1.n_cols(), 1024);
+        assert_eq!(p1.k_dim(), 2048);
+        assert_eq!(p1.grid_dim(), [128, 1, 64]);
+
+        let p2 = bennett_stage2_grouped_tc_plan(&q4, 16, 128).expect("Qwen4 4-bit W2 valid");
+        assert_eq!(p2.symbol_name(), BENNETT4_MOE_TC_KERNEL_NAME);
+        assert_eq!(p2.n_cols(), 2048);
+        assert_eq!(p2.k_dim(), 512);
+        assert_eq!(p2.grid_dim(), [256, 1, 128]);
+
+        // Qwen3.8-Flash-Next 4-bit W13 / 3-bit W2 at M=16, max_active=160.
+        let fn_next = make_qtip(2560, 640, 512, 8, 6);
+        let p1_fn =
+            bennett_stage1_grouped_tc_plan(&fn_next, 16, 160).expect("Flash-Next 4-bit W13 valid");
+        assert_eq!(p1_fn.symbol_name(), BENNETT4_MOE_TC_KERNEL_NAME);
+        assert_eq!(p1_fn.n_cols(), 1280);
+        assert_eq!(p1_fn.k_dim(), 2560);
+        let p2_fn =
+            bennett_stage2_grouped_tc_plan(&fn_next, 2, 20).expect("Flash-Next 3-bit W2 valid");
+        assert_eq!(p2_fn.symbol_name(), BENNETT3_MOE_TC_KERNEL_NAME);
+
+        // Reject out-of-range M and non-Bennett bit-widths.
+        assert_eq!(
+            bennett_stage1_grouped_tc_plan(&q4, 1, 8),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 1 })
+        );
+        assert_eq!(
+            bennett_stage1_grouped_tc_plan(&q4, 17, 64),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 17 })
+        );
+        let q_bad_bits = make_qtip(2048, 512, 256, 7, 5);
+        assert!(matches!(
+            bennett_stage1_grouped_tc_plan(&q_bad_bits, 8, 64),
+            Err(TcVerifyRejectReason::UnsupportedBits { .. })
+        ));
+        assert!(matches!(
+            bennett_stage2_grouped_tc_plan(&q_bad_bits, 8, 64),
+            Err(TcVerifyRejectReason::UnsupportedBits { .. })
+        ));
+
+        // Entrypoint cleanly no-ops (Ok(false)) on MockGpuBackend when env is off or kernels absent.
+        let gpu = MockGpuBackend::new();
+        let wl = GroupedMoeWorklist {
+            active_exps: DevicePtr(0x1000),
+            active_offsets: DevicePtr(0x2000),
+            num_active: DevicePtr(0x3000),
+            exp_counts: DevicePtr(0x4000),
+            exp_toks: DevicePtr(0x5000),
+        };
+        let launched = try_bennett_tc_grouped_proj(
+            &gpu,
+            &p1,
+            wl,
+            DevicePtr(0x6000),
+            DevicePtr(0x7000),
+            DevicePtr(0x8000),
+            DevicePtr(0x9000),
+            DevicePtr(0xa000),
+            0,
+        )
+        .expect("try_bennett_tc_grouped_proj should not error on no-op");
+        assert!(!launched);
     }
 }
