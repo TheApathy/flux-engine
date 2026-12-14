@@ -77,6 +77,7 @@ mod spec_accept_log;
 mod spec_policy_accept;
 mod spec_step;
 mod spec_timing;
+pub mod spec_tree_verify;
 #[cfg(test)]
 mod speculation_control_tests;
 mod ssm_decode_ring;

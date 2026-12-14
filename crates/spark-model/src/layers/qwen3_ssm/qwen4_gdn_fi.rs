@@ -217,6 +217,8 @@ pub(super) fn tc_fuse_nvfp4_requested() -> bool {
 pub(super) fn use_native_tc() -> bool {
     if cfg!(atlas_fi_gdn) {
         matches!(native_tc_policy(), NativeTcPolicy::Enabled)
+            || (!matches!(native_tc_policy(), NativeTcPolicy::Disabled)
+                && gdn_fp8_enabled().unwrap_or(false))
     } else {
         native_tc_gdn_enabled()
     }
@@ -253,7 +255,10 @@ pub(super) fn dtype() -> Option<FiDtype> {
             if let Some(dt) = parsed {
                 return Some(dt);
             }
-            if matches!(native_tc_policy(), NativeTcPolicy::Enabled) {
+            if matches!(native_tc_policy(), NativeTcPolicy::Enabled)
+                || (!matches!(native_tc_policy(), NativeTcPolicy::Disabled)
+                    && gdn_fp8_enabled().unwrap_or(false))
+            {
                 return Some(FiDtype::F16);
             }
             return None;
@@ -419,7 +424,7 @@ fn launch_native_tc_chunk_fp8(
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| {
         tracing::info!(
-            "SSM_PREFILL_GDN_NATIVE_TC_FP8_ENGAGED selector={FP8_SELECTOR} kernel={NATIVE_TC_FP8_SYMBOL} dtype={} nk={} nv={} rows={} chunks={}",
+            "SSM_PREFILL_GDN_FP8_ENGAGED selector={FP8_SELECTOR} kernel={NATIVE_TC_FP8_SYMBOL} dtype={} nk={} nv={} rows={} chunks={}",
             dtype.name(),
             plan.num_k_heads,
             plan.num_v_heads,
@@ -536,10 +541,37 @@ fn launch_native_tc_chunk_f16_nvfp4_conv(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NativeTcChunkDispatch {
+    Fp8(GdnFp8Plan),
+    F16OrBf16,
+}
+
+#[must_use]
+fn select_native_tc_chunk_dispatch(
+    fp8_enabled: bool,
+    num_tokens: usize,
+    num_k_heads: usize,
+    num_v_heads: usize,
+    k_dim: usize,
+    v_dim: usize,
+    conv_dim: usize,
+) -> NativeTcChunkDispatch {
+    if fp8_enabled
+        && let Some(plan) =
+            GdnFp8Plan::admit(num_tokens, num_k_heads, num_v_heads, k_dim, v_dim, conv_dim)
+    {
+        NativeTcChunkDispatch::Fp8(plan)
+    } else {
+        NativeTcChunkDispatch::F16OrBf16
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn launch_native_tc_chunk(
+fn launch_native_tc_chunk_with_fp8(
     gpu: &dyn GpuBackend,
     dtype: FiDtype,
+    fp8_enabled: bool,
     qkv: DevicePtr,
     gate_in: DevicePtr,
     beta_in: DevicePtr,
@@ -551,16 +583,15 @@ fn launch_native_tc_chunk(
     conv_dim: u32,
     stream: u64,
 ) -> Result<()> {
-    if gdn_fp8_enabled()?
-        && let Some(plan) = GdnFp8Plan::admit(
-            num_tokens,
-            num_k_heads as usize,
-            num_v_heads as usize,
-            NATIVE_TC_FP8_K_DIM,
-            NATIVE_TC_FP8_V_DIM,
-            conv_dim as usize,
-        )
-    {
+    if let NativeTcChunkDispatch::Fp8(plan) = select_native_tc_chunk_dispatch(
+        fp8_enabled,
+        num_tokens,
+        num_k_heads as usize,
+        num_v_heads as usize,
+        NATIVE_TC_FP8_K_DIM,
+        NATIVE_TC_FP8_V_DIM,
+        conv_dim as usize,
+    ) {
         return launch_native_tc_chunk_fp8(
             gpu, dtype, plan, qkv, gate_in, beta_in, output, h_state, stream,
         );
@@ -589,6 +620,38 @@ fn launch_native_tc_chunk(
         );
     });
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_native_tc_chunk(
+    gpu: &dyn GpuBackend,
+    dtype: FiDtype,
+    qkv: DevicePtr,
+    gate_in: DevicePtr,
+    beta_in: DevicePtr,
+    output: DevicePtr,
+    h_state: DevicePtr,
+    num_tokens: usize,
+    num_k_heads: u32,
+    num_v_heads: u32,
+    conv_dim: u32,
+    stream: u64,
+) -> Result<()> {
+    launch_native_tc_chunk_with_fp8(
+        gpu,
+        dtype,
+        gdn_fp8_enabled()?,
+        qkv,
+        gate_in,
+        beta_in,
+        output,
+        h_state,
+        num_tokens,
+        num_k_heads,
+        num_v_heads,
+        conv_dim,
+        stream,
+    )
 }
 
 /// Default strip height (8 x 64 exact FlashInfer GDN chunks) for strip-mined
@@ -1820,7 +1883,9 @@ impl Qwen3SsmLayer {
             && !ctx.gpu.stream_is_capturing(stream);
         let (strip_rows, max_strip_rows) = strip_rows_config_for_mode(want_overlap);
 
+        let fp8_gdn_active = gdn_fp8_enabled()?;
         let want_tc_nvfp4 = native_tc
+            && !fp8_gdn_active
             && std::env::var("ATLAS_QWEN4_PREFILL_GDN_TC_FUSE_NVFP4")
                 .ok()
                 .as_deref()
@@ -4036,5 +4101,242 @@ mod tests {
         assert!(msg.contains(FP8_SELECTOR), "msg={msg}");
         assert!(msg.contains(NATIVE_TC_FP8_MODULE), "msg={msg}");
         assert!(msg.contains(NATIVE_TC_FP8_SYMBOL), "msg={msg}");
+    }
+
+    #[test]
+    fn gdn_fp8_dispatch_selector_routes_fp8_when_enabled_and_admitted_else_falls_back() {
+        // Enabled + admitted (rows >= 64, k_dim = 128, v_dim = 128) -> FP8
+        let expected_plan = GdnFp8Plan::admit(512, 16, 48, 128, 128, 10_240)
+            .expect("valid Qwen4-27B geometry must admit");
+        assert_eq!(
+            select_native_tc_chunk_dispatch(true, 512, 16, 48, 128, 128, 10_240),
+            NativeTcChunkDispatch::Fp8(expected_plan),
+        );
+        let boundary_plan = GdnFp8Plan::admit(64, 16, 32, 128, 128, 8_192)
+            .expect("64-row boundary geometry must admit");
+        assert_eq!(
+            select_native_tc_chunk_dispatch(true, 64, 16, 32, 128, 128, 8_192),
+            NativeTcChunkDispatch::Fp8(boundary_plan),
+        );
+
+        // Disabled -> clean fallback to F16/BF16 regardless of valid geometry
+        assert_eq!(
+            select_native_tc_chunk_dispatch(false, 512, 16, 48, 128, 128, 10_240),
+            NativeTcChunkDispatch::F16OrBf16,
+        );
+
+        // Enabled but rows < 64 -> clean fallback to F16/BF16
+        for rows in [0usize, 1, 32, 63] {
+            assert_eq!(
+                select_native_tc_chunk_dispatch(true, rows, 16, 48, 128, 128, 10_240),
+                NativeTcChunkDispatch::F16OrBf16,
+                "rows={rows} must fall back to F16/BF16"
+            );
+        }
+
+        // Enabled but non-128 head dims -> clean fallback
+        assert_eq!(
+            select_native_tc_chunk_dispatch(true, 128, 16, 48, 64, 128, 10_240),
+            NativeTcChunkDispatch::F16OrBf16,
+        );
+        assert_eq!(
+            select_native_tc_chunk_dispatch(true, 128, 16, 48, 128, 64, 10_240),
+            NativeTcChunkDispatch::F16OrBf16,
+        );
+
+        // Verify live launch routing via a recording GpuBackend without mutating process env.
+        struct RecordingGpu {
+            inner: spark_runtime::gpu::mock::MockGpuBackend,
+            resolved: std::sync::Mutex<Vec<(String, String)>>,
+            launches: std::sync::Mutex<Vec<([u32; 3], [u32; 3], u32)>>,
+        }
+        impl RecordingGpu {
+            fn new() -> Self {
+                Self {
+                    inner: spark_runtime::gpu::mock::MockGpuBackend::new(),
+                    resolved: std::sync::Mutex::new(Vec::new()),
+                    launches: std::sync::Mutex::new(Vec::new()),
+                }
+            }
+            fn take(&self) -> (Vec<(String, String)>, Vec<([u32; 3], [u32; 3], u32)>) {
+                (
+                    std::mem::take(&mut *self.resolved.lock().expect("resolved lock")),
+                    std::mem::take(&mut *self.launches.lock().expect("launches lock")),
+                )
+            }
+        }
+        impl GpuBackend for RecordingGpu {
+            fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> Result<()> {
+                self.inner.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+                self.inner.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+                self.inner.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+                self.inner.copy_d2d(src, dst, bytes)
+            }
+            fn launch(
+                &self,
+                func: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                params: &mut [*mut std::ffi::c_void],
+            ) -> Result<()> {
+                self.launches
+                    .lock()
+                    .expect("launches lock")
+                    .push((grid, block, shared_mem));
+                self.inner
+                    .launch(func, grid, block, shared_mem, stream, params)
+            }
+            fn synchronize(&self, stream: u64) -> Result<()> {
+                self.inner.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                self.inner.default_stream()
+            }
+            fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+                self.resolved
+                    .lock()
+                    .expect("resolved lock")
+                    .push((module.to_owned(), func_name.to_owned()));
+                self.inner.kernel(module, func_name)
+            }
+            fn set_kernel_max_dynamic_shared_memory(
+                &self,
+                _func: KernelHandle,
+                _bytes: u32,
+            ) -> Result<()> {
+                Ok(())
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+                self.inner.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.inner.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> Result<usize> {
+                self.inner.total_memory()
+            }
+            fn free_memory(&self) -> Result<usize> {
+                self.inner.free_memory()
+            }
+        }
+
+        let gpu = RecordingGpu::new();
+        let ptrs = [
+            DevicePtr(0x1000),
+            DevicePtr(0x2000),
+            DevicePtr(0x3000),
+            DevicePtr(0x4000),
+            DevicePtr(0x5000),
+        ];
+
+        // Enabled + rows = 128 -> dispatches FP8 kernel
+        launch_native_tc_chunk_with_fp8(
+            &gpu,
+            FiDtype::F16,
+            true,
+            ptrs[0],
+            ptrs[1],
+            ptrs[2],
+            ptrs[3],
+            ptrs[4],
+            128,
+            16,
+            48,
+            10_240,
+            0,
+        )
+        .expect("FP8 launch must succeed");
+        let (resolved, launches) = gpu.take();
+        assert_eq!(
+            resolved,
+            vec![(
+                NATIVE_TC_FP8_MODULE.to_owned(),
+                NATIVE_TC_FP8_SYMBOL.to_owned(),
+            )]
+        );
+        assert_eq!(
+            launches,
+            vec![([48, 1, 1], [NATIVE_TC_FP8_THREADS, 1, 1], 0)]
+        );
+
+        // Disabled + rows = 128 -> keeps existing F16 kernel untouched
+        launch_native_tc_chunk_with_fp8(
+            &gpu,
+            FiDtype::F16,
+            false,
+            ptrs[0],
+            ptrs[1],
+            ptrs[2],
+            ptrs[3],
+            ptrs[4],
+            128,
+            16,
+            48,
+            10_240,
+            0,
+        )
+        .expect("F16 launch must succeed");
+        let (resolved, launches) = gpu.take();
+        assert_eq!(
+            resolved,
+            vec![(
+                NATIVE_TC_MODULE.to_owned(),
+                FiDtype::F16.native_tc_symbol().to_owned(),
+            )]
+        );
+        assert_eq!(
+            launches,
+            vec![([48, 1, 1], [NATIVE_TC_THREADS, 1, 1], NATIVE_TC_SMEM_BYTES)]
+        );
+
+        // Enabled + rows = 63 (< 64) -> falls back cleanly to F16 kernel
+        launch_native_tc_chunk_with_fp8(
+            &gpu,
+            FiDtype::F16,
+            true,
+            ptrs[0],
+            ptrs[1],
+            ptrs[2],
+            ptrs[3],
+            ptrs[4],
+            63,
+            16,
+            48,
+            10_240,
+            0,
+        )
+        .expect("short-row fallback launch must succeed");
+        let (resolved, launches) = gpu.take();
+        assert_eq!(
+            resolved,
+            vec![(
+                NATIVE_TC_MODULE.to_owned(),
+                FiDtype::F16.native_tc_symbol().to_owned(),
+            )]
+        );
+        assert_eq!(
+            launches,
+            vec![([48, 1, 1], [NATIVE_TC_THREADS, 1, 1], NATIVE_TC_SMEM_BYTES)]
+        );
     }
 }

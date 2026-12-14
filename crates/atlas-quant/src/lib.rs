@@ -23,6 +23,7 @@ pub mod dfloat4;
 pub mod dict_moe_sub2bit;
 pub mod dither_decorr;
 pub mod e8_nvfp4;
+pub mod entropy_moe_2p5bpw;
 pub mod exlr8_manifest;
 pub mod eym_spike_peel;
 pub mod fluxquant4_zero_prune;

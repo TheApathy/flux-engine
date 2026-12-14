@@ -242,6 +242,9 @@ impl Qwen3SsmLayer {
         // FlashInfer's asynchronous state path is not qualified at <=64
         // rows.  Decide the GDN route before selecting either fused norm
         // consumer so the exact fallback always materializes BF16 `normed`.
+        // Fail closed on invalid ATLAS_QWEN4_PREFILL_GDN_FP8 values before
+        // deciding the chunked GDN prefill route.
+        let _ = super::qwen4_gdn_fi::gdn_fp8_enabled()?;
         let gdn_fi_selected = super::qwen4_gdn_fi::selected();
         let use_fi = super::qwen4_gdn_fi_policy::use_fi(gdn_fi_selected, rows);
         if gdn_fi_selected && !use_fi {
