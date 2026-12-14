@@ -1295,6 +1295,11 @@ fn shadow_with_mode_layout_admission(
     admit: &mut impl FnMut(usize) -> Result<()>,
 ) -> Result<(DevicePtr, DevicePtr)> {
     let key = shadow_key(kv_cache, layer)?;
+    ensure!(
+        kv_cache.dtype_for_layer(layer) == KvCacheDtype::Bf16,
+        "{SELECTOR}: layer {layer} E4M3 shadow pool requires BF16 KV (got {})",
+        kv_cache.dtype_for_layer(layer)
+    );
     let block_bytes = shadow_block_bytes(kv_cache)?;
     let bytes = kv_cache
         .num_blocks()
@@ -1389,7 +1394,23 @@ fn shadow_with_mode_layout_admission(
     Ok((k8, v8))
 }
 
-fn validate_target_shadow_geometry(kv_cache: &PagedKvCache, expected_layers: usize) -> Result<()> {
+/// Result of validating a target [`PagedKvCache`] against QSA FP8 shadow
+/// geometry requirements.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetShadowPlan {
+    /// Every attention layer stores dense BF16 KV: materialize E4M3 K8(/V8)
+    /// shadow pools for the E4M3 QSA prefill core.
+    MaterializeBf16Shadows,
+    /// Every attention layer stores dense NVFP4 KV: QSA prefill streams from
+    /// the native NVFP4 paged KV cache without allocating BF16-backed E4M3
+    /// shadow pools.
+    NativeNvfp4Kv,
+}
+
+fn validate_target_shadow_geometry(
+    kv_cache: &PagedKvCache,
+    expected_layers: usize,
+) -> Result<TargetShadowPlan> {
     ensure!(
         kv_cache.block_size() >= 4 && kv_cache.block_size().is_multiple_of(4),
         "{SELECTOR}: target shadow block size {} must be positive and divisible by 4",
@@ -1415,38 +1436,42 @@ fn validate_target_shadow_geometry(kv_cache: &PagedKvCache, expected_layers: usi
         kv_cache.cache_id(),
         kv_cache.num_layers()
     );
+    let block_elems = shadow_block_bytes(kv_cache)?;
+    let first_dtype = kv_cache.dtype_for_layer(0);
+    let (plan, expected_stride) = match first_dtype {
+        KvCacheDtype::Bf16 => {
+            let stride = block_elems
+                .checked_mul(2)
+                .ok_or_else(|| anyhow::anyhow!("{SELECTOR}: BF16 stride overflow"))?;
+            (TargetShadowPlan::MaterializeBf16Shadows, stride)
+        }
+        KvCacheDtype::Nvfp4 => {
+            let stride = (block_elems / 2)
+                .checked_add(block_elems / 16)
+                .ok_or_else(|| anyhow::anyhow!("{SELECTOR}: NVFP4 stride overflow"))?;
+            (TargetShadowPlan::NativeNvfp4Kv, stride)
+        }
+        other => anyhow::bail!(
+            "{SELECTOR}: target layer 0 shadow requires BF16 or NVFP4 KV (got {other})"
+        ),
+    };
     for layer in 0..expected_layers {
+        let layer_dtype = kv_cache.dtype_for_layer(layer);
         ensure!(
-            kv_cache.dtype_for_layer(layer) == KvCacheDtype::Bf16,
-            "{SELECTOR}: target layer {layer} shadow requires BF16 KV"
+            layer_dtype == first_dtype,
+            "{SELECTOR}: target layer {layer} shadow requires uniform BF16 or NVFP4 KV (layer 0 is {first_dtype}, got {layer_dtype})"
         );
         ensure!(
             kv_cache.config().dims_for_layer(layer) == (KV_HEADS, HEAD_DIM),
             "{SELECTOR}: target layer {layer} shadow requires {KV_HEADS}x{HEAD_DIM} KV geometry"
         );
-        let expected_bf16_stride = shadow_block_bytes(kv_cache)?
-            .checked_mul(2)
-            .ok_or_else(|| anyhow::anyhow!("{SELECTOR}: BF16 stride overflow"))?;
         ensure!(
-            kv_cache.k_block_stride_bytes_for_layer(layer) == expected_bf16_stride
-                && kv_cache.v_block_stride_bytes_for_layer(layer) == expected_bf16_stride,
-            "{SELECTOR}: target layer {layer} BF16 K/V strides must both equal {expected_bf16_stride} bytes"
+            kv_cache.k_block_stride_bytes_for_layer(layer) == expected_stride
+                && kv_cache.v_block_stride_bytes_for_layer(layer) == expected_stride,
+            "{SELECTOR}: target layer {layer} {first_dtype} K/V strides must both equal {expected_stride} bytes"
         );
     }
-    Ok(())
-}
-
-fn reserve_shadows_for_cache(
-    gpu: &dyn GpuBackend,
-    kv_cache: &PagedKvCache,
-    mode: Mode,
-) -> Result<usize> {
-    reserve_shadows_with_mode_admission(
-        gpu,
-        kv_cache,
-        mode,
-        &mut ensure_shadow_allocation_above_floor,
-    )
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -1521,11 +1546,48 @@ fn reserve_shadows_with_mode_admission(
     Ok(bytes)
 }
 
+fn reserve_target_shadows_for_mode_with_admission(
+    gpu: &dyn GpuBackend,
+    kv_cache: &PagedKvCache,
+    expected_layers: usize,
+    active_mode: Mode,
+    admit: &mut impl FnMut(usize) -> Result<()>,
+) -> Result<usize> {
+    let layout = v8_layout()?;
+    match validate_target_shadow_geometry(kv_cache, expected_layers)? {
+        TargetShadowPlan::MaterializeBf16Shadows => {
+            let bytes = reserve_shadows_with_mode_admission(gpu, kv_cache, active_mode, admit)?;
+            let total_planes = checked_total_shadow_planes(active_mode, layout, expected_layers)?;
+            tracing::info!(
+                "QWEN4_PREFILL_SCRATCH_RESERVED site=qsa_fp8_target_shadows mode={} v8_layout={layout:?} planes={total_planes} cache_id={} layers={} blocks={} bytes={} materialized=1 never_freed=1",
+                active_mode.name(),
+                kv_cache.cache_id(),
+                expected_layers,
+                kv_cache.num_blocks(),
+                bytes
+            );
+            Ok(bytes)
+        }
+        TargetShadowPlan::NativeNvfp4Kv => {
+            tracing::info!(
+                "QWEN4_PREFILL_SCRATCH_RESERVED site=qsa_fp8_target_shadows mode={} v8_layout={layout:?} planes=0 cache_id={} layers={} blocks={} bytes=0 kv_dtype=nvfp4 shadow_bypassed=1",
+                active_mode.name(),
+                kv_cache.cache_id(),
+                expected_layers,
+                kv_cache.num_blocks(),
+            );
+            Ok(0)
+        }
+    }
+}
+
 /// Eagerly allocate the selected target model's QSA FP8 shadows.
 ///
 /// The caller supplies the target attention-layer count. This rejects the
 /// native-MTP cache (one layer, separate [`PagedKvCache`] identity) instead of
-/// silently populating layer zero in the process-global shadow registry.
+/// silently populating layer zero in the process-global shadow registry. For
+/// uniform NVFP4 paged KV caches, geometry is validated fail-closed and zero
+/// shadow bytes are materialized (QSA prefill streams from native NVFP4 KV).
 pub fn reserve_target_shadows(
     gpu: &dyn GpuBackend,
     kv_cache: &PagedKvCache,
@@ -1534,19 +1596,13 @@ pub fn reserve_target_shadows(
     let Some(active_mode) = mode()? else {
         return Ok(0);
     };
-    let layout = v8_layout()?;
-    validate_target_shadow_geometry(kv_cache, expected_layers)?;
-    let bytes = reserve_shadows_for_cache(gpu, kv_cache, active_mode)?;
-    let total_planes = checked_total_shadow_planes(active_mode, layout, expected_layers)?;
-    tracing::info!(
-        "QWEN4_PREFILL_SCRATCH_RESERVED site=qsa_fp8_target_shadows mode={} v8_layout={layout:?} planes={total_planes} cache_id={} layers={} blocks={} bytes={} materialized=1 never_freed=1",
-        active_mode.name(),
-        kv_cache.cache_id(),
+    reserve_target_shadows_for_mode_with_admission(
+        gpu,
+        kv_cache,
         expected_layers,
-        kv_cache.num_blocks(),
-        bytes
-    );
-    Ok(bytes)
+        active_mode,
+        &mut ensure_shadow_allocation_above_floor,
+    )
 }
 
 /// Record that the prep wrote rows [start, start + rows) of `layer`'s shadow and
@@ -1594,6 +1650,11 @@ pub fn refill_shadow(
     if end == 0 {
         return Ok(());
     }
+    ensure!(
+        kv_cache.dtype_for_layer(layer) == KvCacheDtype::Bf16,
+        "{SELECTOR}: layer {layer} shadow refill requires BF16 KV (got {})",
+        kv_cache.dtype_for_layer(layer)
+    );
     let (k8, v8) = shadow(gpu, layer, kv_cache)?;
     let active_mode = mode()?.unwrap_or(Mode::QkPv);
     let _ = v8_shared()?;
@@ -2535,5 +2596,157 @@ mod tests {
 
         // Unrelated cache_id must remain continuous.
         assert_eq!(note_prepped(&cache_b, 0, 16, 8).unwrap(), 0);
+    }
+
+    fn qsa_cache_with_dtype(
+        gpu: &MockGpuBackend,
+        dtype: KvCacheDtype,
+        block_size: usize,
+        layers: usize,
+        blocks: usize,
+    ) -> PagedKvCache {
+        PagedKvCache::new(
+            KvCacheConfig {
+                block_size,
+                num_kv_heads: KV_HEADS,
+                head_dim: HEAD_DIM,
+                num_layers: layers,
+                dtype,
+                layer_dtypes: vec![],
+                layer_dims: vec![],
+                cache_blocks_per_seq: None,
+                subspace_rank: 0,
+            },
+            blocks,
+            gpu,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn target_geometry_and_admission_support_both_bf16_and_nvfp4_kv() {
+        let gpu = MockGpuBackend::new();
+
+        // BF16 KV: validates as MaterializeBf16Shadows and materializes shadows.
+        let bf16 = qsa_cache_with_dtype(&gpu, KvCacheDtype::Bf16, 16, 12, 3);
+        assert_eq!(
+            validate_target_shadow_geometry(&bf16, 12).unwrap(),
+            TargetShadowPlan::MaterializeBf16Shadows
+        );
+        let bf16_allocs = gpu.alloc_count();
+        let bf16_memsets = gpu.memset_count();
+        let bf16_bytes = reserve_target_shadows_for_mode_with_admission(
+            &gpu,
+            &bf16,
+            12,
+            Mode::QkPv,
+            &mut ample_shadow_admission,
+        )
+        .unwrap();
+        assert_eq!(bf16_bytes, checked_shadow_reserve_bytes(16, 3, 12).unwrap());
+        assert_eq!(gpu.alloc_count() - bf16_allocs, 12);
+        assert_eq!(gpu.memset_count() - bf16_memsets, 12);
+
+        // NVFP4 KV: validates as NativeNvfp4Kv, admits cleanly for both Mode::Qk
+        // and Mode::QkPv with 0 shadow bytes, 0 allocations, and 0 memsets.
+        let nvfp4 = qsa_cache_with_dtype(&gpu, KvCacheDtype::Nvfp4, 16, 12, 3);
+        assert_eq!(
+            validate_target_shadow_geometry(&nvfp4, 12).unwrap(),
+            TargetShadowPlan::NativeNvfp4Kv
+        );
+        let nvfp4_allocs = gpu.alloc_count();
+        let nvfp4_memsets = gpu.memset_count();
+        let mut fail_if_charged =
+            |bytes| anyhow::bail!("NVFP4 KV must not charge shadow admission (got {bytes} B)");
+        for active_mode in [Mode::Qk, Mode::QkPv] {
+            let bytes = reserve_target_shadows_for_mode_with_admission(
+                &gpu,
+                &nvfp4,
+                12,
+                active_mode,
+                &mut fail_if_charged,
+            )
+            .unwrap();
+            assert_eq!(bytes, 0);
+        }
+        assert_eq!(gpu.alloc_count(), nvfp4_allocs);
+        assert_eq!(gpu.memset_count(), nvfp4_memsets);
+
+        // Direct shadow pool lookup on NVFP4 KV must fail closed so unbudgeted
+        // shadow pools can never be lazily allocated.
+        let err =
+            shadow_with_mode_admission(&gpu, 0, &nvfp4, Mode::QkPv, &mut ample_shadow_admission)
+                .unwrap_err();
+        assert!(err.to_string().contains("requires BF16 KV"));
+    }
+
+    #[test]
+    fn target_geometry_rejects_mixed_bf16_nvfp4_and_invalid_nvfp4_geometries() {
+        let gpu = MockGpuBackend::new();
+
+        // Mixed BF16 + NVFP4 fails closed (must be uniform).
+        let mixed = PagedKvCache::new(
+            KvCacheConfig {
+                block_size: 16,
+                num_kv_heads: KV_HEADS,
+                head_dim: HEAD_DIM,
+                num_layers: 12,
+                dtype: KvCacheDtype::Nvfp4,
+                layer_dtypes: vec![KvCacheDtype::Bf16; 4]
+                    .into_iter()
+                    .chain(vec![KvCacheDtype::Nvfp4; 8])
+                    .collect(),
+                layer_dims: vec![],
+                cache_blocks_per_seq: None,
+                subspace_rank: 0,
+            },
+            2,
+            &gpu,
+        )
+        .unwrap();
+        let err = validate_target_shadow_geometry(&mixed, 12).unwrap_err();
+        assert!(err.to_string().contains("uniform BF16 or NVFP4 KV"));
+
+        // NVFP4 MTP-like 1-layer cache rejected when expecting 12 target layers.
+        let nvfp4_mtp = qsa_cache_with_dtype(&gpu, KvCacheDtype::Nvfp4, 16, 1, 2);
+        assert!(validate_target_shadow_geometry(&nvfp4_mtp, 12).is_err());
+
+        // NVFP4 zero-block cache rejected.
+        let nvfp4_zero = qsa_cache_with_dtype(&gpu, KvCacheDtype::Nvfp4, 16, 12, 0);
+        assert!(validate_target_shadow_geometry(&nvfp4_zero, 12).is_err());
+
+        // NVFP4 misaligned block sizes rejected.
+        for block_size in [2, 6] {
+            let misaligned = qsa_cache_with_dtype(&gpu, KvCacheDtype::Nvfp4, block_size, 12, 1);
+            let err = validate_target_shadow_geometry(&misaligned, 12).unwrap_err();
+            assert!(err.to_string().contains("divisible by 4"));
+        }
+
+        // NVFP4 wrong KV head geometry rejected.
+        let mut mixed_dims = vec![(KV_HEADS, HEAD_DIM); 12];
+        mixed_dims[3] = (KV_HEADS - 1, HEAD_DIM);
+        let wrong_dims = PagedKvCache::new(
+            KvCacheConfig {
+                block_size: 16,
+                num_kv_heads: KV_HEADS,
+                head_dim: HEAD_DIM,
+                num_layers: 12,
+                dtype: KvCacheDtype::Nvfp4,
+                layer_dtypes: vec![],
+                layer_dims: mixed_dims,
+                cache_blocks_per_seq: None,
+                subspace_rank: 0,
+            },
+            1,
+            &gpu,
+        )
+        .unwrap();
+        let err = validate_target_shadow_geometry(&wrong_dims, 12).unwrap_err();
+        assert!(err.to_string().contains("2x256 KV geometry"));
+
+        // Invalid selector tokens still fail closed.
+        for bad in ["", "1", "nvfp4", "fp8", "qkpv_nvfp4"] {
+            assert!(parse(Some(bad)).is_err(), "token {bad:?} must fail closed");
+        }
     }
 }

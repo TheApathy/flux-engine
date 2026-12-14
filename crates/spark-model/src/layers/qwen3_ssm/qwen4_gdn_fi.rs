@@ -22,11 +22,18 @@ use super::*;
 
 pub(super) const SELECTOR: &str = "ATLAS_QWEN4_PREFILL_GDN_FI";
 pub(crate) const TC_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_GDN_TC";
+pub(crate) const FP8_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_GDN_FP8";
 const NATIVE_TC_MODULE: &str = "qwen4_gdn_chunk_tc";
+const NATIVE_TC_FP8_MODULE: &str = "qwen4_gdn_chunk_tc_fp8";
+const NATIVE_TC_FP8_SYMBOL: &str = "qwen4_gdn_chunk_tc_fp8_e4m3";
 const NATIVE_TC_F16_NVFP4_SYMBOL: &str = "qwen4_gdn_chunk_tc_f16_nvfp4";
 const NATIVE_TC_F16_NVFP4_CONV_SYMBOL: &str = "qwen4_gdn_chunk_tc_f16_nvfp4_conv";
 const NATIVE_TC_SMEM_BYTES: u32 = 95_488;
 const NATIVE_TC_THREADS: u32 = 512;
+const NATIVE_TC_FP8_THREADS: u32 = 128;
+const NATIVE_TC_FP8_CHUNK_SIZE: usize = 64;
+const NATIVE_TC_FP8_K_DIM: usize = 128;
+const NATIVE_TC_FP8_V_DIM: usize = 128;
 
 #[cfg(atlas_fi_gdn)]
 type BridgeFn = unsafe extern "C" fn(
@@ -281,6 +288,148 @@ fn native_tc_kernel(gpu: &dyn GpuBackend, dtype: FiDtype) -> Result<KernelHandle
     native_tc_kernel_by_sym(gpu, dtype.native_tc_symbol())
 }
 
+/// Admission plan for the opt-in Blackwell FP8 E4M3 Tensor-Core chunked GDN
+/// prefill kernel (`qwen4_gdn_chunk_tc_fp8::qwen4_gdn_chunk_tc_fp8_e4m3`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GdnFp8Plan {
+    pub chunk_size: usize,
+    pub k_dim: usize,
+    pub v_dim: usize,
+    pub rows: usize,
+    pub num_k_heads: u32,
+    pub num_v_heads: u32,
+    pub conv_dim: u32,
+}
+
+impl GdnFp8Plan {
+    /// Admit a prefill geometry for FP8 E4M3 chunked GDN execution.
+    ///
+    /// Fails closed (`None`) unless `k_dim == 128`, `v_dim == 128`, `rows >= 64`,
+    /// `num_v_heads` is a positive multiple of `num_k_heads`, and `conv_dim`
+    /// matches `(2 * num_k_heads + num_v_heads) * 128`.
+    #[must_use]
+    pub(crate) fn admit(
+        rows: usize,
+        num_k_heads: usize,
+        num_v_heads: usize,
+        k_dim: usize,
+        v_dim: usize,
+        conv_dim: usize,
+    ) -> Option<Self> {
+        if rows < NATIVE_TC_FP8_CHUNK_SIZE
+            || k_dim != NATIVE_TC_FP8_K_DIM
+            || v_dim != NATIVE_TC_FP8_V_DIM
+            || num_k_heads == 0
+            || num_v_heads == 0
+            || !num_v_heads.is_multiple_of(num_k_heads)
+        {
+            return None;
+        }
+        let expected_conv_dim = num_k_heads
+            .checked_mul(2)?
+            .checked_add(num_v_heads)?
+            .checked_mul(NATIVE_TC_FP8_K_DIM)?;
+        if conv_dim != expected_conv_dim {
+            return None;
+        }
+        let _ = u32::try_from(rows).ok()?;
+        Some(Self {
+            chunk_size: NATIVE_TC_FP8_CHUNK_SIZE,
+            k_dim,
+            v_dim,
+            rows,
+            num_k_heads: u32::try_from(num_k_heads).ok()?,
+            num_v_heads: u32::try_from(num_v_heads).ok()?,
+            conv_dim: u32::try_from(conv_dim).ok()?,
+        })
+    }
+
+    #[must_use]
+    pub(crate) const fn num_chunks(&self) -> usize {
+        self.rows.div_ceil(self.chunk_size)
+    }
+}
+
+fn parse_gdn_fp8_enabled(raw: Option<&str>) -> Result<bool> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(false),
+        Some(v) => match v.to_ascii_lowercase().as_str() {
+            "1" | "on" | "true" | "yes" => Ok(true),
+            "0" | "off" | "false" | "no" => Ok(false),
+            other => anyhow::bail!(
+                "{FP8_SELECTOR}: invalid value {other:?} (expected 0, 1, off, on, false, true, no, yes)"
+            ),
+        },
+    }
+}
+
+/// Returns whether opt-in FP8 E4M3 Tensor-Core chunked GDN prefill is enabled.
+///
+/// Defaults to `false` when unset/empty and fails closed on invalid values.
+pub(crate) fn gdn_fp8_enabled() -> Result<bool> {
+    static SEL: std::sync::OnceLock<Result<bool, String>> = std::sync::OnceLock::new();
+    SEL.get_or_init(|| match std::env::var(FP8_SELECTOR) {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(v) => parse_gdn_fp8_enabled(Some(&v)).map_err(|e| e.to_string()),
+        Err(e) => Err(format!("invalid {FP8_SELECTOR}: {e}")),
+    })
+    .clone()
+    .map_err(|e| anyhow::anyhow!(e))
+}
+
+/// Preflight check that resolves `qwen4_gdn_chunk_tc_fp8::qwen4_gdn_chunk_tc_fp8_e4m3`.
+pub(crate) fn gdn_fp8_kernel_preflight(gpu: &dyn GpuBackend) -> Result<KernelHandle> {
+    gpu.kernel(NATIVE_TC_FP8_MODULE, NATIVE_TC_FP8_SYMBOL)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{FP8_SELECTOR}: {NATIVE_TC_FP8_MODULE}::{NATIVE_TC_FP8_SYMBOL} unavailable: {e}"
+            )
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_native_tc_chunk_fp8(
+    gpu: &dyn GpuBackend,
+    dtype: FiDtype,
+    plan: GdnFp8Plan,
+    qkv: DevicePtr,
+    gate_in: DevicePtr,
+    beta_in: DevicePtr,
+    output: DevicePtr,
+    h_state: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    let k = gdn_fp8_kernel_preflight(gpu)?;
+    let input_is_f16 = u32::from(dtype == FiDtype::F16);
+    KernelLaunch::new(gpu, k)
+        .grid([plan.num_v_heads, 1, 1])
+        .block([NATIVE_TC_FP8_THREADS, 1, 1])
+        .shared_mem(0)
+        .arg_ptr(qkv)
+        .arg_ptr(gate_in)
+        .arg_ptr(beta_in)
+        .arg_ptr(output)
+        .arg_ptr(h_state)
+        .arg_u32(u32::try_from(plan.rows)?)
+        .arg_u32(plan.num_k_heads)
+        .arg_u32(plan.num_v_heads)
+        .arg_u32(plan.conv_dim)
+        .arg_u32(input_is_f16)
+        .launch(stream)?;
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        tracing::info!(
+            "SSM_PREFILL_GDN_NATIVE_TC_FP8_ENGAGED selector={FP8_SELECTOR} kernel={NATIVE_TC_FP8_SYMBOL} dtype={} nk={} nv={} rows={} chunks={}",
+            dtype.name(),
+            plan.num_k_heads,
+            plan.num_v_heads,
+            plan.rows,
+            plan.num_chunks(),
+        );
+    });
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn launch_native_tc_chunk_f16_nvfp4(
     gpu: &dyn GpuBackend,
@@ -402,6 +551,20 @@ fn launch_native_tc_chunk(
     conv_dim: u32,
     stream: u64,
 ) -> Result<()> {
+    if gdn_fp8_enabled()?
+        && let Some(plan) = GdnFp8Plan::admit(
+            num_tokens,
+            num_k_heads as usize,
+            num_v_heads as usize,
+            NATIVE_TC_FP8_K_DIM,
+            NATIVE_TC_FP8_V_DIM,
+            conv_dim as usize,
+        )
+    {
+        return launch_native_tc_chunk_fp8(
+            gpu, dtype, plan, qkv, gate_in, beta_in, output, h_state, stream,
+        );
+    }
     let k = native_tc_kernel(gpu, dtype)?;
     KernelLaunch::new(gpu, k)
         .grid([num_v_heads, 1, 1])
@@ -3733,5 +3896,145 @@ mod tests {
         assert_eq!(act.a_packed, base);
         assert_eq!(act.a_scale, base.offset(rows * (s.value_dim / 2)));
         assert!(act.total_bytes <= ssm_qkvz_cap);
+    }
+
+    #[test]
+    fn gdn_fp8_selector_defaults_off_parses_valid_and_rejects_invalid() {
+        assert!(!parse_gdn_fp8_enabled(None).expect("unset defaults off"));
+        assert!(!parse_gdn_fp8_enabled(Some("")).expect("empty defaults off"));
+        assert!(!parse_gdn_fp8_enabled(Some("   ")).expect("whitespace defaults off"));
+        for off in ["0", "off", "OFF", "false", "False", "no", " NO "] {
+            assert!(
+                !parse_gdn_fp8_enabled(Some(off)).expect("off value"),
+                "off={off:?}"
+            );
+        }
+        for on in ["1", "on", "ON", "true", "TRUE", "yes", " Yes "] {
+            assert!(
+                parse_gdn_fp8_enabled(Some(on)).expect("on value"),
+                "on={on:?}"
+            );
+        }
+        for bad in ["2", "auto", "fp8", "e4m3", "invalid", "true1"] {
+            let err = parse_gdn_fp8_enabled(Some(bad)).expect_err("invalid must fail closed");
+            assert!(
+                err.to_string().contains(FP8_SELECTOR),
+                "error for {bad:?} should name {FP8_SELECTOR}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn gdn_fp8_plan_admits_valid_blackwell_geometries() {
+        let plan_48 = GdnFp8Plan::admit(64, 16, 48, 128, 128, 10_240)
+            .expect("64 rows with Qwen4-27B geometry must be admitted");
+        assert_eq!(plan_48.chunk_size, 64);
+        assert_eq!(plan_48.k_dim, 128);
+        assert_eq!(plan_48.v_dim, 128);
+        assert_eq!(plan_48.rows, 64);
+        assert_eq!(plan_48.num_k_heads, 16);
+        assert_eq!(plan_48.num_v_heads, 48);
+        assert_eq!(plan_48.conv_dim, 10_240);
+        assert_eq!(plan_48.num_chunks(), 1);
+
+        let plan_32 = GdnFp8Plan::admit(129, 16, 32, 128, 128, 8_192)
+            .expect("129 rows with Qwen4-35B-A3B geometry must be admitted");
+        assert_eq!(plan_32.num_chunks(), 3);
+    }
+
+    #[test]
+    fn gdn_fp8_plan_rejects_invalid_geometries_fail_closed() {
+        // rows < 64
+        for rows in [0usize, 1, 32, 63] {
+            assert!(
+                GdnFp8Plan::admit(rows, 16, 48, 128, 128, 10_240).is_none(),
+                "rows={rows} must be rejected"
+            );
+        }
+        // Wrong k_dim or v_dim
+        assert!(GdnFp8Plan::admit(64, 16, 48, 64, 128, 10_240).is_none());
+        assert!(GdnFp8Plan::admit(64, 16, 48, 128, 64, 10_240).is_none());
+        // Zero or non-divisible head counts
+        assert!(GdnFp8Plan::admit(64, 0, 48, 128, 128, 6_144).is_none());
+        assert!(GdnFp8Plan::admit(64, 16, 0, 128, 128, 4_096).is_none());
+        assert!(GdnFp8Plan::admit(64, 16, 40, 128, 128, 9_216).is_none());
+        // Mismatched conv_dim
+        assert!(GdnFp8Plan::admit(64, 16, 48, 128, 128, 8_192).is_none());
+    }
+
+    #[test]
+    fn gdn_fp8_kernel_preflight_resolves_symbol_and_fails_closed_when_missing() {
+        let ok_gpu = spark_runtime::gpu::mock::MockGpuBackend::new();
+        let handle = gdn_fp8_kernel_preflight(&ok_gpu)
+            .expect("mock backend must resolve qwen4_gdn_chunk_tc_fp8_e4m3");
+        assert_ne!(handle.0, 0);
+
+        struct MissingKernelGpu(spark_runtime::gpu::mock::MockGpuBackend);
+        impl GpuBackend for MissingKernelGpu {
+            fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+                self.0.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+                self.0.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> Result<()> {
+                self.0.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+                self.0.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+                self.0.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+                self.0.copy_d2d(src, dst, bytes)
+            }
+            fn launch(
+                &self,
+                func: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                params: &mut [*mut std::ffi::c_void],
+            ) -> Result<()> {
+                self.0.launch(func, grid, block, shared_mem, stream, params)
+            }
+            fn synchronize(&self, stream: u64) -> Result<()> {
+                self.0.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                self.0.default_stream()
+            }
+            fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+                anyhow::bail!("missing {module}::{func_name}")
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+                self.0.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.0.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> Result<usize> {
+                self.0.total_memory()
+            }
+            fn free_memory(&self) -> Result<usize> {
+                self.0.free_memory()
+            }
+        }
+
+        let missing_gpu = MissingKernelGpu(spark_runtime::gpu::mock::MockGpuBackend::new());
+        let err = gdn_fp8_kernel_preflight(&missing_gpu)
+            .expect_err("missing FP8 kernel must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains(FP8_SELECTOR), "msg={msg}");
+        assert!(msg.contains(NATIVE_TC_FP8_MODULE), "msg={msg}");
+        assert!(msg.contains(NATIVE_TC_FP8_SYMBOL), "msg={msg}");
     }
 }

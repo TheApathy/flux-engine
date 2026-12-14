@@ -27,6 +27,11 @@ const QWEN4_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_QWEN4_GDN_H_FP16", "1"),
     ("ATLAS_W4A16_GEMV_RT2", "1"),
     ("ATLAS_QWEN4_HC_GEMV_V2", "1"),
+    ("ATLAS_QWEN4_PREFILL_MOE_W4A4", "1"),
+    ("ATLAS_QWEN4_PREFILL_SHARED_W4A4", "1"),
+    ("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM", "1"),
+    ("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS", "2,2"),
+    ("ATLAS_QWEN4_PREFILL_ATTN_FLASH", "2"),
 ];
 
 /// Deterministic plan produced by [`compute_auto_profile_defaults`].
@@ -225,8 +230,29 @@ mod tests {
         let plan = compute_auto_profile_defaults("qwen4_exp", true, 121, &env);
 
         assert_eq!(plan.profile_name, Some("qwen4_blackwell"));
+        assert_eq!(QWEN4_BLACKWELL_DEFAULTS.len(), 12);
+        assert_eq!(plan.to_apply.len(), 12);
         assert_eq!(plan.to_apply, QWEN4_BLACKWELL_DEFAULTS);
         assert!(plan.skipped_existing.is_empty());
+
+        let applied_map: BTreeMap<&str, &str> = plan.to_apply.into_iter().collect();
+        assert_eq!(applied_map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4"), Some(&"1"));
+        assert_eq!(
+            applied_map.get("ATLAS_QWEN4_PREFILL_SHARED_W4A4"),
+            Some(&"1")
+        );
+        assert_eq!(
+            applied_map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM"),
+            Some(&"1")
+        );
+        assert_eq!(
+            applied_map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS"),
+            Some(&"2,2")
+        );
+        assert_eq!(
+            applied_map.get("ATLAS_QWEN4_PREFILL_ATTN_FLASH"),
+            Some(&"2")
+        );
     }
 
     #[test]
@@ -305,6 +331,9 @@ mod tests {
             ("ATLAS_MARCONI_EXACT", "0"),
             ("ATLAS_QWEN4_PLE_IO_TIMEOUT_MS", "60000"),
             ("ATLAS_W4A16_GEMV_RT2", "0"),
+            ("ATLAS_QWEN4_PREFILL_MOE_W4A4", "0"),
+            ("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS", "4,4"),
+            ("ATLAS_QWEN4_PREFILL_ATTN_FLASH", "1"),
         ]);
 
         let mut writes = BTreeMap::new();
@@ -321,12 +350,18 @@ mod tests {
                 "ATLAS_QWEN4_PLE_IO_TIMEOUT_MS",
                 "ATLAS_MARCONI_EXACT",
                 "ATLAS_W4A16_GEMV_RT2",
+                "ATLAS_QWEN4_PREFILL_MOE_W4A4",
+                "ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS",
+                "ATLAS_QWEN4_PREFILL_ATTN_FLASH",
             ]
         );
-        assert_eq!(report.applied.len(), QWEN4_BLACKWELL_DEFAULTS.len() - 3);
+        assert_eq!(report.applied.len(), QWEN4_BLACKWELL_DEFAULTS.len() - 6);
         assert!(!writes.contains_key("ATLAS_MARCONI_EXACT"));
         assert!(!writes.contains_key("ATLAS_QWEN4_PLE_IO_TIMEOUT_MS"));
         assert!(!writes.contains_key("ATLAS_W4A16_GEMV_RT2"));
+        assert!(!writes.contains_key("ATLAS_QWEN4_PREFILL_MOE_W4A4"));
+        assert!(!writes.contains_key("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS"));
+        assert!(!writes.contains_key("ATLAS_QWEN4_PREFILL_ATTN_FLASH"));
 
         // Merge applied defaults into env and verify user values remain intact.
         for (k, v) in writes {
@@ -345,6 +380,20 @@ mod tests {
             Some("0")
         );
         assert_eq!(
+            env.get("ATLAS_QWEN4_PREFILL_MOE_W4A4").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS")
+                .map(String::as_str),
+            Some("4,4")
+        );
+        assert_eq!(
+            env.get("ATLAS_QWEN4_PREFILL_ATTN_FLASH")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
             env.get("ATLAS_UNIFIED_MOE_LAYOUT").map(String::as_str),
             Some("1")
         );
@@ -355,6 +404,16 @@ mod tests {
         );
         assert_eq!(
             env.get("ATLAS_QWEN4_HC_GEMV_V2").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("ATLAS_QWEN4_PREFILL_SHARED_W4A4")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            env.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM")
+                .map(String::as_str),
             Some("1")
         );
     }

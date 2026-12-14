@@ -27,6 +27,12 @@ pub const BENNETT4_TC_KERNEL_NAME: &str = "bennett4_tc_gemm_m16_bf16";
 pub const BENNETT3_MOE_TC_KERNEL_NAME: &str = "bennett3_moe_grouped_tc_gemm_m16_bf16";
 /// CUDA kernel symbol for worklist-grouped 4-bit Bennett-LUT `m16n8k16` MoE Tensor-Core GEMM.
 pub const BENNETT4_MOE_TC_KERNEL_NAME: &str = "bennett4_moe_grouped_tc_gemm_m16_bf16";
+/// CUDA kernel symbol for fused SwiGLU worklist-grouped 3-bit Bennett-LUT `m16n8k16` MoE Stage-1.
+pub const BENNETT3_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME: &str =
+    "bennett3_moe_grouped_stage1_swiglu_tc_m16";
+/// CUDA kernel symbol for fused SwiGLU worklist-grouped 4-bit Bennett-LUT `m16n8k16` MoE Stage-1.
+pub const BENNETT4_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME: &str =
+    "bennett4_moe_grouped_stage1_swiglu_tc_m16";
 /// Minimum batch size `M` admitted to the Tensor-Core verify path (`M = 1` stays on GEMV).
 pub const TC_VERIFY_MIN_M: usize = 2;
 /// Maximum batch size `M` admitted to a single `m16n8k16` M-tile.
@@ -140,6 +146,16 @@ impl TcVerifyKernel {
         match self {
             Self::Bennett3M16Bf16 => BENNETT3_MOE_TC_KERNEL_NAME,
             Self::Bennett4M16Bf16 => BENNETT4_MOE_TC_KERNEL_NAME,
+        }
+    }
+
+    /// CUDA entry-point symbol name for the fused SwiGLU worklist-grouped MoE
+    /// Stage-1 kernel inside [`TC_VERIFY_CUDA_MODULE`].
+    #[must_use]
+    pub const fn grouped_stage1_swiglu_symbol_name(self) -> &'static str {
+        match self {
+            Self::Bennett3M16Bf16 => BENNETT3_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME,
+            Self::Bennett4M16Bf16 => BENNETT4_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME,
         }
     }
 
@@ -520,6 +536,155 @@ impl GroupedTcVerifyPlan {
     }
 }
 
+/// Validated launch plan for the fused SwiGLU worklist-grouped `m16n8k16`
+/// Bennett-LUT MoE Stage-1 kernel (`W13 [2 * inter, K]` -> FP32 `inter_f32` + `inter_amax`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroupedStage1SwigluPlan {
+    base: TcVerifyPlan,
+    max_active_experts: usize,
+    expert_q_stride_bytes: u64,
+    expert_s_stride_elems: u64,
+    grid_dim: [u32; 3],
+}
+
+impl GroupedStage1SwigluPlan {
+    /// Validates fused Stage-1 SwiGLU geometry, active-expert worklist bound, and
+    /// per-expert `W13` (`[2 * inter, K]`) weight/scale strides.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TcVerifyRejectReason`] describing the first violated invariant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_new(
+        max_m_rows: usize,
+        max_active_experts: usize,
+        inter: usize,
+        k_dim: usize,
+        group_size: usize,
+        bits: u8,
+        expert_q_stride_bytes: u64,
+        expert_s_stride_elems: u64,
+    ) -> Result<Self, TcVerifyRejectReason> {
+        let base = TcVerifyPlan::try_new(max_m_rows, inter, k_dim, group_size, bits)?;
+        if max_active_experts == 0 {
+            return Err(TcVerifyRejectReason::InvalidMaxActiveExperts { max_active_experts });
+        }
+        let grid_z = u32::try_from(max_active_experts)
+            .map_err(|_| TcVerifyRejectReason::InvalidMaxActiveExperts { max_active_experts })?;
+
+        let w13_rows_u64 = (inter as u64).saturating_mul(2);
+        let k_u64 = k_dim as u64;
+        let min_q_bytes = w13_rows_u64
+            .saturating_mul(k_u64)
+            .saturating_mul(u64::from(bits))
+            / 8;
+        if expert_q_stride_bytes < min_q_bytes
+            || (bits == 4 && !expert_q_stride_bytes.is_multiple_of(4))
+        {
+            return Err(TcVerifyRejectReason::InvalidExpertQStride {
+                expert_q_stride_bytes,
+                min_required_bytes: min_q_bytes,
+            });
+        }
+
+        let num_groups = (k_dim / group_size) as u64;
+        let min_s_elems = w13_rows_u64.saturating_mul(num_groups);
+        if expert_s_stride_elems < min_s_elems {
+            return Err(TcVerifyRejectReason::InvalidExpertScaleStride {
+                expert_s_stride_elems,
+                min_required_elems: min_s_elems,
+            });
+        }
+
+        let base_grid = base.grid_dim();
+        Ok(Self {
+            base,
+            max_active_experts,
+            expert_q_stride_bytes,
+            expert_s_stride_elems,
+            grid_dim: [base_grid[0], base_grid[1], grid_z],
+        })
+    }
+
+    /// Selected Tensor-Core kernel variant (`3`-bit or `4`-bit).
+    #[must_use]
+    pub const fn kernel(&self) -> TcVerifyKernel {
+        self.base.kernel()
+    }
+
+    /// CUDA entry-point symbol name for this fused Stage-1 SwiGLU plan.
+    #[must_use]
+    pub const fn symbol_name(&self) -> &'static str {
+        self.base.kernel().grouped_stage1_swiglu_symbol_name()
+    }
+
+    /// CUDA module name for this plan.
+    #[must_use]
+    pub const fn module_name(&self) -> &'static str {
+        self.base.module_name()
+    }
+
+    /// Admitted batch size upper bound `M` (`2..=16`).
+    #[must_use]
+    pub const fn max_m_rows(&self) -> usize {
+        self.base.m_rows()
+    }
+
+    /// Upper bound on active experts dispatched along `gridDim.z`.
+    #[must_use]
+    pub const fn max_active_experts(&self) -> usize {
+        self.max_active_experts
+    }
+
+    /// Admitted intermediate width `inter` (output columns of `inter_f32`).
+    #[must_use]
+    pub const fn inter(&self) -> usize {
+        self.base.n_cols()
+    }
+
+    /// Stacked `W13` row count (`2 * inter`, covering gate and up projections).
+    #[must_use]
+    pub const fn w13_rows(&self) -> usize {
+        self.base.n_cols() * 2
+    }
+
+    /// Admitted inner dimension `K`.
+    #[must_use]
+    pub const fn k_dim(&self) -> usize {
+        self.base.k_dim()
+    }
+
+    /// Admitted quantization `group_size`.
+    #[must_use]
+    pub const fn group_size(&self) -> usize {
+        self.base.group_size()
+    }
+
+    /// Byte stride between adjacent experts in `W13_q`.
+    #[must_use]
+    pub const fn expert_q_stride_bytes(&self) -> u64 {
+        self.expert_q_stride_bytes
+    }
+
+    /// Element stride (`__half` count) between adjacent experts in `W13_scales`.
+    #[must_use]
+    pub const fn expert_s_stride_elems(&self) -> u64 {
+        self.expert_s_stride_elems
+    }
+
+    /// CUDA launch grid dimensions `(inter / 8, 1, max_active_experts)`.
+    #[must_use]
+    pub const fn grid_dim(&self) -> [u32; 3] {
+        self.grid_dim
+    }
+
+    /// CUDA launch block dimensions `(128, 1, 1)`.
+    #[must_use]
+    pub const fn block_dim(&self) -> [u32; 3] {
+        self.base.block_dim()
+    }
+}
+
 /// Device pointers describing a compact grouped MoE worklist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroupedMoeWorklist {
@@ -540,6 +705,7 @@ const _: () = {
     assert_send_sync::<TcVerifyKernel>();
     assert_send_sync::<TcVerifyPlan>();
     assert_send_sync::<GroupedTcVerifyPlan>();
+    assert_send_sync::<GroupedStage1SwigluPlan>();
     assert_send_sync::<GroupedMoeWorklist>();
     assert_send_sync::<TcVerifyRejectReason>();
     assert_send_sync::<TcVerifyEnvError>();
@@ -559,6 +725,8 @@ struct BennettTcHandles {
     b4: KernelHandle,
     b3_moe: KernelHandle,
     b4_moe: KernelHandle,
+    b3_moe_swiglu: KernelHandle,
+    b4_moe_swiglu: KernelHandle,
 }
 
 fn tc_handles(gpu: &dyn GpuBackend) -> Option<BennettTcHandles> {
@@ -576,11 +744,25 @@ fn tc_handles(gpu: &dyn GpuBackend) -> Option<BennettTcHandles> {
         let b4_moe = gpu
             .kernel(TC_VERIFY_CUDA_MODULE, BENNETT4_MOE_TC_KERNEL_NAME)
             .ok()?;
+        let b3_moe_swiglu = gpu
+            .kernel(
+                TC_VERIFY_CUDA_MODULE,
+                BENNETT3_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME,
+            )
+            .ok()?;
+        let b4_moe_swiglu = gpu
+            .kernel(
+                TC_VERIFY_CUDA_MODULE,
+                BENNETT4_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME,
+            )
+            .ok()?;
         Some(BennettTcHandles {
             b3,
             b4,
             b3_moe,
             b4_moe,
+            b3_moe_swiglu,
+            b4_moe_swiglu,
         })
     })
 }
@@ -694,6 +876,66 @@ pub fn try_launch_grouped_bennett_tc_gemm(
         .arg_ptr(x_bf16)
         .arg_ptr(y_bf16)
         .arg_u32(plan.n_cols() as u32)
+        .arg_u32(plan.k_dim() as u32)
+        .arg_u32(plan.group_size() as u32)
+        .arg_u64(plan.expert_q_stride_bytes())
+        .arg_u64(plan.expert_s_stride_elems())
+        .launch(stream)?;
+    Ok(true)
+}
+
+/// Launches `bennett3_moe_grouped_stage1_swiglu_tc_m16` or
+/// `bennett4_moe_grouped_stage1_swiglu_tc_m16` for a validated
+/// [`GroupedStage1SwigluPlan`].
+///
+/// Fuses `W_gate` + `W_up` from the stacked `W13 [2 * inter, K]` expert slab
+/// with `SiLU(gate) * up` in FP32 registers, writing `inter_f32 [picks, inter]`
+/// and updating `inter_amax [picks]` via atomic max (matching QTIP's Stage-1 ABI).
+///
+/// Zero overhead (`Ok(false)`) when `ATLAS_QTIP_TC_VERIFY` is disabled or the
+/// kernels are unavailable.
+///
+/// # Errors
+///
+/// Propagates any CUDA kernel launch error from `gpu`.
+#[allow(clippy::too_many_arguments)]
+pub fn try_launch_grouped_bennett_stage1_swiglu_tc(
+    gpu: &dyn GpuBackend,
+    plan: &GroupedStage1SwigluPlan,
+    worklist: GroupedMoeWorklist,
+    w13_q: DevicePtr,
+    w13_scales_fp16: DevicePtr,
+    lut16_fp16: DevicePtr,
+    x_bf16: DevicePtr,
+    inter_f32: DevicePtr,
+    inter_amax: DevicePtr,
+    stream: u64,
+) -> Result<bool> {
+    if !env_enabled_cached() {
+        return Ok(false);
+    }
+    let Some(handles) = tc_handles(gpu) else {
+        return Ok(false);
+    };
+    let handle = match plan.kernel() {
+        TcVerifyKernel::Bennett3M16Bf16 => handles.b3_moe_swiglu,
+        TcVerifyKernel::Bennett4M16Bf16 => handles.b4_moe_swiglu,
+    };
+    KernelLaunch::new(gpu, handle)
+        .grid(plan.grid_dim())
+        .block(plan.block_dim())
+        .arg_ptr(worklist.active_exps)
+        .arg_ptr(worklist.active_offsets)
+        .arg_ptr(worklist.num_active)
+        .arg_ptr(worklist.exp_counts)
+        .arg_ptr(worklist.exp_toks)
+        .arg_ptr(w13_q)
+        .arg_ptr(w13_scales_fp16)
+        .arg_ptr(lut16_fp16)
+        .arg_ptr(x_bf16)
+        .arg_ptr(inter_f32)
+        .arg_ptr(inter_amax)
+        .arg_u32(plan.inter() as u32)
         .arg_u32(plan.k_dim() as u32)
         .arg_u32(plan.group_size() as u32)
         .arg_u64(plan.expert_q_stride_bytes())
@@ -904,6 +1146,135 @@ mod tests {
             GroupedTcVerifyPlan::try_new(8, 32, 512, 2048, 128, 4, min_q4, min_s - 1),
             Err(TcVerifyRejectReason::InvalidExpertScaleStride {
                 expert_s_stride_elems: min_s - 1,
+                min_required_elems: min_s,
+            })
+        );
+    }
+
+    #[test]
+    fn grouped_stage1_swiglu_plan_admits_qwen4_35b_and_flash_next() {
+        // Qwen4-35B Stage-1 W13: inter=512 (W13 has 2*512=1024 rows), K=2048, 4-bit, group_size=128
+        let q4_stride_qwen4 = (2u64 * 512 * 2048 * 4) / 8;
+        let s4_stride_qwen4 = (2u64 * 512) * (2048 / 128);
+        let p_qwen4 = GroupedStage1SwigluPlan::try_new(
+            16,
+            64,
+            512,
+            2048,
+            128,
+            4,
+            q4_stride_qwen4,
+            s4_stride_qwen4,
+        )
+        .expect("Qwen4-35B Stage-1 SwiGLU 4-bit plan valid");
+        assert_eq!(p_qwen4.kernel(), TcVerifyKernel::Bennett4M16Bf16);
+        assert_eq!(
+            p_qwen4.symbol_name(),
+            BENNETT4_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME
+        );
+        assert_eq!(p_qwen4.module_name(), TC_VERIFY_CUDA_MODULE);
+        assert_eq!(p_qwen4.max_m_rows(), 16);
+        assert_eq!(p_qwen4.max_active_experts(), 64);
+        assert_eq!(p_qwen4.inter(), 512);
+        assert_eq!(p_qwen4.w13_rows(), 1024);
+        assert_eq!(p_qwen4.k_dim(), 2048);
+        assert_eq!(p_qwen4.group_size(), 128);
+        assert_eq!(p_qwen4.expert_q_stride_bytes(), q4_stride_qwen4);
+        assert_eq!(p_qwen4.expert_s_stride_elems(), s4_stride_qwen4);
+        assert_eq!(p_qwen4.grid_dim(), [64, 1, 64]);
+        assert_eq!(p_qwen4.block_dim(), [128, 1, 1]);
+
+        // Flash-Next Stage-1 W13: inter=640 (W13 has 2*640=1280 rows), K=2560, 3-bit, per-row scale
+        let q3_stride_flash = (2u64 * 640 * 2560 * 3) / 8;
+        let s3_stride_flash = 2u64 * 640;
+        let p_flash = GroupedStage1SwigluPlan::try_new(
+            8,
+            128,
+            640,
+            2560,
+            2560,
+            3,
+            q3_stride_flash,
+            s3_stride_flash,
+        )
+        .expect("Flash-Next Stage-1 SwiGLU 3-bit plan valid");
+        assert_eq!(p_flash.kernel(), TcVerifyKernel::Bennett3M16Bf16);
+        assert_eq!(
+            p_flash.symbol_name(),
+            BENNETT3_MOE_STAGE1_SWIGLU_TC_KERNEL_NAME
+        );
+        assert_eq!(p_flash.inter(), 640);
+        assert_eq!(p_flash.w13_rows(), 1280);
+        assert_eq!(p_flash.k_dim(), 2560);
+        assert_eq!(p_flash.grid_dim(), [80, 1, 128]);
+        assert_eq!(p_flash.block_dim(), [128, 1, 1]);
+    }
+
+    #[test]
+    fn grouped_stage1_swiglu_plan_rejects_invalid_bounds_and_strides() {
+        let min_q4 = (2u64 * 512 * 2048 * 4) / 8;
+        let min_s = (2u64 * 512) * (2048 / 128);
+
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(1, 64, 512, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 1 })
+        );
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(17, 64, 512, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::BatchOutOfRange { m_rows: 17 })
+        );
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 512, 2048, 128, 2, min_q4, min_s),
+            Err(TcVerifyRejectReason::UnsupportedBits { bits: 2 })
+        );
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 0, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::InvalidN { n_cols: 0 })
+        );
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 516, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::InvalidN { n_cols: 516 })
+        );
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 512, 2080, 32, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::InvalidK { k_dim: 2080 })
+        );
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 512, 2048, 192, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::InvalidGroupSize {
+                group_size: 192,
+                k_dim: 2048,
+            })
+        );
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 0, 512, 2048, 128, 4, min_q4, min_s),
+            Err(TcVerifyRejectReason::InvalidMaxActiveExperts {
+                max_active_experts: 0,
+            })
+        );
+        // Single-slab (non-stacked) stride is rejected because W13 requires 2 * inter rows
+        let single_q4 = min_q4 / 2;
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 512, 2048, 128, 4, single_q4, min_s),
+            Err(TcVerifyRejectReason::InvalidExpertQStride {
+                expert_q_stride_bytes: single_q4,
+                min_required_bytes: min_q4,
+            })
+        );
+        // 4-bit stride must remain 4-byte aligned for uint32_t loads
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 512, 2048, 128, 4, min_q4 + 2, min_s),
+            Err(TcVerifyRejectReason::InvalidExpertQStride {
+                expert_q_stride_bytes: min_q4 + 2,
+                min_required_bytes: min_q4,
+            })
+        );
+        // Single-slab scale stride is rejected because W13_scales requires 2 * inter rows
+        let single_s = min_s / 2;
+        assert_eq!(
+            GroupedStage1SwigluPlan::try_new(8, 64, 512, 2048, 128, 4, min_q4, single_s),
+            Err(TcVerifyRejectReason::InvalidExpertScaleStride {
+                expert_s_stride_elems: single_s,
                 min_required_elems: min_s,
             })
         );
