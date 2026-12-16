@@ -28,6 +28,7 @@ pub mod exlr8_manifest;
 pub mod eym_spike_peel;
 pub mod fluxquant4_zero_prune;
 pub mod fp8;
+pub mod fq15_ternary;
 pub mod gl_whitening;
 pub mod kfac_fisher;
 pub mod kronecker_peel;

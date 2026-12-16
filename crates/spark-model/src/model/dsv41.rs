@@ -77,6 +77,7 @@ fn build_lanes(
     use crate::weight_loader::deepseek_v41::cb3_arena::{Cb3ExpertArena, resolve_packed_keep};
     use crate::weight_loader::deepseek_v41::fq4_arena::{FQ4_PACK_SUBDIR, Fq4ExpertArena};
     use crate::weight_loader::deepseek_v41::fq4_moe::Fq4RoutedMoe;
+    use crate::weight_loader::deepseek_v41::fq15_moe::{FQ15_PACK_SUBDIR, Fq15RoutedMoe};
     use crate::weight_loader::deepseek_v41::moe_forward::{Cb3RoutedMoe, RouterF32};
     let core = std::sync::Arc::new(Dsv41SparseCore::load(
         shared,
@@ -87,6 +88,33 @@ fn build_lanes(
         fwd.freqs_c,
     )?);
     let stream = gpu.default_stream();
+    let fq15_dir = model_dir.join(FQ15_PACK_SUBDIR);
+    if fq15_dir.join("manifest.json").is_file() {
+        let routers = (0..config.num_hidden_layers)
+            .map(|l| {
+                Ok((
+                    l,
+                    RouterF32::load(store, l, config.hidden_size, gpu, kernels, stream)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let moe = Fq15RoutedMoe::load(
+            shared.clone(),
+            config,
+            &fq15_dir,
+            routers,
+            max_chunk,
+            MOE_SWIGLU_LIMIT,
+            MOE_ROUTE_SCALE,
+        )?;
+        let graph_compatible = moe.is_graph_compatible();
+        return Ok(V41Lanes {
+            hook: Box::new(core.clone()),
+            core: Box::new(core),
+            moe: Box::new(moe),
+            graph_compatible,
+        });
+    }
     let fq4_dir = model_dir.join(FQ4_PACK_SUBDIR);
     if fq4_dir.join("manifest.json").is_file() {
         let routers = (0..config.num_hidden_layers)

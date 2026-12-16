@@ -34,6 +34,7 @@ pub mod attn_block;
 pub mod cb3_arena;
 pub mod device_allocs;
 pub mod forward;
+pub mod fq15_moe;
 pub mod fq4_arena;
 pub mod fq4_moe;
 pub mod fwd;
@@ -89,14 +90,23 @@ pub fn v41_key(prefix: &str, suffix: &str) -> String {
 /// - `mtp.*`: the three DSpark drafter blocks (~7.9 GB incl. 7.2 GB of FP4 experts), loaded ONLY
 ///   when `ATLAS_DSV41_DSPARK=1` (see `mtp::DsparkWeights`), so the drafter costs nothing when
 ///   speculation is off.
+/// - `vision.*` / `aligner.*`: skipped when `ATLAS_DSV41_SKIP_VISION=1` (~1.95 GiB UMA saved for
+///   text-only single-Spark serving).
 pub fn skip_tensor_for_serving(name: &str) -> bool {
-    name.contains(".engram.embed.") || (name.starts_with("mtp.") && !dspark_enabled())
+    name.contains(".engram.embed.")
+        || (name.starts_with("mtp.") && !dspark_enabled())
+        || (skip_vision_enabled() && (name.starts_with("vision.") || name.starts_with("aligner.")))
 }
 
 /// `ATLAS_DSV41_DSPARK=1`: load the DSpark drafter (speculation stays OFF by default until its
 /// end-to-end gate passes).
 pub fn dspark_enabled() -> bool {
     std::env::var("ATLAS_DSV41_DSPARK").as_deref() == Ok("1")
+}
+
+/// `ATLAS_DSV41_SKIP_VISION=1`: skip the V4.1 vision tower (~1.95 GiB UMA saved) for text-only serving.
+pub fn skip_vision_enabled() -> bool {
+    std::env::var("ATLAS_DSV41_SKIP_VISION").as_deref() == Ok("1")
 }
 
 /// DeepSeek-V4.1-Flash-Next weight loader.

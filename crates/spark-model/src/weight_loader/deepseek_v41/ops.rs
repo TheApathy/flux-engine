@@ -261,6 +261,12 @@ pub struct Dsv41Kernels {
     /// [`REPLAY_FUSED_ENV`]`=1` on replay passes for any aligned (`N % 128 == 0`, `K % 32 == 0`)
     /// shape (provided `fp8_policy() == Fp8Policy::Pinned` and `!fp8_force_rowtile()`).
     pub fp8_fused: Option<Fp8Gemm>,
+    /// Optional NVFP4 dense spine kernels (`fq15_ternary_moe::{dsv41_quant_fp8_to_nvfp4_sm121,
+    /// dsv41_nvfp4_gemv_rows_sm121, dsv41_dequant_nvfp4_to_bf16_sm121}`), loaded when
+    /// [`NVFP4_SPINE_ENV`]`=1`.
+    pub nvfp4_quant: Option<KernelHandle>,
+    pub nvfp4_gemv_rows: Option<KernelHandle>,
+    pub nvfp4_dequant: Option<KernelHandle>,
 }
 
 /// `ATLAS_DSV41_HC_MIX_V2=1`: non-decode `hc_mixes` run `dsv41_hc_mixes_v2`.
@@ -270,6 +276,15 @@ pub const HC_FUSED_ENV: &str = "ATLAS_DSV41_HC_FUSED";
 
 /// `ATLAS_DSV41_FP8_FUSED=1`: prefill FP8 linears on the winning shapes skip the bf16 dequant.
 pub const FP8_FUSED_ENV: &str = "ATLAS_DSV41_FP8_FUSED";
+/// `ATLAS_DSV41_NVFP4_SPINE=1`: quantize dense FP8 spine projections (`attn.{wq_a,wq_b,wkv,wo_a,wo_b}`
+/// and `shared.{w1,w2,w3}`) to block-16 NVFP4 (E2M1 + u8 block scale + f32 row scale) at load time
+/// on GPU and dispatch decode/verify GEMVs through `dsv41_nvfp4_gemv_rows_sm121` (~2x dense BW cut).
+pub const NVFP4_SPINE_ENV: &str = "ATLAS_DSV41_NVFP4_SPINE";
+
+pub fn nvfp4_spine_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var(NVFP4_SPINE_ENV).as_deref() == Ok("1"))
+}
 
 /// ON by default (`ATLAS_DSV41_HC_SPLIT=0` turns it off): on decode-kind passes of <= 16 rows, `hc_mixes` runs as 25 x T blocks + an epilogue instead of one
 /// block per token. Bit-identical by construction (same per-thread order, same tree).
@@ -300,6 +315,7 @@ struct KernelLoadFlags {
     dense_gemv_small_m: bool,
     hc_split: bool,
     fp8_fused: bool,
+    nvfp4_spine: bool,
 }
 
 impl KernelLoadFlags {
@@ -314,6 +330,7 @@ impl KernelLoadFlags {
                 && std::env::var(DENSE_GEMV_SMALL_M_ENV).as_deref() != Ok("0"),
             hc_split: std::env::var(HC_SPLIT_ENV).as_deref() != Ok("0"),
             fp8_fused: fp8_fused_all() || replay_fused_enabled(),
+            nvfp4_spine: nvfp4_spine_enabled(),
         }
     }
 }
@@ -396,6 +413,32 @@ impl Dsv41Kernels {
             },
             fp8_fused: if flags.fp8_fused {
                 Some(Fp8Gemm::load(gpu)?)
+            } else {
+                None
+            },
+            nvfp4_quant: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_quant_fp8_to_nvfp4_sm121")
+                        .context("fq15_ternary_moe::dsv41_quant_fp8_to_nvfp4_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_gemv_rows: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_gemv_rows_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_gemv_rows_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_dequant: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_dequant_nvfp4_to_bf16_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_dequant_nvfp4_to_bf16_sm121 not in PTX",
+                        )?,
+                )
             } else {
                 None
             },
@@ -1011,6 +1054,7 @@ impl Ops<'_> {
                 && w.n.is_multiple_of(128)
                 && w.k.is_multiple_of(32));
         if let Some(f) = self.k.fp8_fused
+            && w.weight.0 != 0
             && !fp8_force_rowtile()
             && fp8_policy() == Fp8Policy::Pinned
             && fused_here
@@ -1067,9 +1111,88 @@ impl Ops<'_> {
         }
     }
 
+    /// Quantize `w` on GPU from FP8 block-32 to block-16 NVFP4 (`E2M1` + `u8` block scale +
+    /// `f32` row scale) and attach the device buffers to `w.nvfp4`.
+    pub fn quantize_fp8_linear_to_nvfp4(
+        &self,
+        w: &mut Fp8Linear,
+        track: &mut impl FnMut(DevicePtr),
+    ) -> Result<()> {
+        let kernel = self
+            .k
+            .nvfp4_quant
+            .context("nvfp4_quant kernel not loaded (set ATLAS_DSV41_NVFP4_SPINE=1)")?;
+        ensure!(
+            w.k.is_multiple_of(16),
+            "NVFP4 spine requires K % 16 == 0, got K = {}",
+            w.k
+        );
+        let e2m1_bytes = w.n * (w.k / 2);
+        let bscale_bytes = w.n * (w.k / 16);
+        let rscale_bytes = w.n * 4;
+        let e2m1 = self.gpu.alloc(e2m1_bytes.max(256))?;
+        track(e2m1);
+        let bscale = self.gpu.alloc(bscale_bytes.max(256))?;
+        track(bscale);
+        let rscale = self.gpu.alloc(rscale_bytes.max(256))?;
+        track(rscale);
+
+        KernelLaunch::new(self.gpu, kernel)
+            .grid([w.n as u32, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(w.weight)
+            .arg_ptr(w.scale)
+            .arg_ptr(e2m1)
+            .arg_ptr(bscale)
+            .arg_ptr(rscale)
+            .arg_i32(w.n as i32)
+            .arg_i32(w.k as i32)
+            .launch(self.stream)?;
+
+        w.nvfp4 = Some(Nvfp4SpineWeight {
+            e2m1,
+            bscale,
+            rscale,
+        });
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nvfp4_gemv_rows_inner(
+        &self,
+        kernel: KernelHandle,
+        x: DevicePtr,
+        ldx: usize,
+        nv: Nvfp4SpineWeight,
+        w: &Fp8Linear,
+        out: DevicePtr,
+        ldo: usize,
+        m: usize,
+        n_per_group: usize,
+        x_group_stride: usize,
+    ) -> Result<()> {
+        KernelLaunch::new(self.gpu, kernel)
+            .grid([(w.n as u32).div_ceil(GEMV_WARPS), 1, 1])
+            .block([32 * GEMV_WARPS, 1, 1])
+            .arg_ptr(x)
+            .arg_i32(ldx as i32)
+            .arg_ptr(nv.e2m1)
+            .arg_ptr(nv.bscale)
+            .arg_ptr(nv.rscale)
+            .arg_ptr(out)
+            .arg_i32(ldo as i32)
+            .arg_i32(w.n as i32)
+            .arg_i32(w.k as i32)
+            .arg_i32(m as i32)
+            .arg_i32(n_per_group as i32)
+            .arg_i32(x_group_stride as i32)
+            .launch(self.stream)
+    }
+
     /// `out[n] = x_g . dequant(w)[n]` for ONE activation row, reading the fp8 weight directly
-    /// (`dsv41_decode.cu`). Row n uses activation group `n / n_per_group`, which starts
-    /// `x_group_stride` elements after the previous one (0 for a plain linear).
+    /// (`dsv41_decode.cu`) or its block-16 NVFP4 shadow when `ATLAS_DSV41_NVFP4_SPINE=1`.
+    /// Row n uses activation group `n / n_per_group`, which starts `x_group_stride` elements
+    /// after the previous one (0 for a plain linear).
     pub fn fp8_gemv_m1(
         &self,
         x: DevicePtr,
@@ -1078,6 +1201,20 @@ impl Ops<'_> {
         n_per_group: usize,
         x_group_stride: usize,
     ) -> Result<()> {
+        if let (Some(nv), Some(kernel)) = (w.nvfp4, self.k.nvfp4_gemv_rows) {
+            return self.nvfp4_gemv_rows_inner(
+                kernel,
+                x,
+                w.k,
+                nv,
+                w,
+                out,
+                w.n,
+                1,
+                n_per_group,
+                x_group_stride,
+            );
+        }
         let kernel = self.k.fp8_gemv_m1.context("fp8 GEMV not loaded")?;
         ensure!(
             w.k.is_multiple_of(16) && (n_per_group == w.n || n_per_group.is_multiple_of(32)),
@@ -1113,6 +1250,21 @@ impl Ops<'_> {
         n_per_group: usize,
         x_group_stride: usize,
     ) -> Result<()> {
+        if let (Some(nv), Some(kernel)) = (w.nvfp4, self.k.nvfp4_gemv_rows) {
+            ensure!((1..=GEMV_MAX_M).contains(&m), "small-M nvfp4 GEMV: m = {m}");
+            return self.nvfp4_gemv_rows_inner(
+                kernel,
+                x,
+                ldx,
+                nv,
+                w,
+                out,
+                ldo,
+                m,
+                n_per_group,
+                x_group_stride,
+            );
+        }
         let kernel = self.k.fp8_gemv_m8.context("small-M fp8 GEMV not loaded")?;
         ensure!((1..=GEMV_MAX_M).contains(&m), "small-M fp8 GEMV: m = {m}");
         ensure!(
@@ -1188,7 +1340,22 @@ impl Ops<'_> {
     }
 
     /// Dequantize `w` to bf16 into `scratch` (at least `w.n * w.k * 2` bytes).
+    /// When the source FP8 spine was reclaimed (`w.weight == 0`), dequantizes from `w.nvfp4`.
     pub fn dequant(&self, w: &Fp8Linear, scratch: DevicePtr) -> Result<()> {
+        if w.weight.0 == 0
+            && let (Some(nv), Some(kernel)) = (w.nvfp4, self.k.nvfp4_dequant)
+        {
+            return KernelLaunch::new(self.gpu, kernel)
+                .grid([div_ceil(w.k as u32, BLOCK), w.n as u32, 1])
+                .block([BLOCK, 1, 1])
+                .arg_ptr(nv.e2m1)
+                .arg_ptr(nv.bscale)
+                .arg_ptr(nv.rscale)
+                .arg_ptr(scratch)
+                .arg_i32(w.n as i32)
+                .arg_i32(w.k as i32)
+                .launch(self.stream);
+        }
         KernelLaunch::new(self.gpu, self.k.dequant)
             .grid([div_ceil(w.k as u32, BLOCK), w.n as u32, 1])
             .block([BLOCK, 1, 1])
@@ -1270,6 +1437,15 @@ pub fn bf16_tensor(store: &WeightStore, name: &str, shape: &[usize]) -> Result<D
     Ok(t.ptr)
 }
 
+/// Block-16 NVFP4 (`E2M1` + `u8` block scale + `f32` row scale) shadow of an [`Fp8Linear`]
+/// for decode/verify GEMV (`ATLAS_DSV41_NVFP4_SPINE=1`).
+#[derive(Clone, Copy, Debug)]
+pub struct Nvfp4SpineWeight {
+    pub e2m1: DevicePtr,
+    pub bscale: DevicePtr,
+    pub rscale: DevicePtr,
+}
+
 /// An FP8 e4m3 weight `[n, k]` with UE8M0 block-32 scales `[ceil(n/32), ceil(k/32)]`.
 #[derive(Clone, Copy, Debug)]
 pub struct Fp8Linear {
@@ -1277,6 +1453,7 @@ pub struct Fp8Linear {
     pub scale: DevicePtr,
     pub n: usize,
     pub k: usize,
+    pub nvfp4: Option<Nvfp4SpineWeight>,
 }
 
 impl Fp8Linear {
@@ -1311,6 +1488,7 @@ impl Fp8Linear {
             scale: s.ptr,
             n,
             k,
+            nvfp4: None,
         })
     }
 
@@ -1461,6 +1639,7 @@ mod tests {
             dense_gemv_small_m: true,
             hc_split: true,
             fp8_fused: false,
+            nvfp4_spine: false,
         };
         let before = gpu.alloc_count();
         let k1 = Dsv41Kernels::load_with_flags(&gpu, flags).expect("load");

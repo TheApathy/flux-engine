@@ -400,9 +400,73 @@ impl V41Forward {
             }
             blocks.push(b);
         }
-        let attn = (0..n_layers)
+        let mut attn = (0..n_layers)
             .map(|l| V41AttnWeights::load(store, l, dims.hidden))
             .collect::<Result<Vec<_>>>()?;
+        if super::ops::nvfp4_spine_enabled() {
+            let t0 = std::time::Instant::now();
+            let mut total_bytes = 0usize;
+            let mut track = |p: DevicePtr| guard.track(p);
+            for (b, a) in blocks.iter_mut().zip(attn.iter_mut()) {
+                for w in [
+                    &mut b.shared.w1,
+                    &mut b.shared.w2,
+                    &mut b.shared.w3,
+                    &mut a.wq_a,
+                    &mut a.wq_b,
+                    &mut a.wkv,
+                    &mut a.wo_a,
+                    &mut a.wo_b,
+                ] {
+                    ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
+                    total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                }
+            }
+            ops.gpu.synchronize(ops.stream)?;
+            let reclaim_fp8 = std::env::var("ATLAS_DSV41_NVFP4_RECLAIM_FP8").as_deref() != Ok("0");
+            let mut freed_bytes = 0usize;
+            if reclaim_fp8 {
+                use spark_runtime::weights::WeightDtype;
+                for (l, (b, a)) in blocks.iter_mut().zip(attn.iter_mut()).enumerate() {
+                    let entries: [(&str, &mut super::ops::Fp8Linear); 8] = [
+                        ("ffn.shared_experts.w1", &mut b.shared.w1),
+                        ("ffn.shared_experts.w2", &mut b.shared.w2),
+                        ("ffn.shared_experts.w3", &mut b.shared.w3),
+                        ("attn.wq_a", &mut a.wq_a),
+                        ("attn.wq_b", &mut a.wq_b),
+                        ("attn.wkv", &mut a.wkv),
+                        ("attn.wo_a", &mut a.wo_a),
+                        ("attn.wo_b", &mut a.wo_b),
+                    ];
+                    for (suffix, w) in entries {
+                        let wname = format!("layers.{l}.{suffix}.weight");
+                        let sname = format!("layers.{l}.{suffix}.scale");
+                        freed_bytes += store.release_consumed_alias(
+                            &wname,
+                            w.weight,
+                            WeightDtype::FP8E4M3,
+                            ops.gpu,
+                        )?;
+                        freed_bytes += store.release_consumed_alias(
+                            &sname,
+                            w.scale,
+                            WeightDtype::FP8E8M0,
+                            ops.gpu,
+                        )?;
+                        w.weight = DevicePtr(0);
+                        w.scale = DevicePtr(0);
+                    }
+                }
+            }
+            tracing::info!(
+                "dsv41: quantized {} layers of dense spine (shared + attn) to block-16 NVFP4 \
+                 ({:.2} GiB, reclaimed {:.2} GiB FP8) in {:.2}s",
+                n_layers,
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                freed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
+        }
         let largest = blocks
             .iter()
             .flat_map(|b| {
@@ -540,6 +604,22 @@ impl V41Forward {
         for b in &self.blocks {
             if let Some(e) = &b.engram {
                 a.adopt(e.weight);
+            }
+            for w in [&b.shared.w1, &b.shared.w2, &b.shared.w3] {
+                if let Some(nv) = w.nvfp4 {
+                    a.adopt(nv.e2m1);
+                    a.adopt(nv.bscale);
+                    a.adopt(nv.rscale);
+                }
+            }
+        }
+        for attn in &self.attn {
+            for w in [&attn.wq_a, &attn.wq_b, &attn.wkv, &attn.wo_a, &attn.wo_b] {
+                if let Some(nv) = w.nvfp4 {
+                    a.adopt(nv.e2m1);
+                    a.adopt(nv.bscale);
+                    a.adopt(nv.rscale);
+                }
             }
         }
         self.allocs = a;

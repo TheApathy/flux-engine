@@ -209,8 +209,11 @@ pub fn resolve_model_dir() -> Result<PathBuf> {
     })?;
     let path = PathBuf::from(dir);
     ensure!(
-        path.join(super::fq4_arena::FQ4_PACK_SUBDIR).is_dir() || path.join(PACK_SUBDIR).is_dir(),
-        "DeepSeek-V4.1 expert pack not found at {} or {}",
+        path.join(super::fq15_moe::FQ15_PACK_SUBDIR).is_dir()
+            || path.join(super::fq4_arena::FQ4_PACK_SUBDIR).is_dir()
+            || path.join(PACK_SUBDIR).is_dir(),
+        "DeepSeek-V4.1 expert pack not found at {}, {}, or {}",
+        path.join(super::fq15_moe::FQ15_PACK_SUBDIR).display(),
         path.join(super::fq4_arena::FQ4_PACK_SUBDIR).display(),
         path.join(PACK_SUBDIR).display()
     );
