@@ -75,24 +75,27 @@ pub trait Fq15ActivationTap: Send + Sync {
 }
 
 const QTIPA_MAGIC: &[u8; 8] = b"QTIPA001";
-const QTIPA_HEADER_BYTES: usize = 6192;
-const QTIPA_FLAG_HAS_SUH: u32 = 0x1;
-const QTIPA_FLAG_HAS_SVH: u32 = 0x2;
-const QTIPA_FLAG_VP_BAKED: u32 = 0x8;
-const QTIPA_FLAG_HAD_1024_256: u32 = 0x10;
+pub(crate) const fn qtipa_header_bytes(num_experts: usize) -> usize {
+    (32 + (2 * num_experts + 1) * 8).next_multiple_of(16)
+}
+const QTIPA_HEADER_BYTES: usize = qtipa_header_bytes(ROUTER_EXPERTS);
+pub(crate) const QTIPA_FLAG_HAS_SUH: u32 = 0x1;
+pub(crate) const QTIPA_FLAG_HAS_SVH: u32 = 0x2;
+pub(crate) const QTIPA_FLAG_VP_BAKED: u32 = 0x8;
+pub(crate) const QTIPA_FLAG_HAD_1024_256: u32 = 0x10;
 
-/// Per-expert metadata stored in the `QTIPA001` header and uploaded as device `uint2[384]`.
+/// Per-expert metadata stored in the `QTIPA001` header and uploaded as device `uint2[num_experts]`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ApexExpertMeta {
-    b_gu: u8,
-    b_dn: u8,
-    flags: u16,
-    w2_off: u32,
+pub(crate) struct ApexExpertMeta {
+    pub(crate) b_gu: u8,
+    pub(crate) b_dn: u8,
+    pub(crate) flags: u16,
+    pub(crate) w2_off: u32,
 }
 
 impl ApexExpertMeta {
-    fn from_le_bytes(b: &[u8]) -> Self {
+    pub(crate) fn from_le_bytes(b: &[u8]) -> Self {
         Self {
             b_gu: b[0],
             b_dn: b[1],
@@ -101,7 +104,7 @@ impl ApexExpertMeta {
         }
     }
 
-    fn to_le_bytes(self) -> [u8; 8] {
+    pub(crate) fn to_le_bytes(self) -> [u8; 8] {
         let mut out = [0u8; 8];
         out[0] = self.b_gu;
         out[1] = self.b_dn;
@@ -113,12 +116,21 @@ impl ApexExpertMeta {
 
 /// Per-rate variance-preserving amplitude restoration gains for `B in 2..=7`.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ApexVpGains {
+pub(crate) struct ApexVpGains {
     gains: [f32; 8],
 }
 
 impl ApexVpGains {
-    fn from_env_with_reader(vp_baked: bool, mut read_var: impl FnMut(&str) -> Option<f32>) -> Self {
+    pub(crate) const fn uniform(gain: f32) -> Self {
+        Self {
+            gains: [1.0, 1.0, gain, gain, gain, gain, gain, gain],
+        }
+    }
+
+    pub(crate) fn from_env_with_reader(
+        vp_baked: bool,
+        mut read_var: impl FnMut(&str) -> Option<f32>,
+    ) -> Self {
         let mut gains = if vp_baked {
             [1.0f32; 8]
         } else {
@@ -147,29 +159,29 @@ impl ApexVpGains {
         Self { gains }
     }
 
-    fn from_env(vp_baked: bool) -> Self {
+    pub(crate) fn from_env(vp_baked: bool) -> Self {
         Self::from_env_with_reader(vp_baked, |name| {
             std::env::var(name).ok().and_then(|s| s.trim().parse().ok())
         })
     }
 
-    fn for_bits(self, bits: u8) -> f32 {
+    pub(crate) fn for_bits(self, bits: u8) -> f32 {
         self.gains[usize::from(bits)]
     }
 
-    fn is_identity(self) -> bool {
+    pub(crate) fn is_identity(self) -> bool {
         (2..=7).all(|b| (self.gains[b] - 1.0).abs() <= 1e-6)
     }
 }
 
 #[derive(Clone, Debug)]
-struct QtipaHeader {
-    flags: u32,
-    payload_offset: u64,
-    rel_offsets: Vec<u64>,
-    meta: Vec<ApexExpertMeta>,
-    payload_bytes: usize,
-    max_expert_bytes: usize,
+pub(crate) struct QtipaHeader {
+    pub(crate) flags: u32,
+    pub(crate) payload_offset: u64,
+    pub(crate) rel_offsets: Vec<u64>,
+    pub(crate) meta: Vec<ApexExpertMeta>,
+    pub(crate) payload_bytes: usize,
+    pub(crate) max_expert_bytes: usize,
 }
 
 fn apex_mat_bytes(rows: usize, cols: usize, bits: u8) -> usize {
@@ -180,15 +192,17 @@ fn apex_expert_bytes(hidden: usize, inter: usize, b_gu: u8, b_dn: u8) -> usize {
     2 * apex_mat_bytes(inter, hidden, b_gu) + apex_mat_bytes(hidden, inter, b_dn)
 }
 
-fn parse_qtipa_header(
+pub(crate) fn parse_qtipa_header_for_experts(
     header: &[u8],
     file_len: u64,
+    expected_experts: usize,
     hidden: usize,
     inter: usize,
 ) -> Result<QtipaHeader> {
+    let hdr_bytes = qtipa_header_bytes(expected_experts);
     ensure!(
-        header.len() >= QTIPA_HEADER_BYTES,
-        "QTIPA001 header too short: {} bytes (expected >= {QTIPA_HEADER_BYTES})",
+        header.len() >= hdr_bytes,
+        "QTIPA001 header too short: {} bytes (expected >= {hdr_bytes})",
         header.len()
     );
     ensure!(
@@ -205,8 +219,8 @@ fn parse_qtipa_header(
         header[31],
     ]);
     ensure!(
-        num_experts == ROUTER_EXPERTS,
-        "QTIPA001 num_experts {num_experts} != {ROUTER_EXPERTS}"
+        num_experts == expected_experts,
+        "QTIPA001 num_experts {num_experts} != {expected_experts}"
     );
     ensure!(
         hdr_hidden == hidden && hdr_inter == inter,
@@ -233,7 +247,7 @@ fn parse_qtipa_header(
     } else {
         0
     };
-    let min_payload_off = (QTIPA_HEADER_BYTES + suh_bytes + svh_bytes) as u64;
+    let min_payload_off = (hdr_bytes + suh_bytes + svh_bytes) as u64;
     ensure!(
         payload_offset >= min_payload_off
             && payload_offset.is_multiple_of(16)
@@ -241,8 +255,8 @@ fn parse_qtipa_header(
         "invalid QTIPA001 payload_offset={payload_offset} (min={min_payload_off}, file_len={file_len})"
     );
 
-    let mut raw_offsets = Vec::with_capacity(ROUTER_EXPERTS + 1);
-    for i in 0..=ROUTER_EXPERTS {
+    let mut raw_offsets = Vec::with_capacity(expected_experts + 1);
+    for i in 0..=expected_experts {
         let off = 32 + i * 8;
         raw_offsets.push(u64::from_le_bytes([
             header[off],
@@ -260,7 +274,7 @@ fn parse_qtipa_header(
         base_off == 0 || base_off == payload_offset,
         "QTIPA001 expert_offsets[0]={base_off} must be 0 or payload_offset={payload_offset}"
     );
-    let mut rel_offsets = Vec::with_capacity(ROUTER_EXPERTS + 1);
+    let mut rel_offsets = Vec::with_capacity(expected_experts + 1);
     for &o in &raw_offsets {
         ensure!(
             o >= base_off,
@@ -269,15 +283,16 @@ fn parse_qtipa_header(
         rel_offsets.push(o - base_off);
     }
     ensure!(
-        payload_offset + rel_offsets[ROUTER_EXPERTS] == file_len,
+        payload_offset + rel_offsets[expected_experts] == file_len,
         "QTIPA001 size mismatch: payload_offset({payload_offset}) + payload({}) != file_len({file_len})",
-        rel_offsets[ROUTER_EXPERTS]
+        rel_offsets[expected_experts]
     );
 
-    let mut meta = Vec::with_capacity(ROUTER_EXPERTS);
+    let meta_base = 32 + (expected_experts + 1) * 8;
+    let mut meta = Vec::with_capacity(expected_experts);
     let mut max_expert_bytes = 0usize;
-    for eid in 0..ROUTER_EXPERTS {
-        let off = 3112 + eid * 8;
+    for eid in 0..expected_experts {
+        let off = meta_base + eid * 8;
         let m = ApexExpertMeta::from_le_bytes(&header[off..off + 8]);
         ensure!(
             (2..=7).contains(&m.b_gu) && (2..=7).contains(&m.b_dn),
@@ -303,8 +318,8 @@ fn parse_qtipa_header(
         max_expert_bytes = max_expert_bytes.max(exp_bytes);
         meta.push(m);
     }
-    let payload_bytes =
-        usize::try_from(rel_offsets[ROUTER_EXPERTS]).context("QTIPA001 payload_bytes overflow")?;
+    let payload_bytes = usize::try_from(rel_offsets[expected_experts])
+        .context("QTIPA001 payload_bytes overflow")?;
     Ok(QtipaHeader {
         flags,
         payload_offset,
@@ -315,18 +330,37 @@ fn parse_qtipa_header(
     })
 }
 
-fn read_qtipa_header(path: &Path, hidden: usize, inter: usize) -> Result<QtipaHeader> {
+#[cfg(test)]
+fn parse_qtipa_header(
+    header: &[u8],
+    file_len: u64,
+    hidden: usize,
+    inter: usize,
+) -> Result<QtipaHeader> {
+    parse_qtipa_header_for_experts(header, file_len, ROUTER_EXPERTS, hidden, inter)
+}
+
+pub(crate) fn read_qtipa_header_for_experts(
+    path: &Path,
+    expected_experts: usize,
+    hidden: usize,
+    inter: usize,
+) -> Result<QtipaHeader> {
     let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let file_len = file.metadata()?.len();
-    let mut hdr = vec![0u8; QTIPA_HEADER_BYTES];
+    let mut hdr = vec![0u8; qtipa_header_bytes(expected_experts)];
     file.read_exact(&mut hdr)
         .with_context(|| format!("reading QTIPA001 header from {}", path.display()))?;
-    parse_qtipa_header(&hdr, file_len, hidden, inter)
+    parse_qtipa_header_for_experts(&hdr, file_len, expected_experts, hidden, inter)
+}
+
+fn read_qtipa_header(path: &Path, hidden: usize, inter: usize) -> Result<QtipaHeader> {
+    read_qtipa_header_for_experts(path, ROUTER_EXPERTS, hidden, inter)
 }
 
 /// Scales the trailing FP32 `rscale` vectors of `w1`, `w3` (`gains[b_gu]`) and `w2` (`gains[b_dn]`)
 /// inside a packed ROW-ONLY `QTIP-L12-APEX` expert.
-fn scale_apex_expert_rscales(
+pub(crate) fn scale_apex_expert_rscales(
     expert: &mut [u8],
     hidden: usize,
     inter: usize,
@@ -499,9 +533,50 @@ struct QtipApexKernels {
     tc64_down: KernelHandle,
 }
 
+/// Precomputed device-resident 16 KB `LUT4096` (`f16x2[4096]`) shared between backbone
+/// [`Fq15RoutedMoe`] and DSpark MTP [`super::mtp_moe_decode::MtpMoeDecode`].
+pub(crate) struct SharedQtipLut {
+    pub lut4096_dev: DevicePtr,
+    _allocs: DeviceAllocs,
+}
+
+/// Reads `qtip_lut256_f16.bin` (`1024 B`) and builds the 16 KB `LUT4096` table once on GPU.
+pub(crate) fn load_shared_qtip_lut(
+    shared: &SharedGpu,
+    lut256_path: &Path,
+) -> Result<Arc<SharedQtipLut>> {
+    let lut256 =
+        fs::read(lut256_path).with_context(|| format!("reading {}", lut256_path.display()))?;
+    ensure!(
+        lut256.len() == 256 * 4,
+        "{} size mismatch: {} bytes (expected 1024)",
+        lut256_path.display(),
+        lut256.len()
+    );
+    let gpu: &dyn GpuBackend = shared.as_ref();
+    let mut allocs = DeviceAllocs::owned(shared.clone());
+    let lut256_dev = allocs.alloc(gpu, lut256.len())?;
+    gpu.copy_h2d(&lut256, lut256_dev)?;
+    let lut4096_dev = allocs.alloc(gpu, 4096 * 4)?;
+    let build_lut = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_build_lut4096_f16x2_sm121")?;
+    let init_stream = gpu.default_stream();
+    KernelLaunch::new(gpu, build_lut)
+        .grid([16, 1, 1])
+        .block([256, 1, 1])
+        .arg_ptr(lut256_dev)
+        .arg_ptr(lut4096_dev)
+        .launch(init_stream)?;
+    gpu.synchronize(init_stream)?;
+    Ok(Arc::new(SharedQtipLut {
+        lut4096_dev,
+        _allocs: allocs,
+    }))
+}
+
 /// Precomputed `LUT4096` + V2/V3 turbo kernels and GPU scratch buffers for `QtipL12` / `QtipWf` / `QtipApex`.
 struct QtipTurbo {
     lut4096_dev: DevicePtr,
+    _shared_lut: Option<Arc<SharedQtipLut>>,
     sum_down_f32: KernelHandle,
     build_tiles_16: KernelHandle,
     build_tiles_64: KernelHandle,
@@ -594,7 +669,7 @@ fn scale_e8_expert_row_max(
     }
 }
 
-fn drop_page_cache(file: &File) {
+pub(crate) fn drop_page_cache(file: &File) {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::io::AsRawFd;
@@ -632,7 +707,7 @@ fn mem_available_gib() -> f64 {
     100.0
 }
 
-fn upload_bytes(
+pub(crate) fn upload_bytes(
     allocs: &mut DeviceAllocs,
     gpu: &dyn GpuBackend,
     bytes: &[u8],
@@ -684,6 +759,33 @@ impl Fq15RoutedMoe {
         max_t: usize,
         swiglu_limit: f32,
         route_scale: f32,
+    ) -> Result<Self> {
+        Self::load_with_shared_lut(
+            shared,
+            config,
+            fq15_dir,
+            routers,
+            max_t,
+            swiglu_limit,
+            route_scale,
+            None,
+        )
+    }
+
+    /// Loads `fq15_dir` into GPU UMA, reusing a prebuilt [`SharedQtipLut`] when supplied.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors Fq15RoutedMoe::load with an optional shared LUT4096 handle"
+    )]
+    pub(crate) fn load_with_shared_lut(
+        shared: SharedGpu,
+        config: &ModelConfig,
+        fq15_dir: &Path,
+        routers: Vec<(usize, RouterF32)>,
+        max_t: usize,
+        swiglu_limit: f32,
+        route_scale: f32,
+        shared_lut: Option<Arc<SharedQtipLut>>,
     ) -> Result<Self> {
         let manifest_raw = fs::read_to_string(fq15_dir.join("manifest.json"))
             .with_context(|| format!("reading {}/manifest.json", fq15_dir.display()))?;
@@ -841,13 +943,18 @@ impl Fq15RoutedMoe {
                 (Some(p11), Some(p12))
             }
             Fq15Format::QtipL12 | Fq15Format::QtipWf | Fq15Format::QtipApex => {
-                let lut = fs::read(fq15_dir.join("qtip_lut256_f16.bin")).with_context(|| {
-                    format!("reading {}/qtip_lut256_f16.bin", fq15_dir.display())
-                })?;
-                ensure!(lut.len() == 256 * 4, "qtip_lut256_f16.bin size mismatch");
-                let p = allocs.alloc(gpu, lut.len())?;
-                gpu.copy_h2d(&lut, p)?;
-                (Some(p), None)
+                if shared_lut.is_some() {
+                    (None, None)
+                } else {
+                    let lut =
+                        fs::read(fq15_dir.join("qtip_lut256_f16.bin")).with_context(|| {
+                            format!("reading {}/qtip_lut256_f16.bin", fq15_dir.display())
+                        })?;
+                    ensure!(lut.len() == 256 * 4, "qtip_lut256_f16.bin size mismatch");
+                    let p = allocs.alloc(gpu, lut.len())?;
+                    gpu.copy_h2d(&lut, p)?;
+                    (Some(p), None)
+                }
             }
             Fq15Format::Base3Sign1b => (None, None),
         };
@@ -1315,18 +1422,23 @@ impl Fq15RoutedMoe {
         let x_rot_dev = zalloc(max_t * hidden * 4)?;
         let h_buf_dev = zalloc(max_t * TOP_K * inter * 4)?;
         let qtip_turbo = if format.is_qtip() {
-            let lut256_dev = codebook_e811.context("missing QTIP lut256 codebook")?;
-            let build_lut =
-                gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_build_lut4096_f16x2_sm121")?;
-            let lut4096_dev = zalloc(4096 * 4)?;
-            let init_stream = gpu.default_stream();
-            KernelLaunch::new(gpu, build_lut)
-                .grid([16, 1, 1])
-                .block([256, 1, 1])
-                .arg_ptr(lut256_dev)
-                .arg_ptr(lut4096_dev)
-                .launch(init_stream)?;
-            gpu.synchronize(init_stream)?;
+            let (lut4096_dev, kept_shared_lut) = if let Some(sl) = shared_lut {
+                (sl.lut4096_dev, Some(sl))
+            } else {
+                let lut256_dev = codebook_e811.context("missing QTIP lut256 codebook")?;
+                let build_lut =
+                    gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_build_lut4096_f16x2_sm121")?;
+                let lut4096_dev = zalloc(4096 * 4)?;
+                let init_stream = gpu.default_stream();
+                KernelLaunch::new(gpu, build_lut)
+                    .grid([16, 1, 1])
+                    .block([256, 1, 1])
+                    .arg_ptr(lut256_dev)
+                    .arg_ptr(lut4096_dev)
+                    .launch(init_stream)?;
+                gpu.synchronize(init_stream)?;
+                (lut4096_dev, None)
+            };
 
             let load_rate = |prefix: &str| -> Result<QtipRateKernels> {
                 Ok(QtipRateKernels {
@@ -1401,6 +1513,7 @@ impl Fq15RoutedMoe {
             };
             Some(QtipTurbo {
                 lut4096_dev,
+                _shared_lut: kept_shared_lut,
                 sum_down_f32: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_sum_down_f32_to_bf16_sm121")?,
                 build_tiles_16: gpu
                     .kernel(FQ15_TERNARY_MODULE, "fq15_build_tc_tiles_bm16_sm121")?,
@@ -2341,7 +2454,6 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12 | Fq15Format::QtipWf,
                 LayerStorage::NvmeFile { file },
             ) => {
-                let cb = self.codebook_e811.context("missing e8 codebook")?;
                 gpu.synchronize(ops.stream)?;
                 let n_picks = t * TOP_K;
                 let mut idx_raw = vec![0u8; n_picks * 4];
@@ -2442,6 +2554,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                         .arg_i32(1)
                         .launch(ops.stream)?;
                 } else {
+                    let cb = self.codebook_e811.context("missing e8 codebook")?;
                     KernelLaunch::new(gpu, self.gate_up_e811.context("missing gate_up_e8")?)
                         .grid([(self.inter as u32).div_ceil(8), n_picks as u32, 1])
                         .block([256, 1, 1])
@@ -2547,24 +2660,27 @@ impl V41RoutedMoe for Fq15RoutedMoe {
 mod tests {
     use super::*;
 
-    fn build_synthetic_qtipa_header(
+    fn build_synthetic_qtipa_header_for_experts(
+        num_experts: usize,
         flags: u32,
         payload_offset: u64,
         absolute_offsets: bool,
     ) -> (Vec<u8>, u64) {
         let hidden = 5120usize;
         let inter = 2304usize;
-        let mut hdr = vec![0u8; QTIPA_HEADER_BYTES];
+        let hdr_bytes = qtipa_header_bytes(num_experts);
+        let meta_base = 32 + (num_experts + 1) * 8;
+        let mut hdr = vec![0u8; hdr_bytes];
         hdr[0..8].copy_from_slice(QTIPA_MAGIC);
         hdr[8..12].copy_from_slice(&flags.to_le_bytes());
-        hdr[12..16].copy_from_slice(&(ROUTER_EXPERTS as u32).to_le_bytes());
+        hdr[12..16].copy_from_slice(&(num_experts as u32).to_le_bytes());
         hdr[16..20].copy_from_slice(&(hidden as u32).to_le_bytes());
         hdr[20..24].copy_from_slice(&(inter as u32).to_le_bytes());
         hdr[24..32].copy_from_slice(&payload_offset.to_le_bytes());
 
         let base = if absolute_offsets { payload_offset } else { 0 };
         let mut rel = 0u64;
-        for eid in 0..ROUTER_EXPERTS {
+        for eid in 0..num_experts {
             let b_gu = 2u8 + (eid % 6) as u8;
             let b_dn = 2u8 + ((eid * 3 + 1) % 6) as u8;
             let w2_off = (2 * apex_mat_bytes(inter, hidden, b_gu)) as u32;
@@ -2577,13 +2693,72 @@ mod tests {
                 flags: 0,
                 w2_off,
             };
-            let meta_pos = 3112 + eid * 8;
+            let meta_pos = meta_base + eid * 8;
             hdr[meta_pos..meta_pos + 8].copy_from_slice(&meta.to_le_bytes());
             rel += exp_sz;
         }
-        let end_pos = 32 + ROUTER_EXPERTS * 8;
+        let end_pos = 32 + num_experts * 8;
         hdr[end_pos..end_pos + 8].copy_from_slice(&(base + rel).to_le_bytes());
         (hdr, payload_offset + rel)
+    }
+
+    fn build_synthetic_qtipa_header(
+        flags: u32,
+        payload_offset: u64,
+        absolute_offsets: bool,
+    ) -> (Vec<u8>, u64) {
+        build_synthetic_qtipa_header_for_experts(
+            ROUTER_EXPERTS,
+            flags,
+            payload_offset,
+            absolute_offsets,
+        )
+    }
+
+    #[test]
+    fn qtipa_header_bytes_matches_backbone_and_mtp_layouts() {
+        assert_eq!(qtipa_header_bytes(384), 6192);
+        assert_eq!(qtipa_header_bytes(128), 2096);
+    }
+
+    #[test]
+    fn qtipa_header_parses_128_expert_mtp_layout() {
+        let flags =
+            QTIPA_FLAG_HAS_SUH | QTIPA_FLAG_HAS_SVH | QTIPA_FLAG_VP_BAKED | QTIPA_FLAG_HAD_1024_256;
+        // 2096 header + 640 suh + 288 svh = 3024 (16B aligned).
+        let payload_offset = 3024u64;
+        let (hdr_rel, len_rel) =
+            build_synthetic_qtipa_header_for_experts(128, flags, payload_offset, false);
+        assert_eq!(hdr_rel.len(), 2096);
+        let parsed = parse_qtipa_header_for_experts(&hdr_rel, len_rel, 128, 5120, 2304)
+            .expect("128-expert MTP QTIPA001 header");
+        assert_eq!(parsed.flags, flags);
+        assert_eq!(parsed.payload_offset, 3024);
+        assert_eq!(parsed.rel_offsets.len(), 129);
+        assert_eq!(parsed.rel_offsets[0], 0);
+        assert_eq!(parsed.meta.len(), 128);
+        assert_eq!(parsed.meta[0].b_gu, 2);
+        assert_eq!(parsed.meta[5].b_gu, 7);
+        assert_eq!(parsed.meta[127].b_dn, 2 + ((127 * 3 + 1) % 6) as u8);
+
+        let (hdr_abs, len_abs) =
+            build_synthetic_qtipa_header_for_experts(128, flags, payload_offset, true);
+        let parsed_abs = parse_qtipa_header_for_experts(&hdr_abs, len_abs, 128, 5120, 2304)
+            .expect("128-expert absolute offsets");
+        assert_eq!(parsed_abs.rel_offsets, parsed.rel_offsets);
+        assert_eq!(parsed_abs.meta, parsed.meta);
+        assert_eq!(parsed_abs.payload_bytes, parsed.payload_bytes);
+
+        // Rejects mismatched expert count (384 header passed to 128-expert parser).
+        let (hdr384, len384) = build_synthetic_qtipa_header(flags, 7120, false);
+        assert!(parse_qtipa_header_for_experts(&hdr384, len384, 128, 5120, 2304).is_err());
+
+        // Rejects payload_offset < 2096 + 640 + 288 = 3024.
+        let (hdr_short_off, len_short_off) =
+            build_synthetic_qtipa_header_for_experts(128, flags, 3008, false);
+        assert!(
+            parse_qtipa_header_for_experts(&hdr_short_off, len_short_off, 128, 5120, 2304).is_err()
+        );
     }
 
     #[test]

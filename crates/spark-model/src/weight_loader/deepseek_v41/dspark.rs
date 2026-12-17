@@ -111,6 +111,18 @@ impl Dspark {
         limit: f32,
         route_scale: f32,
     ) -> Result<Self> {
+        Self::new_with_apex(shared, fwd, store, None, None, limit, route_scale)
+    }
+
+    pub(crate) fn new_with_apex(
+        shared: &SharedGpu,
+        fwd: &V41Forward,
+        store: Option<&spark_runtime::weights::WeightStore>,
+        mtp_apex_dir: Option<&std::path::Path>,
+        shared_lut: Option<std::sync::Arc<super::fq15_moe::SharedQtipLut>>,
+        limit: f32,
+        route_scale: f32,
+    ) -> Result<Self> {
         let gpu: &dyn GpuBackend = shared.as_ref();
         let w = fwd
             .dspark
@@ -132,7 +144,15 @@ impl Dspark {
             argmax_rows: k(DSPARK_MODULE, "dsv41_argmax_rows_bf16")?,
             accept: k(DSPARK_MODULE, "dsv41_dspark_accept")?,
         };
-        let moe = MtpMoeDecode::new_with_store(shared, w, store, limit, route_scale)?;
+        let moe = MtpMoeDecode::new_with_options(
+            shared,
+            w,
+            store,
+            mtp_apex_dir,
+            shared_lut,
+            limit,
+            route_scale,
+        )?;
         let bw = w
             .blocks
             .iter()

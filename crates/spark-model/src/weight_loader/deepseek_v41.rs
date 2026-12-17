@@ -56,6 +56,8 @@ pub mod routing;
 pub mod seams;
 mod v4_dense_compat;
 
+use std::path::{Path, PathBuf};
+
 use anyhow::{Result, bail};
 use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::GpuBackend;
@@ -82,6 +84,18 @@ pub fn v41_key(prefix: &str, suffix: &str) -> String {
     }
 }
 
+fn skip_tensor_for_serving_inner(
+    name: &str,
+    dspark_on: bool,
+    skip_vision: bool,
+    skip_mtp_experts: bool,
+) -> bool {
+    name.contains(".engram.embed.")
+        || (name.starts_with("mtp.") && !dspark_on)
+        || (skip_mtp_experts && is_mtp_routed_expert_tensor(name))
+        || (skip_vision && (name.starts_with("vision.") || name.starts_with("aligner.")))
+}
+
 /// Tensors the SERVING weight store must never load for DeepSeek-V4.1.
 ///
 /// - `layers.{1,14}.engram.embed.*`: two ~95 GB tables. They cannot fit next to the expert
@@ -92,10 +106,50 @@ pub fn v41_key(prefix: &str, suffix: &str) -> String {
 ///   speculation is off.
 /// - `vision.*` / `aligner.*`: skipped when `ATLAS_DSV41_SKIP_VISION=1` (~1.95 GiB UMA saved for
 ///   text-only single-Spark serving).
+#[must_use]
 pub fn skip_tensor_for_serving(name: &str) -> bool {
-    name.contains(".engram.embed.")
-        || (name.starts_with("mtp.") && !dspark_enabled())
-        || (skip_vision_enabled() && (name.starts_with("vision.") || name.starts_with("aligner.")))
+    skip_tensor_for_serving_with_mtp_apex(name, false)
+}
+
+/// Serving weight-store skip predicate for DeepSeek-V4.1, additionally skipping native FP4
+/// `mtp.*.ffn.experts.*` tensors when `skip_mtp_experts` is set (`MTP-QTIP-APEX` active).
+#[must_use]
+pub fn skip_tensor_for_serving_with_mtp_apex(name: &str, skip_mtp_experts: bool) -> bool {
+    skip_tensor_for_serving_inner(
+        name,
+        dspark_enabled(),
+        skip_vision_enabled(),
+        skip_mtp_experts,
+    )
+}
+
+/// Whether `name` is a native FP4 routed expert tensor under `mtp.{0,1,2}.ffn.experts.*`.
+///
+/// Excludes `mtp.*.ffn.shared_experts.*`, router weights/biases, attention, and backbone experts.
+#[must_use]
+pub fn is_mtp_routed_expert_tensor(name: &str) -> bool {
+    name.starts_with("mtp.") && name.contains(".ffn.experts.")
+}
+
+/// `ATLAS_DSV41_MTP_QTIP_APEX=0`: disable the pre-packed `MTP-QTIP-APEX` drafter pack even when
+/// `<model_dir>/fq15-k384/mtp/manifest.json` is present.
+pub const MTP_QTIP_APEX_ENV: &str = "ATLAS_DSV41_MTP_QTIP_APEX";
+
+/// Directory holding pre-packed `MTP-QTIP-APEX` DSpark routed experts (`<model_dir>/fq15-k384/mtp`).
+#[must_use]
+pub fn mtp_qtip_apex_dir(model_dir: &Path) -> PathBuf {
+    model_dir.join(fq15_moe::FQ15_PACK_SUBDIR).join("mtp")
+}
+
+fn has_mtp_qtip_apex_with_env(model_dir: &Path, env_val: Option<&str>) -> bool {
+    env_val != Some("0") && mtp_qtip_apex_dir(model_dir).join("manifest.json").is_file()
+}
+
+/// Whether a pre-packed `MTP-QTIP-APEX` pack exists under `model_dir` and is not disabled via
+/// `ATLAS_DSV41_MTP_QTIP_APEX=0`.
+#[must_use]
+pub fn has_mtp_qtip_apex(model_dir: &Path) -> bool {
+    has_mtp_qtip_apex_with_env(model_dir, std::env::var(MTP_QTIP_APEX_ENV).ok().as_deref())
 }
 
 /// `ATLAS_DSV41_DSPARK=1`: load the DSpark drafter (speculation stays OFF by default until its
@@ -344,5 +398,96 @@ mod tests {
             !message.contains("cannot yet make the pack resident"),
             "the message is stale: residency landed. {message}"
         );
+    }
+
+    #[test]
+    fn mtp_qtip_apex_dir_and_manifest_detection() {
+        let base = Path::new("/tmp/dsv41-model");
+        assert_eq!(
+            mtp_qtip_apex_dir(base),
+            PathBuf::from("/tmp/dsv41-model/fq15-k384/mtp")
+        );
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "atlas_dsv41_mtp_apex_test_{}_{}",
+            std::process::id(),
+            uniq
+        ));
+        let mtp_dir = mtp_qtip_apex_dir(&tmp);
+        std::fs::create_dir_all(&mtp_dir).expect("create temp mtp dir");
+        assert!(!has_mtp_qtip_apex_with_env(&tmp, None));
+
+        std::fs::write(mtp_dir.join("manifest.json"), "{}").expect("write manifest");
+        assert!(has_mtp_qtip_apex_with_env(&tmp, None));
+        assert!(has_mtp_qtip_apex_with_env(&tmp, Some("1")));
+        assert!(!has_mtp_qtip_apex_with_env(&tmp, Some("0")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skip_tensor_for_serving_with_mtp_apex_skips_only_mtp_routed_experts() {
+        for routed in [
+            "mtp.0.ffn.experts.0.w1.weight",
+            "mtp.0.ffn.experts.0.w1.scale",
+            "mtp.1.ffn.experts.63.w2.weight",
+            "mtp.2.ffn.experts.127.w3.scale",
+        ] {
+            assert!(is_mtp_routed_expert_tensor(routed), "{routed}");
+            assert!(
+                skip_tensor_for_serving_with_mtp_apex(routed, true),
+                "{routed}"
+            );
+            assert!(
+                skip_tensor_for_serving_inner(routed, true, false, true),
+                "{routed}"
+            );
+            assert!(
+                !skip_tensor_for_serving_inner(routed, true, false, false),
+                "{routed}"
+            );
+        }
+
+        for kept_when_dspark_on in [
+            "mtp.0.attn.wq_a.weight",
+            "mtp.0.ffn.shared_experts.w1.weight",
+            "mtp.0.ffn.gate.weight",
+            "mtp.0.ffn.gate.bias",
+            "mtp.0.hc_attn_fn",
+            "mtp.0.main_proj.weight",
+            "mtp.2.norm.weight",
+            "mtp.2.markov_head.head.weight",
+            "mtp.2.confidence_head.proj.weight",
+            "layers.0.ffn.experts.0.w1.weight",
+            "embed.weight",
+        ] {
+            assert!(
+                !is_mtp_routed_expert_tensor(kept_when_dspark_on),
+                "{kept_when_dspark_on}"
+            );
+            assert!(
+                !skip_tensor_for_serving_inner(kept_when_dspark_on, true, false, true),
+                "{kept_when_dspark_on}"
+            );
+        }
+
+        // Engram tables are always skipped regardless of MTP APEX setting.
+        assert!(skip_tensor_for_serving_with_mtp_apex(
+            "layers.1.engram.embed.weight",
+            false
+        ));
+        assert!(skip_tensor_for_serving_with_mtp_apex(
+            "layers.14.engram.embed.weight",
+            true
+        ));
+        // Backbone non-engram tensors are never skipped.
+        assert!(!skip_tensor_for_serving_with_mtp_apex(
+            "layers.0.attn.wq_a.weight",
+            true
+        ));
     }
 }

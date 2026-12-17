@@ -72,6 +72,7 @@ fn build_lanes(
     model_dir: &std::path::Path,
     max_seq: usize,
     max_chunk: usize,
+    shared_lut: Option<std::sync::Arc<crate::weight_loader::deepseek_v41::fq15_moe::SharedQtipLut>>,
 ) -> Result<V41Lanes> {
     use crate::layers::deepseek_v41_attn::core::Dsv41SparseCore;
     use crate::weight_loader::deepseek_v41::cb3_arena::{Cb3ExpertArena, resolve_packed_keep};
@@ -98,7 +99,7 @@ fn build_lanes(
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let moe = Fq15RoutedMoe::load(
+        let moe = Fq15RoutedMoe::load_with_shared_lut(
             shared.clone(),
             config,
             &fq15_dir,
@@ -106,6 +107,7 @@ fn build_lanes(
             max_chunk,
             MOE_SWIGLU_LIMIT,
             MOE_ROUTE_SCALE,
+            shared_lut,
         )?;
         let graph_compatible = moe.is_graph_compatible();
         return Ok(V41Lanes {
@@ -316,31 +318,72 @@ impl Dsv41Model {
             model_dir,
             threads,
         )?;
+        let mtp_apex_dir = if crate::weight_loader::deepseek_v41::dspark_enabled()
+            && crate::weight_loader::deepseek_v41::has_mtp_qtip_apex(model_dir)
+        {
+            Some(crate::weight_loader::deepseek_v41::mtp_qtip_apex_dir(
+                model_dir,
+            ))
+        } else {
+            None
+        };
         if crate::weight_loader::deepseek_v41::dspark_enabled() {
             // DSpark drafter (ATLAS_DSV41_DSPARK=1): its tensors are only in the store then.
             let bytes = crate::weight_loader::deepseek_v41::mtp::mtp_store_bytes(store);
+            let load_fp4_experts = mtp_apex_dir.is_none();
             fwd.dspark = Some(
-                crate::weight_loader::deepseek_v41::mtp::DsparkWeights::load(
+                crate::weight_loader::deepseek_v41::mtp::DsparkWeights::load_with_options(
                     store,
                     &dims,
                     config.vocab_size,
+                    load_fp4_experts,
                 )?,
             );
             fwd.enable_dspark_seed(gpu)?;
             tracing::info!(
-                "DeepSeek-V4.1 DSpark drafter loaded: {:.2} GB of mtp.* in the store (+ seed buffer)",
-                bytes as f64 / 1e9
+                "DeepSeek-V4.1 DSpark drafter loaded: {:.2} GB of mtp.* in the store (+ seed buffer{})",
+                bytes as f64 / 1e9,
+                if load_fp4_experts {
+                    ""
+                } else {
+                    ", MTP-QTIP-APEX routed experts"
+                }
             );
         }
         fwd.own_allocations(shared.clone());
         fwd.vision = load_vision(store, model_dir, dims.hidden, &shared)?;
-        // Build DSpark BEFORE MoE lanes so ATLAS_DSV41_MTP_Q2=1 compresses mtp.0..2 and
-        // reclaims 6.72 GiB of native FP4 experts before Fq15RoutedMoe sizes its UMA budget.
+        // Build shared 16 KB QTIP LUT4096 once when either backbone or MTP-QTIP-APEX needs it.
+        let fq15_dir =
+            model_dir.join(crate::weight_loader::deepseek_v41::fq15_moe::FQ15_PACK_SUBDIR);
+        let backbone_lut = fq15_dir.join("qtip_lut256_f16.bin");
+        let backbone_uses_qtip_lut = custom_moe.is_none()
+            && fq15_dir.join("manifest.json").is_file()
+            && backbone_lut.is_file();
+        let shared_lut = if mtp_apex_dir.is_some() || backbone_uses_qtip_lut {
+            let lut_path = if backbone_lut.is_file() {
+                backbone_lut
+            } else if let Some(dir) = mtp_apex_dir.as_deref() {
+                dir.join("qtip_lut256_f16.bin")
+            } else {
+                backbone_lut
+            };
+            Some(
+                crate::weight_loader::deepseek_v41::fq15_moe::load_shared_qtip_lut(
+                    &shared, &lut_path,
+                )?,
+            )
+        } else {
+            None
+        };
+        // Build DSpark BEFORE MoE lanes so MTP-QTIP-APEX (or ATLAS_DSV41_MTP_Q2=1 FP4 reclamation)
+        // settles UMA footprint before Fq15RoutedMoe sizes its UMA headroom budget.
         let dspark = if fwd.dspark.is_some() {
-            Some(Mutex::new(Dspark::new_with_store(
+            Some(Mutex::new(Dspark::new_with_apex(
                 &shared,
                 &fwd,
                 Some(store),
+                mtp_apex_dir.as_deref(),
+                shared_lut.clone(),
                 MOE_SWIGLU_LIMIT,
                 MOE_ROUTE_SCALE,
             )?))
@@ -366,6 +409,7 @@ impl Dsv41Model {
         } else {
             build_lanes(
                 store, config, gpu, kernels, &shared, &fwd, model_dir, max_seq, max_chunk,
+                shared_lut,
             )?
         };
         // Whole-step CUDA graphs for Decode/Verify passes, segmented around the engram gathers

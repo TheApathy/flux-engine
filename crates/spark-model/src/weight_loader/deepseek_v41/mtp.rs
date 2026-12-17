@@ -133,20 +133,41 @@ pub struct DsparkWeights {
 impl DsparkWeights {
     /// Every name resolves against the store with an exact dtype and shape, or this fails.
     pub fn load(store: &WeightStore, dims: &V41Dims, vocab: usize) -> Result<Self> {
+        Self::load_with_options(store, dims, vocab, true)
+    }
+
+    /// Loads the three `mtp.{0,1,2}` blocks and seed/head tensors from `store`.
+    ///
+    /// When `load_fp4_experts` is `false` (pre-packed `MTP-QTIP-APEX` routed experts replace the
+    /// native FP4 tensors), [`MtpBlock::experts`] is left empty while attention, shared expert,
+    /// router, hyper-connections, and head tensors are still validated and loaded.
+    ///
+    /// # Errors
+    /// Returns an error if any required tensor is missing or has an unexpected dtype or shape.
+    pub fn load_with_options(
+        store: &WeightStore,
+        dims: &V41Dims,
+        vocab: usize,
+        load_fp4_experts: bool,
+    ) -> Result<Self> {
         let (d, inter) = (dims.hidden, dims.moe_inter);
         let blocks = (0..MTP_BLOCKS)
             .map(|k| {
                 let p = format!("mtp.{k}");
-                let experts = (0..MTP_EXPERTS)
-                    .map(|e| {
-                        let ep = format!("{p}.ffn.experts.{e}");
-                        Ok(MtpExpert {
-                            w1: Fp4Linear::load(store, &format!("{ep}.w1"), inter, d)?,
-                            w2: Fp4Linear::load(store, &format!("{ep}.w2"), d, inter)?,
-                            w3: Fp4Linear::load(store, &format!("{ep}.w3"), inter, d)?,
+                let experts = if load_fp4_experts {
+                    (0..MTP_EXPERTS)
+                        .map(|e| {
+                            let ep = format!("{p}.ffn.experts.{e}");
+                            Ok(MtpExpert {
+                                w1: Fp4Linear::load(store, &format!("{ep}.w1"), inter, d)?,
+                                w2: Fp4Linear::load(store, &format!("{ep}.w2"), d, inter)?,
+                                w3: Fp4Linear::load(store, &format!("{ep}.w3"), inter, d)?,
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                        .collect::<Result<Vec<_>>>()?
+                } else {
+                    Vec::new()
+                };
                 Ok(MtpBlock {
                     k,
                     // The block index a main-layer-shaped consumer sees: n_layers + k, as the

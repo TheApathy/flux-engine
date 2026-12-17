@@ -251,17 +251,31 @@ pub(crate) fn is_ep_nonlocal_expert_tensor(name: &str, ep_start: usize, ep_end: 
     expert_idx < ep_start || expert_idx >= ep_end
 }
 
+/// Whether DeepSeek-V4.1's native FP4 `mtp.*.ffn.experts.*` tensors can be skipped at shard
+/// load because a pre-packed `MTP-QTIP-APEX` pack is present under `fq15-k384/mtp/`.
+pub(crate) fn skip_dsv41_mtp_experts(config: &ModelConfig, model_dir: &Path) -> bool {
+    if config.model_type != "deepseek_v41" {
+        return false;
+    }
+    let dsv41_dir = std::env::var_os("ATLAS_DSV41_MODEL_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| model_dir.to_path_buf());
+    spark_model::weight_loader::deepseek_v41::has_mtp_qtip_apex(&dsv41_dir)
+}
+
+#[cfg(test)]
 fn serving_skip(
     config: &ModelConfig,
     text_only: bool,
 ) -> Option<spark_runtime::weights::TensorSkipFn> {
-    serving_skip_with_options(config, text_only, false)
+    serving_skip_with_options(config, text_only, false, false)
 }
 
 fn serving_skip_with_options(
     config: &ModelConfig,
     text_only: bool,
     skip_unused_mtp: bool,
+    skip_dsv41_mtp_experts: bool,
 ) -> Option<spark_runtime::weights::TensorSkipFn> {
     let pp_skip = (config.pp_world_size > 1).then(|| {
         let (pp_start, pp_end) = config.pp_layer_range();
@@ -270,20 +284,16 @@ fn serving_skip_with_options(
     let ep_skip =
         (config.ep_world_size > 1 && config.num_experts > 0).then(|| config.local_expert_range());
     if config.model_type == "deepseek_v41" {
-        if pp_skip.is_some() || ep_skip.is_some() {
-            return Some(std::sync::Arc::new(move |name: &str| {
-                spark_model::weight_loader::deepseek_v41::skip_tensor_for_serving(name)
-                    || pp_skip.is_some_and(|(pp_start, pp_end, pp_rank)| {
-                        is_pp_nonlocal_tensor(name, pp_start, pp_end, pp_rank)
-                    })
-                    || ep_skip.is_some_and(|(ep_start, ep_end)| {
-                        is_ep_nonlocal_expert_tensor(name, ep_start, ep_end)
-                    })
-            }));
-        }
-        return Some(std::sync::Arc::new(
-            spark_model::weight_loader::deepseek_v41::skip_tensor_for_serving,
-        ));
+        return Some(std::sync::Arc::new(move |name: &str| {
+            spark_model::weight_loader::deepseek_v41::skip_tensor_for_serving_with_mtp_apex(
+                name,
+                skip_dsv41_mtp_experts,
+            ) || pp_skip.is_some_and(|(pp_start, pp_end, pp_rank)| {
+                is_pp_nonlocal_tensor(name, pp_start, pp_end, pp_rank)
+            }) || ep_skip.is_some_and(|(ep_start, ep_end)| {
+                is_ep_nonlocal_expert_tensor(name, ep_start, ep_end)
+            })
+        }));
     }
     let ple_table_prefix = if config.is_qwen4_exp() {
         config.ple_offload_manifest.as_ref().map(|_| {
@@ -1015,6 +1025,13 @@ pub(crate) fn load_weight_store(
     if skip_unused_mtp {
         tracing::info!("Skipping unused Qwen4 mtp.* tensors at shard load (--speculative is off)");
     }
+    let skip_dsv41_mtp = skip_dsv41_mtp_experts(config, model_dir);
+    if skip_dsv41_mtp && spark_model::weight_loader::deepseek_v41::dspark_enabled() {
+        tracing::info!(
+            "Skipping native FP4 DeepSeek-V4.1 mtp.*.ffn.experts.* tensors at shard load \
+             (MTP-QTIP-APEX pack present)"
+        );
+    }
     let store = if use_fast_load {
         #[cfg(unix)]
         {
@@ -1030,7 +1047,8 @@ pub(crate) fn load_weight_store(
             };
             loader.peak_memory_multiplier = mult;
             loader.construction_overhead_bytes = overhead.total();
-            loader.extra_skip = serving_skip_with_options(config, text_only, skip_unused_mtp);
+            loader.extra_skip =
+                serving_skip_with_options(config, text_only, skip_unused_mtp, skip_dsv41_mtp);
             loader.grouped_routed_originals = grouped_routed_originals;
             loader.grouped_routed_originals_eager = grouped_routed_originals_eager;
             loader
@@ -1052,7 +1070,8 @@ pub(crate) fn load_weight_store(
         };
         loader.peak_memory_multiplier = mult;
         loader.construction_overhead_bytes = overhead.total();
-        loader.extra_skip = serving_skip_with_options(config, text_only, skip_unused_mtp);
+        loader.extra_skip =
+            serving_skip_with_options(config, text_only, skip_unused_mtp, skip_dsv41_mtp);
         loader
             .load(model_dir, gpu, oom_reserve_bytes)
             .context("Failed to load model weights")?
@@ -1444,7 +1463,7 @@ mod text_only_tests {
 
     #[test]
     fn skip_unused_mtp_drops_only_mtp_tensors_on_qwen4() {
-        let skip = super::serving_skip_with_options(&flash_next(false), false, true)
+        let skip = super::serving_skip_with_options(&flash_next(false), false, true, false)
             .expect("skip_unused_mtp installs a skip on Qwen4");
         assert!(skip("mtp.layers.0.self_attn.q_proj.weight"));
         assert!(skip("mtp.layers.0.mlp.experts.511.down_proj.weight"));
@@ -1456,7 +1475,19 @@ mod text_only_tests {
         // Non-Qwen4 models ignore the Qwen4-specific unused-MTP skip flag.
         let mut other = ModelConfig::qwen3_next_80b_nvfp4();
         other.model_type = "qwen3_5".to_string();
-        assert!(super::serving_skip_with_options(&other, false, true).is_none());
+        assert!(super::serving_skip_with_options(&other, false, true, false).is_none());
+    }
+
+    #[test]
+    fn dsv41_mtp_apex_skips_native_fp4_mtp_experts() {
+        let mut dsv41 = ModelConfig::qwen3_next_80b_nvfp4();
+        dsv41.model_type = "deepseek_v41".to_string();
+        let skip = super::serving_skip_with_options(&dsv41, false, false, true)
+            .expect("deepseek_v41 installs a skip");
+        assert!(skip("mtp.0.ffn.experts.0.w1.weight"));
+        assert!(skip("mtp.2.ffn.experts.127.w3.scale"));
+        assert!(skip("layers.1.engram.embed.weight"));
+        assert!(!skip("layers.0.attn.wq_a.weight"));
     }
 
     #[test]
