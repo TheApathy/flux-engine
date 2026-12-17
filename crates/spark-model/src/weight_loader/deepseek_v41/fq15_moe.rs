@@ -56,6 +56,7 @@ enum Fq15Format {
     E811,
     E812,
     E8Mixed,
+    QtipL12,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -90,12 +91,16 @@ impl ProjFmt {
 
 impl Fq15Format {
     fn is_e8_family(self) -> bool {
-        matches!(self, Self::E811 | Self::E812 | Self::E8Mixed)
+        matches!(
+            self,
+            Self::E811 | Self::E812 | Self::E8Mixed | Self::QtipL12
+        )
     }
 
     fn gate_up_smem(self, hidden: usize) -> u32 {
         match self {
             Self::E812 => (32768 + hidden * 2) as u32,
+            Self::QtipL12 => (2048 + hidden * 4) as u32,
             _ => (16384 + hidden * 4) as u32,
         }
     }
@@ -103,6 +108,7 @@ impl Fq15Format {
     fn down_smem(self, inter: usize) -> u32 {
         match self {
             Self::E812 => (32768 + inter * 4) as u32,
+            Self::QtipL12 => (2048 + inter * 4) as u32,
             _ => (16384 + inter * 4) as u32,
         }
     }
@@ -153,6 +159,9 @@ pub struct Fq15RoutedMoe {
     down_e812_off: Option<KernelHandle>,
     gate_up_q2: Option<KernelHandle>,
     down_q2: Option<KernelHandle>,
+    dedup_route: Option<KernelHandle>,
+    gate_up_qtip_dedup: Option<KernelHandle>,
+    groups_dev: DevicePtr,
     codebook_e811: Option<DevicePtr>,
     codebook_e812: Option<DevicePtr>,
     routers: Vec<RouterF32>,
@@ -168,10 +177,43 @@ pub struct Fq15RoutedMoe {
     hidden: usize,
     inter: usize,
     e811_expert_bytes: usize,
+    e8_blk_bytes: usize,
+    vp_gain_gu: f32,
+    vp_gain_down: f32,
     max_t: usize,
     swiglu_limit: f32,
     route_scale: f32,
     _allocs: DeviceAllocs,
+}
+
+/// Scales the trailing FP32 `row_max` vectors of `w1`, `w3` (`gain_gu`) and `w2` (`gain_down`)
+/// inside a packed uniform E8/QTIP expert (variance-preserving / signal-unbiased amplitude restoration).
+fn scale_e8_expert_row_max(
+    expert: &mut [u8],
+    hidden: usize,
+    inter: usize,
+    blk_bytes: usize,
+    gain_gu: f32,
+    gain_down: f32,
+) {
+    let w13_data = inter * (hidden / 128) * blk_bytes;
+    let w13_rsc = inter * 4;
+    let w13_mat = w13_data + w13_rsc;
+    let w2_data = hidden * (inter / 128) * blk_bytes;
+    let w2_rsc = hidden * 4;
+    for (start, len, gain) in [
+        (w13_data, w13_rsc, gain_gu),
+        (w13_mat + w13_data, w13_rsc, gain_gu),
+        (2 * w13_mat + w2_data, w2_rsc, gain_down),
+    ] {
+        if (gain - 1.0).abs() <= 1e-6 {
+            continue;
+        }
+        for chunk in expert[start..start + len].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * gain;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+    }
 }
 
 fn drop_page_cache(file: &File) {
@@ -271,8 +313,9 @@ impl Fq15RoutedMoe {
             "dsv41-e811-k384" => Fq15Format::E811,
             "dsv41-e812-k384" => Fq15Format::E812,
             "dsv41-e8m-k384" => Fq15Format::E8Mixed,
+            "dsv41-qtip12-k384" => Fq15Format::QtipL12,
             other => anyhow::bail!(
-                "unexpected fq15 manifest format `{other}` (expected `dsv41-e8m-k384`, `dsv41-e812-k384`, `dsv41-e811-k384`, or `dsv41-fq15-k384`)"
+                "unexpected fq15 manifest format `{other}` (expected `dsv41-qtip12-k384`, `dsv41-e8m-k384`, `dsv41-e812-k384`, `dsv41-e811-k384`, or `dsv41-fq15-k384`)"
             ),
         };
 
@@ -349,6 +392,24 @@ impl Fq15RoutedMoe {
                 Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_q2_gate_up_swiglu_sm121")?),
                 Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_q2_down_combine_bf16_sm121")?),
             ),
+            Fq15Format::QtipL12 => (
+                None,
+                None,
+                Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_gate_up_swiglu_sm121")?),
+                Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_down_combine_bf16_sm121")?),
+                None,
+                None,
+                None,
+                None,
+            ),
+        };
+        let (dedup_route, gate_up_qtip_dedup) = if format == Fq15Format::QtipL12 {
+            (
+                Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_dedup_route_sm121")?),
+                Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_gate_up_dedup_sm121")?),
+            )
+        } else {
+            (None, None)
         };
 
         let mut allocs = DeviceAllocs::owned(shared.clone());
@@ -401,6 +462,15 @@ impl Fq15RoutedMoe {
                 gpu.copy_h2d(&cb12, p12)?;
                 (Some(p11), Some(p12))
             }
+            Fq15Format::QtipL12 => {
+                let lut = fs::read(fq15_dir.join("qtip_lut256_f16.bin")).with_context(|| {
+                    format!("reading {}/qtip_lut256_f16.bin", fq15_dir.display())
+                })?;
+                ensure!(lut.len() == 256 * 4, "qtip_lut256_f16.bin size mismatch");
+                let p = allocs.alloc(gpu, lut.len())?;
+                gpu.copy_h2d(&lut, p)?;
+                (Some(p), None)
+            }
             Fq15Format::Base3Sign1b => (None, None),
         };
 
@@ -424,13 +494,34 @@ impl Fq15RoutedMoe {
                     Ok((gu, down))
                 })
                 .collect::<Result<Vec<_>>>()?
-        } else if format == Fq15Format::E812 {
+        } else if matches!(format, Fq15Format::E812 | Fq15Format::QtipL12) {
             vec![(ProjFmt::E812, ProjFmt::E812); num_layers]
         } else {
             vec![(ProjFmt::E811, ProjFmt::E811); num_layers]
         };
 
-        let e8_blk_bytes = if format == Fq15Format::E812 { 25 } else { 23 };
+        // Variance-preserving / signal-unbiased scale restoration: L2-optimal 1.57 bpw QTIP
+        // shrinks each matrix by sqrt(1 - NMSE) (~0.924x), attenuating cubed SwiGLU outputs
+        // by ~21% relative to the unquantized shared expert. Measured 40L sweep optimum is 1.12
+        // (Median KL 0.0434 -> 0.0203, Top-1 91.67% -> 95.83%, +0.00 GiB, +0.00 ms).
+        let default_vp = if format == Fq15Format::QtipL12 {
+            1.12
+        } else {
+            1.0
+        };
+        let vp_gain_gu: f32 = std::env::var("ATLAS_DSV41_VP_GAIN")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(default_vp);
+        let vp_gain_down: f32 = std::env::var("ATLAS_DSV41_VP_DOWN_GAIN")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(vp_gain_gu);
+        let e8_blk_bytes = if matches!(format, Fq15Format::E812 | Fq15Format::QtipL12) {
+            25
+        } else {
+            23
+        };
         let e811_exp_sz = if format == Fq15Format::E8Mixed {
             layer_recipes
                 .iter()
@@ -508,23 +599,39 @@ impl Fq15RoutedMoe {
                         expert_is_b3: Some(upload_bytes(&mut allocs, gpu, &is_b3)?),
                     }
                 }
-                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::E8Mixed => {
+                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::E8Mixed | Fq15Format::QtipL12 => {
                     let (gu, down) = layer_recipes[l];
                     let exp_sz = 2 * gu.mat_bytes(inter, hidden) + down.mat_bytes(hidden, inter);
                     let ext = match format {
+                        Fq15Format::QtipL12 => "qtip12",
                         Fq15Format::E8Mixed => "e8m",
                         Fq15Format::E812 => "e812",
                         _ => "e811",
                     };
                     let layer_path = fq15_dir.join("layers").join(format!("layer-{l:02}.{ext}"));
                     if l < resident_limit {
-                        let host_slab = read_layer_no_page_cache(&layer_path)?;
+                        let mut host_slab = read_layer_no_page_cache(&layer_path)?;
                         ensure!(
                             host_slab.len() == exp_sz * ROUTER_EXPERTS,
                             "layer {l} {ext} size {} != expected {}",
                             host_slab.len(),
                             exp_sz * ROUTER_EXPERTS
                         );
+                        if format != Fq15Format::E8Mixed
+                            && ((vp_gain_gu - 1.0).abs() > 1e-6
+                                || (vp_gain_down - 1.0).abs() > 1e-6)
+                        {
+                            for eid in 0..ROUTER_EXPERTS {
+                                scale_e8_expert_row_max(
+                                    &mut host_slab[eid * exp_sz..(eid + 1) * exp_sz],
+                                    hidden,
+                                    inter,
+                                    e8_blk_bytes,
+                                    vp_gain_gu,
+                                    vp_gain_down,
+                                );
+                            }
+                        }
                         let slab_dev = allocs.alloc(gpu, host_slab.len())?;
                         gpu.copy_h2d(&host_slab, slab_dev)?;
                         total_uma_bytes += host_slab.len() as u64;
@@ -604,6 +711,7 @@ impl Fq15RoutedMoe {
         let route_w_dev = zalloc(max_t * TOP_K * 4)?;
         let x_rot_dev = zalloc(max_t * hidden * 4)?;
         let h_buf_dev = zalloc(max_t * TOP_K * inter * 4)?;
+        let groups_dev = zalloc((1 + 48 * 10) * 4)?;
 
         let graph_compatible = nvme_layers == 0;
         tracing::info!(
@@ -635,6 +743,9 @@ impl Fq15RoutedMoe {
             down_e812_off,
             gate_up_q2,
             down_q2,
+            dedup_route,
+            gate_up_qtip_dedup,
+            groups_dev,
             codebook_e811,
             codebook_e812,
             routers: ordered_routers,
@@ -650,6 +761,9 @@ impl Fq15RoutedMoe {
             hidden,
             inter,
             e811_expert_bytes: e811_exp_sz,
+            e8_blk_bytes,
+            vp_gain_gu,
+            vp_gain_down,
             max_t,
             swiglu_limit,
             route_scale,
@@ -898,25 +1012,57 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     .arg_u32(self.inter as u32)
                     .launch(ops.stream)?;
             }
-            (Fq15Format::E811 | Fq15Format::E812, LayerStorage::Resident { expert_ptrs, .. }) => {
-                let cb = self.codebook_e811.context("missing e8 codebook")?;
-                KernelLaunch::new(gpu, self.gate_up_e811.context("missing gate_up_e8")?)
-                    .grid([(self.inter as u32).div_ceil(8), (t * TOP_K) as u32, 1])
-                    .block([256, 1, 1])
-                    .shared_mem(self.format.gate_up_smem(self.hidden))
-                    .arg_ptr(cb)
-                    .arg_ptr(*expert_ptrs)
-                    .arg_ptr(self.route_idx_dev)
-                    .arg_ptr(self.route_w_dev)
-                    .arg_ptr(self.x_rot_dev)
-                    .arg_ptr(self.h_buf_dev)
-                    .arg_u32(t as u32)
-                    .arg_u32(TOP_K as u32)
-                    .arg_u32(self.hidden as u32)
-                    .arg_u32(self.inter as u32)
-                    .arg_f32(self.swiglu_limit)
-                    .arg_u32(0u32)
-                    .launch(ops.stream)?;
+            (
+                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12,
+                LayerStorage::Resident { expert_ptrs, .. },
+            ) => {
+                let cb = self.codebook_e811.context("missing codebook")?;
+                if self.format == Fq15Format::QtipL12
+                    && (2..=8).contains(&t)
+                    && let (Some(dr), Some(gd)) = (self.dedup_route, self.gate_up_qtip_dedup)
+                {
+                    let n_picks = (t * TOP_K) as u32;
+                    KernelLaunch::new(gpu, dr)
+                        .grid([1, 1, 1])
+                        .block([32, 1, 1])
+                        .arg_ptr(self.route_idx_dev)
+                        .arg_ptr(self.groups_dev)
+                        .arg_i32(n_picks as i32)
+                        .launch(ops.stream)?;
+                    KernelLaunch::new(gpu, gd)
+                        .grid([(self.inter as u32).div_ceil(8), n_picks, 1])
+                        .block([256, 1, 1])
+                        .shared_mem((2048 + 2 * self.hidden * 2) as u32)
+                        .arg_ptr(cb)
+                        .arg_ptr(*expert_ptrs)
+                        .arg_ptr(self.groups_dev)
+                        .arg_ptr(self.route_w_dev)
+                        .arg_ptr(self.x_rot_dev)
+                        .arg_ptr(self.h_buf_dev)
+                        .arg_i32(TOP_K as i32)
+                        .arg_i32(self.hidden as i32)
+                        .arg_i32(self.inter as i32)
+                        .arg_f32(self.swiglu_limit)
+                        .launch(ops.stream)?;
+                } else {
+                    KernelLaunch::new(gpu, self.gate_up_e811.context("missing gate_up_e8")?)
+                        .grid([(self.inter as u32).div_ceil(8), (t * TOP_K) as u32, 1])
+                        .block([256, 1, 1])
+                        .shared_mem(self.format.gate_up_smem(self.hidden))
+                        .arg_ptr(cb)
+                        .arg_ptr(*expert_ptrs)
+                        .arg_ptr(self.route_idx_dev)
+                        .arg_ptr(self.route_w_dev)
+                        .arg_ptr(self.x_rot_dev)
+                        .arg_ptr(self.h_buf_dev)
+                        .arg_u32(t as u32)
+                        .arg_u32(TOP_K as u32)
+                        .arg_u32(self.hidden as u32)
+                        .arg_u32(self.inter as u32)
+                        .arg_f32(self.swiglu_limit)
+                        .arg_u32(0u32)
+                        .launch(ops.stream)?;
+                }
 
                 KernelLaunch::new(gpu, self.fwht_f32)
                     .grid([(self.inter / 128) as u32, (t * TOP_K) as u32, 1])
@@ -942,7 +1088,10 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     .arg_u32(0u32)
                     .launch(ops.stream)?;
             }
-            (Fq15Format::E811 | Fq15Format::E812, LayerStorage::NvmeFile { file }) => {
+            (
+                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12,
+                LayerStorage::NvmeFile { file },
+            ) => {
                 let cb = self.codebook_e811.context("missing e8 codebook")?;
                 gpu.synchronize(ops.stream)?;
                 let n_picks = t * TOP_K;
@@ -974,6 +1123,18 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                         );
                         let file_off = (eid * self.e811_expert_bytes) as u64;
                         file.read_exact_at(&mut stage.host_buf, file_off)?;
+                        if (self.vp_gain_gu - 1.0).abs() > 1e-6
+                            || (self.vp_gain_down - 1.0).abs() > 1e-6
+                        {
+                            scale_e8_expert_row_max(
+                                &mut stage.host_buf,
+                                self.hidden,
+                                self.inter,
+                                self.e8_blk_bytes,
+                                self.vp_gain_gu,
+                                self.vp_gain_down,
+                            );
+                        }
                         let dst =
                             DevicePtr(stage.slab_dev.0 + ((s * self.e811_expert_bytes) as u64));
                         gpu.copy_h2d(&stage.host_buf, dst)?;

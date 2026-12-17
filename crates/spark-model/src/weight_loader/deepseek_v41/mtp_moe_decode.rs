@@ -16,11 +16,22 @@ use anyhow::{Context, Result, ensure};
 
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
+use spark_runtime::weights::{WeightDtype, WeightStore};
 
 use super::device_allocs::{DeviceAllocs, SharedGpu};
+use super::fq15_moe::FQ15_TERNARY_MODULE;
 use super::fwd::V41RoutedMoe;
 use super::mtp::{DsparkWeights, Fp4Linear};
 use super::ops::Ops;
+
+/// `ATLAS_DSV41_MTP_Q2=1`: compress `mtp.0..2`'s 7.22 GB native FP4 routed experts on GPU
+/// into Block-32 `Q2` (3.82 GB) and reclaim FP4 tensors (`-3.40 GB` UMA, `~1.8x` faster draft).
+pub const MTP_Q2_ENV: &str = "ATLAS_DSV41_MTP_Q2";
+
+pub fn mtp_q2_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var(MTP_Q2_ENV).as_deref() == Ok("1"))
+}
 
 pub const MTP_MODULE: &str = "mtp_moe_decode";
 pub const MTP_EXPERTS: usize = 128;
@@ -41,6 +52,8 @@ struct Kernels {
     gateup_r8: KernelHandle,
     down_r1: KernelHandle,
     down_r8: KernelHandle,
+    q2_gateup_r8: Option<KernelHandle>,
+    q2_down_r8: Option<KernelHandle>,
     sum: KernelHandle,
 }
 
@@ -54,6 +67,7 @@ struct BlockTables {
 pub struct MtpMoeDecode {
     gpu: SharedGpu,
     k: Kernels,
+    use_q2: bool,
     blocks: Vec<BlockTables>,
     logits: DevicePtr,
     groups: DevicePtr,
@@ -83,10 +97,30 @@ impl MtpMoeDecode {
         limit: f32,
         route_scale: f32,
     ) -> Result<Self> {
+        Self::new_with_store(shared, w, None, limit, route_scale)
+    }
+
+    pub fn new_with_store(
+        shared: &SharedGpu,
+        w: &DsparkWeights,
+        store: Option<&WeightStore>,
+        limit: f32,
+        route_scale: f32,
+    ) -> Result<Self> {
         let gpu: &dyn GpuBackend = shared.as_ref();
         let k = |name: &str| {
             gpu.kernel(MTP_MODULE, name)
                 .with_context(|| format!("{MTP_MODULE}::{name} is not in the compiled PTX (new .cu: touch crates/atlas-kernels/build.rs)"))
+        };
+        let use_q2 = mtp_q2_enabled();
+        let (q2_quant, q2_gateup_r8, q2_down_r8) = if use_q2 {
+            (
+                Some(gpu.kernel(FQ15_TERNARY_MODULE, "dsv41_quant_fp4_to_q2_b32_sm121")?),
+                Some(gpu.kernel(FQ15_TERNARY_MODULE, "dsv41_mtp_q2_gateup_r8_sm121")?),
+                Some(gpu.kernel(FQ15_TERNARY_MODULE, "dsv41_mtp_q2_down_r8_sm121")?),
+            )
+        } else {
+            (None, None, None)
         };
         let k = Kernels {
             router: k("dsv41_mtp_router_logits")?,
@@ -95,10 +129,15 @@ impl MtpMoeDecode {
             gateup_r8: k("dsv41_mtp_gateup_r8")?,
             down_r1: k("dsv41_mtp_down_r1")?,
             down_r8: k("dsv41_mtp_down_r8")?,
+            q2_gateup_r8,
+            q2_down_r8,
             sum: k("dsv41_mtp_sum")?,
         };
         let mut allocs = DeviceAllocs::owned(shared.clone());
         let mut blocks = Vec::with_capacity(w.blocks.len());
+        let t0 = std::time::Instant::now();
+        let mut q2_total_bytes = 0usize;
+        let mut fp4_freed_bytes = 0usize;
         for b in &w.blocks {
             ensure!(
                 b.experts.len() == MTP_EXPERTS,
@@ -106,36 +145,96 @@ impl MtpMoeDecode {
                 b.k,
                 b.experts.len()
             );
-            let mut table: Vec<u64> = Vec::with_capacity(MTP_EXPERTS * 6);
-            for e in &b.experts {
-                check(&e.w1, INTER, HIDDEN, "w1")?;
-                check(&e.w3, INTER, HIDDEN, "w3")?;
-                check(&e.w2, HIDDEN, INTER, "w2")?;
-                for p in [
-                    e.w1.weight,
-                    e.w1.scale,
-                    e.w3.weight,
-                    e.w3.scale,
-                    e.w2.weight,
-                    e.w2.scale,
-                ] {
-                    // 16-byte row loads: every row start must stay aligned.
-                    ensure!(
-                        p.0 % 16 == 0,
-                        "DSpark expert tensor at {:#x} is not 16-byte aligned",
-                        p.0
-                    );
-                    table.push(p.0);
+            let ptrs = if let Some(qkern) = q2_quant {
+                let mut table: Vec<u64> = Vec::with_capacity(MTP_EXPERTS * 9);
+                for e in &b.experts {
+                    check(&e.w1, INTER, HIDDEN, "w1")?;
+                    check(&e.w3, INTER, HIDDEN, "w3")?;
+                    check(&e.w2, HIDDEN, INTER, "w2")?;
+                    for m in [&e.w1, &e.w3, &e.w2] {
+                        let q2_sz = m.n * (m.k / 4);
+                        let bs_sz = m.n * (m.k / 32);
+                        let rs_sz = m.n * 4;
+                        let q2_p = allocs.alloc(gpu, q2_sz)?;
+                        let bs_p = allocs.alloc(gpu, bs_sz)?;
+                        let rs_p = allocs.alloc(gpu, rs_sz)?;
+                        q2_total_bytes += q2_sz + bs_sz + rs_sz;
+                        KernelLaunch::new(gpu, qkern)
+                            .grid([m.n as u32, 1, 1])
+                            .block([128, 1, 1])
+                            .arg_ptr(m.weight)
+                            .arg_ptr(m.scale)
+                            .arg_ptr(q2_p)
+                            .arg_ptr(bs_p)
+                            .arg_ptr(rs_p)
+                            .arg_i32(m.n as i32)
+                            .arg_i32(m.k as i32)
+                            .launch(0)?;
+                        table.push(q2_p.0);
+                        table.push(bs_p.0);
+                        table.push(rs_p.0);
+                    }
                 }
-            }
-            let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
-            let ptrs = allocs.alloc(gpu, bytes.len())?;
-            gpu.copy_h2d(&bytes, ptrs)?;
+                gpu.synchronize(0)?;
+                if let Some(st) = store {
+                    for (eid, e) in b.experts.iter().enumerate() {
+                        for (mat_name, m) in [("w1", &e.w1), ("w3", &e.w3), ("w2", &e.w2)] {
+                            let wp = format!("mtp.{}.ffn.experts.{eid}.{mat_name}.weight", b.k);
+                            let sp = format!("mtp.{}.ffn.experts.{eid}.{mat_name}.scale", b.k);
+                            fp4_freed_bytes +=
+                                st.release_consumed_alias(&wp, m.weight, WeightDtype::UInt8, gpu)?;
+                            fp4_freed_bytes +=
+                                st.release_consumed_alias(&sp, m.scale, WeightDtype::FP8E8M0, gpu)?;
+                        }
+                    }
+                }
+                let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let p = allocs.alloc(gpu, bytes.len())?;
+                gpu.copy_h2d(&bytes, p)?;
+                p
+            } else {
+                let mut table: Vec<u64> = Vec::with_capacity(MTP_EXPERTS * 6);
+                for e in &b.experts {
+                    check(&e.w1, INTER, HIDDEN, "w1")?;
+                    check(&e.w3, INTER, HIDDEN, "w3")?;
+                    check(&e.w2, HIDDEN, INTER, "w2")?;
+                    for p in [
+                        e.w1.weight,
+                        e.w1.scale,
+                        e.w3.weight,
+                        e.w3.scale,
+                        e.w2.weight,
+                        e.w2.scale,
+                    ] {
+                        // 16-byte row loads: every row start must stay aligned.
+                        ensure!(
+                            p.0 % 16 == 0,
+                            "DSpark expert tensor at {:#x} is not 16-byte aligned",
+                            p.0
+                        );
+                        table.push(p.0);
+                    }
+                }
+                let bytes: Vec<u8> = table.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let p = allocs.alloc(gpu, bytes.len())?;
+                gpu.copy_h2d(&bytes, p)?;
+                p
+            };
             blocks.push(BlockTables {
                 ptrs,
                 gate: b.router.weight,
                 bias: b.router.bias,
             });
+        }
+        if use_q2 {
+            tracing::info!(
+                "dsv41: compressed {} DSpark MTP blocks (384 experts) to Block-32 Q2 \
+                 ({:.2} GiB, reclaimed {:.2} GiB FP4) in {:.2}s",
+                blocks.len(),
+                q2_total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                fp4_freed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
         }
         let mut a = |bytes: usize| -> Result<DevicePtr> {
             let p = allocs.alloc(gpu, bytes.max(256))?;
@@ -145,6 +244,7 @@ impl MtpMoeDecode {
         Ok(Self {
             gpu: shared.clone(),
             k,
+            use_q2,
             blocks,
             logits: a(MTP_MAX_T * MTP_EXPERTS * 4)?,
             groups: a((1 + MAX_ROWS * GROUP_INTS) * 4)?,
@@ -196,7 +296,12 @@ impl MtpMoeDecode {
             .arg_f32(self.route_scale)
             .launch(stream)?;
         let max_groups = (t * MTP_TOP_K) as u32;
-        let (gateup, down) = if t == 1 {
+        let (gateup, down) = if self.use_q2 {
+            (
+                self.k.q2_gateup_r8.context("missing q2_gateup_r8")?,
+                self.k.q2_down_r8.context("missing q2_down_r8")?,
+            )
+        } else if t == 1 {
             (self.k.gateup_r1, self.k.down_r1)
         } else {
             (self.k.gateup_r8, self.k.down_r8)

@@ -101,6 +101,16 @@ pub struct Dspark {
 
 impl Dspark {
     pub fn new(shared: &SharedGpu, fwd: &V41Forward, limit: f32, route_scale: f32) -> Result<Self> {
+        Self::new_with_store(shared, fwd, None, limit, route_scale)
+    }
+
+    pub fn new_with_store(
+        shared: &SharedGpu,
+        fwd: &V41Forward,
+        store: Option<&spark_runtime::weights::WeightStore>,
+        limit: f32,
+        route_scale: f32,
+    ) -> Result<Self> {
         let gpu: &dyn GpuBackend = shared.as_ref();
         let w = fwd
             .dspark
@@ -122,7 +132,7 @@ impl Dspark {
             argmax_rows: k(DSPARK_MODULE, "dsv41_argmax_rows_bf16")?,
             accept: k(DSPARK_MODULE, "dsv41_dspark_accept")?,
         };
-        let moe = MtpMoeDecode::new(shared, w, limit, route_scale)?;
+        let moe = MtpMoeDecode::new_with_store(shared, w, store, limit, route_scale)?;
         let bw = w
             .blocks
             .iter()
@@ -333,7 +343,7 @@ impl Dspark {
         // Head: hc_pre -> mtp.2.norm -> LM head over the B rows.
         ops.hc_pre(s.h, s.pre_mix, s.x, B, d)?;
         ops.rmsnorm(s.x, w.head.norm, s.x, B, d, fwd.dims.norm_eps)?;
-        ops.linear_bf16_tiled(s.x, d, fwd.head, self.draft_logits, v, B, v, d)?;
+        ops.linear_head(s.x, fwd.head, fwd.head_fp8, self.draft_logits, B, v, d)?;
         // Markov chain: draft i+1 = argmax (or a sample at T > 0) of logits[i] + markov(ids[i]).
         for i in 0..B {
             KernelLaunch::new(gpu, self.k.markov)

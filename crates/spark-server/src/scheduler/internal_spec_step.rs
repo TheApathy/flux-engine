@@ -15,11 +15,14 @@ pub(super) fn internal_spec_eligible(
     model: &dyn Model,
     adaptive_sampling: bool,
 ) -> bool {
+    // `a.think_ended` is true on every non-thinking DeepSeek-V4.1 request (and after `</think>`
+    // on thinking requests). Allowing `think_ended` here is bit-exact because `step_internal_spec`
+    // rejects any `think_start_token` / `think_end_token` draft via `structural()` and hands the
+    // following row straight to `process_decode_logits`.
     fast_path_seq_eligible(a)
         && !adaptive_sampling
         && a.grammar_state.is_none()
         && !a.inside_thinking
-        && !a.think_ended
         && !a.think_just_ended
         && !a.force_end_thinking
         && !a.suppress_tool_call

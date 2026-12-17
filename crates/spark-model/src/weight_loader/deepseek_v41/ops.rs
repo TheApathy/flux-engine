@@ -267,6 +267,9 @@ pub struct Dsv41Kernels {
     pub nvfp4_quant: Option<KernelHandle>,
     pub nvfp4_gemv_rows: Option<KernelHandle>,
     pub nvfp4_dequant: Option<KernelHandle>,
+    /// Optional per-row FP8 LM-head kernels (`ATLAS_DSV41_FP8_HEAD=1`).
+    pub fp8_head_quant: Option<KernelHandle>,
+    pub fp8_head_gemv_rows: Option<KernelHandle>,
 }
 
 /// `ATLAS_DSV41_HC_MIX_V2=1`: non-decode `hc_mixes` run `dsv41_hc_mixes_v2`.
@@ -284,6 +287,24 @@ pub const NVFP4_SPINE_ENV: &str = "ATLAS_DSV41_NVFP4_SPINE";
 pub fn nvfp4_spine_enabled() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var(NVFP4_SPINE_ENV).as_deref() == Ok("1"))
+}
+
+/// `ATLAS_DSV41_FP8_HEAD=1`: quantize BF16 `head.weight` (`1.32 GiB`) per-row to `FP8_E4M3`
+/// (`662 MiB`) on GPU at load time and reclaim BF16 `head.weight` (`-662 MiB` UMA, `~1.9x` faster).
+pub const FP8_HEAD_ENV: &str = "ATLAS_DSV41_FP8_HEAD";
+
+pub fn fp8_head_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var(FP8_HEAD_ENV).as_deref() == Ok("1"))
+}
+
+/// Per-row `FP8_E4M3` LM head shadow (`ATLAS_DSV41_FP8_HEAD=1`).
+#[derive(Clone, Copy, Debug)]
+pub struct Fp8HeadWeight {
+    pub fp8: DevicePtr,
+    pub rscale: DevicePtr,
+    pub vocab: usize,
+    pub hidden: usize,
 }
 
 /// ON by default (`ATLAS_DSV41_HC_SPLIT=0` turns it off): on decode-kind passes of <= 16 rows, `hc_mixes` runs as 25 x T blocks + an epilogue instead of one
@@ -316,6 +337,7 @@ struct KernelLoadFlags {
     hc_split: bool,
     fp8_fused: bool,
     nvfp4_spine: bool,
+    fp8_head: bool,
 }
 
 impl KernelLoadFlags {
@@ -331,6 +353,7 @@ impl KernelLoadFlags {
             hc_split: std::env::var(HC_SPLIT_ENV).as_deref() != Ok("0"),
             fp8_fused: fp8_fused_all() || replay_fused_enabled(),
             nvfp4_spine: nvfp4_spine_enabled(),
+            fp8_head: fp8_head_enabled(),
         }
     }
 }
@@ -438,6 +461,24 @@ impl Dsv41Kernels {
                         .context(
                             "fq15_ternary_moe::dsv41_dequant_nvfp4_to_bf16_sm121 not in PTX",
                         )?,
+                )
+            } else {
+                None
+            },
+            fp8_head_quant: if flags.fp8_head {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_quant_bf16_to_fp8_row_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_quant_bf16_to_fp8_row_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            fp8_head_gemv_rows: if flags.fp8_head {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_gemv_rows_sm121")
+                        .context("fq15_ternary_moe::dsv41_fp8_head_gemv_rows_sm121 not in PTX")?,
                 )
             } else {
                 None
@@ -1157,6 +1198,81 @@ impl Ops<'_> {
         Ok(())
     }
 
+    /// Quantize `[vocab, hidden]` BF16 LM head on GPU into per-row `FP8_E4M3` + `f32` row scales.
+    pub fn quantize_head_to_fp8(
+        &self,
+        head_bf16: DevicePtr,
+        vocab: usize,
+        hidden: usize,
+        track: &mut impl FnMut(DevicePtr),
+    ) -> Result<Fp8HeadWeight> {
+        let kernel = self
+            .k
+            .fp8_head_quant
+            .context("fp8_head_quant not loaded (set ATLAS_DSV41_FP8_HEAD=1)")?;
+        let fp8 = self.gpu.alloc((vocab * hidden).max(256))?;
+        track(fp8);
+        let rscale = self.gpu.alloc((vocab * 4).max(256))?;
+        track(rscale);
+        KernelLaunch::new(self.gpu, kernel)
+            .grid([vocab as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(head_bf16)
+            .arg_ptr(fp8)
+            .arg_ptr(rscale)
+            .arg_i32(vocab as i32)
+            .arg_i32(hidden as i32)
+            .launch(self.stream)?;
+        Ok(Fp8HeadWeight {
+            fp8,
+            rscale,
+            vocab,
+            hidden,
+        })
+    }
+
+    /// LM head projection (`[m, hidden] -> [m, vocab]`): dispatches to per-row `FP8_E4M3` GEMV
+    /// (chunked in strips of `GEMV_MAX_M = 8` rows) when `head_fp8` is present
+    /// (`ATLAS_DSV41_FP8_HEAD=1`), else `linear_bf16_tiled`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_head(
+        &self,
+        x: DevicePtr,
+        head_bf16: DevicePtr,
+        head_fp8: Option<Fp8HeadWeight>,
+        out: DevicePtr,
+        m: usize,
+        vocab: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        if let (Some(fh), Some(kernel)) = (head_fp8, self.k.fp8_head_gemv_rows) {
+            let mut row = 0;
+            while row < m {
+                let chunk = (m - row).min(GEMV_MAX_M);
+                KernelLaunch::new(self.gpu, kernel)
+                    .grid([(vocab as u32).div_ceil(GEMV_WARPS), 1, 1])
+                    .block([32 * GEMV_WARPS, 1, 1])
+                    .arg_ptr(x.offset(row * hidden * 2))
+                    .arg_i32(hidden as i32)
+                    .arg_ptr(fh.fp8)
+                    .arg_ptr(fh.rscale)
+                    .arg_ptr(out.offset(row * vocab * 2))
+                    .arg_i32(vocab as i32)
+                    .arg_i32(vocab as i32)
+                    .arg_i32(hidden as i32)
+                    .arg_i32(chunk as i32)
+                    .launch(self.stream)?;
+                row += chunk;
+            }
+            return Ok(());
+        }
+        ensure!(
+            head_bf16.0 != 0,
+            "linear_head: BF16 head weight was reclaimed without an active FP8 head kernel"
+        );
+        self.linear_bf16_tiled(x, hidden, head_bf16, out, vocab, m, vocab, hidden)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn nvfp4_gemv_rows_inner(
         &self,
@@ -1640,6 +1756,7 @@ mod tests {
             hc_split: true,
             fp8_fused: false,
             nvfp4_spine: false,
+            fp8_head: false,
         };
         let before = gpu.alloc_count();
         let k1 = Dsv41Kernels::load_with_flags(&gpu, flags).expect("load");

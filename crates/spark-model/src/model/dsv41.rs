@@ -334,6 +334,19 @@ impl Dsv41Model {
         }
         fwd.own_allocations(shared.clone());
         fwd.vision = load_vision(store, model_dir, dims.hidden, &shared)?;
+        // Build DSpark BEFORE MoE lanes so ATLAS_DSV41_MTP_Q2=1 compresses mtp.0..2 and
+        // reclaims 6.72 GiB of native FP4 experts before Fq15RoutedMoe sizes its UMA budget.
+        let dspark = if fwd.dspark.is_some() {
+            Some(Mutex::new(Dspark::new_with_store(
+                &shared,
+                &fwd,
+                Some(store),
+                MOE_SWIGLU_LIMIT,
+                MOE_ROUTE_SCALE,
+            )?))
+        } else {
+            None
+        };
         let lanes = if let Some(moe) = custom_moe {
             use crate::layers::deepseek_v41_attn::core::Dsv41SparseCore;
             let core = std::sync::Arc::new(Dsv41SparseCore::load(
@@ -397,16 +410,6 @@ impl Dsv41Model {
             Ok(d) => Tap::to_dir(d.into(), Vec::new())?,
             Err(_) => Tap::off(),
         };
-        let dspark = if fwd.dspark.is_some() {
-            Some(Mutex::new(Dspark::new(
-                &shared,
-                &fwd,
-                MOE_SWIGLU_LIMIT,
-                MOE_ROUTE_SCALE,
-            )?))
-        } else {
-            None
-        };
         tracing::info!(
             "DeepSeek-V4.1 served model ready: max_seq {max_seq}, chunk {max_chunk}, prefill {mode:?}, DSpark speculation {}",
             if dspark.is_some() {
@@ -433,6 +436,40 @@ impl Dsv41Model {
             spec_pending: Mutex::new(None),
             spec_sampled: Mutex::new(false),
             spec_adapt: Mutex::new(None),
+        })
+    }
+
+    /// Run a stateless `M = 1..=8` verify pass at the current sequence position and immediately
+    /// roll back attention/engram state so the sequence is bit-identical to before the call.
+    pub fn probe_verify_logits(
+        &self,
+        ids: &[u32],
+        seq: &SequenceState,
+        out_bf16: &mut [u8],
+    ) -> Result<()> {
+        let need = ids.len() * self.vocab * 2;
+        ensure!(
+            out_bf16.len() == need,
+            "probe_verify_logits: expected {need} bytes, got {}",
+            out_bf16.len()
+        );
+        let ops = self.ops();
+        let l = &self.lanes;
+        self.with_seq(seq.slot_idx, |s| {
+            let saved_len = s.len;
+            self.fwd.verify(
+                &ops,
+                s,
+                ids,
+                l.hook.as_ref(),
+                l.core.as_ref(),
+                l.moe.as_ref(),
+                &self.tap,
+                self.logits,
+            )?;
+            self.gpu.synchronize(ops.stream)?;
+            self.gpu.copy_d2h(self.logits, out_bf16)?;
+            self.fwd.rollback(&ops, s, saved_len, l.hook.as_ref())
         })
     }
 

@@ -268,6 +268,7 @@ pub struct V41Forward {
     pub embed: DevicePtr,
     pub norm: DevicePtr,
     pub head: DevicePtr,
+    pub head_fp8: Option<super::ops::Fp8HeadWeight>,
     pub freqs_c: RopeTable,
     pub freqs_w: RopeTable,
     pub scratch: PassScratch,
@@ -494,7 +495,31 @@ impl V41Forward {
             .collect::<Result<Vec<_>>>()?;
         let embed = bf16_tensor(store, "embed.weight", &[vocab, dims.hidden])?;
         let norm = bf16_tensor(store, "norm.weight", &[dims.hidden])?;
-        let head = bf16_tensor(store, "head.weight", &[vocab, dims.hidden])?;
+        let mut head = bf16_tensor(store, "head.weight", &[vocab, dims.hidden])?;
+        let head_fp8 = if super::ops::fp8_head_enabled() {
+            let t0 = std::time::Instant::now();
+            let mut track = |p: DevicePtr| guard.track(p);
+            let fh = ops.quantize_head_to_fp8(head, vocab, dims.hidden, &mut track)?;
+            ops.gpu.synchronize(ops.stream)?;
+            let freed = store.release_consumed_alias(
+                "head.weight",
+                head,
+                spark_runtime::weights::WeightDtype::BF16,
+                ops.gpu,
+            )?;
+            head = DevicePtr(0);
+            tracing::info!(
+                "dsv41: quantized LM head [{vocab}, {}] to per-row FP8_E4M3 ({:.0} MiB, \
+                 reclaimed {:.0} MiB BF16) in {:.2}s",
+                dims.hidden,
+                (vocab * dims.hidden) as f64 / (1024.0 * 1024.0),
+                freed as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
+            Some(fh)
+        } else {
+            None
+        };
         let freqs_c = c.upload(ops.gpu, max_seq + 8)?;
         guard.track(freqs_c.cos);
         guard.track(freqs_c.sin);
@@ -515,6 +540,7 @@ impl V41Forward {
             embed,
             norm,
             head,
+            head_fp8,
             freqs_c,
             freqs_w,
             scratch,
@@ -591,6 +617,10 @@ impl V41Forward {
             a.adopt(t.sin);
         }
         a.adopt(self.ids_dev);
+        if let Some(fh) = self.head_fp8 {
+            a.adopt(fh.fp8);
+            a.adopt(fh.rscale);
+        }
         if let Some(p) = self.dspark_seed {
             a.adopt(p);
         }
@@ -1080,13 +1110,14 @@ impl V41Forward {
             r?;
         }
         prof(ops, "head", || {
-            super::fwd::final_logits_last_row(
+            super::fwd::final_logits_last_row_head(
                 ops,
                 &self.dims,
                 &self.scratch,
                 t,
                 self.norm,
                 self.head,
+                self.head_fp8,
                 self.vocab,
                 logits,
             )
@@ -1230,13 +1261,14 @@ impl V41Forward {
             tap,
         )?;
         prof(ops, "head", || {
-            super::fwd::final_logits_rows(
+            super::fwd::final_logits_rows_head(
                 ops,
                 &self.dims,
                 &self.scratch,
                 ids.len(),
                 self.norm,
                 self.head,
+                self.head_fp8,
                 self.vocab,
                 logits,
             )
@@ -1350,13 +1382,14 @@ impl V41Forward {
             tap,
         )?;
         prof(ops, "head", || {
-            super::fwd::final_logits_last_row(
+            super::fwd::final_logits_last_row_head(
                 ops,
                 &self.dims,
                 &self.scratch,
                 1,
                 self.norm,
                 self.head,
+                self.head_fp8,
                 self.vocab,
                 logits,
             )
@@ -1624,11 +1657,27 @@ impl V41Forward {
             return Ok(());
         }
         match kind {
-            PassKind::Decode => super::fwd::final_logits_last_row(
-                ops, &self.dims, s, t, self.norm, self.head, self.vocab, logits,
+            PassKind::Decode => super::fwd::final_logits_last_row_head(
+                ops,
+                &self.dims,
+                s,
+                t,
+                self.norm,
+                self.head,
+                self.head_fp8,
+                self.vocab,
+                logits,
             ),
-            _ => super::fwd::final_logits_rows(
-                ops, &self.dims, s, t, self.norm, self.head, self.vocab, logits,
+            _ => super::fwd::final_logits_rows_head(
+                ops,
+                &self.dims,
+                s,
+                t,
+                self.norm,
+                self.head,
+                self.head_fp8,
+                self.vocab,
+                logits,
             ),
         }
     }

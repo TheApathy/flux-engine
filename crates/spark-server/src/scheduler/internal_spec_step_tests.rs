@@ -118,6 +118,12 @@ fn sampled_internal_requests_hold_on_serial_before_ngram_dispatch() {
     let model = TestModel::new(VerifyReply::NearEnd, 1);
     let (mut active, _rx) = active();
     assert!(internal_spec_eligible(&active[0], &model, false));
+    active[0].think_ended = true;
+    assert!(
+        internal_spec_eligible(&active[0], &model, false),
+        "post-thinking / non-thinking greedy requests must admit internal DSpark"
+    );
+    active[0].think_ended = false;
     active[0].temperature = 1.0;
     assert!(!internal_spec_eligible(&active[0], &model, false));
 

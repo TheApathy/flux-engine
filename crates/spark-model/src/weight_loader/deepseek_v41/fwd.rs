@@ -671,6 +671,21 @@ pub fn final_logits_rows(
     vocab: usize,
     logits: DevicePtr,
 ) -> Result<()> {
+    final_logits_rows_head(ops, dims, s, t, norm, head, None, vocab, logits)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn final_logits_rows_head(
+    ops: &Ops,
+    dims: &V41Dims,
+    s: &PassScratch,
+    t: usize,
+    norm: DevicePtr,
+    head: DevicePtr,
+    head_fp8: Option<super::ops::Fp8HeadWeight>,
+    vocab: usize,
+    logits: DevicePtr,
+) -> Result<()> {
     ensure!(
         t >= 1 && t <= s.max_t && t <= super::ops::MM_TILE,
         "final_logits_rows: bad t {t}"
@@ -678,15 +693,11 @@ pub fn final_logits_rows(
     let d = dims.hidden;
     ops.hc_pre(s.h, s.pre_mix, s.x, t, d)?;
     ops.rmsnorm(s.x, norm, s.x, t, d, dims.norm_eps)?;
-    ops.linear_bf16_tiled(s.x, d, head, logits, vocab, t, vocab, d)
+    ops.linear_head(s.x, head, head_fp8, logits, t, vocab, d)
 }
 
 /// Output head for the LAST row of the pass: `x = hc_pre(h, pre_mix)`, `rmsnorm(x, norm)`,
-/// `logits = head(x)` — bf16 GEMM with fp32 accumulate and bf16 logits. `logits` must hold
-/// `[MM_TILE, vocab]` bf16 (the GEMM runs as one 16-row tile); row 0 is the result.
-///
-/// Rows other than the last are never needed at prefill; computing them would be a
-/// `[T, 129280]` GEMM for nothing.
+/// `logits = head(x)` — bf16 GEMM (or per-row FP8 GEMV when `ATLAS_DSV41_FP8_HEAD=1`).
 #[allow(clippy::too_many_arguments)]
 pub fn final_logits_last_row(
     ops: &Ops,
@@ -698,11 +709,26 @@ pub fn final_logits_last_row(
     vocab: usize,
     logits: DevicePtr,
 ) -> Result<()> {
+    final_logits_last_row_head(ops, dims, s, t, norm, head, None, vocab, logits)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn final_logits_last_row_head(
+    ops: &Ops,
+    dims: &V41Dims,
+    s: &PassScratch,
+    t: usize,
+    norm: DevicePtr,
+    head: DevicePtr,
+    head_fp8: Option<super::ops::Fp8HeadWeight>,
+    vocab: usize,
+    logits: DevicePtr,
+) -> Result<()> {
     ensure!(t >= 1 && t <= s.max_t, "final_logits: bad t {t}");
     let (d, hc) = (dims.hidden, dims.hc);
     let h_last = s.h.offset((t - 1) * hc * d * 2);
     let pre_last = s.pre_mix.offset((t - 1) * hc * 4);
     ops.hc_pre(h_last, pre_last, s.x, 1, d)?;
     ops.rmsnorm(s.x, norm, s.x, 1, d, dims.norm_eps)?;
-    ops.linear_bf16_tiled(s.x, d, head, logits, vocab, 1, vocab, d)
+    ops.linear_head(s.x, head, head_fp8, logits, 1, vocab, d)
 }
