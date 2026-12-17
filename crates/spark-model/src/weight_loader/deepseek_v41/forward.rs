@@ -405,23 +405,28 @@ impl V41Forward {
         let mut attn = (0..n_layers)
             .map(|l| V41AttnWeights::load(store, l, dims.hidden))
             .collect::<Result<Vec<_>>>()?;
-        if super::ops::nvfp4_spine_enabled() {
+        let spine_mode = super::ops::nvfp4_spine_mode();
+        if spine_mode != super::ops::Nvfp4SpineMode::Off {
+            let quant_attn = spine_mode == super::ops::Nvfp4SpineMode::All;
             let t0 = std::time::Instant::now();
             let mut total_bytes = 0usize;
             let mut track = |p: DevicePtr| guard.track(p);
             for (b, a) in blocks.iter_mut().zip(attn.iter_mut()) {
-                for w in [
-                    &mut b.shared.w1,
-                    &mut b.shared.w2,
-                    &mut b.shared.w3,
-                    &mut a.wq_a,
-                    &mut a.wq_b,
-                    &mut a.wkv,
-                    &mut a.wo_a,
-                    &mut a.wo_b,
-                ] {
+                for w in [&mut b.shared.w1, &mut b.shared.w2, &mut b.shared.w3] {
                     ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
                     total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                }
+                if quant_attn {
+                    for w in [
+                        &mut a.wq_a,
+                        &mut a.wq_b,
+                        &mut a.wkv,
+                        &mut a.wo_a,
+                        &mut a.wo_b,
+                    ] {
+                        ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
+                        total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                    }
                 }
             }
             ops.gpu.synchronize(ops.stream)?;
@@ -429,18 +434,8 @@ impl V41Forward {
             let mut freed_bytes = 0usize;
             if reclaim_fp8 {
                 use spark_runtime::weights::WeightDtype;
-                for (l, (b, a)) in blocks.iter_mut().zip(attn.iter_mut()).enumerate() {
-                    let entries: [(&str, &mut super::ops::Fp8Linear); 8] = [
-                        ("ffn.shared_experts.w1", &mut b.shared.w1),
-                        ("ffn.shared_experts.w2", &mut b.shared.w2),
-                        ("ffn.shared_experts.w3", &mut b.shared.w3),
-                        ("attn.wq_a", &mut a.wq_a),
-                        ("attn.wq_b", &mut a.wq_b),
-                        ("attn.wkv", &mut a.wkv),
-                        ("attn.wo_a", &mut a.wo_a),
-                        ("attn.wo_b", &mut a.wo_b),
-                    ];
-                    for (suffix, w) in entries {
+                let mut release_linear =
+                    |l: usize, suffix: &str, w: &mut super::ops::Fp8Linear| -> Result<()> {
                         let wname = format!("layers.{l}.{suffix}.weight");
                         let sname = format!("layers.{l}.{suffix}.scale");
                         freed_bytes += store.release_consumed_alias(
@@ -457,11 +452,36 @@ impl V41Forward {
                         )?;
                         w.weight = DevicePtr(0);
                         w.scale = DevicePtr(0);
+                        Ok(())
+                    };
+                for (l, (b, a)) in blocks.iter_mut().zip(attn.iter_mut()).enumerate() {
+                    for (suffix, w) in [
+                        ("ffn.shared_experts.w1", &mut b.shared.w1),
+                        ("ffn.shared_experts.w2", &mut b.shared.w2),
+                        ("ffn.shared_experts.w3", &mut b.shared.w3),
+                    ] {
+                        release_linear(l, suffix, w)?;
+                    }
+                    if quant_attn {
+                        for (suffix, w) in [
+                            ("attn.wq_a", &mut a.wq_a),
+                            ("attn.wq_b", &mut a.wq_b),
+                            ("attn.wkv", &mut a.wkv),
+                            ("attn.wo_a", &mut a.wo_a),
+                            ("attn.wo_b", &mut a.wo_b),
+                        ] {
+                            release_linear(l, suffix, w)?;
+                        }
                     }
                 }
             }
+            let scope_desc = if quant_attn {
+                "shared + attn"
+            } else {
+                "shared_only (attn stays FP8)"
+            };
             tracing::info!(
-                "dsv41: quantized {} layers of dense spine (shared + attn) to block-16 NVFP4 \
+                "dsv41: quantized {} layers of dense spine ({scope_desc}) to block-16 NVFP4 \
                  ({:.2} GiB, reclaimed {:.2} GiB FP8) in {:.2}s",
                 n_layers,
                 total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),

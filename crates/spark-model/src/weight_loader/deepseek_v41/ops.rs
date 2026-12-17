@@ -280,14 +280,50 @@ pub const HC_FUSED_ENV: &str = "ATLAS_DSV41_HC_FUSED";
 
 /// `ATLAS_DSV41_FP8_FUSED=1`: prefill FP8 linears on the winning shapes skip the bf16 dequant.
 pub const FP8_FUSED_ENV: &str = "ATLAS_DSV41_FP8_FUSED";
-/// `ATLAS_DSV41_NVFP4_SPINE=1`: quantize dense FP8 spine projections (`attn.{wq_a,wq_b,wkv,wo_a,wo_b}`
-/// and `shared.{w1,w2,w3}`) to block-16 NVFP4 (E2M1 + u8 block scale + f32 row scale) at load time
-/// on GPU and dispatch decode/verify GEMVs through `dsv41_nvfp4_gemv_rows_sm121` (~2x dense BW cut).
+/// `ATLAS_DSV41_NVFP4_SPINE`: quantize dense FP8 spine projections to block-16 NVFP4
+/// (`E2M1` + `u8` block scale + `f32` row scale) at load time on GPU:
+/// - `1` / `all`: quantize both `ffn.shared_experts` and `attn.{wq_a,wq_b,wkv,wo_a,wo_b}`.
+/// - `shared_only` / `shared`: quantize only `ffn.shared_experts`, keeping all 40L attention in native FP8.
+/// - unset / `0` / `off`: keep all dense spine projections in native FP8.
 pub const NVFP4_SPINE_ENV: &str = "ATLAS_DSV41_NVFP4_SPINE";
 
+/// Selective NVFP4 dense spine quantization mode (`ATLAS_DSV41_NVFP4_SPINE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nvfp4SpineMode {
+    /// Keep all dense spine projections in native FP8.
+    Off,
+    /// Quantize only `ffn.shared_experts.{w1,w2,w3}` to NVFP4; keep all 40L attention in native FP8.
+    SharedOnly,
+    /// Quantize both `ffn.shared_experts` and `attn.{wq_a,wq_b,wkv,wo_a,wo_b}` to NVFP4.
+    All,
+}
+
+impl Nvfp4SpineMode {
+    /// Parses an [`NVFP4_SPINE_ENV`] value into a [`Nvfp4SpineMode`].
+    #[must_use]
+    pub fn from_env_value(val: Option<&str>) -> Self {
+        match val.map(str::trim) {
+            Some("1" | "all" | "ALL") => Self::All,
+            Some("shared_only" | "SHARED_ONLY" | "shared" | "SHARED") => Self::SharedOnly,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Active [`Nvfp4SpineMode`] from [`NVFP4_SPINE_ENV`].
+#[must_use]
+pub fn nvfp4_spine_mode() -> Nvfp4SpineMode {
+    static MODE: std::sync::OnceLock<Nvfp4SpineMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        Nvfp4SpineMode::from_env_value(std::env::var(NVFP4_SPINE_ENV).ok().as_deref())
+    })
+}
+
+/// Returns `true` when any NVFP4 dense spine mode ([`Nvfp4SpineMode::SharedOnly`] or
+/// [`Nvfp4SpineMode::All`]) is active.
+#[must_use]
 pub fn nvfp4_spine_enabled() -> bool {
-    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *C.get_or_init(|| std::env::var(NVFP4_SPINE_ENV).as_deref() == Ok("1"))
+    nvfp4_spine_mode() != Nvfp4SpineMode::Off
 }
 
 /// `ATLAS_DSV41_FP8_HEAD=1`: quantize BF16 `head.weight` (`1.32 GiB`) per-row to `FP8_E4M3`
@@ -1210,10 +1246,9 @@ impl Ops<'_> {
         w: &mut Fp8Linear,
         track: &mut impl FnMut(DevicePtr),
     ) -> Result<()> {
-        let kernel = self
-            .k
-            .nvfp4_quant
-            .context("nvfp4_quant kernel not loaded (set ATLAS_DSV41_NVFP4_SPINE=1)")?;
+        let kernel = self.k.nvfp4_quant.context(
+            "nvfp4_quant kernel not loaded (set ATLAS_DSV41_NVFP4_SPINE=1 or shared_only)",
+        )?;
         ensure!(
             w.k.is_multiple_of(16),
             "NVFP4 spine requires K % 16 == 0, got K = {}",
@@ -1876,5 +1911,34 @@ mod tests {
             plain_c[31] / 16.0
         );
         assert_ne!(fc, plain_c, "freqs_c must NOT be plain RoPE");
+    }
+
+    #[test]
+    fn nvfp4_spine_mode_parses_all_variants() {
+        assert_eq!(Nvfp4SpineMode::from_env_value(None), Nvfp4SpineMode::Off);
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("0")),
+            Nvfp4SpineMode::Off
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("off")),
+            Nvfp4SpineMode::Off
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("shared_only")),
+            Nvfp4SpineMode::SharedOnly
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("shared")),
+            Nvfp4SpineMode::SharedOnly
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("1")),
+            Nvfp4SpineMode::All
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("all")),
+            Nvfp4SpineMode::All
+        );
     }
 }

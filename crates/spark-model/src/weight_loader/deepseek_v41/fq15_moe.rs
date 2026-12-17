@@ -16,7 +16,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 use atlas_core::config::ModelConfig;
@@ -50,6 +50,312 @@ fn moe_acts_dump_dir() -> Option<&'static std::path::PathBuf> {
     .as_ref()
 }
 
+/// Activation tap invoked inside [`Fq15RoutedMoe::forward`] immediately before the intermediate
+/// FWHT (`h_pre_fwht_f32` holds `[t * TOP_K, inter]` unrotated SwiGLU outputs in FP32, and
+/// `y_bf16` holds `[t, hidden]` unrotated layer inputs in BF16).
+pub trait Fq15ActivationTap: Send + Sync {
+    /// Invoked on every MoE layer pass immediately before `fwht_f32` / `fwht256`.
+    ///
+    /// # Errors
+    /// Returns an error if any GPU kernel launch, device transfer, or host accumulation fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "activation tap exposes all per-layer device buffers explicitly without bundling"
+    )]
+    fn on_pre_fwht(
+        &self,
+        ops: &Ops,
+        layer: usize,
+        t: usize,
+        y_bf16: DevicePtr,
+        h_pre_fwht_f32: DevicePtr,
+        route_idx: DevicePtr,
+        route_w: DevicePtr,
+    ) -> Result<()>;
+}
+
+const QTIPA_MAGIC: &[u8; 8] = b"QTIPA001";
+const QTIPA_HEADER_BYTES: usize = 6192;
+const QTIPA_FLAG_HAS_SUH: u32 = 0x1;
+const QTIPA_FLAG_HAS_SVH: u32 = 0x2;
+const QTIPA_FLAG_VP_BAKED: u32 = 0x8;
+const QTIPA_FLAG_HAD_1024_256: u32 = 0x10;
+
+/// Per-expert metadata stored in the `QTIPA001` header and uploaded as device `uint2[384]`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ApexExpertMeta {
+    b_gu: u8,
+    b_dn: u8,
+    flags: u16,
+    w2_off: u32,
+}
+
+impl ApexExpertMeta {
+    fn from_le_bytes(b: &[u8]) -> Self {
+        Self {
+            b_gu: b[0],
+            b_dn: b[1],
+            flags: u16::from_le_bytes([b[2], b[3]]),
+            w2_off: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        }
+    }
+
+    fn to_le_bytes(self) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[0] = self.b_gu;
+        out[1] = self.b_dn;
+        out[2..4].copy_from_slice(&self.flags.to_le_bytes());
+        out[4..8].copy_from_slice(&self.w2_off.to_le_bytes());
+        out
+    }
+}
+
+/// Per-rate variance-preserving amplitude restoration gains for `B in 2..=7`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ApexVpGains {
+    gains: [f32; 8],
+}
+
+impl ApexVpGains {
+    fn from_env_with_reader(vp_baked: bool, mut read_var: impl FnMut(&str) -> Option<f32>) -> Self {
+        let mut gains = if vp_baked {
+            [1.0f32; 8]
+        } else {
+            [1.0, 1.0, 1.16, 1.12, 1.055, 1.025, 1.01, 1.00]
+        };
+        if let Some(v) = read_var("ATLAS_DSV41_VP2_GAIN") {
+            gains[2] = v;
+        }
+        if let Some(v) =
+            read_var("ATLAS_DSV41_VP3_GAIN").or_else(|| read_var("ATLAS_DSV41_VP_GAIN"))
+        {
+            gains[3] = v;
+        }
+        if let Some(v) = read_var("ATLAS_DSV41_VP4_GAIN") {
+            gains[4] = v;
+        }
+        if let Some(v) = read_var("ATLAS_DSV41_VP5_GAIN") {
+            gains[5] = v;
+        }
+        if let Some(v) = read_var("ATLAS_DSV41_VP6_GAIN") {
+            gains[6] = v;
+        }
+        if let Some(v) = read_var("ATLAS_DSV41_VP7_GAIN") {
+            gains[7] = v;
+        }
+        Self { gains }
+    }
+
+    fn from_env(vp_baked: bool) -> Self {
+        Self::from_env_with_reader(vp_baked, |name| {
+            std::env::var(name).ok().and_then(|s| s.trim().parse().ok())
+        })
+    }
+
+    fn for_bits(self, bits: u8) -> f32 {
+        self.gains[usize::from(bits)]
+    }
+
+    fn is_identity(self) -> bool {
+        (2..=7).all(|b| (self.gains[b] - 1.0).abs() <= 1e-6)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct QtipaHeader {
+    flags: u32,
+    payload_offset: u64,
+    rel_offsets: Vec<u64>,
+    meta: Vec<ApexExpertMeta>,
+    payload_bytes: usize,
+    max_expert_bytes: usize,
+}
+
+fn apex_mat_bytes(rows: usize, cols: usize, bits: u8) -> usize {
+    rows * ((cols / 128) * 8 * usize::from(bits) + 4)
+}
+
+fn apex_expert_bytes(hidden: usize, inter: usize, b_gu: u8, b_dn: u8) -> usize {
+    2 * apex_mat_bytes(inter, hidden, b_gu) + apex_mat_bytes(hidden, inter, b_dn)
+}
+
+fn parse_qtipa_header(
+    header: &[u8],
+    file_len: u64,
+    hidden: usize,
+    inter: usize,
+) -> Result<QtipaHeader> {
+    ensure!(
+        header.len() >= QTIPA_HEADER_BYTES,
+        "QTIPA001 header too short: {} bytes (expected >= {QTIPA_HEADER_BYTES})",
+        header.len()
+    );
+    ensure!(
+        &header[0..8] == QTIPA_MAGIC,
+        "invalid QTIPA001 magic: {:?}",
+        &header[0..8]
+    );
+    let flags = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
+    let num_experts = u32::from_le_bytes([header[12], header[13], header[14], header[15]]) as usize;
+    let hdr_hidden = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
+    let hdr_inter = u32::from_le_bytes([header[20], header[21], header[22], header[23]]) as usize;
+    let payload_offset = u64::from_le_bytes([
+        header[24], header[25], header[26], header[27], header[28], header[29], header[30],
+        header[31],
+    ]);
+    ensure!(
+        num_experts == ROUTER_EXPERTS,
+        "QTIPA001 num_experts {num_experts} != {ROUTER_EXPERTS}"
+    );
+    ensure!(
+        hdr_hidden == hidden && hdr_inter == inter,
+        "QTIPA001 dims ({hdr_hidden}, {hdr_inter}) != ({hidden}, {inter})"
+    );
+    ensure!(
+        (flags & (QTIPA_FLAG_HAS_SUH | QTIPA_FLAG_HAS_SVH)) == 0
+            || (flags & QTIPA_FLAG_HAD_1024_256) != 0,
+        "QTIPA001 sign vectors (suh/svh) require QTIPA_FLAG_HAD_1024_256 (flags={flags:#x})"
+    );
+    if (flags & QTIPA_FLAG_HAD_1024_256) != 0 {
+        ensure!(
+            hidden.is_multiple_of(1024) && inter.is_multiple_of(256),
+            "QTIPA001 had_1024_256 requires hidden % 1024 == 0 and inter % 256 == 0, got ({hidden}, {inter})"
+        );
+    }
+    let suh_bytes = if (flags & QTIPA_FLAG_HAS_SUH) != 0 {
+        hidden / 8
+    } else {
+        0
+    };
+    let svh_bytes = if (flags & QTIPA_FLAG_HAS_SVH) != 0 {
+        inter / 8
+    } else {
+        0
+    };
+    let min_payload_off = (QTIPA_HEADER_BYTES + suh_bytes + svh_bytes) as u64;
+    ensure!(
+        payload_offset >= min_payload_off
+            && payload_offset.is_multiple_of(16)
+            && payload_offset <= file_len,
+        "invalid QTIPA001 payload_offset={payload_offset} (min={min_payload_off}, file_len={file_len})"
+    );
+
+    let mut raw_offsets = Vec::with_capacity(ROUTER_EXPERTS + 1);
+    for i in 0..=ROUTER_EXPERTS {
+        let off = 32 + i * 8;
+        raw_offsets.push(u64::from_le_bytes([
+            header[off],
+            header[off + 1],
+            header[off + 2],
+            header[off + 3],
+            header[off + 4],
+            header[off + 5],
+            header[off + 6],
+            header[off + 7],
+        ]));
+    }
+    let base_off = raw_offsets[0];
+    ensure!(
+        base_off == 0 || base_off == payload_offset,
+        "QTIPA001 expert_offsets[0]={base_off} must be 0 or payload_offset={payload_offset}"
+    );
+    let mut rel_offsets = Vec::with_capacity(ROUTER_EXPERTS + 1);
+    for &o in &raw_offsets {
+        ensure!(
+            o >= base_off,
+            "QTIPA001 non-monotonic expert offset {o} < {base_off}"
+        );
+        rel_offsets.push(o - base_off);
+    }
+    ensure!(
+        payload_offset + rel_offsets[ROUTER_EXPERTS] == file_len,
+        "QTIPA001 size mismatch: payload_offset({payload_offset}) + payload({}) != file_len({file_len})",
+        rel_offsets[ROUTER_EXPERTS]
+    );
+
+    let mut meta = Vec::with_capacity(ROUTER_EXPERTS);
+    let mut max_expert_bytes = 0usize;
+    for eid in 0..ROUTER_EXPERTS {
+        let off = 3112 + eid * 8;
+        let m = ApexExpertMeta::from_le_bytes(&header[off..off + 8]);
+        ensure!(
+            (2..=7).contains(&m.b_gu) && (2..=7).contains(&m.b_dn),
+            "QTIPA001 expert {eid} invalid rates (b_gu={}, b_dn={})",
+            m.b_gu,
+            m.b_dn
+        );
+        let exp_w2_off = (2 * apex_mat_bytes(inter, hidden, m.b_gu)) as u32;
+        ensure!(
+            m.w2_off == exp_w2_off,
+            "QTIPA001 expert {eid} w2_off {} != expected {exp_w2_off}",
+            m.w2_off
+        );
+        let exp_bytes = apex_expert_bytes(hidden, inter, m.b_gu, m.b_dn);
+        let seg_start = rel_offsets[eid];
+        let seg_end = rel_offsets[eid + 1];
+        ensure!(
+            seg_start.is_multiple_of(16)
+                && seg_end >= seg_start
+                && (seg_end - seg_start) == exp_bytes as u64,
+            "QTIPA001 expert {eid} offset range [{seg_start}..{seg_end}] mismatch (expected {exp_bytes} bytes, 16B aligned)"
+        );
+        max_expert_bytes = max_expert_bytes.max(exp_bytes);
+        meta.push(m);
+    }
+    let payload_bytes =
+        usize::try_from(rel_offsets[ROUTER_EXPERTS]).context("QTIPA001 payload_bytes overflow")?;
+    Ok(QtipaHeader {
+        flags,
+        payload_offset,
+        rel_offsets,
+        meta,
+        payload_bytes,
+        max_expert_bytes,
+    })
+}
+
+fn read_qtipa_header(path: &Path, hidden: usize, inter: usize) -> Result<QtipaHeader> {
+    let mut file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let file_len = file.metadata()?.len();
+    let mut hdr = vec![0u8; QTIPA_HEADER_BYTES];
+    file.read_exact(&mut hdr)
+        .with_context(|| format!("reading QTIPA001 header from {}", path.display()))?;
+    parse_qtipa_header(&hdr, file_len, hidden, inter)
+}
+
+/// Scales the trailing FP32 `rscale` vectors of `w1`, `w3` (`gains[b_gu]`) and `w2` (`gains[b_dn]`)
+/// inside a packed ROW-ONLY `QTIP-L12-APEX` expert.
+fn scale_apex_expert_rscales(
+    expert: &mut [u8],
+    hidden: usize,
+    inter: usize,
+    meta: ApexExpertMeta,
+    gains: ApexVpGains,
+) {
+    let gain_gu = gains.for_bits(meta.b_gu);
+    let gain_dn = gains.for_bits(meta.b_dn);
+    let w13_pack = inter * (hidden / 128) * (8 * usize::from(meta.b_gu));
+    let w13_rsc = inter * 4;
+    let w13_mat = w13_pack + w13_rsc;
+    let w2_off = meta.w2_off as usize;
+    let w2_pack = hidden * (inter / 128) * (8 * usize::from(meta.b_dn));
+    let w2_rsc = hidden * 4;
+    for (start, len, gain) in [
+        (w13_pack, w13_rsc, gain_gu),
+        (w13_mat + w13_pack, w13_rsc, gain_gu),
+        (w2_off + w2_pack, w2_rsc, gain_dn),
+    ] {
+        if (gain - 1.0).abs() <= 1e-6 {
+            continue;
+        }
+        for chunk in expert[start..start + len].chunks_exact_mut(4) {
+            let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) * gain;
+            chunk.copy_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Fq15Format {
     Base3Sign1b,
@@ -58,6 +364,7 @@ enum Fq15Format {
     E8Mixed,
     QtipL12,
     QtipWf,
+    QtipApex,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -94,18 +401,18 @@ impl Fq15Format {
     fn is_e8_family(self) -> bool {
         matches!(
             self,
-            Self::E811 | Self::E812 | Self::E8Mixed | Self::QtipL12 | Self::QtipWf
+            Self::E811 | Self::E812 | Self::E8Mixed | Self::QtipL12 | Self::QtipWf | Self::QtipApex
         )
     }
 
     fn is_qtip(self) -> bool {
-        matches!(self, Self::QtipL12 | Self::QtipWf)
+        matches!(self, Self::QtipL12 | Self::QtipWf | Self::QtipApex)
     }
 
     fn gate_up_smem(self, hidden: usize) -> u32 {
         match self {
             Self::E812 => (32768 + hidden * 2) as u32,
-            Self::QtipL12 | Self::QtipWf => (2048 + hidden * 4) as u32,
+            Self::QtipL12 | Self::QtipWf | Self::QtipApex => (2048 + hidden * 4) as u32,
             _ => (16384 + hidden * 4) as u32,
         }
     }
@@ -113,10 +420,21 @@ impl Fq15Format {
     fn down_smem(self, inter: usize) -> u32 {
         match self {
             Self::E812 => (32768 + inter * 4) as u32,
-            Self::QtipL12 | Self::QtipWf => (2048 + inter * 4) as u32,
+            Self::QtipL12 | Self::QtipWf | Self::QtipApex => (2048 + inter * 4) as u32,
             _ => (16384 + inter * 4) as u32,
         }
     }
+}
+
+struct ApexLayerDev {
+    flags: u32,
+    payload_offset: u64,
+    rel_offsets: Vec<u64>,
+    host_meta: Vec<ApexExpertMeta>,
+    meta_dev: Option<DevicePtr>,
+    suh_dev: DevicePtr,
+    svh_dev: DevicePtr,
+    vp_gains: ApexVpGains,
 }
 
 enum LayerStorage {
@@ -141,12 +459,17 @@ struct LayerFq15Dev {
     blk_bytes: usize,
     vp_gain_gu: f32,
     vp_gain_down: f32,
+    apex: Option<ApexLayerDev>,
 }
 
 struct OverflowStage {
     max_unique: usize,
+    slab_bytes: usize,
     slab_dev: DevicePtr,
     pick_ptrs_dev: DevicePtr,
+    pick_meta_dev: Option<DevicePtr>,
+    expert_ptrs_dev: Option<DevicePtr>,
+    expert_meta_dev: Option<DevicePtr>,
     host_buf: Vec<u8>,
 }
 
@@ -161,15 +484,31 @@ struct QtipRateKernels {
     tc64_down: KernelHandle,
 }
 
-/// Precomputed `LUT4096` + V2/V3 turbo kernels and GPU scratch buffers for `QtipL12` / `QtipWf`.
+/// Unified variable-rate (`B in 2..=7`) kernel handles for `QTIP-L12-APEX`.
+#[derive(Clone, Copy)]
+struct QtipApexKernels {
+    fwht1024_bf16: KernelHandle,
+    fwht256_f32: KernelHandle,
+    gate_up_v2: KernelHandle,
+    down_v2: KernelHandle,
+    gate_up_v2_verify: KernelHandle,
+    down_v2_verify: KernelHandle,
+    tc16_gate_up: KernelHandle,
+    tc16_down: KernelHandle,
+    tc64_gate_up: KernelHandle,
+    tc64_down: KernelHandle,
+}
+
+/// Precomputed `LUT4096` + V2/V3 turbo kernels and GPU scratch buffers for `QtipL12` / `QtipWf` / `QtipApex`.
 struct QtipTurbo {
     lut4096_dev: DevicePtr,
     sum_down_f32: KernelHandle,
     build_tiles_16: KernelHandle,
     build_tiles_64: KernelHandle,
-    r3: QtipRateKernels,
+    r3: Option<QtipRateKernels>,
     r2: Option<QtipRateKernels>,
     r4: Option<QtipRateKernels>,
+    apex: Option<QtipApexKernels>,
     down_picks_dev: DevicePtr,
     sorted_picks_dev: DevicePtr,
     tc_tiles_dev: DevicePtr,
@@ -179,7 +518,7 @@ impl QtipTurbo {
     fn rate(&self, bits: u8) -> Result<&QtipRateKernels> {
         match bits {
             2 => self.r2.as_ref().context("missing 2-bit QTIP kernels"),
-            3 => Ok(&self.r3),
+            3 => self.r3.as_ref().context("missing 3-bit QTIP kernels"),
             4 => self.r4.as_ref().context("missing 4-bit QTIP kernels"),
             other => anyhow::bail!("unsupported QTIP bit-rate {other}"),
         }
@@ -209,6 +548,7 @@ pub struct Fq15RoutedMoe {
     routers: Vec<RouterF32>,
     layers: Vec<LayerFq15Dev>,
     overflow: Option<Mutex<OverflowStage>>,
+    activation_tap: Option<Arc<dyn Fq15ActivationTap>>,
     all_mask: DevicePtr,
     logits_dev: DevicePtr,
     image_dev: DevicePtr,
@@ -320,13 +660,19 @@ fn expert_bytes_e8(hidden: usize, inter: usize, blk_bytes: usize) -> usize {
 }
 
 impl Fq15RoutedMoe {
-    /// Whether all layers are UMA-resident (zero host syncs -> CUDA-graph capture safe).
+    /// Whether all layers are UMA-resident and no activation tap is attached (CUDA-graph capture safe).
     #[must_use]
     pub fn is_graph_compatible(&self) -> bool {
-        self.graph_compatible
+        self.graph_compatible && self.activation_tap.is_none()
     }
 
-    /// Load `fq15_dir` (`dsv41-e811-k384` or `dsv41-fq15-k384`) into GPU UMA.
+    /// Attaches an activation tap invoked on every layer immediately before `fwht_f32` / `fwht256`.
+    pub fn set_activation_tap(&mut self, tap: Arc<dyn Fq15ActivationTap>) {
+        self.activation_tap = Some(tap);
+    }
+
+    /// Load `fq15_dir` (`dsv41-qtip-apex-k384`, `dsv41-qtipwf-k384`, `dsv41-qtip12-k384`,
+    /// `dsv41-e8m-k384`, `dsv41-e812-k384`, `dsv41-e811-k384`, or `dsv41-fq15-k384`) into GPU UMA.
     ///
     /// # Errors
     /// Returns an error if the manifest, layer files, kernels, or GPU allocations fail.
@@ -353,8 +699,9 @@ impl Fq15RoutedMoe {
             "dsv41-e8m-k384" => Fq15Format::E8Mixed,
             "dsv41-qtip12-k384" => Fq15Format::QtipL12,
             "dsv41-qtipwf-k384" => Fq15Format::QtipWf,
+            "dsv41-qtip-apex-k384" => Fq15Format::QtipApex,
             other => anyhow::bail!(
-                "unexpected fq15 manifest format `{other}` (expected `dsv41-qtipwf-k384`, `dsv41-qtip12-k384`, `dsv41-e8m-k384`, `dsv41-e812-k384`, `dsv41-e811-k384`, or `dsv41-fq15-k384`)"
+                "unexpected fq15 manifest format `{other}` (expected `dsv41-qtip-apex-k384`, `dsv41-qtipwf-k384`, `dsv41-qtip12-k384`, `dsv41-e8m-k384`, `dsv41-e812-k384`, `dsv41-e811-k384`, or `dsv41-fq15-k384`)"
             ),
         };
 
@@ -441,6 +788,7 @@ impl Fq15RoutedMoe {
                 None,
                 None,
             ),
+            Fq15Format::QtipApex => (None, None, None, None, None, None, None, None),
         };
         let mut allocs = DeviceAllocs::owned(shared.clone());
 
@@ -492,7 +840,7 @@ impl Fq15RoutedMoe {
                 gpu.copy_h2d(&cb12, p12)?;
                 (Some(p11), Some(p12))
             }
-            Fq15Format::QtipL12 | Fq15Format::QtipWf => {
+            Fq15Format::QtipL12 | Fq15Format::QtipWf | Fq15Format::QtipApex => {
                 let lut = fs::read(fq15_dir.join("qtip_lut256_f16.bin")).with_context(|| {
                     format!("reading {}/qtip_lut256_f16.bin", fq15_dir.display())
                 })?;
@@ -610,6 +958,33 @@ impl Fq15RoutedMoe {
             .max()
             .unwrap_or_else(|| expert_bytes_e8(hidden, inter, 25));
 
+        let apex_headers: Option<Vec<QtipaHeader>> = if format == Fq15Format::QtipApex {
+            let mut hdrs = Vec::with_capacity(num_layers);
+            for l in 0..num_layers {
+                let path = fq15_dir.join("layers").join(format!("layer-{l:02}.qtipa"));
+                hdrs.push(read_qtipa_header(&path, hidden, inter)?);
+            }
+            Some(hdrs)
+        } else {
+            None
+        };
+
+        let layer_payload_bytes = |l: usize| -> usize {
+            if let Some(hdrs) = &apex_headers {
+                hdrs[l].payload_bytes
+            } else {
+                layer_exp_sz(l) * ROUTER_EXPERTS
+            }
+        };
+        let max_expert_bytes = if let Some(hdrs) = &apex_headers {
+            hdrs.iter()
+                .map(|h| h.max_expert_bytes)
+                .max()
+                .unwrap_or_else(|| apex_expert_bytes(hidden, inter, 7, 7))
+        } else {
+            e811_exp_sz
+        };
+
         // Determine how many layers safely fit in UMA leaving >= 10.5 GiB headroom (for KV + OS + earlyoom)
         let resident_limit = if format.is_e8_family() {
             if let Ok(raw) = std::env::var("ATLAS_DSV41_E811_MAX_UMA_LAYERS")
@@ -623,8 +998,7 @@ impl Fq15RoutedMoe {
                 let mut acc_gib = 0.0;
                 let mut count = 0usize;
                 for l in 0..num_layers {
-                    let lg =
-                        ((layer_exp_sz(l) * ROUTER_EXPERTS) as f64) / (1024.0 * 1024.0 * 1024.0);
+                    let lg = (layer_payload_bytes(l) as f64) / (1024.0 * 1024.0 * 1024.0);
                     if acc_gib + lg <= budget {
                         acc_gib += lg;
                         count += 1;
@@ -661,6 +1035,7 @@ impl Fq15RoutedMoe {
             let bias = upload_bytes(&mut allocs, gpu, &b_bytes)?;
             let bias_vl = upload_bytes(&mut allocs, gpu, &bvl_bytes)?;
 
+            let mut apex_layer_dev: Option<ApexLayerDev> = None;
             let storage = match format {
                 Fq15Format::Base3Sign1b => {
                     let mut order: Vec<usize> = (0..ROUTER_EXPERTS).collect();
@@ -686,6 +1061,89 @@ impl Fq15RoutedMoe {
                     LayerStorage::Resident {
                         expert_ptrs: upload_bytes(&mut allocs, gpu, &p_bytes)?,
                         expert_is_b3: Some(upload_bytes(&mut allocs, gpu, &is_b3)?),
+                    }
+                }
+                Fq15Format::QtipApex => {
+                    let hdr = &apex_headers
+                        .as_ref()
+                        .context("missing parsed QTIPA001 headers")?[l];
+                    let layer_path = fq15_dir.join("layers").join(format!("layer-{l:02}.qtipa"));
+                    let file = File::open(&layer_path)
+                        .with_context(|| format!("opening {}", layer_path.display()))?;
+                    let mut sign_off = QTIPA_HEADER_BYTES as u64;
+                    let suh_dev = if (hdr.flags & QTIPA_FLAG_HAS_SUH) != 0 {
+                        let mut suh = vec![0u8; hidden / 8];
+                        file.read_exact_at(&mut suh, sign_off)?;
+                        sign_off += suh.len() as u64;
+                        upload_bytes(&mut allocs, gpu, &suh)?
+                    } else {
+                        DevicePtr(0)
+                    };
+                    let svh_dev = if (hdr.flags & QTIPA_FLAG_HAS_SVH) != 0 {
+                        let mut svh = vec![0u8; inter / 8];
+                        file.read_exact_at(&mut svh, sign_off)?;
+                        upload_bytes(&mut allocs, gpu, &svh)?
+                    } else {
+                        DevicePtr(0)
+                    };
+                    let vp_baked = (hdr.flags & QTIPA_FLAG_VP_BAKED) != 0;
+                    let vp_gains = ApexVpGains::from_env(vp_baked);
+
+                    if l < resident_limit {
+                        let mut host_payload = vec![0u8; hdr.payload_bytes];
+                        file.read_exact_at(&mut host_payload, hdr.payload_offset)?;
+                        drop_page_cache(&file);
+                        if !vp_gains.is_identity() {
+                            for eid in 0..ROUTER_EXPERTS {
+                                let start = hdr.rel_offsets[eid] as usize;
+                                let end = hdr.rel_offsets[eid + 1] as usize;
+                                scale_apex_expert_rscales(
+                                    &mut host_payload[start..end],
+                                    hidden,
+                                    inter,
+                                    hdr.meta[eid],
+                                    vp_gains,
+                                );
+                            }
+                        }
+                        let slab_dev = allocs.alloc(gpu, host_payload.len())?;
+                        gpu.copy_h2d(&host_payload, slab_dev)?;
+                        total_uma_bytes += host_payload.len() as u64;
+
+                        let ptrs: Vec<u64> = (0..ROUTER_EXPERTS)
+                            .map(|eid| slab_dev.0 + hdr.rel_offsets[eid])
+                            .collect();
+                        let p_bytes: Vec<u8> = ptrs.iter().flat_map(|x| x.to_le_bytes()).collect();
+                        let m_bytes: Vec<u8> =
+                            hdr.meta.iter().flat_map(|m| m.to_le_bytes()).collect();
+                        let meta_dev = upload_bytes(&mut allocs, gpu, &m_bytes)?;
+                        apex_layer_dev = Some(ApexLayerDev {
+                            flags: hdr.flags,
+                            payload_offset: hdr.payload_offset,
+                            rel_offsets: hdr.rel_offsets.clone(),
+                            host_meta: hdr.meta.clone(),
+                            meta_dev: Some(meta_dev),
+                            suh_dev,
+                            svh_dev,
+                            vp_gains,
+                        });
+                        LayerStorage::Resident {
+                            expert_ptrs: upload_bytes(&mut allocs, gpu, &p_bytes)?,
+                            expert_is_b3: None,
+                        }
+                    } else {
+                        nvme_layers += 1;
+                        apex_layer_dev = Some(ApexLayerDev {
+                            flags: hdr.flags,
+                            payload_offset: hdr.payload_offset,
+                            rel_offsets: hdr.rel_offsets.clone(),
+                            host_meta: hdr.meta.clone(),
+                            meta_dev: None,
+                            suh_dev,
+                            svh_dev,
+                            vp_gains,
+                        });
+                        LayerStorage::NvmeFile { file }
                     }
                 }
                 Fq15Format::E811
@@ -786,30 +1244,54 @@ impl Fq15RoutedMoe {
                 blk_bytes,
                 vp_gain_gu: l_vp_gu,
                 vp_gain_down: l_vp_dn,
+                apex: apex_layer_dev,
             });
             allocs.adopt(r.gate_w);
             ordered_routers.push(r);
         }
 
         let overflow = if nvme_layers > 0 {
-            let max_unique = ROUTER_EXPERTS; // up to 384 unique experts for huge prefill chunks (<= 2.29 GiB)
-            // Keep staging lean: cap at 64 unique experts (~400 MiB) and batch-loop if a chunk hits > 64!
-            // Actually for C=1 decode only 6 experts are ever hit; for prefill up to 384 (2.29 GiB).
-            // Use 384 only if avail > 12 GiB, else 64 (still handles t=1..10 cleanly; chunked prefill can use 256).
             let stage_slots = if mem_available_gib() > 8.0 {
                 ROUTER_EXPERTS
             } else {
                 64
             };
-            let _ = max_unique;
-            let slab_bytes = stage_slots * e811_exp_sz;
-            let slab_dev = allocs.alloc(gpu, slab_bytes)?;
+            let slab_bytes = if let Some(hdrs) = &apex_headers {
+                let max_nvme_layer_bytes = hdrs
+                    .iter()
+                    .skip(resident_limit)
+                    .map(|h| h.payload_bytes)
+                    .max()
+                    .unwrap_or(max_expert_bytes);
+                if stage_slots >= ROUTER_EXPERTS {
+                    max_nvme_layer_bytes
+                } else {
+                    max_nvme_layer_bytes.min(stage_slots * max_expert_bytes)
+                }
+            } else {
+                stage_slots * max_expert_bytes
+            };
+            let slab_dev = allocs.alloc(gpu, slab_bytes.max(256))?;
             let pick_ptrs_dev = allocs.alloc(gpu, (max_t * TOP_K * 8).max(256))?;
+            let (pick_meta_dev, expert_ptrs_dev, expert_meta_dev) =
+                if format == Fq15Format::QtipApex {
+                    (
+                        Some(allocs.alloc(gpu, (max_t * TOP_K * 8).max(256))?),
+                        Some(allocs.alloc(gpu, ROUTER_EXPERTS * 8)?),
+                        Some(allocs.alloc(gpu, ROUTER_EXPERTS * 8)?),
+                    )
+                } else {
+                    (None, None, None)
+                };
             Some(Mutex::new(OverflowStage {
                 max_unique: stage_slots,
+                slab_bytes,
                 slab_dev,
                 pick_ptrs_dev,
-                host_buf: vec![0u8; e811_exp_sz],
+                pick_meta_dev,
+                expert_ptrs_dev,
+                expert_meta_dev,
+                host_buf: vec![0u8; max_expert_bytes],
             }))
         } else {
             None
@@ -877,6 +1359,46 @@ impl Fq15RoutedMoe {
 
             let max_picks = max_t * TOP_K;
             let max_tiles = max_picks.min(ROUTER_EXPERTS) + (max_picks / 16);
+            let (r3, r2, r4, apex) = if format == Fq15Format::QtipApex {
+                let ak = QtipApexKernels {
+                    fwht1024_bf16: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_fwht1024_bf16_to_f32_sm121")?,
+                    fwht256_f32: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_fwht256_f32_batched_sm121")?,
+                    gate_up_v2: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_gate_up_v2_sm121")?,
+                    down_v2: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_combine_v2_sm121")?,
+                    gate_up_v2_verify: gpu.kernel(
+                        FQ15_TERNARY_MODULE,
+                        "fq15_qtip_apex_gate_up_v2_verify_sm121",
+                    )?,
+                    down_v2_verify: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_v2_verify_sm121")?,
+                    tc16_gate_up: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc16_gate_up_sm121")?,
+                    tc16_down: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc16_down_sm121")?,
+                    tc64_gate_up: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc64_gate_up_sm121")?,
+                    tc64_down: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc64_down_sm121")?,
+                };
+                (None, None, None, Some(ak))
+            } else {
+                (
+                    Some(load_rate("l12")?),
+                    if format == Fq15Format::QtipWf {
+                        Some(load_rate("b2")?)
+                    } else {
+                        None
+                    },
+                    if format == Fq15Format::QtipWf {
+                        Some(load_rate("b4")?)
+                    } else {
+                        None
+                    },
+                    None,
+                )
+            };
             Some(QtipTurbo {
                 lut4096_dev,
                 sum_down_f32: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_sum_down_f32_to_bf16_sm121")?,
@@ -884,17 +1406,10 @@ impl Fq15RoutedMoe {
                     .kernel(FQ15_TERNARY_MODULE, "fq15_build_tc_tiles_bm16_sm121")?,
                 build_tiles_64: gpu
                     .kernel(FQ15_TERNARY_MODULE, "fq15_build_tc_tiles_bm64_sm121")?,
-                r3: load_rate("l12")?,
-                r2: if format == Fq15Format::QtipWf {
-                    Some(load_rate("b2")?)
-                } else {
-                    None
-                },
-                r4: if format == Fq15Format::QtipWf {
-                    Some(load_rate("b4")?)
-                } else {
-                    None
-                },
+                r3,
+                r2,
+                r4,
+                apex,
                 down_picks_dev: zalloc(max_picks * hidden * 4)?,
                 sorted_picks_dev: zalloc(max_picks * 4)?,
                 tc_tiles_dev: zalloc((1 + 4 * max_tiles) * 4)?,
@@ -939,6 +1454,7 @@ impl Fq15RoutedMoe {
             routers: ordered_routers,
             layers,
             overflow,
+            activation_tap: None,
             all_mask,
             logits_dev,
             image_dev,
@@ -955,11 +1471,283 @@ impl Fq15RoutedMoe {
         })
     }
 
+    fn invoke_activation_tap(&self, ops: &Ops, layer: usize, t: usize, y: DevicePtr) -> Result<()> {
+        if let Some(tap) = &self.activation_tap {
+            tap.on_pre_fwht(
+                ops,
+                layer,
+                t,
+                y,
+                self.h_buf_dev,
+                self.route_idx_dev,
+                self.route_w_dev,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn launch_inter_fwht(&self, ops: &Ops, ld: &LayerFq15Dev, n_picks: usize) -> Result<()> {
+        let gpu = ops.gpu;
+        if let (Some(apex_ld), Some(qt)) = (&ld.apex, &self.qtip_turbo)
+            && let Some(ak) = &qt.apex
+            && (apex_ld.flags & QTIPA_FLAG_HAD_1024_256) != 0
+        {
+            return KernelLaunch::new(gpu, ak.fwht256_f32)
+                .grid([(self.inter / 256) as u32, n_picks as u32, 1])
+                .block([128, 1, 1])
+                .arg_ptr(self.h_buf_dev)
+                .arg_ptr(apex_ld.svh_dev)
+                .arg_i32(n_picks as i32)
+                .arg_i32(self.inter as i32)
+                .launch(ops.stream);
+        }
+        KernelLaunch::new(gpu, self.fwht_f32)
+            .grid([(self.inter / 128) as u32, n_picks as u32, 1])
+            .block([32, 1, 1])
+            .arg_ptr(self.h_buf_dev)
+            .arg_u32(n_picks as u32)
+            .arg_u32(self.inter as u32)
+            .launch(ops.stream)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal CUDA dispatch mirrors kernel parameter list for all 4 APEX regimes"
+    )]
+    fn launch_qtip_apex(
+        &self,
+        ops: &Ops,
+        layer: usize,
+        ld: &LayerFq15Dev,
+        y: DevicePtr,
+        expert_ptrs: DevicePtr,
+        expert_meta: DevicePtr,
+        t: usize,
+        staged_mode: i32,
+        out: DevicePtr,
+    ) -> Result<()> {
+        let gpu = ops.gpu;
+        let qt = self
+            .qtip_turbo
+            .as_ref()
+            .context("missing QtipTurbo for QtipApex")?;
+        let ak = qt
+            .apex
+            .as_ref()
+            .context("missing QtipApexKernels for QtipApex")?;
+        let n_picks = t * TOP_K;
+        if t == 1 {
+            // Regime 1 (M=1 decode): APEX V2 half-warp + 16 KB LUT4096 (26.6 KB / 21.0 KB SMEM).
+            KernelLaunch::new(gpu, ak.gate_up_v2)
+                .grid([(self.inter as u32).div_ceil(16), n_picks as u32, 1])
+                .block([256, 1, 1])
+                .shared_mem((16384 + self.hidden * 2) as u32)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(self.route_idx_dev)
+                .arg_ptr(self.route_w_dev)
+                .arg_ptr(self.x_rot_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_i32(t as i32)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .arg_f32(self.swiglu_limit)
+                .arg_i32(staged_mode)
+                .launch(ops.stream)?;
+            self.invoke_activation_tap(ops, layer, t, y)?;
+            self.launch_inter_fwht(ops, ld, n_picks)?;
+            KernelLaunch::new(gpu, ak.down_v2)
+                .grid([(self.hidden as u32).div_ceil(16), t as u32, 1])
+                .block([256, 1, 1])
+                .shared_mem((16384 + self.inter * 2) as u32)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(self.route_idx_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_ptr(out)
+                .arg_i32(t as i32)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .arg_i32(staged_mode)
+                .launch(ops.stream)?;
+        } else if t <= 16 {
+            // Regime 2 (M=2..16 DSpark verify): APEX V2-Verify deduplicated per-expert
+            // (24.2 KB / 24.1 KB SMEM -> 3-4 CTAs/SM, reads weights ONCE per expert tile).
+            let max_tiles = (n_picks.min(ROUTER_EXPERTS) + (n_picks / 16)) as u32;
+            const APEX_VERIFY_SMEM: u32 = 16384 + 16 * 128 * 4;
+            KernelLaunch::new(gpu, qt.build_tiles_16)
+                .grid([1, 1, 1])
+                .block([384, 1, 1])
+                .arg_ptr(self.route_idx_dev)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_i32(n_picks as i32)
+                .launch(ops.stream)?;
+            KernelLaunch::new(gpu, ak.gate_up_v2_verify)
+                .grid([(self.inter as u32).div_ceil(16), max_tiles, 1])
+                .block([256, 1, 1])
+                .shared_mem(APEX_VERIFY_SMEM)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_ptr(self.route_w_dev)
+                .arg_ptr(self.x_rot_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .arg_f32(self.swiglu_limit)
+                .launch(ops.stream)?;
+            self.invoke_activation_tap(ops, layer, t, y)?;
+            self.launch_inter_fwht(ops, ld, n_picks)?;
+            KernelLaunch::new(gpu, ak.down_v2_verify)
+                .grid([(self.hidden as u32).div_ceil(16), max_tiles, 1])
+                .block([256, 1, 1])
+                .shared_mem(APEX_VERIFY_SMEM)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_ptr(qt.down_picks_dev)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .launch(ops.stream)?;
+            KernelLaunch::new(gpu, qt.sum_down_f32)
+                .grid([(self.hidden as u32).div_ceil(256), t as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(qt.down_picks_dev)
+                .arg_ptr(out)
+                .arg_i32(t as i32)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .launch(ops.stream)?;
+        } else if t <= 768 {
+            // Regime 3 (M=17..768 short/med prefill): APEX TC16 Tensor-Core m16n8k16 (38.1 KB SMEM).
+            let max_tiles = (n_picks.min(ROUTER_EXPERTS) + (n_picks / 16)) as u32;
+            const TC16_SMEM: u32 = 16384 + (16 + 64) * 136 * 2;
+            KernelLaunch::new(gpu, qt.build_tiles_16)
+                .grid([1, 1, 1])
+                .block([384, 1, 1])
+                .arg_ptr(self.route_idx_dev)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_i32(n_picks as i32)
+                .launch(ops.stream)?;
+            KernelLaunch::new(gpu, ak.tc16_gate_up)
+                .grid([(self.inter as u32).div_ceil(64), max_tiles, 1])
+                .block([256, 1, 1])
+                .shared_mem(TC16_SMEM)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_ptr(self.route_w_dev)
+                .arg_ptr(self.x_rot_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .arg_f32(self.swiglu_limit)
+                .launch(ops.stream)?;
+            self.invoke_activation_tap(ops, layer, t, y)?;
+            self.launch_inter_fwht(ops, ld, n_picks)?;
+            KernelLaunch::new(gpu, ak.tc16_down)
+                .grid([(self.hidden as u32).div_ceil(64), max_tiles, 1])
+                .block([256, 1, 1])
+                .shared_mem(TC16_SMEM)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_ptr(qt.down_picks_dev)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .launch(ops.stream)?;
+            KernelLaunch::new(gpu, qt.sum_down_f32)
+                .grid([(self.hidden as u32).div_ceil(256), t as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(qt.down_picks_dev)
+                .arg_ptr(out)
+                .arg_i32(t as i32)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .launch(ops.stream)?;
+        } else {
+            // Regime 4 (t > 768 long prefill): APEX TC64 Dual-B Tensor-Core m16n8k16 (44.0 KB SMEM).
+            let max_tiles = (n_picks.min(ROUTER_EXPERTS) + (n_picks / 64)) as u32;
+            const TC64_SMEM: u32 = 16384 + (64 + 128) * 72 * 2;
+            KernelLaunch::new(gpu, qt.build_tiles_64)
+                .grid([1, 1, 1])
+                .block([384, 1, 1])
+                .arg_ptr(self.route_idx_dev)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_i32(n_picks as i32)
+                .launch(ops.stream)?;
+            KernelLaunch::new(gpu, ak.tc64_gate_up)
+                .grid([(self.inter as u32).div_ceil(64), max_tiles, 1])
+                .block([256, 1, 1])
+                .shared_mem(TC64_SMEM)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_ptr(self.route_w_dev)
+                .arg_ptr(self.x_rot_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .arg_f32(self.swiglu_limit)
+                .launch(ops.stream)?;
+            self.invoke_activation_tap(ops, layer, t, y)?;
+            self.launch_inter_fwht(ops, ld, n_picks)?;
+            KernelLaunch::new(gpu, ak.tc64_down)
+                .grid([(self.hidden as u32).div_ceil(128), max_tiles, 1])
+                .block([256, 1, 1])
+                .shared_mem(TC64_SMEM)
+                .arg_ptr(qt.lut4096_dev)
+                .arg_ptr(expert_ptrs)
+                .arg_ptr(expert_meta)
+                .arg_ptr(qt.sorted_picks_dev)
+                .arg_ptr(qt.tc_tiles_dev)
+                .arg_ptr(self.h_buf_dev)
+                .arg_ptr(qt.down_picks_dev)
+                .arg_i32(self.hidden as i32)
+                .arg_i32(self.inter as i32)
+                .launch(ops.stream)?;
+            KernelLaunch::new(gpu, qt.sum_down_f32)
+                .grid([(self.hidden as u32).div_ceil(256), t as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(qt.down_picks_dev)
+                .arg_ptr(out)
+                .arg_i32(t as i32)
+                .arg_i32(TOP_K as i32)
+                .arg_i32(self.hidden as i32)
+                .launch(ops.stream)?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn launch_e8_mixed(
         &self,
         ops: &Ops,
+        layer: usize,
         ldev: &LayerFq15Dev,
+        y: DevicePtr,
         ptrs: DevicePtr,
         t: usize,
         staged_mode: u32,
@@ -1028,6 +1816,7 @@ impl Fq15RoutedMoe {
             }
         }
 
+        self.invoke_activation_tap(ops, layer, t, y)?;
         KernelLaunch::new(gpu, self.fwht_f32)
             .grid([(self.inter / 128) as u32, n_picks as u32, 1])
             .block([32, 1, 1])
@@ -1138,15 +1927,30 @@ impl V41RoutedMoe for Fq15RoutedMoe {
             .arg_f32(self.route_scale)
             .launch(ops.stream)?;
 
-        // 2. Batched BF16 -> F32 FWHT-128 on input `y`
-        KernelLaunch::new(gpu, self.fwht_bf16)
-            .grid([(self.hidden / 128) as u32, t as u32, 1])
-            .block([32, 1, 1])
-            .arg_ptr(y)
-            .arg_ptr(self.x_rot_dev)
-            .arg_u32(t as u32)
-            .arg_u32(self.hidden as u32)
-            .launch(ops.stream)?;
+        // 2. Batched BF16 -> F32 input rotation (FWHT-1024+suh for APEX had_1024_256, else FWHT-128)
+        if let (Some(apex_ld), Some(qt)) = (&ld.apex, &self.qtip_turbo)
+            && let Some(ak) = &qt.apex
+            && (apex_ld.flags & QTIPA_FLAG_HAD_1024_256) != 0
+        {
+            KernelLaunch::new(gpu, ak.fwht1024_bf16)
+                .grid([(self.hidden / 1024) as u32, t as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(y)
+                .arg_ptr(self.x_rot_dev)
+                .arg_ptr(apex_ld.suh_dev)
+                .arg_i32(t as i32)
+                .arg_i32(self.hidden as i32)
+                .launch(ops.stream)?;
+        } else {
+            KernelLaunch::new(gpu, self.fwht_bf16)
+                .grid([(self.hidden / 128) as u32, t as u32, 1])
+                .block([32, 1, 1])
+                .arg_ptr(y)
+                .arg_ptr(self.x_rot_dev)
+                .arg_u32(t as u32)
+                .arg_u32(self.hidden as u32)
+                .launch(ops.stream)?;
+        }
 
         match (self.format, &ld.storage) {
             (
@@ -1173,6 +1977,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     .arg_f32(self.swiglu_limit)
                     .launch(ops.stream)?;
 
+                self.invoke_activation_tap(ops, layer, t, y)?;
                 KernelLaunch::new(gpu, self.fwht_f32)
                     .grid([(self.inter / 128) as u32, (t * TOP_K) as u32, 1])
                     .block([32, 1, 1])
@@ -1195,6 +2000,127 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     .arg_u32(self.hidden as u32)
                     .arg_u32(self.inter as u32)
                     .launch(ops.stream)?;
+            }
+            (Fq15Format::QtipApex, LayerStorage::Resident { expert_ptrs, .. }) => {
+                let apex_ld = ld.apex.as_ref().context("missing ApexLayerDev")?;
+                let meta_dev = apex_ld
+                    .meta_dev
+                    .context("missing resident APEX expert_meta")?;
+                self.launch_qtip_apex(ops, layer, ld, y, *expert_ptrs, meta_dev, t, 0, out)?;
+            }
+            (Fq15Format::QtipApex, LayerStorage::NvmeFile { file }) => {
+                let apex_ld = ld.apex.as_ref().context("missing ApexLayerDev")?;
+                gpu.synchronize(ops.stream)?;
+                let n_picks = t * TOP_K;
+                let mut idx_raw = vec![0u8; n_picks * 4];
+                gpu.copy_d2h(self.route_idx_dev, &mut idx_raw)?;
+                let eids: Vec<usize> = idx_raw
+                    .chunks_exact(4)
+                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
+                    .collect();
+
+                let mut stage = self
+                    .overflow
+                    .as_ref()
+                    .context("missing overflow stage")?
+                    .lock()
+                    .expect("overflow stage poisoned");
+
+                let mut eid_to_addr: HashMap<usize, u64> = HashMap::new();
+                let mut cur_off = 0usize;
+                let mut pick_ptrs = Vec::with_capacity(n_picks);
+                let mut pick_meta_bytes = Vec::with_capacity(n_picks * 8);
+                let mut staged_expert_ptrs = vec![0u64; ROUTER_EXPERTS];
+                let mut staged_expert_meta_bytes = vec![0u8; ROUTER_EXPERTS * 8];
+                for &eid in &eids {
+                    let meta = apex_ld.host_meta[eid];
+                    let addr = if let Some(&a) = eid_to_addr.get(&eid) {
+                        a
+                    } else {
+                        ensure!(
+                            eid_to_addr.len() < stage.max_unique,
+                            "overflow stage capacity {} exceeded on APEX layer {layer}",
+                            stage.max_unique
+                        );
+                        let rel_start = apex_ld.rel_offsets[eid];
+                        let exp_len = (apex_ld.rel_offsets[eid + 1] - rel_start) as usize;
+                        ensure!(
+                            cur_off + exp_len <= stage.slab_bytes,
+                            "overflow slab bytes {} exceeded on APEX layer {layer} (need {})",
+                            stage.slab_bytes,
+                            cur_off + exp_len
+                        );
+                        let file_off = apex_ld.payload_offset + rel_start;
+                        let dst = DevicePtr(stage.slab_dev.0 + (cur_off as u64));
+                        let buf = &mut stage.host_buf[..exp_len];
+                        file.read_exact_at(buf, file_off)?;
+                        if !apex_ld.vp_gains.is_identity() {
+                            scale_apex_expert_rscales(
+                                buf,
+                                self.hidden,
+                                self.inter,
+                                meta,
+                                apex_ld.vp_gains,
+                            );
+                        }
+                        gpu.copy_h2d(buf, dst)?;
+                        cur_off += exp_len;
+                        eid_to_addr.insert(eid, dst.0);
+                        staged_expert_ptrs[eid] = dst.0;
+                        staged_expert_meta_bytes[eid * 8..(eid + 1) * 8]
+                            .copy_from_slice(&meta.to_le_bytes());
+                        dst.0
+                    };
+                    pick_ptrs.push(addr);
+                    pick_meta_bytes.extend_from_slice(&meta.to_le_bytes());
+                }
+                drop_page_cache(file);
+
+                if t == 1 {
+                    let ptr_bytes: Vec<u8> =
+                        pick_ptrs.iter().flat_map(|x| x.to_le_bytes()).collect();
+                    let pick_meta_dev = stage
+                        .pick_meta_dev
+                        .context("missing overflow pick_meta_dev for QtipApex")?;
+                    gpu.copy_h2d(&ptr_bytes, stage.pick_ptrs_dev)?;
+                    gpu.copy_h2d(&pick_meta_bytes, pick_meta_dev)?;
+                    self.launch_qtip_apex(
+                        ops,
+                        layer,
+                        ld,
+                        y,
+                        stage.pick_ptrs_dev,
+                        pick_meta_dev,
+                        t,
+                        1,
+                        out,
+                    )?;
+                } else {
+                    let ptr_bytes: Vec<u8> = staged_expert_ptrs
+                        .iter()
+                        .flat_map(|x| x.to_le_bytes())
+                        .collect();
+                    let expert_ptrs_dev = stage
+                        .expert_ptrs_dev
+                        .context("missing overflow expert_ptrs_dev for QtipApex")?;
+                    let expert_meta_dev = stage
+                        .expert_meta_dev
+                        .context("missing overflow expert_meta_dev for QtipApex")?;
+                    gpu.copy_h2d(&ptr_bytes, expert_ptrs_dev)?;
+                    gpu.copy_h2d(&staged_expert_meta_bytes, expert_meta_dev)?;
+                    self.launch_qtip_apex(
+                        ops,
+                        layer,
+                        ld,
+                        y,
+                        expert_ptrs_dev,
+                        expert_meta_dev,
+                        t,
+                        0,
+                        out,
+                    )?;
+                }
+                gpu.synchronize(ops.stream)?;
             }
             (
                 Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12 | Fq15Format::QtipWf,
@@ -1223,6 +2149,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_f32(self.swiglu_limit)
                             .arg_i32(0)
                             .launch(ops.stream)?;
+                        self.invoke_activation_tap(ops, layer, t, y)?;
                         KernelLaunch::new(gpu, self.fwht_f32)
                             .grid([(self.inter / 128) as u32, n_picks as u32, 1])
                             .block([32, 1, 1])
@@ -1274,6 +2201,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_i32(self.inter as i32)
                             .arg_f32(self.swiglu_limit)
                             .launch(ops.stream)?;
+                        self.invoke_activation_tap(ops, layer, t, y)?;
                         KernelLaunch::new(gpu, self.fwht_f32)
                             .grid([(self.inter / 128) as u32, n_picks as u32, 1])
                             .block([32, 1, 1])
@@ -1332,6 +2260,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_i32(self.inter as i32)
                             .arg_f32(self.swiglu_limit)
                             .launch(ops.stream)?;
+                        self.invoke_activation_tap(ops, layer, t, y)?;
                         KernelLaunch::new(gpu, self.fwht_f32)
                             .grid([(self.inter / 128) as u32, n_picks as u32, 1])
                             .block([32, 1, 1])
@@ -1382,6 +2311,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                         .arg_u32(0u32)
                         .launch(ops.stream)?;
 
+                    self.invoke_activation_tap(ops, layer, t, y)?;
                     KernelLaunch::new(gpu, self.fwht_f32)
                         .grid([(self.inter / 128) as u32, (t * TOP_K) as u32, 1])
                         .block([32, 1, 1])
@@ -1487,6 +2417,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                         .arg_i32(1)
                         .launch(ops.stream)?;
 
+                    self.invoke_activation_tap(ops, layer, t, y)?;
                     KernelLaunch::new(gpu, self.fwht_f32)
                         .grid([(self.inter / 128) as u32, n_picks as u32, 1])
                         .block([32, 1, 1])
@@ -1529,6 +2460,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                         .arg_u32(1u32)
                         .launch(ops.stream)?;
 
+                    self.invoke_activation_tap(ops, layer, t, y)?;
                     KernelLaunch::new(gpu, self.fwht_f32)
                         .grid([(self.inter / 128) as u32, n_picks as u32, 1])
                         .block([32, 1, 1])
@@ -1556,7 +2488,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 gpu.synchronize(ops.stream)?;
             }
             (Fq15Format::E8Mixed, LayerStorage::Resident { expert_ptrs, .. }) => {
-                self.launch_e8_mixed(ops, ld, *expert_ptrs, t, 0, out)?;
+                self.launch_e8_mixed(ops, layer, ld, y, *expert_ptrs, t, 0, out)?;
             }
             (Fq15Format::E8Mixed, LayerStorage::NvmeFile { file }) => {
                 gpu.synchronize(ops.stream)?;
@@ -1601,12 +2533,164 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 let ptr_bytes: Vec<u8> = pick_ptrs.iter().flat_map(|x| x.to_le_bytes()).collect();
                 gpu.copy_h2d(&ptr_bytes, stage.pick_ptrs_dev)?;
 
-                self.launch_e8_mixed(ops, ld, stage.pick_ptrs_dev, t, 1, out)?;
+                self.launch_e8_mixed(ops, layer, ld, y, stage.pick_ptrs_dev, t, 1, out)?;
                 gpu.synchronize(ops.stream)?;
             }
             _ => anyhow::bail!("invalid Fq15RoutedMoe format/storage combination"),
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_synthetic_qtipa_header(
+        flags: u32,
+        payload_offset: u64,
+        absolute_offsets: bool,
+    ) -> (Vec<u8>, u64) {
+        let hidden = 5120usize;
+        let inter = 2304usize;
+        let mut hdr = vec![0u8; QTIPA_HEADER_BYTES];
+        hdr[0..8].copy_from_slice(QTIPA_MAGIC);
+        hdr[8..12].copy_from_slice(&flags.to_le_bytes());
+        hdr[12..16].copy_from_slice(&(ROUTER_EXPERTS as u32).to_le_bytes());
+        hdr[16..20].copy_from_slice(&(hidden as u32).to_le_bytes());
+        hdr[20..24].copy_from_slice(&(inter as u32).to_le_bytes());
+        hdr[24..32].copy_from_slice(&payload_offset.to_le_bytes());
+
+        let base = if absolute_offsets { payload_offset } else { 0 };
+        let mut rel = 0u64;
+        for eid in 0..ROUTER_EXPERTS {
+            let b_gu = 2u8 + (eid % 6) as u8;
+            let b_dn = 2u8 + ((eid * 3 + 1) % 6) as u8;
+            let w2_off = (2 * apex_mat_bytes(inter, hidden, b_gu)) as u32;
+            let exp_sz = apex_expert_bytes(hidden, inter, b_gu, b_dn) as u64;
+            let off_pos = 32 + eid * 8;
+            hdr[off_pos..off_pos + 8].copy_from_slice(&(base + rel).to_le_bytes());
+            let meta = ApexExpertMeta {
+                b_gu,
+                b_dn,
+                flags: 0,
+                w2_off,
+            };
+            let meta_pos = 3112 + eid * 8;
+            hdr[meta_pos..meta_pos + 8].copy_from_slice(&meta.to_le_bytes());
+            rel += exp_sz;
+        }
+        let end_pos = 32 + ROUTER_EXPERTS * 8;
+        hdr[end_pos..end_pos + 8].copy_from_slice(&(base + rel).to_le_bytes());
+        (hdr, payload_offset + rel)
+    }
+
+    #[test]
+    fn qtipa_header_parses_relative_and_absolute_offsets() {
+        let flags = QTIPA_FLAG_HAS_SUH | QTIPA_FLAG_HAS_SVH | QTIPA_FLAG_HAD_1024_256;
+        let (hdr_rel, len_rel) = build_synthetic_qtipa_header(flags, 7120, false);
+        let parsed_rel = parse_qtipa_header(&hdr_rel, len_rel, 5120, 2304).expect("relative hdr");
+        assert_eq!(parsed_rel.payload_offset, 7120);
+        assert_eq!(parsed_rel.rel_offsets[0], 0);
+        assert_eq!(parsed_rel.meta[0].b_gu, 2);
+        assert_eq!(parsed_rel.meta[5].b_gu, 7);
+
+        let (hdr_abs, len_abs) = build_synthetic_qtipa_header(flags, 7120, true);
+        let parsed_abs = parse_qtipa_header(&hdr_abs, len_abs, 5120, 2304).expect("absolute hdr");
+        assert_eq!(parsed_abs.rel_offsets, parsed_rel.rel_offsets);
+        assert_eq!(parsed_abs.meta, parsed_rel.meta);
+        assert_eq!(parsed_abs.max_expert_bytes, parsed_rel.max_expert_bytes);
+    }
+
+    #[test]
+    fn qtipa_header_rejects_corrupted_magic_and_rates() {
+        let (mut hdr, file_len) = build_synthetic_qtipa_header(0, 6192, false);
+        hdr[0] = b'X';
+        assert!(parse_qtipa_header(&hdr, file_len, 5120, 2304).is_err());
+
+        let (mut hdr2, file_len2) = build_synthetic_qtipa_header(0, 6192, false);
+        hdr2[3112] = 8; // invalid b_gu = 8
+        assert!(parse_qtipa_header(&hdr2, file_len2, 5120, 2304).is_err());
+
+        // Sign flags without had_1024_256 must fail loudly
+        let (hdr3, file_len3) = build_synthetic_qtipa_header(QTIPA_FLAG_HAS_SUH, 7120, false);
+        assert!(parse_qtipa_header(&hdr3, file_len3, 5120, 2304).is_err());
+    }
+
+    #[test]
+    fn apex_vp_gains_respect_baked_flag_and_overrides() {
+        let unbaked = ApexVpGains::from_env_with_reader(false, |_| None);
+        assert!((unbaked.for_bits(2) - 1.16).abs() < 1e-6);
+        assert!((unbaked.for_bits(3) - 1.12).abs() < 1e-6);
+        assert!((unbaked.for_bits(4) - 1.055).abs() < 1e-6);
+        assert!((unbaked.for_bits(5) - 1.025).abs() < 1e-6);
+        assert!((unbaked.for_bits(6) - 1.01).abs() < 1e-6);
+        assert!((unbaked.for_bits(7) - 1.00).abs() < 1e-6);
+        assert!(!unbaked.is_identity());
+
+        let baked = ApexVpGains::from_env_with_reader(true, |_| None);
+        assert!(baked.is_identity());
+
+        let baked_override = ApexVpGains::from_env_with_reader(true, |k| match k {
+            "ATLAS_DSV41_VP5_GAIN" => Some(1.04),
+            _ => None,
+        });
+        assert!((baked_override.for_bits(5) - 1.04).abs() < 1e-6);
+        assert!((baked_override.for_bits(3) - 1.00).abs() < 1e-6);
+        assert!(!baked_override.is_identity());
+    }
+
+    #[test]
+    fn scale_apex_expert_rscales_scales_only_rscale_regions() {
+        let hidden = 5120usize;
+        let inter = 2304usize;
+        let meta = ApexExpertMeta {
+            b_gu: 3,
+            b_dn: 5,
+            flags: 0,
+            w2_off: (2 * apex_mat_bytes(inter, hidden, 3)) as u32,
+        };
+        let total = apex_expert_bytes(hidden, inter, 3, 5);
+        let mut buf = vec![0xAAu8; total];
+
+        let w1_pack = inter * (hidden / 128) * 24;
+        let w1_mat = w1_pack + inter * 4;
+        let w2_off = meta.w2_off as usize;
+        let w2_pack = hidden * (inter / 128) * 40;
+
+        for (start, count) in [
+            (w1_pack, inter),
+            (w1_mat + w1_pack, inter),
+            (w2_off + w2_pack, hidden),
+        ] {
+            for i in 0..count {
+                buf[start + i * 4..start + (i + 1) * 4].copy_from_slice(&2.0f32.to_le_bytes());
+            }
+        }
+        let gains = ApexVpGains {
+            gains: [1.0, 1.0, 1.16, 1.12, 1.055, 1.025, 1.01, 1.00],
+        };
+        scale_apex_expert_rscales(&mut buf, hidden, inter, meta, gains);
+
+        // Packed bytes untouched
+        assert_eq!(buf[0], 0xAA);
+        assert_eq!(buf[w1_pack - 1], 0xAA);
+        assert_eq!(buf[w2_off], 0xAA);
+        // Rscales scaled by exact per-rate gains
+        let r1 = f32::from_le_bytes(buf[w1_pack..w1_pack + 4].try_into().expect("4B"));
+        let r3 = f32::from_le_bytes(
+            buf[w1_mat + w1_pack..w1_mat + w1_pack + 4]
+                .try_into()
+                .expect("4B"),
+        );
+        let r2 = f32::from_le_bytes(
+            buf[w2_off + w2_pack..w2_off + w2_pack + 4]
+                .try_into()
+                .expect("4B"),
+        );
+        assert!((r1 - 2.24).abs() < 1e-5, "r1={r1}");
+        assert!((r3 - 2.24).abs() < 1e-5, "r3={r3}");
+        assert!((r2 - 2.05).abs() < 1e-5, "r2={r2}");
     }
 }
