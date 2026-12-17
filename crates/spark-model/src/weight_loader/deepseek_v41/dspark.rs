@@ -296,7 +296,7 @@ impl Dspark {
         ids[0] = tok;
         gpu.copy_h2d_async(bytemuck_u32(&ids), fwd.ids_dev, ops.stream)?;
         gpu.copy_h2d_async(bytemuck_u32(&[tok]), self.ids, ops.stream)?;
-        ops.embed(fwd.embed, fwd.ids_dev, s.x, B, d)?;
+        ops.embed_maybe_fp8(fwd.embed, fwd.embed_fp8, fwd.ids_dev, s.x, B, d)?;
         ops.hc_expand(s.x, s.h, s.pre_mix, B, d)?;
         // The main window the drafts attend to: positions pos-128 .. pos-1 (-1 below 0).
         let main_last = pos as i64 - 1;

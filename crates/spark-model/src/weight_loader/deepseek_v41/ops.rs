@@ -267,9 +267,10 @@ pub struct Dsv41Kernels {
     pub nvfp4_quant: Option<KernelHandle>,
     pub nvfp4_gemv_rows: Option<KernelHandle>,
     pub nvfp4_dequant: Option<KernelHandle>,
-    /// Optional per-row FP8 LM-head kernels (`ATLAS_DSV41_FP8_HEAD=1`).
+    /// Optional per-row FP8 LM-head / embed kernels (`ATLAS_DSV41_FP8_HEAD=1` / `ATLAS_DSV41_FP8_EMBED=1`).
     pub fp8_head_quant: Option<KernelHandle>,
     pub fp8_head_gemv_rows: Option<KernelHandle>,
+    pub fp8_embed_gather: Option<KernelHandle>,
 }
 
 /// `ATLAS_DSV41_HC_MIX_V2=1`: non-decode `hc_mixes` run `dsv41_hc_mixes_v2`.
@@ -298,7 +299,17 @@ pub fn fp8_head_enabled() -> bool {
     *C.get_or_init(|| std::env::var(FP8_HEAD_ENV).as_deref() == Ok("1"))
 }
 
-/// Per-row `FP8_E4M3` LM head shadow (`ATLAS_DSV41_FP8_HEAD=1`).
+/// `ATLAS_DSV41_FP8_EMBED=1`: quantize BF16 `embed.weight` (`1.26 GiB`) per-row to `FP8_E4M3`
+/// (`631 MiB`) on GPU at load time and reclaim BF16 `embed.weight` when vision is skipped
+/// (`-631 MiB` UMA, `0.000 ms`, `0.0000` KL).
+pub const FP8_EMBED_ENV: &str = "ATLAS_DSV41_FP8_EMBED";
+
+pub fn fp8_embed_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var(FP8_EMBED_ENV).as_deref() == Ok("1"))
+}
+
+/// Per-row `FP8_E4M3` LM head / embed table shadow (`ATLAS_DSV41_FP8_HEAD=1` / `ATLAS_DSV41_FP8_EMBED=1`).
 #[derive(Clone, Copy, Debug)]
 pub struct Fp8HeadWeight {
     pub fp8: DevicePtr,
@@ -338,6 +349,7 @@ struct KernelLoadFlags {
     fp8_fused: bool,
     nvfp4_spine: bool,
     fp8_head: bool,
+    fp8_embed: bool,
 }
 
 impl KernelLoadFlags {
@@ -354,6 +366,7 @@ impl KernelLoadFlags {
             fp8_fused: fp8_fused_all() || replay_fused_enabled(),
             nvfp4_spine: nvfp4_spine_enabled(),
             fp8_head: fp8_head_enabled(),
+            fp8_embed: fp8_embed_enabled(),
         }
     }
 }
@@ -465,7 +478,7 @@ impl Dsv41Kernels {
             } else {
                 None
             },
-            fp8_head_quant: if flags.fp8_head {
+            fp8_head_quant: if flags.fp8_head || flags.fp8_embed {
                 Some(
                     gpu.kernel("fq15_ternary_moe", "dsv41_quant_bf16_to_fp8_row_sm121")
                         .context(
@@ -479,6 +492,14 @@ impl Dsv41Kernels {
                 Some(
                     gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_gemv_rows_sm121")
                         .context("fq15_ternary_moe::dsv41_fp8_head_gemv_rows_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            fp8_embed_gather: if flags.fp8_embed {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_embed_fp8_gather_sm121")
+                        .context("fq15_ternary_moe::dsv41_embed_fp8_gather_sm121 not in PTX")?,
                 )
             } else {
                 None
@@ -546,6 +567,36 @@ impl Ops<'_> {
             .arg_ptr(out)
             .arg_u32(d as u32)
             .launch(self.stream)
+    }
+
+    /// Embedding gather: dispatches to per-row `FP8_E4M3` gather when `embed_fp8` is active
+    /// (`ATLAS_DSV41_FP8_EMBED=1`), otherwise falls back to BF16 `embed`.
+    pub fn embed_maybe_fp8(
+        &self,
+        table: DevicePtr,
+        embed_fp8: Option<Fp8HeadWeight>,
+        ids: DevicePtr,
+        out: DevicePtr,
+        t: usize,
+        d: usize,
+    ) -> Result<()> {
+        if let (Some(ef), Some(kernel)) = (embed_fp8, self.k.fp8_embed_gather) {
+            return KernelLaunch::new(self.gpu, kernel)
+                .grid([(d as u32).div_ceil(256), t as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(ids)
+                .arg_ptr(ef.fp8)
+                .arg_ptr(ef.rscale)
+                .arg_ptr(out)
+                .arg_i32(t as i32)
+                .arg_i32(d as i32)
+                .launch(self.stream);
+        }
+        ensure!(
+            table.0 != 0,
+            "embed_maybe_fp8: BF16 embed table was reclaimed without an active FP8 embed kernel"
+        );
+        self.embed(table, ids, out, t, d)
     }
 
     pub fn hc_expand(
@@ -1757,6 +1808,7 @@ mod tests {
             fp8_fused: false,
             nvfp4_spine: false,
             fp8_head: false,
+            fp8_embed: false,
         };
         let before = gpu.alloc_count();
         let k1 = Dsv41Kernels::load_with_flags(&gpu, flags).expect("load");

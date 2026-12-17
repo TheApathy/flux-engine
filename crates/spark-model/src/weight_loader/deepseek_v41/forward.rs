@@ -266,6 +266,7 @@ pub struct V41Forward {
     pub blocks: Vec<V41BlockWeights>,
     pub attn: Vec<V41AttnWeights>,
     pub embed: DevicePtr,
+    pub embed_fp8: Option<super::ops::Fp8HeadWeight>,
     pub norm: DevicePtr,
     pub head: DevicePtr,
     pub head_fp8: Option<super::ops::Fp8HeadWeight>,
@@ -493,7 +494,33 @@ impl V41Forward {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed = bf16_tensor(store, "embed.weight", &[vocab, dims.hidden])?;
+        let mut embed = bf16_tensor(store, "embed.weight", &[vocab, dims.hidden])?;
+        let embed_fp8 = if super::ops::fp8_embed_enabled()
+            && std::env::var("ATLAS_DSV41_SKIP_VISION").as_deref() == Ok("1")
+        {
+            let t0 = std::time::Instant::now();
+            let mut track = |p: DevicePtr| guard.track(p);
+            let fe = ops.quantize_head_to_fp8(embed, vocab, dims.hidden, &mut track)?;
+            ops.gpu.synchronize(ops.stream)?;
+            let freed = store.release_consumed_alias(
+                "embed.weight",
+                embed,
+                spark_runtime::weights::WeightDtype::BF16,
+                ops.gpu,
+            )?;
+            embed = DevicePtr(0);
+            tracing::info!(
+                "dsv41: quantized embed [{vocab}, {}] to per-row FP8_E4M3 ({:.0} MiB, \
+                 reclaimed {:.0} MiB BF16) in {:.2}s",
+                dims.hidden,
+                (vocab * dims.hidden) as f64 / (1024.0 * 1024.0),
+                freed as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
+            Some(fe)
+        } else {
+            None
+        };
         let norm = bf16_tensor(store, "norm.weight", &[dims.hidden])?;
         let mut head = bf16_tensor(store, "head.weight", &[vocab, dims.hidden])?;
         let head_fp8 = if super::ops::fp8_head_enabled() {
@@ -538,6 +565,7 @@ impl V41Forward {
             dims,
             vocab,
             embed,
+            embed_fp8,
             norm,
             head,
             head_fp8,
@@ -617,6 +645,10 @@ impl V41Forward {
             a.adopt(t.sin);
         }
         a.adopt(self.ids_dev);
+        if let Some(fe) = self.embed_fp8 {
+            a.adopt(fe.fp8);
+            a.adopt(fe.rscale);
+        }
         if let Some(fh) = self.head_fp8 {
             a.adopt(fh.fp8);
             a.adopt(fh.rscale);
@@ -912,8 +944,9 @@ impl V41Forward {
             .copy_h2d_async(&dead, self.scratch.engram_dead, ops.stream)?;
         ops.gpu
             .copy_h2d_async(bytemuck_u32(ids), self.ids_dev, ops.stream)?;
-        ops.embed(
+        ops.embed_maybe_fp8(
             self.embed,
+            self.embed_fp8,
             self.ids_dev,
             self.scratch.x,
             t,
@@ -1637,7 +1670,14 @@ impl V41Forward {
         let s = &self.scratch;
         let last = layers.end == self.blocks.len();
         if layers.start == 0 {
-            ops.embed(self.embed, self.ids_dev, s.x, t, self.dims.hidden)?;
+            ops.embed_maybe_fp8(
+                self.embed,
+                self.embed_fp8,
+                self.ids_dev,
+                s.x,
+                t,
+                self.dims.hidden,
+            )?;
             ops.hc_expand(s.x, s.h, s.pre_mix, t, self.dims.hidden)?;
         }
         self.run_layers_pre(

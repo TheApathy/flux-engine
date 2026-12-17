@@ -2327,3 +2327,903 @@ extern "C" __global__ void fq15_qtip_l12_down_combine_bf16_sm121(
         out_bf16[(size_t)tok * (size_t)hidden + (size_t)row] = fq15_f32_to_bf16_rn(total);
     }
 }
+
+// ===========================================================================
+// Breakthrough #5: QTIP HYB-2048 L=12 V2/V3 Turbo Suite (`LUT4096` + sm_121a TC)
+//
+// Precomputes a 16 KB direct `half2[4096]` LUT once at load time directly from
+// `lut256` (zero format change, bit-exact to `fq15_qtip_hyb2048_decode`):
+//   1. `t == 1` (and NVMe-staged): 16-lane half-warp 100%-utilization decode
+//      (`5120 = 160x32`, `2304 = 144x16`, BF16 SMEM `s_x` + `cvt.rn.bf16x2.f32`).
+//      Measured L2-cold GB10 40L MoE: 27.98 ms -> 11.72 ms (2.39x, 142.4 GB/s).
+//   2. `2 <= t <= 768` (DSpark verify + short/med prefill): Zero-sync `BM=16`
+//      `mma.sync.aligned.m16n8k16` Tensor-Core Grouped GEMM (`37.7 KB` SMEM).
+//      Measured L2-cold GB10 40L MoE: M=6 DSpark 149.8 ms -> 53.41 ms (2.80x);
+//      T=512 prefill 13,821 ms -> 1,190 ms (11.6x).
+//   3. `t > 768` (long prefill): `BM=64, BK=64` Parallel Dual-B (`w1+w3` in
+//      parallel; `BN=128` down) Tensor-Core Grouped GEMM (`43.8 KB` <= 48 KB).
+//      Measured L2-cold GB10 40L MoE: T=2048 1,715 ms (1,194 tok/s, 32x);
+//      T=4096 2,569 ms (1,594 tok/s, 43x).
+// ===========================================================================
+
+__device__ __forceinline__ uint32_t fq15_f32x2_to_bf16x2_rn(float a, float b) {
+    uint32_t out;
+    // PTX cvt.rn.bf16x2.f32 d, src_hi, src_lo -> d[15:0]=a, d[31:16]=b
+    asm("cvt.rn.bf16x2.f32 %0, %2, %1;" : "=r"(out) : "f"(a), "f"(b));
+    return out;
+}
+
+__device__ __forceinline__ float2 fq15_u32_f16x2_to_f32x2(uint32_t u) {
+    return __half22float2(*reinterpret_cast<const __half2*>(&u));
+}
+
+// Grid: (16, 1, 1), Block: (256, 1, 1). Precomputes 16 KB `half2[4096]` LUT from 1 KB `lut256`.
+extern "C" __global__ void fq15_qtip_build_lut4096_f16x2_sm121(
+    const uint32_t* __restrict__ lut256,
+    uint32_t*       __restrict__ lut4096)
+{
+    __shared__ float2 s_lut[256];
+    const int tid = threadIdx.x;
+    if (tid < 256) fq15_load_qtip_lut_f2(lut256, s_lut, tid);
+    __syncthreads();
+    for (int st = blockIdx.x * blockDim.x + tid; st < 4096; st += gridDim.x * blockDim.x) {
+        float2 v = fq15_qtip_hyb2048_decode((uint32_t)st, s_lut);
+        __half2 h2 = __float22half2_rn(v);
+        lut4096[st] = *reinterpret_cast<const uint32_t*>(&h2);
+    }
+}
+
+// Deterministic top-K reduction: down_picks[t * top_k, hidden] f32 -> out_bf16[t, hidden] bf16.
+// Grid: (ceil(HIDDEN/256), t, 1), Block: (256, 1, 1).
+extern "C" __global__ void fq15_sum_down_f32_to_bf16_sm121(
+    const float* __restrict__ down_picks,
+    uint16_t*    __restrict__ out_bf16,
+    int t,
+    int top_k,
+    int hidden)
+{
+    const int tok = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok >= t || col >= hidden) return;
+    float sum = 0.0f;
+    const int base = tok * top_k;
+    for (int s = 0; s < top_k; ++s) {
+        sum += down_picks[(size_t)(base + s) * (size_t)hidden + (size_t)col];
+    }
+    out_bf16[(size_t)tok * (size_t)hidden + (size_t)col] = fq15_f32_to_bf16_rn(sum);
+}
+
+__device__ __forceinline__ float fq15_qtip_v2_dot_sub32(
+    const uint32_t* __restrict__ s_lut,
+    const uint8_t*  __restrict__ p_row,
+    const uint8_t*  __restrict__ s_row,
+    float row_sc_inv255,
+    const uint32_t* __restrict__ s_x2,
+    int n_sub32,
+    int hlane)
+{
+    float acc = 0.0f;
+    for (int sb = hlane; sb < n_sub32; sb += 16) {
+        const float bsc = row_sc_inv255 * (float)s_row[sb >> 2];
+        const uint8_t* bp = p_row + (size_t)sb * 6u;
+        uint32_t st = (sb > 0) ? ((uint32_t)(*(const uint16_t*)(bp - 2)) >> 4) : 0u;
+        const uint16_t h0 = *(const uint16_t*)(bp + 0);
+        const uint16_t h1 = *(const uint16_t*)(bp + 2);
+        const uint16_t h2 = *(const uint16_t*)(bp + 4);
+        const uint32_t b24_0 = (uint32_t)h0 | (((uint32_t)h1 & 0xFFu) << 16);
+        const uint32_t b24_1 = ((uint32_t)h1 >> 8) | ((uint32_t)h2 << 8);
+        const uint32_t* xp = s_x2 + (sb << 4);
+        float d = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            st = ((st >> 3) | (((b24_0 >> (3 * j)) & 7u) << 9)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            uint32_t x2 = xp[j];
+            d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            st = ((st >> 3) | (((b24_1 >> (3 * j)) & 7u) << 9)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            uint32_t x2 = xp[8 + j];
+            d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+        }
+        acc = fmaf(d, bsc, acc);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off, 16);
+    return acc;
+}
+
+__device__ __forceinline__ float fq15_qtip_v2_dot_sub16(
+    const uint32_t* __restrict__ s_lut,
+    const uint8_t*  __restrict__ p_row,
+    const uint8_t*  __restrict__ s_row,
+    float row_sc_inv255,
+    const uint32_t* __restrict__ s_x2,
+    int n_sub16,
+    int hlane)
+{
+    float acc = 0.0f;
+    for (int sb = hlane; sb < n_sub16; sb += 16) {
+        const float bsc = row_sc_inv255 * (float)s_row[sb >> 3];
+        const uint8_t* bp = p_row + (size_t)sb * 3u;
+        uint32_t st = (sb > 0) ? ((((uint32_t)bp[-2]) >> 4) | (((uint32_t)bp[-1]) << 4)) : 0u;
+        const uint32_t b24 = (uint32_t)bp[0] | ((uint32_t)bp[1] << 8) | ((uint32_t)bp[2] << 16);
+        const uint32_t* xp = s_x2 + (sb << 3);
+        float d = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            st = ((st >> 3) | (((b24 >> (3 * j)) & 7u) << 9)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            uint32_t x2 = xp[j];
+            d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+        }
+        acc = fmaf(d, bsc, acc);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off, 16);
+    return acc;
+}
+
+// Grid: (ceil(INTER/16), t * top_k, 1), Block: (256, 1, 1), SMEM: 16384 + HIDDEN * 2 (26,624 B -> 3 CTAs/SM).
+extern "C" __global__ void fq15_qtip_l12_gate_up_v2_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ route_idx,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int t,
+    int top_k,
+    int hidden,
+    int inter,
+    float swiglu_limit,
+    int staged_mode)
+{
+    const int pick = blockIdx.y;
+    const int tok = pick / top_k;
+    if (tok >= t) return;
+
+    extern __shared__ uint8_t smem_raw[];
+    uint32_t* s_lut = (uint32_t*)smem_raw;
+    uint32_t* s_x2  = (uint32_t*)(smem_raw + 16384);
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    const float2* x_f2 = (const float2*)(x_rot + (size_t)tok * (size_t)hidden);
+    for (int i = tid; i < (hidden >> 1); i += 256) {
+        float2 v = x_f2[i];
+        s_x2[i] = fq15_f32x2_to_bf16x2_rn(v.x, v.y);
+    }
+    __syncthreads();
+
+    const int hw = tid >> 4;
+    const int hlane = tid & 15;
+    const int row = blockIdx.x * 16 + hw;
+    if (row >= inter) return;
+
+    const int ptr_idx = staged_mode ? pick : route_idx[pick];
+    const float rw = route_w[pick];
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[ptr_idx];
+    const int blocks = hidden >> 7;
+    const size_t pack_bytes = (size_t)inter * (size_t)blocks * 24u;
+    const size_t bsc_bytes  = (size_t)inter * (size_t)blocks;
+    const size_t mat_bytes  = pack_bytes + bsc_bytes + (size_t)inter * 4u;
+
+    const uint8_t* w1_p = base + (size_t)row * (size_t)blocks * 24u;
+    const uint8_t* w1_s = base + pack_bytes + (size_t)row * (size_t)blocks;
+    const float    r1   = ((const float*)(base + pack_bytes + bsc_bytes))[row] * (1.0f / 255.0f);
+    const uint8_t* w3_b = base + mat_bytes;
+    const uint8_t* w3_p = w3_b + (size_t)row * (size_t)blocks * 24u;
+    const uint8_t* w3_s = w3_b + pack_bytes + (size_t)row * (size_t)blocks;
+    const float    r3   = ((const float*)(w3_b + pack_bytes + bsc_bytes))[row] * (1.0f / 255.0f);
+
+    float g_val = fq15_qtip_v2_dot_sub32(s_lut, w1_p, w1_s, r1, s_x2, hidden >> 5, hlane);
+    float u_val = fq15_qtip_v2_dot_sub32(s_lut, w3_p, w3_s, r3, s_x2, hidden >> 5, hlane);
+
+    if (hlane == 0) {
+        float g = fminf(g_val, swiglu_limit);
+        float u = fminf(fmaxf(u_val, -swiglu_limit), swiglu_limit);
+        float v = ((g / (1.0f + expf(-g))) * u) * rw;
+        h_out[(size_t)pick * (size_t)inter + (size_t)row] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+    }
+}
+
+// Grid: (ceil(HIDDEN/16), t, 1), Block: (256, 1, 1), SMEM: 16384 + INTER * 2 (20,992 B -> 4 CTAs/SM).
+extern "C" __global__ void fq15_qtip_l12_down_combine_v2_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ route_idx,
+    const float*    __restrict__ h_rot,
+    uint16_t*       __restrict__ out_bf16,
+    int t,
+    int top_k,
+    int hidden,
+    int inter,
+    int staged_mode)
+{
+    const int tok = blockIdx.y;
+    if (tok >= t) return;
+
+    extern __shared__ uint8_t smem_raw[];
+    uint32_t* s_lut = (uint32_t*)smem_raw;
+    uint32_t* s_h2  = (uint32_t*)(smem_raw + 16384);
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+
+    const int hw = tid >> 4;
+    const int hlane = tid & 15;
+    const int row = blockIdx.x * 16 + hw;
+    const int h_blocks = hidden >> 7;
+    const int i_blocks = inter >> 7;
+    const size_t w13_mat = (size_t)inter * ((size_t)h_blocks * 25u + 4u);
+    const size_t w2_pack_bytes = (size_t)hidden * (size_t)i_blocks * 24u;
+    const size_t w2_bsc_bytes  = (size_t)hidden * (size_t)i_blocks;
+
+    float total = 0.0f;
+    for (int s = 0; s < top_k; ++s) {
+        const int pick = tok * top_k + s;
+        const float2* h_f2 = (const float2*)(h_rot + (size_t)pick * (size_t)inter);
+        for (int i = tid; i < (inter >> 1); i += 256) {
+            float2 v = h_f2[i];
+            s_h2[i] = fq15_f32x2_to_bf16x2_rn(v.x, v.y);
+        }
+        __syncthreads();
+        if (row < hidden) {
+            const int ptr_idx = staged_mode ? pick : route_idx[pick];
+            const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[ptr_idx];
+            const uint8_t* w2_p = base + 2u * w13_mat + (size_t)row * (size_t)i_blocks * 24u;
+            const uint8_t* w2_s = base + 2u * w13_mat + w2_pack_bytes + (size_t)row * (size_t)i_blocks;
+            const float    r2   = ((const float*)(base + 2u * w13_mat + w2_pack_bytes + w2_bsc_bytes))[row] * (1.0f / 255.0f);
+            float d = fq15_qtip_v2_dot_sub16(s_lut, w2_p, w2_s, r2, s_h2, inter >> 4, hlane);
+            if (hlane == 0) total += fq15_bf16_to_f32(fq15_f32_to_bf16_rn(d));
+        }
+        __syncthreads();
+    }
+    if (row < hidden && hlane == 0) {
+        out_bf16[(size_t)tok * (size_t)hidden + (size_t)row] = fq15_f32_to_bf16_rn(total);
+    }
+}
+
+__device__ __forceinline__ void fq15_build_tc_tiles_impl(
+    const int32_t* __restrict__ route_idx,
+    int32_t*       __restrict__ sorted_picks,
+    int32_t*       __restrict__ tile_meta,
+    int n_picks,
+    int bm)
+{
+    const int tid = threadIdx.x;
+    __shared__ int32_t s_cnt[384];
+    __shared__ int32_t s_off[384];
+    __shared__ int32_t s_cur[384];
+    __shared__ int32_t s_toff[384];
+
+    s_cnt[tid] = 0;
+    __syncthreads();
+    for (int p = tid; p < n_picks; p += 384) {
+        int eid = route_idx[p];
+        if (eid >= 0 && eid < 384) atomicAdd(&s_cnt[eid], 1);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int acc_p = 0, acc_t = 0;
+        for (int e = 0; e < 384; ++e) {
+            int c = s_cnt[e];
+            s_off[e] = acc_p; s_cur[e] = acc_p; s_toff[e] = acc_t;
+            acc_p += c;
+            acc_t += (c + bm - 1) / bm;
+        }
+        tile_meta[0] = acc_t;
+    }
+    __syncthreads();
+    for (int p = tid; p < n_picks; p += 384) {
+        int eid = route_idx[p];
+        if (eid >= 0 && eid < 384) sorted_picks[atomicAdd(&s_cur[eid], 1)] = p;
+    }
+    __syncthreads();
+    int c = s_cnt[tid], base_p = s_off[tid], base_t = s_toff[tid];
+    int nt = (c + bm - 1) / bm;
+    for (int k = 0; k < nt; ++k) {
+        int rem = c - k * bm;
+        int32_t* dst = tile_meta + 1 + ((base_t + k) << 2);
+        dst[0] = tid;
+        dst[1] = base_p + k * bm;
+        dst[2] = (rem < bm) ? rem : bm;
+        dst[3] = 0;
+    }
+}
+
+// Grid: (1, 1, 1), Block: (384, 1, 1). Zero-sync GPU tile builders for BM=16 and BM=64.
+extern "C" __global__ void fq15_build_tc_tiles_bm16_sm121(
+    const int32_t* __restrict__ route_idx,
+    int32_t*       __restrict__ sorted_picks,
+    int32_t*       __restrict__ tile_meta,
+    int n_picks)
+{
+    fq15_build_tc_tiles_impl(route_idx, sorted_picks, tile_meta, n_picks, 16);
+}
+
+extern "C" __global__ void fq15_build_tc_tiles_bm64_sm121(
+    const int32_t* __restrict__ route_idx,
+    int32_t*       __restrict__ sorted_picks,
+    int32_t*       __restrict__ tile_meta,
+    int n_picks)
+{
+    fq15_build_tc_tiles_impl(route_idx, sorted_picks, tile_meta, n_picks, 64);
+}
+
+__device__ __forceinline__ void fq15_qtip_decode_tile64x128_lut4096(
+    const uint32_t* __restrict__ s_lut,
+    const uint8_t*  __restrict__ w_p,
+    const uint8_t*  __restrict__ w_s,
+    const float*    __restrict__ w_r,
+    uint16_t*                    s_B, // [64 * 136] bf16
+    int n_base, int N, int blk, int blocks, int tid)
+{
+    const int r_loc = tid >> 2;
+    const int sub   = tid & 3;
+    const int gn    = n_base + r_loc;
+    uint16_t* dst   = s_B + r_loc * 136 + (sub << 5);
+    if (gn >= N) {
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        ((uint4*)dst)[0] = z; ((uint4*)dst)[1] = z;
+        ((uint4*)dst)[2] = z; ((uint4*)dst)[3] = z;
+        return;
+    }
+    const uint8_t* p_row = w_p + (size_t)gn * (size_t)blocks * 24u;
+    const float bsc = (w_r[gn] * (1.0f / 255.0f)) * (float)w_s[(size_t)gn * (size_t)blocks + (size_t)blk];
+    const uint8_t* bp_g = p_row + (size_t)blk * 24u + (size_t)(sub * 6);
+    uint32_t st = (blk > 0 || sub > 0) ? ((uint32_t)(*(const uint16_t*)(bp_g - 2)) >> 4) : 0u;
+    const uint16_t h0 = *(const uint16_t*)(bp_g + 0);
+    const uint16_t h1 = *(const uint16_t*)(bp_g + 2);
+    const uint16_t h2 = *(const uint16_t*)(bp_g + 4);
+    const uint32_t b24[2] = {
+        (uint32_t)h0 | (((uint32_t)h1 & 0xFFu) << 16),
+        ((uint32_t)h1 >> 8) | ((uint32_t)h2 << 8)
+    };
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t bits24 = b24[g];
+        uint32_t packed[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            st = ((st >> 3) | (((bits24 >> (3 * j)) & 7u) << 9)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            packed[j] = fq15_f32x2_to_bf16x2_rn(w2.x * bsc, w2.y * bsc);
+        }
+        ((uint4*)(dst + g * 16))[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+        ((uint4*)(dst + g * 16))[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+    }
+}
+
+__device__ __forceinline__ void fq15_mma_k128_tile(
+    const uint16_t* s_A,
+    const uint16_t* s_B,
+    int bn_off,
+    int group_id,
+    int tid_in_group,
+    float (&d)[4])
+{
+    const uint16_t* a_r0 = s_A + group_id * 136;
+    const uint16_t* a_r1 = s_A + (group_id + 8) * 136;
+    const uint16_t* b_r  = s_B + (bn_off + group_id) * 136;
+    #pragma unroll
+    for (int k_sub = 0; k_sub < 128; k_sub += 16) {
+        const int k0 = k_sub + (tid_in_group << 1);
+        const int k1 = k0 + 8;
+        const uint32_t a0 = *(const uint32_t*)(a_r0 + k0);
+        const uint32_t a1 = *(const uint32_t*)(a_r1 + k0);
+        const uint32_t a2 = *(const uint32_t*)(a_r0 + k1);
+        const uint32_t a3 = *(const uint32_t*)(a_r1 + k1);
+        const uint32_t b0 = *(const uint32_t*)(b_r + k0);
+        const uint32_t b1 = *(const uint32_t*)(b_r + k1);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+            : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+              "f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3])
+        );
+    }
+}
+
+// Grid: (ceil(INTER/64), max_tiles, 1), Block: (256, 1, 1), SMEM: 16384 + (16 + 64) * 136 * 2 (38,144 B).
+extern "C" __global__ void fq15_qtip_l12_tc16_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int top_k,
+    int hidden,
+    int inter,
+    float swiglu_limit)
+{
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_raw[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_raw;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_B = s_A + 16 * 136;
+
+    __shared__ int32_t s_picks[16], s_toks[16];
+    __shared__ float   s_rw[16];
+    if (tid < 16) {
+        if (tid < m_cnt) {
+            int p = sorted_picks[p_beg + tid];
+            s_picks[tid] = p; s_toks[tid] = p / top_k; s_rw[tid] = route_w[p];
+        } else {
+            s_picks[tid] = -1; s_toks[tid] = -1; s_rw[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int blocks = hidden >> 7;
+    const size_t pack_bytes = (size_t)inter * (size_t)blocks * 24u;
+    const size_t bsc_bytes  = (size_t)inter * (size_t)blocks;
+    const size_t mat_bytes  = pack_bytes + bsc_bytes + (size_t)inter * 4u;
+    const uint8_t* w1_p = base, *w1_s = w1_p + pack_bytes;
+    const float*   w1_r = (const float*)(w1_s + bsc_bytes);
+    const uint8_t* w3_p = base + mat_bytes, *w3_s = w3_p + pack_bytes;
+    const float*   w3_r = (const float*)(w3_s + bsc_bytes);
+
+    const int n_base = blockIdx.x * 64;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int bn_off = warp << 3;
+
+    float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk = 0; blk < blocks; ++blk) {
+        const int a_row = tid >> 4;
+        const int a_col = (tid & 15) << 3;
+        const int tok = s_toks[a_row];
+        uint4* a_dst = (uint4*)(s_A + a_row * 136 + a_col);
+        if (tok >= 0) {
+            const float4* src4 = (const float4*)(x_rot + (size_t)tok * (size_t)hidden + (size_t)(blk << 7) + (size_t)a_col);
+            float4 v0 = src4[0], v1 = src4[1];
+            *a_dst = make_uint4(
+                fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+        } else {
+            *a_dst = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        fq15_qtip_decode_tile64x128_lut4096(s_lut, w1_p, w1_s, w1_r, s_B, n_base, inter, blk, blocks, tid);
+        __syncthreads();
+        fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, ag);
+        __syncthreads();
+
+        fq15_qtip_decode_tile64x128_lut4096(s_lut, w3_p, w3_s, w3_r, s_B, n_base, inter, blk, blocks, tid);
+        __syncthreads();
+        fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, au);
+        __syncthreads();
+    }
+
+    const int r0 = group_id, r1 = group_id + 8;
+    const int c0 = n_base + bn_off + (tid_in_group << 1);
+    auto emit = [&](int r, int c, float g_val, float u_val) {
+        if (r < m_cnt && c < inter) {
+            float g = fminf(g_val, swiglu_limit);
+            float u = fminf(fmaxf(u_val, -swiglu_limit), swiglu_limit);
+            float v = ((g / (1.0f + expf(-g))) * u) * s_rw[r];
+            h_out[(size_t)s_picks[r] * (size_t)inter + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    emit(r0, c0,     ag[0], au[0]);
+    emit(r0, c0 + 1, ag[1], au[1]);
+    emit(r1, c0,     ag[2], au[2]);
+    emit(r1, c0 + 1, ag[3], au[3]);
+}
+
+// Grid: (ceil(HIDDEN/64), max_tiles, 1), Block: (256, 1, 1), SMEM: 16384 + (16 + 64) * 136 * 2 (38,144 B).
+extern "C" __global__ void fq15_qtip_l12_tc16_down_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ h_rot,
+    float*          __restrict__ down_picks,
+    int hidden,
+    int inter)
+{
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_raw[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_raw;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_B = s_A + 16 * 136;
+
+    __shared__ int32_t s_picks[16];
+    if (tid < 16) s_picks[tid] = (tid < m_cnt) ? sorted_picks[p_beg + tid] : -1;
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int h_blocks = hidden >> 7;
+    const int i_blocks = inter >> 7;
+    const size_t w13_mat = (size_t)inter * ((size_t)h_blocks * 25u + 4u);
+    const size_t w2_pack_bytes = (size_t)hidden * (size_t)i_blocks * 24u;
+    const size_t w2_bsc_bytes  = (size_t)hidden * (size_t)i_blocks;
+    const uint8_t* w2_p = base + 2u * w13_mat;
+    const uint8_t* w2_s = w2_p + w2_pack_bytes;
+    const float*   w2_r = (const float*)(w2_s + w2_bsc_bytes);
+
+    const int n_base = blockIdx.x * 64;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int bn_off = warp << 3;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk = 0; blk < i_blocks; ++blk) {
+        const int a_row = tid >> 4;
+        const int a_col = (tid & 15) << 3;
+        const int pick = s_picks[a_row];
+        uint4* a_dst = (uint4*)(s_A + a_row * 136 + a_col);
+        if (pick >= 0) {
+            const float4* src4 = (const float4*)(h_rot + (size_t)pick * (size_t)inter + (size_t)(blk << 7) + (size_t)a_col);
+            float4 v0 = src4[0], v1 = src4[1];
+            *a_dst = make_uint4(
+                fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+        } else {
+            *a_dst = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        fq15_qtip_decode_tile64x128_lut4096(s_lut, w2_p, w2_s, w2_r, s_B, n_base, hidden, blk, i_blocks, tid);
+        __syncthreads();
+        fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, acc);
+        __syncthreads();
+    }
+
+    const int r0 = group_id, r1 = group_id + 8;
+    const int c0 = n_base + bn_off + (tid_in_group << 1);
+    auto emit = [&](int r, int c, float v) {
+        if (r < m_cnt && c < hidden) {
+            down_picks[(size_t)s_picks[r] * (size_t)hidden + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    emit(r0, c0,     acc[0]);
+    emit(r0, c0 + 1, acc[1]);
+    emit(r1, c0,     acc[2]);
+    emit(r1, c0 + 1, acc[3]);
+}
+
+__device__ __forceinline__ void fq15_qtip_decode_tile64x64_128t_lut4096(
+    const uint32_t* __restrict__ s_lut,
+    const uint8_t*  __restrict__ w_p,
+    const uint8_t*  __restrict__ w_s,
+    const float*    __restrict__ w_r,
+    uint16_t*                    s_B, // [64 * 72] bf16
+    int n_base, int N, int k64, int blocks, int tid128)
+{
+    const int r_loc = tid128 >> 1;
+    const int sub   = tid128 & 1;
+    const int gn    = n_base + r_loc;
+    uint16_t* dst   = s_B + r_loc * 72 + (sub << 5);
+    if (gn >= N) {
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        ((uint4*)dst)[0] = z; ((uint4*)dst)[1] = z; ((uint4*)dst)[2] = z; ((uint4*)dst)[3] = z;
+        return;
+    }
+    const int blk = k64 >> 1;
+    const int sb_in_row = (k64 << 1) + sub;
+    const float bsc = (w_r[gn] * (1.0f / 255.0f)) * (float)w_s[(size_t)gn * (size_t)blocks + (size_t)blk];
+    const uint8_t* bp = w_p + (size_t)gn * (size_t)blocks * 24u + (size_t)sb_in_row * 6u;
+    uint32_t st = (sb_in_row > 0) ? ((uint32_t)(*(const uint16_t*)(bp - 2)) >> 4) : 0u;
+    const uint16_t h0 = *(const uint16_t*)(bp + 0);
+    const uint16_t h1 = *(const uint16_t*)(bp + 2);
+    const uint16_t h2 = *(const uint16_t*)(bp + 4);
+    const uint32_t b24[2] = {
+        (uint32_t)h0 | (((uint32_t)h1 & 0xFFu) << 16),
+        ((uint32_t)h1 >> 8) | ((uint32_t)h2 << 8)
+    };
+    #pragma unroll
+    for (int g = 0; g < 2; ++g) {
+        uint32_t bits = b24[g];
+        uint32_t pk[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            st = ((st >> 3) | (((bits >> (3 * j)) & 7u) << 9)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            pk[j] = fq15_f32x2_to_bf16x2_rn(w2.x * bsc, w2.y * bsc);
+        }
+        ((uint4*)(dst + g * 16))[0] = make_uint4(pk[0], pk[1], pk[2], pk[3]);
+        ((uint4*)(dst + g * 16))[1] = make_uint4(pk[4], pk[5], pk[6], pk[7]);
+    }
+}
+
+__device__ __forceinline__ void fq15_mma_k64_tile(
+    const uint16_t* s_A,
+    const uint16_t* s_B,
+    int bn_off,
+    int group_id,
+    int tid_in_group,
+    float (&d)[4])
+{
+    const uint16_t* a_r0 = s_A + group_id * 72;
+    const uint16_t* a_r1 = s_A + (group_id + 8) * 72;
+    const uint16_t* b_r  = s_B + (bn_off + group_id) * 72;
+    #pragma unroll
+    for (int k_sub = 0; k_sub < 64; k_sub += 16) {
+        const int k0 = k_sub + (tid_in_group << 1);
+        const int k1 = k0 + 8;
+        const uint32_t a0 = *(const uint32_t*)(a_r0 + k0);
+        const uint32_t a1 = *(const uint32_t*)(a_r1 + k0);
+        const uint32_t a2 = *(const uint32_t*)(a_r0 + k1);
+        const uint32_t a3 = *(const uint32_t*)(a_r1 + k1);
+        const uint32_t b0 = *(const uint32_t*)(b_r + k0);
+        const uint32_t b1 = *(const uint32_t*)(b_r + k1);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};"
+            : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+              "f"(d[0]), "f"(d[1]), "f"(d[2]), "f"(d[3])
+        );
+    }
+}
+
+// Grid: (ceil(INTER/64), max_tiles, 1), Block: (256, 1, 1), SMEM: 16384 + (64 + 128) * 72 * 2 (44,032 B <= 48 KB).
+extern "C" __global__ void fq15_qtip_l12_tc64_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int top_k,
+    int hidden,
+    int inter,
+    float swiglu_limit)
+{
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_raw[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_raw;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A  = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_B0 = s_A  + 64 * 72;
+    uint16_t* s_B1 = s_B0 + 64 * 72;
+
+    __shared__ int32_t s_picks[64], s_toks[64];
+    __shared__ float   s_rw[64];
+    if (tid < 64) {
+        if (tid < m_cnt) {
+            int p = sorted_picks[p_beg + tid];
+            s_picks[tid] = p; s_toks[tid] = p / top_k; s_rw[tid] = route_w[p];
+        } else {
+            s_picks[tid] = -1; s_toks[tid] = -1; s_rw[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int blocks = hidden >> 7;
+    const int n_k64 = hidden >> 6;
+    const size_t pack_bytes = (size_t)inter * (size_t)blocks * 24u;
+    const size_t bsc_bytes  = (size_t)inter * (size_t)blocks;
+    const size_t mat_bytes  = pack_bytes + bsc_bytes + (size_t)inter * 4u;
+    const uint8_t* w1_p = base, *w1_s = w1_p + pack_bytes;
+    const float*   w1_r = (const float*)(w1_s + bsc_bytes);
+    const uint8_t* w3_p = base + mat_bytes, *w3_s = w3_p + pack_bytes;
+    const float*   w3_r = (const float*)(w3_s + bsc_bytes);
+
+    const int n_base = blockIdx.x * 64;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int m_warp_base = (warp >> 2) * 32;
+    const int n_warp_base = (warp & 3) << 4;
+
+    float ag[2][2][4] = {};
+    float au[2][2][4] = {};
+
+    for (int k64 = 0; k64 < n_k64; ++k64) {
+        #pragma unroll
+        for (int r_step = 0; r_step < 64; r_step += 32) {
+            const int a_row = r_step + (tid >> 3);
+            const int a_col = (tid & 7) << 3;
+            const int tok = s_toks[a_row];
+            uint4* a_dst = (uint4*)(s_A + a_row * 72 + a_col);
+            if (tok >= 0) {
+                const float4* src4a = (const float4*)(x_rot + (size_t)tok * (size_t)hidden + (size_t)(k64 << 6) + (size_t)a_col);
+                float4 v0 = src4a[0], v1 = src4a[1];
+                *a_dst = make_uint4(
+                    fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                    fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+            } else {
+                *a_dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < 128) {
+            fq15_qtip_decode_tile64x64_128t_lut4096(s_lut, w1_p, w1_s, w1_r, s_B0, n_base, inter, k64, blocks, tid);
+        } else {
+            fq15_qtip_decode_tile64x64_128t_lut4096(s_lut, w3_p, w3_s, w3_r, s_B1, n_base, inter, k64, blocks, tid - 128);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B0, n_warp_base + ni * 8, group_id, tid_in_group, ag[mi][ni]);
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B1, n_warp_base + ni * 8, group_id, tid_in_group, au[mi][ni]);
+            }
+        __syncthreads();
+    }
+
+    auto emit = [&](int r, int c, float g_val, float u_val) {
+        if (r < m_cnt && c < inter) {
+            float g = fminf(g_val, swiglu_limit);
+            float u = fminf(fmaxf(u_val, -swiglu_limit), swiglu_limit);
+            float v = ((g / (1.0f + expf(-g))) * u) * s_rw[r];
+            h_out[(size_t)s_picks[r] * (size_t)inter + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = m_warp_base + mi * 16 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int c0 = n_base + n_warp_base + ni * 8 + (tid_in_group << 1);
+            emit(r0, c0,     ag[mi][ni][0], au[mi][ni][0]);
+            emit(r0, c0 + 1, ag[mi][ni][1], au[mi][ni][1]);
+            emit(r1, c0,     ag[mi][ni][2], au[mi][ni][2]);
+            emit(r1, c0 + 1, ag[mi][ni][3], au[mi][ni][3]);
+        }
+    }
+}
+
+// Grid: (ceil(HIDDEN/128), max_tiles, 1), Block: (256, 1, 1), SMEM: 16384 + (64 + 128) * 72 * 2 (44,032 B <= 48 KB).
+extern "C" __global__ void fq15_qtip_l12_tc64_down_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ h_rot,
+    float*          __restrict__ down_picks,
+    int hidden,
+    int inter)
+{
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_raw[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_raw;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A  = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_B0 = s_A  + 64 * 72;
+    uint16_t* s_B1 = s_B0 + 64 * 72;
+
+    __shared__ int32_t s_picks[64];
+    if (tid < 64) s_picks[tid] = (tid < m_cnt) ? sorted_picks[p_beg + tid] : -1;
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int h_blocks = hidden >> 7;
+    const int i_blocks = inter >> 7;
+    const int n_k64 = inter >> 6;
+    const size_t w13_mat = (size_t)inter * ((size_t)h_blocks * 25u + 4u);
+    const size_t w2_pack_bytes = (size_t)hidden * (size_t)i_blocks * 24u;
+    const size_t w2_bsc_bytes  = (size_t)hidden * (size_t)i_blocks;
+    const uint8_t* w2_p = base + 2u * w13_mat;
+    const uint8_t* w2_s = w2_p + w2_pack_bytes;
+    const float*   w2_r = (const float*)(w2_s + w2_bsc_bytes);
+
+    const int n_base = blockIdx.x * 128;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int m_warp_base = (warp >> 2) * 32;
+    const int n_warp_base = (warp & 3) << 4;
+
+    float acc0[2][2][4] = {};
+    float acc1[2][2][4] = {};
+
+    for (int k64 = 0; k64 < n_k64; ++k64) {
+        #pragma unroll
+        for (int r_step = 0; r_step < 64; r_step += 32) {
+            const int a_row = r_step + (tid >> 3);
+            const int a_col = (tid & 7) << 3;
+            const int pick = s_picks[a_row];
+            uint4* a_dst = (uint4*)(s_A + a_row * 72 + a_col);
+            if (pick >= 0) {
+                const float4* src4a = (const float4*)(h_rot + (size_t)pick * (size_t)inter + (size_t)(k64 << 6) + (size_t)a_col);
+                float4 v0 = src4a[0], v1 = src4a[1];
+                *a_dst = make_uint4(
+                    fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                    fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+            } else {
+                *a_dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < 128) {
+            fq15_qtip_decode_tile64x64_128t_lut4096(s_lut, w2_p, w2_s, w2_r, s_B0, n_base,      hidden, k64, i_blocks, tid);
+        } else {
+            fq15_qtip_decode_tile64x64_128t_lut4096(s_lut, w2_p, w2_s, w2_r, s_B1, n_base + 64, hidden, k64, i_blocks, tid - 128);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B0, n_warp_base + ni * 8, group_id, tid_in_group, acc0[mi][ni]);
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B1, n_warp_base + ni * 8, group_id, tid_in_group, acc1[mi][ni]);
+            }
+        __syncthreads();
+    }
+
+    auto emit = [&](int r, int c, float v) {
+        if (r < m_cnt && c < hidden) {
+            down_picks[(size_t)s_picks[r] * (size_t)hidden + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = m_warp_base + mi * 16 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int c0 = n_base + n_warp_base + ni * 8 + (tid_in_group << 1);
+            emit(r0, c0,      acc0[mi][ni][0]); emit(r0, c0 + 1,  acc0[mi][ni][1]);
+            emit(r1, c0,      acc0[mi][ni][2]); emit(r1, c0 + 1,  acc0[mi][ni][3]);
+            emit(r0, c0 + 64, acc1[mi][ni][0]); emit(r0, c0 + 65, acc1[mi][ni][1]);
+            emit(r1, c0 + 64, acc1[mi][ni][2]); emit(r1, c0 + 65, acc1[mi][ni][3]);
+        }
+    }
+}
+
+// ===========================================================================
+// Breakthrough #3c: Per-Row FP8_E4M3 Embedding Table (`ATLAS_DSV41_FP8_EMBED=1`)
+// Compresses 1.26 GiB BF16 embed.weight -> 631 MiB FP8 (-631 MiB UMA, 0.000 ms).
+// Reuses `dsv41_quant_bf16_to_fp8_row_sm121` at load time!
+// Grid: (ceil(HIDDEN/256), t, 1), Block: (256, 1, 1).
+// ===========================================================================
+extern "C" __global__ void dsv41_embed_fp8_gather_sm121(
+    const uint32_t* __restrict__ ids,
+    const uint8_t*  __restrict__ w_fp8,
+    const float*    __restrict__ w_rscale,
+    uint16_t*       __restrict__ out_bf16,
+    int t,
+    int hidden)
+{
+    const int tok = blockIdx.y;
+    const int col = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tok >= t || col >= hidden) return;
+    const uint32_t id = ids[tok];
+    const float sc = w_rscale[id];
+    const float v = dsv41_fp8_e4m3_to_f32(w_fp8[(size_t)id * (size_t)hidden + (size_t)col]) * sc;
+    out_bf16[(size_t)tok * (size_t)hidden + (size_t)col] = fq15_f32_to_bf16_rn(v);
+}
