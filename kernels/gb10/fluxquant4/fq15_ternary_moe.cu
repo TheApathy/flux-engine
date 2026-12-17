@@ -2488,9 +2488,9 @@ extern "C" __global__ void fq15_qtip_l12_gate_up_v2_sm121(
     const int tok = pick / top_k;
     if (tok >= t) return;
 
-    extern __shared__ uint8_t smem_raw[];
-    uint32_t* s_lut = (uint32_t*)smem_raw;
-    uint32_t* s_x2  = (uint32_t*)(smem_raw + 16384);
+    extern __shared__ uint8_t smem_wf[];
+    uint32_t* s_lut = (uint32_t*)smem_wf;
+    uint32_t* s_x2  = (uint32_t*)(smem_wf + 16384);
     const int tid = threadIdx.x;
     for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
     const float2* x_f2 = (const float2*)(x_rot + (size_t)tok * (size_t)hidden);
@@ -2548,9 +2548,9 @@ extern "C" __global__ void fq15_qtip_l12_down_combine_v2_sm121(
     const int tok = blockIdx.y;
     if (tok >= t) return;
 
-    extern __shared__ uint8_t smem_raw[];
-    uint32_t* s_lut = (uint32_t*)smem_raw;
-    uint32_t* s_h2  = (uint32_t*)(smem_raw + 16384);
+    extern __shared__ uint8_t smem_wf[];
+    uint32_t* s_lut = (uint32_t*)smem_wf;
+    uint32_t* s_h2  = (uint32_t*)(smem_wf + 16384);
     const int tid = threadIdx.x;
     for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
 
@@ -2749,11 +2749,11 @@ extern "C" __global__ void fq15_qtip_l12_tc16_gate_up_sm121(
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
     const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ uint8_t smem_wf[];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_raw;
+    uint32_t* s_lut = (uint32_t*)smem_wf;
     for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_A = (uint16_t*)(smem_wf + 16384);
     uint16_t* s_B = s_A + 16 * 136;
 
     __shared__ int32_t s_picks[16], s_toks[16];
@@ -2846,11 +2846,11 @@ extern "C" __global__ void fq15_qtip_l12_tc16_down_sm121(
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
     const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ uint8_t smem_wf[];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_raw;
+    uint32_t* s_lut = (uint32_t*)smem_wf;
     for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_A = (uint16_t*)(smem_wf + 16384);
     uint16_t* s_B = s_A + 16 * 136;
 
     __shared__ int32_t s_picks[16];
@@ -3004,11 +3004,11 @@ extern "C" __global__ void fq15_qtip_l12_tc64_gate_up_sm121(
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
     const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ uint8_t smem_wf[];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_raw;
+    uint32_t* s_lut = (uint32_t*)smem_wf;
     for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A  = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_A  = (uint16_t*)(smem_wf + 16384);
     uint16_t* s_B0 = s_A  + 64 * 72;
     uint16_t* s_B1 = s_B0 + 64 * 72;
 
@@ -3118,11 +3118,11 @@ extern "C" __global__ void fq15_qtip_l12_tc64_down_sm121(
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
     const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
 
-    extern __shared__ uint8_t smem_raw[];
+    extern __shared__ uint8_t smem_wf[];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_raw;
+    uint32_t* s_lut = (uint32_t*)smem_wf;
     for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A  = (uint16_t*)(smem_raw + 16384);
+    uint16_t* s_A  = (uint16_t*)(smem_wf + 16384);
     uint16_t* s_B0 = s_A  + 64 * 72;
     uint16_t* s_B1 = s_B0 + 64 * 72;
 
@@ -3204,6 +3204,762 @@ extern "C" __global__ void fq15_qtip_l12_tc64_down_sm121(
         }
     }
 }
+
+// ===========================================================================
+// Breakthrough #6: Variable-Rate Water-Filled QTIP-L12 (`dsv41-qtipwf-k384`)
+// Exact 2-bit/pair (`1.071 bpw`, 16 B/128w) and 4-bit/pair (`2.071 bpw`, 32 B/128w)
+// V2/V3 kernels sharing the EXACT same 16 KB `LUT4096` (`half2[4096]`), tile builders,
+// and top-K sum reduction as 3-bit `QTIP-L12`!
+//   - B=2: 16 B/blk (4 B/sub32, 2 B/sub16), 100% aligned u32/u16 loads, 5.61 dB
+//   - B=4: 32 B/blk (8 B/sub32, 4 B/sub16), 100% aligned u32 loads, 11.27 dB (+3.01 dB SwiGLU!)
+// ===========================================================================
+
+template<int BITS>
+__device__ __forceinline__ float fq15_qtip_wf_dot_sub32(
+    const uint32_t* __restrict__ s_lut,
+    const uint8_t*  __restrict__ p_row,
+    const uint8_t*  __restrict__ s_row,
+    float row_sc_inv255,
+    const uint32_t* __restrict__ s_x2,
+    int n_sub32,
+    int hlane)
+{
+    const uint32_t* p32 = (const uint32_t*)p_row;
+    float acc = 0.0f;
+    for (int sb = hlane; sb < n_sub32; sb += 16) {
+        const float bsc = row_sc_inv255 * (float)s_row[sb >> 2];
+        const uint32_t* xp = s_x2 + (sb << 4);
+        float d = 0.0f;
+        if constexpr (BITS == 2) {
+            uint32_t st = (sb > 0) ? (p32[sb - 1] >> 20) : 0u;
+            const uint32_t w32 = p32[sb];
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                st = ((st >> 2) | (((w32 >> (2 * j)) & 3u) << 10)) & 0xFFFu;
+                float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+                uint32_t x2 = xp[j];
+                d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                    fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+            }
+        } else {
+            uint32_t st = (sb > 0) ? (p32[2 * sb - 1] >> 20) : 0u;
+            const uint32_t w0 = p32[2 * sb];
+            const uint32_t w1 = p32[2 * sb + 1];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                st = ((st >> 4) | (((w0 >> (4 * j)) & 15u) << 8)) & 0xFFFu;
+                float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+                uint32_t x2 = xp[j];
+                d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                    fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+            }
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                st = ((st >> 4) | (((w1 >> (4 * j)) & 15u) << 8)) & 0xFFFu;
+                float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+                uint32_t x2 = xp[8 + j];
+                d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                    fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+            }
+        }
+        acc = fmaf(d, bsc, acc);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off, 16);
+    return acc;
+}
+
+template<int BITS>
+__device__ __forceinline__ float fq15_qtip_wf_dot_sub16(
+    const uint32_t* __restrict__ s_lut,
+    const uint8_t*  __restrict__ p_row,
+    const uint8_t*  __restrict__ s_row,
+    float row_sc_inv255,
+    const uint32_t* __restrict__ s_x2,
+    int n_sub16,
+    int hlane)
+{
+    float acc = 0.0f;
+    for (int sb = hlane; sb < n_sub16; sb += 16) {
+        const float bsc = row_sc_inv255 * (float)s_row[sb >> 3];
+        const uint32_t* xp = s_x2 + (sb << 3);
+        float d = 0.0f;
+        if constexpr (BITS == 2) {
+            const uint16_t* p16 = (const uint16_t*)p_row;
+            uint32_t st = (sb > 0) ? ((uint32_t)p16[sb - 1] >> 4) : 0u;
+            const uint32_t w16 = (uint32_t)p16[sb];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                st = ((st >> 2) | (((w16 >> (2 * j)) & 3u) << 10)) & 0xFFFu;
+                float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+                uint32_t x2 = xp[j];
+                d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                    fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+            }
+        } else {
+            const uint32_t* p32 = (const uint32_t*)p_row;
+            uint32_t st = (sb > 0) ? (p32[sb - 1] >> 20) : 0u;
+            const uint32_t w32 = p32[sb];
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                st = ((st >> 4) | (((w32 >> (4 * j)) & 15u) << 8)) & 0xFFFu;
+                float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+                uint32_t x2 = xp[j];
+                d = fmaf(w2.x, __uint_as_float((x2 & 0xFFFFu) << 16),
+                    fmaf(w2.y, __uint_as_float(x2 & 0xFFFF0000u), d));
+            }
+        }
+        acc = fmaf(d, bsc, acc);
+    }
+    #pragma unroll
+    for (int off = 8; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off, 16);
+    return acc;
+}
+
+template<int BITS>
+__device__ __forceinline__ void fq15_qtip_wf_decode_sub32_to_bf16(
+    const uint32_t* __restrict__ s_lut,
+    const uint8_t*  __restrict__ w_p,
+    const uint8_t*  __restrict__ w_s,
+    const float*    __restrict__ w_r,
+    uint16_t*                    dst,
+    int gn, int N, int sb_in_row, int blocks)
+{
+    constexpr size_t BLK_PACK = (BITS == 2) ? 16u : 32u;
+    if (gn >= N) {
+        uint4 z = make_uint4(0u, 0u, 0u, 0u);
+        ((uint4*)dst)[0] = z; ((uint4*)dst)[1] = z;
+        ((uint4*)dst)[2] = z; ((uint4*)dst)[3] = z;
+        return;
+    }
+    const int blk = sb_in_row >> 2;
+    const float bsc = (w_r[gn] * (1.0f / 255.0f)) * (float)w_s[(size_t)gn * (size_t)blocks + (size_t)blk];
+    const uint32_t* p32 = (const uint32_t*)(w_p + (size_t)gn * (size_t)blocks * BLK_PACK);
+    uint32_t pk[16];
+    if constexpr (BITS == 2) {
+        uint32_t st = (sb_in_row > 0) ? (p32[sb_in_row - 1] >> 20) : 0u;
+        const uint32_t w32 = p32[sb_in_row];
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            st = ((st >> 2) | (((w32 >> (2 * j)) & 3u) << 10)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            pk[j] = fq15_f32x2_to_bf16x2_rn(w2.x * bsc, w2.y * bsc);
+        }
+    } else {
+        uint32_t st = (sb_in_row > 0) ? (p32[2 * sb_in_row - 1] >> 20) : 0u;
+        const uint32_t w0 = p32[2 * sb_in_row];
+        const uint32_t w1 = p32[2 * sb_in_row + 1];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            st = ((st >> 4) | (((w0 >> (4 * j)) & 15u) << 8)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            pk[j] = fq15_f32x2_to_bf16x2_rn(w2.x * bsc, w2.y * bsc);
+        }
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            st = ((st >> 4) | (((w1 >> (4 * j)) & 15u) << 8)) & 0xFFFu;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(s_lut[st]);
+            pk[8 + j] = fq15_f32x2_to_bf16x2_rn(w2.x * bsc, w2.y * bsc);
+        }
+    }
+    ((uint4*)dst)[0] = make_uint4(pk[0],  pk[1],  pk[2],  pk[3]);
+    ((uint4*)dst)[1] = make_uint4(pk[4],  pk[5],  pk[6],  pk[7]);
+    ((uint4*)dst)[2] = make_uint4(pk[8],  pk[9],  pk[10], pk[11]);
+    ((uint4*)dst)[3] = make_uint4(pk[12], pk[13], pk[14], pk[15]);
+}
+
+template<int BITS>
+__device__ __forceinline__ void fq15_qtip_wf_gate_up_v2_impl(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ route_idx,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int t, int top_k, int hidden, int inter, float swiglu_limit, int staged_mode)
+{
+    constexpr size_t BLK_PACK = (BITS == 2) ? 16u : 32u;
+    const int pick = blockIdx.y;
+    const int tok = pick / top_k;
+    if (tok >= t) return;
+
+    extern __shared__ uint8_t smem_wf_t[];
+    uint32_t* s_lut = (uint32_t*)smem_wf_t;
+    uint32_t* s_x2  = (uint32_t*)(smem_wf_t + 16384);
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    const float2* x_f2 = (const float2*)(x_rot + (size_t)tok * (size_t)hidden);
+    for (int i = tid; i < (hidden >> 1); i += 256) {
+        float2 v = x_f2[i];
+        s_x2[i] = fq15_f32x2_to_bf16x2_rn(v.x, v.y);
+    }
+    __syncthreads();
+
+    const int hw = tid >> 4;
+    const int hlane = tid & 15;
+    const int row = blockIdx.x * 16 + hw;
+    if (row >= inter) return;
+
+    const int ptr_idx = staged_mode ? pick : route_idx[pick];
+    const float rw = route_w[pick];
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[ptr_idx];
+    const int blocks = hidden >> 7;
+    const size_t pack_bytes = (size_t)inter * (size_t)blocks * BLK_PACK;
+    const size_t bsc_bytes  = (size_t)inter * (size_t)blocks;
+    const size_t mat_bytes  = pack_bytes + bsc_bytes + (size_t)inter * 4u;
+
+    const uint8_t* w1_p = base + (size_t)row * (size_t)blocks * BLK_PACK;
+    const uint8_t* w1_s = base + pack_bytes + (size_t)row * (size_t)blocks;
+    const float    r1   = ((const float*)(base + pack_bytes + bsc_bytes))[row] * (1.0f / 255.0f);
+    const uint8_t* w3_b = base + mat_bytes;
+    const uint8_t* w3_p = w3_b + (size_t)row * (size_t)blocks * BLK_PACK;
+    const uint8_t* w3_s = w3_b + pack_bytes + (size_t)row * (size_t)blocks;
+    const float    r3   = ((const float*)(w3_b + pack_bytes + bsc_bytes))[row] * (1.0f / 255.0f);
+
+    float g_val = fq15_qtip_wf_dot_sub32<BITS>(s_lut, w1_p, w1_s, r1, s_x2, hidden >> 5, hlane);
+    float u_val = fq15_qtip_wf_dot_sub32<BITS>(s_lut, w3_p, w3_s, r3, s_x2, hidden >> 5, hlane);
+
+    if (hlane == 0) {
+        float g = fminf(g_val, swiglu_limit);
+        float u = fminf(fmaxf(u_val, -swiglu_limit), swiglu_limit);
+        float v = ((g / (1.0f + expf(-g))) * u) * rw;
+        h_out[(size_t)pick * (size_t)inter + (size_t)row] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+    }
+}
+
+template<int BITS>
+__device__ __forceinline__ void fq15_qtip_wf_down_combine_v2_impl(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ route_idx,
+    const float*    __restrict__ h_rot,
+    uint16_t*       __restrict__ out_bf16,
+    int t, int top_k, int hidden, int inter, int staged_mode)
+{
+    constexpr size_t BLK_PACK = (BITS == 2) ? 16u : 32u;
+    constexpr size_t BLK_TOT  = BLK_PACK + 1u;
+    const int tok = blockIdx.y;
+    if (tok >= t) return;
+
+    extern __shared__ uint8_t smem_wf_t[];
+    uint32_t* s_lut = (uint32_t*)smem_wf_t;
+    uint32_t* s_h2  = (uint32_t*)(smem_wf_t + 16384);
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+
+    const int hw = tid >> 4;
+    const int hlane = tid & 15;
+    const int row = blockIdx.x * 16 + hw;
+    const int h_blocks = hidden >> 7;
+    const int i_blocks = inter >> 7;
+    const size_t w13_mat = (size_t)inter * ((size_t)h_blocks * BLK_TOT + 4u);
+    const size_t w2_pack_bytes = (size_t)hidden * (size_t)i_blocks * BLK_PACK;
+    const size_t w2_bsc_bytes  = (size_t)hidden * (size_t)i_blocks;
+
+    float total = 0.0f;
+    for (int s = 0; s < top_k; ++s) {
+        const int pick = tok * top_k + s;
+        const float2* h_f2 = (const float2*)(h_rot + (size_t)pick * (size_t)inter);
+        for (int i = tid; i < (inter >> 1); i += 256) {
+            float2 v = h_f2[i];
+            s_h2[i] = fq15_f32x2_to_bf16x2_rn(v.x, v.y);
+        }
+        __syncthreads();
+        if (row < hidden) {
+            const int ptr_idx = staged_mode ? pick : route_idx[pick];
+            const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[ptr_idx];
+            const uint8_t* w2_p = base + 2u * w13_mat + (size_t)row * (size_t)i_blocks * BLK_PACK;
+            const uint8_t* w2_s = base + 2u * w13_mat + w2_pack_bytes + (size_t)row * (size_t)i_blocks;
+            const float    r2   = ((const float*)(base + 2u * w13_mat + w2_pack_bytes + w2_bsc_bytes))[row] * (1.0f / 255.0f);
+            float d = fq15_qtip_wf_dot_sub16<BITS>(s_lut, w2_p, w2_s, r2, s_h2, inter >> 4, hlane);
+            if (hlane == 0) total += fq15_bf16_to_f32(fq15_f32_to_bf16_rn(d));
+        }
+        __syncthreads();
+    }
+    if (row < hidden && hlane == 0) {
+        out_bf16[(size_t)tok * (size_t)hidden + (size_t)row] = fq15_f32_to_bf16_rn(total);
+    }
+}
+
+template<int BITS>
+__device__ __forceinline__ void fq15_qtip_wf_tc16_gate_up_impl(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{
+    constexpr size_t BLK_PACK = (BITS == 2) ? 16u : 32u;
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_wf_t[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_wf_t;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A = (uint16_t*)(smem_wf_t + 16384);
+    uint16_t* s_B = s_A + 16 * 136;
+
+    __shared__ int32_t s_picks[16], s_toks[16];
+    __shared__ float   s_rw[16];
+    if (tid < 16) {
+        if (tid < m_cnt) {
+            int p = sorted_picks[p_beg + tid];
+            s_picks[tid] = p; s_toks[tid] = p / top_k; s_rw[tid] = route_w[p];
+        } else {
+            s_picks[tid] = -1; s_toks[tid] = -1; s_rw[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int blocks = hidden >> 7;
+    const size_t pack_bytes = (size_t)inter * (size_t)blocks * BLK_PACK;
+    const size_t bsc_bytes  = (size_t)inter * (size_t)blocks;
+    const size_t mat_bytes  = pack_bytes + bsc_bytes + (size_t)inter * 4u;
+    const uint8_t* w1_p = base, *w1_s = w1_p + pack_bytes;
+    const float*   w1_r = (const float*)(w1_s + bsc_bytes);
+    const uint8_t* w3_p = base + mat_bytes, *w3_s = w3_p + pack_bytes;
+    const float*   w3_r = (const float*)(w3_s + bsc_bytes);
+
+    const int n_base = blockIdx.x * 64;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int bn_off = warp << 3;
+    const int r_loc = tid >> 2;
+    const int sub   = tid & 3;
+
+    float ag[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float au[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk = 0; blk < blocks; ++blk) {
+        const int a_row = tid >> 4;
+        const int a_col = (tid & 15) << 3;
+        const int tok = s_toks[a_row];
+        uint4* a_dst = (uint4*)(s_A + a_row * 136 + a_col);
+        if (tok >= 0) {
+            const float4* src4 = (const float4*)(x_rot + (size_t)tok * (size_t)hidden + (size_t)(blk << 7) + (size_t)a_col);
+            float4 v0 = src4[0], v1 = src4[1];
+            *a_dst = make_uint4(
+                fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+        } else {
+            *a_dst = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        fq15_qtip_wf_decode_sub32_to_bf16<BITS>(s_lut, w1_p, w1_s, w1_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks);
+        __syncthreads();
+        fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, ag);
+        __syncthreads();
+
+        fq15_qtip_wf_decode_sub32_to_bf16<BITS>(s_lut, w3_p, w3_s, w3_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks);
+        __syncthreads();
+        fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, au);
+        __syncthreads();
+    }
+
+    const int r0 = group_id, r1 = group_id + 8;
+    const int c0 = n_base + bn_off + (tid_in_group << 1);
+    auto emit = [&](int r, int c, float g_val, float u_val) {
+        if (r < m_cnt && c < inter) {
+            float g = fminf(g_val, swiglu_limit);
+            float u = fminf(fmaxf(u_val, -swiglu_limit), swiglu_limit);
+            float v = ((g / (1.0f + expf(-g))) * u) * s_rw[r];
+            h_out[(size_t)s_picks[r] * (size_t)inter + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    emit(r0, c0, ag[0], au[0]); emit(r0, c0 + 1, ag[1], au[1]);
+    emit(r1, c0, ag[2], au[2]); emit(r1, c0 + 1, ag[3], au[3]);
+}
+
+template<int BITS>
+__device__ __forceinline__ void fq15_qtip_wf_tc16_down_impl(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ h_rot,
+    float*          __restrict__ down_picks,
+    int hidden, int inter)
+{
+    constexpr size_t BLK_PACK = (BITS == 2) ? 16u : 32u;
+    constexpr size_t BLK_TOT  = BLK_PACK + 1u;
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_wf_t[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_wf_t;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A = (uint16_t*)(smem_wf_t + 16384);
+    uint16_t* s_B = s_A + 16 * 136;
+
+    __shared__ int32_t s_picks[16];
+    if (tid < 16) s_picks[tid] = (tid < m_cnt) ? sorted_picks[p_beg + tid] : -1;
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int h_blocks = hidden >> 7;
+    const int i_blocks = inter >> 7;
+    const size_t w13_mat = (size_t)inter * ((size_t)h_blocks * BLK_TOT + 4u);
+    const size_t w2_pack_bytes = (size_t)hidden * (size_t)i_blocks * BLK_PACK;
+    const size_t w2_bsc_bytes  = (size_t)hidden * (size_t)i_blocks;
+    const uint8_t* w2_p = base + 2u * w13_mat;
+    const uint8_t* w2_s = w2_p + w2_pack_bytes;
+    const float*   w2_r = (const float*)(w2_s + w2_bsc_bytes);
+
+    const int n_base = blockIdx.x * 64;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int bn_off = warp << 3;
+    const int r_loc = tid >> 2;
+    const int sub   = tid & 3;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int blk = 0; blk < i_blocks; ++blk) {
+        const int a_row = tid >> 4;
+        const int a_col = (tid & 15) << 3;
+        const int pick = s_picks[a_row];
+        uint4* a_dst = (uint4*)(s_A + a_row * 136 + a_col);
+        if (pick >= 0) {
+            const float4* src4 = (const float4*)(h_rot + (size_t)pick * (size_t)inter + (size_t)(blk << 7) + (size_t)a_col);
+            float4 v0 = src4[0], v1 = src4[1];
+            *a_dst = make_uint4(
+                fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+        } else {
+            *a_dst = make_uint4(0u, 0u, 0u, 0u);
+        }
+
+        fq15_qtip_wf_decode_sub32_to_bf16<BITS>(s_lut, w2_p, w2_s, w2_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, hidden, (blk << 2) + sub, i_blocks);
+        __syncthreads();
+        fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, acc);
+        __syncthreads();
+    }
+
+    const int r0 = group_id, r1 = group_id + 8;
+    const int c0 = n_base + bn_off + (tid_in_group << 1);
+    auto emit = [&](int r, int c, float v) {
+        if (r < m_cnt && c < hidden) {
+            down_picks[(size_t)s_picks[r] * (size_t)hidden + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    emit(r0, c0, acc[0]); emit(r0, c0 + 1, acc[1]);
+    emit(r1, c0, acc[2]); emit(r1, c0 + 1, acc[3]);
+}
+
+template<int BITS>
+__device__ __forceinline__ void fq15_qtip_wf_tc64_gate_up_impl(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{
+    constexpr size_t BLK_PACK = (BITS == 2) ? 16u : 32u;
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_wf_t[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_wf_t;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A  = (uint16_t*)(smem_wf_t + 16384);
+    uint16_t* s_B0 = s_A  + 64 * 72;
+    uint16_t* s_B1 = s_B0 + 64 * 72;
+
+    __shared__ int32_t s_picks[64], s_toks[64];
+    __shared__ float   s_rw[64];
+    if (tid < 64) {
+        if (tid < m_cnt) {
+            int p = sorted_picks[p_beg + tid];
+            s_picks[tid] = p; s_toks[tid] = p / top_k; s_rw[tid] = route_w[p];
+        } else {
+            s_picks[tid] = -1; s_toks[tid] = -1; s_rw[tid] = 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int blocks = hidden >> 7;
+    const int n_k64 = hidden >> 6;
+    const size_t pack_bytes = (size_t)inter * (size_t)blocks * BLK_PACK;
+    const size_t bsc_bytes  = (size_t)inter * (size_t)blocks;
+    const size_t mat_bytes  = pack_bytes + bsc_bytes + (size_t)inter * 4u;
+    const uint8_t* w1_p = base, *w1_s = w1_p + pack_bytes;
+    const float*   w1_r = (const float*)(w1_s + bsc_bytes);
+    const uint8_t* w3_p = base + mat_bytes, *w3_s = w3_p + pack_bytes;
+    const float*   w3_r = (const float*)(w3_s + bsc_bytes);
+
+    const int n_base = blockIdx.x * 64;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int m_warp_base = (warp >> 2) * 32;
+    const int n_warp_base = (warp & 3) << 4;
+    const int t128 = tid & 127;
+    const int r_loc = t128 >> 1;
+    const int sub   = t128 & 1;
+
+    float ag[2][2][4] = {};
+    float au[2][2][4] = {};
+
+    for (int k64 = 0; k64 < n_k64; ++k64) {
+        #pragma unroll
+        for (int r_step = 0; r_step < 64; r_step += 32) {
+            const int a_row = r_step + (tid >> 3);
+            const int a_col = (tid & 7) << 3;
+            const int tok = s_toks[a_row];
+            uint4* a_dst = (uint4*)(s_A + a_row * 72 + a_col);
+            if (tok >= 0) {
+                const float4* src4a = (const float4*)(x_rot + (size_t)tok * (size_t)hidden + (size_t)(k64 << 6) + (size_t)a_col);
+                float4 v0 = src4a[0], v1 = src4a[1];
+                *a_dst = make_uint4(
+                    fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                    fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+            } else {
+                *a_dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < 128) {
+            fq15_qtip_wf_decode_sub32_to_bf16<BITS>(s_lut, w1_p, w1_s, w1_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks);
+        } else {
+            fq15_qtip_wf_decode_sub32_to_bf16<BITS>(s_lut, w3_p, w3_s, w3_r, s_B1 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B0, n_warp_base + ni * 8, group_id, tid_in_group, ag[mi][ni]);
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B1, n_warp_base + ni * 8, group_id, tid_in_group, au[mi][ni]);
+            }
+        __syncthreads();
+    }
+
+    auto emit = [&](int r, int c, float g_val, float u_val) {
+        if (r < m_cnt && c < inter) {
+            float g = fminf(g_val, swiglu_limit);
+            float u = fminf(fmaxf(u_val, -swiglu_limit), swiglu_limit);
+            float v = ((g / (1.0f + expf(-g))) * u) * s_rw[r];
+            h_out[(size_t)s_picks[r] * (size_t)inter + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = m_warp_base + mi * 16 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int c0 = n_base + n_warp_base + ni * 8 + (tid_in_group << 1);
+            emit(r0, c0, ag[mi][ni][0], au[mi][ni][0]); emit(r0, c0 + 1, ag[mi][ni][1], au[mi][ni][1]);
+            emit(r1, c0, ag[mi][ni][2], au[mi][ni][2]); emit(r1, c0 + 1, ag[mi][ni][3], au[mi][ni][3]);
+        }
+    }
+}
+
+template<int BITS>
+__device__ __forceinline__ void fq15_qtip_wf_tc64_down_impl(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ h_rot,
+    float*          __restrict__ down_picks,
+    int hidden, int inter)
+{
+    constexpr size_t BLK_PACK = (BITS == 2) ? 16u : 32u;
+    constexpr size_t BLK_TOT  = BLK_PACK + 1u;
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+
+    extern __shared__ uint8_t smem_wf_t[];
+    const int tid = threadIdx.x;
+    uint32_t* s_lut = (uint32_t*)smem_wf_t;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A  = (uint16_t*)(smem_wf_t + 16384);
+    uint16_t* s_B0 = s_A  + 64 * 72;
+    uint16_t* s_B1 = s_B0 + 64 * 72;
+
+    __shared__ int32_t s_picks[64];
+    if (tid < 64) s_picks[tid] = (tid < m_cnt) ? sorted_picks[p_beg + tid] : -1;
+    __syncthreads();
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const int h_blocks = hidden >> 7;
+    const int i_blocks = inter >> 7;
+    const int n_k64 = inter >> 6;
+    const size_t w13_mat = (size_t)inter * ((size_t)h_blocks * BLK_TOT + 4u);
+    const size_t w2_pack_bytes = (size_t)hidden * (size_t)i_blocks * BLK_PACK;
+    const size_t w2_bsc_bytes  = (size_t)hidden * (size_t)i_blocks;
+    const uint8_t* w2_p = base + 2u * w13_mat;
+    const uint8_t* w2_s = w2_p + w2_pack_bytes;
+    const float*   w2_r = (const float*)(w2_s + w2_bsc_bytes);
+
+    const int n_base = blockIdx.x * 128;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int group_id = lane >> 2;
+    const int tid_in_group = lane & 3;
+    const int m_warp_base = (warp >> 2) * 32;
+    const int n_warp_base = (warp & 3) << 4;
+    const int t128 = tid & 127;
+    const int r_loc = t128 >> 1;
+    const int sub   = t128 & 1;
+
+    float acc0[2][2][4] = {};
+    float acc1[2][2][4] = {};
+
+    for (int k64 = 0; k64 < n_k64; ++k64) {
+        #pragma unroll
+        for (int r_step = 0; r_step < 64; r_step += 32) {
+            const int a_row = r_step + (tid >> 3);
+            const int a_col = (tid & 7) << 3;
+            const int pick = s_picks[a_row];
+            uint4* a_dst = (uint4*)(s_A + a_row * 72 + a_col);
+            if (pick >= 0) {
+                const float4* src4a = (const float4*)(h_rot + (size_t)pick * (size_t)inter + (size_t)(k64 << 6) + (size_t)a_col);
+                float4 v0 = src4a[0], v1 = src4a[1];
+                *a_dst = make_uint4(
+                    fq15_f32x2_to_bf16x2_rn(v0.x, v0.y), fq15_f32x2_to_bf16x2_rn(v0.z, v0.w),
+                    fq15_f32x2_to_bf16x2_rn(v1.x, v1.y), fq15_f32x2_to_bf16x2_rn(v1.z, v1.w));
+            } else {
+                *a_dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        if (tid < 128) {
+            fq15_qtip_wf_decode_sub32_to_bf16<BITS>(s_lut, w2_p, w2_s, w2_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc,      hidden, (k64 << 1) + sub, i_blocks);
+        } else {
+            fq15_qtip_wf_decode_sub32_to_bf16<BITS>(s_lut, w2_p, w2_s, w2_r, s_B1 + r_loc * 72 + (sub << 5), n_base + 64 + r_loc, hidden, (k64 << 1) + sub, i_blocks);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+            #pragma unroll
+            for (int ni = 0; ni < 2; ++ni) {
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B0, n_warp_base + ni * 8, group_id, tid_in_group, acc0[mi][ni]);
+                fq15_mma_k64_tile(s_A + (m_warp_base + mi * 16) * 72, s_B1, n_warp_base + ni * 8, group_id, tid_in_group, acc1[mi][ni]);
+            }
+        __syncthreads();
+    }
+
+    auto emit = [&](int r, int c, float v) {
+        if (r < m_cnt && c < hidden) {
+            down_picks[(size_t)s_picks[r] * (size_t)hidden + (size_t)c] = fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+        }
+    };
+    #pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r0 = m_warp_base + mi * 16 + group_id;
+        const int r1 = r0 + 8;
+        #pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            const int c0 = n_base + n_warp_base + ni * 8 + (tid_in_group << 1);
+            emit(r0, c0,      acc0[mi][ni][0]); emit(r0, c0 + 1,  acc0[mi][ni][1]);
+            emit(r1, c0,      acc0[mi][ni][2]); emit(r1, c0 + 1,  acc0[mi][ni][3]);
+            emit(r0, c0 + 64, acc1[mi][ni][0]); emit(r0, c0 + 65, acc1[mi][ni][1]);
+            emit(r1, c0 + 64, acc1[mi][ni][2]); emit(r1, c0 + 65, acc1[mi][ni][3]);
+        }
+    }
+}
+
+extern "C" __global__ void fq15_qtip_b2_gate_up_v2_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ route_idx, const float* __restrict__ route_w,
+    const float* __restrict__ x_rot, float* __restrict__ h_out,
+    int t, int top_k, int hidden, int inter, float swiglu_limit, int staged_mode)
+{ fq15_qtip_wf_gate_up_v2_impl<2>(lut4096, expert_ptrs, route_idx, route_w, x_rot, h_out, t, top_k, hidden, inter, swiglu_limit, staged_mode); }
+
+extern "C" __global__ void fq15_qtip_b2_down_combine_v2_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ route_idx, const float* __restrict__ h_rot,
+    uint16_t* __restrict__ out_bf16, int t, int top_k, int hidden, int inter, int staged_mode)
+{ fq15_qtip_wf_down_combine_v2_impl<2>(lut4096, expert_ptrs, route_idx, h_rot, out_bf16, t, top_k, hidden, inter, staged_mode); }
+
+extern "C" __global__ void fq15_qtip_b2_tc16_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ route_w, const float* __restrict__ x_rot, float* __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{ fq15_qtip_wf_tc16_gate_up_impl<2>(lut4096, expert_ptrs, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit); }
+
+extern "C" __global__ void fq15_qtip_b2_tc16_down_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ h_rot, float* __restrict__ down_picks, int hidden, int inter)
+{ fq15_qtip_wf_tc16_down_impl<2>(lut4096, expert_ptrs, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter); }
+
+extern "C" __global__ void fq15_qtip_b2_tc64_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ route_w, const float* __restrict__ x_rot, float* __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{ fq15_qtip_wf_tc64_gate_up_impl<2>(lut4096, expert_ptrs, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit); }
+
+extern "C" __global__ void fq15_qtip_b2_tc64_down_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ h_rot, float* __restrict__ down_picks, int hidden, int inter)
+{ fq15_qtip_wf_tc64_down_impl<2>(lut4096, expert_ptrs, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter); }
+
+extern "C" __global__ void fq15_qtip_b4_gate_up_v2_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ route_idx, const float* __restrict__ route_w,
+    const float* __restrict__ x_rot, float* __restrict__ h_out,
+    int t, int top_k, int hidden, int inter, float swiglu_limit, int staged_mode)
+{ fq15_qtip_wf_gate_up_v2_impl<4>(lut4096, expert_ptrs, route_idx, route_w, x_rot, h_out, t, top_k, hidden, inter, swiglu_limit, staged_mode); }
+
+extern "C" __global__ void fq15_qtip_b4_down_combine_v2_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ route_idx, const float* __restrict__ h_rot,
+    uint16_t* __restrict__ out_bf16, int t, int top_k, int hidden, int inter, int staged_mode)
+{ fq15_qtip_wf_down_combine_v2_impl<4>(lut4096, expert_ptrs, route_idx, h_rot, out_bf16, t, top_k, hidden, inter, staged_mode); }
+
+extern "C" __global__ void fq15_qtip_b4_tc16_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ route_w, const float* __restrict__ x_rot, float* __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{ fq15_qtip_wf_tc16_gate_up_impl<4>(lut4096, expert_ptrs, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit); }
+
+extern "C" __global__ void fq15_qtip_b4_tc16_down_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ h_rot, float* __restrict__ down_picks, int hidden, int inter)
+{ fq15_qtip_wf_tc16_down_impl<4>(lut4096, expert_ptrs, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter); }
+
+extern "C" __global__ void fq15_qtip_b4_tc64_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ route_w, const float* __restrict__ x_rot, float* __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{ fq15_qtip_wf_tc64_gate_up_impl<4>(lut4096, expert_ptrs, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit); }
+
+extern "C" __global__ void fq15_qtip_b4_tc64_down_sm121(
+    const uint32_t* __restrict__ lut4096, const uint64_t* __restrict__ expert_ptrs,
+    const int32_t* __restrict__ sorted_picks, const int32_t* __restrict__ tile_meta,
+    const float* __restrict__ h_rot, float* __restrict__ down_picks, int hidden, int inter)
+{ fq15_qtip_wf_tc64_down_impl<4>(lut4096, expert_ptrs, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter); }
 
 // ===========================================================================
 // Breakthrough #3c: Per-Row FP8_E4M3 Embedding Table (`ATLAS_DSV41_FP8_EMBED=1`)

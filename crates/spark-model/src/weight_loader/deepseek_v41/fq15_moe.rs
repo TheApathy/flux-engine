@@ -57,6 +57,7 @@ enum Fq15Format {
     E812,
     E8Mixed,
     QtipL12,
+    QtipWf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,14 +94,18 @@ impl Fq15Format {
     fn is_e8_family(self) -> bool {
         matches!(
             self,
-            Self::E811 | Self::E812 | Self::E8Mixed | Self::QtipL12
+            Self::E811 | Self::E812 | Self::E8Mixed | Self::QtipL12 | Self::QtipWf
         )
+    }
+
+    fn is_qtip(self) -> bool {
+        matches!(self, Self::QtipL12 | Self::QtipWf)
     }
 
     fn gate_up_smem(self, hidden: usize) -> u32 {
         match self {
             Self::E812 => (32768 + hidden * 2) as u32,
-            Self::QtipL12 => (2048 + hidden * 4) as u32,
+            Self::QtipL12 | Self::QtipWf => (2048 + hidden * 4) as u32,
             _ => (16384 + hidden * 4) as u32,
         }
     }
@@ -108,7 +113,7 @@ impl Fq15Format {
     fn down_smem(self, inter: usize) -> u32 {
         match self {
             Self::E812 => (32768 + inter * 4) as u32,
-            Self::QtipL12 => (2048 + inter * 4) as u32,
+            Self::QtipL12 | Self::QtipWf => (2048 + inter * 4) as u32,
             _ => (16384 + inter * 4) as u32,
         }
     }
@@ -132,6 +137,10 @@ struct LayerFq15Dev {
     down_fmt: ProjFmt,
     w2_byte_offset: u64,
     expert_bytes: usize,
+    qtip_bits: u8,
+    blk_bytes: usize,
+    vp_gain_gu: f32,
+    vp_gain_down: f32,
 }
 
 struct OverflowStage {
@@ -141,22 +150,40 @@ struct OverflowStage {
     host_buf: Vec<u8>,
 }
 
-/// 100%-UMA (with automatic overflow safety) `V41RoutedMoe` backed by `fq15_ternary_moe.cu`.
-/// Precomputed `LUT4096` + V2/V3 turbo kernels and GPU scratch buffers for `Fq15Format::QtipL12`.
-struct QtipTurbo {
-    lut4096_dev: DevicePtr,
+/// Per-bit-rate V2/V3 kernel handles for QTIP-L12 (`2`, `3`, or `4` bits/pair).
+#[derive(Clone, Copy)]
+struct QtipRateKernels {
     gate_up_v2: KernelHandle,
     down_v2: KernelHandle,
-    sum_down_f32: KernelHandle,
-    build_tiles_16: KernelHandle,
     tc16_gate_up: KernelHandle,
     tc16_down: KernelHandle,
-    build_tiles_64: KernelHandle,
     tc64_gate_up: KernelHandle,
     tc64_down: KernelHandle,
+}
+
+/// Precomputed `LUT4096` + V2/V3 turbo kernels and GPU scratch buffers for `QtipL12` / `QtipWf`.
+struct QtipTurbo {
+    lut4096_dev: DevicePtr,
+    sum_down_f32: KernelHandle,
+    build_tiles_16: KernelHandle,
+    build_tiles_64: KernelHandle,
+    r3: QtipRateKernels,
+    r2: Option<QtipRateKernels>,
+    r4: Option<QtipRateKernels>,
     down_picks_dev: DevicePtr,
     sorted_picks_dev: DevicePtr,
     tc_tiles_dev: DevicePtr,
+}
+
+impl QtipTurbo {
+    fn rate(&self, bits: u8) -> Result<&QtipRateKernels> {
+        match bits {
+            2 => self.r2.as_ref().context("missing 2-bit QTIP kernels"),
+            3 => Ok(&self.r3),
+            4 => self.r4.as_ref().context("missing 4-bit QTIP kernels"),
+            other => anyhow::bail!("unsupported QTIP bit-rate {other}"),
+        }
+    }
 }
 
 pub struct Fq15RoutedMoe {
@@ -191,10 +218,6 @@ pub struct Fq15RoutedMoe {
     h_buf_dev: DevicePtr,
     hidden: usize,
     inter: usize,
-    e811_expert_bytes: usize,
-    e8_blk_bytes: usize,
-    vp_gain_gu: f32,
-    vp_gain_down: f32,
     max_t: usize,
     swiglu_limit: f32,
     route_scale: f32,
@@ -329,8 +352,9 @@ impl Fq15RoutedMoe {
             "dsv41-e812-k384" => Fq15Format::E812,
             "dsv41-e8m-k384" => Fq15Format::E8Mixed,
             "dsv41-qtip12-k384" => Fq15Format::QtipL12,
+            "dsv41-qtipwf-k384" => Fq15Format::QtipWf,
             other => anyhow::bail!(
-                "unexpected fq15 manifest format `{other}` (expected `dsv41-qtip12-k384`, `dsv41-e8m-k384`, `dsv41-e812-k384`, `dsv41-e811-k384`, or `dsv41-fq15-k384`)"
+                "unexpected fq15 manifest format `{other}` (expected `dsv41-qtipwf-k384`, `dsv41-qtip12-k384`, `dsv41-e8m-k384`, `dsv41-e812-k384`, `dsv41-e811-k384`, or `dsv41-fq15-k384`)"
             ),
         };
 
@@ -407,7 +431,7 @@ impl Fq15RoutedMoe {
                 Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_q2_gate_up_swiglu_sm121")?),
                 Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_q2_down_combine_bf16_sm121")?),
             ),
-            Fq15Format::QtipL12 => (
+            Fq15Format::QtipL12 | Fq15Format::QtipWf => (
                 None,
                 None,
                 Some(gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_gate_up_swiglu_sm121")?),
@@ -468,7 +492,7 @@ impl Fq15RoutedMoe {
                 gpu.copy_h2d(&cb12, p12)?;
                 (Some(p11), Some(p12))
             }
-            Fq15Format::QtipL12 => {
+            Fq15Format::QtipL12 | Fq15Format::QtipWf => {
                 let lut = fs::read(fq15_dir.join("qtip_lut256_f16.bin")).with_context(|| {
                     format!("reading {}/qtip_lut256_f16.bin", fq15_dir.display())
                 })?;
@@ -478,6 +502,30 @@ impl Fq15RoutedMoe {
                 (Some(p), None)
             }
             Fq15Format::Base3Sign1b => (None, None),
+        };
+
+        let layer_qtip_bits: Vec<u8> = if format == Fq15Format::QtipWf {
+            let arr = manifest
+                .get("layer_bits")
+                .and_then(Value::as_array)
+                .context("missing layer_bits in dsv41-qtipwf-k384 manifest")?;
+            ensure!(
+                arr.len() == num_layers,
+                "layer_bits len {} != {num_layers}",
+                arr.len()
+            );
+            arr.iter()
+                .map(|v| {
+                    let b = v.as_u64().context("non-integer layer_bits entry")? as u8;
+                    ensure!(
+                        matches!(b, 2..=4),
+                        "unsupported layer_bits value {b} (expected 2, 3, or 4)"
+                    );
+                    Ok(b)
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            vec![3u8; num_layers]
         };
 
         let layer_recipes: Vec<(ProjFmt, ProjFmt)> = if format == Fq15Format::E8Mixed {
@@ -500,21 +548,20 @@ impl Fq15RoutedMoe {
                     Ok((gu, down))
                 })
                 .collect::<Result<Vec<_>>>()?
-        } else if matches!(format, Fq15Format::E812 | Fq15Format::QtipL12) {
+        } else if matches!(
+            format,
+            Fq15Format::E812 | Fq15Format::QtipL12 | Fq15Format::QtipWf
+        ) {
             vec![(ProjFmt::E812, ProjFmt::E812); num_layers]
         } else {
             vec![(ProjFmt::E811, ProjFmt::E811); num_layers]
         };
 
-        // Variance-preserving / signal-unbiased scale restoration: L2-optimal 1.57 bpw QTIP
-        // shrinks each matrix by sqrt(1 - NMSE) (~0.924x), attenuating cubed SwiGLU outputs
-        // by ~21% relative to the unquantized shared expert. Measured 40L sweep optimum is 1.12
-        // (Median KL 0.0434 -> 0.0203, Top-1 91.67% -> 95.83%, +0.00 GiB, +0.00 ms).
-        let default_vp = if format == Fq15Format::QtipL12 {
-            1.12
-        } else {
-            1.0
-        };
+        // Per-rate variance-preserving / signal-unbiased scale restoration:
+        //   2-bit (1.071 bpw, 5.61 dB): default 1.16 (ATLAS_DSV41_VP2_GAIN)
+        //   3-bit (1.571 bpw, 8.44 dB): default 1.12 (ATLAS_DSV41_VP_GAIN)
+        //   4-bit (2.071 bpw, 11.27 dB): default 1.055 (ATLAS_DSV41_VP4_GAIN)
+        let default_vp = if format.is_qtip() { 1.12 } else { 1.0 };
         let vp_gain_gu: f32 = std::env::var("ATLAS_DSV41_VP_GAIN")
             .ok()
             .and_then(|s| s.trim().parse().ok())
@@ -523,23 +570,47 @@ impl Fq15RoutedMoe {
             .ok()
             .and_then(|s| s.trim().parse().ok())
             .unwrap_or(vp_gain_gu);
+        let vp2_gain: f32 = std::env::var("ATLAS_DSV41_VP2_GAIN")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(1.16);
+        let vp4_gain: f32 = std::env::var("ATLAS_DSV41_VP4_GAIN")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(1.055);
+
         let e8_blk_bytes = if matches!(format, Fq15Format::E812 | Fq15Format::QtipL12) {
             25
         } else {
             23
         };
-        let e811_exp_sz = if format == Fq15Format::E8Mixed {
-            layer_recipes
-                .iter()
-                .map(|&(gu, down)| 2 * gu.mat_bytes(inter, hidden) + down.mat_bytes(hidden, inter))
-                .max()
-                .unwrap_or_else(|| expert_bytes_e8(hidden, inter, 25))
-        } else {
-            expert_bytes_e8(hidden, inter, e8_blk_bytes)
+        let layer_blk_bytes = |l: usize| -> usize {
+            if format == Fq15Format::QtipWf {
+                match layer_qtip_bits[l] {
+                    2 => 17,
+                    4 => 33,
+                    _ => 25,
+                }
+            } else {
+                e8_blk_bytes
+            }
         };
-        let layer_e811_gib = ((e811_exp_sz * ROUTER_EXPERTS) as f64) / (1024.0 * 1024.0 * 1024.0);
+        let layer_exp_sz = |l: usize| -> usize {
+            if format == Fq15Format::E8Mixed {
+                let (gu, down) = layer_recipes[l];
+                2 * gu.mat_bytes(inter, hidden) + down.mat_bytes(hidden, inter)
+            } else if format == Fq15Format::QtipWf {
+                expert_bytes_e8(hidden, inter, layer_blk_bytes(l))
+            } else {
+                expert_bytes_e8(hidden, inter, e8_blk_bytes)
+            }
+        };
+        let e811_exp_sz = (0..num_layers)
+            .map(layer_exp_sz)
+            .max()
+            .unwrap_or_else(|| expert_bytes_e8(hidden, inter, 25));
 
-        // Determine how many layers safely fit in UMA leaving >= 10 GiB headroom (for KV + OS + earlyoom)
+        // Determine how many layers safely fit in UMA leaving >= 10.5 GiB headroom (for KV + OS + earlyoom)
         let resident_limit = if format.is_e8_family() {
             if let Ok(raw) = std::env::var("ATLAS_DSV41_E811_MAX_UMA_LAYERS")
                 && let Ok(v) = raw.trim().parse::<usize>()
@@ -547,9 +618,21 @@ impl Fq15RoutedMoe {
                 v.min(num_layers)
             } else {
                 let avail = mem_available_gib();
-                let headroom = 10.5; // leaves >= 10.5 GiB for KV cache + earlyoom 5% floor + staging
+                let headroom = 10.5;
                 let budget = (avail - headroom).max(0.0);
-                ((budget / layer_e811_gib).floor() as usize).min(num_layers)
+                let mut acc_gib = 0.0;
+                let mut count = 0usize;
+                for l in 0..num_layers {
+                    let lg =
+                        ((layer_exp_sz(l) * ROUTER_EXPERTS) as f64) / (1024.0 * 1024.0 * 1024.0);
+                    if acc_gib + lg <= budget {
+                        acc_gib += lg;
+                        count += 1;
+                    } else {
+                        break;
+                    }
+                }
+                count
             }
         } else {
             num_layers
@@ -605,10 +688,29 @@ impl Fq15RoutedMoe {
                         expert_is_b3: Some(upload_bytes(&mut allocs, gpu, &is_b3)?),
                     }
                 }
-                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::E8Mixed | Fq15Format::QtipL12 => {
-                    let (gu, down) = layer_recipes[l];
-                    let exp_sz = 2 * gu.mat_bytes(inter, hidden) + down.mat_bytes(hidden, inter);
+                Fq15Format::E811
+                | Fq15Format::E812
+                | Fq15Format::E8Mixed
+                | Fq15Format::QtipL12
+                | Fq15Format::QtipWf => {
+                    let exp_sz = layer_exp_sz(l);
+                    let l_blk = layer_blk_bytes(l);
+                    let l_bits = layer_qtip_bits[l];
+                    let (l_vp_gu, l_vp_dn) = if format == Fq15Format::QtipWf {
+                        match l_bits {
+                            2 => (vp2_gain, vp2_gain),
+                            4 => (vp4_gain, vp4_gain),
+                            _ => (vp_gain_gu, vp_gain_down),
+                        }
+                    } else {
+                        (vp_gain_gu, vp_gain_down)
+                    };
                     let ext = match format {
+                        Fq15Format::QtipWf => match l_bits {
+                            2 => "qtip2",
+                            4 => "qtip4",
+                            _ => "qtip12",
+                        },
                         Fq15Format::QtipL12 => "qtip12",
                         Fq15Format::E8Mixed => "e8m",
                         Fq15Format::E812 => "e812",
@@ -624,17 +726,16 @@ impl Fq15RoutedMoe {
                             exp_sz * ROUTER_EXPERTS
                         );
                         if format != Fq15Format::E8Mixed
-                            && ((vp_gain_gu - 1.0).abs() > 1e-6
-                                || (vp_gain_down - 1.0).abs() > 1e-6)
+                            && ((l_vp_gu - 1.0).abs() > 1e-6 || (l_vp_dn - 1.0).abs() > 1e-6)
                         {
                             for eid in 0..ROUTER_EXPERTS {
                                 scale_e8_expert_row_max(
                                     &mut host_slab[eid * exp_sz..(eid + 1) * exp_sz],
                                     hidden,
                                     inter,
-                                    e8_blk_bytes,
-                                    vp_gain_gu,
-                                    vp_gain_down,
+                                    l_blk,
+                                    l_vp_gu,
+                                    l_vp_dn,
                                 );
                             }
                         }
@@ -661,8 +762,18 @@ impl Fq15RoutedMoe {
 
             let (gu_fmt, down_fmt) = layer_recipes[l];
             let w2_byte_offset = (2 * gu_fmt.mat_bytes(inter, hidden)) as u64;
-            let expert_bytes =
-                2 * gu_fmt.mat_bytes(inter, hidden) + down_fmt.mat_bytes(hidden, inter);
+            let expert_bytes = layer_exp_sz(l);
+            let qtip_bits = layer_qtip_bits[l];
+            let blk_bytes = layer_blk_bytes(l);
+            let (l_vp_gu, l_vp_dn) = if format == Fq15Format::QtipWf {
+                match qtip_bits {
+                    2 => (vp2_gain, vp2_gain),
+                    4 => (vp4_gain, vp4_gain),
+                    _ => (vp_gain_gu, vp_gain_down),
+                }
+            } else {
+                (vp_gain_gu, vp_gain_down)
+            };
             layers.push(LayerFq15Dev {
                 bias,
                 bias_vl,
@@ -671,6 +782,10 @@ impl Fq15RoutedMoe {
                 down_fmt,
                 w2_byte_offset,
                 expert_bytes,
+                qtip_bits,
+                blk_bytes,
+                vp_gain_gu: l_vp_gu,
+                vp_gain_down: l_vp_dn,
             });
             allocs.adopt(r.gate_w);
             ordered_routers.push(r);
@@ -717,7 +832,7 @@ impl Fq15RoutedMoe {
         let route_w_dev = zalloc(max_t * TOP_K * 4)?;
         let x_rot_dev = zalloc(max_t * hidden * 4)?;
         let h_buf_dev = zalloc(max_t * TOP_K * inter * 4)?;
-        let qtip_turbo = if format == Fq15Format::QtipL12 {
+        let qtip_turbo = if format.is_qtip() {
             let lut256_dev = codebook_e811.context("missing QTIP lut256 codebook")?;
             let build_lut =
                 gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_build_lut4096_f16x2_sm121")?;
@@ -731,23 +846,55 @@ impl Fq15RoutedMoe {
                 .launch(init_stream)?;
             gpu.synchronize(init_stream)?;
 
+            let load_rate = |prefix: &str| -> Result<QtipRateKernels> {
+                Ok(QtipRateKernels {
+                    gate_up_v2: gpu.kernel(
+                        FQ15_TERNARY_MODULE,
+                        &format!("fq15_qtip_{prefix}_gate_up_v2_sm121"),
+                    )?,
+                    down_v2: gpu.kernel(
+                        FQ15_TERNARY_MODULE,
+                        &format!("fq15_qtip_{prefix}_down_combine_v2_sm121"),
+                    )?,
+                    tc16_gate_up: gpu.kernel(
+                        FQ15_TERNARY_MODULE,
+                        &format!("fq15_qtip_{prefix}_tc16_gate_up_sm121"),
+                    )?,
+                    tc16_down: gpu.kernel(
+                        FQ15_TERNARY_MODULE,
+                        &format!("fq15_qtip_{prefix}_tc16_down_sm121"),
+                    )?,
+                    tc64_gate_up: gpu.kernel(
+                        FQ15_TERNARY_MODULE,
+                        &format!("fq15_qtip_{prefix}_tc64_gate_up_sm121"),
+                    )?,
+                    tc64_down: gpu.kernel(
+                        FQ15_TERNARY_MODULE,
+                        &format!("fq15_qtip_{prefix}_tc64_down_sm121"),
+                    )?,
+                })
+            };
+
             let max_picks = max_t * TOP_K;
             let max_tiles = max_picks.min(ROUTER_EXPERTS) + (max_picks / 16);
             Some(QtipTurbo {
                 lut4096_dev,
-                gate_up_v2: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_gate_up_v2_sm121")?,
-                down_v2: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_down_combine_v2_sm121")?,
                 sum_down_f32: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_sum_down_f32_to_bf16_sm121")?,
                 build_tiles_16: gpu
                     .kernel(FQ15_TERNARY_MODULE, "fq15_build_tc_tiles_bm16_sm121")?,
-                tc16_gate_up: gpu
-                    .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_tc16_gate_up_sm121")?,
-                tc16_down: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_tc16_down_sm121")?,
                 build_tiles_64: gpu
                     .kernel(FQ15_TERNARY_MODULE, "fq15_build_tc_tiles_bm64_sm121")?,
-                tc64_gate_up: gpu
-                    .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_tc64_gate_up_sm121")?,
-                tc64_down: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_l12_tc64_down_sm121")?,
+                r3: load_rate("l12")?,
+                r2: if format == Fq15Format::QtipWf {
+                    Some(load_rate("b2")?)
+                } else {
+                    None
+                },
+                r4: if format == Fq15Format::QtipWf {
+                    Some(load_rate("b4")?)
+                } else {
+                    None
+                },
                 down_picks_dev: zalloc(max_picks * hidden * 4)?,
                 sorted_picks_dev: zalloc(max_picks * 4)?,
                 tc_tiles_dev: zalloc((1 + 4 * max_tiles) * 4)?,
@@ -801,10 +948,6 @@ impl Fq15RoutedMoe {
             h_buf_dev,
             hidden,
             inter,
-            e811_expert_bytes: e811_exp_sz,
-            e8_blk_bytes,
-            vp_gain_gu,
-            vp_gain_down,
             max_t,
             swiglu_limit,
             route_scale,
@@ -1054,15 +1197,16 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     .launch(ops.stream)?;
             }
             (
-                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12,
+                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12 | Fq15Format::QtipWf,
                 LayerStorage::Resident { expert_ptrs, .. },
             ) => {
                 if let Some(qt) = &self.qtip_turbo {
+                    let rk = qt.rate(ld.qtip_bits)?;
                     let n_picks = t * TOP_K;
                     if t == 1 {
                         // Regime 1 (M=1 decode): 16-lane half-warp 100%-util + 16 KB LUT4096
                         // (`26.6 KB` / `21.0 KB` SMEM -> 3-4 CTAs/SM, 2.39x faster than V1!).
-                        KernelLaunch::new(gpu, qt.gate_up_v2)
+                        KernelLaunch::new(gpu, rk.gate_up_v2)
                             .grid([(self.inter as u32).div_ceil(16), n_picks as u32, 1])
                             .block([256, 1, 1])
                             .shared_mem((16384 + self.hidden * 2) as u32)
@@ -1086,7 +1230,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_u32(n_picks as u32)
                             .arg_u32(self.inter as u32)
                             .launch(ops.stream)?;
-                        KernelLaunch::new(gpu, qt.down_v2)
+                        KernelLaunch::new(gpu, rk.down_v2)
                             .grid([(self.hidden as u32).div_ceil(16), t as u32, 1])
                             .block([256, 1, 1])
                             .shared_mem((16384 + self.inter * 2) as u32)
@@ -1114,7 +1258,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_ptr(qt.tc_tiles_dev)
                             .arg_i32(n_picks as i32)
                             .launch(ops.stream)?;
-                        KernelLaunch::new(gpu, qt.tc16_gate_up)
+                        KernelLaunch::new(gpu, rk.tc16_gate_up)
                             .grid([(self.inter as u32).div_ceil(64), max_tiles, 1])
                             .block([256, 1, 1])
                             .shared_mem(TC16_SMEM)
@@ -1137,7 +1281,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_u32(n_picks as u32)
                             .arg_u32(self.inter as u32)
                             .launch(ops.stream)?;
-                        KernelLaunch::new(gpu, qt.tc16_down)
+                        KernelLaunch::new(gpu, rk.tc16_down)
                             .grid([(self.hidden as u32).div_ceil(64), max_tiles, 1])
                             .block([256, 1, 1])
                             .shared_mem(TC16_SMEM)
@@ -1172,7 +1316,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_ptr(qt.tc_tiles_dev)
                             .arg_i32(n_picks as i32)
                             .launch(ops.stream)?;
-                        KernelLaunch::new(gpu, qt.tc64_gate_up)
+                        KernelLaunch::new(gpu, rk.tc64_gate_up)
                             .grid([(self.inter as u32).div_ceil(64), max_tiles, 1])
                             .block([256, 1, 1])
                             .shared_mem(TC64_SMEM)
@@ -1195,7 +1339,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             .arg_u32(n_picks as u32)
                             .arg_u32(self.inter as u32)
                             .launch(ops.stream)?;
-                        KernelLaunch::new(gpu, qt.tc64_down)
+                        KernelLaunch::new(gpu, rk.tc64_down)
                             .grid([(self.hidden as u32).div_ceil(128), max_tiles, 1])
                             .block([256, 1, 1])
                             .shared_mem(TC64_SMEM)
@@ -1264,7 +1408,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 }
             }
             (
-                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12,
+                Fq15Format::E811 | Fq15Format::E812 | Fq15Format::QtipL12 | Fq15Format::QtipWf,
                 LayerStorage::NvmeFile { file },
             ) => {
                 let cb = self.codebook_e811.context("missing e8 codebook")?;
@@ -1284,6 +1428,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     .lock()
                     .expect("overflow stage poisoned");
 
+                let exp_sz = ld.expert_bytes;
                 let mut eid_to_slot: HashMap<usize, usize> = HashMap::new();
                 let mut pick_ptrs = Vec::with_capacity(n_picks);
                 for &eid in &eids {
@@ -1296,34 +1441,35 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                             "overflow stage capacity {} exceeded on layer {layer}",
                             stage.max_unique
                         );
-                        let file_off = (eid * self.e811_expert_bytes) as u64;
-                        file.read_exact_at(&mut stage.host_buf, file_off)?;
-                        if (self.vp_gain_gu - 1.0).abs() > 1e-6
-                            || (self.vp_gain_down - 1.0).abs() > 1e-6
+                        let file_off = (eid * exp_sz) as u64;
+                        let dst = DevicePtr(stage.slab_dev.0 + ((s * exp_sz) as u64));
+                        let buf = &mut stage.host_buf[..exp_sz];
+                        file.read_exact_at(buf, file_off)?;
+                        if (ld.vp_gain_gu - 1.0).abs() > 1e-6
+                            || (ld.vp_gain_down - 1.0).abs() > 1e-6
                         {
                             scale_e8_expert_row_max(
-                                &mut stage.host_buf,
+                                buf,
                                 self.hidden,
                                 self.inter,
-                                self.e8_blk_bytes,
-                                self.vp_gain_gu,
-                                self.vp_gain_down,
+                                ld.blk_bytes,
+                                ld.vp_gain_gu,
+                                ld.vp_gain_down,
                             );
                         }
-                        let dst =
-                            DevicePtr(stage.slab_dev.0 + ((s * self.e811_expert_bytes) as u64));
-                        gpu.copy_h2d(&stage.host_buf, dst)?;
+                        gpu.copy_h2d(buf, dst)?;
                         eid_to_slot.insert(eid, s);
                         s
                     };
-                    pick_ptrs.push(stage.slab_dev.0 + ((slot * self.e811_expert_bytes) as u64));
+                    pick_ptrs.push(stage.slab_dev.0 + ((slot * exp_sz) as u64));
                 }
                 drop_page_cache(file);
                 let ptr_bytes: Vec<u8> = pick_ptrs.iter().flat_map(|x| x.to_le_bytes()).collect();
                 gpu.copy_h2d(&ptr_bytes, stage.pick_ptrs_dev)?;
 
                 if let Some(qt) = &self.qtip_turbo {
-                    KernelLaunch::new(gpu, qt.gate_up_v2)
+                    let rk = qt.rate(ld.qtip_bits)?;
+                    KernelLaunch::new(gpu, rk.gate_up_v2)
                         .grid([(self.inter as u32).div_ceil(16), n_picks as u32, 1])
                         .block([256, 1, 1])
                         .shared_mem((16384 + self.hidden * 2) as u32)
@@ -1349,7 +1495,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                         .arg_u32(self.inter as u32)
                         .launch(ops.stream)?;
 
-                    KernelLaunch::new(gpu, qt.down_v2)
+                    KernelLaunch::new(gpu, rk.down_v2)
                         .grid([(self.hidden as u32).div_ceil(16), t as u32, 1])
                         .block([256, 1, 1])
                         .shared_mem((16384 + self.inter * 2) as u32)
