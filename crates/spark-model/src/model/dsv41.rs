@@ -8,9 +8,13 @@
 //! 21..39 run once over the prompt tail). None of that fits the generic per-layer
 //! `hidden/residual` loop without contorting it; here the validated forward runs as is.
 //!
-//! **One live sequence at a time.** The attention lane's compressed-KV caches are sized at
-//! load from `max_seq` and are model-wide, so a second concurrent sequence would overwrite
-//! the first's. `alloc_sequence` refuses a second live sequence rather than corrupting it.
+//! **Multi-sequence serving (up to [`DSV41_MAX_BATCH_SIZE`] concurrent sequences).** Each
+//! live sequence owns its own window rings (`V41Seq`), compressed-KV caches (`CoreSlot` in
+//! `Dsv41SparseCore`), and optional DSpark drafter rings (`DsparkSlot`), keyed by `V41Seq::id`.
+//! `C = 1` runs CUDA-graphed decode / DSpark speculative verify; `C = 2..=8` runs eager batched
+//! decode reading every dense, attention, routed-MoE (`V2-Verify`), and LM-head weight once
+//! across the batch while keeping per-sequence DSpark rings warm for seamless `C > 1 -> C = 1`
+//! transitions.
 
 use anyhow::{Context, Result, bail, ensure};
 use std::collections::HashMap;
@@ -33,6 +37,10 @@ use crate::weight_loader::deepseek_v41::ops::{Dsv41Kernels, Ops};
 /// main routed MoE and the DSpark drafter's MoE.
 const MOE_SWIGLU_LIMIT: f32 = 10.0;
 const MOE_ROUTE_SCALE: f32 = 1.5;
+
+/// Maximum concurrent sequences supported by [`Dsv41Model`] (`decode_batch` + `Dsv41SparseCore`
+/// `DECODE_MAX_T` + `GEMV_MAX_M`).
+pub const DSV41_MAX_BATCH_SIZE: usize = crate::weight_loader::deepseek_v41::ops::GEMV_MAX_M;
 
 /// ATLAS_LOG_PINNED_ALGO=1: print the stream and every ATLAS_*/DSV41_* variable, so a serve
 /// process and a driver process can be diffed for the environment they actually ran with.
@@ -80,7 +88,7 @@ fn build_lanes(
     use crate::weight_loader::deepseek_v41::fq4_moe::Fq4RoutedMoe;
     use crate::weight_loader::deepseek_v41::fq15_moe::{FQ15_PACK_SUBDIR, Fq15RoutedMoe};
     use crate::weight_loader::deepseek_v41::moe_forward::{Cb3RoutedMoe, RouterF32};
-    let core = std::sync::Arc::new(Dsv41SparseCore::load(
+    let core = std::sync::Arc::new(Dsv41SparseCore::load_multi_slot(
         shared,
         store,
         config,
@@ -193,6 +201,17 @@ fn build_lanes(
     })
 }
 
+/// Per-sequence DSpark counters and adaptive-k state, keyed by `V41Seq::id`.
+#[derive(Default)]
+struct SpecSeqState {
+    steps: usize,
+    accepted: usize,
+    adapt: Option<(
+        crate::weight_loader::deepseek_v41::dspark_adapt::AdaptiveK,
+        usize,
+    )>,
+}
+
 pub struct Dsv41Model {
     /// Owned backend handle. Every owner of device memory below holds its OWN clone, so the
     /// backend outlives all of them whatever the field drop order.
@@ -202,11 +221,16 @@ pub struct Dsv41Model {
     lanes: V41Lanes,
     model_dir: std::path::PathBuf,
     vocab: usize,
+    max_batch_size: usize,
     mode: PrefillMode,
-    /// The model's own allocations (the logits), freed on drop.
+    /// The model's own allocations (the logits + device argmax output), freed on drop.
     own: DeviceAllocs,
-    /// bf16 `[vocab]` logits of the last prefill / decode.
+    /// bf16 `[MM_TILE, vocab]` logits of the last prefill / decode / decode_batch.
     logits: DevicePtr,
+    /// Optional GPU BF16 row-argmax kernel (`dspark_decode::dsv41_argmax_rows_bf16`) and its
+    /// `[MM_TILE]` u32 output buffer for single-readback `argmax_on_device` / `argmax_batch`.
+    argmax_rows: Option<spark_runtime::gpu::KernelHandle>,
+    argmax_out: DevicePtr,
     seqs: Mutex<HashMap<usize, V41Seq>>,
     next_slot: Mutex<usize>,
     tap: Tap,
@@ -214,20 +238,12 @@ pub struct Dsv41Model {
     /// its greedy and sampled steps. Behind a Mutex because its drafter MoE
     /// keeps interior scratch state.
     dspark: Option<Mutex<Dspark>>,
-    /// Per-sequence DSpark counters (steps, accepted drafts), logged when the sequence is freed.
-    spec_stats: Mutex<(usize, usize)>,
-    /// The input token and drafts of an uncommitted `spec_verify`.
-    spec_pending: Mutex<Option<(u32, Vec<u32>)>>,
+    /// Per-sequence DSpark stats and adaptive-k policy, keyed by `V41Seq::id`.
+    spec_seq: Mutex<HashMap<u64, SpecSeqState>>,
+    /// The sequence id, input token, and drafts of an uncommitted `spec_verify`.
+    spec_pending: Mutex<Option<(u64, u32, Vec<u32>)>>,
     /// Whether the last spec_verify drew SAMPLED drafts (its q rows are valid).
     spec_sampled: Mutex<bool>,
-    /// [`DSPARK_ADAPTIVE_ENV`]: the live sequence's adaptive verify length (dsv41-decode's
-    /// AdaptiveK v2) and the k of the uncommitted spec_verify. Reset per sequence.
-    spec_adapt: Mutex<
-        Option<(
-            crate::weight_loader::deepseek_v41::dspark_adapt::AdaptiveK,
-            usize,
-        )>,
-    >,
 }
 
 /// `ATLAS_DSV41_DSPARK_ADAPTIVE=1`: serve chooses each step's draft count adaptively per sequence
@@ -251,7 +267,31 @@ impl Dsv41Model {
         max_seq: usize,
         max_chunk: usize,
     ) -> Result<Self> {
-        Self::new_inner(config, store, gpu, model_dir, max_seq, max_chunk, None)
+        Self::new_inner(config, store, gpu, model_dir, max_seq, max_chunk, 1, None)
+    }
+
+    /// Builds [`Dsv41Model`] configured to serve up to `max_batch_size` (`1..=8`) concurrent
+    /// sequences with isolated per-sequence native BF16 compressed KV caches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_batch_size(
+        config: &ModelConfig,
+        store: &WeightStore,
+        gpu: SharedGpu,
+        model_dir: &std::path::Path,
+        max_seq: usize,
+        max_chunk: usize,
+        max_batch_size: usize,
+    ) -> Result<Self> {
+        Self::new_inner(
+            config,
+            store,
+            gpu,
+            model_dir,
+            max_seq,
+            max_chunk,
+            max_batch_size,
+            None,
+        )
     }
 
     /// Builds [`Dsv41Model`] with an explicit custom [`V41RoutedMoe`] implementation (e.g., an
@@ -273,6 +313,7 @@ impl Dsv41Model {
             model_dir,
             max_seq,
             max_chunk,
+            1,
             Some(custom_moe),
         )
     }
@@ -285,8 +326,13 @@ impl Dsv41Model {
         model_dir: &std::path::Path,
         max_seq: usize,
         max_chunk: usize,
+        max_batch_size: usize,
         custom_moe: Option<Box<dyn V41RoutedMoe + Send + Sync>>,
     ) -> Result<Self> {
+        ensure!(
+            (1..=DSV41_MAX_BATCH_SIZE).contains(&max_batch_size),
+            "DeepSeek-V4.1 max_batch_size {max_batch_size} outside 1..={DSV41_MAX_BATCH_SIZE}"
+        );
         gpu.bind_to_thread()?;
         // Nothing is leaked: every owner of device memory (the forward's scratch/tables, each
         // sequence's rings, the logits, the MoE, the arena) holds an Arc to the backend and frees
@@ -392,7 +438,7 @@ impl Dsv41Model {
         };
         let lanes = if let Some(moe) = custom_moe {
             use crate::layers::deepseek_v41_attn::core::Dsv41SparseCore;
-            let core = std::sync::Arc::new(Dsv41SparseCore::load(
+            let core = std::sync::Arc::new(Dsv41SparseCore::load_multi_slot(
                 &shared,
                 store,
                 config,
@@ -444,18 +490,28 @@ impl Dsv41Model {
             "DeepSeek-V4.1: ATLAS_DSV41_PREFILL=full cannot be combined with ATLAS_DSV41_DSPARK=1 \
              (Dspark::seed caps tail_rows at 128); use ATLAS_DSV41_PREFILL=replay"
         );
-        // MM_TILE rows: the head GEMM runs as one 16-row tile; row 0 is the result.
+        // MM_TILE rows: the head GEMM runs as one 16-row tile; rows 0..C hold batch results.
         let mut own = DeviceAllocs::owned(shared.clone());
         let logits = own.alloc(
             gpu,
             crate::weight_loader::deepseek_v41::ops::MM_TILE * config.vocab_size * 2,
         )?;
+        let argmax_out = own.alloc(
+            gpu,
+            (crate::weight_loader::deepseek_v41::ops::MM_TILE * 4).max(256),
+        )?;
+        let argmax_rows = gpu
+            .kernel(
+                crate::weight_loader::deepseek_v41::dspark::DSPARK_MODULE,
+                "dsv41_argmax_rows_bf16",
+            )
+            .ok();
         let tap = match std::env::var("ATLAS_DSV41_TAP_DIR") {
             Ok(d) => Tap::to_dir(d.into(), Vec::new())?,
             Err(_) => Tap::off(),
         };
         tracing::info!(
-            "DeepSeek-V4.1 served model ready: max_seq {max_seq}, chunk {max_chunk}, prefill {mode:?}, DSpark speculation {}",
+            "DeepSeek-V4.1 served model ready: max_seq {max_seq}, max_batch {max_batch_size}, chunk {max_chunk}, prefill {mode:?}, DSpark speculation {}",
             if dspark.is_some() {
                 "ON (DSpark)"
             } else {
@@ -470,16 +526,18 @@ impl Dsv41Model {
             lanes,
             model_dir: model_dir.to_path_buf(),
             vocab: config.vocab_size,
+            max_batch_size,
             mode,
             logits,
+            argmax_rows,
+            argmax_out,
             seqs: Mutex::new(HashMap::new()),
             next_slot: Mutex::new(0),
             tap,
             dspark,
-            spec_stats: Mutex::new((0, 0)),
+            spec_seq: Mutex::new(HashMap::new()),
             spec_pending: Mutex::new(None),
             spec_sampled: Mutex::new(false),
-            spec_adapt: Mutex::new(None),
         })
     }
 
@@ -533,6 +591,38 @@ impl Dsv41Model {
         f(seq)
     }
 
+    fn argmax_rows_gpu(&self, logits: DevicePtr, n: usize, stream: u64) -> Result<Vec<u32>> {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if let Some(kernel) = self.argmax_rows
+            && n <= crate::weight_loader::deepseek_v41::ops::MM_TILE
+        {
+            let run_stream = if stream == 0 {
+                self.gpu.default_stream()
+            } else {
+                stream
+            };
+            spark_runtime::kernel_args::KernelLaunch::new(self.gpu.as_ref(), kernel)
+                .grid([u32::try_from(n)?, 1, 1])
+                .block([1024, 1, 1])
+                .arg_ptr(logits)
+                .arg_u32(u32::try_from(self.vocab)?)
+                .arg_ptr(self.argmax_out)
+                .launch(run_stream)?;
+            self.gpu.synchronize(run_stream)?;
+            let mut host = vec![0u8; n * 4];
+            self.gpu.copy_d2h(self.argmax_out, &mut host)?;
+            return Ok(host
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect());
+        }
+        (0..n)
+            .map(|i| self.argmax_host(logits.offset(i * self.vocab * 2)))
+            .collect()
+    }
+
     fn argmax_host(&self, logits: DevicePtr) -> Result<u32> {
         let mut host = vec![0u8; self.vocab * 2];
         self.gpu.synchronize(self.gpu.default_stream())?;
@@ -579,9 +669,10 @@ impl Dsv41Model {
                 // The drafter ring from the replay rows (the last tail_rows prompt positions).
                 if let Some(ds) = &self.dspark {
                     let rows = s.tail_rows;
-                    ds.lock().expect("dspark poisoned").seed(
+                    ds.lock().expect("dspark poisoned").seed_for(
                         &ops,
                         &self.fwd,
+                        s.id,
                         rows,
                         s.len - rows,
                     )?;
@@ -730,9 +821,13 @@ impl Model for Dsv41Model {
             // A plain step (non-greedy request, or near max_seq) still feeds the drafter ring,
             // so a later speculative step drafts from current context.
             if let Some(ds) = &self.dspark {
-                ds.lock()
-                    .expect("dspark poisoned")
-                    .seed(&ops, &self.fwd, 1, s.len - 1)?;
+                ds.lock().expect("dspark poisoned").seed_for(
+                    &ops,
+                    &self.fwd,
+                    s.id,
+                    1,
+                    s.len - 1,
+                )?;
             }
             Ok(())
         })?;
@@ -754,33 +849,35 @@ impl Model for Dsv41Model {
         verify_drafts: Option<usize>,
         _stream: u64,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
-        let k = match verify_drafts {
-            Some(k) => k,
-            None if dspark_adaptive() => {
-                let mut ad = self.spec_adapt.lock().expect("dsv41 spec adapt poisoned");
-                if ad.is_none() {
-                    *ad = Some((
-                        crate::weight_loader::deepseek_v41::dspark_adapt::AdaptiveK::from_env()?,
-                        0,
-                    ));
-                }
-                let (policy, last) = ad.as_mut().expect("just set");
-                *last = policy.choose();
-                *last
-            }
-            None => crate::weight_loader::deepseek_v41::dspark::B,
-        };
-        ensure!(
-            (1..=crate::weight_loader::deepseek_v41::dspark::B).contains(&k),
-            "dsv41 spec_verify: verify_drafts {k}"
-        );
         let ds = self
             .dspark
             .as_ref()
             .context("dsv41 spec_verify: DSpark is not loaded")?;
         let ops = self.ops();
         let l = &self.lanes;
-        let r = self.with_seq(seq.slot_idx, |s| {
+        let (seq_id, r) = self.with_seq(seq.slot_idx, |s| {
+            let k = match verify_drafts {
+                Some(k) => k,
+                None if dspark_adaptive() => {
+                    let mut map = self.spec_seq.lock().expect("dsv41 spec seq poisoned");
+                    let entry = map.entry(s.id).or_default();
+                    if entry.adapt.is_none() {
+                        entry.adapt = Some((
+                            crate::weight_loader::deepseek_v41::dspark_adapt::AdaptiveK::from_env(
+                            )?,
+                            0,
+                        ));
+                    }
+                    let (policy, last) = entry.adapt.as_mut().expect("just set");
+                    *last = policy.choose();
+                    *last
+                }
+                None => crate::weight_loader::deepseek_v41::dspark::B,
+            };
+            ensure!(
+                (1..=crate::weight_loader::deepseek_v41::dspark::B).contains(&k),
+                "dsv41 spec_verify: verify_drafts {k}"
+            );
             ensure!(
                 s.len == seq.seq_len,
                 "dsv41 spec_verify: model holds {} positions, sequence {}",
@@ -789,7 +886,7 @@ impl Model for Dsv41Model {
             );
             if s.len + T_VERIFY > self.fwd.max_seq {
                 // The verify pass writes T_VERIFY positions.
-                return Ok(None);
+                return Ok((s.id, None));
             }
             let ds = ds.lock().expect("dspark poisoned");
             // Sampled drafts (T > 0): q_i = softmax(markov_logits_i / T) at the caller's uniforms.
@@ -826,13 +923,13 @@ impl Model for Dsv41Model {
                 self.logits,
                 k,
             )?;
-            Ok(Some((drafts, am)))
+            Ok((s.id, Some((drafts, am))))
         })?;
         if let Some((drafts, _)) = &r {
             *self
                 .spec_pending
                 .lock()
-                .expect("dsv41 spec pending poisoned") = Some((token, drafts.clone()));
+                .expect("dsv41 spec pending poisoned") = Some((seq_id, token, drafts.clone()));
         }
         Ok(r)
     }
@@ -853,7 +950,7 @@ impl Model for Dsv41Model {
             .dspark
             .as_ref()
             .context("dsv41 spec_commit: DSpark is not loaded")?;
-        let (token, drafts) = self
+        let (pending_seq_id, token, drafts) = self
             .spec_pending
             .lock()
             .expect("dsv41 spec pending poisoned")
@@ -867,6 +964,12 @@ impl Model for Dsv41Model {
         let ops = self.ops();
         let pos = seq.seq_len;
         self.with_seq(seq.slot_idx, |s| {
+            ensure!(
+                s.id == pending_seq_id,
+                "dsv41 spec_commit: pending frame belongs to seq {}, got seq {}",
+                pending_seq_id,
+                s.id
+            );
             ds.lock().expect("dspark poisoned").commit(
                 &ops,
                 &self.fwd,
@@ -876,20 +979,16 @@ impl Model for Dsv41Model {
                 self.lanes.hook.as_ref(),
             )
         })?;
-        if let Some((policy, k)) = self
-            .spec_adapt
-            .lock()
-            .expect("dsv41 spec adapt poisoned")
-            .as_mut()
         {
-            *k = drafts.len();
-            // Leading drafts kept (greedy match, or the sampled rejection rule's accept count).
-            policy.observe(drafts.len(), accepted);
-        }
-        {
-            let mut st = self.spec_stats.lock().expect("dsv41 spec stats poisoned");
-            st.0 += 1;
-            st.1 += accepted;
+            let mut map = self.spec_seq.lock().expect("dsv41 spec seq poisoned");
+            let st = map.entry(pending_seq_id).or_default();
+            if let Some((policy, k)) = st.adapt.as_mut() {
+                *k = drafts.len();
+                // Leading drafts kept (greedy match, or the sampled rejection rule's accept count).
+                policy.observe(drafts.len(), accepted);
+            }
+            st.steps += 1;
+            st.accepted += accepted;
         }
         seq.tokens.push(token);
         seq.tokens.extend_from_slice(&drafts[..accepted]);
@@ -903,12 +1002,81 @@ impl Model for Dsv41Model {
         seqs: &mut [&mut SequenceState],
         stream: u64,
     ) -> Result<DevicePtr> {
+        let batch = seqs.len();
         ensure!(
-            tokens.len() == 1 && seqs.len() == 1,
-            "dsv41: batch size is 1 (got {})",
-            seqs.len()
+            batch >= 1 && batch == tokens.len() && batch <= self.max_batch_size,
+            "dsv41: decode_batch size {batch} (tokens={}, max_batch_size={})",
+            tokens.len(),
+            self.max_batch_size
         );
-        self.decode(tokens[0], seqs[0], stream)
+        if batch == 1 {
+            return self.decode(tokens[0], seqs[0], stream);
+        }
+        let ops = self.ops();
+        let l = &self.lanes;
+        {
+            // Temporarily move the active batch's `V41Seq`s out of the map behind a drop guard
+            // so we obtain disjoint `&mut V41Seq` borrows with zero unsafe and guaranteed
+            // restoration on early error or unwind.
+            struct RestoreSeqsGuard<'a> {
+                map: std::sync::MutexGuard<'a, HashMap<usize, V41Seq>>,
+                taken: Vec<(usize, V41Seq)>,
+            }
+            impl Drop for RestoreSeqsGuard<'_> {
+                fn drop(&mut self) {
+                    for (slot, seq) in self.taken.drain(..) {
+                        self.map.insert(slot, seq);
+                    }
+                }
+            }
+            let map = self.seqs.lock().expect("dsv41 seqs poisoned");
+            let mut guard = RestoreSeqsGuard {
+                map,
+                taken: Vec::with_capacity(batch),
+            };
+            let mut seq_ids = Vec::with_capacity(batch);
+            let mut starts = Vec::with_capacity(batch);
+            for state in seqs.iter() {
+                let s = guard.map.remove(&state.slot_idx).with_context(|| {
+                    format!(
+                        "dsv41 decode_batch: missing or duplicate live slot {}",
+                        state.slot_idx
+                    )
+                })?;
+                ensure!(
+                    s.len == state.seq_len,
+                    "dsv41 decode_batch: slot {} holds {} positions, SequenceState {}",
+                    state.slot_idx,
+                    s.len,
+                    state.seq_len
+                );
+                seq_ids.push(s.id);
+                starts.push(s.len);
+                guard.taken.push((state.slot_idx, s));
+            }
+            let mut refs: Vec<&mut V41Seq> = guard.taken.iter_mut().map(|(_, s)| s).collect();
+            self.fwd.decode_batch(
+                &ops,
+                &mut refs,
+                tokens,
+                l.hook.as_ref(),
+                l.core.as_ref(),
+                l.moe.as_ref(),
+                &self.tap,
+                self.logits,
+            )?;
+            if let Some(ds) = &self.dspark {
+                ds.lock()
+                    .expect("dspark poisoned")
+                    .seed_batch(&ops, &self.fwd, &seq_ids, &starts)?;
+            }
+        }
+        self.gpu.synchronize(self.gpu.default_stream())?;
+        for (seq, &tok) in seqs.iter_mut().zip(tokens) {
+            seq.tokens.push(tok);
+            seq.seq_len += 1;
+        }
+        Ok(self.logits)
     }
 
     fn vocab_size(&self) -> usize {
@@ -920,61 +1088,82 @@ impl Model for Dsv41Model {
     }
 
     fn alloc_sequence(&self) -> Result<SequenceState> {
-        // A new sequence starts a fresh adaptive-k policy (acceptance differs by request).
-        *self.spec_adapt.lock().expect("dsv41 spec adapt poisoned") = None;
         let mut map = self.seqs.lock().expect("dsv41 seqs poisoned");
         ensure!(
-            map.is_empty(),
-            "dsv41: one live sequence at a time (the attention lane's compressed-KV caches are \
-             model-wide); {} still allocated",
-            map.len()
+            map.len() < self.max_batch_size,
+            "dsv41: {} live sequence(s) already allocated (max_batch_size={})",
+            map.len(),
+            self.max_batch_size
         );
         let hash = EngramHashState::for_checkpoint(&self.model_dir)?;
+        let seq = V41Seq::new(self.gpu.as_ref(), &self.fwd.dims, hash)?;
+        let seq_id = seq.id;
+        if let Err(err) = self.lanes.hook.alloc_slot(seq_id) {
+            let _ = seq.free(self.gpu.as_ref());
+            return Err(err);
+        }
+        if let Some(ds) = &self.dspark
+            && let Err(err) = ds.lock().expect("dspark poisoned").alloc_slot(seq_id)
+        {
+            let _ = self.lanes.hook.free_slot(seq_id);
+            let _ = seq.free(self.gpu.as_ref());
+            return Err(err);
+        }
         let slot = {
             let mut n = self.next_slot.lock().expect("slot poisoned");
             *n += 1;
             *n
         };
-        map.insert(slot, V41Seq::new(self.gpu.as_ref(), &self.fwd.dims, hash)?);
-        // DeepSeek-V4.1 is model-owned state (the attention lane's compressed-KV caches are
-        // model-wide, like GLM-5.3 -- see the "one live sequence at a time" ensure above), so
-        // this uses the same host-metadata constructor GLM-5.3 uses rather than D's full field
-        // list: D's SequenceState also carried adapter/lang/beam-search/tree-speculation fields
-        // this port's SequenceState doesn't have (none of them apply to a single-sequence,
-        // model-owned model), and `for_model_owned_state` is exactly "empty host metadata for
-        // an explicitly selected slot" per its own doc comment.
+        map.insert(slot, seq);
         Ok(SequenceState::for_model_owned_state(slot))
     }
 
     fn free_sequence(&self, seq: &mut SequenceState) -> Result<()> {
-        // Sequence teardown is the abort boundary for an uncommitted verify
-        // frame. A failed or malformed frame is never replayed.
-        self.spec_pending
-            .lock()
-            .expect("dsv41 spec pending poisoned")
-            .take();
-        *self
-            .spec_sampled
-            .lock()
-            .expect("dsv41 spec sampled poisoned") = false;
         if seq.slot_idx == usize::MAX {
             return Ok(());
         }
-        if let Some(s) = self
+        let removed = self
             .seqs
             .lock()
             .expect("dsv41 seqs poisoned")
-            .remove(&seq.slot_idx)
-        {
+            .remove(&seq.slot_idx);
+        if let Some(s) = removed {
+            let seq_id = s.id;
+            // Sequence teardown is the abort boundary for an uncommitted verify frame of this
+            // sequence. A failed or malformed frame is never replayed.
+            {
+                let mut pending = self
+                    .spec_pending
+                    .lock()
+                    .expect("dsv41 spec pending poisoned");
+                if pending.as_ref().is_some_and(|(sid, _, _)| *sid == seq_id) {
+                    pending.take();
+                    *self
+                        .spec_sampled
+                        .lock()
+                        .expect("dsv41 spec sampled poisoned") = false;
+                }
+            }
+            if let Some(ds) = &self.dspark {
+                ds.lock().expect("dspark poisoned").free_slot(seq_id);
+            }
+            self.fwd.invalidate_graphs_for(self.gpu.as_ref(), seq_id)?;
+            self.lanes.hook.free_slot(seq_id)?;
             s.free(self.gpu.as_ref())?;
-        }
-        let (steps, acc) =
-            std::mem::take(&mut *self.spec_stats.lock().expect("dsv41 spec stats poisoned"));
-        if steps > 0 {
-            tracing::info!(
-                "DSpark: {steps} speculative steps, {acc} drafts accepted ({:.2} tokens/step)",
-                (steps + acc) as f64 / steps as f64
-            );
+            if let Some(st) = self
+                .spec_seq
+                .lock()
+                .expect("dsv41 spec seq poisoned")
+                .remove(&seq_id)
+                && st.steps > 0
+            {
+                tracing::info!(
+                    "DSpark (seq {seq_id}): {} speculative steps, {} drafts accepted ({:.2} tokens/step)",
+                    st.steps,
+                    st.accepted,
+                    (st.steps + st.accepted) as f64 / st.steps as f64
+                );
+            }
         }
         Ok(())
     }
@@ -1015,14 +1204,12 @@ impl Model for Dsv41Model {
         self.logits
     }
 
-    fn argmax_on_device(&self, logits_ptr: DevicePtr, _stream: u64) -> Result<u32> {
-        self.argmax_host(logits_ptr)
+    fn argmax_on_device(&self, logits_ptr: DevicePtr, stream: u64) -> Result<u32> {
+        Ok(self.argmax_rows_gpu(logits_ptr, 1, stream)?[0])
     }
 
-    fn argmax_batch(&self, logits_ptr: DevicePtr, n: usize, _stream: u64) -> Result<Vec<u32>> {
-        (0..n)
-            .map(|i| self.argmax_host(logits_ptr.offset(i * self.vocab * 2)))
-            .collect()
+    fn argmax_batch(&self, logits_ptr: DevicePtr, n: usize, stream: u64) -> Result<Vec<u32>> {
+        self.argmax_rows_gpu(logits_ptr, n, stream)
     }
 
     // ── external-proposer / generic SSM hooks not applicable (V4.1 uses internal DSpark via spec_verify/spec_commit) ──

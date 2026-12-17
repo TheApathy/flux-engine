@@ -129,7 +129,23 @@ pub enum PrefillMode {
 
 /// Per-pass hook for the sparse attention core, called once before the first layer of a pass.
 pub trait PassHook {
+    /// Allocate per-sequence KV caches for `seq_id` (no-op for single-slot cores).
+    fn alloc_slot(&self, _seq_id: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Free per-sequence KV caches for `seq_id` (no-op for single-slot cores).
+    fn free_slot(&self, _seq_id: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Bind subsequent single-sequence pass calls to `seq_id` (no-op for single-slot cores).
+    fn select_slot(&self, _seq_id: u64) -> Result<()> {
+        Ok(())
+    }
     fn begin_pass(&self, kind: PassKind, start: usize, t: usize) -> Result<()>;
+    /// Begin a batched multi-sequence decode pass (`C = 2..=8`, one token per sequence).
+    fn begin_batch_decode(&self, _seq_ids: &[u64], _starts: &[usize]) -> Result<()> {
+        anyhow::bail!("this attention core does not support batched multi-sequence decode")
+    }
     /// DSpark rollback contract: discard every position >= `n` after a Verify pass (resetting
     /// carried sequence length and index/candidate state; append-only window rings and compressed
     /// caches are overwritten on subsequent writes). The default REFUSES: a core that carries
@@ -631,6 +647,26 @@ impl V41Forward {
         Ok(())
     }
 
+    /// Destroy cached decode graphs captured against `seq_id` before freeing its buffers.
+    pub fn invalidate_graphs_for(&self, gpu: &dyn GpuBackend, seq_id: u64) -> Result<()> {
+        let Some(g) = &self.graph else {
+            return Ok(());
+        };
+        let mut cur = g.seq_id.lock().expect("graph seq poisoned");
+        if *cur != Some(seq_id) {
+            return Ok(());
+        }
+        let old = std::mem::take(&mut *g.graphs.lock().expect("graph cache poisoned"));
+        *cur = None;
+        if !old.is_empty() {
+            gpu.synchronize(gpu.default_stream())?;
+            for (_, h) in old {
+                gpu.destroy_graph(h)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Allocate the DSpark seed buffer (safe to call before or after [`Self::own_allocations`]).
     pub fn enable_dspark_seed(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
         let rows = super::ops::tiled_rows(self.max_chunk.max(WINDOW));
@@ -989,6 +1025,7 @@ impl V41Forward {
         // Decode-size kernels key on the PASS KIND (never on t): see ops::set_decode_pass.
         super::ops::set_decode_pass(matches!(kind, PassKind::Decode | PassKind::Verify));
         super::ops::set_replay_pass(matches!(kind, PassKind::Replay));
+        hook.select_slot(seq.id)?;
         hook.begin_pass(kind, start, t)?;
         moe.begin_pass(ids)?;
         self.run_layers(ops, seq, layers, t, start, 0, Some(&hashes), core, moe, tap)?;
@@ -1140,6 +1177,7 @@ impl V41Forward {
                 .copy_d2d_async(seq.tail_pre, self.scratch.pre_mix, t * prow, ops.stream)?;
             super::ops::set_decode_pass(false);
             super::ops::set_replay_pass(true);
+            hook.select_slot(seq.id)?;
             hook.begin_pass(PassKind::Replay, start, t)?;
             ensure!(
                 seq.tail_ids.len() == t,
@@ -1346,6 +1384,7 @@ impl V41Forward {
         if n == seq.len {
             return Ok(());
         }
+        hook.select_slot(seq.id)?;
         hook.rollback(ops, n)?;
         seq.hash.rollback(n)?;
         seq.len = n;
@@ -1440,6 +1479,158 @@ impl V41Forward {
                 &self.dims,
                 &self.scratch,
                 1,
+                self.norm,
+                self.head,
+                self.head_fp8,
+                self.vocab,
+                logits,
+            )
+        })
+    }
+
+    /// One batched multi-sequence decode step (`C = 1..=GEMV_MAX_M`), writing bf16 logits
+    /// `[C, vocab]` to `logits`. For `C == 1`, delegates to [`Self::decode`] (preserving CUDA
+    /// graphs). For `C >= 2`, runs eager decode-size kernels reading every weight matrix once
+    /// across all sequences while routing attention & engram state independently per sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_batch(
+        &self,
+        ops: &Ops,
+        seqs: &mut [&mut V41Seq],
+        tokens: &[u32],
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+    ) -> Result<()> {
+        let t = seqs.len();
+        ensure!(
+            t >= 1 && t == tokens.len() && t <= super::ops::GEMV_MAX_M,
+            "decode_batch: bad batch size {t} (tokens={}, max={})",
+            tokens.len(),
+            super::ops::GEMV_MAX_M
+        );
+        if t == 1 {
+            return self.decode(ops, seqs[0], tokens[0], hook, core, moe, tap, logits);
+        }
+        let mut seq_ids = Vec::with_capacity(t);
+        let mut starts = Vec::with_capacity(t);
+        let mut hashes = Vec::with_capacity(t * 2 * 24);
+        let mut dead = Vec::with_capacity(t * N_HEAD_COLS);
+        for (seq, &tok) in seqs.iter_mut().zip(tokens) {
+            let start = seq.len;
+            ensure!(
+                start < self.max_seq,
+                "decode_batch: seq {} position {} exceeds max_seq {}",
+                seq.id,
+                start + 1,
+                self.max_seq
+            );
+            seq_ids.push(seq.id);
+            starts.push(start);
+            let h = seq.hash.forward(&[tok], start, None)?;
+            hashes.extend_from_slice(&h);
+            // Compute dead heads strictly per sequence so token b-1 never leaks into sequence b.
+            dead.extend(engram_dead_heads(&[tok]).into_iter().map(u8::from));
+        }
+
+        let s = &self.scratch;
+        ops.gpu.copy_h2d_async(&dead, s.engram_dead, ops.stream)?;
+        ops.gpu
+            .copy_h2d_async(bytemuck_u32(tokens), self.ids_dev, ops.stream)?;
+        ops.embed_maybe_fp8(
+            self.embed,
+            self.embed_fp8,
+            self.ids_dev,
+            s.x,
+            t,
+            self.dims.hidden,
+        )?;
+        ops.hc_expand(s.x, s.h, s.pre_mix, t, self.dims.hidden)?;
+
+        super::ops::set_graph_start(None);
+        super::ops::set_decode_pass(true);
+        super::ops::set_replay_pass(false);
+        hook.begin_batch_decode(&seq_ids, &starts)?;
+        moe.begin_pass(tokens)?;
+
+        let mut layer_rings = Vec::with_capacity(t);
+        for l in 0..self.blocks.len() {
+            let w = &self.blocks[l];
+            if let Some(e) = &w.engram {
+                let li = if l == 1 { 0 } else { 1 };
+                let rows: Vec<i64> = (0..t)
+                    .flat_map(|tok| {
+                        hashes[(tok * 2 + li) * 24..(tok * 2 + li + 1) * 24]
+                            .iter()
+                            .copied()
+                    })
+                    .collect();
+                let g = &self
+                    .engram
+                    .iter()
+                    .find(|(el, _)| *el == l)
+                    .context("no engram gather")?
+                    .1;
+                prof(ops, "engram.gather", || {
+                    g.gather_rows_gpu(&rows, t, s.engram_rows, ops.gpu, ops.stream)
+                })?;
+                prof(ops, "engram.proj", || {
+                    e.forward(ops, s.h, s.engram_rows, s.engram_dead, t, s, &self.dims)
+                })?;
+            }
+            if let (Some(seed), Some(col)) = (
+                self.dspark_seed,
+                super::mtp::DSPARK_TARGET_LAYERS
+                    .iter()
+                    .position(|&x| x == l),
+            ) {
+                let d = self.dims.hidden;
+                ops.hc_mean_bf16(
+                    s.h,
+                    seed,
+                    t,
+                    d,
+                    super::mtp::DSPARK_TARGET_LAYERS.len() * d,
+                    col * d,
+                )?;
+            }
+            layer_rings.clear();
+            for seq in seqs.iter() {
+                layer_rings.push(seq.rings[l]);
+            }
+            let adapter = BatchAttnAdapter {
+                fwd: self,
+                rings: &layer_rings,
+                seq_ids: &seq_ids,
+                starts: &starts,
+                core,
+                tap,
+            };
+            block(
+                ops,
+                w,
+                &self.dims,
+                s,
+                t,
+                0,
+                &adapter,
+                moe,
+                tap,
+                BlockControl::None,
+            )?;
+        }
+
+        for seq in seqs.iter_mut() {
+            seq.len += 1;
+        }
+        prof(ops, "head", || {
+            super::fwd::final_logits_rows_head(
+                ops,
+                &self.dims,
+                s,
+                t,
                 self.norm,
                 self.head,
                 self.head_fp8,
@@ -1572,6 +1763,7 @@ impl V41Forward {
             ));
         super::ops::set_graph_start(Some(g.dstart));
         let r = (|| -> Result<()> {
+            hook.select_slot(seq.id)?;
             if replay {
                 hook.replay_step(kind, start, t)?;
             } else {
@@ -1774,6 +1966,49 @@ impl V41AttentionBlock for AttnAdapter<'_> {
             t,
             start,
             self.win_lo,
+            self.fwd.dims.norm_eps,
+            self.core,
+            self.tap,
+        )
+    }
+}
+
+/// `V41AttentionBlock` for batched multi-sequence decode (`C = 2..=8`).
+struct BatchAttnAdapter<'a> {
+    fwd: &'a V41Forward,
+    rings: &'a [DevicePtr],
+    seq_ids: &'a [u64],
+    starts: &'a [usize],
+    core: &'a dyn AttnCore,
+    tap: &'a Tap,
+}
+
+impl V41AttentionBlock for BatchAttnAdapter<'_> {
+    fn forward(
+        &self,
+        ops: &Ops,
+        layer: usize,
+        x: DevicePtr,
+        out: DevicePtr,
+        t: usize,
+        _start: usize,
+    ) -> Result<()> {
+        ensure!(
+            t == self.rings.len(),
+            "BatchAttnAdapter: t={t} != rings.len()={}",
+            self.rings.len()
+        );
+        attn_block::attention_batch(
+            ops,
+            &self.fwd.attn[layer],
+            &self.fwd.attn_scratch,
+            self.fwd.scratch.wscratch,
+            self.fwd.rope(layer),
+            self.rings,
+            self.seq_ids,
+            self.starts,
+            x,
+            out,
             self.fwd.dims.norm_eps,
             self.core,
             self.tap,

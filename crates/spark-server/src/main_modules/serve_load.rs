@@ -1223,13 +1223,12 @@ pub(crate) fn load_model(
         spark_model::factory::build_glm53_model(profile, &config, gguf_store, gpu, args.max_seq_len)
             .context("building the GLM-5.3 model")?
     } else if config.model_type == "deepseek_v41" {
-        if args.max_batch_size > 1 {
-            tracing::warn!(
-                "DeepSeek-V4.1 serves ONE live sequence (model-wide compressed-KV caches); \
-                 --max-batch-size {} is ignored",
-                args.max_batch_size
-            );
-        }
+        let dsv41_max_batch = spark_model::model::dsv41::DSV41_MAX_BATCH_SIZE;
+        anyhow::ensure!(
+            (1..=dsv41_max_batch).contains(&args.max_batch_size),
+            "DeepSeek-V4.1 supports --max-batch-size in 1..={dsv41_max_batch} (got {})",
+            args.max_batch_size
+        );
         let dsv41_dir = std::env::var_os("ATLAS_DSV41_MODEL_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| model_dir.clone());
@@ -1237,13 +1236,14 @@ pub(crate) fn load_model(
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(512);
-        let dsv41_model = spark_model::model::dsv41::Dsv41Model::new(
+        let dsv41_model = spark_model::model::dsv41::Dsv41Model::new_with_batch_size(
             &config,
             &store,
             gpu,
             &dsv41_dir,
             args.max_seq_len,
             max_chunk,
+            args.max_batch_size,
         )
         .context("building the DeepSeek-V4.1 model")?;
         Box::new(dsv41_model)

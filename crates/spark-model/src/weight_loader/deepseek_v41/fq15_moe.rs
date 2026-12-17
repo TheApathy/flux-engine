@@ -707,6 +707,33 @@ fn mem_available_gib() -> f64 {
     100.0
 }
 
+/// Default `atlas_mem_watch` GB10 load floor (`12,288 MiB` = `12.0 GiB`).
+const DEFAULT_MEM_FLOOR_MIB: f64 = 12_288.0;
+/// Safety margin above the watchdog floor reserved for per-sequence KV slots, OS jitter, and
+/// `earlyoom` headroom during load.
+const UMA_HEADROOM_MARGIN_GIB: f64 = 1.5;
+const MIN_UMA_HEADROOM_GIB: f64 = 10.5;
+
+fn uma_headroom_gib_from(mut get: impl FnMut(&str) -> Option<String>) -> f64 {
+    if let Some(raw) = get("ATLAS_DSV41_E811_HEADROOM_GIB")
+        && let Ok(v) = raw.trim().parse::<f64>()
+        && v.is_finite()
+        && v >= 0.0
+    {
+        return v;
+    }
+    let floor_mib = get("FLUX_MEM_FLOOR_MIB")
+        .or_else(|| get("ATLAS_MEM_FLOOR_MIB"))
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(DEFAULT_MEM_FLOOR_MIB);
+    ((floor_mib / 1024.0) + UMA_HEADROOM_MARGIN_GIB).max(MIN_UMA_HEADROOM_GIB)
+}
+
+fn resolve_uma_headroom_gib() -> f64 {
+    uma_headroom_gib_from(|k| std::env::var(k).ok())
+}
+
 pub(crate) fn upload_bytes(
     allocs: &mut DeviceAllocs,
     gpu: &dyn GpuBackend,
@@ -1092,7 +1119,10 @@ impl Fq15RoutedMoe {
             e811_exp_sz
         };
 
-        // Determine how many layers safely fit in UMA leaving >= 10.5 GiB headroom (for KV + OS + earlyoom)
+        // Determine how many layers safely fit in UMA leaving enough headroom above both the
+        // server's `FLUX_MEM_FLOOR_MIB` / `ATLAS_MEM_FLOOR_MIB` watchdog floor (default 12 GiB ->
+        // 13.5 GiB headroom) and the 10.5 GiB `earlyoom` safety floor. Set
+        // `ATLAS_DSV41_E811_HEADROOM_GIB` explicitly to override on a dedicated Spark.
         let resident_limit = if format.is_e8_family() {
             if let Ok(raw) = std::env::var("ATLAS_DSV41_E811_MAX_UMA_LAYERS")
                 && let Ok(v) = raw.trim().parse::<usize>()
@@ -1100,7 +1130,7 @@ impl Fq15RoutedMoe {
                 v.min(num_layers)
             } else {
                 let avail = mem_available_gib();
-                let headroom = 10.5;
+                let headroom = resolve_uma_headroom_gib();
                 let budget = (avail - headroom).max(0.0);
                 let mut acc_gib = 0.0;
                 let mut count = 0usize;
@@ -2867,5 +2897,27 @@ mod tests {
         assert!((r1 - 2.24).abs() < 1e-5, "r1={r1}");
         assert!((r3 - 2.24).abs() < 1e-5, "r3={r3}");
         assert!((r2 - 2.05).abs() < 1e-5, "r2={r2}");
+    }
+
+    #[test]
+    fn uma_headroom_tracks_mem_floor_and_explicit_override() {
+        assert!((uma_headroom_gib_from(|_| None) - 13.5).abs() < 1e-6);
+        assert!(
+            (uma_headroom_gib_from(|k| (k == "FLUX_MEM_FLOOR_MIB").then(|| "10240".into())) - 11.5)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (uma_headroom_gib_from(|k| (k == "FLUX_MEM_FLOOR_MIB").then(|| "4096".into())) - 10.5)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (uma_headroom_gib_from(|k| {
+                (k == "ATLAS_DSV41_E811_HEADROOM_GIB").then(|| "6.0".into())
+            }) - 6.0)
+                .abs()
+                < 1e-6
+        );
     }
 }

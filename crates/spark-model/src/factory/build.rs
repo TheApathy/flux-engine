@@ -621,24 +621,24 @@ pub fn build_model(
     // construction below describes it.
     #[cfg(feature = "cuda")]
     if config.model_type == "deepseek_v41" {
-        if max_batch_size > 1 {
-            tracing::warn!(
-                "DeepSeek-V4.1 serves ONE live sequence (model-wide compressed-KV caches); \
-                 --max-batch-size {max_batch_size} is ignored"
-            );
-        }
+        let dsv41_max_batch = crate::model::dsv41::DSV41_MAX_BATCH_SIZE;
+        anyhow::ensure!(
+            (1..=dsv41_max_batch).contains(&max_batch_size),
+            "DeepSeek-V4.1 supports max_batch_size in 1..={dsv41_max_batch} (got {max_batch_size})"
+        );
         let model_dir = crate::weight_loader::deepseek_v41::resolve_model_dir()?;
         let max_chunk = std::env::var("ATLAS_DSV41_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(512);
-        let model = crate::model::dsv41::Dsv41Model::new(
+        let model = crate::model::dsv41::Dsv41Model::new_with_batch_size(
             &config,
             store,
             gpu,
             &model_dir,
             max_seq_len,
             max_chunk,
+            max_batch_size,
         )?;
         return Ok(Box::new(model));
     }

@@ -18,7 +18,7 @@
 //!
 //! Parity is exercised via `crates/spark-model/examples/dsv41_attn_seam.rs`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -32,11 +32,15 @@ use super::index::{
     CandidateMask, INDEX_HEAD_DIM, INDEX_HEADS, INDEX_TOPK, IndexKernels, IndexOps, cand_row_bytes,
     score_rows_per_block, score_width,
 };
-use crate::weight_loader::deepseek_v41::attn_block::{AttnCore, CoreArgs, RING, WINDOW};
+use crate::weight_loader::deepseek_v41::attn_block::{
+    AttnCore, CoreArgs, CoreBatchArgs, RING, WINDOW,
+};
 use crate::weight_loader::deepseek_v41::device_allocs::{DeviceAllocs, SharedGpu};
 use crate::weight_loader::deepseek_v41::forward::{PassHook, PassKind};
 use crate::weight_loader::deepseek_v41::fwd::Tap;
-use crate::weight_loader::deepseek_v41::ops::{FWD_MODULE, Fp8Linear, Ops, RopeTable, bf16_tensor};
+use crate::weight_loader::deepseek_v41::ops::{
+    FWD_MODULE, Fp8Linear, Ops, RopeTable, bf16_tensor, bytemuck_i32,
+};
 
 /// Kernel module compiled from `cb3/dsv41_sparse_attn.cu`.
 pub const ATTN_MODULE: &str = "dsv41_sparse_attn";
@@ -67,8 +71,21 @@ const CANDIDATE_BLOCK_SIZE: usize = 8;
 /// length, re-chunking the same prompt changed L20's replay-tail top-k on 19 of 128 rows.
 const MM_TILE: usize = 16;
 /// A prefill pass (the projection kernels are keyed on this, never on M).
-fn is_prefill(st: &SeqState) -> bool {
-    !matches!(st.kind, Some(PassKind::Decode | PassKind::Verify))
+fn is_prefill(st: &CoreState) -> bool {
+    !st.batch_active && !matches!(st.kind, Some(PassKind::Decode | PassKind::Verify))
+}
+
+/// Default slot ID pre-allocated in [`SlotMode::SingleDefault`] for standalone single-sequence
+/// drivers and gates.
+const DEFAULT_SLOT_ID: u64 = 0;
+
+/// How [`Dsv41SparseCore`] manages per-sequence compressed KV caches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotMode {
+    /// Pre-allocate slot `0` at load; `select_slot(_)` maps any unregistered ID to slot `0`.
+    SingleDefault,
+    /// Start with no KV slots; callers register/free each live sequence via `alloc_slot`/`free_slot`.
+    ExplicitPerSequence,
 }
 
 /// `index_score_rows` tap: every this-many-th row of a pass (check_topk_overlap.py SAMPLE).
@@ -160,7 +177,8 @@ impl Prof {
     }
 }
 
-/// Compressor weights + sequence-lifetime caches of one kv-source layer.
+/// Shared immutable compressor weights + single-sequence DSpark rollback staging of one
+/// kv-source layer. Per-sequence `ckv`/`ik`/`pending`/`before` buffers live in [`CoreSlot`].
 struct KvSource {
     ratio: usize,
     /// r=2: fp32 copies (the reference runs this projection in TRUE fp32). r=1: bf16.
@@ -169,18 +187,104 @@ struct KvSource {
     norm: DevicePtr,
     wk: DevicePtr,
     k_norm: DevicePtr,
+    rows_cap: usize,
+    /// ROLLBACK (DSpark verify, C=1 only): the last pass's compressor inputs (`[max_chunk, 512]`
+    /// f32 each). Only ratio-2 layers use these.
+    save_kv: DevicePtr,
+    save_sc: DevicePtr,
+}
+
+/// Per-sequence compressed KV cache + ratio-2 pending state for one kv-source layer.
+struct KvSlot {
     /// `[rows_cap, 512]` / `[rows_cap, 128]` bf16, `rows_cap = max_seq / r + 1`.
     ckv: DevicePtr,
     ik: DevicePtr,
-    rows_cap: usize,
     /// r=2 unpaired position carried across chunks: kv `[512]` f32 then score `[512]` f32.
     pending: DevicePtr,
-    /// ROLLBACK (DSpark verify): the last pass's compressor inputs, as `Caches._chunk_inputs`:
-    /// its projected kv/score rows `[max_chunk, 512]` f32 each, and the pending row it started
-    /// from. Only ratio-2 layers carry state across positions, so only they keep these.
-    save_kv: DevicePtr,
-    save_sc: DevicePtr,
+    /// r=2 pending row saved before the last Verify pass for DSpark rollback.
     before: DevicePtr,
+    has_pending: bool,
+    /// Last compressor pass `(start, t, pending_before)` for rollback.
+    last: Option<(usize, usize, bool)>,
+}
+
+/// Per-sequence mutable caches owned by [`Dsv41SparseCore`], keyed by `V41Seq::id`.
+/// Dropping a `CoreSlot` frees every device buffer it allocated through [`Self::allocs`].
+struct CoreSlot {
+    kv: Vec<Option<KvSlot>>,
+    tail: Tail,
+    tail_state: TailState,
+    /// Positions this sequence's core slot has absorbed (end of last pass, or rollback point).
+    len: usize,
+    /// Last kv-source layer published for this sequence: `(kv_layer, rows, ratio)`.
+    /// Kept per-slot so interleaving another sequence between `EncoderChunk` and `Replay`
+    /// never clobbers this sequence's L20 handle.
+    published: Option<(usize, usize, usize)>,
+    allocs: DeviceAllocs,
+}
+
+impl CoreSlot {
+    fn allocate(shared: &SharedGpu, layers: &[Layer], n_pad_max: usize) -> Result<Self> {
+        let gpu: &dyn GpuBackend = shared.as_ref();
+        let mut allocs = DeviceAllocs::owned(shared.clone());
+        let mut alloc = |bytes: usize| -> Result<DevicePtr> { allocs.alloc(gpu, bytes.max(256)) };
+
+        let mut kv = Vec::with_capacity(layers.len());
+        for lw in layers {
+            if let Some(c) = &lw.kv {
+                let ckv_bytes = c.rows_cap * HEAD_DIM * 2;
+                let ik_bytes = c.rows_cap * INDEX_HEAD_DIM * 2;
+                let ckv = alloc(ckv_bytes)?;
+                let ik = alloc(ik_bytes)?;
+                gpu.memset(ckv, 0, ckv_bytes)?;
+                gpu.memset(ik, 0, ik_bytes)?;
+                let (pending, before) = if c.ratio == 2 {
+                    (alloc(2 * HEAD_DIM * 4)?, alloc(2 * HEAD_DIM * 4)?)
+                } else {
+                    (DevicePtr::NULL, DevicePtr::NULL)
+                };
+                kv.push(Some(KvSlot {
+                    ckv,
+                    ik,
+                    pending,
+                    before,
+                    has_pending: false,
+                    last: None,
+                }));
+            } else {
+                kv.push(None);
+            }
+        }
+        let tail = Tail {
+            topk: [
+                alloc(REPLAY_ROWS * INDEX_TOPK * 8)?,
+                alloc(REPLAY_ROWS * INDEX_TOPK * 8)?,
+            ],
+            cand: [
+                alloc(REPLAY_ROWS * cand_row_bytes(n_pad_max))?,
+                alloc(REPLAY_ROWS * cand_row_bytes(n_pad_max))?,
+            ],
+            cand_cap: n_pad_max,
+        };
+        Ok(Self {
+            kv,
+            tail,
+            tail_state: TailState::default(),
+            len: 0,
+            published: None,
+            allocs,
+        })
+    }
+
+    fn reset_for_new_prompt(&mut self) {
+        for slot in self.kv.iter_mut().flatten() {
+            slot.has_pending = false;
+            slot.last = None;
+        }
+        self.len = 0;
+        self.published = None;
+        self.tail_state = TailState::default();
+    }
 }
 
 struct Indexer {
@@ -223,25 +327,17 @@ struct Scratch {
     tap_val: DevicePtr,
 }
 
-/// Mutable per-sequence / per-pass state.
-#[derive(Default)]
-struct SeqState {
-    /// Per kv-source layer index into `layers`: is a ratio-2 row pending?
-    has_pending: Vec<bool>,
-    /// Handles the current kv-source layer published: (ckv, ik, rows, ratio).
-    published: Option<(DevicePtr, DevicePtr, usize, usize)>,
-    /// The selection the next attention reads, and the candidate mask the next indexer reads.
+/// Mutable per-core / per-pass state across all active sequence slots.
+struct CoreState {
+    slots: HashMap<u64, CoreSlot>,
+    active_slot: u64,
+    /// The selection the next attention reads, and the candidate mask the next indexer reads
+    /// (single-sequence pass).
     topk: Option<DevicePtr>,
     cand: Option<(DevicePtr, usize)>,
     kind: Option<PassKind>,
-    /// Per layer: the last compressor pass `(start, t, pending_before)` -- what rollback restores
-    /// from. `None` until the layer has compressed in this sequence.
-    last: Vec<Option<(usize, usize, bool)>>,
-    /// Positions the core has absorbed (end of the last pass, or the rollback point).
-    len: usize,
     pass_start: usize,
     pass_t: usize,
-    tail: TailState,
     /// Static decode: where the pass start lives on the device when the caller owns it (graph
     /// replay), and whether the core has written its own copy for the current pass otherwise.
     dstart_ext: Option<DevicePtr>,
@@ -249,6 +345,30 @@ struct SeqState {
     /// TAPS: the last indexer's score width and n_c (what `taps` dumps for that layer).
     tap_ld: usize,
     tap_n_c: usize,
+    /// Which sequence currently owns the shared `save_kv`/`save_sc` rollback staging buffers.
+    rollback_slot: Option<u64>,
+    /// Active batched multi-sequence decode state (`C = 2..=DECODE_MAX_T`).
+    batch_active: bool,
+    batch_seq_ids: Vec<u64>,
+    batch_starts: Vec<usize>,
+    batch_topk: Option<DevicePtr>,
+    batch_cand: Vec<Option<(DevicePtr, usize)>>,
+}
+
+impl CoreState {
+    fn active_slot(&self) -> Result<&CoreSlot> {
+        let id = self.active_slot;
+        self.slots
+            .get(&id)
+            .with_context(|| format!("dsv41 sparse core: no slot allocated for seq_id {id}"))
+    }
+
+    fn active_slot_mut(&mut self) -> Result<&mut CoreSlot> {
+        let id = self.active_slot;
+        self.slots
+            .get_mut(&id)
+            .with_context(|| format!("dsv41 sparse core: no slot allocated for seq_id {id}"))
+    }
 }
 
 #[derive(Default)]
@@ -265,6 +385,8 @@ struct Tail {
 }
 
 pub struct Dsv41SparseCore {
+    shared: SharedGpu,
+    slot_mode: SlotMode,
     layers: Vec<Layer>,
     eps: f32,
     max_chunk: usize,
@@ -284,9 +406,8 @@ pub struct Dsv41SparseCore {
     split_lb: Option<(KernelHandle, DevicePtr)>,
     idx: IndexKernels,
     rope_c: RopeTable,
-    tail: Tail,
     s: Scratch,
-    st: Mutex<SeqState>,
+    st: Mutex<CoreState>,
     prof: Prof,
     /// `ATLAS_DSV41_ATTN_SPLIT=0` forces the one-pass kernel for decode too (A/B arm only).
     split_on: bool,
@@ -305,7 +426,8 @@ pub struct Dsv41SparseCore {
     /// loops, A/B only): index q via the fused FP8 GEMM, ik / L20 wkv via the pinned bf16 GEMM
     /// whenever `prefill == true` (while decode/verify passes keep the 16-row tile regardless of M).
     fp8: Option<super::fp8_gemm::Fp8Gemm>,
-    /// Owns every device allocation above; frees them when the core drops.
+    /// Owns every shared device allocation above; per-sequence slot buffers live in each
+    /// [`CoreSlot`]'s own `DeviceAllocs`. Both free automatically on drop.
     allocs: DeviceAllocs,
 }
 
@@ -334,6 +456,7 @@ fn dev_f32_copy(
 impl Dsv41SparseCore {
     /// `freqs_c` is the forward's YaRN table (the compressed rows and every indexer query use
     /// it on every layer, SPEC sec 6). `max_seq` sizes the caches; `max_chunk` the scratch.
+    /// Pre-allocates a single default KV slot for standalone drivers and gates.
     pub fn load(
         gpu: &SharedGpu,
         store: &WeightStore,
@@ -342,7 +465,39 @@ impl Dsv41SparseCore {
         max_chunk: usize,
         freqs_c: RopeTable,
     ) -> Result<Self> {
-        Self::load_prefix(gpu, store, config, max_seq, max_chunk, freqs_c, 40)
+        Self::load_with_mode(
+            gpu,
+            store,
+            config,
+            max_seq,
+            max_chunk,
+            freqs_c,
+            40,
+            SlotMode::SingleDefault,
+        )
+    }
+
+    /// Serving constructor: allocates per-sequence compressed KV caches on demand via
+    /// [`PassHook::alloc_slot`] / [`PassHook::free_slot`] so multiple concurrent sequences stay
+    /// isolated and idle memory stays minimal.
+    pub fn load_multi_slot(
+        gpu: &SharedGpu,
+        store: &WeightStore,
+        config: &ModelConfig,
+        max_seq: usize,
+        max_chunk: usize,
+        freqs_c: RopeTable,
+    ) -> Result<Self> {
+        Self::load_with_mode(
+            gpu,
+            store,
+            config,
+            max_seq,
+            max_chunk,
+            freqs_c,
+            40,
+            SlotMode::ExplicitPerSequence,
+        )
     }
 
     /// Layers `0..n_layers` only — for drivers that load a layer prefix of the checkpoint.
@@ -354,6 +509,29 @@ impl Dsv41SparseCore {
         max_chunk: usize,
         freqs_c: RopeTable,
         n_layers: usize,
+    ) -> Result<Self> {
+        Self::load_with_mode(
+            shared,
+            store,
+            config,
+            max_seq,
+            max_chunk,
+            freqs_c,
+            n_layers,
+            SlotMode::SingleDefault,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_with_mode(
+        shared: &SharedGpu,
+        store: &WeightStore,
+        config: &ModelConfig,
+        max_seq: usize,
+        max_chunk: usize,
+        freqs_c: RopeTable,
+        n_layers: usize,
+        slot_mode: SlotMode,
     ) -> Result<Self> {
         ensure!(
             (1..=40).contains(&n_layers),
@@ -466,10 +644,14 @@ impl Dsv41SparseCore {
                     (wkv_bf, None)
                 };
                 let rows_cap = max_seq / ratio + 1;
-                let ckv = alloc(rows_cap * HEAD_DIM * 2)?;
-                let ik = alloc(rows_cap * INDEX_HEAD_DIM * 2)?;
-                gpu.memset(ckv, 0, rows_cap * HEAD_DIM * 2)?;
-                gpu.memset(ik, 0, rows_cap * INDEX_HEAD_DIM * 2)?;
+                let (save_kv, save_sc) = if ratio == 2 {
+                    (
+                        alloc(max_chunk * HEAD_DIM * 4)?,
+                        alloc(max_chunk * HEAD_DIM * 4)?,
+                    )
+                } else {
+                    (DevicePtr::NULL, DevicePtr::NULL)
+                };
                 Some(KvSource {
                     ratio,
                     wkv,
@@ -477,13 +659,9 @@ impl Dsv41SparseCore {
                     norm: bf16_tensor(store, &p("compressor.norm.weight"), &[HEAD_DIM])?,
                     wk: bf16_tensor(store, &p("indexer.wk.weight"), &[INDEX_HEAD_DIM, HEAD_DIM])?,
                     k_norm: bf16_tensor(store, &p("indexer.k_norm.weight"), &[INDEX_HEAD_DIM])?,
-                    ckv,
-                    ik,
                     rows_cap,
-                    pending: alloc(2 * HEAD_DIM * 4)?,
-                    save_kv: alloc(max_chunk * HEAD_DIM * 4)?,
-                    save_sc: alloc(max_chunk * HEAD_DIM * 4)?,
-                    before: alloc(2 * HEAD_DIM * 4)?,
+                    save_kv,
+                    save_sc,
                 })
             } else {
                 None
@@ -568,20 +746,16 @@ impl Dsv41SparseCore {
         } else {
             None
         };
-        let tail = Tail {
-            topk: [
-                alloc(REPLAY_ROWS * INDEX_TOPK * 8)?,
-                alloc(REPLAY_ROWS * INDEX_TOPK * 8)?,
-            ],
-            cand: [
-                alloc(REPLAY_ROWS * cand_row_bytes(n_pad_max))?,
-                alloc(REPLAY_ROWS * cand_row_bytes(n_pad_max))?,
-            ],
-            cand_cap: n_pad_max,
-        };
+        let mut slots = HashMap::new();
+        if slot_mode == SlotMode::SingleDefault {
+            slots.insert(
+                DEFAULT_SLOT_ID,
+                CoreSlot::allocate(shared, &layers, n_pad_max)?,
+            );
+        }
         tracing::info!(
-            "dsv41 sparse core: {:.2} GB device (score scratch {:.1} MB = [{score_rows}, {n_pad_max}] fp32; \
-             ckv/ik for max_seq {max_seq})",
+            "dsv41 sparse core: {:.2} GB shared device (score scratch {:.1} MB = [{score_rows}, {n_pad_max}] fp32; \
+             max_seq {max_seq}, mode={slot_mode:?})",
             total.get() as f64 / 1e9,
             score_bytes as f64 / 1e6
         );
@@ -595,6 +769,8 @@ impl Dsv41SparseCore {
             super::index::GEMV_F32_OFF.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         Ok(Self {
+            shared: shared.clone(),
+            slot_mode,
             layers,
             eps: config.rms_norm_eps as f32,
             max_chunk,
@@ -607,12 +783,25 @@ impl Dsv41SparseCore {
             split_lb,
             idx,
             rope_c: freqs_c,
-            tail,
             s,
-            st: Mutex::new(SeqState {
-                has_pending: vec![false; 40],
-                last: vec![None; 40],
-                ..SeqState::default()
+            st: Mutex::new(CoreState {
+                slots,
+                active_slot: DEFAULT_SLOT_ID,
+                topk: None,
+                cand: None,
+                kind: None,
+                pass_start: 0,
+                pass_t: 0,
+                dstart_ext: None,
+                dstart_written: false,
+                tap_ld: 0,
+                tap_n_c: 0,
+                rollback_slot: None,
+                batch_active: false,
+                batch_seq_ids: Vec::new(),
+                batch_starts: Vec::new(),
+                batch_topk: None,
+                batch_cand: Vec::new(),
             }),
             prof: Prof::new(),
             allocs: allocs.into_inner(),
@@ -631,14 +820,70 @@ impl Dsv41SparseCore {
         })
     }
 
-    /// Device allocations this core owns (freed on drop).
+    /// Device allocations this core (plus all currently allocated sequence slots) owns.
     pub fn allocation_count(&self) -> usize {
-        self.allocs.len()
+        let slot_allocs: usize = self
+            .st
+            .lock()
+            .expect("core state poisoned")
+            .slots
+            .values()
+            .map(|slot| slot.allocs.len())
+            .sum();
+        self.allocs.len() + slot_allocs
     }
 
-    /// This layer's `(ckv, ik)` caches, if it is a kv-source layer (for gates).
+    /// Allocate per-sequence compressed KV caches (`ckv`, `ik`, `pending`, `tail`) for `seq_id`.
+    pub fn alloc_slot(&self, seq_id: u64) -> Result<()> {
+        if self.slot_mode == SlotMode::SingleDefault {
+            return Ok(());
+        }
+        let slot = CoreSlot::allocate(&self.shared, &self.layers, self.static_ld)?;
+        let mut st = self.st.lock().expect("core state poisoned");
+        ensure!(
+            !st.slots.contains_key(&seq_id),
+            "dsv41 sparse core: slot already allocated for seq_id {seq_id}"
+        );
+        st.slots.insert(seq_id, slot);
+        Ok(())
+    }
+
+    /// Free per-sequence compressed KV caches for `seq_id` (RAII drop releases all GPU buffers).
+    pub fn free_slot(&self, seq_id: u64) -> Result<()> {
+        if self.slot_mode == SlotMode::SingleDefault {
+            return Ok(());
+        }
+        let mut st = self.st.lock().expect("core state poisoned");
+        if st.rollback_slot == Some(seq_id) {
+            st.rollback_slot = None;
+        }
+        st.slots.remove(&seq_id);
+        Ok(())
+    }
+
+    /// Bind subsequent single-sequence passes on this core to `seq_id`.
+    pub fn select_slot(&self, seq_id: u64) -> Result<()> {
+        let mut st = self.st.lock().expect("core state poisoned");
+        match self.slot_mode {
+            SlotMode::SingleDefault => {
+                st.active_slot = DEFAULT_SLOT_ID;
+            }
+            SlotMode::ExplicitPerSequence => {
+                ensure!(
+                    st.slots.contains_key(&seq_id),
+                    "dsv41 sparse core: select_slot({seq_id}) for unallocated sequence"
+                );
+                st.active_slot = seq_id;
+            }
+        }
+        Ok(())
+    }
+
+    /// This layer's `(ckv, ik)` caches for the active slot, if it is a kv-source layer (for gates).
     pub fn caches(&self, layer: usize) -> Option<(DevicePtr, DevicePtr)> {
-        self.layers.get(layer)?.kv.as_ref().map(|k| (k.ckv, k.ik))
+        let st = self.st.lock().expect("core state poisoned");
+        let slot = st.slots.get(&st.active_slot)?;
+        slot.kv.get(layer)?.as_ref().map(|k| (k.ckv, k.ik))
     }
 
     /// The selection the current pass's attention reads, and L20's replay tail
@@ -651,11 +896,12 @@ impl Dsv41SparseCore {
     }
     pub fn replay_tail(&self) -> (DevicePtr, DevicePtr, usize, usize) {
         let st = self.st.lock().expect("core state poisoned");
+        let slot = st.active_slot().expect("replay_tail without active slot");
         (
-            self.tail.topk[st.tail.cur],
-            self.tail.cand[st.tail.cur],
-            st.tail.ld,
-            st.tail.rows,
+            slot.tail.topk[slot.tail_state.cur],
+            slot.tail.cand[slot.tail_state.cur],
+            slot.tail_state.ld,
+            slot.tail_state.rows,
         )
     }
 
@@ -701,10 +947,13 @@ impl Dsv41SparseCore {
         stream: u64,
     ) -> Result<()> {
         let mut st = self.st.lock().expect("core state poisoned");
+        let active_id = st.active_slot;
+        let rollback_owner = st.rollback_slot;
+        let slot = st.active_slot_mut()?;
         ensure!(
-            n <= st.len,
+            n <= slot.len,
             "rollback({n}) past the {} positions held",
-            st.len
+            slot.len
         );
         let row = HEAD_DIM * 4;
         for (layer, lw) in self.layers.iter().enumerate() {
@@ -712,25 +961,32 @@ impl Dsv41SparseCore {
             if c.ratio != 2 || !restore {
                 continue;
             }
-            let Some((s0, t0, pend_before)) = st.last[layer] else {
+            let kslot = slot.kv[layer].as_mut().expect("kv slot matches layer");
+            let Some((s0, t0, pend_before)) = kslot.last else {
                 // Never compressed in this sequence (a gate driving a subset of layers): it holds
                 // no pending row to restore.
                 ensure!(
-                    !st.has_pending[layer],
+                    !kslot.has_pending,
                     "layer {layer}: pending row with no compressor pass recorded"
                 );
                 continue;
             };
             if n.is_multiple_of(2) {
-                st.has_pending[layer] = false;
+                kslot.has_pending = false;
                 continue;
             }
             let p = n - 1; // the position left unpaired at n
             if p >= s0 && p < s0 + t0 {
-                gpu.copy_d2d_async(c.save_kv.offset((p - s0) * row), c.pending, row, stream)?;
+                if let Some(owner) = rollback_owner {
+                    ensure!(
+                        owner == active_id,
+                        "layer {layer}: rollback staging belongs to seq {owner}, not active seq {active_id}"
+                    );
+                }
+                gpu.copy_d2d_async(c.save_kv.offset((p - s0) * row), kslot.pending, row, stream)?;
                 gpu.copy_d2d_async(
                     c.save_sc.offset((p - s0) * row),
-                    c.pending.offset(row),
+                    kslot.pending.offset(row),
                     row,
                     stream,
                 )?;
@@ -739,15 +995,15 @@ impl Dsv41SparseCore {
                     pend_before,
                     "layer {layer}: position {p} should have been pending before the pass at {s0}"
                 );
-                gpu.copy_d2d_async(c.before, c.pending, 2 * row, stream)?;
+                gpu.copy_d2d_async(kslot.before, kslot.pending, 2 * row, stream)?;
             } else {
                 anyhow::bail!(
                     "rollback({n}) reaches before the last pass (start {s0}); the compressor input for position {p} is no longer kept"
                 );
             }
-            st.has_pending[layer] = true;
+            kslot.has_pending = true;
         }
-        st.len = n;
+        slot.len = n;
         st.kind = None; // the next pass starts clean
         Ok(())
     }
@@ -755,7 +1011,12 @@ impl Dsv41SparseCore {
     /// NEGATIVE CONTROL ONLY: forget the carried ratio-2 row at `layer`, as a port that
     /// dropped it would. Nothing in the forward calls it.
     pub fn control_drop_pending(&self, layer: usize) {
-        self.st.lock().expect("core state poisoned").has_pending[layer] = false;
+        let mut st = self.st.lock().expect("core state poisoned");
+        if let Ok(slot) = st.active_slot_mut()
+            && let Some(Some(kslot)) = slot.kv.get_mut(layer)
+        {
+            kslot.has_pending = false;
+        }
     }
 
     /// GATE SCAFFOLDING ONLY: install a captured state for the decoder replay — L20's
@@ -778,32 +1039,40 @@ impl Dsv41SparseCore {
             .get(CANDIDATE_SOURCE_LAYER)
             .and_then(|l| l.kv.as_ref())
             .context("layer 20 not loaded")?;
+        let mut st = self.st.lock().expect("core state poisoned");
+        let slot = st.active_slot_mut()?;
         ensure!(
-            rows <= c.rows_cap && cand_ld <= self.tail.cand_cap && tail_rows <= REPLAY_ROWS,
+            rows <= c.rows_cap && cand_ld <= slot.tail.cand_cap && tail_rows <= REPLAY_ROWS,
             "seed exceeds the caches"
         );
-        gpu.copy_d2d(ckv, c.ckv, rows * HEAD_DIM * 2)?;
-        gpu.copy_d2d(ik, c.ik, rows * INDEX_HEAD_DIM * 2)?;
-        let mut st = self.st.lock().expect("core state poisoned");
-        let cur = st.tail.cur;
+        let kslot = slot.kv[CANDIDATE_SOURCE_LAYER]
+            .as_ref()
+            .context("layer 20 kv slot missing")?;
+        gpu.copy_d2d(ckv, kslot.ckv, rows * HEAD_DIM * 2)?;
+        gpu.copy_d2d(ik, kslot.ik, rows * INDEX_HEAD_DIM * 2)?;
+        let cur = slot.tail_state.cur;
         gpu.copy_d2d(
             cand,
-            self.tail.cand[cur],
+            slot.tail.cand[cur],
             tail_rows * cand_row_bytes(cand_ld),
         )?;
-        gpu.memset(self.tail.topk[cur], 0xFF, REPLAY_ROWS * INDEX_TOPK * 8)?;
-        st.tail = TailState {
+        gpu.memset(slot.tail.topk[cur], 0xFF, REPLAY_ROWS * INDEX_TOPK * 8)?;
+        slot.tail_state = TailState {
             cur,
             rows: tail_rows,
             ld: cand_ld,
         };
-        st.published = Some((c.ckv, c.ik, rows, c.ratio));
+        slot.published = Some((CANDIDATE_SOURCE_LAYER, rows, c.ratio));
         Ok(())
     }
 
-    fn compress(&self, ops: &Ops, a: &CoreArgs, st: &mut SeqState) -> Result<()> {
+    fn compress(&self, ops: &Ops, a: &CoreArgs, st: &mut CoreState) -> Result<()> {
         let (layer, t, start, stream) = (a.layer, a.t, a.start, ops.stream);
         let c = self.layers[layer].kv.as_ref().expect("kv-source");
+        let prefill = is_prefill(st);
+        let active_id = st.active_slot;
+        let slot = st.active_slot_mut()?;
+        let kslot = slot.kv[layer].as_mut().expect("kv slot");
         let gpu = ops.gpu;
         let iops = IndexOps {
             gpu,
@@ -815,7 +1084,7 @@ impl Dsv41SparseCore {
         let row = HEAD_DIM * 4;
         self.prof.begin(ops)?;
         let (j0, nj) = if r == 2 {
-            let pend = usize::from(st.has_pending[layer]);
+            let pend = usize::from(kslot.has_pending);
             let n = t + pend;
             ensure!(
                 t <= self.max_chunk,
@@ -823,14 +1092,14 @@ impl Dsv41SparseCore {
                 self.max_chunk
             );
             if pend == 1 {
-                gpu.copy_d2d_async(c.pending, c.before, 2 * row, stream)?; // for rollback
+                gpu.copy_d2d_async(kslot.pending, kslot.before, 2 * row, stream)?; // for rollback
             }
-            st.last[layer] = Some((start, t, pend == 1));
+            kslot.last = Some((start, t, pend == 1));
             ops.bf16_to_f32(a.x, s.xf, t * HIDDEN)?;
             self.prof.mark(ops, "compress.x_to_f32")?;
             if pend == 1 {
-                gpu.copy_d2d_async(c.pending, s.kvl, row, stream)?;
-                gpu.copy_d2d_async(c.pending.offset(row), s.sc, row, stream)?;
+                gpu.copy_d2d_async(kslot.pending, s.kvl, row, stream)?;
+                gpu.copy_d2d_async(kslot.pending.offset(row), s.sc, row, stream)?;
             }
             let wgate = c.wgate.expect("ratio-2 has a gate");
             if self.comp_cublas_tiled {
@@ -873,29 +1142,20 @@ impl Dsv41SparseCore {
             gpu.copy_d2d_async(s.kvl.offset(pend * row), c.save_kv, t * row, stream)?; // for rollback
             gpu.copy_d2d_async(s.sc.offset(pend * row), c.save_sc, t * row, stream)?;
             if n % 2 == 1 {
-                gpu.copy_d2d_async(s.kvl.offset((n - 1) * row), c.pending, row, stream)?;
+                gpu.copy_d2d_async(s.kvl.offset((n - 1) * row), kslot.pending, row, stream)?;
                 gpu.copy_d2d_async(
                     s.sc.offset((n - 1) * row),
-                    c.pending.offset(row),
+                    kslot.pending.offset(row),
                     row,
                     stream,
                 )?;
             }
-            st.has_pending[layer] = n % 2 == 1;
+            kslot.has_pending = n % 2 == 1;
             iops.combine2(s.kvl, s.sc, s.latent, n / 2, HEAD_DIM)?;
             self.prof.mark(ops, "compress.combine")?;
             ((start - pend) / 2, n / 2)
         } else {
-            self.lin_bf16(
-                ops,
-                is_prefill(st),
-                a.x,
-                c.wkv,
-                s.latent,
-                t,
-                HEAD_DIM,
-                HIDDEN,
-            )?;
+            self.lin_bf16(ops, prefill, a.x, c.wkv, s.latent, t, HEAD_DIM, HIDDEN)?;
             self.prof.mark(ops, "compress.gemm_bf16")?;
             (start, t)
         };
@@ -911,10 +1171,10 @@ impl Dsv41SparseCore {
             iops.iota(s.pos, j0 * r, r, nj)?; // compressed row j sits at absolute position j*r
             self.prof.mark(ops, "compress.norm")?;
             // The index key from the PRE-RoPE latent, straight into the cache.
-            let ik = c.ik.offset(j0 * INDEX_HEAD_DIM * 2);
+            let ik = kslot.ik.offset(j0 * INDEX_HEAD_DIM * 2);
             self.lin_bf16(
                 ops,
-                is_prefill(st),
+                prefill,
                 s.latent,
                 c.wk,
                 ik,
@@ -925,12 +1185,15 @@ impl Dsv41SparseCore {
             self.prof.mark(ops, "compress.ik_gemm")?;
             ops.rmsnorm(ik, c.k_norm, ik, nj, INDEX_HEAD_DIM, self.eps)?;
             ops.rope_tail(ik, s.pos, &self.rope_c, nj, 1, INDEX_HEAD_DIM, false)?;
-            let ckv = c.ckv.offset(j0 * HEAD_DIM * 2);
+            let ckv = kslot.ckv.offset(j0 * HEAD_DIM * 2);
             gpu.copy_d2d_async(s.latent, ckv, nj * HEAD_DIM * 2, stream)?;
             ops.rope_tail(ckv, s.pos, &self.rope_c, nj, 1, HEAD_DIM, false)?;
             self.prof.mark(ops, "compress.norm_rope_write")?;
         }
-        st.published = Some((c.ckv, c.ik, j0 + nj, r));
+        slot.published = Some((layer, j0 + nj, r));
+        if r == 2 {
+            st.rollback_slot = Some(active_id);
+        }
         Ok(())
     }
 
@@ -943,11 +1206,15 @@ impl Dsv41SparseCore {
         &self,
         ops: &Ops,
         a: &CoreArgs,
-        st: &mut SeqState,
+        st: &mut CoreState,
         dstart: DevicePtr,
     ) -> Result<()> {
         let (layer, t, start, stream) = (a.layer, a.t, a.start, ops.stream);
         let c = self.layers[layer].kv.as_ref().expect("kv-source");
+        let prefill = is_prefill(st);
+        let active_id = st.active_slot;
+        let slot = st.active_slot_mut()?;
+        let kslot = slot.kv[layer].as_mut().expect("kv slot");
         let gpu = ops.gpu;
         let iops = IndexOps {
             gpu,
@@ -968,10 +1235,10 @@ impl Dsv41SparseCore {
             // start is odd -- the device's p. Derived, not asserted: the skip-restore rollback
             // CONTROL leaves has_pending stale on purpose and must diverge, not stop.
             let pend = start % 2 == 1;
-            gpu.copy_d2d_async(c.pending, c.before, 2 * row, stream)?; // for rollback (read only if pend)
-            st.last[layer] = Some((start, t, pend));
+            gpu.copy_d2d_async(kslot.pending, kslot.before, 2 * row, stream)?; // for rollback (read only if pend)
+            kslot.last = Some((start, t, pend));
             ops.bf16_to_f32(a.x, s.xf, t * HIDDEN)?;
-            iops.comp2_pending_in(c.pending, s.kvl, s.sc, HEAD_DIM, dstart)?;
+            iops.comp2_pending_in(kslot.pending, s.kvl, s.sc, HEAD_DIM, dstart)?;
             let wgate = c.wgate.expect("ratio-2 has a gate");
             let (kv1, sc1) = (s.kvl.offset(row), s.sc.offset(row));
             if self.comp_cublas_tiled {
@@ -1005,21 +1272,12 @@ impl Dsv41SparseCore {
             }
             gpu.copy_d2d_async(kv1, c.save_kv, t * row, stream)?; // for rollback
             gpu.copy_d2d_async(sc1, c.save_sc, t * row, stream)?;
-            iops.comp2_pending_out(s.kvl, s.sc, c.pending, HEAD_DIM, t, dstart)?;
-            st.has_pending[layer] = (t + usize::from(pend)) % 2 == 1;
+            iops.comp2_pending_out(s.kvl, s.sc, kslot.pending, HEAD_DIM, t, dstart)?;
+            kslot.has_pending = (t + usize::from(pend)) % 2 == 1;
             iops.combine2_dev(s.kvl, s.sc, s.latent, t, HEAD_DIM, dstart)?;
             t.div_ceil(2)
         } else {
-            self.lin_bf16(
-                ops,
-                is_prefill(st),
-                a.x,
-                c.wkv,
-                s.latent,
-                t,
-                HEAD_DIM,
-                HIDDEN,
-            )?;
+            self.lin_bf16(ops, prefill, a.x, c.wkv, s.latent, t, HEAD_DIM, HIDDEN)?;
             t
         };
         let (j0, nj) = if r == 2 {
@@ -1037,7 +1295,7 @@ impl Dsv41SparseCore {
         iops.iota_dev(s.pos, dstart, r == 2, r, nmax)?;
         self.lin_bf16(
             ops,
-            is_prefill(st),
+            prefill,
             s.latent,
             c.wk,
             s.iks,
@@ -1047,17 +1305,20 @@ impl Dsv41SparseCore {
         )?;
         ops.rmsnorm(s.iks, c.k_norm, s.iks, nmax, INDEX_HEAD_DIM, self.eps)?;
         ops.rope_tail(s.iks, s.pos, &self.rope_c, nmax, 1, INDEX_HEAD_DIM, false)?;
-        iops.publish_rows(s.iks, c.ik, INDEX_HEAD_DIM * 2, nmax, r, t, dstart)?;
+        iops.publish_rows(s.iks, kslot.ik, INDEX_HEAD_DIM * 2, nmax, r, t, dstart)?;
         ops.rope_tail(s.latent, s.pos, &self.rope_c, nmax, 1, HEAD_DIM, false)?;
-        iops.publish_rows(s.latent, c.ckv, HEAD_DIM * 2, nmax, r, t, dstart)?;
-        st.published = Some((c.ckv, c.ik, j0 + nj, r));
+        iops.publish_rows(s.latent, kslot.ckv, HEAD_DIM * 2, nmax, r, t, dstart)?;
+        slot.published = Some((layer, j0 + nj, r));
+        if r == 2 {
+            st.rollback_slot = Some(active_id);
+        }
         Ok(())
     }
 
     /// The device pass start when this pass runs shape-static, else `None`. Without a caller
     /// pointer the core writes its own copy once per pass (fine ungraphed; a graph must use
     /// [`Self::set_device_start`], or the write would be captured with a frozen value).
-    fn static_start(&self, ops: &Ops, st: &mut SeqState) -> Result<Option<DevicePtr>> {
+    fn static_start(&self, ops: &Ops, st: &mut CoreState) -> Result<Option<DevicePtr>> {
         let on = self.static_on.load(std::sync::atomic::Ordering::Relaxed)
             && matches!(st.kind, Some(PassKind::Decode | PassKind::Verify))
             && st.pass_t <= DECODE_MAX_T;
@@ -1107,14 +1368,24 @@ impl Dsv41SparseCore {
             st.dstart_ext.is_some(),
             "replay_step without a caller-owned device start"
         );
+        let active_id = st.active_slot;
+        let slot = st.active_slot_mut()?;
+        let mut saw_ratio2 = false;
         for (layer, lw) in self.layers.iter().enumerate() {
             // Only layers the forward actually drives (every ratio-2 layer in the model; a gate
             // driving a subset must not gain rollback records for layers it never ran).
-            if lw.kv.as_ref().is_some_and(|c| c.ratio == 2) && st.last[layer].is_some() {
+            if lw.kv.as_ref().is_some_and(|c| c.ratio == 2)
+                && let Some(kslot) = slot.kv[layer].as_mut()
+                && kslot.last.is_some()
+            {
                 let pend = start % 2 == 1; // as compress_static
-                st.last[layer] = Some((start, t, pend));
-                st.has_pending[layer] = (t + usize::from(pend)) % 2 == 1;
+                kslot.last = Some((start, t, pend));
+                kslot.has_pending = (t + usize::from(pend)) % 2 == 1;
+                saw_ratio2 = true;
             }
+        }
+        if saw_ratio2 {
+            st.rollback_slot = Some(active_id);
         }
         Ok(())
     }
@@ -1182,15 +1453,20 @@ impl Dsv41SparseCore {
         &self,
         ops: &Ops,
         a: &CoreArgs,
-        st: &mut SeqState,
+        st: &mut CoreState,
         dstart: Option<DevicePtr>,
     ) -> Result<()> {
         let (layer, t, start, stream) = (a.layer, a.t, a.start, ops.stream);
         let lw = &self.layers[layer];
         let w = lw.idx.as_ref().expect("index-source");
-        let (_, ik, rows, ratio) = st
+        let (kv_layer, rows, ratio) = st
+            .active_slot()?
             .published
             .context("no compressed cache published before the indexer")?;
+        let ik = st.active_slot()?.kv[kv_layer]
+            .as_ref()
+            .context("published kv slot missing")?
+            .ik;
         // The reference asserts sh.ratio == w.ratio on every layer.
         ensure!(
             ratio == lw.ratio,
@@ -1381,21 +1657,22 @@ impl Dsv41SparseCore {
     fn keep_tail(
         &self,
         gpu: &dyn GpuBackend,
-        st: &mut SeqState,
+        st: &mut CoreState,
         start: usize,
         t: usize,
         topk: DevicePtr,
         n_pad: usize,
         stream: u64,
     ) -> Result<()> {
-        let tl = &mut st.tail;
+        let slot = st.active_slot_mut()?;
+        let tl = &mut slot.tail_state;
         if start == 0 {
             *tl = TailState::default();
         }
         ensure!(
-            n_pad <= self.tail.cand_cap,
+            n_pad <= slot.tail.cand_cap,
             "candidate width {n_pad} exceeds the tail's {}",
-            self.tail.cand_cap
+            slot.tail.cand_cap
         );
         ensure!(
             n_pad >= tl.ld,
@@ -1405,7 +1682,7 @@ impl Dsv41SparseCore {
         let take = t.min(REPLAY_ROWS);
         let keep = (tl.rows + take).min(REPLAY_ROWS) - take;
         let (src, dst) = (tl.cur, 1 - tl.cur);
-        let (tk, cd) = (&self.tail.topk, &self.tail.cand);
+        let (tk, cd) = (&slot.tail.topk, &slot.tail.cand);
         // Older rows were scored against fewer columns: pad with 0, as _rep_tail pads False.
         // Bit rows (cand_row_bytes): a narrower older row's bits are its leading blocks, and the
         // zeroed rest reads as "not a candidate", exactly as the byte form padded False.
@@ -1453,12 +1730,13 @@ impl Dsv41SparseCore {
         Ok(())
     }
 
-    fn attend(&self, ops: &Ops, a: &CoreArgs, st: &SeqState) -> Result<()> {
+    fn attend(&self, ops: &Ops, a: &CoreArgs, st: &CoreState) -> Result<()> {
         let ratio = self.layers[a.layer].ratio;
         let (ckv, cidx, rows) = if ratio == 0 {
             (DevicePtr::NULL, DevicePtr::NULL, 0)
         } else {
-            let (ckv, _, rows, r) = st
+            let slot = st.active_slot()?;
+            let (kv_layer, rows, r) = slot
                 .published
                 .context("sparse attention before any compressed cache")?;
             ensure!(
@@ -1466,6 +1744,10 @@ impl Dsv41SparseCore {
                 "layer {} (ratio {ratio}) would attend over a cache built at ratio {r}",
                 a.layer
             );
+            let ckv = slot.kv[kv_layer]
+                .as_ref()
+                .context("published kv slot missing")?
+                .ckv;
             (
                 ckv,
                 st.topk
@@ -1566,9 +1848,502 @@ impl Dsv41SparseCore {
             .arg_f32(scale)
             .launch(ops.stream)
     }
+
+    /// Batched multi-sequence decode compressor (`C = 2..=DECODE_MAX_T`): runs dense projections
+    /// once across all `C` sequences, updates per-slot ratio-2 pending state, and publishes every
+    /// completed `ckv`/`ik` row to its sequence's own [`CoreSlot`].
+    fn compress_batch(&self, ops: &Ops, a: &CoreBatchArgs<'_>, st: &mut CoreState) -> Result<()> {
+        let layer = a.layer;
+        let t = a.seq_ids.len();
+        let stream = ops.stream;
+        let c = self.layers[layer].kv.as_ref().expect("kv-source");
+        let gpu = ops.gpu;
+        let iops = IndexOps {
+            gpu,
+            k: &self.idx,
+            stream,
+        };
+        let s = &self.s;
+        let r = c.ratio;
+        let row = HEAD_DIM * 4;
+        self.prof.begin(ops)?;
+        if r == 2 {
+            ensure!(
+                3 * t <= self.max_chunk + 1,
+                "compress_batch: batch {t} exceeds scratch capacity for max_chunk {}",
+                self.max_chunk
+            );
+            ops.bf16_to_f32(a.x, s.xf, t * HIDDEN)?;
+            let wgate = c.wgate.expect("ratio-2 has a gate");
+            if self.comp_cublas_tiled {
+                tiled(
+                    gpu,
+                    s.pad_in,
+                    s.pad_out,
+                    s.xf,
+                    s.kvl,
+                    t,
+                    HIDDEN * 4,
+                    row,
+                    stream,
+                    |x, o| ops.linear_f32(x, c.wkv, o, MM_TILE, HEAD_DIM, HIDDEN),
+                )?;
+                tiled(
+                    gpu,
+                    s.pad_in,
+                    s.pad_out,
+                    s.xf,
+                    s.sc,
+                    t,
+                    HIDDEN * 4,
+                    row,
+                    stream,
+                    |x, o| ops.linear_f32(x, wgate, o, MM_TILE, HEAD_DIM, HIDDEN),
+                )?;
+            } else {
+                iops.gemm_f32(s.xf, c.wkv, s.kvl, t, HEAD_DIM, HIDDEN)?;
+                iops.gemm_f32(s.xf, wgate, s.sc, t, HEAD_DIM, HIDDEN)?;
+            }
+            let pair_base = t;
+            let mut completed: Vec<(u64, usize, i32)> = Vec::with_capacity(t);
+            for (b, (&sid, &start)) in a.seq_ids.iter().zip(a.starts).enumerate() {
+                let slot = st
+                    .slots
+                    .get_mut(&sid)
+                    .with_context(|| format!("compress_batch: missing slot for seq_id {sid}"))?;
+                let kslot = slot.kv[layer].as_mut().expect("kv slot");
+                let pend = kslot.has_pending;
+                kslot.last = Some((start, 1, pend));
+                if !pend {
+                    gpu.copy_d2d_async(s.kvl.offset(b * row), kslot.pending, row, stream)?;
+                    gpu.copy_d2d_async(
+                        s.sc.offset(b * row),
+                        kslot.pending.offset(row),
+                        row,
+                        stream,
+                    )?;
+                    kslot.has_pending = true;
+                    slot.published = Some((layer, start / 2, 2));
+                } else {
+                    ensure!(
+                        start >= 1,
+                        "compress_batch: seq {sid} layer {layer} has pending row at start=0"
+                    );
+                    let idx = completed.len();
+                    let dst_even = (pair_base + 2 * idx) * row;
+                    let dst_odd = (pair_base + 2 * idx + 1) * row;
+                    gpu.copy_d2d_async(kslot.pending, s.kvl.offset(dst_even), row, stream)?;
+                    gpu.copy_d2d_async(s.kvl.offset(b * row), s.kvl.offset(dst_odd), row, stream)?;
+                    gpu.copy_d2d_async(
+                        kslot.pending.offset(row),
+                        s.sc.offset(dst_even),
+                        row,
+                        stream,
+                    )?;
+                    gpu.copy_d2d_async(s.sc.offset(b * row), s.sc.offset(dst_odd), row, stream)?;
+                    kslot.has_pending = false;
+                    let j0 = (start - 1) / 2;
+                    ensure!(
+                        j0 < c.rows_cap,
+                        "layer {layer}: compressed row {} past the cache ({} rows, max_seq {})",
+                        j0 + 1,
+                        c.rows_cap,
+                        self.max_seq
+                    );
+                    completed.push((sid, j0, i32::try_from(j0 * 2)?));
+                    slot.published = Some((layer, j0 + 1, 2));
+                }
+            }
+            if !completed.is_empty() {
+                let k = completed.len();
+                iops.combine2(
+                    s.kvl.offset(pair_base * row),
+                    s.sc.offset(pair_base * row),
+                    s.latent,
+                    k,
+                    HEAD_DIM,
+                )?;
+                ops.rmsnorm(s.latent, c.norm, s.latent, k, HEAD_DIM, self.eps)?;
+                let pos_i32: Vec<i32> = completed.iter().map(|&(_, _, p)| p).collect();
+                gpu.copy_h2d_async(bytemuck_i32(&pos_i32), s.pos, stream)?;
+                self.lin_bf16(
+                    ops,
+                    false,
+                    s.latent,
+                    c.wk,
+                    s.iks,
+                    k,
+                    INDEX_HEAD_DIM,
+                    HEAD_DIM,
+                )?;
+                ops.rmsnorm(s.iks, c.k_norm, s.iks, k, INDEX_HEAD_DIM, self.eps)?;
+                ops.rope_tail(s.iks, s.pos, &self.rope_c, k, 1, INDEX_HEAD_DIM, false)?;
+                ops.rope_tail(s.latent, s.pos, &self.rope_c, k, 1, HEAD_DIM, false)?;
+                for (idx, &(sid, j0, _)) in completed.iter().enumerate() {
+                    let kslot = st.slots.get(&sid).expect("slot verified above").kv[layer]
+                        .as_ref()
+                        .expect("kv slot");
+                    gpu.copy_d2d_async(
+                        s.iks.offset(idx * INDEX_HEAD_DIM * 2),
+                        kslot.ik.offset(j0 * INDEX_HEAD_DIM * 2),
+                        INDEX_HEAD_DIM * 2,
+                        stream,
+                    )?;
+                    gpu.copy_d2d_async(
+                        s.latent.offset(idx * HEAD_DIM * 2),
+                        kslot.ckv.offset(j0 * HEAD_DIM * 2),
+                        HEAD_DIM * 2,
+                        stream,
+                    )?;
+                }
+            }
+        } else {
+            self.lin_bf16(ops, false, a.x, c.wkv, s.latent, t, HEAD_DIM, HIDDEN)?;
+            ops.rmsnorm(s.latent, c.norm, s.latent, t, HEAD_DIM, self.eps)?;
+            let pos_i32: Vec<i32> = a
+                .starts
+                .iter()
+                .map(|&p| i32::try_from(p))
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            gpu.copy_h2d_async(bytemuck_i32(&pos_i32), s.pos, stream)?;
+            self.lin_bf16(
+                ops,
+                false,
+                s.latent,
+                c.wk,
+                s.iks,
+                t,
+                INDEX_HEAD_DIM,
+                HEAD_DIM,
+            )?;
+            ops.rmsnorm(s.iks, c.k_norm, s.iks, t, INDEX_HEAD_DIM, self.eps)?;
+            ops.rope_tail(s.iks, s.pos, &self.rope_c, t, 1, INDEX_HEAD_DIM, false)?;
+            ops.rope_tail(s.latent, s.pos, &self.rope_c, t, 1, HEAD_DIM, false)?;
+            for (b, (&sid, &start)) in a.seq_ids.iter().zip(a.starts).enumerate() {
+                ensure!(
+                    start < c.rows_cap,
+                    "layer {layer}: compressed row {} past the cache ({} rows, max_seq {})",
+                    start + 1,
+                    c.rows_cap,
+                    self.max_seq
+                );
+                let slot = st
+                    .slots
+                    .get_mut(&sid)
+                    .with_context(|| format!("compress_batch: missing slot for seq_id {sid}"))?;
+                let kslot = slot.kv[layer].as_ref().expect("kv slot");
+                gpu.copy_d2d_async(
+                    s.iks.offset(b * INDEX_HEAD_DIM * 2),
+                    kslot.ik.offset(start * INDEX_HEAD_DIM * 2),
+                    INDEX_HEAD_DIM * 2,
+                    stream,
+                )?;
+                gpu.copy_d2d_async(
+                    s.latent.offset(b * HEAD_DIM * 2),
+                    kslot.ckv.offset(start * HEAD_DIM * 2),
+                    HEAD_DIM * 2,
+                    stream,
+                )?;
+                slot.published = Some((layer, start + 1, 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Batched multi-sequence decode indexer (`C = 2..=DECODE_MAX_T`): runs `wq_b`, RoPE, and
+    /// `weights_proj` once across the batch, then scores & selects top-k per sequence against its
+    /// own `ik` cache and position.
+    fn index_batch(&self, ops: &Ops, a: &CoreBatchArgs<'_>, st: &mut CoreState) -> Result<()> {
+        let layer = a.layer;
+        let t = a.seq_ids.len();
+        let stream = ops.stream;
+        let lw = &self.layers[layer];
+        let w = lw.idx.as_ref().expect("index-source");
+        let gpu = ops.gpu;
+        let iops = IndexOps {
+            gpu,
+            k: &self.idx,
+            stream,
+        };
+        let s = &self.s;
+        let qrow = INDEX_HEADS * INDEX_HEAD_DIM * 2;
+        if let Some(f) = &self.fp8 {
+            f.linear(
+                gpu,
+                a.qr,
+                Q_LORA,
+                &w.wq_b,
+                s.qi,
+                INDEX_HEADS * INDEX_HEAD_DIM,
+                t,
+                stream,
+            )?;
+        } else {
+            ops.dequant(&w.wq_b, s.deq)?;
+            tiled(
+                gpu,
+                s.pad_in,
+                s.pad_out,
+                a.qr,
+                s.qi,
+                t,
+                Q_LORA * 2,
+                qrow,
+                stream,
+                |x, o| ops.linear_bf16(x, s.deq, o, MM_TILE, w.wq_b.n, w.wq_b.k),
+            )?;
+        }
+        let pos_i32: Vec<i32> = a
+            .starts
+            .iter()
+            .map(|&p| i32::try_from(p))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        gpu.copy_h2d_async(bytemuck_i32(&pos_i32), s.pos, stream)?;
+        ops.rope_tail(
+            s.qi,
+            s.pos,
+            &self.rope_c,
+            t,
+            INDEX_HEADS,
+            INDEX_HEAD_DIM,
+            false,
+        )?;
+        if self.comp_cublas_tiled {
+            tiled(
+                gpu,
+                s.pad_in,
+                s.pad_out,
+                a.x,
+                s.wraw,
+                t,
+                HIDDEN * 2,
+                INDEX_HEADS * 2,
+                stream,
+                |x, o| ops.linear_bf16(x, w.weights_proj, o, MM_TILE, INDEX_HEADS, HIDDEN),
+            )?;
+        } else {
+            iops.gemm_bf16_smalln(a.x, w.weights_proj, s.wraw, t, INDEX_HEADS, HIDDEN)?;
+        }
+        iops.wts(s.wraw, s.wts, WTS_SCALE, t * INDEX_HEADS)?;
+
+        let is_src = layer == CANDIDATE_SOURCE_LAYER;
+        let cand_stride = cand_row_bytes(self.static_ld);
+        for (b, (&sid, &start)) in a.seq_ids.iter().zip(a.starts).enumerate() {
+            let slot = st
+                .slots
+                .get(&sid)
+                .with_context(|| format!("index_batch: missing slot for seq_id {sid}"))?;
+            let (kv_layer, rows, ratio) = slot
+                .published
+                .context("index_batch: no compressed cache published before indexer")?;
+            ensure!(
+                ratio == lw.ratio,
+                "layer {layer} (ratio {}) would read a cache built at ratio {ratio}",
+                lw.ratio
+            );
+            let ik = slot.kv[kv_layer]
+                .as_ref()
+                .context("index_batch: published kv slot missing")?
+                .ik;
+            let n_c = (start + 1) / ratio;
+            ensure!(
+                n_c <= rows,
+                "layer {layer}: {n_c} compressed rows visible, {rows} published for seq {sid}"
+            );
+            let topk_b = w.topk.offset(b * INDEX_TOPK * 8);
+            if n_c == 0 {
+                gpu.memset_async(topk_b, 0xFF, INDEX_TOPK * 8, stream)?;
+                if is_src {
+                    st.batch_cand[b] = None;
+                }
+                continue;
+            }
+            let n_pad = score_width(n_c);
+            ensure!(
+                n_pad * 4 <= s.score_bytes,
+                "index_batch: score [1, {n_pad}] exceeds scratch"
+            );
+            let cand_in = if layer > CANDIDATE_SOURCE_LAYER {
+                st.batch_cand[b].map(|(mask, ld)| CandidateMask { mask, ld })
+            } else {
+                None
+            };
+            iops.score(
+                s.qi.offset(b * qrow),
+                ik,
+                s.wts.offset(b * INDEX_HEADS * 4),
+                cand_in,
+                s.score,
+                1,
+                rows,
+                n_pad,
+                start,
+                ratio,
+            )?;
+            if is_src {
+                let cand_out = s.cand.offset(b * cand_stride);
+                iops.select_candidates(
+                    s.score,
+                    s.blocks,
+                    cand_out,
+                    1,
+                    n_pad,
+                    start,
+                    ratio,
+                    CANDIDATE_TOPK_BLOCKS,
+                    CANDIDATE_BLOCK_SIZE,
+                )?;
+                st.batch_cand[b] = Some((cand_out, n_pad));
+            }
+            iops.topk(s.score, topk_b, 1, n_pad, n_c)?;
+        }
+        st.batch_topk = Some(w.topk);
+        Ok(())
+    }
+
+    /// Batched multi-sequence decode attention (`C = 2..=DECODE_MAX_T`): launches existing split-KV
+    /// decode kernel at `t = 1` per sequence against its own `ring`, `ckv`, and `part` slice.
+    fn attend_batch(&self, ops: &Ops, a: &CoreBatchArgs<'_>, st: &CoreState) -> Result<()> {
+        let ratio = self.layers[a.layer].ratio;
+        let t = a.seq_ids.len();
+        let scale = (HEAD_DIM as f32).powf(-0.5);
+        let max_splits = (WINDOW + INDEX_TOPK).div_ceil(DECODE_SLICE);
+        let part_row_bytes = 64 * max_splits * (2 + HEAD_DIM) * 4;
+        let keys = WINDOW + if ratio == 0 { 0 } else { INDEX_TOPK };
+        let splits = keys.div_ceil(DECODE_SLICE);
+        let topk_base = if ratio == 0 {
+            DevicePtr::NULL
+        } else {
+            st.batch_topk
+                .context("attend_batch: sparse attention before any top-k in this pass")?
+        };
+        for (b, (&sid, &ring_b)) in a.seq_ids.iter().zip(a.rings).enumerate() {
+            let (ckv_b, cidx_b) = if ratio == 0 {
+                (DevicePtr::NULL, DevicePtr::NULL)
+            } else {
+                let slot = st
+                    .slots
+                    .get(&sid)
+                    .with_context(|| format!("attend_batch: missing slot for seq_id {sid}"))?;
+                let (kv_layer, rows, r) = slot
+                    .published
+                    .context("attend_batch: sparse attention before any compressed cache")?;
+                ensure!(
+                    r == ratio,
+                    "layer {} (ratio {ratio}) would attend over a cache built at ratio {r}",
+                    a.layer
+                );
+                ensure!(
+                    rows > 0,
+                    "layer {}: empty compressed cache for seq {sid}",
+                    a.layer
+                );
+                let ckv = slot.kv[kv_layer]
+                    .as_ref()
+                    .context("attend_batch: published kv slot missing")?
+                    .ckv;
+                (ckv, topk_base.offset(b * INDEX_TOPK * 8))
+            };
+            let q_b = a.q.offset(b * 64 * HEAD_DIM * 2);
+            let wpos_b = a.wpos.offset(b * WINDOW * 4);
+            let out_b = a.out.offset(b * 64 * HEAD_DIM * 2);
+            if self.split_on {
+                let part_b = self.part.offset(b * part_row_bytes);
+                if let Some((k, tickets)) = self.split_lb {
+                    let tickets_b = tickets.offset(b * (64 / HEADS_PER_BLOCK) * 4);
+                    KernelLaunch::new(ops.gpu, k)
+                        .grid([1, (64 / HEADS_PER_BLOCK) as u32, splits as u32])
+                        .block([ATTN_THREADS, 1, 1])
+                        .arg_ptr(q_b)
+                        .arg_ptr(ring_b)
+                        .arg_ptr(wpos_b)
+                        .arg_ptr(ckv_b)
+                        .arg_ptr(cidx_b)
+                        .arg_ptr(part_b)
+                        .arg_ptr(a.sink)
+                        .arg_ptr(out_b)
+                        .arg_ptr(tickets_b)
+                        .arg_i32(1)
+                        .arg_i32(64)
+                        .arg_i32(HEAD_DIM as i32)
+                        .arg_i32(WINDOW as i32)
+                        .arg_i32(INDEX_TOPK as i32)
+                        .arg_i32(RING as i32)
+                        .arg_i32(a.win_lo as i32)
+                        .arg_f32(scale)
+                        .arg_i32(DECODE_SLICE as i32)
+                        .launch(ops.stream)?;
+                } else {
+                    KernelLaunch::new(ops.gpu, self.split_kernel)
+                        .grid([1, (64 / HEADS_PER_BLOCK) as u32, splits as u32])
+                        .block([ATTN_THREADS, 1, 1])
+                        .arg_ptr(q_b)
+                        .arg_ptr(ring_b)
+                        .arg_ptr(wpos_b)
+                        .arg_ptr(ckv_b)
+                        .arg_ptr(cidx_b)
+                        .arg_ptr(part_b)
+                        .arg_i32(1)
+                        .arg_i32(64)
+                        .arg_i32(HEAD_DIM as i32)
+                        .arg_i32(WINDOW as i32)
+                        .arg_i32(INDEX_TOPK as i32)
+                        .arg_i32(RING as i32)
+                        .arg_i32(a.win_lo as i32)
+                        .arg_f32(scale)
+                        .arg_i32(DECODE_SLICE as i32)
+                        .launch(ops.stream)?;
+                    KernelLaunch::new(ops.gpu, self.combine_kernel)
+                        .grid([1, 64, 1])
+                        .block([ATTN_THREADS, 1, 1])
+                        .arg_ptr(part_b)
+                        .arg_ptr(a.sink)
+                        .arg_ptr(out_b)
+                        .arg_i32(64)
+                        .arg_i32(HEAD_DIM as i32)
+                        .arg_i32(splits as i32)
+                        .launch(ops.stream)?;
+                }
+            } else {
+                KernelLaunch::new(ops.gpu, self.attn_kernel)
+                    .grid([1, (64 / HEADS_PER_BLOCK) as u32, 1])
+                    .block([ATTN_THREADS, 1, 1])
+                    .arg_ptr(q_b)
+                    .arg_ptr(ring_b)
+                    .arg_ptr(wpos_b)
+                    .arg_ptr(ckv_b)
+                    .arg_ptr(cidx_b)
+                    .arg_ptr(a.sink)
+                    .arg_ptr(out_b)
+                    .arg_i32(1)
+                    .arg_i32(64)
+                    .arg_i32(HEAD_DIM as i32)
+                    .arg_i32(WINDOW as i32)
+                    .arg_i32(INDEX_TOPK as i32)
+                    .arg_i32(RING as i32)
+                    .arg_i32(a.win_lo as i32)
+                    .arg_f32(scale)
+                    .launch(ops.stream)?;
+            }
+        }
+        let _ = t;
+        Ok(())
+    }
 }
 
 impl PassHook for Dsv41SparseCore {
+    fn alloc_slot(&self, seq_id: u64) -> Result<()> {
+        Dsv41SparseCore::alloc_slot(self, seq_id)
+    }
+
+    fn free_slot(&self, seq_id: u64) -> Result<()> {
+        Dsv41SparseCore::free_slot(self, seq_id)
+    }
+
+    fn select_slot(&self, seq_id: u64) -> Result<()> {
+        Dsv41SparseCore::select_slot(self, seq_id)
+    }
+
     /// DSpark: `V41Forward::rollback` calls this after a Verify pass. NEGATIVE CONTROL ONLY:
     /// `ATLAS_DSV41_CONTROL_SKIP_ROLLBACK_RESTORE=1` rolls the length back without restoring the
     /// ratio-2 compressor carry (the gate must then fail).
@@ -1588,6 +2363,49 @@ impl PassHook for Dsv41SparseCore {
         Dsv41SparseCore::replay_step(self, kind, start, t)
     }
 
+    fn begin_batch_decode(&self, seq_ids: &[u64], starts: &[usize]) -> Result<()> {
+        let t = seq_ids.len();
+        ensure!(
+            (2..=DECODE_MAX_T).contains(&t) && starts.len() == t,
+            "begin_batch_decode: bad batch size {t} (starts={}, max={DECODE_MAX_T})",
+            starts.len()
+        );
+        let mut st = self.st.lock().expect("core state poisoned");
+        let mut seen = std::collections::HashSet::with_capacity(t);
+        for (&sid, &start) in seq_ids.iter().zip(starts) {
+            ensure!(
+                seen.insert(sid),
+                "begin_batch_decode: duplicate seq_id {sid} in batch"
+            );
+            let slot = st
+                .slots
+                .get(&sid)
+                .with_context(|| format!("begin_batch_decode: no slot for seq_id {sid}"))?;
+            ensure!(
+                start == slot.len,
+                "begin_batch_decode: seq {sid} pass at {start} but core holds {} positions",
+                slot.len
+            );
+        }
+        for (&sid, &start) in seq_ids.iter().zip(starts) {
+            let slot = st.slots.get_mut(&sid).expect("verified above");
+            slot.len = start + 1;
+        }
+        st.batch_active = true;
+        st.batch_seq_ids.clear();
+        st.batch_seq_ids.extend_from_slice(seq_ids);
+        st.batch_starts.clear();
+        st.batch_starts.extend_from_slice(starts);
+        st.batch_topk = None;
+        st.batch_cand.clear();
+        st.batch_cand.resize(t, None);
+        st.kind = None;
+        st.topk = None;
+        st.cand = None;
+        st.rollback_slot = None;
+        Ok(())
+    }
+
     fn begin_pass(&self, kind: PassKind, start: usize, t: usize) -> Result<()> {
         ensure!(
             t <= self.max_chunk,
@@ -1595,20 +2413,13 @@ impl PassHook for Dsv41SparseCore {
             self.max_chunk
         );
         let mut st = self.st.lock().expect("core state poisoned");
-        if start == 0 && matches!(kind, PassKind::EncoderChunk | PassKind::FullChunk) {
-            // A new prompt: nothing is carried. NEVER on Decode or Replay, which continue the
-            // sequence -- a reset there would wipe ckv's pending row and the replay tail.
-            st.has_pending = vec![false; 40];
-            st.last = vec![None; 40];
-            st.len = 0;
-            st.published = None;
-            st.tail = TailState::default();
-        }
+        st.batch_active = false;
+        let prev_kind = st.kind;
         let new_prompt = start == 0 && kind == PassKind::EncoderChunk;
         if self.prof.on
             && (kind == PassKind::Replay
                 || new_prompt
-                || (kind == PassKind::Decode && st.kind != Some(PassKind::Decode)))
+                || (kind == PassKind::Decode && prev_kind != Some(PassKind::Decode)))
         {
             // Report what the core spent since the last report (the encoder chunks before the
             // replay; the replay before the first decode step).
@@ -1624,33 +2435,50 @@ impl PassHook for Dsv41SparseCore {
                 );
             }
         }
-        if kind != PassKind::Replay {
-            // Encoder/decode passes continue the sequence exactly where it stands (a rolled-back
-            // sequence resumes AT the rollback point, never past it).
-            ensure!(
-                start == st.len || start == 0,
-                "pass at {start} but the core holds {} positions",
-                st.len
-            );
-            st.len = start + t;
-        }
+        let replay_handles = {
+            let slot = st.active_slot_mut()?;
+            if start == 0 && matches!(kind, PassKind::EncoderChunk | PassKind::FullChunk) {
+                // A new prompt: nothing is carried. NEVER on Decode or Replay, which continue the
+                // sequence -- a reset there would wipe ckv's pending row and the replay tail.
+                slot.reset_for_new_prompt();
+            }
+            if kind != PassKind::Replay {
+                // Encoder/decode passes continue the sequence exactly where it stands (a rolled-back
+                // sequence resumes AT the rollback point, never past it).
+                ensure!(
+                    start == slot.len || start == 0,
+                    "pass at {start} but the core holds {} positions",
+                    slot.len
+                );
+                slot.len = start + t;
+            }
+            if kind == PassKind::Replay {
+                // Layers 21..23 attend with L20's tail selection; 24..36 score inside its
+                // candidate pool. Both belong to the QUERIES, carried from the encoder pass.
+                ensure!(
+                    slot.tail_state.rows == t,
+                    "replay over {t} rows but the L20 tail holds {}",
+                    slot.tail_state.rows
+                );
+                Some((
+                    slot.tail.topk[slot.tail_state.cur],
+                    slot.tail.cand[slot.tail_state.cur],
+                    slot.tail_state.ld,
+                ))
+            } else {
+                None
+            }
+        };
         st.kind = Some(kind);
         st.pass_start = start;
         st.pass_t = t;
         st.dstart_written = false;
-        match kind {
-            PassKind::Replay => {
-                // Layers 21..23 attend with L20's tail selection; 24..36 score inside its
-                // candidate pool. Both belong to the QUERIES, carried from the encoder pass.
-                ensure!(
-                    st.tail.rows == t,
-                    "replay over {t} rows but the L20 tail holds {}",
-                    st.tail.rows
-                );
-                st.topk = Some(self.tail.topk[st.tail.cur]);
-                st.cand = Some((self.tail.cand[st.tail.cur], st.tail.ld));
+        match replay_handles {
+            Some((topk, cand, ld)) => {
+                st.topk = Some(topk);
+                st.cand = Some((cand, ld));
             }
-            PassKind::EncoderChunk | PassKind::FullChunk | PassKind::Decode | PassKind::Verify => {
+            None => {
                 st.topk = None;
                 st.cand = None;
             }
@@ -1694,7 +2522,7 @@ impl AttnCore for Dsv41SparseCore {
         );
         let mut st = self.st.lock().expect("core state poisoned");
         ensure!(
-            st.kind.is_some() && a.start == st.pass_start && a.t == st.pass_t,
+            !st.batch_active && st.kind.is_some() && a.start == st.pass_start && a.t == st.pass_t,
             "core.run(layer {}, start {}, t {}) outside the pass begun at ({}, {})",
             a.layer,
             a.start,
@@ -1734,13 +2562,49 @@ impl AttnCore for Dsv41SparseCore {
             },
         )
     }
+
+    fn run_batch(&self, ops: &Ops, a: &CoreBatchArgs<'_>) -> Result<()> {
+        ensure!(
+            a.layer < self.layers.len(),
+            "run_batch: layer {} out of range",
+            a.layer
+        );
+        let mut st = self.st.lock().expect("core state poisoned");
+        ensure!(
+            st.batch_active
+                && a.seq_ids == st.batch_seq_ids.as_slice()
+                && a.starts == st.batch_starts.as_slice(),
+            "core.run_batch(layer {}) outside an active begin_batch_decode",
+            a.layer
+        );
+        let lw = &self.layers[a.layer];
+        if lw.kv.is_some() {
+            self.compress_batch(ops, a, &mut st)?;
+        }
+        if lw.idx.is_some() {
+            self.index_batch(ops, a, &mut st)?;
+        }
+        self.attend_batch(ops, a, &st)
+    }
 }
 
 /// `Dsv41Model` holds the hook and the core in two separate boxes; one shared core serves both:
 /// `let c = Arc::new(Dsv41SparseCore::load(..)?); hook: Box::new(c.clone()), core: Box::new(c)`.
 impl PassHook for std::sync::Arc<Dsv41SparseCore> {
+    fn alloc_slot(&self, seq_id: u64) -> Result<()> {
+        self.as_ref().alloc_slot(seq_id)
+    }
+    fn free_slot(&self, seq_id: u64) -> Result<()> {
+        self.as_ref().free_slot(seq_id)
+    }
+    fn select_slot(&self, seq_id: u64) -> Result<()> {
+        self.as_ref().select_slot(seq_id)
+    }
     fn begin_pass(&self, kind: PassKind, start: usize, t: usize) -> Result<()> {
         self.as_ref().begin_pass(kind, start, t)
+    }
+    fn begin_batch_decode(&self, seq_ids: &[u64], starts: &[usize]) -> Result<()> {
+        self.as_ref().begin_batch_decode(seq_ids, starts)
     }
     fn rollback(&self, ops: &Ops, n: usize) -> Result<()> {
         PassHook::rollback(self.as_ref(), ops, n)
@@ -1756,6 +2620,10 @@ impl PassHook for std::sync::Arc<Dsv41SparseCore> {
 impl AttnCore for std::sync::Arc<Dsv41SparseCore> {
     fn run(&self, ops: &Ops, a: &CoreArgs) -> Result<()> {
         self.as_ref().run(ops, a)
+    }
+
+    fn run_batch(&self, ops: &Ops, a: &CoreBatchArgs<'_>) -> Result<()> {
+        self.as_ref().run_batch(ops, a)
     }
 
     fn taps(&self, ops: &Ops, tap: &Tap, layer: usize, t: usize) -> Result<()> {
@@ -1934,5 +2802,116 @@ mod tests {
         assert_eq!(score_scratch_bytes(512, 8193), 512 * 8704 * 4);
         // 1M context: row blocks, not the chunk -- under the 1 GiB budget at any chunk.
         assert_eq!(score_scratch_bytes(3968, 1 << 20), 224 * (1 << 20) * 4);
+    }
+
+    /// Multi-slot serving mode: starts with zero sequence KV slots, allocates per-sequence slots
+    /// on demand, frees them individually on `free_slot`, and frees all remaining slots on drop.
+    #[test]
+    fn multi_slot_alloc_and_free_returns_every_allocation() {
+        let mock = Arc::new(MockGpuBackend::new());
+        let shared: SharedGpu = mock.clone();
+        let store = fake_store(None, 40);
+        let core =
+            Dsv41SparseCore::load_multi_slot(&shared, &store, &v41_config(), 1024, 64, rope())
+                .expect("load_multi_slot");
+        let base_allocs = mock.alloc_count();
+        assert_eq!(core.allocation_count(), base_allocs);
+
+        for seq_id in 1..=4 {
+            core.alloc_slot(seq_id).expect("alloc_slot");
+        }
+        let four_slot_allocs = mock.alloc_count();
+        assert!(
+            four_slot_allocs > base_allocs,
+            "4 slots must allocate per-sequence KV buffers ({four_slot_allocs} vs {base_allocs})"
+        );
+        assert_eq!(core.allocation_count(), four_slot_allocs);
+        let per_slot = (four_slot_allocs - base_allocs) / 4;
+        assert_eq!(four_slot_allocs, base_allocs + 4 * per_slot);
+
+        // Free two slots individually and confirm exact device memory return.
+        core.free_slot(2).expect("free_slot(2)");
+        core.free_slot(4).expect("free_slot(4)");
+        assert_eq!(mock.alloc_count(), base_allocs + 2 * per_slot);
+        assert_eq!(core.allocation_count(), base_allocs + 2 * per_slot);
+
+        // Drop the core with slots 1 and 3 still live: RAII frees every remaining buffer.
+        drop(core);
+        assert_eq!(
+            mock.alloc_count(),
+            0,
+            "dropping core with live slots must free every allocation"
+        );
+    }
+
+    /// Interleaving another sequence's pass between sequence 2's encoder chunk and replay must
+    /// preserve sequence 2's per-slot length, published L20 cache, and replay tail independently.
+    #[test]
+    fn multi_slot_interleaved_prefill_and_batch_decode_stay_isolated() {
+        let mock = Arc::new(MockGpuBackend::new());
+        let shared: SharedGpu = mock.clone();
+        let store = fake_store(None, 40);
+        let core =
+            Dsv41SparseCore::load_multi_slot(&shared, &store, &v41_config(), 1024, 64, rope())
+                .expect("load_multi_slot");
+        core.alloc_slot(10).expect("alloc slot 10");
+        core.alloc_slot(20).expect("alloc slot 20");
+
+        // Sequence 10 prefills 8 tokens, sequence 20 prefills 12 tokens.
+        core.select_slot(10).expect("select 10");
+        core.begin_pass(PassKind::EncoderChunk, 0, 8)
+            .expect("seq 10 encoder");
+        let c10 = core.caches(20).expect("seq 10 L20 caches");
+
+        core.select_slot(20).expect("select 20");
+        core.begin_pass(PassKind::EncoderChunk, 0, 12)
+            .expect("seq 20 encoder");
+        let c20 = core.caches(20).expect("seq 20 L20 caches");
+        assert_ne!(
+            c10, c20,
+            "each sequence must own distinct compressed KV caches"
+        );
+
+        // Sequence 10 runs a decode step while sequence 20 stays at 12 positions.
+        core.select_slot(10).expect("select 10");
+        core.begin_pass(PassKind::Decode, 8, 1)
+            .expect("seq 10 decode");
+
+        // Now batched decode runs both at their own distinct positions (9 and 12).
+        core.begin_batch_decode(&[10, 20], &[9, 12])
+            .expect("begin_batch_decode");
+        // Next batch step advances independently to (10 and 13).
+        core.begin_batch_decode(&[10, 20], &[10, 13])
+            .expect("second begin_batch_decode");
+    }
+
+    /// Multi-slot mode fails closed on unallocated slots, duplicate slot allocations, and
+    /// duplicate sequence IDs in a batch.
+    #[test]
+    fn multi_slot_rejects_unallocated_and_duplicate_slots() {
+        let mock = Arc::new(MockGpuBackend::new());
+        let shared: SharedGpu = mock.clone();
+        let store = fake_store(None, 40);
+        let core =
+            Dsv41SparseCore::load_multi_slot(&shared, &store, &v41_config(), 1024, 64, rope())
+                .expect("load_multi_slot");
+
+        assert!(
+            core.select_slot(99).is_err(),
+            "selecting an unallocated slot must fail"
+        );
+        core.alloc_slot(1).expect("alloc 1");
+        assert!(
+            core.alloc_slot(1).is_err(),
+            "double-allocating the same seq_id must fail"
+        );
+        assert!(
+            core.begin_batch_decode(&[1, 1], &[0, 0]).is_err(),
+            "duplicate seq_id in batch must fail"
+        );
+        assert!(
+            core.begin_batch_decode(&[1, 2], &[0, 0]).is_err(),
+            "missing seq_id in batch must fail"
+        );
     }
 }

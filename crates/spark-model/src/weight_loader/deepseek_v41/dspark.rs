@@ -64,13 +64,25 @@ pub struct StepOut {
     pub emitted: Vec<u32>,
 }
 
+/// Per-sequence DSpark drafter window rings (`3 × [RING, 512]` bf16 = 12 MiB).
+/// Freed automatically via [`Self::_allocs`] when the sequence ends or the model drops.
+struct DsparkSlot {
+    rings: Vec<DevicePtr>,
+    _allocs: DeviceAllocs,
+}
+
 pub struct Dspark {
+    shared: SharedGpu,
     k: Kernels,
     moe: MtpMoeDecode,
     /// The three drafter blocks in the main block's weight shape (layer ids 40..42).
     bw: Vec<V41BlockWeights>,
-    /// Drafter window rings, one per block: `[RING, 512]` bf16, slot = position % RING.
+    /// Default drafter window rings (used by standalone single-sequence callers that do not
+    /// register per-sequence slots): one per block, `[RING, 512]` bf16, slot = position % RING.
     rings: Vec<DevicePtr>,
+    /// Per-sequence drafter window rings keyed by `V41Seq::id`, allocated on demand so `C > 1`
+    /// decode keeps every sequence's drafter ring warm for instant `C = 1` DSpark resumption.
+    slot_rings: std::collections::HashMap<u64, DsparkSlot>,
     /// Draft kvs `[MM_TILE, 512]` bf16 (the attention's "compressed" keys, NC = B).
     kv: DevicePtr,
     /// `[B, B]` i64: every draft row sees all B draft kvs (non-causal, as the reference).
@@ -182,10 +194,12 @@ impl Dspark {
         let d = fwd.dims.hidden;
         let v = fwd.vocab;
         let s = Self {
+            shared: shared.clone(),
             k,
             moe,
             bw,
             rings,
+            slot_rings: std::collections::HashMap::new(),
             kv: a(MM_TILE * HEAD_DIM * 2)?,
             cidx: a(B * B * 8)?,
             wpos: a(B * WINDOW * 4)?,
@@ -213,11 +227,59 @@ impl Dspark {
         })
     }
 
-    /// Write the drafter rings for main positions `start..start + rows` from the seed rows
+    /// Allocate dedicated drafter window rings (`3 × [RING, 512]` bf16 = 12 MiB) for `seq_id`.
+    pub fn alloc_slot(&mut self, seq_id: u64) -> Result<()> {
+        ensure!(
+            !self.slot_rings.contains_key(&seq_id),
+            "DSpark: slot already allocated for seq_id {seq_id}"
+        );
+        let gpu: &dyn GpuBackend = self.shared.as_ref();
+        let mut allocs = DeviceAllocs::owned(self.shared.clone());
+        let ring_bytes = RING * HEAD_DIM * 2;
+        let mut rings = Vec::with_capacity(self.bw.len());
+        for _ in 0..self.bw.len() {
+            let p = allocs.alloc(gpu, ring_bytes)?;
+            gpu.memset(p, 0, ring_bytes)?;
+            rings.push(p);
+        }
+        self.slot_rings.insert(
+            seq_id,
+            DsparkSlot {
+                rings,
+                _allocs: allocs,
+            },
+        );
+        Ok(())
+    }
+
+    /// Free per-sequence drafter window rings for `seq_id` (RAII drop releases GPU memory).
+    pub fn free_slot(&mut self, seq_id: u64) {
+        self.slot_rings.remove(&seq_id);
+    }
+
+    fn rings_for(&self, seq_id: u64) -> &[DevicePtr] {
+        self.slot_rings
+            .get(&seq_id)
+            .map_or(self.rings.as_slice(), |slot| slot.rings.as_slice())
+    }
+
+    /// Write the default drafter rings for main positions `start..start + rows`.
+    pub fn seed(&self, ops: &Ops, fwd: &V41Forward, rows: usize, start: usize) -> Result<()> {
+        self.seed_for(ops, fwd, 0, rows, start)
+    }
+
+    /// Write `seq_id`'s drafter rings for main positions `start..start + rows` from the seed rows
     /// `fwd.dspark_seed[0..rows]` (matching the external Python reference `dspark_seed`):
     /// `main_x = rmsnorm(main_proj(seed), main_norm)`; per block
     /// `kv = rope_w(rmsnorm(wkv(main_x), kv_norm)) -> ring[pos % RING]`.
-    pub fn seed(&self, ops: &Ops, fwd: &V41Forward, rows: usize, start: usize) -> Result<()> {
+    pub fn seed_for(
+        &self,
+        ops: &Ops,
+        fwd: &V41Forward,
+        seq_id: u64,
+        rows: usize,
+        start: usize,
+    ) -> Result<()> {
         ensure!(
             (1..=MAX_SEED_ROWS).contains(&rows),
             "DSpark seed: {rows} rows"
@@ -237,7 +299,8 @@ impl Dspark {
         ops.linear_fp8_tiled(seed, &w.head.main_proj, wscratch, self.main_x, rows)?;
         ops.rmsnorm(self.main_x, w.head.main_norm, self.main_x, rows, d, eps)?;
         let row = HEAD_DIM * 2;
-        for (b, ring) in w.blocks.iter().zip(&self.rings) {
+        let rings = self.rings_for(seq_id);
+        for (b, ring) in w.blocks.iter().zip(rings) {
             ops.linear_fp8_tiled(self.main_x, &b.attn.wkv, wscratch, self.seed_kv, rows)?;
             ops.rmsnorm(
                 self.seed_kv,
@@ -271,6 +334,73 @@ impl Dspark {
         Ok(())
     }
 
+    /// Batched multi-sequence seed after `V41Forward::decode_batch`: projects `fwd.dspark_seed[0..C]`
+    /// once across all `C` sequences and scatters each row `b` into `seq_ids[b]`'s drafter ring at
+    /// `starts[b] % RING`, keeping every sequence ready to resume DSpark immediately when `C -> 1`.
+    pub fn seed_batch(
+        &self,
+        ops: &Ops,
+        fwd: &V41Forward,
+        seq_ids: &[u64],
+        starts: &[usize],
+    ) -> Result<()> {
+        let rows = seq_ids.len();
+        ensure!(
+            (1..=MAX_SEED_ROWS).contains(&rows) && starts.len() == rows,
+            "DSpark seed_batch: {rows} seq_ids, {} starts",
+            starts.len()
+        );
+        let mut pos = Vec::with_capacity(rows);
+        for &p in starts {
+            ensure!(
+                p < fwd.freqs_w.positions,
+                "DSpark seed_batch: position {} past RoPE table ({})",
+                p + 1,
+                fwd.freqs_w.positions
+            );
+            pos.push(i32::try_from(p)?);
+        }
+        let w = fwd.dspark.as_ref().context("DSpark weights")?;
+        let seed = fwd.dspark_seed.context("DSpark seed buffer")?;
+        let (d, eps, gpu) = (fwd.dims.hidden, fwd.dims.norm_eps, ops.gpu);
+        let wscratch = fwd.scratch.wscratch;
+        gpu.copy_h2d_async(bytemuck_i32(&pos), self.seed_pos, ops.stream)?;
+        ops.linear_fp8_tiled(seed, &w.head.main_proj, wscratch, self.main_x, rows)?;
+        ops.rmsnorm(self.main_x, w.head.main_norm, self.main_x, rows, d, eps)?;
+        let row = HEAD_DIM * 2;
+        for (k, blk) in w.blocks.iter().enumerate() {
+            ops.linear_fp8_tiled(self.main_x, &blk.attn.wkv, wscratch, self.seed_kv, rows)?;
+            ops.rmsnorm(
+                self.seed_kv,
+                blk.attn.kv_norm,
+                self.seed_kv,
+                rows,
+                HEAD_DIM,
+                eps,
+            )?;
+            ops.rope_tail(
+                self.seed_kv,
+                self.seed_pos,
+                &fwd.freqs_w,
+                rows,
+                1,
+                HEAD_DIM,
+                false,
+            )?;
+            for (b, (&sid, &start)) in seq_ids.iter().zip(starts).enumerate() {
+                let ring = self.rings_for(sid)[k];
+                let slot = start % RING;
+                gpu.copy_d2d_async(
+                    self.seed_kv.offset(b * row),
+                    ring.offset(slot * row),
+                    row,
+                    ops.stream,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
     /// SAMPLED drafts for the next [`Self::draft`] only: d_i ~ q_i = softmax(markov_logits_i / T)
     /// (matching the external Python reference `dspark_draft` at temperature > 0: no top_p on q),
     /// using `uniforms[i]` (the caller's request RNG) for draft i. The q rows are kept at
@@ -285,12 +415,25 @@ impl Dspark {
         self.q
     }
 
-    /// Draft B tokens after `tok` at position `pos` (the drafter ring holds main positions < pos).
-    /// Leaves ids[0] = tok, ids[1..=B] = drafts on the device; returns the drafts (one readback).
+    /// Draft B tokens after `tok` at position `pos` (using the default drafter ring).
     pub fn draft(
         &self,
         ops: &Ops,
         fwd: &V41Forward,
+        tok: u32,
+        pos: usize,
+        tap: &Tap,
+    ) -> Result<Vec<u32>> {
+        self.draft_for(ops, fwd, 0, tok, pos, tap)
+    }
+
+    /// Draft B tokens after `tok` at position `pos` using `seq_id`'s drafter ring (holding main
+    /// positions < pos). Leaves ids[0] = tok, ids[1..=B] = drafts on device; returns the drafts.
+    pub fn draft_for(
+        &self,
+        ops: &Ops,
+        fwd: &V41Forward,
+        seq_id: u64,
         tok: u32,
         pos: usize,
         tap: &Tap,
@@ -339,11 +482,12 @@ impl Dspark {
         {
             let _decode_guard = DecodePassGuard(decode_pass());
             set_decode_pass(true);
+            let rings = self.rings_for(seq_id);
             for (k, bw) in self.bw.iter().enumerate() {
                 let attn = DraftAttention {
                     ds: self,
                     fwd,
-                    k,
+                    ring: rings[k],
                     blk: &w.blocks[k],
                 };
                 block(
@@ -464,7 +608,7 @@ impl Dspark {
             "DSpark propose_verify over {k} drafts"
         );
         let pos = seq.len;
-        let mut drafts = self.draft(ops, fwd, tok, pos, tap)?;
+        let mut drafts = self.draft_for(ops, fwd, seq.id, tok, pos, tap)?;
         drafts.truncate(k);
         let mut block_ids = Vec::with_capacity(k + 1);
         block_ids.push(tok);
@@ -487,7 +631,7 @@ impl Dspark {
     ) -> Result<()> {
         ensure!(accepted <= B, "DSpark commit: {accepted} > {B} drafts");
         fwd.rollback(ops, seq, pos + accepted + 1, hook)?;
-        self.seed(ops, fwd, accepted + 1, pos)
+        self.seed_for(ops, fwd, seq.id, accepted + 1, pos)
     }
 
     /// One greedy spec step for input token `tok` at position `seq.len`, verifying the first `k`
@@ -514,7 +658,7 @@ impl Dspark {
         let phases = std::env::var("DSV41_DSPARK_PHASES").as_deref() == Ok("1");
         let t0 = std::time::Instant::now();
         // (propose_verify's two readbacks already synchronize after the draft and after accept)
-        let drafts = self.draft(ops, fwd, tok, pos, tap)?;
+        let drafts = self.draft_for(ops, fwd, seq.id, tok, pos, tap)?;
         let t1 = std::time::Instant::now();
         let mut block_ids = Vec::with_capacity(k + 1);
         block_ids.push(tok);
@@ -551,7 +695,7 @@ impl Dspark {
 struct DraftAttention<'a> {
     ds: &'a Dspark,
     fwd: &'a V41Forward,
-    k: usize,
+    ring: DevicePtr,
     blk: &'a super::mtp::MtpBlock,
 }
 
@@ -581,7 +725,7 @@ impl V41AttentionBlock for DraftAttention<'_> {
             .grid([t as u32, (N_HEADS / 8) as u32, 1])
             .block([256, 1, 1])
             .arg_ptr(s.q)
-            .arg_ptr(self.ds.rings[self.k])
+            .arg_ptr(self.ring)
             .arg_ptr(self.ds.wpos)
             .arg_ptr(self.ds.kv)
             .arg_ptr(self.ds.cidx)

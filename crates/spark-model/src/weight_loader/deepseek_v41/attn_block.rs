@@ -192,12 +192,42 @@ pub struct CoreArgs {
     pub out: DevicePtr,
 }
 
+/// What the attention lane's side receives for one layer of a batched multi-sequence decode pass
+/// (`C = 2..=8`, one token per sequence at independent positions and rings).
+pub struct CoreBatchArgs<'a> {
+    pub layer: usize,
+    /// Post-`attn_norm` input `[C, hidden]` bf16.
+    pub x: DevicePtr,
+    /// `[C, 1280]` bf16, rmsnorm'd `q_lora`.
+    pub qr: DevicePtr,
+    /// `[C, 64, 512]` bf16, RoPE'd at per-sequence positions.
+    pub q: DevicePtr,
+    /// Per-sequence window rings `[RING, 512]` bf16 for `layer`, already holding each seq's new kv.
+    pub rings: &'a [DevicePtr],
+    /// `[C, 128]` i32 absolute window positions, -1 = none.
+    pub wpos: DevicePtr,
+    /// First position each ring genuinely holds for this pass (0 in decode).
+    pub win_lo: usize,
+    pub sink: DevicePtr,
+    /// Unique `V41Seq::id` for each batch row.
+    pub seq_ids: &'a [u64],
+    /// Absolute decode position for each batch row.
+    pub starts: &'a [usize],
+    /// `[C, 64, 512]` bf16 out, BEFORE inverse RoPE.
+    pub out: DevicePtr,
+}
+
 /// Sparse attention core for one layer: compress (kv-source) -> index (index-source)
 /// -> sparse attention (every layer). Implemented in serving on
 /// `crate::layers::deepseek_v41_attn::core::Dsv41SparseCore`; fed from a capture in
 /// offline drivers.
 pub trait AttnCore {
     fn run(&self, ops: &Ops, a: &CoreArgs) -> Result<()>;
+
+    /// Batched multi-sequence decode (`C = 2..=8`, one token per sequence at independent positions).
+    fn run_batch(&self, _ops: &Ops, _a: &CoreBatchArgs<'_>) -> Result<()> {
+        anyhow::bail!("this attention core does not support batched multi-sequence decode")
+    }
 
     /// Dump the core's internal state for `layer` after `run` (e.g. the index top-k) when
     /// `tap` is enabled. Default: nothing.
@@ -313,6 +343,98 @@ pub fn attention(
         s.o,
         &[t, N_HEADS, HEAD_DIM],
     )?;
+    attn_output(ops, w, s, wscratch, rope, t, out, tap)
+}
+
+/// Batched multi-sequence attention sub-layer for eager decode (`C = 2..=8`, one token per
+/// sequence at independent positions and window rings). All dense projections (`wq_a`, `wq_b`,
+/// `wkv`, grouped `wo_a`, `wo_b`) read weights once across the batch.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_batch(
+    ops: &Ops,
+    w: &V41AttnWeights,
+    s: &AttnScratch,
+    wscratch: DevicePtr,
+    rope: &RopeTable,
+    rings: &[DevicePtr],
+    seq_ids: &[u64],
+    starts: &[usize],
+    x: DevicePtr,
+    out: DevicePtr,
+    norm_eps: f32,
+    core: &dyn AttnCore,
+    tap: &Tap,
+) -> Result<()> {
+    let t = rings.len();
+    ensure!(
+        t >= 1 && t == starts.len() && t == seq_ids.len(),
+        "attention_batch: mismatched batch lengths rings={t} starts={} seq_ids={}",
+        starts.len(),
+        seq_ids.len()
+    );
+    ensure!(
+        t <= s.max_t && t <= RING - WINDOW,
+        "attention_batch: batch {t} too large"
+    );
+    let mut pos = Vec::with_capacity(t);
+    let mut wpos = Vec::with_capacity(t * WINDOW);
+    for &start in starts {
+        ensure!(
+            start < rope.positions,
+            "attention_batch: position {} past the RoPE table ({})",
+            start + 1,
+            rope.positions
+        );
+        pos.push(i32::try_from(start)?);
+        let p = start as i64;
+        for j in 0..WINDOW {
+            let q = p - (WINDOW as i64 - 1) + j as i64;
+            wpos.push(if q >= 0 { q as i32 } else { -1 });
+        }
+    }
+    let l = w.layer;
+    let gpu = ops.gpu;
+    gpu.copy_h2d_async(bytemuck_i32(&pos), s.pos, ops.stream)?;
+    gpu.copy_h2d_async(bytemuck_i32(&wpos), s.wpos, ops.stream)?;
+
+    ops.linear_fp8_tiled(x, &w.wq_a, wscratch, s.qr, t)?;
+    ops.rmsnorm(s.qr, w.q_norm, s.qr, t, Q_LORA, norm_eps)?;
+    ops.linear_fp8_tiled(s.qr, &w.wq_b, wscratch, s.q, t)?;
+    ops.rope_tail(s.q, s.pos, rope, t, N_HEADS, HEAD_DIM, false)?;
+
+    ops.linear_fp8_tiled(x, &w.wkv, wscratch, s.kv, t)?;
+    ops.rmsnorm(s.kv, w.kv_norm, s.kv, t, HEAD_DIM, norm_eps)?;
+    ops.rope_tail(s.kv, s.pos, rope, t, 1, HEAD_DIM, false)?;
+
+    let row_bytes = HEAD_DIM * 2;
+    for (b, (&ring, &start)) in rings.iter().zip(starts).enumerate() {
+        let slot = start % RING;
+        gpu.copy_d2d_async(
+            s.kv.offset(b * row_bytes),
+            ring.offset(slot * row_bytes),
+            row_bytes,
+            ops.stream,
+        )?;
+    }
+
+    prof(ops, "attention/core", || {
+        core.run_batch(
+            ops,
+            &CoreBatchArgs {
+                layer: l,
+                x,
+                qr: s.qr,
+                q: s.q,
+                rings,
+                wpos: s.wpos,
+                win_lo: 0,
+                sink: w.attn_sink,
+                seq_ids,
+                starts,
+                out: s.o,
+            },
+        )
+    })?;
     attn_output(ops, w, s, wscratch, rope, t, out, tap)
 }
 
