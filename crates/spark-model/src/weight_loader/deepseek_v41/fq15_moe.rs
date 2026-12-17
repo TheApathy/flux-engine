@@ -2175,6 +2175,8 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 let mut pick_meta_bytes = Vec::with_capacity(n_picks * 8);
                 let mut staged_expert_ptrs = vec![0u64; ROUTER_EXPERTS];
                 let mut staged_expert_meta_bytes = vec![0u8; ROUTER_EXPERTS * 8];
+                let mut unique_jobs: Vec<(u64, usize, usize, ApexExpertMeta)> =
+                    Vec::with_capacity(n_picks.min(ROUTER_EXPERTS));
                 for &eid in &eids {
                     let meta = apex_ld.host_meta[eid];
                     let addr = if let Some(&a) = eid_to_addr.get(&eid) {
@@ -2195,18 +2197,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                         );
                         let file_off = apex_ld.payload_offset + rel_start;
                         let dst = DevicePtr(stage.slab_dev.0 + (cur_off as u64));
-                        let buf = &mut stage.host_buf[..exp_len];
-                        file.read_exact_at(buf, file_off)?;
-                        if !apex_ld.vp_gains.is_identity() {
-                            scale_apex_expert_rscales(
-                                buf,
-                                self.hidden,
-                                self.inter,
-                                meta,
-                                apex_ld.vp_gains,
-                            );
-                        }
-                        gpu.copy_h2d(buf, dst)?;
+                        unique_jobs.push((file_off, cur_off, exp_len, meta));
                         cur_off += exp_len;
                         eid_to_addr.insert(eid, dst.0);
                         staged_expert_ptrs[eid] = dst.0;
@@ -2216,6 +2207,56 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     };
                     pick_ptrs.push(addr);
                     pick_meta_bytes.extend_from_slice(&meta.to_le_bytes());
+                }
+
+                // Parallel NVMe pread + batched H2D in bounded 8-expert waves (~96 MB max host
+                // buffer) so multi-queue NVMe bandwidth is saturated without RAM bloat on prefill.
+                const NVME_PREAD_WAVE: usize = 8;
+                let apply_vp = !apex_ld.vp_gains.is_identity();
+                let vp_gains = apex_ld.vp_gains;
+                let hidden = self.hidden;
+                let inter = self.inter;
+                for wave in unique_jobs.chunks(NVME_PREAD_WAVE) {
+                    let wave_dst_off = wave[0].1;
+                    let wave_bytes: usize = wave.iter().map(|j| j.2).sum();
+                    if stage.host_buf.len() < wave_bytes {
+                        stage.host_buf.resize(wave_bytes, 0);
+                    }
+                    let mut rest = &mut stage.host_buf[..wave_bytes];
+                    let mut slices: Vec<(u64, ApexExpertMeta, &mut [u8])> =
+                        Vec::with_capacity(wave.len());
+                    for &(file_off, _, exp_len, meta) in wave {
+                        let (head, tail) = rest.split_at_mut(exp_len);
+                        slices.push((file_off, meta, head));
+                        rest = tail;
+                    }
+                    std::thread::scope(|scope| -> Result<()> {
+                        let mut handles = Vec::with_capacity(slices.len().saturating_sub(1));
+                        let mut iter = slices.into_iter();
+                        let first = iter.next();
+                        for (file_off, meta, buf) in iter {
+                            handles.push(scope.spawn(move || -> Result<()> {
+                                file.read_exact_at(buf, file_off)?;
+                                if apply_vp {
+                                    scale_apex_expert_rscales(buf, hidden, inter, meta, vp_gains);
+                                }
+                                Ok(())
+                            }));
+                        }
+                        if let Some((file_off, meta, buf)) = first {
+                            file.read_exact_at(buf, file_off)?;
+                            if apply_vp {
+                                scale_apex_expert_rscales(buf, hidden, inter, meta, vp_gains);
+                            }
+                        }
+                        for h in handles {
+                            h.join()
+                                .map_err(|_| anyhow::anyhow!("NVMe pread worker panicked"))??;
+                        }
+                        Ok(())
+                    })?;
+                    let wave_dst = DevicePtr(stage.slab_dev.0 + (wave_dst_off as u64));
+                    gpu.copy_h2d(&stage.host_buf[..wave_bytes], wave_dst)?;
                 }
                 drop_page_cache(file);
 
