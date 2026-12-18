@@ -5761,9 +5761,11 @@ extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_down_v2_veri
 }
 
 // ---------------------------------------------------------------------------
-// 7G. Regime 3 (M=17..768): APEX TC16 Tensor-Core m16n8k16 (38.1 KB SMEM)
+// 7F-2. Specialized `m_cnt <= 2` Fast-Path APEX V2-Small (`<= 48 regs`, 5-6 CTAs/SM)
+//       Paired with `tc16_verify` (`m_cnt >= 3`) so EVERY expert (`m_cnt = 1..16`)
+//       reads its weights STRICTLY ONCE from DRAM with 0 spills!
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_gate_up_v2_small_sm121(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -5780,14 +5782,301 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_gate_up
     const int tile_id = blockIdx.y;
     if (tile_id >= tile_meta[0]) return;
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
-    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+    const int m_cnt = tm[2];
+    if (m_cnt > 2) return;
+    const int eid = tm[0], p_beg = tm[1];
 
     extern __shared__ uint8_t smem_apex[];
+    uint32_t* s_x2 = (uint32_t*)smem_apex; // 20,480 B
+    __shared__ int32_t s_picks[2], s_toks[2];
+    __shared__ float   s_rw[2];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_apex;
-    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A = (uint16_t*)(smem_apex + 16384);
-    uint16_t* s_B = s_A + 16 * 136;
+    if (tid < m_cnt) {
+        int p = sorted_picks[p_beg + tid];
+        s_picks[tid] = p;
+        s_toks[tid]  = p / top_k;
+        s_rw[tid]    = route_w[p];
+    }
+    __syncthreads();
+
+    const int hw = tid >> 4;
+    const int hlane = tid & 15;
+    const int row = blockIdx.x * 16 + hw;
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const uint2 meta = expert_meta[eid];
+    const int b_gu = (int)(meta.x & 0xFFu);
+    const int blocks = hidden >> 7;
+    const size_t row_stride = (size_t)blocks * (size_t)(8 * b_gu);
+    const size_t pack_bytes = (size_t)inter * row_stride;
+    const size_t mat_bytes  = pack_bytes + (size_t)inter * 4u;
+
+    const uint8_t* w1_p = base + (size_t)row * row_stride;
+    const uint8_t* w3_b = base + mat_bytes;
+    const uint8_t* w3_p = w3_b + (size_t)row * row_stride;
+    const float r1 = (row < inter) ? ((const float*)(base + pack_bytes))[row] : 0.0f;
+    const float r3 = (row < inter) ? ((const float*)(w3_b + pack_bytes))[row] : 0.0f;
+    const int n_sub32 = hidden >> 5;
+    const int half_h = hidden >> 1;
+    const int half_h_pad = (half_h + 255) & ~255;
+
+    if (m_cnt == 1) {
+        const float2* x_f2 = (const float2*)(x_rot + (size_t)s_toks[0] * (size_t)hidden);
+        for (int i = tid; i < half_h; i += 256) {
+            float2 v = x_f2[i];
+            s_x2[fq15_qtip_swiz16(i)] = fq15_f32x2_to_bf16x2_rn(v.x, v.y);
+        }
+        __syncthreads();
+        if (row < inter) {
+            float g_val = fq15_qtip_apex_dot_sub32_ldg_swiz(lut4096, w1_p, r1, s_x2, n_sub32, hlane, b_gu);
+            float u_val = fq15_qtip_apex_dot_sub32_ldg_swiz(lut4096, w3_p, r3, s_x2, n_sub32, hlane, b_gu);
+            if (hlane == 0) {
+                float g = fminf(g_val, swiglu_limit);
+                float u = fminf(fmaxf(u_val, -swiglu_limit), swiglu_limit);
+                float v = ((g / (1.0f + expf(-g))) * u) * s_rw[0];
+                h_out[(size_t)s_picks[0] * (size_t)inter + (size_t)row] =
+                    fq15_bf16_to_f32(fq15_f32_to_bf16_rn(v));
+            }
+        }
+        return;
+    }
+
+    const float2* x0 = (const float2*)(x_rot + (size_t)s_toks[0] * (size_t)hidden);
+    const float2* x1 = (const float2*)(x_rot + (size_t)s_toks[1] * (size_t)hidden);
+    for (int i = tid; i < half_h; i += 256) {
+        int sw = fq15_qtip_swiz16(i);
+        float2 v0 = x0[i], v1 = x1[i];
+        s_x2[sw] = fq15_f32x2_to_bf16x2_rn(v0.x, v0.y);
+        s_x2[half_h_pad + sw] = fq15_f32x2_to_bf16x2_rn(v1.x, v1.y);
+    }
+    __syncthreads();
+    if (row < inter) {
+        auto dot2 = [&](const uint8_t* wp, float& a0, float& a1) {
+            a0 = 0.0f; a1 = 0.0f;
+            for (int sb = hlane; sb < n_sub32; sb += 16) {
+                const uint32_t* xp0 = s_x2 + ((sb & ~15) << 4) + hlane;
+                const uint32_t* xp1 = xp0 + half_h_pad;
+                uint32_t st_hi, g0, g1, g2, g3;
+                fq15_qtip_apex_load_sub32(wp, sb, b_gu, st_hi, g0, g1, g2, g3);
+                const uint32_t gs[4] = {g0, g1, g2, g3};
+                #pragma unroll
+                for (int grp = 0; grp < 4; ++grp) {
+                    uint32_t gv = gs[grp];
+                    #pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        st_hi = __funnelshift_r(st_hi, gv, (unsigned int)b_gu);
+                        gv >>= b_gu;
+                        float2 w2 = fq15_u32_f16x2_to_f32x2(__ldg(&lut4096[st_hi >> 20]));
+                        int off = ((grp << 2) + j) << 4;
+                        uint32_t xv0 = xp0[off], xv1 = xp1[off];
+                        a0 = fmaf(w2.x, __uint_as_float((xv0 & 0xFFFFu) << 16),
+                             fmaf(w2.y, __uint_as_float(xv0 & 0xFFFF0000u), a0));
+                        a1 = fmaf(w2.x, __uint_as_float((xv1 & 0xFFFFu) << 16),
+                             fmaf(w2.y, __uint_as_float(xv1 & 0xFFFF0000u), a1));
+                    }
+                }
+            }
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1) {
+                a0 += __shfl_down_sync(0xffffffffu, a0, off, 16);
+                a1 += __shfl_down_sync(0xffffffffu, a1, off, 16);
+            }
+        };
+        float g0, g1, u0, u1;
+        dot2(w1_p, g0, g1);
+        dot2(w3_p, u0, u1);
+        if (hlane == 0) {
+            float gv0 = fminf(g0 * r1, swiglu_limit);
+            float uv0 = fminf(fmaxf(u0 * r3, -swiglu_limit), swiglu_limit);
+            h_out[(size_t)s_picks[0] * (size_t)inter + (size_t)row] =
+                fq15_bf16_to_f32(fq15_f32_to_bf16_rn(((gv0 / (1.0f + expf(-gv0))) * uv0) * s_rw[0]));
+            float gv1 = fminf(g1 * r1, swiglu_limit);
+            float uv1 = fminf(fmaxf(u1 * r3, -swiglu_limit), swiglu_limit);
+            h_out[(size_t)s_picks[1] * (size_t)inter + (size_t)row] =
+                fq15_bf16_to_f32(fq15_f32_to_bf16_rn(((gv1 / (1.0f + expf(-gv1))) * uv1) * s_rw[1]));
+        }
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_down_v2_small_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const uint2*    __restrict__ expert_meta,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ h_rot,
+    float*          __restrict__ down_picks,
+    int hidden,
+    int inter)
+{
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int m_cnt = tm[2];
+    if (m_cnt > 2) return;
+    const int eid = tm[0], p_beg = tm[1];
+
+    extern __shared__ uint8_t smem_apex[];
+    uint32_t* s_h2 = (uint32_t*)smem_apex;
+    __shared__ int32_t s_picks[2];
+    const int tid = threadIdx.x;
+    if (tid < m_cnt) s_picks[tid] = sorted_picks[p_beg + tid];
+    __syncthreads();
+
+    const int hw = tid >> 4;
+    const int hlane = tid & 15;
+    const int row = blockIdx.x * 16 + hw;
+
+    const uint8_t* base = (const uint8_t*)(uintptr_t)expert_ptrs[eid];
+    const uint2 meta = expert_meta[eid];
+    const int b_dn = (int)((meta.x >> 8) & 0xFFu);
+    const uint8_t* w2_b = base + (size_t)meta.y;
+
+    const int i_blocks = inter >> 7;
+    const size_t row_stride = (size_t)i_blocks * (size_t)(8 * b_dn);
+    const size_t w2_pack_bytes = (size_t)hidden * row_stride;
+    const uint8_t* w2_p = w2_b + (size_t)row * row_stride;
+    const float r2 = (row < hidden) ? ((const float*)(w2_b + w2_pack_bytes))[row] : 0.0f;
+
+    const int n_sub32 = inter >> 5;
+    const int half_i = inter >> 1;
+    const int half_i_pad = (half_i + 255) & ~255;
+
+    if (m_cnt == 1) {
+        const float2* h_f2 = (const float2*)(h_rot + (size_t)s_picks[0] * (size_t)inter);
+        for (int i = tid; i < half_i; i += 256) {
+            float2 v = h_f2[i];
+            s_h2[fq15_qtip_swiz16(i)] = fq15_f32x2_to_bf16x2_rn(v.x, v.y);
+        }
+        __syncthreads();
+        if (row < hidden) {
+            float d = fq15_qtip_apex_dot_sub32_ldg_swiz(lut4096, w2_p, r2, s_h2, n_sub32, hlane, b_dn);
+            if (hlane == 0) {
+                down_picks[(size_t)s_picks[0] * (size_t)hidden + (size_t)row] =
+                    fq15_bf16_to_f32(fq15_f32_to_bf16_rn(d));
+            }
+        }
+        return;
+    }
+
+    const float2* h0 = (const float2*)(h_rot + (size_t)s_picks[0] * (size_t)inter);
+    const float2* h1 = (const float2*)(h_rot + (size_t)s_picks[1] * (size_t)inter);
+    for (int i = tid; i < half_i; i += 256) {
+        int sw = fq15_qtip_swiz16(i);
+        float2 v0 = h0[i], v1 = h1[i];
+        s_h2[sw] = fq15_f32x2_to_bf16x2_rn(v0.x, v0.y);
+        s_h2[half_i_pad + sw] = fq15_f32x2_to_bf16x2_rn(v1.x, v1.y);
+    }
+    __syncthreads();
+    if (row < hidden) {
+        float a0 = 0.0f, a1 = 0.0f;
+        for (int sb = hlane; sb < n_sub32; sb += 16) {
+            const uint32_t* xp0 = s_h2 + ((sb & ~15) << 4) + hlane;
+            const uint32_t* xp1 = xp0 + half_i_pad;
+            uint32_t st_hi, g0, g1, g2, g3;
+            fq15_qtip_apex_load_sub32(w2_p, sb, b_dn, st_hi, g0, g1, g2, g3);
+            const uint32_t gs[4] = {g0, g1, g2, g3};
+            #pragma unroll
+            for (int grp = 0; grp < 4; ++grp) {
+                uint32_t gv = gs[grp];
+                #pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    st_hi = __funnelshift_r(st_hi, gv, (unsigned int)b_dn);
+                    gv >>= b_dn;
+                    float2 w2 = fq15_u32_f16x2_to_f32x2(__ldg(&lut4096[st_hi >> 20]));
+                    int off = ((grp << 2) + j) << 4;
+                    uint32_t xv0 = xp0[off], xv1 = xp1[off];
+                    a0 = fmaf(w2.x, __uint_as_float((xv0 & 0xFFFFu) << 16),
+                         fmaf(w2.y, __uint_as_float(xv0 & 0xFFFF0000u), a0));
+                    a1 = fmaf(w2.x, __uint_as_float((xv1 & 0xFFFFu) << 16),
+                         fmaf(w2.y, __uint_as_float(xv1 & 0xFFFF0000u), a1));
+                }
+            }
+        }
+        #pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            a0 += __shfl_down_sync(0xffffffffu, a0, off, 16);
+            a1 += __shfl_down_sync(0xffffffffu, a1, off, 16);
+        }
+        if (hlane == 0) {
+            down_picks[(size_t)s_picks[0] * (size_t)hidden + (size_t)row] =
+                fq15_bf16_to_f32(fq15_f32_to_bf16_rn(a0 * r2));
+            down_picks[(size_t)s_picks[1] * (size_t)hidden + (size_t)row] =
+                fq15_bf16_to_f32(fq15_f32_to_bf16_rn(a1 * r2));
+        }
+    }
+}
+
+// Zero-s_lut LDG sub32 decoder directly to BF16 SMEM (drops 16 KB s_lut copy -> 4 CTAs/SM for TC16
+// and 3 CTAs/SM for TC64!).
+__device__ __forceinline__ void fq15_qtip_apex_decode_sub32_ldg_to_bf16(
+    const uint32_t* __restrict__ lut4096,
+    const uint8_t*  __restrict__ p_mat,
+    const float*    __restrict__ rscale,
+    uint16_t*       __restrict__ dst_bf16,
+    int row, int n_rows, int sb, int blocks, int bits)
+{
+    uint4* dst4 = (uint4*)dst_bf16;
+    if (row >= n_rows) {
+        dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+        dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+        dst4[2] = make_uint4(0u, 0u, 0u, 0u);
+        dst4[3] = make_uint4(0u, 0u, 0u, 0u);
+        return;
+    }
+    const size_t row_stride = (size_t)blocks * (size_t)(8 * bits);
+    const uint8_t* p_row = p_mat + (size_t)row * row_stride;
+    const float r = rscale[row];
+    uint32_t st_hi, g0, g1, g2, g3;
+    fq15_qtip_apex_load_sub32(p_row, sb, bits, st_hi, g0, g1, g2, g3);
+    const uint32_t gs[4] = {g0, g1, g2, g3};
+    #pragma unroll
+    for (int grp = 0; grp < 4; ++grp) {
+        uint32_t gv = gs[grp];
+        uint32_t out_u[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            st_hi = __funnelshift_r(st_hi, gv, (unsigned int)bits);
+            gv >>= bits;
+            float2 w2 = fq15_u32_f16x2_to_f32x2(__ldg(&lut4096[st_hi >> 20]));
+            out_u[j] = fq15_f32x2_to_bf16x2_rn(w2.x * r, w2.y * r);
+        }
+        dst4[grp] = make_uint4(out_u[0], out_u[1], out_u[2], out_u[3]);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7G. Regime 2B (m_cnt >= 3 verify) & Regime 3 (M=17..768): Zero-s_lut APEX TC16
+//     Tensor-Core m16n8k16 (21,760 B SMEM -> 4 CTAs/SM, reads weights strictly ONCE!)
+// ---------------------------------------------------------------------------
+template <int MIN_M>
+__device__ __forceinline__ void fq15_qtip_apex_tc16_gate_up_impl(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const uint2*    __restrict__ expert_meta,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int top_k,
+    int hidden,
+    int inter,
+    float swiglu_limit)
+{
+    const int tile_id = blockIdx.y;
+    if (tile_id >= tile_meta[0]) return;
+    const int32_t* tm = tile_meta + 1 + (tile_id << 2);
+    const int m_cnt = tm[2];
+    if constexpr (MIN_M > 0) {
+        if (m_cnt < MIN_M) return;
+    }
+    const int eid = tm[0], p_beg = tm[1];
+
+    extern __shared__ uint8_t smem_apex_tc16[];
+    const int tid = threadIdx.x;
+    uint16_t* s_A = (uint16_t*)smem_apex_tc16;  // 16 * 136 * 2 = 4,352 B
+    uint16_t* s_B = s_A + 16 * 136;             // 64 * 136 * 2 = 17,408 B -> 21,760 B total
 
     __shared__ int32_t s_picks[16], s_toks[16];
     __shared__ float   s_rw[16];
@@ -5839,12 +6128,12 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_gate_up
             *a_dst = make_uint4(0u, 0u, 0u, 0u);
         }
 
-        fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w1_p, w1_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w1_p, w1_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
         __syncthreads();
         fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, ag);
         __syncthreads();
 
-        fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w3_p, w3_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w3_p, w3_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
         __syncthreads();
         fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, au);
         __syncthreads();
@@ -5864,7 +6153,8 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_gate_up
     emit(r1, c0, ag[2], au[2]); emit(r1, c0 + 1, ag[3], au[3]);
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_down_sm121(
+template <int MIN_M>
+__device__ __forceinline__ void fq15_qtip_apex_tc16_down_impl(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -5878,13 +6168,15 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_down_sm
     const int tile_id = blockIdx.y;
     if (tile_id >= tile_meta[0]) return;
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
-    const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+    const int m_cnt = tm[2];
+    if constexpr (MIN_M > 0) {
+        if (m_cnt < MIN_M) return;
+    }
+    const int eid = tm[0], p_beg = tm[1];
 
-    extern __shared__ uint8_t smem_apex[];
+    extern __shared__ uint8_t smem_apex_tc16[];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_apex;
-    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A = (uint16_t*)(smem_apex + 16384);
+    uint16_t* s_A = (uint16_t*)smem_apex_tc16;
     uint16_t* s_B = s_A + 16 * 136;
 
     __shared__ int32_t s_picks[16];
@@ -5925,7 +6217,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_down_sm
             *a_dst = make_uint4(0u, 0u, 0u, 0u);
         }
 
-        fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w2_p, w2_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, hidden, (blk << 2) + sub, i_blocks, b_dn);
+        fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w2_p, w2_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, hidden, (blk << 2) + sub, i_blocks, b_dn);
         __syncthreads();
         fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, acc);
         __syncthreads();
@@ -5942,10 +6234,64 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_down_sm
     emit(r1, c0, acc[2]); emit(r1, c0 + 1, acc[3]);
 }
 
+extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const uint2*    __restrict__ expert_meta,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{
+    fq15_qtip_apex_tc16_gate_up_impl<0>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_down_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const uint2*    __restrict__ expert_meta,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ h_rot,
+    float*          __restrict__ down_picks,
+    int hidden, int inter)
+{
+    fq15_qtip_apex_tc16_down_impl<0>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_verify_gate_up_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const uint2*    __restrict__ expert_meta,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ route_w,
+    const float*    __restrict__ x_rot,
+    float*          __restrict__ h_out,
+    int top_k, int hidden, int inter, float swiglu_limit)
+{
+    fq15_qtip_apex_tc16_gate_up_impl<3>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit);
+}
+
+extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_verify_down_sm121(
+    const uint32_t* __restrict__ lut4096,
+    const uint64_t* __restrict__ expert_ptrs,
+    const uint2*    __restrict__ expert_meta,
+    const int32_t*  __restrict__ sorted_picks,
+    const int32_t*  __restrict__ tile_meta,
+    const float*    __restrict__ h_rot,
+    float*          __restrict__ down_picks,
+    int hidden, int inter)
+{
+    fq15_qtip_apex_tc16_down_impl<3>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter);
+}
+
 // ---------------------------------------------------------------------------
-// 7H. Regime 4 (M > 768 Long Prefill): APEX TC64 Dual-B Tensor-Core (44.0 KB SMEM)
+// 7H. Regime 4 (M > 768 Long Prefill): Zero-s_lut APEX TC64 Dual-B (27.6 KB SMEM -> 3 CTAs/SM)
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_gate_up_sm121(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -5966,9 +6312,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_gate_up
 
     extern __shared__ uint8_t smem_apex[];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_apex;
-    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A  = (uint16_t*)(smem_apex + 16384);
+    uint16_t* s_A  = (uint16_t*)smem_apex;
     uint16_t* s_B0 = s_A  + 64 * 72;
     uint16_t* s_B1 = s_B0 + 64 * 72;
 
@@ -6028,9 +6372,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_gate_up
             }
         }
         if (tid < 128) {
-            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w1_p, w1_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
+            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w1_p, w1_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
         } else {
-            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w3_p, w3_r, s_B1 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
+            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w3_p, w3_r, s_B1 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
         }
         __syncthreads();
         #pragma unroll
@@ -6066,7 +6410,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_gate_up
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_down_sm121(
+extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_down_sm121(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -6084,9 +6428,7 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_down_sm
 
     extern __shared__ uint8_t smem_apex[];
     const int tid = threadIdx.x;
-    uint32_t* s_lut = (uint32_t*)smem_apex;
-    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
-    uint16_t* s_A  = (uint16_t*)(smem_apex + 16384);
+    uint16_t* s_A  = (uint16_t*)smem_apex;
     uint16_t* s_B0 = s_A  + 64 * 72;
     uint16_t* s_B1 = s_B0 + 64 * 72;
 
@@ -6135,9 +6477,9 @@ extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_down_sm
             }
         }
         if (tid < 128) {
-            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w2_p, w2_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc,      hidden, (k64 << 1) + sub, i_blocks, b_dn);
+            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w2_p, w2_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc,      hidden, (k64 << 1) + sub, i_blocks, b_dn);
         } else {
-            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w2_p, w2_r, s_B1 + r_loc * 72 + (sub << 5), n_base + 64 + r_loc, hidden, (k64 << 1) + sub, i_blocks, b_dn);
+            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w2_p, w2_r, s_B1 + r_loc * 72 + (sub << 5), n_base + 64 + r_loc, hidden, (k64 << 1) + sub, i_blocks, b_dn);
         }
         __syncthreads();
         #pragma unroll

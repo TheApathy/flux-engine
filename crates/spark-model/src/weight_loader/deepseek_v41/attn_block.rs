@@ -349,6 +349,60 @@ pub fn attention(
     attn_output(ops, w, s, wscratch, rope, t, out, tap)
 }
 
+/// Whether [`attention_batch_with_positions`] should upload `s.pos` / `s.wpos` or reuse buffers
+/// already populated once at the start of a multi-layer batched step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchPositions {
+    /// Build and upload `s.pos` and `s.wpos` for this layer call.
+    Upload,
+    /// `s.pos` and `s.wpos` were already uploaded via [`upload_batch_positions`].
+    Preloaded,
+}
+
+/// Builds and uploads batched absolute positions (`s.pos`) and sliding-window indices (`s.wpos`)
+/// once before a 40-layer batched decode/verify loop.
+///
+/// # Errors
+/// Returns an error if any sequence position exceeds `rope_positions`, overflows `i32`, or fails
+/// GPU upload.
+pub fn upload_batch_positions(
+    ops: &Ops,
+    s: &AttnScratch,
+    starts: &[usize],
+    block_len: usize,
+    rope_positions: usize,
+) -> Result<()> {
+    let total_t = starts.len() * block_len;
+    ensure!(
+        !starts.is_empty() && block_len >= 1 && total_t <= s.max_t && total_t <= RING - WINDOW,
+        "upload_batch_positions: invalid shape batch={} block_len={block_len} total_t={total_t}",
+        starts.len()
+    );
+    let mut pos = Vec::with_capacity(total_t);
+    let mut wpos = Vec::with_capacity(total_t * WINDOW);
+    for &start in starts {
+        ensure!(
+            start + block_len <= rope_positions,
+            "attention_batch: position {} past the RoPE table ({rope_positions})",
+            start + block_len,
+        );
+        for i in 0..block_len {
+            let abs_pos = start + i;
+            pos.push(i32::try_from(abs_pos)?);
+            let p = abs_pos as i64;
+            for j in 0..WINDOW {
+                let q = p - (WINDOW as i64 - 1) + j as i64;
+                wpos.push(if q >= 0 { q as i32 } else { -1 });
+            }
+        }
+    }
+    ops.gpu
+        .copy_h2d_async(bytemuck_i32(&pos), s.pos, ops.stream)?;
+    ops.gpu
+        .copy_h2d_async(bytemuck_i32(&wpos), s.wpos, ops.stream)?;
+    Ok(())
+}
+
 /// Batched multi-sequence attention sub-layer for eager decode (`block_len = 1`) and batched
 /// DSpark speculative verify (`block_len = k + 1`). All dense projections (`wq_a`, `wq_b`,
 /// `wkv`, grouped `wo_a`, `wo_b`) read weights once across all `C * block_len` rows.
@@ -369,6 +423,47 @@ pub fn attention_batch(
     core: &dyn AttnCore,
     tap: &Tap,
 ) -> Result<()> {
+    attention_batch_with_positions(
+        ops,
+        w,
+        s,
+        wscratch,
+        rope,
+        rings,
+        seq_ids,
+        starts,
+        block_len,
+        BatchPositions::Upload,
+        x,
+        out,
+        norm_eps,
+        core,
+        tap,
+    )
+}
+
+/// Like [`attention_batch`], with caller-selected position upload behavior via [`BatchPositions`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors attention_batch with explicit BatchPositions policy"
+)]
+pub fn attention_batch_with_positions(
+    ops: &Ops,
+    w: &V41AttnWeights,
+    s: &AttnScratch,
+    wscratch: DevicePtr,
+    rope: &RopeTable,
+    rings: &[DevicePtr],
+    seq_ids: &[u64],
+    starts: &[usize],
+    block_len: usize,
+    positions: BatchPositions,
+    x: DevicePtr,
+    out: DevicePtr,
+    norm_eps: f32,
+    core: &dyn AttnCore,
+    tap: &Tap,
+) -> Result<()> {
     let batch = rings.len();
     ensure!(
         batch >= 1 && batch == starts.len() && batch == seq_ids.len() && block_len >= 1,
@@ -381,29 +476,11 @@ pub fn attention_batch(
         total_t <= s.max_t && total_t <= RING - WINDOW,
         "attention_batch: total rows {total_t} too large"
     );
-    let mut pos = Vec::with_capacity(total_t);
-    let mut wpos = Vec::with_capacity(total_t * WINDOW);
-    for &start in starts {
-        ensure!(
-            start + block_len <= rope.positions,
-            "attention_batch: position {} past the RoPE table ({})",
-            start + block_len,
-            rope.positions
-        );
-        for i in 0..block_len {
-            let abs_pos = start + i;
-            pos.push(i32::try_from(abs_pos)?);
-            let p = abs_pos as i64;
-            for j in 0..WINDOW {
-                let q = p - (WINDOW as i64 - 1) + j as i64;
-                wpos.push(if q >= 0 { q as i32 } else { -1 });
-            }
-        }
+    if positions == BatchPositions::Upload {
+        upload_batch_positions(ops, s, starts, block_len, rope.positions)?;
     }
     let l = w.layer;
     let gpu = ops.gpu;
-    gpu.copy_h2d_async(bytemuck_i32(&pos), s.pos, ops.stream)?;
-    gpu.copy_h2d_async(bytemuck_i32(&wpos), s.wpos, ops.stream)?;
 
     ops.linear_fp8_tiled(x, &w.wq_a, wscratch, s.qr, total_t)?;
     ops.rmsnorm(s.qr, w.q_norm, s.qr, total_t, Q_LORA, norm_eps)?;

@@ -55,7 +55,8 @@ fn phases_enabled() -> bool {
 }
 
 struct Kernels {
-    attn: KernelHandle,
+    attn_mma: KernelHandle,
+    attn_mma_batch: KernelHandle,
     markov: KernelHandle,
     markov_batch: KernelHandle,
     argmax_f32: KernelHandle,
@@ -95,8 +96,12 @@ pub struct Dspark {
     slot_rings: std::collections::HashMap<u64, DsparkSlot>,
     /// Draft kvs `[MTP_MAX_T, 512]` bf16 (the attention's "compressed" keys, NC = B per sequence).
     kv: DevicePtr,
-    /// `[B, B]` i64: every draft row sees all B draft kvs (non-causal, as the reference).
+    /// `[MAX_BATCH_DSPARK * B, B]` i64: every draft row sees all B draft kvs (non-causal).
     cidx: DevicePtr,
+    /// `[MAX_BATCH_DSPARK]` u64 per-sequence drafter window ring pointers for `mma32h_batch`.
+    batch_rings: DevicePtr,
+    /// `[MAX_BATCH_DSPARK]` u64 per-sequence `kv` base pointers (`kv + b * B * HEAD_DIM * 2`).
+    batch_ckvs: DevicePtr,
     /// `[MTP_MAX_T, 128]` i32 window positions (`B` rows per sequence in single or batched draft).
     wpos: DevicePtr,
     /// Seed positions `[MAX_SEED_ROWS]` i32, and the seed stages.
@@ -168,7 +173,8 @@ impl Dspark {
                 .with_context(|| format!("{m}::{name} is not in the compiled PTX"))
         };
         let k = Kernels {
-            attn: k(ATTN_MODULE, "dsv41_sparse_attn_w32")?,
+            attn_mma: k(ATTN_MODULE, "dsv41_sparse_attn_mma32h")?,
+            attn_mma_batch: k(ATTN_MODULE, "dsv41_sparse_attn_mma32h_batch")?,
             markov: k(DSPARK_MODULE, "dsv41_markov_bias")?,
             markov_batch: k(DSPARK_MODULE, "dsv41_markov_bias_batch")?,
             argmax_f32: k(DSPARK_MODULE, "dsv41_argmax_f32")?,
@@ -222,7 +228,9 @@ impl Dspark {
             rings,
             slot_rings: std::collections::HashMap::new(),
             kv: a(MTP_MAX_T * HEAD_DIM * 2)?,
-            cidx: a(B * B * 8)?,
+            cidx: a(MAX_BATCH_DSPARK * B * B * 8)?,
+            batch_rings: a(MAX_BATCH_DSPARK * 8)?,
+            batch_ckvs: a(MAX_BATCH_DSPARK * 8)?,
             wpos: a(MTP_MAX_T * WINDOW * 4)?,
             seed_pos: a(MAX_SEED_ROWS * 4)?,
             main_x: a(tiled_rows(MAX_SEED_ROWS) * d * 2)?,
@@ -241,10 +249,14 @@ impl Dspark {
             phase_pending: std::sync::Mutex::new(None),
             _allocs: DeviceAllocs::unowned(),
         };
-        let cidx: Vec<u8> = (0..B)
+        let cidx: Vec<u8> = (0..MAX_BATCH_DSPARK * B)
             .flat_map(|_| (0..B as i64).flat_map(|j| j.to_le_bytes()))
             .collect();
         gpu.copy_h2d(&cidx, s.cidx)?;
+        let ckvs: Vec<u8> = (0..MAX_BATCH_DSPARK)
+            .flat_map(|b| (s.kv.0 + (b * B * HEAD_DIM * 2) as u64).to_le_bytes())
+            .collect();
+        gpu.copy_h2d(&ckvs, s.batch_ckvs)?;
         Ok(Self {
             _allocs: allocs,
             ..s
@@ -1203,8 +1215,8 @@ impl V41AttentionBlock for DraftAttention<'_> {
         ops.linear_fp8_tiled(x, &w.wkv, wscratch, self.ds.kv, t)?;
         ops.rmsnorm(self.ds.kv, w.kv_norm, self.ds.kv, t, HEAD_DIM, eps)?;
         ops.rope_tail(self.ds.kv, s.pos, rope, t, 1, HEAD_DIM, false)?;
-        KernelLaunch::new(ops.gpu, self.ds.k.attn)
-            .grid([t as u32, (N_HEADS / 8) as u32, 1])
+        KernelLaunch::new(ops.gpu, self.ds.k.attn_mma)
+            .grid([t as u32, (N_HEADS / 32) as u32, 1])
             .block([256, 1, 1])
             .arg_ptr(s.q)
             .arg_ptr(self.ring)
@@ -1261,28 +1273,32 @@ impl V41AttentionBlock for BatchDraftAttention<'_> {
         ops.linear_fp8_tiled(x, &w.wkv, wscratch, self.ds.kv, t)?;
         ops.rmsnorm(self.ds.kv, w.kv_norm, self.ds.kv, t, HEAD_DIM, eps)?;
         ops.rope_tail(self.ds.kv, s.pos, rope, t, 1, HEAD_DIM, false)?;
-        for (b, &ring) in self.rings.iter().enumerate() {
-            let base = b * B;
-            KernelLaunch::new(ops.gpu, self.ds.k.attn)
-                .grid([B as u32, (N_HEADS / 8) as u32, 1])
-                .block([256, 1, 1])
-                .arg_ptr(s.q.offset(base * N_HEADS * HEAD_DIM * 2))
-                .arg_ptr(ring)
-                .arg_ptr(self.ds.wpos.offset(base * WINDOW * 4))
-                .arg_ptr(self.ds.kv.offset(base * HEAD_DIM * 2))
-                .arg_ptr(self.ds.cidx)
-                .arg_ptr(w.attn_sink)
-                .arg_ptr(s.o.offset(base * N_HEADS * HEAD_DIM * 2))
-                .arg_i32(B as i32)
-                .arg_i32(N_HEADS as i32)
-                .arg_i32(HEAD_DIM as i32)
-                .arg_i32(WINDOW as i32)
-                .arg_i32(B as i32)
-                .arg_i32(RING as i32)
-                .arg_i32(0)
-                .arg_f32((HEAD_DIM as f32).powf(-0.5))
-                .launch(ops.stream)?;
+        let mut ring_bytes = Vec::with_capacity(c * 8);
+        for &ring in self.rings {
+            ring_bytes.extend_from_slice(&ring.0.to_le_bytes());
         }
+        ops.gpu
+            .copy_h2d_async(&ring_bytes, self.ds.batch_rings, ops.stream)?;
+        KernelLaunch::new(ops.gpu, self.ds.k.attn_mma_batch)
+            .grid([t as u32, (N_HEADS / 32) as u32, 1])
+            .block([256, 1, 1])
+            .arg_ptr(s.q)
+            .arg_ptr(self.ds.batch_rings)
+            .arg_ptr(self.ds.wpos)
+            .arg_ptr(self.ds.batch_ckvs)
+            .arg_ptr(self.ds.cidx)
+            .arg_ptr(w.attn_sink)
+            .arg_ptr(s.o)
+            .arg_i32(t as i32)
+            .arg_i32(B as i32)
+            .arg_i32(N_HEADS as i32)
+            .arg_i32(HEAD_DIM as i32)
+            .arg_i32(WINDOW as i32)
+            .arg_i32(B as i32)
+            .arg_i32(RING as i32)
+            .arg_i32(0)
+            .arg_f32((HEAD_DIM as f32).powf(-0.5))
+            .launch(ops.stream)?;
         attn_block::attn_output(ops, w, s, wscratch, rope, t, out, &Tap::off())
     }
 }

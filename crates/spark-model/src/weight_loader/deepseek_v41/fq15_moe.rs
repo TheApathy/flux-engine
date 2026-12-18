@@ -525,8 +525,10 @@ struct QtipApexKernels {
     fwht256_f32: KernelHandle,
     gate_up_v2: KernelHandle,
     down_v2: KernelHandle,
-    gate_up_v2_verify: KernelHandle,
-    down_v2_verify: KernelHandle,
+    gate_up_v2_small: KernelHandle,
+    down_v2_small: KernelHandle,
+    tc16_verify_gate_up: KernelHandle,
+    tc16_verify_down: KernelHandle,
     tc16_gate_up: KernelHandle,
     tc16_down: KernelHandle,
     tc64_gate_up: KernelHandle,
@@ -1532,12 +1534,16 @@ impl Fq15RoutedMoe {
                         .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_gate_up_v2_sm121")?,
                     down_v2: gpu
                         .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_combine_v2_sm121")?,
-                    gate_up_v2_verify: gpu.kernel(
+                    gate_up_v2_small: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_gate_up_v2_small_sm121")?,
+                    down_v2_small: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_v2_small_sm121")?,
+                    tc16_verify_gate_up: gpu.kernel(
                         FQ15_TERNARY_MODULE,
-                        "fq15_qtip_apex_gate_up_v2_verify_sm121",
+                        "fq15_qtip_apex_tc16_verify_gate_up_sm121",
                     )?,
-                    down_v2_verify: gpu
-                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_v2_verify_sm121")?,
+                    tc16_verify_down: gpu
+                        .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc16_verify_down_sm121")?,
                     tc16_gate_up: gpu
                         .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc16_gate_up_sm121")?,
                     tc16_down: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc16_down_sm121")?,
@@ -1743,10 +1749,15 @@ impl Fq15RoutedMoe {
                 .arg_i32(staged_mode)
                 .launch(ops.stream)?;
         } else if t <= 16 {
-            // Regime 2 (M=2..16 DSpark verify & batched decode): zero-spill APEX V2-Verify
-            // (20,480 B SMEM -> 4 CTAs/SM, __ldg(LUT4096), swiz16, 0 stack frame).
+            // Regime 2 (M=2..16 DSpark verify & batched decode): hybrid single-read dispatch.
+            // `v2_small` handles cold/pair tiles (`m_cnt <= 2`) at half-warp DRAM speed, while
+            // zero-`s_lut` `tc16_verify` (`21,760 B` SMEM -> 4 CTAs/SM, `0` spills) handles hot
+            // tiles (`m_cnt >= 3`) in a SINGLE pass over expert weights (eliminating 2x-4x hot
+            // weight re-reads).
             let max_tiles = (n_picks.min(ROUTER_EXPERTS) + (n_picks / 16)) as u32;
-            const APEX_VERIFY_SMEM: u32 = 20_480;
+            let v2_small_gu_smem = (2 * (self.hidden >> 1).div_ceil(256) * 256 * 4) as u32;
+            let v2_small_dn_smem = (2 * (self.inter >> 1).div_ceil(256) * 256 * 4) as u32;
+            const TC16_SMEM: u32 = (16 + 64) * 136 * 2;
             KernelLaunch::new(gpu, qt.build_tiles_16)
                 .grid([1, 1, 1])
                 .block([384, 1, 1])
@@ -1755,10 +1766,10 @@ impl Fq15RoutedMoe {
                 .arg_ptr(qt.tc_tiles_dev)
                 .arg_i32(n_picks as i32)
                 .launch(ops.stream)?;
-            KernelLaunch::new(gpu, ak.gate_up_v2_verify)
+            KernelLaunch::new(gpu, ak.gate_up_v2_small)
                 .grid([(self.inter as u32).div_ceil(16), max_tiles, 1])
                 .block([256, 1, 1])
-                .shared_mem(APEX_VERIFY_SMEM)
+                .shared_mem(v2_small_gu_smem)
                 .arg_ptr(qt.lut4096_dev)
                 .arg_ptr(expert_ptrs)
                 .arg_ptr(expert_meta)
@@ -1772,12 +1783,31 @@ impl Fq15RoutedMoe {
                 .arg_i32(self.inter as i32)
                 .arg_f32(self.swiglu_limit)
                 .launch(ops.stream)?;
+            if t >= 3 {
+                KernelLaunch::new(gpu, ak.tc16_verify_gate_up)
+                    .grid([(self.inter as u32).div_ceil(64), max_tiles, 1])
+                    .block([256, 1, 1])
+                    .shared_mem(TC16_SMEM)
+                    .arg_ptr(qt.lut4096_dev)
+                    .arg_ptr(expert_ptrs)
+                    .arg_ptr(expert_meta)
+                    .arg_ptr(qt.sorted_picks_dev)
+                    .arg_ptr(qt.tc_tiles_dev)
+                    .arg_ptr(self.route_w_dev)
+                    .arg_ptr(self.x_rot_dev)
+                    .arg_ptr(self.h_buf_dev)
+                    .arg_i32(TOP_K as i32)
+                    .arg_i32(self.hidden as i32)
+                    .arg_i32(self.inter as i32)
+                    .arg_f32(self.swiglu_limit)
+                    .launch(ops.stream)?;
+            }
             self.invoke_activation_tap(ops, layer, t, y)?;
             self.launch_inter_fwht(ops, ld, n_picks)?;
-            KernelLaunch::new(gpu, ak.down_v2_verify)
+            KernelLaunch::new(gpu, ak.down_v2_small)
                 .grid([(self.hidden as u32).div_ceil(16), max_tiles, 1])
                 .block([256, 1, 1])
-                .shared_mem(APEX_VERIFY_SMEM)
+                .shared_mem(v2_small_dn_smem)
                 .arg_ptr(qt.lut4096_dev)
                 .arg_ptr(expert_ptrs)
                 .arg_ptr(expert_meta)
@@ -1788,6 +1818,22 @@ impl Fq15RoutedMoe {
                 .arg_i32(self.hidden as i32)
                 .arg_i32(self.inter as i32)
                 .launch(ops.stream)?;
+            if t >= 3 {
+                KernelLaunch::new(gpu, ak.tc16_verify_down)
+                    .grid([(self.hidden as u32).div_ceil(64), max_tiles, 1])
+                    .block([256, 1, 1])
+                    .shared_mem(TC16_SMEM)
+                    .arg_ptr(qt.lut4096_dev)
+                    .arg_ptr(expert_ptrs)
+                    .arg_ptr(expert_meta)
+                    .arg_ptr(qt.sorted_picks_dev)
+                    .arg_ptr(qt.tc_tiles_dev)
+                    .arg_ptr(self.h_buf_dev)
+                    .arg_ptr(qt.down_picks_dev)
+                    .arg_i32(self.hidden as i32)
+                    .arg_i32(self.inter as i32)
+                    .launch(ops.stream)?;
+            }
             KernelLaunch::new(gpu, qt.sum_down_f32)
                 .grid([(self.hidden as u32).div_ceil(256), t as u32, 1])
                 .block([256, 1, 1])
@@ -1798,9 +1844,10 @@ impl Fq15RoutedMoe {
                 .arg_i32(self.hidden as i32)
                 .launch(ops.stream)?;
         } else if t <= 768 {
-            // Regime 3 (M=17..768 short/med prefill): APEX TC16 Tensor-Core m16n8k16 (38.1 KB SMEM).
+            // Regime 3 (M=17..768 short/med prefill): zero-`s_lut` APEX TC16 Tensor-Core m16n8k16
+            // (`21,760 B` SMEM -> 4 CTAs/SM, `0` spills).
             let max_tiles = (n_picks.min(ROUTER_EXPERTS) + (n_picks / 16)) as u32;
-            const TC16_SMEM: u32 = 16384 + (16 + 64) * 136 * 2;
+            const TC16_SMEM: u32 = (16 + 64) * 136 * 2;
             KernelLaunch::new(gpu, qt.build_tiles_16)
                 .grid([1, 1, 1])
                 .block([384, 1, 1])
@@ -1852,9 +1899,10 @@ impl Fq15RoutedMoe {
                 .arg_i32(self.hidden as i32)
                 .launch(ops.stream)?;
         } else {
-            // Regime 4 (t > 768 long prefill): APEX TC64 Dual-B Tensor-Core m16n8k16 (44.0 KB SMEM).
+            // Regime 4 (t > 768 long prefill): zero-`s_lut` APEX TC64 Dual-B Tensor-Core m16n8k16
+            // (`27,648 B` SMEM -> 3 CTAs/SM, `0` spills).
             let max_tiles = (n_picks.min(ROUTER_EXPERTS) + (n_picks / 64)) as u32;
-            const TC64_SMEM: u32 = 16384 + (64 + 128) * 72 * 2;
+            const TC64_SMEM: u32 = (64 + 128) * 72 * 2;
             KernelLaunch::new(gpu, qt.build_tiles_64)
                 .grid([1, 1, 1])
                 .block([384, 1, 1])

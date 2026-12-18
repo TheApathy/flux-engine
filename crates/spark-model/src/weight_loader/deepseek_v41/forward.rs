@@ -1746,104 +1746,190 @@ impl V41Forward {
         }
 
         let s = &self.scratch;
-        ops.gpu.copy_h2d_async(&dead, s.engram_dead, ops.stream)?;
-        ops.gpu
-            .copy_h2d_async(bytemuck_u32(block_ids), self.ids_dev, ops.stream)?;
-        ops.embed_maybe_fp8(
-            self.embed,
-            self.embed_fp8,
-            self.ids_dev,
-            s.x,
-            total_t,
-            self.dims.hidden,
-        )?;
-        ops.hc_expand(s.x, s.h, s.pre_mix, total_t, self.dims.hidden)?;
-
-        super::ops::set_graph_start(None);
-        super::ops::set_decode_pass(true);
-        super::ops::set_replay_pass(false);
-        if block_len == 1 {
-            hook.begin_batch_decode(&seq_ids, &starts)?;
+        let prefetch_engram = !self.engram.is_empty()
+            && std::env::var("ATLAS_DSV41_ENGRAM_PREFETCH").as_deref() != Ok("0");
+        let engram_jobs: Vec<(usize, Vec<i64>)> = if prefetch_engram {
+            self.engram
+                .iter()
+                .map(|&(l, _)| {
+                    let li = if l == 1 { 0 } else { 1 };
+                    let rows: Vec<i64> = (0..total_t)
+                        .flat_map(|tok| {
+                            hashes[(tok * 2 + li) * 24..(tok * 2 + li + 1) * 24]
+                                .iter()
+                                .copied()
+                        })
+                        .collect();
+                    (l, rows)
+                })
+                .collect()
         } else {
-            hook.begin_batch_verify(&seq_ids, &starts, block_len)?;
-        }
-        moe.begin_pass(block_ids)?;
+            Vec::new()
+        };
 
-        let mut layer_rings = Vec::with_capacity(c);
-        for l in 0..self.blocks.len() {
-            let w = &self.blocks[l];
-            if let Some(e) = &w.engram {
-                let li = if l == 1 { 0 } else { 1 };
-                let rows: Vec<i64> = (0..total_t)
-                    .flat_map(|tok| {
-                        hashes[(tok * 2 + li) * 24..(tok * 2 + li + 1) * 24]
-                            .iter()
-                            .copied()
-                    })
-                    .collect();
-                let g = &self
-                    .engram
-                    .iter()
-                    .find(|(el, _)| *el == l)
-                    .context("no engram gather")?
-                    .1;
-                prof(ops, "engram.gather", || {
-                    g.gather_rows_gpu(&rows, total_t, s.engram_rows, ops.gpu, ops.stream)
-                })?;
-                prof(ops, "engram.proj", || {
-                    e.forward(
-                        ops,
-                        s.h,
-                        s.engram_rows,
-                        s.engram_dead,
-                        total_t,
-                        s,
-                        &self.dims,
-                    )
-                })?;
-            }
-            if let (Some(seed), Some(col)) = (
-                self.dspark_seed,
-                super::mtp::DSPARK_TARGET_LAYERS
-                    .iter()
-                    .position(|&x| x == l),
-            ) {
-                let d = self.dims.hidden;
-                ops.hc_mean_bf16(
-                    s.h,
-                    seed,
-                    total_t,
-                    d,
-                    super::mtp::DSPARK_TARGET_LAYERS.len() * d,
-                    col * d,
-                )?;
-            }
-            layer_rings.clear();
-            for seq in seqs.iter() {
-                layer_rings.push(seq.rings[l]);
-            }
-            let adapter = BatchAttnAdapter {
-                fwd: self,
-                rings: &layer_rings,
-                seq_ids: &seq_ids,
-                starts: &starts,
-                block_len,
-                core,
-                tap,
+        std::thread::scope(|scope| -> Result<()> {
+            let rx = if !engram_jobs.is_empty() {
+                let (tx, rx) =
+                    std::sync::mpsc::sync_channel::<(usize, Result<Vec<f32>>)>(engram_jobs.len());
+                scope.spawn(move || {
+                    for (l, row_ids) in engram_jobs {
+                        let Some((_, g)) = self.engram.iter().find(|(el, _)| *el == l) else {
+                            let _ = tx
+                                .send((l, Err(anyhow::anyhow!("no engram gather for layer {l}"))));
+                            return;
+                        };
+                        if tx.send((l, g.gather_rows_host(&row_ids, total_t))).is_err() {
+                            return;
+                        }
+                    }
+                });
+                Some(rx)
+            } else {
+                None
             };
-            block(
-                ops,
-                w,
-                &self.dims,
-                s,
-                total_t,
-                0,
-                &adapter,
-                moe,
-                tap,
-                BlockControl::None,
-            )?;
-        }
+
+            let mut prefetched_rows: std::collections::HashMap<usize, Vec<f32>> =
+                std::collections::HashMap::with_capacity(self.engram.len());
+
+            let run_res = (|| -> Result<()> {
+                ops.gpu.copy_h2d_async(&dead, s.engram_dead, ops.stream)?;
+                ops.gpu
+                    .copy_h2d_async(bytemuck_u32(block_ids), self.ids_dev, ops.stream)?;
+                attn_block::upload_batch_positions(
+                    ops,
+                    &self.attn_scratch,
+                    &starts,
+                    block_len,
+                    self.freqs_c.positions.min(self.freqs_w.positions),
+                )?;
+                ops.embed_maybe_fp8(
+                    self.embed,
+                    self.embed_fp8,
+                    self.ids_dev,
+                    s.x,
+                    total_t,
+                    self.dims.hidden,
+                )?;
+                ops.hc_expand(s.x, s.h, s.pre_mix, total_t, self.dims.hidden)?;
+
+                super::ops::set_graph_start(None);
+                super::ops::set_decode_pass(true);
+                super::ops::set_replay_pass(false);
+                if block_len == 1 {
+                    hook.begin_batch_decode(&seq_ids, &starts)?;
+                } else {
+                    hook.begin_batch_verify(&seq_ids, &starts, block_len)?;
+                }
+                moe.begin_pass(block_ids)?;
+
+                let mut layer_rings = Vec::with_capacity(c);
+                for l in 0..self.blocks.len() {
+                    let w = &self.blocks[l];
+                    if let Some(e) = &w.engram {
+                        if let Some(rx) = &rx {
+                            while !prefetched_rows.contains_key(&l) {
+                                let (recv_l, host_res) = rx.recv().context(
+                                    "batch_step engram prefetch ended before layer rows arrived",
+                                )?;
+                                prefetched_rows.insert(recv_l, host_res?);
+                            }
+                            let host = prefetched_rows
+                                .remove(&l)
+                                .with_context(|| format!("missing prefetched engram layer {l}"))?;
+                            prof(ops, "engram.upload_prefetched", || {
+                                EngramGather::upload_rows(
+                                    &host,
+                                    s.engram_rows,
+                                    ops.gpu,
+                                    ops.stream,
+                                    l,
+                                )
+                            })?;
+                        } else {
+                            let li = if l == 1 { 0 } else { 1 };
+                            let rows: Vec<i64> = (0..total_t)
+                                .flat_map(|tok| {
+                                    hashes[(tok * 2 + li) * 24..(tok * 2 + li + 1) * 24]
+                                        .iter()
+                                        .copied()
+                                })
+                                .collect();
+                            let g = &self
+                                .engram
+                                .iter()
+                                .find(|(el, _)| *el == l)
+                                .context("no engram gather")?
+                                .1;
+                            prof(ops, "engram.gather", || {
+                                g.gather_rows_gpu(
+                                    &rows,
+                                    total_t,
+                                    s.engram_rows,
+                                    ops.gpu,
+                                    ops.stream,
+                                )
+                            })?;
+                        }
+                        prof(ops, "engram.proj", || {
+                            e.forward(
+                                ops,
+                                s.h,
+                                s.engram_rows,
+                                s.engram_dead,
+                                total_t,
+                                s,
+                                &self.dims,
+                            )
+                        })?;
+                    }
+                    if let (Some(seed), Some(col)) = (
+                        self.dspark_seed,
+                        super::mtp::DSPARK_TARGET_LAYERS
+                            .iter()
+                            .position(|&x| x == l),
+                    ) {
+                        let d = self.dims.hidden;
+                        ops.hc_mean_bf16(
+                            s.h,
+                            seed,
+                            total_t,
+                            d,
+                            super::mtp::DSPARK_TARGET_LAYERS.len() * d,
+                            col * d,
+                        )?;
+                    }
+                    layer_rings.clear();
+                    for seq in seqs.iter() {
+                        layer_rings.push(seq.rings[l]);
+                    }
+                    let adapter = BatchAttnAdapter {
+                        fwd: self,
+                        rings: &layer_rings,
+                        seq_ids: &seq_ids,
+                        starts: &starts,
+                        block_len,
+                        core,
+                        tap,
+                    };
+                    block(
+                        ops,
+                        w,
+                        &self.dims,
+                        s,
+                        total_t,
+                        0,
+                        &adapter,
+                        moe,
+                        tap,
+                        BlockControl::None,
+                    )?;
+                }
+                Ok(())
+            })();
+            // Drop receiver before leaving scope so a background gather stops promptly on error.
+            drop(rx);
+            run_res
+        })?;
 
         for seq in seqs.iter_mut() {
             seq.len += block_len;
@@ -2223,7 +2309,7 @@ impl V41AttentionBlock for BatchAttnAdapter<'_> {
             "BatchAttnAdapter: t={t} != rings.len()*block_len={}",
             self.rings.len() * self.block_len
         );
-        attn_block::attention_batch(
+        attn_block::attention_batch_with_positions(
             ops,
             &self.fwd.attn[layer],
             &self.fwd.attn_scratch,
@@ -2233,6 +2319,7 @@ impl V41AttentionBlock for BatchAttnAdapter<'_> {
             self.seq_ids,
             self.starts,
             self.block_len,
+            attn_block::BatchPositions::Preloaded,
             x,
             out,
             self.fwd.dims.norm_eps,

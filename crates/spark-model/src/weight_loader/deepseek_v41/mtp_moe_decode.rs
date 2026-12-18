@@ -66,7 +66,9 @@ const MAX_ROWS: usize = MTP_MAX_T * MTP_TOP_K;
 const HIDDEN: usize = 5120;
 const INTER: usize = 2304;
 const MTP_APEX_FORMAT: &str = "dsv41-mtp-qtip-apex-k128";
-const APEX_VERIFY_SMEM: u32 = 20_480;
+const APEX_V2_SMALL_GU_SMEM: u32 = (2 * (HIDDEN >> 1).div_ceil(256) * 256 * 4) as u32;
+const APEX_V2_SMALL_DN_SMEM: u32 = (2 * (INTER >> 1).div_ceil(256) * 256 * 4) as u32;
+const APEX_TC16_SMEM: u32 = ((16 + 64) * 136 * 2) as u32;
 
 struct RouterKernels {
     router: KernelHandle,
@@ -111,17 +113,19 @@ struct MtpApexState {
     build_tiles_16: KernelHandle,
     gate_up_v2: KernelHandle,
     down_v2: KernelHandle,
-    gate_up_v2_verify: KernelHandle,
-    down_v2_verify: KernelHandle,
+    gate_up_v2_small: KernelHandle,
+    down_v2_small: KernelHandle,
+    tc16_verify_gate_up: KernelHandle,
+    tc16_verify_down: KernelHandle,
     sum_down_f32: KernelHandle,
     blocks: Vec<MtpApexBlock>,
     /// `[MTP_MAX_T, HIDDEN]` FP32 rotated input buffer.
     x_rot_dev: DevicePtr,
     /// `[MAX_ROWS, INTER]` FP32 SwiGLU + rotated intermediate buffer.
     h_buf_dev: DevicePtr,
-    /// `[MAX_ROWS]` i32 sorted pick indices for `v2_verify`.
+    /// `[MAX_ROWS]` i32 sorted pick indices for `v2_small` + `tc16_verify`.
     sorted_picks_dev: DevicePtr,
-    /// `[1 + 4 * max_tiles]` i32 tile metadata for `v2_verify`.
+    /// `[1 + 4 * max_tiles]` i32 tile metadata for `v2_small` + `tc16_verify`.
     tc_tiles_dev: DevicePtr,
 }
 
@@ -317,12 +321,16 @@ impl MtpMoeDecode {
         let build_tiles_16 = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_build_tc_tiles_bm16_sm121")?;
         let gate_up_v2 = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_gate_up_v2_sm121")?;
         let down_v2 = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_combine_v2_sm121")?;
-        let gate_up_v2_verify = gpu.kernel(
+        let gate_up_v2_small =
+            gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_gate_up_v2_small_sm121")?;
+        let down_v2_small =
+            gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_v2_small_sm121")?;
+        let tc16_verify_gate_up = gpu.kernel(
             FQ15_TERNARY_MODULE,
-            "fq15_qtip_apex_gate_up_v2_verify_sm121",
+            "fq15_qtip_apex_tc16_verify_gate_up_sm121",
         )?;
-        let down_v2_verify =
-            gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_down_v2_verify_sm121")?;
+        let tc16_verify_down =
+            gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex_tc16_verify_down_sm121")?;
         let sum_down_f32 = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_sum_down_f32_to_bf16_sm121")?;
 
         let hdr_bytes = qtipa_header_bytes(MTP_EXPERTS) as u64;
@@ -416,8 +424,10 @@ impl MtpMoeDecode {
             build_tiles_16,
             gate_up_v2,
             down_v2,
-            gate_up_v2_verify,
-            down_v2_verify,
+            gate_up_v2_small,
+            down_v2_small,
+            tc16_verify_gate_up,
+            tc16_verify_down,
             sum_down_f32,
             blocks,
             x_rot_dev: zalloc(MTP_MAX_T * HIDDEN * 4)?,
@@ -760,10 +770,10 @@ impl MtpMoeDecode {
                         .arg_ptr(apex.tc_tiles_dev)
                         .arg_i32(n_picks as i32)
                         .launch(stream)?;
-                    KernelLaunch::new(gpu, apex.gate_up_v2_verify)
+                    KernelLaunch::new(gpu, apex.gate_up_v2_small)
                         .grid([(INTER as u32).div_ceil(16), max_tiles, 1])
                         .block([256, 1, 1])
-                        .shared_mem(APEX_VERIFY_SMEM)
+                        .shared_mem(APEX_V2_SMALL_GU_SMEM)
                         .arg_ptr(apex.lut4096_dev)
                         .arg_ptr(ab.expert_ptrs)
                         .arg_ptr(ab.meta_dev)
@@ -777,11 +787,30 @@ impl MtpMoeDecode {
                         .arg_i32(INTER as i32)
                         .arg_f32(self.limit)
                         .launch(stream)?;
+                    if t >= 3 {
+                        KernelLaunch::new(gpu, apex.tc16_verify_gate_up)
+                            .grid([(INTER as u32).div_ceil(64), max_tiles, 1])
+                            .block([256, 1, 1])
+                            .shared_mem(APEX_TC16_SMEM)
+                            .arg_ptr(apex.lut4096_dev)
+                            .arg_ptr(ab.expert_ptrs)
+                            .arg_ptr(ab.meta_dev)
+                            .arg_ptr(apex.sorted_picks_dev)
+                            .arg_ptr(apex.tc_tiles_dev)
+                            .arg_ptr(self.row_w)
+                            .arg_ptr(apex.x_rot_dev)
+                            .arg_ptr(apex.h_buf_dev)
+                            .arg_i32(MTP_TOP_K as i32)
+                            .arg_i32(HIDDEN as i32)
+                            .arg_i32(INTER as i32)
+                            .arg_f32(self.limit)
+                            .launch(stream)?;
+                    }
                     launch_inter_fwht()?;
-                    KernelLaunch::new(gpu, apex.down_v2_verify)
+                    KernelLaunch::new(gpu, apex.down_v2_small)
                         .grid([(HIDDEN as u32).div_ceil(16), max_tiles, 1])
                         .block([256, 1, 1])
-                        .shared_mem(APEX_VERIFY_SMEM)
+                        .shared_mem(APEX_V2_SMALL_DN_SMEM)
                         .arg_ptr(apex.lut4096_dev)
                         .arg_ptr(ab.expert_ptrs)
                         .arg_ptr(ab.meta_dev)
@@ -792,6 +821,22 @@ impl MtpMoeDecode {
                         .arg_i32(HIDDEN as i32)
                         .arg_i32(INTER as i32)
                         .launch(stream)?;
+                    if t >= 3 {
+                        KernelLaunch::new(gpu, apex.tc16_verify_down)
+                            .grid([(HIDDEN as u32).div_ceil(64), max_tiles, 1])
+                            .block([256, 1, 1])
+                            .shared_mem(APEX_TC16_SMEM)
+                            .arg_ptr(apex.lut4096_dev)
+                            .arg_ptr(ab.expert_ptrs)
+                            .arg_ptr(ab.meta_dev)
+                            .arg_ptr(apex.sorted_picks_dev)
+                            .arg_ptr(apex.tc_tiles_dev)
+                            .arg_ptr(apex.h_buf_dev)
+                            .arg_ptr(self.down)
+                            .arg_i32(HIDDEN as i32)
+                            .arg_i32(INTER as i32)
+                            .launch(stream)?;
+                    }
                     KernelLaunch::new(gpu, apex.sum_down_f32)
                         .grid([(HIDDEN as u32).div_ceil(256), t as u32, 1])
                         .block([256, 1, 1])

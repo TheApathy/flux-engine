@@ -313,8 +313,8 @@ fn choose_batch_adaptive_k(
         return max_k;
     }
     let c = batch as f64;
-    let draft_ms = 6.5 + 2.3 * c;
-    let plain_ms = 24.0 + 18.5 * c;
+    let draft_ms = 6.5 + 1.8 * c;
+    let plain_ms = 22.0 + 18.0 * c;
     let (mut best_k, mut best_rate) = (0usize, 1.0 / plain_ms);
     for k in 1..=max_k {
         let mut expected_sum = 0.0;
@@ -328,7 +328,7 @@ fn choose_batch_adaptive_k(
             expected_sum += exp_b;
         }
         let mean_expected = expected_sum / conds.len() as f64;
-        let verify_ms = 31.0 + 17.5 * c + 10.5 * c * (k as f64);
+        let verify_ms = 34.0 + 16.0 * c + 7.5 * c * (k as f64);
         let rate = mean_expected / (draft_ms + verify_ms);
         if rate > best_rate {
             best_rate = rate;
