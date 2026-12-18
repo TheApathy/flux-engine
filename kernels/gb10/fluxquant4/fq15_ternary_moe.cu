@@ -5402,6 +5402,8 @@ extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_gate_up_v2_v
     if (tile_id >= tile_meta[0]) return;
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
     const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+    // Ultra-hot tiles (`m_cnt >= 5`) run on single-pass `tc16_verify` so weights are read ONCE.
+    if (m_cnt > 4) return;
 
     extern __shared__ uint8_t smem_apex[];
     uint32_t* s_x2 = (uint32_t*)smem_apex; // 20,480 B
@@ -5637,6 +5639,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_down_v2_veri
     if (tile_id >= tile_meta[0]) return;
     const int32_t* tm = tile_meta + 1 + (tile_id << 2);
     const int eid = tm[0], p_beg = tm[1], m_cnt = tm[2];
+    if (m_cnt > 4) return;
 
     extern __shared__ uint8_t smem_apex[];
     uint32_t* s_h2 = (uint32_t*)smem_apex; // 20,480 B (4 * 1280 * 4 B!)
@@ -6046,10 +6049,10 @@ __device__ __forceinline__ void fq15_qtip_apex_decode_sub32_ldg_to_bf16(
 }
 
 // ---------------------------------------------------------------------------
-// 7G. Regime 2B (m_cnt >= 3 verify) & Regime 3 (M=17..768): Zero-s_lut APEX TC16
-//     Tensor-Core m16n8k16 (21,760 B SMEM -> 4 CTAs/SM, reads weights strictly ONCE!)
+// 7G. Regime 2B (m_cnt >= 5 verify, zero-s_lut 21.7 KB -> 4 CTAs/SM) &
+//     Regime 3 (M=17..768 prefill, 16 KB s_lut 38.1 KB -> zero L1 contention)
 // ---------------------------------------------------------------------------
-template <int MIN_M>
+template <int MIN_M, bool USE_SLUT>
 __device__ __forceinline__ void fq15_qtip_apex_tc16_gate_up_impl(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
@@ -6075,8 +6078,16 @@ __device__ __forceinline__ void fq15_qtip_apex_tc16_gate_up_impl(
 
     extern __shared__ uint8_t smem_apex_tc16[];
     const int tid = threadIdx.x;
-    uint16_t* s_A = (uint16_t*)smem_apex_tc16;  // 16 * 136 * 2 = 4,352 B
-    uint16_t* s_B = s_A + 16 * 136;             // 64 * 136 * 2 = 17,408 B -> 21,760 B total
+    uint32_t* s_lut = nullptr;
+    uint16_t* s_A = nullptr;
+    if constexpr (USE_SLUT) {
+        s_lut = (uint32_t*)smem_apex_tc16;
+        for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+        s_A = (uint16_t*)(smem_apex_tc16 + 16384);
+    } else {
+        s_A = (uint16_t*)smem_apex_tc16;        // 16 * 136 * 2 = 4,352 B
+    }
+    uint16_t* s_B = s_A + 16 * 136;             // 64 * 136 * 2 = 17,408 B
 
     __shared__ int32_t s_picks[16], s_toks[16];
     __shared__ float   s_rw[16];
@@ -6128,12 +6139,20 @@ __device__ __forceinline__ void fq15_qtip_apex_tc16_gate_up_impl(
             *a_dst = make_uint4(0u, 0u, 0u, 0u);
         }
 
-        fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w1_p, w1_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        if constexpr (USE_SLUT) {
+            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w1_p, w1_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        } else {
+            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w1_p, w1_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        }
         __syncthreads();
         fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, ag);
         __syncthreads();
 
-        fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w3_p, w3_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        if constexpr (USE_SLUT) {
+            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w3_p, w3_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        } else {
+            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w3_p, w3_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, inter, (blk << 2) + sub, blocks, b_gu);
+        }
         __syncthreads();
         fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, au);
         __syncthreads();
@@ -6153,7 +6172,7 @@ __device__ __forceinline__ void fq15_qtip_apex_tc16_gate_up_impl(
     emit(r1, c0, ag[2], au[2]); emit(r1, c0 + 1, ag[3], au[3]);
 }
 
-template <int MIN_M>
+template <int MIN_M, bool USE_SLUT>
 __device__ __forceinline__ void fq15_qtip_apex_tc16_down_impl(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
@@ -6176,7 +6195,15 @@ __device__ __forceinline__ void fq15_qtip_apex_tc16_down_impl(
 
     extern __shared__ uint8_t smem_apex_tc16[];
     const int tid = threadIdx.x;
-    uint16_t* s_A = (uint16_t*)smem_apex_tc16;
+    uint32_t* s_lut = nullptr;
+    uint16_t* s_A = nullptr;
+    if constexpr (USE_SLUT) {
+        s_lut = (uint32_t*)smem_apex_tc16;
+        for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+        s_A = (uint16_t*)(smem_apex_tc16 + 16384);
+    } else {
+        s_A = (uint16_t*)smem_apex_tc16;
+    }
     uint16_t* s_B = s_A + 16 * 136;
 
     __shared__ int32_t s_picks[16];
@@ -6217,7 +6244,11 @@ __device__ __forceinline__ void fq15_qtip_apex_tc16_down_impl(
             *a_dst = make_uint4(0u, 0u, 0u, 0u);
         }
 
-        fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w2_p, w2_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, hidden, (blk << 2) + sub, i_blocks, b_dn);
+        if constexpr (USE_SLUT) {
+            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w2_p, w2_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, hidden, (blk << 2) + sub, i_blocks, b_dn);
+        } else {
+            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w2_p, w2_r, s_B + r_loc * 136 + (sub << 5), n_base + r_loc, hidden, (blk << 2) + sub, i_blocks, b_dn);
+        }
         __syncthreads();
         fq15_mma_k128_tile(s_A, s_B, bn_off, group_id, tid_in_group, acc);
         __syncthreads();
@@ -6234,7 +6265,7 @@ __device__ __forceinline__ void fq15_qtip_apex_tc16_down_impl(
     emit(r1, c0, acc[2]); emit(r1, c0 + 1, acc[3]);
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_gate_up_sm121(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -6245,10 +6276,10 @@ extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_gate_up
     float*          __restrict__ h_out,
     int top_k, int hidden, int inter, float swiglu_limit)
 {
-    fq15_qtip_apex_tc16_gate_up_impl<0>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit);
+    fq15_qtip_apex_tc16_gate_up_impl<0, true>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit);
 }
 
-extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_down_sm121(
+extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc16_down_sm121(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -6258,7 +6289,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_down_sm
     float*          __restrict__ down_picks,
     int hidden, int inter)
 {
-    fq15_qtip_apex_tc16_down_impl<0>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter);
+    fq15_qtip_apex_tc16_down_impl<0, true>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter);
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_verify_gate_up_sm121(
@@ -6272,7 +6303,7 @@ extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_verify_
     float*          __restrict__ h_out,
     int top_k, int hidden, int inter, float swiglu_limit)
 {
-    fq15_qtip_apex_tc16_gate_up_impl<3>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit);
+    fq15_qtip_apex_tc16_gate_up_impl<5, false>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, route_w, x_rot, h_out, top_k, hidden, inter, swiglu_limit);
 }
 
 extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_verify_down_sm121(
@@ -6285,13 +6316,13 @@ extern "C" __global__ __launch_bounds__(256, 4) void fq15_qtip_apex_tc16_verify_
     float*          __restrict__ down_picks,
     int hidden, int inter)
 {
-    fq15_qtip_apex_tc16_down_impl<3>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter);
+    fq15_qtip_apex_tc16_down_impl<5, false>(lut4096, expert_ptrs, expert_meta, sorted_picks, tile_meta, h_rot, down_picks, hidden, inter);
 }
 
 // ---------------------------------------------------------------------------
-// 7H. Regime 4 (M > 768 Long Prefill): Zero-s_lut APEX TC64 Dual-B (27.6 KB SMEM -> 3 CTAs/SM)
+// 7H. Regime 4 (M > 768 Long Prefill): APEX TC64 Dual-B Tensor-Core (44.0 KB SMEM)
 // ---------------------------------------------------------------------------
-extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_gate_up_sm121(
+extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_gate_up_sm121(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -6312,7 +6343,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_gate_up
 
     extern __shared__ uint8_t smem_apex[];
     const int tid = threadIdx.x;
-    uint16_t* s_A  = (uint16_t*)smem_apex;
+    uint32_t* s_lut = (uint32_t*)smem_apex;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A  = (uint16_t*)(smem_apex + 16384);
     uint16_t* s_B0 = s_A  + 64 * 72;
     uint16_t* s_B1 = s_B0 + 64 * 72;
 
@@ -6372,9 +6405,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_gate_up
             }
         }
         if (tid < 128) {
-            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w1_p, w1_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
+            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w1_p, w1_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
         } else {
-            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w3_p, w3_r, s_B1 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
+            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w3_p, w3_r, s_B1 + r_loc * 72 + (sub << 5), n_base + r_loc, inter, (k64 << 1) + sub, blocks, b_gu);
         }
         __syncthreads();
         #pragma unroll
@@ -6410,7 +6443,7 @@ extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_gate_up
     }
 }
 
-extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_down_sm121(
+extern "C" __global__ __launch_bounds__(256, 2) void fq15_qtip_apex_tc64_down_sm121(
     const uint32_t* __restrict__ lut4096,
     const uint64_t* __restrict__ expert_ptrs,
     const uint2*    __restrict__ expert_meta,
@@ -6428,7 +6461,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_down_sm
 
     extern __shared__ uint8_t smem_apex[];
     const int tid = threadIdx.x;
-    uint16_t* s_A  = (uint16_t*)smem_apex;
+    uint32_t* s_lut = (uint32_t*)smem_apex;
+    for (int i = tid; i < 1024; i += 256) ((uint4*)s_lut)[i] = ((const uint4*)lut4096)[i];
+    uint16_t* s_A  = (uint16_t*)(smem_apex + 16384);
     uint16_t* s_B0 = s_A  + 64 * 72;
     uint16_t* s_B1 = s_B0 + 64 * 72;
 
@@ -6477,9 +6512,9 @@ extern "C" __global__ __launch_bounds__(256, 3) void fq15_qtip_apex_tc64_down_sm
             }
         }
         if (tid < 128) {
-            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w2_p, w2_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc,      hidden, (k64 << 1) + sub, i_blocks, b_dn);
+            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w2_p, w2_r, s_B0 + r_loc * 72 + (sub << 5), n_base + r_loc,      hidden, (k64 << 1) + sub, i_blocks, b_dn);
         } else {
-            fq15_qtip_apex_decode_sub32_ldg_to_bf16(lut4096, w2_p, w2_r, s_B1 + r_loc * 72 + (sub << 5), n_base + 64 + r_loc, hidden, (k64 << 1) + sub, i_blocks, b_dn);
+            fq15_qtip_apex_decode_sub32_to_bf16(s_lut, w2_p, w2_r, s_B1 + r_loc * 72 + (sub << 5), n_base + 64 + r_loc, hidden, (k64 << 1) + sub, i_blocks, b_dn);
         }
         __syncthreads();
         #pragma unroll
