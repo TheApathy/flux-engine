@@ -294,22 +294,28 @@ fn dspark_batch_k(batch: usize) -> Option<(usize, bool)> {
     Some((max_k, false))
 }
 
-/// Adaptive verify length `k in 1..=max_k` for a batched DSpark step of `batch` sequences using
-/// each active sequence's decayed per-position conditional acceptance rates `conds`. Calibrated
-/// from GB10 `QTIP-APEX` live timings across `C = 2..=4` and `k = 1..=3`, with periodic probes to
-/// `max_k` every 32 steps so newly-accepted deeper positions are re-measured.
+/// Adaptive verify length `k in 0..=max_k` for a batched DSpark step of `batch` sequences using
+/// each active sequence's decayed per-position conditional acceptance rates `conds`. Returning `0`
+/// falls back cleanly to plain batched `decode_batch` (`M = batch`, zero draft cost) when batch
+/// acceptance is too low to amortize extra MoE expert reads. Calibrated from GB10 `QTIP-APEX`
+/// live wall timings across `C = 2..=4` and `k = 0..=3`, with periodic probes to `max_k` every
+/// 32 steps so newly-accepted deeper positions are re-measured.
 fn choose_batch_adaptive_k(
     batch: usize,
     max_k: usize,
     conds: &[[f64; B]],
     probe_due: bool,
 ) -> usize {
-    if max_k <= 1 || conds.is_empty() || probe_due {
-        return max_k.max(1);
+    if max_k == 0 || conds.is_empty() {
+        return 0;
+    }
+    if probe_due {
+        return max_k;
     }
     let c = batch as f64;
     let draft_ms = 6.5 + 2.3 * c;
-    let (mut best_k, mut best_rate) = (max_k, f64::MIN);
+    let plain_ms = 24.0 + 18.5 * c;
+    let (mut best_k, mut best_rate) = (0usize, 1.0 / plain_ms);
     for k in 1..=max_k {
         let mut expected_sum = 0.0;
         for cond in conds {
@@ -322,7 +328,7 @@ fn choose_batch_adaptive_k(
             expected_sum += exp_b;
         }
         let mean_expected = expected_sum / conds.len() as f64;
-        let verify_ms = 31.0 + 17.5 * c + 8.8 * c * (k as f64);
+        let verify_ms = 31.0 + 17.5 * c + 10.5 * c * (k as f64);
         let rate = mean_expected / (draft_ms + verify_ms);
         if rate > best_rate {
             best_rate = rate;
@@ -1162,6 +1168,14 @@ impl Model for Dsv41Model {
                     conds.push(policy.cond());
                 }
                 let chosen = choose_batch_adaptive_k(batch, max_k, &conds, probe_due);
+                if chosen == 0 {
+                    // Advance step counters so periodic probe steps re-check batched DSpark if
+                    // the batch transitions from low-acceptance prose to structured code/math.
+                    for &sid in &pre_ids {
+                        smap.entry(sid).or_default().steps += 1;
+                    }
+                    return Ok(None);
+                }
                 for &sid in &pre_ids {
                     if let Some((_, last)) = smap.entry(sid).or_default().adapt.as_mut() {
                         *last = chosen;
@@ -1707,13 +1721,16 @@ mod tests {
 
     #[test]
     fn batch_adaptive_k_tracks_acceptance_regime() {
-        let prose = [[0.62, 0.50, 0.45, 0.40, 0.35]; 4];
-        assert_eq!(choose_batch_adaptive_k(4, 3, &prose, false), 1);
+        let low_prose = [[0.50, 0.45, 0.40, 0.35, 0.30]; 4];
+        assert_eq!(choose_batch_adaptive_k(4, 3, &low_prose, false), 0);
+
+        let mid_prose = [[0.72, 0.50, 0.45, 0.40, 0.35]; 4];
+        assert_eq!(choose_batch_adaptive_k(4, 3, &mid_prose, false), 1);
 
         let code = [[0.90, 0.88, 0.85, 0.80, 0.75]; 4];
         assert_eq!(choose_batch_adaptive_k(4, 3, &code, false), 3);
 
         // Probe step always verifies full max_k so deeper draft positions are re-measured.
-        assert_eq!(choose_batch_adaptive_k(4, 3, &prose, true), 3);
+        assert_eq!(choose_batch_adaptive_k(4, 3, &low_prose, true), 3);
     }
 }
