@@ -34,7 +34,7 @@
 
 #define MTP_E 128
 #define MTP_K 3
-#define MTP_MAXT 8
+#define MTP_MAXT 32
 #define MTP_MAXR 8
 #define MTP_GI (2 + MTP_MAXR)
 #define MTP_WARPS 8

@@ -605,6 +605,7 @@ pub struct Fq15RoutedMoe {
     format: Fq15Format,
     graph_compatible: bool,
     router_bf16: KernelHandle,
+    router_bf16_batch: Option<KernelHandle>,
     router_f32: KernelHandle,
     route_topk: KernelHandle,
     fwht_bf16: KernelHandle,
@@ -872,6 +873,9 @@ impl Fq15RoutedMoe {
 
         let gpu: &dyn GpuBackend = shared.as_ref();
         let router_bf16 = gpu.kernel(DECODE_MODULE, "dsv41_router_logits_decode_bf16w")?;
+        let router_bf16_batch = gpu
+            .kernel(DECODE_MODULE, "dsv41_router_logits_batch_bf16w")
+            .ok();
         let router_f32 = gpu.kernel(DECODE_MODULE, "dsv41_router_logits_decode")?;
         let route_topk = gpu.kernel(COMBINE_MODULE, ROUTE_TOPK_FN)?;
         let fwht_bf16 = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_fwht128_bf16_batched_sm121")?;
@@ -1596,6 +1600,7 @@ impl Fq15RoutedMoe {
             format,
             graph_compatible,
             router_bf16,
+            router_bf16_batch,
             router_f32,
             route_topk,
             fwht_bf16,
@@ -1697,11 +1702,14 @@ impl Fq15RoutedMoe {
             .context("missing QtipApexKernels for QtipApex")?;
         let n_picks = t * TOP_K;
         if t == 1 {
-            // Regime 1 (M=1 decode): APEX V2 half-warp + 16 KB LUT4096 (26.6 KB / 21.0 KB SMEM).
+            // Regime 1 (M=1 decode): APEX V2 half-warp + __ldg(LUT4096) + swiz16 SMEM
+            // (10.2 KB / 5.1 KB SMEM -> 6 CTAs/SM, ~239 GB/s on GB10).
+            let hidden_smem = ((self.hidden >> 1).div_ceil(256) * 256 * 4) as u32;
+            let inter_smem = ((self.inter >> 1).div_ceil(256) * 256 * 4) as u32;
             KernelLaunch::new(gpu, ak.gate_up_v2)
                 .grid([(self.inter as u32).div_ceil(16), n_picks as u32, 1])
                 .block([256, 1, 1])
-                .shared_mem((16384 + self.hidden * 2) as u32)
+                .shared_mem(hidden_smem)
                 .arg_ptr(qt.lut4096_dev)
                 .arg_ptr(expert_ptrs)
                 .arg_ptr(expert_meta)
@@ -1721,7 +1729,7 @@ impl Fq15RoutedMoe {
             KernelLaunch::new(gpu, ak.down_v2)
                 .grid([(self.hidden as u32).div_ceil(16), t as u32, 1])
                 .block([256, 1, 1])
-                .shared_mem((16384 + self.inter * 2) as u32)
+                .shared_mem(inter_smem)
                 .arg_ptr(qt.lut4096_dev)
                 .arg_ptr(expert_ptrs)
                 .arg_ptr(expert_meta)
@@ -1735,10 +1743,10 @@ impl Fq15RoutedMoe {
                 .arg_i32(staged_mode)
                 .launch(ops.stream)?;
         } else if t <= 16 {
-            // Regime 2 (M=2..16 DSpark verify): APEX V2-Verify deduplicated per-expert
-            // (24.2 KB / 24.1 KB SMEM -> 3-4 CTAs/SM, reads weights ONCE per expert tile).
+            // Regime 2 (M=2..16 DSpark verify & batched decode): zero-spill APEX V2-Verify
+            // (20,480 B SMEM -> 4 CTAs/SM, __ldg(LUT4096), swiz16, 0 stack frame).
             let max_tiles = (n_picks.min(ROUTER_EXPERTS) + (n_picks / 16)) as u32;
-            const APEX_VERIFY_SMEM: u32 = 16384 + 16 * 128 * 4;
+            const APEX_VERIFY_SMEM: u32 = 20_480;
             KernelLaunch::new(gpu, qt.build_tiles_16)
                 .grid([1, 1, 1])
                 .block([384, 1, 1])
@@ -2061,17 +2069,30 @@ impl V41RoutedMoe for Fq15RoutedMoe {
         let ld = &self.layers[layer];
 
         // 1. Router logits + Top-6 selection (`image_dev` pre-zeroed -> graph-capture safe)
-        let (r_kernel, r_w) = match router.gate_w_bf16 {
-            Some(b) => (self.router_bf16, b),
-            None => (self.router_f32, router.gate_w),
-        };
-        KernelLaunch::new(gpu, r_kernel)
-            .grid([(ROUTER_EXPERTS as u32).div_ceil(ROUTER_WARPS), t as u32, 1])
-            .block([32 * ROUTER_WARPS, 1, 1])
-            .arg_ptr(y)
-            .arg_ptr(r_w)
-            .arg_ptr(self.logits_dev)
-            .launch(ops.stream)?;
+        if let (Some(b), Some(rb)) = (router.gate_w_bf16, self.router_bf16_batch)
+            && (2..=16).contains(&t)
+        {
+            KernelLaunch::new(gpu, rb)
+                .grid([(ROUTER_EXPERTS as u32).div_ceil(ROUTER_WARPS), 1, 1])
+                .block([32 * ROUTER_WARPS, 1, 1])
+                .arg_ptr(y)
+                .arg_ptr(b)
+                .arg_ptr(self.logits_dev)
+                .arg_i32(t as i32)
+                .launch(ops.stream)?;
+        } else {
+            let (r_kernel, r_w) = match router.gate_w_bf16 {
+                Some(b) => (self.router_bf16, b),
+                None => (self.router_f32, router.gate_w),
+            };
+            KernelLaunch::new(gpu, r_kernel)
+                .grid([(ROUTER_EXPERTS as u32).div_ceil(ROUTER_WARPS), t as u32, 1])
+                .block([32 * ROUTER_WARPS, 1, 1])
+                .arg_ptr(y)
+                .arg_ptr(r_w)
+                .arg_ptr(self.logits_dev)
+                .launch(ops.stream)?;
+        }
 
         KernelLaunch::new(gpu, self.route_topk)
             .block([128, 1, 1])

@@ -108,10 +108,12 @@ impl SharedExpert {
         dims: &V41Dims,
         wscratch: DevicePtr,
     ) -> Result<()> {
-        let n = t * dims.moe_inter;
-        ops.linear_fp8_tiled(y, &self.w1, wscratch, s.gate, t)?;
-        ops.linear_fp8_tiled(y, &self.w3, wscratch, s.up, t)?;
-        ops.swiglu(s.gate, s.up, s.act, n, dims.swiglu_limit)?;
+        if !ops.nvfp4_shared_swiglu(y, &self.w1, &self.w3, s.act, t, dims.swiglu_limit)? {
+            let n = t * dims.moe_inter;
+            ops.linear_fp8_tiled(y, &self.w1, wscratch, s.gate, t)?;
+            ops.linear_fp8_tiled(y, &self.w3, wscratch, s.up, t)?;
+            ops.swiglu(s.gate, s.up, s.act, n, dims.swiglu_limit)?;
+        }
         ops.linear_fp8_tiled(s.act, &self.w2, wscratch, out, t)
     }
 }

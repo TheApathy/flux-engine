@@ -468,3 +468,61 @@ extern "C" __global__ void __launch_bounds__(32 * DEC_WARPS) dsv41_router_logits
     const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ gate_w, float* __restrict__ logits) {
     dec_router<true>(y, gate_w, logits);
 }
+
+// Batched router logits (`2 <= T <= 16`): reads `gate_w[e, :]` ONCE per 8-token strip instead of
+// T separate times, preserving the exact lane->element mapping and __fadd_rn/__fmul_rn order of
+// `dsv41_router_logits_decode_bf16w` (100% bit-identical per token).
+// Grid (384 / DEC_WARPS, 1), Block (32 * DEC_WARPS).
+extern "C" __global__ void __launch_bounds__(32 * DEC_WARPS) dsv41_router_logits_batch_bf16w(
+    const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ gate_w,
+    float* __restrict__ logits, const int T) {
+    constexpr int K = 5120;
+    const int warp = threadIdx.x >> 5, L = threadIdx.x & 31;
+    const int e = blockIdx.x * DEC_WARPS + warp;
+    if (e >= DEC_EXPERTS) return;
+    const uint2* w_ptr = reinterpret_cast<const uint2*>(gate_w + (size_t)e * K);
+    for (int t0 = 0; t0 < T; t0 += 8) {
+        const int tb = (T - t0 > 8) ? 8 : (T - t0);
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        const uint2* x0 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + 0) * K);
+        const uint2* x1 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + (tb > 1 ? 1 : 0)) * K);
+        const uint2* x2 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + (tb > 2 ? 2 : 0)) * K);
+        const uint2* x3 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + (tb > 3 ? 3 : 0)) * K);
+        const uint2* x4 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + (tb > 4 ? 4 : 0)) * K);
+        const uint2* x5 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + (tb > 5 ? 5 : 0)) * K);
+        const uint2* x6 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + (tb > 6 ? 6 : 0)) * K);
+        const uint2* x7 = reinterpret_cast<const uint2*>(y + (size_t)(t0 + (tb > 7 ? 7 : 0)) * K);
+#pragma unroll 4
+        for (int i = L; i < K / 4; i += 32) {
+            const uint2 wb = __ldg(w_ptr + i);
+            const float w0 = __uint_as_float(wb.x << 16);
+            const float w1 = __uint_as_float(wb.x & 0xffff0000u);
+            const float w2 = __uint_as_float(wb.y << 16);
+            const float w3 = __uint_as_float(wb.y & 0xffff0000u);
+            auto mac = [&](float& a, const uint2* xp) {
+                const uint2 xv = __ldg(xp + i);
+                a = __fadd_rn(a, __fmul_rn(w0, __uint_as_float(xv.x << 16)));
+                a = __fadd_rn(a, __fmul_rn(w1, __uint_as_float(xv.x & 0xffff0000u)));
+                a = __fadd_rn(a, __fmul_rn(w2, __uint_as_float(xv.y << 16)));
+                a = __fadd_rn(a, __fmul_rn(w3, __uint_as_float(xv.y & 0xffff0000u)));
+            };
+            mac(a0, x0);
+            if (tb > 1) mac(a1, x1);
+            if (tb > 2) mac(a2, x2);
+            if (tb > 3) mac(a3, x3);
+            if (tb > 4) mac(a4, x4);
+            if (tb > 5) mac(a5, x5);
+            if (tb > 6) mac(a6, x6);
+            if (tb > 7) mac(a7, x7);
+        }
+        a0 = dec_warp_sum(a0); if (L == 0) logits[(t0 + 0) * DEC_EXPERTS + e] = a0;
+        if (tb > 1) { a1 = dec_warp_sum(a1); if (L == 0) logits[(t0 + 1) * DEC_EXPERTS + e] = a1; }
+        if (tb > 2) { a2 = dec_warp_sum(a2); if (L == 0) logits[(t0 + 2) * DEC_EXPERTS + e] = a2; }
+        if (tb > 3) { a3 = dec_warp_sum(a3); if (L == 0) logits[(t0 + 3) * DEC_EXPERTS + e] = a3; }
+        if (tb > 4) { a4 = dec_warp_sum(a4); if (L == 0) logits[(t0 + 4) * DEC_EXPERTS + e] = a4; }
+        if (tb > 5) { a5 = dec_warp_sum(a5); if (L == 0) logits[(t0 + 5) * DEC_EXPERTS + e] = a5; }
+        if (tb > 6) { a6 = dec_warp_sum(a6); if (L == 0) logits[(t0 + 6) * DEC_EXPERTS + e] = a6; }
+        if (tb > 7) { a7 = dec_warp_sum(a7); if (L == 0) logits[(t0 + 7) * DEC_EXPERTS + e] = a7; }
+    }
+}

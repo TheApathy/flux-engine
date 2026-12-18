@@ -51,6 +51,21 @@ fn fail_step(
     );
 }
 
+fn fail_batch_step(
+    model: &dyn Model,
+    active: &mut Vec<ActiveSeq>,
+    cache_on_finish: &mut Vec<bool>,
+    stage: &str,
+    error: anyhow::Error,
+) {
+    tracing::error!("internal DSpark batch {stage}: {error:#}");
+    let msg = format!("internal DSpark batch {stage}: {error:#}");
+    for mut a in active.drain(..) {
+        send_error(model, &mut a, &msg);
+    }
+    cache_on_finish.clear();
+}
+
 /// Execute one exact-greedy internal speculative step.
 ///
 /// `Ok(None)` from `spec_verify` is the sole fallback edge: it means the
@@ -154,6 +169,150 @@ pub(super) fn step_internal_spec(
     let logits = model
         .logits_buffer_ptr()
         .offset(accepted * model.vocab_size() * 2);
+    process_decode_logits(
+        model,
+        active,
+        logits,
+        t0,
+        think_end_token,
+        think_start_token,
+        code_fence_token,
+        tool_call_start_token,
+        tool_call_end_token,
+        reflection_suppress_ids,
+        adaptive_sampling,
+        honor_eos_inside_thinking(),
+    );
+    if active.is_empty() {
+        cache_on_finish.clear();
+    }
+}
+
+/// Execute one batched exact-greedy internal speculative step across `C >= 2` sequences.
+///
+/// `Ok(None)` from `spec_verify_batch` is the sole fallback edge: no sequence was mutated, so
+/// delegating to `step_decode_only` is lossless. Every error terminates and frees the batch.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn step_internal_spec_batch(
+    model: &dyn Model,
+    active: &mut Vec<ActiveSeq>,
+    cache_on_finish: &mut Vec<bool>,
+    think_end_token: Option<u32>,
+    think_start_token: Option<u32>,
+    code_fence_token: Option<u32>,
+    tool_call_start_token: Option<u32>,
+    tool_call_end_token: Option<u32>,
+    reflection_suppress_ids: &[u32],
+    adaptive_sampling: bool,
+) {
+    let n = active.len();
+    debug_assert!(n >= 2);
+    debug_assert_eq!(n, cache_on_finish.len());
+    let t0 = std::time::Instant::now();
+    let tokens: Vec<u32> = active.iter().map(|a| a.last_token).collect();
+
+    let frames = {
+        let mut seq_refs: Vec<&mut spark_model::traits::SequenceState> =
+            active.iter_mut().map(|a| &mut a.seq).collect();
+        match model.spec_verify_batch(&tokens, &mut seq_refs, 0) {
+            Ok(Some(frames)) => frames,
+            Ok(None) => {
+                step_decode_only(
+                    model,
+                    active,
+                    cache_on_finish,
+                    think_end_token,
+                    think_start_token,
+                    code_fence_token,
+                    tool_call_start_token,
+                    tool_call_end_token,
+                    reflection_suppress_ids,
+                    adaptive_sampling,
+                );
+                return;
+            }
+            Err(error) => return fail_batch_step(model, active, cache_on_finish, "verify", error),
+        }
+    };
+
+    if frames.len() != n {
+        return fail_batch_step(
+            model,
+            active,
+            cache_on_finish,
+            "verify contract",
+            anyhow::anyhow!("{} frames for {} active sequences", frames.len(), n),
+        );
+    }
+
+    let mut accepted = Vec::with_capacity(n);
+    for (i, (drafts, target_argmax)) in frames.iter().enumerate() {
+        if target_argmax.len() != drafts.len() + 1 {
+            return fail_batch_step(
+                model,
+                active,
+                cache_on_finish,
+                "verify contract",
+                anyhow::anyhow!(
+                    "seq {i}: {} target rows for {} drafts (expected {})",
+                    target_argmax.len(),
+                    drafts.len(),
+                    drafts.len() + 1
+                ),
+            );
+        }
+        let a = &active[i];
+        let structural = |token: u32| {
+            a.eos_tokens.contains(&token)
+                || [
+                    think_end_token,
+                    think_start_token,
+                    tool_call_start_token,
+                    tool_call_end_token,
+                    im_start_hard_stop(),
+                ]
+                .contains(&Some(token))
+        };
+        // Reserve at least 1 token of output room for the bonus token processed by
+        // `process_decode_logits` so every sequence completes cleanly with exact token parity.
+        let output_room = a
+            .max_output_tokens
+            .saturating_sub(a.output_tokens.len())
+            .min(a.remaining);
+        let max_drafts = output_room.saturating_sub(1);
+        let acc = drafts
+            .iter()
+            .zip(target_argmax)
+            .take(max_drafts)
+            .take_while(|(draft, target)| draft == target && !structural(**draft))
+            .count();
+        accepted.push(acc);
+    }
+
+    let logits = {
+        let mut seq_refs: Vec<&mut spark_model::traits::SequenceState> =
+            active.iter_mut().map(|a| &mut a.seq).collect();
+        match model.spec_commit_batch(&mut seq_refs, &accepted, 0) {
+            Ok(ptr) => ptr,
+            Err(error) => return fail_batch_step(model, active, cache_on_finish, "commit", error),
+        }
+    };
+
+    for (i, a) in active.iter_mut().enumerate() {
+        for &token in &frames[i].0[..accepted[i]] {
+            emit_token(a, token, None);
+            if a.finished {
+                cache_on_finish[i] = false;
+                break;
+            }
+            a.last_token = token;
+        }
+    }
+
+    if active.iter().all(|a| a.finished) {
+        return;
+    }
+
     process_decode_logits(
         model,
         active,

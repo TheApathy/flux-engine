@@ -33,7 +33,7 @@ use super::fwd::{
     BlockControl, SharedExpert, Tap, V41AttentionBlock, V41BlockWeights, V41RoutedMoe, block,
 };
 use super::mtp::{DSPARK_BLOCK, DSPARK_NOISE_TOKEN, DSPARK_TARGET_LAYERS};
-use super::mtp_moe_decode::{MTP_LAYER0, MtpMoeDecode};
+use super::mtp_moe_decode::{MTP_LAYER0, MTP_MAX_T, MtpMoeDecode};
 use super::ops::{
     MM_TILE, Ops, bytemuck_i32, bytemuck_u32, decode_pass, set_decode_pass, tiled_rows,
 };
@@ -43,13 +43,23 @@ pub const DSPARK_MODULE: &str = "dspark_decode";
 /// Draft rows (= drafts per step) and verify rows.
 pub const B: usize = DSPARK_BLOCK;
 pub const T_VERIFY: usize = B + 1;
+/// Maximum concurrent sequences supported in a single batched DSpark step (`C * B <= MTP_MAX_T = 32`
+/// and `C * (k + 1) <= MM_TILE = 16`).
+pub const MAX_BATCH_DSPARK: usize = 6;
 /// Largest seed pass (the prefill replay tail).
 const MAX_SEED_ROWS: usize = WINDOW;
+
+fn phases_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSV41_DSPARK_PHASES").as_deref() == Ok("1"))
+}
 
 struct Kernels {
     attn: KernelHandle,
     markov: KernelHandle,
+    markov_batch: KernelHandle,
     argmax_f32: KernelHandle,
+    argmax_f32_batch: KernelHandle,
     sample_softmax: KernelHandle,
     argmax_rows: KernelHandle,
     accept: KernelHandle,
@@ -83,18 +93,23 @@ pub struct Dspark {
     /// Per-sequence drafter window rings keyed by `V41Seq::id`, allocated on demand so `C > 1`
     /// decode keeps every sequence's drafter ring warm for instant `C = 1` DSpark resumption.
     slot_rings: std::collections::HashMap<u64, DsparkSlot>,
-    /// Draft kvs `[MM_TILE, 512]` bf16 (the attention's "compressed" keys, NC = B).
+    /// Draft kvs `[MTP_MAX_T, 512]` bf16 (the attention's "compressed" keys, NC = B per sequence).
     kv: DevicePtr,
     /// `[B, B]` i64: every draft row sees all B draft kvs (non-causal, as the reference).
     cidx: DevicePtr,
-    /// `[B, 128]` i32 window positions (the same main window for every draft row).
+    /// `[MTP_MAX_T, 128]` i32 window positions (`B` rows per sequence in single or batched draft).
     wpos: DevicePtr,
     /// Seed positions `[MAX_SEED_ROWS]` i32, and the seed stages.
     seed_pos: DevicePtr,
     main_x: DevicePtr,
     seed_kv: DevicePtr,
-    /// bf16 `[MM_TILE, V]` draft logits; fp32 `[V]` Markov-biased row; u32 ids[0..=B]
-    /// (ids[0] = the input token, ids[1..] = drafts); u32 verify argmaxes; u32 accept result.
+    /// Compacted `[MM_TILE, d]` bf16 hidden states for batched draft LM head (`C * k <= 16`).
+    batch_x_head: DevicePtr,
+    /// Compacted `[MM_TILE, 3 * d]` bf16 accepted seed rows for batched DSpark ring seeding.
+    batch_seed_tmp: DevicePtr,
+    /// bf16 `[MM_TILE, V]` draft logits; fp32 `[MAX_BATCH_DSPARK, V]` Markov-biased rows;
+    /// u32 ids (single: `0..=B`, batch: `C * (k + 1)`); u32 verify argmaxes `[MM_TILE]`;
+    /// u32 accept result.
     draft_logits: DevicePtr,
     lg: DevicePtr,
     ids: DevicePtr,
@@ -108,6 +123,10 @@ pub struct Dspark {
     sampling: std::sync::Mutex<Option<(f32, [f32; B])>>,
     /// Per-step wall ms (draft, verify+accept, commit) when `DSV41_DSPARK_PHASES=1`.
     pub phase_ms: std::sync::Mutex<Vec<[f64; 3]>>,
+    /// Timestamps `(t0, t1, t2)` of the in-flight `propose_verify` / `propose_verify_batch`
+    /// when `DSV41_DSPARK_PHASES=1`, finalized by `commit` / `commit_batch`.
+    phase_pending:
+        std::sync::Mutex<Option<(std::time::Instant, std::time::Instant, std::time::Instant)>>,
     _allocs: DeviceAllocs,
 }
 
@@ -151,7 +170,9 @@ impl Dspark {
         let k = Kernels {
             attn: k(ATTN_MODULE, "dsv41_sparse_attn_w32")?,
             markov: k(DSPARK_MODULE, "dsv41_markov_bias")?,
+            markov_batch: k(DSPARK_MODULE, "dsv41_markov_bias_batch")?,
             argmax_f32: k(DSPARK_MODULE, "dsv41_argmax_f32")?,
+            argmax_f32_batch: k(DSPARK_MODULE, "dsv41_argmax_f32_batch")?,
             sample_softmax: k(DSPARK_MODULE, "dsv41_sample_softmax")?,
             argmax_rows: k(DSPARK_MODULE, "dsv41_argmax_rows_bf16")?,
             accept: k(DSPARK_MODULE, "dsv41_dspark_accept")?,
@@ -200,21 +221,24 @@ impl Dspark {
             bw,
             rings,
             slot_rings: std::collections::HashMap::new(),
-            kv: a(MM_TILE * HEAD_DIM * 2)?,
+            kv: a(MTP_MAX_T * HEAD_DIM * 2)?,
             cidx: a(B * B * 8)?,
-            wpos: a(B * WINDOW * 4)?,
+            wpos: a(MTP_MAX_T * WINDOW * 4)?,
             seed_pos: a(MAX_SEED_ROWS * 4)?,
             main_x: a(tiled_rows(MAX_SEED_ROWS) * d * 2)?,
             seed_kv: a(tiled_rows(MAX_SEED_ROWS) * HEAD_DIM * 2)?,
+            batch_x_head: a(MM_TILE * d * 2)?,
+            batch_seed_tmp: a(MM_TILE * SEED_COLS * d * 2)?,
             draft_logits: a(MM_TILE * v * 2)?,
-            lg: a(v * 4)?,
-            ids: a(16 * 4)?,
-            am: a(16 * 4)?,
+            lg: a(MAX_BATCH_DSPARK * v * 4)?,
+            ids: a(64 * 4)?,
+            am: a(MM_TILE * 4)?,
             res: a(32 * 4)?,
             vocab: v,
             q: a(B * v * 4)?,
             sampling: std::sync::Mutex::new(None),
             phase_ms: std::sync::Mutex::new(Vec::new()),
+            phase_pending: std::sync::Mutex::new(None),
             _allocs: DeviceAllocs::unowned(),
         };
         let cidx: Vec<u8> = (0..B)
@@ -417,6 +441,137 @@ impl Dspark {
         Ok(())
     }
 
+    /// Batched multi-sequence seed after `V41Forward::verify_batch`: compacts each sequence `b`'s
+    /// `counts[b]` accepted rows from `fwd.dspark_seed[b * block_len .. b * block_len + counts[b]]`,
+    /// projects `main_proj` + `3 × wkv` ONCE across all `sum(counts) <= MM_TILE` rows, and scatters
+    /// into each sequence's drafter window rings.
+    pub fn seed_batch_multi(
+        &self,
+        ops: &Ops,
+        fwd: &V41Forward,
+        seq_ids: &[u64],
+        starts: &[usize],
+        counts: &[usize],
+        block_len: usize,
+    ) -> Result<()> {
+        let c = seq_ids.len();
+        ensure!(
+            c >= 1 && starts.len() == c && counts.len() == c && block_len >= 1,
+            "DSpark seed_batch_multi: bad lengths c={c} starts={} counts={} block_len={block_len}",
+            starts.len(),
+            counts.len()
+        );
+        let total_rows: usize = counts.iter().sum();
+        ensure!(
+            (1..=MM_TILE).contains(&total_rows),
+            "DSpark seed_batch_multi: total_rows={total_rows} outside 1..={MM_TILE}"
+        );
+        let w = fwd.dspark.as_ref().context("DSpark weights")?;
+        let seed = fwd.dspark_seed.context("DSpark seed buffer")?;
+        let (d, eps, gpu) = (fwd.dims.hidden, fwd.dims.norm_eps, ops.gpu);
+        let seed_row_bytes = SEED_COLS * d * 2;
+        let mut pos = Vec::with_capacity(total_rows);
+        let mut dst_row = 0usize;
+        for b in 0..c {
+            let cnt = counts[b];
+            ensure!(
+                cnt <= block_len,
+                "DSpark seed_batch_multi: seq {} count {cnt} > block_len {block_len}",
+                seq_ids[b]
+            );
+            let end = starts[b].saturating_add(cnt);
+            ensure!(
+                end <= fwd.freqs_w.positions,
+                "DSpark seed_batch_multi: position {end} past RoPE table ({})",
+                fwd.freqs_w.positions
+            );
+            if cnt > 0 {
+                gpu.copy_d2d_async(
+                    seed.offset(b * block_len * seed_row_bytes),
+                    self.batch_seed_tmp.offset(dst_row * seed_row_bytes),
+                    cnt * seed_row_bytes,
+                    ops.stream,
+                )?;
+                for j in 0..cnt {
+                    pos.push(i32::try_from(starts[b] + j)?);
+                }
+                dst_row += cnt;
+            }
+        }
+        let wscratch = fwd.scratch.wscratch;
+        let wscratch_bytes = fwd.scratch.wscratch_bytes;
+        gpu.copy_h2d_async(bytemuck_i32(&pos), self.seed_pos, ops.stream)?;
+        ops.linear_fp8_tiled_capped(
+            self.batch_seed_tmp,
+            &w.head.main_proj,
+            wscratch,
+            wscratch_bytes,
+            self.main_x,
+            total_rows,
+        )?;
+        ops.rmsnorm(
+            self.main_x,
+            w.head.main_norm,
+            self.main_x,
+            total_rows,
+            d,
+            eps,
+        )?;
+        let row = HEAD_DIM * 2;
+        for (blk_i, blk) in w.blocks.iter().enumerate() {
+            ops.linear_fp8_tiled(
+                self.main_x,
+                &blk.attn.wkv,
+                wscratch,
+                self.seed_kv,
+                total_rows,
+            )?;
+            ops.rmsnorm(
+                self.seed_kv,
+                blk.attn.kv_norm,
+                self.seed_kv,
+                total_rows,
+                HEAD_DIM,
+                eps,
+            )?;
+            ops.rope_tail(
+                self.seed_kv,
+                self.seed_pos,
+                &fwd.freqs_w,
+                total_rows,
+                1,
+                HEAD_DIM,
+                false,
+            )?;
+            let mut src_row = 0usize;
+            for b in 0..c {
+                let cnt = counts[b];
+                if cnt == 0 {
+                    continue;
+                }
+                let ring = self.rings_for(seq_ids[b])[blk_i];
+                let first = starts[b] % RING;
+                let n1 = cnt.min(RING - first);
+                gpu.copy_d2d_async(
+                    self.seed_kv.offset(src_row * row),
+                    ring.offset(first * row),
+                    n1 * row,
+                    ops.stream,
+                )?;
+                if n1 < cnt {
+                    gpu.copy_d2d_async(
+                        self.seed_kv.offset((src_row + n1) * row),
+                        ring,
+                        (cnt - n1) * row,
+                        ops.stream,
+                    )?;
+                }
+                src_row += cnt;
+            }
+        }
+        Ok(())
+    }
+
     /// SAMPLED drafts for the next [`Self::draft`] only: d_i ~ q_i = softmax(markov_logits_i / T)
     /// (matching the external Python reference `dspark_draft` at temperature > 0: no top_p on q),
     /// using `uniforms[i]` (the caller's request RNG) for draft i. The q rows are kept at
@@ -570,6 +725,180 @@ impl Dspark {
             .collect())
     }
 
+    /// Batched greedy DSpark draft for `C` (`2..=MAX_BATCH_DSPARK`) concurrent sequences, producing
+    /// `k` drafts per sequence (`C * k <= MM_TILE`, `C * B <= MTP_MAX_T`). Runs the 3 MTP blocks
+    /// ONCE across all `C * B` rows (preserving exact `B = 5` non-causal drafter context per
+    /// sequence), compacts the `C * k` active hidden rows for ONE single-pass FP8 LM head call,
+    /// and executes `k` batched Markov-bias + argmax steps reading `markov_head` ONCE per step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draft_batch(
+        &self,
+        ops: &Ops,
+        fwd: &V41Forward,
+        seq_ids: &[u64],
+        toks: &[u32],
+        pos_list: &[usize],
+        k: usize,
+        tap: &Tap,
+    ) -> Result<Vec<Vec<u32>>> {
+        let c = seq_ids.len();
+        ensure!(
+            (2..=MAX_BATCH_DSPARK).contains(&c)
+                && toks.len() == c
+                && pos_list.len() == c
+                && (1..=B).contains(&k)
+                && c * k <= MM_TILE
+                && c * B <= MTP_MAX_T,
+            "DSpark draft_batch: bad shape c={c} toks={} pos={} k={k}",
+            toks.len(),
+            pos_list.len()
+        );
+        let w = fwd.dspark.as_ref().context("DSpark weights")?;
+        let (gpu, d, v) = (ops.gpu, fwd.dims.hidden, self.vocab);
+        let s = &fwd.scratch;
+        let total_draft = c * B;
+
+        let mut embed_ids = Vec::with_capacity(total_draft);
+        let mut init_ids = vec![0u32; c * (k + 1)];
+        let mut wpos = Vec::with_capacity(total_draft * WINDOW);
+        let mut qpos = Vec::with_capacity(total_draft);
+        for b in 0..c {
+            let pos = pos_list[b];
+            ensure!(pos >= 1, "DSpark draft_batch: seq {} pos=0", seq_ids[b]);
+            let end = pos.saturating_add(B);
+            ensure!(
+                end <= fwd.freqs_w.positions,
+                "DSpark draft_batch: seq {} position {end} past RoPE table ({})",
+                seq_ids[b],
+                fwd.freqs_w.positions
+            );
+            embed_ids.push(toks[b]);
+            embed_ids.extend(std::iter::repeat_n(DSPARK_NOISE_TOKEN, B - 1));
+            init_ids[b * (k + 1)] = toks[b];
+            let main_last = pos as i64 - 1;
+            let row: Vec<i32> = (0..WINDOW as i64)
+                .map(|j| main_last - (WINDOW as i64 - 1) + j)
+                .map(|p| if p >= 0 { p as i32 } else { -1 })
+                .collect();
+            for _ in 0..B {
+                wpos.extend_from_slice(&row);
+            }
+            for i in 0..B {
+                qpos.push(i32::try_from(pos + i)?);
+            }
+        }
+
+        gpu.copy_h2d_async(bytemuck_u32(&embed_ids), fwd.ids_dev, ops.stream)?;
+        gpu.copy_h2d_async(bytemuck_u32(&init_ids), self.ids, ops.stream)?;
+        gpu.copy_h2d_async(bytemuck_i32(&wpos), self.wpos, ops.stream)?;
+        gpu.copy_h2d_async(bytemuck_i32(&qpos), fwd.attn_scratch.pos, ops.stream)?;
+        ops.embed_maybe_fp8(fwd.embed, fwd.embed_fp8, fwd.ids_dev, s.x, total_draft, d)?;
+        ops.hc_expand(s.x, s.h, s.pre_mix, total_draft, d)?;
+
+        struct DecodePassGuard(bool);
+        impl Drop for DecodePassGuard {
+            fn drop(&mut self) {
+                set_decode_pass(self.0);
+            }
+        }
+        {
+            let _decode_guard = DecodePassGuard(decode_pass());
+            set_decode_pass(true);
+            let mut blk_rings = Vec::with_capacity(c);
+            for (blk_i, bw) in self.bw.iter().enumerate() {
+                blk_rings.clear();
+                for &sid in seq_ids {
+                    blk_rings.push(self.rings_for(sid)[blk_i]);
+                }
+                let attn = BatchDraftAttention {
+                    ds: self,
+                    fwd,
+                    rings: &blk_rings,
+                    blk: &w.blocks[blk_i],
+                };
+                block(
+                    ops,
+                    bw,
+                    &fwd.dims,
+                    s,
+                    total_draft,
+                    0,
+                    &attn,
+                    &self.moe as &dyn V41RoutedMoe,
+                    tap,
+                    BlockControl::None,
+                )?;
+            }
+        }
+
+        ops.hc_pre(s.h, s.pre_mix, s.x, total_draft, d)?;
+        ops.rmsnorm(s.x, w.head.norm, s.x, total_draft, d, fwd.dims.norm_eps)?;
+        // Compact only the `C * k` needed draft hidden rows into `batch_x_head` so `linear_head`
+        // runs ONCE across the whole batch via `fp8_head_tc_m16`.
+        let hidden_row_bytes = d * 2;
+        for b in 0..c {
+            gpu.copy_d2d_async(
+                s.x.offset(b * B * hidden_row_bytes),
+                self.batch_x_head.offset(b * k * hidden_row_bytes),
+                k * hidden_row_bytes,
+                ops.stream,
+            )?;
+        }
+        ops.linear_head(
+            self.batch_x_head,
+            fwd.head,
+            fwd.head_fp8,
+            self.draft_logits,
+            c * k,
+            v,
+            d,
+        )?;
+
+        for step_i in 0..k {
+            KernelLaunch::new(gpu, self.k.markov_batch)
+                .grid([(v as u32).div_ceil(8), 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(self.draft_logits)
+                .arg_ptr(w.head.markov_embed)
+                .arg_ptr(w.head.markov_head)
+                .arg_ptr(self.ids)
+                .arg_i32(step_i as i32)
+                .arg_ptr(self.lg)
+                .arg_i32(c as i32)
+                .arg_i32(k as i32)
+                .arg_u32(v as u32)
+                .launch(ops.stream)?;
+            KernelLaunch::new(gpu, self.k.argmax_f32_batch)
+                .grid([c as u32, 1, 1])
+                .block([1024, 1, 1])
+                .arg_ptr(self.lg)
+                .arg_u32(v as u32)
+                .arg_ptr(self.ids)
+                .arg_i32(k as i32)
+                .arg_i32(step_i as i32)
+                .launch(ops.stream)?;
+        }
+        gpu.synchronize(ops.stream)?;
+        let mut raw = vec![0u8; c * (k + 1) * 4];
+        gpu.copy_d2h(self.ids, &mut raw)?;
+        let mut out = Vec::with_capacity(c);
+        for b in 0..c {
+            let base = b * (k + 1);
+            let mut d_b = Vec::with_capacity(k);
+            for j in 0..k {
+                let off = (base + 1 + j) * 4;
+                d_b.push(u32::from_le_bytes([
+                    raw[off],
+                    raw[off + 1],
+                    raw[off + 2],
+                    raw[off + 3],
+                ]));
+            }
+            out.push(d_b);
+        }
+        Ok(out)
+    }
+
     /// Greedy accept over the verify logits `[k + 1, V]` bf16 against the first `k` drafts in
     /// ids[1..]. Returns (a, argmax per verify row). One readback.
     pub fn accept(&self, ops: &Ops, logits: DevicePtr, k: usize) -> Result<(usize, Vec<u32>)> {
@@ -624,13 +953,19 @@ impl Dspark {
             "DSpark propose_verify over {k} drafts"
         );
         let pos = seq.len;
+        let t0 = std::time::Instant::now();
         let mut drafts = self.draft_for(ops, fwd, seq.id, tok, pos, tap)?;
+        let t1 = std::time::Instant::now();
         drafts.truncate(k);
         let mut block_ids = Vec::with_capacity(k + 1);
         block_ids.push(tok);
         block_ids.extend_from_slice(&drafts);
         fwd.verify(ops, seq, &block_ids, hook, core, main_moe, tap, logits)?;
         let (a, am) = self.accept(ops, logits, k)?;
+        if phases_enabled() {
+            *self.phase_pending.lock().expect("phase poisoned") =
+                Some((t0, t1, std::time::Instant::now()));
+        }
         Ok((drafts, a, am))
     }
 
@@ -647,7 +982,138 @@ impl Dspark {
     ) -> Result<()> {
         ensure!(accepted <= B, "DSpark commit: {accepted} > {B} drafts");
         fwd.rollback(ops, seq, pos + accepted + 1, hook)?;
-        self.seed_for(ops, fwd, seq.id, accepted + 1, pos)
+        self.seed_for(ops, fwd, seq.id, accepted + 1, pos)?;
+        if phases_enabled()
+            && let Some((t0, t1, t2)) = self.phase_pending.lock().expect("phase poisoned").take()
+        {
+            ops.gpu.synchronize(ops.stream)?;
+            let t3 = std::time::Instant::now();
+            let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
+            self.phase_ms.lock().expect("phase poisoned").push([
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Batched greedy propose + verify across `C` (`2..=MAX_BATCH_DSPARK`) sequences, verifying `k`
+    /// drafts per sequence (`C * (k + 1) <= MM_TILE`). Returns per-sequence `(drafts[0..k],
+    /// target_argmax[0..=k])`; verify logits `[C * (k + 1), vocab]` live in `logits`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn propose_verify_batch(
+        &self,
+        ops: &Ops,
+        fwd: &V41Forward,
+        seqs: &mut [&mut V41Seq],
+        toks: &[u32],
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        main_moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+        k: usize,
+    ) -> Result<Vec<(Vec<u32>, Vec<u32>)>> {
+        let c = seqs.len();
+        let block_len = k + 1;
+        let total_t = c * block_len;
+        ensure!(
+            (2..=MAX_BATCH_DSPARK).contains(&c)
+                && toks.len() == c
+                && (1..=B).contains(&k)
+                && total_t <= MM_TILE,
+            "DSpark propose_verify_batch: bad shape c={c} toks={} k={k}",
+            toks.len()
+        );
+        let seq_ids: Vec<u64> = seqs.iter().map(|s| s.id).collect();
+        let pos_list: Vec<usize> = seqs.iter().map(|s| s.len).collect();
+        let t0 = std::time::Instant::now();
+        let drafts_per_seq = self.draft_batch(ops, fwd, &seq_ids, toks, &pos_list, k, tap)?;
+        let t1 = std::time::Instant::now();
+        let mut block_ids = Vec::with_capacity(total_t);
+        for b in 0..c {
+            block_ids.push(toks[b]);
+            block_ids.extend_from_slice(&drafts_per_seq[b]);
+        }
+        fwd.verify_batch(
+            ops, seqs, &block_ids, block_len, hook, core, main_moe, tap, logits,
+        )?;
+        let gpu = ops.gpu;
+        KernelLaunch::new(gpu, self.k.argmax_rows)
+            .grid([total_t as u32, 1, 1])
+            .block([1024, 1, 1])
+            .arg_ptr(logits)
+            .arg_u32(self.vocab as u32)
+            .arg_ptr(self.am)
+            .launch(ops.stream)?;
+        gpu.synchronize(ops.stream)?;
+        let mut raw = vec![0u8; total_t * 4];
+        gpu.copy_d2h(self.am, &mut raw)?;
+        let am_all: Vec<u32> = raw
+            .chunks_exact(4)
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+            .collect();
+        if phases_enabled() {
+            *self.phase_pending.lock().expect("phase poisoned") =
+                Some((t0, t1, std::time::Instant::now()));
+        }
+        Ok(drafts_per_seq
+            .into_iter()
+            .enumerate()
+            .map(|(b, drafts)| {
+                let am = am_all[b * block_len..(b + 1) * block_len].to_vec();
+                (drafts, am)
+            })
+            .collect())
+    }
+
+    /// Second half of a batched DSpark step: roll back each sequence `b` independently to
+    /// `starts[b] + accepted[b] + 1` and seed every sequence's drafter ring in one batched pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_batch(
+        &self,
+        ops: &Ops,
+        fwd: &V41Forward,
+        seqs: &mut [&mut V41Seq],
+        starts: &[usize],
+        accepted: &[usize],
+        block_len: usize,
+        hook: &dyn PassHook,
+    ) -> Result<()> {
+        let c = seqs.len();
+        ensure!(
+            c >= 2 && starts.len() == c && accepted.len() == c && block_len >= 2,
+            "DSpark commit_batch: bad lengths c={c} starts={} accepted={} block_len={block_len}",
+            starts.len(),
+            accepted.len()
+        );
+        let mut seq_ids = Vec::with_capacity(c);
+        let mut counts = Vec::with_capacity(c);
+        for (seq, (&start, &acc)) in seqs.iter_mut().zip(starts.iter().zip(accepted)) {
+            ensure!(
+                acc < block_len,
+                "DSpark commit_batch: seq {} accepted {acc} >= block_len {block_len}",
+                seq.id
+            );
+            fwd.rollback(ops, seq, start + acc + 1, hook)?;
+            seq_ids.push(seq.id);
+            counts.push(acc + 1);
+        }
+        self.seed_batch_multi(ops, fwd, &seq_ids, starts, &counts, block_len)?;
+        if phases_enabled()
+            && let Some((t0, t1, t2)) = self.phase_pending.lock().expect("phase poisoned").take()
+        {
+            ops.gpu.synchronize(ops.stream)?;
+            let t3 = std::time::Instant::now();
+            let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
+            self.phase_ms.lock().expect("phase poisoned").push([
+                ms(t0, t1),
+                ms(t1, t2),
+                ms(t2, t3),
+            ]);
+        }
+        Ok(())
     }
 
     /// One greedy spec step for input token `tok` at position `seq.len`, verifying the first `k`
@@ -756,6 +1222,67 @@ impl V41AttentionBlock for DraftAttention<'_> {
             .arg_i32(0)
             .arg_f32((HEAD_DIM as f32).powf(-0.5))
             .launch(ops.stream)?;
+        attn_block::attn_output(ops, w, s, wscratch, rope, t, out, &Tap::off())
+    }
+}
+
+/// Batched DSpark drafter attention for block `k`: projects `q`, `kv`, and `wo_a/wo_b` ONCE
+/// across all `C * B` rows while attending each sequence's `B` draft rows strictly over its own
+/// drafter window ring and its own `B` draft kvs.
+struct BatchDraftAttention<'a> {
+    ds: &'a Dspark,
+    fwd: &'a V41Forward,
+    rings: &'a [DevicePtr],
+    blk: &'a super::mtp::MtpBlock,
+}
+
+impl V41AttentionBlock for BatchDraftAttention<'_> {
+    fn forward(
+        &self,
+        ops: &Ops,
+        _layer: usize,
+        x: DevicePtr,
+        out: DevicePtr,
+        t: usize,
+        _start: usize,
+    ) -> Result<()> {
+        let c = self.rings.len();
+        ensure!(
+            t == c * B,
+            "DSpark BatchDraftAttention: t={t} != c*B={}",
+            c * B
+        );
+        let (w, s, fwd) = (&self.blk.attn, &self.fwd.attn_scratch, self.fwd);
+        let (eps, wscratch, rope) = (fwd.dims.norm_eps, fwd.scratch.wscratch, &fwd.freqs_w);
+        ops.linear_fp8_tiled(x, &w.wq_a, wscratch, s.qr, t)?;
+        ops.rmsnorm(s.qr, w.q_norm, s.qr, t, Q_LORA, eps)?;
+        ops.linear_fp8_tiled(s.qr, &w.wq_b, wscratch, s.q, t)?;
+        ops.rope_tail(s.q, s.pos, rope, t, N_HEADS, HEAD_DIM, false)?;
+        ops.linear_fp8_tiled(x, &w.wkv, wscratch, self.ds.kv, t)?;
+        ops.rmsnorm(self.ds.kv, w.kv_norm, self.ds.kv, t, HEAD_DIM, eps)?;
+        ops.rope_tail(self.ds.kv, s.pos, rope, t, 1, HEAD_DIM, false)?;
+        for (b, &ring) in self.rings.iter().enumerate() {
+            let base = b * B;
+            KernelLaunch::new(ops.gpu, self.ds.k.attn)
+                .grid([B as u32, (N_HEADS / 8) as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(s.q.offset(base * N_HEADS * HEAD_DIM * 2))
+                .arg_ptr(ring)
+                .arg_ptr(self.ds.wpos.offset(base * WINDOW * 4))
+                .arg_ptr(self.ds.kv.offset(base * HEAD_DIM * 2))
+                .arg_ptr(self.ds.cidx)
+                .arg_ptr(w.attn_sink)
+                .arg_ptr(s.o.offset(base * N_HEADS * HEAD_DIM * 2))
+                .arg_i32(B as i32)
+                .arg_i32(N_HEADS as i32)
+                .arg_i32(HEAD_DIM as i32)
+                .arg_i32(WINDOW as i32)
+                .arg_i32(B as i32)
+                .arg_i32(RING as i32)
+                .arg_i32(0)
+                .arg_f32((HEAD_DIM as f32).powf(-0.5))
+                .launch(ops.stream)?;
+        }
         attn_block::attn_output(ops, w, s, wscratch, rope, t, out, &Tap::off())
     }
 }

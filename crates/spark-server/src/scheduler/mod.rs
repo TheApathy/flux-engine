@@ -1183,9 +1183,28 @@ pub fn run(
                             &reflection_suppress_ids,
                             adaptive_sampling,
                         );
+                    } else if active.len() >= 2
+                        && model.supports_batched_internal_spec()
+                        && active
+                            .iter()
+                            .all(|a| internal_spec_eligible(a, &*model, adaptive_sampling))
+                    {
+                        // Batched multi-sequence DeepSeek-V4.1 DSpark (`C = 2..=6`).
+                        step_internal_spec_batch(
+                            &*model,
+                            &mut active,
+                            &mut cache_on_finish,
+                            think_end_token,
+                            think_start_token,
+                            code_fence_token,
+                            tool_call_start_token,
+                            tool_call_end_token,
+                            &reflection_suppress_ids,
+                            adaptive_sampling,
+                        );
                     } else {
                         // Internal-spec models own their entire speculation mode.
-                        // Ineligible/sampled/batched requests HOLD on serial decode
+                        // Ineligible/sampled/oversized requests HOLD on serial decode
                         // and may never fall through to an unrelated external path.
                         step_decode_only(
                             &*model,

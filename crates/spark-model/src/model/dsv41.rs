@@ -28,10 +28,10 @@ use crate::layers::deepseek_v41_engram::EngramHashState;
 use crate::traits::{Model, SequenceState};
 use crate::weight_loader::deepseek_v41::attn_block::AttnCore;
 use crate::weight_loader::deepseek_v41::device_allocs::{DeviceAllocs, SharedGpu};
-use crate::weight_loader::deepseek_v41::dspark::{Dspark, T_VERIFY};
+use crate::weight_loader::deepseek_v41::dspark::{B, Dspark, MAX_BATCH_DSPARK, T_VERIFY};
 use crate::weight_loader::deepseek_v41::forward::{PassHook, PrefillMode, V41Forward, V41Seq};
 use crate::weight_loader::deepseek_v41::fwd::{Tap, V41Dims, V41RoutedMoe};
-use crate::weight_loader::deepseek_v41::ops::{Dsv41Kernels, Ops};
+use crate::weight_loader::deepseek_v41::ops::{Dsv41Kernels, MM_TILE, Ops};
 
 /// `swiglu_limit` and `routed_scaling_factor` of the checkpoint's text_config, shared by the
 /// main routed MoE and the DSpark drafter's MoE.
@@ -212,6 +212,14 @@ struct SpecSeqState {
     )>,
 }
 
+/// Uncommitted batched DSpark verify frame stored between `spec_verify_batch` and
+/// `spec_commit_batch`.
+struct BatchSpecPending {
+    block_len: usize,
+    /// `(seq_id, input_token, drafts)` parallel to the verified batch.
+    entries: Vec<(u64, u32, Vec<u32>)>,
+}
+
 pub struct Dsv41Model {
     /// Owned backend handle. Every owner of device memory below holds its OWN clone, so the
     /// backend outlives all of them whatever the field drop order.
@@ -242,6 +250,8 @@ pub struct Dsv41Model {
     spec_seq: Mutex<HashMap<u64, SpecSeqState>>,
     /// The sequence id, input token, and drafts of an uncommitted `spec_verify`.
     spec_pending: Mutex<Option<(u64, u32, Vec<u32>)>>,
+    /// The uncommitted batched DSpark verify frame of `spec_verify_batch`.
+    spec_batch_pending: Mutex<Option<BatchSpecPending>>,
     /// Whether the last spec_verify drew SAMPLED drafts (its q rows are valid).
     spec_sampled: Mutex<bool>,
 }
@@ -253,6 +263,73 @@ pub const DSPARK_ADAPTIVE_ENV: &str = "ATLAS_DSV41_DSPARK_ADAPTIVE";
 fn dspark_adaptive() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var(DSPARK_ADAPTIVE_ENV).as_deref() == Ok("1"))
+}
+
+fn dspark_batch_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSV41_DSPARK_BATCH").as_deref() != Ok("0"))
+}
+
+/// Draft count `k` for a batched DSpark step of `batch` concurrent sequences (`2..=6`) so both
+/// `batch * (k + 1) <= MM_TILE (16)` and `batch * B <= MTP_MAX_T (32)` hold.
+/// Returns `Ok((k, is_pinned))` where `is_pinned` is `true` when `DSV41_DSPARK_BATCH_K` overrides
+/// the default/adaptive choice.
+fn dspark_batch_k(batch: usize) -> Option<(usize, bool)> {
+    if !(2..=MAX_BATCH_DSPARK).contains(&batch) || !dspark_batch_enabled() {
+        return None;
+    }
+    let max_k = (MM_TILE / batch).saturating_sub(1).min(B);
+    if max_k == 0 {
+        return None;
+    }
+    if let Ok(raw) = std::env::var("DSV41_DSPARK_BATCH_K")
+        && let Ok(v) = raw.trim().parse::<usize>()
+    {
+        return if v == 0 {
+            None
+        } else {
+            Some((v.min(max_k), true))
+        };
+    }
+    Some((max_k, false))
+}
+
+/// Adaptive verify length `k in 1..=max_k` for a batched DSpark step of `batch` sequences using
+/// each active sequence's decayed per-position conditional acceptance rates `conds`. Calibrated
+/// from GB10 `QTIP-APEX` live timings across `C = 2..=4` and `k = 1..=3`, with periodic probes to
+/// `max_k` every 32 steps so newly-accepted deeper positions are re-measured.
+fn choose_batch_adaptive_k(
+    batch: usize,
+    max_k: usize,
+    conds: &[[f64; B]],
+    probe_due: bool,
+) -> usize {
+    if max_k <= 1 || conds.is_empty() || probe_due {
+        return max_k.max(1);
+    }
+    let c = batch as f64;
+    let draft_ms = 6.5 + 2.3 * c;
+    let (mut best_k, mut best_rate) = (max_k, f64::MIN);
+    for k in 1..=max_k {
+        let mut expected_sum = 0.0;
+        for cond in conds {
+            let mut reach = 1.0;
+            let mut exp_b = 1.0;
+            for &p in &cond[..k] {
+                reach *= p;
+                exp_b += reach;
+            }
+            expected_sum += exp_b;
+        }
+        let mean_expected = expected_sum / conds.len() as f64;
+        let verify_ms = 31.0 + 17.5 * c + 8.8 * c * (k as f64);
+        let rate = mean_expected / (draft_ms + verify_ms);
+        if rate > best_rate {
+            best_rate = rate;
+            best_k = k;
+        }
+    }
+    best_k
 }
 
 // SAFETY-adjacent: every field is either immutable after construction, behind a Mutex, or a
@@ -538,6 +615,7 @@ impl Dsv41Model {
             dspark,
             spec_seq: Mutex::new(HashMap::new()),
             spec_pending: Mutex::new(None),
+            spec_batch_pending: Mutex::new(None),
             spec_sampled: Mutex::new(false),
         })
     }
@@ -842,6 +920,10 @@ impl Model for Dsv41Model {
         self.dspark.is_some()
     }
 
+    fn supports_batched_internal_spec(&self) -> bool {
+        self.dspark.is_some() && dspark_batch_enabled()
+    }
+
     fn spec_verify(
         &self,
         token: u32,
@@ -997,6 +1079,260 @@ impl Model for Dsv41Model {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
+    fn spec_verify_batch(
+        &self,
+        tokens: &[u32],
+        seqs: &mut [&mut SequenceState],
+        _stream: u64,
+    ) -> Result<Option<Vec<(Vec<u32>, Vec<u32>)>>> {
+        let ds = self
+            .dspark
+            .as_ref()
+            .context("dsv41 spec_verify_batch: DSpark is not loaded")?;
+        let batch = seqs.len();
+        ensure!(
+            batch >= 2 && batch == tokens.len() && batch <= self.max_batch_size,
+            "dsv41 spec_verify_batch: bad batch {batch} (tokens={}, max_batch_size={})",
+            tokens.len(),
+            self.max_batch_size
+        );
+        let Some((max_k, pinned)) = dspark_batch_k(batch) else {
+            return Ok(None);
+        };
+        let ops = self.ops();
+        let l = &self.lanes;
+
+        struct RestoreSeqsGuard<'a> {
+            map: std::sync::MutexGuard<'a, HashMap<usize, V41Seq>>,
+            taken: Vec<(usize, V41Seq)>,
+        }
+        impl Drop for RestoreSeqsGuard<'_> {
+            fn drop(&mut self) {
+                for (slot, seq) in self.taken.drain(..) {
+                    self.map.insert(slot, seq);
+                }
+            }
+        }
+
+        let (block_len, frames, pending_entries) = {
+            let map = self.seqs.lock().expect("dsv41 seqs poisoned");
+            // Read-only preflight before removing or mutating any sequence so `Ok(None)` leaves
+            // every sequence untouched for safe `step_decode_only` fallback.
+            let mut pre_ids = Vec::with_capacity(batch);
+            for state in seqs.iter() {
+                let s = map.get(&state.slot_idx).with_context(|| {
+                    format!(
+                        "dsv41 spec_verify_batch: missing live slot {}",
+                        state.slot_idx
+                    )
+                })?;
+                ensure!(
+                    s.len == state.seq_len,
+                    "dsv41 spec_verify_batch: slot {} holds {} positions, SequenceState {}",
+                    state.slot_idx,
+                    s.len,
+                    state.seq_len
+                );
+                if s.len == 0
+                    || s.len + B > self.fwd.freqs_w.positions
+                    || s.len + max_k + 1 > self.fwd.max_seq
+                {
+                    return Ok(None);
+                }
+                pre_ids.push(s.id);
+            }
+            let k = if !pinned && dspark_adaptive() {
+                let mut smap = self.spec_seq.lock().expect("dsv41 spec seq poisoned");
+                let mut conds = Vec::with_capacity(batch);
+                let mut probe_due = false;
+                for &sid in &pre_ids {
+                    let entry = smap.entry(sid).or_default();
+                    if entry.adapt.is_none() {
+                        entry.adapt = Some((
+                            crate::weight_loader::deepseek_v41::dspark_adapt::AdaptiveK::from_env(
+                            )?,
+                            0,
+                        ));
+                    }
+                    if entry.steps.is_multiple_of(32) {
+                        probe_due = true;
+                    }
+                    let (policy, _) = entry.adapt.as_ref().expect("just set");
+                    conds.push(policy.cond());
+                }
+                let chosen = choose_batch_adaptive_k(batch, max_k, &conds, probe_due);
+                for &sid in &pre_ids {
+                    if let Some((_, last)) = smap.entry(sid).or_default().adapt.as_mut() {
+                        *last = chosen;
+                    }
+                }
+                chosen
+            } else {
+                max_k
+            };
+            let block_len = k + 1;
+            let mut guard = RestoreSeqsGuard {
+                map,
+                taken: Vec::with_capacity(batch),
+            };
+            let mut seq_ids = Vec::with_capacity(batch);
+            for state in seqs.iter() {
+                let s = guard.map.remove(&state.slot_idx).with_context(|| {
+                    format!(
+                        "dsv41 spec_verify_batch: duplicate live slot {}",
+                        state.slot_idx
+                    )
+                })?;
+                seq_ids.push(s.id);
+                guard.taken.push((state.slot_idx, s));
+            }
+            let mut refs: Vec<&mut V41Seq> = guard.taken.iter_mut().map(|(_, s)| s).collect();
+            let frames = ds.lock().expect("dspark poisoned").propose_verify_batch(
+                &ops,
+                &self.fwd,
+                &mut refs,
+                tokens,
+                l.hook.as_ref(),
+                l.core.as_ref(),
+                l.moe.as_ref(),
+                &self.tap,
+                self.logits,
+                k,
+            )?;
+            let pending_entries: Vec<(u64, u32, Vec<u32>)> = seq_ids
+                .into_iter()
+                .zip(tokens.iter().copied())
+                .zip(frames.iter())
+                .map(|((sid, tok), (drafts, _))| (sid, tok, drafts.clone()))
+                .collect();
+            (block_len, frames, pending_entries)
+        };
+        *self
+            .spec_batch_pending
+            .lock()
+            .expect("dsv41 spec batch pending poisoned") = Some(BatchSpecPending {
+            block_len,
+            entries: pending_entries,
+        });
+        Ok(Some(frames))
+    }
+
+    fn spec_commit_batch(
+        &self,
+        seqs: &mut [&mut SequenceState],
+        accepted: &[usize],
+        _stream: u64,
+    ) -> Result<DevicePtr> {
+        let ds = self
+            .dspark
+            .as_ref()
+            .context("dsv41 spec_commit_batch: DSpark is not loaded")?;
+        let pending = self
+            .spec_batch_pending
+            .lock()
+            .expect("dsv41 spec batch pending poisoned")
+            .take()
+            .context("dsv41 spec_commit_batch without spec_verify_batch")?;
+        let batch = seqs.len();
+        ensure!(
+            batch == pending.entries.len() && accepted.len() == batch,
+            "dsv41 spec_commit_batch: batch={batch} pending={} accepted={}",
+            pending.entries.len(),
+            accepted.len()
+        );
+        for (b, &acc) in accepted.iter().enumerate() {
+            ensure!(
+                acc <= pending.entries[b].2.len(),
+                "dsv41 spec_commit_batch: seq idx {b} accepted {acc} > {} drafts",
+                pending.entries[b].2.len()
+            );
+        }
+        let ops = self.ops();
+        let starts: Vec<usize> = seqs.iter().map(|s| s.seq_len).collect();
+
+        {
+            struct RestoreSeqsGuard<'a> {
+                map: std::sync::MutexGuard<'a, HashMap<usize, V41Seq>>,
+                taken: Vec<(usize, V41Seq)>,
+            }
+            impl Drop for RestoreSeqsGuard<'_> {
+                fn drop(&mut self) {
+                    for (slot, seq) in self.taken.drain(..) {
+                        self.map.insert(slot, seq);
+                    }
+                }
+            }
+            let map = self.seqs.lock().expect("dsv41 seqs poisoned");
+            let mut guard = RestoreSeqsGuard {
+                map,
+                taken: Vec::with_capacity(batch),
+            };
+            for (b, state) in seqs.iter().enumerate() {
+                let s = guard.map.remove(&state.slot_idx).with_context(|| {
+                    format!(
+                        "dsv41 spec_commit_batch: missing or duplicate live slot {}",
+                        state.slot_idx
+                    )
+                })?;
+                ensure!(
+                    s.id == pending.entries[b].0,
+                    "dsv41 spec_commit_batch: slot idx {b} pending seq {}, got {}",
+                    pending.entries[b].0,
+                    s.id
+                );
+                guard.taken.push((state.slot_idx, s));
+            }
+            let mut refs: Vec<&mut V41Seq> = guard.taken.iter_mut().map(|(_, s)| s).collect();
+            ds.lock().expect("dspark poisoned").commit_batch(
+                &ops,
+                &self.fwd,
+                &mut refs,
+                &starts,
+                accepted,
+                pending.block_len,
+                self.lanes.hook.as_ref(),
+            )?;
+        }
+
+        // Compact each sequence b's bonus logit row `b * block_len + accepted[b]` into row `b`
+        // in ascending order `b = 0..batch`. Since `block_len >= 2`, `src_row >= b` always and
+        // `src_row != b` rows are strictly disjoint with zero write-before-read aliasing.
+        let row_bytes = self.vocab * 2;
+        for (b, &acc) in accepted.iter().enumerate() {
+            let src_row = b * pending.block_len + acc;
+            if src_row != b {
+                self.gpu.copy_d2d_async(
+                    self.logits.offset(src_row * row_bytes),
+                    self.logits.offset(b * row_bytes),
+                    row_bytes,
+                    ops.stream,
+                )?;
+            }
+        }
+        self.gpu.synchronize(ops.stream)?;
+
+        {
+            let mut map = self.spec_seq.lock().expect("dsv41 spec seq poisoned");
+            for (b, &(sid, _, ref drafts)) in pending.entries.iter().enumerate() {
+                let st = map.entry(sid).or_default();
+                if let Some((policy, last_k)) = st.adapt.as_mut() {
+                    *last_k = drafts.len();
+                    policy.observe(drafts.len(), accepted[b]);
+                }
+                st.steps += 1;
+                st.accepted += accepted[b];
+            }
+        }
+        for (b, seq) in seqs.iter_mut().enumerate() {
+            let (_, token, ref drafts) = pending.entries[b];
+            seq.tokens.push(token);
+            seq.tokens.extend_from_slice(&drafts[..accepted[b]]);
+            seq.seq_len += accepted[b] + 1;
+        }
+        Ok(self.logits)
+    }
+
     fn decode_batch(
         &self,
         tokens: &[u32],
@@ -1145,6 +1481,18 @@ impl Model for Dsv41Model {
                         .expect("dsv41 spec sampled poisoned") = false;
                 }
             }
+            {
+                let mut batch_pending = self
+                    .spec_batch_pending
+                    .lock()
+                    .expect("dsv41 spec batch pending poisoned");
+                if batch_pending
+                    .as_ref()
+                    .is_some_and(|p| p.entries.iter().any(|(sid, _, _)| *sid == seq_id))
+                {
+                    batch_pending.take();
+                }
+            }
             if let Some(ds) = &self.dspark {
                 ds.lock().expect("dspark poisoned").free_slot(seq_id);
             }
@@ -1164,6 +1512,28 @@ impl Model for Dsv41Model {
                     st.accepted,
                     (st.steps + st.accepted) as f64 / st.steps as f64
                 );
+            }
+            if let Some(ds) = &self.dspark {
+                let phases = {
+                    let g = ds.lock().expect("dspark poisoned");
+                    let mut p = g.phase_ms.lock().expect("phase poisoned");
+                    std::mem::take(&mut *p)
+                };
+                if !phases.is_empty() {
+                    let n = phases.len() as f64;
+                    let d = phases.iter().map(|x| x[0]).sum::<f64>() / n;
+                    let v = phases.iter().map(|x| x[1]).sum::<f64>() / n;
+                    let c = phases.iter().map(|x| x[2]).sum::<f64>() / n;
+                    tracing::info!(
+                        "DSpark phases (seq {seq_id}, {} steps): draft={d:.2}ms verify={v:.2}ms commit={c:.2}ms total={:.2}ms",
+                        phases.len(),
+                        d + v + c
+                    );
+                }
+            }
+            if crate::weight_loader::deepseek_v41::ops::profile::enabled() {
+                let rep = crate::weight_loader::deepseek_v41::ops::profile::report();
+                eprintln!("[DSV41_PROF seq {seq_id}]\n{rep}");
             }
         }
         Ok(())
@@ -1328,5 +1698,22 @@ impl Model for Dsv41Model {
         _stream: u64,
     ) -> Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_adaptive_k_tracks_acceptance_regime() {
+        let prose = [[0.62, 0.50, 0.45, 0.40, 0.35]; 4];
+        assert_eq!(choose_batch_adaptive_k(4, 3, &prose, false), 1);
+
+        let code = [[0.90, 0.88, 0.85, 0.80, 0.75]; 4];
+        assert_eq!(choose_batch_adaptive_k(4, 3, &code, false), 3);
+
+        // Probe step always verifies full max_k so deeper draft positions are re-measured.
+        assert_eq!(choose_batch_adaptive_k(4, 3, &prose, true), 3);
     }
 }

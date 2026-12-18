@@ -146,6 +146,16 @@ pub trait PassHook {
     fn begin_batch_decode(&self, _seq_ids: &[u64], _starts: &[usize]) -> Result<()> {
         anyhow::bail!("this attention core does not support batched multi-sequence decode")
     }
+    /// Begin a batched multi-sequence verify pass (`C >= 2`, `block_len` contiguous tokens per
+    /// sequence, `C * block_len <= MM_TILE`).
+    fn begin_batch_verify(
+        &self,
+        _seq_ids: &[u64],
+        _starts: &[usize],
+        _block_len: usize,
+    ) -> Result<()> {
+        anyhow::bail!("this attention core does not support batched multi-sequence verify")
+    }
     /// DSpark rollback contract: discard every position >= `n` after a Verify pass (resetting
     /// carried sequence length and index/candidate state; append-only window rings and compressed
     /// caches are overwritten on subsequent writes). The default REFUSES: a core that carries
@@ -1649,63 +1659,122 @@ impl V41Forward {
         tap: &Tap,
         logits: DevicePtr,
     ) -> Result<()> {
-        let t = seqs.len();
+        let c = seqs.len();
         ensure!(
-            t >= 1 && t == tokens.len() && t <= super::ops::GEMV_MAX_M,
-            "decode_batch: bad batch size {t} (tokens={}, max={})",
+            c >= 1 && c == tokens.len() && c <= super::ops::GEMV_MAX_M,
+            "decode_batch: bad batch size {c} (tokens={}, max={})",
             tokens.len(),
             super::ops::GEMV_MAX_M
         );
-        if t == 1 {
+        if c == 1 {
             return self.decode(ops, seqs[0], tokens[0], hook, core, moe, tap, logits);
         }
-        let mut seq_ids = Vec::with_capacity(t);
-        let mut starts = Vec::with_capacity(t);
-        let mut hashes = Vec::with_capacity(t * 2 * 24);
-        let mut dead = Vec::with_capacity(t * N_HEAD_COLS);
-        for (seq, &tok) in seqs.iter_mut().zip(tokens) {
+        self.batch_step(ops, seqs, tokens, 1, hook, core, moe, tap, logits)
+    }
+
+    /// One batched multi-sequence DSpark verify pass (`C >= 1`, `block_len = k + 1` contiguous
+    /// tokens per sequence, `C * block_len <= MM_TILE`), writing bf16 logits
+    /// `[C * block_len, vocab]` to `logits`. Every weight matrix (dense spine, attention, routed
+    /// MoE `V2-Verify`, and FP8 LM head TC) is read once across all `C * block_len` rows. Follow
+    /// with per-sequence [`Self::rollback`] to each sequence's accepted length.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_batch(
+        &self,
+        ops: &Ops,
+        seqs: &mut [&mut V41Seq],
+        block_ids: &[u32],
+        block_len: usize,
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+    ) -> Result<()> {
+        let c = seqs.len();
+        ensure!(
+            c >= 1
+                && (1..=super::dspark::T_VERIFY).contains(&block_len)
+                && block_ids.len() == c * block_len
+                && c * block_len <= super::ops::MM_TILE,
+            "verify_batch: bad shape c={c} block_len={block_len} ids={} max_total={}",
+            block_ids.len(),
+            super::ops::MM_TILE
+        );
+        if c == 1 {
+            return self.verify(ops, seqs[0], block_ids, hook, core, moe, tap, logits);
+        }
+        self.batch_step(
+            ops, seqs, block_ids, block_len, hook, core, moe, tap, logits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_step(
+        &self,
+        ops: &Ops,
+        seqs: &mut [&mut V41Seq],
+        block_ids: &[u32],
+        block_len: usize,
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+    ) -> Result<()> {
+        let c = seqs.len();
+        let total_t = c * block_len;
+        let mut seq_ids = Vec::with_capacity(c);
+        let mut starts = Vec::with_capacity(c);
+        let mut hashes = Vec::with_capacity(total_t * 2 * 24);
+        let mut dead = Vec::with_capacity(total_t * N_HEAD_COLS);
+        for (b, seq) in seqs.iter_mut().enumerate() {
             let start = seq.len;
             ensure!(
-                start < self.max_seq,
-                "decode_batch: seq {} position {} exceeds max_seq {}",
+                start + block_len <= self.max_seq,
+                "batch_step: seq {} position {} exceeds max_seq {}",
                 seq.id,
-                start + 1,
+                start + block_len,
                 self.max_seq
             );
+            let ids_b = &block_ids[b * block_len..(b + 1) * block_len];
             seq_ids.push(seq.id);
             starts.push(start);
-            let h = seq.hash.forward(&[tok], start, None)?;
+            let h = seq.hash.forward(ids_b, start, None)?;
             hashes.extend_from_slice(&h);
-            // Compute dead heads strictly per sequence so token b-1 never leaks into sequence b.
-            dead.extend(engram_dead_heads(&[tok]).into_iter().map(u8::from));
+            // Compute dead heads strictly per sequence so sequence b-1 never leaks into sequence b.
+            dead.extend(engram_dead_heads(ids_b).into_iter().map(u8::from));
         }
 
         let s = &self.scratch;
         ops.gpu.copy_h2d_async(&dead, s.engram_dead, ops.stream)?;
         ops.gpu
-            .copy_h2d_async(bytemuck_u32(tokens), self.ids_dev, ops.stream)?;
+            .copy_h2d_async(bytemuck_u32(block_ids), self.ids_dev, ops.stream)?;
         ops.embed_maybe_fp8(
             self.embed,
             self.embed_fp8,
             self.ids_dev,
             s.x,
-            t,
+            total_t,
             self.dims.hidden,
         )?;
-        ops.hc_expand(s.x, s.h, s.pre_mix, t, self.dims.hidden)?;
+        ops.hc_expand(s.x, s.h, s.pre_mix, total_t, self.dims.hidden)?;
 
         super::ops::set_graph_start(None);
         super::ops::set_decode_pass(true);
         super::ops::set_replay_pass(false);
-        hook.begin_batch_decode(&seq_ids, &starts)?;
-        moe.begin_pass(tokens)?;
+        if block_len == 1 {
+            hook.begin_batch_decode(&seq_ids, &starts)?;
+        } else {
+            hook.begin_batch_verify(&seq_ids, &starts, block_len)?;
+        }
+        moe.begin_pass(block_ids)?;
 
-        let mut layer_rings = Vec::with_capacity(t);
+        let mut layer_rings = Vec::with_capacity(c);
         for l in 0..self.blocks.len() {
             let w = &self.blocks[l];
             if let Some(e) = &w.engram {
                 let li = if l == 1 { 0 } else { 1 };
-                let rows: Vec<i64> = (0..t)
+                let rows: Vec<i64> = (0..total_t)
                     .flat_map(|tok| {
                         hashes[(tok * 2 + li) * 24..(tok * 2 + li + 1) * 24]
                             .iter()
@@ -1719,10 +1788,18 @@ impl V41Forward {
                     .context("no engram gather")?
                     .1;
                 prof(ops, "engram.gather", || {
-                    g.gather_rows_gpu(&rows, t, s.engram_rows, ops.gpu, ops.stream)
+                    g.gather_rows_gpu(&rows, total_t, s.engram_rows, ops.gpu, ops.stream)
                 })?;
                 prof(ops, "engram.proj", || {
-                    e.forward(ops, s.h, s.engram_rows, s.engram_dead, t, s, &self.dims)
+                    e.forward(
+                        ops,
+                        s.h,
+                        s.engram_rows,
+                        s.engram_dead,
+                        total_t,
+                        s,
+                        &self.dims,
+                    )
                 })?;
             }
             if let (Some(seed), Some(col)) = (
@@ -1735,7 +1812,7 @@ impl V41Forward {
                 ops.hc_mean_bf16(
                     s.h,
                     seed,
-                    t,
+                    total_t,
                     d,
                     super::mtp::DSPARK_TARGET_LAYERS.len() * d,
                     col * d,
@@ -1750,6 +1827,7 @@ impl V41Forward {
                 rings: &layer_rings,
                 seq_ids: &seq_ids,
                 starts: &starts,
+                block_len,
                 core,
                 tap,
             };
@@ -1758,7 +1836,7 @@ impl V41Forward {
                 w,
                 &self.dims,
                 s,
-                t,
+                total_t,
                 0,
                 &adapter,
                 moe,
@@ -1768,14 +1846,14 @@ impl V41Forward {
         }
 
         for seq in seqs.iter_mut() {
-            seq.len += 1;
+            seq.len += block_len;
         }
         prof(ops, "head", || {
             super::fwd::final_logits_rows_head(
                 ops,
                 &self.dims,
                 s,
-                t,
+                total_t,
                 self.norm,
                 self.head,
                 self.head_fp8,
@@ -2118,12 +2196,14 @@ impl V41AttentionBlock for AttnAdapter<'_> {
     }
 }
 
-/// `V41AttentionBlock` for batched multi-sequence decode (`C = 2..=8`).
+/// `V41AttentionBlock` for batched multi-sequence decode (`block_len = 1`) and verify
+/// (`block_len = k + 1`).
 struct BatchAttnAdapter<'a> {
     fwd: &'a V41Forward,
     rings: &'a [DevicePtr],
     seq_ids: &'a [u64],
     starts: &'a [usize],
+    block_len: usize,
     core: &'a dyn AttnCore,
     tap: &'a Tap,
 }
@@ -2139,9 +2219,9 @@ impl V41AttentionBlock for BatchAttnAdapter<'_> {
         _start: usize,
     ) -> Result<()> {
         ensure!(
-            t == self.rings.len(),
-            "BatchAttnAdapter: t={t} != rings.len()={}",
-            self.rings.len()
+            t == self.rings.len() * self.block_len,
+            "BatchAttnAdapter: t={t} != rings.len()*block_len={}",
+            self.rings.len() * self.block_len
         );
         attn_block::attention_batch(
             ops,
@@ -2152,6 +2232,7 @@ impl V41AttentionBlock for BatchAttnAdapter<'_> {
             self.rings,
             self.seq_ids,
             self.starts,
+            self.block_len,
             x,
             out,
             self.fwd.dims.norm_eps,

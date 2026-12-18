@@ -695,6 +695,41 @@ pub trait Model: Send + Sync {
         anyhow::bail!("spec_commit: this model has no internal speculation")
     }
 
+    /// Whether this model supports batched multi-sequence internal speculation via
+    /// [`Model::spec_verify_batch`] and [`Model::spec_commit_batch`]. Default: no.
+    fn supports_batched_internal_spec(&self) -> bool {
+        false
+    }
+
+    /// Batched greedy internal speculation across `C >= 2` sequences (`tokens.len() == seqs.len()`).
+    /// Returns `Ok(Some(frames))` with one `(drafts, target_argmax)` per sequence (where
+    /// `target_argmax.len() == drafts.len() + 1`), or `Ok(None)` without mutating any sequence
+    /// when batched speculation cannot run on this cohort (e.g., `C` above max batch or any
+    /// sequence near `max_seq`). The model holds the verify positions until
+    /// [`Model::spec_commit_batch`].
+    #[allow(clippy::type_complexity)]
+    fn spec_verify_batch(
+        &self,
+        _tokens: &[u32],
+        _seqs: &mut [&mut SequenceState],
+        _stream: u64,
+    ) -> Result<Option<Vec<(Vec<u32>, Vec<u32>)>>> {
+        anyhow::bail!("spec_verify_batch: this model has no batched internal speculation")
+    }
+
+    /// Commit the last [`Model::spec_verify_batch`] frame: rolls each sequence `i` back to its
+    /// `accepted[i]` accepted drafts, advances `seqs[i]` by `accepted[i] + 1`, and compacts each
+    /// sequence `i`'s bonus logit row (`i * block_len + accepted[i]`) into row `i` of
+    /// [`Model::logits_buffer_ptr`] so `process_decode_logits` reads `[C, vocab]` contiguously.
+    fn spec_commit_batch(
+        &self,
+        _seqs: &mut [&mut SequenceState],
+        _accepted: &[usize],
+        _stream: u64,
+    ) -> Result<DevicePtr> {
+        anyhow::bail!("spec_commit_batch: this model has no batched internal speculation")
+    }
+
     /// Eager decode skipping SSM layers. Used by self-speculative drafting.
     /// Returns logits pointer for argmax. Advances seq_len by 1.
     fn decode_draft(&self, token: u32, seq: &mut SequenceState, stream: u64) -> Result<DevicePtr>;

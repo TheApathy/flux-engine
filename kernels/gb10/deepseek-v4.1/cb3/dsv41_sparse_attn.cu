@@ -749,6 +749,21 @@ extern "C" __global__ void __launch_bounds__(MNT * 2) dsv41_sparse_attn_mma32h(
     sparse_attn_mma_hg_body<2>(Q, RING, WPOS, CKV, CIDX, SINK, O, T, NH, D, NW, NC, RING_N, win_lo, scale);
 }
 
+// Batched multi-sequence mma32h: ONE launch covers all `T = C * block_len` rows across `C`
+// concurrent sequences with independent window rings `RINGS[seq]` and compressed KV caches
+// `CKVS[seq]` (`CKVS == nullptr` on window-only layers 0 & 1). Bit-identical per row to
+// `dsv41_sparse_attn_mma32h`, avoiding `C` serial launches and 40-split partial DRAM traffic.
+extern "C" __global__ void __launch_bounds__(MNT * 2) dsv41_sparse_attn_mma32h_batch(
+    const __nv_bfloat16* __restrict__ Q, const uint64_t* __restrict__ RINGS, const int32_t* __restrict__ WPOS,
+    const uint64_t* __restrict__ CKVS, const long long* __restrict__ CIDX, const float* __restrict__ SINK,
+    __nv_bfloat16* __restrict__ O, int T, int block_len, int NH, int D, int NW, int NC, int RING_N, int win_lo, float scale)
+{
+    const int seq = (int)blockIdx.x / block_len;
+    const __nv_bfloat16* ring = reinterpret_cast<const __nv_bfloat16*>((uintptr_t)RINGS[seq]);
+    const __nv_bfloat16* ckv = CKVS ? reinterpret_cast<const __nv_bfloat16*>((uintptr_t)CKVS[seq]) : nullptr;
+    sparse_attn_mma_hg_body<2>(Q, ring, WPOS, ckv, CIDX, SINK, O, T, NH, D, NW, NC, RING_N, win_lo, scale);
+}
+
 
 
 // ------------------------------------------------------------------ FA2-STYLE PREFILL

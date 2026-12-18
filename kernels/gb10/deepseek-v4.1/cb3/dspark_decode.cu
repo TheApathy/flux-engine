@@ -38,6 +38,77 @@ extern "C" __global__ void __launch_bounds__(32 * DS_WARPS) dsv41_markov_bias(
     if (L == 0) lg[v] = __bfloat162float(logits_row[v]) + __bfloat162float(__float2bfloat16(acc));
 }
 
+// Batched Markov bias for C sequences at draft step `step_i` (0..k): reads markov_head[v] ONCE
+// across all C sequences. Bit-identical per sequence to `dsv41_markov_bias`.
+// logits_base: [C * k, V] bf16 (seq b, step_i -> row b * k + step_i)
+// ids_base:    [C, k + 1] u32  (seq b, step_i -> ids_base[b * (k + 1) + step_i])
+// lg_base:     [C, V] fp32
+// Grid (ceil(V / DS_WARPS)), Block (32 * DS_WARPS).
+extern "C" __global__ void __launch_bounds__(32 * DS_WARPS) dsv41_markov_bias_batch(
+    const __nv_bfloat16* __restrict__ logits_base, const __nv_bfloat16* __restrict__ embed,
+    const __nv_bfloat16* __restrict__ head, const uint32_t* __restrict__ ids_base,
+    const int step_i, float* __restrict__ lg_base, const int C, const int k, const unsigned V) {
+    const unsigned warp = threadIdx.x >> 5, L = threadIdx.x & 31;
+    const unsigned v = blockIdx.x * DS_WARPS + warp;
+    if (v >= V) return;
+    const uint4 w = __ldg(reinterpret_cast<const uint4*>(head + (size_t)v * DS_RANK) + L);
+    const uint32_t ww[4] = {w.x, w.y, w.z, w.w};
+    for (int b = 0; b < C; ++b) {
+        const uint32_t tok = ids_base[b * (k + 1) + step_i];
+        const uint4 e = __ldg(reinterpret_cast<const uint4*>(embed + (size_t)tok * DS_RANK) + L);
+        const uint32_t ee[4] = {e.x, e.y, e.z, e.w};
+        float acc = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            acc = __fadd_rn(acc, __fmul_rn(__uint_as_float(ee[q] << 16), __uint_as_float(ww[q] << 16)));
+            acc = __fadd_rn(acc, __fmul_rn(__uint_as_float(ee[q] & 0xffff0000u), __uint_as_float(ww[q] & 0xffff0000u)));
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (L == 0) {
+            const size_t logit_row = (size_t)(b * k + step_i) * V;
+            lg_base[(size_t)b * V + v] =
+                __bfloat162float(logits_base[logit_row + v]) + __bfloat162float(__float2bfloat16(acc));
+        }
+    }
+}
+
+// Batched argmax over C fp32 rows [C, V] -> ids_base[b * (k + 1) + step_i + 1].
+// Ties: LOWEST index (identical to `dsv41_argmax_f32`). Grid (C), Block (1024).
+extern "C" __global__ void __launch_bounds__(1024) dsv41_argmax_f32_batch(
+    const float* __restrict__ x, const unsigned V, uint32_t* __restrict__ ids_base,
+    const int k, const int step_i) {
+    __shared__ float sv[32];
+    __shared__ unsigned si[32];
+    const unsigned b = blockIdx.x;
+    const float* row = x + (size_t)b * V;
+    float best = -INFINITY;
+    unsigned bi = 0xffffffffu;
+    for (unsigned v = threadIdx.x; v < V; v += blockDim.x) {
+        const float f = row[v];
+        if (f > best) { best = f; bi = v; }
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        const float of = __shfl_xor_sync(0xffffffffu, best, o);
+        const unsigned oi = __shfl_xor_sync(0xffffffffu, bi, o);
+        if (of > best || (of == best && oi < bi)) { best = of; bi = oi; }
+    }
+    const int w = threadIdx.x >> 5, L = threadIdx.x & 31;
+    if (L == 0) { sv[w] = best; si[w] = bi; }
+    __syncthreads();
+    if (w == 0) {
+        const int nw = (blockDim.x + 31) >> 5;
+        best = L < nw ? sv[L] : -INFINITY;
+        bi = L < nw ? si[L] : 0xffffffffu;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float of = __shfl_xor_sync(0xffffffffu, best, o);
+            const unsigned oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (of > best || (of == best && oi < bi)) { best = of; bi = oi; }
+        }
+        if (L == 0) ids_base[b * (k + 1) + step_i + 1] = (bi == 0xffffffffu) ? 0u : bi;
+    }
+}
+
 // Argmax of one fp32 row -> out[slot] (ties: the LOWEST index, as torch.argmax). Grid (1), Block 1024.
 extern "C" __global__ void __launch_bounds__(1024) dsv41_argmax_f32(const float* __restrict__ x, const unsigned V,
                                                                     uint32_t* __restrict__ out, const int slot) {

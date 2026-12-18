@@ -192,28 +192,31 @@ pub struct CoreArgs {
     pub out: DevicePtr,
 }
 
-/// What the attention lane's side receives for one layer of a batched multi-sequence decode pass
-/// (`C = 2..=8`, one token per sequence at independent positions and rings).
+/// What the attention lane's side receives for one layer of a batched multi-sequence decode or
+/// speculative verify pass (`C >= 2`, `block_len >= 1` contiguous tokens per sequence, total rows
+/// `C * block_len <= DECODE_MAX_T`).
 pub struct CoreBatchArgs<'a> {
     pub layer: usize,
-    /// Post-`attn_norm` input `[C, hidden]` bf16.
+    /// Post-`attn_norm` input `[C * block_len, hidden]` bf16.
     pub x: DevicePtr,
-    /// `[C, 1280]` bf16, rmsnorm'd `q_lora`.
+    /// `[C * block_len, 1280]` bf16, rmsnorm'd `q_lora`.
     pub qr: DevicePtr,
-    /// `[C, 64, 512]` bf16, RoPE'd at per-sequence positions.
+    /// `[C * block_len, 64, 512]` bf16, RoPE'd at per-sequence positions.
     pub q: DevicePtr,
     /// Per-sequence window rings `[RING, 512]` bf16 for `layer`, already holding each seq's new kv.
     pub rings: &'a [DevicePtr],
-    /// `[C, 128]` i32 absolute window positions, -1 = none.
+    /// `[C * block_len, 128]` i32 absolute window positions, -1 = none.
     pub wpos: DevicePtr,
-    /// First position each ring genuinely holds for this pass (0 in decode).
+    /// First position each ring genuinely holds for this pass (0 in decode/verify).
     pub win_lo: usize,
     pub sink: DevicePtr,
-    /// Unique `V41Seq::id` for each batch row.
+    /// Unique `V41Seq::id` for each sequence in the batch.
     pub seq_ids: &'a [u64],
-    /// Absolute decode position for each batch row.
+    /// Starting absolute position for each sequence in the batch (`starts[b]..starts[b]+block_len`).
     pub starts: &'a [usize],
-    /// `[C, 64, 512]` bf16 out, BEFORE inverse RoPE.
+    /// Contiguous tokens per sequence (`1` for plain batched decode, `k + 1` for batched verify).
+    pub block_len: usize,
+    /// `[C * block_len, 64, 512]` bf16 out, BEFORE inverse RoPE.
     pub out: DevicePtr,
 }
 
@@ -346,9 +349,9 @@ pub fn attention(
     attn_output(ops, w, s, wscratch, rope, t, out, tap)
 }
 
-/// Batched multi-sequence attention sub-layer for eager decode (`C = 2..=8`, one token per
-/// sequence at independent positions and window rings). All dense projections (`wq_a`, `wq_b`,
-/// `wkv`, grouped `wo_a`, `wo_b`) read weights once across the batch.
+/// Batched multi-sequence attention sub-layer for eager decode (`block_len = 1`) and batched
+/// DSpark speculative verify (`block_len = k + 1`). All dense projections (`wq_a`, `wq_b`,
+/// `wkv`, grouped `wo_a`, `wo_b`) read weights once across all `C * block_len` rows.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_batch(
     ops: &Ops,
@@ -359,37 +362,42 @@ pub fn attention_batch(
     rings: &[DevicePtr],
     seq_ids: &[u64],
     starts: &[usize],
+    block_len: usize,
     x: DevicePtr,
     out: DevicePtr,
     norm_eps: f32,
     core: &dyn AttnCore,
     tap: &Tap,
 ) -> Result<()> {
-    let t = rings.len();
+    let batch = rings.len();
     ensure!(
-        t >= 1 && t == starts.len() && t == seq_ids.len(),
-        "attention_batch: mismatched batch lengths rings={t} starts={} seq_ids={}",
+        batch >= 1 && batch == starts.len() && batch == seq_ids.len() && block_len >= 1,
+        "attention_batch: mismatched batch lengths rings={batch} starts={} seq_ids={} block_len={block_len}",
         starts.len(),
         seq_ids.len()
     );
+    let total_t = batch * block_len;
     ensure!(
-        t <= s.max_t && t <= RING - WINDOW,
-        "attention_batch: batch {t} too large"
+        total_t <= s.max_t && total_t <= RING - WINDOW,
+        "attention_batch: total rows {total_t} too large"
     );
-    let mut pos = Vec::with_capacity(t);
-    let mut wpos = Vec::with_capacity(t * WINDOW);
+    let mut pos = Vec::with_capacity(total_t);
+    let mut wpos = Vec::with_capacity(total_t * WINDOW);
     for &start in starts {
         ensure!(
-            start < rope.positions,
+            start + block_len <= rope.positions,
             "attention_batch: position {} past the RoPE table ({})",
-            start + 1,
+            start + block_len,
             rope.positions
         );
-        pos.push(i32::try_from(start)?);
-        let p = start as i64;
-        for j in 0..WINDOW {
-            let q = p - (WINDOW as i64 - 1) + j as i64;
-            wpos.push(if q >= 0 { q as i32 } else { -1 });
+        for i in 0..block_len {
+            let abs_pos = start + i;
+            pos.push(i32::try_from(abs_pos)?);
+            let p = abs_pos as i64;
+            for j in 0..WINDOW {
+                let q = p - (WINDOW as i64 - 1) + j as i64;
+                wpos.push(if q >= 0 { q as i32 } else { -1 });
+            }
         }
     }
     let l = w.layer;
@@ -397,24 +405,34 @@ pub fn attention_batch(
     gpu.copy_h2d_async(bytemuck_i32(&pos), s.pos, ops.stream)?;
     gpu.copy_h2d_async(bytemuck_i32(&wpos), s.wpos, ops.stream)?;
 
-    ops.linear_fp8_tiled(x, &w.wq_a, wscratch, s.qr, t)?;
-    ops.rmsnorm(s.qr, w.q_norm, s.qr, t, Q_LORA, norm_eps)?;
-    ops.linear_fp8_tiled(s.qr, &w.wq_b, wscratch, s.q, t)?;
-    ops.rope_tail(s.q, s.pos, rope, t, N_HEADS, HEAD_DIM, false)?;
+    ops.linear_fp8_tiled(x, &w.wq_a, wscratch, s.qr, total_t)?;
+    ops.rmsnorm(s.qr, w.q_norm, s.qr, total_t, Q_LORA, norm_eps)?;
+    ops.linear_fp8_tiled(s.qr, &w.wq_b, wscratch, s.q, total_t)?;
+    ops.rope_tail(s.q, s.pos, rope, total_t, N_HEADS, HEAD_DIM, false)?;
 
-    ops.linear_fp8_tiled(x, &w.wkv, wscratch, s.kv, t)?;
-    ops.rmsnorm(s.kv, w.kv_norm, s.kv, t, HEAD_DIM, norm_eps)?;
-    ops.rope_tail(s.kv, s.pos, rope, t, 1, HEAD_DIM, false)?;
+    ops.linear_fp8_tiled(x, &w.wkv, wscratch, s.kv, total_t)?;
+    ops.rmsnorm(s.kv, w.kv_norm, s.kv, total_t, HEAD_DIM, norm_eps)?;
+    ops.rope_tail(s.kv, s.pos, rope, total_t, 1, HEAD_DIM, false)?;
 
     let row_bytes = HEAD_DIM * 2;
     for (b, (&ring, &start)) in rings.iter().zip(starts).enumerate() {
-        let slot = start % RING;
+        let src_base = s.kv.offset(b * block_len * row_bytes);
+        let first = start % RING;
+        let n1 = block_len.min(RING - first);
         gpu.copy_d2d_async(
-            s.kv.offset(b * row_bytes),
-            ring.offset(slot * row_bytes),
-            row_bytes,
+            src_base,
+            ring.offset(first * row_bytes),
+            n1 * row_bytes,
             ops.stream,
         )?;
+        if n1 < block_len {
+            gpu.copy_d2d_async(
+                src_base.offset(n1 * row_bytes),
+                ring,
+                (block_len - n1) * row_bytes,
+                ops.stream,
+            )?;
+        }
     }
 
     prof(ops, "attention/core", || {
@@ -431,11 +449,12 @@ pub fn attention_batch(
                 sink: w.attn_sink,
                 seq_ids,
                 starts,
+                block_len,
                 out: s.o,
             },
         )
     })?;
-    attn_output(ops, w, s, wscratch, rope, t, out, tap)
+    attn_output(ops, w, s, wscratch, rope, total_t, out, tap)
 }
 
 /// The attention sub-layer AFTER the core: inverse RoPE of `s.o` (positions in `s.pos`), the
@@ -469,7 +488,7 @@ pub fn attn_output(
         ops.fp8_gemv_m1(s.o, &w.wo_a, s.o2, O_LORA, grp_k)?;
         return ops.linear_fp8_tiled(s.o2, &w.wo_b, wscratch, out, t);
     }
-    if t <= super::ops::GEMV_MAX_M && decode && ops.k.fp8_gemv_m8.is_some() {
+    if t <= 2 * MM_TILE && decode && ops.k.fp8_gemv_m8.is_some() {
         ops.fp8_gemv_rows(
             s.o,
             N_HEADS * HEAD_DIM,

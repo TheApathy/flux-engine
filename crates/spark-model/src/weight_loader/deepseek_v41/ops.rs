@@ -262,14 +262,22 @@ pub struct Dsv41Kernels {
     /// shape (provided `fp8_policy() == Fp8Policy::Pinned` and `!fp8_force_rowtile()`).
     pub fp8_fused: Option<Fp8Gemm>,
     /// Optional NVFP4 dense spine kernels (`fq15_ternary_moe::{dsv41_quant_fp8_to_nvfp4_sm121,
-    /// dsv41_nvfp4_gemv_rows_sm121, dsv41_dequant_nvfp4_to_bf16_sm121}`), loaded when
-    /// [`NVFP4_SPINE_ENV`]`=1`.
+    /// dsv41_nvfp4_gemv_m1_sm121, dsv41_nvfp4_gemv_rows_sm121, dsv41_nvfp4_tc_m{8,16}_sm121,
+    /// dsv41_nvfp4_shared_swiglu_{m1,tc_m8,tc_m16}_sm121, dsv41_dequant_nvfp4_to_bf16_sm121}`),
+    /// loaded when [`NVFP4_SPINE_ENV`] is enabled.
     pub nvfp4_quant: Option<KernelHandle>,
+    pub nvfp4_gemv_m1: Option<KernelHandle>,
     pub nvfp4_gemv_rows: Option<KernelHandle>,
+    pub nvfp4_tc_m8: Option<KernelHandle>,
+    pub nvfp4_tc_m16: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_m1: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_m8: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_m16: Option<KernelHandle>,
     pub nvfp4_dequant: Option<KernelHandle>,
     /// Optional per-row FP8 LM-head / embed kernels (`ATLAS_DSV41_FP8_HEAD=1` / `ATLAS_DSV41_FP8_EMBED=1`).
     pub fp8_head_quant: Option<KernelHandle>,
     pub fp8_head_gemv_rows: Option<KernelHandle>,
+    pub fp8_head_tc_m16: Option<KernelHandle>,
     pub fp8_embed_gather: Option<KernelHandle>,
 }
 
@@ -496,10 +504,64 @@ impl Dsv41Kernels {
             } else {
                 None
             },
+            nvfp4_gemv_m1: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_gemv_m1_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_gemv_m1_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
             nvfp4_gemv_rows: if flags.nvfp4_spine {
                 Some(
                     gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_gemv_rows_sm121")
                         .context("fq15_ternary_moe::dsv41_nvfp4_gemv_rows_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_tc_m8: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_m8_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_tc_m8_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_tc_m16: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_m16_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_tc_m16_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_m1: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_shared_swiglu_m1_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_nvfp4_shared_swiglu_m1_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_m8: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_shared_swiglu_tc_m8_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_nvfp4_shared_swiglu_tc_m8_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_m16: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_shared_swiglu_tc_m16_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_nvfp4_shared_swiglu_tc_m16_sm121 not in PTX",
+                        )?,
                 )
             } else {
                 None
@@ -528,6 +590,14 @@ impl Dsv41Kernels {
                 Some(
                     gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_gemv_rows_sm121")
                         .context("fq15_ternary_moe::dsv41_fp8_head_gemv_rows_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            fp8_head_tc_m16: if flags.fp8_head {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_tc_m16_sm121")
+                        .context("fq15_ternary_moe::dsv41_fp8_head_tc_m16_sm121 not in PTX")?,
                 )
             } else {
                 None
@@ -1168,7 +1238,7 @@ impl Ops<'_> {
         if m == 1 && decode_pass() && self.k.fp8_gemv_m1.is_some() {
             return self.fp8_gemv_m1(x, w, out, w.n, 0);
         }
-        if m <= GEMV_MAX_M && decode_pass() && self.k.fp8_gemv_m8.is_some() {
+        if m <= 2 * MM_TILE && decode_pass() && self.k.fp8_gemv_m8.is_some() {
             return self.fp8_gemv_rows(x, w.k, w, out, w.n, m, w.n, 0);
         }
         // The kernel choice depends on the WEIGHT (N, K) and pass kind only, never on M: every
@@ -1221,7 +1291,7 @@ impl Ops<'_> {
         if m == 1 && decode_pass() && self.k.fp8_gemv_m1.is_some() {
             return self.fp8_gemv_m1(x, w, out, w.n, 0);
         }
-        if m <= GEMV_MAX_M && decode_pass() && self.k.fp8_gemv_m8.is_some() {
+        if m <= 2 * MM_TILE && decode_pass() && self.k.fp8_gemv_m8.is_some() {
             return self.fp8_gemv_rows(x, w.k, w, out, w.n, m, w.n, 0);
         }
         let needed_bytes = w.n * w.k * 2;
@@ -1398,6 +1468,26 @@ impl Ops<'_> {
         hidden: usize,
     ) -> Result<()> {
         if let (Some(fh), Some(kernel)) = (head_fp8, self.k.fp8_head_gemv_rows) {
+            // M in 8..=16: single-pass Split-K CTA Tensor Core reads the 662 MiB head ONCE
+            // (~3.2-3.4 ms vs ~6.2 ms for two M=8 GEMV strips; bit-identical on M=8..12).
+            if (8..=MM_TILE).contains(&m)
+                && hidden.is_multiple_of(64)
+                && let Some(tc_kernel) = self.k.fp8_head_tc_m16
+            {
+                return KernelLaunch::new(self.gpu, tc_kernel)
+                    .grid([(vocab as u32).div_ceil(8), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(x)
+                    .arg_i32(hidden as i32)
+                    .arg_ptr(fh.fp8)
+                    .arg_ptr(fh.rscale)
+                    .arg_ptr(out)
+                    .arg_i32(vocab as i32)
+                    .arg_i32(vocab as i32)
+                    .arg_i32(hidden as i32)
+                    .arg_i32(m as i32)
+                    .launch(self.stream);
+            }
             let mut row = 0;
             while row < m {
                 let chunk = (m - row).min(GEMV_MAX_M);
@@ -1457,6 +1547,82 @@ impl Ops<'_> {
             .launch(self.stream)
     }
 
+    /// Fused NVFP4 shared expert `swiglu(x @ w1^T, x @ w3^T, limit)` for decode/verify passes
+    /// (`1 <= m <= 2 * MM_TILE`, strip-mined in chunks of `MM_TILE = 16`). Returns `Ok(true)` if
+    /// dispatched, `Ok(false)` if the caller should run the unfused `w1` + `w3` + `swiglu` path.
+    pub fn nvfp4_shared_swiglu(
+        &self,
+        x: DevicePtr,
+        w1: &Fp8Linear,
+        w3: &Fp8Linear,
+        out: DevicePtr,
+        m: usize,
+        limit: f32,
+    ) -> Result<bool> {
+        if !decode_pass() || !(1..=2 * MM_TILE).contains(&m) || w1.n != w3.n || w1.k != w3.k {
+            return Ok(false);
+        }
+        let (Some(nv1), Some(nv3)) = (w1.nvfp4, w3.nvfp4) else {
+            return Ok(false);
+        };
+        if m == 1
+            && w1.k.is_multiple_of(32)
+            && let Some(kernel) = self.k.nvfp4_shared_swiglu_m1
+        {
+            KernelLaunch::new(self.gpu, kernel)
+                .grid([(w1.n as u32).div_ceil(4), 1, 1])
+                .block([128, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(nv1.e2m1)
+                .arg_ptr(nv1.bscale)
+                .arg_ptr(nv1.rscale)
+                .arg_ptr(nv3.e2m1)
+                .arg_ptr(nv3.bscale)
+                .arg_ptr(nv3.rscale)
+                .arg_ptr(out)
+                .arg_i32(w1.n as i32)
+                .arg_i32(w1.k as i32)
+                .arg_f32(limit)
+                .launch(self.stream)?;
+            return Ok(true);
+        }
+        if m >= 2 && w1.k.is_multiple_of(128) && self.k.nvfp4_shared_swiglu_tc_m8.is_some() {
+            let mut row = 0;
+            while row < m {
+                let chunk = (m - row).min(MM_TILE);
+                let kernel = if chunk <= GEMV_MAX_M {
+                    self.k.nvfp4_shared_swiglu_tc_m8
+                } else {
+                    self.k.nvfp4_shared_swiglu_tc_m16
+                };
+                let Some(kernel) = kernel else {
+                    return Ok(false);
+                };
+                KernelLaunch::new(self.gpu, kernel)
+                    .grid([(w1.n as u32).div_ceil(8), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(x.offset(row * w1.k * 2))
+                    .arg_i32(w1.k as i32)
+                    .arg_ptr(nv1.e2m1)
+                    .arg_ptr(nv1.bscale)
+                    .arg_ptr(nv1.rscale)
+                    .arg_ptr(nv3.e2m1)
+                    .arg_ptr(nv3.bscale)
+                    .arg_ptr(nv3.rscale)
+                    .arg_ptr(out.offset(row * w1.n * 2))
+                    .arg_i32(w1.n as i32)
+                    .arg_i32(w1.n as i32)
+                    .arg_i32(w1.k as i32)
+                    .arg_i32(chunk as i32)
+                    .arg_f32(limit)
+                    .launch(self.stream)?;
+                row += chunk;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// `out[n] = x_g . dequant(w)[n]` for ONE activation row, reading the fp8 weight directly
     /// (`dsv41_decode.cu`) or its block-16 NVFP4 shadow when `ATLAS_DSV41_NVFP4_SPINE=1`.
     /// Row n uses activation group `n / n_per_group`, which starts `x_group_stride` elements
@@ -1469,19 +1635,39 @@ impl Ops<'_> {
         n_per_group: usize,
         x_group_stride: usize,
     ) -> Result<()> {
-        if let (Some(nv), Some(kernel)) = (w.nvfp4, self.k.nvfp4_gemv_rows) {
-            return self.nvfp4_gemv_rows_inner(
-                kernel,
-                x,
-                w.k,
-                nv,
-                w,
-                out,
-                w.n,
-                1,
-                n_per_group,
-                x_group_stride,
-            );
+        if let Some(nv) = w.nvfp4 {
+            if w.k.is_multiple_of(32)
+                && x_group_stride.is_multiple_of(8)
+                && let Some(kernel) = self.k.nvfp4_gemv_m1
+            {
+                return KernelLaunch::new(self.gpu, kernel)
+                    .grid([(w.n as u32).div_ceil(4), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(x)
+                    .arg_ptr(nv.e2m1)
+                    .arg_ptr(nv.bscale)
+                    .arg_ptr(nv.rscale)
+                    .arg_ptr(out)
+                    .arg_i32(w.n as i32)
+                    .arg_i32(w.k as i32)
+                    .arg_i32(n_per_group as i32)
+                    .arg_i32(x_group_stride as i32)
+                    .launch(self.stream);
+            }
+            if let Some(kernel) = self.k.nvfp4_gemv_rows {
+                return self.nvfp4_gemv_rows_inner(
+                    kernel,
+                    x,
+                    w.k,
+                    nv,
+                    w,
+                    out,
+                    w.n,
+                    1,
+                    n_per_group,
+                    x_group_stride,
+                );
+            }
         }
         let kernel = self.k.fp8_gemv_m1.context("fp8 GEMV not loaded")?;
         ensure!(
@@ -1504,8 +1690,9 @@ impl Ops<'_> {
             .launch(self.stream)
     }
 
-    /// [`Self::fp8_gemv_m1`] for `m` (<= 8) activation rows `ldx` elements apart, writing output
-    /// rows `ldo` apart. Each row is bit-identical to its own M = 1 call.
+    /// [`Self::fp8_gemv_m1`] for `m` (`1..=2*MM_TILE`) activation rows `ldx` elements apart, writing
+    /// output rows `ldo` apart. NVFP4 dispatches to Split-K CTA Tensor Core (`m16n8k16`) reading
+    /// weights ONCE per `<= 16`-row strip; native FP8 strip-mines `fp8_gemv_m8` in chunks of `<= 8`.
     #[allow(clippy::too_many_arguments)]
     pub fn fp8_gemv_rows(
         &self,
@@ -1518,23 +1705,74 @@ impl Ops<'_> {
         n_per_group: usize,
         x_group_stride: usize,
     ) -> Result<()> {
-        if let (Some(nv), Some(kernel)) = (w.nvfp4, self.k.nvfp4_gemv_rows) {
-            ensure!((1..=GEMV_MAX_M).contains(&m), "small-M nvfp4 GEMV: m = {m}");
-            return self.nvfp4_gemv_rows_inner(
-                kernel,
-                x,
-                ldx,
-                nv,
-                w,
-                out,
-                ldo,
-                m,
-                n_per_group,
-                x_group_stride,
-            );
+        ensure!((1..=2 * MM_TILE).contains(&m), "small-M GEMV: m = {m}");
+        if let Some(nv) = w.nvfp4 {
+            if m == 1 && ldx == w.k && ldo == w.n {
+                return self.fp8_gemv_m1(x, w, out, n_per_group, x_group_stride);
+            }
+            let tc_aligned = w.k.is_multiple_of(128)
+                && (n_per_group == w.n || n_per_group.is_multiple_of(8))
+                && ldx.is_multiple_of(2)
+                && x_group_stride.is_multiple_of(2);
+            if m >= 2 && tc_aligned && self.k.nvfp4_tc_m8.is_some() {
+                let mut row = 0;
+                let mut ok = true;
+                while row < m {
+                    let chunk = (m - row).min(MM_TILE);
+                    let tc = if chunk <= GEMV_MAX_M {
+                        self.k.nvfp4_tc_m8.map(|k| (k, 256u32))
+                    } else {
+                        self.k.nvfp4_tc_m16.map(|k| (k, 128u32))
+                    };
+                    if let Some((kernel, block)) = tc {
+                        KernelLaunch::new(self.gpu, kernel)
+                            .grid([(w.n as u32).div_ceil(8), 1, 1])
+                            .block([block, 1, 1])
+                            .arg_ptr(x.offset(row * ldx * 2))
+                            .arg_i32(ldx as i32)
+                            .arg_ptr(nv.e2m1)
+                            .arg_ptr(nv.bscale)
+                            .arg_ptr(nv.rscale)
+                            .arg_ptr(out.offset(row * ldo * 2))
+                            .arg_i32(ldo as i32)
+                            .arg_i32(w.n as i32)
+                            .arg_i32(w.k as i32)
+                            .arg_i32(chunk as i32)
+                            .arg_i32(n_per_group as i32)
+                            .arg_i32(x_group_stride as i32)
+                            .launch(self.stream)?;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                    row += chunk;
+                }
+                if ok {
+                    return Ok(());
+                }
+            }
+            if let Some(kernel) = self.k.nvfp4_gemv_rows {
+                let mut row = 0;
+                while row < m {
+                    let chunk = (m - row).min(GEMV_MAX_M);
+                    self.nvfp4_gemv_rows_inner(
+                        kernel,
+                        x.offset(row * ldx * 2),
+                        ldx,
+                        nv,
+                        w,
+                        out.offset(row * ldo * 2),
+                        ldo,
+                        chunk,
+                        n_per_group,
+                        x_group_stride,
+                    )?;
+                    row += chunk;
+                }
+                return Ok(());
+            }
         }
         let kernel = self.k.fp8_gemv_m8.context("small-M fp8 GEMV not loaded")?;
-        ensure!((1..=GEMV_MAX_M).contains(&m), "small-M fp8 GEMV: m = {m}");
         ensure!(
             w.k.is_multiple_of(16) && (n_per_group == w.n || n_per_group.is_multiple_of(32)),
             "fp8 GEMV extents: n {} k {} group {n_per_group}",
@@ -1545,21 +1783,27 @@ impl Ops<'_> {
             ldx.is_multiple_of(8),
             "fp8 GEMV: x row stride {ldx} must keep 16-byte alignment"
         );
-        KernelLaunch::new(self.gpu, kernel)
-            .grid([(w.n as u32).div_ceil(GEMV_WARPS), 1, 1])
-            .block([32 * GEMV_WARPS, 1, 1])
-            .arg_ptr(x)
-            .arg_ptr(w.weight)
-            .arg_ptr(w.scale)
-            .arg_ptr(out)
-            .arg_u32(w.n as u32)
-            .arg_u32(w.k as u32)
-            .arg_u32(n_per_group as u32)
-            .arg_u32(x_group_stride as u32)
-            .arg_u32(m as u32)
-            .arg_u32(ldx as u32)
-            .arg_u32(ldo as u32)
-            .launch(self.stream)
+        let mut row = 0;
+        while row < m {
+            let chunk = (m - row).min(GEMV_MAX_M);
+            KernelLaunch::new(self.gpu, kernel)
+                .grid([(w.n as u32).div_ceil(GEMV_WARPS), 1, 1])
+                .block([32 * GEMV_WARPS, 1, 1])
+                .arg_ptr(x.offset(row * ldx * 2))
+                .arg_ptr(w.weight)
+                .arg_ptr(w.scale)
+                .arg_ptr(out.offset(row * ldo * 2))
+                .arg_u32(w.n as u32)
+                .arg_u32(w.k as u32)
+                .arg_u32(n_per_group as u32)
+                .arg_u32(x_group_stride as u32)
+                .arg_u32(chunk as u32)
+                .arg_u32(ldx as u32)
+                .arg_u32(ldo as u32)
+                .launch(self.stream)?;
+            row += chunk;
+        }
+        Ok(())
     }
 
     /// `pos[i] = *dstart + i`, `wpos[i, j] = *dstart + i - (window-1) + j` (-1 below 0), for the
@@ -1613,8 +1857,9 @@ impl Ops<'_> {
         if w.weight.0 == 0
             && let (Some(nv), Some(kernel)) = (w.nvfp4, self.k.nvfp4_dequant)
         {
+            let blocks = w.n * (w.k / 16);
             return KernelLaunch::new(self.gpu, kernel)
-                .grid([div_ceil(w.k as u32, BLOCK), w.n as u32, 1])
+                .grid([grid_1d(blocks)?, 1, 1])
                 .block([BLOCK, 1, 1])
                 .arg_ptr(nv.e2m1)
                 .arg_ptr(nv.bscale)

@@ -522,6 +522,9 @@ pub fn process_decode_logits(
     let mut gen_tokens_emitted: u64 = 0;
     for (i, (tok, mut logprobs)) in new_tokens.into_iter().enumerate() {
         let a = &mut active[i];
+        if a.finished {
+            continue;
+        }
         // Cooperative cancellation (a stream-side stop string or loop guard):
         // end here, like speculative `emit_token` does, and drop the sample.
         // The serial path never read the flag, so a matched stop string only

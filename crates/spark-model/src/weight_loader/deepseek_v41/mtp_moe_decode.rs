@@ -53,16 +53,20 @@ pub fn mtp_q2_enabled() -> bool {
 pub const MTP_MODULE: &str = "mtp_moe_decode";
 pub const MTP_EXPERTS: usize = 128;
 pub const MTP_TOP_K: usize = 3;
-pub const MTP_MAX_T: usize = 8;
+/// Maximum rows supported in a single MTP MoE pass (covers batched DSpark drafting: `C <= 6`,
+/// `C * B <= 30 <= 32`). Legacy FP4/Q2 strips above `MTP_LEGACY_MAX_T = 8`.
+pub const MTP_MAX_T: usize = 32;
+const MTP_LEGACY_MAX_T: usize = 8;
 /// Layer id of draft block 0 (`fwd::block` is called with 40 + k).
 pub const MTP_LAYER0: usize = 40;
 const WARPS: u32 = 8;
-const GROUP_INTS: usize = 2 + MTP_MAX_T;
+/// Matches `MTP_GI = 2 + MTP_MAXR` (`MTP_MAXR = 8`) in `mtp_moe_decode.cu`.
+const GROUP_INTS: usize = 2 + MTP_LEGACY_MAX_T;
 const MAX_ROWS: usize = MTP_MAX_T * MTP_TOP_K;
 const HIDDEN: usize = 5120;
 const INTER: usize = 2304;
 const MTP_APEX_FORMAT: &str = "dsv41-mtp-qtip-apex-k128";
-const APEX_VERIFY_SMEM: u32 = 16384 + 16 * 128 * 4;
+const APEX_VERIFY_SMEM: u32 = 20_480;
 
 struct RouterKernels {
     router: KernelHandle,
@@ -580,6 +584,23 @@ impl MtpMoeDecode {
             .get(blk)
             .with_context(|| format!("DSpark MoE: no block {blk}"))?;
         let gpu = self.gpu.as_ref();
+        // Legacy FP4/Q2 groups cap at `MTP_LEGACY_MAX_T = 8` rows per expert (`MTP_MAXR = 8`), so
+        // strip-mine larger batched drafts in lossless `<= 8`-row chunks.
+        if matches!(&self.backend, MtpMoeBackend::Fp4OrQ2(_)) && t > MTP_LEGACY_MAX_T {
+            let mut row = 0;
+            while row < t {
+                let chunk = (t - row).min(MTP_LEGACY_MAX_T);
+                self.forward_block(
+                    blk,
+                    y.offset(row * HIDDEN * 2),
+                    out.offset(row * HIDDEN * 2),
+                    chunk,
+                    stream,
+                )?;
+                row += chunk;
+            }
+            return Ok(());
+        }
         KernelLaunch::new(gpu, self.router_k.router)
             .grid([(MTP_EXPERTS as u32).div_ceil(WARPS), t as u32, 1])
             .block([32 * WARPS, 1, 1])
@@ -691,10 +712,12 @@ impl MtpMoeDecode {
                 };
 
                 if t == 1 {
+                    let hidden_smem = ((HIDDEN >> 1).div_ceil(256) * 256 * 4) as u32;
+                    let inter_smem = ((INTER >> 1).div_ceil(256) * 256 * 4) as u32;
                     KernelLaunch::new(gpu, apex.gate_up_v2)
                         .grid([(INTER as u32).div_ceil(16), n_picks as u32, 1])
                         .block([256, 1, 1])
-                        .shared_mem((16384 + HIDDEN * 2) as u32)
+                        .shared_mem(hidden_smem)
                         .arg_ptr(apex.lut4096_dev)
                         .arg_ptr(ab.expert_ptrs)
                         .arg_ptr(ab.meta_dev)
@@ -713,7 +736,7 @@ impl MtpMoeDecode {
                     KernelLaunch::new(gpu, apex.down_v2)
                         .grid([(HIDDEN as u32).div_ceil(16), t as u32, 1])
                         .block([256, 1, 1])
-                        .shared_mem((16384 + INTER * 2) as u32)
+                        .shared_mem(inter_smem)
                         .arg_ptr(apex.lut4096_dev)
                         .arg_ptr(ab.expert_ptrs)
                         .arg_ptr(ab.meta_dev)
