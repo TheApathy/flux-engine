@@ -294,9 +294,17 @@ impl Dspark {
         let seed = fwd.dspark_seed.context("DSpark seed buffer")?;
         let (d, eps, gpu) = (fwd.dims.hidden, fwd.dims.norm_eps, ops.gpu);
         let wscratch = fwd.scratch.wscratch;
+        let wscratch_bytes = fwd.scratch.wscratch_bytes;
         let pos: Vec<i32> = (start..start + rows).map(|p| p as i32).collect();
         gpu.copy_h2d_async(bytemuck_i32(&pos), self.seed_pos, ops.stream)?;
-        ops.linear_fp8_tiled(seed, &w.head.main_proj, wscratch, self.main_x, rows)?;
+        ops.linear_fp8_tiled_capped(
+            seed,
+            &w.head.main_proj,
+            wscratch,
+            wscratch_bytes,
+            self.main_x,
+            rows,
+        )?;
         ops.rmsnorm(self.main_x, w.head.main_norm, self.main_x, rows, d, eps)?;
         let row = HEAD_DIM * 2;
         let rings = self.rings_for(seq_id);
@@ -364,8 +372,16 @@ impl Dspark {
         let seed = fwd.dspark_seed.context("DSpark seed buffer")?;
         let (d, eps, gpu) = (fwd.dims.hidden, fwd.dims.norm_eps, ops.gpu);
         let wscratch = fwd.scratch.wscratch;
+        let wscratch_bytes = fwd.scratch.wscratch_bytes;
         gpu.copy_h2d_async(bytemuck_i32(&pos), self.seed_pos, ops.stream)?;
-        ops.linear_fp8_tiled(seed, &w.head.main_proj, wscratch, self.main_x, rows)?;
+        ops.linear_fp8_tiled_capped(
+            seed,
+            &w.head.main_proj,
+            wscratch,
+            wscratch_bytes,
+            self.main_x,
+            rows,
+        )?;
         ops.rmsnorm(self.main_x, w.head.main_norm, self.main_x, rows, d, eps)?;
         let row = HEAD_DIM * 2;
         for (k, blk) in w.blocks.iter().enumerate() {

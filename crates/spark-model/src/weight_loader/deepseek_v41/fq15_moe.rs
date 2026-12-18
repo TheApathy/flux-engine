@@ -730,6 +730,29 @@ fn uma_headroom_gib_from(mut get: impl FnMut(&str) -> Option<String>) -> f64 {
     ((floor_mib / 1024.0) + UMA_HEADROOM_MARGIN_GIB).max(MIN_UMA_HEADROOM_GIB)
 }
 
+/// Resolves how many leading layers fit in UMA within `budget_bytes`.
+///
+/// When all layers fit, no NVMe overflow staging slab is allocated (`resident == layer_bytes.len()`).
+/// Otherwise, accounts for the single overflow staging slab (sized to the largest non-resident
+/// layer) inside `budget_bytes` so staging never overshoots the UMA headroom floor or falls into a
+/// 1-layer spill that consumes the same RAM as full residency.
+fn resolve_resident_limit(layer_bytes: &[usize], budget_bytes: u64) -> usize {
+    let total: u64 = layer_bytes.iter().map(|&b| b as u64).sum();
+    if total <= budget_bytes {
+        return layer_bytes.len();
+    }
+    let mut prefix = 0u64;
+    let mut best = 0usize;
+    for (i, &lb) in layer_bytes.iter().enumerate() {
+        let max_tail = layer_bytes[i..].iter().copied().max().unwrap_or(0) as u64;
+        if prefix.saturating_add(max_tail) <= budget_bytes {
+            best = i;
+        }
+        prefix = prefix.saturating_add(lb as u64);
+    }
+    best
+}
+
 fn resolve_uma_headroom_gib() -> f64 {
     uma_headroom_gib_from(|k| std::env::var(k).ok())
 }
@@ -1131,19 +1154,11 @@ impl Fq15RoutedMoe {
             } else {
                 let avail = mem_available_gib();
                 let headroom = resolve_uma_headroom_gib();
-                let budget = (avail - headroom).max(0.0);
-                let mut acc_gib = 0.0;
-                let mut count = 0usize;
-                for l in 0..num_layers {
-                    let lg = (layer_payload_bytes(l) as f64) / (1024.0 * 1024.0 * 1024.0);
-                    if acc_gib + lg <= budget {
-                        acc_gib += lg;
-                        count += 1;
-                    } else {
-                        break;
-                    }
-                }
-                count
+                let budget_bytes =
+                    ((avail - headroom).max(0.0) * (1024.0 * 1024.0 * 1024.0)) as u64;
+                let all_layer_bytes: Vec<usize> =
+                    (0..num_layers).map(&layer_payload_bytes).collect();
+                resolve_resident_limit(&all_layer_bytes, budget_bytes)
             }
         } else {
             num_layers
@@ -1383,7 +1398,9 @@ impl Fq15RoutedMoe {
                 vp_gain_down: l_vp_dn,
                 apex: apex_layer_dev,
             });
-            allocs.adopt(r.gate_w);
+            if r.gate_w.0 != 0 {
+                allocs.adopt(r.gate_w);
+            }
             ordered_routers.push(r);
         }
 
@@ -2960,5 +2977,19 @@ mod tests {
                 .abs()
                 < 1e-6
         );
+    }
+
+    #[test]
+    fn resident_limit_avoids_overflow_slab_overshoot() {
+        let layers = [2_000usize, 2_000, 2_000, 3_500];
+        // Exact fit for all 4 layers: zero overflow slab needed.
+        assert_eq!(resolve_resident_limit(&layers, 9_500), 4);
+        // 1 byte short of all 4: 3 resident + 3,500 slab == 9,500 > 9,499, so falls back to 2
+        // resident + 3,500 slab == 7,500 <= 9,499 (never exceeds budget).
+        assert_eq!(resolve_resident_limit(&layers, 9_499), 2);
+        // 7,500 fits 2 resident (4,000) + 3,500 slab cleanly.
+        assert_eq!(resolve_resident_limit(&layers, 7_500), 2);
+        // Budget smaller than a single tail slab yields 0 resident.
+        assert_eq!(resolve_resident_limit(&layers, 1_000), 0);
     }
 }

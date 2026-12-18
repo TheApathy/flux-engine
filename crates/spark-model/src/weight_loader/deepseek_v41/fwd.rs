@@ -168,7 +168,14 @@ impl EngramProj {
         dims: &V41Dims,
     ) -> Result<()> {
         ops.engram_rows_bf16(rows, dead, s.engram_rows_bf16, t * ENGRAM_ROW_WIDTH)?;
-        ops.linear_fp8_tiled(s.engram_rows_bf16, &self.wkv, s.wscratch, s.engram_kv, t)?;
+        ops.linear_fp8_tiled_capped(
+            s.engram_rows_bf16,
+            &self.wkv,
+            s.wscratch,
+            s.wscratch_bytes,
+            s.engram_kv,
+            t,
+        )?;
         ops.engram_gate(
             h,
             s.engram_kv,

@@ -443,6 +443,11 @@ impl V41Forward {
                         ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
                         total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
                     }
+                    if let Some(engram) = &mut b.engram {
+                        ops.quantize_fp8_linear_to_nvfp4(&mut engram.wkv, &mut track)?;
+                        let w = &engram.wkv;
+                        total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                    }
                 }
             }
             ops.gpu.synchronize(ops.stream)?;
@@ -488,11 +493,14 @@ impl V41Forward {
                         ] {
                             release_linear(l, suffix, w)?;
                         }
+                        if let Some(engram) = &mut b.engram {
+                            release_linear(l, "engram.wkv", &mut engram.wkv)?;
+                        }
                     }
                 }
             }
             let scope_desc = if quant_attn {
-                "shared + attn"
+                "shared + attn + engram"
             } else {
                 "shared_only (attn stays FP8)"
             };
@@ -505,13 +513,13 @@ impl V41Forward {
                 t0.elapsed().as_secs_f64()
             );
         }
+        // `EngramProj::forward` and `Dspark::seed` row-slice oversized linears (`engram.wkv`
+        // [25600, 6144] and `mtp.0.main_proj` [5120, 15360]) via `linear_fp8_tiled_capped`, so
+        // `wscratch` only needs to fit the largest per-layer attn/shared linear (80 MiB for
+        // `wq_b`/`wo_b`, down from 300 MiB for un-sliced `engram.wkv`).
         let largest = blocks
             .iter()
-            .flat_map(|b| {
-                [b.shared.w1, b.shared.w2, b.shared.w3]
-                    .into_iter()
-                    .chain(b.engram.as_ref().map(|e| e.wkv))
-            })
+            .flat_map(|b| [b.shared.w1, b.shared.w2, b.shared.w3].into_iter())
             .map(|w| w.n * w.k)
             .chain(attn.iter().map(|a| a.largest_weight()))
             .max()
@@ -722,6 +730,11 @@ impl V41Forward {
         for b in &self.blocks {
             if let Some(e) = &b.engram {
                 a.adopt(e.weight);
+                if let Some(nv) = e.wkv.nvfp4 {
+                    a.adopt(nv.e2m1);
+                    a.adopt(nv.bscale);
+                    a.adopt(nv.rscale);
+                }
             }
             for w in [&b.shared.w1, &b.shared.w2, &b.shared.w3] {
                 if let Some(nv) = w.nvfp4 {
@@ -740,7 +753,139 @@ impl V41Forward {
                 }
             }
         }
+        if let Some(ds) = &self.dspark {
+            if let Some(nv) = ds.head.main_proj.nvfp4 {
+                a.adopt(nv.e2m1);
+                a.adopt(nv.bscale);
+                a.adopt(nv.rscale);
+            }
+            for blk in &ds.blocks {
+                for w in [
+                    &blk.shared.w1,
+                    &blk.shared.w2,
+                    &blk.shared.w3,
+                    &blk.attn.wq_a,
+                    &blk.attn.wq_b,
+                    &blk.attn.wkv,
+                    &blk.attn.wo_a,
+                    &blk.attn.wo_b,
+                ] {
+                    if let Some(nv) = w.nvfp4 {
+                        a.adopt(nv.e2m1);
+                        a.adopt(nv.bscale);
+                        a.adopt(nv.rscale);
+                    }
+                }
+            }
+        }
         self.allocs = a;
+    }
+
+    /// Quantizes DSpark drafter dense FP8 linears (`mtp.{0,1,2}` attention, shared experts, and
+    /// `mtp.0.main_proj`, ~539 MiB FP8 -> ~303 MiB NVFP4) when `ATLAS_DSV41_NVFP4_SPINE=all`,
+    /// reclaiming the source FP8 tensors from `store`. Call before [`Self::own_allocations`] and
+    /// [`super::dspark::Dspark::new_with_apex`].
+    ///
+    /// # Errors
+    /// Returns an error if GPU quantization or store reclamation fails.
+    pub fn quantize_dspark_spine_to_nvfp4(&mut self, store: &WeightStore, ops: &Ops) -> Result<()> {
+        if super::ops::nvfp4_spine_mode() != super::ops::Nvfp4SpineMode::All {
+            return Ok(());
+        }
+        let Some(ds) = &mut self.dspark else {
+            return Ok(());
+        };
+        struct AllocGuard<'a> {
+            gpu: &'a dyn GpuBackend,
+            ptrs: Vec<DevicePtr>,
+        }
+        impl Drop for AllocGuard<'_> {
+            fn drop(&mut self) {
+                for p in self.ptrs.drain(..).rev() {
+                    if let Err(e) = self.gpu.free(p) {
+                        tracing::warn!(
+                            "quantize_dspark_spine_to_nvfp4 cleanup: freeing {:#x} failed: {e}",
+                            p.0
+                        );
+                    }
+                }
+            }
+        }
+        let mut guard = AllocGuard {
+            gpu: ops.gpu,
+            ptrs: Vec::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        let mut track = |p: DevicePtr| guard.ptrs.push(p);
+        ops.quantize_fp8_linear_to_nvfp4(&mut ds.head.main_proj, &mut track)?;
+        {
+            let w = &ds.head.main_proj;
+            total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+        }
+        for blk in &mut ds.blocks {
+            for w in [
+                &mut blk.shared.w1,
+                &mut blk.shared.w2,
+                &mut blk.shared.w3,
+                &mut blk.attn.wq_a,
+                &mut blk.attn.wq_b,
+                &mut blk.attn.wkv,
+                &mut blk.attn.wo_a,
+                &mut blk.attn.wo_b,
+            ] {
+                ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
+                total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+            }
+        }
+        ops.gpu.synchronize(ops.stream)?;
+        guard.ptrs.clear();
+
+        let reclaim_fp8 = std::env::var("ATLAS_DSV41_NVFP4_RECLAIM_FP8").as_deref() != Ok("0");
+        let mut freed_bytes = 0usize;
+        if reclaim_fp8 {
+            use spark_runtime::weights::WeightDtype;
+            let mut release_linear = |prefix: &str, w: &mut super::ops::Fp8Linear| -> Result<()> {
+                let wname = format!("{prefix}.weight");
+                let sname = format!("{prefix}.scale");
+                freed_bytes += store.release_consumed_alias(
+                    &wname,
+                    w.weight,
+                    WeightDtype::FP8E4M3,
+                    ops.gpu,
+                )?;
+                freed_bytes +=
+                    store.release_consumed_alias(&sname, w.scale, WeightDtype::FP8E8M0, ops.gpu)?;
+                w.weight = DevicePtr(0);
+                w.scale = DevicePtr(0);
+                Ok(())
+            };
+            release_linear("mtp.0.main_proj", &mut ds.head.main_proj)?;
+            for blk in &mut ds.blocks {
+                let k = blk.k;
+                for (suffix, w) in [
+                    ("ffn.shared_experts.w1", &mut blk.shared.w1),
+                    ("ffn.shared_experts.w2", &mut blk.shared.w2),
+                    ("ffn.shared_experts.w3", &mut blk.shared.w3),
+                    ("attn.wq_a", &mut blk.attn.wq_a),
+                    ("attn.wq_b", &mut blk.attn.wq_b),
+                    ("attn.wkv", &mut blk.attn.wkv),
+                    ("attn.wo_a", &mut blk.attn.wo_a),
+                    ("attn.wo_b", &mut blk.attn.wo_b),
+                ] {
+                    release_linear(&format!("mtp.{k}.{suffix}"), w)?;
+                }
+            }
+        }
+        tracing::info!(
+            "dsv41: quantized {} DSpark MTP dense blocks + main_proj to block-16 NVFP4 \
+             ({:.0} MiB, reclaimed {:.0} MiB FP8) in {:.2}s",
+            ds.blocks.len(),
+            total_bytes as f64 / (1024.0 * 1024.0),
+            freed_bytes as f64 / (1024.0 * 1024.0),
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 
     fn rope(&self, layer: usize) -> &RopeTable {

@@ -73,6 +73,65 @@ pub struct RouterF32 {
 }
 
 impl RouterF32 {
+    fn load_biases(
+        store: &WeightStore,
+        p: &str,
+        gpu: &dyn GpuBackend,
+    ) -> Result<(Vec<f32>, Vec<f32>)> {
+        let host_f32 = |name: &str| -> Result<Vec<f32>> {
+            let t = store.get(name)?;
+            ensure!(
+                t.dtype == WeightDtype::FP32,
+                "{name}: expected F32 (a bf16 cast rounds the \
+                ~9.8 bias to 0.0625 steps, coarser than the spread that decides routing)"
+            );
+            ensure!(t.shape == [ROUTER_EXPERTS], "{name}: shape {:?}", t.shape);
+            let mut bytes = vec![0u8; ROUTER_EXPERTS * 4];
+            gpu.copy_d2h(t.ptr, &mut bytes)?;
+            Ok(bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect())
+        };
+        let bias = host_f32(&format!("{p}.bias"))?;
+        let bias_vl = host_f32(&format!("{p}.bias_vl"))?;
+        Ok((bias, bias_vl))
+    }
+
+    /// Loads router weights without allocating the widened FP32 copy (`300 MiB` saved across 40
+    /// layers). Suitable for MoE backends (`Fq15RoutedMoe`, `Fq4RoutedMoe`) that always run the
+    /// bit-exact BF16-weight router kernel (`dsv41_router_logits_decode_bf16w`).
+    ///
+    /// # Errors
+    /// Returns an error if the store is missing `layers.{layer}.ffn.gate.{weight,bias,bias_vl}`
+    /// or any tensor has an unexpected dtype or shape.
+    pub fn load_bf16_only(
+        store: &WeightStore,
+        layer: usize,
+        hidden: usize,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Self> {
+        let p = format!("layers.{layer}.ffn.gate");
+        let w = store.get(&format!("{p}.weight"))?;
+        ensure!(
+            w.dtype == WeightDtype::BF16,
+            "{p}.weight: expected BF16, got {:?}",
+            w.dtype
+        );
+        ensure!(
+            w.shape == [ROUTER_EXPERTS, hidden],
+            "{p}.weight: shape {:?}",
+            w.shape
+        );
+        let (bias, bias_vl) = Self::load_biases(store, &p, gpu)?;
+        Ok(Self {
+            gate_w: DevicePtr(0),
+            gate_w_bf16: Some(w.ptr),
+            bias,
+            bias_vl,
+        })
+    }
+
     /// From the weight store (`layers.N.ffn.gate.{weight,bias,bias_vl}`).
     pub fn load(
         store: &WeightStore,
@@ -122,23 +181,7 @@ impl RouterF32 {
             .arg_u64(n as u64)
             .launch(stream)?;
         gpu.synchronize(stream)?;
-        let host_f32 = |name: &str| -> Result<Vec<f32>> {
-            let t = store.get(name)?;
-            ensure!(
-                t.dtype == WeightDtype::FP32,
-                "{name}: expected F32 (a bf16 cast rounds the \
-                ~9.8 bias to 0.0625 steps, coarser than the spread that decides routing)"
-            );
-            ensure!(t.shape == [ROUTER_EXPERTS], "{name}: shape {:?}", t.shape);
-            let mut bytes = vec![0u8; ROUTER_EXPERTS * 4];
-            gpu.copy_d2h(t.ptr, &mut bytes)?;
-            Ok(bytes
-                .chunks_exact(4)
-                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-                .collect())
-        };
-        let bias = host_f32(&format!("{p}.bias"))?;
-        let bias_vl = host_f32(&format!("{p}.bias_vl"))?;
+        let (bias, bias_vl) = Self::load_biases(store, &p, gpu)?;
         Ok(Self {
             gate_w: gate_guard.ptr.take().expect("gate_w guard armed"),
             gate_w_bf16: Some(w.ptr),

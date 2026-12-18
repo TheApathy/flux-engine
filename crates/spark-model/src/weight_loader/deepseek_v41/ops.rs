@@ -1201,6 +1201,72 @@ impl Ops<'_> {
         })
     }
 
+    /// Like [`Self::linear_fp8_tiled`], but when the fallback bf16 dequantization of `w` exceeds
+    /// `scratch_bytes`, slices `w` along output rows (`n`) in multiples of 32 so oversized weights
+    /// (`engram.wkv`, `mtp.0.main_proj`) fit inside a smaller shared `wscratch` buffer with
+    /// bit-identical outputs.
+    ///
+    /// # Errors
+    /// Returns an error if `scratch_bytes` cannot hold even 32 dequantized rows of `w` or if any
+    /// underlying GPU launch fails.
+    pub fn linear_fp8_tiled_capped(
+        &self,
+        x: DevicePtr,
+        w: &Fp8Linear,
+        scratch: DevicePtr,
+        scratch_bytes: usize,
+        out: DevicePtr,
+        m: usize,
+    ) -> Result<()> {
+        if m == 1 && decode_pass() && self.k.fp8_gemv_m1.is_some() {
+            return self.fp8_gemv_m1(x, w, out, w.n, 0);
+        }
+        if m <= GEMV_MAX_M && decode_pass() && self.k.fp8_gemv_m8.is_some() {
+            return self.fp8_gemv_rows(x, w.k, w, out, w.n, m, w.n, 0);
+        }
+        let needed_bytes = w.n * w.k * 2;
+        if needed_bytes <= scratch_bytes {
+            return self.linear_fp8_tiled(x, w, scratch, out, m);
+        }
+        let fused_here = (fp8_fused_all() && fused_wins(w.n, w.k))
+            || (replay_fused_enabled()
+                && replay_pass()
+                && w.n.is_multiple_of(128)
+                && w.k.is_multiple_of(32));
+        if let Some(f) = self.k.fp8_fused
+            && w.weight.0 != 0
+            && !fp8_force_rowtile()
+            && fp8_policy() == Fp8Policy::Pinned
+            && fused_here
+        {
+            return prof(self, "dense/fused", || {
+                f.linear(self.gpu, x, w.k, w, out, w.n, m, self.stream)
+            });
+        }
+        let row_bytes = w.k * 2;
+        let max_rows = (scratch_bytes / row_bytes) & !31usize;
+        ensure!(
+            max_rows >= 32,
+            "linear_fp8_tiled_capped: wscratch ({scratch_bytes} B) cannot hold 32 rows of k={}",
+            w.k
+        );
+        let mut r0 = 0usize;
+        while r0 < w.n {
+            let rn = (w.n - r0).min(max_rows);
+            let sub = w.row_slice(r0, rn)?;
+            prof(self, "dense/dequant", || self.dequant(&sub, scratch))?;
+            prof(self, "dense/gemm", || {
+                if m > MM_TILE && !fp8_force_rowtile() {
+                    self.linear_bf16_policy(x, w.k, scratch, out.offset(r0 * 2), w.n, m, rn, w.k)
+                } else {
+                    self.linear_bf16_tiled(x, w.k, scratch, out.offset(r0 * 2), w.n, m, rn, w.k)
+                }
+            })?;
+            r0 += rn;
+        }
+        Ok(())
+    }
+
     /// A bf16 GEMM with M > MM_TILE issued under [`fp8_policy`] (the FP8 dense row policy).
     #[allow(clippy::too_many_arguments)]
     pub fn linear_bf16_policy(
@@ -1659,6 +1725,52 @@ pub struct Fp8Linear {
 }
 
 impl Fp8Linear {
+    /// Returns a contiguous row slice `[row_start .. row_start + row_count, k]` of this linear.
+    ///
+    /// `row_start` must be a multiple of 32 (FP8 block-32 scale alignment), and `row_count` must
+    /// either be a multiple of 32 or reach `self.n`.
+    ///
+    /// # Errors
+    /// Returns an error if alignment or bounds checks fail.
+    pub fn row_slice(&self, row_start: usize, row_count: usize) -> Result<Self> {
+        ensure!(
+            row_start.is_multiple_of(32),
+            "Fp8Linear::row_slice: row_start {row_start} must be a multiple of 32"
+        );
+        ensure!(
+            row_count > 0 && row_start + row_count <= self.n,
+            "Fp8Linear::row_slice: [{row_start}..+{row_count}] out of bounds for n={}",
+            self.n
+        );
+        ensure!(
+            row_count.is_multiple_of(32) || row_start + row_count == self.n,
+            "Fp8Linear::row_slice: row_count {row_count} must be a multiple of 32 unless reaching n={}",
+            self.n
+        );
+        let weight = if self.weight.0 != 0 {
+            self.weight.offset(row_start * self.k)
+        } else {
+            DevicePtr(0)
+        };
+        let scale = if self.scale.0 != 0 {
+            self.scale.offset((row_start / 32) * self.k.div_ceil(32))
+        } else {
+            DevicePtr(0)
+        };
+        let nvfp4 = self.nvfp4.map(|nv| Nvfp4SpineWeight {
+            e2m1: nv.e2m1.offset(row_start * (self.k / 2)),
+            bscale: nv.bscale.offset(row_start * (self.k / 16)),
+            rscale: nv.rscale.offset(row_start * 4),
+        });
+        Ok(Self {
+            weight,
+            scale,
+            n: row_count,
+            k: self.k,
+            nvfp4,
+        })
+    }
+
     /// `prefix` is e.g. `layers.2.attn.wq_a` (reads `.weight` and `.scale`).
     pub fn load(store: &WeightStore, prefix: &str, n: usize, k: usize) -> Result<Self> {
         let w = store.get(&format!("{prefix}.weight"))?;
@@ -1940,5 +2052,40 @@ mod tests {
             Nvfp4SpineMode::from_env_value(Some("all")),
             Nvfp4SpineMode::All
         );
+    }
+
+    #[test]
+    fn fp8_linear_row_slice_offsets_fp8_and_nvfp4() {
+        let base = Fp8Linear {
+            weight: DevicePtr(0x10_0000),
+            scale: DevicePtr(0x20_0000),
+            n: 25_600,
+            k: 6_144,
+            nvfp4: Some(Nvfp4SpineWeight {
+                e2m1: DevicePtr(0x30_0000),
+                bscale: DevicePtr(0x40_0000),
+                rscale: DevicePtr(0x50_0000),
+            }),
+        };
+        let s = base.row_slice(5_120, 5_120).expect("aligned slice");
+        assert_eq!(s.n, 5_120);
+        assert_eq!(s.k, 6_144);
+        assert_eq!(s.weight.0, 0x10_0000 + (5_120 * 6_144) as u64);
+        assert_eq!(s.scale.0, 0x20_0000 + ((5_120 / 32) * (6_144 / 32)) as u64);
+        let nv = s.nvfp4.expect("nvfp4 preserved");
+        assert_eq!(nv.e2m1.0, 0x30_0000 + (5_120 * 3_072) as u64);
+        assert_eq!(nv.bscale.0, 0x40_0000 + (5_120 * 384) as u64);
+        assert_eq!(nv.rscale.0, 0x50_0000 + (5_120 * 4) as u64);
+
+        let reclaimed = Fp8Linear {
+            weight: DevicePtr(0),
+            scale: DevicePtr(0),
+            ..base
+        };
+        let sr = reclaimed.row_slice(10_240, 5_120).expect("reclaimed slice");
+        assert_eq!(sr.weight.0, 0);
+        assert_eq!(sr.scale.0, 0);
+        assert!(base.row_slice(16, 5_120).is_err());
+        assert!(base.row_slice(25_600, 32).is_err());
     }
 }

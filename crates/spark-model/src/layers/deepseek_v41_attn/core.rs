@@ -624,22 +624,38 @@ impl Dsv41SparseCore {
                 let wkv_bf = bf16_tensor(store, &p("compressor.wkv.weight"), &[HEAD_DIM, HIDDEN])?;
                 let (wkv, wgate) = if ratio == 2 {
                     let g = bf16_tensor(store, &p("compressor.wgate.weight"), &[HEAD_DIM, HIDDEN])?;
-                    (
-                        dev_f32_copy(
-                            gpu,
-                            cvt,
+                    let wkv_f32 = dev_f32_copy(
+                        gpu,
+                        cvt,
+                        wkv_bf,
+                        alloc(HEAD_DIM * HIDDEN * 4)?,
+                        HEAD_DIM * HIDDEN,
+                    )?;
+                    let wgate_f32 = dev_f32_copy(
+                        gpu,
+                        cvt,
+                        g,
+                        alloc(HEAD_DIM * HIDDEN * 4)?,
+                        HEAD_DIM * HIDDEN,
+                    )?;
+                    if slot_mode == SlotMode::ExplicitPerSequence
+                        && std::env::var("ATLAS_DSV41_NVFP4_RECLAIM_FP8").as_deref() != Ok("0")
+                    {
+                        gpu.synchronize(gpu.default_stream())?;
+                        let _ = store.release_consumed_alias(
+                            &p("compressor.wkv.weight"),
                             wkv_bf,
-                            alloc(HEAD_DIM * HIDDEN * 4)?,
-                            HEAD_DIM * HIDDEN,
-                        )?,
-                        Some(dev_f32_copy(
+                            WeightDtype::BF16,
                             gpu,
-                            cvt,
+                        )?;
+                        let _ = store.release_consumed_alias(
+                            &p("compressor.wgate.weight"),
                             g,
-                            alloc(HEAD_DIM * HIDDEN * 4)?,
-                            HEAD_DIM * HIDDEN,
-                        )?),
-                    )
+                            WeightDtype::BF16,
+                            gpu,
+                        )?;
+                    }
+                    (wkv_f32, Some(wgate_f32))
                 } else {
                     (wkv_bf, None)
                 };

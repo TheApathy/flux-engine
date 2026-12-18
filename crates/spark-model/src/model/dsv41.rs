@@ -103,7 +103,7 @@ fn build_lanes(
             .map(|l| {
                 Ok((
                     l,
-                    RouterF32::load(store, l, config.hidden_size, gpu, kernels, stream)?,
+                    RouterF32::load_bf16_only(store, l, config.hidden_size, gpu)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -131,7 +131,7 @@ fn build_lanes(
             .map(|l| {
                 Ok((
                     l,
-                    RouterF32::load(store, l, config.hidden_size, gpu, kernels, stream)?,
+                    RouterF32::load_bf16_only(store, l, config.hidden_size, gpu)?,
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -386,6 +386,7 @@ impl Dsv41Model {
                 )?,
             );
             fwd.enable_dspark_seed(gpu)?;
+            fwd.quantize_dspark_spine_to_nvfp4(store, &ops)?;
             tracing::info!(
                 "DeepSeek-V4.1 DSpark drafter loaded: {:.2} GB of mtp.* in the store (+ seed buffer{})",
                 bytes as f64 / 1e9,
