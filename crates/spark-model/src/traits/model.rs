@@ -1412,6 +1412,13 @@ pub trait Model: Send + Sync {
         Ok(())
     }
 
+    /// Mix the currently published vision aggregate's content fingerprint into
+    /// `seq.cache_salt` so multimodal prompts get an isolated, collision-free
+    /// prefix-cache namespace. No-op when no vision aggregate is published.
+    fn apply_vision_cache_salt(&self, seq: &mut SequenceState) {
+        seq.vision_cache_salt_applied = false;
+    }
+
     /// EP worker step: receive a command from rank 0 and execute it.
     ///
     /// Returns false when the worker should shut down.

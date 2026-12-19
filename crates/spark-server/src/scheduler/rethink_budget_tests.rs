@@ -26,6 +26,7 @@ fn seq_state() -> SequenceState {
         marconi_skip_to: 0,
         session_hash: 0,
         cache_salt: 0,
+        vision_cache_salt_applied: false,
         collect_prompt_logprobs: false,
         collect_prompt_top_logprobs: 0,
         prompt_logprobs: Vec::new(),

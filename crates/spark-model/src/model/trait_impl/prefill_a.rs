@@ -204,11 +204,12 @@ impl TransformerModel {
 
         // ── 1. Prefix cache lookup (BEFORE embedding — Marconi may skip tokens) ──
         let bs = kv_cache.block_size();
-        let prefix_match = if seq.collect_prompt_logprobs || self.tokens_have_vision_pad(tokens) {
-            spark_runtime::prefix_cache::PrefixMatch::empty()
-        } else {
-            self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
-        };
+        let prefix_match =
+            if seq.collect_prompt_logprobs || self.vision_prefix_cache_bypass(tokens, seq) {
+                spark_runtime::prefix_cache::PrefixMatch::empty()
+            } else {
+                self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
+            };
         let mut kv_write_start = prefix_match.matched_tokens;
         seq.cached_prefix_tokens = prefix_match.matched_tokens;
         // Record the original prompt length — cache_sequence() uses it later

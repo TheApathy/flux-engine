@@ -112,8 +112,14 @@ impl TransformerModel {
         // saving an SSM snapshot so we never evict live cached prefixes or run
         // GPU D2D copies only to immediately discard the snapshot.
         let boundary_tokens = &tokens[..end_token];
-        let skip_boundary_insert = seq.hss_window_start() > 0 || end_block > seq.block_table.len();
-        if skip_boundary_insert || self.tokens_have_vision_pad(boundary_tokens) {
+        let noncausal_spans = seq.rotary_positions.noncausal_spans();
+        let skip_boundary_insert = seq.hss_window_start() > 0
+            || end_block > seq.block_table.len()
+            || spark_runtime::prefix_cache::is_interior_of_noncausal_span(
+                end_token,
+                &noncausal_spans,
+            );
+        if skip_boundary_insert || self.vision_prefix_cache_bypass(boundary_tokens, seq) {
             return Ok(());
         }
 
@@ -176,7 +182,6 @@ impl TransformerModel {
         // block in this checkpoint, avoiding a double-bump that would leak
         // the cache's baseline ref by +1 per checkpointed block after the
         // eventual release().
-        let noncausal_spans = seq.rotary_positions.noncausal_spans();
         let acquired = self.prefix_cache.insert_with_noncausal_spans(
             boundary_tokens,
             boundary_blocks,

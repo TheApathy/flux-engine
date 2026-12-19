@@ -54,7 +54,7 @@ impl TransformerModel {
             // Also skip when HSS sliding has occurred (front of block_table no
             // longer parallels tokens) and on vision prompts.
             if self.prefix_cache.is_active()
-                && !self.tokens_have_vision_pad(&seq.tokens)
+                && !self.vision_prefix_cache_bypass(&seq.tokens, seq)
                 && seq.hss_window_start() == 0
             {
                 let num_cached_blocks = (seq.tokens.len() / bs).min(seq.block_table.len());

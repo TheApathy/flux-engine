@@ -624,7 +624,6 @@ impl TransformerModel {
             && marconi_fast_cont
             && surface_admission.admitted()
             && !crate::layers::qwen4_prefill_moe::family_suppressed()
-            && !has_vision
             && !high_speed_swap
             && seq.hss_window_start() == 0
             && bs > 0
