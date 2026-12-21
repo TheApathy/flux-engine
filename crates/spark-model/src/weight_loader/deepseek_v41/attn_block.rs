@@ -26,8 +26,10 @@ use spark_runtime::weights::WeightStore;
 use super::fwd::Tap;
 use super::ops::{Fp8Linear, MM_TILE, Ops, RopeTable, bf16_tensor, bytemuck_i32, f32_tensor, prof};
 
-/// Window ring slots (matching the external Python reference). Must exceed window + longest chunk.
-pub const RING: usize = 4096;
+/// Window ring slots. Must exceed `WINDOW` + longest prefill chunk (8320 unlocks 1-chunk 8K prefill).
+pub const RING: usize = 8320;
+/// Window ring slots for decoder layers (`L21..=39`) under `PrefillMode::Replay` (`256 >= 128 + 128`).
+pub const DEC_RING: usize = 256;
 pub const WINDOW: usize = 128;
 pub const N_HEADS: usize = 64;
 pub const HEAD_DIM: usize = 512;
@@ -179,8 +181,10 @@ pub struct CoreArgs {
     pub qr: DevicePtr,
     /// `[T, 64, 512]` bf16, RoPE'd.
     pub q: DevicePtr,
-    /// This layer's window ring `[RING, 512]` bf16, ALREADY holding this chunk's kv.
+    /// This layer's window ring `[ring_len, 512]` bf16, ALREADY holding this chunk's kv.
     pub ring: DevicePtr,
+    /// Number of slots in `ring` (`<= RING`; `DEC_RING = 256` on decoder layers in replay mode).
+    pub ring_len: usize,
     /// `[T, 128]` i32 absolute window positions, -1 = none.
     pub wpos: DevicePtr,
     /// First position the ring genuinely holds for this pass (0, or P-128 in the replay).
@@ -203,8 +207,10 @@ pub struct CoreBatchArgs<'a> {
     pub qr: DevicePtr,
     /// `[C * block_len, 64, 512]` bf16, RoPE'd at per-sequence positions.
     pub q: DevicePtr,
-    /// Per-sequence window rings `[RING, 512]` bf16 for `layer`, already holding each seq's new kv.
+    /// Per-sequence window rings `[ring_len, 512]` bf16 for `layer`, already holding each seq's new kv.
     pub rings: &'a [DevicePtr],
+    /// Number of slots in each ring in `rings` (`<= RING`).
+    pub ring_len: usize,
     /// `[C * block_len, 128]` i32 absolute window positions, -1 = none.
     pub wpos: DevicePtr,
     /// First position each ring genuinely holds for this pass (0 in decode/verify).
@@ -254,6 +260,47 @@ pub fn window_positions(start: usize, t: usize) -> Vec<i32> {
     v
 }
 
+/// Whether [`attention_with_positions`] should upload `s.pos` / `s.wpos` or reuse buffers
+/// already populated once at the start of a multi-layer prefill or decode pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SinglePositions {
+    /// Build and upload `s.pos` and `s.wpos` for this layer call.
+    Upload,
+    /// `s.pos` and `s.wpos` were already uploaded via [`upload_single_positions`].
+    Preloaded,
+}
+
+/// Builds and uploads single-sequence absolute positions (`s.pos`) and sliding-window indices
+/// (`s.wpos`) once before a multi-layer encoder/replay/eager pass.
+///
+/// # Errors
+/// Returns an error if `t` exceeds scratch or ring capacity, `start + t` exceeds `rope_positions`,
+/// or GPU upload fails.
+pub fn upload_single_positions(
+    ops: &Ops,
+    s: &AttnScratch,
+    start: usize,
+    t: usize,
+    rope_positions: usize,
+) -> Result<()> {
+    ensure!(
+        t <= s.max_t && t <= RING - WINDOW,
+        "attention: chunk {t} too large"
+    );
+    ensure!(
+        start + t <= rope_positions,
+        "attention: position {} past the RoPE table",
+        start + t
+    );
+    let pos: Vec<i32> = (start..start + t).map(|p| p as i32).collect();
+    ops.gpu
+        .copy_h2d_async(bytemuck_i32(&pos), s.pos, ops.stream)?;
+    let wpos = window_positions(start, t);
+    ops.gpu
+        .copy_h2d_async(bytemuck_i32(&wpos), s.wpos, ops.stream)?;
+    Ok(())
+}
+
 /// One attention sub-layer. `ring` is this sequence's ring for `w.layer`.
 #[allow(clippy::too_many_arguments)]
 pub fn attention(
@@ -272,9 +319,80 @@ pub fn attention(
     core: &dyn AttnCore,
     tap: &Tap,
 ) -> Result<()> {
+    attention_with_positions_and_ring_len(
+        ops,
+        w,
+        s,
+        wscratch,
+        rope,
+        ring,
+        RING,
+        SinglePositions::Upload,
+        x,
+        out,
+        t,
+        start,
+        win_lo,
+        norm_eps,
+        core,
+        tap,
+    )
+}
+
+/// Like [`attention`], with caller-selected position upload behavior via [`SinglePositions`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors attention with explicit SinglePositions policy"
+)]
+pub fn attention_with_positions(
+    ops: &Ops,
+    w: &V41AttnWeights,
+    s: &AttnScratch,
+    wscratch: DevicePtr,
+    rope: &RopeTable,
+    ring: DevicePtr,
+    positions: SinglePositions,
+    x: DevicePtr,
+    out: DevicePtr,
+    t: usize,
+    start: usize,
+    win_lo: usize,
+    norm_eps: f32,
+    core: &dyn AttnCore,
+    tap: &Tap,
+) -> Result<()> {
+    attention_with_positions_and_ring_len(
+        ops, w, s, wscratch, rope, ring, RING, positions, x, out, t, start, win_lo, norm_eps, core,
+        tap,
+    )
+}
+
+/// Like [`attention_with_positions`], parameterized by per-layer window ring capacity `ring_len`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors attention_with_positions with per-layer ring_len"
+)]
+pub fn attention_with_positions_and_ring_len(
+    ops: &Ops,
+    w: &V41AttnWeights,
+    s: &AttnScratch,
+    wscratch: DevicePtr,
+    rope: &RopeTable,
+    ring: DevicePtr,
+    ring_len: usize,
+    positions: SinglePositions,
+    x: DevicePtr,
+    out: DevicePtr,
+    t: usize,
+    start: usize,
+    win_lo: usize,
+    norm_eps: f32,
+    core: &dyn AttnCore,
+    tap: &Tap,
+) -> Result<()> {
     ensure!(
-        t <= s.max_t && t <= RING - WINDOW,
-        "attention: chunk {t} too large"
+        (WINDOW..=RING).contains(&ring_len) && t <= s.max_t && t <= ring_len - WINDOW,
+        "attention: chunk {t} too large for ring_len {ring_len}"
     );
     ensure!(
         start + t <= rope.positions,
@@ -287,31 +405,29 @@ pub fn attention(
     if let Some(ds) = dstart {
         // Graph mode: positions from the device start (identical values, no host upload).
         ops.decode_positions(ds, s.pos, s.wpos, t, WINDOW)?;
-    } else {
-        let pos: Vec<i32> = (start..start + t).map(|p| p as i32).collect();
-        gpu.copy_h2d_async(bytemuck_i32(&pos), s.pos, ops.stream)?;
-        let wpos = window_positions(start, t);
-        gpu.copy_h2d_async(bytemuck_i32(&wpos), s.wpos, ops.stream)?;
+    } else if positions == SinglePositions::Upload {
+        upload_single_positions(ops, s, start, t, rope.positions)?;
     }
 
-    ops.linear_fp8_tiled(x, &w.wq_a, wscratch, s.qr, t)?;
+    // `wq_a` and `wkv` share the exact same BF16 activation `x[t, 5120]`; quantize `x` once
+    // into OCP MXFP8 during prefill and reuse across both projections.
+    ops.linear_fp8_pair_shared_x(x, &w.wq_a, s.qr, &w.wkv, s.kv, wscratch, t)?;
     ops.rmsnorm(s.qr, w.q_norm, s.qr, t, Q_LORA, norm_eps)?;
     tap.bf16(ops, "qr", l, s.qr, &[t, Q_LORA])?;
     ops.linear_fp8_tiled(s.qr, &w.wq_b, wscratch, s.q, t)?;
     ops.rope_tail(s.q, s.pos, rope, t, N_HEADS, HEAD_DIM, false)?;
     tap.bf16(ops, "q", l, s.q, &[t, N_HEADS, HEAD_DIM])?;
 
-    ops.linear_fp8_tiled(x, &w.wkv, wscratch, s.kv, t)?;
     ops.rmsnorm(s.kv, w.kv_norm, s.kv, t, HEAD_DIM, norm_eps)?;
     ops.rope_tail(s.kv, s.pos, rope, t, 1, HEAD_DIM, false)?;
     tap.bf16(ops, "kv_new", l, s.kv, &[t, HEAD_DIM])?;
-    // ring[pos % RING] = kv — at most two contiguous runs.
+    // ring[pos % ring_len] = kv — at most two contiguous runs.
     if let Some(ds) = dstart {
-        ops.ring_write(s.kv, ring, ds, t, RING, HEAD_DIM)?;
+        ops.ring_write(s.kv, ring, ds, t, ring_len, HEAD_DIM)?;
     } else {
         let row = HEAD_DIM * 2;
-        let first = start % RING;
-        let n1 = t.min(RING - first);
+        let first = start % ring_len;
+        let n1 = t.min(ring_len - first);
         gpu.copy_d2d_async(s.kv, ring.offset(first * row), n1 * row, ops.stream)?;
         if n1 < t {
             gpu.copy_d2d_async(s.kv.offset(n1 * row), ring, (t - n1) * row, ops.stream)?;
@@ -327,6 +443,7 @@ pub fn attention(
                 qr: s.qr,
                 q: s.q,
                 ring,
+                ring_len,
                 wpos: s.wpos,
                 win_lo,
                 sink: w.attn_sink,
@@ -464,6 +581,35 @@ pub fn attention_batch_with_positions(
     core: &dyn AttnCore,
     tap: &Tap,
 ) -> Result<()> {
+    attention_batch_with_positions_and_ring_len(
+        ops, w, s, wscratch, rope, rings, RING, seq_ids, starts, block_len, positions, x, out,
+        norm_eps, core, tap,
+    )
+}
+
+/// Like [`attention_batch_with_positions`], parameterized by per-layer window ring capacity `ring_len`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors attention_batch_with_positions with per-layer ring_len"
+)]
+pub fn attention_batch_with_positions_and_ring_len(
+    ops: &Ops,
+    w: &V41AttnWeights,
+    s: &AttnScratch,
+    wscratch: DevicePtr,
+    rope: &RopeTable,
+    rings: &[DevicePtr],
+    ring_len: usize,
+    seq_ids: &[u64],
+    starts: &[usize],
+    block_len: usize,
+    positions: BatchPositions,
+    x: DevicePtr,
+    out: DevicePtr,
+    norm_eps: f32,
+    core: &dyn AttnCore,
+    tap: &Tap,
+) -> Result<()> {
     let batch = rings.len();
     ensure!(
         batch >= 1 && batch == starts.len() && batch == seq_ids.len() && block_len >= 1,
@@ -473,8 +619,8 @@ pub fn attention_batch_with_positions(
     );
     let total_t = batch * block_len;
     ensure!(
-        total_t <= s.max_t && total_t <= RING - WINDOW,
-        "attention_batch: total rows {total_t} too large"
+        (WINDOW..=RING).contains(&ring_len) && block_len <= ring_len - WINDOW && total_t <= s.max_t,
+        "attention_batch: total rows {total_t} / block_len {block_len} too large for ring_len {ring_len}"
     );
     if positions == BatchPositions::Upload {
         upload_batch_positions(ops, s, starts, block_len, rope.positions)?;
@@ -494,8 +640,8 @@ pub fn attention_batch_with_positions(
     let row_bytes = HEAD_DIM * 2;
     for (b, (&ring, &start)) in rings.iter().zip(starts).enumerate() {
         let src_base = s.kv.offset(b * block_len * row_bytes);
-        let first = start % RING;
-        let n1 = block_len.min(RING - first);
+        let first = start % ring_len;
+        let n1 = block_len.min(ring_len - first);
         gpu.copy_d2d_async(
             src_base,
             ring.offset(first * row_bytes),
@@ -521,6 +667,7 @@ pub fn attention_batch_with_positions(
                 qr: s.qr,
                 q: s.q,
                 rings,
+                ring_len,
                 wpos: s.wpos,
                 win_lo: 0,
                 sink: w.attn_sink,
@@ -565,7 +712,7 @@ pub fn attn_output(
         ops.fp8_gemv_m1(s.o, &w.wo_a, s.o2, O_LORA, grp_k)?;
         return ops.linear_fp8_tiled(s.o2, &w.wo_b, wscratch, out, t);
     }
-    if t <= 2 * MM_TILE && decode && ops.k.fp8_gemv_m8.is_some() {
+    if t <= super::ops::BATCH_VERIFY_MAX_T && decode && ops.k.fp8_gemv_m8.is_some() {
         ops.fp8_gemv_rows(
             s.o,
             N_HEADS * HEAD_DIM,
@@ -578,36 +725,48 @@ pub fn attn_output(
         )?;
         return ops.linear_fp8_tiled(s.o2, &w.wo_b, wscratch, out, t);
     }
-    // Grouped `wo_a` dequantizes once and dispatches `linear_bf16_policy` per group at
-    // `m > MM_TILE` (unless `fp8_force_rowtile()` forces tiled execution) and
-    // `linear_bf16_tiled` at `m <= MM_TILE`. Unlike `linear_fp8_tiled`, this never uses
-    // the fused FP8 GEMM (`fp8_fused`).
-    prof(ops, "dense/dequant", || ops.dequant(&w.wo_a, wscratch))?;
-    let grouped = |x: DevicePtr,
-                   lda: usize,
-                   wt: DevicePtr,
-                   o: DevicePtr,
-                   ldc: usize,
-                   m: usize,
-                   n: usize,
-                   k: usize| {
-        if m > MM_TILE && !super::ops::fp8_force_rowtile() {
-            ops.linear_bf16_policy(x, lda, wt, o, ldc, m, n, k)
-        } else {
-            ops.linear_bf16_tiled(x, lda, wt, o, ldc, m, n, k)
+    // Grouped `wo_a`: on NVFP4 spine weights during prefill, convert directly NVFP4 -> MXFP8
+    // per group to skip the 64 MiB BF16 dequant round-trip; otherwise dequantize once and
+    // dispatch `linear_bf16_policy` / `linear_bf16_tiled` per group.
+    if !ops.try_linear_nvfp4_mxfp8_grouped(
+        s.o,
+        N_HEADS * HEAD_DIM,
+        &w.wo_a,
+        s.o2,
+        O_GROUPS * O_LORA,
+        t,
+        O_GROUPS,
+        O_LORA,
+        grp_k,
+        wscratch,
+    )? {
+        prof(ops, "dense/dequant", || ops.dequant(&w.wo_a, wscratch))?;
+        let grouped = |x: DevicePtr,
+                       lda: usize,
+                       wt: DevicePtr,
+                       o: DevicePtr,
+                       ldc: usize,
+                       m: usize,
+                       n: usize,
+                       k: usize| {
+            if m > MM_TILE && !super::ops::fp8_force_rowtile() {
+                ops.linear_bf16_policy(x, lda, wt, o, ldc, m, n, k)
+            } else {
+                ops.linear_bf16_tiled(x, lda, wt, o, ldc, m, n, k)
+            }
+        };
+        for g in 0..O_GROUPS {
+            grouped(
+                s.o.offset(g * grp_k * 2),
+                N_HEADS * HEAD_DIM,
+                wscratch.offset(g * O_LORA * grp_k * 2),
+                s.o2.offset(g * O_LORA * 2),
+                O_GROUPS * O_LORA,
+                t,
+                O_LORA,
+                grp_k,
+            )?;
         }
-    };
-    for g in 0..O_GROUPS {
-        grouped(
-            s.o.offset(g * grp_k * 2),
-            N_HEADS * HEAD_DIM,
-            wscratch.offset(g * O_LORA * grp_k * 2),
-            s.o2.offset(g * O_LORA * 2),
-            O_GROUPS * O_LORA,
-            t,
-            O_LORA,
-            grp_k,
-        )?;
     }
     ops.linear_fp8_tiled(s.o2, &w.wo_b, wscratch, out, t)
 }

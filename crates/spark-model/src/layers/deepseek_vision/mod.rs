@@ -27,18 +27,25 @@ use geometry::Geometry;
 pub use observer::{VisionObserver, VisionStageDtype};
 use weights::Weights;
 
+struct ScratchArena {
+    arena: DevicePtr,
+    scratch: Scratch,
+}
+
 /// The returned forward buffer belongs to this encoder. Consume or copy it
 /// before another image is encoded. Calls use the backend's default stream.
 pub struct DeepSeekVisionEncoder {
     geometry: Geometry,
     weights: Weights,
     kernels: Kernels,
-    arena: DevicePtr,
-    /// Owns `arena` when built with an owned backend (V4.1: freed on drop, for
-    /// TUI model swap); unowned for V4-Flash-Vision, which frees via `release`.
-    allocs: crate::weight_loader::deepseek_v41::device_allocs::DeviceAllocs,
-    scratch: Scratch,
-    forward_lock: parking_lot::Mutex<()>,
+    /// Validated arena layout `(offsets, bytes)` computed once at `load_with()`.
+    scratch_offsets: [usize; 13],
+    scratch_bytes: usize,
+    /// Present for V4.1 (`load_v41(..., Some(shared))`) so `Drop` frees a live
+    /// arena on TUI model swap; `None` for V4-Flash-Vision (`release(self, gpu)`).
+    owner: Option<crate::weight_loader::deepseek_v41::device_allocs::SharedGpu>,
+    /// Serializes `forward*` calls and owns the lazily allocated scratch arena.
+    arena_slot: parking_lot::Mutex<Option<ScratchArena>>,
 }
 
 struct Kernels {
@@ -165,38 +172,54 @@ impl DeepSeekVisionEncoder {
             softmax: gpu.kernel("deepseek_vision", "deepseek_vision_softmax")?,
             unfold: gpu.kernel("deepseek_vision", "deepseek_vision_unfold")?,
         };
-        let (offsets, bytes) = geometry.scratch_layout()?;
-        use crate::weight_loader::deepseek_v41::device_allocs::DeviceAllocs;
-        let mut allocs = owner.map_or_else(DeviceAllocs::unowned, DeviceAllocs::owned);
-        let arena = allocs.alloc(gpu, bytes)?;
-        let p: Vec<DevicePtr> = offsets
-            .into_iter()
-            .map(|offset| arena.offset(offset))
-            .collect();
-        let scratch = Scratch {
-            pixels: p[0],
-            hidden: p[1],
-            norm: p[2],
-            qkv: p[3],
-            query: p[4],
-            key: p[5],
-            value: p[6],
-            attention: p[7],
-            wide: p[8],
-            scores: p[9],
-            probs: p[10],
-            angles: p[11],
-            output: p[12],
-        };
+        let (offsets_vec, bytes) = geometry.scratch_layout()?;
+        let scratch_offsets: [usize; 13] = offsets_vec.try_into().map_err(|v: Vec<usize>| {
+            anyhow::anyhow!(
+                "expected 13 DeepSeek vision scratch regions, got {}",
+                v.len()
+            )
+        })?;
         Ok(Self {
             geometry,
             weights,
             kernels,
-            arena,
-            allocs,
-            scratch,
-            forward_lock: parking_lot::Mutex::new(()),
+            scratch_offsets,
+            scratch_bytes: bytes,
+            owner,
+            arena_slot: parking_lot::Mutex::new(None),
         })
+    }
+
+    fn ensure_scratch<'a>(
+        slot: &'a mut Option<ScratchArena>,
+        gpu: &dyn GpuBackend,
+        offsets: &[usize; 13],
+        bytes: usize,
+    ) -> Result<&'a Scratch> {
+        if slot.is_none() {
+            let arena = gpu.alloc(bytes)?;
+            let p = offsets.map(|offset| arena.offset(offset));
+            let scratch = Scratch {
+                pixels: p[0],
+                hidden: p[1],
+                norm: p[2],
+                qkv: p[3],
+                query: p[4],
+                key: p[5],
+                value: p[6],
+                attention: p[7],
+                wide: p[8],
+                scores: p[9],
+                probs: p[10],
+                angles: p[11],
+                output: p[12],
+            };
+            return Ok(&slot.insert(ScratchArena { arena, scratch }).scratch);
+        }
+        match slot.as_ref() {
+            Some(live) => Ok(&live.scratch),
+            None => unreachable!("scratch arena populated above"),
+        }
     }
 
     pub fn output_rows(&self, grid_h: usize, grid_w: usize) -> Result<usize> {
@@ -211,18 +234,55 @@ impl DeepSeekVisionEncoder {
     }
 
     pub fn scratch_bytes(&self) -> Result<usize> {
-        self.geometry.scratch_bytes()
+        Ok(self.scratch_bytes)
+    }
+
+    /// Returns `true` when the lazy scratch arena is currently resident on the device.
+    pub fn scratch_allocated(&self) -> bool {
+        self.arena_slot.lock().is_some()
+    }
+
+    /// Synchronizes the default stream and frees the lazily allocated scratch arena
+    /// if resident. Subsequent `forward*` calls transparently reallocate it.
+    pub fn release_scratch(&self, gpu: &dyn GpuBackend) -> Result<()> {
+        let mut slot = self.arena_slot.lock();
+        let Some(live) = slot.take() else {
+            return Ok(());
+        };
+        let sync_res = gpu.synchronize(gpu.default_stream());
+        let free_res = gpu.free(live.arena);
+        sync_res?;
+        free_res
     }
 
     /// Explicit teardown for owners retaining the backend. The checkpoint's
     /// allocation owner retains all weights; only our scratch arena is freed.
-    /// With an owned backend (`load_v41(.., Some(owner))`) dropping the encoder
-    /// frees the arena, so this only synchronizes and drops.
+    /// Safe for both owned (`load_v41(..., Some(owner))`) and unowned callers:
+    /// freeing removes the arena from `arena_slot`, so `Drop` will not double-free.
     pub fn release(self, gpu: &dyn GpuBackend) -> Result<()> {
-        gpu.synchronize(gpu.default_stream())?;
-        if self.allocs.is_owned() {
-            return Ok(()); // freed by `allocs` on drop
+        self.release_scratch(gpu)
+    }
+}
+
+impl Drop for DeepSeekVisionEncoder {
+    fn drop(&mut self) {
+        let Some(owner) = &self.owner else {
+            return;
+        };
+        let Some(live) = self.arena_slot.get_mut().take() else {
+            return;
+        };
+        if let Err(e) = owner.bind_to_thread() {
+            tracing::warn!("DeepSeekVisionEncoder drop bind_to_thread failed: {e}");
         }
-        gpu.free(self.arena)
+        if let Err(e) = owner.synchronize(owner.default_stream()) {
+            tracing::warn!("DeepSeekVisionEncoder drop sync failed: {e}");
+        }
+        if let Err(e) = owner.free(live.arena) {
+            tracing::warn!(
+                "DeepSeekVisionEncoder drop free {:#x} failed: {e}",
+                live.arena.0
+            );
+        }
     }
 }

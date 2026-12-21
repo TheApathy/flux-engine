@@ -35,6 +35,11 @@ pub struct AppState {
     /// chat prompts are rendered and outputs parsed by `crate::dsv41` (the
     /// production Python server's semantics), see `api/dsv41.rs`.
     pub dsv41: bool,
+    /// The served model is Muse Glimmer 1.5 (`model_type = "muse_glimmer"`):
+    /// outputs are decoded with special tokens preserved and routed across
+    /// `to=self` / `to=commentary` / `to=<tool>` / `to=user` channels with ATEM
+    /// tool-call parsing via `crate::muse_glimmer`.
+    pub muse_glimmer: bool,
     /// deepseek_v41 image input: config.json's `vision_config` preprocessing
     /// parameters for `crate::dsv41::vision`. None = text-only.
     pub dsv41_vision: Option<crate::dsv41::vision::VisionConfig>,

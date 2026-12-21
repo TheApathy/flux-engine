@@ -196,6 +196,7 @@ extern "C" __global__ void __launch_bounds__(1024) dsv41_sample_softmax(const fl
                                                                          const int slot) {
     __shared__ float red[1024];
     __shared__ float part[1024];
+    __shared__ int last_pos_tid;
     const int tid = threadIdx.x, nt = blockDim.x;
     const float inv_t = 1.0f / temperature;
     float m = -INFINITY;
@@ -212,37 +213,58 @@ extern "C" __global__ void __launch_bounds__(1024) dsv41_sample_softmax(const fl
     const unsigned chunk = (V + nt - 1) / nt;
     const unsigned lo = tid * chunk, hi = min(V, lo + chunk);
     float s = 0.0f;
+    unsigned last_pos_v = lo;
+    bool has_pos = false;
     for (unsigned v = lo; v < hi; ++v) {
         const float e = expf(lg[v] * inv_t - mx);
         q[v] = e;
+        if (e > 0.0f) {
+            last_pos_v = v;
+            has_pos = true;
+        }
         s += e;
     }
     part[tid] = s;
     __syncthreads();
     if (tid == 0) {  // in-order exclusive scan
         float acc = 0.0f;
-        for (int i = 0; i < nt; ++i) { const float x = part[i]; part[i] = acc; acc += x; }
+        int last_tid = -1;
+        for (int i = 0; i < nt; ++i) {
+            const float x = part[i];
+            part[i] = acc;
+            if (x > 0.0f) last_tid = i;
+            acc += x;
+        }
         red[0] = acc;
+        last_pos_tid = last_tid;
     }
     __syncthreads();
     const float total = red[0];
+    const int ltid = last_pos_tid;
+    if (!isfinite(total) || total <= 0.0f || ltid < 0 || !isfinite(u) || u < 0.0f || u >= 1.0f) {
+        // Poison q with zeros so the host rejection verifier fails closed instead of using stale ids.
+        for (unsigned v = lo; v < hi; ++v) q[v] = 0.0f;
+        if (tid == 0) ids[slot] = 0;
+        return;
+    }
     const float inv = 1.0f / total;
     const float target = u * total;
-    for (unsigned v = lo; v < hi; ++v) q[v] *= inv;
-    // The thread whose range holds the target walks it. (Exactly one does; the last thread
-    // with a non-empty range takes u rounding past the total.)
+    // Walk unnormalized `e` values BEFORE multiplying `q` by `inv`, eliminating `e*(1/total)*total`
+    // round-trip drift. Assign `target >= total` to the last thread with positive mass so empty tail
+    // threads (when V is not divisible by nt) never write `V - 1` with zero probability.
     const float base = part[tid];
     const float end = tid + 1 < nt ? part[tid + 1] : total;
-    const bool mine = (target >= base && target < end) || (tid == nt - 1 && target >= total);
-    if (mine && lo < hi) {
+    const bool mine = (has_pos && target >= base && target < end) || (tid == ltid && target >= total);
+    if (mine) {
         float acc = base;
-        unsigned pick = hi - 1;
+        unsigned pick = last_pos_v;
         for (unsigned v = lo; v < hi; ++v) {
-            acc += q[v] * total;
+            const float e = q[v];
+            if (e <= 0.0f) continue;
+            acc += e;
             if (acc > target) { pick = v; break; }
         }
         ids[slot] = pick;
-    } else if (mine) {
-        ids[slot] = V - 1;
     }
+    for (unsigned v = lo; v < hi; ++v) q[v] *= inv;
 }

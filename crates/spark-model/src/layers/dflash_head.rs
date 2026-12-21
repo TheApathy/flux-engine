@@ -898,6 +898,14 @@ const DFLASH2_HOT_VOCAB_ALIGN: usize = 128;
 const DFLASH2_QWEN248K_MIN_VOCAB: usize = 248_077;
 const DFLASH2_QWEN248K_TAIL_BASE: usize = 248_044;
 const DFLASH2_QWEN248K_MAX_TAIL_LEN: usize = 64;
+/// Muse Glimmer 1.5 (`o200k`) vocabulary: 200,000 BPE merges (`[0..200_000)`) +
+/// 2,048 special-token slots (`[200_000..202_048)`), with all active special
+/// tokens (`<|begin_of_text|>`, `<|end_of_text|>`, `<|eot|>`, `<|eom|>`,
+/// `<|start|>`, `<|message|>`, vision tags) residing inside `[200_000..200_128)`.
+const DFLASH2_O200K_VOCAB: usize = 202_048;
+const DFLASH2_O200K_TAIL_BASE: usize = 200_000;
+const DFLASH2_O200K_MAX_TAIL_LEN: usize = 128;
+const DFLASH2_O200K_HOT_VOCAB_DEFAULT: usize = 98_304;
 
 /// Packed hot-vocabulary NVFP4 draft LM head (`[vocab, hidden]`).
 ///
@@ -929,12 +937,24 @@ fn hot_vocab_env_explicitly_disabled(raw: &str) -> bool {
 /// and an optional `ATLAS_DFLASH2_HOT_VOCAB` override.
 #[must_use]
 fn resolve_hot_vocab_plan(raw_env: Option<&str>, full_vocab: usize) -> Option<HotVocabPlan> {
-    if full_vocab < DFLASH2_QWEN248K_MIN_VOCAB {
+    let (default_hot_vocab, tail_base, max_tail_len) = if full_vocab >= DFLASH2_QWEN248K_MIN_VOCAB {
+        (
+            DFLASH2_HOT_VOCAB_DEFAULT,
+            DFLASH2_QWEN248K_TAIL_BASE,
+            DFLASH2_QWEN248K_MAX_TAIL_LEN,
+        )
+    } else if full_vocab == DFLASH2_O200K_VOCAB {
+        (
+            DFLASH2_O200K_HOT_VOCAB_DEFAULT,
+            DFLASH2_O200K_TAIL_BASE,
+            DFLASH2_O200K_MAX_TAIL_LEN,
+        )
+    } else {
         return None;
-    }
+    };
     let hot_vocab = match raw_env.map(str::trim) {
-        None | Some("") => DFLASH2_HOT_VOCAB_DEFAULT,
-        Some(v) if v.eq_ignore_ascii_case("auto") || v == "1" => DFLASH2_HOT_VOCAB_DEFAULT,
+        None | Some("") => default_hot_vocab,
+        Some(v) if v.eq_ignore_ascii_case("auto") || v == "1" => default_hot_vocab,
         Some(v) if hot_vocab_env_explicitly_disabled(v) => return None,
         Some(v) => {
             let parsed = v.parse::<usize>().ok()?;
@@ -947,10 +967,7 @@ fn resolve_hot_vocab_plan(raw_env: Option<&str>, full_vocab: usize) -> Option<Ho
             parsed
         }
     };
-    let tail_base = DFLASH2_QWEN248K_TAIL_BASE;
-    let tail_len = full_vocab
-        .checked_sub(tail_base)?
-        .min(DFLASH2_QWEN248K_MAX_TAIL_LEN);
+    let tail_len = full_vocab.checked_sub(tail_base)?.min(max_tail_len);
     let prefix_len = hot_vocab.checked_sub(tail_len)?;
     if prefix_len == 0 || prefix_len > tail_base {
         return None;
@@ -2662,6 +2679,10 @@ pub struct BlockDiffusionDraftHead {
     /// own embeddings — both vocab and embedding dim must match the target
     /// (Qwen3.6-35B-A3B-DFlash: vocab=248320, hidden=2048 — same as target).
     pub embed_tokens_shared: DevicePtr,
+    /// Optional pre-multiplied logit softcap applied after `lm_head` before the
+    /// DFlash2 candidate selector (`(kernel, output_multiplier / cap, cap)`),
+    /// driven strictly by the drafter's `dflash_config`.
+    pub logit_softcap: Option<(KernelHandle, f32, f32)>,
     /// Target's lm_head GPU pointer. Used for the drafter's per-position
     /// argmax over `[γ, vocab]` logits.
     pub lm_head_shared: DevicePtr,
@@ -3039,7 +3060,7 @@ impl BlockDiffusionDraftHead {
         let full_vocab = self.target_vocab_size.min(self.vocab_size);
         let Some(plan) = resolve_hot_vocab_plan(raw_env, full_vocab) else {
             if let Some(raw) = raw_env
-                && full_vocab >= DFLASH2_QWEN248K_MIN_VOCAB
+                && (full_vocab >= DFLASH2_QWEN248K_MIN_VOCAB || full_vocab == DFLASH2_O200K_VOCAB)
                 && !hot_vocab_env_explicitly_disabled(raw)
             {
                 tracing::warn!(
@@ -4803,6 +4824,7 @@ mod seq_buf_pool_tests {
             target_hidden_size: 32,
             target_vocab_size: 128,
             embed_tokens_shared: p0,
+            logit_softcap: None,
             lm_head_shared: p0,
             lm_head_shared_t: None,
             lm_head_shared_t_ldb: 0,
@@ -5407,7 +5429,18 @@ mod seq_buf_pool_tests {
             })
         );
 
-        // Rejects non-248K vocab, non-multiples of 128, below min, >= full_vocab,
+        // Muse Glimmer 1.5 (`o200k`, 202,048 vocab): default 98,304 (98,176 BPE + 128 special tail).
+        assert_eq!(
+            resolve_hot_vocab_plan(None, 202_048),
+            Some(HotVocabPlan {
+                vocab: 98_304,
+                prefix_len: 98_176,
+                tail_base: 200_000,
+            })
+        );
+        assert_eq!(resolve_hot_vocab_plan(Some("0"), 202_048), None);
+
+        // Rejects non-248K/non-202K vocab, non-multiples of 128, below min, >= full_vocab,
         // overlapping prefix/tail, and garbage strings.
         assert_eq!(resolve_hot_vocab_plan(None, 151_936), None);
         assert_eq!(resolve_hot_vocab_plan(None, 248_076), None);

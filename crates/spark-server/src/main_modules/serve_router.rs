@@ -223,6 +223,10 @@ pub(crate) async fn build_and_serve(
         .route("/v1/disagg/decode", post(api::disagg_decode))
         .route("/v1/disagg/generate", post(api::disagg_generate))
         .route("/v1/models", get(api::list_models))
+        .route("/v1/models/catalog", get(api::catalog_models))
+        .route("/v1/models/unload", post(api::unload_model))
+        .route("/v1/models/offload", post(api::unload_model))
+        .route("/v1/models/switch", post(api::switch_model))
         .route("/v1/models/{*model_id}", get(api::get_model))
         .route("/v1/embeddings", post(api::embeddings_stub))
         // 501 stubs: return an OpenAI-shaped error body so auto-probe

@@ -192,6 +192,12 @@ fn draft_mass(draft: &PositionDraft<'_>, vocab: usize) -> Result<f64> {
                 "stochastic verify: q width {} != vocab {vocab}",
                 q.len()
             );
+            for (idx, &v) in q.iter().enumerate() {
+                ensure!(
+                    v.is_finite() && v >= 0.0,
+                    "stochastic verify: q[{idx}] = {v} must be finite and non-negative"
+                );
+            }
             let q_x = f64::from(q[draft.token as usize]);
             // A token drawn from q has q(x) > 0; anything else means the
             // proposal and its distribution disagree, so fail closed.

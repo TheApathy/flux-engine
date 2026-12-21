@@ -2,12 +2,14 @@
 
 //! Fail-closed environment contract for the release-flat DFlash path.
 
+#[derive(Clone, Copy)]
 pub(crate) struct FlatDflashContract<'a> {
     pub enabled: bool,
     pub method: &'a str,
     pub gamma: Option<usize>,
     pub window_size: usize,
     pub quantization: &'a str,
+    pub experimental_probabilistic: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -75,20 +77,27 @@ pub(crate) fn validate_flat_dflash_environment(
         if lookup::DflashLookup::owns(rule.name) {
             continue;
         }
-        if let Some(value) = get(rule.name)
-            && !rule.allowed_when_present.contains(&value.as_str())
-        {
-            let authority = if rule.name == "ATLAS_DFLASH_METHOD" {
-                "; the authoritative --dflash-method flat runtime cannot be overridden"
+        if let Some(value) = get(rule.name) {
+            let allowed: &[&str] = if rule.name == "ATLAS_DFLASH_SAMPLING_RECEIPTS"
+                && contract.experimental_probabilistic
+            {
+                &["bounded", "full"]
             } else {
-                ""
+                rule.allowed_when_present
             };
-            problems.push(format!(
-                "{}={value:?} violates the release-flat DFlash contract ({}{})",
-                rule.name,
-                describe_allowed(rule.allowed_when_present),
-                authority,
-            ));
+            if !allowed.contains(&value.as_str()) {
+                let authority = if rule.name == "ATLAS_DFLASH_METHOD" {
+                    "; the authoritative --dflash-method flat runtime cannot be overridden"
+                } else {
+                    ""
+                };
+                problems.push(format!(
+                    "{}={value:?} violates the release-flat DFlash contract ({}{})",
+                    rule.name,
+                    describe_allowed(allowed),
+                    authority,
+                ));
+            }
         }
     }
 

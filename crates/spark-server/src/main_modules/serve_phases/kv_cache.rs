@@ -766,34 +766,50 @@ pub(crate) fn resolve_kv_cache_config(
     behavior_default_kv_dtype: &str,
 ) -> Result<KvCacheConfig> {
     // Resolution rules:
-    //   1. No MODEL.toml override        → use args.kv_cache_dtype as-is.
-    //   2. User matches MODEL.toml       → silent (correct config).
-    //   3. User at CLI default ("fp8")   → apply MODEL.toml override + info log.
-    //   4. User explicitly mismatches    → respect user, warn loudly.
-    // Rule 4 catches the gemma/mistral collapse (NVFP4 KV → `<unused>` /
-    // `后汉书` token loop) and the FP8 KV mismatch on bf16-required attention
-    // paths. We respect the user's choice so experimentation isn't blocked,
-    // but the warning makes the cause traceable when decode goes degenerate.
-    let effective_kv_dtype_str: String = if behavior_default_kv_dtype.is_empty()
-        || args.kv_cache_dtype == behavior_default_kv_dtype
-    {
-        args.kv_cache_dtype.clone()
-    } else if args.kv_cache_dtype == "fp8" {
-        tracing::info!(
-            "KV cache dtype: {} (from MODEL.toml default_kv_dtype, override with --kv-cache-dtype)",
-            behavior_default_kv_dtype,
-        );
-        behavior_default_kv_dtype.to_string()
+    //   1. Explicit non-default CLI flag (`!= "fp8"`) → respect user (warn if mismatched).
+    //   2. Explicit `ATLAS_KV_DTYPE` env var          → respect operator env override.
+    //   3. Model recommended default (`bf16` QAT-exact for `muse_glimmer`, else MODEL.toml)
+    //                                                 → apply + info log.
+    //   4. Otherwise                                  → use CLI default `"fp8"`.
+    // Rule 1 warning catches the gemma/mistral collapse (NVFP4 KV → `<unused>` /
+    // `后汉书` token loop) and FP8 KV mismatch on bf16-required attention paths.
+    let effective_behavior_default = if config.model_type == "muse_glimmer" {
+        "bf16"
     } else {
-        tracing::warn!(
-            "KV cache dtype: {} (user override). MODEL.toml recommends '{}' for this \
-             model — mismatched KV dtype is a known cause of decode-path corruption \
-             (e.g. gemma `<unused>` collapse, mistral character-token loops on NVFP4 KV). \
-             Pass --kv-cache-dtype {} to use the recommended value.",
-            args.kv_cache_dtype,
-            behavior_default_kv_dtype,
-            behavior_default_kv_dtype,
+        behavior_default_kv_dtype
+    };
+    let env_kv_dtype = std::env::var("ATLAS_KV_DTYPE")
+        .ok()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let effective_kv_dtype_str: String = if args.kv_cache_dtype != "fp8" {
+        if !effective_behavior_default.is_empty()
+            && args.kv_cache_dtype != effective_behavior_default
+        {
+            tracing::warn!(
+                "KV cache dtype: {} (user override). Recommended default is '{}' for this \
+                 model — mismatched KV dtype is a known cause of decode-path corruption \
+                 (e.g. gemma `<unused>` collapse, mistral character-token loops on NVFP4 KV). \
+                 Pass --kv-cache-dtype {} to use the recommended value.",
+                args.kv_cache_dtype,
+                effective_behavior_default,
+                effective_behavior_default,
+            );
+        }
+        args.kv_cache_dtype.clone()
+    } else if let Some(env_dt) = env_kv_dtype {
+        tracing::info!(
+            "KV cache dtype: {} (from ATLAS_KV_DTYPE, override with --kv-cache-dtype)",
+            env_dt,
         );
+        env_dt
+    } else if !effective_behavior_default.is_empty() {
+        tracing::info!(
+            "KV cache dtype: {} (from model default_kv_dtype, override with --kv-cache-dtype)",
+            effective_behavior_default,
+        );
+        effective_behavior_default.to_string()
+    } else {
         args.kv_cache_dtype.clone()
     };
     let kv_dtype: spark_runtime::kv_cache::KvCacheDtype = effective_kv_dtype_str.parse()?;

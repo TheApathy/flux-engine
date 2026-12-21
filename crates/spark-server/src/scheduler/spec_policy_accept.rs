@@ -1934,8 +1934,9 @@ pub(super) fn dflash_thinking_rejection_accept_routed(
             && a.thinking_budget.is_none()
             && runway_exhausted
         {
-            a.force_end_thinking = true;
+            super::think_budget_nudge::arm_budget_close(a, a.thinking_tokens, 0);
         }
+        super::think_budget_nudge::ensure_channel_close_armed(a);
 
         let mut kernel_choice: Option<(u32, bool)> = None;
         if presampled_active {
@@ -2058,7 +2059,7 @@ pub(super) fn dflash_thinking_rejection_accept_routed(
             (target, logprobs, draft_match)
         };
 
-        let boundary = a.think_end_token == Some(target)
+        let boundary = super::think_budget_nudge::token_closes_thinking(a, target, false)
             || a.think_start_token == Some(target)
             || a.eos_tokens.contains(&target);
         if !super::think_spec_accept::commit_thinking_token(

@@ -457,6 +457,8 @@ impl Qwen3AttentionLayer {
         } else if self.mla.is_some() {
             // MLA: RoPE already applied inside the MLA block to rope portions only.
             // Skip shared RoPE to avoid double-rotation.
+        } else if self.rope_theta_override == Some(0.0) {
+            // NoPE layer (e.g. Muse Glimmer global layers): skip RoPE entirely.
         } else if !self.qwen4_yarn_inv_freq.is_null() {
             ops::rope_yarn_scaled(
                 ctx.gpu,
@@ -792,6 +794,20 @@ impl Qwen3AttentionLayer {
             } else {
                 None
             };
+        }
+
+        if let Some(ref gate_w) = self.attn_gate_proj {
+            self.apply_separate_attn_gate_prefill(
+                normed,
+                attn_out,
+                q_contiguous,
+                gate_w,
+                n,
+                nq * hd,
+                h,
+                ctx,
+                stream,
+            )?;
         }
 
         // ── 10. O projection GEMM ── (extracted to paged_oproj.rs)

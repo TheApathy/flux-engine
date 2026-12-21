@@ -420,9 +420,8 @@ fn dump_probe_routers(
 
 fn main() -> Result<()> {
     let model_dir = PathBuf::from(
-        std::env::var("ATLAS_DSV41_KL_MODEL_DIR").unwrap_or_else(|_| {
-            "/home/flocka/models/DeepSeek-V4.1-Flash-1214-QTIP12-K384".to_owned()
-        }),
+        std::env::var("ATLAS_DSV41_KL_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/DeepSeek-V4.1-Flash-1214-QTIP12-K384".to_owned()),
     );
     let cache_dir = PathBuf::from(
         std::env::var("ATLAS_DSV41_KL_CACHE_DIR")

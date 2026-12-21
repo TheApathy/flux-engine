@@ -117,11 +117,69 @@ impl EngramGather {
         let ids: Vec<u64> = row_ids.iter().map(|&r| r as u64).collect();
         let (raw, inverse) = self.tier.gather_dedup(0, &ids)?;
 
+        let n_unique = raw.len() / ENGRAM_ROW_BYTES;
+        let mut unique_f32 = vec![0f32; n_unique * ENGRAM_HEAD_DIM];
         let mut host = vec![0f32; want * ENGRAM_HEAD_DIM];
-        for (k, &iv) in inverse.iter().enumerate() {
-            let src = &raw[iv as usize * ENGRAM_ROW_BYTES..(iv as usize + 1) * ENGRAM_ROW_BYTES];
-            let dst = &mut host[k * ENGRAM_HEAD_DIM..(k + 1) * ENGRAM_HEAD_DIM];
-            dequant_row(src, dst)?;
+        if n_unique >= 256 {
+            let n_threads = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(4)
+                .min(8);
+            let uniq_chunk = n_unique.div_ceil(n_threads);
+            std::thread::scope(|scope| -> Result<()> {
+                let mut handles = Vec::with_capacity(n_threads);
+                for (t_idx, dst_chunk) in unique_f32
+                    .chunks_mut(uniq_chunk * ENGRAM_HEAD_DIM)
+                    .enumerate()
+                {
+                    let start_u = t_idx * uniq_chunk;
+                    let raw_ref = raw.as_slice();
+                    handles.push(scope.spawn(move || -> Result<()> {
+                        for (off, dst_row) in
+                            dst_chunk.chunks_exact_mut(ENGRAM_HEAD_DIM).enumerate()
+                        {
+                            let u = start_u + off;
+                            let src = &raw_ref[u * ENGRAM_ROW_BYTES..(u + 1) * ENGRAM_ROW_BYTES];
+                            dequant_row(src, dst_row)?;
+                        }
+                        Ok(())
+                    }));
+                }
+                for h in handles {
+                    h.join()
+                        .map_err(|_| anyhow::anyhow!("engram dequant worker panicked"))??;
+                }
+                Ok(())
+            })?;
+            let uniq_ref = unique_f32.as_slice();
+            let inv_ref = inverse.as_slice();
+            let out_chunk = want.div_ceil(n_threads);
+            std::thread::scope(|scope| {
+                for (t_idx, dst_chunk) in host.chunks_mut(out_chunk * ENGRAM_HEAD_DIM).enumerate() {
+                    let start_k = t_idx * out_chunk;
+                    scope.spawn(move || {
+                        for (off, dst_row) in
+                            dst_chunk.chunks_exact_mut(ENGRAM_HEAD_DIM).enumerate()
+                        {
+                            let iv = inv_ref[start_k + off] as usize;
+                            dst_row.copy_from_slice(
+                                &uniq_ref[iv * ENGRAM_HEAD_DIM..(iv + 1) * ENGRAM_HEAD_DIM],
+                            );
+                        }
+                    });
+                }
+            });
+        } else {
+            for u in 0..n_unique {
+                let src = &raw[u * ENGRAM_ROW_BYTES..(u + 1) * ENGRAM_ROW_BYTES];
+                let dst = &mut unique_f32[u * ENGRAM_HEAD_DIM..(u + 1) * ENGRAM_HEAD_DIM];
+                dequant_row(src, dst)?;
+            }
+            for (k, &iv) in inverse.iter().enumerate() {
+                let iv = iv as usize;
+                host[k * ENGRAM_HEAD_DIM..(k + 1) * ENGRAM_HEAD_DIM]
+                    .copy_from_slice(&unique_f32[iv * ENGRAM_HEAD_DIM..(iv + 1) * ENGRAM_HEAD_DIM]);
+            }
         }
         Ok(host)
     }

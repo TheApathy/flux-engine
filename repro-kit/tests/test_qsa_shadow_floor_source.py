@@ -83,7 +83,7 @@ class QsaShadowFloorSourceTests(unittest.TestCase):
 
     def test_public_lazy_and_eager_entry_points_use_the_real_guard(self):
         lazy = section(self.text, "pub fn shadow(", "fn shadow_with_mode_admission(")
-        eager = section(self.text, "fn reserve_shadows_for_cache(", "fn reserve_shadows_with_mode_admission(")
+        eager = section(self.text, "pub fn reserve_target_shadows(", "/// Record that the prep")
         self.assertIn("&mut ensure_shadow_allocation_above_floor", lazy)
         self.assertIn("&mut ensure_shadow_allocation_above_floor", eager)
 
@@ -112,10 +112,16 @@ class QsaShadowFloorSourceTests(unittest.TestCase):
     def test_target_geometry_and_selected_mode_semantics_are_preserved(self):
         target = section(self.text, "pub fn reserve_target_shadows(", "/// Record that the prep")
         self.assertIn("let Some(active_mode) = mode()? else {\n        return Ok(0);\n    };", target)
-        self.assertLess(target.index("validate_target_shadow_geometry("), target.index("reserve_shadows_for_cache("))
-        geometry = section(self.text, "fn validate_target_shadow_geometry(", "fn reserve_shadows_for_cache(")
+        self.assertIn("reserve_target_shadows_for_mode_with_admission(", target)
+        dispatch = section(self.text, "fn reserve_target_shadows_for_mode_with_admission(", "/// Eagerly allocate")
+        self.assertLess(
+            dispatch.index("validate_target_shadow_geometry("),
+            dispatch.index("reserve_shadows_with_mode_admission("),
+        )
+        geometry = section(self.text, "fn validate_target_shadow_geometry(", "#[cfg(test)]\nfn reserve_shadows_with_admission(")
         self.assertIn("expected_layers > 0 && kv_cache.num_layers() == expected_layers", geometry)
-        self.assertIn("kv_cache.dtype_for_layer(layer) == KvCacheDtype::Bf16", geometry)
+        self.assertIn("KvCacheDtype::Bf16 =>", geometry)
+        self.assertIn("KvCacheDtype::Nvfp4 =>", geometry)
         self.assertIn("kv_cache.config().dims_for_layer(layer) == (KV_HEADS, HEAD_DIM)", geometry)
         policy = section(self.text, "enum ShadowFloorAdmission", "fn validate_target_shadow_geometry(")
         for forbidden in ["set_var", "gpu.free("]:

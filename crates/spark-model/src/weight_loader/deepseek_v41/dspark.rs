@@ -26,7 +26,7 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::attn_block::AttnCore;
-use super::attn_block::{self, HEAD_DIM, N_HEADS, Q_LORA, RING, WINDOW};
+use super::attn_block::{self, HEAD_DIM, N_HEADS, Q_LORA, WINDOW};
 use super::device_allocs::{DeviceAllocs, SharedGpu};
 use super::forward::{PassHook, V41Forward, V41Seq};
 use super::fwd::{
@@ -35,7 +35,7 @@ use super::fwd::{
 use super::mtp::{DSPARK_BLOCK, DSPARK_NOISE_TOKEN, DSPARK_TARGET_LAYERS};
 use super::mtp_moe_decode::{MTP_LAYER0, MTP_MAX_T, MtpMoeDecode};
 use super::ops::{
-    MM_TILE, Ops, bytemuck_i32, bytemuck_u32, decode_pass, set_decode_pass, tiled_rows,
+    BATCH_VERIFY_MAX_T, Ops, bytemuck_i32, bytemuck_u32, decode_pass, set_decode_pass, tiled_rows,
 };
 use crate::layers::deepseek_v41_attn::core::ATTN_MODULE;
 
@@ -43,15 +43,23 @@ pub const DSPARK_MODULE: &str = "dspark_decode";
 /// Draft rows (= drafts per step) and verify rows.
 pub const B: usize = DSPARK_BLOCK;
 pub const T_VERIFY: usize = B + 1;
-/// Maximum concurrent sequences supported in a single batched DSpark step (`C * B <= MTP_MAX_T = 32`
-/// and `C * (k + 1) <= MM_TILE = 16`).
-pub const MAX_BATCH_DSPARK: usize = 6;
+/// Maximum concurrent sequences supported in a single batched DSpark step (`C * B <= MTP_MAX_T = 80`
+/// and `C * (k + 1) <= BATCH_VERIFY_MAX_T = 80`).
+pub const MAX_BATCH_DSPARK: usize = 16;
 /// Largest seed pass (the prefill replay tail).
 const MAX_SEED_ROWS: usize = WINDOW;
+/// Drafter window ring capacity (`256 >= MAX_SEED_ROWS (128) + WINDOW (128)`):
+/// saves `23.6 MiB` default + `23.6 MiB/seq` vs full `RING = 8320`.
+const DSPARK_RING: usize = 256;
 
 fn phases_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("DSV41_DSPARK_PHASES").as_deref() == Ok("1"))
+}
+
+fn top2_diag_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("DSV41_DSPARK_TOP2_DIAG").as_deref() == Ok("1"))
 }
 
 struct Kernels {
@@ -80,6 +88,14 @@ pub struct StepOut {
 struct DsparkSlot {
     rings: Vec<DevicePtr>,
     _allocs: DeviceAllocs,
+}
+
+struct PendingPhase {
+    seq_id: Option<u64>,
+    batch: usize,
+    t0: std::time::Instant,
+    t1: std::time::Instant,
+    t2: std::time::Instant,
 }
 
 pub struct Dspark {
@@ -126,12 +142,19 @@ pub struct Dspark {
     /// The NEXT draft's sampling (temperature, B uniforms in [0,1)), consumed by `draft`;
     /// None = greedy (argmax) drafts.
     sampling: std::sync::Mutex<Option<(f32, [f32; B])>>,
-    /// Per-step wall ms (draft, verify+accept, commit) when `DSV41_DSPARK_PHASES=1`.
-    pub phase_ms: std::sync::Mutex<Vec<[f64; 3]>>,
-    /// Timestamps `(t0, t1, t2)` of the in-flight `propose_verify` / `propose_verify_batch`
-    /// when `DSV41_DSPARK_PHASES=1`, finalized by `commit` / `commit_batch`.
-    phase_pending:
-        std::sync::Mutex<Option<(std::time::Instant, std::time::Instant, std::time::Instant)>>,
+    /// Per-sequence wall ms `(draft, verify+accept, commit)` for `C = 1` steps when
+    /// `DSV41_DSPARK_PHASES=1`.
+    pub phase_ms_by_seq: std::sync::Mutex<std::collections::HashMap<u64, Vec<[f64; 3]>>>,
+    /// Shared batched wall ms `(draft, verify+accept, commit)` grouped by batch size `C` when
+    /// `DSV41_DSPARK_PHASES=1`.
+    pub batch_phase_ms: std::sync::Mutex<std::collections::BTreeMap<usize, Vec<[f64; 3]>>>,
+    /// In-flight timestamps of `propose_verify` / `propose_verify_batch` finalized by
+    /// `commit` / `commit_batch` when `DSV41_DSPARK_PHASES=1`.
+    phase_pending: std::sync::Mutex<Option<PendingPhase>>,
+    /// Env-gated (`DSV41_DSPARK_TOP2_DIAG=1`) draft top-2 pairs for positions `0` and `1`.
+    top2_pending: std::sync::Mutex<Vec<(u32, f32, u32, f32)>>,
+    /// Cumulative `(steps, p0_t1, p0_t2, p1_n, p1_t1, p1_t2, gap_sum)` for top-2 rescue diagnostic.
+    top2_stats: std::sync::Mutex<(u64, u64, u64, u64, u64, u64, f64)>,
     _allocs: DeviceAllocs,
 }
 
@@ -147,15 +170,20 @@ impl Dspark {
         limit: f32,
         route_scale: f32,
     ) -> Result<Self> {
-        Self::new_with_apex(shared, fwd, store, None, None, limit, route_scale)
+        Self::new_with_apex(shared, fwd, store, None, None, None, limit, route_scale)
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor wiring optional store, MTP-APEX dir, shared LUT, and aliased draft_logits"
+    )]
     pub(crate) fn new_with_apex(
         shared: &SharedGpu,
         fwd: &V41Forward,
         store: Option<&spark_runtime::weights::WeightStore>,
         mtp_apex_dir: Option<&std::path::Path>,
         shared_lut: Option<std::sync::Arc<super::fq15_moe::SharedQtipLut>>,
+        external_draft_logits: Option<DevicePtr>,
         limit: f32,
         route_scale: f32,
     ) -> Result<Self> {
@@ -216,10 +244,14 @@ impl Dspark {
             Ok(p)
         };
         let rings = (0..w.blocks.len())
-            .map(|_| a(RING * HEAD_DIM * 2))
+            .map(|_| a(DSPARK_RING * HEAD_DIM * 2))
             .collect::<Result<Vec<_>>>()?;
         let d = fwd.dims.hidden;
         let v = fwd.vocab;
+        let draft_logits = match external_draft_logits {
+            Some(ptr) => ptr,
+            None => a(BATCH_VERIFY_MAX_T * v * 2)?,
+        };
         let s = Self {
             shared: shared.clone(),
             k,
@@ -235,18 +267,21 @@ impl Dspark {
             seed_pos: a(MAX_SEED_ROWS * 4)?,
             main_x: a(tiled_rows(MAX_SEED_ROWS) * d * 2)?,
             seed_kv: a(tiled_rows(MAX_SEED_ROWS) * HEAD_DIM * 2)?,
-            batch_x_head: a(MM_TILE * d * 2)?,
-            batch_seed_tmp: a(MM_TILE * SEED_COLS * d * 2)?,
-            draft_logits: a(MM_TILE * v * 2)?,
+            batch_x_head: a(BATCH_VERIFY_MAX_T * d * 2)?,
+            batch_seed_tmp: a(BATCH_VERIFY_MAX_T * SEED_COLS * d * 2)?,
+            draft_logits,
             lg: a(MAX_BATCH_DSPARK * v * 4)?,
-            ids: a(64 * 4)?,
-            am: a(MM_TILE * 4)?,
-            res: a(32 * 4)?,
+            ids: a(BATCH_VERIFY_MAX_T.max(MTP_MAX_T) * 4)?,
+            am: a(BATCH_VERIFY_MAX_T * 4)?,
+            res: a(BATCH_VERIFY_MAX_T * 4)?,
             vocab: v,
             q: a(B * v * 4)?,
             sampling: std::sync::Mutex::new(None),
-            phase_ms: std::sync::Mutex::new(Vec::new()),
+            phase_ms_by_seq: std::sync::Mutex::new(std::collections::HashMap::new()),
+            batch_phase_ms: std::sync::Mutex::new(std::collections::BTreeMap::new()),
             phase_pending: std::sync::Mutex::new(None),
+            top2_pending: std::sync::Mutex::new(Vec::new()),
+            top2_stats: std::sync::Mutex::new((0, 0, 0, 0, 0, 0, 0.0)),
             _allocs: DeviceAllocs::unowned(),
         };
         let cidx: Vec<u8> = (0..MAX_BATCH_DSPARK * B)
@@ -263,7 +298,7 @@ impl Dspark {
         })
     }
 
-    /// Allocate dedicated drafter window rings (`3 × [RING, 512]` bf16 = 12 MiB) for `seq_id`.
+    /// Allocate dedicated drafter window rings (`3 × [DSPARK_RING, 512]` bf16 = 0.75 MiB) for `seq_id`.
     pub fn alloc_slot(&mut self, seq_id: u64) -> Result<()> {
         ensure!(
             !self.slot_rings.contains_key(&seq_id),
@@ -271,7 +306,7 @@ impl Dspark {
         );
         let gpu: &dyn GpuBackend = self.shared.as_ref();
         let mut allocs = DeviceAllocs::owned(self.shared.clone());
-        let ring_bytes = RING * HEAD_DIM * 2;
+        let ring_bytes = DSPARK_RING * HEAD_DIM * 2;
         let mut rings = Vec::with_capacity(self.bw.len());
         for _ in 0..self.bw.len() {
             let p = allocs.alloc(gpu, ring_bytes)?;
@@ -363,8 +398,8 @@ impl Dspark {
                 HEAD_DIM,
                 false,
             )?;
-            let first = start % RING;
-            let n1 = rows.min(RING - first);
+            let first = start % DSPARK_RING;
+            let n1 = rows.min(DSPARK_RING - first);
             gpu.copy_d2d_async(self.seed_kv, ring.offset(first * row), n1 * row, ops.stream)?;
             if n1 < rows {
                 gpu.copy_d2d_async(
@@ -441,7 +476,7 @@ impl Dspark {
             )?;
             for (b, (&sid, &start)) in seq_ids.iter().zip(starts).enumerate() {
                 let ring = self.rings_for(sid)[k];
-                let slot = start % RING;
+                let slot = start % DSPARK_RING;
                 gpu.copy_d2d_async(
                     self.seed_kv.offset(b * row),
                     ring.offset(slot * row),
@@ -475,8 +510,8 @@ impl Dspark {
         );
         let total_rows: usize = counts.iter().sum();
         ensure!(
-            (1..=MM_TILE).contains(&total_rows),
-            "DSpark seed_batch_multi: total_rows={total_rows} outside 1..={MM_TILE}"
+            (1..=BATCH_VERIFY_MAX_T).contains(&total_rows),
+            "DSpark seed_batch_multi: total_rows={total_rows} outside 1..={BATCH_VERIFY_MAX_T}"
         );
         let w = fwd.dspark.as_ref().context("DSpark weights")?;
         let seed = fwd.dspark_seed.context("DSpark seed buffer")?;
@@ -562,8 +597,8 @@ impl Dspark {
                     continue;
                 }
                 let ring = self.rings_for(seq_ids[b])[blk_i];
-                let first = starts[b] % RING;
-                let n1 = cnt.min(RING - first);
+                let first = starts[b] % DSPARK_RING;
+                let n1 = cnt.min(DSPARK_RING - first);
                 gpu.copy_d2d_async(
                     self.seed_kv.offset(src_row * row),
                     ring.offset(first * row),
@@ -589,8 +624,11 @@ impl Dspark {
     /// using `uniforms[i]` (the caller's request RNG) for draft i. The q rows are kept at
     /// [`Self::draft_probs`]. `temperature <= 0` or None = greedy drafts.
     pub fn set_draft_sampling(&self, sampling: Option<(f32, [f32; B])>) {
-        *self.sampling.lock().expect("dspark sampling poisoned") =
-            sampling.filter(|(t, _)| *t > 0.0);
+        *self.sampling.lock().expect("dspark sampling poisoned") = sampling.filter(|(t, u)| {
+            t.is_finite()
+                && *t > 1e-6
+                && u.iter().all(|&x| x.is_finite() && (0.0..1.0).contains(&x))
+        });
     }
 
     /// fp32 `[B, vocab]`: q_i of the last SAMPLED draft (undefined after a greedy draft).
@@ -628,6 +666,12 @@ impl Dspark {
             .lock()
             .expect("dspark sampling poisoned")
             .take();
+        if sampling.is_some() {
+            self.top2_pending
+                .lock()
+                .expect("top2_pending poisoned")
+                .clear();
+        }
         ensure!(pos >= 1, "DSpark draft needs at least one main position");
         let end = pos.saturating_add(B);
         ensure!(
@@ -704,6 +748,30 @@ impl Dspark {
                 .arg_ptr(self.lg)
                 .arg_u32(v as u32)
                 .launch(ops.stream)?;
+            if top2_diag_enabled() && i < 2 && sampling.is_none() {
+                gpu.synchronize(ops.stream)?;
+                let mut host = vec![0u8; v * 4];
+                gpu.copy_d2h(self.lg, &mut host)?;
+                let (mut b1_id, mut b1_v) = (0u32, f32::NEG_INFINITY);
+                let (mut b2_id, mut b2_v) = (0u32, f32::NEG_INFINITY);
+                for (tok_idx, chunk) in host.chunks_exact(4).enumerate() {
+                    let val = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    if val > b1_v {
+                        b2_id = b1_id;
+                        b2_v = b1_v;
+                        b1_id = tok_idx as u32;
+                        b1_v = val;
+                    } else if val > b2_v {
+                        b2_id = tok_idx as u32;
+                        b2_v = val;
+                    }
+                }
+                let mut pending = self.top2_pending.lock().expect("top2_pending poisoned");
+                if i == 0 {
+                    pending.clear();
+                }
+                pending.push((b1_id, b1_v, b2_id, b2_v));
+            }
             if let Some((temp, u)) = sampling {
                 KernelLaunch::new(gpu, self.k.sample_softmax)
                     .grid([1, 1, 1])
@@ -759,7 +827,7 @@ impl Dspark {
                 && toks.len() == c
                 && pos_list.len() == c
                 && (1..=B).contains(&k)
-                && c * k <= MM_TILE
+                && c * k <= BATCH_VERIFY_MAX_T
                 && c * B <= MTP_MAX_T,
             "DSpark draft_batch: bad shape c={c} toks={} pos={} k={k}",
             toks.len(),
@@ -974,9 +1042,53 @@ impl Dspark {
         block_ids.extend_from_slice(&drafts);
         fwd.verify(ops, seq, &block_ids, hook, core, main_moe, tap, logits)?;
         let (a, am) = self.accept(ops, logits, k)?;
+        if top2_diag_enabled() {
+            let pending =
+                std::mem::take(&mut *self.top2_pending.lock().expect("top2_pending poisoned"));
+            if let Some(&(t1, v1, t2, v2)) = pending.first() {
+                let mut st = self.top2_stats.lock().expect("top2_stats poisoned");
+                st.0 += 1;
+                let tgt0 = am[0];
+                if tgt0 == t1 {
+                    st.1 += 1;
+                } else if tgt0 == t2 {
+                    st.2 += 1;
+                    st.6 += f64::from(v1 - v2);
+                }
+                if a >= 1
+                    && am.len() > 1
+                    && let Some(&(p1_t1, _, p1_t2, _)) = pending.get(1)
+                {
+                    st.3 += 1;
+                    if am[1] == p1_t1 {
+                        st.4 += 1;
+                    } else if am[1] == p1_t2 {
+                        st.5 += 1;
+                    }
+                }
+                if st.0.is_multiple_of(32) {
+                    tracing::info!(
+                        "DSV41_TOP2_DIAG steps={} p0_t1={:.1}% p0_t2_rescue={:.1}% p0_miss_rescued={:.1}% p1_n={} p1_t1={:.1}% p1_t2_rescue={:.1}% mean_rescue_gap={:.3}",
+                        st.0,
+                        100.0 * st.1 as f64 / st.0 as f64,
+                        100.0 * st.2 as f64 / st.0 as f64,
+                        100.0 * st.2 as f64 / (st.0 - st.1).max(1) as f64,
+                        st.3,
+                        100.0 * st.4 as f64 / st.3.max(1) as f64,
+                        100.0 * st.5 as f64 / st.3.max(1) as f64,
+                        st.6 / st.2.max(1) as f64
+                    );
+                }
+            }
+        }
         if phases_enabled() {
-            *self.phase_pending.lock().expect("phase poisoned") =
-                Some((t0, t1, std::time::Instant::now()));
+            *self.phase_pending.lock().expect("phase poisoned") = Some(PendingPhase {
+                seq_id: Some(seq.id),
+                batch: 1,
+                t0,
+                t1,
+                t2: std::time::Instant::now(),
+            });
         }
         Ok((drafts, a, am))
     }
@@ -996,16 +1108,19 @@ impl Dspark {
         fwd.rollback(ops, seq, pos + accepted + 1, hook)?;
         self.seed_for(ops, fwd, seq.id, accepted + 1, pos)?;
         if phases_enabled()
-            && let Some((t0, t1, t2)) = self.phase_pending.lock().expect("phase poisoned").take()
+            && let Some(p) = self.phase_pending.lock().expect("phase poisoned").take()
         {
             ops.gpu.synchronize(ops.stream)?;
             let t3 = std::time::Instant::now();
             let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
-            self.phase_ms.lock().expect("phase poisoned").push([
-                ms(t0, t1),
-                ms(t1, t2),
-                ms(t2, t3),
-            ]);
+            let sample = [ms(p.t0, p.t1), ms(p.t1, p.t2), ms(p.t2, t3)];
+            let sid = p.seq_id.unwrap_or(seq.id);
+            self.phase_ms_by_seq
+                .lock()
+                .expect("phase poisoned")
+                .entry(sid)
+                .or_default()
+                .push(sample);
         }
         Ok(())
     }
@@ -1034,7 +1149,7 @@ impl Dspark {
             (2..=MAX_BATCH_DSPARK).contains(&c)
                 && toks.len() == c
                 && (1..=B).contains(&k)
-                && total_t <= MM_TILE,
+                && total_t <= BATCH_VERIFY_MAX_T,
             "DSpark propose_verify_batch: bad shape c={c} toks={} k={k}",
             toks.len()
         );
@@ -1067,8 +1182,13 @@ impl Dspark {
             .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
             .collect();
         if phases_enabled() {
-            *self.phase_pending.lock().expect("phase poisoned") =
-                Some((t0, t1, std::time::Instant::now()));
+            *self.phase_pending.lock().expect("phase poisoned") = Some(PendingPhase {
+                seq_id: None,
+                batch: c,
+                t0,
+                t1,
+                t2: std::time::Instant::now(),
+            });
         }
         Ok(drafts_per_seq
             .into_iter()
@@ -1114,16 +1234,18 @@ impl Dspark {
         }
         self.seed_batch_multi(ops, fwd, &seq_ids, starts, &counts, block_len)?;
         if phases_enabled()
-            && let Some((t0, t1, t2)) = self.phase_pending.lock().expect("phase poisoned").take()
+            && let Some(p) = self.phase_pending.lock().expect("phase poisoned").take()
         {
             ops.gpu.synchronize(ops.stream)?;
             let t3 = std::time::Instant::now();
             let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
-            self.phase_ms.lock().expect("phase poisoned").push([
-                ms(t0, t1),
-                ms(t1, t2),
-                ms(t2, t3),
-            ]);
+            let sample = [ms(p.t0, p.t1), ms(p.t1, p.t2), ms(p.t2, t3)];
+            self.batch_phase_ms
+                .lock()
+                .expect("phase poisoned")
+                .entry(p.batch)
+                .or_default()
+                .push(sample);
         }
         Ok(())
     }
@@ -1149,7 +1271,7 @@ impl Dspark {
     ) -> Result<StepOut> {
         ensure!((1..=B).contains(&k), "DSpark step verifying {k} drafts");
         let pos = seq.len;
-        let phases = std::env::var("DSV41_DSPARK_PHASES").as_deref() == Ok("1");
+        let phases = phases_enabled();
         let t0 = std::time::Instant::now();
         // (propose_verify's two readbacks already synchronize after the draft and after accept)
         let drafts = self.draft_for(ops, fwd, seq.id, tok, pos, tap)?;
@@ -1168,11 +1290,12 @@ impl Dspark {
             ops.gpu.synchronize(ops.stream)?;
             let t3 = std::time::Instant::now();
             let ms = |x: std::time::Instant, y: std::time::Instant| (y - x).as_secs_f64() * 1e3;
-            self.phase_ms.lock().expect("phase poisoned").push([
-                ms(t0, t1),
-                ms(t1, t2),
-                ms(t2, t3),
-            ]);
+            self.phase_ms_by_seq
+                .lock()
+                .expect("phase poisoned")
+                .entry(seq.id)
+                .or_default()
+                .push([ms(t0, t1), ms(t1, t2), ms(t2, t3)]);
         }
         let mut emitted: Vec<u32> = drafts[..a].to_vec();
         emitted.push(am[a]);
@@ -1230,7 +1353,7 @@ impl V41AttentionBlock for DraftAttention<'_> {
             .arg_i32(HEAD_DIM as i32)
             .arg_i32(WINDOW as i32)
             .arg_i32(B as i32)
-            .arg_i32(RING as i32)
+            .arg_i32(DSPARK_RING as i32)
             .arg_i32(0)
             .arg_f32((HEAD_DIM as f32).powf(-0.5))
             .launch(ops.stream)?;
@@ -1295,7 +1418,7 @@ impl V41AttentionBlock for BatchDraftAttention<'_> {
             .arg_i32(HEAD_DIM as i32)
             .arg_i32(WINDOW as i32)
             .arg_i32(B as i32)
-            .arg_i32(RING as i32)
+            .arg_i32(DSPARK_RING as i32)
             .arg_i32(0)
             .arg_f32((HEAD_DIM as f32).powf(-0.5))
             .launch(ops.stream)?;

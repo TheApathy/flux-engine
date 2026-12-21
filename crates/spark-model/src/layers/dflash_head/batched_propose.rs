@@ -1571,6 +1571,33 @@ fn pack_batched_gumbel_meta(
 }
 
 impl BlockDiffusionDraftHead {
+    /// Apply drafter-configured pre-multiplied logit softcap in-place before DFlash-2
+    /// candidate selection (`cap * tanh(x * output_multiplier / cap)`).
+    pub(super) fn maybe_softcap_logits(
+        &self,
+        gpu: &dyn GpuBackend,
+        logits: DevicePtr,
+        num_elems: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let Some((kernel, inv_cap_scaled, cap)) = self.logit_softcap else {
+            return Ok(());
+        };
+        if num_elems == 0 {
+            return Ok(());
+        }
+        let n = u32::try_from(num_elems)
+            .map_err(|_| anyhow::anyhow!("DFlash logit softcap element count exceeds u32"))?;
+        KernelLaunch::new(gpu, kernel)
+            .grid([n.div_ceil(256), 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(logits)
+            .arg_u32(n)
+            .arg_f32(inv_cap_scaled)
+            .arg_f32(cap)
+            .launch(stream)
+    }
+
     /// True cross-sequence batched DFlash2 proposal for `B >= 2` sequences.
     ///
     /// Returns `Ok(None)` without mutating any per-sequence state whenever the
@@ -2352,6 +2379,10 @@ impl BlockDiffusionDraftHead {
             self.prewarm_batched_stage2_nvfp4(
                 gpu,
                 padded_m_total_u32,
+                padded_m_out as u32,
+                lm_stride as u32,
+                logits_out,
+                policy.lm_head_nvfp4,
                 h,
                 q_dim,
                 kv_dim,
@@ -2589,6 +2620,10 @@ impl BlockDiffusionDraftHead {
         &self,
         gpu: &dyn GpuBackend,
         m_total: u32,
+        m_out: u32,
+        lm_vocab: u32,
+        logits_out: DevicePtr,
+        lm_head_nvfp4: bool,
         h: u32,
         q_dim: u32,
         kv_dim: u32,
@@ -2596,7 +2631,14 @@ impl BlockDiffusionDraftHead {
         stream: u64,
     ) -> Result<()> {
         let m = m_total as usize;
-        if !batched_drafter_nvfp4_tc_active(m) {
+        let hot_lm_head = self.active_hot_vocab_lm_head_for_request(lm_head_nvfp4);
+        let qwen4_tc = batched_drafter_nvfp4_tc_active(m);
+        let multiseq_tc = m_total >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M
+            && ops::multiseq_cublaslt_nvfp4_enabled(gpu.compute_capability());
+        let multiseq_lm_head = (lm_head_nvfp4 || hot_lm_head.is_some())
+            && m_out >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M
+            && ops::multiseq_cublaslt_nvfp4_enabled(gpu.compute_capability());
+        if !qwen4_tc && !multiseq_tc && !multiseq_lm_head {
             return Ok(());
         }
         let h_u = h as usize;
@@ -2608,21 +2650,23 @@ impl BlockDiffusionDraftHead {
             let DflashLayerQuantWeights::Nvfp4(l) = layer else {
                 continue;
             };
-            for (weight, n, k) in [
-                (&l.q_proj, q_u, h_u),
-                (&l.k_proj, kv_u, h_u),
-                (&l.v_proj, kv_u, h_u),
-                (&l.o_proj, h_u, q_u),
-                (&l.gate_proj, inter_u, h_u),
-                (&l.up_proj, inter_u, h_u),
-                (&l.down_proj, h_u, inter_u),
-            ] {
-                let _ = crate::layers::qwen4_fast_proj::nvfp4::prewarm_weight_and_scratch(
-                    gpu, weight, m, n, k, None, stream,
-                )?;
+            if qwen4_tc {
+                for (weight, n, k) in [
+                    (&l.q_proj, q_u, h_u),
+                    (&l.k_proj, kv_u, h_u),
+                    (&l.v_proj, kv_u, h_u),
+                    (&l.o_proj, h_u, q_u),
+                    (&l.gate_proj, inter_u, h_u),
+                    (&l.up_proj, inter_u, h_u),
+                    (&l.down_proj, h_u, inter_u),
+                ] {
+                    let _ = crate::layers::qwen4_fast_proj::nvfp4::prewarm_weight_and_scratch(
+                        gpu, weight, m, n, k, None, stream,
+                    )?;
+                }
             }
-            if !warmed_plans {
-                // Warm one cuBLASLt NVFP4 GEMM per distinct Stage-2 `(m, n, k)` shape
+            if !warmed_plans || multiseq_tc {
+                // Warm cuBLASLt NVFP4 scales, stream-local scratch, and GEMM plans
                 // into dead scratch before capture starts.
                 let _ = self.try_batched_drafter_nvfp4_gemm(
                     gpu,
@@ -2681,6 +2725,29 @@ impl BlockDiffusionDraftHead {
                 warmed_plans = true;
             }
         }
+        let lm_weight = hot_lm_head
+            .map(|hot| hot.weight)
+            .or(self.lm_head_shared_nvfp4_exact);
+        let lm_label = if hot_lm_head.is_some() {
+            "dflash_hot_lm_head_batched"
+        } else {
+            "dflash_lm_head_batched"
+        };
+        if multiseq_lm_head && let Some(nvfp4_exact) = lm_weight.as_ref() {
+            let _ = ops::try_cublaslt_nvfp4_multiseq_single(
+                gpu,
+                self.scratch.norm_buf,
+                nvfp4_exact,
+                logits_out,
+                m_out,
+                lm_vocab,
+                h,
+                lm_vocab,
+                false,
+                lm_label,
+                stream,
+            )?;
+        }
         Ok(())
     }
 
@@ -2697,26 +2764,56 @@ impl BlockDiffusionDraftHead {
         stream: u64,
     ) -> Result<bool> {
         let m_u = m as usize;
-        if !batched_drafter_nvfp4_tc_active(m_u) {
-            return Ok(false);
+        if batched_drafter_nvfp4_tc_active(m_u) {
+            let n_u = n as usize;
+            let k_u = k as usize;
+            let ran = crate::layers::qwen4_fast_proj::nvfp4::try_gemm_bf16(
+                gpu, act, weight, out, m_u, n_u, k_u, n_u, None, true, stream,
+            )?;
+            if ran {
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::info!(
+                        m = m_u,
+                        n = n_u,
+                        k = k_u,
+                        "DFLASH_BATCHED_DRAFTER_NVFP4_TC_ENGAGED"
+                    );
+                });
+                return Ok(true);
+            }
         }
-        let n_u = n as usize;
-        let k_u = k as usize;
-        let ran = crate::layers::qwen4_fast_proj::nvfp4::try_gemm_bf16(
-            gpu, act, weight, out, m_u, n_u, k_u, n_u, None, true, stream,
-        )?;
-        if ran {
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                tracing::info!(
-                    m = m_u,
-                    n = n_u,
-                    k = k_u,
-                    "DFLASH_BATCHED_DRAFTER_NVFP4_TC_ENGAGED"
-                );
-            });
+        if m >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M {
+            let graph_capture = spark_runtime::gpu_capture_region::active_capture_region()
+                .is_some()
+                || gpu.stream_is_capturing(stream);
+            let ran = ops::try_cublaslt_nvfp4_multiseq_single(
+                gpu,
+                act,
+                weight,
+                out,
+                m,
+                n,
+                k,
+                n,
+                graph_capture,
+                "dflash_batched_drafter_proj",
+                stream,
+            )?;
+            if ran {
+                static LOGGED_MS: std::sync::Once = std::sync::Once::new();
+                LOGGED_MS.call_once(|| {
+                    tracing::info!(
+                        m = m_u,
+                        n = n as usize,
+                        k = k as usize,
+                        "DFLASH_BATCHED_DRAFTER_MULTISEQ_CUBLASLT_NVFP4_ENGAGED"
+                    );
+                });
+                return Ok(true);
+            }
         }
-        Ok(ran)
+        Ok(false)
     }
 
     /// Dispatch a shared-activation NVFP4 pair (`[k_proj, v_proj]` or
@@ -2736,30 +2833,51 @@ impl BlockDiffusionDraftHead {
         stream: u64,
     ) -> Result<bool> {
         let m_u = m as usize;
-        if !batched_drafter_nvfp4_tc_active(m_u) {
-            return Ok(false);
+        if batched_drafter_nvfp4_tc_active(m_u) {
+            let n_u = n as usize;
+            let k_u = k as usize;
+            let _tc_guard = crate::layers::qwen4_hyper::BatchedVerifyTcDenseGuard::enter(true);
+            let outs = [
+                crate::layers::qwen4_fast_proj::SharedActOut {
+                    weight: w0,
+                    out: out0,
+                    n: n_u,
+                    qg: None,
+                },
+                crate::layers::qwen4_fast_proj::SharedActOut {
+                    weight: w1,
+                    out: out1,
+                    n: n_u,
+                    qg: None,
+                },
+            ];
+            let outcome = crate::layers::qwen4_fast_proj::nvfp4::try_gemm_shared_act_all(
+                gpu, act, &outs, m_u, k_u, n_u, stream,
+            )?;
+            if outcome == crate::layers::qwen4_fast_proj::nvfp4::SharedActNvfp4Outcome::HandledAll {
+                return Ok(true);
+            }
         }
-        let n_u = n as usize;
-        let k_u = k as usize;
-        let _tc_guard = crate::layers::qwen4_hyper::BatchedVerifyTcDenseGuard::enter(true);
-        let outs = [
-            crate::layers::qwen4_fast_proj::SharedActOut {
-                weight: w0,
-                out: out0,
-                n: n_u,
-                qg: None,
-            },
-            crate::layers::qwen4_fast_proj::SharedActOut {
-                weight: w1,
-                out: out1,
-                n: n_u,
-                qg: None,
-            },
-        ];
-        let outcome = crate::layers::qwen4_fast_proj::nvfp4::try_gemm_shared_act_all(
-            gpu, act, &outs, m_u, k_u, n_u, stream,
-        )?;
-        Ok(outcome == crate::layers::qwen4_fast_proj::nvfp4::SharedActNvfp4Outcome::HandledAll)
+        if m >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M {
+            let graph_capture = spark_runtime::gpu_capture_region::active_capture_region()
+                .is_some()
+                || gpu.stream_is_capturing(stream);
+            return ops::try_cublaslt_nvfp4_multiseq_pair(
+                gpu,
+                act,
+                w0,
+                out0,
+                w1,
+                out1,
+                m,
+                n,
+                k,
+                graph_capture,
+                "dflash_batched_drafter_pair",
+                stream,
+            );
+        }
+        Ok(false)
     }
 
     /// Fixed-shape, 100% CUDA-graph-capturable Stage-2 body for cross-sequence
@@ -2987,6 +3105,7 @@ impl BlockDiffusionDraftHead {
         // 7–8. Candidate selector walk (batched K<=32 / K=16) OR row-parallel argmax.
         let hot_lm_head = self.active_hot_vocab_lm_head_for_request(lm_head_nvfp4);
         if let Some(sel) = &self.selector {
+            self.maybe_softcap_logits(gpu, logits_out, m_out * lm_stride, stream)?;
             let max_sel_rows = self.gamma.max(DFLASH_BATCH_MAX_SEL_ROWS);
             let use_radix_topk = matches!(
                 selector_mode,

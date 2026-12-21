@@ -15,6 +15,7 @@ fn dflash_contract() -> FlatDflashContract<'static> {
         gamma: Some(7),
         window_size: 4096,
         quantization: "nvfp4",
+        experimental_probabilistic: false,
     }
 }
 
@@ -116,6 +117,7 @@ fn tree_capacity_must_equal_the_explicit_flat_verify_width() {
         gamma: None,
         window_size: 4096,
         quantization: "nvfp4",
+        experimental_probabilistic: false,
     };
     let error = validate_flat_dflash_environment(no_explicit_gamma, |name| {
         (name == "ATLAS_DDTREE_MAX_NODES").then(|| "8".to_string())
@@ -136,6 +138,7 @@ fn tree_environment_is_irrelevant_when_dflash_is_off() {
         gamma: None,
         window_size: 0,
         quantization: "unsafe",
+        experimental_probabilistic: false,
     };
     validate_flat_dflash_environment(plain, |_| Some("unsafe".to_string()))
         .expect("DFlash-only environment must not block a plain target");
@@ -237,6 +240,7 @@ fn the_selector_is_irrelevant_when_dflash_is_off() {
         gamma: None,
         window_size: 0,
         quantization: "nvfp4",
+        experimental_probabilistic: false,
     };
     validate_flat_dflash_environment(plain, |name| {
         (name == "ATLAS_DFLASH_LOOKUP").then(|| "bogus".to_string())
@@ -260,4 +264,27 @@ fn v12_opt_in_dflash_controls_admit_zero_or_one_and_fail_closed_otherwise() {
         let err = validate_one(name, "2").expect_err("non-binary value must fail closed");
         assert!(err.contains(name), "{name}=2: {err}");
     }
+}
+
+#[test]
+fn sampling_receipts_admitted_only_under_experimental_probabilistic_flag() {
+    let err = validate_one("ATLAS_DFLASH_SAMPLING_RECEIPTS", "bounded")
+        .expect_err("greedy release-flat must keep ATLAS_DFLASH_SAMPLING_RECEIPTS unset");
+    assert!(err.contains("ATLAS_DFLASH_SAMPLING_RECEIPTS"), "{err}");
+
+    let prob = FlatDflashContract {
+        experimental_probabilistic: true,
+        ..dflash_contract()
+    };
+    for allowed in ["bounded", "full"] {
+        validate_flat_dflash_environment(prob, |name| {
+            (name == "ATLAS_DFLASH_SAMPLING_RECEIPTS").then(|| allowed.to_string())
+        })
+        .unwrap_or_else(|e| panic!("probabilistic should allow {allowed}: {e}"));
+    }
+    let bad = validate_flat_dflash_environment(prob, |name| {
+        (name == "ATLAS_DFLASH_SAMPLING_RECEIPTS").then(|| "invalid".to_string())
+    })
+    .expect_err("invalid receipt mode must fail closed even under probabilistic");
+    assert!(bad.contains("ATLAS_DFLASH_SAMPLING_RECEIPTS"), "{bad}");
 }

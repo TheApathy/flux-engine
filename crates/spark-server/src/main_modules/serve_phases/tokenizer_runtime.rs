@@ -397,6 +397,7 @@ pub(crate) fn resolve_tokenizer_runtime(
         Some("gemma4") => ("<|tool_call>", "<tool_call|>"),
         Some("mistral") => ("[TOOL_CALLS]", ""),
         Some("dsml_v41") => ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
+        Some("muse_glimmer") => ("<atem:function_calls>", "</atem:function_calls>"),
         _ => ("<tool_call>", "</tool_call>"),
     };
     let tool_call_start_token = tokenizer
@@ -405,6 +406,14 @@ pub(crate) fn resolve_tokenizer_runtime(
         .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None });
     if let Some(tid) = tool_call_start_token {
         tracing::info!("Tool call start token: {} ({})", tid, tc_start_str);
+    } else if matches!(
+        tool_call_format_name.as_deref(),
+        Some("muse_glimmer" | "dsml_v41")
+    ) {
+        tracing::info!(
+            "Tool call start delimiter {tc_start_str} is multi-token for {:?} — handled by channel/DSML router",
+            tool_call_format_name.as_deref().unwrap_or("")
+        );
     } else {
         tracing::warn!(
             "Tool call start token unresolved for {tc_start_str} — \

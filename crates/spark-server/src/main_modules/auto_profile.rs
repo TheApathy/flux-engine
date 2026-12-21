@@ -11,6 +11,7 @@
 //! closed).
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
 
 /// Environment variable controlling whether auto-tuned runtime defaults apply.
 pub(crate) const AUTO_PROFILE_ENV: &str = "ATLAS_AUTO_PROFILE";
@@ -32,6 +33,106 @@ const QWEN4_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM", "1"),
     ("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS", "2,2"),
     ("ATLAS_QWEN4_PREFILL_ATTN_FLASH", "2"),
+];
+
+/// Proven zero-config defaults for Muse Glimmer 1.5 30B NVFP4 (+ DFlash-2) on
+/// Blackwell (`sm_arch >= 120`). Unlocks cuBLAS BF16 dynamic-conv projection,
+/// SM120 coalesced M=16 single-stream verify, and batched K=8 (gamma=7)
+/// cuBLASLt NVFP4 verify CUDA graphs scaling C=1..16 without manual env vars.
+const MUSE_GLIMMER_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
+    ("ATLAS_BOUNDED_HOST_COPY", "1"),
+    ("ATLAS_H2D_LEGACY_DRAIN", "0"),
+    ("ATLAS_DFLASH_METHOD", "flat"),
+    ("ATLAS_DFLASH_CTX_WINDOW", "2048"),
+    ("ATLAS_DFLASH_DRAFT_CAP", "15"),
+    ("ATLAS_DFLASH_BATCHED_DRAFT_CAP", "7"),
+    ("ATLAS_DFLASH2_WIDTH_16", "1"),
+    ("ATLAS_DFLASH2_ADAPTIVE_GAMMA", "0"),
+    ("ATLAS_DFLASH_ASYNC", "0"),
+    ("ATLAS_DFLASH_SPEC_CYCLE_V2", "1"),
+    ("ATLAS_DFLASH_LOOKUP", "off"),
+    ("ATLAS_DFLASH_SAM", "0"),
+    ("ATLAS_DFLASH_NGRAM_BONUS", "1"),
+    ("ATLAS_DFLASH_NOISE_ONLY", "1"),
+    ("ATLAS_DFLASH_NOISE_GRAPH", "1"),
+    ("ATLAS_DFLASH_EARLY_STAGE1", "1"),
+    ("ATLAS_DFLASH_STAGE1_GRAPH", "1"),
+    ("ATLAS_DFLASH_QUANT", "nvfp4"),
+    ("ATLAS_DFLASH_QUANTIZATION", "nvfp4"),
+    ("ATLAS_DFLASH_SWA", "1"),
+    ("ATLAS_DFLASH_HONOR_IS_CAUSAL", "1"),
+    ("ATLAS_DFLASH_DRAFT_SPLITK", "8"),
+    ("ATLAS_DFLASH_PREFILL_PIPE", "1"),
+    ("ATLAS_DFLASH_CAPTURE_STRIDED", "1"),
+    ("ATLAS_DFLASH_LM_HEAD_NVFP4", "1"),
+    ("ATLAS_DFLASH_LM_HEAD_FP8", "0"),
+    ("ATLAS_DFLASH_FFN_KGAMMA", "1"),
+    ("ATLAS_DFLASH_ATTN_KGAMMA", "1"),
+    ("ATLAS_DFLASH_BATCHED_VERIFY", "1"),
+    ("ATLAS_DFLASH_BATCHED_VERIFY_GRAPH", "1"),
+    ("ATLAS_MTP_ACCEPT_LOG", "1"),
+    ("ATLAS_CUBLAS_GEMM", "1"),
+    ("ATLAS_CUBLASLT_NVFP4", "1"),
+    ("ATLAS_27B_PROJ_CUBLASLT_NVFP4", "0"),
+    ("ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4", "0"),
+    ("ATLAS_KV_DTYPE", "bf16"),
+    ("ATLAS_THINK_SPEC", "1"),
+    ("ATLAS_ATTN_PROJ_CUBLASLT", "1"),
+    ("ATLAS_ATTN_PROJ_TC", "1"),
+    ("ATLAS_ATTN_QKV_BATCHED", "1"),
+    ("ATLAS_ATTN_QKV_EXACT_STRIDED", "1"),
+    ("ATLAS_ATTN_QKV_FUSED", "1"),
+    ("ATLAS_ATTN_QKV_SPLITK", "4"),
+    ("ATLAS_FFN_TC", "1"),
+    ("ATLAS_FFN_FUSED_GATEUP", "1"),
+    ("ATLAS_FFN_KGAMMA_M16", "1"),
+    ("ATLAS_FFN_KGAMMA_M128", "1"),
+    ("ATLAS_FFN_KGAMMA_WIDE", "1"),
+    ("ATLAS_FFN_M16_TRANSPOSED", "1"),
+    ("ATLAS_FFN_DOWN_SPLITK", "4"),
+    ("ATLAS_NVFP4_GATE_UP_M128", "1"),
+    ("ATLAS_NO_GEMV_SW", "1"),
+    ("ATLAS_SM120_COALESCED_M16", "1"),
+    ("ATLAS_FFN_KGAMMA_CUBLASLT", "1"),
+    ("ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M", "17"),
+    ("ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP", "1"),
+    ("ATLAS_FLASH_ATTN_KGAMMA_SPLITK", "1"),
+    ("ATLAS_FA2_KGAMMA", "1"),
+    ("ATLAS_PAGED_DECODE_RAGGED_GQA", "1"),
+    ("ATLAS_MULTISEQ_GRAPHS", "1"),
+    ("ATLAS_LM_HEAD_TC", "1"),
+    ("ATLAS_LM_HEAD_T", "1"),
+    ("ATLAS_ACCEPT_FAST_ARGMAX", "1"),
+    ("ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS", "1"),
+    ("ATLAS_CUDA_PDL", "1"),
+    ("ATLAS_CUDA_WFET_SYNC", "1"),
+];
+
+/// Proven zero-config defaults for DeepSeek-V4.1-Flash-1214 on Blackwell
+/// (`sm_arch >= 120`, DGX Spark GB10 128 GiB UMA). Enables non-blocking H2D
+/// drain, `attn_only` NVFP4 spine (protecting shared experts, Engram, and
+/// outlier attention projections in exact FP8), exact BF16 LM head
+/// (`ATLAS_DSV41_FP8_HEAD=0`), FP8 embedding, fused mHC v3 + Tensor-Core
+/// prefill mHC GEMM, shared-expert overlap, and 8K prefill chunks.
+const DEEPSEEK_V41_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
+    ("ATLAS_H2D_LEGACY_DRAIN", "0"),
+    ("ATLAS_MEM_FLOOR_MIB", "4096"),
+    ("ATLAS_DSV41_NVFP4_SPINE", "attn_only"),
+    ("ATLAS_DSV41_FP8_HEAD", "0"),
+    ("ATLAS_DSV41_FP8_EMBED", "1"),
+    ("ATLAS_DSV41_HC_FUSED_V3", "1"),
+    ("ATLAS_DSV41_ATTN_FA", "0"),
+    ("ATLAS_DSV41_SHARED_OVERLAP", "1"),
+    ("ATLAS_DSV41_CHUNK", "8192"),
+    ("ATLAS_DSV41_E811_HEADROOM_GIB", "4.5"),
+];
+
+/// Additional defaults applied for DeepSeek-V4.1 on Blackwell ONLY when the
+/// checkpoint includes a packed MTP-QTIP-APEX drafter (`fq15-k384/mtp/manifest.json`).
+/// `cycle_break=1` runs inline with DSpark, so `ATLAS_DSV41_CYCLE_BREAK` stays default ON.
+const DEEPSEEK_V41_MTP_APEX_DEFAULTS: &[(&str, &str)] = &[
+    ("ATLAS_DSV41_DSPARK", "1"),
+    ("ATLAS_DSV41_DSPARK_ADAPTIVE", "0"),
 ];
 
 /// Deterministic plan produced by [`compute_auto_profile_defaults`].
@@ -96,22 +197,70 @@ pub(crate) fn compute_auto_profile_defaults(
     sm_arch: u32,
     existing_env: &BTreeMap<String, String>,
 ) -> AutoProfilePlan {
+    compute_auto_profile_defaults_for_checkpoint(
+        model_type,
+        is_qwen4_exp,
+        sm_arch,
+        false,
+        existing_env,
+    )
+}
+
+/// Pure, deterministic planner returning the list of `(key, value)` env defaults
+/// that are NOT already present in `existing_env`, accounting for checkpoint-local
+/// capabilities such as an MTP-QTIP-APEX drafter.
+#[must_use]
+pub(crate) fn compute_auto_profile_defaults_for_checkpoint(
+    model_type: &str,
+    is_qwen4_exp: bool,
+    sm_arch: u32,
+    has_mtp_apex: bool,
+    existing_env: &BTreeMap<String, String>,
+) -> AutoProfilePlan {
     let opted_out = matches!(
         parse_auto_profile_enabled(existing_env.get(AUTO_PROFILE_ENV).map(String::as_str)),
         Ok(false)
     );
-    if opted_out || !is_qwen4_exp || sm_arch < BLACKWELL_MIN_SM_ARCH {
+    let selected: Option<(
+        &'static str,
+        &[(&'static str, &'static str)],
+        &[(&'static str, &'static str)],
+    )> = if opted_out || sm_arch < BLACKWELL_MIN_SM_ARCH {
+        None
+    } else if is_qwen4_exp {
+        Some(("qwen4_blackwell", QWEN4_BLACKWELL_DEFAULTS, &[]))
+    } else if model_type == "muse_glimmer" {
+        Some((
+            "muse_glimmer_blackwell",
+            MUSE_GLIMMER_BLACKWELL_DEFAULTS,
+            &[],
+        ))
+    } else if model_type == "deepseek_v41" {
+        let extra = if has_mtp_apex {
+            DEEPSEEK_V41_MTP_APEX_DEFAULTS
+        } else {
+            &[]
+        };
+        Some((
+            "deepseek_v41_blackwell",
+            DEEPSEEK_V41_BLACKWELL_DEFAULTS,
+            extra,
+        ))
+    } else {
+        None
+    };
+    let Some((profile_name, defaults, extra)) = selected else {
         return AutoProfilePlan {
             model_type: model_type.to_owned(),
             profile_name: None,
             to_apply: Vec::new(),
             skipped_existing: Vec::new(),
         };
-    }
+    };
 
-    let mut to_apply = Vec::with_capacity(QWEN4_BLACKWELL_DEFAULTS.len());
+    let mut to_apply = Vec::with_capacity(defaults.len() + extra.len());
     let mut skipped_existing = Vec::new();
-    for &(key, value) in QWEN4_BLACKWELL_DEFAULTS {
+    for &(key, value) in defaults.iter().chain(extra.iter()) {
         if existing_env.contains_key(key) {
             skipped_existing.push(key);
         } else {
@@ -121,7 +270,7 @@ pub(crate) fn compute_auto_profile_defaults(
 
     AutoProfilePlan {
         model_type: model_type.to_owned(),
-        profile_name: Some("qwen4_blackwell"),
+        profile_name: Some(profile_name),
         to_apply,
         skipped_existing,
     }
@@ -132,10 +281,36 @@ pub(crate) fn compute_auto_profile_defaults(
 ///
 /// # Errors
 /// Fails closed if `ATLAS_AUTO_PROFILE` is set to an unrecognized value.
+#[allow(dead_code)]
 pub(crate) fn apply_auto_profile_defaults_with<F>(
     model_type: &str,
     is_qwen4_exp: bool,
     sm_arch: u32,
+    existing_env: &BTreeMap<String, String>,
+    set_env: F,
+) -> Result<AutoProfileReport, String>
+where
+    F: FnMut(&str, &str),
+{
+    apply_auto_profile_defaults_with_checkpoint(
+        model_type,
+        is_qwen4_exp,
+        sm_arch,
+        false,
+        existing_env,
+        set_env,
+    )
+}
+
+/// Checkpoint-aware variant of [`apply_auto_profile_defaults_with`].
+///
+/// # Errors
+/// Fails closed if `ATLAS_AUTO_PROFILE` is set to an unrecognized value.
+pub(crate) fn apply_auto_profile_defaults_with_checkpoint<F>(
+    model_type: &str,
+    is_qwen4_exp: bool,
+    sm_arch: u32,
+    has_mtp_apex: bool,
     existing_env: &BTreeMap<String, String>,
     mut set_env: F,
 ) -> Result<AutoProfileReport, String>
@@ -153,7 +328,13 @@ where
         });
     }
 
-    let plan = compute_auto_profile_defaults(model_type, is_qwen4_exp, sm_arch, existing_env);
+    let plan = compute_auto_profile_defaults_for_checkpoint(
+        model_type,
+        is_qwen4_exp,
+        sm_arch,
+        has_mtp_apex,
+        existing_env,
+    );
     for &(key, value) in &plan.to_apply {
         set_env(key, value);
     }
@@ -166,37 +347,121 @@ where
     })
 }
 
-/// Apply missing auto-tuned runtime defaults to the current process environment
-/// and emit a single concise `AUTO_PROFILE_APPLIED` receipt line when a profile
-/// matches.
-///
-/// # Errors
-/// Fails closed if `ATLAS_AUTO_PROFILE` is set to an invalid value.
-pub(crate) fn apply_auto_profile_defaults(
-    model_type: &str,
-    is_qwen4_exp: bool,
+struct PreTokioAutoProfile {
+    model_type: String,
     sm_arch: u32,
-) -> Result<AutoProfileReport, String> {
-    let existing_env: BTreeMap<String, String> = std::env::vars().collect();
-    let report = apply_auto_profile_defaults_with(
-        model_type,
-        is_qwen4_exp,
-        sm_arch,
-        &existing_env,
-        |key, value| {
-            // Double-check right before mutation so we never overwrite an
-            // existing process environment variable.
-            if std::env::var_os(key).is_none() {
-                // SAFETY: Called once during model-load setup after GPU device
-                // discovery and before `build_model` or scheduler threads read
-                // these Qwen4/MoE runtime flags.
-                unsafe {
-                    std::env::set_var(key, value);
-                }
-            }
-        },
-    )?;
+    report: AutoProfileReport,
+}
 
+static PRE_TOKIO_REPORT: OnceLock<PreTokioAutoProfile> = OnceLock::new();
+
+fn parse_proc_status_threads(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Threads:")?.trim().parse::<u32>().ok())
+}
+
+/// Return `true` only when `/proc/self/status` proves this process currently has
+/// exactly one OS thread (`Threads: 1`), the soundness precondition for calling
+/// `std::env::set_var` without racing concurrent readers/writers of `environ`.
+fn is_single_threaded_process() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .as_deref()
+            .and_then(parse_proc_status_threads)
+            == Some(1)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+fn parse_compute_cap_str(raw: &str) -> Option<(u32, u32)> {
+    let (major, minor) = raw.trim().split_once('.')?;
+    Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
+}
+
+/// Parse `nvidia-smi --query-gpu=index,compute_cap --format=csv,noheader,nounits`
+/// output and resolve the `sm_arch` for logical `gpu_ordinal` (accounting for
+/// numeric `CUDA_VISIBLE_DEVICES` remapping when present).
+fn parse_nvidia_smi_sm_arch(
+    stdout: &str,
+    gpu_ordinal: usize,
+    cuda_visible_devices: Option<&str>,
+) -> u32 {
+    let mut devices: Vec<(usize, u32)> = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((idx_raw, cap_raw)) = trimmed.split_once(',') else {
+            continue;
+        };
+        let Ok(idx) = idx_raw.trim().parse::<usize>() else {
+            continue;
+        };
+        let Some(cc) = parse_compute_cap_str(cap_raw) else {
+            continue;
+        };
+        devices.push((idx, sm_arch_from_compute_capability(Some(cc))));
+    }
+    if devices.is_empty() {
+        return 0;
+    }
+
+    let physical_ordinal = cuda_visible_devices
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+            let entries: Vec<&str> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            entries.get(gpu_ordinal)?.parse::<usize>().ok()
+        })
+        .unwrap_or(gpu_ordinal);
+
+    devices
+        .iter()
+        .find(|&&(idx, _)| idx == physical_ordinal)
+        .map(|&(_, sm)| sm)
+        .or_else(|| (gpu_ordinal == 0 && devices.len() == 1).then_some(devices[0].1))
+        .unwrap_or(0)
+}
+
+/// Query `sm_arch` for `gpu_ordinal` via a short-lived `nvidia-smi` child process
+/// without initializing CUDA in-process (preserving `Threads: 1`).
+#[must_use]
+pub(crate) fn probe_sm_arch_for_ordinal(gpu_ordinal: usize) -> u32 {
+    let Ok(output) = std::process::Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,compute_cap",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+    else {
+        return 0;
+    };
+    if !output.status.success() {
+        return 0;
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok();
+    parse_nvidia_smi_sm_arch(&stdout, gpu_ordinal, visible.as_deref())
+}
+
+/// Cached `sm_arch` probed during pre-Tokio startup, if any.
+#[must_use]
+pub(crate) fn pre_tokio_sm_arch() -> Option<u32> {
+    PRE_TOKIO_REPORT.get().map(|entry| entry.sm_arch)
+}
+
+fn emit_applied_receipt(model_type: &str, sm_arch: u32, report: &AutoProfileReport) {
     if let Some(profile) = report.profile_name {
         tracing::info!(
             profile,
@@ -208,6 +473,245 @@ pub(crate) fn apply_auto_profile_defaults(
             report.applied.len(),
             report.skipped_existing.len(),
         );
+    }
+}
+
+/// Align `ServeArgs` DFlash and KV-dtype CLI defaults with the auto-profile
+/// defaults (and explicit `ATLAS_KV_DTYPE` env override) so downstream
+/// validation and memory projection see matching authoritative CLI flags on
+/// zero-flag `serve <model> [--dflash]`, while preserving explicit CLI
+/// `--dflash-*` and `--kv-cache-dtype` overrides without conflict.
+fn sync_cli_args_from_report(
+    args: &mut crate::cli::ServeArgs,
+    report: &AutoProfileReport,
+    env_kv_dtype: Option<&str>,
+) {
+    if args.kv_cache_dtype == "fp8" {
+        if let Some(env_val) = env_kv_dtype.map(str::trim).filter(|s| !s.is_empty()) {
+            args.kv_cache_dtype = env_val.to_ascii_lowercase();
+        } else if let Some(&(_, value)) =
+            report.applied.iter().find(|&&(k, _)| k == "ATLAS_KV_DTYPE")
+        {
+            args.kv_cache_dtype = value.to_owned();
+        }
+    }
+    if !args.dflash {
+        return;
+    }
+    for &(key, value) in &report.applied {
+        match key {
+            "ATLAS_DFLASH_DRAFT_CAP" if args.dflash_gamma.is_none() => {
+                if let Ok(gamma) = value.parse::<usize>() {
+                    args.dflash_gamma = Some(gamma);
+                }
+            }
+            "ATLAS_DFLASH_CTX_WINDOW" if args.dflash_window_size == 4096 => {
+                if let Ok(win) = value.parse::<usize>() {
+                    args.dflash_window_size = win;
+                }
+            }
+            "ATLAS_DFLASH_QUANT" if args.dflash_quantization == "bf16" => {
+                args.dflash_quantization = value.to_owned();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Keys that must not be injected into process env when an explicit CLI flag
+/// already chose a non-default value (avoids authoritative CLI-vs-env mismatch).
+fn cli_protected_env_keys(args: &crate::cli::ServeArgs) -> Vec<&'static str> {
+    let mut keys = Vec::new();
+    if args.kv_cache_dtype != "fp8" {
+        keys.push("ATLAS_KV_DTYPE");
+    }
+    if args.dflash {
+        if args.dflash_gamma.is_some() {
+            keys.push("ATLAS_DFLASH_DRAFT_CAP");
+        }
+        if args.dflash_window_size != 4096 {
+            keys.push("ATLAS_DFLASH_CTX_WINDOW");
+        }
+        if args.dflash_quantization != "bf16" {
+            keys.push("ATLAS_DFLASH_QUANT");
+            keys.push("ATLAS_DFLASH_QUANTIZATION");
+        }
+    }
+    keys
+}
+
+/// Apply auto-tuned runtime defaults while synchronous `main()` is still
+/// strictly single-threaded (`Threads: 1`), before the Tokio runtime or any
+/// worker threads start.
+///
+/// Skips when `--recipe` / `FLUX_RECIPE` is active (so `recipe_contract`
+/// audits the operator's exact environment untouched), validates
+/// `ATLAS_AUTO_PROFILE` fail-closed, probes GPU `sm_arch` via `nvidia-smi`,
+/// syncs untouched DFlash CLI defaults with applied profile values, and caches
+/// the report so `serve_load` emits the `AUTO_PROFILE_APPLIED` receipt once
+/// tracing is initialized.
+///
+/// # Errors
+/// Fails closed if `ATLAS_AUTO_PROFILE` is set to an invalid value.
+pub(crate) fn apply_pre_tokio_auto_profile(args: &mut crate::cli::ServeArgs) -> Result<(), String> {
+    let enabled = parse_auto_profile_enabled(std::env::var(AUTO_PROFILE_ENV).ok().as_deref())?;
+    if !enabled {
+        return Ok(());
+    }
+    if matches!(
+        crate::recipe_contract::mode(
+            args.recipe.as_deref(),
+            std::env::var_os(crate::recipe_contract::RECIPE_ENV).as_deref(),
+        ),
+        crate::recipe_contract::Mode::Recipe(_)
+    ) {
+        return Ok(());
+    }
+    let Ok(model_dir) = crate::main_modules::serve_phases::resolve_model_dir(args) else {
+        return Ok(());
+    };
+    let Ok((config, _)) = crate::main_modules::serve_phases::load_model_config(&model_dir) else {
+        return Ok(());
+    };
+    let sm_arch = probe_sm_arch_for_ordinal(args.gpu_ordinal);
+    let skip_keys = cli_protected_env_keys(args);
+    let env_kv_dtype = std::env::var("ATLAS_KV_DTYPE").ok();
+    let report = apply_auto_profile_defaults_inner(
+        &config.model_type,
+        config.is_qwen4_exp(),
+        sm_arch,
+        Some(&model_dir),
+        &skip_keys,
+        false,
+    )?;
+    sync_cli_args_from_report(args, &report, env_kv_dtype.as_deref());
+    let _ = PRE_TOKIO_REPORT.set(PreTokioAutoProfile {
+        model_type: config.model_type,
+        sm_arch,
+        report,
+    });
+    Ok(())
+}
+
+/// Emit the cached pre-Tokio `AUTO_PROFILE_APPLIED` receipt when it matches this
+/// load, or fall back to [`apply_auto_profile_defaults`] (which is idempotent
+/// when defaults are already present and refuses unsafe multi-threaded mutation).
+///
+/// # Errors
+/// Fails closed if `ATLAS_AUTO_PROFILE` is set to an invalid value.
+pub(crate) fn log_or_apply_auto_profile(
+    model_type: &str,
+    is_qwen4_exp: bool,
+    sm_arch: u32,
+    model_dir: Option<&std::path::Path>,
+) -> Result<AutoProfileReport, String> {
+    if let Some(cached) = PRE_TOKIO_REPORT.get()
+        && cached.model_type == model_type
+        && (sm_arch == 0 || cached.sm_arch == sm_arch)
+    {
+        emit_applied_receipt(model_type, cached.sm_arch, &cached.report);
+        return Ok(cached.report.clone());
+    }
+    apply_auto_profile_defaults(model_type, is_qwen4_exp, sm_arch, model_dir)
+}
+
+/// Apply missing auto-tuned runtime defaults to the current process environment
+/// and emit a single concise `AUTO_PROFILE_APPLIED` receipt line when a profile
+/// matches.
+///
+/// Refuses to mutate process `environ` when the process is already multi-threaded
+/// (such as an in-process `/v1/flux/swap` without re-exec), logging a warning
+/// instead of risking undefined behavior from `std::env::set_var`.
+///
+/// # Errors
+/// Fails closed if `ATLAS_AUTO_PROFILE` is set to an invalid value.
+pub(crate) fn apply_auto_profile_defaults(
+    model_type: &str,
+    is_qwen4_exp: bool,
+    sm_arch: u32,
+    model_dir: Option<&std::path::Path>,
+) -> Result<AutoProfileReport, String> {
+    apply_auto_profile_defaults_inner(model_type, is_qwen4_exp, sm_arch, model_dir, &[], true)
+}
+
+fn apply_auto_profile_defaults_inner(
+    model_type: &str,
+    is_qwen4_exp: bool,
+    sm_arch: u32,
+    model_dir: Option<&std::path::Path>,
+    skip_keys: &[&str],
+    emit_log: bool,
+) -> Result<AutoProfileReport, String> {
+    let has_mtp_apex = model_type == "deepseek_v41"
+        && model_dir.is_some_and(spark_model::weight_loader::deepseek_v41::has_mtp_qtip_apex);
+    let mut existing_env: BTreeMap<String, String> = std::env::vars().collect();
+    for &key in skip_keys {
+        existing_env
+            .entry(key.to_owned())
+            .or_insert_with(|| "<cli-authoritative>".to_owned());
+    }
+    let enabled =
+        parse_auto_profile_enabled(existing_env.get(AUTO_PROFILE_ENV).map(String::as_str))?;
+    if !enabled {
+        return Ok(AutoProfileReport {
+            enabled: false,
+            profile_name: None,
+            applied: Vec::new(),
+            skipped_existing: Vec::new(),
+        });
+    }
+
+    let plan = compute_auto_profile_defaults_for_checkpoint(
+        model_type,
+        is_qwen4_exp,
+        sm_arch,
+        has_mtp_apex,
+        &existing_env,
+    );
+    let report = if plan.to_apply.is_empty() {
+        AutoProfileReport {
+            enabled: true,
+            profile_name: plan.profile_name,
+            applied: Vec::new(),
+            skipped_existing: plan.skipped_existing,
+        }
+    } else if !is_single_threaded_process() {
+        tracing::warn!(
+            profile = plan.profile_name.unwrap_or("none"),
+            model_type,
+            sm_arch,
+            pending = plan.to_apply.len(),
+            "Skipping auto-profile process env mutation because the process is already multi-threaded (Threads != 1); set env vars before startup or use exec-based swap"
+        );
+        AutoProfileReport {
+            enabled: true,
+            profile_name: plan.profile_name,
+            applied: Vec::new(),
+            skipped_existing: plan.skipped_existing,
+        }
+    } else {
+        for &(key, value) in &plan.to_apply {
+            // Double-check right before mutation so we never overwrite an
+            // existing process environment variable.
+            if std::env::var_os(key).is_none() {
+                // SAFETY: `is_single_threaded_process()` verified via `/proc/self/status`
+                // that this process currently has `Threads: 1`, so no concurrent thread can
+                // read or write process `environ` during `std::env::set_var`.
+                unsafe {
+                    std::env::set_var(key, value);
+                }
+            }
+        }
+        AutoProfileReport {
+            enabled: true,
+            profile_name: plan.profile_name,
+            applied: plan.to_apply,
+            skipped_existing: plan.skipped_existing,
+        }
+    };
+
+    if emit_log {
+        emit_applied_receipt(model_type, sm_arch, &report);
     }
 
     Ok(report)
@@ -473,10 +977,200 @@ mod tests {
     }
 
     #[test]
+    fn muse_glimmer_blackwell_applies_zero_config_profile_and_passes_dflash_rules() {
+        let env = BTreeMap::new();
+        let plan = compute_auto_profile_defaults("muse_glimmer", false, 121, &env);
+        assert_eq!(plan.profile_name, Some("muse_glimmer_blackwell"));
+        assert_eq!(plan.to_apply.len(), MUSE_GLIMMER_BLACKWELL_DEFAULTS.len());
+        assert!(plan.skipped_existing.is_empty());
+
+        let applied: BTreeMap<&str, &str> = plan.to_apply.iter().copied().collect();
+        assert_eq!(applied.get("ATLAS_CUBLAS_GEMM"), Some(&"1"));
+        assert_eq!(applied.get("ATLAS_27B_PROJ_CUBLASLT_NVFP4"), Some(&"0"));
+        assert_eq!(
+            applied.get("ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4"),
+            Some(&"0")
+        );
+        assert_eq!(applied.get("ATLAS_KV_DTYPE"), Some(&"bf16"));
+        assert_eq!(applied.get("ATLAS_THINK_SPEC"), Some(&"1"));
+        assert_eq!(applied.get("ATLAS_DFLASH_BATCHED_VERIFY"), Some(&"1"));
+        assert_eq!(applied.get("ATLAS_DFLASH_BATCHED_VERIFY_GRAPH"), Some(&"1"));
+        assert_eq!(applied.get("ATLAS_DFLASH_BATCHED_DRAFT_CAP"), Some(&"7"));
+        assert_eq!(applied.get("ATLAS_SM120_COALESCED_M16"), Some(&"1"));
+        assert_eq!(applied.get("ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M"), Some(&"17"));
+        assert_eq!(applied.get("ATLAS_ATTN_QKV_BATCHED"), Some(&"1"));
+        assert!(!applied.contains_key("ATLAS_ATTN_QKV_BATCHED_PLAIN"));
+        assert_eq!(applied.get("ATLAS_DFLASH_QUANT"), Some(&"nvfp4"));
+        assert_eq!(applied.get("ATLAS_DFLASH_QUANTIZATION"), Some(&"nvfp4"));
+
+        // Older SMs stay no-op.
+        let older = compute_auto_profile_defaults("muse_glimmer", false, 90, &env);
+        assert_eq!(older.profile_name, None);
+        assert!(older.to_apply.is_empty());
+
+        // Must pass release-flat DFlash environment rules.
+        let recipe = crate::recipe::builtin::recipes()
+            .into_iter()
+            .find(|r| r.id == "muse/muse-glimmer-1.5-30b-dflash2-local")
+            .expect("muse glimmer built-in recipe");
+        let args = recipe
+            .serve_args(&Default::default())
+            .expect("valid serve args");
+        crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
+            applied.get(name).map(|v| (*v).to_owned())
+        })
+        .expect("muse_glimmer_blackwell auto-profile must satisfy release-flat DFlash rules");
+    }
+
+    #[test]
+    fn deepseek_v41_blackwell_applies_base_and_optional_mtp_apex_defaults() {
+        let env = BTreeMap::new();
+        let base =
+            compute_auto_profile_defaults_for_checkpoint("deepseek_v41", false, 121, false, &env);
+        assert_eq!(base.profile_name, Some("deepseek_v41_blackwell"));
+        assert_eq!(base.to_apply.len(), DEEPSEEK_V41_BLACKWELL_DEFAULTS.len());
+        let base_map: BTreeMap<&str, &str> = base.to_apply.iter().copied().collect();
+        assert_eq!(base_map.get("ATLAS_H2D_LEGACY_DRAIN"), Some(&"0"));
+        assert_eq!(base_map.get("ATLAS_MEM_FLOOR_MIB"), Some(&"4096"));
+        assert_eq!(base_map.get("ATLAS_DSV41_NVFP4_SPINE"), Some(&"attn_only"));
+        assert_eq!(base_map.get("ATLAS_DSV41_FP8_HEAD"), Some(&"0"));
+        assert_eq!(base_map.get("ATLAS_DSV41_FP8_EMBED"), Some(&"1"));
+        assert_eq!(base_map.get("ATLAS_DSV41_ATTN_FA"), Some(&"0"));
+        assert!(!base_map.contains_key("ATLAS_DSV41_DSPARK"));
+
+        // Explicit user env overrides for FP8 head and NVFP4 spine are preserved.
+        let override_env = env_map(&[
+            ("ATLAS_DSV41_FP8_HEAD", "1"),
+            ("ATLAS_DSV41_NVFP4_SPINE", "all"),
+        ]);
+        let overridden = compute_auto_profile_defaults_for_checkpoint(
+            "deepseek_v41",
+            false,
+            121,
+            false,
+            &override_env,
+        );
+        assert!(
+            overridden
+                .skipped_existing
+                .contains(&"ATLAS_DSV41_FP8_HEAD")
+        );
+        assert!(
+            overridden
+                .skipped_existing
+                .contains(&"ATLAS_DSV41_NVFP4_SPINE")
+        );
+        assert!(
+            !overridden
+                .to_apply
+                .iter()
+                .any(|&(k, _)| k == "ATLAS_DSV41_FP8_HEAD" || k == "ATLAS_DSV41_NVFP4_SPINE")
+        );
+
+        let with_mtp =
+            compute_auto_profile_defaults_for_checkpoint("deepseek_v41", false, 121, true, &env);
+        assert_eq!(with_mtp.profile_name, Some("deepseek_v41_blackwell"));
+        assert_eq!(
+            with_mtp.to_apply.len(),
+            DEEPSEEK_V41_BLACKWELL_DEFAULTS.len() + DEEPSEEK_V41_MTP_APEX_DEFAULTS.len()
+        );
+        let mtp_map: BTreeMap<&str, &str> = with_mtp.to_apply.iter().copied().collect();
+        assert_eq!(mtp_map.get("ATLAS_DSV41_DSPARK"), Some(&"1"));
+        assert_eq!(mtp_map.get("ATLAS_DSV41_DSPARK_ADAPTIVE"), Some(&"0"));
+        assert!(
+            !mtp_map.contains_key("ATLAS_DSV41_CYCLE_BREAK"),
+            "cycle_break runs inline with DSpark and must stay default ON"
+        );
+
+        // Older SMs stay no-op.
+        let older =
+            compute_auto_profile_defaults_for_checkpoint("deepseek_v41", false, 90, true, &env);
+        assert_eq!(older.profile_name, None);
+        assert!(older.to_apply.is_empty());
+    }
+
+    #[test]
+    fn proc_status_thread_count_and_nvidia_smi_sm_arch_parsers() {
+        assert_eq!(
+            parse_proc_status_threads("Name:\tspark\nState:\tR (running)\nThreads:\t1\n"),
+            Some(1)
+        );
+        assert_eq!(
+            parse_proc_status_threads("Name:\tspark\nThreads:\t16\n"),
+            Some(16)
+        );
+        assert_eq!(parse_proc_status_threads("Name:\tspark\n"), None);
+
+        let smi = "0, 9.0\n1, 12.1\n";
+        assert_eq!(parse_nvidia_smi_sm_arch(smi, 0, None), 90);
+        assert_eq!(parse_nvidia_smi_sm_arch(smi, 1, None), 121);
+        assert_eq!(parse_nvidia_smi_sm_arch(smi, 0, Some("1,0")), 121);
+        assert_eq!(parse_nvidia_smi_sm_arch(smi, 1, Some("1,0")), 90);
+        assert_eq!(parse_nvidia_smi_sm_arch("", 0, None), 0);
+    }
+
+    #[test]
     fn compute_capability_maps_to_expected_sm_arch() {
         assert_eq!(sm_arch_from_compute_capability(Some((12, 1))), 121);
         assert_eq!(sm_arch_from_compute_capability(Some((12, 0))), 120);
         assert_eq!(sm_arch_from_compute_capability(Some((9, 0))), 90);
         assert_eq!(sm_arch_from_compute_capability(None), 0);
+    }
+
+    #[test]
+    fn sync_dflash_cli_args_aligns_zero_flag_glimmer_and_respects_explicit_cli() {
+        use clap::Parser as _;
+
+        // Zero-flag `--dflash`: untouched CLI defaults align with auto-profile (including BF16 KV)
+        // and pass validation.
+        let mut args = crate::cli::ServeArgs::parse_from(["spark", "org/glimmer", "--dflash"]);
+        let env = BTreeMap::new();
+        let report = apply_auto_profile_defaults_with("muse_glimmer", false, 121, &env, |_, _| {})
+            .expect("profile applies");
+        sync_cli_args_from_report(&mut args, &report, None);
+        assert_eq!(args.kv_cache_dtype, "bf16");
+        assert_eq!(args.dflash_gamma, Some(15));
+        assert_eq!(args.dflash_window_size, 2048);
+        assert_eq!(args.dflash_quantization, "nvfp4");
+        let applied: BTreeMap<&str, &str> = report.applied.iter().copied().collect();
+        crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
+            applied.get(name).map(|v| (*v).to_owned())
+        })
+        .expect("zero-flag muse_glimmer --dflash must pass authoritative env validation");
+
+        // Explicit `ATLAS_KV_DTYPE=nvfp4` env override beats auto-profile BF16 default.
+        let mut env_args = crate::cli::ServeArgs::parse_from(["spark", "org/glimmer", "--dflash"]);
+        let env_with_kv = env_map(&[
+            ("ATLAS_KV_DTYPE", "nvfp4"),
+            ("ATLAS_27B_PROJ_CUBLASLT_NVFP4", "1"),
+        ]);
+        let env_report =
+            apply_auto_profile_defaults_with("muse_glimmer", false, 121, &env_with_kv, |_, _| {})
+                .expect("profile applies with overrides");
+        assert!(env_report.skipped_existing.contains(&"ATLAS_KV_DTYPE"));
+        assert!(
+            env_report
+                .skipped_existing
+                .contains(&"ATLAS_27B_PROJ_CUBLASLT_NVFP4")
+        );
+        sync_cli_args_from_report(&mut env_args, &env_report, Some("nvfp4"));
+        assert_eq!(env_args.kv_cache_dtype, "nvfp4");
+
+        // Explicit `--dflash-gamma 8` and `--kv-cache-dtype nvfp4`: protected from auto-profile
+        // env injection and preserved.
+        let mut explicit = crate::cli::ServeArgs::parse_from([
+            "spark",
+            "org/glimmer",
+            "--dflash",
+            "--dflash-gamma",
+            "8",
+            "--kv-cache-dtype",
+            "nvfp4",
+        ]);
+        let protected = cli_protected_env_keys(&explicit);
+        assert!(protected.contains(&"ATLAS_DFLASH_DRAFT_CAP"));
+        assert!(protected.contains(&"ATLAS_KV_DTYPE"));
+        sync_cli_args_from_report(&mut explicit, &report, None);
+        assert_eq!(explicit.kv_cache_dtype, "nvfp4");
     }
 }

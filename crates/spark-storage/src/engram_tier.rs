@@ -555,7 +555,18 @@ impl EngramTier {
             });
             inverse.push(slot);
         }
-        Ok((self.gather(li, &unique)?, inverse))
+        let raw = self.gather(li, &unique)?;
+        if unique.len() >= 1024
+            && std::env::var("ATLAS_DSV41_ENGRAM_FADV_DONTNEED").as_deref() == Ok("1")
+            && let Ok(shard) = self.shard(li)
+        {
+            // Optional advisory page-cache release after large prefill gathers when operating
+            // under tight UMA page-cache pressure (`ATLAS_DSV41_ENGRAM_FADV_DONTNEED=1`).
+            // SAFETY: `shard.fd()` is a live open descriptor owned by `self.shards`;
+            // `(0, 0, POSIX_FADV_DONTNEED)` is a read-only kernel cache hint.
+            let _ = unsafe { libc::posix_fadvise(shard.fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+        Ok((raw, inverse))
     }
 
     fn gather_into(&self, shard: &EngramShard, row_ids: &[u64], out: &mut [u8]) -> Result<()> {
@@ -656,7 +667,7 @@ fn pread_exact(fd: RawFd, buf: &mut [u8], off: i64) -> Result<(), String> {
 ///
 /// e4m3**fn**: no infinities, and the single NaN encoding is exponent 15 with
 /// mantissa 7. Everything else is an ordinary value, so the max magnitude is 448.
-fn e4m3_table() -> [f32; 256] {
+fn build_e4m3_table() -> [f32; 256] {
     let mut t = [0.0f32; 256];
     for (b, slot) in t.iter_mut().enumerate() {
         let b = b as u8;
@@ -675,6 +686,8 @@ fn e4m3_table() -> [f32; 256] {
     t
 }
 
+static E4M3_TABLE: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(build_e4m3_table);
+
 /// Dequantize one 264-byte row into 256 f32 values.
 ///
 /// `value[j] = fp8_e4m3(w[j]) * 2^(scale[j / 32] - 127)`. The scale is a power of
@@ -687,7 +700,7 @@ pub fn dequant_row(row: &[u8], out: &mut [f32]) -> Result<()> {
             out.len()
         );
     }
-    let table = e4m3_table();
+    let table = &*E4M3_TABLE;
     for g in 0..ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
         let scale = exp2i(row[ENGRAM_HEAD_DIM + g] as i32 - 127);
         for j in g * ENGRAM_SCALE_GROUP..(g + 1) * ENGRAM_SCALE_GROUP {
@@ -884,7 +897,7 @@ mod tests {
     /// fp8_e4m3fn corner cases, checked against the format by hand.
     #[test]
     fn e4m3_table_matches_the_format() {
-        let t = e4m3_table();
+        let t = &*E4M3_TABLE;
         assert_eq!(t[0x00], 0.0);
         assert_eq!(t[0x38], 1.0); // exp 7, man 0
         assert_eq!(t[0x40], 2.0); // exp 8, man 0

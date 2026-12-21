@@ -13,6 +13,7 @@
 //!   - `qwen3_vl`: Qwen3-VL (vision-language)
 //!   - `nemotron`: Nemotron-H (Mamba-2 + MoE + Attention)
 //!   - `gemma4`: Gemma-4 (pure attention, GeGLU, sliding + full attention)
+//!   - `muse_glimmer`: Muse Glimmer 1.5 (dense attention, separate output gate, sliding + NoPE)
 
 pub mod autoematic_sidecar;
 pub mod deepseek_v41;
@@ -35,6 +36,7 @@ pub mod glm53_fq4;
 mod glm53_gguf;
 mod glm53_prefill;
 mod minimax;
+mod muse_glimmer;
 mod nemotron;
 mod qwen3;
 mod qwen35;
@@ -111,6 +113,7 @@ pub use glm53_prefill::{
     Glm53PrefillSchedule,
 };
 pub use minimax::MinimaxM2WeightLoader;
+pub use muse_glimmer::MuseGlimmerWeightLoader;
 pub use nemotron::NemotronHWeightLoader;
 pub use qwen3::Qwen3WeightLoader;
 pub use qwen3_vl::Qwen3VLWeightLoader;

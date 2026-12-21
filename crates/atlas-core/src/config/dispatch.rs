@@ -12,7 +12,7 @@ use super::parsers::parse_qwen_rope_parameters;
 use super::{
     LayerType, ModelConfig, default_conv_kernel, default_rms_eps, finalize_config,
     parse_gemma4_params, parse_glm5_next, parse_minimax_m2, parse_mistral_params,
-    parse_quantization_config, parse_vision_config, validate_config,
+    parse_muse_glimmer_params, parse_quantization_config, parse_vision_config, validate_config,
 };
 
 pub fn parse_config(json: &str) -> Result<ModelConfig> {
@@ -195,6 +195,7 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
             Ok(config)
         }
         "gemma4" => parse_gemma4_params(&raw),
+        "muse_glimmer" => parse_muse_glimmer_params(&raw),
         "glm5_next" => parse_glm5_next(&raw),
         // The earlier, flat DeepSeek-V4 family (a different release from V4.1 -- do NOT share
         // the v41 arm, see parsers/deepseek_v41.rs). Ported alongside V4.1's parser since both

@@ -29,10 +29,16 @@ pub const INDEX_TOPK: usize = 512;
 /// Score columns are padded to a multiple of this (the reference's `KEY_BLOCK`).
 pub const KEY_BLOCK: usize = 512;
 const SCORE_KEYS_PER_BLOCK: usize = 128;
+const SCORE_BT16: usize = 16;
 const SCORE_THREADS: u32 = 128;
+
+fn index_tiled_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_DSV41_INDEX_TILED").as_deref() != Ok("0"))
+}
 const SELECT_THREADS: u32 = 512;
 /// [`IndexOps::gemm_f32`] takes `dsv41_gemv_f32_nt` at M <= this (bit-identical, N/8 CTAs not N/64).
-pub const GEMV_F32_MAX_M: usize = 16;
+pub const GEMV_F32_MAX_M: usize = 32;
 const GEMV_F32_KC: usize = 128;
 
 /// A/B switch for the small-M fp32 GEMV (`ATLAS_DSV41_GEMV_F32=0` at core load, or a gate):
@@ -59,6 +65,7 @@ pub fn topk_width(n_c: usize) -> usize {
 #[derive(Clone, Copy, Debug)]
 pub struct IndexKernels {
     pub score: KernelHandle,
+    pub score_bt16: Option<KernelHandle>,
     pub topk: KernelHandle,
     pub candidates: KernelHandle,
     pub combine2: KernelHandle,
@@ -90,10 +97,23 @@ impl IndexKernels {
                 )
             })
         };
+        let candidates = k("dsv41_select_candidates")?;
+        let candidates_dev = k("dsv41_select_candidates_dev")?;
+        // `SMEM_BROW_CAP = 16384` floats = 65536 B dynamic SMEM (covering up to 131,072
+        // compressed tokens without spilling past 64K). Static + dynamic SMEM exceeds the
+        // 48 KiB default opt-in threshold at >= 49152 B, so opt in explicitly on CUDA GPUs.
+        if gpu.compute_capability().is_some() {
+            const SELECT_MAX_DYNAMIC_SMEM_BYTES: u32 = 16_384 * 4;
+            gpu.set_kernel_max_dynamic_shared_memory(candidates, SELECT_MAX_DYNAMIC_SMEM_BYTES)
+                .context("opt-in dynamic SMEM for dsv41_select_candidates")?;
+            gpu.set_kernel_max_dynamic_shared_memory(candidates_dev, SELECT_MAX_DYNAMIC_SMEM_BYTES)
+                .context("opt-in dynamic SMEM for dsv41_select_candidates_dev")?;
+        }
         Ok(Self {
             score: k("dsv41_index_score")?,
+            score_bt16: gpu.kernel(INDEX_MODULE, "dsv41_index_score_bt16").ok(),
             topk: k("dsv41_index_topk")?,
-            candidates: k("dsv41_select_candidates")?,
+            candidates,
             combine2: k("dsv41_compress_combine2")?,
             wts: k("dsv41_index_wts")?,
             iota: k("dsv41_iota_i32")?,
@@ -103,7 +123,7 @@ impl IndexKernels {
             gemm_f32_v2: k("dsv41_gemm_f32_nt_v2")?,
             score_dev: k("dsv41_index_score_dev")?,
             topk_dev: k("dsv41_index_topk_dev")?,
-            candidates_dev: k("dsv41_select_candidates_dev")?,
+            candidates_dev,
             iota_dev: k("dsv41_iota_dev")?,
             comp2_pending_in: k("dsv41_comp2_pending_in")?,
             combine2_dev: k("dsv41_compress_combine2_dev")?,
@@ -160,10 +180,12 @@ pub fn unpack_cand(bits: &[u8], rows: usize, ld: usize) -> Vec<u8> {
 }
 
 /// Rows the index scratch (fp32 score + candidate block scores) holds at once: the largest
-/// multiple of 16 whose scratch fits [`SCORE_BUDGET`] at `max_seq`, within [16, max_chunk]. The
-/// indexer walks a chunk in blocks of this many rows (per-row score, candidates and top-k, so
-/// the result is the same bytes). 1M context: 224 rows; <= ~200K: the whole chunk.
-pub const SCORE_BUDGET: usize = 1 << 30;
+/// multiple of 16 whose scratch fits [`SCORE_BUDGET`] (32 MiB) at `max_seq`, within [16, max_chunk].
+/// Keeping `s.score` near L2 capacity reclaims ~916 MiB UMA vs the old 1 GiB slab while preserving
+/// `>= 48` rows (1 CTA/SM on GB10) up through `max_seq = 131_072` (48 rows * 131_072 * 4 B = 24 MiB).
+/// The indexer walks a chunk in blocks of these rows (per-row score, candidates and top-k, so
+/// the result is bit-identical).
+pub const SCORE_BUDGET: usize = 32 << 20;
 pub fn score_rows_per_block(max_chunk: usize, max_seq: usize) -> usize {
     let w = score_width(max_seq);
     let per_row = w * 4 + w.div_ceil(8) * 4;
@@ -212,6 +234,30 @@ impl IndexOps<'_> {
             Some(c) => (c.mask, c.ld),
             None => (DevicePtr(0), 0),
         };
+        if index_tiled_enabled()
+            && (t >= SCORE_BT16 || (t >= 2 && n_pad >= 8192))
+            && let Some(k_bt16) = self.k.score_bt16
+        {
+            return KernelLaunch::new(self.gpu, k_bt16)
+                .grid([
+                    (n_pad / SCORE_KEYS_PER_BLOCK) as u32,
+                    t.div_ceil(SCORE_BT16) as u32,
+                    1,
+                ])
+                .block([SCORE_THREADS, 1, 1])
+                .arg_ptr(q)
+                .arg_ptr(ik)
+                .arg_ptr(w)
+                .arg_ptr(cand_ptr)
+                .arg_ptr(out)
+                .arg_i32(t as i32)
+                .arg_i32(n_keys as i32)
+                .arg_i32(n_pad as i32)
+                .arg_u64(pos0 as u64)
+                .arg_i32(ratio as i32)
+                .arg_i32(cand_ld as i32)
+                .launch(self.stream);
+        }
         KernelLaunch::new(self.gpu, self.k.score)
             .grid([t as u32, (n_pad / SCORE_KEYS_PER_BLOCK) as u32, 1])
             .block([SCORE_THREADS, 1, 1])
@@ -229,6 +275,9 @@ impl IndexOps<'_> {
     }
 
     /// `score` `[t, n_pad]` fp32 -> `out` `[t, 512]` i64.
+    /// `pos0` and `ratio` supply each row's exact causal column count `(pos0 + row + 1) / ratio`
+    /// so `dsv41_index_topk` skips trailing `-inf` columns without changing any selected index.
+    #[allow(clippy::too_many_arguments)]
     pub fn topk(
         &self,
         score: DevicePtr,
@@ -236,6 +285,8 @@ impl IndexOps<'_> {
         t: usize,
         n_pad: usize,
         n_c: usize,
+        pos0: usize,
+        ratio: usize,
     ) -> Result<()> {
         if t == 0 {
             return Ok(());
@@ -247,6 +298,8 @@ impl IndexOps<'_> {
             .arg_ptr(out)
             .arg_i32(n_pad as i32)
             .arg_i32(topk_width(n_c) as i32)
+            .arg_u64(pos0 as u64)
+            .arg_i32(ratio as i32)
             .launch(self.stream)
     }
 
@@ -269,9 +322,12 @@ impl IndexOps<'_> {
         if t == 0 {
             return Ok(());
         }
+        let nb = n_pad.div_ceil(block_size);
+        let smem_bytes = if nb <= 16384 { (nb * 4) as u32 } else { 0 };
         KernelLaunch::new(self.gpu, self.k.candidates)
             .grid([t as u32, 1, 1])
             .block([SELECT_THREADS, 1, 1])
+            .shared_mem(smem_bytes)
             .arg_ptr(score)
             .arg_ptr(block_scratch)
             .arg_ptr(cand)
@@ -506,9 +562,16 @@ impl IndexOps<'_> {
         topk_blocks: usize,
         block_size: usize,
     ) -> Result<()> {
+        let nb_max = ld.div_ceil(block_size);
+        let smem_bytes = if nb_max <= 16384 {
+            (nb_max * 4) as u32
+        } else {
+            (16384 * 4) as u32
+        };
         KernelLaunch::new(self.gpu, self.k.candidates_dev)
             .grid([t as u32, 1, 1])
             .block([SELECT_THREADS, 1, 1])
+            .shared_mem(smem_bytes)
             .arg_ptr(score)
             .arg_ptr(block_scratch)
             .arg_ptr(cand)
@@ -655,22 +718,28 @@ mod tests {
         assert_eq!(topk_width(1024), 512);
     }
 
-    /// Long context: the scratch plan stays inside the budget at 1M and every kernel's i32
-    /// argument fits; short context keeps the whole chunk in one block.
+    /// Long context: the scratch plan stays inside the 32 MiB budget through 128K (with >= 48
+    /// rows and a multiple of BT=16) and every kernel's i32 argument fits up to 1M.
     #[test]
     fn score_blocks_fit_the_budget_at_1m() {
-        let (chunk, seq) = (3968usize, 1usize << 20);
-        let r = score_rows_per_block(chunk, seq);
-        assert_eq!(r, 224);
+        let (chunk, seq_128k) = (8192usize, 131_072usize);
+        let r_128k = score_rows_per_block(chunk, seq_128k);
+        assert_eq!(r_128k, 48);
+        assert!(r_128k.is_multiple_of(16));
+        let w_128k = score_width(seq_128k);
+        assert!(r_128k * (w_128k * 4 + w_128k / 8 * 4) <= SCORE_BUDGET);
+
+        let seq = 1usize << 20;
+        let r_1m = score_rows_per_block(3968, seq);
+        assert_eq!(r_1m, 16);
         let w = score_width(seq);
-        assert!(r * (w * 4 + w / 8 * 4) <= SCORE_BUDGET);
         assert!(
             w <= i32::MAX as usize && (w / 128) <= 65535,
             "score grid.y {} over the limit",
             w / 128
         );
-        assert_eq!(score_rows_per_block(2048, 8192), 2048);
-        assert_eq!(score_rows_per_block(2048, 65536), 2048);
+        assert_eq!(score_rows_per_block(2048, 8192), 896);
+        assert_eq!(score_rows_per_block(2048, 65536), 112);
         assert!(
             score_rows_per_block(8, 1 << 20) >= 8,
             "decode T must fit one block"

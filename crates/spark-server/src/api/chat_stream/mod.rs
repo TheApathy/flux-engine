@@ -20,6 +20,7 @@ mod handle_done;
 mod handle_error;
 mod handle_token;
 mod logprobs;
+mod muse_glimmer;
 mod state;
 mod tool_handlers;
 
@@ -353,6 +354,113 @@ pub(crate) async fn chat_completions_stream(
                     }) {
                         chunk.interventions = Some(ledger);
                     }
+                    chunks_to_events(continuous_usage.reconcile_done(completion_tokens, chunks))
+                }
+                StreamEvent::Error(msg) => handle_error::handle_error(&ctx, st.cancel_flag(), msg),
+            };
+            futures::stream::iter(events)
+        });
+        return Ok(sse_response(
+            role_json,
+            token_stream,
+            active_guard,
+            cancel_flag,
+        ));
+    }
+
+    if state.muse_glimmer {
+        let prefilled_user_channel = state.muse_glimmer && !enable_thinking && !tools_active;
+        let mut continuous_usage = ContinuousUsageTracker::new(
+            req_stream_include_usage,
+            req_stream_continuous_usage,
+            prompt_len,
+            &model_name,
+            &chunk_id,
+        );
+        let role_chunk =
+            continuous_usage.decorate_role(ChatCompletionChunk::role_chunk(&model_name, &chunk_id));
+        let role_json = serde_json::to_string(&role_chunk).unwrap_or_default();
+        let mut st = crate::muse_glimmer::MuseGlimmerStreamState::new(
+            &state.tokenizer,
+            enable_thinking,
+            prefilled_user_channel,
+            ctx.stop_strings.clone(),
+            tools_active,
+            cancel_flag.clone(),
+        );
+        let mut mg_fence_stripper =
+            strip_json_fence.then(super::chat::repair_json::JsonFenceStripper::new);
+        let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
+            let events = match event {
+                StreamEvent::Token(tok) => chunks_to_events(continuous_usage.observe_token(
+                    muse_glimmer::on_token(&mut st, &ctx, tok, mg_fence_stripper.as_mut()),
+                )),
+                StreamEvent::TokenBatch(toks) => {
+                    let token_count = toks.len();
+                    let mut chunks = ChunkVec::new();
+                    for tok in toks {
+                        chunks.extend(muse_glimmer::on_token(
+                            &mut st,
+                            &ctx,
+                            tok,
+                            mg_fence_stripper.as_mut(),
+                        ));
+                    }
+                    chunks_to_events(continuous_usage.observe_token_batch(token_count, chunks))
+                }
+                StreamEvent::TokenWithLogprobs(tok, token_logprobs) => {
+                    let chunks =
+                        muse_glimmer::on_token(&mut st, &ctx, tok, mg_fence_stripper.as_mut());
+                    let chunks = logprobs::attach_token_logprobs(
+                        chunks,
+                        &ctx.state.tokenizer,
+                        &ctx.model,
+                        &ctx.id,
+                        token_logprobs,
+                    );
+                    chunks_to_events(continuous_usage.observe_token(chunks))
+                }
+                StreamEvent::CompletionProgress => {
+                    chunks_to_events(continuous_usage.observe_completion_progress())
+                }
+                StreamEvent::CompletionProgressWithLogprobs(token_logprobs) => {
+                    let chunks = logprobs::attach_token_logprobs(
+                        Vec::new(),
+                        &ctx.state.tokenizer,
+                        &ctx.model,
+                        &ctx.id,
+                        token_logprobs,
+                    );
+                    chunks_to_events(continuous_usage.observe_token(chunks))
+                }
+                StreamEvent::ThinkingDone => Vec::new(),
+                StreamEvent::Done {
+                    finish_reason,
+                    completion_token_ids,
+                    prompt_tokens: _,
+                    completion_tokens,
+                    time_to_first_token_ms,
+                    decode_time_ms,
+                    reasoning_tokens,
+                    cached_prompt_tokens,
+                    think_nudges,
+                    stop_cause,
+                } => {
+                    let chunks = muse_glimmer::on_done(
+                        &mut st,
+                        &ctx,
+                        tools_active,
+                        finish_reason,
+                        completion_token_ids,
+                        completion_tokens,
+                        time_to_first_token_ms,
+                        decode_time_ms,
+                        reasoning_tokens,
+                        cached_prompt_tokens,
+                        think_nudges,
+                        stop_cause,
+                        mg_fence_stripper.as_mut(),
+                    );
                     chunks_to_events(continuous_usage.reconcile_done(completion_tokens, chunks))
                 }
                 StreamEvent::Error(msg) => handle_error::handle_error(&ctx, st.cancel_flag(), msg),

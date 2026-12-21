@@ -19,7 +19,9 @@ use std::sync::Arc;
 use atlas_core::config::parse_config;
 use spark_model::layers::deepseek_v41_attn::core::{Dsv41SparseCore, HEAD_DIM, REPLAY_ROWS};
 use spark_model::layers::deepseek_v41_attn::index::INDEX_TOPK;
-use spark_model::weight_loader::deepseek_v41::attn_block::{AttnCore, CoreArgs, window_positions};
+use spark_model::weight_loader::deepseek_v41::attn_block::{
+    AttnCore, CoreArgs, RING, window_positions,
+};
 use spark_model::weight_loader::deepseek_v41::forward::{PassHook, PassKind};
 use spark_model::weight_loader::deepseek_v41::ops::{Dsv41Kernels, Ops, RopeSpec, bytemuck_i32};
 use spark_runtime::cuda_backend::AtlasCudaBackend;
@@ -163,6 +165,7 @@ fn main() -> Result<()> {
                 qr: up(&tap(l, "qr")?)?,
                 q: up(&tap(l, "q")?)?,
                 ring: up(&tap(l, "ring")?)?,
+                ring_len: RING,
                 wpos,
                 win_lo,
                 sink: up(&tap(l, "attn_sink")?)?,

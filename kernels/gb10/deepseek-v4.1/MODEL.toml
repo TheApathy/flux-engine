@@ -67,9 +67,9 @@ presence_penalty = 0.0
 tool_call_parser = "dsml_v41"
 # app.py --default-thinking off; the effort default (75) lives in crate::dsv41.
 thinking_default = false
-# Production runs DSV41_TOOL_GRAMMAR unset, so tool calls are unconstrained
-# and parsed from text (strict, then tolerant).
-disable_tool_grammar = true
+# Enable constrained DSML grammar by default when tools are supplied
+# (opt-out via ATLAS_DSV41_TOOL_GRAMMAR=0).
+disable_tool_grammar = false
 # No Python counterpart for any of these.
 enable_loop_watchdog = false
 enable_think_loop_watchdog = false

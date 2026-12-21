@@ -31,9 +31,13 @@ pub(super) struct MsgEntry {
     /// pre-parsed to dicts).
     pub(super) tool_calls: Option<Vec<serde_json::Value>>,
     /// The caller's association with a historical tool invocation. Rendered
-    /// into the Jinja message only for the native GLM contract (see
+    /// into the Jinja message for native GLM and Muse Glimmer templates (see
     /// `template::render_template`); other templates never see it.
     pub(super) tool_call_id: Option<String>,
+    /// Optional function name attached to a tool response message (`role="tool"`).
+    /// Forwarded into Jinja messages for templates such as Muse Glimmer that
+    /// read `message.get('name')` before falling back to `tool_call_id`.
+    pub(super) name: Option<String>,
     /// Number of image content parts on this message. When > 0
     /// the json_messages builder emits a structured content array
     /// so the Jinja template can render
@@ -175,6 +179,7 @@ pub(super) fn build_msg_entries(
             reasoning_content: m.reasoning_content.clone(),
             tool_calls: tool_calls_json,
             tool_call_id: m.tool_call_id.clone(),
+            name: m.name.clone(),
             image_count,
             image_text_offsets: content.image_text_offsets,
         });
@@ -409,6 +414,7 @@ mod vacuous_system_tests {
             reasoning_content: None,
             tool_calls: None,
             tool_call_id: None,
+            name: None,
             image_count: 0,
             image_text_offsets: Vec::new(),
         }

@@ -153,7 +153,8 @@ pub(super) fn continue_in_progress_prefills(
     // non-mHC DFlash/MTP models (`hc_mult() == 0`), `mixed_forward_batch`
     // omits DFlash `ctx_hidden_acc` capture and leaves stale `pending_drafts`
     // on sequences carried over from `active.len() == 1`.
-    let spec_active = use_mtp || use_self_speculative || use_ngram_speculative;
+    let spec_active =
+        use_mtp || use_self_speculative || use_ngram_speculative || model.has_internal_spec();
     // BISECT: ATLAS_BISECT_Q12_DISABLE=1 forces the per-stream FIFO path
     // (pre-Q12 behavior) so we can isolate whether the chunked-prefill +
     // concurrent-decode crash originates in the Q12 batched-prefill
@@ -170,10 +171,12 @@ pub(super) fn continue_in_progress_prefills(
     let can_batch_prefill_only = !q12_dispatch_disabled
         && !serialize_hc
         && !any_prompt_logprobs
+        && model.supports_batched_prefill()
         && prefilling.len() >= 2
         && active.is_empty()
         && !model.is_ep();
     let can_batch_mixed = !any_prompt_logprobs
+        && model.supports_mixed_forward()
         && can_batch_mixed_step(
             q12_dispatch_disabled,
             serialize_hc,
@@ -683,5 +686,182 @@ mod tests {
                 "short prefill advances first under SRPT"
             );
         }
+    }
+
+    #[test]
+    fn internal_spec_and_single_logits_models_never_enter_mixed_or_batched_prefill() {
+        use std::sync::atomic::Ordering;
+
+        use crate::scheduler::test_fixtures::active_seq;
+
+        // 1) Internal speculator (DSpark) with active decode must bar BOTH `mixed_forward_batch`
+        // (2 prefills) and single-stream `mixed_forward` (1 prefill), even with external spec flags false.
+        for n_prefill in [1usize, 2usize] {
+            let m = model::recording();
+            m.internal_spec.store(true, Ordering::SeqCst);
+            *m.prefill_chunks.lock().expect("prefill_chunks lock") = Some(Vec::new());
+            let mut active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+            let mut prefilling: Vec<_> = (0..n_prefill)
+                .map(|i| {
+                    let mut p = prefill_in_progress(ResponseSink::Blocking(None));
+                    p.prompt_tokens = vec![1; 64];
+                    p.chunk_offset = 16;
+                    p.chunk_budget = 16;
+                    p.seq.slot_idx = i + 1;
+                    p
+                })
+                .collect();
+            let mut ledger = PrefillTickLedger::default();
+            let did_mixed = continue_in_progress_prefills(
+                &m,
+                &FifoPolicy,
+                &mut active,
+                &mut prefilling,
+                16,
+                ChunkPlan::default(),
+                7,
+                8,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                &mut ledger,
+            );
+            assert!(
+                !did_mixed,
+                "has_internal_spec must disable mixed forward (n_prefill={n_prefill})"
+            );
+            assert_eq!(
+                m.prefill_chunks
+                    .lock()
+                    .expect("prefill_chunks lock")
+                    .as_ref()
+                    .map(Vec::len),
+                Some(1),
+                "must advance via plain prefill_chunk (n_prefill={n_prefill})"
+            );
+        }
+
+        // 2) Single-logits model without speculation (`supports_mixed_forward() == false`) must also
+        // never call `mixed_forward` / `mixed_forward_batch`.
+        for n_prefill in [1usize, 2usize] {
+            let m = model::recording();
+            m.mixed_forward_supported.store(false, Ordering::SeqCst);
+            *m.prefill_chunks.lock().expect("prefill_chunks lock") = Some(Vec::new());
+            let mut active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+            let mut prefilling: Vec<_> = (0..n_prefill)
+                .map(|i| {
+                    let mut p = prefill_in_progress(ResponseSink::Blocking(None));
+                    p.prompt_tokens = vec![1; 64];
+                    p.chunk_offset = 16;
+                    p.chunk_budget = 16;
+                    p.seq.slot_idx = i + 1;
+                    p
+                })
+                .collect();
+            let mut ledger = PrefillTickLedger::default();
+            let did_mixed = continue_in_progress_prefills(
+                &m,
+                &FifoPolicy,
+                &mut active,
+                &mut prefilling,
+                16,
+                ChunkPlan::default(),
+                7,
+                8,
+                false,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                &mut ledger,
+            );
+            assert!(
+                !did_mixed,
+                "supports_mixed_forward=false must disable mixed forward (n_prefill={n_prefill})"
+            );
+            assert_eq!(
+                m.prefill_chunks
+                    .lock()
+                    .expect("prefill_chunks lock")
+                    .as_ref()
+                    .map(Vec::len),
+                Some(1),
+            );
+        }
+
+        // 3) Single-logits model (`supports_batched_prefill() == false`) with active.is_empty()
+        // and 2 concurrent prefills must serialize via plain `prefill_chunk` rather than calling
+        // `prefill_batch_chunk` (which would overwrite stream 0's logits with stream 1's).
+        let m = model::recording();
+        m.batched_prefill_supported.store(false, Ordering::SeqCst);
+        *m.prefill_chunks.lock().expect("prefill_chunks lock") = Some(Vec::new());
+        *m.argmax.lock().expect("argmax lock") = vec![42, 43];
+        *m.host_logits.lock().expect("host_logits lock") = vec![0.0; 64];
+        let mut active = Vec::new();
+        let mut prefilling: Vec<_> = (0..2)
+            .map(|i| {
+                let mut p = prefill_in_progress(ResponseSink::Blocking(None));
+                p.prompt_tokens = vec![1; 32];
+                p.chunk_offset = 16;
+                p.chunk_budget = 16;
+                p.seq.slot_idx = i + 1;
+                p
+            })
+            .collect();
+        let mut ledger = PrefillTickLedger::default();
+        let did_mixed = continue_in_progress_prefills(
+            &m,
+            &FifoPolicy,
+            &mut active,
+            &mut prefilling,
+            16,
+            ChunkPlan::default(),
+            7,
+            8,
+            false,
+            false,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            &mut ledger,
+        );
+        assert!(!did_mixed);
+        assert_eq!(
+            m.prefill_batch_calls.load(Ordering::SeqCst),
+            0,
+            "supports_batched_prefill=false must bypass prefill_batch_chunk"
+        );
+        assert_eq!(
+            m.prefill_chunks
+                .lock()
+                .expect("prefill_chunks lock")
+                .as_ref()
+                .map(Vec::len),
+            Some(2),
+            "both streams must complete via serial prefill_chunk"
+        );
+        assert_eq!(active.len(), 2, "both completed streams must be promoted");
+        assert_eq!(
+            (active[0].last_token, active[1].last_token),
+            (42, 43),
+            "each stream must sample its own prefill logits before the next stream runs"
+        );
     }
 }

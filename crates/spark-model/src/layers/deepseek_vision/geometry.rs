@@ -119,6 +119,7 @@ impl Geometry {
         Ok((offsets, total))
     }
 
+    #[cfg(test)]
     pub fn scratch_bytes(&self) -> Result<usize> {
         Ok(self.scratch_layout()?.1)
     }

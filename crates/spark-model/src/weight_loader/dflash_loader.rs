@@ -319,6 +319,11 @@ pub struct DflashConfig {
     /// RoPE rotation base. Qwen3.6-27B-DFlash and 35B-DFlash both ship 10_000_000.
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f32,
+    /// Whether `rope_theta` appeared at the top level of `config.json` (as
+    /// opposed to only inside `rope_parameters.rope_theta` as in HF v5
+    /// Muse Glimmer DFlash2 checkpoints).
+    #[serde(skip)]
+    pub rope_theta_explicit: bool,
     /// RoPE scaling block. Older Qwen configs call this `rope_scaling`, while
     /// Transformers 5 / Qwen3.8 serializes the same block as
     /// `rope_parameters`. Accept both spellings: silently treating a Qwen3.8
@@ -990,6 +995,17 @@ pub struct DflashSubConfig {
     /// candidates. `None` preserves every existing non-native checkpoint.
     #[serde(default)]
     pub selector_vocab_size: Option<usize>,
+    /// Optional pre-softcap logit multiplier declared by the drafter checkpoint
+    /// (`dflash_config.output_multiplier`, e.g. `z-lab/Muse-Glimmer-30B-DFlash2`).
+    /// Never inherited from the target config (Meta's Muse Glimmer 1.5 NVFP4
+    /// assistant omits it and uses unscaled `lm_head` logits).
+    #[serde(default)]
+    pub output_multiplier: Option<f32>,
+    /// Optional logit softcap declared by the drafter checkpoint
+    /// (`dflash_config.final_logit_softcapping`). When absent, no softcap is
+    /// applied to drafter logits (matching `z-lab/dflash` and SGLang).
+    #[serde(default)]
+    pub final_logit_softcapping: Option<f32>,
     /// Nested keys Atlas does not understand. Generic and V3 checkpoints keep
     /// their historical permissive parsing; exact native DFlash2 admission
     /// rejects this map unless it is empty so future trained semantics cannot
@@ -1014,7 +1030,12 @@ pub struct DflashWeights {
 
     /// `[draft_hidden, len(target_layer_ids) * target_hidden]`.
     /// Qwen3.6-35B-A3B-DFlash: `[2048, 10240]`.
+    /// Holds `DevicePtr::NULL` when the checkpoint ships a pre-quantized
+    /// `W4A16_NVFP4` `fc` (stored in [`Self::fc_quant`]).
     pub fc: DenseWeight,
+    /// Pre-quantized ModelOpt `W4A16_NVFP4` payload for `fc`, when shipped
+    /// packed instead of BF16 `fc.weight`.
+    pub fc_quant: Option<QuantizedWeight>,
     /// Serialized FC geometry retained for fail-closed target pairing.
     pub fc_shape: [usize; 2],
     /// `[draft_hidden]` — RMSNorm applied to the projected target context
@@ -1295,6 +1316,9 @@ pub fn parse_dflash_config(json: &str) -> Result<DflashConfig> {
     let root_block_size_explicit = raw
         .as_object()
         .is_some_and(|object| object.contains_key("block_size"));
+    let rope_theta_explicit = raw
+        .as_object()
+        .is_some_and(|object| object.contains_key("rope_theta"));
     let root_second_pass = raw
         .as_object()
         .and_then(|object| object.get("code_bridge_second_pass"))
@@ -1304,6 +1328,7 @@ pub fn parse_dflash_config(json: &str) -> Result<DflashConfig> {
     let mut config: DflashConfig =
         serde_json::from_value(raw).context("Parsing DFlash drafter config.json")?;
     config.root_block_size_explicit = root_block_size_explicit;
+    config.rope_theta_explicit = rope_theta_explicit;
     if config.is_aldrise_q4_dspark16() {
         let obj = root_dspark16_raw
             .as_ref()
@@ -1386,6 +1411,8 @@ pub fn parse_dflash_config(json: &str) -> Result<DflashConfig> {
             selector_rank,
             selector_top_k: 16,
             selector_vocab_size: None,
+            output_multiplier: None,
+            final_logit_softcapping: None,
             unknown_fields,
         });
         if config.layer_types.is_none() && config.sliding_window.is_some() {
@@ -1432,6 +1459,8 @@ pub fn parse_dflash_config(json: &str) -> Result<DflashConfig> {
                 selector_rank: 0,
                 selector_top_k: 0,
                 selector_vocab_size: None,
+                output_multiplier: None,
+                final_logit_softcapping: None,
                 unknown_fields: Default::default(),
             });
         }
@@ -1531,8 +1560,29 @@ pub fn load_dflash_weights(
         "DFlash drafter fc.weight must be rank 2, got {:?}",
         fc_tensor.shape
     );
-    let fc_shape = [fc_tensor.shape[0], fc_tensor.shape[1]];
-    let fc = dense(drafter_store, &fc_name).context("DFlash drafter: load fc.weight")?;
+    let (fc, fc_quant, fc_shape) = if admission.projection_format
+        == super::dflash_validation::DflashProjectionFormat::ModelOptNvfp4
+        && drafter_store.contains(&format!("{prefix}fc.weight_scale"))
+    {
+        let fc_n = fc_tensor.shape[0];
+        let fc_k = fc_tensor.shape[1]
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("DFlash drafter packed fc.weight width overflow"))?;
+        let fc_q =
+            quantized_modelopt_with_shape(drafter_store, &format!("{prefix}fc"), fc_n, fc_k, gpu)
+                .context("DFlash drafter: load quantized fc")?;
+        (
+            DenseWeight {
+                weight: spark_runtime::gpu::DevicePtr::NULL,
+            },
+            Some(fc_q),
+            [fc_n, fc_k],
+        )
+    } else {
+        let fc_shape = [fc_tensor.shape[0], fc_tensor.shape[1]];
+        let fc = dense(drafter_store, &fc_name).context("DFlash drafter: load fc.weight")?;
+        (fc, None, fc_shape)
+    };
     let hidden_norm = dense(drafter_store, &format!("{prefix}hidden_norm.weight"))
         .context("DFlash drafter: load hidden_norm.weight")?;
     let norm = dense(drafter_store, &format!("{prefix}norm.weight"))
@@ -1827,6 +1877,7 @@ pub fn load_dflash_weights(
     Ok(Some(DflashWeights {
         config: drafter_config.clone(),
         fc,
+        fc_quant,
         fc_shape,
         hidden_norm,
         norm,
@@ -2197,6 +2248,7 @@ fn load_aldrise_q4_dspark16_weights(
     Ok(Some(DflashWeights {
         config: drafter_config.clone(),
         fc,
+        fc_quant: None,
         fc_shape,
         hidden_norm,
         norm,

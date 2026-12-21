@@ -13,6 +13,7 @@ use super::fixture::seq_state;
 
 pub(super) const VOCAB: usize = 128;
 pub(super) const LOGITS: DevicePtr = DevicePtr(0x1000);
+pub(super) const Q_PROBS: DevicePtr = DevicePtr(0x2000);
 
 pub(super) enum VerifyReply {
     Frame(Vec<u32>, Vec<u32>),
@@ -42,6 +43,10 @@ pub(super) struct TestModel {
     pub(super) next_token: AtomicU32,
     pub(super) next_batch_tokens: Mutex<Vec<u32>>,
     pub(super) argmax_ptr: AtomicU64,
+    pub(super) max_drafts: usize,
+    pub(super) target_logits: Mutex<Vec<u8>>,
+    pub(super) draft_probs: Mutex<Option<Vec<u8>>>,
+    pub(super) last_spec_sampling: Mutex<Option<SpecSampling>>,
 }
 
 impl TestModel {
@@ -62,7 +67,24 @@ impl TestModel {
             next_token: AtomicU32::new(next_token),
             next_batch_tokens: Mutex::new(Vec::new()),
             argmax_ptr: AtomicU64::new(0),
+            max_drafts: 0,
+            target_logits: Mutex::new(Vec::new()),
+            draft_probs: Mutex::new(None),
+            last_spec_sampling: Mutex::new(None),
         }
+    }
+
+    pub(super) fn new_sampled(
+        reply: VerifyReply,
+        max_drafts: usize,
+        target_logits: Vec<u8>,
+        draft_probs: Option<Vec<u8>>,
+    ) -> Self {
+        let mut model = Self::new(reply, 0);
+        model.max_drafts = max_drafts;
+        *model.target_logits.lock().unwrap() = target_logits;
+        *model.draft_probs.lock().unwrap() = draft_probs;
+        model
     }
 
     pub(super) fn new_batch(reply: BatchVerifyReply, next_batch_tokens: Vec<u32>) -> Self {
@@ -82,6 +104,10 @@ impl TestModel {
             next_token: AtomicU32::new(next_batch_tokens.first().copied().unwrap_or(0)),
             next_batch_tokens: Mutex::new(next_batch_tokens),
             argmax_ptr: AtomicU64::new(0),
+            max_drafts: 0,
+            target_logits: Mutex::new(Vec::new()),
+            draft_probs: Mutex::new(None),
+            last_spec_sampling: Mutex::new(None),
         }
     }
 }
@@ -130,8 +156,21 @@ impl Model for TestModel {
     fn alloc_sequence(&self) -> Result<SequenceState> {
         Ok(seq_state())
     }
-    fn copy_logits_to_host(&self, _: DevicePtr, _: &mut [u8]) -> Result<()> {
-        unreachable!()
+    fn copy_logits_to_host(&self, ptr: DevicePtr, dst: &mut [u8]) -> Result<()> {
+        if ptr == Q_PROBS {
+            let src = self.draft_probs.lock().unwrap();
+            let data = src.as_ref().ok_or_else(|| anyhow::anyhow!("missing q"))?;
+            anyhow::ensure!(dst.len() <= data.len(), "q buffer too short");
+            dst.copy_from_slice(&data[..dst.len()]);
+            return Ok(());
+        }
+        if ptr == LOGITS {
+            let src = self.target_logits.lock().unwrap();
+            anyhow::ensure!(dst.len() <= src.len(), "target logits buffer too short");
+            dst.copy_from_slice(&src[..dst.len()]);
+            return Ok(());
+        }
+        bail!("unexpected copy_logits_to_host ptr: {ptr:?}")
     }
     fn logits_buffer_ptr(&self) -> DevicePtr {
         LOGITS
@@ -179,15 +218,22 @@ impl Model for TestModel {
     fn has_internal_spec(&self) -> bool {
         true
     }
+    fn internal_spec_max_drafts(&self) -> usize {
+        self.max_drafts
+    }
+    fn spec_draft_probs(&self) -> Option<DevicePtr> {
+        self.draft_probs.lock().unwrap().as_ref().map(|_| Q_PROBS)
+    }
     fn spec_verify(
         &self,
         token: u32,
         _: &mut SequenceState,
-        _: Option<&SpecSampling>,
+        sampling: Option<&SpecSampling>,
         _: Option<usize>,
         _: u64,
     ) -> Result<Option<(Vec<u32>, Vec<u32>)>> {
         self.verify_calls.fetch_add(1, Ordering::SeqCst);
+        *self.last_spec_sampling.lock().unwrap() = sampling.cloned();
         match self.reply.lock().unwrap().take().expect("one verify reply") {
             VerifyReply::Frame(drafts, targets) => {
                 *self.pending.lock().unwrap() = Some((token, drafts.clone()));

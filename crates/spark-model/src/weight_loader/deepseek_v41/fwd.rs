@@ -110,8 +110,7 @@ impl SharedExpert {
     ) -> Result<()> {
         if !ops.nvfp4_shared_swiglu(y, &self.w1, &self.w3, s.act, t, dims.swiglu_limit)? {
             let n = t * dims.moe_inter;
-            ops.linear_fp8_tiled(y, &self.w1, wscratch, s.gate, t)?;
-            ops.linear_fp8_tiled(y, &self.w3, wscratch, s.up, t)?;
+            ops.linear_fp8_pair_shared_x(y, &self.w1, s.gate, &self.w3, s.up, wscratch, t)?;
             ops.swiglu(s.gate, s.up, s.act, n, dims.swiglu_limit)?;
         }
         ops.linear_fp8_tiled(s.act, &self.w2, wscratch, out, t)
@@ -169,6 +168,8 @@ impl EngramProj {
         s: &PassScratch,
         dims: &V41Dims,
     ) -> Result<()> {
+        // Engram mutates `h` in place, invalidating any precomputed next-layer mHC `rs`.
+        *s.hc_rs_valid.lock().expect("hc_rs_valid") = None;
         ops.engram_rows_bf16(rows, dead, s.engram_rows_bf16, t * ENGRAM_ROW_WIDTH)?;
         ops.linear_fp8_tiled_capped(
             s.engram_rows_bf16,
@@ -254,9 +255,17 @@ pub struct PassScratch {
     /// Transient bf16 copy of one FP8 weight; sized for the largest (engram wkv).
     pub wscratch: DevicePtr,
     pub wscratch_bytes: usize,
+    /// Optional 80 MiB transient MXFP8 scratch (`E4M3` + `128x4` UE8M0 scales) for SM120+
+    /// `cublaslt::mxfp8_gemm_block_scaled` prefill dense GEMMs (`ATLAS_DSV41_PREFILL_MXFP8`).
+    pub mxfp8_scratch: Option<(DevicePtr, usize)>,
     /// The split hc_mixes' per-token partials (`ops::HC_RAW_BYTES`). Owned HERE, not by the
     /// Copy kernel table, so it is freed with the rest of the scratch.
     pub hc_raw: DevicePtr,
+    /// Precomputed `[T]` f32 `rsqrt(mean(h^2)+eps)` written by `dsv41_hc_add_post_ssq` at the end
+    /// of layer `L` and consumed by layer `L+1`'s `hc_gemm` on non-engram boundaries.
+    pub hc_rs_next: DevicePtr,
+    /// Tracks `(expected_layer, t, start)` for which `hc_rs_next` holds valid `rsqrt(mean(h^2)+eps)`.
+    hc_rs_valid: Mutex<Option<(usize, usize, usize)>>,
     /// [`SHARED_OVERLAP_ENV`]: the shared expert runs on this side stream, concurrently with
     /// the routed MoE on the main stream.
     pub side: Option<SideStream>,
@@ -344,7 +353,17 @@ impl PassScratch {
             engram_dead: guard.alloc(t * 24)?,
             wscratch: guard.alloc(largest_fp8_weight * 2)?,
             hc_raw: guard.alloc(super::ops::HC_RAW_BYTES)?,
+            hc_rs_next: guard.alloc(t * 4)?,
+            hc_rs_valid: Mutex::new(None),
             wscratch_bytes: largest_fp8_weight * 2,
+            mxfp8_scratch: if super::ops::prefill_mxfp8_enabled()
+                && gpu.compute_capability().is_some_and(|(maj, _)| maj >= 12)
+            {
+                const MXFP8_SCRATCH_BYTES: usize = 80 * 1024 * 1024;
+                Some((guard.alloc(MXFP8_SCRATCH_BYTES)?, MXFP8_SCRATCH_BYTES))
+            } else {
+                None
+            },
             side: if std::env::var(SHARED_OVERLAP_ENV).as_deref() == Ok("1") {
                 let stream = gpu.create_stream()?;
                 spark_runtime::cublaslt::register_stream_workspace(stream)?;
@@ -431,6 +450,17 @@ pub fn block(
     );
     let (d, hc, l) = (dims.hidden, dims.hc, w.layer);
     let (eps, it, hce) = (dims.norm_eps, dims.sinkhorn_iters, dims.hc_eps);
+    // Consume any precomputed `rsqrt(mean(h^2)+eps)` only when it matches this exact
+    // `(layer, t, start)` boundary (clearing it unconditionally so errors never leave stale state).
+    let cached_rs = {
+        let mut g = s.hc_rs_valid.lock().expect("hc_rs_valid");
+        match g.take() {
+            Some((exp_l, exp_t, exp_start)) if exp_l == l && exp_t == t && exp_start == start => {
+                Some(s.hc_rs_next)
+            }
+            _ => None,
+        }
+    };
 
     // ---- attention sub-layer
     let attn_side_pre = match control {
@@ -441,7 +471,7 @@ pub fn block(
     let null = DevicePtr::NULL;
     prof(ops, "mhc+norm", || {
         if fused {
-            return ops.hc_fused(
+            return ops.hc_fused_with_scratch_rs(
                 null,
                 null,
                 null,
@@ -459,6 +489,8 @@ pub fn block(
                 it,
                 eps,
                 hce,
+                Some((s.wscratch, s.wscratch_bytes)),
+                cached_rs,
             );
         }
         ops.hc_mixes(
@@ -490,7 +522,7 @@ pub fn block(
     };
     prof(ops, "mhc+norm", || {
         if fused {
-            return ops.hc_fused(
+            return ops.hc_fused_with_scratch(
                 s.y,
                 null,
                 s.attn_post,
@@ -508,6 +540,7 @@ pub fn block(
                 it,
                 eps,
                 hce,
+                Some((s.wscratch, s.wscratch_bytes)),
             );
         }
         ops.hc_post(s.y, s.h, s.attn_post, s.attn_comb, s.h, t, d)?;
@@ -545,7 +578,26 @@ pub fn block(
     tap.bf16(ops, "moe_shared", l, s.shared, &[t, d])?;
     prof(ops, "mhc+norm", || {
         if fused {
-            ops.hc_add_post(s.routed, s.shared, s.h, s.ffn_post, s.ffn_comb, t, d)?;
+            if ops.hc_gemm_ssq_active(t, d, s.wscratch_bytes)
+                && l != super::seams::CANDIDATE_SOURCE_LAYER
+                && l + 1 < 40
+                && !super::seams::ENGRAM_LAYERS.contains(&(l + 1))
+            {
+                ops.hc_add_post_ssq(
+                    s.routed,
+                    s.shared,
+                    s.h,
+                    s.ffn_post,
+                    s.ffn_comb,
+                    s.hc_rs_next,
+                    t,
+                    d,
+                    eps,
+                )?;
+                *s.hc_rs_valid.lock().expect("hc_rs_valid") = Some((l + 1, t, start));
+            } else {
+                ops.hc_add_post(s.routed, s.shared, s.h, s.ffn_post, s.ffn_comb, t, d)?;
+            }
         } else {
             ops.add_bf16(s.routed, s.shared, s.y, t * d)?;
             ops.hc_post(s.y, s.h, s.ffn_post, s.ffn_comb, s.h, t, d)?;
@@ -696,7 +748,7 @@ pub fn final_logits_rows_head(
     logits: DevicePtr,
 ) -> Result<()> {
     ensure!(
-        t >= 1 && t <= s.max_t && t <= super::ops::MM_TILE,
+        t >= 1 && t <= s.max_t && t <= super::ops::BATCH_VERIFY_MAX_T,
         "final_logits_rows: bad t {t}"
     );
     let d = dims.hidden;

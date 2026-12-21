@@ -579,7 +579,9 @@ fn qwen4_highway_capability_blocks_unsupported_scheduler_paths() {
 
     let prefill = compact(PREFILL_SCHEDULER);
     assert!(prefill.contains("letserialize_hc=model.hc_mult()>0;"));
-    assert!(prefill.contains("!serialize_hc&&!any_prompt_logprobs&&prefilling.len()>=2"));
+    assert!(prefill.contains(
+        "!serialize_hc&&!any_prompt_logprobs&&model.supports_batched_prefill()&&prefilling.len()>=2"
+    ));
 
     let standard = compact(STANDARD_PREFILL);
     assert!(standard.contains("&&model.hc_mult()==0;"));

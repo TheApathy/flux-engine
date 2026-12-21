@@ -861,6 +861,19 @@ impl TransformerModel {
         num_tokens: usize,
         stream: u64,
     ) -> Result<()> {
+        if self.embed_unit_norm_k.0 != 0 {
+            use spark_runtime::kernel_args::KernelLaunch;
+            let dim = self.config.hidden_size as u32;
+            let eps = self.config.rms_norm_eps as f32;
+            return KernelLaunch::new(self.gpu.as_ref(), self.embed_unit_norm_k)
+                .grid([num_tokens as u32, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(data)
+                .arg_ptr(data)
+                .arg_u32(dim)
+                .arg_f32(eps)
+                .launch(stream);
+        }
         if self.embed_scale_kernel.0 == 0 {
             return Ok(());
         }
@@ -1858,7 +1871,8 @@ impl TransformerModel {
                     }
                 }
                 if !dispatched
-                    && sm_count > HIGH_SM_LM_HEAD_THRESHOLD
+                    && (sm_count > HIGH_SM_LM_HEAD_THRESHOLD
+                        || ops::multiseq_cublaslt_nvfp4_enabled(self.gpu.compute_capability()))
                     && num_tokens >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M
                     && ops::try_cublaslt_nvfp4_multiseq_single(
                         self.gpu.as_ref(),
@@ -2308,7 +2322,12 @@ impl TransformerModel {
         if self.logit_softcap_kernel.0 == 0 || cap <= 0.0 {
             return Ok(());
         }
-        let inv_cap = 1.0f32 / cap;
+        let output_mult = self
+            .config
+            .muse_glimmer
+            .as_ref()
+            .map_or(1.0f32, |m| m.output_multiplier);
+        let inv_cap = output_mult / cap;
         KernelLaunch::new(self.gpu.as_ref(), self.logit_softcap_kernel)
             .grid([num_elements.div_ceil(256), 1, 1])
             .block([256, 1, 1])
@@ -2340,7 +2359,12 @@ impl TransformerModel {
         if kernel.0 == 0 || cap <= 0.0 {
             return Ok(());
         }
-        let inv_cap = 1.0f32 / cap;
+        let output_mult = self
+            .config
+            .muse_glimmer
+            .as_ref()
+            .map_or(1.0f32, |m| m.output_multiplier);
+        let inv_cap = output_mult / cap;
         KernelLaunch::new(self.gpu.as_ref(), kernel)
             .grid([num_elements.div_ceil(256), 1, 1])
             .block([256, 1, 1])

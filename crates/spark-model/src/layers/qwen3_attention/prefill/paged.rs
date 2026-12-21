@@ -349,6 +349,8 @@ impl Qwen3AttentionLayer {
             // the exact C=1 fusion above.
         } else if self.mla.is_some() {
             // MLA: RoPE already applied inside the MLA block to rope portions only.
+        } else if self.rope_theta_override == Some(0.0) {
+            // NoPE layer (e.g. Muse Glimmer global layers): skip RoPE entirely.
         } else if !self.qwen4_yarn_inv_freq.is_null() {
             ops::rope_yarn_scaled(
                 ctx.gpu,
@@ -704,6 +706,20 @@ impl Qwen3AttentionLayer {
                 nq * hd,
                 q_proj_dim as u32,
                 n,
+                stream,
+            )?;
+        }
+
+        if let Some(ref gate_w) = self.attn_gate_proj {
+            self.apply_separate_attn_gate_prefill(
+                normed,
+                attn_out,
+                q_contiguous,
+                gate_w,
+                n,
+                nq * hd,
+                h,
+                ctx,
                 stream,
             )?;
         }

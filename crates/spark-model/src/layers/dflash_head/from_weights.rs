@@ -1032,10 +1032,14 @@ impl BlockDiffusionDraftHead {
         // Build the per-layer runtime variants. BF16 payloads are rewrapped
         // without GPU work. Under NVFP4, BF16 projections use the established
         // load-time quantizer while exact ModelOpt payloads pass through their
-        // already-packed weights/scales directly. The top-level BF16 `fc`
-        // projection is runtime-quantized in both NVFP4 cases.
+        // already-packed weights/scales directly. Pre-packed `W4A16_NVFP4` `fc`
+        // payloads are likewise passed through without runtime quantization.
         let (layers, fc_nvfp4, fc_fp8, fc_after, mut quantized_bf16_sources) = match quantization {
             DflashQuantization::Bf16 => {
+                anyhow::ensure!(
+                    weights.fc_quant.is_none(),
+                    "pre-quantized ModelOpt DFlash2 fc requires --dflash-quantization nvfp4"
+                );
                 let layers: Vec<DflashLayerQuantWeights> = weights
                     .layers
                     .into_iter()
@@ -1084,6 +1088,10 @@ impl BlockDiffusionDraftHead {
                 (layers, None, None, weights.fc, Vec::new())
             }
             DflashQuantization::Fp8 => {
+                anyhow::ensure!(
+                    weights.fc_quant.is_none(),
+                    "pre-quantized ModelOpt DFlash2 fc requires --dflash-quantization nvfp4"
+                );
                 let quantize_fp8_k = gpu.kernel("gemv_fp8w", "quantize_bf16_to_fp8")?;
                 let qstream = gpu.default_stream();
                 let target_hidden_dim = target_layer_ids.len() * target_hidden_size;
@@ -1278,18 +1286,27 @@ impl BlockDiffusionDraftHead {
                     }
                 }
 
-                // Quantize the top-level `fc` projection first
-                // (`[H, target_layer_ids.len() * target_hidden]`). N=H,
-                // K=target_hidden_dim.
-                let fc_q = quantize_to_nvfp4(
-                    &weights.fc,
-                    hidden_size,
-                    target_hidden_dim,
-                    gpu,
-                    absmax_k,
-                    quantize_k,
-                    qstream,
-                )?;
+                // Reuse pre-quantized ModelOpt `fc` directly (W4A16_NVFP4) or
+                // runtime-quantize BF16 `fc` (`[H, target_layer_ids.len() * target_hidden]`).
+                let (fc_q, mut quantized_bf16_sources) = if let Some(fc_q) = weights.fc_quant {
+                    (fc_q, Vec::new())
+                } else {
+                    let fc_q = quantize_to_nvfp4(
+                        &weights.fc,
+                        hidden_size,
+                        target_hidden_dim,
+                        gpu,
+                        absmax_k,
+                        quantize_k,
+                        qstream,
+                    )?;
+                    // BUG #29: skip free; leave a placeholder so callers can't
+                    // accidentally dispatch the BF16 path. The BF16 sources are
+                    // reported in `quantized_bf16_sources` so the factory can
+                    // release them in its quiescent window
+                    // (`ATLAS_MEMLEAN_DRAFTER_BF16`).
+                    (fc_q, vec![weights.fc.weight])
+                };
                 let sm_count = gpu
                     .sm_count()
                     .filter(|&s| s > 0)
@@ -1313,12 +1330,6 @@ impl BlockDiffusionDraftHead {
                     let fc_t = fc_q.transpose_for_gemm(gpu, hidden_size, target_hidden_dim)?;
                     register_fc_nvfp4_t(fc_q.weight, fc_t);
                 }
-                // BUG #29: skip free; leave a placeholder so callers can't
-                // accidentally dispatch the BF16 path. The BF16 sources are
-                // reported in `quantized_bf16_sources` so the factory can
-                // release them in its quiescent window
-                // (`ATLAS_MEMLEAN_DRAFTER_BF16`).
-                let mut quantized_bf16_sources = vec![weights.fc.weight];
                 let fc_after = DenseWeight {
                     weight: DevicePtr::NULL,
                 };
@@ -1705,6 +1716,7 @@ impl BlockDiffusionDraftHead {
             target_vocab_size,
 
             embed_tokens_shared,
+            logit_softcap: None,
             lm_head_shared,
             lm_head_shared_t: None,
             lm_head_shared_t_ldb: 0,
@@ -2175,6 +2187,7 @@ mod tests {
         let weights = DflashWeights {
             config,
             fc: w,
+            fc_quant: None,
             fc_shape: [256, 256],
             hidden_norm: w,
             norm: w,

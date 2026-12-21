@@ -15,6 +15,7 @@ mod http_drain;
 pub(crate) mod kv_dtypes;
 pub(crate) mod mem_watch;
 pub(crate) mod middleware;
+pub(crate) mod model_catalog;
 pub(crate) mod model_host;
 pub(crate) mod model_profile;
 pub(crate) mod model_swap;
@@ -28,6 +29,7 @@ pub(crate) mod serve_phases;
 mod serve_router;
 mod serve_shutdown;
 pub(crate) mod swap_env;
+pub(crate) mod switch_cmd;
 
 pub(crate) mod content_specials;
 #[cfg(test)]

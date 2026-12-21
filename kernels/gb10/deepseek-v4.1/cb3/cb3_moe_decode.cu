@@ -472,7 +472,7 @@ extern "C" __global__ void __launch_bounds__(32 * DEC_WARPS) dsv41_router_logits
 // Batched router logits (`2 <= T <= 16`): reads `gate_w[e, :]` ONCE per 8-token strip instead of
 // T separate times, preserving the exact lane->element mapping and __fadd_rn/__fmul_rn order of
 // `dsv41_router_logits_decode_bf16w` (100% bit-identical per token).
-// Grid (384 / DEC_WARPS, 1), Block (32 * DEC_WARPS).
+// Grid (384 / DEC_WARPS, ceil(T / 8)) or (384 / DEC_WARPS, 1), Block (32 * DEC_WARPS).
 extern "C" __global__ void __launch_bounds__(32 * DEC_WARPS) dsv41_router_logits_batch_bf16w(
     const __nv_bfloat16* __restrict__ y, const __nv_bfloat16* __restrict__ gate_w,
     float* __restrict__ logits, const int T) {
@@ -481,7 +481,9 @@ extern "C" __global__ void __launch_bounds__(32 * DEC_WARPS) dsv41_router_logits
     const int e = blockIdx.x * DEC_WARPS + warp;
     if (e >= DEC_EXPERTS) return;
     const uint2* w_ptr = reinterpret_cast<const uint2*>(gate_w + (size_t)e * K);
-    for (int t0 = 0; t0 < T; t0 += 8) {
+    const int t_start = (int)blockIdx.y * 8;
+    const int t_end = (gridDim.y > 1) ? ((t_start + 8 < T) ? (t_start + 8) : T) : T;
+    for (int t0 = t_start; t0 < t_end; t0 += 8) {
         const int tb = (T - t0 > 8) ? 8 : (T - t0);
         float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
         float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;

@@ -171,6 +171,19 @@ impl Qwen3AttentionLayer {
             0,
             Some(qkv_base),
         );
+        if self.attn_gate_proj.is_some() {
+            ops::rms_norm(
+                c.fwd.gpu,
+                self.rms_norm_k,
+                c.hidden,
+                &self.input_norm,
+                c.normed,
+                total_rows as u32,
+                c.h as u32,
+                c.eps,
+                stream,
+            )?;
+        }
         let o_out = self.ms_phase_o_proj(&c, attn_out_base)?;
         if c.fwd.config.tp_world_size > 1
             && let Some(comm) = c.fwd.comm
@@ -178,6 +191,7 @@ impl Qwen3AttentionLayer {
             comm.all_reduce_async(o_out.0, total_rows * c.h * c.bf16, c.stream)?;
         }
         if self.ffn.is_none() {
+            self.ms_post_attn_out_norm(&c, o_out, total_rows)?;
             ops::residual_add(
                 c.fwd.gpu,
                 self.residual_add_k,
@@ -354,6 +368,24 @@ impl Qwen3AttentionLayer {
             let attn_out = crate::kprof!(ctx.gpu, stream, "attn_paged_decode", {
                 self.ms_phase_paged_decode(&c, kv_cache, meta)?
             });
+
+            // Recompute `c.normed` from `c.hidden` when QKV was precomputed
+            // across sequences (`qkv_base_override.is_some()`): `c.normed` is
+            // shared scratch that was not populated for this sequence in Phase 1
+            // and `ms_phase_o_proj` reads it to project `attn_gate_proj`.
+            if qkv_base_override.is_some() && self.attn_gate_proj.is_some() {
+                ops::rms_norm(
+                    ctx.gpu,
+                    self.rms_norm_k,
+                    c.hidden,
+                    &self.input_norm,
+                    c.normed,
+                    c.n as u32,
+                    c.h as u32,
+                    c.eps,
+                    c.stream,
+                )?;
+            }
 
             // ── Phase 6: gate multiply + O projection ──
             crate::kprof!(ctx.gpu, stream, "attn_o_proj", {

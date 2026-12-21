@@ -1,0 +1,116 @@
+# Built-in recipe: Muse-Glimmer-1.5-30B-NVFP4 + DFlash-2 GB10 serving profile.
+# QAT-exact unified C=1..16 profile: BF16 KV cache + W4A16 attention projections
+# (`ATLAS_27B_PROJ_CUBLASLT_NVFP4=0`, `ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4=0`)
+# + W4A4 NVFP4 FFN + `ATLAS_THINK_SPEC=1` for channel-aware DFlash-2 thinking.
+recipe_version: "2"
+model: Muse-Glimmer-1.5-30B-NVFP4
+runtime: atlas
+container: local
+metadata:
+  maintainer: flux-engine
+  category: general
+  model_params: 30B
+  quantization: nvfp4
+  kv_dtype: bf16
+  description: |
+    Meta Muse-Glimmer-1.5-30B QAD NVFP4 on 1x DGX Spark (GB10, sm_121a) with
+    DFlash-2 speculative drafter (Muse-Glimmer-1.5-30B-NVFP4-assistant, NVFP4,
+    gamma=15 W16 single-stream / K=8 (gamma=7) batched cohort cap scaling C=1..16,
+    graphed noise + Stage-1 passes, cuBLAS BF16 dynamic conv projection, flat verify,
+    W4A16 attention projections + W4A4 NVFP4 FFN, BF16 KV cache, ATLAS_THINK_SPEC=1).
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  kernel_target: muse-glimmer-1.5-30b
+  gpu_memory_utilization: 0.90
+  kv_cache_dtype: bf16
+  kv_high_precision_layers: 0
+  block_size: 16
+  max_model_len: 32768
+  max_prefill_tokens: 8192
+  max_batch_size: 16
+  max_num_seqs: 16
+  oom_guard_mb: 6144
+  request_timeout: 1800
+  swap_space_gb: 0
+  dflash: true
+  draft_model: /models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+  dflash_gamma: 15
+  dflash_window_size: 2048
+  dflash_quantization: nvfp4
+  dflash_draft_sample_method: greedy
+  dflash_method: flat
+  mtp_vocab: 202048
+atlas:
+  model_type: muse_glimmer
+  resident_gb: 26
+  headroom_gb: 8
+  run_alone: false
+  env:
+    FLUX_MEM_FLOOR_MIB: "6144"
+    ATLAS_MEM_FLOOR_MIB: "6144"
+    ATLAS_BOUNDED_HOST_COPY: "1"
+    ATLAS_H2D_LEGACY_DRAIN: "0"
+    ATLAS_DFLASH_METHOD: "flat"
+    ATLAS_DFLASH_CTX_WINDOW: "2048"
+    ATLAS_DFLASH_DRAFT_CAP: "15"
+    ATLAS_DFLASH_BATCHED_DRAFT_CAP: "7"
+    ATLAS_DFLASH2_WIDTH_16: "1"
+    ATLAS_DFLASH2_ADAPTIVE_GAMMA: "0"
+    ATLAS_DFLASH_ASYNC: "0"
+    ATLAS_DFLASH_SPEC_CYCLE_V2: "1"
+    ATLAS_DFLASH_LOOKUP: "off"
+    ATLAS_DFLASH_SAM: "0"
+    ATLAS_DFLASH_NGRAM_BONUS: "1"
+    ATLAS_DFLASH_NOISE_ONLY: "1"
+    ATLAS_DFLASH_NOISE_GRAPH: "1"
+    ATLAS_DFLASH_EARLY_STAGE1: "1"
+    ATLAS_DFLASH_STAGE1_GRAPH: "1"
+    ATLAS_DFLASH_QUANT: "nvfp4"
+    ATLAS_DFLASH_QUANTIZATION: "nvfp4"
+    ATLAS_DFLASH_SWA: "1"
+    ATLAS_DFLASH_HONOR_IS_CAUSAL: "1"
+    ATLAS_DFLASH_DRAFT_SPLITK: "8"
+    ATLAS_DFLASH_PREFILL_PIPE: "1"
+    ATLAS_DFLASH_CAPTURE_STRIDED: "1"
+    ATLAS_DFLASH_LM_HEAD_NVFP4: "1"
+    ATLAS_DFLASH_LM_HEAD_FP8: "0"
+    ATLAS_DFLASH_FFN_KGAMMA: "1"
+    ATLAS_DFLASH_ATTN_KGAMMA: "1"
+    ATLAS_DFLASH_BATCHED_VERIFY: "1"
+    ATLAS_DFLASH_BATCHED_VERIFY_GRAPH: "1"
+    ATLAS_MTP_ACCEPT_LOG: "1"
+    ATLAS_CUBLAS_GEMM: "1"
+    ATLAS_CUBLASLT_NVFP4: "1"
+    ATLAS_27B_PROJ_CUBLASLT_NVFP4: "0"
+    ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4: "0"
+    ATLAS_THINK_SPEC: "1"
+    ATLAS_ATTN_PROJ_CUBLASLT: "1"
+    ATLAS_ATTN_PROJ_TC: "1"
+    ATLAS_ATTN_QKV_BATCHED: "1"
+    ATLAS_ATTN_QKV_EXACT_STRIDED: "1"
+    ATLAS_ATTN_QKV_FUSED: "1"
+    ATLAS_ATTN_QKV_SPLITK: "4"
+    ATLAS_FFN_TC: "1"
+    ATLAS_FFN_FUSED_GATEUP: "1"
+    ATLAS_FFN_KGAMMA_M16: "1"
+    ATLAS_FFN_KGAMMA_M128: "1"
+    ATLAS_FFN_KGAMMA_WIDE: "1"
+    ATLAS_FFN_M16_TRANSPOSED: "1"
+    ATLAS_FFN_DOWN_SPLITK: "4"
+    ATLAS_NVFP4_GATE_UP_M128: "1"
+    ATLAS_NO_GEMV_SW: "1"
+    ATLAS_SM120_COALESCED_M16: "1"
+    ATLAS_FFN_KGAMMA_CUBLASLT: "1"
+    ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M: "17"
+    ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP: "1"
+    ATLAS_FLASH_ATTN_KGAMMA_SPLITK: "1"
+    ATLAS_FA2_KGAMMA: "1"
+    ATLAS_PAGED_DECODE_RAGGED_GQA: "1"
+    ATLAS_MULTISEQ_GRAPHS: "1"
+    ATLAS_LM_HEAD_TC: "1"
+    ATLAS_LM_HEAD_T: "1"
+    ATLAS_ACCEPT_FAST_ARGMAX: "1"
+    ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS: "1"
+    ATLAS_CUDA_PDL: "1"
+    ATLAS_CUDA_WFET_SYNC: "1"

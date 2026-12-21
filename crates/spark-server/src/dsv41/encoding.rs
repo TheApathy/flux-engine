@@ -250,16 +250,36 @@ fn encode_arguments_to_dsml(call: &Map<String, Value>) -> String {
     parts.join("\n")
 }
 
-/// `find_last_user_index`: mid-conversation system messages count as users.
-fn find_last_user_index(messages: &[Value]) -> isize {
+/// Whether a `user` message carries real user input (not a merged `tool_result`-only turn),
+/// matching `chat_template.jinja:172-178`.
+fn is_real_user_message(msg: &Value) -> bool {
+    match msg.get("content_blocks") {
+        Some(Value::Array(blocks)) if !blocks.is_empty() => blocks
+            .iter()
+            .any(|b| b.get("type").and_then(Value::as_str) != Some("tool_result")),
+        _ => true,
+    }
+}
+
+/// `find_last_user_index`: mid-conversation system messages count as users;
+/// tool-result-only merged `user` turns are ignored unless `include_tool_results` is true.
+fn find_last_user_index_mode(messages: &[Value], include_tool_results: bool) -> isize {
     for idx in (0..messages.len()).rev() {
         match role(&messages[idx]) {
-            Some("user") => return idx as isize,
+            Some("user") if include_tool_results || is_real_user_message(&messages[idx]) => {
+                return idx as isize;
+            }
             Some("system") if idx > 0 => return idx as isize,
             _ => {}
         }
     }
     -1
+}
+
+/// `find_last_user_index`: matches `chat_template.jinja:172-178` by ignoring
+/// tool-result-only merged `user` turns.
+fn find_last_user_index(messages: &[Value]) -> isize {
+    find_last_user_index_mode(messages, false)
 }
 
 fn text_or_empty(v: Option<&Value>) -> String {
@@ -276,10 +296,11 @@ fn render_message(
     messages: &[Value],
     mode: ThinkingMode,
     drop_thinking: bool,
+    include_tool_results_as_user: bool,
     effort: u32,
 ) -> R<String> {
     let msg = &messages[index];
-    let last_user_idx = find_last_user_index(messages);
+    let last_user_idx = find_last_user_index_mode(messages, include_tool_results_as_user);
     let thinking = mode == ThinkingMode::Thinking;
     let r = role(msg);
     let tools = match msg.get("tools") {
@@ -366,7 +387,11 @@ fn render_message(
                     .get("task")
                     .is_some_and(|t| !t.is_null());
             let mut thinking_part = String::new();
-            if thinking && !prev_has_task && (!drop_thinking || index as isize > last_user_idx) {
+            if thinking
+                && !prev_has_task
+                && (!drop_thinking || index as isize > last_user_idx)
+                && !rc.is_empty()
+            {
                 thinking_part = format!("{rc}{THINK_END}");
             }
             prompt.push_str(&thinking_part);
@@ -403,7 +428,15 @@ fn render_message(
         }
         _ if r == Some("user") || (r == Some("system") && index > 0) => {
             prompt.push_str(ASSISTANT_SP);
-            let open = thinking && (!drop_thinking || index as isize >= last_user_idx);
+            // Match `chat_template.jinja:172`: never inject fake empty `<think></think>`
+            // ahead of a prior assistant message that omits `reasoning_content`.
+            let next_is_empty_reasoning_assistant = messages
+                .get(index + 1)
+                .filter(|next| role(next) == Some("assistant"))
+                .is_some_and(|next| text_or_empty(next.get("reasoning_content")).is_empty());
+            let open = thinking
+                && (!drop_thinking || index as isize >= last_user_idx)
+                && !next_is_empty_reasoning_assistant;
             prompt.push_str(if open { THINK_START } else { THINK_END });
         }
         _ => {}
@@ -557,8 +590,8 @@ fn sort_tool_results_by_call_order(messages: &mut [Value]) {
 }
 
 /// `_drop_thinking_messages`.
-fn drop_thinking_messages(messages: Vec<Value>) -> Vec<Value> {
-    let last_user_idx = find_last_user_index(&messages);
+fn drop_thinking_messages(messages: Vec<Value>, include_tool_results_as_user: bool) -> Vec<Value> {
+    let last_user_idx = find_last_user_index_mode(&messages, include_tool_results_as_user);
     const KEEP: [&str; 5] = [
         "user",
         "system",
@@ -695,6 +728,10 @@ fn process_image_messages(messages: &[Value]) -> R<(Vec<Value>, Vec<ImageRecord>
 
 // ------------------------------------------------------------------ entry point
 
+fn drop_prior_thinking_from_env(raw: Option<&str>) -> bool {
+    raw == Some("1")
+}
+
 /// `encode_messages(messages, thinking_mode, reasoning_effort=effort,
 /// return_multi_modal_data=True)` with the defaults the server uses: no
 /// context, `drop_thinking=True`, BOS prepended.
@@ -702,6 +739,20 @@ pub fn encode_messages(
     messages: &[Value],
     mode: ThinkingMode,
     effort: u32,
+) -> R<(String, Vec<ImageRecord>)> {
+    let drop_prior_with_tools = drop_prior_thinking_from_env(
+        std::env::var("ATLAS_DSV41_DROP_PRIOR_THINKING")
+            .ok()
+            .as_deref(),
+    );
+    encode_messages_with_drop_prior(messages, mode, effort, drop_prior_with_tools)
+}
+
+fn encode_messages_with_drop_prior(
+    messages: &[Value],
+    mode: ThinkingMode,
+    effort: u32,
+    drop_prior_with_tools: bool,
 ) -> R<(String, Vec<ImageRecord>)> {
     if !(1..=100).contains(&effort) {
         return err(format!(
@@ -711,13 +762,145 @@ pub fn encode_messages(
     let (processed, images) = process_image_messages(messages)?;
     let mut msgs = merge_tool_messages(processed)?;
     sort_tool_results_by_call_order(&mut msgs);
-    let drop = !msgs.iter().any(|m| truthy(m.get("tools")));
+    let has_tools = msgs.iter().any(|m| truthy(m.get("tools")));
+    let drop = !has_tools || drop_prior_with_tools;
+    let include_tool_results_as_user = drop_prior_with_tools;
     if mode == ThinkingMode::Thinking && drop {
-        msgs = drop_thinking_messages(msgs);
+        msgs = drop_thinking_messages(msgs, include_tool_results_as_user);
     }
     let mut prompt = String::from(BOS);
     for idx in 0..msgs.len() {
-        prompt.push_str(&render_message(idx, &msgs, mode, drop, effort)?);
+        prompt.push_str(&render_message(
+            idx,
+            &msgs,
+            mode,
+            drop,
+            include_tool_results_as_user,
+            effort,
+        )?);
     }
     Ok((prompt, images))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_prior_thinking_override_drops_reasoning_even_when_tools_are_declared() {
+        assert!(drop_prior_thinking_from_env(Some("1")));
+        assert!(!drop_prior_thinking_from_env(None));
+        assert!(!drop_prior_thinking_from_env(Some("0")));
+        assert!(!drop_prior_thinking_from_env(Some("true")));
+
+        let messages = vec![
+            json!({
+                "role": "system",
+                "content": "You are helpful.",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "description": "Ping host",
+                        "parameters": {"type": "object", "properties": {}}
+                    }
+                }]
+            }),
+            json!({"role": "user", "content": "check status"}),
+            json!({
+                "role": "assistant",
+                "reasoning_content": "PRIOR_SECRET_REASONING",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "ping", "arguments": "{}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
+        ];
+
+        // Default with tools declared preserves prior reasoning across tool turns.
+        let (kept_prompt, kept_images) =
+            encode_messages_with_drop_prior(&messages, ThinkingMode::Thinking, 75, false)
+                .expect("default encode with tools");
+        assert!(kept_images.is_empty());
+        assert!(
+            kept_prompt.contains("PRIOR_SECRET_REASONING"),
+            "default with tools should retain prior reasoning_content"
+        );
+        assert!(
+            kept_prompt.contains(&format!(
+                "{ASSISTANT_SP}{THINK_START}PRIOR_SECRET_REASONING"
+            )),
+            "prior assistant turn should open <think> when drop_prior_with_tools is false"
+        );
+
+        // ATLAS_DSV41_DROP_PRIOR_THINKING=1 drops prior thinking even with tools declared.
+        let (dropped_prompt, dropped_images) =
+            encode_messages_with_drop_prior(&messages, ThinkingMode::Thinking, 75, true)
+                .expect("drop_prior_with_tools encode");
+        assert!(dropped_images.is_empty());
+        assert!(
+            !dropped_prompt.contains("PRIOR_SECRET_REASONING"),
+            "ATLAS_DSV41_DROP_PRIOR_THINKING=1 must strip prior reasoning_content when tools are declared"
+        );
+        assert!(
+            dropped_prompt.contains(&format!("check status{ASSISTANT_SP}{THINK_END}")),
+            "prior turn should close with </think> rather than <think> when prior thinking is dropped"
+        );
+        assert!(
+            dropped_prompt.ends_with(&format!("{ASSISTANT_SP}{THINK_START}")),
+            "current turn after latest tool result must still open <think>"
+        );
+    }
+
+    #[test]
+    fn omitted_reasoning_content_never_injects_fake_empty_think_pair() {
+        let messages = vec![
+            json!({
+                "role": "system",
+                "content": "You are helpful.",
+                "tools": [{
+                    "type": "function",
+                    "function": {
+                        "name": "ping",
+                        "description": "Ping host",
+                        "parameters": {"type": "object", "properties": {}}
+                    }
+                }]
+            }),
+            json!({"role": "user", "content": "check status"}),
+            json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "ping", "arguments": "{}"}
+                }]
+            }),
+            json!({"role": "tool", "tool_call_id": "call_1", "content": "ok"}),
+        ];
+
+        let (prompt, _) =
+            encode_messages_with_drop_prior(&messages, ThinkingMode::Thinking, 50, false)
+                .expect("encode multi-turn tool history without reasoning_content");
+        assert!(
+            !prompt.contains(&format!("{THINK_START}{THINK_END}")),
+            "must never inject fake <think></think> when prior assistant omits reasoning_content: {prompt}"
+        );
+        assert!(
+            prompt.contains(&format!("check status{ASSISTANT_SP}{THINK_END}\n\n<{DSML}")),
+            "prior assistant turn without reasoning_content must close directly with </think>: {prompt}"
+        );
+        assert!(
+            prompt.ends_with(&format!("{ASSISTANT_SP}{THINK_START}")),
+            "final generation prompt must still open <think>: {prompt}"
+        );
+
+        // `find_last_user_index` ignores tool-result-only merged user turns (chat_template.jinja:172).
+        let merged = merge_tool_messages(messages).expect("merge");
+        assert_eq!(find_last_user_index(&merged), 1);
+    }
 }

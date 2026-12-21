@@ -423,6 +423,9 @@ impl Qwen3AttentionLayer {
     /// `rope_forward_strided_b3`. Otherwise the original per-token loop
     /// runs (1 launch per token).
     pub(super) fn ms_phase_rope(&self, c: &MultiSeqCtx<'_>, meta: AttnMetadataDev) -> Result<()> {
+        if self.rope_theta_override == Some(0.0) {
+            return Ok(());
+        }
         let MultiSeqCtx {
             fwd,
             n,
@@ -1693,6 +1696,205 @@ impl Qwen3AttentionLayer {
                             stream,
                         )?;
                     }
+                }
+            }
+        }
+
+        if let Some(ref gate_w) = self.attn_gate_proj {
+            // Separate attention output gate (Muse Glimmer `self_attn.gate_proj`):
+            // reuse dead `qkv_buf` (`n * per_seq_qkv >= n * q_dim * 2` bytes) as
+            // gate scratch, projecting `c.normed [n, h] -> [n, q_dim]` with pure
+            // CUDA-graph-safe kernels, then `attn_out *= sigmoid(gate_scratch)`.
+            match gate_w {
+                crate::weight_map::QuantWeight::Nvfp4(nw) => {
+                    if n == 1 {
+                        ops::w4a16_decode_gemv(
+                            fwd.gpu,
+                            self.w4a16_gemv_k,
+                            self.w4a16_gemv_sw_k,
+                            self.gemv_sw,
+                            c.normed,
+                            nw,
+                            qkv_buf,
+                            q_dim,
+                            c.h as u32,
+                            stream,
+                        )?;
+                    } else if n >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M as usize
+                        && ops::try_cublaslt_nvfp4_multiseq_single(
+                            fwd.gpu,
+                            c.normed,
+                            nw,
+                            qkv_buf,
+                            n as u32,
+                            q_dim,
+                            c.h as u32,
+                            q_dim,
+                            fwd.graph_capture,
+                            "attn_gate_proj_multi_seq",
+                            stream,
+                        )?
+                    {
+                        // Dispatched via cuBLASLt NVFP4 Tensor Cores (single weight read at M >= 24).
+                    } else if let Some(ref gt) = self.attn_gate_proj_nvfp4_t {
+                        let gate_splits = crate::layers::attn_qkv_splitk();
+                        let gate_ws = if n <= 32
+                            && gate_splits > 0
+                            && self.w4a16_gemm_t_m32_n64_splitk_k.0 != 0
+                            && self.reduce_splitk_k.0 != 0
+                        {
+                            *self.qkv_splitk_workspace.lock().map_err(|_| {
+                                anyhow::anyhow!("qkv_splitk_workspace lock poisoned")
+                            })?
+                        } else {
+                            None
+                        };
+                        if let Some(ws) = gate_ws {
+                            ops::w4a16_gemm_n64_m32_splitk(
+                                fwd.gpu,
+                                self.w4a16_gemm_t_m32_n64_splitk_k,
+                                self.reduce_splitk_k,
+                                c.normed,
+                                gt,
+                                qkv_buf,
+                                ws,
+                                n as u32,
+                                q_dim,
+                                c.h as u32,
+                                q_dim,
+                                gate_splits,
+                                stream,
+                            )?;
+                        } else if n <= 32 && self.w4a16_gemm_t_m32_n64_k.0 != 0 {
+                            ops::w4a16_gemm_n64_m32(
+                                fwd.gpu,
+                                self.w4a16_gemm_t_m32_n64_k,
+                                c.normed,
+                                gt,
+                                qkv_buf,
+                                n as u32,
+                                q_dim,
+                                c.h as u32,
+                                stream,
+                            )?;
+                        } else if self.w4a16_gemm_t_m16_k.0 != 0 && q_dim.is_multiple_of(128) {
+                            ops::w4a16_gemm_n128_m16(
+                                fwd.gpu,
+                                self.w4a16_gemm_t_m16_k,
+                                c.normed,
+                                gt,
+                                qkv_buf,
+                                n as u32,
+                                q_dim,
+                                c.h as u32,
+                                stream,
+                            )?;
+                        } else {
+                            ops::w4a16_gemm(
+                                fwd.gpu,
+                                self.w4a16_gemm_k,
+                                c.normed,
+                                nw,
+                                qkv_buf,
+                                n as u32,
+                                q_dim,
+                                c.h as u32,
+                                stream,
+                            )?;
+                        }
+                    } else {
+                        ops::w4a16_gemm(
+                            fwd.gpu,
+                            self.w4a16_gemm_k,
+                            c.normed,
+                            nw,
+                            qkv_buf,
+                            n as u32,
+                            q_dim,
+                            c.h as u32,
+                            stream,
+                        )?;
+                    }
+                }
+                crate::weight_map::QuantWeight::Fp8(fw) => {
+                    if n == 1 {
+                        ops::w8a16_gemv(
+                            fwd.gpu,
+                            self.w8a16_gemv_k,
+                            c.normed,
+                            fw.weight,
+                            fw.row_scale,
+                            qkv_buf,
+                            q_dim,
+                            c.h as u32,
+                            stream,
+                        )?;
+                    } else {
+                        ops::w8a16_gemm(
+                            fwd.gpu,
+                            self.w8a16_gemm_k,
+                            c.normed,
+                            fw.weight,
+                            fw.row_scale,
+                            qkv_buf,
+                            n as u32,
+                            q_dim,
+                            c.h as u32,
+                            stream,
+                        )?;
+                    }
+                }
+                crate::weight_map::QuantWeight::Dense(dw) => {
+                    if n == 1 {
+                        ops::dense_gemv(
+                            fwd.gpu,
+                            self.dense_gemv_k,
+                            c.normed,
+                            dw,
+                            qkv_buf,
+                            q_dim,
+                            c.h as u32,
+                            stream,
+                        )?;
+                    } else {
+                        ops::dense_gemm_attn_prefill(
+                            fwd.gpu,
+                            self.dense_gemm_k,
+                            c.normed,
+                            dw,
+                            qkv_buf,
+                            n as u32,
+                            q_dim,
+                            c.h as u32,
+                            stream,
+                        )?;
+                    }
+                }
+            }
+            if n > 1 && self.sigmoid_gate_mul_batched_k.0 != 0 {
+                ops::sigmoid_gate_mul_batched(
+                    fwd.gpu,
+                    self.sigmoid_gate_mul_batched_k,
+                    attn_out,
+                    qkv_buf,
+                    attn_out,
+                    q_dim,
+                    q_dim,
+                    n as u32,
+                    stream,
+                )?;
+            } else {
+                for i in 0..n {
+                    let row_off = i * q_dim as usize * bf16;
+                    ops::sigmoid_gate_mul(
+                        fwd.gpu,
+                        self.sigmoid_gate_mul_k,
+                        attn_out.offset(row_off),
+                        qkv_buf.offset(row_off),
+                        attn_out.offset(row_off),
+                        q_dim,
+                        stream,
+                    )?;
                 }
             }
         }

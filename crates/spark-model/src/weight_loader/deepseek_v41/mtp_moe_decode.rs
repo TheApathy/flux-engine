@@ -30,8 +30,9 @@ use spark_runtime::weights::{WeightDtype, WeightStore};
 use super::device_allocs::{DeviceAllocs, SharedGpu};
 use super::fq15_moe::{
     ApexVpGains, FQ15_TERNARY_MODULE, QTIPA_FLAG_HAD_1024_256, QTIPA_FLAG_HAS_SUH,
-    QTIPA_FLAG_HAS_SVH, QTIPA_FLAG_VP_BAKED, SharedQtipLut, drop_page_cache, load_shared_qtip_lut,
-    qtipa_header_bytes, read_qtipa_header_for_experts, scale_apex_expert_rscales, upload_bytes,
+    QTIPA_FLAG_HAS_SVH, QTIPA_FLAG_VP_BAKED, QtipaLayout, SharedQtipLut, drop_page_cache,
+    load_shared_qtip_lut, qtipa_header_bytes, read_qtipa_header_for_experts, resolve_qtip_lut_path,
+    scale_apex_expert_rscales, upload_bytes,
 };
 use super::fwd::V41RoutedMoe;
 use super::mtp::{DsparkWeights, Fp4Linear};
@@ -53,9 +54,10 @@ pub fn mtp_q2_enabled() -> bool {
 pub const MTP_MODULE: &str = "mtp_moe_decode";
 pub const MTP_EXPERTS: usize = 128;
 pub const MTP_TOP_K: usize = 3;
-/// Maximum rows supported in a single MTP MoE pass (covers batched DSpark drafting: `C <= 6`,
-/// `C * B <= 30 <= 32`). Legacy FP4/Q2 strips above `MTP_LEGACY_MAX_T = 8`.
-pub const MTP_MAX_T: usize = 32;
+/// Max token rows supported in a single DSpark drafter pass (`MAX_BATCH_DSPARK * B = 16 * 5 = 80`).
+pub const MTP_MAX_T: usize = 80;
+/// Matches `MTP_MAXT = 32` in `mtp_moe_decode.cu` (`block = [32 * t, 1, 1] <= 1024`).
+const MTP_ROUTE_MAX_T: usize = 32;
 const MTP_LEGACY_MAX_T: usize = 8;
 /// Layer id of draft block 0 (`fwd::block` is called with 40 + k).
 pub const MTP_LAYER0: usize = 40;
@@ -95,6 +97,7 @@ struct LegacyFp4State {
 }
 
 struct MtpApexBlock {
+    layout: QtipaLayout,
     flags: u32,
     expert_ptrs: DevicePtr,
     meta_dev: DevicePtr,
@@ -102,9 +105,22 @@ struct MtpApexBlock {
     svh_dev: DevicePtr,
 }
 
+#[derive(Clone, Copy)]
+struct MtpApexV2Kernels {
+    gate_up_d1: KernelHandle,
+    down_picks_d1: KernelHandle,
+    gate_up_d4: KernelHandle,
+    down_d4: KernelHandle,
+    tc16_verify_gate_up: KernelHandle,
+    tc16_verify_down: KernelHandle,
+    tc16_gate_up: KernelHandle,
+    tc16_down: KernelHandle,
+}
+
 struct MtpApexState {
     _shared_lut: Arc<SharedQtipLut>,
     lut4096_dev: DevicePtr,
+    lut4096_bf16_dev: DevicePtr,
     fwht1024_bf16: KernelHandle,
     fwht128_bf16: KernelHandle,
     fwht256_f32: KernelHandle,
@@ -116,6 +132,7 @@ struct MtpApexState {
     down_v2_verify: KernelHandle,
     tc16_verify_gate_up: KernelHandle,
     tc16_verify_down: KernelHandle,
+    v2_plane: Option<MtpApexV2Kernels>,
     sum_down_f32: KernelHandle,
     blocks: Vec<MtpApexBlock>,
     /// `[MTP_MAX_T, HIDDEN]` FP32 rotated input buffer.
@@ -182,14 +199,9 @@ fn resolve_mtp_shared_lut(
     if let Some(lut) = shared_lut {
         return Ok(lut);
     }
-    let local = mtp_apex_dir.join("qtip_lut256_f16.bin");
-    let lut_path = if local.is_file() {
-        local
-    } else if let Some(parent) = mtp_apex_dir.parent() {
-        parent.join("qtip_lut256_f16.bin")
-    } else {
-        local
-    };
+    let lut_path = resolve_qtip_lut_path(mtp_apex_dir)
+        .or_else(|| mtp_apex_dir.parent().and_then(resolve_qtip_lut_path))
+        .unwrap_or_else(|| mtp_apex_dir.join("qtip_lut256_f16.bin"));
     load_shared_qtip_lut(shared, &lut_path)
 }
 
@@ -312,6 +324,7 @@ impl MtpMoeDecode {
         let gpu: &dyn GpuBackend = shared.as_ref();
         let lut = resolve_mtp_shared_lut(shared, apex_dir, shared_lut)?;
         let lut4096_dev = lut.lut4096_dev;
+        let lut4096_bf16_dev = lut.lut4096_bf16_dev;
 
         let fwht1024_bf16 = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_fwht1024_bf16_to_f32_sm121")?;
         let fwht128_bf16 = gpu.kernel(FQ15_TERNARY_MODULE, "fq15_fwht128_bf16_batched_sm121")?;
@@ -337,9 +350,13 @@ impl MtpMoeDecode {
         let hdr_bytes = qtipa_header_bytes(MTP_EXPERTS) as u64;
         let mut blocks = Vec::with_capacity(w.blocks.len());
         let mut total_bytes = 0usize;
+        let mut any_v2 = false;
         for b in &w.blocks {
             let block_path = apex_dir.join(format!("mtp-{}.qtipa", b.k));
             let hdr = read_qtipa_header_for_experts(&block_path, MTP_EXPERTS, HIDDEN, INTER)?;
+            if hdr.layout == QtipaLayout::PlaneU64V2 {
+                any_v2 = true;
+            }
             let file = File::open(&block_path)
                 .with_context(|| format!("opening {}", block_path.display()))?;
 
@@ -393,6 +410,7 @@ impl MtpMoeDecode {
             let meta_dev = upload_bytes(allocs, gpu, &m_bytes)?;
 
             blocks.push(MtpApexBlock {
+                layout: hdr.layout,
                 flags: hdr.flags,
                 expert_ptrs,
                 meta_dev,
@@ -400,6 +418,29 @@ impl MtpMoeDecode {
                 svh_dev,
             });
         }
+
+        let v2_plane = if any_v2 {
+            Some(MtpApexV2Kernels {
+                gate_up_d1: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex2_gate_up_d1_sm121")?,
+                down_picks_d1: gpu
+                    .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex2_down_picks_d1_sm121")?,
+                gate_up_d4: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex2_gate_up_d4_sm121")?,
+                down_d4: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex2_down_d4_sm121")?,
+                tc16_verify_gate_up: gpu.kernel(
+                    FQ15_TERNARY_MODULE,
+                    "fq15_qtip_apex2_tc16_verify_gate_up_sm121",
+                )?,
+                tc16_verify_down: gpu.kernel(
+                    FQ15_TERNARY_MODULE,
+                    "fq15_qtip_apex2_tc16_verify_down_sm121",
+                )?,
+                tc16_gate_up: gpu
+                    .kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex2_tc16_gate_up_sm121")?,
+                tc16_down: gpu.kernel(FQ15_TERNARY_MODULE, "fq15_qtip_apex2_tc16_down_sm121")?,
+            })
+        } else {
+            None
+        };
 
         tracing::info!(
             "dsv41: loaded {} DSpark MTP blocks ({} experts) from QTIP-APEX ({:.2} GiB, 0 FP4 boot spike)",
@@ -418,6 +459,7 @@ impl MtpMoeDecode {
         Ok(MtpApexState {
             _shared_lut: lut,
             lut4096_dev,
+            lut4096_bf16_dev,
             fwht1024_bf16,
             fwht128_bf16,
             fwht256_f32,
@@ -429,6 +471,7 @@ impl MtpMoeDecode {
             down_v2_verify,
             tc16_verify_gate_up,
             tc16_verify_down,
+            v2_plane,
             sum_down_f32,
             blocks,
             x_rot_dev: zalloc(MTP_MAX_T * HIDDEN * 4)?,
@@ -595,12 +638,17 @@ impl MtpMoeDecode {
             .get(blk)
             .with_context(|| format!("DSpark MoE: no block {blk}"))?;
         let gpu = self.gpu.as_ref();
-        // Legacy FP4/Q2 groups cap at `MTP_LEGACY_MAX_T = 8` rows per expert (`MTP_MAXR = 8`), so
-        // strip-mine larger batched drafts in lossless `<= 8`-row chunks.
-        if matches!(&self.backend, MtpMoeBackend::Fp4OrQ2(_)) && t > MTP_LEGACY_MAX_T {
+        // Strip-mine larger batched drafts to fit kernel limits losslessly:
+        // - Legacy FP4/Q2 groups cap at `MTP_LEGACY_MAX_T = 8` rows per expert (`MTP_MAXR = 8`).
+        // - `dsv41_mtp_route` uses `block = [32 * t, 1, 1]` and `MTP_MAXT = 32` (`<= 1024` threads).
+        let max_chunk = match &self.backend {
+            MtpMoeBackend::Fp4OrQ2(_) => MTP_LEGACY_MAX_T,
+            MtpMoeBackend::QtipApex(_) => MTP_ROUTE_MAX_T,
+        };
+        if t > max_chunk {
             let mut row = 0;
             while row < t {
-                let chunk = (t - row).min(MTP_LEGACY_MAX_T);
+                let chunk = (t - row).min(max_chunk);
                 self.forward_block(
                     blk,
                     y.offset(row * HIDDEN * 2),
@@ -721,6 +769,186 @@ impl MtpMoeDecode {
                             .launch(stream)
                     }
                 };
+
+                if ab.layout == QtipaLayout::PlaneU64V2 {
+                    let v2 = apex
+                        .v2_plane
+                        .as_ref()
+                        .context("missing MTP QtipApexV2Kernels for QTIPA002 block")?;
+                    if t == 1 {
+                        const D1_SMEM: u32 = 16_384 + 256;
+                        KernelLaunch::new(gpu, v2.gate_up_d1)
+                            .grid([(INTER as u32).div_ceil(128), n_picks as u32, 1])
+                            .block([128, 1, 1])
+                            .shared_mem(D1_SMEM)
+                            .arg_ptr(apex.lut4096_dev)
+                            .arg_ptr(ab.expert_ptrs)
+                            .arg_ptr(ab.meta_dev)
+                            .arg_ptr(self.sel)
+                            .arg_ptr(self.row_w)
+                            .arg_ptr(apex.x_rot_dev)
+                            .arg_ptr(apex.h_buf_dev)
+                            .arg_i32(t as i32)
+                            .arg_i32(MTP_TOP_K as i32)
+                            .arg_i32(HIDDEN as i32)
+                            .arg_i32(INTER as i32)
+                            .arg_f32(self.limit)
+                            .arg_i32(0)
+                            .launch(stream)?;
+                        launch_inter_fwht()?;
+                        KernelLaunch::new(gpu, v2.down_picks_d1)
+                            .grid([(HIDDEN as u32).div_ceil(128), n_picks as u32, 1])
+                            .block([128, 1, 1])
+                            .shared_mem(D1_SMEM)
+                            .arg_ptr(apex.lut4096_dev)
+                            .arg_ptr(ab.expert_ptrs)
+                            .arg_ptr(ab.meta_dev)
+                            .arg_ptr(self.sel)
+                            .arg_ptr(apex.h_buf_dev)
+                            .arg_ptr(self.down)
+                            .arg_i32(t as i32)
+                            .arg_i32(MTP_TOP_K as i32)
+                            .arg_i32(HIDDEN as i32)
+                            .arg_i32(INTER as i32)
+                            .arg_i32(0)
+                            .launch(stream)?;
+                        return KernelLaunch::new(gpu, apex.sum_down_f32)
+                            .grid([(HIDDEN as u32).div_ceil(256), t as u32, 1])
+                            .block([256, 1, 1])
+                            .arg_ptr(self.down)
+                            .arg_ptr(out)
+                            .arg_i32(t as i32)
+                            .arg_i32(MTP_TOP_K as i32)
+                            .arg_i32(HIDDEN as i32)
+                            .launch(stream);
+                    } else {
+                        let max_tiles = (n_picks.min(MTP_EXPERTS) + (n_picks / 16)) as u32;
+                        const D4_SMEM: u32 = 16_384 + 4 * 64 * 4;
+                        const TC16_GU_SMEM: u32 = 16_384 + (16 + 256) * 40 * 2;
+                        const TC16_DN_SMEM: u32 = 16_384 + (16 + 128) * 40 * 2;
+                        KernelLaunch::new(gpu, apex.build_tiles_16)
+                            .grid([1, 1, 1])
+                            .block([384, 1, 1])
+                            .arg_ptr(self.sel)
+                            .arg_ptr(apex.sorted_picks_dev)
+                            .arg_ptr(apex.tc_tiles_dev)
+                            .arg_i32(n_picks as i32)
+                            .launch(stream)?;
+                        if t <= 16 {
+                            KernelLaunch::new(gpu, v2.gate_up_d4)
+                                .grid([(INTER as u32).div_ceil(256), max_tiles, 1])
+                                .block([256, 1, 1])
+                                .shared_mem(D4_SMEM)
+                                .arg_ptr(apex.lut4096_dev)
+                                .arg_ptr(ab.expert_ptrs)
+                                .arg_ptr(ab.meta_dev)
+                                .arg_ptr(apex.sorted_picks_dev)
+                                .arg_ptr(apex.tc_tiles_dev)
+                                .arg_ptr(self.row_w)
+                                .arg_ptr(apex.x_rot_dev)
+                                .arg_ptr(apex.h_buf_dev)
+                                .arg_i32(MTP_TOP_K as i32)
+                                .arg_i32(HIDDEN as i32)
+                                .arg_i32(INTER as i32)
+                                .arg_f32(self.limit)
+                                .launch(stream)?;
+                            if t >= 5 {
+                                KernelLaunch::new(gpu, v2.tc16_verify_gate_up)
+                                    .grid([(INTER as u32).div_ceil(128), max_tiles, 1])
+                                    .block([256, 1, 1])
+                                    .shared_mem(TC16_GU_SMEM)
+                                    .arg_ptr(apex.lut4096_bf16_dev)
+                                    .arg_ptr(ab.expert_ptrs)
+                                    .arg_ptr(ab.meta_dev)
+                                    .arg_ptr(apex.sorted_picks_dev)
+                                    .arg_ptr(apex.tc_tiles_dev)
+                                    .arg_ptr(self.row_w)
+                                    .arg_ptr(apex.x_rot_dev)
+                                    .arg_ptr(apex.h_buf_dev)
+                                    .arg_i32(MTP_TOP_K as i32)
+                                    .arg_i32(HIDDEN as i32)
+                                    .arg_i32(INTER as i32)
+                                    .arg_f32(self.limit)
+                                    .launch(stream)?;
+                            }
+                        } else {
+                            KernelLaunch::new(gpu, v2.tc16_gate_up)
+                                .grid([(INTER as u32).div_ceil(128), max_tiles, 1])
+                                .block([256, 1, 1])
+                                .shared_mem(TC16_GU_SMEM)
+                                .arg_ptr(apex.lut4096_bf16_dev)
+                                .arg_ptr(ab.expert_ptrs)
+                                .arg_ptr(ab.meta_dev)
+                                .arg_ptr(apex.sorted_picks_dev)
+                                .arg_ptr(apex.tc_tiles_dev)
+                                .arg_ptr(self.row_w)
+                                .arg_ptr(apex.x_rot_dev)
+                                .arg_ptr(apex.h_buf_dev)
+                                .arg_i32(MTP_TOP_K as i32)
+                                .arg_i32(HIDDEN as i32)
+                                .arg_i32(INTER as i32)
+                                .arg_f32(self.limit)
+                                .launch(stream)?;
+                        }
+                        launch_inter_fwht()?;
+                        if t <= 16 {
+                            KernelLaunch::new(gpu, v2.down_d4)
+                                .grid([(HIDDEN as u32).div_ceil(256), max_tiles, 1])
+                                .block([256, 1, 1])
+                                .shared_mem(D4_SMEM)
+                                .arg_ptr(apex.lut4096_dev)
+                                .arg_ptr(ab.expert_ptrs)
+                                .arg_ptr(ab.meta_dev)
+                                .arg_ptr(apex.sorted_picks_dev)
+                                .arg_ptr(apex.tc_tiles_dev)
+                                .arg_ptr(apex.h_buf_dev)
+                                .arg_ptr(self.down)
+                                .arg_i32(HIDDEN as i32)
+                                .arg_i32(INTER as i32)
+                                .launch(stream)?;
+                            if t >= 5 {
+                                KernelLaunch::new(gpu, v2.tc16_verify_down)
+                                    .grid([(HIDDEN as u32).div_ceil(128), max_tiles, 1])
+                                    .block([256, 1, 1])
+                                    .shared_mem(TC16_DN_SMEM)
+                                    .arg_ptr(apex.lut4096_bf16_dev)
+                                    .arg_ptr(ab.expert_ptrs)
+                                    .arg_ptr(ab.meta_dev)
+                                    .arg_ptr(apex.sorted_picks_dev)
+                                    .arg_ptr(apex.tc_tiles_dev)
+                                    .arg_ptr(apex.h_buf_dev)
+                                    .arg_ptr(self.down)
+                                    .arg_i32(HIDDEN as i32)
+                                    .arg_i32(INTER as i32)
+                                    .launch(stream)?;
+                            }
+                        } else {
+                            KernelLaunch::new(gpu, v2.tc16_down)
+                                .grid([(HIDDEN as u32).div_ceil(128), max_tiles, 1])
+                                .block([256, 1, 1])
+                                .shared_mem(TC16_DN_SMEM)
+                                .arg_ptr(apex.lut4096_bf16_dev)
+                                .arg_ptr(ab.expert_ptrs)
+                                .arg_ptr(ab.meta_dev)
+                                .arg_ptr(apex.sorted_picks_dev)
+                                .arg_ptr(apex.tc_tiles_dev)
+                                .arg_ptr(apex.h_buf_dev)
+                                .arg_ptr(self.down)
+                                .arg_i32(HIDDEN as i32)
+                                .arg_i32(INTER as i32)
+                                .launch(stream)?;
+                        }
+                        return KernelLaunch::new(gpu, apex.sum_down_f32)
+                            .grid([(HIDDEN as u32).div_ceil(256), t as u32, 1])
+                            .block([256, 1, 1])
+                            .arg_ptr(self.down)
+                            .arg_ptr(out)
+                            .arg_i32(t as i32)
+                            .arg_i32(MTP_TOP_K as i32)
+                            .arg_i32(HIDDEN as i32)
+                            .launch(stream);
+                    }
+                }
 
                 if t == 1 {
                     let hidden_smem = ((HIDDEN >> 1).div_ceil(256) * 256 * 4) as u32;

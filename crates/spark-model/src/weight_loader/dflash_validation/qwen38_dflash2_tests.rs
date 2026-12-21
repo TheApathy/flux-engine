@@ -54,6 +54,8 @@ pub(super) fn official_config() -> DflashConfig {
             selector_rank: 256,
             selector_top_k: 16,
             selector_vocab_size: None,
+            output_multiplier: None,
+            final_logit_softcapping: None,
             unknown_fields: Default::default(),
         }),
         layer_types: Some(vec!["sliding_attention".into(); 5]),
@@ -62,6 +64,7 @@ pub(super) fn official_config() -> DflashConfig {
         rms_norm_eps: Some(1e-6),
         hidden_act: Some("silu".into()),
         rope_theta: 10_000_000.0,
+        rope_theta_explicit: true,
         rope_scaling: Some(DflashRopeScaling {
             rope_type: Some("default".into()),
             factor: None,

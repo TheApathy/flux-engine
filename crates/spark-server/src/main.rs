@@ -55,6 +55,7 @@ pub mod metrics;
 mod model_download;
 mod model_resolver;
 mod moe_quality;
+pub mod muse_glimmer;
 mod ngram;
 mod observation_mask;
 mod openai;
@@ -176,18 +177,28 @@ fn main() -> Result<()> {
     sync_dflash_lookup_controls();
     // Parse CLI before starting the Tokio runtime so process-wide env setup
     // (`--profile`, FlashInfer non-aarch64 gate bypass) runs while single-threaded.
-    let entry = EntryCli::parse();
-    if let EntryCommand::Serve(ref args) = entry.command {
-        if args.profile {
+    let mut entry = EntryCli::parse();
+    // Control subcommands do not initialize CUDA or require a Tokio runtime;
+    // dispatching here keeps `flux-cli switch` single-threaded before any POSIX `exec`.
+    match entry.command {
+        EntryCommand::Models(args) => return main_modules::switch_cmd::run_models(args),
+        EntryCommand::Switch(args) => return main_modules::switch_cmd::run_switch(args),
+        EntryCommand::Offload(args) => return main_modules::switch_cmd::run_offload(args),
+        EntryCommand::Serve(ref mut args) => {
+            if args.profile {
+                // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
+                unsafe {
+                    std::env::set_var("ATLAS_PROFILE", "1");
+                }
+            }
             // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
             unsafe {
-                std::env::set_var("ATLAS_PROFILE", "1");
+                main_modules::flashinfer_artifact::disable_on_unsupported_arch();
             }
+            main_modules::auto_profile::apply_pre_tokio_auto_profile(args)
+                .map_err(anyhow::Error::msg)?;
         }
-        // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
-        unsafe {
-            main_modules::flashinfer_artifact::disable_on_unsupported_arch();
-        }
+        EntryCommand::DisplayCarveout(_) | EntryCommand::Doctor(_) | EntryCommand::Bench(_) => {}
     }
     run_application(entry)
 }
@@ -208,6 +219,9 @@ async fn run_application(entry: EntryCli) -> Result<()> {
         }
         EntryCommand::Doctor(args) => return main_modules::doctor::run(args),
         EntryCommand::Bench(args) => return main_modules::bench_cmd::run(args),
+        EntryCommand::Models(_) | EntryCommand::Switch(_) | EntryCommand::Offload(_) => {
+            unreachable!("model control subcommands are dispatched before Tokio startup")
+        }
         EntryCommand::Serve(args) => Cli {
             command: Command::Serve(args),
         },

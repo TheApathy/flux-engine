@@ -32,6 +32,19 @@ fn qwen4_reasoning_effort(effort: &str) -> Option<&'static str> {
     }
 }
 
+/// Normalize OpenAI-style effort names to Muse Glimmer's checkpoint vocabulary
+/// (`low | medium | high | xhigh`). Unknown values return `None` so the template
+/// falls back to its own default instead of raising.
+fn muse_glimmer_reasoning_effort(effort: &str) -> Option<&'static str> {
+    match effort {
+        "low" | "minimal" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        "xhigh" | "max" => Some("xhigh"),
+        _ => None,
+    }
+}
+
 fn has_native_qwen_xml_tool_template(model_type: &str, template: &str) -> bool {
     model_type == "qwen4_exp"
         && template.contains("<tool_call>")
@@ -80,6 +93,8 @@ impl ChatTokenizer {
         );
         let qwen4_reasoning_effort =
             super::jinja_helpers::has_qwen4_reasoning_effort_contract(&chat_template);
+        let muse_glimmer_reasoning_effort =
+            super::jinja_helpers::has_muse_glimmer_reasoning_effort_contract(&chat_template);
         let jinja_env = super::jinja_helpers::build_jinja_env(&chat_template)?;
 
         // Load OpenAI-variant template if it exists (jinja-templates/openai/{model_type}.jinja).
@@ -119,6 +134,7 @@ impl ChatTokenizer {
             openai_jinja_env,
             qwen38_reasoning_effort,
             qwen4_reasoning_effort,
+            muse_glimmer_reasoning_effort,
             native_qwen_xml_tools,
             bos_token,
             eos_token,
@@ -252,7 +268,22 @@ impl ChatTokenizer {
         self.qwen38_reasoning_effort || self.qwen4_reasoning_effort
     }
 
-    fn resolve_reasoning_effort(
+    /// Whether the loaded chat template follows Muse Glimmer's native
+    /// `reasoning_effort` (`low | medium | high | xhigh`) and multi-channel
+    /// `<|start|>assistant to=...<|message|>` contract.
+    pub fn is_muse_glimmer_template(&self) -> bool {
+        self.muse_glimmer_reasoning_effort
+    }
+
+    /// Whether the loaded chat template natively renders `reasoning_effort`
+    /// into the prompt (Qwen3.8, Qwen4, or Muse Glimmer).
+    pub fn renders_native_reasoning_effort(&self) -> bool {
+        self.qwen38_reasoning_effort
+            || self.qwen4_reasoning_effort
+            || self.muse_glimmer_reasoning_effort
+    }
+
+    pub(super) fn resolve_reasoning_effort(
         &self,
         enable_thinking: bool,
         requested_reasoning_effort: Option<&str>,
@@ -270,6 +301,19 @@ impl ChatTokenizer {
                     match std::env::var("ATLAS_REASONING_EFFORT") {
                         Ok(v) if !v.is_empty() => qwen4_reasoning_effort(&v)
                             .filter(|&e| e != "off")
+                            .map(minijinja::Value::from)
+                            .unwrap_or(minijinja::Value::UNDEFINED),
+                        _ => minijinja::Value::UNDEFINED,
+                    }
+                }
+            } else if self.muse_glimmer_reasoning_effort {
+                if let Some(effort) = requested_reasoning_effort {
+                    muse_glimmer_reasoning_effort(effort)
+                        .map(minijinja::Value::from)
+                        .unwrap_or(minijinja::Value::UNDEFINED)
+                } else {
+                    match std::env::var("ATLAS_REASONING_EFFORT") {
+                        Ok(v) if !v.is_empty() => muse_glimmer_reasoning_effort(&v)
                             .map(minijinja::Value::from)
                             .unwrap_or(minijinja::Value::UNDEFINED),
                         _ => minijinja::Value::UNDEFINED,
@@ -305,6 +349,10 @@ impl ChatTokenizer {
             // Qwen4 validates `reasoning_effort not in ('xhigh', 'high', 'low', 'off')`
             // even when `enable_thinking == false`, so `"none"` would raise.
             "off".into()
+        } else if self.muse_glimmer_reasoning_effort {
+            // Muse Glimmer's template accepts only `low | medium | high | xhigh`
+            // and raises on `"none"` or `"off"`.
+            "low".into()
         } else {
             "none".into()
         }
@@ -352,6 +400,30 @@ impl ChatTokenizer {
         disable_tool_steering: bool,
         requested_reasoning_effort: Option<&str>,
         preserve_thinking: Option<bool>,
+    ) -> Result<Vec<u32>> {
+        self.apply_chat_template_jinja_with_response_format(
+            messages,
+            tools,
+            enable_thinking,
+            disable_tool_steering,
+            requested_reasoning_effort,
+            preserve_thinking,
+            None,
+        )
+    }
+
+    /// Render with full template options including optional `response_format`
+    /// (consumed natively by Muse Glimmer's `chat_template.jinja`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_chat_template_jinja_with_response_format(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: bool,
+        disable_tool_steering: bool,
+        requested_reasoning_effort: Option<&str>,
+        preserve_thinking: Option<bool>,
+        response_format: Option<&serde_json::Value>,
     ) -> Result<Vec<u32>> {
         let tmpl = self
             .jinja_env
@@ -403,6 +475,9 @@ impl ChatTokenizer {
         let preserve_thinking = preserve_thinking
             .map(minijinja::Value::from)
             .unwrap_or(minijinja::Value::UNDEFINED);
+        let response_format_val = response_format
+            .map(|rf| minijinja::Value::from(minijinja::value::Serde(rf)))
+            .unwrap_or(minijinja::Value::UNDEFINED);
         let ctx = minijinja::context! {
             messages => messages_val,
             tools => tools_val.unwrap_or(minijinja::Value::UNDEFINED),
@@ -414,12 +489,24 @@ impl ChatTokenizer {
             add_vision_id => false,
             bos_token => self.bos_token.as_str(),
             eos_token => self.eos_token.as_str(),
+            response_format => response_format_val,
         };
 
-        let rendered = tmpl.render(ctx).map_err(|e| {
+        let mut rendered = tmpl.render(ctx).map_err(|e| {
             tracing::error!("Jinja template error: {e:#}");
             anyhow::anyhow!("Failed to render Jinja chat template: {e}")
         })?;
+        // Muse Glimmer's template ends at bare `<|start|>assistant` with no
+        // `enable_thinking` flag. When thinking is disabled and no tools are
+        // declared, prefilling ` to=user<|message|>` steers generation directly
+        // into the user channel at token 0 with zero wasted `to=self` tokens.
+        if self.muse_glimmer_reasoning_effort
+            && !enable_thinking
+            && tools.is_none_or(|t| t.is_empty())
+            && rendered.ends_with("<|start|>assistant")
+        {
+            rendered.push_str(" to=user<|message|>");
+        }
 
         // Log the tail of short rendered templates at debug level (never INFO,
         // so raw user prompt text is not emitted to production logs).
@@ -517,6 +604,30 @@ impl ChatTokenizer {
         requested_reasoning_effort: Option<&str>,
         preserve_thinking: Option<bool>,
     ) -> Result<Vec<u32>> {
+        self.apply_chat_template_openai_with_response_format(
+            messages,
+            tools,
+            enable_thinking,
+            disable_tool_steering,
+            requested_reasoning_effort,
+            preserve_thinking,
+            None,
+        )
+    }
+
+    /// OpenAI-variant chat-template render with optional `response_format`
+    /// forwarded into the Jinja context.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_chat_template_openai_with_response_format(
+        &self,
+        messages: &[serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        enable_thinking: bool,
+        disable_tool_steering: bool,
+        requested_reasoning_effort: Option<&str>,
+        preserve_thinking: Option<bool>,
+        response_format: Option<&serde_json::Value>,
+    ) -> Result<Vec<u32>> {
         if let Some(ref env) = self.openai_jinja_env {
             let tmpl = env
                 .get_template("chat")
@@ -538,6 +649,9 @@ impl ChatTokenizer {
             let preserve_thinking = preserve_thinking
                 .map(minijinja::Value::from)
                 .unwrap_or(minijinja::Value::UNDEFINED);
+            let response_format_val = response_format
+                .map(|rf| minijinja::Value::from(minijinja::value::Serde(rf)))
+                .unwrap_or(minijinja::Value::UNDEFINED);
             let ctx = minijinja::context! {
                 messages => messages_val,
                 tools => tools_val.unwrap_or(minijinja::Value::UNDEFINED),
@@ -549,10 +663,18 @@ impl ChatTokenizer {
                 add_vision_id => false,
                 bos_token => self.bos_token.as_str(),
                 eos_token => self.eos_token.as_str(),
+                response_format => response_format_val,
             };
-            let rendered = tmpl
+            let mut rendered = tmpl
                 .render(ctx)
                 .map_err(|e| anyhow::anyhow!("Failed to render OpenAI Jinja template: {e}"))?;
+            if self.muse_glimmer_reasoning_effort
+                && !enable_thinking
+                && tools.is_none_or(|t| t.is_empty())
+                && rendered.ends_with("<|start|>assistant")
+            {
+                rendered.push_str(" to=user<|message|>");
+            }
             self.special_literals.encode(
                 &self.tokenizer,
                 &rendered,
@@ -561,13 +683,14 @@ impl ChatTokenizer {
                 &self.large_encode_gate,
             )
         } else {
-            self.apply_chat_template_jinja_with_options(
+            self.apply_chat_template_jinja_with_response_format(
                 messages,
                 tools,
                 enable_thinking,
                 disable_tool_steering,
                 requested_reasoning_effort,
                 preserve_thinking,
+                response_format,
             )
         }
     }

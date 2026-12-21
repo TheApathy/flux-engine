@@ -24,9 +24,30 @@ use super::{
 use crate::gpu::HostToDeviceCopy;
 
 const STAGING_BYTES: usize = 16 * 1024 * 1024;
-const TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+const MIN_TIMEOUT_SECS: u64 = 5;
+const MAX_TIMEOUT_SECS: u64 = 600;
 static POISONED: AtomicBool = AtomicBool::new(false);
 static COPY_GATE: Mutex<()> = Mutex::new(());
+
+fn timeout_duration_from_value(value: Option<&str>) -> Duration {
+    let secs = value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS))
+        .unwrap_or(DEFAULT_TIMEOUT_SECS);
+    Duration::from_secs(secs)
+}
+
+fn timeout_duration() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        timeout_duration_from_value(
+            std::env::var("ATLAS_BOUNDED_HOST_COPY_TIMEOUT_SECS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
 
 fn copy_guard() -> MutexGuard<'static, ()> {
     COPY_GATE
@@ -60,7 +81,7 @@ pub(super) fn enabled() -> bool {
             enabled_from_value(std::env::var("ATLAS_BOUNDED_HOST_COPY").ok().as_deref());
         if enabled {
             tracing::info!(
-                timeout_seconds = TIMEOUT.as_secs(),
+                timeout_seconds = timeout_duration().as_secs(),
                 "ENGAGED ATLAS_BOUNDED_HOST_COPY: pageable host transfers use bounded pinned staging"
             );
         }
@@ -137,7 +158,8 @@ fn drain_locked(stream: u64, what: &str) -> Result<()> {
         );
     }
 
-    let deadline = Instant::now() + TIMEOUT;
+    let timeout = timeout_duration();
+    let deadline = Instant::now() + timeout;
     let mut spins = 0u32;
     loop {
         let parked = wfet_marker.is_some_and(|marker| !super::wfet_sync::park_slice(marker));
@@ -160,7 +182,7 @@ fn drain_locked(stream: u64, what: &str) -> Result<()> {
                 if status == 600 {
                     bail!(
                         "{what}: stream {stream:#x} did not complete within {}s; event {event:#x} leaked, context poisoned",
-                        TIMEOUT.as_secs()
+                        timeout.as_secs()
                     );
                 }
                 bail!(
@@ -316,5 +338,56 @@ mod state_tests {
         assert!(!enabled_from_value(Some("0")));
         assert!(!enabled_from_value(Some("true")));
         assert!(enabled_from_value(Some("1")));
+    }
+
+    #[test]
+    fn timeout_duration_clamps_to_bounds_and_falls_back_on_invalid_values() {
+        // Absent or unparseable values fall back to DEFAULT_TIMEOUT_SECS (60s).
+        for raw in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("-1"),
+            Some("abc"),
+            Some("10.5"),
+        ] {
+            assert_eq!(
+                timeout_duration_from_value(raw),
+                Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+                "invalid/absent timeout {raw:?} must fall back to {DEFAULT_TIMEOUT_SECS}s"
+            );
+        }
+
+        // Values below MIN_TIMEOUT_SECS (5s) clamp up to 5s.
+        for low in ["0", "1", "4"] {
+            assert_eq!(
+                timeout_duration_from_value(Some(low)),
+                Duration::from_secs(MIN_TIMEOUT_SECS),
+                "low timeout {low:?} must clamp to {MIN_TIMEOUT_SECS}s"
+            );
+        }
+
+        // In-range values (including trimmed whitespace) pass through unchanged.
+        assert_eq!(
+            timeout_duration_from_value(Some("5")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            timeout_duration_from_value(Some(" 45 ")),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            timeout_duration_from_value(Some("600")),
+            Duration::from_secs(600)
+        );
+
+        // Values above MAX_TIMEOUT_SECS (600s) clamp down to 600s.
+        for high in ["601", "3600", "999999"] {
+            assert_eq!(
+                timeout_duration_from_value(Some(high)),
+                Duration::from_secs(MAX_TIMEOUT_SECS),
+                "high timeout {high:?} must clamp to {MAX_TIMEOUT_SECS}s"
+            );
+        }
     }
 }

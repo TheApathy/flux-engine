@@ -424,6 +424,7 @@ fn only_the_legacy_profiles_pin_an_identity() {
     assert_eq!(
         pinned,
         [
+            "muse-glimmer-1.5-30b/muse-glimmer-1.5-dflash2",
             "qwen3.8-27b/zlab-dflash2",
             "qwen3.8-flash-next/incoai-dflash2-b8",
             "qwen3.8-flash-next/native-dflash2",
@@ -1089,4 +1090,77 @@ fn released_incoai_flash_next_dflash2_config_and_81_tensor_store_admit_cleanly()
     wrong_heads.num_key_value_heads = 4;
     let wrong_claimants = native_flash_next::quorum_claimants(&wrong_heads);
     assert!(profile::resolve_claimed(&wrong_heads, &wrong_claimants).is_err());
+}
+
+#[test]
+fn muse_glimmer_15_dflash2_profile_accepts_omitted_root_rope_theta_only_when_nested_matches() {
+    let released_json = json!({
+        "architectures": ["DFlash2DraftModel"],
+        "model_type": "qwen3",
+        "hidden_size": 6656,
+        "intermediate_size": 19968,
+        "num_hidden_layers": 5,
+        "num_attention_heads": 32,
+        "num_key_value_heads": 8,
+        "head_dim": 128,
+        "rms_norm_eps": 1e-5,
+        "rope_parameters": {
+            "rope_theta": 500000.0,
+            "rope_type": "default"
+        },
+        "vocab_size": 202048,
+        "hidden_act": "silu",
+        "tie_word_embeddings": false,
+        "is_causal": false,
+        "num_target_layers": 52,
+        "sliding_window": 2048,
+        "layer_types": [
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention",
+            "sliding_attention"
+        ],
+        "dflash_config": {
+            "block_size": 16,
+            "mask_token_id": 201818,
+            "target_layer_ids": [1, 13, 25, 37, 49],
+            "conv_kernel_size": 2,
+            "conv_group_size": 16,
+            "selector_rank": 256,
+            "selector_top_k": 16
+        },
+        "quantization_config": {
+            "quant_method": "modelopt",
+            "quant_algo": "W4A16_NVFP4",
+            "group_size": 16
+        }
+    });
+    let config =
+        parse_dflash_config(&released_json.to_string()).expect("parse muse glimmer dflash2");
+    assert!(!config.rope_theta_explicit);
+    let sub = config.dflash_config.as_ref().expect("dflash_config");
+    assert_eq!(sub.output_multiplier, None);
+    assert_eq!(sub.final_logit_softcapping, None);
+    assert!(sub.unknown_fields.is_empty());
+    let profile = atlas_kernels::drafter_profiles()
+        .iter()
+        .find(|p| p.name == "muse-glimmer-1.5-dflash2")
+        .expect("muse-glimmer-1.5-dflash2 profile");
+    validate_identity(&config, profile).expect("omitted root rope_theta accepted");
+
+    let mut scaled_json = released_json.clone();
+    scaled_json["dflash_config"]["output_multiplier"] = json!(0.196_116_14);
+    scaled_json["dflash_config"]["final_logit_softcapping"] = json!(20.0);
+    let scaled = parse_dflash_config(&scaled_json.to_string()).expect("parse explicit logit scale");
+    let scaled_sub = scaled.dflash_config.as_ref().expect("dflash_config");
+    assert!((scaled_sub.output_multiplier.unwrap() - 0.196_116_14).abs() < 1e-6);
+    assert_eq!(scaled_sub.final_logit_softcapping, Some(20.0));
+    assert!(scaled_sub.unknown_fields.is_empty());
+
+    let mut bad_json = released_json;
+    bad_json["rope_theta"] = json!(10000.0);
+    let bad = parse_dflash_config(&bad_json.to_string()).expect("parse explicit bad theta");
+    assert!(bad.rope_theta_explicit);
+    assert!(validate_identity(&bad, profile).is_err());
 }

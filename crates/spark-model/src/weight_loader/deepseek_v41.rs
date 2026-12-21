@@ -84,6 +84,15 @@ pub fn v41_key(prefix: &str, suffix: &str) -> String {
     }
 }
 
+/// Whether `name` belongs to the DeepSeek-V4.1 vision tower, aligner, or special image
+/// embedding rows (`~925.6 MiB` total in UMA).
+#[must_use]
+pub fn is_vision_tensor(name: &str) -> bool {
+    name.starts_with("vision.")
+        || name.starts_with("aligner.")
+        || matches!(name, "image_start" | "image_newline" | "image_end")
+}
+
 fn skip_tensor_for_serving_inner(
     name: &str,
     dspark_on: bool,
@@ -93,10 +102,10 @@ fn skip_tensor_for_serving_inner(
     name.contains(".engram.embed.")
         || (name.starts_with("mtp.") && !dspark_on)
         || (skip_mtp_experts && is_mtp_routed_expert_tensor(name))
-        || (skip_vision && (name.starts_with("vision.") || name.starts_with("aligner.")))
+        || (skip_vision && is_vision_tensor(name))
 }
 
-/// Tensors the SERVING weight store must never load for DeepSeek-V4.1.
+/// Tensors the SERVING weight store must never load at startup for DeepSeek-V4.1.
 ///
 /// - `layers.{1,14}.engram.embed.*`: two ~95 GB tables. They cannot fit next to the expert
 ///   arena on a 119.7 GB box and are row-gathered from NVMe by the engram lane. Uploading them
@@ -104,8 +113,9 @@ fn skip_tensor_for_serving_inner(
 /// - `mtp.*`: the three DSpark drafter blocks (~7.9 GB incl. 7.2 GB of FP4 experts), loaded ONLY
 ///   when `ATLAS_DSV41_DSPARK=1` (see `mtp::DsparkWeights`), so the drafter costs nothing when
 ///   speculation is off.
-/// - `vision.*` / `aligner.*`: skipped when `ATLAS_DSV41_SKIP_VISION=1` (~1.95 GiB UMA saved for
-///   text-only single-Spark serving).
+/// - `vision.*` / `aligner.*` / `image_{start,newline,end}` (~925.6 MiB): skipped at startup by
+///   default (loaded lazily on the first multimodal image request in `V41ImageSplice`), unless
+///   `ATLAS_DSV41_VISION_EAGER=1` is set (or hard-disabled via `ATLAS_DSV41_SKIP_VISION=1`).
 #[must_use]
 pub fn skip_tensor_for_serving(name: &str) -> bool {
     skip_tensor_for_serving_with_mtp_apex(name, false)
@@ -118,7 +128,7 @@ pub fn skip_tensor_for_serving_with_mtp_apex(name: &str, skip_mtp_experts: bool)
     skip_tensor_for_serving_inner(
         name,
         dspark_enabled(),
-        skip_vision_enabled(),
+        skip_vision_enabled() || !vision_eager_enabled(),
         skip_mtp_experts,
     )
 }
@@ -158,9 +168,19 @@ pub fn dspark_enabled() -> bool {
     std::env::var("ATLAS_DSV41_DSPARK").as_deref() == Ok("1")
 }
 
-/// `ATLAS_DSV41_SKIP_VISION=1`: skip the V4.1 vision tower (~1.95 GiB UMA saved) for text-only serving.
+/// `ATLAS_DSV41_SKIP_VISION=1`: hard-disable the V4.1 vision tower (even lazy loading).
 pub fn skip_vision_enabled() -> bool {
     std::env::var("ATLAS_DSV41_SKIP_VISION").as_deref() == Ok("1")
+}
+
+/// `ATLAS_DSV41_VISION_EAGER=1`: preload `vision.*`, `aligner.*`, and `image_{start,newline,end}`
+/// into UMA at startup instead of loading them lazily on the first multimodal image request.
+pub const VISION_EAGER_ENV: &str = "ATLAS_DSV41_VISION_EAGER";
+
+/// Whether eager startup loading of the vision tower is explicitly requested.
+#[must_use]
+pub fn vision_eager_enabled() -> bool {
+    std::env::var(VISION_EAGER_ENV).as_deref() == Ok("1")
 }
 
 /// DeepSeek-V4.1-Flash-Next weight loader.
@@ -489,5 +509,23 @@ mod tests {
             "layers.0.attn.wq_a.weight",
             true
         ));
+    }
+
+    #[test]
+    fn vision_tensors_are_identified_and_skipped_when_lazy_or_disabled() {
+        for v in [
+            "vision.patch_embed.proj.weight",
+            "vision.blocks.0.attn.wqkv.weight",
+            "aligner.w1.weight",
+            "image_start",
+            "image_newline",
+            "image_end",
+        ] {
+            assert!(is_vision_tensor(v), "{v}");
+            assert!(skip_tensor_for_serving_inner(v, true, true, true), "{v}");
+            assert!(!skip_tensor_for_serving_inner(v, true, false, true), "{v}");
+        }
+        assert!(!is_vision_tensor("embed.weight"));
+        assert!(!is_vision_tensor("image_pad_unrelated"));
     }
 }

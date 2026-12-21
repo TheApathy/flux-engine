@@ -137,7 +137,9 @@ impl Qwen3AttentionLayer {
             }
         }
 
-        if !self.qwen4_yarn_inv_freq.is_null() {
+        if self.rope_theta_override == Some(0.0) {
+            // NoPE layer (e.g. Muse Glimmer global layers): skip RoPE entirely.
+        } else if !self.qwen4_yarn_inv_freq.is_null() {
             ops::rope_yarn_scaled(
                 ctx.gpu,
                 self.rope_yarn_scaled_k,
@@ -851,6 +853,8 @@ impl Qwen3AttentionLayer {
         if self.mla.is_some() {
             // MLA: RoPE already applied inside the MLA block (to rope portions only).
             // Skip the shared RoPE to avoid double-rotation.
+        } else if self.rope_theta_override == Some(0.0) {
+            // NoPE layer (e.g. Muse Glimmer global layers): skip RoPE entirely.
         } else if !self.qwen4_yarn_inv_freq.is_null() {
             ops::rope_yarn_scaled(
                 ctx.gpu,
@@ -1162,6 +1166,65 @@ impl Qwen3AttentionLayer {
                     stream,
                 )?;
             }
+        }
+
+        if let Some(ref gate_w) = self.attn_gate_proj {
+            // Separate attention output gate (Muse Glimmer): reuse dead `q_out` buffer
+            // (`nq * hd * 2` bytes) for `sigmoid(gate_proj(normed))` before `o_proj`.
+            match gate_w {
+                crate::weight_map::QuantWeight::Nvfp4(nw) => {
+                    ops::w4a16_decode_gemv(
+                        ctx.gpu,
+                        self.w4a16_gemv_k,
+                        self.w4a16_gemv_sw_k,
+                        self.gemv_sw,
+                        normed,
+                        nw,
+                        q_out,
+                        nq * hd,
+                        h,
+                        stream,
+                    )?;
+                }
+                crate::weight_map::QuantWeight::Fp8(fw) => {
+                    ops::w8a16_gemv(
+                        ctx.gpu,
+                        self.w8a16_gemv_k,
+                        normed,
+                        fw.weight,
+                        fw.row_scale,
+                        q_out,
+                        nq * hd,
+                        h,
+                        stream,
+                    )?;
+                }
+                crate::weight_map::QuantWeight::Dense(dw) => {
+                    anyhow::ensure!(
+                        !dw.weight.is_null(),
+                        "attn_gate_proj BF16 fallback weight was released"
+                    );
+                    ops::dense_gemv(
+                        ctx.gpu,
+                        self.dense_gemv_k,
+                        normed,
+                        dw,
+                        q_out,
+                        nq * hd,
+                        h,
+                        stream,
+                    )?;
+                }
+            }
+            ops::sigmoid_gate_mul(
+                ctx.gpu,
+                self.sigmoid_gate_mul_k,
+                attn_out,
+                q_out,
+                attn_out,
+                nq * hd,
+                stream,
+            )?;
         }
 
         let output = if defer_oproj {

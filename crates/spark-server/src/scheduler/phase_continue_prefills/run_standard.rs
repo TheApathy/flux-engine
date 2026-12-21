@@ -137,6 +137,8 @@ pub(super) fn run_standard_chunk_loop(
         && !use_mtp
         && !use_self_speculative
         && !use_ngram_speculative
+        && !model.has_internal_spec()
+        && model.supports_mixed_forward()
         // `mixed_forward` enters the generic multi-row layer paths, which do
         // not yet implement Qwen4/mHC PLE, highway, or active-QSA semantics.
         && model.hc_mult() == 0;

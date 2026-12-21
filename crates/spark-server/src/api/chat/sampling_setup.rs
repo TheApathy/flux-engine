@@ -148,6 +148,22 @@ pub(super) fn contract_decode_deadline(
         .flatten()
 }
 
+/// Resolve whether DeepSeek-V4.1 DSML tool-call XGrammar is enabled.
+///
+/// Defaults ON for DeepSeek-V4.1 (even when legacy `MODEL.toml` sets
+/// `disable_tool_grammar = true`) so function names, required properties, and
+/// non-string JSON parameter types are enforced with zero overhead inside
+/// `<think>`. Explicit `ATLAS_DSV41_TOOL_GRAMMAR=0|false|off` opts out cleanly.
+fn dsv41_tool_grammar_enabled_from_env(dsv41: bool, env_value: Option<&str>) -> bool {
+    if !dsv41 {
+        return false;
+    }
+    !matches!(
+        env_value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off")
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::result_large_err)]
 pub(super) fn build_sampling(
@@ -158,6 +174,34 @@ pub(super) fn build_sampling(
     tools_active: bool,
     suppress_tool_call: bool,
     tool_call_repeat_count: usize,
+    dsv41_grammar_tools: Option<&[tool_parser::ToolDefinition]>,
+) -> Result<SamplingSetup, Response> {
+    let dsv41_tool_grammar_env = std::env::var("ATLAS_DSV41_TOOL_GRAMMAR").ok();
+    build_sampling_with_dsv41_tool_grammar_env(
+        state,
+        defaults,
+        req,
+        enable_thinking,
+        tools_active,
+        suppress_tool_call,
+        tool_call_repeat_count,
+        dsv41_grammar_tools,
+        dsv41_tool_grammar_env.as_deref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::result_large_err)]
+fn build_sampling_with_dsv41_tool_grammar_env(
+    state: &Arc<AppState>,
+    defaults: &crate::runtime_settings::RequestDefaults,
+    req: &ChatCompletionRequest,
+    enable_thinking: bool,
+    tools_active: bool,
+    suppress_tool_call: bool,
+    tool_call_repeat_count: usize,
+    dsv41_grammar_tools: Option<&[tool_parser::ToolDefinition]>,
+    dsv41_tool_grammar_env: Option<&str>,
 ) -> Result<SamplingSetup, Response> {
     // Preset selection.
     // Presets from the request's admission snapshot (`/v1/flux/settings`).
@@ -363,6 +407,7 @@ pub(super) fn build_sampling(
 
     // Grammar spec (XGrammar structural-tag / JSON-schema / joint union enforcement).
     let use_triggers = !tool_choice_required;
+    let dsv41_grammar_enabled = dsv41_tool_grammar_enabled_from_env(dsv41, dsv41_tool_grammar_env);
     let grammar_spec: Option<GrammarSpec> = if response_format_only {
         match response_format_constraint {
             Some(ResponseFormatConstraint::JsonObject) => Some(GrammarSpec::JsonObject),
@@ -371,11 +416,12 @@ pub(super) fn build_sampling(
             }
             None => None,
         }
-    } else if tools_active && state.behavior.disable_tool_grammar && dsv41 {
-        tracing::info!("MODEL.toml [behavior].disable_tool_grammar=true — tool-call grammar OFF");
+    } else if tools_active && dsv41 && !dsv41_grammar_enabled {
+        tracing::info!("ATLAS_DSV41_TOOL_GRAMMAR=0 — DeepSeek-V4.1 tool-call grammar OFF");
         None
     } else if tools_active
         && state.behavior.disable_tool_grammar
+        && !dsv41
         && use_triggers
         && response_format_constraint.is_none()
     {
@@ -408,9 +454,22 @@ pub(super) fn build_sampling(
             );
         }
         let parser = state.tool_call_parser.as_ref().map(std::sync::Arc::clone);
-        let mut tools = req.tools.as_ref().cloned().unwrap_or_default();
+        let mut tools = if dsv41 {
+            dsv41_grammar_tools
+                .map(|gt| gt.to_vec())
+                .or_else(|| req.tools.clone())
+                .unwrap_or_default()
+        } else {
+            req.tools.as_ref().cloned().unwrap_or_default()
+        };
         if let Some(tool_parser::ToolChoice::Specific { ref function }) = req.tool_choice {
-            tools.retain(|t| t.function.name == function.name);
+            tools.retain(|t| {
+                t.function.name == function.name
+                    || t.function
+                        .name
+                        .rsplit_once("::")
+                        .is_some_and(|(_, bare)| bare == function.name)
+            });
         }
         parser.map(|p| GrammarSpec::ToolCall {
             tools,
@@ -749,6 +808,7 @@ mod canonical_greedy_chat_tests {
             vision_config: None,
             dsv41: false,
             dsv41_vision: None,
+            muse_glimmer: false,
             default_temperature: 0.7,
             default_top_k: 20,
             default_top_p: 0.95,
@@ -807,7 +867,7 @@ mod canonical_greedy_chat_tests {
             "top_p": 0.8
         }))
         .unwrap();
-        let setup = build_sampling(&state, &defaults, &req_greedy, false, false, false, 0)
+        let setup = build_sampling(&state, &defaults, &req_greedy, false, false, false, 0, None)
             .expect("valid greedy-via-top_k=1 chat request");
         assert_eq!(setup.temperature, 0.0);
         assert_eq!(setup.top_k, 1);
@@ -823,8 +883,17 @@ mod canonical_greedy_chat_tests {
             "top_p": 0.8
         }))
         .unwrap();
-        let sampled = build_sampling(&state, &defaults, &req_sampled, false, false, false, 0)
-            .expect("valid sampled chat request");
+        let sampled = build_sampling(
+            &state,
+            &defaults,
+            &req_sampled,
+            false,
+            false,
+            false,
+            0,
+            None,
+        )
+        .expect("valid sampled chat request");
         assert_eq!(sampled.temperature, 0.7);
         assert_eq!(sampled.top_k, 20);
     }
@@ -855,7 +924,7 @@ mod canonical_greedy_chat_tests {
         }))
         .unwrap();
         let auto_setup =
-            build_sampling(&state, &defaults, &req_auto, false, true, false, 0).unwrap();
+            build_sampling(&state, &defaults, &req_auto, false, true, false, 0, None).unwrap();
         assert!(matches!(
             auto_setup.grammar_spec,
             Some(GrammarSpec::UnconstrainedToolCall {
@@ -870,8 +939,17 @@ mod canonical_greedy_chat_tests {
             "parallel_tool_calls": false
         }))
         .unwrap();
-        let single_setup =
-            build_sampling(&state, &defaults, &req_auto_single, false, true, false, 0).unwrap();
+        let single_setup = build_sampling(
+            &state,
+            &defaults,
+            &req_auto_single,
+            false,
+            true,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             single_setup.grammar_spec,
             Some(GrammarSpec::UnconstrainedToolCall {
@@ -886,8 +964,17 @@ mod canonical_greedy_chat_tests {
             "tool_choice": "required"
         }))
         .unwrap();
-        let req_setup =
-            build_sampling(&state, &defaults, &req_required, false, true, false, 0).unwrap();
+        let req_setup = build_sampling(
+            &state,
+            &defaults,
+            &req_required,
+            false,
+            true,
+            false,
+            0,
+            None,
+        )
+        .unwrap();
         assert!(matches!(
             req_setup.grammar_spec,
             Some(GrammarSpec::ToolCall {
@@ -904,7 +991,8 @@ mod canonical_greedy_chat_tests {
             "response_format": {"type": "json_object"}
         }))
         .unwrap();
-        let rf_setup = build_sampling(&state, &defaults, &req_rf, false, true, false, 0).unwrap();
+        let rf_setup =
+            build_sampling(&state, &defaults, &req_rf, false, true, false, 0, None).unwrap();
         assert!(matches!(
             rf_setup.grammar_spec,
             Some(GrammarSpec::ToolCall {
@@ -912,5 +1000,89 @@ mod canonical_greedy_chat_tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn dsv41_tool_grammar_defaults_on_preserves_namespaces_and_honors_zero_opt_out() {
+        use super::super::super::inference_types::GrammarSpec;
+        use super::{
+            build_sampling_with_dsv41_tool_grammar_env, dsv41_tool_grammar_enabled_from_env,
+        };
+
+        assert!(!dsv41_tool_grammar_enabled_from_env(false, Some("1")));
+        assert!(dsv41_tool_grammar_enabled_from_env(true, None));
+        assert!(dsv41_tool_grammar_enabled_from_env(true, Some("1")));
+        assert!(!dsv41_tool_grammar_enabled_from_env(true, Some("0")));
+        assert!(!dsv41_tool_grammar_enabled_from_env(true, Some("off")));
+        assert!(!dsv41_tool_grammar_enabled_from_env(true, Some("FALSE")));
+
+        let mut state = chat_test_state();
+        let state_mut = Arc::get_mut(&mut state).expect("unique test Arc");
+        state_mut.dsv41 = true;
+        state_mut.behavior.disable_tool_grammar = true;
+        state_mut.tool_call_parser = Some(std::sync::Arc::new(crate::tool_parser::DsmlV41Parser));
+        let defaults = (*state.runtime.snapshot()).clone();
+
+        let req_auto: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-v4.1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }]
+        }))
+        .unwrap();
+        let qualified_tools =
+            crate::api::dsv41::grammar_tools_to_definitions(&[serde_json::json!({
+                "name": "fs::read_file",
+                "parameters": {"type": "object", "properties": {}}
+            })]);
+
+        // Default (env unset): DSML tool grammar is ON for DeepSeek-V4.1 and preserves `ns::name`.
+        let enabled = build_sampling_with_dsv41_tool_grammar_env(
+            &state,
+            &defaults,
+            &req_auto,
+            false,
+            true,
+            false,
+            0,
+            Some(&qualified_tools),
+            None,
+        )
+        .expect("dsv41 default enables DSML tool grammar");
+        match enabled.grammar_spec {
+            Some(GrammarSpec::ToolCall {
+                tools,
+                use_triggers: true,
+                stop_after_first: false,
+                ..
+            }) => {
+                assert_eq!(tools.len(), 1);
+                assert_eq!(
+                    tools[0].function.name, "fs::read_file",
+                    "rendered.grammar_tools must preserve qualified namespace in GrammarSpec"
+                );
+            }
+            _ => panic!("expected ToolCall grammar by default for DeepSeek-V4.1"),
+        }
+
+        // Explicit ATLAS_DSV41_TOOL_GRAMMAR=0 disables DSML tool grammar cleanly.
+        let opted_out = build_sampling_with_dsv41_tool_grammar_env(
+            &state,
+            &defaults,
+            &req_auto,
+            false,
+            true,
+            false,
+            0,
+            Some(&qualified_tools),
+            Some("0"),
+        )
+        .expect("dsv41 explicit grammar opt-out");
+        assert!(opted_out.grammar_spec.is_none());
     }
 }

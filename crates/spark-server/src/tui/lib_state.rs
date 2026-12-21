@@ -385,7 +385,83 @@ impl LibState {
         self.selected_card()
     }
 
-    /// Start the selected recipe, replacing whatever is running.
+    /// Synthesize and validate a zero-flag quick-launch `(ServeArgs, argv, profile)` for a
+    /// scanned local model when no recipe is selected (`config_recipe().is_none()`).
+    pub(crate) fn prepare_local_quick_launch(
+        &self,
+        host: &crate::main_modules::model_host::ModelHost,
+    ) -> Result<
+        (
+            crate::cli::ServeArgs,
+            Vec<String>,
+            Option<crate::main_modules::model_profile::ModelProfile>,
+        ),
+        String,
+    > {
+        use clap::Parser as _;
+
+        let entry = self.current().ok_or("no model selected")?;
+        let local = entry
+            .local
+            .as_ref()
+            .ok_or("no recipe selected — model is not downloaded locally")?;
+        if !local.has_weights {
+            return Err("selected model has no weights on disk".into());
+        }
+        if !local.optimized {
+            return Err(format!(
+                "no compiled kernels for model_type '{}'",
+                local.model_type
+            ));
+        }
+
+        let cache_dir = host.effective_process_args().and_then(|a| a.cache_dir);
+        let catalog_entry =
+            crate::main_modules::model_catalog::find_entry_for_local(local, cache_dir.as_deref())
+                .unwrap_or_else(|| {
+                    let is_hf_id = local.id.contains('/');
+                    let serve_spec = if is_hf_id || local.snapshot_dir.as_os_str().is_empty() {
+                        local.id.clone()
+                    } else {
+                        local.snapshot_dir.to_string_lossy().into_owned()
+                    };
+                    crate::main_modules::model_catalog::CatalogEntry {
+                        name: local.id.clone(),
+                        path: local.snapshot_dir.clone(),
+                        serve_spec,
+                        source: if is_hf_id { "hf_cache" } else { "local" }.to_string(),
+                        model_type: local.model_type.clone(),
+                        architectures: Vec::new(),
+                        quant: local.quant.clone(),
+                        size_bytes: local.size_bytes,
+                        has_weights: local.has_weights,
+                        kernel_supported: local.optimized,
+                        layers: local.layers,
+                        hidden_size: local.hidden,
+                        experts: local.experts,
+                        context: local.context,
+                        drafter_path: None,
+                        drafter_label: None,
+                        active: false,
+                    }
+                });
+
+        let argv = crate::main_modules::model_catalog::build_local_launch_argv(
+            &catalog_entry,
+            &crate::main_modules::model_catalog::DrafterSelection::Auto,
+        );
+        let parsed =
+            crate::cli::Cli::try_parse_from(&argv).map_err(|e| problem_line(&format!("{e:#}")))?;
+        let crate::cli::Command::Serve(args) = parsed.command;
+        crate::cli::validate_serve_args(&args).map_err(|e| problem_line(&e))?;
+        let launch_profile =
+            crate::main_modules::model_swap::profile_for_switch(&args, &catalog_entry.model_type)
+                .map_err(|e| problem_line(&format!("{e:#}")))?;
+        Ok((args, argv, launch_profile))
+    }
+
+    /// Start the selected recipe (or synthesize a zero-flag quick launch for a ready local
+    /// model when no recipe is selected), replacing whatever is running.
     ///
     /// The worker validates the exact edited recipe while the current model
     /// stays live, then replaces the process with that recipe. This clean
@@ -403,28 +479,32 @@ impl LibState {
                     .into(),
             );
         }
-        let recipe = self.config_recipe().ok_or("no recipe selected")?;
-        // Built and VALIDATED on this thread, before anything is spawned. A
-        // recipe that cannot produce a legal command line is a form error the
-        // user can fix, and it must read as one — not as a load that starts,
-        // tears the running model down, and then discovers the same thing.
-        let mut args = recipe
-            .serve_args_edited(&self.overrides, &self.removed)
-            .map_err(|e| problem_line(&format!("{e:#}")))?;
-        // A checkpoint listed from `ATLAS_MODEL_DIRS` is named by its DIRECTORY, which the
-        // model resolver cannot find from anywhere but that root. Serve its path instead.
-        // The same command line as argv, for a swap that has to re-exec (`swap_env`).
-        let mut argv = recipe
-            .argv_edited(&self.overrides, &self.removed)
-            .map_err(|e| problem_line(&format!("{e:#}")))?;
-        if let Some(path) =
-            local_model_path(&recipe.model, self.current().and_then(|e| e.local.as_ref()))
-        {
-            args.model = Some(path.to_string_lossy().into_owned());
-            argv[2] = path.to_string_lossy().into_owned();
-        }
-        let launch_profile = crate::main_modules::model_profile::profile_for_recipe(recipe)
-            .map_err(|e| problem_line(&format!("{e:#}")))?;
+        let (args, argv, launch_profile) = if let Some(recipe) = self.config_recipe() {
+            // Built and VALIDATED on this thread, before anything is spawned. A
+            // recipe that cannot produce a legal command line is a form error the
+            // user can fix, and it must read as one — not as a load that starts,
+            // tears the running model down, and then discovers the same thing.
+            let mut args = recipe
+                .serve_args_edited(&self.overrides, &self.removed)
+                .map_err(|e| problem_line(&format!("{e:#}")))?;
+            // A checkpoint listed from `ATLAS_MODEL_DIRS` is named by its DIRECTORY, which the
+            // model resolver cannot find from anywhere but that root. Serve its path instead.
+            // The same command line as argv, for a swap that has to re-exec (`swap_env`).
+            let mut argv = recipe
+                .argv_edited(&self.overrides, &self.removed)
+                .map_err(|e| problem_line(&format!("{e:#}")))?;
+            if let Some(path) =
+                local_model_path(&recipe.model, self.current().and_then(|e| e.local.as_ref()))
+            {
+                args.model = Some(path.to_string_lossy().into_owned());
+                argv[2] = path.to_string_lossy().into_owned();
+            }
+            let launch_profile = crate::main_modules::model_profile::profile_for_recipe(recipe)
+                .map_err(|e| problem_line(&format!("{e:#}")))?;
+            (args, argv, launch_profile)
+        } else {
+            self.prepare_local_quick_launch(host)?
+        };
 
         let host = host.clone();
         let (tx, rx) = std::sync::mpsc::channel::<String>();

@@ -47,6 +47,7 @@ pub mod inference_impl;
 pub mod inference_types;
 pub mod kv_prefetch;
 pub mod misc_handlers;
+pub mod model_control;
 pub mod ollama;
 pub(crate) mod request_contract;
 pub mod responses;
@@ -95,6 +96,7 @@ pub use misc_handlers::{
     DetokenizeRequest, cancel_response, detokenize, health, health_live, metrics_handler, tokenize,
     version_handler,
 };
+pub use model_control::{catalog_models, switch_model, unload_model};
 pub use ollama::{ollama_show, ollama_tags};
 pub use responses::responses_endpoint;
 pub use stored::{

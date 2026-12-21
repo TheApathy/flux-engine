@@ -172,12 +172,14 @@ pub(super) fn render_template(
 
     // Build JSON messages with structured tool_calls for Jinja.
     let stripper_tools: &[tool_parser::ToolDefinition] = req.tools.as_deref().unwrap_or(&[]);
-    // GLM's template orders parallel tool results by `tool_call_id`. Only the
-    // native GLM contract forwards it, so no other template's input changes.
-    let forward_tool_call_id = state
-        .tool_call_parser
-        .as_ref()
-        .is_some_and(|parser| parser.name() == "glm_xml");
+    // GLM's template orders parallel tool results by `tool_call_id`, and Muse
+    // Glimmer resolves tool-response names via `message.get('name')` or
+    // matching `tool_call_id`. Only those contracts forward tool metadata so
+    // unrelated templates keep byte-identical inputs.
+    let forward_tool_metadata = should_forward_tool_metadata(
+        state.tool_call_parser.as_deref().map(|p| p.name()),
+        state.muse_glimmer,
+    );
     let mut xml_leak_stripped_count = 0u32;
     let json_messages: Vec<serde_json::Value> = messages
         .iter()
@@ -207,8 +209,13 @@ pub(super) fn render_template(
             if let Some(ref tcs) = m.tool_calls {
                 msg["tool_calls"] = serde_json::Value::Array(tcs.clone());
             }
-            if forward_tool_call_id && let Some(ref id) = m.tool_call_id {
-                msg["tool_call_id"] = serde_json::Value::String(id.clone());
+            if forward_tool_metadata {
+                if let Some(ref id) = m.tool_call_id {
+                    msg["tool_call_id"] = serde_json::Value::String(id.clone());
+                }
+                if let Some(ref name) = m.name {
+                    msg["name"] = serde_json::Value::String(name.clone());
+                }
             }
             Ok::<_, String>(msg)
         })
@@ -258,6 +265,11 @@ pub(super) fn render_template(
         messages,
     );
 
+    let response_format_json = req
+        .response_format
+        .as_ref()
+        .and_then(|rf| serde_json::to_value(rf).ok());
+
     // Progressive auto-compact (disabled by default; opt in via `--auto-compact`).
     let auto_compact_threshold = state.auto_compact_threshold.filter(|&t| t > 0.0);
     let auto_compact_active = auto_compact_threshold.is_some();
@@ -267,13 +279,14 @@ pub(super) fn render_template(
         let threshold = auto_compact_threshold.expect("auto_compact_active implies Some");
         let trial_tokens = state
             .tokenizer
-            .apply_chat_template_openai_with_options(
+            .apply_chat_template_openai_with_response_format(
                 &json_messages,
                 jinja_tools.as_deref(),
                 template_thinking,
                 state.behavior.disable_tool_steering,
                 req.requested_reasoning_effort(),
                 effective_preserve_thinking,
+                response_format_json.as_ref(),
             )
             .map(|t| t.len())
             .unwrap_or(0);
@@ -290,14 +303,17 @@ pub(super) fn render_template(
     };
 
     let tokenize = |jm: &[serde_json::Value]| {
-        state.tokenizer.apply_chat_template_openai_with_options(
-            jm,
-            jinja_tools.as_deref(),
-            template_thinking,
-            state.behavior.disable_tool_steering,
-            req.requested_reasoning_effort(),
-            effective_preserve_thinking,
-        )
+        state
+            .tokenizer
+            .apply_chat_template_openai_with_response_format(
+                jm,
+                jinja_tools.as_deref(),
+                template_thinking,
+                state.behavior.disable_tool_steering,
+                req.requested_reasoning_effort(),
+                effective_preserve_thinking,
+                response_format_json.as_ref(),
+            )
     };
     let mut prompt_tokens = match tokenize(&json_messages) {
         Ok(t) => t,
@@ -555,6 +571,10 @@ fn replace_exact_spans(
     Ok(output)
 }
 
+fn should_forward_tool_metadata(parser_name: Option<&str>, muse_glimmer: bool) -> bool {
+    matches!(parser_name, Some("glm_xml" | "muse_glimmer")) || muse_glimmer
+}
+
 /// Output room the overflow safety net keeps free: the thinking ceiling, but
 /// never more than this request can emit, plus 256 tokens of answer slack.
 /// Reserving a large model ceiling that the request cannot reach would drop
@@ -682,6 +702,7 @@ mod native_qwen_tool_render_tests {
             reasoning_content: rc.map(str::to_string),
             tool_calls: None,
             tool_call_id: None,
+            name: None,
             image_count: 0,
             image_text_offsets: Vec::new(),
         };
@@ -732,5 +753,263 @@ mod native_qwen_tool_render_tests {
             super::resolve_effective_preserve_thinking(None, Some(false), true, &stateful_multi),
             Some(false)
         );
+    }
+
+    #[test]
+    fn muse_glimmer_multiturn_tool_template_renders_without_crash() {
+        assert!(super::should_forward_tool_metadata(
+            Some("muse_glimmer"),
+            false
+        ));
+        assert!(super::should_forward_tool_metadata(None, true));
+        assert!(super::should_forward_tool_metadata(Some("glm_xml"), false));
+        assert!(!super::should_forward_tool_metadata(Some("hermes"), false));
+
+        // Self-contained Muse Glimmer Jinja excerpt covering `render_atem` and
+        // `role == 'tool'` resolution via `name` and `tool_call_id` fallback.
+        const MUSE_GLIMMER_TOOL_TEMPLATE: &str = r#"{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}
+{%- endif -%}
+{%- for message in messages -%}
+{%- set role = message['role'] -%}
+{%- if role == 'user' -%}
+{{- '<|start|>user<|message|>' ~ message['content'] ~ '<|eot|>' -}}
+{%- elif role == 'assistant' -%}
+{%- if message.get('tool_calls') -%}
+{%- for tc in message['tool_calls'] -%}
+{{- '<|start|>assistant to=' ~ tc.function.name ~ '<|message|><atem:function_calls>\n<atem:invoke name="' ~ tc.function.name ~ '">\n' -}}
+{%- for k, v in tc.function.arguments.items() -%}
+{{- '<atem:parameter name="' ~ k ~ '">' ~ v ~ '</atem:parameter>\n' -}}
+{%- endfor -%}
+{{- '</atem:invoke>\n</atem:function_calls><|eot|>' -}}
+{%- endfor -%}
+{%- endif -%}
+{%- elif role == 'tool' -%}
+{%- set tname = message.get('name') -%}
+{%- if not tname -%}
+{%- set tcid = message.get('tool_call_id') -%}
+{%- set tns = namespace(name=tcid if tcid else '') -%}
+{%- for m in messages -%}
+{%- if m.get('tool_calls') -%}
+{%- for tc in m['tool_calls'] -%}
+{%- if tcid is not none and tc.id is defined and tc.id == tcid -%}
+{%- set tns.name = tc.function.name -%}
+{%- endif -%}
+{%- endfor -%}
+{%- endif -%}
+{%- endfor -%}
+{%- set tname = tns.name -%}
+{%- endif -%}
+{%- if not tname -%}
+{{- raise_exception('tool message has no name and no matching tool_call_id') -}}
+{%- endif -%}
+{{- '<|start|>tool ' ~ tname ~ '<|message|><tool_output name="' ~ tname ~ '">\n' ~ message['content'] ~ '\n</tool_output><|eot|>' -}}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}"#;
+
+        use tokenizers::models::bpe::{BPE, Vocab};
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::{AddedToken, Tokenizer};
+
+        let vocab: Vocab = ByteLevel::alphabet()
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id as u32))
+            .collect();
+        let mut inner = Tokenizer::new(
+            BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        inner.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
+        inner.with_decoder(Some(ByteLevel::default()));
+        inner
+            .add_special_tokens(
+                [
+                    "<|start|>",
+                    "<|message|>",
+                    "<|eom|>",
+                    "<|eot|>",
+                    "<|end_of_text|>",
+                ]
+                .map(|t| AddedToken::from(t, true)),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        inner
+            .save(dir.path().join("tokenizer.json"), false)
+            .unwrap();
+        std::fs::write(
+            dir.path().join("chat_template.jinja"),
+            MUSE_GLIMMER_TOOL_TEMPLATE,
+        )
+        .unwrap();
+        let tok = crate::tokenizer::ChatTokenizer::from_model_dir(
+            dir.path(),
+            inner.token_to_id("<|end_of_text|>").unwrap(),
+            true,
+            "muse_glimmer",
+            None,
+        )
+        .unwrap();
+        assert!(tok.is_muse_glimmer_template());
+        assert!(tok.renders_native_reasoning_effort());
+
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        })];
+
+        // Case A: turn-2 tool response carrying `tool_call_id` (no `name`) and stringified args.
+        let messages_by_id = vec![
+            serde_json::json!({"role": "user", "content": "Weather in Tokyo?"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\"}"}
+                }]
+            }),
+            serde_json::json!({"role": "tool", "tool_call_id": "call_1", "content": "21C"}),
+        ];
+        let ids_by_id = tok
+            .apply_chat_template_openai_with_options(
+                &messages_by_id,
+                Some(&tools),
+                true,
+                false,
+                Some("low"),
+                None,
+            )
+            .expect("tool_call_id turn-2 must render without raising");
+        let rendered_by_id = tok.decode_with_special(&ids_by_id).unwrap();
+        assert!(
+            rendered_by_id
+                .contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n21C\n</tool_output><|eot|>"),
+            "{rendered_by_id}"
+        );
+
+        // Case B: turn-2 tool response carrying `name` (no `tool_call_id`).
+        let messages_by_name = vec![
+            serde_json::json!({"role": "user", "content": "Weather in Paris?"}),
+            serde_json::json!({
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_2",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\"}"}
+                }]
+            }),
+            serde_json::json!({"role": "tool", "name": "get_weather", "content": "18C"}),
+        ];
+        let ids_by_name = tok
+            .apply_chat_template_openai_with_options(
+                &messages_by_name,
+                Some(&tools),
+                true,
+                false,
+                Some("low"),
+                None,
+            )
+            .expect("name-only turn-2 must render without raising");
+        let rendered_by_name = tok.decode_with_special(&ids_by_name).unwrap();
+        assert!(
+            rendered_by_name
+                .contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">\n18C\n</tool_output><|eot|>"),
+            "{rendered_by_name}"
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_enable_thinking_false_prefills_to_user_only_without_tools() {
+        const TEMPLATE: &str = r#"{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}
+{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}
+{%- if not (reasoning_effort is string and reasoning_effort in reasoning_effort_map) -%}
+{{- raise_exception('Unsupported reasoning_effort: ' ~ reasoning_effort ~ '. Expected one of: low, medium, high, xhigh.') -}}
+{%- endif -%}
+{%- for m in messages -%}{{- '<|start|>' ~ m['role'] ~ '<|message|>' ~ m['content'] ~ '<|eot|>' -}}{%- endfor -%}
+{%- if add_generation_prompt -%}{{- '<|start|>assistant' -}}{%- endif -%}"#;
+
+        use tokenizers::models::bpe::{BPE, Vocab};
+        use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+        use tokenizers::{AddedToken, Tokenizer};
+
+        let vocab: Vocab = ByteLevel::alphabet()
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id as u32))
+            .collect();
+        let mut inner = Tokenizer::new(
+            BPE::builder()
+                .vocab_and_merges(vocab, vec![])
+                .build()
+                .unwrap(),
+        );
+        inner.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
+        inner.with_decoder(Some(ByteLevel::default()));
+        inner
+            .add_special_tokens(
+                [
+                    "<|start|>",
+                    "<|message|>",
+                    "<|eom|>",
+                    "<|eot|>",
+                    "<|end_of_text|>",
+                ]
+                .map(|t| AddedToken::from(t, true)),
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        inner
+            .save(dir.path().join("tokenizer.json"), false)
+            .unwrap();
+        std::fs::write(dir.path().join("chat_template.jinja"), TEMPLATE).unwrap();
+        let tok = crate::tokenizer::ChatTokenizer::from_model_dir(
+            dir.path(),
+            inner.token_to_id("<|end_of_text|>").unwrap(),
+            true,
+            "muse_glimmer",
+            None,
+        )
+        .unwrap();
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let tools = vec![serde_json::json!({
+            "type": "function",
+            "function": {"name": "ping", "parameters": {"type": "object", "properties": {}}}
+        })];
+
+        // 1) enable_thinking=false, tools=None -> prefills ` to=user<|message|>`.
+        let no_think_plain = tok
+            .apply_chat_template_openai_with_options(&msgs, None, false, false, None, None)
+            .unwrap();
+        let text = tok.decode_with_special(&no_think_plain).unwrap();
+        assert!(
+            text.ends_with("<|start|>assistant to=user<|message|>"),
+            "{text}"
+        );
+
+        // 2) enable_thinking=false, tools=Some -> MUST NOT prefill ` to=user<|message|>`.
+        let no_think_tools = tok
+            .apply_chat_template_openai_with_options(&msgs, Some(&tools), false, false, None, None)
+            .unwrap();
+        let text_tools = tok.decode_with_special(&no_think_tools).unwrap();
+        assert!(text_tools.ends_with("<|start|>assistant"), "{text_tools}");
+
+        // 3) enable_thinking=true, tools=None -> MUST NOT prefill ` to=user<|message|>`.
+        let think_plain = tok
+            .apply_chat_template_openai_with_options(&msgs, None, true, false, None, None)
+            .unwrap();
+        let text_think = tok.decode_with_special(&think_plain).unwrap();
+        assert!(text_think.ends_with("<|start|>assistant"), "{text_think}");
     }
 }

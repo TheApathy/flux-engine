@@ -22,7 +22,7 @@ use xgrammar::CompiledGrammar;
 static TOOL_CALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Generate a globally unique tool call ID.
-fn next_tool_call_id() -> String {
+pub(crate) fn next_tool_call_id() -> String {
     let id = TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
     format!("call_{id:016x}")
 }
@@ -96,7 +96,7 @@ pub struct IncomingFunction {
 
 // ── Response types (to clients) ──
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct ToolCall {
     pub id: String,
     #[serde(rename = "type")]
@@ -104,7 +104,7 @@ pub struct ToolCall {
     pub function: FunctionCall,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct FunctionCall {
     pub name: String,
     pub arguments: String,
@@ -302,6 +302,7 @@ pub enum ToolCallFormat {
     MinimaxXml,
     BareJson,
     DsmlV41,
+    MuseGlimmer,
 }
 
 impl std::str::FromStr for ToolCallFormat {
@@ -316,8 +317,9 @@ impl std::str::FromStr for ToolCallFormat {
             "minimax_xml" => Ok(Self::MinimaxXml),
             "bare_json" => Ok(Self::BareJson),
             "dsml_v41" => Ok(Self::DsmlV41),
+            "muse_glimmer" => Ok(Self::MuseGlimmer),
             other => Err(format!(
-                "Unknown tool call parser '{other}'. Supported: glm_xml, hermes, qwen3_coder, gemma4, mistral, minimax_xml, bare_json, dsml_v41",
+                "Unknown tool call parser '{other}'. Supported: glm_xml, hermes, qwen3_coder, gemma4, mistral, minimax_xml, bare_json, dsml_v41, muse_glimmer",
             )),
         }
     }
@@ -335,6 +337,7 @@ impl ToolCallFormat {
             Self::MinimaxXml => Box::new(MinimaxXmlParser),
             Self::BareJson => Box::new(BareJsonParser),
             Self::DsmlV41 => Box::new(DsmlV41Parser),
+            Self::MuseGlimmer => Box::new(MuseGlimmerToolParser),
         }
     }
 
@@ -356,6 +359,7 @@ impl ToolCallFormat {
             Self::MinimaxXml => "minimax_xml",
             Self::BareJson => "bare_json",
             Self::DsmlV41 => "dsml_v41",
+            Self::MuseGlimmer => "muse_glimmer",
         }
     }
 }
@@ -373,6 +377,7 @@ mod helpers_b;
 mod hermes;
 mod minimax_xml;
 mod mistral;
+mod muse_glimmer;
 pub(crate) mod native_publication;
 mod parse_dispatch;
 mod parse_single_a;
@@ -395,6 +400,7 @@ use helpers_b::*;
 pub use hermes::*;
 pub use minimax_xml::*;
 pub use mistral::*;
+pub use muse_glimmer::*;
 pub use parse_dispatch::*;
 use parse_single_a::*;
 use parse_single_b::*;

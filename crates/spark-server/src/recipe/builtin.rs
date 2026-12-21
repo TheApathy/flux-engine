@@ -102,6 +102,10 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         "qwen3.6/aeon-q36-27b-full-local",
         include_str!("builtin/aeon-q36-27b-full-local.yaml"),
     ),
+    (
+        "muse/muse-glimmer-1.5-30b-dflash2-local",
+        include_str!("builtin/muse-glimmer-1.5-30b-dflash2-local.yaml"),
+    ),
 ];
 
 /// Every built-in recipe, parsed. A built-in that fails to parse is a build defect and is
@@ -558,5 +562,93 @@ mod tests {
             profile.env.get("ATLAS_KV_HOST_TIER_GB").map(String::as_str),
             Some("256")
         );
+    }
+
+    #[test]
+    fn muse_glimmer_15_30b_dflash2_recipe_parses_with_gb10_profile() {
+        let all = recipes();
+        let mg = all
+            .iter()
+            .find(|r| r.id == "muse/muse-glimmer-1.5-30b-dflash2-local")
+            .expect("Muse-Glimmer-1.5-30B DFlash-2 built-in");
+        assert_eq!(mg.model, "Muse-Glimmer-1.5-30B-NVFP4");
+        assert_eq!(mg.kv_dtype, "bf16");
+        let args = mg
+            .serve_args(&Default::default())
+            .expect("valid Muse-Glimmer-1.5-30B argv");
+        assert_eq!(args.kv_cache_dtype, "bf16");
+        assert_eq!(args.kernel_target.as_deref(), Some("muse-glimmer-1.5-30b"));
+        assert!(args.dflash);
+        assert_eq!(args.dflash_gamma, Some(15));
+        assert_eq!(args.max_batch_size, 16);
+        let profile = crate::main_modules::model_profile::profile_for_recipe(mg)
+            .expect("valid built-in profile")
+            .expect("exact Muse-Glimmer-1.5-30B profile");
+        crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
+            profile.env.get(name).cloned()
+        })
+        .expect("Muse-Glimmer-1.5-30B built-in env must pass release-flat DFlash rules");
+        assert_eq!(
+            profile.env.get("ATLAS_CUBLAS_GEMM").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_27B_PROJ_CUBLASLT_NVFP4")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_MULTISEQ_PROJ_CUBLASLT_NVFP4")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            profile.env.get("ATLAS_THINK_SPEC").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_SM120_COALESCED_M16")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M")
+                .map(String::as_str),
+            Some("17")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_DFLASH_BATCHED_DRAFT_CAP")
+                .map(String::as_str),
+            Some("7")
+        );
+        assert_eq!(
+            profile.env.get("ATLAS_ATTN_PROJ_TC").map(String::as_str),
+            Some("1")
+        );
+        // Both official and uncensored checkpoints resolve to the muse_glimmer profile.
+        let by_dir = crate::main_modules::model_profile::profile_for(
+            Some("/models/Muse-Glimmer-1.5-30B-NVFP4"),
+            "muse_glimmer",
+        )
+        .unwrap()
+        .expect("official directory match");
+        assert_eq!(by_dir.recipe_id, "muse/muse-glimmer-1.5-30b-dflash2-local");
+        let by_type = crate::main_modules::model_profile::profile_for(
+            Some("/models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4"),
+            "muse_glimmer",
+        )
+        .unwrap()
+        .expect("model_type fallback match");
+        assert_eq!(by_type.recipe_id, "muse/muse-glimmer-1.5-30b-dflash2-local");
     }
 }

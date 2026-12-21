@@ -128,6 +128,17 @@ pub trait Model: Send + Sync {
         stream: u64,
     ) -> Result<DevicePtr>;
 
+    /// Whether [`Model::mixed_forward`] and [`Model::mixed_forward_batch`] return
+    /// distinct, non-aliasing `decode_logits` and `prefill_logits` buffers.
+    ///
+    /// Models whose `decode_batch` and `prefill_chunk` overwrite a single shared
+    /// logits buffer (for example `Dsv41Model`) must return `false` so the scheduler
+    /// never enters the serial default `mixed_forward` fallback and clobbers active
+    /// decode logits with prefill first-token logits.
+    fn supports_mixed_forward(&self) -> bool {
+        true
+    }
+
     /// Process N decode tokens + an M-token prefill chunk in one pass through
     /// the same weight loads. Returns decode logits `[N, vocab]` and prefill
     /// logits `[1, vocab]` (when `is_last`). Default: serial decode + prefill.
@@ -160,6 +171,14 @@ pub trait Model: Send + Sync {
             decode_logits,
             prefill_logits,
         })
+    }
+
+    /// Whether [`Model::prefill_batch_chunk`] returns distinct, non-aliasing logits
+    /// pointers across `streams.len() >= 2`. Models with a single shared logits buffer
+    /// must return `false` so concurrent multi-chunk prefills run serially through
+    /// [`Model::prefill_chunk`] and sample each stream's logits before overwriting them.
+    fn supports_batched_prefill(&self) -> bool {
+        true
     }
 
     /// Process N concurrent prefill chunks in one forward pass (same weight
@@ -687,6 +706,12 @@ pub trait Model: Send + Sync {
     /// spec_verify was greedy or the model has no internal speculation.
     fn spec_draft_probs(&self) -> Option<DevicePtr> {
         None
+    }
+
+    /// Maximum number of drafts [`Model::spec_verify`] may draw when `verify_drafts` is `None`.
+    /// Callers passing sampled uniforms with `verify_drafts: None` should supply this many values.
+    fn internal_spec_max_drafts(&self) -> usize {
+        0
     }
 
     /// Keep `token` and the first `accepted` drafts of the last [`Model::spec_verify`] (the

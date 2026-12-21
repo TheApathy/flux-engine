@@ -616,6 +616,12 @@ pub struct TransformerModel {
     /// Embedding scale kernel: embeddings *= sqrt(hidden_size).
     /// KernelHandle(0) = disabled (no scaling for this model).
     pub(super) embed_scale_kernel: KernelHandle,
+    /// Weight-less unit RMSNorm kernel for Muse Glimmer `embed_tokens`.
+    /// KernelHandle(0) = disabled.
+    pub(super) embed_unit_norm_k: KernelHandle,
+    /// Absolute-weight RMSNorm kernel (`x * rms * w`) for Muse Glimmer final norm.
+    /// KernelHandle(0) = disabled (use ordinary `rms_norm_kernel`).
+    pub(super) final_norm_abs_k: KernelHandle,
     /// Optional `Looped-Qwen3.8-Flash-Next` (`ckpt_final` v3) + `LoopCD` runtime (`Issue #18`).
     pub(super) loop_runtime: Option<crate::loop_adapter::Qwen4LoopRuntime>,
     /// Active Theorem #25 quantized-draft/exact-verify precision view (`0=unset, 1=draft, 2=verify`).

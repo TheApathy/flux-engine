@@ -556,3 +556,66 @@ fn forced_token_fastpath_enabled_by_falsy_or_junk() {
     assert!(parse_forced_token_fastpath(Some("")));
     assert!(parse_forced_token_fastpath(Some("yes")));
 }
+
+#[test]
+fn muse_glimmer_initial_thinking_state_tracks_channel_when_enabled_and_stays_off_when_disabled() {
+    let _guard = crate::muse_glimmer::TestServingGuard::new(true);
+    const FIRST: u32 = 11;
+    const EOS: u32 = crate::muse_glimmer::EOT_ID;
+
+    // Thinking enabled with `think_end_token = None` enters `inside_thinking = true`.
+    let active = initial_thinking_state(
+        true,
+        false,
+        FIRST,
+        None,
+        &[EOS],
+        Some(3686),
+        0,
+        None,
+        4096,
+        false,
+        false,
+    );
+    assert!(active.inside_thinking);
+    assert!(!active.think_ended);
+    assert_eq!(active.thinking_tokens, 1);
+    assert_eq!(active.thinking_budget, Some(3686));
+    assert_eq!(active.remaining, 4096);
+
+    // Immediate `<|eom|>` at token 0 closes the thought channel right away.
+    let immediate_close = initial_thinking_state(
+        true,
+        false,
+        crate::muse_glimmer::EOM_ID,
+        None,
+        &[EOS],
+        Some(3686),
+        0,
+        None,
+        4096,
+        false,
+        false,
+    );
+    assert!(!immediate_close.inside_thinking);
+    assert!(immediate_close.think_ended);
+    assert!(immediate_close.closed_on_first);
+
+    // `enable_thinking = false` (prefilled `to=user<|message|>`) keeps thinking off.
+    let disabled = initial_thinking_state(
+        false,
+        false,
+        FIRST,
+        None,
+        &[EOS],
+        None,
+        0,
+        None,
+        4096,
+        false,
+        false,
+    );
+    assert!(!disabled.inside_thinking);
+    assert!(!disabled.think_ended);
+    assert_eq!(disabled.remaining, 4095);
+}

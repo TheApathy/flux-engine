@@ -2062,6 +2062,32 @@ pub fn build_model(
                 head.install_hot_vocab_fp8_lm_head(model.gpu_backend(), fp8)?;
             }
         }
+        // Apply logit scaling / softcapping ONLY when the drafter checkpoint's
+        // own `dflash_config` declares them (matching `z-lab/dflash` and SGLang).
+        // Embeddings are always raw `target.embed_tokens` (never target unit-normed).
+        if let Some(sub) = args.drafter_config.dflash_config.as_ref() {
+            let mult = sub.output_multiplier.unwrap_or(1.0);
+            anyhow::ensure!(
+                mult.is_finite() && mult > 0.0,
+                "DFlash drafter `dflash_config.output_multiplier` must be finite and > 0, got {mult}"
+            );
+            let cap = sub.final_logit_softcapping.unwrap_or(0.0);
+            anyhow::ensure!(
+                cap.is_finite() && cap >= 0.0,
+                "DFlash drafter `dflash_config.final_logit_softcapping` must be finite and >= 0, got {cap}"
+            );
+            if cap > 0.0 {
+                let softcap_k = model
+                    .gpu_backend()
+                    .kernel("logit_softcap", "logit_softcap_bf16")?;
+                head.logit_softcap = Some((softcap_k, mult / cap, cap));
+            } else if (mult - 1.0).abs() > 1e-6 {
+                anyhow::bail!(
+                    "DFlash drafter sets `dflash_config.output_multiplier={mult}` without \
+                     `final_logit_softcapping > 0`, which is not yet supported"
+                );
+            }
+        }
         model.set_dflash_proposer(std::sync::Arc::new(head))?;
         startup_ledger::record(
             "dflash-drafter",

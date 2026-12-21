@@ -59,6 +59,7 @@ impl Qwen3AttentionLayer {
         let force_serial_norms = n > 1 && serial.layer_norms;
 
         if self.ffn.is_none() {
+            self.ms_post_attn_out_norm(c, o_out, n)?;
             ops::residual_add(
                 fwd.gpu,
                 self.residual_add_k,
@@ -102,6 +103,7 @@ impl Qwen3AttentionLayer {
             self.ms_post_norm(c, o_out, normed2)?;
             self.ffn.forward_k3(normed2, fwd, stream)?;
             let moe_out = fwd.buffers.moe_output();
+            self.ms_post_ffn_out_norm(c, moe_out, 3)?;
             ops::residual_add(
                 fwd.gpu,
                 self.residual_add_k,
@@ -115,6 +117,7 @@ impl Qwen3AttentionLayer {
             self.ms_post_norm(c, o_out, normed2)?;
             self.ffn.forward_k2(normed2, fwd, stream)?;
             let moe_out = fwd.buffers.moe_output();
+            self.ms_post_ffn_out_norm(c, moe_out, 2)?;
             ops::residual_add(
                 fwd.gpu,
                 self.residual_add_k,
@@ -208,8 +211,9 @@ impl Qwen3AttentionLayer {
                         all_serviced = false;
                         break;
                     }
-                    // 3) Batched residual add for this chunk's count*h elements.
+                    // 3) Optional post-FFN norm + batched residual add for this chunk.
                     let moe_out = fwd.buffers.moe_output();
+                    self.ms_post_ffn_out_norm(c, moe_out, count)?;
                     let hidden_chunk = hidden.offset(start * h * residual_elem);
                     crate::kprof!(fwd.gpu, stream, "attn_ffn_kgamma_resid", {
                         ops::residual_add(
@@ -236,6 +240,7 @@ impl Qwen3AttentionLayer {
                         let residual_i = residual.offset(i * h * residual_elem);
                         let normed2 = fwd.buffers.norm_output().offset(i * h * bf16);
                         if !post_norm_done {
+                            self.ms_post_attn_out_norm(c, o_out_i, 1)?;
                             ops::residual_add_rms_norm(
                                 fwd.gpu,
                                 self.residual_add_rms_norm_k,
@@ -251,6 +256,7 @@ impl Qwen3AttentionLayer {
                             )?;
                         }
                         let moe_out = self.ffn.forward(normed2, fwd, stream)?;
+                        self.ms_post_ffn_out_norm(c, moe_out, 1)?;
                         ops::residual_add(
                             fwd.gpu,
                             self.residual_add_k,

@@ -351,7 +351,7 @@ fn build_active_seq_from_prefill(
         thinking_tokens: initial_thinking.thinking_tokens,
         cached_prompt_tokens: cached_prompt_tok,
         difficulty_probe: Default::default(),
-        think_nudge: super::think_nudge::new_state(p.think_nudge),
+        think_nudge: super::think_nudge::new_state(p.think_nudge, p.max_tokens),
         budget_nudge: None,
         force_end_thinking: initial_thinking.force_end_thinking,
         consecutive_confident: 0,

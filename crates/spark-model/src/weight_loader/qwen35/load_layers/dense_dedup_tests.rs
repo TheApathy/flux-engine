@@ -186,10 +186,9 @@ fn every_attention_bf16_fallback_is_null_guarded() {
             }
         }
     }
-    // 14 since the int/v0.9.15.7 merge (9d00431c3): the four
-    // ATLAS_QWEN4_ATTN_BF16 decode-only copies (q gated/ungated, k, v) are
-    // guarded the same way; source_pins keeps them when ATTN_BF16 is on.
-    assert_eq!(calls, 14, "the fallback census changed; re-audit dedup");
+    // 15 since Muse Glimmer added the guarded `attn_gate_proj` BF16 fallback
+    // on top of the 14 int/v0.9.15.7 (9d00431c3) guarded copies.
+    assert_eq!(calls, 15, "the fallback census changed; re-audit dedup");
 }
 
 #[test]

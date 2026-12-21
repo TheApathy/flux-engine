@@ -2,8 +2,8 @@
   "binary_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
   "decode_budget_tokens": 256,
   "measurement_contract": {
-    "cli_source_sha256": "9c6c54b0d90eb96892670942eb2d80a0f77ef1cc50ec8cbe83f2fd322e5f4b17",
-    "completions_source_sha256": "bc91e870cf4124ec0c6496d4a9019766fb637a452a958355ac04e2fba4cab54e",
+    "cli_source_sha256": "88d3e74a7b4aeaa9a2bd62aae5dc65882ef02cace8e35466be5a59f4e9b14c37",
+    "completions_source_sha256": "6a4233c311d67ce3fe94d61fee1ec4f9ce5bb5400ca74b723d945911032b6d7a",
     "decode_clock": "scheduler-decode-time:completion-tokens-minus-one/v1",
     "prefill_clock": "client-monotonic-blocking-max-tokens-one/v1"
   },

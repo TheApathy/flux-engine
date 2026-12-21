@@ -229,18 +229,50 @@ fn settings_default_off_and_parse_strictly() {
 }
 
 #[test]
-fn only_the_two_qualified_models_are_supported() {
+fn only_the_qualified_models_are_supported() {
     assert!(model_supported("qwen3.8-flash-next"));
+    assert!(model_supported("qwen4-35b-a3b"));
     assert!(model_supported("qwen3.8-27b"));
-    for other in [
-        "qwen3.6-27b",
-        "glm5.3-flash",
-        "gemma-4-31b",
-        "deepseek-v4.1",
-        "",
-    ] {
+    assert!(model_supported("deepseek-v4.1"));
+    assert!(model_supported("muse-glimmer-1.5-30b"));
+    for other in ["qwen3.6-27b", "glm5.3-flash", "gemma-4-31b", ""] {
         assert!(!model_supported(other), "{other}");
     }
+}
+
+#[test]
+fn policy_scales_min_tokens_and_window_proportionally_for_short_max_output() {
+    let base = ThinkNudgePolicy::default();
+
+    // max_tokens=4096 -> min_tokens=1365 (4096/3), window=512.
+    let s4096 = base.scaled_for_max_output(4096);
+    assert_eq!(s4096.min_tokens, 1365);
+    assert_eq!(s4096.window, 512);
+    assert!(s4096.validate().is_ok());
+
+    // max_tokens=8192 -> clamped at 2048, window=512.
+    let s8192 = base.scaled_for_max_output(8192);
+    assert_eq!(s8192.min_tokens, 2048);
+    assert_eq!(s8192.window, 512);
+
+    // Very small max_tokens=256 -> clamped at 128, window=128.
+    let s256 = base.scaled_for_max_output(256);
+    assert_eq!(s256.min_tokens, 128);
+    assert_eq!(s256.window, 128);
+    assert!(s256.validate().is_ok());
+
+    // Explicit lower min_tokens is preserved (not raised).
+    let custom = ThinkNudgePolicy {
+        min_tokens: 400,
+        ..base.clone()
+    };
+    let s_custom = custom.scaled_for_max_output(4096);
+    assert_eq!(s_custom.min_tokens, 400);
+    assert_eq!(s_custom.window, 400);
+
+    // Long response caps (>8192) and unbounded (0) keep default policy untouched.
+    assert_eq!(base.scaled_for_max_output(16_384), base);
+    assert_eq!(base.scaled_for_max_output(0), base);
 }
 
 #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::*;
 
@@ -342,7 +342,7 @@ pub struct StreamOptions {
 /// - `"text"`: no constraint (default behavior)
 /// - `"json_object"`: output must be valid JSON
 /// - `"json_schema"`: output must match the provided JSON schema
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type")]
 pub enum ResponseFormat {
     #[serde(rename = "text")]
@@ -354,7 +354,7 @@ pub enum ResponseFormat {
 }
 
 /// JSON schema specification for `response_format.type = "json_schema"`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub struct JsonSchemaSpec {
     /// Schema name (required by OpenAI spec, used for logging).
     pub name: String,
@@ -392,13 +392,17 @@ pub struct ReasoningConfig {
 }
 
 /// vLLM-style chat template kwargs.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub struct ChatTemplateKwargs {
     pub enable_thinking: Option<bool>,
     pub thinking_budget: Option<u32>,
     /// Dense Qwen template control. `None` deliberately leaves the Jinja
     /// variable undefined so the checkpoint's own default applies.
     pub preserve_thinking: Option<bool>,
+    /// Reasoning effort forwarded through `chat_template_kwargs`
+    /// (e.g. `{"chat_template_kwargs": {"reasoning_effort": "low"}}`).
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl ChatTemplateKwargs {
@@ -434,6 +438,20 @@ pub fn qwen38_effort_thinking_budget(effort: &str) -> Option<u32> {
     }
 }
 
+/// Thinking budgets for Muse Glimmer templates whose native
+/// `Reasoning strength: 8/32/256/512.` prompt instruction governs reasoning
+/// length. Only explicit disable values (`"none"` / `"off"`) map to `Some(0)`;
+/// all active effort tiers return `None` so the template's native strength and
+/// model ceiling govern length instead of the generic low-effort cap.
+#[must_use]
+pub fn muse_glimmer_effort_thinking_budget(effort: &str) -> Option<u32> {
+    match effort {
+        "none" | "off" => Some(0),
+        "minimal" | "low" | "medium" | "high" | "xhigh" | "max" => None,
+        _ => None,
+    }
+}
+
 impl ChatCompletionRequest {
     pub(crate) fn validate_rendered_prompt_evidence_nonce(&self) -> Result<(), &'static str> {
         let Some(nonce) = self.rendered_prompt_evidence_nonce.as_deref() else {
@@ -460,13 +478,19 @@ impl ChatCompletionRequest {
         }
     }
 
-    /// Accept both OpenAI reasoning-effort request spellings. The nested
-    /// object wins when both are present.
+    /// Accept OpenAI and vLLM `chat_template_kwargs` reasoning-effort request
+    /// spellings. Precedence: `reasoning.effort` > `reasoning_effort` >
+    /// `chat_template_kwargs.reasoning_effort`.
     pub fn requested_reasoning_effort_value(&self) -> Option<&ReasoningEffort> {
         self.reasoning
             .as_ref()
             .and_then(|r| r.effort.as_ref())
             .or(self.reasoning_effort.as_ref())
+            .or_else(|| {
+                self.chat_template_kwargs
+                    .as_ref()
+                    .and_then(|kw| kw.reasoning_effort.as_ref())
+            })
     }
 
     /// Template-visible effort string (`"low"`, `"medium"`, `"high"`, `"xhigh"`, etc.).
@@ -531,7 +555,9 @@ impl ChatCompletionRequest {
             return true;
         }
         if let Some(ref kw) = self.chat_template_kwargs
-            && (kw.thinking_budget.is_some() || kw.enable_thinking.is_some())
+            && (kw.thinking_budget.is_some()
+                || kw.enable_thinking.is_some()
+                || kw.reasoning_effort.is_some())
         {
             return true;
         }
@@ -693,5 +719,50 @@ where
         RawStop::Str(s) => Ok(vec![s]),
         RawStop::Arr(v) => Ok(v),
         RawStop::Null(()) => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod muse_glimmer_effort_tests {
+    use super::{ChatCompletionRequest, muse_glimmer_effort_thinking_budget};
+
+    #[test]
+    fn chat_template_kwargs_reasoning_effort_resolves_and_marks_explicit() {
+        let req: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "muse-glimmer-1.5-30b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"reasoning_effort": "low"}
+        }))
+        .expect("valid request with chat_template_kwargs.reasoning_effort");
+
+        assert_eq!(req.requested_reasoning_effort(), Some("low"));
+        assert!(req.thinking_explicitly_requested());
+        assert_eq!(
+            req.resolve_thinking_with_effort(false, &muse_glimmer_effort_thinking_budget),
+            (true, None)
+        );
+
+        assert_eq!(muse_glimmer_effort_thinking_budget("none"), Some(0));
+        assert_eq!(muse_glimmer_effort_thinking_budget("off"), Some(0));
+        for effort in ["minimal", "low", "medium", "high", "xhigh", "max"] {
+            assert_eq!(
+                muse_glimmer_effort_thinking_budget(effort),
+                None,
+                "effort={effort}"
+            );
+        }
+
+        let disabled: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "muse-glimmer-1.5-30b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"reasoning_effort": "none"}
+        }))
+        .expect("valid request with reasoning_effort=none");
+        assert_eq!(disabled.requested_reasoning_effort(), Some("none"));
+        assert!(disabled.thinking_explicitly_requested());
+        assert_eq!(
+            disabled.resolve_thinking_with_effort(true, &muse_glimmer_effort_thinking_budget),
+            (false, Some(0))
+        );
     }
 }

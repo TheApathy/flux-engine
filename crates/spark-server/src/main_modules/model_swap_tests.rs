@@ -178,3 +178,176 @@ fn a_different_checkpoint_is_still_a_real_swap_after_carrying() {
     carry_process_flags(&mut next, &previous);
     assert_ne!(previous, next);
 }
+
+// ── offload-to-idle and quick-switch argv construction ──────────────────────
+
+#[test]
+fn build_idle_argv_preserves_process_flags_and_omits_model() {
+    use clap::Parser as _;
+
+    let host = crate::main_modules::model_host::ModelHost::empty();
+    host.set_bound("0.0.0.0".to_string(), 8899);
+    let mut boot = args_for("org/live");
+    boot.bind = "0.0.0.0".to_string();
+    boot.port = 8899;
+    boot.no_tui = true;
+    boot.require_auth = true;
+    boot.auth_token = Some("secret-tok".to_string());
+    boot.cache_dir = Some(std::path::PathBuf::from("/tmp/hf-cache"));
+    boot.dump = Some("/tmp/req.jsonl".to_string());
+    boot.prefix_cache_dir = Some(std::path::PathBuf::from("/tmp/pfx"));
+    host.set_boot_args(boot);
+
+    let argv = super::build_idle_argv(&host);
+    assert_eq!(argv[0], "flux-cli");
+    assert_eq!(argv[1], "serve");
+    assert!(!argv.iter().any(|a| a == "org/live"));
+
+    let parsed = crate::cli::Cli::try_parse_from(&argv).expect("idle argv must parse");
+    let crate::cli::Command::Serve(idle_args) = parsed.command;
+    assert!(idle_args.model.is_none());
+    assert!(idle_args.model_from_path.is_none());
+    assert_eq!(idle_args.bind, "0.0.0.0");
+    assert_eq!(idle_args.port, 8899);
+    assert!(idle_args.no_tui);
+    assert!(idle_args.require_auth);
+    assert_eq!(idle_args.auth_token.as_deref(), Some("secret-tok"));
+    assert_eq!(
+        idle_args.cache_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/hf-cache"))
+    );
+    assert_eq!(idle_args.dump.as_deref(), Some("/tmp/req.jsonl"));
+    assert_eq!(
+        idle_args.prefix_cache_dir.as_deref(),
+        Some(std::path::Path::new("/tmp/pfx"))
+    );
+}
+
+#[test]
+fn build_switch_argv_attaches_drafter_and_preserves_process_flags() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let draft_dir = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4-assistant");
+    std::fs::create_dir_all(&draft_dir).expect("mkdir draft");
+    std::fs::write(
+        draft_dir.join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656}"#,
+    )
+    .expect("write draft config");
+
+    let host = crate::main_modules::model_host::ModelHost::empty();
+    host.set_bound("127.0.0.1".to_string(), 8899);
+    let mut boot = args_for("org/old");
+    boot.port = 8899;
+    boot.no_tui = true;
+    boot.require_auth = true;
+    host.set_boot_args(boot);
+
+    let (args, argv) = super::build_switch_argv(
+        &host,
+        &super::SwitchSpec {
+            model: "/models/Muse-Glimmer-1.5-30B-NVFP4".to_string(),
+            model_type: Some("muse_glimmer".to_string()),
+            drafter_path: Some(draft_dir.clone()),
+            max_seq_len: None,
+            max_batch_size: None,
+            kv_cache_dtype: None,
+        },
+    )
+    .expect("muse_glimmer switch argv builds");
+
+    assert_eq!(
+        args.model.as_deref(),
+        Some("/models/Muse-Glimmer-1.5-30B-NVFP4")
+    );
+    assert!(args.dflash);
+    assert_eq!(
+        args.draft_model.as_deref(),
+        Some(draft_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(args.dflash_gamma, Some(15));
+    assert_eq!(args.dflash_window_size, 2048);
+    assert_eq!(args.dflash_quantization, "nvfp4");
+    assert_eq!(args.kv_cache_dtype, "bf16");
+    assert_eq!(args.port, 8899);
+    assert!(args.no_tui);
+    assert!(args.require_auth);
+    assert!(argv.iter().any(|a| a == "--dflash"));
+    assert!(argv.iter().any(|a| a == "--draft-model"));
+}
+
+#[test]
+fn build_switch_argv_handles_no_drafter_deepseek_qwen4_overrides_and_missing_drafter() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let q4_draft = tmp.path().join("Qwen4-35B-A3B-DFlash2");
+    std::fs::create_dir_all(&q4_draft).expect("mkdir draft");
+    std::fs::write(
+        q4_draft.join("config.json"),
+        r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":2048}"#,
+    )
+    .expect("write draft config");
+
+    let host = crate::main_modules::model_host::ModelHost::empty();
+    host.set_bound("127.0.0.1".to_string(), 8899);
+
+    // DeepSeek built-in DSpark must NOT pass --dflash, and explicit overrides apply.
+    let (ds_args, ds_argv) = super::build_switch_argv(
+        &host,
+        &super::SwitchSpec {
+            model: "/models/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3".to_string(),
+            model_type: Some("deepseek_v41".to_string()),
+            drafter_path: None,
+            max_seq_len: Some(16384),
+            max_batch_size: Some(2),
+            kv_cache_dtype: Some("bf16".to_string()),
+        },
+    )
+    .expect("deepseek switch argv builds");
+    assert!(!ds_args.dflash);
+    assert!(ds_args.draft_model.is_none());
+    assert!(!ds_argv.iter().any(|a| a == "--dflash"));
+    assert_eq!(ds_args.max_seq_len, 16384);
+    assert_eq!(ds_args.max_batch_size, 2);
+    assert_eq!(ds_args.kv_cache_dtype, "bf16");
+
+    // Qwen4 family with drafter enables --qwen4-qsa, bf16 KV, and C=1 default batch size.
+    let (q4_args, _) = super::build_switch_argv(
+        &host,
+        &super::SwitchSpec {
+            model: "/models/Qwen4-35B-A3B-NVFP4-Hybrid".to_string(),
+            model_type: Some("qwen4_moe".to_string()),
+            drafter_path: Some(q4_draft),
+            max_seq_len: None,
+            max_batch_size: None,
+            kv_cache_dtype: None,
+        },
+    )
+    .expect("qwen4 switch argv builds");
+    assert!(q4_args.dflash);
+    assert!(q4_args.qwen4_qsa);
+    assert_eq!(q4_args.kv_cache_dtype, "bf16");
+    assert_eq!(q4_args.max_batch_size, 1);
+
+    // Nonexistent drafter path must fail synchronously before touching any state.
+    let err = super::build_switch_argv(
+        &host,
+        &super::SwitchSpec {
+            model: "/models/Muse-Glimmer-1.5-30B-NVFP4".to_string(),
+            model_type: Some("muse_glimmer".to_string()),
+            drafter_path: Some(tmp.path().join("does-not-exist-drafter")),
+            max_seq_len: None,
+            max_batch_size: None,
+            kv_cache_dtype: None,
+        },
+    )
+    .expect_err("missing drafter must fail closed");
+    assert!(
+        err.to_string().contains("does not exist"),
+        "unexpected error: {err:#}"
+    );
+}
+
+#[test]
+fn offload_to_idle_is_noop_when_host_is_already_empty() {
+    let host = Arc::new(crate::main_modules::model_host::ModelHost::empty());
+    assert!(super::offload_to_idle(&host).is_ok());
+}

@@ -5,7 +5,7 @@
 
 use super::types::{MlaWeights, Qwen3AttentionLayer};
 use crate::layers::FfnComponent;
-use crate::weight_map::DenseWeight;
+use crate::weight_map::{DenseWeight, QuantWeight, QuantizedWeight};
 
 impl Qwen3AttentionLayer {
     pub fn set_qwen4_hyperconnections(
@@ -115,7 +115,7 @@ impl Qwen3AttentionLayer {
         self.o_dense_bf16_decode = Some(o);
     }
 
-    /// Set post-sublayer norms (Gemma-4: 4-norm residual structure).
+    /// Set post-sublayer norms (Gemma-4 / Muse Glimmer: 4-norm residual structure).
     pub fn set_post_sublayer_norms(
         &mut self,
         post_attn_out: DenseWeight,
@@ -123,6 +123,17 @@ impl Qwen3AttentionLayer {
     ) {
         self.post_attn_out_norm = Some(post_attn_out);
         self.post_ffn_out_norm = Some(post_ffn_out);
+    }
+
+    /// Override epsilon used by `post_attn_out_norm` / `post_ffn_out_norm`.
+    pub fn set_post_norm_eps(&mut self, eps: f32) {
+        self.post_norm_eps = Some(eps);
+    }
+
+    /// Install a separate attention output gate projection (`attn_out *= sigmoid(gate(normed))`).
+    pub fn set_attn_gate_proj(&mut self, gate: QuantWeight, gate_nvfp4_t: Option<QuantizedWeight>) {
+        self.attn_gate_proj = Some(gate);
+        self.attn_gate_proj_nvfp4_t = gate_nvfp4_t;
     }
 
     /// Set per-layer scalar (Gemma-4: hidden_states *= scalar at end of

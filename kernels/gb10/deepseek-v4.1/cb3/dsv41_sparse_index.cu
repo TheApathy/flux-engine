@@ -172,6 +172,138 @@ __device__ void index_score_body(
     OUT[(size_t)t * n_pad + n] = valid ? score : -INFINITY;
 }
 
+constexpr int BT_SCORE = 16;   // query tokens per CTA in tiled prefill score
+
+// Tiled query-batch score kernel: one block = BT_SCORE tokens x BN (128) keys.
+// Loads the 32 KB IK key tile ONCE into smem and reuses it across up to 16 query tokens
+// (up to 16x fewer IK DRAM reads). Early-exits entire causal upper-triangle tiles and
+// zero-candidate tiles before reading IK or Q, and skips individually masked rows inside
+// mixed tiles. Uses exactly 48 KiB static smem (32 KB sk + 8 KB sq + 8 KB per-warp ss_half)
+// so it stays AOT-CUBIN with 2 CTAs/SM occupancy, and executes the exact same WMMA 16x16x16
+// + round_bf16 + head_sum<ORDER> chain as index_score_body (bit-identical by construction).
+template <bool ROUND, int ORDER>
+__device__ void index_score_bt16_body(
+    const __nv_bfloat16* __restrict__ Q,     // [T, H, DH]
+    const __nv_bfloat16* __restrict__ IK,    // [n_keys, DH]
+    const float* __restrict__ W,             // [T, H]
+    const uint32_t* __restrict__ CAND,       // [T, cand_ld / 256] block bits, or nullptr
+    float* __restrict__ OUT,                 // [T, n_pad]
+    int T, int n_keys, int n_pad, long long pos0, int ratio, int cand_ld)
+{
+    using namespace nvcuda;
+    __shared__ __align__(32) __nv_bfloat16 sk[BN * DH];        // 32 KB
+    __shared__ __align__(32) __nv_bfloat16 sq[H * DH];         //  8 KB
+    __shared__ __align__(32) float ss_half[4][16][32];         //  8 KB (4 warps x 16 heads x 32 keys)
+
+    const int n0 = (int)blockIdx.x * BN;
+    const int t0 = (int)blockIdx.y * BT_SCORE;
+    const int t_cnt = min(BT_SCORE, T - t0);
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int n = n0 + tid;
+
+    // Uniform per-row 16-bit candidate/causal activity mask for this [n0, n0 + 128) tile.
+    uint16_t row_mask[BT_SCORE];
+    uint32_t any_mask = 0u;
+    const int cand_w_off = n0 >> 8;
+    const int cand_shift = (n0 >> 3) & 31;
+    const int cand_words_per_row = cand_ld >> 8;
+#pragma unroll
+    for (int dt = 0; dt < BT_SCORE; ++dt) {
+        uint32_t m16 = 0u;
+        if (dt < t_cnt) {
+            const int t = t0 + dt;
+            const long long lens = (pos0 + t + 1) / ratio;
+            if (n0 < lens) {
+                if (CAND == nullptr) {
+                    m16 = 0xFFFFu;
+                } else if (n0 < cand_ld) {
+                    m16 = (CAND[(size_t)t * (size_t)cand_words_per_row + (size_t)cand_w_off] >> cand_shift) & 0xFFFFu;
+                }
+            }
+        }
+        row_mask[dt] = (uint16_t)m16;
+        any_mask |= m16;
+    }
+
+    if (any_mask == 0u) {
+        if (n < n_pad) {
+            for (int dt = 0; dt < t_cnt; ++dt) {
+                OUT[(size_t)(t0 + dt) * (size_t)n_pad + (size_t)n] = -INFINITY;
+            }
+        }
+        return;
+    }
+
+    // Load IK[n0..n0+128) ONCE for the entire BT_SCORE query strip.
+    uint4* kdst = reinterpret_cast<uint4*>(sk);
+    for (int i = tid; i < BN * DH / 8; i += SCORE_THREADS) {
+        const int kn = n0 + i / (DH / 8);
+        kdst[i] = kn < n_keys ? reinterpret_cast<const uint4*>(IK + (size_t)kn * DH)[i % (DH / 8)]
+                              : make_uint4(0, 0, 0, 0);
+    }
+    __syncthreads();
+
+    for (int dt = 0; dt < t_cnt; ++dt) {
+        const int t = t0 + dt;
+        const uint32_t m16 = (uint32_t)row_mask[dt];
+        if (m16 == 0u) {
+            if (n < n_pad) OUT[(size_t)t * (size_t)n_pad + (size_t)n] = -INFINITY;
+            continue;
+        }
+
+        const uint4* qsrc = reinterpret_cast<const uint4*>(Q + (size_t)t * H * DH);
+        uint4* qdst = reinterpret_cast<uint4*>(sq);
+        for (int i = tid; i < H * DH / 8; i += SCORE_THREADS) qdst[i] = qsrc[i];
+        __syncthreads();
+
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2][2];
+#pragma unroll
+        for (int m = 0; m < 2; ++m)
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::fill_fragment(acc[m][j], 0.f);
+#pragma unroll
+        for (int k = 0; k < DH; k += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> a[2];
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b[2];
+#pragma unroll
+            for (int m = 0; m < 2; ++m) wmma::load_matrix_sync(a[m], sq + (m * 16) * DH + k, DH);
+#pragma unroll
+            for (int j = 0; j < 2; ++j) wmma::load_matrix_sync(b[j], sk + (warp * 32 + j * 16) * DH + k, DH);
+#pragma unroll
+            for (int m = 0; m < 2; ++m)
+#pragma unroll
+                for (int j = 0; j < 2; ++j) wmma::mma_sync(acc[m][j], a[m], b[j], acc[m][j]);
+        }
+
+        float v[H];
+        const float* wt = W + (size_t)t * H;
+#pragma unroll
+        for (int m = 0; m < 2; ++m) {
+            wmma::store_matrix_sync(&ss_half[warp][0][0], acc[m][0], 32, wmma::mem_row_major);
+            wmma::store_matrix_sync(&ss_half[warp][0][16], acc[m][1], 32, wmma::mem_row_major);
+            __syncwarp();
+#pragma unroll
+            for (int h = 0; h < 16; ++h) {
+                float s = ss_half[warp][h][lane];
+                if (ROUND) s = round_bf16(s);
+                v[m * 16 + h] = fmaxf(s, 0.f) * wt[m * 16 + h];
+            }
+            __syncwarp();
+        }
+        if (n < n_pad) {
+            const long long lens = (pos0 + t + 1) / ratio;
+            bool valid = n < lens;
+            if (CAND != nullptr) {
+                valid = valid && n < cand_ld && (((m16 >> (tid >> 3)) & 1u) != 0u);
+            }
+            OUT[(size_t)t * (size_t)n_pad + (size_t)n] = valid ? head_sum<ORDER>(v) : -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
 // ------------------------------------------------------------------ block radix select
 // Orderable key: larger float -> larger key. -inf and NaN are "not selectable".
 __device__ __forceinline__ uint32_t key_of(float f) {
@@ -229,7 +361,7 @@ struct Threshold {
     int k;
 };
 constexpr int NO_TIE_SENTINEL = 0x7fffffff;
-constexpr int SMEM_BROW_CAP = 8192;
+constexpr int SMEM_BROW_CAP = 16384;
 constexpr int TOPK_CAND_CAP = 5504;
 
 struct TopkFastSmem {
@@ -527,6 +659,14 @@ dsv41_index_score(const __nv_bfloat16* Q, const __nv_bfloat16* IK, const float* 
     index_score_body<true, HEAD_SUM_ORDER>(Q, IK, W, CAND, OUT, n_keys, n_pad, pos0, ratio, cand_ld, sq, sbuf);
 }
 
+extern "C" __global__ void __launch_bounds__(SCORE_THREADS, 2)
+dsv41_index_score_bt16(const __nv_bfloat16* Q, const __nv_bfloat16* IK, const float* W,
+                       const uint32_t* CAND, float* OUT, int T, int n_keys, int n_pad,
+                       long long pos0, int ratio, int cand_ld)
+{
+    index_score_bt16_body<true, HEAD_SUM_ORDER>(Q, IK, W, CAND, OUT, T, n_keys, n_pad, pos0, ratio, cand_ld);
+}
+
 // In-CTA bitonic sort of 512 uint32_t values using warp shuffles for stride < 32.
 __device__ __forceinline__ uint32_t bitonic_sort_512(uint32_t val, uint32_t* s_buf) {
     const int tid = threadIdx.x;
@@ -613,12 +753,10 @@ __device__ __forceinline__ void topk_row_fast(const float* row, long long* out, 
         const bool s1 = selectable(v.y);
         const bool s2 = selectable(v.z);
         const bool s3 = selectable(v.w);
-        if (__any_sync(0xffffffffu, s0 || s1 || s2 || s3)) {
-            warp_hist_add(smem.hist13, s0 ? (int)(key_of(v.x) >> 19) : 0, s0);
-            warp_hist_add(smem.hist13, s1 ? (int)(key_of(v.y) >> 19) : 0, s1);
-            warp_hist_add(smem.hist13, s2 ? (int)(key_of(v.z) >> 19) : 0, s2);
-            warp_hist_add(smem.hist13, s3 ? (int)(key_of(v.w) >> 19) : 0, s3);
-        }
+        if (s0) atomicAdd(&smem.hist13[key_of(v.x) >> 19], 1);
+        if (s1) atomicAdd(&smem.hist13[key_of(v.y) >> 19], 1);
+        if (s2) atomicAdd(&smem.hist13[key_of(v.z) >> 19], 1);
+        if (s3) atomicAdd(&smem.hist13[key_of(v.w) >> 19], 1);
     }
     __syncthreads();
 
@@ -961,20 +1099,30 @@ __device__ __forceinline__ void candidates_row(const float* row, float* brow, fl
 
 // One block per row. OUT_IDX: [T, 512] int64, ascending selected columns then -1.
 // kmax = min(512, n_c) -- the caller passes it so a short bucket cannot ask for more.
+// When ratio > 0, causally clamps the scanned width to round_up_4((pos0 + t + 1) / ratio) <= n_pad
+// because all columns >= (pos0 + t + 1) / ratio are guaranteed -INFINITY (0-bit diff).
 extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
-dsv41_index_topk(const float* SCORE, long long* OUT_IDX, int n_pad, int kmax)
+dsv41_index_topk(const float* SCORE, long long* OUT_IDX, int n_pad, int kmax,
+                 long long pos0 = 0, int ratio = 0)
 {
     __shared__ __align__(16) TopkFastSmem smem;
-    topk_row_fast(SCORE + (size_t)blockIdx.x * n_pad, OUT_IDX + (size_t)blockIdx.x * TOPK, n_pad, kmax, smem);
+    int n_row = n_pad;
+    if (ratio > 0) {
+        const long long lens = (pos0 + (long long)blockIdx.x + 1) / ratio;
+        const long long lim = lens <= 0 ? 0 : ((lens + 3) & ~3ll);
+        n_row = lim < (long long)n_pad ? (int)lim : n_pad;
+    }
+    topk_row_fast(SCORE + (size_t)blockIdx.x * n_pad, OUT_IDX + (size_t)blockIdx.x * TOPK, n_row, kmax, smem);
 }
 
 // Layer 20 only. BLOCK_SCORE: [T, n_pad/block_size] fp32 scratch. CAND: [T, n_pad/256] u32 bits.
-// block_size must be a multiple of 8 (the bit granularity).
-extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
+// block_size must be a multiple of 8 (the bit granularity). Uses dynamic SMEM for `s_brow` so
+// contexts up to 131,072 tokens (`nb <= 16384`, 64 KiB SMEM) stay 100% in SMEM without spilling.
+extern "C" __global__ void __launch_bounds__(SEL_THREADS)
 dsv41_select_candidates(const float* SCORE, float* BLOCK_SCORE, uint32_t* CAND, int n_pad,
                         long long pos0, int ratio, int topk_blocks, int block_size)
 {
-    __shared__ __align__(16) float s_brow[SMEM_BROW_CAP];
+    extern __shared__ __align__(16) float s_brow[];
     __shared__ int hist[256];
     __shared__ int scratch[2 * (SEL_THREADS / 32)];
     const int t = blockIdx.x;
@@ -1185,7 +1333,7 @@ extern "C" __global__ void __launch_bounds__(256) dsv41_gemm_f32_nt_v2(
 // call at T=6 in Nsight Systems). This one tiles N by 8 (64 CTAs) and never splits K, which would
 // change the order. Double-buffered smem, K % 128 == 0.
 namespace dsv41_gemv {
-constexpr int NB = 8, KC = 128, MMAX = 16;
+constexpr int NB = 8, KC = 128, MMAX = 32;
 }
 extern "C" __global__ void __launch_bounds__(256) dsv41_gemv_f32_nt(
     const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C, int M, int N, int K)
@@ -1258,17 +1406,22 @@ extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
 dsv41_index_topk_dev(const float* SCORE, long long* OUT_IDX, int ld, const int* DSTART, int ratio)
 {
     __shared__ __align__(16) TopkFastSmem smem;
-    const long long n_c = (DSTART[0] + (long long)gridDim.x) / ratio;
+    const long long start = DSTART[0];
+    const long long n_c = (start + (long long)gridDim.x) / ratio;
+    const int n_pad = score_width_of(n_c);
+    const long long lens = (start + (long long)blockIdx.x + 1) / ratio;
+    const long long lim = lens <= 0 ? 0 : ((lens + 3) & ~3ll);
+    const int n_row = lim < (long long)n_pad ? (int)lim : n_pad;
     // kmax = TOPK: the dynamic path's min(TOPK, n_c) is implied, because radix_threshold clamps k
     // to the finite count, and at most n_c columns are finite.
-    topk_row_fast(SCORE + (size_t)blockIdx.x * ld, OUT_IDX + (size_t)blockIdx.x * TOPK, score_width_of(n_c), TOPK, smem);
+    topk_row_fast(SCORE + (size_t)blockIdx.x * ld, OUT_IDX + (size_t)blockIdx.x * TOPK, n_row, TOPK, smem);
 }
 
-extern "C" __global__ void __launch_bounds__(SEL_THREADS, 2)
+extern "C" __global__ void __launch_bounds__(SEL_THREADS)
 dsv41_select_candidates_dev(const float* SCORE, float* BLOCK_SCORE, uint32_t* CAND, int ld,
                             const int* DSTART, int ratio, int topk_blocks, int block_size)
 {
-    __shared__ __align__(16) float s_brow[SMEM_BROW_CAP];
+    extern __shared__ __align__(16) float s_brow[];
     __shared__ int hist[256];
     __shared__ int scratch[2 * (SEL_THREADS / 32)];
     const int t = blockIdx.x;

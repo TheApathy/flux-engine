@@ -33,6 +33,7 @@ pub(super) fn build(fmt: ReasoningFormat) -> Box<dyn ReasoningParser> {
             prompt_opens_think: false,
         }),
         ReasoningFormat::Gemma4 => Box::new(Gemma4ReasoningParser),
+        ReasoningFormat::MuseGlimmer => Box::new(MuseGlimmerReasoningParser),
     }
 }
 
@@ -226,5 +227,37 @@ impl ReasoningParser for Gemma4ReasoningParser {
                 }
             }
         }
+    }
+}
+
+// ── Muse Glimmer 1.5 multi-channel parser ───────────────────────────────────
+
+/// Meta Muse Glimmer 1.5 channel reasoning parser (`to=self<|message|>...<|eom|>`).
+///
+/// `<|eom|>` (`200007`) is shared across `to=self`, `to=commentary`, and
+/// parallel `to=<tool>` messages, so [`ReasoningParser::end_token_id`] MUST
+/// return `None` to prevent the generic scheduler from treating `<|eom|>` as a
+/// single-token `</think>` boundary.
+pub(super) struct MuseGlimmerReasoningParser;
+
+impl ReasoningParser for MuseGlimmerReasoningParser {
+    fn name(&self) -> &str {
+        "muse_glimmer"
+    }
+
+    fn start_tag(&self) -> &str {
+        "<|start|>assistant to=self<|message|>"
+    }
+
+    fn end_tag(&self) -> &str {
+        "<|eom|>"
+    }
+
+    fn end_token_id(&self, _tokenizer: &crate::tokenizer::ChatTokenizer) -> Option<u32> {
+        None
+    }
+
+    fn extract_thinking(&self, text: &str, enable_thinking: bool) -> (Option<String>, String) {
+        crate::muse_glimmer::extract_thinking(text, enable_thinking)
     }
 }

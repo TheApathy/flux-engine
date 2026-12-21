@@ -89,11 +89,30 @@ fn compact(source: &str) -> String {
 fn deepseek_vision_angles_kernel_is_required_before_scratch_allocation() {
     let source = compact(include_str!("mod.rs"));
     assert!(source.contains("angles:KernelHandle"));
-    let load = source
-        .find("angles:gpu.kernel(\"deepseek_vision_angles\",\"deepseek_vision_angles\")?")
-        .expect("new angle kernel must be a required handle, not an optional fallback");
-    // The scratch arena is allocated through the (owned or unowned) DeviceAllocs guard.
-    assert!(load < source.find("letarena=allocs.alloc(gpu,bytes)?").unwrap());
+    let load_with = source
+        .split_once("fnload_with(")
+        .expect("load_with missing")
+        .1
+        .split_once("fnensure_scratch")
+        .expect("ensure_scratch missing")
+        .0;
+    assert!(
+        load_with
+            .contains("angles:gpu.kernel(\"deepseek_vision_angles\",\"deepseek_vision_angles\")?"),
+        "new angle kernel must be a required handle in load_with, not an optional fallback"
+    );
+    assert!(
+        !load_with.contains("gpu.alloc("),
+        "load_with must not eagerly allocate scratch"
+    );
+    let ensure_scratch = source
+        .split_once("fnensure_scratch")
+        .expect("ensure_scratch missing")
+        .1;
+    assert!(
+        ensure_scratch.contains("letarena=gpu.alloc(bytes)?;"),
+        "lazy scratch allocation must live inside ensure_scratch"
+    );
 }
 
 #[test]

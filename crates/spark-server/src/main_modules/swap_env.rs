@@ -44,8 +44,10 @@ const PROCESS_FLAGS: &[(&str, bool)] = &[
     ("--bind", true),
     ("--host", true),
     ("--dump", true),
+    ("--cache-dir", true),
     ("--auth-tokens-file", true),
     ("--auth-token", true),
+    ("--api-key", true),
     ("--require-auth", false),
     ("--no-tui", false),
 ];

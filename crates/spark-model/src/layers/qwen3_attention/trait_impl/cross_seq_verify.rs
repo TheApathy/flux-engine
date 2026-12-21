@@ -1537,45 +1537,47 @@ impl Qwen3AttentionLayer {
         }
 
         // 2. Lifted RoPE across all `rows = C * k`
-        match batch_rope {
-            CrossSeqBatchRope::StridedYarnScaled => {
-                let block_x = (rotary_dim / 2).next_power_of_two().clamp(32, 128);
-                spark_runtime::kernel_args::KernelLaunch::new(
-                    ctx.gpu,
-                    self.rope_strided_yarn_scaled_k,
-                )
-                .grid([nq + nkv, rows as u32, 1])
-                .block([block_x, 1, 1])
-                .arg_ptr(qkv)
-                .arg_ptr(frame_meta.positions)
-                .arg_u32(rows as u32)
-                .arg_u32(qkv_row_stride_elems)
-                .arg_u32(k_offset_bf16)
-                .arg_u32(nq)
-                .arg_u32(nkv)
-                .arg_u32(hd)
-                .arg_u32(rotary_dim)
-                .arg_ptr(self.qwen4_yarn_inv_freq)
-                .arg_f32(rope_theta)
-                .arg_f32(self.qwen4_yarn_attention_factor)
-                .launch(stream)?;
-            }
-            CrossSeqBatchRope::StridedScalar => {
-                ops::rope_strided_b3(
-                    ctx.gpu,
-                    self.rope_strided_b3_k,
-                    qkv,
-                    frame_meta.positions,
-                    rows as u32,
-                    qkv_row_stride_elems,
-                    k_offset_bf16,
-                    nq,
-                    nkv,
-                    hd,
-                    rotary_dim,
-                    rope_theta,
-                    stream,
-                )?;
+        if rope_theta != 0.0 {
+            match batch_rope {
+                CrossSeqBatchRope::StridedYarnScaled => {
+                    let block_x = (rotary_dim / 2).next_power_of_two().clamp(32, 128);
+                    spark_runtime::kernel_args::KernelLaunch::new(
+                        ctx.gpu,
+                        self.rope_strided_yarn_scaled_k,
+                    )
+                    .grid([nq + nkv, rows as u32, 1])
+                    .block([block_x, 1, 1])
+                    .arg_ptr(qkv)
+                    .arg_ptr(frame_meta.positions)
+                    .arg_u32(rows as u32)
+                    .arg_u32(qkv_row_stride_elems)
+                    .arg_u32(k_offset_bf16)
+                    .arg_u32(nq)
+                    .arg_u32(nkv)
+                    .arg_u32(hd)
+                    .arg_u32(rotary_dim)
+                    .arg_ptr(self.qwen4_yarn_inv_freq)
+                    .arg_f32(rope_theta)
+                    .arg_f32(self.qwen4_yarn_attention_factor)
+                    .launch(stream)?;
+                }
+                CrossSeqBatchRope::StridedScalar => {
+                    ops::rope_strided_b3(
+                        ctx.gpu,
+                        self.rope_strided_b3_k,
+                        qkv,
+                        frame_meta.positions,
+                        rows as u32,
+                        qkv_row_stride_elems,
+                        k_offset_bf16,
+                        nq,
+                        nkv,
+                        hd,
+                        rotary_dim,
+                        rope_theta,
+                        stream,
+                    )?;
+                }
             }
         }
 

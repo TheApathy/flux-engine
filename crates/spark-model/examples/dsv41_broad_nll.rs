@@ -7,7 +7,7 @@
 //!
 //! Environment variables:
 //! - `ATLAS_DSV41_EVAL_MODEL_DIR`: checkpoint directory
-//!   (default: `/home/flocka/models/DeepSeek-V4.1-Flash-1214-QTIP-APEX-K384`)
+//!   (default: `/models/DeepSeek-V4.1-Flash-1214-QTIP-APEX-K384`)
 //! - `ATLAS_DSV41_EVAL_JSON`: evaluation prompt suite JSON
 //!   (default: `/tmp/dsv41_apex/broad_eval_prompts.json`)
 //! - `ATLAS_DSV41_EVAL_OUT_JSON`: optional path to write structured JSON metrics
@@ -40,7 +40,7 @@ const MAX_CHUNK: usize = 512;
 /// Rank cutoff for Top-K target-token hit rate.
 const TOP_K: usize = 5;
 
-const DEFAULT_MODEL_DIR: &str = "/home/flocka/models/DeepSeek-V4.1-Flash-1214-QTIP-APEX-K384";
+const DEFAULT_MODEL_DIR: &str = "/models/DeepSeek-V4.1-Flash-1214-QTIP-APEX-K384";
 const DEFAULT_EVAL_JSON: &str = "/tmp/dsv41_apex/broad_eval_prompts.json";
 
 #[derive(Debug, Deserialize)]

@@ -616,6 +616,7 @@ impl BlockDiffusionDraftHead {
                     can_use_k32,
                 )
             };
+            self.maybe_softcap_logits(gpu, self.scratch.logits, gamma_eff * lm_stride, stream)?;
             if use_radix_topk {
                 let (num_rows, vocab_u32, k_u32) = validate_selector_shortlist(
                     gamma_eff,
@@ -1142,6 +1143,37 @@ impl BlockDiffusionDraftHead {
                 stream,
             );
         }
+        if rows >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M as usize {
+            let graph_capture = spark_runtime::gpu_capture_region::active_capture_region()
+                .is_some()
+                || gpu.stream_is_capturing(stream);
+            if ops::try_cublaslt_nvfp4_multiseq_single(
+                gpu,
+                norm_noise,
+                &hot.weight,
+                logits_out,
+                rows as u32,
+                lm_vocab,
+                h,
+                lm_vocab,
+                graph_capture,
+                "dflash_hot_lm_head_batched",
+                stream,
+            )? {
+                static HOT_CUBLASLT_RECEIPT: std::sync::Once = std::sync::Once::new();
+                HOT_CUBLASLT_RECEIPT.call_once(|| {
+                    tracing::info!(
+                        rows,
+                        hot_vocab = hot.vocab,
+                        prefix_len = hot.prefix_len,
+                        tail_base = hot.tail_base,
+                        hidden = h,
+                        "DFLASH_HOT_VOCAB_LM_HEAD_CUBLASLT_ENGAGED"
+                    );
+                });
+                return Ok(());
+            }
+        }
         if should_use_coalesced_nvfp4_lm_head(LmHeadNvfp4Mode::CoalescedTc, rows)
             && crate::layers::qwen4_fast_proj::try_coalesced_nvfp4_w4a16_gemm(
                 gpu,
@@ -1388,6 +1420,28 @@ impl BlockDiffusionDraftHead {
             )?
         {
             return Ok(());
+        }
+        if rows >= crate::layers::dense_ffn::CUBLASLT_NVFP4_MIN_M
+            && let Some(nvfp4_exact) = self.lm_head_shared_nvfp4_exact.as_ref()
+        {
+            let graph_capture = spark_runtime::gpu_capture_region::active_capture_region()
+                .is_some()
+                || gpu.stream_is_capturing(stream);
+            if crate::layers::ops::try_cublaslt_nvfp4_multiseq_single(
+                gpu,
+                norm_noise,
+                nvfp4_exact,
+                logits_out,
+                rows,
+                lm_vocab,
+                h,
+                lm_vocab,
+                graph_capture,
+                "dflash_lm_head_batched",
+                stream,
+            )? {
+                return Ok(());
+            }
         }
         let nvfp4 = self
             .lm_head_shared_t

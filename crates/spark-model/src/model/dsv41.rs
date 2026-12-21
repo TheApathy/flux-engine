@@ -31,7 +31,7 @@ use crate::weight_loader::deepseek_v41::device_allocs::{DeviceAllocs, SharedGpu}
 use crate::weight_loader::deepseek_v41::dspark::{B, Dspark, MAX_BATCH_DSPARK, T_VERIFY};
 use crate::weight_loader::deepseek_v41::forward::{PassHook, PrefillMode, V41Forward, V41Seq};
 use crate::weight_loader::deepseek_v41::fwd::{Tap, V41Dims, V41RoutedMoe};
-use crate::weight_loader::deepseek_v41::ops::{Dsv41Kernels, MM_TILE, Ops};
+use crate::weight_loader::deepseek_v41::ops::{BATCH_VERIFY_MAX_T, Dsv41Kernels, Ops};
 
 /// `swiglu_limit` and `routed_scaling_factor` of the checkpoint's text_config, shared by the
 /// main routed MoE and the DSpark drafter's MoE.
@@ -39,8 +39,8 @@ const MOE_SWIGLU_LIMIT: f32 = 10.0;
 const MOE_ROUTE_SCALE: f32 = 1.5;
 
 /// Maximum concurrent sequences supported by [`Dsv41Model`] (`decode_batch` + `Dsv41SparseCore`
-/// `DECODE_MAX_T` + `GEMV_MAX_M`).
-pub const DSV41_MAX_BATCH_SIZE: usize = crate::weight_loader::deepseek_v41::ops::GEMV_MAX_M;
+/// `BATCH_DECODE_MAX_T` + batched DSpark `MAX_BATCH_DSPARK = 16`).
+pub const DSV41_MAX_BATCH_SIZE: usize = MAX_BATCH_DSPARK;
 
 /// ATLAS_LOG_PINNED_ALGO=1: print the stream and every ATLAS_*/DSV41_* variable, so a serve
 /// process and a driver process can be diffed for the environment they actually ran with.
@@ -270,15 +270,16 @@ fn dspark_batch_enabled() -> bool {
     *ON.get_or_init(|| std::env::var("DSV41_DSPARK_BATCH").as_deref() != Ok("0"))
 }
 
-/// Draft count `k` for a batched DSpark step of `batch` concurrent sequences (`2..=6`) so both
-/// `batch * (k + 1) <= MM_TILE (16)` and `batch * B <= MTP_MAX_T (32)` hold.
-/// Returns `Ok((k, is_pinned))` where `is_pinned` is `true` when `DSV41_DSPARK_BATCH_K` overrides
+/// Draft count `k` for a batched DSpark step of `batch` concurrent sequences
+/// (`2..=MAX_BATCH_DSPARK`, i.e. `2..=16`) so both `batch * (k + 1) <= BATCH_VERIFY_MAX_T (80)`
+/// and `batch * B <= MTP_MAX_T (80)` hold.
+/// Returns `Some((k, is_pinned))` where `is_pinned` is `true` when `DSV41_DSPARK_BATCH_K` overrides
 /// the default/adaptive choice.
 fn dspark_batch_k(batch: usize) -> Option<(usize, bool)> {
     if !(2..=MAX_BATCH_DSPARK).contains(&batch) || !dspark_batch_enabled() {
         return None;
     }
-    let max_k = (MM_TILE / batch).saturating_sub(1).min(B);
+    let max_k = (BATCH_VERIFY_MAX_T / batch).saturating_sub(1).min(B);
     if max_k == 0 {
         return None;
     }
@@ -313,8 +314,14 @@ fn choose_batch_adaptive_k(
         return max_k;
     }
     let c = batch as f64;
-    let draft_ms = 6.5 + 1.8 * c;
-    let plain_ms = 22.0 + 18.0 * c;
+    // Calibrated on GB10 with `QTIP-APEX-72G-V2` (`QTIPA002`, `40/40 UMA`, `0%` pruned) on
+    // heterogeneous `C=2..=4` batches (distinct prompts; identical-prompt batches verify faster
+    // due to MoE expert-union overlap, e.g. `Sync Rust4` at `C=4, k=3` = `100.6-110.5 ms`):
+    // C=2: plain=60.2ms, draft=7.9-8.6ms, verify+commit(k=1/2/3)=72.0/82.0/91.1ms;
+    // C=3: plain=68.5ms, draft=9.0-9.8ms, verify+commit(k=1/2/3)=87.2/111.1/117.8ms;
+    // C=4: plain=75.2-77.5ms, draft=11.2-12.1ms, verify+commit(k=2/3)=123.1-124.8/133.9-140.8ms.
+    let draft_ms = 5.0 + 1.65 * c;
+    let plain_ms = 42.5 + 8.6 * c;
     let (mut best_k, mut best_rate) = (0usize, 1.0 / plain_ms);
     for k in 1..=max_k {
         let mut expected_sum = 0.0;
@@ -328,7 +335,8 @@ fn choose_batch_adaptive_k(
             expected_sum += exp_b;
         }
         let mean_expected = expected_sum / conds.len() as f64;
-        let verify_ms = 34.0 + 16.0 * c + 7.5 * c * (k as f64);
+        // Anchor k=0 strictly at plain_ms so verify(k=1) is never modeled faster than plain decode.
+        let verify_ms = plain_ms + 1.8 + 5.15 * c * (k as f64);
         let rate = mean_expected / (draft_ms + verify_ms);
         if rate > best_rate {
             best_rate = rate;
@@ -423,30 +431,38 @@ impl Dsv41Model {
         let shared: SharedGpu = gpu;
         let gpu: &dyn GpuBackend = shared.as_ref();
         let dims = V41Dims::from_config(config)?;
-        let kernels_owned = Dsv41Kernels::load(gpu)?;
-        let kernels = &kernels_owned;
+        let mut kernels_owned = Dsv41Kernels::load(gpu)?;
         let stream = gpu.default_stream();
+        log_run_identity("serve", stream);
+        let threads = std::env::var("ATLAS_DSV41_ENGRAM_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        let mut fwd = {
+            let ops = Ops {
+                gpu,
+                k: &kernels_owned,
+                stream,
+            };
+            V41Forward::load(
+                store,
+                &ops,
+                dims,
+                config.vocab_size,
+                config.num_hidden_layers,
+                max_chunk,
+                max_seq,
+                model_dir,
+                threads,
+            )?
+        };
+        kernels_owned.mxfp8_scratch = fwd.scratch.mxfp8_scratch;
+        let kernels = &kernels_owned;
         let ops = Ops {
             gpu,
             k: kernels,
             stream,
         };
-        log_run_identity("serve", stream);
-        let threads = std::env::var("ATLAS_DSV41_ENGRAM_THREADS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(128);
-        let mut fwd = V41Forward::load(
-            store,
-            &ops,
-            dims,
-            config.vocab_size,
-            config.num_hidden_layers,
-            max_chunk,
-            max_seq,
-            model_dir,
-            threads,
-        )?;
         let mtp_apex_dir = if crate::weight_loader::deepseek_v41::dspark_enabled()
             && crate::weight_loader::deepseek_v41::has_mtp_qtip_apex(model_dir)
         {
@@ -482,29 +498,54 @@ impl Dsv41Model {
         }
         fwd.own_allocations(shared.clone());
         fwd.vision = load_vision(store, model_dir, dims.hidden, &shared)?;
-        // Build shared 16 KB QTIP LUT4096 once when either backbone or MTP-QTIP-APEX needs it.
+        // Build shared 16 KB QTIP LUT4096 once (preferring direct `qtip_lut4096_f16.bin` over
+        // `qtip_lut256_f16.bin`) and isolate backbone vs MTP LUTs if MTP ships a distinct local LUT
+        // (e.g. QTIP-APEX-V3 backbone + V2 MTP).
         let fq15_dir =
             model_dir.join(crate::weight_loader::deepseek_v41::fq15_moe::FQ15_PACK_SUBDIR);
-        let backbone_lut = fq15_dir.join("qtip_lut256_f16.bin");
+        let backbone_lut_path =
+            crate::weight_loader::deepseek_v41::fq15_moe::resolve_qtip_lut_path(&fq15_dir);
         let backbone_uses_qtip_lut = custom_moe.is_none()
             && fq15_dir.join("manifest.json").is_file()
-            && backbone_lut.is_file();
-        let shared_lut = if mtp_apex_dir.is_some() || backbone_uses_qtip_lut {
-            let lut_path = if backbone_lut.is_file() {
-                backbone_lut
-            } else if let Some(dir) = mtp_apex_dir.as_deref() {
-                dir.join("qtip_lut256_f16.bin")
+            && backbone_lut_path.is_some();
+        let backbone_shared_lut =
+            if backbone_uses_qtip_lut && let Some(ref lut_path) = backbone_lut_path {
+                Some(
+                    crate::weight_loader::deepseek_v41::fq15_moe::load_shared_qtip_lut(
+                        &shared, lut_path,
+                    )?,
+                )
             } else {
-                backbone_lut
+                None
             };
-            Some(
-                crate::weight_loader::deepseek_v41::fq15_moe::load_shared_qtip_lut(
-                    &shared, &lut_path,
-                )?,
-            )
+        let mtp_shared_lut = if let Some(dir) = mtp_apex_dir.as_deref() {
+            let mtp_local_lut =
+                crate::weight_loader::deepseek_v41::fq15_moe::resolve_qtip_lut_path(dir);
+            let same_as_backbone = match (backbone_lut_path.as_deref(), mtp_local_lut.as_deref()) {
+                (Some(_), None) => true,
+                (Some(bp), Some(mp)) => std::fs::read(bp).ok() == std::fs::read(mp).ok(),
+                _ => false,
+            };
+            if same_as_backbone && backbone_shared_lut.is_some() {
+                backbone_shared_lut.clone()
+            } else if let Some(ref lut_path) = mtp_local_lut {
+                Some(
+                    crate::weight_loader::deepseek_v41::fq15_moe::load_shared_qtip_lut(
+                        &shared, lut_path,
+                    )?,
+                )
+            } else {
+                backbone_shared_lut.clone()
+            }
         } else {
             None
         };
+        // BATCH_VERIFY_MAX_T (80) rows: covers up to C=16 k=4 (80 rows) and C=13 k=5 (78 rows) in one pass.
+        // Allocated BEFORE DSpark so DSpark aliases `draft_logits` onto `logits` (-19.7 MiB UMA;
+        // draft completes and consumes `draft_logits` strictly before target verify writes `logits`).
+        let mut own = DeviceAllocs::owned(shared.clone());
+        let logits = own.alloc(gpu, BATCH_VERIFY_MAX_T * config.vocab_size * 2)?;
+        let argmax_out = own.alloc(gpu, (BATCH_VERIFY_MAX_T * 4).max(256))?;
         // Build DSpark BEFORE MoE lanes so MTP-QTIP-APEX (or ATLAS_DSV41_MTP_Q2=1 FP4 reclamation)
         // settles UMA footprint before Fq15RoutedMoe sizes its UMA headroom budget.
         let dspark = if fwd.dspark.is_some() {
@@ -513,7 +554,8 @@ impl Dsv41Model {
                 &fwd,
                 Some(store),
                 mtp_apex_dir.as_deref(),
-                shared_lut.clone(),
+                mtp_shared_lut,
+                Some(logits),
                 MOE_SWIGLU_LIMIT,
                 MOE_ROUTE_SCALE,
             )?))
@@ -538,8 +580,16 @@ impl Dsv41Model {
             }
         } else {
             build_lanes(
-                store, config, gpu, kernels, &shared, &fwd, model_dir, max_seq, max_chunk,
-                shared_lut,
+                store,
+                config,
+                gpu,
+                kernels,
+                &shared,
+                &fwd,
+                model_dir,
+                max_seq,
+                max_chunk,
+                backbone_shared_lut,
             )?
         };
         // Whole-step CUDA graphs for Decode/Verify passes, segmented around the engram gathers
@@ -574,16 +624,6 @@ impl Dsv41Model {
             "DeepSeek-V4.1: ATLAS_DSV41_PREFILL=full cannot be combined with ATLAS_DSV41_DSPARK=1 \
              (Dspark::seed caps tail_rows at 128); use ATLAS_DSV41_PREFILL=replay"
         );
-        // MM_TILE rows: the head GEMM runs as one 16-row tile; rows 0..C hold batch results.
-        let mut own = DeviceAllocs::owned(shared.clone());
-        let logits = own.alloc(
-            gpu,
-            crate::weight_loader::deepseek_v41::ops::MM_TILE * config.vocab_size * 2,
-        )?;
-        let argmax_out = own.alloc(
-            gpu,
-            (crate::weight_loader::deepseek_v41::ops::MM_TILE * 4).max(256),
-        )?;
         let argmax_rows = gpu
             .kernel(
                 crate::weight_loader::deepseek_v41::dspark::DSPARK_MODULE,
@@ -681,7 +721,7 @@ impl Dsv41Model {
             return Ok(Vec::new());
         }
         if let Some(kernel) = self.argmax_rows
-            && n <= crate::weight_loader::deepseek_v41::ops::MM_TILE
+            && n <= BATCH_VERIFY_MAX_T
         {
             let run_stream = if stream == 0 {
                 self.gpu.default_stream()
@@ -763,19 +803,18 @@ impl Dsv41Model {
                     )?;
                 }
             } else {
-                // A non-final piece of a prompt the scheduler split: encoder chunks only.
-                for chunk in tokens.chunks(self.fwd.max_chunk) {
-                    self.fwd.prefill_chunk(
-                        &ops,
-                        s,
-                        chunk,
-                        m,
-                        l.hook.as_ref(),
-                        l.core.as_ref(),
-                        l.moe.as_ref(),
-                        &self.tap,
-                    )?;
-                }
+                // A non-final piece of a prompt the scheduler split: encoder chunks with
+                // background engram NVMe gather overlap (same pipeline as `V41Forward::prefill`).
+                self.fwd.prefill_chunks_with_prefetch(
+                    &ops,
+                    s,
+                    tokens,
+                    m,
+                    l.hook.as_ref(),
+                    l.core.as_ref(),
+                    l.moe.as_ref(),
+                    &self.tap,
+                )?;
             }
             Ok(())
         })?;
@@ -789,8 +828,25 @@ impl Dsv41Model {
     }
 }
 
+/// Returns whether `model_dir` ships `vision.patch_embed.proj.weight` in its safetensors index
+/// (or single-shard `model.safetensors`).
+fn checkpoint_has_vision_weights(model_dir: &std::path::Path) -> bool {
+    let idx_path = model_dir.join("model.safetensors.index.json");
+    if let Ok(raw) = std::fs::read_to_string(&idx_path)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+        && let Some(map) = val.get("weight_map").and_then(serde_json::Value::as_object)
+    {
+        return map.contains_key("vision.patch_embed.proj.weight");
+    }
+    model_dir.join("model.safetensors").is_file()
+}
+
 /// The V4.1 vision tower, when the checkpoint has one (`vision.*` tensors and a
-/// `vision_config`). None for a text-only checkpoint.
+/// `vision_config`). None for a text-only checkpoint or when `ATLAS_DSV41_SKIP_VISION=1`.
+///
+/// By default, vision/aligner weights (~925.6 MiB) are skipped at startup and lazily loaded on
+/// the first multimodal request (`V41ImageSplice::new_lazy`). Set `ATLAS_DSV41_VISION_EAGER=1`
+/// to preload them into UMA at startup.
 fn load_vision(
     store: &WeightStore,
     model_dir: &std::path::Path,
@@ -798,38 +854,82 @@ fn load_vision(
     shared: &SharedGpu,
 ) -> Result<Option<crate::weight_loader::deepseek_v41::image_splice::V41ImageSplice>> {
     let gpu = shared.as_ref();
-    if store.get("vision.patch_embed.proj.weight").is_err() {
-        return Ok(None);
+    let eager_in_store = store.get("vision.patch_embed.proj.weight").is_ok();
+    if !eager_in_store {
+        if crate::weight_loader::deepseek_v41::skip_vision_enabled() {
+            return Ok(None);
+        }
+        if !checkpoint_has_vision_weights(model_dir) {
+            return Ok(None);
+        }
     }
     let raw: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(model_dir.join("config.json"))?)?;
     let v = &raw["vision_config"];
+    if !v.is_object() {
+        return Ok(None);
+    }
     let u = |k: &str| {
         v[k].as_u64()
             .map(|x| x as usize)
             .with_context(|| format!("vision_config.{k}"))
     };
+    let hidden_size = u("hidden_size")?;
+    let intermediate_size = u("intermediate_size")?;
+    let num_attention_heads = u("num_attention_heads")?;
+    let num_hidden_layers = u("num_hidden_layers")?;
+    let patch_size = u("patch_size")?;
+    let downsample_ratio = u("downsample_ratio")?;
+    let rope_theta = v["rope_theta"]
+        .as_f64()
+        .context("vision_config.rope_theta")?;
+    let max_image_tokens = u("max_image_tokens")?;
+
+    if !eager_in_store {
+        tracing::info!(
+            "DeepSeek-V4.1 vision tower configured for LAZY loading (~925.6 MiB UMA saved idle; \
+             loads on first image request; set {}=1 to preload eagerly)",
+            crate::weight_loader::deepseek_v41::VISION_EAGER_ENV
+        );
+        return Ok(Some(
+            crate::weight_loader::deepseek_v41::image_splice::V41ImageSplice::new_lazy(
+                crate::weight_loader::deepseek_v41::image_splice::LazyVisionSpec {
+                    model_dir: model_dir.to_path_buf(),
+                    hidden_size,
+                    intermediate_size,
+                    num_attention_heads,
+                    num_hidden_layers,
+                    patch_size,
+                    downsample_ratio,
+                    rope_theta,
+                    max_image_tokens,
+                    text_hidden: hidden,
+                    shared_gpu: shared.clone(),
+                },
+            ),
+        ));
+    }
+
     let enc = crate::layers::deepseek_vision::DeepSeekVisionEncoder::load_v41(
         store,
-        u("hidden_size")?,
-        u("intermediate_size")?,
-        u("num_attention_heads")?,
-        u("num_hidden_layers")?,
-        u("patch_size")?,
-        u("downsample_ratio")?,
-        v["rope_theta"]
-            .as_f64()
-            .context("vision_config.rope_theta")?,
-        u("max_image_tokens")?,
+        hidden_size,
+        intermediate_size,
+        num_attention_heads,
+        num_hidden_layers,
+        patch_size,
+        downsample_ratio,
+        rope_theta,
+        max_image_tokens,
         hidden,
         gpu,
         Some(shared.clone()),
     )?;
-    // Memory: the tower's weights (~0.97 GB) are already in the store; this is the
-    // encoder scratch arena on top (sized for max_image_tokens, allocated here once).
+    // Memory: the tower's weights (~0.97 GB) are already in the store; the encoder
+    // scratch arena (sized for max_image_tokens) is allocated lazily on the first
+    // image and released right after `V41ImageSplice::encode()`.
     tracing::info!(
-        "DeepSeek-V4.1 vision tower loaded (image input enabled): encoder scratch {:.2} GB \
-         + ~0.97 GB of vision/aligner weights in the store",
+        "DeepSeek-V4.1 vision tower loaded eagerly (image input enabled): encoder scratch {:.2} GB \
+         (lazy, allocated on first image and released after encode) + ~0.97 GB of vision/aligner weights in the store",
         enc.scratch_bytes()? as f64 / 1e9
     );
     Ok(Some(
@@ -862,6 +962,70 @@ impl Model for Dsv41Model {
             None if images.is_empty() => Ok(()),
             None => bail!("image input, but this DeepSeek-V4.1 model has no vision tower loaded"),
         }
+    }
+
+    fn supports_prefill_twophase(&self) -> bool {
+        false
+    }
+
+    fn supports_mixed_forward(&self) -> bool {
+        false
+    }
+
+    fn supports_batched_prefill(&self) -> bool {
+        false
+    }
+
+    fn mixed_forward(
+        &self,
+        _decode_tokens: &[u32],
+        _decode_seqs: &mut [&mut SequenceState],
+        _prefill_tokens: &[u32],
+        _prefill_seq: &mut SequenceState,
+        _prefill_chunk_start: usize,
+        _prefill_chunk_len: usize,
+        _prefill_is_last: bool,
+        _stream: u64,
+    ) -> Result<crate::traits::MixedForwardResult> {
+        bail!(
+            "dsv41: mixed_forward is unsupported because decode_batch and prefill_chunk share a single logits buffer"
+        )
+    }
+
+    fn prefill_batch_chunk(
+        &self,
+        streams: &mut [crate::traits::PrefillSlice<'_>],
+        stream: u64,
+    ) -> Result<Vec<DevicePtr>> {
+        ensure!(
+            streams.len() <= 1,
+            "dsv41: prefill_batch_chunk is unsupported for {} concurrent streams because prefill_chunk shares a single logits buffer",
+            streams.len()
+        );
+        let Some(slice) = streams.first_mut() else {
+            return Ok(Vec::new());
+        };
+        let logits = self.prefill_chunk(
+            slice.prompt_tokens,
+            slice.seq,
+            slice.chunk_start,
+            slice.chunk_len,
+            slice.is_last_chunk,
+            stream,
+        )?;
+        Ok(vec![logits])
+    }
+
+    fn mixed_forward_batch(
+        &self,
+        _decode_tokens: &[u32],
+        _decode_seqs: &mut [&mut SequenceState],
+        _prefill_streams: &mut [crate::traits::PrefillSlice<'_>],
+        _stream: u64,
+    ) -> Result<crate::traits::MixedBatchResult> {
+        bail!(
+            "dsv41: mixed_forward_batch is unsupported because decode_batch and prefill_chunk share a single logits buffer"
+        )
     }
 
     fn prefill(&self, tokens: &[u32], seq: &mut SequenceState, _stream: u64) -> Result<DevicePtr> {
@@ -926,6 +1090,14 @@ impl Model for Dsv41Model {
         self.dspark.is_some()
     }
 
+    fn internal_spec_max_drafts(&self) -> usize {
+        if self.dspark.is_some() {
+            crate::weight_loader::deepseek_v41::dspark::B
+        } else {
+            0
+        }
+    }
+
     fn supports_batched_internal_spec(&self) -> bool {
         self.dspark.is_some() && dspark_batch_enabled()
     }
@@ -974,13 +1146,22 @@ impl Model for Dsv41Model {
                 seq.seq_len
             );
             if s.len + T_VERIFY > self.fwd.max_seq {
-                // The verify pass writes T_VERIFY positions.
+                // The verify pass writes T_VERIFY positions; leave no stale sampled flag.
+                *self
+                    .spec_sampled
+                    .lock()
+                    .expect("dsv41 spec sampled poisoned") = false;
                 return Ok((s.id, None));
             }
             let ds = ds.lock().expect("dspark poisoned");
             // Sampled drafts (T > 0): q_i = softmax(markov_logits_i / T) at the caller's uniforms.
             let draft_sampling = match sampling {
                 Some(sp) => {
+                    ensure!(
+                        sp.temperature.is_finite() && sp.temperature > 1e-6,
+                        "dsv41 spec_verify: sampled temperature {} must be finite and > 1e-6",
+                        sp.temperature
+                    );
                     // k uniforms (one per verified draft) or all B; drafts past k are drawn but
                     // never verified, so their uniform is irrelevant.
                     let n = sp.draft_uniforms.len();
@@ -988,19 +1169,20 @@ impl Model for Dsv41Model {
                         n >= k && n <= crate::weight_loader::deepseek_v41::dspark::B,
                         "dsv41 spec_verify: {n} draft uniforms for {k} verified drafts"
                     );
+                    ensure!(
+                        sp.draft_uniforms
+                            .iter()
+                            .all(|&x| x.is_finite() && (0.0..1.0).contains(&x)),
+                        "dsv41 spec_verify: draft uniforms must be finite and in [0, 1)"
+                    );
                     let mut u = [0.5f32; crate::weight_loader::deepseek_v41::dspark::B];
                     u[..n].copy_from_slice(&sp.draft_uniforms);
                     Some((sp.temperature, u))
                 }
                 None => None,
             };
-            *self
-                .spec_sampled
-                .lock()
-                .expect("dsv41 spec sampled poisoned") =
-                draft_sampling.as_ref().is_some_and(|(t, _)| *t > 0.0);
             ds.set_draft_sampling(draft_sampling);
-            let (drafts, _a, am) = ds.propose_verify(
+            let res = ds.propose_verify(
                 &ops,
                 &self.fwd,
                 s,
@@ -1011,7 +1193,21 @@ impl Model for Dsv41Model {
                 &self.tap,
                 self.logits,
                 k,
-            )?;
+            );
+            let (drafts, _a, am) = match res {
+                Ok(v) => v,
+                Err(err) => {
+                    *self
+                        .spec_sampled
+                        .lock()
+                        .expect("dsv41 spec sampled poisoned") = false;
+                    return Err(err);
+                }
+            };
+            *self
+                .spec_sampled
+                .lock()
+                .expect("dsv41 spec sampled poisoned") = draft_sampling.is_some();
             Ok((s.id, Some((drafts, am))))
         })?;
         if let Some((drafts, _)) = &r {
@@ -1024,11 +1220,16 @@ impl Model for Dsv41Model {
     }
 
     fn spec_draft_probs(&self) -> Option<DevicePtr> {
+        let has_pending = self
+            .spec_pending
+            .lock()
+            .expect("dsv41 spec pending poisoned")
+            .is_some();
         let sampled = *self
             .spec_sampled
             .lock()
             .expect("dsv41 spec sampled poisoned");
-        match (&self.dspark, sampled) {
+        match (&self.dspark, has_pending && sampled) {
             (Some(ds), true) => Some(ds.lock().expect("dspark poisoned").draft_probs()),
             _ => None,
         }
@@ -1045,6 +1246,10 @@ impl Model for Dsv41Model {
             .expect("dsv41 spec pending poisoned")
             .take()
             .context("dsv41 spec_commit without spec_verify")?;
+        *self
+            .spec_sampled
+            .lock()
+            .expect("dsv41 spec sampled poisoned") = false;
         ensure!(
             accepted <= drafts.len(),
             "dsv41 spec_commit: {accepted} > {} drafts",
@@ -1447,7 +1652,13 @@ impl Model for Dsv41Model {
             self.max_batch_size
         );
         let hash = EngramHashState::for_checkpoint(&self.model_dir)?;
-        let seq = V41Seq::new(self.gpu.as_ref(), &self.fwd.dims, hash)?;
+        let seq = V41Seq::new_for_prefill(
+            self.gpu.as_ref(),
+            &self.fwd.dims,
+            hash,
+            self.fwd.max_chunk,
+            matches!(self.mode, PrefillMode::Replay),
+        )?;
         let seq_id = seq.id;
         if let Err(err) = self.lanes.hook.alloc_slot(seq_id) {
             let _ = seq.free(self.gpu.as_ref());
@@ -1528,10 +1739,22 @@ impl Model for Dsv41Model {
                 );
             }
             if let Some(ds) = &self.dspark {
-                let phases = {
+                let no_live_seqs = self.seqs.lock().expect("dsv41 seqs poisoned").is_empty();
+                let (phases, batch_phases) = {
                     let g = ds.lock().expect("dspark poisoned");
-                    let mut p = g.phase_ms.lock().expect("phase poisoned");
-                    std::mem::take(&mut *p)
+                    let seq_p = g
+                        .phase_ms_by_seq
+                        .lock()
+                        .expect("phase poisoned")
+                        .remove(&seq_id)
+                        .unwrap_or_default();
+                    let batch_p = if no_live_seqs {
+                        let mut bp = g.batch_phase_ms.lock().expect("phase poisoned");
+                        std::mem::take(&mut *bp)
+                    } else {
+                        std::collections::BTreeMap::new()
+                    };
+                    (seq_p, batch_p)
                 };
                 if !phases.is_empty() {
                     let n = phases.len() as f64;
@@ -1541,6 +1764,20 @@ impl Model for Dsv41Model {
                     tracing::info!(
                         "DSpark phases (seq {seq_id}, {} steps): draft={d:.2}ms verify={v:.2}ms commit={c:.2}ms total={:.2}ms",
                         phases.len(),
+                        d + v + c
+                    );
+                }
+                for (batch_sz, bp) in batch_phases {
+                    if bp.is_empty() {
+                        continue;
+                    }
+                    let n = bp.len() as f64;
+                    let d = bp.iter().map(|x| x[0]).sum::<f64>() / n;
+                    let v = bp.iter().map(|x| x[1]).sum::<f64>() / n;
+                    let c = bp.iter().map(|x| x[2]).sum::<f64>() / n;
+                    tracing::info!(
+                        "DSpark batch phases (C={batch_sz}, {} steps): draft={d:.2}ms verify={v:.2}ms commit={c:.2}ms total={:.2}ms",
+                        bp.len(),
                         d + v + c
                     );
                 }
@@ -1721,16 +1958,19 @@ mod tests {
 
     #[test]
     fn batch_adaptive_k_tracks_acceptance_regime() {
-        let low_prose = [[0.50, 0.45, 0.40, 0.35, 0.30]; 4];
-        assert_eq!(choose_batch_adaptive_k(4, 3, &low_prose, false), 0);
+        let collapsed = [[0.10, 0.05, 0.05, 0.05, 0.05]; 4];
+        assert_eq!(choose_batch_adaptive_k(4, 3, &collapsed, false), 0);
 
-        let mid_prose = [[0.72, 0.50, 0.45, 0.40, 0.35]; 4];
+        let mid_prose = [[0.72, 0.35, 0.10, 0.10, 0.10]; 4];
         assert_eq!(choose_batch_adaptive_k(4, 3, &mid_prose, false), 1);
+
+        let high_prose = [[0.72, 0.65, 0.20, 0.10, 0.10]; 4];
+        assert_eq!(choose_batch_adaptive_k(4, 3, &high_prose, false), 2);
 
         let code = [[0.90, 0.88, 0.85, 0.80, 0.75]; 4];
         assert_eq!(choose_batch_adaptive_k(4, 3, &code, false), 3);
 
         // Probe step always verifies full max_k so deeper draft positions are re-measured.
-        assert_eq!(choose_batch_adaptive_k(4, 3, &low_prose, true), 3);
+        assert_eq!(choose_batch_adaptive_k(4, 3, &collapsed, true), 3);
     }
 }

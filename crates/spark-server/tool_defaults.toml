@@ -8,8 +8,9 @@
 #   gemma4      — Native: <|tool_call>call:fn{key:val,...}<tool_call|>
 #   mistral     — Native: [TOOL_CALLS]fn[ARGS]{"k":"v",...}
 #   glm_xml     — Native: <tool_call>fn<arg_key>k</arg_key><arg_value>v</arg_value></tool_call>
-#   dsml_v41    — Native: <｜DSML｜ calls><｜DSML｜ invoke name="fn">...</｜DSML｜ invoke></｜DSML｜ calls>
-#   bare_json   — Raw JSON: {"name":"fn","arguments":{...}}
+#   dsml_v41     — Native: <｜DSML｜ calls><｜DSML｜ invoke name="fn">...</｜DSML｜ invoke></｜DSML｜ calls>
+#   muse_glimmer — Native: <atem:function_calls><atem:invoke name="fn"><atem:parameter name="k">v</atem:parameter></atem:invoke></atem:function_calls>
+#   bare_json    — Raw JSON: {"name":"fn","arguments":{...}}
 
 [model_type]
 glm5_next  = "glm_xml"       # GLM-5.3-Flash — native arg_key/arg_value format
@@ -24,6 +25,7 @@ mistral     = "mistral"       # Mistral Small 4 — native [TOOL_CALLS]name[ARGS
 gemma4      = "gemma4"        # Gemma-4 — native format: <|tool_call>call:name{...}<tool_call|>
 minimax_m2  = "minimax_xml"    # MiniMax M2 — <minimax:tool_call><invoke name=""><parameter name="">...
 deepseek_v41 = "dsml_v41"     # DeepSeek-V4.1 — DSML with space-led tags: <|DSML| calls> / <|DSML| invoke name="">; parsed by crate::dsv41
+muse_glimmer = "muse_glimmer" # Muse Glimmer 1.5 — ATEM XML in to=<fn> channel messages; parsed by crate::muse_glimmer
 
 # Default reasoning parser per model_type.
 # Override at runtime with --reasoning-parser <format>.
@@ -49,3 +51,4 @@ mistral     = "mistral"
 gemma4      = "gemma4"
 minimax_m2  = "minimax"        # MiniMax M2/M2.7 — <think>...</think>, own identity
 deepseek_v41 = "deepseek_r1"   # DeepSeek-V4.1 — the prompt opens <think> itself (encoding.py)
+muse_glimmer = "muse_glimmer"  # Muse Glimmer 1.5 — multi-channel to=self<|message|>...<|eom|>

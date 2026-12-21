@@ -59,7 +59,12 @@ fn classify_greedy_row(
                 a.in_code_fence,
                 hard_override,
             ));
+    let channel_close_needs_arm = a.inside_thinking
+        && a.force_end_thinking
+        && a.budget_nudge.is_none()
+        && a.think_end_token.is_none();
     let has_forced = runway_arms_close
+        || channel_close_needs_arm
         || close_allowed_now
         || super::think_budget_nudge::forced_token(a).is_some()
         || super::think_nudge::forced_token(a).is_some();
@@ -237,9 +242,12 @@ pub fn process_decode_logits(
 ) {
     let n = active.len();
 
-    // Grammar bitmask is CPU-side, so any sequence with active grammar forces
-    // the host-side sampling path for its logits slice.
-    let any_grammar = active.iter().any(|a| a.grammar_state.is_some());
+    // Grammar bitmask is CPU-side, so any sequence with active content grammar
+    // forces the host-side sampling path for its logits slice. During `<think>`,
+    // grammar is dormant (matching `decode_logits_seq.rs` and `emit_step.rs`).
+    let any_grammar = active
+        .iter()
+        .any(|a| !a.inside_thinking && a.grammar_state.is_some());
     let any_logprobs = active.iter().any(|a| a.top_logprobs.is_some());
     // FP32 lm_head models (Gemma-4 dense) MUST use the host-side path —
     // `argmax_batch` assumes BF16 layout and would interpret 4-byte FP32
@@ -255,8 +263,13 @@ pub fn process_decode_logits(
         || any_grammar
         || any_logprobs
         || model_logits_fp32
-        // deepseek_v41's cycle breaker bans tokens on host logits, greedy included.
-        || crate::dsv41::repetition::active();
+        // deepseek_v41's repetition controls ban tokens on host logits, greedy included;
+        // only force host logits when no_repeat_ngram is on or a sequence's history
+        // currently triggers cycle_break.
+        || crate::dsv41::repetition::no_repeat_ngram_active()
+        || active
+            .iter()
+            .any(|a| crate::dsv41::repetition::cycle_token_if_enabled(&a.output_tokens).is_some());
 
     let new_tokens: Vec<(u32, Option<crate::api::TokenLogprobs>)> =
         if active.iter().all(fast_path_seq_eligible) && !any_grammar && !needs_host_logits {
@@ -625,7 +638,7 @@ pub fn process_decode_logits(
 
         // Thinking tokens don't count toward remaining (thinking is "free").
         if a.inside_thinking {
-            if think_end_token == Some(tok) {
+            if super::think_budget_nudge::token_closes_thinking(a, tok, false) {
                 a.inside_thinking = false;
                 a.force_end_thinking = false;
                 super::think_budget_nudge::on_think_closed(a);

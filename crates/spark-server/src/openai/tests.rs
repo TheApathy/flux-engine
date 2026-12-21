@@ -365,6 +365,7 @@ fn server_default_merged_when_request_silent() {
         enable_thinking: Some(true),
         thinking_budget: None,
         preserve_thinking: None,
+        reasoning_effort: None,
     };
     if !req.thinking_explicitly_requested() {
         req.chat_template_kwargs = Some(server_kw);
@@ -390,6 +391,7 @@ fn server_default_not_merged_when_request_explicit() {
         enable_thinking: Some(false),
         thinking_budget: None,
         preserve_thinking: None,
+        reasoning_effort: None,
     };
     if !req.thinking_explicitly_requested() {
         req.chat_template_kwargs = Some(server_kw);

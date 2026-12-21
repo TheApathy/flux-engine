@@ -11,6 +11,15 @@
       "capture_mode": "residual_slice"
     },
     {
+      "target_model": "muse-glimmer-1.5-30b",
+      "name": "muse-glimmer-1.5-dflash2",
+      "kind": "dflash2",
+      "admission": "exact",
+      "qualified": false,
+      "launcher_default": false,
+      "capture_mode": "residual_slice"
+    },
+    {
       "target_model": "qwen3.5-27b",
       "name": "generic-dflash",
       "kind": "dflash",
