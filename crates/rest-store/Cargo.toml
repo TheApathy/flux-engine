@@ -28,7 +28,7 @@ anyhow = { workspace = true }
 memmap2 = "0.9"
 rayon = "1.12"
 tracing = "0.1"
-walkdir = "2.5"
+walkdir = "3.1"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 # Bins only, but Cargo has no per-target dep table for normal deps.
 clap = { version = "4", features = ["derive"] }
