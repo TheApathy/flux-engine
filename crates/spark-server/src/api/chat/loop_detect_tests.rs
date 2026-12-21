@@ -169,7 +169,7 @@ fn stock_policy_zero_false_positives_on_legitimate_coding_workflows() {
         .into_iter()
         .map(|offset| {
             format!(
-                r#"{{"path":"/home/dev/atlas/flux-engine/crates/spark-server/src/api/chat/mod.rs","offset":{offset},"limit":200}}"#
+                r#"{{"path":"/workspace/atlas/flux-engine/crates/spark-server/src/api/chat/mod.rs","offset":{offset},"limit":200}}"#
             )
         })
         .collect();
@@ -196,7 +196,7 @@ fn stock_policy_zero_false_positives_on_legitimate_coding_workflows() {
     .into_iter()
     .map(|file| {
         format!(
-            r#"{{"path":"/home/dev/atlas/flux-engine/crates/spark-server/src/api/chat/{file}"}}"#
+            r#"{{"path":"/workspace/atlas/flux-engine/crates/spark-server/src/api/chat/{file}"}}"#
         )
     })
     .collect();
@@ -241,7 +241,7 @@ fn stock_policy_zero_false_positives_on_legitimate_coding_workflows() {
     let tdd_pairs = [
         (
             "edit_file",
-            r#"{"path":"/home/dev/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"alpha_a","new_string":"alpha_b"}"#,
+            r#"{"path":"/workspace/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"alpha_a","new_string":"alpha_b"}"#,
             "applied",
         ),
         (
@@ -251,7 +251,7 @@ fn stock_policy_zero_false_positives_on_legitimate_coding_workflows() {
         ),
         (
             "edit_file",
-            r#"{"path":"/home/dev/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"beta_a","new_string":"beta_b"}"#,
+            r#"{"path":"/workspace/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"beta_a","new_string":"beta_b"}"#,
             "applied",
         ),
         (
@@ -261,7 +261,7 @@ fn stock_policy_zero_false_positives_on_legitimate_coding_workflows() {
         ),
         (
             "edit_file",
-            r#"{"path":"/home/dev/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"gamma_a","new_string":"gamma_b"}"#,
+            r#"{"path":"/workspace/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"gamma_a","new_string":"gamma_b"}"#,
             "applied",
         ),
         (
@@ -271,7 +271,7 @@ fn stock_policy_zero_false_positives_on_legitimate_coding_workflows() {
         ),
         (
             "edit_file",
-            r#"{"path":"/home/dev/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"delta_a","new_string":"delta_b"}"#,
+            r#"{"path":"/workspace/atlas/flux-engine/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"delta_a","new_string":"delta_b"}"#,
             "applied",
         ),
     ];
