@@ -421,6 +421,60 @@ pub fn boundary_token_mask() -> Option<std::sync::Arc<[bool]>> {
     BOUNDARY_TOKEN_MASK.get().cloned()
 }
 
+/// Sorted vocab token IDs whose decoded text toggles a markdown code fence (`"```"`).
+/// Populated on model load from the active tokenizer so multi-variant BPE tokenizers
+/// (such as `o200k`'s `1488`, `2223`, `6453`) toggle `in_code_fence` symmetrically.
+static CODE_FENCE_TOKENS: std::sync::RwLock<Option<std::sync::Arc<[u32]>>> =
+    std::sync::RwLock::new(None);
+
+fn into_sorted_fence_tokens(tokens: std::sync::Arc<[u32]>) -> std::sync::Arc<[u32]> {
+    if tokens.is_sorted() {
+        tokens
+    } else {
+        let mut copy = tokens.to_vec();
+        copy.sort_unstable();
+        copy.dedup();
+        std::sync::Arc::from(copy)
+    }
+}
+
+/// Install the vocab token IDs that toggle markdown code fences (`"```"`).
+/// Overwrites any prior model's table cleanly across model swaps.
+pub fn set_code_fence_tokens(tokens: std::sync::Arc<[u32]>) {
+    let sorted = into_sorted_fence_tokens(tokens);
+    *CODE_FENCE_TOKENS.write().unwrap_or_else(|e| e.into_inner()) = Some(sorted);
+}
+
+#[cfg(not(test))]
+pub(super) fn is_registered_code_fence_token(tok: u32) -> bool {
+    CODE_FENCE_TOKENS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_deref()
+        .is_some_and(|ids| ids.binary_search(&tok).is_ok())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CODE_FENCE_TOKENS: std::cell::RefCell<Option<std::sync::Arc<[u32]>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_test_code_fence_tokens(tokens: Option<std::sync::Arc<[u32]>>) {
+    let sorted = tokens.map(into_sorted_fence_tokens);
+    TEST_CODE_FENCE_TOKENS.with(|cell| *cell.borrow_mut() = sorted);
+}
+
+#[cfg(test)]
+pub(super) fn is_registered_code_fence_token(tok: u32) -> bool {
+    TEST_CODE_FENCE_TOKENS.with(|cell| {
+        cell.borrow()
+            .as_deref()
+            .is_some_and(|ids| ids.binary_search(&tok).is_ok())
+    })
+}
+
 /// F2 (2026-04-26): cap on free-text tokens between successive
 /// `<tool_call>` opens when `tool_choice="auto"`. The grammar FSM
 /// in `auto` mode (`grammar/compile_tools.rs::tag_policy`) sets
@@ -588,7 +642,9 @@ pub fn initial_thinking_state(
         closed_on_first || (!spontaneous_think && !enable_thinking && think_end_token.is_some());
     let force_end_thinking =
         inside_thinking && thinking_budget.is_some_and(|budget| thinking_tokens >= budget);
-    let in_code_fence = requested_inside && !closed_on_first && code_fence_token == Some(first);
+    let in_code_fence = requested_inside
+        && !closed_on_first
+        && super::confidence::is_code_fence_token(first, code_fence_token);
     let first_consumed_silently =
         suppressed_eos_on_first || (closed_on_first && thinking_budget == Some(0));
     // Reasoning content, a close delimiter, and a suppressed spontaneous

@@ -144,6 +144,19 @@ fn flux_env_alias_if_absent(
     Some((atlas_key, value))
 }
 
+fn record_profile_owned_alias(
+    source_key: &OsStr,
+    atlas_key: &str,
+    value: &OsStr,
+    is_profile_owned: impl FnOnce(&str) -> bool,
+    record: impl FnOnce(&str, &str),
+) {
+    if source_key.to_str().is_some_and(is_profile_owned) {
+        let lossy = value.to_string_lossy();
+        record(atlas_key, &lossy);
+    }
+}
+
 /// Synchronize aliases before constructing the asynchronous runtime. Values stay
 /// raw so each relevant selector's strict parser can diagnose non-Unicode input.
 fn sync_flux_env_aliases() {
@@ -156,6 +169,13 @@ fn sync_flux_env_aliases() {
             unsafe {
                 std::env::set_var(&atlas_key, &value);
             }
+            record_profile_owned_alias(
+                &key,
+                &atlas_key,
+                &value,
+                main_modules::swap_env::is_profile_set,
+                main_modules::swap_env::record_profile_set,
+            );
         }
     }
 }
@@ -169,10 +189,13 @@ fn sync_dflash_lookup_controls() {
         unsafe {
             std::env::set_var(name, value);
         }
+        main_modules::swap_env::record_profile_set(name, value);
     }
 }
 
 fn main() -> Result<()> {
+    // Snapshot inherited profile-set keys before `main` mutates process `environ`.
+    main_modules::swap_env::init();
     sync_flux_env_aliases();
     sync_dflash_lookup_controls();
     // Parse CLI before starting the Tokio runtime so process-wide env setup
@@ -186,9 +209,13 @@ fn main() -> Result<()> {
         EntryCommand::Offload(args) => return main_modules::switch_cmd::run_offload(args),
         EntryCommand::Serve(ref mut args) => {
             if args.profile {
+                let was_absent = std::env::var_os("ATLAS_PROFILE").is_none();
                 // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
                 unsafe {
                     std::env::set_var("ATLAS_PROFILE", "1");
+                }
+                if was_absent {
+                    main_modules::swap_env::record_profile_set("ATLAS_PROFILE", "1");
                 }
             }
             // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
@@ -401,5 +428,31 @@ mod flux_env_alias_tests {
             flux_env_alias_if_absent(OsStr::new("FLUX_MAX_BATCH_TOKENS"), raw, |_| true),
             None,
         );
+    }
+
+    #[test]
+    fn profile_owned_flux_alias_records_atlas_mirror_while_operator_alias_stays_unrecorded() {
+        let mut recorded = Vec::new();
+        super::record_profile_owned_alias(
+            OsStr::new("FLUX_DFLASH_LOOKUP"),
+            "ATLAS_DFLASH_LOOKUP",
+            OsStr::new("sam"),
+            |k| k == "FLUX_DFLASH_LOOKUP",
+            |k, v| recorded.push((k.to_string(), v.to_string())),
+        );
+        assert_eq!(
+            recorded,
+            vec![("ATLAS_DFLASH_LOOKUP".to_string(), "sam".to_string())]
+        );
+
+        let mut operator_recorded = Vec::new();
+        super::record_profile_owned_alias(
+            OsStr::new("FLUX_KV_DTYPE"),
+            "ATLAS_KV_DTYPE",
+            OsStr::new("nvfp4"),
+            |_| false,
+            |k, v| operator_recorded.push((k.to_string(), v.to_string())),
+        );
+        assert!(operator_recorded.is_empty());
     }
 }

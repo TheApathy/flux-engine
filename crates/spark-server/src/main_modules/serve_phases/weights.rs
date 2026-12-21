@@ -205,6 +205,15 @@ fn is_vision_tower_tensor(name: &str) -> bool {
     name.starts_with("model.visual.") || name.starts_with("model.language_model.visual.")
 }
 
+/// Muse Glimmer 1.5 vision-tower tensors (`MuseGlimmerWeightLoader` is text-only
+/// and returns `Ok(None)` from `load_vision_encoder`, so skipping these avoids
+/// reading and allocating ~1.73 GiB of unused tensors).
+pub(crate) fn is_muse_glimmer_vision_tensor(name: &str) -> bool {
+    name.starts_with("model.vision_tower.")
+        || name.starts_with("model.vision_adapter.")
+        || name.starts_with("model.vision_projection.")
+}
+
 /// Under pipeline parallelism (`pp_world_size > 1`), skip transformer layer
 /// tensors outside this stage's `[pp_start, pp_end)` global layer slice and
 /// skip `mtp.*` draft weights on non-head stages (`pp_rank > 0`). Shared
@@ -307,9 +316,11 @@ fn serving_skip_with_options(
     };
     let qwen4_text_only = config.is_qwen4_exp() && text_only;
     let qwen4_skip_unused_mtp = config.is_qwen4_exp() && skip_unused_mtp;
+    let muse_glimmer_skip_vision = config.model_type == "muse_glimmer";
     if ple_table_prefix.is_none()
         && !qwen4_text_only
         && !qwen4_skip_unused_mtp
+        && !muse_glimmer_skip_vision
         && pp_skip.is_none()
         && ep_skip.is_none()
     {
@@ -317,6 +328,7 @@ fn serving_skip_with_options(
     }
     Some(std::sync::Arc::new(move |name: &str| {
         (qwen4_skip_unused_mtp && name.starts_with("mtp."))
+            || (muse_glimmer_skip_vision && is_muse_glimmer_vision_tensor(name))
             || pp_skip.is_some_and(|(pp_start, pp_end, pp_rank)| {
                 is_pp_nonlocal_tensor(name, pp_start, pp_end, pp_rank)
             })
@@ -697,6 +709,59 @@ mod memlean_overhead_tests {
         );
         assert_eq!(lean.total(), base.total());
     }
+
+    #[test]
+    fn muse_glimmer_non_ssm_accounts_for_dense_ffn_and_attn_gate_proj_transposes() {
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "muse_glimmer".into();
+        cfg.hidden_size = 6656;
+        cfg.num_hidden_layers = 52;
+        cfg.intermediate_size = 19968;
+        cfg.num_experts = 0;
+        cfg.num_attention_heads = 32;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 128;
+        cfg.attn_gated = false;
+        cfg.layer_types = vec![LayerType::FullAttention; 52];
+        cfg.muse_glimmer = Some(atlas_core::config::MuseGlimmerConfig {
+            post_norm_eps: 1e-8,
+            qk_scale_factor: 3.87,
+            output_multiplier: 0.196_116_14,
+            layer_rope_theta: vec![500_000.0; 52],
+            layer_attn_kind: vec![atlas_core::config::MuseGlimmerAttnKind::Full; 52],
+            norm_embeddings: true,
+            eos_token_ids: vec![200_001],
+        });
+
+        let selectors = OverheadSelectors {
+            ffn_m16_transposed: true,
+            ..OverheadSelectors::default()
+        };
+        let overhead = construction_overhead_bytes_with(&cfg, &selectors);
+        assert_eq!(overhead.ssm, 0);
+        assert!(overhead.ffn_transposed > 0);
+        assert!(overhead.attn_transposed > 0);
+
+        // Removing `muse_glimmer` removes exactly the 52 separate `self_attn.gate_proj`
+        // transposes (`[32 * 128, 6656]`).
+        let mut without_mg = cfg.clone();
+        without_mg.muse_glimmer = None;
+        let plain = construction_overhead_bytes_with(&without_mg, &selectors);
+        assert_eq!(
+            overhead.attn_transposed - plain.attn_transposed,
+            52 * super::nvfp4_transposed_bytes(32 * 128, 6656)
+        );
+        assert_eq!(overhead.ffn_transposed, plain.ffn_transposed);
+
+        // MLA/arena models (`deepseek_v41`, `glm5_next`) stay zero.
+        let mut dsv41 = cfg;
+        dsv41.model_type = "deepseek_v41".into();
+        dsv41.muse_glimmer = None;
+        assert_eq!(
+            construction_overhead_bytes_with(&dsv41, &selectors).total(),
+            0
+        );
+    }
 }
 
 /// Estimate the GPU memory the model builder allocates *and keeps* after
@@ -720,12 +785,13 @@ mod memlean_overhead_tests {
 /// once it's safe; this function mirrors that condition instead of assuming
 /// worst-case — see `qkvz_bf16_released` below).
 ///
-/// Scope: only hybrid linear-attention (GDN/SSM) checkpoints. Models with
-/// no `linear_attention` layers return zero and keep their previous
-/// pre-flight behaviour exactly. MoE expert transposition is excluded on
-/// purpose — it has its own free-memory guard at
-/// `weight_loader/qwen35/load_layers.rs:102` and skips itself when it
-/// would not fit, so charging it here would false-OOM MoE checkpoints.
+/// Scope: hybrid linear-attention (GDN/SSM) and dense/attention NVFP4 checkpoints
+/// (such as Muse Glimmer 1.5, whose 52 layers transpose both dense FFN and
+/// `self_attn.{q,k,v,o,gate}_proj`). MLA/arena loaders (`deepseek_v41`,
+/// `glm5_next`) return zero and keep their own pre-flight accounting. MoE expert
+/// transposition is excluded on purpose — it has its own free-memory guard at
+/// `weight_loader/qwen35/load_layers.rs:102` and skips itself when it would not
+/// fit, so charging it here would false-OOM MoE checkpoints.
 ///
 /// Not modelled (all post-store, all comparatively small): the `lm_head`
 /// NVFP4 quantization, the MTP head, ViT scratch, the DFlash drafter, and
@@ -778,78 +844,85 @@ pub(crate) fn construction_overhead_bytes_with(
     config: &ModelConfig,
     selectors: &OverheadSelectors,
 ) -> ConstructionOverhead {
-    let ssm_layers = config.num_ssm_layers();
-    if ssm_layers == 0 {
+    // DeepSeek-V4.1 and GLM-5.3 use dedicated MLA / arena loaders that do not
+    // construct transposed NVFP4 dense-FFN or GQA attention copies.
+    if matches!(config.model_type.as_str(), "deepseek_v41" | "glm5_next") {
         return ConstructionOverhead::default();
     }
 
     let h = config.hidden_size;
-    let qkvz = config.ssm_qkvz_size();
-    let value_dim = config.linear_num_value_heads * config.linear_value_head_dim;
+    let ssm_layers = config.num_ssm_layers();
+    let ssm = if ssm_layers > 0 {
+        let qkvz = config.ssm_qkvz_size();
+        let value_dim = config.linear_num_value_heads * config.linear_value_head_dim;
 
-    // `out_proj` is dequantized to a fresh BF16 buffer by
-    // `load_ssm_qwen35` only when it is packed on disk. Checkpoints that
-    // list it in the quantizer's ignore list ship it as BF16 and the
-    // loader aliases the store pointer instead — no extra allocation.
-    //
-    // The ignore list can arrive two ways: already expanded to literal
-    // per-tensor module paths (substring-matchable, the only case this
-    // check used to handle), or as an unexpanded glob straight from
-    // `quantization_config.ignore`/`exclude_modules`/`modules_to_not_convert`
-    // (`atlas-core/src/config/parsers/quantization.rs` copies those arrays
-    // verbatim — no glob expansion happens before they land here). A glob
-    // such as `*.linear_attn.*` (NVFP4-Offload's own ignore list) covers
-    // `out_proj` but does not literally spell out "linear_attn.out_proj"
-    // as a contiguous substring, so a plain `.contains()` check would miss it
-    // and charge a fresh dequant buffer that `load_ssm_qwen35` never allocates
-    // (it takes the alias branch), overestimating ~1.03 GiB across 36 SSM
-    // layers.
-    let out_proj_packed_on_disk = config.quantization_config.as_ref().is_none_or(|qc| {
-        !qc.ignore_modules
-            .iter()
-            .any(|m| ignore_pattern_covers_out_proj(m))
-    });
-    let out_proj_bf16_dequant = if out_proj_packed_on_disk {
-        h * value_dim * 2
+        // `out_proj` is dequantized to a fresh BF16 buffer by
+        // `load_ssm_qwen35` only when it is packed on disk. Checkpoints that
+        // list it in the quantizer's ignore list ship it as BF16 and the
+        // loader aliases the store pointer instead — no extra allocation.
+        //
+        // The ignore list can arrive two ways: already expanded to literal
+        // per-tensor module paths (substring-matchable, the only case this
+        // check used to handle), or as an unexpanded glob straight from
+        // `quantization_config.ignore`/`exclude_modules`/`modules_to_not_convert`
+        // (`atlas-core/src/config/parsers/quantization.rs` copies those arrays
+        // verbatim — no glob expansion happens before they land here). A glob
+        // such as `*.linear_attn.*` (NVFP4-Offload's own ignore list) covers
+        // `out_proj` but does not literally spell out "linear_attn.out_proj"
+        // as a contiguous substring, so a plain `.contains()` check would miss it
+        // and charge a fresh dequant buffer that `load_ssm_qwen35` never allocates
+        // (it takes the alias branch), overestimating ~1.03 GiB across 36 SSM
+        // layers.
+        let out_proj_packed_on_disk = config.quantization_config.as_ref().is_none_or(|qc| {
+            !qc.ignore_modules
+                .iter()
+                .any(|m| ignore_pattern_covers_out_proj(m))
+        });
+        let out_proj_bf16_dequant = if out_proj_packed_on_disk {
+            h * value_dim * 2
+        } else {
+            0
+        };
+
+        // `ATLAS_QWEN4_RELEASE_BF16_QKVZ=1` (default off; see
+        // `weight_loader/qwen35/load_layers/linear_attn_arms.rs`) frees the BF16
+        // QKVZ concat during the quiescent per-layer construction window once its
+        // NVFP4 copy exists (`gpu.synchronize` then `gpu.free`, matching
+        // `release_owned_dequant_source`), saving ~80 MiB/layer (~2.81 GiB across
+        // 36 SSM layers). `ATLAS_GDN_BF16_WEIGHTS=1` forces the BF16 fallback path
+        // and disables the release (matching the loader's `retain_out_proj` check),
+        // mirrored here via the same two env reads.
+        // The dense hybrid loader (`num_experts == 0`, `qwen35_dense.rs`)
+        // ignores that qwen4 selector and honours `ATLAS_MEMLEAN_SSM_BF16_QKVZ=1`
+        // instead, with the same `ATLAS_GDN_BF16_WEIGHTS` exclusion.
+        let qkvz_bf16_released = !selectors.gdn_bf16_forced
+            && if config.num_experts == 0 {
+                selectors.dense_release_bf16_qkvz
+            } else {
+                selectors.qwen4_release_bf16_qkvz
+            };
+        let qkvz_bf16_concat = if qkvz_bf16_released { 0 } else { qkvz * h * 2 };
+
+        let per_ssm_layer =
+            // qkvz BF16 concat, retained as `SsmWeights.in_proj_qkvz` unless
+            // `ATLAS_QWEN4_RELEASE_BF16_QKVZ=1` already freed it (see above).
+            qkvz_bf16_concat
+            // qkvz NVFP4 copy + its transposed duplicate.
+            + nvfp4_bytes(qkvz, h)
+            + nvfp4_transposed_bytes(qkvz, h)
+            // BF16 dequant of a packed on-disk out_proj, never freed.
+            + out_proj_bf16_dequant
+            // out_proj NVFP4 + transposed duplicate + FP8 prefill predequant
+            // (`layers/qwen3_ssm/init.rs::predequant_for_prefill`).
+            + nvfp4_bytes(h, value_dim)
+            + nvfp4_transposed_bytes(h, value_dim)
+            + h * value_dim
+            // interleave_ba BF16 output.
+            + config.ssm_ba_size() * h * 2;
+        per_ssm_layer * ssm_layers
     } else {
         0
     };
-
-    // `ATLAS_QWEN4_RELEASE_BF16_QKVZ=1` (default off; see
-    // `weight_loader/qwen35/load_layers/linear_attn_arms.rs`) frees the BF16
-    // QKVZ concat during the quiescent per-layer construction window once its
-    // NVFP4 copy exists (`gpu.synchronize` then `gpu.free`, matching
-    // `release_owned_dequant_source`), saving ~80 MiB/layer (~2.81 GiB across
-    // 36 SSM layers). `ATLAS_GDN_BF16_WEIGHTS=1` forces the BF16 fallback path
-    // and disables the release (matching the loader's `retain_out_proj` check),
-    // mirrored here via the same two env reads.
-    // The dense hybrid loader (`num_experts == 0`, `qwen35_dense.rs`)
-    // ignores that qwen4 selector and honours `ATLAS_MEMLEAN_SSM_BF16_QKVZ=1`
-    // instead, with the same `ATLAS_GDN_BF16_WEIGHTS` exclusion.
-    let qkvz_bf16_released = !selectors.gdn_bf16_forced
-        && if config.num_experts == 0 {
-            selectors.dense_release_bf16_qkvz
-        } else {
-            selectors.qwen4_release_bf16_qkvz
-        };
-    let qkvz_bf16_concat = if qkvz_bf16_released { 0 } else { qkvz * h * 2 };
-
-    let per_ssm_layer =
-        // qkvz BF16 concat, retained as `SsmWeights.in_proj_qkvz` unless
-        // `ATLAS_QWEN4_RELEASE_BF16_QKVZ=1` already freed it (see above).
-        qkvz_bf16_concat
-        // qkvz NVFP4 copy + its transposed duplicate.
-        + nvfp4_bytes(qkvz, h)
-        + nvfp4_transposed_bytes(qkvz, h)
-        // BF16 dequant of a packed on-disk out_proj, never freed.
-        + out_proj_bf16_dequant
-        // out_proj NVFP4 + transposed duplicate + FP8 prefill predequant
-        // (`layers/qwen3_ssm/init.rs::predequant_for_prefill`).
-        + nvfp4_bytes(h, value_dim)
-        + nvfp4_transposed_bytes(h, value_dim)
-        + h * value_dim
-        // interleave_ba BF16 output.
-        + config.ssm_ba_size() * h * 2;
 
     // Dense-FFN transposed NVFP4 copies. MoE checkpoints take the
     // expert path instead (guarded separately, see above).
@@ -865,15 +938,26 @@ pub(crate) fn construction_overhead_bytes_with(
 
     // Transposed q/k/v/o on full-attention layers. Unconditional on both
     // the dense (`qwen35_dense.rs:293`) and MoE
-    // (`load_layers/attention_arms.rs:196`) hybrid paths.
-    let attn_transposed = {
+    // (`load_layers/attention_arms.rs:196`) hybrid paths; on non-SSM dense
+    // loaders (`muse_glimmer.rs:251`), gated by `ffn_m16_transposed` and
+    // additionally includes the separate `self_attn.gate_proj` transpose.
+    let attn_transposed = if ssm_layers > 0 || selectors.ffn_m16_transposed {
         let head_dim = config.head_dim;
-        let q_out = config.num_attention_heads * head_dim * if config.attn_gated { 2 } else { 1 };
+        let attn_dim = config.num_attention_heads * head_dim;
+        let q_out = attn_dim * if config.attn_gated { 2 } else { 1 };
         let kv_out = config.num_key_value_heads * head_dim;
+        let gate_proj_t = if config.muse_glimmer.is_some() {
+            nvfp4_transposed_bytes(attn_dim, h)
+        } else {
+            0
+        };
         let per_layer = nvfp4_transposed_bytes(q_out, h)
             + 2 * nvfp4_transposed_bytes(kv_out, h)
-            + nvfp4_transposed_bytes(h, config.num_attention_heads * head_dim);
+            + nvfp4_transposed_bytes(h, attn_dim)
+            + gate_proj_t;
         per_layer * config.num_attention_layers()
+    } else {
+        0
     };
 
     let (ffn_flashinfer_scales, ffn_flashinfer_merged_gate_up, ffn_flashinfer_scratch) =
@@ -909,7 +993,7 @@ pub(crate) fn construction_overhead_bytes_with(
         };
 
     ConstructionOverhead {
-        ssm: per_ssm_layer * ssm_layers,
+        ssm,
         ffn_transposed,
         attn_transposed,
         ffn_flashinfer_scales,
@@ -1497,5 +1581,28 @@ mod text_only_tests {
         assert!(!super::fast_load_enabled(true, None));
         assert!(!super::fast_load_enabled(true, Some("1")));
         assert!(!super::fast_load_enabled(false, Some("0")));
+    }
+
+    #[test]
+    fn muse_glimmer_skips_unused_vision_tower_adapter_and_projection_tensors() {
+        let mut mg = ModelConfig::qwen3_next_80b_nvfp4();
+        mg.model_type = "muse_glimmer".to_string();
+        let skip = serving_skip(&mg, false).expect("muse_glimmer installs vision skip");
+        for name in [
+            "model.vision_tower.blocks.0.attn.qkv.weight",
+            "model.vision_adapter.linear_1.weight",
+            "model.vision_projection.weight",
+        ] {
+            assert!(skip(name), "{name}");
+            assert!(super::is_muse_glimmer_vision_tensor(name));
+        }
+        for name in [
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.self_attn.gate_proj.weight",
+            "model.language_model.embed_tokens.weight",
+            "lm_head.weight",
+        ] {
+            assert!(!skip(name), "{name}");
+        }
     }
 }

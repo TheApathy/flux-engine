@@ -190,6 +190,7 @@ fn build_idle_argv_preserves_process_flags_and_omits_model() {
     let mut boot = args_for("org/live");
     boot.bind = "0.0.0.0".to_string();
     boot.port = 8899;
+    boot.gpu_ordinal = 2;
     boot.no_tui = true;
     boot.require_auth = true;
     boot.auth_token = Some("secret-tok".to_string());
@@ -209,6 +210,7 @@ fn build_idle_argv_preserves_process_flags_and_omits_model() {
     assert!(idle_args.model_from_path.is_none());
     assert_eq!(idle_args.bind, "0.0.0.0");
     assert_eq!(idle_args.port, 8899);
+    assert_eq!(idle_args.gpu_ordinal, 2);
     assert!(idle_args.no_tui);
     assert!(idle_args.require_auth);
     assert_eq!(idle_args.auth_token.as_deref(), Some("secret-tok"));
@@ -267,6 +269,7 @@ fn build_switch_argv_attaches_drafter_and_preserves_process_flags() {
     assert_eq!(args.dflash_gamma, Some(15));
     assert_eq!(args.dflash_window_size, 2048);
     assert_eq!(args.dflash_quantization, "nvfp4");
+    assert_eq!(args.mtp_vocab, 202_048);
     assert_eq!(args.kv_cache_dtype, "bf16");
     assert_eq!(args.port, 8899);
     assert!(args.no_tui);
@@ -350,4 +353,204 @@ fn build_switch_argv_handles_no_drafter_deepseek_qwen4_overrides_and_missing_dra
 fn offload_to_idle_is_noop_when_host_is_already_empty() {
     let host = Arc::new(crate::main_modules::model_host::ModelHost::empty());
     assert!(super::offload_to_idle(&host).is_ok());
+}
+
+#[test]
+fn reconcile_switch_profile_strips_conflicting_dflash_and_batched_k5_gates() {
+    use clap::Parser as _;
+
+    // 1. Qwen4-35B-A3B recipe with DFlash switched with default C=1, no --dflash-gamma,
+    //    default bf16 drafter quant: strips batched-K5 + conflicting DRAFT_CAP / QUANTIZATION
+    //    so release-flat DFlash validation passes.
+    let q4_args = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+        "--dflash",
+        "--draft-model",
+        "/models/Qwen4-35B-A3B-DFlash2",
+        "--max-batch-size",
+        "1",
+        "--kv-cache-dtype",
+        "bf16",
+        "--qwen4-qsa",
+    ]);
+    let profile = super::profile_for_switch(&q4_args, "qwen4_exp")
+        .expect("profile lookup")
+        .expect("qwen4 built-in profile");
+    assert!(!profile.env.contains_key("ATLAS_QWEN4_BATCHED_K5"));
+    assert!(!profile.env.contains_key("ATLAS_QWEN4_BATCHED_ADAPTIVE_K"));
+    assert!(!profile.env.contains_key("ATLAS_QWEN4_BATCHED_K5_GDN_MULTI"));
+    assert!(!profile.env.contains_key("ATLAS_DFLASH_DRAFT_CAP"));
+    assert!(!profile.env.contains_key("ATLAS_DFLASH_QUANTIZATION"));
+    crate::cli::validate_dflash_runtime_environment_with(&q4_args, |name| {
+        profile.env.get(name).cloned()
+    })
+    .expect("reconciled Qwen4 DFlash switch env must pass release-flat validation");
+
+    // 2. Switching with `--no-drafter` (`!args.dflash`) strips all ATLAS_DFLASH* and
+    //    ATLAS_DFLASH2_* keys plus ATLAS_QWEN4_BATCHED_K5* when `!args.speculative`.
+    let q4_plain = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+        "--max-batch-size",
+        "8",
+        "--kv-cache-dtype",
+        "bf16",
+        "--qwen4-qsa",
+    ]);
+    let plain_profile = super::profile_for_switch(&q4_plain, "qwen4_exp")
+        .expect("profile lookup")
+        .expect("qwen4 built-in profile");
+    assert!(
+        !plain_profile
+            .env
+            .keys()
+            .any(|k| k.starts_with("ATLAS_DFLASH_") || k.starts_with("ATLAS_DFLASH2_")),
+        "plain switch must strip all DFlash env keys: {:?}",
+        plain_profile.env
+    );
+    assert!(!plain_profile.env.contains_key("ATLAS_QWEN4_BATCHED_K5"));
+    assert!(
+        !plain_profile
+            .env
+            .contains_key("ATLAS_QWEN4_BATCHED_ADAPTIVE_K")
+    );
+    assert!(
+        !plain_profile
+            .env
+            .contains_key("ATLAS_QWEN4_BATCHED_K5_GDN_MULTI")
+    );
+
+    // 3. Matching Muse Glimmer DFlash args keep matching DRAFT_CAP / CTX_WINDOW / QUANT,
+    //    while overriding window size strips only CTX_WINDOW.
+    let mg_match = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Muse-Glimmer-1.5-30B-NVFP4",
+        "--dflash",
+        "--draft-model",
+        "/models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        "--dflash-gamma",
+        "15",
+        "--dflash-window-size",
+        "2048",
+        "--dflash-quantization",
+        "nvfp4",
+    ]);
+    let mg_prof = super::profile_for_switch(&mg_match, "muse_glimmer")
+        .expect("mg profile lookup")
+        .expect("mg built-in profile");
+    assert_eq!(
+        mg_prof
+            .env
+            .get("ATLAS_DFLASH_DRAFT_CAP")
+            .map(String::as_str),
+        Some("15")
+    );
+    assert_eq!(
+        mg_prof
+            .env
+            .get("ATLAS_DFLASH_CTX_WINDOW")
+            .map(String::as_str),
+        Some("2048")
+    );
+    assert_eq!(
+        mg_prof.env.get("ATLAS_DFLASH_QUANT").map(String::as_str),
+        Some("nvfp4")
+    );
+
+    let mut mg_win_override = mg_match;
+    mg_win_override.dflash_window_size = 4096;
+    let mg_override_prof = super::profile_for_switch(&mg_win_override, "muse_glimmer")
+        .expect("mg override lookup")
+        .expect("mg built-in profile");
+    assert!(!mg_override_prof.env.contains_key("ATLAS_DFLASH_CTX_WINDOW"));
+    assert_eq!(
+        mg_override_prof
+            .env
+            .get("ATLAS_DFLASH_DRAFT_CAP")
+            .map(String::as_str),
+        Some("15")
+    );
+
+    // 4. Sealed profile whose env was reconciled drops its sealed contract so
+    //    prospective validation does not reject on pre-reconciliation SHA-256.
+    let mut sealed = super::super::model_profile::profile_for(Some("q27-nvidia-nvfp4"), "qwen3_5")
+        .expect("sealed profile lookup")
+        .expect("q27 sealed built-in");
+    assert!(sealed.contract.is_some());
+    let plain_q27 = crate::cli::ServeArgs::parse_from(["serve", "/models/q27-nvidia-nvfp4"]);
+    super::reconcile_switch_profile(&mut sealed, &plain_q27);
+    assert!(sealed.contract.is_none());
+    assert!(
+        !sealed
+            .env
+            .keys()
+            .any(|k| k.starts_with("ATLAS_DFLASH_") || k.starts_with("ATLAS_DFLASH2_"))
+    );
+}
+
+#[test]
+fn preflight_switch_model_gates_catches_qwen4_concurrency_and_glm53_speculation() {
+    use clap::Parser as _;
+
+    // Qwen4 C>1 with DFlash and no batched-K5 must fail closed in preflight.
+    let mut q4_cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+    q4_cfg.model_type = "qwen4_exp".to_string();
+    let q4_bad = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+        "--dflash",
+        "--max-batch-size",
+        "4",
+        "--kv-cache-dtype",
+        "bf16",
+        "--qwen4-qsa",
+    ]);
+    let err = super::preflight_switch_model_gates(&q4_cfg, &q4_bad, |_| None)
+        .expect_err("Qwen4 C>1 with DFlash and no batched-K5 must refuse in preflight");
+    assert!(err.to_string().contains("Qwen4 concurrency"), "{err:#}");
+
+    // Qwen4 C>1 target-only with BF16 KV and --qwen4-qsa passes cleanly.
+    let q4_ok = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+        "--max-batch-size",
+        "8",
+        "--kv-cache-dtype",
+        "bf16",
+        "--qwen4-qsa",
+    ]);
+    super::preflight_switch_model_gates(&q4_cfg, &q4_ok, |_| None)
+        .expect("Qwen4 C=8 target-only with QSA must pass preflight");
+
+    // GLM-5.3 speculative switch without ATLAS_GLM53_UNVALIDATED_BRINGUP=1 refuses
+    // cleanly before HTTP 202 when speculative admission is closed.
+    let mut glm_cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+    glm_cfg.model_type = "glm5_next".to_string();
+    let glm_dflash = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/GLM-5.3-Flash-FQ4",
+        "--dflash",
+        "--max-seq-len",
+        "2048",
+    ]);
+    if !spark_model::model::glm53::Glm53Model::bringup_escape_set() {
+        let glm_err = super::preflight_switch_model_gates(&glm_cfg, &glm_dflash, |_| None)
+            .expect_err("GLM-5.3 speculative switch without bringup escape must refuse");
+        assert!(
+            glm_err
+                .to_string()
+                .contains(spark_model::model::glm53::GLM53_BRINGUP_ENV),
+            "{glm_err:#}"
+        );
+    }
+    super::preflight_switch_model_gates(&glm_cfg, &glm_dflash, |name| {
+        (name == spark_model::model::glm53::GLM53_BRINGUP_ENV).then(|| "1".to_string())
+    })
+    .expect("GLM-5.3 speculative switch with ATLAS_GLM53_UNVALIDATED_BRINGUP=1 passes preflight");
+
+    // GLM-5.3 target-only (`!args.dflash`) passes without the bringup escape.
+    let glm_plain = crate::cli::ServeArgs::parse_from(["serve", "/models/GLM-5.3-Flash-FQ4"]);
+    super::preflight_switch_model_gates(&glm_cfg, &glm_plain, |_| None)
+        .expect("GLM-5.3 target-only switch passes preflight");
 }

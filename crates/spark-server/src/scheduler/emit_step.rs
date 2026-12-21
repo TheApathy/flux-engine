@@ -932,11 +932,13 @@ fn emit_token_inner(
             let min_runway = super::confidence::min_answer_runway(a.max_output_tokens);
             let runway_exhausted = a.max_output_tokens > 0
                 && a.output_tokens.len() >= a.max_output_tokens.saturating_sub(min_runway);
+            let mut armed_budget_close_this_step = false;
             if !a.force_end_thinking
                 && (a.thinking_budget.is_some_and(|b| a.thinking_tokens >= b) || runway_exhausted)
             {
                 let effective_budget = a.thinking_budget.unwrap_or(a.thinking_tokens);
                 super::think_budget_nudge::arm_budget_close(a, effective_budget, 0);
+                armed_budget_close_this_step = true;
             }
             if !a.force_end_thinking
                 && im_start_hard_stop().is_some_and(|im_start| {
@@ -955,7 +957,9 @@ fn emit_token_inner(
                 );
             }
             super::think_nudge::on_thinking_token(a, tok);
-            super::think_budget_nudge::on_thinking_token(a, tok);
+            if !armed_budget_close_this_step && super::think_budget_nudge::close_allowed(a) {
+                super::think_budget_nudge::on_thinking_token(a, tok);
+            }
         }
     } else {
         a.remaining = a.remaining.saturating_sub(1);

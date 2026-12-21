@@ -256,10 +256,17 @@ pub(super) fn step_verify_dflash_batched(
             );
         match batched_res {
             Ok(all_drafts) if all_drafts.len() == propose_idxs.len() => {
-                for (&idx, drafts) in propose_idxs.iter().zip(all_drafts) {
+                for (&idx, mut drafts) in propose_idxs.iter().zip(all_drafts) {
                     let a = &mut active[idx];
                     a.pending_tree_payload = None;
                     a.pending_dflash_sampled_proposal = None;
+                    let before_splice = drafts.clone();
+                    super::think_budget_nudge::splice_forced_drafts(a, &mut drafts);
+                    super::stochastic_verify_walk::truncate_seq_rejection_q_after_splice(
+                        a,
+                        &before_splice,
+                        &drafts,
+                    );
                     if let Err(e) = proposal_lifecycle::install_collected(model, a, Ok(drafts)) {
                         tracing::error!("install proposal (batched dflash): {e:#}");
                     }
@@ -291,9 +298,26 @@ pub(super) fn step_verify_dflash_batched(
     for &idx in &propose_idxs {
         let a = &mut active[idx];
         let token = a.last_token;
-        if let Err(e) =
-            proposal_lifecycle::propose_and_install(model, a, token, fallback_drafts, None)
-        {
+        let (install_res, ()) = proposal_lifecycle::propose_and_install_with(
+            model,
+            a,
+            token,
+            fallback_drafts,
+            None,
+            true,
+            |seq, proposal| {
+                if let Ok(drafts) = proposal {
+                    let before_splice = drafts.clone();
+                    super::think_budget_nudge::splice_forced_drafts(seq, drafts);
+                    super::stochastic_verify_walk::truncate_seq_rejection_q_after_splice(
+                        seq,
+                        &before_splice,
+                        drafts,
+                    );
+                }
+            },
+        );
+        if let Err(e) = install_res {
             tracing::error!("run_mtp_propose_multi (batched dflash): {e:#}");
         }
     }
@@ -770,5 +794,43 @@ mod tests {
             lane_entries, 4,
             "all 4 batched commit sites (thinking terminal, accepted-draft terminal, bonus terminal, normal commit) must enter LaneGuard::enter_for_slot"
         );
+    }
+
+    #[test]
+    fn batched_and_fallback_dflash_propose_paths_splice_forced_budget_drafts() {
+        let source = include_str!("verify_dflash_batched_step.rs");
+        let phase2_start = source
+            .find("// ── Phase 2: batched DFlash2 propose")
+            .expect("Phase 2 header");
+        let phase2_end = source[phase2_start..]
+            .find("fn finalize_flat_dflash_verify_commit(")
+            .expect("end of Phase 2");
+        let phase2 = &source[phase2_start..phase2_start + phase2_end];
+        let splice_calls = phase2
+            .matches("super::think_budget_nudge::splice_forced_drafts(")
+            .count();
+        assert_eq!(
+            splice_calls, 2,
+            "both batched and per-seq fallback propose paths must splice forced budget drafts"
+        );
+
+        // Behavioral check: splicing replaces leading draft tokens with forced budget-nudge tokens.
+        use crate::scheduler::ResponseSink;
+        use crate::scheduler::test_fixtures::active_seq;
+        use crate::scheduler::think_budget_nudge::{BudgetNudge, splice_forced_drafts};
+        let mut seq = active_seq(ResponseSink::Blocking(None), 4);
+        seq.inside_thinking = true;
+        seq.force_end_thinking = true;
+        seq.think_end_token = None;
+        seq.max_output_tokens = 128;
+        seq.budget_nudge = BudgetNudge::plan_closing(
+            Some(std::sync::Arc::from(vec![49, 50, 200_005, 200_003])),
+            None,
+            0,
+            128,
+        );
+        let mut drafts = vec![1, 2, 3, 4, 5, 6, 7];
+        splice_forced_drafts(&seq, &mut drafts);
+        assert_eq!(drafts, vec![49, 50, 200_005, 200_003, 5, 6, 7]);
     }
 }

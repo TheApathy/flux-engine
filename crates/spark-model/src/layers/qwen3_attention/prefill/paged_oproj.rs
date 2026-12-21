@@ -281,17 +281,68 @@ impl Qwen3AttentionLayer {
                     "attn_gate_proj",
                     stream,
                 )? {
-                    self.exact_prefill_projection(
-                        ctx.gpu,
-                        "attn_gate_proj",
-                        normed,
-                        nw,
-                        gate_scratch,
+                    let route = select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput {
+                        prefill_proj_fast: crate::layers::prefill_proj_fast_enabled(),
+                        has_transposed_weight: self.attn_gate_proj_nvfp4_t.is_some(),
+                        has_m16_kernel: self.w4a16_gemm_t_m16_k.0 != 0,
+                        tc_m16_enabled: crate::layers::tc_nvfp4_m16_enabled(),
                         n,
                         q_dim,
                         h,
-                        stream,
-                    )?;
+                    });
+                    match (self.attn_gate_proj_nvfp4_t.as_ref(), route) {
+                        (Some(gt), AttnGateNvfp4PrefillRoute::TransposedM128) => {
+                            self.w4a16_gemm_m128_dispatch(
+                                ctx.gpu,
+                                normed,
+                                gt,
+                                gate_scratch,
+                                n,
+                                q_dim,
+                                h,
+                                stream,
+                            )?;
+                        }
+                        (Some(gt), AttnGateNvfp4PrefillRoute::TransposedM16) => {
+                            ops::w4a16_gemm_n128_m16(
+                                ctx.gpu,
+                                self.w4a16_gemm_t_m16_k,
+                                normed,
+                                gt,
+                                gate_scratch,
+                                n,
+                                q_dim,
+                                h,
+                                stream,
+                            )?;
+                        }
+                        (Some(gt), AttnGateNvfp4PrefillRoute::TransposedM64) => {
+                            ops::w4a16_gemm_n128(
+                                ctx.gpu,
+                                self.w4a16_gemm_t_k,
+                                normed,
+                                gt,
+                                gate_scratch,
+                                n,
+                                q_dim,
+                                h,
+                                stream,
+                            )?;
+                        }
+                        _ => {
+                            self.exact_prefill_projection(
+                                ctx.gpu,
+                                "attn_gate_proj",
+                                normed,
+                                nw,
+                                gate_scratch,
+                                n,
+                                q_dim,
+                                h,
+                                stream,
+                            )?;
+                        }
+                    }
                 }
             }
             crate::weight_map::QuantWeight::Fp8(fw) => {
@@ -337,5 +388,136 @@ impl Qwen3AttentionLayer {
             n,
             stream,
         )
+    }
+}
+
+/// Prefill GEMM dispatch route for NVFP4 `attn_gate_proj` once cuBLASLt NVFP4
+/// declines the call, mirroring [`Qwen3AttentionLayer::prefill_attention_paged_oproj`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttnGateNvfp4PrefillRoute {
+    /// Transposed M=128 tile (`n > 128`).
+    TransposedM128,
+    /// Transposed M=16 tile (`n <= 32`, m16 kernel loaded and enabled).
+    TransposedM16,
+    /// Transposed M=64 N=128 tile (`w4a16_gemm_t`).
+    TransposedM64,
+    /// Original-layout exact projection fallback.
+    ExactFallback,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AttnGatePrefillRouteInput {
+    prefill_proj_fast: bool,
+    has_transposed_weight: bool,
+    has_m16_kernel: bool,
+    tc_m16_enabled: bool,
+    n: u32,
+    q_dim: u32,
+    h: u32,
+}
+
+#[must_use]
+fn select_attn_gate_nvfp4_prefill_route(
+    input: AttnGatePrefillRouteInput,
+) -> AttnGateNvfp4PrefillRoute {
+    if !input.prefill_proj_fast
+        || !input.has_transposed_weight
+        || input.q_dim == 0
+        || !input.q_dim.is_multiple_of(128)
+        || input.h == 0
+        || !input.h.is_multiple_of(32)
+    {
+        return AttnGateNvfp4PrefillRoute::ExactFallback;
+    }
+    if input.n > 128 {
+        AttnGateNvfp4PrefillRoute::TransposedM128
+    } else if input.n <= 32 && input.has_m16_kernel && input.tc_m16_enabled {
+        AttnGateNvfp4PrefillRoute::TransposedM16
+    } else {
+        AttnGateNvfp4PrefillRoute::TransposedM64
+    }
+}
+
+#[cfg(test)]
+mod attn_gate_prefill_route_tests {
+    use super::{
+        AttnGateNvfp4PrefillRoute, AttnGatePrefillRouteInput, select_attn_gate_nvfp4_prefill_route,
+    };
+
+    #[test]
+    fn muse_glimmer_attn_gate_prefers_transposed_w4a16_and_falls_back_cleanly() {
+        let base = AttnGatePrefillRouteInput {
+            prefill_proj_fast: true,
+            has_transposed_weight: true,
+            has_m16_kernel: true,
+            tc_m16_enabled: true,
+            n: 512,
+            q_dim: 4096,
+            h: 6656,
+        };
+
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(base),
+            AttnGateNvfp4PrefillRoute::TransposedM128
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput { n: 129, ..base }),
+            AttnGateNvfp4PrefillRoute::TransposedM128
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput { n: 128, ..base }),
+            AttnGateNvfp4PrefillRoute::TransposedM64
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput { n: 64, ..base }),
+            AttnGateNvfp4PrefillRoute::TransposedM64
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput { n: 32, ..base }),
+            AttnGateNvfp4PrefillRoute::TransposedM16
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput {
+                n: 16,
+                tc_m16_enabled: false,
+                ..base
+            }),
+            AttnGateNvfp4PrefillRoute::TransposedM64
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput {
+                n: 16,
+                has_m16_kernel: false,
+                ..base
+            }),
+            AttnGateNvfp4PrefillRoute::TransposedM64
+        );
+
+        // Disabled fast prefill, missing transposed weight, or unaligned geometry falls back.
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput {
+                prefill_proj_fast: false,
+                ..base
+            }),
+            AttnGateNvfp4PrefillRoute::ExactFallback
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput {
+                has_transposed_weight: false,
+                ..base
+            }),
+            AttnGateNvfp4PrefillRoute::ExactFallback
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput {
+                q_dim: 4032,
+                ..base
+            }),
+            AttnGateNvfp4PrefillRoute::ExactFallback
+        );
+        assert_eq!(
+            select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput { h: 6640, ..base }),
+            AttnGateNvfp4PrefillRoute::ExactFallback
+        );
     }
 }

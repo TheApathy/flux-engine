@@ -1067,6 +1067,7 @@ mod token_batch_parity_tests {
             ignore_eos: false,
             enable_thinking,
             tool_defs_for_backfill: Vec::new(),
+            tool_choice: None,
             native_tool_defs: None,
             cwd_for_normalize: None,
             stop_strings,

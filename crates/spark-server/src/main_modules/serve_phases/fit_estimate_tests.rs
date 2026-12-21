@@ -281,3 +281,40 @@ fn resident_bytes_drop_the_offloaded_table_and_count_mtp() {
         }
     );
 }
+
+#[test]
+fn preload_skip_drops_muse_glimmer_vision_and_checkpoint_resident_counts_qtipa_packs() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    let mut mg_cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    mg_cfg.model_type = "muse_glimmer".to_string();
+    let skip = preload_skip(&mg_cfg, tmp.path());
+    assert!(skip("model.vision_tower.blocks.0.attn.qkv.weight"));
+    assert!(skip("model.vision_adapter.linear.weight"));
+    assert!(skip("model.vision_projection.weight"));
+    assert!(!skip("model.language_model.layers.0.mlp.gate_proj.weight"));
+
+    // Create a minimal safetensors shard + `fq15-k384/{manifest.json,layers/*.qtipa,mtp/*.qtipa}`.
+    let header =
+        br#"{"layers.0.attn.wq_a.weight":{"dtype":"U8","shape":[16],"data_offsets":[0,16]}}"#;
+    let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+    shard.extend_from_slice(header);
+    shard.extend_from_slice(&[0u8; 16]);
+    std::fs::write(tmp.path().join("model.safetensors"), &shard).expect("write shard");
+
+    let pack = tmp.path().join("fq15-k384");
+    std::fs::create_dir_all(pack.join("layers")).expect("mkdir layers");
+    std::fs::create_dir_all(pack.join("mtp")).expect("mkdir mtp");
+    std::fs::write(
+        pack.join("manifest.json"),
+        r#"{"format":"dsv41-qtip-apex-k384"}"#,
+    )
+    .expect("write manifest");
+    std::fs::write(pack.join("layers/layer-00.qtipa"), vec![0u8; 4096]).expect("write layer");
+    std::fs::write(pack.join("mtp/mtp-0.qtipa"), vec![0u8; 1024]).expect("write mtp");
+
+    let mut dsv41_cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    dsv41_cfg.model_type = "deepseek_v41".to_string();
+    let res = checkpoint_resident(&dsv41_cfg, tmp.path()).expect("checkpoint resident");
+    assert_eq!(res.store, 16 + 4096 + 1024);
+}

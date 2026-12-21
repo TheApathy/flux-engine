@@ -1166,6 +1166,39 @@ const DEFAULT_MEM_FLOOR_MIB: f64 = 12_288.0;
 const UMA_HEADROOM_MARGIN_GIB: f64 = 1.5;
 const MIN_UMA_HEADROOM_GIB: f64 = 10.5;
 
+/// OS page-cache and kernel-allocation jitter slack reserved above
+/// `startup_ledger::memavailable_floor_bytes()` (`6,656 MiB` default -> `7,168 MiB` = `7.0 GiB`)
+/// so `audit_startup_budget` cannot refuse after loading ~95 GiB of MoE experts.
+const FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Compute the effective UMA headroom in bytes for [`Fq15RoutedMoe::load`].
+///
+/// When `floor_override_selected` is `false` (default qualification mode),
+/// clamps `configured_headroom_gib` up to at least
+/// `startup_floor_bytes + FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES` (`7,168 MiB`
+/// at the default `6,656 MiB` floor) so preset defaults like
+/// `ATLAS_DSV41_E811_HEADROOM_GIB=4.5` never overshoot the startup ledger
+/// floor. When `floor_override_selected` is `true`
+/// (`ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1`), honors `configured_headroom_gib`
+/// verbatim.
+#[must_use]
+fn effective_fq15_uma_headroom_bytes(
+    configured_headroom_gib: f64,
+    startup_floor_bytes: u64,
+    floor_override_selected: bool,
+) -> u64 {
+    let configured_bytes = if configured_headroom_gib.is_finite() && configured_headroom_gib > 0.0 {
+        (configured_headroom_gib * (1024.0 * 1024.0 * 1024.0)).round() as u64
+    } else {
+        0
+    };
+    if floor_override_selected {
+        return configured_bytes;
+    }
+    let min_floor_bytes = startup_floor_bytes.saturating_add(FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES);
+    configured_bytes.max(min_floor_bytes)
+}
+
 fn uma_headroom_gib_from(mut get: impl FnMut(&str) -> Option<String>) -> f64 {
     if let Some(raw) = get("ATLAS_DSV41_E811_HEADROOM_GIB")
         && let Ok(v) = raw.trim().parse::<f64>()
@@ -1826,12 +1859,40 @@ impl Fq15RoutedMoe {
 
         // Determine how many layers safely fit in UMA leaving enough headroom above both the
         // server's `FLUX_MEM_FLOOR_MIB` / `ATLAS_MEM_FLOOR_MIB` watchdog floor (default 12 GiB ->
-        // 13.5 GiB headroom) and the 10.5 GiB `earlyoom` safety floor. Set
-        // `ATLAS_DSV41_E811_HEADROOM_GIB` explicitly to override on a dedicated Spark.
+        // 13.5 GiB headroom) and the startup ledger's `MemAvailable` qualification floor
+        // (`6,656 MiB` + `512 MiB` OS jitter slack = `7.0 GiB`, unless
+        // `ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1` is explicitly set).
         let uma_budget_bytes = {
-            let avail = mem_available_gib();
-            let headroom = resolve_uma_headroom_gib();
-            ((avail - headroom).max(0.0) * (1024.0 * 1024.0 * 1024.0)) as u64
+            let avail_bytes = (mem_available_gib().max(0.0) * (1024.0 * 1024.0 * 1024.0)) as u64;
+            let configured_headroom_gib = resolve_uma_headroom_gib();
+            let floor_override = spark_runtime::startup_ledger::floor_override_selected();
+            let startup_floor_bytes = if floor_override {
+                0
+            } else {
+                spark_runtime::startup_ledger::memavailable_floor_bytes()? as u64
+            };
+            let headroom_bytes = effective_fq15_uma_headroom_bytes(
+                configured_headroom_gib,
+                startup_floor_bytes,
+                floor_override,
+            );
+            let configured_bytes = effective_fq15_uma_headroom_bytes(
+                configured_headroom_gib,
+                startup_floor_bytes,
+                true,
+            );
+            if headroom_bytes > configured_bytes {
+                tracing::info!(
+                    configured_headroom_gib = format_args!("{configured_headroom_gib:.2}"),
+                    effective_headroom_gib =
+                        format_args!("{:.2}", headroom_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                    startup_floor_mib = startup_floor_bytes >> 20,
+                    "DSV41_UMA_HEADROOM_CLAMPED_TO_STARTUP_FLOOR: raised headroom to stay above \
+                     startup_ledger floor (+512 MiB slack; set ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1 \
+                     to allow lower headroom)"
+                );
+            }
+            avail_bytes.saturating_sub(headroom_bytes)
         };
         let total_apex_bytes: u64 = apex_headers
             .as_ref()
@@ -4711,6 +4772,48 @@ mod tests {
             }) - 6.0)
                 .abs()
                 < 1e-6
+        );
+    }
+
+    #[test]
+    fn effective_fq15_uma_headroom_respects_startup_floor_unless_overridden() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let default_floor = spark_runtime::startup_ledger::QUALIFICATION_FLOOR_BYTES as u64;
+        assert_eq!(default_floor, 6_656 * MIB);
+
+        // Preset 4.5 GiB without floor override clamps up to 6,656 + 512 = 7,168 MiB (7.0 GiB).
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(4.5, default_floor, false),
+            7_168 * MIB
+        );
+        // Configured headroom above floor + slack is preserved verbatim.
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(13.5, default_floor, false),
+            13 * GIB + 512 * MIB
+        );
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(9.0, default_floor, false),
+            9 * GIB
+        );
+        // Raised startup floor (e.g. 8,192 MiB) clamps to 8,192 + 512 = 8,704 MiB.
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(4.5, 8_192 * MIB, false),
+            8_704 * MIB
+        );
+        // Explicit ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1 honors the 4.5 GiB override verbatim.
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(4.5, default_floor, true),
+            4 * GIB + 512 * MIB
+        );
+        // Non-finite or negative configured headroom never underflows or panics.
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(f64::NAN, default_floor, false),
+            7_168 * MIB
+        );
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(-2.0, default_floor, true),
+            0
         );
     }
 

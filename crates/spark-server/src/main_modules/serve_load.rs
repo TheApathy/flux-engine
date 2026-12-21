@@ -194,6 +194,12 @@ pub(crate) fn load_model(
     // 1. Load model config (supports HF config.json and Mistral params.json)
     spark_runtime::progress::phase(2, "config");
     let (mut config, config_json) = serve_phases::load_model_config(&model_dir)?;
+    // Muse Glimmer 1.5 serves text only (`MuseGlimmerWeightLoader` skips
+    // `model.vision_*` tensors and returns `Ok(None)` from `load_vision_encoder`).
+    // Clearing `config.vision` up front keeps `build_model` and `AppState.vision_config`
+    // text-only so Ollama does not advertise `"vision"`, image requests get clean
+    // `unsupported_multimodal_model`, and stray `image_token_id` tokens cannot HTTP-500.
+    strip_unwired_vision_config(&mut config);
     super::flashinfer_artifact::preflight_live(&config.model_type).map_err(anyhow::Error::msg)?;
     config.qwen4_qsa = args.qwen4_qsa;
     if args.qwen4_qsa && !config.is_qwen4_exp() {
@@ -1658,8 +1664,18 @@ pub(crate) fn load_model(
     // sample its first token. This executes on every load/swap; speculative
     // thinking also reads the value live rather than snapshotting it.
     serve_phases::publish_scheduler_behavior(&ptx_set.behavior);
-    // Thinking nudge (FLUX_THINK_NUDGE, default off): installed or cleared
-    // on every load, before the scheduler admits its first sequence.
+    // Thinking nudge (FLUX_THINK_NUDGE, default off) and budget-close nudge /
+    // channel-close sequence (FLUX_THINK_BUDGET_NUDGE, default on): installed
+    // or cleared on every load, before the scheduler admits its first sequence.
+    // Note: `config.capabilities().supports_thinking` reflects SSM/Mamba-2
+    // `<think>` architectures only; non-SSM thinking models (such as Muse
+    // Glimmer 1.5 and DeepSeek-V4.1) declare thinking support via MODEL.toml
+    // `thinking_default = true` and/or a registered reasoning parser.
+    let nudge_supports_thinking = serve_phases::resolve_nudge_thinking_support(
+        supports_thinking,
+        ptx_set.behavior.thinking_default,
+        reasoning_parser_box.is_some(),
+    );
     let think_nudge_setup = {
         let delimiters = [
             think_end_token,
@@ -1675,13 +1691,13 @@ pub(crate) fn load_model(
         serve_phases::configure_think_budget_nudge(
             &tokenizer,
             ptx_set.target.model,
-            supports_thinking,
+            nudge_supports_thinking,
             &structural,
         )?;
         serve_phases::configure_think_nudge(
             &tokenizer,
             ptx_set.target.model,
-            supports_thinking,
+            nudge_supports_thinking,
             &structural,
         )?
     };
@@ -1959,11 +1975,20 @@ fn qwen4_native_loaded_serial_control_requested(
     is_qwen4 && native_speculative && !dflash && !self_speculative && !ngram_speculative
 }
 
+fn strip_unwired_vision_config(config: &mut atlas_core::config::ModelConfig) {
+    if config.model_type == "muse_glimmer" && config.vision.is_some() {
+        tracing::info!(
+            "Muse Glimmer 1.5 serves text-only (vision tower skipped); clearing config.vision"
+        );
+        config.vision = None;
+    }
+}
+
 #[cfg(test)]
 mod qualification_tests {
     use super::{
         effective_discrete_oom_guard_mb, qwen4_aux_speculation_unsupported,
-        qwen4_native_loaded_serial_control_requested,
+        qwen4_native_loaded_serial_control_requested, strip_unwired_vision_config,
     };
 
     #[test]
@@ -2050,5 +2075,40 @@ mod qualification_tests {
                 request.0, request.1, request.2, request.3, request.4,
             ));
         }
+    }
+
+    #[test]
+    fn muse_glimmer_clears_unwired_vision_config_while_multimodal_models_keep_theirs() {
+        let vision = atlas_core::config::VisionConfig {
+            model_type: "siglip".to_string(),
+            depth: 27,
+            hidden_size: 1152,
+            num_heads: 16,
+            patch_size: 16,
+            temporal_patch_size: 2,
+            spatial_merge_size: 2,
+            intermediate_size: 4304,
+            out_hidden_size: 6656,
+            in_channels: 3,
+            image_size: 384,
+            projection_intermediate_size: 0,
+            rms_norm_eps: 1e-6,
+            swiglu_limit: None,
+            deepstack_visual_indexes: Vec::new(),
+            image_pad_token_id: 200_092,
+            video_pad_token_id: 0,
+        };
+
+        let mut mg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        mg.model_type = "muse_glimmer".to_string();
+        mg.vision = Some(vision.clone());
+        strip_unwired_vision_config(&mut mg);
+        assert!(mg.vision.is_none());
+
+        let mut qwen = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        qwen.model_type = "qwen3_5".to_string();
+        qwen.vision = Some(vision);
+        strip_unwired_vision_config(&mut qwen);
+        assert!(qwen.vision.is_some());
     }
 }

@@ -374,3 +374,81 @@ fn muse_glimmer_multi_token_channel_close_completes_plain_and_speculative_paths(
     nat.think_ended = true;
     assert!(!token_closes_thinking(&nat, EOM_ID, false));
 }
+
+#[test]
+fn natural_nudge_prefix_on_arming_step_or_inside_code_fence_does_not_advance_or_suppress_eom() {
+    use crate::muse_glimmer::{EOM_ID, MESSAGE_ID, START_ID, TestServingGuard};
+
+    let _serving = TestServingGuard::new(true);
+    // Nudge starts with `THINK_TOK` (simulating natural `\n\n` matching `BUDGET_NUDGE_TEXT[0]`).
+    let bare_close: Arc<[u32]> = Arc::from(vec![EOM_ID, START_ID, 52, MESSAGE_ID]);
+    let full_close: Arc<[u32]> = Arc::from(vec![THINK_TOK, 50, EOM_ID, START_ID, 52, MESSAGE_ID]);
+
+    // 1. Plain decode arming step: emitting `THINK_TOK` (which equals `full_close[0]`) on
+    //    the step that hits budget=2 must NOT advance `nudge.next`; the next step must still
+    //    inject the full sequence starting at `full_close[0]`.
+    set_test_channel_close(Some(Arc::clone(&full_close)), Arc::clone(&bare_close));
+    let m = model();
+    let (mut a, _rx) = thinking_seq(2, 100);
+    a.think_end_token = None;
+    let mut active = vec![a];
+    for _ in 0..9 {
+        crate::scheduler::process_decode_logits(
+            &m,
+            &mut active,
+            spark_runtime::gpu::DevicePtr::NULL,
+            std::time::Instant::now(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            false,
+        );
+    }
+    let a = active.pop().expect("active");
+    set_test_tokens(None);
+    assert_eq!(
+        a.output_tokens,
+        vec![
+            THINK_TOK, THINK_TOK, THINK_TOK, 50, EOM_ID, START_ID, 52, MESSAGE_ID, THINK_TOK,
+        ],
+        "arming step must not consume full_close[0]"
+    );
+
+    // 2. Deferred inside a code fence: natural token matching `full_close[0]` must NOT
+    //    advance `nudge.next`, and a natural `<|eom|>` emitted while deferred must still close.
+    let (mut deferred, _rx2) = thinking_seq(4, 100);
+    deferred.think_end_token = None;
+    deferred.thinking_tokens = 4;
+    deferred.force_end_thinking = true;
+    deferred.in_code_fence = true;
+    deferred.budget_nudge = BudgetNudge::plan_closing(
+        Some(Arc::clone(&full_close)),
+        Some(Arc::clone(&bare_close)),
+        4,
+        100,
+    );
+    assert!(!close_allowed(&deferred));
+    on_thinking_token(&mut deferred, THINK_TOK);
+    assert_eq!(
+        deferred
+            .budget_nudge
+            .as_ref()
+            .and_then(BudgetNudge::pending_token),
+        Some(THINK_TOK),
+        "natural token matching nudge[0] while deferred inside code fence must not advance nudge"
+    );
+    assert!(
+        !deferred
+            .budget_nudge
+            .as_ref()
+            .is_some_and(BudgetNudge::is_mid_injection)
+    );
+    assert!(
+        token_closes_thinking(&deferred, EOM_ID, false),
+        "natural <|eom|> while close is deferred inside a code fence must close thinking"
+    );
+}

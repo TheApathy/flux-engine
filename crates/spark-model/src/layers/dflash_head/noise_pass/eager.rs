@@ -522,10 +522,16 @@ impl BlockDiffusionDraftHead {
         // Optional full-stream dump after lm_head (and FP8 unscaled-norm restore).
         if debug_dump {
             dump_bf16("final.norm_buf[noise0]", norm_noise, 10)?;
-            // Sanity-check: dump first 10 BF16 values of target's lm_head_shared.
-            // If this returns zeros or garbage, the BF16 lm_head was freed by
-            // factory.rs's NVFP4 quantization step.
-            dump_bf16("final.lm_head_shared[0..10]", self.lm_head_shared, 10)?;
+            // Sanity-check: dump first 10 BF16 values of target's lm_head_shared
+            // when a resident BF16 copy exists (skipped for direct NVFP4 or
+            // released BF16 lm_head checkpoints).
+            if !self.lm_head_shared.is_null() {
+                dump_bf16("final.lm_head_shared[0..10]", self.lm_head_shared, 10)?;
+            } else {
+                tracing::info!(
+                    "DFLASH DUMP final.lm_head_shared: null (direct NVFP4 or released BF16 lm_head)"
+                );
+            }
         }
 
         // ATLAS_DFLASH_DEBUG_DUMP_ALL_LAYERS=1: final norm/logits dumps.
@@ -1363,6 +1369,11 @@ impl BlockDiffusionDraftHead {
                 }
             }
         }
+        anyhow::ensure!(
+            !self.lm_head_shared.is_null(),
+            "DFlash BF16 lm_head fallback requested, but target BF16 lm_head_shared is null \
+             (direct NVFP4 or released BF16 lm_head)"
+        );
         self.project_bf16_dense(
             gpu,
             norm_noise,

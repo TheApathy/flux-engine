@@ -300,6 +300,18 @@ pub trait ModelWeightLoader {
         gpu: &dyn GpuBackend,
     ) -> Result<DenseWeight>;
 
+    /// Optional pre-quantized NVFP4 `lm_head` loaded directly from `WeightStore`
+    /// without BF16 dequantization + re-quantization (e.g. Muse Glimmer 1.5
+    /// `W4A16_NVFP4` `lm_head`). Returns `Ok(None)` for BF16 `lm_head` checkpoints.
+    fn load_lm_head_nvfp4(
+        &self,
+        _store: &WeightStore,
+        _config: &ModelConfig,
+        _gpu: &dyn GpuBackend,
+    ) -> Result<Option<crate::weight_map::QuantizedWeight>> {
+        Ok(None)
+    }
+
     /// Load MTP head weights (returns None if no MTP weights in store).
     fn load_mtp_weights(
         &self,

@@ -23,11 +23,20 @@ use crate::layer::TransformerLayer;
 use crate::layers::dense_ffn::DenseFfnWeights;
 use crate::layers::{DenseFfnLayer, FfnActivation, FfnComponent, Qwen3AttentionLayer};
 use crate::weight_map::{
-    AttentionWeights, DenseWeight, MtpWeights, QuantWeight, QuantizeCtx, dense,
+    AttentionWeights, DenseWeight, MtpWeights, QuantWeight, QuantizeCtx, QuantizedWeight, dense,
     dequant_nvfp4_to_bf16, detect_nvfp4_variant, load_kv_scales, quantized_any,
 };
 
 pub struct MuseGlimmerWeightLoader;
+
+/// Candidate `lm_head` tensor prefixes across raw, wrapped, and multimodal
+/// HuggingFace checkpoints.
+const LM_HEAD_PREFIXES: [&str; 4] = [
+    "lm_head",
+    "model.lm_head",
+    "language_model.lm_head",
+    "model.language_model.lm_head",
+];
 
 /// Allocate a zero-filled BF16 buffer of length `len` so `common/rms_norm.cu`
 /// (`out = x * (1 + w) * rms`) computes parameter-free unit RMSNorm.
@@ -344,12 +353,7 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
         config: &ModelConfig,
         gpu: &dyn GpuBackend,
     ) -> Result<DenseWeight> {
-        for prefix in [
-            "lm_head",
-            "model.lm_head",
-            "language_model.lm_head",
-            "model.language_model.lm_head",
-        ] {
+        for prefix in LM_HEAD_PREFIXES {
             if store.contains(&format!("{prefix}.weight"))
                 || store.contains(&format!("{prefix}.weight_packed"))
             {
@@ -365,6 +369,45 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
         self.load_embedding(store, config, gpu)
     }
 
+    fn load_lm_head_nvfp4(
+        &self,
+        store: &WeightStore,
+        config: &ModelConfig,
+        gpu: &dyn GpuBackend,
+    ) -> Result<Option<QuantizedWeight>> {
+        for prefix in LM_HEAD_PREFIXES {
+            if store.contains(&format!("{prefix}.weight_scale"))
+                || store.contains(&format!("{prefix}.weight_packed"))
+            {
+                let variant = detect_nvfp4_variant(store, config);
+                let absmax_k = gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?;
+                let quantize_k = gpu
+                    .kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4_weight_rne")
+                    .or_else(|_| gpu.kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4"))?;
+                let qctx = QuantizeCtx {
+                    absmax_k,
+                    quantize_k,
+                    stream: gpu.default_stream(),
+                };
+                let weight = quantized_any(
+                    store,
+                    prefix,
+                    config.vocab_size,
+                    config.hidden_size,
+                    gpu,
+                    variant,
+                    qctx,
+                )?;
+                return Ok(Some(weight));
+            }
+            if store.contains(&format!("{prefix}.weight")) {
+                // BF16 `lm_head` present without NVFP4 scales: fall back to `load_lm_head`.
+                return Ok(None);
+            }
+        }
+        Ok(None)
+    }
+
     fn load_mtp_weights(
         &self,
         _store: &WeightStore,
@@ -377,5 +420,124 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
 
     fn kv_layer_dims(&self, config: &ModelConfig) -> Vec<(usize, usize)> {
         vec![(config.num_key_value_heads, config.head_dim); config.num_hidden_layers]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use atlas_core::config::ModelConfig;
+    use spark_runtime::gpu::GpuBackend;
+    use spark_runtime::gpu::mock::MockGpuBackend;
+    use spark_runtime::weights::{WeightDtype, WeightStore, WeightTensor};
+
+    use super::MuseGlimmerWeightLoader;
+    use crate::weight_loader::ModelWeightLoader;
+
+    fn test_config(vocab_size: usize, hidden_size: usize) -> ModelConfig {
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "muse_glimmer".to_string();
+        cfg.vocab_size = vocab_size;
+        cfg.hidden_size = hidden_size;
+        cfg.quantization_config = None;
+        cfg
+    }
+
+    #[test]
+    fn load_lm_head_nvfp4_loads_modelopt_nvfp4_zero_copy() {
+        let gpu = MockGpuBackend::new();
+        let vocab = 64;
+        let hidden = 32;
+        let cfg = test_config(vocab, hidden);
+
+        let weight_ptr = gpu.alloc(vocab * (hidden / 2)).expect("alloc packed");
+        let scale_ptr = gpu.alloc(vocab * (hidden / 16)).expect("alloc scales");
+        let scale2_ptr = gpu.alloc(4).expect("alloc scale2");
+        gpu.copy_h2d(&0.125_f32.to_le_bytes(), scale2_ptr)
+            .expect("upload scale2");
+
+        let mut map = HashMap::new();
+        map.insert(
+            "model.language_model.lm_head.weight".to_string(),
+            WeightTensor {
+                ptr: weight_ptr,
+                shape: vec![vocab, hidden / 2],
+                dtype: WeightDtype::UInt8,
+            },
+        );
+        map.insert(
+            "model.language_model.lm_head.weight_scale".to_string(),
+            WeightTensor {
+                ptr: scale_ptr,
+                shape: vec![vocab, hidden / 16],
+                dtype: WeightDtype::FP8E4M3,
+            },
+        );
+        map.insert(
+            "model.language_model.lm_head.weight_scale_2".to_string(),
+            WeightTensor {
+                ptr: scale2_ptr,
+                shape: vec![1],
+                dtype: WeightDtype::FP32,
+            },
+        );
+        let store = WeightStore::from_map(map);
+
+        let allocs_before = gpu.alloc_count();
+        let launches_before = gpu.launch_count();
+        let loaded = MuseGlimmerWeightLoader
+            .load_lm_head_nvfp4(&store, &cfg, &gpu)
+            .expect("direct NVFP4 lm_head load")
+            .expect("expected Some(QuantizedWeight)");
+
+        assert_eq!(loaded.weight, weight_ptr);
+        assert_eq!(loaded.weight_scale, scale_ptr);
+        assert!((loaded.weight_scale_2 - 0.125_f32).abs() < 1e-6);
+        assert!(loaded.input_scale.is_null());
+        assert_eq!(
+            gpu.alloc_count(),
+            allocs_before,
+            "direct NVFP4 load must not allocate a BF16 dequant buffer"
+        );
+        assert_eq!(
+            gpu.launch_count(),
+            launches_before,
+            "direct NVFP4 load must not launch re-quantization kernels"
+        );
+    }
+
+    #[test]
+    fn load_lm_head_nvfp4_returns_none_for_bf16_or_tied_lm_head() {
+        let gpu = MockGpuBackend::new();
+        let vocab = 64;
+        let hidden = 32;
+        let cfg = test_config(vocab, hidden);
+
+        let bf16_ptr = gpu.alloc(vocab * hidden * 2).expect("alloc bf16");
+        let mut bf16_map = HashMap::new();
+        bf16_map.insert(
+            "lm_head.weight".to_string(),
+            WeightTensor {
+                ptr: bf16_ptr,
+                shape: vec![vocab, hidden],
+                dtype: WeightDtype::BF16,
+            },
+        );
+        let bf16_store = WeightStore::from_map(bf16_map);
+        assert!(
+            MuseGlimmerWeightLoader
+                .load_lm_head_nvfp4(&bf16_store, &cfg, &gpu)
+                .expect("bf16 fallback")
+                .is_none()
+        );
+
+        let tied_store = WeightStore::from_map(HashMap::new());
+        assert!(
+            MuseGlimmerWeightLoader
+                .load_lm_head_nvfp4(&tied_store, &cfg, &gpu)
+                .expect("tied fallback")
+                .is_none()
+        );
     }
 }

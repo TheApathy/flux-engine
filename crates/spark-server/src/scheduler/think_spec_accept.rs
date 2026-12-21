@@ -444,14 +444,18 @@ pub(super) fn commit_thinking_token(
         // the serial decoder's contract; `logprobs` is intentionally dropped.
         a.thinking_tokens += 1;
         a.in_code_fence = toggle_code_fence(a.in_code_fence, tok, code_fence_token);
+        let mut armed_budget_close_this_step = false;
         if let Some(budget) = a.thinking_budget
             && a.thinking_tokens >= budget
             && !a.force_end_thinking
         {
             // A suppressed EOS is never pushed.
             super::think_budget_nudge::arm_budget_close(a, budget, 0);
+            armed_budget_close_this_step = true;
         }
-        super::think_budget_nudge::on_thinking_token(a, tok);
+        if !armed_budget_close_this_step && super::think_budget_nudge::close_allowed(a) {
+            super::think_budget_nudge::on_thinking_token(a, tok);
+        }
         run_think_loop_watchdog(a, false);
         clear_stale_require_tool_call(a, a.output_tokens.len());
         maybe_implicit_close_thinking_on_eos(

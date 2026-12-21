@@ -145,7 +145,8 @@ fn release_unused_qwen4_bf16_lm_head(
     has_nvfp4_lm_head: bool,
     gpu: &dyn GpuBackend,
 ) -> Result<(crate::weight_map::DenseWeight, usize)> {
-    if !has_nvfp4_lm_head || crate::model::qwen4_lm_head_1bit::enabled() {
+    if !has_nvfp4_lm_head || lm_head.weight.is_null() || crate::model::qwen4_lm_head_1bit::enabled()
+    {
         return Ok((lm_head, 0));
     }
     for key in [
@@ -452,6 +453,47 @@ fn resolve_native_dflash2_proposal_vocab(
         "native Flash-Next DFlash2 proposal vocabulary must be uncapped or exactly {selector_vocab}; got {requested_vocab}"
     );
     Ok(selector_vocab)
+}
+
+/// Default `--mtp-vocab` CLI value in `crates/spark-server/src/cli.rs`.
+const DEFAULT_CLI_MTP_VOCAB_SIZE: u32 = 100_000;
+
+/// Resolve the target LM-head vocabulary size exposed to the DFlash drafter.
+///
+/// Native Flash-Next DFlash-2 profiles pin their exact selector vocabulary.
+/// For `muse_glimmer` (whose `o200k` channel tokens sit at `200001..200023`)
+/// and DFlash-2 selector drafters whose vocabulary matches the target, the CLI
+/// default `--mtp-vocab 100000` (or uncapped `0`) promotes to full
+/// `config.vocab_size`, while any explicit non-default cap is still honored.
+#[must_use]
+fn resolve_dflash_target_vocab(
+    config: &ModelConfig,
+    drafter_config: Option<&crate::weight_loader::DflashConfig>,
+    native_dflash2_selector_vocab: Option<usize>,
+    mtp_vocab_size: u32,
+) -> usize {
+    if let Some(selector_vocab) = native_dflash2_selector_vocab {
+        return selector_vocab;
+    }
+    let promote_default_to_full_vocab = config.model_type == "muse_glimmer"
+        || drafter_config.is_some_and(|drafter| {
+            drafter.is_dflash2()
+                && drafter.vocab_size == config.vocab_size
+                && drafter
+                    .dflash_config
+                    .as_ref()
+                    .is_some_and(|sub| sub.selector_rank > 0 && sub.selector_top_k > 0)
+        });
+    if promote_default_to_full_vocab
+        && (mtp_vocab_size == 0 || mtp_vocab_size == DEFAULT_CLI_MTP_VOCAB_SIZE)
+    {
+        return config.vocab_size;
+    }
+    if mtp_vocab_size > 0 {
+        (mtp_vocab_size as usize).min(config.vocab_size)
+    } else {
+        config.vocab_size
+    }
 }
 
 fn classify_qwen4_dflash_pairing(
@@ -963,8 +1005,28 @@ pub fn build_model(
     let qwen4_ple =
         crate::layers::Qwen4PleLayer::load(store, &config, gpu.as_ref(), max_batch_size)?;
     drop(aux_receipt);
-    let lm_head = startup_ledger::scope("lm-head-source", || {
-        loader.load_lm_head(store, &config, gpu.as_ref())
+    let skip_quant = config.skip_lm_head_quantization();
+    let lm_head_precision = lm_head_precision_from_env(
+        config.is_qwen4_exp(),
+        skip_quant,
+        use_native_mtp,
+        dflash_args.is_some(),
+        self_speculative,
+    )?;
+    let (lm_head, prequant_lm_head_nvfp4) = startup_ledger::scope("lm-head-source", || {
+        if lm_head_precision != LmHeadPrecision::Bf16
+            && !skip_quant
+            && let Some(q) = loader.load_lm_head_nvfp4(store, &config, gpu.as_ref())?
+        {
+            return Ok::<_, anyhow::Error>((
+                crate::weight_map::DenseWeight {
+                    weight: spark_runtime::gpu::DevicePtr::NULL,
+                },
+                Some(q),
+            ));
+        }
+        let dense_head = loader.load_lm_head(store, &config, gpu.as_ref())?;
+        Ok((dense_head, None))
     })?;
     let mtp_vision_receipt = startup_ledger::scope_guard("mtp-and-vision-weights");
     let mtp_weights = loader.load_mtp_weights_multi(store, &config, gpu.as_ref())?;
@@ -1006,20 +1068,14 @@ pub fn build_model(
     };
 
     // ── Step 3: Quantize LM head to NVFP4 for fast decode ──
-    let absmax_k = gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?;
-    let quantize_k = gpu
-        .kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4_weight_rne")
-        .or_else(|_| gpu.kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4"))?;
     let stream = gpu.default_stream();
-    let skip_quant = config.skip_lm_head_quantization();
-    let lm_head_precision = lm_head_precision_from_env(
-        config.is_qwen4_exp(),
-        skip_quant,
-        use_native_mtp,
-        dflash_args.is_some(),
-        self_speculative,
-    )?;
-    let lm_head_nvfp4 = if lm_head_precision == LmHeadPrecision::Bf16 && skip_quant {
+    let lm_head_nvfp4 = if let Some(q) = prequant_lm_head_nvfp4 {
+        tracing::info!(
+            "LM head loaded directly in checkpoint NVFP4 (vocab={}, zero double-quant)",
+            config.vocab_size
+        );
+        Some(q)
+    } else if lm_head_precision == LmHeadPrecision::Bf16 && skip_quant {
         tracing::info!("LM head kept as BF16 (skip NVFP4 quantization per model config)");
         None
     } else if lm_head_precision == LmHeadPrecision::Bf16 {
@@ -1060,6 +1116,10 @@ pub fn build_model(
         );
         None
     } else {
+        let absmax_k = gpu.kernel("quantize_nvfp4", "nvfp4_global_absmax")?;
+        let quantize_k = gpu
+            .kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4_weight_rne")
+            .or_else(|_| gpu.kernel("quantize_nvfp4", "quantize_bf16_to_nvfp4"))?;
         // packed e2m1 (1/2 B) + e4m3 block scales (1/16 B) per element.
         let requested = config.vocab_size * config.hidden_size * 9 / 16;
         let q = startup_ledger::measure(
@@ -1653,9 +1713,22 @@ pub fn build_model(
                 declared_floor,
                 floor_override,
             );
+            let effective_kv_ssm_cache_slots = effective_kv_ssm_cache_slots_for_pool(
+                prefix_cache.is_active(),
+                config.num_ssm_layers(),
+                ssm_cache_slots,
+            );
+            let dflash_drafter_store_bytes = dflash_args
+                .as_ref()
+                .map_or(0, |a| a.drafter_store.total_bytes());
             let aux_block_bytes = qwen4_qsa_auxiliary_block_bytes(&config, &kv_config)?;
-            let step6_reserve_bytes =
-                estimate_step6_state_reserve_bytes(&config, max_batch_size, ssm_cache_slots);
+            let step6_reserve_bytes = estimate_step6_state_reserve_bytes(
+                &config,
+                max_batch_size,
+                effective_kv_ssm_cache_slots,
+                dflash_drafter_store_bytes,
+                crate::layers::attn_proj_cublaslt_enabled(),
+            );
             let sizing_plan = plan_kv_pool_blocks(KvPoolSizingInput {
                 budget_blocks: raw_budget_blocks,
                 bytes_per_block_all_layers: bytes_per_block.saturating_add(aux_block_bytes),
@@ -1663,7 +1736,7 @@ pub fn build_model(
                 max_seq_len,
                 max_batch_size,
                 prefix_cache_active: prefix_cache.is_active(),
-                ssm_cache_slots,
+                ssm_cache_slots: effective_kv_ssm_cache_slots,
                 kv_pool_uncapped,
                 explicit_max_tokens,
                 host_mem_available_bytes: guard_mem_available,
@@ -1781,7 +1854,7 @@ pub fn build_model(
             tracing::info!(
                 "KV_POOL_RECEIPT total_kv_gib={kv_gib:.2} max_kv_tokens={max_kv_tokens} \
                  kv_blocks={n} kv_dtype=\"{kv_dtype_desc}\" turboquant_compression={} \
-                 prefix_caching={} shared_snapshot_slots={ssm_cache_slots} uma_reserve_gib={:.1}",
+                 prefix_caching={} shared_snapshot_slots={effective_kv_ssm_cache_slots} uma_reserve_gib={:.1}",
                 if turboquant_active {
                     "TurboQuant+"
                 } else {
@@ -1921,13 +1994,23 @@ pub fn build_model(
         })
         .map(|args| resolve_native_dflash2_proposal_vocab(&args.drafter_config, mtp_vocab_size))
         .transpose()?;
-    let target_vocab_for_dflash = if let Some(selector_vocab) = native_dflash2_selector_vocab {
-        selector_vocab
-    } else if mtp_vocab_size > 0 {
-        (mtp_vocab_size as usize).min(config.vocab_size)
-    } else {
-        config.vocab_size
-    };
+    let target_vocab_for_dflash = resolve_dflash_target_vocab(
+        &config,
+        dflash_args.as_ref().map(|args| &args.drafter_config),
+        native_dflash2_selector_vocab,
+        mtp_vocab_size,
+    );
+    if dflash_args.is_some()
+        && mtp_vocab_size == DEFAULT_CLI_MTP_VOCAB_SIZE
+        && target_vocab_for_dflash == config.vocab_size
+        && config.vocab_size != DEFAULT_CLI_MTP_VOCAB_SIZE as usize
+    {
+        tracing::info!(
+            model_type = %config.model_type,
+            target_vocab = target_vocab_for_dflash,
+            "DFlash target lm_head promoted from default --mtp-vocab={DEFAULT_CLI_MTP_VOCAB_SIZE} to full vocab"
+        );
+    }
 
     if config.is_qwen4_exp() {
         // Qwen4 QSA prefill writes KV + compressed selector keys starting at
@@ -2385,10 +2468,10 @@ mod early_mtp_release_tests {
 #[cfg(test)]
 mod tests {
     use super::{
-        Qwen4DflashPairing, classify_qwen4_dflash_pairing, is_native_qwen38_flash_next_drafter,
-        is_qwen38_flash_next_target_vocab, remap_capture_depths,
-        resolve_native_dflash2_proposal_vocab, validate_dedicated_model_dflash_boundary,
-        validate_native_qwen4_dflash_width,
+        DEFAULT_CLI_MTP_VOCAB_SIZE, Qwen4DflashPairing, classify_qwen4_dflash_pairing,
+        is_native_qwen38_flash_next_drafter, is_qwen38_flash_next_target_vocab,
+        remap_capture_depths, resolve_dflash_target_vocab, resolve_native_dflash2_proposal_vocab,
+        validate_dedicated_model_dflash_boundary, validate_native_qwen4_dflash_width,
     };
     use atlas_core::config::ModelConfig;
 
@@ -2572,6 +2655,84 @@ mod tests {
         assert!(!is_native_qwen38_flash_next_drafter(&target, &drafter));
         assert!(resolve_native_dflash2_proposal_vocab(&drafter, 0).is_err());
     }
+
+    #[test]
+    fn muse_glimmer_dflash_target_vocab_promotes_cli_default_to_full_vocab() {
+        let mut mg = ModelConfig::qwen3_next_80b_nvfp4();
+        mg.model_type = "muse_glimmer".to_string();
+        mg.vocab_size = 202_048;
+
+        let mut drafter =
+            crate::weight_loader::dflash_loader::parse_dflash_config(native_dflash2_json())
+                .expect("valid DFlash2 fixture");
+        drafter.vocab_size = 202_048;
+        drafter
+            .dflash_config
+            .as_mut()
+            .expect("dflash_config")
+            .selector_vocab_size = None;
+
+        // CLI default (100_000) and uncapped (0) both resolve to full 202_048
+        // so Muse Glimmer channel tokens (200001..200023) remain proposable.
+        assert_eq!(
+            resolve_dflash_target_vocab(&mg, Some(&drafter), None, DEFAULT_CLI_MTP_VOCAB_SIZE),
+            202_048
+        );
+        assert_eq!(
+            resolve_dflash_target_vocab(&mg, Some(&drafter), None, 0),
+            202_048
+        );
+
+        // Explicit custom non-default caps are still honored and clamped to vocab_size.
+        assert_eq!(
+            resolve_dflash_target_vocab(&mg, Some(&drafter), None, 65_536),
+            65_536
+        );
+        assert_eq!(
+            resolve_dflash_target_vocab(&mg, Some(&drafter), None, 150_000),
+            150_000
+        );
+        assert_eq!(
+            resolve_dflash_target_vocab(&mg, Some(&drafter), None, 300_000),
+            202_048
+        );
+
+        // Non-Muse-Glimmer DFlash-2 selector matching target vocab also promotes default 100_000.
+        let mut qwen = ModelConfig::qwen3_next_80b_nvfp4();
+        qwen.model_type = "qwen3_5".to_string();
+        qwen.vocab_size = 248_320;
+        let qwen_dflash2 =
+            crate::weight_loader::dflash_loader::parse_dflash_config(native_dflash2_json())
+                .expect("valid DFlash2 fixture");
+        assert_eq!(
+            resolve_dflash_target_vocab(
+                &qwen,
+                Some(&qwen_dflash2),
+                None,
+                DEFAULT_CLI_MTP_VOCAB_SIZE
+            ),
+            248_320
+        );
+        assert_eq!(
+            resolve_dflash_target_vocab(&qwen, Some(&qwen_dflash2), None, 96_000),
+            96_000
+        );
+
+        // Plain DFlash-v1 (no selector) on non-Muse-Glimmer keeps the 100_000 default cap.
+        let v1_drafter =
+            crate::weight_loader::dflash_loader::parse_dflash_config(&native_v3_json(16))
+                .expect("valid DFlash v1 fixture");
+        assert_eq!(
+            resolve_dflash_target_vocab(&qwen, Some(&v1_drafter), None, DEFAULT_CLI_MTP_VOCAB_SIZE),
+            100_000
+        );
+
+        // Native Flash-Next selector vocab always wins when present.
+        assert_eq!(
+            resolve_dflash_target_vocab(&qwen, Some(&qwen_dflash2), Some(248_077), 0),
+            248_077
+        );
+    }
 }
 
 const UMA_PREFIX_KV_SAFETY_FLOOR_BYTES: usize = 16 * 1024 * 1024 * 1024;
@@ -2681,10 +2842,33 @@ fn parse_kv_pool_env_overrides(
     Ok((uncapped, explicit_max_tokens))
 }
 
+/// Effective SSM snapshot slots that may widen the KV pool beyond active
+/// `max_batch_size` slots.
+///
+/// `--ssm-cache-slots` defaults to 16 in the CLI so Marconi prefix caching works
+/// out of the box once `--enable-prefix-caching` is enabled, but when prefix
+/// caching is disabled or the model has zero SSM layers (pure-attention models
+/// such as Muse Glimmer 1.5), those slots are inactive and must not silently
+/// triple the allocated KV pool.
+#[must_use]
+fn effective_kv_ssm_cache_slots_for_pool(
+    prefix_cache_active: bool,
+    num_ssm_layers: usize,
+    ssm_cache_slots: usize,
+) -> usize {
+    if prefix_cache_active && num_ssm_layers > 0 {
+        ssm_cache_slots
+    } else {
+        0
+    }
+}
+
 fn estimate_step6_state_reserve_bytes(
     config: &ModelConfig,
     max_batch_size: usize,
     ssm_cache_slots: usize,
+    dflash_drafter_store_bytes: usize,
+    attn_proj_cublaslt_enabled: bool,
 ) -> usize {
     let num_ssm = config.num_ssm_layers();
     let per_layer_ssm = if num_ssm > 0 {
@@ -2734,9 +2918,37 @@ fn estimate_step6_state_reserve_bytes(
     } else {
         0
     };
+    let lazy_attn_proj_cublaslt_reserve =
+        if attn_proj_cublaslt_enabled && (config.muse_glimmer.is_some() || config.attn_gated) {
+            // `ATLAS_ATTN_PROJ_CUBLASLT=1` lazily materializes a BF16 copy of
+            // `attn_gate_proj` (`[num_q_heads * head_dim, hidden_size]`) per
+            // attention layer on the first prefill (2,704 MiB on Muse Glimmer 1.5).
+            config
+                .num_attention_layers()
+                .saturating_mul(config.num_attention_heads.saturating_mul(config.head_dim))
+                .saturating_mul(config.hidden_size)
+                .saturating_mul(2)
+        } else {
+            0
+        };
+    let post_kv_dflash_reserve = if dflash_drafter_store_bytes > 0 {
+        // Step 6 builds `lm_head` NVFP4-T (`vocab * hidden * 9 / 16`) for
+        // DFlash sharing and Step 7 constructs the transposed drafter weights +
+        // circular context after the KV pool is already allocated.
+        let lm_head_t_bytes = config
+            .vocab_size
+            .saturating_mul(config.hidden_size)
+            .saturating_mul(9)
+            / 16;
+        dflash_drafter_store_bytes.saturating_add(lm_head_t_bytes)
+    } else {
+        0
+    };
     total_slots
         .saturating_mul(per_slot_ssm.saturating_add(per_slot_ple))
         .saturating_add(lazy_qwen4_prefill_reserve)
+        .saturating_add(lazy_attn_proj_cublaslt_reserve)
+        .saturating_add(post_kv_dflash_reserve)
 }
 
 fn plan_kv_pool_blocks(input: KvPoolSizingInput) -> KvPoolSizingPlan {
@@ -3095,6 +3307,65 @@ mod kv_pool_sizing_tests {
             ..base
         };
         assert!(!qwen4_qsa_fp8_shadows_apply_to_kv_config(&mixed_nvfp4));
+    }
+
+    #[test]
+    fn non_prefix_or_pure_attention_ignores_default_ssm_slots_for_kv_widening() {
+        assert_eq!(effective_kv_ssm_cache_slots_for_pool(false, 0, 16), 0);
+        assert_eq!(effective_kv_ssm_cache_slots_for_pool(false, 36, 16), 0);
+        assert_eq!(effective_kv_ssm_cache_slots_for_pool(true, 0, 16), 0);
+        assert_eq!(effective_kv_ssm_cache_slots_for_pool(true, 36, 16), 16);
+
+        // Muse Glimmer 1.5 (52 attn layers, 0 SSM, max_batch=8, max_seq_len=32768,
+        // prefix_caching=false) must allocate exact addressable 16,393 blocks (~13 GiB),
+        // not 49,177 blocks (~39 GiB) from the CLI default --ssm-cache-slots=16.
+        let effective_slots = effective_kv_ssm_cache_slots_for_pool(false, 0, 16);
+        let plan = plan_kv_pool_blocks(KvPoolSizingInput {
+            budget_blocks: 58_495,
+            bytes_per_block_all_layers: 52 * 16_384,
+            kv_block_size: 16,
+            max_seq_len: 32_768,
+            max_batch_size: 8,
+            prefix_cache_active: false,
+            ssm_cache_slots: effective_slots,
+            kv_pool_uncapped: false,
+            explicit_max_tokens: None,
+            host_mem_available_bytes: Some(56 * 1024 * 1024 * 1024),
+            uma_safety_floor_bytes: UMA_PREFIX_KV_SAFETY_FLOOR_BYTES,
+            downstream_state_reserve_bytes: 0,
+        });
+        assert_eq!(plan.effective_seq_capacity, 8);
+        assert_eq!(plan.selected_blocks, 8 * 2049 + 1);
+    }
+
+    #[test]
+    fn step6_state_reserve_accounts_for_lazy_attn_cublaslt_and_dflash_construction() {
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "muse_glimmer".to_string();
+        cfg.num_hidden_layers = 52;
+        cfg.layer_types = vec![atlas_core::config::LayerType::FullAttention; 52];
+        cfg.num_attention_heads = 32;
+        cfg.head_dim = 128;
+        cfg.hidden_size = 6656;
+        cfg.vocab_size = 202_048;
+        cfg.muse_glimmer = Some(atlas_core::config::MuseGlimmerConfig {
+            post_norm_eps: 1e-8,
+            qk_scale_factor: 3.87,
+            output_multiplier: 0.196_116_14,
+            layer_rope_theta: vec![500_000.0; 52],
+            layer_attn_kind: vec![atlas_core::config::MuseGlimmerAttnKind::Full; 52],
+            norm_embeddings: true,
+            eos_token_ids: vec![200_001, 200_008],
+        });
+
+        let drafter_store_bytes = 1_870_207_632;
+        let reserve = estimate_step6_state_reserve_bytes(&cfg, 8, 0, drafter_store_bytes, true);
+        let expected_lazy_bf16 = 52 * 4096 * 6656 * 2;
+        let expected_lm_head_t = (202_048usize * 6656 * 9) / 16;
+        assert_eq!(
+            reserve,
+            expected_lazy_bf16 + drafter_store_bytes + expected_lm_head_t
+        );
     }
 }
 

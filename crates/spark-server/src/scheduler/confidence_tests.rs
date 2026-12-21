@@ -40,6 +40,41 @@ fn fence_guard_disabled_when_no_fence_token() {
 }
 
 #[test]
+fn o200k_multi_variant_fence_tokens_open_and_close_symmetrically() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            super::super::helpers::set_test_code_fence_tokens(None);
+        }
+    }
+
+    let _reset = ResetGuard;
+    // Simulate o200k triple-backtick token variants: `1488` ("```\n"), `2223` ("```"), `6453` ("\n```\n").
+    super::super::helpers::set_test_code_fence_tokens(Some(std::sync::Arc::from(vec![
+        6453, 1488, 2223,
+    ])));
+
+    let mut in_fence = false;
+    // Open with `2223` ("```"), close with `6453` ("\n```\n") — must NOT get stuck true.
+    in_fence = toggle_code_fence(in_fence, 2223, Some(2223));
+    assert!(in_fence, "2223 opens fence");
+    in_fence = toggle_code_fence(in_fence, 42, Some(2223));
+    assert!(in_fence, "ordinary token stays inside fence");
+    in_fence = toggle_code_fence(in_fence, 6453, Some(2223));
+    assert!(!in_fence, "6453 closes fence opened by 2223");
+
+    // Open with `1488` ("```\n"), close with `2223` ("```").
+    in_fence = toggle_code_fence(in_fence, 1488, Some(2223));
+    assert!(in_fence, "1488 opens fence");
+    in_fence = toggle_code_fence(in_fence, 2223, Some(2223));
+    assert!(!in_fence, "2223 closes fence opened by 1488");
+
+    // Passing `None` keeps the guard disabled even when vocab fence IDs are registered.
+    assert!(!toggle_code_fence(false, 1488, None));
+    assert!(!toggle_code_fence(false, 6453, None));
+}
+
+#[test]
 fn f2_arms_after_30_confident_tokens() {
     // Pure accumulator: 30 consecutive confident tokens arm the brake.
     let mut run = 0;

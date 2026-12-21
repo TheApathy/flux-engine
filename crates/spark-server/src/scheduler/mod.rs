@@ -121,6 +121,7 @@ pub use device_topk_route::device_topk_startup_receipt;
 use emit_step::*;
 pub use helpers::enable_loop_watchdog;
 pub use helpers::set_boundary_token_mask;
+pub use helpers::set_code_fence_tokens;
 pub use helpers::set_enable_catastrophic_loop_watchdog;
 pub use helpers::set_enable_loop_watchdog;
 pub use helpers::set_enable_thinking_loop_watchdog;

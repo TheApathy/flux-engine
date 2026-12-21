@@ -17,6 +17,7 @@ pub(crate) struct PreparedTokenizerArtifacts {
     numeric_count: usize,
     boundary_mask: Vec<bool>,
     boundary_count: usize,
+    code_fence_tokens: Vec<u32>,
     grammar_engine: Option<crate::grammar::GrammarEngine>,
     grammar_error: Option<String>,
 }
@@ -35,14 +36,29 @@ impl PreparedTokenizer {
     }
 }
 
-fn build_vocab_masks(
-    tokenizer: &crate::tokenizer::ChatTokenizer,
-) -> (Vec<bool>, usize, Vec<bool>, usize) {
+struct VocabMasks {
+    numeric_mask: Vec<bool>,
+    numeric_count: usize,
+    boundary_mask: Vec<bool>,
+    boundary_count: usize,
+    code_fence_tokens: Vec<u32>,
+}
+
+/// Returns `true` when one decoded vocab token contains an odd number of
+/// triple-backtick markdown fences (`"```"`), so emitting it flips fence parity
+/// (covers `o200k` variants such as `"```"`, `"```\n"`, `"\n```\n"`, `"```python"`
+/// while leaving paired `"``````"` neutral).
+fn is_code_fence_text(s: &str) -> bool {
+    !s.matches("```").count().is_multiple_of(2)
+}
+
+fn build_vocab_masks(tokenizer: &crate::tokenizer::ChatTokenizer) -> VocabMasks {
     let vocab_size = tokenizer.inner().get_vocab_size(true);
     let mut numeric_mask = vec![false; vocab_size];
     let mut numeric_count = 0usize;
     let mut boundary_mask = vec![false; vocab_size];
     let mut boundary_count = 0usize;
+    let mut code_fence_tokens = Vec::new();
     let is_boundary = |s: &str| -> bool {
         let trimmed = s.trim_end_matches([' ', '\t', '"', '\'', ')', ']', '}', '\r']);
         match trimmed.chars().last() {
@@ -64,9 +80,18 @@ fn build_vocab_masks(
                 boundary_mask[id] = true;
                 boundary_count += 1;
             }
+            if is_code_fence_text(&s) {
+                code_fence_tokens.push(id as u32);
+            }
         }
     }
-    (numeric_mask, numeric_count, boundary_mask, boundary_count)
+    VocabMasks {
+        numeric_mask,
+        numeric_count,
+        boundary_mask,
+        boundary_count,
+        code_fence_tokens,
+    }
 }
 
 /// Spawn pure-CPU tokenizer loading, single-pass vocab mask classification,
@@ -90,8 +115,7 @@ pub(crate) fn spawn_tokenizer_prep(
                 Some(std::path::Path::new(".")),
             )?;
             let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
-            let (numeric_mask, numeric_count, boundary_mask, boundary_count) =
-                build_vocab_masks(&tokenizer);
+            let masks = build_vocab_masks(&tokenizer);
 
             // GLM-5.3 overrides `config.vocab_size` to physical rows after
             // payload inspection, so defer its XGrammar build to the main
@@ -128,10 +152,11 @@ pub(crate) fn spawn_tokenizer_prep(
                 tokenizer,
                 tokenizer_vocab,
                 artifacts: PreparedTokenizerArtifacts {
-                    numeric_mask,
-                    numeric_count,
-                    boundary_mask,
-                    boundary_count,
+                    numeric_mask: masks.numeric_mask,
+                    numeric_count: masks.numeric_count,
+                    boundary_mask: masks.boundary_mask,
+                    boundary_count: masks.boundary_count,
+                    code_fence_tokens: masks.code_fence_tokens,
                     grammar_engine,
                     grammar_error,
                 },
@@ -226,51 +251,66 @@ pub(crate) fn resolve_tokenizer_runtime(
         .encode(think_start_tag)
         .ok()
         .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None });
-    // Markdown code fence (```) as a single atomic token (Qwen3.x BPE:
-    // id 71093). Resolved the same way as think_start_token; `None` if
-    // the tokenizer splits it (guard fails open — see struct doc).
+    // Digit-normalized content-loop watchdog mask, Phase-C boundary-token mask,
+    // and multi-variant markdown code-fence token table. Reuse single-pass masks
+    // precomputed on the background tokenizer thread when available so startup
+    // never pays 2×248K serial decodes after GPU build.
+    let (code_fence_tokens, precomputed_grammar, precomputed_grammar_error) =
+        if let Some(prep) = precomputed {
+            let vocab_size = prep.numeric_mask.len();
+            crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(prep.numeric_mask));
+            tracing::info!(
+                "Numeric-token mask: {}/{vocab_size} ids classified \
+                 as digit-runs (digit-normalized content-loop path active)",
+                prep.numeric_count
+            );
+            crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(prep.boundary_mask));
+            tracing::info!(
+                "Boundary-token mask: {}/{vocab_size} ids end in a \
+                 newline / sentence boundary (rollback-to-boundary active)",
+                prep.boundary_count
+            );
+            (
+                prep.code_fence_tokens,
+                prep.grammar_engine,
+                prep.grammar_error,
+            )
+        } else {
+            let masks = build_vocab_masks(tokenizer);
+            let vocab_size = masks.numeric_mask.len();
+            crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(masks.numeric_mask));
+            tracing::info!(
+                "Numeric-token mask: {}/{vocab_size} ids classified \
+                 as digit-runs (digit-normalized content-loop path active)",
+                masks.numeric_count
+            );
+            crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(masks.boundary_mask));
+            tracing::info!(
+                "Boundary-token mask: {}/{vocab_size} ids end in a \
+                 newline / sentence boundary (rollback-to-boundary active)",
+                masks.boundary_count
+            );
+            (masks.code_fence_tokens, None, None)
+        };
+
+    // Markdown code fence (```) tokens. Multi-variant BPE tokenizers like o200k
+    // split open/close fences across distinct IDs (`1488`, `2223`, `6453`, etc.),
+    // so register every odd-parity `"```"` vocab token alongside the canonical id.
+    let code_fence_count = code_fence_tokens.len();
+    let fallback_fence_token = code_fence_tokens.first().copied();
+    crate::scheduler::set_code_fence_tokens(std::sync::Arc::from(code_fence_tokens));
     let code_fence_token: Option<u32> = tokenizer
         .encode("```")
         .ok()
-        .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None });
+        .and_then(|ids| if ids.len() == 1 { Some(ids[0]) } else { None })
+        .or(fallback_fence_token);
     if let Some(fid) = code_fence_token {
-        tracing::info!("Code-fence token: {} (``` — fence guard active)", fid);
+        tracing::info!(
+            "Code-fence token: {} (``` — fence guard active across {} vocab fence token(s))",
+            fid,
+            code_fence_count.max(1)
+        );
     }
-
-    // Digit-normalized content-loop watchdog mask + Phase-C boundary-token mask.
-    // Reuse single-pass masks precomputed on the background tokenizer thread
-    // when available so startup never pays 2×248K serial decodes after GPU build.
-    let (precomputed_grammar, precomputed_grammar_error) = if let Some(prep) = precomputed {
-        let vocab_size = prep.numeric_mask.len();
-        crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(prep.numeric_mask));
-        tracing::info!(
-            "Numeric-token mask: {}/{vocab_size} ids classified \
-             as digit-runs (digit-normalized content-loop path active)",
-            prep.numeric_count
-        );
-        crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(prep.boundary_mask));
-        tracing::info!(
-            "Boundary-token mask: {}/{vocab_size} ids end in a \
-             newline / sentence boundary (rollback-to-boundary active)",
-            prep.boundary_count
-        );
-        (prep.grammar_engine, prep.grammar_error)
-    } else {
-        let (numeric_mask, numeric_count, boundary_mask, boundary_count) =
-            build_vocab_masks(tokenizer);
-        let vocab_size = numeric_mask.len();
-        crate::scheduler::set_numeric_token_mask(std::sync::Arc::from(numeric_mask));
-        tracing::info!(
-            "Numeric-token mask: {numeric_count}/{vocab_size} ids classified \
-             as digit-runs (digit-normalized content-loop path active)"
-        );
-        crate::scheduler::set_boundary_token_mask(std::sync::Arc::from(boundary_mask));
-        tracing::info!(
-            "Boundary-token mask: {boundary_count}/{vocab_size} ids end in a \
-             newline / sentence boundary (rollback-to-boundary active)"
-        );
-        (None, None)
-    };
 
     // CFG jump-forward classification table (ATLAS_DFLASH_CFG_JF=1, default
     // off). Classifies every vocab id into a structural delimiter class
@@ -472,4 +512,22 @@ pub(crate) fn resolve_tokenizer_runtime(
         tool_call_end_token,
         grammar_engine,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_code_fence_text;
+
+    #[test]
+    fn code_fence_text_classifier_matches_o200k_variants_and_odd_parity() {
+        for fence in ["```", "```\n", "\n```\n", "\n```", "```python", "````"] {
+            assert!(is_code_fence_text(fence), "expected fence for {fence:?}");
+        }
+        for non_fence in ["", "`", "``", "`code`", "``````", "```\n```", "hello"] {
+            assert!(
+                !is_code_fence_text(non_fence),
+                "expected non-fence for {non_fence:?}"
+            );
+        }
+    }
 }

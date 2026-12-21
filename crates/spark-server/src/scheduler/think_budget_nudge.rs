@@ -312,7 +312,9 @@ pub(super) fn token_closes_thinking(a: &ActiveSeq, tok: u32, tok_already_pushed:
         }
         // Mid-sequence `<|eom|>` inside `...<|eom|><|start|>assistant to=user<|message|>`
         // must NOT close thinking early; wait until the final `<|message|>` commits.
-        if nudge.is_mid_injection() || (close_allowed(a) && nudge.pending_token() == Some(tok)) {
+        // Only suppress when `close_allowed(a)` holds so a deferred close inside a code
+        // fence cannot swallow a natural `<|eom|>`.
+        if close_allowed(a) && (nudge.is_mid_injection() || nudge.pending_token() == Some(tok)) {
             return false;
         }
     }
@@ -411,8 +413,12 @@ pub(super) fn splice_forced_drafts(a: &ActiveSeq, drafts: &mut [u32]) {
     }
 }
 
-/// Call once per committed thinking-content token.
+/// Call once per committed thinking-content token when `close_allowed(a)` is
+/// active (and not on the step that just armed the budget close).
 pub(super) fn on_thinking_token(a: &mut ActiveSeq, tok: u32) {
+    if !close_allowed(a) {
+        return;
+    }
     a.budget_nudge = a.budget_nudge.as_ref().and_then(|n| n.advanced(tok));
 }
 

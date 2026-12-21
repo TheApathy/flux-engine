@@ -90,7 +90,9 @@ pub(super) use sampling_audit::log_sampling_presets;
 pub(super) use startup_ledger::audit_startup_budget;
 pub(super) use target_store::TargetStoreLoadPlan;
 pub(super) use tc_parity_ar_reference::admit as admit_tc_parity_ar_reference;
-pub(super) use think_nudge_setup::{configure_think_budget_nudge, configure_think_nudge};
+pub(super) use think_nudge_setup::{
+    configure_think_budget_nudge, configure_think_nudge, resolve_nudge_thinking_support,
+};
 pub(super) use tokenizer_runtime::{
     PreparedTokenizer, TokenizerRuntime, resolve_tokenizer_runtime, spawn_tokenizer_prep,
 };

@@ -43,8 +43,10 @@ const PROCESS_FLAGS: &[(&str, bool)] = &[
     ("--port", true),
     ("--bind", true),
     ("--host", true),
+    ("--gpu-ordinal", true),
     ("--dump", true),
     ("--cache-dir", true),
+    ("--prefix-cache-dir", true),
     ("--auth-tokens-file", true),
     ("--auth-token", true),
     ("--api-key", true),
@@ -67,8 +69,23 @@ fn profile_set() -> &'static Mutex<BTreeMap<String, String>> {
     })
 }
 
+/// Snapshot inherited profile-owned keys from `ATLAS_SWAP_PROFILE_ENV_KEYS`
+/// before `main` mutates process `environ` (alias syncing, lookup controls,
+/// `--profile`, or pre-Tokio auto-profile).
+pub(crate) fn init() {
+    let _ = profile_set();
+}
+
+/// Whether `key` is currently tracked as owned by a launch or auto profile
+/// rather than exported by the operator.
+pub(crate) fn is_profile_set(key: &str) -> bool {
+    profile_set()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .contains_key(key)
+}
+
 /// Record that a profile set `key=value`.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn record_profile_set(key: &str, value: &str) {
     profile_set()
         .lock()

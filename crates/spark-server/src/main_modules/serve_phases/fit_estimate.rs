@@ -576,6 +576,7 @@ pub(crate) fn resident_bytes(
 /// when `ple-offload/manifest.json` exists, plus non-local PP layers / EP experts.
 fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> bool> {
     let dsv41_skip = config.model_type == "deepseek_v41";
+    let muse_glimmer_skip_vision = config.model_type == "muse_glimmer";
     let skip_dsv41_mtp_experts = super::weights::skip_dsv41_mtp_experts(config, model_dir);
     let ple_prefix = (config.is_qwen4_exp()
         && model_dir.join("ple-offload/manifest.json").is_file())
@@ -598,6 +599,9 @@ fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> b
                 skip_dsv41_mtp_experts,
             )
         {
+            return true;
+        }
+        if muse_glimmer_skip_vision && super::weights::is_muse_glimmer_vision_tensor(name) {
             return true;
         }
         if let Some((pp_start, pp_end, pp_rank)) = pp_skip {
@@ -627,10 +631,30 @@ fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> b
     })
 }
 
+fn qtip_apex_dir_bytes(pack_dir: &Path) -> usize {
+    let mut total = 0usize;
+    for sub in ["layers", "mtp"] {
+        let dir = pack_dir.join(sub);
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|ext| ext == "qtipa")
+                && let Ok(meta) = std::fs::metadata(&path)
+            {
+                total = total.saturating_add(usize::try_from(meta.len()).unwrap_or(usize::MAX));
+            }
+        }
+    }
+    total
+}
+
 fn checkpoint_resident(config: &ModelConfig, model_dir: &Path) -> Result<ResidentBytes> {
     let skip = preload_skip(config, model_dir);
     let mut tensors = Vec::new();
     let mut fq4_pack_bytes = 0usize;
+    let mut qtip_apex_pack_bytes = 0usize;
     for entry in std::fs::read_dir(model_dir)? {
         let path = entry?.path();
         if path.extension().is_some_and(|x| x == "safetensors") {
@@ -644,6 +668,12 @@ fn checkpoint_resident(config: &ModelConfig, model_dir: &Path) -> Result<Residen
         {
             fq4_pack_bytes = fq4_pack_bytes
                 .saturating_add(usize::try_from(summary.total_pack_bytes).unwrap_or(usize::MAX));
+        } else if path.is_dir()
+            && let Some(name) = path.file_name().and_then(|n| n.to_str())
+            && name.starts_with("fq15-k")
+            && path.join("manifest.json").is_file()
+        {
+            qtip_apex_pack_bytes = qtip_apex_pack_bytes.saturating_add(qtip_apex_dir_bytes(&path));
         }
     }
     if tensors.is_empty() && fq4_pack_bytes > 0 {
@@ -664,7 +694,9 @@ fn checkpoint_resident(config: &ModelConfig, model_dir: &Path) -> Result<Residen
         res.store = fq4_pack_bytes.saturating_add(spine_resident);
         return Ok(res);
     }
-    Ok(resident_bytes(tensors, skip.as_ref()))
+    let mut res = resident_bytes(tensors, skip.as_ref());
+    res.store = res.store.saturating_add(qtip_apex_pack_bytes);
+    Ok(res)
 }
 
 fn fp8_weight_cache_selected() -> bool {

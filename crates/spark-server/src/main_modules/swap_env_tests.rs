@@ -3,8 +3,8 @@
 use std::collections::BTreeMap;
 
 use super::{
-    Conflict, conflicts, operator_environment_value_with, process_flags, reexec_argv, reexec_env,
-    swap_conflicts,
+    Conflict, conflicts, is_profile_set, operator_environment_value_with, process_flags,
+    record_profile_set, reexec_argv, reexec_env, swap_conflicts,
 };
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -209,4 +209,89 @@ fn a_reexec_preserves_and_rejects_stale_operator_dflash_overrides() {
         .expect_err("the new process must fail closed on the inherited DFlash override");
         assert!(error.contains(name), "{name}: {error}");
     }
+}
+
+#[test]
+fn process_flags_and_reexec_argv_preserve_gpu_ordinal_and_prefix_cache_dir() {
+    let original = strings(&[
+        "flux-cli",
+        "serve",
+        "old-model",
+        "--port",
+        "8897",
+        "--gpu-ordinal",
+        "2",
+        "--prefix-cache-dir",
+        "/tmp/pfx-live",
+        "--no-tui",
+    ]);
+    let carried = process_flags(&original);
+    assert_eq!(
+        carried,
+        strings(&[
+            "--port",
+            "8897",
+            "--gpu-ordinal",
+            "2",
+            "--prefix-cache-dir",
+            "/tmp/pfx-live",
+            "--no-tui",
+        ])
+    );
+
+    let recipe_argv = strings(&[
+        "flux-cli",
+        "serve",
+        "new-model",
+        "--gpu-ordinal",
+        "0",
+        "--prefix-cache-dir=/tmp/stale",
+        "--kv-cache-dtype",
+        "bf16",
+    ]);
+    let out = reexec_argv(&recipe_argv, &carried);
+    assert_eq!(
+        out,
+        strings(&[
+            "flux-cli",
+            "serve",
+            "new-model",
+            "--kv-cache-dtype",
+            "bf16",
+            "--port",
+            "8897",
+            "--gpu-ordinal",
+            "2",
+            "--prefix-cache-dir",
+            "/tmp/pfx-live",
+            "--no-tui",
+        ])
+    );
+}
+
+#[test]
+fn record_profile_set_marks_keys_profile_owned_and_reexec_strips_them() {
+    const UNIQUE_KEY: &str = "ATLAS_TEST_RECORD_PROFILE_SET_HYGIENE_91827";
+    assert!(!is_profile_set(UNIQUE_KEY));
+    record_profile_set(UNIQUE_KEY, "1");
+    assert!(is_profile_set(UNIQUE_KEY));
+
+    let current = vec![
+        ("PATH".to_string(), "/bin".to_string()),
+        (UNIQUE_KEY.to_string(), "1".to_string()),
+        ("ATLAS_PROFILE".to_string(), "1".to_string()),
+        ("ATLAS_DFLASH_SAM".to_string(), "1".to_string()),
+        ("OPERATOR_KEEP".to_string(), "yes".to_string()),
+    ];
+    let profile_owned = map(&[
+        (UNIQUE_KEY, "1"),
+        ("ATLAS_PROFILE", "1"),
+        ("ATLAS_DFLASH_SAM", "1"),
+    ]);
+    let env = reexec_env(current, &profile_owned, &BTreeMap::new());
+    assert!(!env.contains_key(UNIQUE_KEY));
+    assert!(!env.contains_key("ATLAS_PROFILE"));
+    assert!(!env.contains_key("ATLAS_DFLASH_SAM"));
+    assert_eq!(env.get("OPERATOR_KEEP").map(String::as_str), Some("yes"));
+    assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
 }

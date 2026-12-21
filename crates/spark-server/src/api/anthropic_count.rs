@@ -77,7 +77,6 @@ pub enum CountContentBlock {
     },
     #[serde(rename = "tool_result")]
     ToolResult {
-        #[allow(dead_code)]
         tool_use_id: String,
         #[serde(default)]
         content: Option<CountToolResultContent>,
@@ -245,7 +244,9 @@ pub(crate) fn build_count_template_inputs(
                     for block in blocks {
                         match block {
                             CountContentBlock::ToolResult {
-                                content, is_error, ..
+                                tool_use_id,
+                                content,
+                                is_error,
                             } => {
                                 let mut result_text =
                                     content.as_ref().map_or_else(String::new, |c| c.to_text());
@@ -254,6 +255,7 @@ pub(crate) fn build_count_template_inputs(
                                 }
                                 json_messages.push(serde_json::json!({
                                     "role": "tool",
+                                    "tool_call_id": tool_use_id,
                                     "content": result_text,
                                 }));
                             }
@@ -516,5 +518,41 @@ mod tests {
         }))
         .expect("parse image request");
         assert!(with_img.contains_image());
+    }
+
+    #[test]
+    fn tool_result_blocks_forward_tool_call_id_for_chat_templates() {
+        let req: CountTokensRequest = serde_json::from_value(serde_json::json!({
+            "messages": [
+                {
+                    "role": "assistant",
+                    "content": [{
+                        "type": "tool_use",
+                        "id": "toolu_01ABC",
+                        "name": "get_weather",
+                        "input": {"city": "Paris"}
+                    }]
+                },
+                {
+                    "role": "user",
+                    "content": [{
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_01ABC",
+                        "content": "21C sunny"
+                    }]
+                }
+            ],
+            "tools": [{
+                "name": "get_weather",
+                "description": "Weather lookup",
+                "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }]
+        }))
+        .expect("parse tool_result request");
+        let (msgs, _) = build_count_template_inputs(&req, true, false, false);
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[1]["role"], "tool");
+        assert_eq!(msgs[1]["tool_call_id"], "toolu_01ABC");
+        assert_eq!(msgs[1]["content"], "21C sunny");
     }
 }

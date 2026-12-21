@@ -755,6 +755,53 @@ pub fn route_blocking(
     }
 }
 
+/// Narrow `tools` to the single requested function when `tool_choice` is
+/// `ToolChoice::Specific { function }`, otherwise borrow `tools` unchanged.
+#[must_use]
+pub fn filter_tools_for_choice<'a>(
+    tools: &'a [ToolDefinition],
+    tool_choice: Option<&crate::tool_parser::ToolChoice>,
+) -> std::borrow::Cow<'a, [ToolDefinition]> {
+    if let Some(crate::tool_parser::ToolChoice::Specific { function }) = tool_choice {
+        std::borrow::Cow::Owned(
+            tools
+                .iter()
+                .filter(|tool| tool.function.name == function.name)
+                .cloned()
+                .collect(),
+        )
+    } else {
+        std::borrow::Cow::Borrowed(tools)
+    }
+}
+
+/// Filter parsed `calls` when `tool_choice` is `ToolChoice::Specific { function }`,
+/// rejecting any call whose name does not match the explicitly requested function
+/// before downstream validation (preventing single-tool fuzzy name repair from
+/// silently rewriting a disallowed tool into the requested one).
+#[must_use]
+pub fn filter_calls_for_choice(
+    calls: Vec<ToolCall>,
+    tool_choice: Option<&crate::tool_parser::ToolChoice>,
+) -> (Vec<ToolCall>, Vec<String>) {
+    let Some(crate::tool_parser::ToolChoice::Specific { function }) = tool_choice else {
+        return (calls, Vec::new());
+    };
+    let mut allowed = Vec::with_capacity(calls.len());
+    let mut rejected = Vec::new();
+    for call in calls {
+        if call.function.name == function.name {
+            allowed.push(call);
+        } else {
+            rejected.push(format!(
+                "tool call '{}' rejected by tool_choice.function='{}'",
+                call.function.name, function.name
+            ));
+        }
+    }
+    (allowed, rejected)
+}
+
 /// Split completed Muse Glimmer text into `(reasoning, content)` for
 /// [`crate::reasoning_parser::ReasoningParser`].
 #[must_use]
@@ -1250,7 +1297,7 @@ fn parse_header_channel(header: &str) -> Channel {
     };
     let recipient = recipient.split_whitespace().next().unwrap_or("");
     match recipient {
-        "self" => Channel::SelfThought,
+        "self" | "thought" => Channel::SelfThought,
         "commentary" => Channel::Commentary,
         "user" | "" => Channel::User,
         tool_name => Channel::Tool(tool_name.to_string()),
@@ -1689,5 +1736,23 @@ mod tests {
         assert!(!is_initial_non_thought_header(&[]));
         assert!(!is_initial_non_thought_header(&[10, 11, MESSAGE_ID, 42]));
         assert!(!is_initial_non_thought_header(&[10, 11, EOM_ID, 42]));
+    }
+
+    #[test]
+    fn thought_channel_header_routes_to_self_thought_not_tool() {
+        let input = " to=thought<|message|>plan carefully<|eom|><|start|>assistant to=user<|message|>42<|eot|>";
+        let routed = route_blocking(input, true, false, &[], &[], true, "stop");
+        assert_eq!(routed.reasoning.as_deref(), Some("plan carefully"));
+        assert_eq!(routed.content, "42");
+        assert!(
+            routed.tool_calls.is_empty(),
+            "to=thought must not be routed as a tool call"
+        );
+        assert_eq!(routed.finish_reason, "stop");
+
+        let streamed = reassemble_stream_char_by_char(input, true, false, vec![], &[]);
+        assert_eq!(streamed.reasoning, routed.reasoning);
+        assert_eq!(streamed.content, routed.content);
+        assert!(streamed.tool_calls.is_empty());
     }
 }

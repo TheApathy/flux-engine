@@ -118,6 +118,7 @@ pub(super) async fn dispatch_streaming(
         tool_choice_required,
         suppress_tool_call,
         tool_defs,
+        req.tool_choice.clone(),
         cwd_hint,
         stop_tokens,
         grammar_spec,

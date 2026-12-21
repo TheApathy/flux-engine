@@ -19,7 +19,8 @@ pub(crate) const AUTO_PROFILE_ENV: &str = "ATLAS_AUTO_PROFILE";
 /// Minimum SM architecture (major * 10 + minor) for Blackwell GPUs (SM120 / SM121).
 pub(crate) const BLACKWELL_MIN_SM_ARCH: u32 = 120;
 
-/// Proven zero-config defaults for Qwen4 / Flash-Next on Blackwell (`sm_arch >= 120`).
+/// Proven zero-config base defaults for Qwen4 / Flash-Next on Blackwell (`sm_arch >= 120`).
+/// Safe across NVFP4, QTIP, FP8, and all built-in recipes.
 const QWEN4_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_UNIFIED_MOE_LAYOUT", "1"),
     ("ATLAS_MOE_T_LANES", "1"),
@@ -28,12 +29,50 @@ const QWEN4_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_QWEN4_GDN_H_FP16", "1"),
     ("ATLAS_W4A16_GEMV_RT2", "1"),
     ("ATLAS_QWEN4_HC_GEMV_V2", "1"),
+    ("ATLAS_QWEN4_PREFILL_ATTN_FLASH", "2"),
+];
+
+/// Additional W4A4 prefill defaults applied for Qwen4 / Flash-Next on Blackwell
+/// ONLY when the caller/recipe has already enabled its hard compact-W4A8
+/// prerequisites (`COMPACT=1`, `COMPACT_T=1`, `COMPACT_K32=1`, `COMPACT_V2>0`,
+/// `W4A8=1`, `W4A8_WIDE=7`) without conflicting selectors. Applying W4A4
+/// without those prerequisites fails Layer-0 validation (e.g. on QTIP MoE
+/// checkpoints, `W4A8_WIDE=2` recipes, or zero-flag `flux-cli switch`).
+const QWEN4_BLACKWELL_W4A4_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_QWEN4_PREFILL_MOE_W4A4", "1"),
     ("ATLAS_QWEN4_PREFILL_SHARED_W4A4", "1"),
     ("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM", "1"),
     ("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS", "2,2"),
-    ("ATLAS_QWEN4_PREFILL_ATTN_FLASH", "2"),
 ];
+
+fn env_is_enabled_one(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.get(key)
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "on" | "yes"))
+}
+
+fn qwen4_w4a4_prerequisites_met(existing_env: &BTreeMap<String, String>) -> bool {
+    let compact_v2_ok = existing_env
+        .get("ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .is_some_and(|n| n > 0);
+    let wide_is_7 = existing_env
+        .get("ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE")
+        .is_some_and(|v| v.trim() == "7");
+    let no_conflicts = !env_is_enabled_one(existing_env, "ATLAS_QWEN4_PREFILL_MOE_V28_M64")
+        && !env_is_enabled_one(existing_env, "ATLAS_QWEN4_PREFILL_MOE_V29_M256")
+        && !env_is_enabled_one(existing_env, "ATLAS_QWEN4_PREFILL_MOE_V30_2CTA")
+        && existing_env
+            .get("ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8")
+            .is_none_or(|v| v.trim() != "2");
+    env_is_enabled_one(existing_env, "ATLAS_QWEN4_PREFILL_MOE_COMPACT")
+        && env_is_enabled_one(existing_env, "ATLAS_QWEN4_PREFILL_MOE_COMPACT_T")
+        && env_is_enabled_one(existing_env, "ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32")
+        && compact_v2_ok
+        && env_is_enabled_one(existing_env, "ATLAS_QWEN4_PREFILL_MOE_W4A8")
+        && wide_is_7
+        && no_conflicts
+}
 
 /// Proven zero-config defaults for Muse Glimmer 1.5 30B NVFP4 (+ DFlash-2) on
 /// Blackwell (`sm_arch >= 120`). Unlocks cuBLAS BF16 dynamic-conv projection,
@@ -228,7 +267,12 @@ pub(crate) fn compute_auto_profile_defaults_for_checkpoint(
     )> = if opted_out || sm_arch < BLACKWELL_MIN_SM_ARCH {
         None
     } else if is_qwen4_exp {
-        Some(("qwen4_blackwell", QWEN4_BLACKWELL_DEFAULTS, &[]))
+        let extra = if qwen4_w4a4_prerequisites_met(existing_env) {
+            QWEN4_BLACKWELL_W4A4_DEFAULTS
+        } else {
+            &[]
+        };
+        Some(("qwen4_blackwell", QWEN4_BLACKWELL_DEFAULTS, extra))
     } else if model_type == "muse_glimmer" {
         Some((
             "muse_glimmer_blackwell",
@@ -700,6 +744,7 @@ fn apply_auto_profile_defaults_inner(
                 unsafe {
                     std::env::set_var(key, value);
                 }
+                crate::main_modules::swap_env::record_profile_set(key, value);
             }
         }
         AutoProfileReport {
@@ -734,29 +779,61 @@ mod tests {
         let plan = compute_auto_profile_defaults("qwen4_exp", true, 121, &env);
 
         assert_eq!(plan.profile_name, Some("qwen4_blackwell"));
-        assert_eq!(QWEN4_BLACKWELL_DEFAULTS.len(), 12);
-        assert_eq!(plan.to_apply.len(), 12);
+        assert_eq!(QWEN4_BLACKWELL_DEFAULTS.len(), 8);
+        assert_eq!(plan.to_apply.len(), 8);
         assert_eq!(plan.to_apply, QWEN4_BLACKWELL_DEFAULTS);
         assert!(plan.skipped_existing.is_empty());
 
         let applied_map: BTreeMap<&str, &str> = plan.to_apply.into_iter().collect();
-        assert_eq!(applied_map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4"), Some(&"1"));
-        assert_eq!(
-            applied_map.get("ATLAS_QWEN4_PREFILL_SHARED_W4A4"),
-            Some(&"1")
-        );
-        assert_eq!(
-            applied_map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM"),
-            Some(&"1")
-        );
-        assert_eq!(
-            applied_map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS"),
-            Some(&"2,2")
-        );
         assert_eq!(
             applied_map.get("ATLAS_QWEN4_PREFILL_ATTN_FLASH"),
             Some(&"2")
         );
+        // Without compact W4A8 wide=7 prerequisites, W4A4 must NOT be injected
+        // (would fail Layer-0 validation on QTIP / zero-flag launches).
+        assert!(!applied_map.contains_key("ATLAS_QWEN4_PREFILL_MOE_W4A4"));
+    }
+
+    #[test]
+    fn qwen4_w4a4_defaults_only_apply_when_compact_w4a8_wide7_prerequisites_exist() {
+        let w4a8_wide7 = env_map(&[
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT_T", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2", "8"),
+            ("ATLAS_QWEN4_PREFILL_MOE_W4A8", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE", "7"),
+        ]);
+        let plan = compute_auto_profile_defaults("qwen4_exp", true, 121, &w4a8_wide7);
+        assert_eq!(
+            plan.to_apply.len(),
+            QWEN4_BLACKWELL_DEFAULTS.len() + QWEN4_BLACKWELL_W4A4_DEFAULTS.len()
+        );
+        let map: BTreeMap<&str, &str> = plan.to_apply.into_iter().collect();
+        assert_eq!(map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4"), Some(&"1"));
+        assert_eq!(map.get("ATLAS_QWEN4_PREFILL_SHARED_W4A4"), Some(&"1"));
+        assert_eq!(
+            map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM"),
+            Some(&"1")
+        );
+        assert_eq!(
+            map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS"),
+            Some(&"2,2")
+        );
+
+        // W4A8_WIDE=2 (e.g. prefill4k-champion / native-mtp-safe) must NOT get W4A4.
+        let mut wide2 = w4a8_wide7.clone();
+        wide2.insert("ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE".into(), "2".into());
+        let plan_wide2 = compute_auto_profile_defaults("qwen4_exp", true, 121, &wide2);
+        let map_wide2: BTreeMap<&str, &str> = plan_wide2.to_apply.into_iter().collect();
+        assert!(!map_wide2.contains_key("ATLAS_QWEN4_PREFILL_MOE_W4A4"));
+
+        // SLOT_MXFP8=2 conflicts with W4A4 and must NOT get W4A4.
+        let mut slot2 = w4a8_wide7;
+        slot2.insert("ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8".into(), "2".into());
+        let plan_slot2 = compute_auto_profile_defaults("qwen4_exp", true, 121, &slot2);
+        let map_slot2: BTreeMap<&str, &str> = plan_slot2.to_apply.into_iter().collect();
+        assert!(!map_slot2.contains_key("ATLAS_QWEN4_PREFILL_MOE_W4A4"));
     }
 
     #[test]
@@ -835,6 +912,12 @@ mod tests {
             ("ATLAS_MARCONI_EXACT", "0"),
             ("ATLAS_QWEN4_PLE_IO_TIMEOUT_MS", "60000"),
             ("ATLAS_W4A16_GEMV_RT2", "0"),
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT_T", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2", "8"),
+            ("ATLAS_QWEN4_PREFILL_MOE_W4A8", "1"),
+            ("ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE", "7"),
             ("ATLAS_QWEN4_PREFILL_MOE_W4A4", "0"),
             ("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS", "4,4"),
             ("ATLAS_QWEN4_PREFILL_ATTN_FLASH", "1"),
@@ -854,12 +937,15 @@ mod tests {
                 "ATLAS_QWEN4_PLE_IO_TIMEOUT_MS",
                 "ATLAS_MARCONI_EXACT",
                 "ATLAS_W4A16_GEMV_RT2",
+                "ATLAS_QWEN4_PREFILL_ATTN_FLASH",
                 "ATLAS_QWEN4_PREFILL_MOE_W4A4",
                 "ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS",
-                "ATLAS_QWEN4_PREFILL_ATTN_FLASH",
             ]
         );
-        assert_eq!(report.applied.len(), QWEN4_BLACKWELL_DEFAULTS.len() - 6);
+        assert_eq!(
+            report.applied.len(),
+            QWEN4_BLACKWELL_DEFAULTS.len() + QWEN4_BLACKWELL_W4A4_DEFAULTS.len() - 6
+        );
         assert!(!writes.contains_key("ATLAS_MARCONI_EXACT"));
         assert!(!writes.contains_key("ATLAS_QWEN4_PLE_IO_TIMEOUT_MS"));
         assert!(!writes.contains_key("ATLAS_W4A16_GEMV_RT2"));
@@ -1172,5 +1258,73 @@ mod tests {
         assert!(protected.contains(&"ATLAS_KV_DTYPE"));
         sync_cli_args_from_report(&mut explicit, &report, None);
         assert_eq!(explicit.kv_cache_dtype, "nvfp4");
+    }
+
+    #[test]
+    fn recorded_auto_profile_keys_are_stripped_on_reexec_while_operator_exports_survive() {
+        let mut live_env = env_map(&[
+            ("PATH", "/usr/bin"),
+            ("ATLAS_KV_DTYPE", "nvfp4"),
+            ("ATLAS_CUSTOM_OPERATOR_FLAG", "keep"),
+        ]);
+        let initial_env = live_env.clone();
+        let mut profile_recorded = BTreeMap::new();
+        let report =
+            apply_auto_profile_defaults_with("muse_glimmer", false, 121, &initial_env, |k, v| {
+                live_env.insert(k.to_owned(), v.to_owned());
+                profile_recorded.insert(k.to_owned(), v.to_owned());
+            })
+            .expect("muse_glimmer auto-profile applies");
+        assert!(!report.applied.is_empty());
+        assert!(
+            !profile_recorded.contains_key("ATLAS_KV_DTYPE"),
+            "operator-exported ATLAS_KV_DTYPE must not be recorded as profile-owned"
+        );
+        assert!(
+            profile_recorded.contains_key("ATLAS_DFLASH_QUANT"),
+            "auto-profiled key must be recorded as profile-owned"
+        );
+
+        // Offload to idle (`wanted = empty`): every auto-profiled key disappears,
+        // while operator exports survive untouched.
+        let idle_env = crate::main_modules::swap_env::reexec_env(
+            live_env.clone(),
+            &profile_recorded,
+            &BTreeMap::new(),
+        );
+        for &(key, _) in &report.applied {
+            assert!(
+                !idle_env.contains_key(key),
+                "auto-profiled key {key} leaked into offload env"
+            );
+        }
+        assert_eq!(idle_env.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(
+            idle_env.get("ATLAS_KV_DTYPE").map(String::as_str),
+            Some("nvfp4")
+        );
+        assert_eq!(
+            idle_env
+                .get("ATLAS_CUSTOM_OPERATOR_FLAG")
+                .map(String::as_str),
+            Some("keep")
+        );
+
+        // Switch to a different profile: old auto-profiled keys disappear and
+        // the incoming profile applies cleanly without clobbering operator exports.
+        let next_wanted = env_map(&[("ATLAS_DSV41_DSPARK", "1"), ("ATLAS_KV_DTYPE", "bf16")]);
+        let switched_env =
+            crate::main_modules::swap_env::reexec_env(live_env, &profile_recorded, &next_wanted);
+        assert!(!switched_env.contains_key("ATLAS_DFLASH_QUANT"));
+        assert!(!switched_env.contains_key("ATLAS_27B_PROJ_CUBLASLT_NVFP4"));
+        assert_eq!(
+            switched_env.get("ATLAS_DSV41_DSPARK").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            switched_env.get("ATLAS_KV_DTYPE").map(String::as_str),
+            Some("nvfp4"),
+            "operator export must still beat incoming profile"
+        );
     }
 }

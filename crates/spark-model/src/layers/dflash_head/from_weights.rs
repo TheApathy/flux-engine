@@ -1570,88 +1570,96 @@ impl BlockDiffusionDraftHead {
         if weights.dspark16.is_none()
             && std::env::var("ATLAS_DFLASH_LM_HEAD_FP8").ok().as_deref() == Some("1")
         {
-            let absmax_k = crate::layers::try_kernel(gpu, "quantize_nvfp4", "nvfp4_global_absmax");
-            let tofp8_k = crate::layers::try_kernel(gpu, "w4a16", "bf16_to_fp8");
-            if kernels.fp8_gemm_t.0 == 0 || absmax_k.0 == 0 || tofp8_k.0 == 0 {
+            if lm_head_shared.is_null() {
                 tracing::warn!(
-                    "ATLAS_DFLASH_LM_HEAD_FP8=1 but fp8_gemm_t/absmax/bf16_to_fp8 \
-                     kernel symbols missing — propose lm_head stays BF16"
+                    "ATLAS_DFLASH_LM_HEAD_FP8=1 requested, but target BF16 lm_head_shared is null \
+                     (direct NVFP4 or released BF16 lm_head) — skipping FP8 propose head"
                 );
             } else {
-                let n = target_vocab_size.min(vocab_size);
-                let k = target_hidden_size;
-                let total = (n * k) as u32;
-                let qstream = gpu.default_stream();
-                let absmax = {
-                    let mut gmax_alloc = crate::device_allocations::DeviceAllocations::new(gpu);
-                    let gmax = gmax_alloc.alloc(4)?;
-                    gpu.memset(gmax, 0, 4)?;
-                    crate::layers::ops::nvfp4_global_absmax(
-                        gpu,
-                        absmax_k,
-                        lm_head_shared,
-                        gmax,
-                        total,
-                        qstream,
-                    )?;
-                    gpu.synchronize(qstream)?;
-                    let mut b4 = [0u8; 4];
-                    gpu.copy_d2h(gmax, &mut b4)?;
-                    gpu.free(gmax)?;
-                    gmax_alloc.commit();
-                    f32::from_le_bytes(b4)
-                };
-                // Power-of-2 scale targeting absmax·s ≈ 256 (E4M3 max 448):
-                // exact in BF16 and in the folded norm, so the only lossy
-                // step is the E4M3 cast itself.
-                let s = if absmax > 0.0 {
-                    (256.0f32 / absmax).log2().floor().exp2()
+                let absmax_k =
+                    crate::layers::try_kernel(gpu, "quantize_nvfp4", "nvfp4_global_absmax");
+                let tofp8_k = crate::layers::try_kernel(gpu, "w4a16", "bf16_to_fp8");
+                if kernels.fp8_gemm_t.0 == 0 || absmax_k.0 == 0 || tofp8_k.0 == 0 {
+                    tracing::warn!(
+                        "ATLAS_DFLASH_LM_HEAD_FP8=1 but fp8_gemm_t/absmax/bf16_to_fp8 \
+                         kernel symbols missing — propose lm_head stays BF16"
+                    );
                 } else {
-                    1.0
-                };
-                let fp8 = {
-                    let mut tmp_alloc = crate::device_allocations::DeviceAllocations::new(gpu);
-                    let tmp = tmp_alloc.alloc(n * k * 2)?;
-                    gpu.memset(tmp, 0, n * k * 2)?;
+                    let n = target_vocab_size.min(vocab_size);
+                    let k = target_hidden_size;
+                    let total = (n * k) as u32;
+                    let qstream = gpu.default_stream();
+                    let absmax = {
+                        let mut gmax_alloc = crate::device_allocations::DeviceAllocations::new(gpu);
+                        let gmax = gmax_alloc.alloc(4)?;
+                        gpu.memset(gmax, 0, 4)?;
+                        crate::layers::ops::nvfp4_global_absmax(
+                            gpu,
+                            absmax_k,
+                            lm_head_shared,
+                            gmax,
+                            total,
+                            qstream,
+                        )?;
+                        gpu.synchronize(qstream)?;
+                        let mut b4 = [0u8; 4];
+                        gpu.copy_d2h(gmax, &mut b4)?;
+                        gpu.free(gmax)?;
+                        gmax_alloc.commit();
+                        f32::from_le_bytes(b4)
+                    };
+                    // Power-of-2 scale targeting absmax·s ≈ 256 (E4M3 max 448):
+                    // exact in BF16 and in the folded norm, so the only lossy
+                    // step is the E4M3 cast itself.
+                    let s = if absmax > 0.0 {
+                        (256.0f32 / absmax).log2().floor().exp2()
+                    } else {
+                        1.0
+                    };
+                    let fp8 = {
+                        let mut tmp_alloc = crate::device_allocations::DeviceAllocations::new(gpu);
+                        let tmp = tmp_alloc.alloc(n * k * 2)?;
+                        gpu.memset(tmp, 0, n * k * 2)?;
+                        crate::layers::ops::scaled_add(
+                            gpu,
+                            kernels.scaled_add,
+                            tmp,
+                            lm_head_shared,
+                            s,
+                            total,
+                            qstream,
+                        )?;
+                        let fp8 = alloc_tx.alloc(n * k)?;
+                        crate::layers::ops::bf16_to_fp8(gpu, tofp8_k, tmp, fp8, total, qstream)?;
+                        gpu.synchronize(qstream)?;
+                        gpu.free(tmp)?;
+                        tmp_alloc.commit();
+                        fp8
+                    };
+                    let norm_scaled = alloc_tx.alloc(hidden_size * 2)?;
+                    gpu.memset(norm_scaled, 0, hidden_size * 2)?;
                     crate::layers::ops::scaled_add(
                         gpu,
                         kernels.scaled_add,
-                        tmp,
-                        lm_head_shared,
-                        s,
-                        total,
+                        norm_scaled,
+                        norm.weight,
+                        1.0 / s,
+                        hidden_size as u32,
                         qstream,
                     )?;
-                    let fp8 = alloc_tx.alloc(n * k)?;
-                    crate::layers::ops::bf16_to_fp8(gpu, tofp8_k, tmp, fp8, total, qstream)?;
                     gpu.synchronize(qstream)?;
-                    gpu.free(tmp)?;
-                    tmp_alloc.commit();
-                    fp8
-                };
-                let norm_scaled = alloc_tx.alloc(hidden_size * 2)?;
-                gpu.memset(norm_scaled, 0, hidden_size * 2)?;
-                crate::layers::ops::scaled_add(
-                    gpu,
-                    kernels.scaled_add,
-                    norm_scaled,
-                    norm.weight,
-                    1.0 / s,
-                    hidden_size as u32,
-                    qstream,
-                )?;
-                gpu.synchronize(qstream)?;
-                lm_head_shared_fp8 = Some(DflashFp8LmHead {
-                    weight: fp8,
-                    input_norm: DenseWeight {
-                        weight: norm_scaled,
-                    },
-                });
-                tracing::info!(
-                    "DFlash propose lm_head FP8: [{n} x {k}] absmax={absmax:.4} \
-                     scale=2^{} (1/s bound to FP8 input norm)",
-                    s.log2() as i32,
-                );
+                    lm_head_shared_fp8 = Some(DflashFp8LmHead {
+                        weight: fp8,
+                        input_norm: DenseWeight {
+                            weight: norm_scaled,
+                        },
+                    });
+                    tracing::info!(
+                        "DFlash propose lm_head FP8: [{n} x {k}] absmax={absmax:.4} \
+                         scale=2^{} (1/s bound to FP8 input norm)",
+                        s.log2() as i32,
+                    );
+                }
             }
         }
 

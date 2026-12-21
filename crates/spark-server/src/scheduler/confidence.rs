@@ -8,18 +8,34 @@
 
 use super::helpers::watchdog_params;
 
-/// Flip `in_fence` when the just-sampled token `tok` is the model's
-/// atomic ``` code-fence token. `fence_tok == None` (tokenizer has no
-/// single fence token) disables the guard: the fence state can never
-/// become `true`, so F2 keeps its prior behaviour (fail-open, PCND —
-/// no implicit default, the absence is explicit and inert).
+/// Whether `tok` toggles a markdown code fence (`"```"`).
+///
+/// `fence_tok == None` disables the guard (fail-open). When `Some(f)`, matches
+/// `f` directly or any vocab code-fence token registered on model load via
+/// [`super::helpers::set_code_fence_tokens`] (so multi-variant tokenizers like
+/// `o200k` open and close fences symmetrically across IDs such as `1488`,
+/// `2223`, and `6453`).
+#[must_use]
+pub fn is_code_fence_token(tok: u32, fence_tok: Option<u32>) -> bool {
+    if fence_tok == Some(tok) {
+        return true;
+    }
+    fence_tok.is_some() && super::helpers::is_registered_code_fence_token(tok)
+}
+
+/// Flip `in_fence` when the just-sampled token `tok` is a markdown ```
+/// code-fence token. `fence_tok == None` (tokenizer has no fence tokens)
+/// disables the guard: the fence state can never become `true`, so F2 keeps
+/// its prior behaviour (fail-open, PCND — no implicit default, the absence is
+/// explicit and inert).
 ///
 /// Pure parity function — the single source of truth for fence
 /// tracking, called from the decode token-accept path.
 pub fn toggle_code_fence(in_fence: bool, tok: u32, fence_tok: Option<u32>) -> bool {
-    match fence_tok {
-        Some(f) if f == tok => !in_fence,
-        _ => in_fence,
+    if is_code_fence_token(tok, fence_tok) {
+        !in_fence
+    } else {
+        in_fence
     }
 }
 

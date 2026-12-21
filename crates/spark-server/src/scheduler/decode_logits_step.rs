@@ -664,12 +664,14 @@ pub fn process_decode_logits(
                 // fence-narration, not one coherent block.
                 a.in_code_fence = toggle_code_fence(a.in_code_fence, tok, code_fence_token);
                 // Set force_end_thinking when budget exhausted (picked up next iteration)
+                let mut armed_budget_close_this_step = false;
                 if let Some(budget) = a.thinking_budget
                     && a.thinking_tokens >= budget
                     && !a.force_end_thinking
                 {
                     // `tok` is pushed below, after the phase bookkeeping.
                     super::think_budget_nudge::arm_budget_close(a, budget, 1);
+                    armed_budget_close_this_step = true;
                 }
                 // Structural control-token attractor. Unlike the broad
                 // phrase-loop watchdog, this remains enabled for quality
@@ -717,7 +719,9 @@ pub fn process_decode_logits(
                     );
                 }
                 super::think_nudge::on_thinking_token(a, tok);
-                super::think_budget_nudge::on_thinking_token(a, tok);
+                if !armed_budget_close_this_step && super::think_budget_nudge::close_allowed(a) {
+                    super::think_budget_nudge::on_thinking_token(a, tok);
+                }
             }
         } else {
             // Content-phase token: budget bookkeeping + the content-loop

@@ -20,6 +20,9 @@ pub(super) struct StreamCtx {
     pub(super) ignore_eos: bool,
     pub(super) enable_thinking: bool,
     pub(super) tool_defs_for_backfill: Vec<tool_parser::ToolDefinition>,
+    /// Client `tool_choice` used to narrow Muse Glimmer tool validation when
+    /// `ToolChoice::Specific { function }` is requested.
+    pub(super) tool_choice: Option<tool_parser::ToolChoice>,
     /// Native GLM only: the exact tool set bound into the request's tool
     /// grammar (a specific tool_choice narrows it). `None` for other parsers.
     pub(super) native_tool_defs: Option<Vec<tool_parser::ToolDefinition>>,

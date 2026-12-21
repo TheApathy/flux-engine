@@ -134,8 +134,13 @@ pub(super) fn on_done(
     }
 
     if tools_active && !raw_calls.is_empty() {
-        let backfilled =
-            tool_parser::backfill_required_params(&mut raw_calls, &ctx.tool_defs_for_backfill);
+        let validation_tools = crate::muse_glimmer::filter_tools_for_choice(
+            &ctx.tool_defs_for_backfill,
+            ctx.tool_choice.as_ref(),
+        );
+        let (mut raw_calls, choice_errors) =
+            crate::muse_glimmer::filter_calls_for_choice(raw_calls, ctx.tool_choice.as_ref());
+        let backfilled = tool_parser::backfill_required_params(&mut raw_calls, &validation_tools);
         let normalized = ctx
             .cwd_for_normalize
             .as_deref()
@@ -158,8 +163,8 @@ pub(super) fn on_done(
             .iter()
             .map(|c| (c.id.clone(), c.function.name.clone()))
             .collect();
-        let mut validated =
-            tool_parser::validate_tool_calls(raw_calls, &ctx.tool_defs_for_backfill);
+        let mut validated = tool_parser::validate_tool_calls(raw_calls, &validation_tools);
+        validated.errors.extend(choice_errors);
         for call in &validated.valid {
             if original_names
                 .iter()
@@ -363,5 +368,79 @@ mod tests {
             .filter_map(|c| c.choices.into_iter().next()?.delta.content)
             .collect();
         assert_eq!(content, "{\"a\":1}");
+    }
+
+    #[test]
+    fn specific_tool_choice_filters_validation_tools_and_rejects_unselected_tool() {
+        use crate::tool_parser::{
+            FunctionCall, FunctionDefinition, ToolCall, ToolChoice, ToolChoiceFunction,
+            ToolDefinition, validate_tool_calls,
+        };
+
+        let tools = vec![
+            ToolDefinition {
+                tool_type: "function".into(),
+                function: FunctionDefinition {
+                    name: "get_weather".into(),
+                    description: None,
+                    parameters: Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"city": {"type": "string"}},
+                        "required": ["city"]
+                    })),
+                },
+            },
+            ToolDefinition {
+                tool_type: "function".into(),
+                function: FunctionDefinition {
+                    name: "run_calculator".into(),
+                    description: None,
+                    parameters: Some(serde_json::json!({
+                        "type": "object",
+                        "properties": {"expr": {"type": "string"}},
+                        "required": ["expr"]
+                    })),
+                },
+            },
+        ];
+        let choice = ToolChoice::Specific {
+            function: ToolChoiceFunction {
+                name: "get_weather".into(),
+            },
+        };
+        let narrowed = crate::muse_glimmer::filter_tools_for_choice(&tools, Some(&choice));
+        assert_eq!(narrowed.len(), 1);
+        assert_eq!(narrowed[0].function.name, "get_weather");
+
+        let disallowed_call = ToolCall {
+            id: "call_1".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "run_calculator".into(),
+                arguments: r#"{"expr":"2+2"}"#.into(),
+            },
+        };
+        let (allowed, rejected) =
+            crate::muse_glimmer::filter_calls_for_choice(vec![disallowed_call], Some(&choice));
+        assert!(allowed.is_empty());
+        assert_eq!(rejected.len(), 1);
+        let res = validate_tool_calls(allowed, &narrowed);
+        assert!(res.valid.is_empty());
+
+        let allowed_call = ToolCall {
+            id: "call_2".into(),
+            call_type: "function".into(),
+            function: FunctionCall {
+                name: "get_weather".into(),
+                arguments: r#"{"city":"Paris"}"#.into(),
+            },
+        };
+        let (allowed, rejected) =
+            crate::muse_glimmer::filter_calls_for_choice(vec![allowed_call], Some(&choice));
+        assert_eq!(allowed.len(), 1);
+        assert!(rejected.is_empty());
+        let ok = validate_tool_calls(allowed, &narrowed);
+        assert_eq!(ok.valid.len(), 1);
+        assert!(ok.errors.is_empty());
     }
 }

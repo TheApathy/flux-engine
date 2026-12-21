@@ -651,4 +651,46 @@ mod tests {
         .expect("model_type fallback match");
         assert_eq!(by_type.recipe_id, "muse/muse-glimmer-1.5-30b-dflash2-local");
     }
+
+    #[test]
+    fn every_builtin_recipe_with_slot_mxfp8_declares_required_w4a8_prerequisites() {
+        for r in recipes() {
+            let Some(profile) = crate::main_modules::model_profile::profile_for_recipe(&r)
+                .expect("valid built-in profile")
+            else {
+                continue;
+            };
+            let env = &profile.env;
+            if env
+                .get("ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8")
+                .map(String::as_str)
+                == Some("1")
+            {
+                assert_eq!(
+                    env.get("ATLAS_QWEN4_PREFILL_MOE_W4A8").map(String::as_str),
+                    Some("1"),
+                    "built-in recipe '{}' enables SLOT_MXFP8 without ATLAS_QWEN4_PREFILL_MOE_W4A8=1",
+                    r.id
+                );
+                assert!(
+                    matches!(
+                        env.get("ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE")
+                            .map(String::as_str),
+                        Some("2" | "7")
+                    ),
+                    "built-in recipe '{}' enables SLOT_MXFP8 without W4A8_WIDE=2|7",
+                    r.id
+                );
+                let compact_v2: usize = env
+                    .get("ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                assert!(
+                    compact_v2 > 0,
+                    "built-in recipe '{}' enables SLOT_MXFP8 without COMPACT_V2>0",
+                    r.id
+                );
+            }
+        }
+    }
 }

@@ -22,6 +22,21 @@ pub(crate) struct ThinkNudgeSetup {
     pub(crate) set_at_startup: bool,
 }
 
+/// Whether thinking nudges and budget-close sequences apply to the loaded model.
+///
+/// `ModelCapabilities::supports_thinking` is currently only `true` for SSM /
+/// Mamba-2 architectures, whereas pure-attention reasoning models such as
+/// Muse Glimmer 1.5 and DeepSeek-V4.1 declare thinking support via
+/// `MODEL.toml` (`thinking_default = true`) and/or a reasoning parser.
+#[must_use]
+pub(crate) const fn resolve_nudge_thinking_support(
+    capability_supports_thinking: bool,
+    behavior_thinking_default: bool,
+    has_reasoning_parser: bool,
+) -> bool {
+    capability_supports_thinking || behavior_thinking_default || has_reasoning_parser
+}
+
 /// `structural` are ids a nudge must never contain (EOS, think and tool-call
 /// delimiters). A malformed setting is a startup error.
 pub(crate) fn configure_think_nudge(
@@ -150,4 +165,23 @@ pub(crate) fn configure_think_budget_nudge(
     );
     budget::install(tokens);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_nudge_thinking_support_covers_non_ssm_reasoning_models() {
+        // Pure-attention reasoning models (Muse Glimmer 1.5, DeepSeek-V4.1) have
+        // capability_supports_thinking=false, but declare thinking_default and/or a
+        // reasoning parser; they MUST qualify for budget-close & thinking nudges.
+        assert!(resolve_nudge_thinking_support(false, true, false));
+        assert!(resolve_nudge_thinking_support(false, false, true));
+        assert!(resolve_nudge_thinking_support(false, true, true));
+        // SSM / Mamba-2 models continue to qualify via capability bit.
+        assert!(resolve_nudge_thinking_support(true, false, false));
+        // Non-thinking models remain disabled.
+        assert!(!resolve_nudge_thinking_support(false, false, false));
+    }
 }

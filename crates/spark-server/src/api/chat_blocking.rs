@@ -293,14 +293,23 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
             };
             let mut validated_calls: Option<Vec<tool_parser::ToolCall>> = None;
             if tools_active && !routed.tool_calls.is_empty() {
+                let validation_tools = crate::muse_glimmer::filter_tools_for_choice(
+                    tools_ref,
+                    req.tool_choice.as_ref(),
+                );
+                let (allowed_calls, choice_errors) = crate::muse_glimmer::filter_calls_for_choice(
+                    routed.tool_calls,
+                    req.tool_choice.as_ref(),
+                );
                 let mut validated = validate_parsed_tool_calls(
                     false,
-                    routed.tool_calls,
-                    tools_ref,
+                    allowed_calls,
+                    &validation_tools,
                     req.tool_choice.as_ref(),
                     cwd_hint.as_deref(),
                     intervention_ledger.as_ref(),
                 );
+                validated.errors.extend(choice_errors);
                 if !validated.errors.is_empty() {
                     for err in &validated.errors {
                         tracing::warn!("Tool call validation error: {err}");

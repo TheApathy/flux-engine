@@ -97,7 +97,7 @@ fn acquire_swap_guard<'a>(
 /// before anything was touched.
 /// Returns the checkpoint's `model_type` so the caller can look up its launch profile
 /// without reading config.json twice.
-fn preflight_kernel_target(args: &cli::ServeArgs) -> Result<String> {
+fn preflight_model_config(args: &cli::ServeArgs) -> Result<atlas_core::config::ModelConfig> {
     let model_dir = super::serve_phases::resolve_model_dir(args)?;
     let (config, _) = super::serve_phases::load_model_config(&model_dir)?;
     if atlas_kernels::ptx_for_config(&config.model_type, config.hidden_size).is_none() {
@@ -112,7 +112,11 @@ fn preflight_kernel_target(args: &cli::ServeArgs) -> Result<String> {
                 .collect::<Vec<_>>()
         );
     }
-    Ok(config.model_type)
+    Ok(config)
+}
+
+fn preflight_kernel_target(args: &cli::ServeArgs) -> Result<String> {
+    Ok(preflight_model_config(args)?.model_type)
 }
 
 /// Copy the flags that describe the PROCESS, not the model, from the argv that
@@ -125,6 +129,7 @@ fn preflight_kernel_target(args: &cli::ServeArgs) -> Result<String> {
 fn carry_process_flags(next: &mut cli::ServeArgs, previous: &cli::ServeArgs) {
     next.bind = previous.bind.clone();
     next.port = previous.port;
+    next.gpu_ordinal = previous.gpu_ordinal;
     // Request dumping is an operator's observability choice, and no recipe sets
     // it. Without this, a swap replaces argv with the recipe's and the dump
     // silently stops — the file stays where it was, simply never written to
@@ -558,6 +563,7 @@ pub(crate) fn swap_with_profile_cancel(
             host.set_args(next_args);
             host.publish(prepared.state);
             signal_listener_phases(host);
+            super::mem_watch::mark_ready();
             return Ok(SwapOutcome {
                 previous: previous_args,
             });
@@ -607,6 +613,10 @@ fn append_process_flags(argv: &mut Vec<String>, host: &ModelHost) {
     let Some(args) = process_args else {
         return;
     };
+    if args.gpu_ordinal != 0 {
+        argv.push("--gpu-ordinal".to_string());
+        argv.push(args.gpu_ordinal.to_string());
+    }
     if args.no_tui {
         argv.push("--no-tui".to_string());
     }
@@ -720,6 +730,147 @@ pub(crate) fn build_switch_argv(
     Ok((args, argv))
 }
 
+/// Reconcile a matched built-in launch profile's environment against synthesized
+/// `flux-cli switch` flags before prospective validation and `exec()`.
+///
+/// Built-in recipes carry DFlash and Qwen4 batched-K5 gates tuned for their own
+/// default argv. When `flux-cli switch` disables speculation, overrides batch
+/// size, or uses different DFlash flags, leaving contradictory recipe env keys
+/// behind would fail validation or crash the child process after `exec()`.
+fn reconcile_switch_profile(
+    profile: &mut super::model_profile::ModelProfile,
+    args: &cli::ServeArgs,
+) {
+    let initial_len = profile.env.len();
+    if !args.dflash {
+        profile
+            .env
+            .retain(|k, _| !k.starts_with("ATLAS_DFLASH_") && !k.starts_with("ATLAS_DFLASH2_"));
+    } else {
+        if let Some(raw) = profile.env.get("ATLAS_DFLASH_DRAFT_CAP")
+            && raw.trim().parse::<usize>().ok() != args.dflash_gamma
+        {
+            profile.env.remove("ATLAS_DFLASH_DRAFT_CAP");
+        }
+        if let Some(raw) = profile.env.get("ATLAS_DFLASH_CTX_WINDOW")
+            && raw.trim().parse::<usize>().ok() != Some(args.dflash_window_size)
+        {
+            profile.env.remove("ATLAS_DFLASH_CTX_WINDOW");
+        }
+        for key in ["ATLAS_DFLASH_QUANT", "ATLAS_DFLASH_QUANTIZATION"] {
+            if profile
+                .env
+                .get(key)
+                .is_some_and(|v| v.as_str() != args.dflash_quantization)
+            {
+                profile.env.remove(key);
+            }
+        }
+    }
+    if !args.speculative || args.max_batch_size < 2 {
+        for key in [
+            "ATLAS_QWEN4_BATCHED_K5",
+            "ATLAS_QWEN4_BATCHED_ADAPTIVE_K",
+            "ATLAS_QWEN4_BATCHED_K5_GDN_MULTI",
+        ] {
+            profile.env.remove(key);
+        }
+    }
+    // A reconciled switch environment intentionally diverges from the sealed
+    // recipe's exact env digest, so drop any sealed contract once keys are stripped.
+    if profile.env.len() != initial_len {
+        profile.contract = None;
+    }
+}
+
+/// Validate model-family startup gates prospectively before returning HTTP `202`
+/// so unsupported switches fail with HTTP `400` while the live server stays up.
+fn preflight_switch_model_gates(
+    config: &atlas_core::config::ModelConfig,
+    args: &cli::ServeArgs,
+    effective_env: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    anyhow::ensure!(
+        !args.qwen4_qsa || config.is_qwen4_exp(),
+        "--qwen4-qsa requires a qwen4_exp checkpoint"
+    );
+    anyhow::ensure!(
+        !(config.is_qwen4_exp() && args.max_seq_len > 2048 && !args.qwen4_qsa),
+        "Qwen4 contexts above 2048 require --qwen4-qsa; dense fallback is intentionally capped"
+    );
+    if config.is_qwen4_exp() {
+        let batched_k5 = spark_model::layers::qwen4_verify_lanes::parse_batched_k5_selector(
+            effective_env("ATLAS_QWEN4_BATCHED_K5").as_deref(),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let batched_adaptive_k =
+            spark_model::layers::qwen4_verify_lanes::parse_adaptive_k_selector(
+                effective_env("ATLAS_QWEN4_BATCHED_ADAPTIVE_K").as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?;
+        let serial_k5_gate = spark_model::model::qwen4_k5_cmulti::parse_k5_cmulti(
+            effective_env("ATLAS_QWEN4_K5_CMULTI")
+                .as_deref()
+                .map(std::ffi::OsStr::new),
+        )
+        .map_err(anyhow::Error::msg)?;
+        let cross_request_verify = effective_env("ATLAS_MTP_K2_BATCH_CSEQ").as_deref() == Some("1")
+            || effective_env("ATLAS_MTP_K3_BATCH_CSEQ").as_deref() == Some("1")
+            || effective_env("ATLAS_DFLASH_BATCHED_VERIFY").as_deref() == Some("1");
+        let native_mtp_only = args.speculative
+            && !args.dflash
+            && !args.self_speculative
+            && !args.ngram_speculative
+            && !args.quant_draft_bf16_verify;
+        super::qwen4_concurrency::validate_qwen4_concurrency(
+            super::qwen4_concurrency::Qwen4Concurrency {
+                qsa: args.qwen4_qsa,
+                max_batch_size: args.max_batch_size,
+                kv_cache_dtype: &args.kv_cache_dtype,
+                native_context: config.max_position_embeddings,
+                max_seq_len: args.max_seq_len,
+                speculative: args.speculative
+                    || args.dflash
+                    || args.self_speculative
+                    || args.ngram_speculative
+                    || args.quant_draft_bf16_verify,
+                native_mtp_only,
+                dflash_only: args.dflash
+                    && !args.self_speculative
+                    && !args.ngram_speculative
+                    && !args.quant_draft_bf16_verify,
+                batched_k5,
+                batched_adaptive_k,
+                num_drafts: args.num_drafts,
+                swap_space_gb: args.swap_space_gb,
+                high_speed_swap: args.high_speed_swap,
+                prefix_caching: args.enable_prefix_caching,
+                ssm_cache_slots: args.ssm_cache_slots,
+                world_size: args.world_size,
+                tp_size: args.tp_size,
+                ep_size: args.ep_size,
+                serial_k5: super::qwen4_concurrency::SerialK5Request {
+                    gate: serial_k5_gate,
+                    native_mtp_only,
+                    num_drafts: args.num_drafts,
+                    cross_request_verify,
+                },
+                kv_pool_tokens: args.kv_pool_tokens,
+            },
+        )
+        .map_err(anyhow::Error::msg)?;
+    }
+    if config.model_type == "glm5_next"
+        && args.dflash
+        && effective_env(spark_model::model::glm53::GLM53_BRINGUP_ENV).as_deref() != Some("1")
+    {
+        spark_model::model::glm53::Glm53Model::admit(
+            spark_model::model::glm53::Glm53AdmissionScope::Speculative,
+        )?;
+    }
+    Ok(())
+}
+
 /// Resolve the launch profile to pass into `swap_with_profile` for a catalog switch.
 ///
 /// QTIP-APEX DeepSeek-V4.1 checkpoints (`fq15-k384/manifest.json`) rely on pre-Tokio
@@ -751,20 +902,25 @@ pub(crate) fn profile_for_switch(
             contract: None,
         }));
     }
-    super::model_profile::profile_for(
+    let mut profile = super::model_profile::profile_for(
         args.model_from_path
             .as_deref()
             .and_then(|p| p.to_str())
             .or(args.model.as_deref()),
         model_type,
-    )
+    )?;
+    if let Some(ref mut p) = profile {
+        reconcile_switch_profile(p, args);
+    }
+    Ok(profile)
 }
 
 /// Synchronously validate a prospective switch before acknowledging HTTP `202 Accepted`.
 ///
 /// Checks `validate_serve_args`, shutdown latch, single-node scope, compiled kernel target,
-/// drafter existence, prospective DFlash/profile environment contracts, FlashInfer artifact
-/// availability, and run-alone total memory fit — all without touching the running model.
+/// drafter existence, prospective DFlash/profile environment contracts, Qwen4 concurrency and
+/// GLM-5.3 speculative admission, FlashInfer artifact availability, and run-alone total memory
+/// fit — all without touching the running model.
 ///
 /// # Errors
 /// Returns an error describing the refusal; the currently serving model remains untouched.
@@ -784,7 +940,8 @@ pub(crate) fn preflight_switch(
     {
         validate_drafter_path_exists(std::path::Path::new(draft), args.cache_dir.as_deref())?;
     }
-    let model_type = preflight_kernel_target(args)?;
+    let config = preflight_model_config(args)?;
+    let model_type = config.model_type.clone();
     let profile = profile_for_switch(args, &model_type)?;
     if let Some(p) = profile.as_ref()
         && let Some(receipt) = p.validate_environment_with(
@@ -798,7 +955,7 @@ pub(crate) fn preflight_switch(
     {
         super::model_profile::log_receipt(&receipt);
     }
-    cli::validate_dflash_runtime_environment_with(args, |name| {
+    let effective_env = |name: &str| {
         super::swap_env::operator_environment_value(name)
             .map(|value| {
                 value
@@ -806,8 +963,10 @@ pub(crate) fn preflight_switch(
                     .unwrap_or_else(|_| "<non-Unicode>".to_string())
             })
             .or_else(|| profile.as_ref().and_then(|c| c.env.get(name).cloned()))
-    })
-    .map_err(anyhow::Error::msg)?;
+    };
+    cli::validate_dflash_runtime_environment_with(args, &effective_env)
+        .map_err(anyhow::Error::msg)?;
+    preflight_switch_model_gates(&config, args, effective_env)?;
     super::flashinfer_artifact::preflight_prospective(&model_type, profile.as_ref())
         .map_err(anyhow::Error::msg)?;
     if let Some(p) = profile.as_ref().filter(|p| p.run_alone) {

@@ -310,6 +310,7 @@ impl BlockDiffusionDraftHead {
             }
         }
         if let Some((logits_out, lm_vocab)) = bf16_lm_head_fallback
+            && !self.lm_head_shared.is_null()
             && bf16_proj_cublas_aligned(
                 self.scratch.norm_buf,
                 self.lm_head_shared,

@@ -1119,6 +1119,8 @@ pub(crate) fn build_model_serve_argv(
                     "2048".to_string(),
                     "--dflash-quantization".to_string(),
                     "nvfp4".to_string(),
+                    "--mtp-vocab".to_string(),
+                    "202048".to_string(),
                 ]);
             }
             "glm5_next" => {
@@ -1729,5 +1731,31 @@ mod tests {
             },
         );
         assert!(long_ctx_argv.iter().any(|a| a == "--qwen4-qsa"));
+    }
+
+    #[test]
+    fn build_model_serve_argv_sets_full_o200k_mtp_vocab_for_muse_glimmer_drafter() {
+        let with_drafter = build_model_serve_argv(
+            "/models/Muse-Glimmer-1.5-30B-NVFP4",
+            "muse_glimmer",
+            Some(Path::new("/models/Muse-Glimmer-1.5-30B-NVFP4-assistant")),
+            &LaunchOverrides::default(),
+        );
+        let pos = with_drafter
+            .iter()
+            .position(|a| a == "--mtp-vocab")
+            .expect("muse_glimmer with drafter must pass --mtp-vocab");
+        assert_eq!(
+            with_drafter.get(pos + 1).map(String::as_str),
+            Some("202048")
+        );
+
+        let without_drafter = build_model_serve_argv(
+            "/models/Muse-Glimmer-1.5-30B-NVFP4",
+            "muse_glimmer",
+            None,
+            &LaunchOverrides::default(),
+        );
+        assert!(!without_drafter.iter().any(|a| a == "--mtp-vocab"));
     }
 }
