@@ -500,7 +500,7 @@ fn fuzzy_paginated_and_tdd_tool_calls_never_mark_exact_tools_match() {
                 "",
                 "read_file",
                 &format!(
-                    r#"{{"path":"/home/dev/project/crates/spark-server/src/api/chat/mod.rs","offset":{offset},"limit":200}}"#
+                    r#"{{"path":"/workspace/project/crates/spark-server/src/api/chat/mod.rs","offset":{offset},"limit":200}}"#
                 ),
             )
         })
@@ -528,7 +528,7 @@ fn fuzzy_paginated_and_tdd_tool_calls_never_mark_exact_tools_match() {
             "",
             "edit_file",
             &format!(
-                r#"{{"path":"/home/dev/project/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"{old}","new_string":"{new}"}}"#
+                r#"{{"path":"/workspace/project/crates/spark-server/src/api/chat/loop_detect.rs","old_string":"{old}","new_string":"{new}"}}"#
             ),
         )
     };

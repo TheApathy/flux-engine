@@ -1667,13 +1667,12 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
     # `QF_BV64`) so Z3 5.4+ dispatches each part to its fast dedicated tactic
     # instead of falling back to slow cross-theory SMT combination.
 
-    # Part A1 (pure Int / LIA): Conway-Sloane D_4 even-sum parity invariant &
-    # E_8 doubled-coordinate coset parity invariant (`sum(u) % 4 == 0`).
-    s_int = z3.Solver()
+    # Part A1a (pure Int / LIA): Conway-Sloane D_4 even-sum parity & no-flip invariance.
+    s_d4 = z3.Solver()
     f = [z3.Int(f"f_{i}") for i in range(4)]
     ge0 = [z3.Bool(f"ge0_{i}") for i in range(4)]
     worst_idx = z3.Int("worst_idx")
-    s_int.add(worst_idx >= 0, worst_idx < 4)
+    s_d4.add(worst_idx >= 0, worst_idx < 4)
     g = [z3.If(ge0[i], f[i] + 1, f[i] - 1) for i in range(4)]
     need_flip = (z3.Sum(f) % 2) != 0
     out_d4 = [
@@ -1681,24 +1680,34 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
         for i in range(4)
     ]
     out_sum = z3.Sum(out_d4)
-
-    coset = z3.Bool("e8_coset")
-    z8 = [z3.Int(f"z8_{i}") for i in range(8)]
-    s_int.add((z3.Sum(z8) % 2) == 0)
-    u8 = [z3.If(coset, 2 * z8[i] + 1, 2 * z8[i]) for i in range(8)]
-    u8_sum = z3.Sum(u8)
-    s_int.add(
+    s_d4.add(
         z3.Or(
             (out_sum % 2) != 0,
             z3.And(z3.Not(need_flip), z3.Or(*[out_d4[i] != f[i] for i in range(4)])),
+        )
+    )
+    res_d4 = s_d4.check()
+    if res_d4 != z3.unsat:
+        detail = s_d4.model() if res_d4 == z3.sat else f"status={res_d4}"
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds D4 Int parity check failed: {detail}")
+
+    # Part A1b (pure Int / LIA): E_8 doubled-coordinate coset parity invariant (`sum(u) % 4 == 0`).
+    s_e8 = z3.Solver()
+    coset = z3.Bool("e8_coset")
+    z8 = [z3.Int(f"z8_{i}") for i in range(8)]
+    s_e8.add((z3.Sum(z8) % 2) == 0)
+    u8 = [z3.If(coset, 2 * z8[i] + 1, 2 * z8[i]) for i in range(8)]
+    u8_sum = z3.Sum(u8)
+    s_e8.add(
+        z3.Or(
             (u8_sum % 4) != 0,
             *[(u8[i] % 2) != (u8[0] % 2) for i in range(1, 8)],
         )
     )
-    res_int = s_int.check()
-    if res_int != z3.unsat:
-        detail = s_int.model() if res_int == z3.sat else f"status={res_int}"
-        raise AssertionError(f"D4E8LatticeParityAndPackingBounds Int parity check failed: {detail}")
+    res_e8 = s_e8.check()
+    if res_e8 != z3.unsat:
+        detail = s_e8.model() if res_e8 == z3.sat else f"status={res_e8}"
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds E8 Int parity check failed: {detail}")
 
     # Part A2 (pure Real / QF_NRA): single-coordinate flip optimality of argmax |r[i]|
     # over exact squared distance `sum_i ((x_i - q_i)^2)` where `x_i = f_i + r_i`,
