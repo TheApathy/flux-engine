@@ -860,43 +860,45 @@ impl Qwen3AttentionLayer {
                 .rope_theta_override
                 .unwrap_or(ctx.config.rope_theta as f32);
 
-            if !self.qwen4_yarn_inv_freq.is_null() {
-                let block_x = (rotary_dim / 2).next_power_of_two().clamp(32, 128);
-                spark_runtime::kernel_args::KernelLaunch::new(
-                    ctx.gpu,
-                    self.rope_strided_yarn_scaled_k,
-                )
-                .grid([nq + nkv, num_seqs as u32, 1])
-                .block([block_x, 1, 1])
-                .arg_ptr(qkv)
-                .arg_ptr(metadata.positions)
-                .arg_u32(num_seqs as u32)
-                .arg_u32(qkv_row_stride_elems)
-                .arg_u32(k_offset_bf16)
-                .arg_u32(nq)
-                .arg_u32(nkv)
-                .arg_u32(hd)
-                .arg_u32(rotary_dim)
-                .arg_ptr(self.qwen4_yarn_inv_freq)
-                .arg_f32(rope_theta)
-                .arg_f32(self.qwen4_yarn_attention_factor)
-                .launch(stream)?;
-            } else {
-                ops::rope_strided_b3(
-                    ctx.gpu,
-                    self.rope_strided_b3_k,
-                    qkv,
-                    metadata.positions,
-                    num_seqs as u32,
-                    qkv_row_stride_elems,
-                    k_offset_bf16,
-                    nq,
-                    nkv,
-                    hd,
-                    rotary_dim,
-                    rope_theta,
-                    stream,
-                )?;
+            if rope_theta != 0.0 {
+                if !self.qwen4_yarn_inv_freq.is_null() {
+                    let block_x = (rotary_dim / 2).next_power_of_two().clamp(32, 128);
+                    spark_runtime::kernel_args::KernelLaunch::new(
+                        ctx.gpu,
+                        self.rope_strided_yarn_scaled_k,
+                    )
+                    .grid([nq + nkv, num_seqs as u32, 1])
+                    .block([block_x, 1, 1])
+                    .arg_ptr(qkv)
+                    .arg_ptr(metadata.positions)
+                    .arg_u32(num_seqs as u32)
+                    .arg_u32(qkv_row_stride_elems)
+                    .arg_u32(k_offset_bf16)
+                    .arg_u32(nq)
+                    .arg_u32(nkv)
+                    .arg_u32(hd)
+                    .arg_u32(rotary_dim)
+                    .arg_ptr(self.qwen4_yarn_inv_freq)
+                    .arg_f32(rope_theta)
+                    .arg_f32(self.qwen4_yarn_attention_factor)
+                    .launch(stream)?;
+                } else {
+                    ops::rope_strided_b3(
+                        ctx.gpu,
+                        self.rope_strided_b3_k,
+                        qkv,
+                        metadata.positions,
+                        num_seqs as u32,
+                        qkv_row_stride_elems,
+                        k_offset_bf16,
+                        nq,
+                        nkv,
+                        hd,
+                        rotary_dim,
+                        rope_theta,
+                        stream,
+                    )?;
+                }
             }
 
             let k_base = qkv.offset(q_proj_bytes);
@@ -1339,7 +1341,7 @@ impl Qwen3AttentionLayer {
                 attn_out,
                 1,
                 h as u32,
-                eps,
+                self.post_norm_eps.unwrap_or(eps),
                 stream,
             )?;
             if gemma4_diag {
@@ -1456,7 +1458,7 @@ impl Qwen3AttentionLayer {
                     dense_out,
                     1,
                     h as u32,
-                    eps,
+                    self.post_norm_eps.unwrap_or(eps),
                     stream,
                 )?;
             }
@@ -1506,7 +1508,7 @@ impl Qwen3AttentionLayer {
                     dense_out,
                     1,
                     h as u32,
-                    eps,
+                    self.post_norm_eps.unwrap_or(eps),
                     stream,
                 )?;
                 if gemma4_diag {
@@ -1683,92 +1685,95 @@ impl Qwen3AttentionLayer {
             );
         });
 
-        match rope_route {
-            Qwen4BatchedDenseRopeRoute::YarnScaled => {
-                let block_x = (rotary_dim / 2).next_power_of_two().clamp(32, 128);
-                spark_runtime::kernel_args::KernelLaunch::new(
-                    ctx.gpu,
-                    self.rope_strided_yarn_scaled_k,
-                )
-                .grid([nq + nkv, num_tokens as u32, 1])
-                .block([block_x, 1, 1])
-                .arg_ptr(qkv)
-                .arg_ptr(metadata.positions)
-                .arg_u32(num_tokens as u32)
-                .arg_u32(qkv_row_stride_elems)
-                .arg_u32(k_offset_bf16)
-                .arg_u32(nq)
-                .arg_u32(nkv)
-                .arg_u32(hd)
-                .arg_u32(rotary_dim)
-                .arg_ptr(self.qwen4_yarn_inv_freq)
-                .arg_f32(rope_theta)
-                .arg_f32(self.qwen4_yarn_attention_factor)
-                .launch(stream)?;
-            }
-            Qwen4BatchedDenseRopeRoute::MropeYarnMultiSeq => {
-                let batch_k = mrope_batch_k.expect("mrope kernels loaded for MropeYarnMultiSeq");
-                let yarn = self
-                    .yarn
-                    .expect("yarn params present for MropeYarnMultiSeq");
-                ops::rope_mrope_interleaved_yarn_multi_seq(
-                    ctx.gpu,
-                    batch_k.mrope_yarn_multi_seq,
-                    qkv,
-                    metadata.positions,
-                    metadata.positions_h,
-                    metadata.positions_w,
-                    num_tokens as u32,
-                    qkv_row_stride_elems,
-                    k_offset_bf16,
-                    nq,
-                    nkv,
-                    hd,
-                    rotary_dim,
-                    rope_theta,
-                    yarn.factor,
-                    yarn.correction_low,
-                    yarn.correction_high,
-                    yarn.attention_factor,
-                    stream,
-                )?;
-            }
-            Qwen4BatchedDenseRopeRoute::MropeMultiSeq => {
-                let batch_k = mrope_batch_k.expect("mrope kernels loaded for MropeMultiSeq");
-                ops::rope_mrope_interleaved_multi_seq(
-                    ctx.gpu,
-                    batch_k.mrope_multi_seq,
-                    qkv,
-                    metadata.positions,
-                    metadata.positions_h,
-                    metadata.positions_w,
-                    num_tokens as u32,
-                    qkv_row_stride_elems,
-                    k_offset_bf16,
-                    nq,
-                    nkv,
-                    hd,
-                    rotary_dim,
-                    rope_theta,
-                    stream,
-                )?;
-            }
-            Qwen4BatchedDenseRopeRoute::StridedB3 => {
-                ops::rope_strided_b3(
-                    ctx.gpu,
-                    self.rope_strided_b3_k,
-                    qkv,
-                    metadata.positions,
-                    num_tokens as u32,
-                    qkv_row_stride_elems,
-                    k_offset_bf16,
-                    nq,
-                    nkv,
-                    hd,
-                    rotary_dim,
-                    rope_theta,
-                    stream,
-                )?;
+        if rope_theta != 0.0 {
+            match rope_route {
+                Qwen4BatchedDenseRopeRoute::YarnScaled => {
+                    let block_x = (rotary_dim / 2).next_power_of_two().clamp(32, 128);
+                    spark_runtime::kernel_args::KernelLaunch::new(
+                        ctx.gpu,
+                        self.rope_strided_yarn_scaled_k,
+                    )
+                    .grid([nq + nkv, num_tokens as u32, 1])
+                    .block([block_x, 1, 1])
+                    .arg_ptr(qkv)
+                    .arg_ptr(metadata.positions)
+                    .arg_u32(num_tokens as u32)
+                    .arg_u32(qkv_row_stride_elems)
+                    .arg_u32(k_offset_bf16)
+                    .arg_u32(nq)
+                    .arg_u32(nkv)
+                    .arg_u32(hd)
+                    .arg_u32(rotary_dim)
+                    .arg_ptr(self.qwen4_yarn_inv_freq)
+                    .arg_f32(rope_theta)
+                    .arg_f32(self.qwen4_yarn_attention_factor)
+                    .launch(stream)?;
+                }
+                Qwen4BatchedDenseRopeRoute::MropeYarnMultiSeq => {
+                    let batch_k =
+                        mrope_batch_k.expect("mrope kernels loaded for MropeYarnMultiSeq");
+                    let yarn = self
+                        .yarn
+                        .expect("yarn params present for MropeYarnMultiSeq");
+                    ops::rope_mrope_interleaved_yarn_multi_seq(
+                        ctx.gpu,
+                        batch_k.mrope_yarn_multi_seq,
+                        qkv,
+                        metadata.positions,
+                        metadata.positions_h,
+                        metadata.positions_w,
+                        num_tokens as u32,
+                        qkv_row_stride_elems,
+                        k_offset_bf16,
+                        nq,
+                        nkv,
+                        hd,
+                        rotary_dim,
+                        rope_theta,
+                        yarn.factor,
+                        yarn.correction_low,
+                        yarn.correction_high,
+                        yarn.attention_factor,
+                        stream,
+                    )?;
+                }
+                Qwen4BatchedDenseRopeRoute::MropeMultiSeq => {
+                    let batch_k = mrope_batch_k.expect("mrope kernels loaded for MropeMultiSeq");
+                    ops::rope_mrope_interleaved_multi_seq(
+                        ctx.gpu,
+                        batch_k.mrope_multi_seq,
+                        qkv,
+                        metadata.positions,
+                        metadata.positions_h,
+                        metadata.positions_w,
+                        num_tokens as u32,
+                        qkv_row_stride_elems,
+                        k_offset_bf16,
+                        nq,
+                        nkv,
+                        hd,
+                        rotary_dim,
+                        rope_theta,
+                        stream,
+                    )?;
+                }
+                Qwen4BatchedDenseRopeRoute::StridedB3 => {
+                    ops::rope_strided_b3(
+                        ctx.gpu,
+                        self.rope_strided_b3_k,
+                        qkv,
+                        metadata.positions,
+                        num_tokens as u32,
+                        qkv_row_stride_elems,
+                        k_offset_bf16,
+                        nq,
+                        nkv,
+                        hd,
+                        rotary_dim,
+                        rope_theta,
+                        stream,
+                    )?;
+                }
             }
         }
 

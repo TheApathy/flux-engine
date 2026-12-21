@@ -80,8 +80,9 @@ pub(super) fn process_seq_sparse_row(
             >= a.max_output_tokens
                 .saturating_sub(super::confidence::min_answer_runway(a.max_output_tokens))
     {
-        a.force_end_thinking = true;
+        super::think_budget_nudge::arm_budget_close(a, a.thinking_tokens, 0);
     }
+    super::think_budget_nudge::ensure_channel_close_armed(a);
     let close_allowed_now = super::think_budget_nudge::close_allowed(a)
         || (a.inside_thinking
             && super::confidence::should_inject_think_end(
@@ -92,8 +93,13 @@ pub(super) fn process_seq_sparse_row(
     let runway_nudge_forced = a
         .budget_nudge
         .as_ref()
-        .filter(|_| {
-            close_allowed_now && a.output_tokens.len().saturating_add(1) < a.max_output_tokens
+        .filter(|n| {
+            close_allowed_now
+                && if n.closes_thinking() {
+                    a.output_tokens.len() < a.max_output_tokens
+                } else {
+                    a.output_tokens.len().saturating_add(1) < a.max_output_tokens
+                }
         })
         .and_then(|n| n.pending_token());
     let forced = super::think_budget_nudge::forced_token(a)

@@ -50,6 +50,10 @@ pub struct ModelHost {
     /// is a caller that can forget: the first one did, which silently disabled
     /// restore-on-failure. The host always knows what it is running.
     args: parking_lot::RwLock<Option<crate::cli::ServeArgs>>,
+    /// The process-level boot argv (bind, port, auth, dump, cache-dir, no-tui).
+    /// Retained even when the server starts in 0 GiB idle mode (`args == None`)
+    /// so offload-to-idle and switch re-execs preserve every process flag.
+    boot_args: parking_lot::RwLock<Option<crate::cli::ServeArgs>>,
     /// Held for the duration of a swap.
     ///
     /// Without it, N concurrent requests naming an absent model each start
@@ -120,6 +124,7 @@ impl ModelHost {
             gpu: parking_lot::Mutex::new(None),
             oom_watchdog: parking_lot::Mutex::new(None),
             args: parking_lot::RwLock::new(None),
+            boot_args: parking_lot::RwLock::new(None),
             swapping: parking_lot::Mutex::new(()),
             runtime: parking_lot::RwLock::new(tokio::runtime::Handle::try_current().ok()),
             bound: parking_lot::RwLock::new(None),
@@ -273,6 +278,21 @@ impl ModelHost {
 
     pub fn args(&self) -> Option<crate::cli::ServeArgs> {
         self.args.read().clone()
+    }
+
+    /// Record the boot-time serve arguments so process-scoped flags survive
+    /// idle mode (`args() == None`) across offload/switch re-execs.
+    pub fn set_boot_args(&self, args: crate::cli::ServeArgs) {
+        *self.boot_args.write() = Some(args);
+    }
+
+    pub fn boot_args(&self) -> Option<crate::cli::ServeArgs> {
+        self.boot_args.read().clone()
+    }
+
+    /// Live model args when loaded, falling back to boot-time process args when idle.
+    pub fn effective_process_args(&self) -> Option<crate::cli::ServeArgs> {
+        self.args().or_else(|| self.boot_args())
     }
 
     /// Serialise swaps. The caller re-checks what is loaded AFTER acquiring:

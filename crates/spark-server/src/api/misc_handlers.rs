@@ -520,6 +520,7 @@ mod tokenize_template_tests {
             enable_thinking: Some(true),
             thinking_budget: None,
             preserve_thinking: Some(false),
+            reasoning_effort: None,
         };
         assert_eq!(
             tokenize_template_options(&silent, false, false, Some(&server_default), Some(true)),

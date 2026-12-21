@@ -22,7 +22,9 @@ use std::sync::Arc;
 use atlas_core::config::parse_config;
 use spark_model::layers::deepseek_v41_attn::core::{Dsv41SparseCore, HEAD_DIM, REPLAY_ROWS};
 use spark_model::layers::deepseek_v41_attn::index::INDEX_TOPK;
-use spark_model::weight_loader::deepseek_v41::attn_block::{AttnCore, CoreArgs, window_positions};
+use spark_model::weight_loader::deepseek_v41::attn_block::{
+    AttnCore, CoreArgs, RING, window_positions,
+};
 use spark_model::weight_loader::deepseek_v41::forward::{PassHook, PassKind};
 use spark_model::weight_loader::deepseek_v41::ops::{Dsv41Kernels, Ops, RopeSpec, bytemuck_i32};
 use spark_runtime::cuda_backend::AtlasCudaBackend;
@@ -173,6 +175,7 @@ fn run_encoder(
                 qr: li.qr.offset(s * 1280 * 2),
                 q: li.q.offset(s * QROW),
                 ring: li.ring,
+                ring_len: RING,
                 wpos: wpos_d,
                 win_lo: 0,
                 sink: li.sink,
@@ -343,6 +346,7 @@ fn main() -> Result<()> {
             qr: li.qr.offset(CHUNK * 1280 * 2),
             q: li.q.offset(CHUNK * QROW),
             ring: li.ring,
+            ring_len: RING,
             wpos: wpos_d,
             win_lo: 0,
             sink: li.sink,
@@ -442,6 +446,7 @@ fn main() -> Result<()> {
                 qr,
                 q: dev.up(&q)?,
                 ring: dev.up(&cap.tap(l, "ring", 0)?)?,
+                ring_len: RING,
                 wpos: wpos_d,
                 win_lo,
                 sink: dev.up(&cap.tap(l, "attn_sink", 0)?)?,
@@ -503,6 +508,7 @@ fn main() -> Result<()> {
                         qr: li.qr.offset(p * 1280 * 2),
                         q: li.q.offset(p * QROW),
                         ring: li.ring,
+                        ring_len: RING,
                         wpos: wpos_d,
                         win_lo: 0,
                         sink: li.sink,
@@ -605,6 +611,7 @@ fn main() -> Result<()> {
                     qr: qrb,
                     q: qb,
                     ring: li.ring,
+                    ring_len: RING,
                     wpos: wpos_d,
                     win_lo: 0,
                     sink: li.sink,

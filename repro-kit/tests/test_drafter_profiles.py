@@ -39,6 +39,7 @@ LEGACY_COMPANION_TARGETS = {
     "qwen3.6-35b-a3b",
     "qwen3.5-35b-a3b",
     "glm5.3-flash",
+    "muse-glimmer-1.5-30b",
 }
 
 

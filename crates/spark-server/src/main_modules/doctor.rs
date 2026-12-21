@@ -20,6 +20,23 @@ use crate::main_modules::auto_profile::{
 const BYTES_PER_KIB: u64 = 1024;
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_GB: f64 = 1_000_000_000.0;
+const NVIDIA_PARAMS_PATH: &str = "/proc/driver/nvidia/params";
+
+/// NVIDIA driver P2P and Resizable BAR override keys inspected in `/proc/driver/nvidia/params`.
+pub(crate) const NVIDIA_P2P_PARAM_KEYS: &[&str] = &[
+    "ForceP2P",
+    "RMForceP2PType",
+    "RMPcieP2PType",
+    "GrdmaPciTopoCheckOverride",
+    "EnableResizableBar",
+];
+
+const NVIDIA_P2P_OVERRIDE_KEYS: &[&str] = &[
+    "ForceP2P",
+    "RMForceP2PType",
+    "RMPcieP2PType",
+    "GrdmaPciTopoCheckOverride",
+];
 
 /// CLI arguments for `spark doctor`.
 #[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
@@ -71,6 +88,46 @@ pub(crate) struct GpuReport {
     pub nvcc_version: Option<String>,
 }
 
+/// Per-GPU PCIe link generation and lane width parsed from `nvidia-smi`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PcieLinkInfo {
+    pub gpu_index: usize,
+    pub link_gen_current: Option<u32>,
+    pub link_gen_max: Option<u32>,
+    pub link_width_current: Option<u32>,
+    pub link_width_max: Option<u32>,
+    pub is_uma_or_na: bool,
+}
+
+/// Parsed P2P and Resizable BAR override settings from `/proc/driver/nvidia/params`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct NvidiaP2pParams {
+    pub params_readable: bool,
+    pub registry_dwords: Option<String>,
+    pub configured_keys: BTreeMap<String, String>,
+    pub p2p_override_configured: bool,
+}
+
+impl NvidiaP2pParams {
+    fn unreadable() -> Self {
+        Self {
+            params_readable: false,
+            registry_dwords: None,
+            configured_keys: BTreeMap::new(),
+            p2p_override_configured: false,
+        }
+    }
+}
+
+/// PCIe link health and NVIDIA P2P override audit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PcieP2pHealth {
+    pub is_uma_single_node: bool,
+    pub links: Vec<PcieLinkInfo>,
+    pub p2p_params: NvidiaP2pParams,
+    pub summary: String,
+}
+
 /// Auto-profile (`ATLAS_AUTO_PROFILE`) diagnostic status.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct AutoProfileStatus {
@@ -116,6 +173,7 @@ pub(crate) struct DoctorReport {
     pub system: SystemInfo,
     pub memory: Option<MemInfo>,
     pub gpu: GpuReport,
+    pub pcie_p2p: PcieP2pHealth,
     pub auto_profile: AutoProfileStatus,
     pub model: Option<ModelInspection>,
 }
@@ -149,6 +207,7 @@ fn collect_report(model_path: Option<&Path>) -> Result<DoctorReport> {
         .and_then(|contents| parse_meminfo(&contents));
 
     let gpu = probe_gpu();
+    let pcie_p2p = probe_pcie_p2p(&gpu.gpus);
 
     let model = match model_path {
         Some(path) => Some(inspect_model_dir(path)?),
@@ -168,6 +227,7 @@ fn collect_report(model_path: Option<&Path>) -> Result<DoctorReport> {
         system,
         memory,
         gpu,
+        pcie_p2p,
         auto_profile,
         model,
     })
@@ -288,11 +348,185 @@ pub(crate) fn parse_nvidia_smi_csv(stdout: &str) -> Vec<GpuDevice> {
 
 fn clean_smi_field(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("[N/A]") || trimmed == "N/A" {
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("[N/A]")
+        || trimmed.eq_ignore_ascii_case("[Not Supported]")
+        || trimmed == "N/A"
+    {
         None
     } else {
         Some(trimmed.to_owned())
     }
+}
+
+/// Probe per-GPU PCIe link health via `nvidia-smi` and P2P driver overrides via
+/// `/proc/driver/nvidia/params`, degrading gracefully on UMA/integrated or CPU-only hosts.
+fn probe_pcie_p2p(gpus: &[GpuDevice]) -> PcieP2pHealth {
+    let links = Command::new("nvidia-smi")
+        .args([
+            "--query-gpu=index,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max",
+            "--format=csv,noheader,nounits",
+        ])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| parse_pcie_csv(&String::from_utf8_lossy(&out.stdout)))
+        .unwrap_or_default();
+
+    let p2p_params = match fs::read_to_string(NVIDIA_PARAMS_PATH) {
+        Ok(contents) => parse_nvidia_p2p_params(&contents),
+        Err(_) => NvidiaP2pParams::unreadable(),
+    };
+
+    build_pcie_p2p_health(gpus, links, p2p_params)
+}
+
+/// Assemble a [`PcieP2pHealth`] summary from probed GPUs, PCIe links, and driver params.
+#[must_use]
+pub(crate) fn build_pcie_p2p_health(
+    gpus: &[GpuDevice],
+    links: Vec<PcieLinkInfo>,
+    p2p_params: NvidiaP2pParams,
+) -> PcieP2pHealth {
+    let is_uma_single_node = (gpus.len() == 1
+        && (gpus[0].memory_total_mib.is_none() || links.first().is_some_and(|l| l.is_uma_or_na)))
+        || (gpus.is_empty() && links.len() == 1 && links[0].is_uma_or_na);
+
+    let summary = if is_uma_single_node {
+        "UMA single-node (N/A)".to_owned()
+    } else if gpus.is_empty() && links.is_empty() {
+        "no GPUs detected".to_owned()
+    } else if p2p_params.p2p_override_configured {
+        "P2P override configured".to_owned()
+    } else if !p2p_params.params_readable {
+        format!("P2P params unavailable ({NVIDIA_PARAMS_PATH} not readable)")
+    } else if gpus.len() > 1 || links.len() > 1 {
+        "P2P override not configured (recommended on multi-GPU PCIe hosts)".to_owned()
+    } else {
+        "P2P override not configured (single discrete GPU)".to_owned()
+    };
+
+    PcieP2pHealth {
+        is_uma_single_node,
+        links,
+        p2p_params,
+        summary,
+    }
+}
+
+/// Parse CSV lines from
+/// `nvidia-smi --query-gpu=index,pcie.link.gen.current,pcie.link.gen.max,pcie.link.width.current,pcie.link.width.max --format=csv,noheader,nounits`.
+#[must_use]
+pub(crate) fn parse_pcie_csv(stdout: &str) -> Vec<PcieLinkInfo> {
+    let mut links = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+        if cols.len() < 5 {
+            continue;
+        }
+        let Ok(gpu_index) = cols[0].parse::<usize>() else {
+            continue;
+        };
+        let link_gen_current = clean_smi_field(cols[1]).and_then(|s| s.parse::<u32>().ok());
+        let link_gen_max = clean_smi_field(cols[2]).and_then(|s| s.parse::<u32>().ok());
+        let link_width_current = clean_smi_field(cols[3]).and_then(|s| s.parse::<u32>().ok());
+        let link_width_max = clean_smi_field(cols[4]).and_then(|s| s.parse::<u32>().ok());
+        let is_uma_or_na = link_gen_current.is_none()
+            && link_gen_max.is_none()
+            && link_width_current.is_none()
+            && link_width_max.is_none();
+
+        links.push(PcieLinkInfo {
+            gpu_index,
+            link_gen_current,
+            link_gen_max,
+            link_width_current,
+            link_width_max,
+            is_uma_or_na,
+        });
+    }
+    links
+}
+
+/// Parse `/proc/driver/nvidia/params` for `NVreg_RegistryDwords` P2P override keys
+/// (`ForceP2P`, `RMForceP2PType`, `RMPcieP2PType`, `GrdmaPciTopoCheckOverride`,
+/// `EnableResizableBar`).
+#[must_use]
+pub(crate) fn parse_nvidia_p2p_params(contents: &str) -> NvidiaP2pParams {
+    let mut registry_dwords: Option<String> = None;
+    let mut configured_keys = BTreeMap::new();
+
+    for line in contents.lines() {
+        let Some((raw_key, raw_val)) = line.split_once(':') else {
+            continue;
+        };
+        let key = raw_key.trim();
+        let stripped_key = key.strip_prefix("NVreg_").unwrap_or(key);
+        let val = trim_param_quotes(raw_val);
+
+        if stripped_key.eq_ignore_ascii_case("RegistryDwords")
+            || stripped_key.eq_ignore_ascii_case("RegistryDwordsPerDevice")
+        {
+            if val.is_empty() {
+                continue;
+            }
+            if stripped_key.eq_ignore_ascii_case("RegistryDwords") {
+                registry_dwords = Some(val.to_owned());
+            }
+            for token in val.split([';', ',', ' ', '\t']) {
+                let token = token.trim();
+                let Some((dword_key, dword_val)) = token.split_once('=') else {
+                    continue;
+                };
+                let dword_val = trim_param_quotes(dword_val);
+                if let Some(canonical) = match_p2p_param_key(dword_key.trim())
+                    && is_truthy_param_value(dword_val)
+                {
+                    configured_keys.insert(canonical.to_owned(), dword_val.to_owned());
+                }
+            }
+        } else if let Some(canonical) = match_p2p_param_key(stripped_key)
+            && is_truthy_param_value(val)
+        {
+            configured_keys.insert(canonical.to_owned(), val.to_owned());
+        }
+    }
+
+    let p2p_override_configured = NVIDIA_P2P_OVERRIDE_KEYS
+        .iter()
+        .any(|&key| configured_keys.contains_key(key));
+
+    NvidiaP2pParams {
+        params_readable: true,
+        registry_dwords,
+        configured_keys,
+        p2p_override_configured,
+    }
+}
+
+fn trim_param_quotes(raw: &str) -> &str {
+    raw.trim().trim_matches('"').trim_matches('\'').trim()
+}
+
+fn match_p2p_param_key(key: &str) -> Option<&'static str> {
+    NVIDIA_P2P_PARAM_KEYS
+        .iter()
+        .copied()
+        .find(|candidate| candidate.eq_ignore_ascii_case(key))
+}
+
+fn is_truthy_param_value(val: &str) -> bool {
+    let trimmed = val.trim();
+    !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("0")
+        && !trimmed.eq_ignore_ascii_case("0x0")
+        && !trimmed.eq_ignore_ascii_case("false")
+        && !trimmed.eq_ignore_ascii_case("off")
+        && !trimmed.eq_ignore_ascii_case("no")
 }
 
 fn parse_compute_cap(raw: &str) -> Option<(u32, u32)> {
@@ -537,6 +771,51 @@ pub(crate) fn format_human_report(report: &DoctorReport) -> String {
         }
     }
 
+    if report.pcie_p2p.is_uma_single_node {
+        let _ = writeln!(out, "PCIe & P2P:   {}", report.pcie_p2p.summary);
+    } else {
+        let keys_suffix = if report.pcie_p2p.p2p_params.configured_keys.is_empty() {
+            String::new()
+        } else {
+            let pairs: Vec<String> = report
+                .pcie_p2p
+                .p2p_params
+                .configured_keys
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            format!(" ({})", pairs.join(", "))
+        };
+        let _ = writeln!(
+            out,
+            "PCIe & P2P:   {}{keys_suffix}",
+            report.pcie_p2p.summary
+        );
+        for link in &report.pcie_p2p.links {
+            if link.is_uma_or_na {
+                let _ = writeln!(out, "  PCIe [{}]:  UMA/integrated (N/A)", link.gpu_index);
+            } else {
+                let gen_cur = link
+                    .link_gen_current
+                    .map_or_else(|| "?".to_owned(), |v| v.to_string());
+                let gen_max = link
+                    .link_gen_max
+                    .map_or_else(|| "?".to_owned(), |v| v.to_string());
+                let width_cur = link
+                    .link_width_current
+                    .map_or_else(|| "?".to_owned(), |v| v.to_string());
+                let width_max = link
+                    .link_width_max
+                    .map_or_else(|| "?".to_owned(), |v| v.to_string());
+                let _ = writeln!(
+                    out,
+                    "  PCIe [{}]:  Gen{gen_cur} x{width_cur} (max Gen{gen_max} x{width_max})",
+                    link.gpu_index
+                );
+            }
+        }
+    }
+
     match (report.auto_profile.enabled, &report.auto_profile.error) {
         (Some(true), _) => {
             let source = report
@@ -730,7 +1009,132 @@ Cuda compilation tools, release 13.0, V13.0.48
     }
 
     #[test]
+    fn parse_pcie_csv_handles_discrete_gen5_and_uma_na() {
+        let discrete = "\
+0, 5, 5, 16, 16
+1, 5, 5, 16, 16
+2, 4, 5, 8, 16
+";
+        let links = parse_pcie_csv(discrete);
+        assert_eq!(links.len(), 3);
+        assert_eq!(
+            links[0],
+            PcieLinkInfo {
+                gpu_index: 0,
+                link_gen_current: Some(5),
+                link_gen_max: Some(5),
+                link_width_current: Some(16),
+                link_width_max: Some(16),
+                is_uma_or_na: false,
+            }
+        );
+        assert_eq!(links[2].link_gen_current, Some(4));
+        assert_eq!(links[2].link_gen_max, Some(5));
+        assert_eq!(links[2].link_width_current, Some(8));
+        assert_eq!(links[2].link_width_max, Some(16));
+        assert!(!links[2].is_uma_or_na);
+
+        let uma = "\
+0, [N/A], [N/A], [N/A], [N/A]
+1, [Not Supported], [Not Supported], N/A, N/A
+";
+        let uma_links = parse_pcie_csv(uma);
+        assert_eq!(uma_links.len(), 2);
+        assert_eq!(
+            uma_links[0],
+            PcieLinkInfo {
+                gpu_index: 0,
+                link_gen_current: None,
+                link_gen_max: None,
+                link_width_current: None,
+                link_width_max: None,
+                is_uma_or_na: true,
+            }
+        );
+        assert!(uma_links[1].is_uma_or_na);
+    }
+
+    #[test]
+    fn parse_nvidia_p2p_params_configured_missing_and_partial() {
+        let configured = "\
+EnableResizableBar: 1
+RegistryDwords: \"ForceP2P=1;RMForceP2PType=1;RMPcieP2PType=1;GrdmaPciTopoCheckOverride=1\"
+RegistryDwordsPerDevice: \"\"
+";
+        let parsed_full = parse_nvidia_p2p_params(configured);
+        assert!(parsed_full.params_readable);
+        assert!(parsed_full.p2p_override_configured);
+        assert_eq!(
+            parsed_full.registry_dwords.as_deref(),
+            Some("ForceP2P=1;RMForceP2PType=1;RMPcieP2PType=1;GrdmaPciTopoCheckOverride=1")
+        );
+        assert_eq!(parsed_full.configured_keys.len(), 5);
+        assert_eq!(
+            parsed_full
+                .configured_keys
+                .get("ForceP2P")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            parsed_full
+                .configured_keys
+                .get("EnableResizableBar")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let missing = "\
+EnableResizableBar: 0
+RegistryDwords: \"\"
+RegistryDwordsPerDevice: \"\"
+";
+        let parsed_missing = parse_nvidia_p2p_params(missing);
+        assert!(parsed_missing.params_readable);
+        assert!(!parsed_missing.p2p_override_configured);
+        assert!(parsed_missing.registry_dwords.is_none());
+        assert!(parsed_missing.configured_keys.is_empty());
+
+        let partial_rebar_only = "\
+EnableResizableBar: 1
+RegistryDwords: \"\"
+";
+        let parsed_rebar = parse_nvidia_p2p_params(partial_rebar_only);
+        assert!(parsed_rebar.params_readable);
+        assert!(!parsed_rebar.p2p_override_configured);
+        assert_eq!(parsed_rebar.configured_keys.len(), 1);
+        assert_eq!(
+            parsed_rebar
+                .configured_keys
+                .get("EnableResizableBar")
+                .map(String::as_str),
+            Some("1")
+        );
+
+        let partial_single_p2p = "\
+NVreg_RegistryDwords: \"GrdmaPciTopoCheckOverride=1;ForceP2P=0\"
+";
+        let parsed_single = parse_nvidia_p2p_params(partial_single_p2p);
+        assert!(parsed_single.params_readable);
+        assert!(parsed_single.p2p_override_configured);
+        assert_eq!(parsed_single.configured_keys.len(), 1);
+        assert_eq!(
+            parsed_single
+                .configured_keys
+                .get("GrdmaPciTopoCheckOverride")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
+
+    #[test]
     fn json_and_human_report_formatting_round_trips() {
+        let gpus = parse_nvidia_smi_csv("0, NVIDIA GB10, 12.1, [N/A], 575.51");
+        let pcie_p2p = build_pcie_p2p_health(
+            &gpus,
+            parse_pcie_csv("0, [N/A], [N/A], [N/A], [N/A]"),
+            parse_nvidia_p2p_params("EnableResizableBar: 0\nRegistryDwords: \"\"\n"),
+        );
         let report = DoctorReport {
             system: SystemInfo {
                 os: "linux".to_owned(),
@@ -741,9 +1145,10 @@ Cuda compilation tools, release 13.0, V13.0.48
             memory: parse_meminfo("MemTotal: 134217728 kB\nMemAvailable: 100663296 kB\n"),
             gpu: GpuReport {
                 nvidia_smi_available: true,
-                gpus: parse_nvidia_smi_csv("0, NVIDIA GB10, 12.1, [N/A], 575.51"),
+                gpus,
                 nvcc_version: Some("13.0".to_owned()),
             },
+            pcie_p2p,
             auto_profile: evaluate_auto_profile_status(None, 121, Some("qwen3_next")),
             model: None,
         };
@@ -752,6 +1157,8 @@ Cuda compilation tools, release 13.0, V13.0.48
         let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON output");
         assert_eq!(parsed["system"]["arch"], "aarch64");
         assert_eq!(parsed["gpu"]["gpus"][0]["sm_arch"], 121);
+        assert_eq!(parsed["pcie_p2p"]["is_uma_single_node"], true);
+        assert_eq!(parsed["pcie_p2p"]["summary"], "UMA single-node (N/A)");
         assert_eq!(parsed["auto_profile"]["enabled"], true);
         assert_eq!(parsed["auto_profile"]["matched_profile"], "qwen4_blackwell");
 
@@ -759,7 +1166,47 @@ Cuda compilation tools, release 13.0, V13.0.48
         assert!(human.contains("Flux Doctor (v0.10.0)"));
         assert!(human.contains("NVIDIA GB10"));
         assert!(human.contains("SM 121"));
+        assert!(human.contains("PCIe & P2P:   UMA single-node (N/A)"));
         assert!(human.contains("qwen4_blackwell"));
+    }
+
+    #[test]
+    fn pcie_p2p_health_formats_multi_gpu_gen5_with_overrides() {
+        let gpus = parse_nvidia_smi_csv(
+            "0, NVIDIA RTX PRO 6000, 12.0, 97887, 575.51\n1, NVIDIA RTX PRO 6000, 12.0, 97887, 575.51\n",
+        );
+        let links = parse_pcie_csv("0, 5, 5, 16, 16\n1, 5, 5, 16, 16\n");
+        let params = parse_nvidia_p2p_params(
+            "EnableResizableBar: 1\nRegistryDwords: \"ForceP2P=1;RMForceP2PType=1\"\n",
+        );
+        let pcie_p2p = build_pcie_p2p_health(&gpus, links, params);
+        assert!(!pcie_p2p.is_uma_single_node);
+        assert_eq!(pcie_p2p.summary, "P2P override configured");
+
+        let report = DoctorReport {
+            system: SystemInfo {
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                cpu_count: Some(64),
+                flux_version: "0.10.0".to_owned(),
+            },
+            memory: None,
+            gpu: GpuReport {
+                nvidia_smi_available: true,
+                gpus,
+                nvcc_version: Some("13.0".to_owned()),
+            },
+            pcie_p2p,
+            auto_profile: evaluate_auto_profile_status(None, 120, None),
+            model: None,
+        };
+
+        let human = format_human_report(&report);
+        assert!(human.contains(
+            "PCIe & P2P:   P2P override configured (EnableResizableBar=1, ForceP2P=1, RMForceP2PType=1)"
+        ));
+        assert!(human.contains("PCIe [0]:  Gen5 x16 (max Gen5 x16)"));
+        assert!(human.contains("PCIe [1]:  Gen5 x16 (max Gen5 x16)"));
     }
 
     #[test]

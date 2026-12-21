@@ -197,6 +197,8 @@ impl UpstreamMxfp4OracleMoe {
             .map(|e| e.to_string())
             .collect::<Vec<_>>()
             .join(",");
+        let hf_repo = std::env::var("ATLAS_DSV41_KL_HF_REPO")
+            .unwrap_or_else(|_| "deepseek-ai/DeepSeek-V4.1-Flash".to_owned());
         let py = format!(
             r#"
 import concurrent.futures, json, os, struct, time, urllib.request
@@ -205,7 +207,7 @@ layer = {layer}
 fname = "{fname}"
 eids = [{eids_csv}]
 hdr_cache = os.path.join(cache_dir, f"hdr_{{layer:02d}}.json")
-url = f"https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/resolve/main/{{fname}}"
+url = f"https://huggingface.co/{hf_repo}/resolve/main/{{fname}}"
 
 def open_retry(u, rng, tries=12):
     for a in range(tries):
@@ -669,8 +671,15 @@ fn compute_kl_metrics(ref_u16: &[u16], cand_u16: &[u16], n_pos: usize) -> KlRepo
 }
 
 fn main() -> Result<()> {
-    let model_dir = Path::new("/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K");
-    let cache_dir = PathBuf::from("/tmp/dsv41_kl_oracle_cache");
+    let model_dir_buf = PathBuf::from(
+        std::env::var("ATLAS_DSV41_KL_MODEL_DIR")
+            .unwrap_or_else(|_| "/models/DeepSeek-V4.1-Flash-Next-DGX-Spark-512K".to_owned()),
+    );
+    let model_dir = model_dir_buf.as_path();
+    let cache_dir = PathBuf::from(
+        std::env::var("ATLAS_DSV41_KL_CACHE_DIR")
+            .unwrap_or_else(|_| "/tmp/dsv41_kl_oracle_cache".to_owned()),
+    );
     fs::create_dir_all(&cache_dir)?;
 
     let tokenizer = tokenizers::Tokenizer::from_file(model_dir.join("tokenizer.json"))
@@ -696,7 +705,9 @@ fn main() -> Result<()> {
     let backend = Arc::new(AtlasCudaBackend::new(0, &atlas_kernels::ptx_modules())?);
     let shared: SharedGpu = backend.clone();
     let mut loader = SafetensorsLoader::new();
-    loader.extra_skip = Some(Arc::new(skip_tensor_for_serving));
+    loader.extra_skip = Some(Arc::new(|name: &str| {
+        skip_tensor_for_serving(name) || name.contains(".ffn.experts.")
+    }));
     let store = loader.load(model_dir, backend.as_ref(), 0)?;
 
     // Phase 1: Obtain exact 40-layer unpruned upstream MXFP4 reference logits (cached on disk!)

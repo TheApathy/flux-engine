@@ -34,6 +34,7 @@ pub mod attn_block;
 pub mod cb3_arena;
 pub mod device_allocs;
 pub mod forward;
+pub mod fq15_moe;
 pub mod fq4_arena;
 pub mod fq4_moe;
 pub mod fwd;
@@ -54,6 +55,8 @@ pub mod ops;
 pub mod routing;
 pub mod seams;
 mod v4_dense_compat;
+
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use atlas_core::config::ModelConfig;
@@ -81,7 +84,28 @@ pub fn v41_key(prefix: &str, suffix: &str) -> String {
     }
 }
 
-/// Tensors the SERVING weight store must never load for DeepSeek-V4.1.
+/// Whether `name` belongs to the DeepSeek-V4.1 vision tower, aligner, or special image
+/// embedding rows (`~925.6 MiB` total in UMA).
+#[must_use]
+pub fn is_vision_tensor(name: &str) -> bool {
+    name.starts_with("vision.")
+        || name.starts_with("aligner.")
+        || matches!(name, "image_start" | "image_newline" | "image_end")
+}
+
+fn skip_tensor_for_serving_inner(
+    name: &str,
+    dspark_on: bool,
+    skip_vision: bool,
+    skip_mtp_experts: bool,
+) -> bool {
+    name.contains(".engram.embed.")
+        || (name.starts_with("mtp.") && !dspark_on)
+        || (skip_mtp_experts && is_mtp_routed_expert_tensor(name))
+        || (skip_vision && is_vision_tensor(name))
+}
+
+/// Tensors the SERVING weight store must never load at startup for DeepSeek-V4.1.
 ///
 /// - `layers.{1,14}.engram.embed.*`: two ~95 GB tables. They cannot fit next to the expert
 ///   arena on a 119.7 GB box and are row-gathered from NVMe by the engram lane. Uploading them
@@ -89,14 +113,74 @@ pub fn v41_key(prefix: &str, suffix: &str) -> String {
 /// - `mtp.*`: the three DSpark drafter blocks (~7.9 GB incl. 7.2 GB of FP4 experts), loaded ONLY
 ///   when `ATLAS_DSV41_DSPARK=1` (see `mtp::DsparkWeights`), so the drafter costs nothing when
 ///   speculation is off.
+/// - `vision.*` / `aligner.*` / `image_{start,newline,end}` (~925.6 MiB): skipped at startup by
+///   default (loaded lazily on the first multimodal image request in `V41ImageSplice`), unless
+///   `ATLAS_DSV41_VISION_EAGER=1` is set (or hard-disabled via `ATLAS_DSV41_SKIP_VISION=1`).
+#[must_use]
 pub fn skip_tensor_for_serving(name: &str) -> bool {
-    name.contains(".engram.embed.") || (name.starts_with("mtp.") && !dspark_enabled())
+    skip_tensor_for_serving_with_mtp_apex(name, false)
+}
+
+/// Serving weight-store skip predicate for DeepSeek-V4.1, additionally skipping native FP4
+/// `mtp.*.ffn.experts.*` tensors when `skip_mtp_experts` is set (`MTP-QTIP-APEX` active).
+#[must_use]
+pub fn skip_tensor_for_serving_with_mtp_apex(name: &str, skip_mtp_experts: bool) -> bool {
+    skip_tensor_for_serving_inner(
+        name,
+        dspark_enabled(),
+        skip_vision_enabled() || !vision_eager_enabled(),
+        skip_mtp_experts,
+    )
+}
+
+/// Whether `name` is a native FP4 routed expert tensor under `mtp.{0,1,2}.ffn.experts.*`.
+///
+/// Excludes `mtp.*.ffn.shared_experts.*`, router weights/biases, attention, and backbone experts.
+#[must_use]
+pub fn is_mtp_routed_expert_tensor(name: &str) -> bool {
+    name.starts_with("mtp.") && name.contains(".ffn.experts.")
+}
+
+/// `ATLAS_DSV41_MTP_QTIP_APEX=0`: disable the pre-packed `MTP-QTIP-APEX` drafter pack even when
+/// `<model_dir>/fq15-k384/mtp/manifest.json` is present.
+pub const MTP_QTIP_APEX_ENV: &str = "ATLAS_DSV41_MTP_QTIP_APEX";
+
+/// Directory holding pre-packed `MTP-QTIP-APEX` DSpark routed experts (`<model_dir>/fq15-k384/mtp`).
+#[must_use]
+pub fn mtp_qtip_apex_dir(model_dir: &Path) -> PathBuf {
+    model_dir.join(fq15_moe::FQ15_PACK_SUBDIR).join("mtp")
+}
+
+fn has_mtp_qtip_apex_with_env(model_dir: &Path, env_val: Option<&str>) -> bool {
+    env_val != Some("0") && mtp_qtip_apex_dir(model_dir).join("manifest.json").is_file()
+}
+
+/// Whether a pre-packed `MTP-QTIP-APEX` pack exists under `model_dir` and is not disabled via
+/// `ATLAS_DSV41_MTP_QTIP_APEX=0`.
+#[must_use]
+pub fn has_mtp_qtip_apex(model_dir: &Path) -> bool {
+    has_mtp_qtip_apex_with_env(model_dir, std::env::var(MTP_QTIP_APEX_ENV).ok().as_deref())
 }
 
 /// `ATLAS_DSV41_DSPARK=1`: load the DSpark drafter (speculation stays OFF by default until its
 /// end-to-end gate passes).
 pub fn dspark_enabled() -> bool {
     std::env::var("ATLAS_DSV41_DSPARK").as_deref() == Ok("1")
+}
+
+/// `ATLAS_DSV41_SKIP_VISION=1`: hard-disable the V4.1 vision tower (even lazy loading).
+pub fn skip_vision_enabled() -> bool {
+    std::env::var("ATLAS_DSV41_SKIP_VISION").as_deref() == Ok("1")
+}
+
+/// `ATLAS_DSV41_VISION_EAGER=1`: preload `vision.*`, `aligner.*`, and `image_{start,newline,end}`
+/// into UMA at startup instead of loading them lazily on the first multimodal image request.
+pub const VISION_EAGER_ENV: &str = "ATLAS_DSV41_VISION_EAGER";
+
+/// Whether eager startup loading of the vision tower is explicitly requested.
+#[must_use]
+pub fn vision_eager_enabled() -> bool {
+    std::env::var(VISION_EAGER_ENV).as_deref() == Ok("1")
 }
 
 /// DeepSeek-V4.1-Flash-Next weight loader.
@@ -334,5 +418,114 @@ mod tests {
             !message.contains("cannot yet make the pack resident"),
             "the message is stale: residency landed. {message}"
         );
+    }
+
+    #[test]
+    fn mtp_qtip_apex_dir_and_manifest_detection() {
+        let base = Path::new("/tmp/dsv41-model");
+        assert_eq!(
+            mtp_qtip_apex_dir(base),
+            PathBuf::from("/tmp/dsv41-model/fq15-k384/mtp")
+        );
+
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos();
+        let tmp = std::env::temp_dir().join(format!(
+            "atlas_dsv41_mtp_apex_test_{}_{}",
+            std::process::id(),
+            uniq
+        ));
+        let mtp_dir = mtp_qtip_apex_dir(&tmp);
+        std::fs::create_dir_all(&mtp_dir).expect("create temp mtp dir");
+        assert!(!has_mtp_qtip_apex_with_env(&tmp, None));
+
+        std::fs::write(mtp_dir.join("manifest.json"), "{}").expect("write manifest");
+        assert!(has_mtp_qtip_apex_with_env(&tmp, None));
+        assert!(has_mtp_qtip_apex_with_env(&tmp, Some("1")));
+        assert!(!has_mtp_qtip_apex_with_env(&tmp, Some("0")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn skip_tensor_for_serving_with_mtp_apex_skips_only_mtp_routed_experts() {
+        for routed in [
+            "mtp.0.ffn.experts.0.w1.weight",
+            "mtp.0.ffn.experts.0.w1.scale",
+            "mtp.1.ffn.experts.63.w2.weight",
+            "mtp.2.ffn.experts.127.w3.scale",
+        ] {
+            assert!(is_mtp_routed_expert_tensor(routed), "{routed}");
+            assert!(
+                skip_tensor_for_serving_with_mtp_apex(routed, true),
+                "{routed}"
+            );
+            assert!(
+                skip_tensor_for_serving_inner(routed, true, false, true),
+                "{routed}"
+            );
+            assert!(
+                !skip_tensor_for_serving_inner(routed, true, false, false),
+                "{routed}"
+            );
+        }
+
+        for kept_when_dspark_on in [
+            "mtp.0.attn.wq_a.weight",
+            "mtp.0.ffn.shared_experts.w1.weight",
+            "mtp.0.ffn.gate.weight",
+            "mtp.0.ffn.gate.bias",
+            "mtp.0.hc_attn_fn",
+            "mtp.0.main_proj.weight",
+            "mtp.2.norm.weight",
+            "mtp.2.markov_head.head.weight",
+            "mtp.2.confidence_head.proj.weight",
+            "layers.0.ffn.experts.0.w1.weight",
+            "embed.weight",
+        ] {
+            assert!(
+                !is_mtp_routed_expert_tensor(kept_when_dspark_on),
+                "{kept_when_dspark_on}"
+            );
+            assert!(
+                !skip_tensor_for_serving_inner(kept_when_dspark_on, true, false, true),
+                "{kept_when_dspark_on}"
+            );
+        }
+
+        // Engram tables are always skipped regardless of MTP APEX setting.
+        assert!(skip_tensor_for_serving_with_mtp_apex(
+            "layers.1.engram.embed.weight",
+            false
+        ));
+        assert!(skip_tensor_for_serving_with_mtp_apex(
+            "layers.14.engram.embed.weight",
+            true
+        ));
+        // Backbone non-engram tensors are never skipped.
+        assert!(!skip_tensor_for_serving_with_mtp_apex(
+            "layers.0.attn.wq_a.weight",
+            true
+        ));
+    }
+
+    #[test]
+    fn vision_tensors_are_identified_and_skipped_when_lazy_or_disabled() {
+        for v in [
+            "vision.patch_embed.proj.weight",
+            "vision.blocks.0.attn.wqkv.weight",
+            "aligner.w1.weight",
+            "image_start",
+            "image_newline",
+            "image_end",
+        ] {
+            assert!(is_vision_tensor(v), "{v}");
+            assert!(skip_tensor_for_serving_inner(v, true, true, true), "{v}");
+            assert!(!skip_tensor_for_serving_inner(v, true, false, true), "{v}");
+        }
+        assert!(!is_vision_tensor("embed.weight"));
+        assert!(!is_vision_tensor("image_pad_unrelated"));
     }
 }

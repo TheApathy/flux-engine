@@ -292,12 +292,109 @@ __device__ __forceinline__ void reduce_and_store_output(
     }
 }
 
+__device__ __forceinline__ void atomic_max_pos_f32(float* addr, float val) {
+    if (val > 0.0f) {
+        atomicMax(reinterpret_cast<uint32_t*>(addr), __float_as_uint(val));
+    }
+}
+
+__device__ __forceinline__ float silu_mul_f32(float gate, float up) {
+    return (gate / (1.0f + expf(-gate))) * up;
+}
+
+__device__ __forceinline__ void reduce_and_store_swiglu_output(
+    float* __restrict__ inter_f32,
+    float* __restrict__ inter_amax,
+    const __half* __restrict__ W13_scales,
+    float (&smem_red2)[NUM_WARPS][32][8],
+    unsigned int wid,
+    unsigned int lane,
+    unsigned int n_block,
+    unsigned int tile_rows,
+    unsigned int inter,
+    bool scale_in_epilogue,
+    const float (&acc_gate)[4],
+    const float (&acc_up)[4]
+) {
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        smem_red2[wid][lane][i] = acc_gate[i];
+        smem_red2[wid][lane][i + 4] = acc_up[i];
+    }
+    __syncthreads();
+
+    if (wid == 0u) {
+        float gate_sum[4];
+        float up_sum[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            gate_sum[i] = smem_red2[0][lane][i] + smem_red2[1][lane][i] +
+                          smem_red2[2][lane][i] + smem_red2[3][lane][i];
+            up_sum[i] = smem_red2[0][lane][i + 4] + smem_red2[1][lane][i + 4] +
+                        smem_red2[2][lane][i + 4] + smem_red2[3][lane][i + 4];
+        }
+
+        const unsigned int group_id = lane >> 2;
+        const unsigned int tid_in_group = lane & 3u;
+        const unsigned int r0 = group_id;
+        const unsigned int r1 = group_id + 8u;
+        const unsigned int c0 = n_block + (tid_in_group << 1);
+        const unsigned int c1 = c0 + 1u;
+
+        if (scale_in_epilogue) {
+            const float g_sc0 = (c0 < inter) ? __half2float(W13_scales[c0]) : 0.0f;
+            const float g_sc1 = (c1 < inter) ? __half2float(W13_scales[c1]) : 0.0f;
+            const float u_sc0 = (c0 < inter) ? __half2float(W13_scales[inter + c0]) : 0.0f;
+            const float u_sc1 = (c1 < inter) ? __half2float(W13_scales[inter + c1]) : 0.0f;
+            gate_sum[0] *= g_sc0;
+            gate_sum[1] *= g_sc1;
+            gate_sum[2] *= g_sc0;
+            gate_sum[3] *= g_sc1;
+            up_sum[0] *= u_sc0;
+            up_sum[1] *= u_sc1;
+            up_sum[2] *= u_sc0;
+            up_sum[3] *= u_sc1;
+        }
+
+        const float y0 = (c0 < inter) ? silu_mul_f32(gate_sum[0], up_sum[0]) : 0.0f;
+        const float y1 = (c1 < inter) ? silu_mul_f32(gate_sum[1], up_sum[1]) : 0.0f;
+        const float y2 = (c0 < inter) ? silu_mul_f32(gate_sum[2], up_sum[2]) : 0.0f;
+        const float y3 = (c1 < inter) ? silu_mul_f32(gate_sum[3], up_sum[3]) : 0.0f;
+
+        if (r0 < tile_rows) {
+            if (c0 < inter) inter_f32[static_cast<unsigned long long>(r0) * inter + c0] = y0;
+            if (c1 < inter) inter_f32[static_cast<unsigned long long>(r0) * inter + c1] = y1;
+        }
+        if (r1 < tile_rows) {
+            if (c0 < inter) inter_f32[static_cast<unsigned long long>(r1) * inter + c0] = y2;
+            if (c1 < inter) inter_f32[static_cast<unsigned long long>(r1) * inter + c1] = y3;
+        }
+
+        if (inter_amax != nullptr) {
+            float am0 = fmaxf(fabsf(y0), fabsf(y1));
+            am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 2));
+            am0 = fmaxf(am0, __shfl_xor_sync(0xffffffffu, am0, 1));
+            if (tid_in_group == 0u && r0 < tile_rows) {
+                atomic_max_pos_f32(&inter_amax[r0], am0);
+            }
+
+            float am1 = fmaxf(fabsf(y2), fabsf(y3));
+            am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 2));
+            am1 = fmaxf(am1, __shfl_xor_sync(0xffffffffu, am1, 1));
+            if (tid_in_group == 0u && r1 < tile_rows) {
+                atomic_max_pos_f32(&inter_amax[r1], am1);
+            }
+        }
+    }
+}
+
 union SharedScratch {
     struct {
         __nv_bfloat16 smem_A[NUM_WARPS][BM][STRIDE];
         __nv_bfloat16 smem_B[NUM_WARPS][BN][STRIDE];
     } tiles;
     float red[NUM_WARPS][32][4];
+    float red2[NUM_WARPS][32][8];
 };
 
 } // namespace qtip_bennett_tc
@@ -763,5 +860,361 @@ extern "C" __global__ __launch_bounds__(128, 4) void bennett4_moe_grouped_tc_gem
     __syncthreads();
     reduce_and_store_output(
         Y_exp, W_scales_exp, scratch.red, wid, lane, 0u, n_block, tile_rows, N, per_row_scale, acc
+    );
+}
+
+// Fused SwiGLU Worklist-Grouped 3-bit Bennett-LUT Tensor-Core MoE Stage-1 Kernel (`mma.sync.aligned.m16n8k16`).
+//   active_exps            : [max_active_experts] int32_t expert IDs
+//   active_offsets         : [max_active_experts] int32_t token-slot base offsets in exp_toks/inter_f32/inter_amax
+//   num_active             : [1] int32_t active expert count
+//   exp_counts             : [E] int32_t assigned token count per expert
+//   exp_toks               : [picks] int32_t gathered token row indices into X_bf16
+//   W13_q                  : [E, expert_q_stride_bytes] uint8_t stacked [2 * inter, K] packed 3-bit weights
+//   W13_scales             : [E, expert_s_stride_elems] __half stacked [2 * inter, K / group_size] scales
+//   lut16_fp16             : [16] __half per-layer Bennett codebook (slots 0..7 used)
+//   X_bf16                 : [M, K] BF16 input activations (row-major)
+//   inter_f32              : [picks, inter] FP32 SwiGLU output written at [off + r, inter]
+//   inter_amax             : [picks] FP32 per-slot abs-max updated via atomic max (nullable)
+// Grid: ((inter + 7) / 8, 1, max_active_experts)  Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128, 4) void bennett3_moe_grouped_stage1_swiglu_tc_m16(
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ active_offsets,
+    const int32_t* __restrict__ num_active,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const uint8_t* __restrict__ W13_q,
+    const __half* __restrict__ W13_scales,
+    const __half* __restrict__ lut16_fp16,
+    const __nv_bfloat16* __restrict__ X_bf16,
+    float* __restrict__ inter_f32,
+    float* __restrict__ inter_amax,
+    unsigned int inter,
+    unsigned int K,
+    unsigned int group_size,
+    unsigned long long expert_q_stride_bytes,
+    unsigned long long expert_s_stride_elems
+) {
+    using namespace qtip_bennett_tc;
+
+    if (inter == 0u || K == 0u || (K & 63u) != 0u ||
+        group_size < 8u || (group_size & 7u) != 0u || (K % group_size) != 0u) {
+        return;
+    }
+
+    const int32_t n_act = *num_active;
+    if (n_act <= 0 || blockIdx.z >= static_cast<unsigned int>(n_act)) {
+        return;
+    }
+
+    const int32_t aidx = static_cast<int32_t>(blockIdx.z);
+    const int32_t e = active_exps[aidx];
+    if (e < 0) return;
+
+    const int32_t cnt = exp_counts[e];
+    if (cnt <= 0) return;
+
+    const unsigned int m_block = blockIdx.y * BM;
+    const unsigned int cnt_u = static_cast<unsigned int>(cnt);
+    if (m_block >= cnt_u) return;
+
+    const unsigned int n_block = blockIdx.x * BN;
+    if (n_block >= inter) return;
+
+    const int32_t off = active_offsets[aidx];
+    if (off < 0) return;
+
+    const unsigned int rem_rows = cnt_u - m_block;
+    const unsigned int tile_rows = (rem_rows < BM) ? rem_rows : BM;
+    const unsigned int row_base = static_cast<unsigned int>(off) + m_block;
+
+    const uint8_t* W13_q_exp = W13_q + static_cast<unsigned long long>(e) * expert_q_stride_bytes;
+    const __half* W13_scales_exp =
+        W13_scales + static_cast<unsigned long long>(e) * expert_s_stride_elems;
+    float* inter_exp = inter_f32 + static_cast<unsigned long long>(row_base) * inter;
+    float* amax_exp = (inter_amax != nullptr) ? (inter_amax + row_base) : nullptr;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int wid = tid >> 5;
+    const unsigned int lane = tid & 31u;
+
+    __shared__ __nv_bfloat16 sLut[16];
+    __shared__ int32_t s_toks[BM];
+    __shared__ SharedScratch scratch;
+
+    if (tid < 16u) {
+        sLut[tid] = __float2bfloat16_rn(__half2float(lut16_fp16[tid]));
+        s_toks[tid] = (tid < tile_rows) ? exp_toks[row_base + tid] : -1;
+    }
+    __syncthreads();
+
+    const uint16_t* sLut_u16 = reinterpret_cast<const uint16_t*>(sLut);
+    const unsigned int num_k_tiles = K >> 6;
+    const unsigned int num_groups = K / group_size;
+    const bool per_row_scale = (group_size == K);
+    const bool tile_scale = (!per_row_scale) && ((group_size & 63u) == 0u);
+    const bool scale_in_unpack = (!per_row_scale) && (!tile_scale);
+
+    float acc_gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const unsigned int group_id = lane >> 2;
+    const unsigned int tid_in_group = lane & 3u;
+    const unsigned int c0 = n_block + (tid_in_group << 1);
+    const unsigned int c1 = c0 + 1u;
+    const unsigned int n_total = inter << 1;
+
+    for (unsigned int step = wid; step < num_k_tiles; step += NUM_WARPS) {
+        const unsigned int k_base = step << 6;
+        load_x_tile_grouped(X_bf16, s_toks, scratch.tiles.smem_A[wid], k_base, tile_rows, K, lane);
+
+        // Gate projection: rows [n_block .. n_block + 8)
+        unpack_w3_tile(
+            W13_q_exp, W13_scales_exp, sLut_u16, scratch.tiles.smem_B[wid],
+            n_block, k_base, inter, K, group_size, num_groups, scale_in_unpack, lane
+        );
+        __syncwarp();
+
+        if (!tile_scale) {
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, acc_gate
+            );
+        } else {
+            float tile_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, tile_acc
+            );
+            const unsigned int g = k_base / group_size;
+            const float sc0 = (c0 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(c0) * num_groups + g])
+                : 0.0f;
+            const float sc1 = (c1 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(c1) * num_groups + g])
+                : 0.0f;
+            acc_gate[0] = fmaf(sc0, tile_acc[0], acc_gate[0]);
+            acc_gate[1] = fmaf(sc1, tile_acc[1], acc_gate[1]);
+            acc_gate[2] = fmaf(sc0, tile_acc[2], acc_gate[2]);
+            acc_gate[3] = fmaf(sc1, tile_acc[3], acc_gate[3]);
+        }
+        __syncwarp();
+
+        // Up projection: rows [inter + n_block .. inter + n_block + 8)
+        unpack_w3_tile(
+            W13_q_exp, W13_scales_exp, sLut_u16, scratch.tiles.smem_B[wid],
+            inter + n_block, k_base, n_total, K, group_size, num_groups, scale_in_unpack, lane
+        );
+        __syncwarp();
+
+        if (!tile_scale) {
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, acc_up
+            );
+        } else {
+            float tile_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, tile_acc
+            );
+            const unsigned int g = k_base / group_size;
+            const unsigned int u0 = inter + c0;
+            const unsigned int u1 = inter + c1;
+            const float sc0 = (c0 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(u0) * num_groups + g])
+                : 0.0f;
+            const float sc1 = (c1 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(u1) * num_groups + g])
+                : 0.0f;
+            acc_up[0] = fmaf(sc0, tile_acc[0], acc_up[0]);
+            acc_up[1] = fmaf(sc1, tile_acc[1], acc_up[1]);
+            acc_up[2] = fmaf(sc0, tile_acc[2], acc_up[2]);
+            acc_up[3] = fmaf(sc1, tile_acc[3], acc_up[3]);
+        }
+        __syncwarp();
+    }
+
+    __syncthreads();
+    reduce_and_store_swiglu_output(
+        inter_exp, amax_exp, W13_scales_exp, scratch.red2,
+        wid, lane, n_block, tile_rows, inter, per_row_scale, acc_gate, acc_up
+    );
+}
+
+// Fused SwiGLU Worklist-Grouped 4-bit Bennett-LUT Tensor-Core MoE Stage-1 Kernel (`mma.sync.aligned.m16n8k16`).
+//   active_exps            : [max_active_experts] int32_t expert IDs
+//   active_offsets         : [max_active_experts] int32_t token-slot base offsets in exp_toks/inter_f32/inter_amax
+//   num_active             : [1] int32_t active expert count
+//   exp_counts             : [E] int32_t assigned token count per expert
+//   exp_toks               : [picks] int32_t gathered token row indices into X_bf16
+//   W13_q                  : [E, expert_q_stride_bytes] uint8_t stacked [2 * inter, K] packed 4-bit weights
+//   W13_scales             : [E, expert_s_stride_elems] __half stacked [2 * inter, K / group_size] scales
+//   lut16_fp16             : [16] __half per-layer Bennett codebook (16-entry BF16 SMEM LUT)
+//   X_bf16                 : [M, K] BF16 input activations (row-major)
+//   inter_f32              : [picks, inter] FP32 SwiGLU output written at [off + r, inter]
+//   inter_amax             : [picks] FP32 per-slot abs-max updated via atomic max (nullable)
+// Grid: ((inter + 7) / 8, 1, max_active_experts)  Block: (128, 1, 1)
+extern "C" __global__ __launch_bounds__(128, 4) void bennett4_moe_grouped_stage1_swiglu_tc_m16(
+    const int32_t* __restrict__ active_exps,
+    const int32_t* __restrict__ active_offsets,
+    const int32_t* __restrict__ num_active,
+    const int32_t* __restrict__ exp_counts,
+    const int32_t* __restrict__ exp_toks,
+    const uint8_t* __restrict__ W13_q,
+    const __half* __restrict__ W13_scales,
+    const __half* __restrict__ lut16_fp16,
+    const __nv_bfloat16* __restrict__ X_bf16,
+    float* __restrict__ inter_f32,
+    float* __restrict__ inter_amax,
+    unsigned int inter,
+    unsigned int K,
+    unsigned int group_size,
+    unsigned long long expert_q_stride_bytes,
+    unsigned long long expert_s_stride_elems
+) {
+    using namespace qtip_bennett_tc;
+
+    if (inter == 0u || K == 0u || (K & 63u) != 0u ||
+        group_size < 8u || (group_size & 7u) != 0u || (K % group_size) != 0u) {
+        return;
+    }
+
+    const int32_t n_act = *num_active;
+    if (n_act <= 0 || blockIdx.z >= static_cast<unsigned int>(n_act)) {
+        return;
+    }
+
+    const int32_t aidx = static_cast<int32_t>(blockIdx.z);
+    const int32_t e = active_exps[aidx];
+    if (e < 0) return;
+
+    const int32_t cnt = exp_counts[e];
+    if (cnt <= 0) return;
+
+    const unsigned int m_block = blockIdx.y * BM;
+    const unsigned int cnt_u = static_cast<unsigned int>(cnt);
+    if (m_block >= cnt_u) return;
+
+    const unsigned int n_block = blockIdx.x * BN;
+    if (n_block >= inter) return;
+
+    const int32_t off = active_offsets[aidx];
+    if (off < 0) return;
+
+    const unsigned int rem_rows = cnt_u - m_block;
+    const unsigned int tile_rows = (rem_rows < BM) ? rem_rows : BM;
+    const unsigned int row_base = static_cast<unsigned int>(off) + m_block;
+
+    const uint32_t* W13_q_exp = reinterpret_cast<const uint32_t*>(
+        W13_q + static_cast<unsigned long long>(e) * expert_q_stride_bytes
+    );
+    const __half* W13_scales_exp =
+        W13_scales + static_cast<unsigned long long>(e) * expert_s_stride_elems;
+    float* inter_exp = inter_f32 + static_cast<unsigned long long>(row_base) * inter;
+    float* amax_exp = (inter_amax != nullptr) ? (inter_amax + row_base) : nullptr;
+
+    const unsigned int tid = threadIdx.x;
+    const unsigned int wid = tid >> 5;
+    const unsigned int lane = tid & 31u;
+
+    __shared__ __nv_bfloat16 sLut[16];
+    __shared__ int32_t s_toks[BM];
+    __shared__ SharedScratch scratch;
+
+    if (tid < 16u) {
+        sLut[tid] = __float2bfloat16_rn(__half2float(lut16_fp16[tid]));
+        s_toks[tid] = (tid < tile_rows) ? exp_toks[row_base + tid] : -1;
+    }
+    __syncthreads();
+
+    const uint16_t* sLut_u16 = reinterpret_cast<const uint16_t*>(sLut);
+    const unsigned int num_k_tiles = K >> 6;
+    const unsigned int num_groups = K / group_size;
+    const bool per_row_scale = (group_size == K);
+    const bool tile_scale = (!per_row_scale) && ((group_size & 63u) == 0u);
+    const bool scale_in_unpack = (!per_row_scale) && (!tile_scale);
+
+    float acc_gate[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float acc_up[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    const unsigned int group_id = lane >> 2;
+    const unsigned int tid_in_group = lane & 3u;
+    const unsigned int c0 = n_block + (tid_in_group << 1);
+    const unsigned int c1 = c0 + 1u;
+    const unsigned int n_total = inter << 1;
+
+    for (unsigned int step = wid; step < num_k_tiles; step += NUM_WARPS) {
+        const unsigned int k_base = step << 6;
+        load_x_tile_grouped(X_bf16, s_toks, scratch.tiles.smem_A[wid], k_base, tile_rows, K, lane);
+
+        // Gate projection: rows [n_block .. n_block + 8)
+        unpack_w4_tile(
+            W13_q_exp, W13_scales_exp, sLut_u16, scratch.tiles.smem_B[wid],
+            n_block, k_base, inter, K, group_size, num_groups, scale_in_unpack, lane
+        );
+        __syncwarp();
+
+        if (!tile_scale) {
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, acc_gate
+            );
+        } else {
+            float tile_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, tile_acc
+            );
+            const unsigned int g = k_base / group_size;
+            const float sc0 = (c0 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(c0) * num_groups + g])
+                : 0.0f;
+            const float sc1 = (c1 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(c1) * num_groups + g])
+                : 0.0f;
+            acc_gate[0] = fmaf(sc0, tile_acc[0], acc_gate[0]);
+            acc_gate[1] = fmaf(sc1, tile_acc[1], acc_gate[1]);
+            acc_gate[2] = fmaf(sc0, tile_acc[2], acc_gate[2]);
+            acc_gate[3] = fmaf(sc1, tile_acc[3], acc_gate[3]);
+        }
+        __syncwarp();
+
+        // Up projection: rows [inter + n_block .. inter + n_block + 8)
+        unpack_w4_tile(
+            W13_q_exp, W13_scales_exp, sLut_u16, scratch.tiles.smem_B[wid],
+            inter + n_block, k_base, n_total, K, group_size, num_groups, scale_in_unpack, lane
+        );
+        __syncwarp();
+
+        if (!tile_scale) {
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, acc_up
+            );
+        } else {
+            float tile_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            mma_k64_tile(
+                scratch.tiles.smem_A[wid], scratch.tiles.smem_B[wid],
+                group_id, tid_in_group, tile_acc
+            );
+            const unsigned int g = k_base / group_size;
+            const unsigned int u0 = inter + c0;
+            const unsigned int u1 = inter + c1;
+            const float sc0 = (c0 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(u0) * num_groups + g])
+                : 0.0f;
+            const float sc1 = (c1 < inter)
+                ? __half2float(W13_scales_exp[static_cast<unsigned long long>(u1) * num_groups + g])
+                : 0.0f;
+            acc_up[0] = fmaf(sc0, tile_acc[0], acc_up[0]);
+            acc_up[1] = fmaf(sc1, tile_acc[1], acc_up[1]);
+            acc_up[2] = fmaf(sc0, tile_acc[2], acc_up[2]);
+            acc_up[3] = fmaf(sc1, tile_acc[3], acc_up[3]);
+        }
+        __syncwarp();
+    }
+
+    __syncthreads();
+    reduce_and_store_swiglu_output(
+        inter_exp, amax_exp, W13_scales_exp, scratch.red2,
+        wid, lane, n_block, tile_rows, inter, per_row_scale, acc_gate, acc_up
     );
 }

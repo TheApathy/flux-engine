@@ -161,17 +161,30 @@ pub fn scan(cache_dir: Option<&Path>) -> Vec<LibraryEntry> {
         }
         out.push(entry);
     }
-    scan_plain_roots(&mut out);
+    let scope = if cache_dir.is_none() {
+        PlainRootScope::IncludeHomeDefault
+    } else {
+        PlainRootScope::EnvOverridesOnly
+    };
+    scan_plain_roots(&mut out, scope);
     out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlainRootScope {
+    IncludeHomeDefault,
+    EnvOverridesOnly,
+}
+
 /// Extra model roots that are NOT laid out as a HuggingFace cache.
 ///
-/// Colon-separated, from `ATLAS_MODEL_DIRS`. Each immediate subdirectory that
-/// holds a `config.json` is one model, and the directory itself is its
-/// snapshot — which is exactly what `--model-from-path` already accepts, so
-/// this lists the models that flag can already serve.
+/// Colon-separated, from `ATLAS_MODEL_DIRS` / `FLUX_MODEL_DIRS` /
+/// `FLUX_MODELS_ROOT` (falling back to `$HOME/models` when no explicit
+/// `--cache-dir` was provided). Each immediate subdirectory that holds a
+/// `config.json` is one model, and the directory itself is its snapshot —
+/// which is exactly what `--model-from-path` already accepts, so this lists
+/// the models that flag can already serve.
 ///
 /// WHY THIS EXISTS: the scan above requires the `models--org--name` +
 /// `snapshots/` layout and `continue`s past anything else WITHOUT A WORD. A
@@ -179,8 +192,60 @@ pub fn scan(cache_dir: Option<&Path>) -> Vec<LibraryEntry> {
 /// shape for locally built or converted weights — got an empty Library and no
 /// hint that anything had been skipped. An empty list is indistinguishable
 /// from "you have no models", which is the worst thing a browser can say.
-fn scan_plain_roots(out: &mut Vec<LibraryEntry>) {
-    let Ok(dirs) = std::env::var("ATLAS_MODEL_DIRS") else {
+fn resolve_plain_roots_env_string(scope: PlainRootScope) -> Option<String> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut explicit_set = false;
+    let mut push = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if seen.insert(canon) {
+            dirs.push(p);
+        }
+    };
+
+    for var in ["FLUX_MODEL_DIRS", "ATLAS_MODEL_DIRS"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                explicit_set = true;
+                for part in trimmed.split(':').map(str::trim).filter(|s| !s.is_empty()) {
+                    push(PathBuf::from(part));
+                }
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var("FLUX_MODELS_ROOT") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            explicit_set = true;
+            push(PathBuf::from(trimmed));
+        }
+    }
+    if scope == PlainRootScope::IncludeHomeDefault
+        && !explicit_set
+        && let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        push(PathBuf::from(home).join("models"));
+    }
+
+    if dirs.is_empty() {
+        None
+    } else {
+        Some(
+            dirs.into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(":"),
+        )
+    }
+}
+
+fn scan_plain_roots(out: &mut Vec<LibraryEntry>, scope: PlainRootScope) {
+    let Some(dirs) = resolve_plain_roots_env_string(scope) else {
         return;
     };
     scan_plain_roots_in(&dirs, out);
@@ -208,14 +273,20 @@ fn scan_plain_roots_in(dirs: &str, out: &mut Vec<LibraryEntry>) {
                 // cached copy wins because it carries refs/main.
                 continue;
             }
+            let is_packed_qtip_or_fq4 = dir.join("fq15-k384/manifest.json").is_file()
+                || dir.join("fq4-k288/manifest.json").is_file();
+            let size_bytes = if is_packed_qtip_or_fq4 {
+                crate::main_modules::model_catalog::logical_model_bytes(&dir)
+            } else {
+                dir_size(&dir)
+            };
             let mut entry = LibraryEntry {
                 id,
-                size_bytes: dir_size(&dir),
+                size_bytes,
                 snapshot_dir: dir.clone(),
                 // No `refs/main` out here, so "published" has no meaning; a
-                // directory with a config and a shard is servable, which is
-                // what this flag is read for.
-                has_weights: dir_has_safetensors(&dir),
+                // directory with a config and a shard (or packed manifest) is servable.
+                has_weights: dir_has_safetensors(&dir) || is_packed_qtip_or_fq4,
                 model_type: "?".into(),
                 quant: "-".into(),
                 layers: 0,
@@ -234,7 +305,13 @@ fn scan_plain_roots_in(dirs: &str, out: &mut Vec<LibraryEntry>) {
                 entry.heads = cfg.num_attention_heads;
                 entry.experts = cfg.num_experts;
                 entry.context = cfg.max_position_embeddings;
-                if let Some(q) = &cfg.quantization_config {
+                if is_packed_qtip_or_fq4 {
+                    entry.quant = crate::main_modules::model_catalog::detect_quant_label(
+                        &dir,
+                        &entry.id,
+                        Some(&cfg),
+                    );
+                } else if let Some(q) = &cfg.quantization_config {
                     entry.quant = if q.quant_algo.is_empty() {
                         q.quant_method.clone()
                     } else {
@@ -281,7 +358,12 @@ pub fn scan_report_for(cache_dir: Option<&Path>, listed: usize) -> String {
         }
     }
     let mut extra = String::new();
-    if let Ok(dirs) = std::env::var("ATLAS_MODEL_DIRS") {
+    let scope = if cache_dir.is_none() {
+        PlainRootScope::IncludeHomeDefault
+    } else {
+        PlainRootScope::EnvOverridesOnly
+    };
+    if let Some(dirs) = resolve_plain_roots_env_string(scope) {
         let (mut found, mut passed) = (0usize, 0usize);
         for d in dirs.split(':').filter(|d| !d.is_empty()) {
             if let Ok(rd) = std::fs::read_dir(d) {
@@ -294,7 +376,7 @@ pub fn scan_report_for(cache_dir: Option<&Path>, listed: usize) -> String {
                 }
             }
         }
-        extra = format!("  ·  ATLAS_MODEL_DIRS: {found} with config.json, {passed} without");
+        extra = format!("  ·  local model dirs: {found} with config.json, {passed} without");
     }
     format!("{root}: {listed} listed · {hf} cache entries, {skipped} not HF-cache layout{extra}")
 }

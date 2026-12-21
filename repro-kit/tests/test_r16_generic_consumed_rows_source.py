@@ -94,9 +94,11 @@ def validate_walk(source, thinking):
 def validate_thinking_commit(source):
     entry = body(source, "fn commit_thinking_token(")
     guard = 'ifretire_cancelled_speculation(a,"spec_emit"){returnfalse;}'
-    if guard not in entry or entry.index(guard) > entry.index("ifa.think_end_token==Some(tok)"):
+    close_marker = "super::think_budget_nudge::token_closes_thinking(a, tok, false)"
+    close_compact = "if" + compact(close_marker)
+    if guard not in entry or entry.index(guard) > entry.index(close_compact):
         raise AssertionError("direct EOS requires cancellation admission before effects")
-    close = body(entry, "if a.think_end_token == Some(tok)")
+    close = body(entry, "if " + close_marker)
     emitted = "if!emit_token_for_verify(a,tok,logprobs){returnfalse;}"
     for reset in ("a.consecutive_confident=0;", "a.in_code_fence=false;", "clear_stale_require_tool_call("):
         if close.index(emitted) >= close.index(reset):
@@ -192,7 +194,7 @@ class GenericConsumedRowsSourceTests(unittest.TestCase):
 
     def test_thinking_close_cannot_mutate_state_before_emitter_admission(self):
         source = compact(self.thinking)
-        marker = "ifa.think_end_token==Some(tok){"
+        marker = "ifsuper::think_budget_nudge::token_closes_thinking(a,tok,false){"
         check = "if!emit_token_for_verify(a,tok,logprobs){returnfalse;}"
         resets = "a.consecutive_confident=0;a.in_code_fence=false;"
         self.assertIn(check + resets, source)

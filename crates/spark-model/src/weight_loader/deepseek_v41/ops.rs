@@ -177,7 +177,9 @@ pub fn fp8_force_rowtile() -> bool {
 
 /// Time `f` under `name` when profiling is on (see [`profile`]); a plain call otherwise.
 pub fn prof<R>(ops: &Ops, name: &str, f: impl FnOnce() -> Result<R>) -> Result<R> {
-    if !profile::enabled() {
+    // Synchronizing inside CUDA graph capture raises CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED;
+    // skip per-scope timing whenever graph mode is active.
+    if !profile::enabled() || graph_start().is_some() {
         return f();
     }
     ops.gpu.synchronize(ops.stream)?;
@@ -207,8 +209,14 @@ const BLOCK: u32 = 256;
 /// share the call. Without it chunking changes the model (re-chunking moved L20's replay-tail
 /// top-k on 19/128 rows).
 pub const MM_TILE: usize = 16;
-/// Every DeepSeek-V4.1 GEMM forbids split-K (see `gemm_act_weight_t_typed_ex`): the
-/// reference's torch GEMMs do not split K at these shapes, and split-K changes top-k.
+/// Maximum combined token rows `C * (k + 1)` in a single batched multi-sequence DSpark verify pass
+/// (`5 * MM_TILE = 80`, scaling `C = 1..=16`: `C = 4, k = 5 -> 24`, `C = 8, k = 5 -> 48`,
+/// `C = 16, k = 4 -> 80`, matching `MTP_MAX_T = 80` for `C = 16, B = 5` batched drafting).
+pub const BATCH_VERIFY_MAX_T: usize = 5 * MM_TILE;
+/// Default reduction policy for DeepSeek-V4.1 attention and dense GEMMs: forbids split-K
+/// (see `gemm_act_weight_t_typed_ex`) so K accumulation order stays chunk-invariant and does
+/// not perturb indexer top-k. The prefill mHC mix projection (`hc_gemm`, `K=20480, N=24`)
+/// intentionally opts into split-K (`false`) for SM occupancy.
 const NO_SPLIT_K: bool = true;
 
 /// Rows a buffer must hold for `t` logical rows to go through the tiled GEMMs: every tile is
@@ -244,6 +252,12 @@ pub struct Dsv41Kernels {
     /// bit-identical to the separate kernels (verified by byte-equivalence and split tests).
     /// ON by default; [`HC_FUSED_ENV`]`=0` restores the separate kernels.
     pub hc_fused: Option<(KernelHandle, KernelHandle)>,
+    /// Tensor-Core mHC prefill pair (`dsv41_hc_post_ssq`, `dsv41_hc_epilogue_pre_norm`) using one
+    /// batched cuBLASLt GEMM for `h @ fn^T` instead of 8,192 redundant reads of `fn`.
+    pub hc_gemm: Option<(KernelHandle, KernelHandle)>,
+    /// `dsv41_hc_add_post_ssq`: fused FFN-end `add_bf16 + hc_post + next-layer rsqrt(mean(h^2)+eps)`,
+    /// letting the next non-engram layer's `hc_gemm` skip `dsv41_hc_post_ssq(ya=null)`.
+    pub hc_add_post_ssq: Option<KernelHandle>,
     /// `dsv41_decode::dsv41_fp8_gemv_m1`, used at M = 1 when [`DENSE_GEMV_ENV`] is on.
     pub fp8_gemv_m1: Option<KernelHandle>,
     /// `dsv41_fp8_gemv_m8`: the same GEMV for 2..=8 rows, each row bit-identical to the M = 1
@@ -261,6 +275,53 @@ pub struct Dsv41Kernels {
     /// [`REPLAY_FUSED_ENV`]`=1` on replay passes for any aligned (`N % 128 == 0`, `K % 32 == 0`)
     /// shape (provided `fp8_policy() == Fp8Policy::Pinned` and `!fp8_force_rowtile()`).
     pub fp8_fused: Option<Fp8Gemm>,
+    /// Optional NVFP4 dense spine kernels (`fq15_ternary_moe::{dsv41_quant_fp8_to_nvfp4_sm121,
+    /// dsv41_nvfp4_gemv_m1_sm121, dsv41_nvfp4_gemv_rows_sm121, dsv41_nvfp4_tc_m{8,16}_sm121,
+    /// dsv41_nvfp4_shared_swiglu_{m1,tc_m8,tc_m16}_sm121, dsv41_dequant_nvfp4_to_bf16_sm121}`),
+    /// loaded when [`NVFP4_SPINE_ENV`] is enabled.
+    pub nvfp4_quant: Option<KernelHandle>,
+    pub nvfp4_gemv_m1: Option<KernelHandle>,
+    pub nvfp4_gemv_rows: Option<KernelHandle>,
+    pub nvfp4_tc_m8: Option<KernelHandle>,
+    pub nvfp4_tc_m16: Option<KernelHandle>,
+    pub nvfp4_tc_m32: Option<KernelHandle>,
+    pub nvfp4_tc_n32_m16: Option<KernelHandle>,
+    pub nvfp4_tc_n32_m32: Option<KernelHandle>,
+    pub nvfp4_tc_n32_m64: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_m1: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_m8: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_m16: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_m32: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_n32_m16: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_n32_m32: Option<KernelHandle>,
+    pub nvfp4_shared_swiglu_tc_n32_m64: Option<KernelHandle>,
+    pub nvfp4_dequant: Option<KernelHandle>,
+    /// Optional per-row FP8 LM-head / embed kernels (`ATLAS_DSV41_FP8_HEAD=1` / `ATLAS_DSV41_FP8_EMBED=1`).
+    pub fp8_head_quant: Option<KernelHandle>,
+    pub fp8_head_gemv_rows: Option<KernelHandle>,
+    pub fp8_head_tc_m16: Option<KernelHandle>,
+    pub fp8_head_tc_m32: Option<KernelHandle>,
+    pub fp8_head_tc_n32_m16: Option<KernelHandle>,
+    pub fp8_head_tc_n32_m32: Option<KernelHandle>,
+    pub fp8_head_tc_n32_m64: Option<KernelHandle>,
+    pub fp8_embed_gather: Option<KernelHandle>,
+    /// `dsv41_bf16_to_mxfp8_128x4_strided`: on-the-fly BF16 -> OCP MXFP8 quantizer for SM120+
+    /// `cublaslt::mxfp8_gemm_block_scaled` dense prefill GEMMs (`ATLAS_DSV41_PREFILL_MXFP8`).
+    pub bf16_to_mxfp8_128x4: Option<KernelHandle>,
+    /// `fq15_ternary_moe::dsv41_nvfp4_to_mxfp8_128x4_sm121`: direct NVFP4 -> OCP MXFP8
+    /// converter skipping the intermediate BF16 dequant round-trip on NVFP4 spine weights.
+    pub nvfp4_to_mxfp8_128x4: Option<KernelHandle>,
+    /// Transient MXFP8 scratch `(ptr, bytes)` borrowed from `PassScratch` (owned & freed by `V41Forward`).
+    pub mxfp8_scratch: Option<(DevicePtr, usize)>,
+}
+
+/// `ATLAS_DSV41_NVFP4_N32=0`: disable the high-reuse `N_CTA=32` SMEM-cached NVFP4 / FP8-head TC
+/// kernels (default ON for `M >= 9`, `N >= 1536`) for A/B comparison against `N_CTA=8` split-K.
+pub const NVFP4_N32_ENV: &str = "ATLAS_DSV41_NVFP4_N32";
+
+fn nvfp4_n32_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var(NVFP4_N32_ENV).as_deref() != Ok("0"))
 }
 
 /// `ATLAS_DSV41_HC_MIX_V2=1`: non-decode `hc_mixes` run `dsv41_hc_mixes_v2`.
@@ -270,12 +331,106 @@ pub const HC_FUSED_ENV: &str = "ATLAS_DSV41_HC_FUSED";
 
 /// `ATLAS_DSV41_FP8_FUSED=1`: prefill FP8 linears on the winning shapes skip the bf16 dequant.
 pub const FP8_FUSED_ENV: &str = "ATLAS_DSV41_FP8_FUSED";
+/// `ATLAS_DSV41_NVFP4_SPINE`: quantize dense FP8 spine projections to block-16 NVFP4
+/// (`E2M1` + `u8` block scale + `f32` row scale) at load time on GPU:
+/// - `1` / `all`: quantize `ffn.shared_experts`, `attn.{wq_a,wq_b,wkv,wo_a,wo_b}`, and `engram.wkv`.
+/// - `attn_only` / `attn`: quantize only smooth Gaussian bulk `attn.{wq_b,wo_a,wo_b}`, keeping
+///   `ffn.shared_experts`, `engram.wkv`, and `attn.{wq_a,wkv}` in native FP8.
+/// - `shared_only` / `shared`: quantize only `ffn.shared_experts`, keeping all 40L attention in native FP8.
+/// - unset / `0` / `off`: keep all dense spine projections in native FP8.
+pub const NVFP4_SPINE_ENV: &str = "ATLAS_DSV41_NVFP4_SPINE";
+
+/// Selective NVFP4 dense spine quantization mode (`ATLAS_DSV41_NVFP4_SPINE`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nvfp4SpineMode {
+    /// Keep all dense spine projections in native FP8.
+    Off,
+    /// Quantize only `ffn.shared_experts.{w1,w2,w3}` to NVFP4; keep all 40L attention in native FP8.
+    SharedOnly,
+    /// Quantize only smooth Gaussian bulk `attn.{wq_b,wo_a,wo_b}` to NVFP4; keep
+    /// `ffn.shared_experts`, `engram.wkv`, and `attn.{wq_a,wkv}` in native FP8.
+    AttnOnly,
+    /// Quantize `ffn.shared_experts`, `attn.{wq_a,wq_b,wkv,wo_a,wo_b}`, and `engram.wkv` to NVFP4.
+    All,
+}
+
+impl Nvfp4SpineMode {
+    /// Parses an [`NVFP4_SPINE_ENV`] value into a [`Nvfp4SpineMode`].
+    #[must_use]
+    pub fn from_env_value(val: Option<&str>) -> Self {
+        match val.map(str::trim) {
+            Some("1" | "all" | "ALL") => Self::All,
+            Some("attn_only" | "ATTN_ONLY" | "attn" | "ATTN") => Self::AttnOnly,
+            Some("shared_only" | "SHARED_ONLY" | "shared" | "SHARED") => Self::SharedOnly,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Active [`Nvfp4SpineMode`] from [`NVFP4_SPINE_ENV`].
+#[must_use]
+pub fn nvfp4_spine_mode() -> Nvfp4SpineMode {
+    static MODE: std::sync::OnceLock<Nvfp4SpineMode> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        Nvfp4SpineMode::from_env_value(std::env::var(NVFP4_SPINE_ENV).ok().as_deref())
+    })
+}
+
+/// Returns `true` when any NVFP4 dense spine mode ([`Nvfp4SpineMode::SharedOnly`],
+/// [`Nvfp4SpineMode::AttnOnly`], or [`Nvfp4SpineMode::All`]) is active.
+#[must_use]
+pub fn nvfp4_spine_enabled() -> bool {
+    nvfp4_spine_mode() != Nvfp4SpineMode::Off
+}
+
+/// `ATLAS_DSV41_FP8_HEAD=1`: quantize BF16 `head.weight` (`1.32 GiB`) per-row to `FP8_E4M3`
+/// (`662 MiB`) on GPU at load time and reclaim BF16 `head.weight` (`-662 MiB` UMA, `~1.9x` faster).
+pub const FP8_HEAD_ENV: &str = "ATLAS_DSV41_FP8_HEAD";
+
+pub fn fp8_head_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var(FP8_HEAD_ENV).as_deref() == Ok("1"))
+}
+
+/// `ATLAS_DSV41_HC_GEMM`: use a single batched cuBLASLt BF16->FP32 GEMM for `mhc+norm`'s
+/// `h[T, 4*D] @ fn[24, 4*D]^T` on large prefill chunks (`t >= 256`). Default ON (`!= "0"`).
+pub fn hc_gemm_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_DSV41_HC_GEMM").as_deref() != Ok("0"))
+}
+
+/// `ATLAS_DSV41_PREFILL_MXFP8`: use Blackwell SM120+ `cublaslt::mxfp8_gemm_block_scaled`
+/// (OCP FP8 E4M3 + block-32 UE8M0) for large (`m >= 256`) dense prefill GEMMs (`wq_a`, `wq_b`,
+/// `wkv`, grouped `wo_a`, `wo_b`, `shared`, `engram.wkv`). Default ON (`!= "0"`).
+pub fn prefill_mxfp8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_DSV41_PREFILL_MXFP8").as_deref() != Ok("0"))
+}
+
+/// `ATLAS_DSV41_FP8_EMBED=1`: quantize BF16 `embed.weight` (`1.26 GiB`) per-row to `FP8_E4M3`
+/// (`631 MiB`) on GPU at load time, cache the single `IMAGE_SENTINEL_ID` BF16 row for vision
+/// splicing, and reclaim BF16 `embed.weight` (`-631 MiB` UMA, `0.000 ms`, `0.0000` KL).
+pub const FP8_EMBED_ENV: &str = "ATLAS_DSV41_FP8_EMBED";
+
+pub fn fp8_embed_enabled() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var(FP8_EMBED_ENV).as_deref() == Ok("1"))
+}
+
+/// Per-row `FP8_E4M3` LM head / embed table shadow (`ATLAS_DSV41_FP8_HEAD=1` / `ATLAS_DSV41_FP8_EMBED=1`).
+#[derive(Clone, Copy, Debug)]
+pub struct Fp8HeadWeight {
+    pub fp8: DevicePtr,
+    pub rscale: DevicePtr,
+    pub vocab: usize,
+    pub hidden: usize,
+}
 
 /// ON by default (`ATLAS_DSV41_HC_SPLIT=0` turns it off): on decode-kind passes of <= 16 rows, `hc_mixes` runs as 25 x T blocks + an epilogue instead of one
 /// block per token. Bit-identical by construction (same per-thread order, same tree).
 pub const HC_SPLIT_ENV: &str = "ATLAS_DSV41_HC_SPLIT";
 /// Bytes of the split hc_mixes' partials: 25 floats (24 mixes + the sum of squares) per token row.
-pub const HC_RAW_BYTES: usize = MM_TILE * 25 * 4;
+pub const HC_RAW_BYTES: usize = BATCH_VERIFY_MAX_T * 25 * 4;
 
 /// Module compiled from `kernels/gb10/deepseek-v4.1/cb3/dsv41_decode.cu`.
 pub const DECODE_DENSE_MODULE: &str = "dsv41_decode";
@@ -300,6 +455,9 @@ struct KernelLoadFlags {
     dense_gemv_small_m: bool,
     hc_split: bool,
     fp8_fused: bool,
+    nvfp4_spine: bool,
+    fp8_head: bool,
+    fp8_embed: bool,
 }
 
 impl KernelLoadFlags {
@@ -314,6 +472,9 @@ impl KernelLoadFlags {
                 && std::env::var(DENSE_GEMV_SMALL_M_ENV).as_deref() != Ok("0"),
             hc_split: std::env::var(HC_SPLIT_ENV).as_deref() != Ok("0"),
             fp8_fused: fp8_fused_all() || replay_fused_enabled(),
+            nvfp4_spine: nvfp4_spine_enabled(),
+            fp8_head: fp8_head_enabled(),
+            fp8_embed: fp8_embed_enabled(),
         }
     }
 }
@@ -368,6 +529,22 @@ impl Dsv41Kernels {
             } else {
                 None
             },
+            hc_gemm: if hc_gemm_enabled() {
+                match (
+                    gpu.kernel(FWD_MODULE, "dsv41_hc_post_ssq"),
+                    gpu.kernel(FWD_MODULE, "dsv41_hc_epilogue_pre_norm"),
+                ) {
+                    (Ok(post_ssq), Ok(epi_norm)) => Some((post_ssq, epi_norm)),
+                    _ => None,
+                }
+            } else {
+                None
+            },
+            hc_add_post_ssq: if hc_gemm_enabled() {
+                gpu.kernel(FWD_MODULE, "dsv41_hc_add_post_ssq").ok()
+            } else {
+                None
+            },
             hc_mixes_v2: if flags.hc_mixes_v2 {
                 Some(k("dsv41_hc_mixes_v2")?)
             } else {
@@ -399,6 +576,214 @@ impl Dsv41Kernels {
             } else {
                 None
             },
+            nvfp4_quant: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_quant_fp8_to_nvfp4_sm121")
+                        .context("fq15_ternary_moe::dsv41_quant_fp8_to_nvfp4_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_gemv_m1: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_gemv_m1_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_gemv_m1_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_gemv_rows: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_gemv_rows_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_gemv_rows_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_tc_m8: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_m8_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_tc_m8_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_tc_m16: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_m16_sm121")
+                        .context("fq15_ternary_moe::dsv41_nvfp4_tc_m16_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            nvfp4_tc_m32: if flags.nvfp4_spine {
+                gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_m32_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            nvfp4_tc_n32_m16: if flags.nvfp4_spine {
+                gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_n32_m16_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            nvfp4_tc_n32_m32: if flags.nvfp4_spine {
+                gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_n32_m32_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            nvfp4_tc_n32_m64: if flags.nvfp4_spine {
+                gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_tc_n32_m64_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_m1: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_shared_swiglu_m1_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_nvfp4_shared_swiglu_m1_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_m8: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_shared_swiglu_tc_m8_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_nvfp4_shared_swiglu_tc_m8_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_m16: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_shared_swiglu_tc_m16_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_nvfp4_shared_swiglu_tc_m16_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_m32: if flags.nvfp4_spine {
+                gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_shared_swiglu_tc_m32_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_n32_m16: if flags.nvfp4_spine {
+                gpu.kernel(
+                    "fq15_ternary_moe",
+                    "dsv41_nvfp4_shared_swiglu_tc_n32_m16_sm121",
+                )
+                .ok()
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_n32_m32: if flags.nvfp4_spine {
+                gpu.kernel(
+                    "fq15_ternary_moe",
+                    "dsv41_nvfp4_shared_swiglu_tc_n32_m32_sm121",
+                )
+                .ok()
+            } else {
+                None
+            },
+            nvfp4_shared_swiglu_tc_n32_m64: if flags.nvfp4_spine {
+                gpu.kernel(
+                    "fq15_ternary_moe",
+                    "dsv41_nvfp4_shared_swiglu_tc_n32_m64_sm121",
+                )
+                .ok()
+            } else {
+                None
+            },
+            nvfp4_dequant: if flags.nvfp4_spine {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_dequant_nvfp4_to_bf16_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_dequant_nvfp4_to_bf16_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            fp8_head_quant: if flags.fp8_head || flags.fp8_embed {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_quant_bf16_to_fp8_row_sm121")
+                        .context(
+                            "fq15_ternary_moe::dsv41_quant_bf16_to_fp8_row_sm121 not in PTX",
+                        )?,
+                )
+            } else {
+                None
+            },
+            fp8_head_gemv_rows: if flags.fp8_head {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_gemv_rows_sm121")
+                        .context("fq15_ternary_moe::dsv41_fp8_head_gemv_rows_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            fp8_head_tc_m16: if flags.fp8_head {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_tc_m16_sm121")
+                        .context("fq15_ternary_moe::dsv41_fp8_head_tc_m16_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            fp8_head_tc_m32: if flags.fp8_head {
+                gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_tc_m32_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            fp8_head_tc_n32_m16: if flags.fp8_head {
+                gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_tc_n32_m16_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            fp8_head_tc_n32_m32: if flags.fp8_head {
+                gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_tc_n32_m32_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            fp8_head_tc_n32_m64: if flags.fp8_head {
+                gpu.kernel("fq15_ternary_moe", "dsv41_fp8_head_tc_n32_m64_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            fp8_embed_gather: if flags.fp8_embed {
+                Some(
+                    gpu.kernel("fq15_ternary_moe", "dsv41_embed_fp8_gather_sm121")
+                        .context("fq15_ternary_moe::dsv41_embed_fp8_gather_sm121 not in PTX")?,
+                )
+            } else {
+                None
+            },
+            bf16_to_mxfp8_128x4: if prefill_mxfp8_enabled() {
+                gpu.kernel(FWD_MODULE, "dsv41_bf16_to_mxfp8_128x4_strided")
+                    .ok()
+            } else {
+                None
+            },
+            nvfp4_to_mxfp8_128x4: if flags.nvfp4_spine && prefill_mxfp8_enabled() {
+                gpu.kernel("fq15_ternary_moe", "dsv41_nvfp4_to_mxfp8_128x4_sm121")
+                    .ok()
+            } else {
+                None
+            },
+            mxfp8_scratch: None,
         })
     }
 }
@@ -464,6 +849,36 @@ impl Ops<'_> {
             .launch(self.stream)
     }
 
+    /// Embedding gather: dispatches to per-row `FP8_E4M3` gather when `embed_fp8` is active
+    /// (`ATLAS_DSV41_FP8_EMBED=1`), otherwise falls back to BF16 `embed`.
+    pub fn embed_maybe_fp8(
+        &self,
+        table: DevicePtr,
+        embed_fp8: Option<Fp8HeadWeight>,
+        ids: DevicePtr,
+        out: DevicePtr,
+        t: usize,
+        d: usize,
+    ) -> Result<()> {
+        if let (Some(ef), Some(kernel)) = (embed_fp8, self.k.fp8_embed_gather) {
+            return KernelLaunch::new(self.gpu, kernel)
+                .grid([(d as u32).div_ceil(256), t as u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(ids)
+                .arg_ptr(ef.fp8)
+                .arg_ptr(ef.rscale)
+                .arg_ptr(out)
+                .arg_i32(t as i32)
+                .arg_i32(d as i32)
+                .launch(self.stream);
+        }
+        ensure!(
+            table.0 != 0,
+            "embed_maybe_fp8: BF16 embed table was reclaimed without an active FP8 embed kernel"
+        );
+        self.embed(table, ids, out, t, d)
+    }
+
     pub fn hc_expand(
         &self,
         x: DevicePtr,
@@ -520,12 +935,12 @@ impl Ops<'_> {
         hc_eps: f32,
         raw: DevicePtr,
     ) -> Result<()> {
-        // Decode-kind passes up to MM_TILE rows (T=1 decode, T=6 DSpark verify): 25 x T blocks, each
-        // token's arithmetic exactly the one-block kernel's (bit-identical at any T).
+        // Decode-kind passes up to BATCH_VERIFY_MAX_T rows (T=1 decode, T=6 DSpark verify,
+        // C=4 k=5 batched verify T=24): 25 x T blocks, bit-identical to the one-block kernel.
         if let Some((dot, finish)) = self
             .k
             .hc_split
-            .filter(|_| (1..=MM_TILE).contains(&t) && decode_pass() && !raw.is_null())
+            .filter(|_| (1..=BATCH_VERIFY_MAX_T).contains(&t) && decode_pass() && !raw.is_null())
         {
             KernelLaunch::new(self.gpu, dot)
                 .grid([25, t as u32, 1])
@@ -612,6 +1027,157 @@ impl Ops<'_> {
         eps: f32,
         hc_eps: f32,
     ) -> Result<()> {
+        self.hc_fused_with_scratch(
+            ya, yb, post_in, comb_in, h, hc, pre, post, comb, side_pre, norm_w, x, t, d, iters,
+            eps, hc_eps, None,
+        )
+    }
+
+    /// Returns `true` when the Tensor Core `hc_gemm` path AND fused `dsv41_hc_add_post_ssq`
+    /// are active for this `(t, d, scratch_bytes)` on the current pass.
+    pub fn hc_gemm_ssq_active(&self, t: usize, d: usize, scratch_bytes: usize) -> bool {
+        let align256 = |v: usize| (v + 255) & !255;
+        let need_scratch = align256(24 * 4 * d * 2) + align256(t * 24 * 4) + align256(t * 4);
+        t >= 256
+            && d.is_multiple_of(4)
+            && !decode_pass()
+            && !replay_pass()
+            && self.stream == self.gpu.default_stream()
+            && self.k.hc_gemm.is_some()
+            && self.k.hc_add_post_ssq.is_some()
+            && scratch_bytes >= need_scratch
+    }
+
+    /// Like [`Self::hc_fused`], optionally using `scratch` (`(ptr, bytes)`) on large prefill chunks
+    /// (`t >= 256`) to replace 8,192 scalar reads of `hc.func` with one batched cuBLASLt GEMM.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_fused_with_scratch(
+        &self,
+        ya: DevicePtr,
+        yb: DevicePtr,
+        post_in: DevicePtr,
+        comb_in: DevicePtr,
+        h: DevicePtr,
+        hc: &HcParams,
+        pre: DevicePtr,
+        post: DevicePtr,
+        comb: DevicePtr,
+        side_pre: DevicePtr,
+        norm_w: DevicePtr,
+        x: DevicePtr,
+        t: usize,
+        d: usize,
+        iters: u32,
+        eps: f32,
+        hc_eps: f32,
+        scratch: Option<(DevicePtr, usize)>,
+    ) -> Result<()> {
+        self.hc_fused_with_scratch_rs(
+            ya, yb, post_in, comb_in, h, hc, pre, post, comb, side_pre, norm_w, x, t, d, iters,
+            eps, hc_eps, scratch, None,
+        )
+    }
+
+    /// Like [`Self::hc_fused_with_scratch`], accepting an optional precomputed `rs_in` buffer
+    /// (produced by [`Self::hc_add_post_ssq`] at the end of the previous non-engram layer) so
+    /// when `ya` is null the redundant `dsv41_hc_post_ssq(ya=null)` read of `h` is skipped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_fused_with_scratch_rs(
+        &self,
+        ya: DevicePtr,
+        yb: DevicePtr,
+        post_in: DevicePtr,
+        comb_in: DevicePtr,
+        h: DevicePtr,
+        hc: &HcParams,
+        pre: DevicePtr,
+        post: DevicePtr,
+        comb: DevicePtr,
+        side_pre: DevicePtr,
+        norm_w: DevicePtr,
+        x: DevicePtr,
+        t: usize,
+        d: usize,
+        iters: u32,
+        eps: f32,
+        hc_eps: f32,
+        scratch: Option<(DevicePtr, usize)>,
+        precomputed_rs: Option<DevicePtr>,
+    ) -> Result<()> {
+        let r_dim = 4 * d;
+        let align256 = |v: usize| (v + 255) & !255;
+        let fn_bf16_bytes = align256(24 * r_dim * 2);
+        let mix_raw_bytes = align256(t * 24 * 4);
+        let rs_bytes = align256(t * 4);
+        let use_precomputed = ya.is_null() && precomputed_rs.is_some();
+        let need_scratch =
+            fn_bf16_bytes + mix_raw_bytes + if use_precomputed { 0 } else { rs_bytes };
+        if t >= 256
+            && d.is_multiple_of(4)
+            && !decode_pass()
+            && !replay_pass()
+            && self.stream == self.gpu.default_stream()
+            && let Some((post_ssq, epi_norm)) = self.k.hc_gemm
+            && let Some((s_ptr, s_bytes)) = scratch
+            && s_bytes >= need_scratch
+        {
+            let fn_bf16 = s_ptr;
+            let mix_raw = s_ptr.offset(fn_bf16_bytes);
+            let rs_buf = if let Some(rs_pre) = precomputed_rs.filter(|_| ya.is_null()) {
+                rs_pre
+            } else {
+                let rs_tmp = mix_raw.offset(mix_raw_bytes);
+                self.l(post_ssq)
+                    .grid([t as u32, 1, 1])
+                    .arg_ptr(ya)
+                    .arg_ptr(yb)
+                    .arg_ptr(post_in)
+                    .arg_ptr(comb_in)
+                    .arg_ptr(h)
+                    .arg_ptr(rs_tmp)
+                    .arg_u32(d as u32)
+                    .arg_f32(eps)
+                    .launch(self.stream)?;
+                rs_tmp
+            };
+            self.f32_to_bf16(hc.func, fn_bf16, 24 * r_dim)?;
+            // `no_split_k = false` is intentional here: `K=20480, N=24` needs split-K for SM
+            // occupancy and feeds Sinkhorn-normalized mHC mixes rather than indexer top-k.
+            gemm_act_weight_t_typed_pinned(
+                h.0,
+                r_dim as u32,
+                fn_bf16.0,
+                mix_raw.0,
+                24,
+                t as u32,
+                24,
+                r_dim as u32,
+                GemmDtype::Bf16,
+                GemmDtype::F32,
+                false,
+                8192,
+                self.stream,
+            )?;
+            return self
+                .l(epi_norm)
+                .grid([t as u32, 1, 1])
+                .arg_ptr(h)
+                .arg_ptr(mix_raw)
+                .arg_ptr(rs_buf)
+                .arg_ptr(hc.scale)
+                .arg_ptr(hc.base)
+                .arg_ptr(pre)
+                .arg_ptr(post)
+                .arg_ptr(comb)
+                .arg_ptr(side_pre)
+                .arg_ptr(norm_w)
+                .arg_ptr(x)
+                .arg_u32(d as u32)
+                .arg_u32(iters)
+                .arg_f32(eps)
+                .arg_f32(hc_eps)
+                .launch(self.stream);
+        }
         let (fused, _) = self
             .k
             .hc_fused
@@ -640,6 +1206,37 @@ impl Ops<'_> {
             .arg_u32(iters)
             .arg_f32(eps)
             .arg_f32(hc_eps)
+            .launch(self.stream)
+    }
+
+    /// `add_bf16(ya, yb)` then `hc_post` in place on `h`, plus `rs_out[t] = rsqrt(mean(h^2)+eps)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_add_post_ssq(
+        &self,
+        ya: DevicePtr,
+        yb: DevicePtr,
+        h: DevicePtr,
+        post: DevicePtr,
+        comb: DevicePtr,
+        rs_out: DevicePtr,
+        t: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let add_post_ssq = self
+            .k
+            .hc_add_post_ssq
+            .context("hc_add_post_ssq: kernel not loaded (ATLAS_DSV41_HC_GEMM=0)")?;
+        self.l(add_post_ssq)
+            .grid([t as u32, 1, 1])
+            .arg_ptr(ya)
+            .arg_ptr(yb)
+            .arg_ptr(h)
+            .arg_ptr(post)
+            .arg_ptr(comb)
+            .arg_ptr(rs_out)
+            .arg_u32(d as u32)
+            .arg_f32(eps)
             .launch(self.stream)
     }
 
@@ -976,16 +1573,382 @@ impl Ops<'_> {
         Ok(())
     }
 
-    /// FP8 block-32 dense linear with pass-kind and policy dispatch:
-    /// 1. On decode passes (`decode_pass()`): `fp8_gemv_m1` (`m == 1`) or `fp8_gemv_rows`
-    ///    (`m <= GEMV_MAX_M`) when loaded.
-    /// 2. Optional fused FP8 GEMM (`fp8_fused`, skipping bf16 dequant) when
-    ///    `fp8_policy() == Fp8Policy::Pinned`, `!fp8_force_rowtile()`, and either
-    ///    `FP8_FUSED_ENV=1` on `fused_wins(w.n, w.k)` shapes or `REPLAY_FUSED_ENV=1` on replay
-    ///    passes for aligned (`N % 128 == 0`, `K % 32 == 0`) shapes.
-    /// 3. Fallback: dequantize to bf16 into `scratch`, then `linear_bf16_policy` for
-    ///    `m > MM_TILE && !fp8_force_rowtile()` (default [`Fp8Policy::Pinned`] for chunk
-    ///    invariance) or `linear_bf16_tiled` (16-row tiles, slack contract) otherwise.
+    /// Verify upfront that every strip chunk (`min(m - row, max_chunk)`) has a loaded
+    /// kernel before launching any strip, preventing partial writes followed by fallback.
+    fn has_all_strip_kernels(m: usize, max_chunk: usize, need: impl Fn(usize) -> bool) -> bool {
+        let mut row = 0usize;
+        while row < m {
+            let chunk = (m - row).min(max_chunk);
+            if !need(chunk) {
+                return false;
+            }
+            row += chunk;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_nvfp4_to_mxfp8(
+        &self,
+        nv_quant_k: KernelHandle,
+        nv: Nvfp4SpineWeight,
+        out_e4m3: DevicePtr,
+        out_scale: DevicePtr,
+        row_off: usize,
+        n_rows: usize,
+        k: usize,
+    ) -> Result<()> {
+        KernelLaunch::new(self.gpu, nv_quant_k)
+            .grid([(k as u32).div_ceil(256), (n_rows as u32).div_ceil(4), 1])
+            .block([128, 1, 1])
+            .arg_ptr(nv.e2m1)
+            .arg_ptr(nv.bscale)
+            .arg_ptr(nv.rscale)
+            .arg_ptr(out_e4m3)
+            .arg_ptr(out_scale)
+            .arg_i32(row_off as i32)
+            .arg_i32(n_rows as i32)
+            .arg_i32(k as i32)
+            .launch(self.stream)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_bf16_to_mxfp8(
+        &self,
+        quant_k: KernelHandle,
+        src_bf16: DevicePtr,
+        out_e4m3: DevicePtr,
+        out_scale: DevicePtr,
+        rows: usize,
+        k: usize,
+        ld: usize,
+    ) -> Result<()> {
+        KernelLaunch::new(self.gpu, quant_k)
+            .grid([(k / 128) as u32, (rows as u32).div_ceil(4), 1])
+            .block([128, 1, 1])
+            .arg_ptr(src_bf16)
+            .arg_ptr(out_e4m3)
+            .arg_ptr(out_scale)
+            .arg_u32(rows as u32)
+            .arg_u32(k as u32)
+            .arg_u32(ld as u32)
+            .launch(self.stream)
+    }
+
+    /// Direct NVFP4 -> OCP MXFP8 linear (`dsv41_nvfp4_to_mxfp8_128x4_sm121` +
+    /// `dsv41_bf16_to_mxfp8_128x4_strided` + `cublaslt::mxfp8_gemm_block_scaled`),
+    /// bypassing the intermediate BF16 weight dequantization round-trip completely.
+    /// When `x_scratch` (the otherwise-idle `wscratch` buffer) has larger capacity than the
+    /// remainder of `mxfp8_scratch`, activations are quantized into `x_scratch`, allowing
+    /// `wo_b` (`8192 x 5120 x 8192`) to execute in ONE single GEMM instead of `2 x 4096`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_linear_nvfp4_mxfp8(
+        &self,
+        x: DevicePtr,
+        lda: usize,
+        w: &Fp8Linear,
+        row_off: usize,
+        n_rows: usize,
+        out: DevicePtr,
+        ldc: usize,
+        m: usize,
+        x_scratch: Option<(DevicePtr, usize)>,
+    ) -> Result<bool> {
+        let k = w.k;
+        if self.stream != self.gpu.default_stream()
+            || m < 256
+            || decode_pass()
+            || replay_pass()
+            || fp8_force_rowtile()
+            || w.weight.0 != 0
+            || row_off + n_rows > w.n
+            || !n_rows.is_multiple_of(128)
+            || !k.is_multiple_of(128)
+            || !lda.is_multiple_of(4)
+            || lda < k
+            || !ldc.is_multiple_of(8)
+            || ldc < n_rows
+            || !x.0.is_multiple_of(8)
+            || !out.0.is_multiple_of(16)
+        {
+            return Ok(false);
+        }
+        let (Some(nv), Some(nv_quant_k), Some(x_quant_k), Some((mxfp8_ptr, mxfp8_bytes))) = (
+            w.nvfp4,
+            self.k.nvfp4_to_mxfp8_128x4,
+            self.k.bf16_to_mxfp8_128x4,
+            self.k.mxfp8_scratch,
+        ) else {
+            return Ok(false);
+        };
+        if !nv.e2m1.0.is_multiple_of(4) || !mxfp8_ptr.0.is_multiple_of(256) {
+            return Ok(false);
+        }
+        let align256 = |v: usize| (v + 255) & !255;
+        let w_e4m3_bytes = align256(n_rows * k);
+        let w_scale_bytes = align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+            n_rows as u32,
+            k as u32,
+            spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+        ));
+        let w_total = w_e4m3_bytes + w_scale_bytes;
+        if w_total > mxfp8_bytes {
+            return Ok(false);
+        }
+        let rem_avail = mxfp8_bytes - w_total;
+        let (x_base, x_avail) = match x_scratch {
+            Some((xp, xb))
+                if xb > rem_avail
+                    && xp.0 != 0
+                    && xp.0.is_multiple_of(256)
+                    && xp != mxfp8_ptr
+                    && xp != x
+                    && xp != out =>
+            {
+                (xp, xb)
+            }
+            _ => (mxfp8_ptr.offset(w_total), rem_avail),
+        };
+        let mut tile_m = m.min(8192);
+        loop {
+            let x_e4m3 = align256(tile_m * k);
+            let x_scale = align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+                tile_m as u32,
+                k as u32,
+                spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+            ));
+            if x_e4m3 + x_scale <= x_avail {
+                break;
+            }
+            if tile_m <= 128 {
+                return Ok(false);
+            }
+            tile_m = (tile_m / 2).max(128) & !127usize;
+        }
+
+        let w_e4m3 = mxfp8_ptr;
+        let w_scale = mxfp8_ptr.offset(w_e4m3_bytes);
+        self.launch_nvfp4_to_mxfp8(nv_quant_k, nv, w_e4m3, w_scale, row_off, n_rows, k)?;
+
+        let mut r = 0usize;
+        while r < m {
+            let tm = (m - r).min(tile_m);
+            let x_scale = x_base.offset(align256(tm * k));
+            self.launch_bf16_to_mxfp8(
+                x_quant_k,
+                x.offset(r * lda * 2),
+                x_base,
+                x_scale,
+                tm,
+                k,
+                lda,
+            )?;
+            spark_runtime::cublaslt::mxfp8_gemm_block_scaled(
+                x_base.0,
+                x_scale.0,
+                w_e4m3.0,
+                w_scale.0,
+                out.offset(r * ldc * 2).0,
+                tm as u32,
+                n_rows as u32,
+                k as u32,
+                ldc as u32,
+                1.0,
+                0.0,
+                self.stream,
+            )?;
+            r += tm;
+        }
+        Ok(true)
+    }
+
+    /// Grouped direct NVFP4 -> MXFP8 projection (used for `attn_block` `wo_a`: 8 groups of
+    /// `1024 x 4096`), verifying upfront that all groups fit before launching any group so the
+    /// intermediate `64 MiB` BF16 dequant of `wo_a` is completely eliminated.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_linear_nvfp4_mxfp8_grouped(
+        &self,
+        x: DevicePtr,
+        lda: usize,
+        w: &Fp8Linear,
+        out: DevicePtr,
+        ldc: usize,
+        m: usize,
+        n_groups: usize,
+        group_n: usize,
+        group_k: usize,
+        wscratch: DevicePtr,
+    ) -> Result<bool> {
+        if w.k != group_k
+            || w.n != n_groups * group_n
+            || self.stream != self.gpu.default_stream()
+            || m < 256
+            || decode_pass()
+            || replay_pass()
+            || fp8_force_rowtile()
+            || w.weight.0 != 0
+            || !group_n.is_multiple_of(128)
+            || !group_k.is_multiple_of(128)
+            || !lda.is_multiple_of(4)
+            || lda < n_groups * group_k
+            || !ldc.is_multiple_of(8)
+            || ldc < n_groups * group_n
+            || !x.0.is_multiple_of(8)
+            || !out.0.is_multiple_of(16)
+        {
+            return Ok(false);
+        }
+        let (Some(nv), Some(_), Some(_), Some((mxfp8_ptr, mxfp8_bytes))) = (
+            w.nvfp4,
+            self.k.nvfp4_to_mxfp8_128x4,
+            self.k.bf16_to_mxfp8_128x4,
+            self.k.mxfp8_scratch,
+        ) else {
+            return Ok(false);
+        };
+        if !nv.e2m1.0.is_multiple_of(4) || !mxfp8_ptr.0.is_multiple_of(256) {
+            return Ok(false);
+        }
+        // Verify upfront that at least a 128-row activation tile fits alongside one group's weight.
+        let align256 = |v: usize| (v + 255) & !255;
+        let w_total = align256(group_n * group_k)
+            + align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+                group_n as u32,
+                group_k as u32,
+                spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+            ));
+        if w_total > mxfp8_bytes {
+            return Ok(false);
+        }
+        let x_scratch_bytes = w.n * w.k * 2;
+        let x_avail = (mxfp8_bytes - w_total).max(
+            if wscratch.0 != 0 && wscratch.0.is_multiple_of(256) && wscratch != mxfp8_ptr {
+                x_scratch_bytes
+            } else {
+                0
+            },
+        );
+        let min_x = align256(128 * group_k)
+            + align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+                128,
+                group_k as u32,
+                spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+            ));
+        if min_x > x_avail {
+            return Ok(false);
+        }
+        prof(self, "dense/gemm", || {
+            for g in 0..n_groups {
+                let ran = self.try_linear_nvfp4_mxfp8(
+                    x.offset(g * group_k * 2),
+                    lda,
+                    w,
+                    g * group_n,
+                    group_n,
+                    out.offset(g * group_n * 2),
+                    ldc,
+                    m,
+                    Some((wscratch, x_scratch_bytes)),
+                )?;
+                ensure!(ran, "grouped NVFP4->MXFP8 group {g} unexpectedly fell back");
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    /// Execute two projections sharing the same BF16 activation `x[m, k]` (`(wq_a, wkv)` or
+    /// `(shared.w1, shared.w3)`), quantizing `x` to OCP MXFP8 ONCE and reusing `(x_e4m3, x_scale)`
+    /// across both weights during prefill. Falls back to two `linear_fp8_tiled` calls otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_fp8_pair_shared_x(
+        &self,
+        x: DevicePtr,
+        w_a: &Fp8Linear,
+        out_a: DevicePtr,
+        w_b: &Fp8Linear,
+        out_b: DevicePtr,
+        wscratch: DevicePtr,
+        m: usize,
+    ) -> Result<()> {
+        let k = w_a.k;
+        if k == w_b.k
+            && self.stream == self.gpu.default_stream()
+            && (256..=8192).contains(&m)
+            && !decode_pass()
+            && !replay_pass()
+            && !fp8_force_rowtile()
+            && !(fp8_fused_all() && self.k.fp8_fused.is_some())
+            && k.is_multiple_of(128)
+            && w_a.n.is_multiple_of(128)
+            && w_b.n.is_multiple_of(128)
+            && x.0.is_multiple_of(8)
+            && wscratch.0.is_multiple_of(8)
+            && out_a.0.is_multiple_of(16)
+            && out_b.0.is_multiple_of(16)
+            && let Some(quant_k) = self.k.bf16_to_mxfp8_128x4
+            && let Some((mxfp8_ptr, mxfp8_bytes)) = self.k.mxfp8_scratch
+            && mxfp8_ptr.0.is_multiple_of(256)
+        {
+            let align256 = |v: usize| (v + 255) & !255;
+            let x_e4m3_bytes = align256(m * k);
+            let x_scale_bytes = align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+                m as u32,
+                k as u32,
+                spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+            ));
+            let x_total = x_e4m3_bytes + x_scale_bytes;
+            let w_bytes = |n: usize| {
+                align256(n * k)
+                    + align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+                        n as u32,
+                        k as u32,
+                        spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+                    ))
+            };
+            let max_w_total = w_bytes(w_a.n).max(w_bytes(w_b.n));
+            if x_total + max_w_total <= mxfp8_bytes {
+                let x_e4m3 = mxfp8_ptr;
+                let x_scale = mxfp8_ptr.offset(x_e4m3_bytes);
+                let w_e4m3 = mxfp8_ptr.offset(x_total);
+                return prof(self, "dense/gemm", || {
+                    self.launch_bf16_to_mxfp8(quant_k, x, x_e4m3, x_scale, m, k, k)?;
+                    for (w, out) in [(w_a, out_a), (w_b, out_b)] {
+                        let w_scale = w_e4m3.offset(align256(w.n * k));
+                        if w.weight.0 == 0
+                            && let (Some(nv), Some(nv_k)) = (w.nvfp4, self.k.nvfp4_to_mxfp8_128x4)
+                            && nv.e2m1.0.is_multiple_of(4)
+                        {
+                            self.launch_nvfp4_to_mxfp8(nv_k, nv, w_e4m3, w_scale, 0, w.n, k)?;
+                        } else {
+                            self.dequant(w, wscratch)?;
+                            self.launch_bf16_to_mxfp8(
+                                quant_k, wscratch, w_e4m3, w_scale, w.n, k, k,
+                            )?;
+                        }
+                        spark_runtime::cublaslt::mxfp8_gemm_block_scaled(
+                            x_e4m3.0,
+                            x_scale.0,
+                            w_e4m3.0,
+                            w_scale.0,
+                            out.0,
+                            m as u32,
+                            w.n as u32,
+                            k as u32,
+                            w.n as u32,
+                            1.0,
+                            0.0,
+                            self.stream,
+                        )?;
+                    }
+                    Ok(())
+                });
+            }
+        }
+        self.linear_fp8_tiled(x, w_a, wscratch, out_a, m)?;
+        self.linear_fp8_tiled(x, w_b, wscratch, out_b, m)
+    }
+
     pub fn linear_fp8_tiled(
         &self,
         x: DevicePtr,
@@ -997,7 +1960,7 @@ impl Ops<'_> {
         if m == 1 && decode_pass() && self.k.fp8_gemv_m1.is_some() {
             return self.fp8_gemv_m1(x, w, out, w.n, 0);
         }
-        if m <= GEMV_MAX_M && decode_pass() && self.k.fp8_gemv_m8.is_some() {
+        if m <= BATCH_VERIFY_MAX_T && decode_pass() && self.k.fp8_gemv_m8.is_some() {
             return self.fp8_gemv_rows(x, w.k, w, out, w.n, m, w.n, 0);
         }
         // The kernel choice depends on the WEIGHT (N, K) and pass kind only, never on M: every
@@ -1011,6 +1974,7 @@ impl Ops<'_> {
                 && w.n.is_multiple_of(128)
                 && w.k.is_multiple_of(32));
         if let Some(f) = self.k.fp8_fused
+            && w.weight.0 != 0
             && !fp8_force_rowtile()
             && fp8_policy() == Fp8Policy::Pinned
             && fused_here
@@ -1019,14 +1983,261 @@ impl Ops<'_> {
                 f.linear(self.gpu, x, w.k, w, out, w.n, m, self.stream)
             });
         }
+        let scratch_bytes = w.n * w.k * 2;
+        if m >= 256
+            && !fp8_force_rowtile()
+            && w.weight.0 == 0
+            && w.nvfp4.is_some()
+            && self.k.nvfp4_to_mxfp8_128x4.is_some()
+            && self.k.mxfp8_scratch.is_some()
+        {
+            let mut ran = false;
+            prof(self, "dense/gemm", || {
+                ran = self.try_linear_nvfp4_mxfp8(
+                    x,
+                    w.k,
+                    w,
+                    0,
+                    w.n,
+                    out,
+                    w.n,
+                    m,
+                    Some((scratch, scratch_bytes)),
+                )?;
+                Ok(())
+            })?;
+            if ran {
+                return Ok(());
+            }
+        }
         prof(self, "dense/dequant", || self.dequant(w, scratch))?;
         prof(self, "dense/gemm", || {
             if m > MM_TILE && !fp8_force_rowtile() {
-                self.linear_bf16_policy(x, w.k, scratch, out, w.n, m, w.n, w.k)
+                self.linear_bf16_policy_with_x_scratch(
+                    x,
+                    w.k,
+                    scratch,
+                    out,
+                    w.n,
+                    m,
+                    w.n,
+                    w.k,
+                    Some((scratch, scratch_bytes)),
+                )
             } else {
                 self.linear_bf16_tiled(x, w.k, scratch, out, w.n, m, w.n, w.k)
             }
         })
+    }
+
+    /// Like [`Self::linear_fp8_tiled`], but when the fallback bf16 dequantization of `w` exceeds
+    /// `scratch_bytes`, slices `w` along output rows (`n`) in multiples of 32 so oversized weights
+    /// (`engram.wkv`, `mtp.0.main_proj`) fit inside a smaller shared `wscratch` buffer with
+    /// bit-identical outputs.
+    ///
+    /// # Errors
+    /// Returns an error if `scratch_bytes` cannot hold even 32 dequantized rows of `w` or if any
+    /// underlying GPU launch fails.
+    pub fn linear_fp8_tiled_capped(
+        &self,
+        x: DevicePtr,
+        w: &Fp8Linear,
+        scratch: DevicePtr,
+        scratch_bytes: usize,
+        out: DevicePtr,
+        m: usize,
+    ) -> Result<()> {
+        if m == 1 && decode_pass() && self.k.fp8_gemv_m1.is_some() {
+            return self.fp8_gemv_m1(x, w, out, w.n, 0);
+        }
+        if m <= BATCH_VERIFY_MAX_T && decode_pass() && self.k.fp8_gemv_m8.is_some() {
+            return self.fp8_gemv_rows(x, w.k, w, out, w.n, m, w.n, 0);
+        }
+        let needed_bytes = w.n * w.k * 2;
+        if needed_bytes <= scratch_bytes {
+            return self.linear_fp8_tiled(x, w, scratch, out, m);
+        }
+        let fused_here = (fp8_fused_all() && fused_wins(w.n, w.k))
+            || (replay_fused_enabled()
+                && replay_pass()
+                && w.n.is_multiple_of(128)
+                && w.k.is_multiple_of(32));
+        if let Some(f) = self.k.fp8_fused
+            && w.weight.0 != 0
+            && !fp8_force_rowtile()
+            && fp8_policy() == Fp8Policy::Pinned
+            && fused_here
+        {
+            return prof(self, "dense/fused", || {
+                f.linear(self.gpu, x, w.k, w, out, w.n, m, self.stream)
+            });
+        }
+        let row_bytes = w.k * 2;
+        let raw_rows = scratch_bytes / row_bytes;
+        let max_rows = if raw_rows >= 128 {
+            raw_rows & !127usize
+        } else {
+            raw_rows & !31usize
+        };
+        ensure!(
+            max_rows >= 32,
+            "linear_fp8_tiled_capped: wscratch ({scratch_bytes} B) cannot hold 32 rows of k={}",
+            w.k
+        );
+        let mut r0 = 0usize;
+        while r0 < w.n {
+            let rn = (w.n - r0).min(max_rows);
+            let sub = w.row_slice(r0, rn)?;
+            if m >= 256
+                && !fp8_force_rowtile()
+                && sub.weight.0 == 0
+                && sub.nvfp4.is_some()
+                && self.k.nvfp4_to_mxfp8_128x4.is_some()
+                && self.k.mxfp8_scratch.is_some()
+            {
+                let mut ran = false;
+                prof(self, "dense/gemm", || {
+                    ran = self.try_linear_nvfp4_mxfp8(
+                        x,
+                        w.k,
+                        w,
+                        r0,
+                        rn,
+                        out.offset(r0 * 2),
+                        w.n,
+                        m,
+                        Some((scratch, scratch_bytes)),
+                    )?;
+                    Ok(())
+                })?;
+                if ran {
+                    r0 += rn;
+                    continue;
+                }
+            }
+            prof(self, "dense/dequant", || self.dequant(&sub, scratch))?;
+            prof(self, "dense/gemm", || {
+                if m > MM_TILE && !fp8_force_rowtile() {
+                    self.linear_bf16_policy_with_x_scratch(
+                        x,
+                        w.k,
+                        scratch,
+                        out.offset(r0 * 2),
+                        w.n,
+                        m,
+                        rn,
+                        w.k,
+                        Some((scratch, scratch_bytes)),
+                    )
+                } else {
+                    self.linear_bf16_tiled(x, w.k, scratch, out.offset(r0 * 2), w.n, m, rn, w.k)
+                }
+            })?;
+            r0 += rn;
+        }
+        Ok(())
+    }
+
+    /// Quantize `x` (strided `lda`) and `w` (contiguous `k`) on-the-fly from BF16 into OCP MXFP8
+    /// inside `scratch_ptr[..scratch_bytes]` (optionally staging quantized activations in
+    /// `x_scratch` after `w` is quantized when `x_scratch` is a dead transient dequant buffer)
+    /// and execute Blackwell `cublaslt::mxfp8_gemm_block_scaled`.
+    /// Returns `Ok(true)` if executed, `Ok(false)` if scratch cannot fit even 128 activation rows.
+    #[allow(clippy::too_many_arguments)]
+    fn try_linear_mxfp8_from_bf16(
+        &self,
+        quant_k: KernelHandle,
+        scratch_ptr: DevicePtr,
+        scratch_bytes: usize,
+        x: DevicePtr,
+        lda: usize,
+        w: DevicePtr,
+        out: DevicePtr,
+        ldc: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        x_scratch: Option<(DevicePtr, usize)>,
+    ) -> Result<bool> {
+        if !lda.is_multiple_of(4)
+            || lda < k
+            || !ldc.is_multiple_of(8)
+            || ldc < n
+            || !x.0.is_multiple_of(8)
+            || !w.0.is_multiple_of(8)
+            || !out.0.is_multiple_of(16)
+            || !scratch_ptr.0.is_multiple_of(256)
+        {
+            return Ok(false);
+        }
+        let align256 = |v: usize| (v + 255) & !255;
+        let w_e4m3_bytes = align256(n * k);
+        let w_scale_bytes = align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+            n as u32,
+            k as u32,
+            spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+        ));
+        let w_total = w_e4m3_bytes + w_scale_bytes;
+        if w_total > scratch_bytes {
+            return Ok(false);
+        }
+        let rem_avail = scratch_bytes - w_total;
+        let (x_e4m3, avail) = match x_scratch {
+            Some((xp, xb))
+                if xb > rem_avail
+                    && xp.0 != 0
+                    && xp.0.is_multiple_of(256)
+                    && xp != scratch_ptr
+                    && xp != x
+                    && xp != out =>
+            {
+                (xp, xb)
+            }
+            _ => (scratch_ptr.offset(w_total), rem_avail),
+        };
+        let mut tile_m = m.min(8192);
+        loop {
+            let x_e4m3_sz = align256(tile_m * k);
+            let x_scale = align256(spark_runtime::cublaslt::block_scale_padded_bytes(
+                tile_m as u32,
+                k as u32,
+                spark_runtime::cublaslt::MXFP8_BLOCK_SIZE,
+            ));
+            if x_e4m3_sz + x_scale <= avail {
+                break;
+            }
+            if tile_m <= 128 {
+                return Ok(false);
+            }
+            tile_m = (tile_m / 2).max(128) & !127usize;
+        }
+
+        let w_e4m3 = scratch_ptr;
+        let w_scale = scratch_ptr.offset(w_e4m3_bytes);
+        self.launch_bf16_to_mxfp8(quant_k, w, w_e4m3, w_scale, n, k, k)?;
+
+        let mut r = 0usize;
+        while r < m {
+            let tm = (m - r).min(tile_m);
+            let x_scale = x_e4m3.offset(align256(tm * k));
+            self.launch_bf16_to_mxfp8(quant_k, x.offset(r * lda * 2), x_e4m3, x_scale, tm, k, lda)?;
+            spark_runtime::cublaslt::mxfp8_gemm_block_scaled(
+                x_e4m3.0,
+                x_scale.0,
+                w_e4m3.0,
+                w_scale.0,
+                out.offset(r * ldc * 2).0,
+                tm as u32,
+                n as u32,
+                k as u32,
+                ldc as u32,
+                1.0,
+                0.0,
+                self.stream,
+            )?;
+            r += tm;
+        }
+        Ok(true)
     }
 
     /// A bf16 GEMM with M > MM_TILE issued under [`fp8_policy`] (the FP8 dense row policy).
@@ -1042,6 +2253,54 @@ impl Ops<'_> {
         n: usize,
         k: usize,
     ) -> Result<()> {
+        self.linear_bf16_policy_with_x_scratch(x, lda, w, out, ldc, m, n, k, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_bf16_policy_with_x_scratch(
+        &self,
+        x: DevicePtr,
+        lda: usize,
+        w: DevicePtr,
+        out: DevicePtr,
+        ldc: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        x_scratch: Option<(DevicePtr, usize)>,
+    ) -> Result<()> {
+        if self.stream == self.gpu.default_stream()
+            && m >= 256
+            && n.is_multiple_of(128)
+            && k.is_multiple_of(128)
+            && lda.is_multiple_of(4)
+            && lda >= k
+            && ldc.is_multiple_of(8)
+            && ldc >= n
+            && x.0.is_multiple_of(8)
+            && w.0.is_multiple_of(8)
+            && out.0.is_multiple_of(16)
+            && !decode_pass()
+            && !replay_pass()
+            && let Some(quant_k) = self.k.bf16_to_mxfp8_128x4
+            && let Some((scratch_ptr, scratch_bytes)) = self.k.mxfp8_scratch
+            && self.try_linear_mxfp8_from_bf16(
+                quant_k,
+                scratch_ptr,
+                scratch_bytes,
+                x,
+                lda,
+                w,
+                out,
+                ldc,
+                m,
+                n,
+                k,
+                x_scratch,
+            )?
+        {
+            return Ok(());
+        }
         let fm = fp8_fixed_m();
         match fp8_policy() {
             Fp8Policy::RowTile => self.linear_bf16_tiled(x, lda, w, out, ldc, m, n, k),
@@ -1067,9 +2326,351 @@ impl Ops<'_> {
         }
     }
 
+    /// Quantize `w` on GPU from FP8 block-32 to block-16 NVFP4 (`E2M1` + `u8` block scale +
+    /// `f32` row scale) and attach the device buffers to `w.nvfp4`.
+    pub fn quantize_fp8_linear_to_nvfp4(
+        &self,
+        w: &mut Fp8Linear,
+        track: &mut impl FnMut(DevicePtr),
+    ) -> Result<()> {
+        let kernel = self.k.nvfp4_quant.context(
+            "nvfp4_quant kernel not loaded (set ATLAS_DSV41_NVFP4_SPINE=1 or shared_only)",
+        )?;
+        ensure!(
+            w.k.is_multiple_of(16),
+            "NVFP4 spine requires K % 16 == 0, got K = {}",
+            w.k
+        );
+        let e2m1_bytes = w.n * (w.k / 2);
+        let bscale_bytes = w.n * (w.k / 16);
+        let rscale_bytes = w.n * 4;
+        let e2m1 = self.gpu.alloc(e2m1_bytes.max(256))?;
+        track(e2m1);
+        let bscale = self.gpu.alloc(bscale_bytes.max(256))?;
+        track(bscale);
+        let rscale = self.gpu.alloc(rscale_bytes.max(256))?;
+        track(rscale);
+
+        KernelLaunch::new(self.gpu, kernel)
+            .grid([w.n as u32, 1, 1])
+            .block([128, 1, 1])
+            .arg_ptr(w.weight)
+            .arg_ptr(w.scale)
+            .arg_ptr(e2m1)
+            .arg_ptr(bscale)
+            .arg_ptr(rscale)
+            .arg_i32(w.n as i32)
+            .arg_i32(w.k as i32)
+            .launch(self.stream)?;
+
+        w.nvfp4 = Some(Nvfp4SpineWeight {
+            e2m1,
+            bscale,
+            rscale,
+        });
+        Ok(())
+    }
+
+    /// Quantize `[vocab, hidden]` BF16 LM head on GPU into per-row `FP8_E4M3` + `f32` row scales.
+    pub fn quantize_head_to_fp8(
+        &self,
+        head_bf16: DevicePtr,
+        vocab: usize,
+        hidden: usize,
+        track: &mut impl FnMut(DevicePtr),
+    ) -> Result<Fp8HeadWeight> {
+        let kernel = self
+            .k
+            .fp8_head_quant
+            .context("fp8_head_quant not loaded (set ATLAS_DSV41_FP8_HEAD=1)")?;
+        let fp8 = self.gpu.alloc((vocab * hidden).max(256))?;
+        track(fp8);
+        let rscale = self.gpu.alloc((vocab * 4).max(256))?;
+        track(rscale);
+        KernelLaunch::new(self.gpu, kernel)
+            .grid([vocab as u32, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(head_bf16)
+            .arg_ptr(fp8)
+            .arg_ptr(rscale)
+            .arg_i32(vocab as i32)
+            .arg_i32(hidden as i32)
+            .launch(self.stream)?;
+        Ok(Fp8HeadWeight {
+            fp8,
+            rscale,
+            vocab,
+            hidden,
+        })
+    }
+
+    /// LM head projection (`[m, hidden] -> [m, vocab]`): dispatches to per-row `FP8_E4M3` GEMV
+    /// (chunked in strips of `GEMV_MAX_M = 8` rows) when `head_fp8` is present
+    /// (`ATLAS_DSV41_FP8_HEAD=1`), else `linear_bf16_tiled`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_head(
+        &self,
+        x: DevicePtr,
+        head_bf16: DevicePtr,
+        head_fp8: Option<Fp8HeadWeight>,
+        out: DevicePtr,
+        m: usize,
+        vocab: usize,
+        hidden: usize,
+    ) -> Result<()> {
+        if let (Some(fh), Some(kernel)) = (head_fp8, self.k.fp8_head_gemv_rows) {
+            // M >= 9 with N_CTA=32 SMEM-cached TC: reads the 662 MiB FP8 head ONCE per <= 64-row
+            // strip (4x less L2 activation traffic, zero split-K reduction).
+            let pick_head_n32 = |chunk: usize| {
+                if chunk <= 16 {
+                    self.k.fp8_head_tc_n32_m16
+                } else if chunk <= 32 {
+                    self.k.fp8_head_tc_n32_m32
+                } else {
+                    self.k.fp8_head_tc_n32_m64
+                }
+            };
+            if nvfp4_n32_enabled()
+                && m > GEMV_MAX_M
+                && hidden.is_multiple_of(64)
+                && vocab >= 1536
+                && Self::has_all_strip_kernels(m, 64, |c| pick_head_n32(c).is_some())
+            {
+                let mut row = 0;
+                while row < m {
+                    let chunk = (m - row).min(64);
+                    let k_n32 = pick_head_n32(chunk)
+                        .expect("head n32 strip kernel availability verified upfront");
+                    KernelLaunch::new(self.gpu, k_n32)
+                        .grid([(vocab as u32).div_ceil(32), 1, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(x.offset(row * hidden * 2))
+                        .arg_i32(hidden as i32)
+                        .arg_ptr(fh.fp8)
+                        .arg_ptr(fh.rscale)
+                        .arg_ptr(out.offset(row * vocab * 2))
+                        .arg_i32(vocab as i32)
+                        .arg_i32(vocab as i32)
+                        .arg_i32(hidden as i32)
+                        .arg_i32(chunk as i32)
+                        .launch(self.stream)?;
+                    row += chunk;
+                }
+                return Ok(());
+            }
+            // M in 8..=32 fallback: single-pass Split-K CTA Tensor Core reads the 662 MiB head ONCE.
+            let tc_kernel = if (8..=MM_TILE).contains(&m) {
+                self.k.fp8_head_tc_m16
+            } else if (MM_TILE + 1..=2 * MM_TILE).contains(&m) {
+                self.k.fp8_head_tc_m32
+            } else {
+                None
+            };
+            if hidden.is_multiple_of(64)
+                && let Some(tc_kernel) = tc_kernel
+            {
+                return KernelLaunch::new(self.gpu, tc_kernel)
+                    .grid([(vocab as u32).div_ceil(8), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(x)
+                    .arg_i32(hidden as i32)
+                    .arg_ptr(fh.fp8)
+                    .arg_ptr(fh.rscale)
+                    .arg_ptr(out)
+                    .arg_i32(vocab as i32)
+                    .arg_i32(vocab as i32)
+                    .arg_i32(hidden as i32)
+                    .arg_i32(m as i32)
+                    .launch(self.stream);
+            }
+            let mut row = 0;
+            while row < m {
+                let chunk = (m - row).min(GEMV_MAX_M);
+                KernelLaunch::new(self.gpu, kernel)
+                    .grid([(vocab as u32).div_ceil(GEMV_WARPS), 1, 1])
+                    .block([32 * GEMV_WARPS, 1, 1])
+                    .arg_ptr(x.offset(row * hidden * 2))
+                    .arg_i32(hidden as i32)
+                    .arg_ptr(fh.fp8)
+                    .arg_ptr(fh.rscale)
+                    .arg_ptr(out.offset(row * vocab * 2))
+                    .arg_i32(vocab as i32)
+                    .arg_i32(vocab as i32)
+                    .arg_i32(hidden as i32)
+                    .arg_i32(chunk as i32)
+                    .launch(self.stream)?;
+                row += chunk;
+            }
+            return Ok(());
+        }
+        ensure!(
+            head_bf16.0 != 0,
+            "linear_head: BF16 head weight was reclaimed without an active FP8 head kernel"
+        );
+        self.linear_bf16_tiled(x, hidden, head_bf16, out, vocab, m, vocab, hidden)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nvfp4_gemv_rows_inner(
+        &self,
+        kernel: KernelHandle,
+        x: DevicePtr,
+        ldx: usize,
+        nv: Nvfp4SpineWeight,
+        w: &Fp8Linear,
+        out: DevicePtr,
+        ldo: usize,
+        m: usize,
+        n_per_group: usize,
+        x_group_stride: usize,
+    ) -> Result<()> {
+        KernelLaunch::new(self.gpu, kernel)
+            .grid([(w.n as u32).div_ceil(GEMV_WARPS), 1, 1])
+            .block([32 * GEMV_WARPS, 1, 1])
+            .arg_ptr(x)
+            .arg_i32(ldx as i32)
+            .arg_ptr(nv.e2m1)
+            .arg_ptr(nv.bscale)
+            .arg_ptr(nv.rscale)
+            .arg_ptr(out)
+            .arg_i32(ldo as i32)
+            .arg_i32(w.n as i32)
+            .arg_i32(w.k as i32)
+            .arg_i32(m as i32)
+            .arg_i32(n_per_group as i32)
+            .arg_i32(x_group_stride as i32)
+            .launch(self.stream)
+    }
+
+    /// Fused NVFP4 shared expert `swiglu(x @ w1^T, x @ w3^T, limit)` for decode/verify passes
+    /// (`1 <= m <= BATCH_VERIFY_MAX_T`). Returns `Ok(true)` if dispatched, `Ok(false)` if the
+    /// caller should run the unfused `w1` + `w3` + `swiglu` path.
+    pub fn nvfp4_shared_swiglu(
+        &self,
+        x: DevicePtr,
+        w1: &Fp8Linear,
+        w3: &Fp8Linear,
+        out: DevicePtr,
+        m: usize,
+        limit: f32,
+    ) -> Result<bool> {
+        if !decode_pass() || !(1..=BATCH_VERIFY_MAX_T).contains(&m) || w1.n != w3.n || w1.k != w3.k
+        {
+            return Ok(false);
+        }
+        let (Some(nv1), Some(nv3)) = (w1.nvfp4, w3.nvfp4) else {
+            return Ok(false);
+        };
+        if m == 1
+            && w1.k.is_multiple_of(32)
+            && let Some(kernel) = self.k.nvfp4_shared_swiglu_m1
+        {
+            KernelLaunch::new(self.gpu, kernel)
+                .grid([(w1.n as u32).div_ceil(4), 1, 1])
+                .block([128, 1, 1])
+                .arg_ptr(x)
+                .arg_ptr(nv1.e2m1)
+                .arg_ptr(nv1.bscale)
+                .arg_ptr(nv1.rscale)
+                .arg_ptr(nv3.e2m1)
+                .arg_ptr(nv3.bscale)
+                .arg_ptr(nv3.rscale)
+                .arg_ptr(out)
+                .arg_i32(w1.n as i32)
+                .arg_i32(w1.k as i32)
+                .arg_f32(limit)
+                .launch(self.stream)?;
+            return Ok(true);
+        }
+        if m >= 2 && w1.k.is_multiple_of(128) && self.k.nvfp4_shared_swiglu_tc_m8.is_some() {
+            // M >= 9 with N >= 1536: high-reuse N_CTA=32 SMEM-cached TC (<= 64 rows per pass).
+            let pick_swiglu_n32 = |chunk: usize| {
+                if chunk <= 16 {
+                    self.k.nvfp4_shared_swiglu_tc_n32_m16
+                } else if chunk <= 32 {
+                    self.k.nvfp4_shared_swiglu_tc_n32_m32
+                } else {
+                    self.k.nvfp4_shared_swiglu_tc_n32_m64
+                }
+            };
+            if nvfp4_n32_enabled()
+                && m > GEMV_MAX_M
+                && w1.n >= 1536
+                && Self::has_all_strip_kernels(m, 64, |c| pick_swiglu_n32(c).is_some())
+            {
+                let mut row = 0;
+                while row < m {
+                    let chunk = (m - row).min(64);
+                    let k_n32 = pick_swiglu_n32(chunk)
+                        .expect("swiglu n32 strip kernel availability verified upfront");
+                    KernelLaunch::new(self.gpu, k_n32)
+                        .grid([(w1.n as u32).div_ceil(32), 1, 1])
+                        .block([128, 1, 1])
+                        .arg_ptr(x.offset(row * w1.k * 2))
+                        .arg_i32(w1.k as i32)
+                        .arg_ptr(nv1.e2m1)
+                        .arg_ptr(nv1.bscale)
+                        .arg_ptr(nv1.rscale)
+                        .arg_ptr(nv3.e2m1)
+                        .arg_ptr(nv3.bscale)
+                        .arg_ptr(nv3.rscale)
+                        .arg_ptr(out.offset(row * w1.n * 2))
+                        .arg_i32(w1.n as i32)
+                        .arg_i32(w1.n as i32)
+                        .arg_i32(w1.k as i32)
+                        .arg_i32(chunk as i32)
+                        .arg_f32(limit)
+                        .launch(self.stream)?;
+                    row += chunk;
+                }
+                return Ok(true);
+            }
+            let pick_swiglu_tc = |chunk: usize| {
+                if chunk <= GEMV_MAX_M {
+                    self.k.nvfp4_shared_swiglu_tc_m8
+                } else if chunk <= MM_TILE {
+                    self.k.nvfp4_shared_swiglu_tc_m16
+                } else {
+                    self.k.nvfp4_shared_swiglu_tc_m32
+                }
+            };
+            if !Self::has_all_strip_kernels(m, 2 * MM_TILE, |c| pick_swiglu_tc(c).is_some()) {
+                return Ok(false);
+            }
+            let mut row = 0;
+            while row < m {
+                let chunk = (m - row).min(2 * MM_TILE);
+                let kernel = pick_swiglu_tc(chunk)
+                    .expect("swiglu tc strip kernel availability verified upfront");
+                KernelLaunch::new(self.gpu, kernel)
+                    .grid([(w1.n as u32).div_ceil(8), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(x.offset(row * w1.k * 2))
+                    .arg_i32(w1.k as i32)
+                    .arg_ptr(nv1.e2m1)
+                    .arg_ptr(nv1.bscale)
+                    .arg_ptr(nv1.rscale)
+                    .arg_ptr(nv3.e2m1)
+                    .arg_ptr(nv3.bscale)
+                    .arg_ptr(nv3.rscale)
+                    .arg_ptr(out.offset(row * w1.n * 2))
+                    .arg_i32(w1.n as i32)
+                    .arg_i32(w1.n as i32)
+                    .arg_i32(w1.k as i32)
+                    .arg_i32(chunk as i32)
+                    .arg_f32(limit)
+                    .launch(self.stream)?;
+                row += chunk;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// `out[n] = x_g . dequant(w)[n]` for ONE activation row, reading the fp8 weight directly
-    /// (`dsv41_decode.cu`). Row n uses activation group `n / n_per_group`, which starts
-    /// `x_group_stride` elements after the previous one (0 for a plain linear).
+    /// (`dsv41_decode.cu`) or its block-16 NVFP4 shadow when `ATLAS_DSV41_NVFP4_SPINE=1`.
+    /// Row n uses activation group `n / n_per_group`, which starts `x_group_stride` elements
+    /// after the previous one (0 for a plain linear).
     pub fn fp8_gemv_m1(
         &self,
         x: DevicePtr,
@@ -1078,6 +2679,40 @@ impl Ops<'_> {
         n_per_group: usize,
         x_group_stride: usize,
     ) -> Result<()> {
+        if let Some(nv) = w.nvfp4 {
+            if w.k.is_multiple_of(32)
+                && x_group_stride.is_multiple_of(8)
+                && let Some(kernel) = self.k.nvfp4_gemv_m1
+            {
+                return KernelLaunch::new(self.gpu, kernel)
+                    .grid([(w.n as u32).div_ceil(4), 1, 1])
+                    .block([128, 1, 1])
+                    .arg_ptr(x)
+                    .arg_ptr(nv.e2m1)
+                    .arg_ptr(nv.bscale)
+                    .arg_ptr(nv.rscale)
+                    .arg_ptr(out)
+                    .arg_i32(w.n as i32)
+                    .arg_i32(w.k as i32)
+                    .arg_i32(n_per_group as i32)
+                    .arg_i32(x_group_stride as i32)
+                    .launch(self.stream);
+            }
+            if let Some(kernel) = self.k.nvfp4_gemv_rows {
+                return self.nvfp4_gemv_rows_inner(
+                    kernel,
+                    x,
+                    w.k,
+                    nv,
+                    w,
+                    out,
+                    w.n,
+                    1,
+                    n_per_group,
+                    x_group_stride,
+                );
+            }
+        }
         let kernel = self.k.fp8_gemv_m1.context("fp8 GEMV not loaded")?;
         ensure!(
             w.k.is_multiple_of(16) && (n_per_group == w.n || n_per_group.is_multiple_of(32)),
@@ -1099,8 +2734,9 @@ impl Ops<'_> {
             .launch(self.stream)
     }
 
-    /// [`Self::fp8_gemv_m1`] for `m` (<= 8) activation rows `ldx` elements apart, writing output
-    /// rows `ldo` apart. Each row is bit-identical to its own M = 1 call.
+    /// [`Self::fp8_gemv_m1`] for `m` (`1..=2*MM_TILE`) activation rows `ldx` elements apart, writing
+    /// output rows `ldo` apart. NVFP4 dispatches to Split-K CTA Tensor Core (`m16n8k16`) reading
+    /// weights ONCE per `<= 16`-row strip; native FP8 strip-mines `fp8_gemv_m8` in chunks of `<= 8`.
     #[allow(clippy::too_many_arguments)]
     pub fn fp8_gemv_rows(
         &self,
@@ -1113,8 +2749,122 @@ impl Ops<'_> {
         n_per_group: usize,
         x_group_stride: usize,
     ) -> Result<()> {
+        ensure!(
+            (1..=BATCH_VERIFY_MAX_T).contains(&m),
+            "small-M GEMV: m = {m}"
+        );
+        if let Some(nv) = w.nvfp4 {
+            if m == 1 && ldx == w.k && ldo == w.n {
+                return self.fp8_gemv_m1(x, w, out, n_per_group, x_group_stride);
+            }
+            let tc_aligned = w.k.is_multiple_of(128)
+                && (n_per_group == w.n || n_per_group.is_multiple_of(8))
+                && ldx.is_multiple_of(2)
+                && x_group_stride.is_multiple_of(2);
+            if m >= 2 && tc_aligned && self.k.nvfp4_tc_m8.is_some() {
+                // High-reuse N_CTA=32 SMEM-cached TC (4x less L2 activation traffic, zero split-K)
+                // for M >= 9 and large N >= 1536 (wq_b, wo_a, wo_b, shared.w2).
+                let n32_aligned = nvfp4_n32_enabled()
+                    && m > GEMV_MAX_M
+                    && w.n >= 1536
+                    && (n_per_group == w.n || n_per_group.is_multiple_of(32))
+                    && ldx.is_multiple_of(8)
+                    && x_group_stride.is_multiple_of(8);
+                let pick_nvfp4_n32 = |chunk: usize| {
+                    if chunk <= 16 {
+                        self.k.nvfp4_tc_n32_m16
+                    } else if chunk <= 32 {
+                        self.k.nvfp4_tc_n32_m32
+                    } else {
+                        self.k.nvfp4_tc_n32_m64
+                    }
+                };
+                if n32_aligned
+                    && Self::has_all_strip_kernels(m, 64, |c| pick_nvfp4_n32(c).is_some())
+                {
+                    let mut row = 0;
+                    while row < m {
+                        let chunk = (m - row).min(64);
+                        let k_n32 = pick_nvfp4_n32(chunk)
+                            .expect("nvfp4 n32 strip kernel availability verified upfront");
+                        KernelLaunch::new(self.gpu, k_n32)
+                            .grid([(w.n as u32).div_ceil(32), 1, 1])
+                            .block([128, 1, 1])
+                            .arg_ptr(x.offset(row * ldx * 2))
+                            .arg_i32(ldx as i32)
+                            .arg_ptr(nv.e2m1)
+                            .arg_ptr(nv.bscale)
+                            .arg_ptr(nv.rscale)
+                            .arg_ptr(out.offset(row * ldo * 2))
+                            .arg_i32(ldo as i32)
+                            .arg_i32(w.n as i32)
+                            .arg_i32(w.k as i32)
+                            .arg_i32(chunk as i32)
+                            .arg_i32(n_per_group as i32)
+                            .arg_i32(x_group_stride as i32)
+                            .launch(self.stream)?;
+                        row += chunk;
+                    }
+                    return Ok(());
+                }
+                let pick_nvfp4_tc = |chunk: usize| {
+                    if chunk <= GEMV_MAX_M {
+                        self.k.nvfp4_tc_m8.map(|k| (k, 256u32))
+                    } else if chunk <= MM_TILE {
+                        self.k.nvfp4_tc_m16.map(|k| (k, 128u32))
+                    } else {
+                        self.k.nvfp4_tc_m32.map(|k| (k, 128u32))
+                    }
+                };
+                if Self::has_all_strip_kernels(m, 2 * MM_TILE, |c| pick_nvfp4_tc(c).is_some()) {
+                    let mut row = 0;
+                    while row < m {
+                        let chunk = (m - row).min(2 * MM_TILE);
+                        let (kernel, block) = pick_nvfp4_tc(chunk)
+                            .expect("nvfp4 tc strip kernel availability verified upfront");
+                        KernelLaunch::new(self.gpu, kernel)
+                            .grid([(w.n as u32).div_ceil(8), 1, 1])
+                            .block([block, 1, 1])
+                            .arg_ptr(x.offset(row * ldx * 2))
+                            .arg_i32(ldx as i32)
+                            .arg_ptr(nv.e2m1)
+                            .arg_ptr(nv.bscale)
+                            .arg_ptr(nv.rscale)
+                            .arg_ptr(out.offset(row * ldo * 2))
+                            .arg_i32(ldo as i32)
+                            .arg_i32(w.n as i32)
+                            .arg_i32(w.k as i32)
+                            .arg_i32(chunk as i32)
+                            .arg_i32(n_per_group as i32)
+                            .arg_i32(x_group_stride as i32)
+                            .launch(self.stream)?;
+                        row += chunk;
+                    }
+                    return Ok(());
+                }
+            }
+            if let Some(kernel) = self.k.nvfp4_gemv_rows {
+                let mut row = 0;
+                while row < m {
+                    let chunk = (m - row).min(GEMV_MAX_M);
+                    self.nvfp4_gemv_rows_inner(
+                        kernel,
+                        x.offset(row * ldx * 2),
+                        ldx,
+                        nv,
+                        w,
+                        out.offset(row * ldo * 2),
+                        ldo,
+                        chunk,
+                        n_per_group,
+                        x_group_stride,
+                    )?;
+                    row += chunk;
+                }
+                return Ok(());
+            }
+        }
         let kernel = self.k.fp8_gemv_m8.context("small-M fp8 GEMV not loaded")?;
-        ensure!((1..=GEMV_MAX_M).contains(&m), "small-M fp8 GEMV: m = {m}");
         ensure!(
             w.k.is_multiple_of(16) && (n_per_group == w.n || n_per_group.is_multiple_of(32)),
             "fp8 GEMV extents: n {} k {} group {n_per_group}",
@@ -1125,21 +2875,27 @@ impl Ops<'_> {
             ldx.is_multiple_of(8),
             "fp8 GEMV: x row stride {ldx} must keep 16-byte alignment"
         );
-        KernelLaunch::new(self.gpu, kernel)
-            .grid([(w.n as u32).div_ceil(GEMV_WARPS), 1, 1])
-            .block([32 * GEMV_WARPS, 1, 1])
-            .arg_ptr(x)
-            .arg_ptr(w.weight)
-            .arg_ptr(w.scale)
-            .arg_ptr(out)
-            .arg_u32(w.n as u32)
-            .arg_u32(w.k as u32)
-            .arg_u32(n_per_group as u32)
-            .arg_u32(x_group_stride as u32)
-            .arg_u32(m as u32)
-            .arg_u32(ldx as u32)
-            .arg_u32(ldo as u32)
-            .launch(self.stream)
+        let mut row = 0;
+        while row < m {
+            let chunk = (m - row).min(GEMV_MAX_M);
+            KernelLaunch::new(self.gpu, kernel)
+                .grid([(w.n as u32).div_ceil(GEMV_WARPS), 1, 1])
+                .block([32 * GEMV_WARPS, 1, 1])
+                .arg_ptr(x.offset(row * ldx * 2))
+                .arg_ptr(w.weight)
+                .arg_ptr(w.scale)
+                .arg_ptr(out.offset(row * ldo * 2))
+                .arg_u32(w.n as u32)
+                .arg_u32(w.k as u32)
+                .arg_u32(n_per_group as u32)
+                .arg_u32(x_group_stride as u32)
+                .arg_u32(chunk as u32)
+                .arg_u32(ldx as u32)
+                .arg_u32(ldo as u32)
+                .launch(self.stream)?;
+            row += chunk;
+        }
+        Ok(())
     }
 
     /// `pos[i] = *dstart + i`, `wpos[i, j] = *dstart + i - (window-1) + j` (-1 below 0), for the
@@ -1188,7 +2944,23 @@ impl Ops<'_> {
     }
 
     /// Dequantize `w` to bf16 into `scratch` (at least `w.n * w.k * 2` bytes).
+    /// When the source FP8 spine was reclaimed (`w.weight == 0`), dequantizes from `w.nvfp4`.
     pub fn dequant(&self, w: &Fp8Linear, scratch: DevicePtr) -> Result<()> {
+        if w.weight.0 == 0
+            && let (Some(nv), Some(kernel)) = (w.nvfp4, self.k.nvfp4_dequant)
+        {
+            let blocks = w.n * (w.k / 16);
+            return KernelLaunch::new(self.gpu, kernel)
+                .grid([grid_1d(blocks)?, 1, 1])
+                .block([BLOCK, 1, 1])
+                .arg_ptr(nv.e2m1)
+                .arg_ptr(nv.bscale)
+                .arg_ptr(nv.rscale)
+                .arg_ptr(scratch)
+                .arg_i32(w.n as i32)
+                .arg_i32(w.k as i32)
+                .launch(self.stream);
+        }
         KernelLaunch::new(self.gpu, self.k.dequant)
             .grid([div_ceil(w.k as u32, BLOCK), w.n as u32, 1])
             .block([BLOCK, 1, 1])
@@ -1270,6 +3042,15 @@ pub fn bf16_tensor(store: &WeightStore, name: &str, shape: &[usize]) -> Result<D
     Ok(t.ptr)
 }
 
+/// Block-16 NVFP4 (`E2M1` + `u8` block scale + `f32` row scale) shadow of an [`Fp8Linear`]
+/// for decode/verify GEMV (`ATLAS_DSV41_NVFP4_SPINE=1`).
+#[derive(Clone, Copy, Debug)]
+pub struct Nvfp4SpineWeight {
+    pub e2m1: DevicePtr,
+    pub bscale: DevicePtr,
+    pub rscale: DevicePtr,
+}
+
 /// An FP8 e4m3 weight `[n, k]` with UE8M0 block-32 scales `[ceil(n/32), ceil(k/32)]`.
 #[derive(Clone, Copy, Debug)]
 pub struct Fp8Linear {
@@ -1277,9 +3058,56 @@ pub struct Fp8Linear {
     pub scale: DevicePtr,
     pub n: usize,
     pub k: usize,
+    pub nvfp4: Option<Nvfp4SpineWeight>,
 }
 
 impl Fp8Linear {
+    /// Returns a contiguous row slice `[row_start .. row_start + row_count, k]` of this linear.
+    ///
+    /// `row_start` must be a multiple of 32 (FP8 block-32 scale alignment), and `row_count` must
+    /// either be a multiple of 32 or reach `self.n`.
+    ///
+    /// # Errors
+    /// Returns an error if alignment or bounds checks fail.
+    pub fn row_slice(&self, row_start: usize, row_count: usize) -> Result<Self> {
+        ensure!(
+            row_start.is_multiple_of(32),
+            "Fp8Linear::row_slice: row_start {row_start} must be a multiple of 32"
+        );
+        ensure!(
+            row_count > 0 && row_start + row_count <= self.n,
+            "Fp8Linear::row_slice: [{row_start}..+{row_count}] out of bounds for n={}",
+            self.n
+        );
+        ensure!(
+            row_count.is_multiple_of(32) || row_start + row_count == self.n,
+            "Fp8Linear::row_slice: row_count {row_count} must be a multiple of 32 unless reaching n={}",
+            self.n
+        );
+        let weight = if self.weight.0 != 0 {
+            self.weight.offset(row_start * self.k)
+        } else {
+            DevicePtr(0)
+        };
+        let scale = if self.scale.0 != 0 {
+            self.scale.offset((row_start / 32) * self.k.div_ceil(32))
+        } else {
+            DevicePtr(0)
+        };
+        let nvfp4 = self.nvfp4.map(|nv| Nvfp4SpineWeight {
+            e2m1: nv.e2m1.offset(row_start * (self.k / 2)),
+            bscale: nv.bscale.offset(row_start * (self.k / 16)),
+            rscale: nv.rscale.offset(row_start * 4),
+        });
+        Ok(Self {
+            weight,
+            scale,
+            n: row_count,
+            k: self.k,
+            nvfp4,
+        })
+    }
+
     /// `prefix` is e.g. `layers.2.attn.wq_a` (reads `.weight` and `.scale`).
     pub fn load(store: &WeightStore, prefix: &str, n: usize, k: usize) -> Result<Self> {
         let w = store.get(&format!("{prefix}.weight"))?;
@@ -1311,6 +3139,7 @@ impl Fp8Linear {
             scale: s.ptr,
             n,
             k,
+            nvfp4: None,
         })
     }
 
@@ -1461,6 +3290,9 @@ mod tests {
             dense_gemv_small_m: true,
             hc_split: true,
             fp8_fused: false,
+            nvfp4_spine: false,
+            fp8_head: false,
+            fp8_embed: false,
         };
         let before = gpu.alloc_count();
         let k1 = Dsv41Kernels::load_with_flags(&gpu, flags).expect("load");
@@ -1528,5 +3360,81 @@ mod tests {
             plain_c[31] / 16.0
         );
         assert_ne!(fc, plain_c, "freqs_c must NOT be plain RoPE");
+    }
+
+    #[test]
+    fn nvfp4_spine_mode_parses_all_variants() {
+        assert_eq!(Nvfp4SpineMode::from_env_value(None), Nvfp4SpineMode::Off);
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("0")),
+            Nvfp4SpineMode::Off
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("off")),
+            Nvfp4SpineMode::Off
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("shared_only")),
+            Nvfp4SpineMode::SharedOnly
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("shared")),
+            Nvfp4SpineMode::SharedOnly
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("attn_only")),
+            Nvfp4SpineMode::AttnOnly
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("ATTN_ONLY")),
+            Nvfp4SpineMode::AttnOnly
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("attn")),
+            Nvfp4SpineMode::AttnOnly
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("1")),
+            Nvfp4SpineMode::All
+        );
+        assert_eq!(
+            Nvfp4SpineMode::from_env_value(Some("all")),
+            Nvfp4SpineMode::All
+        );
+    }
+
+    #[test]
+    fn fp8_linear_row_slice_offsets_fp8_and_nvfp4() {
+        let base = Fp8Linear {
+            weight: DevicePtr(0x10_0000),
+            scale: DevicePtr(0x20_0000),
+            n: 25_600,
+            k: 6_144,
+            nvfp4: Some(Nvfp4SpineWeight {
+                e2m1: DevicePtr(0x30_0000),
+                bscale: DevicePtr(0x40_0000),
+                rscale: DevicePtr(0x50_0000),
+            }),
+        };
+        let s = base.row_slice(5_120, 5_120).expect("aligned slice");
+        assert_eq!(s.n, 5_120);
+        assert_eq!(s.k, 6_144);
+        assert_eq!(s.weight.0, 0x10_0000 + (5_120 * 6_144) as u64);
+        assert_eq!(s.scale.0, 0x20_0000 + ((5_120 / 32) * (6_144 / 32)) as u64);
+        let nv = s.nvfp4.expect("nvfp4 preserved");
+        assert_eq!(nv.e2m1.0, 0x30_0000 + (5_120 * 3_072) as u64);
+        assert_eq!(nv.bscale.0, 0x40_0000 + (5_120 * 384) as u64);
+        assert_eq!(nv.rscale.0, 0x50_0000 + (5_120 * 4) as u64);
+
+        let reclaimed = Fp8Linear {
+            weight: DevicePtr(0),
+            scale: DevicePtr(0),
+            ..base
+        };
+        let sr = reclaimed.row_slice(10_240, 5_120).expect("reclaimed slice");
+        assert_eq!(sr.weight.0, 0);
+        assert_eq!(sr.scale.0, 0);
+        assert!(base.row_slice(16, 5_120).is_err());
+        assert!(base.row_slice(25_600, 32).is_err());
     }
 }

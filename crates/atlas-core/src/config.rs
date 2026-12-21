@@ -483,6 +483,9 @@ pub struct ModelConfig {
     /// GLM-5-Next-only KDA, sparse indexer, FFN schedule, and stop-token ABI.
     #[serde(skip)]
     pub glm5_next: Option<Glm5NextConfig>,
+    /// Muse Glimmer (`muse_glimmer`) scalars and per-layer NoPE/SWA schedules.
+    #[serde(skip)]
+    pub muse_glimmer: Option<MuseGlimmerConfig>,
     // ---- DeepSeek V4 / V4.1 family ----
     #[serde(default)]
     pub num_attention_heads_per_layer: Vec<usize>,
@@ -819,6 +822,12 @@ impl ModelConfig {
             .as_ref()
             .map(|config| config.eos_token_ids.clone())
             .filter(|ids| !ids.is_empty())
+            .or_else(|| {
+                self.muse_glimmer
+                    .as_ref()
+                    .map(|config| config.eos_token_ids.clone())
+                    .filter(|ids| !ids.is_empty())
+            })
             .unwrap_or_else(|| vec![self.eos_token_id])
     }
 }
@@ -887,9 +896,11 @@ pub(crate) use parsers::parse_deepseek_v41;
 
 pub use dispatch::parse_config;
 pub use glm5_next::{Glm5NextConfig, Glm5NextIndexerType, Glm5NextMlpType};
+mod muse_glimmer;
+pub use muse_glimmer::{MuseGlimmerAttnKind, MuseGlimmerConfig};
 pub(crate) use parsers::{
-    parse_gemma4_params, parse_glm5_next, parse_minimax_m2, parse_quantization_config_checked,
-    parse_vision_config,
+    parse_gemma4_params, parse_glm5_next, parse_minimax_m2, parse_muse_glimmer_params,
+    parse_quantization_config_checked, parse_vision_config,
 };
 pub use parsers::{parse_mistral_params, parse_quantization_config};
 

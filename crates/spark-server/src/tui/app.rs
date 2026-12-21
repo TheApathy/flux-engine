@@ -360,6 +360,7 @@ impl App {
             // Help owns its keys for the same reason the Library does: Esc
             // there means "back one step in the report pipeline".
             _ if self.section == Section::Help => self.on_help_key(key),
+            KeyCode::Char('u') => self.offload_loaded_model(),
             KeyCode::Esc => {
                 self.focus = Focus::Content;
                 self.log_scroll = None;

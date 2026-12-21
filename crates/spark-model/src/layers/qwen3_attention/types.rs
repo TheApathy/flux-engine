@@ -103,10 +103,18 @@ pub struct Qwen3AttentionLayer {
     pub(crate) k_eq_v: bool,
     /// Ones-filled BF16 weight buffer for the pure-RMSNorm v_norm path.
     pub(crate) v_norm_weight: Option<DenseWeight>,
-    /// Post-attention output norm (Gemma-4).
+    /// Post-attention output norm (Gemma-4 / Muse Glimmer).
     pub(crate) post_attn_out_norm: Option<DenseWeight>,
-    /// Post-FFN output norm (Gemma-4).
+    /// Post-FFN output norm (Gemma-4 / Muse Glimmer).
     pub(crate) post_ffn_out_norm: Option<DenseWeight>,
+    /// Optional epsilon override for `post_attn_out_norm` / `post_ffn_out_norm`
+    /// (Muse Glimmer uses `1e-8` on post norms and `1e-5` on pre norms).
+    pub(crate) post_norm_eps: Option<f32>,
+    /// Separate attention output gate projection (`self_attn.gate_proj`, Muse Glimmer):
+    /// `attn_out *= sigmoid(gate_proj(normed_input))` before `o_proj`.
+    pub(crate) attn_gate_proj: Option<QuantWeight>,
+    /// Transposed NVFP4 copy of `attn_gate_proj` for prefill GEMM.
+    pub(crate) attn_gate_proj_nvfp4_t: Option<QuantizedWeight>,
     /// Per-layer scalar (Gemma-4): hidden_states *= layer_scalar at end of forward.
     pub(crate) layer_scalar: Option<f32>,
     /// Secondary FFN (Gemma-4 26B MoE): runs in parallel with primary FFN (dense).

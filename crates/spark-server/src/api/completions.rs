@@ -1916,6 +1916,7 @@ mod completion_output_intervention_tests {
             request_tx,
             vision_config: None,
             dsv41: false,
+            muse_glimmer: false,
             dsv41_vision: None,
             default_temperature: 0.0,
             default_top_k: 0,

@@ -141,7 +141,7 @@ class Qwen4TwoPhaseTransposeSourceTests(unittest.TestCase):
         # GPU slab transpose or owned routed backing groups are active; the
         # original per-expert frees remain unchanged in the `else` branch.
         for phase, digest in [
-            ("B", "bdfdacbe8642ca767a24bcd19710f51492d018928d92f803fdbd1883f4e2de05"),
+            ("B", "cceca6fb8582ee4599a82c8bd64c1076006e7bf8849428a562cfc83b9730c10a"),
             ("D", "4db1d2f4478218b87ffa2e30be67d2cfb2128ed691312ce1f20f3d2b48c89dd9"),
         ]:
             self.assertEqual(hashlib.sha256(free_block(text, phase).encode()).hexdigest(), digest)

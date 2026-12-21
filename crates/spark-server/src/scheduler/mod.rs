@@ -77,6 +77,7 @@ mod spec_accept_log;
 mod spec_policy_accept;
 mod spec_step;
 mod spec_timing;
+pub mod spec_tree_verify;
 #[cfg(test)]
 mod speculation_control_tests;
 mod ssm_decode_ring;
@@ -556,12 +557,30 @@ pub fn run(
         }
     }
     if use_internal_spec {
+        let sampled_status = if internal_spec_sampled_enabled() {
+            "ON"
+        } else {
+            "OFF"
+        };
         tracing::info!(
-            "Internal DSpark speculative decoding: ENABLED (actual scheduler dispatch: Model::spec_verify/spec_commit; exact greedy requests only)"
+            "Internal DSpark speculative decoding: ENABLED (actual scheduler dispatch: Model::spec_verify/spec_commit; greedy C=1..=16 + sampled C=1..=16={sampled_status})"
         );
-        tracing::warn!(
-            "Internal DSpark sampled decoding: HOLD (temperature > 0 routes to ordinary decode until exact target-p/draft-q acceptance is qualified)"
-        );
+        let dsv41_rep = crate::dsv41::repetition::config();
+        if dsv41_rep.no_repeat_ngram > 0 {
+            tracing::warn!(
+                "Internal DSpark BLOCKED by DeepSeek-V4.1 no-repeat-ngram (DSV41_NO_REPEAT_NGRAM={}); unset or set DSV41_NO_REPEAT_NGRAM=0 to engage speculative decoding",
+                dsv41_rep.no_repeat_ngram
+            );
+        } else if dsv41_rep.cycle_break {
+            tracing::info!(
+                "DeepSeek-V4.1 cycle_break=true active inline with Internal DSpark (set ATLAS_DSV41_CYCLE_BREAK=0 to disable cycle breaking)"
+            );
+        }
+        if !internal_spec_sampled_enabled() {
+            tracing::warn!(
+                "Internal DSpark sampled decoding: OFF (ATLAS_DSV41_DSPARK_SAMPLED=0; temperature > 0 routes to ordinary decode)"
+            );
+        }
     }
     if force_disable_speculation {
         quant_self_proposer = None;
@@ -1182,9 +1201,63 @@ pub fn run(
                             &reflection_suppress_ids,
                             adaptive_sampling,
                         );
+                    } else if active.len() == 1
+                        && internal_spec_sampled_eligible(&active[0], &*model, adaptive_sampling)
+                    {
+                        // Single-sequence exact-rejection sampled DSpark (`T > 0`).
+                        step_internal_spec_sampled(
+                            &*model,
+                            &mut active,
+                            &mut cache_on_finish,
+                            think_end_token,
+                            think_start_token,
+                            code_fence_token,
+                            tool_call_start_token,
+                            tool_call_end_token,
+                            &reflection_suppress_ids,
+                            adaptive_sampling,
+                        );
+                    } else if active.len() >= 2
+                        && model.supports_batched_internal_spec()
+                        && active
+                            .iter()
+                            .all(|a| internal_spec_eligible(a, &*model, adaptive_sampling))
+                    {
+                        // Batched multi-sequence greedy DeepSeek-V4.1 DSpark (`C = 2..=16`).
+                        step_internal_spec_batch(
+                            &*model,
+                            &mut active,
+                            &mut cache_on_finish,
+                            think_end_token,
+                            think_start_token,
+                            code_fence_token,
+                            tool_call_start_token,
+                            tool_call_end_token,
+                            &reflection_suppress_ids,
+                            adaptive_sampling,
+                        );
+                    } else if active.len() >= 2
+                        && model.supports_batched_internal_spec()
+                        && active.iter().all(|a| {
+                            internal_spec_batch_sampled_seq_eligible(a, &*model, adaptive_sampling)
+                        })
+                    {
+                        // Batched multi-sequence exact-rejection sampled DeepSeek-V4.1 DSpark (`C = 2..=16, T > 0`).
+                        step_internal_spec_batch_sampled(
+                            &*model,
+                            &mut active,
+                            &mut cache_on_finish,
+                            think_end_token,
+                            think_start_token,
+                            code_fence_token,
+                            tool_call_start_token,
+                            tool_call_end_token,
+                            &reflection_suppress_ids,
+                            adaptive_sampling,
+                        );
                     } else {
                         // Internal-spec models own their entire speculation mode.
-                        // Ineligible/sampled/batched requests HOLD on serial decode
+                        // Ineligible/sampled/oversized requests HOLD on serial decode
                         // and may never fall through to an unrelated external path.
                         step_decode_only(
                             &*model,

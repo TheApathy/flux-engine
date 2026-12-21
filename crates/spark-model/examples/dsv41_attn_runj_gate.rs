@@ -19,7 +19,7 @@ use std::sync::Arc;
 use atlas_core::config::parse_config;
 use spark_model::layers::deepseek_v41_attn::core::{Dsv41SparseCore, HEAD_DIM, REPLAY_ROWS};
 use spark_model::layers::deepseek_v41_attn::index::INDEX_TOPK;
-use spark_model::weight_loader::deepseek_v41::attn_block::{AttnCore, CoreArgs};
+use spark_model::weight_loader::deepseek_v41::attn_block::{AttnCore, CoreArgs, RING};
 use spark_model::weight_loader::deepseek_v41::forward::{PassHook, PassKind};
 use spark_model::weight_loader::deepseek_v41::ops::{Dsv41Kernels, Ops, RopeSpec, bytemuck_i32};
 use spark_runtime::cuda_backend::AtlasCudaBackend;
@@ -102,6 +102,7 @@ impl G<'_> {
             qr: bufs[1],
             q: bufs[2],
             ring: bufs[3],
+            ring_len: RING,
             wpos: bufs[4],
             win_lo,
             sink: bufs[5],

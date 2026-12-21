@@ -43,7 +43,7 @@ use crate::layers::deepseek_v41_engram::{
 pub const ENGRAM_DEBUG_ENV: &str = "ATLAS_DSV41_ENGRAM_DEBUG";
 
 /// Prompts at least this long prefill in `max_chunk` pieces; shorter ones in [`SHORT_CHUNK`].
-pub const LONG_PROMPT: usize = 6144;
+pub const LONG_PROMPT: usize = 3072;
 /// The chunk for prompts under [`LONG_PROMPT`] tokens (measured faster than 3968 at 4096 tokens).
 pub const SHORT_CHUNK: usize = 2048;
 
@@ -129,7 +129,33 @@ pub enum PrefillMode {
 
 /// Per-pass hook for the sparse attention core, called once before the first layer of a pass.
 pub trait PassHook {
+    /// Allocate per-sequence KV caches for `seq_id` (no-op for single-slot cores).
+    fn alloc_slot(&self, _seq_id: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Free per-sequence KV caches for `seq_id` (no-op for single-slot cores).
+    fn free_slot(&self, _seq_id: u64) -> Result<()> {
+        Ok(())
+    }
+    /// Bind subsequent single-sequence pass calls to `seq_id` (no-op for single-slot cores).
+    fn select_slot(&self, _seq_id: u64) -> Result<()> {
+        Ok(())
+    }
     fn begin_pass(&self, kind: PassKind, start: usize, t: usize) -> Result<()>;
+    /// Begin a batched multi-sequence decode pass (`C = 2..=8`, one token per sequence).
+    fn begin_batch_decode(&self, _seq_ids: &[u64], _starts: &[usize]) -> Result<()> {
+        anyhow::bail!("this attention core does not support batched multi-sequence decode")
+    }
+    /// Begin a batched multi-sequence verify pass (`C >= 2`, `block_len` contiguous tokens per
+    /// sequence, `C * block_len <= MM_TILE`).
+    fn begin_batch_verify(
+        &self,
+        _seq_ids: &[u64],
+        _starts: &[usize],
+        _block_len: usize,
+    ) -> Result<()> {
+        anyhow::bail!("this attention core does not support batched multi-sequence verify")
+    }
     /// DSpark rollback contract: discard every position >= `n` after a Verify pass (resetting
     /// carried sequence length and index/candidate state; append-only window rings and compressed
     /// caches are overwritten on subsequent writes). The default REFUSES: a core that carries
@@ -156,8 +182,10 @@ pub struct V41Seq {
     /// Unique per allocation (process-wide): CUDA graphs bake this sequence's buffers in and
     /// are keyed by it, so a new sequence never replays a graph captured on a freed one.
     pub id: u64,
-    /// One window ring per layer, `[RING, 512]` bf16, slot = pos % RING.
+    /// One window ring per layer, `[ring_lens[l], 512]` bf16, slot = pos % ring_lens[l].
     pub rings: Vec<DevicePtr>,
+    /// Slot capacity of each layer's window ring (`rings[l]`).
+    pub ring_lens: Vec<usize>,
     pub hash: EngramHashState,
     /// Positions absorbed so far.
     pub len: usize,
@@ -196,6 +224,38 @@ pub struct V41Seq {
 
 impl V41Seq {
     pub fn new(gpu: &dyn GpuBackend, dims: &V41Dims, hash: EngramHashState) -> Result<Self> {
+        Self::new_with_ring_lens(gpu, dims, hash, RING, RING)
+    }
+
+    /// Allocate per-sequence rings sized to the configured prefill mode and `max_chunk`:
+    /// - Encoder layers (`L0..=20`) use `(max_chunk + WINDOW).clamp(DEC_RING, RING)` slots.
+    /// - Decoder layers (`L21..=39`) use `DEC_RING = 256` slots under `PrefillMode::Replay`
+    ///   (since Replay runs at most `WINDOW = 128` rows and decode/verify runs `<= 8` rows),
+    ///   saving `149.6 MiB/seq` at `chunk=8192` and `269.1 MiB/seq` at `chunk=2048`.
+    /// - Under `PrefillMode::Full` (debug), all 40 layers use the encoder ring capacity.
+    pub fn new_for_prefill(
+        gpu: &dyn GpuBackend,
+        dims: &V41Dims,
+        hash: EngramHashState,
+        max_chunk: usize,
+        replay_mode: bool,
+    ) -> Result<Self> {
+        let enc_ring = (max_chunk + WINDOW).clamp(attn_block::DEC_RING, RING);
+        let dec_ring = if replay_mode {
+            attn_block::DEC_RING
+        } else {
+            enc_ring
+        };
+        Self::new_with_ring_lens(gpu, dims, hash, enc_ring, dec_ring)
+    }
+
+    fn new_with_ring_lens(
+        gpu: &dyn GpuBackend,
+        dims: &V41Dims,
+        hash: EngramHashState,
+        enc_ring: usize,
+        dec_ring: usize,
+    ) -> Result<Self> {
         struct SeqAllocGuard<'a> {
             gpu: &'a dyn GpuBackend,
             ptrs: Vec<DevicePtr>,
@@ -225,10 +285,18 @@ impl V41Seq {
             ptrs: Vec::with_capacity(N_LAYERS + 2),
         };
         let mut rings = Vec::with_capacity(N_LAYERS);
-        for _ in 0..N_LAYERS {
-            let r = guard.alloc(RING * HEAD_DIM * 2)?;
-            gpu.memset(r, 0, RING * HEAD_DIM * 2)?;
+        let mut ring_lens = Vec::with_capacity(N_LAYERS);
+        for l in 0..N_LAYERS {
+            let rlen = if l <= ENCODER_LAST {
+                enc_ring
+            } else {
+                dec_ring
+            };
+            let bytes = rlen * HEAD_DIM * 2;
+            let r = guard.alloc(bytes)?;
+            gpu.memset(r, 0, bytes)?;
             rings.push(r);
+            ring_lens.push(rlen);
         }
         let tail_h = guard.alloc(WINDOW * dims.hc * dims.hidden * 2)?;
         let tail_pre = guard.alloc(WINDOW * dims.hc * 4)?;
@@ -237,6 +305,7 @@ impl V41Seq {
         Ok(Self {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             rings,
+            ring_lens,
             hash,
             len: 0,
             tail_h,
@@ -266,8 +335,13 @@ pub struct V41Forward {
     pub blocks: Vec<V41BlockWeights>,
     pub attn: Vec<V41AttnWeights>,
     pub embed: DevicePtr,
+    pub embed_fp8: Option<super::ops::Fp8HeadWeight>,
+    /// Cached BF16 copy of row `IMAGE_SENTINEL_ID` saved before `embed` is quantized to FP8 and
+    /// released, keeping vision padding splice functional under `ATLAS_DSV41_FP8_EMBED=1`.
+    pub embed_sentinel: Option<DevicePtr>,
     pub norm: DevicePtr,
     pub head: DevicePtr,
+    pub head_fp8: Option<super::ops::Fp8HeadWeight>,
     pub freqs_c: RopeTable,
     pub freqs_w: RopeTable,
     pub scratch: PassScratch,
@@ -400,16 +474,126 @@ impl V41Forward {
             }
             blocks.push(b);
         }
-        let attn = (0..n_layers)
+        let mut attn = (0..n_layers)
             .map(|l| V41AttnWeights::load(store, l, dims.hidden))
             .collect::<Result<Vec<_>>>()?;
+        let spine_mode = super::ops::nvfp4_spine_mode();
+        if spine_mode != super::ops::Nvfp4SpineMode::Off {
+            let quant_shared = matches!(
+                spine_mode,
+                super::ops::Nvfp4SpineMode::SharedOnly | super::ops::Nvfp4SpineMode::All
+            );
+            let quant_attn_bulk = matches!(
+                spine_mode,
+                super::ops::Nvfp4SpineMode::AttnOnly | super::ops::Nvfp4SpineMode::All
+            );
+            let quant_attn_sensitive = spine_mode == super::ops::Nvfp4SpineMode::All;
+            let t0 = std::time::Instant::now();
+            let mut total_bytes = 0usize;
+            let mut track = |p: DevicePtr| guard.track(p);
+            for (b, a) in blocks.iter_mut().zip(attn.iter_mut()) {
+                if quant_shared {
+                    for w in [&mut b.shared.w1, &mut b.shared.w2, &mut b.shared.w3] {
+                        ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
+                        total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                    }
+                }
+                if quant_attn_bulk {
+                    for w in [&mut a.wq_b, &mut a.wo_a, &mut a.wo_b] {
+                        ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
+                        total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                    }
+                }
+                if quant_attn_sensitive {
+                    for w in [&mut a.wq_a, &mut a.wkv] {
+                        ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
+                        total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                    }
+                    if let Some(engram) = &mut b.engram {
+                        ops.quantize_fp8_linear_to_nvfp4(&mut engram.wkv, &mut track)?;
+                        let w = &engram.wkv;
+                        total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+                    }
+                }
+            }
+            ops.gpu.synchronize(ops.stream)?;
+            let reclaim_fp8 = std::env::var("ATLAS_DSV41_NVFP4_RECLAIM_FP8").as_deref() != Ok("0");
+            let mut freed_bytes = 0usize;
+            if reclaim_fp8 {
+                use spark_runtime::weights::WeightDtype;
+                let mut release_linear =
+                    |l: usize, suffix: &str, w: &mut super::ops::Fp8Linear| -> Result<()> {
+                        let wname = format!("layers.{l}.{suffix}.weight");
+                        let sname = format!("layers.{l}.{suffix}.scale");
+                        freed_bytes += store.release_consumed_alias(
+                            &wname,
+                            w.weight,
+                            WeightDtype::FP8E4M3,
+                            ops.gpu,
+                        )?;
+                        freed_bytes += store.release_consumed_alias(
+                            &sname,
+                            w.scale,
+                            WeightDtype::FP8E8M0,
+                            ops.gpu,
+                        )?;
+                        w.weight = DevicePtr(0);
+                        w.scale = DevicePtr(0);
+                        Ok(())
+                    };
+                for (l, (b, a)) in blocks.iter_mut().zip(attn.iter_mut()).enumerate() {
+                    if quant_shared {
+                        for (suffix, w) in [
+                            ("ffn.shared_experts.w1", &mut b.shared.w1),
+                            ("ffn.shared_experts.w2", &mut b.shared.w2),
+                            ("ffn.shared_experts.w3", &mut b.shared.w3),
+                        ] {
+                            release_linear(l, suffix, w)?;
+                        }
+                    }
+                    if quant_attn_bulk {
+                        for (suffix, w) in [
+                            ("attn.wq_b", &mut a.wq_b),
+                            ("attn.wo_a", &mut a.wo_a),
+                            ("attn.wo_b", &mut a.wo_b),
+                        ] {
+                            release_linear(l, suffix, w)?;
+                        }
+                    }
+                    if quant_attn_sensitive {
+                        for (suffix, w) in [("attn.wq_a", &mut a.wq_a), ("attn.wkv", &mut a.wkv)] {
+                            release_linear(l, suffix, w)?;
+                        }
+                        if let Some(engram) = &mut b.engram {
+                            release_linear(l, "engram.wkv", &mut engram.wkv)?;
+                        }
+                    }
+                }
+            }
+            let scope_desc = match spine_mode {
+                super::ops::Nvfp4SpineMode::All => "shared + attn + engram",
+                super::ops::Nvfp4SpineMode::SharedOnly => "shared_only (attn stays FP8)",
+                super::ops::Nvfp4SpineMode::AttnOnly => {
+                    "attn_only (wq_b/wo_a/wo_b NVFP4; shared/wq_a/wkv/engram stay FP8)"
+                }
+                super::ops::Nvfp4SpineMode::Off => unreachable!(),
+            };
+            tracing::info!(
+                "dsv41: quantized {} layers of dense spine ({scope_desc}) to block-16 NVFP4 \
+                 ({:.2} GiB, reclaimed {:.2} GiB FP8) in {:.2}s",
+                n_layers,
+                total_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                freed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
+        }
+        // `EngramProj::forward` and `Dspark::seed` row-slice oversized linears (`engram.wkv`
+        // [25600, 6144] and `mtp.0.main_proj` [5120, 15360]) via `linear_fp8_tiled_capped`, so
+        // `wscratch` only needs to fit the largest per-layer attn/shared linear (80 MiB for
+        // `wq_b`/`wo_b`, down from 300 MiB for un-sliced `engram.wkv`).
         let largest = blocks
             .iter()
-            .flat_map(|b| {
-                [b.shared.w1, b.shared.w2, b.shared.w3]
-                    .into_iter()
-                    .chain(b.engram.as_ref().map(|e| e.wkv))
-            })
+            .flat_map(|b| [b.shared.w1, b.shared.w2, b.shared.w3].into_iter())
             .map(|w| w.n * w.k)
             .chain(attn.iter().map(|a| a.largest_weight()))
             .max()
@@ -428,9 +612,72 @@ impl V41Forward {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let embed = bf16_tensor(store, "embed.weight", &[vocab, dims.hidden])?;
+        let mut embed = bf16_tensor(store, "embed.weight", &[vocab, dims.hidden])?;
+        let mut embed_sentinel = None;
+        let embed_fp8 = if super::ops::fp8_embed_enabled() {
+            let t0 = std::time::Instant::now();
+            let sentinel_idx = super::image_splice::IMAGE_SENTINEL_ID as usize;
+            if sentinel_idx < vocab {
+                let row_bytes = dims.hidden * 2;
+                let sentinel_buf = ops.gpu.alloc(row_bytes)?;
+                guard.track(sentinel_buf);
+                ops.gpu.copy_d2d_async(
+                    embed.offset(sentinel_idx * row_bytes),
+                    sentinel_buf,
+                    row_bytes,
+                    ops.stream,
+                )?;
+                embed_sentinel = Some(sentinel_buf);
+            }
+            let mut track = |p: DevicePtr| guard.track(p);
+            let fe = ops.quantize_head_to_fp8(embed, vocab, dims.hidden, &mut track)?;
+            ops.gpu.synchronize(ops.stream)?;
+            let freed = store.release_consumed_alias(
+                "embed.weight",
+                embed,
+                spark_runtime::weights::WeightDtype::BF16,
+                ops.gpu,
+            )?;
+            embed = DevicePtr(0);
+            tracing::info!(
+                "dsv41: quantized embed [{vocab}, {}] to per-row FP8_E4M3 ({:.0} MiB, \
+                 reclaimed {:.0} MiB BF16, vision sentinel cached={}) in {:.2}s",
+                dims.hidden,
+                (vocab * dims.hidden) as f64 / (1024.0 * 1024.0),
+                freed as f64 / (1024.0 * 1024.0),
+                embed_sentinel.is_some(),
+                t0.elapsed().as_secs_f64()
+            );
+            Some(fe)
+        } else {
+            None
+        };
         let norm = bf16_tensor(store, "norm.weight", &[dims.hidden])?;
-        let head = bf16_tensor(store, "head.weight", &[vocab, dims.hidden])?;
+        let mut head = bf16_tensor(store, "head.weight", &[vocab, dims.hidden])?;
+        let head_fp8 = if super::ops::fp8_head_enabled() {
+            let t0 = std::time::Instant::now();
+            let mut track = |p: DevicePtr| guard.track(p);
+            let fh = ops.quantize_head_to_fp8(head, vocab, dims.hidden, &mut track)?;
+            ops.gpu.synchronize(ops.stream)?;
+            let freed = store.release_consumed_alias(
+                "head.weight",
+                head,
+                spark_runtime::weights::WeightDtype::BF16,
+                ops.gpu,
+            )?;
+            head = DevicePtr(0);
+            tracing::info!(
+                "dsv41: quantized LM head [{vocab}, {}] to per-row FP8_E4M3 ({:.0} MiB, \
+                 reclaimed {:.0} MiB BF16) in {:.2}s",
+                dims.hidden,
+                (vocab * dims.hidden) as f64 / (1024.0 * 1024.0),
+                freed as f64 / (1024.0 * 1024.0),
+                t0.elapsed().as_secs_f64()
+            );
+            Some(fh)
+        } else {
+            None
+        };
         let freqs_c = c.upload(ops.gpu, max_seq + 8)?;
         guard.track(freqs_c.cos);
         guard.track(freqs_c.sin);
@@ -449,8 +696,11 @@ impl V41Forward {
             dims,
             vocab,
             embed,
+            embed_fp8,
+            embed_sentinel,
             norm,
             head,
+            head_fp8,
             freqs_c,
             freqs_w,
             scratch,
@@ -493,9 +743,33 @@ impl V41Forward {
         Ok(())
     }
 
+    /// Destroy cached decode graphs captured against `seq_id` before freeing its buffers.
+    pub fn invalidate_graphs_for(&self, gpu: &dyn GpuBackend, seq_id: u64) -> Result<()> {
+        let Some(g) = &self.graph else {
+            return Ok(());
+        };
+        let mut cur = g.seq_id.lock().expect("graph seq poisoned");
+        if *cur != Some(seq_id) {
+            return Ok(());
+        }
+        let old = std::mem::take(&mut *g.graphs.lock().expect("graph cache poisoned"));
+        *cur = None;
+        if !old.is_empty() {
+            gpu.synchronize(gpu.default_stream())?;
+            for (_, h) in old {
+                gpu.destroy_graph(h)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Allocate the DSpark seed buffer (safe to call before or after [`Self::own_allocations`]).
+    ///
+    /// Sized to `128` rows (`tiled_rows(WINDOW.max(BATCH_VERIFY_MAX_T))`), matching the maximum
+    /// rows ever consumed by `Dspark::seed` (`WINDOW = 128` replay tail) and `batch_step`
+    /// (`BATCH_VERIFY_MAX_T = 80`), rather than `max_chunk` (`-236 MiB` at `chunk=8192`).
     pub fn enable_dspark_seed(&mut self, gpu: &dyn GpuBackend) -> Result<()> {
-        let rows = super::ops::tiled_rows(self.max_chunk.max(WINDOW));
+        let rows = super::ops::tiled_rows(WINDOW.max(super::ops::BATCH_VERIFY_MAX_T));
         let cols = super::mtp::DSPARK_TARGET_LAYERS.len() * self.dims.hidden;
         let p = gpu.alloc(rows * cols * 2)?;
         self.allocs.adopt(p);
@@ -527,6 +801,17 @@ impl V41Forward {
             a.adopt(t.sin);
         }
         a.adopt(self.ids_dev);
+        if let Some(fe) = self.embed_fp8 {
+            a.adopt(fe.fp8);
+            a.adopt(fe.rscale);
+        }
+        if let Some(sentinel) = self.embed_sentinel {
+            a.adopt(sentinel);
+        }
+        if let Some(fh) = self.head_fp8 {
+            a.adopt(fh.fp8);
+            a.adopt(fh.rscale);
+        }
         if let Some(p) = self.dspark_seed {
             a.adopt(p);
         }
@@ -540,9 +825,163 @@ impl V41Forward {
         for b in &self.blocks {
             if let Some(e) = &b.engram {
                 a.adopt(e.weight);
+                if let Some(nv) = e.wkv.nvfp4 {
+                    a.adopt(nv.e2m1);
+                    a.adopt(nv.bscale);
+                    a.adopt(nv.rscale);
+                }
+            }
+            for w in [&b.shared.w1, &b.shared.w2, &b.shared.w3] {
+                if let Some(nv) = w.nvfp4 {
+                    a.adopt(nv.e2m1);
+                    a.adopt(nv.bscale);
+                    a.adopt(nv.rscale);
+                }
+            }
+        }
+        for attn in &self.attn {
+            for w in [&attn.wq_a, &attn.wq_b, &attn.wkv, &attn.wo_a, &attn.wo_b] {
+                if let Some(nv) = w.nvfp4 {
+                    a.adopt(nv.e2m1);
+                    a.adopt(nv.bscale);
+                    a.adopt(nv.rscale);
+                }
+            }
+        }
+        if let Some(ds) = &self.dspark {
+            if let Some(nv) = ds.head.main_proj.nvfp4 {
+                a.adopt(nv.e2m1);
+                a.adopt(nv.bscale);
+                a.adopt(nv.rscale);
+            }
+            for blk in &ds.blocks {
+                for w in [
+                    &blk.shared.w1,
+                    &blk.shared.w2,
+                    &blk.shared.w3,
+                    &blk.attn.wq_a,
+                    &blk.attn.wq_b,
+                    &blk.attn.wkv,
+                    &blk.attn.wo_a,
+                    &blk.attn.wo_b,
+                ] {
+                    if let Some(nv) = w.nvfp4 {
+                        a.adopt(nv.e2m1);
+                        a.adopt(nv.bscale);
+                        a.adopt(nv.rscale);
+                    }
+                }
             }
         }
         self.allocs = a;
+    }
+
+    /// Quantizes DSpark drafter dense FP8 linears (`mtp.{0,1,2}` attention, shared experts, and
+    /// `mtp.0.main_proj`, ~539 MiB FP8 -> ~303 MiB NVFP4) whenever NVFP4 spine is active
+    /// (`All`, `AttnOnly`, or `SharedOnly`), reclaiming the source FP8 tensors from `store`.
+    /// Skips allocation entirely when backbone dense spine stays in FP8 (`Nvfp4SpineMode::Off`).
+    /// Call before [`Self::own_allocations`] and [`super::dspark::Dspark::new_with_apex`].
+    ///
+    /// # Errors
+    /// Returns an error if GPU quantization or store reclamation fails.
+    pub fn quantize_dspark_spine_to_nvfp4(&mut self, store: &WeightStore, ops: &Ops) -> Result<()> {
+        if super::ops::nvfp4_spine_mode() == super::ops::Nvfp4SpineMode::Off {
+            return Ok(());
+        }
+        let Some(ds) = &mut self.dspark else {
+            return Ok(());
+        };
+        struct AllocGuard<'a> {
+            gpu: &'a dyn GpuBackend,
+            ptrs: Vec<DevicePtr>,
+        }
+        impl Drop for AllocGuard<'_> {
+            fn drop(&mut self) {
+                for p in self.ptrs.drain(..).rev() {
+                    if let Err(e) = self.gpu.free(p) {
+                        tracing::warn!(
+                            "quantize_dspark_spine_to_nvfp4 cleanup: freeing {:#x} failed: {e}",
+                            p.0
+                        );
+                    }
+                }
+            }
+        }
+        let mut guard = AllocGuard {
+            gpu: ops.gpu,
+            ptrs: Vec::new(),
+        };
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        let mut track = |p: DevicePtr| guard.ptrs.push(p);
+        ops.quantize_fp8_linear_to_nvfp4(&mut ds.head.main_proj, &mut track)?;
+        {
+            let w = &ds.head.main_proj;
+            total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+        }
+        for blk in &mut ds.blocks {
+            for w in [
+                &mut blk.shared.w1,
+                &mut blk.shared.w2,
+                &mut blk.shared.w3,
+                &mut blk.attn.wq_a,
+                &mut blk.attn.wq_b,
+                &mut blk.attn.wkv,
+                &mut blk.attn.wo_a,
+                &mut blk.attn.wo_b,
+            ] {
+                ops.quantize_fp8_linear_to_nvfp4(w, &mut track)?;
+                total_bytes += w.n * (w.k / 2) + w.n * (w.k / 16) + w.n * 4;
+            }
+        }
+        ops.gpu.synchronize(ops.stream)?;
+        guard.ptrs.clear();
+
+        let reclaim_fp8 = std::env::var("ATLAS_DSV41_NVFP4_RECLAIM_FP8").as_deref() != Ok("0");
+        let mut freed_bytes = 0usize;
+        if reclaim_fp8 {
+            use spark_runtime::weights::WeightDtype;
+            let mut release_linear = |prefix: &str, w: &mut super::ops::Fp8Linear| -> Result<()> {
+                let wname = format!("{prefix}.weight");
+                let sname = format!("{prefix}.scale");
+                freed_bytes += store.release_consumed_alias(
+                    &wname,
+                    w.weight,
+                    WeightDtype::FP8E4M3,
+                    ops.gpu,
+                )?;
+                freed_bytes +=
+                    store.release_consumed_alias(&sname, w.scale, WeightDtype::FP8E8M0, ops.gpu)?;
+                w.weight = DevicePtr(0);
+                w.scale = DevicePtr(0);
+                Ok(())
+            };
+            release_linear("mtp.0.main_proj", &mut ds.head.main_proj)?;
+            for blk in &mut ds.blocks {
+                let k = blk.k;
+                for (suffix, w) in [
+                    ("ffn.shared_experts.w1", &mut blk.shared.w1),
+                    ("ffn.shared_experts.w2", &mut blk.shared.w2),
+                    ("ffn.shared_experts.w3", &mut blk.shared.w3),
+                    ("attn.wq_a", &mut blk.attn.wq_a),
+                    ("attn.wq_b", &mut blk.attn.wq_b),
+                    ("attn.wkv", &mut blk.attn.wkv),
+                    ("attn.wo_a", &mut blk.attn.wo_a),
+                    ("attn.wo_b", &mut blk.attn.wo_b),
+                ] {
+                    release_linear(&format!("mtp.{k}.{suffix}"), w)?;
+                }
+            }
+        }
+        tracing::info!(
+            "dsv41: quantized {} DSpark MTP dense blocks + main_proj to block-16 NVFP4 \
+             ({:.0} MiB, reclaimed {:.0} MiB FP8) in {:.2}s",
+            ds.blocks.len(),
+            total_bytes as f64 / (1024.0 * 1024.0),
+            freed_bytes as f64 / (1024.0 * 1024.0),
+            t0.elapsed().as_secs_f64()
+        );
+        Ok(())
     }
 
     fn rope(&self, layer: usize) -> &RopeTable {
@@ -591,6 +1030,18 @@ impl V41Forward {
         tap: &Tap,
     ) -> Result<()> {
         let s = &self.scratch;
+        let positions = if super::ops::graph_start().is_none() && !layers.is_empty() {
+            attn_block::upload_single_positions(
+                ops,
+                &self.attn_scratch,
+                start,
+                t,
+                self.freqs_c.positions.min(self.freqs_w.positions),
+            )?;
+            attn_block::SinglePositions::Preloaded
+        } else {
+            attn_block::SinglePositions::Upload
+        };
         for l in layers {
             let w = &self.blocks[l];
             if let (Some(e), Some(pre)) = (&w.engram, pre) {
@@ -698,6 +1149,12 @@ impl V41Forward {
                     .iter()
                     .position(|&x| x == l),
             ) {
+                let seed_cap = super::ops::tiled_rows(WINDOW.max(super::ops::BATCH_VERIFY_MAX_T));
+                ensure!(
+                    t <= seed_cap,
+                    "dspark_seed: layer {l} pass of {t} rows exceeds seed capacity {seed_cap} \
+                     (PrefillMode::Full cannot be combined with DSpark)"
+                );
                 let d = self.dims.hidden;
                 ops.hc_mean_bf16(
                     s.h,
@@ -711,7 +1168,9 @@ impl V41Forward {
             let adapter = AttnAdapter {
                 fwd: self,
                 ring: seq.rings[l],
+                ring_len: seq.ring_lens[l],
                 win_lo,
+                positions,
                 core,
                 tap,
             };
@@ -802,8 +1261,9 @@ impl V41Forward {
             .copy_h2d_async(&dead, self.scratch.engram_dead, ops.stream)?;
         ops.gpu
             .copy_h2d_async(bytemuck_u32(ids), self.ids_dev, ops.stream)?;
-        ops.embed(
+        ops.embed_maybe_fp8(
             self.embed,
+            self.embed_fp8,
             self.ids_dev,
             self.scratch.x,
             t,
@@ -814,7 +1274,15 @@ impl V41Forward {
         if !matches!(kind, PassKind::Decode | PassKind::Verify)
             && let Some(v) = &self.vision
         {
-            v.splice(ops.gpu, ops.stream, self.embed, ids, start, self.scratch.x)?;
+            v.splice_with_sentinel(
+                ops.gpu,
+                ops.stream,
+                self.embed,
+                self.embed_sentinel,
+                ids,
+                start,
+                self.scratch.x,
+            )?;
         }
         ops.hc_expand(
             self.scratch.x,
@@ -826,6 +1294,7 @@ impl V41Forward {
         // Decode-size kernels key on the PASS KIND (never on t): see ops::set_decode_pass.
         super::ops::set_decode_pass(matches!(kind, PassKind::Decode | PassKind::Verify));
         super::ops::set_replay_pass(matches!(kind, PassKind::Replay));
+        hook.select_slot(seq.id)?;
         hook.begin_pass(kind, start, t)?;
         moe.begin_pass(ids)?;
         self.run_layers(ops, seq, layers, t, start, 0, Some(&hashes), core, moe, tap)?;
@@ -977,6 +1446,7 @@ impl V41Forward {
                 .copy_d2d_async(seq.tail_pre, self.scratch.pre_mix, t * prow, ops.stream)?;
             super::ops::set_decode_pass(false);
             super::ops::set_replay_pass(true);
+            hook.select_slot(seq.id)?;
             hook.begin_pass(PassKind::Replay, start, t)?;
             ensure!(
                 seq.tail_ids.len() == t,
@@ -1000,22 +1470,26 @@ impl V41Forward {
             r?;
         }
         prof(ops, "head", || {
-            super::fwd::final_logits_last_row(
+            super::fwd::final_logits_last_row_head(
                 ops,
                 &self.dims,
                 &self.scratch,
                 t,
                 self.norm,
                 self.head,
+                self.head_fp8,
                 self.vocab,
                 logits,
             )
         })
     }
 
-    /// The whole prompt: chunks of `max_chunk`, then [`Self::finish_prefill`].
+    /// Encoder chunks over `ids` (split into `prefill_chunk_len(ids.len())` pieces) with
+    /// background engram NVMe gather overlap when `ATLAS_DSV41_ENGRAM_PREFETCH != 0`.
+    /// Used by both [`Self::prefill`] (final prompt segment) and non-final scheduler prefill
+    /// chunks so multi-chunk 128K prompts overlap `engram.gather` on EVERY chunk, not only the last.
     #[allow(clippy::too_many_arguments)]
-    pub fn prefill(
+    pub fn prefill_chunks_with_prefetch(
         &self,
         ops: &Ops,
         seq: &mut V41Seq,
@@ -1025,7 +1499,6 @@ impl V41Forward {
         core: &dyn AttnCore,
         moe: &dyn V41RoutedMoe,
         tap: &Tap,
-        logits: DevicePtr,
     ) -> Result<()> {
         ensure!(!ids.is_empty(), "empty prompt");
         let chunk_len = self.prefill_chunk_len(ids.len());
@@ -1035,7 +1508,7 @@ impl V41Forward {
             for chunk in ids.chunks(chunk_len) {
                 self.prefill_chunk(ops, seq, chunk, mode, hook, core, moe, tap)?;
             }
-            return self.finish_prefill(ops, seq, mode, hook, core, moe, tap, logits);
+            return Ok(());
         }
 
         // Real overlap requires the chunk loop (this thread's GPU work) to run INSIDE the same
@@ -1060,7 +1533,7 @@ impl V41Forward {
             jobs.len(),
             staging_bytes as f64 / (1024.0 * 1024.0)
         );
-        let (tx, rx) = std::sync::mpsc::channel::<((usize, usize), Result<Vec<f32>>)>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<((usize, usize), Result<Vec<f32>>)>(2);
         std::thread::scope(|scope| -> Result<()> {
             scope.spawn(move || {
                 for (start, l, row_ids) in jobs {
@@ -1108,7 +1581,24 @@ impl V41Forward {
             }
             drop(seq_guard);
             Ok(())
-        })?;
+        })
+    }
+
+    /// The whole prompt: chunks of `max_chunk`, then [`Self::finish_prefill`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn prefill(
+        &self,
+        ops: &Ops,
+        seq: &mut V41Seq,
+        ids: &[u32],
+        mode: PrefillMode,
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+    ) -> Result<()> {
+        self.prefill_chunks_with_prefetch(ops, seq, ids, mode, hook, core, moe, tap)?;
         self.finish_prefill(ops, seq, mode, hook, core, moe, tap, logits)
     }
 
@@ -1150,13 +1640,14 @@ impl V41Forward {
             tap,
         )?;
         prof(ops, "head", || {
-            super::fwd::final_logits_rows(
+            super::fwd::final_logits_rows_head(
                 ops,
                 &self.dims,
                 &self.scratch,
                 ids.len(),
                 self.norm,
                 self.head,
+                self.head_fp8,
                 self.vocab,
                 logits,
             )
@@ -1181,6 +1672,7 @@ impl V41Forward {
         if n == seq.len {
             return Ok(());
         }
+        hook.select_slot(seq.id)?;
         hook.rollback(ops, n)?;
         seq.hash.rollback(n)?;
         seq.len = n;
@@ -1270,13 +1762,333 @@ impl V41Forward {
             tap,
         )?;
         prof(ops, "head", || {
-            super::fwd::final_logits_last_row(
+            super::fwd::final_logits_last_row_head(
                 ops,
                 &self.dims,
                 &self.scratch,
                 1,
                 self.norm,
                 self.head,
+                self.head_fp8,
+                self.vocab,
+                logits,
+            )
+        })
+    }
+
+    /// One batched multi-sequence decode step (`C = 1..=GEMV_MAX_M`), writing bf16 logits
+    /// `[C, vocab]` to `logits`. For `C == 1`, delegates to [`Self::decode`] (preserving CUDA
+    /// graphs). For `C >= 2`, runs eager decode-size kernels reading every weight matrix once
+    /// across all sequences while routing attention & engram state independently per sequence.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_batch(
+        &self,
+        ops: &Ops,
+        seqs: &mut [&mut V41Seq],
+        tokens: &[u32],
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+    ) -> Result<()> {
+        let c = seqs.len();
+        ensure!(
+            c >= 1 && c == tokens.len() && c <= super::ops::GEMV_MAX_M,
+            "decode_batch: bad batch size {c} (tokens={}, max={})",
+            tokens.len(),
+            super::ops::GEMV_MAX_M
+        );
+        if c == 1 {
+            return self.decode(ops, seqs[0], tokens[0], hook, core, moe, tap, logits);
+        }
+        self.batch_step(ops, seqs, tokens, 1, hook, core, moe, tap, logits)
+    }
+
+    /// One batched multi-sequence DSpark verify pass (`C >= 1`, `block_len = k + 1` contiguous
+    /// tokens per sequence, `C * block_len <= MM_TILE`), writing bf16 logits
+    /// `[C * block_len, vocab]` to `logits`. Every weight matrix (dense spine, attention, routed
+    /// MoE `V2-Verify`, and FP8 LM head TC) is read once across all `C * block_len` rows. Follow
+    /// with per-sequence [`Self::rollback`] to each sequence's accepted length.
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_batch(
+        &self,
+        ops: &Ops,
+        seqs: &mut [&mut V41Seq],
+        block_ids: &[u32],
+        block_len: usize,
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+    ) -> Result<()> {
+        let c = seqs.len();
+        ensure!(
+            c >= 1
+                && (1..=super::dspark::T_VERIFY).contains(&block_len)
+                && block_ids.len() == c * block_len
+                && c * block_len <= super::ops::BATCH_VERIFY_MAX_T,
+            "verify_batch: bad shape c={c} block_len={block_len} ids={} max_total={}",
+            block_ids.len(),
+            super::ops::BATCH_VERIFY_MAX_T
+        );
+        if c == 1 {
+            return self.verify(ops, seqs[0], block_ids, hook, core, moe, tap, logits);
+        }
+        self.batch_step(
+            ops, seqs, block_ids, block_len, hook, core, moe, tap, logits,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn batch_step(
+        &self,
+        ops: &Ops,
+        seqs: &mut [&mut V41Seq],
+        block_ids: &[u32],
+        block_len: usize,
+        hook: &dyn PassHook,
+        core: &dyn AttnCore,
+        moe: &dyn V41RoutedMoe,
+        tap: &Tap,
+        logits: DevicePtr,
+    ) -> Result<()> {
+        let c = seqs.len();
+        let total_t = c * block_len;
+        let mut seq_ids = Vec::with_capacity(c);
+        let mut starts = Vec::with_capacity(c);
+        let mut hashes = Vec::with_capacity(total_t * 2 * 24);
+        let mut dead = Vec::with_capacity(total_t * N_HEAD_COLS);
+        for (b, seq) in seqs.iter_mut().enumerate() {
+            let start = seq.len;
+            ensure!(
+                start + block_len <= self.max_seq,
+                "batch_step: seq {} position {} exceeds max_seq {}",
+                seq.id,
+                start + block_len,
+                self.max_seq
+            );
+            let ids_b = &block_ids[b * block_len..(b + 1) * block_len];
+            seq_ids.push(seq.id);
+            starts.push(start);
+            let h = seq.hash.forward(ids_b, start, None)?;
+            hashes.extend_from_slice(&h);
+            // Compute dead heads strictly per sequence so sequence b-1 never leaks into sequence b.
+            dead.extend(engram_dead_heads(ids_b).into_iter().map(u8::from));
+        }
+
+        let s = &self.scratch;
+        let prefetch_engram = !self.engram.is_empty()
+            && std::env::var("ATLAS_DSV41_ENGRAM_PREFETCH").as_deref() != Ok("0");
+        let engram_jobs: Vec<(usize, Vec<i64>)> = if prefetch_engram {
+            self.engram
+                .iter()
+                .map(|&(l, _)| {
+                    let li = if l == 1 { 0 } else { 1 };
+                    let rows: Vec<i64> = (0..total_t)
+                        .flat_map(|tok| {
+                            hashes[(tok * 2 + li) * 24..(tok * 2 + li + 1) * 24]
+                                .iter()
+                                .copied()
+                        })
+                        .collect();
+                    (l, rows)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        std::thread::scope(|scope| -> Result<()> {
+            let rx = if !engram_jobs.is_empty() {
+                let (tx, rx) =
+                    std::sync::mpsc::sync_channel::<(usize, Result<Vec<f32>>)>(engram_jobs.len());
+                scope.spawn(move || {
+                    for (l, row_ids) in engram_jobs {
+                        let Some((_, g)) = self.engram.iter().find(|(el, _)| *el == l) else {
+                            let _ = tx
+                                .send((l, Err(anyhow::anyhow!("no engram gather for layer {l}"))));
+                            return;
+                        };
+                        if tx.send((l, g.gather_rows_host(&row_ids, total_t))).is_err() {
+                            return;
+                        }
+                    }
+                });
+                Some(rx)
+            } else {
+                None
+            };
+
+            let mut prefetched_rows: std::collections::HashMap<usize, Vec<f32>> =
+                std::collections::HashMap::with_capacity(self.engram.len());
+
+            let run_res = (|| -> Result<()> {
+                ops.gpu.copy_h2d_async(&dead, s.engram_dead, ops.stream)?;
+                ops.gpu
+                    .copy_h2d_async(bytemuck_u32(block_ids), self.ids_dev, ops.stream)?;
+                attn_block::upload_batch_positions(
+                    ops,
+                    &self.attn_scratch,
+                    &starts,
+                    block_len,
+                    self.freqs_c.positions.min(self.freqs_w.positions),
+                )?;
+                ops.embed_maybe_fp8(
+                    self.embed,
+                    self.embed_fp8,
+                    self.ids_dev,
+                    s.x,
+                    total_t,
+                    self.dims.hidden,
+                )?;
+                ops.hc_expand(s.x, s.h, s.pre_mix, total_t, self.dims.hidden)?;
+
+                super::ops::set_graph_start(None);
+                super::ops::set_decode_pass(true);
+                super::ops::set_replay_pass(false);
+                if block_len == 1 {
+                    hook.begin_batch_decode(&seq_ids, &starts)?;
+                } else {
+                    hook.begin_batch_verify(&seq_ids, &starts, block_len)?;
+                }
+                moe.begin_pass(block_ids)?;
+
+                let mut layer_rings = Vec::with_capacity(c);
+                for l in 0..self.blocks.len() {
+                    let w = &self.blocks[l];
+                    if let Some(e) = &w.engram {
+                        if let Some(rx) = &rx {
+                            while !prefetched_rows.contains_key(&l) {
+                                let (recv_l, host_res) = rx.recv().context(
+                                    "batch_step engram prefetch ended before layer rows arrived",
+                                )?;
+                                prefetched_rows.insert(recv_l, host_res?);
+                            }
+                            let host = prefetched_rows
+                                .remove(&l)
+                                .with_context(|| format!("missing prefetched engram layer {l}"))?;
+                            prof(ops, "engram.upload_prefetched", || {
+                                EngramGather::upload_rows(
+                                    &host,
+                                    s.engram_rows,
+                                    ops.gpu,
+                                    ops.stream,
+                                    l,
+                                )
+                            })?;
+                        } else {
+                            let li = if l == 1 { 0 } else { 1 };
+                            let rows: Vec<i64> = (0..total_t)
+                                .flat_map(|tok| {
+                                    hashes[(tok * 2 + li) * 24..(tok * 2 + li + 1) * 24]
+                                        .iter()
+                                        .copied()
+                                })
+                                .collect();
+                            let g = &self
+                                .engram
+                                .iter()
+                                .find(|(el, _)| *el == l)
+                                .context("no engram gather")?
+                                .1;
+                            prof(ops, "engram.gather", || {
+                                g.gather_rows_gpu(
+                                    &rows,
+                                    total_t,
+                                    s.engram_rows,
+                                    ops.gpu,
+                                    ops.stream,
+                                )
+                            })?;
+                        }
+                        prof(ops, "engram.proj", || {
+                            e.forward(
+                                ops,
+                                s.h,
+                                s.engram_rows,
+                                s.engram_dead,
+                                total_t,
+                                s,
+                                &self.dims,
+                            )
+                        })?;
+                    }
+                    if let (Some(seed), Some(col)) = (
+                        self.dspark_seed,
+                        super::mtp::DSPARK_TARGET_LAYERS
+                            .iter()
+                            .position(|&x| x == l),
+                    ) {
+                        let seed_cap =
+                            super::ops::tiled_rows(WINDOW.max(super::ops::BATCH_VERIFY_MAX_T));
+                        ensure!(
+                            total_t <= seed_cap,
+                            "dspark_seed: batch layer {l} total_t {total_t} exceeds seed capacity {seed_cap}"
+                        );
+                        let d = self.dims.hidden;
+                        ops.hc_mean_bf16(
+                            s.h,
+                            seed,
+                            total_t,
+                            d,
+                            super::mtp::DSPARK_TARGET_LAYERS.len() * d,
+                            col * d,
+                        )?;
+                    }
+                    layer_rings.clear();
+                    let ring_len = seqs[0].ring_lens[l];
+                    for seq in seqs.iter() {
+                        ensure!(
+                            seq.ring_lens[l] == ring_len,
+                            "batch_step: layer {l} ring_len mismatch ({} != {ring_len})",
+                            seq.ring_lens[l]
+                        );
+                        layer_rings.push(seq.rings[l]);
+                    }
+                    let adapter = BatchAttnAdapter {
+                        fwd: self,
+                        rings: &layer_rings,
+                        ring_len,
+                        seq_ids: &seq_ids,
+                        starts: &starts,
+                        block_len,
+                        core,
+                        tap,
+                    };
+                    block(
+                        ops,
+                        w,
+                        &self.dims,
+                        s,
+                        total_t,
+                        0,
+                        &adapter,
+                        moe,
+                        tap,
+                        BlockControl::None,
+                    )?;
+                }
+                Ok(())
+            })();
+            // Drop receiver before leaving scope so a background gather stops promptly on error.
+            drop(rx);
+            run_res
+        })?;
+
+        for seq in seqs.iter_mut() {
+            seq.len += block_len;
+        }
+        prof(ops, "head", || {
+            super::fwd::final_logits_rows_head(
+                ops,
+                &self.dims,
+                s,
+                total_t,
+                self.norm,
+                self.head,
+                self.head_fp8,
                 self.vocab,
                 logits,
             )
@@ -1406,6 +2218,7 @@ impl V41Forward {
             ));
         super::ops::set_graph_start(Some(g.dstart));
         let r = (|| -> Result<()> {
+            hook.select_slot(seq.id)?;
             if replay {
                 hook.replay_step(kind, start, t)?;
             } else {
@@ -1524,7 +2337,14 @@ impl V41Forward {
         let s = &self.scratch;
         let last = layers.end == self.blocks.len();
         if layers.start == 0 {
-            ops.embed(self.embed, self.ids_dev, s.x, t, self.dims.hidden)?;
+            ops.embed_maybe_fp8(
+                self.embed,
+                self.embed_fp8,
+                self.ids_dev,
+                s.x,
+                t,
+                self.dims.hidden,
+            )?;
             ops.hc_expand(s.x, s.h, s.pre_mix, t, self.dims.hidden)?;
         }
         self.run_layers_pre(
@@ -1544,11 +2364,27 @@ impl V41Forward {
             return Ok(());
         }
         match kind {
-            PassKind::Decode => super::fwd::final_logits_last_row(
-                ops, &self.dims, s, t, self.norm, self.head, self.vocab, logits,
+            PassKind::Decode => super::fwd::final_logits_last_row_head(
+                ops,
+                &self.dims,
+                s,
+                t,
+                self.norm,
+                self.head,
+                self.head_fp8,
+                self.vocab,
+                logits,
             ),
-            _ => super::fwd::final_logits_rows(
-                ops, &self.dims, s, t, self.norm, self.head, self.vocab, logits,
+            _ => super::fwd::final_logits_rows_head(
+                ops,
+                &self.dims,
+                s,
+                t,
+                self.norm,
+                self.head,
+                self.head_fp8,
+                self.vocab,
+                logits,
             ),
         }
     }
@@ -1558,7 +2394,9 @@ impl V41Forward {
 struct AttnAdapter<'a> {
     fwd: &'a V41Forward,
     ring: DevicePtr,
+    ring_len: usize,
     win_lo: usize,
+    positions: attn_block::SinglePositions,
     core: &'a dyn AttnCore,
     tap: &'a Tap,
 }
@@ -1573,18 +2411,69 @@ impl V41AttentionBlock for AttnAdapter<'_> {
         t: usize,
         start: usize,
     ) -> Result<()> {
-        attn_block::attention(
+        attn_block::attention_with_positions_and_ring_len(
             ops,
             &self.fwd.attn[layer],
             &self.fwd.attn_scratch,
             self.fwd.scratch.wscratch,
             self.fwd.rope(layer),
             self.ring,
+            self.ring_len,
+            self.positions,
             x,
             out,
             t,
             start,
             self.win_lo,
+            self.fwd.dims.norm_eps,
+            self.core,
+            self.tap,
+        )
+    }
+}
+
+/// `V41AttentionBlock` for batched multi-sequence decode (`block_len = 1`) and verify
+/// (`block_len = k + 1`).
+struct BatchAttnAdapter<'a> {
+    fwd: &'a V41Forward,
+    rings: &'a [DevicePtr],
+    ring_len: usize,
+    seq_ids: &'a [u64],
+    starts: &'a [usize],
+    block_len: usize,
+    core: &'a dyn AttnCore,
+    tap: &'a Tap,
+}
+
+impl V41AttentionBlock for BatchAttnAdapter<'_> {
+    fn forward(
+        &self,
+        ops: &Ops,
+        layer: usize,
+        x: DevicePtr,
+        out: DevicePtr,
+        t: usize,
+        _start: usize,
+    ) -> Result<()> {
+        ensure!(
+            t == self.rings.len() * self.block_len,
+            "BatchAttnAdapter: t={t} != rings.len()*block_len={}",
+            self.rings.len() * self.block_len
+        );
+        attn_block::attention_batch_with_positions_and_ring_len(
+            ops,
+            &self.fwd.attn[layer],
+            &self.fwd.attn_scratch,
+            self.fwd.scratch.wscratch,
+            self.fwd.rope(layer),
+            self.rings,
+            self.ring_len,
+            self.seq_ids,
+            self.starts,
+            self.block_len,
+            attn_block::BatchPositions::Preloaded,
+            x,
+            out,
             self.fwd.dims.norm_eps,
             self.core,
             self.tap,

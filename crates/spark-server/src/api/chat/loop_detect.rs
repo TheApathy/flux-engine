@@ -12,6 +12,78 @@ use crate::openai::ChatCompletionRequest;
 
 use super::msg_entry::MsgEntry;
 
+/// Default-on cross-turn tool-loop circuit breaker (`FLUX_TOOL_LOOP_GUARD` /
+/// `ATLAS_TOOL_LOOP_GUARD`, default `true`). Breaks runaway consecutive
+/// (`>= 4` turns) and alternating (`A-B-A-B-A`, `A-B-C-A-B-C-A`) tool-call
+/// loops even when full `FLUX_AGENT_GUARDS` are disabled (issue #42).
+/// Set `0`, `off`, or `false` to opt out.
+pub(crate) fn tool_loop_guard_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        tool_loop_guard_from_env(
+            ["FLUX_TOOL_LOOP_GUARD", "ATLAS_TOOL_LOOP_GUARD"]
+                .into_iter()
+                .find_map(|k| std::env::var(k).ok())
+                .as_deref(),
+        )
+    })
+}
+
+fn tool_loop_guard_from_env(raw: Option<&str>) -> bool {
+    !matches!(
+        raw.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false")
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LoopGuardPolicy {
+    agent_guards: bool,
+    tool_loop_guard: bool,
+}
+
+fn recent_loop_tool_names(req: &ChatCompletionRequest, period: usize) -> String {
+    let mut names: Vec<&str> = Vec::new();
+    let mut turns_seen = 0usize;
+    let max_turns = period.max(1);
+    for m in req.messages.iter().rev() {
+        if m.role != "assistant" {
+            continue;
+        }
+        let Some(calls) = m.tool_calls.as_deref().filter(|c| !c.is_empty()) else {
+            continue;
+        };
+        for tc in calls {
+            let name = tc.function.name.as_str();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        turns_seen += 1;
+        if turns_seen >= max_turns {
+            break;
+        }
+    }
+    if names.is_empty() {
+        "tool".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+fn append_to_last_tool_or_tail(messages: &mut [MsgEntry], note: &str) -> bool {
+    let idx = messages
+        .iter()
+        .rposition(|m| m.role == "tool")
+        .or_else(|| (!messages.is_empty()).then_some(messages.len() - 1));
+    if let Some(i) = idx {
+        messages[i].content.push_str(note);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) struct LoopDetectOut {
     /// True when the verdict was Suppress OR spinning detection
     /// fired. Caller flips the `<tool_call>` token bias to avoid
@@ -31,6 +103,20 @@ pub(super) fn check_loops(
     messages: &mut [MsgEntry],
     consecutive_tool_errors: u32,
     tools_active: bool,
+) -> LoopDetectOut {
+    let policy = LoopGuardPolicy {
+        agent_guards: super::super::chat_phases::agent_guards_enabled(),
+        tool_loop_guard: tool_loop_guard_enabled(),
+    };
+    check_loops_with_policy(req, messages, consecutive_tool_errors, tools_active, policy)
+}
+
+fn check_loops_with_policy(
+    req: &ChatCompletionRequest,
+    messages: &mut [MsgEntry],
+    consecutive_tool_errors: u32,
+    tools_active: bool,
+    policy: LoopGuardPolicy,
 ) -> LoopDetectOut {
     let mut suppress_tool_call = false;
     let mut tool_call_repeat_count: usize = 0;
@@ -61,7 +147,7 @@ pub(super) fn check_loops(
                 .collect();
             crate::loop_detector::Signature::build(&m.content.text, calls)
         })
-        .take(8)
+        .take(10)
         .collect();
     let verdict = crate::loop_detector::detect(&signatures);
 
@@ -87,18 +173,20 @@ pub(super) fn check_loops(
     }
     let spinning = recent_short >= 5;
 
-    let agent_guards = super::super::chat_phases::agent_guards_enabled();
+    let agent_guards = policy.agent_guards;
 
     match &verdict {
         crate::loop_detector::LoopState::Suppress {
             score,
             run_length,
             channel,
+            period,
         } => {
             if agent_guards {
                 tracing::warn!(
                     score = *score,
                     run_length = *run_length,
+                    period = *period,
                     channel = channel.name(),
                     "Loop detector → SUPPRESS: hard-mask <tool_call> for one turn"
                 );
@@ -113,11 +201,13 @@ pub(super) fn check_loops(
             score,
             run_length,
             channel,
+            period,
         } => {
             if agent_guards {
                 tracing::info!(
                     score = *score,
                     run_length = *run_length,
+                    period = *period,
                     channel = channel.name(),
                     "Loop detector → HINT: inject progress notice (no hard-mask)"
                 );
@@ -125,6 +215,7 @@ pub(super) fn check_loops(
                 tracing::info!(
                     score = *score,
                     run_length = *run_length,
+                    period = *period,
                     channel = channel.name(),
                     "Loop detector → HINT (observe-only; guards disabled)"
                 );
@@ -148,6 +239,70 @@ pub(super) fn check_loops(
         suppress_tool_call = true;
     }
 
+    // Default-on severe tool-loop circuit breaker (issue #42):
+    // When full `FLUX_AGENT_GUARDS` is off, stay completely passive for normal
+    // 1–3 turn retries, then escalate in two stages on severe `Tools`/`Combined`
+    // Suppress loops (consecutive >= 4 turns, A-B-A-B >= 5 turns, A-B-C >= 7):
+    //   Stage 1 (`warn_at`): attach an actionable warning onto the last `tool`
+    //     result so the model can pivot to a different tool/source or answer.
+    //   Stage 2 (`>= warn_at + 1`): attach a stronger warning AND hard-mask
+    //     `<tool_call>` for one turn to break the self-reinforcing attractor.
+    if !agent_guards
+        && policy.tool_loop_guard
+        && let crate::loop_detector::LoopState::Suppress {
+            score,
+            run_length,
+            channel:
+                channel @ (crate::loop_detector::SimilarityChannel::Tools
+                | crate::loop_detector::SimilarityChannel::Combined),
+            period,
+        } = &verdict
+    {
+        let warn_at = if *period == 1 { 4 } else { 2 * *period + 1 };
+        if *run_length >= warn_at {
+            let tool_label = recent_loop_tool_names(req, *period);
+            let escalate_suppress = *run_length > warn_at;
+            let note = if escalate_suppress {
+                format!(
+                    "\n\n[LOOP GUARD] Repeated tool-call loop detected ({tool_label}, \
+                     {run_length} turns, period={period}). Do NOT call the same tool with \
+                     the same arguments again. Tool calls are paused for this turn: explain \
+                     the failure or answer the user directly based on what you already know."
+                )
+            } else {
+                format!(
+                    "\n\n[LOOP GUARD] You have already repeated this tool call ({tool_label}) \
+                     across {run_length} recent turns without making progress. Do NOT repeat \
+                     the same call or arguments again: switch to a different tool, source, or \
+                     approach, or stop retrying and report the error to the user."
+                )
+            };
+            if append_to_last_tool_or_tail(messages, &note) {
+                loop_hint_injected = true;
+            }
+            if escalate_suppress {
+                suppress_tool_call = true;
+                tracing::warn!(
+                    score = *score,
+                    run_length = *run_length,
+                    period = *period,
+                    channel = channel.name(),
+                    tools = %tool_label,
+                    "Tool-loop guard → SUPPRESS: attached escalating tool-result warning and hard-masked <tool_call>"
+                );
+            } else {
+                tracing::warn!(
+                    score = *score,
+                    run_length = *run_length,
+                    period = *period,
+                    channel = channel.name(),
+                    tools = %tool_label,
+                    "Tool-loop guard → WARN: attached actionable warning to last tool result"
+                );
+            }
+        }
+    }
+
     // Single hint, used for both Suppress and Hint verdicts when FLUX_AGENT_GUARDS=1.
     let loop_active = !matches!(verdict, crate::loop_detector::LoopState::None);
     let inject_hint = agent_guards && (loop_active || spinning);
@@ -161,8 +316,7 @@ pub(super) fn check_loops(
                     identify the SPECIFIC remaining gap and address \
                     only that — do not retry the same approach or \
                     regenerate work that already exists.\n</IMPORTANT>";
-        if let Some(last) = messages.last_mut() {
-            last.content.push_str(hint);
+        if append_to_last_tool_or_tail(messages, hint) {
             loop_hint_injected = true;
         }
     }
@@ -213,3 +367,7 @@ pub(super) fn check_loops(
         task_pin_anchor_count,
     }
 }
+
+#[cfg(test)]
+#[path = "loop_detect_tests.rs"]
+mod tests;

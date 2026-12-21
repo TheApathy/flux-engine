@@ -350,7 +350,7 @@ pub(super) fn validate_identity(config: &DflashConfig, profile: &DrafterProfile)
                 anyhow::anyhow!("drafter profile {label} requires rope_parameters")
             })?;
             ensure!(
-                config.rope_theta.to_bits() == theta.to_bits()
+                (!config.rope_theta_explicit || config.rope_theta.to_bits() == theta.to_bits())
                     && rope.rope_type.as_deref() == Some("default")
                     && rope.rope_theta.map(f32::to_bits) == Some(theta.to_bits())
                     && rope.factor.is_none()

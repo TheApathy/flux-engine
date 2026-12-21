@@ -110,6 +110,19 @@ impl TransformerModel {
             );
             return Ok(());
         }
+        if self.final_norm_abs_k.0 != 0 {
+            use spark_runtime::kernel_args::KernelLaunch;
+            crate::layers::dense_ffn::invalidate_precomputed_proj_absmax(self.gpu.as_ref(), output);
+            return KernelLaunch::new(self.gpu.as_ref(), self.final_norm_abs_k)
+                .grid([rows, 1, 1])
+                .block([256, 1, 1])
+                .arg_ptr(input)
+                .arg_ptr(self.final_norm.weight)
+                .arg_ptr(output)
+                .arg_u32(self.config.hidden_size as u32)
+                .arg_f32(self.config.rms_norm_eps as f32)
+                .launch(stream);
+        }
         ops::rms_norm(
             self.gpu.as_ref(),
             self.rms_norm_kernel,

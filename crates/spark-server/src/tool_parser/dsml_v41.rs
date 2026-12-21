@@ -18,6 +18,20 @@ impl ToolCallParser for DsmlV41Parser {
         "dsml_v41"
     }
 
+    fn compile_tool_grammar(
+        &self,
+        engine: &mut GrammarEngine,
+        tools: &[ToolDefinition],
+        use_triggers: bool,
+        stop_after_first: bool,
+    ) -> Option<Result<CompiledGrammar, GrammarError>> {
+        Some(engine.compile_dsml_v41_tool_grammar(tools, use_triggers, stop_after_first))
+    }
+
+    fn has_tool_grammar(&self) -> bool {
+        true
+    }
+
     fn system_prompt(&self, _tools: &[ToolDefinition], _tool_choice: &ToolChoice) -> String {
         String::new()
     }

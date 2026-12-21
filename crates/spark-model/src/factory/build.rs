@@ -621,24 +621,24 @@ pub fn build_model(
     // construction below describes it.
     #[cfg(feature = "cuda")]
     if config.model_type == "deepseek_v41" {
-        if max_batch_size > 1 {
-            tracing::warn!(
-                "DeepSeek-V4.1 serves ONE live sequence (model-wide compressed-KV caches); \
-                 --max-batch-size {max_batch_size} is ignored"
-            );
-        }
+        let dsv41_max_batch = crate::model::dsv41::DSV41_MAX_BATCH_SIZE;
+        anyhow::ensure!(
+            (1..=dsv41_max_batch).contains(&max_batch_size),
+            "DeepSeek-V4.1 supports max_batch_size in 1..={dsv41_max_batch} (got {max_batch_size})"
+        );
         let model_dir = crate::weight_loader::deepseek_v41::resolve_model_dir()?;
         let max_chunk = std::env::var("ATLAS_DSV41_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(512);
-        let model = crate::model::dsv41::Dsv41Model::new(
+        let model = crate::model::dsv41::Dsv41Model::new_with_batch_size(
             &config,
             store,
             gpu,
             &model_dir,
             max_seq_len,
             max_chunk,
+            max_batch_size,
         )?;
         return Ok(Box::new(model));
     }
@@ -2060,6 +2060,32 @@ pub fn build_model(
             head.install_hot_vocab_nvfp4_lm_head(model.gpu_backend())?;
             if let Some(fp8) = model.dflash_lm_head_fp8() {
                 head.install_hot_vocab_fp8_lm_head(model.gpu_backend(), fp8)?;
+            }
+        }
+        // Apply logit scaling / softcapping ONLY when the drafter checkpoint's
+        // own `dflash_config` declares them (matching `z-lab/dflash` and SGLang).
+        // Embeddings are always raw `target.embed_tokens` (never target unit-normed).
+        if let Some(sub) = args.drafter_config.dflash_config.as_ref() {
+            let mult = sub.output_multiplier.unwrap_or(1.0);
+            anyhow::ensure!(
+                mult.is_finite() && mult > 0.0,
+                "DFlash drafter `dflash_config.output_multiplier` must be finite and > 0, got {mult}"
+            );
+            let cap = sub.final_logit_softcapping.unwrap_or(0.0);
+            anyhow::ensure!(
+                cap.is_finite() && cap >= 0.0,
+                "DFlash drafter `dflash_config.final_logit_softcapping` must be finite and >= 0, got {cap}"
+            );
+            if cap > 0.0 {
+                let softcap_k = model
+                    .gpu_backend()
+                    .kernel("logit_softcap", "logit_softcap_bf16")?;
+                head.logit_softcap = Some((softcap_k, mult / cap, cap));
+            } else if (mult - 1.0).abs() > 1e-6 {
+                anyhow::bail!(
+                    "DFlash drafter sets `dflash_config.output_multiplier={mult}` without \
+                     `final_logit_softcapping > 0`, which is not yet supported"
+                );
             }
         }
         model.set_dflash_proposer(std::sync::Arc::new(head))?;

@@ -37,7 +37,8 @@ pub(crate) fn configure_think_nudge(
         if policy.is_some() {
             tracing::warn!(
                 "FLUX_THINK_NUDGE=on is ignored for '{target_model}': the nudge is \
-                 qualified for qwen3.8-flash-next and qwen3.8-27b only"
+                 qualified for qwen3.8-flash-next, qwen4-35b-a3b, qwen3.8-27b, \
+                 deepseek-v4.1, and muse-glimmer-1.5-30b only"
             );
         }
         return Ok(ThinkNudgeSetup {
@@ -94,6 +95,40 @@ pub(crate) fn configure_think_budget_nudge(
     let raw = think_nudge::env_setting("THINK_BUDGET_NUDGE")?;
     let enabled = budget::parse_enabled(raw.as_deref())?;
     let qualified = supports_thinking && think_nudge::model_supported(target_model);
+    if target_model == "muse-glimmer-1.5-30b" && supports_thinking {
+        let close_tail = crate::muse_glimmer::build_channel_close_tail(tokenizer)?;
+        let full: Option<std::sync::Arc<[u32]>> = if enabled && qualified {
+            let mut nudge_forbidden = structural.to_vec();
+            nudge_forbidden.extend_from_slice(&[
+                crate::muse_glimmer::EOM_ID,
+                crate::muse_glimmer::START_ID,
+                crate::muse_glimmer::MESSAGE_ID,
+            ]);
+            let nudge_ids =
+                budget::validate_tokens(tokenizer.encode(BUDGET_NUDGE_TEXT)?, &nudge_forbidden)?;
+            let mut combined = Vec::with_capacity(nudge_ids.len() + close_tail.len());
+            combined.extend_from_slice(&nudge_ids);
+            combined.extend_from_slice(&close_tail);
+            Some(std::sync::Arc::from(combined))
+        } else {
+            None
+        };
+        let close_tail_arc: std::sync::Arc<[u32]> = std::sync::Arc::from(close_tail);
+        tracing::info!(
+            enabled,
+            qualified,
+            nudge_tokens = full.as_ref().map_or(0, |t| t.len()),
+            close_tail_tokens = close_tail_arc.len(),
+            "Thinking-budget channel close (muse-glimmer): {}",
+            if full.is_some() {
+                "answer-now nudge + <|eom|><|start|>assistant to=user<|message|>"
+            } else {
+                "bare <|eom|><|start|>assistant to=user<|message|>"
+            }
+        );
+        budget::install_channel_close(full, close_tail_arc);
+        return Ok(());
+    }
     let tokens = if enabled && qualified {
         Some(budget::validate_tokens(
             tokenizer.encode(BUDGET_NUDGE_TEXT)?,

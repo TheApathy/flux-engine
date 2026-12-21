@@ -330,7 +330,7 @@ __device__ __forceinline__ void accum_v_dispatch(
     }
 }
 
-template <int HDIM>
+template <int HEAD_DIM_T>
 __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
     const __nv_bfloat16* __restrict__ Q,
     const unsigned char* __restrict__ K_cache,
@@ -358,7 +358,7 @@ __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
     unsigned int sliding_window,
     unsigned int q_is_wht
 ) {
-    constexpr int VEC = HDIM / 32;
+    constexpr int VEC = HEAD_DIM_T / 32;
     const unsigned int q_head = blockIdx.x;
     const unsigned int seq_idx = blockIdx.y;
     const unsigned int tid = threadIdx.x;
@@ -373,11 +373,11 @@ __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
     const unsigned int k_mode = (kv_mode >= 20u) ? 1u : ((kv_mode >= 10u) ? 0u : v_mode); // 0=BF16, 1=FP8, 2/3/4=Turbo
 
     __shared__ float smem_lut[16];
-    __shared__ __nv_bfloat16 smem_u[HDIM * 16];
+    __shared__ __nv_bfloat16 smem_u[HEAD_DIM_T * 16];
     __shared__ float smem_qsub[16];
     __shared__ float smem_m[NUM_WARPS];
     __shared__ float smem_l[NUM_WARPS];
-    __shared__ float smem_o[NUM_WARPS][HDIM];
+    __shared__ float smem_o[NUM_WARPS][HEAD_DIM_T];
     __shared__ float smem_osub[NUM_WARPS][16];
 
     if (tid < 16u) {
@@ -389,8 +389,8 @@ __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
     const unsigned int gqa_ratio = num_q_heads / num_kv_heads;
     const unsigned int kv_head = q_head / gqa_ratio;
 
-    // Load U_k [HDIM, subspace_rank] into smem_u
-    const unsigned int u_elems = HDIM * subspace_rank;
+    // Load U_k [HEAD_DIM_T, subspace_rank] into smem_u
+    const unsigned int u_elems = HEAD_DIM_T * subspace_rank;
     const __nv_bfloat16* uk_src = subspace_u_k + static_cast<unsigned long long>(kv_head) * u_elems;
     for (unsigned int i = tid; i < u_elems; i += 256u) {
         smem_u[i] = uk_src[i];
@@ -400,7 +400,7 @@ __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
     const unsigned int vec_off = lane_id * VEC;
     const unsigned int* q32 = reinterpret_cast<const unsigned int*>(
         Q + static_cast<unsigned long long>(seq_idx) * q_stride +
-        static_cast<unsigned long long>(q_head) * HDIM + vec_off
+        static_cast<unsigned long long>(q_head) * HEAD_DIM_T + vec_off
     );
     float q_raw[VEC];
     #pragma unroll
@@ -485,7 +485,7 @@ __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
         const __nv_bfloat16* sub_v = subspace_v_pool + sub_off;
 
         float dot = dot_k_dispatch<VEC>(
-            k_mode, k_blk, k_data_section_bytes, blk_off, kv_head, num_kv_heads, HDIM,
+            k_mode, k_blk, k_data_section_bytes, blk_off, kv_head, num_kv_heads, HEAD_DIM_T,
             lane_id, k_scale, smem_lut, q_perp
         );
         if (lane_id < subspace_rank) {
@@ -515,7 +515,7 @@ __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
         }
         if (p_tok > TQ_PLUS_SPARSE_V_THRESHOLD) {
             accum_v_dispatch<VEC>(
-                v_mode, v_blk, v_data_section_bytes, blk_off, kv_head, num_kv_heads, HDIM,
+                v_mode, v_blk, v_data_section_bytes, blk_off, kv_head, num_kv_heads, HEAD_DIM_T,
                 lane_id, smem_lut, p_tok, o_reg
             );
         }
@@ -595,8 +595,8 @@ __device__ __forceinline__ void paged_decode_subspace_turbo_impl(
         }
 
         unsigned int* o32 = reinterpret_cast<unsigned int*>(
-            O + static_cast<unsigned long long>(seq_idx) * num_q_heads * HDIM +
-            static_cast<unsigned long long>(q_head) * HDIM + vec_off
+            O + static_cast<unsigned long long>(seq_idx) * num_q_heads * HEAD_DIM_T +
+            static_cast<unsigned long long>(q_head) * HEAD_DIM_T + vec_off
         );
         #pragma unroll
         for (int i = 0; i < (VEC >> 1); ++i) {

@@ -300,7 +300,7 @@ mod tests {
             .split_once("if state.dsv41")
             .unwrap()
             .1
-            .split_once("let mut stream_state")
+            .split_once("if state.muse_glimmer")
             .unwrap()
             .0;
         assert!(dsv.contains("StreamEvent::Done"));

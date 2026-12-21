@@ -45,6 +45,7 @@ pub(super) struct BlockingPathArgs {
     pub stop_tokens: Vec<u32>,
     pub enable_thinking: bool,
     pub thinking_budget: Option<u32>,
+    pub prefilled_user_channel: bool,
     pub tools_active: bool,
     pub tool_choice_required: bool,
     pub suppress_tool_call: bool,
@@ -109,6 +110,7 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
         stop_tokens,
         enable_thinking,
         thinking_budget,
+        prefilled_user_channel,
         tools_active,
         tool_choice_required,
         suppress_tool_call,
@@ -243,6 +245,116 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
                 index: choice_idx,
                 message,
                 finish_reason,
+                logprobs: build_logprobs(&state, &response),
+                token_ids: if req.return_token_ids {
+                    response.output_tokens.clone()
+                } else {
+                    Vec::new()
+                },
+                flux_stop_reason,
+            });
+            continue;
+        }
+
+        if state.muse_glimmer {
+            let tokens = crate::muse_glimmer::strip_terminal_eos(
+                &response.output_tokens,
+                state.tokenizer.eos_token_id(),
+                response.finish_reason.as_str(),
+            );
+            let raw_text = state
+                .tokenizer
+                .decode_with_special(tokens)
+                .unwrap_or_default();
+            let tools_ref = req.tools.as_deref().unwrap_or(&[]);
+            let routed = crate::muse_glimmer::route_blocking(
+                &raw_text,
+                enable_thinking,
+                prefilled_user_channel,
+                &req.stop,
+                tools_ref,
+                tools_active,
+                response.finish_reason.as_str(),
+            );
+            let reasoning = routed.reasoning.filter(|r| !r.trim().is_empty());
+            let mut content = strip_stop_sequences(routed.content, &req.stop);
+            if routed.tool_calls.is_empty() {
+                content = super::chat::repair_json::strip_json_markdown_fence(&req, content);
+                content = repair_json_object_prefix_with_audit(
+                    &req,
+                    content,
+                    intervention_ledger.as_ref(),
+                );
+            }
+            let mut finish_reason_i = if routed.stopped {
+                "stop".to_string()
+            } else {
+                response.finish_reason.clone()
+            };
+            let mut validated_calls: Option<Vec<tool_parser::ToolCall>> = None;
+            if tools_active && !routed.tool_calls.is_empty() {
+                let mut validated = validate_parsed_tool_calls(
+                    false,
+                    routed.tool_calls,
+                    tools_ref,
+                    req.tool_choice.as_ref(),
+                    cwd_hint.as_deref(),
+                    intervention_ledger.as_ref(),
+                );
+                if !validated.errors.is_empty() {
+                    for err in &validated.errors {
+                        tracing::warn!("Tool call validation error: {err}");
+                        crate::openai::record_shared_intervention(
+                            intervention_ledger.as_ref(),
+                            "tool_output_policy",
+                            "reject_invalid_tool_call",
+                        );
+                    }
+                }
+                if enforce_parallel_tool_call_policy(
+                    &mut validated.valid,
+                    req.parallel_tool_calls.unwrap_or(true),
+                ) {
+                    crate::openai::record_shared_intervention(
+                        intervention_ledger.as_ref(),
+                        "tool_output_policy",
+                        "truncate_parallel_calls",
+                    );
+                }
+                if !validated.valid.is_empty() {
+                    for tc in &validated.valid {
+                        let p: String = tc.function.arguments.chars().take(120).collect();
+                        let s = ["", "…"][usize::from(tc.function.arguments.len() > p.len())];
+                        tracing::info!("Tool call: {}({p}{s})", tc.function.name);
+                        crate::metrics::TOOL_CALLS_TOTAL.inc();
+                    }
+                    validated_calls = Some(validated.valid);
+                    finish_reason_i = "tool_calls".to_string();
+                }
+            }
+
+            let msg_content = if validated_calls.is_some() {
+                (!content.is_empty()).then_some(content)
+            } else {
+                Some(content)
+            };
+            let annotations = msg_content
+                .as_deref()
+                .and_then(crate::citation::merged_annotations);
+            let message = crate::openai::ChatMessage {
+                role: "assistant".to_string(),
+                reasoning_content: reasoning.clone(),
+                reasoning,
+                annotations,
+                refusal: None,
+                content: msg_content,
+                tool_calls: validated_calls,
+            };
+            let flux_stop_reason = guard_stop_reason(&finish_reason_i, &response);
+            all_choices.push(crate::openai::ChatChoice {
+                index: choice_idx,
+                message,
+                finish_reason: finish_reason_i,
                 logprobs: build_logprobs(&state, &response),
                 token_ids: if req.return_token_ids {
                     response.output_tokens.clone()

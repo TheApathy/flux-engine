@@ -95,6 +95,21 @@ impl GrammarState {
             .fill_next_token_bitmask(&mut self.bitmask_data, 0, false)
     }
 
+    /// Fill the next-token bitmask once and return `(constrained, forced_token)`.
+    ///
+    /// Runs Coalescence single-token detection over the just-filled bitmask buffer
+    /// so speculative verification never pays two matcher partition scans for the
+    /// same position.
+    pub fn fill_bitmask_and_forced(&mut self) -> (bool, Option<u32>) {
+        if self.matcher.is_terminated() || !self.fill_bitmask() {
+            return (false, None);
+        }
+        let forced = xgrammar::compiler::analyze_bitmask_words(&self.bitmask_data, self.vocab_size)
+            .token()
+            .and_then(|id| u32::try_from(id).ok());
+        (true, forced)
+    }
+
     /// Raw bitmask data: `ceil(vocab_size / 32)` i32 words.
     ///
     /// Bit `token_id` is at `data[token_id / 32] & (1 << (token_id % 32))`.

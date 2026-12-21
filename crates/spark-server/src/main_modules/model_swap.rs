@@ -572,6 +572,354 @@ pub(crate) fn swap_with_profile_cancel(
     Err(load_err.context("the new model failed to load into the empty host"))
 }
 
+/// Parameters for building a live model switch command line via [`build_switch_argv`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SwitchSpec {
+    /// Positional model path or HuggingFace model id to serve.
+    pub model: String,
+    /// Model architecture (`model_type`), when already known from catalog inspection.
+    pub model_type: Option<String>,
+    /// External drafter checkpoint path (passed via `--dflash --draft-model`), if enabled.
+    /// Leave `None` for DeepSeek-V4.1 built-in DSpark or when `--no-drafter` is requested.
+    pub drafter_path: Option<std::path::PathBuf>,
+    /// Optional `--max-seq-len` override.
+    pub max_seq_len: Option<usize>,
+    /// Optional `--max-batch-size` override.
+    pub max_batch_size: Option<usize>,
+    /// Optional `--kv-cache-dtype` override.
+    pub kv_cache_dtype: Option<String>,
+}
+
+const OFFLOAD_DRAIN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn append_process_flags(argv: &mut Vec<String>, host: &ModelHost) {
+    let process_args = host.effective_process_args();
+    let (bind, port) = host
+        .bound()
+        .or_else(|| process_args.as_ref().map(|a| (a.bind.clone(), a.port)))
+        .unwrap_or_else(|| ("127.0.0.1".to_string(), 8888));
+
+    argv.push("--bind".to_string());
+    argv.push(bind);
+    argv.push("--port".to_string());
+    argv.push(port.to_string());
+
+    let Some(args) = process_args else {
+        return;
+    };
+    if args.no_tui {
+        argv.push("--no-tui".to_string());
+    }
+    if args.require_auth {
+        argv.push("--require-auth".to_string());
+    }
+    if let Some(path) = args.auth_tokens_file {
+        argv.push("--auth-tokens-file".to_string());
+        argv.push(path.to_string_lossy().into_owned());
+    } else if let Some(token) = args.auth_token {
+        argv.push("--auth-token".to_string());
+        argv.push(token);
+    }
+    if let Some(cache_dir) = args.cache_dir {
+        argv.push("--cache-dir".to_string());
+        argv.push(cache_dir.to_string_lossy().into_owned());
+    }
+    if let Some(dump) = args.dump {
+        argv.push("--dump".to_string());
+        argv.push(dump);
+    }
+    if let Some(prefix_dir) = args.prefix_cache_dir {
+        argv.push("--prefix-cache-dir".to_string());
+        argv.push(prefix_dir.to_string_lossy().into_owned());
+    }
+}
+
+/// Build an idle-server re-exec argv (`flux-cli serve --bind ... --port ...`, with NO
+/// positional `[MODEL]`) preserving every process-scoped flag on `host`.
+///
+/// Re-execing with this argv tears down 100% of the CUDA context and UMA weights and
+/// brings the server immediately back up in 0 GiB idle mode on the exact same port.
+#[must_use]
+pub(crate) fn build_idle_argv(host: &ModelHost) -> Vec<String> {
+    let mut argv = vec!["flux-cli".to_string(), "serve".to_string()];
+    append_process_flags(&mut argv, host);
+    argv
+}
+
+fn validate_drafter_path_exists(
+    draft_path: &std::path::Path,
+    cache_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    let local_ok = draft_path.is_dir()
+        && (draft_path.join("config.json").is_file() || draft_path.join("params.json").is_file());
+    if local_ok {
+        return Ok(());
+    }
+    let raw = draft_path.to_string_lossy();
+    crate::model_resolver::resolve_model_dir(&raw, cache_dir).map_err(|err| {
+        anyhow::anyhow!(
+            "draft model '{}' does not exist or has no config.json: {err:#}",
+            draft_path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Build and synchronously validate `(ServeArgs, argv)` for switching `host` to `req`.
+///
+/// Carries process-scoped flags from `host`, attaches `--dflash --draft-model <path>` when
+/// `req.drafter_path` is present (and never for built-in DeepSeek-V4.1 DSpark), aligns
+/// family-required DFlash/QSA flags so release-flat admission passes, validates drafter
+/// existence, and validates the parsed `ServeArgs` before returning.
+///
+/// # Errors
+/// Returns an error if the drafter path does not exist, argv fails clap parsing, or
+/// [`cli::validate_serve_args`] rejects the configuration.
+pub(crate) fn build_switch_argv(
+    host: &ModelHost,
+    req: &SwitchSpec,
+) -> Result<(cli::ServeArgs, Vec<String>)> {
+    use clap::Parser as _;
+
+    anyhow::ensure!(
+        !req.model.trim().is_empty(),
+        "target model must not be empty"
+    );
+
+    let cache_dir = host.effective_process_args().and_then(|a| a.cache_dir);
+    if let Some(draft_path) = req.drafter_path.as_deref() {
+        validate_drafter_path_exists(draft_path, cache_dir.as_deref())?;
+    }
+
+    let model_type = req.model_type.as_deref().map(str::to_owned).or_else(|| {
+        let dir = std::path::Path::new(&req.model);
+        dir.is_dir()
+            .then(|| super::serve_phases::load_model_config(dir).ok())
+            .flatten()
+            .map(|(cfg, _)| cfg.model_type)
+    });
+    let mt = model_type.as_deref().unwrap_or("");
+
+    let mut argv = vec![
+        "flux-cli".to_string(),
+        "serve".to_string(),
+        req.model.clone(),
+    ];
+
+    if let Some(draft_path) = req.drafter_path.as_deref() {
+        argv.push("--dflash".to_string());
+        argv.push("--draft-model".to_string());
+        argv.push(draft_path.to_string_lossy().into_owned());
+        match mt {
+            "muse_glimmer" => {
+                argv.extend([
+                    "--dflash-gamma".to_string(),
+                    "15".to_string(),
+                    "--dflash-window-size".to_string(),
+                    "2048".to_string(),
+                    "--dflash-quantization".to_string(),
+                    "nvfp4".to_string(),
+                ]);
+            }
+            "glm5_next" => {
+                argv.extend([
+                    "--dflash-gamma".to_string(),
+                    "8".to_string(),
+                    "--dflash-window-size".to_string(),
+                    "2048".to_string(),
+                ]);
+            }
+            _ => {}
+        }
+    }
+
+    let qwen4_family = super::model_catalog::is_qwen4_family(mt);
+    let effective_max_seq_len = req
+        .max_seq_len
+        .or_else(|| (mt == "glm5_next" && req.drafter_path.is_some()).then_some(2048));
+    if let Some(max_seq) = effective_max_seq_len {
+        argv.push("--max-seq-len".to_string());
+        argv.push(max_seq.to_string());
+    }
+    let effective_max_batch = req
+        .max_batch_size
+        .or_else(|| (qwen4_family && req.drafter_path.is_some()).then_some(1));
+    if let Some(max_batch) = effective_max_batch {
+        argv.push("--max-batch-size".to_string());
+        argv.push(max_batch.to_string());
+    }
+    let effective_kv_dtype = req
+        .kv_cache_dtype
+        .as_deref()
+        .or_else(|| (mt == "muse_glimmer" || qwen4_family).then_some("bf16"));
+    if let Some(kv) = effective_kv_dtype {
+        argv.push("--kv-cache-dtype".to_string());
+        argv.push(kv.to_string());
+    }
+    if qwen4_family && effective_max_seq_len.unwrap_or(32768) > 2048 {
+        argv.push("--qwen4-qsa".to_string());
+    }
+
+    append_process_flags(&mut argv, host);
+
+    let parsed = cli::Cli::try_parse_from(&argv)
+        .map_err(|err| anyhow::anyhow!("switch produced an invalid command line: {err}"))?;
+    let cli::Command::Serve(args) = parsed.command;
+    cli::validate_serve_args(&args).map_err(anyhow::Error::msg)?;
+    Ok((args, argv))
+}
+
+/// Resolve the launch profile to pass into `swap_with_profile` for a catalog switch.
+///
+/// QTIP-APEX DeepSeek-V4.1 checkpoints (`fq15-k384/manifest.json`) rely on pre-Tokio
+/// `auto_profile` (`ATLAS_DSV41_DSPARK=1`, `ATLAS_DSV41_CHUNK=8192`) rather than the
+/// legacy CB3 K124 built-in env (`ATLAS_DSV41_DSPARK=0`, `ATLAS_DSV41_PACKED_KEEP=124`).
+/// Returning a clean `env`-empty profile preserves run-alone total-memory admission
+/// while letting the re-exec'd process apply its QTIP-APEX auto-profile cleanly.
+pub(crate) fn profile_for_switch(
+    args: &cli::ServeArgs,
+    model_type: &str,
+) -> Result<Option<super::model_profile::ModelProfile>> {
+    if model_type == "deepseek_v41"
+        && let Ok(model_dir) = super::serve_phases::resolve_model_dir(args)
+        && model_dir.join("fq15-k384/manifest.json").is_file()
+    {
+        let name = model_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("deepseek-v4.1-qtip-apex")
+            .to_string();
+        return Ok(Some(super::model_profile::ModelProfile {
+            recipe_id: name,
+            model_type: "deepseek_v41".to_string(),
+            resident_gb: 82.0,
+            dspark_extra_gb: 0.0,
+            headroom_gb: 8.0,
+            run_alone: true,
+            env: std::collections::BTreeMap::new(),
+            contract: None,
+        }));
+    }
+    super::model_profile::profile_for(
+        args.model_from_path
+            .as_deref()
+            .and_then(|p| p.to_str())
+            .or(args.model.as_deref()),
+        model_type,
+    )
+}
+
+/// Synchronously validate a prospective switch before acknowledging HTTP `202 Accepted`.
+///
+/// Checks `validate_serve_args`, shutdown latch, single-node scope, compiled kernel target,
+/// drafter existence, prospective DFlash/profile environment contracts, FlashInfer artifact
+/// availability, and run-alone total memory fit — all without touching the running model.
+///
+/// # Errors
+/// Returns an error describing the refusal; the currently serving model remains untouched.
+pub(crate) fn preflight_switch(
+    args: &cli::ServeArgs,
+) -> Result<(String, Option<super::model_profile::ModelProfile>)> {
+    cli::validate_serve_args(args).map_err(anyhow::Error::msg)?;
+    refuse_if_shutting_down(crate::tui::shutdown::requested())?;
+    anyhow::ensure!(
+        args.world_size <= 1 && args.rank == 0,
+        "hot-swap is single-node only (world_size={}, rank={})",
+        args.world_size,
+        args.rank
+    );
+    if args.dflash
+        && let Some(ref draft) = args.draft_model
+    {
+        validate_drafter_path_exists(std::path::Path::new(draft), args.cache_dir.as_deref())?;
+    }
+    let model_type = preflight_kernel_target(args)?;
+    let profile = profile_for_switch(args, &model_type)?;
+    if let Some(p) = profile.as_ref()
+        && let Some(receipt) = p.validate_environment_with(
+            |name| {
+                let operator = super::swap_env::operator_environment_value(name);
+                super::model_profile::unicode_environment_value(name, operator)
+                    .map(|value| value.or_else(|| p.env.get(name).cloned()))
+            },
+            option_env!("ATLAS_RELEASE_PROFILE_TRACK"),
+        )?
+    {
+        super::model_profile::log_receipt(&receipt);
+    }
+    cli::validate_dflash_runtime_environment_with(args, |name| {
+        super::swap_env::operator_environment_value(name)
+            .map(|value| {
+                value
+                    .into_string()
+                    .unwrap_or_else(|_| "<non-Unicode>".to_string())
+            })
+            .or_else(|| profile.as_ref().and_then(|c| c.env.get(name).cloned()))
+    })
+    .map_err(anyhow::Error::msg)?;
+    super::flashinfer_artifact::preflight_prospective(&model_type, profile.as_ref())
+        .map_err(anyhow::Error::msg)?;
+    if let Some(p) = profile.as_ref().filter(|p| p.run_alone) {
+        let total = super::model_profile::mem_total_bytes()?;
+        let scope = if spark_runtime::startup_ledger::is_discrete_device() {
+            "this GPU"
+        } else {
+            "this machine"
+        };
+        anyhow::ensure!(
+            total >= p.required_bytes(false),
+            "{} needs {:.1} GB free but {scope} has {:.1} GB in total — the running model \
+             is untouched",
+            p.recipe_id,
+            p.required_bytes(false) as f64 / 1e9,
+            total as f64 / 1e9
+        );
+    }
+    Ok((model_type, profile))
+}
+
+fn wait_for_inflight_requests_to_drain(host: &ModelHost, grace: std::time::Duration) {
+    let deadline = std::time::Instant::now() + grace;
+    while let Some(state) = host.current() {
+        // Strong count <= 2 means only `host` + this local handle hold the state.
+        if Arc::strong_count(&state) <= 2 || std::time::Instant::now() >= deadline {
+            break;
+        }
+        drop(state);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Fail-closed offload of the currently loaded model to 0 GiB idle mode on the same port.
+///
+/// Serialized through `host.swap_guard()`. If no model is loaded, returns `Ok(())`
+/// immediately. Otherwise waits briefly for in-flight requests to finish and atomically
+/// replaces the process via [`super::swap_env::exec`] with [`build_idle_argv`], tearing
+/// down 100% of the CUDA context and UMA weight allocations while coming back up as an
+/// empty `ModelHost` on the same bind address and port.
+///
+/// # Errors
+/// Returns an error (leaving the running model untouched) if a recipe contract forbids
+/// swaps, shutdown is already underway, re-exec is disabled (`ATLAS_SWAP_REEXEC=0`), or
+/// `exec` fails.
+pub(crate) fn offload_to_idle(host: &Arc<ModelHost>) -> Result<()> {
+    crate::recipe_contract::resolved::refuse_swap()?;
+    let _swapping = host.swap_guard();
+    if host.current().is_none() {
+        return Ok(());
+    }
+    refuse_if_shutting_down(crate::tui::shutdown::requested())?;
+    anyhow::ensure!(
+        super::swap_env::reexec_enabled(),
+        "offload to idle requires a clean process restart; re-exec is disabled (ATLAS_SWAP_REEXEC=0), so the running model is untouched"
+    );
+    wait_for_inflight_requests_to_drain(host, OFFLOAD_DRAIN_GRACE);
+    let idle_argv = build_idle_argv(host);
+    let empty = std::collections::BTreeMap::new();
+    tracing::warn!("offload: replacing process with 0 GiB idle server");
+    Err(super::swap_env::exec(&idle_argv, &empty))
+}
+
 #[cfg(test)]
 #[path = "model_swap_tests.rs"]
 mod tests;

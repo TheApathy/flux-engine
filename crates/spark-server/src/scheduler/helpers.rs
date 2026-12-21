@@ -558,8 +558,18 @@ pub fn initial_thinking_state(
     honor_eos_inside_thinking: bool,
     eos_suppressed_outside_thinking: bool,
 ) -> InitialThinkingState {
-    let requested_inside = enable_thinking && think_end_token.is_some();
-    let explicit_close_on_first = requested_inside && think_end_token == Some(first);
+    // Muse Glimmer 1.5 uses multi-token `<|eom|><|start|>assistant to=user<|message|>`
+    // channel transitions rather than a single `</think>` token (`think_end_token == None`).
+    // When thinking is enabled (`!prefilled_user_channel`), enter `inside_thinking = true`
+    // so `thinking_budget`, `min_answer_runway`, `ThinkBudgetNudge`, and `ThinkNudge` run
+    // across the `to=self` channel.
+    let muse_glimmer_channel_thinking =
+        enable_thinking && think_end_token.is_none() && crate::muse_glimmer::serving();
+    let requested_inside =
+        enable_thinking && (think_end_token.is_some() || muse_glimmer_channel_thinking);
+    let explicit_close_on_first = requested_inside
+        && (think_end_token == Some(first)
+            || (muse_glimmer_channel_thinking && first == crate::muse_glimmer::EOM_ID));
     let suppressed_eos_on_first =
         requested_inside && !explicit_close_on_first && eos_tokens.contains(&first);
     let implicit_close_on_first =

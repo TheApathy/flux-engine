@@ -453,3 +453,56 @@ fn launch_preflight_timeout_cancels_and_requires_restart() {
     assert!(!s.launch_in_flight());
     assert!(s.launch_restart_required);
 }
+
+#[test]
+fn quick_launch_prepares_zero_flag_argv_without_a_recipe_for_local_ready_model() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let model_dir = tmp.path().join("Muse-Glimmer-Test-NVFP4");
+    std::fs::create_dir_all(&model_dir).expect("mkdir model");
+    std::fs::write(
+        model_dir.join("config.json"),
+        r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","hidden_size":6656,"num_hidden_layers":40}"#,
+    )
+    .expect("write config");
+    std::fs::write(model_dir.join("model.safetensors"), [0u8; 64]).expect("write weights");
+
+    let host = crate::main_modules::model_host::ModelHost::empty();
+
+    let mut ready = local_of("Muse-Glimmer-Test-NVFP4");
+    ready.snapshot_dir = model_dir.clone();
+    ready.model_type = "muse_glimmer".into();
+    ready.hidden = 6656;
+
+    let mut s = LibState::default();
+    s.rebuild(&[ready.clone()]);
+    assert!(s.config_recipe().is_none(), "no recipe selected");
+
+    let (args, argv, _profile) = s
+        .prepare_local_quick_launch(&host)
+        .expect("ready local model quick-launches without a recipe");
+    assert_eq!(argv[0], "flux-cli");
+    assert_eq!(argv[1], "serve");
+    assert_eq!(
+        args.model.as_deref(),
+        Some(model_dir.to_string_lossy().as_ref())
+    );
+    assert_eq!(args.kv_cache_dtype, "bf16");
+
+    // Refuses when weights are absent.
+    let mut no_weights = ready.clone();
+    no_weights.has_weights = false;
+    s.rebuild(&[no_weights]);
+    let err = s
+        .prepare_local_quick_launch(&host)
+        .expect_err("must refuse without weights");
+    assert!(err.contains("no weights"), "{err}");
+
+    // Refuses when kernels are not compiled for the checkpoint.
+    let mut no_kern = ready;
+    no_kern.optimized = false;
+    s.rebuild(&[no_kern]);
+    let err = s
+        .prepare_local_quick_launch(&host)
+        .expect_err("must refuse without compiled kernels");
+    assert!(err.contains("no compiled kernels"), "{err}");
+}

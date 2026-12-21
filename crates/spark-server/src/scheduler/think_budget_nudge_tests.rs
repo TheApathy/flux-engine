@@ -253,3 +253,124 @@ fn speculative_budget_nudge_splices_and_accepts_full_frame_without_d2h() {
     assert!(a.think_ended);
     assert!(think_ended_fired);
 }
+
+#[test]
+fn muse_glimmer_multi_token_channel_close_completes_plain_and_speculative_paths() {
+    use crate::muse_glimmer::{EOM_ID, MESSAGE_ID, START_ID, TestServingGuard};
+    use crate::scheduler::think_spec_accept::{ThinkSpecCtx, dflash_thinking_accept};
+
+    let _serving = TestServingGuard::new(true);
+    let bare_close: Arc<[u32]> = Arc::from(vec![EOM_ID, START_ID, 52, MESSAGE_ID]);
+    let full_close: Arc<[u32]> = Arc::from(vec![49, 50, EOM_ID, START_ID, 52, MESSAGE_ID]);
+
+    // Tight-room fallback selects `bare_close` when `full_close` doesn't fit.
+    let tight = BudgetNudge::plan_closing(
+        Some(Arc::clone(&full_close)),
+        Some(Arc::clone(&bare_close)),
+        96,
+        100,
+    )
+    .expect("bare_close (4 tokens) fits room=4");
+    assert!(tight.closes_thinking());
+    assert_eq!(tight.len(), 4);
+    assert_eq!(tight.pending_token(), Some(EOM_ID));
+    assert!(
+        BudgetNudge::plan_closing(
+            Some(Arc::clone(&full_close)),
+            Some(Arc::clone(&bare_close)),
+            97,
+            100,
+        )
+        .is_none(),
+        "room=3 < bare_close.len()=4 must return None"
+    );
+
+    // 1. Plain decode: hits budget=3 -> injects nudge + `<|eom|><|start|>assistant to=user<|message|>`,
+    // stays inside thinking across mid-sequence `<|eom|>`, closes on final `<|message|>`, then
+    // emits content token `THINK_TOK`.
+    set_test_channel_close(Some(Arc::clone(&full_close)), Arc::clone(&bare_close));
+    let m = model();
+    let (mut a, _rx) = thinking_seq(3, 100);
+    a.think_end_token = None;
+    let mut active = vec![a];
+    for _ in 0..10 {
+        crate::scheduler::process_decode_logits(
+            &m,
+            &mut active,
+            spark_runtime::gpu::DevicePtr::NULL,
+            std::time::Instant::now(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            false,
+        );
+    }
+    let a = active.pop().expect("active");
+    set_test_tokens(None);
+    assert_eq!(
+        a.output_tokens,
+        vec![
+            THINK_TOK, THINK_TOK, THINK_TOK, 49, 50, EOM_ID, START_ID, 52, MESSAGE_ID, THINK_TOK,
+        ]
+    );
+    assert!(!a.inside_thinking);
+    assert!(a.think_ended);
+    assert!(a.budget_nudge.is_none());
+
+    // 2. Speculative DFlash-2 path: full 6-token multi-token close splices into drafts and
+    // commits in ONE verify frame with ZERO D2H fetches; final `<|message|>` is the boundary bonus.
+    let (mut spec_seq, _rx2) = thinking_seq(4, 100);
+    spec_seq.think_end_token = None;
+    spec_seq.thinking_tokens = 4;
+    spec_seq.temperature = 1.0;
+    spec_seq.force_end_thinking = true;
+    spec_seq.budget_nudge = BudgetNudge::plan_closing(
+        Some(Arc::clone(&full_close)),
+        Some(Arc::clone(&bare_close)),
+        4,
+        100,
+    );
+    let chain = full_forced_draft_chain(&spec_seq, 6).expect("6 forced tokens fill draft window");
+    assert_eq!(chain, vec![49, 50, EOM_ID, START_ID, 52, MESSAGE_ID]);
+
+    let ctx = ThinkSpecCtx {
+        enabled: true,
+        code_fence_token: None,
+        reflection_suppress_ids: &[],
+        adaptive_sampling: false,
+        honor_eos_inside_thinking: Some(false),
+    };
+    let verified = [THINK_TOK; 7];
+    let mut think_ended_fired = false;
+    let out = dflash_thinking_accept(
+        &mut spec_seq,
+        &chain,
+        &verified,
+        &ctx,
+        |_, _| panic!("multi-token channel close must not issue D2H even at T=1.0"),
+        |_| think_ended_fired = true,
+    );
+    assert_eq!(out.num_accepted, 5);
+    assert_eq!(out.bonus, Some(MESSAGE_ID));
+    assert_eq!(
+        spec_seq.output_tokens,
+        vec![49, 50, EOM_ID, START_ID, 52, MESSAGE_ID]
+    );
+    assert!(!spec_seq.inside_thinking);
+    assert!(spec_seq.think_ended);
+    assert!(spec_seq.budget_nudge.is_none());
+    assert!(think_ended_fired);
+
+    // 3. Natural `<|eom|>` closes Muse Glimmer thinking when no budget close is active;
+    // subsequent `<|eom|>` outside thinking (e.g. commentary/tool channels) stays untouched.
+    let (mut nat, _rx3) = thinking_seq(100, 200);
+    nat.think_end_token = None;
+    assert!(token_closes_thinking(&nat, EOM_ID, false));
+    nat.inside_thinking = false;
+    nat.think_ended = true;
+    assert!(!token_closes_thinking(&nat, EOM_ID, false));
+}

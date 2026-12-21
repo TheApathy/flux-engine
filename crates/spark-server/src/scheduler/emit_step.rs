@@ -911,7 +911,7 @@ fn emit_token_inner(
     // Thinking tokens are "free" (don't decrement remaining).
     // Detect </think> transition. Track thinking token count for budget enforcement.
     if a.inside_thinking {
-        if a.think_end_token == Some(tok) {
+        if super::think_budget_nudge::token_closes_thinking(a, tok, true) {
             a.inside_thinking = false;
             a.force_end_thinking = false;
             super::think_budget_nudge::on_think_closed(a);

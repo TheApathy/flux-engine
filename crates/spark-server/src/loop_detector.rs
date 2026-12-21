@@ -58,8 +58,10 @@ use std::hash::{Hash, Hasher};
 /// would naturally recur in code generation.
 const SHINGLE_ORDER: usize = 4;
 
-/// How many recent assistant messages to inspect.
-const RECENT_WINDOW: usize = 5;
+/// How many recent assistant messages to inspect. Must be at least 8 so
+/// periodic alternating loops (`A-B-A-B` and `A-B-C-A-B-C`) have enough
+/// history to confirm multiple complete cycles.
+const RECENT_WINDOW: usize = 8;
 
 /// Below this length the message has too little signal to shingle
 /// meaningfully. Channels shorter than this threshold are zeroed.
@@ -89,11 +91,15 @@ pub enum LoopState {
     Hint {
         /// Maximum pairwise similarity observed.
         score: f64,
-        /// How many consecutive turns are above [`MODERATE_SIMILARITY`]
-        /// (`>= 3` for moderate similarity, or `2` when `score >= HIGH_SIMILARITY`).
+        /// How many turns participate in the detected loop (`>= 3` for
+        /// moderate consecutive similarity, `2` for a single high-similarity
+        /// pair, `4` for two `A-B` cycles, or `6` for two `A-B-C` cycles).
         run_length: usize,
         /// Which channel(s) drove the hit, for logging.
         channel: SimilarityChannel,
+        /// Repetition period in turns (`1` = consecutive, `2` = `A-B-A-B`,
+        /// `3` = `A-B-C-A-B-C`).
+        period: usize,
     },
     /// Strong repetition — recommend hard-suppressing
     /// `<tool_call>` token emission for the next turn so the model
@@ -102,6 +108,7 @@ pub enum LoopState {
         score: f64,
         run_length: usize,
         channel: SimilarityChannel,
+        period: usize,
     },
 }
 
@@ -129,6 +136,11 @@ pub struct Signature {
     text: HashSet<u64>,
     tools: HashSet<u64>,
     combined: HashSet<u64>,
+    /// Canonical exact hash of all `(name, args)` tool calls on this turn.
+    /// Captures short tool invocations (e.g. `webfetch({"url":"https://lite.es"})`,
+    /// 5 tokens) that fall below [`MIN_CHANNEL_TOKENS`] and would otherwise
+    /// produce empty shingle sets and be skipped from detection.
+    exact_tools: Option<u64>,
 }
 
 impl Signature {
@@ -142,6 +154,8 @@ impl Signature {
     {
         let text_tokens = tokenise(text);
         let mut tool_string = String::new();
+        let mut exact_hasher = std::collections::hash_map::DefaultHasher::new();
+        let mut tool_count = 0usize;
         for (name, args) in tool_calls {
             if !tool_string.is_empty() {
                 tool_string.push('\n');
@@ -149,7 +163,14 @@ impl Signature {
             tool_string.push_str(name);
             tool_string.push(' ');
             tool_string.push_str(args);
+
+            hash_canonical_tool_str(name, false, &mut exact_hasher);
+            0x1fu8.hash(&mut exact_hasher);
+            hash_canonical_tool_str(args, true, &mut exact_hasher);
+            0x1eu8.hash(&mut exact_hasher);
+            tool_count += 1;
         }
+        let exact_tools = (tool_count > 0).then(|| exact_hasher.finish());
         let tool_tokens = tokenise(&tool_string);
 
         let text = if text_tokens.len() >= MIN_CHANNEL_TOKENS {
@@ -176,6 +197,7 @@ impl Signature {
             text,
             tools,
             combined,
+            exact_tools,
         }
     }
 
@@ -183,13 +205,130 @@ impl Signature {
     /// nothing measurable. Used to skip from the recent window so
     /// pure noise (heart-beats, pings) doesn't dilute the run.
     pub fn is_empty(&self) -> bool {
-        self.text.is_empty() && self.tools.is_empty() && self.combined.is_empty()
+        self.text.is_empty()
+            && self.tools.is_empty()
+            && self.combined.is_empty()
+            && self.exact_tools.is_none()
     }
+}
+
+/// Candidate verdict produced while scanning channels and periods.
+#[derive(Debug, Clone, Copy)]
+struct LoopCandidate {
+    is_suppress: bool,
+    turns: usize,
+    period: usize,
+    score: f64,
+    channel: SimilarityChannel,
+}
+
+impl LoopCandidate {
+    fn beats(&self, other: &Self) -> bool {
+        (self.is_suppress, self.turns, std::cmp::Reverse(self.period))
+            .cmp(&(
+                other.is_suppress,
+                other.turns,
+                std::cmp::Reverse(other.period),
+            ))
+            .is_gt()
+            || ((self.is_suppress, self.turns, std::cmp::Reverse(self.period))
+                == (
+                    other.is_suppress,
+                    other.turns,
+                    std::cmp::Reverse(other.period),
+                )
+                && self.score > other.score)
+    }
+}
+
+fn channel_similarity(ch: SimilarityChannel, a: &Signature, b: &Signature) -> f64 {
+    match ch {
+        SimilarityChannel::Text => jaccard(&a.text, &b.text),
+        SimilarityChannel::Tools => {
+            if a.exact_tools.is_some() && a.exact_tools == b.exact_tools {
+                1.0
+            } else {
+                jaccard(&a.tools, &b.tools)
+            }
+        }
+        SimilarityChannel::Combined => jaccard(&a.combined, &b.combined),
+    }
+}
+
+fn evaluate_period(
+    recent: &[&Signature],
+    ch: SimilarityChannel,
+    period: usize,
+) -> Option<LoopCandidate> {
+    if recent.len() <= period {
+        return None;
+    }
+    let sims: Vec<f64> = (0..recent.len() - period)
+        .map(|i| channel_similarity(ch, recent[i], recent[i + period]))
+        .collect();
+
+    // Leading run of pairs at lag `period` meeting MODERATE_SIMILARITY.
+    let mut pair_run = 0usize;
+    let mut max_score = 0.0_f64;
+    for &s in &sims {
+        if s >= MODERATE_SIMILARITY {
+            pair_run += 1;
+            if s > max_score {
+                max_score = s;
+            }
+        } else {
+            break;
+        }
+    }
+    if pair_run == 0 {
+        return None;
+    }
+
+    let high_pairs = sims
+        .iter()
+        .take(pair_run)
+        .filter(|&&s| s >= HIGH_SIMILARITY)
+        .count();
+    let turns = pair_run + period;
+
+    let (qualifies, is_suppress) = match period {
+        1 => {
+            let high_band = high_pairs >= 2 || (high_pairs >= 1 && pair_run >= 3);
+            let q = pair_run >= 2 || max_score >= HIGH_SIMILARITY;
+            let sup = high_band || (max_score >= HIGH_SIMILARITY && turns >= 3) || turns >= 4;
+            (q, sup)
+        }
+        2 => {
+            // Alternating A-B-A-B loop: require at least one full repeated
+            // cycle (pair_run >= 2, i.e. 4 turns) to avoid false positives on
+            // single interleaved tool retries.
+            let q = (pair_run >= 2 && high_pairs >= 2) || pair_run >= 3;
+            let sup = (pair_run >= 3 && high_pairs >= 2) || pair_run >= 4;
+            (q, sup)
+        }
+        3 => {
+            // Three-step A-B-C-A-B-C loop: require two complete cycles (6 turns)
+            // for Hint and 7+ turns for Suppress.
+            let q = pair_run >= 3 && high_pairs >= 3;
+            let sup = pair_run >= 4 && high_pairs >= 3;
+            (q, sup)
+        }
+        _ => return None,
+    };
+
+    qualifies.then_some(LoopCandidate {
+        is_suppress,
+        turns,
+        period,
+        score: max_score,
+        channel: ch,
+    })
 }
 
 /// Run the detector over the most recent assistant signatures
 /// (newest first). Returns a single verdict — the strongest signal
-/// across all three channels wins.
+/// across all three channels and periods (`1` consecutive, `2` alternating
+/// `A-B-A-B`, `3` alternating `A-B-C-A-B-C`) wins.
 ///
 /// Caller responsibilities:
 ///  - Pass signatures in newest-first order.
@@ -206,88 +345,78 @@ pub fn detect(recent_newest_first: &[Signature]) -> LoopState {
         return LoopState::None;
     }
 
-    // For each channel, compute the pairwise Jaccard similarity
-    // between consecutive (newest-first) signatures, then count the
-    // longest leading run that meets the moderate threshold.
     let channels = [
         SimilarityChannel::Combined,
         SimilarityChannel::Text,
         SimilarityChannel::Tools,
     ];
 
-    let mut best: Option<(SimilarityChannel, f64, usize, bool)> = None;
-    for ch in channels {
-        let sims: Vec<f64> = (0..recent.len() - 1)
-            .map(|i| {
-                let (a, b) = (recent[i], recent[i + 1]);
-                let (sa, sb) = match ch {
-                    SimilarityChannel::Text => (&a.text, &b.text),
-                    SimilarityChannel::Tools => (&a.tools, &b.tools),
-                    SimilarityChannel::Combined => (&a.combined, &b.combined),
-                };
-                jaccard(sa, sb)
-            })
-            .collect();
-        // Leading consecutive run above MODERATE_SIMILARITY.
-        let mut run_length = 0;
-        let mut max_score = 0.0_f64;
-        for &s in &sims {
-            if s >= MODERATE_SIMILARITY {
-                run_length += 1;
-                if s > max_score {
-                    max_score = s;
-                }
-            } else {
-                break;
-            }
-        }
-        // run_length is the number of consecutive PAIRS — `n` pairs
-        // means `n + 1` turns in the run.
-        if run_length == 0 {
+    let mut best: Option<LoopCandidate> = None;
+    for period in 1..=3 {
+        if (period == 2 && recent.len() < 4) || (period == 3 && recent.len() < 6) {
             continue;
         }
-        let high_pairs = sims
-            .iter()
-            .take(run_length)
-            .filter(|&&s| s >= HIGH_SIMILARITY)
-            .count();
-        let high_band = high_pairs >= 2 || (high_pairs >= 1 && run_length >= 3);
-        let qualifies = run_length >= 2 || max_score >= HIGH_SIMILARITY;
-        if !qualifies {
-            continue;
-        }
-        match best {
-            Some((_, prev_score, prev_run, prev_high)) => {
-                let prefer_new = run_length > prev_run
-                    || (run_length == prev_run && max_score > prev_score)
-                    || (high_band && !prev_high);
-                if prefer_new {
-                    best = Some((ch, max_score, run_length, high_band));
+        for ch in channels {
+            if let Some(cand) = evaluate_period(&recent, ch, period) {
+                match best {
+                    Some(prev) if !cand.beats(&prev) => {}
+                    _ => best = Some(cand),
                 }
             }
-            None => best = Some((ch, max_score, run_length, high_band)),
         }
     }
 
     match best {
         None => LoopState::None,
-        Some((channel, score, run_length, high_band)) => {
-            // run_length pairs == run_length+1 turns.
-            let turns = run_length + 1;
-            if high_band || (score >= HIGH_SIMILARITY && turns >= 3) || turns >= 4 {
-                LoopState::Suppress {
-                    score,
-                    run_length: turns,
-                    channel,
-                }
-            } else {
-                LoopState::Hint {
-                    score,
-                    run_length: turns,
-                    channel,
-                }
-            }
+        Some(cand) if cand.is_suppress => LoopState::Suppress {
+            score: cand.score,
+            run_length: cand.turns,
+            channel: cand.channel,
+            period: cand.period,
+        },
+        Some(cand) => LoopState::Hint {
+            score: cand.score,
+            run_length: cand.turns,
+            channel: cand.channel,
+            period: cand.period,
+        },
+    }
+}
+
+/// Hash a tool name or argument string canonically (trimmed, lowercased,
+/// ASCII whitespace collapsed). When `strip_trailing_slash` is true, a `/`
+/// immediately following an alphanumeric char and followed by a quote,
+/// whitespace, or end-of-string is elided so URL trailing-slash retries
+/// (`"https://lite.es"` vs `"https://lite.es/"`) hash identically without
+/// conflating root paths (`"ls /"`) or distinct punctuation (`-1` vs `1`).
+fn hash_canonical_tool_str(s: &str, strip_trailing_slash: bool, h: &mut impl Hasher) {
+    let mut chars = s.trim().chars().peekable();
+    let mut prev_was_alnum = false;
+    let mut pending_space = false;
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_whitespace() {
+            pending_space = true;
+            prev_was_alnum = false;
+            continue;
         }
+        if strip_trailing_slash
+            && ch == '/'
+            && prev_was_alnum
+            && matches!(
+                chars.peek(),
+                None | Some('"' | '\'' | ' ' | '\t' | '\n' | '\r' | '}' | ']' | ',')
+            )
+        {
+            continue;
+        }
+        if pending_space {
+            ' '.hash(h);
+            pending_space = false;
+        }
+        for lc in ch.to_lowercase() {
+            lc.hash(h);
+        }
+        prev_was_alnum = ch.is_alphanumeric();
     }
 }
 

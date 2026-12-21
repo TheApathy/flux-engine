@@ -175,6 +175,58 @@ impl App {
             Err(e) => self.toast(e, true),
         }
     }
+
+    /// Offload the currently loaded model to a 0 GiB idle dashboard on the same port.
+    ///
+    /// Triggered by `u` outside text inputs and outside `Section::Library` (where `u`
+    /// checks the selected model for Hub updates). Refuses synchronously if no server is
+    /// attached, already idle, swaps are forbidden by a recipe contract, or re-exec is
+    /// disabled.
+    pub(super) fn offload_loaded_model(&mut self) {
+        let Some(host) = self.host.clone() else {
+            self.toast("no server attached to this dashboard".to_string(), true);
+            return;
+        };
+        if !host.is_loaded() {
+            self.toast(
+                "already idle (0 GiB GPU) — no model loaded".to_string(),
+                false,
+            );
+            return;
+        }
+        if let Err(e) = crate::recipe_contract::resolved::refuse_swap() {
+            self.toast(super::lib_state::problem_line(&format!("{e:#}")), true);
+            return;
+        }
+        if !crate::main_modules::swap_env::reexec_enabled() {
+            self.toast(
+                "offload requires re-exec (ATLAS_SWAP_REEXEC=0)".to_string(),
+                true,
+            );
+            return;
+        }
+        let prev = host
+            .live_model()
+            .unwrap_or_else(|| "current model".to_string());
+        let worker_host = std::sync::Arc::clone(&host);
+        match std::thread::Builder::new()
+            .name("atlas-offload".into())
+            .spawn(move || {
+                if let Err(e) = crate::main_modules::model_swap::offload_to_idle(&worker_host) {
+                    tracing::warn!("TUI offload to idle failed: {e:#}");
+                }
+            }) {
+            Ok(_) => {
+                self.awaiting_model = true;
+                self.progress.reset();
+                self.repaint = true;
+                self.toast(format!("offloading {prev} to 0 GiB idle…"), false);
+            }
+            Err(e) => {
+                self.toast(format!("could not start offload worker: {e}"), true);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

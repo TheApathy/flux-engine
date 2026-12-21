@@ -27,7 +27,9 @@ pub(super) fn resolve_thinking(
     // The thinking default, budgets and effort table come from the request's
     // admission snapshot (`/v1/flux/settings`); with no runtime change they
     // are exactly the startup values.
-    let table = if state.tokenizer.renders_qwen38_reasoning_effort() {
+    let table: fn(&str) -> Option<u32> = if state.tokenizer.is_muse_glimmer_template() {
+        crate::openai::muse_glimmer_effort_thinking_budget
+    } else if state.tokenizer.renders_native_reasoning_effort() {
         crate::openai::qwen38_effort_thinking_budget
     } else {
         crate::openai::generic_effort_thinking_budget

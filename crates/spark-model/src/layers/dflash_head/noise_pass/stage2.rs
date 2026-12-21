@@ -549,12 +549,13 @@ impl BlockDiffusionDraftHead {
             stream,
         )?;
         if bs_p1 > 1 {
+            let noise_ptr = self.scratch.stream_buf.offset(self.hidden_size * bf16);
             ops::batched_embed(
                 gpu,
                 self.kernels.batched_embed,
                 mask_dev,
                 self.embed_tokens_shared,
-                self.scratch.stream_buf.offset(self.hidden_size * bf16),
+                noise_ptr,
                 bs_p1 - 1,
                 h,
                 stream,
@@ -801,6 +802,7 @@ impl BlockDiffusionDraftHead {
             .map(|hot| hot.vocab as usize)
             .unwrap_or_else(|| self.target_vocab_size.min(self.vocab_size));
         if let Some(sel) = &self.selector {
+            self.maybe_softcap_logits(gpu, self.scratch.logits, gamma_eff * lm_stride, stream)?;
             if use_radix_topk {
                 let (num_rows, vocab_u32, k_u32) = validate_selector_shortlist(
                     gamma_eff,

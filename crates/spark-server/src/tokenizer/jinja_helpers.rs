@@ -95,6 +95,10 @@ pub(super) fn has_qwen4_reasoning_effort_contract(template: &str) -> bool {
         && template.contains("preserve_thinking")
 }
 
+pub(super) fn has_muse_glimmer_reasoning_effort_contract(template: &str) -> bool {
+    template.contains("Expected one of: low, medium, high, xhigh.")
+}
+
 /// Build a precompiled minijinja Environment from the chat template.
 /// Leaks the template string to 'static — acceptable since one ChatTokenizer
 /// lives for the entire server lifetime.

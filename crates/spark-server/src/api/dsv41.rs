@@ -25,7 +25,7 @@ use crate::dsv41::parse::{OutputRouter, ParsedCall, Phase};
 use crate::dsv41::request;
 use crate::openai::{ChatCompletionRequest, ChatMessage};
 use crate::tokenizer::ChatTokenizer;
-use crate::tool_parser::{FunctionCall, ToolCall};
+use crate::tool_parser::{FunctionCall, FunctionDefinition, ToolCall, ToolDefinition};
 
 use super::chat::PreparedChat;
 use super::compact::openai_error_response_with_param;
@@ -76,6 +76,32 @@ pub(super) fn escaped_prompt_ids(
     tokenizer.encode_rendered(&prompt, &escaped)
 }
 
+/// Convert flattened `dsv41::encoding::tools_from_openai_format` entries (whose
+/// `name` already carries any `namespace::` prefix taught in the prompt) into
+/// [`ToolDefinition`] values for XGrammar DSML compilation.
+pub(crate) fn grammar_tools_to_definitions(tools: &[serde_json::Value]) -> Vec<ToolDefinition> {
+    tools
+        .iter()
+        .filter_map(|v| {
+            let obj = v.as_object()?;
+            let name = obj.get("name")?.as_str()?.to_owned();
+            let description = obj
+                .get("description")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let parameters = obj.get("parameters").cloned();
+            Some(ToolDefinition {
+                tool_type: "function".to_owned(),
+                function: FunctionDefinition {
+                    name,
+                    description,
+                    parameters,
+                },
+            })
+        })
+        .collect()
+}
+
 /// The chat prompt for deepseek_v41, rendered from the raw OpenAI body, and
 /// the max_tokens ceiling app.py applies for it.
 #[allow(clippy::result_large_err)]
@@ -117,10 +143,16 @@ pub(crate) fn prepare(
         rendered.effort,
         rendered.grammar_tools.as_ref().map_or(0, Vec::len),
     );
+    let dsv41_grammar_tools = rendered
+        .grammar_tools
+        .as_deref()
+        .map(grammar_tools_to_definitions)
+        .filter(|v| !v.is_empty());
     let prepared = PreparedChat {
         // Tools reach the prompt through the renderer, so "active" only
         // means a parser is configured and the request carries tools.
         tools_active: state.tool_call_parser.is_some() && rendered.grammar_tools.is_some(),
+        dsv41_grammar_tools,
         cwd_hint: None,
         image_pixels,
         prompt_tokens,
@@ -128,6 +160,7 @@ pub(crate) fn prepare(
         // The Python engine has no thinking budget: reasoning may use the
         // whole max_tokens. `None` keeps the forced-</think> injector disarmed.
         thinking_budget: None,
+        prefilled_user_channel: false,
     };
     Ok((prepared, max_tokens_cap))
 }

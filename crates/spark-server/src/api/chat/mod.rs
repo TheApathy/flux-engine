@@ -103,11 +103,18 @@ pub async fn chat_completions(
 /// phases need, whichever renderer produced it.
 pub(crate) struct PreparedChat {
     pub(crate) tools_active: bool,
+    /// Namespace-qualified DeepSeek-V4.1 tool definitions from
+    /// `dsv41::request::ChatPrompt::grammar_tools` (`None` for non-DSV4.1 models).
+    pub(crate) dsv41_grammar_tools: Option<Vec<crate::tool_parser::ToolDefinition>>,
     pub(crate) cwd_hint: Option<String>,
     pub(crate) image_pixels: Vec<(Vec<f32>, usize, usize)>,
     pub(crate) prompt_tokens: Vec<u32>,
     pub(crate) enable_thinking: bool,
     pub(crate) thinking_budget: Option<u32>,
+    /// True when the prompt prefilled ` to=user<|message|>` after
+    /// `<|start|>assistant` (Muse Glimmer with thinking disabled and no active
+    /// tools), so the output router begins directly inside `Channel::User`.
+    pub(crate) prefilled_user_channel: bool,
 }
 
 /// Parser prompts are a fallback for templates that do not receive tool
@@ -278,15 +285,17 @@ pub(crate) async fn chat_completions_inner(
                 tool_choice,
                 native_qwen_xml_jinja_receives_tools,
             );
-            if let Some(first) = req.messages.first_mut().filter(|m| m.role == "system") {
-                if let Err(e) = first.content.prepend_text(&format!("{tool_prompt}\n\n")) {
-                    return super::compact::openai_error_response(StatusCode::BAD_REQUEST, e);
+            if !(parser.name() == "muse_glimmer" && tool_prompt.is_empty()) {
+                if let Some(first) = req.messages.first_mut().filter(|m| m.role == "system") {
+                    if let Err(e) = first.content.prepend_text(&format!("{tool_prompt}\n\n")) {
+                        return super::compact::openai_error_response(StatusCode::BAD_REQUEST, e);
+                    }
+                } else {
+                    req.messages.insert(
+                        0,
+                        crate::openai::IncomingMessage::synthetic_system(tool_prompt),
+                    );
                 }
-            } else {
-                req.messages.insert(
-                    0,
-                    crate::openai::IncomingMessage::synthetic_system(tool_prompt),
-                );
             }
         }
     }
@@ -341,14 +350,7 @@ pub(crate) async fn chat_completions_inner(
     // overwritten by the server default.
     if let Some(ref default_kw) = state.default_chat_template_kwargs {
         let thinking_explicit = req.thinking_explicitly_requested();
-        let mut kw =
-            req.chat_template_kwargs
-                .clone()
-                .unwrap_or(crate::openai::ChatTemplateKwargs {
-                    enable_thinking: None,
-                    thinking_budget: None,
-                    preserve_thinking: None,
-                });
+        let mut kw = req.chat_template_kwargs.clone().unwrap_or_default();
         let mut changed = req.chat_template_kwargs.is_some();
         if !thinking_explicit {
             if !defaults.thinking_default_runtime
@@ -360,6 +362,10 @@ pub(crate) async fn chat_completions_inner(
             }
             if kw.thinking_budget.is_none() && default_kw.thinking_budget.is_some() {
                 kw.thinking_budget = default_kw.thinking_budget;
+                changed = true;
+            }
+            if kw.reasoning_effort.is_none() && default_kw.reasoning_effort.is_some() {
+                kw.reasoning_effort = default_kw.reasoning_effort.clone();
                 changed = true;
             }
         }
@@ -465,11 +471,13 @@ pub(crate) async fn chat_completions_inner(
 
     let prepared = PreparedChat {
         tools_active,
+        dsv41_grammar_tools: None,
         cwd_hint,
         image_pixels,
         prompt_tokens,
         enable_thinking,
         thinking_budget,
+        prefilled_user_channel: state.muse_glimmer && !enable_thinking && !tools_active,
     };
     sample_and_dispatch(
         state,
@@ -627,11 +635,13 @@ async fn sample_and_dispatch(
     let defaults = crate::runtime_settings::pin(&mut req, &state.runtime);
     let PreparedChat {
         tools_active,
+        dsv41_grammar_tools,
         cwd_hint,
         image_pixels,
         prompt_tokens,
         enable_thinking,
         thinking_budget,
+        prefilled_user_channel,
     } = prepared;
     let intervention_ledger = req
         .report_interventions
@@ -715,6 +725,7 @@ async fn sample_and_dispatch(
         tools_active,
         suppress_tool_call,
         tool_call_repeat_count,
+        dsv41_grammar_tools.as_deref(),
     ) {
         Ok(s) => s,
         Err(resp) => return resp,
@@ -869,6 +880,7 @@ async fn sample_and_dispatch(
             stop_tokens,
             enable_thinking,
             thinking_budget,
+            prefilled_user_channel,
             tools_active,
             tool_choice_required,
             suppress_tool_call,

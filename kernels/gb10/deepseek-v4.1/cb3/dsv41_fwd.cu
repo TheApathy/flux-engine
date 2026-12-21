@@ -12,6 +12,7 @@
 // are fp32 [T, HC], comb is fp32 [T, HC, HC] row-major (comb[i][j]).
 
 #include <cuda_bf16.h>
+#include <cuda_fp8.h>
 #include <stdint.h>
 
 #define DSV41_BLOCK 256
@@ -19,6 +20,25 @@
 #define DSV41_NMIX 24  // (2 + HC) * HC
 
 __device__ __forceinline__ float bf(const __nv_bfloat16 v) { return __bfloat162float(v); }
+
+__device__ __forceinline__ void unpack_bf16x4(uint2 raw, float (&v)[4]) {
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+    const float2 f01 = __bfloat1622float2(b2[0]);
+    const float2 f23 = __bfloat1622float2(b2[1]);
+    v[0] = f01.x;
+    v[1] = f01.y;
+    v[2] = f23.x;
+    v[3] = f23.y;
+}
+
+__device__ __forceinline__ uint2 pack_bf16x4(float v0, float v1, float v2, float v3) {
+    const __nv_bfloat162 b01 = __floats2bfloat162_rn(v0, v1);
+    const __nv_bfloat162 b23 = __floats2bfloat162_rn(v2, v3);
+    uint2 out;
+    out.x = *reinterpret_cast<const uint32_t*>(&b01);
+    out.y = *reinterpret_cast<const uint32_t*>(&b23);
+    return out;
+}
 
 // e4m3fn byte -> float (exact).
 __device__ __forceinline__ float e4m3_to_f32(uint8_t b) {
@@ -498,6 +518,43 @@ extern "C" __global__ void dsv41_hc_add_post(const __nv_bfloat16* __restrict__ y
     const unsigned t = blockIdx.x;
     const float* po = post + t * DSV41_HC;
     const float* cb = comb + t * DSV41_HC * DSV41_HC;
+    float po_r[DSV41_HC];
+    float cb_r[DSV41_HC][DSV41_HC];
+#pragma unroll
+    for (unsigned i = 0; i < DSV41_HC; ++i) {
+        po_r[i] = po[i];
+#pragma unroll
+        for (unsigned j = 0; j < DSV41_HC; ++j) cb_r[i][j] = cb[i * DSV41_HC + j];
+    }
+    if ((D & 3u) == 0u && ((((uintptr_t)ya | (uintptr_t)yb | (uintptr_t)h) & 7u) == 0u)) {
+        const unsigned D4 = D >> 2;
+        const uint2* ya4 = reinterpret_cast<const uint2*>(ya + (size_t)t * D);
+        const uint2* yb4 = reinterpret_cast<const uint2*>(yb + (size_t)t * D);
+        uint2* h4 = reinterpret_cast<uint2*>(h + (size_t)t * DSV41_HC * D);
+        for (unsigned d4 = threadIdx.x; d4 < D4; d4 += DSV41_BLOCK) {
+            float va[4], vb[4], yv[4];
+            unpack_bf16x4(ya4[d4], va);
+            unpack_bf16x4(yb4[d4], vb);
+            const uint2 y_pk = pack_bf16x4(va[0] + vb[0], va[1] + vb[1], va[2] + vb[2], va[3] + vb[3]);
+            unpack_bf16x4(y_pk, yv);
+            float r[DSV41_HC][4];
+#pragma unroll
+            for (unsigned i = 0; i < DSV41_HC; ++i) unpack_bf16x4(h4[(size_t)i * D4 + d4], r[i]);
+#pragma unroll
+            for (unsigned j = 0; j < DSV41_HC; ++j) {
+                float acc[4];
+#pragma unroll
+                for (unsigned e = 0; e < 4; ++e) {
+                    float a = po_r[j] * yv[e];
+#pragma unroll
+                    for (unsigned i = 0; i < DSV41_HC; ++i) a += cb_r[i][j] * r[i][e];
+                    acc[e] = a;
+                }
+                h4[(size_t)j * D4 + d4] = pack_bf16x4(acc[0], acc[1], acc[2], acc[3]);
+            }
+        }
+        return;
+    }
     for (unsigned d = threadIdx.x; d < D; d += DSV41_BLOCK) {
         const size_t yi = (size_t)t * D + d;
         const float yv = bf(__float2bfloat16(bf(ya[yi]) + bf(yb[yi])));
@@ -506,12 +563,93 @@ extern "C" __global__ void dsv41_hc_add_post(const __nv_bfloat16* __restrict__ y
         for (unsigned i = 0; i < DSV41_HC; ++i) r[i] = bf(h[((size_t)t * DSV41_HC + i) * D + d]);
 #pragma unroll
         for (unsigned j = 0; j < DSV41_HC; ++j) {
-            float acc = po[j] * yv;
+            float acc = po_r[j] * yv;
 #pragma unroll
-            for (unsigned i = 0; i < DSV41_HC; ++i) acc += cb[i * DSV41_HC + j] * r[i];
+            for (unsigned i = 0; i < DSV41_HC; ++i) acc += cb_r[i][j] * r[i];
             h[((size_t)t * DSV41_HC + j) * D + d] = __float2bfloat16(acc);
         }
     }
+}
+
+// ── add + hc_post + next-layer rsqrt(mean(h^2)+eps) in one pass ────────────────
+// Lets the next non-engram layer's `hc_gemm` skip `dsv41_hc_post_ssq(ya=null)` completely
+// while the freshly written `h[t, 0..3, d]` vectors are already in registers.
+// Grid: (T)  Block: 256.
+extern "C" __global__ void dsv41_hc_add_post_ssq(const __nv_bfloat16* __restrict__ ya,
+                                                 const __nv_bfloat16* __restrict__ yb,
+                                                 __nv_bfloat16* h,
+                                                 const float* __restrict__ post,
+                                                 const float* __restrict__ comb,
+                                                 float* __restrict__ rs_out,
+                                                 const unsigned D,
+                                                 const float eps) {
+    __shared__ float red[DSV41_BLOCK];
+    const unsigned t = blockIdx.x;
+    const unsigned R = DSV41_HC * D;
+    const float* po = post + t * DSV41_HC;
+    const float* cb = comb + t * DSV41_HC * DSV41_HC;
+    float po_r[DSV41_HC];
+    float cb_r[DSV41_HC][DSV41_HC];
+#pragma unroll
+    for (unsigned i = 0; i < DSV41_HC; ++i) {
+        po_r[i] = po[i];
+#pragma unroll
+        for (unsigned j = 0; j < DSV41_HC; ++j) cb_r[i][j] = cb[i * DSV41_HC + j];
+    }
+    float ss = 0.f;
+    if ((D & 3u) == 0u && ((((uintptr_t)ya | (uintptr_t)yb | (uintptr_t)h) & 7u) == 0u)) {
+        const unsigned D4 = D >> 2;
+        const uint2* ya4 = reinterpret_cast<const uint2*>(ya + (size_t)t * D);
+        const uint2* yb4 = reinterpret_cast<const uint2*>(yb + (size_t)t * D);
+        uint2* h4 = reinterpret_cast<uint2*>(h + (size_t)t * R);
+        for (unsigned d4 = threadIdx.x; d4 < D4; d4 += DSV41_BLOCK) {
+            float va[4], vb[4], yv[4];
+            unpack_bf16x4(ya4[d4], va);
+            unpack_bf16x4(yb4[d4], vb);
+            const uint2 y_pk = pack_bf16x4(va[0] + vb[0], va[1] + vb[1], va[2] + vb[2], va[3] + vb[3]);
+            unpack_bf16x4(y_pk, yv);
+            float r[DSV41_HC][4];
+#pragma unroll
+            for (unsigned i = 0; i < DSV41_HC; ++i) unpack_bf16x4(h4[(size_t)i * D4 + d4], r[i]);
+#pragma unroll
+            for (unsigned j = 0; j < DSV41_HC; ++j) {
+                float acc[4];
+#pragma unroll
+                for (unsigned e = 0; e < 4; ++e) {
+                    float a = po_r[j] * yv[e];
+#pragma unroll
+                    for (unsigned i = 0; i < DSV41_HC; ++i) a += cb_r[i][j] * r[i][e];
+                    acc[e] = a;
+                }
+                const uint2 hv = pack_bf16x4(acc[0], acc[1], acc[2], acc[3]);
+                h4[(size_t)j * D4 + d4] = hv;
+                float fv[4];
+                unpack_bf16x4(hv, fv);
+                ss += fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3];
+            }
+        }
+    } else {
+        __nv_bfloat16* ht = h + (size_t)t * R;
+        for (unsigned d = threadIdx.x; d < D; d += DSV41_BLOCK) {
+            const size_t yi = (size_t)t * D + d;
+            const float yv = bf(__float2bfloat16(bf(ya[yi]) + bf(yb[yi])));
+            float r[DSV41_HC];
+#pragma unroll
+            for (unsigned i = 0; i < DSV41_HC; ++i) r[i] = bf(ht[i * D + d]);
+#pragma unroll
+            for (unsigned j = 0; j < DSV41_HC; ++j) {
+                float acc = po_r[j] * yv;
+#pragma unroll
+                for (unsigned i = 0; i < DSV41_HC; ++i) acc += cb_r[i][j] * r[i];
+                const __nv_bfloat16 hv = __float2bfloat16(acc);
+                ht[j * D + d] = hv;
+                const float fv = bf(hv);
+                ss += fv * fv;
+            }
+        }
+    }
+    const float sum = block_sum(ss, red);
+    if (threadIdx.x == 0) rs_out[t] = rsqrtf(sum / (float)R + eps);
 }
 
 // ── hc_pre: v41_ref.hc_pre  y[t] = bf16(sum_i pre[t,i] * h[t,i]) ───────────────
@@ -659,5 +797,285 @@ extern "C" __global__ void dsv41_hc_mean_bf16(const __nv_bfloat16* __restrict__ 
 #pragma unroll
         for (unsigned i = 0; i < DSV41_HC; ++i) acc += bf(h[((size_t)t * DSV41_HC + i) * D + d]);
         out[(size_t)t * ld + off + d] = __float2bfloat16(acc / (float)DSV41_HC);
+    }
+}
+
+// ── Strided BF16 -> OCP MXFP8 (E4M3 + 128x4-swizzled UE8M0 block-32 scales) ──
+// Used for SM120/SM121 cuBLASLt `mxfp8_gemm_block_scaled` dense prefill GEMMs.
+// Grid: (K / 128, ceil(M / 4), 1), Block: (128, 1, 1). Requires K % 128 == 0 and ld >= K.
+__device__ __forceinline__ size_t dsv41_swizzle_128x4_offset(
+    uint32_t outer_idx,
+    uint32_t k_blk,
+    uint32_t k_blocks
+) {
+    const size_t k_tiles = (static_cast<size_t>(k_blocks) + 3u) >> 2;
+    const size_t tile_row = static_cast<size_t>(outer_idx) >> 7;
+    const size_t tile_k = static_cast<size_t>(k_blk) >> 2;
+    const size_t r = static_cast<size_t>(outer_idx) & 127u;
+    const size_t g = static_cast<size_t>(k_blk) & 3u;
+    const size_t tile_idx = tile_row * k_tiles + tile_k;
+    return tile_idx * 512u + (r & 31u) * 16u + (r >> 5) * 4u + g;
+}
+
+extern "C" __global__ __launch_bounds__(128, 6)
+void dsv41_bf16_to_mxfp8_128x4_strided(
+    const __nv_bfloat16* __restrict__ X_bf16,
+    uint8_t*             __restrict__ out_e4m3,
+    uint8_t*             __restrict__ out_scale_128x4,
+    uint32_t             M,
+    uint32_t             K,
+    uint32_t             ld
+) {
+    const uint32_t warp_id = threadIdx.x >> 5;
+    const uint32_t lane_id = threadIdx.x & 31u;
+    const uint32_t row = blockIdx.y * 4u + warp_id;
+    const uint32_t k_blk = blockIdx.x * 128u;
+    if (row >= M || k_blk >= K) return;
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+    const uint32_t col = k_blk + lane_id * 4u;
+    const uint2 raw4 = *reinterpret_cast<const uint2*>(
+        X_bf16 + static_cast<size_t>(row) * static_cast<size_t>(ld) + col
+    );
+    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw4);
+    const float2 f01 = __bfloat1622float2(b2[0]);
+    const float2 f23 = __bfloat1622float2(b2[1]);
+    const float v0 = f01.x, v1 = f01.y, v2 = f23.x, v3 = f23.y;
+
+    float amax = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 4));
+
+    const float req = amax * (1.0f / 448.0f);
+    uint8_t s_byte;
+    float inv_s;
+    if (req <= 0.0f) {
+        s_byte = 127u;
+        inv_s = 0.0f;
+    } else {
+        const uint32_t bits = __float_as_uint(req);
+        uint32_t exp = (bits >> 23) + (((bits & 0x007FFFFFu) != 0u) ? 1u : 0u);
+        if (exp < 1u) exp = 1u;
+        if (exp > 254u) exp = 254u;
+        s_byte = static_cast<uint8_t>(exp);
+        inv_s = (exp < 254u) ? __uint_as_float((254u - exp) << 23)
+                             : (1.0f / __uint_as_float(254u << 23));
+    }
+
+    const uint8_t q0 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v0 * inv_s, __NV_SATFINITE, __NV_E4M3));
+    const uint8_t q1 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v1 * inv_s, __NV_SATFINITE, __NV_E4M3));
+    const uint8_t q2 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v2 * inv_s, __NV_SATFINITE, __NV_E4M3));
+    const uint8_t q3 = static_cast<uint8_t>(__nv_cvt_float_to_fp8(v3 * inv_s, __NV_SATFINITE, __NV_E4M3));
+    const uint32_t packed = static_cast<uint32_t>(q0)
+        | (static_cast<uint32_t>(q1) << 8)
+        | (static_cast<uint32_t>(q2) << 16)
+        | (static_cast<uint32_t>(q3) << 24);
+    *reinterpret_cast<uint32_t*>(
+        out_e4m3 + static_cast<size_t>(row) * static_cast<size_t>(K) + col
+    ) = packed;
+
+    if ((lane_id & 7u) == 0u) {
+        const uint32_t g = col >> 5;
+        const uint32_t k_blocks = K >> 5;
+        out_scale_128x4[dsv41_swizzle_128x4_offset(row, g, k_blocks)] = s_byte;
+    }
+#endif
+}
+
+// ── Tensor-Core mHC prefill stage 1: optional fused hc_post + rsqrt(mean(h^2)+eps) ──
+// Pairs with a single batched cuBLASLt GEMM `h[T, 4*D] @ fn_bf16[24, 4*D]^T -> mix_raw[T, 24]`
+// followed by `dsv41_hc_epilogue_pre_norm`, eliminating 8,192 redundant reads of `fn` (2 MB) per call.
+// Grid: (T), Block: (256).
+extern "C" __global__ void dsv41_hc_post_ssq(
+    const __nv_bfloat16* __restrict__ ya,
+    const __nv_bfloat16* __restrict__ yb,
+    const float* __restrict__ post_in,
+    const float* __restrict__ comb_in,
+    __nv_bfloat16* h,
+    float* __restrict__ rs_out,
+    const unsigned D,
+    const float eps
+) {
+    __shared__ float red[DSV41_BLOCK];
+    const unsigned t = blockIdx.x;
+    const unsigned R = DSV41_HC * D;
+    __nv_bfloat16* ht = h + (size_t)t * R;
+    float ss = 0.f;
+    if (ya != nullptr) {
+        const float* po = post_in + t * DSV41_HC;
+        const float* cb = comb_in + t * DSV41_HC * DSV41_HC;
+        float po_r[DSV41_HC];
+        float cb_r[DSV41_HC][DSV41_HC];
+#pragma unroll
+        for (unsigned i = 0; i < DSV41_HC; ++i) {
+            po_r[i] = po[i];
+#pragma unroll
+            for (unsigned j = 0; j < DSV41_HC; ++j) cb_r[i][j] = cb[i * DSV41_HC + j];
+        }
+        const bool vec4 = ((D & 3u) == 0u)
+            && ((((uintptr_t)ya | (uintptr_t)ht | (yb != nullptr ? (uintptr_t)yb : 0u)) & 7u) == 0u);
+        if (vec4) {
+            const unsigned D4 = D >> 2;
+            const uint2* ya4 = reinterpret_cast<const uint2*>(ya + (size_t)t * D);
+            const uint2* yb4 = yb != nullptr ? reinterpret_cast<const uint2*>(yb + (size_t)t * D) : nullptr;
+            uint2* h4 = reinterpret_cast<uint2*>(ht);
+            for (unsigned d4 = threadIdx.x; d4 < D4; d4 += DSV41_BLOCK) {
+                float yv[4];
+                unpack_bf16x4(ya4[d4], yv);
+                if (yb4 != nullptr) {
+                    float vb[4];
+                    unpack_bf16x4(yb4[d4], vb);
+                    const uint2 y_pk = pack_bf16x4(yv[0] + vb[0], yv[1] + vb[1], yv[2] + vb[2], yv[3] + vb[3]);
+                    unpack_bf16x4(y_pk, yv);
+                }
+                float r[DSV41_HC][4];
+#pragma unroll
+                for (unsigned i = 0; i < DSV41_HC; ++i) unpack_bf16x4(h4[(size_t)i * D4 + d4], r[i]);
+#pragma unroll
+                for (unsigned j = 0; j < DSV41_HC; ++j) {
+                    float acc[4];
+#pragma unroll
+                    for (unsigned e = 0; e < 4; ++e) {
+                        float a = po_r[j] * yv[e];
+#pragma unroll
+                        for (unsigned i = 0; i < DSV41_HC; ++i) a += cb_r[i][j] * r[i][e];
+                        acc[e] = a;
+                    }
+                    const uint2 hv = pack_bf16x4(acc[0], acc[1], acc[2], acc[3]);
+                    h4[(size_t)j * D4 + d4] = hv;
+                    float fv[4];
+                    unpack_bf16x4(hv, fv);
+                    ss += fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3];
+                }
+            }
+        } else {
+            for (unsigned d = threadIdx.x; d < D; d += DSV41_BLOCK) {
+                const size_t yi = (size_t)t * D + d;
+                const float yv = yb != nullptr ? bf(__float2bfloat16(bf(ya[yi]) + bf(yb[yi]))) : bf(ya[yi]);
+                float r[DSV41_HC];
+#pragma unroll
+                for (unsigned i = 0; i < DSV41_HC; ++i) r[i] = bf(ht[i * D + d]);
+#pragma unroll
+                for (unsigned j = 0; j < DSV41_HC; ++j) {
+                    float acc = po_r[j] * yv;
+#pragma unroll
+                    for (unsigned i = 0; i < DSV41_HC; ++i) acc += cb_r[i][j] * r[i];
+                    const __nv_bfloat16 hv = __float2bfloat16(acc);
+                    ht[j * D + d] = hv;
+                    const float fv = bf(hv);
+                    ss += fv * fv;
+                }
+            }
+        }
+    } else if ((D & 3u) == 0u && (((uintptr_t)ht & 7u) == 0u)) {
+        // Vectorized 4-bf16 (uint2) read when D % 4 == 0 (D = 5120).
+        const unsigned R4 = R >> 2;
+        const uint2* h4 = reinterpret_cast<const uint2*>(ht);
+        for (unsigned k4 = threadIdx.x; k4 < R4; k4 += DSV41_BLOCK) {
+            float fv[4];
+            unpack_bf16x4(h4[k4], fv);
+            ss += fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3];
+        }
+    } else {
+        for (unsigned k = threadIdx.x; k < R; k += DSV41_BLOCK) {
+            const float fv = bf(ht[k]);
+            ss += fv * fv;
+        }
+    }
+    const float sum = block_sum(ss, red);
+    if (threadIdx.x == 0) rs_out[t] = rsqrtf(sum / (float)R + eps);
+}
+
+// ── Tensor-Core mHC prefill stage 3: Sinkhorn epilogue + fused hc_pre + rmsnorm ──
+// Grid: (T), Block: (256). `side_pre` may alias `pre_o` (read after epilogue + barrier).
+extern "C" __global__ void dsv41_hc_epilogue_pre_norm(
+    const __nv_bfloat16* __restrict__ h,
+    const float* __restrict__ mix_raw,
+    const float* __restrict__ rs_in,
+    const float* __restrict__ scale,
+    const float* __restrict__ base,
+    float* pre_o,
+    float* __restrict__ post_o,
+    float* __restrict__ comb_o,
+    const float* side_pre,
+    const __nv_bfloat16* __restrict__ norm_w,
+    __nv_bfloat16* __restrict__ x,
+    const unsigned D,
+    const unsigned iters,
+    const float eps,
+    const float hc_eps
+) {
+    __shared__ float red[DSV41_BLOCK];
+    __shared__ float mix[DSV41_NMIX];
+    const unsigned t = blockIdx.x;
+    const unsigned R = DSV41_HC * D;
+    const __nv_bfloat16* ht = h + (size_t)t * R;
+    if (threadIdx.x < DSV41_NMIX) {
+        mix[threadIdx.x] = mix_raw[(size_t)t * DSV41_NMIX + threadIdx.x] * rs_in[t];
+    }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        hc_mix_epilogue_warp(mix, t, scale, base, pre_o, post_o, comb_o, iters, hc_eps);
+    }
+    __syncthreads();
+    const float* p = side_pre + t * DSV41_HC;
+    const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3];
+    if (D <= 5120u && (D & 3u) == 0u
+        && ((((uintptr_t)ht | (uintptr_t)norm_w | (uintptr_t)x) & 7u) == 0u)) {
+        const unsigned D4 = D >> 2;
+        const uint2* h4 = reinterpret_cast<const uint2*>(ht);
+        const uint2* nw4 = reinterpret_cast<const uint2*>(norm_w);
+        uint2* x4 = reinterpret_cast<uint2*>(x + (size_t)t * D);
+        uint2 xreg[5];
+        float ssq = 0.f;
+#pragma unroll
+        for (unsigned it = 0; it < 5u; ++it) {
+            const unsigned d4 = threadIdx.x + it * DSV41_BLOCK;
+            if (d4 < D4) {
+                float r0[4], r1[4], r2[4], r3[4];
+                unpack_bf16x4(h4[d4], r0);
+                unpack_bf16x4(h4[(size_t)D4 + d4], r1);
+                unpack_bf16x4(h4[(size_t)(2u * D4) + d4], r2);
+                unpack_bf16x4(h4[(size_t)(3u * D4) + d4], r3);
+                const uint2 xv = pack_bf16x4(
+                    p0 * r0[0] + p1 * r1[0] + p2 * r2[0] + p3 * r3[0],
+                    p0 * r0[1] + p1 * r1[1] + p2 * r2[1] + p3 * r3[1],
+                    p0 * r0[2] + p1 * r1[2] + p2 * r2[2] + p3 * r3[2],
+                    p0 * r0[3] + p1 * r1[3] + p2 * r2[3] + p3 * r3[3]);
+                xreg[it] = xv;
+                float fv[4];
+                unpack_bf16x4(xv, fv);
+                ssq += fv[0] * fv[0] + fv[1] * fv[1] + fv[2] * fv[2] + fv[3] * fv[3];
+            }
+        }
+        const float rs = rsqrtf(block_sum(ssq, red) / (float)D + eps);
+#pragma unroll
+        for (unsigned it = 0; it < 5u; ++it) {
+            const unsigned d4 = threadIdx.x + it * DSV41_BLOCK;
+            if (d4 < D4) {
+                float fv[4], nw[4];
+                unpack_bf16x4(xreg[it], fv);
+                unpack_bf16x4(nw4[d4], nw);
+                x4[d4] = pack_bf16x4(
+                    nw[0] * (fv[0] * rs),
+                    nw[1] * (fv[1] * rs),
+                    nw[2] * (fv[2] * rs),
+                    nw[3] * (fv[3] * rs));
+            }
+        }
+        return;
+    }
+    float ssq = 0.f;
+    for (unsigned d = threadIdx.x; d < D; d += DSV41_BLOCK) {
+        const float acc = p0 * bf(ht[d]) + p1 * bf(ht[D + d]) + p2 * bf(ht[2 * D + d]) + p3 * bf(ht[3 * D + d]);
+        const __nv_bfloat16 xv = __float2bfloat16(acc);
+        x[(size_t)t * D + d] = xv;
+        const float v = bf(xv);
+        ssq += v * v;
+    }
+    const float rs = rsqrtf(block_sum(ssq, red) / (float)D + eps);
+    for (unsigned d = threadIdx.x; d < D; d += DSV41_BLOCK) {
+        x[(size_t)t * D + d] = __float2bfloat16(bf(norm_w[d]) * (bf(x[(size_t)t * D + d]) * rs));
     }
 }

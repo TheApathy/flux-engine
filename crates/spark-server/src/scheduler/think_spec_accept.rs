@@ -232,8 +232,9 @@ pub(super) fn dflash_thinking_accept_routed(
             && a.thinking_budget.is_none()
             && runway_exhausted
         {
-            a.force_end_thinking = true;
+            super::think_budget_nudge::arm_budget_close(a, a.thinking_tokens, 0);
         }
+        super::think_budget_nudge::ensure_channel_close_armed(a);
         let fast = seq_fast
             && a.thinking_tokens >= crate::scheduler::helpers::min_thinking_floor()
             && position_fast_path_ok(
@@ -326,7 +327,8 @@ pub(super) fn dflash_thinking_accept_routed(
         // never an accepted draft — keeps `a.last_token` on the
         // plain-path contract (committed, not yet fed to the model), so
         // the next step feeds it exactly like the plain path would.
-        let boundary = a.think_end_token == Some(target) || a.eos_tokens.contains(&target);
+        let boundary = super::think_budget_nudge::token_closes_thinking(a, target, false)
+            || a.eos_tokens.contains(&target);
         let draft_match = i < drafts.len() && i + 1 < verified.len() && drafts[i] == target;
         if !commit_thinking_token(
             a,
@@ -415,7 +417,7 @@ pub(super) fn commit_thinking_token(
     if retire_cancelled_speculation(a, "spec_emit") {
         return false;
     }
-    if a.think_end_token == Some(tok) {
+    if super::think_budget_nudge::token_closes_thinking(a, tok, false) {
         if !emit_token_for_verify(a, tok, logprobs) {
             return false;
         }

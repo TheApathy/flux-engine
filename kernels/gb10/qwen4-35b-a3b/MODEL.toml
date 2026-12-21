@@ -54,9 +54,11 @@ repetition_penalty = 1.0
 min_p = 0.0
 top_n_sigma = 0.0
 
+# Non-greedy tools preset (T=0.6, top_p=0.95) avoids the self-reinforcing
+# nothink tool-call loop attractor observed under T=0.0 (issue #42).
 [sampling.tools]
-temperature = 0.0
-top_p = 0.8
+temperature = 0.6
+top_p = 0.95
 top_k = 20
 presence_penalty = 0.0
 frequency_penalty = 0.0

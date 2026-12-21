@@ -143,3 +143,45 @@ fn the_affirmative_queues_the_second_download_it_does_not_race_it() {
         "B must not have displaced A"
     );
 }
+
+#[test]
+fn u_key_offloads_outside_library_and_preserves_library_and_input_bindings() {
+    // 1. On Main without a host: refuses cleanly with a toast.
+    let mut a = App::new(clap::Parser::parse_from(["spark", "org/m"]));
+    assert_eq!(a.section, Section::Main);
+    a.on_key(key('u'));
+    assert_eq!(
+        last_toast(&a),
+        ("no server attached to this dashboard", true)
+    );
+
+    // 2. On Main with an idle ModelHost::empty(): reports already idle (non-error toast).
+    let mut idle_app = App::new(clap::Parser::parse_from(["spark", "org/m"]));
+    idle_app.host = Some(std::sync::Arc::new(
+        crate::main_modules::model_host::ModelHost::empty(),
+    ));
+    idle_app.on_key(key('u'));
+    assert_eq!(
+        last_toast(&idle_app),
+        ("already idle (0 GiB GPU) — no model loaded", false)
+    );
+
+    // 3. In Section::Library, `u` still routes to freshness check rather than offload.
+    let mut lib_app = library();
+    lib_app.host = Some(std::sync::Arc::new(
+        crate::main_modules::model_host::ModelHost::empty(),
+    ));
+    lib_app.on_key(key('u'));
+    assert_eq!(last_toast(&lib_app), ("no model selected", true));
+
+    // 4. In Terminal input mode, `u` is typed into the composer, not treated as offload.
+    let mut term_app = App::new(clap::Parser::parse_from(["spark", "org/m"]));
+    term_app.host = Some(std::sync::Arc::new(
+        crate::main_modules::model_host::ModelHost::empty(),
+    ));
+    term_app.on_key(key('6'));
+    term_app.on_key(key('i'));
+    term_app.on_key(key('u'));
+    assert_eq!(term_app.ops.input, "u");
+    assert!(term_app.toasts.is_empty());
+}

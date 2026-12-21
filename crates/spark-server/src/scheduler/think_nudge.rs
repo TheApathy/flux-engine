@@ -62,11 +62,15 @@ const MIN_ROOM_AFTER_NUDGE: usize = 256;
 /// next step serial, so this only bounds a logic error).
 const MAX_START_WAIT: u32 = 64;
 
-/// The Qwen3.8 / Qwen4 model families the nudge is qualified for.
+/// Model families the thinking nudge and thinking-budget nudge are qualified for.
 pub fn model_supported(model: &str) -> bool {
     matches!(
         model,
-        "qwen3.8-flash-next" | "qwen4-35b-a3b" | "qwen3.8-27b"
+        "qwen3.8-flash-next"
+            | "qwen4-35b-a3b"
+            | "qwen3.8-27b"
+            | "deepseek-v4.1"
+            | "muse-glimmer-1.5-30b"
     )
 }
 
@@ -97,6 +101,22 @@ impl Default for ThinkNudgePolicy {
 }
 
 impl ThinkNudgePolicy {
+    /// Scale `min_tokens` and `window` proportionally when `max_output_tokens`
+    /// is bounded (`1..=8192`) so circling is broken well before the answer-
+    /// runway cliff (e.g. `max_tokens=4096` -> `min_tokens=1365, window=512`).
+    /// Larger response caps (`0` or `> 8192`) keep the configured policy.
+    #[must_use]
+    pub fn scaled_for_max_output(&self, max_output_tokens: usize) -> Self {
+        if max_output_tokens == 0 || max_output_tokens > 8192 {
+            return self.clone();
+        }
+        let mut scaled = self.clone();
+        let target_min = ((max_output_tokens / 3) as u32).clamp(128, 2048);
+        scaled.min_tokens = scaled.min_tokens.min(target_min);
+        scaled.window = scaled.window.min(512).min(scaled.min_tokens).max(16);
+        scaled
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.window < 16 {
             bail!("think nudge window {} must be >= 16", self.window);
@@ -470,6 +490,21 @@ impl ThinkNudgeState {
         }
     }
 
+    /// Construct per-sequence nudge state with policy thresholds scaled to
+    /// `max_output_tokens` for shorter response caps (e.g. `max_tokens=4096`).
+    #[must_use]
+    pub fn new_for_max_output(cfg: Arc<ThinkNudgeConfig>, max_output_tokens: usize) -> Self {
+        let policy = cfg.policy.scaled_for_max_output(max_output_tokens);
+        let watch = ThinkWatch::new(policy);
+        Self {
+            cfg,
+            watch,
+            inject: None,
+            completed: 0,
+            abandoned: 0,
+        }
+    }
+
     /// The token the next thinking position must commit, if a nudge is being
     /// injected there.
     pub fn forced_token(&self, v: &SeqView) -> Option<u32> {
@@ -562,8 +597,11 @@ impl ThinkNudgeState {
 /// (`InferenceRequest::think_nudge`, taken from the request's settings
 /// snapshot at HTTP admission); `None` when the nudge is off. Each sequence
 /// keeps the config it was admitted with.
-pub(super) fn new_state(cfg: Option<Arc<ThinkNudgeConfig>>) -> Option<Box<ThinkNudgeState>> {
-    cfg.map(|cfg| Box::new(ThinkNudgeState::new(cfg)))
+pub(super) fn new_state(
+    cfg: Option<Arc<ThinkNudgeConfig>>,
+    max_output_tokens: usize,
+) -> Option<Box<ThinkNudgeState>> {
+    cfg.map(|cfg| Box::new(ThinkNudgeState::new_for_max_output(cfg, max_output_tokens)))
 }
 
 // ── Scheduler hooks ──────────────────────────────────────────────────────────

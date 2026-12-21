@@ -156,7 +156,9 @@ impl Fq4RoutedMoe {
     ) -> Result<Self> {
         let mut allocs = DeviceAllocs::owned(shared.clone());
         for (_, router) in &routers {
-            allocs.adopt(router.gate_w);
+            if router.gate_w.0 != 0 {
+                allocs.adopt(router.gate_w);
+            }
         }
         ensure!(
             config.hidden_size == HIDDEN && config.moe_intermediate_size == INTER,

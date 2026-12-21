@@ -368,6 +368,12 @@ __device__ __forceinline__ uint32_t pack2(__nv_bfloat16 lo, __nv_bfloat16 hi) {
     return (uint32_t)__bfloat16_as_ushort(lo) | ((uint32_t)__bfloat16_as_ushort(hi) << 16);
 }
 
+__device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], const void* smem) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
+}
+
 template <int TK>
 __device__ __forceinline__ void sparse_attn_mma_body(
     const __nv_bfloat16* __restrict__ Q, const __nv_bfloat16* __restrict__ RING, const int32_t* __restrict__ WPOS,
@@ -516,14 +522,16 @@ __device__ __forceinline__ void sparse_attn_mma_body(
                     al[1] = *reinterpret_cast<const uint32_t*>(&pl[g + 8][kc + 2 * q]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&pl[g][kc + 8 + 2 * q]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&pl[g + 8][kc + 8 + 2 * q]);
+                    const int krow = kc + (lane & 7) + ((lane >> 3) & 1) * 8, kcol = (lane >> 4) * 8;
 #pragma unroll
-                    for (int nt = 0; nt < 16; ++nt) {
-                        const int dim = warp * 128 + nt * 8 + g;
-                        uint32_t b[2];
-                        b[0] = pack2(ks[kc + 2 * q][dim], ks[kc + 2 * q + 1][dim]);
-                        b[1] = pack2(ks[kc + 8 + 2 * q][dim], ks[kc + 9 + 2 * q][dim]);
-                        mma_bf16_16816(acc[nt], ah, b);
-                        mma_bf16_16816(acc[nt], al, b);
+                    for (int nt = 0; nt < 16; nt += 2) {
+                        uint32_t r[4];
+                        ldsm_x4_trans(r, &ks[krow][warp * 128 + nt * 8 + kcol]);
+                        const uint32_t b0[2] = { r[0], r[1] }, b1[2] = { r[2], r[3] };
+                        mma_bf16_16816(acc[nt], ah, b0);
+                        mma_bf16_16816(acc[nt], al, b0);
+                        mma_bf16_16816(acc[nt + 1], ah, b1);
+                        mma_bf16_16816(acc[nt + 1], al, b1);
                     }
                 }
             }
@@ -699,14 +707,16 @@ __device__ __forceinline__ void sparse_attn_mma_hg_body(
                     al[1] = *reinterpret_cast<const uint32_t*>(&pl[hbl * MH + g + 8][kc + 2 * q]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&pl[hbl * MH + g][kc + 8 + 2 * q]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&pl[hbl * MH + g + 8][kc + 8 + 2 * q]);
+                    const int krow = kc + (lane & 7) + ((lane >> 3) & 1) * 8, kcol = (lane >> 4) * 8;
 #pragma unroll
-                    for (int nt = 0; nt < 16; ++nt) {
-                        const int dim = wq * 128 + nt * 8 + g;
-                        uint32_t b[2];
-                        b[0] = pack2(ks[kc + 2 * q][dim], ks[kc + 2 * q + 1][dim]);
-                        b[1] = pack2(ks[kc + 8 + 2 * q][dim], ks[kc + 9 + 2 * q][dim]);
-                        mma_bf16_16816(acc[nt], ah, b);
-                        mma_bf16_16816(acc[nt], al, b);
+                    for (int nt = 0; nt < 16; nt += 2) {
+                        uint32_t r[4];
+                        ldsm_x4_trans(r, &ks[krow][wq * 128 + nt * 8 + kcol]);
+                        const uint32_t b0[2] = { r[0], r[1] }, b1[2] = { r[2], r[3] };
+                        mma_bf16_16816(acc[nt], ah, b0);
+                        mma_bf16_16816(acc[nt], al, b0);
+                        mma_bf16_16816(acc[nt + 1], ah, b1);
+                        mma_bf16_16816(acc[nt + 1], al, b1);
                     }
                 }
             }
@@ -749,6 +759,21 @@ extern "C" __global__ void __launch_bounds__(MNT * 2) dsv41_sparse_attn_mma32h(
     sparse_attn_mma_hg_body<2>(Q, RING, WPOS, CKV, CIDX, SINK, O, T, NH, D, NW, NC, RING_N, win_lo, scale);
 }
 
+// Batched multi-sequence mma32h: ONE launch covers all `T = C * block_len` rows across `C`
+// concurrent sequences with independent window rings `RINGS[seq]` and compressed KV caches
+// `CKVS[seq]` (`CKVS == nullptr` on window-only layers 0 & 1). Bit-identical per row to
+// `dsv41_sparse_attn_mma32h`, avoiding `C` serial launches and 40-split partial DRAM traffic.
+extern "C" __global__ void __launch_bounds__(MNT * 2) dsv41_sparse_attn_mma32h_batch(
+    const __nv_bfloat16* __restrict__ Q, const uint64_t* __restrict__ RINGS, const int32_t* __restrict__ WPOS,
+    const uint64_t* __restrict__ CKVS, const long long* __restrict__ CIDX, const float* __restrict__ SINK,
+    __nv_bfloat16* __restrict__ O, int T, int block_len, int NH, int D, int NW, int NC, int RING_N, int win_lo, float scale)
+{
+    const int seq = (int)blockIdx.x / block_len;
+    const __nv_bfloat16* ring = reinterpret_cast<const __nv_bfloat16*>((uintptr_t)RINGS[seq]);
+    const __nv_bfloat16* ckv = CKVS ? reinterpret_cast<const __nv_bfloat16*>((uintptr_t)CKVS[seq]) : nullptr;
+    sparse_attn_mma_hg_body<2>(Q, ring, WPOS, ckv, CIDX, SINK, O, T, NH, D, NW, NC, RING_N, win_lo, scale);
+}
+
 
 
 // ------------------------------------------------------------------ FA2-STYLE PREFILL
@@ -769,12 +794,6 @@ extern "C" __global__ void __launch_bounds__(MNT * 2) dsv41_sparse_attn_mma32h(
 __device__ __forceinline__ void attn_cp_async16(void* smem, const void* gmem, bool pred) {
     const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(s), "l"(gmem), "r"(pred ? 16 : 0));
-}
-
-__device__ __forceinline__ void ldsm_x4_trans(uint32_t (&r)[4], const void* smem) {
-    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(s));
 }
 
 template <int HGPC>
@@ -973,6 +992,17 @@ extern "C" __global__ void __launch_bounds__(MNT * 2) dsv41_sparse_attn_fa32h(
     __nv_bfloat16* __restrict__ O, int T, int NH, int D, int NW, int NC, int RING_N, int win_lo, float scale)
 {
     sparse_attn_fa_body<2>(Q, RING, WPOS, CKV, CIDX, SINK, O, T, NH, D, NW, NC, RING_N, win_lo, scale);
+}
+
+extern "C" __global__ void __launch_bounds__(MNT * 2) dsv41_sparse_attn_fa32h_batch(
+    const __nv_bfloat16* __restrict__ Q, const uint64_t* __restrict__ RINGS, const int32_t* __restrict__ WPOS,
+    const uint64_t* __restrict__ CKVS, const long long* __restrict__ CIDX, const float* __restrict__ SINK,
+    __nv_bfloat16* __restrict__ O, int T, int block_len, int NH, int D, int NW, int NC, int RING_N, int win_lo, float scale)
+{
+    const int seq = (int)blockIdx.x / block_len;
+    const __nv_bfloat16* ring = reinterpret_cast<const __nv_bfloat16*>((uintptr_t)RINGS[seq]);
+    const __nv_bfloat16* ckv = CKVS ? reinterpret_cast<const __nv_bfloat16*>((uintptr_t)CKVS[seq]) : nullptr;
+    sparse_attn_fa_body<2>(Q, ring, WPOS, ckv, CIDX, SINK, O, T, NH, D, NW, NC, RING_N, win_lo, scale);
 }
 
 template <int HGPC>

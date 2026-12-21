@@ -305,6 +305,9 @@ pub fn required_scope(method: &Method, path: &str) -> Option<TokenScope> {
             || path == "/v1/swap"
             || path.starts_with("/v1/swap/")
             || path == "/v1/models/swap"
+            || path == "/v1/models/switch"
+            || path == "/v1/models/unload"
+            || path == "/v1/models/offload"
             || path == "/v1/debug/prompt"
             || (path.starts_with("/v1/disagg/") && !is_read_method)
             || (path.starts_with("/v1/flux/") && !is_read_method)
@@ -557,7 +560,23 @@ mod tests {
             Some(TokenScope::Admin)
         );
         assert_eq!(
+            required_scope(&Method::GET, "/v1/models/catalog"),
+            Some(TokenScope::Read)
+        );
+        assert_eq!(
             required_scope(&Method::POST, "/v1/models/swap"),
+            Some(TokenScope::Admin)
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/v1/models/switch"),
+            Some(TokenScope::Admin)
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/v1/models/unload"),
+            Some(TokenScope::Admin)
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/v1/models/offload"),
             Some(TokenScope::Admin)
         );
         assert_eq!(

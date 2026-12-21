@@ -576,6 +576,7 @@ pub(crate) fn resident_bytes(
 /// when `ple-offload/manifest.json` exists, plus non-local PP layers / EP experts.
 fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> bool> {
     let dsv41_skip = config.model_type == "deepseek_v41";
+    let skip_dsv41_mtp_experts = super::weights::skip_dsv41_mtp_experts(config, model_dir);
     let ple_prefix = (config.is_qwen4_exp()
         && model_dir.join("ple-offload/manifest.json").is_file())
     .then(|| {
@@ -591,7 +592,12 @@ fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> b
     let ep_skip =
         (config.ep_world_size > 1 && config.num_experts > 0).then(|| config.local_expert_range());
     Box::new(move |name| {
-        if dsv41_skip && spark_model::weight_loader::deepseek_v41::skip_tensor_for_serving(name) {
+        if dsv41_skip
+            && spark_model::weight_loader::deepseek_v41::skip_tensor_for_serving_with_mtp_apex(
+                name,
+                skip_dsv41_mtp_experts,
+            )
+        {
             return true;
         }
         if let Some((pp_start, pp_end, pp_rank)) = pp_skip {

@@ -19,7 +19,7 @@
 //! The in-fence deferral of the forced `</think>` ([`should_inject_think_end`])
 //! gates the nudge too, so it never lands mid code statement.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock};
 
 use anyhow::{Result, bail};
 
@@ -32,7 +32,22 @@ use super::confidence::{compute_think_defer_hard_override, should_inject_think_e
 pub const BUDGET_NUDGE_TEXT: &str = "\n\nConsidering the limited time by the user, I have to \
 give the solution based on the thinking directly now.\n";
 
-static NUDGE_TOKENS: OnceLock<Option<Arc<[u32]>>> = OnceLock::new();
+/// Process-wide installed budget-close strategy.
+#[derive(Debug, Clone)]
+enum InstalledBudgetClose {
+    /// Standard single-token `</think>` model: nudge text forced before
+    /// `ActiveSeq::think_end_token`.
+    NudgeBeforeThinkEnd(Arc<[u32]>),
+    /// Multi-token channel-closing model (Muse Glimmer 1.5):
+    /// `full` = `BUDGET_NUDGE_TEXT` + channel close tail (`<|eom|><|start|>assistant to=user<|message|>`),
+    /// `bare_close` = channel close tail alone (fallback when nudge disabled or room is tight).
+    MultiTokenChannelClose {
+        full: Option<Arc<[u32]>>,
+        bare_close: Arc<[u32]>,
+    },
+}
+
+static INSTALLED_CLOSE: RwLock<Option<InstalledBudgetClose>> = RwLock::new(None);
 
 /// `FLUX_THINK_BUDGET_NUDGE`: unset/empty/on = on, `0`/`off`/`false` = off.
 pub fn parse_enabled(raw: Option<&str>) -> Result<bool> {
@@ -54,42 +69,60 @@ pub fn validate_tokens(ids: Vec<u32>, forbidden: &[u32]) -> Result<Arc<[u32]>> {
     Ok(Arc::from(ids))
 }
 
-/// Install the process-wide nudge tokens once per load (`None` = off). A
-/// second install (model swap) keeps the first value and is reported.
+/// Install the process-wide nudge tokens on model load (`None` = off).
+/// Overwrites any prior model's configuration cleanly across model swaps.
 pub fn install(tokens: Option<Arc<[u32]>>) {
-    if NUDGE_TOKENS.set(tokens).is_err() {
-        tracing::warn!("thinking-budget nudge tokens already installed; keeping the first set");
-    }
+    let close = tokens.map(InstalledBudgetClose::NudgeBeforeThinkEnd);
+    *INSTALLED_CLOSE.write().unwrap_or_else(|e| e.into_inner()) = close;
+}
+
+/// Install a multi-token self-closing channel transition sequence (e.g. Muse
+/// Glimmer `<|eom|><|start|>assistant to=user<|message|>`), optionally preceded
+/// by `BUDGET_NUDGE_TEXT` in `full`.
+pub fn install_channel_close(full: Option<Arc<[u32]>>, bare_close: Arc<[u32]>) {
+    *INSTALLED_CLOSE.write().unwrap_or_else(|e| e.into_inner()) =
+        Some(InstalledBudgetClose::MultiTokenChannelClose { full, bare_close });
 }
 
 #[cfg(not(test))]
-fn installed() -> Option<Arc<[u32]>> {
-    NUDGE_TOKENS.get().and_then(Clone::clone)
+fn installed_close() -> Option<InstalledBudgetClose> {
+    INSTALLED_CLOSE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 // Tests never install the process-wide tokens (that would turn the nudge on
 // for every other test); a test sets its own thread's tokens instead.
 #[cfg(test)]
 thread_local! {
-    static TEST_TOKENS: std::cell::RefCell<Option<Arc<[u32]>>> =
+    static TEST_CLOSE: std::cell::RefCell<Option<InstalledBudgetClose>> =
         const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
-fn installed() -> Option<Arc<[u32]>> {
-    TEST_TOKENS.with(|t| t.borrow().clone())
+fn installed_close() -> Option<InstalledBudgetClose> {
+    TEST_CLOSE.with(|t| t.borrow().clone())
 }
 
 #[cfg(test)]
 pub(super) fn set_test_tokens(tokens: Option<Arc<[u32]>>) {
-    TEST_TOKENS.with(|t| *t.borrow_mut() = tokens);
+    TEST_CLOSE.with(|t| *t.borrow_mut() = tokens.map(InstalledBudgetClose::NudgeBeforeThinkEnd));
 }
 
-/// One sequence's in-flight budget nudge.
+#[cfg(test)]
+pub(super) fn set_test_channel_close(full: Option<Arc<[u32]>>, bare_close: Arc<[u32]>) {
+    TEST_CLOSE.with(|t| {
+        *t.borrow_mut() = Some(InstalledBudgetClose::MultiTokenChannelClose { full, bare_close });
+    });
+}
+
+/// One sequence's in-flight budget nudge (or multi-token channel close sequence).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BudgetNudge {
     tokens: Arc<[u32]>,
     next: usize,
+    closes_thinking: bool,
 }
 
 impl BudgetNudge {
@@ -102,11 +135,69 @@ impl BudgetNudge {
     ) -> Option<Self> {
         let tokens = tokens?;
         let room = max_output_tokens.saturating_sub(output_len);
-        (room > tokens.len()).then_some(Self { tokens, next: 0 })
+        (room > tokens.len()).then_some(Self {
+            tokens,
+            next: 0,
+            closes_thinking: false,
+        })
+    }
+
+    /// Start a self-closing multi-token sequence (e.g. Muse Glimmer nudge +
+    /// `<|eom|><|start|>assistant to=user<|message|>`), falling back to
+    /// `bare_close` when `full` is `None` or does not fit the remaining room.
+    pub fn plan_closing(
+        full: Option<Arc<[u32]>>,
+        bare_close: Option<Arc<[u32]>>,
+        output_len: usize,
+        max_output_tokens: usize,
+    ) -> Option<Self> {
+        let room = max_output_tokens.saturating_sub(output_len);
+        if let Some(tokens) = full
+            && !tokens.is_empty()
+            && room >= tokens.len()
+        {
+            return Some(Self {
+                tokens,
+                next: 0,
+                closes_thinking: true,
+            });
+        }
+        if let Some(tokens) = bare_close
+            && !tokens.is_empty()
+            && room >= tokens.len()
+        {
+            return Some(Self {
+                tokens,
+                next: 0,
+                closes_thinking: true,
+            });
+        }
+        None
     }
 
     pub fn pending_token(&self) -> Option<u32> {
         self.tokens.get(self.next).copied()
+    }
+
+    /// Whether the final token of this sequence itself closes thinking (no
+    /// trailing single-token `</think>` follows).
+    #[must_use]
+    pub fn closes_thinking(&self) -> bool {
+        self.closes_thinking
+    }
+
+    /// Whether at least one token of this sequence has already been committed.
+    #[must_use]
+    pub fn is_mid_injection(&self) -> bool {
+        self.next > 0
+    }
+
+    /// Whether committing `tok` completes a self-closing multi-token sequence.
+    #[must_use]
+    pub fn is_final_token(&self, tok: u32) -> bool {
+        self.closes_thinking
+            && self.next.saturating_add(1) == self.tokens.len()
+            && self.pending_token() == Some(tok)
     }
 
     /// The state after `tok` was committed: advanced on the expected token,
@@ -122,15 +213,32 @@ impl BudgetNudge {
         (next < self.tokens.len()).then(|| Self {
             tokens: Arc::clone(&self.tokens),
             next,
+            closes_thinking: self.closes_thinking,
         })
     }
 
     pub fn len(&self) -> usize {
         self.tokens.len()
     }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.tokens.is_empty()
+    }
 }
 
 // ── Scheduler hooks ──────────────────────────────────────────────────────────
+
+fn plan_from_installed(output_len: usize, max_output_tokens: usize) -> Option<BudgetNudge> {
+    match installed_close()? {
+        InstalledBudgetClose::NudgeBeforeThinkEnd(tokens) => {
+            BudgetNudge::plan(Some(tokens), output_len, max_output_tokens)
+        }
+        InstalledBudgetClose::MultiTokenChannelClose { full, bare_close } => {
+            BudgetNudge::plan_closing(full, Some(bare_close), output_len, max_output_tokens)
+        }
+    }
+}
 
 /// Every "thinking budget exhausted" site calls this: arms the forced close,
 /// plans the nudge and writes the receipt. `unpushed` is 1 when the token
@@ -139,7 +247,7 @@ impl BudgetNudge {
 pub(super) fn arm_budget_close(a: &mut ActiveSeq, budget: u32, unpushed: usize) {
     a.force_end_thinking = true;
     let output_len = a.output_tokens.len() + unpushed;
-    a.budget_nudge = BudgetNudge::plan(installed(), output_len, a.max_output_tokens);
+    a.budget_nudge = plan_from_installed(output_len, a.max_output_tokens);
     let nudge = if a.budget_nudge.is_some() {
         "on"
     } else {
@@ -155,6 +263,75 @@ pub(super) fn arm_budget_close(a: &mut ActiveSeq, budget: u32, unpushed: usize) 
         budget,
         nudge,
     );
+}
+
+/// Ensure a multi-token channel-close model (where `a.think_end_token` is `None`,
+/// e.g. Muse Glimmer 1.5) has its `budget_nudge` populated whenever
+/// `a.force_end_thinking` was armed outside `arm_budget_close` (such as prefill
+/// zero-budget or a thinking-loop watchdog).
+pub(super) fn ensure_channel_close_armed(a: &mut ActiveSeq) {
+    if a.inside_thinking
+        && a.force_end_thinking
+        && a.budget_nudge.is_none()
+        && a.think_end_token.is_none()
+        && let Some(InstalledBudgetClose::MultiTokenChannelClose { full, bare_close }) =
+            installed_close()
+    {
+        a.budget_nudge = BudgetNudge::plan_closing(
+            full,
+            Some(bare_close),
+            a.output_tokens.len(),
+            a.max_output_tokens,
+        );
+    }
+}
+
+/// Single source of truth for whether committing `tok` closes `a.inside_thinking`:
+///
+/// 1. Standard single-token delimiter (`a.think_end_token == Some(tok)`),
+/// 2. Final token of a self-closing multi-token `BudgetNudge` (Muse Glimmer `<|message|>`),
+/// 3. Natural Muse Glimmer `to=self` channel exit (`EOM_ID` when NOT mid-channel-close),
+/// 4. Muse Glimmer first channel header ending in `<|message|>` for a non-thought
+///    channel (`to=user` / `to=commentary` / `to=<tool>`).
+///
+/// `tok_already_pushed` is `true` in `emit_token` (which pushes `tok` to
+/// `a.output_tokens` before evaluating thinking transitions) and `false` in
+/// serial decode / pre-commit verify boundary checks.
+pub(super) fn token_closes_thinking(a: &ActiveSeq, tok: u32, tok_already_pushed: bool) -> bool {
+    if !a.inside_thinking {
+        return false;
+    }
+    if a.think_end_token == Some(tok) {
+        return true;
+    }
+    if let Some(ref nudge) = a.budget_nudge
+        && nudge.closes_thinking()
+    {
+        if nudge.is_final_token(tok) {
+            return true;
+        }
+        // Mid-sequence `<|eom|>` inside `...<|eom|><|start|>assistant to=user<|message|>`
+        // must NOT close thinking early; wait until the final `<|message|>` commits.
+        if nudge.is_mid_injection() || (close_allowed(a) && nudge.pending_token() == Some(tok)) {
+            return false;
+        }
+    }
+    if a.think_end_token.is_none() && crate::muse_glimmer::serving() {
+        if tok == crate::muse_glimmer::EOM_ID {
+            return true;
+        }
+        if tok == crate::muse_glimmer::MESSAGE_ID {
+            let prior = if tok_already_pushed {
+                &a.output_tokens[..a.output_tokens.len().saturating_sub(1)]
+            } else {
+                &a.output_tokens[..]
+            };
+            if crate::muse_glimmer::is_initial_non_thought_header(prior) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether the forced close may fire at this position (the boundary gate
@@ -188,6 +365,10 @@ pub(super) fn remaining_forced_drafts(a: &ActiveSeq, max_len: usize) -> Vec<u32>
     {
         return Vec::new();
     }
+    let closes_thinking = a
+        .budget_nudge
+        .as_ref()
+        .is_some_and(BudgetNudge::closes_thinking);
     let mut out = Vec::with_capacity(max_len);
     if let Some(ref nudge) = a.budget_nudge {
         for &tok in nudge.tokens.get(nudge.next..).unwrap_or(&[]) {
@@ -197,7 +378,8 @@ pub(super) fn remaining_forced_drafts(a: &ActiveSeq, max_len: usize) -> Vec<u32>
             out.push(tok);
         }
     }
-    if out.len() < max_len
+    if !closes_thinking
+        && out.len() < max_len
         && let Some(end) = a.think_end_token
     {
         out.push(end);

@@ -563,8 +563,9 @@ pub(super) fn gumbel_thinking_accept(
             && a.thinking_budget.is_none()
             && runway_exhausted
         {
-            a.force_end_thinking = true;
+            super::think_budget_nudge::arm_budget_close(a, a.thinking_tokens, 0);
         }
+        super::think_budget_nudge::ensure_channel_close_armed(a);
         // Forced budget-nudge tokens, armed `</think>` close (when `force_end_thinking`
         // is already set, so `f2_window_active` is false), and repetition-nudge tokens
         // are distribution-independent — short-circuit BEFORE any logits D2H or F32
@@ -653,7 +654,8 @@ pub(super) fn gumbel_thinking_accept(
             }
         };
 
-        let boundary = a.think_end_token == Some(target) || a.eos_tokens.contains(&target);
+        let boundary = super::think_budget_nudge::token_closes_thinking(a, target, false)
+            || a.eos_tokens.contains(&target);
         let draft_match = i < drafts.len() && i + 1 < verified_rows && drafts[i] == target;
         if !super::think_spec_accept::commit_thinking_token(
             a,

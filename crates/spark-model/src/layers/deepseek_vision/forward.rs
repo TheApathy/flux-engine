@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::{
-    DeepSeekVisionEncoder,
+    DeepSeekVisionEncoder, Scratch,
     detail_selection::DetailSelection,
     geometry::bf16_bytes,
     observer::{VisionObserver, VisionStageDtype, observe},
@@ -64,23 +64,26 @@ impl DeepSeekVisionEncoder {
         detail: Option<DetailSelection>,
         observer: Option<&mut VisionObserver<'_>>,
     ) -> Result<DevicePtr> {
-        let _guard = self.forward_lock.lock();
+        let mut slot = self.arena_slot.lock();
         let g = &self.geometry;
         let (p, rows) = g.grid(grid_h, grid_w, patches.len())?;
         let pixels = bf16_bytes(patches)?;
+        let scratch =
+            Self::ensure_scratch(&mut slot, gpu, &self.scratch_offsets, self.scratch_bytes)?;
         // Blocking upload keeps the host pixel buffer alive through its transfer.
-        gpu.copy_h2d(&pixels, self.scratch.pixels)?;
-        let result = self.run(gpu, p, rows, (grid_h, grid_w), detail, observer);
+        gpu.copy_h2d(&pixels, scratch.pixels)?;
+        let result = self.run(gpu, scratch, p, rows, (grid_h, grid_w), detail, observer);
         // Also fence on a launch error: no in-flight use may escape teardown.
         let fence = gpu.synchronize(gpu.default_stream());
         result?;
         fence?;
-        Ok(self.scratch.output)
+        Ok(scratch.output)
     }
 
     fn run(
         &self,
         gpu: &dyn GpuBackend,
+        scratch: &Scratch,
         p: usize,
         rows: usize,
         grid: (usize, usize),
@@ -89,7 +92,7 @@ impl DeepSeekVisionEncoder {
     ) -> Result<()> {
         let (grid_h, grid_w) = grid;
         let g = &self.geometry;
-        let s = &self.scratch;
+        let s = scratch;
         let stream = gpu.default_stream();
         // Geometry bounds `p <= geometry.max_patches()` (up to 9216 for V4.1);
         // admission pins theta10000/head64. Generate CUDA FP32 angles once into

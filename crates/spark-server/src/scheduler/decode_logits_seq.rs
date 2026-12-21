@@ -156,8 +156,9 @@ fn process_seq_f32_logits(
             >= a.max_output_tokens
                 .saturating_sub(super::confidence::min_answer_runway(a.max_output_tokens))
     {
-        a.force_end_thinking = true;
+        super::think_budget_nudge::arm_budget_close(a, a.thinking_tokens, 0);
     }
+    super::think_budget_nudge::ensure_channel_close_armed(a);
     let close_allowed_now = super::think_budget_nudge::close_allowed(a)
         || (a.inside_thinking
             && super::confidence::should_inject_think_end(
@@ -168,8 +169,13 @@ fn process_seq_f32_logits(
     let runway_nudge_forced = a
         .budget_nudge
         .as_ref()
-        .filter(|_| {
-            close_allowed_now && a.output_tokens.len().saturating_add(1) < a.max_output_tokens
+        .filter(|n| {
+            close_allowed_now
+                && if n.closes_thinking() {
+                    a.output_tokens.len() < a.max_output_tokens
+                } else {
+                    a.output_tokens.len().saturating_add(1) < a.max_output_tokens
+                }
         })
         .and_then(|n| n.pending_token());
     let forced = super::think_budget_nudge::forced_token(a)
@@ -969,6 +975,85 @@ mod gumbel_coordinate_parity_tests {
         assert_ne!(
             unguarded.output_tokens, serial.output_tokens,
             "missing prompt_len offset must observably change the Gumbel coordinate stream"
+        );
+    }
+
+    #[test]
+    fn runway_exhaustion_arms_budget_close_nudge_and_falls_back_bare() {
+        const TE: u32 = 12;
+        const NUDGE: [u32; 3] = [13, 14, 15];
+        let vocab = 16usize;
+        let row = bf16_bytes_for_pos(1, vocab);
+
+        // With budget nudge tokens installed, hitting the answer runway arms
+        // `budget_nudge` and immediately emits the first nudge token (not bare `</think>`).
+        super::super::think_budget_nudge::set_test_tokens(Some(std::sync::Arc::from(
+            NUDGE.to_vec(),
+        )));
+        let mut seq_nudge = setup_seq(&[1, 2, 3], 7);
+        seq_nudge.inside_thinking = true;
+        seq_nudge.think_ended = false;
+        seq_nudge.enable_thinking = true;
+        seq_nudge.thinking_budget = None;
+        seq_nudge.think_end_token = Some(TE);
+        seq_nudge.max_output_tokens = 4096;
+        seq_nudge.remaining = 4096;
+        let runway = super::super::confidence::min_answer_runway(4096);
+        let cutoff = 4096 - runway;
+        seq_nudge.output_tokens = vec![5; cutoff];
+        seq_nudge.thinking_tokens = cutoff as u32;
+        let (tok, _) = process_seq_logits(
+            &mut seq_nudge,
+            &row,
+            0,
+            vocab,
+            2,
+            false,
+            Some(TE),
+            None,
+            None,
+            None,
+            &[],
+            false,
+        );
+        assert!(seq_nudge.force_end_thinking);
+        assert!(seq_nudge.budget_nudge.is_some());
+        assert_eq!(
+            tok, NUDGE[0],
+            "runway close must inject the first budget-nudge token rather than bare </think>"
+        );
+
+        // Without nudge tokens configured, runway exhaustion falls back safely to bare `</think>`.
+        super::super::think_budget_nudge::set_test_tokens(None);
+        let mut seq_bare = setup_seq(&[1, 2, 3], 7);
+        seq_bare.inside_thinking = true;
+        seq_bare.think_ended = false;
+        seq_bare.enable_thinking = true;
+        seq_bare.thinking_budget = None;
+        seq_bare.think_end_token = Some(TE);
+        seq_bare.max_output_tokens = 4096;
+        seq_bare.remaining = 4096;
+        seq_bare.output_tokens = vec![5; cutoff];
+        seq_bare.thinking_tokens = cutoff as u32;
+        let (bare_tok, _) = process_seq_logits(
+            &mut seq_bare,
+            &row,
+            0,
+            vocab,
+            2,
+            false,
+            Some(TE),
+            None,
+            None,
+            None,
+            &[],
+            false,
+        );
+        assert!(seq_bare.force_end_thinking);
+        assert!(seq_bare.budget_nudge.is_none());
+        assert_eq!(
+            bare_tok, TE,
+            "fallback without nudge tokens must emit </think>"
         );
     }
 

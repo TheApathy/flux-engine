@@ -13,8 +13,8 @@ use spark_runtime::weights::WeightStore;
 use crate::mistral_loader::MistralWeightLoader;
 use crate::weight_loader::{
     DflashConfig, DsparkVerifyMode, Gemma4WeightLoader, MinimaxM2WeightLoader, ModelWeightLoader,
-    NemotronHWeightLoader, Qwen3VLWeightLoader, Qwen3WeightLoader, Qwen35DenseWeightLoader,
-    Qwen35WeightLoader,
+    MuseGlimmerWeightLoader, NemotronHWeightLoader, Qwen3VLWeightLoader, Qwen3WeightLoader,
+    Qwen35DenseWeightLoader, Qwen35WeightLoader,
 };
 
 /// DFlash speculative-decoding build arguments. `None` for non-DFlash runs;
@@ -94,9 +94,11 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
         // MiniMax M2 family (M2.1 / M2.7) — full attention + 256-expert
         // sigmoid-routed MoE + 3-module MTP.
         "minimax_m2" => Ok(Box::new(MinimaxM2WeightLoader)),
+        // Muse Glimmer 1.5 (dense sliding + global NoPE attention, separate output gate).
+        "muse_glimmer" => Ok(Box::new(MuseGlimmerWeightLoader)),
         _ => bail!(
             "Unsupported model type: '{}' (normalized: '{}'). \
-             Supported: qwen3_next, deepseek_v41, qwen3_5_moe, qwen3_5, qwen3_6_moe, qwen4_exp, qwen3_vl_moe, nemotron_h, gemma4, mistral, minimax_m2",
+             Supported: qwen3_next, deepseek_v41, qwen3_5_moe, qwen3_5, qwen3_6_moe, qwen4_exp, qwen3_vl_moe, nemotron_h, gemma4, mistral, minimax_m2, muse_glimmer",
             config.model_type,
             normalized,
         ),

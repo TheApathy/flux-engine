@@ -367,6 +367,7 @@ pub(crate) fn validate_dflash_runtime_environment_with(
             gamma: args.dflash_gamma,
             window_size: args.dflash_window_size,
             quantization: &args.dflash_quantization,
+            experimental_probabilistic: args.experimental_dflash_probabilistic,
         },
         get,
     )
@@ -421,6 +422,12 @@ pub enum EntryCommand {
     Doctor(crate::main_modules::doctor::DoctorArgs),
     /// Run a warmup + timed `/v1/chat/completions` benchmark against a running server.
     Bench(crate::main_modules::bench_cmd::BenchArgs),
+    /// List locally discovered models, paired drafters, and live server status.
+    Models(crate::main_modules::switch_cmd::ModelsArgs),
+    /// Switch the running server to another model (or launch interactively).
+    Switch(crate::main_modules::switch_cmd::SwitchArgs),
+    /// Offload the currently loaded model to 0 GiB idle while keeping the server alive.
+    Offload(crate::main_modules::switch_cmd::OffloadArgs),
 }
 
 /// Arguments for the `serve` subcommand.
@@ -428,7 +435,8 @@ pub enum EntryCommand {
 pub struct ServeArgs {
     /// HuggingFace model ID (e.g. "nvidia/Qwen3-Next-80B-A3B-Instruct-NVFP4")
     /// or a local directory path containing config.json.
-    #[arg(value_name = "MODEL", required_unless_present = "model_from_path")]
+    /// Omit to start in 0 GiB idle mode ready for `flux-cli switch` or the TUI Library.
+    #[arg(value_name = "MODEL")]
     pub model: Option<String>,
 
     /// Load model directly from this filesystem path (skips HF cache resolution).

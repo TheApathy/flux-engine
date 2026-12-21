@@ -13,6 +13,8 @@
 //! Uses hand-rolled leftmost/lazy scanning where the reference regular
 //! expressions rely on lookahead.
 
+use std::borrow::Cow;
+
 use serde_json::{Map, Value};
 
 use super::encoding::{
@@ -23,6 +25,52 @@ use super::pyjson::dumps;
 /// Where the server starts treating output as a tool-calls block, and where
 /// the grammar engages.
 pub const TOOL_CALLS_MARKER: &str = "\n\n<｜DSML｜ calls";
+const SINGLE_NL_TOOL_CALLS_MARKER: &str = "\n<｜DSML｜ calls";
+const BARE_TOOL_CALLS_MARKER: &str = "<｜DSML｜ calls";
+
+fn is_tool_calls_marker(marker: &str) -> bool {
+    matches!(
+        marker,
+        TOOL_CALLS_MARKER | SINGLE_NL_TOOL_CALLS_MARKER | BARE_TOOL_CALLS_MARKER
+    )
+}
+
+/// Unquote a single JSON string literal accidentally wrapped inside a DSML
+/// `string="true"` parameter (e.g. `"\"Documentation\""` -> `"Documentation"`,
+/// `"\"all\""` -> `"all"`), leaving prose with internal quotes untouched
+/// (e.g. `"\"a\" and \"b\""`).
+fn maybe_unquote_dsml_scalar(v: &str) -> Cow<'_, str> {
+    if v.len() >= 2
+        && v.starts_with('"')
+        && v.ends_with('"')
+        && let Ok(inner) = serde_json::from_str::<String>(v)
+        && !inner.contains('"')
+    {
+        return Cow::Owned(inner);
+    }
+    Cow::Borrowed(v)
+}
+
+/// Unquote a JSON-stringified non-string scalar/array/object inside a DSML
+/// `string="false"` parameter (e.g. `"\"5\""` -> `"5"`, `"\"true\""` -> `"true"`,
+/// `"\"[1,2]\""` -> `"[1,2]"`), leaving genuine JSON values and malformed text
+/// untouched.
+fn maybe_unquote_dsml_non_string(v: &str) -> Cow<'_, str> {
+    let trimmed = v.trim();
+    if trimmed.len() >= 2
+        && trimmed.starts_with('"')
+        && trimmed.ends_with('"')
+        && let Ok(inner) = serde_json::from_str::<String>(trimmed)
+    {
+        let inner_trimmed = inner.trim();
+        if let Ok(parsed) = serde_json::from_str::<Value>(inner_trimmed)
+            && !parsed.is_string()
+        {
+            return Cow::Owned(inner_trimmed.to_owned());
+        }
+    }
+    Cow::Borrowed(v)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCall {
@@ -154,14 +202,16 @@ fn parse_tool_calls_strict(
             }
             s = s2.map(str::to_string);
         }
-        // decode_dsml_to_arguments: string concatenation, non-strings verbatim.
+        // decode_dsml_to_arguments: string concatenation, non-strings verbatim
+        // (unquoting accidental JSON-string wrappers around scalars/arrays/bools).
         let body: Vec<String> = args
             .iter()
             .map(|(k, v, flag)| {
                 let value = if flag == "true" {
-                    dumps(&Value::String(v.clone()))
+                    let unquoted = maybe_unquote_dsml_scalar(v);
+                    dumps(&Value::String(unquoted.into_owned()))
                 } else {
-                    v.clone()
+                    maybe_unquote_dsml_non_string(v).into_owned()
                 };
                 format!("{}: {value}", dumps(&Value::String(k.clone())))
             })
@@ -353,9 +403,11 @@ pub fn parse_tolerant(text: &str) -> Vec<ParsedCall> {
         let spec = tolerant_spec_params(body);
         for (k, flag, v) in &spec {
             let value = if *flag == "true" {
-                Value::String(v.to_string())
+                Value::String(maybe_unquote_dsml_scalar(v).into_owned())
             } else {
-                serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()))
+                let raw = maybe_unquote_dsml_non_string(v);
+                serde_json::from_str(raw.as_ref())
+                    .unwrap_or_else(|_| Value::String(raw.into_owned()))
             };
             args.insert(k.to_string(), value);
         }
@@ -433,7 +485,11 @@ impl OutputRouter {
         let mut m: Vec<&str> = Vec::new();
         match self.phase {
             Phase::Reasoning => m.push(THINK_END),
-            Phase::Content if self.detect_tool_calls => m.push(TOOL_CALLS_MARKER),
+            Phase::Content if self.detect_tool_calls => {
+                m.push(TOOL_CALLS_MARKER);
+                m.push(SINGLE_NL_TOOL_CALLS_MARKER);
+                m.push(BARE_TOOL_CALLS_MARKER);
+            }
             Phase::Content => {}
             Phase::Tool => return m,
         }
@@ -485,7 +541,7 @@ impl OutputRouter {
             if m == THINK_END && self.phase == Phase::Reasoning {
                 self.phase = Phase::Content;
                 self.pending = pending[pos + m.len()..].to_string();
-            } else if m == TOOL_CALLS_MARKER && self.phase == Phase::Content {
+            } else if is_tool_calls_marker(&m) && self.phase == Phase::Content {
                 self.phase = Phase::Tool;
                 self.pending = pending[pos..].to_string();
             } else {
@@ -511,6 +567,12 @@ impl OutputRouter {
     /// the tool text back into content. Mutates `content`/`tool_text` exactly
     /// as the server does.
     pub fn parse_tool_calls(&mut self, thinking: bool) -> Vec<ParsedCall> {
+        if self.tool_text.is_empty()
+            && self.detect_tool_calls
+            && let Some(pos) = self.content.find(BARE_TOOL_CALLS_MARKER)
+        {
+            self.tool_text = self.content.split_off(pos);
+        }
         if self.tool_text.is_empty() {
             return Vec::new();
         }
@@ -520,7 +582,12 @@ impl OutputRouter {
             text.push_str(THINK_END);
         }
         text.push_str(&self.content);
-        text.push_str(&self.tool_text);
+        if self.tool_text.starts_with(TOOL_CALLS_MARKER) {
+            text.push_str(&self.tool_text);
+        } else {
+            text.push_str("\n\n");
+            text.push_str(self.tool_text.trim_start_matches('\n'));
+        }
         if !text.ends_with(EOS) {
             text.push_str(EOS);
         }
@@ -552,6 +619,88 @@ impl OutputRouter {
                     recovered.len()
                 );
                 recovered
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maybe_unquote_dsml_scalar_unquotes_single_json_string_and_preserves_prose() {
+        assert_eq!(
+            maybe_unquote_dsml_scalar("\"Documentation\""),
+            "Documentation"
+        );
+        assert_eq!(maybe_unquote_dsml_scalar("\"all\""), "all");
+        assert_eq!(maybe_unquote_dsml_scalar("plain"), "plain");
+        // Prose containing internal quotes must NOT be altered.
+        assert_eq!(
+            maybe_unquote_dsml_scalar("\"a\" and \"b\""),
+            "\"a\" and \"b\""
+        );
+        assert_eq!(
+            maybe_unquote_dsml_scalar("\"say \\\"hi\\\"\""),
+            "\"say \\\"hi\\\"\""
+        );
+    }
+
+    #[test]
+    fn dsml_parsers_unquote_quoted_string_and_non_string_scalars() {
+        let strict_input = format!(
+            "\n\n<{DSML}{CALLS_BLOCK}>\n\
+             <{DSML}{INVOKE_TAG} name=\"find\">\n\
+             <{DSML}{PARAM_TAG} name=\"path\" string=\"true\">\"Documentation\"</{DSML}{PARAM_TAG}>\n\
+             <{DSML}{PARAM_TAG} name=\"limit\" string=\"false\">\"5\"</{DSML}{PARAM_TAG}>\n\
+             <{DSML}{PARAM_TAG} name=\"recursive\" string=\"false\">\"true\"</{DSML}{PARAM_TAG}>\n\
+             <{DSML}{PARAM_TAG} name=\"ids\" string=\"false\">\"[1,2]\"</{DSML}{PARAM_TAG}>\n\
+             </{DSML}{INVOKE_TAG}>\n\
+             </{DSML}{CALLS_BLOCK}>{EOS}"
+        );
+
+        let strict = parse_strict(&strict_input, false).expect("strict parse");
+        assert_eq!(strict.tool_calls.len(), 1);
+        let parsed_args: Value =
+            serde_json::from_str(&strict.tool_calls[0].arguments).expect("valid JSON args");
+        assert_eq!(parsed_args["path"], serde_json::json!("Documentation"));
+        assert_eq!(parsed_args["limit"], serde_json::json!(5));
+        assert_eq!(parsed_args["recursive"], serde_json::json!(true));
+        assert_eq!(parsed_args["ids"], serde_json::json!([1, 2]));
+
+        let tolerant = parse_tolerant(&strict_input);
+        assert_eq!(tolerant.len(), 1);
+        let tol_args: Value =
+            serde_json::from_str(&tolerant[0].arguments).expect("valid tolerant JSON args");
+        assert_eq!(tol_args, parsed_args);
+    }
+
+    #[test]
+    fn output_router_triggers_with_zero_one_or_two_leading_newlines() {
+        for sep in ["", "\n", "\n\n"] {
+            let text = format!(
+                "plan{THINK_END}{sep}<{DSML}{CALLS_BLOCK}>\n\
+                 <{DSML}{INVOKE_TAG} name=\"fs::pwd\">\n\
+                 </{DSML}{INVOKE_TAG}>\n\
+                 </{DSML}{CALLS_BLOCK}>"
+            );
+            for chunk in [usize::MAX, 1, 3, 7] {
+                let mut router = OutputRouter::new(true, vec![], true);
+                let chars: Vec<char> = text.chars().collect();
+                for piece in chars.chunks(chunk.min(chars.len().max(1))) {
+                    router.feed(&piece.iter().collect::<String>());
+                }
+                router.finish();
+                let calls = router.parse_tool_calls(true);
+                assert_eq!(router.reasoning, "plan", "sep={sep:?} chunk={chunk}");
+                assert_eq!(
+                    router.content, "",
+                    "raw DSML must never leak into content (sep={sep:?} chunk={chunk})"
+                );
+                assert_eq!(calls.len(), 1, "sep={sep:?} chunk={chunk}");
+                assert_eq!(calls[0].name, "fs::pwd");
+                assert_eq!(calls[0].arguments, "{}");
             }
         }
     }

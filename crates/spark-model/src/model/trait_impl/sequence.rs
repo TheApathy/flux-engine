@@ -302,28 +302,53 @@ impl TransformerModel {
             }
         }
 
+        // Verify graphs are slot-keyed and bake only fixed model/slot device
+        // addresses (`h_state`, `conv_state`, checkpoints/intermediates,
+        // `gdn_lazy_retain_pool`, `meta_base`, `kv_cache`, `dflash_hidden_save`,
+        // scratch buffers) — zero session-specific pointers under resident
+        // non-HSS single-GPU KV across both Qwen3.8-27B and Qwen4 models.
+        // Retain them across request retirement on the same slot to eliminate
+        // ~20-40 ms re-capture per request; `pre_verify_copy_async_dispatch`
+        // invalidates on any QSA or MRoPE regime change before replay.
+        let retain_check = VerifyGraphRetainCheck {
+            env_enabled: verify_graph_retain_across_reqs_enabled(),
+            single_gpu: self.comm.is_none(),
+            identity_rotary: was_identity_rotary,
+            slots_in_pool: seq.slot_idx < self.ssm_pool.max_slots,
+            resident_kv: self.kv_cache.lock().config().cache_blocks_per_seq.is_none(),
+            headroom_ok: super::verify_d::verify_kgamma_retain_headroom_ok(),
+        };
+        let retain_verify_graphs = can_retain_slot_verify_graphs(retain_check);
+        // For pure-attention models (`ssm_pool.num_ssm_layers == 0`, e.g. Muse
+        // Glimmer 1.5), `decode_graph[slot]` and `batch_decode_graphs` likewise
+        // bake only fixed pool/model addresses (no per-request SSM pointers),
+        // so retaining them across request retirement eliminates cold recapture
+        // overhead on subsequent requests and cohorts.
+        let retain_pure_attn_decode_graphs =
+            can_retain_pure_attn_decode_graphs(retain_check, self.ssm_pool.num_ssm_layers);
+
         // Invalidate cached CUDA graphs that reference this sequence's slot
-        // — the graph was captured with this slot's KV/SSM pointers baked in,
-        // and replaying after the slot is freed would read stale data.
+        // — when recurrent SSM state or non-resident/multi-GPU pointers are
+        // baked in, replaying after the slot is freed would read stale data.
         // decode_graph is keyed by slot, so drop only this slot's entry.
         // (parking_lot::Mutex::lock() never poisons, so the previous `if let
         // Ok(...) = .lock()` graceful-recovery branch is unreachable.)
-        self.decode_graph_sparse_regime.lock().remove(&seq.slot_idx);
-        if let Some(graph) = self.decode_graph.lock().remove(&seq.slot_idx)
-            && let Err(e) = self.gpu.destroy_graph(graph)
-        {
-            tracing::error!(
-                "free_sequence: destroy_graph(decode_graph[{}]): {e:#}",
-                seq.slot_idx
-            );
-        }
-        // batch_decode_graphs is keyed by (sorted_slot_ids, padded_n) when
-        // ATLAS_SSM_MULTI_SEQ_GRAPH is on, else by ((empty), padded_n). In
-        // graph mode, drop only entries that include this freed slot — other
-        // slot-set graphs remain valid and avoid unnecessary recapture. In the
-        // legacy off mode the cache is empty (never inserted), so the drain
-        // is a no-op.
-        {
+        if !retain_pure_attn_decode_graphs {
+            self.decode_graph_sparse_regime.lock().remove(&seq.slot_idx);
+            if let Some(graph) = self.decode_graph.lock().remove(&seq.slot_idx)
+                && let Err(e) = self.gpu.destroy_graph(graph)
+            {
+                tracing::error!(
+                    "free_sequence: destroy_graph(decode_graph[{}]): {e:#}",
+                    seq.slot_idx
+                );
+            }
+            // batch_decode_graphs is keyed by (sorted_slot_ids, padded_n) when
+            // ATLAS_SSM_MULTI_SEQ_GRAPH is on, else by ((empty), padded_n). In
+            // graph mode, drop only entries that include this freed slot — other
+            // slot-set graphs remain valid and avoid unnecessary recapture. In the
+            // legacy off mode the cache is empty (never inserted), so the drain
+            // is a no-op.
             let mut cache = self.batch_decode_graphs.lock();
             let stale_keys: Vec<(Vec<usize>, usize)> = cache
                 .keys()
@@ -341,22 +366,6 @@ impl TransformerModel {
                 }
             }
         }
-        // Verify graphs are slot-keyed and bake only fixed model/slot device
-        // addresses (`h_state`, `conv_state`, checkpoints/intermediates,
-        // `gdn_lazy_retain_pool`, `meta_base`, `kv_cache`, `dflash_hidden_save`,
-        // scratch buffers) — zero session-specific pointers under resident
-        // non-HSS single-GPU KV across both Qwen3.8-27B and Qwen4 models.
-        // Retain them across request retirement on the same slot to eliminate
-        // ~20-40 ms re-capture per request; `pre_verify_copy_async_dispatch`
-        // invalidates on any QSA or MRoPE regime change before replay.
-        let retain_verify_graphs = can_retain_slot_verify_graphs(VerifyGraphRetainCheck {
-            env_enabled: verify_graph_retain_across_reqs_enabled(),
-            single_gpu: self.comm.is_none(),
-            identity_rotary: was_identity_rotary,
-            slots_in_pool: seq.slot_idx < self.ssm_pool.max_slots,
-            resident_kv: self.kv_cache.lock().config().cache_blocks_per_seq.is_none(),
-            headroom_ok: super::verify_d::verify_kgamma_retain_headroom_ok(),
-        });
         // `verify2_graph`, `verify3_graph`, and `verify4_graph` are keyed ONLY
         // by `slot_idx` (NOT by QSA dense <2048 vs sparse >=2048 regime), so
         // always destroy them on slot retirement even when
@@ -621,29 +630,36 @@ impl TransformerModel {
         );
 
         // Invalidate decode graphs bound to either side of the slot swap.
-        // Slot-keyed verify graphs bake only fixed pool/model addresses under
-        // resident non-HSS single-GPU KV, so retain them across compaction when
-        // pointer-invariant; otherwise destroy both sides cleanly.
-        let retain_verify_graphs = can_retain_slot_verify_graphs(VerifyGraphRetainCheck {
+        // Slot-keyed verify graphs (and, for pure-attention models with zero
+        // SSM layers, `decode_graph` and `batch_decode_graphs`) bake only fixed
+        // pool/model addresses under resident non-HSS single-GPU KV, so retain
+        // them across compaction when pointer-invariant; otherwise destroy both
+        // sides cleanly.
+        let retain_check = VerifyGraphRetainCheck {
             env_enabled: verify_graph_retain_across_reqs_enabled(),
             single_gpu: self.comm.is_none(),
             identity_rotary: seq.rotary_positions.is_identity(),
             slots_in_pool: old_slot < self.ssm_pool.max_slots && new_slot < self.ssm_pool.max_slots,
             resident_kv: self.kv_cache.lock().config().cache_blocks_per_seq.is_none(),
             headroom_ok: super::verify_d::verify_kgamma_retain_headroom_ok(),
-        });
+        };
+        let retain_verify_graphs = can_retain_slot_verify_graphs(retain_check);
+        let retain_pure_attn_decode_graphs =
+            can_retain_pure_attn_decode_graphs(retain_check, self.ssm_pool.num_ssm_layers);
         for stale_slot in [old_slot, new_slot] {
             self.slot_commit_table.lock().invalidate_slot(stale_slot);
-            self.decode_graph_sparse_regime.lock().remove(&stale_slot);
-            if let Some(graph) = self.decode_graph.lock().remove(&stale_slot)
-                && let Err(e) = self.gpu.destroy_graph(graph)
-            {
-                tracing::error!(
-                    "compact_sequence: destroy_graph(decode_graph[{stale_slot}]): {e:#}"
-                );
+            if !retain_pure_attn_decode_graphs {
+                self.decode_graph_sparse_regime.lock().remove(&stale_slot);
+                if let Some(graph) = self.decode_graph.lock().remove(&stale_slot)
+                    && let Err(e) = self.gpu.destroy_graph(graph)
+                {
+                    tracing::error!(
+                        "compact_sequence: destroy_graph(decode_graph[{stale_slot}]): {e:#}"
+                    );
+                }
             }
         }
-        {
+        if !retain_pure_attn_decode_graphs {
             let mut cache = self.batch_decode_graphs.lock();
             let stale_keys: Vec<(Vec<usize>, usize)> = cache
                 .keys()
@@ -1155,6 +1171,13 @@ fn can_retain_slot_verify_graphs(check: VerifyGraphRetainCheck) -> bool {
         && check.headroom_ok
 }
 
+fn can_retain_pure_attn_decode_graphs(
+    check: VerifyGraphRetainCheck,
+    num_ssm_layers: usize,
+) -> bool {
+    can_retain_slot_verify_graphs(check) && num_ssm_layers == 0
+}
+
 #[cfg(test)]
 mod compaction_rejection_tests {
     use spark_runtime::gpu::mock::MockGpuBackend;
@@ -1250,6 +1273,36 @@ mod compaction_rejection_tests {
             headroom_ok: false,
             ..ok
         }));
+    }
+
+    #[test]
+    fn pure_attn_decode_graph_retention_requires_zero_ssm_layers_and_invariance() {
+        use super::{VerifyGraphRetainCheck, can_retain_pure_attn_decode_graphs};
+
+        let ok = VerifyGraphRetainCheck {
+            env_enabled: true,
+            single_gpu: true,
+            identity_rotary: true,
+            slots_in_pool: true,
+            resident_kv: true,
+            headroom_ok: true,
+        };
+        assert!(can_retain_pure_attn_decode_graphs(ok, 0));
+        assert!(!can_retain_pure_attn_decode_graphs(ok, 1));
+        assert!(!can_retain_pure_attn_decode_graphs(
+            VerifyGraphRetainCheck {
+                resident_kv: false,
+                ..ok
+            },
+            0
+        ));
+        assert!(!can_retain_pure_attn_decode_graphs(
+            VerifyGraphRetainCheck {
+                env_enabled: false,
+                ..ok
+            },
+            0
+        ));
     }
 
     #[test]

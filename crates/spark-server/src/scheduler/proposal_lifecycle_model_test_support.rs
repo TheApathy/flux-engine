@@ -136,6 +136,14 @@ pub(crate) struct TestModel {
     pub(crate) swap_kv_fixture: Mutex<Option<(usize, Vec<Vec<u8>>, Vec<u8>)>>,
     /// Restored `(per_block_bf16_kv_bytes, ssm_tail_bytes)` captured on `restore_sequence_state`.
     pub(crate) swap_kv_restored: Mutex<Option<(Vec<Vec<u8>>, Vec<u8>)>>,
+    /// `has_internal_spec()` return value (DSpark-like internal speculator).
+    pub(crate) internal_spec: AtomicBool,
+    /// `supports_mixed_forward()` return value (default `true`).
+    pub(crate) mixed_forward_supported: AtomicBool,
+    /// `supports_batched_prefill()` return value (default `true`).
+    pub(crate) batched_prefill_supported: AtomicBool,
+    /// Number of `prefill_batch_chunk` calls observed.
+    pub(crate) prefill_batch_calls: AtomicUsize,
 }
 
 impl TestModel {
@@ -188,6 +196,10 @@ impl TestModel {
             ssm_restore_fail: Mutex::new(None),
             swap_kv_fixture: Mutex::new(None),
             swap_kv_restored: Mutex::new(None),
+            internal_spec: AtomicBool::new(false),
+            mixed_forward_supported: AtomicBool::new(true),
+            batched_prefill_supported: AtomicBool::new(true),
+            prefill_batch_calls: AtomicUsize::new(0),
         }
     }
 
@@ -304,6 +316,35 @@ impl Model for TestModel {
     fn prefill(&self, _: &[u32], _: &mut SequenceState, _: u64) -> Result<DevicePtr> {
         unreachable!()
     }
+    fn has_internal_spec(&self) -> bool {
+        self.internal_spec.load(Ordering::SeqCst)
+    }
+    fn supports_mixed_forward(&self) -> bool {
+        self.mixed_forward_supported.load(Ordering::SeqCst)
+    }
+    fn supports_batched_prefill(&self) -> bool {
+        self.batched_prefill_supported.load(Ordering::SeqCst)
+    }
+    fn prefill_batch_chunk(
+        &self,
+        streams: &mut [spark_model::traits::PrefillSlice<'_>],
+        stream: u64,
+    ) -> Result<Vec<DevicePtr>> {
+        self.prefill_batch_calls.fetch_add(1, Ordering::SeqCst);
+        let mut out = Vec::with_capacity(streams.len());
+        for slice in streams.iter_mut() {
+            let logits = self.prefill_chunk(
+                slice.prompt_tokens,
+                slice.seq,
+                slice.chunk_start,
+                slice.chunk_len,
+                slice.is_last_chunk,
+                stream,
+            )?;
+            out.push(logits);
+        }
+        Ok(out)
+    }
     fn prefill_chunk(
         &self,
         _: &[u32],
@@ -369,6 +410,10 @@ impl Model for TestModel {
     fn argmax_on_device(&self, _: DevicePtr, _: u64) -> Result<u32> {
         if self.bootstrap_stage("sample")? {
             return Ok(17);
+        }
+        let mut tokens = self.argmax.lock().unwrap();
+        if !tokens.is_empty() {
+            return Ok(tokens.remove(0));
         }
         unreachable!()
     }

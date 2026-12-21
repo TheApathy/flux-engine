@@ -26,10 +26,13 @@ hidden_size = 2560
 
 # Thinking presets are the checkpoint's generation_config.json (T=1.0,
 # top_p=0.95, top_k=20). Greedy decoding of long reasoning spans is a known
-# failure mode for this family (repetition loops, early think-close), so only
-# the thinking-off presets stay greedy. Thinking is on by default (matching the
-# checkpoint chat_template.jinja, vLLM, and SGLang); explicit request fields
-# still win field by field, and enable_thinking=false selects non_thinking/tools.
+# failure mode for this family (repetition loops, early think-close), so
+# `non_thinking` stays greedy for release identity gates while `tools` uses
+# T=0.6 / top_p=0.95 (matching the rest of the catalog) to avoid the
+# self-reinforcing nothink tool-call loop attractor (issue #42). Thinking is on
+# by default (matching the checkpoint chat_template.jinja, vLLM, and SGLang);
+# explicit request fields still win field by field, and enable_thinking=false
+# selects non_thinking/tools.
 [sampling.thinking_text]
 temperature = 1.0
 top_p = 0.95
@@ -61,8 +64,8 @@ min_p = 0.0
 top_n_sigma = 0.0
 
 [sampling.tools]
-temperature = 0.0
-top_p = 0.8
+temperature = 0.6
+top_p = 0.95
 top_k = 20
 presence_penalty = 0.0
 frequency_penalty = 0.0

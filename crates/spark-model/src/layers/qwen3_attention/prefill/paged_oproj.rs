@@ -249,4 +249,93 @@ impl Qwen3AttentionLayer {
         }
         Ok(o_out)
     }
+
+    /// Separate attention output gate projection (Muse Glimmer `self_attn.gate_proj`):
+    /// computes `gate_scratch = normed @ gate_w^T`, then `attn_out *= sigmoid(gate_scratch)` in-place.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors prefill_attention_paged_oproj ABI with separate gate buffers"
+    )]
+    pub(super) fn apply_separate_attn_gate_prefill(
+        &self,
+        normed: DevicePtr,
+        attn_out: DevicePtr,
+        gate_scratch: DevicePtr,
+        gate_w: &crate::weight_map::QuantWeight,
+        n: u32,
+        q_dim: u32,
+        h: u32,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        match gate_w {
+            crate::weight_map::QuantWeight::Nvfp4(nw) => {
+                if !crate::layers::dense_ffn::try_cublaslt_nvfp4_proj_single(
+                    ctx.gpu,
+                    normed,
+                    nw,
+                    gate_scratch,
+                    n,
+                    q_dim,
+                    h,
+                    "attn_gate_proj",
+                    stream,
+                )? {
+                    self.exact_prefill_projection(
+                        ctx.gpu,
+                        "attn_gate_proj",
+                        normed,
+                        nw,
+                        gate_scratch,
+                        n,
+                        q_dim,
+                        h,
+                        stream,
+                    )?;
+                }
+            }
+            crate::weight_map::QuantWeight::Fp8(fw) => {
+                anyhow::ensure!(
+                    self.w8a16_gemm_k.0 != 0,
+                    "w8a16_gemm kernel not loaded — cannot run FP8 attn_gate_proj prefill"
+                );
+                ops::w8a16_gemm(
+                    ctx.gpu,
+                    self.w8a16_gemm_k,
+                    normed,
+                    fw.weight,
+                    fw.row_scale,
+                    gate_scratch,
+                    n,
+                    q_dim,
+                    h,
+                    stream,
+                )?;
+            }
+            crate::weight_map::QuantWeight::Dense(dw) => {
+                ops::dense_gemm_attn_prefill(
+                    ctx.gpu,
+                    self.dense_gemm_k,
+                    normed,
+                    dw,
+                    gate_scratch,
+                    n,
+                    q_dim,
+                    h,
+                    stream,
+                )?;
+            }
+        }
+        ops::sigmoid_gate_mul_batched(
+            ctx.gpu,
+            self.sigmoid_gate_mul_batched_k,
+            attn_out,
+            gate_scratch,
+            attn_out,
+            q_dim,
+            q_dim,
+            n,
+            stream,
+        )
+    }
 }

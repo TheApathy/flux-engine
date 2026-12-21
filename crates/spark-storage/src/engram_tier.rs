@@ -35,6 +35,9 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, bail};
 
@@ -236,11 +239,236 @@ fn read_header(file: &File, path: &Path, layer: u32) -> Result<(i64, i64, u64)> 
     Ok((w_off, s_off, n_rows))
 }
 
-/// The engram row-gather tier: one shard per engram layer, read with a batched
-/// thread fan-out.
+/// Active gather job dispatched to the persistent [`EngramPool`] workers.
+///
+/// The raw pointers (`ids_ptr`, `out_ptr`) are valid strictly while the submitting call in
+/// [`EngramPool::gather`] blocks on `done_cv` until `remaining == 0`.
+struct GatherJob {
+    fd: RawFd,
+    w_off: i64,
+    s_off: i64,
+    ids_ptr: usize,
+    out_ptr: usize,
+    len: usize,
+    next_idx: AtomicUsize,
+}
+
+struct PoolShared {
+    mu: Mutex<PoolState>,
+    work_cv: Condvar,
+    done_cv: Condvar,
+}
+
+struct PoolState {
+    generation: u64,
+    shutdown: bool,
+    active_workers: usize,
+    remaining: usize,
+    job: Option<Arc<GatherJob>>,
+    first_err: Option<String>,
+}
+
+/// Persistent work-stealing I/O thread pool for [`EngramTier`].
+///
+/// Eliminates per-step `pthread_create` / `pthread_join` overhead (48–256 OS threads spawned
+/// per decode/verify step previously) and balances NVMe page-cache hits vs flash misses across
+/// threads via an atomic row cursor.
+struct EngramPool {
+    shared: Arc<PoolShared>,
+    submit_lock: Mutex<()>,
+    workers: Vec<JoinHandle<()>>,
+}
+
+impl EngramPool {
+    fn new(n_threads: usize) -> Self {
+        let shared = Arc::new(PoolShared {
+            mu: Mutex::new(PoolState {
+                generation: 0,
+                shutdown: false,
+                active_workers: 0,
+                remaining: 0,
+                job: None,
+                first_err: None,
+            }),
+            work_cv: Condvar::new(),
+            done_cv: Condvar::new(),
+        });
+        let mut workers = Vec::with_capacity(n_threads);
+        for worker_id in 0..n_threads {
+            let shared_cl = Arc::clone(&shared);
+            workers.push(std::thread::spawn(move || {
+                let mut seen_gen = 0u64;
+                loop {
+                    let job = {
+                        let mut st = shared_cl.mu.lock().expect("engram pool lock poisoned");
+                        while st.generation == seen_gen && !st.shutdown {
+                            st = shared_cl
+                                .work_cv
+                                .wait(st)
+                                .expect("engram pool condvar poisoned");
+                        }
+                        if st.shutdown {
+                            return;
+                        }
+                        seen_gen = st.generation;
+                        if worker_id >= st.active_workers {
+                            continue;
+                        }
+                        st.job.as_ref().map(Arc::clone)
+                    };
+                    let mut local_err: Option<String> = None;
+                    if let Some(job) = job {
+                        const SCALE_BYTES_PER_ROW: i64 =
+                            (ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP) as i64;
+                        // SAFETY: `ids_ptr` and `out_ptr` point to disjoint live slices owned by
+                        // the thread blocked in `EngramPool::gather` until `remaining == 0`.
+                        // Each atomic `idx` is claimed by at most one worker, so every output
+                        // row slice `dst` is accessed exclusively.
+                        let ids = unsafe {
+                            std::slice::from_raw_parts(job.ids_ptr as *const u64, job.len)
+                        };
+                        let out_base = job.out_ptr as *mut u8;
+                        loop {
+                            let idx = job.next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= job.len {
+                                break;
+                            }
+                            let r = ids[idx];
+                            // SAFETY: `idx < job.len` is uniquely owned by this worker, and
+                            // `out` has length `job.len * ENGRAM_ROW_BYTES`.
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    out_base.add(idx * ENGRAM_ROW_BYTES),
+                                    ENGRAM_ROW_BYTES,
+                                )
+                            };
+                            let r_i64 = match i64::try_from(r) {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    local_err = Some(format!("row {r} exceeds i64::MAX"));
+                                    break;
+                                }
+                            };
+                            let w_pos = match r_i64
+                                .checked_mul(ENGRAM_HEAD_DIM as i64)
+                                .and_then(|d| job.w_off.checked_add(d))
+                            {
+                                Some(v) => v,
+                                None => {
+                                    local_err = Some(format!("weight offset overflow for row {r}"));
+                                    break;
+                                }
+                            };
+                            let s_pos = match r_i64
+                                .checked_mul(SCALE_BYTES_PER_ROW)
+                                .and_then(|d| job.s_off.checked_add(d))
+                            {
+                                Some(v) => v,
+                                None => {
+                                    local_err = Some(format!("scale offset overflow for row {r}"));
+                                    break;
+                                }
+                            };
+                            if let Err(e) = pread_exact(job.fd, &mut dst[..ENGRAM_HEAD_DIM], w_pos)
+                            {
+                                local_err = Some(format!("weight row {r}: {e}"));
+                                break;
+                            }
+                            if let Err(e) = pread_exact(job.fd, &mut dst[ENGRAM_HEAD_DIM..], s_pos)
+                            {
+                                local_err = Some(format!("scale row {r}: {e}"));
+                                break;
+                            }
+                        }
+                    }
+                    let mut st = shared_cl.mu.lock().expect("engram pool lock poisoned");
+                    if let Some(e) = local_err {
+                        st.first_err.get_or_insert(e);
+                    }
+                    st.remaining -= 1;
+                    if st.remaining == 0 {
+                        st.job = None;
+                        shared_cl.done_cv.notify_one();
+                    }
+                }
+            }));
+        }
+        Self {
+            shared,
+            submit_lock: Mutex::new(()),
+            workers,
+        }
+    }
+
+    fn gather(
+        &self,
+        fd: RawFd,
+        w_off: i64,
+        s_off: i64,
+        row_ids: &[u64],
+        out: &mut [u8],
+    ) -> Result<(), String> {
+        let n = row_ids.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let nthreads = self.workers.len().clamp(1, n);
+        if nthreads == 1 {
+            return read_chunk(fd, w_off, s_off, row_ids, out);
+        }
+        let _submit = self
+            .submit_lock
+            .lock()
+            .expect("engram submit lock poisoned");
+        let job = Arc::new(GatherJob {
+            fd,
+            w_off,
+            s_off,
+            ids_ptr: row_ids.as_ptr() as usize,
+            out_ptr: out.as_mut_ptr() as usize,
+            len: n,
+            next_idx: AtomicUsize::new(0),
+        });
+        let mut st = self.shared.mu.lock().expect("engram pool lock poisoned");
+        st.job = Some(job);
+        st.active_workers = nthreads;
+        st.remaining = nthreads;
+        st.first_err = None;
+        st.generation = st.generation.wrapping_add(1);
+        self.shared.work_cv.notify_all();
+        while st.remaining > 0 {
+            st = self
+                .shared
+                .done_cv
+                .wait(st)
+                .expect("engram done condvar poisoned");
+        }
+        match st.first_err.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for EngramPool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.shared.mu.lock().expect("engram pool lock poisoned");
+            st.shutdown = true;
+            self.shared.work_cv.notify_all();
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
+
+/// The engram row-gather tier: one shard per engram layer, read with a persistent
+/// work-stealing thread pool.
 pub struct EngramTier {
     shards: Vec<EngramShard>,
     threads: usize,
+    pool: EngramPool,
 }
 
 impl EngramTier {
@@ -262,9 +490,11 @@ impl EngramTier {
                  latency penalty (1 thread measures 20.3 ms/token vs 1.21 ms at 32)"
             );
         }
+        let clamped = threads.clamp(1, 512);
         Ok(Self {
             shards,
-            threads: threads.clamp(1, 512),
+            threads: clamped,
+            pool: EngramPool::new(clamped),
         })
     }
 
@@ -325,7 +555,18 @@ impl EngramTier {
             });
             inverse.push(slot);
         }
-        Ok((self.gather(li, &unique)?, inverse))
+        let raw = self.gather(li, &unique)?;
+        if unique.len() >= 1024
+            && std::env::var("ATLAS_DSV41_ENGRAM_FADV_DONTNEED").as_deref() == Ok("1")
+            && let Ok(shard) = self.shard(li)
+        {
+            // Optional advisory page-cache release after large prefill gathers when operating
+            // under tight UMA page-cache pressure (`ATLAS_DSV41_ENGRAM_FADV_DONTNEED=1`).
+            // SAFETY: `shard.fd()` is a live open descriptor owned by `self.shards`;
+            // `(0, 0, POSIX_FADV_DONTNEED)` is a read-only kernel cache hint.
+            let _ = unsafe { libc::posix_fadvise(shard.fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+        Ok((raw, inverse))
     }
 
     fn gather_into(&self, shard: &EngramShard, row_ids: &[u64], out: &mut [u8]) -> Result<()> {
@@ -349,37 +590,10 @@ impl EngramTier {
             }
         }
 
-        let nthreads = self.threads.clamp(1, n.max(1));
-        let per = n.div_ceil(nthreads);
-        let fd = shard.fd();
-        let (w_off, s_off) = (shard.w_off, shard.s_off);
-
-        // Hand each thread a disjoint, contiguous slice of the output. No locking,
-        // no shared cursor: the whole point is that a thread blocked in `pread`
-        // blocks nothing else.
-        let mut err: Option<String> = None;
-        std::thread::scope(|sc| {
-            let mut handles = Vec::with_capacity(nthreads);
-            for (t, chunk) in out.chunks_mut(per * ENGRAM_ROW_BYTES).enumerate() {
-                let ids = &row_ids[t * per..(t * per + chunk.len() / ENGRAM_ROW_BYTES)];
-                handles.push(sc.spawn(move || read_chunk(fd, w_off, s_off, ids, chunk)));
-            }
-            for h in handles {
-                match h.join() {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => {
-                        err.get_or_insert(e);
-                    }
-                    Err(_) => {
-                        err.get_or_insert_with(|| "engram reader thread panicked".to_string());
-                    }
-                }
-            }
-        });
-        match err {
-            Some(e) => bail!("{}: {e}", shard.path.display()),
-            None => Ok(()),
-        }
+        let _ = self.threads;
+        self.pool
+            .gather(shard.fd(), shard.w_off, shard.s_off, row_ids, out)
+            .map_err(|e| anyhow::anyhow!("{}: {e}", shard.path.display()))
     }
 }
 
@@ -453,7 +667,7 @@ fn pread_exact(fd: RawFd, buf: &mut [u8], off: i64) -> Result<(), String> {
 ///
 /// e4m3**fn**: no infinities, and the single NaN encoding is exponent 15 with
 /// mantissa 7. Everything else is an ordinary value, so the max magnitude is 448.
-fn e4m3_table() -> [f32; 256] {
+fn build_e4m3_table() -> [f32; 256] {
     let mut t = [0.0f32; 256];
     for (b, slot) in t.iter_mut().enumerate() {
         let b = b as u8;
@@ -472,6 +686,8 @@ fn e4m3_table() -> [f32; 256] {
     t
 }
 
+static E4M3_TABLE: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(build_e4m3_table);
+
 /// Dequantize one 264-byte row into 256 f32 values.
 ///
 /// `value[j] = fp8_e4m3(w[j]) * 2^(scale[j / 32] - 127)`. The scale is a power of
@@ -484,7 +700,7 @@ pub fn dequant_row(row: &[u8], out: &mut [f32]) -> Result<()> {
             out.len()
         );
     }
-    let table = e4m3_table();
+    let table = &*E4M3_TABLE;
     for g in 0..ENGRAM_HEAD_DIM / ENGRAM_SCALE_GROUP {
         let scale = exp2i(row[ENGRAM_HEAD_DIM + g] as i32 - 127);
         for j in g * ENGRAM_SCALE_GROUP..(g + 1) * ENGRAM_SCALE_GROUP {
@@ -681,7 +897,7 @@ mod tests {
     /// fp8_e4m3fn corner cases, checked against the format by hand.
     #[test]
     fn e4m3_table_matches_the_format() {
-        let t = e4m3_table();
+        let t = &*E4M3_TABLE;
         assert_eq!(t[0x00], 0.0);
         assert_eq!(t[0x38], 1.0); // exp 7, man 0
         assert_eq!(t[0x40], 2.0); // exp 8, man 0

@@ -195,13 +195,6 @@ pub(crate) fn load_model(
     spark_runtime::progress::phase(2, "config");
     let (mut config, config_json) = serve_phases::load_model_config(&model_dir)?;
     super::flashinfer_artifact::preflight_live(&config.model_type).map_err(anyhow::Error::msg)?;
-    let deepseek_spec_admission = super::deepseek_spec_admission::admit(
-        &config.model_type,
-        args.dflash,
-        args.speculative,
-        std::env::var("ATLAS_DSV41_DSPARK").ok().as_deref(),
-    )?;
-    super::deepseek_spec_admission::log(deepseek_spec_admission);
     config.qwen4_qsa = args.qwen4_qsa;
     if args.qwen4_qsa && !config.is_qwen4_exp() {
         anyhow::bail!("--qwen4-qsa requires a qwen4_exp checkpoint");
@@ -575,6 +568,21 @@ pub(crate) fn load_model(
         );
     }
 
+    // Emit the pre-Tokio auto-profile receipt (or run the single-threaded-guarded
+    // fallback) BEFORE spawning the `"tokenizer-prep"` thread or initializing the
+    // GPU backend so every downstream phase (`tokenizer-prep`, `init_gpu_backend`,
+    // `deepseek_spec_admission`, `mem_watch`, `build_model`) observes the resolved
+    // defaults and never races `std::env::set_var`.
+    let pre_init_sm_arch = super::auto_profile::pre_tokio_sm_arch()
+        .unwrap_or_else(|| super::auto_profile::probe_sm_arch_for_ordinal(args.gpu_ordinal));
+    let _auto_profile = super::auto_profile::log_or_apply_auto_profile(
+        &config.model_type,
+        config.is_qwen4_exp(),
+        pre_init_sm_arch,
+        Some(&model_dir),
+    )
+    .map_err(anyhow::Error::msg)?;
+
     // Start pure-CPU tokenizer loading, vocab mask classification, and XGrammar
     // construction in the background before CUDA init and NVMe weight loading so
     // they overlap completely with GPU/NVMe startup (~0.7–0.8 s off critical path).
@@ -601,21 +609,24 @@ pub(crate) fn load_model(
 
     // Now that the GPU backend is initialized and device topology / compute
     // capability are known:
+    // - Admit DeepSeek-V4.1 speculation (`ATLAS_DSV41_DSPARK`) against the
+    //   auto-profile-resolved environment.
     // - Arm the in-process MemAvailable watcher (disabled by default on discrete
     //   GPUs unless `FLUX_MEM_WATCH=on`).
     // - Finalize FlashInfer SM121 artifact preflight with the active device's
     //   compute capability (fail-closed on `(aarch64, SM121)`, cleanly bypassed
     //   and disabled on `x86_64`, `SM120`, and `SM103`).
+    let deepseek_spec_admission = super::deepseek_spec_admission::admit(
+        &config.model_type,
+        args.dflash,
+        args.speculative,
+        std::env::var("ATLAS_DSV41_DSPARK").ok().as_deref(),
+    )?;
+    super::deepseek_spec_admission::log(deepseek_spec_admission);
     super::mem_watch::start_for_gpu(gpu.as_ref())?;
     super::flashinfer_artifact::preflight_live_for_device(
         &config.model_type,
         gpu.compute_capability(),
-    )
-    .map_err(anyhow::Error::msg)?;
-    let _auto_profile = super::auto_profile::apply_auto_profile_defaults(
-        &config.model_type,
-        config.is_qwen4_exp(),
-        super::auto_profile::sm_arch_from_compute_capability(gpu.compute_capability()),
     )
     .map_err(anyhow::Error::msg)?;
 
@@ -1223,13 +1234,12 @@ pub(crate) fn load_model(
         spark_model::factory::build_glm53_model(profile, &config, gguf_store, gpu, args.max_seq_len)
             .context("building the GLM-5.3 model")?
     } else if config.model_type == "deepseek_v41" {
-        if args.max_batch_size > 1 {
-            tracing::warn!(
-                "DeepSeek-V4.1 serves ONE live sequence (model-wide compressed-KV caches); \
-                 --max-batch-size {} is ignored",
-                args.max_batch_size
-            );
-        }
+        let dsv41_max_batch = spark_model::model::dsv41::DSV41_MAX_BATCH_SIZE;
+        anyhow::ensure!(
+            (1..=dsv41_max_batch).contains(&args.max_batch_size),
+            "DeepSeek-V4.1 supports --max-batch-size in 1..={dsv41_max_batch} (got {})",
+            args.max_batch_size
+        );
         let dsv41_dir = std::env::var_os("ATLAS_DSV41_MODEL_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| model_dir.clone());
@@ -1237,13 +1247,14 @@ pub(crate) fn load_model(
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(512);
-        let dsv41_model = spark_model::model::dsv41::Dsv41Model::new(
+        let dsv41_model = spark_model::model::dsv41::Dsv41Model::new_with_batch_size(
             &config,
             &store,
             gpu,
             &dsv41_dir,
             args.max_seq_len,
             max_chunk,
+            args.max_batch_size,
         )
         .context("building the DeepSeek-V4.1 model")?;
         Box::new(dsv41_model)
@@ -1702,7 +1713,9 @@ pub(crate) fn load_model(
             args.disable_thinking,
             default_max_tokens,
             args.max_seq_len,
-            if tokenizer.renders_qwen38_reasoning_effort() {
+            if tokenizer.is_muse_glimmer_template() {
+                crate::openai::muse_glimmer_effort_thinking_budget
+            } else if tokenizer.renders_qwen38_reasoning_effort() {
                 crate::openai::qwen38_effort_thinking_budget
             } else {
                 crate::openai::generic_effort_thinking_budget
@@ -1737,9 +1750,16 @@ pub(crate) fn load_model(
     } else {
         None
     };
-    // Every load, so a swap away from deepseek_v41 turns its bans off again.
+    // Every load, so a swap away from deepseek_v41 or muse_glimmer turns their hooks off again.
+    let is_muse_glimmer = config.model_type == "muse_glimmer";
     crate::dsv41::repetition::configure(dsv41);
     crate::dsv41::set_serving(dsv41);
+    crate::muse_glimmer::set_serving(is_muse_glimmer);
+    if is_muse_glimmer {
+        crate::muse_glimmer::configure_thinking_headers(&tokenizer);
+    } else {
+        crate::muse_glimmer::clear_thinking_headers();
+    }
     if dsv41 {
         // Resolve the JPEG decoder now so its version (or the fallback) is in the startup log.
         let _ = crate::dsv41::turbojpeg::available();
@@ -1844,6 +1864,7 @@ pub(crate) fn load_model(
         vision_config,
         dsv41,
         dsv41_vision,
+        muse_glimmer: is_muse_glimmer,
         default_temperature,
         default_top_k,
         default_top_p,

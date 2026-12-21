@@ -125,6 +125,10 @@ pub struct ChatTokenizer {
     /// The checkpoint template consumes Qwen4's four-level `reasoning_effort`
     /// vocabulary (`xhigh | high | low | off`) and raises on `"none"`.
     qwen4_reasoning_effort: bool,
+    /// The checkpoint template consumes Muse Glimmer's four-level
+    /// `reasoning_effort` vocabulary (`low | medium | high | xhigh`) and raises
+    /// on `"none"` or `"off"`.
+    muse_glimmer_reasoning_effort: bool,
     /// True only for qwen4_exp checkpoints whose own Jinja template renders
     /// the native Qwen XML tool schema/instructions.  The API uses this to
     /// avoid adding a second full parser prompt while leaving every older
@@ -208,6 +212,7 @@ mod tests {
             openai_jinja_env: None,
             qwen38_reasoning_effort: false,
             qwen4_reasoning_effort: false,
+            muse_glimmer_reasoning_effort: false,
             native_qwen_xml_tools: false,
             bos_token: String::new(),
             eos_token: String::new(),
@@ -515,6 +520,28 @@ mod tests {
         assert!(
             rendered.contains("I'll check."),
             "expected assistant content in render: {rendered}"
+        );
+    }
+
+    #[test]
+    fn muse_glimmer_reasoning_effort_contract_maps_disable_and_aliases() {
+        let mut tok = spacing_tokenizer();
+        tok.muse_glimmer_reasoning_effort = true;
+        assert_eq!(
+            tok.resolve_reasoning_effort(false, None),
+            minijinja::Value::from("low")
+        );
+        assert_eq!(
+            tok.resolve_reasoning_effort(true, Some("minimal")),
+            minijinja::Value::from("low")
+        );
+        assert_eq!(
+            tok.resolve_reasoning_effort(true, Some("max")),
+            minijinja::Value::from("xhigh")
+        );
+        assert!(
+            tok.resolve_reasoning_effort(true, Some("none"))
+                .is_undefined()
         );
     }
 }

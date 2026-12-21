@@ -499,7 +499,7 @@ impl Qwen3AttentionLayer {
             );
         }
 
-        // ── 3. Post-attention norm (Gemma-4: normalize attn output before residual add) ──
+        // ── 3. Post-attention norm (Gemma-4 / Muse Glimmer: normalize attn output before residual add) ──
         if let Some(ref post_norm) = self.post_attn_out_norm {
             ops::rms_norm(
                 ctx.gpu,
@@ -509,7 +509,7 @@ impl Qwen3AttentionLayer {
                 attn_out,
                 n,
                 h as u32,
-                eps,
+                self.post_norm_eps.unwrap_or(eps),
                 stream,
             )?;
         }
@@ -621,7 +621,7 @@ impl Qwen3AttentionLayer {
                     moe_out,
                     n,
                     h as u32,
-                    eps,
+                    self.post_norm_eps.unwrap_or(eps),
                     stream,
                 )?;
             }
@@ -646,7 +646,7 @@ impl Qwen3AttentionLayer {
                     dense_out,
                     n,
                     h as u32,
-                    eps,
+                    self.post_norm_eps.unwrap_or(eps),
                     stream,
                 )?;
             }

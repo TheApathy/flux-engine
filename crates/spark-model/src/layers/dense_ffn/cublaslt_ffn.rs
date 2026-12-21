@@ -445,6 +445,24 @@ impl DenseFfnLayer {
         let _scratch_use = self.lock_e2m1_use(stream)?;
         let (gate_s128x4, up_s128x4, down_s128x4, dynamic_scalars, merged_gate_up) =
             self.ensure_cublaslt_nvfp4_scales(ctx.gpu, h, inter, merged_eligible, stream)?;
+        // Pre-warm the decode/verify E2M1 scratch on eager prefill so step-1
+        // C=1 K-gamma verify CUDA graph capture (`allow_alloc = false`) can
+        // capture native cuBLASLt NVFP4 FFN without falling back to W4A16.
+        if super::policy::kgamma_cublaslt_opt_in(ctx.gpu) && checkpoint_scales.is_some() {
+            let warm_merged = if merged_eligible && merged_gate_up.is_some() {
+                16usize.saturating_mul(inter as usize).saturating_mul(4)
+            } else {
+                0
+            };
+            let _ = ensure_decode_ffn_e2m1_scratch(
+                ctx.gpu,
+                stream,
+                16,
+                h.max(inter) as usize,
+                warm_merged,
+                true,
+            )?;
+        }
 
         let l2_strip_active = l2_strip_opt.filter(|&strip| {
             m > strip && merged_eligible && merged_gate_up.is_some() && checkpoint_scales.is_some()

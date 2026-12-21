@@ -132,7 +132,7 @@ class SerialK5SourceTests(unittest.TestCase):
         wiring = compact(body_after(self.serve_load, "serial_k5: super::qwen4_concurrency::SerialK5Request {"))
         for marker in (
             "gate:spark_model::model::qwen4_k5_cmulti::k5_cmulti_selected().map_err(anyhow::Error::msg)?,",
-            "native_mtp_only:args.speculative&&!args.dflash&&!args.self_speculative&&!args.ngram_speculative,",
+            "native_mtp_only:args.speculative&&!args.dflash&&!args.self_speculative&&!args.ngram_speculative&&!args.quant_draft_bf16_verify,",
             "num_drafts:args.num_drafts,",
             "spark_model::layers::mtp_k2_batch_cseq_enabled()",
             "spark_model::layers::mtp_k3_batch_cseq_enabled()",

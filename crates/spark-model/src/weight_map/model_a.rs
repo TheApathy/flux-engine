@@ -177,8 +177,9 @@ pub(crate) fn quantized_modelopt_with_shape(
     let scale2_name = format!("{prefix}.weight_scale_2");
     let scale2 = store.get(&scale2_name)?;
     ensure!(
-        scale2.dtype == WeightDtype::FP32 && scale2.shape.is_empty(),
-        "Expected rank-0 FP32 ModelOpt second-level scale for {scale2_name}, got {:?} {:?}",
+        scale2.dtype == WeightDtype::FP32
+            && (scale2.shape.is_empty() || scale2.shape.as_slice() == [1]),
+        "Expected scalar FP32 ModelOpt second-level scale ([] or [1]) for {scale2_name}, got {:?} {:?}",
         scale2.dtype,
         scale2.shape
     );

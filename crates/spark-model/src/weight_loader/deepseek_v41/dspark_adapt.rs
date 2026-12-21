@@ -38,11 +38,13 @@ pub struct Costs {
 }
 
 impl Costs {
-    /// Measured at keep=124 with segmented graphs (k124k sweep, code_task, 128 tokens, median
-    /// step minus draft): verify+accept+commit per k = 1..5.
+    /// Measured on GB10 with `QTIP-APEX-72G-V2` (`QTIPA002` coalesced `uint2`-plane layout,
+    /// `0%` pruned, `384/384` experts, `40/40 UMA`), including commit (rollback + drafter seed):
+    /// `draft=7.9 ms`, `plain=40.3 ms`, `k=1: 53.0 ms`, `k=3: 61.6 ms`, `k=5: 75.1 ms`
+    /// (`k=2,4` linearly interpolated between measured `k=1,3,5`).
     pub const DEFAULT: Costs = Costs {
-        draft: 12.9,
-        verify: [84.1, 100.6, 113.2, 130.5, 139.5],
+        draft: 7.9,
+        verify: [53.0, 57.3, 61.6, 68.4, 75.1],
     };
 
     pub fn parse(s: &str) -> Result<Self> {
@@ -186,12 +188,16 @@ mod tests {
     fn never_accepting_shrinks_to_one_and_still_probes() {
         let (p, ks) = run(AdaptiveK::new(Costs::DEFAULT, None).unwrap(), |_| 0, 64);
         assert!(p.cond()[0] < 0.1, "{:?}", p.cond());
-        // After the estimate decays, only the probe steps verify the full block.
-        let tail: Vec<usize> = ks[4..].to_vec();
+        // After the prior decays under the tighter QTIPA002 cost slope, only probe steps verify B.
+        let tail: Vec<usize> = ks[16..].to_vec();
         assert!(
             tail.iter()
                 .enumerate()
-                .all(|(i, &k)| if (4 + i) % PROBE == 0 { k == B } else { k == 1 }),
+                .all(|(i, &k)| if (16 + i) % PROBE == 0 {
+                    k == B
+                } else {
+                    k == 1
+                }),
             "{tail:?}"
         );
     }

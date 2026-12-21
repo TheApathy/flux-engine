@@ -63,10 +63,14 @@ pub(crate) async fn serve(
         crate::scheduler::nvme_prefix_cache::NvmePrefixCache::from_prefetcher(&kv_prefetcher),
     );
     let host = Arc::new(ModelHost::with_kv_prefetcher(kv_prefetcher));
-    // Recorded BEFORE `args` moves into startup: the first swap restores to
-    // this if its load fails, and without it the first swap is the one swap
-    // with no safety net.
-    host.set_args(args.clone());
+    let has_model = args.model.is_some() || args.model_from_path.is_some();
+    host.set_boot_args(args.clone());
+    // Recorded BEFORE `args` moves into startup when a model is specified:
+    // the first swap restores to this if its load fails. Left `None` in idle
+    // mode so empty-host checks and `/v1/models/catalog` see no loaded model.
+    if has_model {
+        host.set_args(args.clone());
+    }
     // Process-scoped, and in force from the moment the listener is up —
     // including while a swap has no model loaded. Whether a request is
     // authorised must not depend on whether a model happens to be resident,
@@ -79,34 +83,36 @@ pub(crate) async fn serve(
         .map_err(|e| anyhow::anyhow!("process-scoped state: {e}"))?;
     host.set_process(carried.clone());
 
-    let Some(prepared) = tokio::task::spawn_blocking({
+    let outcome = tokio::task::spawn_blocking({
         let host = host.clone();
         move || startup(args, tui_progress, carried, auth, host)
     })
-    .await??
-    else {
-        crate::load_debug::finish_load();
-        return Ok(()); // EP worker: no router on this rank
-    };
+    .await??;
 
-    // Into the HOST, not into a local. The router reads the current model
-    // through the host on every request, which is what lets a swap change what
-    // is served without rebuilding the router or moving the socket.
-    host.publish(prepared.state);
-    // The first load's scheduler belongs to the host too. Dropping a
-    // `JoinHandle` detaches the thread and makes safe teardown impossible.
-    // Shutdown retires it to a deadline; live recipe changes exec a clean
-    // process before touching this state.
-    host.set_scheduler(prepared.scheduler);
-    host.set_gpu_backend(prepared.gpu);
-    host.set_oom_watchdog(prepared.oom_watchdog);
-    crate::main_modules::mem_watch::mark_ready();
-    let serve_result = crate::main_modules::serve_router::build_and_serve(
-        host.clone(),
-        &prepared.bind,
-        prepared.port,
-    )
-    .await;
+    let (bind, port) = match outcome {
+        StartupOutcome::EpWorker => {
+            crate::load_debug::finish_load();
+            return Ok(()); // EP worker: no router on this rank
+        }
+        StartupOutcome::Loaded(prepared) => {
+            // Into the HOST, not into a local. The router reads the current model
+            // through the host on every request, which is what lets a swap change what
+            // is served without rebuilding the router or moving the socket.
+            host.publish(prepared.state);
+            // The first load's scheduler belongs to the host too. Dropping a
+            // `JoinHandle` detaches the thread and makes safe teardown impossible.
+            // Shutdown retires it to a deadline; live recipe changes exec a clean
+            // process before touching this state.
+            host.set_scheduler(prepared.scheduler);
+            host.set_gpu_backend(prepared.gpu);
+            host.set_oom_watchdog(prepared.oom_watchdog);
+            crate::main_modules::mem_watch::mark_ready();
+            (prepared.bind, prepared.port)
+        }
+        StartupOutcome::Idle { bind, port } => (bind, port),
+    };
+    let serve_result =
+        crate::main_modules::serve_router::build_and_serve(host.clone(), &bind, port).await;
     // Join the scheduler (and so the model's drop) before `main` returns;
     // see `model_swap::retire_for_shutdown`.
     let scheduler_join = tokio::task::spawn_blocking(move || {
@@ -114,6 +120,12 @@ pub(crate) async fn serve(
     })
     .await;
     crate::main_modules::serve_shutdown::resolve_serve_result(serve_result, scheduler_join)
+}
+
+enum StartupOutcome {
+    Loaded(Prepared),
+    Idle { bind: String, port: u16 },
+    EpWorker,
 }
 
 /// The once-per-process half. Everything here is either global state or a
@@ -124,16 +136,20 @@ fn startup(
     carried: serve_load::Carried,
     auth: Option<Arc<crate::auth::AuthConfig>>,
     host: Arc<ModelHost>,
-) -> Result<Option<Prepared>> {
+) -> Result<StartupOutcome> {
     tracing::info!("Atlas Spark starting...");
     tracing::info!("Licensed under AGPL-3.0-only — see /LICENSE in this container");
     spark_runtime::progress::phase(0, "banner");
 
-    // BEFORE any allocation: the dashboard reports "atlas used" as
-    // `baseline - free`, and a baseline taken after the weights are
-    // resident collapses that difference to ~0. Idempotent, so an earlier
-    // reader cannot spoil it.
-    spark_runtime::gpu::capture_baseline();
+    let has_model = args.model.is_some() || args.model_from_path.is_some();
+    if has_model {
+        // BEFORE any allocation: the dashboard reports "atlas used" as
+        // `baseline - free`, and a baseline taken after the weights are
+        // resident collapses that difference to ~0. Idempotent, so an earlier
+        // reader cannot spoil it. Skipped in idle mode so no CUDA context is
+        // created (strictly 0 GiB GPU/UMA).
+        spark_runtime::gpu::capture_baseline();
+    }
 
     // Clean shutdown: SIGINT/SIGTERM now request a drain-and-exit instead of
     // killing the process mid-write. In TUI mode Ctrl+C additionally arrives
@@ -192,9 +208,34 @@ fn startup(
         tracing::info!("runtime profile toggle armed: SIGUSR1=enable SIGUSR2=disable");
     }
 
+    if !has_model {
+        anyhow::ensure!(
+            !args.check_kernels,
+            "--check-kernels requires a MODEL or --model-from-path"
+        );
+        anyhow::ensure!(
+            args.rank == 0,
+            "worker rank {} requires a MODEL or --model-from-path",
+            args.rank
+        );
+        tracing::info!(
+            "No model specified — starting idle server on {}:{} (0 GiB GPU). \
+             Use `flux-cli switch` or POST /v1/models/switch to load a model.",
+            args.bind,
+            args.port,
+        );
+        return Ok(StartupOutcome::Idle {
+            bind: args.bind,
+            port: args.port,
+        });
+    }
+
     // Everything above is process-scoped. Everything below is the model, and
     // this call is the one a swap will run again.
-    serve_load::load_model(args, tui_handles_tx, carried, auth)
+    match serve_load::load_model(args, tui_handles_tx, carried, auth)? {
+        Some(prepared) => Ok(StartupOutcome::Loaded(prepared)),
+        None => Ok(StartupOutcome::EpWorker),
+    }
 }
 
 /// Resolve `--require-auth` / `--auth-tokens-file` / `--auth-token` (`--api-key`)

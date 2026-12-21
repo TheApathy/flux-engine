@@ -1218,6 +1218,24 @@ impl TransformerModel {
                 config.hidden_size
             );
         }
+        // Muse Glimmer 1.5: weight-less unit RMSNorm on embeddings + absolute-weight final norm.
+        let (embed_unit_norm_k, final_norm_abs_k) = if config
+            .muse_glimmer
+            .as_ref()
+            .is_some_and(|m| m.norm_embeddings)
+        {
+            (
+                gpu.kernel("muse_glimmer_ops", "rms_norm_unit_bf16")?,
+                gpu.kernel("muse_glimmer_ops", "rms_norm_abs_bf16")?,
+            )
+        } else if config.muse_glimmer.is_some() {
+            (
+                KernelHandle(0),
+                gpu.kernel("muse_glimmer_ops", "rms_norm_abs_bf16")?,
+            )
+        } else {
+            (KernelHandle(0), KernelHandle(0))
+        };
         let ssm_norm_ptrs = if ssm_pool.num_ssm_layers > 0 {
             gpu.alloc(ssm_pool.num_ssm_layers * 8)
                 .unwrap_or(DevicePtr::NULL)
@@ -1450,6 +1468,8 @@ impl TransformerModel {
             use_fp32_logits,
             logits_fp32_buf,
             embed_scale_kernel,
+            embed_unit_norm_k,
+            final_norm_abs_k,
             loop_runtime: None,
             quant_view_mode: std::sync::atomic::AtomicU8::new(0),
             layer_skip_mask: std::sync::RwLock::new(None),

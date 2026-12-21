@@ -128,6 +128,17 @@ pub trait Model: Send + Sync {
         stream: u64,
     ) -> Result<DevicePtr>;
 
+    /// Whether [`Model::mixed_forward`] and [`Model::mixed_forward_batch`] return
+    /// distinct, non-aliasing `decode_logits` and `prefill_logits` buffers.
+    ///
+    /// Models whose `decode_batch` and `prefill_chunk` overwrite a single shared
+    /// logits buffer (for example `Dsv41Model`) must return `false` so the scheduler
+    /// never enters the serial default `mixed_forward` fallback and clobbers active
+    /// decode logits with prefill first-token logits.
+    fn supports_mixed_forward(&self) -> bool {
+        true
+    }
+
     /// Process N decode tokens + an M-token prefill chunk in one pass through
     /// the same weight loads. Returns decode logits `[N, vocab]` and prefill
     /// logits `[1, vocab]` (when `is_last`). Default: serial decode + prefill.
@@ -160,6 +171,14 @@ pub trait Model: Send + Sync {
             decode_logits,
             prefill_logits,
         })
+    }
+
+    /// Whether [`Model::prefill_batch_chunk`] returns distinct, non-aliasing logits
+    /// pointers across `streams.len() >= 2`. Models with a single shared logits buffer
+    /// must return `false` so concurrent multi-chunk prefills run serially through
+    /// [`Model::prefill_chunk`] and sample each stream's logits before overwriting them.
+    fn supports_batched_prefill(&self) -> bool {
+        true
     }
 
     /// Process N concurrent prefill chunks in one forward pass (same weight
@@ -689,10 +708,51 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Maximum number of drafts [`Model::spec_verify`] may draw when `verify_drafts` is `None`.
+    /// Callers passing sampled uniforms with `verify_drafts: None` should supply this many values.
+    fn internal_spec_max_drafts(&self) -> usize {
+        0
+    }
+
     /// Keep `token` and the first `accepted` drafts of the last [`Model::spec_verify`] (the
     /// rest is rolled back) and advance `seq` by `accepted + 1`.
     fn spec_commit(&self, _seq: &mut SequenceState, _accepted: usize, _stream: u64) -> Result<()> {
         anyhow::bail!("spec_commit: this model has no internal speculation")
+    }
+
+    /// Whether this model supports batched multi-sequence internal speculation via
+    /// [`Model::spec_verify_batch`] and [`Model::spec_commit_batch`]. Default: no.
+    fn supports_batched_internal_spec(&self) -> bool {
+        false
+    }
+
+    /// Batched greedy internal speculation across `C >= 2` sequences (`tokens.len() == seqs.len()`).
+    /// Returns `Ok(Some(frames))` with one `(drafts, target_argmax)` per sequence (where
+    /// `target_argmax.len() == drafts.len() + 1`), or `Ok(None)` without mutating any sequence
+    /// when batched speculation cannot run on this cohort (e.g., `C` above max batch or any
+    /// sequence near `max_seq`). The model holds the verify positions until
+    /// [`Model::spec_commit_batch`].
+    #[allow(clippy::type_complexity)]
+    fn spec_verify_batch(
+        &self,
+        _tokens: &[u32],
+        _seqs: &mut [&mut SequenceState],
+        _stream: u64,
+    ) -> Result<Option<Vec<(Vec<u32>, Vec<u32>)>>> {
+        anyhow::bail!("spec_verify_batch: this model has no batched internal speculation")
+    }
+
+    /// Commit the last [`Model::spec_verify_batch`] frame: rolls each sequence `i` back to its
+    /// `accepted[i]` accepted drafts, advances `seqs[i]` by `accepted[i] + 1`, and compacts each
+    /// sequence `i`'s bonus logit row (`i * block_len + accepted[i]`) into row `i` of
+    /// [`Model::logits_buffer_ptr`] so `process_decode_logits` reads `[C, vocab]` contiguously.
+    fn spec_commit_batch(
+        &self,
+        _seqs: &mut [&mut SequenceState],
+        _accepted: &[usize],
+        _stream: u64,
+    ) -> Result<DevicePtr> {
+        anyhow::bail!("spec_commit_batch: this model has no batched internal speculation")
     }
 
     /// Eager decode skipping SSM layers. Used by self-speculative drafting.

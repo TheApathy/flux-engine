@@ -697,7 +697,14 @@ fn run_model_path(
             println!("decode ours:   {got:?}");
             println!("decode oracle: {:?}", &want[..want.len().min(got.len())]);
             println!("decode: first {agree} identical");
-            let ph = ds.phase_ms.lock().expect("phase").clone();
+            let ph: Vec<[f64; 3]> = ds
+                .phase_ms_by_seq
+                .lock()
+                .expect("phase")
+                .values()
+                .flatten()
+                .copied()
+                .collect();
             if ph.len() > 2 {
                 let med = |k: usize| {
                     let mut v: Vec<f64> = ph[1..].iter().map(|p| p[k]).collect();

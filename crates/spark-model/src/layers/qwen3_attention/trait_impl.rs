@@ -832,6 +832,19 @@ impl TransformerLayer for Qwen3AttentionLayer {
                 .forward_kgamma(ffn_input, total_rows as u32, ctx, stream)?;
             if serviced {
                 let moe_out = ctx.buffers.moe_output();
+                if let Some(ref post_norm) = self.post_ffn_out_norm {
+                    ops::rms_norm(
+                        ctx.gpu,
+                        self.rms_norm_k,
+                        moe_out,
+                        post_norm,
+                        moe_out,
+                        total_rows as u32,
+                        h as u32,
+                        self.post_norm_eps.unwrap_or(ctx.config.rms_norm_eps as f32),
+                        stream,
+                    )?;
+                }
                 ops::residual_add(
                     ctx.gpu,
                     self.residual_add_k,
@@ -849,6 +862,19 @@ impl TransformerLayer for Qwen3AttentionLayer {
             for t in 0..total_rows {
                 let in_t = ffn_input.offset(t * h * bf16);
                 let moe_out = self.ffn.forward(in_t, ctx, stream)?;
+                if let Some(ref post_norm) = self.post_ffn_out_norm {
+                    ops::rms_norm(
+                        ctx.gpu,
+                        self.rms_norm_k,
+                        moe_out,
+                        post_norm,
+                        moe_out,
+                        1,
+                        h as u32,
+                        self.post_norm_eps.unwrap_or(ctx.config.rms_norm_eps as f32),
+                        stream,
+                    )?;
+                }
                 let hidden_t = hidden.offset(t * h * residual_elem);
                 ops::residual_add(
                     ctx.gpu,

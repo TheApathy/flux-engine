@@ -151,7 +151,7 @@ pub(super) const KEYS: [(&str, &str); 22] = [
         "Config form: borrow parameters from another recipe (previewed first)",
     ),
     ("x", "Library: stop the running download"),
-    ("u", "Library: check the selected model for updates"),
+    ("u", "offload model (Library: check updates)"),
     ("t / Ctrl+T", "Chat: ask for thinking — auto / off / on"),
     ("T / Alt+T", "Chat: reasoning collapsed / expanded / hidden"),
     (

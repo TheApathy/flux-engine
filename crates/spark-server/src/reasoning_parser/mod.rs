@@ -75,6 +75,8 @@ pub enum ReasoningFormat {
     Mistral,
     /// `<|channel>thought ... <channel|> ...` — Gemma 4 channel format.
     Gemma4,
+    /// `<|start|>assistant to=self<|message|>...<|eom|>` — Meta Muse Glimmer 1.5 channel format.
+    MuseGlimmer,
 }
 
 impl FromStr for ReasoningFormat {
@@ -88,9 +90,10 @@ impl FromStr for ReasoningFormat {
             "minimax" | "minimax_m2" => Ok(Self::MiniMax),
             "mistral" => Ok(Self::Mistral),
             "gemma4" | "gemma" => Ok(Self::Gemma4),
+            "muse_glimmer" | "glimmer" => Ok(Self::MuseGlimmer),
             other => Err(format!(
                 "Unknown reasoning parser '{other}'. Supported: qwen, \
-                 deepseek_r1, minimax, mistral, gemma4"
+                 deepseek_r1, minimax, mistral, gemma4, muse_glimmer"
             )),
         }
     }

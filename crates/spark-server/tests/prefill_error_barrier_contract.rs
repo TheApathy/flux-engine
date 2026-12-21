@@ -66,6 +66,24 @@ fn qwen4_is_excluded_before_non_replayable_two_phase_prefill() {
 }
 
 #[test]
+fn dsv41_is_excluded_from_aliasing_mixed_and_batched_prefill_paths() {
+    let dsv41 = compact(include_str!("../../spark-model/src/model/dsv41.rs"));
+    let continuation = compact(include_str!("../src/scheduler/phase_continue_prefills.rs"));
+    let standard = compact(include_str!(
+        "../src/scheduler/phase_continue_prefills/run_standard.rs"
+    ));
+
+    assert!(dsv41.contains("fnsupports_mixed_forward(&self)->bool{false}"));
+    assert!(dsv41.contains("fnsupports_batched_prefill(&self)->bool{false}"));
+    assert!(dsv41.contains("fnsupports_prefill_twophase(&self)->bool{false}"));
+    assert!(continuation.contains("model.has_internal_spec()"));
+    assert!(continuation.contains("model.supports_mixed_forward()"));
+    assert!(continuation.contains("model.supports_batched_prefill()"));
+    assert!(standard.contains("!model.has_internal_spec()"));
+    assert!(standard.contains("model.supports_mixed_forward()"));
+}
+
+#[test]
 fn successful_handoffs_do_not_ignore_event_errors() {
     for source in [
         include_str!("../src/scheduler/mod.rs"),

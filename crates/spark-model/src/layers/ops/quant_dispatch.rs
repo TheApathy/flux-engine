@@ -795,7 +795,6 @@ mod multiseq_cublaslt_nvfp4_cuda {
         dynamic_scalars: DevicePtr,
         cap_m: usize,
         cap_k: usize,
-        bound_stream: Option<u64>,
     }
 
     #[derive(Clone, Copy)]
@@ -965,54 +964,49 @@ mod multiseq_cublaslt_nvfp4_cuda {
         Ok(Some(entry))
     }
 
-    fn scratch_lock() -> &'static Mutex<HashMap<usize, SharedScratch>> {
-        static SCRATCH: OnceLock<Mutex<HashMap<usize, SharedScratch>>> = OnceLock::new();
+    /// Minimum fixed scratch row capacity pre-allocated per `(gpu, stream)` so
+    /// growing from `C=4` (`m=32`) to `C=16..32` (`m=128..256`) never reallocates
+    /// buffers baked into captured CUDA graphs.
+    const SCRATCH_MIN_M: usize = 256;
+    /// Minimum fixed scratch K capacity pre-allocated per `(gpu, stream)` covering
+    /// `H=6656`, `Q=12288`, and FFN `down_proj` (`I=19968..24576`) without realloc.
+    const SCRATCH_MIN_K: usize = 24_576;
+
+    fn scratch_lock() -> &'static Mutex<HashMap<(usize, u64), SharedScratch>> {
+        static SCRATCH: OnceLock<Mutex<HashMap<(usize, u64), SharedScratch>>> = OnceLock::new();
         SCRATCH.get_or_init(|| Mutex::new(HashMap::new()))
     }
 
     fn ensure_scratch(
-        guard: &mut HashMap<usize, SharedScratch>,
+        guard: &mut HashMap<(usize, u64), SharedScratch>,
         gpu: &dyn GpuBackend,
         m: usize,
         k: usize,
         stream: u64,
         allow_alloc: bool,
     ) -> Result<Option<(DevicePtr, DevicePtr, DevicePtr)>> {
-        let gpu_id = std::ptr::from_ref(gpu) as *const () as usize;
-        let cap_m = m.div_ceil(128) * 128;
-        let cap_k = k.div_ceil(64) * 64;
-        let needs_realloc = match guard.get(&gpu_id) {
+        let key = (std::ptr::from_ref(gpu) as *const () as usize, stream);
+        let cap_m = m.max(SCRATCH_MIN_M).div_ceil(128) * 128;
+        let cap_k = k.max(SCRATCH_MIN_K).div_ceil(64) * 64;
+        let needs_realloc = match guard.get(&key) {
             Some(existing) => existing.cap_m < cap_m || existing.cap_k < cap_k,
             None => true,
         };
-        if let Some(existing) = guard.get_mut(&gpu_id)
-            && let Some(prev_stream) = existing.bound_stream
-            && prev_stream != stream
-        {
-            if !allow_alloc {
-                return Ok(None);
-            }
-            gpu.synchronize(prev_stream)?;
-            existing.bound_stream = Some(stream);
-        }
         if needs_realloc {
             if !allow_alloc {
                 return Ok(None);
             }
-            let target_m = match guard.get(&gpu_id) {
+            let target_m = match guard.get(&key) {
                 Some(existing) => existing.cap_m.max(cap_m),
                 None => cap_m,
             };
-            let target_k = match guard.get(&gpu_id) {
+            let target_k = match guard.get(&key) {
                 Some(existing) => existing.cap_k.max(cap_k),
                 None => cap_k,
             };
-            if let Some(prev) = guard.remove(&gpu_id) {
-                gpu.synchronize_device()?;
-                let _ = gpu.free(prev.a_packed);
-                let _ = gpu.free(prev.a_scale);
-                let _ = gpu.free(prev.dynamic_scalars);
-            }
+            // Intentionally retain any superseded block rather than freeing it:
+            // previously captured CUDA graphs on this stream may hold its address.
+            let _ = guard.remove(&key);
             let packed_bytes = target_m * (target_k / 2);
             let scale_bytes =
                 block_scale_padded_bytes(target_m as u32, target_k as u32, NVFP4_BLOCK_SIZE);
@@ -1035,20 +1029,19 @@ mod multiseq_cublaslt_nvfp4_cuda {
                 }
             };
             guard.insert(
-                gpu_id,
+                key,
                 SharedScratch {
                     a_packed,
                     a_scale,
                     dynamic_scalars,
                     cap_m: target_m,
                     cap_k: target_k,
-                    bound_stream: Some(stream),
                 },
             );
             return Ok(Some((a_packed, a_scale, dynamic_scalars)));
         }
         let s = guard
-            .get(&gpu_id)
+            .get(&key)
             .ok_or_else(|| anyhow::anyhow!("multi-seq NVFP4 scratch missing"))?;
         Ok(Some((s.a_packed, s.a_scale, s.dynamic_scalars)))
     }
@@ -1368,6 +1361,113 @@ mod multiseq_cublaslt_nvfp4_cuda {
         });
         Ok(true)
     }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared-quantization NVFP4 projection pair dispatcher"
+    )]
+    pub(super) fn try_pair(
+        gpu: &dyn GpuBackend,
+        act_bf16: DevicePtr,
+        w0: &QuantizedWeight,
+        out0: DevicePtr,
+        w1: &QuantizedWeight,
+        out1: DevicePtr,
+        m: u32,
+        n: u32,
+        k: u32,
+        graph_capture: bool,
+        label: &'static str,
+        stream: u64,
+    ) -> Result<bool> {
+        if !super::multiseq_cublaslt_nvfp4_enabled(gpu.compute_capability())
+            || !shape_ok(m, n, k, n)
+            || !weight_ready(w0)
+            || !weight_ready(w1)
+        {
+            return Ok(false);
+        }
+        let ks = resolve_kernels(gpu);
+        let (Some(c0), Some(c1)) = (
+            cached_weight_scale(gpu, w0, n, k, !graph_capture)?,
+            cached_weight_scale(gpu, w1, n, k, !graph_capture)?,
+        ) else {
+            return Ok(false);
+        };
+        let shared_static_scale = match (c0.input_scale, c1.input_scale) {
+            (Some(s0), Some(s1)) if ks.quant_static.0 != 0 => Some(s0.max(s1)),
+            _ => None,
+        };
+        let can_dynamic = ks.absmax.0 != 0 && ks.from_absmax.0 != 0 && ks.combined_alpha.0 != 0;
+        if shared_static_scale.is_none() && !can_dynamic {
+            return Ok(false);
+        }
+        let mut scratch_guard = scratch_lock()
+            .lock()
+            .map_err(|_| anyhow::anyhow!("multi-seq NVFP4 scratch lock poisoned"))?;
+        let Some((a_packed, a_scale, dynamic_scalars)) = ensure_scratch(
+            &mut scratch_guard,
+            gpu,
+            m as usize,
+            k as usize,
+            stream,
+            !graph_capture,
+        )?
+        else {
+            return Ok(false);
+        };
+        let input_scale = quantize_act_zero_sync(
+            gpu,
+            ks,
+            act_bf16,
+            a_packed,
+            a_scale,
+            dynamic_scalars,
+            m,
+            k,
+            shared_static_scale,
+            stream,
+        )?;
+        for (slot_idx, (weight, scales_128x4, out_ptr)) in
+            [(w0, c0.scales_128x4, out0), (w1, c1.scales_128x4, out1)]
+                .into_iter()
+                .enumerate()
+        {
+            let scalars = resolve_scalars(
+                gpu,
+                ks.combined_alpha,
+                input_scale,
+                weight.weight_scale_2,
+                slot_idx,
+                stream,
+            )?;
+            nvfp4_gemm_block_scaled(
+                a_packed.0,
+                a_scale.0,
+                weight.weight.0,
+                scales_128x4.0,
+                out_ptr.0,
+                m,
+                n,
+                k,
+                n,
+                scalars,
+                stream,
+            )?;
+        }
+        static LOGGED_PAIR: std::sync::Once = std::sync::Once::new();
+        LOGGED_PAIR.call_once(|| {
+            tracing::info!(
+                label,
+                m,
+                n,
+                k,
+                static_scale = shared_static_scale.is_some(),
+                "ENGAGED multi-seq cuBLASLt NVFP4 shared-quant projection pair"
+            );
+        });
+        Ok(true)
+    }
 }
 
 /// Route a multi-seq NVFP4 projection (`ssm_qkvz`, `ssm_out_proj`, `attn_o_proj`,
@@ -1421,6 +1521,64 @@ pub fn try_cublaslt_nvfp4_multiseq_single(
             n,
             k,
             ldc,
+            graph_capture,
+            label,
+            stream,
+        );
+        Ok(false)
+    }
+}
+
+/// Route a shared-activation pair of equal-width NVFP4 projections
+/// (`[k_proj, v_proj]` or `[gate_proj, up_proj]`) through cuBLASLt native
+/// block-scaled NVFP4 (`VEC16_UE4M3`) with ONE activation quantization pass.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared-quantization NVFP4 projection pair dispatcher"
+)]
+pub fn try_cublaslt_nvfp4_multiseq_pair(
+    gpu: &dyn GpuBackend,
+    act_bf16: DevicePtr,
+    w0: &QuantizedWeight,
+    out0: DevicePtr,
+    w1: &QuantizedWeight,
+    out1: DevicePtr,
+    m: u32,
+    n: u32,
+    k: u32,
+    graph_capture: bool,
+    label: &'static str,
+    stream: u64,
+) -> Result<bool> {
+    #[cfg(feature = "cuda")]
+    {
+        multiseq_cublaslt_nvfp4_cuda::try_pair(
+            gpu,
+            act_bf16,
+            w0,
+            out0,
+            w1,
+            out1,
+            m,
+            n,
+            k,
+            graph_capture,
+            label,
+            stream,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            gpu,
+            act_bf16,
+            w0,
+            out0,
+            w1,
+            out1,
+            m,
+            n,
+            k,
             graph_capture,
             label,
             stream,
