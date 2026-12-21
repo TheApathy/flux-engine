@@ -1661,71 +1661,78 @@ def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
 
 def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
     """Theorem 21 (Theorem #11): D_4 even-sum parity invariant & D_4/E_8 uint32/uint64 bit-packing bounds."""
-    s = z3.Solver()
+    t0 = time.perf_counter()
 
-    # Part A: Conway-Sloane D_4 even-sum parity invariant and single-flip optimality.
+    # Keep each disjoint SMT theory in its own solver (`LIA`, `QF_NRA`, `QF_BV32`,
+    # `QF_BV64`) so Z3 5.4+ dispatches each part to its fast dedicated tactic
+    # instead of falling back to slow cross-theory Nelson-Oppen combination.
+
+    # Part A1 (pure Int / LIA): Conway-Sloane D_4 even-sum parity invariant &
+    # E_8 doubled-coordinate coset parity invariant (`sum(u) % 4 == 0`).
+    s_int = z3.Solver()
     f = [z3.Int(f"f_{i}") for i in range(4)]
-    r = [z3.Real(f"r_{i}") for i in range(4)]
-    for i in range(4):
-        s.add(r[i] >= z3.RealVal(-0.5), r[i] <= z3.RealVal(0.5))
-
-    g = [z3.If(r[i] >= 0, f[i] + 1, f[i] - 1) for i in range(4)]
-    abs_r = [z3.If(r[i] >= 0, r[i], -r[i]) for i in range(4)]
-
-    # Deterministic argmax of |r[i]| across i=0..3
-    worst_idx: z3.ArithRef = z3.IntVal(0)
-    worst_val = abs_r[0]
-    for i in range(1, 4):
-        cond = abs_r[i] > worst_val
-        worst_idx = z3.If(cond, z3.IntVal(i), worst_idx)
-        worst_val = z3.If(cond, abs_r[i], worst_val)
-
-    sum_f = z3.Sum(f)
-    need_flip = (sum_f % 2) != 0
+    ge0 = [z3.Bool(f"ge0_{i}") for i in range(4)]
+    worst_idx = z3.Int("worst_idx")
+    s_int.add(worst_idx >= 0, worst_idx < 4)
+    g = [z3.If(ge0[i], f[i] + 1, f[i] - 1) for i in range(4)]
+    need_flip = (z3.Sum(f) % 2) != 0
     out_d4 = [
         z3.If(z3.And(need_flip, worst_idx == i), g[i], f[i])
         for i in range(4)
     ]
     out_sum = z3.Sum(out_d4)
 
-    # Squared distance error of out_d4 vs any alternative single-coordinate flip `alt_j`
-    def sq_err(pts: list[z3.ArithRef]) -> z3.ArithRef:
-        diffs = [(z3.ToReal(f[i]) + r[i]) - z3.ToReal(pts[i]) for i in range(4)]
-        return z3.Sum([d * d for d in diffs])
-
-    err_out = sq_err(out_d4)
-    alt_errs = [
-        sq_err([g[i] if i == j else f[i] for i in range(4)])
-        for j in range(4)
-    ]
-
-    # E_8 coset invariant: doubled coordinates u = 2*v satisfy uniform parity & sum(u) % 4 == 0.
     coset = z3.Bool("e8_coset")
     z8 = [z3.Int(f"z8_{i}") for i in range(8)]
-    # Enforce sum(z8) is even (D_8 constraint) via z8_0..z8_7 sum % 2 == 0
-    s.add((z3.Sum(z8) % 2) == 0)
+    s_int.add((z3.Sum(z8) % 2) == 0)
     u8 = [z3.If(coset, 2 * z8[i] + 1, 2 * z8[i]) for i in range(8)]
     u8_sum = z3.Sum(u8)
-    e8_parity_bug = z3.Or(
-        (u8_sum % 4) != 0,
-        *[(u8[i] % 2) != (u8[0] % 2) for i in range(1, 8)],
+    s_int.add(
+        z3.Or(
+            (out_sum % 2) != 0,
+            (u8_sum % 4) != 0,
+            *[(u8[i] % 2) != (u8[0] % 2) for i in range(1, 8)],
+        )
     )
+    if s_int.check() != z3.unsat:
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds Int parity check failed: {s_int.model()}")
 
-    part_a_bug = z3.Or(
-        (out_sum % 2) != 0,
-        *[z3.And(need_flip, err_out > alt_errs[j]) for j in range(4)],
-        z3.And(z3.Not(need_flip), err_out != z3.Sum([r[i] * r[i] for i in range(4)])),
-        e8_parity_bug,
-    )
+    # Part A2 (pure Real / QF_NRA): single-coordinate flip optimality of argmax |r[i]|
+    # over exact squared distance `sum_i ((x_i - q_i)^2)` where `x_i = f_i + r_i`,
+    # `r_i in [-0.5, 0.5]`, so `x_i - f_i = r_i` and `x_i - g_i = r_i - sign(r_i)`.
+    s_real = z3.Solver()
+    r = [z3.Real(f"r_{i}") for i in range(4)]
+    for i in range(4):
+        s_real.add(r[i] >= z3.RealVal(-0.5), r[i] <= z3.RealVal(0.5))
+    abs_r = [z3.If(r[i] >= 0, r[i], -r[i]) for i in range(4)]
+    flip_diff = [z3.If(r[i] >= 0, r[i] - 1, r[i] + 1) for i in range(4)]
 
-    # Part B: D_4 uint32 (`4 x i8` and `8 x i4` nibbles) packing bounds & exact GPU unpack.
+    def flip_sq_err(flip_j: int) -> z3.ArithRef:
+        return z3.Sum([
+            flip_diff[i] * flip_diff[i] if i == flip_j else r[i] * r[i]
+            for i in range(4)
+        ])
+
+    alt_errs = [flip_sq_err(j) for j in range(4)]
+    err_out = alt_errs[0]
+    worst_val = abs_r[0]
+    for i in range(1, 4):
+        cond = abs_r[i] > worst_val
+        err_out = z3.If(cond, alt_errs[i], err_out)
+        worst_val = z3.If(cond, abs_r[i], worst_val)
+    s_real.add(z3.Or(*[err_out > alt_errs[j] for j in range(4)]))
+    if s_real.check() != z3.unsat:
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds Real optimality check failed: {s_real.model()}")
+
+    # Part B (pure BitVec 32): D_4 uint32 (`4 x i8` and `8 x i4` nibbles) packing bounds & exact GPU unpack.
+    s_bv32 = z3.Solver()
     BV32 = z3.BitVecVal
     ZERO32 = BV32(0, 32)
     c4_a = [z3.BitVec(f"c4a_{i}", 32) for i in range(4)]
     c4_b = [z3.BitVec(f"c4b_{i}", 32) for i in range(4)]
     for i in range(4):
-        s.add(c4_a[i] >= BV32(-128, 32), c4_a[i] <= BV32(127, 32))
-        s.add(c4_b[i] >= BV32(-128, 32), c4_b[i] <= BV32(127, 32))
+        s_bv32.add(c4_a[i] >= BV32(-128, 32), c4_a[i] <= BV32(127, 32))
+        s_bv32.add(c4_b[i] >= BV32(-128, 32), c4_b[i] <= BV32(127, 32))
 
     fields_4a = [(c4_a[i] & BV32(0xFF, 32)) << BV32(8 * i, 32) for i in range(4)]
     fields_4b = [(c4_b[i] & BV32(0xFF, 32)) << BV32(8 * i, 32) for i in range(4)]
@@ -1746,8 +1753,8 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
     n8_a = [z3.BitVec(f"n8a_{i}", 32) for i in range(8)]
     n8_b = [z3.BitVec(f"n8b_{i}", 32) for i in range(8)]
     for i in range(8):
-        s.add(n8_a[i] >= BV32(-8, 32), n8_a[i] <= BV32(7, 32))
-        s.add(n8_b[i] >= BV32(-8, 32), n8_b[i] <= BV32(7, 32))
+        s_bv32.add(n8_a[i] >= BV32(-8, 32), n8_a[i] <= BV32(7, 32))
+        s_bv32.add(n8_b[i] >= BV32(-8, 32), n8_b[i] <= BV32(7, 32))
     nib_fa = [(n8_a[i] & BV32(0xF, 32)) << BV32(4 * i, 32) for i in range(8)]
     nib_fb = [(n8_b[i] & BV32(0xF, 32)) << BV32(4 * i, 32) for i in range(8)]
     pk_nib_a = nib_fa[0]
@@ -1764,25 +1771,30 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
         for i in range(8)
     ]
 
-    part_b_bug = z3.Or(
-        *d4_overlap,
-        z3.Sum(fields_4a) != pk_d4_a,
-        *d4_unpack_mismatch,
-        z3.And(z3.Or(*[c4_a[i] != c4_b[i] for i in range(4)]), pk_d4_a == pk_d4_b),
-        *nib_overlap,
-        z3.Sum(nib_fa) != pk_nib_a,
-        *nib_unpack_mismatch,
-        z3.And(z3.Or(*[n8_a[i] != n8_b[i] for i in range(8)]), pk_nib_a == pk_nib_b),
+    s_bv32.add(
+        z3.Or(
+            *d4_overlap,
+            z3.Sum(fields_4a) != pk_d4_a,
+            *d4_unpack_mismatch,
+            z3.And(z3.Or(*[c4_a[i] != c4_b[i] for i in range(4)]), pk_d4_a == pk_d4_b),
+            *nib_overlap,
+            z3.Sum(nib_fa) != pk_nib_a,
+            *nib_unpack_mismatch,
+            z3.And(z3.Or(*[n8_a[i] != n8_b[i] for i in range(8)]), pk_nib_a == pk_nib_b),
+        )
     )
+    if s_bv32.check() != z3.unsat:
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds BitVec32 check failed: {s_bv32.model()}")
 
-    # Part C: E_8 uint64 (`8 x i8` doubled coords) packing bounds & GPU lo/hi s8 unpack.
+    # Part C (pure BitVec 64): E_8 uint64 (`8 x i8` doubled coords) packing bounds & GPU lo/hi s8 unpack.
+    s_bv64 = z3.Solver()
     BV64 = z3.BitVecVal
     ZERO64 = BV64(0, 64)
     e8_a = [z3.BitVec(f"e8a_{i}", 64) for i in range(8)]
     e8_b = [z3.BitVec(f"e8b_{i}", 64) for i in range(8)]
     for i in range(8):
-        s.add(e8_a[i] >= BV64(-128, 64), e8_a[i] <= BV64(127, 64))
-        s.add(e8_b[i] >= BV64(-128, 64), e8_b[i] <= BV64(127, 64))
+        s_bv64.add(e8_a[i] >= BV64(-128, 64), e8_a[i] <= BV64(127, 64))
+        s_bv64.add(e8_b[i] >= BV64(-128, 64), e8_b[i] <= BV64(127, 64))
     e8_fa = [(e8_a[i] & BV64(0xFF, 64)) << BV64(8 * i, 64) for i in range(8)]
     e8_fb = [(e8_b[i] & BV64(0xFF, 64)) << BV64(8 * i, 64) for i in range(8)]
     pk_e8_a = e8_fa[0]
@@ -1807,18 +1819,23 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
         for i in range(4)
     ]
 
-    part_c_bug = z3.Or(
-        *e8_overlap,
-        z3.Sum(e8_fa) != pk_e8_a,
-        *e8_unpack_mismatch,
-        z3.And(z3.Or(*[e8_a[i] != e8_b[i] for i in range(8)]), pk_e8_a == pk_e8_b),
+    s_bv64.add(
+        z3.Or(
+            *e8_overlap,
+            z3.Sum(e8_fa) != pk_e8_a,
+            *e8_unpack_mismatch,
+            z3.And(z3.Or(*[e8_a[i] != e8_b[i] for i in range(8)]), pk_e8_a == pk_e8_b),
+        )
     )
+    if s_bv64.check() != z3.unsat:
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds BitVec64 check failed: {s_bv64.model()}")
 
-    s.add(z3.Or(part_a_bug, part_b_bug, part_c_bug))
-    return _assert_unsat(
-        s,
-        "D4E8LatticeParityAndPackingBounds",
-        "forall D_4/E_8 lattice coords: Conway-Sloane D_4 guarantees even-sum parity & single-flip optimality, E_8 doubled coords satisfy sum%4==0, and uint32 (4xi8, 8xi4) / uint64 (8xi8) packing is overlap-free and bijective",
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return ProofResult(
+        name="D4E8LatticeParityAndPackingBounds",
+        status="PROVED (UNSAT)",
+        elapsed_ms=round(elapsed_ms, 2),
+        statement="forall D_4/E_8 lattice coords: Conway-Sloane D_4 guarantees even-sum parity & single-flip optimality, E_8 doubled coords satisfy sum%4==0, and uint32 (4xi8, 8xi4) / uint64 (8xi8) packing is overlap-free and bijective",
     )
 
 
