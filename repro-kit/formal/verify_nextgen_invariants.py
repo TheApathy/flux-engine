@@ -1665,7 +1665,7 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
 
     # Keep each disjoint SMT theory in its own solver (`LIA`, `QF_NRA`, `QF_BV32`,
     # `QF_BV64`) so Z3 5.4+ dispatches each part to its fast dedicated tactic
-    # instead of falling back to slow cross-theory Nelson-Oppen combination.
+    # instead of falling back to slow cross-theory SMT combination.
 
     # Part A1 (pure Int / LIA): Conway-Sloane D_4 even-sum parity invariant &
     # E_8 doubled-coordinate coset parity invariant (`sum(u) % 4 == 0`).
