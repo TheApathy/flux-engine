@@ -4,7 +4,7 @@
 Sink-Debiased Global Lagrangian Per-Expert + Per-Matrix Water-Filling Allocator
 for `QTIP-APEX-V3` (`0%` pruning, `384/384` experts, `B in {1..7}`, `QTIPA002`).
 
-Fixes ALL 3 V2 allocation defects proven by Agent 1 & Agent 2:
+Fixes three V2 allocation defects:
   1. Single true global Lagrangian optimization across ALL 40 layers (no 6-layer splice
      hack — eliminates starvation in L10, L17, L18, L20, L27-30 and boundary L37-39).
   2. Sink-debiased per-expert importance: prefers BOS-excluded winsorized `h_energy`
@@ -415,11 +415,12 @@ def main() -> None:
     )
     ap.add_argument("--target-gib", type=float, default=82.0)
     work_dir = Path(os.environ.get("QTIP_APEX_WORK_DIR", "/tmp/dsv41_apex"))
+    lab_dir = Path(os.environ.get("QTIP_APEX_LAB_DIR", "/tmp/dsv41_formal_kl_lab"))
     model_root = Path(os.environ.get("FLUX_MODELS_ROOT", "./models"))
     ap.add_argument("--hessian-dir", type=Path, default=work_dir / "hessians")
     ap.add_argument("--expert-stats", type=Path, default=None, help="Override path to expert_stats.json")
-    ap.add_argument("--sensitivity", type=Path, default=Path("/tmp/dsv41_formal_kl_lab/sensitivity_40L.json"))
-    ap.add_argument("--sage-analysis", type=Path, default=work_dir / "sage_recipe_analysis.json")
+    ap.add_argument("--sensitivity", type=Path, default=lab_dir / "sensitivity_40L.json")
+    ap.add_argument("--sage-analysis", type=Path, default=None, help="Optional 40-layer profile JSON (defaults to uniform tail-ref-bpw if omitted)")
     ap.add_argument("--model-dir", type=Path, default=model_root / "DeepSeek-V4.1-Flash-1214-FP8")
     ap.add_argument("--gate-json", type=Path, default=None, help="Optional v3_l16_gate_results.json to load D_emp(B)")
     ap.add_argument("--out-json", "--out", dest="out_json", type=Path, default=work_dir / "apex_v3_allocation_82g.json")
@@ -447,7 +448,11 @@ def main() -> None:
 
     hits, rw2, h_energy, layer_x_energy, bos_excluded = load_expert_stats(stats_path)
     s_l = load_sensitivity(args.sensitivity)
-    sage_bpw = load_sage_profile(args.sage_analysis)
+    sage_path = args.sage_analysis or (work_dir / "sage_recipe_analysis.json")
+    if sage_path.is_file():
+        sage_bpw = load_sage_profile(sage_path)
+    else:
+        sage_bpw = np.full(NUM_LAYERS, args.tail_ref_bpw, dtype=np.float64)
     biases = load_router_biases(args.model_dir)
 
     imp, h_win = compute_sink_debiased_importance(

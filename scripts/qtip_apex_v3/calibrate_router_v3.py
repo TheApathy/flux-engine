@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """
 QTIP-APEX-V3 Teacher-Forced Router Alignment (`calibrate_router_v3.py`)
-— Agent 2 Breakthrough #2 (0 extra bytes VRAM, 0.000 ms decode latency!).
+— 0 extra bytes VRAM, 0.000 ms decode latency overhead.
 
 Given:
   - Teacher router pre-activations `router_u_layer_XX.f16` (from K384-V2 or teacher,
@@ -399,7 +399,11 @@ def parse_layers_arg(spec: str | None) -> list[int]:
             out.extend(range(int(a), int(b) + 1))
         else:
             out.append(int(part))
-    return sorted(set(out))
+    layers = sorted(set(out))
+    for l in layers:
+        if not (0 <= l < NUM_LAYERS):
+            raise ValueError(f"Layer index {l} out of range 0..{NUM_LAYERS - 1}")
+    return layers
 
 
 def main() -> None:

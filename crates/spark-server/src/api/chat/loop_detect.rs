@@ -8,25 +8,29 @@
 // returned via `LoopDetectOut` so the orchestrator can wire them
 // into the downstream sampling-bias logic.
 
-use crate::openai::ChatCompletionRequest;
+use crate::openai::{ChatCompletionRequest, IncomingMessage};
 
 use super::msg_entry::MsgEntry;
 
 /// Default-on cross-turn tool-loop circuit breaker (`FLUX_TOOL_LOOP_GUARD` /
 /// `ATLAS_TOOL_LOOP_GUARD`, default `true`). Breaks runaway consecutive
-/// (`>= 4` turns) and alternating (`A-B-A-B-A`, `A-B-C-A-B-C-A`) tool-call
+/// (`>= 4` turns) and alternating (`A-B-A-B-A`, `A-B-C-A-B-C-A`) exact tool-call
 /// loops even when full `FLUX_AGENT_GUARDS` are disabled (issue #42).
 /// Set `0`, `off`, or `false` to opt out.
 pub(crate) fn tool_loop_guard_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| {
-        tool_loop_guard_from_env(
-            ["FLUX_TOOL_LOOP_GUARD", "ATLAS_TOOL_LOOP_GUARD"]
-                .into_iter()
-                .find_map(|k| std::env::var(k).ok())
-                .as_deref(),
-        )
+        let flux = std::env::var("FLUX_TOOL_LOOP_GUARD").ok();
+        let atlas = std::env::var("ATLAS_TOOL_LOOP_GUARD").ok();
+        tool_loop_guard_from_env_vars(flux.as_deref(), atlas.as_deref())
     })
+}
+
+fn tool_loop_guard_from_env_vars(flux: Option<&str>, atlas: Option<&str>) -> bool {
+    let raw = [flux, atlas]
+        .into_iter()
+        .find_map(|opt| opt.filter(|v| !v.trim().is_empty()));
+    tool_loop_guard_from_env(raw)
 }
 
 fn tool_loop_guard_from_env(raw: Option<&str>) -> bool {
@@ -42,11 +46,51 @@ struct LoopGuardPolicy {
     tool_loop_guard: bool,
 }
 
-fn recent_loop_tool_names(req: &ChatCompletionRequest, period: usize) -> String {
+fn is_tool_response_message(role: &str, content: &str) -> bool {
+    role == "tool" || (role == "user" && content.trim_start().starts_with("<tool_response>"))
+}
+
+fn is_real_user_message(role: &str, content: &str) -> bool {
+    role == "user" && !content.trim_start().starts_with("<tool_response>")
+}
+
+fn active_turn_start_entries(messages: &[MsgEntry]) -> usize {
+    messages
+        .iter()
+        .rposition(|m| is_real_user_message(&m.role, &m.content))
+        .map_or(0, |idx| idx + 1)
+}
+
+fn build_assistant_signatures(
+    messages: &[IncomingMessage],
+) -> Vec<crate::loop_detector::Signature> {
+    messages
+        .iter()
+        .rev()
+        .filter(|m| m.role == "assistant")
+        .filter(|m| {
+            let has_tools = m.tool_calls.as_deref().is_some_and(|c| !c.is_empty());
+            has_tools || !m.content.text.trim().is_empty()
+        })
+        .take(10)
+        .map(|m| {
+            let calls: Vec<(&str, &str)> = m
+                .tool_calls
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(|tc| (tc.function.name.as_str(), tc.function.arguments.as_str()))
+                .collect();
+            crate::loop_detector::Signature::build(&m.content.text, calls)
+        })
+        .collect()
+}
+
+fn recent_loop_tool_names(active_messages: &[IncomingMessage], period: usize) -> String {
     let mut names: Vec<&str> = Vec::new();
     let mut turns_seen = 0usize;
     let max_turns = period.max(1);
-    for m in req.messages.iter().rev() {
+    for m in active_messages.iter().rev() {
         if m.role != "assistant" {
             continue;
         }
@@ -71,17 +115,21 @@ fn recent_loop_tool_names(req: &ChatCompletionRequest, period: usize) -> String 
     }
 }
 
+/// Append a loop notice strictly within the active turn (after the last
+/// non-`<tool_response>` user message), preferring the latest tool response
+/// and never mutating an `assistant` prefill message.
 fn append_to_last_tool_or_tail(messages: &mut [MsgEntry], note: &str) -> bool {
-    let idx = messages
-        .iter()
-        .rposition(|m| m.role == "tool")
-        .or_else(|| (!messages.is_empty()).then_some(messages.len() - 1));
-    if let Some(i) = idx {
-        messages[i].content.push_str(note);
-        true
-    } else {
-        false
+    let start = active_turn_start_entries(messages);
+    let active = &mut messages[start..];
+    if active.last().is_none_or(|m| m.role == "assistant") {
+        return false;
     }
+    let idx = active
+        .iter()
+        .rposition(|m| is_tool_response_message(&m.role, &m.content))
+        .unwrap_or(active.len() - 1);
+    active[idx].content.push_str(note);
+    true
 }
 
 pub(super) struct LoopDetectOut {
@@ -132,23 +180,23 @@ fn check_loops_with_policy(
         };
     }
 
-    let signatures: Vec<crate::loop_detector::Signature> = req
+    let active_req_start = req
         .messages
         .iter()
-        .rev()
-        .filter(|m| m.role == "assistant")
-        .map(|m| {
-            let calls: Vec<(&str, &str)> = m
-                .tool_calls
-                .as_deref()
-                .unwrap_or(&[])
-                .iter()
-                .map(|tc| (tc.function.name.as_str(), tc.function.arguments.as_str()))
-                .collect();
-            crate::loop_detector::Signature::build(&m.content.text, calls)
-        })
-        .take(10)
-        .collect();
+        .rposition(|m| is_real_user_message(&m.role, &m.content.text))
+        .map_or(0, |idx| idx + 1);
+    let active_req_messages = &req.messages[active_req_start..];
+    let tail_is_tool_result = req
+        .messages
+        .last()
+        .is_some_and(|m| is_tool_response_message(&m.role, &m.content.text));
+
+    let agent_guards = policy.agent_guards;
+    let signatures = if agent_guards {
+        build_assistant_signatures(&req.messages)
+    } else {
+        build_assistant_signatures(active_req_messages)
+    };
     let verdict = crate::loop_detector::detect(&signatures);
 
     // Spinning detection — independent signal: if the model has
@@ -173,14 +221,13 @@ fn check_loops_with_policy(
     }
     let spinning = recent_short >= 5;
 
-    let agent_guards = policy.agent_guards;
-
     match &verdict {
         crate::loop_detector::LoopState::Suppress {
             score,
             run_length,
             channel,
             period,
+            exact_tools_match: _,
         } => {
             if agent_guards {
                 tracing::warn!(
@@ -241,26 +288,29 @@ fn check_loops_with_policy(
 
     // Default-on severe tool-loop circuit breaker (issue #42):
     // When full `FLUX_AGENT_GUARDS` is off, stay completely passive for normal
-    // 1–3 turn retries, then escalate in two stages on severe `Tools`/`Combined`
-    // Suppress loops (consecutive >= 4 turns, A-B-A-B >= 5 turns, A-B-C >= 7):
+    // 1–3 turn retries and for all fuzzy `Tools`/`Combined` Jaccard matches
+    // (legitimate paginated reads, multi-file edits, TDD cycles). Escalate in
+    // two stages ONLY on active-turn exact canonical tool-call loops whose
+    // request tail is a tool result (`period = 1` >= 4, `period = 2` >= 5,
+    // `period = 3` >= 7):
     //   Stage 1 (`warn_at`): attach an actionable warning onto the last `tool`
     //     result so the model can pivot to a different tool/source or answer.
     //   Stage 2 (`>= warn_at + 1`): attach a stronger warning AND hard-mask
     //     `<tool_call>` for one turn to break the self-reinforcing attractor.
     if !agent_guards
         && policy.tool_loop_guard
+        && tail_is_tool_result
         && let crate::loop_detector::LoopState::Suppress {
             score,
             run_length,
-            channel:
-                channel @ (crate::loop_detector::SimilarityChannel::Tools
-                | crate::loop_detector::SimilarityChannel::Combined),
+            channel: crate::loop_detector::SimilarityChannel::Tools,
             period,
+            exact_tools_match: true,
         } = &verdict
     {
         let warn_at = if *period == 1 { 4 } else { 2 * *period + 1 };
         if *run_length >= warn_at {
-            let tool_label = recent_loop_tool_names(req, *period);
+            let tool_label = recent_loop_tool_names(active_req_messages, *period);
             let escalate_suppress = *run_length > warn_at;
             let note = if escalate_suppress {
                 format!(
@@ -286,7 +336,7 @@ fn check_loops_with_policy(
                     score = *score,
                     run_length = *run_length,
                     period = *period,
-                    channel = channel.name(),
+                    channel = crate::loop_detector::SimilarityChannel::Tools.name(),
                     tools = %tool_label,
                     "Tool-loop guard → SUPPRESS: attached escalating tool-result warning and hard-masked <tool_call>"
                 );
@@ -295,7 +345,7 @@ fn check_loops_with_policy(
                     score = *score,
                     run_length = *run_length,
                     period = *period,
-                    channel = channel.name(),
+                    channel = crate::loop_detector::SimilarityChannel::Tools.name(),
                     tools = %tool_label,
                     "Tool-loop guard → WARN: attached actionable warning to last tool result"
                 );

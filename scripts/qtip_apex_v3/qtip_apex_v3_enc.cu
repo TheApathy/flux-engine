@@ -805,7 +805,7 @@ __global__ void qtip_apex_v3_dequant_plane_k(
     int N,
     int K)
 {
-    __shared__ uint32_t s_lut[4096];
+    alignas(16) __shared__ uint32_t s_lut[4096];
     const int tid = threadIdx.x;
     for (int i = tid; i < 1024; i += blockDim.x) {
         reinterpret_cast<uint4*>(s_lut)[i] = reinterpret_cast<const uint4*>(lut4096_h2)[i];
@@ -972,6 +972,7 @@ extern "C" void launch_apex_v3_row(
     int la_pairs,
     int plane_layout)
 {
+    const int clamped_win_blks = (win_blks < 1) ? 1 : ((win_blks > 8) ? 8 : win_blks);
     for (int r0 = 0; r0 < N; r0 += batch_rows) {
         const int nb = ((N - r0) < batch_rows) ? (N - r0) : batch_rows;
         #define DISPATCH_ROW(B) case B: \
@@ -979,7 +980,7 @@ extern "C" void launch_apex_v3_row(
                 (const float*)wr_in, (const float*)init_row_sc, \
                 (const float2*)P_st, (uint8_t*)bt_buf, \
                 (uint8_t*)packed_out, (float*)row_scale, (float*)out_q_unit, \
-                r0, N, K, win_blks, la_pairs, plane_layout); \
+                r0, N, K, clamped_win_blks, la_pairs, plane_layout); \
             break;
         switch (bits) {
             DISPATCH_ROW(1)

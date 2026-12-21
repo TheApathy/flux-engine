@@ -211,8 +211,7 @@ def build_permutation(name: str, pts_kind: str) -> np.ndarray:
             for st in range(4096):
                 b11 = (st >> 11) & 1       # flips antipodal sign (+180 deg -> quad ^= 2)
                 b10 = (st >> 10) & 1       # rotates 90 deg (quad ^= 1)
-                low10 = st & 0x3FF
-                # Mix low10 with top bits so shell varies across transitions too, while
+                # Mix low bits with top bits so shell varies across transitions too, while
                 # bit 9 flips inner/outer radial half (xor 512) and bit 8 flips quarter-shell (xor 256)!
                 b9 = (st >> 9) & 1
                 b8 = (st >> 8) & 1
@@ -275,13 +274,10 @@ def build_permutation(name: str, pts_kind: str) -> np.ndarray:
             for st in range(4096):
                 b11 = (st >> 11) & 1
                 b10 = (st >> 10) & 1
-                low10 = st & 0x3FF
                 # Mix low9 first, preserve b9 as outer/inner shell flip!
                 b9 = (st >> 9) & 1
                 low9 = st & 0x1FF
                 m9 = _bij_mix_n(low9, 9)
-                shell = ((b9 ^ (m9 & 1)) << 9) | m9
-                # Wait: (b9 ^ (m9&1)) is bijective in b9 for fixed m9! Let's make b9 pure half-flip:
                 shell = (b9 << 9) | m9
                 # Rotate quad by m9 to avoid axis alignment while keeping b11=+180, b10=+90!
                 quad = (((b11 << 1) | b10) + (m9 >> 7)) & 3

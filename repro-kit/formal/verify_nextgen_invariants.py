@@ -1690,12 +1690,15 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
     s_int.add(
         z3.Or(
             (out_sum % 2) != 0,
+            z3.And(z3.Not(need_flip), z3.Or(*[out_d4[i] != f[i] for i in range(4)])),
             (u8_sum % 4) != 0,
             *[(u8[i] % 2) != (u8[0] % 2) for i in range(1, 8)],
         )
     )
-    if s_int.check() != z3.unsat:
-        raise AssertionError(f"D4E8LatticeParityAndPackingBounds Int parity check failed: {s_int.model()}")
+    res_int = s_int.check()
+    if res_int != z3.unsat:
+        detail = s_int.model() if res_int == z3.sat else f"status={res_int}"
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds Int parity check failed: {detail}")
 
     # Part A2 (pure Real / QF_NRA): single-coordinate flip optimality of argmax |r[i]|
     # over exact squared distance `sum_i ((x_i - q_i)^2)` where `x_i = f_i + r_i`,
@@ -1721,8 +1724,10 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
         err_out = z3.If(cond, alt_errs[i], err_out)
         worst_val = z3.If(cond, abs_r[i], worst_val)
     s_real.add(z3.Or(*[err_out > alt_errs[j] for j in range(4)]))
-    if s_real.check() != z3.unsat:
-        raise AssertionError(f"D4E8LatticeParityAndPackingBounds Real optimality check failed: {s_real.model()}")
+    res_real = s_real.check()
+    if res_real != z3.unsat:
+        detail = s_real.model() if res_real == z3.sat else f"status={res_real}"
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds Real optimality check failed: {detail}")
 
     # Part B (pure BitVec 32): D_4 uint32 (`4 x i8` and `8 x i4` nibbles) packing bounds & exact GPU unpack.
     s_bv32 = z3.Solver()
@@ -1783,8 +1788,10 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
             z3.And(z3.Or(*[n8_a[i] != n8_b[i] for i in range(8)]), pk_nib_a == pk_nib_b),
         )
     )
-    if s_bv32.check() != z3.unsat:
-        raise AssertionError(f"D4E8LatticeParityAndPackingBounds BitVec32 check failed: {s_bv32.model()}")
+    res_bv32 = s_bv32.check()
+    if res_bv32 != z3.unsat:
+        detail = s_bv32.model() if res_bv32 == z3.sat else f"status={res_bv32}"
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds BitVec32 check failed: {detail}")
 
     # Part C (pure BitVec 64): E_8 uint64 (`8 x i8` doubled coords) packing bounds & GPU lo/hi s8 unpack.
     s_bv64 = z3.Solver()
@@ -1827,8 +1834,10 @@ def prove_d4_e8_lattice_parity_and_packing_bounds() -> ProofResult:
             z3.And(z3.Or(*[e8_a[i] != e8_b[i] for i in range(8)]), pk_e8_a == pk_e8_b),
         )
     )
-    if s_bv64.check() != z3.unsat:
-        raise AssertionError(f"D4E8LatticeParityAndPackingBounds BitVec64 check failed: {s_bv64.model()}")
+    res_bv64 = s_bv64.check()
+    if res_bv64 != z3.unsat:
+        detail = s_bv64.model() if res_bv64 == z3.sat else f"status={res_bv64}"
+        raise AssertionError(f"D4E8LatticeParityAndPackingBounds BitVec64 check failed: {detail}")
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return ProofResult(

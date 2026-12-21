@@ -109,6 +109,10 @@ pub enum LoopState {
         run_length: usize,
         channel: SimilarityChannel,
         period: usize,
+        /// True iff `channel == SimilarityChannel::Tools` and every matched
+        /// pair in the winning run matched via canonical `exact_tools`
+        /// equality rather than fuzzy n-gram Jaccard overlap.
+        exact_tools_match: bool,
     },
 }
 
@@ -120,7 +124,8 @@ pub enum SimilarityChannel {
 }
 
 impl SimilarityChannel {
-    pub fn name(&self) -> &'static str {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Text => "text",
             Self::Tools => "tools",
@@ -141,13 +146,18 @@ pub struct Signature {
     /// 5 tokens) that fall below [`MIN_CHANNEL_TOKENS`] and would otherwise
     /// produce empty shingle sets and be skipped from detection.
     exact_tools: Option<u64>,
+    /// True iff the turn contained either non-whitespace prose or at least one
+    /// tool call. Only truly blank heartbeats (`!has_content`) are skipped by
+    /// [`detect`]; short `< MIN_CHANNEL_TOKENS` prose replies stay in the window
+    /// as loop barriers so a terse reply breaks a prior tool loop immediately.
+    has_content: bool,
 }
 
 impl Signature {
     /// Build a signature from the message's text content and an
-    /// iterator of tool-call (name, json_args) pairs. The arguments
-    /// are treated as opaque strings; the detector does not parse
-    /// them.
+    /// iterator of tool-call `(name, json_args)` pairs. Shingle channels
+    /// tokenise the raw text/tool strings; `exact_tools` canonically parses
+    /// JSON arguments (falling back to canonical string hashing for non-JSON).
     pub fn build<'a, I>(text: &str, tool_calls: I) -> Self
     where
         I: IntoIterator<Item = (&'a str, &'a str)>,
@@ -166,11 +176,21 @@ impl Signature {
 
             hash_canonical_tool_str(name, false, &mut exact_hasher);
             0x1fu8.hash(&mut exact_hasher);
-            hash_canonical_tool_str(args, true, &mut exact_hasher);
+            match serde_json::from_str::<serde_json::Value>(args) {
+                Ok(val) => {
+                    b'J'.hash(&mut exact_hasher);
+                    hash_canonical_json(&val, &mut exact_hasher);
+                }
+                Err(_) => {
+                    b'R'.hash(&mut exact_hasher);
+                    hash_canonical_tool_str(args, true, &mut exact_hasher);
+                }
+            }
             0x1eu8.hash(&mut exact_hasher);
             tool_count += 1;
         }
         let exact_tools = (tool_count > 0).then(|| exact_hasher.finish());
+        let has_content = tool_count > 0 || !text.trim().is_empty();
         let tool_tokens = tokenise(&tool_string);
 
         let text = if text_tokens.len() >= MIN_CHANNEL_TOKENS {
@@ -198,17 +218,26 @@ impl Signature {
             tools,
             combined,
             exact_tools,
+            has_content,
         }
     }
 
-    /// True iff every channel is empty — the message contributed
-    /// nothing measurable. Used to skip from the recent window so
-    /// pure noise (heart-beats, pings) doesn't dilute the run.
+    /// True iff every similarity channel is empty (no shingles above
+    /// [`MIN_CHANNEL_TOKENS`] and no tool calls).
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
             && self.tools.is_empty()
             && self.combined.is_empty()
             && self.exact_tools.is_none()
+    }
+
+    /// True iff the message had neither non-whitespace text nor any tool calls
+    /// (a truly blank heartbeat). [`detect`] skips only blank signatures so
+    /// short `< MIN_CHANNEL_TOKENS` prose replies still break prior tool loops.
+    #[must_use]
+    pub fn is_blank(&self) -> bool {
+        !self.has_content
     }
 }
 
@@ -216,6 +245,7 @@ impl Signature {
 #[derive(Debug, Clone, Copy)]
 struct LoopCandidate {
     is_suppress: bool,
+    exact_tools_match: bool,
     turns: usize,
     period: usize,
     score: f64,
@@ -224,73 +254,66 @@ struct LoopCandidate {
 
 impl LoopCandidate {
     fn beats(&self, other: &Self) -> bool {
-        (self.is_suppress, self.turns, std::cmp::Reverse(self.period))
-            .cmp(&(
-                other.is_suppress,
-                other.turns,
-                std::cmp::Reverse(other.period),
-            ))
-            .is_gt()
-            || ((self.is_suppress, self.turns, std::cmp::Reverse(self.period))
-                == (
-                    other.is_suppress,
-                    other.turns,
-                    std::cmp::Reverse(other.period),
-                )
-                && self.score > other.score)
+        let rank = |c: &Self| {
+            (
+                c.is_suppress,
+                c.exact_tools_match,
+                c.turns,
+                std::cmp::Reverse(c.period),
+            )
+        };
+        match rank(self).cmp(&rank(other)) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => self.score > other.score,
+        }
     }
 }
 
-fn channel_similarity(ch: SimilarityChannel, a: &Signature, b: &Signature) -> f64 {
+#[derive(Debug, Clone, Copy)]
+struct PairSim {
+    score: f64,
+    exact_tools: bool,
+}
+
+fn channel_similarity(ch: SimilarityChannel, a: &Signature, b: &Signature) -> PairSim {
     match ch {
-        SimilarityChannel::Text => jaccard(&a.text, &b.text),
+        SimilarityChannel::Text => PairSim {
+            score: jaccard(&a.text, &b.text),
+            exact_tools: false,
+        },
         SimilarityChannel::Tools => {
             if a.exact_tools.is_some() && a.exact_tools == b.exact_tools {
-                1.0
+                PairSim {
+                    score: 1.0,
+                    exact_tools: true,
+                }
             } else {
-                jaccard(&a.tools, &b.tools)
+                PairSim {
+                    score: jaccard(&a.tools, &b.tools),
+                    exact_tools: false,
+                }
             }
         }
-        SimilarityChannel::Combined => jaccard(&a.combined, &b.combined),
+        SimilarityChannel::Combined => PairSim {
+            score: jaccard(&a.combined, &b.combined),
+            exact_tools: false,
+        },
     }
 }
 
-fn evaluate_period(
-    recent: &[&Signature],
-    ch: SimilarityChannel,
+fn qualify_run(
+    pair_run: usize,
+    high_pairs: usize,
+    max_score: f64,
     period: usize,
+    ch: SimilarityChannel,
+    exact_tools_match: bool,
 ) -> Option<LoopCandidate> {
-    if recent.len() <= period {
-        return None;
-    }
-    let sims: Vec<f64> = (0..recent.len() - period)
-        .map(|i| channel_similarity(ch, recent[i], recent[i + period]))
-        .collect();
-
-    // Leading run of pairs at lag `period` meeting MODERATE_SIMILARITY.
-    let mut pair_run = 0usize;
-    let mut max_score = 0.0_f64;
-    for &s in &sims {
-        if s >= MODERATE_SIMILARITY {
-            pair_run += 1;
-            if s > max_score {
-                max_score = s;
-            }
-        } else {
-            break;
-        }
-    }
     if pair_run == 0 {
         return None;
     }
-
-    let high_pairs = sims
-        .iter()
-        .take(pair_run)
-        .filter(|&&s| s >= HIGH_SIMILARITY)
-        .count();
     let turns = pair_run + period;
-
     let (qualifies, is_suppress) = match period {
         1 => {
             let high_band = high_pairs >= 2 || (high_pairs >= 1 && pair_run >= 3);
@@ -318,11 +341,67 @@ fn evaluate_period(
 
     qualifies.then_some(LoopCandidate {
         is_suppress,
+        exact_tools_match: exact_tools_match && ch == SimilarityChannel::Tools,
         turns,
         period,
         score: max_score,
         channel: ch,
     })
+}
+
+fn evaluate_period(
+    recent: &[&Signature],
+    ch: SimilarityChannel,
+    period: usize,
+) -> Option<LoopCandidate> {
+    if recent.len() <= period {
+        return None;
+    }
+    let sims: Vec<PairSim> = (0..recent.len() - period)
+        .map(|i| channel_similarity(ch, recent[i], recent[i + period]))
+        .collect();
+
+    // Leading run of pairs at lag `period` meeting MODERATE_SIMILARITY.
+    let mut pair_run = 0usize;
+    let mut max_score = 0.0_f64;
+    let mut all_exact = ch == SimilarityChannel::Tools;
+    for &p in &sims {
+        if p.score >= MODERATE_SIMILARITY {
+            pair_run += 1;
+            if p.score > max_score {
+                max_score = p.score;
+            }
+            all_exact &= p.exact_tools;
+        } else {
+            break;
+        }
+    }
+    if pair_run == 0 {
+        return None;
+    }
+
+    let high_pairs = sims
+        .iter()
+        .take(pair_run)
+        .filter(|p| p.score >= HIGH_SIMILARITY)
+        .count();
+    let fuzzy_cand = qualify_run(pair_run, high_pairs, max_score, period, ch, all_exact);
+
+    // If a leading exact tool loop is followed by an older fuzzy-similar tool
+    // call, evaluate the exact-only leading prefix too so the older fuzzy turn
+    // cannot downgrade a true exact tool loop to `exact_tools_match = false`.
+    let exact_cand = if ch == SimilarityChannel::Tools && !all_exact {
+        let exact_pair_run = sims.iter().take_while(|p| p.exact_tools).count();
+        qualify_run(exact_pair_run, exact_pair_run, 1.0, period, ch, true)
+    } else {
+        None
+    };
+
+    match (fuzzy_cand, exact_cand) {
+        (Some(f), Some(e)) => Some(if e.beats(&f) { e } else { f }),
+        (Some(c), None) | (None, Some(c)) => Some(c),
+        (None, None) => None,
+    }
 }
 
 /// Run the detector over the most recent assistant signatures
@@ -338,7 +417,7 @@ fn evaluate_period(
 pub fn detect(recent_newest_first: &[Signature]) -> LoopState {
     let recent: Vec<&Signature> = recent_newest_first
         .iter()
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.is_blank())
         .take(RECENT_WINDOW)
         .collect();
     if recent.len() < 3 {
@@ -373,6 +452,7 @@ pub fn detect(recent_newest_first: &[Signature]) -> LoopState {
             run_length: cand.turns,
             channel: cand.channel,
             period: cand.period,
+            exact_tools_match: cand.exact_tools_match,
         },
         Some(cand) => LoopState::Hint {
             score: cand.score,
@@ -381,6 +461,98 @@ pub fn detect(recent_newest_first: &[Signature]) -> LoopState {
             period: cand.period,
         },
     }
+}
+
+/// Recursively hash a parsed JSON tool-argument value canonically:
+///  - Object keys are sorted explicitly (the workspace enables
+///    `serde_json`'s `preserve_order` feature, so iteration order is
+///    otherwise insertion order) and hashed case-sensitively.
+///  - String values starting with `http://` or `https://` have their scheme
+///    and host lowercased and trailing `/` stripped right before `?`, `#`,
+///    or end-of-string; all non-URL strings preserve exact bytes and case.
+fn hash_canonical_json(val: &serde_json::Value, h: &mut impl Hasher) {
+    match val {
+        serde_json::Value::Null => 0u8.hash(h),
+        serde_json::Value::Bool(b) => {
+            1u8.hash(h);
+            b.hash(h);
+        }
+        serde_json::Value::Number(n) => {
+            2u8.hash(h);
+            if let Some(u) = n.as_u64() {
+                0u8.hash(h);
+                u.hash(h);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(h);
+                i.hash(h);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(h);
+                let bits = if f == 0.0 {
+                    0.0_f64.to_bits()
+                } else {
+                    f.to_bits()
+                };
+                bits.hash(h);
+            } else {
+                3u8.hash(h);
+                n.to_string().hash(h);
+            }
+        }
+        serde_json::Value::String(s) => {
+            3u8.hash(h);
+            hash_canonical_json_string(s, h);
+        }
+        serde_json::Value::Array(items) => {
+            4u8.hash(h);
+            items.len().hash(h);
+            for item in items {
+                hash_canonical_json(item, h);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            5u8.hash(h);
+            map.len().hash(h);
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+            for (k, v) in entries {
+                k.hash(h);
+                hash_canonical_json(v, h);
+            }
+        }
+    }
+}
+
+fn hash_canonical_json_string(s: &str, h: &mut impl Hasher) {
+    let bytes = s.as_bytes();
+    let scheme_len = if bytes.len() >= 7 && bytes[..7].eq_ignore_ascii_case(b"http://") {
+        Some(7)
+    } else if bytes.len() >= 8 && bytes[..8].eq_ignore_ascii_case(b"https://") {
+        Some(8)
+    } else {
+        None
+    };
+
+    let Some(scheme_len) = scheme_len.filter(|_| !s.chars().any(char::is_whitespace)) else {
+        h.write(bytes);
+        h.write_u8(0xff);
+        return;
+    };
+
+    // Scheme prefix is pure ASCII so `scheme_len` is always a UTF-8 boundary.
+    for &b in &bytes[..scheme_len] {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    let rest = &s[scheme_len..];
+    let suffix_start = rest.find(['?', '#']).unwrap_or(rest.len());
+    let trimmed = rest[..suffix_start].trim_end_matches('/');
+    let path_start = trimmed.find('/').unwrap_or(trimmed.len());
+    for b in trimmed[..path_start].bytes() {
+        h.write_u8(b.to_ascii_lowercase());
+    }
+    h.write(&trimmed.as_bytes()[path_start..]);
+    h.write(&rest.as_bytes()[suffix_start..]);
+    h.write_u8(0xff);
 }
 
 /// Hash a tool name or argument string canonically (trimmed, lowercased,

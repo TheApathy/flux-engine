@@ -137,14 +137,36 @@ fn percent_encode_query(raw: &str) -> String {
     out
 }
 
+/// Format `host:port` for HTTP URLs and status output, bracketing bare IPv6 literals
+/// (e.g. `::1` -> `[::1]:8899`) while avoiding double-bracketing `[::1]`.
+#[must_use]
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        format!("{trimmed}:{port}")
+    } else if trimmed.contains(':') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
 fn catalog_url(host: &str, port: u16, models_dir: Option<&Path>) -> String {
-    let base = format!("http://{host}:{port}/v1/models/catalog");
+    let base = format!("http://{}/v1/models/catalog", format_host_port(host, port));
     match models_dir {
         Some(dir) => format!(
             "{base}?models_dir={}",
             percent_encode_query(&dir.to_string_lossy())
         ),
         None => base,
+    }
+}
+
+fn is_server_not_running_error(err: &ureq::Error) -> bool {
+    match err {
+        ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(io_err) => io_err.kind() == io::ErrorKind::ConnectionRefused,
+        _ => false,
     }
 }
 
@@ -179,7 +201,8 @@ fn fetch_live_catalog(
     }
     let mut res = match req.call() {
         Ok(r) => r,
-        Err(_) => return None,
+        Err(err) if is_server_not_running_error(&err) => return None,
+        Err(err) => return Some(Err(anyhow::anyhow!("querying {url}: {err}"))),
     };
     let status = res.status().as_u16();
     let body = match res.body_mut().read_to_string() {
@@ -208,14 +231,16 @@ fn local_catalog_fallback(models_dir: Option<&Path>) -> CatalogResponse {
 }
 
 fn format_size_gib(bytes: u64) -> String {
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
+    const MIB_BYTES: u64 = 1024 * 1024;
+    const GIB_BYTES: u64 = 1024 * 1024 * 1024;
     if bytes == 0 {
         "-".to_string()
-    } else if bytes >= 1024 * 1024 * 1024 {
-        format!("{:.1} GiB", bytes as f64 / GIB)
+    } else if bytes < MIB_BYTES {
+        "<1 MiB".to_string()
+    } else if bytes >= GIB_BYTES {
+        format!("{:.1} GiB", bytes as f64 / GIB_BYTES as f64)
     } else {
-        format!("{:.0} MiB", bytes as f64 / MIB)
+        format!("{:.0} MiB", bytes as f64 / MIB_BYTES as f64)
     }
 }
 
@@ -239,6 +264,49 @@ fn status_badge(entry: &CatalogEntry) -> &'static str {
     }
 }
 
+fn uncensored_badge(entry: &CatalogEntry) -> &'static str {
+    if entry.uncensored {
+        "uncensored"
+    } else {
+        "standard"
+    }
+}
+
+fn display_label_with_mode(entry: &CatalogEntry) -> String {
+    if entry.uncensored {
+        format!("{} [uncensored]", entry.name)
+    } else {
+        entry.name.clone()
+    }
+}
+
+fn active_display_label(resp: &CatalogResponse, fallback: &str) -> String {
+    if let Some(active_entry) = resp.models.iter().find(|m| m.active) {
+        return display_label_with_mode(active_entry);
+    }
+    match resp.active_model.as_deref() {
+        Some(active_model) => {
+            if model_catalog::detect_uncensored(active_model, resp.active_path.as_deref()) {
+                format!("{active_model} [uncensored]")
+            } else {
+                active_model.to_string()
+            }
+        }
+        None => fallback.to_string(),
+    }
+}
+
+fn truncate_cell(s: &str, max_width: usize) -> String {
+    if s.chars().count() <= max_width {
+        return s.to_string();
+    }
+    if max_width <= 3 {
+        return ".".repeat(max_width);
+    }
+    let prefix: String = s.chars().take(max_width - 3).collect();
+    format!("{prefix}...")
+}
+
 /// Format a catalog snapshot into a crisp human-readable table.
 #[must_use]
 pub(crate) fn format_catalog_table(
@@ -249,16 +317,17 @@ pub(crate) fn format_catalog_table(
     server_reachable: bool,
 ) -> String {
     let mut out = String::with_capacity(1024);
+    let addr = format_host_port(host, port);
     let server_line = if !server_reachable {
-        format!("NOT RUNNING on {host}:{port}")
+        format!("NOT RUNNING on {addr}")
     } else if resp.status == "serving" {
-        let name = resp.active_model.as_deref().unwrap_or("<unknown>");
+        let name = active_display_label(resp, "<unknown>");
         match resp.active_drafter.as_deref() {
-            Some(d) => format!("LIVE: {name} on {host}:{port}  (drafter: {d})"),
-            None => format!("LIVE: {name} on {host}:{port}"),
+            Some(d) => format!("LIVE: {name} on {addr}  (drafter: {d})"),
+            None => format!("LIVE: {name} on {addr}"),
         }
     } else {
-        format!("IDLE (0 GiB GPU) on {host}:{port}")
+        format!("IDLE (0 GiB GPU) on {addr}")
     };
     let mem_line = format_mem_gib(resp.mem_available_mib, resp.mem_total_mib);
 
@@ -273,45 +342,49 @@ pub(crate) fn format_catalog_table(
 
     let name_w = models
         .iter()
-        .map(|m| m.name.len())
+        .map(|m| m.name.chars().count())
         .max()
         .unwrap_or(5)
         .clamp(12, 48);
     let arch_w = models
         .iter()
-        .map(|m| m.model_type.len())
+        .map(|m| m.model_type.chars().count())
         .max()
         .unwrap_or(4)
         .clamp(8, 20);
     let quant_w = models
         .iter()
-        .map(|m| m.quant.len())
+        .map(|m| m.quant.chars().count())
         .max()
         .unwrap_or(5)
         .clamp(8, 18);
 
     let _ = writeln!(
         out,
-        "{:>3}  {:<7}  {:<name_w$}  {:<arch_w$}  {:<quant_w$}  {:>9}  Drafter",
-        "#", "Status", "Model", "Arch", "Quant", "Size"
+        "{:>3}  {:<7}  {:<name_w$}  {:<10}  {:<arch_w$}  {:<quant_w$}  {:>9}  Drafter",
+        "#", "Status", "Model", "Mode", "Arch", "Quant", "Size"
     );
     let _ = writeln!(
         out,
         "{}",
-        "-".repeat(3 + 2 + 7 + 2 + name_w + 2 + arch_w + 2 + quant_w + 2 + 9 + 2 + 24)
+        "-".repeat(3 + 2 + 7 + 2 + name_w + 2 + 10 + 2 + arch_w + 2 + quant_w + 2 + 9 + 2 + 24)
     );
 
     for (idx, m) in models.iter().enumerate() {
         let drafter = m.drafter_label.as_deref().unwrap_or("-");
         let size = format_size_gib(m.size_bytes);
+        let name_cell = truncate_cell(&m.name, name_w);
+        let arch_cell = truncate_cell(&m.model_type, arch_w);
+        let quant_cell = truncate_cell(&m.quant, quant_w);
         let _ = writeln!(
             out,
-            "{:>3}  {:<7}  {:<name_w$}  {:<arch_w$}  {:<quant_w$}  {:>9}  {}",
+            "{:>3}  {:<7}  {:<name_w$}  {:<10}  {:<arch_w$}  {:<quant_w$}  {:>9}  {}",
             idx + 1,
             status_badge(m),
-            m.name,
-            m.model_type,
-            m.quant,
+            name_cell,
+            uncensored_badge(m),
+            arch_cell,
+            quant_cell,
             size,
             drafter,
         );
@@ -356,15 +429,16 @@ fn post_unload_and_wait(
     timeout_secs: u64,
     api_key: Option<&str>,
 ) -> Result<CatalogResponse> {
+    let addr = format_host_port(host, port);
     let control_agent = build_http_agent(HTTP_CONTROL_TIMEOUT_SECS);
-    let url = format!("http://{host}:{port}/v1/models/unload");
+    let url = format!("http://{addr}/v1/models/unload");
     let mut req = control_agent.post(&url);
     if let Some(tok) = api_key {
         req = req.header("Authorization", &format!("Bearer {tok}"));
     }
     let mut res = req
         .send_json(serde_json::json!({}))
-        .with_context(|| format!("POST {url} (is a Flux server running on {host}:{port}?)"))?;
+        .with_context(|| format!("POST {url} (is a Flux server running on {addr}?)"))?;
     let status = res.status().as_u16();
     let body = res
         .body_mut()
@@ -398,17 +472,17 @@ fn post_unload_and_wait(
     let probe = build_http_agent(HTTP_PROBE_TIMEOUT_SECS);
     let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
     loop {
-        if let Some(Ok(catalog)) = fetch_live_catalog(&probe, host, port, None, api_key)
-            && catalog.status == "idle"
-        {
-            let mem = format_mem_gib(catalog.mem_available_mib, None);
-            println!("Offloaded {prev} -> idle (0 GiB GPU) | MemAvailable: {mem}");
-            return Ok(catalog);
+        match fetch_live_catalog(&probe, host, port, None, api_key) {
+            Some(Ok(catalog)) if catalog.status == "idle" => {
+                let mem = format_mem_gib(catalog.mem_available_mib, None);
+                println!("Offloaded {prev} -> idle (0 GiB GPU) | MemAvailable: {mem}");
+                return Ok(catalog);
+            }
+            Some(Ok(_)) | None => {}
+            Some(Err(err)) => return Err(err),
         }
         if Instant::now() >= deadline {
-            bail!(
-                "timed out after {timeout_secs}s waiting for {host}:{port} to return in idle mode"
-            );
+            bail!("timed out after {timeout_secs}s waiting for {addr} to return in idle mode");
         }
         std::thread::sleep(POLL_INTERVAL);
     }
@@ -437,10 +511,12 @@ fn switch_draft_model_field(args: &SwitchArgs) -> Option<String> {
 fn post_switch_and_wait(
     args: &SwitchArgs,
     target_query: &str,
+    was_already_active: bool,
     api_key: Option<&str>,
 ) -> Result<()> {
+    let addr = format_host_port(&args.host, args.port);
     let control_agent = build_http_agent(HTTP_CONTROL_TIMEOUT_SECS);
-    let url = format!("http://{}:{}/v1/models/switch", args.host, args.port);
+    let url = format!("http://{addr}/v1/models/switch");
     let payload = SwitchRequest {
         model: target_query.to_string(),
         models_dir: args
@@ -471,7 +547,7 @@ fn post_switch_and_wait(
             .get("model")
             .and_then(serde_json::Value::as_str)
             .unwrap_or(target_query);
-        println!("Already serving {name} on {}:{}", args.host, args.port);
+        println!("Already serving {name} on {addr}");
         return Ok(());
     }
 
@@ -526,14 +602,14 @@ fn post_switch_and_wait(
                 }) || catalog
                     .active_model
                     .as_deref()
-                    .is_some_and(|am| am == target_name);
-                if target_active || saw_disconnect_or_idle {
+                    .is_some_and(|am| am == target_name)
+                    || target_path
+                        .as_deref()
+                        .is_some_and(|tp| catalog.active_path.as_deref() == Some(tp));
+                if target_active && (!was_already_active || saw_disconnect_or_idle) {
                     let active = catalog.active_model.as_deref().unwrap_or(&target_name);
                     let mem = format_mem_gib(catalog.mem_available_mib, None);
-                    println!(
-                        "Serving {active} on {}:{} | MemAvailable: {mem}",
-                        args.host, args.port
-                    );
+                    println!("Serving {active} on {addr} | MemAvailable: {mem}");
                     return Ok(());
                 }
             }
@@ -544,25 +620,89 @@ fn post_switch_and_wait(
         }
         if Instant::now() >= deadline {
             bail!(
-                "timed out after {}s waiting for {target_name} to start serving on {}:{}",
+                "timed out after {}s waiting for {target_name} to start serving on {addr}",
                 args.timeout,
-                args.host,
-                args.port
             );
         }
         std::thread::sleep(POLL_INTERVAL);
     }
 }
 
-fn set_or_push_flag(argv: &mut Vec<String>, flag: &str, value: String) {
-    if let Some(pos) = argv.iter().position(|a| a == flag)
-        && pos + 1 < argv.len()
-    {
-        argv[pos + 1] = value;
-    } else {
-        argv.push(flag.to_string());
-        argv.push(value);
+fn has_switch_overrides(args: &SwitchArgs) -> bool {
+    args.no_drafter
+        || args.draft_model.is_some()
+        || args.max_seq_len.is_some()
+        || args.max_batch_size.is_some()
+        || args.kv_cache_dtype.is_some()
+}
+
+fn is_probable_hf_repo_id(path: &Path) -> bool {
+    if path.is_absolute() {
+        return false;
     }
+    let raw = path.to_string_lossy();
+    if raw.starts_with('.') || raw.starts_with('~') {
+        return false;
+    }
+    let mut parts = raw.split('/');
+    let Some(org) = parts.next() else {
+        return false;
+    };
+    let Some(repo) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !org.is_empty()
+        && !repo.is_empty()
+        && org != "."
+        && org != ".."
+        && repo != "."
+        && repo != ".."
+}
+
+fn validate_draft_model_arg(draft: &Path) -> Result<()> {
+    if draft.is_dir() {
+        anyhow::ensure!(
+            draft.join("config.json").is_file() || draft.join("params.json").is_file(),
+            "draft model '{}' has no config.json or params.json",
+            draft.display()
+        );
+        return Ok(());
+    }
+    if !draft.exists() && is_probable_hf_repo_id(draft) {
+        return Ok(());
+    }
+    bail!(
+        "draft model '{}' does not exist or has no config.json",
+        draft.display()
+    );
+}
+
+fn validate_target_and_serve_args(entry: &CatalogEntry, args: &SwitchArgs) -> Result<()> {
+    use clap::Parser as _;
+
+    anyhow::ensure!(
+        entry.has_weights,
+        "model '{}' has no weight files on disk ({})",
+        entry.name,
+        entry.path.display()
+    );
+    anyhow::ensure!(
+        entry.kernel_supported,
+        "model '{}' ({}, hidden={}) has no compiled kernels in this build",
+        entry.name,
+        entry.model_type,
+        entry.hidden_size
+    );
+    if let Some(ref draft) = args.draft_model {
+        validate_draft_model_arg(draft)?;
+    }
+    let argv = build_direct_serve_argv(entry, args);
+    let parsed = crate::cli::Cli::try_parse_from(&argv)
+        .map_err(|err| anyhow::anyhow!("invalid switch arguments: {err}"))?;
+    let crate::cli::Command::Serve(serve_args) = parsed.command;
+    crate::cli::validate_serve_args(&serve_args).map_err(anyhow::Error::msg)?;
+    Ok(())
 }
 
 /// Build the argv used when `flux-cli switch` launches `flux-cli serve` directly
@@ -576,16 +716,15 @@ pub(crate) fn build_direct_serve_argv(entry: &CatalogEntry, args: &SwitchArgs) -
     } else {
         DrafterSelection::Auto
     };
-    let mut argv = model_catalog::build_local_launch_argv(entry, &drafter_sel);
-    if let Some(max_seq) = args.max_seq_len {
-        set_or_push_flag(&mut argv, "--max-seq-len", max_seq.to_string());
-    }
-    if let Some(max_batch) = args.max_batch_size {
-        set_or_push_flag(&mut argv, "--max-batch-size", max_batch.to_string());
-    }
-    if let Some(ref kv) = args.kv_cache_dtype {
-        set_or_push_flag(&mut argv, "--kv-cache-dtype", kv.clone());
-    }
+    let mut argv = model_catalog::build_local_launch_argv_with_overrides(
+        entry,
+        &drafter_sel,
+        &model_catalog::LaunchOverrides {
+            max_seq_len: args.max_seq_len,
+            max_batch_size: args.max_batch_size,
+            kv_cache_dtype: args.kv_cache_dtype.as_deref(),
+        },
+    );
     argv.push("--bind".to_string());
     argv.push(args.host.clone());
     argv.push("--port".to_string());
@@ -596,7 +735,8 @@ pub(crate) fn build_direct_serve_argv(entry: &CatalogEntry, args: &SwitchArgs) -
 fn exec_local_serve(entry: &CatalogEntry, args: &SwitchArgs) -> Result<()> {
     let argv = build_direct_serve_argv(entry, args);
     let exe = std::env::current_exe().context("cannot determine current executable path")?;
-    println!("Launching {} on {}:{}...", entry.name, args.host, args.port);
+    let addr = format_host_port(&args.host, args.port);
+    println!("Launching {} on {addr}...", entry.name);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -669,12 +809,13 @@ fn run_interactive_switch(args: &SwitchArgs, api_key: Option<&str>) -> Result<()
         if input.is_empty() {
             continue;
         }
+        let addr = format_host_port(&args.host, args.port);
         match input.to_ascii_lowercase().as_str() {
             "q" | "quit" | "exit" => return Ok(()),
             "r" | "refresh" => continue,
             "u" | "offload" | "unload" => {
                 if !server_reachable {
-                    println!("No server running on {}:{}.", args.host, args.port);
+                    println!("No server running on {addr}.");
                     continue;
                 }
                 if let Err(err) = post_unload_and_wait(&args.host, args.port, args.timeout, api_key)
@@ -701,13 +842,19 @@ fn run_interactive_switch(args: &SwitchArgs, api_key: Option<&str>) -> Result<()
             );
             continue;
         }
+        if let Err(err) = validate_target_and_serve_args(&target, args) {
+            eprintln!("Invalid switch configuration: {err:#}");
+            continue;
+        }
 
         if server_reachable {
-            if catalog.status == "serving" && !target.active {
-                let active = catalog.active_model.as_deref().unwrap_or("current model");
+            let skip_offload = target.active && !has_switch_overrides(args);
+            let mut offloaded = false;
+            if catalog.status == "serving" && !skip_offload {
+                let active = active_display_label(&catalog, "current model");
+                let target_label = display_label_with_mode(&target);
                 let question = format!(
-                    "Offload '{active}' first before loading '{}'? [Y/n/d(irect)]: ",
-                    target.name
+                    "Offload '{active}' first before loading '{target_label}'? [Y/n/d(irect)]: "
                 );
                 let Some(answer) = prompt_line(&question)? else {
                     return Ok(());
@@ -720,6 +867,7 @@ fn run_interactive_switch(args: &SwitchArgs, api_key: Option<&str>) -> Result<()
                             eprintln!("Offload failed: {err:#}");
                             continue;
                         }
+                        offloaded = true;
                     }
                     "d" | "direct" => {}
                     _ => {
@@ -728,16 +876,17 @@ fn run_interactive_switch(args: &SwitchArgs, api_key: Option<&str>) -> Result<()
                     }
                 }
             }
-            if let Err(err) = post_switch_and_wait(args, &target.serve_spec, api_key) {
+            let was_already_active = !offloaded && catalog.status == "serving" && target.active;
+            if let Err(err) =
+                post_switch_and_wait(args, &target.serve_spec, was_already_active, api_key)
+            {
                 eprintln!("Switch failed: {err:#}");
                 continue;
             }
             return Ok(());
         } else {
-            let question = format!(
-                "No server on {}:{} — launch '{}' now? [Y/n]: ",
-                args.host, args.port, target.name
-            );
+            let target_label = display_label_with_mode(&target);
+            let question = format!("No server on {addr} — launch '{target_label}' now? [Y/n]: ");
             let Some(answer) = prompt_line(&question)? else {
                 return Ok(());
             };
@@ -792,42 +941,38 @@ pub(crate) fn run_switch(args: SwitchArgs) -> Result<()> {
                 }
             };
             if let Some(ref draft) = args.draft_model {
-                anyhow::ensure!(
-                    draft.is_dir()
-                        && (draft.join("config.json").is_file()
-                            || draft.join("params.json").is_file()),
-                    "draft model '{}' does not exist or has no config.json",
-                    draft.display()
-                );
+                validate_draft_model_arg(draft)?;
             }
             if args.offload_first
                 && let Some(ref m) = target
             {
-                anyhow::ensure!(
-                    m.has_weights,
-                    "model '{}' has no weight files on disk ({})",
-                    m.name,
-                    m.path.display()
-                );
-                anyhow::ensure!(
-                    m.kernel_supported,
-                    "model '{}' ({}, hidden={}) has no compiled kernels in this build",
-                    m.name,
-                    m.model_type,
-                    m.hidden_size
-                );
+                validate_target_and_serve_args(m, &args)?;
             }
             let target_spec = target
                 .as_ref()
                 .map(|m| m.serve_spec.clone())
                 .unwrap_or_else(|| query.clone());
-            let already_active = target.as_ref().is_some_and(|m| m.active);
+            let target_was_active = catalog.status == "serving"
+                && (target.as_ref().is_some_and(|m| m.active)
+                    || catalog
+                        .active_model
+                        .as_deref()
+                        .is_some_and(|am| am.eq_ignore_ascii_case(query.trim()))
+                    || catalog
+                        .active_path
+                        .as_deref()
+                        .is_some_and(|ap| ap == query.trim()));
+            let already_active =
+                target.as_ref().is_some_and(|m| m.active) && !has_switch_overrides(&args);
 
+            let mut offloaded = false;
             if args.offload_first && catalog.status == "serving" && !already_active {
                 let _ =
                     post_unload_and_wait(&args.host, args.port, args.timeout, api_key.as_deref())?;
+                offloaded = true;
             }
-            post_switch_and_wait(&args, &target_spec, api_key.as_deref())
+            let was_already_active = !offloaded && target_was_active;
+            post_switch_and_wait(&args, &target_spec, was_already_active, api_key.as_deref())
         }
         Some(Err(err)) => Err(err),
         None => {
@@ -849,12 +994,7 @@ pub(crate) fn run_switch(args: SwitchArgs) -> Result<()> {
                     }
                 }
             };
-            anyhow::ensure!(
-                target.has_weights,
-                "model '{}' has no weight files on disk ({})",
-                target.name,
-                target.path.display()
-            );
+            validate_target_and_serve_args(&target, &args)?;
             exec_local_serve(&target, &args)
         }
     }
@@ -981,7 +1121,28 @@ mod tests {
             context: 131072,
             drafter_path: None,
             drafter_label: Some("DSpark MTP-QTIP-APEX (built-in)".to_string()),
+            uncensored: false,
             active: true,
+        };
+        let uncensored_model = CatalogEntry {
+            name: "Muse-Glimmer-1.5-30B-Uncensored-NVFP4".to_string(),
+            path: PathBuf::from("/models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4"),
+            serve_spec: "/models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4".to_string(),
+            source: "local".to_string(),
+            model_type: "muse_glimmer".to_string(),
+            architectures: vec!["MuseGlimmerForConditionalGeneration".to_string()],
+            quant: "nvfp4".to_string(),
+            size_bytes: 16 * 1024 * 1024 * 1024,
+            has_weights: true,
+            kernel_supported: true,
+            layers: 40,
+            hidden_size: 6656,
+            experts: 0,
+            context: 32768,
+            drafter_path: None,
+            drafter_label: Some("Muse-Glimmer-1.5-30B-NVFP4-assistant".to_string()),
+            uncensored: true,
+            active: false,
         };
         let resp = CatalogResponse {
             status: "serving".to_string(),
@@ -990,7 +1151,7 @@ mod tests {
             active_drafter: model.drafter_label.clone(),
             mem_available_mib: Some(24 * 1024),
             mem_total_mib: Some(128 * 1024),
-            models: vec![model.clone()],
+            models: vec![model.clone(), uncensored_model],
             drafters: vec![],
         };
         let table = format_catalog_table(&resp, &resp.models, "127.0.0.1", 8899, true);
@@ -999,6 +1160,9 @@ mod tests {
             "{table}"
         );
         assert!(table.contains("* LIVE"), "{table}");
+        assert!(table.contains("Mode"), "{table}");
+        assert!(table.contains("standard"), "{table}");
+        assert!(table.contains("uncensored"), "{table}");
         assert!(table.contains("24.0 / 128.0 GiB"), "{table}");
         assert!(table.contains("88.0 GiB"), "{table}");
         assert!(table.contains("DSpark MTP-QTIP-APEX (built-in)"), "{table}");
@@ -1025,6 +1189,7 @@ mod tests {
                 "/models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
             )),
             drafter_label: Some("Muse-Glimmer-1.5-30B-NVFP4-assistant".to_string()),
+            uncensored: false,
             active: false,
         };
         let EntryCommand::Switch(args) =
@@ -1065,6 +1230,7 @@ mod tests {
             context: 1_048_576,
             drafter_path: Some(PathBuf::from("/models/Qwen4-35B-A3B-DFlash2")),
             drafter_label: Some("Qwen4-35B-A3B-DFlash2".to_string()),
+            uncensored: false,
             active: false,
         };
         let EntryCommand::Switch(q4_switch) = EntryCli::parse_from([
@@ -1087,5 +1253,277 @@ mod tests {
         assert!(q4_serve.qwen4_qsa);
         assert_eq!(q4_serve.max_batch_size, 4);
         assert_eq!(q4_serve.kv_cache_dtype, "nvfp4");
+
+        // Passing --max-seq-len 2048 on Qwen4 omits --qwen4-qsa uniformly with build_switch_argv.
+        let EntryCommand::Switch(q4_short) =
+            EntryCli::parse_from(["flux-cli", "switch", "qwen4", "--max-seq-len", "2048"]).command
+        else {
+            panic!("expected Switch");
+        };
+        let q4_short_argv = build_direct_serve_argv(&q4, &q4_short);
+        let parsed_short = crate::cli::Cli::try_parse_from(&q4_short_argv).expect("short q4 argv");
+        let crate::cli::Command::Serve(q4_short_serve) = parsed_short.command;
+        assert!(!q4_short_serve.qwen4_qsa);
+        assert_eq!(q4_short_serve.max_seq_len, 2048);
+    }
+
+    #[test]
+    fn format_host_port_brackets_bare_ipv6_and_avoids_double_bracketing() {
+        assert_eq!(format_host_port("127.0.0.1", 8899), "127.0.0.1:8899");
+        assert_eq!(format_host_port("localhost", 8899), "localhost:8899");
+        assert_eq!(format_host_port("::1", 8899), "[::1]:8899");
+        assert_eq!(format_host_port("[::1]", 8899), "[::1]:8899");
+        assert_eq!(format_host_port("2001:db8::1", 8899), "[2001:db8::1]:8899");
+        assert_eq!(
+            catalog_url("::1", 8899, None),
+            "http://[::1]:8899/v1/models/catalog"
+        );
+    }
+
+    #[test]
+    fn format_size_gib_handles_zero_sub_mib_mib_and_gib() {
+        assert_eq!(format_size_gib(0), "-");
+        assert_eq!(format_size_gib(1), "<1 MiB");
+        assert_eq!(format_size_gib(512_000), "<1 MiB");
+        assert_eq!(format_size_gib(1_048_575), "<1 MiB");
+        assert_eq!(format_size_gib(1_048_576), "1 MiB");
+        assert_eq!(format_size_gib(1024 * 1024 * 1024), "1.0 GiB");
+    }
+
+    #[test]
+    fn format_catalog_table_truncates_long_cells_and_keeps_columns_aligned() {
+        let long_model = CatalogEntry {
+            name: "A-Very-Long-Model-Checkpoint-Name-That-Exceeds-Forty-Eight-Characters-Total"
+                .to_string(),
+            path: PathBuf::from("/models/long"),
+            serve_spec: "/models/long".to_string(),
+            source: "local".to_string(),
+            model_type: "super_extremely_long_architecture_identifier".to_string(),
+            architectures: vec![],
+            quant: "custom-quantization-format-2026".to_string(),
+            size_bytes: 512,
+            has_weights: true,
+            kernel_supported: true,
+            layers: 40,
+            hidden_size: 4096,
+            experts: 0,
+            context: 32768,
+            drafter_path: None,
+            drafter_label: Some("draft-col".to_string()),
+            uncensored: false,
+            active: false,
+        };
+        let short_model = CatalogEntry {
+            name: "Short-Model".to_string(),
+            path: PathBuf::from("/models/short"),
+            serve_spec: "/models/short".to_string(),
+            source: "local".to_string(),
+            model_type: "qwen4_exp".to_string(),
+            architectures: vec![],
+            quant: "nvfp4".to_string(),
+            size_bytes: 2 * 1024 * 1024 * 1024,
+            has_weights: true,
+            kernel_supported: true,
+            layers: 40,
+            hidden_size: 2560,
+            experts: 0,
+            context: 32768,
+            drafter_path: None,
+            drafter_label: Some("draft-col".to_string()),
+            uncensored: false,
+            active: false,
+        };
+        // Active model is outside the scanned list; header must fall back to detect_uncensored.
+        let resp = CatalogResponse {
+            status: "serving".to_string(),
+            active_model: Some("Custom-Active-Model".to_string()),
+            active_path: Some("/models/Custom-Uncensored-Dir".to_string()),
+            active_drafter: None,
+            mem_available_mib: Some(16 * 1024),
+            mem_total_mib: Some(128 * 1024),
+            models: vec![long_model, short_model],
+            drafters: vec![],
+        };
+
+        let table = format_catalog_table(&resp, &resp.models, "::1", 8899, true);
+        assert!(
+            table.contains("LIVE: Custom-Active-Model [uncensored] on [::1]:8899"),
+            "{table}"
+        );
+        assert!(table.contains("..."), "expected truncated cells:\n{table}");
+        assert!(table.contains("<1 MiB"), "{table}");
+
+        let lines: Vec<&str> = table.lines().collect();
+        let header = lines
+            .iter()
+            .find(|l| l.contains("Status") && l.contains("Drafter"))
+            .expect("header row");
+        let row1 = lines
+            .iter()
+            .find(|l| l.trim_start().starts_with("1 "))
+            .expect("row 1");
+        let row2 = lines
+            .iter()
+            .find(|l| l.trim_start().starts_with("2 "))
+            .expect("row 2");
+        let col_pos = |line: &str, needle: &str| {
+            line.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle:?} in {line:?}"))
+        };
+        assert_eq!(
+            col_pos(header, "Drafter"),
+            col_pos(row1, "draft-col"),
+            "row 1 Drafter column misaligned:\n{header}\n{row1}"
+        );
+        assert_eq!(
+            col_pos(header, "Drafter"),
+            col_pos(row2, "draft-col"),
+            "row 2 Drafter column misaligned:\n{header}\n{row2}"
+        );
+    }
+
+    #[test]
+    fn offload_first_fails_closed_on_invalid_kv_cache_dtype_without_unloading() {
+        use std::io::Read as _;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let active_entry = CatalogEntry {
+            name: "Active-Model".to_string(),
+            path: PathBuf::from("/models/Active-Model"),
+            serve_spec: "/models/Active-Model".to_string(),
+            source: "local".to_string(),
+            model_type: "deepseek_v41".to_string(),
+            architectures: vec![],
+            quant: "qtip-apex".to_string(),
+            size_bytes: 80 * 1024 * 1024 * 1024,
+            has_weights: true,
+            kernel_supported: true,
+            layers: 40,
+            hidden_size: 5120,
+            experts: 384,
+            context: 131072,
+            drafter_path: None,
+            drafter_label: None,
+            uncensored: false,
+            active: true,
+        };
+        let target_entry = CatalogEntry {
+            name: "Target-Model".to_string(),
+            path: PathBuf::from("/models/Target-Model"),
+            serve_spec: "/models/Target-Model".to_string(),
+            source: "local".to_string(),
+            model_type: "muse_glimmer".to_string(),
+            architectures: vec![],
+            quant: "nvfp4".to_string(),
+            size_bytes: 20 * 1024 * 1024 * 1024,
+            has_weights: true,
+            kernel_supported: true,
+            layers: 40,
+            hidden_size: 6656,
+            experts: 0,
+            context: 32768,
+            drafter_path: None,
+            drafter_label: None,
+            uncensored: false,
+            active: false,
+        };
+        let catalog = CatalogResponse {
+            status: "serving".to_string(),
+            active_model: Some("Active-Model".to_string()),
+            active_path: Some("/models/Active-Model".to_string()),
+            active_drafter: None,
+            mem_available_mib: Some(24 * 1024),
+            mem_total_mib: Some(128 * 1024),
+            models: vec![active_entry, target_entry],
+            drafters: vec![],
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        let port = listener.local_addr().expect("local_addr").port();
+        let unload_calls = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let srv_unload = Arc::clone(&unload_calls);
+        let srv_done = Arc::clone(&done);
+        let body = serde_json::to_string(&catalog).expect("serialize catalog");
+
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if srv_done.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /v1/models/unload") {
+                    srv_unload.fetch_add(1, Ordering::SeqCst);
+                }
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let args = SwitchArgs {
+            model: Some("Target-Model".to_string()),
+            models_dir: None,
+            host: "127.0.0.1".to_string(),
+            port,
+            offload_first: true,
+            no_drafter: false,
+            draft_model: None,
+            max_seq_len: None,
+            max_batch_size: None,
+            kv_cache_dtype: Some("bogus_dtype".to_string()),
+            no_wait: true,
+            timeout: 10,
+        };
+
+        let err =
+            run_switch(args).expect_err("invalid --kv-cache-dtype must fail closed before offload");
+        done.store(true, Ordering::Release);
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        handle.join().expect("mock server thread");
+
+        assert!(
+            err.to_string().contains("kv-cache-dtype"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            unload_calls.load(Ordering::SeqCst),
+            0,
+            "fail-closed pre-validation must never invoke /v1/models/unload"
+        );
+    }
+
+    #[test]
+    fn draft_model_validation_allows_hf_repo_ids_and_rejects_missing_local_paths() {
+        assert!(validate_draft_model_arg(Path::new("z-lab/Qwen3.6-35B-A3B-DFlash")).is_ok());
+        assert!(validate_draft_model_arg(Path::new("/nonexistent/local/drafter")).is_err());
+        assert!(validate_draft_model_arg(Path::new("./nonexistent/drafter")).is_err());
+        assert!(validate_draft_model_arg(Path::new("nonexistent-single-dir")).is_err());
+    }
+
+    #[test]
+    fn fetch_live_catalog_error_classifier_fails_closed_on_timeouts_and_bad_uris() {
+        assert!(is_server_not_running_error(&ureq::Error::ConnectionFailed));
+        assert!(is_server_not_running_error(&ureq::Error::Io(
+            io::Error::from(io::ErrorKind::ConnectionRefused),
+        )));
+        assert!(!is_server_not_running_error(&ureq::Error::Timeout(
+            ureq::Timeout::Global,
+        )));
+        assert!(!is_server_not_running_error(&ureq::Error::HostNotFound));
+        assert!(!is_server_not_running_error(&ureq::Error::BadUri(
+            "bad".to_string()
+        )));
+        assert!(!is_server_not_running_error(&ureq::Error::Io(
+            io::Error::from(io::ErrorKind::TimedOut),
+        )));
     }
 }

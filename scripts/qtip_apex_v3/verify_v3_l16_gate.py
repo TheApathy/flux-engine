@@ -13,7 +13,7 @@ Verifies:
   4. Head-to-head ablation & end-to-end SwiGLU held-out SQNR gain of V3 vs V2 on strictly disjoint
      `L16_heldout_y.bf16` (BOS-excluded) AND `L16_eval_y.bf16` (excluding BOS rows [0, 47, 101, 135]).
   5. Empirical SwiGLU composite amplitude ratio / optimal bit-pair prior `alpha_bar(b_gu, b_dn)`
-     for Agent 2 Breakthrough #1 (`QTIPA_FLAG_VP_BAKED`).
+     for variance-preserving scaling (`QTIPA_FLAG_VP_BAKED`).
 """
 
 import argparse
@@ -59,11 +59,18 @@ INIT_D_EMP = {
     7: 0.0107,
 }
 
-E2M1_TABLE = torch.tensor(
-    [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
-    device=DEVICE,
-    dtype=torch.float32,
-)
+_E2M1_TABLE_CACHE: torch.Tensor | None = None
+
+
+def get_e2m1_table() -> torch.Tensor:
+    global _E2M1_TABLE_CACHE
+    if _E2M1_TABLE_CACHE is None:
+        _E2M1_TABLE_CACHE = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0],
+            device=DEVICE,
+            dtype=torch.float32,
+        )
+    return _E2M1_TABLE_CACHE
 
 
 def load_v3_lib(so_path: Path) -> ctypes.CDLL:
@@ -244,7 +251,8 @@ def make_hadamard(n: int) -> torch.Tensor:
 
 def dequant_mxfp4(w_i8: torch.Tensor, sc: torch.Tensor) -> torch.Tensor:
     u = w_i8.to(DEVICE).view(torch.uint8)
-    vals = torch.stack([E2M1_TABLE[(u & 15).long()], E2M1_TABLE[(u >> 4).long()]], dim=-1).reshape(
+    e2m1 = get_e2m1_table()
+    vals = torch.stack([e2m1[(u & 15).long()], e2m1[(u >> 4).long()]], dim=-1).reshape(
         u.shape[0], u.shape[1] * 2
     )
     s = torch.pow(2.0, (sc.to(DEVICE).view(torch.uint8).int() - 127).float()).repeat_interleave(32, dim=-1)
@@ -471,10 +479,12 @@ def ensure_l16_shard(shard_path: Path) -> bool:
     shard_path.parent.mkdir(parents=True, exist_ok=True)
     part = shard_path.with_suffix(".safetensors.part")
     print(f"Streaming Layer-16 MXFP4 shard to {shard_path} ...", flush=True)
-    subprocess.run(
-        ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "2", "-sS", "-o", str(part), HF_L16_URL],
-        check=True,
-    )
+    cmd = ["curl", "-fL", "-C", "-", "--retry", "5", "--retry-delay", "2", "-sS"]
+    hf_tok = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
+    if hf_tok:
+        cmd.extend(["-H", f"Authorization: Bearer {hf_tok}"])
+    cmd.extend(["-o", str(part), HF_L16_URL])
+    subprocess.run(cmd, check=True)
     part.replace(shard_path)
     return True
 
@@ -483,7 +493,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description="Live GPU L16 Verification Gate for QTIP-APEX-V3")
     ap.add_argument("--shard", type=Path, default=DEFAULT_SHARD)
     ap.add_argument("--n-experts", type=int, default=24, help="Number of diverse active L16 experts to evaluate")
-    ap.add_argument("--unlink-shard", action="store_true", help="Unlink L16 shard after gate completes")
+    ap.add_argument("--parity-only", action="store_true", help="Run Part 1 bit-exact B=1..7 encode/decode parity gate only")
+    ap.add_argument("--unlink-shard", action="store_true", help="Unlink L16 shard after gate completes (only if downloaded by this run)")
     ap.add_argument("--out-json", type=Path, default=APEX_DIR / "v3_l16_gate_results.json")
     args = ap.parse_args()
 
@@ -495,18 +506,26 @@ def main() -> None:
     lut4096_u32 = torch.from_numpy(lut4096_f16.view(np.uint32).reshape(-1).copy()).to(DEVICE)
     P_v3 = torch.empty((4096, 2), device=DEVICE, dtype=torch.float32)
     lib.launch_apex_v3_unpack_lut4096(lut4096_u32.data_ptr(), P_v3.data_ptr())
-
-    # Load V2 hash LUT256
-    lut256_u32 = torch.from_numpy(np.fromfile(LUT256_V2_PATH, dtype=np.uint32).copy()).to(DEVICE)
-    P_v2 = torch.empty((4096, 2), device=DEVICE, dtype=torch.float32)
-    L_v2 = torch.empty((4096,), device=DEVICE, dtype=torch.uint32)
-    lib.launch_apex_v3_precompute_lut256(lut256_u32.data_ptr(), P_v2.data_ptr(), L_v2.data_ptr())
     torch.cuda.synchronize()
     cb_rms_v3 = float((P_v3.pow(2).sum(-1).mean() / 2.0).sqrt().item())
-    cb_rms_v2 = float((P_v2.pow(2).sum(-1).mean() / 2.0).sqrt().item())
 
     # PART 1: Bit-exact parity across B=1..7
     run_part1_parity_gate(lib, lut4096_f16, lut4096_u32, P_v3)
+    if args.parity_only:
+        print(f"\nPart 1 parity-only gate PASSED in {time.perf_counter() - t_all:.2f}s", flush=True)
+        return
+
+    # Load optional V2 hash LUT256 baseline (falls back to V3 LUT if V2 checkpoint was removed)
+    if LUT256_V2_PATH.is_file():
+        lut256_u32 = torch.from_numpy(np.fromfile(LUT256_V2_PATH, dtype=np.uint32).copy()).to(DEVICE)
+        P_v2 = torch.empty((4096, 2), device=DEVICE, dtype=torch.float32)
+        L_v2 = torch.empty((4096,), device=DEVICE, dtype=torch.uint32)
+        lib.launch_apex_v3_precompute_lut256(lut256_u32.data_ptr(), P_v2.data_ptr(), L_v2.data_ptr())
+        torch.cuda.synchronize()
+        cb_rms_v2 = float((P_v2.pow(2).sum(-1).mean() / 2.0).sqrt().item())
+    else:
+        print(f"[note] Optional V2 LUT not present at {LUT256_V2_PATH}; reusing V3 LUT for baseline columns", flush=True)
+        P_v2, L_v2, cb_rms_v2 = P_v3, lut4096_u32, cb_rms_v3
 
     # Load real Layer-16 activations & router
     X_cal_raw = load_bf16(LAB_DIR / "L16_cal_y.bf16", HIDDEN)
@@ -854,12 +873,13 @@ def main() -> None:
             "pair_swiglu_results": pair_results,
             "wall_s": round(time.perf_counter() - t_all, 2),
         }
+        args.out_json.parent.mkdir(parents=True, exist_ok=True)
         tmp = args.out_json.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         tmp.replace(args.out_json)
         print(f"\nSaved gate results to {args.out_json} in {summary['wall_s']:.1f}s", flush=True)
     finally:
-        if args.unlink_shard and args.shard.is_file():
+        if args.unlink_shard and downloaded and args.shard.is_file():
             args.shard.unlink()
             print(f"[rm] Unlinked temporary shard {args.shard}", flush=True)
 

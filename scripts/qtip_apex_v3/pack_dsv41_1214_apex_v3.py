@@ -199,10 +199,11 @@ def verify_qtipa2_file(path: Path, expected_flags: int = QTIPA_V3_FLAGS) -> bool
 
 def load_v3_encoder_lib(so_path: Path = SO_V3_PATH) -> ctypes.CDLL:
     if not so_path.is_file():
+        so_path.parent.mkdir(parents=True, exist_ok=True)
         nvcc = shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
         tmp_so = so_path.with_suffix(".so.tmp")
         subprocess.run(
-            [nvcc, "-O3", "-arch=sm_121", "--shared", "-Xcompiler", "-fPIC", str(CU_V3_PATH), "-o", str(tmp_so)],
+            [nvcc, "-O3", "-arch=sm_121a", "--shared", "-Xcompiler", "-fPIC", str(CU_V3_PATH), "-o", str(tmp_so)],
             check=True,
         )
         tmp_so.replace(so_path)

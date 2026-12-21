@@ -442,6 +442,9 @@ impl LibState {
                         context: local.context,
                         drafter_path: None,
                         drafter_label: None,
+                        uncensored: crate::main_modules::model_catalog::detect_uncensored(
+                            &local.id, None,
+                        ),
                         active: false,
                     }
                 });

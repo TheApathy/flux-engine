@@ -4,6 +4,14 @@
 
 This guide documents how to reproduce all **Top 4** native QTIP / QTIP-APEX checkpoints served by **Flux Engine** on a single NVIDIA DGX Spark (`GB10`, `sm_121a`, `128 GiB` UMA), how to verify them with `flux-cli`, and how to safely reclaim disk space from superseded intermediate QTIP checkpoints without breaking shared engram shards.
 
+Set your model root and scratch working directory before running the commands below:
+
+```bash
+export FLUX_MODELS_ROOT=/path/to/models
+export QTIP_APEX_WORK_DIR=/tmp/dsv41_apex
+export QTIP_APEX_LAB_DIR=/tmp/dsv41_formal_kl_lab
+```
+
 ---
 
 ## 1. Recommended Top-4 QTIP Portfolio (Single DGX Spark)
@@ -12,7 +20,7 @@ If local NVMe storage is constrained, keep only the **Top 4** production QTIP ch
 
 | Rank | Checkpoint Name | Model Family | Format / Bitrate | Weight Footprint (Standalone) | Companion Drafter | Why Keep |
 | :---: | :--- | :--- | :--- | :---: | :--- | :--- |
-| **1** | `DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3` | `deepseek_v41` (`384/384` experts, `0%` pruned) | `QTIP-APEX-V3` (`QTIPA002`, `1.30 bpw` eff., `B=1..7`) | `86.0 GiB` QTIP + `206.3 GiB` shared NVMe engram/meta (`290.7 GiB` total) | Built-in `DSpark MTP-QTIP-APEX` | Highest single-Spark DeepSeek-V4.1 intelligence (`91.06%` 4-suite avg: GSM8K `98.0%`, HumanEval `96.95%`, MBPP `94.0%`, BFCL v4 `75.29%`; mean KL `0.11636`) |
+| **1** | `DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3` | `deepseek_v41` (`384/384` experts, `0%` pruned) | `QTIP-APEX-V3` (`QTIPA002`, `1.30 bpw` eff., `B=1..7`) | `82.0 GiB` QTIP layers + `208.7 GiB` dense/MTP/NVMe engram shards (`290.7 GiB` total) | Built-in `DSpark MTP-QTIP-APEX` | Highest single-Spark DeepSeek-V4.1 intelligence (`91.06%` 4-suite avg: GSM8K `98.0%`, HumanEval `96.95%`, MBPP `94.0%`, BFCL v4 `75.29%`; mean KL `0.11636`) |
 | **2** | `Qwen3.8-Flash-Next-QTIP-3p4bpw-WF` | `qwen4_exp` (`125B + 51B` PLE, `512E`) | Native QTIP mixed-bit reverse water-filling (`3.41 bpw` avg, `K3/K4`) | `110.5 GiB` | `Qwen3.8-Flash-Next-DFlash2` | Best single-Spark Qwen3.8-Flash-Next QTIP (`total_kl = 0.000090`, fits with full PLE + KV headroom) |
 | **3** | `Qwen4-35B-A3B-QTIP-5bpw` | `qwen4_exp` (`35B-A3B`, `256E`) | Native QTIP uniform `5.0 bpw` (`bits_x2=10`) | `44.9 GiB` | `Qwen4-35B-A3B-DFlash2` / `Q4-DSpark-16` | Maximum-accuracy Qwen4-35B-A3B QTIP (`0.013` mean KL vs true `FP8+BF16` with `ATLAS_QWEN4_DENSE_NATIVE=1`) |
 | **4** | `Qwen4-35B-A3B-QTIP-4bpw-LDLQ` | `qwen4_exp` (`35B-A3B`, `256E`) | Native QTIP uniform `4.0 bpw` (`bits_x2=8`) + Block-16 LDLQ | `41.1 GiB` | `Qwen4-35B-A3B-DFlash2` / `Q4-DSpark-16` | Fastest / smallest daily-driver Qwen4-35B-A3B QTIP with Hessian error diffusion |
@@ -34,8 +42,8 @@ Run a short prefill pass with `ATLAS_DUMP_MOE_CALIB_DIR` against the FP8/BF16 so
 ```bash
 export ATLAS_DUMP_MOE_CALIB_DIR=/tmp/qwen4_moe_calib
 flux-cli serve \
-  --model-dir "$MODEL_ROOT/Qwen4-35B-A3B-FP8" \
-  --host 127.0.0.1 --port 8899
+  "$FLUX_MODELS_ROOT/Qwen4-35B-A3B-FP8" \
+  --bind 127.0.0.1 --port 8899
 # Send a diverse calibration batch (code, math, prose, tool-use) to /v1/chat/completions,
 # then stop the server once layer-00.bf16 .. layer-39.bf16 are populated.
 ```
@@ -44,8 +52,8 @@ flux-cli serve \
 
 ```bash
 python3 scripts/quantize_qwen4_qtip.py \
-  --src "$MODEL_ROOT/Qwen4-35B-A3B-FP8" \
-  --out "$MODEL_ROOT/Qwen4-35B-A3B-QTIP-4bpw-LDLQ" \
+  --src "$FLUX_MODELS_ROOT/Qwen4-35B-A3B-FP8" \
+  --out "$FLUX_MODELS_ROOT/Qwen4-35B-A3B-QTIP-4bpw-LDLQ" \
   --bits 4.0 \
   --beam 16 \
   --calib-dir /tmp/qwen4_moe_calib \
@@ -57,14 +65,14 @@ python3 scripts/quantize_qwen4_qtip.py \
 
 ```bash
 python3 scripts/quantize_qwen4_qtip.py \
-  --src "$MODEL_ROOT/Qwen4-35B-A3B-FP8" \
-  --out "$MODEL_ROOT/Qwen4-35B-A3B-QTIP-5bpw" \
+  --src "$FLUX_MODELS_ROOT/Qwen4-35B-A3B-FP8" \
+  --out "$FLUX_MODELS_ROOT/Qwen4-35B-A3B-QTIP-5bpw" \
   --bits 5.0 \
   --beam 16 \
   --arch sm_121a
 ```
 
-> **Tip:** To serve either Qwen4 QTIP checkpoint at maximum FP8-parity accuracy (BF16 dense projections + BF16 LM-head while keeping routed MoE in QTIP), see the checked-in [`recipes/flux-qwen4-35b-qtip-bf16dense.env`](../../recipes/flux-qwen4-35b-qtip-bf16dense.env) and [`recipes/flux-qwen4-35b-qtip-dspark16.env`](../../recipes/flux-qwen4-35b-qtip-dspark16.env) profiles.
+> **Tip:** To serve standalone Qwen4 QTIP checkpoints at maximum FP8-parity accuracy (BF16 dense projections + BF16 LM-head while keeping routed MoE in QTIP), see [`recipes/flux-qwen4-35b-qtip-bf16dense.env`](../../recipes/flux-qwen4-35b-qtip-bf16dense.env) (the older `recipes/flux-qwen4-35b-qtip-dspark16.env` is legacy decode-only sidecar mode).
 
 ---
 
@@ -74,8 +82,8 @@ python3 scripts/quantize_qwen4_qtip.py \
 
 ```bash
 python3 scripts/quantize_qwen4_qtip.py \
-  --src "$MODEL_ROOT/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid" \
-  --out "$MODEL_ROOT/Qwen3.8-Flash-Next-QTIP-3p4bpw-WF" \
+  --src "$FLUX_MODELS_ROOT/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid" \
+  --out "$FLUX_MODELS_ROOT/Qwen3.8-Flash-Next-QTIP-3p4bpw-WF" \
   --mixed-bpw 3.40 \
   --candidate-bpws 3.0,4.0 \
   --water-filling \
@@ -84,7 +92,7 @@ python3 scripts/quantize_qwen4_qtip.py \
   --arch sm_121a
 ```
 
-Verify the emitted `$MODEL_ROOT/Qwen3.8-Flash-Next-QTIP-3p4bpw-WF/width_profile.json` reports:
+Verify the emitted `$FLUX_MODELS_ROOT/Qwen3.8-Flash-Next-QTIP-3p4bpw-WF/width_profile.json` reports:
 - `"average_bpw": 3.4083` (`total_bytes ≈ 51.46 GB` routed MoE payload)
 - `"total_kl": 0.000090`
 
@@ -92,7 +100,7 @@ Verify the emitted `$MODEL_ROOT/Qwen3.8-Flash-Next-QTIP-3p4bpw-WF/width_profile.
 
 ## 4. Reproducing DeepSeek-V4.1-Flash-1214 `QTIP-APEX-82G-V3` (`0%` Pruning)
 
-`DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3` packs **all `384 / 384` experts across all `40` MoE layers (`0%` pruning)** into the coalesced `QTIPA002` (`PlaneU64V2`) layout consumed natively by `kernels/gb10/deepseek-v4.1-flash-next/fq15_ternary_moe.cu`.
+`DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3` packs **all `384 / 384` experts across all `40` MoE layers (`0%` pruning)** into the coalesced `QTIPA002` (`PlaneU64V2`) layout consumed natively by `kernels/gb10/deepseek-v4.1/cb3/fq15_ternary_moe.cu` (symlink to `kernels/gb10/fluxquant4/fq15_ternary_moe.cu`).
 
 ### 4.1 Architecture & Exact Format Contract
 
@@ -116,39 +124,60 @@ The complete `QTIP-APEX-V3` toolchain is checked in under [`scripts/qtip_apex_v3
 1. **Compile the `sm_121a` CUDA encoder (`qtip_apex_v3_enc.cu`):**
    `nvcc -O3 -arch=sm_121a --shared -Xcompiler -fPIC scripts/qtip_apex_v3/qtip_apex_v3_enc.cu -o "$QTIP_APEX_WORK_DIR/libqtip_apex_v3_enc.so"`
 2. **Generate the `4096`-entry bijective LUT ([`build_bij4096_lut.py`](../../scripts/qtip_apex_v3/build_bij4096_lut.py)):** constructs 2,048 golden-angle conditional-RMS χ(2) pairs plus their antipodal negations (`±p`), normalizes to unit RMS (`1.0000`), and assigns state `st ∈ [0, 4096)` via `(st * 1297 + 137) & 4095`.
-3. **Collect BOS-excluded calibration Hessians & verify Layer-16 gate ([`verify_v3_l16_gate.py`](../../scripts/qtip_apex_v3/verify_v3_l16_gate.py)):** accumulate per-layer $H_{\text{in}}$ and per-expert $H_{\text{dn}}$ with Ledoit-Wolf shrinkage (`λ = 0.12`) and verify `max_abs_err == 0.0` across `B=1..7`.
-4. **Solve the global `82.00 GiB` Lagrangian bit allocation ([`solve_apex_v3_allocation.py`](../../scripts/qtip_apex_v3/solve_apex_v3_allocation.py)):** solve the discrete marginal-distortion knapsack across all `40 × 384 = 15,360` experts to exactly `88,046,753,920` bytes (`82.00 GiB`) with `0%` pruned experts (minimum pair `(1, 2)`).
-5. **Pack all 40 layers into `QTIPA002` ([`pack_dsv41_1214_apex_v3.py`](../../scripts/qtip_apex_v3/pack_dsv41_1214_apex_v3.py)) & align router bias ([`calibrate_router_v3.py`](../../scripts/qtip_apex_v3/calibrate_router_v3.py)):** apply `H_in=1024` / `H_down=256` Hadamard transforms with `VP` baked, run Block-16 LDLQ + 12-bit Viterbi trellis encoding, emit `fq15-k384/layers/layer-{00..39}.qtipa` + `manifest.json`, and preserve MLA attention, embeddings, LM-head, MTP (`fq15-k384/mtp/*`), and SSD-streamed engram shards (`model-00047-of-00048.safetensors` & `model-00048-of-00048.safetensors`, `190 GiB` combined).
+3. **Collect BOS-excluded Hessians, `X_cal` activations & 40-layer KL sensitivity:** run the workspace Rust examples `dsv41_collect_hessians` (with `--dump-x-cal`, producing `$QTIP_APEX_WORK_DIR/hessians/expert_stats.json` and `$QTIP_APEX_WORK_DIR/xcal_v3/`) and `dsv41_formal_kl_lab` (producing `$QTIP_APEX_LAB_DIR/sensitivity_40L.json`), then optionally run [`verify_v3_l16_gate.py`](../../scripts/qtip_apex_v3/verify_v3_l16_gate.py) (`--parity-only` for standalone `B=1..7` bit-exact `max_abs_err == 0.0` verification, or full mode with Layer-16 calibration dumps).
+4. **Solve the global `82.00 GiB` Lagrangian bit allocation ([`solve_apex_v3_allocation.py`](../../scripts/qtip_apex_v3/solve_apex_v3_allocation.py)):** solves the discrete marginal-distortion knapsack across all `40 × 384 = 15,360` experts to exactly `88,046,753,920` bytes (`82.00 GiB`) with `0%` pruned experts (minimum pair `(1, 2)`).
+5. **Pack all 40 layers into `QTIPA002` ([`pack_dsv41_1214_apex_v3.py`](../../scripts/qtip_apex_v3/pack_dsv41_1214_apex_v3.py)) & align router weights + bias ([`calibrate_router_v3.py`](../../scripts/qtip_apex_v3/calibrate_router_v3.py)):** applies `H_in=1024` / `H_down=256` Hadamard transforms with `VP` baked, runs Block-16 LDLQ + 12-bit Viterbi trellis encoding, emits `fq15-k384/layers/layer-{00..39}.qtipa` + `manifest.json`, calibrates each layer's `ffn.gate.weight` + `ffn.gate.bias`, and preserves MLA attention, embeddings, LM-head, MTP (`fq15-k384/mtp/*`), and SSD-streamed engram shards (`model-00047-of-00048.safetensors` & `model-00048-of-00048.safetensors`, `190 GiB` combined).
 
 ---
 
 ## 5. Safely Cleaning Up Superseded DeepSeek QTIP Directories (Hardlink/Symlink Checklist)
 
-Because `DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3` shares the `190 GiB` NVMe engram shards (`model-00047` / `model-00048`) and base metadata/MTP files with earlier checkpoints via symlinks, **always materialize symlinks into direct hardlinks BEFORE removing older directories**:
+Because `DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3` may share the `190 GiB` NVMe engram shards (`model-00047` / `model-00048`), dense shards, or `fq15-k384/mtp/` with earlier checkpoints via file or directory symlinks, **always materialize every symlink into direct hardlinks BEFORE removing older directories**:
 
 ```bash
 # 1. Verify which symlinks inside 82G-V3 point to another checkpoint directory:
-find "$MODEL_ROOT/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3" -type l -ls
+find "$FLUX_MODELS_ROOT/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3" -type l -ls
 
-# 2. Replace every symlink inside 82G-V3 with a direct hardlink (zero extra disk cost
-#    on the same filesystem; falls back to cp if across filesystems):
-python3 - "$MODEL_ROOT/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3" <<'PY'
+# 2. Replace every file and directory symlink inside 82G-V3 with direct hardlinks
+#    (zero extra disk cost on the same filesystem; falls back to copy2 across filesystems):
+python3 - "$FLUX_MODELS_ROOT/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3" <<'PY'
 import os, pathlib, shutil, sys
+
+def link_or_copy(src: pathlib.Path, dst: pathlib.Path) -> None:
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
 root = pathlib.Path(sys.argv[1])
-for p in sorted(root.rglob("*")):
-    if p.is_symlink():
+while True:
+    links = [p for p in sorted(root.rglob("*")) if p.is_symlink()]
+    if not links:
+        break
+    for p in links:
         target = p.resolve(strict=True)
         tmp = p.with_name(p.name + ".materialize_tmp")
-        try:
-            os.link(target, tmp)
-        except OSError:
-            shutil.copy2(target, tmp)
-        os.replace(tmp, p)
+        if target.is_dir():
+            tmp.mkdir(parents=True, exist_ok=True)
+            for child in sorted(target.rglob("*")):
+                rel = child.relative_to(target)
+                out = tmp / rel
+                src = child.resolve(strict=True)
+                if src.is_dir():
+                    out.mkdir(parents=True, exist_ok=True)
+                else:
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    link_or_copy(src, out)
+            p.unlink()
+            tmp.rename(p)
+        else:
+            link_or_copy(target, tmp)
+            os.replace(tmp, p)
         print(f"materialized: {p.relative_to(root)}")
 PY
 
 # 3. Confirm ZERO symlinks remain inside 82G-V3 before deleting any older directory:
-test -z "$(find "$MODEL_ROOT/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3" -type l)" && echo "STANDALONE OK"
+test -z "$(find "$FLUX_MODELS_ROOT/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3" -type l)" && echo "STANDALONE OK"
 ```
 
 Once `STANDALONE OK` prints, older superseded DeepSeek QTIP directories (`72G-K384`, `72G-V2`, `75G-V2`, `78G-V2`, `K384`, `K384-V2`) can be removed safely, freeing ~`350 GiB` while keeping `82G-V3` (`290.7 GiB` including engram shards) 100% intact.
@@ -158,7 +187,7 @@ Once `STANDALONE OK` prints, older superseded DeepSeek QTIP directories (`72G-K3
 ## 6. Verifying & Switching Models with `flux-cli`
 
 ```bash
-# List all ready models and companion drafters
+# List all ready models, standard/uncensored mode labels, and companion drafters
 flux-cli models
 
 # Interactively pick from ready models (or switch directly with offload-first)
