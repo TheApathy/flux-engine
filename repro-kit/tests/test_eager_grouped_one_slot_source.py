@@ -69,7 +69,7 @@ class EagerCompositionSourceTests(unittest.TestCase):
             'crates/spark-runtime/src/fast_weights/mod.rs': '3293e67684a52fb842a3d40ca0f562704f9cc04148f47fca84a6883b3b5b5bfa',
             'crates/spark-runtime/src/fast_weights/routed_groups.rs': 'e25f2f5b7232419438dd9b29dd91d35d01aadf985c884262307fd50055edb95f',
             'crates/spark-runtime/src/weights/routed_backing.rs': '89b62f7e6faa8a61929802c0d6c4b5999568645f759e685badc2d39596e210f2',
-            'crates/spark-server/src/main_modules/serve_phases/weights.rs': '290b29ddd851be1d4ae15257e8724a7d600ab9dcd524f37067d73d6b1d7e4dd7',
+            'crates/spark-server/src/main_modules/serve_phases/weights.rs': '961c1eb02e7b57da3120309ad84de02fe13b77b4037b5c3b40fbaf5a573c7921',
             'crates/spark-runtime/src/fast_weights/bounce_copy.rs': 'ae301b91c303a9d5c55ff4b92e131dea24b343450185583ee0bbeab5094916db',
             'crates/spark-runtime/src/fast_weights/bounce_copy_tests.rs': '5c0889e2547e86a0359aacf62f768f98616ee9fdcb37e77e12b9e257025ee462',
         }

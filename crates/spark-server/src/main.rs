@@ -160,6 +160,8 @@ fn record_profile_owned_alias(
 /// Synchronize aliases before constructing the asynchronous runtime. Values stay
 /// raw so each relevant selector's strict parser can diagnose non-Unicode input.
 fn sync_flux_env_aliases() {
+    // Snapshot inherited profile-set keys before `main` mutates process `environ`.
+    main_modules::swap_env::init();
     let vars: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     for (key, value) in vars {
         if let Some((atlas_key, value)) =
@@ -194,8 +196,6 @@ fn sync_dflash_lookup_controls() {
 }
 
 fn main() -> Result<()> {
-    // Snapshot inherited profile-set keys before `main` mutates process `environ`.
-    main_modules::swap_env::init();
     sync_flux_env_aliases();
     sync_dflash_lookup_controls();
     // Parse CLI before starting the Tokio runtime so process-wide env setup
