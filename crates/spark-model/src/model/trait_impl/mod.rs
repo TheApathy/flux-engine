@@ -67,6 +67,9 @@ impl Model for TransformerModel {
         self.ensure_verify_healthy()?;
         self.prepare_vision_embed_dispatch(images)
     }
+    fn apply_vision_cache_salt(&self, seq: &mut SequenceState) {
+        self.apply_vision_cache_salt_dispatch(seq);
+    }
     fn prefill(&self, tokens: &[u32], seq: &mut SequenceState, stream: u64) -> Result<DevicePtr> {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
@@ -1648,19 +1651,25 @@ impl Model for TransformerModel {
             || seq.collect_prompt_logprobs
             || seq.hss_window_start() > 0
             || self.is_mla()
-            || self.tokens_have_vision_pad(prompt_tokens)
+            || self.vision_prefix_cache_bypass(prompt_tokens, seq)
         {
             return chunk_len;
         }
         let bs = self.kv_cache.lock().block_size();
         let fast_widths = self.fast_prefill_chunk_widths();
-        prefill_b::marconi_tail_checkpoint_cap(
+        let capped = prefill_b::marconi_tail_checkpoint_cap(
             chunk_start,
             chunk_len,
             prompt_tokens.len(),
             bs,
             &fast_widths,
-        )
+        );
+        if capped < chunk_len
+            && self.split_is_inside_vision_pad(prompt_tokens, chunk_start + capped)
+        {
+            return chunk_len;
+        }
+        capped
     }
     fn decode_logits_fp32(&self) -> bool {
         self.decode_logits_fp32_dispatch()

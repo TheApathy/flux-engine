@@ -28,12 +28,30 @@ mod tests_identity;
 
 pub(crate) const MAX_AGGREGATE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Combine a caller-supplied `base_salt` with a published vision aggregate's
+/// content fingerprint into a guaranteed non-zero prefix-cache salt.
+///
+/// Keeping the output non-zero guarantees multimodal entries never share the
+/// unsalted (`0`) text-only radix root while preserving caller `base_salt`
+/// isolation across tenants.
+#[inline]
+pub(crate) fn mix_vision_cache_salt(base_salt: u64, vision_fingerprint: u64) -> u64 {
+    let mut z = base_salt.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ vision_fingerprint.rotate_left(17)
+        ^ 0x5649_5349_4f4e_5f53;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^= z >> 31;
+    if z == 0 { 1 } else { z }
+}
+
 pub(crate) struct VisionEmbeddingState {
     buffer: DevicePtr,
     capacity: usize,
     max_rows: usize,
     max_sequences: usize,
     published: Option<(layout::ImageLayout, Option<cache::ExactCacheKey>)>,
+    published_fingerprint: Option<u64>,
     streams: BTreeSet<u64>,
 }
 
@@ -45,6 +63,7 @@ impl VisionEmbeddingState {
             max_rows,
             max_sequences,
             published: None,
+            published_fingerprint: None,
             streams: BTreeSet::new(),
         }
     }
@@ -53,8 +72,13 @@ impl VisionEmbeddingState {
         self.published.is_some()
     }
 
+    pub fn published_fingerprint(&self) -> Option<u64> {
+        self.published_fingerprint
+    }
+
     pub fn invalidate(&mut self) {
         self.published = None;
+        self.published_fingerprint = None;
     }
 
     /// Returns true only on a valid cache hit. Errors leave no published rows.
@@ -72,6 +96,7 @@ impl VisionEmbeddingState {
         F: FnMut(&[f32], usize, usize) -> Result<(DevicePtr, usize)>,
     {
         let old = self.published.take();
+        self.published_fingerprint = None;
         if images.is_empty() {
             return Ok(false);
         }
@@ -80,10 +105,11 @@ impl VisionEmbeddingState {
             "Qwen image preparation requires max-concurrent-sequences>=1"
         );
         let layout = layout::ImageLayout::validate(images, geometry, self.max_rows)?;
-        let fingerprint = cache.then(|| layout::cache_key(images, geometry, variant));
+        let content_fingerprint = layout::cache_key(images, geometry, variant);
+        let cache_fingerprint = cache.then_some(content_fingerprint);
         if let Some((previous, previous_key)) = old
             && previous == layout
-            && fingerprint.is_some_and(|hash| {
+            && cache_fingerprint.is_some_and(|hash| {
                 previous_key
                     .as_ref()
                     .is_some_and(|key| key.matches(images, variant, hash))
@@ -94,6 +120,7 @@ impl VisionEmbeddingState {
                 "invalid cached vision allocation"
             );
             self.published = Some((previous, previous_key));
+            self.published_fingerprint = Some(content_fingerprint);
             return Ok(true);
         }
         // Previous consumers can use a different stream. Drain before reuse/free.
@@ -138,10 +165,11 @@ impl VisionEmbeddingState {
         }
         ensure!(offset == layout.bytes, "incomplete vision aggregate");
         gpu.synchronize(stream)?;
-        let key = fingerprint.and_then(|hash| {
+        let key = cache_fingerprint.and_then(|hash| {
             cache::ExactCacheKey::capture(images, variant, hash, cache::MAX_CACHE_INPUT_BYTES)
         });
         self.published = Some((layout, key));
+        self.published_fingerprint = Some(content_fingerprint);
         Ok(false)
     }
 

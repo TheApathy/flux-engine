@@ -113,6 +113,19 @@ impl TransformerModel {
         Ok(())
     }
 
+    pub(in crate::model) fn apply_vision_cache_salt_dispatch(
+        &self,
+        seq: &mut crate::traits::SequenceState,
+    ) {
+        if seq.vision_cache_salt_applied {
+            return;
+        }
+        if let Some(fp) = self.vision_embeddings.lock().published_fingerprint() {
+            seq.cache_salt = super::mix_vision_cache_salt(seq.cache_salt, fp);
+            seq.vision_cache_salt_applied = true;
+        }
+    }
+
     pub(in crate::model) fn vision_prompt_present(&self, tokens: &[u32]) -> bool {
         self.vision_embeddings.lock().is_ready()
             || self

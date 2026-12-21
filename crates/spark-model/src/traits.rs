@@ -158,6 +158,9 @@ pub struct SequenceState {
     /// Deterministic `cache_salt` hash (`0` when unsalted) isolating prefix-cache
     /// lookups, insertions, and snapshots across requests with distinct salts.
     pub cache_salt: u64,
+    /// True once `cache_salt` has been domain-mixed with the published vision
+    /// aggregate fingerprint, enabling collision-free multimodal prefix caching.
+    pub vision_cache_salt_applied: bool,
     /// Opt-in request flag: when `true`, prefill computes exact teacher-forced
     /// full-vocabulary `log_softmax` for every prompt token (`1..prompt_len`) in
     /// bounded `<= 32`-row tiles without allocating full-prompt `[L, V]` logits.
@@ -271,6 +274,7 @@ impl SequenceState {
             marconi_skip_to: 0,
             session_hash: 0,
             cache_salt: 0,
+            vision_cache_salt_applied: false,
             collect_prompt_logprobs: false,
             collect_prompt_top_logprobs: 0,
             prompt_logprobs: Vec::new(),

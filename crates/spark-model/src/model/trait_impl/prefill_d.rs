@@ -28,7 +28,7 @@ impl TransformerModel {
         bs: usize,
         stream: u64,
     ) {
-        if self.tokens_have_vision_pad(tokens) {
+        if self.vision_prefix_cache_bypass(tokens, seq) {
             // Vision prefill: snapshot would be image-tainted and token IDs
             // collide across distinct images, so skip both snapshot save
             // (avoiding spurious cache eviction + GPU D2D copies) and radix
@@ -134,7 +134,7 @@ impl TransformerModel {
         bs: usize,
         stream: u64,
     ) {
-        if self.tokens_have_vision_pad(tokens) {
+        if self.vision_prefix_cache_bypass(tokens, seq) {
             // Vision prefill: snapshot would be image-tainted and token IDs
             // collide across distinct images, so skip both snapshot save and
             // radix prefix insertion.

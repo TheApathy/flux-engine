@@ -24,6 +24,7 @@ struct LeafLogitsMeta {
     token_len: usize,
     tokens_digest: u64,
     session_hash: u64,
+    cache_salt: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +106,7 @@ impl LeafLogitsCache {
         snap_id: usize,
         tokens: &[u32],
         session_hash: u64,
+        cache_salt: u64,
         src_logits: DevicePtr,
         gpu: &dyn GpuBackend,
         stream: u64,
@@ -120,12 +122,19 @@ impl LeafLogitsCache {
                 token_len: tokens.len(),
                 tokens_digest: digest_tokens(tokens),
                 session_hash,
+                cache_salt,
             },
         );
         Ok(())
     }
 
-    pub(crate) fn matches(&self, snap_id: usize, tokens: &[u32], session_hash: u64) -> bool {
+    pub(crate) fn matches(
+        &self,
+        snap_id: usize,
+        tokens: &[u32],
+        session_hash: u64,
+        cache_salt: u64,
+    ) -> bool {
         if !self.is_enabled() || snap_id >= self.num_slots {
             return false;
         }
@@ -134,7 +143,10 @@ impl LeafLogitsCache {
         };
         let session_ok =
             session_hash == 0 || meta.session_hash == 0 || meta.session_hash == session_hash;
-        session_ok && meta.token_len == tokens.len() && meta.tokens_digest == digest_tokens(tokens)
+        session_ok
+            && meta.cache_salt == cache_salt
+            && meta.token_len == tokens.len()
+            && meta.tokens_digest == digest_tokens(tokens)
     }
 
     pub(crate) fn arm_seq_slot(
@@ -143,6 +155,7 @@ impl LeafLogitsCache {
         snap_id: usize,
         tokens: &[u32],
         session_hash: u64,
+        cache_salt: u64,
     ) {
         if !self.is_enabled() || snap_id >= self.num_slots {
             return;
@@ -155,6 +168,7 @@ impl LeafLogitsCache {
                     token_len: tokens.len(),
                     tokens_digest: digest_tokens(tokens),
                     session_hash,
+                    cache_salt,
                 },
             },
         );
@@ -165,6 +179,7 @@ impl LeafLogitsCache {
         seq_slot: usize,
         tokens: &[u32],
         session_hash: u64,
+        cache_salt: u64,
         dst_logits: DevicePtr,
         gpu: &dyn GpuBackend,
         stream: u64,
@@ -176,6 +191,7 @@ impl LeafLogitsCache {
             return Ok(false);
         };
         if armed.snap_id >= self.num_slots
+            || armed.meta.cache_salt != cache_salt
             || armed.meta.token_len != tokens.len()
             || armed.meta.tokens_digest != digest_tokens(tokens)
             || (session_hash != 0
@@ -221,16 +237,17 @@ mod tests {
         };
         let toks = [1u32, 2, 3, 4];
         assert!(!cache.is_enabled());
-        assert!(!cache.matches(0, &toks, 0));
+        assert!(!cache.matches(0, &toks, 0, 0));
     }
 
     #[test]
-    fn invalidate_breaks_armed_slot_restore_eligibility() {
+    fn invalidate_and_cache_salt_gate_restore_eligibility() {
         let toks = [10u32, 20, 30, 40];
         let meta = LeafLogitsMeta {
             token_len: toks.len(),
             tokens_digest: digest_tokens(&toks),
             session_hash: 42,
+            cache_salt: 0xABCD,
         };
         let cache = LeafLogitsCache {
             slab: DevicePtr(0x1000),
@@ -239,10 +256,12 @@ mod tests {
             entries: Mutex::new(HashMap::from([(2, meta)])),
             armed_slots: Mutex::new(HashMap::new()),
         };
-        assert!(cache.matches(2, &toks, 42));
-        assert!(!cache.matches(2, &toks, 99));
-        cache.arm_seq_slot(0, 2, &toks, 42);
+        assert!(cache.matches(2, &toks, 42, 0xABCD));
+        assert!(!cache.matches(2, &toks, 99, 0xABCD));
+        assert!(!cache.matches(2, &toks, 42, 0));
+        assert!(!cache.matches(2, &toks, 42, 0x1234));
+        cache.arm_seq_slot(0, 2, &toks, 42, 0xABCD);
         cache.invalidate(2);
-        assert!(!cache.matches(2, &toks, 42));
+        assert!(!cache.matches(2, &toks, 42, 0xABCD));
     }
 }

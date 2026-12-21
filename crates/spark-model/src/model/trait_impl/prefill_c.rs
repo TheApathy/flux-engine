@@ -184,11 +184,12 @@ impl TransformerModel {
 
         // ── 2. Prefix cache lookup + block allocation for full sequence ──
         let bs = kv_cache.block_size();
-        let prefix_match = if seq.collect_prompt_logprobs || self.tokens_have_vision_pad(tokens) {
-            spark_runtime::prefix_cache::PrefixMatch::empty()
-        } else {
-            self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
-        };
+        let prefix_match =
+            if seq.collect_prompt_logprobs || self.vision_prefix_cache_bypass(tokens, seq) {
+                spark_runtime::prefix_cache::PrefixMatch::empty()
+            } else {
+                self.lookup_prefill_prefix(tokens, bs, seq.session_hash)
+            };
         let matched = prefix_match.matched_tokens;
         seq.cached_prefix_tokens = matched;
         // Record the original prompt length for cache_sequence bookkeeping.

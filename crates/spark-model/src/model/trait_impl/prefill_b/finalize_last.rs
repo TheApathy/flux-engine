@@ -234,9 +234,15 @@ impl TransformerModel {
         // blocks). Saving an SSM snapshot at an unaligned `tokens.len()` can
         // never be restored and would evict valid block-aligned checkpoints.
         let noncausal_spans = seq.rotary_positions.noncausal_spans();
-        let has_vision_pad = self.tokens_have_vision_pad(tokens);
-        let save_aligned_ssm =
-            !has_vision_pad && bs > 0 && tokens.len() >= bs && tokens.len().is_multiple_of(bs);
+        let bypass_vision_cache = self.vision_prefix_cache_bypass(tokens, seq);
+        let save_aligned_ssm = !bypass_vision_cache
+            && bs > 0
+            && tokens.len() >= bs
+            && tokens.len().is_multiple_of(bs)
+            && !spark_runtime::prefix_cache::is_interior_of_noncausal_span(
+                tokens.len(),
+                &noncausal_spans,
+            );
         let mut snap_saved = None;
         if self.prefix_cache.is_active() && self.ssm_snapshots.is_enabled() && save_aligned_ssm {
             let snap_result = match self.ssm_snapshots.save(
@@ -280,7 +286,7 @@ impl TransformerModel {
         let qsa_populated =
             self.config.is_qwen4_exp() && self.config.qwen4_qsa && seq.qwen4_qsa_required;
         if let Some(snap_id) = snap_saved {
-            if self.tokens_have_vision_pad(tokens) {
+            if bypass_vision_cache {
                 self.leaf_logits_cache.invalidate(snap_id);
                 self.ssm_snapshots.free(snap_id);
             } else {
@@ -288,6 +294,7 @@ impl TransformerModel {
                     snap_id,
                     tokens,
                     seq.session_hash,
+                    seq.cache_salt,
                     self.decode_logits_ptr(),
                     self.gpu.as_ref(),
                     stream,
@@ -323,7 +330,7 @@ impl TransformerModel {
                     self.ssm_snapshots.free(old);
                 }
             }
-        } else if !self.tokens_have_vision_pad(tokens) {
+        } else if !bypass_vision_cache {
             // Insert only complete, immutable full blocks so the active
             // sequence retains exclusive ownership (`ref_count == 1`) of any
             // partially filled writable tail block.
