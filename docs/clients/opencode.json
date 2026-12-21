@@ -11,6 +11,9 @@
       "models": {
         "qwen3.8-flash-next": {
           "name": "Qwen3.8-Flash-Next (NVFP4)",
+          "options": {
+            "temperature": 0.6
+          },
           "limit": {
             "context": 262144,
             "output": 32768
@@ -18,6 +21,9 @@
         },
         "qwen3.8-27b": {
           "name": "Qwen3.8-27B (NVFP4)",
+          "options": {
+            "temperature": 0.6
+          },
           "limit": {
             "context": 131072,
             "output": 16384

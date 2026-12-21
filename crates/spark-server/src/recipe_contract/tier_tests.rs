@@ -115,7 +115,6 @@ fn pruned_dead_and_false_positive_vars_stay_absent_from_catalog() {
         "ATLAS_STARTUP_LEDGER",
         "ATLAS_TRACE",
         "FLUX_ACTIVE_ARGV_FILE",
-        "FLUX_MODELS_ROOT",
         "FLUX_OPT_OUT",
         "FLUX_QUIET",
         // Test/bench/example-only literals
@@ -139,6 +138,9 @@ fn pruned_dead_and_false_positive_vars_stay_absent_from_catalog() {
         "FLUX_MEM_FLOOR_MARGIN_MIB",
         "ATLAS_LOG_TOOL_RAW",
         "FLUX_LOG_TOOL_RAW",
+        "FLUX_MODELS_ROOT",
+        "ATLAS_TOOL_LOOP_GUARD",
+        "FLUX_TOOL_LOOP_GUARD",
     ] {
         assert!(
             c.has_reader(recovered),

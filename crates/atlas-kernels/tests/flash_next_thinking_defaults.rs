@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Flash-Next thinking defaults: thinking requests sample at the checkpoint's
-//! generation_config.json, while the thinking-off presets stay greedy for the
-//! release identity gates.
+//! generation_config.json, `non_thinking` stays greedy for release identity
+//! gates, and `tools` uses T=0.6 / top_p=0.95 so nothink tool turns do not fall
+//! into a greedy self-reinforcing tool-call attractor (issue #42).
 
 use std::path::PathBuf;
 
@@ -38,12 +39,15 @@ fn flash_next_thinking_presets_match_generation_config() {
 }
 
 #[test]
-fn flash_next_thinking_off_presets_stay_greedy() {
+fn flash_next_thinking_off_presets_match_contract() {
     let value = model_toml("qwen3.8-flash-next");
-    for category in ["non_thinking", "tools"] {
-        let (temperature, _, _, presence) = preset(&value, category);
-        assert_eq!((temperature, presence), (0.0, 0.0), "{category}");
-    }
+    let (non_think_temp, _, _, non_think_presence) = preset(&value, "non_thinking");
+    assert_eq!(
+        (non_think_temp, non_think_presence),
+        (0.0, 0.0),
+        "non_thinking"
+    );
+    assert_eq!(preset(&value, "tools"), (0.6, 0.95, 20, 0.0), "tools");
     let behavior = value.get("behavior").expect("[behavior]");
     assert_eq!(
         behavior.get("thinking_default").and_then(|v| v.as_bool()),
@@ -66,7 +70,8 @@ fn compiled_flash_next_presets_agree_with_model_toml() {
             assert_eq!(s.thinking_text.temperature, 1.0);
             assert_eq!(s.thinking_coding.temperature, 1.0);
             assert_eq!(s.non_thinking.temperature, 0.0);
-            assert_eq!(s.tools.temperature, 0.0);
+            assert_eq!(s.tools.temperature, 0.6);
+            assert_eq!(s.tools.top_p, 0.95);
         }
     }
 }

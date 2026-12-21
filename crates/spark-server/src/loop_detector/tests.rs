@@ -173,3 +173,150 @@ fn signature_below_min_tokens_is_empty() {
         "1-token text below MIN_CHANNEL_TOKENS must yield empty signature"
     );
 }
+
+#[test]
+fn short_identical_tool_calls_below_min_tokens_fire_suppress() {
+    // Regression for issue #42: `webfetch({"url":"https://lite.es"})` has only
+    // 5 alphanumeric tokens (< MIN_CHANNEL_TOKENS=8) and used to produce an
+    // empty signature, letting 62 identical calls slip past the detector.
+    let args = r#"{"url":"https://lite.es"}"#;
+    let recent = vec![
+        sig_with_tool("", "webfetch", args),
+        sig_with_tool("", "webfetch", args),
+        sig_with_tool("", "webfetch", args),
+        sig_with_tool("", "webfetch", args),
+    ];
+    let v = detect(&recent);
+    assert_eq!(
+        v,
+        LoopState::Suppress {
+            score: 1.0,
+            run_length: 4,
+            channel: SimilarityChannel::Tools,
+            period: 1,
+        }
+    );
+}
+
+#[test]
+fn short_tool_calls_trailing_slash_variant_matches() {
+    // Issue #42 replay: repetition_penalty shifted the URL to a trailing-slash
+    // variant of the same failing call; canonical hashing catches it.
+    let a = r#"{"url":"https://lite.es"}"#;
+    let b = r#"{"url":"https://lite.es/"}"#;
+    let recent = vec![
+        sig_with_tool("", "webfetch", b),
+        sig_with_tool("", "webfetch", a),
+        sig_with_tool("", "webfetch", b),
+        sig_with_tool("", "webfetch", a),
+    ];
+    let v = detect(&recent);
+    assert!(
+        matches!(
+            v,
+            LoopState::Suppress {
+                run_length: 4,
+                channel: SimilarityChannel::Tools,
+                period: 1,
+                ..
+            }
+        ),
+        "trailing-slash URL variant must trigger Suppress: {v:?}"
+    );
+}
+
+#[test]
+fn short_tool_calls_differing_only_in_punctuation_stay_distinct() {
+    let recent = vec![
+        sig_with_tool("", "calc", r#"{"n":-1}"#),
+        sig_with_tool("", "calc", r#"{"n":1}"#),
+        sig_with_tool("", "calc", r#"{"n":-2}"#),
+        sig_with_tool("", "calc", r#"{"n":2}"#),
+    ];
+    assert_eq!(detect(&recent), LoopState::None);
+}
+
+#[test]
+fn alternating_ab_tool_loop_hints_at_4_and_suppresses_at_5() {
+    // Regression for issue #42 incident #2: alternating A-B-A-B shell commands.
+    let a = sig_with_tool("", "Bash", r#"{"command":"git status --short"}"#);
+    let b = sig_with_tool("", "Bash", r#"{"command":"cargo check --lib"}"#);
+
+    let four = vec![b.clone(), a.clone(), b.clone(), a.clone()];
+    assert_eq!(
+        detect(&four),
+        LoopState::Hint {
+            score: 1.0,
+            run_length: 4,
+            channel: SimilarityChannel::Tools,
+            period: 2,
+        }
+    );
+
+    let five = vec![a.clone(), b.clone(), a.clone(), b.clone(), a.clone()];
+    assert_eq!(
+        detect(&five),
+        LoopState::Suppress {
+            score: 1.0,
+            run_length: 5,
+            channel: SimilarityChannel::Tools,
+            period: 2,
+        }
+    );
+}
+
+#[test]
+fn alternating_abc_tool_loop_hints_at_6_and_suppresses_at_7() {
+    let a = sig_with_tool("", "read_file", r#"{"path":"src/a.rs"}"#);
+    let b = sig_with_tool("", "read_file", r#"{"path":"src/b.rs"}"#);
+    let c = sig_with_tool("", "read_file", r#"{"path":"src/c.rs"}"#);
+
+    let six = vec![
+        c.clone(),
+        b.clone(),
+        a.clone(),
+        c.clone(),
+        b.clone(),
+        a.clone(),
+    ];
+    assert_eq!(
+        detect(&six),
+        LoopState::Hint {
+            score: 1.0,
+            run_length: 6,
+            channel: SimilarityChannel::Tools,
+            period: 3,
+        }
+    );
+
+    let seven = vec![
+        a.clone(),
+        c.clone(),
+        b.clone(),
+        a.clone(),
+        c.clone(),
+        b.clone(),
+        a.clone(),
+    ];
+    assert_eq!(
+        detect(&seven),
+        LoopState::Suppress {
+            score: 1.0,
+            run_length: 7,
+            channel: SimilarityChannel::Tools,
+            period: 3,
+        }
+    );
+}
+
+#[test]
+fn partial_alternation_does_not_false_positive() {
+    let a = sig_with_tool("", "Bash", r#"{"command":"ls src"}"#);
+    let b = sig_with_tool("", "Bash", r#"{"command":"cat Cargo.toml"}"#);
+    let c = sig_with_tool("", "Bash", r#"{"command":"git diff"}"#);
+    assert_eq!(
+        detect(&[a.clone(), b.clone(), a.clone(), c.clone()]),
+        LoopState::None
+    );
+    assert_eq!(detect(&[b, a.clone(), c, a]), LoopState::None);
+}
