@@ -111,11 +111,14 @@ Verify the emitted `$MODEL_ROOT/Qwen3.8-Flash-Next-QTIP-3p4bpw-WF/width_profile.
 
 ### 4.2 End-to-End Packing Pipeline Stages
 
-1. **Generate the `4096`-entry bijective LUT (`qtip_lut4096_f16.bin`):** construct 2,048 golden-angle conditional-RMS χ(2) pairs plus their antipodal negations (`±p`), normalize to unit RMS (`1.0000`), and assign state `st ∈ [0, 4096)` via `(st * 1297 + 137) & 4095`.
-2. **Collect BOS-excluded calibration Hessians:** run a balanced code/math/tool/prose calibration corpus through the FP8 reference model to accumulate per-layer input Hessians $H_{\text{in}}$ and per-expert down-projection Hessians $H_{\text{dn}}$, applying Ledoit-Wolf shrinkage (`λ = 0.12`).
-3. **Solve the global `82.00 GiB` water-filling bit allocation (`B=1..7`):** compute empirical held-out distortion curves $D_{\text{emp}}(B)$ on `(w1/w3, w2)` per expert weighted by calibration router mass and solve the discrete marginal-distortion knapsack across all `40 × 384 = 15,360` experts to exactly `88,046,753,920` bytes (`82.00 GiB`) with `0%` pruned experts (minimum pair `(1, 2)`).
-4. **Encode all 40 layers into `QTIPA002` (`PlaneU64V2`):** apply `H_in=1024` / `H_down=256` Hadamard transforms with `VP` baked, run Block-16 LDLQ + 12-bit Viterbi trellis encoding (`st12 = ((st12 >> 1) | ((u & 1) << 11)) & 0xFFF` for `B=1`, generalized `B`-bit shift for `B=1..7`), and emit `fq15-k384/layers/layer-{00..39}.qtipa` + `fq15-k384/manifest.json`.
-5. **Calibrate router bias & attach non-MoE shards:** preserve MLA attention, embeddings, LM-head, MTP (`fq15-k384/mtp/*`), and SSD-streamed engram shards (`model-00047-of-00048.safetensors` & `model-00048-of-00048.safetensors`, `190 GiB` combined) in the checkpoint directory.
+The complete `QTIP-APEX-V3` toolchain is checked in under [`scripts/qtip_apex_v3/`](../../scripts/qtip_apex_v3/README.md):
+
+1. **Compile the `sm_121a` CUDA encoder (`qtip_apex_v3_enc.cu`):**
+   `nvcc -O3 -arch=sm_121a --shared -Xcompiler -fPIC scripts/qtip_apex_v3/qtip_apex_v3_enc.cu -o "$QTIP_APEX_WORK_DIR/libqtip_apex_v3_enc.so"`
+2. **Generate the `4096`-entry bijective LUT ([`build_bij4096_lut.py`](../../scripts/qtip_apex_v3/build_bij4096_lut.py)):** constructs 2,048 golden-angle conditional-RMS χ(2) pairs plus their antipodal negations (`±p`), normalizes to unit RMS (`1.0000`), and assigns state `st ∈ [0, 4096)` via `(st * 1297 + 137) & 4095`.
+3. **Collect BOS-excluded calibration Hessians & verify Layer-16 gate ([`verify_v3_l16_gate.py`](../../scripts/qtip_apex_v3/verify_v3_l16_gate.py)):** accumulate per-layer $H_{\text{in}}$ and per-expert $H_{\text{dn}}$ with Ledoit-Wolf shrinkage (`λ = 0.12`) and verify `max_abs_err == 0.0` across `B=1..7`.
+4. **Solve the global `82.00 GiB` Lagrangian bit allocation ([`solve_apex_v3_allocation.py`](../../scripts/qtip_apex_v3/solve_apex_v3_allocation.py)):** solve the discrete marginal-distortion knapsack across all `40 × 384 = 15,360` experts to exactly `88,046,753,920` bytes (`82.00 GiB`) with `0%` pruned experts (minimum pair `(1, 2)`).
+5. **Pack all 40 layers into `QTIPA002` ([`pack_dsv41_1214_apex_v3.py`](../../scripts/qtip_apex_v3/pack_dsv41_1214_apex_v3.py)) & align router bias ([`calibrate_router_v3.py`](../../scripts/qtip_apex_v3/calibrate_router_v3.py)):** apply `H_in=1024` / `H_down=256` Hadamard transforms with `VP` baked, run Block-16 LDLQ + 12-bit Viterbi trellis encoding, emit `fq15-k384/layers/layer-{00..39}.qtipa` + `manifest.json`, and preserve MLA attention, embeddings, LM-head, MTP (`fq15-k384/mtp/*`), and SSD-streamed engram shards (`model-00047-of-00048.safetensors` & `model-00048-of-00048.safetensors`, `190 GiB` combined).
 
 ---
 

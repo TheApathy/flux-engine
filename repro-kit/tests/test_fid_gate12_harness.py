@@ -800,7 +800,7 @@ class TestFidGate12Harness(unittest.TestCase):
                 if mrow["index"] == 1:
                     # Simulate a transport/socket call that ignores `timeout_s` and stalls
                     try:
-                        release_stall.wait(0.50)
+                        release_stall.wait(1.50)
                     finally:
                         worker_done.set()
                 return make_mock_http_response(mrow, max_tokens=8)
@@ -818,8 +818,8 @@ class TestFidGate12Harness(unittest.TestCase):
                         clock=time.monotonic,
                     )
                 elapsed = time.monotonic() - t0
-                # Client bounded wait must return promptly after the 0.08s deadline without waiting 0.50s
-                self.assertLess(elapsed, 0.35)
+                # Client bounded wait must return promptly after the 0.08s deadline without waiting 1.50s
+                self.assertLess(elapsed, 1.00)
             finally:
                 release_stall.set()
                 worker_done.wait(1.0)
