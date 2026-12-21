@@ -630,8 +630,14 @@ class ContainerTagAndDiagnosticsTests(TestCase):
     def test_sm120_dockerfile_hygiene_and_privacy(self):
         self.assertTrue(SM120_DOCKERFILE.is_file(), f"Missing {SM120_DOCKERFILE}")
         text = SM120_DOCKERFILE.read_text(encoding="utf-8")
-        self.assertIn("--platform=linux/amd64 nvidia/cuda:13.0.0-devel-ubuntu24.04", text)
-        self.assertIn("--platform=linux/amd64 nvidia/cuda:13.0.0-runtime-ubuntu24.04", text)
+        self.assertRegex(
+            text,
+            r"(?m)^FROM --platform=linux/amd64 nvidia/cuda:13\.0\.\d+-devel-ubuntu24\.04@sha256:[0-9a-f]{64}\b",
+        )
+        self.assertRegex(
+            text,
+            r"(?m)^FROM --platform=linux/amd64 nvidia/cuda:13\.0\.\d+-runtime-ubuntu24\.04@sha256:[0-9a-f]{64}\b",
+        )
         self.assertIn("ARG FLUX_TARGET_HW=rtx6000", text)
         self.assertIn("libnccl2", text)
         self.assertIn('ge "2.28"', text)
@@ -657,8 +663,14 @@ class ContainerTagAndDiagnosticsTests(TestCase):
         gb10_dockerfile = SM120_DOCKERFILE.parent.parent / "gb10" / "Dockerfile"
         self.assertTrue(gb10_dockerfile.is_file(), f"Missing {gb10_dockerfile}")
         text = gb10_dockerfile.read_text(encoding="utf-8")
-        self.assertIn("--platform=linux/arm64 nvidia/cuda:13.0.0-devel-ubuntu24.04", text)
-        self.assertIn("--platform=linux/arm64 nvidia/cuda:13.0.0-runtime-ubuntu24.04", text)
+        self.assertRegex(
+            text,
+            r"(?m)^FROM --platform=linux/arm64 nvidia/cuda:13\.0\.\d+-devel-ubuntu24\.04@sha256:[0-9a-f]{64}\b",
+        )
+        self.assertRegex(
+            text,
+            r"(?m)^FROM --platform=linux/arm64 nvidia/cuda:13\.0\.\d+-runtime-ubuntu24\.04@sha256:[0-9a-f]{64}\b",
+        )
         self.assertIn("ARG FLUX_TARGET_HW=gb10", text)
         self.assertIn('ARG FLASHINFER_REV=74fb3fb8a64cd36b8f4452a5ef1a7f865eef013e', text)
         self.assertIn('ENV FLASHINFER_HOME=/opt/fi_src', text)

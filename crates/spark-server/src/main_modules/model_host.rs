@@ -105,6 +105,9 @@ pub struct ModelHost {
     tui_handles: parking_lot::RwLock<Option<std::sync::mpsc::Sender<crate::tui::RunHandles>>>,
     /// Process-scoped TripleKV async L3 -> L2 prefix prefetcher (`/v1/kv_cache/prefetch`).
     kv_prefetcher: Arc<crate::api::kv_prefetch::KvPrefetcher>,
+    /// Atomic latch preventing concurrent `/v1/models/unload` and `/v1/models/switch`
+    /// requests from scheduling overlapping re-exec transitions during the response-flush window.
+    transition_in_flight: std::sync::atomic::AtomicBool,
 }
 
 impl ModelHost {
@@ -132,6 +135,7 @@ impl ModelHost {
             process: parking_lot::RwLock::new(None),
             tui_handles: parking_lot::RwLock::new(None),
             kv_prefetcher,
+            transition_in_flight: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -319,6 +323,25 @@ impl ModelHost {
 
     pub fn is_loaded(&self) -> bool {
         self.current.read().is_some()
+    }
+
+    /// Attempt to acquire the process-wide model transition latch (`unload` / `switch`).
+    ///
+    /// Returns `true` when the caller now owns the transition, or `false` if another
+    /// transition is already scheduled or in flight.
+    #[must_use]
+    pub fn try_begin_transition(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.transition_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    /// Release the model transition latch if a scheduled transition fails before `exec`
+    /// or finishes without replacing the process.
+    pub fn finish_transition(&self) {
+        use std::sync::atomic::Ordering;
+        self.transition_in_flight.store(false, Ordering::Release);
     }
 }
 

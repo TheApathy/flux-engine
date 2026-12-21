@@ -700,65 +700,16 @@ pub(crate) fn build_switch_argv(
     });
     let mt = model_type.as_deref().unwrap_or("");
 
-    let mut argv = vec![
-        "flux-cli".to_string(),
-        "serve".to_string(),
-        req.model.clone(),
-    ];
-
-    if let Some(draft_path) = req.drafter_path.as_deref() {
-        argv.push("--dflash".to_string());
-        argv.push("--draft-model".to_string());
-        argv.push(draft_path.to_string_lossy().into_owned());
-        match mt {
-            "muse_glimmer" => {
-                argv.extend([
-                    "--dflash-gamma".to_string(),
-                    "15".to_string(),
-                    "--dflash-window-size".to_string(),
-                    "2048".to_string(),
-                    "--dflash-quantization".to_string(),
-                    "nvfp4".to_string(),
-                ]);
-            }
-            "glm5_next" => {
-                argv.extend([
-                    "--dflash-gamma".to_string(),
-                    "8".to_string(),
-                    "--dflash-window-size".to_string(),
-                    "2048".to_string(),
-                ]);
-            }
-            _ => {}
-        }
-    }
-
-    let qwen4_family = super::model_catalog::is_qwen4_family(mt);
-    let effective_max_seq_len = req
-        .max_seq_len
-        .or_else(|| (mt == "glm5_next" && req.drafter_path.is_some()).then_some(2048));
-    if let Some(max_seq) = effective_max_seq_len {
-        argv.push("--max-seq-len".to_string());
-        argv.push(max_seq.to_string());
-    }
-    let effective_max_batch = req
-        .max_batch_size
-        .or_else(|| (qwen4_family && req.drafter_path.is_some()).then_some(1));
-    if let Some(max_batch) = effective_max_batch {
-        argv.push("--max-batch-size".to_string());
-        argv.push(max_batch.to_string());
-    }
-    let effective_kv_dtype = req
-        .kv_cache_dtype
-        .as_deref()
-        .or_else(|| (mt == "muse_glimmer" || qwen4_family).then_some("bf16"));
-    if let Some(kv) = effective_kv_dtype {
-        argv.push("--kv-cache-dtype".to_string());
-        argv.push(kv.to_string());
-    }
-    if qwen4_family && effective_max_seq_len.unwrap_or(32768) > 2048 {
-        argv.push("--qwen4-qsa".to_string());
-    }
+    let mut argv = super::model_catalog::build_model_serve_argv(
+        &req.model,
+        mt,
+        req.drafter_path.as_deref(),
+        &super::model_catalog::LaunchOverrides {
+            max_seq_len: req.max_seq_len,
+            max_batch_size: req.max_batch_size,
+            kv_cache_dtype: req.kv_cache_dtype.as_deref(),
+        },
+    );
 
     append_process_flags(&mut argv, host);
 

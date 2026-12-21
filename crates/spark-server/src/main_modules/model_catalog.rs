@@ -93,6 +93,9 @@ pub struct CatalogEntry {
     pub drafter_path: Option<PathBuf>,
     /// Human-readable drafter label (paired drafter name or built-in DSpark label).
     pub drafter_label: Option<String>,
+    /// True when this checkpoint is an uncensored / abliterated / dealigned variant.
+    #[serde(default)]
+    pub uncensored: bool,
     /// True when this entry corresponds to the model currently serving on the host.
     #[serde(default)]
     pub active: bool,
@@ -293,14 +296,30 @@ fn walk_logical_weight_bytes(
     total
 }
 
-/// True when `dir` contains servable model weights: any `.safetensors` or `.gguf`
-/// file (following symlinks), or a QTIP-APEX (`fq15-k384/manifest.json`) or
-/// FluxQuant-4 (`fq4-k288/manifest.json`) manifest.
+/// Maximum bytes read from `README.md` when inspecting YAML frontmatter `base_model:`.
+const README_FRONTMATTER_MAX_BYTES: usize = 2048;
+
+/// Optional launch-flag overrides shared by local CLI launches and live HTTP switches.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LaunchOverrides<'a> {
+    pub max_seq_len: Option<usize>,
+    pub max_batch_size: Option<usize>,
+    pub kv_cache_dtype: Option<&'a str>,
+}
+
+/// True when `dir` contains servable model weights: a QTIP-APEX
+/// (`fq15-k384/manifest.json`) or FluxQuant-4 (`fq4-k288/manifest.json`) manifest,
+/// a complete `model.safetensors.index.json` where every referenced shard exists,
+/// or any `.safetensors` / `.gguf` file (following symlinks).
 #[must_use]
 pub(crate) fn dir_has_weights(dir: &Path) -> bool {
     if dir.join("fq15-k384/manifest.json").is_file() || dir.join("fq4-k288/manifest.json").is_file()
     {
         return true;
+    }
+    let index_path = dir.join("model.safetensors.index.json");
+    if index_path.is_file() {
+        return safetensors_index_is_complete(dir, &index_path);
     }
     let Ok(rd) = fs::read_dir(dir) else {
         return false;
@@ -315,6 +334,31 @@ pub(crate) fn dir_has_weights(dir: &Path) -> bool {
             });
         matches_ext && fs::metadata(&path).is_ok_and(|m| m.is_file())
     })
+}
+
+fn safetensors_index_is_complete(dir: &Path, index_path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(index_path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(weight_map) = val.get("weight_map").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    if weight_map.is_empty() {
+        return false;
+    }
+    let mut shards: HashSet<&str> = HashSet::new();
+    for v in weight_map.values() {
+        let Some(shard) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        shards.insert(shard);
+    }
+    shards
+        .into_iter()
+        .all(|shard| fs::metadata(dir.join(shard)).is_ok_and(|m| m.is_file()))
 }
 
 fn infer_quant_from_name(name: &str) -> Option<&'static str> {
@@ -379,6 +423,91 @@ pub(crate) fn detect_quant_label(
         .to_string()
 }
 
+/// Detect whether a checkpoint is an uncensored / abliterated / dealigned variant
+/// from its display name or `config.json` `_name_or_path` metadata.
+#[must_use]
+pub(crate) fn detect_uncensored(display_name: &str, config_name_or_path: Option<&str>) -> bool {
+    fn text_is_uncensored(raw: &str) -> bool {
+        raw.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .any(|tok| {
+                let lower = tok.to_ascii_lowercase();
+                matches!(lower.as_str(), "ablated" | "heretic" | "abl")
+                    || lower.contains("uncensored")
+                    || lower.contains("abliterated")
+                    || lower.contains("obliterated")
+                    || lower.contains("dealign")
+            })
+    }
+    text_is_uncensored(display_name) || config_name_or_path.is_some_and(text_is_uncensored)
+}
+
+/// Read optional `base_model:` value(s) from the first 2 KiB of `dir/README.md` YAML frontmatter
+/// so renamed local checkpoint directories preserve provenance metadata.
+fn read_readme_base_model(dir: &Path) -> Option<String> {
+    use std::io::Read as _;
+
+    let mut file = fs::File::open(dir.join("README.md")).ok()?;
+    let mut buf = Vec::with_capacity(README_FRONTMATTER_MAX_BYTES);
+    file.by_ref()
+        .take(README_FRONTMATTER_MAX_BYTES as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    let head = String::from_utf8_lossy(&buf);
+    parse_readme_frontmatter_base_model(&head)
+}
+
+fn parse_readme_frontmatter_base_model(head: &str) -> Option<String> {
+    let head = head.strip_prefix('\u{feff}').unwrap_or(head);
+    let mut lines = head.lines();
+    if lines.next()?.trim() != "---" {
+        return None;
+    }
+    let mut values = Vec::new();
+    let mut in_base_model_list = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" || trimmed == "..." {
+            break;
+        }
+        if in_base_model_list {
+            if let Some(item) = trimmed.strip_prefix('-') {
+                let raw = item.split(" #").next().unwrap_or(item).trim();
+                let cleaned = raw.trim_matches(|c| c == '"' || c == '\'').trim();
+                if !cleaned.is_empty() {
+                    values.push(cleaned.to_string());
+                }
+                continue;
+            }
+            if !trimmed.is_empty() && !line.starts_with([' ', '\t']) {
+                in_base_model_list = false;
+            } else {
+                continue;
+            }
+        }
+        if !line.starts_with([' ', '\t'])
+            && let Some(rest) = line.strip_prefix("base_model:")
+        {
+            let rest = rest.split(" #").next().unwrap_or(rest).trim();
+            if rest.is_empty() {
+                in_base_model_list = true;
+            } else {
+                let cleaned = rest
+                    .trim_matches(|c| matches!(c, '[' | ']' | '"' | '\''))
+                    .trim();
+                if !cleaned.is_empty() {
+                    values.push(cleaned.to_string());
+                }
+            }
+        }
+    }
+    if values.is_empty() {
+        None
+    } else {
+        Some(values.join(" "))
+    }
+}
+
 /// Classify whether a checkpoint config describes a standalone speculative drafter.
 #[must_use]
 pub(crate) fn is_drafter_config(
@@ -419,6 +548,8 @@ struct RawConfigMeta {
     architectures: Vec<String>,
     has_dflash_config: bool,
     raw_model_type: Option<String>,
+    raw_name_or_path: Option<String>,
+    raw_text_name_or_path: Option<String>,
     raw_hidden_size: Option<usize>,
     raw_num_layers: Option<usize>,
 }
@@ -450,6 +581,16 @@ fn read_raw_config_meta(raw_json: &str) -> RawConfigMeta {
                 .and_then(serde_json::Value::as_str)
         })
         .map(str::to_owned);
+    let raw_name_or_path = val
+        .get("_name_or_path")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let raw_text_name_or_path = text_cfg
+        .and_then(|tc| tc.get("_name_or_path"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
     let lookup_usize = |key: &str| -> Option<usize> {
         val.get(key)
             .and_then(serde_json::Value::as_u64)
@@ -464,6 +605,8 @@ fn read_raw_config_meta(raw_json: &str) -> RawConfigMeta {
         architectures,
         has_dflash_config,
         raw_model_type,
+        raw_name_or_path,
+        raw_text_name_or_path,
         raw_hidden_size: lookup_usize("hidden_size"),
         raw_num_layers: lookup_usize("num_hidden_layers"),
     }
@@ -555,6 +698,15 @@ fn inspect_checkpoint_dir(
     }
 
     let quant = detect_quant_label(dir, &display_name, parsed_cfg.as_ref());
+    let readme_base_model = read_readme_base_model(dir);
+    let uncensored = detect_uncensored(&display_name, raw_meta.raw_name_or_path.as_deref())
+        || raw_meta
+            .raw_text_name_or_path
+            .as_deref()
+            .is_some_and(|s| detect_uncensored(s, None))
+        || readme_base_model
+            .as_deref()
+            .is_some_and(|s| detect_uncensored(s, None));
     let kernel_mt = canonical_kernel_model_type(&model_type);
     let kernel_supported =
         hidden_size > 0 && atlas_kernels::ptx_for_config(kernel_mt, hidden_size).is_some();
@@ -576,6 +728,7 @@ fn inspect_checkpoint_dir(
         context,
         drafter_path: None,
         drafter_label: None,
+        uncensored,
         active: false,
     }))
 }
@@ -648,7 +801,13 @@ fn pair_drafter(
             let exact_assistant = format!("{model_lower}-assistant");
             let candidates: Vec<&DrafterEntry> = usable
                 .into_iter()
-                .filter(|d| d.hidden_size == 6656)
+                .filter(|d| {
+                    if d.hidden_size != 6656 {
+                        return false;
+                    }
+                    let dl = d.name.to_ascii_lowercase();
+                    dl == exact_assistant || dl.contains("glimmer") || dl.contains("muse")
+                })
                 .collect();
             pick_best_drafter(candidates, |d| {
                 let dl = d.name.to_ascii_lowercase();
@@ -701,7 +860,7 @@ fn pair_drafter(
                 }
             })
         }
-        "qwen3_5_moe" | "qwen4_moe" | "qwen4_exp" if entry.hidden_size == 2048 => {
+        "qwen4_moe" | "qwen4_exp" if entry.hidden_size == 2048 => {
             let candidates: Vec<&DrafterEntry> = usable
                 .into_iter()
                 .filter(|d| {
@@ -802,7 +961,7 @@ pub(crate) fn scan_catalog_in_roots(
             serve_spec,
             source,
             Some(hf.size_bytes),
-            Some(hf.has_weights),
+            Some(hf.has_weights && dir_has_weights(&hf.snapshot_dir)),
         ) {
             match item {
                 ScannedItem::Model(m) => models.push(m),
@@ -930,28 +1089,28 @@ pub(crate) fn resolve_model_query<'a>(
     }
 }
 
-/// Synthesize a clean zero-flag `flux-cli serve <spec> [--dflash --draft-model <path>]`
-/// argv for launching a cataloged local model directly (used by TUI quick-switch and CLI).
+/// Synthesize the model-scoped `flux-cli serve <spec> ...` argv shared by
+/// [`build_local_launch_argv`], `switch_cmd::build_direct_serve_argv`, and
+/// `model_swap::build_switch_argv` so family defaults (`--qwen4-qsa`, DFlash flags,
+/// `max_seq_len`, `max_batch_size`, and `kv_cache_dtype`) stay unified.
 #[must_use]
-pub(crate) fn build_local_launch_argv(
-    entry: &CatalogEntry,
-    drafter: &DrafterSelection,
+pub(crate) fn build_model_serve_argv(
+    model_spec: &str,
+    model_type: &str,
+    drafter_path: Option<&Path>,
+    overrides: &LaunchOverrides<'_>,
 ) -> Vec<String> {
     let mut argv = vec![
         "flux-cli".to_string(),
         "serve".to_string(),
-        entry.serve_spec.clone(),
+        model_spec.to_string(),
     ];
-    let resolved_drafter = match drafter {
-        DrafterSelection::Auto => entry.drafter_path.as_deref(),
-        DrafterSelection::None => None,
-        DrafterSelection::Explicit(p) => Some(p.as_path()),
-    };
-    if let Some(dp) = resolved_drafter {
+
+    if let Some(dp) = drafter_path {
         argv.push("--dflash".to_string());
         argv.push("--draft-model".to_string());
         argv.push(dp.to_string_lossy().into_owned());
-        match entry.model_type.as_str() {
+        match model_type {
             "muse_glimmer" => {
                 argv.extend([
                     "--dflash-gamma".to_string(),
@@ -964,8 +1123,6 @@ pub(crate) fn build_local_launch_argv(
             }
             "glm5_next" => {
                 argv.extend([
-                    "--max-seq-len".to_string(),
-                    "2048".to_string(),
                     "--dflash-gamma".to_string(),
                     "8".to_string(),
                     "--dflash-window-size".to_string(),
@@ -975,18 +1132,64 @@ pub(crate) fn build_local_launch_argv(
             _ => {}
         }
     }
-    if entry.model_type == "muse_glimmer" || is_qwen4_family(&entry.model_type) {
-        argv.push("--kv-cache-dtype".to_string());
-        argv.push("bf16".to_string());
+
+    let qwen4_family = is_qwen4_family(model_type);
+    let effective_max_seq_len = overrides
+        .max_seq_len
+        .or_else(|| (model_type == "glm5_next" && drafter_path.is_some()).then_some(2048));
+    if let Some(max_seq) = effective_max_seq_len {
+        argv.push("--max-seq-len".to_string());
+        argv.push(max_seq.to_string());
     }
-    if is_qwen4_family(&entry.model_type) {
+    let effective_max_batch = overrides
+        .max_batch_size
+        .or_else(|| (qwen4_family && drafter_path.is_some()).then_some(1));
+    if let Some(max_batch) = effective_max_batch {
+        argv.push("--max-batch-size".to_string());
+        argv.push(max_batch.to_string());
+    }
+    let effective_kv_dtype = overrides
+        .kv_cache_dtype
+        .or_else(|| (model_type == "muse_glimmer" || qwen4_family).then_some("bf16"));
+    if let Some(kv) = effective_kv_dtype {
+        argv.push("--kv-cache-dtype".to_string());
+        argv.push(kv.to_string());
+    }
+    if qwen4_family && effective_max_seq_len.is_none_or(|n| n > 2048) {
         argv.push("--qwen4-qsa".to_string());
-        if resolved_drafter.is_some() {
-            argv.push("--max-batch-size".to_string());
-            argv.push("1".to_string());
-        }
     }
     argv
+}
+
+/// Synthesize a clean zero-flag `flux-cli serve <spec> [--dflash --draft-model <path>]`
+/// argv for launching a cataloged local model directly (used by TUI quick-switch and CLI).
+#[must_use]
+pub(crate) fn build_local_launch_argv(
+    entry: &CatalogEntry,
+    drafter: &DrafterSelection,
+) -> Vec<String> {
+    build_local_launch_argv_with_overrides(entry, drafter, &LaunchOverrides::default())
+}
+
+/// Variant of [`build_local_launch_argv`] applying explicit launch overrides before
+/// computing family defaults (such as `--qwen4-qsa` when `max_seq_len > 2048`).
+#[must_use]
+pub(crate) fn build_local_launch_argv_with_overrides(
+    entry: &CatalogEntry,
+    drafter: &DrafterSelection,
+    overrides: &LaunchOverrides<'_>,
+) -> Vec<String> {
+    let resolved_drafter = match drafter {
+        DrafterSelection::Auto => entry.drafter_path.as_deref(),
+        DrafterSelection::None => None,
+        DrafterSelection::Explicit(p) => Some(p.as_path()),
+    };
+    build_model_serve_argv(
+        &entry.serve_spec,
+        &entry.model_type,
+        resolved_drafter,
+        overrides,
+    )
 }
 
 /// Find a [`CatalogEntry`] (including auto-paired drafter) for a local `LibraryEntry`.
@@ -1251,6 +1454,7 @@ mod tests {
             context: 32768,
             drafter_path: None,
             drafter_label: None,
+            uncensored: detect_uncensored(name, None),
             active: false,
         };
         let models = vec![
@@ -1308,5 +1512,222 @@ mod tests {
             err.contains("[#3] Muse-Glimmer-1.5-30B-Uncensored-NVFP4"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn detect_uncensored_identifies_variants_without_false_positives() {
+        assert!(detect_uncensored(
+            "Muse-Glimmer-1.5-30B-Uncensored-NVFP4",
+            None
+        ));
+        assert!(detect_uncensored("SuperGemma4-26B-abl-NVFP4", None));
+        assert!(detect_uncensored("Qwen2.5-0.5B-Instruct-abliterated", None));
+        assert!(detect_uncensored("Qwen2.5-0.5B-refusal-ablated", None));
+        assert!(detect_uncensored(
+            "custom-renamed-dir",
+            Some("org/model-dealigned-nvfp4")
+        ));
+        assert!(!detect_uncensored("Muse-Glimmer-1.5-30B-NVFP4", None));
+        assert!(!detect_uncensored(
+            "DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3",
+            None
+        ));
+        assert!(!detect_uncensored("stable-table-enable-v2", None));
+    }
+
+    #[test]
+    fn qwen3_5_moe_does_not_pair_qwen4_drafter_and_muse_glimmer_filters_drafter_names() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        // qwen3_5_moe shares hidden_size=2048 with qwen4_moe but is NOT compatible with Qwen4 DFlash2.
+        let q35 = root.join("Qwen3.5-35B-A3B-NVFP4");
+        write_json(
+            &q35.join("config.json"),
+            r#"{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe","hidden_size":2048,"num_hidden_layers":40}"#,
+        );
+        write_bytes(&q35.join("model.safetensors"), 1024);
+
+        let q4_dflash2 = root.join("Qwen4-35B-A3B-DFlash2");
+        write_json(
+            &q4_dflash2.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":2048,"num_hidden_layers":5}"#,
+        );
+        write_bytes(&q4_dflash2.join("model.safetensors"), 512);
+
+        // muse_glimmer must NOT pair an unrelated hidden_size=6656 drafter.
+        let mg = root.join("Muse-Glimmer-1.5-30B-NVFP4");
+        write_json(
+            &mg.join("config.json"),
+            r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","hidden_size":6656,"num_hidden_layers":40}"#,
+        );
+        write_bytes(&mg.join("model.safetensors"), 1024);
+
+        let unrelated_draft = root.join("OtherModel-6656-DFlash2");
+        write_json(
+            &unrelated_draft.join("config.json"),
+            r#"{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"num_hidden_layers":5}"#,
+        );
+        write_bytes(&unrelated_draft.join("model.safetensors"), 512);
+
+        let snap = scan_catalog_in_roots(&[root.to_path_buf()], &[]);
+        let q35_entry = snap
+            .models
+            .iter()
+            .find(|m| m.name == "Qwen3.5-35B-A3B-NVFP4")
+            .expect("qwen3_5_moe entry");
+        assert_eq!(q35_entry.drafter_path, None);
+        assert_eq!(q35_entry.drafter_label, None);
+
+        let mg_entry = snap
+            .models
+            .iter()
+            .find(|m| m.name == "Muse-Glimmer-1.5-30B-NVFP4")
+            .expect("muse_glimmer entry");
+        assert_eq!(mg_entry.drafter_path, None);
+        assert_eq!(mg_entry.drafter_label, None);
+    }
+
+    #[test]
+    fn dir_has_weights_checks_every_shard_in_safetensors_index() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+
+        // Incomplete MTP-only donor directory (1 of 2 shards present -> no-wts).
+        let donor = tmp.path().join("Qwen3.8-Flash-Next-Inferact-MTP");
+        write_json(
+            &donor.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"model.embed_tokens.weight":"model-00001-of-00002.safetensors","mtp.fc.weight":"model-00002-of-00002.safetensors"}}"#,
+        );
+        write_bytes(&donor.join("model-00002-of-00002.safetensors"), 512);
+        assert!(
+            !dir_has_weights(&donor),
+            "missing referenced shard must mark dir as no-wts"
+        );
+
+        // Once all referenced shards exist, dir_has_weights succeeds.
+        write_bytes(&donor.join("model-00001-of-00002.safetensors"), 512);
+        assert!(dir_has_weights(&donor));
+
+        // Empty weight_map fails closed.
+        let empty_idx = tmp.path().join("Empty-Index");
+        write_json(
+            &empty_idx.join("model.safetensors.index.json"),
+            r#"{"weight_map":{}}"#,
+        );
+        write_bytes(&empty_idx.join("model.safetensors"), 128);
+        assert!(!dir_has_weights(&empty_idx));
+
+        // QTIP-APEX manifest still counts as having weights even if a donor index is incomplete.
+        let qtip = tmp.path().join("DeepSeek-QTIP-APEX");
+        write_json(
+            &qtip.join("fq15-k384/manifest.json"),
+            r#"{"format":"dsv41-qtip-apex-k384","mean_effective_bpw":1.30}"#,
+        );
+        write_json(
+            &qtip.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"a":"missing.safetensors"}}"#,
+        );
+        assert!(dir_has_weights(&qtip));
+    }
+
+    #[test]
+    fn readme_base_model_and_text_config_preserve_uncensored_detection_on_renamed_dirs() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        // 1. Renamed dir with README.md scalar base_model frontmatter.
+        let renamed_readme = root.join("Renamed-Checkpoint-A");
+        write_json(
+            &renamed_readme.join("config.json"),
+            r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","hidden_size":6656,"num_hidden_layers":40}"#,
+        );
+        fs::write(
+            renamed_readme.join("README.md"),
+            "---\nlicense: apache-2.0\nbase_model: org/Muse-Glimmer-1.5-30B-Uncensored\n---\n# Model Card\n",
+        )
+        .expect("write README.md");
+        write_bytes(&renamed_readme.join("model.safetensors"), 512);
+
+        // 2. Renamed dir with README.md YAML list base_model frontmatter.
+        let renamed_list = root.join("Renamed-Checkpoint-B");
+        write_json(
+            &renamed_list.join("config.json"),
+            r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","hidden_size":6656,"num_hidden_layers":40}"#,
+        );
+        fs::write(
+            renamed_list.join("README.md"),
+            "---\nbase_model:\n  - org/normal-base\n  - org/model-heretic-v1\n---\n# Card\n",
+        )
+        .expect("write README.md");
+        write_bytes(&renamed_list.join("model.safetensors"), 512);
+
+        // 3. Renamed dir with text_config._name_or_path (even when top-level _name_or_path is plain).
+        let renamed_text_cfg = root.join("Renamed-Checkpoint-C");
+        write_json(
+            &renamed_text_cfg.join("config.json"),
+            r#"{"_name_or_path":"/tmp/local-export","architectures":["Qwen4ExpForConditionalGeneration"],"text_config":{"_name_or_path":"org/Qwen-Abliterated-NVFP4","model_type":"qwen4_exp","hidden_size":2560,"num_hidden_layers":48}}"#,
+        );
+        write_bytes(&renamed_text_cfg.join("model.safetensors"), 512);
+
+        // 4. Plain dir where `base_model: org/uncensored` only appears AFTER frontmatter closing `---`.
+        let plain_body = root.join("Plain-Checkpoint-D");
+        write_json(
+            &plain_body.join("config.json"),
+            r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","hidden_size":6656,"num_hidden_layers":40}"#,
+        );
+        fs::write(
+            plain_body.join("README.md"),
+            "---\nbase_model: org/Muse-Glimmer-1.5-30B\n---\nNot related to base_model: org/uncensored\n",
+        )
+        .expect("write README.md");
+        write_bytes(&plain_body.join("model.safetensors"), 512);
+
+        let snap = scan_catalog_in_roots(&[root.to_path_buf()], &[]);
+        let by_name = |name: &str| {
+            snap.models
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        assert!(by_name("Renamed-Checkpoint-A").uncensored);
+        assert!(by_name("Renamed-Checkpoint-B").uncensored);
+        assert!(by_name("Renamed-Checkpoint-C").uncensored);
+        assert!(!by_name("Plain-Checkpoint-D").uncensored);
+    }
+
+    #[test]
+    fn build_model_serve_argv_unifies_qwen4_qsa_with_max_seq_len() {
+        let default_argv = build_model_serve_argv(
+            "/models/Qwen4-35B-A3B",
+            "qwen4_moe",
+            None,
+            &LaunchOverrides::default(),
+        );
+        assert!(default_argv.iter().any(|a| a == "--qwen4-qsa"));
+
+        let short_ctx_argv = build_model_serve_argv(
+            "/models/Qwen4-35B-A3B",
+            "qwen4_moe",
+            None,
+            &LaunchOverrides {
+                max_seq_len: Some(2048),
+                ..LaunchOverrides::default()
+            },
+        );
+        assert!(
+            !short_ctx_argv.iter().any(|a| a == "--qwen4-qsa"),
+            "max_seq_len <= 2048 must not pass --qwen4-qsa: {short_ctx_argv:?}"
+        );
+
+        let long_ctx_argv = build_model_serve_argv(
+            "/models/Qwen4-35B-A3B",
+            "qwen4_moe",
+            None,
+            &LaunchOverrides {
+                max_seq_len: Some(4096),
+                ..LaunchOverrides::default()
+            },
+        );
+        assert!(long_ctx_argv.iter().any(|a| a == "--qwen4-qsa"));
     }
 }

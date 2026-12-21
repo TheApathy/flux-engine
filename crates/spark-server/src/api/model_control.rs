@@ -63,6 +63,123 @@ pub struct SwitchRequest {
     pub kv_cache_dtype: Option<String>,
 }
 
+/// RAII guard that releases `ModelHost::transition_in_flight` on any non-`exec` exit
+/// (preflight failure, already-loaded no-op, thread spawn failure, swap error, or unwind).
+struct TransitionGuard {
+    host: Arc<ModelHost>,
+}
+
+impl TransitionGuard {
+    fn try_acquire(host: &Arc<ModelHost>) -> Option<Self> {
+        host.try_begin_transition().then(|| Self {
+            host: Arc::clone(host),
+        })
+    }
+}
+
+impl Drop for TransitionGuard {
+    fn drop(&mut self) {
+        self.host.finish_transition();
+    }
+}
+
+fn mark_active_entries(
+    models: &mut [CatalogEntry],
+    active_model: Option<&str>,
+    active_path: Option<&str>,
+    active_canon: Option<&Path>,
+) {
+    let mut matched_by_path = false;
+    for entry in models.iter_mut() {
+        let entry_canon = std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
+        let path_matches = active_canon.is_some_and(|ac| ac == entry_canon.as_path())
+            || active_path == Some(entry.serve_spec.as_str());
+        if path_matches {
+            entry.active = true;
+            matched_by_path = true;
+        }
+    }
+    if !matched_by_path {
+        for entry in models.iter_mut() {
+            let name_matches =
+                active_model.is_some_and(|am| am == entry.name || am == entry.serve_spec);
+            if name_matches {
+                entry.active = true;
+            }
+        }
+    }
+}
+
+fn canonical_model_spec_path(raw: &str, cache_dir: Option<&Path>) -> PathBuf {
+    let resolved = crate::model_resolver::resolve_model_dir(raw, cache_dir)
+        .unwrap_or_else(|_| PathBuf::from(raw));
+    std::fs::canonicalize(&resolved).unwrap_or(resolved)
+}
+
+fn live_canonical_model_path(args: &crate::cli::ServeArgs) -> Option<PathBuf> {
+    let raw_spec = args
+        .model_from_path
+        .as_deref()
+        .and_then(|p| p.to_str())
+        .or(args.model.as_deref())?;
+    Some(canonical_model_spec_path(
+        raw_spec,
+        args.cache_dir.as_deref(),
+    ))
+}
+
+fn canonical_drafter_path(args: &crate::cli::ServeArgs) -> Option<PathBuf> {
+    if !args.dflash {
+        return None;
+    }
+    let raw = args.draft_model.as_deref()?;
+    Some(canonical_model_spec_path(raw, args.cache_dir.as_deref()))
+}
+
+/// Compare the currently serving configuration against the prospective switch on the
+/// canonical model path and effective launch parameters (drafter, `max_seq_len`,
+/// `max_batch_size`, `kv_cache_dtype`), ignoring boot-mutated auto-profile fields that
+/// would otherwise trigger a redundant re-exec.
+fn is_already_loaded_with_env(
+    live_args: &crate::cli::ServeArgs,
+    next_args: &crate::cli::ServeArgs,
+    target_path: &Path,
+    req: &SwitchRequest,
+    env_kv_dtype: Option<&str>,
+) -> bool {
+    let Some(live_canon) = live_canonical_model_path(live_args) else {
+        return false;
+    };
+    let target_canon =
+        std::fs::canonicalize(target_path).unwrap_or_else(|_| target_path.to_path_buf());
+    if live_canon != target_canon {
+        return false;
+    }
+    if live_args.dflash != next_args.dflash {
+        return false;
+    }
+    if live_args.dflash && canonical_drafter_path(live_args) != canonical_drafter_path(next_args) {
+        return false;
+    }
+    if live_args.max_seq_len != next_args.max_seq_len {
+        return false;
+    }
+    if live_args.max_batch_size != next_args.max_batch_size {
+        return false;
+    }
+    let expected_next_kv = if req.kv_cache_dtype.is_none() && next_args.kv_cache_dtype == "fp8" {
+        env_kv_dtype
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(next_args.kv_cache_dtype.as_str())
+    } else {
+        next_args.kv_cache_dtype.as_str()
+    };
+    live_args
+        .kv_cache_dtype
+        .eq_ignore_ascii_case(expected_next_kv)
+}
+
 /// Build a [`CatalogResponse`] snapshot synchronously (intended for `spawn_blocking`).
 pub(crate) fn build_catalog_response(
     host: &ModelHost,
@@ -116,18 +233,12 @@ pub(crate) fn build_catalog_response(
         .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p)));
 
     if current.is_some() {
-        for entry in &mut snapshot.models {
-            let entry_canon =
-                std::fs::canonicalize(&entry.path).unwrap_or_else(|_| entry.path.clone());
-            let path_matches = active_canon.as_ref().is_some_and(|ac| ac == &entry_canon)
-                || active_path.as_deref() == Some(entry.serve_spec.as_str());
-            let name_matches = active_model
-                .as_deref()
-                .is_some_and(|am| am == entry.name || am == entry.serve_spec);
-            if path_matches || name_matches {
-                entry.active = true;
-            }
-        }
+        mark_active_entries(
+            &mut snapshot.models,
+            active_model.as_deref(),
+            active_path.as_deref(),
+            active_canon.as_deref(),
+        );
     }
 
     let (mem_available_mib, mem_total_mib) = model_catalog::read_host_meminfo_mib();
@@ -181,6 +292,12 @@ pub async fn unload_model(State(host): State<Arc<ModelHost>>) -> Response {
         )
             .into_response();
     }
+    if crate::tui::shutdown::requested() {
+        return openai_error_response(
+            StatusCode::CONFLICT,
+            "shutdown is in progress — cannot offload model".to_string(),
+        );
+    }
     if let Err(err) = crate::recipe_contract::resolved::refuse_swap() {
         return openai_error_response(StatusCode::CONFLICT, format!("{err:#}"));
     }
@@ -191,12 +308,19 @@ pub async fn unload_model(State(host): State<Arc<ModelHost>>) -> Response {
                 .to_string(),
         );
     }
+    let Some(transition_guard) = TransitionGuard::try_acquire(&host) else {
+        return openai_error_response(
+            StatusCode::CONFLICT,
+            "another model switch or offload is already in progress".to_string(),
+        );
+    };
 
     let previous_model = host.live_model();
     let host_bg = Arc::clone(&host);
     if let Err(err) = std::thread::Builder::new()
         .name("atlas-offload".to_string())
         .spawn(move || {
+            let _guard = transition_guard;
             std::thread::sleep(REEXEC_FLUSH_DELAY);
             if let Err(offload_err) = model_swap::offload_to_idle(&host_bg) {
                 tracing::error!("offload to idle failed: {offload_err:#}");
@@ -234,6 +358,12 @@ fn prepare_switch_request(
     host: &ModelHost,
     req: &SwitchRequest,
 ) -> Result<PreparedSwitch, (StatusCode, String)> {
+    if crate::tui::shutdown::requested() {
+        return Err((
+            StatusCode::CONFLICT,
+            "shutdown is in progress — cannot switch model".to_string(),
+        ));
+    }
     if let Err(err) = crate::recipe_contract::resolved::refuse_swap() {
         return Err((StatusCode::CONFLICT, format!("{err:#}")));
     }
@@ -313,7 +443,17 @@ fn prepare_switch_request(
         .map_err(|err| (StatusCode::BAD_REQUEST, format!("{err:#}")))?;
 
     let previous_model = host.live_model();
-    let already_loaded = host.current().is_some() && host.args().as_ref() == Some(&next_args);
+    let env_kv_dtype = std::env::var("ATLAS_KV_DTYPE").ok();
+    let already_loaded = host.current().is_some()
+        && host.args().as_ref().is_some_and(|live_args| {
+            is_already_loaded_with_env(
+                live_args,
+                &next_args,
+                &entry.path,
+                req,
+                env_kv_dtype.as_deref(),
+            )
+        });
 
     Ok(PreparedSwitch {
         next_args,
@@ -341,6 +481,13 @@ pub async fn switch_model(
                 format!("Invalid request JSON: {err}"),
             );
         }
+    };
+
+    let Some(transition_guard) = TransitionGuard::try_acquire(&host) else {
+        return openai_error_response(
+            StatusCode::CONFLICT,
+            "another model switch or offload is already in progress".to_string(),
+        );
     };
 
     let host_preflight = Arc::clone(&host);
@@ -381,6 +528,7 @@ pub async fn switch_model(
     if let Err(err) = std::thread::Builder::new()
         .name("atlas-switch".to_string())
         .spawn(move || {
+            let _guard = transition_guard;
             std::thread::sleep(REEXEC_FLUSH_DELAY);
             if let Err(swap_err) =
                 model_swap::swap_with_profile(&host_bg, next_args, Some(next_argv), profile)
@@ -532,5 +680,172 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn switch_returns_409_conflict_while_transition_is_in_flight() {
+        let host = Arc::new(ModelHost::empty());
+        assert!(host.try_begin_transition());
+        assert!(
+            !host.try_begin_transition(),
+            "second acquisition must fail while transition is in flight"
+        );
+
+        let resp = switch_model(
+            State(Arc::clone(&host)),
+            Ok(Json(SwitchRequest {
+                model: "anything".to_string(),
+                models_dir: None,
+                draft_model: None,
+                max_seq_len: None,
+                max_batch_size: None,
+                kv_cache_dtype: None,
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+        host.finish_transition();
+        assert!(host.try_begin_transition());
+        host.finish_transition();
+    }
+
+    #[test]
+    fn is_already_loaded_handles_boot_auto_profile_mutations_and_override_diffs() {
+        use clap::Parser as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let model_dir = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4");
+        let draft_dir = tmp.path().join("Muse-Glimmer-1.5-30B-NVFP4-assistant");
+        std::fs::create_dir_all(&model_dir).expect("mkdir model");
+        std::fs::create_dir_all(&draft_dir).expect("mkdir draft");
+        std::fs::write(model_dir.join("config.json"), "{}").expect("model cfg");
+        std::fs::write(draft_dir.join("config.json"), "{}").expect("draft cfg");
+
+        let mut live = crate::cli::ServeArgs::parse_from([
+            "flux-cli",
+            "--model-from-path",
+            model_dir.to_str().expect("utf8"),
+            "--dflash",
+            "--draft-model",
+            draft_dir.to_str().expect("utf8"),
+            "--kv-cache-dtype",
+            "bf16",
+            "--no-tui",
+        ]);
+        // Simulate boot-time auto_profile mutations on live_args.
+        live.dflash_gamma = Some(15);
+        live.dflash_window_size = 2048;
+        live.dflash_quantization = "nvfp4".to_string();
+
+        let next = crate::cli::ServeArgs::parse_from([
+            "flux-cli",
+            model_dir.to_str().expect("utf8"),
+            "--dflash",
+            "--draft-model",
+            draft_dir.to_str().expect("utf8"),
+            "--kv-cache-dtype",
+            "bf16",
+        ]);
+        let base_req = SwitchRequest {
+            model: "Muse-Glimmer-1.5-30B-NVFP4".to_string(),
+            models_dir: None,
+            draft_model: None,
+            max_seq_len: None,
+            max_batch_size: None,
+            kv_cache_dtype: None,
+        };
+        assert!(is_already_loaded_with_env(
+            &live, &next, &model_dir, &base_req, None
+        ));
+
+        // Disabling drafter is a real switch.
+        let mut next_no_draft = next.clone();
+        next_no_draft.dflash = false;
+        next_no_draft.draft_model = None;
+        assert!(!is_already_loaded_with_env(
+            &live,
+            &next_no_draft,
+            &model_dir,
+            &base_req,
+            None
+        ));
+
+        // Overriding max_seq_len is a real switch.
+        let mut next_seq = next.clone();
+        next_seq.max_seq_len = 65536;
+        assert!(!is_already_loaded_with_env(
+            &live, &next_seq, &model_dir, &base_req, None
+        ));
+
+        // Boot-mutated ATLAS_KV_DTYPE=bf16 matches omitted req.kv_cache_dtype (next defaults to fp8).
+        let mut next_default_kv = next.clone();
+        next_default_kv.kv_cache_dtype = "fp8".to_string();
+        assert!(is_already_loaded_with_env(
+            &live,
+            &next_default_kv,
+            &model_dir,
+            &base_req,
+            Some("bf16")
+        ));
+        let explicit_fp8_req = SwitchRequest {
+            kv_cache_dtype: Some("fp8".to_string()),
+            ..base_req
+        };
+        assert!(!is_already_loaded_with_env(
+            &live,
+            &next_default_kv,
+            &model_dir,
+            &explicit_fp8_req,
+            Some("bf16")
+        ));
+    }
+
+    #[test]
+    fn mark_active_entries_prefers_canonical_path_over_duplicate_name() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir_a = tmp.path().join("root_a/Same-Model");
+        let dir_b = tmp.path().join("root_b/Same-Model");
+        std::fs::create_dir_all(&dir_a).expect("mkdir a");
+        std::fs::create_dir_all(&dir_b).expect("mkdir b");
+
+        let make_entry = |path: &Path| CatalogEntry {
+            name: "Same-Model".to_string(),
+            path: path.to_path_buf(),
+            serve_spec: path.to_string_lossy().into_owned(),
+            source: "local".to_string(),
+            model_type: "muse_glimmer".to_string(),
+            architectures: vec![],
+            quant: "nvfp4".to_string(),
+            size_bytes: 1024,
+            has_weights: true,
+            kernel_supported: true,
+            layers: 40,
+            hidden_size: 6656,
+            experts: 0,
+            context: 32768,
+            drafter_path: None,
+            drafter_label: None,
+            uncensored: false,
+            active: false,
+        };
+
+        let mut entries = vec![make_entry(&dir_a), make_entry(&dir_b)];
+        let canon_b = std::fs::canonicalize(&dir_b).expect("canon b");
+        mark_active_entries(
+            &mut entries,
+            Some("Same-Model"),
+            Some(dir_b.to_str().expect("utf8")),
+            Some(&canon_b),
+        );
+        assert!(!entries[0].active, "non-matching path must stay inactive");
+        assert!(entries[1].active, "matching canonical path must be active");
+
+        // Fallback to name_matches only when no entry matched by canonical path.
+        for e in &mut entries {
+            e.active = false;
+        }
+        mark_active_entries(&mut entries, Some("Same-Model"), None, None);
+        assert!(entries[0].active && entries[1].active);
     }
 }
