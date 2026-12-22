@@ -153,7 +153,7 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
                 # cli.rs re-pinned after adding opt-in --kv-subspace-rank,
                 # --margin-refine-tau, --quant-draft-bf16-verify (+ --mtp-gate
                 # rejection); thinking-budget flags and measurement paths unchanged.
-                "88d3e74a7b4aeaa9a2bd62aae5dc65882ef02cace8e35466be5a59f4e9b14c37",
+                "c33f273e93f16a93e834134e88e8de29a1c2ef95f6398c84bf536148f5a7752d",
             ),
             (
                 "crates/spark-server/src/api/completions.rs",

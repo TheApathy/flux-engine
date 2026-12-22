@@ -833,17 +833,6 @@ fn preflight_reserve_glm53(
     })
 }
 
-pub(crate) fn preflight_reserve(
-    args: &cli::ServeArgs,
-    config: &ModelConfig,
-    free_mem: usize,
-) -> Result<ReservePreflight> {
-    let model_dir = (config.model_type == "glm5_next")
-        .then(|| super::resolve_model_dir(args).ok())
-        .flatten();
-    preflight_reserve_with_dir(args, config, model_dir.as_deref(), free_mem)
-}
-
 pub(crate) fn preflight_reserve_with_dir(
     args: &cli::ServeArgs,
     config: &ModelConfig,
@@ -853,6 +842,21 @@ pub(crate) fn preflight_reserve_with_dir(
     if config.model_type == "glm5_next" {
         let is_fq4 =
             model_dir.is_some_and(spark_model::weight_loader::glm53_fq4::is_glm53_fq4_checkpoint);
+        return preflight_reserve_glm53(args, is_fq4, free_mem);
+    }
+    preflight_reserve(args, config, free_mem)
+}
+
+pub(crate) fn preflight_reserve(
+    args: &cli::ServeArgs,
+    config: &ModelConfig,
+    free_mem: usize,
+) -> Result<ReservePreflight> {
+    if config.model_type == "glm5_next" {
+        let model_dir = super::resolve_model_dir(args).ok();
+        let is_fq4 = model_dir
+            .as_deref()
+            .is_some_and(spark_model::weight_loader::glm53_fq4::is_glm53_fq4_checkpoint);
         return preflight_reserve_glm53(args, is_fq4, free_mem);
     }
     if config.model_type == "deepseek_v41" {

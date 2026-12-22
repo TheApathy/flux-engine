@@ -81,6 +81,12 @@ d = json.load(open(sys.argv[1]))
 print(f"    PASS ({d['theorems_audited']} audited, non_vacuous={d['all_non_vacuous']}, mutations_caught={d['all_mutations_caught']})")
 PY
 
+if [[ -f "${ROOT}/repro-kit/scripts/sync_ci_pins.py" ]]; then
+  echo "==> [Tier 3b] Chained SHA-256 Source-Contract Pin Check"
+  python3 -B "${ROOT}/repro-kit/scripts/sync_ci_pins.py" --check > "${TMP_DIR}/pins.log"
+  echo "    PASS (all chained SHA-256 pins in sync)"
+fi
+
 KANI_STATUS="skipped"
 KANI_HOME="${KANI_HOME:-${HOME}/.kani/kani-0.68.0}"
 if [[ "${SKIP_KANI}" -eq 0 && -d "${KANI_HOME}" ]]; then
