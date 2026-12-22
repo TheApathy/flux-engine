@@ -158,6 +158,19 @@ pub(crate) fn evaluate_auth(
     }
 }
 
+/// Whether `path` participates in per-identity RPM/TPM rate limiting.
+///
+/// Covers all `/v1/*` routes plus top-level generation and tokenization
+/// aliases (`/tokenize`, `/detokenize`, `/decisions`, `/systemone`); health
+/// and metrics probes remain open.
+pub(crate) fn is_rate_limited_path(path: &str) -> bool {
+    path.starts_with("/v1/")
+        || path == "/tokenize"
+        || path == "/detokenize"
+        || path == "/decisions"
+        || path == "/systemone"
+}
+
 /// Conservative TPM token reservation for an incoming `/v1/*` request.
 ///
 /// Only `POST` calls to generation routes reserve `max_seq_len`; read-only
@@ -246,10 +259,10 @@ pub(crate) async fn rate_limit_middleware(
     use axum::http::{HeaderName, HeaderValue, StatusCode};
     use axum::response::IntoResponse;
 
-    // Apply to /v1/* routes plus /tokenize and /detokenize (which accept
-    // up to 128 MiB bodies); health/metrics stay open.
+    // Apply to /v1/* routes plus /tokenize, /detokenize, /decisions, and
+    // /systemone; health/metrics stay open.
     let path = req.uri().path();
-    let is_rate_limited = path.starts_with("/v1/") || path == "/tokenize" || path == "/detokenize";
+    let is_rate_limited = is_rate_limited_path(path);
     let Some(limiter) = host.rate_limiter() else {
         // Installed before the listener binds, so unreachable in a running
         // server; passing through rather than 500-ing if that ever changes.

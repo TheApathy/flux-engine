@@ -28,22 +28,74 @@ impl PosixBackend {
     }
 }
 
+fn pread_exact_retry(fd: libc::c_int, buf: *mut u8, bytes: usize, off: i64) -> Result<()> {
+    let mut filled = 0usize;
+    while filled < bytes {
+        let cur_off = off
+            .checked_add(i64::try_from(filled)?)
+            .ok_or_else(|| anyhow::anyhow!("pread offset overflow"))?;
+        // SAFETY: Caller guarantees `fd` is open and `buf[..bytes]` is writable.
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.add(filled).cast::<libc::c_void>(),
+                bytes - filled,
+                cur_off,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("pread {bytes}@{off} failed at +{filled}: {err}");
+        }
+        if n == 0 {
+            bail!("pread {bytes}@{off} hit unexpected EOF after {filled} bytes");
+        }
+        filled += n as usize;
+    }
+    Ok(())
+}
+
+fn pwrite_exact_retry(fd: libc::c_int, buf: *const u8, bytes: usize, off: i64) -> Result<()> {
+    let mut written = 0usize;
+    while written < bytes {
+        let cur_off = off
+            .checked_add(i64::try_from(written)?)
+            .ok_or_else(|| anyhow::anyhow!("pwrite offset overflow"))?;
+        // SAFETY: Caller guarantees `fd` is open and `buf[..bytes]` is readable.
+        let n = unsafe {
+            libc::pwrite(
+                fd,
+                buf.add(written).cast::<libc::c_void>(),
+                bytes - written,
+                cur_off,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            bail!("pwrite {bytes}@{off} failed at +{written}: {err}");
+        }
+        if n == 0 {
+            bail!("pwrite {bytes}@{off} returned 0 after {written} bytes");
+        }
+        written += n as usize;
+    }
+    Ok(())
+}
+
 impl StorageBackend for PosixBackend {
     fn read(&mut self, requests: &[ReadRequest], stream: u64) -> Result<()> {
         let bytes = self.layout.group_bytes() as usize;
-        let bounce_ptr = self.bounce.as_mut_ptr();
+        let bounce_ptr = self.bounce.as_mut_ptr().cast::<u8>();
         for req in requests {
             let fd = self.layout.fd(req.group.layer);
             let off = self.layout.offset(req.group) as i64;
-            // SAFETY: `fd` is a valid open file descriptor owned by `self.layout`,
-            // and `bounce_ptr` points to a writable `PinnedBuffer` of `bytes` bytes.
-            let n = unsafe { libc::pread(fd, bounce_ptr, bytes, off) };
-            if n != bytes as isize {
-                bail!(
-                    "pread {bytes}@{off} returned {n}, errno {}",
-                    std::io::Error::last_os_error()
-                );
-            }
+            pread_exact_retry(fd, bounce_ptr, bytes, off)?;
             // The pinned bounce buffer is shared across all requests in this
             // call; `copy_h_to_d_pinned` drains `stream` and runs synchronous
             // `cuMemcpyHtoD_v2` so the transfer finishes before the next `pread`
@@ -75,18 +127,9 @@ impl StorageBackend for PosixBackend {
         }
         let fd = self.layout.fd(key.layer);
         let off = self.layout.offset(key) as i64;
-        // SAFETY: `fd` is an open file descriptor owned by `self.layout`, and
-        // `self.bounce` holds `bytes` initialized bytes staged above.
-        let n = unsafe { libc::pwrite(fd, self.bounce.as_mut_ptr(), bytes, off) };
-        if n != bytes as isize {
-            bail!(
-                "pwrite {bytes}@{off} returned {n}, errno {}",
-                std::io::Error::last_os_error()
-            );
-        }
+        pwrite_exact_retry(fd, self.bounce.as_mut_ptr().cast::<u8>(), bytes, off)?;
         // fsync would be needed for crash durability; skipped for the test
         // path where the file is single-process / single-run.
-        let _ = fd;
         Ok(())
     }
 }
@@ -142,6 +185,35 @@ mod tests {
         let mut host_back = vec![0_u8; bytes];
         crate::cuda_min::copy_d_to_h(&mut host_back, dev.ptr, _ctx.stream).unwrap();
         assert_eq!(host_back, pat);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn pread_and_pwrite_exact_retry_roundtrip_regular_file() {
+        use std::os::fd::AsRawFd;
+
+        let dir = tempdir("posix-retry");
+        let path = dir.join("blob.bin");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let fd = file.as_raw_fd();
+        let payload: Vec<u8> = (0..4096usize)
+            .map(|i| (i.wrapping_mul(31) & 0xFF) as u8)
+            .collect();
+        pwrite_exact_retry(fd, payload.as_ptr(), payload.len(), 0).unwrap();
+
+        let mut got = vec![0u8; payload.len()];
+        pread_exact_retry(fd, got.as_mut_ptr(), got.len(), 0).unwrap();
+        assert_eq!(got, payload);
+
+        // Reading past EOF fails closed.
+        assert!(pread_exact_retry(fd, got.as_mut_ptr(), got.len(), 4096).is_err());
+        drop(file);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

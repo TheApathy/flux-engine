@@ -44,6 +44,7 @@ struct MockHybridNvmeModel {
     next_slot: AtomicUsize,
     next_block: Mutex<u32>,
     slots: Mutex<HashMap<usize, SlotSimState>>,
+    freed_blocks: Mutex<Vec<u32>>,
     prefill_calls: Mutex<Vec<(usize, usize, bool)>>,
     export_calls: AtomicUsize,
     import_calls: AtomicUsize,
@@ -57,6 +58,7 @@ impl MockHybridNvmeModel {
             next_slot: AtomicUsize::new(0),
             next_block: Mutex::new(10),
             slots: Mutex::new(HashMap::new()),
+            freed_blocks: Mutex::new(Vec::new()),
             prefill_calls: Mutex::new(Vec::new()),
             export_calls: AtomicUsize::new(0),
             import_calls: AtomicUsize::new(0),
@@ -363,10 +365,13 @@ impl Model for MockHybridNvmeModel {
     }
 
     fn free_sequence(&self, seq: &mut SequenceState) -> Result<()> {
+        self.freed_blocks.lock().extend_from_slice(&seq.block_table);
         self.slots.lock().remove(&seq.slot_idx);
         seq.block_table.clear();
         seq.tokens.clear();
         seq.seq_len = 0;
+        seq.cached_prefix_tokens = 0;
+        seq.marconi_skip_to = 0;
         Ok(())
     }
 
@@ -485,6 +490,7 @@ impl Model for MockHybridNvmeModel {
         seq.block_table = blocks;
         seq.seq_len = restored;
         seq.cached_prefix_tokens = restored;
+        seq.marconi_skip_to = restored;
         Ok(restored)
     }
 }
@@ -849,6 +855,143 @@ fn corrupted_snap_payload_fails_crc_check_prunes_entry_and_falls_back_to_cold_pr
         nvme.store().lock().get(&key).unwrap().is_some(),
         "self-healed .snap entry must pass full CRC32 + SHA-256 verification"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unexpected_import_token_count_frees_blocks_rezeros_slot_and_falls_back_cleanly() {
+    let dir = temp_test_dir("unexpected-import-rollback");
+    let prompt: Vec<u32> = (5_000..5_048).collect(); // 48 tokens (> grid 32)
+
+    // Compute ground-truth cold 48-token state on a fresh reference model.
+    let expected_cold_state = {
+        let ref_model = MockHybridNvmeModel::new("sched-unexpected-v1", 11);
+        let mut ref_seq = ref_model.alloc_sequence().unwrap();
+        ref_model
+            .prefill_chunk(&prompt, &mut ref_seq, 0, prompt.len(), true, 0)
+            .unwrap();
+        let st = ref_model.snapshot_slot_state(&ref_seq);
+        ref_model.free_sequence(&mut ref_seq).unwrap();
+        st
+    };
+
+    let model = MockHybridNvmeModel::new("sched-unexpected-v1", 11);
+    let (digest, kv_dtype, bs_u32) = model.prefix_snapshot_key_meta().unwrap();
+    let key_32 =
+        PrefixSnapshotKey::from_tokens(digest, kv_dtype, bs_u32, &prompt[..GRID_TOKENS]).unwrap();
+
+    // Store a valid 1-block (16-token) payload under the 32-token key so
+    // `import_prefix_snapshot` legitimately allocates 1 KV block, writes dirty
+    // non-zero GDN/PLE state, sets `seq_len = cached_prefix_tokens = marconi_skip_to = 16`,
+    // and returns `Ok(16)` != `candidate (32)`.
+    let mismatched_payload = PrefixSnapshotPayload {
+        kv_pages: vec![0xA5; KV_BYTES_PER_BLOCK],
+        qsa_selectors: Vec::new(),
+        gdn_h_state: vec![0x5A; GDN_H_BYTES],
+        gdn_conv_state: vec![0x3C; GDN_CONV_BYTES],
+        ple_conv_state: vec![0xC3; PLE_CONV_BYTES],
+        num_kv_layers: 1,
+        num_ssm_layers: 1,
+        num_ple_layers: 1,
+    };
+    let mut store = PrefixSnapshotStore::open(
+        PrefixSnapshotStoreConfig::new(&dir).with_grid_tokens(GRID_TOKENS),
+    )
+    .unwrap();
+    store.put(key_32.clone(), &mismatched_payload).unwrap();
+
+    let nvme = Arc::new(NvmePrefixCache::new(Arc::new(Mutex::new(store)), None));
+    let _guard = ScopedNvmePrefixCacheGuard::install(Some(Arc::clone(&nvme)));
+
+    // First verify direct `try_restore_before_prefill` cleans up the dirty sequence state.
+    {
+        let mut probe_seq = model.alloc_sequence().unwrap();
+        probe_seq.session_hash = 0x1234;
+        probe_seq.qwen4_qsa_required = true;
+        let restored = super::try_restore_before_prefill(&model, &mut probe_seq, &prompt);
+        assert_eq!(restored, 0);
+        assert_eq!(
+            model.import_calls.load(Ordering::Relaxed),
+            1,
+            "mismatched snapshot must reach import_prefix_snapshot and be rolled back"
+        );
+        assert!(
+            probe_seq.block_table.is_empty(),
+            "aborted import must release allocated KV blocks"
+        );
+        assert_eq!(probe_seq.seq_len, 0);
+        assert_eq!(probe_seq.cached_prefix_tokens, 0);
+        assert_eq!(probe_seq.marconi_skip_to, 0);
+        assert_eq!(probe_seq.session_hash, 0x1234);
+        assert!(probe_seq.qwen4_qsa_required);
+        assert_eq!(
+            model.freed_blocks.lock().len(),
+            1,
+            "allocated KV block from unexpected import must be freed via free_sequence"
+        );
+        let (kv, gdn_h, gdn_conv, ple_conv) = model.snapshot_slot_state(&probe_seq);
+        assert!(kv.is_empty());
+        assert!(
+            gdn_h.iter().all(|&b| b == 0),
+            "GDN h state must be re-zeroed"
+        );
+        assert!(
+            gdn_conv.iter().all(|&b| b == 0),
+            "GDN conv state must be re-zeroed"
+        );
+        assert!(
+            ple_conv.iter().all(|&b| b == 0),
+            "PLE conv state must be re-zeroed"
+        );
+        assert!(
+            nvme.store().lock().get(&key_32).unwrap().is_none(),
+            "mismatched snapshot key must be pruned"
+        );
+        model.free_sequence(&mut probe_seq).unwrap();
+    }
+
+    // Re-seed the mismatched payload and verify full `start_chunked_prefill` falls
+    // back to a clean cold prefill matching the reference model bit-for-bit.
+    nvme.store()
+        .lock()
+        .put(key_32.clone(), &mismatched_payload)
+        .unwrap();
+    let (req, mut rx) = blocking_request(prompt);
+    let mut grammar = None;
+    let res = start_chunked_prefill(
+        None,
+        None,
+        None,
+        None,
+        None,
+        &model,
+        req,
+        &[17],
+        4096,
+        0,
+        0,
+        &mut grammar,
+        512,
+    )
+    .expect("cold fallback after unexpected NVMe import must succeed");
+
+    let mut active = match res {
+        StartPrefillResult::Active(a) => a,
+        _ => panic!("expected Active sequence"),
+    };
+    assert_eq!(active.cached_prompt_tokens, 0);
+    assert_eq!(
+        *model.prefill_calls.lock(),
+        vec![(0, 32, false), (32, 16, true)]
+    );
+    assert_eq!(
+        model.snapshot_slot_state(&active.seq),
+        expected_cold_state,
+        "cold fallback after aborted NVMe import must match clean cold prefill bit-for-bit"
+    );
+    finish_sequence(&model, &mut active);
+    assert!(rx.try_recv().is_ok());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -127,18 +127,30 @@ impl KvSpillManager {
     ) -> Result<Vec<u8>> {
         match self.kv_quant {
             SwapKvQuant::None => {
-                let mut raw = vec![0u8; num_vecs * head_dim * 2];
+                let byte_len = num_vecs
+                    .checked_mul(head_dim)
+                    .and_then(|elems| elems.checked_mul(2))
+                    .ok_or_else(|| anyhow::anyhow!("kv_spill: BF16 slab byte size overflow"))?;
+                let mut raw = vec![0u8; byte_len];
                 reader.read_exact(&mut raw)?;
                 Ok(raw)
             }
             SwapKvQuant::WhtInt4 => {
+                ensure!(
+                    wht_int4::supports_dim(head_dim),
+                    "unsupported wht_int4 slab head_dim {head_dim}"
+                );
                 let mut hdr = [0u8; 8];
                 reader.read_exact(&mut hdr)?;
                 ensure!(
                     hdr == SWAP_WHT_INT4_MAGIC,
                     "invalid wht_int4 swap header magic: {hdr:?}"
                 );
-                let mut compressed = vec![0u8; num_vecs * wht_int4::packet_bytes(head_dim)];
+                let pkt_len = wht_int4::packet_bytes(head_dim);
+                let compressed_len = num_vecs
+                    .checked_mul(pkt_len)
+                    .ok_or_else(|| anyhow::anyhow!("kv_spill: wht_int4 slab byte size overflow"))?;
+                let mut compressed = vec![0u8; compressed_len];
                 reader.read_exact(&mut compressed)?;
                 let mut restored = Vec::new();
                 wht_int4::dequantize_bf16_slab_bytes(
@@ -181,13 +193,15 @@ impl KvSpillManager {
     pub fn record_usage(&mut self, id: u64) {
         let path = self.file_path(id);
         if let Ok(meta) = fs::metadata(&path) {
-            self.used_bytes += meta.len();
+            self.used_bytes = self.used_bytes.saturating_add(meta.len());
         }
     }
 
     /// Check if `estimated_bytes` can fit within the space budget.
     pub fn has_space(&self, estimated_bytes: u64) -> bool {
-        self.used_bytes + estimated_bytes <= self.max_bytes
+        self.used_bytes
+            .checked_add(estimated_bytes)
+            .is_some_and(|total| total <= self.max_bytes)
     }
 
     /// Current disk usage in bytes.
@@ -382,6 +396,36 @@ mod tests {
         assert!(dot / (na * nb) > 0.995);
 
         mgr.remove_file(id).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_has_space_rejects_u64_wrap_and_read_slab_overflow() {
+        let dir = temp_dir();
+        let mut mgr = KvSpillManager::with_kv_quant(dir.clone(), 1024, SwapKvQuant::None).unwrap();
+        mgr.used_bytes = 1u64 << 63;
+        assert!(
+            !mgr.has_space(1u64 << 63),
+            "(1<<63) + (1<<63) wraps to 0 in unchecked u64 math and must not bypass max_bytes"
+        );
+        assert!(!mgr.has_space(u64::MAX));
+
+        let mut cursor = std::io::Cursor::new(Vec::<u8>::new());
+        assert!(
+            mgr.read_bf16_kv_slab(usize::MAX, 2, &mut cursor).is_err(),
+            "overflowing BF16 slab byte size must return Err"
+        );
+
+        let wht_mgr =
+            KvSpillManager::with_kv_quant(dir.clone(), 1024, SwapKvQuant::WhtInt4).unwrap();
+        let mut hdr = std::io::Cursor::new(SWAP_WHT_INT4_MAGIC.to_vec());
+        assert!(
+            wht_mgr.read_bf16_kv_slab(usize::MAX, 64, &mut hdr).is_err(),
+            "overflowing wht_int4 slab byte size must return Err"
+        );
+
+        drop(wht_mgr);
+        drop(mgr);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -3,6 +3,7 @@
 //! Phase E: load output projection weight (BF16 + NVFP4 quantized).
 
 use anyhow::Result;
+use spark_runtime::weights::WeightDtype;
 
 use super::ctx::MistralLayerCtx;
 use crate::tp_shard::{TpShardKind, shard_dense_bf16};
@@ -18,7 +19,8 @@ pub(super) fn load_o_proj(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
     // O projection — RowParallel on the input `n_heads * v_dim` axis under TP,
     // then optionally NVFP4-quantized for decode throughput unless
     // `ATLAS_NVFP4_MLA=0` disables MLA NVFP4.
-    let mut o_dense_bf16 = dense(ctx.store, &format!("{ap}.wo.weight"))?;
+    let wo_key = format!("{ap}.wo.weight");
+    let mut o_dense_bf16 = dense(ctx.store, &wo_key)?;
     let tp_rank = ctx.config.tp_rank;
     let tp_size = ctx.config.tp_world_size.max(1);
     if tp_size > 1 {
@@ -32,6 +34,14 @@ pub(super) fn load_o_proj(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             tp_size,
             gpu,
         )?;
+        if sharded != o_dense_bf16.weight {
+            ctx.store.release_consumed_alias(
+                &wo_key,
+                o_dense_bf16.weight,
+                WeightDtype::BF16,
+                gpu,
+            )?;
+        }
         o_dense_bf16.weight = sharded;
     }
     let o_nvfp4 = if ctx.disable_nvfp4_mla {

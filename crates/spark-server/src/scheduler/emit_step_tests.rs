@@ -186,7 +186,7 @@ mod bounded_stream_send {
         assert_eq!(first_b.matches("blocking_send(").count(), 0);
         assert_eq!(promote.matches("blocking_send(").count(), 0);
         assert_eq!(emit.matches("stream_send_bounded(tx, ").count(), 2);
-        assert_eq!(emit.matches("publish_stream_event(a, ").count(), 4);
+        assert_eq!(emit.matches("publish_stream_event(a, ").count(), 5);
         assert_eq!(emit.matches("try_send(").count(), 1);
         assert_eq!(serial.matches("stream_send_bounded(tx, event").count(), 1);
         assert_eq!(lifecycle.matches("stream_send_bounded(tx, ").count(), 2);
@@ -445,5 +445,51 @@ mod defer_emit_integration_tests {
         let reference = fuzzy_repetition_outside_tool(&a);
         assert_eq!(tracked, reference);
         assert!(tracked.is_some());
+    }
+
+    #[test]
+    fn compile_grammar_state_catches_panics_without_crashing_scheduler() {
+        struct PanickingParser;
+        impl crate::tool_parser::ToolCallParser for PanickingParser {
+            fn name(&self) -> &str {
+                "panicking_test_parser"
+            }
+            fn system_prompt(
+                &self,
+                _tools: &[crate::tool_parser::ToolDefinition],
+                _tool_choice: &crate::tool_parser::ToolChoice,
+            ) -> String {
+                String::new()
+            }
+            fn format_tool_calls(&self, _calls: &[crate::tool_parser::IncomingToolCall]) -> String {
+                String::new()
+            }
+            fn compile_tool_grammar(
+                &self,
+                _engine: &mut crate::grammar::GrammarEngine,
+                _tools: &[crate::tool_parser::ToolDefinition],
+                _use_triggers: bool,
+                _stop_after_first: bool,
+            ) -> Option<Result<xgrammar::CompiledGrammar, crate::grammar::GrammarError>>
+            {
+                panic!("injected grammar compiler panic");
+            }
+        }
+
+        let mut vocab: Vec<String> = (0u8..128).map(|b| String::from(b as char)).collect();
+        let eos = vocab.len() as i32;
+        vocab.push("<eos>".to_string());
+        let mut engine = Some(crate::grammar::GrammarEngine::new(&vocab, &[eos]).expect("engine"));
+        let spec = Some(GrammarSpec::ToolCall {
+            tools: Vec::new(),
+            parser: Arc::new(PanickingParser),
+            use_triggers: true,
+            stop_after_first: false,
+            response_format: None,
+        });
+        assert!(
+            compile_grammar_state(&mut engine, &spec).is_none(),
+            "panicking grammar compilation must be caught and return None cleanly"
+        );
     }
 }

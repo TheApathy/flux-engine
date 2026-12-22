@@ -92,7 +92,11 @@ impl BennettCodebook {
 
         let xmin = sorted[0].0;
         let xmax = sorted[sorted.len() - 1].0;
-        if (xmax - xmin).abs() <= 1e-15 {
+        // Bennett initialization: build empirical histogram (128 bins), raise density to 1/3 power,
+        // and place initial centroids at equal quantiles of integral p(x)^{1/3} dx.
+        const BINS: usize = 128;
+        let bin_w = xmax / (BINS as f64) - xmin / (BINS as f64);
+        if bin_w <= 1e-15 / (BINS as f64) || !bin_w.is_finite() {
             return Ok(Self {
                 bits,
                 centroids: vec![xmin; k],
@@ -100,13 +104,14 @@ impl BennettCodebook {
             });
         }
 
-        // Bennett initialization: build empirical histogram (128 bins), raise density to 1/3 power,
-        // and place initial centroids at equal quantiles of integral p(x)^{1/3} dx.
-        const BINS: usize = 128;
         let mut hist = [0.0_f64; BINS];
-        let bin_w = (xmax - xmin) / (BINS as f64);
         for &(x, w) in &sorted {
-            let b = (((x - xmin) / bin_w) as usize).min(BINS - 1);
+            let b_f = x / bin_w - xmin / bin_w;
+            let b = if b_f.is_finite() && b_f >= 0.0 {
+                (b_f as usize).min(BINS - 1)
+            } else {
+                0
+            };
             hist[b] += w;
         }
         let mut comp_cdf = [0.0_f64; BINS + 1];
@@ -122,7 +127,8 @@ impl BennettCodebook {
                 .saturating_sub(1)
                 .min(BINS - 1);
             let frac = (target - comp_cdf[bin]) / (comp_cdf[bin + 1] - comp_cdf[bin]).max(1e-30);
-            centroids.push(xmin + (bin as f64 + frac.clamp(0.0, 1.0)) * bin_w);
+            let t = (bin as f64 + frac.clamp(0.0, 1.0)) / (BINS as f64);
+            centroids.push(xmin * (1.0 - t) + xmax * t);
         }
 
         // Weighted Lloyd-Max iterations on sorted samples.
@@ -133,7 +139,7 @@ impl BennettCodebook {
 
             for &(x, w) in &sorted {
                 while c_idx + 1 < k {
-                    let mid = 0.5 * (centroids[c_idx] + centroids[c_idx + 1]);
+                    let mid = 0.5 * centroids[c_idx] + 0.5 * centroids[c_idx + 1];
                     if x > mid {
                         c_idx += 1;
                     } else {
@@ -148,8 +154,10 @@ impl BennettCodebook {
             for i in 0..k {
                 if sum_w[i] > 0.0 {
                     let next_c = sum_wx[i] / sum_w[i];
-                    max_shift = max_shift.max((next_c - centroids[i]).abs());
-                    centroids[i] = next_c;
+                    if next_c.is_finite() {
+                        max_shift = max_shift.max((next_c - centroids[i]).abs());
+                        centroids[i] = next_c;
+                    }
                 }
             }
             if max_shift <= 1e-12 {
@@ -210,7 +218,9 @@ pub fn pack_per_layer_fp16_luts(codebooks: &[BennettCodebook]) -> Vec<u16> {
 /// Unpack one 16-entry FP16 LUT layer row back to `f64` centroids.
 #[must_use]
 pub fn unpack_fp16_lut_row(slots: &[u16; BENNETT_LUT_SLOTS], bits: u8) -> Vec<f64> {
-    let n = (1usize << bits).min(BENNETT_LUT_SLOTS);
+    let n = 1usize
+        .checked_shl(u32::from(bits))
+        .map_or(BENNETT_LUT_SLOTS, |v| v.min(BENNETT_LUT_SLOTS));
     slots[..n]
         .iter()
         .map(|&b| f64::from(f16_bits_to_f32(b)))
@@ -224,7 +234,7 @@ fn self_mse(sorted: &[(f64, f64)], centroids: &[f64]) -> f64 {
     let mut w_sum = 0.0_f64;
     for &(x, w) in sorted {
         while c_idx + 1 < k {
-            let mid = 0.5 * (centroids[c_idx] + centroids[c_idx + 1]);
+            let mid = 0.5 * centroids[c_idx] + 0.5 * centroids[c_idx + 1];
             if x > mid {
                 c_idx += 1;
             } else {
@@ -290,5 +300,24 @@ mod tests {
         for (a, b) in cb3.centroids.iter().zip(unpacked3.iter()) {
             assert!((a - b).abs() < 2e-3);
         }
+    }
+
+    #[test]
+    fn bennett_fit_extreme_range_and_unpack_large_bits_stay_finite_and_safe() {
+        let cb = BennettCodebook::fit(&[-1.0e308, 1.0e308], None, 3, 10).unwrap();
+        assert_eq!(cb.centroids.len(), 8);
+        assert!(
+            cb.centroids.iter().all(|c| c.is_finite()),
+            "centroids must remain finite on [-1e308, 1e308]: {:?}",
+            cb.centroids
+        );
+        assert!(cb.centroids.windows(2).all(|w| w[0] <= w[1]));
+
+        let slots = [0u16; BENNETT_LUT_SLOTS];
+        assert_eq!(unpack_fp16_lut_row(&slots, 64).len(), BENNETT_LUT_SLOTS);
+        assert_eq!(
+            unpack_fp16_lut_row(&slots, u8::MAX).len(),
+            BENNETT_LUT_SLOTS
+        );
     }
 }

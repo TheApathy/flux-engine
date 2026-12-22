@@ -368,3 +368,60 @@ fn merged_gate_up_term_is_emitted_in_both_uma_and_discrete_estimates() {
     let disc_merged = estimate_discrete(&with_merged, 96 * 1024 * MIB_U, 96 * 1024 * MIB_U);
     assert_eq!(disc_merged.need_bytes() - disc_base.need_bytes(), merged);
 }
+
+#[test]
+fn preload_skip_drops_gemma4_vision_tensors() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let mut g4_cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    g4_cfg.model_type = "gemma4".to_string();
+    let skip = preload_skip(&g4_cfg, tmp.path());
+    assert!(skip(
+        "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight"
+    ));
+    assert!(skip("model.embed_vision.embedding_projection.weight"));
+    assert!(!skip(
+        "model.language_model.layers.0.self_attn.q_proj.weight"
+    ));
+    assert!(!skip("model.language_model.embed_tokens.weight"));
+}
+
+#[test]
+fn hybrid_root_safetensors_plus_fq4_pack_counts_fq4_and_skips_superseded_experts() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Root safetensors with spine tensor (128 B), superseded routed expert (4096 B),
+    // and shared expert (256 B).
+    let header = br#"{
+        "layers.0.attn.wq_a.weight":{"dtype":"U8","shape":[128],"data_offsets":[0,128]},
+        "layers.0.ffn.experts.0.w1.weight":{"dtype":"U8","shape":[4096],"data_offsets":[128,4224]},
+        "layers.0.ffn.shared_experts.w1.weight":{"dtype":"U8","shape":[256],"data_offsets":[4224,4480]}
+    }"#;
+    let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+    shard.extend_from_slice(header);
+    shard.extend_from_slice(&[0u8; 4480]);
+    std::fs::write(tmp.path().join("model.safetensors"), &shard).expect("write shard");
+
+    let pack = tmp.path().join("fq4-k384");
+    std::fs::create_dir_all(&pack).expect("mkdir fq4-k384");
+    std::fs::write(
+        pack.join("manifest.json"),
+        r#"{
+            "format":"dsv41-fq4-df4-k384",
+            "layers_present":40,
+            "experts_per_layer":384,
+            "tile_k":128,
+            "total_pack_bytes":1000000,
+            "shards":[]
+        }"#,
+    )
+    .expect("write fq4 manifest");
+
+    let mut dsv41_cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    dsv41_cfg.model_type = "deepseek_v41".to_string();
+    let res = checkpoint_resident(&dsv41_cfg, tmp.path()).expect("hybrid fq4 resident");
+    assert_eq!(
+        res.store,
+        128 + 256 + 1_000_000,
+        "hybrid root safetensors + fq4-k384 must count spine + shared + fq4 pack and skip superseded routed experts"
+    );
+}

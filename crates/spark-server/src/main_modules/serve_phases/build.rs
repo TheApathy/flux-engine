@@ -92,17 +92,18 @@ pub(crate) fn build_high_speed_swap_config(
             gb.is_finite() && gb >= 0.0,
             "--kv-host-tier-gb must be finite and >= 0.0, got {gb}"
         );
-        let formatted = format!("{gb}");
-        if std::env::var("ATLAS_KV_HOST_TIER_GB").ok().as_deref() != Some(formatted.as_str()) {
-            // SAFETY: Propagates `--kv-host-tier-gb` once during model-load setup before
-            // the EP worker or scheduler thread calls `HighSpeedSwap::new_on_stream`.
-            unsafe {
-                std::env::set_var("ATLAS_KV_HOST_TIER_GB", &formatted);
-            }
+        let env_gb = std::env::var("ATLAS_KV_HOST_TIER_GB")
+            .ok()
+            .or_else(|| std::env::var("FLUX_KV_HOST_TIER_GB").ok())
+            .and_then(|raw| raw.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0);
+        if gb > 0.0 && env_gb != Some(gb) {
+            anyhow::bail!(
+                "--kv-host-tier-gb={gb} cannot mutate ATLAS_KV_HOST_TIER_GB after worker threads \
+                 start; export ATLAS_KV_HOST_TIER_GB={gb} before startup or launch via re-exec"
+            );
         }
-        tracing::info!(
-            "--kv-host-tier-gb={gb}: pinned host-RAM KV tier propagated to ATLAS_KV_HOST_TIER_GB"
-        );
+        tracing::info!("--kv-host-tier-gb={gb}: pinned host-RAM KV tier active");
     }
     let dir = args
         .high_speed_swap_dir

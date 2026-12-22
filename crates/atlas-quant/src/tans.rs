@@ -70,7 +70,7 @@ impl TansCodebook {
     /// # Errors
     /// Returns [`TansError::InvalidInput`] if `freqs` is all zeros.
     pub fn from_frequencies(freqs: &[u64; 256]) -> Result<Self, TansError> {
-        let total: u64 = freqs.iter().sum();
+        let total: u128 = freqs.iter().map(|&f| u128::from(f)).sum();
         if total == 0 {
             return Err(TansError::InvalidInput("empty frequency histogram"));
         }
@@ -84,7 +84,7 @@ impl TansCodebook {
                 max_f = f;
                 max_sym = s;
             }
-            let c = (((f as u128 * TANS_TABLE_SIZE as u128) / (total as u128)) as usize)
+            let c = (((u128::from(f) * TANS_TABLE_SIZE as u128) / total) as usize)
                 .clamp(1, TANS_TABLE_SIZE);
             counts[s] = c as u16;
             assigned += c;
@@ -304,10 +304,18 @@ pub fn decode_stream_with_table(
         let sym = (entry & 0xFF) as u8;
         let nb = ((entry >> 8) & 0xFF) as usize;
         let next_base = (entry >> 16) as usize;
+        if nb > TANS_LOG2_TABLE {
+            return Err(TansError::CorruptStream(
+                "tANS table entry nb_bits exceeds TANS_LOG2_TABLE",
+            ));
+        }
         out.push(sym);
 
-        if nb > 0 {
-            if bit_cursor + nb > total_bits {
+        let next_state = if nb > 0 {
+            let next_cursor = bit_cursor
+                .checked_add(nb)
+                .ok_or(TansError::CorruptStream("tANS bit cursor overflow"))?;
+            if next_cursor > total_bits {
                 return Err(TansError::CorruptStream("unexpected end of tANS bitstream"));
             }
             let byte_idx = bit_cursor >> 3;
@@ -319,11 +327,19 @@ pub fn decode_stream_with_table(
                 }
             }
             let bits = ((win >> bit_off) & ((1u32 << nb) - 1)) as usize;
-            bit_cursor += nb;
-            state = next_base + bits;
+            bit_cursor = next_cursor;
+            next_base
+                .checked_add(bits)
+                .ok_or(TansError::CorruptStream("tANS next state overflow"))?
         } else {
-            state = next_base;
+            next_base
+        };
+        if next_state >= TANS_TABLE_SIZE {
+            return Err(TansError::CorruptStream(
+                "tANS table transition state >= 2048",
+            ));
         }
+        state = next_state;
     }
     Ok(out)
 }
@@ -493,5 +509,47 @@ mod tests {
         let (st, bs) = cb.encode_stream(&src).unwrap();
         let dec = cb.decode_stream(st, &bs, src.len()).unwrap();
         assert_eq!(dec, src);
+    }
+
+    #[test]
+    fn tans_decode_rejects_corrupt_table_nb_and_oob_state() {
+        let mut table = [0u32; TANS_TABLE_SIZE];
+        // nb = 64 (> TANS_LOG2_TABLE = 11) must return CorruptStream, not panic on shift.
+        table[0] = 64u32 << 8;
+        assert!(matches!(
+            decode_stream_with_table(&table, 0, &[0u8; 16], 1),
+            Err(TansError::CorruptStream(_))
+        ));
+
+        // nb = 12 (> 11) also rejected.
+        table[0] = 12u32 << 8;
+        assert!(matches!(
+            decode_stream_with_table(&table, 0, &[0u8; 16], 1),
+            Err(TansError::CorruptStream(_))
+        ));
+
+        // next_base >= 2048 must return CorruptStream, not panic on OOB index.
+        table[0] = (TANS_TABLE_SIZE as u32) << 16;
+        assert!(matches!(
+            decode_stream_with_table(&table, 0, &[0u8; 4], 2),
+            Err(TansError::CorruptStream(_))
+        ));
+
+        // next_base + bits >= 2048 must also fail closed.
+        table[0] = (1u32 << 8) | (((TANS_TABLE_SIZE as u32) - 1) << 16);
+        assert!(matches!(
+            decode_stream_with_table(&table, 0, &[0xFFu8; 4], 2),
+            Err(TansError::CorruptStream(_))
+        ));
+    }
+
+    #[test]
+    fn tans_from_frequencies_handles_u64_max_sum() {
+        let mut freqs = [0u64; 256];
+        freqs[0] = u64::MAX;
+        freqs[1] = u64::MAX;
+        let cb = TansCodebook::from_frequencies(&freqs).expect("u128 total must not overflow");
+        assert_eq!(cb.counts()[0], 1024);
+        assert_eq!(cb.counts()[1], 1024);
     }
 }

@@ -281,8 +281,24 @@ pub fn quantize_vec_f32(input: &[f32], out_packet: &mut [u8]) -> Result<f32> {
         "wht_int4 input contains non-finite value"
     );
 
+    let input_amax = input.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+    if input_amax == 0.0 {
+        out_packet[..4].copy_from_slice(&0.0f32.to_le_bytes());
+        out_packet[4..needed].fill(0x88);
+        return Ok(0.0);
+    }
+
+    // Pre-scale to unit max amplitude in f64 before WHT so neither large finite
+    // inputs (e.g. [±1e37; 64]) overflow the unnormalized butterfly nor tiny normal
+    // inputs (e.g. [2e-38, 1e-38, 0..]) overflow `7.0 / cand_max` into binary collapse.
+    let inv_input_amax = 1.0_f64 / f64::from(input_amax);
+    let mut norm_in = [0.0f32; 512];
+    for (dst, &src) in norm_in[..d].iter_mut().zip(input.iter()) {
+        *dst = (f64::from(src) * inv_input_amax) as f32;
+    }
+
     let mut rotated = [0.0f32; 512];
-    wht_forward_vec(input, &mut rotated[..d]);
+    wht_forward_vec(&norm_in[..d], &mut rotated[..d]);
 
     let amax = rotated[..d].iter().fold(0.0f32, |m, &y| m.max(y.abs()));
     if amax == 0.0 {
@@ -292,7 +308,7 @@ pub fn quantize_vec_f32(input: &[f32], out_packet: &mut [u8]) -> Result<f32> {
     }
 
     let mut best_err = f32::INFINITY;
-    let mut best_scale = amax / 7.0;
+    let mut best_scale_norm = amax / 7.0;
     let mut best_inv = 7.0 / amax;
     for alpha in [0.72f32, 0.84, 1.0] {
         let cand_max = amax * alpha;
@@ -317,11 +333,13 @@ pub fn quantize_vec_f32(input: &[f32], out_packet: &mut [u8]) -> Result<f32> {
         }
         if err < best_err {
             best_err = err;
-            best_scale = sc;
+            best_scale_norm = sc;
             best_inv = inv_s;
         }
     }
 
+    let best_scale =
+        (f64::from(best_scale_norm) * f64::from(input_amax)).clamp(0.0, f64::from(f32::MAX)) as f32;
     out_packet[..4].copy_from_slice(&best_scale.to_le_bytes());
     let nibbles = &mut out_packet[4..needed];
     for (m, byte_out) in nibbles.iter_mut().enumerate() {
@@ -373,14 +391,18 @@ pub fn dequantize_vec_f32(packet: &[u8], head_dim: usize, out: &mut [f32]) -> Re
     }
 
     let nibbles = &packet[4..needed];
-    let mut rotated = [0.0f32; 512];
+    let mut rotated_q = [0.0f32; 512];
     for (pair, &packed) in nibbles.iter().enumerate() {
         let q_lo = (i32::from(packed & 0x0F) - 8).clamp(-7, 7) as f32;
         let q_hi = (i32::from((packed >> 4) & 0x0F) - 8).clamp(-7, 7) as f32;
-        rotated[2 * pair] = q_lo * scale;
-        rotated[2 * pair + 1] = q_hi * scale;
+        rotated_q[2 * pair] = q_lo;
+        rotated_q[2 * pair + 1] = q_hi;
     }
-    wht_inverse_vec(&rotated[..head_dim], out);
+    wht_inverse_vec(&rotated_q[..head_dim], out);
+    let scale_f64 = f64::from(scale);
+    for v in out.iter_mut() {
+        *v = (f64::from(*v) * scale_f64) as f32;
+    }
 
     Ok(())
 }
@@ -727,5 +749,61 @@ mod tests {
         );
         assert!(parse_swap_kv_quant(Some("")).is_err());
         assert!(parse_swap_kv_quant(Some("fp8")).is_err());
+    }
+
+    #[test]
+    fn extreme_large_and_tiny_normal_inputs_quantize_and_dequantize_cleanly() {
+        // (a) Large constructive finite BF16-range vector [±1e37; 64]: previously
+        // overflowed the WHT butterfly to +Inf scale and caused dequantize to fail.
+        let mut big = [0.0f32; 64];
+        for (i, slot) in big.iter_mut().enumerate() {
+            *slot = 1.0e37 * rademacher_sign(i);
+        }
+        let mut pkt = [0u8; 36];
+        let scale = quantize_vec_f32(&big, &mut pkt).expect("quantize big finite vector");
+        assert!(scale.is_finite() && scale > 0.0, "scale={scale}");
+        let mut recon = [0.0f32; 64];
+        dequantize_vec_f32(&pkt, 64, &mut recon).expect("dequantize big packet");
+        assert!(recon.iter().all(|v| v.is_finite()));
+        for (a, b) in big.iter().zip(recon.iter()) {
+            let rel = (f64::from(*a) - f64::from(*b)).abs() / f64::from(*a).abs();
+            assert!(rel < 0.05, "a={a:e}, b={b:e}, rel={rel}");
+        }
+
+        // Even constructive ±f32::MAX must produce a finite-scale packet accepted by dequantize.
+        let mut max_vec = [0.0f32; 64];
+        for (i, slot) in max_vec.iter_mut().enumerate() {
+            *slot = f32::MAX * rademacher_sign(i);
+        }
+        let sc_max = quantize_vec_f32(&max_vec, &mut pkt).expect("quantize f32::MAX");
+        assert!(sc_max.is_finite() && sc_max > 0.0);
+        dequantize_vec_f32(&pkt, 64, &mut recon).expect("dequantize must accept packet");
+
+        // (b) Tiny normal BF16 vector [2e-38, 1e-38, 0..]: previously overflowed
+        // `7.0 / cand_max` to +Inf and collapsed all nibbles to {-7, 0, +7}.
+        let mut small = [0.0f32; 64];
+        small[0] = 2.0e-38;
+        small[1] = 1.0e-38;
+        let sc_small = quantize_vec_f32(&small, &mut pkt).expect("quantize tiny normal");
+        assert!(sc_small.is_finite() && sc_small > 0.0);
+        let mut intermediate = 0usize;
+        for &b in &pkt[4..36] {
+            let q0 = (b & 0x0F) as i8 - 8;
+            let q1 = (b >> 4) as i8 - 8;
+            if (1..=6).contains(&q0.abs()) {
+                intermediate += 1;
+            }
+            if (1..=6).contains(&q1.abs()) {
+                intermediate += 1;
+            }
+        }
+        assert!(
+            intermediate > 0,
+            "tiny normal input must retain intermediate INT4 quantization levels"
+        );
+        dequantize_vec_f32(&pkt, 64, &mut recon).expect("dequantize tiny normal");
+        assert!(recon.iter().all(|v| v.is_finite()));
+        assert!((recon[0] - small[0]).abs() < 5.0e-39);
+        assert!((recon[1] - small[1]).abs() < 5.0e-39);
     }
 }

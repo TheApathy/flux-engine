@@ -449,7 +449,9 @@ fn resolve_native_dflash2_proposal_vocab(
         "native Flash-Next DFlash2 selector_vocab_size={selector_vocab}; expected {proposal_vocab}"
     );
     anyhow::ensure!(
-        requested_vocab == 0 || requested_vocab as usize == selector_vocab,
+        requested_vocab == 0
+            || requested_vocab == DEFAULT_CLI_MTP_VOCAB_SIZE
+            || requested_vocab as usize == selector_vocab,
         "native Flash-Next DFlash2 proposal vocabulary must be uncapped or exactly {selector_vocab}; got {requested_vocab}"
     );
     Ok(selector_vocab)
@@ -462,8 +464,9 @@ const DEFAULT_CLI_MTP_VOCAB_SIZE: u32 = 100_000;
 ///
 /// Native Flash-Next DFlash-2 profiles pin their exact selector vocabulary.
 /// For `muse_glimmer` (whose `o200k` channel tokens sit at `200001..200023`)
-/// and DFlash-2 selector drafters whose vocabulary matches the target, the CLI
-/// default `--mtp-vocab 100000` (or uncapped `0`) promotes to full
+/// and DFlash-2 selector drafters whose vocabulary covers the target (including
+/// tokenizer-narrowed targets where `drafter.vocab_size >= config.vocab_size`),
+/// the CLI default `--mtp-vocab 100000` (or uncapped `0`) promotes to full
 /// `config.vocab_size`, while any explicit non-default cap is still honored.
 #[must_use]
 fn resolve_dflash_target_vocab(
@@ -478,7 +481,8 @@ fn resolve_dflash_target_vocab(
     let promote_default_to_full_vocab = config.model_type == "muse_glimmer"
         || drafter_config.is_some_and(|drafter| {
             drafter.is_dflash2()
-                && drafter.vocab_size == config.vocab_size
+                && config.vocab_size > 0
+                && drafter.vocab_size >= config.vocab_size
                 && drafter
                     .dflash_config
                     .as_ref()
@@ -2649,7 +2653,11 @@ mod tests {
             resolve_native_dflash2_proposal_vocab(&drafter, 248_077).unwrap(),
             248_077
         );
-        assert!(resolve_native_dflash2_proposal_vocab(&drafter, 100_000).is_err());
+        assert_eq!(
+            resolve_native_dflash2_proposal_vocab(&drafter, DEFAULT_CLI_MTP_VOCAB_SIZE).unwrap(),
+            248_077
+        );
+        assert!(resolve_native_dflash2_proposal_vocab(&drafter, 65_536).is_err());
         assert!(resolve_native_dflash2_proposal_vocab(&drafter, 248_320).is_err());
 
         drafter.dflash_config.as_mut().unwrap().selector_vocab_size = Some(248_320);
@@ -2717,6 +2725,43 @@ mod tests {
         assert_eq!(
             resolve_dflash_target_vocab(&qwen, Some(&qwen_dflash2), None, 96_000),
             96_000
+        );
+
+        // Tokenizer-narrowed Qwen3.8/Qwen4 target (248_077 vs physical drafter 248_320)
+        // must promote CLI default 100_000 and uncapped 0 to 248_077, while preserving
+        // explicit custom caps such as 65_536.
+        let mut qwen_narrowed = qwen.clone();
+        qwen_narrowed.model_type = "qwen4_exp".to_string();
+        qwen_narrowed.vocab_size = 248_077;
+        assert_eq!(
+            resolve_dflash_target_vocab(
+                &qwen_narrowed,
+                Some(&qwen_dflash2),
+                None,
+                DEFAULT_CLI_MTP_VOCAB_SIZE,
+            ),
+            248_077
+        );
+        assert_eq!(
+            resolve_dflash_target_vocab(&qwen_narrowed, Some(&qwen_dflash2), None, 0),
+            248_077
+        );
+        assert_eq!(
+            resolve_dflash_target_vocab(&qwen_narrowed, Some(&qwen_dflash2), None, 65_536),
+            65_536
+        );
+
+        // Drafter narrower than target must NOT promote CLI default 100_000.
+        let mut smaller_drafter = qwen_dflash2.clone();
+        smaller_drafter.vocab_size = 151_936;
+        assert_eq!(
+            resolve_dflash_target_vocab(
+                &qwen_narrowed,
+                Some(&smaller_drafter),
+                None,
+                DEFAULT_CLI_MTP_VOCAB_SIZE,
+            ),
+            DEFAULT_CLI_MTP_VOCAB_SIZE as usize
         );
 
         // Plain DFlash-v1 (no selector) on non-Muse-Glimmer keeps the 100_000 default cap.

@@ -44,9 +44,32 @@ pub trait ReasoningParser: Send + Sync {
     /// Closing delimiter (e.g. `"</think>"`, `"[/THINK]"`, `"<channel|>"`).
     fn end_tag(&self) -> &str;
 
+    /// Whether the model's chat template injects the opening reasoning delimiter
+    /// into the prompt so generation starts inside the thinking phase when
+    /// `enable_thinking = true`.
+    ///
+    /// Returns `true` by default (Qwen, DeepSeek-R1, MiniMax, Muse Glimmer),
+    /// and `false` for models that emit their own opening delimiter (Gemma 4
+    /// `<|channel>` and Mistral `[THINK]`).
+    fn prompt_opens_think(&self) -> bool {
+        true
+    }
+
+    /// Strip any format-specific leading reasoning delimiter or channel role
+    /// label (such as Gemma 4's `"thought\n"` / `"thought"` label or a
+    /// non-special opening tag) from decoded reasoning text.
+    fn strip_reasoning_prefix<'a>(&self, reasoning: &'a str) -> &'a str {
+        reasoning
+    }
+
     /// Resolve the end-of-thinking token ID from the tokenizer.
     /// Returns `None` if the end tag doesn't encode to a single token.
     fn end_token_id(&self, tokenizer: &ChatTokenizer) -> Option<u32> {
+        let start_id = match tokenizer.encode(self.start_tag()) {
+            Ok(ids) if ids.len() == 1 => Some(ids[0]),
+            _ => None,
+        };
+        crate::scheduler::set_prompt_thinking_mode(self.prompt_opens_think(), start_id);
         match tokenizer.encode(self.end_tag()) {
             Ok(ids) if ids.len() == 1 => Some(ids[0]),
             _ => None,
@@ -103,5 +126,23 @@ impl ReasoningFormat {
     /// Create a boxed parser for this format.
     pub fn into_parser(self) -> Box<dyn ReasoningParser> {
         parsers::build(self)
+    }
+}
+
+/// Strip Gemma 4's leading `<|channel>` opening tag (if decoded literally)
+/// and `"thought\r\n"` / `"thought\n"` / exact `"thought"` channel role label
+/// from a decoded reasoning body without touching ordinary words like
+/// `"thoughtful"`.
+#[must_use]
+pub fn strip_gemma4_thought_prefix(text: &str) -> &str {
+    let rem = text.strip_prefix("<|channel>").unwrap_or(text);
+    if let Some(after) = rem.strip_prefix("thought\r\n") {
+        after
+    } else if let Some(after) = rem.strip_prefix("thought\n") {
+        after
+    } else if rem == "thought" || rem == "thought\r" {
+        ""
+    } else {
+        rem
     }
 }

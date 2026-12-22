@@ -426,13 +426,7 @@ pub(crate) fn swap_with_profile_cancel(
             );
             Some(profile)
         }
-        None => super::model_profile::profile_for(
-            next.model_from_path
-                .as_deref()
-                .and_then(|p| p.to_str())
-                .or(next.model.as_deref()),
-            &model_type,
-        )?,
+        None => profile_for_switch(&next, &model_type)?,
     };
     // A measured profile is an exact contract, not a bag of defaults. Validate the
     // environment the re-exec or initial load would actually see. In particular this
@@ -737,22 +731,44 @@ pub(crate) fn build_switch_argv(
     Ok((args, argv))
 }
 
+const QTIP_SIDECAR_DIR_KEYS: [&str; 2] = ["ATLAS_QWEN4_QTIP_MOE_DIR", "ATLAS_DENSE_FFN_QTIP_DIR"];
+
+const NATIVE_MTP_SWITCH_KEYS: [&str; 4] = [
+    "ATLAS_QWEN4_MTP_CHAIN",
+    "ATLAS_MTP_THINK_SPEC",
+    "ATLAS_MTP_LASTK_DEFER",
+    "ATLAS_HISTORY_DRAFTS",
+];
+
 /// Reconcile a matched built-in launch profile's environment against synthesized
 /// `flux-cli switch` flags before prospective validation and `exec()`.
 ///
-/// Built-in recipes carry DFlash and Qwen4 batched-K5 gates tuned for their own
-/// default argv. When `flux-cli switch` disables speculation, overrides batch
-/// size, or uses different DFlash flags, leaving contradictory recipe env keys
-/// behind would fail validation or crash the child process after `exec()`.
+/// Built-in recipes carry DFlash, native-MTP, QTIP sidecar, GLM-5.3, and Qwen4
+/// batched-K5 gates tuned for their own default argv. When `flux-cli switch`
+/// disables speculation, overrides batch size / KV dtype, or runs outside a
+/// container carrying an optional sidecar directory, leaving contradictory
+/// recipe env keys behind would fail validation or crash the child process
+/// after `exec()`.
 fn reconcile_switch_profile(
     profile: &mut super::model_profile::ModelProfile,
     args: &cli::ServeArgs,
 ) {
+    reconcile_switch_profile_with_dir_exists(profile, args, |path| path.is_dir());
+}
+
+fn reconcile_switch_profile_with_dir_exists(
+    profile: &mut super::model_profile::ModelProfile,
+    args: &cli::ServeArgs,
+    dir_exists: impl Fn(&std::path::Path) -> bool,
+) {
     let initial_len = profile.env.len();
     if !args.dflash {
-        profile
-            .env
-            .retain(|k, _| !k.starts_with("ATLAS_DFLASH_") && !k.starts_with("ATLAS_DFLASH2_"));
+        profile.env.retain(|k, _| {
+            !k.starts_with("ATLAS_DFLASH_")
+                && !k.starts_with("ATLAS_DFLASH2_")
+                && !k.starts_with("ATLAS_GLM53_DFLASH2_")
+                && k != "ATLAS_DSPARK_ASYMMETRIC_ATTN"
+        });
     } else {
         if let Some(raw) = profile.env.get("ATLAS_DFLASH_DRAFT_CAP")
             && raw.trim().parse::<usize>().ok() != args.dflash_gamma
@@ -774,7 +790,7 @@ fn reconcile_switch_profile(
             }
         }
     }
-    if !args.speculative || args.max_batch_size < 2 {
+    if !(args.speculative || args.dflash) || args.max_batch_size < 2 {
         for key in [
             "ATLAS_QWEN4_BATCHED_K5",
             "ATLAS_QWEN4_BATCHED_ADAPTIVE_K",
@@ -783,11 +799,66 @@ fn reconcile_switch_profile(
             profile.env.remove(key);
         }
     }
+    if !args.speculative {
+        for key in NATIVE_MTP_SWITCH_KEYS {
+            profile.env.remove(key);
+        }
+    }
+    if let Some(raw) = profile.env.get("ATLAS_GLM53_FQ4_MAX_BATCH")
+        && raw.trim().parse::<usize>().ok() != Some(args.max_batch_size)
+    {
+        profile.env.remove("ATLAS_GLM53_FQ4_MAX_BATCH");
+    }
+    if let Some(raw) = profile.env.get("ATLAS_GLM53_DSA_KV_FP8") {
+        let kv_is_fp8 = args.effective_kv_cache_dtype().eq_ignore_ascii_case("fp8");
+        let env_is_fp8 = raw.trim() == "1";
+        let env_is_bf16 = raw.trim() == "0";
+        if (env_is_fp8 && !kv_is_fp8) || (env_is_bf16 && kv_is_fp8) {
+            profile.env.remove("ATLAS_GLM53_DSA_KV_FP8");
+        }
+    }
+    for sidecar_key in QTIP_SIDECAR_DIR_KEYS {
+        let missing = profile.env.get(sidecar_key).is_some_and(|dir| {
+            let trimmed = dir.trim();
+            trimmed.is_empty() || !dir_exists(std::path::Path::new(trimmed))
+        });
+        if missing {
+            profile.env.remove(sidecar_key);
+            if sidecar_key == "ATLAS_QWEN4_QTIP_MOE_DIR" {
+                profile.env.remove("ATLAS_QWEN4_QTIP_DECODE_ONLY");
+            }
+        }
+    }
     // A reconciled switch environment intentionally diverges from the sealed
     // recipe's exact env digest, so drop any sealed contract once keys are stripped.
     if profile.env.len() != initial_len {
         profile.contract = None;
     }
+}
+
+/// Fail closed before HTTP `202` if the operator explicitly exported a QTIP sidecar
+/// directory (`ATLAS_QWEN4_QTIP_MOE_DIR` or `ATLAS_DENSE_FFN_QTIP_DIR`) that does not
+/// exist on disk. Profile-injected sidecar paths are already reconciled separately.
+fn validate_operator_sidecar_dirs_with(
+    operator_env: impl Fn(&str) -> Option<std::ffi::OsString>,
+    dir_exists: impl Fn(&std::path::Path) -> bool,
+) -> Result<()> {
+    for key in QTIP_SIDECAR_DIR_KEYS {
+        if let Some(raw) = operator_env(key) {
+            let value = raw.into_string().map_err(|_| {
+                anyhow::anyhow!("{key} is not valid Unicode in the operator environment")
+            })?;
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                let path = std::path::Path::new(trimmed);
+                anyhow::ensure!(
+                    dir_exists(path),
+                    "{key}={trimmed:?} does not exist on disk — refusing switch before teardown"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Validate model-family startup gates prospectively before returning HTTP `202`
@@ -947,6 +1018,9 @@ pub(crate) fn preflight_switch(
     {
         validate_drafter_path_exists(std::path::Path::new(draft), args.cache_dir.as_deref())?;
     }
+    validate_operator_sidecar_dirs_with(super::swap_env::operator_environment_value, |path| {
+        path.is_dir()
+    })?;
     let config = preflight_model_config(args)?;
     let model_type = config.model_type.clone();
     let profile = profile_for_switch(args, &model_type)?;

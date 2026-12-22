@@ -80,7 +80,7 @@ pub async fn patch_settings(
 /// - no foreign `Origin` and a local `Host` (localhost, 127.0.0.1, [::1] or
 ///   the bound address): a DNS-rebinding page in a local browser sends its
 ///   own host name in both.
-pub(super) struct WriteGate<'a> {
+pub(crate) struct WriteGate<'a> {
     pub api_key_configured: bool,
     pub peer: SocketAddr,
     pub headers: &'a HeaderMap,
@@ -105,7 +105,12 @@ const PROXY_HEADERS: [&str; 7] = [
 
 impl WriteGate<'_> {
     #[allow(clippy::result_large_err)]
-    pub(super) fn authorize(&self) -> Result<(), Response> {
+    pub(crate) fn authorize(&self) -> Result<(), Response> {
+        self.authorize_route("PATCH /v1/flux/settings")
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn authorize_route(&self, route: &str) -> Result<(), Response> {
         if self.api_key_configured {
             return Ok(());
         }
@@ -143,8 +148,9 @@ impl WriteGate<'_> {
         };
         tracing::warn!(
             client = %self.peer,
+            route,
             code,
-            "Refused PATCH /v1/flux/settings without an API key"
+            "Refused admin write without an API key"
         );
         Err(error(StatusCode::FORBIDDEN, code, None, message))
     }

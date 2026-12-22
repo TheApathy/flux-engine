@@ -62,7 +62,7 @@ class FormalInvariantSuiteTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"Kani failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn(
-            "Complete - 9 successfully verified harnesses, 0 failures, 9 total.",
+            "Complete - 12 successfully verified harnesses, 0 failures, 12 total.",
             proc.stdout,
         )
 
@@ -80,7 +80,7 @@ class FormalInvariantSuiteTests(unittest.TestCase):
             f"Kraken build invariants failed:\n{proc_k.stdout}\n{proc_k.stderr}",
         )
         k_payload = json.loads(proc_k.stdout)
-        self.assertGreaterEqual(int(k_payload["proved_count"]), 6)
+        self.assertGreaterEqual(int(k_payload["proved_count"]), 10)
         for r in k_payload["proofs"]:
             self.assertTrue(r["status"].startswith("PROVED"), f"Theorem {r['name']} failed: {r}")
 
@@ -99,7 +99,7 @@ class FormalInvariantSuiteTests(unittest.TestCase):
         s_payload = json.loads(proc_s.stdout)
         self.assertTrue(s_payload["all_non_vacuous"])
         self.assertTrue(s_payload["all_mutations_caught"])
-        self.assertGreaterEqual(int(s_payload["theorems_audited"]), 5)
+        self.assertGreaterEqual(int(s_payload["theorems_audited"]), 9)
 
     def test_tla_scheduler_explicit_state_model_checker_holds(self) -> None:
         mod = _load_module("verify_scheduler_tla_model", TLA_MODEL_SCRIPT)

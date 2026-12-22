@@ -360,6 +360,105 @@ pub fn honor_eos_inside_thinking() -> bool {
     HONOR_EOS_INSIDE_THINKING.load()
 }
 
+/// Sentinel stored in `REGISTERED_THINK_START_TOKEN` when no single-token
+/// opening reasoning delimiter exists (token ID `0` may be valid).
+const NO_THINK_START_TOKEN: u32 = u32::MAX;
+
+static PROMPT_OPENS_THINK: RefreshableBehaviorFlag = RefreshableBehaviorFlag::new(true);
+static REGISTERED_THINK_START_TOKEN: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(NO_THINK_START_TOKEN);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_PROMPT_OPENS_THINK: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static TEST_THINK_START_TOKEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+/// Publish the active model's prompt-thinking contract whenever a reasoning
+/// parser initializes against a loaded tokenizer (boot or live swap).
+///
+/// - `opens_in_prompt == true`: chat template injects `<think>` (Qwen,
+///   DeepSeek-R1, MiniMax, Muse Glimmer), so generation starts inside thinking.
+/// - `opens_in_prompt == false`: model emits its own opening delimiter
+///   (Gemma 4 `<|channel>`, Mistral `[THINK]`), so generation starts outside
+///   thinking and enters thinking only upon `think_start_token`.
+pub fn set_prompt_thinking_mode(opens_in_prompt: bool, think_start_token: Option<u32>) {
+    #[cfg(not(test))]
+    {
+        PROMPT_OPENS_THINK.store(opens_in_prompt);
+        REGISTERED_THINK_START_TOKEN.store(
+            think_start_token.unwrap_or(NO_THINK_START_TOKEN),
+            std::sync::atomic::Ordering::Release,
+        );
+    }
+    #[cfg(test)]
+    {
+        TEST_PROMPT_OPENS_THINK.with(|cell| cell.set(opens_in_prompt));
+        TEST_THINK_START_TOKEN.with(|cell| cell.set(think_start_token));
+        // Keep the process globals unused warning-free in test builds.
+        let _ = (
+            &PROMPT_OPENS_THINK,
+            &REGISTERED_THINK_START_TOKEN,
+            NO_THINK_START_TOKEN,
+        );
+    }
+}
+
+/// Whether the loaded model's chat template injects the opening reasoning
+/// delimiter into the prompt (`true` by default; `false` for Gemma 4 / Mistral).
+#[must_use]
+pub fn prompt_opens_think() -> bool {
+    #[cfg(not(test))]
+    {
+        PROMPT_OPENS_THINK.load()
+    }
+    #[cfg(test)]
+    {
+        TEST_PROMPT_OPENS_THINK.with(std::cell::Cell::get)
+    }
+}
+
+/// Optional single-token reasoning opener resolved alongside
+/// [`prompt_opens_think`] (e.g. Gemma 4 `<|channel>`, Mistral `[THINK]`).
+#[must_use]
+pub(super) fn registered_think_start_token() -> Option<u32> {
+    #[cfg(not(test))]
+    {
+        let raw = REGISTERED_THINK_START_TOKEN.load(std::sync::atomic::Ordering::Acquire);
+        (raw != NO_THINK_START_TOKEN).then_some(raw)
+    }
+    #[cfg(test)]
+    {
+        TEST_THINK_START_TOKEN.with(std::cell::Cell::get)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ScopedPromptThinkingModeGuard {
+    prev_opens: bool,
+    prev_start: Option<u32>,
+}
+
+#[cfg(test)]
+impl ScopedPromptThinkingModeGuard {
+    pub(crate) fn new(opens_in_prompt: bool, think_start_token: Option<u32>) -> Self {
+        let prev_opens = prompt_opens_think();
+        let prev_start = registered_think_start_token();
+        set_prompt_thinking_mode(opens_in_prompt, think_start_token);
+        Self {
+            prev_opens,
+            prev_start,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ScopedPromptThinkingModeGuard {
+    fn drop(&mut self) {
+        set_prompt_thinking_mode(self.prev_opens, self.prev_start);
+    }
+}
+
 /// Minimum thinking tokens before `</think>` may be emitted (0 = off).
 /// `ATLAS_MIN_THINKING_TOKENS`. Counters the observed temp-0 anomaly where
 /// the model closes thinking on token 1 for some prompts and blurts a wrong
@@ -649,15 +748,62 @@ pub(super) fn initial_thinking_state_with_grammar(
     eos_suppressed_outside_thinking: bool,
     has_grammar: bool,
 ) -> InitialThinkingState {
+    initial_thinking_state_with_grammar_and_start(
+        enable_thinking,
+        spontaneous_think,
+        first,
+        think_end_token,
+        registered_think_start_token(),
+        eos_tokens,
+        request_thinking_budget,
+        spontaneous_think_budget,
+        code_fence_token,
+        max_tokens,
+        honor_eos_inside_thinking,
+        eos_suppressed_outside_thinking,
+        has_grammar,
+    )
+}
+
+/// Grammar- and start-token-aware variant of [`initial_thinking_state`].
+///
+/// When [`prompt_opens_think`] is `false` (Gemma 4 `<|channel>`, Mistral
+/// `[THINK]`), sequences with `enable_thinking = true` begin *outside*
+/// thinking (`inside_thinking = false`) so direct JSON answers activate
+/// XGrammar immediately on token 0; they transition to `inside_thinking = true`
+/// only when `first == think_start_token`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn initial_thinking_state_with_grammar_and_start(
+    enable_thinking: bool,
+    spontaneous_think: bool,
+    first: u32,
+    think_end_token: Option<u32>,
+    think_start_token: Option<u32>,
+    eos_tokens: &[u32],
+    request_thinking_budget: Option<u32>,
+    spontaneous_think_budget: u32,
+    code_fence_token: Option<u32>,
+    max_tokens: usize,
+    honor_eos_inside_thinking: bool,
+    eos_suppressed_outside_thinking: bool,
+    has_grammar: bool,
+) -> InitialThinkingState {
     // Muse Glimmer 1.5 uses multi-token `<|eom|><|start|>assistant to=user<|message|>`
     // channel transitions rather than a single `</think>` token (`think_end_token == None`).
     // When thinking is enabled (`!prefilled_user_channel`), enter `inside_thinking = true`
     // so `thinking_budget`, `min_answer_runway`, `ThinkBudgetNudge`, and `ThinkNudge` run
     // across the `to=self` channel.
+    let prompt_opens = prompt_opens_think();
     let muse_glimmer_channel_thinking =
         enable_thinking && think_end_token.is_none() && crate::muse_glimmer::serving();
-    let requested_inside =
-        enable_thinking && (think_end_token.is_some() || muse_glimmer_channel_thinking);
+    let requested_inside = enable_thinking
+        && ((think_end_token.is_some() && prompt_opens) || muse_glimmer_channel_thinking);
+    let effective_start = think_start_token.or_else(registered_think_start_token);
+    let opened_requested_think = !prompt_opens
+        && enable_thinking
+        && think_end_token.is_some()
+        && !spontaneous_think
+        && effective_start == Some(first);
     let defer_eom_for_grammar = muse_glimmer_channel_thinking
         && first == crate::muse_glimmer::EOM_ID
         && has_grammar
@@ -679,8 +825,12 @@ pub(super) fn initial_thinking_state_with_grammar(
     };
     // Serial thinking counts a suppressed EOS as reasoning content and feeds
     // it back as `last_token`; only the close delimiter itself is control.
+    // A model-emitted opening delimiter (`opened_requested_think`) enters
+    // thinking at 0 reasoning tokens and stays visible so downstream blocking
+    // and streaming decoders detect the opened channel cleanly.
     let thinking_tokens = u32::from(requested_inside && !explicit_close_on_first);
-    let inside_thinking = (requested_inside || spontaneous_think) && !closed_on_first;
+    let inside_thinking =
+        (requested_inside || spontaneous_think || opened_requested_think) && !closed_on_first;
     let think_ended =
         closed_on_first || (!spontaneous_think && !enable_thinking && think_end_token.is_some());
     let force_end_thinking =
@@ -690,10 +840,10 @@ pub(super) fn initial_thinking_state_with_grammar(
         && super::confidence::is_code_fence_token(first, code_fence_token);
     let first_consumed_silently =
         suppressed_eos_on_first || (closed_on_first && thinking_budget == Some(0));
-    // Reasoning content, a close delimiter, and a suppressed spontaneous
+    // Reasoning content, a close delimiter, and a model-emitted or spontaneous
     // opener are free from the content budget. `max_output_tokens` still caps
     // the absolute response envelope independently.
-    let remaining = if requested_inside || spontaneous_think {
+    let remaining = if requested_inside || spontaneous_think || opened_requested_think {
         max_tokens
     } else {
         max_tokens.saturating_sub(1)

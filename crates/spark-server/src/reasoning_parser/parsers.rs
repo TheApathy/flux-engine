@@ -78,6 +78,16 @@ impl ReasoningParser for TagReasoningParser {
     fn end_tag(&self) -> &str {
         self.end
     }
+    fn prompt_opens_think(&self) -> bool {
+        self.prompt_opens_think
+    }
+    fn strip_reasoning_prefix<'a>(&self, reasoning: &'a str) -> &'a str {
+        if self.prompt_opens_think {
+            reasoning
+        } else {
+            reasoning.strip_prefix(self.start).unwrap_or(reasoning)
+        }
+    }
     fn extract_thinking(&self, text: &str, enable_thinking: bool) -> (Option<String>, String) {
         extract_tag_thinking(
             text,
@@ -196,6 +206,12 @@ impl ReasoningParser for Gemma4ReasoningParser {
     fn end_tag(&self) -> &str {
         Self::CLOSE
     }
+    fn prompt_opens_think(&self) -> bool {
+        false
+    }
+    fn strip_reasoning_prefix<'a>(&self, reasoning: &'a str) -> &'a str {
+        super::strip_gemma4_thought_prefix(reasoning)
+    }
     fn extract_thinking(&self, text: &str, enable_thinking: bool) -> (Option<String>, String) {
         let Some((before, after_open)) = text.split_once(Self::OPEN) else {
             // No reasoning channel — the whole output is the answer.
@@ -254,6 +270,7 @@ impl ReasoningParser for MuseGlimmerReasoningParser {
     }
 
     fn end_token_id(&self, _tokenizer: &crate::tokenizer::ChatTokenizer) -> Option<u32> {
+        crate::scheduler::set_prompt_thinking_mode(self.prompt_opens_think(), None);
         None
     }
 

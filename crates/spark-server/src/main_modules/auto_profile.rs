@@ -22,6 +22,8 @@ pub(crate) const BLACKWELL_MIN_SM_ARCH: u32 = 120;
 /// Proven zero-config base defaults for Qwen4 / Flash-Next on Blackwell (`sm_arch >= 120`).
 /// Safe across NVFP4, QTIP, FP8, and all built-in recipes.
 const QWEN4_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
+    ("FLUX_MEM_FLOOR_MIB", "6144"),
+    ("ATLAS_MEM_FLOOR_MIB", "6144"),
     ("ATLAS_UNIFIED_MOE_LAYOUT", "1"),
     ("ATLAS_MOE_T_LANES", "1"),
     ("ATLAS_QWEN4_PLE_IO_TIMEOUT_MS", "30000"),
@@ -156,6 +158,7 @@ const MUSE_GLIMMER_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
 /// prefill mHC GEMM, shared-expert overlap, and 8K prefill chunks.
 const DEEPSEEK_V41_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_H2D_LEGACY_DRAIN", "0"),
+    ("FLUX_MEM_FLOOR_MIB", "4096"),
     ("ATLAS_MEM_FLOOR_MIB", "4096"),
     ("ATLAS_DSV41_NVFP4_SPINE", "attn_only"),
     ("ATLAS_DSV41_FP8_HEAD", "0"),
@@ -598,6 +601,52 @@ fn cli_protected_env_keys(args: &crate::cli::ServeArgs) -> Vec<&'static str> {
     keys
 }
 
+/// Validate CLI `--kv-host-tier-gb` and determine whether pre-Tokio setup must
+/// publish `ATLAS_KV_HOST_TIER_GB` before worker threads start.
+fn plan_pre_tokio_kv_host_tier_env(
+    kv_host_tier_gb: Option<f64>,
+    existing_atlas: Option<&str>,
+) -> Result<Option<String>, String> {
+    let Some(gb) = kv_host_tier_gb else {
+        return Ok(None);
+    };
+    if !gb.is_finite() || gb < 0.0 {
+        return Err(format!(
+            "--kv-host-tier-gb must be finite and >= 0.0, got {gb}"
+        ));
+    }
+    let formatted = format!("{gb}");
+    if existing_atlas == Some(formatted.as_str()) {
+        return Ok(None);
+    }
+    Ok(Some(formatted))
+}
+
+fn propagate_pre_tokio_kv_host_tier(args: &crate::cli::ServeArgs) -> Result<(), String> {
+    let existing = std::env::var("ATLAS_KV_HOST_TIER_GB").ok();
+    let Some(formatted) =
+        plan_pre_tokio_kv_host_tier_env(args.kv_host_tier_gb, existing.as_deref())?
+    else {
+        return Ok(());
+    };
+    if !is_single_threaded_process() {
+        return Err(
+            "cannot propagate --kv-host-tier-gb to ATLAS_KV_HOST_TIER_GB once worker threads are running"
+                .to_owned(),
+        );
+    }
+    let was_absent = std::env::var_os("ATLAS_KV_HOST_TIER_GB").is_none();
+    // SAFETY: `is_single_threaded_process()` verified via `/proc/self/status` that
+    // `Threads: 1` before Tokio or any worker threads start.
+    unsafe {
+        std::env::set_var("ATLAS_KV_HOST_TIER_GB", &formatted);
+    }
+    if was_absent {
+        crate::main_modules::swap_env::record_profile_set("ATLAS_KV_HOST_TIER_GB", &formatted);
+    }
+    Ok(())
+}
+
 /// Apply auto-tuned runtime defaults while synchronous `main()` is still
 /// strictly single-threaded (`Threads: 1`), before the Tokio runtime or any
 /// worker threads start.
@@ -610,8 +659,10 @@ fn cli_protected_env_keys(args: &crate::cli::ServeArgs) -> Vec<&'static str> {
 /// tracing is initialized.
 ///
 /// # Errors
-/// Fails closed if `ATLAS_AUTO_PROFILE` is set to an invalid value.
+/// Fails closed if `--kv-host-tier-gb` is invalid or `ATLAS_AUTO_PROFILE` is set
+/// to an invalid value.
 pub(crate) fn apply_pre_tokio_auto_profile(args: &mut crate::cli::ServeArgs) -> Result<(), String> {
+    propagate_pre_tokio_kv_host_tier(args)?;
     let enabled = parse_auto_profile_enabled(std::env::var(AUTO_PROFILE_ENV).ok().as_deref())?;
     if !enabled {
         return Ok(());
@@ -793,12 +844,14 @@ mod tests {
         let plan = compute_auto_profile_defaults("qwen4_exp", true, 121, &env);
 
         assert_eq!(plan.profile_name, Some("qwen4_blackwell"));
-        assert_eq!(QWEN4_BLACKWELL_DEFAULTS.len(), 8);
-        assert_eq!(plan.to_apply.len(), 8);
+        assert_eq!(QWEN4_BLACKWELL_DEFAULTS.len(), 10);
+        assert_eq!(plan.to_apply.len(), 10);
         assert_eq!(plan.to_apply, QWEN4_BLACKWELL_DEFAULTS);
         assert!(plan.skipped_existing.is_empty());
 
         let applied_map: BTreeMap<&str, &str> = plan.to_apply.into_iter().collect();
+        assert_eq!(applied_map.get("FLUX_MEM_FLOOR_MIB"), Some(&"6144"));
+        assert_eq!(applied_map.get("ATLAS_MEM_FLOOR_MIB"), Some(&"6144"));
         assert_eq!(
             applied_map.get("ATLAS_QWEN4_PREFILL_ATTN_FLASH"),
             Some(&"2")
@@ -1137,6 +1190,7 @@ mod tests {
         assert_eq!(base.to_apply.len(), DEEPSEEK_V41_BLACKWELL_DEFAULTS.len());
         let base_map: BTreeMap<&str, &str> = base.to_apply.iter().copied().collect();
         assert_eq!(base_map.get("ATLAS_H2D_LEGACY_DRAIN"), Some(&"0"));
+        assert_eq!(base_map.get("FLUX_MEM_FLOOR_MIB"), Some(&"4096"));
         assert_eq!(base_map.get("ATLAS_MEM_FLOOR_MIB"), Some(&"4096"));
         assert_eq!(base_map.get("ATLAS_DSV41_NVFP4_SPINE"), Some(&"attn_only"));
         assert_eq!(base_map.get("ATLAS_DSV41_FP8_HEAD"), Some(&"0"));
@@ -1362,5 +1416,25 @@ mod tests {
             Some("nvfp4"),
             "operator export must still beat incoming profile"
         );
+    }
+
+    #[test]
+    fn pre_tokio_kv_host_tier_plan_validates_and_avoids_redundant_writes() {
+        assert_eq!(plan_pre_tokio_kv_host_tier_env(None, None), Ok(None));
+        assert_eq!(
+            plan_pre_tokio_kv_host_tier_env(Some(256.0), None),
+            Ok(Some("256".to_owned()))
+        );
+        assert_eq!(
+            plan_pre_tokio_kv_host_tier_env(Some(256.0), Some("256")),
+            Ok(None)
+        );
+        assert_eq!(
+            plan_pre_tokio_kv_host_tier_env(Some(0.0), Some("256")),
+            Ok(Some("0".to_owned()))
+        );
+        assert!(plan_pre_tokio_kv_host_tier_env(Some(-1.0), None).is_err());
+        assert!(plan_pre_tokio_kv_host_tier_env(Some(f64::NAN), None).is_err());
+        assert!(plan_pre_tokio_kv_host_tier_env(Some(f64::INFINITY), None).is_err());
     }
 }

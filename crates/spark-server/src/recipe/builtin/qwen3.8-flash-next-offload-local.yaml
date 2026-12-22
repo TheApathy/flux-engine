@@ -33,6 +33,8 @@ atlas:
   headroom_gb: 8
   run_alone: true
   env:
+    FLUX_MEM_FLOOR_MIB: "6144"
+    ATLAS_MEM_FLOOR_MIB: "6144"
     ATLAS_PLE_CACHE_MB: "0"
     ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH: "256"
     ATLAS_QWEN4_PLE_IO_TIMEOUT_MS: "30000"

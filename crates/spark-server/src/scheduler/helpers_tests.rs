@@ -665,3 +665,88 @@ fn muse_glimmer_prefill_first_token_grammar_and_eom_deferral() {
     assert!(!deferred.closed_on_first);
     assert!(!deferred.think_ended);
 }
+
+#[test]
+fn non_prompt_opened_thinking_models_activate_grammar_on_direct_answer_and_enter_on_start_token() {
+    use crate::scheduler::prefill_a_step::prefill_first_token_applies_grammar;
+
+    const THINK_START: u32 = 42;
+    const THINK_END: u32 = 43;
+    const JSON_LBRACE: u32 = 123;
+    const EOS: u32 = 2;
+
+    let _mode = ScopedPromptThinkingModeGuard::new(false, Some(THINK_START));
+    let _glimmer_off = crate::muse_glimmer::TestServingGuard::new(false);
+
+    // Gemma 4 / Mistral (`prompt_opens_think = false`): token 0 applies grammar immediately.
+    assert!(prefill_first_token_applies_grammar(true, Some(THINK_END)));
+    assert!(prefill_first_token_applies_grammar(false, Some(THINK_END)));
+
+    // Direct JSON first token (`{`) stays outside thinking (`inside_thinking = false`).
+    let direct = initial_thinking_state_with_grammar_and_start(
+        true,
+        false,
+        JSON_LBRACE,
+        Some(THINK_END),
+        Some(THINK_START),
+        &[EOS],
+        Some(256),
+        64,
+        None,
+        512,
+        false,
+        false,
+        true,
+    );
+    assert!(!direct.inside_thinking);
+    assert!(!direct.think_ended);
+    assert!(!direct.closed_on_first);
+    assert!(direct.first_is_visible(false));
+    assert_eq!(direct.thinking_tokens, 0);
+    assert_eq!(direct.remaining, 511);
+
+    // Opening delimiter (`<|channel>` / `[THINK]`) enters thinking while preserving
+    // requested `thinking_budget` and visibility for downstream decoders.
+    let opened = initial_thinking_state_with_grammar_and_start(
+        true,
+        false,
+        THINK_START,
+        Some(THINK_END),
+        Some(THINK_START),
+        &[EOS],
+        Some(256),
+        64,
+        None,
+        512,
+        false,
+        false,
+        true,
+    );
+    assert!(opened.inside_thinking);
+    assert!(!opened.think_ended);
+    assert!(!opened.closed_on_first);
+    assert!(opened.first_is_visible(false));
+    assert_eq!(opened.thinking_budget, Some(256));
+    assert_eq!(opened.thinking_tokens, 0);
+    assert_eq!(opened.remaining, 512);
+    assert!(!opened.force_end_thinking);
+
+    // Zero requested budget + opener arms immediate force-exit.
+    let zero_budget = initial_thinking_state_with_grammar_and_start(
+        true,
+        false,
+        THINK_START,
+        Some(THINK_END),
+        Some(THINK_START),
+        &[EOS],
+        Some(0),
+        64,
+        None,
+        512,
+        false,
+        false,
+        false,
+    );
+    assert!(zero_budget.inside_thinking);
+    assert!(zero_budget.force_end_thinking);
+}

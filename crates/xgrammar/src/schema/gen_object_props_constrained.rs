@@ -75,22 +75,27 @@ impl<'p> JsonSchemaConverter<'p> {
         }
 
         let last = (n - 1) as usize;
+        // Clamp bounds in i64 to `n` before narrowing to i32 so large schemas
+        // (e.g. `maxProperties >= 2^31`) cannot wrap negative and panic below.
+        let max_cap = max_properties.min(i64::from(n)) as i32;
+        let min_cap = min_properties.min(i64::from(n)) as i32;
         if allow_additional {
             key_matched_min[last] = 1.max(key_matched_min[last]);
             if has_max {
-                key_matched_max[last] = (max_properties as i32).min(key_matched_max[last]);
+                key_matched_max[last] = max_cap.min(key_matched_max[last]);
             }
         } else {
-            key_matched_min[last] = (min_properties as i32).max(key_matched_min[last]);
+            key_matched_min[last] = min_cap.max(key_matched_min[last]);
             if has_max {
-                key_matched_max[last] = (max_properties as i32).min(key_matched_max[last]);
+                key_matched_max[last] = max_cap.min(key_matched_max[last]);
             }
         }
         for i in (0..last).rev() {
-            key_matched_min[i] = key_matched_min[i].max(key_matched_min[i + 1] - 1);
+            key_matched_min[i] = key_matched_min[i].max(key_matched_min[i + 1].saturating_sub(1));
             if has_max {
                 if is_required[i + 1] {
-                    key_matched_max[i] = key_matched_max[i].min(key_matched_max[i + 1] - 1);
+                    key_matched_max[i] =
+                        key_matched_max[i].min(key_matched_max[i + 1].saturating_sub(1));
                 } else {
                     key_matched_max[i] = key_matched_max[i].min(key_matched_max[i + 1]);
                 }
@@ -192,5 +197,69 @@ impl<'p> JsonSchemaConverter<'p> {
         }
 
         Ok(format!("{first_sep} ({res}) {last_sep}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Grammar, GrammarCompiler, GrammarMatcher, TokenizerInfo, VocabType};
+
+    #[test]
+    fn max_properties_at_or_above_i32_overflow_compiles_without_panicking() {
+        let schemas = [
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["b"],"additionalProperties":true,"maxProperties":2147483648}"#,
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["b"],"additionalProperties":false,"maxProperties":2147483648}"#,
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["b"],"additionalProperties":false,"maxProperties":9223372036854775807}"#,
+        ];
+
+        let mut vocab: Vec<String> = (0u8..128).map(|b| String::from(b as char)).collect();
+        let eos = vocab.len() as i32;
+        vocab.push("<eos>".to_string());
+        let stop_ids: Option<Box<[i32]>> = Some(Box::from([eos]));
+        let tok_info =
+            TokenizerInfo::new(&vocab, VocabType::Raw, &stop_ids, false).expect("tokenizer info");
+        let mut compiler = GrammarCompiler::new(&tok_info, 1, false, -1).expect("compiler");
+
+        for schema in schemas {
+            let grammar = Grammar::from_json_schema(
+                schema,
+                true,
+                None,
+                None::<(&str, &str)>,
+                false,
+                None,
+                false,
+            )
+            .unwrap_or_else(|e| panic!("schema failed to convert: {e} ({schema})"));
+            let compiled = compiler
+                .compile_grammar(&grammar)
+                .unwrap_or_else(|e| panic!("schema failed to compile: {e} ({schema})"));
+
+            let mut matcher = GrammarMatcher::new(&compiled, None, true, -1).expect("matcher");
+            assert!(
+                matcher.accept_string(r#"{"b":"ok"}"#, false) && matcher.is_terminated(),
+                "compiled grammar must accept valid required object for {schema}"
+            );
+        }
+
+        // With `additionalProperties: true`, counts beyond EBNF's repetition
+        // ceiling must return a clean `Err` rather than panicking on i32 overflow.
+        for huge in [
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["b"],"additionalProperties":true,"maxProperties":4294967296}"#,
+            r#"{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"string"}},"required":["b"],"additionalProperties":true,"maxProperties":9223372036854775807}"#,
+        ] {
+            assert!(
+                Grammar::from_json_schema(
+                    huge,
+                    true,
+                    None,
+                    None::<(&str, &str)>,
+                    false,
+                    None,
+                    false,
+                )
+                .is_err()
+            );
+        }
     }
 }

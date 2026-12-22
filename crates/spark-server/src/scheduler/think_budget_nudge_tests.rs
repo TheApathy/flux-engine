@@ -1250,3 +1250,85 @@ fn f2_gumbel_and_dense_immediately_emit_channel_close_when_think_end_is_none() {
     assert!(d_seq.budget_nudge.is_some());
     assert_eq!(tok, 49);
 }
+
+#[test]
+fn rejected_blocking_request_discards_channel_close_and_cannot_hijack_subsequent_identical_prompt()
+{
+    use crate::scheduler::PendingQueue;
+    use crate::scheduler::mod_helpers::spawn_request_receiver;
+    use crate::scheduler::test_fixtures::blocking_request;
+    use parking_lot::{Condvar, Mutex};
+
+    let prompt = vec![101u32, 202, 303, 404, 505, 606, 707, 808];
+
+    // 1. Register a `ToolOpen` close policy on a blocking request, enqueue it
+    //    into a `RequestReceiver` (recording enqueue time too), then drop the
+    //    receiver so `request_receiver::reject` runs on shutdown.
+    let (tx, rx) = tokio::sync::mpsc::channel(4);
+    let pending = Arc::new((
+        Mutex::new(PendingQueue {
+            requests: Vec::new(),
+            closed: false,
+        }),
+        Condvar::new(),
+    ));
+    let receiver = spawn_request_receiver(rx, Arc::clone(&pending), 4);
+
+    let (req1, resp_rx1) = blocking_request(prompt.clone());
+    let key1 = register_request_channel_close(&req1, ChannelClosePolicy::ToolOpen);
+    crate::scheduler::admission::record_pending_enqueued(&req1, std::time::Instant::now());
+    tx.try_send(req1).expect("enqueue req1");
+
+    // Wait until the receiver has moved `req1` into `pending`.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if !pending.0.lock().requests.is_empty() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for receiver to buffer req1"
+        );
+        std::thread::yield_now();
+    }
+
+    // Dropping the receiver runs `request_receiver::reject(req1)` and delivers
+    // the shutdown error while discarding both sidecar entries.
+    drop(receiver);
+    assert!(
+        resp_rx1.blocking_recv().expect("error delivered").is_err(),
+        "rejected request must receive scheduler-stopped error"
+    );
+    assert!(
+        !request_channel_close_registry().lock().contains_key(&key1),
+        "request_receiver::reject must discard registered ChannelClosePolicy"
+    );
+
+    // 2. Submit a subsequent identical-prompt blocking request (with default
+    //    `ChannelClosePolicy::User`, never calling `register_request_channel_close`).
+    //    Even if the allocator reuses the exact heap buffer address, it must
+    //    NOT inherit `req1`'s discarded `ToolOpen` policy.
+    let (req2, _resp_rx2) = blocking_request(prompt.clone());
+    assert!(
+        crate::scheduler::admission::take_pending_enqueued(&req2).is_none(),
+        "rejected request's enqueue timestamp must not leak onto a later request"
+    );
+    assert_eq!(
+        take_request_channel_close(&req2).policy,
+        ChannelClosePolicy::User,
+        "subsequent identical-prompt request must never be hijacked by a rejected request's close policy"
+    );
+
+    // 3. Even before discard, `RequestCloseKey` distinguishes mutated prompt
+    //    contents sharing the same allocation pointer and length.
+    let (mut req_a, _rx_a) = blocking_request(prompt);
+    let key_before = request_close_key(&req_a);
+    if let crate::api::InferenceRequest::Blocking { prompt_tokens, .. } = &mut req_a {
+        prompt_tokens[0] = 999;
+    }
+    let key_after = request_close_key(&req_a);
+    assert_ne!(
+        key_before, key_after,
+        "RequestCloseKey must fold prompt_tokens content hash against heap-pointer reuse"
+    );
+}

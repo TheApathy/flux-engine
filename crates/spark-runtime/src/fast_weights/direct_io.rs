@@ -152,6 +152,9 @@ pub(super) fn read_tensor_aligned(
         };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             // On O_DIRECT, a non-aligned tail at EOF may return EINVAL on
             // some filesystems. Accept the short read as long as we've
             // already covered the tensor's exact range.
@@ -241,6 +244,9 @@ pub(super) fn read_into_slice(
         };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
             if filled >= slice_off + len {
                 break;
             }

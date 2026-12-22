@@ -214,6 +214,13 @@ pub(crate) fn is_muse_glimmer_vision_tensor(name: &str) -> bool {
         || name.starts_with("model.vision_projection.")
 }
 
+/// Gemma-4 vision-tower tensors (`Gemma4WeightLoader` does not wire a vision
+/// encoder and returns `Ok(None)` from `load_vision_encoder`, so skipping these
+/// avoids reading and allocating ~1.09 GiB of unused tensors).
+pub(crate) fn is_gemma4_vision_tensor(name: &str) -> bool {
+    name.starts_with("model.vision_tower.") || name.starts_with("model.embed_vision.")
+}
+
 /// Under pipeline parallelism (`pp_world_size > 1`), skip transformer layer
 /// tensors outside this stage's `[pp_start, pp_end)` global layer slice and
 /// skip `mtp.*` draft weights on non-head stages (`pp_rank > 0`). Shared
@@ -317,10 +324,12 @@ fn serving_skip_with_options(
     let qwen4_text_only = config.is_qwen4_exp() && text_only;
     let qwen4_skip_unused_mtp = config.is_qwen4_exp() && skip_unused_mtp;
     let muse_glimmer_skip_vision = config.model_type == "muse_glimmer";
+    let gemma4_skip_vision = config.model_type == "gemma4";
     if ple_table_prefix.is_none()
         && !qwen4_text_only
         && !qwen4_skip_unused_mtp
         && !muse_glimmer_skip_vision
+        && !gemma4_skip_vision
         && pp_skip.is_none()
         && ep_skip.is_none()
     {
@@ -329,6 +338,7 @@ fn serving_skip_with_options(
     Some(std::sync::Arc::new(move |name: &str| {
         (qwen4_skip_unused_mtp && name.starts_with("mtp."))
             || (muse_glimmer_skip_vision && is_muse_glimmer_vision_tensor(name))
+            || (gemma4_skip_vision && is_gemma4_vision_tensor(name))
             || pp_skip.is_some_and(|(pp_start, pp_end, pp_rank)| {
                 is_pp_nonlocal_tensor(name, pp_start, pp_end, pp_rank)
             })
@@ -1599,6 +1609,28 @@ mod text_only_tests {
         for name in [
             "model.language_model.layers.0.self_attn.q_proj.weight",
             "model.language_model.layers.0.self_attn.gate_proj.weight",
+            "model.language_model.embed_tokens.weight",
+            "lm_head.weight",
+        ] {
+            assert!(!skip(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn gemma4_skips_unused_vision_tower_and_embed_vision_tensors() {
+        let mut g4 = ModelConfig::qwen3_next_80b_nvfp4();
+        g4.model_type = "gemma4".to_string();
+        let skip = serving_skip(&g4, false).expect("gemma4 installs vision skip");
+        for name in [
+            "model.vision_tower.encoder.layers.0.self_attn.q_proj.weight",
+            "model.embed_vision.embedding_projection.weight",
+        ] {
+            assert!(skip(name), "{name}");
+            assert!(super::is_gemma4_vision_tensor(name));
+        }
+        for name in [
+            "model.language_model.layers.0.self_attn.q_proj.weight",
+            "model.language_model.layers.0.moe.experts.0.gate_proj.weight",
             "model.language_model.embed_tokens.weight",
             "lm_head.weight",
         ] {

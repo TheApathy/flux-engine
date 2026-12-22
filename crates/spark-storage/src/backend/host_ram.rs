@@ -121,6 +121,29 @@ impl HostRamTierIndex {
         self.key_to_slot.is_empty()
     }
 
+    /// Look up the resident slot for `key` without modifying LRU order or telemetry.
+    #[must_use]
+    pub fn peek_slot(&self, key: GroupKey) -> Option<usize> {
+        self.key_to_slot.get(&key).copied()
+    }
+
+    /// Peek the slot [`Self::insert_or_assign`] will select for `key` without mutating state.
+    #[must_use]
+    pub fn peek_insert_slot(&self, key: GroupKey) -> usize {
+        if let Some(&slot) = self.key_to_slot.get(&key) {
+            return slot;
+        }
+        if let Some(&slot) = self.free_slots.last() {
+            return slot;
+        }
+        for victim in &self.lru_order {
+            if let Some(&slot) = self.key_to_slot.get(victim) {
+                return slot;
+            }
+        }
+        unreachable!("HostRamTierIndex has capacity >= 1 and no free slots yet empty lru_order");
+    }
+
     /// Look up `key`, promoting it to MRU on hit and updating hit/miss counters.
     pub fn lookup(&mut self, key: GroupKey) -> Option<usize> {
         if let Some(&slot) = self.key_to_slot.get(&key) {
@@ -191,11 +214,10 @@ struct PendingSlotTransfer {
 }
 
 impl PendingSlotTransfer {
-    fn wait(self) -> Result<()> {
-        if let Some(ev) = self.event {
-            ev.sync()
-        } else {
-            stream_sync(self.stream)
+    fn wait(&self) -> Result<()> {
+        match &self.event {
+            Some(ev) => ev.sync().or_else(|_| stream_sync(self.stream)),
+            None => stream_sync(self.stream),
         }
     }
 }
@@ -266,8 +288,10 @@ impl HostRamBackend {
 
     /// Evict a single group from host RAM (waiting for any in-flight H2D DMA on that slot first).
     pub fn invalidate(&mut self, key: GroupKey) -> Result<()> {
-        if let Some(slot) = self.index.remove(key) {
+        if let Some(slot) = self.index.peek_slot(key) {
             self.wait_slot_free(slot)?;
+            let removed = self.index.remove(key);
+            debug_assert_eq!(removed, Some(slot));
         }
         Ok(())
     }
@@ -320,9 +344,10 @@ impl HostRamBackend {
     }
 
     fn wait_slot_free(&mut self, slot: usize) -> Result<()> {
-        if let Some(transfer) = self.pending[slot].take() {
+        if let Some(ref transfer) = self.pending[slot] {
             transfer.wait()?;
         }
+        self.pending[slot] = None;
         Ok(())
     }
 }
@@ -347,10 +372,13 @@ impl StorageBackend for HostRamBackend {
                 src.len()
             );
         }
+        let target_slot = self.index.peek_insert_slot(key);
+        self.wait_slot_free(target_slot)?;
+        let (slab_idx, byte_off) = self.slot_location(target_slot);
+        self.slabs[slab_idx].write_at(byte_off, src)?;
         let (slot, _evicted) = self.index.insert_or_assign(key);
-        self.wait_slot_free(slot)?;
-        let (slab_idx, byte_off) = self.slot_location(slot);
-        self.slabs[slab_idx].write_at(byte_off, src)
+        debug_assert_eq!(slot, target_slot);
+        Ok(())
     }
 }
 
@@ -515,5 +543,85 @@ mod tests {
     fn host_ram_tier_index_rejects_undersized_budget() {
         assert!(HostRamTierIndex::new(2048, 4096).is_err());
         assert!(HostRamTierIndex::new(4096, 0).is_err());
+    }
+
+    #[test]
+    fn host_ram_tier_index_peek_matches_insert_and_remove_without_mutating_state() {
+        let mut idx = HostRamTierIndex::new(2 * 4096, 4096).unwrap();
+        let k0 = GroupKey::new(0, 0, 0, KvKind::K);
+        let k1 = GroupKey::new(0, 1, 0, KvKind::K);
+        let k2 = GroupKey::new(0, 2, 0, KvKind::K);
+
+        // Peeking before inserting picks the exact next free slot without mutating state.
+        let p0 = idx.peek_insert_slot(k0);
+        assert_eq!(idx.peek_slot(k0), None);
+        assert_eq!(idx.len(), 0);
+        assert_eq!(idx.stats(), (0, 0, 0));
+        let (s0, ev0) = idx.insert_or_assign(k0);
+        assert_eq!(s0, p0);
+        assert_eq!(ev0, None);
+
+        let p1 = idx.peek_insert_slot(k1);
+        let (s1, ev1) = idx.insert_or_assign(k1);
+        assert_eq!(s1, p1);
+        assert_eq!(ev1, None);
+
+        // Touch k0 so k1 becomes the LRU victim; peek_insert_slot(k2) must predict s1
+        // without mutating LRU order, resident map, or stats.
+        assert_eq!(idx.lookup(k0), Some(s0));
+        let stats_before = idx.stats();
+        assert_eq!(idx.peek_insert_slot(k2), s1);
+        assert_eq!(idx.peek_slot(k1), Some(s1));
+        assert_eq!(idx.peek_slot(k2), None);
+        assert_eq!(idx.stats(), stats_before);
+
+        // Existing-key overwrite predicts its current slot.
+        assert_eq!(idx.peek_insert_slot(k0), s0);
+
+        // Simulating a failed DMA wait: because peek does not mutate index, k1 remains intact
+        // and k2 is NOT indexed; once wait succeeds, insert_or_assign commits into s1.
+        let (s2, ev2) = idx.insert_or_assign(k2);
+        assert_eq!(s2, s1);
+        assert_eq!(ev2, Some(k1));
+        assert_eq!(idx.peek_slot(k2), Some(s1));
+        assert_eq!(idx.peek_slot(k1), None);
+
+        // Invalidate peek matches remove.
+        assert_eq!(idx.peek_slot(k0), Some(s0));
+        assert_eq!(idx.remove(k0), Some(s0));
+        assert_eq!(idx.peek_slot(k0), None);
+    }
+
+    #[test]
+    fn pending_slot_transfer_borrows_self_and_retains_slot_on_error() {
+        // Verify PendingSlotTransfer::wait takes `&self` (borrow, not move) so a failed
+        // wait keeps `pending[slot]` populated for `Drop` to drain/abort safely.
+        fn wait_slot(
+            pending: &mut [Option<PendingSlotTransfer>],
+            slot: usize,
+            ok: bool,
+        ) -> Result<()> {
+            if let Some(ref transfer) = pending[slot] {
+                let wait_fn: fn(&PendingSlotTransfer) -> Result<()> = PendingSlotTransfer::wait;
+                let _ = (transfer, wait_fn);
+                if !ok {
+                    bail!("simulated event/stream sync failure");
+                }
+            }
+            pending[slot] = None;
+            Ok(())
+        }
+
+        let mut pending: Vec<Option<PendingSlotTransfer>> = vec![Some(PendingSlotTransfer {
+            event: None,
+            stream: 0,
+        })];
+        assert!(wait_slot(&mut pending, 0, false).is_err());
+        assert!(
+            pending[0].is_some(),
+            "pending transfer must stay populated on wait error so Drop catches in-flight DMA"
+        );
+        assert!(wait_slot(&mut pending, 0, true).is_ok());
+        assert!(pending[0].is_none());
     }
 }

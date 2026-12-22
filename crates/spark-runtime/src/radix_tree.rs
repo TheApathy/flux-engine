@@ -404,6 +404,29 @@ impl RadixTree {
                     pm.matched_disk_block_ids.truncate(safe_blocks);
                 }
                 pm.matched_tokens = safe_cap;
+                if pm.ssm_snapshot_tokens > safe_cap {
+                    if safe_cap > 0 {
+                        let mut idx = self.snapshot_index.lock();
+                        match idx.lookup_salted(
+                            &healed.rewritten_tokens,
+                            safe_cap,
+                            session_hash,
+                            cache_salt,
+                        ) {
+                            Some((snap_id, tok_count)) => {
+                                pm.ssm_snapshot = Some(snap_id);
+                                pm.ssm_snapshot_tokens = tok_count;
+                            }
+                            None => {
+                                pm.ssm_snapshot = None;
+                                pm.ssm_snapshot_tokens = 0;
+                            }
+                        }
+                    } else {
+                        pm.ssm_snapshot = None;
+                        pm.ssm_snapshot_tokens = 0;
+                    }
+                }
             }
             if pm.matched_tokens > 0 {
                 return (pm, Some(healed));
@@ -424,9 +447,79 @@ impl RadixTree {
         if let Some(healed) =
             self.find_byte_resume_rewrite(tokens, block_size, token_bytes, is_special_or_added)
         {
-            let pm = self.lookup_paired(&healed.rewritten_tokens, block_size, session_hash);
-            if pm.paired_ssm_tokens().is_some() {
+            let mut pm = self.lookup_paired(&healed.rewritten_tokens, block_size, session_hash);
+            let safe_cap = healed.block_aligned_cached_tokens(block_size);
+            if !healed.is_block_aligned(block_size) && pm.matched_tokens > safe_cap {
+                let safe_blocks = safe_cap / block_size;
+                let cache_salt = crate::prefix_cache::current_cache_salt();
+                self.inner.lock().dec_refs_tail_salted(
+                    &healed.rewritten_tokens,
+                    block_size,
+                    safe_blocks,
+                    pm.matched_tokens,
+                    cache_salt,
+                );
+                pm.matched_blocks.truncate(safe_blocks);
+                if !pm.matched_disk_block_ids.is_empty() {
+                    pm.matched_disk_block_ids.truncate(safe_blocks);
+                }
+                pm.matched_tokens = safe_cap;
+                if pm.ssm_snapshot_tokens > safe_cap {
+                    if safe_cap > 0 {
+                        let mut idx = self.snapshot_index.lock();
+                        match idx.lookup_aligned_salted(
+                            &healed.rewritten_tokens,
+                            safe_cap,
+                            block_size,
+                            session_hash,
+                            cache_salt,
+                        ) {
+                            Some((snap_id, tok_count)) => {
+                                pm.ssm_snapshot = Some(snap_id);
+                                pm.ssm_snapshot_tokens = tok_count;
+                            }
+                            None => {
+                                pm.ssm_snapshot = None;
+                                pm.ssm_snapshot_tokens = 0;
+                            }
+                        }
+                    } else {
+                        pm.ssm_snapshot = None;
+                        pm.ssm_snapshot_tokens = 0;
+                    }
+                }
+            }
+            if let Some(snap_tok) = pm.paired_ssm_tokens() {
+                if self
+                    .paired_truncate_to_snapshot_floor
+                    .load(Ordering::Acquire)
+                    && pm.matched_tokens > snap_tok
+                {
+                    let snap_blocks = snap_tok / block_size;
+                    let cache_salt = crate::prefix_cache::current_cache_salt();
+                    self.inner.lock().dec_refs_range_salted(
+                        &healed.rewritten_tokens,
+                        block_size,
+                        snap_blocks,
+                        pm.matched_tokens / block_size,
+                        cache_salt,
+                    );
+                    pm.matched_blocks.truncate(snap_blocks);
+                    if !pm.matched_disk_block_ids.is_empty() {
+                        pm.matched_disk_block_ids.truncate(snap_blocks);
+                    }
+                    pm.matched_tokens = snap_tok;
+                }
                 return (pm, Some(healed));
+            }
+            if pm.matched_tokens > 0 {
+                let cache_salt = crate::prefix_cache::current_cache_salt();
+                self.inner.lock().dec_refs_matched_salted(
+                    &healed.rewritten_tokens,
+                    block_size,
+                    pm.matched_tokens,
+                    cache_salt,
+                );
             }
         }
         (self.lookup_paired(tokens, block_size, session_hash), None)
@@ -800,5 +893,273 @@ impl PrefixCache for RadixTree {
         let inner = self.inner.lock();
         let entries = inner.num_entries();
         (entries, entries)
+    }
+}
+
+#[cfg(test)]
+mod layer2_audit_tests {
+    use super::*;
+
+    #[test]
+    fn p0_1_subblock_pin_never_stolen_by_concurrent_partial_suffix_release() {
+        // Test BOTH release orders: partial-suffix borrower first AND child borrower first.
+        for release_partial_first in [true, false] {
+            let tree = RadixTree::new();
+            let bs = 4;
+
+            // Seq A inserts N1 (block 10) + partial_suffix ([5, 6], block 20), then releases.
+            tree.insert(&[1, 2, 3, 4, 5, 6], &[10, 20], &[], bs, 0);
+            tree.release(&[1, 2, 3, 4, 5, 6], bs);
+
+            // Seq B matches N1 + partial_suffix (block 20).
+            let m_b = tree.lookup(&[1, 2, 3, 4, 5, 6], bs, 0);
+            assert_eq!(m_b.matched_tokens, 6);
+            assert_eq!(m_b.matched_blocks, vec![10, 20]);
+
+            // Seq C inserts full child N2 ([5,6,7,8], block 30) and releases.
+            // Block 20 is displaced but must stay deferred while Seq B is live.
+            tree.insert(&[1, 2, 3, 4, 5, 6, 7, 8], &[10, 30], &[], bs, 0);
+            tree.release(&[1, 2, 3, 4, 5, 6, 7, 8], bs);
+
+            // Seq D matches N1 + sub-block child N2 (block 30).
+            let m_d = tree.lookup(&[1, 2, 3, 4, 5, 6], bs, 0);
+            assert_eq!(m_d.matched_tokens, 6);
+            assert_eq!(m_d.matched_blocks, vec![10, 30]);
+
+            // Unrelated sequence matching only N1 (full block) and releasing with a different
+            // trailing suffix `[99, 100]` must not disturb either `(N1, [5, 6])` pin.
+            let m_extra = tree.lookup(&[1, 2, 3, 4], bs, 0);
+            assert_eq!(m_extra.matched_tokens, 4);
+            tree.release(&[1, 2, 3, 4, 99, 100], bs);
+
+            // Whichever of Seq B or Seq D finishes first, NEITHER block 20 nor block 30 may be evicted!
+            if release_partial_first {
+                tree.release_matched(&[1, 2, 3, 4, 5, 6], bs, m_b.matched_tokens);
+            } else {
+                tree.release_matched(&[1, 2, 3, 4, 5, 6], bs, m_d.matched_tokens);
+            }
+            let mid_evict = tree.evict(10);
+            assert!(
+                mid_evict.physical.is_empty(),
+                "release_partial_first={release_partial_first}: live borrower's KV block was evicted: {:?}",
+                mid_evict.physical
+            );
+
+            // Once BOTH Seq B and Seq D have released, all blocks become cleanly evictable.
+            if release_partial_first {
+                tree.release_matched(&[1, 2, 3, 4, 5, 6], bs, m_d.matched_tokens);
+            } else {
+                tree.release_matched(&[1, 2, 3, 4, 5, 6], bs, m_b.matched_tokens);
+            }
+            let final_evict = tree.evict(10);
+            assert!(final_evict.physical.contains(&20));
+            assert!(final_evict.physical.contains(&30));
+            assert!(final_evict.physical.contains(&10));
+        }
+    }
+
+    #[test]
+    fn p0_2_case_a_partial_suffix_grown_to_full_block_no_leak_or_zombie() {
+        let tree = RadixTree::new();
+        let bs = 4;
+
+        // Seq A caches N1 (block 10) + partial_suffix ([5,6], block 20) and releases.
+        tree.insert(&[1, 2, 3, 4, 5, 6], &[10, 20], &[], bs, 0);
+        tree.release(&[1, 2, 3, 4, 5, 6], bs);
+
+        // Seq B matches 6 tokens (N1 + partial_suffix).
+        let m_b = tree.lookup(&[1, 2, 3, 4, 5, 6], bs, 0);
+        assert_eq!(m_b.matched_tokens, 6);
+        assert_eq!(m_b.matched_blocks, vec![10, 20]);
+
+        // Seq B decodes to 8 tokens (full block 21), inserts with matched_tokens = 6, then releases.
+        tree.insert(&[1, 2, 3, 4, 5, 6, 7, 8], &[10, 21], &[], bs, 6);
+        tree.release(&[1, 2, 3, 4, 5, 6, 7, 8], bs);
+
+        // Newly cached full block 21 must retain baseline ref_count == 1 (not zombie 0!).
+        let verify = tree.lookup(&[1, 2, 3, 4, 5, 6, 7, 8], bs, 0);
+        assert_eq!(verify.matched_tokens, 8);
+        assert_eq!(verify.matched_blocks, vec![10, 21]);
+        tree.release(&[1, 2, 3, 4, 5, 6, 7, 8], bs);
+
+        // All three blocks (orphaned partial 20, full 21, parent 10) must be cleanly evictable
+        // with zero leaked partial_suffix_refs!
+        let evicted = tree.evict(10);
+        assert!(
+            evicted.physical.contains(&20),
+            "leaked displaced partial 20: {:?}",
+            evicted.physical
+        );
+        assert!(
+            evicted.physical.contains(&21),
+            "leaked new full block 21: {:?}",
+            evicted.physical
+        );
+        assert!(
+            evicted.physical.contains(&10),
+            "leaked parent block 10: {:?}",
+            evicted.physical
+        );
+        assert_eq!(tree.stats(), (0, 0));
+    }
+
+    #[test]
+    fn p0_2_case_b_subblock_child_grown_to_full_block_no_stale_nodeid_uaf() {
+        let tree = RadixTree::new();
+        let bs = 4;
+
+        // Seq A caches [1..8] -> blocks [10, 30] and releases.
+        tree.insert(&[1, 2, 3, 4, 5, 6, 7, 8], &[10, 30], &[], bs, 0);
+        tree.release(&[1, 2, 3, 4, 5, 6, 7, 8], bs);
+
+        // Seq B matches sub-block child N2 at 6 tokens.
+        let m_b = tree.lookup(&[1, 2, 3, 4, 5, 6], bs, 0);
+        assert_eq!(m_b.matched_tokens, 6);
+        assert_eq!(m_b.matched_blocks, vec![10, 30]);
+
+        // Seq B extends to [1..8] (same child N2), inserts with matched_tokens = 6, then releases.
+        tree.insert(&[1, 2, 3, 4, 5, 6, 7, 8], &[10, 30], &[], bs, 6);
+        tree.release(&[1, 2, 3, 4, 5, 6, 7, 8], bs);
+
+        // Evict N2 (block 30) so its NodeId is recycled onto free_nodes.
+        let ev1 = tree.evict(1);
+        assert_eq!(ev1.physical, vec![30]);
+
+        // Unrelated live Tenant X inserts a fresh prefix, allocating the recycled NodeId with ref=2.
+        tree.insert(&[100, 101, 102, 103], &[99], &[], bs, 0);
+
+        // Seq E inserts a partial suffix on N1 for [5,6], looks it up, and releases.
+        // Must NOT pop any stale NodeId pointing at live Tenant X (block 99)!
+        tree.insert(&[1, 2, 3, 4, 5, 6], &[10, 40], &[], bs, 0);
+        tree.release(&[1, 2, 3, 4, 5, 6], bs);
+        let m_e = tree.lookup(&[1, 2, 3, 4, 5, 6], bs, 0);
+        assert_eq!(m_e.matched_tokens, 6);
+        tree.release_matched(&[1, 2, 3, 4, 5, 6], bs, m_e.matched_tokens);
+
+        // Live Tenant X (block 99) must NOT be evicted!
+        let ev2 = tree.evict(10);
+        assert!(
+            !ev2.physical.contains(&99),
+            "stale NodeId decremented unrelated live Tenant X: {:?}",
+            ev2.physical
+        );
+        tree.release(&[100, 101, 102, 103], bs);
+        let ev3 = tree.evict(10);
+        assert_eq!(ev3.physical, vec![99]);
+
+        // Case B2: sub-block child grown into a DIVERGING full block [5,6,9,10].
+        let tree2 = RadixTree::new();
+        tree2.insert(&[1, 2, 3, 4, 5, 6, 7, 8], &[10, 30], &[], bs, 0);
+        tree2.release(&[1, 2, 3, 4, 5, 6, 7, 8], bs);
+        let m2 = tree2.lookup(&[1, 2, 3, 4, 5, 6], bs, 0);
+        assert_eq!(m2.matched_tokens, 6);
+        tree2.insert(&[1, 2, 3, 4, 5, 6, 9, 10], &[10, 31], &[], bs, 6);
+        tree2.release(&[1, 2, 3, 4, 5, 6, 9, 10], bs);
+        let hit_new = tree2.lookup(&[1, 2, 3, 4, 5, 6, 9, 10], bs, 0);
+        assert_eq!(hit_new.matched_tokens, 8);
+        assert_eq!(hit_new.matched_blocks, vec![10, 31]);
+        tree2.release(&[1, 2, 3, 4, 5, 6, 9, 10], bs);
+        let all_ev = tree2.evict(10);
+        assert!(all_ev.physical.contains(&30));
+        assert!(all_ev.physical.contains(&31));
+        assert!(all_ev.physical.contains(&10));
+        assert_eq!(tree2.stats(), (0, 0));
+    }
+
+    #[test]
+    fn p1_7_zero_block_size_and_byte_resume_midblock_backoff_truncates_snapshot() {
+        let tree = RadixTree::new();
+        // block_size == 0 must not panic on division by zero.
+        assert!(tree.insert(&[1, 2, 3, 4], &[10], &[], 0, 0).is_empty());
+
+        // Byte-resume vocab with BPE merge (3,3)->5 and unknown/diverging tail.
+        let vocab = |id: u32| -> Option<&'static [u8]> {
+            match id {
+                1 => Some(b"a"),
+                2 => Some(b"b"),
+                3 => Some(b"\n"),
+                4 => Some(b"c"),
+                5 => Some(b"\n\n"),
+                6 => Some(b"d"),
+                7 => Some(b"e"),
+                99 => Some(b"z"),
+                _ => None,
+            }
+        };
+        let is_special = |id: u32| id == 1000;
+
+        // Cache 12 tokens (3 full blocks of 4):
+        // Block 0: [1, 2, 1, 2]
+        // Block 1: [3, 3, 4, 6]
+        // Block 2: [1, 2, 1000, 7] (special token 1000 at index 10)
+        // Store snapshot 50 at 8 tokens (block 1) and snapshot 70 at 12 tokens (block 2).
+        let cached = vec![1, 2, 1, 2, 3, 3, 4, 6, 1, 2, 1000, 7];
+        tree.insert(&cached, &[10, 20, 30], &[], 4, 0);
+        tree.insert_intermediate_snapshot(&cached[..8], &[10, 20], &[], 4, 50, 7, 0);
+        tree.insert_intermediate_snapshot(&cached[..10], &[10, 20, 30], &[], 4, 60, 7, 0);
+        tree.insert_intermediate_snapshot(&cached[..12], &[10, 20, 30], &[], 4, 70, 7, 0);
+        tree.release(&cached, 4);
+
+        // Incoming merges (3,3)->5 inside block 1, matches [4,6,1,2] up to cached_end=10
+        // (mid-block 2!), then diverges at index 10 (99 != special 1000).
+        // `healed.cached_end == 10`, `!healed.is_block_aligned(4)`, `safe_cap == 8`.
+        // Note `rewritten_tokens` = [1,2,1,2, 3,3,4,6, 1,2, 99]:
+        //   - Attention `lookup` matches 10 tokens (2 full blocks + sub-block [1,2] on N3)
+        //     and finds snapshot 60 at 10 tokens!
+        //   - Backoff must cap `matched_tokens` to 8 AND cap `ssm_snapshot_tokens <= 8` (snapshot 50)!
+        let incoming = vec![1, 2, 1, 2, 5, 4, 6, 1, 2, 99];
+        let (pm, healed) = tree.lookup_with_byte_resume(&incoming, 4, 7, vocab, is_special);
+        let healed = healed.expect("mid-block BPE seam should heal");
+        assert_eq!(healed.cached_end, 10);
+        assert!(!healed.is_block_aligned(4));
+        assert_eq!(pm.matched_tokens, 8);
+        assert_eq!(pm.matched_blocks, vec![10, 20]);
+        assert!(
+            pm.ssm_snapshot_tokens <= pm.matched_tokens,
+            "snapshot_tokens {} exceeded capped matched_tokens {}",
+            pm.ssm_snapshot_tokens,
+            pm.matched_tokens
+        );
+        assert_eq!(pm.ssm_snapshot, Some(50));
+        assert_eq!(pm.ssm_snapshot_tokens, 8);
+        tree.release_matched(&healed.rewritten_tokens, 4, pm.matched_tokens);
+
+        // Verify paired Byte Resume also enforces backoff when a rewritten sequence matches
+        // beyond an unaligned seam (e.g. incoming resumes with tokens matching block 2 after a
+        // mid-block special-token barrier that ended healing at index 10).
+        // Construct a tree where `cached` has [1,2,1,2, 3,3,4,6, 1,2, 99, 7] (block 2 = [1,2,99,7])
+        // and incoming has an unknown token 888 at index 10? Instead, use another cached branch
+        // [1,2,1,2, 3,3,4,6, 1,2, 99, 7] with snapshot 90 at 12 and NO snapshot at 8:
+        let tree_paired = RadixTree::new();
+        let branch_a = vec![1, 2, 1, 2, 3, 3, 4, 6, 1, 2, 1000, 7];
+        let branch_b = vec![1, 2, 1, 2, 3, 3, 4, 6, 1, 2, 99, 7];
+        tree_paired.insert(&branch_a, &[10, 20, 30], &[], 4, 0);
+        tree_paired.release(&branch_a, 4);
+        tree_paired.insert_with_snapshot(&branch_b, &[10, 20, 40], &[], 4, 90, 7, 0);
+        tree_paired.release(&branch_b, 4);
+        // Make branch_a newer so it is probed, or incoming matches branch_a up to 10 (diverging
+        // from 1000 with 99, 7) -> rewritten_tokens == branch_b (12 tokens) -> lookup_paired hits
+        // 12 tokens + snapshot 90, THEN unaligned backoff caps to 8 tokens where NO snapshot exists,
+        // so paired lookup must release refs cleanly and return empty!
+        let _touch = tree_paired.lookup(&branch_a, 4, 7);
+        tree_paired.release(&branch_a, 4);
+        let incoming_paired = vec![1, 2, 1, 2, 5, 4, 6, 1, 2, 99, 7];
+        let (pm_p, healed_p) =
+            tree_paired.lookup_paired_with_byte_resume(&incoming_paired, 4, 7, vocab, is_special);
+        if let Some(ref h) = healed_p {
+            assert!(pm_p.ssm_snapshot_tokens <= pm_p.matched_tokens);
+            if !h.is_block_aligned(4) {
+                assert!(pm_p.matched_tokens <= h.block_aligned_cached_tokens(4));
+            }
+            tree_paired.release_matched(&h.rewritten_tokens, 4, pm_p.matched_tokens);
+        } else {
+            assert!(pm_p.is_empty());
+        }
+        // Zero leaked refs across all blocks in tree_paired!
+        let ev_p = tree_paired.evict(10);
+        assert!(ev_p.physical.contains(&30));
+        assert!(ev_p.physical.contains(&40));
+        assert!(ev_p.physical.contains(&20));
+        assert!(ev_p.physical.contains(&10));
     }
 }

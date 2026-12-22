@@ -228,7 +228,11 @@ fn test_forced_token_matches_masked_sample_path() {
                 t
             }
             None => (0..vocab_size as u32)
-                .find(|&id| state.is_token_allowed(id))
+                .find(|&id| {
+                    state.is_token_allowed(id)
+                        && !(id < 128 && matches!(id as u8, b' ' | b'\t' | b'\r' | b'\n'))
+                })
+                .or_else(|| (0..vocab_size as u32).find(|&id| state.is_token_allowed(id)))
                 .expect("non-terminated state has at least one allowed token"),
         };
         assert!(state.accept_token(next), "allowed token must be accepted");
@@ -262,6 +266,13 @@ fn test_forced_token_accept_advances_identically() {
     // surviving token. With every other token masked the sampler is
     // forced to this token, so this reproduces the masked-sample emit.
     let mut slow = GrammarState::new(&compiled, vocab_size).unwrap();
+
+    // Advance past optional leading whitespace and `{` + `"` to enter the
+    // required `"name"` literal key where tokens are strictly forced.
+    for prefix_tok in [b'{' as u32, b'"' as u32] {
+        assert!(fast.accept_token(prefix_tok));
+        assert!(slow.accept_token(prefix_tok));
+    }
 
     for step in 0..32 {
         if fast.is_terminated() || slow.is_terminated() {

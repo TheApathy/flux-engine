@@ -207,6 +207,72 @@ impl TransformerModel {
     }
 
     #[cfg(all(feature = "cuda", target_os = "linux"))]
+    fn zero_live_ple_conv_best_effort(&self, slot_idx: usize) {
+        let gpu = self.gpu.as_ref();
+        let stream = gpu.default_stream();
+        if let Some(ple) = &self.qwen4_ple
+            && ple.state_stride() > 0
+        {
+            let _ = ple.zero_slot(slot_idx, gpu, stream);
+            return;
+        }
+        self.zero_bound_ple_conv_layers_best_effort(slot_idx);
+    }
+
+    #[cfg(not(all(feature = "cuda", target_os = "linux")))]
+    fn zero_live_ple_conv_best_effort(&self, slot_idx: usize) {
+        self.zero_bound_ple_conv_layers_best_effort(slot_idx);
+    }
+
+    fn zero_bound_ple_conv_layers_best_effort(&self, slot_idx: usize) {
+        let stride = self.ssm_snapshots.ple_conv_bytes;
+        if self.ssm_snapshots.ple_conv_layers.is_empty() || stride == 0 {
+            return;
+        }
+        let gpu = self.gpu.as_ref();
+        for binding in &self.ssm_snapshots.ple_conv_layers {
+            if slot_idx >= binding.max_slots {
+                continue;
+            }
+            let _ = gpu.memset(binding.conv_state.offset(slot_idx * stride), 0, stride);
+            if binding.conv_checkpoint.0 != 0 {
+                let _ = gpu.memset(binding.conv_checkpoint.offset(slot_idx * stride), 0, stride);
+            }
+        }
+    }
+
+    /// Best-effort rollback of any GDN/SSM and PLE device buffers partially mutated
+    /// during Phase 2 of [`Self::import_prefix_snapshot_expected_dispatch`].
+    fn zero_sequence_recurrent_state_best_effort(
+        &self,
+        seq: &mut SequenceState,
+        num_ple_layers: usize,
+    ) {
+        let gpu = self.gpu.as_ref();
+        let h_bytes = self.ssm_pool.h_bytes;
+        let conv_bytes = self.ssm_pool.conv_bytes;
+        for (layer_idx, layer_state) in seq.layer_states.iter_mut().enumerate() {
+            if self.config.layer_type(layer_idx) != LayerType::LinearAttention {
+                continue;
+            }
+            if let Some(ssm) = layer_state.as_any_mut().downcast_mut::<SsmLayerState>() {
+                if !ssm.h_state.is_null() && h_bytes > 0 {
+                    let _ = gpu.memset(ssm.h_state, 0, h_bytes);
+                }
+                if !ssm.conv_state.is_null() && conv_bytes > 0 {
+                    let _ = gpu.memset(ssm.conv_state, 0, conv_bytes);
+                }
+                ssm.h_is_f16 = false;
+            }
+        }
+        if num_ple_layers > 0 {
+            self.zero_live_ple_conv_best_effort(seq.slot_idx);
+        }
+        self.discard_ple_prefetch_for_slot(seq.slot_idx);
+        let _ = gpu.synchronize(gpu.default_stream());
+    }
+
+    #[cfg(all(feature = "cuda", target_os = "linux"))]
     fn discard_ple_prefetch_for_slot(&self, slot_idx: usize) {
         let mut prefetch = self.qwen4_ple_prefetch.lock();
         prefetch.remove(&slot_idx);
@@ -598,15 +664,53 @@ impl TransformerModel {
         copy_res
     }
 
+    /// Import a persistent prefix snapshot into a freshly allocated `SequenceState`,
+    /// optionally enforcing an exact `expected_tokens` count BEFORE allocating KV
+    /// blocks or mutating GPU memory.
+    ///
+    /// # Errors
+    /// Returns an error if `seq` is non-empty, `payload` geometry/token count mismatches
+    /// (`expected_tokens`), KV block allocation fails, or any H2D upload fails (in which
+    /// case allocated KV blocks are returned and any partially mutated SSM + PLE device
+    /// state is zeroed before returning `Err`).
+    pub fn import_prefix_snapshot_expected(
+        &self,
+        seq: &mut SequenceState,
+        payload: &PrefixSnapshotPayload,
+        expected_tokens: Option<usize>,
+    ) -> Result<usize> {
+        crate::model::verify_failure::check()?;
+        self.ensure_verify_sequence_idle(seq)?;
+        let res = self.import_prefix_snapshot_expected_dispatch(seq, payload, expected_tokens)?;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if self.config.layer_type(i) == LayerType::LinearAttention {
+                layer.gdn_keep_late_reset_slot(seq.slot_idx);
+            }
+        }
+        Ok(res)
+    }
+
     /// Import a persistent prefix snapshot into a freshly allocated `SequenceState`.
     ///
     /// Validates every section count and byte stride before mutating `seq` or
     /// device buffers; if block allocation or H2D upload fails mid-flight, all
-    /// newly allocated KV blocks are returned to the free pool before returning `Err`.
+    /// newly allocated KV blocks are returned to the free pool and partially
+    /// uploaded recurrent state is re-zeroed before returning `Err`.
     pub(in crate::model) fn import_prefix_snapshot_dispatch(
         &self,
         seq: &mut SequenceState,
         payload: &PrefixSnapshotPayload,
+    ) -> Result<usize> {
+        self.import_prefix_snapshot_expected_dispatch(seq, payload, None)
+    }
+
+    /// Implementation backing [`Self::import_prefix_snapshot_dispatch`] and
+    /// [`Self::import_prefix_snapshot_expected`].
+    pub(in crate::model) fn import_prefix_snapshot_expected_dispatch(
+        &self,
+        seq: &mut SequenceState,
+        payload: &PrefixSnapshotPayload,
+        expected_tokens: Option<usize>,
     ) -> Result<usize> {
         ensure!(
             seq.block_table.is_empty() && seq.seq_len == 0 && seq.tokens.is_empty(),
@@ -659,6 +763,12 @@ impl TransformerModel {
         let restored_tokens = num_blocks
             .checked_mul(bs)
             .ok_or_else(|| anyhow!("restored token count overflow"))?;
+        if let Some(expected) = expected_tokens {
+            ensure!(
+                restored_tokens == expected,
+                "prefix snapshot token count mismatch: payload has {restored_tokens} tokens, expected {expected}"
+            );
+        }
 
         // Validate QSA side-cache requirements before touching GPU memory.
         let qsa_layer_indices = self.qsa_side_cache_layer_indices();
@@ -856,6 +966,7 @@ impl TransformerModel {
         })();
 
         if let Err(err) = recurrent_res {
+            self.zero_sequence_recurrent_state_best_effort(seq, num_ple_layers);
             self.kv_cache.lock().free_blocks(&allocated_blocks);
             return Err(err);
         }
@@ -1025,3 +1136,376 @@ impl TransformerModel {
 #[cfg(test)]
 #[path = "prefix_snapshot_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod expected_and_rollback_tests {
+    use std::sync::Arc;
+
+    use atlas_core::config::{LayerType, ModelConfig};
+    use spark_runtime::buffers::BufferArena;
+    use spark_runtime::gpu::mock::MockGpuBackend;
+    use spark_runtime::gpu::{DevicePtr, GpuBackend};
+    use spark_runtime::kv_cache::{KvCacheConfig, KvCacheDtype, PagedKvCache};
+    use spark_runtime::prefix_cache::NoPrefixCaching;
+
+    use super::super::ssm_snapshot::PleConvLayerBinding;
+    use super::super::types::TransformerModel;
+    use crate::layer::{
+        EmptyLayerState, ForwardContext, LayerState, SsmLayerState, TransformerLayer,
+    };
+    use crate::layers::MtpQuantization;
+    use crate::traits::Model;
+    use crate::weight_map::DenseWeight;
+
+    struct DummyLayer;
+
+    impl TransformerLayer for DummyLayer {
+        fn decode(
+            &self,
+            _hidden: DevicePtr,
+            _residual: DevicePtr,
+            _state: &mut dyn LayerState,
+            _kv_cache: &mut PagedKvCache,
+            _seq_len: usize,
+            _block_table: &mut Vec<u32>,
+            _disk_block_ids: &mut Vec<u32>,
+            _disk_last_offloaded_per_layer: &mut Vec<u32>,
+            _ctx: &ForwardContext,
+            _stream: u64,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn alloc_state(&self, _gpu: &dyn GpuBackend) -> anyhow::Result<Box<dyn LayerState>> {
+            Ok(Box::new(EmptyLayerState))
+        }
+    }
+
+    struct RollbackFixture {
+        model: TransformerModel,
+        gpu: Arc<MockGpuBackend>,
+        ple_live: DevicePtr,
+        ple_checkpoint: DevicePtr,
+        ple_stride: usize,
+    }
+
+    fn build_fixture() -> RollbackFixture {
+        let gpu = Arc::new(MockGpuBackend::new());
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "qwen3_next".to_string();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 128;
+        cfg.moe_intermediate_size = 64;
+        cfg.vocab_size = 128;
+        cfg.num_hidden_layers = 4;
+        cfg.layer_types = vec![
+            LayerType::LinearAttention,
+            LayerType::FullAttention,
+            LayerType::LinearAttention,
+            LayerType::FullAttention,
+        ];
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 16;
+        cfg.linear_num_value_heads = 2;
+        cfg.linear_num_key_heads = 2;
+        cfg.linear_key_head_dim = 16;
+        cfg.linear_value_head_dim = 16;
+        cfg.linear_conv_kernel_dim = 4;
+        cfg.hc_count = 0;
+        cfg.hc_mult = 0;
+
+        let max_seq_len = 256;
+        let max_batch_size = 4;
+        let block_size = 16;
+        let num_kv_blocks = 16;
+
+        let embed = DenseWeight {
+            weight: gpu.alloc(cfg.vocab_size * cfg.hidden_size * 2).unwrap(),
+        };
+        let final_norm = DenseWeight {
+            weight: gpu.alloc(cfg.hidden_size * 2).unwrap(),
+        };
+        let lm_head = DenseWeight {
+            weight: gpu.alloc(cfg.vocab_size * cfg.hidden_size * 2).unwrap(),
+        };
+        let buffers = BufferArena::new(
+            &cfg,
+            128,
+            max_seq_len,
+            block_size,
+            max_batch_size,
+            gpu.as_ref(),
+        )
+        .unwrap();
+        let kv_cfg = KvCacheConfig {
+            num_layers: 2,
+            num_kv_heads: 2,
+            head_dim: 16,
+            block_size,
+            dtype: KvCacheDtype::Bf16,
+            layer_dtypes: vec![KvCacheDtype::Bf16, KvCacheDtype::Bf16],
+            layer_dims: Vec::new(),
+            cache_blocks_per_seq: None,
+            subspace_rank: 0,
+        };
+        let kv_cache = PagedKvCache::new(kv_cfg, num_kv_blocks, gpu.as_ref()).unwrap();
+        let layers: Vec<Box<dyn TransformerLayer>> = (0..4)
+            .map(|_| Box::new(DummyLayer) as Box<dyn TransformerLayer>)
+            .collect();
+
+        let mut model = TransformerModel::new(
+            cfg,
+            embed,
+            final_norm,
+            None,
+            #[cfg(all(feature = "cuda", target_os = "linux"))]
+            None,
+            lm_head,
+            None,
+            layers,
+            buffers,
+            kv_cache,
+            vec![],
+            None,
+            None,
+            Arc::clone(&gpu) as Arc<dyn GpuBackend>,
+            max_seq_len,
+            max_batch_size,
+            MtpQuantization::Bf16,
+            false,
+            Box::new(NoPrefixCaching),
+            0,
+            None,
+            false,
+            0,
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+
+        let ple_stride = 128usize;
+        let ple_live = gpu.alloc(ple_stride * max_batch_size).unwrap();
+        let ple_checkpoint = gpu.alloc(ple_stride * max_batch_size).unwrap();
+        let decode_ring_slots = model.ssm_snapshots.decode_ring_slots;
+        model
+            .ssm_snapshots
+            .attach_ple_conv_layers(
+                vec![PleConvLayerBinding {
+                    conv_state: ple_live,
+                    conv_checkpoint: ple_checkpoint,
+                    max_slots: max_batch_size,
+                }],
+                ple_stride,
+                decode_ring_slots,
+                max_batch_size,
+                0,
+                gpu.as_ref(),
+            )
+            .unwrap();
+
+        RollbackFixture {
+            model,
+            gpu,
+            ple_live,
+            ple_checkpoint,
+            ple_stride,
+        }
+    }
+
+    fn export_nonzero_32_token_payload(
+        fx: &RollbackFixture,
+    ) -> spark_storage::PrefixSnapshotPayload {
+        let mut src = fx.model.alloc_sequence().unwrap();
+        let b0 = fx.model.kv_cache.lock().alloc_block().unwrap();
+        let b1 = fx.model.kv_cache.lock().alloc_block().unwrap();
+        src.block_table = vec![b0, b1];
+        src.tokens = (0..32).collect();
+        src.prompt_len = 32;
+        src.seq_len = 32;
+
+        // Seed non-zero GDN h_state, conv_state, and PLE state.
+        let h_fill = vec![0x5Au8; fx.model.ssm_pool.h_bytes];
+        let c_fill = vec![0xA5u8; fx.model.ssm_pool.conv_bytes];
+        for (layer_idx, ls) in src.layer_states.iter().enumerate() {
+            if fx.model.config.layer_type(layer_idx) != LayerType::LinearAttention {
+                continue;
+            }
+            let ssm = ls.as_any().downcast_ref::<SsmLayerState>().unwrap();
+            fx.gpu.copy_h2d(&h_fill, ssm.h_state).unwrap();
+            fx.gpu.copy_h2d(&c_fill, ssm.conv_state).unwrap();
+        }
+        let ple_fill = vec![0x3Cu8; fx.ple_stride];
+        fx.gpu
+            .copy_h2d(&ple_fill, fx.ple_live.offset(src.slot_idx * fx.ple_stride))
+            .unwrap();
+
+        let payload = fx
+            .model
+            .export_prefix_snapshot(&src, 32)
+            .unwrap()
+            .expect("32-token snapshot exported");
+        fx.model.free_sequence(&mut src).unwrap();
+        payload
+    }
+
+    #[test]
+    fn expected_tokens_mismatch_fails_before_allocating_kv_or_mutating_state() {
+        let fx = build_fixture();
+        let payload = export_nonzero_32_token_payload(&fx);
+
+        let mut dst = fx.model.alloc_sequence().unwrap();
+        let free_before = fx.model.num_free_blocks();
+        let memsets_before = fx.gpu.memset_count();
+
+        let err = fx
+            .model
+            .import_prefix_snapshot_expected(&mut dst, &payload, Some(48))
+            .expect_err("expected_tokens=48 must reject 32-token payload");
+        assert!(
+            format!("{err:#}").contains("token count mismatch"),
+            "unexpected error: {err:#}"
+        );
+        assert!(dst.block_table.is_empty());
+        assert_eq!(dst.seq_len, 0);
+        assert_eq!(fx.model.num_free_blocks(), free_before);
+        assert_eq!(
+            fx.gpu.memset_count(),
+            memsets_before,
+            "rejection before Phase 1 must not touch GPU memory"
+        );
+
+        // Exact expected_tokens=32 succeeds cleanly.
+        let restored = fx
+            .model
+            .import_prefix_snapshot_expected(&mut dst, &payload, Some(32))
+            .unwrap();
+        assert_eq!(restored, 32);
+        fx.model.free_sequence(&mut dst).unwrap();
+    }
+
+    #[test]
+    fn phase2_ssm_h2d_error_rezeros_mutated_ssm_layers_and_frees_kv_blocks() {
+        let fx = build_fixture();
+        let payload = export_nonzero_32_token_payload(&fx);
+
+        let mut dst = fx.model.alloc_sequence().unwrap();
+        let free_before = fx.model.num_free_blocks();
+
+        // Corrupt the 2nd LinearAttention layer (index 2)'s conv_state pointer to an
+        // unmapped device address so Phase 2 mutates layer 0 (h_state + conv_state) and
+        // layer 2's h_state, then fails mid-Phase-2 on layer 2's conv_state H2D copy.
+        let orig_l2_conv = {
+            let ssm2 = dst.layer_states[2]
+                .as_any_mut()
+                .downcast_mut::<SsmLayerState>()
+                .unwrap();
+            let orig = ssm2.conv_state;
+            ssm2.conv_state = DevicePtr(0xDEAD_BEE0);
+            orig
+        };
+
+        let err = fx
+            .model
+            .import_prefix_snapshot_expected(&mut dst, &payload, Some(32))
+            .expect_err("Phase-2 SSM H2D failure must propagate error");
+        assert!(!format!("{err:#}").is_empty());
+        assert!(dst.block_table.is_empty());
+        assert_eq!(dst.seq_len, 0);
+        assert_eq!(
+            fx.model.num_free_blocks(),
+            free_before,
+            "all Phase-1 KV blocks must be returned on Phase-2 failure"
+        );
+
+        // Layer 0 h_state + conv_state and layer 2 h_state were mutated before the error;
+        // rollback must leave every one of them completely zeroed.
+        let ssm0 = dst.layer_states[0]
+            .as_any()
+            .downcast_ref::<SsmLayerState>()
+            .unwrap();
+        let mut got_h0 = vec![0xFFu8; fx.model.ssm_pool.h_bytes];
+        let mut got_c0 = vec![0xFFu8; fx.model.ssm_pool.conv_bytes];
+        fx.gpu.copy_d2h(ssm0.h_state, &mut got_h0).unwrap();
+        fx.gpu.copy_d2h(ssm0.conv_state, &mut got_c0).unwrap();
+        assert!(
+            got_h0.iter().all(|&b| b == 0),
+            "layer 0 h_state must be re-zeroed after Phase-2 rollback"
+        );
+        assert!(
+            got_c0.iter().all(|&b| b == 0),
+            "layer 0 conv_state must be re-zeroed after Phase-2 rollback"
+        );
+
+        let ssm2 = dst.layer_states[2]
+            .as_any()
+            .downcast_ref::<SsmLayerState>()
+            .unwrap();
+        let mut got_h2 = vec![0xFFu8; fx.model.ssm_pool.h_bytes];
+        fx.gpu.copy_d2h(ssm2.h_state, &mut got_h2).unwrap();
+        assert!(
+            got_h2.iter().all(|&b| b == 0),
+            "layer 2 h_state must be re-zeroed after Phase-2 rollback"
+        );
+
+        // Restore pointer before freeing sequence cleanly.
+        dst.layer_states[2]
+            .as_any_mut()
+            .downcast_mut::<SsmLayerState>()
+            .unwrap()
+            .conv_state = orig_l2_conv;
+        fx.model.free_sequence(&mut dst).unwrap();
+    }
+
+    #[test]
+    fn phase2_ple_h2d_error_rezeros_all_ssm_and_ple_buffers() {
+        let mut fx = build_fixture();
+        let payload = export_nonzero_32_token_payload(&fx);
+
+        let mut dst = fx.model.alloc_sequence().unwrap();
+        let free_before = fx.model.num_free_blocks();
+
+        // Corrupt PLE conv_checkpoint pointer so Phase 2 finishes uploading ALL SSM layers
+        // and PLE live conv_state, then fails on PLE conv_checkpoint H2D copy.
+        fx.model.ssm_snapshots.ple_conv_layers[0].conv_checkpoint = DevicePtr(0xDEAD_BEE0);
+
+        let _err = fx
+            .model
+            .import_prefix_snapshot_expected(&mut dst, &payload, Some(32))
+            .expect_err("Phase-2 PLE H2D failure must propagate error");
+        assert!(dst.block_table.is_empty());
+        assert_eq!(dst.seq_len, 0);
+        assert_eq!(fx.model.num_free_blocks(), free_before);
+
+        for layer_idx in [0usize, 2usize] {
+            let ssm = dst.layer_states[layer_idx]
+                .as_any()
+                .downcast_ref::<SsmLayerState>()
+                .unwrap();
+            let mut got_h = vec![0xFFu8; fx.model.ssm_pool.h_bytes];
+            let mut got_c = vec![0xFFu8; fx.model.ssm_pool.conv_bytes];
+            fx.gpu.copy_d2h(ssm.h_state, &mut got_h).unwrap();
+            fx.gpu.copy_d2h(ssm.conv_state, &mut got_c).unwrap();
+            assert!(
+                got_h.iter().all(|&b| b == 0) && got_c.iter().all(|&b| b == 0),
+                "SSM layer {layer_idx} must be re-zeroed after PLE failure"
+            );
+        }
+
+        let mut got_ple_live = vec![0xFFu8; fx.ple_stride];
+        fx.gpu
+            .copy_d2h(
+                fx.ple_live.offset(dst.slot_idx * fx.ple_stride),
+                &mut got_ple_live,
+            )
+            .unwrap();
+        assert!(
+            got_ple_live.iter().all(|&b| b == 0),
+            "PLE live conv_state must be re-zeroed after PLE checkpoint H2D failure"
+        );
+
+        fx.model.ssm_snapshots.ple_conv_layers[0].conv_checkpoint = fx.ple_checkpoint;
+        fx.model.free_sequence(&mut dst).unwrap();
+    }
+}

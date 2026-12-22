@@ -128,6 +128,7 @@ pub use helpers::set_enable_thinking_loop_watchdog;
 pub use helpers::set_honor_eos_inside_thinking;
 pub use helpers::set_im_start_hard_stop;
 pub use helpers::set_numeric_token_mask;
+pub use helpers::set_prompt_thinking_mode;
 use helpers::*;
 pub use helpers::{CONTENT_LOOP_PERIOD_MAX, CONTENT_LOOP_PERIOD_MIN};
 pub use helpers::{WatchdogParams, resolve_max_inter_tool_prose, set_watchdog_params};
@@ -388,6 +389,8 @@ fn fail_closed_deterministic_batch_tick(
     tracing::error!("invalid ATLAS_DETERMINISTIC_BATCH in scheduler tick: {error}");
     let msg = format!("{error}");
     for req in new_reqs {
+        let _ = admission::take_pending_enqueued(&req);
+        think_budget_nudge::discard_request_channel_close(&req);
         let mut sink = match req {
             InferenceRequest::Streaming { token_tx, .. } => ResponseSink::Streaming(token_tx),
             InferenceRequest::Blocking { response_tx, .. } => {
@@ -911,6 +914,7 @@ pub fn run(
             &pending,
             &active,
             &prefilling,
+            &swapped,
             &*policy,
             admit_batch_cap,
             tick_plan.plan.widths.is_some(),
@@ -1129,12 +1133,44 @@ pub fn run(
         }
 
         if active.is_empty() {
-            continue;
+            if prefilling.is_empty() {
+                vision_in_flight = false;
+            }
+            resume_swapped_sequences(
+                &*model,
+                &mut active,
+                &prefilling,
+                &mut swapped,
+                spill_manager.as_mut(),
+                max_batch_size,
+                vision_in_flight,
+                think_end_token,
+                think_start_token,
+            );
+            if active.is_empty() {
+                continue;
+            }
         }
         if let Some(rows) = kv_row_headroom {
             kv_headroom::finish_rows_without_kv_headroom(&*model, &mut active, rows);
             if active.is_empty() {
-                continue;
+                if prefilling.is_empty() {
+                    vision_in_flight = false;
+                }
+                resume_swapped_sequences(
+                    &*model,
+                    &mut active,
+                    &prefilling,
+                    &mut swapped,
+                    spill_manager.as_mut(),
+                    max_batch_size,
+                    vision_in_flight,
+                    think_end_token,
+                    think_start_token,
+                );
+                if active.is_empty() {
+                    continue;
+                }
             }
         }
 
@@ -1763,33 +1799,22 @@ pub fn run(
             tick_start.elapsed().as_secs_f64() * 1000.0,
         );
         retire_finished_sequences(&*model, &mut active, &mut cache_on_finish);
+        if active.is_empty() && prefilling.is_empty() {
+            vision_in_flight = false;
+        }
 
         // ── Swap-in: resume swapped sequences when blocks free up ──
-        if !vision_in_flight && let Some(ref mut spill) = spill_manager {
-            let mut resumed_any = true;
-            while resumed_any && !swapped.is_empty() && active.len() < max_batch_size {
-                resumed_any = false;
-                let free = model.num_free_blocks();
-                if let Some(idx) = swapped.iter().position(|s| s.num_blocks <= free) {
-                    let s = swapped.remove(idx);
-                    match resume_swapped_seq(think_end_token, think_start_token, &*model, s, spill)
-                    {
-                        Ok(a) => {
-                            tracing::info!(
-                                "Swap-in: restored seq (seq_len={}, blocks={})",
-                                a.seq.seq_len,
-                                a.seq.block_table.len(),
-                            );
-                            active.push(a);
-                            resumed_any = true;
-                        }
-                        Err(e) => {
-                            tracing::error!("Swap-in failed: {e:#}");
-                        }
-                    }
-                }
-            }
-        }
+        resume_swapped_sequences(
+            &*model,
+            &mut active,
+            &prefilling,
+            &mut swapped,
+            spill_manager.as_mut(),
+            max_batch_size,
+            vision_in_flight,
+            think_end_token,
+            think_start_token,
+        );
 
         // Periodic session eviction: free SSM snapshots for expired sessions.
         if session_manager.session_count() > 0
@@ -1811,10 +1836,11 @@ pub fn run(
     for mut a in active {
         finish_sequence(&*model, &mut a);
     }
-    if let Some(ref mut spill) = spill_manager {
-        for s in swapped {
+    for mut s in swapped {
+        if let Some(ref mut spill) = spill_manager {
             let _ = spill.remove_file(s.swap_id);
         }
+        terminate_swapped_seq_on_shutdown(&mut s);
     }
     for p in prefilling {
         let mut seq = p.seq;

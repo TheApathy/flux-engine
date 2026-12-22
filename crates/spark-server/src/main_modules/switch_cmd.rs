@@ -125,6 +125,50 @@ fn env_api_key() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim().trim_start_matches('[').trim_end_matches(']');
+    trimmed.eq_ignore_ascii_case("localhost")
+        || trimmed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn read_local_admin_token_from(paths: &[PathBuf]) -> Option<String> {
+    for path in paths {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            let token = raw.trim();
+            if !token.is_empty() {
+                return Some(token.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn read_local_admin_token(port: u16) -> Option<String> {
+    read_local_admin_token_from(&crate::runtime_settings::local_admin::candidate_paths(port))
+}
+
+fn attach_write_auth<B>(
+    mut req: ureq::RequestBuilder<B>,
+    host: &str,
+    port: u16,
+    api_key: Option<&str>,
+    local_admin_token: Option<&str>,
+) -> ureq::RequestBuilder<B> {
+    if let Some(tok) = api_key {
+        req = req.header("Authorization", &format!("Bearer {tok}"));
+    }
+    if is_loopback_host(host) {
+        if let Some(tok) = local_admin_token {
+            req = req.header(crate::runtime_settings::local_admin::HEADER, tok);
+        } else if let Some(tok) = read_local_admin_token(port) {
+            req = req.header(crate::runtime_settings::local_admin::HEADER, &tok);
+        }
+    }
+    req
+}
+
 fn percent_encode_query(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for b in raw.bytes() {
@@ -429,13 +473,26 @@ fn post_unload_and_wait(
     timeout_secs: u64,
     api_key: Option<&str>,
 ) -> Result<CatalogResponse> {
+    post_unload_and_wait_with_admin_token(host, port, timeout_secs, api_key, None)
+}
+
+fn post_unload_and_wait_with_admin_token(
+    host: &str,
+    port: u16,
+    timeout_secs: u64,
+    api_key: Option<&str>,
+    admin_token_override: Option<&str>,
+) -> Result<CatalogResponse> {
     let addr = format_host_port(host, port);
     let control_agent = build_http_agent(HTTP_CONTROL_TIMEOUT_SECS);
     let url = format!("http://{addr}/v1/models/unload");
-    let mut req = control_agent.post(&url);
-    if let Some(tok) = api_key {
-        req = req.header("Authorization", &format!("Bearer {tok}"));
-    }
+    let req = attach_write_auth(
+        control_agent.post(&url),
+        host,
+        port,
+        api_key,
+        admin_token_override,
+    );
     let mut res = req
         .send_json(serde_json::json!({}))
         .with_context(|| format!("POST {url} (is a Flux server running on {addr}?)"))?;
@@ -514,6 +571,16 @@ fn post_switch_and_wait(
     was_already_active: bool,
     api_key: Option<&str>,
 ) -> Result<()> {
+    post_switch_and_wait_with_admin_token(args, target_query, was_already_active, api_key, None)
+}
+
+fn post_switch_and_wait_with_admin_token(
+    args: &SwitchArgs,
+    target_query: &str,
+    was_already_active: bool,
+    api_key: Option<&str>,
+    admin_token_override: Option<&str>,
+) -> Result<()> {
     let addr = format_host_port(&args.host, args.port);
     let control_agent = build_http_agent(HTTP_CONTROL_TIMEOUT_SECS);
     let url = format!("http://{addr}/v1/models/switch");
@@ -528,10 +595,13 @@ fn post_switch_and_wait(
         max_batch_size: args.max_batch_size,
         kv_cache_dtype: args.kv_cache_dtype.clone(),
     };
-    let mut req = control_agent.post(&url);
-    if let Some(tok) = api_key {
-        req = req.header("Authorization", &format!("Bearer {tok}"));
-    }
+    let req = attach_write_auth(
+        control_agent.post(&url),
+        &args.host,
+        args.port,
+        api_key,
+        admin_token_override,
+    );
     let mut res = req
         .send_json(&payload)
         .with_context(|| format!("POST {url}"))?;
@@ -732,8 +802,34 @@ pub(crate) fn build_direct_serve_argv(entry: &CatalogEntry, args: &SwitchArgs) -
     argv
 }
 
-fn exec_local_serve(entry: &CatalogEntry, args: &SwitchArgs) -> Result<()> {
+fn prepare_cold_start_launch(
+    entry: &CatalogEntry,
+    args: &SwitchArgs,
+) -> Result<(Vec<String>, std::collections::BTreeMap<String, String>)> {
+    use clap::Parser as _;
+
     let argv = build_direct_serve_argv(entry, args);
+    let parsed = crate::cli::Cli::try_parse_from(&argv)
+        .map_err(|err| anyhow::anyhow!("invalid switch arguments: {err}"))?;
+    let crate::cli::Command::Serve(serve_args) = parsed.command;
+    let (_model_type, profile) = crate::main_modules::model_swap::preflight_switch(&serve_args)?;
+    let env = merge_cold_start_profile_env(std::env::vars(), profile.as_ref().map(|p| &p.env));
+    Ok((argv, env))
+}
+
+fn merge_cold_start_profile_env(
+    current: impl IntoIterator<Item = (String, String)>,
+    profile_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> std::collections::BTreeMap<String, String> {
+    let empty = std::collections::BTreeMap::new();
+    let wanted = profile_env.unwrap_or(&empty);
+    let mut env = crate::main_modules::swap_env::reexec_env(current, &empty, wanted);
+    crate::main_modules::flashinfer_artifact::sanitize_reexec_env(&mut env);
+    env
+}
+
+fn exec_local_serve(entry: &CatalogEntry, args: &SwitchArgs) -> Result<()> {
+    let (argv, env) = prepare_cold_start_launch(entry, args)?;
     let exe = std::env::current_exe().context("cannot determine current executable path")?;
     let addr = format_host_port(&args.host, args.port);
     println!("Launching {} on {addr}...", entry.name);
@@ -742,6 +838,8 @@ fn exec_local_serve(entry: &CatalogEntry, args: &SwitchArgs) -> Result<()> {
         use std::os::unix::process::CommandExt as _;
         let err = std::process::Command::new(&exe)
             .args(argv.get(1..).unwrap_or_default())
+            .env_clear()
+            .envs(&env)
             .exec();
         Err(anyhow::anyhow!("failed to exec {}: {err}", exe.display()))
     }
@@ -749,6 +847,8 @@ fn exec_local_serve(entry: &CatalogEntry, args: &SwitchArgs) -> Result<()> {
     {
         let status = std::process::Command::new(&exe)
             .args(argv.get(1..).unwrap_or_default())
+            .env_clear()
+            .envs(&env)
             .status()
             .with_context(|| format!("spawning {}", exe.display()))?;
         if !status.success() {
@@ -1525,5 +1625,128 @@ mod tests {
         assert!(!is_server_not_running_error(&ureq::Error::Io(
             io::Error::from(io::ErrorKind::TimedOut),
         )));
+    }
+
+    #[test]
+    fn local_admin_token_reader_loopback_gate_and_http_header_attachment() {
+        use std::io::Read as _;
+        use std::sync::{Arc, Mutex};
+
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("0.0.0.0"));
+        assert!(!is_loopback_host("10.0.0.5"));
+        assert!(!is_loopback_host("example.com"));
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing = tmp.path().join("missing.token");
+        let empty = tmp.path().join("empty.token");
+        let valid = tmp.path().join("admin.8899.token");
+        std::fs::write(&empty, "   \n").expect("write empty");
+        std::fs::write(&valid, "deadbeef1234\n").expect("write token");
+        assert_eq!(
+            read_local_admin_token_from(&[missing, empty, valid]).as_deref(),
+            Some("deadbeef1234")
+        );
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind mock");
+        let port = listener.local_addr().expect("addr").port();
+        let captured = Arc::new(Mutex::new(Vec::<String>::new()));
+        let cap_srv = Arc::clone(&captured);
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2).flatten() {
+                let mut stream = stream;
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                cap_srv.lock().expect("lock").push(req);
+                let body = r#"{"status":"already_idle","model":"m"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let switch_args = SwitchArgs {
+            model: Some("Target-Model".to_string()),
+            models_dir: None,
+            host: "127.0.0.1".to_string(),
+            port,
+            offload_first: false,
+            no_drafter: false,
+            draft_model: None,
+            max_seq_len: None,
+            max_batch_size: None,
+            kv_cache_dtype: None,
+            no_wait: true,
+            timeout: 5,
+        };
+        post_switch_and_wait_with_admin_token(
+            &switch_args,
+            "Target-Model",
+            false,
+            None,
+            Some("tok-switch-123"),
+        )
+        .expect("switch 200");
+        let _ = post_unload_and_wait_with_admin_token(
+            "127.0.0.1",
+            port,
+            5,
+            None,
+            Some("tok-unload-456"),
+        );
+        handle.join().expect("server thread");
+
+        let reqs = captured.lock().expect("lock");
+        assert_eq!(reqs.len(), 2);
+        assert!(
+            reqs[0]
+                .to_ascii_lowercase()
+                .contains("x-flux-admin-token: tok-switch-123"),
+            "switch request missing x-flux-admin-token: {}",
+            reqs[0]
+        );
+        assert!(
+            reqs[1]
+                .to_ascii_lowercase()
+                .contains("x-flux-admin-token: tok-unload-456"),
+            "unload request missing x-flux-admin-token: {}",
+            reqs[1]
+        );
+    }
+
+    #[test]
+    fn cold_start_profile_env_merges_without_overwriting_operator_exports() {
+        let mut wanted = std::collections::BTreeMap::new();
+        wanted.insert("FLUX_MEM_FLOOR_MIB".to_string(), "4096".to_string());
+        wanted.insert("ATLAS_CUSTOM_GATE".to_string(), "1".to_string());
+        let current = vec![
+            ("PATH".to_string(), "/usr/bin".to_string()),
+            ("FLUX_MEM_FLOOR_MIB".to_string(), "8192".to_string()),
+        ];
+        let merged = merge_cold_start_profile_env(current, Some(&wanted));
+        assert_eq!(merged.get("PATH").map(String::as_str), Some("/usr/bin"));
+        assert_eq!(
+            merged.get("FLUX_MEM_FLOOR_MIB").map(String::as_str),
+            Some("8192"),
+            "operator export must win over profile env"
+        );
+        assert_eq!(
+            merged.get("ATLAS_CUSTOM_GATE").map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            merged
+                .get("ATLAS_SWAP_PROFILE_ENV_KEYS")
+                .map(String::as_str),
+            Some("ATLAS_CUSTOM_GATE")
+        );
     }
 }

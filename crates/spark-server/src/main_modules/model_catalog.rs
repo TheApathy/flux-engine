@@ -1146,6 +1146,9 @@ pub(crate) fn build_model_serve_argv(
                     "2048".to_string(),
                 ]);
             }
+            mt if is_qwen4_family(mt) => {
+                argv.extend(["--mtp-vocab".to_string(), "0".to_string()]);
+            }
             _ => {}
         }
     }
@@ -1796,5 +1799,33 @@ mod tests {
             &LaunchOverrides::default(),
         );
         assert!(!without_drafter.iter().any(|a| a == "--mtp-vocab"));
+    }
+
+    #[test]
+    fn build_model_serve_argv_sets_uncapped_mtp_vocab_for_qwen4_with_drafter() {
+        for mt in ["qwen4_exp", "qwen4_moe"] {
+            let with_drafter = build_model_serve_argv(
+                "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+                mt,
+                Some(Path::new("/models/Qwen4-35B-A3B-DFlash2")),
+                &LaunchOverrides::default(),
+            );
+            let pos = with_drafter
+                .iter()
+                .position(|a| a == "--mtp-vocab")
+                .unwrap_or_else(|| panic!("{mt} with drafter must pass --mtp-vocab"));
+            assert_eq!(with_drafter.get(pos + 1).map(String::as_str), Some("0"));
+
+            let without_drafter = build_model_serve_argv(
+                "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+                mt,
+                None,
+                &LaunchOverrides::default(),
+            );
+            assert!(
+                !without_drafter.iter().any(|a| a == "--mtp-vocab"),
+                "{mt} without drafter must not pass --mtp-vocab"
+            );
+        }
     }
 }

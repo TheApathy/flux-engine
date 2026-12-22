@@ -551,7 +551,13 @@ impl CommBackend for TcpCommBackend {
             self.mem.sync_stream(self.default_stream)?;
             let mut local = vec![0u8; bytes];
             self.mem.d2h(&mut local, send_ptr)?;
-            let mut full = vec![0u8; bytes * self.world_size];
+            let total_bytes = bytes.checked_mul(self.world_size).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "TCP all_gather buffer size overflow: {bytes} * {}",
+                    self.world_size
+                )
+            })?;
+            let mut full = vec![0u8; total_bytes];
             full[self.rank * bytes..(self.rank + 1) * bytes].copy_from_slice(&local);
 
             let received: Vec<(usize, Vec<u8>)> =
@@ -620,7 +626,13 @@ impl CommBackend for TcpCommBackend {
                 return Ok(());
             }
             self.mem.sync_stream(stream)?;
-            let mut full_send = vec![0u8; bytes * self.world_size];
+            let total_bytes = bytes.checked_mul(self.world_size).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "TCP reduce_scatter buffer size overflow: {bytes} * {}",
+                    self.world_size
+                )
+            })?;
+            let mut full_send = vec![0u8; total_bytes];
             self.mem.d2h(&mut full_send, send_ptr)?;
 
             let remote_slices: Vec<Vec<u8>> = std::thread::scope(|s| -> Result<Vec<Vec<u8>>> {

@@ -416,7 +416,11 @@ fn build_sampling_with_dsv41_tool_grammar_env(
             }
             None => None,
         }
-    } else if tools_active && dsv41 && !dsv41_grammar_enabled {
+    } else if tools_active
+        && dsv41
+        && !dsv41_grammar_enabled
+        && response_format_constraint.is_none()
+    {
         tracing::info!("ATLAS_DSV41_TOOL_GRAMMAR=0 — DeepSeek-V4.1 tool-call grammar OFF");
         None
     } else if tools_active
@@ -1070,7 +1074,8 @@ mod canonical_greedy_chat_tests {
             _ => panic!("expected ToolCall grammar by default for DeepSeek-V4.1"),
         }
 
-        // Explicit ATLAS_DSV41_TOOL_GRAMMAR=0 disables DSML tool grammar cleanly.
+        // Explicit ATLAS_DSV41_TOOL_GRAMMAR=0 disables plain DSML tool grammar cleanly,
+        // but MUST still enforce the joint union when `response_format` is also requested.
         let opted_out = build_sampling_with_dsv41_tool_grammar_env(
             &state,
             &defaults,
@@ -1084,5 +1089,39 @@ mod canonical_greedy_chat_tests {
         )
         .expect("dsv41 explicit grammar opt-out");
         assert!(opted_out.grammar_spec.is_none());
+
+        let req_auto_rf: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+            "model": "deepseek-v4.1",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "parameters": {"type": "object", "properties": {}}
+                }
+            }],
+            "response_format": {"type": "json_object"}
+        }))
+        .unwrap();
+        let opted_out_with_rf = build_sampling_with_dsv41_tool_grammar_env(
+            &state,
+            &defaults,
+            &req_auto_rf,
+            false,
+            true,
+            false,
+            0,
+            Some(&qualified_tools),
+            Some("0"),
+        )
+        .expect("dsv41 tools+response_format must still build union grammar");
+        assert!(matches!(
+            opted_out_with_rf.grammar_spec,
+            Some(GrammarSpec::ToolCall {
+                use_triggers: true,
+                response_format: Some(_),
+                ..
+            })
+        ));
     }
 }

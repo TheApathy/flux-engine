@@ -355,22 +355,22 @@ pub(crate) fn try_restore_before_prefill(
                     tracing::warn!(
                         expected = candidate,
                         unexpected,
-                        "NVMe L2 prefix snapshot restored unexpected token count; aborting L2 hit"
+                        content_id = %key.content_id(),
+                        "NVMe L2 prefix snapshot restored unexpected token count; pruning entry, releasing dirty sequence state, and falling back to cold prefill"
                     );
                     cache.record_error();
+                    let _ = cache.store.lock().remove(&key);
+                    reset_dirty_sequence_after_aborted_import(model, seq);
                     return 0;
                 }
                 Err(err) => {
                     tracing::warn!(
                         content_id = %key.content_id(),
                         candidate_tokens = candidate,
-                        "NVMe L2 prefix snapshot import refused by model; falling back to normal prefill: {err:#}"
+                        "NVMe L2 prefix snapshot import refused by model; releasing dirty sequence state and falling back to normal prefill: {err:#}"
                     );
                     cache.record_error();
-                    seq.block_table.clear();
-                    seq.tokens.clear();
-                    seq.seq_len = 0;
-                    seq.cached_prefix_tokens = 0;
+                    reset_dirty_sequence_after_aborted_import(model, seq);
                     return 0;
                 }
             }
@@ -386,6 +386,53 @@ pub(crate) fn try_restore_before_prefill(
         cache.record_miss();
     }
     0
+}
+
+/// Release any KV blocks allocated by an aborted `import_prefix_snapshot` and
+/// re-claim a freshly zeroed SSM/PLE slot while preserving request-level
+/// metadata attached to `seq` before prefill.
+fn reset_dirty_sequence_after_aborted_import(model: &dyn Model, seq: &mut SequenceState) {
+    let saved_session_hash = seq.session_hash;
+    let saved_cache_salt = seq.cache_salt;
+    let saved_vision_salt = seq.vision_cache_salt_applied;
+    let saved_prompt_logprobs = seq.collect_prompt_logprobs;
+    let saved_prompt_top_logprobs = seq.collect_prompt_top_logprobs;
+    let saved_qwen4_qsa_required = seq.qwen4_qsa_required;
+
+    let clear_cpu_state = |s: &mut SequenceState| {
+        s.block_table.clear();
+        s.tokens.clear();
+        s.seq_len = 0;
+        s.cached_prefix_tokens = 0;
+        s.marconi_skip_to = 0;
+        s.kv_valid_tokens = 0;
+        s.prompt_len = 0;
+    };
+
+    match model.free_sequence(seq) {
+        Ok(()) => match model.alloc_sequence() {
+            Ok(mut fresh) => {
+                clear_cpu_state(&mut fresh);
+                fresh.session_hash = saved_session_hash;
+                fresh.cache_salt = saved_cache_salt;
+                fresh.vision_cache_salt_applied = saved_vision_salt;
+                fresh.collect_prompt_logprobs = saved_prompt_logprobs;
+                fresh.collect_prompt_top_logprobs = saved_prompt_top_logprobs;
+                fresh.qwen4_qsa_required = saved_qwen4_qsa_required;
+                *seq = fresh;
+            }
+            Err(alloc_err) => {
+                tracing::error!(
+                    "NVMe L2 rollback: alloc_sequence failed after free_sequence: {alloc_err:#}"
+                );
+                clear_cpu_state(seq);
+            }
+        },
+        Err(free_err) => {
+            tracing::error!("NVMe L2 rollback: free_sequence failed: {free_err:#}");
+            clear_cpu_state(seq);
+        }
+    }
 }
 
 /// When `prompt_tokens` has an unsaved longest grid prefix `target_grid < prompt_tokens.len()`

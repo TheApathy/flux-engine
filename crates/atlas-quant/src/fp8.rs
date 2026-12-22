@@ -78,9 +78,12 @@ pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
     FP8_E4M3_LUT[bits as usize]
 }
 
-/// Convert f32 to BF16 (truncation, no rounding).
+/// Convert f32 to BF16 (truncation, preserving NaN as quiet NaN `0x7FC0`).
 #[inline(always)]
 fn f32_to_bf16(val: f32) -> u16 {
+    if val.is_nan() {
+        return 0x7FC0;
+    }
     (val.to_bits() >> 16) as u16
 }
 
@@ -93,11 +96,13 @@ fn bf16_bytes_to_f32(bytes: [u8; 2]) -> f32 {
 
 // ── Detection ──
 
-/// Check if a safetensors dtype string represents an FP8 tensor.
+/// Check if a safetensors dtype string represents an OCP FP8 E4M3FN tensor.
 ///
-/// Recognizes: `"F8_E4M3"`, `"float8_e4m3fn"`, `"float8_e4m3fnuz"`.
+/// Recognizes: `"F8_E4M3"`, `"float8_e4m3fn"`.
+/// Rejects `"float8_e4m3fnuz"` (AMD bias-8 FNUZ), which is incompatible with
+/// [`FP8_E4M3_LUT`]'s bias-7 exponent and NaN encoding.
 pub fn is_fp8_tensor(dtype: &str) -> bool {
-    matches!(dtype, "F8_E4M3" | "float8_e4m3fn" | "float8_e4m3fnuz")
+    matches!(dtype, "F8_E4M3" | "float8_e4m3fn")
 }
 
 // ── Per-tensor dequant ──
@@ -141,11 +146,14 @@ pub fn dequant_fp8_block_to_bf16(
     block_size: usize,
     scale_dtype: ScaleDtype,
 ) -> Vec<u8> {
+    assert!(block_size > 0, "FP8 block_size must be > 0");
+    let total = n
+        .checked_mul(k)
+        .expect("FP8 dimensions n * k overflowed usize");
     assert_eq!(
         fp8_data.len(),
-        n * k,
-        "FP8 data length mismatch: expected {}, got {}",
-        n * k,
+        total,
+        "FP8 data length mismatch: expected {total}, got {}",
         fp8_data.len()
     );
 
@@ -156,7 +164,10 @@ pub fn dequant_fp8_block_to_bf16(
         ScaleDtype::Bf16 => 2,
         ScaleDtype::Fp32 => 4,
     };
-    let expected_scale_bytes = sn * sk * scale_elem_bytes;
+    let expected_scale_bytes = sn
+        .checked_mul(sk)
+        .and_then(|blocks| blocks.checked_mul(scale_elem_bytes))
+        .expect("FP8 scale buffer byte length overflowed usize");
     assert_eq!(
         scales.len(),
         expected_scale_bytes,
@@ -177,8 +188,10 @@ pub fn dequant_fp8_block_to_bf16(
         }
     };
 
-    let total = n * k;
-    let mut bf16_out = vec![0u8; total * 2];
+    let out_bytes = total
+        .checked_mul(2)
+        .expect("BF16 output byte length overflowed usize");
+    let mut bf16_out = vec![0u8; out_bytes];
 
     for row in 0..n {
         let scale_row = row / block_size;
@@ -276,10 +289,29 @@ mod tests {
     fn test_is_fp8_tensor() {
         assert!(is_fp8_tensor("F8_E4M3"));
         assert!(is_fp8_tensor("float8_e4m3fn"));
-        assert!(is_fp8_tensor("float8_e4m3fnuz"));
+        assert!(!is_fp8_tensor("float8_e4m3fnuz"));
         assert!(!is_fp8_tensor("BF16"));
         assert!(!is_fp8_tensor("F32"));
         assert!(!is_fp8_tensor(""));
+    }
+
+    #[test]
+    fn test_f32_to_bf16_preserves_snan_as_nan() {
+        let snan = f32::from_bits(0x7F80_0001);
+        let bf16 = f32_to_bf16(snan);
+        assert_eq!(bf16 & 0x7F80, 0x7F80);
+        assert_ne!(bf16 & 0x007F, 0, "sNaN must not truncate to +Inf");
+
+        let neg_snan = f32::from_bits(0xFF80_0001);
+        let bf16_neg = f32_to_bf16(neg_snan);
+        assert_eq!(bf16_neg & 0x7F80, 0x7F80);
+        assert_ne!(bf16_neg & 0x007F, 0, "-sNaN must not truncate to -Inf");
+    }
+
+    #[test]
+    #[should_panic(expected = "FP8 block_size must be > 0")]
+    fn test_dequant_block_rejects_zero_block_size() {
+        let _ = dequant_fp8_block_to_bf16(&[0x38], &[0, 0], 1, 1, 0, ScaleDtype::Bf16);
     }
 
     #[test]

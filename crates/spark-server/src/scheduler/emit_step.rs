@@ -732,6 +732,30 @@ fn emit_token_inner(
             a.inside_thinking = true;
             a.think_ended = false;
             a.think_skip_count = 0;
+            if a.enable_thinking && !prompt_opens_think() {
+                // Model-emitted opening delimiter (Gemma 4 `<|channel>`, Mistral `[THINK]`):
+                // preserve the caller's requested `thinking_budget` and emit the opener
+                // visibly so blocking/streaming decoders detect the opened channel.
+                if a.thinking_budget == Some(0) {
+                    a.force_end_thinking = true;
+                }
+                a.prefix_hash = super::continuation::hash_token_incremental(a.prefix_hash, tok);
+                a.output_tokens.push(tok);
+                if let Some(lp) = current_logprobs.clone() {
+                    a.logprobs_data.push(lp);
+                }
+                if matches!(a.sink, ResponseSink::Streaming(_)) {
+                    let event = committed_token_event(tok, &current_logprobs, false);
+                    let _ = publish_stream_event(a, event, "spec_emit_requested_think_start");
+                }
+                if a.output_tokens.len() >= a.max_output_tokens {
+                    a.finished = true;
+                }
+                tracing::debug!(
+                    "Model-emitted reasoning opener detected in emit_token, entering requested thinking mode"
+                );
+                return true;
+            }
             let spontaneous_base =
                 crate::api::chat::effective_spontaneous_think_budget(a.spontaneous_think_budget);
             a.thinking_budget = Some(resolve_rethink_budget(
@@ -1123,6 +1147,29 @@ pub(super) fn unconstrained_parallel_tools(grammar_spec: &Option<GrammarSpec>) -
 /// (logging a warning on failure so the request falls back to legacy tool_call
 /// suppression). Called once per request during prefill.
 pub fn compile_grammar_state(
+    engine: &mut Option<GrammarEngine>,
+    grammar_spec: &Option<GrammarSpec>,
+) -> Option<GrammarState> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compile_grammar_state_inner(engine, grammar_spec)
+    })) {
+        Ok(state) => state,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            tracing::error!(
+                panic = msg,
+                "Grammar compilation panicked; returning clean fallback without crashing scheduler"
+            );
+            None
+        }
+    }
+}
+
+fn compile_grammar_state_inner(
     engine: &mut Option<GrammarEngine>,
     grammar_spec: &Option<GrammarSpec>,
 ) -> Option<GrammarState> {

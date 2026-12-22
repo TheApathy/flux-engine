@@ -165,16 +165,27 @@ fn rate_limit_token_estimation_charges_only_post_generation_routes() {
         "/v1/messages",
         "/v1/responses",
         "/v1/decisions",
+        "/decisions",
+        "/v1/systemone",
+        "/systemone",
         "/v1/disagg/prefill",
         "/v1/disagg/decode",
         "/v1/disagg/generate",
     ] {
+        assert!(
+            super::is_rate_limited_path(path),
+            "{path} must be subject to rate limiting"
+        );
         assert_eq!(
             super::estimated_tokens_for_request(&Method::POST, path, Some(32_768)),
             32_768,
             "POST {path} must reserve max_seq_len"
         );
     }
+    assert!(super::is_rate_limited_path("/tokenize"));
+    assert!(super::is_rate_limited_path("/detokenize"));
+    assert!(!super::is_rate_limited_path("/health"));
+    assert!(!super::is_rate_limited_path("/metrics"));
     assert_eq!(
         super::estimated_tokens_for_request(&Method::POST, "/v1/chat/completions", None),
         0

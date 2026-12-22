@@ -19,6 +19,84 @@ fn has_wire_bytes(delta: &str) -> bool {
     !delta.is_empty()
 }
 
+#[inline]
+fn prompt_opens_think(ctx: &StreamCtx) -> bool {
+    ctx.state
+        .reasoning_parser
+        .as_deref()
+        .is_none_or(|p| p.prompt_opens_think())
+}
+
+enum PrefixDecision {
+    Wait,
+    Advance(usize),
+}
+
+/// Decide whether the leading reasoning bytes in `text` (at `state.emitted == 0`)
+/// are still a proper prefix of a format-specific channel/tag header (e.g.
+/// Gemma 4's `"<|channel>"` / `"thought\n"` / `"thought"` or Mistral's
+/// `"[THINK]"`), or how many leading bytes to skip before streaming reasoning.
+fn reasoning_prefix_decision(
+    parser: &dyn crate::reasoning_parser::ReasoningParser,
+    text: &str,
+    is_final: bool,
+) -> PrefixDecision {
+    if parser.prompt_opens_think() {
+        return PrefixDecision::Advance(0);
+    }
+    let start_tag = parser.start_tag();
+    let mut base = 0usize;
+    let mut rem = text;
+    if !start_tag.is_empty() {
+        if let Some(after) = rem.strip_prefix(start_tag) {
+            base += start_tag.len();
+            rem = after;
+        } else if !is_final && !rem.is_empty() && start_tag.starts_with(rem) {
+            return PrefixDecision::Wait;
+        }
+    }
+    if parser.name() != "gemma4" {
+        if rem.is_empty() && !is_final && base == 0 {
+            return PrefixDecision::Wait;
+        }
+        return PrefixDecision::Advance(base);
+    }
+    if rem.is_empty() {
+        return if is_final {
+            PrefixDecision::Advance(base)
+        } else {
+            PrefixDecision::Wait
+        };
+    }
+    if rem.starts_with("thought\r\n") {
+        return PrefixDecision::Advance(base + "thought\r\n".len());
+    }
+    if rem.starts_with("thought\n") {
+        return PrefixDecision::Advance(base + "thought\n".len());
+    }
+    if rem == "thought" || rem == "thought\r" {
+        return if is_final {
+            PrefixDecision::Advance(base + rem.len())
+        } else {
+            PrefixDecision::Wait
+        };
+    }
+    if !is_final && "thought".starts_with(rem) {
+        return PrefixDecision::Wait;
+    }
+    PrefixDecision::Advance(base)
+}
+
+fn strip_reasoning_prefix_final(ctx: &StreamCtx, text: String) -> String {
+    let Some(parser) = ctx.state.reasoning_parser.as_deref() else {
+        return text;
+    };
+    match reasoning_prefix_decision(parser, &text, true) {
+        PrefixDecision::Advance(skip) if skip > 0 => text[skip..].to_string(),
+        PrefixDecision::Advance(_) | PrefixDecision::Wait => text,
+    }
+}
+
 fn incremental_text(state: &mut StreamState, ctx: &StreamCtx) -> String {
     match ctx.state.tokenizer.incremental_decode(
         &state.all_toks,
@@ -262,6 +340,16 @@ pub(super) fn handle_token_batch(
     let mut cursor = 0usize;
     while cursor < toks.len() && !state.stop_string_triggered {
         if !state.thinking_done {
+            // For models that emit their own opening reasoning delimiter
+            // (Gemma 4 / Mistral, `prompt_opens_think == false`), inspect
+            // leading tokens individually until either the opening/label
+            // prefix is resolved (`emitted > 0`) or token 0 transitioned
+            // directly into the content phase (`thinking_done == true`).
+            if !prompt_opens_think(ctx) && (state.all_toks.is_empty() || state.emitted == 0) {
+                sse_events.extend(handle_token_inner(state, ctx, toks[cursor]));
+                cursor += 1;
+                continue;
+            }
             if let Some(end_id) = ctx.state.think_end_token_id
                 && let Some(rel) = toks[cursor..].iter().position(|&t| t == end_id)
             {
@@ -378,6 +466,22 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Chu
     if state.stop_string_triggered {
         return sse_events;
     }
+    if !state.thinking_done && !prompt_opens_think(ctx) && state.all_toks.is_empty() {
+        if ctx.state.think_start_token_id == Some(tok) {
+            // Model opened its own reasoning block (e.g. Gemma 4 `<|channel>`,
+            // Mistral `[THINK]`). Record the opener in `all_toks` so
+            // subsequent tokens stay in the thinking phase without emitting
+            // the opening delimiter itself.
+            state.all_toks.push(tok);
+            let stable = incremental_text(state, ctx);
+            state.decoded_text.push_str(&stable);
+            return sse_events;
+        }
+        // Direct answer (e.g. JSON under `response_format` +
+        // `enable_thinking=true`): skip straight into the content phase so
+        // token 0 is streamed as content instead of swallowed into reasoning.
+        state.complete_thinking_phase();
+    }
     state.all_toks.push(tok);
 
     // ── Thinking-phase: token-ID based </think> detection ────────────
@@ -399,6 +503,16 @@ fn handle_token_inner(state: &mut StreamState, ctx: &StreamCtx, tok: u32) -> Chu
             // at token boundaries while retaining O(n) decode work.
             let stable = incremental_text(state, ctx);
             state.decoded_text.push_str(&stable);
+            if state.emitted == 0
+                && let Some(parser) = ctx.state.reasoning_parser.as_deref()
+            {
+                match reasoning_prefix_decision(parser, &state.decoded_text, false) {
+                    PrefixDecision::Wait => return sse_events,
+                    PrefixDecision::Advance(skip) => {
+                        state.emitted = skip;
+                    }
+                }
+            }
             let stable_end = state.decoded_text.len();
             if stable_end <= state.emitted {
                 return sse_events;
@@ -446,6 +560,13 @@ pub(super) fn handle_thinking_done(state: &mut StreamState, ctx: &StreamCtx) -> 
         ctx.state
             .tokenizer
             .terminal_decode_residual(&state.all_toks, state.emitted)
+            .map(|text| {
+                if state.emitted == 0 {
+                    strip_reasoning_prefix_final(ctx, text)
+                } else {
+                    text
+                }
+            })
     };
     finish_thinking_phase(
         state,
@@ -503,6 +624,7 @@ pub(super) fn flush_terminal_decode(state: &mut StreamState, ctx: &StreamCtx) ->
     if !state.should_flush_terminal_pipeline() || state.all_toks.is_empty() {
         return Vec::new();
     }
+    let was_unemitted = state.emitted == 0;
     let residual = match ctx
         .state
         .tokenizer
@@ -523,6 +645,11 @@ pub(super) fn flush_terminal_decode(state: &mut StreamState, ctx: &StreamCtx) ->
         if !ctx.enable_thinking {
             return Vec::new();
         }
+        let residual = if was_unemitted {
+            strip_reasoning_prefix_final(ctx, residual)
+        } else {
+            residual
+        };
         let mut reasoning = sanitize_reasoning_delta(state, &ctx.leak_markers, residual);
         reasoning.push_str(&flush_reasoning_tail(state, &ctx.leak_markers));
         if has_wire_bytes(&reasoning) {
@@ -1225,6 +1352,219 @@ mod token_batch_parity_tests {
             false,
             vec!["<STOP>".to_string()],
             &[&[TOK_HELLO, TOK_STOP_A, TOK_STOP_B, TOK_AFTER]],
+        );
+    }
+
+    fn make_gemma4_or_mistral_ctx(
+        format: crate::reasoning_parser::ReasoningFormat,
+        vocab_entries: &[&str],
+        think_start: u32,
+        think_end: u32,
+    ) -> StreamCtx {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let vocab = vocab_entries
+            .iter()
+            .enumerate()
+            .map(|(id, tok)| ((*tok).to_string(), id as u32))
+            .collect();
+        let model = tokenizers::models::wordlevel::WordLevel::builder()
+            .vocab(vocab)
+            .unk_token("[UNK]".into())
+            .build()
+            .expect("wordlevel model");
+        let mut tok = tokenizers::Tokenizer::new(model);
+        tok.with_decoder(Some(tokenizers::decoders::sequence::Sequence::new(vec![
+            tokenizers::DecoderWrapper::Fuse(tokenizers::decoders::fuse::Fuse::default()),
+        ])));
+        tok.save(dir.path().join("tokenizer.json"), false)
+            .expect("save tokenizer");
+        std::fs::write(
+            dir.path().join("tokenizer_config.json"),
+            r#"{"chat_template":"{{ messages }}"}"#,
+        )
+        .expect("write tokenizer_config");
+        let chat_tok = crate::tokenizer::ChatTokenizer::from_model_dir(
+            dir.path(),
+            0,
+            true,
+            "gemma4-stream-fixture",
+            None,
+        )
+        .expect("load tokenizer");
+        let (request_tx, _request_rx) = tokio::sync::mpsc::channel(4);
+        let app_state = Arc::new(AppState {
+            tokenizer: chat_tok,
+            model_name: "gemma4-stream-fixture".into(),
+            max_seq_len: 128,
+            max_batch_size: 1,
+            serving: serde_json::Value::Null,
+            yarn_context: false,
+            request_tx,
+            vision_config: None,
+            dsv41: false,
+            muse_glimmer: false,
+            dsv41_vision: None,
+            default_temperature: 0.0,
+            default_top_k: 0,
+            default_top_p: 1.0,
+            default_top_n_sigma: 0.0,
+            default_min_p: 0.0,
+            tool_call_parser: None,
+            reasoning_parser: Some(format.into_parser()),
+            think_end_token_id: Some(think_end),
+            think_start_token_id: Some(think_start),
+            tool_max_tokens: 16,
+            default_max_tokens: None,
+            sampling_presets: Default::default(),
+            tool_call_start_token_id: None,
+            auto_compact_threshold: None,
+            model_ready: Arc::new(AtomicBool::new(true)),
+            request_timeout: 0,
+            effective_context: 0,
+            behavior: Default::default(),
+            disable_thinking: false,
+            disable_simhash_watchdog: true,
+            default_chat_template_kwargs: None,
+            runtime: crate::runtime_settings::RuntimeSettings::for_tests(128),
+            response_store: crate::response_store::ResponseStore::with_config(
+                4,
+                Duration::from_secs(60),
+            ),
+            rate_limiter: crate::rate_limiter::RateLimiter::with_config(
+                crate::rate_limiter::RateLimitConfig {
+                    rpm: 0,
+                    tpm: 0,
+                    burst_rpm: 0,
+                    burst_tpm: 0,
+                },
+            ),
+            conversation_store: crate::conversation_store::ConversationStore::with_config(
+                4,
+                Duration::from_secs(60),
+            ),
+            dump_writer: None,
+            auth: None,
+        });
+        StreamCtx {
+            state: app_state,
+            model: "gemma4-stream-fixture".into(),
+            id: "chatcmpl-gemma4-test".into(),
+            prompt_len: 4,
+            min_tokens: 0,
+            ignore_eos: false,
+            enable_thinking: true,
+            tool_defs_for_backfill: Vec::new(),
+            tool_choice: None,
+            native_tool_defs: None,
+            cwd_for_normalize: None,
+            stop_strings: Vec::new(),
+            leak_markers: crate::tool_parser::LeakMarkers::EMPTY,
+            max_tool_calls_per_response: 8,
+            agent_guards: false,
+            allow_parallel_tool_calls: true,
+            req_stream_include_usage: false,
+            req_return_token_ids: false,
+            req_ctx: None,
+            dump_seq: None,
+            f44_cache: F39FailureCache::default(),
+            f44_cache_active: false,
+            intervention_ledger: None,
+            rendered_prompt_evidence: None,
+            contract_warnings: Vec::new(),
+            active_guard: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn run_stream_both_modes(ctx: &StreamCtx, toks: &[u32]) -> (String, String) {
+        let mut seq_state = StreamState::new(false, true, Arc::new(AtomicBool::new(false)), None);
+        let mut seq_chunks = Vec::new();
+        for &tok in toks {
+            seq_chunks.extend(handle_token(&mut seq_state, ctx, tok));
+        }
+        seq_chunks.extend(flush_terminal_decode(&mut seq_state, ctx));
+        let seq_text = collect_text(&seq_chunks);
+
+        let mut batch_state = StreamState::new(false, true, Arc::new(AtomicBool::new(false)), None);
+        let mut batch_chunks = handle_token_batch(&mut batch_state, ctx, toks);
+        batch_chunks.extend(flush_terminal_decode(&mut batch_state, ctx));
+        let batch_text = collect_text(&batch_chunks);
+
+        assert_eq!(
+            batch_text, seq_text,
+            "batched and per-token streaming must produce identical (reasoning, content)"
+        );
+        seq_text
+    }
+
+    #[test]
+    fn gemma4_streaming_routes_direct_json_to_content_and_strips_thought_prefix() {
+        // Vocab: 0=[UNK], 1=<|channel>, 2=<channel|>, 3=tho, 4=ught, 5=\n, 6=step 1, 7={, 8="ok":true}, 9=ful
+        let ctx = make_gemma4_or_mistral_ctx(
+            crate::reasoning_parser::ReasoningFormat::Gemma4,
+            &[
+                "[UNK]",
+                "<|channel>",
+                "<channel|>",
+                "tho",
+                "ught",
+                "\n",
+                "step 1",
+                "{",
+                "\"ok\":true}",
+                "ful",
+            ],
+            1,
+            2,
+        );
+
+        // 1. Direct JSON answer with enable_thinking=true goes straight to content!
+        assert_eq!(
+            run_stream_both_modes(&ctx, &[7, 8]),
+            (String::new(), r#"{"ok":true}"#.to_string())
+        );
+
+        // 2. `<|channel>thought\nstep 1<channel|>{"ok":true}` strips split `"tho"+"ught"+"\n"`.
+        assert_eq!(
+            run_stream_both_modes(&ctx, &[1, 3, 4, 5, 6, 2, 7, 8]),
+            ("step 1".to_string(), r#"{"ok":true}"#.to_string())
+        );
+
+        // 3. Empty `<|channel>thought<channel|>{"ok":true}` strips bare `"thought"` -> no reasoning.
+        assert_eq!(
+            run_stream_both_modes(&ctx, &[1, 3, 4, 2, 7, 8]),
+            (String::new(), r#"{"ok":true}"#.to_string())
+        );
+
+        // 4. Ordinary word `"thoughtful"` inside channel is NOT stripped.
+        assert_eq!(
+            run_stream_both_modes(&ctx, &[1, 3, 4, 9, 2, 7, 8]),
+            ("thoughtful".to_string(), r#"{"ok":true}"#.to_string())
+        );
+    }
+
+    #[test]
+    fn mistral_streaming_routes_direct_json_to_content_and_strips_open_tag() {
+        let ctx = make_gemma4_or_mistral_ctx(
+            crate::reasoning_parser::ReasoningFormat::Mistral,
+            &[
+                "[UNK]",
+                "[THINK]",
+                "[/THINK]",
+                "step 1",
+                "{",
+                "\"ok\":true}",
+            ],
+            1,
+            2,
+        );
+
+        assert_eq!(
+            run_stream_both_modes(&ctx, &[4, 5]),
+            (String::new(), r#"{"ok":true}"#.to_string())
+        );
+        assert_eq!(
+            run_stream_both_modes(&ctx, &[1, 3, 2, 4, 5]),
+            ("step 1".to_string(), r#"{"ok":true}"#.to_string())
         );
     }
 }

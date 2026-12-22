@@ -54,6 +54,9 @@ pub(in crate::scheduler) fn swap_out_sequence(
     let num_blocks = a.seq.block_table.len();
     let seq_len = a.seq.seq_len;
     let tokens = a.seq.tokens.clone();
+    super::adaptive_depth::retire_seq(a.depth_controller_key());
+    super::dflash_gamma_downshift::retire_seq(a.depth_controller_key());
+    super::verify_dflash_step::prune_branch_audit_stash(a.session_hash);
     proposal_lifecycle::clear(
         &mut a.pending_drafts,
         &mut a.pending_tree_payload,
@@ -72,6 +75,11 @@ pub(in crate::scheduler) fn swap_out_sequence(
     if let Err(err) = a.continuation_record_mut().finish_or_release(model, false) {
         let _ = spill.remove_file(swap_id);
         send_error_to_sink(&mut a.sink, &format!("Swap-out failed: {err:#}"));
+        let _ = super::continuation::quarantine_unreclaimed_sequence(
+            model,
+            a.seq,
+            format!("swap_out finish_or_release failed: {err:#}"),
+        );
         return Err(err);
     }
     if let Err(err) = model.ep_broadcast_cmd(0xFFFFFFF1) {
@@ -200,6 +208,8 @@ pub(in crate::scheduler) fn resume_swapped_seq(
     ) {
         Ok(pair) => pair,
         Err(err) => {
+            let _ = spill.remove_file(s.swap_id);
+            super::mod_helpers::retire_swapped_seq_tracking(s.session_hash);
             send_error_to_sink(&mut s.sink, &format!("Swap-in failed: {err:#}"));
             return Err(err);
         }
@@ -207,6 +217,8 @@ pub(in crate::scheduler) fn resume_swapped_seq(
     let mut reader = match spill.open_file(s.swap_id) {
         Ok(r) => r,
         Err(err) => {
+            let _ = spill.remove_file(s.swap_id);
+            super::mod_helpers::retire_swapped_seq_tracking(s.session_hash);
             let err = super::continuation::reclaim_or_quarantine_sequence(
                 model,
                 seq,
@@ -221,6 +233,8 @@ pub(in crate::scheduler) fn resume_swapped_seq(
         Ok(mode) => mode,
         Err(err) => {
             drop(reader);
+            let _ = spill.remove_file(s.swap_id);
+            super::mod_helpers::retire_swapped_seq_tracking(s.session_hash);
             let err = super::continuation::reclaim_or_quarantine_sequence(
                 model,
                 seq,
@@ -235,6 +249,8 @@ pub(in crate::scheduler) fn resume_swapped_seq(
         model.restore_sequence_state_quantized(&mut seq, s.num_blocks, kv_quant, &mut reader)
     {
         drop(reader);
+        let _ = spill.remove_file(s.swap_id);
+        super::mod_helpers::retire_swapped_seq_tracking(s.session_hash);
         let err = super::continuation::reclaim_or_quarantine_sequence(
             model,
             seq,
@@ -246,6 +262,7 @@ pub(in crate::scheduler) fn resume_swapped_seq(
     }
     drop(reader);
     if let Err(err) = spill.remove_file(s.swap_id) {
+        super::mod_helpers::retire_swapped_seq_tracking(s.session_hash);
         let err = super::continuation::reclaim_or_quarantine_sequence(
             model,
             seq,
@@ -261,6 +278,7 @@ pub(in crate::scheduler) fn resume_swapped_seq(
     if let Some(ref proof) = resumed.reset_proof
         && let Err(err) = proof.verify_claim()
     {
+        super::mod_helpers::retire_swapped_seq_tracking(resumed.session_hash);
         let slot_idx = resumed.seq.slot_idx;
         match resumed
             .continuation_record_mut()

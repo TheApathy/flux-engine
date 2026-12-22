@@ -450,9 +450,40 @@ fn validate_sampling_params(temperature: f32, top_p: f32) -> std::result::Result
     Ok(())
 }
 
+fn validate_token_ids(tokens: &[u32], vocab_size: usize) -> std::result::Result<(), String> {
+    if let Some((idx, &tok)) = tokens
+        .iter()
+        .enumerate()
+        .find(|(_, tok)| (**tok as usize) >= vocab_size)
+    {
+        return Err(format!(
+            "prompt token id {tok} at index {idx} is out of range for vocab_size ({vocab_size})"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_resolved_prompt_tokens(
+    tokens: &[u32],
+    max_seq_len: usize,
+    vocab_size: usize,
+) -> std::result::Result<(), String> {
+    if tokens.is_empty() {
+        return Err("prompt resolved to 0 tokens".to_string());
+    }
+    if tokens.len() >= max_seq_len {
+        return Err(format!(
+            "prompt length ({}) reaches or exceeds max_seq_len ({max_seq_len})",
+            tokens.len()
+        ));
+    }
+    validate_token_ids(tokens, vocab_size)
+}
+
 fn validate_packet_for_decode(
     packet: &DisaggStatePacket,
     max_seq_len: usize,
+    vocab_size: usize,
 ) -> std::result::Result<(), String> {
     if packet.prompt_tokens.is_empty() {
         return Err("disagg packet prompt_tokens must not be empty".to_string());
@@ -461,6 +492,29 @@ fn validate_packet_for_decode(
         return Err(format!(
             "disagg packet prompt_tokens length ({}) reaches or exceeds max_seq_len ({max_seq_len})",
             packet.prompt_tokens.len(),
+        ));
+    }
+    if packet.seq_len != packet.prompt_tokens.len() {
+        return Err(format!(
+            "disagg packet seq_len ({}) does not match prompt_tokens length ({})",
+            packet.seq_len,
+            packet.prompt_tokens.len(),
+        ));
+    }
+    if packet.seq_len > max_seq_len {
+        return Err(format!(
+            "disagg packet seq_len ({}) exceeds max_seq_len ({max_seq_len})",
+            packet.seq_len,
+        ));
+    }
+    if packet.num_blocks == 0 {
+        return Err("disagg packet num_blocks must be greater than 0".to_string());
+    }
+    validate_token_ids(&packet.prompt_tokens, vocab_size)?;
+    if (packet.first_token as usize) >= vocab_size {
+        return Err(format!(
+            "disagg packet first_token ({}) is out of range for vocab_size ({vocab_size})",
+            packet.first_token,
         ));
     }
     Ok(())
@@ -559,16 +613,7 @@ fn resolve_prompt_tokens(
             return Err("either `prompt` or `prompt_tokens` must be provided".to_string());
         }
     };
-    if tokens.is_empty() {
-        return Err("prompt resolved to 0 tokens".to_string());
-    }
-    if tokens.len() >= state.max_seq_len {
-        return Err(format!(
-            "prompt length ({}) reaches or exceeds max_seq_len ({})",
-            tokens.len(),
-            state.max_seq_len
-        ));
-    }
+    validate_resolved_prompt_tokens(&tokens, state.max_seq_len, state.tokenizer.vocab_size())?;
     Ok(tokens)
 }
 
@@ -747,7 +792,9 @@ pub async fn disagg_decode(
             );
         }
     };
-    if let Err(msg) = validate_packet_for_decode(&packet, state.max_seq_len) {
+    if let Err(msg) =
+        validate_packet_for_decode(&packet, state.max_seq_len, state.tokenizer.vocab_size())
+    {
         return err_resp(StatusCode::BAD_REQUEST, msg);
     }
     let temperature = query.temperature.unwrap_or(state.default_temperature);
@@ -869,7 +916,9 @@ pub async fn disagg_generate(
             );
         }
     };
-    if let Err(msg) = validate_packet_for_decode(&packet, state.max_seq_len) {
+    if let Err(msg) =
+        validate_packet_for_decode(&packet, state.max_seq_len, state.tokenizer.vocab_size())
+    {
         return err_resp(StatusCode::BAD_GATEWAY, msg);
     }
     run_local_imported_decode(
@@ -1050,6 +1099,7 @@ mod tests {
 
     #[test]
     fn decode_validation_checks_prompt_bounds_sampling_and_timeout() {
+        const VOCAB_SIZE: usize = 1024;
         let empty = DisaggStatePacket {
             prompt_tokens: Vec::new(),
             first_token: 1,
@@ -1059,19 +1109,21 @@ mod tests {
             ttft_ms: 1.0,
             state_bytes: Vec::new(),
         };
-        assert!(validate_packet_for_decode(&empty, 128).is_err());
+        assert!(validate_packet_for_decode(&empty, 128, VOCAB_SIZE).is_err());
 
         let too_long = DisaggStatePacket {
             prompt_tokens: vec![1; 128],
+            seq_len: 128,
             ..empty.clone()
         };
-        assert!(validate_packet_for_decode(&too_long, 128).is_err());
+        assert!(validate_packet_for_decode(&too_long, 128, VOCAB_SIZE).is_err());
 
         let ok_pkt = DisaggStatePacket {
             prompt_tokens: vec![1; 127],
+            seq_len: 127,
             ..empty
         };
-        assert!(validate_packet_for_decode(&ok_pkt, 128).is_ok());
+        assert!(validate_packet_for_decode(&ok_pkt, 128, VOCAB_SIZE).is_ok());
 
         assert!(validate_sampling_params(0.0, 1.0).is_ok());
         assert!(validate_sampling_params(0.7, 0.95).is_ok());
@@ -1092,6 +1144,68 @@ mod tests {
             .next()
             .expect("production source precedes tests");
         assert!(!prod.contains("request_tx.send("));
+    }
+
+    #[test]
+    fn disagg_validation_rejects_oob_tokens_mismatched_seq_len_and_zero_blocks() {
+        const VOCAB_SIZE: usize = 512;
+        const MAX_SEQ_LEN: usize = 128;
+
+        // Boundary token (vocab_size - 1) is accepted; vocab_size and higher are rejected.
+        assert!(validate_resolved_prompt_tokens(&[0, 511], MAX_SEQ_LEN, VOCAB_SIZE).is_ok());
+        assert!(validate_resolved_prompt_tokens(&[1, 512], MAX_SEQ_LEN, VOCAB_SIZE).is_err());
+        assert!(validate_resolved_prompt_tokens(&[u32::MAX], MAX_SEQ_LEN, VOCAB_SIZE).is_err());
+
+        let valid = DisaggStatePacket {
+            prompt_tokens: vec![1, 2, 511],
+            first_token: 511,
+            num_blocks: 1,
+            seq_len: 3,
+            cached_prompt_tokens: 0,
+            ttft_ms: 1.0,
+            state_bytes: vec![0x01],
+        };
+        assert!(validate_packet_for_decode(&valid, MAX_SEQ_LEN, VOCAB_SIZE).is_ok());
+
+        let oob_prompt = DisaggStatePacket {
+            prompt_tokens: vec![1, 512, 3],
+            ..valid.clone()
+        };
+        assert!(validate_packet_for_decode(&oob_prompt, MAX_SEQ_LEN, VOCAB_SIZE).is_err());
+
+        let oob_first = DisaggStatePacket {
+            first_token: 512,
+            ..valid.clone()
+        };
+        assert!(validate_packet_for_decode(&oob_first, MAX_SEQ_LEN, VOCAB_SIZE).is_err());
+
+        let oob_first_max = DisaggStatePacket {
+            first_token: u32::MAX,
+            ..valid.clone()
+        };
+        assert!(validate_packet_for_decode(&oob_first_max, MAX_SEQ_LEN, VOCAB_SIZE).is_err());
+
+        let mismatched_seq_len_short = DisaggStatePacket {
+            seq_len: 2,
+            ..valid.clone()
+        };
+        assert!(
+            validate_packet_for_decode(&mismatched_seq_len_short, MAX_SEQ_LEN, VOCAB_SIZE).is_err()
+        );
+
+        let mismatched_seq_len_long = DisaggStatePacket {
+            seq_len: 4,
+            ..valid.clone()
+        };
+        assert!(
+            validate_packet_for_decode(&mismatched_seq_len_long, MAX_SEQ_LEN, VOCAB_SIZE).is_err()
+        );
+
+        let zero_blocks = DisaggStatePacket {
+            num_blocks: 0,
+            ..valid
+        };
+        assert!(validate_packet_for_decode(&zero_blocks, MAX_SEQ_LEN, VOCAB_SIZE).is_err());
     }
 
     #[test]

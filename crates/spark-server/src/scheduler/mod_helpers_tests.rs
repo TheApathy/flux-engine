@@ -467,7 +467,7 @@ mod pending_queue {
 
         // 1. Idle queue [t1, t2, v1, t3, t4] at C=8 admits only the leading text
         //    prefix [t1, t2] and stops before v1 (even with SRPT enabled).
-        let batch1 = drain_pending_requests_for_tick(&p, &[], &[], &FifoPolicy, 8, true);
+        let batch1 = drain_pending_requests_for_tick(&p, &[], &[], &[], &FifoPolicy, 8, true);
         let tokens1: Vec<u32> = batch1.iter().map(|r| r.prompt_tokens()[0]).collect();
         assert_eq!(tokens1, vec![10, 20]);
         assert!(batch1.iter().all(|r| !r.has_images()));
@@ -476,7 +476,7 @@ mod pending_queue {
         // 2. While text work is active, head-of-line v1 holds the FIFO barrier:
         //    neither v1 nor the shorter trailing t3/t4 may leapfrog.
         let busy = vec![active_seq(ResponseSink::Blocking(None), 0)];
-        let blocked = drain_pending_requests_for_tick(&p, &busy, &[], &FifoPolicy, 8, true);
+        let blocked = drain_pending_requests_for_tick(&p, &busy, &[], &[], &FifoPolicy, 8, true);
         assert!(
             blocked.is_empty(),
             "head-of-line vision request must wait for active text to drain and block trailing text"
@@ -488,11 +488,11 @@ mod pending_queue {
             ResponseSink::Blocking(None),
         )];
         let blocked_prefill =
-            drain_pending_requests_for_tick(&p, &[], &in_prefill, &FifoPolicy, 8, true);
+            drain_pending_requests_for_tick(&p, &[], &in_prefill, &[], &FifoPolicy, 8, true);
         assert!(blocked_prefill.is_empty());
 
         // 4. Once active and prefilling drain, v1 is admitted strictly solo.
-        let solo_vision = drain_pending_requests_for_tick(&p, &[], &[], &FifoPolicy, 8, true);
+        let solo_vision = drain_pending_requests_for_tick(&p, &[], &[], &[], &FifoPolicy, 8, true);
         assert_eq!(solo_vision.len(), 1);
         assert!(solo_vision[0].has_images());
         assert_eq!(solo_vision[0].prompt_tokens()[0], 30);
@@ -500,7 +500,7 @@ mod pending_queue {
 
         // 5. After the solo vision turn finishes (active/prefilling empty again),
         //    trailing text requests resume batched concurrency at C>1.
-        let batch2 = drain_pending_requests_for_tick(&p, &[], &[], &FifoPolicy, 8, true);
+        let batch2 = drain_pending_requests_for_tick(&p, &[], &[], &[], &FifoPolicy, 8, true);
         let tokens2: Vec<u32> = batch2.iter().map(|r| r.prompt_tokens()[0]).collect();
         assert_eq!(tokens2, vec![40, 50]);
         assert!(batch2.iter().all(|r| !r.has_images()));
@@ -534,8 +534,17 @@ mod pending_queue {
         let (t1, _c3) = blocking_request(vec![33; 8]);
         p.0.lock().requests.extend([v1, v2, t1]);
 
-        let first =
-            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 1);
+        let first = drain_pending_requests_with_vision_slots(
+            &p,
+            &[],
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            1,
+        );
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].prompt_tokens()[0], 11);
         assert_eq!(queued(&p), 2);
@@ -545,6 +554,7 @@ mod pending_queue {
             &p,
             &busy,
             &[],
+            &[],
             &FifoPolicy,
             8,
             &gate,
@@ -553,13 +563,31 @@ mod pending_queue {
         );
         assert!(blocked.is_empty());
 
-        let second =
-            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 1);
+        let second = drain_pending_requests_with_vision_slots(
+            &p,
+            &[],
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            1,
+        );
         assert_eq!(second.len(), 1);
         assert_eq!(second[0].prompt_tokens()[0], 22);
 
-        let text =
-            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 1);
+        let text = drain_pending_requests_with_vision_slots(
+            &p,
+            &[],
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            1,
+        );
         assert_eq!(text.len(), 1);
         assert!(!text[0].has_images());
         assert_eq!(text[0].prompt_tokens()[0], 33);
@@ -577,8 +605,17 @@ mod pending_queue {
         p.0.lock().requests.extend([v1, v2, v3, t1]);
 
         // 1. Idle queue admits 2 concurrent vision requests, holding v3 and t1.
-        let batch1 =
-            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 2);
+        let batch1 = drain_pending_requests_with_vision_slots(
+            &p,
+            &[],
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            2,
+        );
         let ids1: Vec<u32> = batch1.iter().map(|r| r.prompt_tokens()[0]).collect();
         assert_eq!(ids1, vec![101, 102]);
         assert!(batch1.iter().all(InferenceRequest::has_images));
@@ -592,6 +629,7 @@ mod pending_queue {
         let held_active = drain_pending_requests_with_vision_slots(
             &p,
             &two_active,
+            &[],
             &[],
             &FifoPolicy,
             8,
@@ -609,6 +647,7 @@ mod pending_queue {
             &p,
             &one_active,
             &one_prefill,
+            &[],
             &FifoPolicy,
             8,
             &gate,
@@ -622,6 +661,7 @@ mod pending_queue {
             &p,
             &one_active,
             &[],
+            &[],
             &FifoPolicy,
             8,
             &gate,
@@ -634,11 +674,123 @@ mod pending_queue {
         assert_eq!(queued(&p), 1, "t1 remains queued behind v3");
 
         // 4. Trailing text request drains once vision head-of-line clears.
-        let batch3 =
-            drain_pending_requests_with_vision_slots(&p, &[], &[], &FifoPolicy, 8, &gate, true, 2);
+        let batch3 = drain_pending_requests_with_vision_slots(
+            &p,
+            &[],
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            &gate,
+            true,
+            2,
+        );
         assert_eq!(batch3.len(), 1);
         assert!(!batch3[0].has_images());
         assert_eq!(batch3[0].prompt_tokens()[0], 104);
         assert_eq!(queued(&p), 0);
+    }
+
+    #[test]
+    fn drain_does_not_deadlock_on_empty_pending_when_swapped_seqs_exist() {
+        let m = model::recording();
+        m.free_blocks
+            .store(16, std::sync::atomic::Ordering::Relaxed);
+        let dir = tempfile::tempdir().expect("spill tempdir");
+        let mut spill = KvSpillManager::new(dir.path().join("swap"), 1 << 20).expect("spill");
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut seq0 = active_seq(ResponseSink::Blocking(Some(tx)), 0);
+        seq0.seq.tokens = vec![3, 5, 8];
+        seq0.seq.seq_len = 3;
+        seq0.seq.block_table = vec![0, 1];
+        let mut active = vec![seq0];
+        let swapped_seq = swap_out_sequence(&m, &mut active, 0, &mut spill).expect("swap out");
+        assert!(active.is_empty());
+
+        // Pending queue is empty and open; with a swapped sequence waiting,
+        // `drain_pending_requests_for_tick` MUST return immediately rather than
+        // blocking forever on `cv.wait`.
+        let p = pending();
+        let mut swapped = vec![swapped_seq];
+        let drained =
+            drain_pending_requests_for_tick(&p, &[], &[], &swapped, &FifoPolicy, 8, false);
+        assert!(drained.is_empty());
+
+        // Resuming restores the sequence into `active` cleanly.
+        resume_swapped_sequences(
+            &m,
+            &mut active,
+            &[],
+            &mut swapped,
+            Some(&mut spill),
+            8,
+            false,
+            None,
+            None,
+        );
+        assert_eq!(active.len(), 1);
+        assert!(swapped.is_empty());
+        assert_eq!(spill.used_bytes(), 0);
+        assert!(rx.try_recv().is_err(), "resumed seq stays live");
+    }
+
+    #[test]
+    fn shutdown_and_expiry_deliver_errors_and_delete_spill_files_for_swapped_seqs() {
+        let m = model::recording();
+        let dir = tempfile::tempdir().expect("spill tempdir");
+        let mut spill = KvSpillManager::new(dir.path().join("swap"), 1 << 20).expect("spill");
+
+        // 1. Shutdown error delivery.
+        let (tx_shut, mut rx_shut) = tokio::sync::oneshot::channel();
+        let mut active_shut = vec![active_seq(ResponseSink::Blocking(Some(tx_shut)), 0)];
+        let mut sw_shut = swap_out_sequence(&m, &mut active_shut, 0, &mut spill).expect("swap out");
+        let _ = spill.remove_file(sw_shut.swap_id);
+        terminate_swapped_seq_on_shutdown(&mut sw_shut);
+        let err = match rx_shut
+            .try_recv()
+            .expect("shutdown must deliver error to swapped sink")
+        {
+            Ok(_) => panic!("expected error"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("Scheduler stopped"), "{err:#}");
+
+        // 2. Expired swapped entry is pruned with error delivery and spill cleanup.
+        let (tx_exp, mut rx_exp) = tokio::sync::mpsc::channel(4);
+        let mut active_exp = vec![active_seq(ResponseSink::Streaming(tx_exp), 1)];
+        active_exp[0].timeout_at = Some(
+            Instant::now()
+                .checked_sub(Duration::from_secs(1))
+                .unwrap_or_else(Instant::now),
+        );
+        let sw_exp = swap_out_sequence(&m, &mut active_exp, 0, &mut spill).expect("swap out");
+        let swap_path = dir
+            .path()
+            .join("swap")
+            .join(format!("swap_{}.bin", sw_exp.swap_id));
+        assert!(swap_path.exists(), "spill file should exist before prune");
+        let mut active = Vec::new();
+        let mut swapped = vec![sw_exp];
+        resume_swapped_sequences(
+            &m,
+            &mut active,
+            &[],
+            &mut swapped,
+            Some(&mut spill),
+            8,
+            false,
+            None,
+            None,
+        );
+        assert!(active.is_empty());
+        assert!(swapped.is_empty());
+        assert!(
+            !swap_path.exists(),
+            "expired swapped spill file must be deleted"
+        );
+        assert!(matches!(
+            rx_exp.try_recv(),
+            Ok(StreamEvent::Error(msg)) if msg.contains("timed out")
+        ));
     }
 }

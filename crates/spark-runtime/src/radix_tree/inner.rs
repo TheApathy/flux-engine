@@ -147,6 +147,26 @@ fn context_hash_combine(parent_hash: u64, tokens: &[u32]) -> u64 {
     h
 }
 
+/// Tracks active sub-block borrows anchored at `(parent_node_id, suffix_tokens)`.
+///
+/// Because `PrefixCache::release` / `release_matched` identifies a borrow solely by
+/// `(tokens, block_size, matched_tokens)`, two concurrent live sequences with identical
+/// `(parent, suffix)` can pin different underlying targets (e.g. an older `partial_suffix`
+/// vs a newly inserted full child node) and release in arbitrary order. Holding one shared
+/// pin on every target in the group until `active_refs` reaches zero ensures neither
+/// sequence can steal the other's pin or expose a live physical block to eviction.
+#[derive(Default)]
+struct SubblockPinGroup {
+    active_refs: u32,
+    pinned_children: Vec<NodeId>,
+    holds_partial_ref: bool,
+}
+
+enum SubblockMatch {
+    Child { child_id: NodeId, suffix: Vec<u32> },
+    Partial { suffix: Vec<u32> },
+}
+
 /// Inner state protected by mutex.
 pub(super) struct RadixTreeInner {
     nodes: Vec<RadixNode>,
@@ -157,10 +177,9 @@ pub(super) struct RadixTreeInner {
     /// Reclaimed automatically onto `free_nodes` once their last child block is evicted.
     salt_roots: HashMap<u64, NodeId>,
     access_counter: u64,
-    /// Active sub-block child pins acquired by `walk_and_pin`, keyed by
-    /// `(parent_node_id, suffix_tokens)` so `release_matched`/`release` unpins
-    /// the exact child node that was pinned.
-    subblock_pins: HashMap<(NodeId, Vec<u32>), Vec<NodeId>>,
+    /// Active sub-block pin groups acquired by `walk_and_pin`, keyed by
+    /// `(parent_node_id, suffix_tokens)`.
+    subblock_pins: HashMap<(NodeId, Vec<u32>), SubblockPinGroup>,
     /// Orphaned physical KV blocks displaced when a `partial_suffix` was
     /// cleared or replaced; drained by `drain_displaced_partials` or `evict`.
     orphaned_phys: Vec<u32>,
@@ -497,8 +516,7 @@ impl RadixTreeInner {
             return (matched_blocks, matched_disk, matched_tokens);
         }
 
-        let mut subblock_child: Option<(NodeId, Vec<u32>)> = None;
-        let mut matched_partial = false;
+        let mut subblock_match: Option<SubblockMatch> = None;
         let remainder = tokens.len() - matched_tokens;
         if remainder > 0 && remainder < block_size && matched_tokens == num_full_blocks * block_size
         {
@@ -515,12 +533,15 @@ impl RadixTreeInner {
                         matched_blocks.push(self.nodes[child_id].block_idx);
                         matched_disk.push(self.nodes[child_id].disk_block_id);
                         matched_tokens += remainder;
-                        subblock_child = Some((child_id, suffix.to_vec()));
+                        subblock_match = Some(SubblockMatch::Child {
+                            child_id,
+                            suffix: suffix.to_vec(),
+                        });
                         break;
                     }
                 }
             }
-            if subblock_child.is_none()
+            if subblock_match.is_none()
                 && !require_qsa
                 && let Some((ref partial_toks, partial_block, partial_disk)) =
                     self.nodes[current].partial_suffix
@@ -530,7 +551,9 @@ impl RadixTreeInner {
                 matched_blocks.push(partial_block);
                 matched_disk.push(partial_disk);
                 matched_tokens += remainder;
-                matched_partial = true;
+                subblock_match = Some(SubblockMatch::Partial {
+                    suffix: suffix.to_vec(),
+                });
             }
         }
 
@@ -547,22 +570,32 @@ impl RadixTreeInner {
                 }
                 self.record_node_hit(node_id);
             }
-            if let Some((child_id, suffix_key)) = subblock_child {
-                self.nodes[child_id].ref_count += 1;
-                self.nodes[child_id].last_access = access;
-                if matches!(
-                    self.nodes[child_id].protection,
-                    ProtectionClass::Prefetched { .. }
-                ) {
-                    self.nodes[child_id].protection = ProtectionClass::Cached;
+            match subblock_match {
+                Some(SubblockMatch::Child { child_id, suffix }) => {
+                    self.nodes[child_id].last_access = access;
+                    if matches!(
+                        self.nodes[child_id].protection,
+                        ProtectionClass::Prefetched { .. }
+                    ) {
+                        self.nodes[child_id].protection = ProtectionClass::Cached;
+                    }
+                    self.record_node_hit(child_id);
+                    let group = self.subblock_pins.entry((current, suffix)).or_default();
+                    group.active_refs += 1;
+                    if !group.pinned_children.contains(&child_id) {
+                        group.pinned_children.push(child_id);
+                        self.nodes[child_id].ref_count += 1;
+                    }
                 }
-                self.record_node_hit(child_id);
-                self.subblock_pins
-                    .entry((current, suffix_key))
-                    .or_default()
-                    .push(child_id);
-            } else if matched_partial {
-                self.nodes[current].partial_suffix_refs += 1;
+                Some(SubblockMatch::Partial { suffix }) => {
+                    let group = self.subblock_pins.entry((current, suffix)).or_default();
+                    group.active_refs += 1;
+                    if !group.holds_partial_ref {
+                        group.holds_partial_ref = true;
+                        self.nodes[current].partial_suffix_refs += 1;
+                    }
+                }
+                None => {}
             }
         }
 
@@ -842,26 +875,35 @@ impl RadixTreeInner {
         }
 
         if has_subblock && reached_full == prev_full_blocks && prev_full_blocks >= keep_blocks {
-            let suffix = tokens[prev_full_blocks * block_size..prev].to_vec();
-            let pin_key = (current, suffix);
-            let pinned_child = if let Some(stack) = self.subblock_pins.get_mut(&pin_key) {
-                let id = stack.pop();
-                if stack.is_empty() {
-                    self.subblock_pins.remove(&pin_key);
-                }
-                id
-            } else {
-                None
-            };
-            if let Some(child_id) = pinned_child {
-                if self.nodes[child_id].ref_count > 0 {
+            let suffix = &tokens[prev_full_blocks * block_size..prev];
+            self.release_subblock_pin(current, suffix);
+        }
+    }
+
+    fn release_subblock_pin(&mut self, parent: NodeId, suffix: &[u32]) {
+        let pin_key = (parent, suffix.to_vec());
+        let should_remove = match self.subblock_pins.get_mut(&pin_key) {
+            Some(group) => {
+                group.active_refs = group.active_refs.saturating_sub(1);
+                group.active_refs == 0
+            }
+            None => false,
+        };
+        if !should_remove {
+            return;
+        }
+        if let Some(group) = self.subblock_pins.remove(&pin_key) {
+            for child_id in group.pinned_children {
+                if self.nodes[child_id].block_idx != u32::MAX && self.nodes[child_id].ref_count > 0
+                {
                     self.nodes[child_id].ref_count -= 1;
                 }
-            } else if self.nodes[current].partial_suffix_refs > 0 {
-                self.nodes[current].partial_suffix_refs -= 1;
-                if self.nodes[current].partial_suffix_refs == 0 {
+            }
+            if group.holds_partial_ref && self.nodes[parent].partial_suffix_refs > 0 {
+                self.nodes[parent].partial_suffix_refs -= 1;
+                if self.nodes[parent].partial_suffix_refs == 0 {
                     let deferred =
-                        std::mem::take(&mut self.nodes[current].pending_displaced_partials);
+                        std::mem::take(&mut self.nodes[parent].pending_displaced_partials);
                     for (phys, disk) in deferred {
                         if let Some(b) = phys {
                             self.orphaned_phys.push(b);
@@ -873,6 +915,16 @@ impl RadixTreeInner {
                 }
             }
         }
+    }
+
+    fn scrub_node_from_subblock_pins(&mut self, evicted_id: NodeId) {
+        self.subblock_pins.retain(|(parent_id, _), group| {
+            if *parent_id == evicted_id {
+                return false;
+            }
+            group.pinned_children.retain(|&cid| cid != evicted_id);
+            group.active_refs > 0 && (!group.pinned_children.is_empty() || group.holds_partial_ref)
+        });
     }
 
     /// Decrement `ref_count` on full-block nodes in `[start_block, end_block)`
@@ -1077,9 +1129,24 @@ impl RadixTreeInner {
         noncausal_spans: &[crate::prefix_cache::NonCausalSpan],
         cache_salt: u64,
     ) -> Vec<u32> {
+        if block_size == 0 {
+            return Vec::new();
+        }
+        let matched = matched_tokens.min(tokens.len());
+        let matched_full_blocks = matched / block_size;
+        let matched_full_tokens = matched_full_blocks * block_size;
+        let matched_has_subblock = matched > matched_full_tokens;
+
         let num_full_blocks = tokens.len() / block_size;
         let num_blocks = num_full_blocks.min(block_table.len());
         if num_blocks == 0 {
+            if matched_has_subblock
+                && matched_full_blocks == 0
+                && tokens.len() > matched
+                && let Some(start_root) = self.root_for_salt(cache_salt)
+            {
+                self.release_subblock_pin(start_root, &tokens[..matched]);
+            }
             return Vec::new();
         }
         let access = self.next_access();
@@ -1100,7 +1167,13 @@ impl RadixTreeInner {
             let chunk = &tokens[i * block_size..(i + 1) * block_size];
             let ctx_hash = context_hash_combine(parent_ctx_hash, chunk);
             let token_start = i * block_size;
-            let is_seq_owned = token_start >= matched_tokens;
+            if matched_has_subblock && i == matched_full_blocks {
+                // This sequence grew a sub-block match into a full block; release
+                // its prior sub-block pin now because its eventual `release` will
+                // walk full blocks and will not release `(current, old_suffix)`.
+                self.release_subblock_pin(current, &tokens[matched_full_tokens..matched]);
+            }
+            let is_seq_owned = token_start >= matched_full_tokens;
             let min_commit =
                 required_commit_blocks_for_spans(i, block_size, num_blocks, noncausal_spans);
             let has_noncausal = block_overlaps_noncausal_span(i, block_size, noncausal_spans);
@@ -1158,7 +1231,10 @@ impl RadixTreeInner {
                 parent_ctx_hash = ctx_hash;
                 current = child;
             } else {
-                if let Some((_, old_block, old_disk)) = self.nodes[current].partial_suffix.take() {
+                let prior_partial = self.nodes[current].partial_suffix.take();
+                let prior_partial_phys = prior_partial.as_ref().map(|p| p.1);
+                let prior_partial_disk = prior_partial.as_ref().map(|p| p.2);
+                if let Some((_, old_block, old_disk)) = prior_partial {
                     let disp_phys = (old_block != block_table[i]).then_some(old_block);
                     let disp_disk =
                         (old_disk != u32::MAX && old_disk != disk_id).then_some(old_disk);
@@ -1191,13 +1267,19 @@ impl RadixTreeInner {
                 self.nodes[current]
                     .children
                     .insert(chunk.to_vec(), child_id);
-                self.newly_adopted_phys.push(block_table[i]);
-                if hss_active && disk_id != u32::MAX {
+                if prior_partial_phys != Some(block_table[i]) {
+                    self.newly_adopted_phys.push(block_table[i]);
+                }
+                if hss_active && disk_id != u32::MAX && prior_partial_disk != Some(disk_id) {
                     newly_acquired.push(disk_id);
                 }
                 parent_ctx_hash = ctx_hash;
                 current = child_id;
             }
+        }
+
+        if matched_has_subblock && num_blocks == matched_full_blocks && tokens.len() > matched {
+            self.release_subblock_pin(current, &tokens[matched_full_tokens..matched]);
         }
 
         let remainder = tokens.len() % block_size;
@@ -1367,10 +1449,12 @@ impl RadixTreeInner {
                             self.salt_roots.remove(&salt);
                             self.nodes[parent_id].context_hash = 0;
                             self.nodes[parent_id].qsa_populated = false;
+                            self.scrub_node_from_subblock_pins(parent_id);
                             self.free_nodes.push(parent_id);
                         }
                     }
 
+                    self.scrub_node_from_subblock_pins(node_id);
                     self.nodes[node_id].block_idx = u32::MAX;
                     self.nodes[node_id].disk_block_id = u32::MAX;
                     self.nodes[node_id].children.clear();

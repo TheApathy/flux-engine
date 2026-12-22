@@ -144,6 +144,8 @@ pub(crate) struct TestModel {
     pub(crate) batched_prefill_supported: AtomicBool,
     /// Number of `prefill_batch_chunk` calls observed.
     pub(crate) prefill_batch_calls: AtomicUsize,
+    /// `num_free_blocks()` return value (default `0`, matching the trait default).
+    pub(crate) free_blocks: AtomicUsize,
 }
 
 impl TestModel {
@@ -200,6 +202,7 @@ impl TestModel {
             mixed_forward_supported: AtomicBool::new(true),
             batched_prefill_supported: AtomicBool::new(true),
             prefill_batch_calls: AtomicUsize::new(0),
+            free_blocks: AtomicUsize::new(0),
         }
     }
 
@@ -381,6 +384,9 @@ impl Model for TestModel {
     }
     fn vocab_size(&self) -> usize {
         self.host_logits.lock().unwrap().len()
+    }
+    fn num_free_blocks(&self) -> usize {
+        self.free_blocks.load(Ordering::Relaxed)
     }
     fn bind_gpu_to_thread(&self) -> Result<()> {
         Ok(())

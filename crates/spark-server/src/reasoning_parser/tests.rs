@@ -237,3 +237,41 @@ fn format_from_str() {
     );
     assert!(ReasoningFormat::from_str("nonsense").is_err());
 }
+
+#[test]
+fn prompt_opens_think_is_false_only_for_gemma4_and_mistral() {
+    assert!(parser(ReasoningFormat::Qwen).prompt_opens_think());
+    assert!(parser(ReasoningFormat::DeepSeekR1).prompt_opens_think());
+    assert!(parser(ReasoningFormat::MiniMax).prompt_opens_think());
+    assert!(parser(ReasoningFormat::MuseGlimmer).prompt_opens_think());
+    assert!(!parser(ReasoningFormat::Gemma4).prompt_opens_think());
+    assert!(!parser(ReasoningFormat::Mistral).prompt_opens_think());
+}
+
+#[test]
+fn strip_reasoning_prefix_removes_gemma4_thought_label_and_mistral_open_tag() {
+    let gemma4 = parser(ReasoningFormat::Gemma4);
+    assert_eq!(gemma4.strip_reasoning_prefix("thought\nstep 1"), "step 1");
+    assert_eq!(gemma4.strip_reasoning_prefix("thought\r\nstep 1"), "step 1");
+    assert_eq!(
+        gemma4.strip_reasoning_prefix("<|channel>thought\nstep 1"),
+        "step 1"
+    );
+    assert_eq!(gemma4.strip_reasoning_prefix("thought"), "");
+    assert_eq!(gemma4.strip_reasoning_prefix("thought\n"), "");
+    assert_eq!(gemma4.strip_reasoning_prefix("<|channel>thought"), "");
+    assert_eq!(
+        gemma4.strip_reasoning_prefix("thoughtful analysis"),
+        "thoughtful analysis"
+    );
+
+    let mistral = parser(ReasoningFormat::Mistral);
+    assert_eq!(mistral.strip_reasoning_prefix("[THINK]step 1"), "step 1");
+    assert_eq!(mistral.strip_reasoning_prefix("step 1"), "step 1");
+
+    let qwen = parser(ReasoningFormat::Qwen);
+    assert_eq!(
+        qwen.strip_reasoning_prefix("thought\nstep 1"),
+        "thought\nstep 1"
+    );
+}

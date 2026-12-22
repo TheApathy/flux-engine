@@ -63,8 +63,18 @@ impl GroupLayout {
         elem_bytes: u32,
         fs_block_size: u64,
     ) -> Self {
-        let raw = (block_size as u64) * (head_dim as u64) * (elem_bytes as u64);
-        let group_stride = raw.div_ceil(fs_block_size) * fs_block_size;
+        assert!(
+            fs_block_size > 0,
+            "GroupLayout::new: fs_block_size must be > 0"
+        );
+        let raw = u64::from(block_size)
+            .checked_mul(u64::from(head_dim))
+            .and_then(|v| v.checked_mul(u64::from(elem_bytes)))
+            .expect("GroupLayout::new: raw group byte size overflowed u64");
+        let group_stride = raw
+            .div_ceil(fs_block_size)
+            .checked_mul(fs_block_size)
+            .expect("GroupLayout::new: aligned group_stride overflowed u64");
         Self {
             num_layers,
             num_blocks,
@@ -76,17 +86,20 @@ impl GroupLayout {
 
     /// Bytes occupied by one full layer in its file (K + V across all blocks).
     pub fn bytes_per_layer(&self) -> u64 {
-        2 * (self.num_blocks as u64) * (self.num_kv_heads as u64) * self.group_stride
+        2u64.checked_mul(u64::from(self.num_blocks))
+            .and_then(|v| v.checked_mul(u64::from(self.num_kv_heads)))
+            .and_then(|v| v.checked_mul(self.group_stride))
+            .expect("GroupLayout::bytes_per_layer overflowed u64")
     }
 
     /// Total bytes occupied across all layer files (`num_layers × bytes_per_layer`),
     /// returning `None` on `u64` overflow.
     pub fn checked_total_bytes(&self) -> Option<u64> {
         let per_layer = 2u64
-            .checked_mul(self.num_blocks as u64)?
-            .checked_mul(self.num_kv_heads as u64)?
+            .checked_mul(u64::from(self.num_blocks))?
+            .checked_mul(u64::from(self.num_kv_heads))?
             .checked_mul(self.group_stride)?;
-        (self.num_layers as u64).checked_mul(per_layer)
+        u64::from(self.num_layers).checked_mul(per_layer)
     }
 
     /// Total bytes occupied across all layer files (`num_layers × bytes_per_layer`).
@@ -97,24 +110,48 @@ impl GroupLayout {
 
     /// File offset for `key` within its layer's file.
     pub fn file_offset(&self, key: GroupKey) -> u64 {
-        debug_assert!(key.block < self.num_blocks);
-        debug_assert!(key.kv_head < self.num_kv_heads);
-        let kv_stride = (self.num_kv_heads as u64) * self.group_stride;
-        (key.block as u64) * (2 * kv_stride)
-            + (key.kv_kind as u64) * kv_stride
-            + (key.kv_head as u64) * self.group_stride
+        assert!(
+            key.block < self.num_blocks,
+            "GroupLayout::file_offset: block {} >= num_blocks {}",
+            key.block,
+            self.num_blocks
+        );
+        assert!(
+            key.kv_head < self.num_kv_heads,
+            "GroupLayout::file_offset: kv_head {} >= num_kv_heads {}",
+            key.kv_head,
+            self.num_kv_heads
+        );
+        let kv_stride = u64::from(self.num_kv_heads)
+            .checked_mul(self.group_stride)
+            .expect("GroupLayout::file_offset: kv_stride overflowed u64");
+        let block_stride = 2u64
+            .checked_mul(kv_stride)
+            .expect("GroupLayout::file_offset: block_stride overflowed u64");
+        u64::from(key.block)
+            .checked_mul(block_stride)
+            .and_then(|off| off.checked_add((key.kv_kind as u64).checked_mul(kv_stride)?))
+            .and_then(|off| off.checked_add(u64::from(key.kv_head).checked_mul(self.group_stride)?))
+            .expect("GroupLayout::file_offset overflowed u64")
     }
 
     /// Dense `GroupId` for `key`.
     pub fn group_id(&self, key: GroupKey) -> GroupId {
-        let per_layer = 2 * (self.num_blocks as u64) * (self.num_kv_heads as u64);
-        let per_block = 2 * (self.num_kv_heads as u64);
-        GroupId(
-            (key.layer as u64) * per_layer
-                + (key.block as u64) * per_block
-                + (key.kv_kind as u64) * (self.num_kv_heads as u64)
-                + (key.kv_head as u64),
-        )
+        let per_block = 2u64
+            .checked_mul(u64::from(self.num_kv_heads))
+            .expect("GroupLayout::group_id: per_block overflowed u64");
+        let per_layer = per_block
+            .checked_mul(u64::from(self.num_blocks))
+            .expect("GroupLayout::group_id: per_layer overflowed u64");
+        let id = u64::from(key.layer)
+            .checked_mul(per_layer)
+            .and_then(|v| v.checked_add(u64::from(key.block).checked_mul(per_block)?))
+            .and_then(|v| {
+                v.checked_add((key.kv_kind as u64).checked_mul(u64::from(self.num_kv_heads))?)
+            })
+            .and_then(|v| v.checked_add(u64::from(key.kv_head)))
+            .expect("GroupLayout::group_id overflowed u64");
+        GroupId(id)
     }
 
     /// Number of bytes a single group occupies on disk (== group_stride).
@@ -154,5 +191,24 @@ mod tests {
         let l = GroupLayout::new(1, 4, 2, 16, 128, 2, 4096);
         // 4 blocks * 2 kv_heads * 4096 bytes * 2 (K+V) = 65536
         assert_eq!(l.bytes_per_layer(), 65536);
+    }
+
+    #[test]
+    #[should_panic(expected = "fs_block_size must be > 0")]
+    fn rejects_zero_fs_block_size() {
+        let _ = GroupLayout::new(1, 1, 1, 16, 128, 2, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "group_stride overflowed u64")]
+    fn rejects_group_stride_overflow() {
+        // raw = (2^32 - 1)^2 = 2^64 - 2^33 + 1; rounding up to 2^34 reaches 2^64 > u64::MAX.
+        let _ = GroupLayout::new(1, 1, 1, u32::MAX, u32::MAX, 1, 1u64 << 34);
+    }
+
+    #[test]
+    #[should_panic(expected = "raw group byte size overflowed u64")]
+    fn rejects_raw_group_size_overflow() {
+        let _ = GroupLayout::new(1, 1, 1, u32::MAX, u32::MAX, 2, 4096);
     }
 }

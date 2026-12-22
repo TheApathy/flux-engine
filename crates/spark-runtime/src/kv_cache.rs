@@ -327,7 +327,7 @@ impl KvCacheConfig {
                 // 3-bit WHT + Lloyd-Max (8 levels). Packed: 8 values in 3 bytes.
                 let data = (elems / 8)
                     .checked_mul(3)?
-                    .checked_add(((elems % 8) * 3) / 8)?;
+                    .checked_add(((elems % 8) * 3).div_ceil(8))?;
                 let num_groups = elems / NVFP4_GROUP_SIZE;
                 data.checked_add(num_groups)
             }
@@ -491,7 +491,7 @@ impl KvCacheConfig {
     /// Turbo3 data section bytes (3-bit packed: 8 values in 3 bytes).
     pub fn turbo3_data_bytes(&self) -> usize {
         let elems = self.block_size * self.num_kv_heads * self.head_dim;
-        elems * 3 / 8
+        (elems * 3).div_ceil(8)
     }
 
     /// Turbo3 scale section bytes (FP8 per-group, same as turbo4).
@@ -536,6 +536,8 @@ struct LayerPool {
     v_block_stride: usize,
     /// Effective dtype for this layer.
     dtype: KvCacheDtype,
+    /// True when V aliases K storage (e.g. MLA/DSA single-latent pool).
+    v_aliases_k: bool,
     /// Optional Theorem #17 subspace sidecar pools (`None` when `subspace_rank == 0`
     /// or when this boundary layer is `Bf16`).
     subspace: Option<crate::kv_cache_subspace::SubspaceLayerPool>,

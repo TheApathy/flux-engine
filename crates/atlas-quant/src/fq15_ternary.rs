@@ -98,6 +98,7 @@ pub fn fwht_128_inplace(block: &mut [f32; FQ15_BLOCK_K]) {
 }
 
 /// Pack 5 trits `t ∈ {-1, 0, +1}` into a single Base-3 byte `0..=242`.
+/// Out-of-range inputs are clamped to `{-1, 0, +1}`.
 #[inline]
 #[must_use]
 pub const fn pack_5_trits(trits: [i8; 5]) -> u8 {
@@ -105,7 +106,14 @@ pub const fn pack_5_trits(trits: [i8; 5]) -> u8 {
     let mut pow = 1u16;
     let mut i = 0usize;
     while i < 5 {
-        let d = (trits[i] + 1) as u16;
+        let t = if trits[i] < -1 {
+            -1
+        } else if trits[i] > 1 {
+            1
+        } else {
+            trits[i]
+        };
+        let d = (t + 1) as u16;
         acc += d * pow;
         pow *= 3;
         i += 1;
@@ -183,7 +191,9 @@ impl Fq15Base3Tensor {
         if rows == 0 || cols == 0 || !cols.is_multiple_of(FQ15_BLOCK_K) {
             return Err(Fq15Error::InvalidShape { rows, cols });
         }
-        let expected = rows * cols;
+        let expected = rows
+            .checked_mul(cols)
+            .ok_or(Fq15Error::InvalidShape { rows, cols })?;
         if weights.len() != expected {
             return Err(Fq15Error::LengthMismatch {
                 expected,
@@ -209,24 +219,30 @@ impl Fq15Base3Tensor {
                 blk.copy_from_slice(&row[b * FQ15_BLOCK_K..(b + 1) * FQ15_BLOCK_K]);
                 fwht_128_inplace(&mut blk);
 
-                let mut sq = 0.0f32;
+                let mut sq = 0.0f64;
                 for &v in &blk {
-                    sq += v * v;
+                    let vf = f64::from(v);
+                    sq += vf * vf;
                 }
-                let thr = thresh_mult * (sq / (FQ15_BLOCK_K as f32)).sqrt().max(1e-8);
-                let mut sum_abs = 0.0f32;
+                let thr = f64::from(thresh_mult) * (sq / (FQ15_BLOCK_K as f64)).sqrt().max(1e-8);
+                let mut sum_abs = 0.0f64;
                 let mut cnt = 0u32;
                 for i in 0..FQ15_BLOCK_K {
                     let v = blk[i];
-                    if v.abs() > thr {
+                    let av = f64::from(v).abs();
+                    if av > thr {
                         trits[i] = if v >= 0.0 { 1 } else { -1 };
-                        sum_abs += v.abs();
+                        sum_abs += av;
                         cnt += 1;
                     } else {
                         trits[i] = 0;
                     }
                 }
-                let alpha = if cnt > 0 { sum_abs / (cnt as f32) } else { 0.0 };
+                let alpha = if cnt > 0 {
+                    (sum_abs / f64::from(cnt)) as f32
+                } else {
+                    0.0
+                };
                 row_alphas[b] = alpha;
                 if alpha > max_alpha {
                     max_alpha = alpha;
@@ -345,7 +361,9 @@ impl Fq15Sign1bTensor {
         if rows == 0 || cols == 0 || !cols.is_multiple_of(FQ15_BLOCK_K) {
             return Err(Fq15Error::InvalidShape { rows, cols });
         }
-        let expected = rows * cols;
+        let expected = rows
+            .checked_mul(cols)
+            .ok_or(Fq15Error::InvalidShape { rows, cols })?;
         if weights.len() != expected {
             return Err(Fq15Error::LengthMismatch {
                 expected,
@@ -369,11 +387,11 @@ impl Fq15Sign1bTensor {
                 blk.copy_from_slice(&row[b * FQ15_BLOCK_K..(b + 1) * FQ15_BLOCK_K]);
                 fwht_128_inplace(&mut blk);
 
-                let mut sum_abs = 0.0f32;
+                let mut sum_abs = 0.0f64;
                 for &v in &blk {
-                    sum_abs += v.abs();
+                    sum_abs += f64::from(v).abs();
                 }
-                let alpha = sum_abs / (FQ15_BLOCK_K as f32);
+                let alpha = (sum_abs / (FQ15_BLOCK_K as f64)) as f32;
                 row_alphas[b] = alpha;
                 if alpha > max_alpha {
                     max_alpha = alpha;
@@ -488,31 +506,69 @@ pub fn dsv41_single_spark_budget(
     hidden: usize,
     inter: usize,
 ) -> Result<Fq15BudgetSummary, Fq15Error> {
-    if n_base3 + n_sign1b != total_experts {
+    if n_base3.checked_add(n_sign1b) != Some(total_experts) {
         return Err(Fq15Error::InvalidTierSplit {
             base3: n_base3,
             sign1b: n_sign1b,
             total_experts,
         });
     }
-    let b3_mat = |n: usize, k: usize| -> u64 {
-        let blocks = (k / FQ15_BLOCK_K) as u64;
-        (n as u64) * (blocks * (FQ15_BASE3_BYTES_PER_BLOCK as u64 + 1) + 4)
+    let overflow_err = || Fq15Error::InvalidShape {
+        rows: hidden,
+        cols: inter,
     };
-    let s1_mat = |n: usize, k: usize| -> u64 {
-        let blocks = (k / FQ15_BLOCK_K) as u64;
-        (n as u64) * (blocks * (FQ15_SIGN1B_BYTES_PER_BLOCK as u64 + 1) + 4)
+    let mat_bytes = |n: usize, k: usize, bytes_per_block: usize| -> Result<u64, Fq15Error> {
+        let blocks = u64::try_from(k.div_ceil(FQ15_BLOCK_K)).map_err(|_| overflow_err())?;
+        let per_block = u64::try_from(bytes_per_block)
+            .map_err(|_| overflow_err())?
+            .checked_add(1)
+            .ok_or_else(overflow_err)?;
+        let row_bytes = blocks
+            .checked_mul(per_block)
+            .and_then(|v| v.checked_add(4))
+            .ok_or_else(overflow_err)?;
+        u64::try_from(n)
+            .map_err(|_| overflow_err())?
+            .checked_mul(row_bytes)
+            .ok_or_else(overflow_err)
     };
-    let one_b3 = b3_mat(inter, hidden) * 2 + b3_mat(hidden, inter);
-    let one_s1 = s1_mat(inter, hidden) * 2 + s1_mat(hidden, inter);
-    let per_layer = (n_base3 as u64) * one_b3 + (n_sign1b as u64) * one_s1;
-    let total_bytes = (num_layers as u64) * per_layer;
-    let total_params =
-        (num_layers as u64) * (total_experts as u64) * 3 * (hidden as u64) * (inter as u64);
+    let one_b3 = mat_bytes(inter, hidden, FQ15_BASE3_BYTES_PER_BLOCK)?
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(mat_bytes(hidden, inter, FQ15_BASE3_BYTES_PER_BLOCK).ok()?))
+        .ok_or_else(overflow_err)?;
+    let one_s1 = mat_bytes(inter, hidden, FQ15_SIGN1B_BYTES_PER_BLOCK)?
+        .checked_mul(2)
+        .and_then(|v| v.checked_add(mat_bytes(hidden, inter, FQ15_SIGN1B_BYTES_PER_BLOCK).ok()?))
+        .ok_or_else(overflow_err)?;
+    let b3_layer = u64::try_from(n_base3)
+        .map_err(|_| overflow_err())?
+        .checked_mul(one_b3)
+        .ok_or_else(overflow_err)?;
+    let s1_layer = u64::try_from(n_sign1b)
+        .map_err(|_| overflow_err())?
+        .checked_mul(one_s1)
+        .ok_or_else(overflow_err)?;
+    let per_layer = b3_layer.checked_add(s1_layer).ok_or_else(overflow_err)?;
+    let total_bytes = u64::try_from(num_layers)
+        .map_err(|_| overflow_err())?
+        .checked_mul(per_layer)
+        .ok_or_else(overflow_err)?;
+    let total_params = u64::try_from(num_layers)
+        .map_err(|_| overflow_err())?
+        .checked_mul(u64::try_from(total_experts).map_err(|_| overflow_err())?)
+        .and_then(|v| v.checked_mul(3))
+        .and_then(|v| v.checked_mul(u64::try_from(hidden).ok()?))
+        .and_then(|v| v.checked_mul(u64::try_from(inter).ok()?))
+        .ok_or_else(overflow_err)?;
+    let avg_bpw = if total_params == 0 {
+        0.0
+    } else {
+        (total_bytes as f64 * 8.0) / (total_params as f64)
+    };
     Ok(Fq15BudgetSummary {
         total_bytes,
         total_gib: (total_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
-        avg_bpw: (total_bytes as f64 * 8.0) / (total_params as f64),
+        avg_bpw,
     })
 }
 
@@ -619,5 +675,32 @@ mod tests {
             "avg_bpw = {:.4}",
             b.avg_bpw
         );
+    }
+
+    #[test]
+    fn pack_5_trits_clamps_out_of_range_and_large_weights_and_budget_overflow_safe() {
+        assert_eq!(
+            pack_5_trits([i8::MIN, -5, 0, 5, i8::MAX]),
+            pack_5_trits([-1, -1, 0, 1, 1])
+        );
+        assert!(pack_5_trits([i8::MAX; 5]) <= 242);
+
+        // Large finite weights (1e20)^2 = 1e40 overflows f32 sq; f64 accumulation preserves non-zero trits.
+        let big = vec![1.0e20_f32; 128];
+        let enc = Fq15Base3Tensor::encode(&big, 1, 128, 0.7).unwrap();
+        assert!(enc.row_scales[0] > 0.0 && enc.row_scales[0].is_finite());
+        assert_ne!(enc.block_scales[0], 0);
+
+        // Tier count add overflow must fail cleanly instead of panicking/wrapping.
+        assert!(dsv41_single_spark_budget(1, 0, usize::MAX, 1, 128, 128).is_err());
+
+        // Zero params must produce avg_bpw == 0.0 (not NaN).
+        let zero_b = dsv41_single_spark_budget(0, 0, 0, 0, 128, 128).unwrap();
+        assert_eq!(zero_b.total_bytes, 0);
+        assert_eq!(zero_b.avg_bpw, 0.0);
+
+        // Non-multiple-of-128 dimensions use div_ceil(128) (nonzero blocks).
+        let odd_b = dsv41_single_spark_budget(1, 1, 1, 0, 64, 64).unwrap();
+        assert!(odd_b.total_bytes > 0);
     }
 }

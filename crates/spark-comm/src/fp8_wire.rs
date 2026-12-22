@@ -73,7 +73,7 @@ impl Fp8WirePacketLayout {
         if self.total_wire_bytes == 0 {
             1.0
         } else {
-            (self.elem_count * 2) as f64 / self.total_wire_bytes as f64
+            (self.elem_count as f64 * 2.0) / self.total_wire_bytes as f64
         }
     }
 }
@@ -199,7 +199,13 @@ pub fn decode_e4m3(bits: u8) -> f32 {
 
 /// Quantize a slice of `f32` activations into the canonical FP8 E4M3 wire packet.
 pub fn quantize_f32_to_wire_packet(src: &[f32]) -> Result<(Fp8WirePacketLayout, Vec<u8>)> {
-    let layout = Fp8WirePacketLayout::for_bf16_bytes(src.len() * 2)?;
+    let bf16_bytes = src.len().checked_mul(2).ok_or_else(|| {
+        anyhow::anyhow!(
+            "fp8_wire: src length {} overflows BF16 byte count",
+            src.len()
+        )
+    })?;
+    let layout = Fp8WirePacketLayout::for_bf16_bytes(bf16_bytes)?;
     let mut packet = vec![0u8; layout.total_wire_bytes];
     for blk in 0..layout.num_blocks {
         let start = blk * FP8_WIRE_BLOCK_ELEMS;
@@ -207,14 +213,39 @@ pub fn quantize_f32_to_wire_packet(src: &[f32]) -> Result<(Fp8WirePacketLayout, 
         let amax = src[start..end]
             .iter()
             .copied()
+            .filter(|v| v.is_finite())
             .map(f32::abs)
             .fold(0.0f32, f32::max);
-        let scale = if amax > 0.0 { amax / FP8_E4M3_MAX } else { 1.0 };
-        let inv_scale = if amax > 0.0 { FP8_E4M3_MAX / amax } else { 0.0 };
+        let raw_scale = if amax > 0.0 {
+            (f64::from(amax) / f64::from(FP8_E4M3_MAX)) as f32
+        } else {
+            1.0
+        };
+        let scale = if raw_scale > 0.0 && raw_scale.is_finite() {
+            raw_scale
+        } else {
+            1.0
+        };
+        let inv_scale = 1.0_f64 / f64::from(scale);
         let s_off = blk * 4;
         packet[s_off..s_off + 4].copy_from_slice(&scale.to_le_bytes());
         for (i, &val) in src[start..end].iter().enumerate() {
-            packet[layout.payload_offset + start + i] = encode_e4m3(val * inv_scale);
+            let scaled = if val.is_finite() {
+                if raw_scale > 0.0 && raw_scale.is_finite() {
+                    (f64::from(val) * inv_scale) as f32
+                } else {
+                    0.0
+                }
+            } else if val.is_infinite() {
+                if val.is_sign_negative() {
+                    -FP8_E4M3_MAX
+                } else {
+                    FP8_E4M3_MAX
+                }
+            } else {
+                0.0
+            };
+            packet[layout.payload_offset + start + i] = encode_e4m3(scaled);
         }
     }
     Ok((layout, packet))
@@ -237,6 +268,32 @@ pub fn dequantize_add_wire_packet(
         "fp8_wire: packet length {} < expected {}",
         packet.len(),
         layout.total_wire_bytes
+    );
+    let required_blocks = layout.elem_count.div_ceil(FP8_WIRE_BLOCK_ELEMS);
+    anyhow::ensure!(
+        layout.num_blocks >= required_blocks,
+        "fp8_wire: layout.num_blocks {} < required {}",
+        layout.num_blocks,
+        required_blocks
+    );
+    let scale_table_bytes = layout
+        .num_blocks
+        .checked_mul(std::mem::size_of::<f32>())
+        .ok_or_else(|| anyhow::anyhow!("fp8_wire: scale table byte size overflow"))?;
+    anyhow::ensure!(
+        scale_table_bytes <= layout.payload_offset && scale_table_bytes <= packet.len(),
+        "fp8_wire: scale table ({scale_table_bytes} B) exceeds payload_offset ({}) or packet len ({})",
+        layout.payload_offset,
+        packet.len()
+    );
+    let payload_end = layout
+        .payload_offset
+        .checked_add(layout.elem_count)
+        .ok_or_else(|| anyhow::anyhow!("fp8_wire: payload_offset + elem_count overflow"))?;
+    anyhow::ensure!(
+        payload_end <= packet.len(),
+        "fp8_wire: payload end ({payload_end}) exceeds packet len ({})",
+        packet.len()
     );
     for (idx, acc) in dst.iter_mut().enumerate() {
         let blk = idx / FP8_WIRE_BLOCK_ELEMS;
@@ -426,5 +483,65 @@ mod tests {
             rel_l2 < 0.02,
             "FP8 E4M3 3-rank wire AllReduce relative L2 error too high: {rel_l2}"
         );
+    }
+
+    #[test]
+    fn tiny_normal_activations_not_wiped_and_nonfinite_isolated() {
+        // Normal f32/bf16 values < 1.32e-36 must NOT be wiped to zero.
+        let small = [1.0e-36_f32; FP8_WIRE_BLOCK_ELEMS];
+        let (layout, pkt) = quantize_f32_to_wire_packet(&small).unwrap();
+        let mut dst = vec![0.0f32; small.len()];
+        dequantize_add_wire_packet(&mut dst, &pkt, layout).unwrap();
+        assert_eq!(dst.iter().filter(|&&v| v > 0.0).count(), small.len());
+        for &v in &dst {
+            assert!((v - 1.0e-36).abs() < 1.0e-37, "got {v:e}");
+        }
+
+        // Single +Inf or NaN must NOT poison the remaining 127 elements to NaN.
+        let mut with_inf = [1.0f32; FP8_WIRE_BLOCK_ELEMS];
+        with_inf[0] = f32::INFINITY;
+        with_inf[1] = f32::NEG_INFINITY;
+        with_inf[2] = f32::NAN;
+        let (layout2, pkt2) = quantize_f32_to_wire_packet(&with_inf).unwrap();
+        let mut dst2 = vec![0.0f32; with_inf.len()];
+        dequantize_add_wire_packet(&mut dst2, &pkt2, layout2).unwrap();
+        assert!(dst2.iter().all(|v| v.is_finite()), "no NaNs/Infs allowed");
+        assert_eq!(dst2[2], 0.0);
+        for &v in &dst2[3..] {
+            assert!((v - 1.0).abs() < 1e-2, "finite sibling corrupted: {v}");
+        }
+    }
+
+    #[test]
+    fn dequantize_add_rejects_unvalidated_malformed_layout() {
+        let mut dst = [0.0f32; 1];
+        let packet = [0u8; 4];
+
+        // payload_offset + elem_count exceeds packet len.
+        let bad_off = Fp8WirePacketLayout {
+            elem_count: 1,
+            num_blocks: 1,
+            payload_offset: 4,
+            total_wire_bytes: 4,
+        };
+        assert!(dequantize_add_wire_packet(&mut dst, &packet, bad_off).is_err());
+
+        // payload_offset + elem_count overflows usize.
+        let overflow_off = Fp8WirePacketLayout {
+            elem_count: 1,
+            num_blocks: 1,
+            payload_offset: usize::MAX,
+            total_wire_bytes: 0,
+        };
+        assert!(dequantize_add_wire_packet(&mut dst, &packet, overflow_off).is_err());
+
+        // scale table overlaps payload_offset / exceeds packet.
+        let bad_blocks = Fp8WirePacketLayout {
+            elem_count: 1,
+            num_blocks: 0,
+            payload_offset: 0,
+            total_wire_bytes: 1,
+        };
+        assert!(dequantize_add_wire_packet(&mut dst, &packet, bad_blocks).is_err());
     }
 }

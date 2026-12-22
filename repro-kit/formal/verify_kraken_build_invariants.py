@@ -322,6 +322,164 @@ def build_k5_explicit_kv_dtype_preservation(
     return premises, [z3.Not(z3.And(prop_explicit, prop_omitted))]
 
 
+def build_k7_xgrammar_object_props_clamp(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K7: Clamping JSON Schema `maxProperties`/`minProperties` in `i64` prevents `i32` wrap OOB."""
+    n = z3.BitVec("n_props", 64)
+    max_props = z3.BitVec("max_props", 64)
+    # Valid JSON Schema non-negative safe integers (up to 2^53 - 1) and realistic object sizes.
+    premises = [
+        z3.UGE(n, z3.BitVecVal(2, 64)),
+        z3.ULE(n, z3.BitVecVal(256, 64)),
+        max_props >= z3.BitVecVal(0, 64),
+        max_props <= z3.BitVecVal((1 << 53) - 1, 64),
+    ]
+
+    # Production fix: clamp in i64 before narrowing to i32, and saturate subtraction at 0.
+    # Mutation bug: raw `max_props as i32` wraps `2^31` to `i32::MIN`, then `- 1` wraps to `i32::MAX`.
+    if mutated:
+        max_cap32 = z3.Extract(31, 0, max_props)
+        kmax_last = z3.If(max_cap32 < z3.Extract(31, 0, n), max_cap32, z3.Extract(31, 0, n))
+        kmax_prev = kmax_last - z3.BitVecVal(1, 32)
+    else:
+        clamped64 = z3.If(max_props < n, max_props, n)
+        max_cap32 = z3.Extract(31, 0, clamped64)
+        kmax_last = max_cap32
+        kmax_prev = z3.If(
+            kmax_last > z3.BitVecVal(0, 32),
+            kmax_last - z3.BitVecVal(1, 32),
+            z3.BitVecVal(0, 32),
+        )
+
+    n32 = z3.Extract(31, 0, n)
+    prop_in_bounds = z3.And(
+        kmax_last >= z3.BitVecVal(0, 32),
+        kmax_last <= n32,
+        kmax_prev >= z3.BitVecVal(0, 32),
+        kmax_prev <= kmax_last,
+    )
+    return premises, [z3.Not(prop_in_bounds)]
+
+
+def build_k8_dflash_narrowed_vocab_promotion(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K8: DFlash2 promotes CLI default `100_000`/`0` to narrowed `config_vocab` when `drafter >= config`."""
+    config_vocab = z3.Int("config_vocab")
+    drafter_vocab = z3.Int("drafter_vocab")
+    requested_vocab = z3.Int("requested_vocab")
+    default_cli = 100_000
+
+    premises = [
+        config_vocab > default_cli,
+        config_vocab <= 300_000,
+        drafter_vocab >= config_vocab,
+        drafter_vocab <= 300_000,
+        requested_vocab >= 0,
+        requested_vocab <= 300_000,
+    ]
+
+    # Production fix: promote `0` or `DEFAULT_CLI_MTP_VOCAB_SIZE` whenever `drafter_vocab >= config_vocab`.
+    # Mutation bug: require strict equality `drafter_vocab == config_vocab` (truncates Qwen4 248077 vs 248320).
+    if mutated:
+        promote = z3.And(
+            drafter_vocab == config_vocab,
+            z3.Or(requested_vocab == 0, requested_vocab == default_cli),
+        )
+    else:
+        promote = z3.And(
+            drafter_vocab >= config_vocab,
+            z3.Or(requested_vocab == 0, requested_vocab == default_cli),
+        )
+    resolved = z3.If(
+        promote,
+        config_vocab,
+        z3.If(requested_vocab < config_vocab, requested_vocab, config_vocab),
+    )
+
+    prop_default_full = z3.Implies(
+        z3.Or(requested_vocab == 0, requested_vocab == default_cli),
+        resolved == config_vocab,
+    )
+    prop_explicit_cap = z3.Implies(
+        z3.And(requested_vocab > 0, requested_vocab != default_cli, requested_vocab <= config_vocab),
+        resolved == requested_vocab,
+    )
+    return premises, [z3.Not(z3.And(prop_default_full, prop_explicit_cap))]
+
+
+def build_k9_scheduler_swapped_no_deadlock(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K9: Scheduler `cv.wait` never parks when `swapped > 0`, preventing permanent client hangs."""
+    active = z3.Int("active")
+    prefilling = z3.Int("prefilling")
+    swapped = z3.Int("swapped")
+    pending = z3.Int("pending")
+    closed = z3.Bool("closed")
+
+    premises = [
+        active >= 0,
+        active <= 64,
+        prefilling >= 0,
+        prefilling <= 64,
+        swapped >= 0,
+        swapped <= 64,
+        pending >= 0,
+        pending <= 64,
+    ]
+
+    # Production fix: only enter `cv.wait` when active == 0 && prefilling == 0 && swapped == 0.
+    # Mutation bug: omit `swapped == 0` -> blocks forever when pending == 0 && swapped > 0.
+    if mutated:
+        enters_cv_wait = z3.And(active == 0, prefilling == 0, pending == 0, z3.Not(closed))
+    else:
+        enters_cv_wait = z3.And(
+            active == 0, prefilling == 0, swapped == 0, pending == 0, z3.Not(closed)
+        )
+
+    prop_no_deadlock = z3.Implies(swapped > 0, z3.Not(enters_cv_wait))
+    prop_idle_sleeps = z3.Implies(
+        z3.And(active == 0, prefilling == 0, swapped == 0, pending == 0, z3.Not(closed)),
+        enters_cv_wait,
+    )
+    return premises, [z3.Not(z3.And(prop_no_deadlock, prop_idle_sleeps))]
+
+
+def build_k10_kv_spill_and_turbo3_bounds(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K10: `KvSpillManager::has_space` never wraps `u64` & `Turbo3` never under-allocates bytes."""
+    used = z3.BitVec("used", 64)
+    est = z3.BitVec("est", 64)
+    max_b = z3.BitVec("max_b", 64)
+    elems = z3.Int("elems")
+
+    premises = [
+        elems >= 1,
+        elems <= 1_000_000,
+    ]
+
+    # Production fix: checked_add on u64 + ceiling `(elems * 3 + 7) / 8` for Turbo3.
+    # Mutation bug: wrapping `used + est <= max_b` + floor `(elems / 8) * 3 + ((elems % 8) * 3) / 8`.
+    used_ext = z3.ZeroExt(1, used)
+    est_ext = z3.ZeroExt(1, est)
+    max_ext = z3.ZeroExt(1, max_b)
+    exact_sum = used_ext + est_ext
+    no_overflow = z3.ULE(exact_sum, z3.BitVecVal((1 << 64) - 1, 65))
+    if mutated:
+        has_space = z3.ULE(used + est, max_b)
+        turbo3_bytes = (elems / 8) * 3 + ((elems % 8) * 3) / 8
+    else:
+        has_space = z3.And(no_overflow, z3.ULE(used + est, max_b))
+        turbo3_bytes = (elems * 3 + 7) / 8
+
+    prop_quota = z3.Implies(has_space, z3.ULE(exact_sum, max_ext))
+    prop_turbo3_fits = turbo3_bytes * 8 >= elems * 3
+    return premises, [z3.Not(z3.And(prop_quota, prop_turbo3_fits))]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -374,6 +532,39 @@ THEOREM_SPECS: tuple[
         ),
         build_k5_explicit_kv_dtype_preservation,
     ),
+    (
+        "K7_XGrammarObjectPropsClampNoOverflow",
+        "forall n in 2..=256, maxProperties in 0..2^53: i64 clamp + saturating_sub(1) prevents i32 wrap OOB panic in xgrammar",
+        ("crates/xgrammar/src/schema/gen_object_props_constrained.rs",),
+        build_k7_xgrammar_object_props_clamp,
+    ),
+    (
+        "K8_DFlashTargetVocabPromotionNarrowed",
+        "forall drafter_vocab >= config_vocab > 100k: CLI default 100k/0 promotes to full narrowed config_vocab while explicit caps are preserved",
+        (
+            "crates/spark-model/src/factory/build.rs",
+            "crates/spark-server/src/main_modules/model_catalog.rs",
+        ),
+        build_k8_dflash_narrowed_vocab_promotion,
+    ),
+    (
+        "K9_SchedulerSwappedWakeAndNoDeadlock",
+        "forall active, prefilling, swapped, pending: scheduler cv.wait never parks while swapped > 0",
+        (
+            "crates/spark-server/src/scheduler/mod_helpers.rs",
+            "crates/spark-server/src/scheduler/mod.rs",
+        ),
+        build_k9_scheduler_swapped_no_deadlock,
+    ),
+    (
+        "K10_KvSpillTurbo3AndDisaggBoundsSafety",
+        "forall u64 used, est, max_b and elems in 1..=1e6: checked_add prevents quota bypass wrap and Turbo3 bytes*8 >= elems*3",
+        (
+            "crates/spark-runtime/src/kv_spill.rs",
+            "crates/spark-runtime/src/kv_cache.rs",
+        ),
+        build_k10_kv_spill_and_turbo3_bounds,
+    ),
 )
 
 SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -382,6 +573,7 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             r"fn effective_kv_ssm_cache_slots_for_pool",
             r"ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP",
+            r"drafter\.vocab_size\s*>=\s*config\.vocab_size",
         ),
     ),
     (
@@ -389,6 +581,13 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             r"fn effective_fq15_uma_headroom_bytes",
             r"floor_override_selected",
+        ),
+    ),
+    (
+        "crates/spark-model/src/weight_loader/deepseek_v41/fq4_arena.rs",
+        (
+            r"fn effective_fq4_uma_headroom_bytes",
+            r"fn resolve_fq4_resident_slots",
         ),
     ),
     (
@@ -403,6 +602,7 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             r"record_profile_set",
             r"ATLAS_MEM_FLOOR_MIB",
+            r"GLM53_BLACKWELL_DEFAULTS",
         ),
     ),
     (
@@ -441,6 +641,52 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "crates/spark-server/src/recipe/builtin/muse-glimmer-1.5-30b-dflash2-local.yaml",
         (r"resident_gb:\s*3[2-9]",),
     ),
+    (
+        "crates/xgrammar/src/schema/gen_object_props_constrained.rs",
+        (
+            r"saturating_sub\(1\)",
+            r"\.min\(i64::from\(n\)\)",
+        ),
+    ),
+    (
+        "crates/spark-runtime/src/kv_spill.rs",
+        (r"checked_add\(estimated_bytes\)",),
+    ),
+    (
+        "crates/spark-runtime/src/kv_cache.rs",
+        (r"\.div_ceil\(8\)",),
+    ),
+    (
+        "crates/spark-runtime/src/radix_tree/inner.rs",
+        (r"struct\s+SubblockPinGroup",),
+    ),
+    (
+        "crates/spark-server/src/main_modules/mem_watch.rs",
+        (
+            r'"/decisions"',
+            r'"/systemone"',
+            r'"/v1/systemone"',
+        ),
+    ),
+    (
+        "crates/spark-server/src/main_modules/middleware.rs",
+        (r"fn\s+is_rate_limited_path",),
+    ),
+    (
+        "crates/spark-server/src/api/model_control.rs",
+        (r"WriteGate",),
+    ),
+    (
+        "crates/spark-server/src/api/disagg.rs",
+        (r"vocab_size",),
+    ),
+)
+
+FORBIDDEN_SOURCE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "crates/spark-server/src/main_modules/serve_phases/build.rs",
+        (r"std::env::set_var",),
+    ),
 )
 
 
@@ -462,6 +708,17 @@ def verify_source_coupling() -> tuple[KrakenTheoremResult, dict[str, str]]:
         for pat in patterns:
             if not re.search(pat, text):
                 missing.append(f"{rel}: missing required guard pattern `{pat}`")
+    for rel, patterns in FORBIDDEN_SOURCE_PATTERNS:
+        path = ROOT / rel
+        if not path.is_file():
+            missing.append(f"{rel}: file missing")
+            continue
+        raw = path.read_bytes()
+        digests[rel] = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8")
+        for pat in patterns:
+            if re.search(pat, text):
+                missing.append(f"{rel}: forbidden pattern `{pat}` present")
     if missing:
         raise AssertionError(
             "K6_SourceCoupledProductionFidelity FAILED (model-to-code drift detected):\n  - "

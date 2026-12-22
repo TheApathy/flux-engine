@@ -50,6 +50,10 @@ pub const FQ4_GENERIC_RESIDENT_EXPERTS_ENV: &str = "ATLAS_FQ4_RESIDENT_EXPERTS";
 /// Legacy DeepSeek-V4.1 alias for [`FQ4_GENERIC_RESIDENT_EXPERTS_ENV`].
 pub const FQ4_RESIDENT_EXPERTS_ENV: &str = "ATLAS_DSV41_FQ4_RESIDENT_EXPERTS";
 
+/// Explicit escape hatch (`=1`) bypassing the UMA budget cap on
+/// `ATLAS_FQ4_RESIDENT_EXPERTS` / `ATLAS_DSV41_FQ4_RESIDENT_EXPERTS`.
+pub const FQ4_FORCE_RESIDENT_EXPERTS_ENV: &str = "ATLAS_FQ4_FORCE_RESIDENT_EXPERTS";
+
 /// Returns `true` when a `manifest.json` format tag denotes a fixed-rate Gosset `E8-16`
 /// (with optional per-expert adaptive `w2-E8-24` residual bitplane) pack.
 #[must_use]
@@ -101,9 +105,80 @@ pub const FQ4_MIN_HEADROOM_GB_ENV: &str = "ATLAS_FQ4_MIN_HEADROOM_GB";
 pub const FQ4_WIDTH_PROFILE_ENV: &str = "ATLAS_FQ4_WIDTH_PROFILE";
 
 const AUTO_PROFILE_FLOOR_MARGIN_MIB: u64 = 1536;
-/// Default host `MemAvailable` floor (`6656 MiB`) used by `AutoFit` when neither
-/// `FLUX_MEM_FLOOR_MIB` nor `ATLAS_MEMAVAILABLE_FLOOR_MIB` is explicitly exported.
-const AUTO_PROFILE_DEFAULT_FLOOR_MIB: u64 = 6656;
+const FQ4_MIB: u64 = 1024 * 1024;
+
+/// Resolve the host `MemAvailable` watch floor (`FLUX_MEM_FLOOR_MIB` / `ATLAS_MEM_FLOOR_MIB`)
+/// in bytes, defaulting to `startup_ledger::DEFAULT_SERVE_WATCH_FLOOR_MIB` (`12,288 MiB`).
+/// Explicit `"0"` or `"off"` disables the watch floor (`0` bytes).
+#[must_use]
+fn resolve_fq4_watch_floor_bytes(mut lookup: impl FnMut(&str) -> Option<String>) -> u64 {
+    for key in ["FLUX_MEM_FLOOR_MIB", "ATLAS_MEM_FLOOR_MIB"] {
+        if let Some(raw) = lookup(key) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("off") || trimmed == "0" {
+                return 0;
+            }
+            if let Ok(mib) = trimmed.parse::<u64>() {
+                return mib.saturating_mul(FQ4_MIB);
+            }
+        }
+    }
+    (spark_runtime::startup_ledger::DEFAULT_SERVE_WATCH_FLOOR_MIB as u64).saturating_mul(FQ4_MIB)
+}
+
+/// Compute the safe UMA headroom floor for `Fq4ExpertArena` (mirroring `fq15_moe.rs`).
+///
+/// Always reserves at least `max(default_headroom, watch_floor, eff_startup_floor) + 1536 MiB`
+/// unless `ATLAS_FQ4_MIN_HEADROOM_GB` is explicitly exported (which still respects the
+/// qualification startup floor unless `ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1` is set).
+#[must_use]
+fn effective_fq4_uma_headroom_bytes(
+    default_headroom_bytes: u64,
+    watch_floor_bytes: u64,
+    startup_floor_bytes: u64,
+    floor_override_selected: bool,
+    explicit_min_headroom_bytes: Option<u64>,
+) -> u64 {
+    let eff_startup_floor = if floor_override_selected {
+        0
+    } else {
+        startup_floor_bytes
+    };
+    let margin_bytes = AUTO_PROFILE_FLOOR_MARGIN_MIB.saturating_mul(FQ4_MIB);
+    if let Some(explicit) = explicit_min_headroom_bytes {
+        return if floor_override_selected {
+            explicit
+        } else {
+            explicit.max(eff_startup_floor.saturating_add(margin_bytes))
+        };
+    }
+    default_headroom_bytes
+        .max(watch_floor_bytes)
+        .max(eff_startup_floor)
+        .saturating_add(margin_bytes)
+}
+
+/// Resolve total resident expert slots per layer, capping `ATLAS_FQ4_RESIDENT_EXPERTS`
+/// against `auto_slots_per_layer` unless `force_bypass` (`ATLAS_FQ4_FORCE_RESIDENT_EXPERTS=1`)
+/// is explicitly set.
+fn resolve_fq4_resident_slots(
+    requested_env_slots: Option<usize>,
+    auto_slots_per_layer: usize,
+    experts_per_layer: usize,
+    force_bypass: bool,
+) -> Result<(usize, bool)> {
+    let Some(requested) = requested_env_slots else {
+        return Ok((auto_slots_per_layer, false));
+    };
+    ensure!(
+        (1..=experts_per_layer).contains(&requested),
+        "{FQ4_GENERIC_RESIDENT_EXPERTS_ENV}/{FQ4_RESIDENT_EXPERTS_ENV}={requested} must be in 1..={experts_per_layer}"
+    );
+    if !force_bypass && requested > auto_slots_per_layer {
+        return Ok((auto_slots_per_layer, true));
+    }
+    Ok((requested, false))
+}
 
 /// Load-time bit-width selection policy for nested `E8-16` + `w2-E8-24` FluxQuant-4 packs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -943,32 +1018,50 @@ impl Fq4ExpertArena {
             .map(|raw| Fq4WidthProfileMode::parse(&raw))
             .unwrap_or(Fq4WidthProfileMode::Full);
 
-        let free_after_meta =
-            gpu.free_memory()
-                .context("Fq4ExpertArena: querying free device memory")? as u64;
-
-        let min_headroom_bytes: u64 = if let Ok(raw_h) = std::env::var(FQ4_MIN_HEADROOM_GB_ENV) {
-            let gb: f64 = raw_h
-                .trim()
-                .parse()
-                .with_context(|| format!("{FQ4_MIN_HEADROOM_GB_ENV}={raw_h:?} invalid float"))?;
-            (gb.max(2.0) * 1e9) as u64
-        } else if width_profile_mode == Fq4WidthProfileMode::AutoFit {
-            let floor_mib = std::env::var("FLUX_MEM_FLOOR_MIB")
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
-                .or_else(|| {
-                    std::env::var("ATLAS_MEMAVAILABLE_FLOOR_MIB")
-                        .ok()
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                })
-                .unwrap_or(AUTO_PROFILE_DEFAULT_FLOOR_MIB);
-            let floor_bytes = floor_mib
-                .saturating_add(AUTO_PROFILE_FLOOR_MARGIN_MIB)
-                .saturating_mul(1024 * 1024);
-            default_headroom_bytes.max(floor_bytes)
+        let free_after_meta: u64 = if gpu.is_unified_memory() {
+            match spark_runtime::startup_ledger::mem_available_bytes() {
+                Some(avail) => avail as u64,
+                None => gpu
+                    .free_memory()
+                    .context("Fq4ExpertArena: querying free device memory")?
+                    as u64,
+            }
         } else {
-            default_headroom_bytes
+            gpu.free_memory()
+                .context("Fq4ExpertArena: querying free device memory")? as u64
+        };
+
+        let explicit_min_headroom_bytes: Option<u64> =
+            if let Ok(raw_h) = std::env::var(FQ4_MIN_HEADROOM_GB_ENV) {
+                let gb: f64 = raw_h.trim().parse().with_context(|| {
+                    format!("{FQ4_MIN_HEADROOM_GB_ENV}={raw_h:?} invalid float")
+                })?;
+                ensure!(
+                    gb.is_finite() && gb >= 0.0,
+                    "{FQ4_MIN_HEADROOM_GB_ENV}={raw_h:?} must be finite and >= 0"
+                );
+                Some((gb.max(2.0) * 1e9) as u64)
+            } else {
+                None
+            };
+
+        let min_headroom_bytes: u64 = if gpu.is_unified_memory() {
+            let watch_floor_bytes = resolve_fq4_watch_floor_bytes(|k| std::env::var(k).ok());
+            let floor_override = spark_runtime::startup_ledger::floor_override_selected();
+            let startup_floor_bytes = if floor_override {
+                0
+            } else {
+                spark_runtime::startup_ledger::memavailable_floor_bytes()? as u64
+            };
+            effective_fq4_uma_headroom_bytes(
+                default_headroom_bytes,
+                watch_floor_bytes,
+                startup_floor_bytes,
+                floor_override,
+                explicit_min_headroom_bytes,
+            )
+        } else {
+            explicit_min_headroom_bytes.unwrap_or(default_headroom_bytes)
         };
 
         let budget_bytes: u64 = if let Ok(raw_gb) = std::env::var(ARENA_BUDGET_GB_ENV) {
@@ -1173,7 +1266,7 @@ impl Fq4ExpertArena {
             e
         };
 
-        let total_slots_per_layer = if let Ok(raw_k) =
+        let requested_env_slots: Option<usize> = if let Ok(raw_k) =
             std::env::var(FQ4_GENERIC_RESIDENT_EXPERTS_ENV)
                 .or_else(|_| std::env::var(FQ4_RESIDENT_EXPERTS_ENV))
         {
@@ -1182,14 +1275,30 @@ impl Fq4ExpertArena {
                     "{FQ4_GENERIC_RESIDENT_EXPERTS_ENV}/{FQ4_RESIDENT_EXPERTS_ENV}={raw_k:?} must be an integer"
                 )
             })?;
-            ensure!(
-                (1..=e).contains(&k),
-                "{FQ4_GENERIC_RESIDENT_EXPERTS_ENV}/{FQ4_RESIDENT_EXPERTS_ENV}={k} must be in 1..={e}"
-            );
-            k
+            Some(k)
         } else {
-            auto_slots_per_layer
+            None
         };
+        let force_bypass = std::env::var(FQ4_FORCE_RESIDENT_EXPERTS_ENV)
+            .ok()
+            .as_deref()
+            == Some("1");
+        let (total_slots_per_layer, capped_by_budget) =
+            resolve_fq4_resident_slots(requested_env_slots, auto_slots_per_layer, e, force_bypass)?;
+        if capped_by_budget {
+            tracing::warn!(
+                requested = requested_env_slots.unwrap_or(total_slots_per_layer),
+                capped = total_slots_per_layer,
+                avail_gib =
+                    format_args!("{:.2}", free_after_meta as f64 / (1024.0 * 1024.0 * 1024.0)),
+                headroom_gib = format_args!(
+                    "{:.2}",
+                    min_headroom_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
+                ),
+                "FQ4_RESIDENT_EXPERTS_CAPPED_TO_UMA_BUDGET: clamped requested resident experts to fit \
+                 UMA headroom floor (set {FQ4_FORCE_RESIDENT_EXPERTS_ENV}=1 only to force bypass)"
+            );
+        }
 
         let (pinned_per_layer, lru_per_layer) = if total_slots_per_layer >= e {
             (e, 0usize)
@@ -1692,5 +1801,94 @@ mod tests {
         assert_eq!(plan.len(), 2);
         assert_eq!((plan[0].0, plan[0].1), (1, 3));
         assert_eq!((plan[1].0, plan[1].1), (1, 2));
+    }
+
+    #[test]
+    fn fq4_uma_headroom_respects_watch_and_startup_floors_with_margin() {
+        let default_h = 4_000_000_000u64;
+        let startup_floor = spark_runtime::startup_ledger::QUALIFICATION_FLOOR_BYTES as u64;
+        assert_eq!(startup_floor, 6_656 * FQ4_MIB);
+
+        // Unconfigured watch floor defaults to 12,288 MiB -> 12,288 + 1,536 = 13,824 MiB.
+        let default_watch = resolve_fq4_watch_floor_bytes(|_| None);
+        assert_eq!(default_watch, 12_288 * FQ4_MIB);
+        assert_eq!(
+            effective_fq4_uma_headroom_bytes(default_h, default_watch, startup_floor, false, None),
+            (12_288 + 1_536) * FQ4_MIB
+        );
+
+        // Watch floor 4,096 MiB without floor override clamps up to startup floor 6,656 + 1,536 = 8,192 MiB.
+        let watch_4g =
+            resolve_fq4_watch_floor_bytes(|k| (k == "FLUX_MEM_FLOOR_MIB").then(|| "4096".into()));
+        assert_eq!(watch_4g, 4_096 * FQ4_MIB);
+        assert_eq!(
+            effective_fq4_uma_headroom_bytes(default_h, watch_4g, startup_floor, false, None),
+            (6_656 + 1_536) * FQ4_MIB
+        );
+
+        // With ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1, 4,096 MiB watch floor yields 4,096 + 1,536 = 5,632 MiB.
+        assert_eq!(
+            effective_fq4_uma_headroom_bytes(default_h, watch_4g, startup_floor, true, None),
+            (4_096 + 1_536) * FQ4_MIB
+        );
+
+        // Watch floor disabled ("0" / "off") falls back to default_headroom + 1,536 MiB under override.
+        assert_eq!(
+            resolve_fq4_watch_floor_bytes(|k| (k == "FLUX_MEM_FLOOR_MIB").then(|| "off".into())),
+            0
+        );
+        assert_eq!(
+            effective_fq4_uma_headroom_bytes(default_h, 0, startup_floor, true, None),
+            default_h + 1_536 * FQ4_MIB
+        );
+
+        // Explicit min headroom honors startup floor unless override is enabled.
+        assert_eq!(
+            effective_fq4_uma_headroom_bytes(
+                default_h,
+                watch_4g,
+                startup_floor,
+                false,
+                Some(4_000_000_000),
+            ),
+            (6_656 + 1_536) * FQ4_MIB
+        );
+        assert_eq!(
+            effective_fq4_uma_headroom_bytes(
+                default_h,
+                watch_4g,
+                startup_floor,
+                true,
+                Some(4_000_000_000),
+            ),
+            4_000_000_000
+        );
+    }
+
+    #[test]
+    fn fq4_resident_experts_env_is_capped_by_budget_unless_force_bypassed() {
+        // Requesting 288 when UMA budget only fits 210 caps to 210.
+        assert_eq!(
+            resolve_fq4_resident_slots(Some(288), 210, 288, false).unwrap(),
+            (210, true)
+        );
+        // Requesting 180 when UMA budget fits 210 keeps 180 uncapped.
+        assert_eq!(
+            resolve_fq4_resident_slots(Some(180), 210, 288, false).unwrap(),
+            (180, false)
+        );
+        // Force bypass honors 288 verbatim.
+        assert_eq!(
+            resolve_fq4_resident_slots(Some(288), 210, 288, true).unwrap(),
+            (288, false)
+        );
+        // Out-of-range values still fail closed.
+        assert!(resolve_fq4_resident_slots(Some(0), 210, 288, false).is_err());
+        assert!(resolve_fq4_resident_slots(Some(289), 210, 288, true).is_err());
+        // Unset env delegates to auto_slots_per_layer.
+        assert_eq!(
+            resolve_fq4_resident_slots(None, 210, 288, false).unwrap(),
+            (210, false)
+        );
     }
 }

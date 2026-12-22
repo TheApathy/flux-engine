@@ -270,7 +270,7 @@ fn lookup_pending_enqueued(req: &InferenceRequest) -> Option<Instant> {
     pending_enqueue_times().lock().get(&key).copied()
 }
 
-fn take_pending_enqueued(req: &InferenceRequest) -> Option<Instant> {
+pub(super) fn take_pending_enqueued(req: &InferenceRequest) -> Option<Instant> {
     let key = pending_enqueue_key(req);
     pending_enqueue_times().lock().remove(&key)
 }

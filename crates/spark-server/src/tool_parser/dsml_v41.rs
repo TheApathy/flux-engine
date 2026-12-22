@@ -28,6 +28,20 @@ impl ToolCallParser for DsmlV41Parser {
         Some(engine.compile_dsml_v41_tool_grammar(tools, use_triggers, stop_after_first))
     }
 
+    fn compile_tool_or_response_format_grammar(
+        &self,
+        engine: &mut GrammarEngine,
+        tools: &[ToolDefinition],
+        stop_after_first: bool,
+        response_format: &crate::api::ResponseFormatConstraint,
+    ) -> Option<Result<CompiledGrammar, GrammarError>> {
+        Some(engine.compile_dsml_v41_tool_or_response_format_grammar(
+            tools,
+            stop_after_first,
+            response_format,
+        ))
+    }
+
     fn has_tool_grammar(&self) -> bool {
         true
     }

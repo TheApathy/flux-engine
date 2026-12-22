@@ -101,12 +101,34 @@ pub struct ChannelCloseState {
 
 /// Sidecar key linking an enqueued [`InferenceRequest`] to its per-request
 /// Muse Glimmer channel-close policy without altering `InferenceRequest`'s layout.
+///
+/// Includes a content hash of `prompt_tokens` plus immutable per-request
+/// parameters alongside buffer/Arc addresses so allocator address reuse after
+/// a dropped request cannot alias unrelated requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RequestCloseKey {
     prompt_ptr: usize,
     prompt_len: usize,
+    prompt_hash: u64,
     session_hash: u64,
+    cache_salt: u64,
+    max_tokens: usize,
+    seed: Option<u64>,
+    thinking_budget: Option<u32>,
+    enable_thinking: bool,
+    require_tool_call: bool,
+    suppress_tool_call: bool,
     cancel_ptr: usize,
+    ledger_ptr: usize,
+}
+
+fn hash_prompt_tokens_fnv1a(tokens: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &tok in tokens {
+        h ^= u64::from(tok);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
 }
 
 fn request_close_key(req: &InferenceRequest) -> RequestCloseKey {
@@ -114,23 +136,61 @@ fn request_close_key(req: &InferenceRequest) -> RequestCloseKey {
         InferenceRequest::Blocking {
             prompt_tokens,
             session_hash,
+            cache_salt,
+            max_tokens,
+            seed,
+            thinking_budget,
+            enable_thinking,
+            require_tool_call,
+            suppress_tool_call,
+            intervention_ledger,
             ..
         } => RequestCloseKey {
             prompt_ptr: prompt_tokens.as_ptr() as usize,
             prompt_len: prompt_tokens.len(),
+            prompt_hash: hash_prompt_tokens_fnv1a(prompt_tokens),
             session_hash: *session_hash,
+            cache_salt: *cache_salt,
+            max_tokens: *max_tokens,
+            seed: *seed,
+            thinking_budget: *thinking_budget,
+            enable_thinking: *enable_thinking,
+            require_tool_call: *require_tool_call,
+            suppress_tool_call: *suppress_tool_call,
             cancel_ptr: 0,
+            ledger_ptr: intervention_ledger
+                .as_ref()
+                .map_or(0, |l| Arc::as_ptr(l) as usize),
         },
         InferenceRequest::Streaming {
             prompt_tokens,
             session_hash,
+            cache_salt,
+            max_tokens,
+            seed,
+            thinking_budget,
+            enable_thinking,
+            require_tool_call,
+            suppress_tool_call,
             cancel_flag,
+            intervention_ledger,
             ..
         } => RequestCloseKey {
             prompt_ptr: prompt_tokens.as_ptr() as usize,
             prompt_len: prompt_tokens.len(),
+            prompt_hash: hash_prompt_tokens_fnv1a(prompt_tokens),
             session_hash: *session_hash,
+            cache_salt: *cache_salt,
+            max_tokens: *max_tokens,
+            seed: *seed,
+            thinking_budget: *thinking_budget,
+            enable_thinking: *enable_thinking,
+            require_tool_call: *require_tool_call,
+            suppress_tool_call: *suppress_tool_call,
             cancel_ptr: Arc::as_ptr(cancel_flag) as usize,
+            ledger_ptr: intervention_ledger
+                .as_ref()
+                .map_or(0, |l| Arc::as_ptr(l) as usize),
         },
     }
 }

@@ -233,11 +233,13 @@ fn native_pairing_resolves_the_legacy_capture_mode_width_and_vocab() {
         assert!(validate_native_qwen4_dflash_width(&drafter, None).is_ok());
     }
     let dflash2 = native_dflash2();
-    for requested in [0u32, 1, 100_000, 248_076, 248_077, 248_078, 248_320] {
+    for requested in [0u32, 1, 65_536, 100_000, 248_076, 248_077, 248_078, 248_320] {
         let resolved = resolve_native_dflash2_proposal_vocab(&dflash2, requested);
-        let legacy_ok = requested == 0 || requested as usize == QWEN38_FLASH_NEXT_SELECTOR_VOCAB;
-        assert_eq!(resolved.is_ok(), legacy_ok, "requested {requested}");
-        if legacy_ok {
+        let expected_ok = requested == 0
+            || requested == super::DEFAULT_CLI_MTP_VOCAB_SIZE
+            || requested as usize == QWEN38_FLASH_NEXT_SELECTOR_VOCAB;
+        assert_eq!(resolved.is_ok(), expected_ok, "requested {requested}");
+        if expected_ok {
             assert_eq!(resolved.unwrap(), QWEN38_FLASH_NEXT_SELECTOR_VOCAB);
         }
     }

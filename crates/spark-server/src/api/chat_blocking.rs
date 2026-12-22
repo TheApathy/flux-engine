@@ -409,10 +409,12 @@ fn decode_response_text(
     enable_thinking: bool,
     intervention_ledger: Option<&crate::openai::SharedInterventionLedger>,
 ) -> (Option<String>, String) {
-    decode_response_token_text(
+    decode_response_token_text_with_parser(
         &response.output_tokens,
         enable_thinking,
         state.think_end_token_id,
+        state.think_start_token_id,
+        state.reasoning_parser.as_deref(),
         response.thinking_output_boundary,
         |tokens| state.tokenizer.decode(tokens).ok(),
         |text, thinking| extract_thinking(text, thinking, state.reasoning_parser.as_deref()),
@@ -425,10 +427,64 @@ fn decode_response_token_text(
     enable_thinking: bool,
     think_end_token: Option<u32>,
     hidden_boundary: Option<usize>,
+    decode: impl FnMut(&[u32]) -> Option<String>,
+    extract: impl FnMut(&str, bool) -> (Option<String>, String),
+    intervention_ledger: Option<&crate::openai::SharedInterventionLedger>,
+) -> (Option<String>, String) {
+    decode_response_token_text_with_parser(
+        output_tokens,
+        enable_thinking,
+        think_end_token,
+        None,
+        None,
+        hidden_boundary,
+        decode,
+        extract,
+        intervention_ledger,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_response_token_text_with_parser(
+    output_tokens: &[u32],
+    enable_thinking: bool,
+    think_end_token: Option<u32>,
+    think_start_token: Option<u32>,
+    reasoning_parser: Option<&dyn crate::reasoning_parser::ReasoningParser>,
+    hidden_boundary: Option<usize>,
     mut decode: impl FnMut(&[u32]) -> Option<String>,
     mut extract: impl FnMut(&str, bool) -> (Option<String>, String),
     intervention_ledger: Option<&crate::openai::SharedInterventionLedger>,
 ) -> (Option<String>, String) {
+    let prompt_opens = reasoning_parser.is_none_or(|p| p.prompt_opens_think());
+    let clean_reasoning_slice = |tokens: &[u32],
+                                 decode: &mut dyn FnMut(&[u32]) -> Option<String>,
+                                 ledger: Option<&crate::openai::SharedInterventionLedger>|
+     -> Option<String> {
+        let trimmed_tokens = if !prompt_opens
+            && let Some(start) = think_start_token
+            && tokens.first() == Some(&start)
+        {
+            &tokens[1..]
+        } else {
+            tokens
+        };
+        if trimmed_tokens.is_empty() {
+            return None;
+        }
+        let decoded = decode(trimmed_tokens)?;
+        let cleaned =
+            reasoning_parser.map_or(decoded.as_str(), |p| p.strip_reasoning_prefix(&decoded));
+        if !cleaned.is_empty() && cleaned.trim().is_empty() {
+            crate::openai::record_shared_intervention(
+                ledger,
+                "reasoning_output_repair",
+                "drop_blank_reasoning",
+            );
+        }
+        (!cleaned.trim().is_empty()).then(|| cleaned.to_string())
+    };
+
     let (thinking_tokens, content_tokens) = split_response_token_phases(
         output_tokens,
         enable_thinking,
@@ -436,25 +492,23 @@ fn decode_response_token_text(
         hidden_boundary,
     );
     if let Some(thinking_tokens) = thinking_tokens {
-        let reasoning = if !thinking_tokens.is_empty() {
-            let decoded = decode(thinking_tokens);
-            if decoded
-                .as_ref()
-                .is_some_and(|text| !text.is_empty() && text.trim().is_empty())
-            {
-                crate::openai::record_shared_intervention(
-                    intervention_ledger,
-                    "reasoning_output_repair",
-                    "drop_blank_reasoning",
-                );
-            }
-            decoded.filter(|s| !s.trim().is_empty())
-        } else {
-            None
-        };
+        let reasoning = clean_reasoning_slice(thinking_tokens, &mut decode, intervention_ledger);
         // Preserve decoded answer whitespace as part of the model output.
         let content = decode(content_tokens).unwrap_or_default();
         return (reasoning, content);
+    }
+
+    if !prompt_opens
+        && enable_thinking
+        && think_end_token.is_some()
+        && think_start_token.is_some_and(|start| output_tokens.first() == Some(&start))
+    {
+        // Model emitted its own reasoning opener (`<|channel>` / `[THINK]`)
+        // and was cut off before the closing delimiter: route all decoded text
+        // to `reasoning_content` (with channel label stripped) rather than
+        // leaking unfinished chain-of-thought into `content`.
+        let reasoning = clean_reasoning_slice(output_tokens, &mut decode, intervention_ledger);
+        return (reasoning, String::new());
     }
 
     let text = decode(output_tokens).unwrap_or_default();
@@ -1699,5 +1753,100 @@ mod muse_glimmer_json_parity_tests {
         assert_eq!(msg.tool_calls.as_ref().map(Vec::len), Some(1));
         assert_eq!(msg.content.as_deref(), Some("```json\n{\"note\":1}\n```"));
         assert_eq!(reason, "tool_calls");
+    }
+}
+
+#[cfg(test)]
+mod non_prompt_opened_reasoning_blocking_tests {
+    use super::decode_response_token_text_with_parser;
+    use crate::reasoning_parser::ReasoningFormat;
+
+    const CHANNEL_OPEN: u32 = 100;
+    const CHANNEL_CLOSE: u32 = 101;
+    const THOUGHT_NL: u32 = 102;
+    const THOUGHT_BARE: u32 = 103;
+    const BODY: u32 = 104;
+    const JSON_ANS: u32 = 105;
+
+    fn decode_mock(tokens: &[u32]) -> Option<String> {
+        let mut out = String::new();
+        for &t in tokens {
+            match t {
+                CHANNEL_OPEN => out.push_str("<|channel>"),
+                CHANNEL_CLOSE => out.push_str("<channel|>"),
+                THOUGHT_NL => out.push_str("thought\n"),
+                THOUGHT_BARE => out.push_str("thought"),
+                BODY => out.push_str("step 1"),
+                JSON_ANS => out.push_str(r#"{"ok":true}"#),
+                _ => panic!("unexpected token {t}"),
+            }
+        }
+        Some(out)
+    }
+
+    #[test]
+    fn gemma4_direct_json_and_thought_channel_decode_cleanly() {
+        let gemma4 = ReasoningFormat::Gemma4.into_parser();
+
+        // 1. Direct JSON answer without `<|channel>`: stays in content, no reasoning.
+        let direct = decode_response_token_text_with_parser(
+            &[JSON_ANS],
+            true,
+            Some(CHANNEL_CLOSE),
+            Some(CHANNEL_OPEN),
+            Some(gemma4.as_ref()),
+            None,
+            decode_mock,
+            |_, _| panic!("unexpected fallback"),
+            None,
+        );
+        assert_eq!(direct, (None, r#"{"ok":true}"#.to_string()));
+
+        // 2. Full `<|channel>thought\nstep 1<channel|>{"ok":true}` strips `"thought\n"`.
+        let with_think = decode_response_token_text_with_parser(
+            &[CHANNEL_OPEN, THOUGHT_NL, BODY, CHANNEL_CLOSE, JSON_ANS],
+            true,
+            Some(CHANNEL_CLOSE),
+            Some(CHANNEL_OPEN),
+            Some(gemma4.as_ref()),
+            None,
+            decode_mock,
+            |_, _| panic!("unexpected fallback"),
+            None,
+        );
+        assert_eq!(
+            with_think,
+            (Some("step 1".to_string()), r#"{"ok":true}"#.to_string())
+        );
+
+        // 3. Empty `<|channel>thought<channel|>{"ok":true}` and `<|channel>thought\n<channel|>{"ok":true}` drop label -> `None`.
+        for label_tok in [THOUGHT_BARE, THOUGHT_NL] {
+            let empty_think = decode_response_token_text_with_parser(
+                &[CHANNEL_OPEN, label_tok, CHANNEL_CLOSE, JSON_ANS],
+                true,
+                Some(CHANNEL_CLOSE),
+                Some(CHANNEL_OPEN),
+                Some(gemma4.as_ref()),
+                None,
+                decode_mock,
+                |_, _| panic!("unexpected fallback"),
+                None,
+            );
+            assert_eq!(empty_think, (None, r#"{"ok":true}"#.to_string()));
+        }
+
+        // 4. Cut off mid-think `<|channel>thought\nstep 1` routes to reasoning, not content.
+        let truncated = decode_response_token_text_with_parser(
+            &[CHANNEL_OPEN, THOUGHT_NL, BODY],
+            true,
+            Some(CHANNEL_CLOSE),
+            Some(CHANNEL_OPEN),
+            Some(gemma4.as_ref()),
+            None,
+            decode_mock,
+            |_, _| panic!("unexpected fallback"),
+            None,
+        );
+        assert_eq!(truncated, (Some("step 1".to_string()), String::new()));
     }
 }

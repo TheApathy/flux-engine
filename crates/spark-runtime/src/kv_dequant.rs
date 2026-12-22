@@ -214,8 +214,14 @@ pub fn dequant_turbo3_block_to_bf16(
 /// saturating to max finite `448.0`), matching `cvt.rn.satfinite.e4m3x2.f32`.
 #[must_use]
 pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
-    if !val.is_finite() || val == 0.0 {
+    if val.is_nan() {
+        return 0x00;
+    }
+    if val == 0.0 {
         return if val.is_sign_negative() { 0x80 } else { 0x00 };
+    }
+    if val.is_infinite() {
+        return if val.is_sign_negative() { 0xFE } else { 0x7E };
     }
     let lut = e4m3_lut();
     let clamped = val.clamp(-448.0, 448.0);
@@ -231,7 +237,7 @@ pub fn f32_to_fp8_e4m3(val: f32) -> u8 {
             continue;
         }
         let err = (cand - clamped).abs();
-        if err < best_err {
+        if err < best_err || (err == best_err && (b & 1) == 0) {
             best_err = err;
             best_byte = b as u8;
         }
@@ -276,15 +282,17 @@ pub fn quantize_turbo2_block_from_bf16(
         for (g, tok_scale) in tok_scales.iter_mut().enumerate() {
             let elem_off = g * NVFP4_GROUP_SIZE;
             let mut vals = [0.0f32; NVFP4_GROUP_SIZE];
-            let mut norm_sq = 0.0f32;
+            let mut norm_sq = 0.0f64;
             let mut amax = 0.0f32;
             for (val_slot, &src_val) in vals
                 .iter_mut()
                 .zip(&tok_src[elem_off..elem_off + NVFP4_GROUP_SIZE])
             {
-                let v = src_val.to_f32();
+                let raw = src_val.to_f32();
+                let v = if raw.is_finite() { raw } else { 0.0 };
                 *val_slot = v;
-                norm_sq += v * v;
+                let vf = f64::from(v);
+                norm_sq += vf * vf;
                 amax = amax.max(v.abs());
             }
             let inv = if amax > 1e-12 { TURBO2_MAX / amax } else { 1.0 };
@@ -297,12 +305,16 @@ pub fn quantize_turbo2_block_from_bf16(
                 recon_sq += c * c;
             }
             let recon_norm = recon_sq.sqrt();
-            let scale = if recon_norm > 1e-10 {
-                norm_sq.sqrt() / recon_norm
+            let raw_scale = if recon_norm > 1e-10 {
+                (norm_sq.sqrt() / f64::from(recon_norm)) as f32
             } else {
                 amax / TURBO2_MAX
-            }
-            .min(448.0);
+            };
+            let scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+                raw_scale.min(448.0)
+            } else {
+                0.0
+            };
             *tok_scale = f32_to_fp8_e4m3(scale);
             let byte_base = elem_off / 4;
             for b in 0..4 {
@@ -824,5 +836,27 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn f32_to_fp8_e4m3_saturates_infinities_and_rounds_ties_to_even() {
+        assert_eq!(f32_to_fp8_e4m3(f32::INFINITY), 0x7E);
+        assert_eq!(f32_to_fp8_e4m3(f32::NEG_INFINITY), 0xFE);
+        assert_eq!(f32_to_fp8_e4m3(f32::NAN), 0x00);
+        // 1.1875 is exact midpoint between 0x39 (1.125, odd) and 0x3A (1.25, even).
+        assert_eq!(f32_to_fp8_e4m3(1.1875), 0x3A);
+        assert_eq!(f32_to_fp8_e4m3(-1.1875), 0xBA);
+        // 1.3125 is exact midpoint between 0x3A (1.25, even) and 0x3B (1.375, odd).
+        assert_eq!(f32_to_fp8_e4m3(1.3125), 0x3A);
+        assert_eq!(f32_to_fp8_e4m3(-1.3125), 0xBA);
+    }
+
+    #[test]
+    fn turbo2_quantize_sanitizes_nonfinite_without_max_scale_448() {
+        let mut src = vec![bf16::ZERO; 16];
+        src[0] = bf16::NAN;
+        let mut raw = vec![0u8; 4 + 1];
+        quantize_turbo2_block_from_bf16(&src, 1, 1, 16, &mut raw);
+        assert_eq!(raw[4], 0x00, "NaN input must not produce scale 448.0");
     }
 }

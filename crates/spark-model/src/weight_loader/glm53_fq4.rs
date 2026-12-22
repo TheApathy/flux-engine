@@ -844,6 +844,18 @@ impl Glm53Fq4LoadedSpine {
         custom_routed: Arc<dyn Glm53CustomRoutedMoe>,
         positions: u32,
     ) -> Result<Glm53Exl3Model> {
+        self.into_model_with_max_batch(gpu, custom_routed, positions, 1)
+    }
+
+    /// Assemble typed `Glm53Exl3TargetWeights` and construct `Glm53Exl3Model::new_fq4_batched`
+    /// with CLI `max_batch_size` (overridden by `ATLAS_GLM53_FQ4_MAX_BATCH` when explicitly set).
+    pub fn into_model_with_max_batch(
+        self,
+        gpu: Arc<dyn GpuBackend>,
+        custom_routed: Arc<dyn Glm53CustomRoutedMoe>,
+        positions: u32,
+        max_batch_size: usize,
+    ) -> Result<Glm53Exl3Model> {
         let take_n = |name: &str| -> Result<Glm53Exl3NativeTensor> {
             self.native_store
                 .get(name)
@@ -964,13 +976,21 @@ impl Glm53Fq4LoadedSpine {
             lm_head,
             layers,
         };
-        let max_batch = std::env::var("ATLAS_GLM53_FQ4_MAX_BATCH")
-            .ok()
-            .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(1)
-            .clamp(1, 8);
+        let env_max_batch = std::env::var("ATLAS_GLM53_FQ4_MAX_BATCH").ok();
+        let max_batch = resolve_fq4_max_batch(max_batch_size, env_max_batch.as_deref());
         Glm53Exl3Model::new_fq4_batched(gpu, self.native_store, weights, positions, max_batch)
     }
+}
+
+/// Resolve the GLM-5.3 FQ4 batch capacity in `1..=8`: explicit operator
+/// `ATLAS_GLM53_FQ4_MAX_BATCH` overrides CLI `--max-batch-size`; otherwise
+/// the CLI `max_batch_size` is used directly (clamped to `1..=8`).
+#[must_use]
+fn resolve_fq4_max_batch(cli_max_batch: usize, env_override: Option<&str>) -> u32 {
+    env_override
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or_else(|| u32::try_from(cli_max_batch).unwrap_or(u32::MAX))
+        .clamp(1, 8)
 }
 
 #[derive(Clone, Copy)]
@@ -2682,10 +2702,11 @@ impl Glm53CustomRoutedMoe for DelayedGlm53Fq4RoutedMoe {
 /// backed by the Hadamard-Gauge `NVFP4` + lossless BF16/F32 spine, optional `DFlash-2` drafter,
 /// and Matrix-Gauge `DFloat4` `Fq4ExpertArena` (loaded last so `Fq4ExpertArena` sees exact
 /// post-init UMA availability).
-pub fn build_glm53_fq4_concrete_with_dflash2(
+pub fn build_glm53_fq4_concrete_with_dflash2_and_batch(
     model_dir: &Path,
     gpu: Arc<dyn GpuBackend>,
     max_seq_len: usize,
+    max_batch_size: usize,
     dflash2_root: Option<&Path>,
 ) -> Result<Glm53Exl3Model> {
     let positions = u32::try_from(max_seq_len).context("GLM-5.3 max_seq_len exceeds u32")?;
@@ -2701,7 +2722,12 @@ pub fn build_glm53_fq4_concrete_with_dflash2(
     };
     let routed_scratch = Glm53Fq4RoutedMoeScratch::new_with_eora_mode(gpu.clone(), eora_mode)?;
     let delayed_routed = Arc::new(DelayedGlm53Fq4RoutedMoe::new());
-    let model = spine.into_model(gpu.clone(), delayed_routed.clone(), positions)?;
+    let model = spine.into_model_with_max_batch(
+        gpu.clone(),
+        delayed_routed.clone(),
+        positions,
+        max_batch_size,
+    )?;
     if let Some(root) = dflash2_root {
         model
             .install_dflash2(root)
@@ -2725,6 +2751,17 @@ pub fn build_glm53_fq4_concrete_with_dflash2(
     Ok(model)
 }
 
+/// Build a full 45-layer `GLM-5.3-Flash` (`320B`, `288/288` experts = `0%` pruning) model
+/// with default `max_batch_size = 1` (overridable via `ATLAS_GLM53_FQ4_MAX_BATCH`).
+pub fn build_glm53_fq4_concrete_with_dflash2(
+    model_dir: &Path,
+    gpu: Arc<dyn GpuBackend>,
+    max_seq_len: usize,
+    dflash2_root: Option<&Path>,
+) -> Result<Glm53Exl3Model> {
+    build_glm53_fq4_concrete_with_dflash2_and_batch(model_dir, gpu, max_seq_len, 1, dflash2_root)
+}
+
 /// Build a full 45-layer `GLM-5.3-Flash` (`320B`, `288/288` experts = `0%` pruning) target-only model.
 pub fn build_glm53_fq4_concrete(
     model_dir: &Path,
@@ -2739,12 +2776,14 @@ pub fn build_glm53_fq4_model_with_dflash2(
     model_dir: &Path,
     gpu: Arc<dyn GpuBackend>,
     max_seq_len: usize,
+    max_batch_size: usize,
     dflash2_root: Option<&Path>,
 ) -> Result<Box<dyn Model>> {
-    Ok(Box::new(build_glm53_fq4_concrete_with_dflash2(
+    Ok(Box::new(build_glm53_fq4_concrete_with_dflash2_and_batch(
         model_dir,
         gpu,
         max_seq_len,
+        max_batch_size,
         dflash2_root,
     )?))
 }
@@ -2755,5 +2794,23 @@ pub fn build_glm53_fq4_model(
     gpu: Arc<dyn GpuBackend>,
     max_seq_len: usize,
 ) -> Result<Box<dyn Model>> {
-    build_glm53_fq4_model_with_dflash2(model_dir, gpu, max_seq_len, None)
+    build_glm53_fq4_model_with_dflash2(model_dir, gpu, max_seq_len, 1, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_fq4_max_batch;
+
+    #[test]
+    fn fq4_max_batch_uses_cli_default_and_honors_explicit_env_override() {
+        assert_eq!(resolve_fq4_max_batch(1, None), 1);
+        assert_eq!(resolve_fq4_max_batch(4, None), 4);
+        assert_eq!(resolve_fq4_max_batch(8, None), 8);
+        assert_eq!(resolve_fq4_max_batch(0, None), 1);
+        assert_eq!(resolve_fq4_max_batch(32, None), 8);
+        assert_eq!(resolve_fq4_max_batch(1, Some("6")), 6);
+        assert_eq!(resolve_fq4_max_batch(8, Some("2")), 2);
+        assert_eq!(resolve_fq4_max_batch(4, Some("invalid")), 4);
+        assert_eq!(resolve_fq4_max_batch(4, Some("99")), 8);
+    }
 }

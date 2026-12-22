@@ -185,15 +185,23 @@ pub(super) fn cmp_desc(a: &(u32, f32), b: &(u32, f32), canonical: bool) -> Order
 }
 
 /// The device kernel's 64-bit selection key for one raw logit, or `None` when
-/// the raw value is not finite (the host sampler drops it). Larger is better.
-/// High half: an order-preserving map of `v / temperature` with -0 folded
-/// onto +0 (the host compares them equal). Low half: `!id`, so a lower id
-/// wins an equal value.
+/// the raw value is not finite or `temperature` is negative or non-finite.
+/// Larger is better. High half: an order-preserving map of `v / temperature`
+/// (or raw `v` when `temperature == 0.0` for exact greedy decode) with -0
+/// folded onto +0 (the host compares them equal). Low half: `!id`, so a lower
+/// id wins an equal value.
 pub fn selection_key(id: u32, raw: f32, temperature: f32) -> Option<u64> {
-    if !raw.is_finite() {
+    if !raw.is_finite() || !temperature.is_finite() || temperature < 0.0 {
         return None;
     }
-    let key = raw / temperature + 0.0;
+    let key = if temperature == 0.0 {
+        raw + 0.0
+    } else {
+        raw / temperature + 0.0
+    };
+    if key.is_nan() {
+        return None;
+    }
     let bits = key.to_bits();
     let ord = if bits & 0x8000_0000 != 0 {
         !bits
@@ -1001,5 +1009,20 @@ mod sparse_fast_path_tests {
             resolve_device_topk_mode(Some("auto"), 48),
             DeviceTopkMode::Auto
         );
+    }
+
+    #[test]
+    fn selection_key_guards_zero_negative_and_nonfinite_temperature() {
+        use super::selection_key;
+        // Greedy (temperature == 0.0) ranks raw logits directly without 0/0 NaN or +Inf collapse.
+        assert!(selection_key(5, 2.0, 0.0).unwrap() > selection_key(1, 1.0, 0.0).unwrap());
+        assert!(selection_key(1, 0.0, 0.0).unwrap() > selection_key(0, -1.0, 0.0).unwrap());
+        assert!(selection_key(2, 0.0, 0.0).unwrap() > selection_key(7, -0.0, 0.0).unwrap());
+
+        // Negative or non-finite temperatures must return None.
+        assert_eq!(selection_key(0, 1.0, -1.0), None);
+        assert_eq!(selection_key(0, 1.0, f32::NAN), None);
+        assert_eq!(selection_key(0, 1.0, f32::INFINITY), None);
+        assert_eq!(selection_key(0, 1.0, f32::NEG_INFINITY), None);
     }
 }

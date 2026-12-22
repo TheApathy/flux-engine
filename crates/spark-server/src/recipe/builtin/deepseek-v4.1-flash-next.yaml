@@ -38,6 +38,8 @@ atlas:
   headroom_gb: 16
   run_alone: true
   env:
+    FLUX_MEM_FLOOR_MIB: "4096"
+    ATLAS_MEM_FLOOR_MIB: "4096"
     ATLAS_DSV41_PACKED_KEEP: "124"
     ATLAS_DSV41_CHUNK: "2048"
     ATLAS_DSV41_DSPARK: "0"

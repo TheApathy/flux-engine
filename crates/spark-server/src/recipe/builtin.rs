@@ -708,4 +708,56 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn high_memory_builtin_recipes_declare_memory_watch_floors() {
+        let all = recipes();
+        for (id, expected_mib, check_flux_key) in [
+            ("deepseek/deepseek-v4.1-flash-next", "4096", true),
+            ("glm5.3/glm-5.3-flash-fq4-local", "4096", true),
+            ("glm5.3/glm-5.3-flash-exl3-local", "4096", true),
+            ("glm5.3/glm-5.3-flash-exl3-dflash2-local", "4096", true),
+            ("qwen3.8/qwen3.8-flash-next-offload-local", "6144", true),
+            (
+                "qwen3.8/qwen3.8-flash-next-native-mtp-safe-local",
+                "6144",
+                false,
+            ),
+        ] {
+            let recipe = all
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing built-in {id}"));
+            let profile = crate::main_modules::model_profile::profile_for_recipe(recipe)
+                .unwrap_or_else(|e| panic!("{id}: {e:#}"))
+                .unwrap_or_else(|| panic!("{id}: missing atlas profile"));
+            assert_eq!(
+                profile.env.get("ATLAS_MEM_FLOOR_MIB").map(String::as_str),
+                Some(expected_mib),
+                "{id} missing ATLAS_MEM_FLOOR_MIB"
+            );
+            if check_flux_key {
+                assert_eq!(
+                    profile.env.get("FLUX_MEM_FLOOR_MIB").map(String::as_str),
+                    Some(expected_mib),
+                    "{id} missing FLUX_MEM_FLOOR_MIB"
+                );
+            }
+        }
+
+        let glm_fq4 = all
+            .iter()
+            .find(|r| r.id == "glm5.3/glm-5.3-flash-fq4-local")
+            .expect("glm-5.3-flash-fq4-local");
+        let glm_profile = crate::main_modules::model_profile::profile_for_recipe(glm_fq4)
+            .expect("valid profile")
+            .expect("atlas profile");
+        assert_eq!(
+            glm_profile
+                .env
+                .get("ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE")
+                .map(String::as_str),
+            Some("1")
+        );
+    }
 }

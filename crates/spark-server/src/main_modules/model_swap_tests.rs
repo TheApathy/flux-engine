@@ -569,3 +569,280 @@ fn preflight_switch_model_gates_catches_qwen4_concurrency_and_glm53_speculation(
     super::preflight_switch_model_gates(&glm_cfg, &glm_plain, |_| None)
         .expect("GLM-5.3 target-only switch passes preflight");
 }
+
+#[test]
+fn reconcile_switch_profile_drops_missing_qtip_sidecar_and_operator_missing_sidecar_fails_closed() {
+    use clap::Parser as _;
+
+    let q4_args = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+        "--max-batch-size",
+        "1",
+        "--kv-cache-dtype",
+        "bf16",
+        "--qwen4-qsa",
+    ]);
+    let mut missing_sidecar = super::super::model_profile::profile_for(
+        Some("/models/Qwen4-35B-A3B-NVFP4-Hybrid"),
+        "qwen4_exp",
+    )
+    .expect("profile lookup")
+    .expect("qwen4 built-in profile");
+    assert!(missing_sidecar.env.contains_key("ATLAS_QWEN4_QTIP_MOE_DIR"));
+    assert!(
+        missing_sidecar
+            .env
+            .contains_key("ATLAS_QWEN4_QTIP_DECODE_ONLY")
+    );
+
+    // Missing profile-injected sidecar dir is dropped cleanly (along with DECODE_ONLY).
+    super::reconcile_switch_profile_with_dir_exists(&mut missing_sidecar, &q4_args, |_| false);
+    assert!(!missing_sidecar.env.contains_key("ATLAS_QWEN4_QTIP_MOE_DIR"));
+    assert!(
+        !missing_sidecar
+            .env
+            .contains_key("ATLAS_QWEN4_QTIP_DECODE_ONLY")
+    );
+
+    // Present profile-injected sidecar dir is preserved.
+    let mut present_sidecar = super::super::model_profile::profile_for(
+        Some("/models/Qwen4-35B-A3B-NVFP4-Hybrid"),
+        "qwen4_exp",
+    )
+    .expect("profile lookup")
+    .expect("qwen4 built-in profile");
+    super::reconcile_switch_profile_with_dir_exists(&mut present_sidecar, &q4_args, |_| true);
+    assert!(present_sidecar.env.contains_key("ATLAS_QWEN4_QTIP_MOE_DIR"));
+    assert!(
+        present_sidecar
+            .env
+            .contains_key("ATLAS_QWEN4_QTIP_DECODE_ONLY")
+    );
+
+    // Operator-supplied nonexistent sidecar dir fails closed before HTTP 202.
+    let err = super::validate_operator_sidecar_dirs_with(
+        |k| {
+            (k == "ATLAS_QWEN4_QTIP_MOE_DIR")
+                .then(|| std::ffi::OsString::from("/nonexistent/qtip-sidecar"))
+        },
+        |_| false,
+    )
+    .expect_err("missing operator sidecar path must fail closed");
+    assert!(
+        err.to_string().contains("ATLAS_QWEN4_QTIP_MOE_DIR"),
+        "{err:#}"
+    );
+
+    let err2 = super::validate_operator_sidecar_dirs_with(
+        |k| {
+            (k == "ATLAS_DENSE_FFN_QTIP_DIR")
+                .then(|| std::ffi::OsString::from("/nonexistent/dense-qtip"))
+        },
+        |_| false,
+    )
+    .expect_err("missing operator dense QTIP sidecar must fail closed");
+    assert!(
+        err2.to_string().contains("ATLAS_DENSE_FFN_QTIP_DIR"),
+        "{err2:#}"
+    );
+
+    super::validate_operator_sidecar_dirs_with(
+        |k| (k == "ATLAS_QWEN4_QTIP_MOE_DIR").then(|| std::ffi::OsString::from("/present/qtip")),
+        |_| true,
+    )
+    .expect("existing operator sidecar dir passes preflight");
+}
+
+#[test]
+fn reconcile_switch_profile_handles_glm53_dflash2_batched_k5_and_native_mtp_keys() {
+    use clap::Parser as _;
+
+    // 1. Qwen4 DFlash2 with --max-batch-size 4 preserves batched-K5 keys!
+    let q4_dflash_c4 = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Qwen4-35B-A3B-NVFP4-Hybrid",
+        "--dflash",
+        "--draft-model",
+        "/models/Qwen4-35B-A3B-DFlash2",
+        "--max-batch-size",
+        "4",
+        "--kv-cache-dtype",
+        "bf16",
+        "--qwen4-qsa",
+    ]);
+    let q4_c4_prof = super::profile_for_switch(&q4_dflash_c4, "qwen4_exp")
+        .expect("profile lookup")
+        .expect("qwen4 built-in profile");
+    assert_eq!(
+        q4_c4_prof
+            .env
+            .get("ATLAS_QWEN4_BATCHED_K5")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        q4_c4_prof
+            .env
+            .get("ATLAS_QWEN4_BATCHED_ADAPTIVE_K")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert_eq!(
+        q4_c4_prof
+            .env
+            .get("ATLAS_QWEN4_BATCHED_K5_GDN_MULTI")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    // 2. DFlash2 switch on Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid strips native-MTP keys.
+    let fn_dflash = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid",
+        "--dflash",
+        "--draft-model",
+        "/models/Qwen3.8-Flash-Next-DFlash2",
+        "--max-batch-size",
+        "1",
+        "--kv-cache-dtype",
+        "bf16",
+        "--qwen4-qsa",
+    ]);
+    let fn_prof = super::profile_for_switch(&fn_dflash, "qwen4_exp")
+        .expect("fn profile lookup")
+        .expect("fn built-in profile");
+    for mtp_key in [
+        "ATLAS_QWEN4_MTP_CHAIN",
+        "ATLAS_MTP_THINK_SPEC",
+        "ATLAS_MTP_LASTK_DEFER",
+        "ATLAS_HISTORY_DRAFTS",
+    ] {
+        assert!(
+            !fn_prof.env.contains_key(mtp_key),
+            "DFlash2 switch must not inherit native-MTP key {mtp_key}"
+        );
+    }
+
+    // 3. Plain switch (`!args.dflash`) strips ATLAS_GLM53_DFLASH2_* and ATLAS_DSPARK_ASYMMETRIC_ATTN.
+    let plain_q27 = crate::cli::ServeArgs::parse_from(["serve", "/models/Qwen3.8-27B-NVFP4"]);
+    let q27_prof = super::profile_for_switch(&plain_q27, "qwen3_5")
+        .expect("q27 profile lookup")
+        .expect("q27 built-in profile");
+    assert!(
+        !q27_prof.env.contains_key("ATLAS_DSPARK_ASYMMETRIC_ATTN"),
+        "plain switch must strip ATLAS_DSPARK_ASYMMETRIC_ATTN"
+    );
+
+    let glm_dflash_recipe = crate::recipe::builtin::recipes()
+        .into_iter()
+        .find(|r| r.id == "glm5.3/glm-5.3-flash-fq4-dflash2-local")
+        .expect("glm53 dflash2 recipe");
+    let mut glm_dflash_prof = super::super::model_profile::profile_for_recipe(&glm_dflash_recipe)
+        .expect("valid profile")
+        .expect("glm53 dflash2 profile");
+    assert!(
+        glm_dflash_prof
+            .env
+            .keys()
+            .any(|k| k.starts_with("ATLAS_GLM53_DFLASH2_"))
+    );
+    let glm_plain_args = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/GLM-5.3-Flash-FQ4",
+        "--max-batch-size",
+        "1",
+        "--kv-cache-dtype",
+        "bf16",
+    ]);
+    super::reconcile_switch_profile(&mut glm_dflash_prof, &glm_plain_args);
+    assert!(
+        !glm_dflash_prof
+            .env
+            .keys()
+            .any(|k| k.starts_with("ATLAS_GLM53_DFLASH2_")),
+        "plain switch must strip all ATLAS_GLM53_DFLASH2_* keys"
+    );
+
+    // 4. GLM-5.3-Flash-FQ4 strips ATLAS_GLM53_FQ4_MAX_BATCH and ATLAS_GLM53_DSA_KV_FP8 when
+    //    CLI overrides --max-batch-size / --kv-cache-dtype, and preserves them when matching.
+    let glm_c1_bf16 = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/GLM-5.3-Flash-FQ4",
+        "--max-batch-size",
+        "1",
+        "--kv-cache-dtype",
+        "bf16",
+    ]);
+    let glm_reconciled = super::profile_for_switch(&glm_c1_bf16, "glm5_next")
+        .expect("glm profile lookup")
+        .expect("glm built-in profile");
+    assert!(!glm_reconciled.env.contains_key("ATLAS_GLM53_FQ4_MAX_BATCH"));
+    assert!(!glm_reconciled.env.contains_key("ATLAS_GLM53_DSA_KV_FP8"));
+
+    let glm_c8_fp8 = crate::cli::ServeArgs::parse_from([
+        "serve",
+        "/models/GLM-5.3-Flash-FQ4",
+        "--max-batch-size",
+        "8",
+        "--kv-cache-dtype",
+        "fp8",
+    ]);
+    let glm_matching = super::profile_for_switch(&glm_c8_fp8, "glm5_next")
+        .expect("glm matching lookup")
+        .expect("glm built-in profile");
+    assert_eq!(
+        glm_matching
+            .env
+            .get("ATLAS_GLM53_FQ4_MAX_BATCH")
+            .map(String::as_str),
+        Some("8")
+    );
+    assert_eq!(
+        glm_matching
+            .env
+            .get("ATLAS_GLM53_DSA_KV_FP8")
+            .map(String::as_str),
+        Some("1")
+    );
+}
+
+#[test]
+fn profile_for_switch_guards_deepseek_v41_qtip_apex_and_swap_uses_it() {
+    use clap::Parser as _;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let model_dir = tmp.path().join("DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3");
+    std::fs::create_dir_all(model_dir.join("fq15-k384")).expect("mkdir fq15-k384");
+    std::fs::write(
+        model_dir.join("config.json"),
+        r#"{"model_type":"deepseek_v41"}"#,
+    )
+    .expect("write config");
+    std::fs::write(
+        model_dir.join("fq15-k384/manifest.json"),
+        r#"{"format":"dsv41-qtip-apex-k384"}"#,
+    )
+    .expect("write manifest");
+
+    let args = crate::cli::ServeArgs::parse_from([
+        "serve",
+        model_dir.to_string_lossy().as_ref(),
+        "--max-batch-size",
+        "2",
+    ]);
+    let prof = super::profile_for_switch(&args, "deepseek_v41")
+        .expect("profile_for_switch")
+        .expect("qtip-apex profile");
+    assert!(
+        prof.env.is_empty(),
+        "QTIP-APEX must not inherit legacy CB3 ATLAS_DSV41_DSPARK=0 env: {:?}",
+        prof.env
+    );
+
+    let source = include_str!("model_swap.rs");
+    assert!(
+        source.contains("None => profile_for_switch(&next, &model_type)?,"),
+        "swap_with_profile(..., None) must route through profile_for_switch"
+    );
+}

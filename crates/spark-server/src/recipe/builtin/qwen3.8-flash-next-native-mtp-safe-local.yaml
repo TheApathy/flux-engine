@@ -46,7 +46,7 @@ atlas:
   run_alone: true
   environment_policy: sealed-v1
   profile_kind: flash-next-native-mtp-memory-safe
-  environment_sha256: 281a35c55b3f792d973b9bc1e0c4ca1dd1c8bbfe87fcbd3552eaf7b5f6306755
+  environment_sha256: f9a3037ca13a5d1fbb24f3430d8ee3fd14c9b0431b0bd82ac943fd8645b6be22
   forbidden_env:
     - ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB
     - ATLAS_DFLASH_BRANCH
@@ -54,6 +54,7 @@ atlas:
     - ATLAS_DFLASH_DEEPLOOP
     - ATLAS_DDTREE_ENABLE
   env:
+    ATLAS_MEM_FLOOR_MIB: "6144"
     ATLAS_BOUNDED_HOST_COPY: "1"
     ATLAS_H2D_LEGACY_DRAIN: "0"
     ATLAS_DFLASH_ASYNC: "0"

@@ -7,6 +7,11 @@ use super::{Arc, Condvar, InferenceRequest, Mutex, PendingQueue, push_pending_bo
 const STOPPED: &str = "Scheduler stopped before this queued request could run";
 
 fn reject(request: InferenceRequest) {
+    // Discard any per-request sidecar state before dropping the request so a
+    // subsequent request reusing the same prompt allocation can never inherit
+    // stale enqueue timestamps or channel-close policy.
+    let _ = crate::scheduler::admission::take_pending_enqueued(&request);
+    crate::scheduler::think_budget_nudge::discard_request_channel_close(&request);
     // A rejected request stops waiting (`--max-queue-depth`).
     super::queue_gate::QUEUE_GATE.leave(1);
     match request {

@@ -183,7 +183,15 @@ pub(super) fn drain_pending_requests(
     policy: &dyn SchedulingPolicy,
     max_batch_size: usize,
 ) -> Vec<InferenceRequest> {
-    drain_pending_requests_for_tick(pending, active, prefilling, policy, max_batch_size, false)
+    drain_pending_requests_for_tick(
+        pending,
+        active,
+        prefilling,
+        &[],
+        policy,
+        max_batch_size,
+        false,
+    )
 }
 
 /// Drain pending request queue using the same `ATLAS_PREFILL_SRPT` default
@@ -192,6 +200,7 @@ pub(super) fn drain_pending_requests_for_tick(
     pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
     active: &[ActiveSeq],
     prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
     policy: &dyn SchedulingPolicy,
     max_batch_size: usize,
     interleave_active: bool,
@@ -200,6 +209,7 @@ pub(super) fn drain_pending_requests_for_tick(
         pending,
         active,
         prefilling,
+        swapped,
         policy,
         max_batch_size,
         &super::queue_gate::QUEUE_GATE,
@@ -242,6 +252,7 @@ fn drain_pending_requests_with_gate_and_srpt(
         pending,
         active,
         prefilling,
+        &[],
         policy,
         max_batch_size,
         gate,
@@ -255,6 +266,7 @@ pub(super) fn drain_pending_requests_with_vision_slots(
     pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
     active: &[ActiveSeq],
     prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
     policy: &dyn SchedulingPolicy,
     max_batch_size: usize,
     gate: &super::queue_gate::QueueGate,
@@ -263,7 +275,7 @@ pub(super) fn drain_pending_requests_with_vision_slots(
 ) -> Vec<InferenceRequest> {
     let (ref mtx, ref cv) = **pending;
     let mut g = mtx.lock();
-    if active.is_empty() && prefilling.is_empty() {
+    if active.is_empty() && prefilling.is_empty() && swapped.is_empty() {
         // Block until signalled (no busy-wait, no polling).
         if g.requests.is_empty() {
             crate::metrics::compat_metrics::set_scheduler_counts(0, 0);
@@ -354,7 +366,7 @@ pub(super) fn drain_pending_requests_with_vision_slots(
     let in_flight = active.len() + prefilling.len();
     let selected = if g.requests[0].has_images() {
         if max_vision_slots <= 1 {
-            if active.is_empty() && prefilling.is_empty() {
+            if active.is_empty() && prefilling.is_empty() && swapped.is_empty() {
                 vec![0]
             } else {
                 crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
@@ -594,6 +606,135 @@ pub(super) fn reconcile_terminal_csk_verify(
     if let Err(e) = res {
         tracing::error!("CSK K{k} terminal reconcile (consumed={consumed_rows}): {e:#}");
         fail_speculative_step(a, "CSK terminal reconcile", e);
+    }
+}
+
+/// Retire scheduler-side per-sequence tracking state for a swapped sequence
+/// whose slot was already released on swap-out.
+pub(super) fn retire_swapped_seq_tracking(session_hash: u64) {
+    super::adaptive_depth::retire_seq(session_hash);
+    super::dflash_gamma_downshift::retire_seq(session_hash);
+    super::verify_dflash_step::prune_branch_audit_stash(session_hash);
+}
+
+/// Deliver a terminal shutdown error to a swapped sequence and retire its
+/// scheduler-side tracking state.
+pub(super) fn terminate_swapped_seq_on_shutdown(s: &mut SwappedSeq) {
+    send_error_to_sink(&mut s.sink, "Scheduler stopped");
+    retire_swapped_seq_tracking(s.session_hash);
+}
+
+fn swapped_prune_reason(s: &SwappedSeq, now: Instant, retiring: bool) -> Option<&'static str> {
+    if retiring {
+        return Some("Server shutting down");
+    }
+    if s.cancel_flag
+        .as_ref()
+        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Acquire))
+    {
+        return Some("Request cancelled while swapped out");
+    }
+    let sink_closed = match &s.sink {
+        ResponseSink::Blocking(Some(tx)) => tx.is_closed(),
+        ResponseSink::Blocking(None) => true,
+        ResponseSink::Streaming(tx) => tx.is_closed(),
+    };
+    if sink_closed {
+        return Some("Client disconnected while swapped out");
+    }
+    if s.decode_timeout_at
+        .or(s.timeout_at)
+        .is_some_and(|deadline| now >= deadline)
+    {
+        return Some("Request timed out while swapped out");
+    }
+    None
+}
+
+/// Prune dead/expired entries from `swapped` (delivering errors and removing
+/// spill files), then resume any swapped sequences that fit into free KV blocks.
+///
+/// When the scheduler is otherwise completely idle (`active.is_empty() &&
+/// prefilling.is_empty() && !vision_in_flight`) and no remaining swapped
+/// sequence can be resumed, fails those unresumable entries cleanly so the main
+/// loop can neither deadlock nor spin.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn resume_swapped_sequences(
+    model: &dyn Model,
+    active: &mut Vec<ActiveSeq>,
+    prefilling: &[PrefillInProgress],
+    swapped: &mut Vec<SwappedSeq>,
+    mut spill_manager: Option<&mut KvSpillManager>,
+    max_batch_size: usize,
+    vision_in_flight: bool,
+    think_end_token: Option<u32>,
+    think_start_token: Option<u32>,
+) {
+    if swapped.is_empty() {
+        return;
+    }
+
+    let now = Instant::now();
+    let retiring = super::retirement::requested();
+    let mut i = 0;
+    while i < swapped.len() {
+        if let Some(reason) = swapped_prune_reason(&swapped[i], now, retiring) {
+            let mut s = swapped.remove(i);
+            if let Some(spill) = spill_manager.as_deref_mut() {
+                let _ = spill.remove_file(s.swap_id);
+            }
+            send_error_to_sink(&mut s.sink, reason);
+            retire_swapped_seq_tracking(s.session_hash);
+        } else {
+            i += 1;
+        }
+    }
+
+    if !vision_in_flight && let Some(spill) = spill_manager.as_deref_mut() {
+        let mut resumed_any = true;
+        while resumed_any && !swapped.is_empty() && active.len() < max_batch_size {
+            resumed_any = false;
+            let free = model.num_free_blocks();
+            if let Some(idx) = swapped.iter().position(|s| s.num_blocks <= free) {
+                let s = swapped.remove(idx);
+                match resume_swapped_seq(think_end_token, think_start_token, model, s, spill) {
+                    Ok(a) => {
+                        tracing::info!(
+                            "Swap-in: restored seq (seq_len={}, blocks={})",
+                            a.seq.seq_len,
+                            a.seq.block_table.len(),
+                        );
+                        active.push(a);
+                        resumed_any = true;
+                    }
+                    Err(e) => {
+                        tracing::error!("Swap-in failed: {e:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Fail-closed anti-spin guard: if no active/prefill work holds any blocks
+    // and we are not blocked on vision, any remaining swapped entry cannot fit
+    // even an empty pool (or has no spill manager) and would otherwise spin.
+    if active.is_empty() && prefilling.is_empty() && !vision_in_flight && !swapped.is_empty() {
+        for mut s in swapped.drain(..) {
+            if let Some(spill) = spill_manager.as_deref_mut() {
+                let _ = spill.remove_file(s.swap_id);
+            }
+            tracing::error!(
+                swap_id = s.swap_id,
+                required_blocks = s.num_blocks,
+                free_blocks = model.num_free_blocks(),
+                "Swap-in impossible on idle scheduler; failing swapped sequence"
+            );
+            send_error_to_sink(
+                &mut s.sink,
+                "Swap-in failed: insufficient KV blocks to resume swapped sequence",
+            );
+            retire_swapped_seq_tracking(s.session_hash);
+        }
     }
 }
 

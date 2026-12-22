@@ -3,6 +3,7 @@
 //! Phase A: load LoRA wq_a / wq_b / wkv_a / wkv_b, NVFP4 quantize, TP shard.
 
 use anyhow::Result;
+use spark_runtime::weights::WeightDtype;
 
 use super::ctx::MistralLayerCtx;
 use crate::tp_shard::{TpShardKind, shard_dense_bf16};
@@ -41,7 +42,8 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             ctx.stream,
         )?)
     };
-    let mut wq_b = dense(ctx.store, &format!("{ap}.wq_b.weight"))?;
+    let wq_b_key = format!("{ap}.wq_b.weight");
+    let mut wq_b = dense(ctx.store, &wq_b_key)?;
 
     // TP: wq_b is column-parallel on the heads axis. After main.rs's
     // head split, n_heads is already TP-local; reconstruct the full
@@ -60,7 +62,8 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             gpu,
         )?;
         if sharded != wq_b.weight {
-            gpu.free(wq_b.weight)?;
+            ctx.store
+                .release_consumed_alias(&wq_b_key, wq_b.weight, WeightDtype::BF16, gpu)?;
         }
         wq_b.weight = sharded;
     }
@@ -98,7 +101,8 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
     let wkv_a_rope_dense = DenseWeight {
         weight: wkv_a_dense.weight.offset(kv_lora * h * bf16),
     };
-    let mut wkv_b = dense(ctx.store, &format!("{ap}.wkv_b.weight"))?;
+    let wkv_b_key = format!("{ap}.wkv_b.weight");
+    let mut wkv_b = dense(ctx.store, &wkv_b_key)?;
     if tp_size > 1 {
         let full_rows = n_kv * tp_size * (nope + v_dim);
         let (sharded, _, _) = shard_dense_bf16(
@@ -111,7 +115,8 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             gpu,
         )?;
         if sharded != wkv_b.weight {
-            gpu.free(wkv_b.weight)?;
+            ctx.store
+                .release_consumed_alias(&wkv_b_key, wkv_b.weight, WeightDtype::BF16, gpu)?;
         }
         wkv_b.weight = sharded;
     }

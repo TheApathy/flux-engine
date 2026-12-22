@@ -212,6 +212,7 @@ impl PagedKvCache {
                 k_block_stride: k_block_bytes,
                 v_block_stride: v_block_bytes,
                 dtype: layer_dtype,
+                v_aliases_k,
                 subspace,
             });
         }
@@ -460,19 +461,45 @@ impl PagedKvCache {
     }
 
     /// Increment reference count on a block (for prefix cache sharing).
+    ///
+    /// # Panics
+    /// Panics if `block_idx` is out of bounds, has `ref_count == 0` (already on
+    /// `free_blocks`), or overflows `u32`.
     pub fn inc_ref(&mut self, block_idx: u32) {
-        debug_assert!((block_idx as usize) < self.num_blocks);
-        self.block_ref_counts[block_idx as usize] += 1;
+        let idx = block_idx as usize;
+        assert!(
+            idx < self.num_blocks,
+            "inc_ref: block_idx {block_idx} out of bounds (num_blocks={})",
+            self.num_blocks
+        );
+        let cur = self.block_ref_counts[idx];
+        assert!(
+            cur > 0,
+            "inc_ref: block_idx {block_idx} has ref_count == 0 (already freed on free_blocks)"
+        );
+        self.block_ref_counts[idx] = cur
+            .checked_add(1)
+            .expect("inc_ref: block ref_count overflowed u32");
     }
 
     /// Decrement reference count. Returns true if block was freed (count hit 0).
     pub fn dec_ref(&mut self, block_idx: u32) -> bool {
         let idx = block_idx as usize;
-        debug_assert!(idx < self.num_blocks);
-        debug_assert!(
-            self.block_ref_counts[idx] > 0,
-            "dec_ref on block with 0 refs"
-        );
+        if idx >= self.num_blocks {
+            tracing::error!(
+                block_idx,
+                num_blocks = self.num_blocks,
+                "dec_ref called on out-of-bounds block_idx; ignoring"
+            );
+            return false;
+        }
+        if self.block_ref_counts[idx] == 0 {
+            tracing::error!(
+                block_idx,
+                "dec_ref called on block with ref_count == 0; skipping double-free/underflow"
+            );
+            return false;
+        }
         self.block_ref_counts[idx] -= 1;
         if self.block_ref_counts[idx] == 0 {
             self.free_blocks.push(block_idx);
@@ -498,7 +525,14 @@ impl PagedKvCache {
     /// to the free pool only once its reference count reaches zero.
     pub fn return_evicted_block(&mut self, block_idx: u32) {
         let idx = block_idx as usize;
-        debug_assert!(idx < self.num_blocks);
+        if idx >= self.num_blocks {
+            tracing::error!(
+                block_idx,
+                num_blocks = self.num_blocks,
+                "return_evicted_block called on out-of-bounds block_idx; ignoring"
+            );
+            return;
+        }
         if self.block_ref_counts[idx] == 0 {
             tracing::warn!(
                 block_idx,
@@ -655,6 +689,16 @@ impl PagedKvCache {
         block_idx: u32,
         gpu: &dyn GpuBackend,
     ) -> Result<(Vec<u8>, Vec<u8>)> {
+        anyhow::ensure!(
+            layer_idx < self.layers.len(),
+            "read_block: layer_idx {layer_idx} out of range (num_layers={})",
+            self.layers.len()
+        );
+        anyhow::ensure!(
+            (block_idx as usize) < self.num_blocks,
+            "read_block: block_idx {block_idx} out of range (num_blocks={})",
+            self.num_blocks
+        );
         let k_stride = self.layers[layer_idx].k_block_stride;
         let v_stride = self.layers[layer_idx].v_block_stride;
         let k_ptr = self.k_cache_ptr(layer_idx, block_idx);
@@ -677,10 +721,35 @@ impl PagedKvCache {
         v_data: &[u8],
         gpu: &dyn GpuBackend,
     ) -> Result<()> {
+        anyhow::ensure!(
+            layer_idx < self.layers.len(),
+            "write_block: layer_idx {layer_idx} out of range (num_layers={})",
+            self.layers.len()
+        );
+        anyhow::ensure!(
+            (block_idx as usize) < self.num_blocks,
+            "write_block: block_idx {block_idx} out of range (num_blocks={})",
+            self.num_blocks
+        );
+        let layer = &self.layers[layer_idx];
+        anyhow::ensure!(
+            k_data.len() == layer.k_block_stride,
+            "write_block: k_data len {} != k_block_stride {} on layer {layer_idx}",
+            k_data.len(),
+            layer.k_block_stride
+        );
+        anyhow::ensure!(
+            v_data.len() == layer.v_block_stride,
+            "write_block: v_data len {} != v_block_stride {} on layer {layer_idx}",
+            v_data.len(),
+            layer.v_block_stride
+        );
         let k_ptr = self.k_cache_ptr(layer_idx, block_idx);
-        let v_ptr = self.v_cache_ptr(layer_idx, block_idx);
         gpu.copy_h2d(k_data, k_ptr)?;
-        gpu.copy_h2d(v_data, v_ptr)?;
+        if !layer.v_aliases_k {
+            let v_ptr = self.v_cache_ptr(layer_idx, block_idx);
+            gpu.copy_h2d(v_data, v_ptr)?;
+        }
         Ok(())
     }
 
@@ -692,5 +761,123 @@ impl PagedKvCache {
             bail!("KV cache block size is zero");
         }
         Ok(available_bytes / bytes_per_block)
+    }
+}
+
+#[cfg(test)]
+mod layer2_audit_tests {
+    use super::*;
+    use crate::gpu::mock::MockGpuBackend;
+
+    fn small_cfg(dtype: KvCacheDtype) -> KvCacheConfig {
+        KvCacheConfig {
+            block_size: 4,
+            num_kv_heads: 1,
+            head_dim: 16,
+            num_layers: 1,
+            dtype,
+            layer_dtypes: vec![],
+            layer_dims: vec![],
+            cache_blocks_per_seq: None,
+            subspace_rank: 0,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "ref_count == 0")]
+    fn inc_ref_panics_on_freed_block_preventing_resurrection() {
+        let gpu = MockGpuBackend::new();
+        let mut cache = PagedKvCache::new(small_cfg(KvCacheDtype::Fp8), 2, &gpu).unwrap();
+        let b = cache.alloc_block().unwrap();
+        assert!(cache.dec_ref(b));
+        cache.inc_ref(b);
+    }
+
+    #[test]
+    #[should_panic(expected = "out of bounds")]
+    fn inc_ref_panics_on_oob_block() {
+        let gpu = MockGpuBackend::new();
+        let mut cache = PagedKvCache::new(small_cfg(KvCacheDtype::Fp8), 2, &gpu).unwrap();
+        cache.inc_ref(99);
+    }
+
+    #[test]
+    fn dec_ref_guards_against_zero_underflow_and_oob() {
+        let gpu = MockGpuBackend::new();
+        let mut cache = PagedKvCache::new(small_cfg(KvCacheDtype::Fp8), 2, &gpu).unwrap();
+        let b = cache.alloc_block().unwrap();
+        assert!(cache.dec_ref(b));
+        assert_eq!(cache.ref_count(b), 0);
+        assert_eq!(cache.num_free_blocks(), 2);
+
+        // Second dec_ref must return false without wrapping 0 -> u32::MAX or double-freeing.
+        assert!(!cache.dec_ref(b));
+        assert_eq!(cache.ref_count(b), 0);
+        assert_eq!(cache.num_free_blocks(), 2);
+
+        // OOB dec_ref returns false safely.
+        assert!(!cache.dec_ref(99));
+        assert_eq!(cache.num_free_blocks(), 2);
+    }
+
+    #[test]
+    fn write_block_validates_bounds_lengths_and_skips_v_copy_when_aliased() {
+        let gpu = MockGpuBackend::new();
+        let mut cache =
+            PagedKvCache::new_with_v_alias(small_cfg(KvCacheDtype::Fp8), 2, &gpu, true).unwrap();
+        let b0 = cache.alloc_block().unwrap();
+        let stride = cache.block_stride_bytes();
+        let k_data = vec![0xAAu8; stride];
+        let v_data = vec![0xBBu8; stride];
+
+        // OOB block or layer or wrong buffer length must error cleanly.
+        assert!(cache.write_block(1, b0, &k_data, &v_data, &gpu).is_err());
+        assert!(cache.write_block(0, 2, &k_data, &v_data, &gpu).is_err());
+        assert!(
+            cache
+                .write_block(0, b0, &k_data[..stride - 1], &v_data, &gpu)
+                .is_err()
+        );
+        assert!(
+            cache
+                .write_block(0, b0, &k_data, &v_data[..stride - 1], &gpu)
+                .is_err()
+        );
+
+        // When v_aliases_k == true, write_block must skip the second copy_h2d so v_data
+        // does not overwrite k_data in the shared pool.
+        cache.write_block(0, b0, &k_data, &v_data, &gpu).unwrap();
+        let (k_out, v_out) = cache.read_block(0, b0, &gpu).unwrap();
+        assert_eq!(k_out, k_data);
+        assert_eq!(v_out, k_data);
+    }
+
+    #[test]
+    fn turbo3_block_bytes_uses_div_ceil_for_non_multiple_of_8_elements() {
+        for elems in 1usize..=24 {
+            let cfg = KvCacheConfig {
+                block_size: 1,
+                num_kv_heads: 1,
+                head_dim: elems,
+                num_layers: 1,
+                dtype: KvCacheDtype::Turbo3,
+                layer_dtypes: vec![],
+                layer_dims: vec![],
+                cache_blocks_per_seq: None,
+                subspace_rank: 0,
+            };
+            let expected_data = (elems * 3).div_ceil(8);
+            let expected_scales = elems / super::super::NVFP4_GROUP_SIZE;
+            assert_eq!(
+                cfg.turbo3_data_bytes(),
+                expected_data,
+                "turbo3_data_bytes mismatch for elems={elems}"
+            );
+            assert_eq!(
+                cfg.block_bytes(),
+                expected_data + expected_scales,
+                "Turbo3 block_bytes mismatch for elems={elems}"
+            );
+        }
     }
 }

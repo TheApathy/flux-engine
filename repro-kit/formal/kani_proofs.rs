@@ -207,6 +207,52 @@ pub const fn resolve_kv_cache_dtype(explicit: Option<KvDtype>, model_default: Kv
     }
 }
 
+/// Exact `xgrammar` constrained object-property clamp (`gen_object_props_constrained.rs`).
+pub const fn xgrammar_clamped_kmax_pair(n: u32, max_properties: i64) -> (i32, i32) {
+    let n_i64 = n as i64;
+    let clamped = if max_properties < 0 {
+        0
+    } else if max_properties < n_i64 {
+        max_properties
+    } else {
+        n_i64
+    };
+    let last = clamped as i32;
+    let prev = last.saturating_sub(1);
+    (prev, last)
+}
+
+/// Exact DFlash2 narrowed target-vocab promotion (`factory/build.rs`).
+pub const fn resolve_dflash_vocab_with_default(
+    config_vocab: usize,
+    drafter_vocab: usize,
+    requested_vocab: usize,
+) -> usize {
+    const DEFAULT_CLI_MTP_VOCAB_SIZE: usize = 100_000;
+    let promote = config_vocab > 0
+        && drafter_vocab >= config_vocab
+        && (requested_vocab == 0 || requested_vocab == DEFAULT_CLI_MTP_VOCAB_SIZE);
+    if promote {
+        config_vocab
+    } else if requested_vocab < config_vocab {
+        requested_vocab
+    } else {
+        config_vocab
+    }
+}
+
+/// Exact `KvSpillManager::has_space` checked quota & `Turbo3` byte sizing.
+pub const fn kv_spill_has_space(used_bytes: u64, estimated_bytes: u64, max_bytes: u64) -> bool {
+    match used_bytes.checked_add(estimated_bytes) {
+        Some(total) => total <= max_bytes,
+        None => false,
+    }
+}
+
+pub const fn turbo3_data_bytes(elems: usize) -> usize {
+    (elems / 8) * 3 + ((elems % 8) * 3).div_ceil(8)
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -393,6 +439,56 @@ mod proofs {
             assert!(resolved == exp_val);
         } else {
             assert!(resolved == def_val);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_xgrammar_object_props_i64_clamp_no_wrap() {
+        let n: u32 = kani::any();
+        let max_props: i64 = kani::any();
+        kani::assume(n >= 1 && n <= 4096);
+        kani::assume(max_props >= 0);
+
+        let (prev, last) = xgrammar_clamped_kmax_pair(n, max_props);
+        assert!(last >= 0 && last <= (n as i32));
+        // Signed `saturating_sub(1)` can produce `-1` when `max_props == 0` (empty range),
+        // but must NEVER wrap around to `i32::MAX` (> `last`).
+        assert!(prev >= -1 && prev <= last);
+    }
+
+    #[kani::proof]
+    fn prove_dflash_narrowed_vocab_promotion_and_explicit_cap() {
+        let config_vocab: usize = kani::any();
+        let drafter_vocab: usize = kani::any();
+        let req: usize = kani::any();
+        kani::assume(config_vocab > 100_000 && config_vocab <= 300_000);
+        kani::assume(drafter_vocab >= config_vocab && drafter_vocab <= 300_000);
+        kani::assume(req <= 300_000);
+
+        let resolved = resolve_dflash_vocab_with_default(config_vocab, drafter_vocab, req);
+        assert!(resolved <= config_vocab);
+        if req == 0 || req == 100_000 {
+            assert_eq!(resolved, config_vocab);
+        } else if req <= config_vocab {
+            assert_eq!(resolved, req);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_kv_spill_has_space_and_turbo3_bytes_no_overflow_or_underalloc() {
+        let used: u64 = kani::any();
+        let est: u64 = kani::any();
+        let max_b: u64 = kani::any();
+        if kv_spill_has_space(used, est, max_b) {
+            assert!((used as u128) + (est as u128) <= (max_b as u128));
+        }
+
+        let elems: usize = kani::any();
+        kani::assume(elems <= 1_000_000);
+        let bytes = turbo3_data_bytes(elems);
+        assert!(bytes * 8 >= elems * 3);
+        if elems > 0 {
+            assert!((bytes - 1) * 8 < elems * 3);
         }
     }
 }

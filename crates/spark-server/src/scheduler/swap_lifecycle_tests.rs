@@ -544,4 +544,40 @@ mod swap_out_slots {
             );
         }
     }
+
+    #[test]
+    fn resume_swapped_seq_removes_spill_file_on_claim_error() {
+        let m = model::recording();
+        let (dir, mut spill) = spill();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut active = vec![active_seq(ResponseSink::Blocking(Some(tx)), 0)];
+        let swapped = swap_out_sequence(&m, &mut active, 0, &mut spill).expect("swap out");
+        let swap_path = dir
+            .path()
+            .join("swap")
+            .join(format!("swap_{}.bin", swapped.swap_id));
+        assert!(swap_path.exists(), "spill file must exist after swap_out");
+
+        *m.alloc_error.lock().unwrap() = Some("injected claim failure".to_string());
+        let err = resume_swapped_seq(None, None, &m, swapped, &mut spill)
+            .err()
+            .expect("claim failure must error");
+        assert!(
+            err.to_string().contains("injected claim failure"),
+            "{err:#}"
+        );
+        assert!(
+            !swap_path.exists(),
+            "spill file must be deleted on resume_swapped_seq claim failure"
+        );
+        assert_eq!(spill.used_bytes(), 0);
+        let client_err = match rx.try_recv().expect("client must receive swap-in error") {
+            Ok(_) => panic!("expected Err"),
+            Err(e) => e,
+        };
+        assert!(
+            client_err.to_string().contains("Swap-in failed"),
+            "{client_err:#}"
+        );
+    }
 }

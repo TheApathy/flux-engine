@@ -47,6 +47,7 @@ pub enum HostKvCodecError {
     DestinationTooSmall(usize, usize),
     InvalidEncodedLength(usize, usize),
     UnknownCompression(String),
+    ElementCountOverflow(HostKvCompression, usize),
 }
 
 impl fmt::Display for HostKvCodecError {
@@ -56,6 +57,9 @@ impl fmt::Display for HostKvCodecError {
             Self::DestinationTooSmall(req, got) => write!(f, "dst too small: {got} < {req} B"),
             Self::InvalidEncodedLength(exp, got) => write!(f, "encoded len {got} != {exp} B"),
             Self::UnknownCompression(raw) => write!(f, "unknown host KV compression {raw:?}"),
+            Self::ElementCountOverflow(c, n) => {
+                write!(f, "{c:?} encoded byte length overflow for {n} elements")
+            }
         }
     }
 }
@@ -108,13 +112,18 @@ impl HostKvTierCodec {
         if !n.is_multiple_of(a) {
             return Err(HostKvCodecError::UnalignedElementCount(c, n, a));
         }
-        Ok(match c {
-            HostKvCompression::None => n * 2,
-            HostKvCompression::Nvfp4Block16 if n == 0 => 0,
-            HostKvCompression::Nvfp4Block16 => 4 + (n / 16) * NVFP4_GROUP_BYTES,
-            HostKvCompression::Turbo4Bit if n == 0 => 0,
-            HostKvCompression::Turbo4Bit => 8 + (n / 32) * TURBO4_GROUP_BYTES,
-        })
+        let len = match c {
+            HostKvCompression::None => n.checked_mul(2),
+            HostKvCompression::Nvfp4Block16 if n == 0 => Some(0),
+            HostKvCompression::Nvfp4Block16 => (n / NVFP4_GROUP_ELEMS)
+                .checked_mul(NVFP4_GROUP_BYTES)
+                .and_then(|b| b.checked_add(NVFP4_HEADER_BYTES)),
+            HostKvCompression::Turbo4Bit if n == 0 => Some(0),
+            HostKvCompression::Turbo4Bit => (n / TURBO4_GROUP_ELEMS)
+                .checked_mul(TURBO4_GROUP_BYTES)
+                .and_then(|b| b.checked_add(TURBO4_HEADER_BYTES)),
+        };
+        len.ok_or(HostKvCodecError::ElementCountOverflow(c, n))
     }
     pub fn encode_bf16_page(
         &self,
@@ -245,7 +254,11 @@ fn quantize_e2m1(scaled: f32) -> u8 {
 fn encode_nvfp4(src: &[bf16], dst: &mut [u8]) {
     let lut = e4m3fn_lut();
     let pmax = src.iter().map(|&v| clean_f32(v).abs()).fold(0.0, f32::max);
-    let gs = if pmax > 0.0 { pmax / 768.0 } else { 1.0 };
+    let gs = if pmax > 0.0 {
+        (pmax / 768.0).max(f32::MIN_POSITIVE)
+    } else {
+        1.0
+    };
     dst[..4].copy_from_slice(&gs.to_le_bytes());
     for (g, chunk) in src.chunks_exact(NVFP4_GROUP_ELEMS).enumerate() {
         let out = &mut dst[4 + g * NVFP4_GROUP_BYTES..][..NVFP4_GROUP_BYTES];
@@ -255,22 +268,36 @@ fn encode_nvfp4(src: &[bf16], dst: &mut [u8]) {
             out.fill(0);
             continue;
         }
-        let lo = nearest_e4m3_pos((amax / 6.0) * 0.65 / gs, lut);
-        let hi = nearest_e4m3_pos((amax / 1.5) * 1.1 / gs, lut).max(lo);
-        let (mut best, mut best_mse) = (lo, f32::INFINITY);
+        let lo = nearest_e4m3_pos(((f64::from(amax) / 6.0) * 0.65 / f64::from(gs)) as f32, lut);
+        let hi =
+            nearest_e4m3_pos(((f64::from(amax) / 1.5) * 1.1 / f64::from(gs)) as f32, lut).max(lo);
+        let (mut best, mut best_mse) = (lo, f64::INFINITY);
         for c in lo..=hi {
-            let sc = lut[c as usize] * gs;
-            let err: f32 = vals
+            let sc = f64::from(lut[c as usize]) * f64::from(gs);
+            if !(sc > 0.0 && sc.is_finite()) {
+                continue;
+            }
+            let err: f64 = vals
                 .iter()
-                .map(|&x| (x - E2M1_LUT[quantize_e2m1(x / sc) as usize] * sc).powi(2))
+                .map(|&x| {
+                    let qv = quantize_e2m1((f64::from(x) / sc) as f32);
+                    let d = f64::from(x) - f64::from(E2M1_LUT[qv as usize]) * sc;
+                    d * d
+                })
                 .sum();
             if err < best_mse {
                 (best, best_mse) = (c, err);
             }
         }
-        let inv = 1.0 / (lut[best as usize] * gs);
+        let best_sc = f64::from(lut[best as usize]) * f64::from(gs);
+        if !(best_sc > 0.0 && best_sc.is_finite()) {
+            out.fill(0);
+            continue;
+        }
         for p in 0..8 {
-            out[p] = quantize_e2m1(vals[p * 2] * inv) | (quantize_e2m1(vals[p * 2 + 1] * inv) << 4);
+            let q0 = quantize_e2m1((f64::from(vals[p * 2]) / best_sc) as f32);
+            let q1 = quantize_e2m1((f64::from(vals[p * 2 + 1]) / best_sc) as f32);
+            out[p] = q0 | (q1 << 4);
         }
         out[8] = best;
     }
@@ -285,10 +312,10 @@ fn decode_nvfp4(src: &[u8], dst: &mut [bf16]) {
             out.fill(bf16::ZERO);
             continue;
         }
-        let sc = lut[inp[8] as usize] * gs;
+        let sc = f64::from(lut[inp[8] as usize]) * f64::from(gs);
         for (b, pair) in inp[..8].iter().zip(out.chunks_exact_mut(2)) {
-            pair[0] = bf16::from_f32(E2M1_LUT[(b & 0x0F) as usize] * sc);
-            pair[1] = bf16::from_f32(E2M1_LUT[(b >> 4) as usize] * sc);
+            pair[0] = bf16::from_f32((f64::from(E2M1_LUT[(b & 0x0F) as usize]) * sc) as f32);
+            pair[1] = bf16::from_f32((f64::from(E2M1_LUT[(b >> 4) as usize]) * sc) as f32);
         }
     }
 }
@@ -303,42 +330,65 @@ fn minmax_bf16(c: &[bf16]) -> (f32, f32) {
 
 fn encode_turbo4(src: &[bf16], dst: &mut [u8]) {
     let lut = e4m3fn_lut();
-    let (mut pmax, mut mspan) = (0.0f32, 0.0f32);
+    let (mut pmax, mut mspan) = (0.0f64, 0.0f64);
     for c in src.chunks_exact(TURBO4_GROUP_ELEMS) {
         let (mn, mx) = minmax_bf16(c);
-        pmax = pmax.max(mn.abs()).max(mx.abs());
-        mspan = mspan.max((mx - mn).max(0.0));
+        let mn64 = f64::from(mn);
+        let mx64 = f64::from(mx);
+        pmax = pmax.max(mn64.abs()).max(mx64.abs());
+        mspan = mspan.max((mx64 - mn64).max(0.0));
     }
-    let g_min = if pmax > 0.0 { pmax / 240.0 } else { 1.0 };
-    let g_step = if mspan > 0.0 { mspan / 3600.0 } else { 1.0 };
+    let g_min = if pmax > 0.0 {
+        ((pmax / 240.0) as f32).max(f32::MIN_POSITIVE)
+    } else {
+        1.0
+    };
+    let g_step = if mspan > 0.0 {
+        ((mspan / 3600.0) as f32).max(f32::MIN_POSITIVE)
+    } else {
+        1.0
+    };
     dst[0..4].copy_from_slice(&g_min.to_le_bytes());
     dst[4..8].copy_from_slice(&g_step.to_le_bytes());
     for (g, chunk) in src.chunks_exact(TURBO4_GROUP_ELEMS).enumerate() {
         let out = &mut dst[8 + g * TURBO4_GROUP_BYTES..][..TURBO4_GROUP_BYTES];
         let vals: [f32; TURBO4_GROUP_ELEMS] = std::array::from_fn(|i| clean_f32(chunk[i]));
         let (mn_r, mx_r) = minmax_bf16(chunk);
-        let mc = nearest_e4m3_signed(mn_r / g_min, lut);
-        let mn_q = lut[mc as usize] * g_min;
-        let span = (mx_r - mn_q).max(0.0);
+        let mc = nearest_e4m3_signed((f64::from(mn_r) / f64::from(g_min)) as f32, lut);
+        let mn_q = f64::from(lut[mc as usize]) * f64::from(g_min);
+        let span = (f64::from(mx_r) - mn_q).max(0.0);
         if span == 0.0 {
             out[..16].fill(0);
             (out[16], out[17]) = (mc, 0);
             continue;
         }
-        let c0 = nearest_e4m3_pos((span / 15.0) / g_step, lut);
-        let (mut best, mut best_mse) = (c0, f32::INFINITY);
+        let c0 = nearest_e4m3_pos(((span / 15.0) / f64::from(g_step)) as f32, lut);
+        let (mut best, mut best_mse) = (c0, f64::INFINITY);
         for c in c0.saturating_sub(2).max(1)..=(c0 + 2).min(126) {
-            let s = lut[c as usize] * g_step;
-            let err: f32 = vals
+            let s = f64::from(lut[c as usize]) * f64::from(g_step);
+            if !(s > 0.0 && s.is_finite()) {
+                continue;
+            }
+            let err: f64 = vals
                 .iter()
-                .map(|&x| (x - (mn_q + ((x - mn_q) / s).round().clamp(0.0, 15.0) * s)).powi(2))
+                .map(|&x| {
+                    let xf = f64::from(x);
+                    let qv = ((xf - mn_q) / s).round().clamp(0.0, 15.0);
+                    let d = xf - (mn_q + qv * s);
+                    d * d
+                })
                 .sum();
             if err < best_mse {
                 (best, best_mse) = (c, err);
             }
         }
-        let inv = 1.0 / (lut[best as usize] * g_step);
-        let q = |x: f32| ((x - mn_q) * inv).round().clamp(0.0, 15.0) as u8;
+        let best_step = f64::from(lut[best as usize]) * f64::from(g_step);
+        if !(best_step > 0.0 && best_step.is_finite()) {
+            out[..16].fill(0);
+            (out[16], out[17]) = (mc, 0);
+            continue;
+        }
+        let q = |x: f32| ((f64::from(x) - mn_q) / best_step).round().clamp(0.0, 15.0) as u8;
         for p in 0..16 {
             out[p] = q(vals[p * 2]) | (q(vals[p * 2 + 1]) << 4);
         }
@@ -352,15 +402,15 @@ fn decode_turbo4(src: &[u8], dst: &mut [bf16]) {
     let g_step = f32::from_le_bytes([src[4], src[5], src[6], src[7]]);
     for (g, out) in dst.chunks_exact_mut(TURBO4_GROUP_ELEMS).enumerate() {
         let inp = &src[8 + g * TURBO4_GROUP_BYTES..][..TURBO4_GROUP_BYTES];
-        let mn_q = lut[inp[16] as usize] * g_min;
+        let mn_q = f64::from(lut[inp[16] as usize]) * f64::from(g_min);
         if inp[17] == 0 {
-            out.fill(bf16::from_f32(mn_q));
+            out.fill(bf16::from_f32(mn_q as f32));
             continue;
         }
-        let step = lut[inp[17] as usize] * g_step;
+        let step = f64::from(lut[inp[17] as usize]) * f64::from(g_step);
         for (b, pair) in inp[..16].iter().zip(out.chunks_exact_mut(2)) {
-            pair[0] = bf16::from_f32(mn_q + f32::from(b & 0x0F) * step);
-            pair[1] = bf16::from_f32(mn_q + f32::from(b >> 4) * step);
+            pair[0] = bf16::from_f32((mn_q + f64::from(b & 0x0F) * step) as f32);
+            pair[1] = bf16::from_f32((mn_q + f64::from(b >> 4) * step) as f32);
         }
     }
 }
@@ -411,5 +461,67 @@ mod tests {
         assert_eq!(p("nvfp4"), Ok(HostKvCompression::Nvfp4Block16));
         assert_eq!(p("turbo4"), Ok(HostKvCompression::Turbo4Bit));
         assert!(p("bad").is_err());
+    }
+
+    #[test]
+    fn turbo4_extreme_bf16_span_stays_finite_without_nans() {
+        let codec = HostKvTierCodec::new(HostKvCompression::Turbo4Bit);
+        let mut src = [bf16::ZERO; TURBO4_GROUP_ELEMS];
+        src[0] = bf16::from_f32(-2.0e38);
+        src[1] = bf16::from_f32(2.0e38);
+        let mut enc = vec![0u8; codec.encoded_byte_len(src.len()).unwrap()];
+        let mut dec = vec![bf16::ZERO; src.len()];
+        codec.encode_bf16_page(&src, &mut enc).unwrap();
+        let g_step = f32::from_le_bytes([enc[4], enc[5], enc[6], enc[7]]);
+        assert!(g_step.is_finite() && g_step > 0.0, "g_step={g_step}");
+        codec.decode_to_bf16_page(&enc, &mut dec).unwrap();
+        assert!(
+            dec.iter().all(|v| v.to_f32().is_finite()),
+            "decoded values must all be finite: {dec:?}"
+        );
+        assert!(dec[0].to_f32() < -1.5e38);
+        assert!(dec[1].to_f32() > 1.5e38);
+    }
+
+    #[test]
+    fn subnormal_inputs_and_encoded_byte_len_overflow_are_handled_safely() {
+        let tiny = bf16::from_bits(0x0001);
+        for mode in [
+            HostKvCompression::Nvfp4Block16,
+            HostKvCompression::Turbo4Bit,
+        ] {
+            let codec = HostKvTierCodec::new(mode);
+            let mut src = vec![bf16::ZERO; 32];
+            src[0] = tiny;
+            src[1] = bf16::from_bits(0x8001);
+            let mut enc = vec![0u8; codec.encoded_byte_len(src.len()).unwrap()];
+            let mut dec = vec![bf16::ZERO; src.len()];
+            codec.encode_bf16_page(&src, &mut enc).unwrap();
+            codec.decode_to_bf16_page(&enc, &mut dec).unwrap();
+            assert!(dec.iter().all(|v| v.to_f32().is_finite()));
+        }
+
+        let none = HostKvTierCodec::new(HostKvCompression::None);
+        assert!(matches!(
+            none.encoded_byte_len(usize::MAX),
+            Err(HostKvCodecError::ElementCountOverflow(..))
+        ));
+        assert!(matches!(
+            none.encoded_byte_len((usize::MAX / 2) + 1),
+            Err(HostKvCodecError::ElementCountOverflow(..))
+        ));
+        // Compressed modes have ratio < 1 byte/elem so even max aligned counts stay exact without panic.
+        let nv = HostKvTierCodec::new(HostKvCompression::Nvfp4Block16);
+        let huge_aligned = (usize::MAX / 16) * 16;
+        assert_eq!(
+            nv.encoded_byte_len(huge_aligned).unwrap(),
+            (huge_aligned / 16) * NVFP4_GROUP_BYTES + NVFP4_HEADER_BYTES
+        );
+        let t4 = HostKvTierCodec::new(HostKvCompression::Turbo4Bit);
+        let huge_aligned_32 = (usize::MAX / 32) * 32;
+        assert_eq!(
+            t4.encoded_byte_len(huge_aligned_32).unwrap(),
+            (huge_aligned_32 / 32) * TURBO4_GROUP_BYTES + TURBO4_HEADER_BYTES
+        );
     }
 }

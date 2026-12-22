@@ -28,6 +28,8 @@ atlas:
   headroom_gb: 10
   run_alone: true
   env:
+    FLUX_MEM_FLOOR_MIB: "4096"
+    ATLAS_MEM_FLOOR_MIB: "4096"
     ATLAS_GLM53_CUBLASLT_PREWARM: "1"
     ATLAS_GLM53_EXACT_VERIFY: "1"
     ATLAS_GLM53_EXACT_WIDE_DSA_PRECOMPUTE: "1"

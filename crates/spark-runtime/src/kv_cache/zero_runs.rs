@@ -60,17 +60,22 @@ pub struct ZeroSpan {
 /// block-major, then layer, K before V. `strides[layer] = (k_stride, v_stride)`.
 /// Reference plan for the tests and the micro.
 pub fn per_block_plan(blocks: &[u32], strides: &[(usize, usize)]) -> Option<Vec<ZeroSpan>> {
-    let mut plan = Vec::with_capacity(blocks.len() * strides.len() * 2);
+    let cap = blocks.len().checked_mul(strides.len())?.checked_mul(2)?;
+    let mut plan = Vec::with_capacity(cap);
     for &block in blocks {
         for (layer, &(k_stride, v_stride)) in strides.iter().enumerate() {
+            let k_offset = (block as usize).checked_mul(k_stride)?;
+            k_offset.checked_add(k_stride)?;
             plan.push(ZeroSpan {
                 pool: 2 * layer,
-                offset: (block as usize).checked_mul(k_stride)?,
+                offset: k_offset,
                 bytes: k_stride,
             });
+            let v_offset = (block as usize).checked_mul(v_stride)?;
+            v_offset.checked_add(v_stride)?;
             plan.push(ZeroSpan {
                 pool: 2 * layer + 1,
-                offset: (block as usize).checked_mul(v_stride)?,
+                offset: v_offset,
                 bytes: v_stride,
             });
         }
@@ -81,14 +86,18 @@ pub fn per_block_plan(blocks: &[u32], strides: &[(usize, usize)]) -> Option<Vec<
 /// The coalesced plan: layer-major, K then V, one memset per run. `None` on
 /// arithmetic overflow (the caller fails closed).
 pub fn coalesced_plan(runs: &[BlockRun], strides: &[(usize, usize)]) -> Option<Vec<ZeroSpan>> {
-    let mut plan = Vec::with_capacity(runs.len() * strides.len() * 2);
+    let cap = runs.len().checked_mul(strides.len())?.checked_mul(2)?;
+    let mut plan = Vec::with_capacity(cap);
     for (layer, &(k_stride, v_stride)) in strides.iter().enumerate() {
         for (pool, stride) in [(2 * layer, k_stride), (2 * layer + 1, v_stride)] {
             for run in runs {
+                let offset = (run.first as usize).checked_mul(stride)?;
+                let bytes = (run.count as usize).checked_mul(stride)?;
+                offset.checked_add(bytes)?;
                 plan.push(ZeroSpan {
                     pool,
-                    offset: (run.first as usize).checked_mul(stride)?,
-                    bytes: (run.count as usize).checked_mul(stride)?,
+                    offset,
+                    bytes,
                 });
             }
         }
@@ -227,6 +236,12 @@ mod tests {
         }];
         assert!(coalesced_plan(&runs, &[(usize::MAX / 2, 1)]).is_none());
         assert!(per_block_plan(&[u32::MAX], &[(usize::MAX / 2, 1)]).is_none());
+
+        // offset and bytes each fit in usize individually, but offset + bytes overflows usize.
+        let stride = (usize::MAX / 2) + 1;
+        let boundary = [BlockRun { first: 1, count: 1 }];
+        assert!(coalesced_plan(&boundary, &[(stride, 1)]).is_none());
+        assert!(per_block_plan(&[1], &[(stride, 1)]).is_none());
     }
 
     #[test]

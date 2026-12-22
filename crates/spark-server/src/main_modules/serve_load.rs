@@ -1233,6 +1233,7 @@ pub(crate) fn load_model(
             &model_dir,
             gpu,
             args.max_seq_len,
+            args.max_batch_size,
             glm53_dflash2_dir.as_deref(),
         )
         .context("building the GLM-5.3 FluxQuant-4 (288/288 experts) model")?
@@ -1976,9 +1977,12 @@ fn qwen4_native_loaded_serial_control_requested(
 }
 
 fn strip_unwired_vision_config(config: &mut atlas_core::config::ModelConfig) {
-    if config.model_type == "muse_glimmer" && config.vision.is_some() {
+    if (config.model_type == "muse_glimmer" || config.model_type == "gemma4")
+        && config.vision.is_some()
+    {
         tracing::info!(
-            "Muse Glimmer 1.5 serves text-only (vision tower skipped); clearing config.vision"
+            model_type = %config.model_type,
+            "Model serves text-only (vision tower skipped); clearing config.vision"
         );
         config.vision = None;
     }
@@ -2104,6 +2108,12 @@ mod qualification_tests {
         mg.vision = Some(vision.clone());
         strip_unwired_vision_config(&mut mg);
         assert!(mg.vision.is_none());
+
+        let mut gemma4 = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        gemma4.model_type = "gemma4".to_string();
+        gemma4.vision = Some(vision.clone());
+        strip_unwired_vision_config(&mut gemma4);
+        assert!(gemma4.vision.is_none());
 
         let mut qwen = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
         qwen.model_type = "qwen3_5".to_string();

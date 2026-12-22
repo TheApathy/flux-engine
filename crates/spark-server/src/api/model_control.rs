@@ -5,20 +5,23 @@
 //! - `POST /v1/models/unload` (and alias `POST /v1/models/offload`) — fail-closed offload to 0 GiB idle
 //! - `POST /v1/models/switch` — fail-closed validated live model switch across a clean `exec` boundary
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Query, State};
-use axum::http::StatusCode;
+use axum::extract::{ConnectInfo, Query, State};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Json, Response};
 use serde::{Deserialize, Serialize};
 
 use crate::api::compact::openai_error_response;
+use crate::auth::{AuthOutcome, TokenScope, extract_presented_token};
 use crate::main_modules::model_catalog::{self, CatalogEntry, DrafterEntry, DrafterSelection};
 use crate::main_modules::model_host::ModelHost;
 use crate::main_modules::model_swap::{self, SwitchSpec};
+use crate::runtime_settings::handlers::WriteGate;
 
 /// Delay before `exec` runs on the background thread so the `202 Accepted` HTTP
 /// response flushes cleanly to the caller over TCP before the socket closes.
@@ -136,6 +139,88 @@ fn canonical_drafter_path(args: &crate::cli::ServeArgs) -> Option<PathBuf> {
     Some(canonical_model_spec_path(raw, args.cache_dir.as_deref()))
 }
 
+#[allow(clippy::result_large_err)]
+fn authorize_admin_control(
+    host: &ModelHost,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    route: &str,
+) -> Result<(), Response> {
+    authorize_admin_control_with_token(
+        host,
+        peer,
+        headers,
+        route,
+        crate::runtime_settings::local_admin::current(),
+    )
+}
+
+#[allow(clippy::result_large_err)]
+fn authorize_admin_control_with_token(
+    host: &ModelHost,
+    peer: SocketAddr,
+    headers: &HeaderMap,
+    route: &str,
+    admin_token: Option<&str>,
+) -> Result<(), Response> {
+    if let Some(auth_cfg) = host.auth() {
+        let Some(presented) = extract_presented_token(headers) else {
+            return Err(openai_error_response(
+                StatusCode::UNAUTHORIZED,
+                "Missing Authorization: Bearer or x-api-key header".to_string(),
+            ));
+        };
+        return match auth_cfg.authorize(presented.as_bytes(), TokenScope::Admin) {
+            AuthOutcome::Allowed => Ok(()),
+            AuthOutcome::InvalidToken => Err(openai_error_response(
+                StatusCode::UNAUTHORIZED,
+                "Invalid bearer token or API key".to_string(),
+            )),
+            AuthOutcome::Forbidden { required } => Err(openai_error_response(
+                StatusCode::FORBIDDEN,
+                format!(
+                    "API key lacks required '{}' scope for {route}",
+                    required.as_str()
+                ),
+            )),
+        };
+    }
+    let gate = WriteGate {
+        api_key_configured: false,
+        peer,
+        headers,
+        bound: host.bound().map(|(addr, _)| addr),
+        admin_token,
+    };
+    gate.authorize_route(route)
+}
+
+fn is_path_within_roots(candidate: &Path, roots: &[PathBuf]) -> bool {
+    let Ok(canon_candidate) = std::fs::canonicalize(candidate) else {
+        return false;
+    };
+    roots.iter().any(|root| {
+        std::fs::canonicalize(root)
+            .ok()
+            .is_some_and(|canon_root| canon_candidate.starts_with(&canon_root))
+    })
+}
+
+fn configured_model_roots(host: &ModelHost) -> Vec<PathBuf> {
+    let mut roots = model_catalog::resolve_model_roots(None);
+    if let Some(cache_dir) = host.effective_process_args().and_then(|a| a.cache_dir) {
+        roots.push(cache_dir);
+    }
+    roots
+}
+
+fn resolve_effective_kv_dtype<'a>(cli: Option<&'a str>, env: Option<&'a str>) -> &'a str {
+    cli.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or("fp8")
+}
+
 /// Compare the currently serving configuration against the prospective switch on the
 /// canonical model path and effective launch parameters (drafter, `max_seq_len`,
 /// `max_batch_size`, `kv_cache_dtype`), ignoring boot-mutated auto-profile fields that
@@ -145,7 +230,8 @@ fn is_already_loaded_with_env(
     next_args: &crate::cli::ServeArgs,
     target_path: &Path,
     req: &SwitchRequest,
-    env_kv_dtype: Option<&str>,
+    live_env_kv_dtype: Option<&str>,
+    next_env_kv_dtype: Option<&str>,
 ) -> bool {
     let Some(live_canon) = live_canonical_model_path(live_args) else {
         return false;
@@ -167,17 +253,14 @@ fn is_already_loaded_with_env(
     if live_args.max_batch_size != next_args.max_batch_size {
         return false;
     }
-    let expected_next_kv = if req.kv_cache_dtype.is_none() && next_args.kv_cache_dtype.is_none() {
-        env_kv_dtype
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| next_args.effective_kv_cache_dtype())
-    } else {
-        next_args.effective_kv_cache_dtype()
-    };
-    live_args
-        .effective_kv_cache_dtype()
-        .eq_ignore_ascii_case(expected_next_kv)
+    let live_effective_kv =
+        resolve_effective_kv_dtype(live_args.kv_cache_dtype.as_deref(), live_env_kv_dtype);
+    let next_cli_kv = req
+        .kv_cache_dtype
+        .as_deref()
+        .or(next_args.kv_cache_dtype.as_deref());
+    let expected_next_kv = resolve_effective_kv_dtype(next_cli_kv, next_env_kv_dtype);
+    live_effective_kv.eq_ignore_ascii_case(expected_next_kv)
 }
 
 /// Build a [`CatalogResponse`] snapshot synchronously (intended for `spawn_blocking`).
@@ -258,6 +341,8 @@ pub(crate) fn build_catalog_response(
 /// `GET /v1/models/catalog` — list locally discovered models, paired drafters, and live status.
 pub async fn catalog_models(
     State(host): State<Arc<ModelHost>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Query(query): Query<CatalogQuery>,
 ) -> Response {
     let models_dir = query
@@ -265,6 +350,19 @@ pub async fn catalog_models(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    if let Some(ref requested_dir) = models_dir {
+        let roots = configured_model_roots(&host);
+        if !is_path_within_roots(requested_dir, &roots)
+            && let Err(resp) = authorize_admin_control(
+                &host,
+                peer,
+                &headers,
+                "GET /v1/models/catalog (custom models_dir)",
+            )
+        {
+            return resp;
+        }
+    }
     let host_bg = Arc::clone(&host);
     match tokio::task::spawn_blocking(move || {
         build_catalog_response(&host_bg, models_dir.as_deref())
@@ -281,7 +379,14 @@ pub async fn catalog_models(
 
 /// `POST /v1/models/unload` (alias `POST /v1/models/offload`) — offload the loaded model to
 /// 0 GiB idle mode while keeping the HTTP listener alive on the same port.
-pub async fn unload_model(State(host): State<Arc<ModelHost>>) -> Response {
+pub async fn unload_model(
+    State(host): State<Arc<ModelHost>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(resp) = authorize_admin_control(&host, peer, &headers, "POST /v1/models/unload") {
+        return resp;
+    }
     if host.current().is_none() {
         return (
             StatusCode::OK,
@@ -443,7 +548,15 @@ fn prepare_switch_request(
         .map_err(|err| (StatusCode::BAD_REQUEST, format!("{err:#}")))?;
 
     let previous_model = host.live_model();
-    let env_kv_dtype = std::env::var("ATLAS_KV_DTYPE").ok();
+    let live_env_kv_dtype = std::env::var("ATLAS_KV_DTYPE").ok();
+    let next_env_kv_dtype =
+        crate::main_modules::swap_env::operator_environment_value("ATLAS_KV_DTYPE")
+            .and_then(|v| v.into_string().ok())
+            .or_else(|| {
+                profile
+                    .as_ref()
+                    .and_then(|p| p.env.get("ATLAS_KV_DTYPE").cloned())
+            });
     let already_loaded = host.current().is_some()
         && host.args().as_ref().is_some_and(|live_args| {
             is_already_loaded_with_env(
@@ -451,7 +564,8 @@ fn prepare_switch_request(
                 &next_args,
                 &entry.path,
                 req,
-                env_kv_dtype.as_deref(),
+                live_env_kv_dtype.as_deref(),
+                next_env_kv_dtype.as_deref(),
             )
         });
 
@@ -471,8 +585,13 @@ fn prepare_switch_request(
 /// process-boundary switch while preserving the listener port and process flags.
 pub async fn switch_model(
     State(host): State<Arc<ModelHost>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     req: Result<Json<SwitchRequest>, JsonRejection>,
 ) -> Response {
+    if let Err(resp) = authorize_admin_control(&host, peer, &headers, "POST /v1/models/switch") {
+        return resp;
+    }
     let Json(req) = match req {
         Ok(r) => r,
         Err(err) => {
@@ -559,6 +678,35 @@ pub async fn switch_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::http::{HeaderValue, header};
+
+    fn loopback_peer() -> SocketAddr {
+        "127.0.0.1:41234".parse().expect("loopback peer")
+    }
+
+    fn remote_peer() -> SocketAddr {
+        "203.0.113.10:41234".parse().expect("remote peer")
+    }
+
+    fn host_with_scoped_auth() -> Arc<ModelHost> {
+        let dir = tempfile::tempdir().expect("auth tempdir");
+        let path = dir.path().join("tokens.txt");
+        std::fs::write(&path, "read:read-tok\ninference:inf-tok\nadmin:adm-tok\n")
+            .expect("write tokens");
+        let cfg = crate::auth::AuthConfig::from_file(&path).expect("parse tokens");
+        let host = Arc::new(ModelHost::empty());
+        host.set_auth(Some(Arc::new(cfg)));
+        host
+    }
+
+    fn bearer_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).expect("header value"),
+        );
+        headers
+    }
 
     async fn body_json(resp: Response) -> serde_json::Value {
         let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
@@ -579,9 +727,11 @@ mod tests {
         .expect("write config");
         std::fs::write(model_dir.join("model.safetensors"), b"stub-weights").expect("write shard");
 
-        let host = Arc::new(ModelHost::empty());
+        let host = host_with_scoped_auth();
         let resp = catalog_models(
             State(host),
+            ConnectInfo(loopback_peer()),
+            bearer_headers("adm-tok"),
             Query(CatalogQuery {
                 models_dir: Some(tmp.path().to_string_lossy().into_owned()),
             }),
@@ -602,8 +752,13 @@ mod tests {
 
     #[tokio::test]
     async fn unload_is_idempotent_when_host_is_already_idle() {
-        let host = Arc::new(ModelHost::empty());
-        let resp = unload_model(State(host)).await;
+        let host = host_with_scoped_auth();
+        let resp = unload_model(
+            State(host),
+            ConnectInfo(loopback_peer()),
+            bearer_headers("adm-tok"),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         let json = body_json(resp).await;
         assert_eq!(json["status"], "idle");
@@ -627,11 +782,14 @@ mod tests {
         .expect("write config");
         std::fs::write(unsupported.join("model.safetensors"), b"weights").expect("write shard");
 
-        let host = Arc::new(ModelHost::empty());
+        let host = host_with_scoped_auth();
+        let adm = bearer_headers("adm-tok");
 
         // 1. Unknown model name -> 400 Bad Request
         let resp = switch_model(
             State(Arc::clone(&host)),
+            ConnectInfo(loopback_peer()),
+            adm.clone(),
             Ok(Json(SwitchRequest {
                 model: "no-such-checkpoint-anywhere-xyz".to_string(),
                 models_dir: Some(tmp.path().to_string_lossy().into_owned()),
@@ -647,6 +805,8 @@ mod tests {
         // 2. Model with no compiled kernels -> 400 Bad Request (fail-closed preflight)
         let resp = switch_model(
             State(Arc::clone(&host)),
+            ConnectInfo(loopback_peer()),
+            adm.clone(),
             Ok(Json(SwitchRequest {
                 model: "Unsupported-Arch-NVFP4".to_string(),
                 models_dir: Some(tmp.path().to_string_lossy().into_owned()),
@@ -669,6 +829,8 @@ mod tests {
         // 3. Explicit nonexistent draft_model -> 400 Bad Request
         let resp = switch_model(
             State(host),
+            ConnectInfo(loopback_peer()),
+            adm,
             Ok(Json(SwitchRequest {
                 model: "Unsupported-Arch-NVFP4".to_string(),
                 models_dir: Some(tmp.path().to_string_lossy().into_owned()),
@@ -684,7 +846,7 @@ mod tests {
 
     #[tokio::test]
     async fn switch_returns_409_conflict_while_transition_is_in_flight() {
-        let host = Arc::new(ModelHost::empty());
+        let host = host_with_scoped_auth();
         assert!(host.try_begin_transition());
         assert!(
             !host.try_begin_transition(),
@@ -693,6 +855,8 @@ mod tests {
 
         let resp = switch_model(
             State(Arc::clone(&host)),
+            ConnectInfo(loopback_peer()),
+            bearer_headers("adm-tok"),
             Ok(Json(SwitchRequest {
                 model: "anything".to_string(),
                 models_dir: None,
@@ -708,6 +872,163 @@ mod tests {
         host.finish_transition();
         assert!(host.try_begin_transition());
         host.finish_transition();
+    }
+
+    #[tokio::test]
+    async fn write_gate_rejects_unauthenticated_keyless_and_non_admin_model_control() {
+        let keyless_host = Arc::new(ModelHost::empty());
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8899"));
+
+        // Keyless without X-Flux-Admin-Token -> 403 Forbidden on unload and switch.
+        let resp = unload_model(
+            State(Arc::clone(&keyless_host)),
+            ConnectInfo(loopback_peer()),
+            local_headers.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        let resp = switch_model(
+            State(Arc::clone(&keyless_host)),
+            ConnectInfo(loopback_peer()),
+            local_headers.clone(),
+            Ok(Json(SwitchRequest {
+                model: "anything".to_string(),
+                models_dir: None,
+                draft_model: None,
+                max_seq_len: None,
+                max_batch_size: None,
+                kv_cache_dtype: None,
+            })),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Keyless WriteGate accepts exact admin token on loopback with local Host,
+        // rejects remote peer, proxied headers, foreign origin, and wrong token.
+        let mut valid_keyless = local_headers.clone();
+        valid_keyless.insert(
+            crate::runtime_settings::local_admin::HEADER,
+            HeaderValue::from_static("secret-local-token"),
+        );
+        assert!(
+            authorize_admin_control_with_token(
+                &keyless_host,
+                loopback_peer(),
+                &valid_keyless,
+                "POST /v1/models/switch",
+                Some("secret-local-token"),
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            authorize_admin_control_with_token(
+                &keyless_host,
+                remote_peer(),
+                &valid_keyless,
+                "POST /v1/models/switch",
+                Some("secret-local-token"),
+            )
+            .unwrap_err()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut proxied = valid_keyless.clone();
+        proxied.insert("x-forwarded-for", HeaderValue::from_static("1.2.3.4"));
+        assert_eq!(
+            authorize_admin_control_with_token(
+                &keyless_host,
+                loopback_peer(),
+                &proxied,
+                "POST /v1/models/switch",
+                Some("secret-local-token"),
+            )
+            .unwrap_err()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        let mut wrong_tok = local_headers.clone();
+        wrong_tok.insert(
+            crate::runtime_settings::local_admin::HEADER,
+            HeaderValue::from_static("wrong-token"),
+        );
+        assert_eq!(
+            authorize_admin_control_with_token(
+                &keyless_host,
+                loopback_peer(),
+                &wrong_tok,
+                "POST /v1/models/switch",
+                Some("secret-local-token"),
+            )
+            .unwrap_err()
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Auth-enabled host rejects read: and inference: tokens on unload & switch.
+        let auth_host = host_with_scoped_auth();
+        for tok in ["read-tok", "inf-tok"] {
+            let resp = unload_model(
+                State(Arc::clone(&auth_host)),
+                ConnectInfo(loopback_peer()),
+                bearer_headers(tok),
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "unload for {tok}");
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_models_dir_override_blocks_read_scope_and_keyless_arbitrary_scans() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let sub = tmp.path().join("subdir");
+        std::fs::create_dir_all(&sub).expect("mkdir sub");
+
+        // Canonical root containment check allows subdirectories and rejects escapes.
+        assert!(is_path_within_roots(&sub, &[tmp.path().to_path_buf()]));
+        assert!(!is_path_within_roots(
+            Path::new("/etc"),
+            &[tmp.path().to_path_buf()]
+        ));
+
+        // Read-scoped API key cannot override models_dir to scan `/etc` (403).
+        let auth_host = host_with_scoped_auth();
+        let resp = catalog_models(
+            State(Arc::clone(&auth_host)),
+            ConnectInfo(loopback_peer()),
+            bearer_headers("read-tok"),
+            Query(CatalogQuery {
+                models_dir: Some("/etc".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // Read-scoped API key CAN call GET /v1/models/catalog without models_dir override.
+        let resp = catalog_models(
+            State(auth_host),
+            ConnectInfo(loopback_peer()),
+            bearer_headers("read-tok"),
+            Query(CatalogQuery { models_dir: None }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Keyless caller without admin token cannot override models_dir to `/etc` (403).
+        let keyless_host = Arc::new(ModelHost::empty());
+        let mut local_headers = HeaderMap::new();
+        local_headers.insert(header::HOST, HeaderValue::from_static("127.0.0.1:8899"));
+        let resp = catalog_models(
+            State(keyless_host),
+            ConnectInfo(loopback_peer()),
+            local_headers,
+            Query(CatalogQuery {
+                models_dir: Some("/etc".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]
@@ -756,7 +1077,7 @@ mod tests {
             kv_cache_dtype: None,
         };
         assert!(is_already_loaded_with_env(
-            &live, &next, &model_dir, &base_req, None
+            &live, &next, &model_dir, &base_req, None, None
         ));
 
         // Disabling drafter is a real switch.
@@ -768,6 +1089,7 @@ mod tests {
             &next_no_draft,
             &model_dir,
             &base_req,
+            None,
             None
         ));
 
@@ -775,10 +1097,11 @@ mod tests {
         let mut next_seq = next.clone();
         next_seq.max_seq_len = 65536;
         assert!(!is_already_loaded_with_env(
-            &live, &next_seq, &model_dir, &base_req, None
+            &live, &next_seq, &model_dir, &base_req, None, None
         ));
 
-        // Boot-mutated ATLAS_KV_DTYPE=bf16 matches omitted req.kv_cache_dtype (next omitted).
+        // Operator-owned ATLAS_KV_DTYPE=bf16 matches omitted req.kv_cache_dtype symmetrically
+        // whether or not live_args.kv_cache_dtype was populated at boot.
         let mut next_default_kv = next.clone();
         next_default_kv.kv_cache_dtype = None;
         assert!(is_already_loaded_with_env(
@@ -786,11 +1109,27 @@ mod tests {
             &next_default_kv,
             &model_dir,
             &base_req,
+            Some("bf16"),
             Some("bf16")
         ));
+
+        let mut live_env_only_kv = live.clone();
+        live_env_only_kv.kv_cache_dtype = None;
+        assert!(
+            is_already_loaded_with_env(
+                &live_env_only_kv,
+                &next_default_kv,
+                &model_dir,
+                &base_req,
+                Some("bf16"),
+                Some("bf16")
+            ),
+            "symmetric env ATLAS_KV_DTYPE=bf16 with omitted CLI must treat same model as already loaded"
+        );
+
         let explicit_fp8_req = SwitchRequest {
             kv_cache_dtype: Some("fp8".to_string()),
-            ..base_req
+            ..base_req.clone()
         };
         let mut next_explicit_fp8 = next.clone();
         next_explicit_fp8.kv_cache_dtype = Some("fp8".to_string());
@@ -799,7 +1138,30 @@ mod tests {
             &next_explicit_fp8,
             &model_dir,
             &explicit_fp8_req,
+            Some("bf16"),
             Some("bf16")
+        ));
+        assert!(
+            !is_already_loaded_with_env(
+                &live_env_only_kv,
+                &next_explicit_fp8,
+                &model_dir,
+                &explicit_fp8_req,
+                Some("bf16"),
+                Some("bf16")
+            ),
+            "explicit fp8 request must NOT match live model running bf16 via ATLAS_KV_DTYPE"
+        );
+
+        // Profile-owned ATLAS_KV_DTYPE=bf16 that will not persist on re-exec (next_env=None)
+        // must NOT falsely claim already_loaded when next defaults to fp8.
+        assert!(!is_already_loaded_with_env(
+            &live_env_only_kv,
+            &next_default_kv,
+            &model_dir,
+            &base_req,
+            Some("bf16"),
+            None
         ));
     }
 

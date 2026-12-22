@@ -598,6 +598,7 @@ fn preload_skip_with_options(
 ) -> Box<dyn Fn(&str) -> bool> {
     let dsv41_skip = config.model_type == "deepseek_v41";
     let muse_glimmer_skip_vision = config.model_type == "muse_glimmer";
+    let gemma4_skip_vision = config.model_type == "gemma4";
     let qwen4_skip_unused_mtp = config.is_qwen4_exp() && skip_unused_mtp;
     let skip_dsv41_mtp_experts = super::weights::skip_dsv41_mtp_experts(config, model_dir);
     let ple_prefix = (config.is_qwen4_exp()
@@ -627,6 +628,9 @@ fn preload_skip_with_options(
             return true;
         }
         if muse_glimmer_skip_vision && super::weights::is_muse_glimmer_vision_tensor(name) {
+            return true;
+        }
+        if gemma4_skip_vision && super::weights::is_gemma4_vision_tensor(name) {
             return true;
         }
         if let Some((pp_start, pp_end, pp_rank)) = pp_skip {
@@ -680,6 +684,15 @@ fn checkpoint_resident(config: &ModelConfig, model_dir: &Path) -> Result<Residen
     checkpoint_resident_with_options(config, model_dir, false)
 }
 
+/// Non-MTP routed expert safetensors superseded when a dedicated `fq4-k*` / `fq15-k*`
+/// expert pack is present alongside root safetensors (e.g. hybrid DeepSeek-V4.1 checkpoints).
+fn is_superseded_routed_expert_tensor(name: &str) -> bool {
+    !name.starts_with("mtp.")
+        && (name.contains(".ffn.experts.")
+            || name.contains(".ffn.routed_experts.")
+            || name.contains(".mlp.experts."))
+}
+
 fn checkpoint_resident_with_options(
     config: &ModelConfig,
     model_dir: &Path,
@@ -728,8 +741,19 @@ fn checkpoint_resident_with_options(
         res.store = fq4_pack_bytes.saturating_add(spine_resident);
         return Ok(res);
     }
-    let mut res = resident_bytes(tensors, skip.as_ref());
-    res.store = res.store.saturating_add(qtip_apex_pack_bytes);
+    let active_pack_bytes = if qtip_apex_pack_bytes > 0 {
+        qtip_apex_pack_bytes
+    } else {
+        fq4_pack_bytes
+    };
+    let mut res = if active_pack_bytes > 0 {
+        resident_bytes(tensors, &|name| {
+            skip(name) || is_superseded_routed_expert_tensor(name)
+        })
+    } else {
+        resident_bytes(tensors, skip.as_ref())
+    };
+    res.store = res.store.saturating_add(active_pack_bytes);
     Ok(res)
 }
 

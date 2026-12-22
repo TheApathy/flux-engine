@@ -241,6 +241,9 @@ pub fn f32_to_ue4m3_rn(val: f32) -> u8 {
 #[inline]
 #[must_use]
 pub fn f32_to_canonical_e2m1_rn(x: f32) -> u8 {
+    if x.is_nan() {
+        return 0;
+    }
     let abs_x = x.abs();
     // Exact round-to-nearest-even thresholds on `{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}`:
     //   midpoints: 0.25 (even=0), 0.75 (even=2 -> 1.0), 1.25 (even=2 -> 1.0),
@@ -843,8 +846,8 @@ struct PmNode {
     weight: u64,
     is_pkg: bool,
     leaf_sym: u16,
-    left: u16,
-    right: u16,
+    left: u32,
+    right: u32,
 }
 
 /// Computes exact optimal prefix codeword lengths subject to `1 <= L_i <= max_bits`
@@ -883,11 +886,13 @@ pub fn build_bounded_huffman_lengths(freqs: &[u64], max_bits: u8) -> Vec<u8> {
     let m = active.len();
 
     // Arena of previous level nodes so packages can expand exact leaf multiplicities cleanly.
+    // Worst-case node count for `m <= 32768, max_bits <= 15` is `<= 29 * 32768 < 1_000_000`,
+    // which overflows `u16` (65_535) but fits comfortably in `u32`.
     let mut arena: Vec<PmNode> = Vec::with_capacity(m * usize::from(max_bits) * 2);
-    let mut curr_level: Vec<u16> = Vec::with_capacity(2 * m);
+    let mut curr_level: Vec<u32> = Vec::with_capacity(2 * m);
 
     for &(w, sym) in &active {
-        let id = arena.len() as u16;
+        let id = u32::try_from(arena.len()).expect("Package-Merge arena index fits u32");
         arena.push(PmNode {
             weight: w,
             is_pkg: false,
@@ -900,14 +905,14 @@ pub fn build_bounded_huffman_lengths(freqs: &[u64], max_bits: u8) -> Vec<u8> {
 
     for _depth in 2..=max_bits {
         let num_pkgs = curr_level.len() / 2;
-        let mut pkgs: Vec<u16> = Vec::with_capacity(num_pkgs);
+        let mut pkgs: Vec<u32> = Vec::with_capacity(num_pkgs);
         for p in 0..num_pkgs {
             let l = curr_level[2 * p];
             let r = curr_level[2 * p + 1];
-            let w = arena[usize::from(l)]
+            let w = arena[l as usize]
                 .weight
-                .saturating_add(arena[usize::from(r)].weight);
-            let id = arena.len() as u16;
+                .saturating_add(arena[r as usize].weight);
+            let id = u32::try_from(arena.len()).expect("Package-Merge arena index fits u32");
             arena.push(PmNode {
                 weight: w,
                 is_pkg: true,
@@ -919,14 +924,14 @@ pub fn build_bounded_huffman_lengths(freqs: &[u64], max_bits: u8) -> Vec<u8> {
         }
 
         // Merge sorted `active` leaves with sorted `pkgs` (leaves win ties for shallower worst-case depth).
-        let mut next_level: Vec<u16> = Vec::with_capacity(m + num_pkgs);
+        let mut next_level: Vec<u32> = Vec::with_capacity(m + num_pkgs);
         let mut li = 0usize;
         let mut pi = 0usize;
         while li < m && pi < pkgs.len() {
             let (lw, lsym) = active[li];
-            let pw = arena[usize::from(pkgs[pi])].weight;
+            let pw = arena[pkgs[pi] as usize].weight;
             if lw <= pw {
-                let id = arena.len() as u16;
+                let id = u32::try_from(arena.len()).expect("Package-Merge arena index fits u32");
                 arena.push(PmNode {
                     weight: lw,
                     is_pkg: false,
@@ -943,7 +948,7 @@ pub fn build_bounded_huffman_lengths(freqs: &[u64], max_bits: u8) -> Vec<u8> {
         }
         while li < m {
             let (lw, lsym) = active[li];
-            let id = arena.len() as u16;
+            let id = u32::try_from(arena.len()).expect("Package-Merge arena index fits u32");
             arena.push(PmNode {
                 weight: lw,
                 is_pkg: false,
@@ -963,9 +968,9 @@ pub fn build_bounded_huffman_lengths(freqs: &[u64], max_bits: u8) -> Vec<u8> {
 
     // Select the minimum-weight `2*m - 2` items at `max_bits` and count leaf occurrences.
     let take_count = 2 * m - 2;
-    let mut stack: Vec<u16> = curr_level[..take_count].to_vec();
+    let mut stack: Vec<u32> = curr_level[..take_count].to_vec();
     while let Some(node_id) = stack.pop() {
-        let node = arena[usize::from(node_id)];
+        let node = arena[node_id as usize];
         if node.is_pkg {
             stack.push(node.left);
             stack.push(node.right);
@@ -2950,5 +2955,28 @@ mod tests {
             let decoded = df4.decode().expect("decode real nvfp4");
             assert_bit_exact_dequant(&raw, &decoded);
         }
+    }
+
+    #[test]
+    fn test_bounded_huffman_lengths_large_alphabet_no_u16_wrap() {
+        // m = 3000, max_bits = 12 => arena exceeds u16::MAX (65_535).
+        let freqs = vec![1u64; 3000];
+        let lengths = build_bounded_huffman_lengths(&freqs, 12);
+        assert_eq!(lengths.len(), 3000);
+        assert!(
+            lengths.iter().all(|&l| (1..=12).contains(&l)),
+            "all active symbols must receive valid lengths in 1..=12"
+        );
+        let kraft: u32 = lengths.iter().map(|&l| 1u32 << (12 - l)).sum();
+        assert_eq!(kraft, 1u32 << 12, "Kraft equality must hold exactly");
+    }
+
+    #[test]
+    fn test_canonical_e2m1_rn_nan_maps_to_zero() {
+        assert_eq!(f32_to_canonical_e2m1_rn(f32::NAN), 0);
+        assert_eq!(f32_to_canonical_e2m1_rn(-f32::NAN), 0);
+        assert_eq!(f32_to_canonical_e2m1_rn(f32::from_bits(0x7F80_0001)), 0);
+        assert_eq!(f32_to_canonical_e2m1_rn(6.0), 7);
+        assert_eq!(f32_to_canonical_e2m1_rn(-6.0), 0x0F);
     }
 }

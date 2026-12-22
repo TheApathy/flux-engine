@@ -406,12 +406,22 @@ pub fn start_chunked_prefill_with_defer(
             } else {
                 model.resume_conversation(&mut seq, &prep.prompt_tokens)?
             };
+            let slot_before_nvme = seq.slot_idx;
             if first_start == 0 && !seq.collect_prompt_logprobs {
                 first_start = super::nvme_prefix_cache::try_restore_before_prefill(
                     model,
                     &mut seq,
                     &prep.prompt_tokens,
                 );
+            }
+            if seq.slot_idx != slot_before_nvme {
+                if let Some(proof) = reset_proof.as_mut() {
+                    *proof = super::continuation::ResetProofPayload::from_claimed_seq(
+                        &seq,
+                        req_prefix_hash,
+                    );
+                }
+                super::qwen4_batch_route::record_request_admission(model, &seq, total, max_tokens);
             }
             resumed_start = first_start;
             if first_start > 0 {
@@ -690,13 +700,15 @@ pub fn start_chunked_prefill_with_defer(
 
 /// Whether prefill first-token sampling must enforce an active content grammar.
 /// Mirrors [`initial_thinking_state`]: skip when the prompt opened `<think>` or
-/// Muse Glimmer's `to=self` reasoning channel.
+/// Muse Glimmer's `to=self` reasoning channel, and apply immediately when the
+/// model emits its own opener (`!prompt_opens_think()`, e.g. Gemma 4 / Mistral).
 #[must_use]
 pub(super) fn prefill_first_token_applies_grammar(
     enable_thinking: bool,
     think_end_token: Option<u32>,
 ) -> bool {
-    !(enable_thinking && (think_end_token.is_some() || crate::muse_glimmer::serving()))
+    !(enable_thinking
+        && ((think_end_token.is_some() && prompt_opens_think()) || crate::muse_glimmer::serving()))
 }
 
 /// Advance a prefill request's content grammar on its first sampled token.
@@ -857,11 +869,12 @@ pub(super) fn finalize_prefill_first_token(
         0,
         req_min_tokens,
     );
-    let initial_thinking = initial_thinking_state_with_grammar(
+    let initial_thinking = initial_thinking_state_with_grammar_and_start(
         req_enable_thinking,
         spontaneous_think,
         first,
         think_end_token,
+        think_start_token,
         eos_tokens,
         req_thinking_budget,
         crate::api::chat::effective_spontaneous_think_budget(spontaneous_think_budget),
