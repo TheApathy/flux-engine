@@ -119,6 +119,14 @@ pub(crate) fn prepare(
     };
     let rendered = request::render_request(body)
         .map_err(|e| bad_request(e.message.clone(), e.param.as_deref()))?;
+    if let Err(err) = super::chat::image_admission::validate(
+        rendered.images.len(),
+        state.dsv41_vision.is_some(),
+        state.max_batch_size,
+        state.yarn_context,
+    ) {
+        return Err(bad_request(err.into(), Some("messages")));
+    }
     let text_ids = escaped_prompt_ids(&state.tokenizer, body, &rendered)
         .map_err(|e| bad_request(format!("Tokenization error: {e}"), None))?;
     let max_tokens_cap = context_budget(text_ids.len(), rendered.images.len(), state.max_seq_len)
@@ -652,6 +660,61 @@ mod tests {
         assert_eq!(id.len(), "call_".len() + 24, "{id}");
         assert!(id.starts_with("call_"));
         assert!(id[5..].chars().all(|c| c.is_ascii_hexdigit()), "{id}");
+    }
+
+    #[test]
+    fn content_blocks_images_are_subject_to_image_admission_guards() {
+        let blocks: Vec<serde_json::Value> = (0..9)
+            .map(|i| {
+                serde_json::json!({
+                    "type": "image",
+                    "url": format!("data:image/png;base64,iVBORw0KGgo={i}")
+                })
+            })
+            .collect();
+        let body = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": "hi",
+                "content_blocks": blocks,
+            }]
+        });
+        let rendered = request::render_request(&body).expect("render content_blocks");
+        assert_eq!(rendered.images.len(), 9);
+        assert!(
+            super::super::chat::image_admission::validate(rendered.images.len(), true, 1, false)
+                .unwrap_err()
+                .contains("multimodal_image_limit")
+        );
+
+        let one_img_body = serde_json::json!({
+            "messages": [{
+                "role": "user",
+                "content": "hi",
+                "content_blocks": [{"type": "image", "url": "data:image/png;base64,iVBORw0KGgo="}],
+            }]
+        });
+        let one_img = request::render_request(&one_img_body).expect("render single image block");
+        assert_eq!(one_img.images.len(), 1);
+        assert!(
+            super::super::chat::image_admission::validate(one_img.images.len(), true, 1, true)
+                .unwrap_err()
+                .contains("unsupported_multimodal_context")
+        );
+        assert!(
+            super::super::chat::image_admission::validate(one_img.images.len(), false, 1, false)
+                .unwrap_err()
+                .contains("unsupported_multimodal_model")
+        );
+        assert!(
+            super::super::chat::image_admission::validate(one_img.images.len(), true, 0, false)
+                .unwrap_err()
+                .contains("unsupported_multimodal_concurrency")
+        );
+        assert!(
+            super::super::chat::image_admission::validate(one_img.images.len(), true, 1, false)
+                .is_ok()
+        );
     }
 
     #[test]

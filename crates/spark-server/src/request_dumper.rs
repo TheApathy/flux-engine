@@ -41,14 +41,46 @@ struct DumpInner {
 }
 
 impl DumpHandle {
-    /// Open `path` in append mode, creating it if missing. Errors are
-    /// surfaced to the caller (startup) so the user knows immediately
+    /// Open `path` in append mode, creating it if missing (`0o600` + `O_NOFOLLOW`
+    /// on Unix so transcripts are owner-private and symlinks are refused).
+    /// Errors are surfaced to the caller (startup) so the user knows immediately
     /// if the path is bad.
     pub fn open(path: std::path::PathBuf) -> std::io::Result<Self> {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)?;
+        Self::open_inner(path, false)
+    }
+
+    /// Exclusively create a brand-new dump file (`create_new(true)`, plus `0o600`
+    /// and `O_NOFOLLOW` on Unix). Used for `--dump` (`<auto>`) in `$TMPDIR`.
+    pub fn open_exclusive(path: std::path::PathBuf) -> std::io::Result<Self> {
+        Self::open_inner(path, true)
+    }
+
+    /// Resolve and open a `--dump` CLI argument. `"<auto>"` opens an exclusive
+    /// `0o600` `O_NOFOLLOW` file with a PID + random nonce suffix; explicit paths
+    /// open in `0o600` `O_NOFOLLOW` append mode.
+    pub fn open_arg(arg: &str) -> std::io::Result<Self> {
+        let path = resolve_path(arg);
+        if arg == "<auto>" {
+            Self::open_exclusive(path)
+        } else {
+            Self::open(path)
+        }
+    }
+
+    fn open_inner(path: std::path::PathBuf, exclusive: bool) -> std::io::Result<Self> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.append(true);
+        if exclusive {
+            opts.create_new(true);
+        } else {
+            opts.create(true);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = opts.open(&path)?;
         Ok(Self {
             inner: Arc::new(DumpInner {
                 writer: Mutex::new(std::io::BufWriter::new(file)),
@@ -177,16 +209,35 @@ fn iso8601_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
 }
 
+fn auto_nonce_hex() -> String {
+    use ring::rand::{SecureRandom, SystemRandom};
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(0);
+    let mut bytes = [0u8; 8];
+    if SystemRandom::new().fill(&mut bytes).is_ok() {
+        let val = u64::from_le_bytes(bytes);
+        format!("{val:016x}")
+    } else {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .subsec_nanos() as u64;
+        let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!("{:016x}", nanos.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seq)
+    }
+}
+
 /// Resolve the `--dump` argument to a final file path. `"<auto>"`
-/// (from clap's `default_missing_value`) maps to a timestamped file
-/// under `$TMPDIR`; anything else is treated as an explicit path.
+/// (from clap's `default_missing_value`) maps to a timestamp + PID + random
+/// nonce file under `$TMPDIR`; anything else is treated as an explicit path.
 pub fn resolve_path(arg: &str) -> std::path::PathBuf {
     if arg == "<auto>" {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        std::env::temp_dir().join(format!("atlas-dump-{ts}.jsonl"))
+        let pid = std::process::id();
+        let nonce = auto_nonce_hex();
+        std::env::temp_dir().join(format!("atlas-dump-{ts}-{pid}-{nonce}.jsonl"))
     } else {
         std::path::PathBuf::from(arg)
     }
@@ -254,5 +305,60 @@ mod tests {
         assert_eq!(s.len(), 24, "{s}");
         assert!(s.ends_with('Z'));
         assert_eq!(s.as_bytes()[10], b'T');
+    }
+
+    #[test]
+    fn resolve_auto_includes_pid_and_unique_nonce() {
+        let p1 = resolve_path("<auto>");
+        let p2 = resolve_path("<auto>");
+        let n1 = p1.file_name().unwrap().to_string_lossy();
+        let n2 = p2.file_name().unwrap().to_string_lossy();
+        let pid_seg = format!("-{}-", std::process::id());
+        assert!(n1.contains(&pid_seg), "missing PID in {n1}");
+        assert!(n2.contains(&pid_seg), "missing PID in {n2}");
+        assert!(n1.ends_with(".jsonl"), "{n1}");
+        assert_ne!(p1, p2, "auto dump paths must include a unique nonce");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn auto_dump_uses_0600_create_new_and_refuses_symlinks() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. open_arg("<auto>") creates a 0o600 owner-only file.
+        let auto = DumpHandle::open_arg("<auto>").expect("open_arg auto");
+        let auto_path = auto.path().to_path_buf();
+        let mode = std::fs::symlink_metadata(&auto_path)
+            .expect("metadata")
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "auto dump must be mode 0600, got {mode:o}");
+        drop(auto);
+        let _ = std::fs::remove_file(&auto_path);
+
+        // 2. open_exclusive fails if the path already exists.
+        let existing = dir.path().join("already-there.jsonl");
+        let _first = DumpHandle::open_exclusive(existing.clone()).expect("first exclusive open");
+        let err = DumpHandle::open_exclusive(existing)
+            .err()
+            .expect("second exclusive open must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+
+        // 3. Both open and open_exclusive refuse symlinks via O_NOFOLLOW.
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, "untouched").expect("write victim");
+        let link = dir.path().join("symlink-dump.jsonl");
+        symlink(&victim, &link).expect("create symlink");
+        assert!(
+            DumpHandle::open(link.clone()).is_err(),
+            "open must refuse symlink via O_NOFOLLOW"
+        );
+        assert!(
+            DumpHandle::open_exclusive(link).is_err(),
+            "open_exclusive must refuse symlink via O_NOFOLLOW"
+        );
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
     }
 }

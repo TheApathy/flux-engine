@@ -15,10 +15,11 @@ impl ModelConfig {
         self.hidden_size.saturating_mul(self.hc_count.max(1))
     }
 
-    /// GQA ratio: number of Q heads per KV head.
+    /// GQA ratio: number of Q heads per KV head (guaranteed `>= 1`).
     pub fn gqa_ratio(&self) -> usize {
         self.num_attention_heads
             .checked_div(self.num_key_value_heads)
+            .filter(|&r| r > 0)
             .unwrap_or(1)
     }
 
@@ -121,32 +122,68 @@ impl ModelConfig {
         }
     }
 
+    /// Checked SSM projection output size: Q + K + V + Z concatenated.
+    #[must_use]
+    pub fn checked_ssm_qkvz_size(&self) -> Option<usize> {
+        let qk = self
+            .linear_num_key_heads
+            .checked_mul(self.linear_key_head_dim)?
+            .checked_mul(2)?;
+        let vz = self
+            .linear_num_value_heads
+            .checked_mul(self.linear_value_head_dim)?
+            .checked_mul(2)?;
+        qk.checked_add(vz)
+    }
+
     /// SSM projection output size: Q + K + V + Z concatenated.
     pub fn ssm_qkvz_size(&self) -> usize {
-        let q = self.linear_num_key_heads * self.linear_key_head_dim;
-        let k = self.linear_num_key_heads * self.linear_key_head_dim;
-        let v = self.linear_num_value_heads * self.linear_value_head_dim;
-        let z = self.linear_num_value_heads * self.linear_value_head_dim;
-        q + k + v + z
+        self.checked_ssm_qkvz_size()
+            .expect("ModelConfig::ssm_qkvz_size overflowed usize")
+    }
+
+    /// Checked SSM QKV projection output size (without Z): Q + K + V.
+    #[must_use]
+    pub fn checked_ssm_qkv_size(&self) -> Option<usize> {
+        let qk = self
+            .linear_num_key_heads
+            .checked_mul(self.linear_key_head_dim)?
+            .checked_mul(2)?;
+        let v = self
+            .linear_num_value_heads
+            .checked_mul(self.linear_value_head_dim)?;
+        qk.checked_add(v)
     }
 
     /// SSM QKV projection output size (without Z): Q + K + V.
     pub fn ssm_qkv_size(&self) -> usize {
-        let q = self.linear_num_key_heads * self.linear_key_head_dim;
-        let k = self.linear_num_key_heads * self.linear_key_head_dim;
-        let v = self.linear_num_value_heads * self.linear_value_head_dim;
-        q + k + v
+        self.checked_ssm_qkv_size()
+            .expect("ModelConfig::ssm_qkv_size overflowed usize")
+    }
+
+    /// Checked SSM Z gate projection output size.
+    #[must_use]
+    pub fn checked_ssm_z_size(&self) -> Option<usize> {
+        self.linear_num_value_heads
+            .checked_mul(self.linear_value_head_dim)
     }
 
     /// SSM Z gate projection output size.
     pub fn ssm_z_size(&self) -> usize {
-        self.linear_num_value_heads * self.linear_value_head_dim
+        self.checked_ssm_z_size()
+            .expect("ModelConfig::ssm_z_size overflowed usize")
+    }
+
+    /// Checked SSM beta+alpha projection output size.
+    #[must_use]
+    pub fn checked_ssm_ba_size(&self) -> Option<usize> {
+        self.linear_num_value_heads.checked_mul(2)
     }
 
     /// SSM beta+alpha projection output size.
     pub fn ssm_ba_size(&self) -> usize {
-        // beta: num_value_heads, alpha: num_value_heads
-        self.linear_num_value_heads * 2
+        self.checked_ssm_ba_size()
+            .expect("ModelConfig::ssm_ba_size overflowed usize")
     }
 
     /// Range of expert indices local to this EP rank.
@@ -369,46 +406,96 @@ impl ModelConfig {
         }
     }
 
+    /// Checked Mamba-2 `d_inner = mamba_num_heads * mamba_head_dim`.
+    #[must_use]
+    pub fn checked_mamba2_d_inner(&self) -> Option<usize> {
+        self.mamba_num_heads.checked_mul(self.mamba_head_dim)
+    }
+
     /// Mamba-2 d_inner = mamba_num_heads * mamba_head_dim.
     pub fn mamba2_d_inner(&self) -> usize {
-        self.mamba_num_heads * self.mamba_head_dim
+        self.checked_mamba2_d_inner()
+            .expect("ModelConfig::mamba2_d_inner overflowed usize")
+    }
+
+    /// Checked Mamba-2 `d_xBC = d_inner + 2 * n_groups * ssm_state_size`.
+    #[must_use]
+    pub fn checked_mamba2_d_xbc(&self) -> Option<usize> {
+        let bc = 2usize
+            .checked_mul(self.n_groups)?
+            .checked_mul(self.ssm_state_size)?;
+        self.checked_mamba2_d_inner()?.checked_add(bc)
     }
 
     /// Mamba-2 d_xBC = d_inner + 2 * n_groups * ssm_state_size.
     /// This is the dimension that goes through conv1d (x + B + C concatenated).
     pub fn mamba2_d_xbc(&self) -> usize {
-        self.mamba2_d_inner() + 2 * self.n_groups * self.ssm_state_size
+        self.checked_mamba2_d_xbc()
+            .expect("ModelConfig::mamba2_d_xbc overflowed usize")
+    }
+
+    /// Checked Mamba-2 `in_proj` output size = `z + xBC + dt`.
+    #[must_use]
+    pub fn checked_mamba2_in_proj_size(&self) -> Option<usize> {
+        self.checked_mamba2_d_inner()?
+            .checked_add(self.checked_mamba2_d_xbc()?)?
+            .checked_add(self.mamba_num_heads)
     }
 
     /// Mamba-2 in_proj output size = z + xBC + dt.
     pub fn mamba2_in_proj_size(&self) -> usize {
-        self.mamba2_d_inner() + self.mamba2_d_xbc() + self.mamba_num_heads
+        self.checked_mamba2_in_proj_size()
+            .expect("ModelConfig::mamba2_in_proj_size overflowed usize")
+    }
+
+    /// Checked per-layer SSM hidden state size in bytes (FP32).
+    #[must_use]
+    pub fn checked_ssm_h_state_bytes(&self) -> Option<usize> {
+        if self.mamba_num_heads > 0 && self.mamba_head_dim > 0 {
+            self.mamba_num_heads
+                .checked_mul(self.mamba_head_dim)?
+                .checked_mul(self.ssm_state_size)?
+                .checked_mul(4)
+        } else {
+            self.linear_num_value_heads
+                .checked_mul(self.linear_value_head_dim)?
+                .checked_mul(self.linear_key_head_dim)?
+                .checked_mul(4)
+        }
     }
 
     /// Per-layer SSM hidden state size in bytes (FP32).
     /// Dispatches on SSM architecture: Mamba-2 vs GDN, using config fields.
     pub fn ssm_h_state_bytes(&self) -> usize {
+        self.checked_ssm_h_state_bytes()
+            .expect("ModelConfig::ssm_h_state_bytes overflowed usize")
+    }
+
+    /// Checked per-layer SSM conv state size in bytes (FP32).
+    #[must_use]
+    pub fn checked_ssm_conv_state_bytes(&self) -> Option<usize> {
+        let d_conv = self.linear_conv_kernel_dim;
         if self.mamba_num_heads > 0 && self.mamba_head_dim > 0 {
-            // Mamba-2: h[num_heads, head_dim, state_size] FP32
-            self.mamba_num_heads * self.mamba_head_dim * self.ssm_state_size * 4
+            self.checked_mamba2_d_xbc()?
+                .checked_mul(d_conv)?
+                .checked_mul(4)
         } else {
-            // GDN: h[nv, vd, kd] FP32
-            self.linear_num_value_heads * self.linear_value_head_dim * self.linear_key_head_dim * 4
+            let conv_dim = self
+                .linear_num_key_heads
+                .checked_mul(self.linear_key_head_dim)?
+                .checked_mul(2)?
+                .checked_add(
+                    self.linear_num_value_heads
+                        .checked_mul(self.linear_value_head_dim)?,
+                )?;
+            conv_dim.checked_mul(d_conv)?.checked_mul(4)
         }
     }
 
     /// Per-layer SSM conv state size in bytes (FP32).
     pub fn ssm_conv_state_bytes(&self) -> usize {
-        let d_conv = self.linear_conv_kernel_dim;
-        if self.mamba_num_heads > 0 && self.mamba_head_dim > 0 {
-            // Mamba-2: conv: [d_xBC, d_conv] FP32
-            self.mamba2_d_xbc() * d_conv * 4
-        } else {
-            // GDN: conv: [conv_dim, d_conv] FP32
-            let conv_dim = self.linear_num_key_heads * self.linear_key_head_dim * 2
-                + self.linear_num_value_heads * self.linear_value_head_dim;
-            conv_dim * d_conv * 4
-        }
+        self.checked_ssm_conv_state_bytes()
+            .expect("ModelConfig::ssm_conv_state_bytes overflowed usize")
     }
 
     /// SSM state normalization dimensions: (num_heads, k_dim, v_dim).

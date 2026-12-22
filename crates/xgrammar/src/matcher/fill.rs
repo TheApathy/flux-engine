@@ -21,11 +21,18 @@
 // into the packed `i32` mask, adding stop tokens when the root rule can
 // complete and clearing special tokens.
 
+use ahash::AHashSet;
+
 use crate::compiler::StoreType;
+use crate::earley::ParserState;
 use crate::support::int_set::{intset_intersection, intset_union};
 
 use super::bitmask::BitmaskSlice;
 use super::matcher::{FillScratch, GrammarMatcher};
+
+/// Maximum number of forced bytes collected by [`GrammarMatcher::find_jump_forward_string`].
+/// Bounds CPU and Earley-stack memory on non-completing cyclic grammars.
+pub const MAX_JUMP_FORWARD_BYTES: usize = 4096;
 
 impl GrammarMatcher {
     /// Fill `bitmask` with the set of tokens acceptable for the next
@@ -52,8 +59,9 @@ impl GrammarMatcher {
         let vocab_size = self.tokenizer_info().vocab_size();
         let words = super::bitmask::bitmask_size(vocab_size);
         let start = index.checked_mul(words).ok_or(FillError::BadIndex)?;
+        let end = start.checked_add(words).ok_or(FillError::BadIndex)?;
         let slice = bitmask
-            .get_mut(start..start + words)
+            .get_mut(start..end)
             .ok_or(FillError::BufferTooSmall)?;
         let mut view = BitmaskSlice::new(slice, vocab_size).ok_or(FillError::BufferTooSmall)?;
 
@@ -253,11 +261,9 @@ impl GrammarMatcher {
                     view.set(tid, true);
                 }
             }
-            if allow_stop {
-                for &id in self.stop_token_ids() {
-                    if id >= 0 && (id as usize) < vocab_size {
-                        view.set(id as usize, true);
-                    }
+            for &id in self.stop_token_ids() {
+                if id >= 0 && (id as usize) < vocab_size {
+                    view.set(id as usize, allow_stop);
                 }
             }
         } else {
@@ -297,8 +303,24 @@ impl GrammarMatcher {
         }
         let mut result = Vec::new();
         let mut advanced = 0usize;
+        let mut seen_states: AHashSet<Vec<ParserState>> = AHashSet::new();
         loop {
-            if self.parser.is_completed() {
+            if self.parser.is_completed() || result.len() >= MAX_JUMP_FORWARD_BYTES {
+                break;
+            }
+            let mut active = self.parser.latest_scanable_states().to_vec();
+            active.sort_unstable_by_key(|s| {
+                (
+                    s.rule_id,
+                    s.sequence_id,
+                    s.element_id,
+                    s.rule_start_pos,
+                    s.sub_element_id,
+                    s.repeat_count,
+                    s.partial_codepoint,
+                )
+            });
+            if !seen_states.insert(active) {
                 break;
             }
             let mask = self.parser.acceptable_byte_mask();

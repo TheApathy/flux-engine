@@ -349,7 +349,11 @@ impl TransformerModel {
         stream: u64,
     ) -> Result<DevicePtr> {
         let n = tokens.len();
-        assert_eq!(n, seqs.len(), "tokens.len() must equal seqs.len()");
+        anyhow::ensure!(
+            n > 0 && n == seqs.len(),
+            "decode_batch requires non-empty equal slices (tokens.len()={n}, seqs.len()={})",
+            seqs.len()
+        );
         anyhow::ensure!(
             n <= 1 || seqs.iter().all(|seq| seq.rotary_positions.is_identity()),
             "image sequence decode currently requires C1"

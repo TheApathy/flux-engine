@@ -40,8 +40,14 @@ async fn collect_sse_payloads(
     let response = sse_response(
         role_json,
         stream,
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        super::StreamGuard {
+            decremented: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            req_ctx: None,
+            rate_limiter: None,
+            prompt_len: 0,
+            emitted_tokens: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        },
     );
     let body = to_bytes(response.into_body(), 1 << 20)
         .await

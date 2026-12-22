@@ -211,6 +211,7 @@ pub fn step_verify_k3_batched_csk(
             }
             if let Err(e) = save_hidden_for_active_proposer(model, a, v2, 2) {
                 tracing::error!("CSK save hidden for active proposer (row 2): {e:#}");
+                fail_active_proposer_hidden_save(a, "CSK K3 save hidden (row 2)", e);
                 continue;
             }
             if let Err(e) = model.trim_proposer_state(&mut a.seq, 2, 0) {
@@ -257,6 +258,7 @@ pub fn step_verify_k3_batched_csk(
             }
             if let Err(e) = save_hidden_for_active_proposer(model, a, v1, 1) {
                 tracing::error!("CSK save hidden for active proposer (row 1): {e:#}");
+                fail_active_proposer_hidden_save(a, "CSK K3 save hidden (row 1)", e);
                 continue;
             }
             let _mtp_grammar_mask = mtp_grammar_mask_for(a);
@@ -297,6 +299,7 @@ pub fn step_verify_k3_batched_csk(
             }
             if let Err(e) = save_hidden_for_active_proposer(model, a, v0, 0) {
                 tracing::error!("CSK save hidden for active proposer (row 0): {e:#}");
+                fail_active_proposer_hidden_save(a, "CSK K3 save hidden (row 0)", e);
                 continue;
             }
             let _mtp_grammar_mask = mtp_grammar_mask_for(a);

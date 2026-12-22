@@ -12,6 +12,13 @@
 # Prepare offline bundle once (online) and build completely offline (`--network=none`):
 #   bash repro-kit/scripts/build_offline_airgapped.sh all
 
+# Optional airgapped system-library context carrying prefetched NVIDIA `libnccl2` /
+# `libnccl-dev` `.deb` packages staged outside the audited source tree by
+# `repro-kit/scripts/build_offline_airgapped.sh prefetch` and passed via
+# `--build-context nccl-debs=<dir>`. Keeps the source tree 100% free of binaries
+# while satisfying `spark-comm`'s `-lnccl` link and `libnccl.so.2` runtime dep.
+FROM scratch AS nccl-debs
+
 FROM --platform=linux/arm64 nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266 AS builder
 
 ARG FLUX_TARGET_HW=gb10
@@ -51,6 +58,20 @@ RUN set -eu; \
     fi; \
     echo "[AIRGAP AUDIT PASS] 0 prebuilt kernel blobs across $(find /build/kernels -name '*.cu' | wc -l) .cu and $(find /build/crates -name '*.rs' | wc -l) .rs source files."
 
+# Install prefetched offline `libnccl2` + `libnccl-dev` packages if provided via
+# `--build-context nccl-debs=<dir>` (stock `nvidia/cuda:13.0.3-devel` omits
+# `libnccl`, while `spark-comm` links `-lnccl`).
+COPY --from=nccl-debs / /tmp/nccl-debs/
+RUN set -eu; \
+    if ls /tmp/nccl-debs/*.deb >/dev/null 2>&1; then \
+      dpkg -i /tmp/nccl-debs/*.deb && ldconfig; \
+    fi; \
+    rm -rf /tmp/nccl-debs; \
+    if ! ldconfig -p | grep -q 'libnccl\.so'; then \
+      echo "ERROR: libnccl-dev / libnccl2 missing in offline builder. Run 'build_offline_airgapped.sh prefetch' and pass '--build-context nccl-debs=<dir>'." >&2; \
+      exit 1; \
+    fi
+
 ENV FLUX_TARGET_HW=${FLUX_TARGET_HW} \
     FLUX_TARGET_MODEL=${FLUX_TARGET_MODEL} \
     FLUX_TARGET_QUANT=${FLUX_TARGET_QUANT} \
@@ -60,8 +81,9 @@ ENV FLUX_TARGET_HW=${FLUX_TARGET_HW} \
     ATLAS_EMBED_AOT_CUBIN=${ATLAS_EMBED_AOT_CUBIN}
 
 RUN cargo build --release --offline --locked -p spark-server --bin spark && \
-    mkdir -p /out && \
+    mkdir -p /out /out/nccl && \
     cp /build/target/release/spark /out/spark && \
+    cp -a /usr/lib/aarch64-linux-gnu/libnccl.so.2* /out/nccl/ && \
     cp /tmp/source_audit.json /out/source_audit.json && \
     sha256sum /out/spark > /out/spark.sha256
 
@@ -93,10 +115,15 @@ ENV FLUX_ENGINE_VERSION="${FLUX_ENGINE_VERSION}" \
     RUST_LOG="info" \
     LD_LIBRARY_PATH="/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/usr/lib/aarch64-linux-gnu:/usr/local/cuda-13.0/compat"
 
+COPY --from=builder /out/nccl/ /usr/lib/aarch64-linux-gnu/
 RUN echo "/usr/local/cuda-13.0/compat" > /etc/ld.so.conf.d/zz-cuda-compat.conf && \
     ldconfig && \
-    mkdir -p /opt/flux/bin /opt/flux/cache /opt/flux/audit /opt/flux/repro-kit/recipes /models /results && \
-    chmod 1777 /results
+    ldconfig -p | grep -q 'libnccl\.so\.2' || \
+      { echo "ERROR: libnccl.so.2 missing in offline runtime stage." >&2; exit 1; } && \
+    groupadd --system --gid 10001 flux && \
+    useradd --system --uid 10001 --gid flux --no-create-home --home-dir /opt/flux --shell /usr/sbin/nologin flux && \
+    mkdir -p /opt/flux/bin /opt/flux/cache /opt/flux/.cache /opt/flux/audit /opt/flux/repro-kit/recipes /models /results && \
+    chmod 1777 /opt/flux/.cache /results
 
 COPY --from=builder /out/spark /opt/flux/bin/flux-server-real
 COPY --from=builder /out/source_audit.json /opt/flux/audit/source_audit.json
@@ -112,6 +139,8 @@ RUN chmod 0755 /opt/flux/bin/flux-server-real && \
 
 WORKDIR /opt/flux
 EXPOSE 8899
+
+USER flux
 
 ENTRYPOINT ["/usr/local/bin/flux-server"]
 CMD ["--help"]

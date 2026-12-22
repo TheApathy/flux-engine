@@ -80,20 +80,32 @@ pub(super) struct ReadJob {
 pub(super) fn build_shard_jobs(
     shard_idx: usize,
     tensors_for_reader: &[(usize, u64, usize)],
-) -> Vec<ReadJob> {
+) -> Result<Vec<ReadJob>> {
     let mut jobs = Vec::new();
     let mut pos = 0usize;
     while pos < tensors_for_reader.len() {
         let (tensor_idx, abs_offset, len) = tensors_for_reader[pos];
+        let len_u64 = u64::try_from(len)
+            .with_context(|| format!("build_shard_jobs: tensor length {len} overflows u64"))?;
+        let tensor_end = abs_offset.checked_add(len_u64).ok_or_else(|| {
+            anyhow::anyhow!(
+                "build_shard_jobs: tensor #{tensor_idx} range [{abs_offset} + {len_u64}) overflows u64"
+            )
+        })?;
         if len > ZERO_COPY_RUN_BYTES {
             let mut offset = 0usize;
             while offset < len {
                 let chunk_len = (len - offset).min(ZERO_COPY_RUN_BYTES);
                 let is_first = offset == 0;
                 let is_last = offset + chunk_len == len;
+                let off_u64 = u64::try_from(offset)
+                    .context("build_shard_jobs: chunk offset overflows u64")?;
+                let file_offset = abs_offset.checked_add(off_u64).ok_or_else(|| {
+                    anyhow::anyhow!("build_shard_jobs: giant chunk file_offset overflows u64")
+                })?;
                 jobs.push(ReadJob {
                     shard_idx,
-                    file_offset: abs_offset + offset as u64,
+                    file_offset,
                     run_len: chunk_len,
                     slices: vec![JobSlice {
                         tensor_idx,
@@ -112,7 +124,7 @@ pub(super) fn build_shard_jobs(
         }
 
         let run_start = abs_offset;
-        let mut run_end = run_start.saturating_add(len as u64);
+        let mut run_end = tensor_end;
         let mut slices = vec![JobSlice {
             tensor_idx,
             rel_offset_in_run: 0,
@@ -130,7 +142,10 @@ pub(super) fn build_shard_jobs(
             if next_off - run_end > ZERO_COPY_MAX_GAP_BYTES {
                 break;
             }
-            let Some(candidate_end) = next_off.checked_add(next_len as u64) else {
+            let Ok(next_len_u64) = u64::try_from(next_len) else {
+                break;
+            };
+            let Some(candidate_end) = next_off.checked_add(next_len_u64) else {
                 break;
             };
             if (candidate_end - run_start) > ZERO_COPY_RUN_BYTES as u64 {
@@ -147,10 +162,12 @@ pub(super) fn build_shard_jobs(
             run_end = candidate_end;
             pos += 1;
         }
+        let run_len = usize::try_from(run_end - run_start)
+            .context("build_shard_jobs: coalesced run length overflows usize")?;
         jobs.push(ReadJob {
             shard_idx,
             file_offset: run_start,
-            run_len: (run_end - run_start) as usize,
+            run_len,
             slices,
             is_last_in_shard: false,
         });
@@ -158,7 +175,7 @@ pub(super) fn build_shard_jobs(
     if let Some(last) = jobs.last_mut() {
         last.is_last_in_shard = true;
     }
-    jobs
+    Ok(jobs)
 }
 
 enum ShardFdState {
@@ -649,8 +666,8 @@ pub(super) struct ZeroCopyReaderPool {
 }
 
 impl ZeroCopyReaderPool {
-    pub(super) fn new(slots: Vec<PinnedHostBuffer>) -> Self {
-        let max_lookahead = slots.len().max(1);
+    pub(super) fn new(slots: Vec<PinnedHostBuffer>, max_lookahead: usize) -> Self {
+        let max_lookahead = max_lookahead.max(slots.len()).max(1);
         Self {
             state: Mutex::new(RingPoolState {
                 free_slots: slots.into(),
@@ -664,6 +681,21 @@ impl ZeroCopyReaderPool {
             can_read: Condvar::new(),
             has_ready: Condvar::new(),
         }
+    }
+
+    /// Record a worker panic so `take_ready` wakes immediately instead of
+    /// hanging inside `thread::scope`.
+    pub(super) fn record_worker_panic(&self, label: &str) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.first_error.is_none() {
+            guard.first_error = Some(anyhow::anyhow!("{label} panicked unexpectedly"));
+        }
+        guard.cancelled = true;
+        self.can_read.notify_all();
+        self.has_ready.notify_all();
     }
 
     pub(super) fn cancel(&self) {
@@ -709,6 +741,15 @@ impl ZeroCopyReaderPool {
 
     pub(super) fn worker_loop(&self, jobs: &[ReadJob], shards: &[ShardFdSlot]) {
         use std::os::unix::io::AsRawFd;
+        struct PanicGuard<'a>(&'a ZeroCopyReaderPool);
+        impl Drop for PanicGuard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    self.0.record_worker_panic("zero-copy reader worker");
+                }
+            }
+        }
+        let _panic_guard = PanicGuard(self);
         loop {
             let (job_idx, mut buf) = {
                 let mut guard = self.state.lock().expect("zero-copy pool mutex poisoned");
@@ -917,6 +958,47 @@ impl AllocAheadPool {
     }
 
     pub(super) fn worker_loop(&self, gpu: &dyn GpuBackend) {
+        struct WorkerPanicGuard<'a>(&'a AllocAheadPool);
+        impl Drop for WorkerPanicGuard<'_> {
+            fn drop(&mut self) {
+                if std::thread::panicking() {
+                    let mut guard = self
+                        .0
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.cancelled = true;
+                    self.0.can_alloc.notify_all();
+                    self.0.has_ready.notify_all();
+                }
+            }
+        }
+        struct ClaimGuard<'a> {
+            pool: &'a AllocAheadPool,
+            idx: usize,
+            completed: bool,
+        }
+        impl Drop for ClaimGuard<'_> {
+            fn drop(&mut self) {
+                if !self.completed {
+                    let mut guard = self
+                        .pool
+                        .state
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if guard.results[self.idx].is_none() {
+                        guard.results[self.idx] = Some(Err(anyhow::anyhow!(
+                            "alloc-ahead worker unwound while allocating request {}",
+                            self.idx
+                        )));
+                    }
+                    guard.cancelled = true;
+                    self.pool.can_alloc.notify_all();
+                    self.pool.has_ready.notify_all();
+                }
+            }
+        }
+        let _worker_panic_guard = WorkerPanicGuard(self);
         let bound = gpu.bind_to_thread();
         loop {
             let (idx, bytes) = {
@@ -943,6 +1025,11 @@ impl AllocAheadPool {
                         .expect("alloc-ahead condvar poisoned");
                 }
             };
+            let mut claim_guard = ClaimGuard {
+                pool: self,
+                idx,
+                completed: false,
+            };
 
             let result = match &bound {
                 Ok(()) => match gpu.alloc(bytes) {
@@ -962,6 +1049,7 @@ impl AllocAheadPool {
             let mut guard = self.state.lock().expect("alloc-ahead mutex poisoned");
             let failed = result.is_err();
             guard.results[idx] = Some(result);
+            claim_guard.completed = true;
             if failed {
                 guard.cancelled = true;
                 self.can_alloc.notify_all();
@@ -1056,7 +1144,7 @@ mod tests {
             (2, 3172, giant),
             (3, 3172 + giant as u64, 512),
         ];
-        let jobs = build_shard_jobs(7, &tensors);
+        let jobs = build_shard_jobs(7, &tensors).unwrap();
         assert_eq!(jobs.len(), 5);
         // Job 0 coalesces tensors 0 and 1.
         assert_eq!(jobs[0].slices.len(), 2);
@@ -1117,7 +1205,7 @@ mod tests {
     #[test]
     fn build_shard_jobs_coalesces_small_gaps_without_copying_gap_bytes() {
         let tensors = vec![(0, 100u64, 512usize), (1, 100 + 512 + 4096, 1024usize)];
-        let jobs = build_shard_jobs(0, &tensors);
+        let jobs = build_shard_jobs(0, &tensors).unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].file_offset, 100);
         assert_eq!(jobs[0].run_len, 512 + 4096 + 1024);
@@ -1234,5 +1322,24 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn build_shard_jobs_rejects_u64_offset_wrap_and_truncation() {
+        // Z3 witness 1: giant tensor whose offset + len wraps u64.
+        let giant_wrap = vec![(0usize, u64::MAX - 1024, ZERO_COPY_RUN_BYTES + 2048)];
+        assert!(build_shard_jobs(0, &giant_wrap).is_err());
+
+        // Z3 witness 2: normal tensor whose run_start + len overflows u64.
+        let small_wrap = vec![(0usize, u64::MAX - 2, 1000)];
+        assert!(build_shard_jobs(0, &small_wrap).is_err());
+    }
+
+    #[test]
+    fn reader_pool_respects_total_desired_lookahead_beyond_seed_slots() {
+        let gpu = MockGpuBackend::new();
+        let seed = vec![gpu.alloc_host_pinned(64).unwrap()];
+        let pool = ZeroCopyReaderPool::new(seed, 16);
+        assert_eq!(pool.max_lookahead, 16);
     }
 }

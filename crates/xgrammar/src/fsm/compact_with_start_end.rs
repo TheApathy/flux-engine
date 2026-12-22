@@ -25,6 +25,7 @@ use super::with_start_end::FsmWithStartEnd;
 pub struct CompactFsmWithStartEnd {
     pub(crate) fsm: Arc<CompactFsm>,
     pub(crate) start: usize,
+    pub(crate) ends_offset: usize,
     pub(crate) ends: Vec<bool>,
     pub(crate) is_dfa: bool,
     node_num: usize,
@@ -40,6 +41,7 @@ impl CompactFsmWithStartEnd {
         Self {
             fsm: Arc::new(fsm),
             start,
+            ends_offset: 0,
             ends,
             is_dfa: false,
             node_num,
@@ -60,7 +62,32 @@ impl CompactFsmWithStartEnd {
         Self {
             fsm,
             start,
+            ends_offset: 0,
             ends,
+            is_dfa: false,
+            node_num,
+            edge_num,
+        }
+    }
+
+    /// Build a per-rule view onto a contiguous slice
+    /// `[ends_offset, ends_offset + local_ends.len())` of a shared
+    /// `complete_fsm`. Stores only the sub-FSM's own accepting bitmap
+    /// instead of a full `complete_fsm`-sized vector (avoids O(R * N)
+    /// memory on grammars with tens of thousands of rules).
+    pub fn new_offset_view(
+        fsm: Arc<CompactFsm>,
+        start: usize,
+        ends_offset: usize,
+        local_ends: Vec<bool>,
+        node_num: usize,
+        edge_num: usize,
+    ) -> Self {
+        Self {
+            fsm,
+            start,
+            ends_offset,
+            ends: local_ends,
             is_dfa: false,
             node_num,
             edge_num,
@@ -77,14 +104,24 @@ impl CompactFsmWithStartEnd {
         self.start
     }
 
-    /// Accepting-state bitmap.
+    /// Accepting-state bitmap starting at [`Self::ends_offset`].
     pub fn ends(&self) -> &[bool] {
         &self.ends
     }
 
+    /// Base state id corresponding to `self.ends()[0]`. Zero for standalone
+    /// FSMs and non-offset views.
+    pub fn ends_offset(&self) -> usize {
+        self.ends_offset
+    }
+
     /// True if `state` is accepting.
     pub fn is_end_state(&self, state: usize) -> bool {
-        self.ends.get(state).copied().unwrap_or(false)
+        state
+            .checked_sub(self.ends_offset)
+            .and_then(|idx| self.ends.get(idx))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Number of states in the logical (sub-)FSM. For a per-rule view
@@ -127,7 +164,7 @@ impl CompactFsmWithStartEnd {
             }
             std::mem::swap(&mut start_states, &mut result_states);
         }
-        start_states.iter().any(|&s| self.ends[s as usize])
+        start_states.iter().any(|&s| self.is_end_state(s as usize))
     }
 
     /// All states reachable from the start state.
@@ -137,12 +174,18 @@ impl CompactFsmWithStartEnd {
 
     /// Expand into the mutable form.
     pub fn to_fsm(&self) -> FsmWithStartEnd {
-        FsmWithStartEnd::new(
-            self.fsm.to_fsm(),
-            self.start,
-            self.ends.clone(),
-            self.is_dfa,
-        )
+        let ends = if self.ends_offset == 0 {
+            self.ends.clone()
+        } else {
+            let mut full = vec![false; self.fsm.num_states()];
+            for (i, &is_end) in self.ends.iter().enumerate() {
+                if is_end && self.ends_offset + i < full.len() {
+                    full[self.ends_offset + i] = true;
+                }
+            }
+            full
+        };
+        FsmWithStartEnd::new(self.fsm.to_fsm(), self.start, ends, self.is_dfa)
     }
 
     /// Approximate heap footprint.

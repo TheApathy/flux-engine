@@ -249,6 +249,21 @@ impl HeurResult {
         waves_count: 0.0,
         reserved: [0; 4],
     };
+
+    /// Validate `cublasLtMatmulHeuristicResult_t` per `cublasLt.h`:
+    /// `.algo` is only usable when `state == CUBLAS_STATUS_SUCCESS (0)` and
+    /// `workspace_size <= max_ws_size`.
+    #[inline]
+    pub(super) const fn is_valid(&self, max_ws_size: usize) -> bool {
+        self.state == 0 && self.workspace_size <= max_ws_size
+    }
+}
+
+/// First valid heuristic candidate index per `cublasLt.h` (`state == 0` and
+/// `workspace_size <= ws_size`).
+#[inline]
+fn first_valid_heuristic(results: &[HeurResult], ws_size: usize) -> Option<usize> {
+    results.iter().position(|r| r.is_valid(ws_size))
 }
 
 struct StreamWorkspaces {
@@ -1015,9 +1030,18 @@ fn tuned_plan_dt(
         )?;
         drop(pref);
         if returned < 1 {
-            bail!("cuBLASLt: no algorithm for {m}x{n}x{k}");
+            bail!("cuBLASLt: no algorithm found for {m}x{n}x{k} (returned={returned})");
         }
         let returned_count = (returned as usize).min(results.len());
+        if !results[..returned_count]
+            .iter()
+            .any(|r| r.is_valid(ctx.ws_size))
+        {
+            bail!(
+                "cuBLASLt: no valid algorithm for {m}x{n}x{k} (returned={returned}, ws_cap={})",
+                ctx.ws_size
+            );
+        }
 
         const TIE_EPS: f32 = 0.20;
         let disk_key = plan_cache::PlanCacheKey::for_current_device(plan_cache::PlanSpec {
@@ -1121,30 +1145,33 @@ fn tuned_plan_dt(
                     }
                 }
             }
+            let w_bytes = (n as usize)
+                .checked_mul(k as usize)
+                .and_then(|v| v.checked_mul(ab))
+                .ok_or_else(|| anyhow::anyhow!("cuBLASLt tune: weight buffer size overflow"))?;
+            let a_bytes = (m as usize)
+                .checked_mul(k as usize)
+                .and_then(|v| v.checked_mul(ab))
+                .ok_or_else(|| anyhow::anyhow!("cuBLASLt tune: activation buffer size overflow"))?;
+            let d_bytes = (m as usize)
+                .checked_mul(ldc as usize)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| anyhow::anyhow!("cuBLASLt tune: output buffer size overflow"))?;
             let (mut dw_raw, mut da_raw, mut dd_raw, mut dws_raw): (u64, u64, u64, u64) =
                 (0, 0, 0, 0);
-            chk(
-                cuMemAlloc_v2(&mut dw_raw, n as usize * k as usize * ab),
-                "tuneAllocW",
-            )?;
+            chk(cuMemAlloc_v2(&mut dw_raw, w_bytes), "tuneAllocW")?;
             let dw = TempDevBuf(dw_raw);
-            chk(
-                cuMemAlloc_v2(&mut da_raw, m as usize * k as usize * ab),
-                "tuneAllocA",
-            )?;
+            chk(cuMemAlloc_v2(&mut da_raw, a_bytes), "tuneAllocA")?;
             let da = TempDevBuf(da_raw);
-            chk(
-                cuMemAlloc_v2(&mut dd_raw, m as usize * ldc as usize * 2),
-                "tuneAllocD",
-            )?;
+            chk(cuMemAlloc_v2(&mut dd_raw, d_bytes), "tuneAllocD")?;
             let dd = TempDevBuf(dd_raw);
             chk(cuMemAlloc_v2(&mut dws_raw, ctx.ws_size), "tuneAllocWS")?;
             let dws = TempDevBuf(dws_raw);
             let mut ts_raw: u64 = 0;
             chk(cuStreamCreate(&mut ts_raw, 1), "tuneStream")?;
             let ts = TuneStreamGuard(ts_raw);
-            let _ = cuMemsetD8Async(dw.0, 0, n as usize * k as usize * ab, ts.0);
-            let _ = cuMemsetD8Async(da.0, 0, m as usize * k as usize * ab, ts.0);
+            let _ = cuMemsetD8Async(dw.0, 0, w_bytes, ts.0);
+            let _ = cuMemsetD8Async(da.0, 0, a_bytes, ts.0);
             let _ = cuMemsetD8Async(dws.0, 0, ctx.ws_size, ts.0);
             let (mut e0_raw, mut e1_raw): (u64, u64) = (0, 0);
             chk(cuEventCreate(&mut e0_raw, 0), "tuneEventCreate0")?;
@@ -1275,7 +1302,7 @@ fn tuned_plan_dt(
             }
             results[best].algo
         };
-        let mut guard = plans.lock().unwrap();
+        let mut guard = plans.lock().expect("tuned plan cache lock poisoned");
         if let Some(&existing) = guard.get(&(m, n, k, at, ldc)) {
             // Another thread raced us and inserted first; RAII guards destroy our handles.
             return Ok(existing);
@@ -1319,6 +1346,9 @@ pub fn bf16_gemm_act_weight_t_tuned_ex(
     alpha: f32,
     stream: u64,
 ) -> Result<()> {
+    if m == 0 || n == 0 || k == 0 {
+        bail!("cuBLASLt: zero GEMM dimension m={m} n={n} k={k}");
+    }
     if ldc < n {
         bail!("cuBLASLt: ldc {ldc} < n {n}");
     }
@@ -1383,6 +1413,9 @@ pub fn bf16_gemm_act_weight_t_ldc(
     alpha: f32,
     stream: u64,
 ) -> Result<()> {
+    if m == 0 || n == 0 || k == 0 {
+        bail!("cuBLASLt: zero GEMM dimension m={m} n={n} k={k}");
+    }
     if ldc < n {
         bail!("cuBLASLt: ldc {ldc} < n {n}");
     }
@@ -1470,8 +1503,13 @@ pub fn bf16_gemm_act_weight_t_ldc(
             ),
             "AlgoGetHeuristic",
         )?;
-        if returned < 1 {
-            bail!("cuBLASLt: no algorithm for {m}x{n}x{k}");
+        if returned < 1 || !result.is_valid(ctx.ws_size) {
+            bail!(
+                "cuBLASLt: no valid algorithm for {m}x{n}x{k} (returned={returned}, state={}, ws={}/{})",
+                result.state,
+                result.workspace_size,
+                ctx.ws_size
+            );
         }
         let alpha: f32 = alpha;
         let beta: f32 = 0.0;
@@ -1519,8 +1557,8 @@ pub fn bf16_gemm_act_weight_t_ref_m(
     use std::sync::Mutex;
     type AlgoCache = Mutex<Option<HashMap<(u32, u32, u32), HeurResult>>>;
     static ALGOS: AlgoCache = Mutex::new(None);
-    if m == 0 || ref_m < m {
-        bail!("cuBLASLt ref_m GEMM: rows {m} outside reference rows {ref_m}");
+    if m == 0 || n == 0 || k == 0 || ref_m < m {
+        bail!("cuBLASLt ref_m GEMM: invalid shape m={m} n={n} k={k} ref_m={ref_m}");
     }
     let ctx = ctx()?;
     let ws = ctx.workspace_for_stream(stream)?;
@@ -1625,8 +1663,13 @@ pub fn bf16_gemm_act_weight_t_ref_m(
                     &mut returned,
                 );
                 chk(status, "AlgoGetHeuristic")?;
-                if returned < 1 {
-                    bail!("cuBLASLt: no algorithm for {ref_m}x{n}x{k}");
+                if returned < 1 || !result.is_valid(ctx.ws_size) {
+                    bail!(
+                        "cuBLASLt: no valid algorithm for {ref_m}x{n}x{k} (returned={returned}, state={}, ws={}/{})",
+                        result.state,
+                        result.workspace_size,
+                        ctx.ws_size
+                    );
                 }
                 if let Ok(mut algos) = ALGOS.lock() {
                     algos.get_or_insert_with(HashMap::new).insert(key, result);
@@ -1683,6 +1726,9 @@ pub fn fp8_gemm_act_weight_t(
     k: u32,
     stream: u64,
 ) -> Result<()> {
+    if m == 0 || n == 0 || k == 0 {
+        bail!("cuBLASLt FP8: zero GEMM dimension m={m} n={n} k={k}");
+    }
     if !k.is_multiple_of(16) || !n.is_multiple_of(16) {
         bail!("cuBLASLt FP8 requires k and n multiples of 16, got k={k} n={n}");
     }
@@ -1815,7 +1861,7 @@ pub fn fp8_gemm_device_scaled(
     } else {
         "scalar-scaled"
     };
-    if !k.is_multiple_of(16) || !n.is_multiple_of(16) || ldc < n {
+    if m == 0 || n == 0 || k == 0 || !k.is_multiple_of(16) || !n.is_multiple_of(16) || ldc < n {
         bail!("cuBLASLt FP8 {mode_label}: bad shape m={m} n={n} k={k} ldc={ldc}");
     }
     let ctx = ctx()?;
@@ -1823,7 +1869,11 @@ pub fn fp8_gemm_device_scaled(
     let plans =
         FP8_OUTER_PLANS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let key = (m, n, k, ldc, outer);
-    let cached = plans.lock().unwrap().get(&key).copied();
+    let cached = plans
+        .lock()
+        .expect("fp8 outer plan cache lock poisoned")
+        .get(&key)
+        .copied();
     let plan: &'static Fp8OuterPlan = match cached {
         Some(p) => p,
         // SAFETY: All cuBLASLt descriptors, layouts, and preferences are wrapped in RAII guards
@@ -1987,7 +2037,14 @@ pub fn fp8_gemm_device_scaled(
                 bail!("cuBLASLt: no FP8 {mode_label} algorithm for {m}x{n}x{k}");
             }
             let returned_count = (returned as usize).min(results.len());
-            let mut selected_algo = results[0].algo;
+            let first_valid = first_valid_heuristic(&results[..returned_count], ctx.ws_size)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cuBLASLt: no valid FP8 {mode_label} heuristic for {m}x{n}x{k} (returned {returned_count}, ws={})",
+                        ctx.ws_size
+                    )
+                })?;
+            let mut selected_algo = results[first_valid].algo;
             if do_tune && returned_count > 1 {
                 let disk_key = plan_cache::PlanCacheKey::for_current_device(plan_cache::PlanSpec {
                     ws_size: ctx.ws_size,
@@ -2062,9 +2119,13 @@ pub fn fp8_gemm_device_scaled(
                         candidate_identity,
                         |idx, cand| allow_splitk || idx == 0 || is_deterministic_algo(&cand.algo),
                     );
-                    if candidates.len() <= 1 {
-                        let only = candidates.first().copied().unwrap_or(0);
-                        selected_algo = results[only].algo;
+                    if candidates.is_empty() {
+                        bail!(
+                            "cuBLASLt: no admissible FP8 {mode_label} candidate for {m}x{n}x{k} ldc={ldc} (returned {returned_count}, ws={})",
+                            ctx.ws_size
+                        );
+                    } else if candidates.len() == 1 {
+                        selected_algo = results[candidates[0]].algo;
                     } else {
                         const DEFAULT_TIMED_REPS: usize = 3;
                         const AUTOTUNE_TIMED_REPS: usize = 5;
@@ -2164,10 +2225,17 @@ pub fn fp8_gemm_device_scaled(
                                     })
                                 },
                             );
-                            let (best, best_ms) = match best_opt {
-                                Some(idx) => (idx, times[idx]),
-                                None => (0, f32::INFINITY),
+                            for &ev in events.iter().take(timed_reps + 1) {
+                                if ev != 0 {
+                                    cuEventDestroy_v2(ev);
+                                }
+                            }
+                            let Some(best) = best_opt else {
+                                bail!(
+                                    "cuBLASLt: all FP8 {mode_label} candidates failed live execution for {m}x{n}x{k} ldc={ldc}"
+                                );
                             };
+                            let best_ms = times[best];
                             selected_algo = results[best].algo;
                             tracing::info!(
                                 "cuBLASLt fp8_device_scaled tune {m}x{n}x{k} ldc={ldc} outer={outer}: algo[{best}] of {returned_count} ({} distinct) @ {best_ms:.3}ms (heur0={:.3}ms) times={times:.3?}",
@@ -2179,16 +2247,18 @@ pub fn fp8_gemm_device_scaled(
                             {
                                 plan_cache::record_winner(ckey, &selected_algo, best, best_ms);
                             }
-                        }
-                        for &ev in events.iter().take(timed_reps + 1) {
-                            if ev != 0 {
-                                cuEventDestroy_v2(ev);
+                        } else {
+                            for &ev in events.iter().take(timed_reps + 1) {
+                                if ev != 0 {
+                                    cuEventDestroy_v2(ev);
+                                }
                             }
+                            selected_algo = results[candidates[0]].algo;
                         }
                     }
                 }
             }
-            let mut guard = plans.lock().unwrap();
+            let mut guard = plans.lock().expect("fp8 outer plan cache lock poisoned");
             if let Some(&existing) = guard.get(&key) {
                 // Another thread raced us and inserted first; RAII guards destroy our handles.
                 existing
@@ -2280,6 +2350,35 @@ const SCALE_TILE_K_BLOCKS: u32 = 4;
 /// Byte size of one cuBLASLt `128x4` block-scale macro-tile (`128 * 4`).
 const SCALE_TILE_BYTES: usize = (SCALE_TILE_OUTER as usize) * (SCALE_TILE_K_BLOCKS as usize);
 
+/// Checked byte size required for a cuBLASLt `128x4`-tiled 1D block-scale tensor,
+/// returning `None` if padding or multiplication overflows `usize`.
+///
+/// Returns `Some(0)` when `block_size == 0`, `outer == 0`, or `k == 0`.
+#[must_use]
+pub const fn checked_block_scale_padded_bytes(
+    outer: u32,
+    k: u32,
+    block_size: u32,
+) -> Option<usize> {
+    if block_size == 0 || outer == 0 || k == 0 {
+        return Some(0);
+    }
+    let Some(padded_outer) = (outer as usize)
+        .div_ceil(SCALE_TILE_OUTER as usize)
+        .checked_mul(SCALE_TILE_OUTER as usize)
+    else {
+        return None;
+    };
+    let k_blocks = (k as usize) / (block_size as usize);
+    let Some(padded_k_blocks) = k_blocks
+        .div_ceil(SCALE_TILE_K_BLOCKS as usize)
+        .checked_mul(SCALE_TILE_K_BLOCKS as usize)
+    else {
+        return None;
+    };
+    padded_outer.checked_mul(padded_k_blocks)
+}
+
 /// Compute the byte size required for a cuBLASLt `128x4`-tiled 1D block-scale tensor.
 ///
 /// For a row-major `[outer, k]` matrix with `block_size` elements per scale factor
@@ -2287,18 +2386,14 @@ const SCALE_TILE_BYTES: usize = (SCALE_TILE_OUTER as usize) * (SCALE_TILE_K_BLOC
 /// packed into `128x4` macro-tiles padded up to `ceil(outer / 128) * 128` rows and
 /// `ceil((k / block_size) / 4) * 4` scale columns.
 ///
-/// Returns `0` when `block_size == 0`, `outer == 0`, or `k == 0`.
+/// Returns `0` when `block_size == 0`, `outer == 0`, or `k == 0`, and saturates to
+/// `usize::MAX` on `usize` overflow (see [`checked_block_scale_padded_bytes`]).
 #[must_use]
 pub const fn block_scale_padded_bytes(outer: u32, k: u32, block_size: u32) -> usize {
-    if block_size == 0 || outer == 0 || k == 0 {
-        return 0;
+    match checked_block_scale_padded_bytes(outer, k, block_size) {
+        Some(bytes) => bytes,
+        None => usize::MAX,
     }
-    let padded_outer =
-        (outer as usize).div_ceil(SCALE_TILE_OUTER as usize) * (SCALE_TILE_OUTER as usize);
-    let k_blocks = (k as usize) / (block_size as usize);
-    let padded_k_blocks =
-        k_blocks.div_ceil(SCALE_TILE_K_BLOCKS as usize) * (SCALE_TILE_K_BLOCKS as usize);
-    padded_outer * padded_k_blocks
 }
 
 /// Map logical `(outer_idx, k_block_idx)` to its byte offset inside cuBLASLt's
@@ -2920,7 +3015,14 @@ fn block_scaled_gemm_impl(
                     );
                 }
                 let returned_count = (returned as usize).min(results.len());
-                let mut selected_algo = results[0].algo;
+                let first_valid = first_valid_heuristic(&results[..returned_count], ctx.ws_size)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "cuBLASLt: no valid {label} heuristic for {m}x{n}x{k} ldc={ldc} (returned {returned_count}, ws={})",
+                            ctx.ws_size
+                        )
+                    })?;
+                let mut selected_algo = results[first_valid].algo;
                 let do_tune = requested > 1;
                 if do_tune && returned_count > 1 {
                     let disk_key =
@@ -2991,9 +3093,13 @@ fn block_scaled_gemm_impl(
                                 allow_splitk || idx == 0 || is_deterministic_algo(&cand.algo)
                             },
                         );
-                        if candidates.len() <= 1 {
-                            let only = candidates.first().copied().unwrap_or(0);
-                            selected_algo = results[only].algo;
+                        if candidates.is_empty() {
+                            bail!(
+                                "cuBLASLt: no admissible {label} candidate for {m}x{n}x{k} ldc={ldc} (returned {returned_count}, ws={})",
+                                ctx.ws_size
+                            );
+                        } else if candidates.len() == 1 {
+                            selected_algo = results[candidates[0]].algo;
                         } else {
                             // Never clobber caller's pre-existing `out` when `beta` may be non-zero:
                             // allocate a temporary zeroed BF16 output buffer for live timing.
@@ -3003,7 +3109,14 @@ fn block_scaled_gemm_impl(
                                     sync_stream: None,
                                 }
                             } else {
-                                let out_bytes = (m as usize) * (ldc as usize) * 2;
+                                let out_bytes = (m as usize)
+                                    .checked_mul(ldc as usize)
+                                    .and_then(|v| v.checked_mul(2))
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "cuBLASLt {label}: tune output buffer size overflow ({m}x{ldc})"
+                                        )
+                                    })?;
                                 let mut tmp_out: u64 = 0;
                                 chk(
                                     cuMemAlloc_v2(&mut tmp_out, out_bytes),
@@ -3120,10 +3233,17 @@ fn block_scaled_gemm_impl(
                                     false,
                                     |_| true,
                                 );
-                                let (best, best_ms) = match best_opt {
-                                    Some(idx) => (idx, times[idx]),
-                                    None => (0, f32::INFINITY),
+                                for &ev in events.iter().take(timed_reps + 1) {
+                                    if ev != 0 {
+                                        let _ = cuEventDestroy_v2(ev);
+                                    }
+                                }
+                                let Some(best) = best_opt else {
+                                    bail!(
+                                        "cuBLASLt: all {label} candidates failed live execution for {m}x{n}x{k} ldc={ldc}"
+                                    );
                                 };
+                                let best_ms = times[best];
                                 selected_algo = results[best].algo;
                                 tracing::info!(
                                     "cuBLASLt {label} tune {m}x{n}x{k} ldc={ldc} dev_scalars={device_scalars}: algo[{best}] of {returned_count} ({} distinct) @ {best_ms:.3}ms (heur0={:.3}ms)",
@@ -3135,11 +3255,13 @@ fn block_scaled_gemm_impl(
                                 {
                                     plan_cache::record_winner(ckey, &selected_algo, best, best_ms);
                                 }
-                            }
-                            for &ev in events.iter().take(timed_reps + 1) {
-                                if ev != 0 {
-                                    let _ = cuEventDestroy_v2(ev);
+                            } else {
+                                for &ev in events.iter().take(timed_reps + 1) {
+                                    if ev != 0 {
+                                        let _ = cuEventDestroy_v2(ev);
+                                    }
                                 }
+                                selected_algo = results[candidates[0]].algo;
                             }
                         }
                     }
@@ -3507,6 +3629,9 @@ fn gemm_impl_batched(
     dtype: i32,
     batch: Option<StridedBatch>,
 ) -> Result<Option<Bf16GemmReceipt>> {
+    if m == 0 || n == 0 || k == 0 {
+        bail!("cuBLASLt: zero GEMM dimension m={m} n={n} k={k}");
+    }
     let ctx = ctx()?;
     let ws = ctx.workspace_for_stream(stream)?;
     // SAFETY: All cuBLASLt descriptors, layouts, and preferences are wrapped in RAII guards so
@@ -3942,6 +4067,20 @@ mod tests {
         assert_eq!(block_scale_padded_bytes(0, 64, NVFP4_BLOCK_SIZE), 0);
         assert_eq!(block_scale_padded_bytes(64, 0, NVFP4_BLOCK_SIZE), 0);
         assert_eq!(block_scale_padded_bytes(64, 64, 0), 0);
+        // Overflow guard: (u32::MAX, u32::MAX, 1) must not panic or wrap to 0.
+        assert_eq!(
+            checked_block_scale_padded_bytes(u32::MAX, u32::MAX, 1),
+            None
+        );
+        assert_eq!(block_scale_padded_bytes(u32::MAX, u32::MAX, 1), usize::MAX);
+        // Heuristic validation gate checks both state == 0 and workspace_size <= ws_size.
+        let mut bad_state = HeurResult::ZERO;
+        bad_state.state = 7;
+        let mut bad_ws = HeurResult::ZERO;
+        bad_ws.workspace_size = 64;
+        let ok = HeurResult::ZERO;
+        assert_eq!(first_valid_heuristic(&[bad_state, bad_ws], 32), None);
+        assert_eq!(first_valid_heuristic(&[bad_state, bad_ws, ok], 32), Some(2));
     }
 
     #[test]

@@ -38,8 +38,29 @@ impl KernelModule {
     }
 }
 
+/// Fallible launch configuration helper for SM121.
+///
+/// # Errors
+/// Returns [`AtlasError::KernelLaunch`] if `block_size == 0`.
+pub fn try_launch_config(n: u32, block_size: u32) -> Result<LaunchConfig> {
+    if block_size == 0 {
+        return Err(AtlasError::KernelLaunch(
+            "launch_config requires block_size > 0".to_string(),
+        ));
+    }
+    Ok(LaunchConfig {
+        grid_dim: (n.div_ceil(block_size), 1, 1),
+        block_dim: (block_size, 1, 1),
+        shared_mem_bytes: 0,
+    })
+}
+
 /// Launch configuration helper for SM121.
+///
+/// # Panics
+/// Panics if `block_size == 0`. Prefer [`try_launch_config`] for untrusted inputs.
 pub fn launch_config(n: u32, block_size: u32) -> LaunchConfig {
+    assert!(block_size > 0, "launch_config requires block_size > 0");
     LaunchConfig {
         grid_dim: (n.div_ceil(block_size), 1, 1),
         block_dim: (block_size, 1, 1),
@@ -80,4 +101,23 @@ pub unsafe fn launch_vector_add(
             .map_err(|e| AtlasError::KernelLaunch(format!("vector_add launch failed: {e}")))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_launch_config_rejects_zero_block_size() {
+        assert!(try_launch_config(1024, 0).is_err());
+        let cfg = try_launch_config(1025, 256).unwrap();
+        assert_eq!(cfg.grid_dim, (5, 1, 1));
+        assert_eq!(cfg.block_dim, (256, 1, 1));
+    }
+
+    #[test]
+    #[should_panic(expected = "block_size > 0")]
+    fn launch_config_panics_cleanly_on_zero_block_size() {
+        let _ = launch_config(1024, 0);
+    }
 }

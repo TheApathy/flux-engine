@@ -3,27 +3,44 @@
 //! Allocation-table transitions. Callers hold the same table mutex while
 //! retaining a DMA destination or removing an allocation for a driver free.
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use std::collections::HashMap;
 
 pub(super) struct Allocation {
     pub(super) bytes: usize,
     pending_h2d: usize,
+    pending_init: bool,
     grouped: bool,
     quarantined: bool,
 }
 
 impl Allocation {
+    #[cfg(test)]
     pub(super) fn new(bytes: usize) -> Self {
         Self {
             bytes,
             pending_h2d: 0,
+            pending_init: false,
+            grouped: false,
+            quarantined: false,
+        }
+    }
+
+    pub(super) fn new_pending_init(bytes: usize) -> Self {
+        Self {
+            bytes,
+            pending_h2d: 0,
+            pending_init: true,
             grouped: false,
             quarantined: false,
         }
     }
 
     pub(super) fn retain(&mut self, offset: usize, bytes: usize) -> Result<()> {
+        ensure!(
+            !self.pending_init,
+            "device allocation is still initializing"
+        );
         ensure!(!self.quarantined, "grouped allocation is quarantined");
         let end = offset
             .checked_add(bytes)
@@ -48,12 +65,34 @@ impl Allocation {
     }
 }
 
+pub(super) fn finish_init(live: &mut HashMap<u64, Allocation>, base: u64) -> Result<()> {
+    let allocation = live
+        .get_mut(&base)
+        .ok_or_else(|| anyhow::anyhow!("pending allocation disappeared before init completed"))?;
+    ensure!(
+        allocation.pending_init && !allocation.quarantined,
+        "allocation is not in pending_init state"
+    );
+    allocation.pending_init = false;
+    Ok(())
+}
+
+pub(super) fn quarantine(live: &mut HashMap<u64, Allocation>, base: u64) {
+    if let Some(allocation) = live.get_mut(&base) {
+        allocation.pending_init = false;
+        allocation.quarantined = true;
+    }
+}
+
 pub(super) fn claim_grouped(live: &mut HashMap<u64, Allocation>, base: u64) -> Result<()> {
     let allocation = live
         .get_mut(&base)
         .ok_or_else(|| anyhow::anyhow!("grouped claim requires exact live allocation base"))?;
     ensure!(
-        !allocation.grouped && !allocation.quarantined && allocation.pending_h2d == 0,
+        !allocation.pending_init
+            && !allocation.grouped
+            && !allocation.quarantined
+            && allocation.pending_h2d == 0,
         "allocation cannot be claimed for grouped ownership"
     );
     allocation.grouped = true;
@@ -67,7 +106,7 @@ pub(super) fn prepare_grouped_free(live: &mut HashMap<u64, Allocation>, base: u6
         .get_mut(&base)
         .ok_or_else(|| anyhow::anyhow!("grouped free requires exact live allocation base"))?;
     ensure!(
-        allocation.grouped && !allocation.quarantined,
+        !allocation.pending_init && allocation.grouped && !allocation.quarantined,
         "grouped owner already quarantined or absent"
     );
     allocation.quarantined = true;
@@ -96,6 +135,10 @@ pub(super) fn take_for_free(
 ) -> Result<Option<Allocation>> {
     if let Some(allocation) = live.get(&base) {
         ensure!(
+            !allocation.pending_init,
+            "device allocation is still initializing"
+        );
+        ensure!(
             !allocation.grouped && !allocation.quarantined,
             "grouped backing requires its explicit owner release API"
         );
@@ -104,14 +147,18 @@ pub(super) fn take_for_free(
             "device allocation retained by pending H2D"
         );
     } else {
-        ensure!(
-            !live.iter().any(|(&owner, allocation)| allocation.grouped
-                && base > owner
-                && base.checked_sub(owner).is_some_and(
-                    |offset| u64::try_from(allocation.bytes).is_ok_and(|bytes| offset < bytes)
-                )),
-            "non-owning grouped view cannot be freed individually"
-        );
+        for (&owner, allocation) in live.iter() {
+            if base > owner
+                && base.checked_sub(owner).is_some_and(|offset| {
+                    u64::try_from(allocation.bytes).is_ok_and(|bytes| offset < bytes)
+                })
+            {
+                if allocation.grouped {
+                    bail!("non-owning grouped view cannot be freed individually");
+                }
+                bail!("interior pointer of live device allocation cannot be freed individually");
+            }
+        }
     }
     Ok(live.remove(&base))
 }
@@ -122,13 +169,16 @@ pub(super) fn take_releasable(
     let bases: Vec<u64> = live
         .iter()
         .filter_map(|(&base, allocation)| {
-            (allocation.pending_h2d == 0 && !allocation.grouped && !allocation.quarantined)
+            (allocation.pending_h2d == 0
+                && !allocation.pending_init
+                && !allocation.grouped
+                && !allocation.quarantined)
                 .then_some(base)
         })
         .collect();
     let drained = bases
         .into_iter()
-        .map(|base| (base, live.remove(&base).unwrap()))
+        .filter_map(|base| live.remove(&base).map(|allocation| (base, allocation)))
         .collect();
     (drained, live.len())
 }
@@ -232,6 +282,37 @@ mod tests {
         live.insert(0x1000, Allocation::new(16));
         assert!(prepare_grouped_free(&mut live, 0x1000).is_err());
         assert_eq!(take_for_free(&mut live, 0x1000).unwrap().unwrap().bytes, 16);
+    }
+
+    #[test]
+    fn non_grouped_interior_and_pending_init_allocations_cannot_be_freed_or_retained() {
+        let mut live = HashMap::from([(0x4000, Allocation::new(256))]);
+        // Non-grouped interior pointers must be rejected rather than returning Ok(None).
+        assert!(take_for_free(&mut live, 0x4001).is_err());
+        assert!(take_for_free(&mut live, 0x40ff).is_err());
+        // Untracked pointers outside any live range return Ok(None) so callers fail closed.
+        assert!(take_for_free(&mut live, 0x4100).unwrap().is_none());
+        assert!(take_for_free(&mut live, 0x3fff).unwrap().is_none());
+
+        // Pending-init allocations (e.g. while poisoning) reject concurrent free/claim/retain/bulk.
+        live.insert(0x8000, Allocation::new_pending_init(512));
+        assert!(take_for_free(&mut live, 0x8000).is_err());
+        assert!(take_for_free(&mut live, 0x8010).is_err());
+        assert!(claim_grouped(&mut live, 0x8000).is_err());
+        assert!(live.get_mut(&0x8000).unwrap().retain(0, 16).is_err());
+        let (drained, retained) = take_releasable(&mut live);
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].0, 0x4000);
+        assert_eq!(retained, 1);
+
+        // Once init finishes, normal ownership transitions succeed.
+        finish_init(&mut live, 0x8000).unwrap();
+        assert_eq!(
+            take_for_free(&mut live, 0x8000).unwrap().unwrap().bytes,
+            512
+        );
+        // Sequential double-free now returns Ok(None).
+        assert!(take_for_free(&mut live, 0x8000).unwrap().is_none());
     }
 }
 

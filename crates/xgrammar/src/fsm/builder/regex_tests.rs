@@ -178,3 +178,18 @@ fn repeat_zero_and_open_lower_bounds() {
     assert!(f0inf.accept_string(b"a"));
     assert!(f0inf.accept_string(b"aaa"));
 }
+
+#[test]
+fn deeply_nested_regex_returns_err_without_stack_overflow() {
+    let deep_parens = format!("{}a{}", "(".repeat(10_000), ")".repeat(10_000));
+    assert!(build_regex(&deep_parens).is_err());
+
+    let deep_quantifiers = format!("a{}", "*".repeat(10_000));
+    assert!(build_regex(&deep_quantifiers).is_err());
+}
+
+#[test]
+fn repeat_bound_overflow_returns_err_instead_of_truncating() {
+    assert!(build_regex("a{99999999999999999999}").is_err());
+    assert!(build_regex("a{0,99999999999999999999}").is_err());
+}

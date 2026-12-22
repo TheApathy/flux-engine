@@ -584,12 +584,18 @@ pub(crate) fn fit_hessian_eora_fp8_with_chol(
     if rank == 0 || rank > rows.min(cols) {
         return Err(SparseNvfp4Error::InvalidRank { rank, rows, cols });
     }
-    if residual.len() != rows * cols {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or(SparseNvfp4Error::InvalidDimensions { rows, cols })?;
+    if residual.len() != expected {
         return Err(SparseNvfp4Error::LengthMismatch {
             name: "residual",
-            expected: rows * cols,
+            expected,
             actual: residual.len(),
         });
+    }
+    if residual.iter().any(|v| !v.is_finite()) {
+        return Err(SparseNvfp4Error::InvalidDimensions { rows, cols });
     }
 
     let mut e_tilde = vec![0.0f64; rows * cols];
@@ -918,6 +924,9 @@ fn quantize_sparse_nvfp4_inner(
             cols,
         });
     }
+    if weights.iter().any(|v| !v.is_finite()) {
+        return Err(SparseNvfp4Error::InvalidDimensions { rows, cols });
+    }
 
     let n_groups32 = cols / 32;
     let comp_row_bytes = cols / 4; // 8 bytes per 32 logical cols
@@ -1074,16 +1083,32 @@ impl Fp8EoraAdapter {
     }
 
     /// Reconstruct `ΔW = L @ R` (`[rows, cols]`) for accuracy verification ONLY (never materialized in GPU inference).
+    ///
+    /// Returns an empty vector if dimensions or internal buffer lengths are inconsistent.
     #[must_use]
     pub fn reconstruct_delta_f32(&self) -> Vec<f32> {
-        let mut r_deq = vec![0.0f32; self.rank * self.cols];
+        let (Some(total), Some(lr_len), Some(rc_len)) = (
+            self.rows.checked_mul(self.cols),
+            self.rows.checked_mul(self.rank),
+            self.rank.checked_mul(self.cols),
+        ) else {
+            return Vec::new();
+        };
+        if self.l_row_scales.len() != self.rows
+            || self.r_row_scales.len() != self.rank
+            || self.l_fp8.len() != lr_len
+            || self.r_fp8.len() != rc_len
+        {
+            return Vec::new();
+        }
+        let mut r_deq = vec![0.0f32; rc_len];
         for q in 0..self.rank {
             let sc = self.r_row_scales[q];
             for c in 0..self.cols {
                 r_deq[q * self.cols + c] = sc * fp8_e4m3_to_f32(self.r_fp8[q * self.cols + c]);
             }
         }
-        let mut out = vec![0.0f32; self.rows * self.cols];
+        let mut out = vec![0.0f32; total];
         for r in 0..self.rows {
             let l_sc = self.l_row_scales[r];
             let out_row = &mut out[r * self.cols..(r + 1) * self.cols];
@@ -1102,11 +1127,29 @@ impl Fp8EoraAdapter {
     }
 
     /// Linear-space forward pass `Y_eora[m, rows] = (X[m, cols] @ R^T) @ L^T` using an `$O(m \cdot r)$` buffer!
+    ///
+    /// Returns an empty vector if `x` or internal adapter buffer lengths are inconsistent.
     #[must_use]
     pub fn forward_linear_space(&self, x: &[f32], m: usize) -> Vec<f32> {
-        assert_eq!(x.len(), m * self.cols, "x length mismatch");
+        let (Some(x_expected), Some(z_len), Some(y_len), Some(lr_len), Some(rc_len)) = (
+            m.checked_mul(self.cols),
+            m.checked_mul(self.rank),
+            m.checked_mul(self.rows),
+            self.rows.checked_mul(self.rank),
+            self.rank.checked_mul(self.cols),
+        ) else {
+            return Vec::new();
+        };
+        if x.len() != x_expected
+            || self.l_row_scales.len() != self.rows
+            || self.r_row_scales.len() != self.rank
+            || self.l_fp8.len() != lr_len
+            || self.r_fp8.len() != rc_len
+        {
+            return Vec::new();
+        }
         // Only [m, rank] intermediate buffer (`O(r)` per token!)
-        let mut z = vec![0.0f32; m * self.rank];
+        let mut z = vec![0.0f32; z_len];
         for tok in 0..m {
             let xr = &x[tok * self.cols..(tok + 1) * self.cols];
             for q in 0..self.rank {
@@ -1120,7 +1163,7 @@ impl Fp8EoraAdapter {
             }
         }
 
-        let mut y = vec![0.0f32; m * self.rows];
+        let mut y = vec![0.0f32; y_len];
         for tok in 0..m {
             let zt = &z[tok * self.rank..(tok + 1) * self.rank];
             let yt = &mut y[tok * self.rows..(tok + 1) * self.rows];
@@ -1161,12 +1204,31 @@ impl SparseNvfp4Matrix {
     }
 
     /// Dequantize ONLY the `2.75 bpw` 2:4 Sparse `NVFP4` component to `[rows, cols]`.
+    ///
+    /// Returns an empty vector if dimensions or internal buffer lengths are inconsistent.
     #[must_use]
     pub fn dequantize_sparse_only_f32(&self) -> Vec<f32> {
+        if self.rows == 0 || self.cols == 0 || !self.cols.is_multiple_of(32) {
+            return Vec::new();
+        }
         let n_groups32 = self.cols / 32;
         let comp_row_bytes = self.cols / 4;
         let meta_row_bytes = self.cols / 16;
-        let mut out = vec![0.0f32; self.rows * self.cols];
+        let (Some(total), Some(exp_scales), Some(exp_comp), Some(exp_meta)) = (
+            self.rows.checked_mul(self.cols),
+            self.rows.checked_mul(n_groups32),
+            self.rows.checked_mul(comp_row_bytes),
+            self.rows.checked_mul(meta_row_bytes),
+        ) else {
+            return Vec::new();
+        };
+        if self.block_scales_ue4m3.len() != exp_scales
+            || self.compressed_e2m1.len() != exp_comp
+            || self.ordered_metadata.len() != exp_meta
+        {
+            return Vec::new();
+        }
+        let mut out = vec![0.0f32; total];
 
         for r in 0..self.rows {
             for g32 in 0..n_groups32 {
@@ -1426,5 +1488,44 @@ mod tests {
             .expect("linear-space gemm succeeds");
         assert_eq!(y_lin.len(), m_test * rows);
         assert!(y_lin.iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn regression_sparse_nvfp4_eora_non_finite_and_truncated_validation() {
+        // P2: Non-finite residuals & weights must be rejected.
+        let mut r = vec![1.0_f32; 32 * 32];
+        r[0] = f32::NAN;
+        assert!(fit_hessian_eora_fp8(&r, 32, 32, 4, None, 1e-4, 5).is_err());
+        assert!(
+            fit_hessian_eora_fp8(&vec![f32::INFINITY; 16 * 16], 16, 16, 2, None, 1e-4, 5).is_err()
+        );
+        assert!(
+            quantize_sparse_nvfp4_with_eora(&r, 32, 32, None, &SparseNvfp4Config::default())
+                .is_err()
+        );
+
+        // P1: Truncated pub fields must return empty Vec instead of panicking OOB.
+        let bad_sp = SparseNvfp4Matrix {
+            rows: 1,
+            cols: 32,
+            compressed_e2m1: vec![],
+            ordered_metadata: vec![],
+            block_scales_ue4m3: vec![],
+            tensor_scale: 1.0,
+            eora: None,
+        };
+        assert!(bad_sp.dequantize_sparse_only_f32().is_empty());
+
+        let bad_adapter = Fp8EoraAdapter {
+            rows: 2,
+            cols: 4,
+            rank: 1,
+            l_fp8: vec![],
+            l_row_scales: vec![],
+            r_fp8: vec![],
+            r_row_scales: vec![],
+        };
+        assert!(bad_adapter.reconstruct_delta_f32().is_empty());
+        assert!(bad_adapter.forward_linear_space(&[0.0; 4], 1).is_empty());
     }
 }

@@ -34,22 +34,84 @@ pub fn build_loop_runtime(
     let st = SafetensorsReader::open(&loop_cfg.safetensors_path)?;
     let h = config.hidden_size;
     let hc = config.hc_count;
-    let width = hc * h;
+    let width = hc.checked_mul(h).context("loop adapter width overflow")?;
     let max_rows = max_batch_tokens.max(32);
+
+    // Load dflash bridges before sizing `tmp_rank_f32` so arbitrary bridge ranks
+    // are accounted for in `scratch.max_rank` and cannot overflow GPU scratch.
+    let mut dflash_bridges = BTreeMap::new();
+    let mut max_bridge_rank = 0usize;
+    if loop_cfg.enable_dflash_bridges {
+        for &tap in &loop_cfg.dflash_tap_layers {
+            let bpfx = format!("dflash_bridges.layer_{tap}");
+            if let Some((_, norm_vals)) =
+                st.read_f32_optional(&[format!("{bpfx}.norm.weight")], Some(h))?
+            {
+                let (pa_shape, pa_vals) = st
+                    .read_f32_optional(
+                        &[format!("{bpfx}.proj_a.weight"), format!("{bpfx}.proj_a")],
+                        None,
+                    )?
+                    .with_context(|| format!("missing {bpfx}.proj_a"))?;
+                ensure!(
+                    pa_shape.len() == 2 && pa_shape[1] == h && pa_shape[0] > 0,
+                    "invalid {bpfx}.proj_a shape {pa_shape:?}"
+                );
+                let brank = pa_shape[0];
+                let pb_elems = h.checked_mul(brank).with_context(|| {
+                    format!("{bpfx}.proj_b size overflow (h={h}, rank={brank})")
+                })?;
+                let pb_vals = st.read_f32_checked(
+                    &[format!("{bpfx}.proj_b.weight"), format!("{bpfx}.proj_b")],
+                    Some(pb_elems),
+                )?;
+                max_bridge_rank = max_bridge_rank.max(brank);
+                dflash_bridges.insert(
+                    tap,
+                    DflashBridgeWeights {
+                        norm_f32: upload_f32(gpu, &norm_vals)?,
+                        proj_a_f32: upload_f32(gpu, &pa_vals)?,
+                        proj_b_f32: upload_f32(gpu, &pb_vals)?,
+                        rank: brank,
+                    },
+                );
+            }
+        }
+    }
+
     let max_rank = loop_cfg
         .entry_rank
         .max(loop_cfg.mixer_rank)
         .max(loop_cfg.lora_rank)
+        .max(max_bridge_rank)
         .max(64);
+    let tmp_f32_elems = max_rows
+        .checked_mul(max_rank)
+        .context("loop adapter tmp_rank_f32 element count overflow")?;
+    let tmp_rank_bytes = tmp_f32_elems
+        .checked_mul(4)
+        .context("loop adapter tmp_rank_f32 byte size overflow")?;
+    let row_4h_bytes = max_rows
+        .checked_mul(width)
+        .and_then(|n| n.checked_mul(2))
+        .context("loop adapter 4h scratch byte size overflow")?;
+    let cat_8h_bytes = row_4h_bytes
+        .checked_mul(2)
+        .context("loop adapter 8h scratch byte size overflow")?;
+    let ref_logits_bytes = 33usize
+        .checked_mul(config.vocab_size)
+        .and_then(|n| n.checked_mul(2))
+        .context("loop adapter ref_logits byte size overflow")?;
     let scratch = LoopScratch {
         max_rows,
-        anchor_4h_bf16: gpu.alloc(max_rows * width * 2)?,
-        m0_4h_bf16: gpu.alloc(max_rows * width * 2)?,
-        m_prev_4h_bf16: gpu.alloc(max_rows * width * 2)?,
-        m_penult_4h_bf16: gpu.alloc(max_rows * width * 2)?,
-        cat_8h_bf16: gpu.alloc(max_rows * width * 4)?,
-        tmp_rank_f32: gpu.alloc(max_rows * max_rank * 4)?,
-        ref_logits_bf16: gpu.alloc(33 * config.vocab_size * 2)?,
+        max_rank,
+        anchor_4h_bf16: gpu.alloc(row_4h_bytes)?,
+        m0_4h_bf16: gpu.alloc(row_4h_bytes)?,
+        m_prev_4h_bf16: gpu.alloc(row_4h_bytes)?,
+        m_penult_4h_bf16: gpu.alloc(row_4h_bytes)?,
+        cat_8h_bf16: gpu.alloc(cat_8h_bytes)?,
+        tmp_rank_f32: gpu.alloc(tmp_rank_bytes)?,
+        ref_logits_bf16: gpu.alloc(ref_logits_bytes)?,
     };
 
     let entry = if loop_cfg.extra_passes() > 0 {
@@ -170,6 +232,7 @@ pub fn build_loop_runtime(
                 layers[lid].as_mut(),
                 &pfx,
                 scratch.tmp_rank_f32,
+                tmp_f32_elems,
                 true,
             )?;
 
@@ -199,43 +262,9 @@ pub fn build_loop_runtime(
             layers[lid].as_mut(),
             &pfx,
             scratch.tmp_rank_f32,
+            tmp_f32_elems,
             false,
         )?;
-    }
-
-    let mut dflash_bridges = BTreeMap::new();
-    if loop_cfg.enable_dflash_bridges {
-        for &tap in &loop_cfg.dflash_tap_layers {
-            let bpfx = format!("dflash_bridges.layer_{tap}");
-            if let Some((_, norm_vals)) =
-                st.read_f32_optional(&[format!("{bpfx}.norm.weight")], Some(h))?
-            {
-                let (pa_shape, pa_vals) = st
-                    .read_f32_optional(
-                        &[format!("{bpfx}.proj_a.weight"), format!("{bpfx}.proj_a")],
-                        None,
-                    )?
-                    .with_context(|| format!("missing {bpfx}.proj_a"))?;
-                ensure!(
-                    pa_shape.len() == 2 && pa_shape[1] == h,
-                    "invalid {bpfx}.proj_a shape {pa_shape:?}"
-                );
-                let brank = pa_shape[0];
-                let pb_vals = st.read_f32_checked(
-                    &[format!("{bpfx}.proj_b.weight"), format!("{bpfx}.proj_b")],
-                    Some(h * brank),
-                )?;
-                dflash_bridges.insert(
-                    tap,
-                    DflashBridgeWeights {
-                        norm_f32: upload_f32(gpu, &norm_vals)?,
-                        proj_a_f32: upload_f32(gpu, &pa_vals)?,
-                        proj_b_f32: upload_f32(gpu, &pb_vals)?,
-                        rank: brank,
-                    },
-                );
-            }
-        }
     }
 
     Ok(Some(Qwen4LoopRuntime {

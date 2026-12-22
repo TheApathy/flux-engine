@@ -661,43 +661,26 @@ impl Qwen3AttentionLayer {
                         fwd.graph_capture,
                     );
                 }
-                KvCacheDtype::Fp8 if !fp8_calibrating => {
-                    if batch_k.cache_fp8_multi_seq.0 != 0 {
-                        let (k_scale, v_scale) = self.effective_fp8_scales();
-                        return ops::reshape_and_cache_fp8_multi_seq(
-                            fwd.gpu,
-                            batch_k.cache_fp8_multi_seq,
-                            k_base,
-                            v_base,
-                            kv_cache.k_pool_ptr(self.attn_layer_idx),
-                            kv_cache.v_pool_ptr(self.attn_layer_idx),
-                            meta.slot,
-                            n as u32,
-                            nkv,
-                            hd,
-                            bs,
-                            k_scale,
-                            v_scale,
-                            per_token_stride_bf16,
-                            per_token_stride_bf16,
-                            kv_cache.cache_stride() as u64,
-                            stream,
-                        );
-                    }
-                    return self.write_kv_cache(
+                KvCacheDtype::Fp8 if !fp8_calibrating && batch_k.cache_fp8_multi_seq.0 != 0 => {
+                    let (k_scale, v_scale) = self.effective_fp8_scales();
+                    return ops::reshape_and_cache_fp8_multi_seq(
                         fwd.gpu,
+                        batch_k.cache_fp8_multi_seq,
                         k_base,
                         v_base,
-                        kv_cache,
+                        kv_cache.k_pool_ptr(self.attn_layer_idx),
+                        kv_cache.v_pool_ptr(self.attn_layer_idx),
                         meta.slot,
                         n as u32,
                         nkv,
                         hd,
                         bs,
+                        k_scale,
+                        v_scale,
                         per_token_stride_bf16,
                         per_token_stride_bf16,
+                        kv_cache.cache_stride() as u64,
                         stream,
-                        fwd.graph_capture,
                     );
                 }
                 KvCacheDtype::Nvfp4 => {
@@ -1013,6 +996,7 @@ impl Qwen3AttentionLayer {
             && let Some(pack) = t.pack
             && (self.attn_layer_idx as u32) < pack.num_attn_layers
             && matches!(self.kv_dtype, KvCacheDtype::Fp8)
+            && hd <= 256
         {
             self.run_packed_kv_attn_fp8(
                 fwd.gpu,
@@ -1045,6 +1029,7 @@ impl Qwen3AttentionLayer {
                 self.paged_decode_kgamma_fp8_bc4_k.is_some(),
             )
             && matches!(self.kv_dtype, KvCacheDtype::Fp8)
+            && self.sliding_window.is_none()
             && let Some(kernel) = self.paged_decode_kgamma_fp8_bc4_k
         {
             static UNSAFE_FP8_KGAMMA: std::sync::Once = std::sync::Once::new();
@@ -1075,6 +1060,7 @@ impl Qwen3AttentionLayer {
                 q_stride_elems,
                 kv_cache.cache_stride() as u64,
                 n as u32,
+                self.sliding_window.unwrap_or(0),
                 stream,
             )?;
             return Ok(());
@@ -1249,6 +1235,7 @@ impl Qwen3AttentionLayer {
             && matches!(self.kv_dtype, KvCacheDtype::Nvfp4)
             && hd == 256
             && kv_indir == spark_runtime::gpu::DevicePtr::NULL
+            && self.sliding_window.is_none()
             && let Some(kgamma_k) = self.paged_decode_kgamma_k
         {
             // Split-K fork: when seq_len is long enough that a single-CTA per
@@ -1552,7 +1539,7 @@ impl Qwen3AttentionLayer {
         // and feed both into the same online-softmax accumulator.
         use crate::layers::ops;
         let (k_scale, v_scale) = self.effective_fp8_scales();
-        ops::paged_decode_attn_fp8(
+        ops::paged_decode_attn_fp8_windowed(
             gpu,
             self.paged_decode_k,
             q_contiguous,
@@ -1582,6 +1569,7 @@ impl Qwen3AttentionLayer {
             dst_k_pool,
             dst_v_pool,
             max_chain_len,
+            self.sliding_window.unwrap_or(0),
             stream,
         )?;
         Ok(())
@@ -2410,7 +2398,13 @@ mod fp8_bc4_kgamma_tests {
         assert!(cuda.contains("global_warp / NUM_WARPS"));
         assert!(cuda.contains("global_warp % NUM_WARPS"));
         assert!(cuda.contains("for(int stride=NUM_WARPS/2;stride>0;stride>>=1)"));
-        for needle in ["k_scale", "v_scale", "cache_stride", "num_qtile"] {
+        for needle in [
+            "k_scale",
+            "v_scale",
+            "cache_stride",
+            "num_qtile",
+            "sliding_window",
+        ] {
             assert!(cuda.contains(needle));
             assert!(ops.contains(needle));
         }

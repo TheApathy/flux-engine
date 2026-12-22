@@ -453,7 +453,9 @@ mod tests {
             crate::response_store::ResponseStore::with_config(16, Duration::from_secs(60));
         let conversation_store =
             crate::conversation_store::ConversationStore::with_config(16, Duration::from_secs(60));
-        let conv_id = conversation_store.create(Vec::new(), std::collections::HashMap::new());
+        let conv_id = conversation_store
+            .create(Vec::new(), std::collections::HashMap::new())
+            .expect("create conversation");
 
         finalize_responses_stream_with_stores(
             &tx,

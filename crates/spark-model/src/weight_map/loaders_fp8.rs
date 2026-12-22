@@ -98,7 +98,13 @@ pub(crate) fn quantize_to_nvfp4_with_max_buf(
 ) -> Result<QuantizedWeight> {
     use spark_runtime::kernel_args::KernelLaunch;
 
-    let total = n * k;
+    let total = n
+        .checked_mul(k)
+        .context("quantize_to_nvfp4_with_max_buf: n * k overflow")?;
+    let total_u32 =
+        u32::try_from(total).context("quantize_to_nvfp4_with_max_buf: n * k exceeds u32::MAX")?;
+    let n_u32 = u32::try_from(n).context("quantize_to_nvfp4_with_max_buf: n exceeds u32::MAX")?;
+    let k_u32 = u32::try_from(k).context("quantize_to_nvfp4_with_max_buf: k exceeds u32::MAX")?;
     gpu.memset(max_buf, 0, 4)?;
     let grid1 = (total / 256).clamp(1, 1024) as u32;
     KernelLaunch::new(gpu, absmax_kernel)
@@ -106,7 +112,7 @@ pub(crate) fn quantize_to_nvfp4_with_max_buf(
         .block([256, 1, 1])
         .arg_ptr(bf16_weight.weight)
         .arg_ptr(max_buf)
-        .arg_u32(total as u32)
+        .arg_u32(total_u32)
         .launch(stream)?;
 
     gpu.synchronize(stream)?;
@@ -119,30 +125,35 @@ pub(crate) fn quantize_to_nvfp4_with_max_buf(
         1.0
     };
 
-    let packed_buf = gpu.alloc(n * k / 2)?;
-    let scale_buf = match gpu.alloc(n * k / 16) {
-        Ok(ptr) => ptr,
-        Err(err) => {
-            let _ = gpu.free(packed_buf);
-            return Err(err);
-        }
-    };
+    let mut out_allocs = crate::device_allocations::DeviceAllocations::new(gpu);
+    let packed_buf = out_allocs.alloc(total / 2)?;
+    let scale_buf = out_allocs.alloc(total / 16)?;
     if let Err(err) = KernelLaunch::new(gpu, quantize_kernel)
-        .grid([n as u32, 1, 1])
+        .grid([n_u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(bf16_weight.weight)
         .arg_ptr(packed_buf)
         .arg_ptr(scale_buf)
         .arg_f32(scale2)
-        .arg_u32(n as u32)
-        .arg_u32(k as u32)
+        .arg_u32(n_u32)
+        .arg_u32(k_u32)
         .launch(stream)
     {
-        let _ = gpu.synchronize(stream);
-        let _ = gpu.free(packed_buf);
-        let _ = gpu.free(scale_buf);
+        // Hand cleanup to an explicit `synchronize(stream).is_ok()` gate so a
+        // failed barrier intentionally leaks rather than inducing GPU UAF.
+        out_allocs.commit();
+        if gpu.synchronize(stream).is_ok() {
+            let _ = gpu.free(scale_buf);
+            let _ = gpu.free(packed_buf);
+        } else {
+            tracing::error!(
+                "quantize_to_nvfp4_with_max_buf: stream sync failed after launch error; \
+                 leaking packed/scale buffers to prevent GPU UAF"
+            );
+        }
         return Err(err);
     }
+    out_allocs.commit();
 
     Ok(QuantizedWeight {
         weight: packed_buf,
@@ -163,29 +174,43 @@ pub(crate) fn quantize_to_nvfp4(
 ) -> Result<QuantizedWeight> {
     use spark_runtime::kernel_args::KernelLaunch;
 
-    let total = n * k;
+    let total = n
+        .checked_mul(k)
+        .context("quantize_to_nvfp4: n * k overflow")?;
+    let total_u32 = u32::try_from(total).context("quantize_to_nvfp4: n * k exceeds u32::MAX")?;
+    let n_u32 = u32::try_from(n).context("quantize_to_nvfp4: n exceeds u32::MAX")?;
+    let k_u32 = u32::try_from(k).context("quantize_to_nvfp4: k exceeds u32::MAX")?;
 
     // Phase 1: Find global absolute max
-    let max_buf = gpu.alloc(4)?;
-    gpu.memset(max_buf, 0, 4)?;
-
     let grid1 = (total / 256).clamp(1, 1024) as u32;
-    KernelLaunch::new(gpu, absmax_kernel)
-        .grid([grid1, 1, 1])
-        .block([256, 1, 1])
-        .arg_ptr(bf16_weight.weight)
-        .arg_ptr(max_buf)
-        .arg_u32(total as u32)
-        .launch(stream)?;
+    let global_max = {
+        let mut max_alloc = crate::device_allocations::DeviceAllocations::new(gpu);
+        let max_buf = max_alloc.alloc(4)?;
+        gpu.memset(max_buf, 0, 4)?;
 
-    gpu.synchronize(stream)?;
-    let mut max_bytes = [0u8; 4];
-    gpu.copy_d2h(max_buf, &mut max_bytes)?;
-    // The absmax pass is complete (synchronized above) and the value is on the
-    // host: free the 4-byte slot instead of leaking one allocation per
-    // quantized weight (~600 on Flash-Next).
-    gpu.free(max_buf)?;
-    let global_max = f32::from_le_bytes(max_bytes);
+        KernelLaunch::new(gpu, absmax_kernel)
+            .grid([grid1, 1, 1])
+            .block([256, 1, 1])
+            .arg_ptr(bf16_weight.weight)
+            .arg_ptr(max_buf)
+            .arg_u32(total_u32)
+            .launch(stream)?;
+
+        if let Err(err) = gpu.synchronize(stream) {
+            // Never free device storage after a failed synchronization barrier:
+            // the absmax kernel may still write to `max_buf`.
+            max_alloc.commit();
+            return Err(err);
+        }
+        let mut max_bytes = [0u8; 4];
+        gpu.copy_d2h(max_buf, &mut max_bytes)?;
+        // The absmax pass is complete (synchronized above) and the value is on the
+        // host: free the 4-byte slot instead of leaking one allocation per
+        // quantized weight (~600 on Flash-Next).
+        max_alloc.commit();
+        gpu.free(max_buf)?;
+        f32::from_le_bytes(max_bytes)
+    };
 
     // scale2 = global_max / (6.0 * 448.0)  [FP8 E4M3 max = 448]
     let scale2 = if global_max > 0.0 {
@@ -206,21 +231,28 @@ pub(crate) fn quantize_to_nvfp4(
     }
 
     // Phase 2: Quantize
-    let packed_buf = gpu.alloc(n * k / 2)?;
-    let scale_buf = gpu.alloc(n * k / 16)?;
+    let mut out_allocs = crate::device_allocations::DeviceAllocations::new(gpu);
+    let packed_buf = out_allocs.alloc(total / 2)?;
+    let scale_buf = out_allocs.alloc(total / 16)?;
 
     KernelLaunch::new(gpu, quantize_kernel)
-        .grid([n as u32, 1, 1])
+        .grid([n_u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(bf16_weight.weight)
         .arg_ptr(packed_buf)
         .arg_ptr(scale_buf)
         .arg_f32(scale2)
-        .arg_u32(n as u32)
-        .arg_u32(k as u32)
+        .arg_u32(n_u32)
+        .arg_u32(k_u32)
         .launch(stream)?;
 
-    gpu.synchronize(stream)?;
+    if let Err(err) = gpu.synchronize(stream) {
+        // Never free device storage after a failed synchronization barrier:
+        // the quantization kernel may still write to `packed_buf` or `scale_buf`.
+        out_allocs.commit();
+        return Err(err);
+    }
+    out_allocs.commit();
 
     Ok(QuantizedWeight {
         weight: packed_buf,
@@ -258,7 +290,10 @@ pub(crate) fn quantize_to_nvfp4_cached(
             stream,
         );
     };
-    let lens = [n * k / 2, n * k / 16, 4];
+    let total = n
+        .checked_mul(k)
+        .context("quantize_to_nvfp4_cached: n * k overflow")?;
+    let lens = [total / 2, total / 16, 4];
     if let Some(parts) = cache.load_parts(slot, gpu, &lens) {
         let mut scale_bytes = [0u8; 4];
         if let Err(err) = gpu.copy_d2h(parts[2], &mut scale_bytes) {
@@ -547,6 +582,131 @@ mod quantize_allocation_tests {
         assert!(
             gpu.read_alloc(q.weight_scale)
                 .is_some_and(|b| b.len() == n * k / 16)
+        );
+    }
+
+    #[test]
+    fn quantize_to_nvfp4_with_max_buf_never_frees_after_failed_sync_and_checks_dims() {
+        use super::quantize_to_nvfp4_with_max_buf;
+        use anyhow::Result;
+        use spark_runtime::gpu::DevicePtr;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct FailQuantizeAndSyncGpu {
+            inner: MockGpuBackend,
+            launches: AtomicUsize,
+            syncs: AtomicUsize,
+        }
+
+        impl GpuBackend for FailQuantizeAndSyncGpu {
+            fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> Result<()> {
+                self.inner.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+                self.inner.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+                self.inner.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+                self.inner.copy_d2d(src, dst, bytes)
+            }
+            fn launch(
+                &self,
+                kernel: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared: u32,
+                stream: u64,
+                params: &mut [*mut std::ffi::c_void],
+            ) -> Result<()> {
+                // First launch (absmax) succeeds; second launch (quantize) fails.
+                if self.launches.fetch_add(1, Ordering::SeqCst) == 1 {
+                    anyhow::bail!("injected quantize launch failure");
+                }
+                self.inner
+                    .launch(kernel, grid, block, shared, stream, params)
+            }
+            fn synchronize(&self, stream: u64) -> Result<()> {
+                // First sync (after absmax) succeeds; second sync (on cleanup) fails!
+                if self.syncs.fetch_add(1, Ordering::SeqCst) == 1 {
+                    anyhow::bail!("injected cleanup synchronize failure");
+                }
+                self.inner.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                self.inner.default_stream()
+            }
+            fn kernel(&self, module: &str, name: &str) -> Result<KernelHandle> {
+                self.inner.kernel(module, name)
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+                self.inner.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.inner.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> Result<usize> {
+                self.inner.total_memory()
+            }
+            fn free_memory(&self) -> Result<usize> {
+                self.inner.free_memory()
+            }
+        }
+
+        let gpu = FailQuantizeAndSyncGpu {
+            inner: MockGpuBackend::new(),
+            launches: AtomicUsize::new(0),
+            syncs: AtomicUsize::new(0),
+        };
+        let bf16 = DenseWeight {
+            weight: gpu.alloc(64 * 256 * 2).unwrap(),
+        };
+        let max_buf = gpu.alloc(4).unwrap();
+        // Overflowing dimensions rejected before any kernel launch.
+        assert!(
+            quantize_to_nvfp4_with_max_buf(
+                &bf16,
+                max_buf,
+                usize::MAX,
+                16,
+                &gpu,
+                KernelHandle(1),
+                KernelHandle(2),
+                0
+            )
+            .is_err()
+        );
+        // Launch fails AND cleanup sync fails: buffers must stay allocated (not UAF-freed).
+        assert!(
+            quantize_to_nvfp4_with_max_buf(
+                &bf16,
+                max_buf,
+                64,
+                256,
+                &gpu,
+                KernelHandle(1),
+                KernelHandle(2),
+                0
+            )
+            .is_err()
+        );
+        assert_eq!(
+            gpu.inner.alloc_count(),
+            4,
+            "failed sync must retain packed/scale buffers rather than freeing them while GPU may be active"
         );
     }
 }

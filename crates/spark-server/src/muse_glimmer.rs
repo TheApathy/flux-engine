@@ -602,9 +602,7 @@ impl MuseGlimmerRouter {
             let rem = std::mem::take(&mut self.pending);
             match std::mem::replace(&mut self.phase, RouterPhase::Done) {
                 RouterPhase::Header => {
-                    if !looks_like_incomplete_header(&rem) {
-                        self.emit_content_chunk(rem, false, &mut out);
-                    }
+                    self.emit_header_fallback(rem, &mut out);
                 }
                 RouterPhase::Body(channel) => {
                     if !rem.is_empty() {
@@ -652,6 +650,24 @@ impl MuseGlimmerRouter {
         out
     }
 
+    fn emit_header_fallback(&mut self, mut header: String, out: &mut Vec<Delta>) {
+        if looks_like_incomplete_header(&header) {
+            return;
+        }
+        let earliest_stop = self
+            .stop_strings
+            .iter()
+            .filter_map(|stop| header.find(stop.as_str()))
+            .min();
+        if let Some(stop_pos) = earliest_stop {
+            header.truncate(stop_pos);
+            self.stopped = true;
+        }
+        if !header.is_empty() {
+            self.emit_content_chunk(header, false, out);
+        }
+    }
+
     fn drain(&mut self, out: &mut Vec<Delta>) {
         loop {
             match self.phase.clone() {
@@ -672,9 +688,7 @@ impl MuseGlimmerRouter {
                         (Some(mp), Some(ep)) if ep < mp => {
                             let header = self.pending[..ep].to_string();
                             self.pending.clear();
-                            if !looks_like_incomplete_header(&header) {
-                                self.emit_content_chunk(header, false, out);
-                            }
+                            self.emit_header_fallback(header, out);
                             self.phase = RouterPhase::Done;
                             break;
                         }
@@ -690,9 +704,7 @@ impl MuseGlimmerRouter {
                         (None, Some(ep)) => {
                             let header = self.pending[..ep].to_string();
                             self.pending.clear();
-                            if !looks_like_incomplete_header(&header) {
-                                self.emit_content_chunk(header, false, out);
-                            }
+                            self.emit_header_fallback(header, out);
                             self.phase = RouterPhase::Done;
                             break;
                         }
@@ -2153,5 +2165,21 @@ mod tests {
             reassemble_stream_char_by_char(tool_open_user, true, false, vec![], &tools);
         assert_eq!(streamed_user.content, blocking_user.content);
         assert_eq!(streamed_user.reasoning, blocking_user.reasoning);
+    }
+
+    #[test]
+    fn header_turn_end_fallback_enforces_stop_strings() {
+        let mut router = MuseGlimmerRouter::new(true, false, vec!["STOP_HERE".to_string()]);
+        let mut deltas = router.feed("Answer: 42\nSTOP_HERE leaked secret<|eot|>");
+        deltas.extend(router.finish(&[], "stop"));
+        let content: String = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(content, "Answer: 42\n");
+        assert!(router.is_stopped());
     }
 }

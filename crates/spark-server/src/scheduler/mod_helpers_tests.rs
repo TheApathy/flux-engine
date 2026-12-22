@@ -228,7 +228,7 @@ fn retire_of_the_last_element_releases_its_slot_without_compaction() {
 /// admission.
 mod pending_queue {
     use super::*;
-    use crate::scheduler::test_fixtures::blocking_request;
+    use crate::scheduler::test_fixtures::{blocking_request, prefill_in_progress};
     use crate::scheduling_policy::FifoPolicy;
     use std::time::{Duration, Instant};
     use tokio::sync::mpsc::error::TrySendError;
@@ -792,5 +792,41 @@ mod pending_queue {
             rx_exp.try_recv(),
             Ok(StreamEvent::Error(msg)) if msg.contains("timed out")
         ));
+    }
+
+    #[test]
+    fn resume_swapped_sequences_counts_prefilling_toward_max_batch_size() {
+        let m = model::recording();
+        let dir = tempfile::tempdir().expect("spill tempdir");
+        let mut spill = KvSpillManager::new(dir.path().join("swap"), 1 << 20).expect("spill");
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut seq0 = active_seq(ResponseSink::Blocking(Some(tx)), 0);
+        seq0.seq.tokens = vec![3, 5, 8];
+        seq0.seq.seq_len = 3;
+        seq0.seq.block_table = vec![0, 1];
+        let mut active = vec![seq0];
+        let swapped_seq = swap_out_sequence(&m, &mut active, 0, &mut spill).expect("swap out");
+        let mut swapped = vec![swapped_seq];
+        let prefilling = vec![prefill_in_progress(ResponseSink::Blocking(None))];
+
+        // With `max_batch_size == 1` and 1 sequence already in `prefilling`,
+        // `resume_swapped_sequences` must NOT pop or allocate for the swapped seq.
+        resume_swapped_sequences(
+            &m,
+            &mut active,
+            &prefilling,
+            &mut swapped,
+            Some(&mut spill),
+            1,
+            false,
+            None,
+            None,
+        );
+        assert!(active.is_empty(), "must not exceed max_batch_size");
+        assert_eq!(swapped.len(), 1, "swapped sequence must remain queued");
+        assert!(
+            rx.try_recv().is_err(),
+            "swapped sequence must not be destroyed when prefilling occupies batch capacity"
+        );
     }
 }

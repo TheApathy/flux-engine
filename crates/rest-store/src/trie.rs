@@ -118,10 +118,14 @@ impl DraftTree {
         let mut matched = vec![false; self.nodes.len()];
         let mut best = 0usize;
         for (i, node) in self.nodes.iter().enumerate() {
-            let parent_ok = node.parent < 0 || matched[node.parent as usize];
+            let parent_ok = if node.parent < 0 {
+                true
+            } else {
+                matched.get(node.parent as usize).copied().unwrap_or(false)
+            };
             let d = node.depth as usize;
             // Parents precede children, so `matched[parent]` is final here.
-            if parent_ok && d <= actual.len() && actual[d - 1] == node.token {
+            if parent_ok && d > 0 && d <= actual.len() && actual[d - 1] == node.token {
                 matched[i] = true;
                 best = best.max(d);
             }
@@ -156,6 +160,7 @@ pub fn build_draft_trie(
     if params.depth == 0 || params.max_nodes == 0 {
         return None;
     }
+    let max_depth = params.depth.min(u16::MAX as usize);
 
     // Node 0 is the implicit root; it is never emitted.
     let mut nodes = vec![BuildNode {
@@ -169,8 +174,10 @@ pub fn build_draft_trie(
     let mut order: u32 = 0;
 
     for &pos in positions {
-        let start = pos as usize + match_len;
-        let end = (start + params.depth).min(corpus.len());
+        let Some(start) = (pos as usize).checked_add(match_len) else {
+            continue;
+        };
+        let end = start.saturating_add(max_depth).min(corpus.len());
         if start >= end {
             continue;
         }
@@ -187,7 +194,7 @@ pub fn build_draft_trie(
             cur = match existing {
                 Some(c) => c,
                 None => {
-                    order += 1;
+                    order = order.saturating_add(1);
                     let depth = nodes[cur].depth + 1;
                     nodes.push(BuildNode {
                         token: tok,
@@ -202,7 +209,7 @@ pub fn build_draft_trie(
                     new
                 }
             };
-            nodes[cur].count += 1;
+            nodes[cur].count = nodes[cur].count.saturating_add(1);
         }
     }
 
@@ -212,7 +219,8 @@ pub fn build_draft_trie(
 
     // Best-first prune. The heap key ranks by count, then prefers shallow
     // nodes (a deep node is worth less than a shallow one at equal count
-    // because fewer verify slots ride on it), then earliest insertion.
+    // because fewer verify slots ride on it), then earliest insertion, then
+    // index so `Ord` and `Eq` strictly agree on all fields.
     #[derive(PartialEq, Eq)]
     struct Key {
         count: u32,
@@ -222,11 +230,18 @@ pub fn build_draft_trie(
     }
     impl Ord for Key {
         fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-            (self.count, self.neg_depth, self.neg_order).cmp(&(
-                other.count,
-                other.neg_depth,
-                other.neg_order,
-            ))
+            (
+                self.count,
+                self.neg_depth,
+                self.neg_order,
+                std::cmp::Reverse(self.idx),
+            )
+                .cmp(&(
+                    other.count,
+                    other.neg_depth,
+                    other.neg_order,
+                    std::cmp::Reverse(other.idx),
+                ))
         }
     }
     impl PartialOrd for Key {
@@ -248,9 +263,13 @@ pub fn build_draft_trie(
 
     // build index -> emitted index; -1 marks "root" for the root's children.
     let mut emitted = vec![-1i32; nodes.len()];
-    let mut out: Vec<DraftNode> = Vec::with_capacity(params.max_nodes);
+    let budget = params
+        .max_nodes
+        .min(nodes.len().saturating_sub(1))
+        .min(i32::MAX as usize);
+    let mut out: Vec<DraftNode> = Vec::with_capacity(budget);
 
-    while out.len() < params.max_nodes {
+    while out.len() < budget {
         let Some(key) = heap.pop() else { break };
         let idx = key.idx;
         let parent = nodes[idx].parent;
@@ -261,11 +280,13 @@ pub fn build_draft_trie(
             "best-first admission must emit a parent before its child"
         );
         emitted[idx] = out.len() as i32;
+        let depth = u16::try_from(nodes[idx].depth)
+            .expect("node depth was clamped to u16::MAX during trie build");
         out.push(DraftNode {
             token: nodes[idx].token,
             parent: parent_slot,
             count: nodes[idx].count,
-            depth: nodes[idx].depth as u16,
+            depth,
         });
         for &c in &nodes[idx].children {
             heap.push(key_of(&nodes, c));
@@ -419,5 +440,51 @@ mod tests {
         assert_eq!(tree.longest_accepted_path(&[4, 8]), 2);
         // actual = [9, 8] -> nothing matches at depth 1, so 0.
         assert_eq!(tree.longest_accepted_path(&[9, 8]), 0);
+    }
+
+    #[test]
+    fn extreme_depth_max_nodes_and_match_len_do_not_panic_or_oom() {
+        let corpus = vec![1, 7, 8];
+        // Huge max_nodes and depth must not OOM or overflow `start + depth`.
+        let tree = build_draft_trie(&corpus, &[0], 1, params(usize::MAX, usize::MAX)).unwrap();
+        assert_eq!(tree.spine(), vec![7, 8]);
+        assert_eq!(tree.longest_accepted_path(&[7, 8]), 2);
+
+        // Overflowing `pos + match_len` is safely skipped.
+        assert!(build_draft_trie(&corpus, &[1], usize::MAX, params(16, 16)).is_none());
+
+        // Malformed DraftNode with depth == 0 or OOB parent does not panic.
+        let bad = DraftTree {
+            nodes: vec![
+                DraftNode {
+                    token: 7,
+                    parent: -1,
+                    count: 1,
+                    depth: 0,
+                },
+                DraftNode {
+                    token: 8,
+                    parent: 999,
+                    count: 1,
+                    depth: 2,
+                },
+            ],
+            match_len: 1,
+            occurrences: 1,
+        };
+        assert_eq!(bad.longest_accepted_path(&[7, 8]), 0);
+    }
+
+    #[test]
+    fn depth_clamps_to_u16_max() {
+        // Corpus longer than u16::MAX + 2 tokens; depth=65536 must clamp to 65535
+        // rather than truncating to 0u16.
+        let n = (u16::MAX as usize) + 3;
+        let corpus: Vec<u32> = (1..=n as u32).collect();
+        let tree = build_draft_trie(&corpus, &[0], 1, params(65536, 70000)).unwrap();
+        assert_eq!(tree.len(), u16::MAX as usize);
+        assert!(tree.nodes.iter().all(|node| node.depth >= 1));
+        assert_eq!(tree.nodes.last().unwrap().depth, u16::MAX);
+        assert_eq!(tree.longest_accepted_path(&[]), 0);
     }
 }

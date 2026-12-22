@@ -1000,6 +1000,8 @@ impl BlockDiffusionDraftHead {
         let denoise_margin = policy.denoise_margin;
         let denoise_freeze = policy.denoise_freeze;
         let argmax_vocab = self.target_vocab_size.min(self.vocab_size);
+        let hot_lm_head = self.active_hot_vocab_lm_head_for_request(policy.lm_head_nvfp4);
+        let logits_vocab = hot_lm_head.map_or(argmax_vocab, |hot| hot.vocab as usize);
         let needed_start = ctx_total
             .checked_sub(eff_ctx)
             .ok_or_else(|| anyhow::anyhow!("DFlash attention tail underflowed"))?;
@@ -1033,14 +1035,23 @@ impl BlockDiffusionDraftHead {
             }
             // DeepLoop GPU-side commit-all: run_noise_pass stages argmax and
             // reconstructs draft_tokens_dev on-stream for pass N+1 — no host
-            // D2H, async-eligible. Skip the margin-gated D2H path entirely.
+            // D2H, async-eligible. When a sampled request armed single-slot
+            // pinned staging buffers, drain the stream before the next pass
+            // rewrites those host buffers.
             if super::dflash_deeploop_enabled() {
+                if dstate
+                    .active_sampling_request
+                    .as_ref()
+                    .is_some_and(|request| request.request_sampler.temperature > 0.0)
+                {
+                    gpu.synchronize(stream)?;
+                }
                 continue;
             }
             // Confidence feedback: top-2 over this pass's logits gives the
             // per-row top1−top2 margin; the argmax tokens are already in
             // draft_tokens_dev. Cost: one topk launch + ~γ·12 bytes D2H.
-            let top2 = checked_topk_layout(gamma_eff, self.gamma, argmax_vocab, 2)?;
+            let top2 = checked_topk_layout(gamma_eff, self.gamma, logits_vocab, 2)?;
             let used_bytes = top2.bytes;
             // Stream-ordered: only consumer is the `topk_bf16` launch on
             // `stream` immediately below, and the host D2H is gated behind
@@ -1058,6 +1069,19 @@ impl BlockDiffusionDraftHead {
                 top2.k as u32,
                 stream,
             )?;
+            if let Some(hot) = hot_lm_head {
+                let remap_count = u32::try_from(gamma_eff.saturating_mul(top2.k))
+                    .map_err(|_| anyhow::anyhow!("hot-vocab top-2 remap count exceeds u32"))?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    self.scratch.topk_tokens_dev,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
+                    stream,
+                )?;
+            }
             gpu.synchronize(stream)?;
             let mut tok_bytes = vec![0u8; gamma_eff * 4];
             gpu.copy_d2h(self.scratch.draft_tokens_dev, &mut tok_bytes)?;
@@ -1209,7 +1233,18 @@ impl BlockDiffusionDraftHead {
         // logit value per row. Cost: one extra kernel launch over the same
         // logits buffer plus a γ_eff×2×4 byte D2H. Tiny vs the layer chain.
         let margin_top2: Option<Vec<f32>> = if margin_gate > 0.0 {
-            let top2 = checked_topk_layout(gamma_eff, self.gamma, argmax_vocab, 2)?;
+            let (margin_logits_ptr, margin_logits_vocab, margin_hot_remap, margin_decode_vocab) =
+                if let Some(ds) = self.dspark16.as_ref() {
+                    (
+                        ds.base_logits_bf16,
+                        ds.draft_vocab_size,
+                        None,
+                        ds.draft_vocab_size,
+                    )
+                } else {
+                    (self.scratch.logits, logits_vocab, hot_lm_head, argmax_vocab)
+                };
+            let top2 = checked_topk_layout(gamma_eff, self.gamma, margin_logits_vocab, 2)?;
             let used_bytes = top2.bytes;
             // Stream-ordered — same argument as the denoise-pass top-2 above.
             gpu.memset_async(self.scratch.topk_tokens_dev, 0, used_bytes, stream)?;
@@ -1217,7 +1252,7 @@ impl BlockDiffusionDraftHead {
             ops::topk_bf16(
                 gpu,
                 self.kernels.topk,
-                self.scratch.logits,
+                margin_logits_ptr,
                 self.scratch.topk_tokens_dev,
                 self.scratch.topk_logits_dev,
                 top2.num_rows,
@@ -1225,6 +1260,21 @@ impl BlockDiffusionDraftHead {
                 top2.k as u32,
                 stream,
             )?;
+            if let Some(hot) = margin_hot_remap {
+                let remap_count =
+                    u32::try_from(gamma_eff.saturating_mul(top2.k)).map_err(|_| {
+                        anyhow::anyhow!("hot-vocab margin top-2 remap count exceeds u32")
+                    })?;
+                ops::dflash_remap_hot_vocab_ids(
+                    gpu,
+                    self.kernels.dflash_remap_hot_vocab_ids,
+                    self.scratch.topk_tokens_dev,
+                    remap_count,
+                    hot.prefix_len,
+                    hot.tail_base,
+                    stream,
+                )?;
+            }
             gpu.synchronize(stream)?;
             let mut token_bytes = vec![0u8; used_bytes];
             let mut logits_bytes = vec![0u8; used_bytes];
@@ -1236,7 +1286,7 @@ impl BlockDiffusionDraftHead {
                 gamma_eff,
                 self.gamma,
                 top2.k,
-                argmax_vocab,
+                margin_decode_vocab,
             ) {
                 Ok((_, logits)) => Some(logits),
                 Err(error) => {
@@ -1538,7 +1588,7 @@ impl BlockDiffusionDraftHead {
             if tps_router || climbdrop_mode {
                 // Attribute the observation to the actual physical width after
                 // all safety/confidence caps, not merely the router's request.
-                dstate.throughput_last_width = cutoff.max(1);
+                dstate.throughput_last_width = cutoff.min(drafts.len()).max(1);
             }
             if truncate_mode {
                 // Shrink the vector so the scheduler downgrades the verify K.
@@ -1548,9 +1598,11 @@ impl BlockDiffusionDraftHead {
                     cutoff.max(1)
                 });
             } else {
-                // Mask mode (default): replace positions [cutoff..gamma_eff].
-                for i in cutoff..gamma_eff {
-                    drafts[i] = mask;
+                // Mask mode (default): replace positions [cutoff..drafts.len()].
+                // `drafts` may already be shorter than `gamma_eff` when DSpark16
+                // `CONF_M` truncated it above.
+                for slot in drafts.iter_mut().skip(cutoff) {
+                    *slot = mask;
                 }
             }
             tracing::debug!(
@@ -1686,8 +1738,14 @@ impl BlockDiffusionDraftHead {
         gamma_eff: usize,
         k: usize,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        let lm_vocab = self.target_vocab_size.min(self.vocab_size);
-        let layout = checked_topk_layout(gamma_eff, self.gamma, lm_vocab, k)?;
+        let policy = self
+            .proposal_policy
+            .get_or_init(super::proposal_policy::ProposalPolicy::from_env);
+        let full_vocab = self.target_vocab_size.min(self.vocab_size);
+        let active_vocab = self
+            .active_hot_vocab_lm_head_for_request(policy.lm_head_nvfp4)
+            .map_or(full_vocab, |hot| hot.vocab as usize);
+        let layout = checked_topk_layout(gamma_eff, self.gamma, active_vocab, k)?;
         self.enqueue_topk_on_stream(gpu, stream, gamma_eff, layout.k)?;
         let mut tokens_bytes = vec![0u8; layout.bytes];
         let mut logits_bytes = vec![0u8; layout.bytes];
@@ -1707,7 +1765,7 @@ impl BlockDiffusionDraftHead {
             gamma_eff,
             self.gamma,
             layout.k,
-            lm_vocab,
+            full_vocab,
         )
     }
 
@@ -1722,8 +1780,17 @@ impl BlockDiffusionDraftHead {
         k: usize,
     ) -> Result<()> {
         use crate::layers::ops;
-        let lm_vocab = self.target_vocab_size.min(self.vocab_size);
-        let layout = checked_topk_layout(gamma_eff, self.gamma, lm_vocab, k)?;
+        anyhow::ensure!(
+            self.dspark16.is_none(),
+            "DFlash top-K logits extraction is unsupported for DSpark16 sub-vocab head"
+        );
+        let policy = self
+            .proposal_policy
+            .get_or_init(super::proposal_policy::ProposalPolicy::from_env);
+        let hot_lm_head = self.active_hot_vocab_lm_head_for_request(policy.lm_head_nvfp4);
+        let full_vocab = self.target_vocab_size.min(self.vocab_size);
+        let active_vocab = hot_lm_head.map_or(full_vocab, |hot| hot.vocab as usize);
+        let layout = checked_topk_layout(gamma_eff, self.gamma, active_vocab, k)?;
         // Stream-ordered. This function's contract is already "enqueue on
         // `stream`, do not sync" — both callers sync before reading
         // (`extract_topk_from_logits` immediately below; the async propose
@@ -1741,7 +1808,21 @@ impl BlockDiffusionDraftHead {
             layout.vocab,
             layout.k as u32,
             stream,
-        )
+        )?;
+        if let Some(hot) = hot_lm_head {
+            let remap_count = u32::try_from(gamma_eff.saturating_mul(layout.k))
+                .map_err(|_| anyhow::anyhow!("hot-vocab top-K remap count exceeds u32"))?;
+            ops::dflash_remap_hot_vocab_ids(
+                gpu,
+                self.kernels.dflash_remap_hot_vocab_ids,
+                self.scratch.topk_tokens_dev,
+                remap_count,
+                hot.prefix_len,
+                hot.tail_base,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     /// D2H the top-K results from `scratch.topk_tokens_dev`/`topk_logits_dev`.
@@ -1753,8 +1834,14 @@ impl BlockDiffusionDraftHead {
         gamma_eff: usize,
         k: usize,
     ) -> Result<(Vec<u32>, Vec<f32>)> {
-        let lm_vocab = self.target_vocab_size.min(self.vocab_size);
-        let layout = checked_topk_layout(gamma_eff, self.gamma, lm_vocab, k)?;
+        let policy = self
+            .proposal_policy
+            .get_or_init(super::proposal_policy::ProposalPolicy::from_env);
+        let full_vocab = self.target_vocab_size.min(self.vocab_size);
+        let active_vocab = self
+            .active_hot_vocab_lm_head_for_request(policy.lm_head_nvfp4)
+            .map_or(full_vocab, |hot| hot.vocab as usize);
+        let layout = checked_topk_layout(gamma_eff, self.gamma, active_vocab, k)?;
         let mut tokens_bytes = vec![0u8; layout.bytes];
         let mut logits_bytes = vec![0u8; layout.bytes];
         gpu.copy_d2h(self.scratch.topk_tokens_dev, &mut tokens_bytes)?;
@@ -1765,7 +1852,7 @@ impl BlockDiffusionDraftHead {
             gamma_eff,
             self.gamma,
             layout.k,
-            lm_vocab,
+            full_vocab,
         )
     }
 

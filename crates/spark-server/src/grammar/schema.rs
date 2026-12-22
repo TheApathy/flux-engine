@@ -99,6 +99,50 @@ pub(super) fn enforce_min_length_on_required_strings(
 
 // ── Schema sanitization ───────────────────────────────────────────────
 
+/// Maximum expanded JSON-schema nodes visited while sanitizing a single schema.
+///
+/// Prevents exponential `O(k^d)` CPU/RAM blow-up from acyclic `$ref` DAGs whose
+/// syntactic AST depth stays well below `MAX_SCHEMA_DEPTH`.
+const MAX_SANITIZE_NODES: usize = 65_536;
+
+#[derive(Clone, Debug)]
+enum SanitizeResult {
+    Schema(serde_json::Value),
+    Unsatisfiable,
+    BudgetExceeded,
+}
+
+#[derive(Clone, Debug)]
+struct MemoEntry {
+    result: SanitizeResult,
+    node_cost: usize,
+}
+
+fn count_json_nodes_capped(value: &serde_json::Value, cap: usize) -> Option<usize> {
+    let mut stack = vec![value];
+    let mut count = 0usize;
+    while let Some(cur) = stack.pop() {
+        count += 1;
+        if count > cap {
+            return None;
+        }
+        match cur {
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    stack.push(item);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for v in map.values() {
+                    stack.push(v);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(count)
+}
+
 /// Sanitize a JSON schema before passing it to `xgrammar`'s EBNF compiler.
 ///
 /// Certain schema patterns (`enum: []`, `anyOf: []`, empty `properties` in XML
@@ -106,11 +150,25 @@ pub(super) fn enforce_min_length_on_required_strings(
 /// conversion and fail compilation.
 ///
 /// This function recursively transforms problematic patterns into safe
-/// equivalents. Returns `None` only for `false` boolean schemas (which accept
-/// nothing and cannot be meaningfully constrained).
+/// equivalents. Returns `None` for unsatisfiable schemas (`false`, `$ref -> false`,
+/// `anyOf: [false, false]`) or when the schema exceeds [`MAX_SANITIZE_NODES`].
 pub(super) fn sanitize_schema_for_grammar(schema: &serde_json::Value) -> Option<serde_json::Value> {
     let mut active_refs = Vec::new();
-    sanitize_recursive(schema, schema, 0, &mut active_refs)
+    let mut remaining_nodes = MAX_SANITIZE_NODES;
+    let mut ref_memo = std::collections::HashMap::<String, MemoEntry>::new();
+    let mut hit_cycle = false;
+    match sanitize_recursive(
+        schema,
+        schema,
+        0,
+        &mut active_refs,
+        &mut remaining_nodes,
+        &mut ref_memo,
+        &mut hit_cycle,
+    ) {
+        SanitizeResult::Schema(v) => Some(v),
+        SanitizeResult::Unsatisfiable | SanitizeResult::BudgetExceeded => None,
+    }
 }
 
 fn sanitize_recursive(
@@ -118,17 +176,85 @@ fn sanitize_recursive(
     root: &serde_json::Value,
     depth: usize,
     active_refs: &mut Vec<String>,
-) -> Option<serde_json::Value> {
+    remaining_nodes: &mut usize,
+    ref_memo: &mut std::collections::HashMap<String, MemoEntry>,
+    hit_cycle: &mut bool,
+) -> SanitizeResult {
     if depth > 32 {
-        return Some(serde_json::json!({}));
+        return SanitizeResult::BudgetExceeded;
     }
+    if *remaining_nodes == 0 {
+        return SanitizeResult::BudgetExceeded;
+    }
+    *remaining_nodes -= 1;
 
     // Boolean schemas: true = any, false = nothing.
     if let Some(b) = schema.as_bool() {
-        return if b { Some(serde_json::json!({})) } else { None };
+        return if b {
+            SanitizeResult::Schema(serde_json::json!({}))
+        } else {
+            SanitizeResult::Unsatisfiable
+        };
     }
 
-    let obj = schema.as_object()?;
+    let Some(obj) = schema.as_object() else {
+        return SanitizeResult::Unsatisfiable;
+    };
+
+    // Fast path: pure `{"$ref": "..."}` object can be memoized once sanitized
+    // without touching any active cycle, charging its expanded node count
+    // against `remaining_nodes` so DAGs cannot multiply memory exponentially.
+    if obj.len() == 1
+        && let Some(ref_str) = obj.get("$ref").and_then(|v| v.as_str())
+    {
+        if active_refs.iter().any(|r| r == ref_str) {
+            *hit_cycle = true;
+            return SanitizeResult::Schema(schema.clone());
+        }
+        if let Some(cached) = ref_memo.get(ref_str) {
+            if cached.node_cost > *remaining_nodes {
+                *remaining_nodes = 0;
+                return SanitizeResult::BudgetExceeded;
+            }
+            *remaining_nodes -= cached.node_cost;
+            return cached.result.clone();
+        }
+        if let Some(resolved) = resolve_local_ref(ref_str, root) {
+            let saved_refs_len = active_refs.len();
+            active_refs.push(ref_str.to_string());
+            let mut sub_hit_cycle = false;
+            let sub = sanitize_recursive(
+                &resolved,
+                root,
+                depth + 1,
+                active_refs,
+                remaining_nodes,
+                ref_memo,
+                &mut sub_hit_cycle,
+            );
+            active_refs.truncate(saved_refs_len);
+            if sub_hit_cycle {
+                *hit_cycle = true;
+            } else if !matches!(sub, SanitizeResult::BudgetExceeded) {
+                let node_cost = match &sub {
+                    SanitizeResult::Schema(v) => {
+                        count_json_nodes_capped(v, MAX_SANITIZE_NODES).unwrap_or(MAX_SANITIZE_NODES)
+                    }
+                    SanitizeResult::Unsatisfiable => 1,
+                    SanitizeResult::BudgetExceeded => MAX_SANITIZE_NODES,
+                };
+                ref_memo.insert(
+                    ref_str.to_string(),
+                    MemoEntry {
+                        result: sub.clone(),
+                        node_cost,
+                    },
+                );
+            }
+            return sub;
+        }
+    }
+
     let mut result = obj.clone();
 
     // ── $ref resolution (follow acyclic local $refs up to 8 hops; break cycles
@@ -144,6 +270,7 @@ fn sanitize_recursive(
             break;
         };
         if active_refs.iter().any(|r| r == &ref_str) {
+            *hit_cycle = true;
             break;
         }
         let Some(resolved) = resolve_local_ref(&ref_str, root) else {
@@ -151,7 +278,20 @@ fn sanitize_recursive(
         };
         active_refs.push(ref_str);
         result.remove("$ref");
+        if let Some(b) = resolved.as_bool() {
+            if !b {
+                active_refs.truncate(saved_refs_len);
+                return SanitizeResult::Unsatisfiable;
+            }
+            break;
+        }
         if let Some(resolved_obj) = resolved.as_object() {
+            let Some(copied) = count_json_nodes_capped(&resolved, *remaining_nodes) else {
+                *remaining_nodes = 0;
+                active_refs.truncate(saved_refs_len);
+                return SanitizeResult::BudgetExceeded;
+            };
+            *remaining_nodes = remaining_nodes.saturating_sub(copied);
             for (k, v) in resolved_obj {
                 if !result.contains_key(k) {
                     result.insert(k.clone(), v.clone());
@@ -173,26 +313,59 @@ fn sanitize_recursive(
             if arr.is_empty() {
                 result.remove(key);
             } else if arr.len() == 1 {
-                if let Some(inner) = sanitize_recursive(&arr[0], root, depth + 1, active_refs) {
-                    result.remove(key);
-                    if let Some(inner_obj) = inner.as_object() {
-                        for (k, v) in inner_obj {
-                            if !result.contains_key(k) {
-                                result.insert(k.clone(), v.clone());
+                match sanitize_recursive(
+                    &arr[0],
+                    root,
+                    depth + 1,
+                    active_refs,
+                    remaining_nodes,
+                    ref_memo,
+                    hit_cycle,
+                ) {
+                    SanitizeResult::Schema(inner) => {
+                        result.remove(key);
+                        if let Some(inner_obj) = inner.as_object() {
+                            for (k, v) in inner_obj {
+                                if !result.contains_key(k) {
+                                    result.insert(k.clone(), v.clone());
+                                }
                             }
                         }
                     }
+                    SanitizeResult::Unsatisfiable => {
+                        active_refs.truncate(saved_refs_len);
+                        return SanitizeResult::Unsatisfiable;
+                    }
+                    SanitizeResult::BudgetExceeded => {
+                        active_refs.truncate(saved_refs_len);
+                        return SanitizeResult::BudgetExceeded;
+                    }
                 }
             } else {
-                let sanitized: Vec<serde_json::Value> = arr
-                    .iter()
-                    .filter_map(|el| sanitize_recursive(el, root, depth + 1, active_refs))
-                    .collect();
-                if sanitized.is_empty() {
-                    result.remove(key);
-                } else {
-                    result.insert(key.to_string(), serde_json::Value::Array(sanitized));
+                let mut sanitized = Vec::with_capacity(arr.len());
+                for el in &arr {
+                    match sanitize_recursive(
+                        el,
+                        root,
+                        depth + 1,
+                        active_refs,
+                        remaining_nodes,
+                        ref_memo,
+                        hit_cycle,
+                    ) {
+                        SanitizeResult::Schema(v) => sanitized.push(v),
+                        SanitizeResult::Unsatisfiable => {}
+                        SanitizeResult::BudgetExceeded => {
+                            active_refs.truncate(saved_refs_len);
+                            return SanitizeResult::BudgetExceeded;
+                        }
+                    }
                 }
+                if sanitized.is_empty() {
+                    active_refs.truncate(saved_refs_len);
+                    return SanitizeResult::Unsatisfiable;
+                }
+                result.insert(key.to_string(), serde_json::Value::Array(sanitized));
             }
         }
     }
@@ -202,14 +375,32 @@ fn sanitize_recursive(
         if arr.is_empty() {
             result.remove("allOf");
         } else if arr.len() == 1 {
-            if let Some(inner) = sanitize_recursive(&arr[0], root, depth + 1, active_refs) {
-                result.remove("allOf");
-                if let Some(inner_obj) = inner.as_object() {
-                    for (k, v) in inner_obj {
-                        if !result.contains_key(k) {
-                            result.insert(k.clone(), v.clone());
+            match sanitize_recursive(
+                &arr[0],
+                root,
+                depth + 1,
+                active_refs,
+                remaining_nodes,
+                ref_memo,
+                hit_cycle,
+            ) {
+                SanitizeResult::Schema(inner) => {
+                    result.remove("allOf");
+                    if let Some(inner_obj) = inner.as_object() {
+                        for (k, v) in inner_obj {
+                            if !result.contains_key(k) {
+                                result.insert(k.clone(), v.clone());
+                            }
                         }
                     }
+                }
+                SanitizeResult::Unsatisfiable => {
+                    active_refs.truncate(saved_refs_len);
+                    return SanitizeResult::Unsatisfiable;
+                }
+                SanitizeResult::BudgetExceeded => {
+                    active_refs.truncate(saved_refs_len);
+                    return SanitizeResult::BudgetExceeded;
                 }
             }
         } else {
@@ -218,23 +409,41 @@ fn sanitize_recursive(
             let mut merged_required: Vec<serde_json::Value> = Vec::new();
             let mut merged_type: Option<serde_json::Value> = None;
             for sub in &arr {
-                if let Some(s) = sanitize_recursive(sub, root, depth + 1, active_refs)
-                    && let Some(o) = s.as_object()
-                {
-                    if let Some(t) = o.get("type") {
-                        merged_type.get_or_insert_with(|| t.clone());
-                    }
-                    if let Some(p) = o.get("properties").and_then(|p| p.as_object()) {
-                        for (k, v) in p {
-                            merged_props.insert(k.clone(), v.clone());
-                        }
-                    }
-                    if let Some(r) = o.get("required").and_then(|r| r.as_array()) {
-                        for item in r {
-                            if !merged_required.contains(item) {
-                                merged_required.push(item.clone());
+                match sanitize_recursive(
+                    sub,
+                    root,
+                    depth + 1,
+                    active_refs,
+                    remaining_nodes,
+                    ref_memo,
+                    hit_cycle,
+                ) {
+                    SanitizeResult::Schema(s) => {
+                        if let Some(o) = s.as_object() {
+                            if let Some(t) = o.get("type") {
+                                merged_type.get_or_insert_with(|| t.clone());
+                            }
+                            if let Some(p) = o.get("properties").and_then(|p| p.as_object()) {
+                                for (k, v) in p {
+                                    merged_props.insert(k.clone(), v.clone());
+                                }
+                            }
+                            if let Some(r) = o.get("required").and_then(|r| r.as_array()) {
+                                for item in r {
+                                    if !merged_required.contains(item) {
+                                        merged_required.push(item.clone());
+                                    }
+                                }
                             }
                         }
+                    }
+                    SanitizeResult::Unsatisfiable => {
+                        active_refs.truncate(saved_refs_len);
+                        return SanitizeResult::Unsatisfiable;
+                    }
+                    SanitizeResult::BudgetExceeded => {
+                        active_refs.truncate(saved_refs_len);
+                        return SanitizeResult::BudgetExceeded;
                     }
                 }
             }
@@ -298,12 +507,33 @@ fn sanitize_recursive(
     {
         let mut new_props = serde_json::Map::new();
         for (k, v) in props_obj {
-            if let Some(sanitized) = sanitize_recursive(v, root, depth + 1, active_refs) {
-                new_props.insert(k.clone(), sanitized);
-            } else {
-                // Property schema is unsatisfiable — drop it and remove from required.
-                if let Some(req) = result.get_mut("required").and_then(|r| r.as_array_mut()) {
-                    req.retain(|r| r.as_str() != Some(k.as_str()));
+            match sanitize_recursive(
+                v,
+                root,
+                depth + 1,
+                active_refs,
+                remaining_nodes,
+                ref_memo,
+                hit_cycle,
+            ) {
+                SanitizeResult::Schema(sanitized) => {
+                    new_props.insert(k.clone(), sanitized);
+                }
+                SanitizeResult::Unsatisfiable => {
+                    // If a required property is unsatisfiable, no object can satisfy the schema.
+                    let is_required = result
+                        .get("required")
+                        .and_then(|r| r.as_array())
+                        .is_some_and(|req| req.iter().any(|r| r.as_str() == Some(k.as_str())));
+                    if is_required {
+                        active_refs.truncate(saved_refs_len);
+                        return SanitizeResult::Unsatisfiable;
+                    }
+                    // Optional unsatisfiable property cannot be present; omit it.
+                }
+                SanitizeResult::BudgetExceeded => {
+                    active_refs.truncate(saved_refs_len);
+                    return SanitizeResult::BudgetExceeded;
                 }
             }
         }
@@ -316,21 +546,60 @@ fn sanitize_recursive(
     // Recurse into items (array element schema).
     if let Some(items) = result.get("items").cloned()
         && items.is_object()
-        && let Some(sanitized) = sanitize_recursive(&items, root, depth + 1, active_refs)
     {
-        result.insert("items".to_string(), sanitized);
+        match sanitize_recursive(
+            &items,
+            root,
+            depth + 1,
+            active_refs,
+            remaining_nodes,
+            ref_memo,
+            hit_cycle,
+        ) {
+            SanitizeResult::Schema(sanitized) => {
+                result.insert("items".to_string(), sanitized);
+            }
+            SanitizeResult::Unsatisfiable => {
+                result.insert("items".to_string(), serde_json::Value::Bool(false));
+            }
+            SanitizeResult::BudgetExceeded => {
+                active_refs.truncate(saved_refs_len);
+                return SanitizeResult::BudgetExceeded;
+            }
+        }
     }
 
     // Recurse into additionalProperties when it's a schema object.
     if let Some(addl) = result.get("additionalProperties").cloned()
         && addl.is_object()
-        && let Some(sanitized) = sanitize_recursive(&addl, root, depth + 1, active_refs)
     {
-        result.insert("additionalProperties".to_string(), sanitized);
+        match sanitize_recursive(
+            &addl,
+            root,
+            depth + 1,
+            active_refs,
+            remaining_nodes,
+            ref_memo,
+            hit_cycle,
+        ) {
+            SanitizeResult::Schema(sanitized) => {
+                result.insert("additionalProperties".to_string(), sanitized);
+            }
+            SanitizeResult::Unsatisfiable => {
+                result.insert(
+                    "additionalProperties".to_string(),
+                    serde_json::Value::Bool(false),
+                );
+            }
+            SanitizeResult::BudgetExceeded => {
+                active_refs.truncate(saved_refs_len);
+                return SanitizeResult::BudgetExceeded;
+            }
+        }
     }
 
     active_refs.truncate(saved_refs_len);
-    Some(serde_json::Value::Object(result))
+    SanitizeResult::Schema(serde_json::Value::Object(result))
 }
 
 /// Resolve a local JSON Pointer `$ref` (e.g. `#/$defs/Foo`).
@@ -430,5 +699,68 @@ mod tests {
         });
         let direct_out = sanitize_schema_for_grammar(&direct).unwrap();
         assert_eq!(direct_out["$ref"], "#/$defs/Loop");
+    }
+
+    #[test]
+    fn sanitize_fails_closed_on_false_ref_and_all_false_combinators() {
+        let ref_false = serde_json::json!({
+            "$defs": { "never": false },
+            "$ref": "#/$defs/never"
+        });
+        assert!(
+            sanitize_schema_for_grammar(&ref_false).is_none(),
+            "$ref -> false must fail closed instead of collapsing to {{}}"
+        );
+
+        let any_of_false = serde_json::json!({ "anyOf": [false, false] });
+        assert!(
+            sanitize_schema_for_grammar(&any_of_false).is_none(),
+            "anyOf:[false,false] must fail closed instead of collapsing to {{}}"
+        );
+
+        let one_of_single_false = serde_json::json!({ "oneOf": [false] });
+        assert!(sanitize_schema_for_grammar(&one_of_single_false).is_none());
+
+        let all_of_with_false = serde_json::json!({
+            "allOf": [{"type": "object", "properties": {"x": {"type": "string"}}}, false]
+        });
+        assert!(sanitize_schema_for_grammar(&all_of_with_false).is_none());
+
+        // Mixed anyOf preserves the satisfiable branch.
+        let any_of_mixed = serde_json::json!({
+            "anyOf": [false, {"type": "string"}]
+        });
+        let mixed = sanitize_schema_for_grammar(&any_of_mixed).unwrap();
+        assert_eq!(mixed["anyOf"].as_array().unwrap().len(), 1);
+        assert_eq!(mixed["anyOf"][0]["type"], "string");
+    }
+
+    #[test]
+    fn sanitize_bounds_exponential_acyclic_ref_dag() {
+        // 10-way fan-out across 10 levels => 10^10 expanded nodes, AST depth 4.
+        let mut defs = serde_json::Map::new();
+        defs.insert("L10".to_string(), serde_json::json!({ "type": "string" }));
+        for level in (0..10).rev() {
+            let mut props = serde_json::Map::new();
+            let target = format!("#/$defs/L{}", level + 1);
+            for k in 0..10 {
+                props.insert(format!("p{k}"), serde_json::json!({ "$ref": target }));
+            }
+            defs.insert(
+                format!("L{level}"),
+                serde_json::json!({
+                    "type": "object",
+                    "properties": props,
+                }),
+            );
+        }
+        let dag = serde_json::json!({
+            "$defs": defs,
+            "$ref": "#/$defs/L0"
+        });
+        assert!(
+            sanitize_schema_for_grammar(&dag).is_none(),
+            "exponential acyclic $ref DAG must hit MAX_SANITIZE_NODES and fail closed"
+        );
     }
 }

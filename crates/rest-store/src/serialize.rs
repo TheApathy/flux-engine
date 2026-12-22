@@ -31,6 +31,12 @@ pub fn write_store(
     if !cfg!(target_endian = "little") {
         bail!("REST store format is little-endian; this target is big-endian");
     }
+    if tokens.len() > u32::MAX as usize {
+        bail!(
+            "corpus of {} tokens exceeds u32 suffix-array index limit",
+            tokens.len()
+        );
+    }
     let sa = build_suffix_array(tokens);
     write_store_with_sa(path, tokens, &sa, doc_starts, sep_token, tokenizer_fp)
 }
@@ -58,6 +64,12 @@ pub fn write_store_with_sa(
     if !cfg!(target_endian = "little") {
         bail!("REST store format is little-endian; this target is big-endian");
     }
+    if tokens.len() > u32::MAX as usize {
+        bail!(
+            "corpus of {} tokens exceeds u32 suffix-array index limit",
+            tokens.len()
+        );
+    }
     if sa.len() != tokens.len() {
         bail!(
             "suffix array length {} != token count {}",
@@ -65,10 +77,35 @@ pub fn write_store_with_sa(
             tokens.len()
         );
     }
+    if let Some((idx, &pos)) = sa
+        .iter()
+        .enumerate()
+        .find(|(_, pos)| (**pos as usize) >= tokens.len())
+    {
+        bail!(
+            "suffix array entry sa[{idx}] = {pos} is out of bounds for {} tokens",
+            tokens.len()
+        );
+    }
+    let n_tokens_u64 = tokens.len() as u64;
+    for w in doc_starts.windows(2) {
+        if w[0] > w[1] {
+            bail!(
+                "doc_starts is not monotonically non-decreasing ({} > {})",
+                w[0],
+                w[1]
+            );
+        }
+    }
+    if let Some(&last) = doc_starts.last()
+        && last > n_tokens_u64
+    {
+        bail!("doc_starts entry {last} exceeds token count {n_tokens_u64}");
+    }
     let header = StoreHeader {
         format_version: crate::format::CACHE_FORMAT_VERSION,
         tokenizer_fp,
-        n_tokens: tokens.len() as u64,
+        n_tokens: n_tokens_u64,
         n_docs: doc_starts.len() as u64,
         sep_token,
         built_unix: std::time::SystemTime::now()
@@ -76,6 +113,13 @@ pub fn write_store_with_sa(
             .map(|d| d.as_secs())
             .unwrap_or(0),
     };
+    if header.total_bytes_checked().is_none() {
+        bail!(
+            "REST store size overflow for n_tokens={} n_docs={}",
+            header.n_tokens,
+            header.n_docs
+        );
+    }
 
     let mut tmp_os = path.as_os_str().to_os_string();
     tmp_os.push(".tmp");
@@ -174,5 +218,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.rest");
         assert!(write_store_with_sa(&path, &[1, 2, 3], &[0, 1], &[0], 0, 1).is_err());
+    }
+
+    #[test]
+    fn rejects_out_of_bounds_sa_and_invalid_doc_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad.rest");
+        // sa entry == tokens.len() is OOB
+        assert!(write_store_with_sa(&path, &[1, 2, 3], &[0, 1, 3], &[0], 0, 1).is_err());
+        // non-monotonic doc_starts
+        assert!(write_store_with_sa(&path, &[1, 2, 3], &[0, 1, 2], &[2, 1], 0, 1).is_err());
+        // doc_starts > tokens.len()
+        assert!(write_store_with_sa(&path, &[1, 2, 3], &[0, 1, 2], &[0, 4], 0, 1).is_err());
     }
 }

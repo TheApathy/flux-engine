@@ -25,6 +25,9 @@ impl SchemaParser {
             .get("enum")
             .and_then(JsonValue::as_array)
             .ok_or_else(|| SchemaError::invalid("enum must be an array"))?;
+        if arr.is_empty() {
+            return Err(SchemaError::unsatisfiable("enum must not be empty"));
+        }
         let values = arr.iter().map(serialize_compact).collect();
         Ok(SpecKind::Enum(values))
     }
@@ -49,6 +52,11 @@ impl SchemaParser {
             .and_then(JsonValue::as_array)
             .ok_or_else(|| SchemaError::invalid(format!("{key} must be an array")))?
             .to_vec();
+        if arr.is_empty() {
+            return Err(SchemaError::unsatisfiable(format!(
+                "{key} must not be empty"
+            )));
+        }
         let mut options = Vec::with_capacity(arr.len());
         for (idx, option) in arr.iter().enumerate() {
             options.push(self.parse(option, &format!("case_{idx}"), None)?);
@@ -153,7 +161,7 @@ impl SchemaParser {
                 rule_prefix.push('_');
             }
             for c in part.chars() {
-                if c.is_alphabetic() || c == '_' || c == '-' || c == '.' {
+                if c.is_ascii_alphanumeric() || c == '_' {
                     rule_prefix.push(c);
                 }
             }
@@ -175,7 +183,7 @@ impl SchemaParser {
         let hint = if rule_prefix.is_empty() {
             "ref".to_string()
         } else {
-            rule_prefix
+            format!("ref_{rule_prefix}")
         };
         let resolved = self.parse(&current, &hint, None)?;
         self.ref_cache.insert(uri.to_string(), resolved.clone());

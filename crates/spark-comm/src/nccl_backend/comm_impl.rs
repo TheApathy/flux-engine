@@ -14,11 +14,51 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use super::{
-    COLLECTIVE_TIMEOUT_SECS, NcclBackend, OwnedNcclComm, P2pAllReduceOverride, memcpy_d2d_async,
-    take_tracked_handle,
+    COLLECTIVE_TIMEOUT_SECS, NCCL_GROUP_STATE, NcclBackend, NcclThreadGroupState, OwnedNcclComm,
+    P2pAllReduceOverride, PendingNcclP2pOp, insert_refcounted_handle, memcpy_d2d_async,
+    take_refcounted_handle, take_tracked_handle,
 };
 use crate::nccl::{self, NcclDataType, NcclRedOp};
 use crate::{CollectiveDtype, CollectiveToken, CommBackend, RoutePacketLayout};
+
+/// Validate a peer rank for `send_to` / `recv_from` before casting to `i32`.
+pub(crate) fn validate_peer_rank(
+    peer: usize,
+    self_rank: usize,
+    world_size: usize,
+    op: &str,
+) -> Result<i32> {
+    anyhow::ensure!(
+        peer < world_size && peer != self_rank,
+        "{op}: invalid peer rank {peer} (self_rank={self_rank}, world_size={world_size})"
+    );
+    i32::try_from(peer).map_err(|_| anyhow::anyhow!("{op}: peer rank {peer} exceeds i32::MAX"))
+}
+
+/// Validate a root rank for `broadcast` before casting to `i32`.
+pub(crate) fn validate_root_rank(root: usize, world_size: usize, op: &str) -> Result<i32> {
+    anyhow::ensure!(
+        root < world_size,
+        "{op}: invalid root rank {root} (world_size={world_size})"
+    );
+    i32::try_from(root).map_err(|_| anyhow::anyhow!("{op}: root rank {root} exceeds i32::MAX"))
+}
+
+/// Validate a [`CollectiveToken`] passed to `NcclBackend::all_reduce_end`.
+///
+/// Returns `Ok(false)` for a no-op token (`0`), `Ok(true)` when the token matches
+/// `expected_event` (non-zero), and `Err` for any forged or foreign handle.
+pub(crate) fn validate_split_token(token: &CollectiveToken, expected_event: u64) -> Result<bool> {
+    let raw = token.raw_event();
+    if raw == 0 {
+        return Ok(false);
+    }
+    anyhow::ensure!(
+        expected_event != 0 && raw == expected_event,
+        "NcclBackend::all_reduce_end: unrecognized CollectiveToken event ({raw:#x}); expected {expected_event:#x} or 0"
+    );
+    Ok(true)
+}
 
 /// Maximum per-rank payload size (256 KiB) for the low-latency 3-rank (1-RTT)
 /// and 4-rank (2-RTT bidirectional half-ring) route-gather P2P relay.
@@ -75,6 +115,7 @@ trait RouteGatherTransport {
 }
 
 struct NcclRouteGatherTransport<'a> {
+    backend: &'a NcclBackend,
     comm: &'a OwnedNcclComm,
 }
 
@@ -92,10 +133,18 @@ impl RouteGatherTransport for NcclRouteGatherTransport<'_> {
 
     fn group_end(&mut self) -> Result<()> {
         // SAFETY: Closes the matching `ncclGroupStart` opened by `run_group`.
-        nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd")
+        let res = unsafe { nccl::ncclGroupEnd() };
+        self.backend
+            .finish_nccl_op(self.comm, res, "ncclGroupEnd (gather_selected_routes)")
     }
 
     fn send(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+        let peer_i32 = validate_peer_rank(
+            peer,
+            self.backend.rank,
+            self.backend.world_size,
+            "ncclSend (gather_selected_routes)",
+        )?;
         // SAFETY: `self.comm` borrows a live `OwnedNcclComm` under `self.comm.lock()`,
         // `ptr` spans at least `bytes` readable device bytes, and `stream` is live.
         let result = unsafe {
@@ -103,15 +152,22 @@ impl RouteGatherTransport for NcclRouteGatherTransport<'_> {
                 ptr as *const c_void,
                 bytes,
                 NcclDataType::Uint8,
-                peer as i32,
+                peer_i32,
                 self.comm.as_raw(),
                 stream,
             )
         };
-        nccl::check_nccl(result, "ncclSend (gather_selected_routes)")
+        let _ = nccl::check_nccl_nonblocking(result, "ncclSend (gather_selected_routes)")?;
+        Ok(())
     }
 
     fn recv(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+        let peer_i32 = validate_peer_rank(
+            peer,
+            self.backend.rank,
+            self.backend.world_size,
+            "ncclRecv (gather_selected_routes)",
+        )?;
         // SAFETY: `self.comm` borrows a live `OwnedNcclComm` under `self.comm.lock()`,
         // `ptr` spans at least `bytes` writable device bytes, and `stream` is live.
         let result = unsafe {
@@ -119,12 +175,13 @@ impl RouteGatherTransport for NcclRouteGatherTransport<'_> {
                 ptr as *mut c_void,
                 bytes,
                 NcclDataType::Uint8,
-                peer as i32,
+                peer_i32,
                 self.comm.as_raw(),
                 stream,
             )
         };
-        nccl::check_nccl(result, "ncclRecv (gather_selected_routes)")
+        let _ = nccl::check_nccl_nonblocking(result, "ncclRecv (gather_selected_routes)")?;
+        Ok(())
     }
 
     fn all_gather(
@@ -146,7 +203,8 @@ impl RouteGatherTransport for NcclRouteGatherTransport<'_> {
                 stream,
             )
         };
-        nccl::check_nccl(result, "ncclAllGather (gather_selected_routes)")
+        self.backend
+            .finish_nccl_op(self.comm, result, "ncclAllGather (gather_selected_routes)")
     }
 }
 
@@ -194,16 +252,22 @@ fn execute_route_gather<T: RouteGatherTransport>(
         layout,
         stream,
     } = *params;
-    if local_tokens == 0 || world_size <= 1 {
+    if local_tokens == 0 {
+        return Ok(());
+    }
+    let rank_bytes = local_tokens
+        .checked_mul(layout.packet_bytes())
+        .ok_or_else(|| anyhow::anyhow!("SelectedRoute gather byte count overflow"))?;
+    if world_size <= 1 {
+        if send_routes_ptr != recv_routes_ptr {
+            transport.memcpy_d2d_async(recv_routes_ptr, send_routes_ptr, rank_bytes, stream)?;
+        }
         return Ok(());
     }
     anyhow::ensure!(
         rank < world_size,
         "gather_selected_routes_with_layout: rank {rank} >= world_size {world_size}"
     );
-    let rank_bytes = local_tokens
-        .checked_mul(layout.packet_bytes())
-        .ok_or_else(|| anyhow::anyhow!("SelectedRoute gather byte count overflow"))?;
 
     if world_size > 4 || (world_size >= 3 && rank_bytes > SMALL_ROUTE_RELAY_MAX_BYTES) {
         return transport.all_gather(send_routes_ptr, recv_routes_ptr, rank_bytes, stream);
@@ -334,9 +398,8 @@ impl SplitAllReduceOps for NcclSplitAllReduceOps<'_> {
                 comm_stream,
             )
         };
-        nccl::check_nccl(result, "ncclAllReduce (begin)")?;
-        self.backend.check_async_error(comm);
-        Ok(())
+        self.backend
+            .finish_nccl_op(comm, result, "ncclAllReduce (begin)")
     }
 }
 
@@ -378,9 +441,10 @@ fn execute_all_reduce_begin<O: SplitAllReduceOps>(
 fn execute_all_reduce_end<O: SplitAllReduceOps>(
     ops: &mut O,
     token: CollectiveToken,
+    expected_event: u64,
     compute_stream: u64,
 ) -> Result<()> {
-    if token.comm_done_event == 0 {
+    if !validate_split_token(&token, expected_event)? {
         return Ok(());
     }
     // 5. Compute stream waits for all-reduce completion before consuming reduced buffer.
@@ -389,38 +453,10 @@ fn execute_all_reduce_end<O: SplitAllReduceOps>(
 
 impl CommBackend for NcclBackend {
     fn all_reduce(&self, ptr: u64, bytes: usize) -> Result<()> {
-        anyhow::ensure!(
-            bytes.is_multiple_of(2),
-            "all_reduce: BF16 byte count {bytes} must be even"
-        );
-        if bytes == 0 || self.world_size <= 1 {
-            return Ok(());
-        }
-        let comm_guard = self.comm.lock();
-        let comm = Self::require_comm(&comm_guard, "all_reduce")?;
-        if self.use_fp8_wire_allreduce(bytes) {
-            return self.all_reduce_fp8_wire_locked(comm, ptr, bytes, self.legacy_stream);
-        }
-        if self.use_roce_send_recv_allreduce(bytes) {
-            return self.all_reduce_2rank_locked(comm, ptr, bytes, self.legacy_stream);
-        }
-        let count = bytes / 2;
-        // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans at least `bytes`
-        // (`count` BF16 elements) on this rank's device, and `self.legacy_stream` is live.
-        let result = unsafe {
-            nccl::ncclAllReduce(
-                ptr as *const _,
-                ptr as *mut _,
-                count,
-                NcclDataType::Bfloat16,
-                NcclRedOp::Sum,
-                comm.as_raw(),
-                self.legacy_stream,
-            )
-        };
-        nccl::check_nccl(result, "ncclAllReduce")?;
-        self.check_async_error(comm);
-        Ok(())
+        // Route all BF16 all-reduces through `comm_stream` ordered with `legacy_stream`
+        // via events so shared `recv_buffer`/`fp8_send_buf`/`fp8_recv_buf` are never
+        // accessed concurrently across `legacy_stream` and `comm_stream`.
+        self.all_reduce_async(ptr, bytes, self.legacy_stream)
     }
 
     fn all_reduce_begin(
@@ -429,6 +465,7 @@ impl CommBackend for NcclBackend {
         bytes: usize,
         compute_stream: u64,
     ) -> Result<CollectiveToken> {
+        self.ensure_healthy("all_reduce_begin")?;
         anyhow::ensure!(
             bytes.is_multiple_of(2),
             "all_reduce_begin: BF16 byte count {bytes} must be even"
@@ -436,32 +473,52 @@ impl CommBackend for NcclBackend {
         if bytes == 0 || self.world_size <= 1 {
             return Ok(CollectiveToken::noop());
         }
-        let comm_guard = self.comm.lock();
-        let comm = Self::require_comm(&comm_guard, "all_reduce_begin")?;
-        let mut ops = NcclSplitAllReduceOps {
-            backend: self,
-            comm: Some(comm),
-        };
-        execute_all_reduce_begin(
-            &mut ops,
-            ptr,
-            bytes,
-            SplitAllReduceConfig {
-                compute_stream,
-                comm_stream: self.comm_stream,
-                compute_done_event: self.compute_done_event,
-                comm_done_event: self.comm_done_event,
-                world_size: self.world_size,
-            },
-        )
+        anyhow::ensure!(
+            self.split_ar_in_flight
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok(),
+            "NcclBackend::all_reduce_begin called while a previous split all-reduce is still in flight; call all_reduce_end first"
+        );
+        let res = (|| -> Result<CollectiveToken> {
+            let comm_guard = self.comm.lock();
+            self.ensure_healthy("all_reduce_begin")?;
+            let comm = Self::require_comm(&comm_guard, "all_reduce_begin")?;
+            let mut ops = NcclSplitAllReduceOps {
+                backend: self,
+                comm: Some(comm),
+            };
+            execute_all_reduce_begin(
+                &mut ops,
+                ptr,
+                bytes,
+                SplitAllReduceConfig {
+                    compute_stream,
+                    comm_stream: self.comm_stream,
+                    compute_done_event: self.compute_done_event,
+                    comm_done_event: self.comm_done_event,
+                    world_size: self.world_size,
+                },
+            )
+        })();
+        if res.is_err() {
+            self.split_ar_in_flight.store(false, Ordering::Release);
+        }
+        res
     }
 
     fn all_reduce_end(&self, token: CollectiveToken, compute_stream: u64) -> Result<()> {
+        // Validate token BEFORE clearing `split_ar_in_flight` so a forged token
+        // cannot prematurely release the in-flight guard of a legitimate collective.
+        let active_event = validate_split_token(&token, self.comm_done_event)?;
         let mut ops = NcclSplitAllReduceOps {
             backend: self,
             comm: None,
         };
-        execute_all_reduce_end(&mut ops, token, compute_stream)
+        let res = execute_all_reduce_end(&mut ops, token, self.comm_done_event, compute_stream);
+        if active_event {
+            self.split_ar_in_flight.store(false, Ordering::Release);
+        }
+        res
     }
 
     fn all_reduce_async(&self, ptr: u64, bytes: usize, compute_stream: u64) -> Result<()> {
@@ -472,30 +529,28 @@ impl CommBackend for NcclBackend {
     fn register_buffer(&self, ptr: u64, bytes: usize) -> Result<u64> {
         let mut handle: *mut c_void = ptr::null_mut();
         let comm_guard = self.comm.lock();
+        self.ensure_healthy("register_buffer")?;
         let comm = Self::require_comm(&comm_guard, "register_buffer")?;
         // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans at least `bytes`
         // valid device bytes on this rank's device, and `&mut handle` is a valid out-pointer.
         let result = unsafe {
             nccl::ncclCommRegister(comm.as_raw(), ptr as *mut c_void, bytes, &mut handle)
         };
-        nccl::check_nccl(result, "ncclCommRegister")?;
+        self.finish_nccl_op(comm, result, "ncclCommRegister")?;
         let handle_u64 = handle as u64;
-        if handle_u64 != 0 {
-            self.registered_handles.lock().insert(handle_u64);
-        }
+        insert_refcounted_handle(&self.registered_handles, handle_u64);
         Ok(handle_u64)
     }
 
     fn deregister_buffer(&self, handle: u64) -> Result<()> {
         let comm_guard = self.comm.lock();
+        self.ensure_healthy("deregister_buffer")?;
         let comm = Self::require_comm(&comm_guard, "deregister_buffer")?;
-        take_tracked_handle(&self.registered_handles, handle, "deregister_buffer")?;
+        take_refcounted_handle(&self.registered_handles, handle, "deregister_buffer")?;
         // SAFETY: `comm` is borrowed under `comm_guard` and `handle` was validated
-        // and removed from `self.registered_handles` (guaranteed live on this comm and
-        // not previously deregistered).
+        // and decremented in `self.registered_handles` (guaranteed live on this comm).
         let result = unsafe { nccl::ncclCommDeregister(comm.as_raw(), handle as *mut c_void) };
-        nccl::check_nccl(result, "ncclCommDeregister")?;
-        Ok(())
+        self.finish_nccl_op(comm, result, "ncclCommDeregister")
     }
 
     fn symmetric_alloc(&self, bytes: usize) -> Result<u64> {
@@ -550,7 +605,19 @@ impl CommBackend for NcclBackend {
     }
 
     fn all_gather(&self, send_ptr: u64, recv_ptr: u64, bytes: usize) -> Result<()> {
+        self.ensure_healthy("all_gather")?;
+        if bytes == 0 {
+            return Ok(());
+        }
+        if self.world_size <= 1 {
+            if send_ptr != recv_ptr {
+                // SAFETY: Caller provides valid device buffers spanning `bytes` on `legacy_stream`.
+                unsafe { memcpy_d2d_async(recv_ptr, send_ptr, bytes, self.legacy_stream)? };
+            }
+            return Ok(());
+        }
         let comm_guard = self.comm.lock();
+        self.ensure_healthy("all_gather")?;
         let comm = Self::require_comm(&comm_guard, "all_gather")?;
         // SAFETY: `comm` is borrowed under `comm_guard`, `send_ptr`/`recv_ptr` span
         // `bytes` / `world_size * bytes` device bytes, and `self.legacy_stream` is live.
@@ -564,9 +631,7 @@ impl CommBackend for NcclBackend {
                 self.legacy_stream,
             )
         };
-        nccl::check_nccl(result, "ncclAllGather")?;
-        self.check_async_error(comm);
-        Ok(())
+        self.finish_nccl_op(comm, result, "ncclAllGather")
     }
 
     fn reduce_scatter_typed(
@@ -577,11 +642,20 @@ impl CommBackend for NcclBackend {
         dtype: CollectiveDtype,
         stream: u64,
     ) -> Result<()> {
+        self.ensure_healthy("reduce_scatter_typed")?;
         let (nccl_dtype, count) = nccl_dtype_and_count(bytes, dtype)?;
-        if count == 0 || self.world_size <= 1 {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.world_size <= 1 {
+            if send_ptr != recv_ptr {
+                // SAFETY: Caller supplies valid device buffers spanning `bytes` on `stream`.
+                unsafe { memcpy_d2d_async(recv_ptr, send_ptr, bytes, stream)? };
+            }
             return Ok(());
         }
         let comm_guard = self.comm.lock();
+        self.ensure_healthy("reduce_scatter_typed")?;
         let comm = Self::require_comm(&comm_guard, "reduce_scatter_typed")?;
         // SAFETY: `comm` is borrowed under `comm_guard`, `send_ptr`/`recv_ptr` span
         // `world_size * bytes` / `bytes` (`count` elements of `nccl_dtype`), and `stream` is live.
@@ -596,9 +670,7 @@ impl CommBackend for NcclBackend {
                 stream,
             )
         };
-        nccl::check_nccl(result, "ncclReduceScatter")?;
-        self.check_async_error(comm);
-        Ok(())
+        self.finish_nccl_op(comm, result, "ncclReduceScatter")
     }
 
     fn reduce_scatter(&self, send_ptr: u64, recv_ptr: u64, bytes: usize) -> Result<()> {
@@ -612,29 +684,43 @@ impl CommBackend for NcclBackend {
     }
 
     fn broadcast(&self, ptr: u64, bytes: usize, root: usize) -> Result<()> {
+        let root_i32 = validate_root_rank(root, self.world_size, "broadcast")?;
+        self.ensure_healthy("broadcast")?;
+        if bytes == 0 || self.world_size <= 1 {
+            return Ok(());
+        }
         let start = Instant::now();
-        let comm_guard = self.comm.lock();
-        let comm = Self::require_comm(&comm_guard, "broadcast")?;
+        {
+            let comm_guard = self.comm.lock();
+            self.ensure_healthy("broadcast")?;
+            let comm = Self::require_comm(&comm_guard, "broadcast")?;
 
-        // Broadcast raw bytes as Uint8
-        // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans at least `bytes`
-        // device bytes on this rank's device, and `self.legacy_stream` is live.
-        let result = unsafe {
-            nccl::ncclBroadcast(
-                ptr as *const _,
-                ptr as *mut _,
-                bytes,
-                NcclDataType::Uint8,
-                root as i32,
-                comm.as_raw(),
-                self.legacy_stream,
-            )
-        };
-        nccl::check_nccl(result, "ncclBroadcast")?;
+            // Broadcast raw bytes as Uint8.
+            // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans at least `bytes`
+            // device bytes on this rank's device, and `self.legacy_stream` is live.
+            let result = unsafe {
+                nccl::ncclBroadcast(
+                    ptr as *const _,
+                    ptr as *mut _,
+                    bytes,
+                    NcclDataType::Uint8,
+                    root_i32,
+                    comm.as_raw(),
+                    self.legacy_stream,
+                )
+            };
+            self.finish_nccl_op(comm, result, "ncclBroadcast")?;
+            // Release `comm_guard` BEFORE blocking `sync_stream` so concurrent
+            // `is_healthy()` and `attempt_reconnect()` calls never deadlock behind
+            // an idle worker waiting on root's next broadcast.
+        }
 
         // Synchronize to measure wall-clock time for timeout detection.
         // SAFETY: `self.legacy_stream` is a live CUDA stream owned by this rank.
-        unsafe { nccl::sync_stream(self.legacy_stream)? };
+        if let Err(err) = unsafe { nccl::sync_stream(self.legacy_stream) } {
+            self.unhealthy.store(true, Ordering::Release);
+            return Err(err.context("NCCL broadcast sync_stream failed"));
+        }
 
         let elapsed = start.elapsed();
         if should_flag_broadcast_timeout(self.rank, root, elapsed.as_secs()) {
@@ -645,15 +731,25 @@ impl CommBackend for NcclBackend {
                 COLLECTIVE_TIMEOUT_SECS,
             );
             self.unhealthy.store(true, Ordering::Release);
+            anyhow::bail!(
+                "NCCL broadcast from root {root} timed out after {:.1}s",
+                elapsed.as_secs_f64()
+            );
         }
 
-        // Also check for async errors.
-        self.check_async_error(comm);
+        // Probe async errors after stream completion and propagate any failure.
+        let comm_guard = self.comm.lock();
+        let comm = Self::require_comm(&comm_guard, "broadcast (post-sync)")?;
+        anyhow::ensure!(
+            self.check_async_error(comm),
+            "NCCL broadcast detected async communicator error"
+        );
 
         Ok(())
     }
 
     fn barrier(&self) -> Result<()> {
+        self.ensure_healthy("barrier")?;
         if self.world_size <= 1 {
             return Ok(());
         }
@@ -661,33 +757,68 @@ impl CommBackend for NcclBackend {
             self.barrier_buf != 0,
             "NCCL barrier scratch buffer is not allocated"
         );
-        let comm_guard = self.comm.lock();
-        let comm = Self::require_comm(&comm_guard, "barrier")?;
-        let buf = self.barrier_buf as *mut c_void;
-        // SAFETY: `comm` is borrowed under `comm_guard`, `self.barrier_buf` is an owned
-        // 4-byte zeroed device allocation on this rank's device serialized by `comm_guard`,
-        // and `self.legacy_stream` is a live CUDA stream.
-        let result = unsafe {
-            nccl::ncclAllReduce(
-                buf as *const c_void,
-                buf,
-                1,
-                NcclDataType::Int32,
-                NcclRedOp::Sum,
-                comm.as_raw(),
-                self.legacy_stream,
-            )
-        };
-        nccl::check_nccl(result, "barrier (ncclAllReduce 1xInt32)")?;
+        let _barrier_guard = self.barrier_lock.lock();
+        {
+            let comm_guard = self.comm.lock();
+            self.ensure_healthy("barrier")?;
+            let comm = Self::require_comm(&comm_guard, "barrier")?;
+            let buf = self.barrier_buf as *mut c_void;
+            // SAFETY: `comm` is borrowed under `comm_guard`, `self.barrier_buf` is an owned
+            // 4-byte zeroed device allocation serialized by `self.barrier_lock`,
+            // and `self.legacy_stream` is a live CUDA stream.
+            let result = unsafe {
+                nccl::ncclAllReduce(
+                    buf as *const c_void,
+                    buf,
+                    1,
+                    NcclDataType::Int32,
+                    NcclRedOp::Sum,
+                    comm.as_raw(),
+                    self.legacy_stream,
+                )
+            };
+            self.finish_nccl_op(comm, result, "barrier (ncclAllReduce 1xInt32)")?;
+            // Release `comm_guard` BEFORE blocking `sync_stream` so `is_healthy()`
+            // and `attempt_reconnect()` can proceed without deadlocking.
+        }
         // Block the host until all ranks complete the 1-word AllReduce.
         // SAFETY: `self.legacy_stream` is a live CUDA stream owned by this rank.
-        unsafe { nccl::sync_stream(self.legacy_stream)? };
-        self.check_async_error(comm);
+        if let Err(err) = unsafe { nccl::sync_stream(self.legacy_stream) } {
+            self.unhealthy.store(true, Ordering::Release);
+            return Err(err.context("NCCL barrier sync_stream failed"));
+        }
+        let comm_guard = self.comm.lock();
+        let comm = Self::require_comm(&comm_guard, "barrier (post-sync)")?;
+        anyhow::ensure!(
+            self.check_async_error(comm),
+            "NCCL barrier detected async communicator error"
+        );
         Ok(())
     }
 
     fn send_to(&self, ptr: u64, bytes: usize, dest_rank: usize, stream: u64) -> Result<()> {
+        self.ensure_healthy("send_to")?;
+        let peer = validate_peer_rank(dest_rank, self.rank, self.world_size, "send_to")?;
+        let queued = NCCL_GROUP_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(g) = map.get_mut(&self.instance_id)
+                && g.depth > 0
+            {
+                g.ops.push(PendingNcclP2pOp::Send {
+                    ptr,
+                    bytes,
+                    peer,
+                    stream,
+                });
+                return true;
+            }
+            false
+        });
+        if queued {
+            return Ok(());
+        }
         let comm_guard = self.comm.lock();
+        self.ensure_healthy("send_to")?;
         let comm = Self::require_comm(&comm_guard, "send_to")?;
         // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans at least `bytes`
         // readable device bytes, and `stream` is live.
@@ -696,16 +827,37 @@ impl CommBackend for NcclBackend {
                 ptr as *const c_void,
                 bytes,
                 NcclDataType::Uint8,
-                dest_rank as i32,
+                peer,
                 comm.as_raw(),
                 stream,
             )
         };
-        nccl::check_nccl(result, "ncclSend (send_to)")
+        self.finish_nccl_op(comm, result, "ncclSend (send_to)")
     }
 
     fn recv_from(&self, ptr: u64, bytes: usize, src_rank: usize, stream: u64) -> Result<()> {
+        self.ensure_healthy("recv_from")?;
+        let peer = validate_peer_rank(src_rank, self.rank, self.world_size, "recv_from")?;
+        let queued = NCCL_GROUP_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(g) = map.get_mut(&self.instance_id)
+                && g.depth > 0
+            {
+                g.ops.push(PendingNcclP2pOp::Recv {
+                    ptr,
+                    bytes,
+                    peer,
+                    stream,
+                });
+                return true;
+            }
+            false
+        });
+        if queued {
+            return Ok(());
+        }
         let comm_guard = self.comm.lock();
+        self.ensure_healthy("recv_from")?;
         let comm = Self::require_comm(&comm_guard, "recv_from")?;
         // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans at least `bytes`
         // writable device bytes, and `stream` is live.
@@ -714,12 +866,12 @@ impl CommBackend for NcclBackend {
                 ptr as *mut c_void,
                 bytes,
                 NcclDataType::Uint8,
-                src_rank as i32,
+                peer,
                 comm.as_raw(),
                 stream,
             )
         };
-        nccl::check_nccl(result, "ncclRecv (recv_from)")
+        self.finish_nccl_op(comm, result, "ncclRecv (recv_from)")
     }
 
     fn gather_selected_routes_with_layout(
@@ -730,12 +882,27 @@ impl CommBackend for NcclBackend {
         layout: RoutePacketLayout,
         stream: u64,
     ) -> Result<()> {
-        if local_tokens == 0 || self.world_size <= 1 {
+        self.ensure_healthy("gather_selected_routes_with_layout")?;
+        if local_tokens == 0 {
+            return Ok(());
+        }
+        if self.world_size <= 1 {
+            let rank_bytes = local_tokens
+                .checked_mul(layout.packet_bytes())
+                .ok_or_else(|| anyhow::anyhow!("SelectedRoute gather byte count overflow"))?;
+            if send_routes_ptr != recv_routes_ptr {
+                // SAFETY: Caller supplies valid device route buffers covering `rank_bytes`.
+                unsafe { memcpy_d2d_async(recv_routes_ptr, send_routes_ptr, rank_bytes, stream)? };
+            }
             return Ok(());
         }
         let comm_guard = self.comm.lock();
+        self.ensure_healthy("gather_selected_routes_with_layout")?;
         let comm = Self::require_comm(&comm_guard, "gather_selected_routes_with_layout")?;
-        let mut transport = NcclRouteGatherTransport { comm };
+        let mut transport = NcclRouteGatherTransport {
+            backend: self,
+            comm,
+        };
         execute_route_gather(
             &mut transport,
             &RouteGatherParams {
@@ -748,20 +915,111 @@ impl CommBackend for NcclBackend {
                 stream,
             },
         )?;
-        self.check_async_error(comm);
+        anyhow::ensure!(
+            self.check_async_error(comm),
+            "NCCL gather_selected_routes_with_layout detected async communicator error"
+        );
         Ok(())
     }
 
     fn group_start(&self) -> Result<()> {
-        // SAFETY: Begins a thread-local NCCL group matched by the caller's `group_end`.
-        let result = unsafe { nccl::ncclGroupStart() };
-        nccl::check_nccl(result, "ncclGroupStart")
+        self.ensure_healthy("group_start")?;
+        NCCL_GROUP_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let g = map
+                .entry(self.instance_id)
+                .or_insert_with(|| NcclThreadGroupState {
+                    depth: 0,
+                    ops: Vec::new(),
+                });
+            g.depth += 1;
+        });
+        Ok(())
     }
 
     fn group_end(&self) -> Result<()> {
-        // SAFETY: Closes the thread-local NCCL group opened by `group_start`.
-        let result = unsafe { nccl::ncclGroupEnd() };
-        nccl::check_nccl(result, "ncclGroupEnd")
+        let maybe_ops = NCCL_GROUP_STATE.with(|cell| -> Result<Option<Vec<PendingNcclP2pOp>>> {
+            let mut map = cell.borrow_mut();
+            let Some(g) = map.get_mut(&self.instance_id) else {
+                anyhow::bail!("NcclBackend group_end without matching group_start on this thread");
+            };
+            anyhow::ensure!(
+                g.depth > 0,
+                "NcclBackend group_end without matching group_start on this thread"
+            );
+            g.depth -= 1;
+            if g.depth > 0 {
+                return Ok(None);
+            }
+            let finished = map.remove(&self.instance_id);
+            Ok(Some(finished.map(|s| s.ops).unwrap_or_default()))
+        })?;
+        let Some(ops) = maybe_ops else {
+            return Ok(());
+        };
+        self.ensure_healthy("group_end")?;
+        if ops.is_empty() {
+            return Ok(());
+        }
+        // Hold `self.comm.lock()` continuously from `ncclGroupStart` through `ncclGroupEnd`
+        // + `InProgress` drain so `attempt_reconnect()` can never abort `comm` mid-group.
+        let comm_guard = self.comm.lock();
+        self.ensure_healthy("group_end")?;
+        let comm = Self::require_comm(&comm_guard, "group_end")?;
+        // SAFETY: Begins a thread-local NCCL group closed unconditionally below while
+        // holding `comm_guard`.
+        nccl::check_nccl(unsafe { nccl::ncclGroupStart() }, "ncclGroupStart")?;
+        let body_res = (|| -> Result<()> {
+            for op in ops {
+                match op {
+                    PendingNcclP2pOp::Send {
+                        ptr,
+                        bytes,
+                        peer,
+                        stream,
+                    } => {
+                        // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans `bytes`,
+                        // and `stream` is live.
+                        let res = unsafe {
+                            nccl::ncclSend(
+                                ptr as *const c_void,
+                                bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                comm.as_raw(),
+                                stream,
+                            )
+                        };
+                        let _ = nccl::check_nccl_nonblocking(res, "ncclSend (grouped)")?;
+                    }
+                    PendingNcclP2pOp::Recv {
+                        ptr,
+                        bytes,
+                        peer,
+                        stream,
+                    } => {
+                        // SAFETY: `comm` is borrowed under `comm_guard`, `ptr` spans `bytes`,
+                        // and `stream` is live.
+                        let res = unsafe {
+                            nccl::ncclRecv(
+                                ptr as *mut c_void,
+                                bytes,
+                                NcclDataType::Uint8,
+                                peer,
+                                comm.as_raw(),
+                                stream,
+                            )
+                        };
+                        let _ = nccl::check_nccl_nonblocking(res, "ncclRecv (grouped)")?;
+                    }
+                }
+            }
+            Ok(())
+        })();
+        // SAFETY: Closes the thread-local NCCL group opened above while still holding `comm_guard`.
+        let end_raw = unsafe { nccl::ncclGroupEnd() };
+        let end_res = self.finish_nccl_op(comm, end_raw, "ncclGroupEnd");
+        body_res.and(end_res)
     }
 
     fn is_healthy(&self) -> bool {
@@ -1316,11 +1574,19 @@ mod tests {
         );
 
         // End phase orders compute_stream after comm_done.
-        execute_all_reduce_end(&mut ops, token, cfg.compute_stream)
+        execute_all_reduce_end(&mut ops, token, cfg.comm_done_event, cfg.compute_stream)
             .expect("all_reduce_end must succeed");
         assert_eq!(
             ops.events.last(),
             Some(&SplitEvent::Wait(cfg.compute_stream, cfg.comm_done_event))
+        );
+
+        // Forged/unrecognized non-zero event token must be rejected before calling cuStreamWaitEvent.
+        let forged = CollectiveToken::from_raw_event(0xDEAD_BEEF);
+        assert!(
+            execute_all_reduce_end(&mut ops, forged, cfg.comm_done_event, cfg.compute_stream)
+                .is_err(),
+            "forged CollectiveToken must be rejected"
         );
 
         // Zero bytes or single-rank returns noop token without touching events.
@@ -1328,12 +1594,55 @@ mod tests {
         let noop_tok =
             execute_all_reduce_begin(&mut noop_ops, 0x5000, 0, cfg).expect("0-byte begin is noop");
         assert!(noop_tok.is_noop());
-        execute_all_reduce_end(&mut noop_ops, noop_tok, cfg.compute_stream)
-            .expect("noop end succeeds");
+        execute_all_reduce_end(
+            &mut noop_ops,
+            noop_tok,
+            cfg.comm_done_event,
+            cfg.compute_stream,
+        )
+        .expect("noop end succeeds");
         assert!(noop_ops.events.is_empty());
 
         // Odd BF16 byte count fails cleanly.
         assert!(execute_all_reduce_begin(&mut noop_ops, 0x5000, 3, cfg).is_err());
+    }
+
+    #[test]
+    fn test_rank_validation_and_single_rank_out_of_place_route_gather() {
+        // Silent `as i32` truncation (`1usize << 32 -> 0i32`) and self/OOB peer ranks must fail.
+        assert!(validate_root_rank(1usize << 32, 2, "broadcast").is_err());
+        assert!(validate_root_rank(2, 2, "broadcast").is_err());
+        assert_eq!(validate_root_rank(1, 2, "broadcast").unwrap(), 1);
+
+        assert!(validate_peer_rank(0, 0, 2, "send_to").is_err());
+        assert!(validate_peer_rank(2, 0, 2, "send_to").is_err());
+        assert!(validate_peer_rank(1usize << 32, 1, 2, "recv_from").is_err());
+        assert_eq!(validate_peer_rank(1, 0, 2, "send_to").unwrap(), 1);
+
+        // world_size == 1 out-of-place gather must still issue a D2D copy.
+        let mut tr = MockRouteTransport::new(None);
+        execute_route_gather(
+            &mut tr,
+            &RouteGatherParams {
+                rank: 0,
+                world_size: 1,
+                send_routes_ptr: 0x1000,
+                recv_routes_ptr: 0x2000,
+                local_tokens: 2,
+                layout: RoutePacketLayout::TopK6,
+                stream: 5,
+            },
+        )
+        .expect("single-rank out-of-place gather must succeed");
+        assert_eq!(
+            tr.ops,
+            vec![RecordedOp::Memcpy {
+                dst: 0x2000,
+                src: 0x1000,
+                bytes: 2 * RoutePacketLayout::TopK6.packet_bytes(),
+                stream: 5,
+            }]
+        );
     }
 
     #[test]

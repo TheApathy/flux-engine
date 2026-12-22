@@ -10,7 +10,53 @@
 // stop-string terminals accept.
 
 use crate::fsm::{Fsm, FsmWithStartEnd, TrieFsmBuilder};
+use crate::grammar::builder::TagDispatchSpec;
 use crate::grammar::data::TagDispatch;
+
+/// Validate that a [`TagDispatchSpec`] can build a prefix-free Aho-Corasick
+/// trie without overlapping or empty triggers, stop strings, or excludes.
+pub fn validate_tag_dispatch_spec(spec: &TagDispatchSpec) -> Result<(), String> {
+    if !spec.stop_eos && spec.stop_str.is_empty() {
+        return Err("TagDispatch must have stop_eos=true or a non-empty stop_str list".to_string());
+    }
+    let active_stops: &[String] = if spec.stop_eos { &[] } else { &spec.stop_str };
+    let mut all: Vec<(&[u8], &str)> = Vec::with_capacity(
+        spec.tag_rule_pairs.len() + active_stops.len() + spec.excluded_str.len(),
+    );
+    for (tag, _) in &spec.tag_rule_pairs {
+        if tag.is_empty() {
+            return Err("TagDispatch trigger must not be empty".to_string());
+        }
+        all.push((tag.as_bytes(), "trigger"));
+    }
+    for stop in active_stops {
+        if stop.is_empty() {
+            return Err("TagDispatch stop_str must not be empty".to_string());
+        }
+        all.push((stop.as_bytes(), "stop_str"));
+    }
+    for excl in &spec.excluded_str {
+        if excl.is_empty() {
+            return Err("TagDispatch exclude string must not be empty".to_string());
+        }
+        all.push((excl.as_bytes(), "exclude"));
+    }
+    // In lexicographical order, if string `a` is a prefix of string `b`
+    // (including `a == b`), `a` is immediately followed by a string with
+    // prefix `a`.
+    all.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    for pair in all.windows(2) {
+        if pair[1].0.starts_with(pair[0].0) {
+            let s0 = String::from_utf8_lossy(pair[0].0);
+            let s1 = String::from_utf8_lossy(pair[1].0);
+            return Err(format!(
+                "TagDispatch {} \"{s0}\" overlaps with prefix of {} \"{s1}\"",
+                pair[0].1, pair[1].1
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Build the FSM for a tag dispatch, or `None` if the trie cannot be
 /// built (e.g. overlapping tags).
@@ -49,14 +95,16 @@ fn build_with_eos_stop(td: &TagDispatch) -> Option<FsmWithStartEnd> {
             ends.push(true);
             s
         };
-        fsm.add_rule_edge(end_states[i] as usize, next, *rule_id as i16);
+        fsm.add_rule_edge(end_states[i] as usize, next, *rule_id);
     }
     Some(FsmWithStartEnd::new(fsm, start, ends, false))
 }
 
 /// Stop-string variant: only the stop-string terminals accept.
 fn build_with_stop_string(td: &TagDispatch) -> Option<FsmWithStartEnd> {
-    debug_assert!(!td.stop_str.is_empty());
+    if td.stop_str.is_empty() {
+        return None;
+    }
     // Trie over tags ++ stop strings.
     let mut all_names: Vec<&[u8]> = td
         .tag_rule_pairs
@@ -81,7 +129,7 @@ fn build_with_stop_string(td: &TagDispatch) -> Option<FsmWithStartEnd> {
 
     if td.loop_after_dispatch {
         for (i, (_, rule_id)) in td.tag_rule_pairs.iter().enumerate() {
-            fsm.add_rule_edge(end_states[i] as usize, start, *rule_id as i16);
+            fsm.add_rule_edge(end_states[i] as usize, start, *rule_id);
         }
     } else {
         // Build a separate trie holding only the stop strings; splice it
@@ -101,7 +149,7 @@ fn build_with_stop_string(td: &TagDispatch) -> Option<FsmWithStartEnd> {
             ends[mapping[s]] = true;
         }
         for (i, (_, rule_id)) in td.tag_rule_pairs.iter().enumerate() {
-            fsm.add_rule_edge(end_states[i] as usize, start_of_stop, *rule_id as i16);
+            fsm.add_rule_edge(end_states[i] as usize, start_of_stop, *rule_id);
         }
     }
     Some(FsmWithStartEnd::new(fsm, start, ends, false))

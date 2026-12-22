@@ -10,7 +10,7 @@
 
 use crate::fsm::with_start_end::FsmWithStartEnd;
 
-use super::regex_ir::{REPEAT_NO_UPPER_BOUND, RegexIr, RegexState, RegexSymbol};
+use super::regex_ir::{MAX_REGEX_DEPTH, REPEAT_NO_UPPER_BOUND, RegexIr, RegexState, RegexSymbol};
 use super::regex_parse::{finalize_ir, parse_group_close};
 
 /// A stack entry: a finished IR node, or a raw `(` / `|` control char.
@@ -33,8 +33,7 @@ fn check_repeat(regex: &[u8], mut start: usize) -> Result<(i32, i32, usize), Str
         return Err("Invalid repeat format1".to_string());
     }
     start += 1;
-    let mut lower = 0i32;
-    let mut upper = REPEAT_NO_UPPER_BOUND;
+    let upper = REPEAT_NO_UPPER_BOUND;
     let skip_spaces = |s: &mut usize| {
         while *s < regex.len() && regex[*s] == b' ' {
             *s += 1;
@@ -49,7 +48,9 @@ fn check_repeat(regex: &[u8], mut start: usize) -> Result<(i32, i32, usize), Str
     if num.is_empty() {
         return Err("Invalid repeat format2".to_string());
     }
-    lower = num.parse().unwrap_or(lower);
+    let lower: i32 = num
+        .parse()
+        .map_err(|_| format!("Invalid repeat lower bound: {num}"))?;
     skip_spaces(&mut start);
     if start >= regex.len() {
         return Err("Invalid repeat format5".to_string());
@@ -73,7 +74,9 @@ fn check_repeat(regex: &[u8], mut start: usize) -> Result<(i32, i32, usize), Str
     if num.is_empty() {
         return Err("Invalid repeat format4".to_string());
     }
-    upper = num.parse().unwrap_or(upper);
+    let upper: i32 = num
+        .parse()
+        .map_err(|_| format!("Invalid repeat upper bound: {num}"))?;
     skip_spaces(&mut start);
     if start >= regex.len() || regex[start] != b'}' {
         return Err("Invalid repeat format5".to_string());
@@ -86,6 +89,8 @@ fn parse_to_ir(regex: &str) -> Result<RegexIr, String> {
     let bytes = regex.as_bytes();
     let mut stack: Vec<StackItem> = Vec::new();
     let mut left_bracket: i64 = -1;
+    let mut paren_depth: usize = 0;
+    let mut postfix_depth: usize = 0;
     let n = bytes.len();
     let mut i = 0usize;
 
@@ -118,6 +123,7 @@ fn parse_to_ir(regex: &str) -> Result<RegexIr, String> {
                 regex: bytes[lb..=i].to_vec(),
             }));
             left_bracket = -1;
+            postfix_depth = 0;
             i += 1;
             continue;
         }
@@ -136,6 +142,10 @@ fn parse_to_ir(regex: &str) -> Result<RegexIr, String> {
         }
         // Quantifiers `+ * ?`.
         if c == b'+' || c == b'*' || c == b'?' {
+            postfix_depth += 1;
+            if paren_depth + postfix_depth > MAX_REGEX_DEPTH {
+                return Err("Regex nesting depth exceeded maximum limit".to_string());
+            }
             let top = stack.pop();
             let child = match top {
                 Some(StackItem::State(s)) => s,
@@ -155,6 +165,13 @@ fn parse_to_ir(regex: &str) -> Result<RegexIr, String> {
         }
         // Group open / alternation.
         if c == b'(' || c == b'|' {
+            if c == b'(' {
+                paren_depth += 1;
+                if paren_depth > MAX_REGEX_DEPTH {
+                    return Err("Regex nesting depth exceeded maximum limit".to_string());
+                }
+            }
+            postfix_depth = 0;
             stack.push(StackItem::Ctrl(c));
             // skip `(?:` and `(?!` / `(?=` prefixes
             if c == b'('
@@ -170,12 +187,18 @@ fn parse_to_ir(regex: &str) -> Result<RegexIr, String> {
         }
         // Group close.
         if c == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            postfix_depth = 0;
             parse_group_close(&mut stack)?;
             i += 1;
             continue;
         }
         // Repeat `{...}`.
         if c == b'{' {
+            postfix_depth += 1;
+            if paren_depth + postfix_depth > MAX_REGEX_DEPTH {
+                return Err("Regex nesting depth exceeded maximum limit".to_string());
+            }
             let top = stack.pop();
             let child = match top {
                 Some(StackItem::State(s)) => s,
@@ -192,6 +215,7 @@ fn parse_to_ir(regex: &str) -> Result<RegexIr, String> {
         }
         // Plain literal byte (possibly escaped). Sliced on `bytes` so a
         // multi-byte UTF-8 codepoint splits cleanly into per-byte leaves.
+        postfix_depth = 0;
         let leaf_regex = if c != b'\\' {
             let s = bytes[i..i + 1].to_vec();
             i += 1;

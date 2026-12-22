@@ -1154,12 +1154,6 @@ impl RadixTreeInner {
         let mut current = start_root;
         let mut parent_ctx_hash: u64 = cache_salt;
         let hss_active = !disk_block_ids.is_empty();
-        debug_assert!(
-            !hss_active || disk_block_ids.len() == block_table.len(),
-            "disk_block_ids length mismatch: {} vs {}",
-            disk_block_ids.len(),
-            block_table.len(),
-        );
 
         let mut newly_acquired: Vec<u32> = Vec::new();
 
@@ -1178,7 +1172,7 @@ impl RadixTreeInner {
                 required_commit_blocks_for_spans(i, block_size, num_blocks, noncausal_spans);
             let has_noncausal = block_overlaps_noncausal_span(i, block_size, noncausal_spans);
             let disk_id = if hss_active {
-                disk_block_ids[i]
+                disk_block_ids.get(i).copied().unwrap_or(u32::MAX)
             } else {
                 u32::MAX
             };
@@ -1214,7 +1208,7 @@ impl RadixTreeInner {
                     self.nodes[child].disk_block_id = disk_id;
                     self.nodes[child].qsa_populated = false;
                     self.newly_adopted_phys.push(block_table[i]);
-                    if hss_active && disk_id != u32::MAX {
+                    if hss_active && disk_id != u32::MAX && old_disk != disk_id {
                         newly_acquired.push(disk_id);
                     }
                 } else if hss_active

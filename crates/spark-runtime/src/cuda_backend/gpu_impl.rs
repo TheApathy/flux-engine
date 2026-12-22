@@ -35,13 +35,14 @@ use atlas_core::registry::{RawCudaFunc, cuda_error_text};
 use cudarc::driver::LaunchConfig;
 
 use super::{
-    AtlasCudaBackend, cuCtxGetDevice, cuCtxSetCurrent, cuDeviceGraphMemTrim, cuEventCreate,
-    cuEventDestroy_v2, cuEventRecord, cuEventRecordWithFlags, cuGraphDestroy, cuGraphExecDestroy,
-    cuGraphInstantiateWithFlags, cuGraphLaunch, cuMemAlloc_v2, cuMemAllocHost_v2,
-    cuMemAllocManaged, cuMemFree_v2, cuMemFreeHost, cuMemGetAddressRange_v2, cuMemGetInfo_v2,
-    cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2, cuMemcpyHtoD_v2, cuMemcpyHtoDAsync_v2, cuMemsetD8Async,
-    cuMemsetD32Async, cuPointerGetAttribute, cuStreamBeginCapture, cuStreamCreate,
-    cuStreamEndCapture, cuStreamSynchronize, cuStreamWaitEvent,
+    AtlasCudaBackend, PRIMARY_CUDA_CTX, cuCtxGetCurrent, cuCtxGetDevice, cuCtxSetCurrent,
+    cuDeviceGetAttribute, cuDeviceGraphMemTrim, cuEventCreate, cuEventDestroy_v2, cuEventRecord,
+    cuEventRecordWithFlags, cuGraphDestroy, cuGraphExecDestroy, cuGraphInstantiateWithFlags,
+    cuGraphLaunch, cuMemAlloc_v2, cuMemAllocHost_v2, cuMemAllocManaged, cuMemFree_v2,
+    cuMemFreeHost, cuMemGetAddressRange_v2, cuMemGetInfo_v2, cuMemcpyDtoDAsync_v2, cuMemcpyDtoH_v2,
+    cuMemcpyHtoD_v2, cuMemcpyHtoDAsync_v2, cuMemsetD8Async, cuMemsetD32Async,
+    cuPointerGetAttribute, cuStreamBeginCapture, cuStreamCreate, cuStreamEndCapture,
+    cuStreamSynchronize, cuStreamWaitEvent,
 };
 use crate::gpu::{
     DevicePtr, GpuBackend, GraphHandle, HostToDeviceCopy, KernelHandle, PinnedH2dCopy,
@@ -122,6 +123,21 @@ impl Drop for CudaPinnedHostStorage {
             pool.push((self.ptr.as_ptr() as usize, self.capacity));
             return;
         }
+        // `CudaPinnedHostStorage` is `Send + Sync` and may be dropped on an
+        // unbound Tokio/worker thread; bind the primary CUDA context if none is
+        // current so `cuMemFreeHost` does not fail with `CUDA_ERROR_INVALID_CONTEXT`.
+        let mut current_ctx: u64 = 0;
+        // SAFETY: `&mut current_ctx` is a valid out-pointer; `cuCtxGetCurrent` queries
+        // the calling thread's CUDA context without mutating driver state.
+        let ctx_rc = unsafe { cuCtxGetCurrent(&mut current_ctx) };
+        if ctx_rc != 0 || current_ctx == 0 {
+            let primary_ctx = PRIMARY_CUDA_CTX.load(Ordering::Acquire);
+            if primary_ctx != 0 {
+                // SAFETY: `primary_ctx` is the process-lifetime primary CUDA context
+                // published by `AtlasCudaBackend::new`.
+                let _ = unsafe { cuCtxSetCurrent(primary_ctx) };
+            }
+        }
         // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2`, is uniquely
         // owned by `self`, and is not returned to the pool above.
         let status = unsafe { cuMemFreeHost(self.ptr.as_ptr().cast()) };
@@ -136,13 +152,26 @@ impl Drop for CudaPinnedHostStorage {
 }
 
 impl AtlasCudaBackend {
-    /// Record a successful `alloc`/`alloc_managed` in the live-allocation
-    /// table that `free_all_allocations` drains at model teardown.
-    fn track_allocation(&self, dptr: u64, bytes: usize) {
+    /// Register a freshly allocated pointer in `pending_init` state before
+    /// `poison_or_free` so a concurrent stale `free(dptr)` cannot race the
+    /// initialization window and free a recycled address mid-poison.
+    fn track_pending_allocation(&self, dptr: u64, bytes: usize) {
         self.live_allocations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(dptr, super::allocation_lifetime::Allocation::new(bytes));
+            .insert(
+                dptr,
+                super::allocation_lifetime::Allocation::new_pending_init(bytes),
+            );
+    }
+
+    /// Publish a `pending_init` allocation as live once initialization completes.
+    fn finish_allocation_init(&self, dptr: u64) -> Result<()> {
+        let mut live = self
+            .live_allocations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        super::allocation_lifetime::finish_init(&mut live, dptr)
     }
 
     /// `ATLAS_ALLOC_POISON`: fill a fresh allocation on the default stream and
@@ -194,17 +223,27 @@ impl AtlasCudaBackend {
         Ok(())
     }
 
-    /// Fill a fresh allocation per `ATLAS_ALLOC_POISON`, freeing it if the fill
-    /// fails so the caller's error leaves no untracked device memory.
+    /// Fill a fresh `pending_init` allocation per `ATLAS_ALLOC_POISON`, freeing
+    /// it under the live-allocation lock if the fill fails so the caller's error
+    /// leaves no untracked device memory and cannot race a stale `free(dptr)`.
     fn poison_or_free(&self, dptr: u64, bytes: usize) -> Result<()> {
         if let Err(error) = self.poison_new_allocation(dptr, bytes) {
-            // SAFETY: `dptr` was just allocated by `cuMemAlloc_v2` / `cuMemAllocManaged` and
-            // has not been published to callers or `live_allocations`.
+            let mut live = self
+                .live_allocations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // SAFETY: `dptr` was just allocated by `cuMemAlloc_v2` / `cuMemAllocManaged`,
+            // is marked `pending_init` (blocking any concurrent free/retain), and has not
+            // been published to callers.
             let status = unsafe { cuMemFree_v2(dptr) };
             if status != 0 {
                 tracing::warn!(
-                    "cuMemFree_v2 after failed ATLAS_ALLOC_POISON fill: status {status}"
+                    "cuMemFree_v2 after failed ATLAS_ALLOC_POISON fill: status {status}; \
+                     quarantining {dptr:#x}"
                 );
+                super::allocation_lifetime::quarantine(&mut live, dptr);
+            } else {
+                live.remove(&dptr);
             }
             return Err(error);
         }
@@ -281,8 +320,9 @@ impl GpuBackend for AtlasCudaBackend {
                 total as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         }
+        self.track_pending_allocation(dptr, bytes);
         self.poison_or_free(dptr, bytes)?;
-        self.track_allocation(dptr, bytes);
+        self.finish_allocation_init(dptr)?;
         crate::alloc_receipt::GLOBAL.note_alloc(bytes);
         Ok(DevicePtr(dptr))
     }
@@ -298,8 +338,9 @@ impl GpuBackend for AtlasCudaBackend {
                  Check system swap space: swapon --show"
             );
         }
+        self.track_pending_allocation(dptr, bytes);
         self.poison_or_free(dptr, bytes)?;
-        self.track_allocation(dptr, bytes);
+        self.finish_allocation_init(dptr)?;
         crate::alloc_receipt::GLOBAL.note_alloc(bytes);
         Ok(DevicePtr(dptr))
     }
@@ -311,27 +352,26 @@ impl GpuBackend for AtlasCudaBackend {
         if super::display_carveout::free(ptr) {
             return Ok(());
         }
-        // Removal and DMA retention share one mutex. Once removed, a new
-        // retain refuses this base before it can submit any transfer.
+        // Removal and DMA retention share one mutex. Fail closed on untracked or
+        // already-freed pointers so double-free / ABA races never reach the driver free.
         let allocation = {
             let mut live = self
                 .live_allocations
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            super::allocation_lifetime::take_for_free(&mut live, ptr.0)?
+            super::allocation_lifetime::take_for_free(&mut live, ptr.0)?.ok_or_else(|| {
+                anyhow::anyhow!("refusing to free untracked or already-freed device pointer {ptr}")
+            })?
         };
-        // SAFETY: `ptr.0` was removed from `live_allocations` with zero pending H2D retainers
-        // and non-grouped status; caller ensures no GPU kernels still reference it.
+        // SAFETY: `ptr.0` was removed from `live_allocations` with completed initialization,
+        // zero pending H2D retainers, and non-grouped status; caller ensures no GPU kernels
+        // still reference it.
         let status = unsafe { cuMemFree_v2(ptr.0) };
         if status != 0 {
-            if let Some(allocation) = allocation {
-                self.restore_allocation(ptr.0, allocation);
-            }
+            self.restore_allocation(ptr.0, allocation);
             bail!("cuMemFree_v2 failed: status {status}, ptr {ptr}");
         }
-        if let Some(allocation) = allocation {
-            crate::alloc_receipt::GLOBAL.note_free(allocation.bytes);
-        }
+        crate::alloc_receipt::GLOBAL.note_free(allocation.bytes);
         Ok(())
     }
 
@@ -405,6 +445,9 @@ impl GpuBackend for AtlasCudaBackend {
             crate::alloc_receipt::GLOBAL.note_free(bytes);
             freed_bytes += bytes;
         }
+        // Release carveout arena pieces unconditionally at quiescent teardown so
+        // retained/failed non-carveout allocations never leak carveout slices.
+        super::display_carveout::free_all();
         if failures > 0 || retained > 0 {
             bail!(
                 "free_all_allocations: freed {:.2} GB but {failures} allocation(s) \
@@ -412,7 +455,6 @@ impl GpuBackend for AtlasCudaBackend {
                 freed_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
             );
         }
-        super::display_carveout::free_all();
         Ok(freed_bytes)
     }
 
@@ -990,7 +1032,7 @@ impl GpuBackend for AtlasCudaBackend {
                     && let Ok(dst_pitch_usize) = usize::try_from(dst_pitch)
                 {
                     let mut height = 2usize;
-                    while let Some(probe_idx) = idx.checked_add(height * step)
+                    while let Some(probe_idx) = probe_copy_index(idx, height, step)
                         && probe_idx < copies.len()
                         && !visited[probe_idx]
                     {
@@ -998,10 +1040,13 @@ impl GpuBackend for AtlasCudaBackend {
                         if probe.src.len() != width {
                             break;
                         }
-                        let expected_src = s0.checked_add(height * src_pitch);
-                        let expected_dst = d0.checked_add((height as u64) * dst_pitch);
-                        if expected_src != Some(probe.src.as_bytes().as_ptr() as usize)
-                            || expected_dst != Some(probe.dst.0)
+                        let Some((expected_src, expected_dst)) =
+                            expected_2d_probe_addrs(s0, d0, src_pitch, dst_pitch, height)
+                        else {
+                            break;
+                        };
+                        if expected_src != probe.src.as_bytes().as_ptr() as usize
+                            || expected_dst != probe.dst.0
                         {
                             break;
                         }
@@ -1343,6 +1388,37 @@ impl GpuBackend for AtlasCudaBackend {
         if attr_rc != 0 || is_managed == 0 {
             return self.copy_h2d(src, dst);
         }
+        // Only write directly from CPU when the device supports coherent
+        // concurrent managed access and the default stream is not capturing a
+        // graph; otherwise delegate to `copy_h2d` to preserve the trait contract.
+        let mut device: i32 = 0;
+        let mut concurrent_managed: i32 = 0;
+        // SAFETY: `&mut device` and `&mut concurrent_managed` are valid out-pointers on
+        // the active CUDA context.
+        let dev_rc = unsafe { cuCtxGetDevice(&mut device) };
+        let conc_rc = if dev_rc == 0 {
+            unsafe {
+                cuDeviceGetAttribute(
+                    &mut concurrent_managed,
+                    AtlasCudaBackend::ATTR_CONCURRENT_MANAGED_ACCESS,
+                    device,
+                )
+            }
+        } else {
+            dev_rc
+        };
+        if conc_rc != 0 || concurrent_managed == 0 {
+            return self.copy_h2d(src, dst);
+        }
+        let mut cap_status: u32 = 0;
+        // SAFETY: `&mut cap_status` is a valid out-pointer; `self.default_stream` is valid.
+        let cap_rc = unsafe { super::cuStreamIsCapturing(self.default_stream, &mut cap_status) };
+        if !matches!(
+            classify_capture_query(cap_rc, cap_status),
+            CaptureQuery::NotCapturing
+        ) {
+            return self.copy_h2d(src, dst);
+        }
         let mut base: u64 = 0;
         let mut alloc_size: usize = 0;
         // SAFETY: `&mut base` and `&mut alloc_size` are valid out-pointers for querying the
@@ -1363,15 +1439,35 @@ impl GpuBackend for AtlasCudaBackend {
             );
         }
         let src_start = src.as_ptr() as usize;
-        let src_end = src_start.saturating_add(src.len());
+        let src_end = src_start
+            .checked_add(src.len())
+            .ok_or_else(|| anyhow::anyhow!("copy_h2d_managed: source address overflow"))?;
         let dst_start = dst.0 as usize;
-        let dst_end = dst_start.saturating_add(src.len());
+        let dst_end = dst_start
+            .checked_add(src.len())
+            .ok_or_else(|| anyhow::anyhow!("copy_h2d_managed: destination address overflow"))?;
         if src_start < dst_end && dst_start < src_end {
             bail!("copy_h2d_managed: source slice overlaps managed destination range");
         }
+        // Drain prior work on the default stream (matching `copy_h2d`) so the CPU
+        // write cannot race live GPU reads/writes of this managed allocation.
+        if super::bounded_copy::enabled() {
+            self.ensure_bounded_wait_outside_capture(self.default_stream, "copy_h2d_managed")?;
+            super::bounded_copy::drain(self.default_stream, "copy_h2d_managed")?;
+        } else {
+            // SAFETY: `self.default_stream` is a valid CUDA stream handle on the active context.
+            let sync = unsafe { cuStreamSynchronize(self.default_stream) };
+            if sync != 0 {
+                bail!(
+                    "cuStreamSynchronize before managed H2D failed: {}",
+                    cuda_error_text(sync)
+                );
+            }
+        }
         // SAFETY: `cuPointerGetAttribute` confirmed `dst.0` is CUDA managed (host-accessible)
-        // memory, `cuMemGetAddressRange_v2` confirmed `dst..dst + src.len()` lies within the
-        // allocation, `src` is a valid readable slice, and the ranges are verified non-overlapping.
+        // memory, `CONCURRENT_MANAGED_ACCESS` is non-zero, `self.default_stream` has been
+        // synchronized, `cuMemGetAddressRange_v2` confirmed `dst..dst + src.len()` lies within
+        // the allocation, `src` is a valid readable slice, and the ranges are non-overlapping.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), dst.0 as *mut u8, src.len()) };
         Ok(())
     }
@@ -1564,6 +1660,33 @@ fn drain_legacy_h2d_if_selected() -> Result<()> {
     Ok(())
 }
 
+/// Checked index calculation for 2D H2D batch coalescing probes.
+#[inline]
+fn probe_copy_index(idx: usize, height: usize, step: usize) -> Option<usize> {
+    height
+        .checked_mul(step)
+        .and_then(|off| idx.checked_add(off))
+}
+
+/// Checked source/destination address calculation for 2D H2D batch coalescing probes.
+#[inline]
+fn expected_2d_probe_addrs(
+    s0: usize,
+    d0: u64,
+    src_pitch: usize,
+    dst_pitch: u64,
+    height: usize,
+) -> Option<(usize, u64)> {
+    let expected_src = height
+        .checked_mul(src_pitch)
+        .and_then(|off| s0.checked_add(off))?;
+    let expected_dst = u64::try_from(height)
+        .ok()
+        .and_then(|h| h.checked_mul(dst_pitch))
+        .and_then(|off| d0.checked_add(off))?;
+    Some((expected_src, expected_dst))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1626,5 +1749,38 @@ mod tests {
             classify_capture_query(700, 1),
             CaptureQuery::DriverError(700)
         );
+    }
+
+    #[test]
+    fn coalescing_2d_probe_rejects_overflowing_height_times_pitch_and_step() {
+        // Exact Z3 & release-wrap counterexamples from P0-02 must return None rather than wrap.
+        assert_eq!(
+            expected_2d_probe_addrs(
+                0x00aa_0585_0000_0000usize,
+                0x2000,
+                0xaf06_5e2e_dbe2_b63fusize,
+                0x100,
+                767,
+            ),
+            None
+        );
+        let wrapping_pitch = (1usize << 63) + 64;
+        assert_eq!(
+            expected_2d_probe_addrs(0x1000, 0x2000, wrapping_pitch, wrapping_pitch as u64, 2),
+            None
+        );
+        assert_eq!(
+            expected_2d_probe_addrs(0x1000, 0x2000, 64, (1u64 << 63) + 64, 2),
+            None
+        );
+        assert_eq!(probe_copy_index(0, usize::MAX / 2 + 1, 2), None);
+        assert_eq!(probe_copy_index(usize::MAX - 3, 2, 2), None);
+
+        // Normal non-overflowing strides match exactly.
+        assert_eq!(
+            expected_2d_probe_addrs(0x1000, 0x2000, 128, 256, 3),
+            Some((0x1000 + 384, 0x2000 + 768))
+        );
+        assert_eq!(probe_copy_index(4, 3, 2), Some(10));
     }
 }

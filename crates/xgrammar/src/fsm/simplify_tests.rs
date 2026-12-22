@@ -196,3 +196,21 @@ fn simplify_idempotent_on_dfa() {
     let s = f.simplify_epsilon();
     assert_eq!(s.num_states(), f.num_states());
 }
+
+#[test]
+fn merge_equivalent_successors_does_not_overmerge_dead_end_states() {
+    use crate::fsm::RegexFsmBuilder;
+
+    let raw = RegexFsmBuilder::build("a|ax?|b").unwrap();
+    let simp = raw.simplify_epsilon();
+    let merged = simp.merge_equivalent_successors();
+    assert!(merged.accept_string(b"a"));
+    assert!(merged.accept_string(b"ax"));
+    assert!(merged.accept_string(b"b"));
+    assert!(
+        !merged.accept_string(b"bx"),
+        "over-merge leaked 'x' onto 'b'"
+    );
+    assert!(!merged.accept_string(b"bxxxx"));
+    assert!(!merged.accept_string(b"axxxx"));
+}

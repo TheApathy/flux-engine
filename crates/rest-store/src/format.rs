@@ -161,6 +161,13 @@ impl StoreHeader {
                  {CACHE_FORMAT_VERSION}; rebuild the store"
             );
         }
+        let reserved = u32::from_le_bytes(buf[12..16].try_into()?);
+        if reserved != 0 {
+            bail!(
+                "REST store reserved header flags must be zero for version \
+                 {CACHE_FORMAT_VERSION}, got {reserved:#010x}"
+            );
+        }
         let hdr = Self {
             format_version,
             tokenizer_fp: u64::from_le_bytes(buf[16..24].try_into()?),
@@ -306,5 +313,12 @@ mod tests {
     fn fingerprint_is_sensitive_to_content() {
         assert_ne!(tokenizer_fingerprint(b"{}"), tokenizer_fingerprint(b"{ }"));
         assert_eq!(tokenizer_fingerprint(b"abc"), tokenizer_fingerprint(b"abc"));
+    }
+
+    #[test]
+    fn rejects_nonzero_reserved_flags() {
+        let mut buf = sample().encode();
+        buf[12..16].copy_from_slice(&1u32.to_le_bytes());
+        assert!(StoreHeader::decode(&buf).is_err());
     }
 }

@@ -296,7 +296,10 @@ pub fn required_scope(method: &Method, path: &str) -> Option<TokenScope> {
     if matches!(path, "/api/tags" | "/api/show") {
         return Some(TokenScope::Read);
     }
-    if path == "/tokenize" || path == "/detokenize" {
+    if matches!(
+        path,
+        "/tokenize" | "/detokenize" | "/decisions" | "/systemone"
+    ) {
         return Some(TokenScope::Inference);
     }
     if path.starts_with("/v1/") {
@@ -548,6 +551,18 @@ mod tests {
         );
         assert_eq!(
             required_scope(&Method::POST, "/v1/decisions"),
+            Some(TokenScope::Inference)
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/decisions"),
+            Some(TokenScope::Inference)
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/v1/systemone"),
+            Some(TokenScope::Inference)
+        );
+        assert_eq!(
+            required_scope(&Method::POST, "/systemone"),
             Some(TokenScope::Inference)
         );
         assert_eq!(

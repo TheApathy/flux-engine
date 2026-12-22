@@ -34,13 +34,21 @@ pub fn subtractive_dither_quantize(
             "delta must be finite and > 0",
         ));
     }
+    if weights.iter().any(|w| !w.is_finite()) {
+        return Err(DitherDecorrError::InvalidInput("weights must be finite"));
+    }
     let mut rng = SplitMix64::new(seed);
-    let inv_d = 1.0 / delta;
     let out = weights
         .iter()
         .map(|&w| {
             let u = (rng.next_unit_f64() - 0.5) * delta;
-            let q = ((w + u) * inv_d).round() * delta;
+            let x = w + u;
+            let q = if x == 0.0 {
+                0.0
+            } else {
+                let steps = (x / delta).round();
+                if steps.is_finite() { steps * delta } else { x }
+            };
             q - u
         })
         .collect();
@@ -70,16 +78,31 @@ pub struct CrossLayerDecorrPlan {
 /// Pearson cosine correlation `<a, b> / (||a||_2 ||b||_2)`.
 #[must_use]
 pub fn vector_correlation(a: &[f64], b: &[f64]) -> f64 {
+    let n = a.len().min(b.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let a_max = a[..n].iter().fold(0.0_f64, |m, &x| m.max(x.abs()));
+    let b_max = b[..n].iter().fold(0.0_f64, |m, &y| m.max(y.abs()));
+    if !a_max.is_finite() || !b_max.is_finite() || a_max == 0.0 || b_max == 0.0 {
+        return 0.0;
+    }
     let mut dot = 0.0_f64;
     let mut na = 0.0_f64;
     let mut nb = 0.0_f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        na += x * x;
-        nb += y * y;
+    for (&x, &y) in a[..n].iter().zip(b[..n].iter()) {
+        let xn = x / a_max;
+        let yn = y / b_max;
+        dot += xn * yn;
+        na += xn * xn;
+        nb += yn * yn;
     }
-    let denom = (na * nb).sqrt();
-    if denom <= 1e-30 { 0.0 } else { dot / denom }
+    let denom = na.sqrt() * nb.sqrt();
+    if denom <= 1e-30 {
+        0.0
+    } else {
+        (dot / denom).clamp(-1.0, 1.0)
+    }
 }
 
 /// Choose per-layer gauge `δ_ℓ ∈ {+1, -1}` minimizing cumulative cross-layer error correlation.
@@ -287,5 +310,16 @@ mod tests {
             .sum::<f64>()
             / (w.len() as f64);
         assert!(mean_err.abs() < 0.05);
+    }
+
+    #[test]
+    fn regression_correlation_large_vectors_and_subnormal_dither() {
+        assert!((vector_correlation(&[1e100], &[1e100]) - 1.0).abs() < 1e-12);
+        assert!((vector_correlation(&[1e160], &[1e160]) - 1.0).abs() < 1e-12);
+
+        let q = subtractive_dither_quantize(&[0.0, 1.0], 1e-320, 1).unwrap();
+        assert!(q.iter().all(|v| v.is_finite()), "q={q:?}");
+        assert!((q[1] - 1.0).abs() < 1e-12);
+        assert!(subtractive_dither_quantize(&[f64::NAN], 1.0, 1).is_err());
     }
 }

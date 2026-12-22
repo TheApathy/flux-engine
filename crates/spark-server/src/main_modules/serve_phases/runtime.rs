@@ -139,22 +139,19 @@ pub(crate) fn resolve_sampling_defaults(
 pub(crate) fn open_dump_writer(args: &cli::ServeArgs) -> Option<crate::request_dumper::DumpHandle> {
     use crate::request_dumper;
     match args.dump.as_deref() {
-        Some(arg) => {
-            let path = request_dumper::resolve_path(arg);
-            match request_dumper::DumpHandle::open(path) {
-                Ok(h) => {
-                    tracing::info!(
-                        path = %h.path().display(),
-                        "Request dump enabled (JSONL append)"
-                    );
-                    Some(h)
-                }
-                Err(e) => {
-                    tracing::error!("Failed to open --dump target: {e}. Dumping is disabled.");
-                    None
-                }
+        Some(arg) => match request_dumper::DumpHandle::open_arg(arg) {
+            Ok(h) => {
+                tracing::info!(
+                    path = %h.path().display(),
+                    "Request dump enabled (JSONL append)"
+                );
+                Some(h)
             }
-        }
+            Err(e) => {
+                tracing::error!("Failed to open --dump target: {e}. Dumping is disabled.");
+                None
+            }
+        },
         None => None,
     }
 }

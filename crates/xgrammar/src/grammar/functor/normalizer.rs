@@ -10,7 +10,7 @@
 use std::collections::HashSet;
 
 use super::mutator::{GrammarMutator, MutatorState, OwnedExpr};
-use super::structure_normalizer::StructureNormalizer;
+use super::structure_normalizer::{NormalizeError, StructureNormalizer};
 use crate::grammar::data::GrammarData;
 use crate::grammar::printer::codepoint_to_bytes;
 
@@ -100,10 +100,15 @@ impl RootRuleRenamer {
 pub struct GrammarNormalizer;
 
 impl GrammarNormalizer {
+    /// Run the full normalization pipeline, returning `Err` on unsupported AST forms.
+    pub fn try_apply(grammar: GrammarData) -> Result<GrammarData, NormalizeError> {
+        let renamed = RootRuleRenamer::apply(grammar);
+        StructureNormalizer::try_apply(renamed)
+    }
+
     /// Run the full normalization pipeline.
     pub fn apply(grammar: GrammarData) -> GrammarData {
-        let renamed = RootRuleRenamer::apply(grammar);
-        StructureNormalizer::apply(renamed)
+        Self::try_apply(grammar).expect("grammar normalization failed")
     }
 }
 

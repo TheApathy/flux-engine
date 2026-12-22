@@ -173,6 +173,9 @@ pub struct MtpHead {
 
     // Kernel handles (always needed)
     rms_norm_k: KernelHandle,
+    /// FP32-input RMSNorm (`rms_norm_f32`) for normalizing `target_hidden` when
+    /// `config.use_fp32_residual() == true`; equals `rms_norm_k` on BF16 models.
+    rms_norm_target_hidden_k: KernelHandle,
     rms_norm_residual_k: KernelHandle,
     w4a16_gemv_k: KernelHandle,
     w4a16_gemv_qg_k: KernelHandle,
@@ -367,9 +370,14 @@ impl DraftProposer for MtpHead {
                 );
             }
             let mask_for_draft = grammar_bitmask;
-            let draft = self.forward_one(
+            // Step 0 consumes the target model's hidden state (FP32 when
+            // `use_fp32_residual() == true`); steps >= 1 consume MTP's own
+            // BF16 hidden state.
+            let hidden_is_fp32 = i == 0 && ctx.config.use_fp32_residual();
+            let draft = self.forward_one_with_hidden_dtype(
                 current_token,
                 current_hidden,
+                hidden_is_fp32,
                 position + i,
                 mtp_state,
                 ctx,
@@ -408,16 +416,11 @@ impl DraftProposer for MtpHead {
             .ok_or_else(|| anyhow::anyhow!("Invalid MTP proposer state"))?;
 
         // Trim rejected drafts from MTP KV cache.
-        // num_drafted was recorded in the last propose() call.
-        // We trim `num_drafted - num_accepted` entries.
-        // e.g. K=2: drafted 1, accepted 0 → trim 1. accepted 1 → trim 0.
-        // e.g. K=3: drafted 2, accepted 0 → trim 2. accepted 1 → trim 1. accepted 2 → trim 0.
-        let num_drafted = mtp_state.last_num_drafted.max(1);
-        let num_to_trim = num_drafted.saturating_sub(num_accepted);
-        let old_sl = mtp_state.seq_len;
-        if num_to_trim > 0 {
-            mtp_state.seq_len = mtp_state.seq_len.saturating_sub(num_to_trim);
-        }
+        // num_drafted was recorded in the last propose() call (0 after prefill_last_k).
+        // We trim `num_drafted - num_accepted` entries and reset `last_num_drafted = 0`
+        // so repeated or post-prefill calls never over-trim `seq_len`.
+        let (num_drafted, num_to_trim, old_sl) =
+            trim_mtp_state_after_verify(mtp_state, num_accepted);
         tracing::debug!(
             "MTP after_verify: accepted={num_accepted} drafted={num_drafted} trim={num_to_trim} mtp_seq_len: {old_sl} → {}",
             mtp_state.seq_len,
@@ -462,6 +465,20 @@ impl DraftProposer for MtpHead {
     }
 }
 
+fn trim_mtp_state_after_verify(
+    mtp_state: &mut MtpProposerState,
+    num_accepted: usize,
+) -> (usize, usize, usize) {
+    let num_drafted = mtp_state.last_num_drafted;
+    let num_to_trim = num_drafted.saturating_sub(num_accepted);
+    let old_sl = mtp_state.seq_len;
+    if num_to_trim > 0 {
+        mtp_state.seq_len = mtp_state.seq_len.saturating_sub(num_to_trim);
+    }
+    mtp_state.last_num_drafted = 0;
+    (num_drafted, num_to_trim, old_sl)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +494,35 @@ mod tests {
         let mtp = state.as_any().downcast_ref::<MtpProposerState>().unwrap();
         assert_eq!(mtp.seq_len, 42);
         assert_eq!(mtp.block_table.len(), 3);
+    }
+
+    #[test]
+    fn after_verify_does_not_overtrim_when_last_num_drafted_is_zero_and_resets_counter() {
+        // P1-14 witness R11 / kani_witness_mtp_after_verify_overtrim:
+        // After prefill_last_k sets last_num_drafted = 0, calling after_verify(0)
+        // must NOT trim seq_len by 1.
+        let mut st = MtpProposerState {
+            rotary_positions: crate::traits::RotaryPositions::identity(),
+            block_table: vec![0],
+            seq_len: 1,
+            last_num_drafted: 0,
+        };
+        let (drafted, trimmed, old_sl) = trim_mtp_state_after_verify(&mut st, 0);
+        assert_eq!((drafted, trimmed, old_sl), (0, 0, 1));
+        assert_eq!(st.seq_len, 1);
+        assert_eq!(st.last_num_drafted, 0);
+
+        // Normal propose of 3 drafts, 1 accepted -> trims 2 and resets last_num_drafted to 0.
+        st.seq_len = 10;
+        st.last_num_drafted = 3;
+        let (drafted, trimmed, old_sl) = trim_mtp_state_after_verify(&mut st, 1);
+        assert_eq!((drafted, trimmed, old_sl), (3, 2, 10));
+        assert_eq!(st.seq_len, 8);
+        assert_eq!(st.last_num_drafted, 0);
+
+        // Second call with no intervening propose must be a no-op (not trim again).
+        let (drafted, trimmed, old_sl) = trim_mtp_state_after_verify(&mut st, 0);
+        assert_eq!((drafted, trimmed, old_sl), (0, 0, 8));
+        assert_eq!(st.seq_len, 8);
     }
 }

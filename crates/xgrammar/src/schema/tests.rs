@@ -475,6 +475,27 @@ fn ref_decodes_rfc6901_json_pointer_escapes() {
     assert!(parse_ebnf_default(&got).is_ok());
 }
 
+#[test]
+fn array_items_bounds_above_i32_max_are_rejected() {
+    for schema in [
+        r#"{"type":"array","items":{"type":"integer"},"minItems":4294967297,"maxItems":4294967297}"#,
+        r#"{"type":"array","items":{"type":"integer"},"minItems":0,"maxItems":4294967296}"#,
+        r#"{"type":"array","items":{"type":"integer"},"minItems":0,"maxItems":2147483649}"#,
+        r#"{"type":"array","prefixItems":[{"type":"integer"}],"items":{"type":"integer"},"minItems":4294967297,"maxItems":4294967297}"#,
+    ] {
+        let err = json_schema_to_ebnf(schema, &no_space()).unwrap_err();
+        assert_eq!(err.kind, SchemaErrorKind::InvalidSchema, "{schema}");
+    }
+}
+
+#[test]
+fn empty_enum_any_of_and_one_of_return_unsatisfiable_error() {
+    for schema in [r#"{"enum":[]}"#, r#"{"anyOf":[]}"#, r#"{"oneOf":[]}"#] {
+        let err = json_schema_to_ebnf(schema, &no_space()).unwrap_err();
+        assert_eq!(err.kind, SchemaErrorKind::UnsatisfiableSchema, "{schema}");
+    }
+}
+
 // ===================== Objects =====================
 
 // Object-schema test cases — split into a child module to keep

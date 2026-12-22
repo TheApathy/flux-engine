@@ -188,6 +188,16 @@ pub(super) fn validate_input(req: &ChatCompletionRequest) -> Result<(), Response
             }
         }
     }
+    if let Some(ref metadata) = req.metadata
+        && let Err(err) = crate::conversation_store::validate_metadata(metadata)
+    {
+        return Err(openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            err.to_string(),
+            Some("metadata"),
+            Some("invalid_metadata"),
+        ));
+    }
     if let Some(crate::tool_parser::ToolChoice::Mode(ref s)) = req.tool_choice {
         if !["auto", "none", "required"].contains(&s.as_str()) {
             return Err(openai_error_response(
@@ -547,6 +557,45 @@ mod tool_choice_validation_tests {
         );
 
         value.stop = vec![String::new()];
+        assert_eq!(
+            validate_input(&value).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn metadata_enforces_openai_pair_key_and_value_bounds() {
+        let mut value = request(serde_json::json!({
+            "model": "test",
+            "messages": [{"role": "user", "content": "hello"}]
+        }));
+        let valid: std::collections::HashMap<String, String> = (0..16)
+            .map(|i| (format!("k{i}"), "v".repeat(512)))
+            .collect();
+        value.metadata = Some(valid);
+        assert!(validate_input(&value).is_ok());
+
+        let mut too_many = value.metadata.clone().unwrap();
+        too_many.insert("k16".to_string(), "v".to_string());
+        value.metadata = Some(too_many);
+        assert_eq!(
+            validate_input(&value).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        value.metadata = Some(std::collections::HashMap::from([(
+            "k".repeat(65),
+            "v".to_string(),
+        )]));
+        assert_eq!(
+            validate_input(&value).unwrap_err().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        value.metadata = Some(std::collections::HashMap::from([(
+            "k".to_string(),
+            "v".repeat(513),
+        )]));
         assert_eq!(
             validate_input(&value).unwrap_err().status(),
             StatusCode::BAD_REQUEST

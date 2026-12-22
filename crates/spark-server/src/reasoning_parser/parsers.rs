@@ -217,11 +217,16 @@ impl ReasoningParser for Gemma4ReasoningParser {
             // No reasoning channel — the whole output is the answer.
             return (None, text.trim().to_string());
         };
-        // `<|channel>` is followed by a literal `thought` role label.
-        let after_label = after_open
-            .trim_start()
-            .strip_prefix("thought")
-            .unwrap_or(after_open);
+        // `<|channel>` is followed by a literal `thought` role label on its own
+        // line / whitespace boundary (never strip prefixes of words like "thoughts").
+        let trimmed_open = after_open.trim_start();
+        let after_label = if let Some(rest) = trimmed_open.strip_prefix("thought")
+            && (rest.is_empty() || rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            rest
+        } else {
+            after_open
+        };
         match after_label.split_once(Self::CLOSE) {
             Some((reasoning, answer)) => {
                 let reasoning = reasoning.trim();

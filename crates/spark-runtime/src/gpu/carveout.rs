@@ -81,10 +81,18 @@ impl CarveoutArena {
         }
     }
 
-    /// Bytes of the range a `bytes` request occupies.
+    /// Bytes of the range a `bytes` request occupies, or `None` if rounding up
+    /// to [`CARVEOUT_ALIGN`] overflows `usize`.
+    #[must_use]
+    pub fn checked_footprint(bytes: usize) -> Option<usize> {
+        bytes.max(1).checked_next_multiple_of(CARVEOUT_ALIGN)
+    }
+
+    /// Bytes of the range a `bytes` request occupies, saturating to `usize::MAX`
+    /// if rounding up to [`CARVEOUT_ALIGN`] overflows `usize`.
     #[must_use]
     pub fn footprint(bytes: usize) -> usize {
-        bytes.max(1).next_multiple_of(CARVEOUT_ALIGN)
+        Self::checked_footprint(bytes).unwrap_or(usize::MAX)
     }
 
     #[must_use]
@@ -94,12 +102,15 @@ impl CarveoutArena {
 
     #[must_use]
     pub fn used(&self) -> usize {
-        self.live.values().sum()
+        self.live
+            .values()
+            .copied()
+            .fold(0usize, usize::saturating_add)
     }
 
     /// The lowest gap that holds `bytes`.
     pub fn alloc(&mut self, bytes: usize) -> Result<u64> {
-        let Some(need) = bytes.max(1).checked_next_multiple_of(CARVEOUT_ALIGN) else {
+        let Some(need) = Self::checked_footprint(bytes) else {
             bail!("carveout request of {bytes} bytes overflows alignment");
         };
         let mut cursor = 0usize;
@@ -189,5 +200,16 @@ mod tests {
         assert!(parse_env_pair(Some("-1"), Some("4096")).is_err());
         assert!(parse_env_pair(Some("7"), Some("0")).is_err());
         assert!(parse_env_pair(Some("bad"), Some("4096")).is_err());
+    }
+
+    #[test]
+    fn footprint_overflow_fails_closed_without_panic_or_wrap() {
+        assert_eq!(CarveoutArena::checked_footprint(usize::MAX), None);
+        assert_eq!(
+            CarveoutArena::checked_footprint(usize::MAX - CARVEOUT_ALIGN + 2),
+            None
+        );
+        assert_eq!(CarveoutArena::footprint(usize::MAX), usize::MAX);
+        assert_eq!(CarveoutArena::checked_footprint(0), Some(CARVEOUT_ALIGN));
     }
 }

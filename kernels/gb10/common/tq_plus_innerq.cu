@@ -10,6 +10,7 @@
 // Header: tq_plus_innerq.cuh (declarations).
 // See docs/CITATIONS.md and THIRD_PARTY_NOTICES.md for prior-art chain.
 
+#define TQ_PLUS_INNERQ_IMPL
 #include "tq_plus_innerq.cuh"
 #include <cmath>
 

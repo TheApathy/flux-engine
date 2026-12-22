@@ -73,17 +73,13 @@ fn bench_moe_w4a16_grouped(c: &mut Criterion) {
                     &n as *const u32 as *mut c_void,
                     &k as *const u32 as *mut c_void,
                 ];
+                let grid = (n.div_ceil(64), tokens_per_expert.div_ceil(64), num_experts);
+                let block = (128, 1, 1);
+                // SAFETY: `params` matches `moe_w4a16_grouped_gemm`'s 9-parameter ABI, all device
+                // buffers were allocated above with matching extents, and `block` matches the
+                // kernel's required 128-thread tile layout.
                 unsafe {
-                    gpu::launch(
-                        reg,
-                        kernel,
-                        (num_experts, 1, 1),
-                        (256, 1, 1),
-                        0,
-                        stream,
-                        &mut params,
-                    )
-                    .unwrap();
+                    gpu::launch(reg, kernel, grid, block, 0, stream, &mut params).unwrap();
                 }
             });
             Duration::from_secs_f64(ms as f64 / 1000.0 * iters as f64)

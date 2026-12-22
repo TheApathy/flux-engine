@@ -34,7 +34,7 @@ __device__ __constant__ float E2M1_LUT_MOE[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
-extern "C" __global__ void moe_w4a16_grouped_gemm(
+extern "C" __global__ __launch_bounds__(128) void moe_w4a16_grouped_gemm(
     const __nv_bfloat16* __restrict__ A,        // [total_tokens, K] permuted activations
     const unsigned char* __restrict__ B_packed,  // [num_experts, N, K/2] packed FP4 weights (N-major, packed along K)
     const unsigned char* __restrict__ B_scale,   // [num_experts, N, K/GROUP_SIZE] FP8 scales (N-major)
@@ -45,6 +45,7 @@ extern "C" __global__ void moe_w4a16_grouped_gemm(
     unsigned int N,
     unsigned int K
 ) {
+    if (blockDim.x != 128u) return;
     // Which expert am I?
     const unsigned int expert_id = blockIdx.z;
     if (expert_id >= num_experts) return;
@@ -228,7 +229,7 @@ extern "C" __global__ void moe_w4a16_grouped_gemm(
 // Grid: (ceil(N_out/N_TILE), max_m_tiles, num_experts)
 // Block: (128, 1, 1)
 // ═══════════════════════════════════════════════════════════════════
-extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable(
+extern "C" __global__ __launch_bounds__(128) void moe_w4a16_grouped_gemm_ptrtable(
     const __nv_bfloat16* __restrict__ A,           // [num_tokens, K] original (unpermuted)
     const unsigned long long* __restrict__ B_packed_ptrs, // [num_experts] → expert's B_packed
     const unsigned long long* __restrict__ B_scale_ptrs,  // [num_experts] → expert's B_scale
@@ -240,6 +241,7 @@ extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable(
     unsigned int N,
     unsigned int K
 ) {
+    if (blockDim.x != 128u) return;
     const unsigned int expert_id = blockIdx.z;
     if (expert_id >= num_experts) return;
 
@@ -416,7 +418,7 @@ extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable(
 // and B_scale is [K/GROUP_SIZE, N]. Adjacent threads read consecutive
 // N addresses → coalesced 128-byte cache lines on LPDDR5X.
 // ═══════════════════════════════════════════════════════════════════
-extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable_t(
+extern "C" __global__ __launch_bounds__(128) void moe_w4a16_grouped_gemm_ptrtable_t(
     const __nv_bfloat16* __restrict__ A,
     const unsigned long long* __restrict__ B_packed_ptrs,
     const unsigned long long* __restrict__ B_scale_ptrs,
@@ -428,6 +430,7 @@ extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable_t(
     unsigned int N,
     unsigned int K
 ) {
+    if (blockDim.x != 128u) return;
     const unsigned int expert_id = blockIdx.z;
     if (expert_id >= num_experts) return;
 

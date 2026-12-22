@@ -76,8 +76,21 @@ extern "C" __global__ void paged_decode_attn_fp8(
     const float k_scale,
     const float v_scale,
     const unsigned int q_stride,              // query.stride(0) in elements
-    const unsigned long long cache_stride     // k_cache.stride(0) in elements (block-level stride)
+    const unsigned long long cache_stride,    // k_cache.stride(0) in elements (block-level stride)
+    const int* __restrict__ kv_indirection,
+    const int* __restrict__ kv_indir_base_ptr,
+    const unsigned int kv_indir_stride,
+    const __nv_fp8_storage_t* __restrict__ K_pack_pool,
+    const __nv_fp8_storage_t* __restrict__ V_pack_pool,
+    const unsigned int pack_block_size,
+    const unsigned int sliding_window
 ) {
+    (void)kv_indirection;
+    (void)kv_indir_base_ptr;
+    (void)kv_indir_stride;
+    (void)K_pack_pool;
+    (void)V_pack_pool;
+    (void)pack_block_size;
     const unsigned int q_head = blockIdx.x;
     const unsigned int seq_idx = blockIdx.y;
     const unsigned int tid = threadIdx.x;
@@ -107,8 +120,11 @@ extern "C" __global__ void paged_decode_attn_fp8(
         unpack2_bf16(q32[i], q_reg[2*i], q_reg[2*i+1]);
     }
 
-    unsigned int chunk_size = (seq_len + NUM_WARPS - 1) / NUM_WARPS;
-    unsigned int my_start = warp_id * chunk_size;
+    const unsigned int window_start =
+        (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+    const unsigned int attended = seq_len - window_start;
+    unsigned int chunk_size = (attended + NUM_WARPS - 1) / NUM_WARPS;
+    unsigned int my_start = window_start + warp_id * chunk_size;
     unsigned int my_end = my_start + chunk_size;
     if (my_end > seq_len) my_end = seq_len;
     if (my_start > seq_len) my_start = seq_len;
@@ -335,8 +351,15 @@ extern "C" __global__ void paged_decode_attn_splitk_fp8(
     const float k_scale,
     const float v_scale,
     const unsigned int q_stride,              // query.stride(0) in elements
-    const unsigned long long cache_stride     // k_cache.stride(0) in elements (block-level stride)
+    const unsigned long long cache_stride,    // k_cache.stride(0) in elements (block-level stride)
+    const int* __restrict__ kv_indirection,
+    const int* __restrict__ kv_indir_base_ptr,
+    const unsigned int kv_indir_stride,
+    const unsigned int sliding_window
 ) {
+    (void)kv_indirection;
+    (void)kv_indir_base_ptr;
+    (void)kv_indir_stride;
     const unsigned int q_head = blockIdx.x;
     const unsigned int split_id = blockIdx.y;
     const unsigned int seq_idx = blockIdx.z;
@@ -349,8 +372,11 @@ extern "C" __global__ void paged_decode_attn_splitk_fp8(
     const unsigned int seq_len = (unsigned int)seq_lens[seq_idx];
     if (seq_len == 0) return;
 
-    unsigned int split_size = (seq_len + num_splits - 1) / num_splits;
-    unsigned int kv_start = split_id * split_size;
+    const unsigned int window_start =
+        (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+    const unsigned int attended = seq_len - window_start;
+    unsigned int split_size = (attended + num_splits - 1) / num_splits;
+    unsigned int kv_start = window_start + split_id * split_size;
     unsigned int kv_end = kv_start + split_size;
     if (kv_end > seq_len) kv_end = seq_len;
     if (kv_start >= seq_len) kv_start = kv_end;

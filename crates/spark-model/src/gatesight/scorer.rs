@@ -129,18 +129,39 @@ impl ZeroTrainingBlockScorer {
             for &(slot, heads) in &pairs {
                 for &vh in heads {
                     let s = ring.sample_at(slot, tok, vh)?;
-                    let base = s.beta.max(0.0) * s.v_norm.max(0.0);
+                    let beta = if s.beta.is_finite() {
+                        s.beta.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let v_norm = if s.v_norm.is_finite() {
+                        s.v_norm.max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let base = beta * v_norm;
                     let weighted = match self.decay_weighting {
                         DecayWeighting::PureWriteNorm => base,
                         DecayWeighting::ForgettingBoost { lambda } => {
-                            let forget = (-s.log_decay_g).max(0.0);
+                            let forget = if s.log_decay_g.is_finite() {
+                                (-s.log_decay_g).max(0.0)
+                            } else {
+                                0.0
+                            };
                             base * (1.0 + lambda * forget)
                         }
                     };
-                    sum += weighted;
+                    if weighted.is_finite() {
+                        sum += weighted;
+                    }
                 }
             }
-            scores.push(sum * inv_count);
+            let score = sum * inv_count;
+            scores.push(if score.is_finite() {
+                score
+            } else {
+                f32::NEG_INFINITY
+            });
         }
         Ok(scores)
     }

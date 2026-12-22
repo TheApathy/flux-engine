@@ -143,7 +143,7 @@ impl TiledAttention {
     /// Reset (m, l, o) for `num_seqs` sequences. Call once at the start of
     /// each decode step before the first `step_tile`.
     pub fn begin_step(&self, ctx: &CudaCtx, num_seqs: usize) -> Result<()> {
-        self.begin_step_on_stream(ctx.stream, num_seqs)
+        self.begin_step_on_stream(ctx.stream(), num_seqs)
     }
 
     pub fn begin_step_on_stream(&self, stream: u64, num_seqs: usize) -> Result<()> {
@@ -160,15 +160,15 @@ impl TiledAttention {
         // stay within `m_state`, `l_state`, and `o_state` allocations (each 4 bytes/elem),
         // and `stream` is `0` or a live `CUstream` in the active CUDA context.
         unsafe {
-            let s = cuMemsetD32Async(self.m_state.ptr, NEG_INF_F32_BITS, n_q, stream);
+            let s = cuMemsetD32Async(self.m_state.ptr(), NEG_INF_F32_BITS, n_q, stream);
             if s != 0 {
                 bail!("cuMemsetD32Async m_state failed: {s}");
             }
-            let s = cuMemsetD32Async(self.l_state.ptr, 0, n_q, stream);
+            let s = cuMemsetD32Async(self.l_state.ptr(), 0, n_q, stream);
             if s != 0 {
                 bail!("cuMemsetD32Async l_state failed: {s}");
             }
-            let s = cuMemsetD32Async(self.o_state.ptr, 0, n_o, stream);
+            let s = cuMemsetD32Async(self.o_state.ptr(), 0, n_o, stream);
             if s != 0 {
                 bail!("cuMemsetD32Async o_state failed: {s}");
             }
@@ -214,7 +214,7 @@ impl TiledAttention {
         last_block_valid_slots: i32,
     ) -> Result<()> {
         self.step_tile_on_stream(
-            ctx.stream,
+            ctx.stream(),
             q,
             k_pool,
             v_pool,
@@ -261,9 +261,9 @@ impl TiledAttention {
         let mut v_v = v_pool;
         let mut tb = tile_blocks;
         let mut tc = tile_block_counts;
-        let mut m_v = self.m_state.ptr;
-        let mut l_v = self.l_state.ptr;
-        let mut o_v = self.o_state.ptr;
+        let mut m_v = self.m_state.ptr();
+        let mut l_v = self.l_state.ptr();
+        let mut o_v = self.o_state.ptr();
         let mut nq = self.dims.num_q_heads as i32;
         let mut nk = self.dims.num_kv_heads as i32;
         let mut hd = self.dims.head_dim as i32;
@@ -312,7 +312,7 @@ impl TiledAttention {
 
     /// Divide o_state by l_state and store as BF16 in `output`.
     pub fn finalize(&self, ctx: &CudaCtx, output: u64, num_seqs: usize) -> Result<()> {
-        self.finalize_on_stream(ctx.stream, output, num_seqs)
+        self.finalize_on_stream(ctx.stream(), output, num_seqs)
     }
 
     pub fn finalize_on_stream(&self, stream: u64, output: u64, num_seqs: usize) -> Result<()> {
@@ -327,8 +327,8 @@ impl TiledAttention {
             return Ok(());
         }
         let block_x = (self.dims.head_dim as u32).next_multiple_of(32);
-        let mut l_v = self.l_state.ptr;
-        let mut o_v = self.o_state.ptr;
+        let mut l_v = self.l_state.ptr();
+        let mut o_v = self.o_state.ptr();
         let mut out_v = output;
         let mut nq = self.dims.num_q_heads as i32;
         let mut hd = self.dims.head_dim as i32;

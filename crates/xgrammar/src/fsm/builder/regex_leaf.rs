@@ -186,7 +186,7 @@ fn build_class_leaf(result: &mut FsmWithStartEnd, bytes: &[u8]) {
     // optionally negated.
     let mut has_edge = [false; 0x100];
     for edge in result.fsm().edges(0) {
-        for c in edge.min..=edge.max {
+        for c in i32::from(edge.min)..=edge.max {
             has_edge[c as usize] = true;
         }
     }

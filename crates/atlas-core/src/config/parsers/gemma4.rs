@@ -29,6 +29,11 @@ pub(crate) fn parse_gemma4_params(raw: &serde_json::Value) -> Result<ModelConfig
 
     let hidden_size = get_usize("hidden_size");
     let num_hidden_layers = get_usize("num_hidden_layers");
+    anyhow::ensure!(
+        (1..=super::super::MAX_HIDDEN_LAYERS).contains(&num_hidden_layers),
+        "gemma4 num_hidden_layers ({num_hidden_layers}) out of valid range 1..={}",
+        super::super::MAX_HIDDEN_LAYERS
+    );
     let num_attention_heads = get_usize("num_attention_heads");
     let num_key_value_heads = get_usize("num_key_value_heads");
     let head_dim = get_usize("head_dim"); // Explicit, NOT hidden_size / num_attention_heads
@@ -141,14 +146,54 @@ pub(crate) fn parse_gemma4_params(raw: &serde_json::Value) -> Result<ModelConfig
     config.layer_types = layer_types;
     // Sliding-window size for hybrid attention. Gemma-4 config.json has
     // `sliding_window: 1024`. Only sliding layers use it; full layers ignore.
-    config.sliding_window = tc
-        .get("sliding_window")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(0) as u32;
+    config.sliding_window = match tc.get("sliding_window") {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let sw = v
+                .as_u64()
+                .context("gemma4 sliding_window must be a non-negative integer")?;
+            u32::try_from(sw).context("gemma4 sliding_window exceeds u32::MAX")?
+        }
+    };
     config.max_position_embeddings = max_position_embeddings;
     config.rope_theta = rope_theta;
     config.rms_norm_eps = rms_norm_eps;
     config.tie_word_embeddings = tie_word_embeddings;
+    // Parse eos_token_id (scalar or array) and bos_token_id from text_config / top-level raw,
+    // defaulting to 0 rather than inheriting Qwen3-Next's 151645 / 151643.
+    config.eos_token_id = match tc.get("eos_token_id").or_else(|| raw.get("eos_token_id")) {
+        None | Some(Value::Null) => 0,
+        Some(Value::Number(n)) => {
+            let id = n
+                .as_u64()
+                .context("gemma4 eos_token_id must be a non-negative integer")?;
+            u32::try_from(id).context("gemma4 eos_token_id exceeds u32::MAX")?
+        }
+        Some(Value::Array(arr)) => {
+            let mut first = 0u32;
+            for (idx, elem) in arr.iter().enumerate() {
+                let id = elem.as_u64().with_context(|| {
+                    format!("gemma4 eos_token_id[{idx}] must be a non-negative integer")
+                })?;
+                let id = u32::try_from(id)
+                    .with_context(|| format!("gemma4 eos_token_id[{idx}] exceeds u32::MAX"))?;
+                if idx == 0 {
+                    first = id;
+                }
+            }
+            first
+        }
+        Some(other) => anyhow::bail!("gemma4 eos_token_id must be integer or array, got {other}"),
+    };
+    config.bos_token_id = match tc.get("bos_token_id").or_else(|| raw.get("bos_token_id")) {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let id = v
+                .as_u64()
+                .context("gemma4 bos_token_id must be a non-negative integer")?;
+            u32::try_from(id).context("gemma4 bos_token_id exceeds u32::MAX")?
+        }
+    };
     config.model_type = "gemma4".to_string();
     config.attn_gated = false;
     config.nested_config = true;
@@ -177,6 +222,8 @@ pub(crate) fn parse_gemma4_params(raw: &serde_json::Value) -> Result<ModelConfig
     // creative diversity collapse for NVFP4 Gemma-4 at BF16 precision).
     if let Ok(v) = std::env::var("ATLAS_SOFTCAP_OVERRIDE")
         && let Ok(cap) = v.parse::<f32>()
+        && cap.is_finite()
+        && cap >= 0.0
     {
         config.final_logit_softcapping = cap;
     }
@@ -254,5 +301,72 @@ mod tests {
             }
         });
         assert!(parse_gemma4_params(&raw).is_err());
+    }
+
+    #[test]
+    fn gemma4_parses_eos_bos_and_rejects_huge_layers_or_sliding_window() {
+        let with_ids = serde_json::json!({
+            "model_type": "gemma4",
+            "bos_token_id": 2,
+            "eos_token_id": [1, 106],
+            "text_config": {
+                "hidden_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "intermediate_size": 512,
+                "vocab_size": 1000
+            }
+        });
+        let cfg = parse_gemma4_params(&with_ids).expect("parse gemma4 with ids");
+        assert_eq!(cfg.bos_token_id, 2);
+        assert_eq!(cfg.eos_token_id, 1);
+
+        // Omitted eos/bos must default to 0, NOT Qwen3's 151645 / 151643.
+        let omitted = serde_json::json!({
+            "model_type": "gemma4",
+            "text_config": {
+                "hidden_size": 256,
+                "num_hidden_layers": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "intermediate_size": 512,
+                "vocab_size": 1000
+            }
+        });
+        let cfg_default = parse_gemma4_params(&omitted).expect("parse gemma4 default ids");
+        assert_eq!(cfg_default.eos_token_id, 0);
+        assert_eq!(cfg_default.bos_token_id, 0);
+
+        // Huge num_hidden_layers must be rejected without OOM.
+        let huge = serde_json::json!({
+            "model_type": "gemma4",
+            "text_config": {
+                "hidden_size": 256,
+                "num_hidden_layers": u64::MAX,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 1000
+            }
+        });
+        assert!(parse_gemma4_params(&huge).is_err());
+
+        // sliding_window > u32::MAX must fail rather than truncating.
+        let bad_sw = serde_json::json!({
+            "model_type": "gemma4",
+            "text_config": {
+                "hidden_size": 256,
+                "num_hidden_layers": 1,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": 1000,
+                "sliding_window": (u32::MAX as u64) + 1
+            }
+        });
+        assert!(parse_gemma4_params(&bad_sw).is_err());
     }
 }

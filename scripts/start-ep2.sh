@@ -65,14 +65,15 @@ echo "Cleaning up old containers..."
 "$DOCKER_BIN" rm -f flux-ep0 2>/dev/null || true
 ssh "$WORKER_IP" "$(quote_cmd "$DOCKER_BIN" rm -f flux-ep1) 2>/dev/null || true"
 
-# Optional dev binary mount (overrides container's /usr/local/bin/spark)
+# Optional dev binary mount (overrides container's /opt/flux/bin/flux-server-real,
+# which `/usr/local/bin/spark` also symlinks to)
 DEV_MOUNT=()
 DEV_MOUNT_WORKER=()
 if [[ -n "$DEV_BINARY" ]]; then
   [[ -f "$DEV_BINARY" ]] || { echo "ERROR: DEV_BINARY not found: $DEV_BINARY" >&2; exit 1; }
-  DEV_MOUNT=(-v "${DEV_BINARY}:/usr/local/bin/spark:ro")
+  DEV_MOUNT=(-v "${DEV_BINARY}:/opt/flux/bin/flux-server-real:ro")
   scp "$DEV_BINARY" "${WORKER_IP}:/tmp/spark-dev"
-  DEV_MOUNT_WORKER=(-v "/tmp/spark-dev:/usr/local/bin/spark:ro")
+  DEV_MOUNT_WORKER=(-v "/tmp/spark-dev:/opt/flux/bin/flux-server-real:ro")
   echo "Using dev binary: $DEV_BINARY"
 fi
 
@@ -122,17 +123,21 @@ if [[ -n "$EXTRA_SERVE_ARGS" ]]; then
 fi
 
 # Start rank 0 (head) — HTTP server + scheduler
+# Invoke `/opt/flux/bin/flux-server-real` directly (bypassing `flux-autodetect`)
+# so raw `spark serve` flags and HuggingFace cache mounts are passed verbatim.
 echo "Starting rank 0 on $HEAD_IP..."
 "$DOCKER_BIN" run -d \
   --name flux-ep0 \
+  --entrypoint /opt/flux/bin/flux-server-real \
   --gpus all \
   --ipc=host \
   --network host \
   "${RDMA_FLAGS[@]}" \
   "${NCCL_ENV[@]}" \
   -e RUST_LOG=info \
+  -e HF_HOME=/cache/huggingface \
   "${DEV_MOUNT[@]}" \
-  -v "${HF_CACHE_DIR}:/root/.cache/huggingface" \
+  -v "${HF_CACHE_DIR}:/cache/huggingface" \
   "$IMAGE" serve "$MODEL" \
     --rank 0 \
     --world-size 2 \
@@ -142,7 +147,7 @@ echo "Starting rank 0 on $HEAD_IP..."
     --max-batch-size 1 \
     --gpu-memory-utilization "$GPU_MEM_UTIL" \
     --kv-cache-dtype nvfp4 \
-    --enable-prefix-caching \
+    --enable-prefix-caching=true \
     "${SPEC_FLAGS[@]}" \
     "${EXTRA_ARGS[@]}"
 
@@ -151,14 +156,16 @@ REMOTE_HF_CACHE="${REMOTE_HF_CACHE:-$HF_CACHE_DIR}"
 REMOTE_CMD=(
   "$DOCKER_BIN" run -d
   --name flux-ep1
+  --entrypoint /opt/flux/bin/flux-server-real
   --gpus all
   --ipc=host
   --network host
   "${RDMA_FLAGS[@]}"
   "${NCCL_ENV[@]}"
   -e RUST_LOG=info
+  -e HF_HOME=/cache/huggingface
   "${DEV_MOUNT_WORKER[@]}"
-  -v "${REMOTE_HF_CACHE}:/root/.cache/huggingface"
+  -v "${REMOTE_HF_CACHE}:/cache/huggingface"
   "$IMAGE" serve "$MODEL"
     --rank 1
     --world-size 2
@@ -168,7 +175,7 @@ REMOTE_CMD=(
     --max-batch-size 1
     --gpu-memory-utilization "$GPU_MEM_UTIL"
     --kv-cache-dtype nvfp4
-    --enable-prefix-caching
+    --enable-prefix-caching=true
     "${SPEC_FLAGS[@]}"
     "${EXTRA_ARGS[@]}"
 )

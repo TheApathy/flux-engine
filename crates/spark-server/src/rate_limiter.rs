@@ -50,13 +50,25 @@ impl RateLimitConfig {
         Self {
             rpm,
             tpm,
-            burst_rpm: burst_rpm.max(1),
-            burst_tpm: burst_tpm.max(1),
+            burst_rpm: if rpm > 0 { burst_rpm.max(1) } else { 0 },
+            burst_tpm: if tpm > 0 { burst_tpm.max(1) } else { 0 },
         }
     }
 
     pub fn is_enabled(&self) -> bool {
         self.rpm > 0 || self.tpm > 0
+    }
+
+    /// Effective request burst when RPM limiting is enabled, or `None` when disabled (`rpm == 0`).
+    #[must_use]
+    pub fn effective_burst_rpm(&self) -> Option<u64> {
+        (self.rpm > 0).then(|| self.burst_rpm.max(1))
+    }
+
+    /// Effective token burst when TPM limiting is enabled, or `None` when disabled (`tpm == 0`).
+    #[must_use]
+    pub fn effective_burst_tpm(&self) -> Option<u64> {
+        (self.tpm > 0).then(|| self.burst_tpm.max(1))
     }
 }
 
@@ -69,12 +81,36 @@ fn read_env_u64(key: &str, default: u64) -> u64 {
 
 /// Snapshot of a bucket's remaining budget — used to populate the
 /// `x-ratelimit-*-remaining` / `-reset` response headers.
-#[derive(Clone, Copy, Debug)]
+///
+/// Fields are `None` when the corresponding dimension (`rpm == 0` or
+/// `tpm == 0`) is disabled so callers omit headers rather than advertising a
+/// bogus `limit: 1`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BucketSnapshot {
-    pub limit: u64,
-    pub remaining: u64,
+    pub limit: Option<u64>,
+    pub remaining: Option<u64>,
     /// Seconds until this bucket fully refills.
-    pub reset_secs: u64,
+    pub reset_secs: Option<u64>,
+}
+
+impl BucketSnapshot {
+    #[must_use]
+    pub const fn disabled() -> Self {
+        Self {
+            limit: None,
+            remaining: None,
+            reset_secs: None,
+        }
+    }
+
+    #[must_use]
+    pub const fn enabled(limit: u64, remaining: u64, reset_secs: u64) -> Self {
+        Self {
+            limit: Some(limit),
+            remaining: Some(remaining),
+            reset_secs: Some(reset_secs),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -82,6 +118,9 @@ pub struct RateDecision {
     pub allowed: bool,
     pub requests: BucketSnapshot,
     pub tokens: BucketSnapshot,
+    /// Actual upfront TPM reservation debited when `allowed` (clamped to
+    /// `burst_tpm`, or `0` when denied / TPM disabled).
+    pub reserved_tokens: u64,
     /// Seconds client should wait before retrying (Retry-After header).
     /// Zero when `allowed`.
     pub retry_after_secs: u64,
@@ -128,8 +167,18 @@ impl RequestContext {
     }
 }
 
+/// Maximum debt multiplier relative to `burst_tpm` when reconciling token
+/// overages (e.g. `n = 128` multi-choice blocking requests or clamped
+/// reservations when `burst_tpm < max_seq_len`).
+const MAX_DEBT_BURST_MULTIPLIER: f64 = 128.0;
+/// Minimum debt window floor in seconds of TPM refill so overages cannot
+/// trivially evade rate limits on small bursts while staying finite.
+const MAX_DEBT_WINDOW_SECS: f64 = 3600.0;
+
 struct Bucket {
-    /// Tokens/requests currently available. f64 for fractional refill.
+    /// Tokens/requests currently available. `f64` for fractional refill.
+    /// May become temporarily negative (bounded debt) when actual token
+    /// consumption exceeds the upfront reservation.
     available: f64,
     /// Last refill tick.
     last_refill: Instant,
@@ -143,9 +192,7 @@ impl Bucket {
         }
     }
 
-    /// Refill based on `rate_per_sec`, then try to debit `cost`. Returns
-    /// true if the debit succeeded. Caps at `burst`.
-    fn try_consume(&mut self, cost: f64, rate_per_sec: f64, burst: f64, now: Instant) -> bool {
+    fn refill(&mut self, rate_per_sec: f64, burst: f64, now: Instant) {
         let dt = now
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
@@ -153,6 +200,12 @@ impl Bucket {
             self.available = (self.available + dt * rate_per_sec).min(burst);
             self.last_refill = now;
         }
+    }
+
+    /// Refill based on `rate_per_sec`, then try to debit `cost`. Returns
+    /// true if the debit succeeded. Caps at `burst`.
+    fn try_consume(&mut self, cost: f64, rate_per_sec: f64, burst: f64, now: Instant) -> bool {
+        self.refill(rate_per_sec, burst, now);
         if self.available >= cost {
             self.available -= cost;
             true
@@ -176,10 +229,18 @@ impl Bucket {
         (available, reset)
     }
 
-    /// Add tokens back (used when a streaming request admits with a
-    /// reservation and actual consumption was lower).
+    /// Add tokens back (used when a request admits with a reservation and
+    /// actual consumption was lower).
     fn refund(&mut self, amount: f64, burst: f64) {
         self.available = (self.available + amount).min(burst);
+    }
+
+    /// Debit excess tokens consumed beyond the upfront reservation (`actual > reserved`),
+    /// allowing bounded negative debt so subsequent requests wait until the overage refills.
+    fn debit_overage(&mut self, amount: f64, rate_per_sec: f64, burst: f64, now: Instant) {
+        self.refill(rate_per_sec, burst, now);
+        let max_debt = (burst * MAX_DEBT_BURST_MULTIPLIER).max(rate_per_sec * MAX_DEBT_WINDOW_SECS);
+        self.available = (self.available - amount).max(-max_debt);
     }
 }
 
@@ -261,11 +322,24 @@ impl RateLimiter {
         self.cfg
     }
 
+    /// Clamp an upfront pessimistic token reservation to the configured TPM
+    /// burst ceiling so realistic budgets (`0 < burst_tpm < max_seq_len`) remain
+    /// admissible instead of permanently returning HTTP 429. Actual consumption
+    /// above the clamped reservation is reconciled on completion via
+    /// [`Self::settle_tokens`] / [`Self::debit_overage`].
+    #[must_use]
+    pub fn clamp_reservation(&self, estimated_tokens: u64) -> u64 {
+        self.cfg
+            .effective_burst_tpm()
+            .map_or(0, |burst_tpm| estimated_tokens.min(burst_tpm))
+    }
+
     /// Admission check for a new request. `estimated_tokens` is the
     /// caller's best guess at how many tokens this call will burn
-    /// (prompt + max completion). Streaming callers pass their worst-case
-    /// so the reservation is conservative; on completion they call
-    /// `refund_tokens` with the true-up.
+    /// (prompt + max completion), clamped to `burst_tpm` when TPM is enabled
+    /// so `0 < burst_tpm < max_seq_len` cannot cause a permanent 429 lockout.
+    /// On completion, callers call [`Self::settle_request`] (or
+    /// [`Self::refund_tokens`] / [`Self::debit_overage`]) with the true-up.
     pub fn admit(&self, key: &str, estimated_tokens: u64) -> RateDecision {
         let now = Instant::now();
         self.scrub_if_due(now);
@@ -273,29 +347,44 @@ impl RateLimiter {
         let rpm = self.cfg.rpm;
         let tpm = self.cfg.tpm;
 
-        // When disabled, return effectively-unlimited snapshots.
+        // When disabled, omit rate-limit headers (middleware passes through).
         if !self.cfg.is_enabled() {
             return RateDecision {
                 allowed: true,
-                requests: BucketSnapshot {
-                    limit: 1_000_000,
-                    remaining: 999_999,
-                    reset_secs: 0,
-                },
-                tokens: BucketSnapshot {
-                    limit: 1_000_000_000,
-                    remaining: 999_999_999,
-                    reset_secs: 0,
-                },
+                requests: BucketSnapshot::disabled(),
+                tokens: BucketSnapshot::disabled(),
+                reserved_tokens: 0,
                 retry_after_secs: 0,
                 denied_by: None,
             };
         }
 
+        let eff_burst_rpm = self.cfg.effective_burst_rpm();
+        let eff_burst_tpm = self.cfg.effective_burst_tpm();
         let req_rate = rpm as f64 / 60.0;
         let tok_rate = tpm as f64 / 60.0;
-        let req_burst = self.cfg.burst_rpm as f64;
-        let tok_burst = self.cfg.burst_tpm as f64;
+        let req_burst = eff_burst_rpm.unwrap_or(0) as f64;
+        let tok_burst = eff_burst_tpm.unwrap_or(0) as f64;
+        let reserved = self.clamp_reservation(estimated_tokens);
+
+        let snapshot_req = |bucket: &Bucket| -> BucketSnapshot {
+            match eff_burst_rpm {
+                Some(limit) => {
+                    let (avail, reset) = bucket.snapshot(req_rate, req_burst, now);
+                    BucketSnapshot::enabled(limit, avail.max(0.0) as u64, reset)
+                }
+                None => BucketSnapshot::disabled(),
+            }
+        };
+        let snapshot_tok = |bucket: &Bucket| -> BucketSnapshot {
+            match eff_burst_tpm {
+                Some(limit) => {
+                    let (avail, reset) = bucket.snapshot(tok_rate, tok_burst, now);
+                    BucketSnapshot::enabled(limit, avail.max(0.0) as u64, reset)
+                }
+                None => BucketSnapshot::disabled(),
+            }
+        };
 
         let mut map = self.inner.lock();
         // DoS guard: if the map has grown past MAX_KEYS without natural
@@ -313,115 +402,140 @@ impl RateLimiter {
             if map.len() >= self.max_keys {
                 return RateDecision {
                     allowed: false,
-                    requests: BucketSnapshot {
-                        limit: self.cfg.burst_rpm,
-                        remaining: 0,
-                        reset_secs: 60,
-                    },
-                    tokens: BucketSnapshot {
-                        limit: self.cfg.burst_tpm,
-                        remaining: 0,
-                        reset_secs: 60,
-                    },
+                    requests: eff_burst_rpm.map_or_else(BucketSnapshot::disabled, |limit| {
+                        BucketSnapshot::enabled(limit, 0, 60)
+                    }),
+                    tokens: eff_burst_tpm.map_or_else(BucketSnapshot::disabled, |limit| {
+                        BucketSnapshot::enabled(limit, 0, 60)
+                    }),
+                    reserved_tokens: 0,
                     retry_after_secs: 60,
-                    denied_by: Some(DenialReason::Requests),
+                    denied_by: Some(if rpm > 0 {
+                        DenialReason::Requests
+                    } else {
+                        DenialReason::Tokens
+                    }),
                 };
             }
         }
         let state = map.entry(key.to_string()).or_insert_with(|| KeyState {
-            requests: Bucket::new(self.cfg.burst_rpm),
-            tokens: Bucket::new(self.cfg.burst_tpm),
+            requests: Bucket::new(eff_burst_rpm.unwrap_or(0)),
+            tokens: Bucket::new(eff_burst_tpm.unwrap_or(0)),
         });
 
         // Request bucket.
-        let req_allowed = if rpm > 0 {
+        let req_allowed = if eff_burst_rpm.is_some() {
             state.requests.try_consume(1.0, req_rate, req_burst, now)
         } else {
             true
         };
         if !req_allowed {
-            let (req_avail, req_reset) = state.requests.snapshot(req_rate, req_burst, now);
-            let (tok_avail, tok_reset) = state.tokens.snapshot(tok_rate, tok_burst, now);
+            let req_snap = snapshot_req(&state.requests);
+            let tok_snap = snapshot_tok(&state.tokens);
+            let retry_after = req_snap.reset_secs.unwrap_or(1).max(1);
             return RateDecision {
                 allowed: false,
-                requests: BucketSnapshot {
-                    limit: self.cfg.burst_rpm,
-                    remaining: req_avail.max(0.0) as u64,
-                    reset_secs: req_reset,
-                },
-                tokens: BucketSnapshot {
-                    limit: self.cfg.burst_tpm,
-                    remaining: tok_avail.max(0.0) as u64,
-                    reset_secs: tok_reset,
-                },
-                retry_after_secs: req_reset.max(1),
+                requests: req_snap,
+                tokens: tok_snap,
+                reserved_tokens: 0,
+                retry_after_secs: retry_after,
                 denied_by: Some(DenialReason::Requests),
             };
         }
 
         // Token bucket. Zero-cost debit when TPM is disabled.
-        let tok_allowed = if tpm > 0 {
+        let tok_allowed = if eff_burst_tpm.is_some() {
             state
                 .tokens
-                .try_consume(estimated_tokens as f64, tok_rate, tok_burst, now)
+                .try_consume(reserved as f64, tok_rate, tok_burst, now)
         } else {
             true
         };
         if !tok_allowed {
             // Refund the request we just consumed — we're going to deny.
-            if rpm > 0 {
+            if eff_burst_rpm.is_some() {
                 state.requests.refund(1.0, req_burst);
             }
-            let (req_avail, req_reset) = state.requests.snapshot(req_rate, req_burst, now);
-            let (tok_avail, tok_reset) = state.tokens.snapshot(tok_rate, tok_burst, now);
+            let req_snap = snapshot_req(&state.requests);
+            let tok_snap = snapshot_tok(&state.tokens);
+            let retry_after = tok_snap.reset_secs.unwrap_or(1).max(1);
             return RateDecision {
                 allowed: false,
-                requests: BucketSnapshot {
-                    limit: self.cfg.burst_rpm,
-                    remaining: req_avail.max(0.0) as u64,
-                    reset_secs: req_reset,
-                },
-                tokens: BucketSnapshot {
-                    limit: self.cfg.burst_tpm,
-                    remaining: tok_avail.max(0.0) as u64,
-                    reset_secs: tok_reset,
-                },
-                retry_after_secs: tok_reset.max(1),
+                requests: req_snap,
+                tokens: tok_snap,
+                reserved_tokens: 0,
+                retry_after_secs: retry_after,
                 denied_by: Some(DenialReason::Tokens),
             };
         }
 
-        let (req_avail, req_reset) = state.requests.snapshot(req_rate, req_burst, now);
-        let (tok_avail, tok_reset) = state.tokens.snapshot(tok_rate, tok_burst, now);
+        let req_snap = snapshot_req(&state.requests);
+        let tok_snap = snapshot_tok(&state.tokens);
         RateDecision {
             allowed: true,
-            requests: BucketSnapshot {
-                limit: self.cfg.burst_rpm,
-                remaining: req_avail.max(0.0) as u64,
-                reset_secs: req_reset,
-            },
-            tokens: BucketSnapshot {
-                limit: self.cfg.burst_tpm,
-                remaining: tok_avail.max(0.0) as u64,
-                reset_secs: tok_reset,
-            },
+            requests: req_snap,
+            tokens: tok_snap,
+            reserved_tokens: reserved,
             retry_after_secs: 0,
             denied_by: None,
         }
     }
 
-    /// Called after a streaming request completes with `(reserved - actual)`
-    /// so over-estimated reservations don't burn the token bucket forever.
+    /// Called after a request completes with `(reserved - actual)` so
+    /// over-estimated reservations don't burn the token bucket forever.
     pub fn refund_tokens(&self, key: &str, amount: u64) {
-        if amount == 0 || !self.cfg.is_enabled() || self.cfg.tpm == 0 {
+        let Some(burst_tpm) = self.cfg.effective_burst_tpm() else {
+            return;
+        };
+        if amount == 0 {
             return;
         }
         let mut map = self.inner.lock();
         if let Some(state) = map.get_mut(key) {
+            state.tokens.refund(amount as f64, burst_tpm as f64);
+        }
+    }
+
+    /// Debit excess tokens consumed beyond the upfront reservation
+    /// (`actual.saturating_sub(reserved)`), e.g. for `n > 1` blocking choices or
+    /// when `burst_tpm < max_seq_len` clamped the initial reservation.
+    pub fn debit_overage(&self, key: &str, excess: u64) {
+        let Some(burst_tpm) = self.cfg.effective_burst_tpm() else {
+            return;
+        };
+        if excess == 0 {
+            return;
+        }
+        let tok_rate = self.cfg.tpm as f64 / 60.0;
+        let now = Instant::now();
+        let mut map = self.inner.lock();
+        if let Some(state) = map.get_mut(key) {
             state
                 .tokens
-                .refund(amount as f64, self.cfg.burst_tpm as f64);
+                .debit_overage(excess as f64, tok_rate, burst_tpm as f64, now);
         }
+    }
+
+    /// Reconcile an upfront token reservation against actual usage: refund
+    /// unused tokens when `actual < reserved`, or debit overage when
+    /// `actual > reserved`.
+    pub fn settle_tokens(&self, key: &str, reserved: u64, actual: u64) {
+        if actual < reserved {
+            self.refund_tokens(key, reserved - actual);
+        } else if actual > reserved {
+            self.debit_overage(key, actual - reserved);
+        }
+    }
+
+    /// Atomically claim settlement on `ctx` via [`RequestContext::mark_settled`]
+    /// and reconcile `ctx.reserved_tokens` against `actual_tokens`.
+    /// Returns `true` if this call performed settlement, `false` if already settled.
+    pub fn settle_request(&self, ctx: &RequestContext, actual_tokens: u64) -> bool {
+        if !ctx.mark_settled() {
+            return false;
+        }
+        self.settle_tokens(&ctx.identity, ctx.reserved_tokens, actual_tokens);
+        true
     }
 
     fn scrub_if_due(&self, now: Instant) {

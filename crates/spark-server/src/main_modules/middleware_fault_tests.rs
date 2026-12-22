@@ -4,16 +4,18 @@ const FAULT: &str = "scheduler thread panicked (fixture)";
 
 #[test]
 fn faulted_inference_is_refused_with_truthful_503() {
-    let (status, body) = super::fault_rejection("/v1/chat/completions", Some(FAULT))
-        .expect("faulted inference must be rejected");
-    assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"]["code"], "server_fault");
-    assert_eq!(body["error"]["type"], "server_error");
-    assert!(
-        body["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains(FAULT))
-    );
+    for path in ["/v1/chat/completions", "/decisions", "/systemone"] {
+        let (status, body) = super::fault_rejection(path, Some(FAULT))
+            .unwrap_or_else(|| panic!("faulted inference on {path} must be rejected"));
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body["error"]["code"], "server_fault");
+        assert_eq!(body["error"]["type"], "server_error");
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains(FAULT))
+        );
+    }
 }
 
 #[test]
@@ -82,6 +84,19 @@ fn scoped_auth_accepts_bearer_and_x_api_key_and_rejects_insufficient_scope() {
     assert!(
         super::evaluate_auth(&cfg, &Method::PATCH, "/v1/flux/settings", &legacy_headers).is_ok()
     );
+
+    // Top-level /decisions and /systemone aliases require Inference scope at the middleware layer.
+    for path in ["/decisions", "/systemone"] {
+        let (status, _) = super::evaluate_auth(&cfg, &Method::POST, path, &empty).unwrap_err();
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} missing key");
+        let (status, _) =
+            super::evaluate_auth(&cfg, &Method::POST, path, &read_headers).unwrap_err();
+        assert_eq!(status, StatusCode::FORBIDDEN, "{path} read scope rejected");
+        assert!(
+            super::evaluate_auth(&cfg, &Method::POST, path, &inf_headers).is_ok(),
+            "{path} inference scope allowed"
+        );
+    }
 }
 
 #[test]
@@ -134,6 +149,25 @@ fn observability_headers_preserve_real_rate_limit_headers_and_fill_fallbacks() {
         hdr(&fallback, "x-ratelimit-remaining-tokens"),
         Some("999999999")
     );
+
+    // When only RPM is enabled (TPM disabled), token rate-limit headers must be omitted (never "1").
+    let rpm_only =
+        crate::rate_limiter::RateLimiter::with_config(crate::rate_limiter::RateLimitConfig {
+            rpm: 60,
+            tpm: 0,
+            burst_rpm: 60,
+            burst_tpm: 0,
+        });
+    let decision = rpm_only.admit("tenant", 131_072);
+    assert!(decision.allowed);
+    let mut partial = HeaderMap::new();
+    super::apply_rate_headers(&mut partial, &decision);
+    super::apply_observability_headers(&mut partial, None, 5);
+    assert_eq!(hdr(&partial, "x-ratelimit-limit-requests"), Some("60"));
+    assert_eq!(hdr(&partial, "x-ratelimit-remaining-requests"), Some("59"));
+    assert_eq!(hdr(&partial, "x-ratelimit-limit-tokens"), None);
+    assert_eq!(hdr(&partial, "x-ratelimit-remaining-tokens"), None);
+    assert_eq!(hdr(&partial, "x-ratelimit-reset-tokens"), None);
 }
 
 #[test]

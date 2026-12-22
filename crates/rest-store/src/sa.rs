@@ -131,10 +131,12 @@ pub fn build_suffix_array(tokens: &[u32]) -> Vec<u32> {
 /// `pat`, which is what makes [`prefix_range`] a half-open range over
 /// exactly the suffixes having `pat` as a prefix.
 fn cmp_prefix(tokens: &[u32], start: usize, pat: &[u32]) -> Ordering {
-    let available = tokens.len() - start;
-    let m = pat.len().min(available);
-    match tokens[start..start + m].cmp(&pat[..m]) {
-        Ordering::Equal if available < pat.len() => Ordering::Less,
+    let Some(tail) = tokens.get(start..) else {
+        return Ordering::Less;
+    };
+    let m = pat.len().min(tail.len());
+    match tail[..m].cmp(&pat[..m]) {
+        Ordering::Equal if tail.len() < pat.len() => Ordering::Less,
         other => other,
     }
 }
@@ -297,5 +299,11 @@ mod tests {
                 assert_eq!(got, expect, "tokens={tokens:?} pat={pat:?}");
             }
         }
+    }
+
+    #[test]
+    fn prefix_range_handles_corrupt_out_of_bounds_sa_without_panicking() {
+        assert!(prefix_range(&[42], &[2], &[42]).is_empty());
+        assert!(prefix_range(&[1, 2, 3], &[u32::MAX, 100], &[1]).is_empty());
     }
 }

@@ -175,7 +175,7 @@ impl ExpertHeatTracker {
     pub fn ranked(&self, layer: Option<usize>) -> Vec<(ExpertKey, f64)> {
         let (nl, ne) = (self.nl, self.ne);
         let mut r: Vec<_> = layer
-            .map_or(0..nl, |l| l..(l + 1).min(nl))
+            .map_or(0..nl, |l| l.min(nl)..l.saturating_add(1).min(nl))
             .flat_map(|l| (0..ne).map(move |e| (ExpertKey(l, e), self.heat(ExpertKey(l, e)))))
             .collect();
         r.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -293,7 +293,8 @@ impl SpeculativePrefetchPlanner {
             let f = |&i: &usize| match self.slots[i] {
                 PromotionSlot::Empty => p == 0,
                 PromotionSlot::Ready(k) => (p == 1 && k.0 < cur) || p == 2,
-                PromotionSlot::InFlight(k, _) => p == 1 && k.0 < cur,
+                // Never evict an InFlight slot before confirmed DMA completion.
+                PromotionSlot::InFlight(_, _) => false,
             };
             if let Some(i) = (0..n).map(|o| (self.cursor + o) % n).find(f) {
                 self.cursor = (i + 1) % n;
@@ -383,10 +384,12 @@ impl DualPrecisionMoeResidency {
         routes: &[(usize, &[usize])],
     ) -> Vec<PrefetchCommand> {
         let (nl, ne, t) = (self.plan.num_layers, self.plan.num_experts, &self.tiers);
-        let is_hot = |k: ExpertKey| {
-            k.0 < nl && k.1 < ne && t[k.0 * ne + k.1] == ExpertResidencyTier::HotFullPrecision
+        // Treat out-of-bounds `(layer, expert)` keys as skipped so invalid lookahead
+        // indices never emit OOB H2D prefetch commands.
+        let is_hot_or_oob = |k: ExpertKey| {
+            k.0 >= nl || k.1 >= ne || t[k.0 * ne + k.1] == ExpertResidencyTier::HotFullPrecision
         };
-        self.prefetch.schedule_lookahead(cur, routes, is_hot)
+        self.prefetch.schedule_lookahead(cur, routes, is_hot_or_oob)
     }
     /// Resolves the weight source for `k` with guaranteed zero stalls.
     /// # Errors: returns [`DualResidencyError::OutOfRange`] if `k` is out of bounds.
@@ -447,10 +450,19 @@ mod tests {
         assert_eq!((s.hot_hits, s.promoted_hits, s.stall_events), (1, 1, 0));
         assert_eq!((s.dma_pending_fallbacks, s.miss_fallbacks), (1, 1));
         assert!(res.resolve_expert(ExpertKey(99, 0)).is_err());
-        assert_eq!(
-            res.schedule_lookahead_prefetch(3, &[(4, &[11, 12])]).len(),
-            2
+        // Out-of-bounds `(layer, expert)` routes must be ignored rather than emitting OOB prefetches.
+        assert!(
+            res.schedule_lookahead_prefetch(3, &[(4, &[999]), (99, &[0])])
+                .is_empty()
         );
+        // Slot 1 is still InFlight for (2, 9); only the Ready slot 0 may be acquired until DMA completes.
+        let before_dma = res.schedule_lookahead_prefetch(3, &[(4, &[11, 12])]);
+        assert_eq!(before_dma.len(), 1);
+        assert!(res.prefetch.mark_dma_complete(cmds[1].0, cmds[1].2));
+        let after_dma = res.schedule_lookahead_prefetch(3, &[(4, &[12])]);
+        assert_eq!(after_dma.len(), 1);
+        // ranked(Some(usize::MAX)) must not panic/overflow on l + 1.
+        assert!(res.heat.ranked(Some(usize::MAX)).is_empty());
         (0..60).for_each(|_| res.heat.record_routing(0, &[8, 9]).unwrap());
         res.rebalance_tiers(RebalancePolicy::GlobalHeat);
         assert_eq!(res.tier(ExpertKey(0, 8)), Some(HotFullPrecision));

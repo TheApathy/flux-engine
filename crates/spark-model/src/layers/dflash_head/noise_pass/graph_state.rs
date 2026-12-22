@@ -23,7 +23,9 @@ use super::policy::{
 pub const DFLASH_NOISE_GRAPH_SELECTOR: &str = "ATLAS_DFLASH_NOISE_GRAPH";
 
 pub(in super::super) const MAX_CACHED_NOISE_GRAPHS: usize = 32;
-pub(in super::super) const NOISE_META_PINNED_SLOTS: usize = 4;
+/// Ring capacity `>= max_denoise_steps` (8) with headroom for overlapping async launches
+/// so multi-pass DeepLoop never wraps into an in-flight async H2D pinned staging slot.
+pub(in super::super) const NOISE_META_PINNED_SLOTS: usize = 16;
 pub(in super::super) const GUMBEL_META_C1_SLOT_BYTES: usize = 40;
 pub(in super::super) const GUMBEL_META_SEED_OFF: usize = 0;
 pub(in super::super) const GUMBEL_META_STEP0_OFF: usize = 8;

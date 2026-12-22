@@ -22,7 +22,8 @@
                     enum:{{ format_argument(value['enum']) }}
                 {%- endif -%}
             {%- elif value['type'] | upper == 'OBJECT' -%}
-                ,properties:{
+                {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                properties:{
                 {%- if value['properties'] is defined and value['properties'] is mapping -%}
                     {{- format_parameters(value['properties'], value['required'] | default([])) -}}
                 {%- elif value is mapping -%}
@@ -39,7 +40,8 @@
                 {%- endif -%}
             {%- elif value['type'] | upper == 'ARRAY' -%}
                 {%- if value['items'] is mapping and value['items'] -%}
-                    ,items:{
+                    {%- if add_comma %},{%- else -%} {%- set add_comma = true -%} {% endif -%}
+                    items:{
                     {%- set ns_items = namespace(found_first=false) -%}
                     {%- for item_key, item_value in value['items'] | dictsort -%}
                         {%- if item_value is not none -%}
@@ -82,30 +84,40 @@
     {%- set params = tool_data['function']['parameters'] -%}
     {%- if params -%}
         ,parameters:{
+        {%- set ns_p = namespace(first=true) -%}
         {%- if params['properties'] -%}
-            properties:{ {{- format_parameters(params['properties'], params['required']) -}} },
+            properties:{ {{- format_parameters(params['properties'], params['required']) -}} }
+            {%- set ns_p.first = false -%}
         {%- endif -%}
         {%- if params['required'] -%}
+            {%- if not ns_p.first %},{% endif -%}
             required:[
             {%- for item in params['required'] -%}
                 <|"|>{{- item -}}<|"|>
                 {{- ',' if not loop.last -}}
             {%- endfor -%}
-            ],
+            ]
+            {%- set ns_p.first = false -%}
         {%- endif -%}
         {%- if params['type'] -%}
-            type:<|"|>{{- params['type'] | upper -}}<|"|>}
+            {%- if not ns_p.first %},{% endif -%}
+            type:<|"|>{{- params['type'] | upper -}}<|"|>
         {%- endif -%}
+        }
     {%- endif -%}
-    {%- if 'response' in tool_data['function'] -%}
+    {%- if 'response' in tool_data['function'] and tool_data['function']['response'] is mapping -%}
         {%- set response_declaration = tool_data['function']['response'] -%}
         ,response:{
+        {%- set ns_r = namespace(first=true) -%}
         {%- if response_declaration['description'] -%}
-            description:<|"|>{{- response_declaration['description'] -}}<|"|>,
+            description:<|"|>{{- response_declaration['description'] -}}<|"|>
+            {%- set ns_r.first = false -%}
         {%- endif -%}
-        {%- if response_declaration['type'] | upper == 'OBJECT' -%}
-            type:<|"|>{{- response_declaration['type'] | upper -}}<|"|>}
+        {%- if response_declaration['type'] is defined and response_declaration['type'] -%}
+            {%- if not ns_r.first %},{% endif -%}
+            type:<|"|>{{- response_declaration['type'] | upper -}}<|"|>
         {%- endif -%}
+        }
     {%- endif -%}
     }
 {%- endmacro -%}
@@ -155,7 +167,7 @@
 {%- set loop_messages = messages -%}
 {{ bos_token }}
 {#- Handle System/Tool Definitions Block -#}
-{%- if (enable_thinking is defined and enable_thinking) or tools or messages[0]['role'] in ['system', 'developer'] -%}
+{%- if (enable_thinking is defined and enable_thinking) or tools or (messages and messages[0]['role'] in ['system', 'developer']) -%}
     {{- '<|turn>system\n' -}}
 
     {#- Inject Thinking token at the very top of the FIRST system turn -#}
@@ -164,8 +176,20 @@
         {%- set ns.prev_message_type = 'think' -%}
     {%- endif -%}
 
-    {%- if messages[0]['role'] in ['system', 'developer'] -%}
-        {{- messages[0]['content'] | trim -}}
+    {%- if messages and messages[0]['role'] in ['system', 'developer'] -%}
+        {%- if messages[0]['content'] is string -%}
+            {{- messages[0]['content'] | trim -}}
+        {%- elif messages[0]['content'] is sequence -%}
+            {%- set sys_ns = namespace(text='') -%}
+            {%- for item in messages[0]['content'] -%}
+                {%- if item is mapping and item['type'] == 'text' -%}
+                    {%- set sys_ns.text = sys_ns.text + item['text'] -%}
+                {%- elif item is string -%}
+                    {%- set sys_ns.text = sys_ns.text + item -%}
+                {%- endif -%}
+            {%- endfor -%}
+            {{- sys_ns.text | trim -}}
+        {%- endif -%}
         {%- set loop_messages = messages[1:] -%}
     {%- endif -%}
 

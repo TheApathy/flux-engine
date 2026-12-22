@@ -341,6 +341,7 @@ fn build_speculation_gate(model: &dyn Model, use_mtp: bool, mode: Option<&str>) 
 fn select_gate_arm(
     model: &dyn Model,
     active: &mut [ActiveSeq],
+    prefilling: &mut [PrefillInProgress],
     arm: ArmSpec,
 ) -> std::result::Result<(), String> {
     // `num_drafts` is read at the dispatch site, not here — this function only
@@ -367,6 +368,9 @@ fn select_gate_arm(
             for a in active.iter_mut() {
                 model.swap_proposer_state(&mut a.seq);
             }
+            for p in prefilling.iter_mut() {
+                model.swap_proposer_state(&mut p.seq);
+            }
         }
         if effective != proposer_arm {
             return Err(format!(
@@ -378,11 +382,14 @@ fn select_gate_arm(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fail_closed_deterministic_batch_tick(
     model: &dyn Model,
     new_reqs: Vec<InferenceRequest>,
     prefilling: &mut Vec<PrefillInProgress>,
     active: &mut Vec<ActiveSeq>,
+    swapped: &mut Vec<SwappedSeq>,
+    mut spill_manager: Option<&mut KvSpillManager>,
     prefill_stream: u64,
     error: &spark_model::layers::deterministic_batch::DeterministicBatchEnvError,
 ) {
@@ -413,6 +420,13 @@ fn fail_closed_deterministic_batch_tick(
             }
             send_error_to_sink(&mut p.sink, &msg);
         }
+    }
+    for mut s in swapped.drain(..) {
+        if let Some(spill) = spill_manager.as_deref_mut() {
+            let _ = spill.remove_file(s.swap_id);
+        }
+        send_error_to_sink(&mut s.sink, &msg);
+        retire_swapped_seq_tracking(s.session_hash);
     }
     for mut a in active.drain(..) {
         send_error(model, &mut a, &msg);
@@ -957,12 +971,18 @@ pub fn run(
         let det_batch = match det_batch_res {
             Ok(policy) => policy,
             Err(error) => {
-                if !new_reqs.is_empty() || !prefilling.is_empty() || !active.is_empty() {
+                if !new_reqs.is_empty()
+                    || !prefilling.is_empty()
+                    || !active.is_empty()
+                    || !swapped.is_empty()
+                {
                     fail_closed_deterministic_batch_tick(
                         &*model,
                         new_reqs,
                         &mut prefilling,
                         &mut active,
+                        &mut swapped,
+                        spill_manager.as_mut(),
                         prefill_stream,
                         &error,
                     );
@@ -1076,6 +1096,16 @@ pub fn run(
             .as_ref()
             .is_none_or(prefill_interleave::TickPlan::continue_allowed)
             && tick_plan.continue_allowed(&tick_ledger);
+        // Under `--kv-pool-tokens`, enforce active-row KV headroom BEFORE
+        // `continue_in_progress_prefills` so `mixed_forward`/`mixed_forward_batch`
+        // cannot hit KV pool exhaustion and abort peer requests.
+        if continue_prefill
+            && !prefilling.is_empty()
+            && !active.is_empty()
+            && let Some(rows) = kv_row_headroom
+        {
+            kv_headroom::finish_rows_without_kv_headroom(&*model, &mut active, rows);
+        }
         let did_mixed_step = if continue_prefill {
             continue_in_progress_prefills(
                 &*model,
@@ -1096,6 +1126,8 @@ pub fn run(
                 tool_call_end_token,
                 &reflection_suppress_ids,
                 adaptive_sampling,
+                kv_row_headroom.is_some(),
+                block_size,
                 &mut tick_ledger,
             )
         } else {
@@ -1151,7 +1183,7 @@ pub fn run(
                 continue;
             }
         }
-        if let Some(rows) = kv_row_headroom {
+        if !did_mixed_step && let Some(rows) = kv_row_headroom {
             kv_headroom::finish_rows_without_kv_headroom(&*model, &mut active, rows);
             if active.is_empty() {
                 if prefilling.is_empty() {
@@ -1209,7 +1241,8 @@ pub fn run(
             } else {
                 Vec::new().into_iter()
             };
-            let mut completed_active = Vec::with_capacity(if per_slot { rounds } else { 0 });
+            let mut completed_active: Vec<ActiveSeq> =
+                Vec::with_capacity(if per_slot { rounds } else { 0 });
             let mut completed_cache = Vec::with_capacity(if per_slot { rounds } else { 0 });
             for _ in 0..rounds {
                 if per_slot {
@@ -1561,14 +1594,27 @@ pub fn run(
                                         &e,
                                     );
                                     transition_ok = false;
-                                } else if let Err(e) = select_gate_arm(&*model, &mut active, arm) {
-                                    fail_closed_scheduler_transition(
-                                        &mut active,
-                                        &mut cache_on_finish,
-                                        "gate arm selection",
-                                        &e,
-                                    );
-                                    transition_ok = false;
+                                } else {
+                                    let prev_proposer_arm = model.proposer_arm();
+                                    let arm_res =
+                                        select_gate_arm(&*model, &mut active, &mut prefilling, arm);
+                                    if model.proposer_arm() != prev_proposer_arm {
+                                        for a in remaining_active.as_mut_slice().iter_mut() {
+                                            model.swap_proposer_state(&mut a.seq);
+                                        }
+                                        for a in completed_active.iter_mut() {
+                                            model.swap_proposer_state(&mut a.seq);
+                                        }
+                                    }
+                                    if let Err(e) = arm_res {
+                                        fail_closed_scheduler_transition(
+                                            &mut active,
+                                            &mut cache_on_finish,
+                                            "gate arm selection",
+                                            &e,
+                                        );
+                                        transition_ok = false;
+                                    }
                                 }
                                 if transition_ok {
                                     tracing::debug!(
@@ -1842,10 +1888,17 @@ pub fn run(
         }
         terminate_swapped_seq_on_shutdown(&mut s);
     }
-    for p in prefilling {
-        let mut seq = p.seq;
-        let _ = model.free_sequence(&mut seq);
-        let _ = model.ep_broadcast_cmd(0xFFFFFFF1);
+    if !prefilling.is_empty() {
+        prefill_stream_barrier::drain_before_prefill_cleanup(
+            &*model,
+            prefill_stream,
+            "scheduler shutdown prefilling cleanup",
+        );
+        for mut p in prefilling {
+            let _ = model.free_sequence(&mut p.seq);
+            let _ = model.ep_broadcast_cmd(0xFFFFFFF1);
+            send_error_to_sink(&mut p.sink, "Scheduler stopped");
+        }
     }
     let _ = model.ep_broadcast_cmd(0xFFFFFFFF);
     spec_accept_log::flush_committed_summaries();

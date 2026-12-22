@@ -28,9 +28,13 @@ impl DenseFfnLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        let h = ctx.config.hidden_size as u32;
-        let inter = ctx.config.intermediate_size as u32;
-        let m = num_tokens as u32;
+        let h = u32::try_from(ctx.config.hidden_size)
+            .map_err(|_| anyhow::anyhow!("dense_ffn hidden_size exceeds u32"))?;
+        let inter = u32::try_from(ctx.config.intermediate_size)
+            .map_err(|_| anyhow::anyhow!("dense_ffn intermediate_size exceeds u32"))?;
+        let m = u32::try_from(num_tokens)
+            .map_err(|_| anyhow::anyhow!("dense_ffn num_tokens ({num_tokens}) exceeds u32"))?;
+        let act_elems = checked_activation_elements(m, inter)?;
 
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
@@ -67,7 +71,7 @@ impl DenseFfnLayer {
                 gate_out,
                 up_out,
                 gate_out,
-                m * inter,
+                act_elems,
                 stream,
             )?;
             let output = ctx.buffers.moe_output();
@@ -483,7 +487,7 @@ impl DenseFfnLayer {
                     gate_out,
                     up_out,
                     gate_out,
-                    m * inter,
+                    act_elems,
                     stream,
                 )?;
                 self.forward_e2m1_proj(
@@ -563,7 +567,7 @@ impl DenseFfnLayer {
                     gate_out,
                     up_out,
                     gate_out,
-                    m * inter,
+                    act_elems,
                     stream,
                 )?;
                 self.forward_e2m1_proj(
@@ -615,7 +619,7 @@ impl DenseFfnLayer {
                 gate_out,
                 up_out,
                 gate_out,
-                m * inter,
+                act_elems,
                 stream,
             )?;
             let output = ctx.buffers.moe_output();
@@ -670,7 +674,7 @@ impl DenseFfnLayer {
                 gate_out,
                 up_out,
                 gate_out,
-                m * inter,
+                act_elems,
                 stream,
             )?;
             let output = ctx.buffers.moe_output();
@@ -724,7 +728,7 @@ impl DenseFfnLayer {
                 gate_out,
                 up_out,
                 gate_out,
-                m * inter,
+                act_elems,
                 stream,
             )?;
             // down_proj GEMM: [M, inter] → [M, H]
@@ -867,7 +871,7 @@ impl DenseFfnLayer {
                     gate_out,
                     up_out,
                     gate_out,
-                    m * inter,
+                    act_elems,
                     stream,
                 )?;
             }
@@ -920,7 +924,7 @@ impl DenseFfnLayer {
             gate_out,
             up_out,
             gate_out,
-            m * inter,
+            act_elems,
             stream,
         )?;
 
@@ -950,5 +954,28 @@ impl DenseFfnLayer {
         stream: u64,
     ) -> Result<()> {
         self.forward_prefill(input, num_tokens, ctx, stream)
+    }
+}
+
+/// Checked `u32` activation element count (`m * inter`) guarding against
+/// 32-bit wraparound in `silu_mul` / `gelu_mul` launches.
+pub(super) fn checked_activation_elements(m: u32, inter: u32) -> Result<u32> {
+    m.checked_mul(inter).ok_or_else(|| {
+        anyhow::anyhow!("dense_ffn activation element count overflow ({m} * {inter})")
+    })
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    #[test]
+    fn checked_activation_elements_rejects_u32_wraparound() {
+        // P2-13 witness W_DFFN_U32_OVF: 246_724 * 17_408 = 4_294_971_392 (wraps u32 to 4_096).
+        assert!(checked_activation_elements(246_724, 17_408).is_err());
+        assert_eq!(
+            checked_activation_elements(4096, 17_408).unwrap(),
+            71_303_168
+        );
     }
 }

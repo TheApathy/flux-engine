@@ -100,11 +100,16 @@ fn preallocate(file: &File, size: u64) -> Result<()> {
     let fd = file.as_raw_fd();
     // SAFETY: `fd` is an open file descriptor borrowed from `file`, and offset `0`
     // plus non-negative `size_off` are validated to fit in `libc::off_t`.
-    let res = unsafe { libc::posix_fallocate(fd, 0, size_off) };
-    if res != 0 {
-        anyhow::bail!("posix_fallocate({size}) failed: {res}");
+    loop {
+        let res = unsafe { libc::posix_fallocate(fd, 0, size_off) };
+        if res == libc::EINTR {
+            continue;
+        }
+        if res != 0 {
+            anyhow::bail!("posix_fallocate({size}) failed: {res}");
+        }
+        return Ok(());
     }
-    Ok(())
 }
 
 #[cfg(test)]

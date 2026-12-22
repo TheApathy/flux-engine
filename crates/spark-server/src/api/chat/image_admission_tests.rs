@@ -25,6 +25,16 @@ fn image_rejection_precedes_failure_rewrites_and_preprocessing() {
     let guard = source.find("image_admission::validate(").unwrap();
     assert!(guard < source.find("apply_failure_guards(").unwrap());
     assert!(guard < source.find("build_msg_entries(").unwrap());
+
+    let dsv41 = include_str!("../dsv41.rs");
+    let prepare = dsv41.split("pub(crate) fn prepare(").nth(1).unwrap();
+    let dsv41_guard = prepare
+        .find("super::chat::image_admission::validate(")
+        .expect("dsv41::prepare must re-run image_admission::validate on rendered.images");
+    assert!(
+        dsv41_guard < prepare.find("expand_images(").unwrap(),
+        "dsv41::prepare must validate rendered.images before expand_images"
+    );
 }
 
 #[test]

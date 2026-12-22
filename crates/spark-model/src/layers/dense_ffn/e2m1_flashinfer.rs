@@ -852,17 +852,23 @@ impl DenseFfnLayer {
         } else {
             // Dynamic fallback: scan BF16 [M,K], drain the stream, and derive
             // a per-request scale. This remains the default W4A4 contract.
+            let total_elements = m.checked_mul(k).ok_or_else(|| {
+                anyhow::anyhow!("NVFP4 dynamic absmax element count overflow ({m} * {k})")
+            })?;
             ctx.gpu.memset_async(a_max, 0, 4, stream)?;
-            ops::nvfp4_global_absmax(ctx.gpu, self.nvfp4_absmax_k, input, a_max, m * k, stream)?;
+            ops::nvfp4_global_absmax(
+                ctx.gpu,
+                self.nvfp4_absmax_k,
+                input,
+                a_max,
+                total_elements,
+                stream,
+            )?;
             ctx.gpu.synchronize(stream)?;
             let mut bytes = [0u8; 4];
             ctx.gpu.copy_d2h(a_max, &mut bytes)?;
             let global_max = f32::from_le_bytes(bytes);
-            if global_max > 0.0 {
-                global_max / (6.0 * 448.0)
-            } else {
-                1.0
-            }
+            dynamic_nvfp4_scale2(global_max)
         };
 
         // Phase 3: per-row E2M1 quantization of the activation. Writes
@@ -1532,5 +1538,40 @@ impl DenseFfnLayer {
             down_plan.tactic,
         );
         Ok(true)
+    }
+}
+
+/// Derive a finite, strictly positive NVFP4 second-level scale from a scanned
+/// `global_max`. Rejects non-finite (`+Inf`/`NaN`) or non-positive values by
+/// returning `1.0` so a single `+Inf` outlier cannot produce `a_scale2 = +Inf`
+/// and poison all clean rows with `0.0 * +Inf = NaN`.
+#[inline]
+pub(super) fn dynamic_nvfp4_scale2(global_max: f32) -> f32 {
+    if global_max.is_finite() && global_max > 0.0 {
+        let scale2 = global_max / (6.0 * 448.0);
+        if scale2.is_finite() && scale2 > 0.0 {
+            return scale2;
+        }
+    }
+    1.0
+}
+
+#[cfg(test)]
+mod dynamic_scale2_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_nvfp4_scale2_rejects_inf_nan_and_zero() {
+        // P2-12 witness R13: +Inf must NOT yield +Inf (which causes 0.0 * +Inf = NaN across all rows).
+        assert_eq!(dynamic_nvfp4_scale2(f32::INFINITY), 1.0);
+        assert_eq!(dynamic_nvfp4_scale2(f32::NEG_INFINITY), 1.0);
+        assert_eq!(dynamic_nvfp4_scale2(f32::NAN), 1.0);
+        assert_eq!(dynamic_nvfp4_scale2(0.0), 1.0);
+        assert_eq!(dynamic_nvfp4_scale2(-3.0), 1.0);
+        assert_eq!(dynamic_nvfp4_scale2(6.0 * 448.0), 1.0);
+        assert!((dynamic_nvfp4_scale2(6.0 * 448.0 * 2.0) - 2.0).abs() < 1e-6);
+        // Subnormal underflow guard: never emits 0.0.
+        let s_tiny = dynamic_nvfp4_scale2(f32::from_bits(1));
+        assert!(s_tiny.is_finite() && s_tiny > 0.0);
     }
 }

@@ -29,9 +29,9 @@ extern "C" __global__ void rms_norm_residual_f32_abs(
     unsigned int token = blockIdx.x;
     unsigned int tid = threadIdx.x;
 
-    const float* x = input + token * hidden_size;
-    __nv_bfloat16* out = output + token * hidden_size;
-    float* res = residual + token * hidden_size;
+    const float* x = input + (unsigned long long)token * hidden_size;
+    __nv_bfloat16* out = output + (unsigned long long)token * hidden_size;
+    float* res = residual + (unsigned long long)token * hidden_size;
 
     float sum_sq = 0.0f;
     for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
@@ -55,24 +55,36 @@ extern "C" __global__ void rms_norm_residual_f32_abs(
     float rms = rsqrtf(warp_sums[0] / (float)hidden_size + eps);
 
     const unsigned int half_size = hidden_size / 2;
-    const unsigned int* w32 = (const unsigned int*)weight;
-    unsigned int* out32 = (unsigned int*)out;
+    const bool vec_aligned =
+        ((reinterpret_cast<unsigned long long>(weight)
+          | reinterpret_cast<unsigned long long>(out)) & 3ull) == 0ull;
+    if (vec_aligned) {
+        const unsigned int* w32 = (const unsigned int*)weight;
+        unsigned int* out32 = (unsigned int*)out;
 
-    for (unsigned int i = tid; i < half_size; i += blockDim.x) {
-        unsigned int base = i * 2;
-        float xv0 = x[base];
-        float xv1 = x[base + 1];
-        float wv0, wv1;
-        unpack_bf16x2(w32[i], wv0, wv1);
-        out32[i] = pack_bf16x2(xv0 * rms * wv0, xv1 * rms * wv1);  // ABSOLUTE
-        res[base]     = xv0;
-        res[base + 1] = xv1;
-    }
-    if ((hidden_size & 1) && tid == 0) {
-        float val = x[hidden_size - 1];
-        float w = __bfloat162float(weight[hidden_size - 1]);
-        out[hidden_size - 1] = __float2bfloat16(val * rms * w);
-        res[hidden_size - 1] = val;
+        for (unsigned int i = tid; i < half_size; i += blockDim.x) {
+            unsigned int base = i * 2;
+            float xv0 = x[base];
+            float xv1 = x[base + 1];
+            float wv0, wv1;
+            unpack_bf16x2(w32[i], wv0, wv1);
+            out32[i] = pack_bf16x2(xv0 * rms * wv0, xv1 * rms * wv1);  // ABSOLUTE
+            res[base]     = xv0;
+            res[base + 1] = xv1;
+        }
+        if ((hidden_size & 1) && tid == 0) {
+            float val = x[hidden_size - 1];
+            float w = __bfloat162float(weight[hidden_size - 1]);
+            out[hidden_size - 1] = __float2bfloat16(val * rms * w);
+            res[hidden_size - 1] = val;
+        }
+    } else {
+        for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
+            float val = x[i];
+            float w = __bfloat162float(weight[i]);
+            out[i] = __float2bfloat16(val * rms * w);
+            res[i] = val;
+        }
     }
 }
 
@@ -89,31 +101,40 @@ extern "C" __global__ void residual_add_rms_norm_f32_abs(
     unsigned int token = blockIdx.x;
     unsigned int tid = threadIdx.x;
 
-    float* h = hidden + token * hidden_size;
-    const __nv_bfloat16* s = src + token * hidden_size;
-    __nv_bfloat16* out = output + token * hidden_size;
-    float* res = residual + token * hidden_size;
+    float* h = hidden + (unsigned long long)token * hidden_size;
+    const __nv_bfloat16* s = src + (unsigned long long)token * hidden_size;
+    __nv_bfloat16* out = output + (unsigned long long)token * hidden_size;
+    float* res = residual + (unsigned long long)token * hidden_size;
 
     float sum_sq = 0.0f;
     const unsigned int half_size = hidden_size / 2;
-    const unsigned int* s32 = (const unsigned int*)s;
+    const bool s_aligned = (reinterpret_cast<unsigned long long>(s) & 3ull) == 0ull;
 
-    for (unsigned int i = tid; i < half_size; i += blockDim.x) {
-        unsigned int base = i * 2;
-        float sv0, sv1;
-        unpack_bf16x2(s32[i], sv0, sv1);
-        float new0 = h[base]     + sv0;
-        float new1 = h[base + 1] + sv1;
-        h[base]     = new0;
-        h[base + 1] = new1;
-        sum_sq += new0 * new0 + new1 * new1;
-    }
-    if ((hidden_size & 1) && tid == 0) {
-        float hv = h[hidden_size - 1];
-        float sv = __bfloat162float(s[hidden_size - 1]);
-        float nv = hv + sv;
-        h[hidden_size - 1] = nv;
-        sum_sq += nv * nv;
+    if (s_aligned) {
+        const unsigned int* s32 = (const unsigned int*)s;
+        for (unsigned int i = tid; i < half_size; i += blockDim.x) {
+            unsigned int base = i * 2;
+            float sv0, sv1;
+            unpack_bf16x2(s32[i], sv0, sv1);
+            float new0 = h[base]     + sv0;
+            float new1 = h[base + 1] + sv1;
+            h[base]     = new0;
+            h[base + 1] = new1;
+            sum_sq += new0 * new0 + new1 * new1;
+        }
+        if ((hidden_size & 1) && tid == 0) {
+            float hv = h[hidden_size - 1];
+            float sv = __bfloat162float(s[hidden_size - 1]);
+            float nv = hv + sv;
+            h[hidden_size - 1] = nv;
+            sum_sq += nv * nv;
+        }
+    } else {
+        for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
+            float nv = h[i] + __bfloat162float(s[i]);
+            h[i] = nv;
+            sum_sq += nv * nv;
+        }
     }
 
     sum_sq = warp_reduce_sum(sum_sq);
@@ -132,24 +153,36 @@ extern "C" __global__ void residual_add_rms_norm_f32_abs(
 
     float rms = rsqrtf(warp_sums[0] / (float)hidden_size + eps);
 
-    const unsigned int* w32 = (const unsigned int*)weight;
-    unsigned int* out32 = (unsigned int*)out;
+    const bool vec_aligned =
+        ((reinterpret_cast<unsigned long long>(weight)
+          | reinterpret_cast<unsigned long long>(out)) & 3ull) == 0ull;
+    if (vec_aligned) {
+        const unsigned int* w32 = (const unsigned int*)weight;
+        unsigned int* out32 = (unsigned int*)out;
 
-    for (unsigned int i = tid; i < half_size; i += blockDim.x) {
-        unsigned int base = i * 2;
-        float xv0 = h[base];
-        float xv1 = h[base + 1];
-        float wv0, wv1;
-        unpack_bf16x2(w32[i], wv0, wv1);
-        out32[i] = pack_bf16x2(xv0 * rms * wv0, xv1 * rms * wv1);  // ABSOLUTE
-        res[base]     = xv0;
-        res[base + 1] = xv1;
-    }
-    if ((hidden_size & 1) && tid == 0) {
-        float val = h[hidden_size - 1];
-        float w = __bfloat162float(weight[hidden_size - 1]);
-        out[hidden_size - 1] = __float2bfloat16(val * rms * w);
-        res[hidden_size - 1] = val;
+        for (unsigned int i = tid; i < half_size; i += blockDim.x) {
+            unsigned int base = i * 2;
+            float xv0 = h[base];
+            float xv1 = h[base + 1];
+            float wv0, wv1;
+            unpack_bf16x2(w32[i], wv0, wv1);
+            out32[i] = pack_bf16x2(xv0 * rms * wv0, xv1 * rms * wv1);  // ABSOLUTE
+            res[base]     = xv0;
+            res[base + 1] = xv1;
+        }
+        if ((hidden_size & 1) && tid == 0) {
+            float val = h[hidden_size - 1];
+            float w = __bfloat162float(weight[hidden_size - 1]);
+            out[hidden_size - 1] = __float2bfloat16(val * rms * w);
+            res[hidden_size - 1] = val;
+        }
+    } else {
+        for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
+            float val = h[i];
+            float w = __bfloat162float(weight[i]);
+            out[i] = __float2bfloat16(val * rms * w);
+            res[i] = val;
+        }
     }
 }
 
@@ -166,8 +199,8 @@ extern "C" __global__ void rms_norm_f32(
     unsigned int token = blockIdx.x;
     unsigned int tid = threadIdx.x;
 
-    const float* x = input + token * hidden_size;
-    __nv_bfloat16* out = output + token * hidden_size;
+    const float* x = input + (unsigned long long)token * hidden_size;
+    __nv_bfloat16* out = output + (unsigned long long)token * hidden_size;
 
     float sum_sq = 0.0f;
     for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
@@ -191,21 +224,32 @@ extern "C" __global__ void rms_norm_f32(
     float rms = rsqrtf(warp_sums[0] / (float)hidden_size + eps);
 
     const unsigned int half_size = hidden_size / 2;
-    const unsigned int* w32 = (const unsigned int*)weight;
-    unsigned int* out32 = (unsigned int*)out;
+    const bool vec_aligned =
+        ((reinterpret_cast<unsigned long long>(weight)
+          | reinterpret_cast<unsigned long long>(out)) & 3ull) == 0ull;
+    if (vec_aligned) {
+        const unsigned int* w32 = (const unsigned int*)weight;
+        unsigned int* out32 = (unsigned int*)out;
 
-    for (unsigned int i = tid; i < half_size; i += blockDim.x) {
-        unsigned int base = i * 2;
-        float xv0 = x[base];
-        float xv1 = x[base + 1];
-        float wv0, wv1;
-        unpack_bf16x2(w32[i], wv0, wv1);
-        out32[i] = pack_bf16x2(xv0 * rms * wv0, xv1 * rms * wv1);  // ABSOLUTE
-    }
-    if ((hidden_size & 1) && tid == 0) {
-        float val = x[hidden_size - 1];
-        float w = __bfloat162float(weight[hidden_size - 1]);
-        out[hidden_size - 1] = __float2bfloat16(val * rms * w);
+        for (unsigned int i = tid; i < half_size; i += blockDim.x) {
+            unsigned int base = i * 2;
+            float xv0 = x[base];
+            float xv1 = x[base + 1];
+            float wv0, wv1;
+            unpack_bf16x2(w32[i], wv0, wv1);
+            out32[i] = pack_bf16x2(xv0 * rms * wv0, xv1 * rms * wv1);  // ABSOLUTE
+        }
+        if ((hidden_size & 1) && tid == 0) {
+            float val = x[hidden_size - 1];
+            float w = __bfloat162float(weight[hidden_size - 1]);
+            out[hidden_size - 1] = __float2bfloat16(val * rms * w);
+        }
+    } else {
+        for (unsigned int i = tid; i < hidden_size; i += blockDim.x) {
+            float val = x[i];
+            float w = __bfloat162float(weight[i]);
+            out[i] = __float2bfloat16(val * rms * w);
+        }
     }
 }
 
@@ -216,7 +260,7 @@ extern "C" __global__ void f32_residual_add(
     const __nv_bfloat16* __restrict__ src,
     unsigned int n
 ) {
-    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         residual[i] += __bfloat162float(src[i]);
     }

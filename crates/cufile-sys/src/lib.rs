@@ -115,15 +115,15 @@ pub type FnGetVersion = unsafe extern "C" fn(*mut c_int) -> CUfileError_t;
 
 pub struct CuFile {
     _lib: Library,
-    pub driver_open: FnDriverOpen,
-    pub driver_close: FnDriverClose,
-    pub handle_register: FnHandleRegister,
-    pub handle_deregister: FnHandleDeregister,
-    pub buf_register: FnBufRegister,
-    pub buf_deregister: FnBufDeregister,
-    pub read: FnRead,
-    pub write: FnWrite,
-    pub get_version: FnGetVersion,
+    driver_open: FnDriverOpen,
+    driver_close: FnDriverClose,
+    handle_register: FnHandleRegister,
+    handle_deregister: FnHandleDeregister,
+    buf_register: FnBufRegister,
+    buf_deregister: FnBufDeregister,
+    read: FnRead,
+    write: FnWrite,
+    get_version: FnGetVersion,
 }
 
 const SEARCH_PATHS: &[&str] = &[
@@ -189,6 +189,114 @@ impl CuFile {
                 get_version,
             })
         }
+    }
+
+    /// Invoke `cuFileDriverOpen` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// Caller must uphold the `cuFileDriverOpen` CUDA/GDS preconditions and pair
+    /// a successful open with [`Self::driver_close`].
+    pub unsafe fn driver_open(&self) -> CUfileError_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.driver_open)() }
+    }
+
+    /// Invoke `cuFileDriverClose` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// Must only be called to pair a prior successful [`Self::driver_open`] while
+    /// the CUDA context is still live.
+    pub unsafe fn driver_close(&self) -> CUfileError_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.driver_close)() }
+    }
+
+    /// Invoke `cuFileHandleRegister` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// `fh` and `descr` must be valid aligned non-null pointers matching `cufile.h`.
+    pub unsafe fn handle_register(
+        &self,
+        fh: *mut CUfileHandle_t,
+        descr: *mut CUfileDescr_t,
+    ) -> CUfileError_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.handle_register)(fh, descr) }
+    }
+
+    /// Invoke `cuFileHandleDeregister` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// `fh` must be a live handle returned by [`Self::handle_register`] and not yet deregistered.
+    pub unsafe fn handle_deregister(&self, fh: CUfileHandle_t) {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.handle_deregister)(fh) }
+    }
+
+    /// Invoke `cuFileBufRegister` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// `dev_ptr_base` must be a valid CUDA device pointer spanning `length` bytes.
+    pub unsafe fn buf_register(
+        &self,
+        dev_ptr_base: *const c_void,
+        length: libc::size_t,
+        flags: c_int,
+    ) -> CUfileError_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.buf_register)(dev_ptr_base, length, flags) }
+    }
+
+    /// Invoke `cuFileBufDeregister` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// `dev_ptr_base` must have been successfully registered via [`Self::buf_register`].
+    pub unsafe fn buf_deregister(&self, dev_ptr_base: *const c_void) -> CUfileError_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.buf_deregister)(dev_ptr_base) }
+    }
+
+    /// Invoke `cuFileRead` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// `fh` must be a registered handle and `dev_ptr_base` must point to writable
+    /// device memory of at least `buf_offset + size` bytes.
+    pub unsafe fn read(
+        &self,
+        fh: CUfileHandle_t,
+        dev_ptr_base: *mut c_void,
+        size: libc::size_t,
+        file_offset: c_long,
+        buf_offset: c_long,
+    ) -> libc::ssize_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.read)(fh, dev_ptr_base, size, file_offset, buf_offset) }
+    }
+
+    /// Invoke `cuFileWrite` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// `fh` must be a registered handle and `dev_ptr_base` must point to readable
+    /// device memory of at least `buf_offset + size` bytes.
+    pub unsafe fn write(
+        &self,
+        fh: CUfileHandle_t,
+        dev_ptr_base: *const c_void,
+        size: libc::size_t,
+        file_offset: c_long,
+        buf_offset: c_long,
+    ) -> libc::ssize_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.write)(fh, dev_ptr_base, size, file_offset, buf_offset) }
+    }
+
+    /// Invoke `cuFileGetVersion` while `self` keeps `libcufile` loaded.
+    ///
+    /// # Safety
+    /// `version` must be a valid aligned writable pointer to `c_int`.
+    pub unsafe fn get_version(&self, version: *mut c_int) -> CUfileError_t {
+        // SAFETY: `self._lib` remains loaded for `&self`; caller upholds C ABI contract.
+        unsafe { (self.get_version)(version) }
     }
 }
 

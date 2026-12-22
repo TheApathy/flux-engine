@@ -87,7 +87,8 @@ extern "C" __global__ void paged_decode_attn_kgamma_fp8_bc4(
     const float v_scale,
     const unsigned int q_stride,
     const unsigned long long cache_stride,
-    const unsigned int num_qtile
+    const unsigned int num_qtile,
+    const unsigned int sliding_window
 ) {
     const unsigned int q_head = blockIdx.x;
     const unsigned int tid = threadIdx.x;
@@ -115,11 +116,14 @@ extern "C" __global__ void paged_decode_attn_kgamma_fp8_bc4(
     float q_reg[KGAMMA_FP8_QPER_WARP][VEC_BF16];
     float out[KGAMMA_FP8_QPER_WARP][VEC_BF16];
     float m[KGAMMA_FP8_QPER_WARP], l[KGAMMA_FP8_QPER_WARP];
-    unsigned int sl[KGAMMA_FP8_QPER_WARP], max_sl = 0;
+    unsigned int sl[KGAMMA_FP8_QPER_WARP], win_start[KGAMMA_FP8_QPER_WARP], max_sl = 0;
+    unsigned int min_win_start = 0xFFFFFFFFu;
     #pragma unroll
     for (int s = 0; s < KGAMMA_FP8_QPER_WARP; ++s) {
         m[s] = -1e30f; l[s] = 0.0f;
         sl[s] = s < (int)my_count ? (unsigned int)seq_lens[my_q[s]] : 0;
+        win_start[s] = (sliding_window > 0 && sl[s] > sliding_window) ? (sl[s] - sliding_window) : 0u;
+        if (sl[s] > 0 && win_start[s] < min_win_start) min_win_start = win_start[s];
         max_sl = max(max_sl, sl[s]);
         #pragma unroll
         for (int i = 0; i < VEC_BF16; ++i) out[s][i] = 0.0f;
@@ -136,7 +140,7 @@ extern "C" __global__ void paged_decode_attn_kgamma_fp8_bc4(
         }
     }
 
-    unsigned int pos = 0;
+    unsigned int pos = (min_win_start < max_sl) ? min_win_start : 0u;
     while (pos < max_sl) {
         unsigned int logical_block = pos / block_size;
         unsigned int block_offset = pos % block_size;
@@ -164,7 +168,7 @@ extern "C" __global__ void paged_decode_attn_kgamma_fp8_bc4(
             #pragma unroll
             for (int b = 0; b < BC; ++b) {
                 scores[b] = -1e30f;
-                if (b < (int)count && pos + b < sl[s]) {
+                if (b < (int)count && pos + b >= win_start[s] && pos + b < sl[s]) {
                     float dot = 0.0f;
                     #pragma unroll
                     for (int i = 0; i < VEC_U32_FP8; ++i) {
@@ -241,7 +245,8 @@ extern "C" __global__ void paged_decode_attn_kgamma_fp8_bc4_exact(
     const float v_scale,
     const unsigned int q_stride,
     const unsigned long long cache_stride,
-    const unsigned int num_qtile
+    const unsigned int num_qtile,
+    const unsigned int sliding_window
 ) {
     const unsigned int q_head = blockIdx.x;
     const unsigned int global_warp = threadIdx.x / WARP_SIZE;
@@ -269,9 +274,12 @@ extern "C" __global__ void paged_decode_attn_kgamma_fp8_bc4_exact(
         qr[2*i+1] *= q_scale;
     }
 
-    // Identical legacy partition for this query's local warp id.
-    unsigned int chunk = (seq_len + NUM_WARPS - 1) / NUM_WARPS;
-    unsigned int begin = min(warp_id * chunk, seq_len);
+    // Identical legacy partition for this query's local warp id, bounded by sliding_window.
+    const unsigned int window_start =
+        (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+    const unsigned int attended = seq_len - window_start;
+    unsigned int chunk = (attended + NUM_WARPS - 1) / NUM_WARPS;
+    unsigned int begin = min(window_start + warp_id * chunk, seq_len);
     unsigned int end = min(begin + chunk, seq_len);
     float m = -1e30f, l = 0.0f, out[VEC_BF16];
     #pragma unroll
@@ -451,7 +459,8 @@ extern "C" __global__ void paged_decode_attn_fp8(
     // — both contributions feed the same online-softmax accumulator.
     const __nv_fp8_storage_t* __restrict__ K_pack_pool,
     const __nv_fp8_storage_t* __restrict__ V_pack_pool,
-    const unsigned int pack_block_size
+    const unsigned int pack_block_size,
+    const unsigned int sliding_window
 ) {
     const unsigned int q_head = blockIdx.x;
     const unsigned int seq_idx = blockIdx.y;
@@ -495,8 +504,11 @@ extern "C" __global__ void paged_decode_attn_fp8(
         q_reg[2*i+1] *= q_scale;
     }
 
-    unsigned int chunk_size = (seq_len + NUM_WARPS - 1) / NUM_WARPS;
-    unsigned int my_start = warp_id * chunk_size;
+    const unsigned int window_start =
+        (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+    const unsigned int attended = seq_len - window_start;
+    unsigned int chunk_size = (attended + NUM_WARPS - 1) / NUM_WARPS;
+    unsigned int my_start = window_start + warp_id * chunk_size;
     unsigned int my_end = my_start + chunk_size;
     if (my_end > seq_len) my_end = seq_len;
     if (my_start > seq_len) my_start = seq_len;
@@ -957,7 +969,8 @@ extern "C" __global__ void paged_decode_attn_splitk_fp8(
     // for the prior scalar). Pass `nullptr` for legacy / non-tree paths.
     const int* __restrict__ kv_indirection,
     const int* __restrict__ kv_indir_base_ptr,
-    const unsigned int kv_indir_stride
+    const unsigned int kv_indir_stride,
+    const unsigned int sliding_window
 ) {
     const unsigned int q_head = blockIdx.x;
     const unsigned int split_id = blockIdx.y;
@@ -975,8 +988,11 @@ extern "C" __global__ void paged_decode_attn_splitk_fp8(
     const unsigned int kv_indir_base = (kv_indir_base_ptr != nullptr)
         ? (unsigned int)(*((const volatile int*)kv_indir_base_ptr)) : 0u;
 
-    unsigned int split_size = (seq_len + num_splits - 1) / num_splits;
-    unsigned int kv_start = split_id * split_size;
+    const unsigned int window_start =
+        (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+    const unsigned int attended = seq_len - window_start;
+    unsigned int split_size = (attended + num_splits - 1) / num_splits;
+    unsigned int kv_start = window_start + split_id * split_size;
     unsigned int kv_end = kv_start + split_size;
     if (kv_end > seq_len) kv_end = seq_len;
     if (kv_start >= seq_len) kv_start = kv_end;

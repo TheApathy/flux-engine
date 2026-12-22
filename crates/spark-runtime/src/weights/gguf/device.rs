@@ -336,20 +336,31 @@ pub fn load_glm53_tensor(
         )));
     }
     // The MMQ tile loop reads a whole MMQ_ITER_K of K past a short row, so the
-    // allocation -- not just the copy -- has to cover it. The copy below still
-    // writes exactly `byte_len`; the slack is never read for its contents, only
-    // multiplied by zero-padded activations.
+    // allocation -- not just the copy -- has to cover it. `load_tiles_q8_0`
+    // widens FP16 `bxi->d` scales from the tail slack (`0 * NaN/Inf = NaN`), so
+    // any slack past `byte_len` must be explicitly zeroed before use.
     let alloc_bytes = mmq_tensor_alloc_bytes(info.ggml_type, &info.dimensions, byte_len)
         .map_err(GgufDeviceLoadError::new)?;
     let ptr = gpu.alloc(alloc_bytes).map_err(GgufDeviceLoadError::new)?;
-    let mut scratch = vec![0u8; byte_len.min(COPY_CHUNK_BYTES)];
-    let copied = files.stream_tensor(name, &mut scratch, |offset, bytes| {
-        let offset = usize::try_from(offset).context("GGUF device offset overflow")?;
-        let address = ptr
-            .0
-            .checked_add(u64::try_from(offset)?)
-            .context("GGUF device address overflow")?;
-        gpu.copy_h2d(bytes, DevicePtr(address))
+    let zeroed_tail = if alloc_bytes > byte_len {
+        u64::try_from(byte_len)
+            .ok()
+            .and_then(|off| ptr.0.checked_add(off))
+            .context("GGUF MMQ tail-slack address overflow")
+            .and_then(|tail_addr| gpu.memset(DevicePtr(tail_addr), 0, alloc_bytes - byte_len))
+    } else {
+        Ok(())
+    };
+    let copied = zeroed_tail.and_then(|()| {
+        let mut scratch = vec![0u8; byte_len.min(COPY_CHUNK_BYTES)];
+        files.stream_tensor(name, &mut scratch, |offset, bytes| {
+            let offset = usize::try_from(offset).context("GGUF device offset overflow")?;
+            let address = ptr
+                .0
+                .checked_add(u64::try_from(offset)?)
+                .context("GGUF device address overflow")?;
+            gpu.copy_h2d(bytes, DevicePtr(address))
+        })
     });
     if let Err(copy_error) = copied {
         let tensor = GgufDeviceTensor {

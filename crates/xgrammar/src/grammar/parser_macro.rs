@@ -5,7 +5,7 @@
 // and `ParseMacroValue` from xgrammar `cpp/grammar_parser.cc`. The
 // `TagDispatch` macro itself lives in `parser_tagdispatch.rs`.
 
-use super::{EbnfParser, ParseError};
+use super::{EbnfParser, MAX_MACRO_NEST_LAYER, ParseError};
 use crate::grammar::lexer::{TokenType, TokenValue};
 
 /// One parsed macro argument value. Port of `EBNFParser::MacroIR::Node`.
@@ -85,21 +85,36 @@ impl EbnfParser {
                 Ok(MacroValue::Ident(v))
             }
             TokenType::LParen => {
+                self.nest_layer_guard += 1;
+                if self.nest_layer_guard > MAX_MACRO_NEST_LAYER {
+                    self.nest_layer_guard -= 1;
+                    return Err(
+                        self.parse_error("Macro nesting depth exceeded the maximum limit", 0)
+                    );
+                }
                 self.consume(1);
                 let mut elements: Vec<MacroValue> = Vec::new();
                 if self.peek(0).ty != TokenType::RParen {
                     loop {
-                        elements.push(self.parse_macro_value()?);
+                        match self.parse_macro_value() {
+                            Ok(v) => elements.push(v),
+                            Err(e) => {
+                                self.nest_layer_guard -= 1;
+                                return Err(e);
+                            }
+                        }
                         if self.peek(0).ty == TokenType::Comma {
                             self.consume(1);
                         } else if self.peek(0).ty == TokenType::RParen {
                             break;
                         } else {
+                            self.nest_layer_guard -= 1;
                             return Err(self.parse_error("Expect , or ) in tuple", 0));
                         }
                     }
                 }
                 self.consume(1);
+                self.nest_layer_guard -= 1;
                 Ok(MacroValue::Tuple(elements))
             }
             _ => Err(self.parse_error(

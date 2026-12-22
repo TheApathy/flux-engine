@@ -88,6 +88,9 @@ impl KfacFactors {
         }
         for i in 0..cols {
             h_in[i * cols + i] += damping;
+            if !h_in[i * cols + i].is_finite() {
+                return Err(KfacError::InvalidParameter { name: "damping" });
+            }
         }
         Ok(Self {
             rows,
@@ -303,23 +306,42 @@ impl KfacFactors {
         if amax == 0.0 {
             return Ok((1.0, vec![0.0; w.len()]));
         }
+        let w_norm: Vec<f64> = w.iter().map(|&v| v / amax).collect();
         let mut best_scale = amax / qmax;
         let mut best_err = f64::INFINITY;
         let mut best_q = vec![0.0_f64; w.len()];
 
         for step in 20..=120u32 {
             let ratio = f64::from(step) / 100.0;
-            let s = (amax * ratio) / qmax;
-            let inv_s = 1.0 / s;
-            let q: Vec<f64> = w
+            let s = (amax / qmax) * ratio;
+            if !s.is_finite() || s <= 0.0 || !(qmax * s).is_finite() {
+                continue;
+            }
+            let s_norm = ratio / qmax;
+            let q_norm: Vec<f64> = w_norm
                 .iter()
-                .map(|&v| (v * inv_s).round().clamp(-qmax, qmax) * s)
+                .map(|&v| {
+                    if v == 0.0 {
+                        0.0
+                    } else {
+                        (v / s_norm).round().clamp(-qmax, qmax) * s_norm
+                    }
+                })
                 .collect();
-            let err = self.weighted_mse(w, &q)?;
+            let err = self.weighted_mse(&w_norm, &q_norm)?;
             if err < best_err {
                 best_err = err;
                 best_scale = s;
-                best_q = q;
+                best_q = w
+                    .iter()
+                    .map(|&v| {
+                        if v == 0.0 {
+                            0.0
+                        } else {
+                            (v / s).round().clamp(-qmax, qmax) * s
+                        }
+                    })
+                    .collect();
             }
         }
         Ok((best_scale, best_q))
@@ -388,5 +410,28 @@ mod tests {
         assert!(KfacFactors::try_new(2, 2, vec![-1.0, 0.0, 0.0, 1.0], vec![1.0; 2], 0.0).is_err());
         assert!(KfacFactors::try_new(2, 2, vec![1.0, 0.5, 0.0, 1.0], vec![1.0; 2], 0.0).is_err());
         assert!(kfac.weighted_mse(&vec![f64::NAN; rows * cols], &w).is_err());
+    }
+
+    #[test]
+    fn regression_kfac_damping_overflow_indefinite_and_subnormal_scales() {
+        // Damping overflow must be rejected.
+        assert!(matches!(
+            KfacFactors::try_new(1, 1, vec![1e308], vec![1.0], 1e308),
+            Err(KfacError::InvalidParameter { name: "damping" })
+        ));
+        // Indefinite large off-diagonal matrix must be rejected.
+        assert!(KfacFactors::try_new(1, 2, vec![0.0, 1e200, 1e200, 0.0], vec![1.0], 0.0).is_err());
+        // Valid large SPD scalar [1e308] must be accepted.
+        assert!(KfacFactors::try_new(1, 1, vec![1e308], vec![1.0], 0.0).is_ok());
+
+        // Subnormal and huge finite weights must quantize cleanly.
+        let m2 = KfacFactors::try_new(1, 2, vec![1.0, 0.0, 0.0, 1.0], vec![1.0], 0.0).unwrap();
+        let (s_sub, q_sub) = m2.quantize_tensor_scaled(&[0.0, 1e-320], 8).unwrap();
+        assert!(s_sub.is_finite() && q_sub.iter().all(|v| v.is_finite()));
+        assert_eq!(q_sub[0], 0.0);
+
+        let m1 = KfacFactors::try_new(1, 1, vec![1.0], vec![1.0], 0.0).unwrap();
+        let (s_big, q_big) = m1.quantize_tensor_scaled(&[1e308], 2).unwrap();
+        assert!(s_big.is_finite() && q_big[0].is_finite() && (q_big[0] - 1e308).abs() <= 1e296);
     }
 }

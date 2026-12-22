@@ -324,3 +324,15 @@ fn parity_fallback_width_bounds_every_prompt_on_an_idle_box() {
         1024
     );
 }
+
+#[test]
+fn bounded_len_never_exceeds_limit_when_limit_below_carry_align() {
+    let mut plan = engaged();
+    plan.carry_align = 64;
+    plan.cap_with_active_decode = Some(16);
+    assert_eq!(bounded_len(widths(), plan, 1000, 89, 4096), 16);
+    plan.cap_with_active_decode = Some(32);
+    assert_eq!(bounded_len(widths(), plan, 1000, 89, 4096), 32);
+    plan.cap_with_active_decode = Some(80);
+    assert_eq!(bounded_len(widths(), plan, 1000, 89, 4096), 64);
+}

@@ -133,6 +133,14 @@ impl NcclConfig {
         }
     }
 
+    /// Construct a blocking config (`blocking = 1`) for a specific runtime `NCCL_VERSION_CODE`.
+    #[must_use]
+    pub fn blocking_for_version(runtime_version: u32) -> Self {
+        let mut cfg = Self::non_blocking_for_version(runtime_version);
+        cfg.blocking = 1;
+        cfg
+    }
+
     /// Create a non-blocking config dynamically matching the linked `libnccl`
     /// runtime version reported by `ncclGetVersion`.
     #[must_use]
@@ -147,6 +155,14 @@ impl NcclConfig {
             }
         };
         Self::non_blocking_for_version(runtime_version)
+    }
+
+    /// Create a blocking config (`blocking = 1`) dynamically matching the linked `libnccl`.
+    #[must_use]
+    pub fn blocking() -> Self {
+        let mut cfg = Self::non_blocking();
+        cfg.blocking = 1;
+        cfg
     }
 }
 
@@ -284,6 +300,8 @@ unsafe extern "C" {
         comm: NcclComm,
         stream: u64,
     ) -> NcclResult;
+
+    pub fn ncclCommFinalize(comm: NcclComm) -> NcclResult;
 
     pub fn ncclCommDestroy(comm: NcclComm) -> NcclResult;
 
@@ -597,7 +615,8 @@ pub fn nccl_version() -> anyhow::Result<u32> {
         .map_err(|_| anyhow::anyhow!("ncclGetVersion returned negative version code: {version}"))
 }
 
-/// Convert NCCL result to anyhow::Result.
+/// Convert NCCL result to anyhow::Result (treats `InProgress` as error; use
+/// [`check_nccl_nonblocking`] for operations on a non-blocking communicator).
 pub fn check_nccl(result: NcclResult, context: &str) -> anyhow::Result<()> {
     if result == NcclResult::Success {
         Ok(())
@@ -613,6 +632,19 @@ pub fn check_nccl(result: NcclResult, context: &str) -> anyhow::Result<()> {
             }
         };
         anyhow::bail!("NCCL error in {context}: {msg} ({result:?})")
+    }
+}
+
+/// Convert NCCL result on a non-blocking communicator (`blocking = 0`).
+///
+/// Returns `Ok(false)` on `NcclResult::Success`, `Ok(true)` on `NcclResult::InProgress`
+/// (signaling the caller must poll `ncclCommGetAsyncError` out of `InProgress` before
+/// launching dependent GPU work), and `Err` on any real NCCL error.
+pub fn check_nccl_nonblocking(result: NcclResult, context: &str) -> anyhow::Result<bool> {
+    match result {
+        NcclResult::Success => Ok(false),
+        NcclResult::InProgress => Ok(true),
+        other => check_nccl(other, context).map(|()| false),
     }
 }
 
@@ -708,5 +740,15 @@ mod tests {
         assert_eq!(format!("{:?}", NcclResult::Success), "Success");
         assert_eq!(format!("{:?}", NcclResult::from_raw(99)), "Unknown(99)");
         check_nccl(NcclResult::Success, "unit").expect("Success must map to Ok");
+        assert!(
+            !check_nccl_nonblocking(NcclResult::Success, "unit").unwrap(),
+            "Success must return Ok(false)"
+        );
+        assert!(
+            check_nccl_nonblocking(NcclResult::InProgress, "unit").unwrap(),
+            "InProgress must return Ok(true) for non-blocking comms"
+        );
+        assert!(check_nccl_nonblocking(NcclResult::RemoteError, "unit").is_err());
+        assert_eq!(NcclConfig::blocking_for_version(23_004).blocking, 1);
     }
 }

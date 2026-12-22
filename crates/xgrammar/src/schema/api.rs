@@ -18,6 +18,13 @@ pub fn json_value_to_ebnf(
     schema: &JsonValue,
     options: &SchemaConverterOptions,
 ) -> SchemaResult<String> {
+    if let Some(n) = options.max_whitespace_cnt
+        && n < 0
+    {
+        return Err(SchemaError::invalid(format!(
+            "max_whitespace_cnt must be non-negative, got {n}"
+        )));
+    }
     let mut parser = SchemaParser::new(schema.clone(), options.strict_mode);
     let spec = parser.parse(schema, "root", None)?;
     let mut converter = JsonSchemaConverter::new(options, &mut parser);

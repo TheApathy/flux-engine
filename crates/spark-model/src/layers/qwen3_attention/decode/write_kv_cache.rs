@@ -16,6 +16,39 @@ use super::super::Qwen3AttentionLayer;
 use crate::layer::ForwardContext;
 use crate::layers::ops;
 
+fn ensure_contiguous_kv(
+    op: &str,
+    num_tokens: u32,
+    key_stride: u32,
+    value_stride: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+) -> Result<()> {
+    let kv_dim = num_kv_heads.saturating_mul(head_dim);
+    anyhow::ensure!(
+        num_tokens <= 1 || (key_stride == kv_dim && value_stride == kv_dim),
+        "{op} requires contiguous K/V for multi-token writes \
+         (num_tokens={num_tokens}, key_stride={key_stride}, value_stride={value_stride}, kv_dim={kv_dim})"
+    );
+    Ok(())
+}
+
+fn ensure_contiguous_v(
+    op: &str,
+    num_tokens: u32,
+    value_stride: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+) -> Result<()> {
+    let kv_dim = num_kv_heads.saturating_mul(head_dim);
+    anyhow::ensure!(
+        num_tokens <= 1 || value_stride == kv_dim,
+        "{op} requires contiguous V for multi-token writes \
+         (num_tokens={num_tokens}, value_stride={value_stride}, kv_dim={kv_dim})"
+    );
+    Ok(())
+}
+
 impl Qwen3AttentionLayer {
     pub(in super::super) fn write_kv_cache(
         &self,
@@ -122,6 +155,14 @@ impl Qwen3AttentionLayer {
                     && self.wht_bf16_k.0 != 0
                     && (head_dim == 128 || head_dim == 256 || head_dim == 512)
                 {
+                    ensure_contiguous_kv(
+                        "unstrided WHT KV write",
+                        num_tokens,
+                        key_stride,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
                     #[cfg(feature = "cuda")]
@@ -199,6 +240,13 @@ impl Qwen3AttentionLayer {
                     && self.wht_bf16_k.0 != 0
                     && (head_dim == 128 || head_dim == 256 || head_dim == 512)
                 {
+                    ensure_contiguous_v(
+                        "unstrided WHT V write",
+                        num_tokens,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
                     KernelLaunch::new(gpu, self.wht_bf16_k)
@@ -241,6 +289,13 @@ impl Qwen3AttentionLayer {
                     && self.wht_bf16_k.0 != 0
                     && (head_dim == 128 || head_dim == 256 || head_dim == 512)
                 {
+                    ensure_contiguous_v(
+                        "unstrided WHT V write",
+                        num_tokens,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
                     KernelLaunch::new(gpu, self.wht_bf16_k)
@@ -278,6 +333,13 @@ impl Qwen3AttentionLayer {
                     && self.wht_bf16_k.0 != 0
                     && (head_dim == 128 || head_dim == 256 || head_dim == 512)
                 {
+                    ensure_contiguous_v(
+                        "unstrided WHT V write",
+                        num_tokens,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
                     KernelLaunch::new(gpu, self.wht_bf16_k)
@@ -318,6 +380,14 @@ impl Qwen3AttentionLayer {
                     && self.wht_bf16_k.0 != 0
                     && (head_dim == 128 || head_dim == 256 || head_dim == 512)
                 {
+                    ensure_contiguous_kv(
+                        "unstrided WHT KV write",
+                        num_tokens,
+                        key_stride,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
                     #[cfg(feature = "cuda")]
@@ -430,6 +500,14 @@ impl Qwen3AttentionLayer {
                 // Observe K/V before in-place WHT mutates V so per-tensor FP8
                 // K calibration tracks the un-rotated K distribution.
                 if !graph_capture && let Some(ref cal) = self.fp8_calibration {
+                    ensure_contiguous_kv(
+                        "unstrided FP8 KV calibration",
+                        num_tokens,
+                        key_stride,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     cal.observe(gpu, k, v, num_tokens, num_kv_heads, head_dim, stream)?;
                 }
                 //
@@ -441,6 +519,13 @@ impl Qwen3AttentionLayer {
                     && self.wht_bf16_k.0 != 0
                     && (head_dim == 128 || head_dim == 256 || head_dim == 512)
                 {
+                    ensure_contiguous_v(
+                        "unstrided WHT V write",
+                        num_tokens,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     use spark_runtime::kernel_args::KernelLaunch;
                     let total_heads = num_kv_heads * num_tokens;
                     KernelLaunch::new(gpu, self.wht_bf16_k)
@@ -541,6 +626,14 @@ impl Qwen3AttentionLayer {
             _ => {
                 // FP8 KV cache
                 if !graph_capture && let Some(ref cal) = self.fp8_calibration {
+                    ensure_contiguous_kv(
+                        "unstrided FP8 KV calibration",
+                        num_tokens,
+                        key_stride,
+                        value_stride,
+                        num_kv_heads,
+                        head_dim,
+                    )?;
                     cal.observe(gpu, k, v, num_tokens, num_kv_heads, head_dim, stream)?;
                 }
                 let (k_scale, v_scale) = self.effective_fp8_scales();
@@ -565,5 +658,24 @@ impl Qwen3AttentionLayer {
                 )
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ensure_contiguous_kv, ensure_contiguous_v};
+
+    #[test]
+    fn unstrided_kv_guards_reject_interleaved_multi_token_strides() {
+        // Single-token writes always have contiguous K and V slices regardless of row stride.
+        assert!(ensure_contiguous_kv("cal", 1, 5120, 5120, 2, 256).is_ok());
+        assert!(ensure_contiguous_v("wht", 1, 5120, 2, 256).is_ok());
+        // Multi-token writes with exact contiguous stride (nkv * hd = 512) pass.
+        assert!(ensure_contiguous_kv("cal", 4, 512, 512, 2, 256).is_ok());
+        assert!(ensure_contiguous_v("wht", 4, 512, 2, 256).is_ok());
+        // Multi-token interleaved QKV stride (5120 != 512) must fail closed.
+        assert!(ensure_contiguous_kv("cal", 2, 5120, 5120, 2, 256).is_err());
+        assert!(ensure_contiguous_kv("cal", 2, 512, 5120, 2, 256).is_err());
+        assert!(ensure_contiguous_v("wht", 2, 5120, 2, 256).is_err());
     }
 }

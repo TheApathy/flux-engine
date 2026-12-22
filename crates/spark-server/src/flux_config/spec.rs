@@ -431,6 +431,7 @@ pub fn flux_env_alias_key(key: &str) -> Option<String> {
         "FLUX_ACTIVE_ARGV_FILE",
         "FLUX_OPT_OUT",
         "FLUX_THINKING",
+        "FLUX_RECIPE",
         "FLUX_LOAD_DEBUG",
         "FLUX_LOAD_DEBUG_FILE",
         "FLUX_DEBUG",

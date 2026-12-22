@@ -9,7 +9,7 @@ use super::converter::{
     BASIC_STRING_SUB, JsonSchemaConverter, XML_OBJECT, XML_STRING, XML_STRING_NONEMPTY,
 };
 use super::error::{SchemaError, SchemaResult};
-use super::float_regex::generate_float_range_regex;
+use super::float_regex::try_generate_float_range_regex;
 use super::formats::format_to_regex;
 use super::options::JsonFormat;
 use super::range_regex::generate_range_regex;
@@ -46,20 +46,30 @@ impl<'p> JsonSchemaConverter<'p> {
     }
 
     /// Generate the body for a number spec. Port of `GenerateNumber`.
-    pub(super) fn generate_number(&self, spec: &NumberSpec) -> String {
+    pub(super) fn generate_number(&self, spec: &NumberSpec) -> SchemaResult<String> {
         let mut start = spec.minimum;
-        let mut end = spec.maximum;
-        if let Some(em) = spec.exclusive_minimum {
-            start = Some(start.map_or(em, |s| s.max(em)));
+        let mut start_exclusive = false;
+        if let Some(em) = spec.exclusive_minimum
+            && start.is_none_or(|s| em >= s)
+        {
+            start = Some(em);
+            start_exclusive = true;
         }
-        if let Some(em) = spec.exclusive_maximum {
-            end = Some(end.map_or(em, |e| e.min(em)));
+        let mut end = spec.maximum;
+        let mut end_exclusive = false;
+        if let Some(em) = spec.exclusive_maximum
+            && end.is_none_or(|e| em <= e)
+        {
+            end = Some(em);
+            end_exclusive = true;
         }
         if start.is_some() || end.is_some() {
-            let regex = generate_float_range_regex(start, end, 6);
-            return regex_body(&regex).unwrap_or_default();
+            let regex =
+                try_generate_float_range_regex(start, end, start_exclusive, end_exclusive, 6)
+                    .map_err(SchemaError::invalid)?;
+            return regex_body(&regex);
         }
-        "\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ([eE] [+-]? [0-9]+)?".to_string()
+        Ok("\"-\"? (\"0\" | [1-9] [0-9]*) (\".\" [0-9]+)? ([eE] [+-]? [0-9]+)?".to_string())
     }
 
     /// Generate the body for a string spec. Port of `GenerateString`
@@ -155,7 +165,10 @@ impl<'p> JsonSchemaConverter<'p> {
 
     /// Generate the body for an `enum`. Port of `GenerateEnum` plus
     /// the XML override.
-    pub(super) fn generate_enum(&self, values: &[String]) -> String {
+    pub(super) fn generate_enum(&self, values: &[String]) -> SchemaResult<String> {
+        if values.is_empty() {
+            return Err(SchemaError::unsatisfiable("enum must not be empty"));
+        }
         let mut out = String::new();
         for (i, val) in values.iter().enumerate() {
             if i != 0 {
@@ -171,7 +184,7 @@ impl<'p> JsonSchemaConverter<'p> {
                 out.push_str(&format!("(\"{}\")", json_str_to_printable(val)));
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -247,5 +260,26 @@ mod tests {
         let opts = SchemaConverterOptions::default();
         let json_ebnf = json_schema_to_ebnf(enum_schema, &opts).unwrap();
         assert!(parse_ebnf_default(&json_ebnf).is_ok(), "{json_ebnf}");
+    }
+
+    #[test]
+    fn number_schema_handles_exclusive_large_tiny_and_rejects_infinity() {
+        let opts = SchemaConverterOptions::default();
+        assert!(json_schema_to_grammar(r#"{"type":"number","minimum":1e999}"#, &opts).is_err());
+        assert!(json_schema_to_grammar(r#"{"const":1e999}"#, &opts).is_err());
+
+        let s_big = r#"{"type":"number","minimum":1e20,"maximum":2e20}"#;
+        assert!(accepts(s_big, "100000000000000000000"));
+        assert!(!accepts(s_big, "18446744073709551615"));
+
+        let s_tiny = r#"{"type":"number","minimum":-0.0000002,"maximum":-0.0000001}"#;
+        assert!(accepts(s_tiny, "-0.0000002"));
+        assert!(!accepts(s_tiny, "0"));
+
+        let s_excl = r#"{"type":"number","exclusiveMinimum":5.0,"exclusiveMaximum":10.0}"#;
+        assert!(!accepts(s_excl, "5"));
+        assert!(!accepts(s_excl, "10"));
+        assert!(accepts(s_excl, "5.000001"));
+        assert!(accepts(s_excl, "9.999999"));
     }
 }

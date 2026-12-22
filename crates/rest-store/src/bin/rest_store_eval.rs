@@ -266,8 +266,10 @@ fn main() -> Result<()> {
         bail!("no replayable samples found");
     }
 
+    let max_sample_len = samples.iter().map(|s| s.tokens.len()).max().unwrap_or(0);
+    let hist_cap = args.max_k.min(max_sample_len);
     let mut m = Metrics {
-        match_len_hist: vec![0; args.max_k + 1],
+        match_len_hist: vec![0; hist_cap + 1],
         ..Default::default()
     };
     let total_steps: usize = samples
@@ -295,7 +297,7 @@ fn main() -> Result<()> {
             m.lat_ns.push(elapsed);
 
             let match_len = hit.as_ref().map(|h| h.match_len).unwrap_or(0);
-            m.match_len_hist[match_len.min(args.max_k)] += 1;
+            m.match_len_hist[match_len.min(hist_cap)] += 1;
 
             let Some(hit) = hit else { continue };
             if hit.match_len < args.min_match {

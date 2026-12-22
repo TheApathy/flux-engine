@@ -194,7 +194,7 @@ class StartupMemoryPolicySourceTests(unittest.TestCase):
         self.assertIn("checked_transpose_product(&[local_experts, n_per_expert_scale])?", scratch)
         self.assertIn("scratch_allocation_bytes == retained_budget.down_scratch_bytes", scratch)
         self.assertLess(scratch.index("ensure_retained_pass_above_floor("), scratch.index("gpu.alloc(scratch_packed_bytes)"))
-        self.assertEqual(scratch.count("gpu.alloc(scratch_pointer_table_bytes)?"), 2)
+        self.assertEqual(scratch.count("scratch_allocs.alloc(scratch_pointer_table_bytes)?"), 2)
         for name in [
             "retained_budget_counts_padded_shared_weights_tables_and_down_scratch",
             "transpose_budget_rejects_size_padding_and_aggregate_overflow",

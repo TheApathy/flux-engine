@@ -173,10 +173,10 @@ async fn send_handler_post(
     let bytes = Bytes::copy_from_slice(payload);
     let resp = match path {
         "/v1/decisions" | "/decisions" => {
-            decisions_handler(State(Arc::clone(host)), HeaderMap::new(), bytes).await
+            decisions_handler(State(Arc::clone(host)), None, HeaderMap::new(), bytes).await
         }
         "/v1/systemone" | "/systemone" => {
-            systemone_handler(State(Arc::clone(host)), HeaderMap::new(), bytes).await
+            systemone_handler(State(Arc::clone(host)), None, HeaderMap::new(), bytes).await
         }
         other => panic!("unexpected test path {other}"),
     };
@@ -806,6 +806,72 @@ fn serve_router_wires_all_four_decisions_and_systemone_routes_and_enforces_auth(
                 "{path} must enforce host auth when configured"
             );
         }
+
+        // Verify TPM settlement on System One / decisions handlers (P1-4).
+        let (base_state, mut req_rx, tok) = fixture_app_state(256);
+        let limiter =
+            crate::rate_limiter::RateLimiter::with_config(crate::rate_limiter::RateLimitConfig {
+                rpm: 0,
+                tpm: 10_000,
+                burst_rpm: 0,
+                burst_tpm: 10_000,
+            });
+        let Ok(mut owned_state) = Arc::try_unwrap(base_state) else {
+            panic!("unique test AppState");
+        };
+        owned_state.rate_limiter = Arc::clone(&limiter);
+        let state_arc = Arc::new(owned_state);
+        let host_with_model = Arc::new(ModelHost::empty());
+        host_with_model.publish(Arc::clone(&state_arc));
+
+        let d = limiter.admit("tenant-dec", 10_000);
+        assert!(d.allowed);
+        let rctx =
+            crate::rate_limiter::RequestContext::new("tenant-dec".to_string(), d.reserved_tokens);
+        let yes_id = tok.encode("Yes").expect("encode Yes")[0];
+        let no_id = tok.encode("No").expect("encode No")[0];
+        let payload = serde_json::to_vec(&json!({
+            "state": "short state",
+            "questions": { "ok": { "type": "noul" } }
+        }))
+        .expect("serialize payload");
+
+        let handler = systemone_handler(
+            State(Arc::clone(&host_with_model)),
+            Some(axum::extract::Extension(rctx)),
+            HeaderMap::new(),
+            Bytes::from(payload),
+        );
+        let scheduler = async move {
+            let InferenceRequest::Blocking { response_tx, .. } =
+                req_rx.recv().await.expect("admitted decision")
+            else {
+                panic!("expected blocking decision request");
+            };
+            let _ = response_tx.send(Ok(InferenceResponse {
+                output_tokens: vec![yes_id],
+                thinking_output_boundary: None,
+                finish_reason: "length".to_string(),
+                time_to_first_token_ms: 1.0,
+                decode_time_ms: 0.0,
+                logprobs: vec![TokenLogprobs {
+                    token_id: yes_id,
+                    logprob: -0.1,
+                    top: vec![(yes_id, -0.1), (no_id, -2.0)],
+                }],
+                prompt_logprobs: Vec::new(),
+                reasoning_tokens: 0,
+                cached_prompt_tokens: 0,
+                think_nudges: 0,
+                stop_cause: None,
+            }));
+        };
+        let (resp, ()) = tokio::join!(handler, scheduler);
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            limiter.admit("tenant-dec", 9_500).allowed,
+            "systemone_handler must refund unused TPM reservation on 200 OK"
+        );
     });
 }
 

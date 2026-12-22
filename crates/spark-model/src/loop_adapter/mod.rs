@@ -71,6 +71,7 @@ pub struct SsmPassLora {
     pub z: Option<PassLoraPair>,
     pub out_proj: Option<PassLoraPair>,
     pub tmp_f32: DevicePtr,
+    pub tmp_f32_elems: usize,
 }
 
 /// Per-pass LoRA bundle attached to a `Qwen3AttentionLayer` (`q_proj` is pre-permuted to planar `[Q|Gate]`).
@@ -81,6 +82,7 @@ pub struct AttnPassLora {
     pub v: Option<PassLoraPair>,
     pub o: Option<PassLoraPair>,
     pub tmp_f32: DevicePtr,
+    pub tmp_f32_elems: usize,
 }
 
 /// Per-pass LoRA bundle attached to a `MoeLayer` (`mlp.gate` + `mlp.shared_expert.{gate,up,down}_proj`).
@@ -91,6 +93,7 @@ pub struct MoePassLora {
     pub shared_up: Option<PassLoraPair>,
     pub shared_down: Option<PassLoraPair>,
     pub tmp_f32: DevicePtr,
+    pub tmp_f32_elems: usize,
 }
 
 /// `HCWorkspaceEntry` (`mode: "gated_workspace"`) weights and host conditioning vectors.
@@ -169,10 +172,11 @@ pub struct DflashBridgeWeights {
     pub rank: usize,
 }
 
-/// Shared device scratch buffers sized to `max_rows` for latent multi-pass execution.
+/// Shared device scratch buffers sized to `(max_rows, max_rank)` for latent multi-pass execution.
 #[derive(Debug, Clone, Copy)]
 pub struct LoopScratch {
     pub max_rows: usize,
+    pub max_rank: usize,
     pub anchor_4h_bf16: DevicePtr,
     pub m0_4h_bf16: DevicePtr,
     pub m_prev_4h_bf16: DevicePtr,

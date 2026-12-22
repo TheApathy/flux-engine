@@ -110,6 +110,7 @@ fn flux_env_alias_key(key: &OsStr) -> Option<String> {
         "FLUX_ACTIVE_ARGV_FILE",
         "FLUX_OPT_OUT",
         "FLUX_THINKING",
+        "FLUX_RECIPE",
         // Read by the server under their FLUX_ names only.
         "FLUX_LOAD_DEBUG",
         "FLUX_LOAD_DEBUG_FILE",
@@ -367,6 +368,7 @@ mod flux_env_alias_tests {
             "FLUX_ACTIVE_ARGV_FILE",
             "FLUX_OPT_OUT",
             "FLUX_THINKING",
+            "FLUX_RECIPE",
             "FLUX_LOAD_DEBUG",
             "FLUX_DEBUG",
             "FLUX_DEBUG_FILTER",

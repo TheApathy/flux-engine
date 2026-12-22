@@ -936,3 +936,60 @@ fn test_parse_qwen4_dense_nested_and_flat_variants() {
     let err_qsa = parse_config(missing_qsa).expect_err("missing QSA fields must fail");
     assert!(err_qsa.to_string().contains("QSA"));
 }
+
+#[test]
+fn test_validate_config_rejects_bad_dims_gqa_overflows_and_null_vision() {
+    // Explicit zero core dimensions and invalid GQA ratio (n_q < n_kv) fail closed.
+    for bad in [
+        r#"{"model_type":"llama","hidden_size":0,"num_hidden_layers":4}"#,
+        r#"{"model_type":"llama","hidden_size":256,"num_hidden_layers":0}"#,
+        r#"{"model_type":"llama","hidden_size":256,"num_hidden_layers":4,"vocab_size":0}"#,
+        r#"{"model_type":"llama","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":2,"num_key_value_heads":4}"#,
+        r#"{"model_type":"llama","hidden_size":256,"num_hidden_layers":4,"num_attention_heads":5,"num_key_value_heads":2}"#,
+        r#"{"model_type":"llama","hidden_size":256,"num_hidden_layers":4,"linear_num_key_heads":18446744073709551615,"linear_key_head_dim":2}"#,
+    ] {
+        assert!(parse_config(bad).is_err(), "expected failure for {bad}");
+    }
+
+    // Top-level eos_token_id fallback when text_config omits it, and null vision_config stays None.
+    let qwen_json = r#"{
+        "model_type": "qwen3_5",
+        "eos_token_id": 248044,
+        "vision_config": null,
+        "text_config": {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 2560,
+            "num_hidden_layers": 4,
+            "num_attention_heads": 16,
+            "num_key_value_heads": 4,
+            "head_dim": 256,
+            "vocab_size": 151936
+        }
+    }"#;
+    let cfg = parse_config(qwen_json).expect("valid qwen3_5 with null vision_config");
+    assert_eq!(cfg.eos_token_id, 248044);
+    assert!(cfg.vision.is_none());
+    assert!(!cfg.is_qwen3_vl());
+
+    // qwen4_exp PLE n-gram head overflow must return Err instead of wrapping.
+    let ple_overflow = r#"{
+        "model_type": "qwen4_text",
+        "hidden_size": 2560,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "ple_embed_dim": 2560,
+        "ple_layer_ids": [1],
+        "ngram_size": 9223372036854775810,
+        "heads_per_ngram": 9223372036854775809
+    }"#;
+    assert!(parse_config(ple_overflow).is_err());
+}

@@ -114,6 +114,21 @@ impl TransformerModel {
         if n == 0 {
             return Ok(Vec::new());
         }
+        for (i, s) in streams.iter().enumerate() {
+            anyhow::ensure!(
+                s.chunk_len > 0,
+                "Batched prefill stream {i} chunk must contain at least one token"
+            );
+            let total = s.prompt_tokens.len();
+            anyhow::ensure!(
+                s.chunk_start
+                    .checked_add(s.chunk_len)
+                    .is_some_and(|end| end <= total),
+                "Batched prefill stream {i} chunk [{}, +{}) exceeds prompt length {total}",
+                s.chunk_start,
+                s.chunk_len
+            );
+        }
         let det_batch = crate::layers::deterministic_batch::deterministic_batch_policy()?;
         if (det_batch.is_enabled() || self.loop_runtime.is_some()) && n > 1 {
             return self.prefill_batch_chunk_canonical_serial(streams, stream);
@@ -255,7 +270,9 @@ impl TransformerModel {
             // floods on hot paths.
             let chunk_lens: Vec<usize> = streams.iter().map(|s| s.chunk_len).collect();
             let chunk_starts: Vec<usize> = streams.iter().map(|s| s.chunk_start).collect();
-            let total: usize = chunk_lens.iter().sum();
+            let total: usize = chunk_lens
+                .iter()
+                .fold(0usize, |acc, &len| acc.saturating_add(len));
             tracing::debug!(
                 target: "atlas::q12",
                 n = n,

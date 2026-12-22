@@ -7,6 +7,7 @@
 use super::macros::MacroValue;
 use super::{EbnfParser, ParseError};
 use crate::grammar::builder::TagDispatchSpec;
+use crate::grammar::functor::tag_dispatch_fsm::validate_tag_dispatch_spec;
 
 impl EbnfParser {
     /// Parse a `TagDispatch(...)` macro call into a `TagDispatch` expr.
@@ -67,6 +68,9 @@ impl EbnfParser {
                     delta,
                 ));
             }
+        }
+        if let Err(msg) = validate_tag_dispatch_spec(&spec) {
+            return Err(self.parse_error(&msg, delta));
         }
         Ok(self.builder.add_tag_dispatch(&spec))
     }

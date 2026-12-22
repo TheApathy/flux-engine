@@ -170,3 +170,35 @@ fn jump_forward_lossy_string_form() {
     let mut m = matcher("root ::= \"abc\"\n");
     assert_eq!(m.find_jump_forward_string_lossy(), "abc");
 }
+
+#[test]
+fn jump_forward_terminates_on_forced_ebnf_cycle() {
+    let mut m = matcher("root ::= \"a\" root\n");
+    let before = accepted_ids(&mut m);
+    let jf = m.find_jump_forward_string();
+    assert_eq!(jf, b"a");
+    assert_eq!(accepted_ids(&mut m), before);
+    assert_eq!(m.num_history_steps(), 0);
+}
+
+#[test]
+fn jump_forward_terminates_on_circular_json_schema() {
+    use crate::compiler::GrammarCompiler;
+    use crate::matcher::fill::MAX_JUMP_FORWARD_BYTES;
+    use crate::tokenizer::{TokenizerInfo, VocabType};
+
+    let mut vocab: Vec<String> = (0u8..128).map(|b| String::from(b as char)).collect();
+    let eos = vocab.len() as i32;
+    vocab.push("<eos>".to_string());
+    let tok = TokenizerInfo::new(&vocab, VocabType::Raw, None, Some(vec![eos]), false);
+    let compiler = GrammarCompiler::new(tok, 1, false, -1);
+    let schema = r##"{"$defs":{"A":{"type":"object","properties":{"a":{"$ref":"#/$defs/A"}},"required":["a"]}},"$ref":"#/$defs/A"}"##;
+    let cg = compiler
+        .compile_json_schema(schema, false, None, None, true, None)
+        .unwrap();
+    let mut m = super::super::GrammarMatcher::from_compiled_grammar(cg);
+    let jf = m.find_jump_forward_string();
+    assert!(!jf.is_empty());
+    assert!(jf.len() <= MAX_JUMP_FORWARD_BYTES);
+    assert_eq!(m.num_history_steps(), 0);
+}

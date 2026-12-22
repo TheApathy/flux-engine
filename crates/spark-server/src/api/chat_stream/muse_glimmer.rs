@@ -299,10 +299,7 @@ pub(super) fn on_done(
     crate::metrics::TTFT_SECONDS.observe(time_to_first_token_ms / 1000.0);
     if let Some(ref rctx) = ctx.req_ctx {
         let actual = (ctx.prompt_len + completion_tokens) as u64;
-        let refund = rctx.reserved_tokens.saturating_sub(actual);
-        if refund > 0 {
-            ctx.state.rate_limiter.refund_tokens(&rctx.identity, refund);
-        }
+        ctx.state.rate_limiter.settle_request(rctx, actual);
     }
     if let (Some(seq), Some(dump)) = (ctx.dump_seq, ctx.state.dump_writer.as_ref()) {
         let body = serde_json::json!({

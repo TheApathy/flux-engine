@@ -12,6 +12,8 @@
 // `or`, `tag`, `triggered_tags`, `tags_with_separator`) live in
 // `parser_tags.rs` — split to keep each file under the 250-line cap.
 
+use ahash::AHashSet;
+
 use super::error::{StructuralTagError, StructuralTagResult};
 use super::format::{Format, SchemaStyle, StructuralTag};
 use super::json_serialize::serialize_compact;
@@ -24,6 +26,9 @@ pub(super) const MAX_FORMAT_DEPTH: u32 = 10_000;
 /// Recursive-descent parser for structural-tag documents.
 pub(super) struct StructuralTagParser {
     pub(super) depth: u32,
+    /// Addresses of `JsonValue` subtrees already known to fail `parse_format`,
+    /// preventing exponential backtracking on untyped nested containers.
+    failed_formats: AHashSet<usize>,
 }
 
 impl StructuralTagParser {
@@ -32,7 +37,11 @@ impl StructuralTagParser {
     pub(super) fn from_json(json: &str) -> StructuralTagResult<StructuralTag> {
         let value = JsonValue::parse(json)
             .map_err(|e| StructuralTagError::json(format!("Failed to parse JSON: {e}")))?;
-        StructuralTagParser { depth: 0 }.parse_structural_tag(&value)
+        StructuralTagParser {
+            depth: 0,
+            failed_formats: AHashSet::new(),
+        }
+        .parse_structural_tag(&value)
     }
 
     /// Port of `StructuralTagParser::ParseStructuralTag`.
@@ -59,12 +68,20 @@ impl StructuralTagParser {
     /// Parse a Format object. The `type` field is checked here.
     /// Port of `StructuralTagParser::ParseFormat`.
     pub(super) fn parse_format(&mut self, value: &JsonValue) -> StructuralTagResult<Format> {
+        let ptr = std::ptr::from_ref(value) as usize;
+        if self.failed_formats.contains(&ptr) {
+            return Err(StructuralTagError::invalid("Invalid format"));
+        }
         self.depth += 1;
         if self.depth > MAX_FORMAT_DEPTH {
+            self.depth -= 1;
             return Err(StructuralTagError::invalid("Format nesting too deep"));
         }
         let result = self.parse_format_inner(value);
         self.depth -= 1;
+        if result.is_err() {
+            self.failed_formats.insert(ptr);
+        }
         result
     }
 
@@ -96,29 +113,47 @@ impl StructuralTagParser {
             };
         }
 
-        // If type is not present, try every format type. Tag is prioritized.
-        if let Ok(tag) = self.parse_tag_obj(obj) {
+        // If type is not present, dispatch by discriminating keys (Tag is
+        // prioritized) and avoid redundant recursive re-parses of `"elements"`
+        // (`sequence` and `or` share identical required keys) or `"tags"`.
+        if find(obj, "begin").is_some()
+            && find(obj, "content").is_some()
+            && find(obj, "end").is_some()
+            && let Ok(tag) = self.parse_tag_obj(obj)
+        {
             return Ok(Format::Tag(tag));
         }
-        if let Ok(f) = parse_const_string(obj) {
+        if find(obj, "value").is_some()
+            && let Ok(f) = parse_const_string(obj)
+        {
             return Ok(f);
         }
-        if let Ok(f) = parse_json_schema(obj, None) {
+        if find(obj, "json_schema").is_some()
+            && let Ok(f) = parse_json_schema(obj, None)
+        {
             return Ok(f);
         }
-        if let Ok(f) = parse_any_text(obj) {
+        if find(obj, "excludes").is_some()
+            && find(obj, "triggers").is_none()
+            && let Ok(f) = parse_any_text(obj)
+        {
             return Ok(f);
         }
-        if let Ok(f) = self.parse_sequence(obj) {
+        if find(obj, "elements").is_some()
+            && let Ok(f) = self.parse_sequence(obj)
+        {
             return Ok(f);
         }
-        if let Ok(f) = self.parse_or(obj) {
+        if find(obj, "triggers").is_some()
+            && find(obj, "tags").is_some()
+            && let Ok(f) = self.parse_triggered_tags(obj)
+        {
             return Ok(f);
         }
-        if let Ok(f) = self.parse_triggered_tags(obj) {
-            return Ok(f);
-        }
-        if let Ok(f) = self.parse_tags_with_separator(obj) {
+        if find(obj, "separator").is_some()
+            && find(obj, "tags").is_some()
+            && let Ok(f) = self.parse_tags_with_separator(obj)
+        {
             return Ok(f);
         }
         Err(StructuralTagError::invalid("Invalid format"))

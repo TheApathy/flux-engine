@@ -24,4 +24,4 @@ pub(crate) use muse_glimmer::parse_muse_glimmer_params;
 pub use quantization::parse_quantization_config;
 pub(crate) use quantization::parse_quantization_config_checked;
 pub(crate) use qwen_yarn::parse_qwen_rope_parameters;
-pub(crate) use vision::parse_vision_config;
+pub(crate) use vision::{parse_vision_config, parse_vision_config_checked};

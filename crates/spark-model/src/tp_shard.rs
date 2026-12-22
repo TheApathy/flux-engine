@@ -21,14 +21,39 @@
 //! while [`shard_quantized_nvfp4`] and [`shard_fp8_block_scaled`] shard
 //! pre-quantized NVFP4 and FP8 block-scaled weights directly on disk layout.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
+use crate::device_allocations::DeviceAllocations;
 use crate::weight_map::DenseWeight;
 
 /// Bytes per BF16 element.
 const BF16_BYTES: usize = 2;
+
+pub(super) fn checked_mul_bytes(a: usize, b: usize, label: &str) -> Result<usize> {
+    a.checked_mul(b)
+        .with_context(|| format!("{label}: byte count overflow ({a} * {b})"))
+}
+
+pub(super) fn checked_add_bytes(a: usize, b: usize, label: &str) -> Result<usize> {
+    a.checked_add(b)
+        .with_context(|| format!("{label}: byte offset overflow ({a} + {b})"))
+}
+
+pub(super) fn checked_ptr_offset(
+    base: DevicePtr,
+    byte_offset: usize,
+    label: &str,
+) -> Result<DevicePtr> {
+    let off_u64 = u64::try_from(byte_offset)
+        .map_err(|_| anyhow::anyhow!("{label}: byte offset {byte_offset} exceeds u64"))?;
+    let addr = base
+        .0
+        .checked_add(off_u64)
+        .ok_or_else(|| anyhow::anyhow!("{label}: pointer {:#x} + {off_u64} overflow", base.0))?;
+    Ok(DevicePtr(addr))
+}
 
 /// TP shard kind for a 2D BF16 weight `[out_dim, in_dim]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,10 +87,11 @@ pub fn shard_dense_bf16(
     tp_size: usize,
     gpu: &dyn GpuBackend,
 ) -> Result<(DevicePtr, usize, usize)> {
-    if tp_size <= 1 || kind == TpShardKind::Replicated {
+    ensure!(tp_size >= 1, "tp_size must be >= 1, got {tp_size}");
+    ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
+    if tp_size == 1 || kind == TpShardKind::Replicated {
         return Ok((src, out_dim, in_dim));
     }
-    ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
     match kind {
         TpShardKind::Replicated => unreachable!("handled above"),
         TpShardKind::ColumnParallel => {
@@ -74,12 +100,15 @@ pub fn shard_dense_bf16(
                 "ColumnParallel: out_dim {out_dim} not divisible by tp_size {tp_size}",
             );
             let local_out = out_dim / tp_size;
-            let row_bytes = in_dim * BF16_BYTES;
-            let local_bytes = local_out * row_bytes;
-            let dst = gpu.alloc(local_bytes)?;
-            let src_offset = tp_rank * local_out * row_bytes;
-            let src_slice = DevicePtr(src.0 + src_offset as u64);
+            let row_bytes = checked_mul_bytes(in_dim, BF16_BYTES, "BF16 ColumnParallel row")?;
+            let local_bytes = checked_mul_bytes(local_out, row_bytes, "BF16 ColumnParallel local")?;
+            let src_offset =
+                checked_mul_bytes(tp_rank, local_bytes, "BF16 ColumnParallel src offset")?;
+            let src_slice = checked_ptr_offset(src, src_offset, "BF16 ColumnParallel src ptr")?;
+            let mut allocs = DeviceAllocations::new(gpu);
+            let dst = allocs.alloc(local_bytes)?;
             gpu.copy_d2d(src_slice, dst, local_bytes)?;
+            allocs.commit();
             Ok((dst, local_out, in_dim))
         }
         TpShardKind::RowParallel => {
@@ -88,22 +117,30 @@ pub fn shard_dense_bf16(
                 "RowParallel: in_dim {in_dim} not divisible by tp_size {tp_size}",
             );
             let local_in = in_dim / tp_size;
-            let local_row_bytes = local_in * BF16_BYTES;
-            let src_row_bytes = in_dim * BF16_BYTES;
-            let local_bytes = out_dim * local_row_bytes;
-            let dst = gpu.alloc(local_bytes)?;
+            let local_row_bytes =
+                checked_mul_bytes(local_in, BF16_BYTES, "BF16 RowParallel local row")?;
+            let src_row_bytes = checked_mul_bytes(in_dim, BF16_BYTES, "BF16 RowParallel src row")?;
+            let local_bytes =
+                checked_mul_bytes(out_dim, local_row_bytes, "BF16 RowParallel local")?;
             // Per-row strided copy: row r of dst comes from row r of src,
             // starting at column `tp_rank * local_in`.
-            let col_offset_bytes = tp_rank * local_row_bytes;
+            let col_offset_bytes =
+                checked_mul_bytes(tp_rank, local_row_bytes, "BF16 RowParallel col offset")?;
+            let mut allocs = DeviceAllocations::new(gpu);
+            let dst = allocs.alloc(local_bytes)?;
             for r in 0..out_dim {
-                let src_off = r * src_row_bytes + col_offset_bytes;
-                let dst_off = r * local_row_bytes;
+                let row_off = checked_mul_bytes(r, src_row_bytes, "BF16 RowParallel src row off")?;
+                let src_off =
+                    checked_add_bytes(row_off, col_offset_bytes, "BF16 RowParallel src off")?;
+                let dst_off =
+                    checked_mul_bytes(r, local_row_bytes, "BF16 RowParallel dst row off")?;
                 gpu.copy_d2d(
-                    DevicePtr(src.0 + src_off as u64),
-                    DevicePtr(dst.0 + dst_off as u64),
+                    checked_ptr_offset(src, src_off, "BF16 RowParallel src ptr")?,
+                    checked_ptr_offset(dst, dst_off, "BF16 RowParallel dst ptr")?,
                     local_row_bytes,
                 )?;
             }
+            allocs.commit();
             Ok((dst, out_dim, local_in))
         }
     }
@@ -118,19 +155,23 @@ pub fn shard_dense_1d_bf16(
     tp_size: usize,
     gpu: &dyn GpuBackend,
 ) -> Result<(DevicePtr, usize)> {
-    if tp_size <= 1 {
+    ensure!(tp_size >= 1, "tp_size must be >= 1, got {tp_size}");
+    ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
+    if tp_size == 1 {
         return Ok((src, dim));
     }
-    ensure!(tp_rank < tp_size, "tp_rank {tp_rank} >= tp_size {tp_size}");
     ensure!(
         dim.is_multiple_of(tp_size),
         "shard_dense_1d_bf16: dim {dim} not divisible by tp_size {tp_size}",
     );
     let local_dim = dim / tp_size;
-    let local_bytes = local_dim * BF16_BYTES;
-    let dst = gpu.alloc(local_bytes)?;
-    let src_offset = tp_rank * local_bytes;
-    gpu.copy_d2d(DevicePtr(src.0 + src_offset as u64), dst, local_bytes)?;
+    let local_bytes = checked_mul_bytes(local_dim, BF16_BYTES, "BF16 1D local")?;
+    let src_offset = checked_mul_bytes(tp_rank, local_bytes, "BF16 1D src offset")?;
+    let src_slice = checked_ptr_offset(src, src_offset, "BF16 1D src ptr")?;
+    let mut allocs = DeviceAllocations::new(gpu);
+    let dst = allocs.alloc(local_bytes)?;
+    gpu.copy_d2d(src_slice, dst, local_bytes)?;
+    allocs.commit();
     Ok((dst, local_dim))
 }
 
@@ -310,16 +351,25 @@ pub struct TpMoeDims {
 }
 
 impl TpMoeDims {
-    pub fn from_config(config: &ModelConfig) -> Self {
+    pub fn from_config(config: &ModelConfig) -> Result<Self> {
         let tp_size = config.tp_world_size.max(1);
+        ensure!(
+            config.tp_rank < tp_size,
+            "TpMoeDims: tp_rank {} >= tp_size {tp_size}",
+            config.tp_rank
+        );
         let full_inter = config.moe_intermediate_size;
-        Self {
+        ensure!(
+            full_inter.is_multiple_of(tp_size),
+            "TpMoeDims: moe_intermediate_size {full_inter} is not divisible by tp_size {tp_size}"
+        );
+        Ok(Self {
             tp_rank: config.tp_rank,
             tp_size,
             h: config.hidden_size,
             full_inter,
             local_inter: full_inter / tp_size,
-        }
+        })
     }
 
     /// `(out_dim, in_dim, kind)` for one of `gate_proj` / `up_proj` /

@@ -26,8 +26,12 @@ impl VisionEncoder {
     ) -> Result<usize> {
         let ms = self.spatial_merge_size;
         anyhow::ensure!(
-            ms > 0 && grid_h.is_multiple_of(ms) && grid_w.is_multiple_of(ms),
-            "vision grid ({grid_h}x{grid_w}) must be divisible by spatial_merge_size={ms}"
+            ms > 0
+                && grid_h >= ms
+                && grid_w >= ms
+                && grid_h.is_multiple_of(ms)
+                && grid_w.is_multiple_of(ms),
+            "vision grid ({grid_h}x{grid_w}) must be non-zero and divisible by spatial_merge_size={ms}"
         );
         let p = grid_h
             .checked_mul(grid_w)
@@ -155,5 +159,63 @@ impl VisionEncoder {
         )?;
 
         Ok(total_rows)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use spark_runtime::gpu::mock::MockGpuBackend;
+    use spark_runtime::gpu::{DevicePtr, GpuBackend};
+
+    use super::super::super::{MergerLayer, VisionEncoder};
+
+    fn dummy_merger() -> MergerLayer {
+        MergerLayer {
+            norm_w: DevicePtr::NULL,
+            norm_b: DevicePtr::NULL,
+            fc1_w: DevicePtr::NULL,
+            fc1_b: DevicePtr::NULL,
+            fc2_w: DevicePtr::NULL,
+            fc2_b: DevicePtr::NULL,
+        }
+    }
+
+    #[test]
+    fn forward_rejects_zero_or_undersized_grid_before_kernel_launch() {
+        let gpu = MockGpuBackend::new();
+        // 4 pos_embed rows (2x2 square grid) * hidden_size=16 * 2 bytes (BF16).
+        let pos_embed = gpu.alloc(4 * 16 * 2).expect("alloc pos_embed");
+        let enc = VisionEncoder::new(
+            DevicePtr::NULL,
+            DevicePtr::NULL,
+            pos_embed,
+            4,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            dummy_merger(),
+            16, // hidden_size
+            2,  // num_heads (head_dim=8)
+            2,  // spatial_merge_size
+            16, // out_hidden_size
+            48, // intermediate_size >= 3 * 16
+            &gpu,
+        )
+        .expect("VisionEncoder::new");
+
+        for (grid_h, grid_w) in [(0, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
+            let Err(err) = enc.forward(&[], grid_h, grid_w, &gpu, 0) else {
+                panic!("expected grid ({grid_h}x{grid_w}) to be rejected");
+            };
+            assert!(
+                err.to_string().contains("must be non-zero and divisible"),
+                "unexpected error for ({grid_h}x{grid_w}): {err}"
+            );
+        }
+        assert_eq!(
+            gpu.launch_count(),
+            0,
+            "rejected vision grids must never launch any CUDA kernel"
+        );
     }
 }

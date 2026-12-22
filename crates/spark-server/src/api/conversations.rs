@@ -157,10 +157,31 @@ pub async fn create_conversation(
             Some("items_too_many"),
         );
     }
-    let snap = state
+    match state
         .conversation_store
-        .create_snapshot(items, req.metadata.unwrap_or_default());
-    Json(conversation_body(&snap)).into_response()
+        .create_snapshot(items, req.metadata.unwrap_or_default())
+    {
+        Ok(snap) => Json(conversation_body(&snap)).into_response(),
+        Err(crate::conversation_store::CreateConversationError::InvalidMetadata(err)) => {
+            openai_error_response_with_param(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                Some("metadata"),
+                Some("invalid_metadata"),
+            )
+        }
+        Err(crate::conversation_store::CreateConversationError::ConversationFull {
+            max_items,
+            max_bytes,
+        }) => openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Conversation exceeded storage limits (max {max_items} items, {max_bytes} bytes)."
+            ),
+            Some("metadata"),
+            Some("conversation_limit_exceeded"),
+        ),
+    }
 }
 
 /// GET /v1/conversations/{id}
@@ -195,12 +216,33 @@ pub async fn update_conversation(
         }
     };
     match state.conversation_store.update_metadata(&id, req.metadata) {
-        Some(snap) => Json(conversation_body(&snap)).into_response(),
-        None => openai_error_response_with_param(
-            StatusCode::NOT_FOUND,
-            format!("Conversation '{id}' not found."),
-            Some("id"),
-            Some("conversation_not_found"),
+        Ok(snap) => Json(conversation_body(&snap)).into_response(),
+        Err(crate::conversation_store::UpdateMetadataError::NotFound) => {
+            openai_error_response_with_param(
+                StatusCode::NOT_FOUND,
+                format!("Conversation '{id}' not found."),
+                Some("id"),
+                Some("conversation_not_found"),
+            )
+        }
+        Err(crate::conversation_store::UpdateMetadataError::InvalidMetadata(err)) => {
+            openai_error_response_with_param(
+                StatusCode::BAD_REQUEST,
+                err.to_string(),
+                Some("metadata"),
+                Some("invalid_metadata"),
+            )
+        }
+        Err(crate::conversation_store::UpdateMetadataError::ConversationFull {
+            max_items,
+            max_bytes,
+        }) => openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "Conversation '{id}' exceeded storage limits (max {max_items} items, {max_bytes} bytes)."
+            ),
+            Some("metadata"),
+            Some("conversation_limit_exceeded"),
         ),
     }
 }

@@ -83,7 +83,10 @@ pub fn solve_right_procrustes(
 /// Compute orthogonality error `||R^T R - I||_F` for a `[dim, dim]` matrix.
 #[must_use]
 pub fn orthogonality_error(r_mat: &[f64], dim: usize) -> f64 {
-    if dim == 0 || r_mat.len() != dim * dim {
+    let Some(dd) = dim.checked_mul(dim) else {
+        return f64::INFINITY;
+    };
+    if dim == 0 || r_mat.len() != dd {
         return f64::INFINITY;
     }
     let rt = transpose_f64(r_mat, dim, dim);
@@ -133,5 +136,6 @@ mod tests {
             res.initial_frob_err
         );
         assert!(solve_right_procrustes(&[1.0, f64::NAN, 0.0, 1.0], &[1.0; 4], 2, 2).is_err());
+        assert!(orthogonality_error(&[], 1usize << 32).is_infinite());
     }
 }

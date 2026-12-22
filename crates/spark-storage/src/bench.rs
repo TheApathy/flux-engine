@@ -87,6 +87,67 @@ fn rand_offset(file_bytes: u64, io_bytes: usize, i: usize) -> u64 {
     pseudo * RAND_IO_BYTES as u64
 }
 
+/// RAII guard for `bench_cufile` handle & optional buffer registration.
+struct CuFileBenchGuard<'a> {
+    cufile: &'a cufile_sys::CuFile,
+    handle: cufile_sys::CUfileHandle_t,
+    buf_ptr: Option<*const c_void>,
+}
+
+impl Drop for CuFileBenchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.buf_ptr {
+            // SAFETY: `ptr` was successfully registered via `cufile.buf_register`
+            // and is deregistered once here before handle deregistration.
+            unsafe {
+                let _ = self.cufile.buf_deregister(ptr);
+            }
+        }
+        // SAFETY: `self.handle` was successfully registered via `cufile.handle_register`
+        // and is deregistered once here.
+        unsafe {
+            self.cufile.handle_deregister(self.handle);
+        }
+    }
+}
+
+/// RAII guard ensuring any submitted SQPOLL `io_uring` read completes or is
+/// synchronously drained before `&mut PinnedBuffer` is reused or dropped.
+struct BenchRingGuard<'a> {
+    ring: &'a mut io_uring::IoUring,
+    in_flight: usize,
+}
+
+impl Drop for BenchRingGuard<'_> {
+    fn drop(&mut self) {
+        if self.in_flight == 0 {
+            return;
+        }
+        let _ = self
+            .ring
+            .submitter()
+            .register_sync_cancel(None, io_uring::types::CancelBuilder::any());
+        while self.in_flight > 0 {
+            let popped = self.ring.completion().count();
+            self.in_flight = self.in_flight.saturating_sub(popped);
+            if self.in_flight == 0 {
+                return;
+            }
+            match self.ring.submit_and_wait(1) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    eprintln!(
+                        "fatal: bench_io_uring failed to drain {} in-flight SQE(s) on exit ({e}); aborting before pinned buffer reuse/drop",
+                        self.in_flight
+                    );
+                    std::process::abort();
+                }
+            }
+        }
+    }
+}
+
 pub fn bench_cufile(
     cufile: &cufile_sys::CuFile,
     fd: RawFd,
@@ -97,7 +158,7 @@ pub fn bench_cufile(
     sequential: bool,
 ) -> Result<BenchResult> {
     use cufile_sys::*;
-    let seq_slots = validate_bench_bounds(file_bytes, dev.bytes, None, io_bytes)?;
+    let seq_slots = validate_bench_bounds(file_bytes, dev.bytes(), None, io_bytes)?;
     let mut descr = CUfileDescr_t {
         type_: CU_FILE_HANDLE_TYPE_OPAQUE_FD,
         handle: CUfileDescrHandle::from_fd(fd),
@@ -106,7 +167,7 @@ pub fn bench_cufile(
     let mut handle: CUfileHandle_t = std::ptr::null_mut();
     // SAFETY: `cufile` is a loaded `CuFile` table, `&mut handle` is a valid out-pointer,
     // and `&mut descr` is an initialized `CUfileDescr_t` wrapping open `fd`.
-    let err = unsafe { (cufile.handle_register)(&mut handle, &mut descr) };
+    let err = unsafe { cufile.handle_register(&mut handle, &mut descr) };
     if err.err != CU_FILE_SUCCESS {
         bail!(
             "cuFileHandleRegister failed: {} ({})",
@@ -114,33 +175,66 @@ pub fn bench_cufile(
             err_to_str(err.err)
         );
     }
-    // SAFETY: `dev.ptr` points to a valid CUDA device allocation of `dev.bytes` bytes.
-    let _ = unsafe { (cufile.buf_register)(dev.ptr as *const c_void, dev.bytes, 0) };
+    let mut guard = CuFileBenchGuard {
+        cufile,
+        handle,
+        buf_ptr: None,
+    };
+    // SAFETY: `dev.ptr()` points to a valid CUDA device allocation of `dev.bytes()` bytes.
+    let reg_err = unsafe { cufile.buf_register(dev.ptr() as *const c_void, dev.bytes(), 0) };
+    if reg_err.err == CU_FILE_SUCCESS {
+        guard.buf_ptr = Some(dev.ptr() as *const c_void);
+    } else {
+        tracing::warn!(
+            "cuFileBufRegister failed ({} / {}); continuing without pre-registered device buffer",
+            reg_err.err,
+            err_to_str(reg_err.err)
+        );
+    }
     let t = Instant::now();
     for i in 0..iters {
-        let off = if sequential {
+        let base_off = if sequential {
             seq_offset(seq_slots, io_bytes, i) as i64
         } else {
             rand_offset(file_bytes, io_bytes, i) as i64
         };
-        // SAFETY: `handle` is registered above, `dev.ptr` spans at least `io_bytes`
-        // device bytes (validated above), and `off + io_bytes <= file_bytes`.
-        let n = unsafe { (cufile.read)(handle, dev.ptr as *mut c_void, io_bytes, off as _, 0) };
-        if n != io_bytes as isize {
-            // SAFETY: Deregistering the same `dev.ptr` and `handle` registered above on error exit.
-            unsafe {
-                let _ = (cufile.buf_deregister)(dev.ptr as *const c_void);
-                (cufile.handle_deregister)(handle);
+        let mut done = 0usize;
+        while done < io_bytes {
+            let cur_off = base_off + done as i64;
+            let rem = io_bytes - done;
+            // SAFETY: `guard.handle` is registered above, `dev.ptr()` spans at least
+            // `io_bytes` device bytes (validated above), and `cur_off + rem <= file_bytes`.
+            let n = unsafe {
+                cufile.read(
+                    guard.handle,
+                    dev.ptr() as *mut c_void,
+                    rem,
+                    cur_off as _,
+                    done as _,
+                )
+            };
+            if n < -CUFILEOP_BASE_ERR as isize {
+                let cufile_err = (-n) as i32;
+                bail!(
+                    "cuFileRead failed with CUfileOpError {cufile_err} ({})",
+                    err_to_str(cufile_err)
+                );
             }
-            bail!("cuFileRead returned {n}, expected {io_bytes}");
+            if n == -1 {
+                let os_err = std::io::Error::last_os_error();
+                if os_err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                bail!("cuFileRead failed with POSIX errno: {os_err}");
+            }
+            if n <= 0 {
+                bail!("cuFileRead returned {n} after {done}/{io_bytes} bytes");
+            }
+            done += n as usize;
         }
     }
     let dt = t.elapsed().as_secs_f64();
-    // SAFETY: Deregistering the same `dev.ptr` and `handle` registered above at benchmark end.
-    unsafe {
-        let _ = (cufile.buf_deregister)(dev.ptr as *const c_void);
-        (cufile.handle_deregister)(handle);
-    }
+    drop(guard);
     let bytes = (io_bytes * iters) as f64;
     Ok(BenchResult {
         mib_per_sec: bytes / dt / (1024.0 * 1024.0),
@@ -161,7 +255,7 @@ pub fn bench_io_uring(
     sequential: bool,
 ) -> Result<BenchResult> {
     use io_uring::{IoUring, opcode, types};
-    let seq_slots = validate_bench_bounds(file_bytes, dev.bytes, Some(pinned.len()), io_bytes)?;
+    let seq_slots = validate_bench_bounds(file_bytes, dev.bytes(), Some(pinned.len()), io_bytes)?;
     anyhow::ensure!(
         io_bytes <= i32::MAX as usize,
         "bench_io_uring io_bytes ({io_bytes}) exceeds i32::MAX"
@@ -170,39 +264,61 @@ pub fn bench_io_uring(
         .setup_sqpoll(2_000)
         .build(64)
         .context("io_uring setup_sqpoll")?;
+    let mut guard = BenchRingGuard {
+        ring: &mut ring,
+        in_flight: 0,
+    };
     let t = Instant::now();
     let chunk = io_bytes;
     let host_ptr = pinned.as_mut_ptr().cast::<u8>();
     for i in 0..iters {
-        let off = if sequential {
+        let base_off = if sequential {
             seq_offset(seq_slots, chunk, i)
         } else {
             rand_offset(file_bytes, chunk, i)
         };
-        let read_e = opcode::Read::new(types::Fd(fd), host_ptr, chunk as u32)
-            .offset(off)
-            .build()
-            .user_data(0);
-        // SAFETY: `fd` is open, `host_ptr` points to `pinned` with `pinned.len() >= chunk`
-        // (validated above), and we wait for completion synchronously before reusing `pinned`.
-        unsafe {
-            ring.submission()
-                .push(&read_e)
-                .map_err(|_| anyhow::anyhow!("sq full"))?
-        };
-        ring.submit_and_wait(1)
-            .context("io_uring submit_and_wait")?;
-        let mut cq = ring.completion();
-        let entry: io_uring::cqueue::Entry = cq.next().expect("cqe");
-        if entry.result() != chunk as i32 {
-            bail!(
-                "io_uring read returned {}, expected {}",
-                entry.result(),
-                chunk
-            );
+        let mut done = 0usize;
+        while done < chunk {
+            let rem = (chunk - done) as u32;
+            // SAFETY: `done < chunk <= pinned.len()` validated above.
+            let dst = unsafe { host_ptr.add(done) };
+            let read_e = opcode::Read::new(types::Fd(fd), dst, rem)
+                .offset(base_off + done as u64)
+                .build()
+                .user_data(0);
+            // SAFETY: `fd` is open, `dst..dst+rem` lies inside `pinned`, and
+            // `BenchRingGuard` guarantees all submitted SQEs are drained before
+            // `bench_io_uring` returns or drops `pinned`.
+            unsafe {
+                guard
+                    .ring
+                    .submission()
+                    .push(&read_e)
+                    .map_err(|_| anyhow::anyhow!("sq full"))?
+            };
+            guard.in_flight += 1;
+            loop {
+                match guard.ring.submit_and_wait(1) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e).context("io_uring submit_and_wait"),
+                }
+            }
+            let res = {
+                let mut cq = guard.ring.completion();
+                let entry: io_uring::cqueue::Entry = cq.next().expect("cqe");
+                guard.in_flight = guard.in_flight.saturating_sub(1);
+                entry.result()
+            };
+            if res == -libc::EINTR {
+                continue;
+            }
+            if res <= 0 {
+                bail!("io_uring read returned {res} after {done}/{chunk} bytes");
+            }
+            done += res as usize;
         }
-        drop(cq);
-        copy_h_to_d_pinned(dev.ptr, pinned.pinned_slice(chunk)?, ctx.stream)?;
+        copy_h_to_d_pinned(dev.ptr(), pinned.pinned_slice(chunk)?, ctx.stream())?;
     }
     let dt = t.elapsed().as_secs_f64();
     let bytes = (io_bytes * iters) as f64;
@@ -224,7 +340,7 @@ pub fn bench_posix(
     iters: usize,
     sequential: bool,
 ) -> Result<BenchResult> {
-    let seq_slots = validate_bench_bounds(file_bytes, dev.bytes, Some(pinned.len()), io_bytes)?;
+    let seq_slots = validate_bench_bounds(file_bytes, dev.bytes(), Some(pinned.len()), io_bytes)?;
     let host_ptr = pinned.as_mut_ptr().cast::<u8>();
     let t = Instant::now();
     for i in 0..iters {
@@ -233,16 +349,8 @@ pub fn bench_posix(
         } else {
             rand_offset(file_bytes, io_bytes, i) as i64
         };
-        // SAFETY: `fd` is open, `host_ptr` points to `pinned` with `pinned.len() >= io_bytes`
-        // (validated above), and `off + io_bytes <= file_bytes`.
-        let n = unsafe { libc::pread(fd, host_ptr as *mut c_void, io_bytes, off) };
-        if n != io_bytes as isize {
-            bail!(
-                "pread returned {n}, expected {io_bytes} (errno {})",
-                std::io::Error::last_os_error()
-            );
-        }
-        copy_h_to_d_pinned(dev.ptr, pinned.pinned_slice(io_bytes)?, ctx.stream)?;
+        crate::backend::posix::pread_exact_retry(fd, host_ptr, io_bytes, off)?;
+        copy_h_to_d_pinned(dev.ptr(), pinned.pinned_slice(io_bytes)?, ctx.stream())?;
     }
     let dt = t.elapsed().as_secs_f64();
     let bytes = (io_bytes * iters) as f64;

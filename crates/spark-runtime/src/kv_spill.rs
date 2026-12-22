@@ -8,6 +8,7 @@
 
 use crate::wht_int4::{self, SWAP_WHT_INT4_MAGIC, SwapKvQuant, resolve_swap_kv_quant_from_env};
 use anyhow::{Result, ensure};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
@@ -18,6 +19,7 @@ pub struct KvSpillManager {
     next_id: u64,
     max_bytes: u64,
     used_bytes: u64,
+    recorded_files: HashMap<u64, u64>,
     kv_quant: SwapKvQuant,
 }
 
@@ -61,6 +63,7 @@ impl KvSpillManager {
             next_id: 0,
             max_bytes,
             used_bytes: 0,
+            recorded_files: HashMap::new(),
             kv_quant,
         })
     }
@@ -180,20 +183,26 @@ impl KvSpillManager {
         Ok(BufReader::new(file))
     }
 
-    /// Remove a swap file and reclaim its disk usage.
+    /// Remove a swap file and reclaim only previously recorded disk usage.
     pub fn remove_file(&mut self, id: u64) -> Result<()> {
         let path = self.file_path(id);
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
         fs::remove_file(&path)?;
-        self.used_bytes = self.used_bytes.saturating_sub(size);
+        if let Some(recorded_size) = self.recorded_files.remove(&id) {
+            self.used_bytes = self.used_bytes.saturating_sub(recorded_size);
+        }
         Ok(())
     }
 
-    /// Record bytes written to a swap file (call after flush).
+    /// Record bytes written to a swap file (call after flush). Idempotent per `id`.
     pub fn record_usage(&mut self, id: u64) {
         let path = self.file_path(id);
         if let Ok(meta) = fs::metadata(&path) {
-            self.used_bytes = self.used_bytes.saturating_add(meta.len());
+            let len = meta.len();
+            if let Some(prev) = self.recorded_files.insert(id, len) {
+                self.used_bytes = self.used_bytes.saturating_sub(prev).saturating_add(len);
+            } else {
+                self.used_bytes = self.used_bytes.saturating_add(len);
+            }
         }
     }
 
@@ -425,6 +434,44 @@ mod tests {
         );
 
         drop(wht_mgr);
+        drop(mgr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_removing_unrecorded_failed_swap_file_does_not_underflow_live_usage() {
+        let dir = temp_dir();
+        let mut mgr = KvSpillManager::with_kv_quant(dir.clone(), 512, SwapKvQuant::None).unwrap();
+
+        // Live swap file consumes the full 512-byte budget.
+        let (live_id, mut live_writer) = mgr.create_file().unwrap();
+        live_writer.write_all(&[0xAAu8; 512]).unwrap();
+        live_writer.flush().unwrap();
+        drop(live_writer);
+        mgr.record_usage(live_id);
+        assert_eq!(mgr.used_bytes(), 512);
+        assert!(!mgr.has_space(1));
+
+        // Recording the same file id a second time must not double-count it.
+        mgr.record_usage(live_id);
+        assert_eq!(mgr.used_bytes(), 512);
+
+        // Simulated failed swap-out: partial bytes flushed, `record_usage` skipped, then
+        // `remove_file` cleans up the partial file. Must NOT subtract from `live_id`'s usage.
+        let (failed_id, mut failed_writer) = mgr.create_file().unwrap();
+        failed_writer.write_all(&[0xBBu8; 400]).unwrap();
+        failed_writer.flush().unwrap();
+        drop(failed_writer);
+        mgr.remove_file(failed_id).unwrap();
+
+        assert_eq!(mgr.used_bytes(), 512);
+        assert!(!mgr.has_space(1));
+
+        // Removing the live file reclaims its exact 512 bytes.
+        mgr.remove_file(live_id).unwrap();
+        assert_eq!(mgr.used_bytes(), 0);
+        assert!(mgr.has_space(512));
+
         drop(mgr);
         let _ = fs::remove_dir_all(&dir);
     }

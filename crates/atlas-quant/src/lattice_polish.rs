@@ -67,7 +67,7 @@ fn upper_ldl_u(h: &[f64], cols: usize) -> Result<Vec<f64>, PolishError> {
     let mut trace = 0.0_f64;
     for i in 0..cols {
         for j in 0..cols {
-            a[i * cols + j] = 0.5 * (h[i * cols + j] + h[j * cols + i]);
+            a[i * cols + j] = 0.5 * h[i * cols + j] + 0.5 * h[j * cols + i];
         }
         trace += a[i * cols + i].max(0.0);
     }
@@ -138,7 +138,6 @@ pub fn babai_ldlq_init(
         if s <= 0.0 {
             continue;
         }
-        let inv_s = 1.0 / s;
         let w_row = &w[r * cols..(r + 1) * cols];
         let q_row = &mut q[r * cols..(r + 1) * cols];
         let mut e_row = vec![0.0_f64; cols];
@@ -148,7 +147,11 @@ pub fn babai_ldlq_init(
                 feedback += e_row[i] * u[i * cols + c];
             }
             let target = w_row[c] + feedback;
-            let qv = (target * inv_s).round().clamp(-qmax, qmax) * s;
+            let qv = if target == 0.0 {
+                0.0
+            } else {
+                (target / s).round().clamp(-qmax, qmax) * s
+            };
             q_row[c] = qv;
             e_row[c] = w_row[c] - qv;
         }
@@ -189,8 +192,24 @@ pub fn polish_ccd_and_2opt(
     }
     validate_sym_psd(h, cols, "polish_ccd_and_2opt")?;
 
-    let qmax = ((1i32 << (cfg.bits - 1)) - 1) as f64;
+    let qmax_i32 = (1i32 << (cfg.bits - 1)) - 1;
+    let qmax = f64::from(qmax_i32);
     let mut q = q_init.to_vec();
+    let mut q_int = vec![0i32; n_elems];
+    for (r, &s) in row_scales.iter().enumerate() {
+        if s <= 0.0 {
+            continue;
+        }
+        let row_off = r * cols;
+        for j in 0..cols {
+            let v = q[row_off + j];
+            q_int[row_off + j] = if v == 0.0 {
+                0
+            } else {
+                (v / s).round().clamp(-qmax, qmax) as i32
+            };
+        }
+    }
     let initial_h_mse = hessian_mse(w, &q, h, rows, cols);
     let mut cur_h_mse = initial_h_mse;
     let mut trace = Vec::new();
@@ -215,23 +234,32 @@ pub fn polish_ccd_and_2opt(
                 let hjj = h[j * cols + j];
                 let grj = g[row_off + j];
                 let q_cur = q[row_off + j];
+                let z_cur = q_int[row_off + j];
 
+                let mut best_d_int = 0i32;
                 let mut best_delta = 0.0_f64;
                 let mut best_obj = -1e-12_f64;
 
-                for &step in &[-s, s] {
+                for &d_int in &[-1i32, 1i32] {
+                    let z_new = z_cur + d_int;
+                    if !(-qmax_i32..=qmax_i32).contains(&z_new) {
+                        continue;
+                    }
+                    let step = f64::from(d_int) * s;
                     let q_new = q_cur + step;
-                    if q_new.abs() > max_val + 1e-9 {
+                    if q_new.abs() > max_val * (1.0 + 1e-9) {
                         continue;
                     }
                     let d_obj = hjj * step * step + 2.0 * grj * step;
                     if d_obj < best_obj {
                         best_obj = d_obj;
                         best_delta = step;
+                        best_d_int = d_int;
                     }
                 }
 
-                if best_delta != 0.0 {
+                if best_d_int != 0 {
+                    q_int[row_off + j] += best_d_int;
                     q[row_off + j] += best_delta;
                     let h_row = &h[j * cols..(j + 1) * cols];
                     let g_row = &mut g[row_off..row_off + cols];
@@ -271,17 +299,29 @@ pub fn polish_ccd_and_2opt(
                     let hij = h[i * cols + j];
                     let qi = q[row_off + i];
                     let qj = q[row_off + j];
+                    let zi = q_int[row_off + i];
+                    let zj = q_int[row_off + j];
                     let gri = g[row_off + i];
                     let grj = g[row_off + j];
 
                     let mut best_pair = None;
                     let mut best_obj = -1e-12_f64;
-                    for &di in &[-s, s] {
-                        if (qi + di).abs() > max_val + 1e-9 {
+                    for &d_int_i in &[-1i32, 1i32] {
+                        let zi_new = zi + d_int_i;
+                        if !(-qmax_i32..=qmax_i32).contains(&zi_new) {
                             continue;
                         }
-                        for &dj in &[-s, s] {
-                            if (qj + dj).abs() > max_val + 1e-9 {
+                        let di = f64::from(d_int_i) * s;
+                        if (qi + di).abs() > max_val * (1.0 + 1e-9) {
+                            continue;
+                        }
+                        for &d_int_j in &[-1i32, 1i32] {
+                            let zj_new = zj + d_int_j;
+                            if !(-qmax_i32..=qmax_i32).contains(&zj_new) {
+                                continue;
+                            }
+                            let dj = f64::from(d_int_j) * s;
+                            if (qj + dj).abs() > max_val * (1.0 + 1e-9) {
                                 continue;
                             }
                             let d_obj = hii * di * di
@@ -291,12 +331,14 @@ pub fn polish_ccd_and_2opt(
                                 + 2.0 * grj * dj;
                             if d_obj < best_obj {
                                 best_obj = d_obj;
-                                best_pair = Some((di, dj));
+                                best_pair = Some((d_int_i, d_int_j, di, dj));
                             }
                         }
                     }
 
-                    if let Some((di, dj)) = best_pair {
+                    if let Some((d_int_i, d_int_j, di, dj)) = best_pair {
+                        q_int[row_off + i] += d_int_i;
+                        q_int[row_off + j] += d_int_j;
                         q[row_off + i] += di;
                         q[row_off + j] += dj;
                         let hi_row = &h[i * cols..(i + 1) * cols];
@@ -401,6 +443,24 @@ mod tests {
                 PolishConfig::default(),
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn regression_babai_subnormal_and_polish_integer_grid_bounds() {
+        let q = babai_ldlq_init(&[0.0], &[1.0], &[1e-320], 1, 1, 4).unwrap();
+        assert_eq!(q, vec![0.0]);
+
+        let cfg = PolishConfig {
+            bits: 2,
+            ccd_sweeps: 5,
+            top_fisher_cols: 0,
+        };
+        let pr = polish_ccd_and_2opt(&[5e-10], &[1e-10], &[1e10], &[1e-10], 1, 1, cfg).unwrap();
+        assert!(
+            pr.quantized[0].abs() <= 1e-10 * (1.0 + 1e-9),
+            "exceeded 2-bit integer range: {:?}",
+            pr.quantized
         );
     }
 }

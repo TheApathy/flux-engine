@@ -397,3 +397,85 @@ fn marconi_skip_lineage_admits_suffix_and_rejects_mismatches() {
     };
     assert!(ready(2048, 2048) && !ready(2048, 1024) && !ready(1023, 1023));
 }
+
+#[test]
+fn single_chunk_and_core32_enforce_lower_row_bound() {
+    use super::{TILE32_ROWS, admit_surface_for_geometry_and_tile, min_admitted_rows};
+    let tail_geom = super::super::ChunkGeometry {
+        rows: 2048,
+        total: 8192,
+        tail: true,
+    };
+    let no_tail_geom = super::super::ChunkGeometry {
+        rows: 2048,
+        total: 8192,
+        tail: false,
+    };
+    // tail=true rejects 1-row prompt; accepts >= 2.
+    assert!(
+        admit_surface_for_geometry_and_tile(
+            false, 0, 0, 1, 1, true, false, true, true, false, tail_geom, TILE_ROWS
+        )
+        .is_err()
+    );
+    assert!(
+        admit_surface_for_geometry_and_tile(
+            false, 0, 0, 2, 2, true, false, true, true, false, tail_geom, TILE_ROWS
+        )
+        .is_ok()
+    );
+    // tail=false with CORE16 rejects 15 rows; with CORE32 rejects 16 rows (W_ATTN16_GATE).
+    assert!(
+        admit_surface_for_geometry_and_tile(
+            false,
+            0,
+            0,
+            15,
+            15,
+            true,
+            false,
+            true,
+            true,
+            false,
+            no_tail_geom,
+            TILE_ROWS
+        )
+        .is_err()
+    );
+    assert!(
+        admit_surface_for_geometry_and_tile(
+            false,
+            0,
+            0,
+            16,
+            16,
+            true,
+            false,
+            true,
+            true,
+            false,
+            no_tail_geom,
+            TILE32_ROWS
+        )
+        .is_err()
+    );
+    assert!(
+        admit_surface_for_geometry_and_tile(
+            false,
+            0,
+            0,
+            32,
+            32,
+            true,
+            false,
+            true,
+            true,
+            false,
+            no_tail_geom,
+            TILE32_ROWS
+        )
+        .is_ok()
+    );
+    assert_eq!(min_admitted_rows(false, TILE32_ROWS), 32);
+    assert_eq!(min_admitted_rows(true, TILE32_ROWS), 2);
+}

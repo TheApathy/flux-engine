@@ -32,14 +32,27 @@ pub(crate) fn apply_observability_headers(
     }
     // Static "effectively unlimited" fallbacks when rate limiting is disabled.
     // Never overwrite real headers already set by `rate_limit_middleware`
-    // (including on 429 responses).
+    // (including on 429 responses) and do not backfill a disabled dimension
+    // when the other dimension is actively rate-limited.
+    let has_real_rate_limit_headers = headers
+        .contains_key(HeaderName::from_static("x-ratelimit-limit-requests"))
+        || headers.contains_key(HeaderName::from_static("x-ratelimit-limit-tokens"));
+    if !has_real_rate_limit_headers {
+        for (k, v) in [
+            ("x-ratelimit-limit-requests", "1000000"),
+            ("x-ratelimit-remaining-requests", "999999"),
+            ("x-ratelimit-reset-requests", "0s"),
+            ("x-ratelimit-limit-tokens", "1000000000"),
+            ("x-ratelimit-remaining-tokens", "999999999"),
+            ("x-ratelimit-reset-tokens", "0s"),
+        ] {
+            let name = HeaderName::from_static(k);
+            if !headers.contains_key(&name) {
+                headers.insert(name, HeaderValue::from_static(v));
+            }
+        }
+    }
     for (k, v) in [
-        ("x-ratelimit-limit-requests", "1000000"),
-        ("x-ratelimit-remaining-requests", "999999"),
-        ("x-ratelimit-reset-requests", "0s"),
-        ("x-ratelimit-limit-tokens", "1000000000"),
-        ("x-ratelimit-remaining-tokens", "999999999"),
-        ("x-ratelimit-reset-tokens", "0s"),
         ("openai-organization", "atlas-local"),
         ("openai-version", "2026-01-01"),
     ] {
@@ -297,8 +310,9 @@ pub(crate) async fn rate_limit_middleware(
         req.uri().path(),
         host.current().map(|s| s.max_seq_len),
     );
+    let reserved = limiter.clamp_reservation(estimated);
 
-    let decision = limiter.admit(&identity, estimated);
+    let decision = limiter.admit(&identity, reserved);
     if !decision.allowed {
         let (param, code) = match decision.denied_by {
             Some(rate_limiter::DenialReason::Requests) => ("requests", "rate_limit_exceeded"),
@@ -327,7 +341,7 @@ pub(crate) async fn rate_limit_middleware(
     // `reservation_guard` refunds the full reservation if the client
     // disconnects before handler completion or if the handler returns a
     // 4xx/5xx error without settling usage.
-    let req_ctx = rate_limiter::RequestContext::new(identity, estimated);
+    let req_ctx = rate_limiter::RequestContext::new(identity, decision.reserved_tokens);
     let reservation_guard = ReservationGuard::new(limiter, req_ctx.clone());
     let mut req = req;
     req.extensions_mut().insert(req_ctx);
@@ -347,36 +361,40 @@ pub(crate) fn apply_rate_headers(
             h.insert(HeaderName::from_static(k), val);
         }
     };
-    set(
-        headers,
-        "x-ratelimit-limit-requests",
-        d.requests.limit.to_string(),
-    );
-    set(
-        headers,
-        "x-ratelimit-remaining-requests",
-        d.requests.remaining.to_string(),
-    );
-    set(
-        headers,
-        "x-ratelimit-reset-requests",
-        format!("{}s", d.requests.reset_secs),
-    );
-    set(
-        headers,
-        "x-ratelimit-limit-tokens",
-        d.tokens.limit.to_string(),
-    );
-    set(
-        headers,
-        "x-ratelimit-remaining-tokens",
-        d.tokens.remaining.to_string(),
-    );
-    set(
-        headers,
-        "x-ratelimit-reset-tokens",
-        format!("{}s", d.tokens.reset_secs),
-    );
+    if let Some(limit) = d.requests.limit {
+        set(headers, "x-ratelimit-limit-requests", limit.to_string());
+    }
+    if let Some(remaining) = d.requests.remaining {
+        set(
+            headers,
+            "x-ratelimit-remaining-requests",
+            remaining.to_string(),
+        );
+    }
+    if let Some(reset_secs) = d.requests.reset_secs {
+        set(
+            headers,
+            "x-ratelimit-reset-requests",
+            format!("{reset_secs}s"),
+        );
+    }
+    if let Some(limit) = d.tokens.limit {
+        set(headers, "x-ratelimit-limit-tokens", limit.to_string());
+    }
+    if let Some(remaining) = d.tokens.remaining {
+        set(
+            headers,
+            "x-ratelimit-remaining-tokens",
+            remaining.to_string(),
+        );
+    }
+    if let Some(reset_secs) = d.tokens.reset_secs {
+        set(
+            headers,
+            "x-ratelimit-reset-tokens",
+            format!("{reset_secs}s"),
+        );
+    }
 }
 
 /// Build the truthful response for an inference surface whose sole scheduler
@@ -386,7 +404,7 @@ pub(crate) fn fault_rejection(
     path: &str,
     fault: Option<&str>,
 ) -> Option<(axum::http::StatusCode, serde_json::Value)> {
-    if !path.starts_with("/v1/") {
+    if !path.starts_with("/v1/") && !matches!(path, "/decisions" | "/systemone") {
         return None;
     }
     let reason = fault?;

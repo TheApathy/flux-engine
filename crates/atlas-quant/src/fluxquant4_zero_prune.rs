@@ -426,50 +426,64 @@ impl BlockHadamardGauge {
     ///
     /// Returns [`FluxQuant4Error::LengthMismatch`] if `mat.len() != self.dim * cols`.
     pub fn apply_cols_f32(&self, mat: &[f32], cols: usize) -> Result<Vec<f32>, FluxQuant4Error> {
-        if mat.len() != self.dim * cols {
+        let expected = self
+            .dim
+            .checked_mul(cols)
+            .ok_or(FluxQuant4Error::InvalidDimensions {
+                context: "BlockHadamardGauge::apply_cols_f32",
+                rows: self.dim,
+                cols,
+                reason: "matrix size overflow",
+            })?;
+        if mat.len() != expected {
             return Err(FluxQuant4Error::LengthMismatch {
                 field: "mat_cols",
-                expected: self.dim * cols,
+                expected,
                 actual: mat.len(),
             });
         }
-        let mut out = mat.to_vec();
+        let mut out = vec![0.0f32; expected];
+        let mut blk_f64 = vec![0.0f64; self.block_size * cols];
         let inv_sqrt = 1.0f64 / (self.block_size as f64).sqrt();
         for blk_base in (0..self.dim).step_by(self.block_size) {
-            // Apply Rademacher signs S along rows first.
+            // Load block into f64 and apply Rademacher signs S along rows first.
             for r_off in 0..self.block_size {
-                if self.signs[blk_base + r_off] < 0 {
-                    let row_slice =
-                        &mut out[(blk_base + r_off) * cols..(blk_base + r_off + 1) * cols];
-                    for v in row_slice.iter_mut() {
-                        *v = -*v;
-                    }
+                let sign = if self.signs[blk_base + r_off] < 0 {
+                    -1.0f64
+                } else {
+                    1.0f64
+                };
+                let src = &mat[(blk_base + r_off) * cols..(blk_base + r_off + 1) * cols];
+                let dst = &mut blk_f64[r_off * cols..(r_off + 1) * cols];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = f64::from(s) * sign;
                 }
             }
-            // Vectorized row-wise FWHT across all `cols` simultaneously!
+            // Vectorized row-wise FWHT in f64 across all `cols` simultaneously!
             let mut h = 1usize;
             while h < self.block_size {
                 for base in (0..self.block_size).step_by(h * 2) {
                     for j in base..(base + h) {
-                        let r_u = blk_base + j;
-                        let r_v = r_u + h;
-                        let (top, bot) = out.split_at_mut(r_v * cols);
+                        let r_u = j;
+                        let r_v = j + h;
+                        let (top, bot) = blk_f64.split_at_mut(r_v * cols);
                         let u_slice = &mut top[r_u * cols..(r_u + 1) * cols];
                         let v_slice = &mut bot[..cols];
                         for (u, v) in u_slice.iter_mut().zip(v_slice.iter_mut()) {
-                            let uf = f64::from(*u);
-                            let vf = f64::from(*v);
-                            *u = (uf + vf) as f32;
-                            *v = (uf - vf) as f32;
+                            let uf = *u;
+                            let vf = *v;
+                            *u = uf + vf;
+                            *v = uf - vf;
                         }
                     }
                 }
                 h <<= 1;
             }
             for r_off in 0..self.block_size {
-                let row_slice = &mut out[(blk_base + r_off) * cols..(blk_base + r_off + 1) * cols];
-                for v in row_slice.iter_mut() {
-                    *v = (f64::from(*v) * inv_sqrt) as f32;
+                let src = &blk_f64[r_off * cols..(r_off + 1) * cols];
+                let dst = &mut out[(blk_base + r_off) * cols..(blk_base + r_off + 1) * cols];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = (s * inv_sqrt) as f32;
                 }
             }
         }
@@ -486,30 +500,47 @@ impl BlockHadamardGauge {
         mat: &[f32],
         cols: usize,
     ) -> Result<Vec<f32>, FluxQuant4Error> {
-        if mat.len() != self.dim * cols {
+        let expected = self
+            .dim
+            .checked_mul(cols)
+            .ok_or(FluxQuant4Error::InvalidDimensions {
+                context: "BlockHadamardGauge::apply_cols_transpose_f32",
+                rows: self.dim,
+                cols,
+                reason: "matrix size overflow",
+            })?;
+        if mat.len() != expected {
             return Err(FluxQuant4Error::LengthMismatch {
                 field: "mat_cols_t",
-                expected: self.dim * cols,
+                expected,
                 actual: mat.len(),
             });
         }
-        let mut out = mat.to_vec();
+        let mut out = vec![0.0f32; expected];
+        let mut blk_f64 = vec![0.0f64; self.block_size * cols];
         let inv_sqrt = 1.0f64 / (self.block_size as f64).sqrt();
         for blk_base in (0..self.dim).step_by(self.block_size) {
+            for r_off in 0..self.block_size {
+                let src = &mat[(blk_base + r_off) * cols..(blk_base + r_off + 1) * cols];
+                let dst = &mut blk_f64[r_off * cols..(r_off + 1) * cols];
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = f64::from(s);
+                }
+            }
             let mut h = 1usize;
             while h < self.block_size {
                 for base in (0..self.block_size).step_by(h * 2) {
                     for j in base..(base + h) {
-                        let r_u = blk_base + j;
-                        let r_v = r_u + h;
-                        let (top, bot) = out.split_at_mut(r_v * cols);
+                        let r_u = j;
+                        let r_v = j + h;
+                        let (top, bot) = blk_f64.split_at_mut(r_v * cols);
                         let u_slice = &mut top[r_u * cols..(r_u + 1) * cols];
                         let v_slice = &mut bot[..cols];
                         for (u, v) in u_slice.iter_mut().zip(v_slice.iter_mut()) {
-                            let uf = f64::from(*u);
-                            let vf = f64::from(*v);
-                            *u = (uf + vf) as f32;
-                            *v = (uf - vf) as f32;
+                            let uf = *u;
+                            let vf = *v;
+                            *u = uf + vf;
+                            *v = uf - vf;
                         }
                     }
                 }
@@ -521,9 +552,10 @@ impl BlockHadamardGauge {
                 } else {
                     inv_sqrt
                 };
-                let row_slice = &mut out[(blk_base + r_off) * cols..(blk_base + r_off + 1) * cols];
-                for v in row_slice.iter_mut() {
-                    *v = (f64::from(*v) * s) as f32;
+                let src = &blk_f64[r_off * cols..(r_off + 1) * cols];
+                let dst = &mut out[(blk_base + r_off) * cols..(blk_base + r_off + 1) * cols];
+                for (d, &v) in dst.iter_mut().zip(src.iter()) {
+                    *d = (v * s) as f32;
                 }
             }
         }
@@ -541,7 +573,7 @@ impl BlockHadamardGauge {
         let mut q_h_qt = self.apply_cols_f32(&h_q, self.dim)?;
         for i in 0..self.dim {
             for j in (i + 1)..self.dim {
-                let avg = 0.5 * (q_h_qt[i * self.dim + j] + q_h_qt[j * self.dim + i]);
+                let avg = 0.5 * q_h_qt[i * self.dim + j] + 0.5 * q_h_qt[j * self.dim + i];
                 q_h_qt[i * self.dim + j] = avg;
                 q_h_qt[j * self.dim + i] = avg;
             }
@@ -927,13 +959,33 @@ pub fn solve_linear_assignment_min_cost(
             reason: "assignment dimension must be positive",
         });
     }
-    if cost.len() != n * n {
+    let expected = n.checked_mul(n).ok_or(FluxQuant4Error::InvalidDimensions {
+        context: "solve_linear_assignment_min_cost",
+        rows: n,
+        cols: n,
+        reason: "assignment matrix size overflow",
+    })?;
+    if cost.len() != expected {
         return Err(FluxQuant4Error::LengthMismatch {
             field: "cost_matrix",
-            expected: n * n,
+            expected,
             actual: cost.len(),
         });
     }
+    if !cost.iter().all(|c| c.is_finite()) {
+        return Err(FluxQuant4Error::InvalidDimensions {
+            context: "solve_linear_assignment_min_cost",
+            rows: n,
+            cols: n,
+            reason: "cost matrix contains non-finite values",
+        });
+    }
+
+    let max_abs = cost.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
+    if max_abs == 0.0 {
+        return Ok((0..n).collect());
+    }
+    let norm_cost: Vec<f64> = cost.iter().map(|&c| c / max_abs).collect();
 
     // 1-indexed potentials `u[1..=n]`, `v[1..=n]`, and column match `p[1..=n]` (`p[0]` = dummy).
     let mut u = vec![0.0f64; n + 1];
@@ -957,7 +1009,7 @@ pub fn solve_linear_assignment_min_cost(
             let u_i0 = u[i0];
             for j in 1..=n {
                 if !used[j] {
-                    let cur = cost[row_off + (j - 1)] - u_i0 - v[j];
+                    let cur = norm_cost[row_off + (j - 1)] - u_i0 - v[j];
                     if cur < minv[j] {
                         minv[j] = cur;
                         way[j] = j0;
@@ -967,6 +1019,14 @@ pub fn solve_linear_assignment_min_cost(
                         j1 = j;
                     }
                 }
+            }
+            if j1 == 0 || !delta.is_finite() {
+                return Err(FluxQuant4Error::InvalidDimensions {
+                    context: "solve_linear_assignment_min_cost",
+                    rows: n,
+                    cols: n,
+                    reason: "linear assignment numerical failure",
+                });
             }
             for j in 0..=n {
                 if used[j] {
@@ -1424,12 +1484,12 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
     }
 
     let use_ec = lambda_rate > 0.0;
-    let headroom = if use_ec { 2.0f32 } else { 1.25f32 };
-    let scale2_init = (headroom * max_abs / (448.0 * 6.0)).max(1e-30);
-    let sigma2 = (sum_sq / ((n * k) as f64)) as f32;
+    let headroom = if use_ec { 2.0f64 } else { 1.25f64 };
+    let scale2_init = (((headroom * f64::from(max_abs)) / (448.0 * 6.0)).max(1e-30)) as f32;
+    let sigma2 = sum_sq / ((n * k) as f64);
 
     let mut h_diag = vec![1.0f32; k];
-    let mut h_mean = 1.0f32;
+    let mut h_mean = 1.0f64;
     if let Some(fac) = factors {
         let h = fac.hessian();
         let mut h_sum = 0.0f64;
@@ -1438,9 +1498,9 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
             h_diag[c] = d;
             h_sum += f64::from(d);
         }
-        h_mean = (h_sum / (k as f64)) as f32;
+        h_mean = h_sum / (k as f64);
     }
-    let lam = lambda_rate.max(0.0) * sigma2 * h_mean;
+    let lam = f64::from(lambda_rate.max(0.0)) * sigma2 * h_mean;
 
     // Initial modal UE4M3 row scales + self-information tables (1 rapid pass if `use_ec`).
     let mut s_init = vec![0u8; n * num_groups];
@@ -1450,20 +1510,20 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
         for g in 0..num_groups {
             let grp = &weights[r * k + g * 16..r * k + (g + 1) * 16];
             let g_amax = grp.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-            let sb = f32_to_ue4m3_rn(g_amax / (6.0 * scale2_init));
+            let sb = f32_to_ue4m3_rn((f64::from(g_amax) / (6.0 * f64::from(scale2_init))) as f32);
             s_init[r * num_groups + g] = sb;
             hist[usize::from(sb)] += 1;
         }
         row_modes[r] = argmax_hist256(&hist);
     }
 
-    let mut pair_bits = [8.0f32; DFLOAT4_PAIR_SYMBOLS];
+    let mut pair_bits = [8.0f64; DFLOAT4_PAIR_SYMBOLS];
     pair_bits[0] = 1.0;
-    let mut s_bits = [5.0f32; DFLOAT4_SCALE_SYMBOLS];
+    let mut s_bits = [5.0f64; DFLOAT4_SCALE_SYMBOLS];
     s_bits[0] = 1.0;
 
-    let candidate_syms_for = |v: f32, inv_es: f32| -> ([u8; 4], usize) {
-        let nib = f32_to_canonical_e2m1_rn(v * inv_es);
+    let candidate_syms_for = |v: f32, es: f64| -> ([u8; 4], usize) {
+        let nib = f32_to_canonical_e2m1_rn((f64::from(v) / es) as f32);
         let nearest = if nib > 8 { nib - 1 } else { nib };
         let unit_sym = if v >= 0.0 { 1u8 } else { 8u8 };
         if nearest == 0 {
@@ -1492,8 +1552,11 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
                 let mut best_j = grp
                     .iter()
                     .zip(hd.iter())
-                    .map(|(&v, &h)| h * v * v)
-                    .sum::<f32>()
+                    .map(|(&v, &h)| {
+                        let vf = f64::from(v);
+                        f64::from(h) * vf * vf
+                    })
+                    .sum::<f64>()
                     + lam * (s_bits[0] + 8.0 * pair_bits[0]);
                 let mut best_sb = mode_sb;
                 let mut best_q = [0u8; 16];
@@ -1514,26 +1577,28 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
                     }
                 }
                 for &cand_sb in &cands[..n_cands] {
-                    let es = ue4m3_to_f32(cand_sb) * scale2_init;
-                    let inv_es = 1.0 / es;
+                    let es = f64::from(ue4m3_to_f32(cand_sb)) * f64::from(scale2_init);
                     let ds = cand_sb.wrapping_sub(mode_sb);
                     let mut j_cost = lam * s_bits[usize::from(ds)];
                     let mut cq = [0u8; 16];
                     for p_idx in 0..8 {
                         let v0 = grp[p_idx * 2];
                         let v1 = grp[p_idx * 2 + 1];
-                        let h0 = hd[p_idx * 2];
-                        let h1 = hd[p_idx * 2 + 1];
-                        let (c0s, n0) = candidate_syms_for(v0, inv_es);
-                        let (c1s, n1) = candidate_syms_for(v1, inv_es);
-                        let mut bp = f32::INFINITY;
+                        let v0_f64 = f64::from(v0);
+                        let v1_f64 = f64::from(v1);
+                        let h0 = f64::from(hd[p_idx * 2]);
+                        let h1 = f64::from(hd[p_idx * 2 + 1]);
+                        let (c0s, n0) = candidate_syms_for(v0, es);
+                        let (c1s, n1) = candidate_syms_for(v1, es);
+                        let mut bp = f64::INFINITY;
                         let mut bs0 = 0u8;
                         let mut bs1 = 0u8;
                         for &s0 in &c0s[..n0] {
-                            let d0 = v0 - es * E2M1_CANON15_VALS[usize::from(s0)];
+                            let d0 = v0_f64 - es * f64::from(E2M1_CANON15_VALS[usize::from(s0)]);
                             let e0 = h0 * d0 * d0;
                             for &s1 in &c1s[..n1] {
-                                let d1 = v1 - es * E2M1_CANON15_VALS[usize::from(s1)];
+                                let d1 =
+                                    v1_f64 - es * f64::from(E2M1_CANON15_VALS[usize::from(s1)]);
                                 let p_sym = usize::from(s0) + 15 * usize::from(s1);
                                 let cost = e0 + h1 * d1 * d1 + lam * pair_bits[p_sym];
                                 if cost < bp {
@@ -1564,13 +1629,13 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
                 }
             }
         }
-        let p_tot = p_counts.iter().sum::<u64>() as f32;
+        let p_tot = p_counts.iter().sum::<u64>() as f64;
         for (ps, &cnt) in p_counts.iter().enumerate() {
-            pair_bits[ps] = (-((cnt as f32) / p_tot).log2()).clamp(1.0, 11.0);
+            pair_bits[ps] = (-((cnt as f64) / p_tot).log2()).clamp(1.0, 11.0);
         }
-        let s_tot = s_counts.iter().sum::<u64>() as f32;
+        let s_tot = s_counts.iter().sum::<u64>() as f64;
         for (ds, &cnt) in s_counts.iter().enumerate() {
-            s_bits[ds] = (-((cnt as f32) / s_tot).log2()).clamp(1.0, 10.0);
+            s_bits[ds] = (-((cnt as f64) / s_tot).log2()).clamp(1.0, 10.0);
         }
     }
 
@@ -1612,27 +1677,28 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
 
             let mode_sb = row_modes[r];
             let g_amax = target16.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-            let dyn_sb = f32_to_ue4m3_rn(g_amax / (6.0 * scale2_init));
+            let dyn_sb =
+                f32_to_ue4m3_rn((f64::from(g_amax) / (6.0 * f64::from(scale2_init))) as f32);
 
             let mut best_sb = mode_sb;
             let mut best_q = [0u8; 16];
 
             if !use_ec {
                 if dyn_sb > 0 {
-                    let mut best_err = f32::INFINITY;
+                    let mut best_err = f64::INFINITY;
                     let lo_sb = dyn_sb.saturating_sub(2).max(1);
                     let hi_sb = (dyn_sb + 3).min(0x7E);
                     for cand_sb in lo_sb..=hi_sb {
-                        let es = ue4m3_to_f32(cand_sb) * scale2_init;
-                        let inv_es = 1.0 / es;
-                        let mut err = 0.0f32;
+                        let es = f64::from(ue4m3_to_f32(cand_sb)) * f64::from(scale2_init);
+                        let mut err = 0.0f64;
                         let mut cq = [0u8; 16];
                         for j in 0..16 {
-                            let nib = f32_to_canonical_e2m1_rn(target16[j] * inv_es);
+                            let tj = f64::from(target16[j]);
+                            let nib = f32_to_canonical_e2m1_rn((tj / es) as f32);
                             let sym = if nib > 8 { nib - 1 } else { nib };
                             cq[j] = sym;
-                            let diff = target16[j] - es * E2M1_CANON15_VALS[usize::from(sym)];
-                            err += hd[j] * diff * diff;
+                            let diff = tj - es * f64::from(E2M1_CANON15_VALS[usize::from(sym)]);
+                            err += f64::from(hd[j]) * diff * diff;
                         }
                         if err < best_err {
                             best_err = err;
@@ -1648,8 +1714,11 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
                 let mut best_j = target16
                     .iter()
                     .zip(hd.iter())
-                    .map(|(&v, &h)| h * v * v)
-                    .sum::<f32>()
+                    .map(|(&v, &h)| {
+                        let vf = f64::from(v);
+                        f64::from(h) * vf * vf
+                    })
+                    .sum::<f64>()
                     + lam * (s_bits[0] + 8.0 * pair_bits[0]);
 
                 let mut cands = [0u8; 8];
@@ -1668,26 +1737,28 @@ pub fn quantize_nvfp4_ec_hessian_ldlq(
                     }
                 }
                 for &cand_sb in &cands[..n_cands] {
-                    let es = ue4m3_to_f32(cand_sb) * scale2_init;
-                    let inv_es = 1.0 / es;
+                    let es = f64::from(ue4m3_to_f32(cand_sb)) * f64::from(scale2_init);
                     let ds = cand_sb.wrapping_sub(mode_sb);
                     let mut j_cost = lam * s_bits[usize::from(ds)];
                     let mut cq = [0u8; 16];
                     for p_idx in 0..8 {
                         let v0 = target16[p_idx * 2];
                         let v1 = target16[p_idx * 2 + 1];
-                        let h0 = hd[p_idx * 2];
-                        let h1 = hd[p_idx * 2 + 1];
-                        let (c0s, n0) = candidate_syms_for(v0, inv_es);
-                        let (c1s, n1) = candidate_syms_for(v1, inv_es);
-                        let mut bp = f32::INFINITY;
+                        let v0_f64 = f64::from(v0);
+                        let v1_f64 = f64::from(v1);
+                        let h0 = f64::from(hd[p_idx * 2]);
+                        let h1 = f64::from(hd[p_idx * 2 + 1]);
+                        let (c0s, n0) = candidate_syms_for(v0, es);
+                        let (c1s, n1) = candidate_syms_for(v1, es);
+                        let mut bp = f64::INFINITY;
                         let mut bs0 = 0u8;
                         let mut bs1 = 0u8;
                         for &s0 in &c0s[..n0] {
-                            let d0 = v0 - es * E2M1_CANON15_VALS[usize::from(s0)];
+                            let d0 = v0_f64 - es * f64::from(E2M1_CANON15_VALS[usize::from(s0)]);
                             let e0 = h0 * d0 * d0;
                             for &s1 in &c1s[..n1] {
-                                let d1 = v1 - es * E2M1_CANON15_VALS[usize::from(s1)];
+                                let d1 =
+                                    v1_f64 - es * f64::from(E2M1_CANON15_VALS[usize::from(s1)]);
                                 let p_sym = usize::from(s0) + 15 * usize::from(s1);
                                 let cost = e0 + h1 * d1 * d1 + lam * pair_bits[p_sym];
                                 if cost < bp {
@@ -2873,13 +2944,15 @@ pub fn quantize_ec_e8_nvfp4_ldlq(
         for g16 in 0..n_groups16 {
             let grp = &weights[r * cols + g16 * 16..r * cols + (g16 + 1) * 16];
             let mut g_amax = 0.0f32;
-            let mut g_sq = 0.0f32;
+            let mut g_sq = 0.0f64;
             for &v in grp {
                 g_amax = g_amax.max(v.abs());
-                g_sq += v * v;
+                let vf = f64::from(v);
+                g_sq += vf * vf;
             }
             if g_amax > 0.0 {
-                let est = (g_sq.sqrt() / 3.2).max(g_amax / 2.8) / alpha_init;
+                let est = ((g_sq.sqrt() / 3.2).max(f64::from(g_amax) / 2.8) / f64::from(alpha_init))
+                    as f32;
                 let b = f32_to_ue4m3(est)
                     .saturating_add(ec_mode_shift)
                     .clamp(1, 0x7E);
@@ -2927,22 +3000,25 @@ pub fn quantize_ec_e8_nvfp4_ldlq(
 
             let mut target0 = [0.0f32; 8];
             let mut g_amax = 0.0f32;
-            let mut g_sq = 0.0f32;
+            let mut g_sq = 0.0f64;
             for j in 0..8 {
                 let t0 = (f64::from(w_row[c_base + j]) + s0_base[j]) as f32;
                 target0[j] = t0;
                 g_amax = g_amax.max(t0.abs());
-                g_sq += t0 * t0;
+                let t0_f64 = f64::from(t0);
+                g_sq += t0_f64 * t0_f64;
                 let t1_est = (f64::from(w_row[c_base + 8 + j]) + s1_prior[j]) as f32;
                 g_amax = g_amax.max(t1_est.abs());
-                g_sq += t1_est * t1_est;
+                let t1_f64 = f64::from(t1_est);
+                g_sq += t1_f64 * t1_f64;
             }
             if g_amax == 0.0 {
                 block_scales_ue4m3[r * n_groups16 + g16] = mode_b;
                 continue;
             }
 
-            let est_scale = (g_sq.sqrt() / 3.2).max(g_amax / 2.8) / alpha_init;
+            let est_scale =
+                ((g_sq.sqrt() / 3.2).max(f64::from(g_amax) / 2.8) / f64::from(alpha_init)) as f32;
             let b_center = f32_to_ue4m3(est_scale).max(1);
             let b_lo = b_center.saturating_sub(scale_search_radius).max(1);
             let b_hi = b_center.saturating_add(scale_search_radius).min(0x7E);
@@ -3462,12 +3538,84 @@ fn decode_vr_e8_e2m1x8_local(
     }
 }
 
+fn validate_e8_matrix_for_vr(
+    mat: &E8Nvfp4QuantizedMatrix,
+    context: &'static str,
+) -> Result<(usize, usize), FluxQuant4Error> {
+    if mat.rows == 0 || mat.cols == 0 || !mat.cols.is_multiple_of(16) {
+        return Err(FluxQuant4Error::InvalidDimensions {
+            context,
+            rows: mat.rows,
+            cols: mat.cols,
+            reason: "E8Nvfp4QuantizedMatrix requires rows > 0, cols > 0, and cols % 16 == 0",
+        });
+    }
+    if !mat.tensor_scale.is_finite() {
+        return Err(FluxQuant4Error::InvalidDimensions {
+            context,
+            rows: mat.rows,
+            cols: mat.cols,
+            reason: "E8Nvfp4QuantizedMatrix tensor_scale must be finite",
+        });
+    }
+    let padded_n = mat.rows.checked_next_multiple_of(DFLOAT4_TILE_N).ok_or(
+        FluxQuant4Error::InvalidDimensions {
+            context,
+            rows: mat.rows,
+            cols: mat.cols,
+            reason: "rows overflows tile padding",
+        },
+    )?;
+    let padded_k = mat.cols.checked_next_multiple_of(DFLOAT4_MMA_K).ok_or(
+        FluxQuant4Error::InvalidDimensions {
+            context,
+            rows: mat.rows,
+            cols: mat.cols,
+            reason: "cols overflows MMA padding",
+        },
+    )?;
+    let expected_codes =
+        mat.rows
+            .checked_mul(mat.cols / 8)
+            .ok_or(FluxQuant4Error::InvalidDimensions {
+                context,
+                rows: mat.rows,
+                cols: mat.cols,
+                reason: "codes size overflow",
+            })?;
+    if mat.codes.len() != expected_codes {
+        return Err(FluxQuant4Error::LengthMismatch {
+            field: "codes",
+            expected: expected_codes,
+            actual: mat.codes.len(),
+        });
+    }
+    let expected_scales =
+        mat.rows
+            .checked_mul(mat.cols / 16)
+            .ok_or(FluxQuant4Error::InvalidDimensions {
+                context,
+                rows: mat.rows,
+                cols: mat.cols,
+                reason: "block_scales_ue4m3 size overflow",
+            })?;
+    if mat.block_scales_ue4m3.len() != expected_scales {
+        return Err(FluxQuant4Error::LengthMismatch {
+            field: "block_scales_ue4m3",
+            expected: expected_scales,
+            actual: mat.block_scales_ue4m3.len(),
+        });
+    }
+    Ok((padded_n, padded_k))
+}
+
 /// Collects exact warp-tile padded `65,536`-codeword and `256`-scale-delta frequency histograms
 /// for an [`E8Nvfp4QuantizedMatrix`].
 ///
 /// # Errors
 ///
-/// Returns [`FluxQuant4Error`] if `tile_k` is not a multiple of `64` in `64..=1024`.
+/// Returns [`FluxQuant4Error`] if `tile_k` is not a multiple of `64` in `64..=1024`,
+/// or if `mat` has invalid dimensions or mismatched buffer lengths.
 pub fn collect_vr_e8_frequencies(
     mat: &E8Nvfp4QuantizedMatrix,
     tile_k: usize,
@@ -3482,13 +3630,12 @@ pub fn collect_vr_e8_frequencies(
             reason: "tile_k must be a multiple of 64 in 64..=1024",
         });
     }
+    let (padded_n, padded_k) = validate_e8_matrix_for_vr(mat, "collect_vr_e8_frequencies")?;
     let z_code = global_e8_orbit_meta().zero_code;
     let n = mat.rows;
     let k = mat.cols;
     let n_groups = k / 16;
     let n_blocks8 = k / 8;
-    let padded_n = n.next_multiple_of(DFLOAT4_TILE_N);
-    let padded_k = k.next_multiple_of(DFLOAT4_MMA_K);
 
     let mut row_bases = vec![0u8; padded_n];
     for (r, slot) in row_bases.iter_mut().take(n).enumerate() {
@@ -3598,8 +3745,8 @@ impl VrE8Tensor {
                 reason: "tile_k must be a multiple of 64 in 64..=1024",
             });
         }
+        let (padded_n, _) = validate_e8_matrix_for_vr(mat, "VrE8Tensor::encode_with_codebook")?;
         let n_groups = mat.cols / 16;
-        let padded_n = mat.rows.next_multiple_of(DFLOAT4_TILE_N);
         let mut row_bases = vec![0u8; padded_n];
         for (r, slot) in row_bases.iter_mut().take(mat.rows).enumerate() {
             let mut hist = [0u32; 256];
@@ -5063,5 +5210,66 @@ mod tests {
             sqnr_fwd_b > 17.5,
             "Profile B W4A4 linear-space forward SQNR vs FP32: {sqnr_fwd_b:.2} dB"
         );
+    }
+
+    #[test]
+    fn regression_assignment_hadamard_ldlq_and_vr_e8_validation() {
+        // P0: solve_linear_assignment_min_cost terminates on extreme finite costs and rejects NaN.
+        let perm =
+            solve_linear_assignment_min_cost(&[-1e308, 1e308, -1e308, 1e308], 2).expect("finite");
+        assert_eq!(perm.len(), 2);
+        assert!(solve_linear_assignment_min_cost(&[f64::NAN], 1).is_err());
+
+        // P1: BlockHadamardGauge::apply_cols_f32 must not overflow on finite 1e37 with block=128.
+        let g = BlockHadamardGauge::try_new(128, 128, HadamardSignMode::Identity, 0).unwrap();
+        let out = g.apply_cols_f32(&vec![1e37_f32; 128], 1).expect("hadamard");
+        assert!(
+            out.iter().all(|v| v.is_finite()),
+            "out[0..4]={:?}",
+            &out[..4]
+        );
+
+        // P1: quantize_ec_e8_nvfp4_ldlq must not invert block scales on [1e20;16 | 1e18;16].
+        let mut w_e8 = vec![1e18_f32; 32];
+        w_e8[..16].fill(1e20_f32);
+        let e8m = quantize_ec_e8_nvfp4_ldlq(&w_e8, 1, 32, None, 0.0, 2).expect("ec e8");
+        assert!(
+            e8m.block_scales_ue4m3[0] > e8m.block_scales_ue4m3[1],
+            "scales={:?}",
+            e8m.block_scales_ue4m3
+        );
+
+        // P1: quantize_nvfp4_ec_hessian_ldlq handles 1e22 without zeroing and 2e38 without overflow.
+        let mut w_1e22 = vec![0.0_f32; 16];
+        w_1e22[0] = 1e22;
+        w_1e22[1] = 5e21;
+        w_1e22[2] = 3e21;
+        w_1e22[3] = 2e21;
+        let t_1e22 = quantize_nvfp4_ec_hessian_ldlq(&w_1e22, 1, 16, None, 0.0).expect("1e22");
+        let deq = t_1e22.dequantize_f32();
+        assert!(
+            (deq[0] - 1e22).abs() / 1e22 < 0.15,
+            "deq[0..4]={:?}",
+            &deq[..4]
+        );
+
+        let t_2e38 =
+            quantize_nvfp4_ec_hessian_ldlq(&[2e38_f32; 16], 1, 16, None, 0.01).expect("2e38");
+        assert!(t_2e38.weight_scale_2().is_finite() && t_2e38.weight_scale_2() > 0.0);
+
+        // P1: collect_vr_e8_frequencies rejects truncated pub-field E8Nvfp4QuantizedMatrix.
+        let bad_mat = E8Nvfp4QuantizedMatrix {
+            rows: 16,
+            cols: 64,
+            codes: vec![],
+            block_scales_ue4m3: vec![],
+            tensor_scale: 1.0,
+        };
+        let mut e8f = [0u64; E8_CODEBOOK_SIZE];
+        let mut scf = [0u64; DFLOAT4_SCALE_SYMBOLS];
+        assert!(matches!(
+            collect_vr_e8_frequencies(&bad_mat, 64, &mut e8f, &mut scf),
+            Err(FluxQuant4Error::LengthMismatch { .. })
+        ));
     }
 }

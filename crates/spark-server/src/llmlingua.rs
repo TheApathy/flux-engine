@@ -77,6 +77,9 @@ impl KeepClassifier for HeuristicClassifier {
 /// The threshold is auto-tuned: the classifier's per-token probs are
 /// sorted, the cut is placed at the rank that yields the target ratio.
 pub fn compress<C: KeepClassifier>(text: &str, target_ratio: f32, classifier: &C) -> (String, f32) {
+    if !target_ratio.is_finite() {
+        return (text.to_string(), 1.0);
+    }
     let target_ratio = target_ratio.clamp(0.05, 1.0);
     let tokens: Vec<&str> = text.split_whitespace().collect();
     if tokens.is_empty() {
@@ -91,9 +94,20 @@ pub fn compress<C: KeepClassifier>(text: &str, target_ratio: f32, classifier: &C
         return (text.to_string(), 1.0);
     }
 
+    // Sanitize non-finite probabilities so sorting obeys a strict total order
+    // (avoiding Rust `driftsort` panics on NaN) and NaNs rank lowest.
+    let sanitized_probs: Vec<f32> = probs
+        .iter()
+        .take(n_total)
+        .copied()
+        .map(|p| if p.is_finite() { p } else { f32::NEG_INFINITY })
+        .chain(std::iter::repeat(f32::NEG_INFINITY))
+        .take(n_total)
+        .collect();
+
     // Find the threshold: keep tokens whose prob is in the top-n_keep.
-    let mut sorted_probs: Vec<f32> = probs.clone();
-    sorted_probs.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let mut sorted_probs = sanitized_probs.clone();
+    sorted_probs.sort_by(|a, b| b.total_cmp(a));
     let cutoff = sorted_probs[n_keep.saturating_sub(1)];
 
     // Two-pass selection so the target ratio is honoured exactly
@@ -105,17 +119,17 @@ pub fn compress<C: KeepClassifier>(text: &str, target_ratio: f32, classifier: &C
     // output in document order.
     let mut keep_mask = vec![false; n_total];
     let mut kept_count = 0usize;
-    for (i, &p) in probs.iter().enumerate() {
-        if p > cutoff && kept_count < n_keep {
+    for (i, &p) in sanitized_probs.iter().enumerate() {
+        if p.total_cmp(&cutoff) == std::cmp::Ordering::Greater && kept_count < n_keep {
             keep_mask[i] = true;
             kept_count += 1;
         }
     }
-    for (i, &p) in probs.iter().enumerate() {
+    for (i, &p) in sanitized_probs.iter().enumerate() {
         if kept_count >= n_keep {
             break;
         }
-        if p == cutoff && !keep_mask[i] {
+        if p.total_cmp(&cutoff) == std::cmp::Ordering::Equal && !keep_mask[i] {
             keep_mask[i] = true;
             kept_count += 1;
         }
@@ -141,8 +155,12 @@ pub fn compress_with_anchors<C: KeepClassifier>(
     n_preserve_tail: usize,
     classifier: &C,
 ) -> (String, f32) {
+    if !target_ratio.is_finite() {
+        return (text.to_string(), 1.0);
+    }
     let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.len() <= n_preserve_head + n_preserve_tail {
+    let preserved_count = n_preserve_head.saturating_add(n_preserve_tail);
+    if tokens.len() <= preserved_count {
         return (text.to_string(), 1.0);
     }
     let head: Vec<&str> = tokens.iter().take(n_preserve_head).copied().collect();
@@ -158,7 +176,7 @@ pub fn compress_with_anchors<C: KeepClassifier>(
         1.0
     } else {
         let total = tokens.len() as f32;
-        let preserved = (n_preserve_head + n_preserve_tail) as f32;
+        let preserved = preserved_count as f32;
         let target_total = total * target_ratio;
         ((target_total - preserved).max(1.0) / (total - preserved).max(1.0)).clamp(0.05, 1.0)
     };
@@ -237,5 +255,41 @@ mod tests {
         let (out, _) = compress(text, 0.01, &HeuristicClassifier);
         let kept = out.split_whitespace().count();
         assert!(kept >= 1, "must keep at least one token");
+    }
+
+    #[test]
+    fn compress_handles_anchor_overflow_nan_probs_and_nan_ratio() {
+        struct FixedProbs(Vec<f32>);
+        impl KeepClassifier for FixedProbs {
+            fn keep_probs(&self, _tokens: &[&str]) -> Vec<f32> {
+                self.0.clone()
+            }
+        }
+
+        // Overflowing anchor sums must not wrap or panic with OOB slice.
+        let (out, r) = compress_with_anchors("a b c", 0.5, usize::MAX, 1, &HeuristicClassifier);
+        assert_eq!(out, "a b c");
+        assert_eq!(r, 1.0);
+
+        // NaN target_ratio preserves original text cleanly instead of collapsing to 1 token.
+        let (out, r) = compress("a b c d e", f32::NAN, &HeuristicClassifier);
+        assert_eq!(out, "a b c d e");
+        assert_eq!(r, 1.0);
+
+        // Small NaN slice keeps finite tokens rather than returning empty output.
+        let (out, r) = compress("a b c", 0.67, &FixedProbs(vec![0.9, f32::NAN, 0.1]));
+        assert_eq!(out, "a c");
+        assert!(r > 0.6);
+
+        // 25-element NaN slice must not trigger Rust driftsort total-order panic.
+        let mut probs: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        probs.push(f32::NAN);
+        probs.extend((1..=12).rev().map(|i| i as f32));
+        let text = (0..25)
+            .map(|i| format!("w{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (out, _) = compress(&text, 0.5, &FixedProbs(probs));
+        assert_eq!(out.split_whitespace().count(), 13);
     }
 }

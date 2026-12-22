@@ -111,28 +111,28 @@ fn needle_recall_at_32_meets_target() {
         let k_block_dev = DeviceBuffer::new(block_bytes).unwrap();
         for blk in 0..NUM_BLOCKS {
             let off = blk * block_floats;
-            copy_h_to_d(k_block_dev.ptr, &k[off..off + block_floats], ctx.stream).unwrap();
-            pred.project_kv_block(&ctx, 0, blk, k_block_dev.ptr)
+            copy_h_to_d(k_block_dev.ptr(), &k[off..off + block_floats], ctx.stream()).unwrap();
+            pred.project_kv_block(&ctx, 0, blk, k_block_dev.ptr())
                 .unwrap();
         }
         // Project Q.
         let q_dev = DeviceBuffer::new(q.len() * 2).unwrap();
         let q_proj_dev = DeviceBuffer::new(NUM_Q_HEADS * R * 2).unwrap();
-        copy_h_to_d(q_dev.ptr, &q, ctx.stream).unwrap();
-        pred.project_q(&ctx, q_dev.ptr, q_proj_dev.ptr).unwrap();
+        copy_h_to_d(q_dev.ptr(), &q, ctx.stream()).unwrap();
+        pred.project_q(&ctx, q_dev.ptr(), q_proj_dev.ptr()).unwrap();
 
         // Score every block (a_g_seq points at the contiguous layer slice).
         let scores_dev = DeviceBuffer::new(NUM_BLOCKS * 4).unwrap();
         pred.score_blocks(
             &ctx,
-            q_proj_dev.ptr,
+            q_proj_dev.ptr(),
             pred.a_g_dev_ptr(),
-            scores_dev.ptr,
+            scores_dev.ptr(),
             NUM_BLOCKS,
         )
         .unwrap();
         let mut scores = vec![0.0_f32; NUM_BLOCKS];
-        copy_d_to_h(&mut scores, scores_dev.ptr, ctx.stream).unwrap();
+        copy_d_to_h(&mut scores, scores_dev.ptr(), ctx.stream()).unwrap();
 
         // Recall against the planted needle blocks: pick top-K predictor
         // blocks where K = number of needles, count overlap with the

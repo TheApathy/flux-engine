@@ -233,9 +233,13 @@ pub fn bounded_len(
         .min(plan.fallback_width.max(widths.smallest()))
         .min(plan.cap_with_active_decode.unwrap_or(usize::MAX));
     let align = plan.carry_align.max(PREFILL_CHUNK_ALIGN);
-    let len = widths
-        .largest_aligned(offset, limit)
-        .unwrap_or((limit / align * align).max(align));
+    let len = widths.largest_aligned(offset, limit).unwrap_or_else(|| {
+        if limit < align {
+            limit
+        } else {
+            (limit / align) * align
+        }
+    });
     len.min(remaining)
 }
 

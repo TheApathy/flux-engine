@@ -105,7 +105,9 @@ impl GrammarCompiler {
     /// The pure-Rust core consumes a `GrammarData` by value; the handle
     /// is cloned so the caller keeps ownership (vendored took `&Grammar`).
     pub fn compile_grammar(&mut self, grammar: &Grammar) -> Result<CompiledGrammar, String> {
-        Ok(self.inner.compile_grammar(grammar.data().clone()))
+        self.inner
+            .try_compile_grammar(grammar.data().clone())
+            .map_err(|e| e.to_string())
     }
 
     /// Compile a grammar from a structural-tag JSON document. Port of

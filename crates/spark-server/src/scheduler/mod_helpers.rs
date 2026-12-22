@@ -692,7 +692,10 @@ pub(super) fn resume_swapped_sequences(
 
     if !vision_in_flight && let Some(spill) = spill_manager.as_deref_mut() {
         let mut resumed_any = true;
-        while resumed_any && !swapped.is_empty() && active.len() < max_batch_size {
+        while resumed_any
+            && !swapped.is_empty()
+            && active.len().saturating_add(prefilling.len()) < max_batch_size
+        {
             resumed_any = false;
             let free = model.num_free_blocks();
             if let Some(idx) = swapped.iter().position(|s| s.num_blocks <= free) {

@@ -28,7 +28,7 @@ mod wfet_sync;
 /// Process-wide CUDA primary context handle populated by [`AtlasCudaBackend::new`],
 /// allowing background tasks (such as [`spawn_oom_watchdog`]) to bind the context on
 /// arbitrary Tokio worker threads before querying driver memory info.
-static PRIMARY_CUDA_CTX: AtomicU64 = AtomicU64::new(0);
+pub(super) static PRIMARY_CUDA_CTX: AtomicU64 = AtomicU64::new(0);
 
 // ── Raw CUDA driver API for memory operations ──
 
@@ -71,6 +71,7 @@ unsafe extern "C" {
     pub(super) fn cuGraphExecDestroy(hGraphExec: u64) -> i32;
     pub(super) fn cuGraphDestroy(hGraph: u64) -> i32;
     pub(super) fn cuDeviceGraphMemTrim(device: i32) -> i32;
+    pub(super) fn cuCtxGetCurrent(pctx: *mut u64) -> i32;
     pub(super) fn cuCtxSetCurrent(ctx: u64) -> i32;
     pub(super) fn cuCtxSynchronize() -> i32;
     // Device properties. `CUdevice` is an opaque int handle, not a pointer.
@@ -221,6 +222,8 @@ impl AtlasCudaBackend {
     const ATTR_COMPUTE_CAPABILITY_MINOR: u32 = 76;
     /// `CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR`.
     const ATTR_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR: u32 = 81;
+    /// `CU_DEVICE_ATTRIBUTE_CONCURRENT_MANAGED_ACCESS` (`cuda.h`).
+    pub(super) const ATTR_CONCURRENT_MANAGED_ACCESS: u32 = 89;
 
     /// Query runtime hardware properties for the CUDA device bound to the
     /// current thread's context.

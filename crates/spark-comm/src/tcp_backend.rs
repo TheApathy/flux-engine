@@ -13,11 +13,12 @@
 //! `--network=host`, `/dev/infiniband`, or `/dev/net/tun`), while preserving
 //! [`crate::NcclBackend`] as the default fast path for direct ConnectX-7 RoCEv2 fabrics.
 
-use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -30,6 +31,28 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(120);
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 const IO_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+static NEXT_TCP_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Per-thread, per-backend-instance deferred group state so one thread's
+    /// `group_start()`..`group_end()` never hijacks another thread's ungrouped
+    /// `send_to`/`recv_from` calls and a panicking thread never wedges other threads.
+    static TCP_GROUP_STATE: RefCell<HashMap<u64, GroupState>> = RefCell::new(HashMap::new());
+}
+
+fn resolve_tcp_auth_token() -> Option<Vec<u8>> {
+    for var in ["FLUX_TCP_AUTH_TOKEN", "ATLAS_TCP_AUTH_TOKEN"] {
+        if let Ok(val) = std::env::var(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.as_bytes().to_vec());
+            }
+        }
+    }
+    None
+}
 
 /// Device memory copy/sync abstraction so [`TcpCommBackend`] can execute against
 /// real CUDA device pointers in production and host buffers in CPU-only tests.
@@ -85,17 +108,52 @@ impl PeerLink {
     }
 
     fn recv_frame(&self, expected_len: usize) -> Result<Vec<u8>> {
+        self.recv_frame_with_header_timeout(expected_len, Some(IO_TIMEOUT))
+    }
+
+    fn recv_frame_with_header_timeout(
+        &self,
+        expected_len: usize,
+        header_timeout: Option<Duration>,
+    ) -> Result<Vec<u8>> {
         let mut rx = self.rx.lock();
+        struct RestoreReadTimeout<'a> {
+            stream: &'a mut TcpStream,
+            restore_needed: bool,
+        }
+        impl Drop for RestoreReadTimeout<'_> {
+            fn drop(&mut self) {
+                if self.restore_needed {
+                    let _ = self.stream.set_read_timeout(Some(IO_TIMEOUT));
+                }
+            }
+        }
+        let restore_needed = header_timeout != Some(IO_TIMEOUT);
+        if restore_needed {
+            rx.set_read_timeout(header_timeout)?;
+        }
+        let mut guard = RestoreReadTimeout {
+            stream: &mut rx,
+            restore_needed,
+        };
         let mut hdr = [0u8; 8];
-        rx.read_exact(&mut hdr)?;
-        let len = u64::from_le_bytes(hdr) as usize;
+        guard.stream.read_exact(&mut hdr)?;
+        // Once the frame header has arrived, enforce IO_TIMEOUT for the payload
+        // so a truncated/stalled frame never hangs indefinitely.
+        if guard.restore_needed {
+            guard.stream.set_read_timeout(Some(IO_TIMEOUT))?;
+            guard.restore_needed = false;
+        }
+        let len_u64 = u64::from_le_bytes(hdr);
+        let len = usize::try_from(len_u64)
+            .map_err(|_| anyhow::anyhow!("TCP comm frame length {len_u64} exceeds usize::MAX"))?;
         ensure!(
             len == expected_len,
             "TCP comm frame length mismatch: expected {expected_len} bytes, got {len}"
         );
         let mut buf = vec![0u8; len];
         if len > 0 {
-            rx.read_exact(&mut buf)?;
+            guard.stream.read_exact(&mut buf)?;
         }
         Ok(buf)
     }
@@ -123,14 +181,23 @@ struct GroupState {
 
 /// Full-mesh TCP implementation of [`CommBackend`] using explicit per-rank endpoints.
 pub struct TcpCommBackend {
+    instance_id: u64,
     rank: usize,
     world_size: usize,
     default_stream: u64,
     /// Indexed by peer rank; `peers[self.rank]` is `None`.
     peers: Vec<Option<PeerLink>>,
-    group: Mutex<GroupState>,
     mem: Arc<dyn DeviceMem>,
     healthy: AtomicBool,
+}
+
+impl Drop for TcpCommBackend {
+    fn drop(&mut self) {
+        let id = self.instance_id;
+        let _ = TCP_GROUP_STATE.try_with(|cell| {
+            cell.borrow_mut().remove(&id);
+        });
+    }
 }
 
 impl TcpCommBackend {
@@ -247,6 +314,9 @@ impl TcpCommBackend {
                 .context("TcpCommBackend: failed to set listener non-blocking for timed accept")?;
         }
 
+        let auth_token = resolve_tcp_auth_token();
+        let auth_accept = auth_token.as_deref();
+
         std::thread::scope(|scope| -> Result<()> {
             let accept_handle = scope.spawn(|| -> Result<()> {
                 let deadline = Instant::now() + connect_timeout;
@@ -254,15 +324,18 @@ impl TcpCommBackend {
                 while accepted < rank {
                     let (mut stream, remote) = match listener.accept() {
                         Ok(pair) => pair,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            if Instant::now() >= deadline {
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                            let now = Instant::now();
+                            if now >= deadline {
                                 bail!(
                                     "TcpCommBackend rank {rank}: timed out waiting for inbound \
                                      peer connections ({accepted}/{rank} accepted) after {}ms",
                                     connect_timeout.as_millis()
                                 );
                             }
-                            std::thread::sleep(CONNECT_RETRY_INTERVAL);
+                            let remaining = deadline.saturating_duration_since(now);
+                            std::thread::sleep(CONNECT_RETRY_INTERVAL.min(remaining));
                             continue;
                         }
                         Err(e) => {
@@ -273,31 +346,84 @@ impl TcpCommBackend {
                             });
                         }
                     };
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        bail!(
+                            "TcpCommBackend rank {rank}: timed out waiting for inbound \
+                             peer connections ({accepted}/{rank} accepted) after {}ms",
+                            connect_timeout.as_millis()
+                        );
+                    }
+                    let hs_timeout = remaining.min(MAX_HANDSHAKE_READ_TIMEOUT);
                     // Accepted socket may inherit non-blocking mode from the listener; switch
-                    // back to blocking before timed handshake and framed I/O.
-                    stream.set_nonblocking(false)?;
-                    stream.set_nodelay(true)?;
-                    stream.set_read_timeout(Some(Duration::from_secs(30)))?;
+                    // back to blocking before timed handshake and framed I/O. Drop stray or
+                    // malformed probe connections without aborting cluster initialization.
+                    if let Err(e) = stream
+                        .set_nonblocking(false)
+                        .and_then(|()| stream.set_nodelay(true))
+                        .and_then(|()| stream.set_read_timeout(Some(hs_timeout)))
+                    {
+                        tracing::warn!(
+                            "TcpCommBackend rank {rank}: dropping probe from {remote} (socket setup failed: {e})"
+                        );
+                        continue;
+                    }
                     let mut hello = [0u8; 8];
-                    stream.read_exact(&mut hello).with_context(|| {
-                        format!("TcpCommBackend rank {rank}: handshake read from {remote}")
-                    })?;
-                    ensure!(
-                        hello[0..4] == HANDSHAKE_MAGIC,
-                        "TcpCommBackend rank {rank}: bad handshake magic from {remote}"
-                    );
+                    if let Err(e) = stream.read_exact(&mut hello) {
+                        tracing::warn!(
+                            "TcpCommBackend rank {rank}: dropping stray/timed-out probe from {remote}: {e}"
+                        );
+                        continue;
+                    }
+                    if hello[0..4] != HANDSHAKE_MAGIC {
+                        tracing::warn!(
+                            "TcpCommBackend rank {rank}: dropping connection from {remote} with bad handshake magic"
+                        );
+                        continue;
+                    }
+                    if let Some(expected_tok) = auth_accept {
+                        let mut got_tok = vec![0u8; expected_tok.len()];
+                        if let Err(e) = stream.read_exact(&mut got_tok) {
+                            tracing::warn!(
+                                "TcpCommBackend rank {rank}: dropping unauthenticated probe from {remote}: {e}"
+                            );
+                            continue;
+                        }
+                        let mut diff = 0u8;
+                        for (a, b) in got_tok.iter().zip(expected_tok.iter()) {
+                            diff |= a ^ b;
+                        }
+                        if diff != 0 {
+                            tracing::warn!(
+                                "TcpCommBackend rank {rank}: dropping probe from {remote} with invalid auth token"
+                            );
+                            continue;
+                        }
+                    }
                     let peer_rank =
                         u32::from_le_bytes([hello[4], hello[5], hello[6], hello[7]]) as usize;
-                    ensure!(
-                        peer_rank < rank,
-                        "TcpCommBackend rank {rank}: unexpected inbound peer rank {peer_rank} from {remote}"
-                    );
-                    let link = PeerLink::from_stream(stream)?;
+                    if peer_rank >= rank {
+                        tracing::warn!(
+                            "TcpCommBackend rank {rank}: dropping connection from {remote} claiming invalid inbound rank {peer_rank}"
+                        );
+                        continue;
+                    }
+                    let link = match PeerLink::from_stream(stream) {
+                        Ok(l) => l,
+                        Err(e) => {
+                            tracing::warn!(
+                                "TcpCommBackend rank {rank}: dropping peer {peer_rank} from {remote} (PeerLink setup failed: {e})"
+                            );
+                            continue;
+                        }
+                    };
                     let mut slot = peers[peer_rank].lock();
-                    ensure!(
-                        slot.is_none(),
-                        "TcpCommBackend rank {rank}: duplicate connection from peer {peer_rank}"
-                    );
+                    if slot.is_some() {
+                        tracing::warn!(
+                            "TcpCommBackend rank {rank}: dropping duplicate inbound connection claiming rank {peer_rank} from {remote}"
+                        );
+                        continue;
+                    }
                     *slot = Some(link);
                     accepted += 1;
                     tracing::info!(
@@ -311,8 +437,15 @@ impl TcpCommBackend {
             for (peer_rank, addr_str) in peer_addrs.iter().enumerate().skip(rank + 1) {
                 let peers_ref = &peers;
                 let addr_owned = addr_str.clone();
+                let auth_connect = auth_token.as_deref();
                 connect_handles.push(scope.spawn(move || -> Result<()> {
-                    let stream = connect_with_retry(rank, peer_rank, &addr_owned, connect_timeout)?;
+                    let stream = connect_with_retry(
+                        rank,
+                        peer_rank,
+                        &addr_owned,
+                        connect_timeout,
+                        auth_connect,
+                    )?;
                     let link = PeerLink::from_stream(stream)?;
                     *peers_ref[peer_rank].lock() = Some(link);
                     tracing::info!(
@@ -343,14 +476,11 @@ impl TcpCommBackend {
         }
 
         let backend = Self {
+            instance_id: NEXT_TCP_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             rank,
             world_size,
             default_stream,
             peers: resolved,
-            group: Mutex::new(GroupState {
-                depth: 0,
-                ops: Vec::new(),
-            }),
             mem,
             healthy: AtomicBool::new(true),
         };
@@ -373,6 +503,16 @@ impl TcpCommBackend {
             .ok_or_else(|| anyhow::anyhow!("TcpCommBackend missing link to rank {peer_rank}"))
     }
 
+    fn ensure_healthy(&self, op: &str) -> Result<()> {
+        ensure!(
+            self.healthy.load(Ordering::Acquire),
+            "TcpCommBackend rank {}/{}: communicator is unhealthy in {op}; restart ranks to recover",
+            self.rank,
+            self.world_size
+        );
+        Ok(())
+    }
+
     fn mark_unhealthy_on_err<T>(&self, res: Result<T>) -> Result<T> {
         if res.is_err() {
             self.healthy.store(false, Ordering::Release);
@@ -381,6 +521,7 @@ impl TcpCommBackend {
     }
 
     fn all_reduce_bf16_on_stream(&self, ptr: u64, bytes: usize, stream: u64) -> Result<()> {
+        self.ensure_healthy("all_reduce")?;
         if bytes == 0 {
             return Ok(());
         }
@@ -449,8 +590,21 @@ impl TcpCommBackend {
     }
 
     fn execute_ops_batch(&self, ops: Vec<PendingOp>) -> Result<()> {
+        self.ensure_healthy("execute_ops_batch")?;
         if ops.is_empty() {
             return Ok(());
+        }
+        // Validate every peer rank BEFORE syncing streams, staging D2H, or spawning
+        // any TX/RX threads so a bad recv rank never leaves half-transmitted frames.
+        for op in &ops {
+            match *op {
+                PendingOp::Send { dest, .. } => {
+                    let _ = self.peer(dest)?;
+                }
+                PendingOp::Recv { src, .. } => {
+                    let _ = self.peer(src)?;
+                }
+            }
         }
         // Sync any unique streams referenced by sends or receives before D2H/H2D
         // so legacy-stream copies never race with prior kernels on non-blocking streams.
@@ -544,6 +698,7 @@ impl CommBackend for TcpCommBackend {
     }
 
     fn all_gather(&self, send_ptr: u64, recv_ptr: u64, bytes: usize) -> Result<()> {
+        self.ensure_healthy("all_gather")?;
         let res = (|| -> Result<()> {
             if bytes == 0 {
                 return Ok(());
@@ -615,6 +770,7 @@ impl CommBackend for TcpCommBackend {
         dtype: CollectiveDtype,
         stream: u64,
     ) -> Result<()> {
+        self.ensure_healthy("reduce_scatter_typed")?;
         let res = (|| -> Result<()> {
             let elem_bytes = dtype.element_bytes();
             ensure!(
@@ -677,6 +833,7 @@ impl CommBackend for TcpCommBackend {
     }
 
     fn broadcast(&self, ptr: u64, bytes: usize, root: usize) -> Result<()> {
+        self.ensure_healthy("broadcast")?;
         let res = (|| -> Result<()> {
             ensure!(
                 root < self.world_size,
@@ -706,7 +863,12 @@ impl CommBackend for TcpCommBackend {
                     Ok(())
                 })?;
             } else {
-                let data = self.peer(root)?.recv_frame(bytes)?;
+                // Non-root workers legitimately block idly in `broadcast` between requests;
+                // do not apply the 300s IO_TIMEOUT while waiting for root's next frame header
+                // (IO_TIMEOUT is re-applied once the header arrives).
+                let data = self
+                    .peer(root)?
+                    .recv_frame_with_header_timeout(bytes, None)?;
                 self.mem.sync_stream(self.default_stream)?;
                 self.mem.h2d(ptr, &data)?;
             }
@@ -716,6 +878,7 @@ impl CommBackend for TcpCommBackend {
     }
 
     fn barrier(&self) -> Result<()> {
+        self.ensure_healthy("barrier")?;
         let res = (|| -> Result<()> {
             if self.rank == 0 {
                 std::thread::scope(|s| -> Result<()> {
@@ -751,17 +914,26 @@ impl CommBackend for TcpCommBackend {
     }
 
     fn send_to(&self, ptr: u64, bytes: usize, dest_rank: usize, stream: u64) -> Result<()> {
-        let mut g = self.group.lock();
-        if g.depth > 0 {
-            g.ops.push(PendingOp::Send {
-                ptr,
-                bytes,
-                dest: dest_rank,
-                stream,
-            });
+        self.ensure_healthy("send_to")?;
+        let _ = self.peer(dest_rank)?;
+        let queued = TCP_GROUP_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(g) = map.get_mut(&self.instance_id)
+                && g.depth > 0
+            {
+                g.ops.push(PendingOp::Send {
+                    ptr,
+                    bytes,
+                    dest: dest_rank,
+                    stream,
+                });
+                return true;
+            }
+            false
+        });
+        if queued {
             return Ok(());
         }
-        drop(g);
         let res = (|| -> Result<()> {
             self.mem.sync_stream(stream)?;
             let mut buf = vec![0u8; bytes];
@@ -772,17 +944,26 @@ impl CommBackend for TcpCommBackend {
     }
 
     fn recv_from(&self, ptr: u64, bytes: usize, src_rank: usize, stream: u64) -> Result<()> {
-        let mut g = self.group.lock();
-        if g.depth > 0 {
-            g.ops.push(PendingOp::Recv {
-                ptr,
-                bytes,
-                src: src_rank,
-                stream,
-            });
+        self.ensure_healthy("recv_from")?;
+        let _ = self.peer(src_rank)?;
+        let queued = TCP_GROUP_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            if let Some(g) = map.get_mut(&self.instance_id)
+                && g.depth > 0
+            {
+                g.ops.push(PendingOp::Recv {
+                    ptr,
+                    bytes,
+                    src: src_rank,
+                    stream,
+                });
+                return true;
+            }
+            false
+        });
+        if queued {
             return Ok(());
         }
-        drop(g);
         let res = (|| -> Result<()> {
             let buf = self.peer(src_rank)?.recv_frame(bytes)?;
             self.mem.sync_stream(stream)?;
@@ -799,6 +980,7 @@ impl CommBackend for TcpCommBackend {
         layout: RoutePacketLayout,
         stream: u64,
     ) -> Result<()> {
+        self.ensure_healthy("gather_selected_routes_with_layout")?;
         if local_tokens == 0 || self.world_size <= 1 {
             return Ok(());
         }
@@ -811,20 +993,34 @@ impl CommBackend for TcpCommBackend {
     }
 
     fn group_start(&self) -> Result<()> {
-        let mut g = self.group.lock();
-        g.depth += 1;
+        self.ensure_healthy("group_start")?;
+        TCP_GROUP_STATE.with(|cell| {
+            let mut map = cell.borrow_mut();
+            let g = map.entry(self.instance_id).or_insert_with(|| GroupState {
+                depth: 0,
+                ops: Vec::new(),
+            });
+            g.depth += 1;
+        });
         Ok(())
     }
 
     fn group_end(&self) -> Result<()> {
-        let ops = {
-            let mut g = self.group.lock();
+        let maybe_ops = TCP_GROUP_STATE.with(|cell| -> Result<Option<Vec<PendingOp>>> {
+            let mut map = cell.borrow_mut();
+            let Some(g) = map.get_mut(&self.instance_id) else {
+                bail!("TcpCommBackend group_end without group_start");
+            };
             ensure!(g.depth > 0, "TcpCommBackend group_end without group_start");
             g.depth -= 1;
             if g.depth > 0 {
-                return Ok(());
+                return Ok(None);
             }
-            std::mem::take(&mut g.ops)
+            let finished = map.remove(&self.instance_id);
+            Ok(Some(finished.map(|s| s.ops).unwrap_or_default()))
+        })?;
+        let Some(ops) = maybe_ops else {
+            return Ok(());
         };
         let res = self.execute_ops_batch(ops);
         self.mark_unhealthy_on_err(res)
@@ -858,35 +1054,70 @@ fn connect_with_retry(
     peer_rank: usize,
     addr: &str,
     timeout: Duration,
+    auth_token: Option<&[u8]>,
 ) -> Result<TcpStream> {
     let deadline = Instant::now() + timeout;
     loop {
-        let sock_addr: Option<SocketAddr> =
-            addr.to_socket_addrs().ok().and_then(|mut it| it.next());
-        let attempt = match sock_addr {
-            Some(sa) => TcpStream::connect_timeout(&sa, CONNECT_ATTEMPT_TIMEOUT),
-            None => TcpStream::connect(addr),
-        };
-        match attempt {
-            Ok(mut stream) => {
-                stream.set_nodelay(true)?;
-                let mut hello = [0u8; 8];
-                hello[0..4].copy_from_slice(&HANDSHAKE_MAGIC);
-                hello[4..8].copy_from_slice(&(rank as u32).to_le_bytes());
-                stream.write_all(&hello)?;
-                return Ok(stream);
+        let resolved: std::io::Result<Vec<SocketAddr>> =
+            addr.to_socket_addrs().map(|it| it.collect());
+        let mut last_err: Option<std::io::Error> = None;
+        match resolved {
+            Ok(addrs) if !addrs.is_empty() => {
+                for sa in addrs {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    let attempt_timeout = remaining.min(CONNECT_ATTEMPT_TIMEOUT);
+                    match TcpStream::connect_timeout(&sa, attempt_timeout) {
+                        Ok(mut stream) => {
+                            stream.set_nodelay(true)?;
+                            let write_timeout = deadline
+                                .saturating_duration_since(Instant::now())
+                                .max(Duration::from_millis(100))
+                                .min(MAX_HANDSHAKE_READ_TIMEOUT);
+                            stream.set_write_timeout(Some(write_timeout))?;
+                            let mut hello = [0u8; 8];
+                            hello[0..4].copy_from_slice(&HANDSHAKE_MAGIC);
+                            hello[4..8].copy_from_slice(&(rank as u32).to_le_bytes());
+                            match stream.write_all(&hello).and_then(|()| {
+                                if let Some(tok) = auth_token {
+                                    stream.write_all(tok)
+                                } else {
+                                    Ok(())
+                                }
+                            }) {
+                                Ok(()) => return Ok(stream),
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            Ok(_) => {
+                last_err = Some(std::io::Error::new(
+                    ErrorKind::AddrNotAvailable,
+                    format!("no socket addresses resolved for {addr}"),
+                ));
             }
             Err(e) => {
-                if Instant::now() >= deadline {
-                    bail!(
-                        "TcpCommBackend rank {rank}: timed out connecting to peer {peer_rank} \
-                         at {addr} after {}ms: {e}",
-                        timeout.as_millis()
-                    );
-                }
-                std::thread::sleep(CONNECT_RETRY_INTERVAL);
+                last_err = Some(e);
             }
         }
+        let now = Instant::now();
+        if now >= deadline {
+            let reason = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "deadline expired".to_owned());
+            bail!(
+                "TcpCommBackend rank {rank}: timed out connecting to peer {peer_rank} \
+                 at {addr} after {}ms: {reason}",
+                timeout.as_millis()
+            );
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(CONNECT_RETRY_INTERVAL.min(remaining));
     }
 }
 
@@ -1141,5 +1372,124 @@ mod tests {
             "accept timeout took too long: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn tcp_unhealthy_blocks_subsequent_collectives_preventing_stream_desync() {
+        let ports = reserve_ports(2);
+        let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+        let p0 = ports[0];
+        let p1 = ports[1];
+        std::thread::scope(|s| {
+            let addrs0 = addrs.clone();
+            let addrs1 = addrs.clone();
+            let h0 = s.spawn(move || -> Result<()> {
+                let comm = TcpCommBackend::new_with_mem(
+                    0,
+                    2,
+                    &format!("127.0.0.1:{p0}"),
+                    &addrs0,
+                    0,
+                    Arc::new(HostMem),
+                )?;
+                // Send 8 bytes while rank 1 expects 4 bytes -> triggers frame length mismatch.
+                let payload = [0xEF, 0xBE, 0xAD, 0xDE, 0x04, 0x00, 0x00, 0x00];
+                comm.send_to(payload.as_ptr() as u64, payload.len(), 1, 0)?;
+                Ok(())
+            });
+            let h1 = s.spawn(move || -> Result<()> {
+                let comm = TcpCommBackend::new_with_mem(
+                    1,
+                    2,
+                    &format!("127.0.0.1:{p1}"),
+                    &addrs1,
+                    0,
+                    Arc::new(HostMem),
+                )?;
+                let mut rx = [0u8; 4];
+                let err1 = comm
+                    .recv_from(rx.as_mut_ptr() as u64, 4, 0, 0)
+                    .expect_err("length mismatch must fail");
+                assert!(err1.to_string().contains("frame length mismatch"));
+                assert!(!comm.is_healthy());
+                // Subsequent call must be rejected immediately as unhealthy instead of
+                // reading mid-payload bytes as the next frame header.
+                let err2 = comm
+                    .recv_from(rx.as_mut_ptr() as u64, 4, 0, 0)
+                    .expect_err("unhealthy backend must reject subsequent recv");
+                assert!(err2.to_string().contains("unhealthy"), "{err2:#}");
+                Ok(())
+            });
+            h0.join().unwrap().unwrap();
+            h1.join().unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn tcp_group_state_is_thread_local_and_stray_probe_does_not_abort_accept() {
+        let ports = reserve_ports(2);
+        let addrs: Vec<String> = ports.iter().map(|p| format!("127.0.0.1:{p}")).collect();
+        std::thread::scope(|s| {
+            let bind1 = format!("127.0.0.1:{}", ports[1]);
+            let addrs1 = addrs.clone();
+            let h1 = s.spawn(move || -> Result<Arc<TcpCommBackend>> {
+                Ok(Arc::new(TcpCommBackend::new_with_mem_and_timeout(
+                    1,
+                    2,
+                    &bind1,
+                    &addrs1,
+                    0,
+                    Arc::new(HostMem),
+                    Duration::from_secs(5),
+                )?))
+            });
+            // Send a stray garbage probe to rank 1's listener before rank 0 connects.
+            for _ in 0..50 {
+                if let Ok(mut probe) = TcpStream::connect(format!("127.0.0.1:{}", ports[1])) {
+                    let _ = probe.write_all(b"GET / HTTP/1.1\r\n");
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let bind0 = format!("127.0.0.1:{}", ports[0]);
+            let comm0 = Arc::new(
+                TcpCommBackend::new_with_mem_and_timeout(
+                    0,
+                    2,
+                    &bind0,
+                    &addrs,
+                    0,
+                    Arc::new(HostMem),
+                    Duration::from_secs(5),
+                )
+                .expect("stray probe must not abort rank 1 accept"),
+            );
+            let comm1 = h1.join().unwrap().expect("rank 1 init must succeed");
+
+            // Thread A opens a group on comm0; Thread B does an ungrouped send_to on comm0
+            // concurrently — Thread B must NOT be hijacked into Thread A's deferred group.
+            comm0.group_start().unwrap();
+            let comm0_b = Arc::clone(&comm0);
+            let comm1_b = Arc::clone(&comm1);
+            let tx_b = s.spawn(move || {
+                let data = 0xCAFE_BABE_u32.to_le_bytes();
+                comm0_b.send_to(data.as_ptr() as u64, 4, 1, 0).unwrap();
+            });
+            let mut got_b = [0u8; 4];
+            comm1_b
+                .recv_from(got_b.as_mut_ptr() as u64, 4, 0, 0)
+                .unwrap();
+            tx_b.join().unwrap();
+            assert_eq!(u32::from_le_bytes(got_b), 0xCAFE_BABE);
+            comm0.group_end().unwrap();
+
+            // Invalid peer rank in grouped op is rejected upfront before D2H or TX spawn.
+            assert!(comm0.send_to(0, 4, 99, 0).is_err());
+            assert!(comm0.recv_from(0, 4, 0, 0).is_err());
+            assert!(
+                comm0.is_healthy(),
+                "invalid-rank rejection must not poison healthy socket"
+            );
+        });
     }
 }

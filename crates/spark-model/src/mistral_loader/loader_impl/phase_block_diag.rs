@@ -3,7 +3,7 @@
 //! Phase D: assemble block-diagonal W_UK_BD and W_UV_BD for prefill
 //! batched GEMM.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 
 use super::super::gpu_alloc_or_managed;
 use super::ctx::MistralLayerCtx;
@@ -20,11 +20,17 @@ pub(super) fn build_block_diagonals(ctx: &mut MistralLayerCtx<'_>) -> Result<()>
     // Block-diagonal W_UK for prefill batched GEMM.
     // Layout: [nq*kv_lora, nq*nope] with block h at
     // [h*kv_lora:(h+1)*kv_lora, h*nope:(h+1)*nope].
-    let bd_rows = n_kv * kv_lora;
-    let bd_cols = n_kv * nope;
-    let bd_size = bd_rows * bd_cols * bf16;
+    let bd_rows = n_kv
+        .checked_mul(kv_lora)
+        .context("Mistral W_UK_BD rows overflow")?;
+    let bd_cols = n_kv
+        .checked_mul(nope)
+        .context("Mistral W_UK_BD cols overflow")?;
+    let bd_size = bd_rows
+        .checked_mul(bd_cols)
+        .and_then(|v| v.checked_mul(bf16))
+        .context("Mistral W_UK_BD byte size overflow")?;
     let mut w_uk_bd_host = vec![0u8; bd_size]; // zeros = block-diagonal padding
-    let w_uk_host = &ctx.w_uk_host;
     for head in 0..n_kv {
         for lkv in 0..kv_lora {
             for p in 0..nope {
@@ -33,19 +39,31 @@ pub(super) fn build_block_diagonals(ctx: &mut MistralLayerCtx<'_>) -> Result<()>
                 let dst_col = head * nope + p;
                 let dst_off = (dst_row * bd_cols + dst_col) * bf16;
                 w_uk_bd_host[dst_off..dst_off + bf16]
-                    .copy_from_slice(&w_uk_host[src_off..src_off + bf16]);
+                    .copy_from_slice(&ctx.w_uk_host[src_off..src_off + bf16]);
             }
         }
     }
-    let w_uk_bd_ptr = gpu_alloc_or_managed(gpu, bd_size)?;
+    let w_uk_bd_ptr = ctx.allocs.adopt(gpu_alloc_or_managed(gpu, bd_size)?);
     gpu.copy_h2d(&w_uk_bd_host, w_uk_bd_ptr)?;
 
     // Block-diagonal W_UV: [nq*v_dim, nq*kv_lora].
-    let uv_bd_rows = n_kv * v_dim;
-    let uv_bd_cols = n_kv * kv_lora;
-    let uv_bd_size = uv_bd_rows * uv_bd_cols * bf16;
+    let uv_bd_rows = n_kv
+        .checked_mul(v_dim)
+        .context("Mistral W_UV_BD rows overflow")?;
+    let uv_bd_cols = n_kv
+        .checked_mul(kv_lora)
+        .context("Mistral W_UV_BD cols overflow")?;
+    let uv_bd_size = uv_bd_rows
+        .checked_mul(uv_bd_cols)
+        .and_then(|v| v.checked_mul(bf16))
+        .context("Mistral W_UV_BD byte size overflow")?;
+    let w_uv_host_bytes = n_kv
+        .checked_mul(v_dim)
+        .and_then(|v| v.checked_mul(kv_lora))
+        .and_then(|v| v.checked_mul(bf16))
+        .context("Mistral W_UV host byte size overflow")?;
     let w_uv_ptr = ctx.w_uv.as_ref().expect("phase B").weight;
-    let mut w_uv_host = vec![0u8; n_kv * v_dim * kv_lora * bf16];
+    let mut w_uv_host = vec![0u8; w_uv_host_bytes];
     gpu.copy_d2h(w_uv_ptr, &mut w_uv_host)?;
     let mut w_uv_bd_host = vec![0u8; uv_bd_size];
     for head in 0..n_kv {
@@ -60,7 +78,7 @@ pub(super) fn build_block_diagonals(ctx: &mut MistralLayerCtx<'_>) -> Result<()>
             }
         }
     }
-    let w_uv_bd_ptr = gpu_alloc_or_managed(gpu, uv_bd_size)?;
+    let w_uv_bd_ptr = ctx.allocs.adopt(gpu_alloc_or_managed(gpu, uv_bd_size)?);
     gpu.copy_h2d(&w_uv_bd_host, w_uv_bd_ptr)?;
 
     if ctx.layer_idx == 0 {

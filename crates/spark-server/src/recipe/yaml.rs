@@ -122,13 +122,32 @@ fn significant(input: &str) -> Result<Vec<Line>> {
     Ok(out)
 }
 
-/// Remove a trailing `# comment`, respecting double quotes.
+/// Remove a trailing `# comment`, respecting single quotes, double quotes, and `\"` escapes.
 fn strip_comment(s: &str) -> String {
-    let mut in_quotes = false;
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
     for (i, c) in s.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
         match c {
-            '"' => in_quotes = !in_quotes,
-            '#' if !in_quotes && (i == 0 || s.as_bytes()[i - 1] == b' ') => {
+            '"' => in_double = true,
+            '\'' => in_single = true,
+            '#' if i == 0 || s.as_bytes()[i - 1] == b' ' => {
                 return s[..i].trim_end().to_string();
             }
             _ => {}

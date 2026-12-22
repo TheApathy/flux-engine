@@ -77,7 +77,7 @@ impl Fsm {
     }
 
     /// Decode the repeat-edge info stored at aux index `idx`.
-    pub fn repeat_edge_info(&self, idx: i16) -> RepeatEdgeRef {
+    pub fn repeat_edge_info(&self, idx: i32) -> RepeatEdgeRef {
         RepeatEdgeRef::from_aux(&self.edge_aux_data, idx as usize)
     }
 
@@ -92,13 +92,14 @@ impl Fsm {
     /// Add a character-range edge `from -[min,max]-> to`.
     pub fn add_edge(&mut self, from: usize, to: usize, min: i16, max: i16) {
         debug_assert!(from < self.edges.len());
-        self.edges[from].push(FsmEdge::new(min, max, to as i32));
+        self.edges[from].push(FsmEdge::new(min, i32::from(max), to as i32));
     }
 
     /// Add a raw typed edge (`type` is one of [`edge_type`], `value`
     /// goes into `max`).
-    pub fn add_typed_edge(&mut self, from: usize, to: usize, edge_type: i16, value: i16) {
-        self.add_edge(from, to, edge_type, value);
+    pub fn add_typed_edge(&mut self, from: usize, to: usize, edge_type: i16, value: i32) {
+        debug_assert!(from < self.edges.len());
+        self.edges[from].push(FsmEdge::new(edge_type, value, to as i32));
     }
 
     /// Add an epsilon transition.
@@ -107,7 +108,7 @@ impl Fsm {
     }
 
     /// Add a rule-reference edge for `rule_id`.
-    pub fn add_rule_edge(&mut self, from: usize, to: usize, rule_id: i16) {
+    pub fn add_rule_edge(&mut self, from: usize, to: usize, rule_id: i32) {
         self.add_typed_edge(from, to, edge_type::RULE_REF, rule_id);
     }
 
@@ -130,7 +131,8 @@ impl Fsm {
             self.edges[from].is_empty(),
             "A state with a kRepeatRef edge must have no other outgoing edges."
         );
-        let aux_index = self.edge_aux_data.len() as i16;
+        let aux_index =
+            i32::try_from(self.edge_aux_data.len()).expect("edge_aux_data length exceeds i32::MAX");
         self.edge_aux_data.push(rule_id);
         self.edge_aux_data.push(lower);
         self.edge_aux_data.push(upper);
@@ -141,7 +143,8 @@ impl Fsm {
     /// Returns the state mapping `other_id -> new_id`.
     pub fn add_fsm(&mut self, other: &Fsm) -> Vec<usize> {
         let old_num_states = self.num_states();
-        let aux_offset = self.edge_aux_data.len() as i16;
+        let aux_offset =
+            i32::try_from(self.edge_aux_data.len()).expect("edge_aux_data length exceeds i32::MAX");
         self.edge_aux_data.extend_from_slice(&other.edge_aux_data);
 
         let state_mapping: Vec<usize> = (0..other.num_states())
@@ -154,16 +157,17 @@ impl Fsm {
         for (i, row) in other.edges.iter().enumerate() {
             for edge in row {
                 let max_val = if edge.is_aux_edge() && aux_offset > 0 {
-                    edge.max + aux_offset
+                    edge.max
+                        .checked_add(aux_offset)
+                        .expect("edge_aux_data offset overflow")
                 } else {
                     edge.max
                 };
-                self.add_edge(
-                    i + old_num_states,
-                    edge.target as usize + old_num_states,
+                self.edges[i + old_num_states].push(FsmEdge::new(
                     edge.min,
                     max_val,
-                );
+                    (edge.target as usize + old_num_states) as i32,
+                ));
             }
         }
         state_mapping

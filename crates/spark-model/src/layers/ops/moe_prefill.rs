@@ -68,53 +68,6 @@ pub fn moe_expert_gate_up_shared_prefill(
         .launch(stream)
 }
 
-/// Fused SiLU+down expert GEMV for N-token prefill with shared expert.
-///
-/// Grid: (ceil(n/8), num_tokens*(top_k+1), 1)  Block: (128, 1, 1)
-#[allow(clippy::too_many_arguments)]
-pub fn moe_expert_silu_down_shared_prefill(
-    gpu: &dyn GpuBackend,
-    kernel: KernelHandle,
-    gate_out: DevicePtr, // [num_tokens*top_k, inter] BF16
-    up_out: DevicePtr,   // [num_tokens*top_k, inter] BF16
-    packed_ptrs: DevicePtr,
-    scale_ptrs: DevicePtr,
-    scale2_vals: DevicePtr,
-    output: DevicePtr,         // [num_tokens*top_k, H] BF16
-    expert_indices: DevicePtr, // [num_tokens*top_k] u32
-    sh_gate_in: DevicePtr,     // [num_tokens, inter] BF16
-    sh_up_in: DevicePtr,       // [num_tokens, inter] BF16
-    sh_down: &QuantizedWeight,
-    sh_down_out: DevicePtr, // [num_tokens, H] BF16
-    n: u32,
-    k: u32,
-    top_k: u32,
-    num_tokens: u32,
-    stream: u64,
-) -> Result<()> {
-    KernelLaunch::new(gpu, kernel)
-        .grid([div_ceil(n, 8), num_tokens * (top_k + 1), 1])
-        .block([128, 1, 1])
-        .arg_ptr(gate_out)
-        .arg_ptr(up_out)
-        .arg_ptr(packed_ptrs)
-        .arg_ptr(scale_ptrs)
-        .arg_ptr(scale2_vals)
-        .arg_ptr(output)
-        .arg_ptr(expert_indices)
-        .arg_ptr(sh_gate_in)
-        .arg_ptr(sh_up_in)
-        .arg_ptr(sh_down.weight)
-        .arg_ptr(sh_down.weight_scale)
-        .arg_f32(sh_down.weight_scale_2)
-        .arg_ptr(sh_down_out)
-        .arg_u32(n)
-        .arg_u32(k)
-        .arg_u32(top_k)
-        .arg_u32(num_tokens)
-        .launch(stream)
-}
-
 /// Fused weighted sum + sigmoid blend for N-token prefill.
 ///
 /// Grid: (ceil(hidden/256), num_tokens, 1)  Block: (256, 1, 1)

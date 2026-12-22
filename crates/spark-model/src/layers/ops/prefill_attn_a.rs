@@ -471,7 +471,8 @@ pub fn paged_decode_attn_bf16_gqa4(
 ///          seq_lens, max_blocks_per_seq, num_q_heads, num_kv_heads,
 ///          head_dim, block_size, inv_sqrt_d, k_scale, v_scale,
 ///          q_stride, cache_stride, kv_indirection, kv_indir_base_ptr,
-///          kv_indir_stride, k_pack_pool, v_pack_pool, pack_block_size)`
+///          kv_indir_stride, k_pack_pool, v_pack_pool, pack_block_size,
+///          sliding_window)`
 /// Grid: (num_q_heads, num_seqs, 1)  Block: (256, 1, 1)
 ///
 /// `block_tables`: device ptr to `i32[num_seqs * max_blocks_per_seq]`
@@ -479,6 +480,67 @@ pub fn paged_decode_attn_bf16_gqa4(
 /// `cache_stride` is in elements (u64).
 #[allow(clippy::too_many_arguments)]
 pub fn paged_decode_attn_fp8(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q: DevicePtr,
+    k_cache: DevicePtr,
+    v_cache: DevicePtr,
+    output: DevicePtr,
+    block_tables: DevicePtr,
+    seq_lens: DevicePtr,
+    max_blocks_per_seq: u32,
+    num_seqs: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    inv_sqrt_d: f32,
+    k_scale: f32,
+    v_scale: f32,
+    q_stride: u32,
+    cache_stride: u64,
+    kv_indirection: DevicePtr,
+    kv_indir_base_ptr: DevicePtr,
+    kv_indir_stride: u32,
+    k_pack_pool: DevicePtr,
+    v_pack_pool: DevicePtr,
+    pack_block_size: u32,
+    stream: u64,
+) -> Result<()> {
+    paged_decode_attn_fp8_windowed(
+        gpu,
+        kernel,
+        q,
+        k_cache,
+        v_cache,
+        output,
+        block_tables,
+        seq_lens,
+        max_blocks_per_seq,
+        num_seqs,
+        num_q_heads,
+        num_kv_heads,
+        head_dim,
+        block_size,
+        inv_sqrt_d,
+        k_scale,
+        v_scale,
+        q_stride,
+        cache_stride,
+        kv_indirection,
+        kv_indir_base_ptr,
+        kv_indir_stride,
+        k_pack_pool,
+        v_pack_pool,
+        pack_block_size,
+        0,
+        stream,
+    )
+}
+
+/// Paged decode attention (FP8 KV cache) with explicit `sliding_window` (`0` = full attention).
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attn_fp8_windowed(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
     q: DevicePtr,
@@ -520,6 +582,7 @@ pub fn paged_decode_attn_fp8(
     k_pack_pool: DevicePtr,
     v_pack_pool: DevicePtr,
     pack_block_size: u32,
+    sliding_window: u32,
     stream: u64,
 ) -> Result<()> {
     KernelLaunch::new(gpu, kernel)
@@ -547,6 +610,7 @@ pub fn paged_decode_attn_fp8(
         .arg_ptr(k_pack_pool)
         .arg_ptr(v_pack_pool)
         .arg_u32(pack_block_size)
+        .arg_u32(sliding_window)
         .launch(stream)
 }
 

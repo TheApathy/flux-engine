@@ -139,7 +139,7 @@ fn assert_ledger(value: &Value, report: bool, stop_action: &str) {
 async fn blocking_completion_request_preserves_tokens_and_shared_scheduler_ledger() {
     for report in [false, true] {
         let (state, mut request_rx) = state();
-        let handler = completions(CurrentModel(state), Ok(Json(request(report, false))));
+        let handler = completions(CurrentModel(state), None, Ok(Json(request(report, false))));
         let scheduler = async move {
             let InferenceRequest::Blocking {
                 prompt_tokens,
@@ -194,7 +194,8 @@ async fn blocking_completion_request_preserves_tokens_and_shared_scheduler_ledge
 async fn streaming_completion_request_reports_cross_delta_stop_and_cancels_scheduler() {
     for report in [false, true] {
         let (state, mut request_rx) = state();
-        let response = completions(CurrentModel(state), Ok(Json(request(report, true)))).await;
+        let response =
+            completions(CurrentModel(state), None, Ok(Json(request(report, true)))).await;
         assert_eq!(response.status(), StatusCode::OK);
         let InferenceRequest::Streaming {
             prompt_tokens,
@@ -262,7 +263,7 @@ async fn streaming_completion_request_reports_cross_delta_stop_and_cancels_sched
 #[tokio::test]
 async fn dropped_completion_request_body_cancels_its_actual_scheduler_request() {
     let (state, mut request_rx) = state();
-    let response = completions(CurrentModel(state), Ok(Json(request(false, true)))).await;
+    let response = completions(CurrentModel(state), None, Ok(Json(request(false, true)))).await;
     let InferenceRequest::Streaming { cancel_flag, .. } = request_rx.recv().await.unwrap() else {
         panic!("expected streaming scheduler request");
     };
@@ -319,7 +320,7 @@ async fn runtime_defaults_apply_to_silent_requests_and_request_fields_win() {
             }))
             .unwrap();
         let req: CompletionRequest = serde_json::from_value(body).unwrap();
-        let handler = completions(CurrentModel(state), Ok(Json(req)));
+        let handler = completions(CurrentModel(state), None, Ok(Json(req)));
         let scheduler = async move {
             let InferenceRequest::Blocking {
                 max_tokens,
@@ -422,7 +423,7 @@ async fn blocking_and_streaming_completions_honor_per_request_timeout_and_zero_d
         .unwrap();
         let before = std::time::Instant::now();
         if stream {
-            let response = completions(CurrentModel(st), Ok(Json(req))).await;
+            let response = completions(CurrentModel(st), None, Ok(Json(req))).await;
             assert_eq!(response.status(), StatusCode::OK);
             let InferenceRequest::Streaming {
                 timeout_at,
@@ -444,7 +445,7 @@ async fn blocking_and_streaming_completions_honor_per_request_timeout_and_zero_d
                 "explicit timeout wins over derived decode deadline"
             );
         } else {
-            let handler = completions(CurrentModel(st), Ok(Json(req)));
+            let handler = completions(CurrentModel(st), None, Ok(Json(req)));
             let scheduler = async move {
                 let InferenceRequest::Blocking {
                     timeout_at,
@@ -482,7 +483,7 @@ async fn blocking_and_streaming_completions_honor_per_request_timeout_and_zero_d
         }))
         .unwrap();
         if stream {
-            let response = completions(CurrentModel(st_zero), Ok(Json(req_zero))).await;
+            let response = completions(CurrentModel(st_zero), None, Ok(Json(req_zero))).await;
             assert_eq!(response.status(), StatusCode::OK);
             let InferenceRequest::Streaming {
                 timeout_at,
@@ -495,7 +496,7 @@ async fn blocking_and_streaming_completions_honor_per_request_timeout_and_zero_d
             assert_eq!(timeout_at, None);
             assert_eq!(decode_timeout_at, None);
         } else {
-            let handler = completions(CurrentModel(st_zero), Ok(Json(req_zero)));
+            let handler = completions(CurrentModel(st_zero), None, Ok(Json(req_zero)));
             let scheduler = async move {
                 let InferenceRequest::Blocking {
                     timeout_at,
@@ -532,7 +533,7 @@ async fn blocking_and_streaming_completions_derive_decode_timeout_from_server_ba
         .unwrap();
         let before = std::time::Instant::now();
         if stream {
-            let response = completions(CurrentModel(st), Ok(Json(req))).await;
+            let response = completions(CurrentModel(st), None, Ok(Json(req))).await;
             assert_eq!(response.status(), StatusCode::OK);
             let InferenceRequest::Streaming {
                 timeout_at,
@@ -556,7 +557,7 @@ async fn blocking_and_streaming_completions_derive_decode_timeout_from_server_ba
             );
             assert!((2078.0..=2085.0).contains(&decode_s), "decode_s={decode_s}");
         } else {
-            let handler = completions(CurrentModel(st), Ok(Json(req)));
+            let handler = completions(CurrentModel(st), None, Ok(Json(req)));
             let scheduler = async move {
                 let InferenceRequest::Blocking {
                     timeout_at,
@@ -605,7 +606,7 @@ async fn invalid_completion_timeouts_fail_with_bad_request_and_dsv41_respects_no
             let (st, mut rx) = state_with_timeout_and_context(300, 128, false);
             let mut req = request(false, stream);
             req.timeout = Some(invalid);
-            let response = completions(CurrentModel(st), Ok(Json(req))).await;
+            let response = completions(CurrentModel(st), None, Ok(Json(req))).await;
             assert_eq!(
                 response.status(),
                 StatusCode::BAD_REQUEST,
@@ -632,7 +633,7 @@ async fn invalid_completion_timeouts_fail_with_bad_request_and_dsv41_respects_no
         "stream": true
     }))
     .unwrap();
-    let resp = completions(CurrentModel(st_dsv), Ok(Json(omitted))).await;
+    let resp = completions(CurrentModel(st_dsv), None, Ok(Json(omitted))).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let InferenceRequest::Streaming {
         timeout_at,
@@ -925,7 +926,7 @@ async fn top_k_one_greedy_requests_collapse_to_canonical_temperature_zero() {
             }
             let req: CompletionRequest = serde_json::from_value(payload).unwrap();
             if stream {
-                let response = completions(CurrentModel(st), Ok(Json(req))).await;
+                let response = completions(CurrentModel(st), None, Ok(Json(req))).await;
                 assert_eq!(response.status(), StatusCode::OK);
                 let InferenceRequest::Streaming {
                     temperature, top_k, ..
@@ -939,7 +940,7 @@ async fn top_k_one_greedy_requests_collapse_to_canonical_temperature_zero() {
                 );
                 assert_eq!(top_k, expected_top_k);
             } else {
-                let handler = completions(CurrentModel(st), Ok(Json(req)));
+                let handler = completions(CurrentModel(st), None, Ok(Json(req)));
                 let scheduler = async move {
                     let InferenceRequest::Blocking {
                         temperature,
@@ -1469,7 +1470,7 @@ async fn rigmark_streaming_cache_salt_and_include_usage_wire_contract() {
         "cache_salt": salt_a,
     }))
     .unwrap();
-    let response = completions(CurrentModel(st), Ok(Json(req))).await;
+    let response = completions(CurrentModel(st), None, Ok(Json(req))).await;
     assert_eq!(response.status(), StatusCode::OK);
 
     let InferenceRequest::Streaming {
@@ -1552,4 +1553,122 @@ async fn rigmark_streaming_cache_salt_and_include_usage_wire_contract() {
     assert_eq!(finish_reason.as_deref(), Some("length"));
     assert_eq!(parsed_prompt_tokens, Some(4));
     assert_eq!(parsed_cached_tokens, Some(4));
+}
+
+#[tokio::test]
+async fn empty_text_prompt_is_rejected_with_bad_request_before_scheduler() {
+    for (stream, extra) in [
+        (false, json!({"echo": true})),
+        (false, json!({"add_special_tokens": false})),
+        (true, json!({"add_special_tokens": false})),
+    ] {
+        let (st, mut rx) = state();
+        let mut body = json!({
+            "prompt": "",
+            "max_tokens": 4,
+            "stream": stream,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            body[k] = v.clone();
+        }
+        let req: CompletionRequest = serde_json::from_value(body).unwrap();
+        let resp = completions(CurrentModel(st), None, Ok(Json(req))).await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "empty tokenized prompt must return 400 (stream={stream})"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "empty tokenized prompt must never reach scheduler"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completions_settles_tpm_reservations_on_blocking_streaming_and_disconnect() {
+    use crate::rate_limiter::{RateLimitConfig, RateLimiter, RequestContext};
+
+    fn state_with_limiter(
+        limiter: Arc<RateLimiter>,
+    ) -> (Arc<AppState>, mpsc::Receiver<InferenceRequest>) {
+        let (base_arc, _) = state();
+        let Ok(mut base) = Arc::try_unwrap(base_arc) else {
+            panic!("unique test AppState");
+        };
+        let (request_tx, request_rx) = mpsc::channel(4);
+        base.request_tx = request_tx;
+        base.rate_limiter = limiter;
+        (Arc::new(base), request_rx)
+    }
+
+    // 1. Blocking completion settles actual usage (1 prompt + 2 output = 3), refunding 997.
+    let lim = RateLimiter::with_config(RateLimitConfig {
+        rpm: 0,
+        tpm: 1_000,
+        burst_rpm: 0,
+        burst_tpm: 1_000,
+    });
+    let d = lim.admit("k", 1_000);
+    assert!(d.allowed);
+    let rctx = RequestContext::new("k".to_string(), d.reserved_tokens);
+    let (st, mut rx) = state_with_limiter(Arc::clone(&lim));
+    let handler = completions(
+        CurrentModel(st),
+        Some(axum::extract::Extension(rctx)),
+        Ok(Json(request(false, false))),
+    );
+    let scheduler = async move {
+        let InferenceRequest::Blocking { response_tx, .. } = rx.recv().await.unwrap() else {
+            panic!("expected blocking request");
+        };
+        let _ = response_tx.send(Ok(InferenceResponse {
+            output_tokens: vec![2, 3],
+            thinking_output_boundary: None,
+            finish_reason: "stop".into(),
+            time_to_first_token_ms: 1.0,
+            decode_time_ms: 1.0,
+            logprobs: vec![],
+            prompt_logprobs: vec![],
+            reasoning_tokens: 0,
+            cached_prompt_tokens: 0,
+            think_nudges: 0,
+            stop_cause: None,
+        }));
+    };
+    let (resp, ()) = tokio::join!(handler, scheduler);
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert!(
+        lim.admit("k", 990).allowed,
+        "blocking /v1/completions must refund unused TPM tokens"
+    );
+
+    // 2. Streaming mid-stream disconnect settles unused tokens via CompletionCancelGuard::drop.
+    let lim2 = RateLimiter::with_config(RateLimitConfig {
+        rpm: 0,
+        tpm: 1_000,
+        burst_rpm: 0,
+        burst_tpm: 1_000,
+    });
+    let d2 = lim2.admit("k2", 1_000);
+    assert!(d2.allowed);
+    let rctx2 = RequestContext::new("k2".to_string(), d2.reserved_tokens);
+    let (st2, mut rx2) = state_with_limiter(Arc::clone(&lim2));
+    let resp2 = completions(
+        CurrentModel(st2),
+        Some(axum::extract::Extension(rctx2)),
+        Ok(Json(request(false, true))),
+    )
+    .await;
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let InferenceRequest::Streaming { cancel_flag, .. } = rx2.recv().await.unwrap() else {
+        panic!("expected streaming request");
+    };
+    // Drop SSE response mid-stream before Done.
+    drop(resp2);
+    assert!(cancel_flag.load(Ordering::Acquire));
+    assert!(
+        lim2.admit("k2", 990).allowed,
+        "mid-stream /v1/completions disconnect must refund unused TPM tokens"
+    );
 }

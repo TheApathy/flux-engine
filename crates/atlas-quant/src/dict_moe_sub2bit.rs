@@ -192,18 +192,20 @@ fn top_k_psd_eigh(gram: &[f64], n: usize, k: usize) -> Vec<(f64, Vec<f64>)> {
 }
 
 fn quantize_block_ternary(block: &[f32], iters: usize, out: &mut [i8]) -> f32 {
-    let mean_abs = block.iter().map(|v| v.abs()).sum::<f32>() / (block.len().max(1) as f32);
+    let mean_abs =
+        block.iter().map(|&v| f64::from(v).abs()).sum::<f64>() / (block.len().max(1) as f64);
     if mean_abs <= 1e-12 {
         out.fill(0);
         return 0.0;
     }
     let (mut thresh, mut scale) = (0.7 * mean_abs, mean_abs);
     for _ in 0..iters.max(1) {
-        let (mut sum_abs, mut count) = (0.0_f32, 0usize);
+        let (mut sum_abs, mut count) = (0.0_f64, 0usize);
         for (&val, t) in block.iter().zip(out.iter_mut()) {
-            if val.abs() > thresh {
+            let av = f64::from(val).abs();
+            if av > thresh {
                 *t = if val >= 0.0 { 1 } else { -1 };
-                sum_abs += val.abs();
+                sum_abs += av;
                 count += 1;
             } else {
                 *t = 0;
@@ -212,28 +214,37 @@ fn quantize_block_ternary(block: &[f32], iters: usize, out: &mut [i8]) -> f32 {
         if count == 0 {
             return 0.0;
         }
-        scale = sum_abs / (count as f32);
+        scale = sum_abs / (count as f64);
         thresh = 0.5 * scale;
     }
-    scale
+    scale as f32
 }
 
 fn quantize_block_2bit(block: &[f32], iters: usize, out: &mut [u8]) -> f32 {
-    const LEVELS: [f32; 4] = [-3.0, -1.0, 1.0, 3.0];
-    let rms = (block.iter().map(|v| v * v).sum::<f32>() / (block.len().max(1) as f32)).sqrt();
+    const LEVELS: [f64; 4] = [-3.0, -1.0, 1.0, 3.0];
+    let rms = (block
+        .iter()
+        .map(|&v| {
+            let vf = f64::from(v);
+            vf * vf
+        })
+        .sum::<f64>()
+        / (block.len().max(1) as f64))
+        .sqrt();
     if rms <= 1e-12 {
         out.fill(1);
         return 0.0;
     }
     let mut scale = 0.4979 * rms;
     for _ in 0..iters.max(1) {
-        let (mut num, mut den, inv_s) = (0.0_f32, 0.0_f32, 1.0 / scale.max(1e-12));
+        let (mut num, mut den, denom_s) = (0.0_f64, 0.0_f64, scale.max(1e-12));
         for (&val, code) in block.iter().zip(out.iter_mut()) {
-            let s = val * inv_s;
+            let vf = f64::from(val);
+            let s = vf / denom_s;
             let idx = u8::from(s >= -2.0) + u8::from(s >= 0.0) + u8::from(s >= 2.0);
             *code = idx;
             let q = LEVELS[usize::from(idx)];
-            num += val * q;
+            num += vf * q;
             den += q * q;
         }
         if den <= 1e-12 {
@@ -241,7 +252,7 @@ fn quantize_block_2bit(block: &[f32], iters: usize, out: &mut [u8]) -> f32 {
         }
         scale = (num / den).max(1e-12);
     }
-    scale
+    scale as f32
 }
 
 /// Fit a Sub-2-Bit Cross-Expert Dictionary MoE layer to `experts` (`[num_experts, dim]`).
@@ -268,6 +279,9 @@ pub fn fit_cross_expert_dictionary(
     if experts.len() != expected {
         return Err(DictMoeError::ShapeMismatch(expected, experts.len()));
     }
+    if experts.iter().any(|v| !v.is_finite()) {
+        return Err(DictMoeError::InvalidConfig("non-finite expert weight"));
+    }
 
     let k = config.dict_size.min(num_experts);
     let (mut bases, mut coeffs) = (vec![0.0_f32; k * dim], vec![0.0_f32; num_experts * k]);
@@ -277,7 +291,11 @@ pub fn fit_cross_expert_dictionary(
             let ri = &experts[i * dim..(i + 1) * dim];
             for j in i..num_experts {
                 let rj = &experts[j * dim..(j + 1) * dim];
-                let d: f64 = ri.iter().zip(rj).map(|(&a, &b)| f64::from(a * b)).sum();
+                let d: f64 = ri
+                    .iter()
+                    .zip(rj)
+                    .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                    .sum();
                 gram[i * num_experts + j] = d;
                 gram[j * num_experts + i] = d;
             }
@@ -290,14 +308,18 @@ pub fn fit_cross_expert_dictionary(
                 continue;
             }
             let sigma = lam.sqrt();
-            let brow = &mut bases[b_idx * dim..(b_idx + 1) * dim];
+            let mut brow_f64 = vec![0.0_f64; dim];
             for (e, &u_e) in u.iter().enumerate() {
                 coeffs[e * k + b_idx] = (u_e * sigma) as f32;
-                let w_sc = (u_e / sigma) as f32;
+                let w_sc = u_e / sigma;
                 let erow = &experts[e * dim..(e + 1) * dim];
-                for (dst, &w) in brow.iter_mut().zip(erow) {
-                    *dst += w_sc * w;
+                for (dst, &w) in brow_f64.iter_mut().zip(erow) {
+                    *dst += w_sc * f64::from(w);
                 }
+            }
+            let brow = &mut bases[b_idx * dim..(b_idx + 1) * dim];
+            for (dst, &val) in brow.iter_mut().zip(brow_f64.iter()) {
+                *dst = val as f32;
             }
         }
     }
@@ -361,6 +383,11 @@ pub fn reconstruct_expert(
     expert_idx: usize,
 ) -> Result<Vec<f32>, DictMoeError> {
     const LEVELS: [f32; 4] = [-3.0, -1.0, 1.0, 3.0];
+    if layer.num_experts == 0 || layer.dim == 0 || layer.config.block_size == 0 {
+        return Err(DictMoeError::InvalidConfig(
+            "zero num_experts, dim, or block_size",
+        ));
+    }
     if expert_idx >= layer.num_experts {
         return Err(DictMoeError::ExpertOutOfRange(
             expert_idx,
@@ -368,6 +395,54 @@ pub fn reconstruct_expert(
         ));
     }
     let (dim, k, bs) = (layer.dim, layer.dict_size, layer.config.block_size);
+    let expected_bases = k
+        .checked_mul(dim)
+        .ok_or(DictMoeError::InvalidConfig("bases size overflow"))?;
+    if layer.bases.len() != expected_bases {
+        return Err(DictMoeError::ShapeMismatch(
+            expected_bases,
+            layer.bases.len(),
+        ));
+    }
+    let expected_coeffs = layer
+        .num_experts
+        .checked_mul(k)
+        .ok_or(DictMoeError::InvalidConfig("coeffs size overflow"))?;
+    if layer.coeffs.len() != expected_coeffs {
+        return Err(DictMoeError::ShapeMismatch(
+            expected_coeffs,
+            layer.coeffs.len(),
+        ));
+    }
+    let nb = dim.div_ceil(bs);
+    let expected_scales = layer
+        .num_experts
+        .checked_mul(nb)
+        .ok_or(DictMoeError::InvalidConfig("scales size overflow"))?;
+    if layer.scales.len() != expected_scales {
+        return Err(DictMoeError::ShapeMismatch(
+            expected_scales,
+            layer.scales.len(),
+        ));
+    }
+    let pb = if layer.config.residual_mode == ResidualMode::Ternary158 {
+        dim.div_ceil(5)
+    } else {
+        dim.div_ceil(4)
+    };
+    let expected_packed = layer
+        .num_experts
+        .checked_mul(pb)
+        .ok_or(DictMoeError::InvalidConfig(
+            "packed_residuals size overflow",
+        ))?;
+    if layer.packed_residuals.len() != expected_packed {
+        return Err(DictMoeError::ShapeMismatch(
+            expected_packed,
+            layer.packed_residuals.len(),
+        ));
+    }
+
     let mut out = vec![0.0_f32; dim];
     for b_idx in 0..k {
         let c = layer.coeffs[expert_idx * k + b_idx];
@@ -378,16 +453,13 @@ pub fn reconstruct_expert(
             *dst += c * b;
         }
     }
-    let nb = dim.div_ceil(bs);
     let sc = &layer.scales[expert_idx * nb..(expert_idx + 1) * nb];
     if layer.config.residual_mode == ResidualMode::Ternary158 {
-        let pb = dim.div_ceil(5);
         let packed = &layer.packed_residuals[expert_idx * pb..(expert_idx + 1) * pb];
         for (i, t) in unpack_ternary_5in8(packed, dim).into_iter().enumerate() {
             out[i] += sc[i / bs] * f32::from(t);
         }
     } else {
-        let pb = dim.div_ceil(4);
         let packed = &layer.packed_residuals[expert_idx * pb..(expert_idx + 1) * pb];
         for (i, dst) in out.iter_mut().enumerate() {
             *dst += sc[i / bs] * LEVELS[usize::from((packed[i / 4] >> (2 * (i % 4))) & 3)];
@@ -495,5 +567,58 @@ mod tests {
         assert!((1.75..=2.0).contains(&dict.bpw()), "bpw={:.4}", dict.bpw());
         assert!(dict.bpw() < flat.bpw());
         assert!(d_db > f_db + 1.5, "dict {d_db:.2} <= flat {f_db:.2}");
+    }
+
+    #[test]
+    fn regression_large_weight_gram_and_reconstruct_validation() {
+        let cfg = DictMoeConfig {
+            dict_size: 1,
+            block_size: 4,
+            residual_mode: ResidualMode::Ternary158,
+            dict_bits: 16,
+            scale_bits: 16,
+            quant_iters: 10,
+        };
+        let experts = vec![1e20_f32; 8];
+        let layer = fit_cross_expert_dictionary(&experts, 2, 4, &cfg).unwrap();
+        assert!(
+            layer.bases.iter().all(|&b| b.is_finite() && b.abs() > 0.1),
+            "bases={:?}",
+            layer.bases
+        );
+        let rec = reconstruct_expert(&layer, 0).unwrap();
+        assert!(
+            rec.iter()
+                .all(|&v| v.is_finite() && (v - 1e20).abs() < 1e18)
+        );
+
+        // Non-finite weights must be rejected.
+        assert!(matches!(
+            fit_cross_expert_dictionary(&[f32::NAN; 8], 2, 4, &cfg),
+            Err(DictMoeError::InvalidConfig(_))
+        ));
+
+        // block_size == 0 or truncated buffers must return Err, never panic.
+        let bad = DictMoeLayer {
+            num_experts: 1,
+            dim: 4,
+            dict_size: 0,
+            config: DictMoeConfig {
+                dict_size: 0,
+                block_size: 0,
+                residual_mode: ResidualMode::Ternary158,
+                dict_bits: 16,
+                scale_bits: 16,
+                quant_iters: 1,
+            },
+            bases: vec![],
+            coeffs: vec![],
+            scales: vec![],
+            packed_residuals: vec![],
+        };
+        assert!(matches!(
+            reconstruct_expert(&bad, 0),
+            Err(DictMoeError::InvalidConfig(_))
+        ));
     }
 }

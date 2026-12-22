@@ -275,3 +275,18 @@ fn strip_reasoning_prefix_removes_gemma4_thought_label_and_mistral_open_tag() {
         "thought\nstep 1"
     );
 }
+
+#[test]
+fn gemma4_extract_thinking_requires_thought_boundary() {
+    let gemma4 = parser(ReasoningFormat::Gemma4);
+    let (reasoning, content) =
+        gemma4.extract_thinking("<|channel>thought\nplan<channel|>answer", true);
+    assert_eq!(reasoning.as_deref(), Some("plan"));
+    assert_eq!(content, "answer");
+
+    // Normal words starting with "thought" must NOT have their prefix stripped.
+    let (reasoning, content) =
+        gemma4.extract_thinking("<|channel>thoughts about design<channel|>answer", true);
+    assert_eq!(reasoning.as_deref(), Some("thoughts about design"));
+    assert_eq!(content, "answer");
+}

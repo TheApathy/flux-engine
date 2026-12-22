@@ -27,7 +27,7 @@ use crate::AppState;
 use crate::api::inference_impl::try_admit_scheduler;
 use crate::api::inference_types::{InferenceRequest, TokenLogprobs};
 use crate::main_modules::middleware::evaluate_auth;
-use crate::main_modules::model_host::{CurrentModel, ModelHost};
+use crate::main_modules::model_host::ModelHost;
 
 /// Default per-question scheduler deadline when `AppState.request_timeout == 0`.
 const DEFAULT_DECISION_TIMEOUT_SECS: u64 = 60;
@@ -135,6 +135,7 @@ fn check_host_auth(host: &ModelHost, headers: &HeaderMap) -> Result<(), Response
 /// absent) to the compatibility handler.
 pub async fn decisions_handler(
     State(host): State<Arc<ModelHost>>,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -145,7 +146,7 @@ pub async fn decisions_handler(
         let Some(state) = host.current() else {
             return model_not_loaded_response();
         };
-        return crate::api::decisions_endpoint(CurrentModel(state), body).await;
+        return crate::api::decisions::decisions_endpoint_with_ctx(state, req_ctx, body).await;
     }
     let validated = match ValidatedDecisionRequest::from_json_bytes(&body) {
         Ok(req) => req,
@@ -154,12 +155,13 @@ pub async fn decisions_handler(
     let Some(state) = host.current() else {
         return model_not_loaded_response();
     };
-    execute_validated_decisions(&state, validated).await
+    execute_validated_decisions_with_ctx(&state, req_ctx, validated).await
 }
 
 /// `POST /v1/systemone` and `POST /systemone` strict TypeSafe System One handler.
 pub async fn systemone_handler(
     State(host): State<Arc<ModelHost>>,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -173,7 +175,7 @@ pub async fn systemone_handler(
     let Some(state) = host.current() else {
         return model_not_loaded_response();
     };
-    execute_validated_decisions(&state, validated).await
+    execute_validated_decisions_with_ctx(&state, req_ctx, validated).await
 }
 
 /// Validate raw JSON bytes and execute a System One decision request against `state`.
@@ -240,6 +242,14 @@ async fn evaluate_prepared_question(
 /// reporting `output_tokens = 0`.
 pub async fn execute_validated_decisions(
     state: &Arc<AppState>,
+    req: ValidatedDecisionRequest,
+) -> Response {
+    execute_validated_decisions_with_ctx(state, None, req).await
+}
+
+pub(crate) async fn execute_validated_decisions_with_ctx(
+    state: &Arc<AppState>,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     req: ValidatedDecisionRequest,
 ) -> Response {
     let ValidatedDecisionRequest {
@@ -334,6 +344,12 @@ pub async fn execute_validated_decisions(
             sum_prompt_tokens = sum_prompt_tokens.saturating_add(prompt_len);
             answers.insert(name, answer);
         }
+    }
+
+    if let Some(axum::extract::Extension(ref rctx)) = req_ctx {
+        state
+            .rate_limiter
+            .settle_request(rctx, sum_prompt_tokens as u64);
     }
 
     let response = DecisionResponse {

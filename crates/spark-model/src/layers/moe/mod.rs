@@ -101,7 +101,11 @@ pub struct MoeLayer {
     moe_expert_silu_down_shared: KernelHandle,
     moe_topk: KernelHandle,
     moe_weighted_sum_blend: KernelHandle,
+    #[allow(dead_code)]
     residual_add: KernelHandle,
+    /// Dedicated BF16-to-BF16 residual add for blending BF16 `shared_out` into BF16 `moe_output`
+    /// (distinct from FP32 residual-stream adds when `config.use_fp32_residual()` is true).
+    bf16_residual_add: KernelHandle,
     moe_topk_batched: KernelHandle,
     // K=2 fused MoE kernel handles
     moe_expert_gate_up_shared_batch2: KernelHandle,

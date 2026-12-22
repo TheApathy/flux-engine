@@ -33,11 +33,18 @@ pub enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
+/// Maximum JSON container nesting depth accepted by [`JsonValue::parse`].
+const MAX_JSON_DEPTH: usize = 256;
+
 impl JsonValue {
     /// Parse `text` as JSON, preserving object key order.
     pub fn parse(text: &str) -> Result<JsonValue, String> {
         let chars: Vec<char> = text.chars().collect();
-        let mut p = Parser { chars, pos: 0 };
+        let mut p = Parser {
+            chars,
+            pos: 0,
+            depth: 0,
+        };
         p.skip_ws();
         let v = p.parse_value()?;
         p.skip_ws();
@@ -101,6 +108,7 @@ impl JsonValue {
 struct Parser {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl Parser {
@@ -141,6 +149,17 @@ impl Parser {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            self.depth -= 1;
+            return Err("JSON nesting depth exceeded maximum limit".to_string());
+        }
+        let res = self.parse_object_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_object_inner(&mut self) -> Result<JsonValue, String> {
         self.expect('{')?;
         let mut entries: Vec<(String, JsonValue)> = Vec::new();
         self.skip_ws();
@@ -174,6 +193,17 @@ impl Parser {
     }
 
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            self.depth -= 1;
+            return Err("JSON nesting depth exceeded maximum limit".to_string());
+        }
+        let res = self.parse_array_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_array_inner(&mut self) -> Result<JsonValue, String> {
         self.expect('[')?;
         let mut items = Vec::new();
         self.skip_ws();
@@ -313,6 +343,9 @@ impl Parser {
         let as_f64: f64 = text
             .parse()
             .map_err(|_| format!("invalid number '{text}'"))?;
+        if !as_f64.is_finite() {
+            return Err(format!("non-finite number '{text}'"));
+        }
         let as_i64 = if is_int {
             text.parse::<i64>().ok()
         } else {
@@ -383,5 +416,21 @@ mod tests {
         // Lone surrogates must error.
         assert!(JsonValue::parse(r#""\uD800""#).is_err());
         assert!(JsonValue::parse(r#""\uDC00""#).is_err());
+    }
+
+    #[test]
+    fn rejects_excessive_nesting_depth_without_stack_overflow() {
+        let deep_arr = "[".repeat(10_000) + &"]".repeat(10_000);
+        assert!(JsonValue::parse(&deep_arr).is_err());
+
+        let deep_obj = "{\"a\":".repeat(10_000) + "1" + &"}".repeat(10_000);
+        assert!(JsonValue::parse(&deep_obj).is_err());
+    }
+
+    #[test]
+    fn rejects_non_finite_numbers() {
+        assert!(JsonValue::parse("1e999").is_err());
+        assert!(JsonValue::parse("-1e999").is_err());
+        assert!(JsonValue::parse(r#"{"const":1e999}"#).is_err());
     }
 }

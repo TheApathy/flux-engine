@@ -109,11 +109,16 @@ python3 "$HERE/generate.py" "$YAML" "$MODEL_DIR" "$MODEL_NAME" env > "$OUT/gen_e
   || { echo "ABORT: generate.py env failed" >&2; exit 3; }
 python3 "$HERE/generate.py" "$YAML" "$MODEL_DIR" "$MODEL_NAME" argv "port=$PORT" > "$OUT/gen_argv.txt" \
   || { echo "ABORT: generate.py argv failed" >&2; exit 3; }
-if ! grep -A1 -- "--port" "$OUT/gen_argv.txt" | tail -1 | grep -qx "$PORT"; then
+if ! grep -A1 -x -- "--port" "$OUT/gen_argv.txt" | tail -1 | grep -qx "$PORT"; then
   echo "ABORT: generated argv does not carry --port $PORT"; cat "$OUT/gen_argv.txt"; exit 3
 fi
 
-mapfile -t GEN_ENV < "$OUT/gen_env.txt"
+GEN_ENV=()
+if [[ -s "$OUT/gen_env.txt" ]]; then
+  while IFS= read -r _env_line; do
+    [[ -n "$_env_line" ]] && GEN_ENV+=("$_env_line")
+  done < "$OUT/gen_env.txt"
+fi
 mapfile -t GEN_ARGV < "$OUT/gen_argv.txt"
 
 if [[ -n "$LOCK" ]]; then
@@ -141,7 +146,7 @@ for _ in $(seq 1 400); do
   sleep 2
 done
 if [ "$READY" != 1 ]; then
-  echo '{"label":"'"$LABEL"'","status":"load_failed"}' > "$OUT/result.json"
+  python3 -c 'import json, sys; print(json.dumps({"label": sys.argv[1], "status": "load_failed"}))' "$LABEL" > "$OUT/result.json"
   echo "LOAD FAILED"
   exit 1
 fi

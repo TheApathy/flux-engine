@@ -75,7 +75,7 @@ class FastDirectIoSelectorSourceTests(unittest.TestCase):
 
     def test_memory_guards_scalar_pool_and_owned_reader_are_preserved(self):
         for existing in (
-            "check_oom_guard(", "estimate_load_and_fp8_from_parsed(",
+            "check_oom_guard(", "estimate_load_and_fp8_from_parsed_pair(",
             "build_expert_scalar_slab_layout(tensors)?",
             "bounce.drain()?", "submitter.drain()?",
         ):

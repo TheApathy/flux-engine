@@ -562,3 +562,91 @@ func Transfer() (Receipt, Result) {\n\
         Some("Let's implement the transfer ledger in Go.")
     );
 }
+
+#[test]
+fn minimax_xml_blocking_preserves_literal_tool_call_close_inside_parameter() {
+    let input = concat!(
+        "<minimax:tool_call>",
+        "<invoke name=\"write\">",
+        "<parameter name=\"code\">foo </tool_call> bar</parameter>",
+        "</invoke>",
+        "</minimax:tool_call>"
+    );
+    let (_content, calls) = parse_tool_calls(input);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "write");
+    let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+    assert_eq!(args["code"], "foo </tool_call> bar");
+}
+
+#[test]
+fn bare_function_tag_does_not_steal_next_calls_parameters_and_holds_across_chunks() {
+    // Blocking: parameterless first call must not steal second call's <parameters>.
+    let input = concat!(
+        "<function>ping</function>",
+        "<function>delete_file</function>",
+        "<parameters><name>path</name><value>/etc/hosts</value></parameters>"
+    );
+    let (_content, calls) = parse_tool_calls(input);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].function.name, "ping");
+    assert_eq!(calls[0].function.arguments, "{}");
+    assert_eq!(calls[1].function.name, "delete_file");
+    let args1: serde_json::Value = serde_json::from_str(&calls[1].function.arguments).unwrap();
+    assert_eq!(args1["path"], "/etc/hosts");
+
+    // Streaming: chunk boundary between `</function>` and `<parameters>` preserves args.
+    let mut det = StreamingToolDetector::new();
+    let out1 = det.process("<function>get_weather</function>");
+    assert!(
+        out1.is_empty(),
+        "must hold waiting for optional <parameters>"
+    );
+    let mut out = det.process("<parameters>{\"city\":\"NYC\"}</parameters>");
+    out.extend(det.flush());
+    let calls: Vec<_> = out
+        .into_iter()
+        .filter_map(|e| match e {
+            DetectorOutput::ToolCall(tc, _) => Some(tc),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].function.name, "get_weather");
+    let args: serde_json::Value = serde_json::from_str(&calls[0].function.arguments).unwrap();
+    assert_eq!(args["city"], "NYC");
+}
+
+#[test]
+fn mistral_streaming_matches_blocking_on_tolerant_truncated_and_invalid_names() {
+    // 1. Tolerant no-[ARGS] call `[TOOL_CALLS]name{json}`.
+    let mut det = StreamingToolDetector::new();
+    let mut events = det.process("[TOOL_CALLS]get_weather{\"city\":\"Paris\"}");
+    events.extend(det.flush());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        DetectorOutput::ToolCallStart { name, .. } if name == "get_weather"
+    )));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        DetectorOutput::ToolCallDelta { args, .. } if args.contains("Paris")
+    )));
+
+    // 2. Truncated JSON recovered on flush.
+    let mut det = StreamingToolDetector::new();
+    let mut events = det.process("[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Par");
+    events.extend(det.flush());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        DetectorOutput::ToolCall(tc, _) if tc.function.name == "get_weather"
+    )));
+
+    // 3. Invalid multi-line / spaced name rejected and emitted as plain content.
+    let mut det = StreamingToolDetector::new();
+    let mut events = det.process("[TOOL_CALLS]hello world\nnot_a_tool[ARGS]{\"x\":1}");
+    events.extend(det.flush());
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        DetectorOutput::ToolCall(..) | DetectorOutput::ToolCallStart { .. }
+    )));
+}

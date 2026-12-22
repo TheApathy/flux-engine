@@ -6,6 +6,8 @@
 // Tracks the current indentation depth and produces the EBNF literal
 // fragments that separate JSON elements (start/middle/end separators).
 
+use crate::support::escape::print_str_as_escaped;
+
 /// Manages indent depth and emits separator fragments for the EBNF
 /// generation.
 #[derive(Debug, Clone)]
@@ -34,7 +36,7 @@ impl IndentManager {
             any_whitespace,
             enable_newline: indent.is_some(),
             indent: indent.unwrap_or(0) as i64,
-            separator: separator.to_string(),
+            separator: print_str_as_escaped(separator.as_bytes()),
             total_indent: 0,
             is_first: vec![true],
             max_whitespace_cnt,
@@ -45,7 +47,7 @@ impl IndentManager {
     fn whitespace_part(&self) -> String {
         match self.max_whitespace_cnt {
             None => "[ \\n\\t]*".to_string(),
-            Some(n) => format!("[ \\n\\t]{{0,{n}}}"),
+            Some(n) => format!("[ \\n\\t]{{0,{}}}", n.max(0)),
         }
     }
 

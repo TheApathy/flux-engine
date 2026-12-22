@@ -2,12 +2,59 @@
 
 //! Per-token MTP forward pass.
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, HostToDeviceCopy};
 
 use super::{MtpHead, MtpProposerState, MtpQuantization, ProjectionWeight};
 use crate::layer::ForwardContext;
 use crate::layers::ops;
+
+/// Offset in `ctx.buffers.scratch()` for `propose_chain_segment` argmax token IDs.
+/// Placed past MoE TopK routing scratch (`scratch[0 .. 8 * top_k]`, <= 4096 B for
+/// `top_k <= 512`) so step `>= 1` MoE routing never clobbers prior draft tokens.
+const MTP_CHAIN_ARGMAX_OFFSET: usize = 4096;
+/// Offset in `ctx.buffers.scratch()` for `propose_chain_segment` top-1 softmax probs.
+const MTP_CHAIN_PROB_OFFSET: usize = MTP_CHAIN_ARGMAX_OFFSET + 256;
+/// Offset in `ctx.buffers.scratch()` for packed per-step KV/attention metadata.
+const MTP_CHAIN_META_OFFSET: usize = 49_152;
+/// Maximum steps supported by the 256-byte argmax/prob slots (`64 * 4 = 256`).
+const MTP_CHAIN_MAX_STEPS: usize = 64;
+
+/// Validate `propose_chain_segment` scratch layout bounds and disjointness.
+///
+/// Returns `Some(step_meta_stride)` when:
+/// 1. `num_drafts` is in `1..=MTP_CHAIN_MAX_STEPS` (fits in the 256-byte argmax/prob slots),
+/// 2. MoE routing scratch `[0, 8 * num_experts_per_tok)` is disjoint from
+///    `[MTP_CHAIN_ARGMAX_OFFSET, MTP_CHAIN_PROB_OFFSET + 256)` whenever `!is_dense_mlp`,
+/// 3. `[MTP_CHAIN_META_OFFSET, MTP_CHAIN_META_OFFSET + num_drafts * step_meta_stride)`
+///    is disjoint from prob slots and fits within `scratch_bytes`.
+pub(super) fn mtp_chain_scratch_fits(
+    num_drafts: usize,
+    block_table_len: usize,
+    scratch_bytes: usize,
+    is_dense_mlp: bool,
+    num_experts_per_tok: usize,
+) -> Option<usize> {
+    if num_drafts == 0 || num_drafts > MTP_CHAIN_MAX_STEPS {
+        return None;
+    }
+    if !is_dense_mlp {
+        let moe_routing_bytes = num_experts_per_tok.checked_mul(8)?;
+        if moe_routing_bytes > MTP_CHAIN_ARGMAX_OFFSET {
+            return None;
+        }
+    }
+    if MTP_CHAIN_PROB_OFFSET + MTP_CHAIN_MAX_STEPS * 4 > MTP_CHAIN_META_OFFSET {
+        return None;
+    }
+    let bt_len = block_table_len.checked_mul(4)?;
+    let step_meta_stride = 256usize
+        .checked_add(bt_len)?
+        .checked_next_multiple_of(256)?;
+    let packed_meta_len = num_drafts.checked_mul(step_meta_stride)?;
+    let meta_end = MTP_CHAIN_META_OFFSET.checked_add(packed_meta_len)?;
+    (meta_end <= scratch_bytes).then_some(step_meta_stride)
+}
 
 impl MtpHead {
     /// Sequentially populate the MTP head's per-sequence KV cache from the
@@ -78,6 +125,37 @@ impl MtpHead {
         draft_embed_target: Option<DevicePtr>,
         grammar_bitmask: Option<&[i32]>,
     ) -> Result<u32> {
+        self.forward_one_with_hidden_dtype(
+            token,
+            target_hidden,
+            ctx.config.use_fp32_residual(),
+            position,
+            state,
+            ctx,
+            stream,
+            draft_embed_target,
+            grammar_bitmask,
+        )
+    }
+
+    /// Single-token MTP forward pass with explicit `target_hidden` dtype selector.
+    ///
+    /// Step 0 receives the target model's hidden state (FP32 when
+    /// `ctx.config.use_fp32_residual()` is true); subsequent autoregressive draft
+    /// steps receive MTP's own BF16 `hidden_states()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn forward_one_with_hidden_dtype(
+        &self,
+        token: u32,
+        target_hidden: DevicePtr,
+        target_hidden_is_fp32: bool,
+        position: usize,
+        state: &mut MtpProposerState,
+        ctx: &ForwardContext,
+        stream: u64,
+        draft_embed_target: Option<DevicePtr>,
+        grammar_bitmask: Option<&[i32]>,
+    ) -> Result<u32> {
         let h = ctx.config.hidden_size as u32;
         let nq = ctx.config.num_attention_heads as u32;
         let nkv = ctx.config.num_key_value_heads as u32;
@@ -106,9 +184,14 @@ impl MtpHead {
         )?;
 
         let normed_hidden = ctx.buffers.ssm_gates();
+        let hidden_norm_k = if target_hidden_is_fp32 {
+            self.rms_norm_target_hidden_k
+        } else {
+            self.rms_norm_k
+        };
         ops::rms_norm(
             ctx.gpu,
-            self.rms_norm_k,
+            hidden_norm_k,
             target_hidden,
             &self.pre_fc_norm_hidden,
             normed_hidden,
@@ -483,28 +566,26 @@ impl MtpHead {
                     "MTP grammar mask allowed zero tokens at pos {position}; \
                      returning 0 as pad-draft (will be rejected at verify)."
                 );
-                0u32
-            } else {
-                // If caller wants the embedding staged on GPU, stage the
-                // chosen token id into `out_ptr` (4 bytes) and reuse the
-                // existing embed_from_argmax kernel — it reads the argmax
-                // result from `out_ptr` and gathers the embedding on GPU.
-                if let Some(embed_target) = draft_embed_target {
-                    let tok_bytes = best_tok.to_le_bytes();
-                    ctx.gpu.copy_h2d(&tok_bytes, out_ptr)?;
-                    ops::embed_from_argmax(
-                        ctx.gpu,
-                        self.embed_from_argmax_k,
-                        out_ptr,
-                        self.embed_tokens.weight,
-                        embed_target,
-                        self.draft_token_id_dev,
-                        h,
-                        stream,
-                    )?;
-                }
-                best_tok
             }
+            // If caller wants the embedding staged on GPU, ALWAYS stage the
+            // chosen token id (including 0 when `!any_allowed`) into `out_ptr`
+            // and invoke `embed_from_argmax` so neither `embed_target` nor
+            // `self.draft_token_id_dev` stays stale from the previous step.
+            if let Some(embed_target) = draft_embed_target {
+                let tok_bytes = best_tok.to_le_bytes();
+                ctx.gpu.copy_h2d(&tok_bytes, out_ptr)?;
+                ops::embed_from_argmax(
+                    ctx.gpu,
+                    self.embed_from_argmax_k,
+                    out_ptr,
+                    self.embed_tokens.weight,
+                    embed_target,
+                    self.draft_token_id_dev,
+                    h,
+                    stream,
+                )?;
+            }
+            best_tok
         } else {
             ops::argmax_bf16(ctx.gpu, self.argmax_k, logits, out_ptr, v, stream)?;
 
@@ -626,7 +707,7 @@ impl MtpHead {
         let normed_hidden = ctx.buffers.ssm_gates();
         ops::rms_norm(
             ctx.gpu,
-            self.rms_norm_k,
+            self.rms_norm_target_hidden_k,
             target_hidden,
             &self.pre_fc_norm_hidden,
             normed_hidden,
@@ -818,9 +899,45 @@ impl MtpHead {
         }
         let want_stage1_probs = dloop_precheck.is_ok() && self.argmax_prob_k.0 != 0;
 
+        let bs = self.kv_cache.lock().block_size();
+        let projected_blocks = state
+            .block_table
+            .len()
+            .max(((state.seq_len + num_drafts.saturating_sub(1)) / bs) + 1);
+        let scratch_cap = ctx.buffers.sizes().scratch;
+        if mtp_chain_scratch_fits(
+            num_drafts,
+            projected_blocks,
+            scratch_cap,
+            self.is_dense_mlp,
+            ctx.config.num_experts_per_tok,
+        )
+        .is_none()
+        {
+            tracing::debug!(
+                num_drafts,
+                projected_blocks,
+                scratch_cap,
+                "MTP propose_chain metadata exceeds scratch capacity; falling back to forward_one"
+            );
+            return self.propose_sequential_fallback(
+                last_token,
+                target_hidden,
+                ctx.config.use_fp32_residual(),
+                position,
+                num_drafts,
+                state,
+                ctx,
+                stream,
+                draft_embed_target,
+            );
+        }
+
+        let seq_len_before_stage1 = state.seq_len;
         let (mut drafts, stage1_probs) = self.propose_chain_segment(
             last_token,
             target_hidden,
+            ctx.config.use_fp32_residual(),
             position,
             num_drafts,
             state,
@@ -859,21 +976,107 @@ impl MtpHead {
                         "MTP_DLOOP_STAGE2_ENGAGED"
                     );
                 });
-                let (stage2_drafts, _) = self.propose_chain_segment(
-                    stage1_last_token,
-                    ctx.buffers.hidden_states(),
-                    position + num_drafts,
-                    extra_drafts,
-                    state,
-                    ctx,
-                    stream,
-                    None,
-                    false,
-                )?;
-                drafts.extend_from_slice(&stage2_drafts);
+                let stage2_res = (|| -> Result<Vec<u32>> {
+                    self.validate_rotary_span(state, position + num_drafts, extra_drafts, ctx)?;
+                    let stage2_blocks = state
+                        .block_table
+                        .len()
+                        .max(((state.seq_len + extra_drafts.saturating_sub(1)) / bs) + 1);
+                    if mtp_chain_scratch_fits(
+                        extra_drafts,
+                        stage2_blocks,
+                        scratch_cap,
+                        self.is_dense_mlp,
+                        ctx.config.num_experts_per_tok,
+                    )
+                    .is_some()
+                    {
+                        let (stage2_drafts, _) = self.propose_chain_segment(
+                            stage1_last_token,
+                            ctx.buffers.hidden_states(),
+                            false,
+                            position + num_drafts,
+                            extra_drafts,
+                            state,
+                            ctx,
+                            stream,
+                            None,
+                            false,
+                        )?;
+                        Ok(stage2_drafts)
+                    } else {
+                        self.propose_sequential_fallback(
+                            stage1_last_token,
+                            ctx.buffers.hidden_states(),
+                            false,
+                            position + num_drafts,
+                            extra_drafts,
+                            state,
+                            ctx,
+                            stream,
+                            None,
+                        )
+                    }
+                })();
+                match stage2_res {
+                    Ok(stage2_drafts) => drafts.extend_from_slice(&stage2_drafts),
+                    Err(err) => {
+                        state.seq_len = seq_len_before_stage1;
+                        return Err(err);
+                    }
+                }
             }
         }
 
+        Ok(drafts)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn propose_sequential_fallback(
+        &self,
+        last_token: u32,
+        target_hidden: DevicePtr,
+        first_step_hidden_is_fp32: bool,
+        position: usize,
+        num_drafts: usize,
+        state: &mut MtpProposerState,
+        ctx: &ForwardContext,
+        stream: u64,
+        draft_embed_target: Option<DevicePtr>,
+    ) -> Result<Vec<u32>> {
+        let initial_seq_len = state.seq_len;
+        let mut drafts = Vec::with_capacity(num_drafts);
+        let mut current_token = last_token;
+        let mut current_hidden = target_hidden;
+        for i in 0..num_drafts {
+            let embed_target = if i + 1 == num_drafts {
+                draft_embed_target
+            } else {
+                None
+            };
+            let hidden_is_fp32 = i == 0 && first_step_hidden_is_fp32;
+            match self.forward_one_with_hidden_dtype(
+                current_token,
+                current_hidden,
+                hidden_is_fp32,
+                position + i,
+                state,
+                ctx,
+                stream,
+                embed_target,
+                None,
+            ) {
+                Ok(draft) => {
+                    drafts.push(draft);
+                    current_token = draft;
+                    current_hidden = ctx.buffers.hidden_states();
+                }
+                Err(err) => {
+                    state.seq_len = initial_seq_len;
+                    return Err(err);
+                }
+            }
+        }
         Ok(drafts)
     }
 
@@ -882,6 +1085,7 @@ impl MtpHead {
         &self,
         last_token: u32,
         target_hidden: DevicePtr,
+        first_step_hidden_is_fp32: bool,
         position: usize,
         num_drafts: usize,
         state: &mut MtpProposerState,
@@ -917,8 +1121,27 @@ impl MtpHead {
         }
         let max_blocks = state.block_table.len() as u32;
         let bt_len = state.block_table.len() * 4;
-        let step_meta_stride = (256 + bt_len).next_multiple_of(256);
-        let mut packed_meta = vec![0u8; num_drafts * step_meta_stride];
+        let scratch_cap = ctx.buffers.sizes().scratch;
+        let Some(step_meta_stride) = mtp_chain_scratch_fits(
+            num_drafts,
+            state.block_table.len(),
+            scratch_cap,
+            self.is_dense_mlp,
+            ctx.config.num_experts_per_tok,
+        ) else {
+            anyhow::bail!(
+                "MTP propose_chain_segment scratch layout exceeded (num_drafts={num_drafts}, blocks={}, scratch={scratch_cap})",
+                state.block_table.len()
+            );
+        };
+        let packed_meta_len = num_drafts * step_meta_stride;
+        ensure!(
+            MTP_CHAIN_META_OFFSET
+                .checked_add(packed_meta_len)
+                .is_some_and(|end| end <= scratch_cap),
+            "MTP propose_chain_segment metadata ({packed_meta_len} B at +{MTP_CHAIN_META_OFFSET}) exceeds scratch ({scratch_cap} B)"
+        );
+        let mut packed_meta = vec![0u8; packed_meta_len];
         // SAFETY: `state.block_table` is a valid `Vec<u32>` whose byte length is
         // `bt_len == state.block_table.len() * size_of::<u32>()`; `u32` has no
         // padding bytes, `u8` has alignment 1, and `bt_bytes` does not outlive
@@ -940,364 +1163,377 @@ impl MtpHead {
             packed_meta[base + 16..base + 20].copy_from_slice(&actual_seq_len.to_le_bytes());
             packed_meta[base + 256..base + 256 + bt_len].copy_from_slice(bt_bytes);
         }
-        let meta_base_all = ctx.buffers.scratch().offset(49152);
+        let meta_base_all = ctx.buffers.scratch().offset(MTP_CHAIN_META_OFFSET);
         ctx.gpu.copy_h2d_group_on_stream(
             &[HostToDeviceCopy::new(&packed_meta, meta_base_all)],
             stream,
         )?;
 
-        let argmax_base = ctx.buffers.scratch();
-        let prob_base = ctx.buffers.scratch().offset(256);
-        let emit_probs = capture_probs && self.argmax_prob_k.0 != 0 && num_drafts <= 64;
+        let argmax_base = ctx.buffers.scratch().offset(MTP_CHAIN_ARGMAX_OFFSET);
+        let prob_base = ctx.buffers.scratch().offset(MTP_CHAIN_PROB_OFFSET);
+        let emit_probs =
+            capture_probs && self.argmax_prob_k.0 != 0 && num_drafts <= MTP_CHAIN_MAX_STEPS;
         let embed_out = ctx.buffers.ssm_qkvz();
         let mut current_hidden = target_hidden;
 
-        for step in 0..num_drafts {
-            let is_last_step = step + 1 == num_drafts;
-            let meta_base = meta_base_all.offset(step * step_meta_stride);
-            let out_ptr = argmax_base.offset(step * 4);
-            let prob_ptr = prob_base.offset(step * 4);
+        let step_result: Result<()> = (|| {
+            for step in 0..num_drafts {
+                let is_last_step = step + 1 == num_drafts;
+                let meta_base = meta_base_all.offset(step * step_meta_stride);
+                let out_ptr = argmax_base.offset(step * 4);
+                let prob_ptr = prob_base.offset(step * 4);
 
-            // 1. Embed token (step 0 copies from host-known last_token; steps 1..num_drafts-1
-            //    already had their embedding gathered into `embed_out` by the previous step's
-            //    `embed_from_argmax`).
-            if step == 0 {
-                let src = self
-                    .embed_tokens
-                    .weight
-                    .offset(last_token as usize * row_bytes);
-                ctx.gpu.copy_d2d_async(src, embed_out, row_bytes, stream)?;
-            }
+                // 1. Embed token (step 0 copies from host-known last_token; steps 1..num_drafts-1
+                //    already had their embedding gathered into `embed_out` by the previous step's
+                //    `embed_from_argmax`).
+                if step == 0 {
+                    let src = self
+                        .embed_tokens
+                        .weight
+                        .offset(last_token as usize * row_bytes);
+                    ctx.gpu.copy_d2d_async(src, embed_out, row_bytes, stream)?;
+                }
 
-            // 2. RMSNorm embedding and hidden separately
-            let normed_embed = ctx.buffers.ssm_deinterleaved();
-            ops::rms_norm(
-                ctx.gpu,
-                self.rms_norm_k,
-                embed_out,
-                &self.pre_fc_norm_embedding,
-                normed_embed,
-                1,
-                h,
-                eps,
-                stream,
-            )?;
+                // 2. RMSNorm embedding and hidden separately
+                let normed_embed = ctx.buffers.ssm_deinterleaved();
+                ops::rms_norm(
+                    ctx.gpu,
+                    self.rms_norm_k,
+                    embed_out,
+                    &self.pre_fc_norm_embedding,
+                    normed_embed,
+                    1,
+                    h,
+                    eps,
+                    stream,
+                )?;
 
-            let normed_hidden = ctx.buffers.ssm_gates();
-            ops::rms_norm(
-                ctx.gpu,
-                self.rms_norm_k,
-                current_hidden,
-                &self.pre_fc_norm_hidden,
-                normed_hidden,
-                1,
-                h,
-                eps,
-                stream,
-            )?;
+                let normed_hidden = ctx.buffers.ssm_gates();
+                let hidden_norm_k = if step == 0 && first_step_hidden_is_fp32 {
+                    self.rms_norm_target_hidden_k
+                } else {
+                    self.rms_norm_k
+                };
+                ops::rms_norm(
+                    ctx.gpu,
+                    hidden_norm_k,
+                    current_hidden,
+                    &self.pre_fc_norm_hidden,
+                    normed_hidden,
+                    1,
+                    h,
+                    eps,
+                    stream,
+                )?;
 
-            // 3. Concatenate: [normed_embed | normed_hidden] → [2*h]
-            let concat_out = ctx.buffers.ssm_ba();
-            ops::bf16_concat(
-                ctx.gpu,
-                self.bf16_concat_k,
-                normed_embed,
-                normed_hidden,
-                concat_out,
-                h,
-                stream,
-            )?;
+                // 3. Concatenate: [normed_embed | normed_hidden] → [2*h]
+                let concat_out = ctx.buffers.ssm_ba();
+                ops::bf16_concat(
+                    ctx.gpu,
+                    self.bf16_concat_k,
+                    normed_embed,
+                    normed_hidden,
+                    concat_out,
+                    h,
+                    stream,
+                )?;
 
-            // 4. FC projection: [2*h] → [h]
-            let hidden = ctx.buffers.hidden_states();
-            self.gemv(ctx.gpu, concat_out, &self.fc, hidden, h, h * 2, stream)?;
+                // 4. FC projection: [2*h] → [h]
+                let hidden = ctx.buffers.hidden_states();
+                self.gemv(ctx.gpu, concat_out, &self.fc, hidden, h, h * 2, stream)?;
 
-            // 5. Copy hidden to residual for residual stream
-            let residual = ctx.buffers.residual();
-            ctx.gpu
-                .copy_d2d_async(hidden, residual, row_bytes, stream)?;
+                // 5. Copy hidden to residual for residual stream
+                let residual = ctx.buffers.residual();
+                ctx.gpu
+                    .copy_d2d_async(hidden, residual, row_bytes, stream)?;
 
-            // 6. Input layernorm
-            let normed = ctx.buffers.norm_output();
-            ops::rms_norm(
-                ctx.gpu,
-                self.rms_norm_k,
-                hidden,
-                &self.input_layernorm,
-                normed,
-                1,
-                h,
-                eps,
-                stream,
-            )?;
+                // 6. Input layernorm
+                let normed = ctx.buffers.norm_output();
+                ops::rms_norm(
+                    ctx.gpu,
+                    self.rms_norm_k,
+                    hidden,
+                    &self.input_layernorm,
+                    normed,
+                    1,
+                    h,
+                    eps,
+                    stream,
+                )?;
 
-            // 7. Attention: Q+Gate and K+V projections
-            let q_out = ctx.buffers.qkv_output();
-            let q_dim = nq * hd;
-            let qg_dim = q_dim * 2;
-            let qg_bytes = qg_dim as usize * 2;
+                // 7. Attention: Q+Gate and K+V projections
+                let q_out = ctx.buffers.qkv_output();
+                let q_dim = nq * hd;
+                let qg_dim = q_dim * 2;
+                let qg_bytes = qg_dim as usize * 2;
 
-            match self.quant {
-                MtpQuantization::Nvfp4 => {
-                    if let ProjectionWeight::Nvfp4(ref w) = self.q_proj {
-                        ops::w4a16_gemv_qg(
+                match self.quant {
+                    MtpQuantization::Nvfp4 => {
+                        if let ProjectionWeight::Nvfp4(ref w) = self.q_proj {
+                            ops::w4a16_gemv_qg(
+                                ctx.gpu,
+                                self.w4a16_gemv_qg_k,
+                                normed,
+                                w,
+                                q_out,
+                                qg_dim,
+                                h,
+                                nq,
+                                hd,
+                                stream,
+                            )?;
+                        }
+                    }
+                    MtpQuantization::Fp8 | MtpQuantization::Bf16 => {
+                        let deinterleave_k = self.deinterleave_qg_k.ok_or_else(|| {
+                            anyhow::anyhow!("MTP deinterleave_qg kernel not loaded")
+                        })?;
+                        self.gemv(ctx.gpu, normed, &self.q_proj, q_out, qg_dim, h, stream)?;
+                        ops::deinterleave_qg(
                             ctx.gpu,
-                            self.w4a16_gemv_qg_k,
-                            normed,
-                            w,
+                            deinterleave_k,
                             q_out,
-                            qg_dim,
-                            h,
+                            1,
                             nq,
                             hd,
+                            nq * hd * 2,
                             stream,
                         )?;
                     }
                 }
-                MtpQuantization::Fp8 | MtpQuantization::Bf16 => {
-                    let deinterleave_k = self
-                        .deinterleave_qg_k
-                        .ok_or_else(|| anyhow::anyhow!("MTP deinterleave_qg kernel not loaded"))?;
-                    self.gemv(ctx.gpu, normed, &self.q_proj, q_out, qg_dim, h, stream)?;
-                    ops::deinterleave_qg(
+                let gate_ptr = q_out.offset(q_dim as usize * 2);
+                let k_out = q_out.offset(qg_bytes);
+                let v_out = k_out.offset((nkv * hd) as usize * 2);
+
+                match self.quant {
+                    MtpQuantization::Nvfp4 => {
+                        if let (ProjectionWeight::Nvfp4(kw), ProjectionWeight::Nvfp4(vw)) =
+                            (&self.k_proj, &self.v_proj)
+                        {
+                            ops::w4a16_gemv_dual(
+                                ctx.gpu,
+                                self.w4a16_gemv_dual_k,
+                                normed,
+                                kw,
+                                k_out,
+                                vw,
+                                v_out,
+                                nkv * hd,
+                                h,
+                                stream,
+                            )?;
+                        }
+                    }
+                    MtpQuantization::Fp8 | MtpQuantization::Bf16 => {
+                        self.gemv(ctx.gpu, normed, &self.k_proj, k_out, nkv * hd, h, stream)?;
+                        self.gemv(ctx.gpu, normed, &self.v_proj, v_out, nkv * hd, h, stream)?;
+                    }
+                }
+
+                ops::rms_norm(
+                    ctx.gpu,
+                    self.rms_norm_k,
+                    q_out,
+                    &self.q_norm,
+                    q_out,
+                    nq,
+                    hd,
+                    eps,
+                    stream,
+                )?;
+                ops::rms_norm(
+                    ctx.gpu,
+                    self.rms_norm_k,
+                    k_out,
+                    &self.k_norm,
+                    k_out,
+                    nkv,
+                    hd,
+                    eps,
+                    stream,
+                )?;
+
+                // 8. RoPE + KV cache write + Paged decode attention
+                self.apply_rotary(state, ctx, q_out, k_out, meta_base, nq, nkv, hd, stream)?;
+
+                if let Some(ref cal) = self.fp8_calibration {
+                    cal.observe(ctx.gpu, k_out, v_out, 1, nkv, hd, stream)?;
+                }
+                let (k_scale, v_scale) = self.effective_mtp_fp8_scales();
+
+                let kv_stride = nkv * hd;
+                ops::reshape_and_cache_fp8(
+                    ctx.gpu,
+                    self.reshape_cache_k,
+                    k_out,
+                    v_out,
+                    kv_cache.k_pool_ptr(self.attn_layer_idx),
+                    kv_cache.v_pool_ptr(self.attn_layer_idx),
+                    meta_base.offset(8),
+                    1,
+                    nkv,
+                    hd,
+                    bs as u32,
+                    k_scale,
+                    v_scale,
+                    kv_stride,
+                    kv_stride,
+                    kv_cache.cache_stride() as u64,
+                    stream,
+                )?;
+
+                let attn_out = ctx.buffers.attn_output();
+                let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
+                ops::paged_decode_attn_fp8(
+                    ctx.gpu,
+                    self.paged_decode_k,
+                    q_out,
+                    kv_cache.k_pool_ptr(self.attn_layer_idx),
+                    kv_cache.v_pool_ptr(self.attn_layer_idx),
+                    attn_out,
+                    meta_base.offset(256),
+                    meta_base.offset(16),
+                    max_blocks,
+                    1,
+                    nq,
+                    nkv,
+                    hd,
+                    bs as u32,
+                    inv_sqrt_d,
+                    k_scale,
+                    v_scale,
+                    nq * hd,
+                    kv_cache.cache_stride() as u64,
+                    spark_runtime::gpu::DevicePtr::NULL,
+                    spark_runtime::gpu::DevicePtr::NULL,
+                    0,
+                    spark_runtime::gpu::DevicePtr::NULL,
+                    spark_runtime::gpu::DevicePtr::NULL,
+                    0,
+                    stream,
+                )?;
+
+                ops::sigmoid_gate_mul(
+                    ctx.gpu,
+                    self.sigmoid_gate_mul_k,
+                    attn_out,
+                    gate_ptr,
+                    attn_out,
+                    nq * hd,
+                    stream,
+                )?;
+
+                let o_out = ctx.buffers.norm_output();
+                self.gemv(ctx.gpu, attn_out, &self.o_proj, o_out, h, nq * hd, stream)?;
+
+                // 9. Residual + post-attention norm
+                let normed2 = ctx.buffers.norm_output();
+                ops::residual_add_rms_norm(
+                    ctx.gpu,
+                    self.residual_add_rms_norm_k,
+                    hidden,
+                    o_out,
+                    &self.post_attn_layernorm,
+                    normed2,
+                    residual,
+                    1,
+                    h,
+                    eps,
+                    stream,
+                )?;
+
+                // 10. MoE / dense FFN
+                let moe_out = if self.is_dense_mlp {
+                    self.dense_mlp_forward(normed2, ctx, stream)?
+                } else {
+                    match self.quant {
+                        MtpQuantization::Nvfp4 => self
+                            .moe_nvfp4
+                            .as_ref()
+                            .unwrap()
+                            .forward(normed2, ctx, stream)?,
+                        MtpQuantization::Fp8 | MtpQuantization::Bf16 => {
+                            self.moe_forward_generic(normed2, ctx, stream)?
+                        }
+                    }
+                };
+                ops::residual_add(ctx.gpu, self.residual_add_k, hidden, moe_out, h, stream)?;
+
+                // 11. Final norm + LM head + Argmax
+                let final_normed = ctx.buffers.norm_output();
+                ops::rms_norm(
+                    ctx.gpu,
+                    self.rms_norm_k,
+                    hidden,
+                    &self.norm,
+                    final_normed,
+                    1,
+                    h,
+                    eps,
+                    stream,
+                )?;
+
+                let logits = ctx.buffers.logits();
+                ops::w4a16_gemv(
+                    ctx.gpu,
+                    self.w4a16_gemv_k,
+                    final_normed,
+                    &self.lm_head_nvfp4,
+                    logits,
+                    v,
+                    h,
+                    stream,
+                )?;
+
+                if emit_probs {
+                    spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, self.argmax_prob_k)
+                        .grid([1, 1, 1])
+                        .block([1024, 1, 1])
+                        .arg_ptr(logits)
+                        .arg_ptr(out_ptr)
+                        .arg_ptr(prob_ptr)
+                        .arg_u32(v)
+                        .launch(stream)?;
+                } else {
+                    ops::argmax_bf16(ctx.gpu, self.argmax_k, logits, out_ptr, v, stream)?;
+                }
+
+                if !is_last_step {
+                    // Chain token embedding directly on GPU into `embed_out` for `step + 1`
+                    // without any host D2H sync.
+                    ops::embed_from_argmax(
                         ctx.gpu,
-                        deinterleave_k,
-                        q_out,
-                        1,
-                        nq,
-                        hd,
-                        nq * hd * 2,
+                        self.embed_from_argmax_k,
+                        out_ptr,
+                        self.embed_tokens.weight,
+                        embed_out,
+                        out_ptr,
+                        h,
+                        stream,
+                    )?;
+                    current_hidden = hidden;
+                } else if let Some(embed_target) = draft_embed_target {
+                    ops::embed_from_argmax(
+                        ctx.gpu,
+                        self.embed_from_argmax_k,
+                        out_ptr,
+                        self.embed_tokens.weight,
+                        embed_target,
+                        self.draft_token_id_dev,
+                        h,
                         stream,
                     )?;
                 }
+
+                state.seq_len += 1;
             }
-            let gate_ptr = q_out.offset(q_dim as usize * 2);
-            let k_out = q_out.offset(qg_bytes);
-            let v_out = k_out.offset((nkv * hd) as usize * 2);
-
-            match self.quant {
-                MtpQuantization::Nvfp4 => {
-                    if let (ProjectionWeight::Nvfp4(kw), ProjectionWeight::Nvfp4(vw)) =
-                        (&self.k_proj, &self.v_proj)
-                    {
-                        ops::w4a16_gemv_dual(
-                            ctx.gpu,
-                            self.w4a16_gemv_dual_k,
-                            normed,
-                            kw,
-                            k_out,
-                            vw,
-                            v_out,
-                            nkv * hd,
-                            h,
-                            stream,
-                        )?;
-                    }
-                }
-                MtpQuantization::Fp8 | MtpQuantization::Bf16 => {
-                    self.gemv(ctx.gpu, normed, &self.k_proj, k_out, nkv * hd, h, stream)?;
-                    self.gemv(ctx.gpu, normed, &self.v_proj, v_out, nkv * hd, h, stream)?;
-                }
-            }
-
-            ops::rms_norm(
-                ctx.gpu,
-                self.rms_norm_k,
-                q_out,
-                &self.q_norm,
-                q_out,
-                nq,
-                hd,
-                eps,
-                stream,
-            )?;
-            ops::rms_norm(
-                ctx.gpu,
-                self.rms_norm_k,
-                k_out,
-                &self.k_norm,
-                k_out,
-                nkv,
-                hd,
-                eps,
-                stream,
-            )?;
-
-            // 8. RoPE + KV cache write + Paged decode attention
-            self.apply_rotary(state, ctx, q_out, k_out, meta_base, nq, nkv, hd, stream)?;
-
-            if let Some(ref cal) = self.fp8_calibration {
-                cal.observe(ctx.gpu, k_out, v_out, 1, nkv, hd, stream)?;
-            }
-            let (k_scale, v_scale) = self.effective_mtp_fp8_scales();
-
-            let kv_stride = nkv * hd;
-            ops::reshape_and_cache_fp8(
-                ctx.gpu,
-                self.reshape_cache_k,
-                k_out,
-                v_out,
-                kv_cache.k_pool_ptr(self.attn_layer_idx),
-                kv_cache.v_pool_ptr(self.attn_layer_idx),
-                meta_base.offset(8),
-                1,
-                nkv,
-                hd,
-                bs as u32,
-                k_scale,
-                v_scale,
-                kv_stride,
-                kv_stride,
-                kv_cache.cache_stride() as u64,
-                stream,
-            )?;
-
-            let attn_out = ctx.buffers.attn_output();
-            let inv_sqrt_d = 1.0f32 / (hd as f32).sqrt();
-            ops::paged_decode_attn_fp8(
-                ctx.gpu,
-                self.paged_decode_k,
-                q_out,
-                kv_cache.k_pool_ptr(self.attn_layer_idx),
-                kv_cache.v_pool_ptr(self.attn_layer_idx),
-                attn_out,
-                meta_base.offset(256),
-                meta_base.offset(16),
-                max_blocks,
-                1,
-                nq,
-                nkv,
-                hd,
-                bs as u32,
-                inv_sqrt_d,
-                k_scale,
-                v_scale,
-                nq * hd,
-                kv_cache.cache_stride() as u64,
-                spark_runtime::gpu::DevicePtr::NULL,
-                spark_runtime::gpu::DevicePtr::NULL,
-                0,
-                spark_runtime::gpu::DevicePtr::NULL,
-                spark_runtime::gpu::DevicePtr::NULL,
-                0,
-                stream,
-            )?;
-
-            ops::sigmoid_gate_mul(
-                ctx.gpu,
-                self.sigmoid_gate_mul_k,
-                attn_out,
-                gate_ptr,
-                attn_out,
-                nq * hd,
-                stream,
-            )?;
-
-            let o_out = ctx.buffers.norm_output();
-            self.gemv(ctx.gpu, attn_out, &self.o_proj, o_out, h, nq * hd, stream)?;
-
-            // 9. Residual + post-attention norm
-            let normed2 = ctx.buffers.norm_output();
-            ops::residual_add_rms_norm(
-                ctx.gpu,
-                self.residual_add_rms_norm_k,
-                hidden,
-                o_out,
-                &self.post_attn_layernorm,
-                normed2,
-                residual,
-                1,
-                h,
-                eps,
-                stream,
-            )?;
-
-            // 10. MoE / dense FFN
-            let moe_out = if self.is_dense_mlp {
-                self.dense_mlp_forward(normed2, ctx, stream)?
-            } else {
-                match self.quant {
-                    MtpQuantization::Nvfp4 => self
-                        .moe_nvfp4
-                        .as_ref()
-                        .unwrap()
-                        .forward(normed2, ctx, stream)?,
-                    MtpQuantization::Fp8 | MtpQuantization::Bf16 => {
-                        self.moe_forward_generic(normed2, ctx, stream)?
-                    }
-                }
-            };
-            ops::residual_add(ctx.gpu, self.residual_add_k, hidden, moe_out, h, stream)?;
-
-            // 11. Final norm + LM head + Argmax
-            let final_normed = ctx.buffers.norm_output();
-            ops::rms_norm(
-                ctx.gpu,
-                self.rms_norm_k,
-                hidden,
-                &self.norm,
-                final_normed,
-                1,
-                h,
-                eps,
-                stream,
-            )?;
-
-            let logits = ctx.buffers.logits();
-            ops::w4a16_gemv(
-                ctx.gpu,
-                self.w4a16_gemv_k,
-                final_normed,
-                &self.lm_head_nvfp4,
-                logits,
-                v,
-                h,
-                stream,
-            )?;
-
-            if emit_probs {
-                spark_runtime::kernel_args::KernelLaunch::new(ctx.gpu, self.argmax_prob_k)
-                    .grid([1, 1, 1])
-                    .block([1024, 1, 1])
-                    .arg_ptr(logits)
-                    .arg_ptr(out_ptr)
-                    .arg_ptr(prob_ptr)
-                    .arg_u32(v)
-                    .launch(stream)?;
-            } else {
-                ops::argmax_bf16(ctx.gpu, self.argmax_k, logits, out_ptr, v, stream)?;
-            }
-
-            if !is_last_step {
-                // Chain token embedding directly on GPU into `embed_out` for `step + 1`
-                // without any host D2H sync.
-                ops::embed_from_argmax(
-                    ctx.gpu,
-                    self.embed_from_argmax_k,
-                    out_ptr,
-                    self.embed_tokens.weight,
-                    embed_out,
-                    out_ptr,
-                    h,
-                    stream,
-                )?;
-                current_hidden = hidden;
-            } else if let Some(embed_target) = draft_embed_target {
-                ops::embed_from_argmax(
-                    ctx.gpu,
-                    self.embed_from_argmax_k,
-                    out_ptr,
-                    self.embed_tokens.weight,
-                    embed_target,
-                    self.draft_token_id_dev,
-                    h,
-                    stream,
-                )?;
-            }
-
-            state.seq_len += 1;
-        }
+            Ok(())
+        })();
         drop(kv_cache);
+        if let Err(err) = step_result {
+            state.seq_len = first_seq_len;
+            return Err(err);
+        }
 
         // Single D2H readback on the final step `step == num_drafts - 1`.
         let read_count = if draft_embed_target.is_some() {
@@ -1308,21 +1544,28 @@ impl MtpHead {
         let mut bytes = vec![0u8; read_count * 4];
         let mut probs = Vec::new();
         if read_count > 0 {
-            if emit_probs {
+            let readback_res = if emit_probs {
                 let mut pbytes = vec![0u8; read_count * 4];
-                ctx.gpu.copy_d2h_pair_on_stream(
-                    argmax_base,
-                    &mut bytes,
-                    prob_base,
-                    &mut pbytes,
-                    stream,
-                )?;
-                probs = pbytes
-                    .chunks_exact(4)
-                    .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-                    .collect();
+                ctx.gpu
+                    .copy_d2h_pair_on_stream(
+                        argmax_base,
+                        &mut bytes,
+                        prob_base,
+                        &mut pbytes,
+                        stream,
+                    )
+                    .map(|()| {
+                        probs = pbytes
+                            .chunks_exact(4)
+                            .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                            .collect();
+                    })
             } else {
-                ctx.gpu.copy_d2h(argmax_base, &mut bytes)?;
+                ctx.gpu.copy_d2h(argmax_base, &mut bytes)
+            };
+            if let Err(err) = readback_res {
+                state.seq_len = first_seq_len;
+                return Err(err);
             }
         }
         let mut drafts: Vec<u32> = bytes
@@ -1333,5 +1576,38 @@ impl MtpHead {
             drafts.push(0u32);
         }
         Ok((drafts, probs))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mtp_chain_scratch_layout_disjoint_from_moe_routing_and_bounded() {
+        // P0-12 witness W_MTP_SCRATCH_ALIAS: MoE routing writes [0, 8 * top_k);
+        // argmax/prob slots start at 4096 and are strictly disjoint for top_k <= 512.
+        const {
+            assert!(8 * 8 <= MTP_CHAIN_ARGMAX_OFFSET);
+            assert!(8 * 512 <= MTP_CHAIN_ARGMAX_OFFSET);
+            assert!(MTP_CHAIN_ARGMAX_OFFSET + MTP_CHAIN_MAX_STEPS * 4 <= MTP_CHAIN_PROB_OFFSET);
+            assert!(MTP_CHAIN_PROB_OFFSET + MTP_CHAIN_MAX_STEPS * 4 <= MTP_CHAIN_META_OFFSET);
+        }
+
+        // Exceeding 4096 B MoE routing scratch (top_k = 513) must fail closed on MoE.
+        assert_eq!(mtp_chain_scratch_fits(4, 16, 128 * 1024, false, 513), None);
+        // Dense MLP has no MoE routing scratch contention.
+        assert!(mtp_chain_scratch_fits(4, 16, 128 * 1024, true, 513).is_some());
+
+        // P1-13 witness W_MTP_META_OOB: max_blocks = 251 -> bt_len = 1004 ->
+        // step_meta_stride = (256 + 1004).next_multiple_of(256) = 1280.
+        // 13 drafts -> 49152 + 13 * 1280 = 65792 > 65664 must be rejected!
+        assert_eq!(mtp_chain_scratch_fits(13, 251, 65_664, true, 0), None);
+        // 12 drafts -> 49152 + 12 * 1280 = 64512 <= 65664 fits.
+        assert_eq!(mtp_chain_scratch_fits(12, 251, 65_664, true, 0), Some(1280));
+        // Exact boundary 65792 fits 13 drafts.
+        assert_eq!(mtp_chain_scratch_fits(13, 251, 65_792, true, 0), Some(1280));
+        // > 64 drafts exceeds 256-byte argmax/prob slots.
+        assert_eq!(mtp_chain_scratch_fits(65, 1, 1024 * 1024, true, 0), None);
     }
 }

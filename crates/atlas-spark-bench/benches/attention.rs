@@ -119,6 +119,8 @@ fn bench_paged_decode(c: &mut Criterion) {
                         &null_pack as *const u64 as *mut c_void,
                         &null_pack as *const u64 as *mut c_void,
                         &zero_u32 as *const u32 as *mut c_void,
+                        // Trailing sliding_window (0 = no sliding limit).
+                        &zero_u32 as *const u32 as *mut c_void,
                     ];
                     unsafe {
                         gpu::launch(
@@ -196,6 +198,8 @@ fn bench_prefill_attn_64(c: &mut Criterion) {
         gpu::gpu_sync(stream).unwrap();
 
         let br: u32 = 64;
+        let query_start: u32 = 0;
+        let query_len_total: u32 = seq_len;
         let label = format!("seq={seq_len}");
         group.bench_function(&label, |b| {
             b.iter_custom(|iters| {
@@ -206,6 +210,8 @@ fn bench_prefill_attn_64(c: &mut Criterion) {
                         &v_ptr as *const u64 as *mut c_void,
                         &o_ptr as *const u64 as *mut c_void,
                         &seq_len as *const u32 as *mut c_void,
+                        &query_start as *const u32 as *mut c_void,
+                        &query_len_total as *const u32 as *mut c_void,
                         &num_q_heads as *const u32 as *mut c_void,
                         &num_kv_heads as *const u32 as *mut c_void,
                         &head_dim as *const u32 as *mut c_void,
@@ -213,6 +219,8 @@ fn bench_prefill_attn_64(c: &mut Criterion) {
                         &causal as *const u32 as *mut c_void,
                         &sliding_window as *const u32 as *mut c_void,
                     ];
+                    // SAFETY: `params` matches `inferspark_prefill_64`'s 13-parameter ABI and
+                    // all device buffers were allocated above with matching extents.
                     unsafe {
                         gpu::launch(
                             reg,

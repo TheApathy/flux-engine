@@ -45,7 +45,21 @@ pub fn softmax_f64(logits: &[f64]) -> Vec<f64> {
     if logits.is_empty() {
         return Vec::new();
     }
+    if logits.iter().any(|z| z.is_nan()) {
+        return vec![0.0; logits.len()];
+    }
     let max_l = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if max_l == f64::NEG_INFINITY {
+        return vec![1.0 / (logits.len() as f64); logits.len()];
+    }
+    if max_l == f64::INFINITY {
+        let inf_cnt = logits.iter().filter(|&&z| z == f64::INFINITY).count();
+        let p = 1.0 / (inf_cnt.max(1) as f64);
+        return logits
+            .iter()
+            .map(|&z| if z == f64::INFINITY { p } else { 0.0 })
+            .collect();
+    }
     let mut probs: Vec<f64> = logits.iter().map(|&z| (z - max_l).exp()).collect();
     let sum: f64 = probs.iter().sum();
     if sum > 0.0 && sum.is_finite() {
@@ -60,13 +74,23 @@ pub fn softmax_f64(logits: &[f64]) -> Vec<f64> {
 /// Compute KL divergence `KL(p || q) = sum_i p_i ln(p_i / (q_i + eps))`.
 #[must_use]
 pub fn kl_divergence_f64(p: &[f64], q: &[f64], eps: f64) -> f64 {
+    let safe_eps = if eps.is_finite() && eps > 0.0 {
+        eps
+    } else {
+        0.0
+    };
     p.iter()
         .zip(q.iter())
         .map(|(&pi, &qi)| {
-            if pi <= 0.0 {
+            if !pi.is_finite() || pi <= 0.0 {
                 0.0
             } else {
-                pi * (pi / (qi + eps)).ln()
+                let denom = qi + safe_eps;
+                if !denom.is_finite() || denom <= 0.0 {
+                    f64::INFINITY
+                } else {
+                    pi * (pi / denom).ln()
+                }
             }
         })
         .sum()
@@ -130,7 +154,11 @@ pub fn shift_invariant_center(
         let src = &w[r * cols..(r + 1) * cols];
         let dst = &mut shifted[r * cols..(r + 1) * cols];
         for ((d, &s), &c) in dst.iter_mut().zip(src.iter()).zip(col_shift.iter()) {
-            *d = s - c;
+            let diff = s - c;
+            if !diff.is_finite() {
+                return Err(BregmanError::InvalidParameter("w"));
+            }
+            *d = diff;
         }
     }
 
@@ -231,24 +259,38 @@ pub fn quantize_bregman_softmax(
         return Ok((shifted_w, vec![0.0; rows * cols]));
     }
 
+    let rw_max = rw.iter().copied().fold(0.0_f64, f64::max);
+    let rw_norm: Vec<f64> = if rw_max > 0.0 {
+        rw.iter().map(|&v| v / rw_max).collect()
+    } else {
+        vec![1.0; rows]
+    };
+
     let mut best_err = f64::INFINITY;
     let mut best_q = vec![0.0_f64; rows * cols];
     for pct in 25..=110u32 {
-        let scale = (amax * f64::from(pct) / 100.0) / qmax;
-        let inv_s = 1.0 / scale;
+        let ratio = f64::from(pct) / 100.0;
+        let scale = ((amax / qmax) * ratio).max(f64::from_bits(1));
+        if !scale.is_finite() || !(qmax * scale).is_finite() {
+            continue;
+        }
         let mut err = 0.0_f64;
         let mut q = vec![0.0_f64; rows * cols];
         for r in 0..rows {
-            let w_r = rw[r] * rw[r];
+            let w_r = rw_norm[r] * rw_norm[r];
             for c in 0..cols {
                 let v = shifted_w.shifted[r * cols + c];
-                let qv = (v * inv_s).round().clamp(-qmax, qmax) * scale;
+                let qv = if v == 0.0 {
+                    0.0
+                } else {
+                    (v / scale).round().clamp(-qmax, qmax) * scale
+                };
                 q[r * cols + c] = qv;
-                let d = v - qv;
-                err += w_r * d * d;
+                let dn = (v - qv) / amax;
+                err += w_r * dn * dn;
             }
         }
-        if err < best_err {
+        if err.is_finite() && err < best_err {
             best_err = err;
             best_q = q;
         }
@@ -363,5 +405,37 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn regression_bregman_extreme_scales_subnormal_and_softmax_kl_guards() {
+        // With 2 rows and 1 col, column mean is 0 so shifted = [1e307, -1e307], exercising scale search.
+        let (_, q_big) = quantize_bregman_softmax(&[1e307, -1e307], 2, 1, None, None, 4).unwrap();
+        assert!(
+            q_big[0].is_finite() && (q_big[0] - 1e307).abs() < 1e306,
+            "q_big={q_big:?}"
+        );
+        assert!(
+            q_big[1].is_finite() && (q_big[1] + 1e307).abs() < 1e306,
+            "q_big={q_big:?}"
+        );
+
+        // Single-row matrix centers to identically zero and remains finite.
+        let (_, q_1row) = quantize_bregman_softmax(&[1e307, -1e307], 1, 2, None, None, 4).unwrap();
+        assert_eq!(q_1row, vec![0.0, 0.0]);
+
+        // Subnormal values with 2 rows preserve non-zero signs and avoid 0 * (1/s) = NaN.
+        let (_, q_sub) =
+            quantize_bregman_softmax(&[0.0, 1e-320, 0.0, -1e-320], 2, 2, None, None, 8).unwrap();
+        assert!(q_sub.iter().all(|v| v.is_finite()));
+        assert_eq!(q_sub[0], 0.0);
+        assert_eq!(q_sub[2], 0.0);
+        assert!(q_sub[1] > 0.0 && q_sub[3] < 0.0, "q_sub={q_sub:?}");
+
+        let sm = softmax_f64(&[f64::NEG_INFINITY]);
+        assert!(sm.iter().all(|v| v.is_finite()) && (sm[0] - 1.0).abs() < 1e-12);
+
+        let kl = kl_divergence_f64(&[1.0], &[-1.0], 0.0);
+        assert!(!kl.is_nan() && kl.is_infinite());
     }
 }

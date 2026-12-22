@@ -636,6 +636,7 @@ pub async fn disagg_status(CurrentModel(state): CurrentModel) -> impl IntoRespon
 /// return the serialized KV + SSM + Qwen4 PLE/QSA state packet (`FDP1`).
 pub async fn disagg_prefill(
     CurrentModel(state): CurrentModel,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     Json(req): Json<DisaggPrefillRequest>,
 ) -> Response {
     let cfg = current_runtime_config();
@@ -655,6 +656,7 @@ pub async fn disagg_prefill(
             Ok(t) => t,
             Err(msg) => return err_resp(StatusCode::BAD_REQUEST, msg),
         };
+    let prompt_len = prompt_tokens.len();
     let (guard, export_rx) = DisaggPrefillGuard::register();
     let (resp_tx, resp_rx) = oneshot::channel();
     let infer_req = build_blocking_request(
@@ -681,12 +683,19 @@ pub async fn disagg_prefill(
         );
     }
     match export_rx.await {
-        Ok(Ok(pkt)) => (
-            StatusCode::OK,
-            [(header::CONTENT_TYPE, "application/octet-stream")],
-            pkt.encode_binary(),
-        )
-            .into_response(),
+        Ok(Ok(pkt)) => {
+            if let Some(axum::extract::Extension(ref rctx)) = req_ctx {
+                state
+                    .rate_limiter
+                    .settle_request(rctx, (prompt_len + 1) as u64);
+            }
+            (
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/octet-stream")],
+                pkt.encode_binary(),
+            )
+                .into_response()
+        }
         Ok(Err(e)) => {
             tracing::error!("disaggregated state serialization failed: {e:#}");
             err_resp(
@@ -703,6 +712,7 @@ pub async fn disagg_prefill(
 
 async fn run_local_imported_decode(
     state: &crate::AppState,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     packet: DisaggStatePacket,
     max_tokens: usize,
     temperature: f32,
@@ -742,6 +752,10 @@ async fn run_local_imported_decode(
                 .decode(&done.output_tokens)
                 .unwrap_or_default();
             let completion_tokens = done.output_tokens.len();
+            if let Some(axum::extract::Extension(ref rctx)) = req_ctx {
+                let actual = (prompt_len + completion_tokens) as u64;
+                state.rate_limiter.settle_request(rctx, actual);
+            }
             Json(DisaggGenerateResponse {
                 text,
                 output_tokens: done.output_tokens,
@@ -773,6 +787,7 @@ async fn run_local_imported_decode(
 /// decode locally without re-running prefill.
 pub async fn disagg_decode(
     CurrentModel(state): CurrentModel,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     Query(query): Query<DisaggDecodeQuery>,
     body: Bytes,
 ) -> Response {
@@ -804,6 +819,7 @@ pub async fn disagg_decode(
     }
     run_local_imported_decode(
         &state,
+        req_ctx,
         packet,
         query.max_tokens.or(state.default_max_tokens).unwrap_or(256),
         temperature,
@@ -819,6 +835,7 @@ pub async fn disagg_decode(
 /// dispatches prefill to `--disagg-peer` (`1P`) and decodes locally (`1D`/`2D`).
 pub async fn disagg_generate(
     CurrentModel(state): CurrentModel,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     Json(req): Json<DisaggGenerateRequest>,
 ) -> Response {
     let cfg = current_runtime_config();
@@ -923,6 +940,7 @@ pub async fn disagg_generate(
     }
     run_local_imported_decode(
         &state,
+        req_ctx,
         packet,
         req.max_tokens.or(state.default_max_tokens).unwrap_or(256),
         temperature,

@@ -55,8 +55,16 @@ impl LookaheadAssertionAnalyzer {
                 continue;
             }
             if g.rule(i).lookahead_assertion_id != -1 {
-                // `is_exact_lookahead` == `can_use_derived_lookahead`.
-                g.rule_mut(i).is_exact_lookahead = can_use_derived_lookahead(&infos, i);
+                // Keep explicit lookahead non-exact unless proven identical
+                // to the unique derived suffix; otherwise MaskGenerator would
+                // treat grammar-illegal tokens that satisfy a weaker explicit
+                // lookahead as definitively accepted.
+                g.rule_mut(i).is_exact_lookahead = can_use_derived_lookahead(&infos, i)
+                    && lookahead_matches_suffix(
+                        &g,
+                        g.rule(i).lookahead_assertion_id,
+                        &infos[i as usize].suffix_after_first_occurrence,
+                    );
                 continue;
             }
             if can_use_derived_lookahead(&infos, i) {
@@ -80,6 +88,40 @@ fn can_use_derived_lookahead(infos: &[RuleLookaheadInfo], rule_id: i32) -> bool 
         && !info.is_repeated
         && !info.appears_as_last_in_other_rule
         && info.non_last_occurrence_count == 1
+}
+
+/// True iff the explicit lookahead `Sequence` expression `la_id` is
+/// structurally identical to the derived element-id slice `suffix`.
+fn lookahead_matches_suffix(grammar: &GrammarData, la_id: i32, suffix: &[i32]) -> bool {
+    let la = grammar.expr(la_id);
+    if la.kind != GrammarExprType::Sequence || la.data.len() != suffix.len() {
+        return false;
+    }
+    la.data
+        .iter()
+        .zip(suffix)
+        .all(|(&a, &b)| expr_structurally_equal(grammar, a, b))
+}
+
+/// Structural equality for normalized lookahead sequence elements.
+fn expr_structurally_equal(grammar: &GrammarData, a: i32, b: i32) -> bool {
+    if a == b {
+        return true;
+    }
+    let ea = grammar.expr(a);
+    let eb = grammar.expr(b);
+    if ea.kind != eb.kind || ea.data.len() != eb.data.len() {
+        return false;
+    }
+    match ea.kind {
+        GrammarExprType::Sequence | GrammarExprType::Choices => ea
+            .data
+            .iter()
+            .zip(eb.data)
+            .all(|(&x, &y)| expr_structurally_equal(grammar, x, y)),
+        GrammarExprType::TagDispatch => false,
+        _ => ea.data == eb.data,
+    }
 }
 
 /// Single O(N) pass over all rule bodies computing the lookahead facts
@@ -239,5 +281,29 @@ mod tests {
         let g = b.get("root").unwrap();
         let analyzed = LookaheadAssertionAnalyzer::apply(g);
         assert_eq!(analyzed.rule(sub_id).lookahead_assertion_id, -1);
+    }
+
+    #[test]
+    fn explicit_lookahead_differing_from_suffix_stays_non_exact() {
+        let g = normed("root ::= sub \"xz\"\nsub ::= \"a\" sub | \"a\" (=[a-z] \"z\")\n");
+        let analyzed = LookaheadAssertionAnalyzer::apply(g);
+        let sub_id = (0..analyzed.num_rules())
+            .find(|&i| analyzed.rule(i).name == "sub")
+            .unwrap();
+        assert_ne!(analyzed.rule(sub_id).lookahead_assertion_id, -1);
+        assert!(
+            !analyzed.rule(sub_id).is_exact_lookahead,
+            "weaker explicit lookahead must not be marked exact"
+        );
+    }
+
+    #[test]
+    fn explicit_lookahead_matching_derived_suffix_is_exact() {
+        let g = normed("root ::= sub \"xz\"\nsub ::= \"a\" sub | \"a\" (=\"xz\")\n");
+        let analyzed = LookaheadAssertionAnalyzer::apply(g);
+        let sub_id = (0..analyzed.num_rules())
+            .find(|&i| analyzed.rule(i).name == "sub")
+            .unwrap();
+        assert!(analyzed.rule(sub_id).is_exact_lookahead);
     }
 }

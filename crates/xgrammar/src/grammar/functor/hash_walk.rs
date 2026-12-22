@@ -77,7 +77,7 @@ pub fn hash_fsm(grammar: &GrammarData, fsm_index: i32) -> (u64, Vec<(i32, i32)>)
                 hash_and_target.insert((h as i64, edge.target));
             } else if edge.is_repeat_ref() {
                 let info = grammar.complete_fsm.repeat_edge_info(edge.aux_index());
-                let rid = info.rule_id as i32;
+                let rid = info.rule_id;
                 let base = ref_hash(grammar, fsm_index, rid);
                 let rh = mix(
                     base,
@@ -166,7 +166,7 @@ pub fn partial_hash_fsm(grammar: &GrammarData, fsm_index: i32) -> Option<(u64, V
                 (edge.ref_rule_id(), None)
             } else if edge.is_repeat_ref() {
                 let info = grammar.complete_fsm.repeat_edge_info(edge.aux_index());
-                (info.rule_id as i32, Some((info.lower, info.upper)))
+                (info.rule_id, Some((info.lower, info.upper)))
             } else {
                 continue;
             };

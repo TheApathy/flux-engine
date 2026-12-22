@@ -78,7 +78,11 @@ pub(crate) fn parse_minimax_m2(raw: &serde_json::Value) -> Result<ModelConfig> {
         .unwrap_or(false);
     if use_mtp && config.mtp_num_hidden_layers == 0 {
         let layers_per = config.mtp_transformer_layers.max(1);
-        config.mtp_num_hidden_layers = config.num_mtp_modules.max(1) * layers_per;
+        config.mtp_num_hidden_layers = config
+            .num_mtp_modules
+            .max(1)
+            .checked_mul(layers_per)
+            .context("minimax_m2 mtp_num_hidden_layers overflow")?;
     }
 
     // Architecture flags
@@ -97,4 +101,26 @@ pub(crate) fn parse_minimax_m2(raw: &serde_json::Value) -> Result<ModelConfig> {
 
     finalize_config(&mut config, raw)?;
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minimax_rejects_mtp_layer_multiplication_overflow() {
+        let raw = serde_json::json!({
+            "model_type": "minimax_m2",
+            "hidden_size": 256,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 1000,
+            "use_mtp": true,
+            "num_mtp_modules": usize::MAX,
+            "mtp_transformer_layers": 2
+        });
+        assert!(parse_minimax_m2(&raw).is_err());
+    }
 }

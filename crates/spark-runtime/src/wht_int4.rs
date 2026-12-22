@@ -216,6 +216,16 @@ fn mix_lane_regs(regs: &mut [f32]) {
 /// Forward orthonormal randomized WHT across all `D` elements (`D in SUPPORTED_DIMS`).
 pub fn wht_forward_vec(input: &[f32], out: &mut [f32]) {
     let d = input.len();
+    assert!(
+        supports_dim(d),
+        "unsupported wht_int4 dimension {d}: expected one of {SUPPORTED_DIMS:?}"
+    );
+    assert_eq!(
+        out.len(),
+        d,
+        "wht_forward_vec output length mismatch: got {}, expected {d}",
+        out.len()
+    );
     let k_per_lane = d / WHT_LANES;
     let mut lane_regs = [[0.0f32; 16]; WHT_LANES];
     for (lane, regs) in lane_regs.iter_mut().enumerate() {
@@ -238,6 +248,16 @@ pub fn wht_forward_vec(input: &[f32], out: &mut [f32]) {
 /// Inverse orthonormal randomized WHT across all `D` elements (`D in SUPPORTED_DIMS`).
 pub fn wht_inverse_vec(rotated: &[f32], out: &mut [f32]) {
     let d = rotated.len();
+    assert!(
+        supports_dim(d),
+        "unsupported wht_int4 dimension {d}: expected one of {SUPPORTED_DIMS:?}"
+    );
+    assert_eq!(
+        out.len(),
+        d,
+        "wht_inverse_vec output length mismatch: got {}, expected {d}",
+        out.len()
+    );
     let k_per_lane = d / WHT_LANES;
     let mut lane_regs = [[0.0f32; 16]; WHT_LANES];
     for k in 0..k_per_lane {
@@ -400,8 +420,10 @@ pub fn dequantize_vec_f32(packet: &[u8], head_dim: usize, out: &mut [f32]) -> Re
     }
     wht_inverse_vec(&rotated_q[..head_dim], out);
     let scale_f64 = f64::from(scale);
+    let max_f64 = f64::from(f32::MAX);
     for v in out.iter_mut() {
-        *v = (f64::from(*v) * scale_f64) as f32;
+        let scaled = (f64::from(*v) * scale_f64).clamp(-max_f64, max_f64);
+        *v = scaled as f32;
     }
 
     Ok(())
@@ -432,14 +454,19 @@ pub fn quantize_vec_bf16(input: &[bf16], out_packet: &mut [u8]) -> Result<f32> {
 /// Propagates validation errors from [`dequantize_vec_f32`].
 pub fn dequantize_vec_bf16(packet: &[u8], head_dim: usize, out: &mut [bf16]) -> Result<()> {
     ensure!(
+        supports_dim(head_dim),
+        "unsupported wht_int4 dimension {head_dim}: expected one of {SUPPORTED_DIMS:?}"
+    );
+    ensure!(
         out.len() == head_dim,
         "wht_int4 bf16 output length mismatch: got {}, expected {head_dim}",
         out.len()
     );
     let mut f32_buf = [0.0f32; 512];
     dequantize_vec_f32(packet, head_dim, &mut f32_buf[..head_dim])?;
+    let bf16_max = bf16::MAX.to_f32();
     for (dst, &src) in out.iter_mut().zip(f32_buf[..head_dim].iter()) {
-        *dst = bf16::from_f32(src);
+        *dst = bf16::from_f32(src.clamp(-bf16_max, bf16_max));
     }
     Ok(())
 }
@@ -518,12 +545,13 @@ pub fn dequantize_bf16_slab_bytes(
     out.resize(expected_out, 0u8);
 
     let mut f32_vec = [0.0f32; 512];
+    let bf16_max = bf16::MAX.to_f32();
     for v_idx in 0..num_vecs {
         let pkt = &compressed[v_idx * pkt_len..(v_idx + 1) * pkt_len];
         dequantize_vec_f32(pkt, head_dim, &mut f32_vec[..head_dim])?;
         let dst = &mut out[v_idx * vec_bf16_bytes..(v_idx + 1) * vec_bf16_bytes];
         for (i, &val) in f32_vec[..head_dim].iter().enumerate() {
-            let bytes = bf16::from_f32(val).to_le_bytes();
+            let bytes = bf16::from_f32(val.clamp(-bf16_max, bf16_max)).to_le_bytes();
             dst[2 * i] = bytes[0];
             dst[2 * i + 1] = bytes[1];
         }
@@ -805,5 +833,61 @@ mod tests {
         assert!(recon.iter().all(|v| v.is_finite()));
         assert!((recon[0] - small[0]).abs() < 5.0e-39);
         assert!((recon[1] - small[1]).abs() < 5.0e-39);
+    }
+
+    #[test]
+    fn dequantize_vec_bf16_rejects_head_dim_over_512_without_panicking() {
+        let packet = vec![0u8; packet_bytes(1024)];
+        let mut out = vec![bf16::ZERO; 1024];
+        let err = dequantize_vec_bf16(&packet, 1024, &mut out)
+            .expect_err("head_dim = 1024 must return Err rather than panicking on slice index");
+        assert!(err.to_string().contains("unsupported wht_int4 dimension"));
+    }
+
+    #[test]
+    fn dequantize_clamps_extreme_valid_scale_packet_to_finite_f32_and_bf16() {
+        // Witness from P2-15: scale = f32::MAX with all +7 nibbles (0xFF) previously produced ±Inf.
+        let mut packet = vec![0xFFu8; packet_bytes(64)];
+        packet[..4].copy_from_slice(&f32::MAX.to_le_bytes());
+
+        let mut f32_out = [0.0f32; 64];
+        dequantize_vec_f32(&packet, 64, &mut f32_out).expect("valid finite scale succeeds");
+        assert!(
+            f32_out.iter().all(|v| v.is_finite()),
+            "dequantize_vec_f32 must never emit non-finite values"
+        );
+
+        let mut bf16_out = [bf16::ZERO; 64];
+        dequantize_vec_bf16(&packet, 64, &mut bf16_out).expect("bf16 dequantize succeeds");
+        assert!(
+            bf16_out.iter().all(|v| v.is_finite()),
+            "dequantize_vec_bf16 must never emit non-finite BF16 values"
+        );
+
+        let mut slab_out = Vec::new();
+        dequantize_bf16_slab_bytes(&packet, 1, 64, &mut slab_out).expect("slab dequantize");
+        for pair in slab_out.chunks_exact(2) {
+            let v = bf16::from_le_bytes([pair[0], pair[1]]);
+            assert!(
+                v.is_finite(),
+                "dequantize_bf16_slab_bytes must never emit non-finite BF16 values"
+            );
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported wht_int4 dimension")]
+    fn wht_forward_vec_rejects_unsupported_dim() {
+        let input = vec![0.0f32; 96];
+        let mut out = vec![0.0f32; 96];
+        wht_forward_vec(&input, &mut out);
+    }
+
+    #[test]
+    #[should_panic(expected = "unsupported wht_int4 dimension")]
+    fn wht_inverse_vec_rejects_unsupported_dim() {
+        let input = vec![0.0f32; 96];
+        let mut out = vec![0.0f32; 96];
+        wht_inverse_vec(&input, &mut out);
     }
 }

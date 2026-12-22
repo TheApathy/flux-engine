@@ -17,19 +17,61 @@ fn test_buffer_sizes_qwen3() {
     assert_eq!(sizes.qkv_output, 18432);
     // attn: 1 * 16 * 256 * 2 = 8192
     assert_eq!(sizes.attn_output, 8192);
-    // gate: 1 * 512 * 2 = 1024
-    assert_eq!(sizes.gate_logits, 1024);
+    // gate: max(1 * 512 * 2, 12 * 1 * 10 + 4 * (512 + 1)) = 2172
+    assert_eq!(sizes.gate_logits, 2172);
     // logits: 1 * 151936 * 2 = 303872
     assert_eq!(sizes.logits, 303872);
     // ssm_qkvz: 1 * 12288 * 2 = 24576
     // Q(16*128) + K(16*128) + V(32*128) + Z(32*128) = 12288
     assert_eq!(sizes.ssm_qkvz, 24576);
-    // ssm_ba: max(1 * 64 * 2, 256) = 256 (minimum allocation)
-    assert_eq!(sizes.ssm_ba, 256);
+    // ssm_ba: max(1 * 64 * 2, 4 * 2048, 256) = 8192 (MtpHead concat_out floor)
+    assert_eq!(sizes.ssm_ba, 8192);
     // ssm_deinterleaved: same as ssm_qkvz = 24576
     assert_eq!(sizes.ssm_deinterleaved, 24576);
-    // ssm_gates: 1 * 32 * 2 * 4 = 256 (FP32 gate + beta, scaled by M)
-    assert_eq!(sizes.ssm_gates, 256);
+    // ssm_gates: max(1 * 32 * 2 * 4, 2 * 2048, 256) = 4096 (MtpHead normed_hidden floor)
+    assert_eq!(sizes.ssm_gates, 4096);
+}
+
+#[test]
+fn gate_logits_covers_moe_sort_for_nemotron_and_single_token_non_mhc() {
+    // Nemotron-Super-120B (E=128, top_k=22, m=4096): sort scratch is 1,081,860 B > 1,048,576 B.
+    let mut nemotron = ModelConfig::qwen3_next_80b_nvfp4();
+    nemotron.hc_count = 1;
+    nemotron.hc_lowrank = 0;
+    nemotron.num_experts = 128;
+    nemotron.num_experts_per_tok = 22;
+    let sizes = BufferSizes::from_config(&nemotron, 4096, 4096, 16, 1).unwrap();
+    let expected = 12 * 4096 * 22 + 4 * (128 + 1);
+    assert!(
+        sizes.gate_logits >= expected,
+        "Nemotron gate_logits {} < required {expected}",
+        sizes.gate_logits
+    );
+
+    // Non-mHC MoE at m=1 must also hold 12 * 1 * top_k + 4 * (E + 1).
+    let s1 = BufferSizes::from_config(&nemotron, 1, 4096, 16, 1).unwrap();
+    let expected_1 = 12 * 22 + 4 * (128 + 1);
+    assert!(s1.gate_logits >= expected_1);
+}
+
+#[test]
+fn ssm_gates_and_ssm_ba_floor_covers_mtp_head_on_non_gdn_and_small_batch() {
+    let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    cfg.hidden_size = 5120;
+    cfg.linear_num_value_heads = 0;
+    cfg.linear_num_key_heads = 0;
+    cfg.hc_count = 1;
+    cfg.hc_lowrank = 0;
+    let sizes = BufferSizes::from_config(&cfg, 1, 4096, 16, 1).unwrap();
+    assert!(sizes.ssm_gates >= 2 * cfg.hidden_size);
+    assert!(sizes.ssm_ba >= 4 * cfg.hidden_size);
+
+    // Even on GDN configs with small mm, the MTP floor holds.
+    cfg.linear_num_value_heads = 32;
+    cfg.linear_num_key_heads = 16;
+    let small = BufferSizes::from_config(&cfg, 1, 4096, 16, 1).unwrap();
+    assert!(small.ssm_gates >= 2 * cfg.hidden_size);
+    assert!(small.ssm_ba >= 4 * cfg.hidden_size);
 }
 
 #[test]

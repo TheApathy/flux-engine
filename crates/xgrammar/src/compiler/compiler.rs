@@ -162,39 +162,44 @@ impl GrammarCompiler {
 
     /// Run the full W3 pipeline (normalize then optimize) on a parsed
     /// grammar, then compile it against this compiler's tokenizer.
-    fn compile_normalized(&self, grammar: GrammarData) -> CompiledGrammar {
-        let normalized = GrammarNormalizer::apply(grammar);
-        let optimized = GrammarOptimizer::apply(normalized);
-        compile_optimized_grammar(
+    fn try_compile_normalized(
+        &self,
+        grammar: GrammarData,
+    ) -> Result<CompiledGrammar, CompileError> {
+        let normalized = GrammarNormalizer::try_apply(grammar)
+            .map_err(|e| CompileError::Grammar(e.to_string()))?;
+        let optimized = GrammarOptimizer::try_apply(normalized)
+            .map_err(|e| CompileError::Grammar(e.to_string()))?;
+        Ok(compile_optimized_grammar(
             optimized,
             &self.tokenizer_info,
             self.max_threads,
             self.rule_cache.clone(),
-        )
+        ))
     }
 
     /// Fetch from cache or compute via `f`, honoring `cache_enabled` and
-    /// `max_cache_entries`.
-    fn get_or_compute<F>(&self, key: CacheKey, f: F) -> CompiledGrammar
+    /// `max_cache_entries`. Errors are never cached.
+    fn try_get_or_compute<F>(&self, key: CacheKey, f: F) -> Result<CompiledGrammar, CompileError>
     where
-        F: FnOnce() -> CompiledGrammar,
+        F: FnOnce() -> Result<CompiledGrammar, CompileError>,
     {
         if !self.cache_enabled || self.max_cache_entries == Some(0) {
             return f();
         }
         if let Some(hit) = self.cache.get(&key) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
-        let value = f();
+        let value = f()?;
         let Some(max_entries) = self.max_cache_entries else {
-            return self.cache.entry(key).or_insert(value).clone();
+            return Ok(self.cache.entry(key).or_insert(value).clone());
         };
         let mut order = self
             .cache_order
             .lock()
             .expect("grammar cache order mutex poisoned");
         if let Some(hit) = self.cache.get(&key) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
         while order.len() >= max_entries {
             let Some(evicted) = order.pop_front() else {
@@ -204,7 +209,7 @@ impl GrammarCompiler {
         }
         order.push_back(key.clone());
         self.cache.insert(key, value.clone());
-        value
+        Ok(value)
     }
 
     /// Compile a grammar from an EBNF string. Port of
@@ -222,17 +227,26 @@ impl GrammarCompiler {
             ebnf: ebnf.to_string(),
             root_rule: root_rule_name.to_string(),
         };
-        Ok(self.get_or_compute(key, || self.compile_normalized(grammar)))
+        self.try_get_or_compute(key, || self.try_compile_normalized(grammar))
+    }
+
+    /// Fallibly compile an already-parsed [`GrammarData`].
+    pub fn try_compile_grammar(
+        &self,
+        grammar: GrammarData,
+    ) -> Result<CompiledGrammar, CompileError> {
+        let ebnf = crate::grammar::print_grammar(&grammar);
+        let root_rule = grammar.root_rule().name.clone();
+        let key = CacheKey::Ebnf { ebnf, root_rule };
+        self.try_get_or_compute(key, || self.try_compile_normalized(grammar))
     }
 
     /// Compile an already-parsed [`GrammarData`]. Port of
     /// `GrammarCompiler::CompileGrammar(const Grammar&)` — keyed by the
     /// grammar's printed EBNF, as the C++ does.
     pub fn compile_grammar(&self, grammar: GrammarData) -> CompiledGrammar {
-        let ebnf = crate::grammar::print_grammar(&grammar);
-        let root_rule = grammar.root_rule().name.clone();
-        let key = CacheKey::Ebnf { ebnf, root_rule };
-        self.get_or_compute(key, || self.compile_normalized(grammar))
+        self.try_compile_grammar(grammar)
+            .expect("failed to compile grammar")
     }
 
     /// Compile the builtin "any JSON value" grammar. Port of
@@ -240,7 +254,9 @@ impl GrammarCompiler {
     pub fn compile_builtin_json_grammar(&self) -> Result<CompiledGrammar, CompileError> {
         let ebnf = builtin_json_grammar_ebnf();
         let grammar = parse_ebnf(&ebnf, "root").map_err(|e| CompileError::Schema(e.to_string()))?;
-        Ok(self.get_or_compute(CacheKey::BuiltinJson, || self.compile_normalized(grammar)))
+        self.try_get_or_compute(CacheKey::BuiltinJson, || {
+            self.try_compile_normalized(grammar)
+        })
     }
 
     /// Compile a JSON schema. Port of
@@ -275,7 +291,7 @@ impl GrammarCompiler {
             strict_mode,
             max_whitespace_cnt,
         };
-        Ok(self.get_or_compute(key, || self.compile_normalized(grammar)))
+        self.try_get_or_compute(key, || self.try_compile_normalized(grammar))
     }
 
     /// Compile a structural tag. Port of
@@ -290,7 +306,10 @@ impl GrammarCompiler {
         let grammar = structural_tag_to_grammar(structural_tag_json)
             .map_err(|e| CompileError::StructuralTag(e.to_string()))?;
         let key = CacheKey::StructuralTag(structural_tag_json.to_string());
-        Ok(self.get_or_compute(key, || self.compile_normalized(grammar)))
+        self.try_get_or_compute(key, || {
+            self.try_compile_normalized(grammar)
+                .map_err(|e| CompileError::StructuralTag(e.to_string()))
+        })
     }
 
     /// Clear the internal compiled-grammar cache *and* the cross-grammar

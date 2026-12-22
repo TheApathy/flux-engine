@@ -37,7 +37,7 @@
 
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
-use ring::digest::{SHA256, digest};
+use ring::digest::{Context as DigestContext, SHA256, digest};
 use serde::{Deserialize, Serialize};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::{WeightStore, WeightTensor};
@@ -53,7 +53,7 @@ mod evict;
 /// Bump on ANY change to the on-disk layout, to the set of fingerprint
 /// inputs, or to the meaning of a slot key. Existing caches then fail the
 /// key check and are rewritten rather than silently reused.
-pub const CACHE_FORMAT_VERSION: u32 = 4;
+pub const CACHE_FORMAT_VERSION: u32 = 5;
 
 /// Parts are padded to this boundary inside the blob so each mmap slice
 /// handed to `copy_h2d` starts aligned.
@@ -116,14 +116,20 @@ const VERIFY_WINDOW: usize = 4096;
 
 // ─────────────────────────── fingerprint ───────────────────────────
 
-/// Non-cryptographic 128-bit fingerprint accumulator (two FNV-1a-64 lanes
-/// with different offset bases). Used only to decide whether a cache
-/// directory belongs to this exact model + build + env, never for security.
-/// Every write is length-prefixed so `"ab" + "c"` and `"a" + "bc"` differ.
-#[derive(Debug, Clone)]
+/// 128-bit truncated SHA-256 fingerprint accumulator. Used to decide whether
+/// a cache directory belongs to this exact model + build + env. Every write
+/// is length-prefixed so `"ab" + "c"` and `"a" + "bc"` differ.
+#[derive(Clone)]
 pub struct Fingerprint {
-    lane_a: u64,
-    lane_b: u64,
+    ctx: DigestContext,
+}
+
+impl std::fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fingerprint")
+            .field("hex", &self.finish_hex())
+            .finish()
+    }
 }
 
 impl Default for Fingerprint {
@@ -133,24 +139,15 @@ impl Default for Fingerprint {
 }
 
 impl Fingerprint {
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-    const BASIS_A: u64 = 0xcbf2_9ce4_8422_2325;
-    const BASIS_B: u64 = 0x9e37_79b9_7f4a_7c15;
-
     pub fn new() -> Self {
         Self {
-            lane_a: Self::BASIS_A,
-            lane_b: Self::BASIS_B,
+            ctx: DigestContext::new(&SHA256),
         }
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> &mut Self {
-        for b in (bytes.len() as u64).to_le_bytes() {
-            self.mix(b);
-        }
-        for &b in bytes {
-            self.mix(b);
-        }
+        self.ctx.update(&(bytes.len() as u64).to_le_bytes());
+        self.ctx.update(bytes);
         self
     }
 
@@ -166,14 +163,11 @@ impl Fingerprint {
         self.write(&v.to_le_bytes())
     }
 
-    fn mix(&mut self, b: u8) {
-        self.lane_a = (self.lane_a ^ b as u64).wrapping_mul(Self::PRIME);
-        self.lane_b = (self.lane_b ^ b as u64).wrapping_mul(Self::PRIME);
-    }
-
-    /// Stable lowercase hex, 32 chars. This is the cache directory name.
+    /// Stable lowercase hex, 32 chars (128-bit truncated SHA-256). This is the
+    /// cache directory name.
     pub fn finish_hex(&self) -> String {
-        format!("{:016x}{:016x}", self.lane_a, self.lane_b)
+        let digest = self.ctx.clone().finish();
+        hex_digest(&digest.as_ref()[..16])
     }
 }
 
@@ -268,7 +262,8 @@ pub(crate) fn bind_packed_mtp_slot_provenance(
 /// (the struct has no `Serialize` impl) — adding a config field that changes a
 /// transform means adding it here AND bumping [`CACHE_FORMAT_VERSION`].
 pub fn hash_model_config(fp: &mut Fingerprint, config: &atlas_core::config::ModelConfig) {
-    fp.write_str("model_config.v1");
+    fp.write_str("model_config.v2");
+    fp.write_str(&config.model_type);
     fp.write_usize(config.hidden_size);
     fp.write_usize(config.num_hidden_layers);
     fp.write_usize(config.intermediate_size);
@@ -282,13 +277,48 @@ pub fn hash_model_config(fp: &mut Fingerprint, config: &atlas_core::config::Mode
     fp.write_usize(config.linear_value_head_dim);
     fp.write_usize(config.num_experts);
     fp.write_usize(config.moe_intermediate_size);
+    fp.write_usize(config.shared_expert_intermediate_size);
     fp.write_usize(config.tp_rank);
     fp.write_usize(config.tp_world_size);
+    fp.write_usize(config.tp_kv_replicate);
+    fp.write_usize(config.ep_rank);
+    fp.write_usize(config.ep_world_size);
+    fp.write_usize(config.pp_rank);
+    fp.write_usize(config.pp_world_size);
+    fp.write_usize(config.pp_layer_offset);
+    fp.write_usize(config.hc_count);
+    fp.write_usize(config.hc_lowrank);
+    fp.write_usize(config.hc_mult);
     fp.write_str(&config.weight_prefix);
     fp.write(&[config.attn_gated as u8]);
     fp.write_usize(config.layer_types.len());
     for lt in &config.layer_types {
         fp.write_str(&format!("{lt:?}"));
+    }
+    match &config.quantization_config {
+        None => {
+            fp.write(&[0]);
+        }
+        Some(qc) => {
+            fp.write(&[1]);
+            fp.write_str(&qc.quant_method);
+            fp.write_str(&qc.quant_algo);
+            fp.write_str(&qc.format);
+            fp.write_usize(qc.ignore_modules.len());
+            for module in &qc.ignore_modules {
+                fp.write_str(module);
+            }
+            fp.write_usize(qc.config_groups.len());
+            for group in &qc.config_groups {
+                fp.write_str(&group.name);
+                fp.write_str(&format!("{:?}", group.weight_format));
+                fp.write_usize(group.group_size);
+                fp.write_usize(group.targets.len());
+                for target in &group.targets {
+                    fp.write_str(target);
+                }
+            }
+        }
     }
 }
 
@@ -384,10 +414,19 @@ pub fn compute_fingerprint(
 /// recomputes on any disagreement, so a drift between the two surfaces as a
 /// slow load, never as wrong numerics. Changing the transposed layout means
 /// changing both and bumping [`CACHE_FORMAT_VERSION`].
-pub fn transposed_lens(n: usize, k: usize) -> (usize, usize) {
+pub fn transposed_lens(n: usize, k: usize) -> Result<(usize, usize)> {
     const GROUP_SIZE: usize = 16;
-    let n_pad = n.div_ceil(64) * 64;
-    ((k / 2) * n_pad, (k / GROUP_SIZE) * n_pad)
+    let n_pad = n
+        .div_ceil(64)
+        .checked_mul(64)
+        .context("transposed_lens: padded N overflow")?;
+    let weight_len = (k / 2)
+        .checked_mul(n_pad)
+        .context("transposed_lens: packed weight length overflow")?;
+    let scale_len = (k / GROUP_SIZE)
+        .checked_mul(n_pad)
+        .context("transposed_lens: scale length overflow")?;
+    Ok((weight_len, scale_len))
 }
 
 // ─────────────────────────── index ───────────────────────────
@@ -546,16 +585,22 @@ impl TransformCache {
                 self.free_all(gpu, &out);
                 return None;
             };
-            match gpu
-                .alloc(want)
-                .and_then(|p| gpu.copy_h2d(src, p).map(|()| p))
-            {
-                Ok(p) => out.push(p),
+            let p = match gpu.alloc(want) {
+                Ok(p) => p,
                 Err(e) => {
-                    tracing::warn!("weight cache: H2D for slot {slot} failed ({e:#}); recomputing");
+                    tracing::warn!(
+                        "weight cache: alloc for slot {slot} failed ({e:#}); recomputing"
+                    );
                     self.free_all(gpu, &out);
                     return None;
                 }
+            };
+            // Track `p` before `copy_h2d` so any upload failure frees `p` too.
+            out.push(p);
+            if let Err(e) = gpu.copy_h2d(src, p) {
+                tracing::warn!("weight cache: H2D for slot {slot} failed ({e:#}); recomputing");
+                self.free_all(gpu, &out);
+                return None;
             }
         }
         self.stats.lock().hits += 1;
@@ -1320,22 +1365,182 @@ mod tests {
     #[test]
     fn transposed_lens_matches_transpose_for_gemm_layout() {
         // N already 64-aligned: n_pad == n, so packed is n*k/2 and scale n*k/16.
-        assert_eq!(transposed_lens(128, 5120), (128 * 2560, 128 * 320));
+        assert_eq!(transposed_lens(128, 5120).unwrap(), (128 * 2560, 128 * 320));
         // qwen3.8-27b attention O proj: N = hidden = 5120, K = heads*head_dim.
-        assert_eq!(transposed_lens(5120, 4096), (5120 * 2048, 5120 * 256));
+        assert_eq!(
+            transposed_lens(5120, 4096).unwrap(),
+            (5120 * 2048, 5120 * 256)
+        );
         // Odd N (248077-vocab lm_head class) pads up to the next multiple of 64.
-        let (w, s) = transposed_lens(100, 64);
+        let (w, s) = transposed_lens(100, 64).unwrap();
         assert_eq!(w, 32 * 128, "n_pad must be 128, not 100");
         assert_eq!(s, 4 * 128);
+        // Overflowing N or product must fail closed instead of wrapping to (0, 0).
+        assert!(transposed_lens(usize::MAX, 16).is_err());
+        assert!(transposed_lens(1 << 40, 1 << 30).is_err());
     }
 
     #[test]
     fn transposed_lens_padding_never_shrinks_the_buffer() {
         for n in [1usize, 63, 64, 65, 4096, 5120, 248077] {
-            let (w, s) = transposed_lens(n, 1024);
+            let (w, s) = transposed_lens(n, 1024).unwrap();
             assert!(w >= n * 512, "packed buffer must cover all {n} rows");
             assert!(s >= n * 64, "scale buffer must cover all {n} rows");
         }
+    }
+
+    #[test]
+    fn hash_model_config_distinguishes_architecture_sharding_and_quantization() {
+        let base = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        let digest = |cfg: &atlas_core::config::ModelConfig| {
+            let mut fp = Fingerprint::new();
+            hash_model_config(&mut fp, cfg);
+            fp.finish_hex()
+        };
+        let base_hex = digest(&base);
+
+        let mut diff_type = base.clone();
+        diff_type.model_type = "qwen3_6_moe".to_string();
+        assert_ne!(digest(&diff_type), base_hex);
+
+        let mut diff_kv_rep = base.clone();
+        diff_kv_rep.tp_kv_replicate = base.tp_kv_replicate + 2;
+        assert_ne!(digest(&diff_kv_rep), base_hex);
+
+        let mut diff_ep = base.clone();
+        diff_ep.ep_rank = 1;
+        diff_ep.ep_world_size = 2;
+        assert_ne!(digest(&diff_ep), base_hex);
+
+        let mut diff_pp = base.clone();
+        diff_pp.pp_rank = 1;
+        diff_pp.pp_world_size = 2;
+        diff_pp.pp_layer_offset = 16;
+        assert_ne!(digest(&diff_pp), base_hex);
+
+        let mut diff_hc = base.clone();
+        diff_hc.hc_count = 4;
+        diff_hc.hc_lowrank = 64;
+        assert_ne!(digest(&diff_hc), base_hex);
+
+        let mut diff_quant = base.clone();
+        diff_quant.quantization_config = Some(atlas_core::config::QuantizationConfig {
+            quant_method: "fp8".to_string(),
+            quant_algo: "FP8".to_string(),
+            format: String::new(),
+            ignore_modules: vec!["lm_head".to_string()],
+            config_groups: Vec::new(),
+        });
+        assert_ne!(digest(&diff_quant), base_hex);
+    }
+
+    #[test]
+    fn load_parts_frees_allocated_buffer_when_copy_h2d_fails() {
+        use spark_runtime::gpu::KernelHandle;
+        use std::sync::atomic::AtomicUsize;
+
+        struct FailSecondH2dGpu {
+            inner: MockGpuBackend,
+            h2d_calls: AtomicUsize,
+        }
+
+        impl GpuBackend for FailSecondH2dGpu {
+            fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> Result<()> {
+                self.inner.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+                if self.h2d_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    anyhow::bail!("injected copy_h2d failure on part 1");
+                }
+                self.inner.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+                self.inner.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+                self.inner.copy_d2d(src, dst, bytes)
+            }
+            fn launch(
+                &self,
+                kernel: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared: u32,
+                stream: u64,
+                params: &mut [*mut std::ffi::c_void],
+            ) -> Result<()> {
+                self.inner
+                    .launch(kernel, grid, block, shared, stream, params)
+            }
+            fn synchronize(&self, stream: u64) -> Result<()> {
+                self.inner.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                self.inner.default_stream()
+            }
+            fn kernel(&self, module: &str, name: &str) -> Result<KernelHandle> {
+                self.inner.kernel(module, name)
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+                self.inner.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.inner.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> Result<usize> {
+                self.inner.total_memory()
+            }
+            fn free_memory(&self) -> Result<usize> {
+                self.inner.free_memory()
+            }
+        }
+
+        let root = tempdir("load-parts-leak");
+        let fp = "deadbeef00000000deadbeef00000099";
+        let dir = root.join(fp);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(BLOB_FILE), vec![0x55u8; 128]).unwrap();
+        let index = CacheIndex {
+            format_version: CACHE_FORMAT_VERSION,
+            fingerprint: fp.to_string(),
+            blob_len: 128,
+            entries: vec![IndexEntry {
+                slot: "two.parts".to_string(),
+                parts: vec![
+                    Part { offset: 0, len: 64 },
+                    Part {
+                        offset: 64,
+                        len: 64,
+                    },
+                ],
+            }],
+        };
+        write_index(&dir, &index).unwrap();
+
+        let cache = open(root.clone(), fp.to_string(), false).unwrap();
+        let gpu = FailSecondH2dGpu {
+            inner: MockGpuBackend::new(),
+            h2d_calls: AtomicUsize::new(0),
+        };
+        assert!(cache.load_parts("two.parts", &gpu, &[64, 64]).is_none());
+        assert_eq!(
+            gpu.inner.alloc_count(),
+            0,
+            "failed copy_h2d must free both earlier parts and the failing part"
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

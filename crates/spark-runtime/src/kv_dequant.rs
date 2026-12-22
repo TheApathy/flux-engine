@@ -93,7 +93,7 @@ pub fn e4m3_lut() -> &'static [f32; 256] {
 
 /// Dequant FP8 (E4M3) bytes to BF16, applying a per-tensor scale.
 pub fn dequant_fp8_to_bf16(fp8_bytes: &[u8], scale: f32, out: &mut [bf16]) {
-    debug_assert_eq!(fp8_bytes.len(), out.len());
+    assert_eq!(fp8_bytes.len(), out.len());
     let lut = e4m3_lut();
     for (i, b) in fp8_bytes.iter().enumerate() {
         out[i] = bf16::from_f32(lut[*b as usize] * scale);
@@ -113,15 +113,31 @@ pub fn dequant_4bit_block_to_bf16(
     lut: &[f32; 16],
     out: &mut [bf16],
 ) {
-    debug_assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
-    debug_assert!(hd.is_multiple_of(2));
-    debug_assert_eq!(out.len(), bs * nkv * hd);
+    assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
+    assert!(hd.is_multiple_of(2));
+    let expected_out = bs
+        .checked_mul(nkv)
+        .and_then(|n| n.checked_mul(hd))
+        .expect("dequant_4bit_block_to_bf16 output size overflow");
+    assert_eq!(out.len(), expected_out);
     let head_data_bytes = hd / 2;
     let head_scale_bytes = hd / NVFP4_GROUP_SIZE;
-    let token_data_stride = nkv * head_data_bytes;
-    let token_scale_stride = nkv * head_scale_bytes;
-    let data_section_bytes = bs * token_data_stride;
-    debug_assert!(raw.len() >= data_section_bytes + bs * token_scale_stride);
+    let token_data_stride = nkv
+        .checked_mul(head_data_bytes)
+        .expect("dequant_4bit_block_to_bf16 data stride overflow");
+    let token_scale_stride = nkv
+        .checked_mul(head_scale_bytes)
+        .expect("dequant_4bit_block_to_bf16 scale stride overflow");
+    let data_section_bytes = bs
+        .checked_mul(token_data_stride)
+        .expect("dequant_4bit_block_to_bf16 data section overflow");
+    let scale_section_bytes = bs
+        .checked_mul(token_scale_stride)
+        .expect("dequant_4bit_block_to_bf16 scale section overflow");
+    let required_raw = data_section_bytes
+        .checked_add(scale_section_bytes)
+        .expect("dequant_4bit_block_to_bf16 raw size overflow");
+    assert!(raw.len() >= required_raw);
     let (data, scales) = raw.split_at(data_section_bytes);
     let e4m3 = e4m3_lut();
     for tok in 0..bs {
@@ -167,15 +183,33 @@ pub fn dequant_turbo3_block_to_bf16(
     hd: usize,
     out: &mut [bf16],
 ) {
-    debug_assert!(hd.is_multiple_of(8));
-    debug_assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
-    debug_assert_eq!(out.len(), bs * nkv * hd);
-    let head_data_bytes = hd * 3 / 8;
+    assert!(hd.is_multiple_of(8));
+    assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
+    let expected_out = bs
+        .checked_mul(nkv)
+        .and_then(|n| n.checked_mul(hd))
+        .expect("dequant_turbo3_block_to_bf16 output size overflow");
+    assert_eq!(out.len(), expected_out);
+    let head_data_bytes = (hd / 8)
+        .checked_mul(3)
+        .expect("dequant_turbo3_block_to_bf16 head data overflow");
     let head_scale_bytes = hd / NVFP4_GROUP_SIZE;
-    let token_data_stride = nkv * head_data_bytes;
-    let token_scale_stride = nkv * head_scale_bytes;
-    let data_section_bytes = bs * token_data_stride;
-    debug_assert!(raw.len() >= data_section_bytes + bs * token_scale_stride);
+    let token_data_stride = nkv
+        .checked_mul(head_data_bytes)
+        .expect("dequant_turbo3_block_to_bf16 data stride overflow");
+    let token_scale_stride = nkv
+        .checked_mul(head_scale_bytes)
+        .expect("dequant_turbo3_block_to_bf16 scale stride overflow");
+    let data_section_bytes = bs
+        .checked_mul(token_data_stride)
+        .expect("dequant_turbo3_block_to_bf16 data section overflow");
+    let scale_section_bytes = bs
+        .checked_mul(token_scale_stride)
+        .expect("dequant_turbo3_block_to_bf16 scale section overflow");
+    let required_raw = data_section_bytes
+        .checked_add(scale_section_bytes)
+        .expect("dequant_turbo3_block_to_bf16 raw size overflow");
+    assert!(raw.len() >= required_raw);
     let (data, scales) = raw.split_at(data_section_bytes);
     let e4m3 = e4m3_lut();
     for tok in 0..bs {
@@ -338,14 +372,30 @@ pub fn dequant_turbo2_block_to_bf16(
     hd: usize,
     out: &mut [bf16],
 ) {
-    debug_assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
-    debug_assert_eq!(out.len(), bs * nkv * hd);
+    assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
+    let expected_out = bs
+        .checked_mul(nkv)
+        .and_then(|n| n.checked_mul(hd))
+        .expect("dequant_turbo2_block_to_bf16 output size overflow");
+    assert_eq!(out.len(), expected_out);
     let head_data_bytes = hd / 4;
     let head_scale_bytes = hd / NVFP4_GROUP_SIZE;
-    let token_data_stride = nkv * head_data_bytes;
-    let token_scale_stride = nkv * head_scale_bytes;
-    let data_section_bytes = bs * token_data_stride;
-    debug_assert!(raw.len() >= data_section_bytes + bs * token_scale_stride);
+    let token_data_stride = nkv
+        .checked_mul(head_data_bytes)
+        .expect("dequant_turbo2_block_to_bf16 data stride overflow");
+    let token_scale_stride = nkv
+        .checked_mul(head_scale_bytes)
+        .expect("dequant_turbo2_block_to_bf16 scale stride overflow");
+    let data_section_bytes = bs
+        .checked_mul(token_data_stride)
+        .expect("dequant_turbo2_block_to_bf16 data section overflow");
+    let scale_section_bytes = bs
+        .checked_mul(token_scale_stride)
+        .expect("dequant_turbo2_block_to_bf16 scale section overflow");
+    let required_raw = data_section_bytes
+        .checked_add(scale_section_bytes)
+        .expect("dequant_turbo2_block_to_bf16 raw size overflow");
+    assert!(raw.len() >= required_raw);
     let (data, scales) = raw.split_at(data_section_bytes);
     let e4m3 = e4m3_lut();
     let lut_f16: [f32; 4] = TURBO2_LUT.map(|v| half::f16::from_f32(v).to_f32());
@@ -393,9 +443,15 @@ pub fn paged_decode_attn_turbo2_cpu_ref(
     data_section_bytes: usize,
     out: &mut [bf16],
 ) {
+    assert!(num_kv_heads > 0, "num_kv_heads must be non-zero");
+    assert!(block_size > 0, "block_size must be non-zero");
     assert!(head_dim.is_multiple_of(NVFP4_GROUP_SIZE));
     assert!(num_q_heads.is_multiple_of(num_kv_heads));
-    assert_eq!(out.len(), num_seqs * num_q_heads * head_dim);
+    let expected_out = num_seqs
+        .checked_mul(num_q_heads)
+        .and_then(|n| n.checked_mul(head_dim))
+        .expect("paged_decode_attn_turbo2_cpu_ref output size overflow");
+    assert_eq!(out.len(), expected_out);
 
     let gqa_ratio = num_q_heads / num_kv_heads;
     let head_data_bytes = head_dim / 4;
@@ -508,14 +564,32 @@ pub fn dequant_turbo8_block_to_bf16(
     hd: usize,
     out: &mut [bf16],
 ) {
-    debug_assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
-    debug_assert_eq!(out.len(), bs * nkv * hd);
+    assert!(hd.is_multiple_of(NVFP4_GROUP_SIZE));
+    let expected_out = bs
+        .checked_mul(nkv)
+        .and_then(|n| n.checked_mul(hd))
+        .expect("dequant_turbo8_block_to_bf16 output size overflow");
+    assert_eq!(out.len(), expected_out);
     let head_data_bytes = hd;
-    let head_scale_bytes = (hd / NVFP4_GROUP_SIZE) * 2; // BF16 scales: 2 bytes per group
-    let token_data_stride = nkv * head_data_bytes;
-    let token_scale_stride = nkv * head_scale_bytes;
-    let data_section_bytes = bs * token_data_stride;
-    debug_assert!(raw.len() >= data_section_bytes + bs * token_scale_stride);
+    let head_scale_bytes = (hd / NVFP4_GROUP_SIZE)
+        .checked_mul(2)
+        .expect("dequant_turbo8_block_to_bf16 scale stride overflow"); // BF16 scales: 2 bytes per group
+    let token_data_stride = nkv
+        .checked_mul(head_data_bytes)
+        .expect("dequant_turbo8_block_to_bf16 data stride overflow");
+    let token_scale_stride = nkv
+        .checked_mul(head_scale_bytes)
+        .expect("dequant_turbo8_block_to_bf16 scale stride overflow");
+    let data_section_bytes = bs
+        .checked_mul(token_data_stride)
+        .expect("dequant_turbo8_block_to_bf16 data section overflow");
+    let scale_section_bytes = bs
+        .checked_mul(token_scale_stride)
+        .expect("dequant_turbo8_block_to_bf16 scale section overflow");
+    let required_raw = data_section_bytes
+        .checked_add(scale_section_bytes)
+        .expect("dequant_turbo8_block_to_bf16 raw size overflow");
+    assert!(raw.len() >= required_raw);
     let (data, scales) = raw.split_at(data_section_bytes);
     let e4m3 = e4m3_lut();
     for tok in 0..bs {
@@ -858,5 +932,61 @@ mod tests {
         let mut raw = vec![0u8; 4 + 1];
         quantize_turbo2_block_from_bf16(&src, 1, 1, 16, &mut raw);
         assert_eq!(raw[4], 0x00, "NaN input must not produce scale 448.0");
+    }
+
+    #[test]
+    #[should_panic(expected = "num_kv_heads must be non-zero")]
+    fn paged_decode_attn_turbo2_rejects_zero_kv_heads_before_gqa_div() {
+        let mut out = [];
+        paged_decode_attn_turbo2_cpu_ref(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            0,
+            0,
+            0,
+            16,
+            4,
+            1.0,
+            0,
+            0,
+            0,
+            &mut out,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "block_size must be non-zero")]
+    fn paged_decode_attn_turbo2_rejects_zero_block_size() {
+        let mut out = [];
+        paged_decode_attn_turbo2_cpu_ref(
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            0,
+            0,
+            1,
+            1,
+            16,
+            0,
+            1.0,
+            0,
+            0,
+            0,
+            &mut out,
+        );
+    }
+
+    #[test]
+    #[should_panic]
+    fn dequant_4bit_enforces_group_alignment_at_runtime() {
+        let raw = vec![0u8; 32];
+        let mut out = vec![bf16::ZERO; 10];
+        dequant_4bit_block_to_bf16(&raw, 1, 1, 10, &NVFP4_E2M1_LUT, &mut out);
     }
 }

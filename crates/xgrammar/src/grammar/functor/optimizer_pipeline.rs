@@ -38,10 +38,30 @@ impl RepetitionNormalizer {
     }
 }
 
+/// Error returned when grammar optimization cannot build valid per-rule FSMs.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct OptimizeError(pub String);
+
 /// Full optimization pipeline. Port of `GrammarOptimizer`.
 pub struct GrammarOptimizer;
 
 impl GrammarOptimizer {
+    /// Apply byte fusion, inlining, dead-code elimination, lookahead
+    /// analysis, allow-empty analysis, repetition normalization and FSM
+    /// construction, returning `Err` if any rule's FSM cannot be built.
+    pub fn try_apply(grammar: GrammarData) -> Result<GrammarData, OptimizeError> {
+        let mut result = ByteStringFuser::apply(grammar);
+        result = RuleInliner::apply(result);
+        result = DeadCodeEliminator::apply(result);
+        result = LookaheadAssertionAnalyzer::apply(result);
+        result.allow_empty_rule_ids = AllowEmptyRuleAnalyzer::apply(&result);
+        RepetitionNormalizer::apply(&mut result);
+        GrammarFsmBuilder::try_apply(&mut result).map_err(OptimizeError)?;
+        result.optimized = true;
+        Ok(result)
+    }
+
     /// Apply byte fusion, inlining, dead-code elimination, lookahead
     /// analysis, allow-empty analysis, repetition normalization and FSM
     /// construction. Always returns a new (optimized) grammar.

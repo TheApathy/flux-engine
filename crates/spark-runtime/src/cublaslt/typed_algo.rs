@@ -164,6 +164,9 @@ fn heuristic_at(
     no_split_k: bool,
     ref_m: u32,
 ) -> Result<HeurResult> {
+    if ref_m == 0 || n == 0 || k == 0 || lda < k || ldc < n {
+        bail!("cuBLASLt pinned algo: invalid shape ref_m={ref_m} n={n} k={k} lda={lda} ldc={ldc}");
+    }
     let ctx = ctx()?;
     let mut result = HeurResult::ZERO;
     let mut returned: i32 = 0;
@@ -244,8 +247,13 @@ fn heuristic_at(
             "AlgoGetHeuristic",
         )?;
     }
-    if returned < 1 {
-        bail!("cuBLASLt pinned algo: no algorithm for n {n} k {k} at M {ref_m}");
+    if returned < 1 || !result.is_valid(ctx.ws_size) {
+        bail!(
+            "cuBLASLt pinned algo: no valid algorithm for n {n} k {k} at M {ref_m} (returned={returned}, state={}, ws={}/{})",
+            result.state,
+            result.workspace_size,
+            ctx.ws_size
+        );
     }
     Ok(result)
 }

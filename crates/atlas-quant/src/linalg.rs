@@ -183,7 +183,7 @@ pub(crate) fn cholesky_f64(a: &[f64], n: usize) -> Result<Vec<f64>, LinalgError>
     let mut l = vec![0.0_f64; nn];
     for i in 0..n {
         for j in 0..=i {
-            let mut sum = 0.5 * (a[i * n + j] + a[j * n + i]);
+            let mut sum = 0.5 * a[i * n + j] + 0.5 * a[j * n + i];
             for p in 0..j {
                 sum -= l[i * n + p] * l[j * n + p];
             }
@@ -229,16 +229,24 @@ pub(crate) fn cholesky_solve_right(l: &[f64], b: &[f64], rows: usize, cols: usiz
 pub(crate) fn jacobi_sym_eigen(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64>), LinalgError> {
     let nn = check_rect_f64(a, n, n, "jacobi_sym_eigen")?;
     let mut m = vec![0.0_f64; nn];
-    let mut scale_sq = 0.0_f64;
+    let mut max_abs = 0.0_f64;
     for i in 0..n {
         for j in 0..n {
-            let v = 0.5 * (a[i * n + j] + a[j * n + i]);
+            let v = 0.5 * a[i * n + j] + 0.5 * a[j * n + i];
             m[i * n + j] = v;
-            scale_sq += v * v;
+            max_abs = max_abs.max(v.abs());
         }
     }
     let mut v = vec![0.0_f64; nn];
     (0..n).for_each(|i| v[i * n + i] = 1.0);
+    if max_abs == 0.0 {
+        return Ok((vec![0.0_f64; n], v));
+    }
+    let mut scale_sq = 0.0_f64;
+    for slot in &mut m {
+        *slot /= max_abs;
+        scale_sq += (*slot) * (*slot);
+    }
     let skip_tol = 1e-16 * scale_sq.sqrt().max(1e-30);
     let stop_tol = 1e-28 * scale_sq.max(1e-60);
     for _ in 0..64 {
@@ -257,8 +265,8 @@ pub(crate) fn jacobi_sym_eigen(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64
                 }
                 let (app, aqq) = (m[p * n + p], m[q * n + q]);
                 let tau = (aqq - app) / (2.0 * apq);
-                let t = tau.signum() / (tau.abs() + (1.0 + tau * tau).sqrt());
-                let c = 1.0 / (1.0 + t * t).sqrt();
+                let t = tau.signum() / (tau.abs() + tau.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
                 let s = t * c;
                 m[p * n + p] = app - t * apq;
                 m[q * n + q] = aqq + t * apq;
@@ -277,7 +285,7 @@ pub(crate) fn jacobi_sym_eigen(a: &[f64], n: usize) -> Result<(Vec<f64>, Vec<f64
             }
         }
     }
-    let mut pairs: Vec<(f64, usize)> = (0..n).map(|i| (m[i * n + i], i)).collect();
+    let mut pairs: Vec<(f64, usize)> = (0..n).map(|i| (m[i * n + i] * max_abs, i)).collect();
     pairs.sort_by(|a, b| b.0.total_cmp(&a.0));
     let evals = pairs.iter().map(|&(val, _)| val).collect();
     let mut evecs = vec![0.0_f64; nn];
@@ -489,5 +497,25 @@ mod tests {
         assert_eq!(f32_to_f16_bits(f32::from_bits(0x3300_0000)), 0x0000);
         assert!((1.0e-5_f32 - f16_bits_to_f32(f32_to_f16_bits(1.0e-5_f32))).abs() < 1e-7);
         assert!(jacobi_sym_eigen(&[1.0, f64::NAN, f64::NAN, 1.0], 2).is_err());
+    }
+
+    #[test]
+    fn jacobi_and_cholesky_handle_extreme_scales_without_overflow() {
+        // Indefinite large off-diagonal matrix must not bypass PSD validation.
+        let indef = [0.0, 1e200, 1e200, 0.0];
+        let (evals, _) = jacobi_sym_eigen(&indef, 2).expect("jacobi");
+        assert!((evals[0] - 1e200).abs() <= 1e188, "evals={evals:?}");
+        assert!((evals[1] + 1e200).abs() <= 1e188, "evals={evals:?}");
+        assert!(matches!(
+            validate_sym_psd(&indef, 2, "test"),
+            Err(LinalgError::NotPositiveDefinite { .. })
+        ));
+
+        // Large SPD scalar must not overflow in 0.5 * (a + a).
+        let spd = [1e308];
+        let l = cholesky_f64(&spd, 1).expect("spd 1e308");
+        assert!((l[0] - 1e154).abs() <= 1e142, "l={l:?}");
+        let (e1, _) = jacobi_sym_eigen(&spd, 1).expect("jacobi 1e308");
+        assert!(e1[0].is_finite() && (e1[0] - 1e308).abs() <= 1e296);
     }
 }

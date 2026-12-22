@@ -66,7 +66,7 @@ local _flux_selected_mode _flux_explicit_env_file
 local _flux_print_env _flux_print_argv _flux_list_modes _flux_quiet
 local -a _flux_exec_cmd=()
 local _flux_recipe_file _flux_argv_file _flux_canonical_mode
-local _k _v _line _trimmed _var_name _var_val _override_key _suffix _flux_peer _models_root
+local _k _v _entry _target _line _out _rest _trimmed _var_name _var_val _override_key _suffix _flux_peer _models_root
 
 _flux_script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _flux_repo_root="$(cd "${_flux_script_dir}/.." && pwd)"
@@ -258,17 +258,24 @@ elif [[ -n "${_flux_selected_mode}" ]]; then
     esac
 fi
 
-# Snapshot caller-supplied FLUX_* variables so explicit user overrides win over recipe defaults
+# Snapshot caller-supplied FLUX_* and ATLAS_* variables so explicit user overrides
+# win over recipe defaults and caller ATLAS_* retains precedence over FLUX_*
+# (matching crates/spark-server/src/main.rs).
 declare -A _flux_caller_overrides=()
+declare -A _flux_caller_atlas_overrides=()
 _flux_caller_set_transpose_cap=""
 if [[ -n "${ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB+x}" || -n "${FLUX_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB+x}" ]]; then
     _flux_caller_set_transpose_cap=1
 fi
-while IFS='=' read -r _k _v; do
+while IFS= read -r -d '' _entry; do
+    _k="${_entry%%=*}"
+    _v="${_entry#*=}"
     if [[ "${_k}" == FLUX_* && "${_k}" != "FLUX_MODE" ]]; then
         _flux_caller_overrides["${_k}"]="${_v}"
+    elif [[ "${_k}" == ATLAS_* ]]; then
+        _flux_caller_atlas_overrides["${_k}"]="${_v}"
     fi
-done < <(env)
+done < <(env -0)
 
 # Load the selected recipe file (if specified)
 if [[ -n "${_flux_recipe_file}" ]]; then
@@ -325,9 +332,12 @@ if [[ "${FLUX_CONCURRENCY:-1}" != "1" ]]; then
     fi
 fi
 
-# Re-apply caller-supplied FLUX_* overrides so user overrides take highest precedence
+# Re-apply caller-supplied FLUX_* and ATLAS_* overrides so user overrides take highest precedence
 for _override_key in "${!_flux_caller_overrides[@]}"; do
     export "${_override_key}=${_flux_caller_overrides[${_override_key}]}"
+done
+for _override_key in "${!_flux_caller_atlas_overrides[@]}"; do
+    export "${_override_key}=${_flux_caller_atlas_overrides[${_override_key}]}"
 done
 if [[ -z "${_flux_caller_set_transpose_cap}" && ( "${ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNERS:-}" == "0" || "${FLUX_QWEN4_BOUNDED_TRANSPOSE_OWNERS:-}" == "0" ) ]]; then
     unset ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNER_CAP_MIB
@@ -344,7 +354,7 @@ fi
 # intentionally leaves FLUX_DISABLE_SPECULATION translatable to ATLAS_DISABLE_SPECULATION).
 _flux_is_meta_key() {
     case "$1" in
-        FLUX_MODE|FLUX_QUIET|FLUX_MODELS_ROOT|FLUX_ATLAS_ROOT|FLUX_ACTIVE_ARGV_FILE|FLUX_PORT|FLUX_HOST|FLUX_MAX_SEQ_LEN|FLUX_MAX_PREFILL_TOKENS|FLUX_GPU_MEMORY_UTILIZATION|FLUX_KV_CACHE_DTYPE|FLUX_KV_POOL_TOKENS|FLUX_SPEC_MODE|FLUX_DRAFT_MODEL|FLUX_MTP_PATH|FLUX_MTP_VOCAB|FLUX_GAMMA|FLUX_DRAFTER_PATH|FLUX_THINKING|FLUX_THINKING_BUDGET|FLUX_RECIPE|FLUX_RECIPE_FILE|FLUX_EXTRA_ARGS|FLUX_BIN|FLUX_DRY_RUN|FLUX_CONCURRENCY|FLUX_TOPOLOGY|FLUX_TARGET|FLUX_MODEL|FLUX_MODEL_ID|FLUX_MODEL_NAME|FLUX_OPT_OUT|FLUX_LOAD_DEBUG|FLUX_LOAD_DEBUG_FILE|FLUX_DEBUG|FLUX_DEBUG_FILE|FLUX_DEBUG_MAX_MB|FLUX_DEBUG_FILTER|FLUX_CLUSTER_WORLD_SIZE|FLUX_TENSOR_PARALLEL_SIZE|FLUX_EXPERT_PARALLEL_SIZE|FLUX_PIPELINE_PARALLEL_SIZE|FLUX_TP_SIZE|FLUX_EP_SIZE|FLUX_PP_SIZE|FLUX_WORLD_SIZE|FLUX_NODE_RANK|FLUX_MASTER_ADDR|FLUX_MASTER_PORT|FLUX_CPU_AFFINITY)
+        FLUX_MODE|FLUX_QUIET|FLUX_MODELS_ROOT|FLUX_ATLAS_ROOT|FLUX_ACTIVE_ARGV_FILE|FLUX_PORT|FLUX_HOST|FLUX_MAX_SEQ_LEN|FLUX_MAX_PREFILL_TOKENS|FLUX_GPU_MEMORY_UTILIZATION|FLUX_KV_CACHE_DTYPE|FLUX_KV_POOL_TOKENS|FLUX_SPEC_MODE|FLUX_DRAFT_MODEL|FLUX_MTP_PATH|FLUX_MTP_VOCAB|FLUX_GAMMA|FLUX_DRAFTER_PATH|FLUX_THINKING|FLUX_THINKING_BUDGET|FLUX_RECIPE|FLUX_RECIPE_FILE|FLUX_EXTRA_ARGS|FLUX_BIN|FLUX_DRY_RUN|FLUX_CONCURRENCY|FLUX_TOPOLOGY|FLUX_TARGET|FLUX_MODEL|FLUX_MODEL_ID|FLUX_MODEL_NAME|FLUX_OPT_OUT|FLUX_LOAD_DEBUG|FLUX_LOAD_DEBUG_FILE|FLUX_DEBUG|FLUX_DEBUG_FILE|FLUX_DEBUG_MAX_MB|FLUX_DEBUG_FILTER|FLUX_CLUSTER_WORLD_SIZE|FLUX_TENSOR_PARALLEL_SIZE|FLUX_EXPERT_PARALLEL_SIZE|FLUX_PIPELINE_PARALLEL_SIZE|FLUX_TP_SIZE|FLUX_EP_SIZE|FLUX_PP_SIZE|FLUX_WORLD_SIZE|FLUX_NODE_RANK|FLUX_MASTER_ADDR|FLUX_MASTER_PORT|FLUX_CPU_AFFINITY|FLUX_ROPE_YARN_FACTOR|FLUX_ROPE_THETA|FLUX_ARCH_TARGET|FLUX_ENGINE_VERSION|FLUX_PRIVACY_FIRST)
             return 0
             ;;
         *)
@@ -353,33 +363,48 @@ _flux_is_meta_key() {
     esac
 }
 
-# Translate every FLUX_<SUFFIX> -> ATLAS_<SUFFIX> (including shorthand aliases)
-while IFS='=' read -r _k _v; do
+# Translate every FLUX_<SUFFIX> -> ATLAS_<TARGET> (including shorthand aliases)
+# without exporting phantom alias names or clobbering caller-set ATLAS_* values.
+while IFS= read -r -d '' _entry; do
+    _k="${_entry%%=*}"
+    _v="${_entry#*=}"
     if [[ "${_k}" == FLUX_* ]] && ! _flux_is_meta_key "${_k}"; then
         _suffix="${_k#FLUX_}"
-        # Handle convenient shorthand aliases
+        [[ -z "${_suffix}" ]] && continue
+        # Handle convenient shorthand aliases without exporting dead ATLAS_<shorthand>
         case "${_suffix}" in
             QWEN4_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB)
-                export "ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB=${_v}"
+                _target="ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB"
                 ;;
             PREFILL_WIDE)
-                export "ATLAS_QWEN4_PREFILL_WIDE=${_v}"
+                _target="ATLAS_QWEN4_PREFILL_WIDE"
+                ;;
+            *)
+                _target="ATLAS_${_suffix}"
                 ;;
         esac
-        export "ATLAS_${_suffix}=${_v}"
+        if [[ -n "${_flux_caller_atlas_overrides[${_target}]+x}" ]]; then
+            continue
+        fi
+        if [[ -n "${_flux_caller_overrides[${_k}]+x}" || -z "${!_target+x}" ]]; then
+            export "${_target}=${_v}"
+        fi
     fi
-done < <(env)
+done < <(env -0)
 
 # Also mirror active ATLAS_<SUFFIX> -> FLUX_<SUFFIX> if not already set so inspection tools see both
-while IFS='=' read -r _k _v; do
+while IFS= read -r -d '' _entry; do
+    _k="${_entry%%=*}"
+    _v="${_entry#*=}"
     if [[ "${_k}" == ATLAS_* ]]; then
         _suffix="${_k#ATLAS_}"
+        [[ -z "${_suffix}" ]] && continue
         _flux_peer="FLUX_${_suffix}"
         if [[ -z "${!_flux_peer+x}" ]]; then
             export "${_flux_peer}=${_v}"
         fi
     fi
-done < <(env)
+done < <(env -0)
 
 if [[ "${_flux_quiet}" -ne 1 && "${_flux_print_env}" -eq 0 && "${_flux_print_argv}" -eq 0 ]]; then
     if [[ -n "${_flux_canonical_mode}" ]]; then
@@ -391,7 +416,15 @@ fi
 
 if [[ "${_flux_print_argv}" -eq 1 ]]; then
     _models_root="${FLUX_MODELS_ROOT:-${MODELS_ROOT:-<MODELS_ROOT>}}"
-    sed "s|<MODELS_ROOT>|${_models_root}|g" "${_flux_argv_file}"
+    while IFS= read -r _line || [[ -n "${_line}" ]]; do
+        _rest="${_line}"
+        _out=""
+        while [[ "${_rest}" == *"<MODELS_ROOT>"* ]]; do
+            _out+="${_rest%%<MODELS_ROOT>*}${_models_root}"
+            _rest="${_rest#*<MODELS_ROOT>}"
+        done
+        printf '%s\n' "${_out}${_rest}"
+    done < "${_flux_argv_file}"
     return 0
 fi
 

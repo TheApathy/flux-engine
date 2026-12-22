@@ -25,7 +25,7 @@ impl FsmWithStartEnd {
         let n = now_fsm.num_states();
 
         // precursors[t] = list of ((min,max), source)
-        let mut precursors: Vec<Vec<((i16, i16), usize)>> = vec![Vec::new(); n];
+        let mut precursors: Vec<Vec<((i16, i32), usize)>> = vec![Vec::new(); n];
         for i in 0..n {
             for edge in now_fsm.fsm().edges(i) {
                 precursors[edge.target as usize].push(((edge.min, edge.max), i));
@@ -54,7 +54,7 @@ impl FsmWithStartEnd {
 
         while let Some(current) = working.pop() {
             // possible_transitions[(min,max)] = set of precursor states
-            let mut possible: AHashMap<(i16, i16), AHashSet<i32>> = AHashMap::new();
+            let mut possible: AHashMap<(i16, i32), AHashSet<i32>> = AHashMap::new();
             for &state in &current {
                 for &(label, src) in &precursors[state as usize] {
                     possible.entry(label).or_default().insert(src as i32);
@@ -132,7 +132,7 @@ impl FsmWithStartEnd {
             let mut char_set = [false; 256];
             for edge in result.fsm().edges(i) {
                 if edge.is_char_range() {
-                    for c in edge.min..=edge.max {
+                    for c in i32::from(edge.min)..=edge.max {
                         char_set[c as usize] = true;
                     }
                 }
@@ -191,11 +191,11 @@ impl FsmWithStartEnd {
                     if !le.is_char_range() || !re.is_char_range() {
                         continue;
                     }
-                    if le.min > re.max || re.min > le.max {
+                    if i32::from(le.min) > re.max || i32::from(re.min) > le.max {
                         continue;
                     }
                     let min_v = le.min.max(re.min);
-                    let max_v = le.max.min(re.max);
+                    let max_v = le.max.min(re.max) as i16;
                     let key = (le.target as usize, re.target as usize);
                     let target = match state_map.get(&key) {
                         Some(&t) => t,

@@ -52,9 +52,9 @@ pub fn next_state(edges: &[Vec<FsmEdge>], from: usize, value: i32, edge_type: i1
 pub fn edge_matches(edge: &FsmEdge, value: i32, etype: i16) -> bool {
     match etype {
         edge_type::CHAR_RANGE => {
-            edge.is_char_range() && (edge.min as i32) <= value && (edge.max as i32) >= value
+            edge.is_char_range() && i32::from(edge.min) <= value && edge.max >= value
         }
-        edge_type::RULE_REF => edge.is_rule_ref() && edge.max as i32 == value,
+        edge_type::RULE_REF => edge.is_rule_ref() && edge.max == value,
         edge_type::EOS => edge.is_eos(),
         edge_type::REPEAT_REF => edge.is_repeat_ref(),
         _ => false,
@@ -131,7 +131,7 @@ mod tests {
 
     #[test]
     fn next_state_char_range() {
-        let edges = vec![vec![FsmEdge::new(b'a' as i16, b'c' as i16, 1)]];
+        let edges = vec![vec![FsmEdge::new(b'a' as i16, b'c' as i32, 1)]];
         assert_eq!(next_state(&edges, 0, b'b' as i32, edge_type::CHAR_RANGE), 1);
         assert_eq!(
             next_state(&edges, 0, b'd' as i32, edge_type::CHAR_RANGE),
@@ -141,7 +141,7 @@ mod tests {
 
     #[test]
     fn advance_with_precomputed_closure() {
-        let edges = vec![vec![FsmEdge::new(b'a' as i16, b'a' as i16, 1)], vec![]];
+        let edges = vec![vec![FsmEdge::new(b'a' as i16, b'a' as i32, 1)], vec![]];
         let from: AHashSet<i32> = AHashSet::from_iter([0]);
         let mut result = AHashSet::new();
         advance(
@@ -157,7 +157,7 @@ mod tests {
 
     #[test]
     fn advance_empty_when_no_match() {
-        let edges = vec![vec![FsmEdge::new(b'a' as i16, b'a' as i16, 1)], vec![]];
+        let edges = vec![vec![FsmEdge::new(b'a' as i16, b'a' as i32, 1)], vec![]];
         let from: AHashSet<i32> = AHashSet::from_iter([0]);
         let mut result = AHashSet::new();
         advance(

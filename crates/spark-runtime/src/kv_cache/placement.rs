@@ -88,9 +88,15 @@ impl KvPlacement {
             .collect();
         order.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
         let mut left = capacity;
+        let mut seen = BTreeSet::new();
         let mut carveout = BTreeSet::new();
         for &&(buffer, bytes) in &order {
-            let need = CarveoutArena::footprint(bytes);
+            if !seen.insert(buffer) {
+                continue;
+            }
+            let Some(need) = CarveoutArena::checked_footprint(bytes) else {
+                continue;
+            };
             if need <= left {
                 left -= need;
                 carveout.insert(buffer);
@@ -117,11 +123,16 @@ impl KvPlacement {
     /// Bytes of `buffers` this placement keeps out of system memory.
     #[must_use]
     pub fn carved_bytes(&self, buffers: &[(KvBuffer, usize)]) -> usize {
-        buffers
-            .iter()
-            .filter(|(buffer, _)| self.contains(*buffer))
-            .map(|(_, bytes)| bytes)
-            .sum()
+        let mut per_key = std::collections::BTreeMap::<KvBuffer, usize>::new();
+        for &(buffer, bytes) in buffers {
+            if self.contains(buffer) {
+                per_key
+                    .entry(buffer)
+                    .and_modify(|max_bytes| *max_bytes = (*max_bytes).max(bytes))
+                    .or_insert(bytes);
+            }
+        }
+        per_key.into_values().fold(0usize, usize::saturating_add)
     }
 
     pub(super) fn alloc(
@@ -158,16 +169,21 @@ impl PagedKvCache {
         k_slots: usize,
         v_aliases_k: bool,
     ) -> Vec<(KvBuffer, usize)> {
-        let mut out = Vec::with_capacity(config.num_layers * if v_aliases_k { 1 } else { 2 });
+        let mut out =
+            Vec::with_capacity(
+                config
+                    .num_layers
+                    .saturating_mul(if v_aliases_k { 1 } else { 2 }),
+            );
         for layer in 0..config.num_layers {
             out.push((
                 KvBuffer::K(layer),
-                k_slots * config.k_block_bytes_for_layer(layer),
+                k_slots.saturating_mul(config.k_block_bytes_for_layer(layer)),
             ));
             if !v_aliases_k {
                 out.push((
                     KvBuffer::V(layer),
-                    num_blocks * config.v_block_bytes_for_layer(layer),
+                    num_blocks.saturating_mul(config.v_block_bytes_for_layer(layer)),
                 ));
             }
         }

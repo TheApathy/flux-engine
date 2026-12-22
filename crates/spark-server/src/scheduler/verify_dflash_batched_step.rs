@@ -548,6 +548,7 @@ fn finalize_flat_dflash_verify_commit(
     let bonus = a.last_token;
     if let Err(e) = save_hidden_for_active_proposer(model, a, bonus, num_accepted) {
         tracing::error!("save hidden for active proposer (batched verify): {e:#}");
+        fail_speculative_step(a, "batched verify save hidden", &e);
         return false;
     }
     if let Err(e) = model.trim_proposer_state(&mut a.seq, num_accepted, 0) {

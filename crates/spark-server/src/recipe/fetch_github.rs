@@ -133,13 +133,19 @@ pub(super) fn try_refresh(root: &Path, cancel: &AtomicBool) -> Result<Index> {
 }
 
 /// `recipes/qwen3.6/foo.yaml` → `qwen3.6/foo`, and
-/// `crates/spark-server/src/recipe/builtin/foo.yaml` → `foo`.
+/// `crates/spark-server/src/recipe/builtin/foo.yaml` → canonical `family/stem`
+/// when `foo` matches a built-in recipe (otherwise `foo`).
 pub(super) fn recipe_id(path: &str) -> String {
-    path.strip_prefix("recipes/")
-        .or_else(|| path.strip_prefix(BUILTIN_PREFIX))
-        .unwrap_or(path)
-        .trim_end_matches(".yaml")
-        .to_string()
+    if let Some(rest) = path.strip_prefix("recipes/") {
+        return rest.trim_end_matches(".yaml").to_string();
+    }
+    if let Some(rest) = path.strip_prefix(BUILTIN_PREFIX) {
+        let stem = rest.trim_end_matches(".yaml");
+        return super::builtin::canonical_id_for_builtin_stem(stem)
+            .unwrap_or(stem)
+            .to_string();
+    }
+    path.trim_end_matches(".yaml").to_string()
 }
 
 /// Select recipe YAML blob paths from a GitHub recursive tree listing.
@@ -242,6 +248,17 @@ pub(super) fn write_cache(
     Ok(())
 }
 
+/// Repository blob path corresponding to a recipe `id` for GitHub commit lookup.
+pub(super) fn commit_date_path(id: &str) -> String {
+    if let Some(stem) = super::builtin::builtin_stem_for_id(id) {
+        format!("{BUILTIN_PREFIX}{stem}.yaml")
+    } else if id.contains('/') {
+        format!("recipes/{id}.yaml")
+    } else {
+        format!("{BUILTIN_PREFIX}{id}.yaml")
+    }
+}
+
 /// The date of the last commit touching one recipe file, as `YYYY-MM-DD`.
 ///
 /// The fallback for a recipe that carries no `metadata.updated`. Costs **one**
@@ -251,11 +268,7 @@ pub(super) fn write_cache(
 pub(super) fn commit_date(id: &str) -> Result<String> {
     // `per_page=1` — we want the most recent commit touching this path, not its
     // history. GitHub orders newest first.
-    let path = if id.contains('/') {
-        format!("recipes/{id}.yaml")
-    } else {
-        format!("{BUILTIN_PREFIX}{id}.yaml")
-    };
+    let path = commit_date_path(id);
     let body = get(&format!(
         "https://api.github.com/repos/{}/commits?path={path}&per_page=1",
         repo()

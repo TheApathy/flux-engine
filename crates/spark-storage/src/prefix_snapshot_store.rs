@@ -534,6 +534,15 @@ impl PrefixSnapshotStore {
         let mut used_bytes = 0u64;
         let mut pruned = false;
         manifest.entries.retain(|content_id, entry| {
+            if !is_safe_snapshot_filename(&entry.file_name) {
+                tracing::warn!(
+                    content_id,
+                    file_name = %entry.file_name,
+                    "rejecting manifest entry with unsafe snapshot file_name without unlinking"
+                );
+                pruned = true;
+                return false;
+            }
             let snap_path = cfg.dir.join(&entry.file_name);
             let ok = entry.key.validate().is_ok()
                 && &entry.key.content_id() == content_id
@@ -666,9 +675,6 @@ impl PrefixSnapshotStore {
             });
         }
 
-        let target_budget = self.cfg.max_bytes.saturating_sub(aligned_bytes);
-        let evicted_entries = self.evict_until_within(target_budget);
-
         let image = serialize_aligned_snapshot(&key, payload)?;
         debug_assert_eq!(image.len() as u64, aligned_bytes);
 
@@ -676,6 +682,8 @@ impl PrefixSnapshotStore {
         let final_path = self.cfg.dir.join(&file_name);
         let tmp_path = staging_path_for(&self.cfg.dir, &file_name);
 
+        // Write, fsync, and atomically rename the new snapshot BEFORE evicting
+        // existing snapshots so a write/rename failure never destroys prior data.
         let used_direct_io = match write_aligned_file(&tmp_path, &image, self.cfg.io_mode) {
             Ok(direct) => direct,
             Err(err) => {
@@ -694,6 +702,7 @@ impl PrefixSnapshotStore {
                 )
             });
         }
+        sync_dir(&self.cfg.dir)?;
 
         self.manifest.access_seq = self.manifest.access_seq.saturating_add(1);
         self.manifest.daily_bytes_written = next_daily;
@@ -712,6 +721,8 @@ impl PrefixSnapshotStore {
             self.used_bytes = self.used_bytes.saturating_sub(prev.aligned_bytes);
         }
         self.used_bytes = self.used_bytes.saturating_add(aligned_bytes);
+        let evicted_entries =
+            self.evict_until_within_excluding(self.cfg.max_bytes, Some(&content_id));
         self.persist_manifest()?;
 
         Ok(StorePutOutcome::Stored {
@@ -731,6 +742,10 @@ impl PrefixSnapshotStore {
             Some(entry) => (entry.file_name.clone(), entry.aligned_bytes),
             None => return Ok(None),
         };
+        ensure!(
+            is_safe_snapshot_filename(&file_name),
+            "refusing to read snapshot with unsafe file_name {file_name:?}"
+        );
         let path = self.cfg.dir.join(&file_name);
         if !path.is_file() {
             if let Some(removed) = self.manifest.entries.remove(&content_id) {
@@ -779,7 +794,9 @@ impl PrefixSnapshotStore {
         let Some(removed) = self.manifest.entries.remove(&content_id) else {
             return false;
         };
-        let _ = fs::remove_file(self.cfg.dir.join(&removed.file_name));
+        if is_safe_snapshot_filename(&removed.file_name) {
+            let _ = fs::remove_file(self.cfg.dir.join(&removed.file_name));
+        }
         self.used_bytes = self.used_bytes.saturating_sub(removed.aligned_bytes);
         let _ = self.persist_manifest();
         true
@@ -794,6 +811,14 @@ impl PrefixSnapshotStore {
     }
 
     fn evict_until_within(&mut self, byte_limit: u64) -> usize {
+        self.evict_until_within_excluding(byte_limit, None)
+    }
+
+    fn evict_until_within_excluding(
+        &mut self,
+        byte_limit: u64,
+        protected_id: Option<&str>,
+    ) -> usize {
         let mut evicted = 0usize;
         while self.used_bytes > byte_limit && !self.manifest.entries.is_empty() {
             // Forecast-weighted LRU score: older (`last_access_seq`) and colder (`hit_count`)
@@ -802,6 +827,7 @@ impl PrefixSnapshotStore {
                 .manifest
                 .entries
                 .iter()
+                .filter(|(id, _)| protected_id.is_none_or(|p| id.as_str() != p))
                 .min_by_key(|(_, entry)| {
                     let weight = u128::from(entry.hit_count.saturating_add(1));
                     (
@@ -814,7 +840,9 @@ impl PrefixSnapshotStore {
                 break;
             };
             if let Some(removed) = self.manifest.entries.remove(&victim_id) {
-                let _ = fs::remove_file(self.cfg.dir.join(&removed.file_name));
+                if is_safe_snapshot_filename(&removed.file_name) {
+                    let _ = fs::remove_file(self.cfg.dir.join(&removed.file_name));
+                }
                 self.used_bytes = self.used_bytes.saturating_sub(removed.aligned_bytes);
                 evicted += 1;
             }
@@ -850,8 +878,36 @@ impl PrefixSnapshotStore {
                 )
             });
         }
+        sync_dir(&self.cfg.dir)?;
         Ok(())
     }
+}
+
+/// Validate that a manifest `file_name` is a single normal path component with
+/// no separators, preventing path-traversal deletion or reads outside `cfg.dir`.
+fn is_safe_snapshot_filename(name: &str) -> bool {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return false;
+    }
+    let mut comps = Path::new(name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
+/// Flush directory metadata after an atomic rename for crash durability.
+fn sync_dir(dir: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let d = File::open(dir)
+            .with_context(|| format!("open directory {} for fsync", dir.display()))?;
+        d.sync_all()
+            .with_context(|| format!("fsync directory {}", dir.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
 }
 
 /// 4,096-byte aligned heap buffer suitable for Linux `O_DIRECT` DMA transfers.
@@ -1733,5 +1789,65 @@ mod tests {
         let reopened = PrefixSnapshotStore::open(cfg).unwrap();
         assert!(!reopened.contains(&key));
         assert_eq!(reopened.len(), 0);
+    }
+
+    #[test]
+    fn open_prunes_traversal_manifest_entries_without_deleting_outside_files() {
+        let root = TempDirGuard::new("traversal-root");
+        let store_dir = root.path().join("store");
+        fs::create_dir_all(&store_dir).unwrap();
+        let canary_rel = root.path().join("canary_rel.txt");
+        let canary_abs = root.path().join("canary_abs.txt");
+        fs::write(&canary_rel, b"do not delete rel").unwrap();
+        fs::write(&canary_abs, b"do not delete abs").unwrap();
+
+        let key_rel =
+            PrefixSnapshotKey::from_tokens("m", SnapshotKvDtype::Bf16, 16, &[1; 16]).unwrap();
+        let key_abs =
+            PrefixSnapshotKey::from_tokens("m", SnapshotKvDtype::Bf16, 16, &[2; 16]).unwrap();
+        let mut manifest = StoreManifest {
+            version: FILE_FORMAT_VERSION,
+            ..StoreManifest::default()
+        };
+        manifest.entries.insert(
+            key_rel.content_id(),
+            ManifestEntry {
+                key: key_rel,
+                file_name: "../canary_rel.txt".to_string(),
+                aligned_bytes: SNAPSHOT_PAGE_ALIGN as u64,
+                logical_bytes: 16,
+                last_access_seq: 1,
+                hit_count: 0,
+                created_unix_secs: 0,
+            },
+        );
+        manifest.entries.insert(
+            key_abs.content_id(),
+            ManifestEntry {
+                key: key_abs,
+                file_name: canary_abs.to_string_lossy().into_owned(),
+                aligned_bytes: SNAPSHOT_PAGE_ALIGN as u64,
+                logical_bytes: 16,
+                last_access_seq: 2,
+                hit_count: 0,
+                created_unix_secs: 0,
+            },
+        );
+        fs::write(
+            store_dir.join(MANIFEST_FILENAME),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let store = PrefixSnapshotStore::open(PrefixSnapshotStoreConfig::new(&store_dir)).unwrap();
+        assert!(store.is_empty(), "unsafe manifest entries must be pruned");
+        assert!(
+            canary_rel.is_file(),
+            "relative traversal canary outside store_dir must NOT be deleted"
+        );
+        assert!(
+            canary_abs.is_file(),
+            "absolute path canary outside store_dir must NOT be deleted"
+        );
     }
 }

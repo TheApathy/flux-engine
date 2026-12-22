@@ -49,6 +49,9 @@ struct MockHybridNvmeModel {
     export_calls: AtomicUsize,
     import_calls: AtomicUsize,
     first_sampled_token: u32,
+    fail_next_alloc: std::sync::atomic::AtomicBool,
+    fail_next_free: std::sync::atomic::AtomicBool,
+    synced_streams: Mutex<Vec<u64>>,
 }
 
 impl MockHybridNvmeModel {
@@ -63,6 +66,9 @@ impl MockHybridNvmeModel {
             export_calls: AtomicUsize::new(0),
             import_calls: AtomicUsize::new(0),
             first_sampled_token,
+            fail_next_alloc: std::sync::atomic::AtomicBool::new(false),
+            fail_next_free: std::sync::atomic::AtomicBool::new(false),
+            synced_streams: Mutex::new(Vec::new()),
         }
     }
 
@@ -217,6 +223,9 @@ impl Model for MockHybridNvmeModel {
     }
 
     fn alloc_sequence(&self) -> Result<SequenceState> {
+        if self.fail_next_alloc.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("injected alloc_sequence failure");
+        }
         let slot = self.next_slot.fetch_add(1, Ordering::Relaxed);
         self.slots.lock().insert(
             slot,
@@ -365,6 +374,9 @@ impl Model for MockHybridNvmeModel {
     }
 
     fn free_sequence(&self, seq: &mut SequenceState) -> Result<()> {
+        if self.fail_next_free.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("injected free_sequence failure");
+        }
         self.freed_blocks.lock().extend_from_slice(&seq.block_table);
         self.slots.lock().remove(&seq.slot_idx);
         seq.block_table.clear();
@@ -389,7 +401,8 @@ impl Model for MockHybridNvmeModel {
         Ok(self.first_sampled_token)
     }
 
-    fn synchronize_stream(&self, _stream: u64) -> Result<()> {
+    fn synchronize_stream(&self, stream: u64) -> Result<()> {
+        self.synced_streams.lock().push(stream);
         Ok(())
     }
 
@@ -545,7 +558,7 @@ fn manifest_miss_costs_zero_disk_reads_and_falls_through_cleanly() {
 
     let model = MockHybridNvmeModel::new("sched-miss-model", 7);
     let prompt: Vec<u32> = (100..148).collect(); // 48 tokens (> grid 32)
-    let (req, mut rx) = blocking_request(prompt);
+    let (req, mut rx) = blocking_request(prompt.clone());
     let mut grammar = None;
 
     let res = start_chunked_prefill(
@@ -691,8 +704,9 @@ fn cross_session_scheduler_prefill_persists_exact_grid_and_restores_in_session_2
         {
             let mut probe_seq = model2.alloc_sequence().unwrap();
             let restored =
-                super::try_restore_before_prefill(&model2, &mut probe_seq, &prompt_session2);
-            assert_eq!(restored, 32);
+                super::try_restore_before_prefill(&model2, &mut probe_seq, &prompt_session2, 0)
+                    .expect("NVMe hit must succeed");
+            assert_eq!(restored, super::NvmeRestoreOutcome::Unchanged(32));
             assert_eq!(probe_seq.cached_prefix_tokens, 32);
             assert_eq!(
                 model2.snapshot_slot_state(&probe_seq),
@@ -909,8 +923,9 @@ fn unexpected_import_token_count_frees_blocks_rezeros_slot_and_falls_back_cleanl
         let mut probe_seq = model.alloc_sequence().unwrap();
         probe_seq.session_hash = 0x1234;
         probe_seq.qwen4_qsa_required = true;
-        let restored = super::try_restore_before_prefill(&model, &mut probe_seq, &prompt);
-        assert_eq!(restored, 0);
+        let restored = super::try_restore_before_prefill(&model, &mut probe_seq, &prompt, 0)
+            .expect("aborted import reset must succeed when free+alloc succeed");
+        assert_eq!(restored, super::NvmeRestoreOutcome::ResetAfterAbort);
         assert_eq!(
             model.import_calls.load(Ordering::Relaxed),
             1,
@@ -957,7 +972,7 @@ fn unexpected_import_token_count_frees_blocks_rezeros_slot_and_falls_back_cleanl
         .lock()
         .put(key_32.clone(), &mismatched_payload)
         .unwrap();
-    let (req, mut rx) = blocking_request(prompt);
+    let (req, mut rx) = blocking_request(prompt.clone());
     let mut grammar = None;
     let res = start_chunked_prefill(
         None,
@@ -992,6 +1007,53 @@ fn unexpected_import_token_count_frees_blocks_rezeros_slot_and_falls_back_cleanl
     );
     finish_sequence(&model, &mut active);
     assert!(rx.try_recv().is_ok());
+
+    // Verify fail-closed rollback on `alloc_sequence` failure (no UAF/cold reuse)
+    // and `free_sequence` failure (block_table preserved, stream drained first).
+    {
+        let mut store = nvme.store().lock();
+        store.remove(&key_32);
+        store.put(key_32.clone(), &mismatched_payload).unwrap();
+        drop(store);
+        let mut seq_alloc_err = model.alloc_sequence().unwrap();
+        model.synced_streams.lock().clear();
+        model.fail_next_alloc.store(true, Ordering::SeqCst);
+        let err = super::try_restore_before_prefill(&model, &mut seq_alloc_err, &prompt, 7)
+            .expect_err("alloc_sequence failure must fail closed");
+        assert!(
+            matches!(err, super::NvmeRestoreError::AllocFailedAfterFree(_)),
+            "expected AllocFailedAfterFree, got {err:?}"
+        );
+        assert!(
+            model.synced_streams.lock().contains(&7),
+            "prefill_stream must be drained before freeing dirty sequence"
+        );
+    }
+    {
+        let mut store = nvme.store().lock();
+        store.remove(&key_32);
+        store.put(key_32.clone(), &mismatched_payload).unwrap();
+        drop(store);
+        let mut seq_free_err = model.alloc_sequence().unwrap();
+        model.synced_streams.lock().clear();
+        model.fail_next_free.store(true, Ordering::SeqCst);
+        let err = super::try_restore_before_prefill(&model, &mut seq_free_err, &prompt, 9)
+            .expect_err("free_sequence failure must fail closed");
+        assert!(
+            matches!(err, super::NvmeRestoreError::FreeFailed(_)),
+            "expected FreeFailed, got {err:?}"
+        );
+        assert!(
+            !seq_free_err.block_table.is_empty(),
+            "block_table must NOT be cleared when free_sequence fails"
+        );
+        assert!(
+            model.synced_streams.lock().contains(&9),
+            "prefill_stream must be drained before rollback"
+        );
+        // Clean up mock slot now that `fail_next_free` has been consumed.
+        model.free_sequence(&mut seq_free_err).unwrap();
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

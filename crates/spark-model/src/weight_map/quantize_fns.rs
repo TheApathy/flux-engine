@@ -24,24 +24,40 @@ pub fn quantize_to_fp8(
 ) -> Result<Fp8DenseWeight> {
     use spark_runtime::kernel_args::KernelLaunch;
 
+    let weight_bytes = n
+        .checked_mul(k)
+        .context("quantize_to_fp8: n * k overflow")?;
+    let scale_bytes = n
+        .checked_mul(4)
+        .context("quantize_to_fp8: n * 4 overflow")?;
+    let n_u32 = u32::try_from(n).context("quantize_to_fp8: n exceeds u32::MAX")?;
+    let k_u32 = u32::try_from(k).context("quantize_to_fp8: k exceeds u32::MAX")?;
+
+    let mut allocs = crate::device_allocations::DeviceAllocations::new(gpu);
     // Allocate FP8 weight buffer: N * K bytes
-    let fp8_buf = gpu.alloc(n * k)?;
+    let fp8_buf = allocs.alloc(weight_bytes)?;
     // Allocate per-row scale buffer: N * 4 bytes (f32)
-    let scale_buf = gpu.alloc(n * 4)?;
+    let scale_buf = allocs.alloc(scale_bytes)?;
 
     // Launch quantization kernel: Grid=(N), Block=(256)
     KernelLaunch::new(gpu, quantize_kernel)
-        .grid([n as u32, 1, 1])
+        .grid([n_u32, 1, 1])
         .block([256, 1, 1])
         .arg_ptr(bf16_weight.weight)
         .arg_ptr(fp8_buf)
         .arg_ptr(scale_buf)
-        .arg_u32(n as u32)
-        .arg_u32(k as u32)
+        .arg_u32(n_u32)
+        .arg_u32(k_u32)
         .launch(stream)?;
 
     // Synchronize to ensure quantization completes before using the buffers
-    gpu.synchronize(stream)?;
+    if let Err(err) = gpu.synchronize(stream) {
+        // Never free device storage after a failed synchronization barrier:
+        // the quantization kernel may still write to `fp8_buf` or `scale_buf`.
+        allocs.commit();
+        return Err(err);
+    }
+    allocs.commit();
 
     Ok(Fp8DenseWeight {
         weight: fp8_buf,

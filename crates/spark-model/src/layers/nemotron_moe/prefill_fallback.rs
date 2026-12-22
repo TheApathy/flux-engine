@@ -27,19 +27,7 @@ impl NemotronMoeLayer {
         // run per-token expert GEMVs reading from the pre-computed arrays.
         let use_batched_routing = self.topk_sigmoid_batched_k.0 != 0 && p.num_tokens > 1;
         if use_batched_routing {
-            KernelLaunch::new(ctx.gpu, self.topk_sigmoid_batched_k)
-                .grid([1, p.n, 1])
-                .block([256, 1, 1])
-                .arg_ptr(p.gate_logits)
-                .arg_ptr(self.weights.e_score_correction_bias.weight)
-                .arg_ptr(p.indices_dev)
-                .arg_ptr(p.weights_dev)
-                .arg_u32(p.num_experts)
-                .arg_u32(p.top_k)
-                .arg_u32(if ctx.config.norm_topk_prob { 1 } else { 0 })
-                .arg_f32(p.scale)
-                .arg_u32(p.n)
-                .launch(stream)?;
+            self.launch_topk_sigmoid_batched_chunked(p, ctx, stream)?;
         }
 
         for t in 0..p.num_tokens {

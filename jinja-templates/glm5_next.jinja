@@ -8,7 +8,6 @@
 {%- set effective_reasoning_effort = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}
 {%- if thinking_enabled and effective_reasoning_effort is not none -%}<|system|>Reasoning Effort: {{ effective_reasoning_effort | capitalize }}{%- endif -%}
 {%- set clear_thinking = clear_thinking if clear_thinking is defined else false -%}
-{%- if tools -%}
 {%- macro tool_to_json(tool) -%}
     {%- set ns_tool = namespace(first=true) -%}
     {{ '{' -}}
@@ -24,17 +23,20 @@
 {%- macro tool_references_to_response(refs) -%}
     {{- '<tool_response><tools>\n' -}}
     {%- for tr in refs -%}
-        {%- for tool in tools -%}
-            {%- if 'function' in tool -%}
-                {%- set tool = tool['function'] -%}
-            {%- endif -%}
-            {%- if tool.name == tr.name -%}
-                {{- tool_to_json(tool) + '\n' -}}
-            {%- endif -%}
-        {%- endfor -%}
+        {%- if tools is defined and tools -%}
+            {%- for tool in tools -%}
+                {%- if 'function' in tool -%}
+                    {%- set tool = tool['function'] -%}
+                {%- endif -%}
+                {%- if tool.name == tr.name -%}
+                    {{- tool_to_json(tool) + '\n' -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
     {%- endfor -%}
     {{- '</tools></tool_response>' -}}
 {%- endmacro -%}
+{%- if tools -%}
 <|system|>
 # Tools
 
@@ -166,7 +168,7 @@ For each function call, output the function name and arguments within the follow
     {%- set tc = tc.function %}
 {%- endif %}
 {{- '<tool_call>' + tc.name -}}
-{% set _args = tc.arguments %}{% for k, v in _args.items() %}<arg_key>{{ k }}</arg_key><arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>{% endfor %}</tool_call>{% endfor %}
+{% set _args = tc.arguments %}{% if _args is mapping %}{% for k, v in _args.items() %}<arg_key>{{ k }}</arg_key><arg_value>{{ v | tojson(ensure_ascii=False) if v is not string else v }}</arg_value>{% endfor %}{% endif %}</tool_call>{% endfor %}
 {% endif %}
 {%- elif m.role == 'tool' -%}
 {%- if loop.first or (messages[loop.index0 - 1].role != "tool") %}

@@ -865,13 +865,25 @@ atlas_glm53_kda_restore_bf16_to_f32(
         const __nv_bfloat16 * __restrict__ src_bf16,
         float * __restrict__ dst_f32,
         unsigned int num_elements) {
-    const unsigned int pair_count = num_elements >> 1U;
     const unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned int stride = gridDim.x * blockDim.x;
-    const __nv_bfloat162 * src2 = reinterpret_cast<const __nv_bfloat162 *>(src_bf16);
-    float2 * dst2 = reinterpret_cast<float2 *>(dst_f32);
-    for (unsigned int i = idx; i < pair_count; i += stride) {
-        dst2[i] = __bfloat1622float2(src2[i]);
+    const bool aligned =
+        ((((uintptr_t) src_bf16) & 3ULL) == 0ULL) &&
+        ((((uintptr_t) dst_f32) & 7ULL) == 0ULL);
+    if (aligned) {
+        const unsigned int pair_count = num_elements >> 1U;
+        const __nv_bfloat162 * src2 = reinterpret_cast<const __nv_bfloat162 *>(src_bf16);
+        float2 * dst2 = reinterpret_cast<float2 *>(dst_f32);
+        for (unsigned int i = idx; i < pair_count; i += stride) {
+            dst2[i] = __bfloat1622float2(src2[i]);
+        }
+        if ((num_elements & 1U) != 0U && idx == 0U) {
+            dst_f32[num_elements - 1U] = __bfloat162float(src_bf16[num_elements - 1U]);
+        }
+    } else {
+        for (unsigned int i = idx; i < num_elements; i += stride) {
+            dst_f32[i] = __bfloat162float(src_bf16[i]);
+        }
     }
 }
 

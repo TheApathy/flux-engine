@@ -150,9 +150,7 @@ impl CompiledGrammarImpl {
             .find(|(orig, _)| *orig == canonical.element_id)
             .map(|(_, new)| *new)?;
 
-        let fsm = self.grammar.per_rule_fsms[rule_id as usize]
-            .as_ref()
-            .expect("optimized grammar must have a per-rule FSM");
+        let fsm = self.grammar.per_rule_fsms[rule_id as usize].as_ref()?;
         let state_cnt = fsm.num_states() as i32;
         let edge_cnt = fsm.num_edges() as i32;
 
@@ -341,9 +339,9 @@ impl CompiledGrammar {
         let mut ranked: Vec<(usize, ParserState, bool)> = Vec::new();
         for rule_id in 0..grammar.num_rules() {
             let rule = grammar.rule(rule_id);
-            let fsm = grammar.per_rule_fsms[rule_id as usize]
-                .as_ref()
-                .expect("optimized grammar must have a per-rule FSM");
+            let Some(fsm) = grammar.per_rule_fsms[rule_id as usize].as_ref() else {
+                continue;
+            };
             let mut reachable = ahash::AHashSet::new();
             fsm.reachable_states(&mut reachable);
             let is_root = rule_id == root_rule_id;
@@ -399,9 +397,9 @@ impl CompiledGrammar {
         let root_rule_id = grammar.root_rule_id();
         for rule_id in 0..grammar.num_rules() {
             let rule = grammar.rule(rule_id);
-            let fsm = grammar.per_rule_fsms[rule_id as usize]
-                .as_ref()
-                .expect("optimized grammar must have a per-rule FSM");
+            let Some(fsm) = grammar.per_rule_fsms[rule_id as usize].as_ref() else {
+                continue;
+            };
             let mut reachable = ahash::AHashSet::new();
             fsm.reachable_states(&mut reachable);
             let is_root = rule_id == root_rule_id;

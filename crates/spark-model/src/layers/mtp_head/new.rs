@@ -260,12 +260,15 @@ impl MtpHead {
                 None
             },
             rms_norm_k: gpu.kernel("norm", "rms_norm")?,
-            rms_norm_residual_k: if config.use_fp32_residual() {
-                gpu.kernel("norm", "rms_norm_residual_f32")
-                    .or_else(|_| gpu.kernel("norm", "rms_norm_residual"))?
+            rms_norm_target_hidden_k: if config.use_fp32_residual() {
+                gpu.kernel("norm", "rms_norm_f32")?
             } else {
-                gpu.kernel("norm", "rms_norm_residual")?
+                gpu.kernel("norm", "rms_norm")?
             },
+            // MtpHead's internal single-layer residual stream runs in BF16 (matching
+            // `self.fc` output, `residual` copy, and `self.norm`), so internal norm
+            // and residual-add kernels must always be BF16 regardless of target FP32 residual.
+            rms_norm_residual_k: gpu.kernel("norm", "rms_norm_residual")?,
             w4a16_gemv_k: gpu.kernel("w4a16_gemv", "w4a16_gemv")?,
             w4a16_gemv_qg_k: gpu.kernel("w4a16_gemv", "w4a16_gemv_qg")?,
             w4a16_gemv_dual_k: gpu.kernel("w4a16_gemv_fused", "w4a16_gemv_dual")?,
@@ -278,18 +281,8 @@ impl MtpHead {
             },
             reshape_cache_k: gpu.kernel("reshape_and_cache", "reshape_and_cache_flash_fp8")?,
             paged_decode_k: gpu.kernel("paged_decode_fp8", "paged_decode_attn_fp8")?,
-            residual_add_k: if config.use_fp32_residual() {
-                gpu.kernel("norm", "f32_residual_add")
-                    .or_else(|_| gpu.kernel("residual_add", "bf16_residual_add"))?
-            } else {
-                gpu.kernel("residual_add", "bf16_residual_add")?
-            },
-            residual_add_rms_norm_k: if config.use_fp32_residual() {
-                gpu.kernel("norm", "residual_add_rms_norm_f32")
-                    .or_else(|_| gpu.kernel("norm", "residual_add_rms_norm"))?
-            } else {
-                gpu.kernel("norm", "residual_add_rms_norm")?
-            },
+            residual_add_k: gpu.kernel("residual_add", "bf16_residual_add")?,
+            residual_add_rms_norm_k: gpu.kernel("norm", "residual_add_rms_norm")?,
             sigmoid_gate_mul_k: gpu.kernel("residual_add", "sigmoid_gate_mul")?,
             bf16_concat_k: gpu.kernel("residual_add", "bf16_concat")?,
             argmax_k: gpu.kernel("argmax", "argmax_bf16")?,
@@ -452,12 +445,14 @@ impl MtpHead {
                 None
             },
             rms_norm_k: gpu.kernel("norm", "rms_norm")?,
-            rms_norm_residual_k: if config.use_fp32_residual() {
-                gpu.kernel("norm", "rms_norm_residual_f32")
-                    .or_else(|_| gpu.kernel("norm", "rms_norm_residual"))?
+            rms_norm_target_hidden_k: if config.use_fp32_residual() {
+                gpu.kernel("norm", "rms_norm_f32")?
             } else {
-                gpu.kernel("norm", "rms_norm_residual")?
+                gpu.kernel("norm", "rms_norm")?
             },
+            // MtpHead's internal single-layer residual stream runs in BF16 (matching
+            // `self.fc` output, `residual` copy, and `self.norm`).
+            rms_norm_residual_k: gpu.kernel("norm", "rms_norm_residual")?,
             w4a16_gemv_k: gpu.kernel("w4a16_gemv", "w4a16_gemv")?,
             w4a16_gemv_qg_k: gpu.kernel("w4a16_gemv", "w4a16_gemv_qg")?,
             w4a16_gemv_dual_k: gpu.kernel("w4a16_gemv_fused", "w4a16_gemv_dual")?,
@@ -470,18 +465,8 @@ impl MtpHead {
                 None
             },
             paged_decode_k: gpu.kernel("paged_decode_fp8", "paged_decode_attn_fp8")?,
-            residual_add_k: if config.use_fp32_residual() {
-                gpu.kernel("norm", "f32_residual_add")
-                    .or_else(|_| gpu.kernel("residual_add", "bf16_residual_add"))?
-            } else {
-                gpu.kernel("residual_add", "bf16_residual_add")?
-            },
-            residual_add_rms_norm_k: if config.use_fp32_residual() {
-                gpu.kernel("norm", "residual_add_rms_norm_f32")
-                    .or_else(|_| gpu.kernel("norm", "residual_add_rms_norm"))?
-            } else {
-                gpu.kernel("norm", "residual_add_rms_norm")?
-            },
+            residual_add_k: gpu.kernel("residual_add", "bf16_residual_add")?,
+            residual_add_rms_norm_k: gpu.kernel("norm", "residual_add_rms_norm")?,
             sigmoid_gate_mul_k: gpu.kernel("residual_add", "sigmoid_gate_mul")?,
             bf16_concat_k: gpu.kernel("residual_add", "bf16_concat")?,
             argmax_k: gpu.kernel("argmax", "argmax_bf16")?,

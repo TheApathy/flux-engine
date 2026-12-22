@@ -36,12 +36,14 @@ PRESENCE = {
     "disable-thinking",
     "disable-thinking-loop-watchdog",
     "enable-prefix-caching",
+    "experimental-dflash-prefix-caching",
     "experimental-dflash-probabilistic",
     "high-speed-swap",
     "ngram-speculative",
     "no-fast-load",
     "no-tui",
     "profile",
+    "quant-draft-bf16-verify",
     "qwen4-qsa",
     "require-auth",
     "self-speculative",
@@ -55,10 +57,16 @@ def build_env(recipe: dict) -> list[str]:
 
 
 def build_argv(recipe: dict, model_dir: str, model_name: str, overrides: list[str]) -> list[str]:
-    defaults = {
-        k: ("true" if v is True else "false" if v is False else str(v))
-        for k, v in recipe["defaults"].items()
-    }
+    defaults: dict[str, str] = {}
+    min_nodes = recipe.get("min_nodes")
+    if isinstance(min_nodes, int) and not isinstance(min_nodes, bool) and min_nodes > 1:
+        defaults["world_size"] = str(min_nodes)
+    defaults.update(
+        {
+            k: ("true" if v is True else "false" if v is False else str(v))
+            for k, v in recipe["defaults"].items()
+        }
+    )
     for o in overrides:
         k, v = o.split("=", 1)
         if v == "DEL":
@@ -81,7 +89,9 @@ def main() -> None:
     recipe_path, model_dir, model_name, mode, *overrides = sys.argv[1:]
     recipe = yaml.safe_load(open(recipe_path))
     if mode == "env":
-        print("\n".join(build_env(recipe)))
+        lines = build_env(recipe)
+        if lines:
+            print("\n".join(lines))
     elif mode == "argv":
         print("\n".join(build_argv(recipe, model_dir, model_name, overrides)))
     else:

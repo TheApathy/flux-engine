@@ -284,12 +284,28 @@ pub fn quantize_e8_block(data: &[f64], scale: f64) -> Result<(Vec<u64>, Vec<f64>
 /// Compare SQNR in dB (`10 log10(||x||^2 / ||x - x_hat||^2)`).
 #[must_use]
 pub fn sqnr_db(orig: &[f64], recon: &[f64]) -> f64 {
-    let sig: f64 = orig.iter().map(|&v| v * v).sum();
-    let err: f64 = orig
+    let n = orig.len().min(recon.len());
+    if n == 0 {
+        return 120.0;
+    }
+    let max_abs = orig[..n]
         .iter()
-        .zip(recon.iter())
-        .map(|(&a, &b)| (a - b).powi(2))
-        .sum();
+        .chain(recon[..n].iter())
+        .fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+    if !max_abs.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    if max_abs == 0.0 {
+        return 120.0;
+    }
+    let mut sig = 0.0_f64;
+    let mut err = 0.0_f64;
+    for (&a, &b) in orig[..n].iter().zip(recon[..n].iter()) {
+        let an = a / max_abs;
+        let bn = b / max_abs;
+        sig += an * an;
+        err += (an - bn).powi(2);
+    }
     if err <= 1e-30 {
         120.0
     } else {
@@ -421,5 +437,8 @@ mod tests {
         assert!(quantize_e8_block(&[f64::INFINITY; 8], 1.0).is_err());
         assert!(try_pack_d4_u32(&[128, 0, 0, 0]).is_err());
         assert!(try_pack_e8_u64(&[64.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]).is_err());
+
+        let s_big = sqnr_db(&[1e200], &[0.0]);
+        assert!(s_big.is_finite() && s_big.abs() < 1e-12, "s_big={s_big}");
     }
 }

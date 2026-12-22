@@ -92,9 +92,17 @@ pub fn cosine(a: &[f32], b: &[f32]) -> f32 {
 pub fn retrieve_top_k(query_embedding: &[f32], anchors: &[ToolAnchor], k: usize) -> Vec<String> {
     let mut scored: Vec<(f32, &str)> = anchors
         .iter()
-        .map(|a| (cosine(query_embedding, &a.embedding), a.name.as_str()))
+        .map(|a| {
+            let score = cosine(query_embedding, &a.embedding);
+            let sanitized = if score.is_finite() {
+                score
+            } else {
+                f32::NEG_INFINITY
+            };
+            (sanitized, a.name.as_str())
+        })
         .collect();
-    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
     scored
         .into_iter()
         .take(k)
@@ -218,5 +226,26 @@ mod tests {
         let a = ToolAnchor::build("x", &[], "fallback description", &StubEmbedder);
         // Should not panic; embedding has the right shape.
         assert_eq!(a.embedding.len(), 8);
+    }
+
+    #[test]
+    fn retrieve_top_k_handles_nan_embeddings_without_driftsort_panic() {
+        let mut anchors: Vec<ToolAnchor> = (0..12)
+            .map(|i| ToolAnchor {
+                name: format!("lo_{i}"),
+                embedding: vec![i as f32],
+            })
+            .collect();
+        anchors.push(ToolAnchor {
+            name: "nan_tool".to_string(),
+            embedding: vec![f32::NAN],
+        });
+        anchors.extend((1..=12).rev().map(|i| ToolAnchor {
+            name: format!("hi_{i}"),
+            embedding: vec![i as f32],
+        }));
+        let top = retrieve_top_k(&[1.0], &anchors, 3);
+        assert_eq!(top.len(), 3);
+        assert!(!top.iter().any(|n| n == "nan_tool"));
     }
 }

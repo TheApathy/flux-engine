@@ -371,4 +371,33 @@ fn scorer_and_allocator_reject_nan_shape_mismatch_and_overflow_without_panicking
     let sat = allocate_layer_budgets(&[0.25, 0.75], 100, 0, usize::MAX)
         .expect("saturating max_per_layer");
     assert_eq!(sat[0].kept_items + sat[1].kept_items, 100);
+
+    // Large odd budget > 2^53 where f64 rounding previously caused remaining -= distributed underflow.
+    let large_budget = (1usize << 53) + 3;
+    let large = allocate_layer_budgets(&[1.0, 1.0], large_budget, 0, usize::MAX)
+        .expect("no underflow above 2^53");
+    assert_eq!(large[0].kept_items + large[1].kept_items, large_budget);
+
+    // NaN / +Inf scores must never pin themselves inside StreamingTopKReservoir.
+    let mut reservoir = StreamingTopKReservoir::new(2);
+    reservoir.push(ScoredItem::new(0, f32::NAN));
+    reservoir.push(ScoredItem::new(1, f32::INFINITY));
+    reservoir.push(ScoredItem::new(2, 1.0));
+    reservoir.push(ScoredItem::new(3, 2.0));
+    let (kept, evicted) = reservoir.finish();
+    assert_eq!(kept, vec![2, 3]);
+    assert_eq!(evicted, vec![0, 1]);
+
+    // Path-A scorer must never produce NaN from Inf * 0.0 samples.
+    let desc = GdnSignalRingDescriptor::new(1, 4, 2).expect("ring");
+    let mut ring = GdnSignalRingHost::new(desc);
+    let samples = vec![
+        GdnSignalSample::new(f32::INFINITY, 0.0, 0.0),
+        GdnSignalSample::new(1.0, -0.1, 2.0),
+    ];
+    ring.push_layer_samples(0, 1, &samples).expect("push");
+    let scorer = ZeroTrainingBlockScorer::default();
+    let table = ModelSlowHeadTable::new(vec![]);
+    let tok_scores = scorer.score_tokens(&ring, &table, 1).expect("score");
+    assert!(tok_scores[0].is_finite(), "got {:?}", tok_scores);
 }

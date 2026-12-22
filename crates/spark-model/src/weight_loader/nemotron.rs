@@ -478,7 +478,16 @@ impl ModelWeightLoader for NemotronHWeightLoader {
             Ok(layers)
         })();
         let sync_res = gpu.synchronize(stream);
-        let free_res = gpu.free(scratch);
+        let free_res = if sync_res.is_ok() {
+            gpu.free(scratch)
+        } else {
+            // Never free device storage after a failed synchronization barrier:
+            // an in-flight kernel may still read/write `scratch`.
+            tracing::error!(
+                "Nemotron-H loader: stream sync failed; leaking scratch buffer {scratch:?} to prevent GPU UAF"
+            );
+            Ok(())
+        };
         let layers = result?;
         sync_res?;
         free_res?;

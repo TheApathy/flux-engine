@@ -110,6 +110,49 @@ __device__ __forceinline__ float attn_res_sigmoid_f32(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+// Warp-safe reduction of per-thread (sum_sq, raw_dot) into per-warp slots
+// `s_red_sq[s][0..active_warps-1]` and `s_red_dot[s][0..active_warps-1]`.
+// Handles arbitrary `blockDim.x` in [1, 1024] (including non-multiples of 32)
+// without inactive-lane shuffles or SMEM out-of-bounds accesses.
+__device__ __forceinline__ void attn_res_store_warp_partial(
+    float (&s_red_sq)[ATLAS_ATTN_RES_MAX_SOURCES][33],
+    float (&s_red_dot)[ATLAS_ATTN_RES_MAX_SOURCES][33],
+    float (&s_tail_sq)[32],
+    float (&s_tail_dot)[32],
+    unsigned int s,
+    unsigned int warp_id,
+    unsigned int lane_id,
+    float sum_sq,
+    float raw_dot
+) {
+    const unsigned int full_warps = blockDim.x >> 5;
+    if ((blockDim.x & 31u) == 0u || warp_id < full_warps) {
+        sum_sq = attn_res_warp_reduce_sum(sum_sq);
+        raw_dot = attn_res_warp_reduce_sum(raw_dot);
+        if (lane_id == 0u) {
+            s_red_sq[s][warp_id] = sum_sq;
+            s_red_dot[s][warp_id] = raw_dot;
+        }
+    } else {
+        const unsigned int tail_lanes = blockDim.x & 31u;
+        const unsigned int active_mask = (1u << tail_lanes) - 1u;
+        s_tail_sq[lane_id] = sum_sq;
+        s_tail_dot[lane_id] = raw_dot;
+        __syncwarp(active_mask);
+        if (lane_id == 0u) {
+            float tsq = 0.0f;
+            float tdt = 0.0f;
+            for (unsigned int l = 0u; l < tail_lanes; ++l) {
+                tsq += s_tail_sq[l];
+                tdt += s_tail_dot[l];
+            }
+            s_red_sq[s][warp_id] = tsq;
+            s_red_dot[s][warp_id] = tdt;
+        }
+        __syncwarp(active_mask);
+    }
+}
+
 // Finalize batched per-warp `s_red_sq[s][w]` and `s_red_dot[s][w]` into
 // normalized softmax weights `s_weights[0..num_sources-1]`.
 __device__ __forceinline__ void attn_res_finalize_softmax_from_smem(
@@ -159,9 +202,9 @@ __device__ __forceinline__ void attn_res_finalize_softmax_from_smem(
         for (unsigned int s = 0u; s < num_sources; ++s) {
             float sq = 0.0f;
             float dt = 0.0f;
-            for (unsigned int i = 0u; i < blockDim.x; ++i) {
-                sq += s_red_sq[s][i];
-                dt += s_red_dot[s][i];
+            for (unsigned int w = 0u; w < active_warps; ++w) {
+                sq += s_red_sq[s][w];
+                dt += s_red_dot[s][w];
             }
             const float a = dt * rsqrtf(sq * inv_hidden + eps);
             s_weights[s] = a;
@@ -197,7 +240,8 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     if (row >= rows || hidden_dim == 0u || num_sources == 0u
-        || num_sources > ATLAS_ATTN_RES_MAX_SOURCES) {
+        || num_sources > ATLAS_ATTN_RES_MAX_SOURCES
+        || blockDim.x == 0u || blockDim.x > 1024u) {
         return;
     }
 
@@ -206,6 +250,8 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
     __shared__ float s_weights[ATLAS_ATTN_RES_MAX_SOURCES];
     __shared__ float s_red_sq[ATLAS_ATTN_RES_MAX_SOURCES][33];
     __shared__ float s_red_dot[ATLAS_ATTN_RES_MAX_SOURCES][33];
+    __shared__ float s_tail_sq[32];
+    __shared__ float s_tail_dot[32];
     __shared__ int s_align_mode;
 
     const unsigned long long row_off =
@@ -620,17 +666,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
                 sum_sq += xv * xv;
                 raw_dot += xv * qv;
             }
-            if ((blockDim.x & 31u) == 0u) {
-                sum_sq = attn_res_warp_reduce_sum(sum_sq);
-                raw_dot = attn_res_warp_reduce_sum(raw_dot);
-                if (lane_id == 0u) {
-                    s_red_sq[s][warp_id] = sum_sq;
-                    s_red_dot[s][warp_id] = raw_dot;
-                }
-            } else if (tid < 32u) {
-                s_red_sq[s][tid] = sum_sq;
-                s_red_dot[s][tid] = raw_dot;
-            }
+            attn_res_store_warp_partial(
+                s_red_sq, s_red_dot, s_tail_sq, s_tail_dot,
+                s, warp_id, lane_id, sum_sq, raw_dot);
         }
 
         attn_res_finalize_softmax_from_smem(
@@ -687,17 +725,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
                 sum_sq += xv * xv;
                 raw_dot += xv * qv;
             }
-            if ((blockDim.x & 31u) == 0u) {
-                sum_sq = attn_res_warp_reduce_sum(sum_sq);
-                raw_dot = attn_res_warp_reduce_sum(raw_dot);
-                if (lane_id == 0u) {
-                    s_red_sq[s][warp_id] = sum_sq;
-                    s_red_dot[s][warp_id] = raw_dot;
-                }
-            } else if (tid < 32u) {
-                s_red_sq[s][tid] = sum_sq;
-                s_red_dot[s][tid] = raw_dot;
-            }
+            attn_res_store_warp_partial(
+                s_red_sq, s_red_dot, s_tail_sq, s_tail_dot,
+                s, warp_id, lane_id, sum_sq, raw_dot);
         }
 
         attn_res_finalize_softmax_from_smem(
@@ -734,17 +764,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_bf16(
                 sum_sq += xv * xv;
                 raw_dot += xv * qv;
             }
-            if ((blockDim.x & 31u) == 0u) {
-                sum_sq = attn_res_warp_reduce_sum(sum_sq);
-                raw_dot = attn_res_warp_reduce_sum(raw_dot);
-                if (lane_id == 0u) {
-                    s_red_sq[s][warp_id] = sum_sq;
-                    s_red_dot[s][warp_id] = raw_dot;
-                }
-            } else if (tid < 32u) {
-                s_red_sq[s][tid] = sum_sq;
-                s_red_dot[s][tid] = raw_dot;
-            }
+            attn_res_store_warp_partial(
+                s_red_sq, s_red_dot, s_tail_sq, s_tail_dot,
+                s, warp_id, lane_id, sum_sq, raw_dot);
         }
 
         attn_res_finalize_softmax_from_smem(
@@ -776,7 +798,8 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
     const unsigned int row = blockIdx.x;
     const unsigned int tid = threadIdx.x;
     if (row >= rows || hidden_dim == 0u || num_sources == 0u
-        || num_sources > ATLAS_ATTN_RES_MAX_SOURCES) {
+        || num_sources > ATLAS_ATTN_RES_MAX_SOURCES
+        || blockDim.x == 0u || blockDim.x > 1024u) {
         return;
     }
 
@@ -784,6 +807,8 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
     __shared__ float s_weights[ATLAS_ATTN_RES_MAX_SOURCES];
     __shared__ float s_red_sq[ATLAS_ATTN_RES_MAX_SOURCES][33];
     __shared__ float s_red_dot[ATLAS_ATTN_RES_MAX_SOURCES][33];
+    __shared__ float s_tail_sq[32];
+    __shared__ float s_tail_dot[32];
     __shared__ int s_aligned16;
 
     const unsigned long long row_off =
@@ -842,17 +867,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
                 sum_sq += xv * xv;
                 raw_dot += xv * qv;
             }
-            if ((blockDim.x & 31u) == 0u) {
-                sum_sq = attn_res_warp_reduce_sum(sum_sq);
-                raw_dot = attn_res_warp_reduce_sum(raw_dot);
-                if (lane_id == 0u) {
-                    s_red_sq[s][warp_id] = sum_sq;
-                    s_red_dot[s][warp_id] = raw_dot;
-                }
-            } else if (tid < 32u) {
-                s_red_sq[s][tid] = sum_sq;
-                s_red_dot[s][tid] = raw_dot;
-            }
+            attn_res_store_warp_partial(
+                s_red_sq, s_red_dot, s_tail_sq, s_tail_dot,
+                s, warp_id, lane_id, sum_sq, raw_dot);
         }
     } else {
         for (unsigned int s = 0u; s < num_sources; ++s) {
@@ -864,17 +881,9 @@ extern "C" __global__ __launch_bounds__(1024, 1) void atlas_attn_res_read_f32(
                 sum_sq += xv * xv;
                 raw_dot += xv * qv;
             }
-            if ((blockDim.x & 31u) == 0u) {
-                sum_sq = attn_res_warp_reduce_sum(sum_sq);
-                raw_dot = attn_res_warp_reduce_sum(raw_dot);
-                if (lane_id == 0u) {
-                    s_red_sq[s][warp_id] = sum_sq;
-                    s_red_dot[s][warp_id] = raw_dot;
-                }
-            } else if (tid < 32u) {
-                s_red_sq[s][tid] = sum_sq;
-                s_red_dot[s][tid] = raw_dot;
-            }
+            attn_res_store_warp_partial(
+                s_red_sq, s_red_dot, s_tail_sq, s_tail_dot,
+                s, warp_id, lane_id, sum_sq, raw_dot);
         }
     }
 

@@ -549,7 +549,14 @@ impl MoeLayer {
             if !shared_out.is_null() {
                 if self.weights.shared_expert_gate.weight.0 == 0 {
                     // No gate weight (e.g., Mistral): shared expert always at full strength.
-                    ops::residual_add(ctx.gpu, self.residual_add, output, shared_out, h, stream)?;
+                    ops::residual_add(
+                        ctx.gpu,
+                        self.bf16_residual_add,
+                        output,
+                        shared_out,
+                        h,
+                        stream,
+                    )?;
                 } else {
                     // Gated shared expert (e.g., Qwen3.5): apply sigmoid gate.
                     ops::moe_batched_blend(

@@ -195,11 +195,20 @@ pub fn kurtosis(vals: &[f64]) -> f64 {
         return 0.0;
     }
     let n = vals.len() as f64;
-    let mean = vals.iter().sum::<f64>() / n;
+    let mean: f64 = vals.iter().map(|&v| v / n).sum();
+    if !mean.is_finite() {
+        return 0.0;
+    }
+    let max_dev = vals
+        .iter()
+        .fold(0.0_f64, |acc, &v| acc.max((v - mean).abs()));
+    if !max_dev.is_finite() || max_dev == 0.0 {
+        return 0.0;
+    }
     let mut m2 = 0.0_f64;
     let mut m4 = 0.0_f64;
     for &v in vals {
-        let d = v - mean;
+        let d = (v - mean) / max_dev;
         let d2 = d * d;
         m2 += d2;
         m4 += d2 * d2;
@@ -297,5 +306,13 @@ mod tests {
         for (a, b) in y_direct.iter().zip(y_factored.iter()) {
             assert!((a - b).abs() < 1e-10);
         }
+    }
+
+    #[test]
+    fn regression_kurtosis_large_values_no_overflow() {
+        let k = kurtosis(&[0.0, 1e80]);
+        assert!(k.is_finite() && (k - 1.0).abs() < 1e-12, "k={k}");
+        let k2 = kurtosis(&[0.0, 1e308]);
+        assert!(k2.is_finite() && (k2 - 1.0).abs() < 1e-12, "k2={k2}");
     }
 }

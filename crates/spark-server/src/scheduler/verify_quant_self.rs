@@ -251,28 +251,47 @@ fn verify_stochastic_coupling(
 }
 
 /// Executes one quantized-draft + exact-verify speculative step for `active[0]`.
+/// Runs one quantized-draft + BF16/dense exact self-verify step for `active[0]`.
+///
+/// Returns `true` when the step committed progress (or finished the sequence) and
+/// `false` when drafting/bounds validation bailed out early so the caller must
+/// fall back to `step_decode_only` instead of spinning.
 pub fn step_quant_self_verify(
     model: &dyn Model,
     active: &mut [ActiveSeq],
     proposer: &mut QuantSelfVerifyProposer,
     sync_pending: &mut bool,
     think: &ThinkSpecCtx<'_>,
-) {
+) -> bool {
     let a = &mut active[0];
     if *sync_pending {
         if let Err(e) = model.sync_secondary() {
             tracing::error!("quant-self-verify commit receipt sync: {e:#}");
             a.finished = true;
-            return;
+            return false;
         }
         *sync_pending = false;
+    }
+
+    // Fail fast before bootstrap/drafting if the sequence's slot cannot fit a
+    // full verify frame inside `(q_cand_ids, q_probs)` (`64 * 16 = 1024` rows).
+    if let Err(e) = proposer
+        .verify_block_rows(proposer.gamma())
+        .and_then(|rows| validate_verify_qrow_bounds(a.seq.slot_idx, rows))
+    {
+        tracing::warn!(
+            slot_idx = a.seq.slot_idx,
+            gamma = proposer.gamma(),
+            "quant-self-verify qrow bounds ineligible; falling back to serial decode: {e}"
+        );
+        return false;
     }
 
     let phase_was_thinking = a.inside_thinking;
     if let Err(e) = model.ep_broadcast_cmd(a.last_token) {
         tracing::error!("EP broadcast quant-self-verify token: {e:#}");
         a.finished = true;
-        return;
+        return false;
     }
     proposer.switch_to_verify();
     model.set_quant_view_mode(proposer.view_mode());
@@ -281,40 +300,40 @@ pub fn step_quant_self_verify(
         Err(e) => {
             tracing::error!("quant-self-verify bootstrap decode error: {e:#}");
             a.finished = true;
-            return;
+            return false;
         }
     };
     let token_0 = if phase_was_thinking {
         if !think.enabled {
             tracing::error!("quant-self-verify cannot apply thinking policy to FP32 verify logits");
             a.finished = true;
-            return;
+            return false;
         }
         bootstrap_thinking_token(model, a, logits, think)
     } else {
         bootstrap_content_token(model, a, logits, think)
     };
     let Some(token_0) = token_0 else {
-        return;
+        return false;
     };
     if a.finished {
-        return;
+        return true;
     }
     a.last_token = token_0;
     if a.inside_thinking != phase_was_thinking {
-        return;
+        return true;
     }
 
     // Snapshot clean SSM/PLE state BEFORE drafting in DraftFastQuant view.
     if let Err(e) = model.start_checkpoint_async(&mut a.seq) {
         tracing::error!("quant-self-verify start checkpoint: {e:#}");
         a.finished = true;
-        return;
+        return false;
     }
     if let Err(e) = model.sync_secondary() {
         tracing::error!("quant-self-verify checkpoint receipt sync: {e:#}");
         a.finished = true;
-        return;
+        return false;
     }
 
     proposer.switch_to_draft();
@@ -370,13 +389,13 @@ pub fn step_quant_self_verify(
         proposer.switch_to_verify();
         model.set_quant_view_mode(proposer.view_mode());
         a.finished = true;
-        return;
+        return false;
     }
 
     if draft_tokens.is_empty() {
         proposer.switch_to_verify();
         model.set_quant_view_mode(proposer.view_mode());
-        return;
+        return false;
     }
 
     let block_rows = match proposer.verify_block_rows(draft_tokens.len()) {
@@ -385,14 +404,14 @@ pub fn step_quant_self_verify(
             tracing::error!("quant-self-verify block row validation: {e:#}");
             proposer.switch_to_verify();
             model.set_quant_view_mode(proposer.view_mode());
-            return;
+            return false;
         }
     };
     if let Err(e) = validate_verify_qrow_bounds(a.seq.slot_idx, block_rows) {
         tracing::error!("quant-self-verify qrow bounds check failed: {e}");
         proposer.switch_to_verify();
         model.set_quant_view_mode(proposer.view_mode());
-        return;
+        return false;
     }
 
     proposer.switch_to_verify();
@@ -408,7 +427,7 @@ pub fn step_quant_self_verify(
         Err(e) => {
             tracing::error!("quant-self-verify verify error: {e:#}");
             abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-            return;
+            return false;
         }
     };
     if verified.len() != verify_tokens.len() {
@@ -418,7 +437,7 @@ pub fn step_quant_self_verify(
             "quant-self-verify verify returned invalid row count"
         );
         abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-        return;
+        return false;
     }
 
     let started_thinking = a.inside_thinking;
@@ -454,7 +473,7 @@ pub fn step_quant_self_verify(
     let Some(outcome) = outcome else {
         tracing::error!("quant-self-verify policy oracle unavailable; finishing sequence");
         abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-        return;
+        return false;
     };
     let num_accepted = outcome.num_accepted;
     if num_accepted > draft_tokens.len() {
@@ -464,17 +483,17 @@ pub fn step_quant_self_verify(
             "quant-self-verify invalid accept count"
         );
         abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-        return;
+        return false;
     }
 
     let Some(tokens_added) = 1usize.checked_add(num_accepted) else {
         abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-        return;
+        return false;
     };
     let Some(expected_seq_len) = seq_len_before_verify.checked_add(tokens_added) else {
         tracing::error!("quant-self-verify seq_len overflow");
         abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-        return;
+        return false;
     };
     if a.seq.seq_len < expected_seq_len || a.seq.tokens.len() < expected_seq_len {
         tracing::error!(
@@ -484,14 +503,14 @@ pub fn step_quant_self_verify(
             "quant-self-verify verify state shorter than committed prefix"
         );
         abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-        return;
+        return false;
     }
     a.seq.seq_len = expected_seq_len;
     a.seq.tokens.truncate(expected_seq_len);
     if let Err(e) = model.commit_verify_state_async(&mut a.seq, tokens_added, verify_tokens.len()) {
         tracing::error!("quant-self-verify commit_verify_state_async: {e:#}");
         abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-        return;
+        return false;
     }
     *sync_pending = true;
     proposer.record_step(draft_tokens.len(), num_accepted);
@@ -500,7 +519,7 @@ pub fn step_quant_self_verify(
         if let Err(e) = model.sync_secondary() {
             tracing::error!("quant-self-verify sync_secondary before SSM snapshot: {e:#}");
             abort_quant_self_verify(model, a, seq_len_before_verify, verify_tokens.len());
-            return;
+            return false;
         }
         *sync_pending = false;
         rollback::snapshot_boundary_if_ssm(a, model);
@@ -510,6 +529,7 @@ pub fn step_quant_self_verify(
     {
         a.last_token = bonus;
     }
+    true
 }
 
 /// Dispatches one quantized-draft self-verify scheduler frame (with serial fallback
@@ -534,9 +554,15 @@ pub(super) fn dispatch_quant_self_verify_frame(
         && active[0].grammar_state.is_none()
         && (!active[0].inside_thinking || think.enabled)
         && !think_nudge::injection_pending(&active[0]);
-    if eligible {
-        step_quant_self_verify(model, active, proposer, sync_pending, think);
-    } else if abandon_quant_self_verify_frame(model, active, sync_pending) {
+    let committed = if eligible {
+        step_quant_self_verify(model, active, proposer, sync_pending, think)
+    } else {
+        false
+    };
+    if !committed
+        && !active.iter().any(|a| a.finished)
+        && abandon_quant_self_verify_frame(model, active, sync_pending)
+    {
         step_decode_only(
             model,
             active,
@@ -599,7 +625,29 @@ mod tests {
         proposer.record_step(8, 6);
         assert!((proposer.mean_accepted() - 6.0).abs() < 1e-6);
         assert!(validate_verify_qrow_bounds(50, 16).is_ok());
-        assert!(validate_verify_qrow_bounds(51, 5).is_err());
+        assert!(validate_verify_qrow_bounds(51, 16).is_ok());
+        assert!(validate_verify_qrow_bounds(63, 16).is_ok());
+        assert!(validate_verify_qrow_bounds(64, 1).is_err());
+
+        // Out-of-bounds slot returns `false` immediately so dispatcher falls back to serial decode.
+        let m = crate::scheduler::test_fixtures::model::recording();
+        let mut active = vec![crate::scheduler::test_fixtures::active_seq(
+            ResponseSink::Blocking(None),
+            64,
+        )];
+        let mut sync_pending = false;
+        let think = ThinkSpecCtx {
+            enabled: false,
+            code_fence_token: None,
+            reflection_suppress_ids: &[],
+            adaptive_sampling: false,
+            honor_eos_inside_thinking: Some(false),
+        };
+        assert!(
+            !step_quant_self_verify(&m, &mut active, &mut proposer, &mut sync_pending, &think),
+            "out-of-bounds slot must return false so caller falls back to step_decode_only"
+        );
+        assert!(!active[0].finished);
     }
 
     #[test]

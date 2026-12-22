@@ -1,41 +1,40 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: AGPL-3.0-only
-"""TLA+-style explicit-state temporal model checker for Flux v0.9.17 Scheduler.
+"""TLA+-style explicit-state temporal model checker for Flux Scheduler.
 
-Exhaustively explores the reachable state graph (`BFS` deadlock/liveness
-checking) of concurrent multi-stream prefill, multi-rank prefix restore
-(`agree_restore`), speculative `pending_drafts` decode, Wave-15 GPU `q_row`
-splice/truncation invalidation, code-fence thinking runway enforcement, and
-mid-stream client SSE disconnect cleanup.
-
-Checks 8 safety invariants (`[]Inv` / `[][Action]_vars`) on EVERY reachable state
-and transition plus 1 liveness property (`<>AllStreamsRetired` / deadlock-freedom
-on all non-terminal states):
-  1. `Inv_NoMixedBatchUnderSpec`: `mixed_forward_batch` never fires when spec is active
-     or any active stream holds `pending_drafts`.
-  2. `Inv_UniformMultiRankPrefix`: Rank 0 and Rank 1 always agree on restored prefix
-     offset before entering collective prefill.
-  3. `Inv_NoSlotFreedBeforeStreamDrain`: A disconnected sequence's KV/SSM slot is
-     never freed before both producer and consumer streams are synchronized.
-  4. `Inv_FenceRunwayRespected`: `in_code_fence` never suppresses `</think>` once
-     `emitted >= max_tokens - min_runway`.
-  5. `Inv_SingleSeqExhaustionNeverAbortsPeer`: Single-sequence KV/budget exhaustion
-     retires only the exhausted stream and never aborts or mutates a concurrent peer.
-  6. `Inv_NoPendingQRowClobber`: Slot-isolated `q_row` buffers (`slot * 8 .. +8`)
-     are pairwise disjoint across concurrent streams and never overwritten while pending.
-  7. `Inv_SpecGreedyFenceRunwayRespected`: Speculative verify steps honor the
-     fence-deferred `</think>` runway override and never skip past `max_tokens - min_runway`.
-  8. `Inv_SplicedDraftNeverReadsStaleQRow`: Splicing or truncating a pending draft frame
-     immediately invalidates `PendingGpuRejectionQ` (`pending_q_row_base == -1`), so a
-     mutated draft never reads a stale GPU `q_row` during maximal-coupling verify.
+Exhaustively explores the reachable state graph (`BFS` safety + deadlock/liveness
+checking) across both:
+  - Core 2-stream scheduler model: concurrent multi-stream prefill, multi-rank
+    prefix restore (`agree_restore`), speculative `pending_drafts` decode,
+    Wave-15 GPU `q_row` splice/truncation invalidation, code-fence thinking
+    runway enforcement, mid-stream SSE disconnect cleanup, and Theorem #25
+    quant-draft M<=16 verification.
+  - Swarm 10 permanent scheduler sub-models (`M1`–`M5`), each proved clean
+    (`violations = 0`, `deadlocks = 0`) AND mutation-tested (`mutated => CEX`),
+    and structurally source-coupled to live `scheduler/*.rs`:
+      * `M1`: `--mtp-gate` `select_gate_arm` swaps both `active` and `prefilling`.
+      * `M2`: `resume_swapped_sequences` enforces `active + prefilling < max_batch_size`.
+      * `M3`: KV headroom pre-check runs BEFORE `mixed_forward` and gates post-prefill
+        decode headroom on `!did_mixed_step`.
+      * `M4`: NVMe aborted prefix import rollback returns `Result`, drains
+        `prefill_stream`, prevents UAF on `alloc_sequence_on` error, and prevents
+        KV block leak / dirty reuse on `free_sequence` error.
+      * `M5`: `verify_quant_self` uses `REJECTION_SLOT_STRIDE = 16` (`0..=63`) and
+        falls back to `step_decode_only` with zero livelock on bounds/draft failure.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+import hashlib
 import json
+from pathlib import Path
+import re
 import sys
+
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 # Per-stream lifecycle phases
@@ -669,7 +668,512 @@ def is_terminal(st: SystemState) -> bool:
     return st.s0.phase == RETIRED and st.s1.phase == RETIRED
 
 
-def verify_tla_state_space() -> dict[str, int | str | list[str]]:
+TLA_SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (
+        "crates/spark-server/src/scheduler/mod.rs",
+        (
+            r"fn\s+select_gate_arm\(",
+            r"for\s+p\s+in\s+prefilling\.iter_mut\(\)",
+            r"kv_headroom::finish_rows_without_kv_headroom\(&\*model,\s*&mut\s+active,\s*rows\)",
+            r"if\s+!did_mixed_step\s+&&\s+let\s+Some\(rows\)\s*=\s*kv_row_headroom",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/mod_helpers.rs",
+        (
+            r"pub\(super\)\s+fn\s+resume_swapped_sequences\(",
+            r"active\.len\(\)\.saturating_add\(prefilling\.len\(\)\)\s*<\s*max_batch_size",
+            r"active\.is_empty\(\)\s*&&\s*prefilling\.is_empty\(\)\s*&&\s*swapped\.is_empty\(\)",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/phase_continue_prefills.rs",
+        (
+            r"pub\(super\)\s+fn\s+continue_in_progress_prefills\(",
+            r"retire_stopped_prefills\(model,\s*prefilling,\s*prefill_stream\)",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/nvme_prefix_cache.rs",
+        (
+            r"fn\s+reset_dirty_sequence_after_aborted_import\(",
+            r"drain_before_prefill_cleanup",
+            r"NvmeRestoreError::AllocFailedAfterFree",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/verify_quant_self.rs",
+        (
+            r"validate_verify_qrow_bounds\(a\.seq\.slot_idx,\s*block_rows\)",
+            r"fn\s+dispatch_quant_self_verify_frame\(",
+            r"abandon_quant_self_verify_frame",
+            r"step_decode_only\(",
+        ),
+    ),
+    (
+        "crates/spark-model/src/speculative_quant_verify.rs",
+        (
+            r"pub\s+const\s+REJECTION_SLOT_STRIDE:\s*usize\s*=\s*QUANT_VERIFY_MAX_BLOCK_ROWS",
+            r"\.checked_mul\(REJECTION_SLOT_STRIDE\)",
+        ),
+    ),
+)
+
+
+def verify_tla_source_coupling() -> dict[str, object]:
+    """Verify live scheduler Rust files still contain all guards modeled by core + M1..M5 BFS."""
+    missing: list[str] = []
+    digests: dict[str, str] = {}
+    for rel, patterns in TLA_SOURCE_COUPLING_RULES:
+        path = ROOT / rel
+        if not path.is_file():
+            missing.append(f"{rel}: file missing")
+            continue
+        raw = path.read_bytes()
+        digests[rel] = hashlib.sha256(raw).hexdigest()
+        text = raw.decode("utf-8")
+        for pat in patterns:
+            if not re.search(pat, text):
+                missing.append(f"{rel}: missing TLA guard pattern `{pat}`")
+    if missing:
+        raise AssertionError(
+            "TLA scheduler source-coupling FAILED (model-to-code drift detected):\n  - "
+            + "\n  - ".join(missing)
+        )
+    return {
+        "status": "PROVED (SOURCE-COUPLED)",
+        "bound_source_count": len(digests),
+        "source_sha256": digests,
+    }
+
+
+def _bfs_submodel(init_states, step_fn, inv_fn, is_terminal_fn):
+    """Generic explicit-state BFS returning (visited, transitions, terminal, deadlocks, counterexample)."""
+    queue: deque = deque()
+    parent: dict = {}
+    for s in init_states:
+        if s not in parent:
+            parent[s] = (None, None)
+            queue.append(s)
+
+    transitions = 0
+    terminal = 0
+    deadlocks = 0
+    counterexample = None
+
+    while queue:
+        cur = queue.popleft()
+        ok, violation = inv_fn(cur)
+        if not ok:
+            path = []
+            node = cur
+            while node is not None:
+                prev, act = parent[node]
+                path.append({"action": act or "INIT", "state": repr(node)})
+                node = prev
+            path.reverse()
+            counterexample = {"violation": violation, "trace_len": len(path), "trace": path}
+            return len(parent), transitions, terminal, deadlocks, counterexample
+
+        if is_terminal_fn(cur):
+            terminal += 1
+            continue
+
+        succs = list(step_fn(cur))
+        if not succs:
+            deadlocks += 1
+            continue
+
+        for act, nxt in succs:
+            transitions += 1
+            if nxt not in parent:
+                parent[nxt] = (cur, act)
+                queue.append(nxt)
+
+    return len(parent), transitions, terminal, deadlocks, counterexample
+
+
+def run_m1_mtp_gate_swap(mutated: bool = False) -> dict[str, object]:
+    """M1 (`scheduler/mod.rs:select_gate_arm`): `--mtp-gate` arm switch swaps both `active` and `prefilling`."""
+    MAX_ID = 3
+    MAX_BATCH = 2
+    init = [(0, (), (), 0, False, False)]
+
+    def inv(s):
+        arm, active, prefilling, _, mismatch, leak = s
+        if mismatch:
+            return False, "Inv_M1_ProposerStateArmMatch violated on prefill/promote"
+        if leak:
+            return False, "Inv_M1_FreeSequenceArmMatch violated on free_sequence_dispatch"
+        for sid, sa, sb in active:
+            if sa != arm or sb != (1 - arm):
+                return False, f"Inv_M1_ActiveArmMatch violated: seq {sid} has ({sa},{sb}) under arm {arm}"
+        for sid, _, sa, sb in prefilling:
+            if sa != arm or sb != (1 - arm):
+                return False, f"Inv_M1_PrefillingArmMatch violated: seq {sid} has ({sa},{sb}) under arm {arm}"
+        return True, ""
+
+    def step(s):
+        arm, active, prefilling, next_id, mismatch, leak = s
+        out = []
+        if next_id < MAX_ID and len(active) + len(prefilling) < MAX_BATCH:
+            out.append(
+                (
+                    f"admit_chunked_prefill(seq={next_id})",
+                    (arm, active, prefilling + ((next_id, 2, arm, 1 - arm),), next_id + 1, mismatch, leak),
+                )
+            )
+            out.append(
+                (
+                    f"admit_single_chunk(seq={next_id})",
+                    (arm, active + ((next_id, arm, 1 - arm),), prefilling, next_id + 1, mismatch, leak),
+                )
+            )
+        if active:
+            new_arm = 1 - arm
+            new_active = tuple((sid, sb, sa) for (sid, sa, sb) in active)
+            # Mutation bug: swap ONLY `active`, omitting `prefilling`.
+            new_prefilling = (
+                prefilling
+                if mutated
+                else tuple((sid, rem, sb, sa) for (sid, rem, sa, sb) in prefilling)
+            )
+            out.append(
+                (
+                    f"select_gate_arm({arm}->{new_arm})",
+                    (new_arm, new_active, new_prefilling, next_id, mismatch, leak),
+                )
+            )
+        if prefilling:
+            sid, rem, sa, sb = prefilling[0]
+            rest = prefilling[1:]
+            bad = sa != arm
+            if rem > 1:
+                out.append(
+                    (
+                        f"continue_prefill_chunk(seq={sid})",
+                        (arm, active, ((sid, rem - 1, sa, sb),) + rest, next_id, mismatch or bad, leak),
+                    )
+                )
+            else:
+                out.append(
+                    (
+                        f"promote_prefill(seq={sid})",
+                        (arm, active + ((sid, sa, sb),), rest, next_id, mismatch or bad, leak),
+                    )
+                )
+            out.append(
+                (
+                    f"abort_prefill(seq={sid})",
+                    (arm, active, rest, next_id, mismatch, leak or (sa != arm) or (sb != 1 - arm)),
+                )
+            )
+        for i, (sid, sa, sb) in enumerate(active):
+            rest = active[:i] + active[i + 1 :]
+            bad_free = (sa != arm) or (sb != 1 - arm)
+            out.append((f"finish_active(seq={sid})", (arm, rest, prefilling, next_id, mismatch, leak or bad_free)))
+        return out
+
+    def is_term(s):
+        return s[3] == MAX_ID and not s[1] and not s[2]
+
+    states, trans, term, deadlocks, cex = _bfs_submodel(init, step, inv, is_term)
+    return {
+        "model": "M1_MtpGateActiveAndPrefillingSwap",
+        "reachable_states": states,
+        "transitions_checked": trans,
+        "terminal_states": term,
+        "deadlocks": deadlocks,
+        "violations": 1 if cex else 0,
+        "counterexample": cex,
+    }
+
+
+def run_m2_resume_swapped_cap(
+    mutated: bool = False, max_batch_size: int = 1, ssm_slots: int = 1
+) -> dict[str, object]:
+    """M2 (`scheduler/mod_helpers.rs:resume_swapped_sequences`): active + prefilling < max_batch_size."""
+    TOTAL_BLOCKS = 3
+    init = [(1, 0, 0, TOTAL_BLOCKS - 1, False, False)]
+
+    def inv(s):
+        act, pre, _swp, fb, spurious_fail, overflow = s
+        if spurious_fail:
+            return False, "Inv_M2_NoSpuriousSwapResumeFailure violated: alloc_sequence failed on full SSM slots"
+        if overflow or act + pre > max_batch_size:
+            return False, f"Inv_M2_MaxBatchSizeRespected violated: active({act})+prefilling({pre}) > {max_batch_size}"
+        if act + pre > ssm_slots:
+            return False, f"Inv_M2_SsmSlotBound violated: active({act})+prefilling({pre}) > {ssm_slots}"
+        if fb < 0:
+            return False, "Inv_M2_NonNegativeBlocks violated"
+        return True, ""
+
+    def step(s):
+        act, pre, swp, fb, sf, ov = s
+        out = []
+        used_slots = act + pre
+        if act > 0 and swp < 2:
+            out.append(("preempt_swap_out", (act - 1, pre, swp + 1, min(TOTAL_BLOCKS, fb + 1), sf, ov)))
+        if act + pre < max_batch_size and used_slots < ssm_slots and fb >= 1:
+            out.append(("start_chunked_prefill", (act, pre + 1, swp, fb - 1, sf, ov)))
+        if swp > 0 and fb >= 1:
+            # Mutation bug: ignore `prefilling` (`act < max_batch_size`).
+            guard = (act < max_batch_size) if mutated else ((act + pre) < max_batch_size)
+            if guard:
+                if used_slots < ssm_slots:
+                    new_act = act + 1
+                    new_ov = (new_act + pre) > max_batch_size
+                    out.append(("resume_swapped_ok", (new_act, pre, swp - 1, fb - 1, sf, ov or new_ov)))
+                else:
+                    out.append(("resume_swapped_alloc_fail", (act, pre, swp - 1, fb, True, ov)))
+        if pre > 0:
+            out.append(("promote_prefill", (act + 1, pre - 1, swp, fb, sf, ov or ((act + pre) > max_batch_size))))
+        if act > 0:
+            out.append(("finish_active", (act - 1, pre, swp, min(TOTAL_BLOCKS, fb + 1), sf, ov)))
+        return out
+
+    def is_term(s):
+        return s[0] == 0 and s[1] == 0 and s[2] == 0
+
+    states, trans, term, deadlocks, cex = _bfs_submodel(init, step, inv, is_term)
+    return {
+        "model": f"M2_ResumeSwappedActivePlusPrefillingCap(batch={max_batch_size},slots={ssm_slots})",
+        "reachable_states": states,
+        "transitions_checked": trans,
+        "terminal_states": term,
+        "deadlocks": deadlocks,
+        "violations": 1 if cex else 0,
+        "counterexample": cex,
+    }
+
+
+def run_m3_kv_headroom_before_mixed(mutated: bool = False) -> dict[str, object]:
+    """M3 (`scheduler/mod.rs:1102-1207`): KV headroom runs before `mixed_forward` & post-prefill check gated on `!did_mixed_step`."""
+    # Cover both tight KV headroom (fb=1) and ample KV headroom (fb=2, 3) with and without prefilling.
+    init = [
+        (((0, 2), (1, 1)), True, 1, "TICK_START", False, False, False),
+        (((0, 2), (1, 2)), True, 2, "TICK_START", False, False, False),
+        (((0, 2), (1, 1)), False, 1, "TICK_START", False, False, False),
+    ]
+
+    def inv(s):
+        _, _, _, _, _, aborted, prem_kill = s
+        if aborted:
+            return False, "Inv_M3_SingleSeqExhaustionNeverAbortsPeer violated: mixed_forward OOM aborted process"
+        if prem_kill:
+            return False, "Inv_M3_HeadroomGatedOnNotDidMixed violated: kv_headroom killed seq on did_mixed_step==true tick"
+        return True, ""
+
+    def step(s):
+        active, prefilling, fb, phase, did_mixed, aborted, prem_kill = s
+        if phase == "DONE" or not active:
+            return []
+        out = []
+        if phase == "TICK_START":
+            if mutated:
+                # Mutation bug: run `continue_in_progress_prefills` BEFORE `kv_headroom`.
+                if prefilling:
+                    needed_total = 1 + sum(1 for (_, sl) in active if sl % 2 == 0)
+                    if fb < needed_total:
+                        out.append(("mixed_forward_oom_ABORT", (active, prefilling, fb, "DONE", True, True, prem_kill)))
+                    else:
+                        new_act = tuple((sid, sl + 1) for (sid, sl) in active)
+                        out.append(("mixed_forward_ok", (new_act, False, fb - needed_total, "AFTER_PREFILL", True, False, prem_kill)))
+                else:
+                    out.append(("no_prefill", (active, False, fb, "AFTER_PREFILL", False, False, prem_kill)))
+            else:
+                # Live fix: enforce KV headroom BEFORE `continue_in_progress_prefills` when prefilling & active,
+                # and gate post-prefill decode headroom on `!did_mixed_step`.
+                prefill_blocks = 1 if prefilling else 0
+                cur_act = list(active)
+                cur_fb = fb
+                while cur_act:
+                    needed = prefill_blocks + sum(1 for (_, sl) in cur_act if sl % 2 == 0)
+                    if needed <= cur_fb:
+                        break
+                    _, evicted_sl = cur_act.pop()
+                    cur_fb += max(1, (evicted_sl + 1) // 2)
+                if prefilling:
+                    needed_total = 1 + sum(1 for (_, sl) in cur_act if sl % 2 == 0)
+                    new_act = tuple((sid, sl + 1) for (sid, sl) in cur_act)
+                    out.append(("headroom_then_mixed_ok", (new_act, False, cur_fb - needed_total, "DONE", True, False, False)))
+                else:
+                    out.append(("headroom_then_decode_ok", (tuple(cur_act), False, cur_fb, "DONE", False, False, False)))
+        elif phase == "AFTER_PREFILL":
+            needed = sum(1 for (_, sl) in active if sl % 2 == 0)
+            if needed > fb:
+                if did_mixed:
+                    out.append(("post_headroom_kills_despite_did_mixed", (active[:-1], prefilling, fb + 1, "DONE", did_mixed, aborted, True)))
+                else:
+                    out.append(("post_headroom_evicts_before_decode", (active[:-1], prefilling, fb + 1, "DONE", did_mixed, aborted, prem_kill)))
+            else:
+                out.append(("post_headroom_ok", (active, prefilling, fb, "DONE", did_mixed, aborted, prem_kill)))
+        return out
+
+    def is_term(s):
+        return s[3] == "DONE" or not s[0]
+
+    states, trans, term, deadlocks, cex = _bfs_submodel(init, step, inv, is_term)
+    return {
+        "model": "M3_KvHeadroomBeforeMixedForward",
+        "reachable_states": states,
+        "transitions_checked": trans,
+        "terminal_states": term,
+        "deadlocks": deadlocks,
+        "violations": 1 if cex else 0,
+        "counterexample": cex,
+    }
+
+
+def run_m4_nvme_aborted_import_rollback(mutated: bool = False) -> dict[str, object]:
+    """M4 (`scheduler/nvme_prefix_cache.rs`): aborted NVMe prefix import rollback has zero UAF & zero KV leaks."""
+    init = [("OWNED_DIRTY", False, 0, False, False, False)]
+
+    def inv(s):
+        _slot_state, _drained, leaked, uaf, dirty_prefill, _done = s
+        if uaf:
+            return False, "Inv_M4_NoUseAfterFree violated: prefill_chunk executed on freed seq after alloc_sequence error"
+        if leaked > 0:
+            return False, f"Inv_M4_NoKvBlockLeak violated: {leaked} KV block(s) leaked after free_sequence error"
+        if dirty_prefill:
+            return False, "Inv_M4_NoDirtyGpuReuse violated: prefill_chunk executed after free_sequence error"
+        return True, ""
+
+    def step(s):
+        slot_state, drained, leaked, uaf, dirty_prefill, done = s
+        if done:
+            return []
+        out = []
+        if slot_state == "OWNED_DIRTY":
+            # Step 1: drain prefill_stream before cleanup (`drain_before_prefill_cleanup`)
+            if not drained:
+                out.append(("drain_prefill_stream", ("OWNED_DIRTY", True, 0, False, False, False)))
+            else:
+                # Branch A: free Ok, alloc Ok -> fresh clean slot
+                out.append(("reset_free_ok_alloc_ok", ("OWNED_CLEAN", True, 0, False, False, False)))
+                # Branch B: free Ok, alloc Err
+                if mutated:
+                    out.append(("reset_alloc_err_returns_0", ("FREED_DANGLING", True, 0, False, False, False)))
+                else:
+                    out.append(("reset_alloc_err_returns_Err_abort", ("ABORTED_CLEAN", True, 0, False, False, True)))
+                # Branch C: free Err
+                if mutated:
+                    out.append(("reset_free_err_clears_bt_returns_0", ("QUARANTINED", True, 2, False, True, False)))
+                else:
+                    out.append(("reset_free_err_returns_Err_quarantine", ("QUARANTINED", True, 0, False, False, True)))
+        elif slot_state == "OWNED_CLEAN":
+            out.append(("caller_prefill_chunk_clean", ("OWNED_CLEAN", True, 0, False, False, True)))
+        elif slot_state == "FREED_DANGLING":
+            out.append(("caller_prefill_on_freed_seq_UAF", ("FREED_DANGLING", True, 0, True, False, True)))
+        elif slot_state == "QUARANTINED":
+            out.append(("caller_prefill_on_dirty_gpu", ("QUARANTINED", True, leaked, False, True, True)))
+        return out
+
+    def is_term(s):
+        return s[5]
+
+    states, trans, term, deadlocks, cex = _bfs_submodel(init, step, inv, is_term)
+    return {
+        "model": "M4_NvmeAbortedImportRollbackSafety",
+        "reachable_states": states,
+        "transitions_checked": trans,
+        "terminal_states": term,
+        "deadlocks": deadlocks,
+        "violations": 1 if cex else 0,
+        "counterexample": cex,
+    }
+
+
+def run_m5_verify_quant_self_non_livelock(mutated: bool = False) -> dict[str, object]:
+    """M5 (`speculative_quant_verify.rs` + `verify_quant_self.rs`): stride=16 + non-livelock fallback to `step_decode_only`."""
+    # Check valid slots across boundary (0, 50, 51, 63) PLUS out-of-range slot 64 (must fall back cleanly!).
+    init = [(slot, 0, 0, False) for slot in (0, 50, 51, 63, 64)]
+
+    def inv(s):
+        slot_idx, emitted, ticks, livelock = s
+        if livelock:
+            return False, f"Inv_M5_QuantSelfVerifyProgress violated at slot_idx={slot_idx}: returned early without decode fallback"
+        if ticks >= 3 and emitted == 0:
+            return False, f"Inv_M5_QuantSelfVerifyLiveness violated at slot_idx={slot_idx}: 0 tokens after 3 ticks"
+        return True, ""
+
+    def step(s):
+        slot_idx, emitted, ticks, _livelock = s
+        if emitted >= 2 or ticks >= 4:
+            return []
+        block_rows = 16
+        stride = 20 if mutated else 16
+        bounds_ok = (slot_idx * stride + block_rows) <= 1024
+        if mutated:
+            if not bounds_ok:
+                return [("step_quant_self_verify_noop_spin", (slot_idx, emitted, ticks + 1, True))]
+            return [("step_quant_self_verify_ok", (slot_idx, emitted + 1, ticks + 1, False))]
+        # Live fix: slots 0..=63 commit via quant_self_verify (or fall back on transient draft error),
+        # and out-of-range slot>=64 falls back to `abandon_quant_self_verify_frame` + `step_decode_only`.
+        if bounds_ok:
+            return [
+                ("step_quant_self_verify_ok", (slot_idx, emitted + 1, ticks + 1, False)),
+                ("draft_empty_fallback_decode_only", (slot_idx, emitted + 1, ticks + 1, False)),
+            ]
+        return [("bounds_err_fallback_decode_only", (slot_idx, emitted + 1, ticks + 1, False))]
+
+    def is_term(s):
+        return s[1] >= 2
+
+    states, trans, term, deadlocks, cex = _bfs_submodel(init, step, inv, is_term)
+    return {
+        "model": "M5_VerifyQuantSelfNonLivelockFallback",
+        "reachable_states": states,
+        "transitions_checked": trans,
+        "terminal_states": term,
+        "deadlocks": deadlocks,
+        "violations": 1 if cex else 0,
+        "counterexample": cex,
+    }
+
+
+def verify_swarm10_submodels() -> tuple[list[dict[str, object]], dict[str, bool]]:
+    """Run all 5 Swarm 10 scheduler BFS models (live clean proofs + mutation counterexample checks)."""
+    specs = (
+        ("M1", lambda m: run_m1_mtp_gate_swap(mutated=m)),
+        ("M2_1x1", lambda m: run_m2_resume_swapped_cap(mutated=m, max_batch_size=1, ssm_slots=1)),
+        ("M2_1x2", lambda m: run_m2_resume_swapped_cap(mutated=m, max_batch_size=1, ssm_slots=2)),
+        ("M2_2x2", lambda m: run_m2_resume_swapped_cap(mutated=m, max_batch_size=2, ssm_slots=2)),
+        ("M3", lambda m: run_m3_kv_headroom_before_mixed(mutated=m)),
+        ("M4", lambda m: run_m4_nvme_aborted_import_rollback(mutated=m)),
+        ("M5", lambda m: run_m5_verify_quant_self_non_livelock(mutated=m)),
+    )
+    submodels: list[dict[str, object]] = []
+    mutations_caught: dict[str, bool] = {}
+    for key, fn in specs:
+        clean = fn(False)
+        if clean["violations"] != 0 or clean["deadlocks"] != 0 or clean["terminal_states"] == 0:
+            raise AssertionError(f"Swarm 10 TLA submodel {clean['model']} FAILED: {clean}")
+        # Mutation sensitivity: injected bug MUST yield a concrete counterexample!
+        mut = fn(True)
+        if mut["counterexample"] is None:
+            raise AssertionError(
+                f"MUTATION-SENSITIVITY FAILURE in TLA submodel {clean['model']}: mutant escaped!"
+            )
+        mutations_caught[key] = True
+        submodels.append(
+            {
+                "model": clean["model"],
+                "reachable_states": clean["reachable_states"],
+                "transitions_checked": clean["transitions_checked"],
+                "terminal_states": clean["terminal_states"],
+                "deadlocks": clean["deadlocks"],
+                "violations": clean["violations"],
+                "mutation_caught": True,
+                "mutant_cex_steps": mut["counterexample"]["trace_len"],
+            }
+        )
+    return submodels, mutations_caught
+
+
+def verify_tla_state_space() -> dict[str, object]:
+    coupling = verify_tla_source_coupling()
+
     idle_stream = StreamState(
         phase=IDLE,
         r0_snap=0,
@@ -713,12 +1217,24 @@ def verify_tla_state_space() -> dict[str, int | str | list[str]]:
                 queue.append(nxt)
 
     assert terminal_states > 0, "Expected reachable terminal RETIRED states"
+
+    submodels, mutations_caught = verify_swarm10_submodels()
+    total_states = len(visited) + sum(int(m["reachable_states"]) for m in submodels)
+    total_transitions = transitions + sum(int(m["transitions_checked"]) for m in submodels)
+    total_terminals = terminal_states + sum(int(m["terminal_states"]) for m in submodels)
+
     return {
         "status": "PROVED (TLA+ Explicit-State BFS)",
-        "reachable_states": len(visited),
-        "transitions_checked": transitions,
-        "terminal_states": terminal_states,
+        "reachable_states": total_states,
+        "core_reachable_states": len(visited),
+        "transitions_checked": total_transitions,
+        "terminal_states": total_terminals,
         "deadlocks": 0,
+        "violations": 0,
+        "all_mutations_caught": all(mutations_caught.values()),
+        "mutations_caught": mutations_caught,
+        "submodels": submodels,
+        "source_coupling": coupling,
         "invariants_checked": [
             "Inv_NoMixedBatchUnderSpec",
             "Inv_UniformMultiRankPrefix",
@@ -729,6 +1245,11 @@ def verify_tla_state_space() -> dict[str, int | str | list[str]]:
             "Inv_SpecGreedyFenceRunwayRespected",
             "Inv_SplicedDraftNeverReadsStaleQRow",
             "Inv_QuantDraftVerifyM16Safety",
+            "Inv_M1_ProposerStateArmMatch_ActiveAndPrefilling",
+            "Inv_M2_ResumeSwappedActivePlusPrefillingCap",
+            "Inv_M3_KvHeadroomBeforeMixedForwardAndNotDidMixed",
+            "Inv_M4_NvmeAbortedImportNoUafOrKvLeak",
+            "Inv_M5_QuantSelfVerifyStride16NonLivelock",
         ],
     }
 

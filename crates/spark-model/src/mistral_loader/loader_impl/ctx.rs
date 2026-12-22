@@ -9,6 +9,7 @@ use atlas_core::config::ModelConfig;
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 use spark_runtime::weights::WeightStore;
 
+use crate::device_allocations::DeviceAllocations;
 use crate::weight_map::DenseWeight;
 
 /// Per-layer arena for the MLA loading pipeline. Owned by
@@ -23,6 +24,9 @@ pub(super) struct MistralLayerCtx<'a> {
     pub stream: u64,
     pub layer_idx: usize,
     pub disable_nvfp4_mla: bool,
+    /// RAII tracker for newly allocated per-layer GPU buffers; committed in
+    /// `phase_assemble::assemble_layer` once the layer is fully built.
+    pub allocs: DeviceAllocations<'a>,
 
     // Cached config scalars (avoid re-derefing config field by field).
     pub h: usize,
@@ -86,6 +90,7 @@ impl<'a> MistralLayerCtx<'a> {
             stream,
             layer_idx,
             disable_nvfp4_mla,
+            allocs: DeviceAllocations::new(gpu),
             h: config.hidden_size,
             n_heads: config.num_attention_heads,
             n_kv: config.num_key_value_heads,

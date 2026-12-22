@@ -6,8 +6,8 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::Value;
 
 use super::super::{
-    LayerType, ModelConfig, MuseGlimmerAttnKind, MuseGlimmerConfig, finalize_config,
-    parse_vision_config,
+    LayerType, MAX_HIDDEN_LAYERS, ModelConfig, MuseGlimmerAttnKind, MuseGlimmerConfig,
+    finalize_config, parse_vision_config_checked,
 };
 
 const DEFAULT_SLIDING_WINDOW: u32 = 2048;
@@ -55,7 +55,10 @@ pub(crate) fn parse_muse_glimmer_params(raw: &Value) -> Result<ModelConfig> {
     let vocab_size = read_usize("vocab_size");
 
     ensure!(
-        hidden_size > 0 && num_hidden_layers > 0 && num_attention_heads > 0 && head_dim > 0,
+        hidden_size > 0
+            && (1..=MAX_HIDDEN_LAYERS).contains(&num_hidden_layers)
+            && num_attention_heads > 0
+            && head_dim > 0,
         "muse_glimmer config has invalid core dims: hidden={hidden_size} layers={num_hidden_layers} q_heads={num_attention_heads} head_dim={head_dim}"
     );
     ensure!(
@@ -167,11 +170,22 @@ pub(crate) fn parse_muse_glimmer_params(raw: &Value) -> Result<ModelConfig> {
         "muse_glimmer config missing valid eos_token_id"
     );
     config.eos_token_id = eos_token_ids[0];
+    // Parse bos_token_id from text_config / top-level raw, defaulting to 0
+    // rather than inheriting Qwen3-Next's 151643.
+    config.bos_token_id = match tc.get("bos_token_id").or_else(|| raw.get("bos_token_id")) {
+        None | Some(Value::Null) => 0,
+        Some(v) => {
+            let id = v
+                .as_u64()
+                .context("muse_glimmer bos_token_id must be a non-negative integer")?;
+            u32::try_from(id).context("muse_glimmer bos_token_id exceeds u32::MAX")?
+        }
+    };
     // Separate `self_attn.gate_proj` tensor (not interleaved inside `q_proj`).
     config.attn_gated = false;
     config.final_logit_softcapping = read_f64("final_logit_softcapping", 0.0) as f32;
     config.embed_scale = 0.0;
-    config.vision = parse_vision_config(raw);
+    config.vision = parse_vision_config_checked(raw)?;
 
     let post_norm_eps = read_f64("post_norm_eps", f64::from(DEFAULT_POST_NORM_EPS)) as f32;
     let qk_scale_factor = read_f64("qk_scale_factor", f64::from(DEFAULT_QK_SCALE_FACTOR)) as f32;
@@ -297,5 +311,22 @@ mod tests {
                 .iter()
                 .all(|&kind| kind == MuseGlimmerAttnKind::Full)
         );
+    }
+
+    #[test]
+    fn muse_glimmer_parses_bos_token_id_and_rejects_huge_layers() {
+        // Default bos_token_id when omitted is 0, not Qwen3's 151643.
+        let cfg = parse_muse_glimmer_params(&sample_config()).expect("parse default bos");
+        assert_eq!(cfg.bos_token_id, 0);
+
+        let mut with_bos = sample_config();
+        with_bos["text_config"]["bos_token_id"] = serde_json::json!(200000);
+        let cfg_bos = parse_muse_glimmer_params(&with_bos).expect("parse explicit bos");
+        assert_eq!(cfg_bos.bos_token_id, 200000);
+
+        // Huge num_hidden_layers must be rejected without OOM.
+        let mut huge = sample_config();
+        huge["text_config"]["num_hidden_layers"] = serde_json::json!(u64::MAX);
+        assert!(parse_muse_glimmer_params(&huge).is_err());
     }
 }

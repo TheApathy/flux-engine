@@ -564,6 +564,61 @@ fn count_dedicated_rejection_q_sinks(
 }
 
 /// Assign strictly distinct, unallocatable `shared_q` sink slots
+/// (`slot >= configured_lanes`) to active Stage-2 lanes in `0..actual_b` that
+/// lack their own valid `shared_q` slot (`needs_sink[s] == true`).
+///
+/// Never assigns any slot in `0..configured_lanes` (which may hold live `shared_q`
+/// rows for active peer sequences outside the current batch) and never falls back
+/// to slot `0`. Returns `false` if dedicated sinks are exhausted so the caller can
+/// fail closed out of probabilistic rejection mode.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+fn assign_active_rejection_q_sinks(
+    actual_b: usize,
+    needs_sink: &[bool; DFLASH_BATCH_MAX_SEQS],
+    configured_lanes: usize,
+    total_q_slots: usize,
+    slot_stride: usize,
+    gamma_eff: usize,
+    shared_q_row_cap: usize,
+    used_slots: &mut [bool; DFLASH_BATCH_MAX_SEQS],
+    q_row_bases_buf: &mut [u32; DFLASH_BATCH_MAX_SEQS],
+) -> bool {
+    if !needs_sink.iter().take(actual_b).any(|&need| need) {
+        return true;
+    }
+    if slot_stride == 0 || actual_b > DFLASH_BATCH_MAX_SEQS {
+        return false;
+    }
+    let cap = total_q_slots.min(DFLASH_BATCH_MAX_SEQS);
+    let mut next_sink = cap;
+    for s in 0..actual_b {
+        if !needs_sink[s] {
+            continue;
+        }
+        let mut assigned = false;
+        while next_sink > configured_lanes {
+            next_sink -= 1;
+            if !used_slots[next_sink]
+                && next_sink
+                    .checked_mul(slot_stride)
+                    .and_then(|base| base.checked_add(gamma_eff))
+                    .is_some_and(|end| end <= shared_q_row_cap)
+            {
+                used_slots[next_sink] = true;
+                q_row_bases_buf[s] = (next_sink * slot_stride) as u32;
+                assigned = true;
+                break;
+            }
+        }
+        if !assigned {
+            return false;
+        }
+    }
+    true
+}
+
+/// Assign strictly distinct, unallocatable `shared_q` sink slots
 /// (`slot >= configured_lanes`) to padded Stage-2 lanes `actual_b..padded_b` so
 /// `dflash2_selector_walk_probabilistic_batched` never races on shared memory
 /// or clobbers any live sequence's rejection `q` buffer.
@@ -1994,12 +2049,8 @@ impl BlockDiffusionDraftHead {
         let rejection_env = spark_runtime::sampler::gumbel::rejection_sampling_enabled();
         let slot_stride = super::noise_pass::REJECTION_SLOT_STRIDE;
         let total_q_slots = self.scratch.shared_q_row_cap / slot_stride;
-        let BatchedSelectorPlan {
-            rejection_mode,
-            use_gumbel_selector,
-            shortlist_k,
-            selector_mode,
-        } = resolve_batched_selector_plan(&BatchedSelectorPlanInput {
+        let configured_lanes = crate::layers::qwen4_verify_lanes::lanes();
+        let mut selector_plan_input = BatchedSelectorPlanInput {
             rejection_env,
             any_coupled_gumbel,
             sel_top_k: self.selector.as_ref().map(|sel| sel.top_k),
@@ -2017,7 +2068,13 @@ impl BlockDiffusionDraftHead {
             gumbel_k16_ready: self.kernels.dflash2_selector_walk_gumbel_batched.0 != 0
                 && self.gumbel_selector_scratch_ready(),
             has_argmax_rows: self.kernels.argmax_rows.0 != 0,
-        });
+        };
+        let BatchedSelectorPlan {
+            mut rejection_mode,
+            mut use_gumbel_selector,
+            mut shortlist_k,
+            mut selector_mode,
+        } = resolve_batched_selector_plan(&selector_plan_input);
 
         let mut staged_specs_buf = [None; DFLASH_BATCH_MAX_SEQS];
         let mut q_row_bases_buf = [0u32; DFLASH_BATCH_MAX_SEQS];
@@ -2060,17 +2117,32 @@ impl BlockDiffusionDraftHead {
                     needs_sink[s] = true;
                 }
             }
-            let mut next_sink = total_q_slots.min(DFLASH_BATCH_MAX_SEQS);
-            for s in 0..b {
-                if needs_sink[s] {
-                    while next_sink > 0 {
-                        next_sink -= 1;
-                        if !used_slots[next_sink] {
-                            used_slots[next_sink] = true;
-                            q_row_bases_buf[s] = (next_sink * slot_stride) as u32;
-                            break;
-                        }
-                    }
+            if !assign_active_rejection_q_sinks(
+                b,
+                &needs_sink,
+                configured_lanes,
+                total_q_slots,
+                slot_stride,
+                gamma_eff,
+                self.scratch.shared_q_row_cap,
+                &mut used_slots,
+                &mut q_row_bases_buf,
+            ) {
+                // Dedicated throwaway sink slots (`>= configured_lanes`) are exhausted:
+                // fail closed out of probabilistic rejection mode rather than clobbering
+                // a live peer sequence's `shared_q` slot in `0..configured_lanes` or
+                // aliasing slot `0`.
+                selector_plan_input.rejection_selector_ready = false;
+                let fallback = resolve_batched_selector_plan(&selector_plan_input);
+                rejection_mode = fallback.rejection_mode;
+                use_gumbel_selector = fallback.use_gumbel_selector;
+                shortlist_k = fallback.shortlist_k;
+                selector_mode = fallback.selector_mode;
+                staged_specs_buf[..b].fill(None);
+                valid_q_records[..b].fill(None);
+                q_row_bases_buf[..b].fill(0);
+                if !rejection_env {
+                    staged_specs_buf[..b].copy_from_slice(&gumbel_specs_buf[..b]);
                 }
             }
         } else if !rejection_env {
@@ -2181,7 +2253,6 @@ impl BlockDiffusionDraftHead {
         let max_row_layout = DraftRowLayout::for_family(self.checkpoint_family, self.gamma);
         let n_attn_scratch = max_row_layout.query_rows + self.ctx_window;
         let max_sel_rows = self.gamma.max(DFLASH_BATCH_MAX_SEL_ROWS);
-        let configured_lanes = crate::layers::qwen4_verify_lanes::lanes();
         let available_rejection_sinks = if rejection_mode {
             count_dedicated_rejection_q_sinks(
                 configured_lanes,
@@ -6412,5 +6483,46 @@ mod tests {
                 .expect("bucketed DFlash2 LM head shape must select a coalesced v2 tile");
             assert_eq!(tile.dispatch_symbol(true), sym);
         }
+    }
+
+    #[test]
+    fn active_rejection_q_sinks_never_clobber_configured_lanes_or_alias_slot_zero() {
+        use super::{DFLASH_BATCH_MAX_SEQS, assign_active_rejection_q_sinks};
+
+        // Witness W_DF_NEEDS_SINK: configured_lanes = 4, total_q_slots = 4 (no dedicated sinks >= 4).
+        let mut needs_sink = [false; DFLASH_BATCH_MAX_SEQS];
+        needs_sink[1] = true;
+        let mut used_slots = [false; DFLASH_BATCH_MAX_SEQS];
+        used_slots[0] = true;
+        let mut q_row_bases = [0u32; DFLASH_BATCH_MAX_SEQS];
+        assert!(
+            !assign_active_rejection_q_sinks(
+                2,
+                &needs_sink,
+                4,
+                4,
+                16,
+                8,
+                64,
+                &mut used_slots,
+                &mut q_row_bases,
+            ),
+            "must fail closed rather than assigning live slot in 0..4 or aliasing slot 0"
+        );
+        // When a dedicated sink slot >= configured_lanes exists, assign strictly >= configured_lanes.
+        assert!(assign_active_rejection_q_sinks(
+            2,
+            &needs_sink,
+            4,
+            5,
+            16,
+            8,
+            80,
+            &mut used_slots,
+            &mut q_row_bases,
+        ));
+        assert_eq!(q_row_bases[1], 4 * 16);
+        assert!(used_slots[4]);
+        assert!(!used_slots[3]);
     }
 }

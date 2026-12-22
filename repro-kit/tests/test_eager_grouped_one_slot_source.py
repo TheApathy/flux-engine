@@ -65,8 +65,9 @@ class EagerCompositionSourceTests(unittest.TestCase):
 
     def test_production_donor_bytes_and_accepted_one_slot_copier_are_exact(self):
         pins = {
-            # Re-pinned after v1.8-v2.0 zero-copy O_DIRECT ring loader and pipelined bounce copier.
-            'crates/spark-runtime/src/fast_weights/mod.rs': '3293e67684a52fb842a3d40ca0f562704f9cc04148f47fca84a6883b3b5b5bfa',
+            # Re-pinned after v1.8-v2.0 zero-copy O_DIRECT ring loader, pipelined bounce copier,
+            # and full-stack formal hardening (extra_weights admission, scalar slab cap, path validation).
+            'crates/spark-runtime/src/fast_weights/mod.rs': 'de8963470e064e5fcd2fe26284bd2464a5075828402c6e1ae1cff41f77ed6e59',
             'crates/spark-runtime/src/fast_weights/routed_groups.rs': 'e25f2f5b7232419438dd9b29dd91d35d01aadf985c884262307fd50055edb95f',
             'crates/spark-runtime/src/weights/routed_backing.rs': '89b62f7e6faa8a61929802c0d6c4b5999568645f759e685badc2d39596e210f2',
             'crates/spark-server/src/main_modules/serve_phases/weights.rs': 'ed73119812a295831cd9dc2127e372d7245b7df7c88819fb350002e860fdecbc',
@@ -100,7 +101,7 @@ class EagerCompositionSourceTests(unittest.TestCase):
 
     def test_eager_materialization_precedes_payload_loop_but_not_geometry_preflight(self):
         load = self.loader.split('fn load(', 1)[1]
-        order = ['RoutedBackingLoad::plan_from_parsed(', 'if peak.saturating_add(oom_reserve_bytes) > free {',
+        order = ['RoutedBackingLoad::plan_from_parsed(', 'if required > free {',
                  'if self.grouped_routed_originals_eager {', 'load.allocate_all(gpu)?',
                  'load_shards_zerocopy(']
         positions = [load.index(fragment) for fragment in order]

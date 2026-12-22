@@ -205,3 +205,66 @@ fn accepts_n_4_uniform() {
         256,
     ));
 }
+
+#[test]
+fn rejects_zero_chunk_len_and_checked_add_overflow() {
+    assert!(!check_kernel_batched_eligible(
+        vec![s(0, 64, false), s(0, 64, false)],
+        2,
+        8192,
+        "qwen3_next",
+        256,
+    ));
+    let half_plus_one = (usize::MAX / 2) + 1;
+    assert!(!check_kernel_batched_eligible(
+        vec![s(half_plus_one, 64, false), s(half_plus_one, 64, false)],
+        2,
+        8192,
+        "qwen3_next",
+        256,
+    ));
+}
+
+#[test]
+fn pinned_h2d_completion_guard_syncs_only_when_armed_and_protects_stage_batched_and_prefill_a() {
+    use super::batch_kernel::PinnedH2dCompletionGuard;
+    use spark_runtime::gpu::mock::MockGpuBackend;
+
+    let gpu = MockGpuBackend::new();
+    {
+        let guard = PinnedH2dCompletionGuard::new(&gpu, 7);
+        assert!(!guard.armed);
+    }
+    {
+        let mut guard = PinnedH2dCompletionGuard::new(&gpu, 7);
+        guard.armed = true;
+    }
+
+    let kernel_src: String = include_str!("batch_kernel.rs")
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    let stage_pos = kernel_src
+        .find("self.stage_batched_attn_metadata(")
+        .expect("stage_batched_attn_metadata call");
+    let before_stage = &kernel_src[..stage_pos];
+    let after_stage = &kernel_src[stage_pos..];
+    assert!(
+        before_stage.ends_with("pinned_h2d_guard.armed=true;letmeta="),
+        "batch_kernel must re-arm PinnedH2dCompletionGuard immediately before stage_batched_attn_metadata"
+    );
+    let sync_after = after_stage
+        .find("self.gpu.synchronize(stream)?;pinned_h2d_guard.armed=false;")
+        .expect("synchronize + disarm after stage_batched_attn_metadata");
+    let layer_loop = after_stage
+        .find("for(layer_idx,layer)inself.layers.iter().enumerate()")
+        .expect("outer layer loop");
+    assert!(sync_after < layer_loop);
+
+    let prefill_a_src: String = include_str!("../prefill_a.rs")
+        .chars()
+        .filter(|ch| !ch.is_whitespace())
+        .collect();
+    assert!(prefill_a_src.contains("PinnedH2dCompletionGuard::new("));
+    assert!(prefill_a_src.contains("self.gpu.synchronize(stream)?;pinned_h2d_guard.armed=false;"));
+}

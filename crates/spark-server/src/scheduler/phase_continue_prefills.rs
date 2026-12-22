@@ -88,6 +88,8 @@ pub(super) fn continue_in_progress_prefills(
     tool_call_end_token: Option<u32>,
     reflection_suppress_ids: &[u32],
     adaptive_sampling: bool,
+    kv_headroom_active: bool,
+    block_size: usize,
     ledger: &mut super::prefill_slo::PrefillTickLedger,
 ) -> bool {
     let mut did_mixed_step = false;
@@ -231,6 +233,8 @@ pub(super) fn continue_in_progress_prefills(
             tool_call_end_token,
             reflection_suppress_ids,
             adaptive_sampling,
+            kv_headroom_active,
+            block_size,
             &mut did_mixed_step,
         );
         promote_completed_prefills(
@@ -405,6 +409,8 @@ pub(super) fn continue_in_progress_prefills(
                     tool_call_end_token,
                     reflection_suppress_ids,
                     adaptive_sampling,
+                    kv_headroom_active,
+                    block_size,
                     &mut completed_indices,
                     &mut did_mixed_step,
                     ledger,
@@ -567,6 +573,8 @@ mod tests {
             None,
             &[],
             false,
+            false,
+            16,
             &mut ledger,
         );
 
@@ -670,6 +678,8 @@ mod tests {
             None,
             &[],
             false,
+            false,
+            16,
             &mut ledger,
         );
 
@@ -731,6 +741,8 @@ mod tests {
                 None,
                 &[],
                 false,
+                false,
+                16,
                 &mut ledger,
             );
             assert!(
@@ -785,6 +797,8 @@ mod tests {
                 None,
                 &[],
                 false,
+                false,
+                16,
                 &mut ledger,
             );
             assert!(
@@ -840,6 +854,8 @@ mod tests {
             None,
             &[],
             false,
+            false,
+            16,
             &mut ledger,
         );
         assert!(!did_mixed);

@@ -60,17 +60,113 @@ use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSRange, NSString};
 #[cfg(feature = "metal")]
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLEvent, MTLLibrary, MTLResource, MTLResourceOptions, MTLSharedEvent, MTLSize,
+    MTLBlitCommandEncoder, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLEvent, MTLLibrary, MTLResource, MTLResourceOptions,
+    MTLSharedEvent, MTLSize,
 };
 #[cfg(feature = "metal")]
 use parking_lot::Mutex;
 
 #[cfg(feature = "metal")]
 use crate::gpu::{
-    DevicePtr, GpuBackend, KernelArg, KernelHandle, PinnedHostBuffer, PinnedHostStorage,
+    DevicePtr, GpuBackend, KernelArg, KernelHandle, PinnedHostBuffer, PinnedHostSlice,
+    PinnedHostStorage,
 };
+
+/// Metal's hardware compute-encoder buffer argument table has 31 slots (`0..31`).
+const METAL_MAX_BUFFER_ARGS: usize = 31;
+/// Metal's `setBytes:length:atIndex:` inline byte limit.
+const METAL_MAX_INLINE_BYTES: usize = 4096;
+/// Metal's `setThreadgroupMemoryLength:atIndex:` requires 16-byte alignment.
+const METAL_THREADGROUP_MEM_ALIGN: usize = 16;
+
+/// Pure launch-dimension, argument-slot, and threadgroup-memory validation shared
+/// across platforms so Metal FFI preconditions are unit-tested everywhere.
+#[cfg_attr(not(any(feature = "metal", test)), allow(dead_code))]
+fn validate_metal_launch_dims(
+    grid: [u32; 3],
+    block: [u32; 3],
+    arg_count: usize,
+    max_threads_per_tg: usize,
+    shared_mem: u32,
+    max_threadgroup_mem: usize,
+) -> anyhow::Result<usize> {
+    if arg_count > METAL_MAX_BUFFER_ARGS {
+        anyhow::bail!(
+            "launch_typed: {arg_count} arguments exceed Metal's {METAL_MAX_BUFFER_ARGS}-slot buffer table"
+        );
+    }
+    if grid.contains(&0) {
+        anyhow::bail!("launch_typed: grid dimensions must all be non-zero, got {grid:?}");
+    }
+    if block.contains(&0) {
+        anyhow::bail!("launch_typed: block dimensions must all be non-zero, got {block:?}");
+    }
+    let block_threads = (block[0] as usize)
+        .checked_mul(block[1] as usize)
+        .and_then(|xy| xy.checked_mul(block[2] as usize))
+        .ok_or_else(|| anyhow::anyhow!("launch_typed: block thread count overflows usize"))?;
+    if block_threads > max_threads_per_tg {
+        anyhow::bail!(
+            "launch_typed: block threads {block_threads} ({block:?}) exceed pipeline maxTotalThreadsPerThreadgroup ({max_threads_per_tg})"
+        );
+    }
+    if shared_mem == 0 {
+        return Ok(0);
+    }
+    let aligned = (shared_mem as usize)
+        .checked_next_multiple_of(METAL_THREADGROUP_MEM_ALIGN)
+        .ok_or_else(|| {
+            anyhow::anyhow!("launch_typed: shared_mem {shared_mem} overflows alignment")
+        })?;
+    if aligned > max_threadgroup_mem {
+        anyhow::bail!(
+            "launch_typed: shared_mem {shared_mem} (aligned {aligned}) exceeds maxThreadgroupMemoryLength ({max_threadgroup_mem})"
+        );
+    }
+    Ok(aligned)
+}
+
+/// Pure validation for `KernelArg::Bytes` length (non-empty and `<= 4096`).
+#[cfg_attr(not(any(feature = "metal", test)), allow(dead_code))]
+fn validate_metal_inline_bytes(idx: usize, len: usize) -> anyhow::Result<()> {
+    if len == 0 {
+        anyhow::bail!("launch_typed: arg #{idx} inline bytes slice must be non-empty");
+    }
+    if len > METAL_MAX_INLINE_BYTES {
+        anyhow::bail!(
+            "launch_typed: arg #{idx} inline bytes length {len} exceeds Metal's {METAL_MAX_INLINE_BYTES}-byte setBytes limit"
+        );
+    }
+    Ok(())
+}
+
+/// Pure intra-buffer overlap rejection for Metal `copyFromBuffer` blits.
+#[cfg_attr(not(any(feature = "metal", test)), allow(dead_code))]
+fn check_d2d_non_overlapping(
+    op: &str,
+    same_buffer: bool,
+    src_off: usize,
+    dst_off: usize,
+    bytes: usize,
+) -> anyhow::Result<()> {
+    if !same_buffer || bytes == 0 {
+        return Ok(());
+    }
+    let src_end = src_off
+        .checked_add(bytes)
+        .ok_or_else(|| anyhow::anyhow!("{op}: src range overflows usize ({src_off} + {bytes})"))?;
+    let dst_end = dst_off
+        .checked_add(bytes)
+        .ok_or_else(|| anyhow::anyhow!("{op}: dst range overflows usize ({dst_off} + {bytes})"))?;
+    if src_off < dst_end && dst_off < src_end {
+        anyhow::bail!(
+            "{op}: overlapping intra-buffer copy ({src_off}..{src_end} overlaps {dst_off}..{dst_end})"
+        );
+    }
+    Ok(())
+}
 
 // ── Internal type aliases (Retained<ProtocolObject<dyn _>> is verbose) ────
 
@@ -129,6 +225,11 @@ struct MetalStream {
     /// waited on by `synchronize()`; replaced by a fresh buffer on
     /// next encoder open.
     in_flight: Option<ObjCmdBuf>,
+    /// Most recently committed command buffer on this queue. Retained until
+    /// `synchronize()` observes its completion so early commits (e.g. from
+    /// `record_event`) or concurrent `synchronize()` callers still wait for
+    /// all GPU work on this stream before UMA host reads/writes.
+    last_committed: Option<ObjCmdBuf>,
 }
 
 #[cfg(feature = "metal")]
@@ -147,12 +248,35 @@ impl MetalStream {
         Ok(cb)
     }
 
-    /// Take and commit the in-flight command buffer (no wait), returning it so
-    /// the caller may `waitUntilCompleted()` after dropping the stream mutex.
+    /// Take and commit the in-flight command buffer (no wait), retaining it as
+    /// `last_committed` and returning a clone so the caller may wait outside
+    /// the stream mutex.
     fn commit_in_flight(&mut self) -> Option<ObjCmdBuf> {
         let cb = self.in_flight.take()?;
         cb.commit();
+        self.last_committed = Some(cb.clone());
         Some(cb)
+    }
+
+    /// Commit any uncommitted work, or return the most recently committed
+    /// command buffer if one is still tracked as potentially running.
+    fn take_sync_target(&mut self) -> Option<ObjCmdBuf> {
+        if let Some(cb) = self.commit_in_flight() {
+            return Some(cb);
+        }
+        self.last_committed.clone()
+    }
+
+    /// Clear `last_committed` only if it still refers to `completed` (a newer
+    /// commit on another thread must remain tracked).
+    fn clear_completed(&mut self, completed: &ObjCmdBuf) {
+        if self
+            .last_committed
+            .as_ref()
+            .is_some_and(|cur| Retained::as_ptr(cur) == Retained::as_ptr(completed))
+        {
+            self.last_committed = None;
+        }
     }
 }
 
@@ -258,6 +382,7 @@ impl MetalGpuBackend {
         let streams = vec![Arc::new(Mutex::new(MetalStream {
             queue: default_queue,
             in_flight: None,
+            last_committed: None,
         }))];
 
         tracing::info!(
@@ -321,6 +446,41 @@ impl MetalGpuBackend {
         slab.get(idx)
             .cloned()
             .ok_or_else(|| anyhow!("Metal: invalid stream handle {handle}"))
+    }
+
+    /// Wait for `cb` to finish and fail closed if Metal reported execution error.
+    fn wait_command_buffer(op: &str, cb: &ObjCmdBuf) -> Result<()> {
+        cb.waitUntilCompleted();
+        if cb.status() == MTLCommandBufferStatus::Error {
+            let detail = cb
+                .error()
+                .map(|e| e.localizedDescription().to_string())
+                .unwrap_or_else(|| "unknown Metal command buffer error".to_string());
+            bail!("Metal {op}: command buffer failed: {detail}");
+        }
+        Ok(())
+    }
+
+    /// Copy bytes into a shared `MTLBuffer` without synchronizing any stream
+    /// first. Callers synchronize the target stream beforehand.
+    fn copy_h2d_unsynced(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
+        let allocs = self.allocations.lock();
+        let (buf, offset) = Self::find_buffer(&allocs, dst)
+            .ok_or_else(|| anyhow!("copy_h2d: ptr {dst} not in any allocation"))?;
+        Self::check_range("copy_h2d", offset, src.len(), buf.length())?;
+        let contents: NonNull<c_void> = buf.contents();
+        // SAFETY: `check_range` verified `offset + src.len() <= buf.length()`
+        // without overflow, `buf` is a live `StorageModeShared` buffer retained
+        // by `allocs` across the copy, the caller synchronized the target stream,
+        // and `src` is a disjoint host slice.
+        unsafe {
+            let dst_ptr = (contents.as_ptr() as *mut u8).add(offset);
+            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+        }
+        Ok(())
     }
 
     /// Copy bytes out of a shared `MTLBuffer` without synchronizing any stream
@@ -387,19 +547,32 @@ impl GpuBackend for MetalGpuBackend {
         if src.is_empty() {
             return Ok(());
         }
-        let allocs = self.allocations.lock();
-        let (buf, offset) = Self::find_buffer(&allocs, dst)
-            .ok_or_else(|| anyhow!("copy_h2d: ptr {dst} not in any allocation"))?;
-        Self::check_range("copy_h2d", offset, src.len(), buf.length())?;
-        let contents: NonNull<c_void> = buf.contents();
-        // SAFETY: `check_range` verified `offset + src.len() <= buf.length()`
-        // without overflow, `buf` is a live `StorageModeShared` buffer retained
-        // by `allocs` across the copy, and `src` is a disjoint host slice.
-        unsafe {
-            let dst_ptr = (contents.as_ptr() as *mut u8).add(offset);
-            std::ptr::copy_nonoverlapping(src.as_ptr(), dst_ptr, src.len());
+        // Synchronize the default stream before writing UMA memory so prior
+        // default-stream GPU work never races with host writes.
+        self.synchronize(0)?;
+        self.copy_h2d_unsynced(src, dst)
+    }
+
+    fn copy_h2d_async(&self, src: &[u8], dst: DevicePtr, stream: u64) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
         }
-        Ok(())
+        // Drain `stream` before writing UMA `buf.contents()` so earlier kernels
+        // on `stream` finish reading/writing `dst` before the host overwrites it.
+        self.synchronize(stream)?;
+        self.copy_h2d_unsynced(src, dst)
+    }
+
+    /// # Safety
+    /// Follows [`GpuBackend::copy_h2d_pinned_async`]; delegates to synchronous
+    /// stream-drained [`Self::copy_h2d_async`], so `src` is only read before return.
+    unsafe fn copy_h2d_pinned_async(
+        &self,
+        src: PinnedHostSlice<'_>,
+        dst: DevicePtr,
+        stream: u64,
+    ) -> Result<()> {
+        self.copy_h2d_async(src.as_bytes(), dst, stream)
     }
 
     fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
@@ -436,6 +609,13 @@ impl GpuBackend for MetalGpuBackend {
         };
         Self::check_range("copy_d2d(src)", src_off, bytes, src_buf.length())?;
         Self::check_range("copy_d2d(dst)", dst_off, bytes, dst_buf.length())?;
+        check_d2d_non_overlapping(
+            "copy_d2d",
+            Retained::as_ptr(&src_buf) == Retained::as_ptr(&dst_buf),
+            src_off,
+            dst_off,
+            bytes,
+        )?;
 
         let stream_lock = self.stream_lock(0)?;
         let cb = {
@@ -447,6 +627,7 @@ impl GpuBackend for MetalGpuBackend {
             // SAFETY: Both `src_buf` and `dst_buf` are retained live `MTLBuffer`s,
             // `check_range` verified `[src_off, src_off + bytes)` and
             // `[dst_off, dst_off + bytes)` lie within their respective lengths,
+            // `check_d2d_non_overlapping` rejected overlapping intra-buffer ranges,
             // and `s` serializes encoding on stream 0 until `endEncoding()`.
             unsafe {
                 enc.copyFromBuffer_sourceOffset_toBuffer_destinationOffset_size(
@@ -459,7 +640,9 @@ impl GpuBackend for MetalGpuBackend {
         // Synchronize outside the stream lock so the d2d behaves like CUDA's
         // synchronous variant without blocking unrelated encoders.
         if let Some(cb) = cb {
-            cb.waitUntilCompleted();
+            let res = Self::wait_command_buffer("copy_d2d", &cb);
+            stream_lock.lock().clear_completed(&cb);
+            res?;
         }
         Ok(())
     }
@@ -484,6 +667,13 @@ impl GpuBackend for MetalGpuBackend {
         };
         Self::check_range("copy_d2d_async(src)", src_off, bytes, src_buf.length())?;
         Self::check_range("copy_d2d_async(dst)", dst_off, bytes, dst_buf.length())?;
+        check_d2d_non_overlapping(
+            "copy_d2d_async",
+            Retained::as_ptr(&src_buf) == Retained::as_ptr(&dst_buf),
+            src_off,
+            dst_off,
+            bytes,
+        )?;
 
         let stream_lock = self.stream_lock(stream)?;
         let mut s = stream_lock.lock();
@@ -528,7 +718,7 @@ impl GpuBackend for MetalGpuBackend {
         func: KernelHandle,
         grid: [u32; 3],
         block: [u32; 3],
-        _shared_mem: u32,
+        shared_mem: u32,
         stream: u64,
         args: &[KernelArg<'_>],
     ) -> Result<()> {
@@ -539,6 +729,14 @@ impl GpuBackend for MetalGpuBackend {
                 .cloned()
                 .ok_or_else(|| anyhow!("launch_typed: unknown kernel handle {}", func.0))?
         };
+        let aligned_shared_mem = validate_metal_launch_dims(
+            grid,
+            block,
+            args.len(),
+            pipeline.maxTotalThreadsPerThreadgroup(),
+            shared_mem,
+            self.device.maxThreadgroupMemoryLength(),
+        )?;
 
         // Snapshot the alloc registry once so we can both `useResource:` every
         // live buffer and resolve `KernelArg::Buffer` args consistently without
@@ -560,12 +758,7 @@ impl GpuBackend for MetalGpuBackend {
                     resolved_args.push(ResolvedArg::Buffer(buf, offset));
                 }
                 KernelArg::Bytes(b) => {
-                    if b.len() > 4096 {
-                        bail!(
-                            "launch_typed: arg #{idx} inline bytes length {} exceeds Metal's 4096-byte setBytes limit",
-                            b.len()
-                        );
-                    }
+                    validate_metal_inline_bytes(idx, b.len())?;
                     resolved_args.push(ResolvedArg::Bytes(b));
                 }
             }
@@ -578,6 +771,13 @@ impl GpuBackend for MetalGpuBackend {
             .computeCommandEncoder()
             .ok_or_else(|| anyhow!("computeCommandEncoder returned null"))?;
         enc.setComputePipelineState(&pipeline);
+        if aligned_shared_mem > 0 {
+            // SAFETY: `aligned_shared_mem` is a non-zero multiple of 16 bytes
+            // within `device.maxThreadgroupMemoryLength()`, validated above.
+            unsafe {
+                enc.setThreadgroupMemoryLength_atIndex(aligned_shared_mem, 0);
+            }
+        }
 
         // Mark every live allocation as in-use so Metal's automatic
         // hazard tracking keeps them resident. Cheap on Apple Silicon
@@ -632,9 +832,11 @@ impl GpuBackend for MetalGpuBackend {
 
     fn synchronize(&self, stream: u64) -> Result<()> {
         let stream_lock = self.stream_lock(stream)?;
-        let cb = stream_lock.lock().commit_in_flight();
+        let cb = stream_lock.lock().take_sync_target();
         if let Some(cb) = cb {
-            cb.waitUntilCompleted();
+            let res = Self::wait_command_buffer("synchronize", &cb);
+            stream_lock.lock().clear_completed(&cb);
+            res?;
         }
         Ok(())
     }
@@ -725,6 +927,43 @@ impl GpuBackend for MetalGpuBackend {
         Ok(())
     }
 
+    fn memset_u32_async(
+        &self,
+        ptr: DevicePtr,
+        value: u32,
+        count: usize,
+        stream: u64,
+    ) -> Result<()> {
+        let bytes_len = count
+            .checked_mul(4)
+            .ok_or_else(|| anyhow!("memset_u32_async: count * 4 overflow (count={count})"))?;
+        if bytes_len == 0 {
+            return Ok(());
+        }
+        let pattern = value.to_le_bytes();
+        if pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == pattern[3] {
+            return self.memset_async(ptr, pattern[0], bytes_len, stream);
+        }
+        // Non-uniform 32-bit pattern: drain `stream` first so UMA host writes
+        // execute in strict stream order after any earlier work on `stream`.
+        self.synchronize(stream)?;
+        let allocs = self.allocations.lock();
+        let (buf, offset) = Self::find_buffer(&allocs, ptr)
+            .ok_or_else(|| anyhow!("memset_u32_async: ptr {ptr} not allocated"))?;
+        Self::check_range("memset_u32_async", offset, bytes_len, buf.length())?;
+        let contents = buf.contents();
+        // SAFETY: `check_range` verified `offset + bytes_len <= buf.length()` without
+        // overflow, `buf` is a live `StorageModeShared` buffer retained by `allocs`,
+        // `stream` has been synchronized, and unaligned byte writes avoid alignment UB.
+        unsafe {
+            let base = (contents.as_ptr() as *mut u8).add(offset);
+            for i in 0..count {
+                std::ptr::copy_nonoverlapping(pattern.as_ptr(), base.add(i * 4), 4);
+            }
+        }
+        Ok(())
+    }
+
     fn total_memory(&self) -> Result<usize> {
         // On Apple Silicon UMA, "device memory" = system RAM. Probe
         // hw.memsize via sysctl for the authoritative number; fall
@@ -752,6 +991,7 @@ impl GpuBackend for MetalGpuBackend {
         slab.push(Arc::new(Mutex::new(MetalStream {
             queue,
             in_flight: None,
+            last_committed: None,
         })));
         // Direct slab index: slot 0 is default stream (handle 0), created
         // streams receive distinct handles 1, 2, ... without aliasing.
@@ -775,7 +1015,13 @@ impl GpuBackend for MetalGpuBackend {
     }
 
     fn record_event(&self, event: u64, stream: u64) -> Result<()> {
-        let (event_obj, value) = {
+        // Lock order: `stream_lock` -> `events` (matching `stream_wait_event`),
+        // validating stream and acquiring `cmd_buf` BEFORE advancing `slot.next`
+        // so failed calls never strand waiters and concurrent signals stay monotonic.
+        let stream_lock = self.stream_lock(stream)?;
+        let mut s = stream_lock.lock();
+        let cmd_buf = s.cmd_buf(stream)?;
+        {
             let mut slab = self.events.lock();
             let idx = usize::try_from(event)
                 .ok()
@@ -784,43 +1030,53 @@ impl GpuBackend for MetalGpuBackend {
             let slot = slab.get_mut(idx).and_then(Option::as_mut).ok_or_else(|| {
                 anyhow!("record_event: event handle {event} invalid or destroyed")
             })?;
-            let v = slot.next;
-            slot.next += 1;
-            (slot.event.clone(), v)
-        };
-        let stream_lock = self.stream_lock(stream)?;
-        let mut s = stream_lock.lock();
-        let cmd_buf = s.cmd_buf(stream)?;
-        // Encode the signal on the active command buffer and commit immediately
-        // so another stream waiting on this event never deadlocks on an
-        // uncommitted signal.
-        let proto: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*event_obj);
-        cmd_buf.encodeSignalEvent_value(proto, value);
+            let value = slot.next;
+            let next = value
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("record_event: event counter overflow"))?;
+            let proto: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*slot.event);
+            cmd_buf.encodeSignalEvent_value(proto, value);
+            slot.next = next;
+        }
+        // Commit immediately so another stream waiting on this event never
+        // deadlocks on an uncommitted signal; `last_committed` retains the CB.
         let _ = s.commit_in_flight();
         Ok(())
     }
 
     fn stream_wait_event(&self, stream: u64, event: u64) -> Result<()> {
-        let (event_obj, value) = {
-            let slab = self.events.lock();
-            let idx = usize::try_from(event)
-                .ok()
-                .and_then(|n| n.checked_sub(1))
-                .ok_or_else(|| anyhow!("stream_wait_event: invalid event handle {event}"))?;
-            let slot = slab.get(idx).and_then(Option::as_ref).ok_or_else(|| {
-                anyhow!("stream_wait_event: event handle {event} invalid or destroyed")
-            })?;
-            // Wait on the most-recently-recorded value (next - 1).
-            // If nothing has been recorded yet, slot.next is 1 and
-            // value is 0 — Metal treats wait-for-0 as a no-op.
-            (slot.event.clone(), slot.next.saturating_sub(1))
-        };
         let stream_lock = self.stream_lock(stream)?;
         let mut s = stream_lock.lock();
         let cmd_buf = s.cmd_buf(stream)?;
-        let proto: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*event_obj);
+        let slab = self.events.lock();
+        let idx = usize::try_from(event)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| anyhow!("stream_wait_event: invalid event handle {event}"))?;
+        let slot = slab.get(idx).and_then(Option::as_ref).ok_or_else(|| {
+            anyhow!("stream_wait_event: event handle {event} invalid or destroyed")
+        })?;
+        // Wait on the most-recently-recorded value (next - 1).
+        // If nothing has been recorded yet, slot.next is 1 and
+        // value is 0 — Metal treats wait-for-0 as a no-op.
+        let value = slot.next.saturating_sub(1);
+        let proto: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*slot.event);
         cmd_buf.encodeWaitForEvent_value(proto, value);
         Ok(())
+    }
+
+    fn poll_event(&self, event: u64) -> Result<bool> {
+        let slab = self.events.lock();
+        let idx = usize::try_from(event)
+            .ok()
+            .and_then(|n| n.checked_sub(1))
+            .ok_or_else(|| anyhow!("poll_event: invalid event handle {event}"))?;
+        let slot = slab
+            .get(idx)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| anyhow!("poll_event: event handle {event} invalid or destroyed"))?;
+        let target = slot.next.saturating_sub(1);
+        Ok(slot.event.signaledValue() >= target)
     }
 
     fn destroy_event(&self, event: u64) -> Result<()> {
@@ -894,3 +1150,48 @@ fn sysctl_memsize() -> Option<usize> {
 
 #[cfg(all(test, feature = "metal"))]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    #[test]
+    fn launch_dims_and_inline_bytes_reject_metal_ffi_violations() {
+        assert_eq!(
+            validate_metal_launch_dims([1, 1, 1], [64, 1, 1], 31, 1024, 0, 32_768).unwrap(),
+            0
+        );
+        assert_eq!(
+            validate_metal_launch_dims([1, 1, 1], [64, 1, 1], 4, 1024, 17, 32_768).unwrap(),
+            32
+        );
+        // > 31 args, zero grid/block, threadgroup limit, and shared_mem limit all fail closed.
+        assert!(validate_metal_launch_dims([1, 1, 1], [64, 1, 1], 32, 1024, 0, 32_768).is_err());
+        assert!(validate_metal_launch_dims([0, 1, 1], [64, 1, 1], 1, 1024, 0, 32_768).is_err());
+        assert!(validate_metal_launch_dims([1, 1, 1], [64, 0, 1], 1, 1024, 0, 32_768).is_err());
+        assert!(validate_metal_launch_dims([1, 1, 1], [32, 32, 2], 1, 1024, 0, 32_768).is_err());
+        assert!(
+            validate_metal_launch_dims([1, 1, 1], [64, 1, 1], 1, 1024, 32_769, 32_768).is_err()
+        );
+
+        // Empty or >4096 inline bytes fail closed.
+        assert!(validate_metal_inline_bytes(0, 0).is_err());
+        assert!(validate_metal_inline_bytes(0, 4).is_ok());
+        assert!(validate_metal_inline_bytes(0, 4096).is_ok());
+        assert!(validate_metal_inline_bytes(0, 4097).is_err());
+    }
+
+    #[test]
+    fn d2d_overlap_check_rejects_overlapping_same_buffer_ranges() {
+        // Distinct buffers with same offsets are fine.
+        assert!(check_d2d_non_overlapping("copy_d2d", false, 0, 0, 64).is_ok());
+        // Same buffer, disjoint adjacent ranges are fine.
+        assert!(check_d2d_non_overlapping("copy_d2d", true, 0, 64, 64).is_ok());
+        assert!(check_d2d_non_overlapping("copy_d2d", true, 64, 0, 64).is_ok());
+        // Same buffer, overlapping ranges fail closed.
+        assert!(check_d2d_non_overlapping("copy_d2d", true, 0, 0, 64).is_err());
+        assert!(check_d2d_non_overlapping("copy_d2d", true, 0, 32, 64).is_err());
+        assert!(check_d2d_non_overlapping("copy_d2d", true, 32, 0, 64).is_err());
+        assert!(check_d2d_non_overlapping("copy_d2d", true, usize::MAX - 8, 0, 16).is_err());
+    }
+}

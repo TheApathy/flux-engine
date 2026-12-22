@@ -32,8 +32,8 @@ pub const FQ15_SIGN1B_BYTES_PER_BLOCK: usize = 16;
 /// Default Gaussian-optimal ternary dead-zone threshold (`0.612 * sigma`).
 pub const FQ15_DEFAULT_TERNARY_THRESH: f32 = 0.612;
 
-/// Normalized `1 / sqrt(128)` factor for the 128-point FWHT.
-const INV_SQRT_128: f32 = 0.088_388_35;
+/// Normalized `1 / sqrt(128)` factor for the 128-point FWHT (`f64`).
+const INV_SQRT_128_F64: f64 = 0.088_388_347_648_318_45;
 
 /// Errors returned by FQ15 ternary encoding, decoding, and budget validation.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -77,23 +77,27 @@ pub enum Fq15Error {
 /// In-place normalized 128-point Fast Walsh-Hadamard Transform (`H_128 / sqrt(128)`).
 #[inline]
 pub fn fwht_128_inplace(block: &mut [f32; FQ15_BLOCK_K]) {
+    let mut buf = [0.0f64; FQ15_BLOCK_K];
+    for (dst, &src) in buf.iter_mut().zip(block.iter()) {
+        *dst = f64::from(src);
+    }
     let mut len = 1usize;
     while len < FQ15_BLOCK_K {
         let step = len * 2;
         let mut i = 0usize;
         while i < FQ15_BLOCK_K {
             for j in 0..len {
-                let u = block[i + j];
-                let v = block[i + j + len];
-                block[i + j] = u + v;
-                block[i + j + len] = u - v;
+                let u = buf[i + j];
+                let v = buf[i + j + len];
+                buf[i + j] = u + v;
+                buf[i + j + len] = u - v;
             }
             i += step;
         }
         len = step;
     }
-    for x in block.iter_mut() {
-        *x *= INV_SQRT_128;
+    for (dst, &src) in block.iter_mut().zip(buf.iter()) {
+        *dst = (src * INV_SQRT_128_F64) as f32;
     }
 }
 
@@ -188,7 +192,12 @@ impl Fq15Base3Tensor {
         cols: usize,
         thresh_mult: f32,
     ) -> Result<Self, Fq15Error> {
-        if rows == 0 || cols == 0 || !cols.is_multiple_of(FQ15_BLOCK_K) {
+        if rows == 0
+            || cols == 0
+            || !cols.is_multiple_of(FQ15_BLOCK_K)
+            || !thresh_mult.is_finite()
+            || thresh_mult < 0.0
+        {
             return Err(Fq15Error::InvalidShape { rows, cols });
         }
         let expected = rows
@@ -199,6 +208,9 @@ impl Fq15Base3Tensor {
                 expected,
                 actual: weights.len(),
             });
+        }
+        if weights.iter().any(|w| !w.is_finite()) {
+            return Err(Fq15Error::InvalidShape { rows, cols });
         }
 
         let blocks_per_row = cols / FQ15_BLOCK_K;
@@ -295,6 +307,12 @@ impl Fq15Base3Tensor {
     /// # Errors
     /// Returns [`Fq15Error`] if `x_rot.len() != self.cols` or any packed byte is invalid.
     pub fn matvec_rotated(&self, x_rot: &[f32]) -> Result<Vec<f32>, Fq15Error> {
+        if self.rows == 0 || self.cols == 0 || !self.cols.is_multiple_of(FQ15_BLOCK_K) {
+            return Err(Fq15Error::InvalidShape {
+                rows: self.rows,
+                cols: self.cols,
+            });
+        }
         if x_rot.len() != self.cols {
             return Err(Fq15Error::LengthMismatch {
                 expected: self.cols,
@@ -302,7 +320,43 @@ impl Fq15Base3Tensor {
             });
         }
         let blocks_per_row = self.cols / FQ15_BLOCK_K;
-        let row_stride_bytes = blocks_per_row * FQ15_BASE3_BYTES_PER_BLOCK;
+        let expected_blocks =
+            self.rows
+                .checked_mul(blocks_per_row)
+                .ok_or(Fq15Error::InvalidShape {
+                    rows: self.rows,
+                    cols: self.cols,
+                })?;
+        let row_stride_bytes = blocks_per_row
+            .checked_mul(FQ15_BASE3_BYTES_PER_BLOCK)
+            .ok_or(Fq15Error::InvalidShape {
+                rows: self.rows,
+                cols: self.cols,
+            })?;
+        let expected_packed = expected_blocks
+            .checked_mul(FQ15_BASE3_BYTES_PER_BLOCK)
+            .ok_or(Fq15Error::InvalidShape {
+                rows: self.rows,
+                cols: self.cols,
+            })?;
+        if self.row_scales.len() != self.rows {
+            return Err(Fq15Error::LengthMismatch {
+                expected: self.rows,
+                actual: self.row_scales.len(),
+            });
+        }
+        if self.block_scales.len() != expected_blocks {
+            return Err(Fq15Error::LengthMismatch {
+                expected: expected_blocks,
+                actual: self.block_scales.len(),
+            });
+        }
+        if self.packed.len() != expected_packed {
+            return Err(Fq15Error::LengthMismatch {
+                expected: expected_packed,
+                actual: self.packed.len(),
+            });
+        }
         let mut out = vec![0.0f32; self.rows];
 
         for (r, out_val) in out.iter_mut().enumerate() {
@@ -369,6 +423,9 @@ impl Fq15Sign1bTensor {
                 expected,
                 actual: weights.len(),
             });
+        }
+        if weights.iter().any(|w| !w.is_finite()) {
+            return Err(Fq15Error::InvalidShape { rows, cols });
         }
 
         let blocks_per_row = cols / FQ15_BLOCK_K;
@@ -440,6 +497,12 @@ impl Fq15Sign1bTensor {
     /// # Errors
     /// Returns [`Fq15Error::LengthMismatch`] if `x_rot.len() != self.cols`.
     pub fn matvec_rotated(&self, x_rot: &[f32]) -> Result<Vec<f32>, Fq15Error> {
+        if self.rows == 0 || self.cols == 0 || !self.cols.is_multiple_of(FQ15_BLOCK_K) {
+            return Err(Fq15Error::InvalidShape {
+                rows: self.rows,
+                cols: self.cols,
+            });
+        }
         if x_rot.len() != self.cols {
             return Err(Fq15Error::LengthMismatch {
                 expected: self.cols,
@@ -447,7 +510,43 @@ impl Fq15Sign1bTensor {
             });
         }
         let blocks_per_row = self.cols / FQ15_BLOCK_K;
-        let row_stride_bytes = blocks_per_row * FQ15_SIGN1B_BYTES_PER_BLOCK;
+        let expected_blocks =
+            self.rows
+                .checked_mul(blocks_per_row)
+                .ok_or(Fq15Error::InvalidShape {
+                    rows: self.rows,
+                    cols: self.cols,
+                })?;
+        let row_stride_bytes = blocks_per_row
+            .checked_mul(FQ15_SIGN1B_BYTES_PER_BLOCK)
+            .ok_or(Fq15Error::InvalidShape {
+                rows: self.rows,
+                cols: self.cols,
+            })?;
+        let expected_packed = expected_blocks
+            .checked_mul(FQ15_SIGN1B_BYTES_PER_BLOCK)
+            .ok_or(Fq15Error::InvalidShape {
+                rows: self.rows,
+                cols: self.cols,
+            })?;
+        if self.row_scales.len() != self.rows {
+            return Err(Fq15Error::LengthMismatch {
+                expected: self.rows,
+                actual: self.row_scales.len(),
+            });
+        }
+        if self.block_scales.len() != expected_blocks {
+            return Err(Fq15Error::LengthMismatch {
+                expected: expected_blocks,
+                actual: self.block_scales.len(),
+            });
+        }
+        if self.packed.len() != expected_packed {
+            return Err(Fq15Error::LengthMismatch {
+                expected: expected_packed,
+                actual: self.packed.len(),
+            });
+        }
         let mut out = vec![0.0f32; self.rows];
 
         for (r, out_val) in out.iter_mut().enumerate() {
@@ -702,5 +801,40 @@ mod tests {
         // Non-multiple-of-128 dimensions use div_ceil(128) (nonzero blocks).
         let odd_b = dsv41_single_spark_budget(1, 1, 1, 0, 64, 64).unwrap();
         assert!(odd_b.total_bytes > 0);
+    }
+
+    #[test]
+    fn regression_fwht_1e37_no_overflow_and_matvec_validation() {
+        let w = vec![1e37_f32; 128];
+        let b3 = Fq15Base3Tensor::encode(&w, 1, 128, 0.7).unwrap();
+        let y_b3 = b3.matvec_rotated(&vec![1.0_f32; 128]).unwrap();
+        assert!(b3.row_scales[0].is_finite() && b3.row_scales[0] > 0.0);
+        assert!(y_b3[0].is_finite() && y_b3[0] > 0.0);
+
+        let s1 = Fq15Sign1bTensor::encode(&w, 1, 128).unwrap();
+        let y_s1 = s1.matvec_rotated(&vec![1.0_f32; 128]).unwrap();
+        assert!(s1.row_scales[0].is_finite() && s1.row_scales[0] > 0.0);
+        assert!(y_s1[0].is_finite());
+
+        assert!(Fq15Base3Tensor::encode(&vec![f32::NAN; 128], 1, 128, 0.7).is_err());
+        assert!(Fq15Base3Tensor::encode(&w, 1, 128, f32::NAN).is_err());
+        assert!(Fq15Sign1bTensor::encode(&vec![f32::INFINITY; 128], 1, 128).is_err());
+
+        let bad_b3 = Fq15Base3Tensor {
+            rows: 1,
+            cols: 128,
+            packed: vec![],
+            block_scales: vec![],
+            row_scales: vec![],
+        };
+        assert!(bad_b3.matvec_rotated(&vec![1.0_f32; 128]).is_err());
+        let bad_s1 = Fq15Sign1bTensor {
+            rows: 1,
+            cols: 128,
+            packed: vec![],
+            block_scales: vec![],
+            row_scales: vec![],
+        };
+        assert!(bad_s1.matvec_rotated(&vec![1.0_f32; 128]).is_err());
     }
 }

@@ -127,7 +127,22 @@ impl SamplingParams {
     }
 
     pub fn is_greedy(&self) -> bool {
-        self.temperature == 0.0
+        !self.temperature.is_finite() || self.temperature <= 0.0
+    }
+}
+
+/// Keep post-penalty / post-bias finite logits within `[-f32::MAX, f32::MAX]` so
+/// extreme penalties never convert a finite logit into `+Inf`, `-Inf`, or `NaN`,
+/// while leaving pre-existing non-finite masks (e.g. `-Inf`) untouched.
+#[inline]
+pub(super) fn clamp_finite_logit(before: f32, after: f32) -> f32 {
+    if !before.is_finite() {
+        return before;
+    }
+    if after.is_nan() {
+        before
+    } else {
+        after.clamp(-f32::MAX, f32::MAX)
     }
 }
 
@@ -143,7 +158,10 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn new(vocab_size: usize) -> Self {
-        let logits_host = vec![0u8; vocab_size * 2]; // BF16 from GPU
+        let byte_len = vocab_size
+            .checked_mul(2)
+            .expect("Sampler::new: vocab_size * 2 overflows usize");
+        let logits_host = vec![0u8; byte_len]; // BF16 from GPU
         let logits_f32 = vec![0.0f32; vocab_size]; // FP32 for sampling
         Self {
             logits_host,
@@ -154,7 +172,10 @@ impl Sampler {
 
     /// Copy BF16 logits from GPU, expand to FP32, return FP32 slice.
     fn fetch_logits_f32(&mut self, logits_ptr: DevicePtr, gpu: &dyn GpuBackend) -> Result<&[f32]> {
-        let byte_len = self.vocab_size * 2;
+        let byte_len = self
+            .vocab_size
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("Sampler: vocab_size * 2 overflow"))?;
         gpu.copy_d2h(logits_ptr, &mut self.logits_host[..byte_len])?;
         // BF16 → FP32 expansion: full precision for sampling
         for i in 0..self.vocab_size {
@@ -175,7 +196,10 @@ impl Sampler {
     ) -> Result<u32> {
         if params.is_greedy() && params.logit_bias.is_empty() {
             // Greedy without logit_bias: BF16 argmax is fine (argmax is robust to BF16 quantization)
-            let byte_len = self.vocab_size * 2;
+            let byte_len = self
+                .vocab_size
+                .checked_mul(2)
+                .ok_or_else(|| anyhow::anyhow!("Sampler::sample: vocab_size * 2 overflow"))?;
             gpu.copy_d2h(logits_ptr, &mut self.logits_host[..byte_len])?;
             return Ok(argmax_bf16(&self.logits_host[..byte_len]));
         }
@@ -202,18 +226,31 @@ impl Sampler {
         params: &[&SamplingParams],
         gpu: &dyn GpuBackend,
     ) -> Result<Vec<u32>> {
-        let total_bytes = batch_size * self.vocab_size * 2; // BF16
+        if batch_size == 0 {
+            return Ok(Vec::new());
+        }
+        anyhow::ensure!(
+            !params.is_empty(),
+            "Sampler::sample_batch: params must be non-empty when batch_size > 0 (batch_size={batch_size})"
+        );
+        let stride_bf16 = self
+            .vocab_size
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("Sampler::sample_batch: vocab_size * 2 overflow"))?;
+        let total_bytes = batch_size.checked_mul(stride_bf16).ok_or_else(|| {
+            anyhow::anyhow!("Sampler::sample_batch: batch_size * vocab_size * 2 overflow")
+        })?;
         if self.logits_host.len() < total_bytes {
             self.logits_host.resize(total_bytes, 0);
         }
         gpu.copy_d2h(logits_ptr, &mut self.logits_host[..total_bytes])?;
 
-        let stride_bf16 = self.vocab_size * 2;
+        let default_params = params[0];
         let mut tokens = Vec::with_capacity(batch_size);
         for i in 0..batch_size {
             let start = i * stride_bf16;
             let end = start + stride_bf16;
-            let p = params.get(i).copied().unwrap_or(params[0]);
+            let p = params.get(i).copied().unwrap_or(default_params);
             tokens.push(if p.is_greedy() && p.logit_bias.is_empty() {
                 argmax_bf16(&self.logits_host[start..end])
             } else {
@@ -252,6 +289,9 @@ impl Sampler {
 /// frequency: `logit -= penalty * (ngram_len - 2) * count`.
 pub fn apply_lz_penalty(logits: &mut [f32], history: &[u32], penalty: f32) {
     use std::collections::HashSet;
+    if !penalty.is_finite() || penalty == 0.0 {
+        return;
+    }
     // Window the history to last 256 tokens to avoid penalizing
     // cross-turn structural repetition (e.g., JSON keys in tool calls).
     const LZ_WINDOW: usize = 256;
@@ -278,7 +318,9 @@ pub fn apply_lz_penalty(logits: &mut [f32], history: &[u32], penalty: f32) {
                 .filter(|w| w[..ngram_len - 1] == *suffix && w[ngram_len - 1] == candidate)
                 .count();
             if count > 0 {
-                logits[candidate as usize] -= penalty * (ngram_len as f32 - 2.0) * count as f32;
+                let slot = &mut logits[candidate as usize];
+                let delta = penalty * (ngram_len as f32 - 2.0) * count as f32;
+                *slot = clamp_finite_logit(*slot, *slot - delta);
             }
         }
     }
@@ -360,7 +402,12 @@ pub fn apply_dry_penalty(
     allowed_length: u32,
     breakers: &[u32],
 ) {
-    if history.is_empty() || multiplier == 0.0 {
+    if history.is_empty()
+        || !multiplier.is_finite()
+        || multiplier == 0.0
+        || !base.is_finite()
+        || base < 0.0
+    {
         return;
     }
     let n = logits.len();
@@ -370,7 +417,8 @@ pub fn apply_dry_penalty(
         if token_idx < n {
             let exp = i32::try_from(len.saturating_sub(allowed)).unwrap_or(i32::MAX);
             let penalty = multiplier * base.powi(exp);
-            logits[token_idx] -= penalty;
+            let slot = &mut logits[token_idx];
+            *slot = clamp_finite_logit(*slot, *slot - penalty);
         }
     }
 }
@@ -407,7 +455,11 @@ pub fn apply_penalties_and_bias(
     // produce inf for positive logits and 0 for negative, poisoning the
     // distribution. (Caller intent for 0.0 is unclear; treat as no-op.)
     let rep_penalty = params.repetition_penalty;
-    if rep_penalty != 1.0 && rep_penalty > 0.0 && !token_history.is_empty() {
+    if rep_penalty.is_finite()
+        && rep_penalty != 1.0
+        && rep_penalty > 0.0
+        && !token_history.is_empty()
+    {
         let window = params.repetition_penalty_window as usize;
         let effective = if window > 0 && window < token_history.len() {
             &token_history[token_history.len() - window..]
@@ -423,11 +475,13 @@ pub fn apply_penalties_and_bias(
         for tid in seen {
             if (tid as usize) < n {
                 let logit = &mut logits[tid as usize];
-                if *logit > 0.0 {
-                    *logit /= rep_penalty;
+                let before = *logit;
+                let after = if before > 0.0 {
+                    before / rep_penalty
                 } else {
-                    *logit *= rep_penalty;
-                }
+                    before * rep_penalty
+                };
+                *logit = clamp_finite_logit(before, after);
             }
         }
     }
@@ -435,8 +489,16 @@ pub fn apply_penalties_and_bias(
     // ── 0b. OpenAI-style additive penalties (presence + frequency) ──
     // Presence: z'ⱼ = zⱼ − β (flat, if token appeared at all)
     // Frequency: z'ⱼ = zⱼ − α · cⱼ (proportional to occurrence count)
-    let freq_pen = params.frequency_penalty;
-    let pres_pen = params.presence_penalty;
+    let freq_pen = if params.frequency_penalty.is_finite() {
+        params.frequency_penalty
+    } else {
+        0.0
+    };
+    let pres_pen = if params.presence_penalty.is_finite() {
+        params.presence_penalty
+    } else {
+        0.0
+    };
     if (freq_pen != 0.0 || pres_pen != 0.0) && !token_history.is_empty() {
         let window = params.repetition_penalty_window as usize;
         let effective = if window > 0 && window < token_history.len() {
@@ -451,18 +513,21 @@ pub fn apply_penalties_and_bias(
         }
         for (&tid, &count) in &counts {
             if (tid as usize) < n {
-                logits[tid as usize] -= freq_pen * count as f32 + pres_pen;
+                let slot = &mut logits[tid as usize];
+                let delta = freq_pen * count as f32 + pres_pen;
+                *slot = clamp_finite_logit(*slot, *slot - delta);
             }
         }
     }
 
     // ── 0c. LZ penalty: penalize tokens that extend repeated n-gram patterns ──
-    if params.lz_penalty > 0.0 && token_history.len() >= 4 {
+    if params.lz_penalty.is_finite() && params.lz_penalty > 0.0 && token_history.len() >= 4 {
         apply_lz_penalty(logits, token_history, params.lz_penalty);
     }
 
     // ── 0d. DRY penalty: exponential penalty for extending repeated sequences ──
-    if params.dry_multiplier > 0.0 && token_history.len() >= 3 {
+    if params.dry_multiplier.is_finite() && params.dry_multiplier > 0.0 && token_history.len() >= 3
+    {
         apply_dry_penalty(
             logits,
             token_history,
@@ -475,8 +540,9 @@ pub fn apply_penalties_and_bias(
 
     // ── 0e. Logit bias: additive per-token bias ──
     for &(tid, bias) in &params.logit_bias {
-        if (tid as usize) < n {
-            logits[tid as usize] += bias;
+        if (tid as usize) < n && bias.is_finite() {
+            let slot = &mut logits[tid as usize];
+            *slot = clamp_finite_logit(*slot, *slot + bias);
         }
     }
 }

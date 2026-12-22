@@ -4,7 +4,7 @@
 /// The scheduler enforces exclusive drain-and-serialize execution for image
 /// requests when `max_batch_size > 1`, so any non-zero batch size is safe;
 /// still enforce vision capability, context, and image-count bounds here.
-pub(super) fn validate(
+pub(in crate::api) fn validate(
     image_count: usize,
     has_vision: bool,
     max_batch_size: usize,

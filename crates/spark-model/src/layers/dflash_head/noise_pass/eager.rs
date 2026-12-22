@@ -702,6 +702,11 @@ impl BlockDiffusionDraftHead {
                         && !self.scratch.selector_q_candidates.is_null(),
                     "sampled DFlash selector kernel or scratch is unavailable"
                 );
+                // Multi-pass DeepLoop reuses the single-slot sequence-owned pinned staging
+                // buffers; drain the previous pass's async H2D DMA before rewriting them.
+                if loop_pass > 0 {
+                    gpu.synchronize(stream)?;
+                }
                 // Validate and encode both pinned tables before launching either
                 // async H2D transfer so a validation failure never leaves a
                 // partial transfer in flight.

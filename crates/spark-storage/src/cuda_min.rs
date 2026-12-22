@@ -45,11 +45,23 @@ pub fn mem_info() -> Result<(usize, usize)> {
 }
 
 pub struct CudaCtx {
-    pub ctx: u64,
-    pub stream: u64,
+    ctx: u64,
+    stream: u64,
 }
 
 impl CudaCtx {
+    /// Raw `CUcontext` handle owned by this wrapper.
+    #[must_use]
+    pub const fn ctx(&self) -> u64 {
+        self.ctx
+    }
+
+    /// Raw `CUstream` handle owned by this wrapper.
+    #[must_use]
+    pub const fn stream(&self) -> u64 {
+        self.stream
+    }
+
     pub fn new(ordinal: i32) -> Result<Self> {
         // SAFETY: All out-pointers (`&mut dev`, `&mut ctx`, `&mut stream`) are valid
         // aligned locals, and `ctx` is destroyed if `cuStreamCreate` fails.
@@ -91,11 +103,23 @@ impl Drop for CudaCtx {
 }
 
 pub struct DeviceBuffer {
-    pub ptr: u64,
-    pub bytes: usize,
+    ptr: u64,
+    bytes: usize,
 }
 
 impl DeviceBuffer {
+    /// Raw `CUdeviceptr` owned by this allocation.
+    #[must_use]
+    pub const fn ptr(&self) -> u64 {
+        self.ptr
+    }
+
+    /// Size of this device allocation in bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub fn new(bytes: usize) -> Result<Self> {
         let mut p = 0u64;
         // SAFETY: `&mut p` is a valid aligned `CUdeviceptr` out-pointer in the active context.

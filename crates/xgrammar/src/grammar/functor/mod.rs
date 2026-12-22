@@ -49,9 +49,11 @@ pub use lookahead::LookaheadAssertionAnalyzer;
 pub use mutator::{GrammarMutator, MutatorState};
 pub use normalizer::{GrammarNormalizer, RootRuleRenamer, SingleElementExprEliminator};
 pub use optimizer::{
-    ByteStringFuser, DeadCodeEliminator, GrammarOptimizer, RepetitionNormalizer, RuleInliner,
+    ByteStringFuser, DeadCodeEliminator, GrammarOptimizer, OptimizeError, RepetitionNormalizer,
+    RuleInliner,
 };
-pub use structure_normalizer::StructureNormalizer;
+pub use structure_normalizer::{NormalizeError, StructureNormalizer};
+pub use tag_dispatch_fsm::validate_tag_dispatch_spec;
 
 #[cfg(test)]
 mod integration_tests {

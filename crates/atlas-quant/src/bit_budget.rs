@@ -137,9 +137,14 @@ fn escape_json(s: &str) -> String {
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
+            '\x08' => out.push_str("\\b"),
+            '\x0C' => out.push_str("\\f"),
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c => out.push(c),
         }
     }
@@ -221,7 +226,13 @@ pub fn allocate_kl_guided_budget(
             }
         }
         let hull = convex_pareto_frontier(&cand.options);
-        min_bytes = min_bytes.saturating_add(hull[0].bytes);
+        min_bytes =
+            min_bytes
+                .checked_add(hull[0].bytes)
+                .ok_or(BitBudgetError::InfeasibleBudget {
+                    min_bytes: u64::MAX,
+                    target_bytes,
+                })?;
         total_weights = total_weights.saturating_add(cand.num_weights);
         frontiers.push(hull);
     }
@@ -238,35 +249,37 @@ pub fn allocate_kl_guided_budget(
 
     // Repeatedly pick the steepest feasible (-ΔKL / Δbytes) upgrade step.
     loop {
-        let mut best: Option<(usize, usize, f64, u64)> = None; // (layer, next_idx, slope, delta_bytes)
+        let mut best: Option<(usize, usize, f64, u64, u64)> = None; // (layer, next_idx, slope, delta_bytes, next_used)
         for (layer_i, hull) in frontiers.iter().enumerate() {
             let cur_i = chosen_idx[layer_i];
             let cur = hull[cur_i];
-            // Check next step on hull (and allow jumping past an oversized next hull step if a smaller non-hull step existed? Hull has strictly increasing bytes, so check cur_i + 1).
+            // Check next step on hull (hull has strictly increasing bytes, so check cur_i + 1).
             if cur_i + 1 < hull.len() {
                 let next = hull[cur_i + 1];
                 let delta_bytes = next.bytes - cur.bytes;
-                if used_bytes.saturating_add(delta_bytes) <= target_bytes {
+                if let Some(next_used) = used_bytes.checked_add(delta_bytes)
+                    && next_used <= target_bytes
+                {
                     let slope = (cur.kl_divergence - next.kl_divergence) / delta_bytes as f64;
                     let is_better = match best {
                         None => true,
-                        Some((_, _, best_slope, best_db)) => {
+                        Some((_, _, best_slope, best_db, _)) => {
                             slope > best_slope
                                 || ((slope - best_slope).abs() <= f64::EPSILON
                                     && delta_bytes < best_db)
                         }
                     };
                     if is_better {
-                        best = Some((layer_i, cur_i + 1, slope, delta_bytes));
+                        best = Some((layer_i, cur_i + 1, slope, delta_bytes, next_used));
                     }
                 }
             }
         }
-        let Some((layer_i, next_i, _, delta_bytes)) = best else {
+        let Some((layer_i, next_i, _, _, next_used)) = best else {
             break;
         };
         chosen_idx[layer_i] = next_i;
-        used_bytes += delta_bytes;
+        used_bytes = next_used;
     }
 
     let mut allocations = Vec::with_capacity(candidates.len());
@@ -372,5 +385,76 @@ mod tests {
             allocate_kl_guided_budget(&bad, 100),
             Err(BitBudgetError::InvalidKl { .. })
         ));
+    }
+
+    #[test]
+    fn allocator_prevents_u64_overflow_and_escapes_json_controls() {
+        let candidates = vec![
+            LayerBudgetCandidate {
+                layer_id: "l0\x01".into(),
+                num_weights: 100,
+                options: vec![LayerRateOption {
+                    rate: TrellisRate::K2,
+                    bytes: u64::MAX - 10,
+                    kl_divergence: 1.0,
+                }],
+            },
+            LayerBudgetCandidate {
+                layer_id: "l1".into(),
+                num_weights: 100,
+                options: vec![
+                    LayerRateOption {
+                        rate: TrellisRate::K2,
+                        bytes: 5,
+                        kl_divergence: 1.0,
+                    },
+                    LayerRateOption {
+                        rate: TrellisRate::K3,
+                        bytes: 15,
+                        kl_divergence: 0.5,
+                    },
+                ],
+            },
+        ];
+        // Upgrade l1 K2->K3 would overflow u64::MAX; must stay at K2 without panic or wrap.
+        let plan = allocate_kl_guided_budget(&candidates, u64::MAX).expect("valid min_bytes");
+        assert_eq!(plan.total_bytes, u64::MAX - 5);
+        assert_eq!(plan.allocations[1].rate, TrellisRate::K2);
+
+        // Minimum bytes overflowing u64 must be rejected as infeasible.
+        let overflow_min = vec![
+            LayerBudgetCandidate {
+                layer_id: "a".into(),
+                num_weights: 10,
+                options: vec![LayerRateOption {
+                    rate: TrellisRate::K2,
+                    bytes: u64::MAX - 5,
+                    kl_divergence: 1.0,
+                }],
+            },
+            LayerBudgetCandidate {
+                layer_id: "b".into(),
+                num_weights: 10,
+                options: vec![LayerRateOption {
+                    rate: TrellisRate::K2,
+                    bytes: 10,
+                    kl_divergence: 1.0,
+                }],
+            },
+        ];
+        assert!(matches!(
+            allocate_kl_guided_budget(&overflow_min, u64::MAX),
+            Err(BitBudgetError::InfeasibleBudget { .. })
+        ));
+
+        let json = plan.to_width_profile_json("prof\x00\x1fx");
+        assert!(
+            !json
+                .bytes()
+                .any(|b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid RFC 8259 JSON");
+        assert_eq!(parsed["profile"].as_str(), Some("prof\x00\x1fx"));
+        assert_eq!(parsed["layers"][0]["layer_id"].as_str(), Some("l0\x01"));
     }
 }

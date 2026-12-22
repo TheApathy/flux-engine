@@ -113,7 +113,7 @@ impl<'a> MaskGenerator<'a> {
             .expect("rule must have a per-rule FSM");
         for edge in fsm.fsm().edges(self.init_state.element_id as usize) {
             if edge.is_char_range() {
-                for c in edge.min..=edge.max {
+                for c in i32::from(edge.min)..=edge.max {
                     mask[c as usize] = true;
                 }
             }

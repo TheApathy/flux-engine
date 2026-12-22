@@ -118,7 +118,7 @@ class RoutedBackingSourceTests(unittest.TestCase):
     def test_eager_bases_follow_preflight_and_precede_the_first_shard_read(self):
         load = self.loader.split("fn load(", 1)[1]
         plan = load.index("RoutedBackingLoad::plan_from_parsed(")
-        preflight_refusal = load.index("if peak.saturating_add(oom_reserve_bytes) > free {")
+        preflight_refusal = load.index("if required > free {")
         audit = load.index("let mut allocation_audit = FastLoadAllocationAudit::default();")
         eager = load.index("if self.grouped_routed_originals_eager {")
         first_shard = load.index("load_shards_zerocopy(")
@@ -287,7 +287,7 @@ class RoutedBackingSourceTests(unittest.TestCase):
         self.assertIn("!allocation.grouped && !allocation.quarantined", self.life)
         self.assertIn("non-owning grouped view cannot be freed individually", self.life)
         bulk = self.life.split("pub(super) fn take_releasable", 1)[1].split("#[cfg(test)]", 1)[0]
-        self.assertIn("!allocation.grouped && !allocation.quarantined", bulk)
+        self.assertIn("!allocation.grouped&&!allocation.quarantined", "".join(bulk.split()))
         retain = self.life.split("pub(super) fn retain(", 1)[1].split("pub(super) fn release(", 1)[0]
         self.assertIn('ensure!(!self.quarantined, "grouped allocation is quarantined")', retain)
 

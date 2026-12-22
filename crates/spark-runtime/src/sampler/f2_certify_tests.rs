@@ -174,3 +174,38 @@ fn edits_apply_in_order_exactly_like_the_host() {
     assert_eq!(PreF2Edit::NegInf.encode(), (1, 0.0));
     assert_eq!(PreF2Edit::Sub(10.0).encode(), (0, 10.0));
 }
+
+#[test]
+fn certify_rejects_negative_error_weights_and_oversized_n() {
+    let neg_weighted = SumExpStats {
+        max: 0.0,
+        sum: 100.0,
+        weighted: -2.0e9,
+        term_err: 0.0,
+        n: 1024,
+        nonfinite: false,
+    };
+    assert_eq!(certify(&neg_weighted), None);
+
+    let neg_term = SumExpStats {
+        max: 0.0,
+        sum: 100.0,
+        weighted: 0.0,
+        term_err: -2.0e9,
+        n: 1024,
+        nonfinite: false,
+    };
+    assert_eq!(certify(&neg_term), None);
+
+    let zero_n = SumExpStats {
+        n: 0,
+        ..stats(1.001)
+    };
+    assert_eq!(certify(&zero_n), None);
+
+    let huge_n = SumExpStats {
+        n: 39_392_905,
+        ..stats(1.001)
+    };
+    assert_eq!(certify(&huge_n), None);
+}

@@ -41,6 +41,10 @@ pub fn generate(
     if params.max_tokens == 0 {
         return Ok(empty_length_result());
     }
+    anyhow::ensure!(
+        !prompt_tokens.is_empty(),
+        "generate requires at least one prompt token"
+    );
     let mut seq = model.alloc_sequence()?;
     let stream = 0u64; // Default CUDA stream.
 
@@ -121,6 +125,10 @@ where
     if params.max_tokens == 0 {
         return Ok(empty_length_result());
     }
+    anyhow::ensure!(
+        !prompt_tokens.is_empty(),
+        "generate_streaming requires at least one prompt token"
+    );
     let mut seq = model.alloc_sequence()?;
     let stream = 0u64;
 
@@ -205,6 +213,10 @@ pub fn generate_speculative(
     if params.max_tokens == 0 {
         return Ok(empty_length_result());
     }
+    anyhow::ensure!(
+        !prompt_tokens.is_empty(),
+        "generate_speculative requires at least one prompt token"
+    );
     model.generate_speculative(prompt_tokens, params, num_drafts)
 }
 

@@ -882,14 +882,15 @@ impl ResidencySetPlan {
         if self.desired.contains_key(&id) {
             return Err(MetalSparsePageError::DuplicateResidencyResource { id });
         }
-        let requested_bytes = self.desired_bytes.saturating_add(byte_len);
+        let requested_u128 = u128::from(self.desired_bytes as u64) + u128::from(byte_len as u64);
+        let budget_u128 = u128::from(self.budget_bytes as u64);
         let mut evicted = Vec::new();
 
-        if requested_bytes > self.budget_bytes {
+        if requested_u128 > budget_u128 {
             match overflow {
                 ResidencyOverflowPolicy::Reject => {
                     return Err(MetalSparsePageError::ResidencyBudgetExceeded {
-                        requested_bytes,
+                        requested_bytes: usize::try_from(requested_u128).unwrap_or(usize::MAX),
                         budget_bytes: self.budget_bytes,
                     });
                 }
@@ -900,7 +901,7 @@ impl ResidencySetPlan {
                             budget_bytes: self.budget_bytes,
                         });
                     }
-                    let deficit = requested_bytes - self.budget_bytes;
+                    let deficit_u128 = requested_u128 - budget_u128;
                     let mut candidates: Vec<(ResidencyTier, u64, ResidencyResourceId, usize)> =
                         self.desired
                             .values()
@@ -915,24 +916,28 @@ impl ResidencySetPlan {
                             .then_with(|| a.2.cmp(&b.2))
                     });
 
-                    let mut freed = 0usize;
+                    let mut freed_u128 = 0u128;
                     let mut victims = Vec::new();
                     for (_, _, cand_id, cand_bytes) in candidates {
                         victims.push(cand_id);
-                        freed = freed.saturating_add(cand_bytes);
-                        if freed >= deficit {
+                        freed_u128 += u128::from(cand_bytes as u64);
+                        if freed_u128 >= deficit_u128 {
                             break;
                         }
                     }
-                    if freed < deficit {
+                    if freed_u128 < deficit_u128 {
                         return Err(MetalSparsePageError::ResidencyBudgetExceeded {
-                            requested_bytes: requested_bytes.saturating_sub(freed),
+                            requested_bytes: usize::try_from(
+                                requested_u128.saturating_sub(freed_u128),
+                            )
+                            .unwrap_or(usize::MAX),
                             budget_bytes: self.budget_bytes,
                         });
                     }
                     for victim_id in victims {
                         if let Some(removed) = self.desired.remove(&victim_id) {
-                            self.desired_bytes -= removed.byte_len;
+                            self.desired_bytes =
+                                self.desired_bytes.saturating_sub(removed.byte_len);
                             evicted.push(victim_id);
                         }
                     }
@@ -940,6 +945,18 @@ impl ResidencySetPlan {
             }
         }
 
+        let next_desired = self.desired_bytes.checked_add(byte_len).ok_or(
+            MetalSparsePageError::ResidencyBudgetExceeded {
+                requested_bytes: usize::MAX,
+                budget_bytes: self.budget_bytes,
+            },
+        )?;
+        if next_desired > self.budget_bytes {
+            return Err(MetalSparsePageError::ResidencyBudgetExceeded {
+                requested_bytes: next_desired,
+                budget_bytes: self.budget_bytes,
+            });
+        }
         self.insert_seq = self.insert_seq.saturating_add(1);
         self.desired.insert(
             id,
@@ -951,14 +968,14 @@ impl ResidencySetPlan {
                 generation: self.insert_seq,
             },
         );
-        self.desired_bytes += byte_len;
+        self.desired_bytes = next_desired;
         Ok(evicted)
     }
 
     /// Remove `id` from the desired residency set if present.
     pub fn remove_resource(&mut self, id: ResidencyResourceId) -> Option<ResidencySetEntry> {
         let removed = self.desired.remove(&id)?;
-        self.desired_bytes -= removed.byte_len;
+        self.desired_bytes = self.desired_bytes.saturating_sub(removed.byte_len);
         Some(removed)
     }
 
@@ -977,7 +994,13 @@ impl ResidencySetPlan {
         let Some(existing) = self.desired.get(&id) else {
             return Err(MetalSparsePageError::UnknownResidencyResource { id });
         };
-        let next_total = (self.desired_bytes - existing.byte_len).saturating_add(new_byte_len);
+        let base_bytes = self.desired_bytes.saturating_sub(existing.byte_len);
+        let next_total = base_bytes.checked_add(new_byte_len).ok_or(
+            MetalSparsePageError::ResidencyBudgetExceeded {
+                requested_bytes: usize::MAX,
+                budget_bytes: self.budget_bytes,
+            },
+        )?;
         if next_total > self.budget_bytes {
             return Err(MetalSparsePageError::ResidencyBudgetExceeded {
                 requested_bytes: next_total,
@@ -1762,6 +1785,79 @@ mod tests {
         plan.update_byte_len(kv, 350).expect("fits exact budget");
         assert_eq!(plan.desired_bytes(), 1000);
         assert!(plan.update_byte_len(kv, 351).is_err());
+    }
+
+    #[test]
+    fn residency_set_plan_checked_budget_rejects_usize_max_overflow_and_exact_deficit() {
+        // Witness 1: budget = usize::MAX, desired = usize::MAX, add 1 must reject without overflow.
+        let mut max_plan = ResidencySetPlan::try_new("max-budget", usize::MAX).unwrap();
+        let r0 = ResidencyResourceId(1);
+        let r1 = ResidencyResourceId(2);
+        max_plan
+            .add_resource(
+                r0,
+                "huge",
+                usize::MAX,
+                ResidencyTier::PinnedWeights,
+                ResidencyOverflowPolicy::Reject,
+            )
+            .unwrap();
+        assert!(matches!(
+            max_plan.add_resource(
+                r1,
+                "overflow",
+                1,
+                ResidencyTier::PinnedWeights,
+                ResidencyOverflowPolicy::Reject,
+            ),
+            Err(MetalSparsePageError::ResidencyBudgetExceeded { .. })
+        ));
+        assert_eq!(max_plan.desired_bytes(), usize::MAX);
+
+        // Witness 2: budget = usize::MAX - 2, desired = 2 (1 pinned + 1 evictable),
+        // adding usize::MAX - 2 needs deficit 2 (cannot be satisfied by evicting 1).
+        let mut evict_plan = ResidencySetPlan::try_new("evict-budget", usize::MAX - 2).unwrap();
+        let core = ResidencyResourceId(10);
+        let low = ResidencyResourceId(11);
+        let incoming = ResidencyResourceId(12);
+        evict_plan
+            .add_resource(
+                core,
+                "core",
+                1,
+                ResidencyTier::PinnedWeights,
+                ResidencyOverflowPolicy::Reject,
+            )
+            .unwrap();
+        evict_plan
+            .add_resource(
+                low,
+                "low",
+                1,
+                ResidencyTier::ColdSparseHeap,
+                ResidencyOverflowPolicy::Reject,
+            )
+            .unwrap();
+        assert!(matches!(
+            evict_plan.add_resource(
+                incoming,
+                "big",
+                usize::MAX - 2,
+                ResidencyTier::PinnedWeights,
+                ResidencyOverflowPolicy::EvictLowerPriority,
+            ),
+            Err(MetalSparsePageError::ResidencyBudgetExceeded { .. })
+        ));
+        assert_eq!(evict_plan.desired_bytes(), 2);
+
+        // Witness 3: update_byte_len overflow must fail closed.
+        assert!(matches!(
+            evict_plan.update_byte_len(low, usize::MAX),
+            Err(MetalSparsePageError::ResidencyBudgetExceeded { .. })
+        ));
+        assert_eq!(evict_plan.desired_bytes(), 2);
+        assert!(evict_plan.remove_resource(low).is_some());
+        assert_eq!(evict_plan.desired_bytes(), 1);
     }
 
     #[test]

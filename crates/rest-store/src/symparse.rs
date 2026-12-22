@@ -190,7 +190,7 @@ pub(crate) fn parse_fn(header: &str, owner: Option<String>, nested: bool) -> Opt
     let decl = header_body(header).to_string();
     let name = name_after(&decl, "fn ")?;
     let (open, close) = param_span(&decl)?;
-    let params = split_params(&decl[open + 1..close]);
+    let params = split_params(decl.get(open + 1..close)?);
     let mut takes_self = false;
     let mut param_names = Vec::new();
     for p in params {
@@ -255,8 +255,11 @@ pub(crate) fn parse_members(
     let (Some(open), Some(close)) = (body.find('{'), body.rfind('}')) else {
         return (Vec::new(), j);
     };
+    let Some(inner) = body.get(open + 1..close) else {
+        return (Vec::new(), j);
+    };
     let mut out = Vec::new();
-    for entry in split_params(&body[open + 1..close]) {
+    for entry in split_params(inner) {
         let e = entry
             .trim()
             .trim_start_matches("pub(crate)")
@@ -283,4 +286,17 @@ pub(crate) fn parse_members(
         }
     }
     (out, j)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_members_handles_reversed_braces_without_panicking() {
+        let (members, _) = parse_members(&["enum E } {"], 0, true);
+        assert!(members.is_empty());
+        let (members, _) = parse_members(&[" } => {{"], 0, false);
+        assert!(members.is_empty());
+    }
 }

@@ -378,8 +378,9 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
             scratch_allocation_bytes,
             safety,
         )?;
-        let scratch_packed = gpu.alloc(scratch_packed_bytes)?;
-        let scratch_scale = gpu.alloc(scratch_scale_bytes)?;
+        let mut scratch_allocs = crate::device_allocations::DeviceAllocations::new(gpu);
+        let scratch_packed = scratch_allocs.adopt(gpu.alloc(scratch_packed_bytes)?);
+        let scratch_scale = scratch_allocs.alloc(scratch_scale_bytes)?;
 
         // Build per-expert ptr tables pointing into the shared scratch.
         // Local experts get real offsets; remote experts get NULL so
@@ -389,20 +390,29 @@ pub(super) fn maybe_run_minimax_m2_moe_transpose(
         let mut local_idx = 0usize;
         for e in 0..config.num_experts {
             let (p_ptr, s_ptr) = if config.is_local_expert(e) {
-                let p = scratch_packed.0 + (local_idx * n_per_expert_packed) as u64;
-                let s = scratch_scale.0 + (local_idx * n_per_expert_scale) as u64;
+                let p_off = local_idx
+                    .checked_mul(n_per_expert_packed)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .and_then(|v| scratch_packed.0.checked_add(v))
+                    .ok_or_else(|| anyhow::anyhow!("MoE down scratch packed ptr overflow"))?;
+                let s_off = local_idx
+                    .checked_mul(n_per_expert_scale)
+                    .and_then(|v| u64::try_from(v).ok())
+                    .and_then(|v| scratch_scale.0.checked_add(v))
+                    .ok_or_else(|| anyhow::anyhow!("MoE down scratch scale ptr overflow"))?;
                 local_idx += 1;
-                (p, s)
+                (p_off, s_off)
             } else {
                 (0u64, 0u64)
             };
             packed_ptrs_host.extend_from_slice(&p_ptr.to_le_bytes());
             scale_ptrs_host.extend_from_slice(&s_ptr.to_le_bytes());
         }
-        let packed_ptrs_t = gpu.alloc(scratch_pointer_table_bytes)?;
+        let packed_ptrs_t = scratch_allocs.alloc(scratch_pointer_table_bytes)?;
         gpu.copy_h2d(&packed_ptrs_host, packed_ptrs_t)?;
-        let scale_ptrs_t = gpu.alloc(scratch_pointer_table_bytes)?;
+        let scale_ptrs_t = scratch_allocs.alloc(scratch_pointer_table_bytes)?;
         gpu.copy_h2d(&scale_ptrs_host, scale_ptrs_t)?;
+        scratch_allocs.commit();
         for layer in layers.iter_mut() {
             layer.set_moe_down_transpose_scratch(
                 scratch_packed,

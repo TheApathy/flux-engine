@@ -101,3 +101,57 @@ fn codepoint_ranges_are_exact_across_utf8_lengths() {
         assert_range_exact(lo, hi);
     }
 }
+
+#[test]
+fn rejects_overlong_utf8_and_surrogates_in_char_classes_and_json_string() {
+    use crate::earley::EarleyParser;
+    use crate::grammar::functor::{GrammarNormalizer, GrammarOptimizer};
+    use crate::grammar::parse_ebnf_default;
+    use crate::schema::{SchemaConverterOptions, json_schema_to_grammar};
+    use std::sync::Arc;
+
+    let accepts = |g, bytes: &[u8]| -> bool {
+        let opt = Arc::new(GrammarOptimizer::apply(GrammarNormalizer::apply(g)));
+        let mut p = EarleyParser::from_grammar(opt);
+        for &b in bytes {
+            if !p.advance(b) {
+                return false;
+            }
+        }
+        p.is_completed()
+    };
+
+    let g_cc = parse_ebnf_default("root ::= [\\x20-\\U0010FFFF]\n").unwrap();
+    // Overlong 2B NUL, overlong 2B quote, overlong 3B NUL, overlong 4B NUL
+    assert!(!accepts(g_cc.clone(), &[0xC0, 0x80]));
+    assert!(!accepts(g_cc.clone(), &[0xC0, 0xA2]));
+    assert!(!accepts(g_cc.clone(), &[0xE0, 0x80, 0x80]));
+    assert!(!accepts(g_cc.clone(), &[0xF0, 0x80, 0x80, 0x80]));
+    // Above U+10FFFF
+    assert!(!accepts(g_cc.clone(), &[0xF4, 0x90, 0x80, 0x80]));
+    // UTF-16 surrogates U+D800 and U+DFFF
+    assert!(!accepts(g_cc.clone(), &[0xED, 0xA0, 0x80]));
+    assert!(!accepts(g_cc.clone(), &[0xED, 0xBF, 0xBF]));
+    // Valid boundary codepoints around surrogates and UTF-8 transitions remain accepted.
+    for valid in [
+        " ",
+        "\u{0080}",
+        "\u{0800}",
+        "\u{D7FF}",
+        "\u{E000}",
+        "\u{10000}",
+        "\u{10FFFF}",
+    ] {
+        assert!(
+            accepts(g_cc.clone(), valid.as_bytes()),
+            "valid scalar {valid:?} must be accepted"
+        );
+    }
+
+    // Standard JSON Schema {"type":"string"} must reject overlong UTF-8 and surrogates.
+    let g_jstr =
+        json_schema_to_grammar(r#"{"type":"string"}"#, &SchemaConverterOptions::default()).unwrap();
+    assert!(!accepts(g_jstr.clone(), &[b'"', 0xC0, 0x80, b'"']));
+    assert!(!accepts(g_jstr.clone(), &[b'"', 0xED, 0xA0, 0x80, b'"']));
+    assert!(accepts(g_jstr, "\"hello 😀\"".as_bytes()));
+}

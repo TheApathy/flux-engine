@@ -84,3 +84,30 @@ fn mutators_preserve_is_exact_lookahead() {
         .unwrap();
     assert!(pruned.rule(pruned_sub).is_exact_lookahead);
 }
+
+#[test]
+fn rule_inliner_preserves_rule_with_explicit_lookahead() {
+    let g = normed("root ::= sub \"c\"\nsub ::= \"a\" (=\"b\")\n");
+    let opt = GrammarOptimizer::apply(g);
+    let sub_id = (0..opt.num_rules())
+        .find(|&i| opt.rule(i).name == "sub")
+        .expect("rule with explicit lookahead must not be inlined away");
+    assert_ne!(
+        opt.rule(sub_id).lookahead_assertion_id,
+        -1,
+        "explicit lookahead assertion must be preserved"
+    );
+}
+
+#[test]
+fn rule_inliner_handles_empty_sequence_choice_without_oob_panic() {
+    use crate::grammar::builder::GrammarBuilder;
+    let mut b = GrammarBuilder::new();
+    let empty_seq = b.add_sequence(&[]);
+    let body = b.add_choices(&[empty_seq]);
+    b.add_rule_named("root", body).unwrap();
+    let g = b.get("root").unwrap();
+    let inlined = RuleInliner::apply(g);
+    let root_body = inlined.expr(inlined.root_rule().body_expr_id);
+    assert_eq!(root_body.data.len(), 1);
+}

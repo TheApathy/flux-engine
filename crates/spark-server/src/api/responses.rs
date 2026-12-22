@@ -76,6 +76,16 @@ pub async fn responses_endpoint(
             );
         }
     };
+    if let Some(ref metadata) = r.metadata
+        && let Err(err) = crate::conversation_store::validate_metadata(metadata)
+    {
+        return openai_error_response_with_param(
+            StatusCode::BAD_REQUEST,
+            err.to_string(),
+            Some("metadata"),
+            Some("invalid_metadata"),
+        );
+    }
     if state.yarn_context && response_input_contains_image(&r.input) {
         return openai_error_response_with_param(
             StatusCode::BAD_REQUEST,

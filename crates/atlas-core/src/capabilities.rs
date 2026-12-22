@@ -63,17 +63,9 @@ impl ModelCapabilities {
     /// ensure its config fields populate the right capabilities here — then
     /// all downstream code works automatically.
     pub fn from_config(config: &super::config::ModelConfig) -> Self {
-        use super::config::LayerType;
-
-        let has_ssm = config
-            .layer_types
-            .iter()
-            .any(|t| matches!(t, LayerType::LinearAttention));
+        let has_ssm = config.num_ssm_layers() > 0;
         let has_mamba2 = config.mamba_num_heads > 0 && config.mamba_head_dim > 0;
-        let has_attention = config
-            .layer_types
-            .iter()
-            .any(|t| matches!(t, LayerType::FullAttention));
+        let has_attention = config.num_attention_layers() > 0;
         let has_moe = config.num_experts > 0;
         let has_vision = config.vision.is_some();
         let has_mtp = config.mtp_num_hidden_layers > 0;
@@ -104,5 +96,39 @@ impl ModelCapabilities {
                 AttentionType::Standard
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::parse_config;
+
+    #[test]
+    fn from_config_honors_full_attention_interval_when_layer_types_empty() {
+        let json = r#"{
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 5120,
+                "num_hidden_layers": 64,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "linear_num_key_heads": 16,
+                "linear_key_head_dim": 128,
+                "linear_num_value_heads": 32,
+                "linear_value_head_dim": 128,
+                "full_attention_interval": 4,
+                "vocab_size": 248320
+            }
+        }"#;
+        let cfg = parse_config(json).unwrap();
+        assert!(cfg.layer_types.is_empty());
+        let caps = ModelCapabilities::from_config(&cfg);
+        assert!(caps.has_ssm_layers);
+        assert!(caps.has_attention_layers);
+        assert!(caps.supports_thinking);
+        assert_eq!(caps.ssm_architecture, SsmArchitecture::Gdn);
     }
 }

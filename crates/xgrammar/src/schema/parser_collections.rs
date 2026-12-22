@@ -62,10 +62,16 @@ impl SchemaParser {
 
         if let Some(v) = schema.get("minItems") {
             let i = Self::int_keyword(v, "minItems")?;
+            if i > i64::from(i32::MAX) {
+                return Err(SchemaError::invalid("minItems exceeds i32::MAX"));
+            }
             spec.min_items = i.max(0);
         }
         if let Some(v) = schema.get("minContains") {
             let i = Self::int_keyword(v, "minContains")?;
+            if i > i64::from(i32::MAX) {
+                return Err(SchemaError::invalid("minContains exceeds i32::MAX"));
+            }
             spec.min_items = spec.min_items.max(i);
         }
         if let Some(v) = schema.get("maxItems") {
@@ -74,6 +80,9 @@ impl SchemaParser {
                 return Err(SchemaError::invalid(
                     "maxItems must be a non-negative integer",
                 ));
+            }
+            if i > i64::from(i32::MAX) {
+                return Err(SchemaError::invalid("maxItems exceeds i32::MAX"));
             }
             spec.max_items = i;
         }
@@ -192,6 +201,35 @@ impl SchemaParser {
             }
         } else if self.strict_mode {
             spec.allow_unevaluated_properties = false;
+        }
+
+        // Honor `required` keys absent from `properties`: synthesize them with
+        // the effective additional/unevaluated schema when permitted, or reject
+        // as unsatisfiable when additional/pattern properties are forbidden.
+        for req_name in &spec.required {
+            if spec.properties.iter().any(|p| p.name == *req_name) {
+                continue;
+            }
+            let synth_schema = if spec.allow_additional_properties {
+                spec.additional_properties_schema
+                    .clone()
+                    .unwrap_or_else(|| SchemaSpec::make(SpecKind::Any, "", "any"))
+            } else if spec.allow_unevaluated_properties {
+                spec.unevaluated_properties_schema
+                    .clone()
+                    .unwrap_or_else(|| SchemaSpec::make(SpecKind::Any, "", "any"))
+            } else if !spec.pattern_properties.is_empty() {
+                SchemaSpec::make(SpecKind::Any, "", "any")
+            } else {
+                return Err(SchemaError::unsatisfiable(format!(
+                    "Required property \"{req_name}\" is absent from properties and additional \
+                     properties are not allowed"
+                )));
+            };
+            spec.properties.push(Property {
+                name: req_name.clone(),
+                schema: synth_schema,
+            });
         }
 
         if let Some(v) = schema.get("minProperties") {

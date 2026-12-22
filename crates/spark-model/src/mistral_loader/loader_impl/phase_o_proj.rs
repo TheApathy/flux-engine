@@ -35,6 +35,7 @@ pub(super) fn load_o_proj(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             gpu,
         )?;
         if sharded != o_dense_bf16.weight {
+            ctx.allocs.adopt(sharded);
             ctx.store.release_consumed_alias(
                 &wo_key,
                 o_dense_bf16.weight,
@@ -47,7 +48,7 @@ pub(super) fn load_o_proj(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
     let o_nvfp4 = if ctx.disable_nvfp4_mla {
         None
     } else {
-        Some(quantize_to_nvfp4(
+        let q = quantize_to_nvfp4(
             &o_dense_bf16,
             h,
             n_heads * v_dim,
@@ -55,7 +56,10 @@ pub(super) fn load_o_proj(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             ctx.absmax_k,
             ctx.quantize_k,
             ctx.stream,
-        )?)
+        )?;
+        ctx.allocs.adopt(q.weight);
+        ctx.allocs.adopt(q.weight_scale);
+        Some(q)
     };
 
     ctx.o_dense_bf16 = Some(o_dense_bf16);

@@ -174,7 +174,8 @@ extern "C" __global__ void paged_decode_attn_turbo2(
     const unsigned long long data_section_bytes,
     const int* __restrict__ kv_indirection,
     const int* __restrict__ kv_indir_base_ptr,
-    const unsigned int kv_indir_stride
+    const unsigned int kv_indir_stride,
+    const unsigned int sliding_window
 ) {
     const unsigned int q_head = blockIdx.x;
     const unsigned int seq_idx = blockIdx.y;
@@ -227,8 +228,11 @@ extern "C" __global__ void paged_decode_attn_turbo2(
         q_reg[2*i+1] *= inv_sqrt_d;
     }
 
-    unsigned int chunk_size = (seq_len + NUM_WARPS - 1) / NUM_WARPS;
-    unsigned int my_start = warp_id * chunk_size;
+    const unsigned int window_start =
+        (sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u;
+    const unsigned int attended = seq_len - window_start;
+    unsigned int chunk_size = (attended + NUM_WARPS - 1) / NUM_WARPS;
+    unsigned int my_start = window_start + warp_id * chunk_size;
     unsigned int my_end = my_start + chunk_size;
     if (my_end > seq_len) my_end = seq_len;
     if (my_start > seq_len) my_start = seq_len;

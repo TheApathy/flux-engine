@@ -1605,15 +1605,21 @@ impl BlockDiffusionDraftHead {
         // payload without a synchronous stream-sync+D2H during propose.
         // The forward_block logits (scratch.logits) are already enqueued on
         // pstream before this point, so ordering is guaranteed.
-        let ddtree_meta = build_async_ddtree_meta(budget).and_then(|meta| {
-            match self.enqueue_topk_on_stream(gpu, pstream, budget.flat, meta.top_k) {
-                Ok(()) => Some(meta),
-                Err(e) => {
-                    tracing::warn!("DFLASH_ASYNC: top-K enqueue failed ({e:#}); no tree payload");
-                    None
+        let ddtree_meta = if self.dspark16.is_none() {
+            build_async_ddtree_meta(budget).and_then(|meta| {
+                match self.enqueue_topk_on_stream(gpu, pstream, budget.flat, meta.top_k) {
+                    Ok(()) => Some(meta),
+                    Err(e) => {
+                        tracing::warn!(
+                            "DFLASH_ASYNC: top-K enqueue failed ({e:#}); no tree payload"
+                        );
+                        None
+                    }
                 }
-            }
-        });
+            })
+        } else {
+            None
+        };
 
         *self.async_inflight.lock() = Some(AsyncInflight {
             owner: dstate_id(dstate),

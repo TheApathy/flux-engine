@@ -77,7 +77,13 @@ COPY LICENSE /LICENSE
 COPY LICENSE CREDITS.md THIRD_PARTY_NOTICES.md SOURCE_AND_LICENSES.md /usr/share/licenses/flux-engine/
 COPY LICENSES/ /usr/share/licenses/flux-engine/LICENSES/
 
+RUN groupadd --system --gid 10001 flux && \
+    useradd --system --uid 10001 --gid flux --no-create-home --home-dir /tmp --shell /usr/sbin/nologin flux && \
+    chmod 0755 /usr/local/bin/spark
+
 ENV RUST_LOG=info
 EXPOSE 8888
+
+USER flux
 
 ENTRYPOINT ["spark"]

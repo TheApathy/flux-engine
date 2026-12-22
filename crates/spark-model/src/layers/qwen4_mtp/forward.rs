@@ -371,20 +371,7 @@ impl Qwen4MtpHead {
         let token_id = if let Some(mask) = grammar_bitmask {
             let mut bytes = vec![0u8; vocab * 2];
             ctx.gpu.copy_d2h_on_stream(logits, &mut bytes, stream)?;
-            let mut best = None::<(u32, f32)>;
-            for candidate in 0..vocab {
-                if candidate / 32 >= mask.len()
-                    || (mask[candidate / 32] & (1i32 << (candidate % 32))) == 0
-                {
-                    continue;
-                }
-                let bits = u16::from_le_bytes([bytes[candidate * 2], bytes[candidate * 2 + 1]]);
-                let value = f32::from_bits((bits as u32) << 16);
-                if best.is_none_or(|(_, old)| value > old) {
-                    best = Some((candidate as u32, value));
-                }
-            }
-            best.map_or(0, |(candidate, _)| candidate)
+            argmax_bf16_masked(&bytes, vocab, mask)
         } else if let Some(spec) = sync_gumbel_spec {
             gumbel_draft::select_sync_gumbel_step(
                 ctx.gpu,
@@ -849,20 +836,7 @@ impl Qwen4MtpHead {
         let token_id = if let Some(mask) = grammar_bitmask {
             let mut bytes = vec![0u8; vocab * 2];
             ctx.gpu.copy_d2h_on_stream(logits, &mut bytes, stream)?;
-            let mut best = None::<(u32, f32)>;
-            for candidate in 0..vocab {
-                if candidate / 32 >= mask.len()
-                    || (mask[candidate / 32] & (1i32 << (candidate % 32))) == 0
-                {
-                    continue;
-                }
-                let bits = u16::from_le_bytes([bytes[candidate * 2], bytes[candidate * 2 + 1]]);
-                let value = f32::from_bits((bits as u32) << 16);
-                if best.is_none_or(|(_, old)| value > old) {
-                    best = Some((candidate as u32, value));
-                }
-            }
-            best.map_or(0, |(candidate, _)| candidate)
+            argmax_bf16_masked(&bytes, vocab, mask)
         } else if let Some(spec) = sync_gumbel_spec {
             gumbel_draft::select_sync_gumbel_step(
                 ctx.gpu,
@@ -901,22 +875,15 @@ impl Qwen4MtpHead {
         }
         let physical = state.block_table[seq_len / bs];
         let slot = physical as i64 * bs as i64 + (seq_len % bs) as i64;
-        let draft_blocks: Vec<u32> = if mtp_bounded_blocks_selected()
-            && !self.mtp_qsa_active()
-            && state.block_table.len() > 192
-        {
-            let mut b = Vec::with_capacity(192);
-            b.extend_from_slice(&state.block_table[..64]);
-            b.extend_from_slice(&state.block_table[state.block_table.len() - 128..]);
-            b
-        } else {
-            state.block_table.clone()
-        };
+        let bounded = mtp_bounded_blocks_selected() && !self.mtp_qsa_active();
+        let (draft_blocks, dropped_blocks) =
+            select_draft_blocks(&state.block_table, blocks_needed, bounded);
         let bt_bytes = draft_blocks.len() * 4;
         let mut packed = vec![0u8; 768 + bt_bytes];
         write_rotary_metadata(&state.rotary_positions, position, &mut packed)?;
         packed[256..264].copy_from_slice(&slot.to_le_bytes());
-        let effective_seq_len = (seq_len + 1).min(draft_blocks.len() * bs) as i32;
+        let effective_seq_len =
+            bounded_effective_seq_len(seq_len, bs, draft_blocks.len(), dropped_blocks) as i32;
         packed[512..516].copy_from_slice(&effective_seq_len.to_le_bytes());
         for (i, block) in draft_blocks.iter().enumerate() {
             packed[768 + i * 4..772 + i * 4].copy_from_slice(&(*block as i32).to_le_bytes());
@@ -942,17 +909,9 @@ impl Qwen4MtpHead {
         while state.block_table.len() < blocks_needed {
             state.block_table.push(kv_cache.alloc_block()?);
         }
-        let draft_blocks: Vec<u32> = if mtp_bounded_blocks_selected()
-            && !self.mtp_qsa_active()
-            && state.block_table.len() > 192
-        {
-            let mut b = Vec::with_capacity(192);
-            b.extend_from_slice(&state.block_table[..64]);
-            b.extend_from_slice(&state.block_table[state.block_table.len() - 128..]);
-            b
-        } else {
-            state.block_table.clone()
-        };
+        let bounded = mtp_bounded_blocks_selected() && !self.mtp_qsa_active();
+        let (draft_blocks, dropped_blocks) =
+            select_draft_blocks(&state.block_table, blocks_needed, bounded);
         let mb = draft_blocks.len();
         let bt_row_bytes = mb * 4;
         let mut packed = vec![0u8; 768 + rows * bt_row_bytes];
@@ -970,7 +929,8 @@ impl Qwen4MtpHead {
             let physical = state.block_table[r_seq / bs];
             let slot = physical as i64 * bs as i64 + (r_seq % bs) as i64;
             packed[256 + row * 8..264 + row * 8].copy_from_slice(&slot.to_le_bytes());
-            let effective_seq_len = (r_seq + 1).min(draft_blocks.len() * bs) as i32;
+            let effective_seq_len =
+                bounded_effective_seq_len(r_seq, bs, draft_blocks.len(), dropped_blocks) as i32;
             packed[512 + row * 4..516 + row * 4].copy_from_slice(&effective_seq_len.to_le_bytes());
             if row > 0 {
                 packed.copy_within(768..768 + bt_row_bytes, 768 + row * bt_row_bytes);
@@ -1015,7 +975,7 @@ impl Qwen4MtpHead {
         let scratch = ctx.buffers.scratch();
         let replay_prefix = first_batch.map_or(0, |(t, _, _)| t.len() - 1);
         let first_seq_len = state.seq_len + replay_prefix;
-        let bs = {
+        let (bs, blocks_needed) = {
             let mut kv_cache = self.kv_cache.lock();
             let bs = kv_cache.block_size();
             let last = first_seq_len + num_drafts - 1;
@@ -1023,19 +983,11 @@ impl Qwen4MtpHead {
             while state.block_table.len() < blocks_needed {
                 state.block_table.push(kv_cache.alloc_block()?);
             }
-            bs
+            (bs, blocks_needed)
         };
-        let draft_blocks: Vec<u32> = if mtp_bounded_blocks_selected()
-            && !self.mtp_qsa_active()
-            && state.block_table.len() > 192
-        {
-            let mut b = Vec::with_capacity(192);
-            b.extend_from_slice(&state.block_table[..64]);
-            b.extend_from_slice(&state.block_table[state.block_table.len() - 128..]);
-            b
-        } else {
-            state.block_table.clone()
-        };
+        let bounded = mtp_bounded_blocks_selected() && !self.mtp_qsa_active();
+        let (draft_blocks, dropped_blocks) =
+            select_draft_blocks(&state.block_table, blocks_needed, bounded);
         let bt_bytes = draft_blocks.len() * 4;
         let stride = (768 + bt_bytes).next_multiple_of(256);
         let batch_meta_bytes = first_batch.map_or(0, |(t, _, _)| {
@@ -1063,7 +1015,8 @@ impl Qwen4MtpHead {
                 &mut packed[s_off..],
             )?;
             packed[s_off + 256..s_off + 264].copy_from_slice(&slot.to_le_bytes());
-            let effective_seq_len = (s_seq + 1).min(draft_blocks.len() * bs) as i32;
+            let effective_seq_len =
+                bounded_effective_seq_len(s_seq, bs, draft_blocks.len(), dropped_blocks) as i32;
             packed[s_off + 512..s_off + 516].copy_from_slice(&effective_seq_len.to_le_bytes());
             if step > 0 {
                 packed.copy_within(768..768 + bt_bytes, s_off + 768);
@@ -1323,50 +1276,73 @@ impl Qwen4MtpHead {
                             "QWEN4_MTP_DLOOP_STAGE2_ENGAGED"
                         );
                     });
-                    let mut stage2_drafts = Vec::with_capacity(extra_drafts);
-                    let mut stage2_tok = stage1_last_token;
-                    let mut stage2_hidden = ctx.buffers.hidden_states();
-                    let stage2_first_seq_len = state.seq_len;
-                    for s2 in 0..extra_drafts {
-                        let (qsa_required, reuse_action) = draft_step_qsa_plan(
-                            qsa_mode,
-                            has_qsa,
-                            stage2_first_seq_len,
-                            s2,
+                    let stage2_res: Result<Vec<u32>> = (|| {
+                        validate_rotary_span(
+                            &state.rotary_positions,
+                            position + num_drafts,
                             extra_drafts,
-                        );
-                        let _reuse_guard = reuse_action.map(|action| match action {
-                            DraftStepReuseAction::SnapshotStep0 => {
-                                crate::layers::qwen4_qsa::DraftSelectionReuseGuard::snapshot_step0()
-                            }
-                            DraftStepReuseAction::ReuseStep {
-                                base_seq_len,
-                                step_offset,
-                                max_drafts,
-                            } => crate::layers::qwen4_qsa::DraftSelectionReuseGuard::reuse_step(
-                                base_seq_len,
-                                step_offset,
-                                max_drafts,
-                            ),
-                        });
-                        stage2_tok = self.forward_one(
-                            stage2_tok,
-                            stage2_hidden,
-                            position + num_drafts + s2,
-                            state,
-                            ctx,
-                            stream,
-                            None,
-                            true,
-                            qsa_required,
-                            None,
+                            ctx.config.mrope_interleaved,
+                            self.mrope_kernel_available,
+                            ctx.config.yarn_factor,
                         )?;
-                        stage2_drafts.push(stage2_tok);
-                        stage2_hidden = ctx.buffers.hidden_states();
+                        let mut stage2_drafts = Vec::with_capacity(extra_drafts);
+                        let mut stage2_tok = stage1_last_token;
+                        let mut stage2_hidden = ctx.buffers.hidden_states();
+                        let stage2_first_seq_len = state.seq_len;
+                        for s2 in 0..extra_drafts {
+                            let (qsa_required, reuse_action) = draft_step_qsa_plan(
+                                qsa_mode,
+                                has_qsa,
+                                stage2_first_seq_len,
+                                s2,
+                                extra_drafts,
+                            );
+                            let _reuse_guard = reuse_action.map(|action| match action {
+                                DraftStepReuseAction::SnapshotStep0 => {
+                                    crate::layers::qwen4_qsa::DraftSelectionReuseGuard::snapshot_step0()
+                                }
+                                DraftStepReuseAction::ReuseStep {
+                                    base_seq_len,
+                                    step_offset,
+                                    max_drafts,
+                                } => crate::layers::qwen4_qsa::DraftSelectionReuseGuard::reuse_step(
+                                    base_seq_len,
+                                    step_offset,
+                                    max_drafts,
+                                ),
+                            });
+                            stage2_tok = self.forward_one(
+                                stage2_tok,
+                                stage2_hidden,
+                                position + num_drafts + s2,
+                                state,
+                                ctx,
+                                stream,
+                                None,
+                                true,
+                                qsa_required,
+                                None,
+                            )?;
+                            stage2_drafts.push(stage2_tok);
+                            stage2_hidden = ctx.buffers.hidden_states();
+                        }
+                        Ok(stage2_drafts)
+                    })();
+                    match stage2_res {
+                        Ok(stage2_drafts) => {
+                            drafts.extend_from_slice(&stage2_drafts);
+                            state.last_drafts.extend_from_slice(&stage2_drafts);
+                            computed += extra_drafts;
+                        }
+                        Err(err) => {
+                            // Roll back Stage-1 + partial Stage-2 draft KV rows so a
+                            // caller that discards this `Err` never leaks `state.seq_len`
+                            // or retains stale `state.last_drafts`.
+                            state.seq_len = first_seq_len;
+                            state.last_drafts.clear();
+                            return Err(err);
+                        }
                     }
-                    drafts.extend_from_slice(&stage2_drafts);
-                    state.last_drafts.extend_from_slice(&stage2_drafts);
-                    computed += extra_drafts;
                 }
             }
         }
@@ -1435,5 +1411,123 @@ impl Qwen4MtpHead {
             );
         });
         Ok(Some((tokens, hiddens, positions)))
+    }
+}
+
+/// Grammar-masked BF16 argmax skipping non-finite logits (`NaN`/`±Inf`) so a
+/// `NaN` candidate can never latch over subsequent finite logits.
+pub(super) fn argmax_bf16_masked(bytes: &[u8], vocab: usize, mask: &[i32]) -> u32 {
+    let mut best = None::<(u32, f32)>;
+    let mut first_allowed = None::<u32>;
+    for candidate in 0..vocab {
+        if candidate / 32 >= mask.len() || (mask[candidate / 32] & (1i32 << (candidate % 32))) == 0
+        {
+            continue;
+        }
+        let tok = candidate as u32;
+        if first_allowed.is_none() {
+            first_allowed = Some(tok);
+        }
+        let bits = u16::from_le_bytes([bytes[candidate * 2], bytes[candidate * 2 + 1]]);
+        let value = f32::from_bits((bits as u32) << 16);
+        if !value.is_finite() {
+            continue;
+        }
+        if best.is_none_or(|(_, old)| value > old) {
+            best = Some((tok, value));
+        }
+    }
+    best.map_or_else(|| first_allowed.unwrap_or(0), |(candidate, _)| candidate)
+}
+
+/// Select the active (and optionally 192-block-bounded) draft block table.
+///
+/// Always slices `block_table` to `..blocks_needed` first so unused trailing
+/// blocks retained after KV rollback are never exposed to paged attention.
+/// Returns `(draft_blocks, dropped_middle_blocks)`.
+pub(super) fn select_draft_blocks(
+    block_table: &[u32],
+    blocks_needed: usize,
+    bounded: bool,
+) -> (Vec<u32>, usize) {
+    let active_len = blocks_needed.min(block_table.len());
+    let active = &block_table[..active_len];
+    if bounded && active.len() > 192 {
+        let mut b = Vec::with_capacity(192);
+        b.extend_from_slice(&active[..64]);
+        b.extend_from_slice(&active[active.len() - 128..]);
+        (b, active.len() - 192)
+    } else {
+        (active.to_vec(), 0)
+    }
+}
+
+/// Compute exact attended sequence length for row `row_seq_len` within
+/// `draft_blocks` when `dropped_blocks` middle blocks were elided between the
+/// 64-block sink prefix and the 128-block recent tail.
+pub(super) fn bounded_effective_seq_len(
+    row_seq_len: usize,
+    bs: usize,
+    draft_blocks_len: usize,
+    dropped_blocks: usize,
+) -> usize {
+    if dropped_blocks == 0 {
+        return (row_seq_len + 1).min(draft_blocks_len * bs);
+    }
+    let logical_block = row_seq_len / bs;
+    let in_block_offset = row_seq_len % bs;
+    let mapped_block = if logical_block >= dropped_blocks + 64 {
+        logical_block - dropped_blocks
+    } else {
+        logical_block.min(63)
+    };
+    let mapped_block = mapped_block.min(draft_blocks_len.saturating_sub(1));
+    mapped_block * bs + in_block_offset + 1
+}
+
+#[cfg(test)]
+mod p1_p2_regression_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_draft_blocks_excludes_stale_blocks_and_partial_tail_garbage() {
+        // P1-17 witness W_QMTP_BOUNDED_KV: bs = 16, seq_len = 3072, blocks_needed = 193
+        // (even with stale trailing blocks 193..200 left behind by rollback).
+        let bs = 16usize;
+        let seq_len = 3072usize;
+        let blocks_needed = seq_len / bs + 1; // 193
+        let block_table: Vec<u32> = (1000..1200).collect(); // 200 blocks (7 stale trailing)
+
+        let (draft_blocks, dropped) = select_draft_blocks(&block_table, blocks_needed, true);
+        assert_eq!(draft_blocks.len(), 192);
+        assert_eq!(dropped, 1);
+        assert_eq!(&draft_blocks[..64], &block_table[..64]);
+        // Must end at active block 192 (value 1192), NOT stale block 199 (1199).
+        assert_eq!(*draft_blocks.last().unwrap(), block_table[192]);
+
+        let eff = bounded_effective_seq_len(seq_len, bs, draft_blocks.len(), dropped);
+        // Only slot 0 of final block 191 was written -> 191 * 16 + 0 + 1 = 3057 (NOT 3072!).
+        assert_eq!(eff, 191 * 16 + 1);
+
+        // Multi-row batch straddling block 191 (seq 3071) and block 192 (seq 3072):
+        let eff_prev = bounded_effective_seq_len(3071, bs, draft_blocks.len(), dropped);
+        assert_eq!(eff_prev, 190 * 16 + 15 + 1);
+        assert_eq!(eff_prev + 1, eff);
+    }
+
+    #[test]
+    fn grammar_masked_argmax_skips_nan_and_picks_finite_candidate() {
+        // P2-11 witness R12 / kani_witness_qwen4_mtp_nan_argmax_latch:
+        // candidate 0 = +NaN (0x7FC0), candidate 1 = 0.0 (0x0000).
+        let nan_bf16 = 0x7FC0u16.to_le_bytes();
+        let zero_bf16 = 0x0000u16.to_le_bytes();
+        let bytes = [nan_bf16[0], nan_bf16[1], zero_bf16[0], zero_bf16[1]];
+        let mask = [0b11i32];
+        assert_eq!(argmax_bf16_masked(&bytes, 2, &mask), 1);
+
+        // All-NaN allowed falls back to first allowed token, not unmasked 0.
+        let bytes_all_nan = [nan_bf16[0], nan_bf16[1], nan_bf16[0], nan_bf16[1]];
+        let mask_only_1 = [0b10i32];
+        assert_eq!(argmax_bf16_masked(&bytes_all_nan, 2, &mask_only_1), 1);
     }
 }

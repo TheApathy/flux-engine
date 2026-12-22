@@ -212,6 +212,27 @@ impl MoeLayer {
             max_m_tiles,
         );
 
+        // 4.5. Pre-expert norm (e.g. Gemma-4 26B): apply into scratch so `input`
+        // stays intact for downstream residual additions and shared-gate blend.
+        let expert_input = if let Some(ref norm_w) = self.pre_expert_norm {
+            let normed_buf = ctx.buffers.ssm_deinterleaved();
+            let eps = ctx.config.rms_norm_eps as f32;
+            ops::rms_norm(
+                ctx.gpu,
+                self.pre_expert_norm_k,
+                input,
+                norm_w,
+                normed_buf,
+                n,
+                h,
+                eps,
+                stream,
+            )?;
+            normed_buf
+        } else {
+            input
+        };
+
         // 5. FP8 grouped gate+up GEMM
         let expert_gate_out = ctx.buffers.expert_gate_out();
         let expert_up_out = ctx.buffers.expert_up_out();
@@ -239,7 +260,7 @@ impl MoeLayer {
             ops::moe_fp8_grouped_gemm(
                 ctx.gpu,
                 fp8_grouped_k,
-                input,
+                expert_input,
                 gp.weight_ptrs,
                 gp.scale_ptrs,
                 expert_gate_out,
@@ -255,7 +276,7 @@ impl MoeLayer {
             ops::moe_fp8_grouped_gemm(
                 ctx.gpu,
                 fp8_grouped_k,
-                input,
+                expert_input,
                 up.weight_ptrs,
                 up.scale_ptrs,
                 expert_up_out,
@@ -272,13 +293,18 @@ impl MoeLayer {
         // 6. Activation+mul + down GEMM
         let expert_down_out = ctx.buffers.expert_down_out();
         if max_m_tiles > 0 {
+            let silu_elems = total_expanded.checked_mul(inter).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "FP8 MoE silu_mul element count overflow ({total_expanded} * {inter})"
+                )
+            })?;
             ops::silu_mul(
                 ctx.gpu,
                 self.moe_act_mul,
                 expert_gate_out,
                 expert_up_out,
                 expert_gate_out,
-                total_expanded * inter,
+                silu_elems,
                 stream,
             )?;
             ops::moe_fp8_grouped_gemm(

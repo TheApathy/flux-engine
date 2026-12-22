@@ -418,7 +418,14 @@ pub(crate) fn load_moe_qwen35(
     }
     impl Drop for LayerFp8Scratch<'_> {
         fn drop(&mut self) {
-            let _ = self.gpu.synchronize(self.stream);
+            if let Err(e) = self.gpu.synchronize(self.stream) {
+                tracing::error!(
+                    "LayerFp8Scratch::drop: stream {} sync failed ({e:#}); \
+                     leaking scratch buffers to prevent GPU UAF",
+                    self.stream
+                );
+                return;
+            }
             if !self.bf16_buf.is_null() {
                 let _ = self.gpu.free(self.bf16_buf);
             }

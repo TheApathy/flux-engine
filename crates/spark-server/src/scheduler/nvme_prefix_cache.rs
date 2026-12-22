@@ -237,50 +237,102 @@ fn salted_model_digest(model_digest: String, cache_salt: u64) -> String {
     }
 }
 
+/// Outcome of probing L2 NVMe prefix cache before prefill begins.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NvmeRestoreOutcome {
+    /// Normal hit or miss without reallocating the sequence slot.
+    Unchanged(usize),
+    /// An aborted import was rolled back cleanly (`free_sequence` + fresh
+    /// `alloc_sequence_on`); callers must start cold from token 0 and refresh
+    /// slot-scoped metadata (`reset_proof`, `qwen4_batch_route`).
+    ResetAfterAbort,
+}
+
+/// Fatal failure while resetting dirty GPU state after an aborted NVMe import.
+#[derive(Debug)]
+pub(crate) enum NvmeRestoreError {
+    /// `free_sequence` succeeded and released the slot, then `alloc_sequence_on`
+    /// failed. Callers must abort the request without reusing or re-freeing `seq`.
+    AllocFailedAfterFree(anyhow::Error),
+    /// `free_sequence` failed; `seq` still owns dirty GPU state with its
+    /// `block_table` intact and must be quarantined rather than reused or cleared.
+    FreeFailed(anyhow::Error),
+}
+
+impl std::fmt::Display for NvmeRestoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AllocFailedAfterFree(e) => {
+                write!(
+                    f,
+                    "NVMe L2 rollback alloc_sequence failed after free: {e:#}"
+                )
+            }
+            Self::FreeFailed(e) => {
+                write!(
+                    f,
+                    "NVMe L2 rollback free_sequence failed (quarantining): {e:#}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for NvmeRestoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AllocFailedAfterFree(e) | Self::FreeFailed(e) => Some(e.as_ref()),
+        }
+    }
+}
+
 /// Probe L2 NVMe before prefill begins on `prompt_tokens`.
 ///
 /// Leaves at least 1 trailing prompt token uncached so prefill always computes
 /// exact final-token logits. Manifest misses execute strictly in RAM (`BTreeMap`
-/// lookup, zero disk reads). Any integrity or import failure logs a warning,
-/// evicts corrupt entries, and falls back to normal cold prefill (`0`).
+/// lookup, zero disk reads). Recoverable import failures drain `prefill_stream`,
+/// release dirty sequence state, claim a fresh zeroed slot, and return
+/// [`NvmeRestoreOutcome::ResetAfterAbort`]. Unrecoverable rollback failures return
+/// `Err` so callers fail closed without UAF or silent KV-block leaks.
 pub(crate) fn try_restore_before_prefill(
     model: &dyn Model,
     seq: &mut SequenceState,
     prompt_tokens: &[u32],
-) -> usize {
+    prefill_stream: u64,
+) -> std::result::Result<NvmeRestoreOutcome, NvmeRestoreError> {
     if seq.collect_prompt_logprobs {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     }
     let Some(cache) = active() else {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     };
     let Some((raw_model_digest, kv_dtype, block_size_u32)) = model.prefix_snapshot_key_meta()
     else {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     };
     let model_digest = salted_model_digest(raw_model_digest, seq.cache_salt);
     let bs = block_size_u32 as usize;
     let Some(grid) = cache.effective_grid(bs) else {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     };
     if prompt_tokens.len() <= grid {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     }
     if !seq.block_table.is_empty()
         || seq.seq_len != 0
         || !seq.tokens.is_empty()
         || !model.can_use_nvme_prefix_snapshot(seq, prompt_tokens)
     {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     }
 
     let max_grid = ((prompt_tokens.len() - 1) / grid) * grid;
     if max_grid == 0 {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     }
     let l1_tokens = model.probe_l1_prefix_tokens(seq, prompt_tokens);
     if l1_tokens >= max_grid {
-        return 0;
+        return Ok(NvmeRestoreOutcome::Unchanged(0));
     }
 
     let mut probed_any = false;
@@ -349,7 +401,7 @@ pub(crate) fn try_restore_before_prefill(
                         content_id = %key.content_id(),
                         "NVMe L2 prefix snapshot hit"
                     );
-                    return restored;
+                    return Ok(NvmeRestoreOutcome::Unchanged(restored));
                 }
                 Ok(unexpected) => {
                     tracing::warn!(
@@ -360,8 +412,8 @@ pub(crate) fn try_restore_before_prefill(
                     );
                     cache.record_error();
                     let _ = cache.store.lock().remove(&key);
-                    reset_dirty_sequence_after_aborted_import(model, seq);
-                    return 0;
+                    reset_dirty_sequence_after_aborted_import(model, seq, prefill_stream)?;
+                    return Ok(NvmeRestoreOutcome::ResetAfterAbort);
                 }
                 Err(err) => {
                     tracing::warn!(
@@ -370,8 +422,8 @@ pub(crate) fn try_restore_before_prefill(
                         "NVMe L2 prefix snapshot import refused by model; releasing dirty sequence state and falling back to normal prefill: {err:#}"
                     );
                     cache.record_error();
-                    reset_dirty_sequence_after_aborted_import(model, seq);
-                    return 0;
+                    reset_dirty_sequence_after_aborted_import(model, seq, prefill_stream)?;
+                    return Ok(NvmeRestoreOutcome::ResetAfterAbort);
                 }
             }
         }
@@ -385,13 +437,25 @@ pub(crate) fn try_restore_before_prefill(
     if probed_any {
         cache.record_miss();
     }
-    0
+    Ok(NvmeRestoreOutcome::Unchanged(0))
 }
 
-/// Release any KV blocks allocated by an aborted `import_prefix_snapshot` and
-/// re-claim a freshly zeroed SSM/PLE slot while preserving request-level
-/// metadata attached to `seq` before prefill.
-fn reset_dirty_sequence_after_aborted_import(model: &dyn Model, seq: &mut SequenceState) {
+/// Drain `prefill_stream`, release any KV blocks allocated by an aborted
+/// `import_prefix_snapshot`, and re-claim a freshly zeroed SSM/PLE slot while
+/// preserving request-level metadata attached to `seq` before prefill.
+///
+/// Fails closed on both `free_sequence` error (leaving `seq.block_table` intact
+/// for quarantine) and `alloc_sequence_on` error (never touching the freed `seq`).
+fn reset_dirty_sequence_after_aborted_import(
+    model: &dyn Model,
+    seq: &mut SequenceState,
+    prefill_stream: u64,
+) -> std::result::Result<(), NvmeRestoreError> {
+    super::prefill_stream_barrier::drain_before_prefill_cleanup(
+        model,
+        prefill_stream,
+        "NVMe L2 aborted import rollback",
+    );
     let saved_session_hash = seq.session_hash;
     let saved_cache_salt = seq.cache_salt;
     let saved_vision_salt = seq.vision_cache_salt_applied;
@@ -410,7 +474,7 @@ fn reset_dirty_sequence_after_aborted_import(model: &dyn Model, seq: &mut Sequen
     };
 
     match model.free_sequence(seq) {
-        Ok(()) => match model.alloc_sequence() {
+        Ok(()) => match model.alloc_sequence_on(prefill_stream) {
             Ok(mut fresh) => {
                 clear_cpu_state(&mut fresh);
                 fresh.session_hash = saved_session_hash;
@@ -420,17 +484,18 @@ fn reset_dirty_sequence_after_aborted_import(model: &dyn Model, seq: &mut Sequen
                 fresh.collect_prompt_top_logprobs = saved_prompt_top_logprobs;
                 fresh.qwen4_qsa_required = saved_qwen4_qsa_required;
                 *seq = fresh;
+                Ok(())
             }
             Err(alloc_err) => {
                 tracing::error!(
                     "NVMe L2 rollback: alloc_sequence failed after free_sequence: {alloc_err:#}"
                 );
-                clear_cpu_state(seq);
+                Err(NvmeRestoreError::AllocFailedAfterFree(alloc_err))
             }
         },
         Err(free_err) => {
             tracing::error!("NVMe L2 rollback: free_sequence failed: {free_err:#}");
-            clear_cpu_state(seq);
+            Err(NvmeRestoreError::FreeFailed(free_err))
         }
     }
 }

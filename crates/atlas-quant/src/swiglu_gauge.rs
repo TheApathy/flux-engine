@@ -1870,11 +1870,11 @@ pub fn quantize_sparse24_nvfp4_obs(
     // Estimate conservative global_scale allowing headroom for OBS keeper magnitude boost (~1.35x).
     let init_max = weights.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
     let global_scale = if init_max > 0.0 {
-        (1.35 * init_max) / (E2M1_MAX * UE4M3_MAX)
+        (((1.35_f64 * f64::from(init_max)) / (f64::from(E2M1_MAX) * f64::from(UE4M3_MAX))) as f32)
+            .max(f32::MIN_POSITIVE)
     } else {
         1.0
     };
-    let inv_global = 1.0 / global_scale;
 
     for b in 0..blocks_per_row {
         let blk_start = b * NVFP4_BLOCK_SIZE;
@@ -1969,18 +1969,21 @@ pub fn quantize_sparse24_nvfp4_obs(
                 bmax = bmax.max(v0.abs()).max(v1.abs());
             }
 
-            let center = encode_ue4m3_rne(bmax * inv_global * (1.0 / E2M1_MAX));
+            let center = encode_ue4m3_rne(
+                (f64::from(bmax) / (f64::from(global_scale) * f64::from(E2M1_MAX))) as f32,
+            );
             let lo_c = center.saturating_sub(5);
             let hi_c = (center + 4).min(0x7E);
             let mut best_c = center;
-            let mut best_e = f32::INFINITY;
+            let mut best_e = f64::INFINITY;
             for cand in lo_c..=hi_c {
-                let eff = decode_ue4m3(cand) * global_scale;
-                let inv_eff = if eff > 0.0 { 1.0 / eff } else { 0.0 };
-                let mut err = 0.0_f32;
+                let eff = f64::from(decode_ue4m3(cand)) * f64::from(global_scale);
+                let mut err = 0.0_f64;
                 for &v in &vals {
-                    let qv = decode_e2m1(encode_e2m1_rne(v * inv_eff)) * eff;
-                    let df = v - qv;
+                    let vf = f64::from(v);
+                    let scaled = if eff > 0.0 { (vf / eff) as f32 } else { 0.0 };
+                    let qv = f64::from(decode_e2m1(encode_e2m1_rne(scaled))) * eff;
+                    let df = vf - qv;
                     err += df * df;
                 }
                 if err < best_e {
@@ -1989,16 +1992,25 @@ pub fn quantize_sparse24_nvfp4_obs(
                 }
             }
             ue4m3_scales[r * blocks_per_row + b] = best_c;
-            let eff = decode_ue4m3(best_c) * global_scale;
-            let inv_eff = if eff > 0.0 { 1.0 / eff } else { 0.0 };
+            let eff_f64 = f64::from(decode_ue4m3(best_c)) * f64::from(global_scale);
 
             for sub_q in 0..4 {
                 let q = 4 * b + sub_q;
                 let (i0, i1) = keep_idx[r * quads_per_row + q];
                 let v0 = vals[2 * sub_q];
                 let v1 = vals[2 * sub_q + 1];
-                let n0 = encode_e2m1_rne(v0 * inv_eff);
-                let n1 = encode_e2m1_rne(v1 * inv_eff);
+                let s0 = if eff_f64 > 0.0 {
+                    (f64::from(v0) / eff_f64) as f32
+                } else {
+                    0.0
+                };
+                let s1 = if eff_f64 > 0.0 {
+                    (f64::from(v1) / eff_f64) as f32
+                } else {
+                    0.0
+                };
+                let n0 = encode_e2m1_rne(s0);
+                let n1 = encode_e2m1_rne(s1);
                 packed_nz_e2m1[r * quads_per_row + q] = n0 | (n1 << 4);
 
                 let code = encode_2of4_pair(i0, i1);
@@ -2006,8 +2018,8 @@ pub fn quantize_sparse24_nvfp4_obs(
                 let m_shift = ((r * quads_per_row + q) & 1) * 4;
                 metadata_pairs[m_idx] |= code << m_shift;
 
-                let q0 = f64::from(decode_e2m1(n0) * eff);
-                let q1 = f64::from(decode_e2m1(n1) * eff);
+                let q0 = f64::from(decode_e2m1(n0)) * eff_f64;
+                let q1 = f64::from(decode_e2m1(n1)) * eff_f64;
                 q_err[r * NVFP4_BLOCK_SIZE + 4 * sub_q + i0] = w_work[r * cols + 4 * q + i0] - q0;
                 q_err[r * NVFP4_BLOCK_SIZE + 4 * sub_q + i1] = w_work[r * cols + 4 * q + i1] - q1;
             }
@@ -2089,7 +2101,13 @@ impl EoRaFp8Compensator {
                 cols,
             });
         }
-        let expected = rows * cols;
+        let expected = rows
+            .checked_mul(cols)
+            .ok_or(SwigluGaugeError::InvalidDimensions {
+                context: "EoRaFp8Compensator::fit",
+                rows,
+                cols,
+            })?;
         if w_orig.len() != expected || w_quant.len() != expected {
             return Err(SwigluGaugeError::DimensionMismatch {
                 expected,
@@ -2097,9 +2115,23 @@ impl EoRaFp8Compensator {
                 context: "EoRaFp8Compensator::weights",
             });
         }
-        if hessian.len() != cols * cols {
+        if w_orig.iter().any(|v| !v.is_finite()) || w_quant.iter().any(|v| !v.is_finite()) {
+            return Err(SwigluGaugeError::InvalidDimensions {
+                context: "EoRaFp8Compensator::fit: non-finite weights",
+                rows,
+                cols,
+            });
+        }
+        let expected_h = cols
+            .checked_mul(cols)
+            .ok_or(SwigluGaugeError::InvalidDimensions {
+                context: "EoRaFp8Compensator::hessian",
+                rows: cols,
+                cols,
+            })?;
+        if hessian.len() != expected_h {
             return Err(SwigluGaugeError::DimensionMismatch {
-                expected: cols * cols,
+                expected: expected_h,
                 actual: hessian.len(),
                 context: "EoRaFp8Compensator::hessian",
             });
@@ -2137,12 +2169,12 @@ impl EoRaFp8Compensator {
             }
         }
 
-        let mut l_f32 = vec![0.0_f32; rows * eff_rank];
-        let mut r_f32 = vec![0.0_f32; eff_rank * cols];
+        let mut l_f64 = vec![0.0_f64; rows * eff_rank];
+        let mut r_f64 = vec![0.0_f64; eff_rank * cols];
         for p in 0..eff_rank {
             let sq = sigma_r[p].max(0.0).sqrt();
             for r in 0..rows {
-                l_f32[r * eff_rank + p] = (u_r[r * eff_rank + p] * sq) as f32;
+                l_f64[r * eff_rank + p] = u_r[r * eff_rank + p] * sq;
             }
             for j in 0..cols {
                 // `(V_r^T * C^{-1})[p, j] = sum_{t >= j} vt_r[p, t] * c_inv[t, j]`
@@ -2150,35 +2182,44 @@ impl EoRaFp8Compensator {
                 for t in j..cols {
                     acc += vt_r[p * cols + t] * c_inv[t * cols + j];
                 }
-                r_f32[p * cols + j] = (sq * acc) as f32;
+                r_f64[p * cols + j] = sq * acc;
             }
         }
 
         let mut l_fp8 = vec![0_u8; rows * eff_rank];
         let mut l_col_scales = vec![1.0_f32; eff_rank];
         for p in 0..eff_rank {
-            let mut cmax = 0.0_f32;
+            let mut cmax = 0.0_f64;
             for r in 0..rows {
-                cmax = cmax.max(l_f32[r * eff_rank + p].abs());
+                cmax = cmax.max(l_f64[r * eff_rank + p].abs());
             }
-            let sc = if cmax > 0.0 { cmax / UE4M3_MAX } else { 1.0 };
+            let sc = if cmax > 0.0 {
+                ((cmax / f64::from(UE4M3_MAX)) as f32).max(f32::MIN_POSITIVE)
+            } else {
+                1.0
+            };
             l_col_scales[p] = sc;
-            let inv_sc = 1.0 / sc;
+            let sc_f64 = f64::from(sc);
             for r in 0..rows {
-                l_fp8[r * eff_rank + p] = encode_signed_e4m3_rne(l_f32[r * eff_rank + p] * inv_sc);
+                l_fp8[r * eff_rank + p] =
+                    encode_signed_e4m3_rne((l_f64[r * eff_rank + p] / sc_f64) as f32);
             }
         }
 
         let mut r_fp8 = vec![0_u8; eff_rank * cols];
         let mut r_row_scales = vec![1.0_f32; eff_rank];
         for p in 0..eff_rank {
-            let row = &r_f32[p * cols..(p + 1) * cols];
-            let rmax = row.iter().fold(0.0_f32, |m, &v| m.max(v.abs()));
-            let sc = if rmax > 0.0 { rmax / UE4M3_MAX } else { 1.0 };
+            let row = &r_f64[p * cols..(p + 1) * cols];
+            let rmax = row.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+            let sc = if rmax > 0.0 {
+                ((rmax / f64::from(UE4M3_MAX)) as f32).max(f32::MIN_POSITIVE)
+            } else {
+                1.0
+            };
             r_row_scales[p] = sc;
-            let inv_sc = 1.0 / sc;
+            let sc_f64 = f64::from(sc);
             for j in 0..cols {
-                r_fp8[p * cols + j] = encode_signed_e4m3_rne(row[j] * inv_sc);
+                r_fp8[p * cols + j] = encode_signed_e4m3_rne((row[j] / sc_f64) as f32);
             }
         }
 
@@ -2207,9 +2248,22 @@ impl EoRaFp8Compensator {
     }
 
     /// Materialize `W_hat + dequant(L_fp8) * dequant(R_fp8)` for CPU SQNR evaluation.
+    ///
+    /// Returns a copy of `base_w` unchanged if `base_w.len() != self.rows * self.cols`.
     #[must_use]
     pub fn add_to_weights_f32(&self, base_w: &[f32]) -> Vec<f32> {
         let mut out = base_w.to_vec();
+        let Some(expected) = self.rows.checked_mul(self.cols) else {
+            return out;
+        };
+        if base_w.len() != expected
+            || self.l_fp8.len() != self.rows.saturating_mul(self.rank)
+            || self.l_col_scales.len() != self.rank
+            || self.r_fp8.len() != self.rank.saturating_mul(self.cols)
+            || self.r_row_scales.len() != self.rank
+        {
+            return out;
+        }
         let mut l_deq = vec![0.0_f32; self.rows * self.rank];
         let mut r_deq = vec![0.0_f32; self.rank * self.cols];
         for r in 0..self.rows {
@@ -2245,6 +2299,15 @@ fn truncated_svd_f64(
     cols: usize,
     rank: usize,
 ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let a_max = a.iter().fold(0.0_f64, |m, &v| m.max(v.abs()));
+    if a_max == 0.0 || !a_max.is_finite() {
+        return (
+            vec![0.0_f64; rows * rank],
+            vec![0.0_f64; rank],
+            vec![0.0_f64; rank * cols],
+        );
+    }
+    let a_norm: Vec<f64> = a.iter().map(|&v| v / a_max).collect();
     let q_dim = (rank + 12).min(rows).min(cols);
     // Deterministic Rademacher/sinusoidal sketch `Omega` (`[cols, q_dim]`).
     let mut omega = vec![0.0_f64; cols * q_dim];
@@ -2260,18 +2323,18 @@ fn truncated_svd_f64(
 
     // `Y = A * Omega` (`[rows, q_dim]`), orthonormalize columns via modified Gram-Schmidt,
     // and run 3 subspace power iterations `Y <- orth(A * orth(A^T * Y))` for near-machine-precision top-r SVD!
-    let mut q_mat = matmul_f64(a, rows, cols, &omega, q_dim);
+    let mut q_mat = matmul_f64(&a_norm, rows, cols, &omega, q_dim);
     orthonormalize_cols_mgs(&mut q_mat, rows, q_dim);
 
     for _iter in 0..3 {
-        let mut z = matmul_at_b_f64(a, rows, cols, &q_mat, q_dim);
+        let mut z = matmul_at_b_f64(&a_norm, rows, cols, &q_mat, q_dim);
         orthonormalize_cols_mgs(&mut z, cols, q_dim);
-        q_mat = matmul_f64(a, rows, cols, &z, q_dim);
+        q_mat = matmul_f64(&a_norm, rows, cols, &z, q_dim);
         orthonormalize_cols_mgs(&mut q_mat, rows, q_dim);
     }
 
     // `B = Q^T * A` (`[q_dim, cols]`), `G = B * B^T` (`[q_dim, q_dim]` tiny symmetric!).
-    let b_mat = matmul_at_b_f64(&q_mat, rows, q_dim, a, cols);
+    let b_mat = matmul_at_b_f64(&q_mat, rows, q_dim, &a_norm, cols);
     let mut g_sym = vec![0.0_f64; q_dim * q_dim];
     for i in 0..q_dim {
         let bi = &b_mat[i * cols..(i + 1) * cols];
@@ -2297,7 +2360,7 @@ fn truncated_svd_f64(
     for p in 0..rank {
         let idx = order[p];
         let sig = eigvals[idx].max(0.0).sqrt();
-        sigma_r[p] = sig;
+        sigma_r[p] = sig * a_max;
         // `u_p = Q * eigvecs[:, idx]`
         for r in 0..rows {
             let mut s = 0.0_f64;
@@ -2531,7 +2594,20 @@ impl BlockHadamardGauge {
         m: usize,
         eps: f64,
     ) -> Result<Vec<f64>, SwigluGaugeError> {
-        let expected = m * self.dim;
+        if !eps.is_finite() || eps <= 0.0 {
+            return Err(SwigluGaugeError::InvalidDimensions {
+                context: "BlockHadamardGauge::rmsnorm_and_rotate_input_f64: eps must be finite and > 0",
+                rows: m,
+                cols: self.dim,
+            });
+        }
+        let expected = m
+            .checked_mul(self.dim)
+            .ok_or(SwigluGaugeError::InvalidDimensions {
+                context: "BlockHadamardGauge::rmsnorm_and_rotate_input_f64",
+                rows: m,
+                cols: self.dim,
+            })?;
         if z_batch.len() != expected {
             return Err(SwigluGaugeError::DimensionMismatch {
                 expected,
@@ -2544,13 +2620,22 @@ impl BlockHadamardGauge {
         for tok in 0..m {
             let z = &z_batch[tok * self.dim..(tok + 1) * self.dim];
             let dst = &mut out[tok * self.dim..(tok + 1) * self.dim];
-            let mut ms = 0.0_f64;
-            for &v in z {
-                ms += v * v;
-            }
-            let inv_rms = 1.0 / (ms * inv_d + eps).sqrt();
-            for c in 0..self.dim {
-                dst[c] = z[c] * inv_rms * self.signs[c];
+            let z_max = z.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            if z_max == 0.0 {
+                let inv_rms = 1.0 / eps.sqrt();
+                for c in 0..self.dim {
+                    dst[c] = z[c] * inv_rms * self.signs[c];
+                }
+            } else {
+                let mut scaled_ms = 0.0_f64;
+                for &v in z {
+                    let s = v / z_max;
+                    scaled_ms += s * s;
+                }
+                let rms = z_max * (scaled_ms * inv_d + (eps / z_max) / z_max).sqrt();
+                for c in 0..self.dim {
+                    dst[c] = (z[c] / rms) * self.signs[c];
+                }
             }
             fwht_blocks_in_place_f64(dst, self.block_size);
         }
@@ -2672,7 +2757,12 @@ impl BlockHadamardGauge {
 }
 
 /// Fast orthonormal Sylvester Walsh-Hadamard transform in-place over contiguous `block_size` chunks.
+///
+/// No-op when `block_size == 0` or `block_size` is not a power of two.
 pub fn fwht_blocks_in_place_f64(vec: &mut [f64], block_size: usize) {
+    if block_size == 0 || !block_size.is_power_of_two() {
+        return;
+    }
     let scale = 1.0 / (block_size as f64).sqrt();
     for blk in vec.chunks_exact_mut(block_size) {
         let mut len = 1;
@@ -2702,7 +2792,7 @@ pub fn fwht_blocks_in_place_f64(vec: &mut [f64], block_size: usize) {
 /// `sum_{i=0}^{n-1} cost[i * n + perm[i]]`.
 ///
 /// # Errors
-/// Returns [`SwigluGaugeError::InvalidDimensions`] if `n == 0` or
+/// Returns [`SwigluGaugeError::InvalidDimensions`] if `n == 0` or `cost` contains non-finite values, or
 /// [`SwigluGaugeError::DimensionMismatch`] if `cost.len() != n * n`.
 pub fn hungarian_min_cost_assignment(
     cost: &[f64],
@@ -2715,13 +2805,33 @@ pub fn hungarian_min_cost_assignment(
             cols: 0,
         });
     }
-    if cost.len() != n * n {
+    let expected = n
+        .checked_mul(n)
+        .ok_or(SwigluGaugeError::InvalidDimensions {
+            context: "hungarian_min_cost_assignment",
+            rows: n,
+            cols: n,
+        })?;
+    if cost.len() != expected {
         return Err(SwigluGaugeError::DimensionMismatch {
-            expected: n * n,
+            expected,
             actual: cost.len(),
             context: "hungarian_min_cost_assignment::cost",
         });
     }
+    if !cost.iter().all(|c| c.is_finite()) {
+        return Err(SwigluGaugeError::InvalidDimensions {
+            context: "hungarian_min_cost_assignment: non-finite cost",
+            rows: n,
+            cols: n,
+        });
+    }
+
+    let max_abs = cost.iter().fold(0.0_f64, |m, &c| m.max(c.abs()));
+    if max_abs == 0.0 {
+        return Ok(((0..n).collect(), 0.0));
+    }
+    let norm_cost: Vec<f64> = cost.iter().map(|&c| c / max_abs).collect();
 
     // 1-indexed potentials `u[0..=n]`, `v[0..=n]`, column-to-row match `p[0..=n]`, predecessor `way[0..=n]`.
     let mut u = vec![0.0_f64; n + 1];
@@ -2739,7 +2849,7 @@ pub fn hungarian_min_cost_assignment(
             let i0 = p[j0];
             let mut delta = f64::INFINITY;
             let mut j1 = 0_usize;
-            let row_cost = &cost[(i0 - 1) * n..i0 * n];
+            let row_cost = &norm_cost[(i0 - 1) * n..i0 * n];
             for j in 1..=n {
                 if !used[j] {
                     let cur = row_cost[j - 1] - u[i0] - v[j];
@@ -2752,6 +2862,13 @@ pub fn hungarian_min_cost_assignment(
                         j1 = j;
                     }
                 }
+            }
+            if j1 == 0 || !delta.is_finite() {
+                return Err(SwigluGaugeError::InvalidDimensions {
+                    context: "hungarian_min_cost_assignment: numerical failure",
+                    rows: n,
+                    cols: n,
+                });
             }
             for j in 0..=n {
                 if used[j] {
@@ -2793,7 +2910,7 @@ pub fn hungarian_min_cost_assignment(
 /// minimizing `<P, C> + epsilon * sum_{i,j} P_{ij} (ln P_{ij} - 1)`.
 ///
 /// # Errors
-/// Returns an error if `n == 0`, `cost.len() != n * n`, or `epsilon <= 0`.
+/// Returns an error if `n == 0`, `cost.len() != n * n`, `cost` has non-finite values, or `epsilon <= 0`.
 pub fn sinkhorn_log_stabilized(
     cost: &[f64],
     n: usize,
@@ -2801,70 +2918,92 @@ pub fn sinkhorn_log_stabilized(
     max_iters: usize,
     tol: f64,
 ) -> Result<Vec<f64>, SwigluGaugeError> {
-    if n == 0 || !epsilon.is_finite() || epsilon <= 0.0 {
+    if n == 0 || !epsilon.is_finite() || epsilon <= 0.0 || !tol.is_finite() || tol < 0.0 {
         return Err(SwigluGaugeError::InvalidDimensions {
             context: "sinkhorn_log_stabilized",
             rows: n,
             cols: n,
         });
     }
-    if cost.len() != n * n {
+    let expected = n
+        .checked_mul(n)
+        .ok_or(SwigluGaugeError::InvalidDimensions {
+            context: "sinkhorn_log_stabilized",
+            rows: n,
+            cols: n,
+        })?;
+    if cost.len() != expected {
         return Err(SwigluGaugeError::DimensionMismatch {
-            expected: n * n,
+            expected,
             actual: cost.len(),
             context: "sinkhorn_log_stabilized::cost",
         });
     }
-    let inv_eps = 1.0 / epsilon;
+    if !cost.iter().all(|c| c.is_finite()) {
+        return Err(SwigluGaugeError::InvalidDimensions {
+            context: "sinkhorn_log_stabilized: non-finite cost",
+            rows: n,
+            cols: n,
+        });
+    }
+    // Subtract a global constant shift `c_shift` (transport plan is invariant to additive constants).
+    let (c_min, c_max) = cost
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| {
+            (lo.min(v), hi.max(v))
+        });
+    let c_shift = 0.5 * c_min + 0.5 * c_max;
+    let shifted_cost: Vec<f64> = cost.iter().map(|&c| c - c_shift).collect();
+
     let mut f_dual = vec![0.0_f64; n];
     let mut g_dual = vec![0.0_f64; n];
 
     for _iter in 0..max_iters {
         let mut max_change = 0.0_f64;
         for i in 0..n {
-            let row = &cost[i * n..(i + 1) * n];
-            let mut m = f64::NEG_INFINITY;
+            let row = &shifted_cost[i * n..(i + 1) * n];
+            let mut u_max = f64::NEG_INFINITY;
             for j in 0..n {
-                m = m.max((g_dual[j] - row[j]) * inv_eps);
+                u_max = u_max.max(g_dual[j] - row[j]);
             }
             let mut s = 0.0_f64;
             for j in 0..n {
-                s += (((g_dual[j] - row[j]) * inv_eps) - m).exp();
+                s += (((g_dual[j] - row[j]) - u_max) / epsilon).exp();
             }
-            let new_f = -epsilon * (m + s.ln());
+            let new_f = -u_max - epsilon * s.ln();
             max_change = max_change.max((new_f - f_dual[i]).abs());
             f_dual[i] = new_f;
         }
         for j in 0..n {
-            let mut m = f64::NEG_INFINITY;
+            let mut u_max = f64::NEG_INFINITY;
             for i in 0..n {
-                m = m.max((f_dual[i] - cost[i * n + j]) * inv_eps);
+                u_max = u_max.max(f_dual[i] - shifted_cost[i * n + j]);
             }
             let mut s = 0.0_f64;
             for i in 0..n {
-                s += (((f_dual[i] - cost[i * n + j]) * inv_eps) - m).exp();
+                s += (((f_dual[i] - shifted_cost[i * n + j]) - u_max) / epsilon).exp();
             }
-            g_dual[j] = -epsilon * (m + s.ln());
+            g_dual[j] = -u_max - epsilon * s.ln();
         }
         if max_change < tol * epsilon {
             break;
         }
     }
 
-    let mut plan = vec![0.0_f64; n * n];
+    let mut plan = vec![0.0_f64; expected];
     for i in 0..n {
-        let row = &cost[i * n..(i + 1) * n];
-        let mut m = f64::NEG_INFINITY;
+        let row = &shifted_cost[i * n..(i + 1) * n];
+        let mut u_max = f64::NEG_INFINITY;
         for j in 0..n {
-            m = m.max((g_dual[j] - row[j]) * inv_eps);
+            u_max = u_max.max(g_dual[j] - row[j]);
         }
         let mut s = 0.0_f64;
         for j in 0..n {
-            s += (((g_dual[j] - row[j]) * inv_eps) - m).exp();
+            s += (((g_dual[j] - row[j]) - u_max) / epsilon).exp();
         }
-        let fi = -epsilon * (m + s.ln());
+        let log_s = s.ln();
         for j in 0..n {
-            plan[i * n + j] = ((fi + g_dual[j] - row[j]) * inv_eps).exp();
+            plan[i * n + j] = (((g_dual[j] - row[j]) - u_max) / epsilon - log_s).exp();
         }
     }
     Ok(plan)
@@ -3930,6 +4069,63 @@ mod tests {
         assert!(
             wd_latin > wd_id + 3.0 && sqnr_latin > sqnr_id + 2.0,
             "LatinStriped+Dyadic (W_down_func {wd_latin:.2} vs {wd_id:.2} dB, SwiGLU {sqnr_latin:.2} vs {sqnr_id:.2} dB)"
+        );
+    }
+
+    #[test]
+    fn regression_hungarian_sinkhorn_fwht_sparse24_rmsnorm_eora_edge_cases() {
+        // P0: Hungarian must terminate on extreme finite costs and reject NaN.
+        let (perm, cost) =
+            hungarian_min_cost_assignment(&[-1e308, 1e308, -1e308, 1e308], 2).expect("finite");
+        assert_eq!(perm.len(), 2);
+        assert!(cost.is_finite());
+        assert!(hungarian_min_cost_assignment(&[f64::NAN], 1).is_err());
+
+        // P1: fwht_blocks_in_place_f64 must not panic on block_size=0 or non-pow2.
+        let mut v4 = vec![1.0_f64; 4];
+        fwht_blocks_in_place_f64(&mut v4, 0);
+        let mut v3 = vec![1.0_f64; 3];
+        fwht_blocks_in_place_f64(&mut v3, 3);
+
+        // P1: Sinkhorn must stay finite and doubly stochastic on large costs with small eps.
+        let plan = sinkhorn_log_stabilized(&[1e307; 4], 2, 0.01, 10, 1e-6).expect("sinkhorn");
+        assert!(
+            plan.iter()
+                .all(|v| v.is_finite() && (*v - 0.5).abs() < 1e-12)
+        );
+        assert!(sinkhorn_log_stabilized(&[f64::NAN], 1, 0.1, 5, 1e-6).is_err());
+
+        // P1: Sparse 2:4 OBS must not overflow global_scale on 3e38.
+        let w_big = vec![3.0e38_f32; 16];
+        let mut h16 = vec![0.0_f64; 16 * 16];
+        for i in 0..16 {
+            h16[i * 16 + i] = 1.0;
+        }
+        let s24 =
+            quantize_sparse24_nvfp4_obs(&w_big, 1, 16, &h16, Sparse24PruningPolicy::OptimalObs2Of4)
+                .expect("sparse24 3e38");
+        assert!(s24.global_scale().is_finite());
+        let deq = s24.dequantize_f32();
+        assert!(deq.iter().all(|v| v.is_finite()));
+
+        // P1: BlockHadamardGauge::rmsnorm_and_rotate_input_f64 rejects eps <= 0.
+        let g = BlockHadamardGauge::try_new(4, 4, HadamardSignPattern::Identity).unwrap();
+        assert!(g.rmsnorm_and_rotate_input_f64(&[0.0; 4], 1, -1.0).is_err());
+        assert!(g.rmsnorm_and_rotate_input_f64(&[0.0; 4], 1, 0.0).is_err());
+
+        // P1 & P2: EoRaFp8Compensator handles short base_w without OOB and preserves 1e-37 residuals.
+        let mut h4 = vec![0.0_f64; 16];
+        for i in 0..4 {
+            h4[i * 4 + i] = 1.0;
+        }
+        let comp = EoRaFp8Compensator::fit(&[1e-37_f32; 8], &[0.0_f32; 8], 2, 4, &h4, 1)
+            .expect("fit 1e-37");
+        let short_out = comp.add_to_weights_f32(&[0.0_f32; 1]);
+        assert_eq!(short_out.len(), 1);
+        let full_out = comp.add_to_weights_f32(&[0.0_f32; 8]);
+        assert!(
+            full_out.iter().all(|&v| v.is_finite() && v > 0.5e-37),
+            "full_out={full_out:?}"
         );
     }
 }

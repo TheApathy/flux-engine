@@ -458,3 +458,43 @@ fn sequence_only_propagates_enclosing_end_to_last_element() {
     assert!(!accepts(Arc::clone(&g), "<outer>abc</outer>"));
     assert!(!accepts(g, "<outer>abc|def"));
 }
+
+#[test]
+fn regex_zero_repeat_structural_tag_compiles_and_accepts_empty() {
+    let g = grammar_from_format(r#"{"type":"regex","pattern":"a{0}"}"#).unwrap();
+    let g = optimized(g);
+    assert!(accepts(Arc::clone(&g), ""));
+    assert!(!accepts(g, "a"));
+}
+
+#[test]
+fn overlapping_any_text_and_triggered_tags_excludes_return_err() {
+    assert!(grammar_from_format(r#"{"type":"any_text","excludes":["a","ab"]}"#).is_err());
+    assert!(
+        grammar_from_format(
+            r#"{"type":"triggered_tags","triggers":["<a"],"tags":[{"type":"tag","begin":"<a","content":{"type":"const_string","value":"x"},"end":"</a>"}],"excludes":["<ab"]}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn untyped_nested_elements_does_not_exponentially_backtrack() {
+    let depth = 32;
+    let mut s = String::from(r#"{"type":"structural_tag","format":"#);
+    for _ in 0..depth {
+        s.push_str(r#"{"elements":["#);
+    }
+    s.push_str(r#"{"bad":1}"#);
+    for _ in 0..depth {
+        s.push_str("]}");
+    }
+    s.push('}');
+    let t0 = std::time::Instant::now();
+    assert!(structural_tag_to_grammar(&s).is_err());
+    assert!(
+        t0.elapsed().as_secs_f64() < 1.0,
+        "untyped backtracking took {:?} at depth {depth}",
+        t0.elapsed()
+    );
+}

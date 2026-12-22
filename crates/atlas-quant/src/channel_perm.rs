@@ -183,12 +183,15 @@ impl ChannelPermutation {
         inner_cols: usize,
     ) -> Result<Vec<f64>, ChannelPermError> {
         let rows = self.perm.len();
-        if inner_cols == 0 || mat.len() != rows * inner_cols {
+        let rc = rows
+            .checked_mul(inner_cols)
+            .ok_or(ChannelPermError::InvalidInput("dimension overflow"))?;
+        if inner_cols == 0 || mat.len() != rc {
             return Err(ChannelPermError::InvalidInput(
                 "permute_rows shape mismatch",
             ));
         }
-        let mut out = vec![0.0_f64; rows * inner_cols];
+        let mut out = vec![0.0_f64; rc];
         for (new_r, &orig_r) in self.perm.iter().enumerate() {
             out[new_r * inner_cols..(new_r + 1) * inner_cols]
                 .copy_from_slice(&mat[orig_r * inner_cols..(orig_r + 1) * inner_cols]);
@@ -200,7 +203,12 @@ impl ChannelPermutation {
 /// Mean intra-block `max(|blk|) / rms(blk)` crest ratio across `[rows, cols]` blocks of `block_size`.
 #[must_use]
 pub fn mean_block_crest_ratio(w: &[f64], rows: usize, cols: usize, block_size: usize) -> f64 {
-    if rows == 0 || cols == 0 || block_size == 0 || !cols.is_multiple_of(block_size) {
+    if rows == 0
+        || cols == 0
+        || block_size == 0
+        || !cols.is_multiple_of(block_size)
+        || rows.checked_mul(cols) != Some(w.len())
+    {
         return 1.0;
     }
     let blocks_per_row = cols / block_size;
@@ -210,10 +218,14 @@ pub fn mean_block_crest_ratio(w: &[f64], rows: usize, cols: usize, block_size: u
         for b in 0..blocks_per_row {
             let blk = &w[r * cols + b * block_size..r * cols + (b + 1) * block_size];
             let amax = blk.iter().fold(0.0_f64, |a, &v| a.max(v.abs()));
-            let rms = (blk.iter().map(|&v| v * v).sum::<f64>() / (block_size as f64)).sqrt();
-            if rms > 1e-15 {
-                sum_ratio += amax / rms;
-                count += 1;
+            if amax > 1e-15 && amax.is_finite() {
+                let rms_norm = (blk.iter().map(|&v| (v / amax).powi(2)).sum::<f64>()
+                    / (block_size as f64))
+                    .sqrt();
+                if rms_norm > 0.0 {
+                    sum_ratio += 1.0 / rms_norm;
+                    count += 1;
+                }
             }
         }
     }
@@ -289,5 +301,12 @@ mod tests {
             mse_after < mse_before,
             "NVFP4 MSE after perm ({mse_after}) must be < before ({mse_before})"
         );
+    }
+
+    #[test]
+    fn regression_permute_rows_overflow_and_crest_bounds() {
+        assert_eq!(mean_block_crest_ratio(&[], 1, 16, 16), 1.0);
+        let p = ChannelPermutation::try_new(vec![0, 1]).unwrap();
+        assert!(p.permute_rows(&[], usize::MAX / 2 + 1).is_err());
     }
 }

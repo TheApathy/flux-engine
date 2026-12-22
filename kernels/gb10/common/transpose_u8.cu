@@ -29,7 +29,7 @@ extern "C" __global__ void transpose_u8(
     for (int j = 0; j < TILE; j += 8) {
         unsigned int r = iy_base + j;
         if (r < rows && ix < cols) {
-            tile[threadIdx.y + j][threadIdx.x] = in[r * cols + ix];
+            tile[threadIdx.y + j][threadIdx.x] = in[(unsigned long long)r * cols + ix];
         }
     }
 
@@ -44,7 +44,7 @@ extern "C" __global__ void transpose_u8(
     for (int j = 0; j < TILE; j += 8) {
         unsigned int c = oy_base + j;
         if (c < cols && ox < rows) {
-            out[c * rows + ox] = tile[threadIdx.x][threadIdx.y + j];
+            out[(unsigned long long)c * rows + ox] = tile[threadIdx.x][threadIdx.y + j];
         }
     }
 }
@@ -70,7 +70,7 @@ extern "C" __global__ void transpose_u8_padded(
     for (int j = 0; j < TILE; j += 8) {
         unsigned int r = iy_base + j;
         tile[threadIdx.y + j][threadIdx.x] =
-            (r < rows && ix < cols) ? in[r * cols + ix] : (unsigned char)0;
+            (r < rows && ix < cols) ? in[(unsigned long long)r * cols + ix] : (unsigned char)0;
     }
 
     __syncthreads();
@@ -82,7 +82,7 @@ extern "C" __global__ void transpose_u8_padded(
     for (int j = 0; j < TILE; j += 8) {
         unsigned int c = oy_base + j;
         if (c < cols && ox < dst_rows) {
-            out[c * dst_rows + ox] = tile[threadIdx.x][threadIdx.y + j];
+            out[(unsigned long long)c * dst_rows + ox] = tile[threadIdx.x][threadIdx.y + j];
         }
     }
 }

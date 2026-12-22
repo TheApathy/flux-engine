@@ -2,13 +2,17 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Kraken-style adversarial spec soundness audit (Anti-Vacuity + Mutation Sensitivity + TCB).
 
-Addresses the two core Trusted Computing Base (TCB) failure modes highlighted in
+Addresses the core Trusted Computing Base (TCB) failure modes highlighted in
 Google Security Engineering's "Formal Verification in the Age of LLMs: Trust,
 Scale, and Kraken" (Dec 2026):
   1. Vacuous theorem statements (`False => P`): every theorem's premises alone
      MUST be satisfiable (`SAT` with a concrete witness).
   2. Insensitive/rubber-stamp specifications: mutating each modeled invariant to
      reintroduce the real production bug MUST yield a concrete `SAT` counterexample.
+  3. Uncoupled shadow models: 100% of `bound_sources` across ALL Kraken theorems
+     (`K1`–`K20`) plus TLA+ scheduler models MUST be coupled via live regex/AST
+     guards to production Rust/YAML files, and fixed NextGen theorems (`T2, T6,
+     T8, T11, T15, T16, T18`) MUST pass Anti-Vacuity + Mutation Sensitivity.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ import shutil
 import subprocess
 import sys
 import time
+from typing import Callable
 
 import z3
 
@@ -30,6 +35,8 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 import verify_kraken_build_invariants as kraken  # noqa: E402
+import verify_nextgen_invariants as nextgen  # noqa: E402
+import verify_scheduler_tla_model as tla  # noqa: E402
 
 
 ROOT = SCRIPT_DIR.parents[1]
@@ -38,14 +45,16 @@ ROOT = SCRIPT_DIR.parents[1]
 @dataclass(frozen=True)
 class SoundnessCheck:
     theorem: str
+    suite: str
     premises_satisfiable: bool
+    theorem_proved: bool
     mutation_caught: bool
     elapsed_ms: float
     status: str
 
 
 def _tool_version(cmd: list[str]) -> str | None:
-    exe = shutil.which(cmd[0])
+    exe = shutil.which(cmd[0]) if not os.path.isabs(cmd[0]) else (cmd[0] if Path(cmd[0]).is_file() else None)
     if not exe:
         return None
     try:
@@ -62,6 +71,26 @@ def _tool_version(cmd: list[str]) -> str | None:
         return None
 
 
+def _discover_kani() -> tuple[bool, str | None]:
+    """Discover Kani dynamically via KANI_HOME, PATH (`cargo-kani`/`kani-driver`), or `~/.kani/*/bin`."""
+    env_home = os.environ.get("KANI_HOME")
+    if env_home:
+        drv = Path(env_home) / "bin" / "kani-driver"
+        if drv.is_file():
+            return True, _tool_version([str(drv), "--version"]) or f"bundle:{Path(env_home).name}"
+    for binary in ("cargo-kani", "kani-driver"):
+        found = shutil.which(binary)
+        if found:
+            return True, _tool_version([found, "--version"]) or binary
+    kani_root = Path.home() / ".kani"
+    if kani_root.is_dir():
+        candidates = sorted(kani_root.glob("*/bin/kani-driver"))
+        if candidates:
+            drv = candidates[-1]
+            return True, _tool_version([str(drv), "--version"]) or f"bundle:{drv.parents[1].name}"
+    return False, None
+
+
 def _git_head() -> str:
     try:
         proc = subprocess.run(
@@ -76,63 +105,104 @@ def _git_head() -> str:
         return "unknown"
 
 
-def verify_spec_soundness() -> dict[str, object]:
-    checks: list[SoundnessCheck] = []
-    for name, _stmt, _sources, builder in kraken.THEOREM_SPECS:
-        t0 = time.perf_counter()
+def _audit_builder(
+    name: str,
+    suite_name: str,
+    builder: Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]],
+) -> SoundnessCheck:
+    t0 = time.perf_counter()
 
-        # 1. Anti-Vacuity: premises alone must be SAT.
-        premises, _ = builder(False)
-        s_vac = z3.Solver()
-        s_vac.add(*premises)
-        vac_res = s_vac.check()
-        if vac_res != z3.sat:
-            raise AssertionError(
-                f"ANTI-VACUITY FAILURE in {name}: premises alone returned {vac_res} (vacuous theorem!)"
-            )
-
-        # 2. Mutation-Sensitivity: broken invariant must yield a SAT counterexample.
-        mut_premises, mut_neg_conc = builder(True)
-        s_mut = z3.Solver()
-        s_mut.add(*mut_premises)
-        s_mut.add(*mut_neg_conc)
-        mut_res = s_mut.check()
-        if mut_res != z3.sat:
-            raise AssertionError(
-                f"MUTATION-SENSITIVITY FAILURE in {name}: mutated broken invariant returned {mut_res} "
-                "(spec failed to catch injected bug!)"
-            )
-
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        checks.append(
-            SoundnessCheck(
-                theorem=name,
-                premises_satisfiable=True,
-                mutation_caught=True,
-                elapsed_ms=round(elapsed_ms, 2),
-                status="AUDITED (NON-VACUOUS & MUTATION-SENSITIVE)",
-            )
+    # 1. Anti-Vacuity: premises alone must be SAT.
+    premises, neg_conc = builder(False)
+    s_vac = z3.Solver()
+    s_vac.add(*premises)
+    vac_res = s_vac.check()
+    if vac_res != z3.sat:
+        raise AssertionError(
+            f"ANTI-VACUITY FAILURE in {name}: premises alone returned {vac_res} (vacuous theorem!)"
         )
 
-    # 3. Verify K6 source coupling also holds cleanly.
-    k6, digests = kraken.verify_source_coupling()
+    # 2. Theorem Proof: premises + negated conclusion must be UNSAT.
+    s_proof = z3.Solver()
+    s_proof.add(*premises)
+    s_proof.add(*neg_conc)
+    proof_res = s_proof.check()
+    if proof_res != z3.unsat:
+        model = str(s_proof.model()) if proof_res == z3.sat else str(proof_res)
+        raise AssertionError(
+            f"THEOREM PROOF FAILURE in {name}: returned {proof_res}, counterexample={model}"
+        )
 
-    kani_home = Path(os.environ.get("KANI_HOME") or (Path.home() / ".kani" / "kani-0.68.0"))
+    # 3. Mutation-Sensitivity: broken invariant must yield a SAT counterexample.
+    mut_premises, mut_neg_conc = builder(True)
+    s_mut = z3.Solver()
+    s_mut.add(*mut_premises)
+    s_mut.add(*mut_neg_conc)
+    mut_res = s_mut.check()
+    if mut_res != z3.sat:
+        raise AssertionError(
+            f"MUTATION-SENSITIVITY FAILURE in {name}: mutated broken invariant returned {mut_res} "
+            "(spec failed to catch injected bug!)"
+        )
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return SoundnessCheck(
+        theorem=name,
+        suite=suite_name,
+        premises_satisfiable=True,
+        theorem_proved=True,
+        mutation_caught=True,
+        elapsed_ms=round(elapsed_ms, 2),
+        status="AUDITED (NON-VACUOUS, PROVED & MUTATION-SENSITIVE)",
+    )
+
+
+def verify_spec_soundness() -> dict[str, object]:
+    checks: list[SoundnessCheck] = []
+
+    # 1. Audit ALL Kraken theorems (K1-K5, K7-K20).
+    for name, _stmt, _sources, builder in kraken.THEOREM_SPECS:
+        checks.append(_audit_builder(name, "kraken", builder))
+
+    # 2. Audit ALL fixed NextGen theorems (T2, T6, T8, T11, T15, T16, T18).
+    for name, builder in nextgen.NEXTGEN_AUDITED_SPECS:
+        checks.append(_audit_builder(name, "nextgen", builder))
+
+    # 3. Verify 100% bound_sources coverage + K6 source coupling + TLA source coupling.
+    uncoupled = kraken.uncoupled_bound_sources()
+    if uncoupled:
+        raise AssertionError(
+            f"SOURCE-COUPLING COMPLETENESS FAILURE: {len(uncoupled)} uncoupled bound_sources: {uncoupled}"
+        )
+    k6, digests = kraken.verify_source_coupling()
+    tla_coupling = tla.verify_tla_source_coupling()
+
+    kani_available, kani_version = _discover_kani()
     tcb = {
         "git_head": _git_head(),
         "python": platform.python_version(),
         "platform": platform.platform(),
         "z3": z3.get_version_string(),
-        "kani_available": kani_home.is_dir(),
-        "nvcc": _tool_version(["nvcc", "--version"]) or _tool_version(["/usr/local/cuda/bin/nvcc", "--version"]),
+        "kani_available": kani_available,
+        "kani_version": kani_version,
+        "nvcc": _tool_version(["nvcc", "--version"])
+        or _tool_version(["/usr/local/cuda/bin/nvcc", "--version"]),
         "cuobjdump": bool(shutil.which("cuobjdump") or Path("/usr/local/cuda/bin/cuobjdump").is_file()),
         "bound_source_count": len(digests),
+        "tla_bound_source_count": tla_coupling["bound_source_count"],
         "source_coupling_status": k6.status,
+        "tla_source_coupling_status": tla_coupling["status"],
     }
+    kraken_audited = sum(1 for c in checks if c.suite == "kraken")
+    nextgen_audited = sum(1 for c in checks if c.suite == "nextgen")
     return {
         "suite": "kraken-spec-soundness",
         "theorems_audited": len(checks),
+        "kraken_theorems_audited": kraken_audited,
+        "nextgen_theorems_audited": nextgen_audited,
+        "uncoupled_bound_sources": uncoupled,
         "all_non_vacuous": all(c.premises_satisfiable for c in checks),
+        "all_proved": all(c.theorem_proved for c in checks),
         "all_mutations_caught": all(c.mutation_caught for c in checks),
         "checks": [asdict(c) for c in checks],
         "tcb": tcb,

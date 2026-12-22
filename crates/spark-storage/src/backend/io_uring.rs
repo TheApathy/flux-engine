@@ -113,28 +113,161 @@ impl IoUringBackend {
         Ok(())
     }
 
-    /// Submit one read request into `buf_idx` and return its user_data tag.
+    /// Submit one read request (full or remaining tail) into `buf_idx` at `buf_offset`.
     fn submit_read(
         &mut self,
         fd: RawFd,
         offset: u64,
+        buf_offset: usize,
         bytes: u32,
         buf_idx: u16,
         user_data: u64,
     ) -> Result<()> {
-        let buf_ptr = self.buffers[buf_idx as usize].as_mut_ptr().cast::<u8>();
+        let buf_len = self.buffers[buf_idx as usize].len();
+        anyhow::ensure!(
+            buf_offset
+                .checked_add(bytes as usize)
+                .is_some_and(|end| end <= buf_len),
+            "io_uring ReadFixed range {buf_offset}..+{bytes} exceeds registered buffer ({buf_len})"
+        );
+        // SAFETY: `buf_offset + bytes <= buf_len` was validated above.
+        let buf_ptr = unsafe {
+            self.buffers[buf_idx as usize]
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(buf_offset)
+        };
         let read_e = opcode::ReadFixed::new(types::Fd(fd), buf_ptr, bytes, buf_idx)
             .offset(offset)
             .build()
             .user_data(user_data);
         // SAFETY: `fd` belongs to `self.layout`, `buf_idx` selects a registered
-        // pinned buffer of length `bytes` that is idle (`wait_buffer_free` succeeded),
+        // pinned buffer of length `>= buf_offset + bytes` that is idle,
         // and `Drop` drains all in-flight SQEs before releasing buffers or FDs.
-        unsafe {
-            self.ring
-                .submission()
-                .push(&read_e)
-                .map_err(|_| anyhow::anyhow!("io_uring SQ full"))?;
+        loop {
+            let push_res = unsafe { self.ring.submission().push(&read_e) };
+            match push_res {
+                Ok(()) => return Ok(()),
+                Err(_) => {
+                    // SQ full under SQPOLL: nudge kernel submission and retry.
+                    loop {
+                        match self.ring.submit() {
+                            Ok(_) => break,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(e) => return Err(e).context("io_uring submit while flushing SQ"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn read_chunk(&mut self, requests: &[ReadRequest], stream: u64) -> Result<()> {
+        debug_assert!(requests.len() <= u16::MAX as usize);
+        let bytes = self.layout.group_bytes() as u32;
+        let mut next_submit = 0;
+        let mut completed = 0;
+        // Buffer ownership: free buffers form a stack; busy ones are claimed
+        // by an in-flight read until its CQE completes all `bytes`.
+        let mut free_bufs: Vec<u16> = (0..self.qd as u16).rev().collect();
+        let mut buf_progress: Vec<u32> = vec![0u32; self.qd];
+
+        while completed < requests.len() {
+            // Submit while we have a free buffer and pending requests.
+            while next_submit < requests.len() {
+                let Some(&buf_idx) = free_bufs.last() else {
+                    break;
+                };
+                self.wait_buffer_free(buf_idx as usize)?;
+                free_bufs.pop();
+                buf_progress[buf_idx as usize] = 0;
+                let req = &requests[next_submit];
+                let fd = self.layout.fd(req.group.layer);
+                let off = self.layout.offset(req.group);
+                let user = ((next_submit as u64) << 16) | (buf_idx as u64);
+                self.submit_read(fd, off, 0, bytes, buf_idx, user)?;
+                self.in_flight_sqes += 1;
+                next_submit += 1;
+            }
+            // Submit and wait for at least one completion, retrying EINTR.
+            loop {
+                match self.ring.submit_and_wait(1) {
+                    Ok(_) => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e).context("io_uring submit_and_wait"),
+                }
+            }
+            // Snapshot ready CQEs before resubmitting retries or launching H2D.
+            let ready: Vec<(u64, i32)> = self
+                .ring
+                .completion()
+                .map(|cqe| (cqe.user_data(), cqe.result()))
+                .collect();
+            for (user, res) in ready {
+                self.in_flight_sqes = self.in_flight_sqes.saturating_sub(1);
+                let buf_idx = (user & 0xFFFF) as u16;
+                let req_idx = (user >> 16) as usize;
+                let req = &requests[req_idx];
+                if res == -libc::EINTR {
+                    let done = buf_progress[buf_idx as usize];
+                    let fd = self.layout.fd(req.group.layer);
+                    let off = self.layout.offset(req.group) + u64::from(done);
+                    self.submit_read(fd, off, done as usize, bytes - done, buf_idx, user)?;
+                    self.in_flight_sqes += 1;
+                    continue;
+                }
+                if res < 0 {
+                    bail!("io_uring read failed for req {req_idx}: errno {}", -res);
+                }
+                if res == 0 {
+                    bail!(
+                        "io_uring unexpected EOF: req {req_idx} at +{}/{bytes}",
+                        buf_progress[buf_idx as usize]
+                    );
+                }
+                let done = buf_progress[buf_idx as usize].saturating_add(res as u32);
+                if done > bytes {
+                    bail!("io_uring over-read: req {req_idx} got {done}, expected {bytes}");
+                }
+                if done < bytes {
+                    buf_progress[buf_idx as usize] = done;
+                    let fd = self.layout.fd(req.group.layer);
+                    let off = self.layout.offset(req.group) + u64::from(done);
+                    self.submit_read(fd, off, done as usize, bytes - done, buf_idx, user)?;
+                    self.in_flight_sqes += 1;
+                    continue;
+                }
+                let buf_idx_usize = buf_idx as usize;
+                let ev = CudaEvent::new()?;
+                // Install the stream-level fallback before submission. CUDA
+                // may surface deferred work through an error return, so every
+                // post-submission exit retains a completion path.
+                self.pending[buf_idx_usize] = Some(PendingTransfer {
+                    event: None,
+                    stream,
+                });
+                let buf = &mut self.buffers[buf_idx_usize];
+                // SAFETY: `self.buffers[buf_idx_usize]` stays allocated and is not
+                // reused until the recorded event (or fallback stream drain)
+                // completes; Drop drains every pending transfer as well.
+                unsafe {
+                    copy_h_to_d_pinned_async(
+                        req.dst_dev_ptr,
+                        buf.pinned_slice(bytes as usize)?,
+                        stream,
+                    )?;
+                }
+                if let Err(error) = ev.record(stream) {
+                    // The copy was accepted but no event can prove completion.
+                    return Err(error).context("record H2D completion event");
+                }
+                self.pending[buf_idx_usize] = Some(PendingTransfer {
+                    event: Some(ev),
+                    stream,
+                });
+                free_bufs.push(buf_idx);
+                completed += 1;
+            }
         }
         Ok(())
     }
@@ -145,86 +278,11 @@ impl StorageBackend for IoUringBackend {
         if self.poisoned {
             bail!("io_uring backend is poisoned by an earlier incomplete batch");
         }
-        // user_data layout: high 16 bits = req index, low 16 bits = buf index.
-        // (We never submit > 65k requests in one batch.)
-        if requests.len() > u16::MAX as usize {
-            bail!("io_uring batch too large: {}", requests.len());
-        }
-
+        // user_data encodes (req_idx << 16) | buf_idx, so chunk batches larger
+        // than u16::MAX (e.g. resident_blocks=8192 * num_kv_heads=8 * 2 = 131072).
         let result = (|| {
-            let bytes = self.layout.group_bytes() as u32;
-            let mut next_submit = 0;
-            let mut completed = 0;
-            // Buffer ownership: free buffers form a stack; busy ones are claimed
-            // by an in-flight read until its CQE arrives.
-            let mut free_bufs: Vec<u16> = (0..self.qd as u16).rev().collect();
-
-            while completed < requests.len() {
-                // Submit while we have a free buffer and pending requests.
-                while next_submit < requests.len() {
-                    let Some(&buf_idx) = free_bufs.last() else {
-                        break;
-                    };
-                    self.wait_buffer_free(buf_idx as usize)?;
-                    free_bufs.pop();
-                    let req = &requests[next_submit];
-                    let fd = self.layout.fd(req.group.layer);
-                    let off = self.layout.offset(req.group);
-                    let user = ((next_submit as u64) << 16) | (buf_idx as u64);
-                    self.submit_read(fd, off, bytes, buf_idx, user)?;
-                    self.in_flight_sqes += 1;
-                    next_submit += 1;
-                }
-                // Submit and wait for at least one completion.
-                self.ring
-                    .submit_and_wait(1)
-                    .context("io_uring submit_and_wait")?;
-                // Drain everything that's ready.
-                let cq = self.ring.completion();
-                for cqe in cq {
-                    self.in_flight_sqes = self.in_flight_sqes.saturating_sub(1);
-                    let user = cqe.user_data();
-                    let buf_idx = (user & 0xFFFF) as u16;
-                    let req_idx = (user >> 16) as usize;
-                    let result = cqe.result();
-                    if result < 0 {
-                        bail!("io_uring read failed for req {req_idx}: errno {}", -result);
-                    }
-                    if result as u32 != bytes {
-                        bail!("io_uring short read: req {req_idx} got {result}, expected {bytes}");
-                    }
-                    let req = &requests[req_idx];
-                    let buf_idx = buf_idx as usize;
-                    let ev = CudaEvent::new()?;
-                    // Install the stream-level fallback before submission. CUDA
-                    // may surface deferred work through an error return, so every
-                    // post-submission exit retains a completion path.
-                    self.pending[buf_idx] = Some(PendingTransfer {
-                        event: None,
-                        stream,
-                    });
-                    let buf = &mut self.buffers[buf_idx];
-                    // SAFETY: `self.buffers[buf_idx]` stays allocated and is not
-                    // reused until the recorded event (or fallback stream drain)
-                    // completes; Drop drains every pending transfer as well.
-                    unsafe {
-                        copy_h_to_d_pinned_async(
-                            req.dst_dev_ptr,
-                            buf.pinned_slice(bytes as usize)?,
-                            stream,
-                        )?;
-                    }
-                    if let Err(error) = ev.record(stream) {
-                        // The copy was accepted but no event can prove completion.
-                        return Err(error).context("record H2D completion event");
-                    }
-                    self.pending[buf_idx] = Some(PendingTransfer {
-                        event: Some(ev),
-                        stream,
-                    });
-                    free_bufs.push(buf_idx as u16);
-                    completed += 1;
-                }
+            for chunk in requests.chunks(u16::MAX as usize) {
+                self.read_chunk(chunk, stream)?;
             }
             Ok(())
         })();
@@ -245,35 +303,26 @@ impl StorageBackend for IoUringBackend {
                 src.len()
             );
         }
-        let result = (|| {
-            // Stage through buffer 0 — pinned + page-aligned for O_DIRECT.
-            self.wait_buffer_free(0)?;
-            // SAFETY: `src.len() == bytes == self.buffers[0].len()`, buffer 0 is idle
-            // after `wait_buffer_free(0)`, and `src` does not overlap the pinned buffer.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src.as_ptr(),
-                    self.buffers[0].as_mut_ptr().cast::<u8>(),
-                    bytes,
-                );
-            }
-            let fd = self.layout.fd(key.layer);
-            let off = self.layout.offset(key) as i64;
-            // SAFETY: `fd` is an open file descriptor owned by `self.layout`, and
-            // `self.buffers[0]` holds `bytes` initialized, page-aligned bytes.
-            let n = unsafe { libc::pwrite(fd, self.buffers[0].as_mut_ptr(), bytes, off) };
-            if n != bytes as isize {
-                bail!(
-                    "pwrite {bytes}@{off} returned {n}, errno {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            Ok(())
-        })();
-        if result.is_err() {
+        // Stage through buffer 0 — pinned + page-aligned for O_DIRECT.
+        // Poison if waiting on buffer 0's prior async H2D fails, but do NOT
+        // poison the io_uring ring on synchronous pwrite errors.
+        if let Err(err) = self.wait_buffer_free(0) {
             self.poisoned = true;
+            return Err(err);
         }
-        result
+        // SAFETY: `src.len() == bytes == self.buffers[0].len()`, buffer 0 is idle
+        // after `wait_buffer_free(0)`, and `src` does not overlap the pinned buffer.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                self.buffers[0].as_mut_ptr().cast::<u8>(),
+                bytes,
+            );
+        }
+        let fd = self.layout.fd(key.layer);
+        let off = i64::try_from(self.layout.offset(key))
+            .context("write_from_host file offset exceeds i64::MAX")?;
+        super::posix::pwrite_exact_retry(fd, self.buffers[0].as_mut_ptr().cast::<u8>(), bytes, off)
     }
 }
 
@@ -386,13 +435,13 @@ mod tests {
             .zip(&dev)
             .map(|((k, _), d)| ReadRequest {
                 group: *k,
-                dst_dev_ptr: d.ptr,
+                dst_dev_ptr: d.ptr(),
             })
             .collect();
-        backend.read(&reqs, _ctx.stream).unwrap();
+        backend.read(&reqs, _ctx.stream()).unwrap();
         for ((_, expected), d) in patterns.iter().zip(&dev) {
             let mut got = vec![0_u8; bytes];
-            copy_d_to_h(&mut got, d.ptr, _ctx.stream).unwrap();
+            copy_d_to_h(&mut got, d.ptr(), _ctx.stream()).unwrap();
             assert_eq!(&got, expected);
         }
         std::fs::remove_dir_all(&dir).ok();

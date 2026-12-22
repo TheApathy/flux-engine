@@ -137,6 +137,24 @@ impl GroupLayout {
 
     /// Dense `GroupId` for `key`.
     pub fn group_id(&self, key: GroupKey) -> GroupId {
+        assert!(
+            key.layer < self.num_layers,
+            "GroupLayout::group_id: layer {} >= num_layers {}",
+            key.layer,
+            self.num_layers
+        );
+        assert!(
+            key.block < self.num_blocks,
+            "GroupLayout::group_id: block {} >= num_blocks {}",
+            key.block,
+            self.num_blocks
+        );
+        assert!(
+            key.kv_head < self.num_kv_heads,
+            "GroupLayout::group_id: kv_head {} >= num_kv_heads {}",
+            key.kv_head,
+            self.num_kv_heads
+        );
         let per_block = 2u64
             .checked_mul(u64::from(self.num_kv_heads))
             .expect("GroupLayout::group_id: per_block overflowed u64");
@@ -210,5 +228,12 @@ mod tests {
     #[should_panic(expected = "raw group byte size overflowed u64")]
     fn rejects_raw_group_size_overflow() {
         let _ = GroupLayout::new(1, 1, 1, u32::MAX, u32::MAX, 2, 4096);
+    }
+
+    #[test]
+    #[should_panic(expected = "GroupLayout::group_id: layer")]
+    fn group_id_rejects_out_of_bounds_layer() {
+        let l = GroupLayout::new(2, 4, 2, 16, 128, 2, 4096);
+        let _ = l.group_id(GroupKey::new(2, 0, 0, KvKind::K));
     }
 }

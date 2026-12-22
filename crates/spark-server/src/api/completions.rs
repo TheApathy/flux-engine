@@ -10,7 +10,7 @@ use axum::response::sse::{Event, KeepAlive};
 use axum::response::{IntoResponse, Json, Response, Sse};
 use futures::StreamExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::AppState;
@@ -52,13 +52,29 @@ use super::sanitizer::{
 };
 use super::strip::strip_thinking_tags;
 
-/// Owns the scheduler cancellation edge for one legacy-completions SSE
-/// response. If the HTTP body is dropped before `Done`, dropping the stream
-/// closure flips the shared flag with Release ordering so generation cannot
-/// continue after its consumer has gone away.
+/// RAII guard for the `REQUESTS_ACTIVE` count handed off by
+/// `completions_with_policy_and_ctx` via `ActiveRequestGuard::release()`.
+struct CompletionBlockingActiveGuard;
+
+impl Drop for CompletionBlockingActiveGuard {
+    fn drop(&mut self) {
+        crate::metrics::REQUESTS_ACTIVE.dec();
+    }
+}
+
+/// Owns the scheduler cancellation edge, `REQUESTS_ACTIVE` decrement, and
+/// idempotent TPM reservation settlement for one legacy-completions SSE
+/// response. If the HTTP body is dropped before `Done`/`Error`, dropping the
+/// stream closure cancels the scheduler, decrements `REQUESTS_ACTIVE` once,
+/// and settles unused TPM tokens.
 struct CompletionCancelGuard {
     scheduler_cancel: Arc<AtomicBool>,
     armed: AtomicBool,
+    active_decremented: Option<AtomicBool>,
+    req_ctx: Option<crate::rate_limiter::RequestContext>,
+    rate_limiter: Option<Arc<crate::rate_limiter::RateLimiter>>,
+    prompt_len: usize,
+    emitted_tokens: AtomicU64,
 }
 
 impl CompletionCancelGuard {
@@ -66,6 +82,40 @@ impl CompletionCancelGuard {
         Self {
             scheduler_cancel,
             armed: AtomicBool::new(true),
+            active_decremented: None,
+            req_ctx: None,
+            rate_limiter: None,
+            prompt_len: 0,
+            emitted_tokens: AtomicU64::new(0),
+        }
+    }
+
+    fn with_accounting(
+        scheduler_cancel: Arc<AtomicBool>,
+        req_ctx: Option<crate::rate_limiter::RequestContext>,
+        rate_limiter: Arc<crate::rate_limiter::RateLimiter>,
+        prompt_len: usize,
+    ) -> Self {
+        Self {
+            scheduler_cancel,
+            armed: AtomicBool::new(true),
+            active_decremented: Some(AtomicBool::new(false)),
+            req_ctx,
+            rate_limiter: Some(rate_limiter),
+            prompt_len,
+            emitted_tokens: AtomicU64::new(0),
+        }
+    }
+
+    fn record_emitted(&self, count: u64) {
+        self.emitted_tokens.fetch_add(count, Ordering::Relaxed);
+    }
+
+    fn dec_active_once(&self) {
+        if let Some(ref flag) = self.active_decremented
+            && !flag.swap(true, Ordering::SeqCst)
+        {
+            crate::metrics::REQUESTS_ACTIVE.dec();
         }
     }
 
@@ -77,6 +127,23 @@ impl CompletionCancelGuard {
     fn disarm(&self) {
         self.armed.store(false, Ordering::Release);
     }
+
+    fn settle_done(&self, completion_tokens: usize) {
+        self.disarm();
+        self.dec_active_once();
+        if let (Some(rctx), Some(limiter)) = (self.req_ctx.as_ref(), self.rate_limiter.as_ref()) {
+            let actual = (self.prompt_len as u64).saturating_add(completion_tokens as u64);
+            limiter.settle_request(rctx, actual);
+        }
+    }
+
+    fn settle_error(&self) {
+        self.cancel();
+        self.dec_active_once();
+        if let (Some(rctx), Some(limiter)) = (self.req_ctx.as_ref(), self.rate_limiter.as_ref()) {
+            limiter.settle_request(rctx, 0);
+        }
+    }
 }
 
 impl Drop for CompletionCancelGuard {
@@ -84,11 +151,17 @@ impl Drop for CompletionCancelGuard {
         if self.armed.load(Ordering::Acquire) {
             self.scheduler_cancel.store(true, Ordering::Release);
         }
+        self.dec_active_once();
+        if let (Some(rctx), Some(limiter)) = (self.req_ctx.as_ref(), self.rate_limiter.as_ref()) {
+            let emitted = self.emitted_tokens.load(Ordering::Relaxed);
+            let actual = (self.prompt_len as u64).saturating_add(emitted);
+            limiter.settle_request(rctx, actual);
+        }
     }
 }
 
 fn completion_stream_error(guard: &CompletionCancelGuard, msg: String) -> Event {
-    guard.cancel();
+    guard.settle_error();
     let payload = serde_json::json!({
         "error": {
             "message": msg,
@@ -449,10 +522,10 @@ pub(crate) fn resolve_prompt_tokens_with_audit_and_policy(
     } else {
         think_prefix_policy
     };
-    if dsv41 {
+    let tokens = if dsv41 {
         let skip_bos =
             req.add_special_tokens == Some(false) || req.echo || req.prompt_logprobs.is_some();
-        return tokenizer
+        tokenizer
             .encode(text)
             .map(|t| {
                 if skip_bos {
@@ -468,25 +541,30 @@ pub(crate) fn resolve_prompt_tokens_with_audit_and_policy(
                 }
                 with_bos(t, bos)
             })
-            .map_err(|e| format!("Tokenization error: {e}"));
-    }
-    let inject_thinking = effective_policy == CompletionsThinkPrefixPolicy::AutoPrepend
-        && tokenizer.supports_thinking()
-        && !text.contains("</think>");
-    let raw_prompt = if inject_thinking {
-        format!("<think></think>\n\n{text}")
+            .map_err(|e| format!("Tokenization error: {e}"))?
     } else {
-        text.clone()
+        let inject_thinking = effective_policy == CompletionsThinkPrefixPolicy::AutoPrepend
+            && tokenizer.supports_thinking()
+            && !text.contains("</think>");
+        let raw_prompt = if inject_thinking {
+            format!("<think></think>\n\n{text}")
+        } else {
+            text.clone()
+        };
+        let tokens = tokenizer
+            .encode(&raw_prompt)
+            .map_err(|e| format!("Tokenization error: {e}"))?;
+        if inject_thinking {
+            crate::openai::record_shared_intervention(
+                ledger,
+                "completion_thinking_prefix",
+                "prepend_prompt",
+            );
+        }
+        tokens
     };
-    let tokens = tokenizer
-        .encode(&raw_prompt)
-        .map_err(|e| format!("Tokenization error: {e}"))?;
-    if inject_thinking {
-        crate::openai::record_shared_intervention(
-            ledger,
-            "completion_thinking_prefix",
-            "prepend_prompt",
-        );
+    if tokens.is_empty() {
+        return Err("prompt must produce at least one token".to_string());
     }
     Ok(tokens)
 }
@@ -836,9 +914,10 @@ mod dsv41_bos_tests {
 
 pub async fn completions(
     CurrentModel(state): CurrentModel,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
     req: Result<Json<CompletionRequest>, JsonRejection>,
 ) -> Response {
-    completions_with_policy(state, req, completions_think_prefix_policy()).await
+    completions_with_policy_and_ctx(state, req_ctx, req, completions_think_prefix_policy()).await
 }
 
 pub(crate) async fn completions_with_policy(
@@ -846,7 +925,17 @@ pub(crate) async fn completions_with_policy(
     req: Result<Json<CompletionRequest>, JsonRejection>,
     think_prefix_policy: Result<CompletionsThinkPrefixPolicy, String>,
 ) -> Response {
-    let mut ingress_guard = crate::metrics::IngressGuard::new();
+    completions_with_policy_and_ctx(state, None, req, think_prefix_policy).await
+}
+
+pub(crate) async fn completions_with_policy_and_ctx(
+    state: Arc<AppState>,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
+    req: Result<Json<CompletionRequest>, JsonRejection>,
+    think_prefix_policy: Result<CompletionsThinkPrefixPolicy, String>,
+) -> Response {
+    crate::metrics::REQUESTS_TOTAL.inc();
+    let active = crate::metrics::ActiveRequestGuard::new();
     let Json(req) = match req {
         Ok(r) => r,
         Err(e) => {
@@ -890,7 +979,6 @@ pub(crate) async fn completions_with_policy(
             return openai_error_response(StatusCode::BAD_REQUEST, message);
         }
     };
-    ingress_guard.finish();
 
     let prompt_len = prompt_tokens.len();
     // The one settings snapshot this request resolves from (`/v1/flux/settings`).
@@ -967,6 +1055,8 @@ pub(crate) async fn completions_with_policy(
         let stream_include_usage = req.stream_options.is_some_and(|o| o.include_usage);
         return match completions_stream(
             state,
+            active,
+            req_ctx.map(|e| e.0),
             prompt_tokens,
             session_hash,
             cache_salt_hash,
@@ -1054,6 +1144,11 @@ pub(crate) async fn completions_with_policy(
     if let Err((status, message)) = try_admit_scheduler(&state.request_tx, request) {
         return openai_error_response(status, message);
     }
+    // Ingress is complete and the scheduler now owns execution; hand off the
+    // `REQUESTS_ACTIVE` count to a drop guard covering normal completion,
+    // errors, and mid-request client disconnect.
+    active.release();
+    let _active_blocking = CompletionBlockingActiveGuard;
 
     let response = match rx.await {
         Ok(Ok(r)) => r,
@@ -1171,6 +1266,11 @@ pub(crate) async fn completions_with_policy(
         response_tokens_per_second: tokens_per_second,
     };
 
+    if let Some(axum::extract::Extension(ref rctx)) = req_ctx {
+        let actual = (prompt_len + num_completion) as u64;
+        state.rate_limiter.settle_request(rctx, actual);
+    }
+
     Json(
         CompletionResponse::new(
             &state.model_name,
@@ -1192,6 +1292,8 @@ pub(crate) async fn completions_with_policy(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn completions_stream(
     state: Arc<AppState>,
+    active: crate::metrics::ActiveRequestGuard,
+    req_ctx: Option<crate::rate_limiter::RequestContext>,
     prompt_tokens: Vec<u32>,
     session_hash: u64,
     cache_salt: u64,
@@ -1263,6 +1365,7 @@ pub(super) async fn completions_stream(
     };
 
     try_admit_scheduler(&state.request_tx, request)?;
+    active.release();
 
     let chunk_id = crate::openai::new_completion_id();
     let model_name = state.model_name.clone();
@@ -1275,11 +1378,17 @@ pub(super) async fn completions_stream(
     let mut detok_read_offset: usize = 0;
     let mut stop_holdback = String::new();
     let mut stop_triggered = false;
-    let cancel_guard = CompletionCancelGuard::new(cancel_flag);
+    let cancel_guard = CompletionCancelGuard::with_accounting(
+        cancel_flag,
+        req_ctx,
+        Arc::clone(&state.rate_limiter),
+        prompt_len,
+    );
     let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
         let mut events = Vec::new();
         match event {
             StreamEvent::Token(tok) | StreamEvent::TokenWithLogprobs(tok, _) => {
+                cancel_guard.record_emitted(1);
                 if stop_triggered {
                     return futures::stream::iter(events);
                 }
@@ -1325,6 +1434,7 @@ pub(super) async fn completions_stream(
                 }
             }
             StreamEvent::TokenBatch(toks) => {
+                cancel_guard.record_emitted(toks.len() as u64);
                 if stop_triggered || toks.is_empty() {
                     return futures::stream::iter(events);
                 }
@@ -1421,8 +1531,10 @@ pub(super) async fn completions_stream(
                 }
             }
             StreamEvent::CompletionProgress
-            | StreamEvent::CompletionProgressWithLogprobs(_)
-            | StreamEvent::ThinkingDone => {}
+            | StreamEvent::CompletionProgressWithLogprobs(_) => {
+                cancel_guard.record_emitted(1);
+            }
+            StreamEvent::ThinkingDone => {}
             StreamEvent::Done {
                 finish_reason,
                 completion_tokens,
@@ -1433,7 +1545,7 @@ pub(super) async fn completions_stream(
                 think_nudges,
                 ..
             } => {
-                cancel_guard.disarm();
+                cancel_guard.settle_done(completion_tokens);
                 if !stop_triggered {
                     if !all_toks.is_empty() {
                         match state.tokenizer.terminal_decode_residual(&all_toks, emitted) {

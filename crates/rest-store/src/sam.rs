@@ -192,24 +192,30 @@ impl SuffixAutomaton {
     }
 
     fn new_state(&mut self, len: u32, link: u32, end: u32, next: Transitions) -> u32 {
+        let id = u32::try_from(self.states.len())
+            .ok()
+            .filter(|&id| id < u32::MAX)
+            .expect("SuffixAutomaton state count exceeds u32::MAX - 1 sentinel limit");
         self.states.push(State {
             len,
             link,
             end,
             next,
         });
-        (self.states.len() - 1) as u32
+        id
     }
 
     /// Standard online SAM construction (Blumer), with `end` maintained.
     fn extend(&mut self, token: u32) {
-        self.len += 1;
-        let cur = self.new_state(
-            self.states[self.last as usize].len + 1,
-            u32::MAX,
-            self.len,
-            Vec::new(),
-        );
+        self.len = self
+            .len
+            .checked_add(1)
+            .expect("SuffixAutomaton token length exceeds u32::MAX");
+        let cur_len = self.states[self.last as usize]
+            .len
+            .checked_add(1)
+            .expect("SuffixAutomaton state length exceeds u32::MAX");
+        let cur = self.new_state(cur_len, u32::MAX, self.len, Vec::new());
 
         let mut p = self.last;
         loop {

@@ -189,6 +189,124 @@ pub fn lookup_aot_cubin(module_name: &str, ptx_src: &str) -> Option<Cow<'static,
     }
 }
 
+/// Validate that `bytes` is a structurally self-contained little-endian ELF64
+/// image whose headers, program headers, and section data all lie within
+/// `bytes.len()`.
+///
+/// `cuModuleLoadData` takes only a raw pointer with no length parameter: passing
+/// an empty slice (dangling non-null alignment sentinel `0x1`), a non-ELF
+/// buffer without a trailing NUL byte, or a truncated ELF with out-of-bounds
+/// section/program offsets would trigger out-of-bounds reads in `libcuda.so`.
+pub fn validate_elf64_cubin(bytes: &[u8]) -> std::result::Result<(), &'static str> {
+    const ELF64_EHDR_SIZE: usize = 64;
+    const ELF64_PHDR_MIN_SIZE: usize = 56;
+    const ELF64_SHDR_MIN_SIZE: usize = 64;
+    const SHT_NOBITS: u32 = 8;
+
+    let read_u16 = |off: usize| -> Option<u16> {
+        let slice: [u8; 2] = bytes.get(off..off + 2)?.try_into().ok()?;
+        Some(u16::from_le_bytes(slice))
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let slice: [u8; 4] = bytes.get(off..off + 4)?.try_into().ok()?;
+        Some(u32::from_le_bytes(slice))
+    };
+    let read_u64 = |off: usize| -> Option<u64> {
+        let slice: [u8; 8] = bytes.get(off..off + 8)?.try_into().ok()?;
+        Some(u64::from_le_bytes(slice))
+    };
+
+    if bytes.len() < ELF64_EHDR_SIZE {
+        return Err("CUBIN buffer smaller than 64-byte ELF64 header");
+    }
+    if bytes[0..4] != [0x7f, b'E', b'L', b'F'] {
+        return Err("CUBIN buffer missing ELF magic");
+    }
+    if bytes[4] != 2 || bytes[5] != 1 || bytes[6] != 1 {
+        return Err("CUBIN ELF header is not little-endian ELF64 v1");
+    }
+
+    let e_phoff = usize::try_from(read_u64(32).ok_or("truncated e_phoff")?)
+        .map_err(|_| "e_phoff exceeds usize")?;
+    let e_shoff = usize::try_from(read_u64(40).ok_or("truncated e_shoff")?)
+        .map_err(|_| "e_shoff exceeds usize")?;
+    let e_ehsize = usize::from(read_u16(52).ok_or("truncated e_ehsize")?);
+    let e_phentsize = usize::from(read_u16(54).ok_or("truncated e_phentsize")?);
+    let e_phnum = usize::from(read_u16(56).ok_or("truncated e_phnum")?);
+    let e_shentsize = usize::from(read_u16(58).ok_or("truncated e_shentsize")?);
+    let e_shnum = usize::from(read_u16(60).ok_or("truncated e_shnum")?);
+    let e_shstrndx = usize::from(read_u16(62).ok_or("truncated e_shstrndx")?);
+
+    if e_ehsize < ELF64_EHDR_SIZE || e_ehsize > bytes.len() {
+        return Err("CUBIN ELF e_ehsize out of bounds");
+    }
+
+    if e_phnum > 0 {
+        if e_phentsize < ELF64_PHDR_MIN_SIZE {
+            return Err("CUBIN ELF e_phentsize smaller than Elf64_Phdr");
+        }
+        let ph_bytes = e_phentsize
+            .checked_mul(e_phnum)
+            .ok_or("CUBIN ELF program header table size overflow")?;
+        let ph_end = e_phoff
+            .checked_add(ph_bytes)
+            .ok_or("CUBIN ELF program header table end overflow")?;
+        if ph_end > bytes.len() {
+            return Err("CUBIN ELF program header table extends past buffer");
+        }
+        for i in 0..e_phnum {
+            let base = e_phoff + i * e_phentsize;
+            let p_offset = usize::try_from(read_u64(base + 8).ok_or("truncated p_offset")?)
+                .map_err(|_| "p_offset exceeds usize")?;
+            let p_filesz = usize::try_from(read_u64(base + 32).ok_or("truncated p_filesz")?)
+                .map_err(|_| "p_filesz exceeds usize")?;
+            let seg_end = p_offset
+                .checked_add(p_filesz)
+                .ok_or("CUBIN ELF segment extent overflow")?;
+            if seg_end > bytes.len() {
+                return Err("CUBIN ELF segment extends past buffer");
+            }
+        }
+    }
+
+    if e_shnum > 0 {
+        if e_shentsize < ELF64_SHDR_MIN_SIZE {
+            return Err("CUBIN ELF e_shentsize smaller than Elf64_Shdr");
+        }
+        let sh_bytes = e_shentsize
+            .checked_mul(e_shnum)
+            .ok_or("CUBIN ELF section header table size overflow")?;
+        let sh_end = e_shoff
+            .checked_add(sh_bytes)
+            .ok_or("CUBIN ELF section header table end overflow")?;
+        if sh_end > bytes.len() {
+            return Err("CUBIN ELF section header table extends past buffer");
+        }
+        if e_shstrndx != 0 && e_shstrndx != 0xffff && e_shstrndx >= e_shnum {
+            return Err("CUBIN ELF e_shstrndx out of bounds");
+        }
+        for i in 0..e_shnum {
+            let base = e_shoff + i * e_shentsize;
+            let sh_type = read_u32(base + 4).ok_or("truncated sh_type")?;
+            if sh_type == SHT_NOBITS {
+                continue;
+            }
+            let sh_offset = usize::try_from(read_u64(base + 24).ok_or("truncated sh_offset")?)
+                .map_err(|_| "sh_offset exceeds usize")?;
+            let sh_size = usize::try_from(read_u64(base + 32).ok_or("truncated sh_size")?)
+                .map_err(|_| "sh_size exceeds usize")?;
+            let sec_end = sh_offset
+                .checked_add(sh_size)
+                .ok_or("CUBIN ELF section extent overflow")?;
+            if sec_end > bytes.len() {
+                return Err("CUBIN ELF section extends past buffer");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,5 +378,40 @@ mod tests {
             lookup_aot_cubin("__test_target_obf", PTX).expect("expected obfuscated CUBIN hit");
         assert!(matches!(obf_hit, Cow::Owned(_)));
         assert_eq!(obf_hit.as_ref(), RAW_CUBIN);
+    }
+
+    #[test]
+    fn validate_elf64_cubin_accepts_minimal_valid_and_rejects_malformed() {
+        // Empty slice and non-ELF bytes must fail.
+        assert!(validate_elf64_cubin(b"").is_err());
+        assert!(validate_elf64_cubin(b"AAAA").is_err());
+        assert!(validate_elf64_cubin(&[0x7f, b'E', b'L', b'F', 2, 1, 1]).is_err());
+
+        // Minimal 64-byte ELF64 header with no sections/segments passes.
+        let mut valid = vec![0u8; 64];
+        valid[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        valid[4] = 2; // ELFCLASS64
+        valid[5] = 1; // ELFDATA2LSB
+        valid[6] = 1; // EV_CURRENT
+        valid[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        assert!(validate_elf64_cubin(&valid).is_ok());
+
+        // Claiming a section table past EOF must fail.
+        let mut bad_sh = valid.clone();
+        bad_sh[40..48].copy_from_slice(&64u64.to_le_bytes()); // e_shoff
+        bad_sh[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        bad_sh[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
+        assert!(validate_elf64_cubin(&bad_sh).is_err());
+
+        // Adding a 64-byte section header whose data extends past EOF must fail.
+        bad_sh.resize(128, 0);
+        bad_sh[64 + 4..64 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+        bad_sh[64 + 24..64 + 32].copy_from_slice(&128u64.to_le_bytes()); // sh_offset
+        bad_sh[64 + 32..64 + 40].copy_from_slice(&16u64.to_le_bytes()); // sh_size
+        assert!(validate_elf64_cubin(&bad_sh).is_err());
+
+        // SHT_NOBITS with size > 0 at EOF is valid.
+        bad_sh[64 + 4..64 + 8].copy_from_slice(&8u32.to_le_bytes()); // SHT_NOBITS
+        assert!(validate_elf64_cubin(&bad_sh).is_ok());
     }
 }

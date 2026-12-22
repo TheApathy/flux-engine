@@ -156,6 +156,7 @@ pub fn prefill_request(
     );
 
     // Guard: free SSM slot on any error after allocation (Bug #16).
+    let mut nvme_abort_disposition: Option<bool> = None; // Some(true) = quarantine, Some(false) = already freed
     let prefill_result = (|| -> Result<(u32, Option<crate::api::TokenLogprobs>)> {
         // Vision: encode images and store embeddings for prefill token overwrite.
         // Empty input invalidates the prior request's published images.
@@ -167,11 +168,41 @@ pub fn prefill_request(
         } else {
             model.resume_conversation(&mut seq, &prompt_tokens)?
         };
+        let slot_before_nvme = seq.slot_idx;
+        let mut nvme_was_reset = false;
         if first_start == 0 && !seq.collect_prompt_logprobs {
-            first_start = super::nvme_prefix_cache::try_restore_before_prefill(
+            match super::nvme_prefix_cache::try_restore_before_prefill(
                 model,
                 &mut seq,
                 &prompt_tokens,
+                0,
+            ) {
+                Ok(super::nvme_prefix_cache::NvmeRestoreOutcome::Unchanged(restored)) => {
+                    first_start = restored;
+                }
+                Ok(super::nvme_prefix_cache::NvmeRestoreOutcome::ResetAfterAbort) => {
+                    first_start = 0;
+                    nvme_was_reset = true;
+                }
+                Err(err) => {
+                    nvme_abort_disposition = Some(matches!(
+                        err,
+                        super::nvme_prefix_cache::NvmeRestoreError::FreeFailed(_)
+                    ));
+                    return Err(err.into());
+                }
+            }
+        }
+        if nvme_was_reset || seq.slot_idx != slot_before_nvme {
+            if let Some(proof) = reset_proof.as_mut() {
+                *proof =
+                    super::continuation::ResetProofPayload::from_claimed_seq(&seq, req_prefix_hash);
+            }
+            super::qwen4_batch_route::record_request_admission(
+                model,
+                &seq,
+                prompt_tokens.len(),
+                max_tokens,
             );
         }
         let total = prompt_tokens.len();
@@ -260,14 +291,26 @@ pub fn prefill_request(
             drain_before_prefill_cleanup(model, 0, "single-shot prefill failure");
             let msg = format!("prefill failed: {e:#}");
             send_error_to_sink(&mut sink, &msg);
-            if let Err(free_err) = super::continuation::ContinuationRecord::abort_prefill_sequence(
-                model,
-                &mut seq,
-                &mut reset_proof,
-            ) {
-                tracing::error!(
-                    "prefill_b_step: free_sequence (after prefill error): {free_err:#}"
-                );
+            match nvme_abort_disposition {
+                Some(true) => {
+                    super::continuation::quarantine_unreclaimed_sequence(model, seq, msg);
+                }
+                Some(false) => {
+                    // Sequence slot was already released by NVMe rollback before alloc failed.
+                }
+                None => {
+                    if let Err(free_err) =
+                        super::continuation::ContinuationRecord::abort_prefill_sequence(
+                            model,
+                            &mut seq,
+                            &mut reset_proof,
+                        )
+                    {
+                        tracing::error!(
+                            "prefill_b_step: free_sequence (after prefill error): {free_err:#}"
+                        );
+                    }
+                }
             }
             if let Err(bcast_err) = model.ep_broadcast_cmd(0xFFFFFFF1) {
                 tracing::error!(

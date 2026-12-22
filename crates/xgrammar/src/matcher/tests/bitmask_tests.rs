@@ -310,3 +310,25 @@ fn batch_fill_zero_vocab_does_not_panic() {
     assert_eq!(res.len(), 2);
     assert!(res.iter().all(|r| r.is_ok()));
 }
+
+#[test]
+fn fill_bitmask_rejects_index_whose_end_overflows_usize() {
+    use crate::tokenizer::{TokenizerInfo, VocabType};
+
+    // Need words >= 2 (vocab > 32) so `index = usize::MAX / words` passes
+    // `checked_mul(words)` while `start + words` would overflow `usize`.
+    let vocab: Vec<String> = (0u8..128).map(|b| String::from(b as char)).collect();
+    let tok = TokenizerInfo::new(&vocab, VocabType::Raw, None, Some(vec![]), false);
+    let c = GrammarCompiler::new(tok, 1, false, -1);
+    let cg = c
+        .compile_grammar_from_ebnf("root ::= \"a\"\n", "root")
+        .unwrap();
+    let mut m = super::super::GrammarMatcher::from_compiled_grammar(cg);
+    let words = bitmask_size(m.tokenizer_info().vocab_size());
+    assert!(words >= 2);
+    let mut buf = vec![0i32; words];
+    assert_eq!(
+        m.fill_next_token_bitmask(&mut buf, usize::MAX / words, false),
+        Err(FillError::BadIndex)
+    );
+}

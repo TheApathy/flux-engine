@@ -78,19 +78,24 @@ extern "C" __global__ void moe_expert_gate_up_shared_batch3(
     if (is_shared) {
         if (proj == 0) {
             B_packed = sh_gate_packed; B_scale = sh_gate_scale;
-            s2 = sh_gate_s2; C = sh_gate_out + (unsigned long long)token * N;
+            s2 = sh_gate_s2;
+            C = (sh_gate_out != nullptr) ? (sh_gate_out + (unsigned long long)token * N) : nullptr;
         } else {
             B_packed = sh_up_packed; B_scale = sh_up_scale;
-            s2 = sh_up_s2; C = sh_up_out + (unsigned long long)token * N;
+            s2 = sh_up_s2;
+            C = (sh_up_out != nullptr) ? (sh_up_out + (unsigned long long)token * N) : nullptr;
         }
-        // NULL shared expert: model has no shared expert weights — write zero and return
+        // NULL shared expert: model has no shared expert weights — write zero if output exists and return
         if (B_packed == 0) {
-            const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
-            for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
-                C[n_base + i] = __float2bfloat16(0.0f);
+            if (C != nullptr) {
+                const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
+                for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
+                    C[n_base + i] = __float2bfloat16(0.0f);
+                }
             }
             return;
         }
+        if (C == nullptr) return;
     } else {
         const unsigned int expert_id = expert_indices[token * top_k + expert_slot];
         const unsigned int flat_slot = token * top_k + expert_slot;
@@ -226,15 +231,18 @@ extern "C" __global__ void moe_expert_silu_down_shared_batch3(
         B_packed = sh_down_packed; B_scale = sh_down_scale; s2 = sh_down_s2;
         g_ptr = sh_gate_in + (unsigned long long)token * K;
         u_ptr = sh_up_in + (unsigned long long)token * K;
-        // NULL shared expert: model has no shared expert weights — write zero and return
+        // NULL shared expert: model has no shared expert weights — write zero if output exists and return
         if (B_packed == 0) {
-            __nv_bfloat16* out = sh_down_out + (unsigned long long)token * N;
-            const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
-            for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
-                out[n_base + i] = __float2bfloat16(0.0f);
+            if (sh_down_out != nullptr) {
+                __nv_bfloat16* out = sh_down_out + (unsigned long long)token * N;
+                const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
+                for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
+                    out[n_base + i] = __float2bfloat16(0.0f);
+                }
             }
             return;
         }
+        if (sh_down_out == nullptr) return;
     } else {
         const unsigned int expert_id = expert_indices[token * top_k + expert_slot];
         const unsigned int flat_slot = token * top_k + expert_slot;
@@ -359,14 +367,19 @@ extern "C" __global__ void moe_weighted_sum_blend_batch3(
     const __nv_bfloat16* my_input = input + (unsigned long long)token * K;
     const float* my_weights = expert_weights + token * top_k;
     const __nv_bfloat16* my_expert_out = expert_out + (unsigned long long)token * top_k * hidden;
-    const __nv_bfloat16* my_shared_out = shared_out + (unsigned long long)token * hidden;
+    const __nv_bfloat16* my_shared_out =
+        (shared_out != nullptr) ? (shared_out + (unsigned long long)token * hidden) : nullptr;
     __nv_bfloat16* my_output = output + (unsigned long long)token * hidden;
 
     // ── Phase 1: Compute gate scalar (dot product + sigmoid) ──
     __shared__ float s_warp_sums[8];
     __shared__ float sigmoid_val;
 
-    if (gate_weight == 0) {
+    if (shared_out == nullptr) {
+        // No shared expert output (EP / !has_shared): skip shared blend safely
+        if (tid == 0) sigmoid_val = 0.0f;
+        __syncthreads();
+    } else if (gate_weight == 0) {
         // No gate: shared expert always included at full weight
         if (tid == 0) sigmoid_val = 1.0f;
         __syncthreads();
@@ -419,7 +432,9 @@ extern "C" __global__ void moe_weighted_sum_blend_batch3(
     for (unsigned int e = 0; e < top_k; e++) {
         acc += my_weights[e] * __bfloat162float(my_expert_out[(unsigned long long)e * hidden + j]);
     }
-    acc += sigmoid_val * __bfloat162float(my_shared_out[j]);
+    if (shared_out != nullptr) {
+        acc += sigmoid_val * __bfloat162float(my_shared_out[j]);
+    }
     my_output[j] = __float2bfloat16(acc);
 }
 
@@ -513,15 +528,18 @@ __device__ __forceinline__ void moe_gate_up_dedup_body(
             B_packed = sh_up_packed; B_scale = sh_up_scale; s2 = sh_up_s2; C_base = sh_up_out;
         }
         if (B_packed == 0) {
-            const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
-            for (unsigned int r = 0; r < nrows; r++) {
-                __nv_bfloat16* C = C_base + (unsigned long long)row_token[r] * N;
-                for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
-                    C[n_base + i] = __float2bfloat16(0.0f);
+            if (C_base != nullptr) {
+                const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
+                for (unsigned int r = 0; r < nrows; r++) {
+                    __nv_bfloat16* C = C_base + (unsigned long long)row_token[r] * N;
+                    for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
+                        C[n_base + i] = __float2bfloat16(0.0f);
+                    }
                 }
             }
             return;
         }
+        if (C_base == nullptr) return;
     } else {
         const unsigned int expert_id = expert_indices[y];
         if (proj == 0) {
@@ -666,15 +684,18 @@ __device__ __forceinline__ void moe_silu_down_dedup_body(
     if (is_shared) {
         B_packed = sh_down_packed; B_scale = sh_down_scale; s2 = sh_down_s2;
         if (B_packed == 0) {
-            const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
-            for (unsigned int r = 0; r < nrows; r++) {
-                __nv_bfloat16* out = sh_down_out + (unsigned long long)row_token[r] * N;
-                for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
-                    out[n_base + i] = __float2bfloat16(0.0f);
+            if (sh_down_out != nullptr) {
+                const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
+                for (unsigned int r = 0; r < nrows; r++) {
+                    __nv_bfloat16* out = sh_down_out + (unsigned long long)row_token[r] * N;
+                    for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
+                        out[n_base + i] = __float2bfloat16(0.0f);
+                    }
                 }
             }
             return;
         }
+        if (sh_down_out == nullptr) return;
     } else {
         const unsigned int expert_id = expert_indices[y];
         B_packed = (const unsigned char*)packed_ptrs[expert_id];
@@ -873,6 +894,10 @@ extern "C" __global__ void moe_dedup_act_rows(
     const unsigned int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= K || slot >= total_routed + num_tokens) return;
     const bool sh = slot >= total_routed;
+    if (sh && (sh_gate_in == nullptr || sh_up_in == nullptr)) {
+        act[(unsigned long long)slot * K + k] = 0.0f;
+        return;
+    }
     const __nv_bfloat16* g = sh ? sh_gate_in + (unsigned long long)(slot - total_routed) * K
                                 : gate_out + (unsigned long long)slot * K;
     const __nv_bfloat16* u = sh ? sh_up_in + (unsigned long long)(slot - total_routed) * K
@@ -913,12 +938,15 @@ __device__ __forceinline__ void moe_silu_down_dedup_act_body(
     if (is_shared) {
         B_packed = sh_down_packed; B_scale = sh_down_scale; s2 = sh_down_s2;
         if (B_packed == 0) {
-            const unsigned int n_base = blockIdx.x * (MOE_DOWN_ACT_WARPS * 2 * OUTP);
-            for (unsigned int r = 0; r < nrows; r++)
-                for (unsigned int i = threadIdx.x; i < MOE_DOWN_ACT_WARPS * 2 * OUTP && n_base + i < N; i += blockDim.x)
-                    sh_down_out[(unsigned long long)row_token[r] * N + n_base + i] = __float2bfloat16(0.0f);
+            if (sh_down_out != nullptr) {
+                const unsigned int n_base = blockIdx.x * (MOE_DOWN_ACT_WARPS * 2 * OUTP);
+                for (unsigned int r = 0; r < nrows; r++)
+                    for (unsigned int i = threadIdx.x; i < MOE_DOWN_ACT_WARPS * 2 * OUTP && n_base + i < N; i += blockDim.x)
+                        sh_down_out[(unsigned long long)row_token[r] * N + n_base + i] = __float2bfloat16(0.0f);
+            }
             return;
         }
+        if (sh_down_out == nullptr) return;
     } else {
         const unsigned int expert_id = expert_indices[y];
         B_packed = (const unsigned char*)packed_ptrs[expert_id];

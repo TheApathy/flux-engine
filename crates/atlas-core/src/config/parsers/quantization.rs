@@ -278,7 +278,15 @@ fn parse_modelopt_quantized_layers(
             .with_context(|| {
                 format!("ModelOpt quantized_layers entry {name:?} is missing quant_algo")
             })?;
-        let group_size = entry.get("group_size").and_then(serde_json::Value::as_u64);
+        let group_size = match entry.get("group_size") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_u64().with_context(|| {
+                format!(
+                    "ModelOpt quantized_layers entry {name:?} has malformed group_size {v} \
+                     (expected non-negative integer)"
+                )
+            })?),
+        };
         let (weight_format, resolved_group_size) = match (algo, group_size) {
             ("NVFP4" | "W4A16_NVFP4", Some(16)) => (ModelOptWeightFormat::Nvfp4, 16),
             ("NVFP4" | "W4A16_NVFP4", other) => bail!(
@@ -910,5 +918,31 @@ mod tests {
             qc.modelopt_weight_format_for("mtp.layers.0.mlp.experts.0.gate_proj"),
             Some(ModelOptWeightFormat::Nvfp4)
         );
+    }
+
+    #[test]
+    fn quantized_layers_rejects_malformed_group_size_for_fp8() {
+        for bad_gs in [
+            serde_json::json!("16"),
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+        ] {
+            let raw = serde_json::json!({
+                "quantization_config": {
+                    "quant_method": "modelopt",
+                    "quant_algo": "MIXED_PRECISION",
+                    "quantized_layers": {
+                        "model.layers.0.self_attn": {
+                            "quant_algo": "FP8",
+                            "group_size": bad_gs
+                        }
+                    }
+                }
+            });
+            assert!(
+                parse_quantization_config_checked(&raw).is_err(),
+                "malformed group_size must fail closed"
+            );
+        }
     }
 }

@@ -113,6 +113,9 @@ impl CollectiveToken {
     }
 
     /// Construct a token wrapping a raw backend completion event handle (for mock/custom backends).
+    ///
+    /// Note: production backends (such as `NcclBackend`) validate that non-zero tokens
+    /// match an active event handle owned by that backend instance and reject forged handles.
     pub const fn from_raw_event(comm_done_event: u64) -> Self {
         Self { comm_done_event }
     }
@@ -394,6 +397,10 @@ pub trait CommBackend: Send + Sync {
             .ok_or_else(|| anyhow::anyhow!("SelectedRoute gather byte count overflow"))?;
         if self.world_size() == 2 {
             let rank = self.rank();
+            anyhow::ensure!(
+                rank < 2,
+                "gather_selected_routes_with_layout: rank {rank} out of bounds for world_size=2"
+            );
             let peer = 1 - rank;
             let peer_off = peer
                 .checked_mul(bytes)
@@ -809,5 +816,45 @@ mod tests {
                 vec![(1, expected_bytes, 0x2000 + expected_bytes as u64)]
             );
         }
+    }
+
+    #[test]
+    fn test_gather_selected_routes_rejects_out_of_range_rank_for_world_size_2() {
+        struct BadRankComm;
+        impl CommBackend for BadRankComm {
+            fn all_reduce(&self, _: u64, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn all_gather(&self, _: u64, _: u64, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn reduce_scatter(&self, _: u64, _: u64, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn broadcast(&self, _: u64, _: usize, _: usize) -> Result<()> {
+                Ok(())
+            }
+            fn barrier(&self) -> Result<()> {
+                Ok(())
+            }
+            fn send_to(&self, _: u64, _: usize, _: usize, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn recv_from(&self, _: u64, _: usize, _: usize, _: u64) -> Result<()> {
+                Ok(())
+            }
+            fn rank(&self) -> usize {
+                2
+            }
+            fn world_size(&self) -> usize {
+                2
+            }
+        }
+        assert!(
+            BadRankComm
+                .gather_selected_routes_with_layout(0x1000, 0x2000, 1, RoutePacketLayout::TopK6, 0)
+                .is_err(),
+            "rank >= 2 with world_size=2 must return Err instead of underflowing 1 - rank"
+        );
     }
 }

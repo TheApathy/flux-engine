@@ -456,3 +456,33 @@ fn can_use_device_topk_matches_static_request_eligibility() {
     raising_rep.repetition_penalty = 0.9;
     assert!(!can_use_device_topk(&raising_rep));
 }
+
+#[test]
+fn candidate_budget_rejects_subfloor_temp_overflow_and_nonfinite_top_p_min_p() {
+    let mut p = params(f32::MIN_POSITIVE, 1, 1.0, 0.0, 1);
+    assert_eq!(candidate_budget(&p, &[], 0), Err("temperature_below_floor"));
+    // selection_key clamps tiny temperatures so argmax token 1 (10.0) beats token 0 (4.0).
+    assert!(
+        selection_key(1, 10.0, f32::MIN_POSITIVE).unwrap()
+            > selection_key(0, 4.0, f32::MIN_POSITIVE).unwrap()
+    );
+
+    // Saturating addition catches usize-wrapping extra_lowered.
+    p.temperature = 1.0;
+    p.top_k = 168;
+    assert_eq!(
+        candidate_budget(&p, &[], usize::MAX - 100),
+        Err("edit_budget")
+    );
+
+    // Non-finite top_p / min_p are rejected.
+    let mut bad_top_p = params(1.0, 20, f32::NAN, 0.0, 1);
+    assert_eq!(candidate_budget(&bad_top_p, &[], 0), Err("nan_param"));
+    bad_top_p.top_p = f32::INFINITY;
+    assert_eq!(candidate_budget(&bad_top_p, &[], 0), Err("infinite_param"));
+
+    let mut bad_min_p = params(1.0, 20, 0.95, f32::NAN, 1);
+    assert_eq!(candidate_budget(&bad_min_p, &[], 0), Err("nan_param"));
+    bad_min_p.min_p = f32::INFINITY;
+    assert_eq!(candidate_budget(&bad_min_p, &[], 0), Err("infinite_param"));
+}

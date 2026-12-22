@@ -582,10 +582,11 @@ impl NvFp4Tensor {
         let use_ec = lambda_rate > 0.0;
         // Modest 2x headroom avoids clipping UE4M3 at 448.0 when testing +1..+6 scale steps,
         // while preserving full upper-mantissa E2M1 resolution (`{2, 3, 4, 6}`) on large weights.
-        let headroom = if use_ec { 2.0f32 } else { 1.0f32 };
-        let mut scale2 = (headroom * max_abs) / (448.0 * 6.0);
-        let sigma2 = (sum_sq / (total as f64)) as f32;
-        let lam = lambda_rate.max(0.0) * sigma2;
+        let headroom = if use_ec { 2.0f64 } else { 1.0f64 };
+        let mut scale2 =
+            (((headroom * f64::from(max_abs)) / (448.0 * 6.0)) as f32).max(f32::MIN_POSITIVE);
+        let sigma2 = sum_sq / (total as f64);
+        let lam = f64::from(lambda_rate.max(0.0)) * sigma2;
 
         let mut s_init = vec![0u8; n * num_groups];
         let mut row_modes = vec![0u8; n];
@@ -600,7 +601,7 @@ impl NvFp4Tensor {
                         g_amax = av;
                     }
                 }
-                let sb = f32_to_ue4m3_rn(g_amax / (6.0 * scale2));
+                let sb = f32_to_ue4m3_rn((f64::from(g_amax) / (6.0 * f64::from(scale2))) as f32);
                 s_init[r * num_groups + g] = sb;
                 hist[usize::from(sb)] += 1;
             }
@@ -621,21 +622,21 @@ impl NvFp4Tensor {
                         scales[r * num_groups + g] = mode_sb;
                         continue;
                     }
-                    let mut best_err = f32::INFINITY;
+                    let mut best_err = f64::INFINITY;
                     let mut best_sb = base_sb;
                     let mut best_q = [0u8; 16];
                     let lo_sb = base_sb.saturating_sub(1).max(1);
                     let hi_sb = (base_sb + 2).min(0x7E);
                     for cand_sb in lo_sb..=hi_sb {
-                        let es = ue4m3_to_f32(cand_sb) * scale2;
-                        let inv_es = 1.0 / es;
-                        let mut err = 0.0f32;
+                        let es = f64::from(ue4m3_to_f32(cand_sb)) * f64::from(scale2);
+                        let mut err = 0.0f64;
                         let mut cq = [0u8; 16];
                         for i in 0..16 {
-                            let nib = f32_to_canonical_e2m1_rn(grp[i] * inv_es);
+                            let gi = f64::from(grp[i]);
+                            let nib = f32_to_canonical_e2m1_rn((gi / es) as f32);
                             let sym = if nib > 8 { nib - 1 } else { nib };
                             cq[i] = sym;
-                            let diff = grp[i] - es * E2M1_CANON15_VALS[usize::from(sym)];
+                            let diff = gi - es * f64::from(E2M1_CANON15_VALS[usize::from(sym)]);
                             err += diff * diff;
                         }
                         if err < best_err {
@@ -656,14 +657,14 @@ impl NvFp4Tensor {
             // Minimizes `(v0 - es*q0)^2 + (v1 - es*q1)^2 + lam * pair_bits[s0 + 15*s1]`
             // so `(0, 0)` nibble pairs converge to their true 1-bit (`0.50 bpw`) Huffman cost
             // while large weights retain full 15-level E2M1 precision!
-            let mut pair_bits = [8.0f32; DFLOAT4_PAIR_SYMBOLS];
+            let mut pair_bits = [8.0f64; DFLOAT4_PAIR_SYMBOLS];
             pair_bits[0] = 1.0;
-            let mut s_bits = [5.0f32; DFLOAT4_SCALE_SYMBOLS];
+            let mut s_bits = [5.0f64; DFLOAT4_SCALE_SYMBOLS];
             s_bits[0] = 0.5;
             const CAND_OFFSETS: [i16; 7] = [-2, -1, 0, 1, 2, 4, 6];
 
-            let candidate_syms_for = |v: f32, inv_es: f32| -> ([u8; 4], usize) {
-                let nib = f32_to_canonical_e2m1_rn(v * inv_es);
+            let candidate_syms_for = |v: f32, es: f64| -> ([u8; 4], usize) {
+                let nib = f32_to_canonical_e2m1_rn((f64::from(v) / es) as f32);
                 let nearest = if nib > 8 { nib - 1 } else { nib };
                 let unit_sym = if v >= 0.0 { 1u8 } else { 8u8 };
                 if nearest == 0 {
@@ -686,7 +687,13 @@ impl NvFp4Tensor {
                         let init_sb = s_init[r * num_groups + g];
 
                         // Candidate 0: all-zero 16-element block (`8` `(0,0)` pairs + `delta_scale == 0`).
-                        let mut best_j = grp.iter().map(|&v| v * v).sum::<f32>()
+                        let mut best_j = grp
+                            .iter()
+                            .map(|&v| {
+                                let vf = f64::from(v);
+                                vf * vf
+                            })
+                            .sum::<f64>()
                             + lam * (s_bits[0] + 8.0 * pair_bits[0]);
                         let mut best_sb = mode_sb;
                         let mut best_q = [0u8; 16];
@@ -708,8 +715,7 @@ impl NvFp4Tensor {
                         }
 
                         for &cand_sb in &cands[..n_cands] {
-                            let es = ue4m3_to_f32(cand_sb) * scale2;
-                            let inv_es = 1.0 / es;
+                            let es = f64::from(ue4m3_to_f32(cand_sb)) * f64::from(scale2);
                             let ds = cand_sb.wrapping_sub(mode_sb);
                             let mut j_cost = lam * s_bits[usize::from(ds)];
                             let mut cq = [0u8; 16];
@@ -717,17 +723,21 @@ impl NvFp4Tensor {
                             for p_idx in 0..8 {
                                 let v0 = grp[p_idx * 2];
                                 let v1 = grp[p_idx * 2 + 1];
-                                let (c0s, n0) = candidate_syms_for(v0, inv_es);
-                                let (c1s, n1) = candidate_syms_for(v1, inv_es);
+                                let v0_f64 = f64::from(v0);
+                                let v1_f64 = f64::from(v1);
+                                let (c0s, n0) = candidate_syms_for(v0, es);
+                                let (c1s, n1) = candidate_syms_for(v1, es);
 
-                                let mut best_pair_cost = f32::INFINITY;
+                                let mut best_pair_cost = f64::INFINITY;
                                 let mut bs0 = 0u8;
                                 let mut bs1 = 0u8;
                                 for &s0 in &c0s[..n0] {
-                                    let d0 = v0 - es * E2M1_CANON15_VALS[usize::from(s0)];
+                                    let d0 =
+                                        v0_f64 - es * f64::from(E2M1_CANON15_VALS[usize::from(s0)]);
                                     let e0 = d0 * d0;
                                     for &s1 in &c1s[..n1] {
-                                        let d1 = v1 - es * E2M1_CANON15_VALS[usize::from(s1)];
+                                        let d1 = v1_f64
+                                            - es * f64::from(E2M1_CANON15_VALS[usize::from(s1)]);
                                         let p_sym = usize::from(s0) + 15 * usize::from(s1);
                                         let cost = e0 + d1 * d1 + lam * pair_bits[p_sym];
                                         if cost < best_pair_cost {
@@ -765,9 +775,9 @@ impl NvFp4Tensor {
                 }
 
                 // Update empirical 2D nibble-pair & scale-delta self-information bit estimates (clamped >= 1.0 bit).
-                let p_total = pair_counts.iter().sum::<u64>() as f32;
+                let p_total = pair_counts.iter().sum::<u64>() as f64;
                 for (ps, &cnt) in pair_counts.iter().enumerate() {
-                    pair_bits[ps] = (-((cnt as f32) / p_total).log2()).max(1.0);
+                    pair_bits[ps] = (-((cnt as f64) / p_total).log2()).max(1.0);
                 }
                 let mut s_counts = [1u64; DFLOAT4_SCALE_SYMBOLS];
                 for r in 0..n {
@@ -782,9 +792,9 @@ impl NvFp4Tensor {
                         s_counts[usize::from(sb.wrapping_sub(mode_sb))] += 1;
                     }
                 }
-                let s_total = s_counts.iter().sum::<u64>() as f32;
+                let s_total = s_counts.iter().sum::<u64>() as f64;
                 for (ds, &cnt) in s_counts.iter().enumerate() {
-                    s_bits[ds] = (-((cnt as f32) / s_total).log2()).max(1.0);
+                    s_bits[ds] = (-((cnt as f64) / s_total).log2()).max(1.0);
                 }
             }
         }
@@ -813,7 +823,10 @@ impl NvFp4Tensor {
             }
         }
         if dot_qq > 1e-30 && dot_wq > 0.0 {
-            scale2 = (dot_wq / dot_qq) as f32;
+            let s2 = (dot_wq / dot_qq) as f32;
+            if s2.is_finite() && s2 > 0.0 {
+                scale2 = s2;
+            }
         }
 
         Ok(Self {
@@ -1630,30 +1643,65 @@ impl DFloat4Tensor {
     ///
     /// Returns [`DFloat4Error`] if header metadata or bitstreams are out of bounds.
     pub fn decode(&self) -> Result<NvFp4Tensor, DFloat4Error> {
+        if self.n == 0
+            || self.k == 0
+            || !self.k.is_multiple_of(NVFP4_GROUP_SIZE)
+            || !self.weight_scale_2.is_finite()
+        {
+            return Err(DFloat4Error::CorruptBitstream {
+                reason: "invalid dimensions or non-finite scale2 in DFloat4Tensor",
+            });
+        }
         validate_tile_k(self.tile_k)?;
         let e2m1_lut = self.codebook.build_e2m1_sram_lut()?;
         let scale_lut = self.codebook.build_scale_sram_lut()?;
 
         let half_k = self.k / 2;
         let num_groups = self.k / NVFP4_GROUP_SIZE;
-        let padded_n = self.n.next_multiple_of(DFLOAT4_TILE_N);
-        let padded_k = self.k.next_multiple_of(DFLOAT4_MMA_K);
+        let padded_n = self.n.checked_next_multiple_of(DFLOAT4_TILE_N).ok_or(
+            DFloat4Error::CorruptBitstream {
+                reason: "n overflows tile padding",
+            },
+        )?;
+        let padded_k = self.k.checked_next_multiple_of(DFLOAT4_MMA_K).ok_or(
+            DFloat4Error::CorruptBitstream {
+                reason: "k overflows MMA padding",
+            },
+        )?;
         let n_tiles = padded_n / DFLOAT4_TILE_N;
         let k_tiles = padded_k.div_ceil(self.tile_k);
+        let expected_tiles =
+            n_tiles
+                .checked_mul(k_tiles)
+                .ok_or(DFloat4Error::CorruptBitstream {
+                    reason: "tile count overflow",
+                })?;
+        let packed_len = self
+            .n
+            .checked_mul(half_k)
+            .ok_or(DFloat4Error::CorruptBitstream {
+                reason: "packed_e2m1 size overflow",
+            })?;
+        let scales_len = self
+            .n
+            .checked_mul(num_groups)
+            .ok_or(DFloat4Error::CorruptBitstream {
+                reason: "scales_ue4m3 size overflow",
+            })?;
 
         if self.row_bases.len() != padded_n {
             return Err(DFloat4Error::CorruptBitstream {
                 reason: "row_bases length does not match padded_n",
             });
         }
-        if self.tiles.len() != n_tiles * k_tiles {
+        if self.tiles.len() != expected_tiles {
             return Err(DFloat4Error::CorruptBitstream {
                 reason: "tile header count mismatch",
             });
         }
 
-        let mut packed_e2m1 = vec![0u8; self.n * half_k];
-        let mut scales_ue4m3 = vec![0u8; self.n * num_groups];
+        let mut packed_e2m1 = vec![0u8; packed_len];
+        let mut scales_ue4m3 = vec![0u8; scales_len];
 
         for nt_idx in 0..n_tiles {
             let warp_n = nt_idx * DFLOAT4_TILE_N;
@@ -1661,12 +1709,17 @@ impl DFloat4Tensor {
                 let hdr = &self.tiles[nt_idx * k_tiles + kt_idx];
                 let w_off = hdr.word_offset as usize;
                 let w_cnt = usize::from(hdr.word_count);
-                if w_cnt == 0 || w_off.saturating_add(w_cnt + 2) > self.bitstream_u32.len() {
+                let Some(w_end) = w_off.checked_add(w_cnt).and_then(|v| v.checked_add(2)) else {
+                    return Err(DFloat4Error::CorruptBitstream {
+                        reason: "tile word slice overflow",
+                    });
+                };
+                if w_cnt == 0 || w_end > self.bitstream_u32.len() {
                     return Err(DFloat4Error::CorruptBitstream {
                         reason: "tile word slice out of bounds",
                     });
                 }
-                let tile_words = &self.bitstream_u32[w_off..w_off + w_cnt + 2];
+                let tile_words = &self.bitstream_u32[w_off..w_end];
                 let max_bit_pos = (w_cnt * 32) as u32;
 
                 let k_base = kt_idx * self.tile_k;
@@ -1904,9 +1957,19 @@ impl DFloat4Tensor {
                 reason: "unsupported DFloat4 format version",
             });
         }
-        let n = u64::from_le_bytes(bytes[cur..cur + 8].try_into().expect("8B")) as usize;
+        let n = usize::try_from(u64::from_le_bytes(
+            bytes[cur..cur + 8].try_into().expect("8B"),
+        ))
+        .map_err(|_| DFloat4Error::CorruptBitstream {
+            reason: "n overflows usize",
+        })?;
         cur += 8;
-        let k = u64::from_le_bytes(bytes[cur..cur + 8].try_into().expect("8B")) as usize;
+        let k = usize::try_from(u64::from_le_bytes(
+            bytes[cur..cur + 8].try_into().expect("8B"),
+        ))
+        .map_err(|_| DFloat4Error::CorruptBitstream {
+            reason: "k overflows usize",
+        })?;
         cur += 8;
         let tile_k = u32::from_le_bytes(bytes[cur..cur + 4].try_into().expect("4B")) as usize;
         cur += 4;
@@ -1918,6 +1981,32 @@ impl DFloat4Tensor {
             });
         }
         validate_tile_k(tile_k)?;
+        let padded_n =
+            n.checked_next_multiple_of(DFLOAT4_TILE_N)
+                .ok_or(DFloat4Error::CorruptBitstream {
+                    reason: "n overflows tile padding",
+                })?;
+        let padded_k =
+            k.checked_next_multiple_of(DFLOAT4_MMA_K)
+                .ok_or(DFloat4Error::CorruptBitstream {
+                    reason: "k overflows MMA padding",
+                })?;
+        let _ = n.checked_mul(k / 2).ok_or(DFloat4Error::CorruptBitstream {
+            reason: "packed_e2m1 size overflow",
+        })?;
+        let _ = n
+            .checked_mul(k / NVFP4_GROUP_SIZE)
+            .ok_or(DFloat4Error::CorruptBitstream {
+                reason: "scales_ue4m3 size overflow",
+            })?;
+        let n_tiles = padded_n / DFLOAT4_TILE_N;
+        let k_tiles = padded_k.div_ceil(tile_k);
+        let expected_tiles =
+            n_tiles
+                .checked_mul(k_tiles)
+                .ok_or(DFloat4Error::CorruptBitstream {
+                    reason: "tile count overflow",
+                })?;
 
         let mut e2m1_lens = [0u8; DFLOAT4_PAIR_SYMBOLS];
         e2m1_lens.copy_from_slice(&bytes[cur..cur + DFLOAT4_PAIR_SYMBOLS]);
@@ -1930,13 +2019,34 @@ impl DFloat4Tensor {
         need(cur, 4)?;
         let rb_len = u32::from_le_bytes(bytes[cur..cur + 4].try_into().expect("4B")) as usize;
         cur += 4;
-        need(cur, rb_len + 4)?;
+        if rb_len != padded_n {
+            return Err(DFloat4Error::CorruptBitstream {
+                reason: "row_bases length does not match padded_n",
+            });
+        }
+        let rb_need = rb_len
+            .checked_add(4)
+            .ok_or(DFloat4Error::CorruptBitstream {
+                reason: "row_bases length overflow",
+            })?;
+        need(cur, rb_need)?;
         let row_bases = bytes[cur..cur + rb_len].to_vec();
         cur += rb_len;
 
         let tiles_len = u32::from_le_bytes(bytes[cur..cur + 4].try_into().expect("4B")) as usize;
         cur += 4;
-        need(cur, tiles_len * 72 + 4)?;
+        if tiles_len != expected_tiles {
+            return Err(DFloat4Error::CorruptBitstream {
+                reason: "tile header count mismatch",
+            });
+        }
+        let tiles_need = tiles_len
+            .checked_mul(72)
+            .and_then(|v| v.checked_add(4))
+            .ok_or(DFloat4Error::CorruptBitstream {
+                reason: "tile headers byte size overflow",
+            })?;
+        need(cur, tiles_need)?;
         let mut tiles = Vec::with_capacity(tiles_len);
         for _ in 0..tiles_len {
             let word_offset = u32::from_le_bytes(bytes[cur..cur + 4].try_into().expect("4B"));
@@ -1960,8 +2070,13 @@ impl DFloat4Tensor {
 
         let words_len = u32::from_le_bytes(bytes[cur..cur + 4].try_into().expect("4B")) as usize;
         cur += 4;
-        need(cur, words_len * 4)?;
-        if cur + words_len * 4 != bytes.len() {
+        let words_bytes = words_len
+            .checked_mul(4)
+            .ok_or(DFloat4Error::CorruptBitstream {
+                reason: "bitstream byte size overflow",
+            })?;
+        need(cur, words_bytes)?;
+        if cur + words_bytes != bytes.len() {
             return Err(DFloat4Error::CorruptBitstream {
                 reason: "trailing garbage bytes in serialized DFloat4Tensor",
             });
@@ -2978,5 +3093,68 @@ mod tests {
         assert_eq!(f32_to_canonical_e2m1_rn(f32::from_bits(0x7F80_0001)), 0);
         assert_eq!(f32_to_canonical_e2m1_rn(6.0), 7);
         assert_eq!(f32_to_canonical_e2m1_rn(-6.0), 0x0F);
+    }
+
+    #[test]
+    fn test_from_bytes_rejects_crafted_overflow_and_mismatched_headers() {
+        let build_payload = |n_val: u64, k_val: u64| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&DFLOAT4_MAGIC);
+            bytes.extend_from_slice(&DFLOAT4_VERSION.to_le_bytes());
+            bytes.extend_from_slice(&n_val.to_le_bytes());
+            bytes.extend_from_slice(&k_val.to_le_bytes());
+            bytes.extend_from_slice(&64u32.to_le_bytes());
+            bytes.extend_from_slice(&1.0f32.to_le_bytes());
+            let mut e2m1_lens = [0u8; DFLOAT4_PAIR_SYMBOLS];
+            e2m1_lens[0] = 1;
+            e2m1_lens[1] = 1;
+            bytes.extend_from_slice(&e2m1_lens);
+            let mut scale_lens = [0u8; DFLOAT4_SCALE_SYMBOLS];
+            scale_lens[0] = 1;
+            scale_lens[1] = 1;
+            bytes.extend_from_slice(&scale_lens);
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes
+        };
+
+        assert!(matches!(
+            DFloat4Tensor::from_bytes(&build_payload(u64::MAX - 5, 16)),
+            Err(DFloat4Error::CorruptBitstream { .. })
+        ));
+        assert!(matches!(
+            DFloat4Tensor::from_bytes(&build_payload(16, 64)),
+            Err(DFloat4Error::CorruptBitstream { .. })
+        ));
+    }
+
+    #[test]
+    fn test_entropy_constrained_quantize_large_finite_weights_no_overflow() {
+        let w_big = vec![2.0e38_f32; 16];
+        let t_big = NvFp4Tensor::quantize_f32_entropy_constrained(&w_big, 1, 16, 0.01)
+            .expect("2e38 ec quantize");
+        assert!(t_big.weight_scale_2().is_finite() && t_big.weight_scale_2() > 0.0);
+        let deq_big = t_big.dequantize_f32();
+        assert!(deq_big.iter().all(|v| v.is_finite() && *v > 1e38));
+        let rt = DFloat4Tensor::encode(&t_big)
+            .and_then(|df| DFloat4Tensor::from_bytes(&df.to_bytes()))
+            .and_then(|df| df.decode())
+            .expect("dfloat4 roundtrip on 2e38");
+        assert_eq!(rt, t_big);
+
+        let mut w_1e22 = vec![0.0_f32; 16];
+        w_1e22[0] = 1.0e22;
+        w_1e22[1] = 5.0e21;
+        w_1e22[2] = 3.0e21;
+        w_1e22[3] = 2.0e21;
+        let t_1e22 = NvFp4Tensor::quantize_f32_entropy_constrained(&w_1e22, 1, 16, 0.0)
+            .expect("1e22 quantize");
+        let deq = t_1e22.dequantize_f32();
+        assert!(
+            (deq[0] - 1.0e22).abs() / 1.0e22 < 0.15,
+            "deq[0..4]={:?}",
+            &deq[..4]
+        );
     }
 }

@@ -112,19 +112,30 @@ impl DirectionVector {
             bail!("direction vector {} has non-finite alpha", path.display());
         }
 
-        // Normalise here so the kernel never has to. An unnormalised direction
-        // scales the subtraction by ||d||^2 rather than ||d||, which silently
-        // over- or under-applies the projection.
-        let norm = file.direction.iter().map(|v| v * v).sum::<f32>().sqrt();
-        if norm < 1e-6 {
+        // Normalise in f64 so large finite f32 entries (e.g. 1e20) never overflow
+        // sum-of-squares to +Inf and silently collapse d_hat to all zeros.
+        let norm = file
+            .direction
+            .iter()
+            .map(|&v| {
+                let d = f64::from(v);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt();
+        if !norm.is_finite() || norm < 1e-6 {
             bail!(
-                "direction vector {} has L2 norm {:.3e} — too small to normalise. \
-                 A near-zero direction describes no direction at all.",
+                "direction vector {} has L2 norm {:.3e} — too small or non-finite to normalise. \
+                 A near-zero or overflowing direction describes no valid direction.",
                 path.display(),
                 norm
             );
         }
-        let d_hat = file.direction.iter().map(|v| v / norm).collect();
+        let d_hat = file
+            .direction
+            .iter()
+            .map(|&v| (f64::from(v) / norm) as f32)
+            .collect();
 
         Ok(Self {
             d_hat,
@@ -224,5 +235,13 @@ mod tests {
         let f = write_tmp(r#"{"hidden_size":2,"alpha":0.0,"direction":[1.0,0.0]}"#);
         let d = DirectionVector::load(&f, 2).unwrap();
         assert!(!d.is_active());
+    }
+
+    #[test]
+    fn normalises_large_finite_vectors_without_f32_overflow() {
+        let f = write_tmp(r#"{"hidden_size":2,"direction":[1e20,0.0]}"#);
+        let d = DirectionVector::load(&f, 2).unwrap();
+        assert!((d.d_hat[0] - 1.0).abs() < 1e-6, "d_hat={:?}", d.d_hat);
+        assert_eq!(d.d_hat[1], 0.0);
     }
 }

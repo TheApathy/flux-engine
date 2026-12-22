@@ -416,8 +416,9 @@ impl TransformerModel {
             }
             removed
         };
-        if !fixed_verify_to_destroy.is_empty() || !kgamma_to_destroy.is_empty() {
-            self.sync_streams_before_graph_destroy("free_sequence");
+        if (!fixed_verify_to_destroy.is_empty() || !kgamma_to_destroy.is_empty())
+            && self.sync_streams_before_graph_destroy("free_sequence")
+        {
             for graph in fixed_verify_to_destroy {
                 if let Err(e) = self.gpu.destroy_graph(graph) {
                     tracing::error!(
@@ -753,8 +754,9 @@ impl TransformerModel {
             }
             removed
         };
-        if !fixed_verify_to_destroy.is_empty() || !kgamma_to_destroy.is_empty() {
-            self.sync_streams_before_graph_destroy("compact_sequence");
+        if (!fixed_verify_to_destroy.is_empty() || !kgamma_to_destroy.is_empty())
+            && self.sync_streams_before_graph_destroy("compact_sequence")
+        {
             for (stale_slot, graph) in fixed_verify_to_destroy {
                 if let Err(e) = self.gpu.destroy_graph(graph) {
                     tracing::error!("compact_sequence: destroy_graph(verify[{stale_slot}]): {e:#}");
@@ -1102,17 +1104,28 @@ impl TransformerModel {
         Ok(())
     }
 
-    fn sync_streams_before_graph_destroy(&self, context: &str) {
+    #[must_use]
+    fn sync_streams_before_graph_destroy(&self, context: &str) -> bool {
         let stream = self.gpu.default_stream();
+        let mut all_synced = true;
         if let Err(e) = self.gpu.synchronize(stream) {
-            tracing::error!("{context}: synchronize(default_stream) before destroy_graph: {e:#}");
+            tracing::error!(
+                "{context}: synchronize(default_stream) before destroy_graph failed ({e:#}); \
+                 skipping destroy_graph to prevent GPU UAF"
+            );
+            all_synced = false;
         }
         if self.secondary_stream != 0
             && self.secondary_stream != stream
             && let Err(e) = self.gpu.synchronize(self.secondary_stream)
         {
-            tracing::error!("{context}: synchronize(secondary_stream) before destroy_graph: {e:#}");
+            tracing::error!(
+                "{context}: synchronize(secondary_stream) before destroy_graph failed ({e:#}); \
+                 skipping destroy_graph to prevent GPU UAF"
+            );
+            all_synced = false;
         }
+        all_synced
     }
 
     pub(super) fn num_free_blocks_dispatch(&self) -> usize {
@@ -1332,6 +1345,18 @@ mod compaction_rejection_tests {
                 "self.retained_verify_graph_qsa_mismatches(new_slot, seq.qwen4_qsa_required)"
             ),
             "compact_sequence must check new_slot QSA regime under graph retention"
+        );
+        assert!(
+            prod.contains("fn sync_streams_before_graph_destroy(&self, context: &str) -> bool"),
+            "graph destroy must be gated on synchronization barrier success"
+        );
+        assert!(
+            prod.contains("&& self.sync_streams_before_graph_destroy(\"free_sequence\")"),
+            "free_sequence must skip destroy_graph if sync fails"
+        );
+        assert!(
+            prod.contains("&& self.sync_streams_before_graph_destroy(\"compact_sequence\")"),
+            "compact_sequence must skip destroy_graph if sync fails"
         );
     }
 }

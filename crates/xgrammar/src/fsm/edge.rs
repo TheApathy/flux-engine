@@ -26,26 +26,25 @@ pub const MAX_CHAR: i16 = 255;
 /// An edge of a finite-state machine.
 ///
 /// `min`/`max` encode the edge kind (see [`edge_type`]); `target` is the
-/// destination state id. The C++ struct is `alignas(8)` and packs
-/// `(i16, i16, i32)` — this layout is preserved so the compact
-/// representation matches the C++ memory layout byte-for-byte.
+/// destination state id. `max` is `i32` so rule references and repeat
+/// auxiliary indices support the full `i32` rule/aux space without `i16`
+/// truncation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(C, align(8))]
 pub struct FsmEdge {
     /// Edge-kind discriminant / range lower bound. See [`edge_type`].
     pub min: i16,
     /// Range upper bound, rule id, or aux-data index depending on `min`.
-    pub max: i16,
+    pub max: i32,
     /// Destination state id.
     pub target: i32,
 }
 
 impl FsmEdge {
-    /// Construct an edge. Panics if a char-range edge has `min > max`,
-    /// matching the C++ `XGRAMMAR_DCHECK`.
-    pub fn new(min: i16, max: i16, target: i32) -> Self {
+    /// Construct an edge. Panics in debug builds if a char-range edge has
+    /// `min > max`, matching the C++ `XGRAMMAR_DCHECK`.
+    pub fn new(min: i16, max: i32, target: i32) -> Self {
         debug_assert!(
-            !(min >= edge_type::CHAR_RANGE && min > max),
+            !(min >= edge_type::CHAR_RANGE && i32::from(min) > max),
             "Invalid FsmEdge: min > max. min={min}, max={max}"
         );
         Self { min, max, target }
@@ -83,15 +82,11 @@ impl FsmEdge {
 
     /// Referenced rule id, or `-1` if this is not a rule reference.
     pub fn ref_rule_id(&self) -> i32 {
-        if self.is_rule_ref() {
-            self.max as i32
-        } else {
-            -1
-        }
+        if self.is_rule_ref() { self.max } else { -1 }
     }
 
     /// Index into `edge_aux_data`, or `-1` if not a repeat reference.
-    pub fn aux_index(&self) -> i16 {
+    pub fn aux_index(&self) -> i32 {
         if self.is_repeat_ref() { self.max } else { -1 }
     }
 }
@@ -114,7 +109,7 @@ impl Ord for FsmEdge {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RepeatEdgeRef {
     /// The rule being repeated.
-    pub rule_id: i16,
+    pub rule_id: i32,
     /// Minimum repeat count.
     pub lower: i32,
     /// Maximum repeat count (`-1` for unbounded).
@@ -125,7 +120,7 @@ impl RepeatEdgeRef {
     /// Build a [`RepeatEdgeRef`] from the 3-element aux slice starting at `idx`.
     pub fn from_aux(data: &[i32], idx: usize) -> Self {
         Self {
-            rule_id: data[idx] as i16,
+            rule_id: data[idx],
             lower: data[idx + 1],
             upper: data[idx + 2],
         }
@@ -144,7 +139,7 @@ mod tests {
 
     #[test]
     fn char_range_predicates() {
-        let e = FsmEdge::new(b'a' as i16, b'z' as i16, 3);
+        let e = FsmEdge::new(b'a' as i16, b'z' as i32, 3);
         assert!(e.is_char_range());
         assert!(!e.is_epsilon());
         assert!(!e.is_rule_ref());
@@ -203,9 +198,15 @@ mod tests {
     }
 
     #[test]
-    fn fsm_edge_layout_is_8_byte_aligned() {
-        assert_eq!(std::mem::size_of::<FsmEdge>(), 8);
-        assert_eq!(std::mem::align_of::<FsmEdge>(), 8);
+    fn fsm_edge_supports_i32_rule_and_aux_ids() {
+        assert_eq!(std::mem::size_of::<FsmEdge>(), 12);
+        assert_eq!(std::mem::align_of::<FsmEdge>(), 4);
+        let big_rule = 40_000i32;
+        let e = FsmEdge::new(edge_type::RULE_REF, big_rule, 1);
+        assert_eq!(e.ref_rule_id(), big_rule);
+        let big_aux = 50_000i32;
+        let r = FsmEdge::new(edge_type::REPEAT_REF, big_aux, 2);
+        assert_eq!(r.aux_index(), big_aux);
     }
 
     #[test]

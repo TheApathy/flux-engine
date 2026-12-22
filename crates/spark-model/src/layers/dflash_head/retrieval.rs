@@ -348,10 +348,10 @@ pub fn retrieve_by_key(
                     break;
                 }
                 if haystack[cand_idx] != haystack[live_idx] {
-                    distance += 1;
-                    if distance > max_distance {
+                    if distance >= max_distance {
                         break;
                     }
+                    distance += 1;
                 }
                 match_len += 1;
             }
@@ -714,5 +714,18 @@ mod tests {
         haystack.extend_from_slice(&(100..110).collect::<Vec<u32>>()); // only 10
         haystack.extend_from_slice(&[1, 2, 3]); // live tail + last=4
         assert!(retrieve_longest(&haystack, 4, &sam_cfg(20, 32, 2)).is_none());
+    }
+
+    #[test]
+    fn retrieve_by_key_preserves_valid_match_terminated_by_mismatch() {
+        // Mismatch after accumulating a valid match must not increment distance past max_distance
+        // and discard the match (P1-08 witness).
+        let haystack = vec![99, 10, 20, 30, 55, 77, 88, 10, 20];
+        let cfg = sam_cfg(1, 8, 2);
+        let hit = retrieve_by_key(&haystack, 30, &cfg, 1)
+            .expect("mismatch terminating valid suffix match must preserve match");
+        assert!(hit.match_len >= 3);
+        assert!(hit.key_distance <= 1);
+        assert_eq!(hit.drafts, vec![55]);
     }
 }

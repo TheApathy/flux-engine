@@ -168,7 +168,9 @@ impl LoopAdapterConfig {
             meta.core_end
         );
         ensure!(
-            meta.core_end + meta.coda_lora_layers <= num_hidden_layers,
+            meta.core_end
+                .checked_add(meta.coda_lora_layers)
+                .is_some_and(|end| end <= num_hidden_layers),
             "coda_lora_layers={} starting at core_end={} exceeds {num_hidden_layers} layers",
             meta.coda_lora_layers,
             meta.core_end
@@ -183,6 +185,23 @@ impl LoopAdapterConfig {
             "unsupported lora_rank={} (expected 1..=32)",
             meta.lora_rank
         );
+        ensure!(
+            meta.lora_alpha.is_finite() && meta.lora_alpha > 0.0,
+            "invalid lora_alpha={} (expected finite > 0.0)",
+            meta.lora_alpha
+        );
+        if meta.enable_dflash_bridges {
+            ensure!(
+                !meta.dflash_tap_layers.is_empty(),
+                "enable_dflash_bridges requires at least one dflash_tap_layers entry"
+            );
+        }
+        for &tap in &meta.dflash_tap_layers {
+            ensure!(
+                tap < num_hidden_layers,
+                "dflash_tap_layers entry {tap} out of bounds for {num_hidden_layers}-layer target"
+            );
+        }
         ensure!(
             meta.entry_rank > 0
                 && meta.entry_rank <= 256
@@ -245,8 +264,15 @@ impl LoopAdapterConfig {
     }
 
     /// Conditioning indices `(p_idx, rem_idx)` for extra pass `p` in `1..loop_passes`.
+    ///
+    /// # Panics
+    /// Panics if `pass == 0` or `pass >= self.loop_passes`.
     #[must_use]
     pub const fn pass_conditioning_indices(&self, pass: usize) -> (usize, usize) {
+        assert!(
+            pass >= 1 && pass < self.loop_passes,
+            "pass must be in 1..loop_passes"
+        );
         let p_idx = pass - 1;
         let rem_idx = self.loop_passes - 1 - pass;
         (p_idx, rem_idx)
@@ -430,6 +456,58 @@ mod tests {
                 PathBuf::new(),
                 bad_core,
                 40,
+                None,
+                None,
+                LoopCdMode::Hidden,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_coda_overflow_invalid_lora_alpha_and_oob_taps() {
+        // Overflow in core_end + coda_lora_layers must fail closed, never wrap.
+        let mut overflow = sample_meta();
+        overflow.coda_lora_layers = usize::MAX - 15;
+        assert!(
+            LoopAdapterConfig::from_metadata(
+                PathBuf::new(),
+                PathBuf::new(),
+                overflow,
+                48,
+                None,
+                None,
+                LoopCdMode::Hidden,
+            )
+            .is_err()
+        );
+
+        for bad_alpha in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let mut m = sample_meta();
+            m.lora_alpha = bad_alpha;
+            assert!(
+                LoopAdapterConfig::from_metadata(
+                    PathBuf::new(),
+                    PathBuf::new(),
+                    m,
+                    48,
+                    None,
+                    None,
+                    LoopCdMode::Hidden,
+                )
+                .is_err(),
+                "expected lora_alpha={bad_alpha} to fail"
+            );
+        }
+
+        let mut bad_taps = sample_meta();
+        bad_taps.dflash_tap_layers = vec![5, 48];
+        assert!(
+            LoopAdapterConfig::from_metadata(
+                PathBuf::new(),
+                PathBuf::new(),
+                bad_taps,
+                48,
                 None,
                 None,
                 LoopCdMode::Hidden,

@@ -89,14 +89,28 @@ pub fn absolute_error_bound(s: &SumExpStats) -> f64 {
     1.05 * u * (1.02 * s.weighted + s.term_err + lane_terms * s.sum) + 1e-9
 }
 
+/// Maximum vocabulary length for which the fixed `1.02` Higham factor
+/// `(1 + 2^-24)^n <= 1.02` is provably conservative (`n * u / (1 - n * u) <= 0.0182`).
+pub const F2_CERTIFY_MAX_N: u32 = 300_000;
+
 /// Some(decision) when the host's F2 test is provably `decision`, else None.
 pub fn certify(s: &SumExpStats) -> Option<bool> {
     let finite =
         s.max.is_finite() && s.sum.is_finite() && s.weighted.is_finite() && s.term_err.is_finite();
-    if s.nonfinite || !finite || s.sum < 1.0 {
+    if s.nonfinite
+        || !finite
+        || s.sum < 1.0
+        || s.weighted < 0.0
+        || s.term_err < 0.0
+        || s.n == 0
+        || s.n > F2_CERTIFY_MAX_N
+    {
         return None;
     }
     let d = absolute_error_bound(s);
+    if !d.is_finite() || d < 0.0 {
+        return None;
+    }
     let threshold = 1.0 / f64::from(0.95f32);
     let (lo, hi) = (threshold * (1.0 - 1e-6), threshold * (1.0 + 1e-6));
     if s.sum + d <= lo {

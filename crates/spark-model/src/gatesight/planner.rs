@@ -135,7 +135,18 @@ impl StreamingTopKReservoir {
     }
 
     /// Push one scored item, returning `Some(evicted_index)` if an item was displaced.
+    ///
+    /// Non-finite scores (`NaN` / `+-Inf`) are sanitized to `f32::NEG_INFINITY` so corrupted
+    /// values never pin themselves above finite scores under `f32::total_cmp`.
     pub fn push(&mut self, item: ScoredItem) -> Option<usize> {
+        let item = ScoredItem::new(
+            item.index,
+            if item.score.is_finite() {
+                item.score
+            } else {
+                f32::NEG_INFINITY
+            },
+        );
         if self.capacity == 0 {
             self.evicted_indices.push(item.index);
             return Some(item.index);
@@ -333,7 +344,9 @@ pub fn plan_zone2_compaction(req: &CompactionRequest<'_>) -> Result<CompactionPl
                 });
             }
             // Align Zone-1 boundary up to block_size = 16 so RadixTree shared blocks remain untouched.
-            let zone1_tokens = (zone1_blocks * req.block_size).min(req.total_tokens);
+            let zone1_tokens = zone1_blocks
+                .saturating_mul(req.block_size)
+                .min(req.total_tokens);
             let zone2_count = req.total_tokens.saturating_sub(zone1_tokens);
             if zone2_count == 0 {
                 return Ok(CompactionPlan::TokenLevelPathB {
@@ -446,14 +459,20 @@ pub fn allocate_layer_budgets(
                 (remaining as f64) * (f64::from(layer_gate_weights[i]) / weight_sum)
             };
             let headroom = max_per_layer - alloc[i];
-            let whole = (share.floor() as usize).min(headroom);
+            let avail = remaining.saturating_sub(distributed);
+            let raw_whole = if share.is_finite() && share > 0.0 {
+                share.floor() as usize
+            } else {
+                0
+            };
+            let whole = raw_whole.min(headroom).min(avail);
             alloc[i] += whole;
             distributed += whole;
             if alloc[i] < max_per_layer {
-                remainders.push((i, share - (whole as f64)));
+                remainders.push((i, (share - (whole as f64)).max(0.0)));
             }
         }
-        remaining -= distributed;
+        remaining = remaining.saturating_sub(distributed);
 
         if remaining == 0 {
             break;

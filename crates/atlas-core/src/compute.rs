@@ -173,14 +173,14 @@ impl ComputeTarget for NvidiaTarget {
         extra_flags: &[String],
     ) -> Result<(), String> {
         let arch_flag = format!("-arch={arch}");
-        let mut args = vec!["--ptx".to_string(), arch_flag, "-O3".to_string()];
-        args.extend(extra_flags.iter().cloned());
-        args.push(source.to_str().unwrap().to_string());
-        args.push("-o".to_string());
-        args.push(output.to_str().unwrap().to_string());
-
         let result = std::process::Command::new(&self.nvcc_path)
-            .args(&args)
+            .arg("--ptx")
+            .arg(&arch_flag)
+            .arg("-O3")
+            .args(extra_flags)
+            .arg(source)
+            .arg("-o")
+            .arg(output)
             .output()
             .map_err(|e| format!("Failed to run nvcc: {e}"))?;
 

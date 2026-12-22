@@ -111,7 +111,9 @@ fn enforce(path: &Path, args: &ServeArgs) -> anyhow::Result<()> {
 }
 
 fn governed(key: &str) -> bool {
-    (key.starts_with("ATLAS_") || key.starts_with("FLUX_")) && key != RECIPE_ENV
+    (key.starts_with("ATLAS_") || key.starts_with("FLUX_"))
+        && key != RECIPE_ENV
+        && key != "ATLAS_RECIPE"
 }
 
 /// Every `ATLAS_*`/`FLUX_*` variable except `FLUX_RECIPE` itself. A name or
@@ -187,8 +189,15 @@ pub fn cli_values(a: &ServeArgs) -> BTreeMap<&'static str, String> {
 }
 
 fn cli_defaults() -> BTreeMap<&'static str, String> {
-    use clap::Parser;
-    cli_values(&ServeArgs::parse_from(["spark", "defaults"]))
+    use clap::{CommandFactory as _, FromArgMatches as _};
+    // Disable Clap env-var lookup so process variables such as `ATLAS_LOOP_*`
+    // cannot poison the baseline defaults used for `[cli]` pinning checks.
+    let matches = ServeArgs::command()
+        .mut_args(|arg| arg.env(None::<&'static str>))
+        .get_matches_from(["spark", "defaults"]);
+    let args = ServeArgs::from_arg_matches(&matches)
+        .expect("ServeArgs baseline defaults must parse with env disabled");
+    cli_values(&args)
 }
 
 pub fn serve_facts(args: &ServeArgs) -> facts::ServeFacts {

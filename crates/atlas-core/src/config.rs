@@ -3,6 +3,10 @@
 use anyhow::Result;
 use serde::Deserialize;
 
+/// Upper bound on `num_hidden_layers` accepted during config parsing,
+/// guarding against crafted JSON causing unbounded per-layer `Vec` OOM aborts.
+pub const MAX_HIDDEN_LAYERS: usize = 4096;
+
 /// Deserialize a u32 that may be JSON null (treat null as 0).
 fn nullable_u32<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u32, D::Error> {
     Option::<u32>::deserialize(d).map(|v| v.unwrap_or(0))
@@ -809,9 +813,22 @@ pub struct VisionConfig {
 }
 
 impl VisionConfig {
+    /// Checked dimension of the merger input (`spatial_merge_size² × hidden_size`),
+    /// returning `None` on `usize` overflow.
+    #[must_use]
+    pub fn checked_merger_input_size(&self) -> Option<usize> {
+        self.spatial_merge_size
+            .checked_mul(self.spatial_merge_size)?
+            .checked_mul(self.hidden_size)
+    }
+
     /// Dimension of the merger input (spatial_merge_size² × hidden_size).
+    ///
+    /// # Panics
+    /// Panics if the dimension product overflows `usize`.
     pub fn merger_input_size(&self) -> usize {
-        self.spatial_merge_size * self.spatial_merge_size * self.hidden_size
+        self.checked_merger_input_size()
+            .expect("VisionConfig::merger_input_size overflowed usize")
     }
 }
 
@@ -900,11 +917,32 @@ mod muse_glimmer;
 pub use muse_glimmer::{MuseGlimmerAttnKind, MuseGlimmerConfig};
 pub(crate) use parsers::{
     parse_gemma4_params, parse_glm5_next, parse_minimax_m2, parse_muse_glimmer_params,
-    parse_quantization_config_checked, parse_vision_config,
+    parse_quantization_config_checked, parse_vision_config, parse_vision_config_checked,
 };
 pub use parsers::{parse_mistral_params, parse_quantization_config};
 
 pub(crate) fn finalize_config(config: &mut ModelConfig, raw: &serde_json::Value) -> Result<()> {
+    // Reject explicitly zeroed core dimensions in raw JSON while preserving
+    // compatibility for minimal flat test fixtures that omit optional fields.
+    let scope = raw
+        .get("text_config")
+        .filter(|v| v.is_object())
+        .unwrap_or(raw);
+    for (key, value) in [
+        ("vocab_size", config.vocab_size),
+        ("head_dim", config.head_dim),
+        ("num_attention_heads", config.num_attention_heads),
+        ("num_key_value_heads", config.num_key_value_heads),
+    ] {
+        if value == 0 && scope.get(key).and_then(serde_json::Value::as_u64) == Some(0) {
+            anyhow::bail!("{key} must be positive when explicitly specified in config.json");
+        }
+    }
+    // Standard HuggingFace MHA convention: omitted `num_key_value_heads` defaults to
+    // `num_attention_heads`.
+    if config.num_attention_heads > 0 && config.num_key_value_heads == 0 {
+        config.num_key_value_heads = config.num_attention_heads;
+    }
     if config.quantization_config.is_none() {
         config.quantization_config = parse_quantization_config_checked(raw)?;
     }
@@ -915,13 +953,34 @@ pub(crate) fn finalize_config(config: &mut ModelConfig, raw: &serde_json::Value)
 }
 
 /// Post-parse validation for ModelConfig.
-/// Checks layer_types length matches num_hidden_layers and SSM field consistency.
+/// Checks core dimensions, layer_types length, GQA ratio, SSM consistency,
+/// and sizing overflow freedom.
 pub(crate) fn validate_config(config: &ModelConfig) -> Result<()> {
+    anyhow::ensure!(
+        config.hidden_size > 0,
+        "hidden_size must be positive in config.json"
+    );
+    anyhow::ensure!(
+        (1..=MAX_HIDDEN_LAYERS).contains(&config.num_hidden_layers),
+        "num_hidden_layers ({}) out of valid range 1..={MAX_HIDDEN_LAYERS} in config.json",
+        config.num_hidden_layers
+    );
     if !config.layer_types.is_empty() && config.layer_types.len() != config.num_hidden_layers {
         anyhow::bail!(
             "layer_types length ({}) doesn't match num_hidden_layers ({}) in config.json",
             config.layer_types.len(),
             config.num_hidden_layers,
+        );
+    }
+    if config.num_key_value_heads > 0 {
+        anyhow::ensure!(
+            config.num_attention_heads >= config.num_key_value_heads
+                && config
+                    .num_attention_heads
+                    .is_multiple_of(config.num_key_value_heads),
+            "num_attention_heads ({}) must be a positive multiple of num_key_value_heads ({})",
+            config.num_attention_heads,
+            config.num_key_value_heads
         );
     }
 
@@ -931,6 +990,22 @@ pub(crate) fn validate_config(config: &ModelConfig) -> Result<()> {
         anyhow::bail!(
             "SSM model detected but linear_num_key_heads is 0 in config.json. \
              This field is required for SSM/GDN layer initialization."
+        );
+    }
+
+    // Reject configs whose derived SSM / Mamba-2 / Vision sizing overflows usize.
+    anyhow::ensure!(
+        config.checked_ssm_qkvz_size().is_some()
+            && config.checked_ssm_ba_size().is_some()
+            && config.checked_mamba2_in_proj_size().is_some()
+            && config.checked_ssm_h_state_bytes().is_some()
+            && config.checked_ssm_conv_state_bytes().is_some(),
+        "SSM / Mamba-2 geometry dimensions overflow usize in config.json"
+    );
+    if let Some(ref vision) = config.vision {
+        anyhow::ensure!(
+            vision.checked_merger_input_size().is_some(),
+            "vision_config merger_input_size overflows usize in config.json"
         );
     }
 

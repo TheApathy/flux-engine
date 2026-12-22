@@ -58,38 +58,58 @@ extern "C" __global__ void mla_batched_gemv(
     __nv_bfloat16* C = output + (unsigned long long)head * output_stride;
 
     const unsigned int K4 = K / 4;
-    const unsigned long long* A64 = (const unsigned long long*)A;
+    const bool a_aligned8 = (reinterpret_cast<unsigned long long>(A) & 7ull) == 0ull;
+    const __nv_bfloat16* B_row1 = B + (unsigned long long)n1 * K;
+    const __nv_bfloat16* B_row2 = B + (unsigned long long)n2 * K;
 
     float acc1 = 0.0f, acc2 = 0.0f;
 
     if (have_n1) {
-        for (unsigned int k4 = lane; k4 < K4; k4 += threads_per_out) {
-            // Load 4 input values (vectorized 64-bit load)
-            unsigned long long av = A64[k4];
-            float a0, a1, a2, a3;
-            unsigned int lo = (unsigned int)av;
-            unsigned int hi = (unsigned int)(av >> 32);
-            __nv_bfloat16 tmp;
-            *(unsigned short*)&tmp = (unsigned short)(lo & 0xFFFF); a0 = __bfloat162float(tmp);
-            *(unsigned short*)&tmp = (unsigned short)(lo >> 16);     a1 = __bfloat162float(tmp);
-            *(unsigned short*)&tmp = (unsigned short)(hi & 0xFFFF); a2 = __bfloat162float(tmp);
-            *(unsigned short*)&tmp = (unsigned short)(hi >> 16);     a3 = __bfloat162float(tmp);
+        if (a_aligned8) {
+            const unsigned long long* A64 = (const unsigned long long*)A;
+            for (unsigned int k4 = lane; k4 < K4; k4 += threads_per_out) {
+                // Load 4 input values (vectorized 64-bit load)
+                unsigned long long av = A64[k4];
+                float a0, a1, a2, a3;
+                unsigned int lo = (unsigned int)av;
+                unsigned int hi = (unsigned int)(av >> 32);
+                __nv_bfloat16 tmp;
+                *(unsigned short*)&tmp = (unsigned short)(lo & 0xFFFF); a0 = __bfloat162float(tmp);
+                *(unsigned short*)&tmp = (unsigned short)(lo >> 16);     a1 = __bfloat162float(tmp);
+                *(unsigned short*)&tmp = (unsigned short)(hi & 0xFFFF); a2 = __bfloat162float(tmp);
+                *(unsigned short*)&tmp = (unsigned short)(hi >> 16);     a3 = __bfloat162float(tmp);
 
-            unsigned int base_k = k4 * 4;
+                unsigned int base_k = k4 * 4;
 
-            // Weight row n1
-            float w10 = __bfloat162float(B[n1 * K + base_k]);
-            float w11 = __bfloat162float(B[n1 * K + base_k + 1]);
-            float w12 = __bfloat162float(B[n1 * K + base_k + 2]);
-            float w13 = __bfloat162float(B[n1 * K + base_k + 3]);
-            acc1 += a0 * w10 + a1 * w11 + a2 * w12 + a3 * w13;
+                // Weight row n1
+                float w10 = __bfloat162float(B_row1[base_k]);
+                float w11 = __bfloat162float(B_row1[base_k + 1]);
+                float w12 = __bfloat162float(B_row1[base_k + 2]);
+                float w13 = __bfloat162float(B_row1[base_k + 3]);
+                acc1 += a0 * w10 + a1 * w11 + a2 * w12 + a3 * w13;
 
-            if (have_n2) {
-                float w20 = __bfloat162float(B[n2 * K + base_k]);
-                float w21 = __bfloat162float(B[n2 * K + base_k + 1]);
-                float w22 = __bfloat162float(B[n2 * K + base_k + 2]);
-                float w23 = __bfloat162float(B[n2 * K + base_k + 3]);
-                acc2 += a0 * w20 + a1 * w21 + a2 * w22 + a3 * w23;
+                if (have_n2) {
+                    float w20 = __bfloat162float(B_row2[base_k]);
+                    float w21 = __bfloat162float(B_row2[base_k + 1]);
+                    float w22 = __bfloat162float(B_row2[base_k + 2]);
+                    float w23 = __bfloat162float(B_row2[base_k + 3]);
+                    acc2 += a0 * w20 + a1 * w21 + a2 * w22 + a3 * w23;
+                }
+            }
+            for (unsigned int k = K4 * 4u + lane; k < K; k += threads_per_out) {
+                float av = __bfloat162float(A[k]);
+                acc1 += av * __bfloat162float(B_row1[k]);
+                if (have_n2) {
+                    acc2 += av * __bfloat162float(B_row2[k]);
+                }
+            }
+        } else {
+            for (unsigned int k = lane; k < K; k += threads_per_out) {
+                float av = __bfloat162float(A[k]);
+                acc1 += av * __bfloat162float(B_row1[k]);
+                if (have_n2) {
+                    acc2 += av * __bfloat162float(B_row2[k]);
+                }
             }
         }
     }
@@ -143,15 +163,16 @@ extern "C" __global__ void mla_q_rope_scatter(
     unsigned int kv_lora,       // kv_lora_rank (256)
     unsigned int mla_cache_dim  // kv_lora + rope (320)
 ) {
-    unsigned int total = nq * rope;
-    for (unsigned int idx = threadIdx.x; idx < total; idx += blockDim.x) {
-        unsigned int head = idx / rope;
-        unsigned int r = idx % rope;
+    if (rope == 0) return;
+    const unsigned long long total = (unsigned long long)nq * rope;
+    for (unsigned long long idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const unsigned long long head = idx / rope;
+        const unsigned long long r = idx % rope;
         // Read from q_full[head * hd + nope + r]
         __nv_bfloat16 val = q_full[head * hd + nope + r];
         // Write to BOTH destinations in one pass (eliminates separate extract loop)
         q_absorbed_buf[head * mla_cache_dim + kv_lora + r] = val;
-        q_rope_contiguous[head * rope + r] = val;
+        q_rope_contiguous[idx] = val;
     }
 }
 
@@ -166,11 +187,12 @@ extern "C" __global__ void mla_q_rope_writeback(
     unsigned int kv_lora,
     unsigned int mla_cache_dim
 ) {
-    unsigned int total = nq * rope;
-    for (unsigned int idx = threadIdx.x; idx < total; idx += blockDim.x) {
-        unsigned int head = idx / rope;
-        unsigned int r = idx % rope;
-        q_absorbed_buf[head * mla_cache_dim + kv_lora + r] = q_rope_direct[head * rope + r];
+    if (rope == 0) return;
+    const unsigned long long total = (unsigned long long)nq * rope;
+    for (unsigned long long idx = threadIdx.x; idx < total; idx += blockDim.x) {
+        const unsigned long long head = idx / rope;
+        const unsigned long long r = idx % rope;
+        q_absorbed_buf[head * mla_cache_dim + kv_lora + r] = q_rope_direct[idx];
     }
 }
 
@@ -191,13 +213,18 @@ extern "C" __global__ void mla_q_rope_extract_batched(
     unsigned int rope,
     unsigned int q_dim                              // nq * hd
 ) {
-    unsigned int total = num_tokens * nq * rope;
-    for (unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
-        unsigned int t = idx / (nq * rope);
-        unsigned int rem = idx % (nq * rope);
-        unsigned int head = rem / rope;
-        unsigned int r = rem % rope;
-        q_rope_out[t * nq * rope + head * rope + r] =
+    if (nq == 0 || rope == 0) return;
+    const unsigned long long per_tok_rope = (unsigned long long)nq * rope;
+    const unsigned long long total = (unsigned long long)num_tokens * per_tok_rope;
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const unsigned long long t = idx / per_tok_rope;
+        const unsigned long long rem = idx % per_tok_rope;
+        const unsigned long long head = rem / rope;
+        const unsigned long long r = rem % rope;
+        q_rope_out[idx] =
             q_full[t * q_dim + head * hd + nope + r];
     }
 }
@@ -215,14 +242,19 @@ extern "C" __global__ void mla_q_rope_writeback_batched(
     unsigned int rope,
     unsigned int q_dim
 ) {
-    unsigned int total = num_tokens * nq * rope;
-    for (unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
-        unsigned int t = idx / (nq * rope);
-        unsigned int rem = idx % (nq * rope);
-        unsigned int head = rem / rope;
-        unsigned int r = rem % rope;
+    if (nq == 0 || rope == 0) return;
+    const unsigned long long per_tok_rope = (unsigned long long)nq * rope;
+    const unsigned long long total = (unsigned long long)num_tokens * per_tok_rope;
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const unsigned long long t = idx / per_tok_rope;
+        const unsigned long long rem = idx % per_tok_rope;
+        const unsigned long long head = rem / rope;
+        const unsigned long long r = rem % rope;
         q_full[t * q_dim + head * hd + nope + r] =
-            q_rope_in[t * nq * rope + head * rope + r];
+            q_rope_in[idx];
     }
 }
 
@@ -247,31 +279,34 @@ extern "C" __global__ void mla_kv_assemble_batched(
 ) {
     unsigned int t = blockIdx.x;  // token index
 
+    const unsigned long long kv_head_stride = (unsigned long long)nope + v_dim;
     if (blockIdx.y == 0) {
+        if (hd == 0) return;
         // Assemble K: [nkv, hd] where hd = nope + rope
-        unsigned int k_total = nkv * hd;
-        for (unsigned int idx = threadIdx.x; idx < k_total; idx += blockDim.x) {
-            unsigned int head = idx / hd;
-            unsigned int dim = idx % hd;
+        const unsigned long long k_total = (unsigned long long)nkv * hd;
+        for (unsigned long long idx = threadIdx.x; idx < k_total; idx += blockDim.x) {
+            const unsigned long long head = idx / hd;
+            const unsigned long long dim = idx % hd;
             __nv_bfloat16 val;
             if (dim < nope) {
                 // k_nope from kv_expanded[t, head, dim]
-                val = kv_expanded[(unsigned long long)t * kv_expanded_stride + head * (nope + v_dim) + dim];
+                val = kv_expanded[(unsigned long long)t * kv_expanded_stride + head * kv_head_stride + dim];
             } else {
                 // k_rope broadcast from single-head k_rope_buf[t, dim - nope]
                 val = k_rope_buf[(unsigned long long)t * rope + (dim - nope)];
             }
-            k_out[(unsigned long long)t * nkv * hd + idx] = val;
+            k_out[(unsigned long long)t * k_total + idx] = val;
         }
     } else {
+        if (v_dim == 0) return;
         // Extract V: [nkv, v_dim]
-        unsigned int v_total = nkv * v_dim;
-        for (unsigned int idx = threadIdx.x; idx < v_total; idx += blockDim.x) {
-            unsigned int head = idx / v_dim;
-            unsigned int dim = idx % v_dim;
+        const unsigned long long v_total = (unsigned long long)nkv * v_dim;
+        for (unsigned long long idx = threadIdx.x; idx < v_total; idx += blockDim.x) {
+            const unsigned long long head = idx / v_dim;
+            const unsigned long long dim = idx % v_dim;
             // V is at offset nope within each head's (nope + v_dim) block
-            v_out[(unsigned long long)t * nkv * v_dim + idx] =
-                kv_expanded[(unsigned long long)t * kv_expanded_stride + head * (nope + v_dim) + nope + dim];
+            v_out[(unsigned long long)t * v_total + idx] =
+                kv_expanded[(unsigned long long)t * kv_expanded_stride + head * kv_head_stride + nope + dim];
         }
     }
 }
@@ -324,16 +359,23 @@ extern "C" __global__ void mla_q_final_assemble_batched(
     unsigned int rope,
     unsigned int mla_cache_dim   // kv_lora + rope
 ) {
-    unsigned int total = num_tokens * nq * mla_cache_dim;
-    for (unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total; idx += gridDim.x * blockDim.x) {
-        unsigned int t = idx / (nq * mla_cache_dim);
-        unsigned int rem = idx % (nq * mla_cache_dim);
-        unsigned int head = rem / mla_cache_dim;
-        unsigned int d = rem % mla_cache_dim;
+    if (nq == 0 || mla_cache_dim == 0) return;
+    const unsigned long long per_tok_cache = (unsigned long long)nq * mla_cache_dim;
+    const unsigned long long per_tok_lora = (unsigned long long)nq * kv_lora;
+    const unsigned long long per_tok_rope = (unsigned long long)nq * rope;
+    const unsigned long long total = (unsigned long long)num_tokens * per_tok_cache;
+    const unsigned long long stride = (unsigned long long)gridDim.x * blockDim.x;
+    for (unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+         idx < total;
+         idx += stride) {
+        const unsigned long long t = idx / per_tok_cache;
+        const unsigned long long rem = idx % per_tok_cache;
+        const unsigned long long head = rem / mla_cache_dim;
+        const unsigned long long d = rem % mla_cache_dim;
         if (d < kv_lora) {
-            q_final[idx] = q_absorbed[t * nq * kv_lora + head * kv_lora + d];
+            q_final[idx] = q_absorbed[t * per_tok_lora + head * kv_lora + d];
         } else {
-            q_final[idx] = q_rope[t * nq * rope + head * rope + (d - kv_lora)];
+            q_final[idx] = q_rope[t * per_tok_rope + head * rope + (d - kv_lora)];
         }
     }
 }
@@ -378,34 +420,54 @@ extern "C" __global__ void mla_v_extract_batched(
     __nv_bfloat16*       C = output + tok_out_off + (unsigned long long)head * output_head_stride;
 
     const unsigned int K4 = K / 4;
-    const unsigned long long* A64 = (const unsigned long long*)A;
+    const bool a_aligned8 = (reinterpret_cast<unsigned long long>(A) & 7ull) == 0ull;
+    const __nv_bfloat16* B_row1 = B + (unsigned long long)n1 * K;
+    const __nv_bfloat16* B_row2 = B + (unsigned long long)n2 * K;
 
     float acc1 = 0.0f, acc2 = 0.0f;
     if (have_n1) {
-        for (unsigned int k4 = lane; k4 < K4; k4 += threads_per_out) {
-            unsigned long long av = A64[k4];
-            float a0, a1, a2, a3;
-            unsigned int lo = (unsigned int)av;
-            unsigned int hi = (unsigned int)(av >> 32);
-            __nv_bfloat16 tmp;
-            *(unsigned short*)&tmp = (unsigned short)(lo & 0xFFFF); a0 = __bfloat162float(tmp);
-            *(unsigned short*)&tmp = (unsigned short)(lo >> 16);     a1 = __bfloat162float(tmp);
-            *(unsigned short*)&tmp = (unsigned short)(hi & 0xFFFF); a2 = __bfloat162float(tmp);
-            *(unsigned short*)&tmp = (unsigned short)(hi >> 16);     a3 = __bfloat162float(tmp);
+        if (a_aligned8) {
+            const unsigned long long* A64 = (const unsigned long long*)A;
+            for (unsigned int k4 = lane; k4 < K4; k4 += threads_per_out) {
+                unsigned long long av = A64[k4];
+                float a0, a1, a2, a3;
+                unsigned int lo = (unsigned int)av;
+                unsigned int hi = (unsigned int)(av >> 32);
+                __nv_bfloat16 tmp;
+                *(unsigned short*)&tmp = (unsigned short)(lo & 0xFFFF); a0 = __bfloat162float(tmp);
+                *(unsigned short*)&tmp = (unsigned short)(lo >> 16);     a1 = __bfloat162float(tmp);
+                *(unsigned short*)&tmp = (unsigned short)(hi & 0xFFFF); a2 = __bfloat162float(tmp);
+                *(unsigned short*)&tmp = (unsigned short)(hi >> 16);     a3 = __bfloat162float(tmp);
 
-            unsigned int base_k = k4 * 4;
-            float w10 = __bfloat162float(B[n1 * K + base_k]);
-            float w11 = __bfloat162float(B[n1 * K + base_k + 1]);
-            float w12 = __bfloat162float(B[n1 * K + base_k + 2]);
-            float w13 = __bfloat162float(B[n1 * K + base_k + 3]);
-            acc1 += a0 * w10 + a1 * w11 + a2 * w12 + a3 * w13;
+                unsigned int base_k = k4 * 4;
+                float w10 = __bfloat162float(B_row1[base_k]);
+                float w11 = __bfloat162float(B_row1[base_k + 1]);
+                float w12 = __bfloat162float(B_row1[base_k + 2]);
+                float w13 = __bfloat162float(B_row1[base_k + 3]);
+                acc1 += a0 * w10 + a1 * w11 + a2 * w12 + a3 * w13;
 
-            if (have_n2) {
-                float w20 = __bfloat162float(B[n2 * K + base_k]);
-                float w21 = __bfloat162float(B[n2 * K + base_k + 1]);
-                float w22 = __bfloat162float(B[n2 * K + base_k + 2]);
-                float w23 = __bfloat162float(B[n2 * K + base_k + 3]);
-                acc2 += a0 * w20 + a1 * w21 + a2 * w22 + a3 * w23;
+                if (have_n2) {
+                    float w20 = __bfloat162float(B_row2[base_k]);
+                    float w21 = __bfloat162float(B_row2[base_k + 1]);
+                    float w22 = __bfloat162float(B_row2[base_k + 2]);
+                    float w23 = __bfloat162float(B_row2[base_k + 3]);
+                    acc2 += a0 * w20 + a1 * w21 + a2 * w22 + a3 * w23;
+                }
+            }
+            for (unsigned int k = K4 * 4u + lane; k < K; k += threads_per_out) {
+                float av = __bfloat162float(A[k]);
+                acc1 += av * __bfloat162float(B_row1[k]);
+                if (have_n2) {
+                    acc2 += av * __bfloat162float(B_row2[k]);
+                }
+            }
+        } else {
+            for (unsigned int k = lane; k < K; k += threads_per_out) {
+                float av = __bfloat162float(A[k]);
+                acc1 += av * __bfloat162float(B_row1[k]);
+                if (have_n2) {
+                    acc2 += av * __bfloat162float(B_row2[k]);
+                }
             }
         }
     }

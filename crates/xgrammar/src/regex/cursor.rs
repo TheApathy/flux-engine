@@ -4,7 +4,7 @@
 // `converter.rs` to keep each file under the 250-line cap.
 
 use super::RegexError;
-use crate::support::encoding::{TCodepoint, char_to_utf8};
+use crate::support::encoding::TCodepoint;
 /// A cursor over the regex codepoint stream.
 ///
 /// The C++ converter decodes the regex into a `std::vector<TCodepoint>`
@@ -13,6 +13,10 @@ use crate::support::encoding::{TCodepoint, char_to_utf8};
 /// index — `end` points at the terminator slot, so `pos == end` means
 /// "at the null terminator", matching `current_ == end_`.
 pub struct Cursor {
+    /// Original UTF-8 regex source, sliced in O(1) via `byte_offsets`.
+    raw: String,
+    /// UTF-8 byte offset of each codepoint in `raw`, terminated by `raw.len()`.
+    byte_offsets: Vec<usize>,
     /// Decoded codepoints (no trailing terminator).
     pub(super) codepoints: Vec<TCodepoint>,
     /// Current read position.
@@ -24,8 +28,16 @@ pub struct Cursor {
 impl Cursor {
     /// Decode `regex` into codepoints (preserving embedded NUL characters).
     pub(super) fn new(regex: &str) -> Result<Self, RegexError> {
-        let codepoints: Vec<TCodepoint> = regex.chars().map(|c| c as TCodepoint).collect();
+        let mut byte_offsets = Vec::with_capacity(regex.len() + 1);
+        let mut codepoints = Vec::with_capacity(regex.len());
+        for (idx, c) in regex.char_indices() {
+            byte_offsets.push(idx);
+            codepoints.push(c as TCodepoint);
+        }
+        byte_offsets.push(regex.len());
         Ok(Cursor {
+            raw: regex.to_string(),
+            byte_offsets,
             codepoints,
             pos: 0,
             warnings: Vec::new(),
@@ -64,15 +76,16 @@ impl Cursor {
         self.pos += 1;
     }
 
-    /// The remaining input from `current_`, re-encoded as UTF-8 bytes.
+    /// The remaining input from `current_` as a UTF-8 byte slice in O(1).
     /// Escape handlers use this to call the byte-oriented
     /// `parse_next_escaped`.
-    pub(super) fn rest_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        for &cp in &self.codepoints[self.pos..] {
-            out.extend_from_slice(&char_to_utf8(cp));
-        }
-        out
+    pub(super) fn rest_bytes(&self) -> &[u8] {
+        let start = self
+            .byte_offsets
+            .get(self.pos)
+            .copied()
+            .unwrap_or(self.raw.len());
+        &self.raw.as_bytes()[start..]
     }
 
     /// Advance past `n` *bytes* of escape input. Because every escape

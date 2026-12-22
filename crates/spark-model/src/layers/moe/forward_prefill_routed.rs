@@ -355,13 +355,18 @@ impl MoeLayer {
         // 6. Activation+mul for routed experts + grouped down GEMM (K64 pipelined).
         let expert_down_out = ctx.buffers.expert_down_out();
         if max_m_tiles > 0 {
+            let silu_elems = total_expanded.checked_mul(inter).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "NVFP4 MoE silu_mul element count overflow ({total_expanded} * {inter})"
+                )
+            })?;
             ops::silu_mul(
                 ctx.gpu,
                 self.moe_act_mul,
                 expert_gate_out,
                 expert_up_out,
                 expert_gate_out,
-                total_expanded * inter,
+                silu_elems,
                 stream,
             )?;
             if self.nvfp4_moe_worklist {

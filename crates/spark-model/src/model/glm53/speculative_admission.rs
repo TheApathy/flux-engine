@@ -144,7 +144,7 @@ pub(crate) const GLM53_SPECULATIVE_EVIDENCE: Glm53SpeculativeEvidence = Glm53Spe
     control_extra_row_fails_identity: false,
     kernel_harness_bit_identical: false,
     chunked_prefill_covered: false,
-    spec_source_fnv1a64: "5bd5ed86a5397feb",
+    spec_source_fnv1a64: "1f73f6364bd4d28a",
 };
 
 /// The speculation gate controls (`bench/glm53-spec`) that deliberately break

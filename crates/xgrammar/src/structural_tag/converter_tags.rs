@@ -13,6 +13,7 @@
 use super::converter::StructuralTagConverter;
 use super::error::{StructuralTagError, StructuralTagResult};
 use super::format::TagFormat;
+use crate::grammar::functor::validate_tag_dispatch_spec;
 
 impl StructuralTagConverter {
     /// Build an expr that matches any one of `ends` (`begin`-relative
@@ -167,23 +168,25 @@ impl StructuralTagConverter {
             .cloned()
             .collect();
         let loop_after = !stop_after_first;
-        let mut rule_expr = if non_empty_ends.is_empty() {
-            self.builder.add_tag_dispatch(&super::tag_dispatch_spec(
+        let spec = if non_empty_ends.is_empty() {
+            super::tag_dispatch_spec(
                 tag_rule_pairs,
                 true,
                 Vec::new(),
                 loop_after,
                 excludes.to_vec(),
-            ))
+            )
         } else {
-            self.builder.add_tag_dispatch(&super::tag_dispatch_spec(
+            super::tag_dispatch_spec(
                 tag_rule_pairs,
                 false,
                 non_empty_ends,
                 loop_after,
                 excludes.to_vec(),
-            ))
+            )
         };
+        validate_tag_dispatch_spec(&spec).map_err(StructuralTagError::invalid)?;
+        let mut rule_expr = self.builder.add_tag_dispatch(&spec);
 
         if at_least_one {
             let first_choices =

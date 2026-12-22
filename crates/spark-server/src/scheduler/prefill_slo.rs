@@ -136,7 +136,7 @@ fn smallest_chunk(inp: &DecideInputs, limit: usize) -> usize {
         .last()
         .unwrap_or_else(|| {
             let r = inp.widths.smallest().min(limit);
-            (r / align * align).max(align)
+            if r < align { r } else { (r / align) * align }
         });
     rows.min(c.remaining)
 }

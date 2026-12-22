@@ -395,3 +395,57 @@ fn test_newly_adopted_physical_blocks_tracks_exact_cache_ownership() {
     tree.insert(&p2, &[10, 11, 12], &[], 16, 32);
     assert_eq!(tree.take_newly_adopted_physical_blocks(), vec![12]);
 }
+
+#[test]
+fn idle_block_replacement_with_same_disk_id_does_not_double_acquire() {
+    let tree = RadixTree::new();
+    let tokens: Vec<u32> = (0..16).collect();
+
+    // First insert owns phys=10, disk=77; acquires disk 77 once.
+    let acq1 = tree.insert(&tokens, &[10], &[77], 16, 0);
+    assert_eq!(acq1, vec![77]);
+    tree.release(&tokens, 16); // node is now idle (ref_count == 1)
+
+    // Re-inserting over the idle node with a new physical block 20 and the SAME
+    // disk_block_id 77 must NOT report disk 77 as newly acquired again.
+    let acq2 = tree.insert(&tokens, &[20], &[77], 16, 0);
+    assert!(
+        acq2.is_empty(),
+        "same disk_block_id on idle physical replacement must not double-acquire: {acq2:?}"
+    );
+    tree.release(&tokens, 16);
+
+    // Replacing with a DIFFERENT disk_block_id 88 acquires 88 and orphans 77.
+    let acq3 = tree.insert(&tokens, &[30], &[88], 16, 0);
+    assert_eq!(acq3, vec![88]);
+    tree.release(&tokens, 16);
+
+    let evicted = tree.evict(4);
+    assert!(evicted.disk_block_ids.contains(&77));
+    assert!(evicted.disk_block_ids.contains(&88));
+    assert_eq!(
+        evicted
+            .disk_block_ids
+            .iter()
+            .filter(|&&id| id == 77)
+            .count(),
+        1,
+        "disk 77 must be released exactly once"
+    );
+}
+
+#[test]
+fn insert_with_short_disk_block_ids_falls_back_to_sentinel_without_panicking() {
+    let tree = RadixTree::new();
+    let tokens: Vec<u32> = (0..32).collect();
+
+    // 2 full blocks, but disk_block_ids has only 1 entry: block 1 must fall back
+    // to the u32::MAX sentinel rather than indexing out of bounds.
+    let acquired = tree.insert(&tokens, &[10, 11], &[55], 16, 0);
+    assert_eq!(acquired, vec![55]);
+    tree.release(&tokens, 16);
+
+    let evicted = tree.evict(2);
+    assert_eq!(evicted.physical.len(), 2);
+    assert_eq!(evicted.disk_block_ids, vec![55]);
+}

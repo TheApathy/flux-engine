@@ -77,13 +77,16 @@ impl RuleInliner {
     fn check_can_inline(&self, rule_id: i32) -> bool {
         let base = &self.state_ref().base;
         let rule = base.rule(rule_id);
+        if rule.lookahead_assertion_id != -1 {
+            return false;
+        }
         let body = base.expr(rule.body_expr_id);
         if body.kind != GrammarExprType::Choices || body.is_empty() {
             return false;
         }
         for &cid in body.data {
             let choice = base.expr(cid);
-            if choice.kind == GrammarExprType::EmptyStr {
+            if choice.kind == GrammarExprType::EmptyStr || choice.data.is_empty() {
                 return false;
             }
             assert_eq!(choice.kind, GrammarExprType::Sequence);
@@ -116,6 +119,11 @@ impl GrammarMutator for RuleInliner {
                 continue;
             }
             assert_eq!(choice.kind, GrammarExprType::Sequence);
+            if choice.data.is_empty() {
+                let empty = self.state().builder.add_empty_str();
+                new_choice_ids.push(empty);
+                continue;
+            }
             let first = self.state().base.owned_expr(choice.data[0]);
             if first.kind != GrammarExprType::RuleRef {
                 new_choice_ids.push(self.visit_expr(&choice));
@@ -231,7 +239,7 @@ impl GrammarMutator for DeadCodeEliminator {
 }
 #[path = "optimizer_pipeline.rs"]
 mod optimizer_pipeline;
-pub use optimizer_pipeline::{GrammarOptimizer, RepetitionNormalizer};
+pub use optimizer_pipeline::{GrammarOptimizer, OptimizeError, RepetitionNormalizer};
 
 #[cfg(test)]
 #[path = "optimizer_tests.rs"]

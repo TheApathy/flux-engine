@@ -147,11 +147,14 @@ pub fn keep_limit() -> usize {
 /// index so a crash mid-write leaves the previous timestamp intact rather
 /// than a truncated one that would parse as a much older time.
 pub fn touch_last_used(dir: &Path, now: u64) {
-    let tmp = dir.join("last_used.tmp");
+    let tmp = super::unique_tmp_path(dir, "last_used");
     let final_path = dir.join("last_used");
-    if fs::write(&tmp, now.to_string().as_bytes()).is_ok()
-        && let Err(e) = fs::rename(&tmp, &final_path)
-    {
+    if let Err(e) = fs::write(&tmp, now.to_string().as_bytes()) {
+        tracing::debug!("weight cache: could not write last_used temp ({e})");
+        let _ = fs::remove_file(&tmp);
+        return;
+    }
+    if let Err(e) = fs::rename(&tmp, &final_path) {
         tracing::debug!("weight cache: could not update last_used ({e})");
         let _ = fs::remove_file(&tmp);
     }
@@ -210,10 +213,13 @@ pub fn scan_root(root: &Path) -> Vec<DirInfo> {
     };
     let mut out = Vec::new();
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() {
             continue;
         }
+        let path = entry.path();
         let Some(fingerprint) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
@@ -816,5 +822,27 @@ mod tests {
             4,
             "keep whitespace is trimmed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_root_ignores_symlinked_directories() {
+        let root = tempdir("symlink-root");
+        let outside = tempdir("symlink-outside");
+        fs::write(outside.join("precious.bin"), vec![1u8; 64]).unwrap();
+
+        std::os::unix::fs::symlink(&outside, root.join("sneaky-link")).unwrap();
+        let found = scan_root(&root);
+        assert!(
+            found.is_empty(),
+            "symlinks under cache root must not be scanned as cache directories"
+        );
+        let far_future = unix_now() + 2 * HOUR;
+        let report = run(&root, "active", 0, 0, far_future, true).unwrap();
+        assert_eq!(report.evicted, 0);
+        assert!(outside.join("precious.bin").exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
     }
 }

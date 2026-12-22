@@ -2,8 +2,8 @@
 
 //! K=4 graphed verify path (split from verify_c.rs).
 //!
-//! Same `unsafe { from_raw_parts(...) }` pattern as verify_c.rs;
-//! see that file's module docs for the full safety contract.
+//! Uses [`super::pod_slice_bytes`] for POD metadata byte views;
+//! see `verify_c.rs` for the grouped pageable-copy lifetime contract.
 
 #![allow(unused_imports, dead_code, clippy::too_many_arguments)]
 
@@ -59,6 +59,11 @@ impl TransformerModel {
             2usize
         };
         let k = 4usize;
+        anyhow::ensure!(
+            positions.len() == k,
+            "verify_c2: verify_tail returned {} positions, expected {k}",
+            positions.len()
+        );
 
         // F62 (2026-04-27): SpecMamba dual-buffer pre-verify copy.
         self.pre_verify_copy_async(seq)?;
@@ -97,14 +102,7 @@ impl TransformerModel {
             .offset(crate::layer::STEP_META_SCRATCH_OFFSET);
         let max_blocks = self.max_blocks_per_seq;
 
-        // SAFETY: `positions` is an initialized `[u32; 4]` (16 bytes, POD); `u8`
-        // has alignment 1 and borrows immutably across `copy_h2d_group_fast`.
-        let pos_bytes = unsafe {
-            std::slice::from_raw_parts(
-                positions.as_ptr() as *const u8,
-                std::mem::size_of_val(&positions),
-            )
-        };
+        let pos_bytes = super::pod_slice_bytes(&positions[..k]);
         let mut slots = [0i64; 4];
         for t in 0..k {
             let pos = seq.seq_len + t;
@@ -113,25 +111,14 @@ impl TransformerModel {
             let physical_block = seq.physical_block_for(block_idx).unwrap_or(0);
             slots[t] = (physical_block as i64) * (bs as i64) + (block_offset as i64);
         }
-        // SAFETY: `slots` is an initialized `[i64; 4]` (32 bytes, POD); `u8`
-        // has alignment 1 and borrows immutably across `copy_h2d_group_fast`.
-        let slot_bytes = unsafe {
-            std::slice::from_raw_parts(slots.as_ptr() as *const u8, std::mem::size_of_val(&slots))
-        };
+        let slot_bytes = super::pod_slice_bytes(&slots[..]);
         let seq_lens = [
             (seq.seq_len + 1) as i32,
             (seq.seq_len + 2) as i32,
             (seq.seq_len + 3) as i32,
             (seq.seq_len + 4) as i32,
         ];
-        // SAFETY: `seq_lens` is an initialized `[i32; 4]` (16 bytes, POD); `u8`
-        // has alignment 1 and borrows immutably across `copy_h2d_group_fast`.
-        let sl_bytes = unsafe {
-            std::slice::from_raw_parts(
-                seq_lens.as_ptr() as *const u8,
-                std::mem::size_of_val(&seq_lens),
-            )
-        };
+        let sl_bytes = super::pod_slice_bytes(&seq_lens[..]);
         let mb = max_blocks as usize;
         let needed = k * mb;
         let mut bt_buf_vec;
@@ -147,11 +134,7 @@ impl TransformerModel {
                 bt_buf[row * mb + j] = block as i32;
             }
         }
-        // SAFETY: `bt_buf` is a valid initialized `&mut [i32]` of length `needed`;
-        // `u8` has alignment 1 and `size_of_val` matches its exact byte length.
-        let bt_bytes = unsafe {
-            std::slice::from_raw_parts(bt_buf.as_ptr() as *const u8, std::mem::size_of_val(bt_buf))
-        };
+        let bt_bytes = super::pod_slice_bytes(&bt_buf[..]);
         let copies = [
             HostToDeviceCopy::new(pos_bytes, meta_base),
             HostToDeviceCopy::new(slot_bytes, meta_base.offset(256)),

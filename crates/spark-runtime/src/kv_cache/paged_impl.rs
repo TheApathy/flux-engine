@@ -330,8 +330,16 @@ impl PagedKvCache {
         gpu: &dyn crate::gpu::GpuBackend,
         stream: u64,
     ) -> anyhow::Result<()> {
+        let block = block_idx as usize;
+        anyhow::ensure!(
+            block < self.num_blocks,
+            "zero_block: block {block_idx} out of range (num_blocks {})",
+            self.num_blocks
+        );
         for layer in &self.layers {
-            let k_offset = block_idx as usize * layer.k_block_stride;
+            let k_offset = block
+                .checked_mul(layer.k_block_stride)
+                .ok_or_else(|| anyhow::anyhow!("zero_block: K block offset overflow"))?;
             gpu.memset_async(
                 layer.k_pool.offset(k_offset),
                 0,
@@ -339,7 +347,9 @@ impl PagedKvCache {
                 stream,
             )?;
             if layer.v_pool != layer.k_pool {
-                let v_offset = block_idx as usize * layer.v_block_stride;
+                let v_offset = block
+                    .checked_mul(layer.v_block_stride)
+                    .ok_or_else(|| anyhow::anyhow!("zero_block: V block offset overflow"))?;
                 gpu.memset_async(
                     layer.v_pool.offset(v_offset),
                     0,
@@ -879,5 +889,26 @@ mod layer2_audit_tests {
                 "Turbo3 block_bytes mismatch for elems={elems}"
             );
         }
+    }
+
+    #[test]
+    fn zero_block_rejects_out_of_range_block_indices() {
+        let cfg = KvCacheConfig {
+            block_size: 16,
+            num_kv_heads: 2,
+            head_dim: 64,
+            num_layers: 2,
+            dtype: KvCacheDtype::Bf16,
+            layer_dtypes: vec![],
+            layer_dims: vec![],
+            cache_blocks_per_seq: None,
+            subspace_rank: 0,
+        };
+        let gpu = crate::gpu::mock::MockGpuBackend::new();
+        let cache = PagedKvCache::new(cfg, 4, &gpu).unwrap();
+        assert!(cache.zero_block(0, &gpu, 0).is_ok());
+        assert!(cache.zero_block(3, &gpu, 0).is_ok());
+        assert!(cache.zero_block(4, &gpu, 0).is_err());
+        assert!(cache.zero_block(u32::MAX, &gpu, 0).is_err());
     }
 }

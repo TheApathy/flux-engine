@@ -120,6 +120,9 @@ impl GrammarState {
 
     /// Check if a specific token is allowed by the current bitmask.
     pub fn is_token_allowed(&self, token_id: u32) -> bool {
+        if (token_id as usize) >= self.vocab_size {
+            return false;
+        }
         let word = (token_id / 32) as usize;
         let bit = token_id % 32;
         if word >= self.bitmask_data.len() {
@@ -272,3 +275,26 @@ impl GrammarState {
 // now handled at the streaming-sanitizer + parser layer (envelope_open
 // markers in `LeakMarkers`, plus `<minimax:_call>` → `<tool_call>`
 // normalisation in `parse_tool_calls`).
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::grammar::GrammarEngine;
+
+    #[test]
+    fn is_token_allowed_rejects_out_of_vocab_padding_bits_before_fill() {
+        let vocab: Vec<String> = (0..100).map(|i| format!("t{i}")).collect();
+        let mut engine = GrammarEngine::new(&vocab, &[0]).expect("engine");
+        let compiled = engine
+            .compile_json_schema(r#"{"type":"object"}"#)
+            .expect("compile schema");
+        let state = GrammarState::new(&compiled, vocab.len()).expect("state");
+        assert!(state.is_token_allowed(0));
+        assert!(state.is_token_allowed(99));
+        // 100..128 sit in padding bits of the 4th 32-bit word (`bitmask_data` starts all-1s).
+        assert!(!state.is_token_allowed(100));
+        assert!(!state.is_token_allowed(105));
+        assert!(!state.is_token_allowed(127));
+        assert!(!state.is_token_allowed(u32::MAX));
+    }
+}

@@ -1702,3 +1702,65 @@ impl Model for TransformerModel {
         self.stream_wait_event_dispatch(stream, event)
     }
 }
+
+mod sealed_pod {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for i8 {}
+    impl Sealed for u16 {}
+    impl Sealed for i16 {}
+    impl Sealed for u32 {}
+    impl Sealed for i32 {}
+    impl Sealed for u64 {}
+    impl Sealed for i64 {}
+    impl Sealed for usize {}
+    impl Sealed for isize {}
+    impl Sealed for f32 {}
+    impl Sealed for f64 {}
+}
+
+/// Sealed marker for primitive POD scalars with no padding bytes and all bit
+/// patterns valid.
+pub(crate) trait PodScalar: Copy + sealed_pod::Sealed {}
+
+impl<T: Copy + sealed_pod::Sealed> PodScalar for T {}
+
+/// Reinterpret a slice of initialized primitive POD scalars as its exact
+/// native-endian byte slice.
+///
+/// Accepting `&[T]` rather than `&impl AsRef<[T]>` ensures passing `&Vec<T>`
+/// fails to compile instead of measuring `size_of::<Vec<T>>()`.
+#[inline]
+pub(crate) fn pod_slice_bytes<T: PodScalar>(s: &[T]) -> &[u8] {
+    // SAFETY: `T: PodScalar` is sealed to primitive numeric types with no
+    // uninitialized padding bytes. `s.as_ptr()` is valid and aligned for `u8`
+    // (alignment 1) for `std::mem::size_of_val(s)` contiguous initialized
+    // bytes, including when `s` is empty.
+    unsafe { std::slice::from_raw_parts(s.as_ptr().cast::<u8>(), std::mem::size_of_val(s)) }
+}
+
+#[cfg(test)]
+mod pod_slice_bytes_tests {
+    use super::pod_slice_bytes;
+
+    #[test]
+    fn pod_slice_bytes_uses_slice_len_not_vec_header_size() {
+        let pos_k3 = [10u32, 11, 12];
+        let bytes_k3 = pod_slice_bytes(&pos_k3[..3]);
+        assert_eq!(bytes_k3.len(), 12);
+        assert_eq!(&bytes_k3[0..4], &10u32.to_ne_bytes());
+        assert_eq!(&bytes_k3[4..8], &11u32.to_ne_bytes());
+        assert_eq!(&bytes_k3[8..12], &12u32.to_ne_bytes());
+
+        let pos_k4 = [20u32, 21, 22, 23];
+        let bytes_k4 = pod_slice_bytes(&pos_k4[..4]);
+        assert_eq!(bytes_k4.len(), 16);
+        assert_eq!(&bytes_k4[12..16], &23u32.to_ne_bytes());
+
+        let empty: &[u32] = &[];
+        assert!(pod_slice_bytes(empty).is_empty());
+
+        let slots = [1i64, -2, 3];
+        assert_eq!(pod_slice_bytes(&slots[..]).len(), 24);
+    }
+}

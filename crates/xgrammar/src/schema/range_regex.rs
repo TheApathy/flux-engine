@@ -53,6 +53,11 @@ fn generate_number_patterns(lower: u64, upper: u64) -> Vec<String> {
 fn push_fixed_len_range(patterns: &mut Vec<String>, start: u64, end: u64) {
     let start_str = start.to_string();
     let end_str = end.to_string();
+    push_fixed_len_range_str(patterns, &start_str, &end_str);
+}
+
+/// String-based fixed-length decimal range helper supporting arbitrary digit widths.
+fn push_fixed_len_range_str(patterns: &mut Vec<String>, start_str: &str, end_str: &str) {
     let sb: Vec<char> = start_str.chars().collect();
     let eb: Vec<char> = end_str.chars().collect();
     let len = sb.len();
@@ -63,7 +68,7 @@ fn push_fixed_len_range(patterns: &mut Vec<String>, start: u64, end: u64) {
         common_len += 1;
     }
     if common_len == len {
-        patterns.push(start_str);
+        patterns.push(start_str.to_string());
         return;
     }
 
@@ -85,7 +90,7 @@ fn push_fixed_len_range(patterns: &mut Vec<String>, start: u64, end: u64) {
 
     // Lower boundary tail when `s[1..]` is not all zeros.
     if !s_tail_all_zeros {
-        patterns.push(start_str);
+        patterns.push(start_str.to_string());
         for (i, &sc) in s.iter().enumerate().skip(1) {
             if sc < '9' {
                 let pref: String = s[..i].iter().collect();
@@ -126,7 +131,7 @@ fn push_fixed_len_range(patterns: &mut Vec<String>, start: u64, end: u64) {
                 ));
             }
         }
-        patterns.push(end_str);
+        patterns.push(end_str.to_string());
     }
 }
 
@@ -158,22 +163,46 @@ pub(super) fn generate_sub_range_regex(lower: u64, upper: u64) -> String {
     format!("({})", patterns.join("|"))
 }
 
+/// Generate the parenthesized alternation for the positive decimal string
+/// range `[lower, upper]` (`1 <= lower <= upper`, canonical non-empty digit strings).
+pub(super) fn generate_sub_range_regex_str(lower: &str, upper: &str) -> String {
+    let lower_len = lower.len();
+    let upper_len = upper.len();
+    let mut patterns = Vec::new();
+    for len in lower_len..=upper_len {
+        let start_owned: String;
+        let end_owned: String;
+        let start = if len == lower_len {
+            lower
+        } else {
+            start_owned = format!("1{}", "0".repeat(len - 1));
+            &start_owned
+        };
+        let end = if len == upper_len {
+            upper
+        } else {
+            end_owned = "9".repeat(len);
+            &end_owned
+        };
+        push_fixed_len_range_str(&mut patterns, start, end);
+    }
+    format!("({})", patterns.join("|"))
+}
+
 /// Generate an unanchored regex fragment matching all positive integers
-/// `>= lower` (`lower >= 1`). Used by `float_regex`.
-pub(super) fn generate_pos_ge_regex(lower: u64) -> String {
-    debug_assert!(lower >= 1);
-    if lower == 1 {
+/// `>= lower` (`lower >= "1"`, canonical non-empty digit string). Used by `float_regex`.
+pub(super) fn generate_pos_ge_regex_str(lower: &str) -> String {
+    if lower == "1" {
         return "[1-9]\\d*".to_string();
     }
-    let start_str = lower.to_string();
-    let sb: Vec<char> = start_str.chars().collect();
+    let sb: Vec<char> = lower.chars().collect();
     let len = sb.len() as i32;
     let mut parts = Vec::new();
     if len == 1 {
         parts.push(make_pattern_for_digit_range(sb[0], '9', 0));
         parts.push("[1-9]\\d+".to_string());
     } else {
-        parts.push(start_str);
+        parts.push(lower.to_string());
         push_mag_above(&mut parts, "", &sb, len);
         parts.push(format!("[1-9]\\d{{{len},}}"));
     }

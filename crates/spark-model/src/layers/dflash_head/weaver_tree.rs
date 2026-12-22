@@ -844,7 +844,10 @@ impl WeaverTreeBuilder {
             for read in 0..proposals.len() {
                 let p = proposals[read];
                 let d = p.depth as usize;
-                if best_key_at_depth[d] - p.key_score <= prune_thresh[d - 1] {
+                let gap = best_key_at_depth[d] - p.key_score;
+                if (gap.is_finite() && gap <= prune_thresh[d - 1])
+                    || p.key_score == best_key_at_depth[d]
+                {
                     proposals[write] = p;
                     write += 1;
                 }
@@ -1247,7 +1250,9 @@ fn gumbel_hash_bits(seed: u64, c_hash: u64) -> u64 {
 #[inline(always)]
 fn gumbel_from_bits(bits: u64) -> f32 {
     const INV_2P53: f64 = 1.0 / ((1u64 << 53) as f64);
-    let u = ((bits >> 11) as f64 + 0.5) * INV_2P53;
+    // Clamp strictly inside (0, 1) so RNE on `(2^53 - 1) + 0.5` never produces
+    // `u == 1.0` -> `gumbel == +Inf` -> `(+Inf) - (+Inf) = NaN` in pruning.
+    let u = (((bits >> 11) as f64 + 0.5) * INV_2P53).clamp(f64::MIN_POSITIVE, 1.0 - f64::EPSILON);
     let neg_ln_u = -fast_ln_tab128(u);
     if neg_ln_u <= 0.0 {
         return (-(-u.ln()).ln()) as f32;
@@ -2311,5 +2316,16 @@ mod tests {
         // Standard Gumbel mean is the Euler–Mascheroni constant.
         assert!((mean - 0.577_215_7).abs() < 0.03, "mean {mean}");
         assert!(samples.iter().all(|s| s.is_finite()));
+        // Witness R8 / W_WEAVER_INF: extreme upper hash bits must stay strictly finite.
+        for extreme_bits in [
+            0xFFFF_FFFF_FFFF_F800_u64,
+            0xFFFF_FFFF_FFFF_FFFF_u64,
+            0x0000_0000_0000_0000_u64,
+        ] {
+            let g = gumbel_from_bits(extreme_bits);
+            assert!(g.is_finite(), "gumbel_from_bits({extreme_bits:#x}) = {g}");
+        }
+        assert!(gumbel_noise(0x110a_be98_4702_254a, 0, 10).is_finite());
+        assert!(gumbel_noise(0xf28b_6edf_1063_4010, 0, 0).is_finite());
     }
 }

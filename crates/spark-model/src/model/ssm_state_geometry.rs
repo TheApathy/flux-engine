@@ -7,7 +7,7 @@ use atlas_core::config::ModelConfig;
 
 use super::{checked_add, checked_mul};
 
-pub(super) fn checked_ssm_state_bytes(config: &ModelConfig) -> Result<(usize, usize)> {
+pub(crate) fn checked_ssm_state_bytes(config: &ModelConfig) -> Result<(usize, usize)> {
     if config.mamba_num_heads > 0 && config.mamba_head_dim > 0 {
         let inner = checked_mul(
             config.mamba_num_heads,

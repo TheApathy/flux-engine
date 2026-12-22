@@ -32,7 +32,7 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
     let wq_a_nvfp4 = if ctx.disable_nvfp4_mla {
         None
     } else {
-        Some(quantize_to_nvfp4(
+        let q = quantize_to_nvfp4(
             &wq_a_dense,
             q_lora,
             h,
@@ -40,7 +40,10 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             ctx.absmax_k,
             ctx.quantize_k,
             ctx.stream,
-        )?)
+        )?;
+        ctx.allocs.adopt(q.weight);
+        ctx.allocs.adopt(q.weight_scale);
+        Some(q)
     };
     let wq_b_key = format!("{ap}.wq_b.weight");
     let mut wq_b = dense(ctx.store, &wq_b_key)?;
@@ -62,6 +65,7 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             gpu,
         )?;
         if sharded != wq_b.weight {
+            ctx.allocs.adopt(sharded);
             ctx.store
                 .release_consumed_alias(&wq_b_key, wq_b.weight, WeightDtype::BF16, gpu)?;
         }
@@ -70,7 +74,7 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
     let wq_b_nvfp4 = if ctx.disable_nvfp4_mla {
         None
     } else {
-        Some(quantize_to_nvfp4(
+        let q = quantize_to_nvfp4(
             &wq_b,
             n_heads * hd,
             q_lora,
@@ -78,7 +82,10 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             ctx.absmax_k,
             ctx.quantize_k,
             ctx.stream,
-        )?)
+        )?;
+        ctx.allocs.adopt(q.weight);
+        ctx.allocs.adopt(q.weight_scale);
+        Some(q)
     };
     let q_a_norm = dense(ctx.store, &format!("{ap}.q_a_norm.weight"))?;
 
@@ -88,7 +95,7 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
     let wkv_a_nvfp4 = if ctx.disable_nvfp4_mla {
         None
     } else {
-        Some(quantize_to_nvfp4(
+        let q = quantize_to_nvfp4(
             &wkv_a_dense,
             kv_lora + rope,
             h,
@@ -96,7 +103,10 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             ctx.absmax_k,
             ctx.quantize_k,
             ctx.stream,
-        )?)
+        )?;
+        ctx.allocs.adopt(q.weight);
+        ctx.allocs.adopt(q.weight_scale);
+        Some(q)
     };
     let wkv_a_rope_dense = DenseWeight {
         weight: wkv_a_dense.weight.offset(kv_lora * h * bf16),
@@ -115,6 +125,7 @@ pub(super) fn load_lora_qkv(ctx: &mut MistralLayerCtx<'_>) -> Result<()> {
             gpu,
         )?;
         if sharded != wkv_b.weight {
+            ctx.allocs.adopt(sharded);
             ctx.store
                 .release_consumed_alias(&wkv_b_key, wkv_b.weight, WeightDtype::BF16, gpu)?;
         }

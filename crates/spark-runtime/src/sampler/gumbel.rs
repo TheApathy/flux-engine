@@ -403,6 +403,9 @@ pub fn select_gumbel_shortlist_bf16(
     spec: GumbelDraftSpec,
     abs_pos: u64,
 ) -> Option<(u32, f32)> {
+    if !spec.is_active() {
+        return None;
+    }
     let vocab = logits_bf16.len() / 2;
     if vocab == 0 {
         return None;
@@ -413,8 +416,29 @@ pub fn select_gumbel_shortlist_bf16(
         return None;
     }
     let eff_temp = spec.temperature.max(GUMBEL_MIN_TEMPERATURE);
-    let inv_t = 1.0f32 / eff_temp;
     let mut max_raw = f32::NEG_INFINITY;
+    let mut any_finite = false;
+    let mut any_scaled_overflow = false;
+    for pair in logits_bf16.chunks_exact(2) {
+        let bits = (u32::from(pair[0]) | (u32::from(pair[1]) << 8)) << 16;
+        let raw = f32::from_bits(bits);
+        if !raw.is_finite() {
+            continue;
+        }
+        any_finite = true;
+        if raw > max_raw {
+            max_raw = raw;
+        }
+        if !(raw / eff_temp).is_finite() {
+            any_scaled_overflow = true;
+        }
+    }
+    if !any_finite {
+        return None;
+    }
+    // Compute post-temperature softmax denominator over all finite logits to
+    // match `mtp_gumbel_argmax_bf16` and report true `p_T(chosen_tok)`.
+    let mut sum_exp = 0.0f64;
     let mut candidates: Vec<(u32, f32)> = Vec::with_capacity(vocab);
     for (c, pair) in logits_bf16.chunks_exact(2).enumerate() {
         let bits = (u32::from(pair[0]) | (u32::from(pair[1]) << 8)) << 16;
@@ -422,24 +446,16 @@ pub fn select_gumbel_shortlist_bf16(
         if !raw.is_finite() {
             continue;
         }
-        if raw > max_raw {
-            max_raw = raw;
-        }
+        let shifted = (raw - max_raw) / eff_temp;
+        sum_exp += f64::from(shifted.exp());
         let global_id = shortlist_ids.map_or(c as u32, |ids| ids[c]);
-        candidates.push((global_id, raw * inv_t));
-    }
-    if candidates.is_empty() {
-        return None;
-    }
-    // Compute post-temperature softmax denominator over all finite logits to
-    // match `mtp_gumbel_argmax_bf16` and report true `p_T(chosen_tok)`.
-    let mut sum_exp = 0.0f64;
-    for pair in logits_bf16.chunks_exact(2) {
-        let bits = (u32::from(pair[0]) | (u32::from(pair[1]) << 8)) << 16;
-        let raw = f32::from_bits(bits);
-        if raw.is_finite() {
-            sum_exp += f64::from(((raw - max_raw) / eff_temp).exp());
-        }
+        let scaled = if any_scaled_overflow {
+            shifted
+        } else {
+            // Exact IEEE division matches CUDA `__fdiv_rn(v, eff_temp)`.
+            raw / eff_temp
+        };
+        candidates.push((global_id, scaled));
     }
 
     order_candidates(&mut candidates, spec.top_k as usize, CandidateOrder::Total);
@@ -448,18 +464,22 @@ pub fn select_gumbel_shortlist_bf16(
         .iter()
         .map(|&(id, scaled)| (id, scaled, (scaled - max_scaled).exp()))
         .collect();
-    if spec.min_p > 0.0 {
+    if spec.min_p.is_finite() && spec.min_p > 0.0 {
         let thresh = spec.min_p * kept[0].2;
         kept.retain(|entry| entry.2 >= thresh);
+        if kept.is_empty() {
+            kept.push((candidates[0].0, candidates[0].1, 1.0));
+        }
     }
-    if spec.top_p < 1.0 && !kept.is_empty() {
-        let sum: f32 = kept.iter().map(|entry| entry.2).sum();
-        if sum > 0.0 {
-            let mut cum = 0.0f32;
+    if spec.top_p.is_finite() && spec.top_p < 1.0 && !kept.is_empty() {
+        let sum: f64 = kept.iter().map(|entry| f64::from(entry.2)).sum();
+        if sum > 0.0 && sum.is_finite() {
+            let target = f64::from(spec.top_p);
+            let mut cum = 0.0f64;
             let mut cutoff = kept.len();
             for (i, entry) in kept.iter().enumerate() {
-                cum += entry.2 / sum;
-                if cum >= spec.top_p {
+                cum += f64::from(entry.2) / sum;
+                if cum >= target {
                     cutoff = i + 1;
                     break;
                 }
@@ -467,12 +487,18 @@ pub fn select_gumbel_shortlist_bf16(
             kept.truncate(cutoff);
         }
     }
-    let mut best_id = candidates[0].0;
-    let mut best_weight = 1.0f32;
-    let mut best_score = f64::NEG_INFINITY;
+    let mut best_id = kept[0].0;
+    let mut best_weight = kept[0].2;
+    let mut best_score = f32::NEG_INFINITY;
+    let mut found = false;
     for &(id, scaled, weight) in &kept {
-        let score = f64::from(scaled) + f64::from(gumbel_f32(spec.seed, abs_pos, id));
-        if score > best_score || (score == best_score && id < best_id) {
+        // Match CUDA `mtp_gumbel_argmax_bf16` f32 score addition.
+        let score = scaled + gumbel_f32(spec.seed, abs_pos, id);
+        if score.is_nan() {
+            continue;
+        }
+        if !found || score > best_score || (score == best_score && id < best_id) {
+            found = true;
             best_score = score;
             best_id = id;
             best_weight = weight;

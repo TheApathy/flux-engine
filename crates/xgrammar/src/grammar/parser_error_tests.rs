@@ -157,3 +157,51 @@ fn err_tag_dispatch_invalid_excludes_reports_excluded_strings() {
         _ => panic!("expected parse error"),
     }
 }
+
+#[test]
+fn err_lookahead_rejects_choices_empty_and_tag_dispatch() {
+    for src in [
+        "root ::= \"a\" (=\"b\" | \"c\")\n",
+        "root ::= \"a\" (=(\"b\" | \"c\"))\n",
+        "root ::= \"a\" (=\"\")\n",
+        "root ::= \"a\" (=\"\" \"\")\n",
+        "root ::= \"a\" (=\"x\"{0})\n",
+        "root ::= \"a\" (=TagDispatch((\"x\", root)))\n",
+    ] {
+        let e = err(src);
+        assert!(
+            matches!(e, ParseError::Parse { .. }),
+            "expected ParseError::Parse for {src:?}, got {e:?}"
+        );
+    }
+}
+
+#[test]
+fn err_tag_dispatch_rejects_prefix_overlapping_triggers_and_excludes() {
+    for src in [
+        "root ::= TagDispatch((\"a\", r), (\"ab\", r))\nr ::= \"x\"\n",
+        "root ::= TagDispatch((\"a\", r), excludes=(\"ab\"))\nr ::= \"x\"\n",
+        "root ::= TagDispatch((\"a\", r), stop_eos=false, stop_str=(\"ab\"))\nr ::= \"x\"\n",
+        "root ::= TagDispatch((\"a\", r), stop_eos=true, excludes=(\"x\", \"xy\"))\nr ::= \"x\"\n",
+    ] {
+        let e = err(src);
+        assert!(
+            matches!(e, ParseError::Parse { .. }),
+            "expected ParseError::Parse for {src:?}, got {e:?}"
+        );
+    }
+}
+
+#[test]
+fn err_macro_deep_tuple_nesting_does_not_stack_overflow() {
+    let deep = format!(
+        "root ::= TagDispatch({}{})\n",
+        "(".repeat(10_000),
+        ")".repeat(10_000)
+    );
+    let e = err(&deep);
+    match e {
+        ParseError::Parse { msg, .. } => assert!(msg.contains("nesting"), "{msg}"),
+        _ => panic!("expected parse error, got {e:?}"),
+    }
+}

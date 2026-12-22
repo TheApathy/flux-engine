@@ -186,12 +186,21 @@ impl Default for D2hOffloadGateConfig {
 }
 
 /// One queued background D2H offload job for an evicted or demoted KV block.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 pub struct D2hOffloadTask {
     pub block_idx: u32,
     pub depth_blocks: usize,
     pub bytes: u64,
     pub priority_score: f64,
+}
+
+impl PartialEq for D2hOffloadTask {
+    fn eq(&self, other: &Self) -> bool {
+        self.block_idx == other.block_idx
+            && self.depth_blocks == other.depth_blocks
+            && self.bytes == other.bytes
+            && self.priority_score.to_bits() == other.priority_score.to_bits()
+    }
 }
 
 impl Eq for D2hOffloadTask {}
@@ -206,6 +215,7 @@ impl Ord for D2hOffloadTask {
             .total_cmp(&other.priority_score)
             .then_with(|| self.depth_blocks.cmp(&other.depth_blocks))
             .then_with(|| other.block_idx.cmp(&self.block_idx))
+            .then_with(|| self.bytes.cmp(&other.bytes))
     }
 }
 
@@ -215,6 +225,7 @@ pub enum EnqueueOutcome {
     Enqueued,
     DroppedQueueFull,
     RejectedOversized,
+    RejectedInvalidPriority,
 }
 
 /// Live telemetry snapshot for [`D2hOffloadGate`].
@@ -251,6 +262,10 @@ impl D2hOffloadGate {
     }
 
     pub fn enqueue(&mut self, task: D2hOffloadTask) -> EnqueueOutcome {
+        if !task.priority_score.is_finite() {
+            self.metrics.dropped += 1;
+            return EnqueueOutcome::RejectedInvalidPriority;
+        }
         let cap = self
             .config
             .max_inflight_bytes
@@ -272,8 +287,14 @@ impl D2hOffloadGate {
     pub fn dispatch_quantum(&mut self) -> Vec<D2hOffloadTask> {
         let mut out = Vec::new();
         while let Some(&next) = self.queue.peek() {
-            let nq = self.quantum_dispatched_bytes.saturating_add(next.bytes);
-            let ni = self.metrics.inflight_bytes.saturating_add(next.bytes);
+            let Some(nq) = self.quantum_dispatched_bytes.checked_add(next.bytes) else {
+                self.metrics.throttled_quanta += 1;
+                break;
+            };
+            let Some(ni) = self.metrics.inflight_bytes.checked_add(next.bytes) else {
+                self.metrics.throttled_quanta += 1;
+                break;
+            };
             if nq > self.config.quantum_budget_bytes || ni > self.config.max_inflight_bytes {
                 self.metrics.throttled_quanta += 1;
                 break;

@@ -1,4 +1,21 @@
 {#- Upstream chat template format: NVIDIA Nemotron-H (https://huggingface.co/nvidia) — subject to NVIDIA Open Model License; see THIRD_PARTY_NOTICES.md -#}
+{% macro extract_text(content) %}
+    {%- if content is string -%}
+        {{- content -}}
+    {%- elif content is none or content is undefined -%}
+        {{- '' -}}
+    {%- elif content is iterable and content is not mapping -%}
+        {%- for item in content -%}
+            {%- if item is mapping and item.type == 'text' -%}
+                {{- item.text | default('', true) -}}
+            {%- elif item is string -%}
+                {{- item -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- else -%}
+        {{- content | string -}}
+    {%- endif -%}
+{% endmacro %}
 {% macro render_extra_keys(json_dict, handled_keys) %}
     {%- if json_dict is mapping %}
         {%- for json_key in json_dict if json_key not in handled_keys %}
@@ -22,8 +39,8 @@
   {%- endif %}
 {%- endfor %}
 
-{%- if messages[0]["role"] == "system" %}
-    {%- set system_message = messages[0]["content"] %}
+{%- if messages and messages[0]["role"] == "system" %}
+    {%- set system_message = extract_text(messages[0]["content"]) %}
     {%- set loop_messages = messages[1:] %}
 {%- else %}
     {%- set system_message = "" %}
@@ -106,17 +123,13 @@
 {%- for message in loop_messages %}
     {%- if message.role == "assistant" %}
         {# Add reasoning content in to content field for unified processing below. #}
+        {%- set raw_content = extract_text(message.content) %}
         {%- if message.reasoning_content is defined and message.reasoning_content is string and message.reasoning_content | trim | length > 0 %}
-            {%- set content = "<think>\n" ~ message.reasoning_content ~ "\n</think>\n" ~ (message.content | default('', true)) %}
+            {%- set content = "<think>\n" ~ message.reasoning_content ~ "\n</think>\n" ~ raw_content %}
         {%- else %}
-            {%- set content = message.content | default('', true) %}
-            {%- if content is string -%}
-                {# Allow downstream logic to take care of broken thought, only handle coherent reasoning here. #}
-                {%- if '<think>' not in content and '</think>' not in content -%}
-                    {%- set content = "<think></think>" ~ content -%}
-                {%- endif -%}
-            {%- else -%}
-                {%- set content = content -%}
+            {%- set content = raw_content %}
+            {%- if '<think>' not in content and '</think>' not in content -%}
+                {%- set content = "<think></think>" ~ content -%}
             {%- endif -%}
         {%- endif %}
         {%- if message.tool_calls is defined and message.tool_calls is iterable and message.tool_calls | length > 0 %}
@@ -148,7 +161,7 @@
                         {%- set tool_call = tool_call.function %}
                     {%- endif %}
                     {{- '<tool_call>\n<function=' ~ tool_call.name ~ '>\n' -}}
-                        {%- if tool_call.arguments is defined %}
+                        {%- if tool_call.arguments is defined and tool_call.arguments is mapping %}
                             {%- for args_name, args_value in tool_call.arguments|items %}
                                 {{- '<parameter=' ~ args_name ~ '>\n' -}}
                                     {%- set args_value = args_value | tojson | safe if args_value is mapping or (args_value is sequence and args_value is not string) else args_value | string %}
@@ -164,8 +177,10 @@
                 {{- '<|im_start|>assistant\n' ~ (content | default('', true) | string | trim) ~ '<|im_end|>\n' }}
             {%- else %}
                 {%- set c = (content | default('', true) | string) %}
-                {%- if '<think>' in c and '</think>' in c %}
+                {%- if '</think>' in c %}
                     {%- set c = "<think></think>" ~ c.split('</think>')[-1] %}
+                {%- elif '<think>' in c %}
+                    {%- set c = "<think></think>" ~ c.split('<think>')[0] %}
                 {%- endif %}
                 {%- set c = c | trim %}
                 {%- if c | length > 0 %}
@@ -177,7 +192,7 @@
         {%- endif %}
     {%- elif message.role == "user" or message.role == "system" %}
         {{- '<|im_start|>' + message.role + '\n' }}
-        {%- set content = message.content | string %}
+        {%- set content = extract_text(message.content) %}
         {%- if message.role == "user" and loop.index0 == ns.last_user_idx and low_effort %}
             {{- content + '\n\n{reasoning effort: low}' }}
         {%- else %}
@@ -185,11 +200,11 @@
         {%- endif %}
         {{- '<|im_end|>\n' }}
     {%- elif message.role == "tool" %}
-        {%- if loop.previtem and loop.previtem.role != "tool" %}
+        {%- if loop.first or loop.previtem.role != "tool" %}
             {{- '<|im_start|>user\n' }}
         {%- endif %}
         {{- '<tool_response>\n' }}
-        {{- message.content }}
+        {{- extract_text(message.content) }}
         {{- '\n</tool_response>\n' }}
         {%- if not loop.last and loop.nextitem.role != "tool" %}
             {{- '<|im_end|>\n' }}
@@ -197,7 +212,7 @@
             {{- '<|im_end|>\n' }}
         {%- endif %}
     {%- else %}
-        {{- '<|im_start|>' + message.role + '\n' + message.content + '<|im_end|>\n' }}
+        {{- '<|im_start|>' + message.role + '\n' + extract_text(message.content) + '<|im_end|>\n' }}
     {%- endif %}
 {%- endfor %}
 

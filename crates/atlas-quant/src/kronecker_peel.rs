@@ -67,19 +67,45 @@ impl KroneckerPeel {
                 detail: format!("factors must be > 0: ({m1}, {n1}, {m2}, {n2})"),
             });
         }
-        let rows = m1 * m2;
-        let cols = n1 * n2;
-        if w.len() != rows * cols {
+        let rows = m1
+            .checked_mul(m2)
+            .ok_or_else(|| KroneckerError::InvalidShape {
+                context: "KroneckerPeel::decompose",
+                detail: format!("rows overflow {m1}*{m2}"),
+            })?;
+        let cols = n1
+            .checked_mul(n2)
+            .ok_or_else(|| KroneckerError::InvalidShape {
+                context: "KroneckerPeel::decompose",
+                detail: format!("cols overflow {n1}*{n2}"),
+            })?;
+        let expected = rows
+            .checked_mul(cols)
+            .ok_or_else(|| KroneckerError::InvalidShape {
+                context: "KroneckerPeel::decompose",
+                detail: format!("matrix size overflow {rows}*{cols}"),
+            })?;
+        if w.len() != expected {
             return Err(KroneckerError::InvalidShape {
                 context: "KroneckerPeel::decompose",
-                detail: format!("expected {}, got {}", rows * cols, w.len()),
+                detail: format!("expected {expected}, got {}", w.len()),
             });
         }
 
         // Van Loan–Pitsianis rearrangement R(W): [(m1*n1), (m2*n2)]
-        let r_rows = m1 * n1;
-        let r_cols = m2 * n2;
-        let mut rearranged = vec![0.0_f64; r_rows * r_cols];
+        let r_rows = m1
+            .checked_mul(n1)
+            .ok_or_else(|| KroneckerError::InvalidShape {
+                context: "KroneckerPeel::decompose",
+                detail: format!("r_rows overflow {m1}*{n1}"),
+            })?;
+        let r_cols = m2
+            .checked_mul(n2)
+            .ok_or_else(|| KroneckerError::InvalidShape {
+                context: "KroneckerPeel::decompose",
+                detail: format!("r_cols overflow {m2}*{n2}"),
+            })?;
+        let mut rearranged = vec![0.0_f64; expected];
         for i1 in 0..m1 {
             for j1 in 0..n1 {
                 let rr = i1 * n1 + j1;
@@ -135,8 +161,17 @@ impl KroneckerPeel {
     /// # Errors
     /// Returns [`KroneckerError::InvalidShape`] if `x.len() != n1 * n2`.
     pub fn matvec_kron(&self, x: &[f64]) -> Result<Vec<f64>, KroneckerError> {
-        let cols = self.n1 * self.n2;
-        if x.len() != cols {
+        let cols = self
+            .n1
+            .checked_mul(self.n2)
+            .ok_or_else(|| KroneckerError::InvalidShape {
+                context: "matvec_kron",
+                detail: format!("cols overflow {}*{}", self.n1, self.n2),
+            })?;
+        if x.len() != cols
+            || self.m1.checked_mul(self.n1) != Some(self.a.len())
+            || self.m2.checked_mul(self.n2) != Some(self.b.len())
+        {
             return Err(KroneckerError::InvalidShape {
                 context: "matvec_kron",
                 detail: format!("expected {cols}, got {}", x.len()),
@@ -157,11 +192,25 @@ impl KroneckerPeel {
 }
 
 /// Explicit Kronecker product `A ⊗ B` (`[m1 * m2, n1 * n2]`, row-major).
+///
+/// Returns an empty vector if factor dimensions overflow or disagree with `a.len()` / `b.len()`.
 #[must_use]
 pub fn kron_product(a: &[f64], m1: usize, n1: usize, b: &[f64], m2: usize, n2: usize) -> Vec<f64> {
-    let rows = m1 * m2;
-    let cols = n1 * n2;
-    let mut out = vec![0.0_f64; rows * cols];
+    let (Some(a_len), Some(b_len), Some(rows), Some(cols)) = (
+        m1.checked_mul(n1),
+        m2.checked_mul(n2),
+        m1.checked_mul(m2),
+        n1.checked_mul(n2),
+    ) else {
+        return Vec::new();
+    };
+    if a.len() != a_len || b.len() != b_len {
+        return Vec::new();
+    }
+    let Some(total) = rows.checked_mul(cols) else {
+        return Vec::new();
+    };
+    let mut out = vec![0.0_f64; total];
     for i1 in 0..m1 {
         for j1 in 0..n1 {
             let aij = a[i1 * n1 + j1];
@@ -215,5 +264,11 @@ mod tests {
             .map(|(&u, &v)| (u - v).powi(2))
             .sum();
         assert!(diff_sq.sqrt() < 1e-10);
+    }
+
+    #[test]
+    fn regression_kron_product_bounds_and_decompose_overflow() {
+        assert!(kron_product(&[], 2, 2, &[1.0], 1, 1).is_empty());
+        assert!(KroneckerPeel::decompose(&[], usize::MAX / 2 + 1, 1, 2, 1).is_err());
     }
 }

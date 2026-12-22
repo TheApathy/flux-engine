@@ -283,3 +283,88 @@ fn router_wires_triplekv_prefetch_endpoint() {
         "serve_router.rs must register /v1/kv_cache/prefetch"
     );
 }
+
+#[tokio::test]
+async fn prefetch_deduplicates_in_flight_content_and_bounds_pending_tasks() {
+    let dir = tempdir().expect("tempdir");
+    let mut store =
+        PrefixSnapshotStore::open(PrefixSnapshotStoreConfig::new(dir.path())).expect("open store");
+    let payload = PrefixSnapshotPayload {
+        kv_pages: vec![0xAB; 4096],
+        qsa_selectors: Vec::new(),
+        gdn_h_state: vec![0xCD; 512],
+        gdn_conv_state: vec![0xEF; 128],
+        ple_conv_state: Vec::new(),
+        num_kv_layers: 16,
+        num_ssm_layers: 48,
+        num_ple_layers: 0,
+    };
+    let tokens_a: Vec<u32> = (100..132).collect();
+    let tokens_b: Vec<u32> = (200..232).collect();
+    let key_a =
+        PrefixSnapshotKey::from_tokens("qwen3.8-27b", SnapshotKvDtype::Nvfp4, 16, &tokens_a)
+            .expect("key a");
+    let key_b =
+        PrefixSnapshotKey::from_tokens("qwen3.8-27b", SnapshotKvDtype::Nvfp4, 16, &tokens_b)
+            .expect("key b");
+    let _ = store.put(key_a, &payload).expect("put a");
+    let _ = store.put(key_b, &payload).expect("put b");
+
+    // Cap pending tasks to 1 to deterministically verify both dedup and 429 shedding.
+    let prefetcher = Arc::new(KvPrefetcher::with_store_tree_and_pending_limit(
+        Some(store),
+        None,
+        1,
+    ));
+    let host = Arc::new(ModelHost::with_kv_prefetcher(Arc::clone(&prefetcher)));
+
+    let make_req = |tokens: &[u32], delay_secs: f64| {
+        serde_json::from_value(serde_json::json!({
+            "token_ids": tokens,
+            "model_digest": "qwen3.8-27b",
+            "kv_dtype": "nvfp4",
+            "block_size": 16,
+            "ttl_secs": 120,
+            "predicted_tool_remaining_secs": delay_secs,
+        }))
+        .expect("prefetch req")
+    };
+
+    // First delayed request for prefix A occupies the sole pending permit.
+    let (s1, b1) = response_json(
+        kv_cache_prefetch(
+            State(Arc::clone(&host)),
+            Ok(axum::Json(make_req(&tokens_a, 30.0))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s1, StatusCode::ACCEPTED);
+    assert_eq!(b1["status"], "scheduled");
+    assert_eq!(prefetcher.status().scheduled_total, 1);
+
+    // Duplicate request for the same in-flight prefix A coalesces without spawning a 2nd task.
+    let (s_dup, b_dup) = response_json(
+        kv_cache_prefetch(
+            State(Arc::clone(&host)),
+            Ok(axum::Json(make_req(&tokens_a, 30.0))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s_dup, StatusCode::ACCEPTED);
+    assert_eq!(b_dup["status"], "already_scheduled");
+    assert_eq!(prefetcher.status().scheduled_total, 1);
+
+    // Distinct prefix B exceeds pending cap (1) and is rejected with 429 without spawning.
+    let (s_full, _) = response_json(
+        kv_cache_prefetch(
+            State(Arc::clone(&host)),
+            Ok(axum::Json(make_req(&tokens_b, 30.0))),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(s_full, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(prefetcher.status().scheduled_total, 1);
+}

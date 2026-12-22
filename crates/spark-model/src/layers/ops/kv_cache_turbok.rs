@@ -324,6 +324,7 @@ pub fn paged_decode_attn_turbo2(
     kv_indirection: DevicePtr,
     kv_indir_base_ptr: DevicePtr,
     kv_indir_stride: u32,
+    sliding_window: u32,
     stream: u64,
 ) -> Result<()> {
     KernelLaunch::new(gpu, kernel)
@@ -347,5 +348,6 @@ pub fn paged_decode_attn_turbo2(
         .arg_ptr(kv_indirection)
         .arg_ptr(kv_indir_base_ptr)
         .arg_u32(kv_indir_stride)
+        .arg_u32(sliding_window)
         .launch(stream)
 }

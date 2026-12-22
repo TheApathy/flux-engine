@@ -36,7 +36,7 @@ use build_hw::{
 use build_parse::{
     ParsedKernelLanguage, ParsedModuleSignature, ParsedParamKind, parse_cuda_kernel_signatures,
     parse_kernel_signatures_from_file, parse_metal_kernel_signatures,
-    parse_slang_kernel_signatures,
+    parse_slang_kernel_signatures, toml_int_to_u32, toml_int_to_usize,
 };
 use build_target::{
     ComputeTarget, SLANG_SPIRV_FALLBACK_HEADER, SLANG_WGSL_FALLBACK_HEADER, SlangCompilerMode,
@@ -819,4 +819,114 @@ fn slang_target_invokes_slangc_and_surfaces_errors() {
         err.contains("syntax error near foo"),
         "expected stderr detail in error: {err}"
     );
+}
+
+#[test]
+fn parser_handles_multibyte_utf8_in_slang_semantics_and_escaped_literals() {
+    // Multi-byte UTF-8 semantics where byte offset 3 splits a codepoint (e.g. "αβ", "sé")
+    // must not panic in `is_slang_system_semantic`.
+    let slang_src = r#"
+        [shader("compute")]
+        [numthreads(64, 1, 1)]
+        void utf8_semantic_kernel(
+            uint3 gid : SV_DispatchThreadID,
+            uint3 local_id : sv_GroupThreadID,
+            uniform uint greek : αβ,
+            uniform float accented : sé,
+            uniform int emoji : 🦀x,
+            StructuredBuffer<float> buf)
+        {}
+    "#;
+    let sigs = parse_slang_kernel_signatures(slang_src);
+    assert_eq!(sigs.len(), 1, "expected 1 Slang signature, got {sigs:?}");
+    let sig = &sigs[0];
+    assert_eq!(sig.name, "utf8_semantic_kernel");
+    assert_eq!(sig.arity, 4, "SV_* semantics skipped, UTF-8 semantics kept");
+    assert_eq!(
+        sig.params
+            .iter()
+            .map(|p| (p.name.as_str(), p.kind))
+            .collect::<Vec<_>>(),
+        vec![
+            ("greek", ParsedParamKind::ScalarU32),
+            ("accented", ParsedParamKind::ScalarF32),
+            ("emoji", ParsedParamKind::ScalarI32),
+            ("buf", ParsedParamKind::DevicePtr),
+        ]
+    );
+
+    // Backslash-escaped multi-byte UTF-8 inside string/char literals must not land
+    // mid-codepoint in `strip_comments_and_macros`.
+    let cuda_src = "const char* msg = \"\\é \\α \\🦀\";\n\
+                    extern \"C\" __global__ void utf8_escaped_kernel(\n\
+                        const float* __restrict__ x,\n\
+                        unsigned int n)\n\
+                    { (void)x; (void)n; }\n";
+    let cuda_sigs = parse_cuda_kernel_signatures(cuda_src);
+    assert_eq!(
+        cuda_sigs.len(),
+        1,
+        "expected 1 CUDA signature, got {cuda_sigs:?}"
+    );
+    assert_eq!(cuda_sigs[0].name, "utf8_escaped_kernel");
+    assert_eq!(cuda_sigs[0].arity, 2);
+    assert_eq!(cuda_sigs[0].params[0].kind, ParsedParamKind::DevicePtr);
+    assert_eq!(cuda_sigs[0].params[1].kind, ParsedParamKind::ScalarU32);
+}
+
+#[test]
+fn toml_integer_validation_rejects_negative_and_overflowing_values() {
+    assert_eq!(toml_int_to_u32("top_k", 0), Ok(0));
+    assert_eq!(toml_int_to_u32("top_k", 20), Ok(20));
+    assert_eq!(toml_int_to_u32("top_k", i64::from(u32::MAX)), Ok(u32::MAX));
+
+    let neg_u32 = toml_int_to_u32("top_k", -1).expect_err("negative u32 must fail");
+    assert!(neg_u32.contains("top_k"), "missing field name: {neg_u32}");
+    let over_u32 = toml_int_to_u32("mask_token_id", i64::from(u32::MAX) + 1)
+        .expect_err("overflowing u32 must fail");
+    assert!(
+        over_u32.contains("mask_token_id"),
+        "missing field name: {over_u32}"
+    );
+
+    assert_eq!(toml_int_to_usize("hidden_size", 0), Ok(0));
+    assert_eq!(toml_int_to_usize("hidden_size", 4096), Ok(4096));
+    let neg_usize = toml_int_to_usize("hidden_size", -4).expect_err("negative usize must fail");
+    assert!(
+        neg_usize.contains("hidden_size"),
+        "missing field name: {neg_usize}"
+    );
+}
+
+#[test]
+fn gemma4_batch3_moe_matches_common_abi_arity() {
+    let root = kernels_root();
+    let common_sigs = parse_kernel_signatures_from_file(
+        &root.join("gb10/common/moe_shared_expert_fused_batch3.cu"),
+    )
+    .expect("parse common batch3");
+    let gemma_sigs = parse_kernel_signatures_from_file(
+        &root.join("gb10/gemma-4-26b-a4b/nvfp4/moe_shared_expert_fused_batch3.cu"),
+    )
+    .expect("parse gemma4 batch3");
+
+    for (name, expected_arity) in [
+        ("moe_expert_gate_up_shared_batch3", 22usize),
+        ("moe_expert_silu_down_shared_batch3", 17usize),
+        ("moe_weighted_sum_blend_batch3", 9usize),
+    ] {
+        let c = common_sigs
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing {name} in common"));
+        let g = gemma_sigs
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing {name} in gemma-4-26b-a4b"));
+        assert_eq!(c.arity, expected_arity, "common {name}");
+        assert_eq!(g.arity, expected_arity, "gemma4 {name}");
+        let c_kinds: Vec<_> = c.params.iter().map(|p| p.kind).collect();
+        let g_kinds: Vec<_> = g.params.iter().map(|p| p.kind).collect();
+        assert_eq!(c_kinds, g_kinds, "ABI mismatch for {name}");
+    }
 }

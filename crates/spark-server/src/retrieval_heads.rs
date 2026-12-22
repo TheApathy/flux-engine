@@ -45,7 +45,7 @@ pub struct RetrievalHeadSet {
     heads: HashSet<HeadId>,
     /// Per-layer count for fast "any retrieval head in this layer?"
     /// queries during compression.
-    layer_counts: Vec<u16>,
+    layer_counts: Vec<u32>,
 }
 
 impl RetrievalHeadSet {
@@ -59,10 +59,10 @@ impl RetrievalHeadSet {
     /// per-layer count array; pass 40 for Qwen3.5.
     pub fn new(heads: impl IntoIterator<Item = HeadId>, num_layers: usize) -> Self {
         let heads: HashSet<HeadId> = heads.into_iter().collect();
-        let mut layer_counts = vec![0u16; num_layers];
+        let mut layer_counts = vec![0u32; num_layers];
         for h in &heads {
             if (h.layer as usize) < num_layers {
-                layer_counts[h.layer as usize] += 1;
+                layer_counts[h.layer as usize] = layer_counts[h.layer as usize].saturating_add(1);
             }
         }
         Self {
@@ -79,7 +79,7 @@ impl RetrievalHeadSet {
 
     /// Number of retrieval heads in `layer`. Useful for planning
     /// per-layer compression budgets.
-    pub fn count_in_layer(&self, layer: u16) -> u16 {
+    pub fn count_in_layer(&self, layer: u16) -> u32 {
         self.layer_counts.get(layer as usize).copied().unwrap_or(0)
     }
 
@@ -132,5 +132,12 @@ mod tests {
         let heads = vec![HeadId { layer: 5, head: 3 }];
         let s = RetrievalHeadSet::new(heads, 40);
         assert_eq!(s.count_in_layer(100), 0, "out-of-range layer is safe");
+    }
+
+    #[test]
+    fn layer_counter_handles_65536_heads_without_overflow() {
+        let heads = (0..=u16::MAX).map(|head| HeadId { layer: 0, head });
+        let s = RetrievalHeadSet::new(heads, 1);
+        assert_eq!(s.count_in_layer(0), 65_536);
     }
 }

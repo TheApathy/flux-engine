@@ -353,13 +353,10 @@ pub(super) fn handle_done(
     crate::metrics::GENERATION_TOKENS_TOTAL.inc_by(completion_tokens as u64);
     crate::metrics::TTFT_SECONDS.observe(time_to_first_token_ms / 1000.0);
 
-    // Rate-limit true-up.
+    // Rate-limit true-up (atomic single-settlement coordinated with StreamGuard::drop).
     if let Some(ref rctx) = ctx.req_ctx {
         let actual = (ctx.prompt_len + completion_tokens) as u64;
-        let refund = rctx.reserved_tokens.saturating_sub(actual);
-        if refund > 0 {
-            ctx.state.rate_limiter.refund_tokens(&rctx.identity, refund);
-        }
+        ctx.state.rate_limiter.settle_request(rctx, actual);
     }
 
     // --dump synthesized response entry.

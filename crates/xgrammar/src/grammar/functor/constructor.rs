@@ -7,7 +7,7 @@
 // These build a new grammar out of one or more existing grammars
 // (sub-grammar splicing, union, concatenation).
 
-use crate::grammar::builder::{GrammarBuilder, TagDispatchSpec};
+use crate::grammar::builder::{CharacterClassElement, GrammarBuilder, TagDispatchSpec};
 use crate::grammar::data::GrammarData;
 use crate::grammar::expr::GrammarExprType;
 
@@ -101,7 +101,15 @@ impl GrammarUnion {
             let seq = builder.add_sequence(&[rr]);
             choices.push(seq);
         }
-        let body = builder.add_choices(&choices);
+        let body = if choices.is_empty() {
+            // Empty union is the empty language (accepts no string).
+            let unsat =
+                builder.add_character_class(&[CharacterClassElement::new(0, 0x10_FFFF)], true);
+            let seq = builder.add_sequence(&[unsat]);
+            builder.add_choices(&[seq])
+        } else {
+            builder.add_choices(&choices)
+        };
         builder.update_rule_body(root_id, body).expect("root range");
         builder.get_by_id(root_id).expect("root")
     }
@@ -169,5 +177,22 @@ mod tests {
         let a = g("root ::= \"only\"\n");
         let u = GrammarUnion::apply(std::slice::from_ref(&a));
         assert_eq!(u.root_rule().name, "root");
+    }
+
+    #[test]
+    fn union_empty_normalizes_and_accepts_nothing() {
+        use crate::earley::EarleyParser;
+        use crate::grammar::functor::GrammarOptimizer;
+        use std::sync::Arc;
+
+        let u = GrammarUnion::apply(&[]);
+        let norm = GrammarNormalizer::try_apply(u).expect("empty union normalizes");
+        let opt = Arc::new(GrammarOptimizer::try_apply(norm).expect("empty union optimizes"));
+        let mut p = EarleyParser::from_grammar(opt);
+        assert!(
+            !p.is_completed(),
+            "empty union must not accept empty string"
+        );
+        assert!(!p.advance(b'a'), "empty union must reject every byte");
     }
 }

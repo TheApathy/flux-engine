@@ -70,8 +70,7 @@ impl DraftProposer for Qwen4MtpHead {
         if qwen4_mtp_gate::mtp_vocab_prune_selected()
             && last_token >= qwen4_mtp_gate::PRUNED_VOCAB_SIZE
         {
-            state.last_num_drafted = 0;
-            state.clear_gumbel_spec();
+            clear_state_for_pruned_vocab_fallback(state);
             spark_runtime::sampler::gumbel::clear_gumbel_draft_specs();
             return Ok(Vec::new());
         }
@@ -1189,16 +1188,14 @@ impl DraftProposer for Qwen4MtpHead {
                 _ => 0,
             };
             let accepted = num_accepted.min(state.last_drafts.len());
+            let plan = deferred_recondition_plan(accepted, max_rows, staged);
             let replay = accepted.min(max_rows);
             state.pending_replay = (replay > 0).then_some(PendingReplay {
                 owner: state.verify_frame,
                 row_policy,
                 computed: 0,
                 staged_accepted: num_accepted,
-                plan: AfterVerifyPlan {
-                    keep_rows: 1,
-                    replay_rows: if staged { replay } else { 0 },
-                },
+                plan,
                 accepted,
                 staged_at_trim: staged,
             });
@@ -1456,5 +1453,120 @@ impl DraftProposer for Qwen4MtpHead {
         if let Some(mut ring) = self.pinned_h2d_ring.lock().take() {
             ring.destroy(gpu);
         }
+    }
+}
+
+/// Clear all per-frame speculative state before returning early on the
+/// pruned-vocab fallback so neither `pending_replay` nor `staged_frame`
+/// leaks into the next verify step (where `StagedFrame::bind` would abort
+/// with `Err(Failure::StaleOwner)`).
+fn clear_state_for_pruned_vocab_fallback(state: &mut Qwen4MtpState) {
+    state.last_num_drafted = 0;
+    state.pending_replay = None;
+    state.staged_frame.lock().clear();
+    state.clear_gumbel_spec();
+}
+
+/// Build the `AfterVerifyPlan` when `computed == 0` under Recondition mode.
+/// Mirrors `qwen4_mtp_rows::after_verify_plan` (`keep_rows = accepted + 1 - replay`)
+/// so `replay_rows(plan)` targets the latest committed drafts rather than the
+/// oldest draft at `index = 1`.
+fn deferred_recondition_plan(accepted: usize, max_rows: usize, staged: bool) -> AfterVerifyPlan {
+    let replay = accepted.min(max_rows);
+    AfterVerifyPlan {
+        keep_rows: accepted + 1 - replay,
+        replay_rows: if staged { replay } else { 0 },
+    }
+}
+
+#[cfg(test)]
+mod p1_p2_regression_tests {
+    use super::*;
+    use crate::layer::EmptyLayerState;
+    use crate::traits::verify_owner::{Owner, Transactions};
+
+    #[test]
+    fn pruned_vocab_early_return_clears_pending_replay_and_staged_frame() {
+        // P1-16: After a verify publishes a staged frame for frame 1, an
+        // out-of-pruned-range token fallback must clear `pending_replay` and
+        // `staged_frame` so frame 2's `bind_verify_frame(Some(owner2))` succeeds
+        // instead of aborting with `StaleOwner`.
+        let mut st = Qwen4MtpState {
+            rotary_positions: crate::traits::RotaryPositions::identity(),
+            layer_state: Box::new(EmptyLayerState),
+            block_table: Vec::new(),
+            disk_block_ids: Vec::new(),
+            disk_last_offloaded_per_layer: vec![u32::MAX],
+            seq_len: 4,
+            last_num_drafted: 2,
+            last_drafts: vec![10, 20],
+            pending_replay: None,
+            verify_frame: None,
+            staged_frame: Mutex::new(Default::default()),
+            pending_gumbel_spec: Mutex::new(None),
+        };
+        let mut tx = Transactions::default();
+        let owner1 = tx
+            .begin(Owner {
+                slot: 0,
+                session: 1,
+                cursor: 4,
+                rows: 3,
+            })
+            .expect("begin frame 1");
+        st.bind_verify_frame(Some(owner1)).expect("bind frame 1");
+        st.publish_staged_frame(owner1, 1).expect("publish frame 1");
+        st.pending_replay = Some(PendingReplay {
+            owner: Some(owner1),
+            row_policy: RowPolicy::Recondition { max_rows: 1 },
+            computed: 1,
+            staged_accepted: 1,
+            plan: AfterVerifyPlan {
+                keep_rows: 1,
+                replay_rows: 1,
+            },
+            accepted: 1,
+            staged_at_trim: true,
+        });
+
+        let mut tx2 = Transactions::default();
+        let owner2 = tx2
+            .begin(Owner {
+                slot: 0,
+                session: 1,
+                cursor: 6,
+                rows: 3,
+            })
+            .expect("begin frame 2");
+        // Without clearing, binding owner2 fails with StaleOwner.
+        assert!(st.bind_verify_frame(Some(owner2)).is_err());
+
+        clear_state_for_pruned_vocab_fallback(&mut st);
+        assert_eq!(st.last_num_drafted, 0);
+        assert!(st.pending_replay.is_none());
+        assert!(!st.staged_frame.lock().pending());
+
+        // After clearing, binding owner2 succeeds.
+        st.bind_verify_frame(Some(owner2))
+            .expect("bind frame 2 must not fail with StaleOwner");
+    }
+
+    #[test]
+    fn deferred_recondition_plan_replays_latest_committed_draft() {
+        // P2-09 witness W_QMTP_RECOND_IDX: accepted = 3, max_rows = 1 ->
+        // must replay index = 3 (latest committed draft), NOT index = 1 (oldest).
+        let plan = deferred_recondition_plan(3, 1, true);
+        assert_eq!(
+            plan,
+            AfterVerifyPlan {
+                keep_rows: 3,
+                replay_rows: 1
+            }
+        );
+        let rows: Vec<_> = qwen4_mtp_rows::replay_rows(plan).collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].index, 3);
+        assert_eq!(rows[0].draft, 2);
+        assert_eq!(rows[0].hidden_row, 2);
     }
 }

@@ -2,12 +2,38 @@
 
 //! Single-token (K=1) and small fixed-width (K=2, K=3) decode forward passes for `DenseFfnLayer`.
 
-use anyhow::Result;
-use spark_runtime::gpu::DevicePtr;
+use anyhow::{Result, bail};
+use spark_runtime::gpu::{DevicePtr, KernelHandle};
 
-use super::layer::{DenseFfnLayer, FfnActivation};
+use super::layer::{DenseFfnLayer, DenseFfnWeightsBf16, FfnActivation};
 use crate::layer::ForwardContext;
 use crate::layers::{ffn_dual_tuned_enabled, ops};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Bf16SmallBatchRoute {
+    NotBf16,
+    PerRowGemv,
+    BatchedGemm,
+    MissingKernels,
+}
+
+#[inline]
+fn select_bf16_small_batch_route(
+    has_bf16_weights: bool,
+    gemv_k: KernelHandle,
+    gemm_k: KernelHandle,
+) -> Bf16SmallBatchRoute {
+    if !has_bf16_weights {
+        return Bf16SmallBatchRoute::NotBf16;
+    }
+    if gemv_k.0 != 0 {
+        Bf16SmallBatchRoute::PerRowGemv
+    } else if gemm_k.0 != 0 {
+        Bf16SmallBatchRoute::BatchedGemm
+    } else {
+        Bf16SmallBatchRoute::MissingKernels
+    }
+}
 
 impl DenseFfnLayer {
     /// Single-token decode: 2-3 kernel launches depending on activation.
@@ -246,9 +272,134 @@ impl DenseFfnLayer {
         Ok(output)
     }
 
+    /// BF16 small-batch (`rows` in `{2, 3}`) dispatch matching `forward()` and
+    /// `forward_kgamma()` so `ATLAS_GEMMA4_BF16_MLP=1` never silently falls
+    /// through to NVFP4 (or NULL-derefs unset quantized weights) during
+    /// continuous-batching `decode_multi_seq` (`B = 2, 3`).
+    fn forward_bf16_small_batch(
+        &self,
+        input: DevicePtr,
+        rows: u32,
+        bf16w: &DenseFfnWeightsBf16,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let h = ctx.config.hidden_size as u32;
+        let inter = ctx.config.intermediate_size as u32;
+        let gate_out = ctx.buffers.expert_gate_out();
+        let up_out = ctx.buffers.expert_up_out();
+        let output = ctx.buffers.moe_output();
+
+        match select_bf16_small_batch_route(true, self.dense_gemv_bf16_k, self.dense_gemm_bf16_k) {
+            Bf16SmallBatchRoute::PerRowGemv => {
+                let row_bytes = (h as usize) * 2;
+                for row in 0..rows as usize {
+                    let input_row = input.offset(row * row_bytes);
+                    let output_row = output.offset(row * row_bytes);
+                    ops::dense_gemv(
+                        ctx.gpu,
+                        self.dense_gemv_bf16_k,
+                        input_row,
+                        &bf16w.gate_proj,
+                        gate_out,
+                        inter,
+                        h,
+                        stream,
+                    )?;
+                    ops::dense_gemv(
+                        ctx.gpu,
+                        self.dense_gemv_bf16_k,
+                        input_row,
+                        &bf16w.up_proj,
+                        up_out,
+                        inter,
+                        h,
+                        stream,
+                    )?;
+                    ops::silu_mul(
+                        ctx.gpu,
+                        self.act_mul,
+                        gate_out,
+                        up_out,
+                        gate_out,
+                        inter,
+                        stream,
+                    )?;
+                    ops::dense_gemv(
+                        ctx.gpu,
+                        self.dense_gemv_bf16_k,
+                        gate_out,
+                        &bf16w.down_proj,
+                        output_row,
+                        h,
+                        inter,
+                        stream,
+                    )?;
+                }
+                Ok(())
+            }
+            Bf16SmallBatchRoute::BatchedGemm => {
+                let act_elems = rows.checked_mul(inter).ok_or_else(|| {
+                    anyhow::anyhow!("dense_ffn BF16 small-batch element overflow")
+                })?;
+                ops::dense_gemm(
+                    ctx.gpu,
+                    self.dense_gemm_bf16_k,
+                    input,
+                    &bf16w.gate_proj,
+                    gate_out,
+                    rows,
+                    inter,
+                    h,
+                    stream,
+                )?;
+                ops::dense_gemm(
+                    ctx.gpu,
+                    self.dense_gemm_bf16_k,
+                    input,
+                    &bf16w.up_proj,
+                    up_out,
+                    rows,
+                    inter,
+                    h,
+                    stream,
+                )?;
+                ops::silu_mul(
+                    ctx.gpu,
+                    self.act_mul,
+                    gate_out,
+                    up_out,
+                    gate_out,
+                    act_elems,
+                    stream,
+                )?;
+                ops::dense_gemm(
+                    ctx.gpu,
+                    self.dense_gemm_bf16_k,
+                    gate_out,
+                    &bf16w.down_proj,
+                    output,
+                    rows,
+                    h,
+                    inter,
+                    stream,
+                )?;
+                Ok(())
+            }
+            Bf16SmallBatchRoute::MissingKernels | Bf16SmallBatchRoute::NotBf16 => {
+                bail!(
+                    "DenseFfnLayer BF16 weights installed but neither dense_gemv_bf16 nor dense_gemm_bf16 kernel is loaded (rows={rows})"
+                );
+            }
+        }
+    }
+
     /// K=2 speculative: batched GEMV for 2 tokens.
     /// 3 launches: dual batch2 (gate+up) + silu_mul + batch2 (down).
     pub fn forward_k2(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        if let Some(ref bf16w) = self.bf16_weights {
+            return self.forward_bf16_small_batch(input, 2, bf16w, ctx, stream);
+        }
         if self.activation == FfnActivation::SiLU
             && let Some(ref qtip) = self.qtip_sidecar
         {
@@ -300,6 +451,9 @@ impl DenseFfnLayer {
     /// K=3 speculative: batched GEMV for 3 tokens.
     /// 3 launches: dual batch3 (gate+up) + silu_mul + batch3 (down).
     pub fn forward_k3(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
+        if let Some(ref bf16w) = self.bf16_weights {
+            return self.forward_bf16_small_batch(input, 3, bf16w, ctx, stream);
+        }
         if self.activation == FfnActivation::SiLU
             && let Some(ref qtip) = self.qtip_sidecar
         {
@@ -464,5 +618,30 @@ impl DenseFfnLayer {
         })?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_small_batch_route_never_falls_through_to_nvfp4() {
+        assert_eq!(
+            select_bf16_small_batch_route(false, KernelHandle(1), KernelHandle(2)),
+            Bf16SmallBatchRoute::NotBf16
+        );
+        assert_eq!(
+            select_bf16_small_batch_route(true, KernelHandle(1), KernelHandle(2)),
+            Bf16SmallBatchRoute::PerRowGemv
+        );
+        assert_eq!(
+            select_bf16_small_batch_route(true, KernelHandle(0), KernelHandle(2)),
+            Bf16SmallBatchRoute::BatchedGemm
+        );
+        assert_eq!(
+            select_bf16_small_batch_route(true, KernelHandle(0), KernelHandle(0)),
+            Bf16SmallBatchRoute::MissingKernels
+        );
     }
 }

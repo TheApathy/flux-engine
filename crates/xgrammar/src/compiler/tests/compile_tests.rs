@@ -227,3 +227,54 @@ fn compile_invalid_structural_tag_is_typed_error() {
     let err = c.compile_structural_tag("{not json").unwrap_err();
     assert!(matches!(err, CompileError::StructuralTag(_)));
 }
+
+#[test]
+fn compile_rejects_unsupported_lookahead_and_overlapping_tag_dispatch() {
+    let c = compiler(1);
+    assert!(matches!(
+        c.compile_grammar_from_ebnf("root ::= \"a\" (=\"b\" | \"c\")\n", "root"),
+        Err(CompileError::Grammar(_))
+    ));
+    assert!(matches!(
+        c.compile_grammar_from_ebnf("root ::= \"a\" (=\"\")\n", "root"),
+        Err(CompileError::Grammar(_))
+    ));
+    assert!(matches!(
+        c.compile_grammar_from_ebnf("root ::= \"a\" (=TagDispatch((\"x\", root)))\n", "root"),
+        Err(CompileError::Grammar(_))
+    ));
+    assert!(matches!(
+        c.compile_grammar_from_ebnf(
+            "root ::= TagDispatch((\"a\", r), (\"ab\", r))\nr ::= \"x\"\n",
+            "root"
+        ),
+        Err(CompileError::Grammar(_))
+    ));
+    assert!(matches!(
+        c.compile_structural_tag(
+            r#"{"type":"structural_tag","format":{"type":"any_text","excludes":["a","ab"]}}"#
+        ),
+        Err(CompileError::StructuralTag(_))
+    ));
+}
+
+#[test]
+fn compile_empty_sequence_ebnf_and_regex_zero_repeat_succeed() {
+    let c = compiler(1);
+    assert!(
+        c.compile_grammar_from_ebnf("root ::= \"\" \"\"\n", "root")
+            .is_ok()
+    );
+    assert!(
+        c.compile_grammar_from_ebnf("root ::= \"a\"{0}\n", "root")
+            .is_ok()
+    );
+    let g = crate::regex::regex_to_grammar("a{0}").unwrap();
+    assert!(c.try_compile_grammar(g).is_ok());
+    assert!(
+        c.compile_structural_tag(
+            r#"{"type":"structural_tag","format":{"type":"regex","pattern":"a{0}"}}"#
+        )
+        .is_ok()
+    );
+}

@@ -908,12 +908,11 @@ impl DenseFfnLayer {
         Ok(())
     }
 
-    /// Install BF16 dense MLP weights. After this call, the forward paths
-    /// dispatch to the BF16 GEMV/GEMM kernels instead of w4a16. The
-    /// caller must ensure the BF16 kernels are loaded (see
-    /// `dense_gemv_bf16_k` / `dense_gemm_bf16_k` checks). Spec-decode
-    /// batched paths (`forward_k2`, `forward_k3`) are NOT supported on
-    /// the BF16 path — Gemma-4 dense has no MTP so they're never called.
+    /// Install BF16 dense MLP weights. After this call, all decode and prefill
+    /// forward paths (`forward`, `forward_k2`, `forward_k3`, `forward_kgamma`,
+    /// `forward_prefill`) dispatch to the BF16 GEMV/GEMM kernels instead of
+    /// w4a16. The caller must ensure the BF16 kernels are loaded (see
+    /// `dense_gemv_bf16_k` / `dense_gemm_bf16_k` checks).
     pub fn set_bf16_weights(&mut self, gate: DenseWeight, up: DenseWeight, down: DenseWeight) {
         self.bf16_weights = Some(DenseFfnWeightsBf16 {
             gate_proj: gate,

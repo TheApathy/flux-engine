@@ -60,8 +60,19 @@ pub struct AdmmQuantResult {
 }
 
 /// Evaluate Hessian-weighted MSE `tr((Q - W) H (Q - W)^T)`.
+///
+/// Returns `0.0` for empty `0`-sized matrices and `f64::INFINITY` if slice lengths mismatch `(rows, cols)`.
 #[must_use]
 pub fn hessian_mse(w: &[f64], q: &[f64], h: &[f64], rows: usize, cols: usize) -> f64 {
+    let (Some(n_elems), Some(hh)) = (rows.checked_mul(cols), cols.checked_mul(cols)) else {
+        return f64::INFINITY;
+    };
+    if w.len() != n_elems || q.len() != n_elems || h.len() != hh {
+        return f64::INFINITY;
+    }
+    if n_elems == 0 {
+        return 0.0;
+    }
     let diff: Vec<f64> = q.iter().zip(w.iter()).map(|(&a, &b)| a - b).collect();
     let eh = matmul_f64(&diff, h, rows, cols, cols);
     diff.iter().zip(eh.iter()).map(|(&e, &v)| e * v).sum()
@@ -97,11 +108,14 @@ pub fn project_per_row_uniform(
         if s <= 0.0 {
             continue;
         }
-        let inv_s = 1.0 / s;
         let src = &x[r * cols..(r + 1) * cols];
         let dst = &mut out[r * cols..(r + 1) * cols];
         for (d, &v) in dst.iter_mut().zip(src.iter()) {
-            *d = (v * inv_s).round().clamp(-qmax, qmax) * s;
+            *d = if v == 0.0 {
+                0.0
+            } else {
+                (v / s).round().clamp(-qmax, qmax) * s
+            };
         }
     }
     Ok(out)
@@ -382,5 +396,18 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn regression_hessian_mse_bounds_and_subnormal_projection() {
+        // Short h must not panic OOB.
+        assert!(hessian_mse(&[1.0; 4], &[2.0; 4], &[1.0; 1], 2, 2).is_infinite());
+
+        // Subnormal scale must not produce 0.0 * Inf = NaN.
+        let proj = project_per_row_uniform(&[0.0], &[1e-320], 1, 1, 4).unwrap();
+        assert_eq!(proj, vec![0.0]);
+        let res = solve_admm_uniform(&[0.0, 1e-310], &[1.0, 0.0, 0.0, 1.0], 1, 2, 8, 1.0, 2)
+            .expect("subnormal ADMM");
+        assert!(res.quantized.iter().all(|v| v.is_finite()));
     }
 }

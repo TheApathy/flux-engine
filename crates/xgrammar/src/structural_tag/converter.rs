@@ -14,7 +14,7 @@
 
 use super::error::{StructuralTagError, StructuralTagResult};
 use super::format::{Format, SchemaStyle, StructuralTag};
-use crate::grammar::functor::{GrammarNormalizer, add_sub_grammar};
+use crate::grammar::functor::{GrammarNormalizer, add_sub_grammar, validate_tag_dispatch_spec};
 use crate::grammar::{GrammarBuilder, GrammarData, parse_ebnf_default};
 use crate::regex::regex_to_ebnf;
 use crate::schema::{
@@ -37,7 +37,8 @@ impl StructuralTagConverter {
         };
         let root_ref = converter.visit(&structural_tag.format)?;
         let grammar = converter.add_root_rule(root_ref)?;
-        Ok(GrammarNormalizer::apply(grammar))
+        GrammarNormalizer::try_apply(grammar)
+            .map_err(|e| StructuralTagError::invalid(e.to_string()))
     }
 
     /// Add the top-level `root` rule referencing `ref_rule_id`.
@@ -172,23 +173,22 @@ impl StructuralTagConverter {
             .cloned()
             .collect();
         if !non_empty_ends.is_empty() {
-            let expr = self.builder.add_tag_dispatch(&super::tag_dispatch_spec(
+            let spec = super::tag_dispatch_spec(
                 Vec::new(),
                 false,
                 non_empty_ends,
                 false,
                 excludes.to_vec(),
-            ));
+            );
+            validate_tag_dispatch_spec(&spec).map_err(StructuralTagError::invalid)?;
+            let expr = self.builder.add_tag_dispatch(&spec);
             return self.add_rule("any_text", expr);
         }
         if !excludes.is_empty() {
-            let expr = self.builder.add_tag_dispatch(&super::tag_dispatch_spec(
-                Vec::new(),
-                true,
-                Vec::new(),
-                false,
-                excludes.to_vec(),
-            ));
+            let spec =
+                super::tag_dispatch_spec(Vec::new(), true, Vec::new(), false, excludes.to_vec());
+            validate_tag_dispatch_spec(&spec).map_err(StructuralTagError::invalid)?;
+            let expr = self.builder.add_tag_dispatch(&spec);
             return self.add_rule("any_text", expr);
         }
         let any = self.builder.add_character_class_star(

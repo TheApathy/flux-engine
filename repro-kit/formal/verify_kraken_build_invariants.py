@@ -214,20 +214,22 @@ def build_k3_dsv41_uma_headroom_floor_dominance(
 def build_k4_glimmer_grammar_and_tool_close_safety(
     mutated: bool = False,
 ) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
-    """K4: Muse Glimmer grammar dormancy across `<|eom|>` & request-aware tool channel close."""
+    """K4: Muse Glimmer grammar dormancy across `<|eom|>` & live `resolve_muse_glimmer_close_policy`."""
     was_thinking = z3.Bool("was_thinking")
     has_grammar = z3.Bool("has_grammar")
     # token_event: 0 = regular token, 1 = natural <|eom|>, 2 = close-tail <|message|> commit
     token_event = z3.Int("token_event")
     tools_active = z3.Bool("tools_active")
-    # tool_choice: 0 = None, 1 = Auto/Required, 2 = Specific
-    tool_choice = z3.Int("tool_choice")
+    # Matches live `think_budget_nudge.rs:212-233`:
+    #   !tools_active -> None (defaults to ChannelClosePolicy::User)
+    #   tools_active + Specific + build_specific_tool_channel_close_tail == Ok -> SpecificTool
+    #   tools_active + (Auto/Required/None or Specific build Err) -> ToolOpen
+    is_specific_tool = z3.Bool("is_specific_tool")
+    specific_tail_ok = z3.Bool("specific_tail_ok")
 
     premises = [
         token_event >= 0,
         token_event <= 2,
-        tool_choice >= 0,
-        tool_choice <= 2,
     ]
 
     # Production grammar transition on multi-token channel-close model:
@@ -252,14 +254,14 @@ def build_k4_glimmer_grammar_and_tool_close_safety(
         )
     grammar_active = z3.And(has_grammar, z3.Not(still_thinking))
 
-    # Request-aware channel close target:
-    #   0 = UserChannel (`to=user<|message|>`)
+    # Live channel-close policy encoding:
+    #   0 = User (`to=user<|message|>`, returned as `None` -> unwrap_or_default())
     #   1 = ToolOpen (`to` + post-close self/thought ban)
     #   2 = SpecificTool (`to=<fn><|message|>`)
     close_mode = z3.If(
-        z3.Or(z3.Not(tools_active), tool_choice == 0),
+        z3.Not(tools_active),
         z3.IntVal(0),
-        z3.If(tool_choice == 2, z3.IntVal(2), z3.IntVal(1)),
+        z3.If(z3.And(is_specific_tool, specific_tail_ok), z3.IntVal(2), z3.IntVal(1)),
     )
 
     prop_no_early_grammar = z3.Implies(
@@ -270,21 +272,25 @@ def build_k4_glimmer_grammar_and_tool_close_safety(
         z3.And(was_thinking, token_event == 2),
         z3.And(z3.Not(still_thinking), grammar_active == has_grammar),
     )
-    prop_tool_safe_close = z3.Implies(
-        z3.And(tools_active, tool_choice >= 1),
-        close_mode != 0,
-    )
+    prop_non_tool_user = z3.Implies(z3.Not(tools_active), close_mode == 0)
+    prop_tool_safe_close = z3.Implies(tools_active, close_mode != 0)
     prop_specific_exact = z3.Implies(
-        z3.And(tools_active, tool_choice == 2),
+        z3.And(tools_active, is_specific_tool, specific_tail_ok),
         close_mode == 2,
+    )
+    prop_specific_fallback = z3.Implies(
+        z3.And(tools_active, is_specific_tool, z3.Not(specific_tail_ok)),
+        close_mode == 1,
     )
     return premises, [
         z3.Not(
             z3.And(
                 prop_no_early_grammar,
                 prop_commit_activates,
+                prop_non_tool_user,
                 prop_tool_safe_close,
                 prop_specific_exact,
+                prop_specific_fallback,
             )
         )
     ]
@@ -325,41 +331,68 @@ def build_k5_explicit_kv_dtype_preservation(
 def build_k7_xgrammar_object_props_clamp(
     mutated: bool = False,
 ) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
-    """K7: Clamping JSON Schema `maxProperties`/`minProperties` in `i64` prevents `i32` wrap OOB."""
+    """K7: Exact signed `i32::saturating_sub(1)` (`gen_object_props_constrained.rs`) & `i32::try_from` (`gen_array.rs`)."""
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+    I32_MIN = BV32(-2147483648, 32)
+    I32_MAX_64 = BV64(2147483647, 64)
+    I32_MIN_64 = BV64(-2147483648, 64)
+
     n = z3.BitVec("n_props", 64)
     max_props = z3.BitVec("max_props", 64)
+    is_req = z3.Bool("is_req_next")
+    arr_bound = z3.BitVec("array_bound_i64", 64)
+
     # Valid JSON Schema non-negative safe integers (up to 2^53 - 1) and realistic object sizes.
     premises = [
-        z3.UGE(n, z3.BitVecVal(2, 64)),
-        z3.ULE(n, z3.BitVecVal(256, 64)),
-        max_props >= z3.BitVecVal(0, 64),
-        max_props <= z3.BitVecVal((1 << 53) - 1, 64),
+        n >= BV64(2, 64),
+        n <= BV64(256, 64),
+        max_props >= BV64(0, 64),
+        max_props <= BV64((1 << 53) - 1, 64),
+        arr_bound >= BV64(0, 64),
+        arr_bound <= BV64((1 << 53) - 1, 64),
     ]
 
-    # Production fix: clamp in i64 before narrowing to i32, and saturate subtraction at 0.
-    # Mutation bug: raw `max_props as i32` wraps `2^31` to `i32::MIN`, then `- 1` wraps to `i32::MAX`.
+    n32 = z3.Extract(31, 0, n)
+
+    # Production behavior (`gen_object_props_constrained.rs:80-101`):
+    #   max_cap = max_properties.min(i64::from(n)) as i32
+    #   key_matched_max[i] = key_matched_max[i].min(key_matched_max[i + 1].saturating_sub(1))
+    # Exact signed i32::saturating_sub(1): `if x == i32::MIN { i32::MIN } else { x - 1 }`
+    # (so 0i32.saturating_sub(1) == -1, safely yielding an empty `lo..=hi` range since `lo >= 1`).
+    # Production behavior (`gen_array.rs:12-15`): `i32::try_from(arr_bound)` rejects `> i32::MAX`.
+    # Mutation bug: raw `max_props as i32` wraps `2^31` to `i32::MIN`, `- 1` wraps to `i32::MAX`,
+    # and raw `arr_bound as i32` wraps `>= 2^31` to negative instead of rejecting.
     if mutated:
         max_cap32 = z3.Extract(31, 0, max_props)
-        kmax_last = z3.If(max_cap32 < z3.Extract(31, 0, n), max_cap32, z3.Extract(31, 0, n))
-        kmax_prev = kmax_last - z3.BitVecVal(1, 32)
+        kmax_last = z3.If(max_cap32 < n32, max_cap32, n32)
+        sub_val = kmax_last - BV32(1, 32)
+        kmax_prev = z3.If(is_req, z3.If(sub_val < n32, sub_val, n32), kmax_last)
+        arr_ok = z3.BoolVal(True)
+        arr_i32 = z3.Extract(31, 0, arr_bound)
     else:
         clamped64 = z3.If(max_props < n, max_props, n)
         max_cap32 = z3.Extract(31, 0, clamped64)
-        kmax_last = max_cap32
-        kmax_prev = z3.If(
-            kmax_last > z3.BitVecVal(0, 32),
-            kmax_last - z3.BitVecVal(1, 32),
-            z3.BitVecVal(0, 32),
-        )
+        kmax_last = z3.If(max_cap32 < n32, max_cap32, n32)
+        sat_sub = z3.If(kmax_last == I32_MIN, I32_MIN, kmax_last - BV32(1, 32))
+        kmax_prev = z3.If(is_req, z3.If(sat_sub < n32, sat_sub, n32), kmax_last)
+        arr_ok = z3.And(arr_bound >= I32_MIN_64, arr_bound <= I32_MAX_64)
+        arr_i32 = z3.Extract(31, 0, arr_bound)
 
-    n32 = z3.Extract(31, 0, n)
-    prop_in_bounds = z3.And(
-        kmax_last >= z3.BitVecVal(0, 32),
+    prop_object_bounds = z3.And(
+        kmax_last >= BV32(0, 32),
         kmax_last <= n32,
-        kmax_prev >= z3.BitVecVal(0, 32),
+        # Exact signed semantics: `0i32.saturating_sub(1) == -1`, never wraps to `i32::MAX > n`!
+        kmax_prev >= BV32(-1, 32),
         kmax_prev <= kmax_last,
+        z3.Implies(max_props >= BV64(1, 64), kmax_prev >= BV32(0, 32)),
+        z3.Implies(z3.And(max_props == BV64(0, 64), is_req), kmax_prev == BV32(-1, 32)),
     )
-    return premises, [z3.Not(prop_in_bounds)]
+    prop_array_try_from = z3.And(
+        z3.Implies(arr_ok, z3.SignExt(32, arr_i32) == arr_bound),
+        z3.Implies(arr_bound > I32_MAX_64, z3.Not(arr_ok)),
+    )
+    return premises, [z3.Not(z3.And(prop_object_bounds, prop_array_try_from))]
 
 
 def build_k8_dflash_narrowed_vocab_promotion(
@@ -480,6 +513,775 @@ def build_k10_kv_spill_and_turbo3_bounds(
     return premises, [z3.Not(z3.And(prop_quota, prop_turbo3_fits))]
 
 
+def build_k11_factory_nemotron_ssm_and_uma_floor(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K11: `factory/build.rs` Nemotron-H Mamba-2 SSM Step-6 reserve + unconditional GB10 UMA floor & `aux_block_bytes`."""
+    # Symbolic Nemotron-H Mamba-2 geometry (`ssm_state_geometry.rs:11-35` + `build.rs:3024-3167`)
+    # solved in pure QF_NRA (Real) for exact algebraic completeness over arbitrary positive dims.
+    num_ssm = z3.Real("num_ssm")
+    mamba_heads = z3.Real("mamba_num_heads")
+    mamba_head_dim = z3.Real("mamba_head_dim")
+    ssm_state_size = z3.Real("ssm_state_size")
+    n_groups = z3.Real("n_groups")
+    conv_kernel = z3.Real("conv_kernel")
+    total_slots = z3.Real("total_slots")
+
+    prefix_active = z3.Bool("prefix_cache_active")
+    mem_avail = z3.Real("mem_avail")
+    uma_floor = z3.Real("uma_safety_floor")
+    bytes_per_block = z3.Real("bytes_per_block")
+    aux_block_bytes = z3.Real("aux_block_bytes")
+    budget_blocks = z3.Real("budget_blocks")
+    reachable_blocks = z3.Real("reachable_blocks")
+
+    # Euclidean quotient/remainder witnesses for `safe_headroom / total_block_bytes`:
+    uma_safe_q = z3.Real("uma_safe_q")
+    uma_safe_r = z3.Real("uma_safe_r")
+
+    premises: list[z3.BoolRef] = [
+        num_ssm >= 1,
+        mamba_heads >= 1,
+        mamba_head_dim >= 1,
+        ssm_state_size >= 1,
+        n_groups >= 1,
+        conv_kernel >= 1,
+        total_slots >= 1,
+        mem_avail >= 0,
+        uma_floor >= 1,
+        bytes_per_block >= 1,
+        aux_block_bytes >= 0,
+        budget_blocks >= 0,
+        reachable_blocks >= 0,
+    ]
+
+    inner = mamba_heads * mamba_head_dim
+    h_bytes = inner * ssm_state_size * 4
+    conv_bytes = (inner + 2 * n_groups * ssm_state_size) * conv_kernel * 4
+    true_step6_reserve = total_slots * num_ssm * (h_bytes + conv_bytes)
+    true_total_bpb = bytes_per_block + aux_block_bytes
+
+    # Production behavior: Mamba-2 reserve uses `checked_ssm_state_bytes`, UMA floor applies
+    # unconditionally (even when `!prefix_active`), and block cost includes `aux_block_bytes`.
+    # Mutation bug: skip UMA floor when `!prefix_active`, drop Mamba-2 reserve (0), and drop `aux_block_bytes`.
+    if mutated:
+        used_step6 = z3.RealVal(0)
+        used_bpb = bytes_per_block
+        apply_uma_floor = prefix_active
+    else:
+        used_step6 = true_step6_reserve
+        used_bpb = true_total_bpb
+        apply_uma_floor = z3.BoolVal(True)
+
+    total_reserve = uma_floor + used_step6
+    safe_headroom = z3.If(mem_avail > total_reserve, mem_avail - total_reserve, z3.RealVal(0))
+    premises.extend(
+        [
+            uma_safe_q >= 0,
+            uma_safe_r >= 0,
+            uma_safe_r < used_bpb,
+            safe_headroom == uma_safe_q * used_bpb + uma_safe_r,
+        ]
+    )
+
+    eff_budget = z3.If(
+        apply_uma_floor,
+        z3.If(budget_blocks <= uma_safe_q, budget_blocks, uma_safe_q),
+        budget_blocks,
+    )
+    selected_blocks = z3.If(eff_budget <= reachable_blocks, eff_budget, reachable_blocks)
+
+    prop_mamba_reserve_pos = z3.And(used_step6 >= true_step6_reserve, used_step6 > 0)
+    prop_uma_always_bounded = z3.Implies(
+        mem_avail >= uma_floor + true_step6_reserve,
+        selected_blocks * true_total_bpb + uma_floor + true_step6_reserve <= mem_avail,
+    )
+    prop_zero_under_floor = z3.Implies(
+        mem_avail <= uma_floor + true_step6_reserve,
+        selected_blocks == 0,
+    )
+    return premises, [
+        z3.Not(z3.And(prop_mamba_reserve_pos, prop_uma_always_bounded, prop_zero_under_floor))
+    ]
+
+
+def build_k12_buffer_sizes_moe_sort_and_mtp_floors(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K12: `buffers/sizes.rs` MoE `gate_logits` sort buffer (`>= 12*m*top_k + 4*(E+1)`) & MTP `ssm_ba`/`ssm_gates` floors."""
+    m = z3.Int("m")
+    mm = z3.Int("mm")
+    top_k = z3.Int("top_k")
+    num_experts = z3.Int("num_experts")
+    h = z3.Int("hidden_size")
+    ssm_ba_w = z3.Int("ssm_ba_width")
+    val_heads = z3.Int("linear_num_value_heads")
+
+    premises = [
+        m >= 1,
+        m <= 65536,
+        mm >= 1,
+        mm <= m,
+        top_k >= 1,
+        top_k <= 32,
+        num_experts >= 1,
+        num_experts <= 512,
+        h >= 64,
+        h <= 32768,
+        ssm_ba_w >= 0,
+        ssm_ba_w <= 32768,
+        val_heads >= 0,
+        val_heads <= 256,
+    ]
+
+    def zmax(a: z3.ArithRef, b: z3.ArithRef) -> z3.ArithRef:
+        return z3.If(a >= b, a, b)
+
+    router_bytes = m * num_experts * 2
+    sort_bytes = 12 * m * top_k + 4 * (num_experts + 1)
+
+    # Production behavior (`sizes.rs:544-546, 615-632, 650-652`):
+    #   gate_logits >= max(router_bytes, 12*m*top_k + 4*(E+1))
+    #   ssm_ba      >= max(mm * ssm_ba_w * 2, 4 * h, 256)
+    #   ssm_gates   >= max(mm * val_heads * 8, 2 * h, 256)
+    # Mutation bug: size `gate_logits` only for `router_bytes` and drop `4*h`/`2*h` MTP floors.
+    if mutated:
+        gate_logits = router_bytes
+        ssm_ba = zmax(mm * ssm_ba_w * 2, z3.IntVal(256))
+        ssm_gates = zmax(mm * val_heads * 8, z3.IntVal(256))
+    else:
+        gate_logits = zmax(router_bytes, sort_bytes)
+        ssm_ba = zmax(zmax(mm * ssm_ba_w * 2, 4 * h), z3.IntVal(256))
+        ssm_gates = zmax(zmax(mm * val_heads * 8, 2 * h), z3.IntVal(256))
+
+    prop_sort_fits = z3.And(gate_logits >= sort_bytes, gate_logits >= router_bytes)
+    prop_mtp_ba = z3.And(ssm_ba >= 4 * h, ssm_ba >= 256)
+    prop_mtp_gates = z3.And(ssm_gates >= 2 * h, ssm_gates >= 256)
+    return premises, [z3.Not(z3.And(prop_sort_fits, prop_mtp_ba, prop_mtp_gates))]
+
+
+def build_k13_quant_self_verify_slot_stride16(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K13: `speculative_quant_verify.rs` + `verify_quant_self.rs` `REJECTION_SLOT_STRIDE == 16` admits slots `0..=63`."""
+    BV = z3.BitVecVal
+    SLOT_STRIDE = BV(20 if mutated else 16, 32)  # Mutation bug: REJECTION_Q_STRIDE=20
+    MAX_ROWS = BV(16, 32)
+    ROW_CAP = BV(1024, 32)
+
+    slot1 = z3.BitVec("slot_idx_1", 32)
+    slot2 = z3.BitVec("slot_idx_2", 32)
+    block_rows = z3.BitVec("block_rows", 32)
+    oob_slot = z3.BitVec("oob_slot", 32)
+
+    premises = [
+        z3.ULT(slot1, BV(64, 32)),
+        z3.ULT(slot2, BV(64, 32)),
+        z3.UGE(block_rows, BV(1, 32)),
+        z3.ULE(block_rows, MAX_ROWS),
+        z3.UGE(oob_slot, BV(64, 32)),
+        z3.ULE(oob_slot, BV(4096, 32)),
+    ]
+
+    start1 = slot1 * SLOT_STRIDE
+    end1 = start1 + block_rows
+    start2 = slot2 * SLOT_STRIDE
+    admitted1 = z3.ULE(end1, ROW_CAP)
+    oob_admitted = z3.ULE(oob_slot * SLOT_STRIDE + block_rows, ROW_CAP)
+
+    # Disjointness of slot spans `[slot*stride, slot*stride + 16)` across distinct slots `0..=63`.
+    overlap = z3.And(
+        slot1 != slot2,
+        z3.ULT(start1, start2 + MAX_ROWS),
+        z3.ULT(start2, start1 + MAX_ROWS),
+    )
+    prop_all_64_admitted = admitted1
+    prop_oob_rejected = z3.Not(oob_admitted)
+    prop_disjoint = z3.Not(overlap)
+    return premises, [z3.Not(z3.And(prop_all_64_admitted, prop_oob_rejected, prop_disjoint))]
+
+
+def build_k14_scheduler_prefill_and_swap_resume(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K14: `prefill_chunk_policy::bounded_len <= limit` & `mod_helpers::resume_swapped_sequences` (`active + prefilling < max_batch`)."""
+    # Pure QF_BV(32) for deterministic sub-50ms solving.
+    BV = z3.BitVecVal
+    bs = z3.BitVec("block_size", 32)
+    limit = z3.BitVec("limit", 32)
+    remaining = z3.BitVec("remaining", 32)
+
+    active = z3.BitVec("active", 32)
+    prefilling = z3.BitVec("prefilling", 32)
+    swapped = z3.BitVec("swapped", 32)
+    max_batch = z3.BitVec("max_batch_size", 32)
+
+    premises: list[z3.BoolRef] = [
+        z3.Or(bs == BV(16, 32), bs == BV(32, 32), bs == BV(64, 32), bs == BV(128, 32)),
+        z3.UGE(limit, BV(16, 32)),
+        (limit & BV(15, 32)) == BV(0, 32),
+        z3.ULE(limit, BV(65536, 32)),
+        z3.UGE(remaining, BV(1, 32)),
+        z3.ULE(remaining, BV(1048576, 32)),
+        z3.UGE(max_batch, BV(1, 32)),
+        z3.ULE(max_batch, BV(64, 32)),
+        z3.ULE(active, max_batch),
+        z3.ULE(prefilling, max_batch),
+        z3.ULE(active + prefilling, max_batch),
+        z3.UGE(swapped, BV(1, 32)),
+        z3.ULE(swapped, BV(64, 32)),
+    ]
+
+    # Power-of-2 align in {16, 32, 64, 128}: `(limit / align) * align == limit & ~(align - 1)`.
+    align = z3.If(z3.ULE(bs, BV(16, 32)), BV(16, 32), bs)
+    align_mask = align - BV(1, 32)
+    floored = limit & ~align_mask
+    # Mutation bug: old `(limit / align * align).max(align)` overshoots `limit` when `limit < align`,
+    # and old `active < max_batch` ignores `prefilling` in `resume_swapped_sequences`.
+    if mutated:
+        aligned = z3.If(z3.UGE(floored, align), floored, align)
+        resume_admits = z3.ULT(active, max_batch)
+    else:
+        aligned = z3.If(z3.ULT(limit, align), limit, floored)
+        resume_admits = z3.ULT(active + prefilling, max_batch)
+
+    chunk = z3.If(z3.ULE(remaining, aligned), remaining, aligned)
+
+    prop_chunk_bounded = z3.And(
+        z3.UGE(chunk, BV(1, 32)),
+        z3.ULE(chunk, limit),
+        z3.ULE(chunk, remaining),
+        z3.Implies(
+            z3.And(z3.UGT(remaining, limit), z3.UGE(limit, align)),
+            (chunk & align_mask) == BV(0, 32),
+        ),
+    )
+    prop_swap_batch_cap = z3.Implies(
+        resume_admits, z3.ULE(active + prefilling + BV(1, 32), max_batch)
+    )
+    return premises, [z3.Not(z3.And(prop_chunk_bounded, prop_swap_batch_cap))]
+
+
+def build_k15_spark_server_route_security_and_store(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K15: `spark-server` route-matrix security (`GENERATION_PATHS` subset of auth ∩ fault), `image_admission`, `ConversationStore`, and `RateLimiter`."""
+    # Part A: Route-matrix IDs 0..=11 = 12 GENERATION_PATHS (0..=9 `/v1/*`, 10=`/decisions`, 11=`/systemone`);
+    # 12..=14 = open health/metrics (`/health`, `/ready`, `/metrics`).
+    route = z3.Int("route_id")
+    # Part B: `image_admission::validate`
+    image_count = z3.Int("image_count")
+    has_vision = z3.Bool("has_vision")
+    max_batch = z3.Int("img_max_batch_size")
+    yarn_context = z3.Bool("yarn_context")
+    # Part C: `ConversationStore` metadata + monotonic `next_item_seq`
+    meta_entries = z3.Int("meta_entries")
+    meta_key_len = z3.Int("meta_key_len")
+    meta_val_len = z3.Int("meta_val_len")
+    n0 = z3.Int("init_items")
+    del_cnt = z3.Int("deleted_items")
+    n1 = z3.Int("added_items")
+    # Part D: `RateLimiter::clamp_reservation` liveness
+    burst_tpm = z3.Int("burst_tpm")
+    est_tokens = z3.Int("estimated_tokens")
+
+    premises = [
+        route >= 0,
+        route <= 14,
+        image_count >= 0,
+        image_count <= 32,
+        max_batch >= 0,
+        max_batch <= 64,
+        meta_entries >= 0,
+        meta_entries <= 64,
+        meta_key_len >= 0,
+        meta_key_len <= 256,
+        meta_val_len >= 0,
+        meta_val_len <= 1024,
+        n0 >= 0,
+        n0 <= 1000,
+        del_cnt >= 0,
+        del_cnt <= n0,
+        n1 >= 1,
+        n1 <= 20,
+        burst_tpm >= 1,
+        burst_tpm <= 1_000_000,
+        est_tokens >= 1,
+        est_tokens <= 10_000_000,
+    ]
+
+    is_gen_path = route <= 11
+    is_v1 = route <= 9
+    is_root_gen = z3.Or(route == 10, route == 11)
+
+    auth_protected = z3.Or(is_v1, is_root_gen)
+    # Mutation bug: forget root `/decisions` & `/systemone` in `fault_rejection`, drop `<= 8` image cap,
+    # decrement `next_item_seq` on delete, and skip `min(est_tokens, burst_tpm)` clamp.
+    if mutated:
+        fault_rejected = is_v1
+        img_admitted = z3.Or(image_count == 0, z3.And(has_vision, max_batch >= 1, z3.Not(yarn_context)))
+        seq_after_del = n0 - del_cnt
+        reserved = est_tokens
+    else:
+        fault_rejected = z3.Or(is_v1, is_root_gen)
+        img_admitted = z3.Or(
+            image_count == 0,
+            z3.And(has_vision, max_batch >= 1, z3.Not(yarn_context), image_count <= 8),
+        )
+        seq_after_del = n0
+        reserved = z3.If(est_tokens <= burst_tpm, est_tokens, burst_tpm)
+
+    meta_ok = z3.And(meta_entries <= 16, meta_key_len <= 64, meta_val_len <= 512)
+    seq_after_add = seq_after_del + n1
+    full_bucket_admits = burst_tpm >= reserved
+
+    prop_routes = z3.Implies(is_gen_path, z3.And(auth_protected, fault_rejected))
+    prop_health_open = z3.Implies(route >= 12, z3.And(z3.Not(auth_protected), z3.Not(fault_rejected)))
+    prop_img = z3.Implies(
+        z3.And(img_admitted, image_count > 0),
+        z3.And(has_vision, max_batch >= 1, z3.Not(yarn_context), image_count <= 8),
+    )
+    prop_store = z3.And(
+        z3.Implies(meta_ok, z3.And(meta_entries <= 16, meta_key_len <= 64, meta_val_len <= 512)),
+        seq_after_del >= n0,
+        seq_after_add > seq_after_del,
+    )
+    prop_rate_liveness = z3.And(reserved <= burst_tpm, full_bucket_admits)
+    return premises, [
+        z3.Not(z3.And(prop_routes, prop_health_open, prop_img, prop_store, prop_rate_liveness))
+    ]
+
+
+def build_k16_atlas_quant_budget_and_dfloat4(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K16: `atlas-quant` `reverse_water_filling` byte-budget dominance, `bit_budget` checked add, and `dfloat4::from_bytes` validation."""
+    BV64 = z3.BitVecVal
+    BV65 = z3.BitVecVal
+    U64_MAX_65 = BV65((1 << 64) - 1, 65)
+
+    # Part A: `reverse_water_filling` 2-unit downgrade termination (`total_bytes <= target_bytes`):
+    bmin0, bmin1 = z3.Ints("rwf_bmin0 rwf_bmin1")
+    bcur0, bcur1 = z3.Ints("rwf_bcur0 rwf_bcur1")
+    target = z3.Int("rwf_target_bytes")
+
+    # Part B: `bit_budget::allocate_kl_guided_budget` `u64::checked_add`
+    bb0 = z3.BitVec("bb_min0", 64)
+    bb1 = z3.BitVec("bb_min1", 64)
+    bb_target = z3.BitVec("bb_target", 64)
+
+    # Part C: `dfloat4::from_bytes` `need(cur, len)` checked add
+    cur = z3.BitVec("df4_cur", 64)
+    req_len = z3.BitVec("df4_len", 64)
+    buf_len = z3.BitVec("df4_buf_len", 64)
+
+    premises: list[z3.BoolRef] = [
+        bmin0 >= 1,
+        bmin1 >= 1,
+        bcur0 >= bmin0,
+        bcur1 >= bmin1,
+        target >= bmin0 + bmin1,
+        z3.ULE(cur, buf_len),
+    ]
+
+    # Part A: whenever `bcur0 + bcur1 > target` and `target >= bmin0 + bmin1`, at least one unit
+    # strictly exceeds its `bits_x2 = 4` minimum byte size (`bcur_i > bmin_i`), so searching downward
+    # over `(0..cur_k).rev()` for `pb < cur_bytes` MUST make strict byte progress (cannot stall!).
+    overshoot = (bcur0 + bcur1) > target
+    can_downgrade_strict = z3.Or(bcur0 > bmin0, bcur1 > bmin1)
+
+    bb_sum65 = z3.ZeroExt(1, bb0) + z3.ZeroExt(1, bb1)
+    bb_no_ovf = z3.ULE(bb_sum65, U64_MAX_65)
+    df4_end65 = z3.ZeroExt(1, cur) + z3.ZeroExt(1, req_len)
+    df4_no_ovf = z3.ULE(df4_end65, U64_MAX_65)
+
+    # Mutation bug: wrapping `u64` adds in `bit_budget` and `dfloat4::need`.
+    if mutated:
+        bb_feasible = z3.ULE(bb0 + bb1, bb_target)
+        df4_need_ok = z3.ULE(cur + req_len, buf_len)
+    else:
+        bb_feasible = z3.And(bb_no_ovf, z3.ULE(bb0 + bb1, bb_target))
+        df4_need_ok = z3.And(df4_no_ovf, z3.ULE(cur + req_len, buf_len))
+
+    prop_rwf_progress = z3.Implies(overshoot, can_downgrade_strict)
+    prop_bb_no_wrap = z3.Implies(bb_feasible, z3.ULE(bb_sum65, z3.ZeroExt(1, bb_target)))
+    prop_df4_no_wrap = z3.Implies(df4_need_ok, z3.ULE(df4_end65, z3.ZeroExt(1, buf_len)))
+    return premises, [z3.Not(z3.And(prop_rwf_progress, prop_bb_no_wrap, prop_df4_no_wrap))]
+
+
+def build_k17_xgrammar_array_utf8_fsm_stop(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K17: `xgrammar` `gen_array` `i32::try_from`, canonical UTF-8 `char_range`, `fsm/simplify` `!uf.contains`, & `set_token_bitmask` stop override."""
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+
+    # Part A: `gen_array::bound_to_i32`
+    arr_val = z3.BitVec("arr_val", 64)
+    # Part B: canonical UTF-8 `char_range.rs` (`codepoint_to_packed_utf8` + surrogate exclusion)
+    cp = z3.BitVec("unicode_cp", 32)
+    r_min = z3.BitVec("r3_min", 32)
+    r_max = z3.BitVec("r3_max", 32)
+    probe = z3.BitVec("r3_probe", 32)
+    # Part C: `fsm/simplify.rs` Case 2 `!uf.contains`
+    case1_merged_i = z3.Bool("case1_merged_i")
+    case1_merged_sib = z3.Bool("case1_merged_sib")
+    # Part D: `matcher/fill.rs` `set_token_bitmask` unconditional `override_stop_tokens`
+    in_rejected = z3.Bool("stop_in_rejected")
+    in_special = z3.Bool("stop_in_special")
+    allow_stop = z3.Bool("allow_stop")
+
+    MIN_3B = BV32(0xE0A080, 32)
+    MAX_3B = BV32(0xEFBFBF, 32)
+    PRE_SURR = BV32(0xED9FBF, 32)
+    SURR_MIN = BV32(0xEDA080, 32)
+    SURR_MAX = BV32(0xEDBFBF, 32)
+    POST_SURR = BV32(0xEE8080, 32)
+
+    # Valid packed 3-byte UTF-8 continuation bytes (`10xxxxxx` = 0x80..=0xBF) for `probe`:
+    probe_b1_tag = z3.LShR(probe, 8) & BV32(0xC0, 32)
+    probe_b2_tag = probe & BV32(0xC0, 32)
+
+    premises: list[z3.BoolRef] = [
+        arr_val >= BV64(0, 64),
+        arr_val <= BV64((1 << 53) - 1, 64),
+        # Valid Unicode scalar value: 0..=0x10FFFF excluding UTF-16 surrogates 0xD800..=0xDFFF
+        z3.ULE(cp, BV32(0x10_FFFF, 32)),
+        z3.Or(z3.ULT(cp, BV32(0xD800, 32)), z3.UGT(cp, BV32(0xDFFF, 32))),
+        z3.UGE(r_min, MIN_3B),
+        z3.ULE(r_min, r_max),
+        z3.ULE(r_max, MAX_3B),
+        z3.UGE(probe, MIN_3B),
+        z3.ULE(probe, MAX_3B),
+        probe_b1_tag == BV32(0x80, 32),
+        probe_b2_tag == BV32(0x80, 32),
+    ]
+
+    # Part A: `i32::try_from`
+    arr_ok = z3.And(arr_val >= BV64(-2147483648, 64), arr_val <= BV64(2147483647, 64))
+
+    # Part B1: exact `codepoint_to_packed_utf8(cp)` from `char_range.rs:39-58`
+    p1 = cp
+    p2 = ((BV32(0xC0, 32) | (z3.LShR(cp, 6) & BV32(0x1F, 32))) << BV32(8, 32)) | (
+        BV32(0x80, 32) | (cp & BV32(0x3F, 32))
+    )
+    p3 = (
+        ((BV32(0xE0, 32) | (z3.LShR(cp, 12) & BV32(0x0F, 32))) << BV32(16, 32))
+        | ((BV32(0x80, 32) | (z3.LShR(cp, 6) & BV32(0x3F, 32))) << BV32(8, 32))
+        | (BV32(0x80, 32) | (cp & BV32(0x3F, 32)))
+    )
+    p4 = (
+        ((BV32(0xF0, 32) | (z3.LShR(cp, 18) & BV32(0x07, 32))) << BV32(24, 32))
+        | ((BV32(0x80, 32) | (z3.LShR(cp, 12) & BV32(0x3F, 32))) << BV32(16, 32))
+        | ((BV32(0x80, 32) | (z3.LShR(cp, 6) & BV32(0x3F, 32))) << BV32(8, 32))
+        | (BV32(0x80, 32) | (cp & BV32(0x3F, 32)))
+    )
+    packed = z3.If(
+        z3.ULE(cp, BV32(0x7F, 32)),
+        p1,
+        z3.If(z3.ULE(cp, BV32(0x7FF, 32)), p2, z3.If(z3.ULE(cp, BV32(0xFFFF, 32)), p3, p4)),
+    )
+    in_canonical_utf8 = z3.Or(
+        z3.ULE(packed, BV32(0x7F, 32)),
+        z3.And(z3.UGE(packed, BV32(0xC280, 32)), z3.ULE(packed, BV32(0xDFBF, 32))),
+        z3.And(
+            z3.UGE(packed, MIN_3B),
+            z3.ULE(packed, MAX_3B),
+            z3.Or(z3.ULT(packed, SURR_MIN), z3.UGT(packed, SURR_MAX)),
+        ),
+        z3.And(z3.UGE(packed, BV32(0xF0908080, 32)), z3.ULE(packed, BV32(0xF48FBFBF, 32))),
+    )
+
+    # Part B2: `add_3byte_range_excluding_surrogates` (`char_range.rs:150-167`)
+    disjoint_surr = z3.Or(z3.ULT(r_max, SURR_MIN), z3.UGT(r_min, SURR_MAX))
+    in_raw_range = z3.And(z3.UGE(probe, r_min), z3.ULE(probe, r_max))
+    in_lo_part = z3.And(z3.ULT(r_min, SURR_MIN), z3.UGE(probe, r_min), z3.ULE(probe, PRE_SURR))
+    in_hi_part = z3.And(z3.UGT(r_max, SURR_MAX), z3.UGE(probe, POST_SURR), z3.ULE(probe, r_max))
+    emitted_3b = z3.If(disjoint_surr, in_raw_range, z3.Or(in_lo_part, in_hi_part))
+    probe_is_surr = z3.And(z3.UGE(probe, SURR_MIN), z3.ULE(probe, SURR_MAX))
+
+    # Part C & D: Mutation bug drops `!uf.contains(sibling)` AND runs special-token clearing AFTER stop tokens.
+    if mutated:
+        case2_merges = z3.Not(case1_merged_i)
+        # Bug: clearing special tokens after setting stop tokens kills stop tokens that are special!
+        stop_bit_after_fill = z3.If(in_special, z3.BoolVal(False), allow_stop)
+    else:
+        case2_merges = z3.And(z3.Not(case1_merged_i), z3.Not(case1_merged_sib))
+        # Production (`fill.rs:284-288`): stop tokens applied AFTER rejected & special clearing.
+        after_rej = z3.If(in_rejected, z3.BoolVal(False), z3.BoolVal(True))
+        after_spec = z3.If(in_special, z3.BoolVal(False), after_rej)
+        stop_bit_after_fill = z3.If(z3.BoolVal(True), allow_stop, after_spec)
+
+    prop_arr = z3.Implies(arr_ok, z3.SignExt(32, z3.Extract(31, 0, arr_val)) == arr_val)
+    prop_utf8 = z3.And(
+        in_canonical_utf8,
+        z3.Implies(probe_is_surr, z3.Not(emitted_3b)),
+        z3.Implies(z3.And(in_raw_range, z3.Not(probe_is_surr)), emitted_3b),
+    )
+    prop_fsm = z3.Implies(z3.Or(case1_merged_i, case1_merged_sib), z3.Not(case2_merges))
+    prop_stop = stop_bit_after_fill == allow_stop
+    return premises, [z3.Not(z3.And(prop_arr, prop_utf8, prop_fsm, prop_stop))]
+
+
+def build_k18_spark_runtime_kv_radix_spill_sampler(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K18: `spark-runtime` `zero_block` bounds, `RadixTreeInner` HSS disk-ref conservation, `KvSpillManager` accounting, & `sampler` overflow-safe scaling."""
+    # Pure QF_NRA (Real) covering exact unbounded algebraic bounds + u64 wraparound + shifted logit scaling.
+    U64_MOD = z3.RealVal(1 << 64)
+    U64_MAX = z3.RealVal((1 << 64) - 1)
+
+    # Part A: `PagedKvCache::zero_block` bounds (`block <= num_blocks - 1` <=> `block < num_blocks` for integer block indices)
+    block = z3.Real("zb_block")
+    num_blocks = z3.Real("zb_num_blocks")
+    stride = z3.Real("zb_stride")
+
+    # Part B: `RadixTreeInner` HSS disk-ref conservation (`old_disk != disk_id`)
+    NONE_DISK = z3.RealVal(-1)
+    old_disk = z3.Real("old_disk")
+    new_disk = z3.Real("new_disk")
+    probe_disk = z3.Real("probe_disk")
+    hss_active = z3.Bool("hss_active")
+
+    # Part C: `KvSpillManager` per-file accounting (`recorded_files` idempotent + remove)
+    sz0_a, sz0_b, sz1 = z3.Reals("spill_sz0_a spill_sz0_b spill_sz1")
+    remove_id0 = z3.Bool("remove_id0")
+
+    # Part D: `sampler` `candidate_budget` saturating_add + `scale_finite_logits` overflow-safe shift
+    top_k, lowered, extra = z3.Reals("samp_top_k samp_lowered samp_extra")
+    v_logit, max_raw, temp = z3.Reals("samp_v_logit samp_max_raw samp_temp")
+
+    premises: list[z3.BoolRef] = [
+        block >= 0,
+        num_blocks >= 1,
+        stride >= 1,
+        old_disk >= -1,
+        new_disk >= -1,
+        probe_disk >= 0,
+        sz0_a >= 0,
+        sz0_b >= 0,
+        sz1 >= 0,
+        top_k >= 1,
+        top_k <= 256,
+        lowered >= 0,
+        lowered <= 512,
+        extra >= 0,
+        extra <= U64_MAX,
+        v_logit <= max_raw,
+        temp >= z3.RealVal("1e-6"),
+    ]
+
+    zb_in_range = block <= num_blocks - 1
+    exact_m = top_k + lowered + extra
+
+    # Mutation bug: drop `old_disk != disk_id` in `RadixTreeInner`, use wrapping u64 add in
+    # `candidate_budget`, and skip `max_raw` shift in `scale_finite_logits`.
+    if mutated:
+        orphaned = old_disk != NONE_DISK
+        acquired = z3.And(hss_active, new_disk != NONE_DISK)
+        wrapped_m = z3.If(exact_m >= U64_MOD, exact_m - U64_MOD, exact_m)
+        budget_ok = wrapped_m <= 512
+        scaled_shifted = v_logit / temp
+    else:
+        orphaned = z3.And(old_disk != NONE_DISK, old_disk != new_disk)
+        acquired = z3.And(hss_active, new_disk != NONE_DISK, old_disk != new_disk)
+        sat_m = z3.If(exact_m > U64_MAX, U64_MAX, exact_m)
+        budget_ok = sat_m <= 512
+        scaled_shifted = (v_logit - max_raw) / temp
+
+    # Part C: `KvSpillManager` exact accounting across record(0, sz0_a) -> record(1, sz1) ->
+    # re-record(0, sz0_b) -> remove(unrecorded id=2) -> optional remove(0).
+    used = (sz0_a + sz1) - sz0_a + sz0_b
+    used_final = z3.If(remove_id0, used - sz0_b, used)
+    expected_used = z3.If(remove_id0, sz1, sz0_b + sz1)
+
+    prop_zb = z3.Implies(zb_in_range, (block + 1) * stride <= num_blocks * stride)
+    delta_probe = z3.If(z3.And(acquired, probe_disk == new_disk), z3.RealVal(1), z3.RealVal(0)) - z3.If(
+        z3.And(orphaned, probe_disk == old_disk), z3.RealVal(1), z3.RealVal(0)
+    )
+    expected_delta = z3.If(z3.And(hss_active, probe_disk == new_disk), z3.RealVal(1), z3.RealVal(0)) - z3.If(
+        probe_disk == old_disk, z3.RealVal(1), z3.RealVal(0)
+    )
+    prop_radix = z3.And(
+        z3.Implies(
+            z3.And(old_disk != NONE_DISK, old_disk == new_disk),
+            z3.And(z3.Not(orphaned), z3.Not(acquired)),
+        ),
+        z3.Implies(hss_active, delta_probe == expected_delta),
+    )
+    prop_spill = used_final == expected_used
+    prop_sampler = z3.And(
+        z3.Implies(budget_ok, exact_m <= 512),
+        scaled_shifted <= 0,
+        z3.Implies(v_logit == max_raw, scaled_shifted == 0),
+    )
+    return premises, [z3.Not(z3.And(prop_zb, prop_radix, prop_spill, prop_sampler))]
+
+
+def build_k19_atlas_core_pack_loop_parser(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K19: `atlas-core` `ExpertPack::checked_resident_bytes`, `loop_adapter` checked coda add, & `MAX_HIDDEN_LAYERS` cap."""
+    BV64 = z3.BitVecVal
+    BV65 = z3.BitVecVal
+    BV128 = z3.BitVecVal
+    U64_MAX_65 = BV65((1 << 64) - 1, 65)
+    U64_MAX_128 = BV128((1 << 64) - 1, 128)
+
+    # Part A: `ExpertPack::checked_resident_bytes` & `check_residency`
+    packed_keep = z3.BitVec("packed_keep", 64)
+    pack_layers = z3.BitVec("pack_layers", 64)
+    bpe = z3.BitVec("bytes_per_expert", 64)
+    avail = z3.BitVec("avail_bytes", 64)
+
+    # Part B: `LoopAdapterConfig::from_metadata` checked coda add
+    num_layers = z3.BitVec("num_hidden_layers", 64)
+    core_start = z3.BitVec("core_start", 64)
+    core_end = z3.BitVec("core_end", 64)
+    coda_layers = z3.BitVec("coda_lora_layers", 64)
+
+    # Part C: `config/parsers` `MAX_HIDDEN_LAYERS = 4096`
+    raw_layers = z3.BitVec("raw_num_hidden_layers", 64)
+
+    premises: list[z3.BoolRef] = [
+        z3.UGE(packed_keep, BV64(1, 64)),
+        z3.UGE(pack_layers, BV64(1, 64)),
+        z3.ULE(pack_layers, BV64(4096, 64)),
+        z3.UGE(bpe, BV64(1, 64)),
+        z3.UGE(num_layers, BV64(1, 64)),
+        z3.ULE(num_layers, BV64(4096, 64)),
+        z3.ULT(core_start, core_end),
+        z3.ULE(core_end, num_layers),
+    ]
+
+    # Exact 128-bit product for `packed_keep * pack_layers * bpe`:
+    # (first product `packed_keep * pack_layers` <= 2^64 * 4096 < 2^76, then * bpe <= 2^140 -> use 192-bit!)
+    pk192 = z3.ZeroExt(128, packed_keep)
+    pl192 = z3.ZeroExt(128, pack_layers)
+    bpe192 = z3.ZeroExt(128, bpe)
+    U64_MAX_192 = z3.BitVecVal((1 << 64) - 1, 192)
+    step1_192 = pk192 * pl192
+    step2_192 = step1_192 * bpe192
+    pack_no_ovf = z3.And(z3.ULE(step1_192, U64_MAX_192), z3.ULE(step2_192, U64_MAX_192))
+
+    coda_sum65 = z3.ZeroExt(1, core_end) + z3.ZeroExt(1, coda_layers)
+    coda_no_ovf = z3.ULE(coda_sum65, U64_MAX_65)
+
+    # Mutation bug: wrapping `packed_keep * pack_layers * bpe` and wrapping `core_end + coda_layers`.
+    if mutated:
+        pack_fits = z3.ULE(packed_keep * pack_layers * bpe, avail)
+        coda_valid = z3.ULE(core_end + coda_layers, num_layers)
+    else:
+        pack_fits = z3.And(pack_no_ovf, z3.ULE(packed_keep * pack_layers * bpe, avail))
+        coda_valid = z3.And(coda_no_ovf, z3.ULE(core_end + coda_layers, num_layers))
+
+    parser_admits = z3.And(z3.UGE(raw_layers, BV64(1, 64)), z3.ULE(raw_layers, BV64(4096, 64)))
+
+    prop_pack = z3.Implies(pack_fits, z3.ULE(step2_192, z3.ZeroExt(128, avail)))
+    prop_coda = z3.Implies(coda_valid, z3.ULE(coda_sum65, z3.ZeroExt(1, num_layers)))
+    prop_parser = z3.Implies(parser_admits, z3.ULE(raw_layers, BV64(4096, 64)))
+    return premises, [z3.Not(z3.And(prop_pack, prop_coda, prop_parser))]
+
+
+def build_k20_spark_model_vision_ddtree_peel(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K20: `spark-model` `glm_target_size <= MAX_DIM`, `ddtree_ancestor_attention_exact` rejection, & `LmHeadPeelHook` BF16/non-null."""
+    MAX_DIM = z3.IntVal(1280)
+
+    # Part A: `vision_preprocess::glm_target_size` (`max_side = max(MAX_DIM / grid_unit, 1) * grid_unit`)
+    grid_unit = z3.Int("grid_unit")
+    q_max = z3.Int("max_dim_div_grid")
+    r_max = z3.Int("max_dim_rem_grid")
+    rounded_h = z3.Int("rounded_h")
+    rounded_w = z3.Int("rounded_w")
+
+    # Part B: `ddtree_ancestor_attention_exact_for` (`qwen3_attention/trait_impl.rs:38-54`)
+    # dtype: 0 = Fp8, 1 = Nvfp4, 2 = Bf16, 3 = Other
+    kv_dtype = z3.Int("ddtree_kv_dtype")
+    bf16_kernel = z3.Bool("qwen_bf16_tree_kernel_loaded")
+    has_hd_ovr = z3.Bool("has_head_dim_override")
+    hd_ovr = z3.Int("head_dim_override")
+    is_mla = z3.Bool("is_mla")
+    has_sliding = z3.Bool("has_sliding_window")
+    bitfp4_kv = z3.Bool("bitfp4_kv_active")
+
+    # Part C: `LmHeadPeelHook::from_store` BF16 + non-null + checked Kronecker dims
+    u_is_bf16 = z3.Bool("spike_u_bf16")
+    u_non_null = z3.Bool("spike_u_non_null")
+    vt_is_bf16 = z3.Bool("spike_vt_bf16")
+    vt_non_null = z3.Bool("spike_vt_non_null")
+    spike_rank = z3.Int("spike_rank")
+
+    premises: list[z3.BoolRef] = [
+        grid_unit >= 1,
+        grid_unit <= 1280,
+        q_max >= 1,
+        r_max >= 0,
+        r_max < grid_unit,
+        MAX_DIM == q_max * grid_unit + r_max,
+        rounded_h >= 0,
+        rounded_h <= 10000,
+        rounded_w >= 0,
+        rounded_w <= 10000,
+        kv_dtype >= 0,
+        kv_dtype <= 3,
+        hd_ovr >= 64,
+        hd_ovr <= 1024,
+        spike_rank >= 0,
+        spike_rank <= 128,
+    ]
+
+    max_side = q_max * grid_unit
+    raw_th = z3.If(rounded_h >= 1, rounded_h, z3.IntVal(1)) * grid_unit
+    raw_tw = z3.If(rounded_w >= 1, rounded_w, z3.IntVal(1)) * grid_unit
+
+    indirection_ok = z3.Or(kv_dtype == 0, kv_dtype == 1, z3.And(kv_dtype == 2, bf16_kernel))
+    wide_hd = z3.And(has_hd_ovr, hd_ovr > 256)
+
+    # Mutation bug: omit `.min(max_side)` clamp in `glm_target_size`, omit `bitfp4_kv` rejection
+    # in `ddtree_ancestor_attention_exact_for`, and omit `!ptr.is_null()` in `LmHeadPeelHook`.
+    if mutated:
+        target_h = raw_th
+        target_w = raw_tw
+        ddtree_exact = z3.And(z3.Not(wide_hd), z3.Not(is_mla), z3.Not(has_sliding), indirection_ok)
+        peel_admitted = z3.And(u_is_bf16, vt_is_bf16, spike_rank >= 1, spike_rank <= 64)
+    else:
+        target_h = z3.If(raw_th <= max_side, raw_th, max_side)
+        target_w = z3.If(raw_tw <= max_side, raw_tw, max_side)
+        ddtree_exact = z3.And(
+            z3.Not(wide_hd),
+            z3.Not(is_mla),
+            z3.Not(has_sliding),
+            z3.Not(bitfp4_kv),
+            indirection_ok,
+        )
+        peel_admitted = z3.And(
+            u_is_bf16,
+            u_non_null,
+            vt_is_bf16,
+            vt_non_null,
+            spike_rank >= 1,
+            spike_rank <= 64,
+        )
+
+    prop_vision = z3.And(
+        target_h >= grid_unit,
+        target_h <= MAX_DIM,
+        target_w >= grid_unit,
+        target_w <= MAX_DIM,
+    )
+    prop_ddtree = z3.Implies(
+        ddtree_exact,
+        z3.And(z3.Not(wide_hd), z3.Not(is_mla), z3.Not(has_sliding), z3.Not(bitfp4_kv), indirection_ok),
+    )
+    prop_peel = z3.Implies(
+        peel_admitted,
+        z3.And(u_is_bf16, u_non_null, vt_is_bf16, vt_non_null, spike_rank >= 1, spike_rank <= 64),
+    )
+    return premises, [z3.Not(z3.And(prop_vision, prop_ddtree, prop_peel))]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -534,8 +1336,11 @@ THEOREM_SPECS: tuple[
     ),
     (
         "K7_XGrammarObjectPropsClampNoOverflow",
-        "forall n in 2..=256, maxProperties in 0..2^53: i64 clamp + saturating_sub(1) prevents i32 wrap OOB panic in xgrammar",
-        ("crates/xgrammar/src/schema/gen_object_props_constrained.rs",),
+        "forall n in 2..=256, maxProperties/arrayBounds in 0..2^53: i64 clamp + exact signed i32::saturating_sub(1) & gen_array i32::try_from prevent i32 wrap OOB panic",
+        (
+            "crates/xgrammar/src/schema/gen_object_props_constrained.rs",
+            "crates/xgrammar/src/schema/gen_array.rs",
+        ),
         build_k7_xgrammar_object_props_clamp,
     ),
     (
@@ -565,6 +1370,108 @@ THEOREM_SPECS: tuple[
         ),
         build_k10_kv_spill_and_turbo3_bounds,
     ),
+    (
+        "K11_FactoryNemotronSsmReserveAndUmaFloor",
+        "forall Nemotron-H Mamba-2 geometry & KV pool sizing inputs: Step-6 reserves full h+conv bytes and UMA safety floor + aux_block_bytes hold unconditionally even when prefix cache is disabled",
+        (
+            "crates/spark-model/src/factory/build.rs",
+            "crates/spark-model/src/model/ssm_state_geometry.rs",
+        ),
+        build_k11_factory_nemotron_ssm_and_uma_floor,
+    ),
+    (
+        "K12_BufferSizesMoeSortAndMtpFloors",
+        "forall MoE/MTP dims: gate_logits >= max(2*m*E, 12*m*top_k + 4*(E+1)), ssm_ba >= 4*h, and ssm_gates >= 2*h",
+        ("crates/spark-runtime/src/buffers/sizes.rs",),
+        build_k12_buffer_sizes_moe_sort_and_mtp_floors,
+    ),
+    (
+        "K13_QuantSelfVerifySlotStride16Bounds",
+        "forall slot in 0..=63, block_rows in 1..=16: REJECTION_SLOT_STRIDE==16 admits all 64 slots within REJECTION_Q_ROW_CAP==1024 without aliasing and rejects slot>=64",
+        (
+            "crates/spark-model/src/speculative_quant_verify.rs",
+            "crates/spark-server/src/scheduler/verify_quant_self.rs",
+            "crates/spark-model/src/model/trait_impl/device_topk.rs",
+        ),
+        build_k13_quant_self_verify_slot_stride16,
+    ),
+    (
+        "K14_SchedulerPrefillChunkAndSwapResumeBounds",
+        "forall block_size in {16,32,64,128}, limit, remaining & batch counts: bounded_len <= limit and resume_swapped_sequences enforces active + prefilling < max_batch_size",
+        (
+            "crates/spark-server/src/scheduler/prefill_chunk_policy.rs",
+            "crates/spark-server/src/scheduler/prefill_slo.rs",
+            "crates/spark-server/src/scheduler/mod_helpers.rs",
+        ),
+        build_k14_scheduler_prefill_and_swap_resume,
+    ),
+    (
+        "K15_SparkServerRouteSecurityAndStoreLiveness",
+        "forall spark-server routes, image counts, conversation mutations & TPM budgets: GENERATION_PATHS subset of auth ∩ fault_rejection, image_admission enforces <=8/vision/!yarn, ConversationStore keeps metadata bounded & next_item_seq monotonic, and RateLimiter clamped reservation is live",
+        (
+            "crates/spark-server/src/main_modules/mem_watch.rs",
+            "crates/spark-server/src/auth.rs",
+            "crates/spark-server/src/main_modules/middleware.rs",
+            "crates/spark-server/src/api/chat/image_admission.rs",
+            "crates/spark-server/src/conversation_store.rs",
+            "crates/spark-server/src/rate_limiter.rs",
+        ),
+        build_k15_spark_server_route_security_and_store,
+    ),
+    (
+        "K16_AtlasQuantBudgetDominanceAndDfloat4Validation",
+        "forall reverse_water_filling budgets, bit_budget u64 sums & dfloat4::from_bytes lengths: downgrade strictly progresses toward total_bytes <= target_bytes and u64 checked_add prevents wraparound bypass",
+        (
+            "crates/atlas-quant/src/reverse_water_filling.rs",
+            "crates/atlas-quant/src/bit_budget.rs",
+            "crates/atlas-quant/src/dfloat4.rs",
+        ),
+        build_k16_atlas_quant_budget_and_dfloat4,
+    ),
+    (
+        "K17_XGrammarArrayUtf8FsmAndStopBitmaskSafety",
+        "forall array bounds, Unicode scalar values, FSM states & stop tokens: gen_array i32::try_from is lossless, char_range excludes overlong/surrogates, fsm/simplify blocks Case-2 transitive over-merge via !uf.contains, and set_token_bitmask unconditionally applies override_stop_tokens",
+        (
+            "crates/xgrammar/src/schema/gen_array.rs",
+            "crates/xgrammar/src/grammar/functor/char_range.rs",
+            "crates/xgrammar/src/fsm/simplify.rs",
+            "crates/xgrammar/src/matcher/fill.rs",
+        ),
+        build_k17_xgrammar_array_utf8_fsm_stop,
+    ),
+    (
+        "K18_SparkRuntimeKvZeroRadixSpillAndSamplerSafety",
+        "forall KV blocks, RadixTree HSS transitions, KvSpillManager files & sampler budgets: zero_block checks block < num_blocks, RadixTree conserves HSS disk refs (old_disk != disk_id), KvSpillManager matches recorded_files sum, and candidate_budget uses saturating_add",
+        (
+            "crates/spark-runtime/src/kv_cache/paged_impl.rs",
+            "crates/spark-runtime/src/radix_tree/inner.rs",
+            "crates/spark-runtime/src/kv_spill.rs",
+            "crates/spark-runtime/src/sampler/sample_impl.rs",
+            "crates/spark-runtime/src/sampler/device_topk.rs",
+        ),
+        build_k18_spark_runtime_kv_radix_spill_sampler,
+    ),
+    (
+        "K19_AtlasCorePackLoopAdapterAndParserBounds",
+        "forall u64 ExpertPack dims, LoopAdapter coda spans & config.json layers: checked_mul/checked_add reject u64 overflow and parsers enforce 1..=MAX_HIDDEN_LAYERS (4096)",
+        (
+            "crates/atlas-core/src/config/deepseek_v41_pack.rs",
+            "crates/atlas-core/src/config/loop_adapter.rs",
+            "crates/atlas-core/src/config.rs",
+            "crates/atlas-core/src/config/parsers/deepseek_v4.rs",
+        ),
+        build_k19_atlas_core_pack_loop_parser,
+    ),
+    (
+        "K20_SparkModelVisionDdtreeAndPeelHookSafety",
+        "forall vision grid units, DDTree layer configs & LmHeadPeelHook tensors: glm_target_size <= MAX_DIM (1280), ddtree_ancestor_attention_exact rejects wide-HD/MLA/sliding/BitFP4, and LmHeadPeelHook requires non-null BF16",
+        (
+            "crates/spark-model/src/vision_preprocess.rs",
+            "crates/spark-model/src/layers/qwen3_attention/trait_impl.rs",
+            "crates/spark-model/src/factory/qwen4_lmhead_bf16.rs",
+        ),
+        build_k20_spark_model_vision_ddtree_peel,
+    ),
 )
 
 SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -574,6 +1481,26 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"fn effective_kv_ssm_cache_slots_for_pool",
             r"ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP",
             r"drafter\.vocab_size\s*>=\s*config\.vocab_size",
+            r"fn\s+compute_raw_budget_blocks",
+            r"fn\s+estimate_step6_state_reserve_bytes",
+            r"checked_ssm_state_bytes",
+            r"fn\s+plan_kv_pool_blocks",
+        ),
+    ),
+    (
+        "crates/spark-model/src/model/ssm_state_geometry.rs",
+        (
+            r"fn\s+checked_ssm_state_bytes",
+            r"config\.mamba_num_heads\s*>\s*0\s*&&\s*config\.mamba_head_dim\s*>\s*0",
+        ),
+    ),
+    (
+        "crates/spark-model/src/model/trait_impl/verify_qwen4_batched.rs",
+        (
+            r"QWEN4_BATCHED_VERIFY_QSA_DENSE_PREFIX_BIT:\s*usize\s*=\s*1usize\s*<<\s*17",
+            r"QWEN4_BATCHED_VERIFY_QSA_SPARSE_BIT:\s*usize\s*=\s*1usize\s*<<\s*18",
+            r"QWEN4_BATCHED_VERIFY_QSA_SPARSE_JOURNAL_BIT:\s*usize\s*=\s*1usize\s*<<\s*27",
+            r"QWEN4_BATCHED_VERIFY_LMHEAD_1BIT_BIT:\s*usize\s*=\s*1\s*<<\s*28",
         ),
     ),
     (
@@ -588,6 +1515,13 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             r"fn effective_fq4_uma_headroom_bytes",
             r"fn resolve_fq4_resident_slots",
+        ),
+    ),
+    (
+        "crates/spark-server/src/main.rs",
+        (
+            r"main_modules::swap_env::init\(\)",
+            r"main_modules::swap_env::record_profile_set",
         ),
     ),
     (
@@ -617,10 +1551,25 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (r"fn\s+resolve_effective_kv_dtype_str",),
     ),
     (
+        "crates/spark-server/src/main_modules/serve_phases/fit_estimate.rs",
+        (
+            r"merged_gate_up_bytes:\s*usize",
+            r"kv_bytes:\s*usize",
+        ),
+    ),
+    (
         "crates/spark-server/src/scheduler/think_budget_nudge.rs",
         (
             r"fn\s+should_defer_eom_for_grammar",
             r"enum\s+ChannelClosePolicy",
+            r"fn\s+resolve_muse_glimmer_close_policy",
+        ),
+    ),
+    (
+        "crates/spark-server/src/muse_glimmer.rs",
+        (
+            r"pub\s+enum\s+ChannelCloseTarget",
+            r"pub\s+fn\s+build_specific_tool_channel_close_tail",
         ),
     ),
     (
@@ -649,28 +1598,257 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         ),
     ),
     (
+        "crates/xgrammar/src/schema/gen_array.rs",
+        (
+            r"fn\s+bound_to_i32",
+            r"i32::try_from\(value\)",
+        ),
+    ),
+    (
+        "crates/xgrammar/src/grammar/functor/char_range.rs",
+        (
+            r"pub\s+const\s+MIN_2B:\s*u32\s*=\s*0xC280",
+            r"pub\s+const\s+MIN_3B:\s*u32\s*=\s*0xE0A080",
+            r"pub\s+const\s+MIN_4B:\s*u32\s*=\s*0xF0908080",
+            r"fn\s+add_3byte_range_excluding_surrogates",
+        ),
+    ),
+    (
+        "crates/xgrammar/src/fsm/simplify.rs",
+        (
+            r"!uf\.contains\(i\s+as\s+i32\)",
+            r"uf\.contains\(sibling\s+as\s+i32\)",
+        ),
+    ),
+    (
+        "crates/xgrammar/src/matcher/fill.rs",
+        (
+            r"fn\s+set_token_bitmask",
+            r"override_stop_tokens",
+            r"for\s+&id\s+in\s+self\.stop_token_ids\(\)",
+        ),
+    ),
+    (
         "crates/spark-runtime/src/kv_spill.rs",
-        (r"checked_add\(estimated_bytes\)",),
+        (
+            r"checked_add\(estimated_bytes\)",
+            r"recorded_files:\s*HashMap<u64,\s*u64>",
+            r"self\.recorded_files\.remove\(&id\)",
+        ),
     ),
     (
         "crates/spark-runtime/src/kv_cache.rs",
         (r"\.div_ceil\(8\)",),
     ),
     (
+        "crates/spark-runtime/src/kv_cache/paged_impl.rs",
+        (
+            r"pub\s+fn\s+zero_block\(",
+            r"block\s*<\s*self\.num_blocks",
+            r"checked_mul\(layer\.k_block_stride\)",
+        ),
+    ),
+    (
         "crates/spark-runtime/src/radix_tree/inner.rs",
-        (r"struct\s+SubblockPinGroup",),
+        (
+            r"struct\s+SubblockPinGroup",
+            r"old_disk\s*!=\s*u32::MAX\s*&&\s*old_disk\s*!=\s*disk_id",
+            r"hss_active\s*&&\s*disk_id\s*!=\s*u32::MAX\s*&&\s*old_disk\s*!=\s*disk_id",
+        ),
+    ),
+    (
+        "crates/spark-runtime/src/buffers/sizes.rs",
+        (
+            r"add!\(mul!\(12,\s*m,\s*top_k\),\s*mul!\(4,\s*add!\(config\.num_experts,\s*1\)\)\)",
+            r"\.max\(mul!\(4,\s*h\)\)",
+            r"\.max\(mul!\(2,\s*h\)\)",
+        ),
+    ),
+    (
+        "crates/spark-runtime/src/sampler/sample_impl.rs",
+        (
+            r"fn\s+scale_finite_logits",
+            r"\(v\s*-\s*max_raw\)\s*/\s*temperature",
+        ),
+    ),
+    (
+        "crates/spark-runtime/src/sampler/device_topk.rs",
+        (
+            r"GUMBEL_MIN_TEMPERATURE",
+            r"\.saturating_add\(lowered\.len\(\)\)",
+            r"\.saturating_add\(extra_lowered\)",
+        ),
+    ),
+    (
+        "crates/spark-model/src/speculative_quant_verify.rs",
+        (
+            r"pub\s+const\s+REJECTION_SLOT_STRIDE:\s*usize\s*=\s*QUANT_VERIFY_MAX_BLOCK_ROWS",
+            r"fn\s+validate_verify_qrow_bounds",
+            r"\.checked_mul\(REJECTION_SLOT_STRIDE\)",
+        ),
+    ),
+    (
+        "crates/spark-model/src/model/trait_impl/device_topk.rs",
+        (
+            r"pub\s+const\s+REJECTION_Q_STRIDE:\s*usize\s*=\s*20",
+            r"pub\s+const\s+REJECTION_Q_ROW_CAP:\s*usize\s*=\s*1024",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/verify_quant_self.rs",
+        (
+            r"validate_verify_qrow_bounds\(a\.seq\.slot_idx,\s*block_rows\)",
+            r"fn\s+dispatch_quant_self_verify_frame",
+            r"abandon_quant_self_verify_frame",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/prefill_chunk_policy.rs",
+        (
+            r"pub\s+fn\s+bounded_len",
+            r"if\s+limit\s*<\s*align\s*\{\s*limit\s*\}",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/prefill_slo.rs",
+        (
+            r"fn\s+smallest_chunk",
+            r"if\s+r\s*<\s*align\s*\{\s*r\s*\}",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/mod_helpers.rs",
+        (
+            r"active\.is_empty\(\)\s*&&\s*prefilling\.is_empty\(\)\s*&&\s*swapped\.is_empty\(\)",
+            r"active\.len\(\)\.saturating_add\(prefilling\.len\(\)\)\s*<\s*max_batch_size",
+        ),
+    ),
+    (
+        "crates/spark-server/src/scheduler/mod.rs",
+        (
+            r"fn\s+select_gate_arm",
+            r"for\s+p\s+in\s+prefilling\.iter_mut\(\)",
+            r"kv_headroom::finish_rows_without_kv_headroom",
+            r"!\s*did_mixed_step\s*&&\s*let\s+Some\(rows\)\s*=\s*kv_row_headroom",
+        ),
     ),
     (
         "crates/spark-server/src/main_modules/mem_watch.rs",
         (
+            r"const\s+GENERATION_PATHS:\s*&\[&str\]",
             r'"/decisions"',
             r'"/systemone"',
             r'"/v1/systemone"',
         ),
     ),
     (
+        "crates/spark-server/src/auth.rs",
+        (
+            r"pub\s+fn\s+required_scope",
+            r'"/decisions"\s*\|\s*"/systemone"',
+            r'path\.starts_with\("/v1/"\)',
+        ),
+    ),
+    (
         "crates/spark-server/src/main_modules/middleware.rs",
-        (r"fn\s+is_rate_limited_path",),
+        (
+            r"fn\s+is_rate_limited_path",
+            r"pub\(crate\)\s+fn\s+fault_rejection",
+            r'matches!\(path,\s*"/decisions"\s*\|\s*"/systemone"\)',
+        ),
+    ),
+    (
+        "crates/spark-server/src/api/chat/image_admission.rs",
+        (
+            r"fn\s+validate\(",
+            r"if\s+image_count\s*>\s*8",
+            r"if\s+yarn_context",
+        ),
+    ),
+    (
+        "crates/spark-server/src/conversation_store.rs",
+        (
+            r"pub\s+fn\s+validate_metadata",
+            r"pub\s+const\s+MAX_METADATA_ENTRIES:\s*usize\s*=\s*16",
+            r"next_item_seq:\s*u64",
+            r"c\.next_item_seq\s*=\s*seq_start\.saturating_add",
+        ),
+    ),
+    (
+        "crates/spark-server/src/rate_limiter.rs",
+        (
+            r"pub\s+fn\s+clamp_reservation",
+            r"estimated_tokens\.min\(burst_tpm\)",
+        ),
+    ),
+    (
+        "crates/atlas-quant/src/reverse_water_filling.rs",
+        (
+            r"pub\s+fn\s+allocate_discrete_qtip_bits",
+            r"while\s+used_bytes_u128\s*>\s*u128::from\(target_bytes\)",
+            r"\(pb\s*<\s*cur_bytes\)\.then_some",
+        ),
+    ),
+    (
+        "crates/atlas-quant/src/bit_budget.rs",
+        (
+            r"pub\s+fn\s+allocate_kl_guided_budget",
+            r"\.checked_add\(hull\[0\]\.bytes\)",
+        ),
+    ),
+    (
+        "crates/atlas-quant/src/dfloat4.rs",
+        (
+            r"pub\s+fn\s+from_bytes",
+            r"cur\.checked_add\(len\)\.is_none_or",
+            r"\.checked_mul\(72\)",
+        ),
+    ),
+    (
+        "crates/atlas-core/src/config/deepseek_v41_pack.rs",
+        (
+            r"pub\s+fn\s+checked_resident_bytes",
+            r"\.checked_mul\(self\.bytes_per_expert\)",
+        ),
+    ),
+    (
+        "crates/atlas-core/src/config/loop_adapter.rs",
+        (
+            r"meta\.core_end\s*\.checked_add\(meta\.coda_lora_layers\)",
+            r"is_some_and\(\|end\|\s*end\s*<=\s*num_hidden_layers\)",
+        ),
+    ),
+    (
+        "crates/atlas-core/src/config.rs",
+        (r"pub\s+const\s+MAX_HIDDEN_LAYERS:\s*usize\s*=\s*4096",),
+    ),
+    (
+        "crates/atlas-core/src/config/parsers/deepseek_v4.rs",
+        (r"\(1\.\.=super::super::MAX_HIDDEN_LAYERS\)\.contains",),
+    ),
+    (
+        "crates/spark-model/src/vision_preprocess.rs",
+        (
+            r"const\s+MAX_DIM:\s*u32\s*=\s*1280",
+            r"fn\s+glm_target_size",
+            r"let\s+max_side\s*=\s*\(MAX_DIM\s*/\s*grid_unit\)\.max\(1\)\s*\*\s*grid_unit",
+        ),
+    ),
+    (
+        "crates/spark-model/src/layers/qwen3_attention/trait_impl.rs",
+        (
+            r"fn\s+ddtree_ancestor_attention_exact_for",
+            r"head_dim_override\.is_some_and\(\|hd\|\s*hd\s*>\s*256\)",
+            r"bitfp4_kv_active",
+        ),
+    ),
+    (
+        "crates/spark-model/src/factory/qwen4_lmhead_bf16.rs",
+        (
+            r"struct\s+LmHeadPeelHook",
+            r"u\.dtype\s*==\s*WeightDtype::BF16\s*&&\s*!u\.ptr\.is_null\(\)",
+            r"a\.dtype\s*==\s*WeightDtype::BF16\s*&&\s*!a\.ptr\.is_null\(\)",
+        ),
     ),
     (
         "crates/spark-server/src/api/model_control.rs",
@@ -690,12 +1868,45 @@ FORBIDDEN_SOURCE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 )
 
 
+def uncoupled_bound_sources() -> list[str]:
+    """Return any `bound_sources` declared in `THEOREM_SPECS` missing from `SOURCE_COUPLING_RULES`."""
+    bound = {src for _name, _stmt, srcs, _builder in THEOREM_SPECS for src in srcs}
+    ruled = {rel for rel, _pats in SOURCE_COUPLING_RULES}
+    return sorted(bound - ruled)
+
+
+def _verify_live_generation_route_matrix(missing: list[str]) -> None:
+    """Dynamically extract `GENERATION_PATHS` from `mem_watch.rs` and assert auth + fault coverage."""
+    mem_watch_text = (ROOT / "crates/spark-server/src/main_modules/mem_watch.rs").read_text("utf-8")
+    auth_text = (ROOT / "crates/spark-server/src/auth.rs").read_text("utf-8")
+    mw_text = (ROOT / "crates/spark-server/src/main_modules/middleware.rs").read_text("utf-8")
+    m = re.search(r"const\s+GENERATION_PATHS:\s*&\[&str\]\s*=\s*&\[(.*?)\];", mem_watch_text, re.S)
+    if not m:
+        missing.append("mem_watch.rs: unable to extract GENERATION_PATHS array")
+        return
+    gen_paths = re.findall(r'"([^"]+)"', m.group(1))
+    if not gen_paths:
+        missing.append("mem_watch.rs: GENERATION_PATHS array is empty")
+        return
+    for p in gen_paths:
+        if p.startswith("/v1/"):
+            continue
+        quoted = f'"{p}"'
+        if quoted not in auth_text:
+            missing.append(f"auth.rs: GENERATION_PATHS entry {quoted} missing from required_scope")
+        if quoted not in mw_text:
+            missing.append(f"middleware.rs: GENERATION_PATHS entry {quoted} missing from fault_rejection")
+
+
 def verify_source_coupling() -> tuple[KrakenTheoremResult, dict[str, str]]:
     """K6: Verify live production Rust & YAML files still implement the modeled guards."""
     t0 = time.perf_counter()
     digests: dict[str, str] = {}
     missing: list[str] = []
     bound: list[str] = []
+    uncoupled = uncoupled_bound_sources()
+    for rel in uncoupled:
+        missing.append(f"{rel}: declared in THEOREM_SPECS.bound_sources with ZERO SOURCE_COUPLING_RULES")
     for rel, patterns in SOURCE_COUPLING_RULES:
         bound.append(rel)
         path = ROOT / rel
@@ -719,6 +1930,7 @@ def verify_source_coupling() -> tuple[KrakenTheoremResult, dict[str, str]]:
         for pat in patterns:
             if re.search(pat, text):
                 missing.append(f"{rel}: forbidden pattern `{pat}` present")
+    _verify_live_generation_route_matrix(missing)
     if missing:
         raise AssertionError(
             "K6_SourceCoupledProductionFidelity FAILED (model-to-code drift detected):\n  - "
@@ -731,8 +1943,8 @@ def verify_source_coupling() -> tuple[KrakenTheoremResult, dict[str, str]]:
             status="PROVED (SOURCE-COUPLED)",
             elapsed_ms=round(elapsed_ms, 2),
             statement=(
-                f"all {len(SOURCE_COUPLING_RULES)} live production Rust/YAML files match their "
-                "modeled formal guards and SHA-256 digests are recorded in TCB attestation"
+                f"all {len(SOURCE_COUPLING_RULES)} live production Rust/YAML files (100% of bound_sources) "
+                "match their modeled formal guards and SHA-256 digests are recorded in TCB attestation"
             ),
             bound_sources=tuple(bound),
         ),

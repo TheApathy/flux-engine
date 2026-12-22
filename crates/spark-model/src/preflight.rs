@@ -46,8 +46,17 @@ pub fn preflight(store: &WeightStore, config: &ModelConfig, use_speculative: boo
     // consumability. The only model family where Atlas currently bails
     // rather than ignoring extra MTP layers is MiniMax — but the check
     // itself is discovery-based, not name-based.
-    let expected_end = config.pp_layer_offset + config.num_hidden_layers;
-    if use_speculative && max_layer_idx + 1 > expected_end {
+    let expected_end = config
+        .pp_layer_offset
+        .checked_add(config.num_hidden_layers)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Pre-flight: pp_layer_offset ({}) + num_hidden_layers ({}) overflows",
+                config.pp_layer_offset,
+                config.num_hidden_layers,
+            )
+        })?;
+    if use_speculative && max_layer_idx >= expected_end {
         check_mtp_consumability(config)?;
     }
 
@@ -164,9 +173,8 @@ fn check_layer_count(store: &WeightStore, config: &ModelConfig) -> Result<usize>
         .iter()
         .filter(|&&idx| idx >= pp_start && idx < expected_end)
         .count();
-    if max_idx + 1 < expected_end
-        || (config.pp_world_size > 1 && local_observed < config.num_hidden_layers)
-    {
+    let below_expected_end = expected_end > 0 && max_idx < expected_end - 1;
+    if below_expected_end || local_observed != config.num_hidden_layers {
         bail!(
             "Pre-flight: checkpoint has layers matching max_idx={} (local [{pp_start}..{expected_end}) count={local_observed}) \
              but config expects {} layers in [{pp_start}..{expected_end}). \
@@ -175,8 +183,8 @@ fn check_layer_count(store: &WeightStore, config: &ModelConfig) -> Result<usize>
             config.num_hidden_layers,
         );
     }
-    if max_idx + 1 > expected_end {
-        let extras = (max_idx + 1) - expected_end;
+    if max_idx >= expected_end {
+        let extras = (max_idx as u128 - expected_end as u128) + 1;
         tracing::info!(
             "Pre-flight: checkpoint has {extras} layer(s) beyond expected layer end {expected_end} \
              (max index {max_idx}). Treating extras as MTP/draft modules."
@@ -223,15 +231,13 @@ fn check_expert_count(store: &WeightStore, config: &ModelConfig) -> Result<()> {
         return Ok(());
     };
     let expected = config.num_experts;
-    if max_idx + 1 > expected {
+    if max_idx >= expected {
+        let observed_experts = (max_idx as u128) + 1;
         bail!(
-            "Pre-flight: checkpoint has experts 0..{} but config.num_experts = {}. \
-             Likely a different base-model variant (e.g. {}-expert re-quant shipped with \
-             a {}-expert config).",
-            max_idx + 1,
-            expected,
-            max_idx + 1,
-            expected,
+            "Pre-flight: checkpoint has experts 0..{observed_experts} (max index {max_idx}) \
+             but config.num_experts = {expected}. \
+             Likely a different base-model variant (e.g. {observed_experts}-expert re-quant \
+             shipped with a {expected}-expert config).",
         );
     }
     Ok(())
@@ -371,5 +377,61 @@ mod tests {
         short.pop();
         let short_refs: Vec<&str> = short.iter().map(String::as_str).collect();
         assert!(super::preflight(&store(&short_refs), &cfg, true).is_err());
+    }
+
+    #[test]
+    fn usize_max_expert_and_layer_indices_never_wrap_or_bypass_preflight() {
+        let mut cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "minimax_m2".to_string();
+        cfg.num_hidden_layers = 2;
+        cfg.num_experts = 128;
+        cfg.pp_world_size = 1;
+        cfg.pp_layer_offset = 0;
+
+        // Crafted `usize::MAX` expert index must fail `check_expert_count` without overflowing.
+        let max_u = usize::MAX;
+        let expert_tensor = format!("model.layers.0.mlp.experts.{max_u}.gate_proj.weight");
+        let st_bad_expert = store(&[
+            "model.embed_tokens.weight",
+            "model.layers.0.x",
+            "model.layers.1.x",
+            &expert_tensor,
+        ]);
+        assert!(super::preflight(&st_bad_expert, &cfg, false).is_err());
+
+        // Crafted `usize::MAX` extra layer index with `use_speculative = true` must trigger
+        // `check_mtp_consumability` (and fail for unsupported MiniMax) without wrapping.
+        let layer_tensor = format!("model.layers.{max_u}.x");
+        let st_bad_layer = store(&[
+            "model.embed_tokens.weight",
+            "model.layers.0.x",
+            "model.layers.1.x",
+            &layer_tensor,
+        ]);
+        assert!(super::preflight(&st_bad_layer, &cfg, true).is_err());
+    }
+
+    #[test]
+    fn single_gpu_truncated_checkpoint_missing_early_layers_fails_preflight() {
+        let mut cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "qwen3_next".to_string();
+        cfg.num_hidden_layers = 4;
+        cfg.num_experts = 0;
+        cfg.pp_world_size = 1;
+        cfg.pp_layer_offset = 0;
+
+        // Only the final layer (index 3) is present; layers 0..3 are missing.
+        let truncated = store(&["model.embed_tokens.weight", "model.layers.3.x"]);
+        assert!(super::preflight(&truncated, &cfg, false).is_err());
+
+        // All 4 layers present passes.
+        let complete = store(&[
+            "model.embed_tokens.weight",
+            "model.layers.0.x",
+            "model.layers.1.x",
+            "model.layers.2.x",
+            "model.layers.3.x",
+        ]);
+        assert!(super::preflight(&complete, &cfg, false).is_ok());
     }
 }

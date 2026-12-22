@@ -212,3 +212,42 @@ fn shortlist_gumbel_selector_maps_compact_ids_and_couples_with_target() {
         "CRN shortlist drafter and target agreed on only {matches}/200 steps"
     );
 }
+
+#[test]
+fn select_gumbel_shortlist_guards_inactive_spec_matches_f32_cuda_and_handles_extreme_overflow() {
+    let row = bf16_bytes(&[16.0, 16.0]);
+    let inactive = GumbelDraftSpec {
+        seed: 42,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        min_p: 0.0,
+        step0_abs_pos: 22,
+    };
+    assert_eq!(select_gumbel_shortlist_bf16(&row, None, inactive, 22), None);
+    let nan_spec = GumbelDraftSpec {
+        temperature: f32::NAN,
+        ..inactive
+    };
+    assert_eq!(select_gumbel_shortlist_bf16(&row, None, nan_spec, 22), None);
+
+    // CUDA f32 score tie at seed=42, pos=22, T=1e-5 must pick lower token id 0 (not 1 via f64).
+    let tie_spec = GumbelDraftSpec {
+        temperature: 1.0e-5,
+        ..inactive
+    };
+    let (winner, _) = select_gumbel_shortlist_bf16(&row, None, tie_spec, 22).unwrap();
+    assert_eq!(winner, 0);
+
+    // Extreme negative logits [-2e33, -1e33] at T=1e-6 overflow raw/T to -Inf, so shifted
+    // scaling must pick the strictly higher token 1 with prob ~ 1.0 (not fabricated (0, 1.0)).
+    let extreme = bf16_bytes(&[-2.0e33, -1.0e33]);
+    let extreme_spec = GumbelDraftSpec {
+        temperature: GUMBEL_MIN_TEMPERATURE,
+        ..inactive
+    };
+    let (best_id, best_prob) =
+        select_gumbel_shortlist_bf16(&extreme, None, extreme_spec, 0).unwrap();
+    assert_eq!(best_id, 1);
+    assert!((best_prob - 1.0).abs() < 1e-6, "got prob={best_prob}");
+}

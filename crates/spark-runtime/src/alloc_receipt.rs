@@ -198,8 +198,8 @@ impl Receipt {
             freed_bytes: diff(b.free_bytes, a.free_bytes),
             frees: diff(b.frees, a.frees),
             small_allocs: diff(b.small_allocs, a.small_allocs),
-            rounded_net_bytes: signed(rounded_alloc) - signed(rounded_free),
-            pinned_net_bytes: signed(pinned) - signed(pinned_free),
+            rounded_net_bytes: signed(rounded_alloc).saturating_sub(signed(rounded_free)),
+            pinned_net_bytes: signed(pinned).saturating_sub(signed(pinned_free)),
             mem_available_delta_bytes: crate::startup_ledger::signed_delta(
                 start.mem_available,
                 end.mem_available,
@@ -210,7 +210,9 @@ impl Receipt {
     /// Requested minus freed device bytes plus net new page-locked host bytes:
     /// what the backend can account for.
     pub fn net_bytes(&self) -> i64 {
-        signed(self.requested_bytes) - signed(self.freed_bytes) + self.pinned_net_bytes
+        signed(self.requested_bytes)
+            .saturating_sub(signed(self.freed_bytes))
+            .saturating_add(self.pinned_net_bytes)
     }
 
     /// The part of the `MemAvailable` delta the backend counters do not
@@ -218,21 +220,23 @@ impl Receipt {
     /// allocations that bypass the backend.
     pub fn unattributed_bytes(&self) -> Option<i64> {
         self.mem_available_delta_bytes
-            .map(|delta| delta - self.net_bytes())
+            .map(|delta| delta.saturating_sub(self.net_bytes()))
     }
 
     fn accumulate(&mut self, other: &Receipt) {
-        self.requested_bytes += other.requested_bytes;
-        self.allocs += other.allocs;
-        self.freed_bytes += other.freed_bytes;
-        self.frees += other.frees;
-        self.small_allocs += other.small_allocs;
-        self.rounded_net_bytes += other.rounded_net_bytes;
-        self.pinned_net_bytes += other.pinned_net_bytes;
+        self.requested_bytes = self.requested_bytes.saturating_add(other.requested_bytes);
+        self.allocs = self.allocs.saturating_add(other.allocs);
+        self.freed_bytes = self.freed_bytes.saturating_add(other.freed_bytes);
+        self.frees = self.frees.saturating_add(other.frees);
+        self.small_allocs = self.small_allocs.saturating_add(other.small_allocs);
+        self.rounded_net_bytes = self
+            .rounded_net_bytes
+            .saturating_add(other.rounded_net_bytes);
+        self.pinned_net_bytes = self.pinned_net_bytes.saturating_add(other.pinned_net_bytes);
         self.mem_available_delta_bytes = self
             .mem_available_delta_bytes
             .zip(other.mem_available_delta_bytes)
-            .map(|(a, b)| a + b);
+            .map(|(a, b)| a.saturating_add(b));
     }
 
     fn minus(&self, other: &Receipt) -> Receipt {
@@ -242,12 +246,14 @@ impl Receipt {
             freed_bytes: self.freed_bytes.saturating_sub(other.freed_bytes),
             frees: self.frees.saturating_sub(other.frees),
             small_allocs: self.small_allocs.saturating_sub(other.small_allocs),
-            rounded_net_bytes: self.rounded_net_bytes - other.rounded_net_bytes,
-            pinned_net_bytes: self.pinned_net_bytes - other.pinned_net_bytes,
+            rounded_net_bytes: self
+                .rounded_net_bytes
+                .saturating_sub(other.rounded_net_bytes),
+            pinned_net_bytes: self.pinned_net_bytes.saturating_sub(other.pinned_net_bytes),
             mem_available_delta_bytes: self
                 .mem_available_delta_bytes
                 .zip(other.mem_available_delta_bytes)
-                .map(|(a, b)| a - b),
+                .map(|(a, b)| a.saturating_sub(b)),
         }
     }
 
@@ -334,7 +340,10 @@ impl PhaseReceipt {
     }
 }
 
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+
 struct Frame {
+    id: u64,
     phase: String,
     source: Source,
     start: Mark,
@@ -346,7 +355,7 @@ impl Frame {
     fn add_pass(&mut self, name: &str, receipt: Receipt) {
         match self.passes.iter_mut().find(|pass| pass.name == name) {
             Some(pass) => {
-                pass.instances += 1;
+                pass.instances = pass.instances.saturating_add(1);
                 pass.receipt.accumulate(&receipt);
             }
             None => self.passes.push(PassReceipt {
@@ -377,7 +386,7 @@ thread_local! {
 /// closes it too, so a later load never attaches to a dead frame.
 #[must_use = "a phase is measured until it is finished or dropped"]
 pub struct PhaseGuard {
-    depth: usize,
+    frame_id: u64,
     source: Source,
     log_on_drop: bool,
     closed: bool,
@@ -387,19 +396,20 @@ pub struct PhaseGuard {
 /// summed into it; a nested phase counts as one pass of its parent; a
 /// top-level phase is added to the load session.
 pub fn begin_phase(source: Source, phase: &str) -> PhaseGuard {
-    let depth = FRAMES.with(|frames| {
+    let frame_id = NEXT_FRAME_ID.fetch_add(1, Relaxed);
+    FRAMES.with(|frames| {
         let mut frames = frames.borrow_mut();
         frames.push(Frame {
+            id: frame_id,
             phase: phase.to_string(),
             source,
             start: source.mark(),
             passes: Vec::new(),
             pass_open: false,
         });
-        frames.len() - 1
     });
     PhaseGuard {
-        depth,
+        frame_id,
         source,
         log_on_drop: false,
         closed: false,
@@ -424,7 +434,8 @@ impl PhaseGuard {
         let end = self.source.mark();
         let frame = FRAMES.with(|frames| {
             let mut frames = frames.borrow_mut();
-            frames.truncate(self.depth + 1);
+            let pos = frames.iter().rposition(|f| f.id == self.frame_id)?;
+            frames.truncate(pos + 1);
             frames.pop()
         });
         let Some(frame) = frame else {
@@ -481,7 +492,7 @@ pub fn run_phase<T>(source: Source, phase: &str, body: impl FnOnce() -> T) -> (T
 #[must_use = "a pass is measured until the guard drops"]
 pub struct PassGuard {
     name: &'static str,
-    start: Option<(Source, Mark, usize)>,
+    start: Option<(Source, Mark, u64)>,
 }
 
 /// Count one loader pass into the innermost open phase on this thread.
@@ -490,14 +501,14 @@ pub struct PassGuard {
 pub fn pass(name: &'static str) -> PassGuard {
     FRAMES.with(|frames| {
         let mut frames = frames.borrow_mut();
-        let depth = frames.len();
         match frames.last_mut() {
             Some(frame) if !frame.pass_open => {
                 frame.pass_open = true;
                 let source = frame.source;
+                let frame_id = frame.id;
                 PassGuard {
                     name,
-                    start: Some((source, source.mark(), depth)),
+                    start: Some((source, source.mark(), frame_id)),
                 }
             }
             _ => PassGuard { name, start: None },
@@ -507,13 +518,13 @@ pub fn pass(name: &'static str) -> PassGuard {
 
 impl Drop for PassGuard {
     fn drop(&mut self) {
-        let Some((source, start, depth)) = self.start.take() else {
+        let Some((source, start, frame_id)) = self.start.take() else {
             return;
         };
         let receipt = Receipt::between(start, source.mark());
         FRAMES.with(|frames| {
             let mut frames = frames.borrow_mut();
-            if let Some(frame) = depth.checked_sub(1).and_then(|index| frames.get_mut(index)) {
+            if let Some(frame) = frames.iter_mut().rev().find(|f| f.id == frame_id) {
                 frame.pass_open = false;
                 frame.add_pass(self.name, receipt);
             }

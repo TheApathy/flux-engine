@@ -1391,6 +1391,7 @@ impl TransformerModel {
             ssm_pool,
             ssm_snapshots,
             leaf_logits_cache,
+            max_seq_len,
             max_blocks_per_seq,
             dummy_kv_block,
             profile,

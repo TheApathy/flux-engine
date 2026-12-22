@@ -48,7 +48,10 @@ impl EarleyParser {
             .expect("FSM-backed rule must have a per-rule FSM");
         let edges = fsm.fsm().edges(state.element_id as usize);
         for edge in edges {
-            if !edge.is_char_range() || (ch as i16) < edge.min || (ch as i16) > edge.max {
+            if !edge.is_char_range()
+                || i32::from(ch) < i32::from(edge.min)
+                || i32::from(ch) > edge.max
+            {
                 continue;
             }
             let mut next = state;

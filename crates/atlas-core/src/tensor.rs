@@ -22,16 +22,25 @@ pub struct TensorRef {
 }
 
 impl TensorRef {
-    /// Create a new tensor reference from a raw pointer and shape.
-    /// Assumes contiguous (row-major) layout.
-    pub fn new(ptr: u64, shape: Vec<usize>, dtype: DType) -> Self {
-        let strides = Self::contiguous_strides(&shape);
-        Self {
+    /// Fallible constructor returning `None` if contiguous stride computation overflows `usize`.
+    #[must_use]
+    pub fn try_new(ptr: u64, shape: Vec<usize>, dtype: DType) -> Option<Self> {
+        let strides = Self::checked_contiguous_strides(&shape)?;
+        Some(Self {
             ptr,
             shape,
             strides,
             dtype,
-        }
+        })
+    }
+
+    /// Create a new tensor reference from a raw pointer and shape.
+    /// Assumes contiguous (row-major) layout.
+    ///
+    /// # Panics
+    /// Panics if contiguous stride computation overflows `usize`.
+    pub fn new(ptr: u64, shape: Vec<usize>, dtype: DType) -> Self {
+        Self::try_new(ptr, shape, dtype).expect("TensorRef::contiguous_strides overflowed usize")
     }
 
     /// Total number of elements, returning `None` if the shape product overflows `usize`.
@@ -79,15 +88,13 @@ impl TensorRef {
         self.shape.len()
     }
 
-    /// Compute contiguous (C-order / row-major) strides from shape.
-    fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+    /// Compute contiguous (C-order / row-major) strides from shape, returning `None` on overflow.
+    fn checked_contiguous_strides(shape: &[usize]) -> Option<Vec<usize>> {
         let mut strides = vec![1usize; shape.len()];
         for i in (0..shape.len().saturating_sub(1)).rev() {
-            strides[i] = strides[i + 1]
-                .checked_mul(shape[i + 1])
-                .expect("TensorRef::contiguous_strides overflowed usize");
+            strides[i] = strides[i + 1].checked_mul(shape[i + 1])?;
         }
-        strides
+        Some(strides)
     }
 
     /// Raw pointer cast to a typed device pointer (for kernel launches).
@@ -130,5 +137,12 @@ mod tests {
     #[should_panic(expected = "contiguous_strides overflowed usize")]
     fn new_panics_on_stride_overflow() {
         let _ = TensorRef::new(0, vec![2, usize::MAX / 2, 4], DType::BF16);
+    }
+
+    #[test]
+    fn try_new_returns_none_on_zero_element_stride_overflow() {
+        assert!(TensorRef::try_new(0, vec![0, usize::MAX / 2, 4], DType::BF16).is_none());
+        let ok = TensorRef::try_new(0, vec![2, 3, 4], DType::BF16).unwrap();
+        assert_eq!(ok.strides, vec![12, 4, 1]);
     }
 }

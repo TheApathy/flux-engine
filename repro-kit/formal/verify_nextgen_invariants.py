@@ -2,19 +2,24 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """Z3 SMT formal verification suite for Flux / Atlas v0.9.18 invariants.
 
-Proves nineteen machine-checked safety, determinism, and equivalence theorems
-across speculative decoding (including Wave-15 maximal coupling, slot q-row
-non-aliasing/packing, and RNG domain separation), SM121a block-scaled FP8 Tensor
-Core arithmetic, 16-warp MoE worklist prefix scans, crossing-interval SSM
-checkpoints, multi-rank TP/EP prefix restore collective agreement, hybrid
-prefix-cache QSA/DFlash safety, GB10 display-carveout arena allocation,
-Wave-17 `v29_m256` scale-index bijection/SMEM bounds, QSA shared-v8 prefill
-safety, shared W4A8 deferred-overlap happens-before synchronization, and
-Wave-18 KEEP_LATE slab bijection/hole safety, block-table stride-bucket graph
-key disjointness, and ragged PLE descriptor packing/DFlash state-pool bounds.
+Proves twenty-three machine-checked safety, determinism, and equivalence
+theorems across speculative decoding (including Wave-15 maximal coupling,
+slot q-row non-aliasing/packing, and RNG domain separation), SM121a
+block-scaled FP8 Tensor Core arithmetic, 16-warp MoE worklist prefix scans,
+crossing-interval SSM checkpoints, multi-rank TP/EP prefix restore collective
+agreement, hybrid prefix-cache QSA/DFlash safety, GB10 display-carveout arena
+allocation, Wave-17 `v29_m256` scale-index bijection/SMEM bounds, QSA
+shared-v8 prefill safety, shared W4A8 deferred-overlap happens-before
+synchronization, and Wave-18 KEEP_LATE slab bijection/hole safety, block-table
+stride-bucket graph key disjointness (including live QSA sparse + 1-bit LM-head
+bits), ragged PLE descriptor packing/DFlash state-pool bounds, tANS warp tables,
+D4/E8 lattice packing, subspace KV addressing, and quant-draft exact verify.
 
 Every theorem searches for a counterexample over the full symbolic domain via Z3
-(`unsat` == mathematically proven with zero counterexamples).
+(`unsat` == mathematically proven with zero counterexamples). Audited theorems
+also expose `(premises, negated_conclusion)` builders with `mutated` toggles so
+`verify_spec_soundness.py` enforces Kraken Stage-3 Anti-Vacuity (`premises => SAT`)
+and Mutation Sensitivity (`mutated => SAT`).
 """
 
 from __future__ import annotations
@@ -81,20 +86,19 @@ def prove_splitmix64_bijection() -> ProofResult:
     )
 
 
-def prove_gumbel_speculative_equivalence() -> ProofResult:
-    """Theorem 2: Keyed Gumbel-Max speculative verify walk matches standalone Gumbel-Max."""
-    s = z3.Solver()
-    # Symbolic vocabulary V=4 across K=3 draft steps (plus bonus position 3),
-    # with deterministic tie-breaking on lower token index when perturbed scores tie.
+def build_t2_gumbel_speculative_equivalence(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """Builder for Theorem 2: coupled Gumbel-Max verify emits draft[j] on accept, standalone[j] on reject/bonus."""
     V, K = 4, 3
     score = [[z3.Real(f"score_{pos}_{v}") for v in range(V)] for pos in range(K + 1)]
     draft = [z3.Int(f"draft_{pos}") for pos in range(K)]
+    premises: list[z3.BoolRef] = []
     for pos in range(K):
-        s.add(draft[pos] >= 0, draft[pos] < V)
+        premises.extend([draft[pos] >= 0, draft[pos] < V])
 
     def gumbel_argmax(pos: int) -> z3.ArithRef:
-        # Canonical total-order argmax: v wins iff score[pos][v] >= score[pos][u] for u>v
-        # and score[pos][v] > score[pos][u] for u<v.
+        # Canonical total-order argmax: lower token ID wins ties.
         expr: z3.ArithRef = z3.IntVal(V - 1)
         for v in range(V - 2, -1, -1):
             conds = [score[pos][v] > score[pos][u] for u in range(v)] + [
@@ -105,33 +109,40 @@ def prove_gumbel_speculative_equivalence() -> ProofResult:
 
     standalone = [gumbel_argmax(pos) for pos in range(K + 1)]
 
-    # Speculative walk: accept longest prefix where draft[pos] == standalone[pos],
-    # then emit standalone[accepted_len] as the target/bonus token.
-    m0 = draft[0] == standalone[0]
+    # Production speculative walk: accept longest prefix where `draft[pos] == standalone[pos]`.
+    # Mutation bug: accept `draft[0]` unconditionally without verifying equality against target.
+    m0 = z3.BoolVal(True) if mutated else (draft[0] == standalone[0])
     m1 = z3.And(m0, draft[1] == standalone[1])
     m2 = z3.And(m1, draft[2] == standalone[2])
     accepted_len = z3.If(m2, 3, z3.If(m1, 2, z3.If(m0, 1, 0)))
 
+    # Genuine speculative emission: accepted prefix positions `j < accepted_len` emit `draft[j]`;
+    # position `j == accepted_len` emits the corrected/bonus target token `standalone[j]`.
     emitted = [
-        standalone[0],
-        z3.If(accepted_len >= 1, standalone[1], z3.IntVal(-1)),
-        z3.If(accepted_len >= 2, standalone[2], z3.IntVal(-1)),
+        z3.If(accepted_len >= 1, draft[0], standalone[0]),
+        z3.If(accepted_len >= 2, draft[1], z3.If(accepted_len == 1, standalone[1], z3.IntVal(-1))),
+        z3.If(accepted_len >= 3, draft[2], z3.If(accepted_len == 2, standalone[2], z3.IntVal(-1))),
         z3.If(accepted_len >= 3, standalone[3], z3.IntVal(-1)),
     ]
 
-    # Assert there exists a step j <= accepted_len where speculative emission differs
-    # from standalone Gumbel-Max decoding at the exact same token position j.
     mismatch = z3.Or(
         emitted[0] != standalone[0],
         z3.And(accepted_len >= 1, emitted[1] != standalone[1]),
         z3.And(accepted_len >= 2, emitted[2] != standalone[2]),
         z3.And(accepted_len >= 3, emitted[3] != standalone[3]),
     )
-    s.add(mismatch)
+    return premises, [mismatch]
+
+
+def prove_gumbel_speculative_equivalence() -> ProofResult:
+    """Theorem 2: Keyed Gumbel-Max speculative verify walk matches standalone Gumbel-Max."""
+    s = z3.Solver()
+    premises, neg_conc = build_t2_gumbel_speculative_equivalence(mutated=False)
+    s.add(*premises, *neg_conc)
     return _assert_unsat(
         s,
         "GumbelSpeculativeEquivalence",
-        "forall scores, drafts: coupled Gumbel-Max verify emits standalone argmax_v(l/T + g_v) at every accepted+bonus step",
+        "forall scores, drafts: coupled Gumbel-Max verify emitting draft[j] on accept and standalone[accepted_len] on reject/bonus matches standalone argmax_v(l/T + g_v) at every step",
     )
 
 
@@ -289,37 +300,49 @@ def prove_crossing_interval_ssm_checkpoint() -> ProofResult:
     )
 
 
-def prove_multirank_prefix_agree_deadlock_freedom() -> ProofResult:
-    """Theorem 6: Multi-rank prefix restore agreement prevents asymmetric collective prefill entry."""
-    s = z3.Solver()
+def build_t6_multirank_prefix_agree_deadlock_freedom(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """Builder for Theorem 6: collective min-agreement vs local rank restore prevents asymmetric prefill."""
     prompt_len = z3.Int("prompt_len")
-    s.add(prompt_len >= 1)
-
     kv0, kv1 = z3.Int("kv0"), z3.Int("kv1")
     ssm0, ssm1 = z3.Int("ssm0"), z3.Int("ssm1")
+    premises: list[z3.BoolRef] = [prompt_len >= 1]
     for v in (kv0, kv1, ssm0, ssm1):
-        s.add(v >= 0, v < prompt_len)
+        premises.extend([v >= 0, v < prompt_len])
 
     # Each rank's local usable restore anchor is min(kv_hit, ssm_snapshot_tokens).
     usable0 = z3.If(kv0 <= ssm0, kv0, ssm0)
     usable1 = z3.If(kv1 <= ssm1, kv1, ssm1)
 
-    # Collective min-agreement across ranks:
-    agreed = z3.If(usable0 <= usable1, usable0, usable1)
+    # Production behavior: collective all-reduce min agreement sets both ranks to `min(usable0, usable1)`.
+    # Mutation bug: each rank independently restores its own local `usable_r` without collective min.
+    if mutated:
+        restored0 = usable0
+        restored1 = usable1
+    else:
+        agreed = z3.If(usable0 <= usable1, usable0, usable1)
+        restored0 = agreed
+        restored1 = agreed
 
-    # Rank r can safely restore `agreed` without overrunning its own resident KV or SSM snapshot,
-    # AND both ranks compute the identical remaining prefill suffix `prompt_len - agreed > 0`.
-    unsafe_r0 = z3.Or(agreed > kv0, agreed > ssm0, agreed < 0)
-    unsafe_r1 = z3.Or(agreed > kv1, agreed > ssm1, agreed < 0)
-    rem0 = prompt_len - agreed
-    rem1 = prompt_len - agreed
-    asymmetric_collective = z3.Or(rem0 != rem1, (rem0 > 0) != (rem1 > 0))
+    # Each rank independently computes its remaining prefill suffix from its own `restored_r`.
+    rem0 = prompt_len - restored0
+    rem1 = prompt_len - restored1
+    unsafe_r0 = z3.Or(restored0 > kv0, restored0 > ssm0, restored0 < 0, rem0 <= 0)
+    unsafe_r1 = z3.Or(restored1 > kv1, restored1 > ssm1, restored1 < 0, rem1 <= 0)
+    asymmetric_collective = z3.Or(restored0 != restored1, rem0 != rem1)
+    return premises, [z3.Or(unsafe_r0, unsafe_r1, asymmetric_collective)]
 
-    s.add(z3.Or(unsafe_r0, unsafe_r1, asymmetric_collective))
+
+def prove_multirank_prefix_agree_deadlock_freedom() -> ProofResult:
+    """Theorem 6: Multi-rank prefix restore agreement prevents asymmetric collective prefill entry."""
+    s = z3.Solver()
+    premises, neg_conc = build_t6_multirank_prefix_agree_deadlock_freedom(mutated=False)
+    s.add(*premises, *neg_conc)
     return _assert_unsat(
         s,
         "MultiRankPrefixAgreeDeadlockFreedom",
-        "forall rank (kv_r, ssm_r): min-agreed restore never exceeds any rank's state and guarantees identical collective prefill length",
+        "forall rank (kv_r, ssm_r): min-agreed restore never exceeds any rank's state and guarantees identical positive collective prefill length across ranks",
     )
 
 
@@ -364,61 +387,92 @@ def prove_carveout_arena_safety() -> ProofResult:
     )
 
 
-def prove_thinking_budget_fence_runway_safety() -> ProofResult:
-    """Theorem 8: Fence-deferred </think> override guarantees a positive visible-answer runway."""
-    # Exact Rust implementation in crates/spark-server/src/scheduler/confidence.rs:60-125:
+def build_t8_thinking_budget_fence_runway_safety(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """Builder for Theorem 8: exact live `confidence.rs` runway + budget-overrun hard override."""
+    # Exact live Rust implementation in crates/spark-server/src/scheduler/confidence.rs:76-140:
     #   THINK_DEFER_BUDGET_FACTOR = 3, THINK_DEFER_ABS_CEILING = 2048
-    #   min_answer_runway(M): 0 if M == 0 else max(min(M // 2, 256), M // 10, 1)
+    #   min_answer_runway(M): 0 if M == 0 else max(min(M // 2, 256), min(M // 10, 4096), 1)
     #   compute_think_defer_hard_override: budget_overrun || (M > 0 && out_len >= M - min_runway)
     #   should_inject_think_end(force, in_fence, hard_override): force && (!in_fence || hard_override)
-    s = z3.Solver()
     M = z3.BitVec("max_output_tokens", 32)
     out_len = z3.BitVec("output_tokens_len", 32)
     think_toks = z3.BitVec("thinking_tokens", 32)
     budget = z3.BitVec("thinking_budget", 32)
     has_budget = z3.Bool("has_budget")
     in_fence = z3.Bool("in_code_fence")
+    force_end = z3.Bool("force_end_thinking")
 
     ZERO = z3.BitVecVal(0, 32)
     ONE = z3.BitVecVal(1, 32)
     TWO = z3.BitVecVal(2, 32)
     TEN = z3.BitVecVal(10, 32)
     C256 = z3.BitVecVal(256, 32)
+    C4096 = z3.BitVecVal(4096, 32)
     ABS_CEIL = z3.BitVecVal(2048, 32)
     MAX_SEQ = z3.BitVecVal(1 << 20, 32)
 
-    # For M == 1, min_answer_runway(1) == 1 (immediate runway override at out_len == 0).
-    # For M >= 2, 1 <= min_runway < M, guaranteeing >= 1 token strictly below M after injecting </think>.
-    s.add(z3.UGE(M, ONE), z3.ULE(M, MAX_SEQ))
+    # Full symbolic domain: `out_len` ranges freely over `[0, M)` — NOT constrained to runway!
+    premises: list[z3.BoolRef] = [
+        z3.UGE(M, ONE),
+        z3.ULE(M, MAX_SEQ),
+        z3.ULT(out_len, M),
+    ]
+
     half = z3.UDiv(M, TWO)
     tenth = z3.UDiv(M, TEN)
+    tenth_capped = z3.If(z3.ULE(tenth, C4096), tenth, C4096)
     m1 = z3.If(z3.ULE(half, C256), half, C256)
-    m2 = z3.If(z3.UGE(m1, tenth), m1, tenth)
+    m2 = z3.If(z3.UGE(m1, tenth_capped), m1, tenth_capped)
     min_runway = z3.If(M == ZERO, ZERO, z3.If(z3.UGE(m2, ONE), m2, ONE))
-
     runway_threshold = M - min_runway
-    s.add(z3.UGE(out_len, runway_threshold), z3.ULT(out_len, M))
 
-    # Saturating mul budget * 3 on 64-bit widened bitvec
+    # Saturating mul budget * 3 on 64-bit widened bitvec.
     prod64 = z3.ZeroExt(32, budget) * z3.BitVecVal(3, 64)
-    sat_prod = z3.If(z3.UGT(prod64, z3.BitVecVal(0xFFFFFFFF, 64)), z3.BitVecVal(0xFFFFFFFF, 32), z3.Extract(31, 0, prod64))
-    budget_overrun = z3.If(has_budget, z3.UGE(think_toks, sat_prod), z3.UGE(think_toks, ABS_CEIL))
+    sat_prod = z3.If(
+        z3.UGT(prod64, z3.BitVecVal(0xFFFF_FFFF, 64)),
+        z3.BitVecVal(0xFFFF_FFFF, 32),
+        z3.Extract(31, 0, prod64),
+    )
+    expected_budget_overrun = z3.If(
+        has_budget, z3.UGE(think_toks, sat_prod), z3.UGE(think_toks, ABS_CEIL)
+    )
     runway_exhausted = z3.UGE(out_len, runway_threshold)
-    hard_override = z3.Or(budget_overrun, runway_exhausted)
-    inject = z3.Or(z3.Not(in_fence), hard_override)
+
+    # Mutation bug: drop `budget_overrun` from `hard_override` (previously missed because
+    # `out_len >= runway_threshold` was mistakenly assumed as a premise!).
+    budget_overrun_impl = z3.BoolVal(False) if mutated else expected_budget_overrun
+    hard_override = z3.Or(budget_overrun_impl, runway_exhausted)
+    inject = z3.And(force_end, z3.Or(z3.Not(in_fence), hard_override))
 
     violated = z3.Or(
         z3.ULT(min_runway, ONE),
+        z3.UGT(min_runway, C4096),
         z3.And(M == ONE, min_runway != ONE),
         z3.And(z3.UGE(M, TWO), z3.UGE(min_runway, M)),
-        z3.Not(inject),
         z3.UGT(runway_threshold + ONE, M),
+        # Runway exhaustion MUST force injection even inside a code fence:
+        z3.And(force_end, runway_exhausted, z3.Not(inject)),
+        # Budget overrun MUST force injection even inside a code fence with runway remaining:
+        z3.And(force_end, expected_budget_overrun, z3.Not(inject)),
+        # Inside a code fence with neither runway exhaustion nor budget overrun, MUST defer:
+        z3.And(force_end, in_fence, z3.Not(runway_exhausted), z3.Not(expected_budget_overrun), inject),
+        # Outside a code fence, `force_end` MUST inject immediately:
+        z3.And(force_end, z3.Not(in_fence), z3.Not(inject)),
     )
-    s.add(violated)
+    return premises, [violated]
+
+
+def prove_thinking_budget_fence_runway_safety() -> ProofResult:
+    """Theorem 8: Fence-deferred </think> override guarantees both runway and budget-overrun bounds."""
+    s = z3.Solver()
+    premises, neg_conc = build_t8_thinking_budget_fence_runway_safety(mutated=False)
+    s.add(*premises, *neg_conc)
     return _assert_unsat(
         s,
         "ThinkingBudgetFenceRunwaySafety",
-        "forall M in [1, 1M], budget, in_code_fence: min_answer_runway(1)=1, for M>=2 1<=min_runway<M, and forced </think> fires by M - min_runway",
+        "forall M in [1, 1M], out_len < M, think_toks, budget, in_code_fence: min_answer_runway in [1, min(M, 4096)], both runway exhaustion and 3x/2048 budget overrun override code-fence deferral, and non-overrun in-fence defers cleanly",
     )
 
 
@@ -538,39 +592,46 @@ def prove_wave15_maximal_coupling_exact_marginal() -> ProofResult:
     )
 
 
-def prove_wave15_slot_qrow_non_aliasing_and_packing() -> ProofResult:
-    """Theorem 11: Slot-indexed q-row addressing (`slot*8 + step`) and `(accepted<<31)|tok` packing are bijective & sentinel-disjoint."""
-    s = z3.Solver()
+def build_t11_wave15_slot_qrow_non_aliasing_and_packing(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """Builder for Theorem 11: live `slot*16 + step < 1024` q-row addressing & `(accepted<<31)|tok` packing."""
+    # Matches live `device_topk.rs:92-95` (`REJECTION_Q_ROW_CAP = 1024`) and
+    # `speculative_quant_verify.rs:26` (`REJECTION_SLOT_STRIDE = 16`, 64 slots x 16 rows = 1024).
     ZERO = z3.BitVecVal(0, 32)
     ONE = z3.BitVecVal(1, 32)
-    EIGHT = z3.BitVecVal(8, 32)
+    SLOT_STRIDE = z3.BitVecVal(20 if mutated else 16, 32)  # Mutation bug: REJECTION_Q_STRIDE=20
+    STEP_CAP = z3.BitVecVal(16, 32)
     SLOTS = z3.BitVecVal(64, 32)
-    TOTAL_ROWS = z3.BitVecVal(512, 32)
+    TOTAL_ROWS = z3.BitVecVal(1024, 32)
     U16_SENTINEL = z3.BitVecVal(0xFFFF, 32)
     TOK_MASK = z3.BitVecVal(0x7FFF_FFFF, 32)
     SKIP_SENTINEL = z3.BitVecVal(0x7FFF_FFFF, 32)
     FULL_SENTINEL = z3.BitVecVal(0xFFFF_FFFF, 32)
 
-    # Part A: `slot * 8 + step` injectivity across 64 slots x 8 steps, in [0, 512), disjoint from 0xFFFF.
     s1, s2 = z3.BitVec("slot_1", 32), z3.BitVec("slot_2", 32)
     t1, t2 = z3.BitVec("step_1", 32), z3.BitVec("step_2", 32)
-    s.add(z3.ULT(s1, SLOTS), z3.ULT(s2, SLOTS))
-    s.add(z3.ULT(t1, EIGHT), z3.ULT(t2, EIGHT))
+    acc1, acc2 = z3.BitVec("acc_1", 32), z3.BitVec("acc_2", 32)
+    tok1, tok2 = z3.BitVec("tok_1", 32), z3.BitVec("tok_2", 32)
 
-    idx1 = s1 * EIGHT + t1
-    idx2 = s2 * EIGHT + t2
+    premises: list[z3.BoolRef] = [
+        z3.ULT(s1, SLOTS),
+        z3.ULT(s2, SLOTS),
+        z3.ULT(t1, STEP_CAP),
+        z3.ULT(t2, STEP_CAP),
+        z3.Or(acc1 == ZERO, acc1 == ONE),
+        z3.Or(acc2 == ZERO, acc2 == ONE),
+        z3.ULT(tok1, SKIP_SENTINEL),
+        z3.ULT(tok2, SKIP_SENTINEL),
+    ]
+
+    idx1 = s1 * SLOT_STRIDE + t1
+    idx2 = s2 * SLOT_STRIDE + t2
     part_a_bug = z3.Or(
         z3.And(z3.Or(s1 != s2, t1 != t2), idx1 == idx2),
         z3.UGE(idx1, TOTAL_ROWS),
         idx1 == U16_SENTINEL,
     )
-
-    # Part B: `(accepted << 31) | tok` bijective packing for accepted in {0, 1} and tok < 0x7FFF_FFFF,
-    # strictly disjoint from skip/invalid sentinels 0x7FFF_FFFF and 0xFFFF_FFFF.
-    acc1, acc2 = z3.BitVec("acc_1", 32), z3.BitVec("acc_2", 32)
-    tok1, tok2 = z3.BitVec("tok_1", 32), z3.BitVec("tok_2", 32)
-    s.add(z3.Or(acc1 == ZERO, acc1 == ONE), z3.Or(acc2 == ZERO, acc2 == ONE))
-    s.add(z3.ULT(tok1, SKIP_SENTINEL), z3.ULT(tok2, SKIP_SENTINEL))
 
     pack1 = (acc1 << z3.BitVecVal(31, 32)) | tok1
     pack2 = (acc2 << z3.BitVecVal(31, 32)) | tok2
@@ -584,12 +645,18 @@ def prove_wave15_slot_qrow_non_aliasing_and_packing() -> ProofResult:
         pack1 == SKIP_SENTINEL,
         pack1 == FULL_SENTINEL,
     )
+    return premises, [z3.Or(part_a_bug, part_b_bug)]
 
-    s.add(z3.Or(part_a_bug, part_b_bug))
+
+def prove_wave15_slot_qrow_non_aliasing_and_packing() -> ProofResult:
+    """Theorem 11: Slot-indexed q-row addressing (`slot*16 + step < 1024`) and `(accepted<<31)|tok` packing."""
+    s = z3.Solver()
+    premises, neg_conc = build_t11_wave15_slot_qrow_non_aliasing_and_packing(mutated=False)
+    s.add(*premises, *neg_conc)
     return _assert_unsat(
         s,
         "Wave15SlotQRowNonAliasingAndPacking",
-        "forall slot<64, step<8, acc in {0,1}, tok<0x7FFF_FFFF: slot*8+step is injective & !=0xFFFF, and (acc<<31)|tok is bijective & disjoint from 0x7FFF_FFFF/0xFFFF_FFFF",
+        "forall slot<64, step<16, acc in {0,1}, tok<0x7FFF_FFFF: slot*16+step is injective in [0,1024) & !=0xFFFF, and (acc<<31)|tok is bijective & disjoint from 0x7FFF_FFFF/0xFFFF_FFFF",
     )
 
 
@@ -872,90 +939,86 @@ def prove_wave17_v29_m256_scale_index_bijection_and_smem_bounds() -> ProofResult
     )
 
 
-def prove_wave17_qsa_shared_v8_single_layer_and_multi_chunk_safety() -> ProofResult:
-    """Theorem 15: 12-layer QSA shared 1-plane `v8` has zero cross-layer aliasing on chunk 0 and never reads `v8` on `start > 0`."""
-    s = z3.Solver()
+def build_t15_wave17_qsa_shared_v8_safety(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """Builder for Theorem 15: 2-chunk stateful 12-layer QSA shared 1-plane `v8` aliasing safety."""
     NUM_LAYERS = 12
     MODE_QK = z3.IntVal(0)
     MODE_QKPV = z3.IntVal(1)
 
     configured_mode = z3.Int("configured_mode")
-    start = z3.Int("start")
-    rows = z3.Int("rows")
-    q_pos = z3.Int("q_pos")
-    kv_pos = z3.Int("kv_pos")
-    # Adversarial unconstrained prior owner of the shared 1-plane `v8` (e.g. stale layer 11 from chunk 0).
-    v8_owner_init = z3.Int("v8_owner_init")
-
-    s.add(z3.Or(configured_mode == MODE_QK, configured_mode == MODE_QKPV))
-    s.add(start >= 0, rows >= 1)
-    s.add(q_pos >= start, q_pos < start + rows)
-    s.add(kv_pos >= 0, kv_pos <= q_pos)
-
-    def effective_chunk_mode(mode: z3.ArithRef, chunk_start: z3.ArithRef) -> z3.ArithRef:
-        return z3.If(z3.And(mode == MODE_QKPV, chunk_start == 0), MODE_QKPV, MODE_QK)
-
-    eff_mode = effective_chunk_mode(configured_mode, start)
-
-    # Stream-ordered timestamps for all 12 layers: prep[L] < attn[L] < prep[L+1].
-    t_prep = [z3.Int(f"t_prep_{l}") for l in range(NUM_LAYERS)]
-    t_attn = [z3.Int(f"t_attn_{l}") for l in range(NUM_LAYERS)]
-    for l in range(NUM_LAYERS):
-        s.add(t_prep[l] < t_attn[l])
-        if l + 1 < NUM_LAYERS:
-            s.add(t_attn[l] < t_prep[l + 1])
-
-    # Per-layer k8[L] and BF16 v_cache[L] hold layer L's prior tokens for kv_pos < start;
-    # single shared v8 plane starts with completely arbitrary `v8_owner_init`.
-    cur_v8_owner: z3.ArithRef = v8_owner_init
-    safety_bugs: list[z3.BoolRef] = []
-
-    for l in range(NUM_LAYERS):
-        layer_id = z3.IntVal(l)
-        k8_before = z3.If(kv_pos < start, layer_id, z3.IntVal(-1))
-        vbf16_before = z3.If(kv_pos < start, layer_id, z3.IntVal(-1))
-
-        # Layer L prep writes [start, start + rows) into per-layer k8[L], BF16 v_cache[L],
-        # and (when eff_mode == QkPv) into shared v8.
-        k8_after_prep = z3.If(kv_pos >= start, layer_id, k8_before)
-        vbf16_after_prep = z3.If(kv_pos >= start, layer_id, vbf16_before)
-        v8_after_prep = z3.If(
-            z3.And(eff_mode == MODE_QKPV, kv_pos >= start),
-            layer_id,
-            cur_v8_owner,
-        )
-
-        # Layer L attention reads K from k8[L], and reads V from shared v8 iff eff_mode == QkPv
-        # else from per-layer BF16 v_cache[L].
-        reads_v8 = eff_mode == MODE_QKPV
-        read_k_owner = k8_after_prep
-        read_v_owner = z3.If(reads_v8, v8_after_prep, vbf16_after_prep)
-
-        # Verify:
-        # 1. Zero cross-layer aliasing on both K and V reads for every layer L.
-        # 2. When start == 0 and configured_mode == QkPv, layer L reads its own freshly written v8.
-        # 3. When start > 0, effective_chunk_mode(QkPv, start) == Qk and v8 is NEVER read.
-        # 4. Layer L finishes reading v8 strictly before layer L+1 writes v8.
-        safety_bugs.append(read_k_owner != layer_id)
-        safety_bugs.append(read_v_owner != layer_id)
-        safety_bugs.append(z3.And(start > 0, reads_v8))
-        safety_bugs.append(z3.And(start > 0, effective_chunk_mode(MODE_QKPV, start) != MODE_QK))
-        safety_bugs.append(z3.And(start == 0, configured_mode == MODE_QKPV, z3.Not(reads_v8)))
-        if l + 1 < NUM_LAYERS:
-            safety_bugs.append(z3.Not(t_attn[l] < t_prep[l + 1]))
-        # No other layer L' != L may write shared v8 in the open interval [t_prep[L], t_attn[L]].
-        for other in range(NUM_LAYERS):
-            if other != l:
-                intervening_v8_write = z3.And(t_prep[other] >= t_prep[l], t_prep[other] <= t_attn[l])
-                safety_bugs.append(intervening_v8_write)
-
-        cur_v8_owner = v8_after_prep
-
-    # VRAM footprint reduction proof: `(L + 1) * P < 2 * L * P` for all `L >= 2, P >= 1`,
-    # and exact 12-layer savings: 13 vs 24 planes (11/24 = 45.83...% reduction).
+    c0_len = z3.Int("chunk0_len")
+    c1_len = z3.Int("chunk1_len")
+    kv_pos_0 = z3.Int("kv_pos_chunk0")
+    kv_pos_1 = z3.Int("kv_pos_chunk1")
+    v8_init_owner = z3.Int("v8_init_owner")
     L_sym = z3.Int("L_sym")
     P_sym = z3.Int("P_sym")
-    s.add(L_sym >= 2, P_sym >= 1)
+
+    premises: list[z3.BoolRef] = [
+        z3.Or(configured_mode == MODE_QK, configured_mode == MODE_QKPV),
+        c0_len >= 1,
+        c1_len >= 1,
+        kv_pos_0 >= 0,
+        kv_pos_0 < c0_len,
+        kv_pos_1 >= 0,
+        kv_pos_1 < c0_len + c1_len,
+        L_sym >= 2,
+        P_sym >= 1,
+    ]
+
+    # Production chunk mode selector: `QkPv` only allowed on chunk 0 (`chunk_start == 0`).
+    # Mutation bug: forget `chunk_start == 0` guard -> chunk 1 layer 0 reads stale layer 11 v8!
+    def effective_chunk_mode(mode: z3.ArithRef, chunk_start: z3.ArithRef) -> z3.ArithRef:
+        if mutated:
+            return mode
+        return z3.If(z3.And(mode == MODE_QKPV, chunk_start == 0), MODE_QKPV, MODE_QK)
+
+    # Track per-layer persistent caches `k8[l]` and `v_bf16[l]` (valid range `[0, hi[l])`)
+    # plus the SINGLE shared `v8` plane's owner at `kv_pos_0` and `kv_pos_1`.
+    v8_owner_at_p0: z3.ArithRef = v8_init_owner
+    v8_owner_at_p1: z3.ArithRef = v8_init_owner
+    k8_hi = [z3.IntVal(0) for _ in range(NUM_LAYERS)]
+    vbf16_hi = [z3.IntVal(0) for _ in range(NUM_LAYERS)]
+    safety_bugs: list[z3.BoolRef] = []
+
+    # Chunk 0: `[0, c0_len)` across layers 0..NUM_LAYERS sequentially.
+    eff0 = effective_chunk_mode(configured_mode, z3.IntVal(0))
+    for l in range(NUM_LAYERS):
+        lid = z3.IntVal(l)
+        k8_hi[l] = c0_len
+        vbf16_hi[l] = c0_len
+        # Prep writes `[0, c0_len)` into shared v8 iff eff0 == MODE_QKPV.
+        v8_owner_at_p0 = z3.If(eff0 == MODE_QKPV, lid, v8_owner_at_p0)
+        v8_owner_at_p1 = z3.If(z3.And(eff0 == MODE_QKPV, kv_pos_1 < c0_len), lid, v8_owner_at_p1)
+
+        # Layer l attention reads K from k8[l] and V from shared v8 (if eff0==QkPv) else v_bf16[l].
+        read_k_ok = kv_pos_0 < k8_hi[l]
+        read_v_ok = z3.If(eff0 == MODE_QKPV, v8_owner_at_p0 == lid, kv_pos_0 < vbf16_hi[l])
+        safety_bugs.append(z3.Not(read_k_ok))
+        safety_bugs.append(z3.Not(read_v_ok))
+
+    # Chunk 1: `[c0_len, c0_len + c1_len)` across layers 0..NUM_LAYERS sequentially.
+    # Notice `v8_owner_at_p1` for `kv_pos_1 < c0_len` STILL holds layer `NUM_LAYERS - 1` (stale layer 11)!
+    eff1 = effective_chunk_mode(configured_mode, c0_len)
+    for l in range(NUM_LAYERS):
+        lid = z3.IntVal(l)
+        k8_hi[l] = c0_len + c1_len
+        vbf16_hi[l] = c0_len + c1_len
+        # Prep on chunk 1 writes ONLY `[c0_len, c0_len + c1_len)` into shared v8 (if eff1 == QkPv);
+        # prior positions `< c0_len` in shared v8 remain owned by stale layer 11!
+        v8_owner_at_p1 = z3.If(
+            z3.And(eff1 == MODE_QKPV, kv_pos_1 >= c0_len),
+            lid,
+            v8_owner_at_p1,
+        )
+        read_k_ok = kv_pos_1 < k8_hi[l]
+        read_v_ok = z3.If(eff1 == MODE_QKPV, v8_owner_at_p1 == lid, kv_pos_1 < vbf16_hi[l])
+        safety_bugs.append(z3.Not(read_k_ok))
+        safety_bugs.append(z3.Not(read_v_ok))
+
+    # VRAM footprint reduction: `(L + 1) * P < 2 * L * P` for `L >= 2, P >= 1` (13 vs 24 = 45.8%).
     shared_bytes = (L_sym + 1) * P_sym
     per_layer_bytes = 2 * L_sym * P_sym
     saved_12 = 2 * NUM_LAYERS - (NUM_LAYERS + 1)
@@ -967,24 +1030,27 @@ def prove_wave17_qsa_shared_v8_single_layer_and_multi_chunk_safety() -> ProofRes
         saved_12 * 1000 < 458 * (2 * NUM_LAYERS),
         saved_12 * 1000 >= 459 * (2 * NUM_LAYERS),
     )
+    return premises, [z3.Or(*safety_bugs, plane_reduction_bug)]
 
-    s.add(z3.Or(*safety_bugs, plane_reduction_bug))
+
+def prove_wave17_qsa_shared_v8_single_layer_and_multi_chunk_safety() -> ProofResult:
+    """Theorem 15: 12-layer QSA shared 1-plane `v8` has zero cross-layer aliasing across chunk 0 and chunk 1."""
+    s = z3.Solver()
+    premises, neg_conc = build_t15_wave17_qsa_shared_v8_safety(mutated=False)
+    s.add(*premises, *neg_conc)
     return _assert_unsat(
         s,
         "Wave17QsaSharedV8SingleLayerAndMultiChunkSafety",
-        "forall 12 QSA layers, chunks (start, rows), causal kv_pos<=q_pos, adversarial prior v8: zero cross-layer aliasing (start==0 single-layer v8, start>0 Qk-only) and (L+1)*P < 2*L*P (13 vs 24 = 45.8% savings)",
+        "forall 12 QSA layers, 2-chunk stateful prefill, causal kv_pos, adversarial prior v8: zero cross-layer aliasing (chunk 0 single-layer v8, chunk 1 Qk-only) and (L+1)*P < 2*L*P (13 vs 24 = 45.8% savings)",
     )
 
 
-def prove_wave17_shared_w4a8_deferred_overlap_happens_before() -> ProofResult:
-    """Theorem 16: 2-stream shared W4A8 deferred-overlap happens-before DAG enforces all RAW/WAR/WAW & error-exit joins."""
-    s = z3.Solver()
+def build_t16_wave17_shared_w4a8_happens_before(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """Builder for Theorem 16: 2-stream CUDA FIFO axioms + software event protocol prevent RAW/WAR/WAW & error-exit races."""
     N_LAYERS = 4
-
-    # Symbolic error-exit selector: err_layer in 0..N_LAYERS (N_LAYERS => all layers succeed;
-    # err_layer == L < N_LAYERS => layer L's routed_gemm fails and joins shared_stream before exit).
     err_layer = z3.Int("err_layer")
-    s.add(err_layer >= 0, err_layer <= N_LAYERS)
 
     t_prod_x = [z3.Int(f"t_prod_x_{l}") for l in range(N_LAYERS)]
     t_rec_mr = [z3.Int(f"t_rec_mr_{l}") for l in range(N_LAYERS)]
@@ -998,52 +1064,50 @@ def prove_wave17_shared_w4a8_deferred_overlap_happens_before() -> ProofResult:
     t_shared = [z3.Int(f"t_shared_{l}") for l in range(N_LAYERS)]
     t_rec_sd = [z3.Int(f"t_rec_sd_{l}") for l in range(N_LAYERS)]
 
+    # Arena allocation sizes (positive symbolic bytes) — disjointness is DERIVED from arena layout, not assumed.
+    sz_x, sz_rt, sz_ss, sz_so = z3.Ints("sz_x sz_rt sz_ss sz_so")
+    addr = z3.Int("addr")
+
+    # Hardware FIFO stream axioms (premises ONLY: no cross-stream ordering assumed!).
+    premises: list[z3.BoolRef] = [
+        err_layer >= 0,
+        err_layer <= N_LAYERS,
+        sz_x >= 1,
+        sz_rt >= 1,
+        sz_ss >= 1,
+        sz_so >= 1,
+    ]
     for l in range(N_LAYERS):
         active = l <= err_layer
         succeeded = l < err_layer
         failed = l == err_layer
-
-        # Main stream prefix & shared stream body for every active layer L:
-        # main:   produce_x -> rec(main_ready) -> routed_gemm
-        # shared: wait(main_ready) -> shared_w4a8(read x, write shared_out) -> rec(shared_done)
-        s.add(
+        # Intra-stream FIFO order on `main_stream` and `shared_stream` independently:
+        premises.append(
             z3.Implies(
                 active,
                 z3.And(
                     t_prod_x[l] < t_rec_mr[l],
                     t_rec_mr[l] < t_routed[l],
-                    t_rec_mr[l] < t_wait_mr[l],  # CUDA event: main_ready
                     t_wait_mr[l] < t_shared[l],
                     t_shared[l] < t_rec_sd[l],
                 ),
             )
         )
-        # Normal path: routed_gemm -> wait(shared_done) -> consume_shared_out
-        s.add(
+        premises.append(
             z3.Implies(
                 succeeded,
-                z3.And(
-                    t_routed[l] < t_wait_sd[l],
-                    t_rec_sd[l] < t_wait_sd[l],  # CUDA event: shared_done
-                    t_wait_sd[l] < t_consume[l],
-                ),
+                z3.And(t_routed[l] < t_wait_sd[l], t_wait_sd[l] < t_consume[l]),
             )
         )
-        # Error-exit path: routed_gemm fails -> mandatory join on shared_done before caller buffer reuse
-        s.add(
+        premises.append(
             z3.Implies(
                 failed,
-                z3.And(
-                    t_routed[l] < t_err_join[l],
-                    t_rec_sd[l] < t_err_join[l],  # error-exit join waits on shared_done / shared_stream
-                    t_err_join[l] < t_caller_reuse[l],
-                ),
+                z3.And(t_routed[l] < t_err_join[l], t_err_join[l] < t_caller_reuse[l]),
             )
         )
-        # Inter-layer FIFO stream order when layer L+1 executes
         if l + 1 < N_LAYERS:
             next_active = (l + 1) <= err_layer
-            s.add(
+            premises.append(
                 z3.Implies(
                     next_active,
                     z3.And(
@@ -1053,20 +1117,24 @@ def prove_wave17_shared_w4a8_deferred_overlap_happens_before() -> ProofResult:
                 )
             )
 
-    # Disjoint memory region non-interference during concurrent `routed_gemm || shared_w4a8`:
-    # Four pairwise-disjoint non-empty address intervals: x, routed_scratch, shared_scratch, shared_out.
-    x_lo, x_hi = z3.Int("x_lo"), z3.Int("x_hi")
-    rt_lo, rt_hi = z3.Int("rt_lo"), z3.Int("rt_hi")
-    ss_lo, ss_hi = z3.Int("ss_lo"), z3.Int("ss_hi")
-    so_lo, so_hi = z3.Int("so_lo"), z3.Int("so_hi")
-    regions = ((x_lo, x_hi), (rt_lo, rt_hi), (ss_lo, ss_hi), (so_lo, so_hi))
-    for lo, hi in regions:
-        s.add(lo < hi)
-    for i in range(len(regions)):
-        for j in range(i + 1, len(regions)):
-            s.add(z3.Or(regions[i][1] <= regions[j][0], regions[j][1] <= regions[i][0]))
+    # Software CUDA event synchronization protocol (what the code implements):
+    # Mutation bug: early `?` error exit on `routed_gemm` omits waiting on `shared_done` (`t_rec_sd < t_err_join`).
+    sync_edges: list[z3.BoolRef] = []
+    for l in range(N_LAYERS):
+        active = l <= err_layer
+        succeeded = l < err_layer
+        failed = l == err_layer
+        sync_edges.append(z3.Implies(active, t_rec_mr[l] < t_wait_mr[l]))
+        sync_edges.append(z3.Implies(succeeded, t_rec_sd[l] < t_wait_sd[l]))
+        if not mutated:
+            sync_edges.append(z3.Implies(failed, t_rec_sd[l] < t_err_join[l]))
 
-    addr = z3.Int("addr")
+    # Contiguous arena layout (derived non-overlapping address spans from sizes).
+    x_lo, x_hi = z3.IntVal(0), sz_x
+    rt_lo, rt_hi = x_hi, x_hi + sz_rt
+    ss_lo, ss_hi = rt_hi, rt_hi + sz_ss
+    so_lo, so_hi = ss_hi, ss_hi + sz_so
+
     in_x = z3.And(addr >= x_lo, addr < x_hi)
     in_rt = z3.And(addr >= rt_lo, addr < rt_hi)
     in_ss = z3.And(addr >= ss_lo, addr < ss_hi)
@@ -1076,35 +1144,42 @@ def prove_wave17_shared_w4a8_deferred_overlap_happens_before() -> ProofResult:
     routed_writes = in_rt
     shared_reads = z3.Or(in_x, in_ss)
     shared_writes = z3.Or(in_ss, in_so)
-    # Concurrent data race iff some byte is written by one stream and read/written by the other.
     concurrent_race = z3.Or(
         z3.And(routed_writes, z3.Or(shared_reads, shared_writes)),
         z3.And(shared_writes, z3.Or(routed_reads, routed_writes)),
     )
 
-    # Search for any violated data dependency or event-reuse hazard across all layers & error exits.
+    # Derived cross-stream RAW/WAR/WAW, event-reuse, and error-exit join hazards:
     dep_bugs: list[z3.BoolRef] = [concurrent_race]
     for l in range(N_LAYERS):
         active = l <= err_layer
         succeeded = l < err_layer
         failed = l == err_layer
-        dep_bugs.append(z3.And(active, z3.Not(t_prod_x[l] < t_shared[l])))         # RAW on x
-        dep_bugs.append(z3.And(succeeded, z3.Not(t_shared[l] < t_consume[l])))     # RAW on shared_out
-        dep_bugs.append(z3.And(failed, z3.Not(t_shared[l] < t_err_join[l])))       # error-exit join
-        dep_bugs.append(z3.And(failed, z3.Not(t_shared[l] < t_caller_reuse[l])))   # no dangling async op
+        dep_bugs.append(z3.And(active, z3.Not(t_prod_x[l] < t_shared[l])))
+        dep_bugs.append(z3.And(succeeded, z3.Not(t_shared[l] < t_consume[l])))
+        dep_bugs.append(z3.And(failed, z3.Not(t_shared[l] < t_err_join[l])))
+        dep_bugs.append(z3.And(failed, z3.Not(t_shared[l] < t_caller_reuse[l])))
         if l + 1 < N_LAYERS:
             next_active = (l + 1) <= err_layer
-            dep_bugs.append(z3.And(next_active, z3.Not(t_shared[l] < t_prod_x[l + 1])))   # WAR on x
-            dep_bugs.append(z3.And(next_active, z3.Not(t_shared[l] < t_shared[l + 1])))   # WAW on shared_out/scratch
-            dep_bugs.append(z3.And(next_active, z3.Not(t_consume[l] < t_shared[l + 1])))  # WAR on shared_out
-            dep_bugs.append(z3.And(next_active, z3.Not(t_wait_mr[l] < t_rec_mr[l + 1])))  # main_ready reuse
-            dep_bugs.append(z3.And(next_active, z3.Not(t_wait_sd[l] < t_rec_sd[l + 1])))  # shared_done reuse
+            dep_bugs.append(z3.And(next_active, z3.Not(t_shared[l] < t_prod_x[l + 1])))
+            dep_bugs.append(z3.And(next_active, z3.Not(t_shared[l] < t_shared[l + 1])))
+            dep_bugs.append(z3.And(next_active, z3.Not(t_consume[l] < t_shared[l + 1])))
+            dep_bugs.append(z3.And(next_active, z3.Not(t_wait_mr[l] < t_rec_mr[l + 1])))
+            dep_bugs.append(z3.And(next_active, z3.Not(t_wait_sd[l] < t_rec_sd[l + 1])))
 
-    s.add(z3.Or(*dep_bugs))
+    # Property: hardware FIFO + software sync protocol => zero hazards.
+    return premises, [z3.And(*sync_edges, z3.Or(*dep_bugs))]
+
+
+def prove_wave17_shared_w4a8_deferred_overlap_happens_before() -> ProofResult:
+    """Theorem 16: 2-stream shared W4A8 deferred-overlap happens-before DAG enforces all RAW/WAR/WAW & error-exit joins."""
+    s = z3.Solver()
+    premises, neg_conc = build_t16_wave17_shared_w4a8_happens_before(mutated=False)
+    s.add(*premises, *neg_conc)
     return _assert_unsat(
         s,
         "Wave17SharedW4A8DeferredOverlapHappensBefore",
-        "forall layers L and error-exit points: 2-stream main_ready/shared_done DAG guarantees zero concurrent races, all RAW/WAR/WAW dependencies, safe event reuse, and error-exit join",
+        "forall layers L and error-exit points: 2-stream main_ready/shared_done protocol over independent CUDA FIFO streams guarantees zero concurrent races, all RAW/WAR/WAW dependencies, safe event reuse, and error-exit join",
     )
 
 
@@ -1240,125 +1315,197 @@ def prove_wave18_keep_late_slab_bijection_and_hole_safety() -> ProofResult:
     )
 
 
-def prove_wave18_bt_stride_bucket_graph_key_disjointness() -> ProofResult:
-    """Theorem 18: Batched verify graph key `(tag<<62)|(qsa<<17)|(bt_bucket<<15)|(tail_mode<<14)|lower` bitfield disjointness & legacy separation."""
-    # Exact Rust implementation:
-    # - crates/spark-model/src/model/trait_impl/verify_qwen4_batched.rs:46-54, 481-489, 550-557:
-    #   QWEN4_BATCHED_VERIFY_GRAPH_TAG (bit 63), QWEN4_BATCHED_VERIFY_LAYER0_GRAPH_TAG (bit 62),
-    #   QWEN4_BATCHED_VERIFY_QSA_DENSE_PREFIX_BIT (bit 17), QWEN4_BT_STRIDE_BUCKETS,
-    #   select_block_table_stride_bucket, batched_verify_graph_key_with_tail_and_bt_bucket,
-    #   batched_verify_layer0_graph_key_with_bt_bucket
-    s = z3.Solver()
+def build_t18_wave18_bt_stride_bucket_graph_key_disjointness(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """Builder for Theorem 18: live `verify_qwen4_batched.rs` 64-bit graph key bitfields (incl. `0x1ffc0000`)."""
+    # Exact live Rust layout in crates/spark-model/src/model/trait_impl/verify_qwen4_batched.rs:
+    # - bits  0..=13: lower (total_rows 0..=9, all_dense 10, tc_dense 11, argmax/embed 12, unified_tail 13)
+    # - bit   14:     rejection_tail_active
+    # - bits 15..=16: bt_stride_bucket (0..=3)
+    # - bit   17:     QWEN4_BATCHED_VERIFY_QSA_DENSE_PREFIX_BIT (1 << 17)
+    # - bit   18:     QWEN4_BATCHED_VERIFY_QSA_SPARSE_BIT (1 << 18)
+    # - bits 19..=22: (score_bucket_exp & 0xF) << 19
+    # - bits 23..=26: (max_k & 0xF) << 23
+    # - bit   27:     QWEN4_BATCHED_VERIFY_QSA_SPARSE_JOURNAL_BIT (1 << 27)
+    # - bit   28:     QWEN4_BATCHED_VERIFY_LMHEAD_1BIT_BIT (1 << 28)
+    #   (live extended mask bits 18..=28 = 0x1FFC_0000)
+    # - bits 29..=61: unused (0x3FFF_FFFF_E000_0000)
+    # - bits 62..=63: tag (bit 62 = LAYER0_GRAPH_TAG, bit 63 = GRAPH_TAG)
     BV = z3.BitVecVal
     ZERO = BV(0, 64)
 
     lower1, lower2 = z3.BitVec("lower1", 64), z3.BitVec("lower2", 64)
     tail1, tail2 = z3.BitVec("tail1", 64), z3.BitVec("tail2", 64)
     bt1, bt2 = z3.BitVec("bt1", 64), z3.BitVec("bt2", 64)
-    qsa1, qsa2 = z3.BitVec("qsa1", 64), z3.BitVec("qsa2", 64)
+    qsa_d1, qsa_d2 = z3.BitVec("qsa_dense1", 64), z3.BitVec("qsa_dense2", 64)
+    qsa_s1, qsa_s2 = z3.BitVec("qsa_sparse1", 64), z3.BitVec("qsa_sparse2", 64)
+    sexp1, sexp2 = z3.BitVec("score_exp1", 64), z3.BitVec("score_exp2", 64)
+    maxk1, maxk2 = z3.BitVec("max_k1", 64), z3.BitVec("max_k2", 64)
+    jrn1, jrn2 = z3.BitVec("qsa_journal1", 64), z3.BitVec("qsa_journal2", 64)
+    lm1b1, lm1b2 = z3.BitVec("lmhead_1bit1", 64), z3.BitVec("lmhead_1bit2", 64)
     tag1, tag2 = z3.BitVec("tag1", 64), z3.BitVec("tag2", 64)
+    raw_key = z3.BitVec("raw_key", 64)
+    decode_a2_key = z3.BitVec("decode_a2_key", 64)
+    max_active = z3.BitVec("max_active_blocks", 64)
+    max_blocks = z3.BitVec("max_blocks_per_seq", 64)
 
-    s.add(z3.ULT(lower1, BV(1 << 14, 64)), z3.ULT(lower2, BV(1 << 14, 64)))
-    s.add(z3.ULT(tail1, BV(2, 64)), z3.ULT(tail2, BV(2, 64)))
-    s.add(z3.ULT(bt1, BV(4, 64)), z3.ULT(bt2, BV(4, 64)))
-    s.add(z3.ULT(qsa1, BV(2, 64)), z3.ULT(qsa2, BV(2, 64)))
-    s.add(z3.ULT(tag1, BV(4, 64)), z3.ULT(tag2, BV(4, 64)))
+    UNUSED_MASK = BV(0x3FFF_FFFF_E000_0000, 64)  # bits 29..=61
+    LIVE_EXT_MASK = BV(0x1FFC_0000, 64)          # bits 18..=28
 
-    f_lower1 = lower1
-    f_tail1 = tail1 << BV(14, 64)
-    f_bt1 = bt1 << BV(15, 64)
-    f_qsa1 = qsa1 << BV(17, 64)
-    f_tag1 = tag1 << BV(62, 64)
-    key1 = f_tag1 | f_qsa1 | f_bt1 | f_tail1 | f_lower1
-    key2 = (tag2 << BV(62, 64)) | (qsa2 << BV(17, 64)) | (bt2 << BV(15, 64)) | (tail2 << BV(14, 64)) | lower2
+    premises: list[z3.BoolRef] = [
+        z3.ULT(lower1, BV(1 << 14, 64)),
+        z3.ULT(lower2, BV(1 << 14, 64)),
+        z3.ULT(tail1, BV(2, 64)),
+        z3.ULT(tail2, BV(2, 64)),
+        z3.ULT(bt1, BV(4, 64)),
+        z3.ULT(bt2, BV(4, 64)),
+        z3.ULT(qsa_d1, BV(2, 64)),
+        z3.ULT(qsa_d2, BV(2, 64)),
+        z3.ULT(qsa_s1, BV(2, 64)),
+        z3.ULT(qsa_s2, BV(2, 64)),
+        z3.ULT(sexp1, BV(16, 64)),
+        z3.ULT(sexp2, BV(16, 64)),
+        z3.ULT(maxk1, BV(16, 64)),
+        z3.ULT(maxk2, BV(16, 64)),
+        z3.ULT(jrn1, BV(2, 64)),
+        z3.ULT(jrn2, BV(2, 64)),
+        z3.ULT(lm1b1, BV(2, 64)),
+        z3.ULT(lm1b2, BV(2, 64)),
+        z3.ULT(tag1, BV(4, 64)),
+        z3.ULT(tag2, BV(4, 64)),
+        (raw_key & UNUSED_MASK) == ZERO,
+        z3.ULT(decode_a2_key, BV(1 << 62, 64)),
+        z3.UGE(max_blocks, BV(1, 64)),
+        z3.ULE(max_blocks, BV(65536, 64)),
+        z3.ULE(max_active, max_blocks),
+    ]
 
-    # Exact decomposition of lower bits `0..14`: total_rows (0..10) + 4 single-bit flags (10..14)
-    # plus rejection_tail_active (bit 14), bt_stride_bucket (bits 15..17), qsa_dense_prefix (bit 17)
-    rows1 = lower1 & BV(0x3FF, 64)
-    all_dense1 = z3.LShR(lower1, 10) & BV(1, 64)
-    tc_dense1 = z3.LShR(lower1, 11) & BV(1, 64)
-    argmax_or_fused1 = z3.LShR(lower1, 12) & BV(1, 64)
-    unified_tail1 = z3.LShR(lower1, 13) & BV(1, 64)
-    key1_expanded = (
-        (tag1 << BV(62, 64))
-        | rows1
-        | (all_dense1 << BV(10, 64))
-        | (tc_dense1 << BV(11, 64))
-        | (argmax_or_fused1 << BV(12, 64))
-        | (unified_tail1 << BV(13, 64))
-        | (tail1 << BV(14, 64))
-        | (bt1 << BV(15, 64))
-        | (qsa1 << BV(17, 64))
+    # Mutation bug: shift `max_k` by 22 instead of 23 (1-bit overlap with `score_bucket_exp` bits 19..=22).
+    maxk_shift = BV(22 if mutated else 23, 64)
+
+    fields1 = (
+        lower1,
+        tail1 << BV(14, 64),
+        bt1 << BV(15, 64),
+        qsa_d1 << BV(17, 64),
+        qsa_s1 << BV(18, 64),
+        sexp1 << BV(19, 64),
+        maxk1 << maxk_shift,
+        jrn1 << BV(27, 64),
+        lm1b1 << BV(28, 64),
+        tag1 << BV(62, 64),
+    )
+    key1 = fields1[0]
+    key1_sum = fields1[0]
+    for f in fields1[1:]:
+        key1 = key1 | f
+        key1_sum = key1_sum + f
+
+    key2 = (
+        (tag2 << BV(62, 64))
+        | (lm1b2 << BV(28, 64))
+        | (jrn2 << BV(27, 64))
+        | (maxk2 << maxk_shift)
+        | (sexp2 << BV(19, 64))
+        | (qsa_s2 << BV(18, 64))
+        | (qsa_d2 << BV(17, 64))
+        | (bt2 << BV(15, 64))
+        | (tail2 << BV(14, 64))
+        | lower2
     )
 
-    UNUSED_MASK = BV(0x3FFF_FFFF_FFFC_0000, 64)  # bits 18..62
-
-    # Part A: Pairwise bitfield disjointness (zero mask overlap, OR == ADD, unused bits == 0).
+    pairwise_overlaps = [
+        (fields1[i] & fields1[j]) != ZERO
+        for i in range(len(fields1))
+        for j in range(i + 1, len(fields1))
+    ]
+    ext1 = fields1[4] | fields1[5] | fields1[6] | fields1[7] | fields1[8]
     part_a_bug = z3.Or(
-        (f_lower1 & f_tail1) != ZERO,
-        (f_lower1 & f_bt1) != ZERO,
-        (f_lower1 & f_qsa1) != ZERO,
-        (f_lower1 & f_tag1) != ZERO,
-        (f_tail1 & f_bt1) != ZERO,
-        (f_tail1 & f_qsa1) != ZERO,
-        (f_tail1 & f_tag1) != ZERO,
-        (f_bt1 & f_qsa1) != ZERO,
-        (f_bt1 & f_tag1) != ZERO,
-        (f_qsa1 & f_tag1) != ZERO,
-        (f_tag1 + f_qsa1 + f_bt1 + f_tail1 + f_lower1) != key1,
+        *pairwise_overlaps,
+        key1_sum != key1,
         (key1 & UNUSED_MASK) != ZERO,
-        key1_expanded != key1,
+        (ext1 & ~LIVE_EXT_MASK) != ZERO,
+        (LIVE_EXT_MASK & UNUSED_MASK) != ZERO,
     )
 
-    # Part B: Bijective decode (exact field recovery + strict injectivity + surjectivity on valid bit-mask).
+    # Part B: Bijective decode across all 10 live bitfields.
     dec_lower1 = key1 & BV(0x3FFF, 64)
     dec_tail1 = z3.LShR(key1, 14) & BV(1, 64)
     dec_bt1 = z3.LShR(key1, 15) & BV(3, 64)
-    dec_qsa1 = z3.LShR(key1, 17) & BV(1, 64)
+    dec_qsa_d1 = z3.LShR(key1, 17) & BV(1, 64)
+    dec_qsa_s1 = z3.LShR(key1, 18) & BV(1, 64)
+    dec_sexp1 = z3.LShR(key1, 19) & BV(0xF, 64)
+    dec_maxk1 = z3.LShR(key1, 23) & BV(0xF, 64)
+    dec_jrn1 = z3.LShR(key1, 27) & BV(1, 64)
+    dec_lm1b1 = z3.LShR(key1, 28) & BV(1, 64)
     dec_tag1 = z3.LShR(key1, 62) & BV(3, 64)
 
-    raw_key = z3.BitVec("raw_key", 64)
-    s.add((raw_key & UNUSED_MASK) == ZERO)
     re_encoded_raw = (
         ((z3.LShR(raw_key, 62) & BV(3, 64)) << BV(62, 64))
+        | ((z3.LShR(raw_key, 28) & BV(1, 64)) << BV(28, 64))
+        | ((z3.LShR(raw_key, 27) & BV(1, 64)) << BV(27, 64))
+        | ((z3.LShR(raw_key, 23) & BV(0xF, 64)) << maxk_shift)
+        | ((z3.LShR(raw_key, 19) & BV(0xF, 64)) << BV(19, 64))
+        | ((z3.LShR(raw_key, 18) & BV(1, 64)) << BV(18, 64))
         | ((z3.LShR(raw_key, 17) & BV(1, 64)) << BV(17, 64))
         | ((z3.LShR(raw_key, 15) & BV(3, 64)) << BV(15, 64))
         | ((z3.LShR(raw_key, 14) & BV(1, 64)) << BV(14, 64))
         | (raw_key & BV(0x3FFF, 64))
     )
 
+    any_diff = z3.Or(
+        lower1 != lower2,
+        tail1 != tail2,
+        bt1 != bt2,
+        qsa_d1 != qsa_d2,
+        qsa_s1 != qsa_s2,
+        sexp1 != sexp2,
+        maxk1 != maxk2,
+        jrn1 != jrn2,
+        lm1b1 != lm1b2,
+        tag1 != tag2,
+    )
     part_b_bug = z3.Or(
         dec_lower1 != lower1,
         dec_tail1 != tail1,
         dec_bt1 != bt1,
-        dec_qsa1 != qsa1,
+        dec_qsa_d1 != qsa_d1,
+        dec_qsa_s1 != qsa_s1,
+        dec_sexp1 != sexp1,
+        dec_maxk1 != maxk1,
+        dec_jrn1 != jrn1,
+        dec_lm1b1 != lm1b1,
         dec_tag1 != tag1,
-        z3.And(z3.Or(lower1 != lower2, tail1 != tail2, bt1 != bt2, qsa1 != qsa2, tag1 != tag2), key1 == key2),
+        z3.And(any_diff, key1 == key2),
         re_encoded_raw != raw_key,
     )
 
-    # Part C: Zero collision with legacy `qsa=0, bt_bucket=0, tail_mode=0` keys & tag domain separation
-    # (decode_a2 tag=0 vs suffix tag=2 vs layer0-prefix tag=3).
+    # Part C: Zero collision with legacy keys & tag domain separation (decode_a2 tag=0 vs suffix=2 vs layer0=3).
     legacy_key = (tag2 << BV(62, 64)) | lower2
-    decode_a2_key = z3.BitVec("decode_a2_key", 64)
-    s.add(z3.ULT(decode_a2_key, BV(1 << 62, 64)))
-    suffix_key = (BV(2, 64) << BV(62, 64)) | (qsa1 << BV(17, 64)) | (bt1 << BV(15, 64)) | (tail1 << BV(14, 64)) | lower1
-    layer0_key = (BV(3, 64) << BV(62, 64)) | (qsa2 << BV(17, 64)) | (bt2 << BV(15, 64)) | (tail2 << BV(14, 64)) | lower2
+    any_ext_nonzero = z3.Or(
+        tail1 != ZERO,
+        bt1 != ZERO,
+        qsa_d1 != ZERO,
+        qsa_s1 != ZERO,
+        sexp1 != ZERO,
+        maxk1 != ZERO,
+        jrn1 != ZERO,
+        lm1b1 != ZERO,
+    )
+    payload1 = key1 & BV(0x1FFF_FFFF, 64)
+    payload2 = key2 & BV(0x1FFF_FFFF, 64)
+    suffix_key = (BV(2, 64) << BV(62, 64)) | payload1
+    layer0_key = (BV(3, 64) << BV(62, 64)) | payload2
 
     part_c_bug = z3.Or(
-        z3.And(z3.Or(qsa1 != ZERO, bt1 != ZERO, tail1 != ZERO), key1 == legacy_key),
+        z3.And(any_ext_nonzero, key1 == legacy_key),
         suffix_key == decode_a2_key,
         layer0_key == decode_a2_key,
         suffix_key == layer0_key,
     )
 
-    # Part D: `select_block_table_stride_bucket` soundness over `[32, 128, 512, full]`:
-    # produces `bucket_id in 0..4` and `max(1, max_active_blocks) <= effective_mb <= max_blocks_per_seq`.
-    max_active = z3.BitVec("max_active_blocks", 64)
-    max_blocks = z3.BitVec("max_blocks_per_seq", 64)
-    s.add(z3.UGE(max_blocks, BV(1, 64)), z3.ULE(max_blocks, BV(65536, 64)))
-    s.add(z3.ULE(max_active, max_blocks))
-
+    # Part D: `select_block_table_stride_bucket` soundness over `[32, 128, 512, full]`.
     needed = z3.If(max_active == ZERO, BV(1, 64), max_active)
     b0 = z3.And(z3.ULE(needed, BV(32, 64)), z3.ULT(BV(32, 64), max_blocks))
     b1 = z3.And(z3.ULE(needed, BV(128, 64)), z3.ULT(BV(128, 64), max_blocks))
@@ -1370,15 +1517,29 @@ def prove_wave18_bt_stride_bucket_graph_key_disjointness() -> ProofResult:
         z3.UGE(bkt_id, BV(4, 64)),
         z3.ULT(eff_mb, needed),
         z3.UGT(eff_mb, max_blocks),
-        z3.And(z3.ULE(max_active, BV(32, 64)), z3.UGT(max_blocks, BV(32, 64)), z3.Or(eff_mb != BV(32, 64), bkt_id != BV(0, 64))),
-        z3.And(z3.UGT(max_active, BV(512, 64)), z3.Or(eff_mb != max_blocks, bkt_id != BV(3, 64))),
+        z3.And(
+            z3.ULE(max_active, BV(32, 64)),
+            z3.UGT(max_blocks, BV(32, 64)),
+            z3.Or(eff_mb != BV(32, 64), bkt_id != BV(0, 64)),
+        ),
+        z3.And(
+            z3.UGT(max_active, BV(512, 64)),
+            z3.Or(eff_mb != max_blocks, bkt_id != BV(3, 64)),
+        ),
     )
 
-    s.add(z3.Or(part_a_bug, part_b_bug, part_c_bug, part_d_bug))
+    return premises, [z3.Or(part_a_bug, part_b_bug, part_c_bug, part_d_bug)]
+
+
+def prove_wave18_bt_stride_bucket_graph_key_disjointness() -> ProofResult:
+    """Theorem 18: Batched verify graph key live bitfields (`0..=28` incl. `0x1ffc0000`, `62..=63`) disjointness."""
+    s = z3.Solver()
+    premises, neg_conc = build_t18_wave18_bt_stride_bucket_graph_key_disjointness(mutated=False)
+    s.add(*premises, *neg_conc)
     return _assert_unsat(
         s,
         "Wave18BtStrideBucketGraphKeyDisjointness",
-        "forall qsa<2, bt_bucket<4, tail_mode<2, tag<4, lower<16384: (tag<<62)|(qsa<<17)|(bt_bucket<<15)|(tail_mode<<14)|lower has strictly disjoint bitfields, bijective decode, zero collision with legacy (qsa=0,bt=0,tail=0) keys, and sound [32,128,512,full] bucket selection",
+        "forall 10 live graph-key bitfields (bits 0..=28 incl. QSA sparse/journal/1-bit LM-head mask 0x1ffc0000, unused 29..=61, tag 62..=63): pairwise disjoint, bijective decode, zero legacy collision, and sound [32,128,512,full] bucket selection",
     )
 
 
@@ -2078,6 +2239,22 @@ def prove_quant_draft_exact_verify_marginal_and_qrow_m16() -> ProofResult:
         elapsed_ms=round(elapsed_ms, 2),
         statement="forall fast-quant draft q, dense target p, slot<64, step<16, cand<20: Leviathan coupling yields exact target marginal & 2-step joint (KL=0.0000), and slot*16+step / (qrow*20+cand)*4 are non-aliasing inside REJECTION_Q_BUF_BYTES (160 KiB)",
     )
+
+
+# Audited `(premises, negated_conclusion)` builders exported to `verify_spec_soundness.py`
+# for Kraken Stage-3 Anti-Vacuity (`Premises => SAT`) and Mutation-Sensitivity (`Mutated => SAT`).
+NEXTGEN_AUDITED_SPECS: tuple[
+    tuple[str, Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
+    ...,
+] = (
+    ("NextGen_T2_GumbelSpeculativeEquivalence", build_t2_gumbel_speculative_equivalence),
+    ("NextGen_T6_MultiRankPrefixAgreeDeadlockFreedom", build_t6_multirank_prefix_agree_deadlock_freedom),
+    ("NextGen_T8_ThinkingBudgetFenceRunwaySafety", build_t8_thinking_budget_fence_runway_safety),
+    ("NextGen_T11_Wave15SlotQRowNonAliasingAndPacking", build_t11_wave15_slot_qrow_non_aliasing_and_packing),
+    ("NextGen_T15_Wave17QsaSharedV8Safety", build_t15_wave17_qsa_shared_v8_safety),
+    ("NextGen_T16_Wave17SharedW4A8HappensBefore", build_t16_wave17_shared_w4a8_happens_before),
+    ("NextGen_T18_Wave18BtStrideBucketGraphKeyDisjointness", build_t18_wave18_bt_stride_bucket_graph_key_disjointness),
+)
 
 
 ALL_PROOFS: tuple[Callable[[], ProofResult], ...] = (

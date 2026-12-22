@@ -27,7 +27,7 @@ use ring::digest::{Context as DigestContext, SHA256};
 use crate::error::{AtlasError, Result};
 pub use crate::target::{
     AotCubinEncoding, AotCubinKey, decode_obf_bytes, lookup_aot_cubin, register_aot_cubin,
-    sha256_bytes,
+    sha256_bytes, validate_elf64_cubin,
 };
 
 // SAFETY: Raw CUDA Driver API symbols exported by `libcuda.so` using the
@@ -182,6 +182,9 @@ pub struct AtlasRegistry {
     modules: Mutex<HashMap<&'static str, Arc<CudaModule>>>,
     /// Raw CUmodule handles for direct cuLaunchKernel access.
     raw_modules: HashMap<&'static str, *mut c_void>,
+    /// Monotonic high-water mark of `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES`
+    /// configured per `CUfunction` address, preventing cross-stream lowering races.
+    max_dynamic_shared_mem: Mutex<HashMap<usize, u32>>,
 }
 
 // SAFETY: Same rationale as `RawCudaFunc`: the `raw_modules` map holds
@@ -292,10 +295,21 @@ impl AtlasRegistry {
         // Step 1: Fast-load any matching AOT CUBINs directly on the main thread.
         for &(name, src) in ptx_sources {
             if use_aot_cubin && let Some(cubin) = lookup_aot_cubin(name, src) {
+                if let Err(reason) = validate_elf64_cubin(&cubin) {
+                    if !aot_fallback_warned {
+                        eprintln!(
+                            "ATLAS_CUDA_AOT_CUBIN_FALLBACK ordinal={ordinal} module={name} reason={reason} — falling back to PTX JIT"
+                        );
+                        aot_fallback_warned = true;
+                    }
+                    ptx_fallback_list.push((name, src));
+                    continue;
+                }
                 let mut raw_mod: *mut c_void = std::ptr::null_mut();
-                // SAFETY: `cubin` is a valid ELF CUBIN image buffer whose pointer stays
-                // valid for the duration of `cuModuleLoadData`, and `ctx` is bound to
-                // the current thread above.
+                // SAFETY: `validate_elf64_cubin` verified `cubin` is a well-formed,
+                // self-contained ELF64 image whose headers, segments, and sections
+                // lie within `cubin.len()`; its pointer stays valid for the duration
+                // of `cuModuleLoadData`, and `ctx` is bound to the current thread above.
                 let status =
                     unsafe { cuModuleLoadData(&mut raw_mod, cubin.as_ptr().cast::<c_void>()) };
                 if status == 0 {
@@ -378,6 +392,7 @@ impl AtlasRegistry {
             ptx_sources: stored_sources,
             modules: Mutex::new(HashMap::new()),
             raw_modules,
+            max_dynamic_shared_mem: Mutex::new(HashMap::new()),
         })
     }
 
@@ -418,6 +433,7 @@ impl AtlasRegistry {
                 let src: &str = src;
                 let loaded = if aot_cubin_enabled()
                     && let Some(cubin) = lookup_aot_cubin(static_name, src)
+                    && validate_elf64_cubin(&cubin).is_ok()
                 {
                     match self.ctx.load_module(Ptx::from_binary(cubin.into_owned())) {
                         Ok(m) => m,
@@ -473,6 +489,7 @@ impl AtlasRegistry {
             .raw_modules
             .get(module_name)
             .ok_or_else(|| AtlasError::ModuleLoad(format!("Module '{module_name}' not loaded")))?;
+        self.ctx.bind_to_thread().map_err(AtlasError::CudaDriver)?;
         let c_name = CString::new(func_name).map_err(|e| {
             AtlasError::ModuleLoad(format!("{module_name}::{func_name}: CString: {e}"))
         })?;
@@ -510,6 +527,7 @@ impl AtlasRegistry {
             .raw_modules
             .get(module_name)
             .ok_or_else(|| AtlasError::ModuleLoad(format!("Module '{module_name}' not loaded")))?;
+        self.ctx.bind_to_thread().map_err(AtlasError::CudaDriver)?;
         let c_sym = CString::new(symbol).map_err(|e| {
             AtlasError::ModuleLoad(format!("{module_name}::{symbol}: CString: {e}"))
         })?;
@@ -599,6 +617,48 @@ impl AtlasRegistry {
         Ok(())
     }
 
+    /// Raise `CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES` monotonically
+    /// under a lock so concurrent streams on the same `CUfunction` never lower
+    /// each other's dynamic shared-memory cap and `u32 > i32::MAX` never wraps.
+    ///
+    /// # Safety
+    /// Caller guarantees `raw_func` is a valid `CUfunction` in the active context.
+    unsafe fn ensure_dynamic_shared_mem(
+        &self,
+        raw_func: RawCudaFunc,
+        shared_mem_bytes: u32,
+    ) -> Result<()> {
+        if shared_mem_bytes <= DEFAULT_STATIC_SHARED_MEM_CAP {
+            return Ok(());
+        }
+        let mut guard = self
+            .max_dynamic_shared_mem
+            .lock()
+            .expect("AtlasRegistry max_dynamic_shared_mem lock poisoned");
+        let key = raw_func.0 as usize;
+        let Some(bytes_i32) = plan_shared_mem_raise(&guard, key, shared_mem_bytes)? else {
+            return Ok(());
+        };
+        const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
+        // SAFETY: Caller guarantees `raw_func` is a valid CUfunction in the active context,
+        // and `bytes_i32` was validated via `i32::try_from`.
+        let attr_status = unsafe {
+            cuFuncSetAttribute(
+                raw_func.0,
+                CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                bytes_i32,
+            )
+        };
+        if attr_status != 0 {
+            return Err(AtlasError::KernelLaunch(format!(
+                "cuFuncSetAttribute(MAX_DYNAMIC_SHARED={shared_mem_bytes}) failed: {}",
+                cuda_error_text(attr_status)
+            )));
+        }
+        guard.insert(key, shared_mem_bytes);
+        Ok(())
+    }
+
     /// Launch a kernel on a specified raw CUDA stream.
     ///
     /// Passing the caller's native `CUstream` handle ensures kernels are
@@ -621,25 +681,8 @@ impl AtlasRegistry {
         // Never fall back to the registry's private stream — that breaks
         // ordering with caller-stream operations and prevents CUDA graph capture.
         let stream = stream_ptr;
-        // Opt in to >48KB dynamic shared memory when requested.
-        if cfg.shared_mem_bytes > 48 * 1024 {
-            const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
-            // SAFETY: Caller guarantees `raw_func` is a valid CUfunction in the active context.
-            let attr_status = unsafe {
-                cuFuncSetAttribute(
-                    raw_func.0,
-                    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    cfg.shared_mem_bytes as i32,
-                )
-            };
-            if attr_status != 0 {
-                return Err(AtlasError::KernelLaunch(format!(
-                    "cuFuncSetAttribute(MAX_DYNAMIC_SHARED={}) failed: {}",
-                    cfg.shared_mem_bytes,
-                    cuda_error_text(attr_status)
-                )));
-            }
-        }
+        // SAFETY: Caller guarantees `raw_func` is a valid CUfunction in the active context.
+        unsafe { self.ensure_dynamic_shared_mem(raw_func, cfg.shared_mem_bytes)? };
         // SAFETY: Caller upholds the `# Safety` contract for `raw_func`,
         // `stream_ptr`, `cfg`, and `kernel_params`.
         let status = unsafe {
@@ -692,24 +735,8 @@ impl AtlasRegistry {
             // SAFETY: Caller satisfies `launch_on_stream`'s `# Safety` contract.
             return unsafe { self.launch_on_stream(raw_func, cfg, stream_ptr, kernel_params) };
         }
-        if cfg.shared_mem_bytes > 48 * 1024 {
-            const CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: i32 = 8;
-            // SAFETY: Caller guarantees `raw_func` is a valid CUfunction in the active context.
-            let attr_status = unsafe {
-                cuFuncSetAttribute(
-                    raw_func.0,
-                    CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                    cfg.shared_mem_bytes as i32,
-                )
-            };
-            if attr_status != 0 {
-                return Err(AtlasError::KernelLaunch(format!(
-                    "cuFuncSetAttribute(MAX_DYNAMIC_SHARED={}) failed: {}",
-                    cfg.shared_mem_bytes,
-                    cuda_error_text(attr_status)
-                )));
-            }
-        }
+        // SAFETY: Caller guarantees `raw_func` is a valid CUfunction in the active context.
+        unsafe { self.ensure_dynamic_shared_mem(raw_func, cfg.shared_mem_bytes)? };
         let mut attr = CuLaunchAttribute::pdl_serialization(1);
         let launch_cfg = CuLaunchConfig {
             grid_dim_x: cfg.grid_dim.0,
@@ -749,6 +776,35 @@ impl AtlasRegistry {
         }
         Ok(())
     }
+}
+
+const DEFAULT_STATIC_SHARED_MEM_CAP: u32 = 48 * 1024;
+
+/// Pure decision helper for monotonic dynamic shared-memory opt-in.
+/// Returns `Ok(Some(i32))` when the cap must be raised, `Ok(None)` when the
+/// current high-water mark already covers `requested`, and `Err` if `requested`
+/// overflows `i32::MAX`.
+fn plan_shared_mem_raise(
+    high_water: &HashMap<usize, u32>,
+    key: usize,
+    requested: u32,
+) -> Result<Option<i32>> {
+    if requested <= DEFAULT_STATIC_SHARED_MEM_CAP {
+        return Ok(None);
+    }
+    let bytes_i32 = i32::try_from(requested).map_err(|_| {
+        AtlasError::KernelLaunch(format!(
+            "requested dynamic shared memory {requested} exceeds i32::MAX"
+        ))
+    })?;
+    let current = high_water
+        .get(&key)
+        .copied()
+        .unwrap_or(DEFAULT_STATIC_SHARED_MEM_CAP);
+    if requested <= current {
+        return Ok(None);
+    }
+    Ok(Some(bytes_i32))
 }
 
 fn load_single_ptx_raw(name: &'static str, src: &str) -> Result<SendCuModule> {
@@ -1093,5 +1149,34 @@ mod aot_cubin_tests {
         assert!(super::cuda_pdl_supported_for_cc(Some((12, 0))));
         assert!(super::cuda_pdl_supported_for_cc(Some((12, 1))));
         assert!(super::cuda_pdl_supported_for_cc(None));
+    }
+
+    #[test]
+    fn shared_mem_high_water_is_monotonic_and_rejects_i32_overflow() {
+        let mut hw = std::collections::HashMap::new();
+        let func_key = 0x1000usize;
+        // <= 48 KiB needs no attribute raise.
+        assert_eq!(
+            super::plan_shared_mem_raise(&hw, func_key, 48 * 1024).unwrap(),
+            None
+        );
+        // Raising to 96 KiB requests attribute set.
+        assert_eq!(
+            super::plan_shared_mem_raise(&hw, func_key, 96 * 1024).unwrap(),
+            Some(96 * 1024)
+        );
+        hw.insert(func_key, 96 * 1024);
+        // Subsequent lower request (64 KiB) must NOT lower the high-water mark.
+        assert_eq!(
+            super::plan_shared_mem_raise(&hw, func_key, 64 * 1024).unwrap(),
+            None
+        );
+        // Higher request (128 KiB) raises again.
+        assert_eq!(
+            super::plan_shared_mem_raise(&hw, func_key, 128 * 1024).unwrap(),
+            Some(128 * 1024)
+        );
+        // Overflowing i32::MAX must fail closed rather than wrapping negative.
+        assert!(super::plan_shared_mem_raise(&hw, func_key, 0x8000_0000).is_err());
     }
 }

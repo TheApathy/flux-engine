@@ -118,7 +118,10 @@ impl AdaptiveSamplingState {
             return false;
         }
         let sum_exp: f32 = f32_logits.iter().map(|&l| (l - max_logit).exp()).sum();
-        let top_prob = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 };
+        if !sum_exp.is_finite() || sum_exp <= 0.0 {
+            return false;
+        }
+        let top_prob = 1.0 / sum_exp;
 
         top_prob >= threshold
     }
@@ -130,16 +133,23 @@ impl AdaptiveSamplingState {
             return;
         }
         let sum_exp: f32 = f32_logits.iter().map(|&l| (l - max_logit).exp()).sum();
-        if sum_exp <= 0.0 {
+        if !sum_exp.is_finite() || sum_exp <= 0.0 {
             return;
         }
         let entropy: f32 = f32_logits
             .iter()
             .map(|&l| {
                 let p = (l - max_logit).exp() / sum_exp;
-                if p > 1e-10 { -p * p.ln() } else { 0.0 }
+                if p.is_finite() && p > 1e-10 {
+                    -p * p.ln()
+                } else {
+                    0.0
+                }
             })
             .sum();
+        if !entropy.is_finite() {
+            return;
+        }
 
         if self.entropy_window.len() >= 32 {
             self.entropy_window.pop_front();
@@ -153,9 +163,14 @@ impl AdaptiveSamplingState {
         }
     }
 
+    /// Clamp LZ check watermark when rollback truncates `output_tokens`.
+    pub fn on_rollback(&mut self, new_output_len: usize) {
+        self.lz_last_check = self.lz_last_check.min(new_output_len);
+    }
+
     /// Update LZ compression ratio every 16 tokens.
     pub fn update_lz_ratio(&mut self, output_tokens: &[u32]) {
-        if output_tokens.len() < 32 || output_tokens.len() - self.lz_last_check < 16 {
+        if output_tokens.len() < 32 || output_tokens.len().saturating_sub(self.lz_last_check) < 16 {
             return;
         }
         self.lz_last_check = output_tokens.len();
@@ -309,5 +324,33 @@ mod tests {
         assert_eq!(s.lz_temperature_multiplier(), 1.2);
         s.lz_ratio = 0.50;
         assert_eq!(s.lz_temperature_multiplier(), 1.0);
+    }
+
+    #[test]
+    fn update_lz_ratio_handles_rollback_without_underflow() {
+        let mut s = st(0.7, GenerationZone::FreeText);
+        let tokens_48: Vec<u32> = (0..48).collect();
+        s.update_lz_ratio(&tokens_48);
+        assert_eq!(s.lz_last_check, 48);
+
+        // Even without explicit `on_rollback`, truncated buffer must not underflow.
+        let tokens_32: Vec<u32> = (0..32).collect();
+        s.update_lz_ratio(&tokens_32);
+        assert_eq!(s.lz_last_check, 48);
+
+        // Clamping on rollback re-arms the 16-token throttle cleanly.
+        s.on_rollback(32);
+        assert_eq!(s.lz_last_check, 32);
+        s.update_lz_ratio(&tokens_48);
+        assert_eq!(s.lz_last_check, 48);
+    }
+
+    #[test]
+    fn observe_entropy_and_greedy_ignore_nan_logits() {
+        let mut s = st(0.7, GenerationZone::FreeText);
+        s.observe_entropy(&[0.0, 0.0, f32::NAN]);
+        assert!(s.entropy_window.is_empty());
+        assert_eq!(s.consecutive_low_entropy, 0);
+        assert!(!s.should_use_greedy(&[10.0, 0.0, f32::NAN]));
     }
 }

@@ -3,7 +3,7 @@
 //! Cache and offline behaviour. Nothing here touches the network: the point of
 //! the cache is precisely that it works when the network does not.
 
-use super::super::fetch_github::{recipe_id, select_recipe_paths, write_cache};
+use super::super::fetch_github::{commit_date_path, recipe_id, select_recipe_paths, write_cache};
 use super::*;
 use std::collections::BTreeMap;
 
@@ -149,7 +149,27 @@ fn a_recipe_id_is_its_path_without_prefix_or_extension() {
     assert_eq!(recipe_id("recipes/qwen3.6/foo.yaml"), "qwen3.6/foo");
     assert_eq!(
         recipe_id("crates/spark-server/src/recipe/builtin/qwen3.8-27b-dflash2-safe-local.yaml"),
-        "qwen3.8-27b-dflash2-safe-local"
+        "qwen3.8/qwen3.8-27b-dflash2-v14-safe-local"
+    );
+    assert_eq!(
+        recipe_id("crates/spark-server/src/recipe/builtin/deepseek-v4.1-flash-next.yaml"),
+        "deepseek/deepseek-v4.1-flash-next"
+    );
+    assert_eq!(
+        recipe_id("crates/spark-server/src/recipe/builtin/unlisted-future.yaml"),
+        "unlisted-future"
+    );
+    assert_eq!(
+        commit_date_path("deepseek/deepseek-v4.1-flash-next"),
+        "crates/spark-server/src/recipe/builtin/deepseek-v4.1-flash-next.yaml"
+    );
+    assert_eq!(
+        commit_date_path("qwen3.8/qwen3.8-27b-dflash2-v14-safe-local"),
+        "crates/spark-server/src/recipe/builtin/qwen3.8-27b-dflash2-safe-local.yaml"
+    );
+    assert_eq!(
+        commit_date_path("qwen3-coder-next/qwen3-coder-next-fp8"),
+        "recipes/qwen3-coder-next/qwen3-coder-next-fp8.yaml"
     );
 }
 

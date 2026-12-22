@@ -189,3 +189,58 @@ def test_builtin_recipes_emit_no_boolean_values_after_presence_flags():
                 assert i + 1 == len(argv) or argv[i + 1] not in ("true", "false"), (
                     f"{path.name}: {tok} followed by {argv[i + 1]!r}"
                 )
+
+
+def test_argv_presence_covers_experimental_dflash_prefix_caching_and_quant_draft_verify():
+    recipe = parse(
+        """
+        defaults:
+          dflash: true
+          experimental_dflash_prefix_caching: true
+          quant_draft_bf16_verify: true
+        """
+    )
+    argv = generate.build_argv(recipe, "/models/m", "m", [])
+    for flag in ("--experimental-dflash-prefix-caching", "--quant-draft-bf16-verify"):
+        assert flag in argv
+        i = argv.index(flag)
+        assert i + 1 == len(argv) or argv[i + 1] not in ("true", "false"), (
+            f"{flag} must not carry a boolean value token"
+        )
+
+
+def test_argv_emits_world_size_from_min_nodes_when_gt_one():
+    recipe = parse(
+        """
+        min_nodes: 4
+        defaults:
+          tensor_parallel: 4
+        """
+    )
+    argv = generate.build_argv(recipe, "/models/m", "m", [])
+    i = argv.index("--world-size")
+    assert argv[i + 1] == "4"
+    assert argv[argv.index("--tp-size") + 1] == "4"
+    # Overrides can replace or remove the derived world_size.
+    argv_del = generate.build_argv(recipe, "/models/m", "m", ["world_size=DEL"])
+    assert "--world-size" not in argv_del
+    # Single-node recipes do not emit --world-size.
+    single = parse("min_nodes: 1\ndefaults: {}\n")
+    assert "--world-size" not in generate.build_argv(single, "/models/m", "m", [])
+
+
+def test_cli_env_mode_prints_nothing_when_atlas_env_is_empty(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    recipe_file = tmp_path / "empty_env.yaml"
+    recipe_file.write_text("defaults:\n  port: 8888\n", encoding="utf-8")
+    script = Path(__file__).resolve().parent / "generate.py"
+    proc = subprocess.run(
+        [sys.executable, str(script), str(recipe_file), "/models/m", "m", "env"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.stdout == ""

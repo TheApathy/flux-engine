@@ -177,8 +177,9 @@ pub fn step_verify_k2_batched_csk(
                 fail_speculative_step(a, "CSK K2 commit accepted prefix", e);
                 continue;
             }
-            if let Err(e) = model.save_hidden_for_mtp_sequence(1, &a.seq, 0) {
-                tracing::error!("CSK-K2 save_hidden_for_mtp(1): {e:#}");
+            if let Err(e) = save_hidden_for_active_proposer(model, a, v1, 1) {
+                tracing::error!("CSK-K2 save hidden for active proposer (row 1): {e:#}");
+                fail_active_proposer_hidden_save(a, "CSK K2 save hidden (row 1)", e);
                 continue;
             }
             if let Err(e) = model.trim_proposer_state(&mut a.seq, 1, 0) {
@@ -220,8 +221,9 @@ pub fn step_verify_k2_batched_csk(
                 fail_speculative_step(a, "CSK K2 commit rejected prefix", e);
                 continue;
             }
-            if let Err(e) = model.save_hidden_for_mtp_sequence(0, &a.seq, 0) {
-                tracing::error!("CSK-K2 save_hidden_for_mtp(0): {e:#}");
+            if let Err(e) = save_hidden_for_active_proposer(model, a, v0, 0) {
+                tracing::error!("CSK-K2 save hidden for active proposer (row 0): {e:#}");
+                fail_active_proposer_hidden_save(a, "CSK K2 save hidden (row 0)", e);
                 continue;
             }
             let _mtp_grammar_mask = mtp_grammar_mask_for(a);

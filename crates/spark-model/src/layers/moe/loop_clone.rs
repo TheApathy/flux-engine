@@ -45,6 +45,7 @@ impl MoeLayer {
             moe_topk: self.moe_topk,
             moe_weighted_sum_blend: self.moe_weighted_sum_blend,
             residual_add: self.residual_add,
+            bf16_residual_add: self.bf16_residual_add,
             moe_topk_batched: self.moe_topk_batched,
             moe_expert_gate_up_shared_batch2: self.moe_expert_gate_up_shared_batch2,
             moe_expert_silu_down_shared_batch2: self.moe_expert_silu_down_shared_batch2,

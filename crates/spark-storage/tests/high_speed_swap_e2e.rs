@@ -66,24 +66,24 @@ fn run_in_hbm_reference(ctx: &CudaCtx, q: &[bf16], k: &[bf16], v: &[bf16]) -> Ve
     let out_dev = DeviceBuffer::new(NUM_Q_HEADS as usize * HEAD_DIM as usize * 2).unwrap();
     copy_h_to_d_group(
         &[
-            HostToDeviceCopy::new(q_dev.ptr, q),
-            HostToDeviceCopy::new(k_dev.ptr, k),
-            HostToDeviceCopy::new(v_dev.ptr, v),
-            HostToDeviceCopy::new(bt_dev.ptr, &bt),
-            HostToDeviceCopy::new(counts_dev.ptr, &counts),
+            HostToDeviceCopy::new(q_dev.ptr(), q),
+            HostToDeviceCopy::new(k_dev.ptr(), k),
+            HostToDeviceCopy::new(v_dev.ptr(), v),
+            HostToDeviceCopy::new(bt_dev.ptr(), &bt),
+            HostToDeviceCopy::new(counts_dev.ptr(), &counts),
         ],
-        ctx.stream,
+        ctx.stream(),
     )
     .unwrap();
     attn.begin_step(ctx, 1).unwrap();
     let (s_blk, s_tok, s_kvh) = attn.paged_strides();
     attn.step_tile(
         ctx,
-        q_dev.ptr,
-        k_dev.ptr,
-        v_dev.ptr,
-        bt_dev.ptr,
-        counts_dev.ptr,
+        q_dev.ptr(),
+        k_dev.ptr(),
+        v_dev.ptr(),
+        bt_dev.ptr(),
+        counts_dev.ptr(),
         1,
         s_blk,
         s_tok,
@@ -91,9 +91,9 @@ fn run_in_hbm_reference(ctx: &CudaCtx, q: &[bf16], k: &[bf16], v: &[bf16]) -> Ve
         BLOCK_SIZE as i32,
     )
     .unwrap();
-    attn.finalize(ctx, out_dev.ptr, 1).unwrap();
+    attn.finalize(ctx, out_dev.ptr(), 1).unwrap();
     let mut out = vec![bf16::from_f32(0.0); NUM_Q_HEADS as usize * HEAD_DIM as usize];
-    copy_d_to_h(&mut out, out_dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut out, out_dev.ptr(), ctx.stream()).unwrap();
     out
 }
 
@@ -139,12 +139,12 @@ fn orchestrator_multi_tile_with_eviction() {
     let k_block_dev = DeviceBuffer::new(block_bytes).unwrap();
     for blk in 0..SEQ_BLOCKS {
         let off = blk as usize * block_floats;
-        copy_h_to_d(k_block_dev.ptr, &k[off..off + block_floats], ctx.stream).unwrap();
+        copy_h_to_d(k_block_dev.ptr(), &k[off..off + block_floats], ctx.stream()).unwrap();
         hss.offload_block(
             &ctx,
             0,
             blk,
-            k_block_dev.ptr,
+            k_block_dev.ptr(),
             &k[off..off + block_floats],
             &v[off..off + block_floats],
         )
@@ -154,13 +154,13 @@ fn orchestrator_multi_tile_with_eviction() {
     // Run streaming attention via the orchestrator.
     let q_dev = DeviceBuffer::new(q.len() * 2).unwrap();
     let out_dev = DeviceBuffer::new(NUM_Q_HEADS as usize * HEAD_DIM as usize * 2).unwrap();
-    copy_h_to_d(q_dev.ptr, &q, ctx.stream).unwrap();
+    copy_h_to_d(q_dev.ptr(), &q, ctx.stream()).unwrap();
     let seq_blocks: Vec<u32> = (0..SEQ_BLOCKS).collect();
-    hss.attend_layer(&ctx, 0, &seq_blocks, q_dev.ptr, out_dev.ptr)
+    hss.attend_layer(&ctx, 0, &seq_blocks, q_dev.ptr(), out_dev.ptr())
         .unwrap();
 
     let mut out = vec![bf16::from_f32(0.0); NUM_Q_HEADS as usize * HEAD_DIM as usize];
-    copy_d_to_h(&mut out, out_dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut out, out_dev.ptr(), ctx.stream()).unwrap();
 
     let mut max_d = 0.0_f32;
     for (a, b) in reference.iter().zip(&out) {

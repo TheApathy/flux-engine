@@ -160,6 +160,7 @@ impl MoeLayer {
             } else {
                 gpu.kernel("residual_add", "bf16_residual_add")?
             },
+            bf16_residual_add: gpu.kernel("residual_add", "bf16_residual_add")?,
             moe_topk_batched: gpu.kernel("moe_topk", "moe_topk_softmax_batched")?,
             moe_expert_gate_up_shared_batch2: gpu
                 .kernel("moe_fused_batch2", "moe_expert_gate_up_shared_batch2")?,

@@ -92,10 +92,31 @@ pub fn solve_ridge_nullspace_scales(
             detail: format!("rows={rows}, cols={cols}, num_samples={num_samples}"),
         });
     }
-    if w_hat.len() != rows * cols
-        || x.len() != cols * num_samples
-        || y_ref.len() != rows * num_samples
-    {
+    let expected_w = rows
+        .checked_mul(cols)
+        .ok_or_else(|| NullspaceCompError::InvalidShape {
+            context: "solve_ridge_nullspace_scales",
+            detail: format!("w_hat dimension overflow {rows}x{cols}"),
+        })?;
+    let expected_x =
+        cols.checked_mul(num_samples)
+            .ok_or_else(|| NullspaceCompError::InvalidShape {
+                context: "solve_ridge_nullspace_scales",
+                detail: format!("x dimension overflow {cols}x{num_samples}"),
+            })?;
+    let expected_y =
+        rows.checked_mul(num_samples)
+            .ok_or_else(|| NullspaceCompError::InvalidShape {
+                context: "solve_ridge_nullspace_scales",
+                detail: format!("y_ref dimension overflow {rows}x{num_samples}"),
+            })?;
+    let expected_a = cols
+        .checked_mul(cols)
+        .ok_or_else(|| NullspaceCompError::InvalidShape {
+            context: "solve_ridge_nullspace_scales",
+            detail: format!("gram dimension overflow {cols}x{cols}"),
+        })?;
+    if w_hat.len() != expected_w || x.len() != expected_x || y_ref.len() != expected_y {
         return Err(NullspaceCompError::InvalidShape {
             context: "solve_ridge_nullspace_scales",
             detail: format!(
@@ -109,6 +130,15 @@ pub fn solve_ridge_nullspace_scales(
     if !ridge.is_finite() || ridge <= 0.0 {
         return Err(NullspaceCompError::InvalidParameter("ridge"));
     }
+    if w_hat.iter().any(|v| !v.is_finite()) {
+        return Err(NullspaceCompError::InvalidParameter("w_hat"));
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(NullspaceCompError::InvalidParameter("x"));
+    }
+    if y_ref.iter().any(|v| !v.is_finite()) {
+        return Err(NullspaceCompError::InvalidParameter("y_ref"));
+    }
 
     let wt = transpose_f64(w_hat, rows, cols);
     let wtw = matmul_f64(&wt, w_hat, cols, rows, cols); // [K, K]
@@ -117,7 +147,7 @@ pub fn solve_ridge_nullspace_scales(
     let wty = matmul_f64(&wt, y_ref, cols, rows, num_samples); // [K, M]
 
     // Hessian A = (W^T W) ⊙ (X X^T) + ridge * I (SPD by Schur product theorem).
-    let mut a = vec![0.0_f64; cols * cols];
+    let mut a = vec![0.0_f64; expected_a];
     let mut rhs = vec![0.0_f64; cols];
     for i in 0..cols {
         for j in 0..cols {
@@ -162,6 +192,12 @@ pub fn align_gdn_decay_eigenmodes(
     if !init_a_log.is_finite() || !init_dt_bias.is_finite() {
         return Err(NullspaceCompError::InvalidParameter("init_params"));
     }
+    if u_quant.iter().any(|v| !v.is_finite()) {
+        return Err(NullspaceCompError::InvalidParameter("u_quant"));
+    }
+    if alpha_ref.iter().any(|v| !v.is_finite()) {
+        return Err(NullspaceCompError::InvalidParameter("alpha_ref"));
+    }
 
     let n = u_quant.len() as f64;
     let eval_mse = |al: f64, db: f64| -> f64 {
@@ -193,8 +229,11 @@ pub fn align_gdn_decay_eigenmodes(
             let sig = sigmoid(z);
             let alpha = (-g_exp * sp).exp();
             let err = alpha - aref;
-            let da = -alpha * g_exp * sp;
-            let db = -alpha * g_exp * sig;
+            let (da, db) = if alpha == 0.0 || !sp.is_finite() {
+                (0.0, 0.0)
+            } else {
+                (-alpha * g_exp * sp, -alpha * g_exp * sig)
+            };
             j00 += da * da;
             j01 += da * db;
             j11 += db * db;
@@ -203,11 +242,14 @@ pub fn align_gdn_decay_eigenmodes(
         }
 
         let det = j00 * j11 - j01 * j01;
-        if det.abs() < 1e-18 {
+        if !det.is_finite() || det.abs() < 1e-18 {
             break;
         }
         let step_a = -(j11 * g0 - j01 * g1) / det;
         let step_b = -(-j01 * g0 + j00 * g1) / det;
+        if !step_a.is_finite() || !step_b.is_finite() {
+            break;
+        }
 
         let mut scale = 1.0_f64;
         let mut improved = false;
@@ -322,5 +364,16 @@ mod tests {
             dot / (na * nb)
         };
         assert!(cos_sim(&h_after, &h_ref) > cos_sim(&h_before, &h_ref));
+    }
+
+    #[test]
+    fn regression_nullspace_rejects_non_finite_and_handles_extreme_gdn_inputs() {
+        assert!(solve_ridge_nullspace_scales(&[1.0], &[1.0], &[f64::NAN], 1, 1, 1, 1e-4).is_err());
+        assert!(align_gdn_decay_eigenmodes(&[0.0], &[f64::NAN], 0.0, 0.0, 5).is_err());
+
+        let aligned = align_gdn_decay_eigenmodes(&[1e308], &[0.5], 0.0, 1e308, 2).unwrap();
+        assert!(aligned.a_log.is_finite());
+        assert!(aligned.dt_bias.is_finite());
+        assert!(aligned.initial_mse.is_finite() && aligned.final_mse.is_finite());
     }
 }

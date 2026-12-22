@@ -1066,7 +1066,7 @@ impl BlockDiffusionDraftHead {
         // depth-contiguous caterpillar per block and relies on the lossless
         // greedy oracle (verify commits only draft == target argmax) for safety.
         let caterpillar_enabled = policy.caterpillar;
-        if caterpillar_enabled && drafts.len() >= 3 {
+        if self.dspark16.is_none() && caterpillar_enabled && drafts.len() >= 3 {
             let margin_thresh = policy.branch_margin;
             let n = drafts.len();
             match self.extract_topk_from_logits(ctx.gpu, _stream, n, 2) {
@@ -1192,7 +1192,7 @@ impl BlockDiffusionDraftHead {
         // N = the number of sibling branches to place (each ≈ 1 + tail_len
         // extra nodes). The builder self-limits to the ddtree capacity.
         let free_slots = policy.free_slots;
-        if free_slots >= 1 && drafts.len() >= 3 {
+        if self.dspark16.is_none() && free_slots >= 1 && drafts.len() >= 3 {
             let margin_thresh = policy.branch_margin;
             // Per-branch tail length (post-cliff continuation carried on the
             // sibling). 0 = bare 1-node fork leaves. Default 4 — enough of the
@@ -1287,7 +1287,7 @@ impl BlockDiffusionDraftHead {
         }
 
         let branch_enabled = policy.branch;
-        if branch_enabled && drafts.len() >= 3 {
+        if self.dspark16.is_none() && branch_enabled && drafts.len() >= 3 {
             // Margin threshold in raw-BF16-logit units (top tokens are O(10-30),
             // so a margin below ~2-4 means the drafter is genuinely unsure).
             let margin_thresh = policy.branch_margin;
@@ -1590,7 +1590,7 @@ impl BlockDiffusionDraftHead {
                 tree_token_ids: drafts.clone(),
                 parent_indices,
             });
-        } else if ddtree_active && !drafts.is_empty() {
+        } else if self.dspark16.is_none() && ddtree_active && !drafts.is_empty() {
             // M4B v2: real top-K DDTree. Extract per-MASK-position top-K
             // tokens from `self.scratch.logits` (already populated by the
             // forward_block call above; survives until next propose), seed
@@ -1606,7 +1606,10 @@ impl BlockDiffusionDraftHead {
             // codebase. Legacy serve scripts set the unprefixed names.
             let atlas_top_k = std::env::var("ATLAS_DDTREE_TOP_K");
             let legacy_top_k = std::env::var("DDTREE_TOP_K");
-            let lm_vocab = self.target_vocab_size.min(self.vocab_size);
+            let full_vocab = self.target_vocab_size.min(self.vocab_size);
+            let lm_vocab = self
+                .active_hot_vocab_lm_head_for_request(policy.lm_head_nvfp4)
+                .map_or(full_vocab, |hot| hot.vocab as usize);
             let top_k = match parse_ddtree_top_k(atlas_top_k, legacy_top_k, lm_vocab) {
                 Ok(k) => k,
                 Err(error) => {

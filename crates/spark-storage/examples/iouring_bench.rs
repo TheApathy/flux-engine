@@ -71,13 +71,13 @@ fn main() -> Result<()> {
                 let blk = ((i as u32).wrapping_mul(2_654_435_761)) % num_blocks;
                 ReadRequest {
                     group: GroupKey::new(0, blk, 0, KvKind::K),
-                    dst_dev_ptr: dev.ptr,
+                    dst_dev_ptr: dev.ptr(),
                 }
             })
             .collect();
 
         let t = Instant::now();
-        backend.read(&reqs, _ctx.stream)?;
+        backend.read(&reqs, _ctx.stream())?;
         let dt = t.elapsed().as_secs_f64();
         let mib = (n_iters * group_bytes) as f64 / (1024.0 * 1024.0);
         eprintln!(

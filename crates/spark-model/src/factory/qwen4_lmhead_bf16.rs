@@ -243,6 +243,18 @@ impl LmHeadPeelHook {
             let u = store.get(LM_HEAD_SPIKE_U)?;
             let vt = store.get(LM_HEAD_SPIKE_VT)?;
             ensure!(
+                u.dtype == WeightDtype::BF16 && !u.ptr.is_null(),
+                "{LM_HEAD_SPIKE_U} must be non-null BF16, got dtype={:?}, null={}",
+                u.dtype,
+                u.ptr.is_null()
+            );
+            ensure!(
+                vt.dtype == WeightDtype::BF16 && !vt.ptr.is_null(),
+                "{LM_HEAD_SPIKE_VT} must be non-null BF16, got dtype={:?}, null={}",
+                vt.dtype,
+                vt.ptr.is_null()
+            );
+            ensure!(
                 u.shape.len() == 2
                     && vt.shape.len() == 2
                     && u.shape[0] == vocab
@@ -264,6 +276,18 @@ impl LmHeadPeelHook {
         let kron_ab = if has_kron {
             let a = store.get(LM_HEAD_KRON_A)?;
             let b = store.get(LM_HEAD_KRON_B)?;
+            ensure!(
+                a.dtype == WeightDtype::BF16 && !a.ptr.is_null(),
+                "{LM_HEAD_KRON_A} must be non-null BF16, got dtype={:?}, null={}",
+                a.dtype,
+                a.ptr.is_null()
+            );
+            ensure!(
+                b.dtype == WeightDtype::BF16 && !b.ptr.is_null(),
+                "{LM_HEAD_KRON_B} must be non-null BF16, got dtype={:?}, null={}",
+                b.dtype,
+                b.ptr.is_null()
+            );
             ensure!(
                 a.shape.len() == 2 && b.shape.len() == 2,
                 "invalid Kronecker peel tensor ranks: a={:?}, b={:?}",
@@ -702,5 +726,82 @@ mod tests {
         // 128 bytes per row -> 300 bytes fits 2 rows per chunk -> 5 rows = [2, 2, 1].
         let chunks = plan_lm_head_peel_chunks(300, 32, 5).unwrap();
         assert_eq!(chunks, vec![(0, 2), (2, 2), (4, 1)]);
+    }
+
+    #[test]
+    fn lm_head_peel_hook_rejects_non_bf16_and_null_tensors() {
+        use super::{
+            LM_HEAD_KRON_A, LM_HEAD_KRON_B, LM_HEAD_SPIKE_U, LM_HEAD_SPIKE_VT, LmHeadPeelHook,
+        };
+        use spark_runtime::gpu::mock::MockGpuBackend;
+        use spark_runtime::gpu::{DevicePtr, GpuBackend};
+        use spark_runtime::weights::{WeightStore, WeightTensor};
+        use std::collections::HashMap;
+
+        let gpu = MockGpuBackend::new();
+        let ptr = gpu.alloc(256).unwrap();
+
+        let base_map = || -> HashMap<String, WeightTensor> {
+            let mut m = HashMap::new();
+            m.insert(
+                LM_HEAD_SPIKE_U.to_string(),
+                WeightTensor {
+                    ptr,
+                    shape: vec![128, 8],
+                    dtype: WeightDtype::BF16,
+                },
+            );
+            m.insert(
+                LM_HEAD_SPIKE_VT.to_string(),
+                WeightTensor {
+                    ptr,
+                    shape: vec![8, 64],
+                    dtype: WeightDtype::BF16,
+                },
+            );
+            m.insert(
+                LM_HEAD_KRON_A.to_string(),
+                WeightTensor {
+                    ptr,
+                    shape: vec![16, 4],
+                    dtype: WeightDtype::BF16,
+                },
+            );
+            m.insert(
+                LM_HEAD_KRON_B.to_string(),
+                WeightTensor {
+                    ptr,
+                    shape: vec![8, 16],
+                    dtype: WeightDtype::BF16,
+                },
+            );
+            m
+        };
+
+        for key in [
+            LM_HEAD_SPIKE_U,
+            LM_HEAD_SPIKE_VT,
+            LM_HEAD_KRON_A,
+            LM_HEAD_KRON_B,
+        ] {
+            for bad_dtype in [WeightDtype::FP8E4M3, WeightDtype::UInt8, WeightDtype::FP32] {
+                let mut m = base_map();
+                m.get_mut(key).unwrap().dtype = bad_dtype;
+                let store = WeightStore::from_map(m);
+                assert!(
+                    LmHeadPeelHook::from_store(&store, 128, 64, &gpu).is_err(),
+                    "{key} with dtype {bad_dtype:?} must fail"
+                );
+            }
+            let mut m = base_map();
+            m.get_mut(key).unwrap().ptr = DevicePtr::NULL;
+            let store = WeightStore::from_map(m);
+            assert!(
+                LmHeadPeelHook::from_store(&store, 128, 64, &gpu).is_err(),
+                "{key} with NULL ptr must fail"
+            );
+        }
+
+        gpu.free(ptr).unwrap();
     }
 }

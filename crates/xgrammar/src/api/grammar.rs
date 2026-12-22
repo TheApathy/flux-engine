@@ -92,7 +92,8 @@ impl Grammar {
             return Ok(grammars[0].clone());
         }
         let grammar_data: Vec<GrammarData> = grammars.iter().map(|g| g.data.clone()).collect();
-        let combined = GrammarNormalizer::apply(GrammarUnion::apply(&grammar_data));
+        let combined = GrammarNormalizer::try_apply(GrammarUnion::apply(&grammar_data))
+            .map_err(|e| e.to_string())?;
         Ok(Self { data: combined })
     }
 
@@ -115,7 +116,7 @@ impl Grammar {
             .map_err(|e| e.to_string())?;
         let data = builder.get_by_id(root_id).map_err(|e| e.to_string())?;
         Ok(Self {
-            data: GrammarNormalizer::apply(data),
+            data: GrammarNormalizer::try_apply(data).map_err(|e| e.to_string())?,
         })
     }
 
@@ -162,7 +163,7 @@ impl Grammar {
             .map_err(|e| e.to_string())?;
         let data = builder.get_by_id(root_id).map_err(|e| e.to_string())?;
         Ok(Self {
-            data: GrammarNormalizer::apply(data),
+            data: GrammarNormalizer::try_apply(data).map_err(|e| e.to_string())?,
         })
     }
 
@@ -208,7 +209,7 @@ impl Grammar {
 
         let data = builder.get_by_id(root_id).map_err(|e| e.to_string())?;
         Ok(Self {
-            data: GrammarNormalizer::apply(data),
+            data: GrammarNormalizer::try_apply(data).map_err(|e| e.to_string())?,
         })
     }
 

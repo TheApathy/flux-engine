@@ -536,7 +536,14 @@ impl BufferSizes {
                 }),
             gate_logits: {
                 let moe_bytes = if config.num_experts > 0 {
-                    mul!(m, config.num_experts, bf16)
+                    // `moe_sort_by_expert` reuses `gate_logits` for sorted token/expert
+                    // indices, expert offsets, and `token_to_perm`:
+                    //   3 * (4 * m * top_k) + 4 * (num_experts + 1)
+                    // Size unconditionally for all MoE models so non-mHC MoEs (including
+                    // Nemotron-Super-120B and m=1 decode) never overflow `gate_logits`.
+                    let router_bytes = mul!(m, config.num_experts, bf16);
+                    let sort_bytes = add!(mul!(12, m, top_k), mul!(4, add!(config.num_experts, 1)));
+                    router_bytes.max(sort_bytes)
                 } else {
                     256
                 };
@@ -620,6 +627,8 @@ impl BufferSizes {
                 } else {
                     0
                 })
+                // MtpHead reuses `ssm_ba` as `concat_out` (`[1, 2 * hidden_size]` BF16 = 4 * h B).
+                .max(mul!(4, h))
                 .max(256),
             ssm_deinterleaved: mul!(mm, widths.ssm_qkvz, bf16)
                 .max(mul!(em, config.shared_expert_intermediate_size, bf16)) // MoE shared gate/act
@@ -637,7 +646,10 @@ impl BufferSizes {
                     0
                 })
                 .max(256),
-            ssm_gates: mul!(mm, config.linear_num_value_heads, 2, 4).max(256),
+            // MtpHead reuses `ssm_gates` as `normed_hidden` (`[1, hidden_size]` BF16 = 2 * h B).
+            ssm_gates: mul!(mm, config.linear_num_value_heads, 2, 4)
+                .max(mul!(2, h))
+                .max(256),
             // FP32 conv output for SSM recurrent path precision (4 bytes/element),
             // or 16-bit Q/K/V + GDN output (2 bytes/element) when Qwen4 GDN_FI is active.
             // Also reused by MLA as q_rope contiguous buffer: [M, nq * qk_rope_head_dim] BF16.

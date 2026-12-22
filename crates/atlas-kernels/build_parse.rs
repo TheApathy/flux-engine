@@ -64,6 +64,45 @@ pub(super) fn parse_kernel_toml(
     (extra_flags, module_overrides)
 }
 
+/// Convert a TOML `i64` integer to `u32`, rejecting negative or out-of-range values.
+#[allow(dead_code)]
+pub(crate) fn toml_int_to_u32(field: &str, value: i64) -> Result<u32, String> {
+    u32::try_from(value).map_err(|_| {
+        format!(
+            "invalid TOML integer for `{field}`: {value} (expected 0..={})",
+            u32::MAX
+        )
+    })
+}
+
+/// Convert a TOML `i64` integer to `usize`, rejecting negative or out-of-range values.
+#[allow(dead_code)]
+pub(crate) fn toml_int_to_usize(field: &str, value: i64) -> Result<usize, String> {
+    usize::try_from(value).map_err(|_| {
+        format!("invalid TOML integer for `{field}`: {value} (expected non-negative usize)")
+    })
+}
+
+#[cfg(not(test))]
+fn parse_toml_u32(table: &toml::Value, key: &str, default: u32, path: &Path) -> u32 {
+    match table.get(key).and_then(|v| v.as_integer()) {
+        Some(raw) => {
+            toml_int_to_u32(key, raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+        None => default,
+    }
+}
+
+#[cfg(not(test))]
+fn parse_toml_usize(table: &toml::Value, key: &str, default: usize, path: &Path) -> usize {
+    match table.get(key).and_then(|v| v.as_integer()) {
+        Some(raw) => {
+            toml_int_to_usize(key, raw).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        }
+        None => default,
+    }
+}
+
 /// Parse sampling presets from MODEL.toml `[sampling.*]` sections.
 #[cfg(not(test))]
 pub(super) fn parse_sampling_presets(
@@ -93,7 +132,7 @@ pub(super) fn parse_sampling_presets(
                     .and_then(|t| t.as_float())
                     .map_or(default_temp, |t| t as f32),
                 top_p: v.get("top_p").and_then(|t| t.as_float()).unwrap_or(0.95) as f32,
-                top_k: v.get("top_k").and_then(|t| t.as_integer()).unwrap_or(20) as u32,
+                top_k: parse_toml_u32(v, "top_k", 20, &model_toml_path),
                 presence_penalty: v
                     .get("presence_penalty")
                     .and_then(|t| t.as_float())
@@ -111,10 +150,7 @@ pub(super) fn parse_sampling_presets(
                     .and_then(|t| t.as_float())
                     .unwrap_or(0.0) as f32,
                 dry_base: v.get("dry_base").and_then(|t| t.as_float()).unwrap_or(1.75) as f32,
-                dry_allowed_length: v
-                    .get("dry_allowed_length")
-                    .and_then(|t| t.as_integer())
-                    .unwrap_or(2) as u32,
+                dry_allowed_length: parse_toml_u32(v, "dry_allowed_length", 2, &model_toml_path),
                 lz_penalty: v
                     .get("lz_penalty")
                     .and_then(|t| t.as_float())
@@ -222,11 +258,9 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.get("thinking_in_tools"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    let max_thinking_budget = b
-        .and_then(|v| v.get("max_thinking_budget"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(262_144);
+    let max_thinking_budget = b.map_or(262_144, |t| {
+        parse_toml_u32(t, "max_thinking_budget", 262_144, &model_toml_path)
+    });
     let thinking_default = b
         .and_then(|v| v.get("thinking_default"))
         .and_then(|v| v.as_bool())
@@ -235,21 +269,17 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.get("honor_eos_inside_thinking"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let fp8_kv_calibration_tokens = b
-        .and_then(|v| v.get("fp8_kv_calibration_tokens"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as usize)
-        .unwrap_or(0);
+    let fp8_kv_calibration_tokens = b.map_or(0, |t| {
+        parse_toml_usize(t, "fp8_kv_calibration_tokens", 0, &model_toml_path)
+    });
     let default_kv_dtype = b
         .and_then(|v| v.get("default_kv_dtype"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let default_num_drafts = b
-        .and_then(|v| v.get("default_num_drafts"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(0);
+    let default_num_drafts = b.map_or(0, |t| {
+        parse_toml_u32(t, "default_num_drafts", 0, &model_toml_path)
+    });
     let disable_tool_steering = b
         .and_then(|v| v.get("disable_tool_steering"))
         .and_then(|v| v.as_bool())
@@ -263,35 +293,30 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
         .and_then(|v| v.get("enable_loop_watchdog"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let think_loop_min_repeats = b
-        .and_then(|v| v.get("think_loop_min_repeats"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(3);
-    let think_loop_scan_window = b
-        .and_then(|v| v.get("think_loop_scan_window"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(160);
+    let think_loop_min_repeats = b.map_or(3, |t| {
+        parse_toml_u32(t, "think_loop_min_repeats", 3, &model_toml_path)
+    });
+    let think_loop_scan_window = b.map_or(160, |t| {
+        parse_toml_u32(t, "think_loop_scan_window", 160, &model_toml_path)
+    });
     let confidence_early_stop = b
         .and_then(|v| v.get("confidence_early_stop"))
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let confidence_run_length = b
-        .and_then(|v| v.get("confidence_run_length"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(30);
-    let fuzzy_repeat_tolerance_div = b
-        .and_then(|v| v.get("fuzzy_repeat_tolerance_div"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(12);
-    let max_inter_tool_prose = b
-        .and_then(|v| v.get("max_inter_tool_prose"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(DEFAULT_MAX_INTER_TOOL_PROSE);
+    let confidence_run_length = b.map_or(30, |t| {
+        parse_toml_u32(t, "confidence_run_length", 30, &model_toml_path)
+    });
+    let fuzzy_repeat_tolerance_div = b.map_or(12, |t| {
+        parse_toml_u32(t, "fuzzy_repeat_tolerance_div", 12, &model_toml_path)
+    });
+    let max_inter_tool_prose = b.map_or(DEFAULT_MAX_INTER_TOOL_PROSE, |t| {
+        parse_toml_u32(
+            t,
+            "max_inter_tool_prose",
+            DEFAULT_MAX_INTER_TOOL_PROSE,
+            &model_toml_path,
+        )
+    });
     let tscg = b
         .and_then(|v| v.get("tscg"))
         .and_then(|v| v.as_bool())
@@ -312,11 +337,9 @@ pub(super) fn parse_behavior(model_dir: &std::path::Path) -> ParsedBehavior {
     let preserve_thinking = b
         .and_then(|v| v.get("preserve_thinking"))
         .and_then(|v| v.as_bool());
-    let thinking_answer_reserve = b
-        .and_then(|v| v.get("thinking_answer_reserve"))
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(0);
+    let thinking_answer_reserve = b.map_or(0, |t| {
+        parse_toml_u32(t, "thinking_answer_reserve", 0, &model_toml_path)
+    });
     let thinking_sampling_in_tools = b
         .and_then(|v| v.get("thinking_sampling_in_tools"))
         .and_then(|v| v.as_bool())
@@ -373,7 +396,10 @@ pub(super) fn parse_model_types(model_dir: &std::path::Path) -> Vec<ModelTypeMat
             let hs = entry
                 .get("hidden_size")
                 .and_then(|v| v.as_integer())
-                .map(|v| v as usize);
+                .map(|raw| {
+                    toml_int_to_usize("hidden_size", raw)
+                        .unwrap_or_else(|e| panic!("{}: {e}", model_toml_path.display()))
+                });
             Some(ModelTypeMatch {
                 model_type: mt,
                 hidden_size: hs,
@@ -396,27 +422,20 @@ pub(super) fn parse_dflash(model_dir: &std::path::Path) -> Option<DflashRaw> {
     let toml: toml::Value = toml::from_str(&content).ok()?;
     let dflash = toml.get("dflash")?;
     let draft_model = dflash.get("draft_model")?.as_str()?.to_string();
-    let gamma = dflash
-        .get("gamma")
-        .and_then(|v| v.as_integer())
-        .map(|v| v as usize)
-        .unwrap_or(16);
-    let window_size = dflash
-        .get("window_size")
-        .and_then(|v| v.as_integer())
-        .map(|v| v as usize)
-        .unwrap_or(0);
-    let mask_token_id = dflash
-        .get("mask_token_id")
-        .and_then(|v| v.as_integer())
-        .map(|v| v as u32)
-        .unwrap_or(0);
+    let gamma = parse_toml_usize(dflash, "gamma", 16, &model_toml_path);
+    let window_size = parse_toml_usize(dflash, "window_size", 0, &model_toml_path);
+    let mask_token_id = parse_toml_u32(dflash, "mask_token_id", 0, &model_toml_path);
     let target_layer_ids: Vec<usize> = dflash
         .get("target_layer_ids")
         .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
-                .filter_map(|v| v.as_integer().map(|x| x as usize))
+                .filter_map(|v| {
+                    v.as_integer().map(|raw| {
+                        toml_int_to_usize("target_layer_ids", raw)
+                            .unwrap_or_else(|e| panic!("{}: {e}", model_toml_path.display()))
+                    })
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -642,9 +661,10 @@ fn strip_comments_and_macros(source: &str) -> String {
             while i < len {
                 let c = bytes[i];
                 if c == b'\\' && i + 1 < len {
-                    out.push(c as char);
-                    out.push(bytes[i + 1] as char);
-                    i += 2;
+                    out.push('\\');
+                    let esc = source[i + 1..].chars().next().unwrap_or(' ');
+                    out.push(esc);
+                    i += 1 + esc.len_utf8();
                     continue;
                 }
                 let ch = source[i..].chars().next().unwrap_or(' ');
@@ -1531,7 +1551,9 @@ fn is_slang_system_semantic(semantic: &str) -> bool {
         .split(|c: char| c.is_whitespace() || c == ':' || c == '(')
         .next()
         .unwrap_or("");
-    first.len() >= 3 && first[..3].eq_ignore_ascii_case("sv_")
+    first
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case("sv_"))
 }
 
 fn whitespace_words(s: &str) -> Vec<&str> {

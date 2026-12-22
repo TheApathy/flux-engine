@@ -44,13 +44,19 @@ impl StiefelGauge {
     /// # Errors
     /// Returns [`StiefelError::InvalidInput`] if `dim == 0`.
     pub fn identity(dim: usize) -> Result<Self, StiefelError> {
+        let dd = dim
+            .checked_mul(dim)
+            .ok_or_else(|| StiefelError::InvalidInput {
+                context: "StiefelGauge::identity",
+                detail: "dim overflow".to_string(),
+            })?;
         if dim == 0 {
             return Err(StiefelError::InvalidInput {
                 context: "StiefelGauge::identity",
                 detail: "dim must be > 0".to_string(),
             });
         }
-        let mut q = vec![0.0_f64; dim * dim];
+        let mut q = vec![0.0_f64; dd];
         for i in 0..dim {
             q[i * dim + i] = 1.0;
         }
@@ -100,10 +106,13 @@ impl StiefelGauge {
         step_size: f64,
     ) -> Result<Self, StiefelError> {
         let mut gauge = Self::identity(dim)?;
-        if num_samples == 0
-            || samples.len() != num_samples.saturating_mul(dim)
-            || samples.iter().any(|v| !v.is_finite())
-        {
+        let expected = num_samples
+            .checked_mul(dim)
+            .ok_or_else(|| StiefelError::InvalidInput {
+                context: "StiefelGauge::fit_kurtosis",
+                detail: format!("dimension overflow {num_samples}x{dim}"),
+            })?;
+        if num_samples == 0 || samples.len() != expected || samples.iter().any(|v| !v.is_finite()) {
             return Err(StiefelError::InvalidInput {
                 context: "StiefelGauge::fit_kurtosis",
                 detail: format!("invalid/non-finite samples={num_samples}x{dim}"),
@@ -258,10 +267,19 @@ impl ButterflyGauge {
         num_samples: usize,
         sweeps: usize,
     ) -> Result<Self, StiefelError> {
-        if num_samples == 0 || samples.len() != num_samples * dim {
+        let expected = num_samples
+            .checked_mul(dim)
+            .ok_or_else(|| StiefelError::InvalidInput {
+                context: "ButterflyGauge::fit_kurtosis",
+                detail: format!("dimension overflow {num_samples}x{dim}"),
+            })?;
+        if num_samples == 0 || samples.len() != expected || samples.iter().any(|v| !v.is_finite()) {
             return Err(StiefelError::InvalidInput {
                 context: "ButterflyGauge::fit_kurtosis",
-                detail: format!("num_samples={num_samples}, len={}", samples.len()),
+                detail: format!(
+                    "invalid/non-finite num_samples={num_samples}, len={}",
+                    samples.len()
+                ),
             });
         }
         let mut gauge = Self::hadamard_init(dim)?;
@@ -495,5 +513,7 @@ mod tests {
         assert!(bfly.inverse_vec_inplace(&mut [0.0; 4]).is_err());
         assert!(StiefelGauge::from_matrix(2, vec![1.0, 1.0, 0.0, 1.0]).is_err());
         assert!(StiefelGauge::from_matrix(2, vec![1.0, f64::NAN, 0.0, 1.0]).is_err());
+        assert!(ButterflyGauge::fit_kurtosis(2, &[f64::NAN, 1.0], 1, 1).is_err());
+        assert!(ButterflyGauge::fit_kurtosis(2, &[], usize::MAX / 2 + 1, 1).is_err());
     }
 }

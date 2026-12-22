@@ -49,8 +49,11 @@ impl MlxQuantConfig {
         let q = config
             .get("quantization")
             .or_else(|| config.get("quantization_config"))?;
-        let bits = q.get("bits")?.as_u64()? as u32;
-        let group_size = q.get("group_size")?.as_u64()? as u32;
+        let bits = u32::try_from(q.get("bits")?.as_u64()?).ok()?;
+        let group_size = u32::try_from(q.get("group_size")?.as_u64()?).ok()?;
+        if bits == 0 || group_size == 0 {
+            return None;
+        }
         Some(Self { bits, group_size })
     }
 }
@@ -111,6 +114,9 @@ impl MlxInt8Weight {
             );
         }
 
+        if group_size == 0 {
+            bail!("{base}: group_size must be non-zero");
+        }
         let weight_shape = weight.shape();
         if weight_shape.len() != 2 {
             bail!(
@@ -118,9 +124,26 @@ impl MlxInt8Weight {
                 weight_shape.len()
             );
         }
-        let out_features = weight_shape[0] as u32;
-        let packed_cols = weight_shape[1] as u32;
-        let in_features = packed_cols * 4;
+        let out_features = u32::try_from(weight_shape[0]).with_context(|| {
+            format!(
+                "{weight_name}: out_features {} overflows u32",
+                weight_shape[0]
+            )
+        })?;
+        let packed_cols = u32::try_from(weight_shape[1]).with_context(|| {
+            format!(
+                "{weight_name}: packed_cols {} overflows u32",
+                weight_shape[1]
+            )
+        })?;
+        if out_features == 0 || packed_cols == 0 {
+            bail!(
+                "{weight_name}: dimensions must be non-zero (got [{out_features}, {packed_cols}])"
+            );
+        }
+        let in_features = packed_cols.checked_mul(4).ok_or_else(|| {
+            anyhow::anyhow!("{weight_name}: packed_cols {packed_cols} * 4 overflows u32")
+        })?;
 
         let groups_per_row = in_features
             .checked_div(group_size)
@@ -374,9 +397,18 @@ pub fn gemv_gate_up(
     up_y: DevicePtr,
     stream: u64,
 ) -> Result<()> {
-    debug_assert_eq!(gate.out_features, up.out_features);
-    debug_assert_eq!(gate.in_features, up.in_features);
-    debug_assert_eq!(gate.group_size, up.group_size);
+    anyhow::ensure!(
+        gate.out_features == up.out_features
+            && gate.in_features == up.in_features
+            && gate.group_size == up.group_size,
+        "mlx_int8::gemv_gate_up: gate ({}, {}, g={}) and up ({}, {}, g={}) shape mismatch",
+        gate.out_features,
+        gate.in_features,
+        gate.group_size,
+        up.out_features,
+        up.in_features,
+        up.group_size,
+    );
     let kernel = gpu.kernel("mlx_int8_gemv_gate_up", "mlx_int8_gemv_gate_up")?;
     const ROWS_PER_TG: u32 = 4;
     const SIMDGROUP_SIZE: u32 = 32;
@@ -434,5 +466,77 @@ mod tests {
     fn parse_quant_config_returns_none_when_absent() {
         let cfg: JsonValue = serde_json::json!({ "model_type": "qwen3_5" });
         assert!(MlxQuantConfig::from_config(&cfg).is_none());
+    }
+
+    #[test]
+    fn parse_quant_config_rejects_zero_and_u32_overflow() {
+        for cfg in [
+            serde_json::json!({ "quantization": { "bits": 0, "group_size": 64 } }),
+            serde_json::json!({ "quantization": { "bits": 8, "group_size": 0 } }),
+            serde_json::json!({ "quantization": { "bits": u64::from(u32::MAX) + 1, "group_size": 64 } }),
+            serde_json::json!({ "quantization": { "bits": 8, "group_size": u64::from(u32::MAX) + 1 } }),
+        ] {
+            assert!(MlxQuantConfig::from_config(&cfg).is_none());
+        }
+    }
+
+    fn raw_safetensors_bytes(header: serde_json::Value, payload: &[u8]) -> Vec<u8> {
+        let hdr = serde_json::to_vec(&header).unwrap();
+        let mut out = Vec::with_capacity(8 + hdr.len() + payload.len());
+        out.extend_from_slice(&(hdr.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn load_rejects_zero_dims_zero_group_size_and_overflow_and_gemv_gate_up_checks_shapes() {
+        let gpu = crate::gpu::mock::MockGpuBackend::new();
+
+        // Witness from P1-11: [0, 0x4000_0010] previously wrapped packed_cols * 4 -> 64 in release.
+        let overflow_bytes = raw_safetensors_bytes(
+            serde_json::json!({
+                "w.weight": { "dtype": "U32", "shape": [0, 0x4000_0010u64], "data_offsets": [0, 0] },
+                "w.scales": { "dtype": "BF16", "shape": [0, 1], "data_offsets": [0, 0] },
+                "w.biases": { "dtype": "BF16", "shape": [0, 1], "data_offsets": [0, 0] },
+            }),
+            &[],
+        );
+        let st = SafeTensors::deserialize(&overflow_bytes).unwrap();
+        assert!(MlxInt8Weight::load(&gpu, &st, "w", 64).is_err());
+
+        // Valid [2, 16] U32 (in_features = 64, 1 group of 64) succeeds, but group_size = 0 fails.
+        let weight_bytes = 2 * 16 * 4;
+        let sb_bytes = 2 * 2;
+        let valid_bytes = raw_safetensors_bytes(
+            serde_json::json!({
+                "w.weight": { "dtype": "U32", "shape": [2, 16], "data_offsets": [0, weight_bytes] },
+                "w.scales": { "dtype": "BF16", "shape": [2, 1], "data_offsets": [weight_bytes, weight_bytes + sb_bytes] },
+                "w.biases": { "dtype": "BF16", "shape": [2, 1], "data_offsets": [weight_bytes + sb_bytes, weight_bytes + 2 * sb_bytes] },
+            }),
+            &vec![0u8; weight_bytes + 2 * sb_bytes],
+        );
+        let st_valid = SafeTensors::deserialize(&valid_bytes).unwrap();
+        assert!(MlxInt8Weight::load(&gpu, &st_valid, "w", 0).is_err());
+        let gate = MlxInt8Weight::load(&gpu, &st_valid, "w", 64).unwrap();
+        let mismatched_up = MlxInt8Weight {
+            packed: gate.packed,
+            scales: gate.scales,
+            biases: gate.biases,
+            out_features: gate.out_features + 1,
+            in_features: gate.in_features,
+            group_size: gate.group_size,
+        };
+        let err = gemv_gate_up(
+            &gpu,
+            &gate,
+            &mismatched_up,
+            DevicePtr(0x1000),
+            DevicePtr(0x2000),
+            DevicePtr(0x3000),
+            0,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("shape mismatch"), "{err}");
     }
 }

@@ -395,6 +395,7 @@ pub fn start_chunked_prefill_with_defer(
         DevicePtr::NULL
     } else {
         // Guard: free SSM slot on any error after allocation.
+        let mut nvme_abort_disposition: Option<bool> = None; // Some(true) = quarantine, Some(false) = already freed
         let prefill_result = (|| -> Result<DevicePtr> {
             // Vision: encode images and store embeddings for chunk 0 token overwrite.
             // Empty input invalidates the prior request's published images.
@@ -407,14 +408,31 @@ pub fn start_chunked_prefill_with_defer(
                 model.resume_conversation(&mut seq, &prep.prompt_tokens)?
             };
             let slot_before_nvme = seq.slot_idx;
+            let mut nvme_was_reset = false;
             if first_start == 0 && !seq.collect_prompt_logprobs {
-                first_start = super::nvme_prefix_cache::try_restore_before_prefill(
+                match super::nvme_prefix_cache::try_restore_before_prefill(
                     model,
                     &mut seq,
                     &prep.prompt_tokens,
-                );
+                    prefill_stream,
+                ) {
+                    Ok(super::nvme_prefix_cache::NvmeRestoreOutcome::Unchanged(restored)) => {
+                        first_start = restored;
+                    }
+                    Ok(super::nvme_prefix_cache::NvmeRestoreOutcome::ResetAfterAbort) => {
+                        first_start = 0;
+                        nvme_was_reset = true;
+                    }
+                    Err(err) => {
+                        nvme_abort_disposition = Some(matches!(
+                            err,
+                            super::nvme_prefix_cache::NvmeRestoreError::FreeFailed(_)
+                        ));
+                        return Err(err.into());
+                    }
+                }
             }
-            if seq.slot_idx != slot_before_nvme {
+            if nvme_was_reset || seq.slot_idx != slot_before_nvme {
                 if let Some(proof) = reset_proof.as_mut() {
                     *proof = super::continuation::ResetProofPayload::from_claimed_seq(
                         &seq,
@@ -557,16 +575,26 @@ pub fn start_chunked_prefill_with_defer(
                 drain_before_prefill_cleanup(model, prefill_stream, "first-chunk prefill failure");
                 let msg = format!("prefill_chunk failed: {e:#}");
                 send_error_to_sink(&mut prep.sink, &msg);
-                if let Err(free_err) =
-                    super::continuation::ContinuationRecord::abort_prefill_sequence(
-                        model,
-                        &mut seq,
-                        &mut reset_proof,
-                    )
-                {
-                    tracing::error!(
-                        "prefill_a_step: free_sequence (after prefill error): {free_err:#}"
-                    );
+                match nvme_abort_disposition {
+                    Some(true) => {
+                        super::continuation::quarantine_unreclaimed_sequence(model, seq, msg);
+                    }
+                    Some(false) => {
+                        // Sequence slot was already released by NVMe rollback before alloc failed.
+                    }
+                    None => {
+                        if let Err(free_err) =
+                            super::continuation::ContinuationRecord::abort_prefill_sequence(
+                                model,
+                                &mut seq,
+                                &mut reset_proof,
+                            )
+                        {
+                            tracing::error!(
+                                "prefill_a_step: free_sequence (after prefill error): {free_err:#}"
+                            );
+                        }
+                    }
                 }
                 if let Err(bcast_err) = model.ep_broadcast_cmd(0xFFFFFFF1) {
                     tracing::error!(

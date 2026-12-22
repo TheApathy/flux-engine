@@ -92,6 +92,75 @@ pub(super) fn rows_ahead(num_drafts: usize) -> usize {
     num_drafts.saturating_add(1)
 }
 
+/// Number of additional KV blocks required to extend a sequence currently at
+/// `seq_len` with `allocated_blocks` blocks by `rows` new positions.
+#[must_use]
+pub(super) fn blocks_needed_for_next_rows(
+    seq_len: usize,
+    allocated_blocks: usize,
+    rows: usize,
+    block_size: usize,
+) -> usize {
+    if rows == 0 || block_size == 0 {
+        return 0;
+    }
+    let end_tokens = seq_len.saturating_add(rows);
+    let total_needed = end_tokens.div_ceil(block_size);
+    total_needed.saturating_sub(allocated_blocks)
+}
+
+/// Ensure the shared `--kv-pool-tokens` pool has enough free blocks for both
+/// `prefill_blocks_needed` and 1 decode row on every surviving `active`
+/// sequence before entering `mixed_forward` / `mixed_forward_batch`.
+///
+/// Evicts the least-progress active sequence (fewest emitted tokens,
+/// tie-breaking by `seq_len` descending, then newest) until the combined need
+/// fits or `active` empties. Returns `true` only when at least one active row
+/// remains and `model.num_free_blocks()` covers the full mixed step.
+pub(super) fn ensure_blocks_for_mixed_forward(
+    model: &dyn Model,
+    active: &mut Vec<ActiveSeq>,
+    prefill_blocks_needed: usize,
+    block_size: usize,
+) -> bool {
+    let needed_total = |rows: &[ActiveSeq]| -> usize {
+        let decode_blocks: usize = rows
+            .iter()
+            .map(|a| {
+                blocks_needed_for_next_rows(a.seq.seq_len, a.seq.block_table.len(), 1, block_size)
+            })
+            .fold(0usize, usize::saturating_add);
+        prefill_blocks_needed.saturating_add(decode_blocks)
+    };
+    while !active.is_empty() && model.num_free_blocks() < needed_total(active) {
+        let Some(victim_idx) = (0..active.len()).min_by_key(|&idx| {
+            let a = &active[idx];
+            (
+                a.output_tokens.len(),
+                std::cmp::Reverse(a.seq.seq_len),
+                std::cmp::Reverse(idx),
+            )
+        }) else {
+            break;
+        };
+        let mut evicted = active.remove(victim_idx);
+        crate::metrics::compat_metrics::inc_preemptions();
+        tracing::warn!(
+            "KV_POOL_EXHAUSTED x_flux_kv_exhausted=true finish_reason=length seq_len={} \
+             blocks={} output_tokens={} prefill_blocks_needed={prefill_blocks_needed} \
+             free_blocks={}: evicting least-progress active sequence before mixed forward",
+            evicted.seq.seq_len,
+            evicted.seq.block_table.len(),
+            evicted.output_tokens.len(),
+            model.num_free_blocks(),
+        );
+        finish_sequence_with_cache(model, &mut evicted, false);
+    }
+    let free = model.num_free_blocks();
+    crate::metrics::compat_metrics::set_kv_blocks_free(free);
+    !active.is_empty() && free >= needed_total(active)
+}
+
 /// Remove every row `reserve` refuses, keeping the survivors' order. Each
 /// refused row goes to `on_refused` at once, before the next row reserves,
 /// so blocks it releases are available to the rows after it: when several
@@ -389,5 +458,19 @@ mod tests {
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "leader");
         assert_eq!(rows[1].0, "small_tie");
+    }
+
+    #[test]
+    fn blocks_needed_for_next_rows_handles_boundaries_and_overflow() {
+        assert_eq!(blocks_needed_for_next_rows(0, 0, 0, 16), 0);
+        assert_eq!(blocks_needed_for_next_rows(0, 0, 16, 0), 0);
+        assert_eq!(blocks_needed_for_next_rows(15, 1, 1, 16), 0);
+        assert_eq!(blocks_needed_for_next_rows(16, 1, 1, 16), 1);
+        assert_eq!(blocks_needed_for_next_rows(16, 2, 1, 16), 0);
+        assert_eq!(blocks_needed_for_next_rows(10, 1, 32, 16), 2);
+        assert_eq!(
+            blocks_needed_for_next_rows(usize::MAX, 0, 16, 16),
+            usize::MAX.div_ceil(16)
+        );
     }
 }

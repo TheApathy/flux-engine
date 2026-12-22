@@ -95,9 +95,9 @@ impl EarleyParser {
         // borrowed edge slice stays valid across the `&mut self`
         // `queue.enqueue` calls — no per-call `to_vec()` clone.
         let grammar = self.grammar.clone();
-        let fsm = grammar.per_rule_fsms[parent.rule_id as usize]
-            .as_ref()
-            .expect("FSM-backed parent must have a per-rule FSM");
+        let Some(fsm) = grammar.per_rule_fsms[parent.rule_id as usize].as_ref() else {
+            return;
+        };
         let edges = fsm.fsm().edges(parent.element_id as usize);
 
         let mut handled_as_repeat = false;
@@ -106,7 +106,7 @@ impl EarleyParser {
                 continue;
             }
             let info = self.grammar.complete_fsm.repeat_edge_info(edge.aux_index());
-            if info.rule_id as i32 != ref_id {
+            if info.rule_id != ref_id {
                 continue;
             }
             handled_as_repeat = true;

@@ -5,7 +5,7 @@
 // `cpp/json_schema_converter.cc`.
 
 use super::converter::JsonSchemaConverter;
-use super::error::SchemaResult;
+use super::error::{SchemaError, SchemaResult};
 use super::spec::{SchemaSpecPtr, SpecKind};
 
 impl<'p> JsonSchemaConverter<'p> {
@@ -29,13 +29,13 @@ impl<'p> JsonSchemaConverter<'p> {
                     prefix.push('_');
                 }
                 for c in part.chars() {
-                    if c.is_alphabetic() || c == '_' || c == '-' || c == '.' {
+                    if c.is_ascii_alphanumeric() || c == '_' {
                         prefix.push(c);
                     }
                 }
             }
             if !prefix.is_empty() {
-                hint = prefix;
+                hint = format!("ref_{prefix}");
             }
         }
 
@@ -58,6 +58,9 @@ impl<'p> JsonSchemaConverter<'p> {
         options: &[SchemaSpecPtr],
         rule_name: &str,
     ) -> SchemaResult<String> {
+        if options.is_empty() {
+            return Err(SchemaError::unsatisfiable("anyOf/oneOf must not be empty"));
+        }
         let mut out = String::new();
         for (i, opt) in options.iter().enumerate() {
             if i != 0 {

@@ -385,8 +385,10 @@ pub fn plan_fast(
     granularity: ReadGranularity,
 ) -> Result<ReadPlan, String> {
     let n = selections.len();
-    if n > u32::MAX as usize {
-        return Err("PLE selection count exceeds u32".to_string());
+    // Cap at 2^30 so `capacity = (2 * n).next_power_of_two() <= 2^31`, ensuring
+    // open-addressing table slot indices never truncate on `slot as u32`.
+    if n > (1usize << 30) {
+        return Err("PLE selection count exceeds 2^30 hash-table limit".to_string());
     }
     let capacity = (2 * n).next_power_of_two().max(64);
     let bits = capacity.trailing_zeros();

@@ -22,6 +22,29 @@ use crate::layout::Layout;
 /// bounded chunks instead of one giant contiguous `cuMemAllocHost_v2` call.
 const HOST_RAM_SLAB_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum host RAM tier slots permitted in `HostRamTierIndex`, preventing an
+/// extreme `ATLAS_KV_HOST_TIER_GB` value (e.g. `1e20`) from OOM-aborting while
+/// building `free_slots` instead of returning `Err` for NVMe-only fallback.
+const MAX_HOST_RAM_SLOTS: usize = 16 * 1024 * 1024;
+
+/// Query total physical RAM bytes on Unix, falling back to a conservative 16 TiB
+/// upper bound if `sysconf` fails.
+fn physical_ram_bytes() -> u64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf` with `_SC_PHYS_PAGES`/`_SC_PAGESIZE` is thread-safe and pure.
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages > 0
+            && page_size > 0
+            && let Some(bytes) = (pages as u64).checked_mul(page_size as u64)
+        {
+            return bytes;
+        }
+    }
+    16u64 << 40
+}
+
 /// Resolve the pinned-RAM host KV tier budget in bytes from `ATLAS_KV_HOST_TIER_GB`
 /// or `FLUX_KV_HOST_TIER_GB`. Returns `0` when unset or zero.
 #[must_use]
@@ -42,11 +65,12 @@ pub fn host_kv_tier_bytes_from_lookup(mut lookup: impl FnMut(&str) -> Option<Str
                 && gb > 0.0
             {
                 let bytes = (gb * (1u64 << 30) as f64).floor();
-                return if bytes >= u64::MAX as f64 {
+                let clamped = if bytes >= u64::MAX as f64 {
                     u64::MAX
                 } else {
                     bytes as u64
                 };
+                return clamped;
             }
             return 0;
         }
@@ -76,14 +100,26 @@ impl HostRamTierIndex {
         if slot_bytes == 0 {
             bail!("HostRamTierIndex: slot_bytes must be > 0");
         }
-        let capacity_slots = usize::try_from(budget_bytes / slot_bytes as u64)
-            .unwrap_or(usize::MAX)
-            .max(1);
         if budget_bytes < slot_bytes as u64 {
             bail!(
                 "HostRamTierIndex: budget ({budget_bytes} B) smaller than one KV group ({slot_bytes} B)"
             );
         }
+        let max_ram = physical_ram_bytes();
+        if budget_bytes > max_ram {
+            bail!(
+                "HostRamTierIndex: budget ({budget_bytes} B) exceeds host physical RAM ({max_ram} B)"
+            );
+        }
+        let raw_slots = budget_bytes / slot_bytes as u64;
+        let capacity_slots = usize::try_from(raw_slots)
+            .ok()
+            .filter(|&n| (1..=MAX_HOST_RAM_SLOTS).contains(&n))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "HostRamTierIndex: requested slot count ({raw_slots}) exceeds maximum {MAX_HOST_RAM_SLOTS}"
+                )
+            })?;
         let free_slots = (0..capacity_slots).rev().collect();
         Ok(Self {
             capacity_slots,
@@ -543,6 +579,12 @@ mod tests {
     fn host_ram_tier_index_rejects_undersized_budget() {
         assert!(HostRamTierIndex::new(2048, 4096).is_err());
         assert!(HostRamTierIndex::new(4096, 0).is_err());
+        // Extreme finite ATLAS_KV_HOST_TIER_GB=1e20 must fail cleanly instead of OOM-aborting.
+        let extreme = host_kv_tier_bytes_from_lookup(|k| {
+            (k == "ATLAS_KV_HOST_TIER_GB").then(|| "1e20".into())
+        });
+        assert!(HostRamTierIndex::new(extreme, 4096).is_err());
+        assert!(HostRamTierIndex::new(u64::MAX, 4096).is_err());
     }
 
     #[test]

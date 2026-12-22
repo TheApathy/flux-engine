@@ -8,7 +8,9 @@ use anyhow::Result;
 use atlas_core::config::{LoopAdapterConfig, ModelConfig};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
-use super::safetensors_io::{SafetensorsReader, fold_ssm_ba_dense, load_lora_pair};
+use super::safetensors_io::{
+    SafetensorsReader, fold_ssm_ba_dense, load_lora_pair, read_lora_pair_host,
+};
 use super::{AttnPassLora, MoePassLora, SsmPassLora};
 use crate::layer::TransformerLayer;
 use crate::layers::{Qwen3AttentionLayer, Qwen3SsmLayer};
@@ -22,6 +24,7 @@ pub(super) fn attach_layer_loras_for_passes(
     layer: &mut dyn TransformerLayer,
     prefix: &str,
     tmp_f32: DevicePtr,
+    tmp_f32_elems: usize,
     is_core: bool,
 ) -> Result<()> {
     let h = config.hidden_size;
@@ -68,8 +71,7 @@ pub(super) fn attach_layer_loras_for_passes(
                 qkv_dim,
                 cond,
                 None,
-            )?
-            .map(|(_, _, p)| p);
+            )?;
             let z = load_lora_pair(
                 st,
                 gpu,
@@ -80,8 +82,7 @@ pub(super) fn attach_layer_loras_for_passes(
                 z_dim,
                 cond,
                 None,
-            )?
-            .map(|(_, _, p)| p);
+            )?;
             let out_proj = load_lora_pair(
                 st,
                 gpu,
@@ -92,32 +93,13 @@ pub(super) fn attach_layer_loras_for_passes(
                 h,
                 cond,
                 None,
-            )?
-            .map(|(_, _, p)| p);
-            let b_raw = load_lora_pair(
-                st,
-                gpu,
-                cfg,
-                prefix,
-                "linear_attn.in_proj_b",
-                h,
-                nv,
-                cond,
-                None,
-            )?
-            .map(|(a, b, _)| (a, b));
-            let a_raw = load_lora_pair(
-                st,
-                gpu,
-                cfg,
-                prefix,
-                "linear_attn.in_proj_a",
-                h,
-                nv,
-                cond,
-                None,
-            )?
-            .map(|(a, b, _)| (a, b));
+            )?;
+            // `in_proj_b`/`in_proj_a` are folded into dense `in_proj_ba` on host;
+            // keep them host-only so no unowned GPU buffers are leaked.
+            let b_raw =
+                read_lora_pair_host(st, cfg, prefix, "linear_attn.in_proj_b", h, nv, cond, None)?;
+            let a_raw =
+                read_lora_pair_host(st, cfg, prefix, "linear_attn.in_proj_a", h, nv, cond, None)?;
             ba_vec.push(fold_ssm_ba_dense(
                 gpu,
                 base_ba,
@@ -135,11 +117,20 @@ pub(super) fn attach_layer_loras_for_passes(
                         z,
                         out_proj,
                         tmp_f32,
+                        tmp_f32_elems,
                     })
                 }),
             );
             moe_vec.push(load_moe_lora(
-                st, gpu, config, cfg, prefix, inter, cond, tmp_f32,
+                st,
+                gpu,
+                config,
+                cfg,
+                prefix,
+                inter,
+                cond,
+                tmp_f32,
+                tmp_f32_elems,
             )?);
         }
         ssm.set_loop_loras(ssm_vec, ba_vec, moe_vec);
@@ -179,8 +170,7 @@ pub(super) fn attach_layer_loras_for_passes(
                 q_out_dim,
                 cond,
                 perm,
-            )?
-            .map(|(_, _, p)| p);
+            )?;
             let k = load_lora_pair(
                 st,
                 gpu,
@@ -191,8 +181,7 @@ pub(super) fn attach_layer_loras_for_passes(
                 nkv * hd,
                 cond,
                 None,
-            )?
-            .map(|(_, _, p)| p);
+            )?;
             let v = load_lora_pair(
                 st,
                 gpu,
@@ -203,8 +192,7 @@ pub(super) fn attach_layer_loras_for_passes(
                 nkv * hd,
                 cond,
                 None,
-            )?
-            .map(|(_, _, p)| p);
+            )?;
             let o = load_lora_pair(
                 st,
                 gpu,
@@ -215,8 +203,7 @@ pub(super) fn attach_layer_loras_for_passes(
                 h,
                 cond,
                 None,
-            )?
-            .map(|(_, _, p)| p);
+            )?;
             attn_vec.push(
                 (q.is_some() || k.is_some() || v.is_some() || o.is_some()).then(|| {
                     Arc::new(AttnPassLora {
@@ -225,11 +212,20 @@ pub(super) fn attach_layer_loras_for_passes(
                         v,
                         o,
                         tmp_f32,
+                        tmp_f32_elems,
                     })
                 }),
             );
             moe_vec.push(load_moe_lora(
-                st, gpu, config, cfg, prefix, inter, cond, tmp_f32,
+                st,
+                gpu,
+                config,
+                cfg,
+                prefix,
+                inter,
+                cond,
+                tmp_f32,
+                tmp_f32_elems,
             )?);
         }
         attn.set_loop_loras(attn_vec, moe_vec);
@@ -247,6 +243,7 @@ fn load_moe_lora(
     shared_inter: usize,
     cond_pass: Option<usize>,
     tmp_f32: DevicePtr,
+    tmp_f32_elems: usize,
 ) -> Result<Option<Arc<MoePassLora>>> {
     let h = config.hidden_size;
     let router_gate = load_lora_pair(
@@ -259,8 +256,7 @@ fn load_moe_lora(
         config.num_experts,
         cond_pass,
         None,
-    )?
-    .map(|(_, _, p)| p);
+    )?;
     let shared_gate = load_lora_pair(
         st,
         gpu,
@@ -271,8 +267,7 @@ fn load_moe_lora(
         shared_inter,
         cond_pass,
         None,
-    )?
-    .map(|(_, _, p)| p);
+    )?;
     let shared_up = load_lora_pair(
         st,
         gpu,
@@ -283,8 +278,7 @@ fn load_moe_lora(
         shared_inter,
         cond_pass,
         None,
-    )?
-    .map(|(_, _, p)| p);
+    )?;
     let shared_down = load_lora_pair(
         st,
         gpu,
@@ -295,8 +289,7 @@ fn load_moe_lora(
         h,
         cond_pass,
         None,
-    )?
-    .map(|(_, _, p)| p);
+    )?;
     Ok((router_gate.is_some()
         || shared_gate.is_some()
         || shared_up.is_some()
@@ -308,6 +301,7 @@ fn load_moe_lora(
             shared_up,
             shared_down,
             tmp_f32,
+            tmp_f32_elems,
         })
     }))
 }

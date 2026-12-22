@@ -169,8 +169,10 @@ RUN apt-mark unhold libcublas-13-0 libnccl2 2>/dev/null || true && \
       { echo "ERROR: NCCL $NCCL_VER < 2.28 — symmetric memory APIs unavailable" >&2; exit 1; } && \
     echo "/usr/local/cuda-13.0/compat" > /etc/ld.so.conf.d/zz-cuda-compat.conf && \
     ldconfig && \
-    mkdir -p /opt/flux/bin /opt/flux/cache /opt/flux/scripts /opt/flux/repro-kit/recipes /opt/flux/llm-inference-bench /models /results && \
-    chmod 1777 /results
+    mkdir -p /opt/flux/bin /opt/flux/cache /opt/flux/.cache /opt/flux/scripts /opt/flux/repro-kit/recipes /opt/flux/llm-inference-bench /models /results && \
+    groupadd --system --gid 10001 flux && \
+    useradd --system --uid 10001 --gid flux --no-create-home --home-dir /opt/flux --shell /usr/sbin/nologin flux && \
+    chmod 1777 /opt/flux/.cache /results
 
 # Explicit allowlist COPY into runtime stage — never copies local workspace notes.
 COPY --from=builder /out/spark /opt/flux/bin/flux-server-real
@@ -211,6 +213,8 @@ EXPOSE 8899
 
 HEALTHCHECK --interval=10s --timeout=5s --start-period=15s --retries=3 \
     CMD curl -sf http://127.0.0.1:${FLUX_PORT:-8899}/health || exit 1
+
+USER flux
 
 ENTRYPOINT ["/usr/local/bin/flux"]
 CMD ["serve"]

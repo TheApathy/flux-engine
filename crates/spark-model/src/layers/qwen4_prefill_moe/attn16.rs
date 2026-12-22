@@ -537,6 +537,12 @@ fn parse_allow_vision(raw: Option<&str>) -> bool {
     raw.map(str::trim) == Some("1")
 }
 
+/// Minimum row count accepted by a single-chunk or request-level fast attention window.
+#[inline]
+pub(super) const fn min_admitted_rows(tail: bool, tile_rows: usize) -> usize {
+    if tail { 2 } else { tile_rows }
+}
+
 pub(super) fn admit_surface_for_geometry(
     has_vision: bool,
     sequence_start: usize,
@@ -549,6 +555,42 @@ pub(super) fn admit_surface_for_geometry(
     continuation_state_ready: bool,
     high_speed_swap: bool,
     geometry: super::ChunkGeometry,
+) -> Result<()> {
+    let tile_rows = if core32_selected().unwrap_or(false) {
+        TILE32_ROWS
+    } else {
+        TILE_ROWS
+    };
+    admit_surface_for_geometry_and_tile(
+        has_vision,
+        sequence_start,
+        chunk_start,
+        chunk_rows,
+        total_rows,
+        is_last_chunk,
+        multi_chunk_selected,
+        request_chain_matches,
+        continuation_state_ready,
+        high_speed_swap,
+        geometry,
+        tile_rows,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn admit_surface_for_geometry_and_tile(
+    has_vision: bool,
+    sequence_start: usize,
+    chunk_start: usize,
+    chunk_rows: usize,
+    total_rows: usize,
+    is_last_chunk: bool,
+    multi_chunk_selected: bool,
+    request_chain_matches: bool,
+    continuation_state_ready: bool,
+    high_speed_swap: bool,
+    geometry: super::ChunkGeometry,
+    tile_rows: usize,
 ) -> Result<()> {
     let allow_vision = parse_allow_vision(
         std::env::var("ATLAS_QWEN4_PREFILL_ATTN_CORE16_VISION")
@@ -567,9 +609,11 @@ pub(super) fn admit_surface_for_geometry(
         continuation_state_ready,
         "{SELECTOR} requires live absolute paged-continuation metadata"
     );
+    let min_rows = min_admitted_rows(geometry.tail, tile_rows);
     let single_chunk = sequence_start == 0
         && chunk_start == 0
         && chunk_rows == total_rows
+        && chunk_rows >= min_rows
         && chunk_rows <= geometry.rows
         && is_last_chunk;
     let chunk_end = chunk_start.checked_add(chunk_rows);
@@ -654,7 +698,7 @@ pub(crate) fn admit_request(
     exact_qkv16: bool,
     exact_o16: bool,
 ) -> Result<()> {
-    core32_selected()?;
+    let core32 = core32_selected()?;
     if !selected()? {
         return Ok(());
     }
@@ -670,16 +714,13 @@ pub(crate) fn admit_request(
             && config.head_dim == 256,
         "{SELECTOR} requires canonical Qwen4 attention geometry"
     );
-    let min_rows = if super::geometry_or_legacy().tail {
-        2
-    } else {
-        TILE_ROWS
-    };
+    let active_tile_rows = if core32 { TILE32_ROWS } else { TILE_ROWS };
+    let min_rows = min_admitted_rows(super::geometry_or_legacy().tail, active_tile_rows);
     ensure!(
         rows >= min_rows
             && rows <= super::max_chunk_rows()
             && super::exact_chunk_window_admitted(rows, start)?,
-        "{SELECTOR} requires an admitted 16..=max-chunk-row prefill window"
+        "{SELECTOR} requires an admitted {min_rows}..=max-chunk-row prefill window"
     );
     for name in [
         "ATLAS_QWEN4_QSA_PREFILL_GEMM",

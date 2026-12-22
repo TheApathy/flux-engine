@@ -304,7 +304,7 @@ pub fn dump_shared_gate(
     n: u32,
     h: u32,
 ) -> Result<()> {
-    if !enabled() || n == 0 {
+    if !enabled() || n == 0 || gate_weight.0 == 0 {
         return Ok(());
     }
     gpu.synchronize(stream)?;

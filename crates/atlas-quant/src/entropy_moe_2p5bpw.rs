@@ -419,19 +419,19 @@ pub fn quantize_matrix_2p5bpw(
 
         // Two alternating passes: quantize to nearest LUT centroid, then refine row scale via LS.
         for _ in 0..2 {
-            let inv_s = 1.0 / scale.max(1e-12);
+            let denom_s = f64::from(scale).max(1e-12);
             let mut num = 0.0_f64;
             let mut den = 0.0_f64;
             for (b, blk) in row.chunks_exact(BLOCK16_WEIGHTS).enumerate() {
                 for j in 0..8 {
-                    let q = nearest_centroid(blk[j] * inv_s, hi_lut);
+                    let q = nearest_centroid((f64::from(blk[j]) / denom_s) as f32, hi_lut);
                     row_hi[b][j] = q;
                     let c = f64::from(hi_lut[usize::from(q)]);
                     num += f64::from(blk[j]) * c;
                     den += c * c;
                 }
                 for j in 0..8 {
-                    let q = nearest_centroid(blk[8 + j] * inv_s, lo_lut);
+                    let q = nearest_centroid((f64::from(blk[8 + j]) / denom_s) as f32, lo_lut);
                     row_lo[b][j] = q;
                     let c = f64::from(lo_lut[usize::from(q)]);
                     num += f64::from(blk[8 + j]) * c;
@@ -439,7 +439,10 @@ pub fn quantize_matrix_2p5bpw(
                 }
             }
             if den > 1e-18 {
-                scale = (num / den).max(1e-12) as f32;
+                let next_s = (num / den).max(1e-12) as f32;
+                if next_s.is_finite() {
+                    scale = next_s;
+                }
             }
         }
         *scale_slot = scale;
@@ -475,7 +478,20 @@ pub fn dequantize_matrix_2p5bpw(mat: &EntropyMoe2p5Matrix) -> Result<Vec<f32>, E
         return Err(EntropyMoe2p5Error::ColsNotMultipleOf16 { cols: mat.cols });
     }
     let num_blk16 = mat.cols / BLOCK16_WEIGHTS;
-    let expected_bytes = mat.rows * num_blk16 * BLOCK16_BYTES;
+    let row_bytes =
+        num_blk16
+            .checked_mul(BLOCK16_BYTES)
+            .ok_or(EntropyMoe2p5Error::InvalidPackedLayout {
+                expected_bytes: usize::MAX,
+                actual_bytes: mat.packed.len(),
+            })?;
+    let expected_bytes =
+        mat.rows
+            .checked_mul(row_bytes)
+            .ok_or(EntropyMoe2p5Error::InvalidPackedLayout {
+                expected_bytes: usize::MAX,
+                actual_bytes: mat.packed.len(),
+            })?;
     if mat.packed.len() != expected_bytes {
         return Err(EntropyMoe2p5Error::InvalidPackedLayout {
             expected_bytes,
@@ -488,9 +504,15 @@ pub fn dequantize_matrix_2p5bpw(mat: &EntropyMoe2p5Matrix) -> Result<Vec<f32>, E
             actual: mat.row_scales.len(),
         });
     }
+    let total_elems = mat
+        .rows
+        .checked_mul(mat.cols)
+        .ok_or(EntropyMoe2p5Error::ShapeMismatch {
+            expected: usize::MAX,
+            actual: mat.packed.len(),
+        })?;
 
-    let mut out = Vec::with_capacity(mat.rows * mat.cols);
-    let row_bytes = num_blk16 * BLOCK16_BYTES;
+    let mut out = Vec::with_capacity(total_elems);
     for r in 0..mat.rows {
         let sc = mat.row_scales[r];
         let row_packed = &mat.packed[r * row_bytes..(r + 1) * row_bytes];
@@ -716,5 +738,21 @@ mod tests {
                 "row {r}: ref_dot={ref_dot} vs cuda_y={cuda_y}"
             );
         }
+    }
+
+    #[test]
+    fn regression_dequantize_checked_mul_overflow() {
+        let bad = EntropyMoe2p5Matrix {
+            rows: (usize::MAX / 5) + 1,
+            cols: 16,
+            packed: vec![],
+            row_scales: vec![],
+            lut12_bf16: [0u16; 12],
+            lut12: [0.0f32; 12],
+        };
+        assert!(matches!(
+            dequantize_matrix_2p5bpw(&bad),
+            Err(EntropyMoe2p5Error::InvalidPackedLayout { .. })
+        ));
     }
 }

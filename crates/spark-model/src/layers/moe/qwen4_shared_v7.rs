@@ -2257,15 +2257,16 @@ impl MoeLayer {
                     ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
                 let det_batch =
                     crate::layers::deterministic_batch::deterministic_batch_policy_or_disabled();
+                let w4a4_protected = w4a4::w4a4_protected_boundary()?.is_protected(
+                    self.qwen4_compact.map(|c| c.layer_idx),
+                    Some(ctx.config.num_hidden_layers),
+                );
                 let can_shared_mxfp8 = direct_arm.is_none()
                     && shared_w4a4_mxfp8_enabled()
                     && w4a4::slot_mxfp4_enabled()
                     && super::qwen4_prefill_compact::w4a4_mode()
                         .is_ok_and(w4a4::W4a4Mode::uses_w4a4_down)
-                    && !w4a4::w4a4_protected_boundary()?.is_protected(
-                        self.qwen4_compact.map(|c| c.layer_idx),
-                        Some(ctx.config.num_hidden_layers),
-                    )
+                    && !w4a4_protected
                     && !det_batch.is_enabled()
                     && crate::layers::qwen4_hyper::pending::is_combine_sink_armed()
                     && crate::layers::qwen4_hyper::prefill_inject::selection()?.gatepre
@@ -2286,6 +2287,7 @@ impl MoeLayer {
                 if direct_arm.is_none()
                     && matches!(mode, SharedDispatchMode::AllowPostRouterDefer)
                     && let Some(join_phase) = shared_w4a4_overlap_phase()
+                    && !(w4a4_protected && join_phase == SharedOverlapJoinPhase::AfterRouted)
                     && !det_batch.is_enabled()
                     && status_async
                     && !ctx.profile

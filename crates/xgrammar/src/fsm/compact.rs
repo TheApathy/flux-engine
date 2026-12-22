@@ -59,7 +59,7 @@ impl CompactFsm {
     }
 
     /// Decode the repeat-edge info stored at aux index `idx`.
-    pub fn repeat_edge_info(&self, idx: i16) -> RepeatEdgeRef {
+    pub fn repeat_edge_info(&self, idx: i32) -> RepeatEdgeRef {
         RepeatEdgeRef::from_aux(&self.edge_aux_data, idx as usize)
     }
 

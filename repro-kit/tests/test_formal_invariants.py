@@ -7,6 +7,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -20,7 +21,21 @@ SOUNDNESS_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_spec_soundness.py"
 PTX_ISA_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_ptx_isa_contracts.py"
 TLA_MODEL_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_scheduler_tla_model.py"
 KANI_SCRIPT = ROOT / "repro-kit" / "formal" / "run_kani.sh"
-KANI_HOME = Path(os.environ.get("KANI_HOME") or (Path.home() / ".kani" / "kani-0.68.0"))
+
+
+def _discover_kani_home() -> Path | None:
+    env_home = os.environ.get("KANI_HOME")
+    if env_home and Path(env_home).is_dir():
+        return Path(env_home)
+    kani_root = Path.home() / ".kani"
+    if kani_root.is_dir():
+        candidates = sorted(kani_root.glob("*/bin/kani-driver"))
+        if candidates:
+            return candidates[-1].parents[1]
+    return None
+
+
+KANI_HOME = _discover_kani_home()
 NVCC_BIN = Path(shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc")
 
 
@@ -47,24 +62,28 @@ class FormalInvariantSuiteTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, f"Z3 formal verification failed:\n{proc.stdout}\n{proc.stderr}")
         payload = json.loads(proc.stdout)
         results = payload["proofs"]
-        self.assertGreaterEqual(len(results), 19)
+        self.assertGreaterEqual(len(results), 23)
         for r in results:
             self.assertTrue(r["status"].startswith("PROVED"), f"Theorem {r['name']} failed: {r}")
 
-    @unittest.skipUnless(KANI_HOME.is_dir(), "AWS Kani 0.68.0 standalone bundle not installed")
+    @unittest.skipUnless(KANI_HOME is not None and KANI_HOME.is_dir(), "AWS Kani standalone bundle not installed")
     def test_all_five_kani_rust_mir_harnesses_verify(self) -> None:
+        env = dict(os.environ)
+        assert KANI_HOME is not None
+        env["KANI_HOME"] = str(KANI_HOME)
         proc = subprocess.run(
             [str(KANI_SCRIPT)],
             capture_output=True,
             text=True,
             timeout=120,
+            env=env,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, f"Kani failed:\n{proc.stdout}\n{proc.stderr}")
-        self.assertIn(
-            "Complete - 12 successfully verified harnesses, 0 failures, 12 total.",
-            proc.stdout,
-        )
+        m = re.search(r"Complete - ([0-9]+) successfully verified harnesses, 0 failures", proc.stdout)
+        self.assertIsNotNone(m, f"Missing Kani summary line in stdout:\n{proc.stdout}")
+        assert m is not None
+        self.assertGreaterEqual(int(m.group(1)), 12)
 
     def test_kraken_source_coupled_build_invariants_and_soundness_hold(self) -> None:
         proc_k = subprocess.run(
@@ -80,7 +99,7 @@ class FormalInvariantSuiteTests(unittest.TestCase):
             f"Kraken build invariants failed:\n{proc_k.stdout}\n{proc_k.stderr}",
         )
         k_payload = json.loads(proc_k.stdout)
-        self.assertGreaterEqual(int(k_payload["proved_count"]), 10)
+        self.assertGreaterEqual(int(k_payload["proved_count"]), 20)
         for r in k_payload["proofs"]:
             self.assertTrue(r["status"].startswith("PROVED"), f"Theorem {r['name']} failed: {r}")
 
@@ -98,14 +117,26 @@ class FormalInvariantSuiteTests(unittest.TestCase):
         )
         s_payload = json.loads(proc_s.stdout)
         self.assertTrue(s_payload["all_non_vacuous"])
+        self.assertTrue(s_payload["all_proved"])
         self.assertTrue(s_payload["all_mutations_caught"])
-        self.assertGreaterEqual(int(s_payload["theorems_audited"]), 9)
+        self.assertEqual(s_payload["uncoupled_bound_sources"], [])
+        self.assertGreaterEqual(int(s_payload["kraken_theorems_audited"]), 19)
+        self.assertGreaterEqual(int(s_payload["nextgen_theorems_audited"]), 7)
+        self.assertGreaterEqual(int(s_payload["theorems_audited"]), 26)
 
     def test_tla_scheduler_explicit_state_model_checker_holds(self) -> None:
         mod = _load_module("verify_scheduler_tla_model", TLA_MODEL_SCRIPT)
         summary = mod.verify_tla_state_space()
         self.assertEqual(summary["deadlocks"], 0)
+        self.assertEqual(summary["violations"], 0)
+        self.assertTrue(summary["all_mutations_caught"])
         self.assertGreater(int(summary["reachable_states"]), 100)
+        submodels = summary["submodels"]
+        self.assertGreaterEqual(len(submodels), 5)
+        for sub in submodels:
+            self.assertEqual(sub["deadlocks"], 0, f"Submodel {sub['model']} had deadlocks")
+            self.assertEqual(sub["violations"], 0, f"Submodel {sub['model']} had violations")
+            self.assertTrue(sub["mutation_caught"], f"Submodel {sub['model']} missed mutant")
 
     @unittest.skipUnless(NVCC_BIN.is_file(), "CUDA nvcc not available on host")
     def test_sm121a_compiled_ptx_and_sass_isa_contracts_hold(self) -> None:

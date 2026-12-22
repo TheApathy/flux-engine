@@ -41,12 +41,13 @@ pub(super) fn run_batched_mixed_step(
     tool_call_end_token: Option<u32>,
     reflection_suppress_ids: &[u32],
     adaptive_sampling: bool,
+    kv_headroom_active: bool,
+    block_size: usize,
     did_mixed_step: &mut bool,
 ) {
     // Per-chunk InnerQ finalize poll — see `phase_continue_prefills::poll_innerq`.
     super::poll_innerq();
     let n_prefill = prefilling.len();
-    let n_decode = active.len();
 
     // Capture per-stream chunk_len + is_last (same MLA gate + WY4 alignment
     // as `run_batched_prefill_step`).
@@ -67,6 +68,36 @@ pub(super) fn run_batched_mixed_step(
         chunk_lens.push(chunk_len);
         is_last_flags.push(is_last);
     }
+
+    if kv_headroom_active {
+        let prefill_blocks: usize = prefilling
+            .iter()
+            .zip(chunk_lens.iter())
+            .map(|(p, &chunk_len)| {
+                super::super::kv_headroom::blocks_needed_for_next_rows(
+                    p.seq.seq_len,
+                    p.seq.block_table.len(),
+                    chunk_len,
+                    block_size,
+                )
+            })
+            .fold(0usize, usize::saturating_add);
+        if !super::super::kv_headroom::ensure_blocks_for_mixed_forward(
+            model,
+            active,
+            prefill_blocks,
+            block_size,
+        ) {
+            tracing::warn!(
+                prefill_blocks,
+                free_blocks = model.num_free_blocks(),
+                active_len = active.len(),
+                "KV headroom insufficient for mixed_forward_batch; deferring mixed batch step"
+            );
+            return;
+        }
+    }
+    let n_decode = active.len();
 
     // Gather decode-side inputs.
     let decode_tokens: Vec<u32> = active.iter().map(|a| a.last_token).collect();

@@ -2,10 +2,11 @@
 
 //! Format-specific shard primitives for pre-quantized weights.
 
-use anyhow::{Result, ensure};
-use spark_runtime::gpu::{DevicePtr, GpuBackend};
+use anyhow::{Context, Result, ensure};
+use spark_runtime::gpu::GpuBackend;
 
-use super::TpShardKind;
+use super::{TpShardKind, checked_add_bytes, checked_mul_bytes, checked_ptr_offset};
+use crate::device_allocations::DeviceAllocations;
 use crate::weight_map::{Fp8Weight, QuantizedWeight};
 
 // ── Format-specific shard primitives ───────────────────────────────
@@ -43,14 +44,18 @@ pub fn shard_quantized_nvfp4(
     group_size: usize,
     gpu: &dyn GpuBackend,
 ) -> Result<QuantizedWeight> {
-    if tp_size <= 1 || kind == TpShardKind::Replicated {
-        return Ok(*src);
-    }
+    ensure!(
+        tp_size >= 1,
+        "NVFP4 shard: tp_size must be >= 1, got {tp_size}",
+    );
     ensure!(
         tp_rank < tp_size,
         "NVFP4 shard: tp_rank {tp_rank} >= tp_size {tp_size}",
     );
-    ensure!(group_size > 0, "NVFP4 shard: group_size must be non-zero",);
+    ensure!(group_size > 0, "NVFP4 shard: group_size must be non-zero");
+    if tp_size == 1 || kind == TpShardKind::Replicated {
+        return Ok(*src);
+    }
     ensure!(
         in_dim.is_multiple_of(2),
         "NVFP4 shard: in_dim {in_dim} must be even for packed 4-bit nibbles",
@@ -71,24 +76,26 @@ pub fn shard_quantized_nvfp4(
             let local_out = out_dim / tp_size;
             // Packed weight: [N, K/2] u8 → slice top local_out rows.
             let w_row_bytes = half_in;
-            let w_local_bytes = local_out * w_row_bytes;
-            let w_dst = gpu.alloc(w_local_bytes)?;
-            let w_offset = tp_rank * local_out * w_row_bytes;
-            gpu.copy_d2d(
-                DevicePtr(src.weight.0 + w_offset as u64),
-                w_dst,
-                w_local_bytes,
-            )?;
+            let w_local_bytes =
+                checked_mul_bytes(local_out, w_row_bytes, "NVFP4 ColumnParallel weight")?;
+            let w_offset =
+                checked_mul_bytes(tp_rank, w_local_bytes, "NVFP4 ColumnParallel weight off")?;
+            let w_src = checked_ptr_offset(src.weight, w_offset, "NVFP4 ColumnParallel weight")?;
             // Scale: [N, K/group_size] u8 → slice same N axis.
             let s_row_bytes = scale_in;
-            let s_local_bytes = local_out * s_row_bytes;
-            let s_dst = gpu.alloc(s_local_bytes)?;
-            let s_offset = tp_rank * local_out * s_row_bytes;
-            gpu.copy_d2d(
-                DevicePtr(src.weight_scale.0 + s_offset as u64),
-                s_dst,
-                s_local_bytes,
-            )?;
+            let s_local_bytes =
+                checked_mul_bytes(local_out, s_row_bytes, "NVFP4 ColumnParallel scale")?;
+            let s_offset =
+                checked_mul_bytes(tp_rank, s_local_bytes, "NVFP4 ColumnParallel scale off")?;
+            let s_src =
+                checked_ptr_offset(src.weight_scale, s_offset, "NVFP4 ColumnParallel scale")?;
+
+            let mut allocs = DeviceAllocations::new(gpu);
+            let w_dst = allocs.alloc(w_local_bytes)?;
+            gpu.copy_d2d(w_src, w_dst, w_local_bytes)?;
+            let s_dst = allocs.alloc(s_local_bytes)?;
+            gpu.copy_d2d(s_src, s_dst, s_local_bytes)?;
+            allocs.commit();
             Ok(QuantizedWeight {
                 weight: w_dst,
                 weight_scale: s_dst,
@@ -114,28 +121,52 @@ pub fn shard_quantized_nvfp4(
             // Per-row strided copy on the K axis for both weight and scale.
             let w_local_row_bytes = local_w_in;
             let w_src_row_bytes = half_in;
-            let w_local_bytes = out_dim * w_local_row_bytes;
-            let w_dst = gpu.alloc(w_local_bytes)?;
-            let w_col_offset = tp_rank * w_local_row_bytes;
+            let w_local_bytes =
+                checked_mul_bytes(out_dim, w_local_row_bytes, "NVFP4 RowParallel weight")?;
+            let w_col_offset =
+                checked_mul_bytes(tp_rank, w_local_row_bytes, "NVFP4 RowParallel weight col")?;
+
+            let s_local_row_bytes = local_s_in;
+            let s_src_row_bytes = scale_in;
+            let s_local_bytes =
+                checked_mul_bytes(out_dim, s_local_row_bytes, "NVFP4 RowParallel scale")?;
+            let s_col_offset =
+                checked_mul_bytes(tp_rank, s_local_row_bytes, "NVFP4 RowParallel scale col")?;
+
+            let mut allocs = DeviceAllocations::new(gpu);
+            let w_dst = allocs.alloc(w_local_bytes)?;
             for r in 0..out_dim {
+                let row_off =
+                    checked_mul_bytes(r, w_src_row_bytes, "NVFP4 RowParallel weight src row")?;
+                let src_off =
+                    checked_add_bytes(row_off, w_col_offset, "NVFP4 RowParallel weight src off")?;
+                let dst_off =
+                    checked_mul_bytes(r, w_local_row_bytes, "NVFP4 RowParallel weight dst off")?;
                 gpu.copy_d2d(
-                    DevicePtr(src.weight.0 + (r * w_src_row_bytes + w_col_offset) as u64),
-                    DevicePtr(w_dst.0 + (r * w_local_row_bytes) as u64),
+                    checked_ptr_offset(src.weight, src_off, "NVFP4 RowParallel weight src ptr")?,
+                    checked_ptr_offset(w_dst, dst_off, "NVFP4 RowParallel weight dst ptr")?,
                     w_local_row_bytes,
                 )?;
             }
-            let s_local_row_bytes = local_s_in;
-            let s_src_row_bytes = scale_in;
-            let s_local_bytes = out_dim * s_local_row_bytes;
-            let s_dst = gpu.alloc(s_local_bytes)?;
-            let s_col_offset = tp_rank * s_local_row_bytes;
+            let s_dst = allocs.alloc(s_local_bytes)?;
             for r in 0..out_dim {
+                let row_off =
+                    checked_mul_bytes(r, s_src_row_bytes, "NVFP4 RowParallel scale src row")?;
+                let src_off =
+                    checked_add_bytes(row_off, s_col_offset, "NVFP4 RowParallel scale src off")?;
+                let dst_off =
+                    checked_mul_bytes(r, s_local_row_bytes, "NVFP4 RowParallel scale dst off")?;
                 gpu.copy_d2d(
-                    DevicePtr(src.weight_scale.0 + (r * s_src_row_bytes + s_col_offset) as u64),
-                    DevicePtr(s_dst.0 + (r * s_local_row_bytes) as u64),
+                    checked_ptr_offset(
+                        src.weight_scale,
+                        src_off,
+                        "NVFP4 RowParallel scale src ptr",
+                    )?,
+                    checked_ptr_offset(s_dst, dst_off, "NVFP4 RowParallel scale dst ptr")?,
                     s_local_row_bytes,
                 )?;
             }
+            allocs.commit();
             Ok(QuantizedWeight {
                 weight: w_dst,
                 weight_scale: s_dst,
@@ -157,14 +188,18 @@ pub fn shard_fp8_block_scaled(
     block_size: usize,
     gpu: &dyn GpuBackend,
 ) -> Result<Fp8Weight> {
-    if tp_size <= 1 || kind == TpShardKind::Replicated {
-        return Ok(*src);
-    }
+    ensure!(
+        tp_size >= 1,
+        "FP8 shard: tp_size must be >= 1, got {tp_size}",
+    );
     ensure!(
         tp_rank < tp_size,
         "FP8 shard: tp_rank {tp_rank} >= tp_size {tp_size}",
     );
-    ensure!(block_size > 0, "FP8 shard: block_size must be non-zero",);
+    ensure!(block_size > 0, "FP8 shard: block_size must be non-zero");
+    if tp_size == 1 || kind == TpShardKind::Replicated {
+        return Ok(*src);
+    }
     let n = src.n as usize;
     let k = src.k as usize;
     ensure!(
@@ -190,31 +225,34 @@ pub fn shard_fp8_block_scaled(
                 "FP8 ColumnParallel: scale_n {scale_n} not divisible by tp_size {tp_size}",
             );
             let local_n = n / tp_size;
+            let local_n_u32 = u32::try_from(local_n).context("FP8 ColumnParallel local_n u32")?;
             let local_scale_n = scale_n / tp_size;
             // Weight: [N, K] u8 → slice top local_n rows.
             let w_row_bytes = k;
-            let w_local_bytes = local_n * w_row_bytes;
-            let w_dst = gpu.alloc(w_local_bytes)?;
-            let w_offset = tp_rank * local_n * w_row_bytes;
-            gpu.copy_d2d(
-                DevicePtr(src.weight.0 + w_offset as u64),
-                w_dst,
-                w_local_bytes,
-            )?;
+            let w_local_bytes =
+                checked_mul_bytes(local_n, w_row_bytes, "FP8 ColumnParallel weight")?;
+            let w_offset =
+                checked_mul_bytes(tp_rank, w_local_bytes, "FP8 ColumnParallel weight off")?;
+            let w_src = checked_ptr_offset(src.weight, w_offset, "FP8 ColumnParallel weight ptr")?;
             // Scale: [scale_n, scale_k] BF16 → slice top local_scale_n rows.
-            let s_row_bytes = scale_k * bf16;
-            let s_local_bytes = local_scale_n * s_row_bytes;
-            let s_dst = gpu.alloc(s_local_bytes)?;
-            let s_offset = tp_rank * local_scale_n * s_row_bytes;
-            gpu.copy_d2d(
-                DevicePtr(src.row_scale.0 + s_offset as u64),
-                s_dst,
-                s_local_bytes,
-            )?;
+            let s_row_bytes = checked_mul_bytes(scale_k, bf16, "FP8 ColumnParallel scale row")?;
+            let s_local_bytes =
+                checked_mul_bytes(local_scale_n, s_row_bytes, "FP8 ColumnParallel scale")?;
+            let s_offset =
+                checked_mul_bytes(tp_rank, s_local_bytes, "FP8 ColumnParallel scale off")?;
+            let s_src =
+                checked_ptr_offset(src.row_scale, s_offset, "FP8 ColumnParallel scale ptr")?;
+
+            let mut allocs = DeviceAllocations::new(gpu);
+            let w_dst = allocs.alloc(w_local_bytes)?;
+            gpu.copy_d2d(w_src, w_dst, w_local_bytes)?;
+            let s_dst = allocs.alloc(s_local_bytes)?;
+            gpu.copy_d2d(s_src, s_dst, s_local_bytes)?;
+            allocs.commit();
             Ok(Fp8Weight {
                 weight: w_dst,
                 row_scale: s_dst,
-                n: local_n as u32,
+                n: local_n_u32,
                 k: src.k,
             })
         }
@@ -228,38 +266,59 @@ pub fn shard_fp8_block_scaled(
                 "FP8 RowParallel: scale_k {scale_k} not divisible by tp_size {tp_size}",
             );
             let local_k = k / tp_size;
+            let local_k_u32 = u32::try_from(local_k).context("FP8 RowParallel local_k u32")?;
             let local_scale_k = scale_k / tp_size;
             // Weight: per-row strided on K.
             let w_local_row_bytes = local_k;
             let w_src_row_bytes = k;
-            let w_local_bytes = n * w_local_row_bytes;
-            let w_dst = gpu.alloc(w_local_bytes)?;
-            let w_col_offset = tp_rank * w_local_row_bytes;
+            let w_local_bytes = checked_mul_bytes(n, w_local_row_bytes, "FP8 RowParallel weight")?;
+            let w_col_offset =
+                checked_mul_bytes(tp_rank, w_local_row_bytes, "FP8 RowParallel weight col")?;
+            // Scale: per-row strided on scale_k.
+            let s_local_row_bytes =
+                checked_mul_bytes(local_scale_k, bf16, "FP8 RowParallel scale local row")?;
+            let s_src_row_bytes =
+                checked_mul_bytes(scale_k, bf16, "FP8 RowParallel scale src row")?;
+            let s_local_bytes =
+                checked_mul_bytes(scale_n, s_local_row_bytes, "FP8 RowParallel scale")?;
+            let s_col_offset =
+                checked_mul_bytes(tp_rank, s_local_row_bytes, "FP8 RowParallel scale col")?;
+
+            let mut allocs = DeviceAllocations::new(gpu);
+            let w_dst = allocs.alloc(w_local_bytes)?;
             for r in 0..n {
+                let row_off =
+                    checked_mul_bytes(r, w_src_row_bytes, "FP8 RowParallel weight src row")?;
+                let src_off =
+                    checked_add_bytes(row_off, w_col_offset, "FP8 RowParallel weight src off")?;
+                let dst_off =
+                    checked_mul_bytes(r, w_local_row_bytes, "FP8 RowParallel weight dst off")?;
                 gpu.copy_d2d(
-                    DevicePtr(src.weight.0 + (r * w_src_row_bytes + w_col_offset) as u64),
-                    DevicePtr(w_dst.0 + (r * w_local_row_bytes) as u64),
+                    checked_ptr_offset(src.weight, src_off, "FP8 RowParallel weight src ptr")?,
+                    checked_ptr_offset(w_dst, dst_off, "FP8 RowParallel weight dst ptr")?,
                     w_local_row_bytes,
                 )?;
             }
-            // Scale: per-row strided on scale_k.
-            let s_local_row_bytes = local_scale_k * bf16;
-            let s_src_row_bytes = scale_k * bf16;
-            let s_local_bytes = scale_n * s_local_row_bytes;
-            let s_dst = gpu.alloc(s_local_bytes)?;
-            let s_col_offset = tp_rank * s_local_row_bytes;
+            let s_dst = allocs.alloc(s_local_bytes)?;
             for r in 0..scale_n {
+                let row_off =
+                    checked_mul_bytes(r, s_src_row_bytes, "FP8 RowParallel scale src row")?;
+                let src_off =
+                    checked_add_bytes(row_off, s_col_offset, "FP8 RowParallel scale src off")?;
+                let dst_off =
+                    checked_mul_bytes(r, s_local_row_bytes, "FP8 RowParallel scale dst off")?;
                 gpu.copy_d2d(
-                    DevicePtr(src.row_scale.0 + (r * s_src_row_bytes + s_col_offset) as u64),
-                    DevicePtr(s_dst.0 + (r * s_local_row_bytes) as u64),
+                    checked_ptr_offset(src.row_scale, src_off, "FP8 RowParallel scale src ptr")?,
+                    checked_ptr_offset(s_dst, dst_off, "FP8 RowParallel scale dst ptr")?,
                     s_local_row_bytes,
                 )?;
             }
+            allocs.commit();
             Ok(Fp8Weight {
                 weight: w_dst,
                 row_scale: s_dst,
                 n: src.n,
-                k: local_k as u32,
+                k: local_k_u32,
             })
         }
     }

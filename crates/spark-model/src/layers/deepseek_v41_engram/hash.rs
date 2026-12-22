@@ -366,13 +366,18 @@ impl EngramHashState {
             }
             _ => {}
         }
-        // Absorb this chunk into the history first: an n-gram may look back into
-        // it as well as into earlier chunks.
-        for (i, &id) in ids.iter().enumerate() {
-            let c = *self
-                .token_map
+        // Validate every token id before mutating `self.cache` so an out-of-vocab
+        // id fails atomically without leaving partial entries behind.
+        for &id in ids {
+            self.token_map
                 .get(id as usize)
                 .with_context(|| format!("token id {id} is outside the token map"))?;
+        }
+        // Absorb this chunk into the history first: an n-gram may look back into
+        // it as well as into earlier chunks.
+        self.cache.reserve(ids.len());
+        for (i, &id) in ids.iter().enumerate() {
+            let c = self.token_map[id as usize];
             self.cache.push(if alive.map(|a| a[i]).unwrap_or(true) {
                 c
             } else {
@@ -1061,5 +1066,31 @@ mod tests {
             "dropping the carry moved {mismatches}/{} row ids in L01's chunk-1 hashes",
             with_carry_l01.len()
         );
+    }
+
+    #[test]
+    fn out_of_vocab_token_error_leaves_cache_unmodified() {
+        let mut st = state(mults());
+        let first = st.forward(&[0u32], 0, None).expect("initial token");
+        assert_eq!(st.len(), 1);
+
+        // Token id 999 at index > 0 must fail atomically without pushing tokens 1, 2.
+        let err = st
+            .forward(&[1u32, 2, 999], 1, None)
+            .expect_err("out-of-vocab token must fail");
+        assert!(
+            err.to_string().contains("outside the token map"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(st.len(), 1, "cache length must not mutate on error");
+
+        // Retry at start_pos=1 must succeed and match a clean reference state.
+        let retry = st.forward(&[1u32, 2, 3], 1, None).expect("retry");
+        let mut clean = state(mults());
+        let clean_first = clean.forward(&[0u32], 0, None).expect("clean initial");
+        let clean_second = clean.forward(&[1u32, 2, 3], 1, None).expect("clean second");
+        assert_eq!(first, clean_first);
+        assert_eq!(retry, clean_second);
+        assert_eq!(st.len(), 4);
     }
 }

@@ -34,6 +34,16 @@ pub struct PredictorDims {
 
 impl PredictorDims {
     pub fn validate(&self) -> Result<()> {
+        if self.num_layers == 0
+            || self.max_blocks == 0
+            || self.head_dim == 0
+            || self.r == 0
+            || self.block_size == 0
+        {
+            bail!(
+                "PredictorDims requires positive num_layers/max_blocks/head_dim/r/block_size (got {self:?})"
+            );
+        }
         if self.num_kv_heads == 0
             || self.num_q_heads == 0
             || !self.num_q_heads.is_multiple_of(self.num_kv_heads)
@@ -44,20 +54,60 @@ impl PredictorDims {
                 self.num_kv_heads
             );
         }
+        for (name, val) in [
+            ("num_q_heads", self.num_q_heads),
+            ("num_kv_heads", self.num_kv_heads),
+            ("head_dim", self.head_dim),
+            ("r", self.r),
+            ("block_size", self.block_size),
+            ("max_blocks", self.max_blocks),
+        ] {
+            if i32::try_from(val).is_err() {
+                bail!("PredictorDims.{name} ({val}) exceeds i32::MAX");
+            }
+        }
+        if self.checked_p_bytes().is_none()
+            || self.checked_per_layer_block_floats().is_none()
+            || self.checked_a_g_bytes().is_none()
+        {
+            bail!("PredictorDims byte-size calculation overflowed usize (dims={self:?})");
+        }
         Ok(())
     }
     pub fn gqa_ratio(&self) -> i32 {
         (self.num_q_heads / self.num_kv_heads) as i32
     }
+    /// Checked byte size of `A_g` (`[num_layers, max_blocks, num_kv_heads, block_size, r]` BF16).
+    #[must_use]
+    pub fn checked_a_g_bytes(&self) -> Option<usize> {
+        self.num_layers
+            .checked_mul(self.max_blocks)?
+            .checked_mul(self.num_kv_heads)?
+            .checked_mul(self.block_size)?
+            .checked_mul(self.r)?
+            .checked_mul(2)
+    }
     pub fn a_g_bytes(&self) -> usize {
-        // K_lr is stored per-token: [num_layers, max_blocks, num_kv_heads, block_size, r]
-        self.num_layers * self.max_blocks * self.num_kv_heads * self.block_size * self.r * 2
+        self.checked_a_g_bytes()
+            .expect("PredictorDims::a_g_bytes overflowed usize")
+    }
+    #[must_use]
+    pub fn checked_per_layer_block_floats(&self) -> Option<usize> {
+        self.num_kv_heads
+            .checked_mul(self.block_size)?
+            .checked_mul(self.r)
     }
     pub fn per_layer_block_floats(&self) -> usize {
-        self.num_kv_heads * self.block_size * self.r
+        self.checked_per_layer_block_floats()
+            .expect("PredictorDims::per_layer_block_floats overflowed usize")
+    }
+    #[must_use]
+    pub fn checked_p_bytes(&self) -> Option<usize> {
+        self.head_dim.checked_mul(self.r)?.checked_mul(2)
     }
     pub fn p_bytes(&self) -> usize {
-        self.head_dim * self.r * 2
+        self.checked_p_bytes()
+            .expect("PredictorDims::p_bytes overflowed usize")
     }
 }
 
@@ -73,7 +123,7 @@ pub struct Predictor {
 
 impl Predictor {
     pub fn new(ctx: &CudaCtx, dims: PredictorDims, projection_seed: u64) -> Result<Self> {
-        Self::new_on_stream(ctx.stream, dims, projection_seed)
+        Self::new_on_stream(ctx.stream(), dims, projection_seed)
     }
 
     pub fn new_on_stream(stream: u64, dims: PredictorDims, projection_seed: u64) -> Result<Self> {
@@ -107,8 +157,11 @@ impl Predictor {
         // Allocate and upload P.
         let shape = PredictorShape::new(dims.head_dim, dims.r);
         let p_host = build_projection(shape, projection_seed);
-        let p_dev = DeviceBuffer::new(dims.p_bytes())?;
-        copy_h_to_d(p_dev.ptr, &p_host, stream)?;
+        let p_bytes = dims
+            .checked_p_bytes()
+            .context("PredictorDims::p_bytes overflowed usize")?;
+        let p_dev = DeviceBuffer::new(p_bytes)?;
+        copy_h_to_d(p_dev.ptr(), &p_host, stream)?;
         // Preflight A_g sizing against free HBM. A_g grows linearly with
         // `r × max_blocks × num_layers × num_kv_heads × block_size`, so a
         // greedy `r=32` default plus a max-seq-len-sized block pool can blow
@@ -117,7 +170,9 @@ impl Predictor {
         // nothing to act on; this preflight names the specific knobs.
         // PR #47 follow-up — preflight pattern only, no behavior change on
         // the happy path.
-        let a_g_need = dims.a_g_bytes();
+        let a_g_need = dims
+            .checked_a_g_bytes()
+            .context("PredictorDims::a_g_bytes overflowed usize")?;
         let (free_hbm, _total_hbm) = crate::cuda_min::mem_info()?;
         // Leave a 5% safety margin for the scratch pool, tiled-attention,
         // and the smaller predictor buffers that follow.
@@ -163,14 +218,14 @@ impl Predictor {
     /// `q` device pointer to `[num_q_heads, head_dim]` BF16.
     /// `q_proj` device pointer to `[num_q_heads, r]` BF16 output.
     pub fn project_q(&self, ctx: &CudaCtx, q: u64, q_proj: u64) -> Result<()> {
-        self.project_q_on_stream(ctx.stream, q, q_proj)
+        self.project_q_on_stream(ctx.stream(), q, q_proj)
     }
 
     /// Stream-only variant for production callers that already own a CUDA
     /// context (and therefore don't need the test-side `CudaCtx` wrapper).
     pub fn project_q_on_stream(&self, stream: u64, q: u64, q_proj: u64) -> Result<()> {
         let mut q_v = q;
-        let mut p_v = self.p_dev.ptr;
+        let mut p_v = self.p_dev.ptr();
         let mut o_v = q_proj;
         let mut nq = self.dims.num_q_heads as i32;
         let mut hd = self.dims.head_dim as i32;
@@ -208,7 +263,7 @@ impl Predictor {
         block_id: usize,
         k_block: u64,
     ) -> Result<()> {
-        self.project_kv_block_on_stream(ctx.stream, layer, block_id, k_block)
+        self.project_kv_block_on_stream(ctx.stream(), layer, block_id, k_block)
     }
 
     pub fn project_kv_block_on_stream(
@@ -222,10 +277,10 @@ impl Predictor {
             bail!("project_kv_block out of range: layer {layer}, block {block_id}");
         }
         let slot_floats = self.dims.per_layer_block_floats();
-        let k_lr_slot = self.a_g_dev.ptr
+        let k_lr_slot = self.a_g_dev.ptr()
             + (((layer * self.dims.max_blocks + block_id) * slot_floats) * 2) as u64;
         let mut k_v = k_block;
-        let mut p_v = self.p_dev.ptr;
+        let mut p_v = self.p_dev.ptr();
         let mut o_v = k_lr_slot;
         let mut bs = self.dims.block_size as i32;
         let mut nk = self.dims.num_kv_heads as i32;
@@ -273,7 +328,13 @@ impl Predictor {
         scores_out: u64,
         num_active_blocks: usize,
     ) -> Result<()> {
-        self.score_blocks_on_stream(ctx.stream, q_proj, k_lr_seq, scores_out, num_active_blocks)
+        self.score_blocks_on_stream(
+            ctx.stream(),
+            q_proj,
+            k_lr_seq,
+            scores_out,
+            num_active_blocks,
+        )
     }
 
     pub fn score_blocks_on_stream(
@@ -321,7 +382,7 @@ impl Predictor {
         self.dims
     }
     pub fn a_g_dev_ptr(&self) -> u64 {
-        self.a_g_dev.ptr
+        self.a_g_dev.ptr()
     }
 }
 
@@ -334,9 +395,57 @@ pub fn read_k_lr_slot(
     block: usize,
 ) -> Result<Vec<bf16>> {
     let dims = pred.dims();
+    if layer >= dims.num_layers || block >= dims.max_blocks {
+        bail!(
+            "read_k_lr_slot out of range: layer {layer} (max {}), block {block} (max {})",
+            dims.num_layers,
+            dims.max_blocks
+        );
+    }
     let n = dims.per_layer_block_floats();
-    let slot = pred.a_g_dev.ptr + (((layer * dims.max_blocks + block) * n) * 2) as u64;
+    let byte_off = layer
+        .checked_mul(dims.max_blocks)
+        .and_then(|v| v.checked_add(block))
+        .and_then(|v| v.checked_mul(n))
+        .and_then(|v| v.checked_mul(2))
+        .context("read_k_lr_slot offset overflow")?;
+    let slot = pred
+        .a_g_dev
+        .ptr()
+        .checked_add(byte_off as u64)
+        .context("read_k_lr_slot pointer overflow")?;
     let mut host = vec![bf16::from_f32(0.0); n];
-    copy_d_to_h(&mut host, slot, ctx.stream)?;
+    copy_d_to_h(&mut host, slot, ctx.stream())?;
     Ok(host)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn predictor_dims_rejects_overflow_and_zero_dims() {
+        let overflow = PredictorDims {
+            num_layers: 1,
+            num_q_heads: 8,
+            num_kv_heads: 1,
+            head_dim: 128,
+            r: 16,
+            block_size: 16,
+            max_blocks: 1usize << 63,
+        };
+        assert_eq!(overflow.checked_a_g_bytes(), None);
+        assert!(overflow.validate().is_err());
+
+        let zero_r = PredictorDims {
+            num_layers: 1,
+            num_q_heads: 8,
+            num_kv_heads: 2,
+            head_dim: 128,
+            r: 0,
+            block_size: 16,
+            max_blocks: 16,
+        };
+        assert!(zero_r.validate().is_err());
+    }
 }

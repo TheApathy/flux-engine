@@ -249,6 +249,15 @@ impl super::MoeLayer {
             h,
             stream,
         )?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_shared_gate_up(
+                expert_input,
+                shared_gate_scratch,
+                shared_up_scratch,
+                1,
+                stream,
+            )?;
+        }
         super::ops::moe_silu_mul(
             ctx.gpu,
             self.moe_silu_mul,
@@ -267,7 +276,11 @@ impl super::MoeLayer {
             h,
             inter,
             stream,
-        )
+        )?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_shared_down(shared_gate_scratch, shared_out, 1, stream)?;
+        }
+        Ok(())
     }
 
     /// Multi-row (`1..=16`) counterpart of [`Self::shared_decode_bf16`] for
@@ -341,6 +354,15 @@ impl super::MoeLayer {
         };
         proj_rows(expert_input, &sh.gate, shared_gate_scratch, inter, h)?;
         proj_rows(expert_input, &sh.up, shared_up_scratch, inter, h)?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_shared_gate_up(
+                expert_input,
+                shared_gate_scratch,
+                shared_up_scratch,
+                rows as usize,
+                stream,
+            )?;
+        }
         super::ops::moe_silu_mul(
             ctx.gpu,
             self.moe_silu_mul,
@@ -350,7 +372,11 @@ impl super::MoeLayer {
             rows * inter,
             stream,
         )?;
-        proj_rows(shared_gate_scratch, &sh.down, shared_out, h, inter)
+        proj_rows(shared_gate_scratch, &sh.down, shared_out, h, inter)?;
+        if let Some(lora) = self.active_loop_lora() {
+            lora.add_shared_down(shared_gate_scratch, shared_out, rows as usize, stream)?;
+        }
+        Ok(())
     }
 }
 

@@ -304,9 +304,18 @@ pub(super) fn parse_tag_style_call(text: &str, _idx: u32) -> Option<ToolCall> {
     let mut args = serde_json::Map::new();
     let rest = &after_tag[close + "</function>".len()..];
 
-    // Extract from <parameters> block if present
-    if let Some(ps) = rest.find("<parameters>") {
-        let params_inner = &rest[ps + "<parameters>".len()..];
+    // Extract from <parameters> block if present BEFORE the next <function> call
+    // so a parameterless `<function>a</function>` never steals `<function>b</function>`'s
+    // `<parameters>` block.
+    let next_func = rest
+        .find("<function>")
+        .into_iter()
+        .chain(rest.find("<function="))
+        .min()
+        .unwrap_or(rest.len());
+    let params_scope = &rest[..next_func];
+    if let Some(ps) = params_scope.find("<parameters>") {
+        let params_inner = &params_scope[ps + "<parameters>".len()..];
         let pe = params_inner
             .find("</parameters>")
             .unwrap_or(params_inner.len());
@@ -378,6 +387,16 @@ fn extract_params_from_block(block: &str, args: &mut serde_json::Map<String, ser
         let json_val = serde_json::from_str::<serde_json::Value>(&value)
             .unwrap_or(serde_json::Value::String(value));
         args.insert(name, json_val);
+        return;
+    }
+
+    // Case 3: JSON object body (`<parameters>{"city":"NYC"}</parameters>`)
+    if let Ok(serde_json::Value::Object(map)) =
+        serde_json::from_str::<serde_json::Value>(block.trim())
+    {
+        for (k, v) in map {
+            args.insert(k, v);
+        }
     }
 }
 
@@ -385,20 +404,41 @@ fn extract_params_from_block(block: &str, args: &mut serde_json::Map<String, ser
 /// Returns byte offset past the last closing tag, or `None` if incomplete.
 pub(super) fn bare_function_end(text: &str) -> Option<usize> {
     if text.starts_with("<function>") {
-        // Tag-style: <function>NAME</function>...<parameters>...</parameters>
-        // End marker is </parameters> if present, else last </function>
-        if let Some(p) = text.find("</parameters>") {
-            return Some(p + "</parameters>".len());
+        // Tag-style: <function>NAME</function>[<parameters>...</parameters>][</function>]
+        let p = text.find("</function>")?;
+        let after = p + "</function>".len();
+        let tail = &text[after..];
+        let trimmed = tail.trim_start();
+        let ws = tail.len() - trimmed.len();
+
+        // Hold across chunk boundaries when `<parameters>` may still arrive:
+        // stream-end `flush()` emits parameterless `<function>NAME</function>`.
+        if trimmed.is_empty() || "<parameters>".starts_with(trimmed) {
+            return None;
         }
-        // No parameters block — just <function>NAME</function>
-        if let Some(p) = text.find("</function>") {
-            let after = p + "</function>".len();
-            // Check if there's a trailing </function> (some models emit an extra one)
-            if let Some(p2) = text[after..].find("</function>") {
-                return Some(after + p2 + "</function>".len());
+        if trimmed.starts_with("<parameters>") {
+            let next_fn = trimmed
+                .find("<function>")
+                .into_iter()
+                .chain(trimmed.find("<function="))
+                .min()
+                .unwrap_or(trimmed.len());
+            let scope = &trimmed[..next_fn];
+            let pe = scope.find("</parameters>")?;
+            let end_params = after + ws + pe + "</parameters>".len();
+            // Consume optional redundant trailing `</function>` if already present.
+            let after_params = &text[end_params..];
+            let trimmed2 = after_params.trim_start();
+            if trimmed2.starts_with("</function>") {
+                let ws2 = after_params.len() - trimmed2.len();
+                return Some(end_params + ws2 + "</function>".len());
             }
-            return Some(after);
+            return Some(end_params);
         }
+        if trimmed.starts_with("</function>") {
+            return Some(after + ws + "</function>".len());
+        }
+        return Some(after);
     } else if text.starts_with("<function=") || text.starts_with("<function ") {
         // Attribute-style: <function=NAME> or <function NAME> (lenient).
         // Ignore literal `</function>` substrings nested inside open

@@ -173,7 +173,13 @@ ENV ATLAS_MULTISEQ_GRAPHS=0
 ENV ATLAS_DFLASH_SPEC_CYCLE_V2=1
 ENV ATLAS_WEIGHT_CACHE=1
 
+RUN groupadd --system --gid 10001 flux && \
+    useradd --system --uid 10001 --gid flux --no-create-home --home-dir /tmp --shell /usr/sbin/nologin flux && \
+    chmod 0755 /usr/local/bin/spark
+
 ENV RUST_LOG=info
 EXPOSE 8888
+
+USER flux
 
 ENTRYPOINT ["spark"]

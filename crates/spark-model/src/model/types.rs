@@ -337,6 +337,8 @@ pub struct TransformerModel {
     pub(super) ssm_snapshots: SsmSnapshotPool,
     /// Exact full-prompt leaf logits cache paired with `ssm_snapshots` slots.
     pub(super) leaf_logits_cache: super::leaf_logits_cache::LeafLogitsCache,
+    /// Configured maximum sequence length accepted by this model instance.
+    pub(super) max_seq_len: usize,
     /// Fixed max blocks per sequence (max_seq_len / block_size + 1).
     /// Used as constant stride in attention metadata for CUDA graph compatibility.
     pub(super) max_blocks_per_seq: u32,
@@ -944,5 +946,86 @@ mod layer_skip_tests {
         for i in 0..4 {
             assert!(!model.should_skip_layer(i));
         }
+    }
+
+    #[test]
+    fn prefill_decode_batch_mixed_and_embed_validate_input_bounds() {
+        use crate::traits::PrefillSlice;
+
+        let model = build_synthetic_model(2);
+        let mut seq = model.alloc_sequence().expect("alloc seq");
+        let mut seq2 = model.alloc_sequence().expect("alloc seq2");
+
+        // P1-2: empty prompt and seq_len + n > max_seq_len fail closed.
+        assert!(model.prefill(&[], &mut seq, 0).is_err());
+        seq.seq_len = model.max_seq_len;
+        assert!(model.prefill(&[1], &mut seq, 0).is_err());
+        seq.seq_len = 0;
+
+        // P1-3: prefill_batch_chunk rejects chunk_len == 0 and out-of-bounds / overflowing slices.
+        let tokens = [1u32, 2, 3];
+        let mut zero_len = [
+            PrefillSlice {
+                prompt_tokens: &tokens,
+                seq: &mut seq,
+                chunk_start: 0,
+                chunk_len: 0,
+                is_last_chunk: true,
+            },
+            PrefillSlice {
+                prompt_tokens: &tokens,
+                seq: &mut seq2,
+                chunk_start: 0,
+                chunk_len: 2,
+                is_last_chunk: false,
+            },
+        ];
+        assert!(model.prefill_batch_chunk(&mut zero_len, 0).is_err());
+
+        let mut oob_slice = [
+            PrefillSlice {
+                prompt_tokens: &tokens,
+                seq: &mut seq,
+                chunk_start: 2,
+                chunk_len: 2,
+                is_last_chunk: true,
+            },
+            PrefillSlice {
+                prompt_tokens: &tokens,
+                seq: &mut seq2,
+                chunk_start: usize::MAX,
+                chunk_len: 1,
+                is_last_chunk: true,
+            },
+        ];
+        assert!(model.prefill_batch_chunk(&mut oob_slice, 0).is_err());
+
+        // P1-6: decode_batch rejects empty slices and mismatched lengths without panicking.
+        let mut empty_seqs: [&mut SequenceState; 0] = [];
+        assert!(model.decode_batch(&[], &mut empty_seqs, 0).is_err());
+        {
+            let mut one_seq = [&mut seq];
+            assert!(model.decode_batch(&[1, 2], &mut one_seq, 0).is_err());
+        }
+
+        // P1-6: mixed_forward rejects mismatched decode_tokens/decode_seqs lengths.
+        {
+            let mut one_seq = [&mut seq];
+            assert!(
+                model
+                    .mixed_forward(&[1, 2], &mut one_seq, &tokens, &mut seq2, 0, 2, false, 0)
+                    .is_err()
+            );
+        }
+
+        // P2-4: embed rejects token >= vocab_size before pointer arithmetic.
+        let out = model.buffers.hidden_states();
+        let oob_token = model.config.vocab_size as u32;
+        assert!(model.embed(oob_token, out, 0).is_err());
+        assert!(model.embed(u32::MAX, out, 0).is_err());
+        assert!(model.embed(0, out, 0).is_ok());
+
+        model.free_sequence(&mut seq).expect("free seq");
+        model.free_sequence(&mut seq2).expect("free seq2");
     }
 }

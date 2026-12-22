@@ -60,6 +60,9 @@ impl<'a> ExpertBytes<'a> {
     }
 }
 
+/// Maximum safetensors JSON header length admitted for a CB3 layer shard (64 MiB).
+const MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
+
 /// A memory-mapped CB3 layer shard.
 ///
 /// Mapped rather than read: a shard is ~2.2 GB and a full pack is 83 GB, so reading an
@@ -69,6 +72,8 @@ pub struct LayerShard {
     map: Mmap,
     /// Byte offset of each tensor's data, in [`CB3_TENSORS`] order, relative to file start.
     plane_offsets: [usize; 12],
+    /// Exclusive byte end of each tensor's data, in [`CB3_TENSORS`] order, relative to file start.
+    plane_ends: [usize; 12],
     layer: usize,
 }
 
@@ -85,9 +90,13 @@ impl LayerShard {
         let path = Self::path_for(pack_dir, layer);
         let file = File::open(&path)
             .with_context(|| format!("Failed to open CB3 shard {}", path.display()))?;
-        // SAFETY: the shard is a read-only artifact. A concurrent writer truncating it
-        // would be undefined, but nothing in this system writes to the checkpoint, and the
-        // pack is content-addressed by sha256 in the manifest.
+        ensure!(
+            file.metadata()?.is_file(),
+            "Refusing to mmap non-regular CB3 shard {}",
+            path.display()
+        );
+        // SAFETY: `file.metadata()?.is_file()` confirmed a regular file; the shard is a
+        // read-only artifact never written by this process and content-addressed by sha256.
         let map = unsafe { Mmap::map(&file) }
             .with_context(|| format!("Failed to mmap CB3 shard {}", path.display()))?;
 
@@ -96,7 +105,15 @@ impl LayerShard {
             "CB3 shard {} is too short to hold a safetensors header",
             path.display()
         );
-        let header_len = u64::from_le_bytes(map[..8].try_into().expect("8 bytes")) as usize;
+        let header_len_u64 = u64::from_le_bytes(map[..8].try_into().expect("8 bytes"));
+        let header_len = usize::try_from(header_len_u64).with_context(|| {
+            format!("CB3 shard {} header length overflows usize", path.display())
+        })?;
+        ensure!(
+            header_len <= MAX_HEADER_BYTES,
+            "CB3 shard {} header length {header_len} exceeds {MAX_HEADER_BYTES}-byte limit",
+            path.display()
+        );
         let data_start = 8usize
             .checked_add(header_len)
             .context("CB3 shard header length overflows")?;
@@ -110,11 +127,24 @@ impl LayerShard {
 
         let experts = pack.pack_experts();
         let mut plane_offsets = [0usize; 12];
+        let mut plane_ends = [0usize; 12];
+        let mut intervals: Vec<(usize, usize, &'static str)> = Vec::with_capacity(12);
         for (index, tensor) in CB3_TENSORS.iter().enumerate() {
             let entry = &header[tensor.name()];
             ensure!(
                 !entry.is_null(),
                 "CB3 shard for layer {layer} is missing tensor {}",
+                tensor.name()
+            );
+            let dtype = entry
+                .get("dtype")
+                .and_then(serde_json::Value::as_str)
+                .with_context(|| {
+                    format!("CB3 layer {layer} tensor {} missing dtype", tensor.name())
+                })?;
+            ensure!(
+                matches!(dtype, "U8" | "I8"),
+                "CB3 layer {layer} tensor {} has unexpected dtype '{dtype}' (expected 1-byte U8/I8)",
                 tensor.name()
             );
 
@@ -138,32 +168,52 @@ impl LayerShard {
                 .as_array()
                 .with_context(|| format!("tensor {} has no data_offsets", tensor.name()))?;
             ensure!(offsets.len() == 2, "data_offsets must be a pair");
-            let begin = offsets[0].as_u64().context("data_offset start")? as usize;
-            let end = offsets[1].as_u64().context("data_offset end")? as usize;
+            let begin = usize::try_from(offsets[0].as_u64().context("data_offset start")?)
+                .context("CB3 data_offset start overflows usize")?;
+            let end = usize::try_from(offsets[1].as_u64().context("data_offset end")?)
+                .context("CB3 data_offset end overflows usize")?;
             let span = end
                 .checked_sub(begin)
                 .context("CB3 data_offsets are not ascending")?;
+            let expected_span = experts
+                .checked_mul(usize::try_from(tensor.bytes_per_expert()).context("stride overflow")?)
+                .context("CB3 expected span overflows usize")?;
             ensure!(
-                span == experts * tensor.bytes_per_expert() as usize,
+                span == expected_span,
                 "CB3 layer {layer} tensor {} spans {span} bytes, expected {} x {}",
                 tensor.name(),
                 experts,
                 tensor.bytes_per_expert()
             );
-            let absolute = data_start
+            let abs_begin = data_start
+                .checked_add(begin)
+                .context("CB3 tensor start overflows")?;
+            let abs_end = data_start
                 .checked_add(end)
                 .context("CB3 tensor extent overflows")?;
             ensure!(
-                absolute <= map.len(),
+                abs_end <= map.len(),
                 "CB3 layer {layer} tensor {} runs past end of shard",
                 tensor.name()
             );
-            plane_offsets[index] = data_start + begin;
+            plane_offsets[index] = abs_begin;
+            plane_ends[index] = abs_end;
+            intervals.push((abs_begin, abs_end, tensor.name()));
+        }
+        intervals.sort_unstable_by_key(|&(start, end, _)| (start, end));
+        for pair in intervals.windows(2) {
+            let (prev_start, prev_end, prev_name) = pair[0];
+            let (next_start, next_end, next_name) = pair[1];
+            ensure!(
+                next_start >= prev_end,
+                "CB3 layer {layer} tensor {next_name} [{next_start}, {next_end}) overlaps {prev_name} [{prev_start}, {prev_end})"
+            );
         }
 
         Ok(Self {
             map,
             plane_offsets,
+            plane_ends,
             layer,
         })
     }
@@ -193,11 +243,18 @@ impl LayerShard {
             let stride = tensor.bytes_per_expert() as usize;
             // The row slice for THIS expert inside THIS tensor. There is no single offset
             // for "expert i" in the shard; there are twelve, and this is one of them.
-            let begin = self.plane_offsets[index] + slot * stride;
-            let end = begin + stride;
-            if end > self.map.len() {
+            let begin = self.plane_offsets[index]
+                .checked_add(
+                    slot.checked_mul(stride)
+                        .context("CB3 expert slot offset overflow")?,
+                )
+                .context("CB3 expert slot offset overflow")?;
+            let end = begin
+                .checked_add(stride)
+                .context("CB3 expert slot end overflow")?;
+            if end > self.plane_ends[index] {
                 bail!(
-                    "CB3 layer {} tensor {} slot {slot} runs past end of shard",
+                    "CB3 layer {} tensor {} slot {slot} runs past end of plane",
                     self.layer,
                     tensor.name()
                 );
@@ -252,8 +309,8 @@ impl LayerShard {
             )
             .context("CB3 plane span overflow")?;
         ensure!(
-            end <= self.map.len(),
-            "CB3 layer {} tensor {} span of {count} slots runs past end of shard",
+            end <= self.plane_ends[index],
+            "CB3 layer {} tensor {} span of {count} slots runs past end of plane",
             self.layer,
             tensor.name()
         );
@@ -397,5 +454,123 @@ mod tests {
             differing > 0,
             "a routed id must not occupy the same slot in every layer"
         );
+    }
+
+    fn synthetic_pack() -> ExpertPack {
+        let keep = atlas_core::config::PACK_EXPERTS;
+        let routed = atlas_core::config::ROUTED_EXPERTS;
+        let bytes_per_expert: u64 = CB3_TENSORS.iter().map(|t| t.bytes_per_expert()).sum();
+        let ids: Vec<u32> = (0..keep).map(|slot| ((slot * 7) % routed) as u32).collect();
+        let ids_json = serde_json::to_string(&ids).unwrap();
+        let manifest = format!(
+            r#"{{"format":"dsv41-cb3-expert-pack","layers":1,
+                "experts_per_layer":{routed},"experts_kept_per_layer":{keep},
+                "bytes_per_expert":{bytes_per_expert},"shards":[
+                    {{"layer":0,"expert_ids":{ids_json},"slot_order":{ids_json},
+                      "tensor_bytes":{}}}
+                ]}}"#,
+            bytes_per_expert * keep as u64
+        );
+        ExpertPack::parse(&manifest, keep).expect("synthetic CB3 manifest parses")
+    }
+
+    #[test]
+    fn layer_shard_rejects_oversized_header_bad_dtype_overlap_and_cross_plane_span() {
+        use std::io::Write;
+        let pack = synthetic_pack();
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "atlas-cb3-shard-test-{}-{unique}",
+            std::process::id()
+        ));
+        let layers_dir = dir.join("layers");
+        std::fs::create_dir_all(&layers_dir).unwrap();
+        let shard_path = LayerShard::path_for(&dir, 0);
+
+        // 1. Oversized header (> 64 MiB) is rejected immediately without allocating JSON DOM.
+        {
+            let mut file = File::create(&shard_path).unwrap();
+            let oversized = (MAX_HEADER_BYTES as u64) + 1;
+            file.write_all(&oversized.to_le_bytes()).unwrap();
+        }
+        let err = LayerShard::open(&dir, 0, &pack)
+            .err()
+            .expect("oversized header must fail");
+        assert!(format!("{err:#}").contains("exceeds"), "{err:#}");
+
+        // 2. Non-1-byte dtype is rejected.
+        let experts = pack.pack_experts();
+        let build_header = |dtype: &str, overlap_second: bool| -> (Vec<u8>, u64) {
+            let mut map = serde_json::Map::new();
+            let mut offset = 0u64;
+            for (i, tensor) in CB3_TENSORS.iter().enumerate() {
+                let (rows, bpr) = tensor.shape();
+                let span = (experts as u64) * tensor.bytes_per_expert();
+                let begin = if overlap_second && i == 1 {
+                    offset.saturating_sub(16)
+                } else {
+                    offset
+                };
+                let end = begin + span;
+                map.insert(
+                    tensor.name().to_string(),
+                    serde_json::json!({
+                        "dtype": dtype,
+                        "shape": [experts as u64, rows as u64, bpr as u64],
+                        "data_offsets": [begin, end]
+                    }),
+                );
+                offset = offset.max(end);
+            }
+            (serde_json::to_vec(&map).unwrap(), offset)
+        };
+
+        {
+            let (hdr, _) = build_header("F32", false);
+            let mut file = File::create(&shard_path).unwrap();
+            file.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(&hdr).unwrap();
+        }
+        let err = LayerShard::open(&dir, 0, &pack)
+            .err()
+            .expect("F32 dtype must fail");
+        assert!(format!("{err:#}").contains("unexpected dtype"), "{err:#}");
+
+        // 3. Overlapping planes are rejected (sparse file uses zero disk blocks on Linux).
+        {
+            let (hdr, total_payload) = build_header("U8", true);
+            let mut file = File::create(&shard_path).unwrap();
+            file.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(&hdr).unwrap();
+            file.set_len(8 + hdr.len() as u64 + total_payload).unwrap();
+        }
+        let err = LayerShard::open(&dir, 0, &pack)
+            .err()
+            .expect("overlapping planes must fail");
+        assert!(format!("{err:#}").contains("overlaps"), "{err:#}");
+
+        // 4. Valid disjoint sparse shard opens, accepts count == experts, and rejects
+        // count == experts + 1 even though end <= map.len() (would cross into plane 1).
+        {
+            let (hdr, total_payload) = build_header("U8", false);
+            let mut file = File::create(&shard_path).unwrap();
+            file.write_all(&(hdr.len() as u64).to_le_bytes()).unwrap();
+            file.write_all(&hdr).unwrap();
+            file.set_len(8 + hdr.len() as u64 + total_payload).unwrap();
+        }
+        let shard = LayerShard::open(&dir, 0, &pack).expect("valid sparse shard opens");
+        assert_eq!(
+            shard.plane_span(CB3_TENSORS[0], experts).unwrap().len(),
+            experts * CB3_TENSORS[0].bytes_per_expert() as usize
+        );
+        let err = shard
+            .plane_span(CB3_TENSORS[0], experts + 1)
+            .expect_err("cross-plane over-read must be rejected");
+        assert!(format!("{err:#}").contains("past end of plane"), "{err:#}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

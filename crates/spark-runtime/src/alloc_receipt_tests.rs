@@ -232,3 +232,65 @@ fn pinned_host_bytes_count_toward_net() {
     assert_eq!(receipt.net_bytes(), mib(3));
     assert_eq!(receipt.requested_bytes, 0);
 }
+
+#[test]
+fn out_of_order_guard_drop_does_not_steal_unrelated_active_frame() {
+    static COUNTERS: AllocCounters = AllocCounters::new();
+    let gpu = MockGpuBackend::with_alloc_counters(&COUNTERS);
+    let source = Source::new(&COUNTERS, fake_mem);
+
+    let g1 = begin_phase(source, "p1");
+    let p_stale = pass("stale-pass");
+    let g2 = begin_phase(source, "p2");
+
+    // Closing outer `g1` early unwinds `g2`'s frame.
+    let r1 = g1.finish();
+    assert_eq!(r1.phase, "p1");
+
+    // Open a brand new unrelated phase `p3`.
+    let g3 = begin_phase(source, "p3");
+    gpu.alloc(MIB as usize).unwrap();
+
+    // Dropping stale `g2` and stale `p_stale` must NOT steal `p3` or mutate `p3`'s passes.
+    drop(g2);
+    drop(p_stale);
+
+    let r3 = g3.finish();
+    assert_eq!(r3.phase, "p3");
+    assert_eq!(r3.total.requested_bytes, MIB);
+    assert!(r3.passes.is_empty());
+    FRAMES.with(|frames| assert!(frames.borrow().is_empty()));
+}
+
+#[test]
+fn receipt_arithmetic_saturates_without_overflow_panic() {
+    let huge = Receipt {
+        requested_bytes: u64::MAX,
+        allocs: u64::MAX,
+        freed_bytes: 0,
+        frees: 0,
+        small_allocs: u64::MAX,
+        rounded_net_bytes: i64::MAX,
+        pinned_net_bytes: i64::MAX,
+        mem_available_delta_bytes: Some(i64::MIN),
+    };
+    assert_eq!(huge.net_bytes(), i64::MAX);
+    assert_eq!(huge.unattributed_bytes(), Some(i64::MIN));
+
+    let mut acc = huge;
+    acc.accumulate(&huge);
+    assert_eq!(acc.requested_bytes, u64::MAX);
+    assert_eq!(acc.rounded_net_bytes, i64::MAX);
+    assert_eq!(acc.mem_available_delta_bytes, Some(i64::MIN));
+
+    let neg = Receipt {
+        rounded_net_bytes: i64::MIN,
+        pinned_net_bytes: i64::MIN,
+        mem_available_delta_bytes: Some(i64::MAX),
+        ..Receipt::default()
+    };
+    let diff = huge.minus(&neg);
+    assert_eq!(diff.rounded_net_bytes, i64::MAX);
+    assert_eq!(diff.pinned_net_bytes, i64::MAX);
+    assert_eq!(diff.mem_available_delta_bytes, Some(i64::MIN));
+}

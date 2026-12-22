@@ -47,7 +47,8 @@ namespace tq_plus {
 #define INNERQ_MAX_CHANNELS 128
 
 // Device state — driven by host-side calibration controller.
-// Defined in tq_plus_innerq.cu (one TU only).
+// Defined in tq_plus_innerq.cu (one TU only, which defines TQ_PLUS_INNERQ_IMPL).
+#ifndef TQ_PLUS_INNERQ_IMPL
 extern __device__ float d_innerq_scale[INNERQ_MAX_CHANNELS];
 extern __device__ float d_innerq_scale_inv[INNERQ_MAX_CHANNELS];
 extern __device__ float d_innerq_sq_accum[INNERQ_MAX_CHANNELS];
@@ -91,5 +92,6 @@ __device__ __forceinline__ void accumulate_innerq_calibration_128(float vals[4],
         atomicAdd(&d_innerq_count, 1);
     }
 }
+#endif
 
 }  // namespace tq_plus

@@ -248,8 +248,12 @@ pub struct RankPlacement {
     pub pp_end: usize,
 }
 
+/// Maximum supported global rank count in a single [`ClusterTopologyPlan`].
+pub const MAX_CLUSTER_WORLD_SIZE: usize = 65_536;
+
 /// Validated multi-GPU TP/EP/PP cluster topology plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawClusterTopologyPlan")]
 pub struct ClusterTopologyPlan {
     spec: ClusterTopologySpec,
     world_size: usize,
@@ -258,6 +262,37 @@ pub struct ClusterTopologyPlan {
     layers_per_pp_rank: usize,
     kv_bandwidth_floor_bytes_per_sec: u64,
     placements: Vec<RankPlacement>,
+}
+
+#[derive(Deserialize)]
+struct RawClusterTopologyPlan {
+    spec: ClusterTopologySpec,
+    world_size: usize,
+    kv_heads_per_tp_rank: usize,
+    experts_per_ep_rank: usize,
+    layers_per_pp_rank: usize,
+    kv_bandwidth_floor_bytes_per_sec: u64,
+    placements: Vec<RankPlacement>,
+}
+
+impl TryFrom<RawClusterTopologyPlan> for ClusterTopologyPlan {
+    type Error = String;
+
+    fn try_from(raw: RawClusterTopologyPlan) -> Result<Self, Self::Error> {
+        let canonical = Self::try_new(raw.spec).map_err(|e| e.to_string())?;
+        if raw.world_size != canonical.world_size
+            || raw.kv_heads_per_tp_rank != canonical.kv_heads_per_tp_rank
+            || raw.experts_per_ep_rank != canonical.experts_per_ep_rank
+            || raw.layers_per_pp_rank != canonical.layers_per_pp_rank
+            || raw.kv_bandwidth_floor_bytes_per_sec != canonical.kv_bandwidth_floor_bytes_per_sec
+            || raw.placements != canonical.placements
+        {
+            return Err(
+                "deserialized ClusterTopologyPlan derived fields do not match spec".to_string(),
+            );
+        }
+        Ok(canonical)
+    }
 }
 
 impl ClusterTopologyPlan {
@@ -333,13 +368,27 @@ impl ClusterTopologyPlan {
                     ep_size: spec.ep_size,
                     pp_size: spec.pp_size,
                 })?;
+        if world_size > MAX_CLUSTER_WORLD_SIZE {
+            return Err(ClusterPlanError::WorldSizeOverflow {
+                tp_size: spec.tp_size,
+                ep_size: spec.ep_size,
+                pp_size: spec.pp_size,
+            });
+        }
 
         let kv_heads_per_tp_rank = spec.num_kv_heads / spec.tp_size;
         let experts_per_ep_rank = spec.num_experts / spec.ep_size;
         let layers_per_pp_rank = spec.num_layers / spec.pp_size;
         let kv_bandwidth_floor_bytes_per_sec = spec.interconnect.kv_bandwidth_floor_bytes_per_sec();
 
-        let mut placements = Vec::with_capacity(world_size);
+        let mut placements = Vec::new();
+        placements.try_reserve_exact(world_size).map_err(|_| {
+            ClusterPlanError::WorldSizeOverflow {
+                tp_size: spec.tp_size,
+                ep_size: spec.ep_size,
+                pp_size: spec.pp_size,
+            }
+        })?;
         for global_rank in 0..world_size {
             let tp_rank = global_rank % spec.tp_size;
             let ep_rank = (global_rank / spec.tp_size) % spec.ep_size;
@@ -491,9 +540,72 @@ impl KvHandoffTicket {
 
 /// Validated Disaggregated Prefill-Decode KV handoff plan.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawKvHandoffPlan")]
 pub struct KvHandoffPlan {
     ticket: KvHandoffTicket,
     effective_bandwidth_bytes_per_sec: u64,
+}
+
+#[derive(Deserialize)]
+struct RawKvHandoffPlan {
+    ticket: KvHandoffTicket,
+    effective_bandwidth_bytes_per_sec: u64,
+}
+
+impl TryFrom<RawKvHandoffPlan> for KvHandoffPlan {
+    type Error = String;
+
+    fn try_from(raw: RawKvHandoffPlan) -> Result<Self, Self::Error> {
+        if raw.effective_bandwidth_bytes_per_sec == 0 {
+            return Err("effective_bandwidth_bytes_per_sec must be >= 1".to_string());
+        }
+        if raw.ticket.kv_block_ids.is_empty() {
+            return Err(ClusterPlanError::EmptyKvBlockList.to_string());
+        }
+        if raw.ticket.kv_bytes_per_block == 0
+            || !raw
+                .ticket
+                .kv_bytes_per_block
+                .is_multiple_of(KV_HANDOFF_ALIGNMENT_BYTES)
+        {
+            return Err(ClusterPlanError::MisalignedKvBlockSize {
+                kv_bytes_per_block: raw.ticket.kv_bytes_per_block,
+                required_alignment: KV_HANDOFF_ALIGNMENT_BYTES,
+            }
+            .to_string());
+        }
+        let expected_total = u64::try_from(raw.ticket.kv_block_ids.len())
+            .ok()
+            .and_then(|n| {
+                u64::try_from(raw.ticket.kv_bytes_per_block)
+                    .ok()
+                    .and_then(|b| n.checked_mul(b))
+            })
+            .ok_or_else(|| {
+                ClusterPlanError::TransferBytesOverflow {
+                    num_blocks: raw.ticket.kv_block_ids.len(),
+                    kv_bytes_per_block: raw.ticket.kv_bytes_per_block,
+                }
+                .to_string()
+            })?;
+        if raw.ticket.total_transfer_bytes != expected_total {
+            return Err("deserialized KvHandoffPlan total_transfer_bytes mismatch".to_string());
+        }
+        let expected_us_u128 = u128::from(expected_total)
+            .saturating_mul(1_000_000)
+            .div_ceil(u128::from(raw.effective_bandwidth_bytes_per_sec));
+        let expected_us = u64::try_from(expected_us_u128).unwrap_or(u64::MAX);
+        if raw.ticket.estimated_transfer_us != expected_us {
+            return Err("deserialized KvHandoffPlan estimated_transfer_us mismatch".to_string());
+        }
+        if !raw.ticket.verify_checksum() {
+            return Err("deserialized KvHandoffPlan checksum verification failed".to_string());
+        }
+        Ok(Self {
+            ticket: raw.ticket,
+            effective_bandwidth_bytes_per_sec: raw.effective_bandwidth_bytes_per_sec,
+        })
+    }
 }
 
 impl KvHandoffPlan {
@@ -587,6 +699,11 @@ impl KvHandoffPlan {
         let effective_bandwidth_bytes_per_sec = prefill_plan
             .kv_bandwidth_floor_bytes_per_sec()
             .min(decode_plan.kv_bandwidth_floor_bytes_per_sec());
+        if effective_bandwidth_bytes_per_sec == 0 {
+            return Err(ClusterPlanError::ZeroDimension {
+                name: "kv_bandwidth_floor_bytes_per_sec",
+            });
+        }
 
         let estimated_transfer_us_u128 = u128::from(total_transfer_bytes)
             .saturating_mul(1_000_000)
@@ -1086,5 +1203,72 @@ mod tests {
                 world_size: 2,
             })
         );
+    }
+
+    #[test]
+    fn huge_world_size_returns_err_and_deserialize_enforces_invariants() {
+        // Witness (a): world_size = 1 << 60 previously panicked in Vec::with_capacity.
+        let huge = ClusterTopologySpec {
+            tp_size: 1usize << 60,
+            ep_size: 1,
+            pp_size: 1,
+            num_layers: 1,
+            num_experts: 0,
+            num_kv_heads: 1usize << 60,
+            interconnect: InterconnectKind::NvLinkP2p,
+            role: NodeRole::Unified,
+        };
+        assert_eq!(
+            ClusterTopologyPlan::try_new(huge),
+            Err(ClusterPlanError::WorldSizeOverflow {
+                tp_size: 1usize << 60,
+                ep_size: 1,
+                pp_size: 1,
+            })
+        );
+
+        // Witness (b): deserializing tampered JSON with kv_bandwidth_floor_bytes_per_sec = 0
+        // must fail closed instead of constructing an invalid plan that panics in div_ceil(0).
+        let valid_prefill = ClusterTopologyPlan::try_new(ClusterTopologySpec {
+            tp_size: 1,
+            ep_size: 1,
+            pp_size: 1,
+            num_layers: 32,
+            num_experts: 0,
+            num_kv_heads: 8,
+            interconnect: InterconnectKind::RoceRdma,
+            role: NodeRole::Prefill { pool_id: 1 },
+        })
+        .unwrap();
+        let valid_json = serde_json::to_string(&valid_prefill).unwrap();
+        let roundtrip: ClusterTopologyPlan = serde_json::from_str(&valid_json).unwrap();
+        assert_eq!(roundtrip, valid_prefill);
+
+        let mut tampered_val: serde_json::Value = serde_json::from_str(&valid_json).unwrap();
+        tampered_val["kv_bandwidth_floor_bytes_per_sec"] = serde_json::json!(0);
+        let tampered_res: Result<ClusterTopologyPlan, _> = serde_json::from_value(tampered_val);
+        assert!(tampered_res.is_err());
+
+        // Same for KvHandoffPlan: round-trip succeeds, tampered bandwidth=0 or checksum fails.
+        let valid_decode = ClusterTopologyPlan::try_new(ClusterTopologySpec {
+            tp_size: 1,
+            ep_size: 1,
+            pp_size: 1,
+            num_layers: 32,
+            num_experts: 0,
+            num_kv_heads: 8,
+            interconnect: InterconnectKind::RoceRdma,
+            role: NodeRole::Decode { pool_id: 2 },
+        })
+        .unwrap();
+        let handoff =
+            KvHandoffPlan::try_build(&valid_prefill, &valid_decode, 7, 0, 0, vec![1], 256).unwrap();
+        let handoff_json = serde_json::to_string(&handoff).unwrap();
+        let handoff_rt: KvHandoffPlan = serde_json::from_str(&handoff_json).unwrap();
+        assert_eq!(handoff_rt, handoff);
+
+        let mut tampered_handoff: serde_json::Value = serde_json::from_str(&handoff_json).unwrap();
+        tampered_handoff["effective_bandwidth_bytes_per_sec"] = serde_json::json!(0);
+        assert!(serde_json::from_value::<KvHandoffPlan>(tampered_handoff).is_err());
     }
 }

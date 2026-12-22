@@ -49,6 +49,15 @@ impl TransformerModel {
     ) -> Result<DevicePtr> {
         crate::model::verify_failure::check()?;
         let n = tokens.len();
+        anyhow::ensure!(n > 0, "prefill requires at least one token");
+        anyhow::ensure!(
+            seq.seq_len
+                .checked_add(n)
+                .is_some_and(|end| end <= self.max_seq_len),
+            "prefill length {n} + existing seq_len {} exceeds max_seq_len {}",
+            seq.seq_len,
+            self.max_seq_len,
+        );
         self.validate_vision_prompt(tokens, 0, n)?;
         let (block_size, high_speed_swap) = {
             let kv_cache = self.kv_cache.lock();
@@ -519,13 +528,20 @@ impl TransformerModel {
             };
 
             let pinned_slice = stg.buffer.pinned_slice_range(0, total_bytes)?;
+            let mut pinned_h2d_guard =
+                super::prefill_b::PinnedH2dCompletionGuard::new(self.gpu.as_ref(), stream);
+            pinned_h2d_guard.armed = true;
             // SAFETY: `pinned_slice` points into page-locked `stg.buffer` (model
             // lifetime), `[meta_offset..scratch_end)` fits in `buffers.scratch()`,
-            // and `stg` is protected by `self.pinned_staging` mutex.
+            // `stg` is protected by `self.pinned_staging` mutex, and
+            // `pinned_h2d_guard` + `synchronize(stream)` drain DMA before `stg`
+            // is unlocked for reuse.
             unsafe {
                 self.gpu
                     .copy_h2d_pinned_async(pinned_slice, meta_base, stream)?;
             }
+            self.gpu.synchronize(stream)?;
+            pinned_h2d_guard.armed = false;
             devs
         };
 

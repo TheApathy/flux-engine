@@ -28,7 +28,12 @@ impl PosixBackend {
     }
 }
 
-fn pread_exact_retry(fd: libc::c_int, buf: *mut u8, bytes: usize, off: i64) -> Result<()> {
+pub(crate) fn pread_exact_retry(
+    fd: libc::c_int,
+    buf: *mut u8,
+    bytes: usize,
+    off: i64,
+) -> Result<()> {
     let mut filled = 0usize;
     while filled < bytes {
         let cur_off = off
@@ -58,7 +63,12 @@ fn pread_exact_retry(fd: libc::c_int, buf: *mut u8, bytes: usize, off: i64) -> R
     Ok(())
 }
 
-fn pwrite_exact_retry(fd: libc::c_int, buf: *const u8, bytes: usize, off: i64) -> Result<()> {
+pub(super) fn pwrite_exact_retry(
+    fd: libc::c_int,
+    buf: *const u8,
+    bytes: usize,
+    off: i64,
+) -> Result<()> {
     let mut written = 0usize;
     while written < bytes {
         let cur_off = off
@@ -177,13 +187,13 @@ mod tests {
         let dev = crate::cuda_min::DeviceBuffer::new(bytes).unwrap();
         let req = ReadRequest {
             group: key,
-            dst_dev_ptr: dev.ptr,
+            dst_dev_ptr: dev.ptr(),
         };
         // Construct a stream from the (already-existing) ctx to satisfy the
         // backend signature.
-        backend.read(&[req], _ctx.stream).unwrap();
+        backend.read(&[req], _ctx.stream()).unwrap();
         let mut host_back = vec![0_u8; bytes];
-        crate::cuda_min::copy_d_to_h(&mut host_back, dev.ptr, _ctx.stream).unwrap();
+        crate::cuda_min::copy_d_to_h(&mut host_back, dev.ptr(), _ctx.stream()).unwrap();
         assert_eq!(host_back, pat);
         std::fs::remove_dir_all(&dir).ok();
     }

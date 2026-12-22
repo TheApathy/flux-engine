@@ -64,8 +64,13 @@ pub(crate) fn parse_qwen_rope_parameters(
     };
 
     validate_qwen38_yarn(config, top_model_type)?;
+    let mrope_sum = config
+        .mrope_section
+        .iter()
+        .try_fold(0usize, |acc, &v| acc.checked_add(v))
+        .context("Qwen mrope_section sum overflow")?;
     let is_moe = matches!(top_model_type, "qwen3_5_moe" | "qwen3_vl_moe");
-    if is_moe && config.mrope_interleaved && config.mrope_section.iter().sum::<usize>() > 0 {
+    if is_moe && config.mrope_interleaved && mrope_sum > 0 {
         config.model_type = "qwen3_6_moe".to_string();
     }
     Ok(())
@@ -86,9 +91,10 @@ fn reject_conflict(text: &serde_json::Value, key: &str, nested: f64) -> Result<(
 
 fn parse_yarn(config: &mut ModelConfig, rope: &serde_json::Value) -> Result<()> {
     let factor = required_f64(rope, "factor")?;
+    let factor_f32 = factor as f32;
     ensure!(
-        factor.is_finite() && factor > 1.0 && factor <= f32::MAX as f64,
-        "Qwen YaRN factor must be finite, representable, and > 1"
+        factor.is_finite() && factor_f32.is_finite() && factor_f32 > 1.0,
+        "Qwen YaRN factor must be finite, representable in f32, and > 1"
     );
     let original = rope
         .get("original_max_position_embeddings")
@@ -98,14 +104,16 @@ fn parse_yarn(config: &mut ModelConfig, rope: &serde_json::Value) -> Result<()> 
     ensure!(original > 0, "Qwen YaRN origin must be positive");
     let beta_fast = optional_f64(rope, "beta_fast", 32.0)?;
     let beta_slow = optional_f64(rope, "beta_slow", 1.0)?;
+    let beta_fast_f32 = beta_fast as f32;
+    let beta_slow_f32 = beta_slow as f32;
     ensure!(
         beta_fast.is_finite()
             && beta_slow.is_finite()
-            && beta_fast <= f32::MAX as f64
-            && beta_slow <= f32::MAX as f64
-            && beta_fast > beta_slow
-            && beta_slow > 0.0,
-        "Qwen YaRN requires finite representable beta_fast > beta_slow > 0"
+            && beta_fast_f32.is_finite()
+            && beta_slow_f32.is_finite()
+            && beta_fast_f32 > beta_slow_f32
+            && beta_slow_f32 > 0.0,
+        "Qwen YaRN requires finite f32-representable beta_fast > beta_slow > 0"
     );
     let derived_attention = 1.0 + 0.1 * factor.ln();
     if rope.get("attention_factor").is_some() {
@@ -115,9 +123,9 @@ fn parse_yarn(config: &mut ModelConfig, rope: &serde_json::Value) -> Result<()> 
             "custom Qwen YaRN attention_factor is not supported"
         );
     }
-    config.yarn_factor = factor as f32;
-    config.yarn_beta_fast = beta_fast as f32;
-    config.yarn_beta_slow = beta_slow as f32;
+    config.yarn_factor = factor_f32;
+    config.yarn_beta_fast = beta_fast_f32;
+    config.yarn_beta_slow = beta_slow_f32;
     config.yarn_original_max_position_embeddings = original;
     Ok(())
 }
@@ -183,4 +191,44 @@ fn parse_usize(value: &serde_json::Value, label: &str) -> Result<usize> {
         .as_u64()
         .with_context(|| format!("{label} must be u64"))?;
     usize::try_from(value).with_context(|| format!("{label} is too large"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_mrope_section_sum_overflow_and_f32_rounding_edge() {
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        let overflow_rope = serde_json::json!({
+            "rope_parameters": {
+                "rope_type": "default",
+                "mrope_interleaved": true,
+                "mrope_section": [1, u64::MAX, 0]
+            }
+        });
+        assert!(parse_qwen_rope_parameters(&mut cfg, &overflow_rope, "qwen3_5_moe").is_err());
+
+        // 1.00000001_f64 rounds to 1.0_f32 and must be rejected post-cast.
+        let rounded_factor = serde_json::json!({
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "factor": 1.00000001_f64,
+                "original_max_position_embeddings": 4096
+            }
+        });
+        assert!(parse_qwen_rope_parameters(&mut cfg, &rounded_factor, "qwen3_5_moe").is_err());
+
+        // beta_fast and beta_slow collapsing to the same f32 must be rejected.
+        let rounded_beta = serde_json::json!({
+            "rope_parameters": {
+                "rope_type": "yarn",
+                "factor": 2.0,
+                "original_max_position_embeddings": 4096,
+                "beta_slow": 1.0,
+                "beta_fast": 1.00000001_f64
+            }
+        });
+        assert!(parse_qwen_rope_parameters(&mut cfg, &rounded_beta, "qwen3_5_moe").is_err());
+    }
 }

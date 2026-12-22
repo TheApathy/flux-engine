@@ -32,7 +32,7 @@ impl MaskGenerator<'_> {
                 if edge.target as usize != fsm.start() || !edge.is_char_range() {
                     continue;
                 }
-                for c in edge.min..=edge.max {
+                for c in i32::from(edge.min)..=edge.max {
                     mask[c as usize] = true;
                 }
             }
@@ -49,7 +49,7 @@ impl MaskGenerator<'_> {
             // Case A: a self-loop char edge.
             if edge.target == elem {
                 applicable = true;
-                for c in edge.min..=edge.max {
+                for c in i32::from(edge.min)..=edge.max {
                     mask[c as usize] = true;
                 }
                 continue;
@@ -60,11 +60,11 @@ impl MaskGenerator<'_> {
                 for next in fsm.fsm().edges(edge.target as usize) {
                     let recurses = (next.is_rule_ref() && next.ref_rule_id() == self.init_rule_id)
                         || (next.is_repeat_ref()
-                            && fsm.fsm().repeat_edge_info(next.aux_index()).rule_id as i32
+                            && fsm.fsm().repeat_edge_info(next.aux_index()).rule_id
                                 == self.init_rule_id);
                     if recurses {
                         applicable = true;
-                        for c in edge.min..=edge.max {
+                        for c in i32::from(edge.min)..=edge.max {
                             mask[c as usize] = true;
                         }
                         break;

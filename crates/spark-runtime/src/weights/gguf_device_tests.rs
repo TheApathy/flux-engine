@@ -14,9 +14,9 @@ use crate::gguf_device_test_sha256 as test_source_sha256;
 
 static NEXT_FILE: AtomicU64 = AtomicU64::new(0);
 const DEVICE_SOURCE: &str = include_str!("gguf/device.rs");
-// Re-pinned after Stage 3B truth-audit doc/safety comment updates to `gguf/device.rs`.
+// Re-pinned after P0-03 MMQ tail-slack zeroing fix in `gguf/device.rs`.
 const DEVICE_SOURCE_SHA256: &str =
-    "cae4f9997a8a9494793ed069fe9d055c56218502e8600654bfdb74fec3544dae";
+    "4067fb4807761f68e871f68167d41ae26510025286a455128ea610555a4f2a9e";
 const SHA256_SOURCE: &str = include_str!("gguf/sha256.rs");
 const SHA256_SOURCE_SHA256: &str =
     "bca28dccb9f28c30455190a9b9582ba0fb3b86430f9a3b76f193fb3db57c058a";
@@ -444,4 +444,185 @@ fn preflight_and_mid_load_failures_leave_no_allocations() {
     let mut invalid_second_range = fixture(9);
     assert!(load_glm53_iq3_store(&mut invalid_second_range, &gpu, 0).is_err());
     assert_eq!(gpu.alloc_count(), 0);
+}
+
+struct PoisonAllocGpu {
+    inner: MockGpuBackend,
+    fail_memset: bool,
+}
+
+impl PoisonAllocGpu {
+    fn new(fail_memset: bool) -> Self {
+        Self {
+            inner: MockGpuBackend::new(),
+            fail_memset,
+        }
+    }
+}
+
+impl GpuBackend for PoisonAllocGpu {
+    fn alloc(&self, bytes: usize) -> anyhow::Result<DevicePtr> {
+        let ptr = self.inner.alloc(bytes)?;
+        // Simulate ATLAS_ALLOC_POISON=ff (FP16 NaN 0xFFFF) on freshly allocated VRAM.
+        self.inner.memset(ptr, 0xFF, bytes)?;
+        Ok(ptr)
+    }
+
+    fn alloc_managed(&self, bytes: usize) -> anyhow::Result<DevicePtr> {
+        self.alloc(bytes)
+    }
+
+    fn free(&self, ptr: DevicePtr) -> anyhow::Result<()> {
+        self.inner.free(ptr)
+    }
+
+    fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> anyhow::Result<()> {
+        self.inner.copy_h2d(src, dst)
+    }
+
+    fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> anyhow::Result<()> {
+        self.inner.copy_d2h(src, dst)
+    }
+
+    fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> anyhow::Result<()> {
+        self.inner.copy_d2d(src, dst, bytes)
+    }
+
+    fn launch(
+        &self,
+        func: KernelHandle,
+        grid: [u32; 3],
+        block: [u32; 3],
+        shared_mem: u32,
+        stream: u64,
+        params: &mut [*mut std::ffi::c_void],
+    ) -> anyhow::Result<()> {
+        self.inner
+            .launch(func, grid, block, shared_mem, stream, params)
+    }
+
+    fn synchronize(&self, stream: u64) -> anyhow::Result<()> {
+        self.inner.synchronize(stream)
+    }
+
+    fn default_stream(&self) -> u64 {
+        self.inner.default_stream()
+    }
+
+    fn kernel(&self, module: &str, func_name: &str) -> anyhow::Result<KernelHandle> {
+        self.inner.kernel(module, func_name)
+    }
+
+    fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> anyhow::Result<()> {
+        if self.fail_memset {
+            anyhow::bail!("injected tail-slack memset failure");
+        }
+        self.inner.memset(ptr, value, bytes)
+    }
+
+    fn memset_async(
+        &self,
+        ptr: DevicePtr,
+        value: u8,
+        bytes: usize,
+        stream: u64,
+    ) -> anyhow::Result<()> {
+        self.inner.memset_async(ptr, value, bytes, stream)
+    }
+
+    fn total_memory(&self) -> anyhow::Result<usize> {
+        self.inner.total_memory()
+    }
+
+    fn free_memory(&self) -> anyhow::Result<usize> {
+        self.inner.free_memory()
+    }
+}
+
+fn short_k_q8_0_fixture() -> Glm53GgufFiles {
+    // [128, 4] Q8_0: K=128 < MMQ_ITER_K=256 => 4 rows * 4 blocks * 34 B = 544 B payload,
+    // plus 4 slack Q8_0 blocks * 34 B = 136 B MMQ tail slack (matching GLM-5.3 KDA tensors).
+    let byte_len = 544u64;
+    let payload: Vec<u8> = (0..byte_len as usize)
+        .map(|i| ((i * 7 + 3) % 251) as u8)
+        .collect();
+    let path = std::env::temp_dir().join(format!(
+        "atlas-glm53-mmq-slack-{}-{}",
+        std::process::id(),
+        NEXT_FILE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    file.write_all(&[0xaa; 16]).unwrap();
+    file.write_all(&payload).unwrap();
+    file.flush().unwrap();
+    let identity = FileIdentity::capture(&file).unwrap();
+    let name = "blk.0.ssm_f_b.weight";
+    Glm53GgufFiles::new_with_profile(
+        Glm53QuantProfile::UdQ2KXl,
+        vec![OpenShard {
+            split_no: 0,
+            data_offset: 16,
+            file,
+            identity,
+        }],
+        GgufDirectory {
+            architecture: "glm5next".into(),
+            split_count: 1,
+            tensors: BTreeMap::from([(
+                name.into(),
+                LocatedTensor {
+                    shard_no: 0,
+                    info: GgufTensorInfo {
+                        name: name.into(),
+                        dimensions: vec![128, 4],
+                        ggml_type: GgmlType::Q8_0,
+                        offset: 0,
+                        byte_len,
+                    },
+                },
+            )]),
+        },
+        Glm53GgufSummary {
+            shards: 1,
+            tensors: 1,
+            tensor_bytes: byte_len,
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn mmq_tail_slack_is_explicitly_zeroed_on_short_k_q8_0_tensor() {
+    let gpu = PoisonAllocGpu::new(false);
+    let mut files = short_k_q8_0_fixture();
+    let tensor = load_glm53_tensor(&mut files, "blk.0.ssm_f_b.weight", &gpu).unwrap();
+    assert_eq!(tensor.byte_len, 544);
+    assert_eq!(tensor.alloc_bytes, 544 + 136);
+    let raw = gpu.inner.read_alloc(tensor.ptr).unwrap();
+    assert_eq!(raw.len(), 680);
+    // Payload bytes match file contents, and every MMQ tail-slack byte is zeroed
+    // (never leaving 0xFF poison / FP16 NaN scales for load_tiles_q8_0).
+    let expected_payload: Vec<u8> = (0..544usize).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    assert_eq!(&raw[..544], &expected_payload[..]);
+    assert!(
+        raw[544..].iter().all(|&b| b == 0),
+        "MMQ tail slack must be zero-initialized"
+    );
+    gpu.free(tensor.ptr).unwrap();
+
+    // Failing the tail-slack memset must roll back the freshly allocated buffer.
+    let failing_gpu = PoisonAllocGpu::new(true);
+    let err = load_glm53_tensor(&mut files, "blk.0.ssm_f_b.weight", &failing_gpu).unwrap_err();
+    assert!(
+        err.failure().to_string().contains("tail-slack memset"),
+        "{}",
+        err.failure()
+    );
+    assert_eq!(failing_gpu.inner.alloc_count(), 0);
 }

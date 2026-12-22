@@ -33,8 +33,8 @@ pub const DSPARK16_RANK: usize = 256;
 pub const DSPARK16_GATE_DIM: usize = 64;
 /// Rolling 5-token history length `[t5, t4, t3, t2, t1]` for order-3..6 hashing.
 pub const DSPARK16_HIST_LEN: usize = 5;
-/// Rotating pinned host slots for zero-sync async H2D history uploads.
-const DSPARK16_HIST_RING_SLOTS: usize = 4;
+/// Rotating pinned host slots for zero-sync async H2D history uploads (`>= 8` for multi-pass DeepLoop).
+const DSPARK16_HIST_RING_SLOTS: usize = 16;
 /// CTA tile width used by `dspark16_dp4a_score_topk_batched`.
 const DSPARK16_DP4A_BLOCK: usize = 256;
 /// Per-CTA top-K shortlist emitted by `dspark16_dp4a_score_topk_batched`.

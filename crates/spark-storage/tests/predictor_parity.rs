@@ -76,10 +76,10 @@ fn q_lowrank_project_parity() {
     let q_host = random_bf16(NUM_Q_HEADS * HEAD_DIM, 1);
     let q_dev = DeviceBuffer::new(q_host.len() * 2).unwrap();
     let q_proj_dev = DeviceBuffer::new(NUM_Q_HEADS * R * 2).unwrap();
-    copy_h_to_d(q_dev.ptr, &q_host, ctx.stream).unwrap();
-    pred.project_q(&ctx, q_dev.ptr, q_proj_dev.ptr).unwrap();
+    copy_h_to_d(q_dev.ptr(), &q_host, ctx.stream()).unwrap();
+    pred.project_q(&ctx, q_dev.ptr(), q_proj_dev.ptr()).unwrap();
     let mut q_proj_gpu = vec![bf16::from_f32(0.0); NUM_Q_HEADS * R];
-    copy_d_to_h(&mut q_proj_gpu, q_proj_dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut q_proj_gpu, q_proj_dev.ptr(), ctx.stream()).unwrap();
     let q_proj_ref = project_q_ref(&q_host, &p_host, NUM_Q_HEADS, HEAD_DIM, R);
     let diff = max_abs_bf16(&q_proj_gpu, &q_proj_ref);
     assert!(diff < 5e-2, "q_lowrank max abs diff = {diff}");
@@ -93,8 +93,8 @@ fn kv_lowrank_project_parity() {
     let p_host = build_projection(PredictorShape::new(HEAD_DIM, R), 0xCAFE_F00D);
     let k_block = random_bf16(BLOCK_SIZE * NUM_KV_HEADS * HEAD_DIM, 7);
     let k_dev = DeviceBuffer::new(k_block.len() * 2).unwrap();
-    copy_h_to_d(k_dev.ptr, &k_block, ctx.stream).unwrap();
-    pred.project_kv_block(&ctx, /*layer=*/ 1, /*block_id=*/ 3, k_dev.ptr)
+    copy_h_to_d(k_dev.ptr(), &k_block, ctx.stream()).unwrap();
+    pred.project_kv_block(&ctx, /*layer=*/ 1, /*block_id=*/ 3, k_dev.ptr())
         .unwrap();
     let k_lr_gpu = read_k_lr_slot(&ctx, &pred, 1, 3).unwrap();
     let k_lr_ref = project_kv_block_ref(&k_block, &p_host, BLOCK_SIZE, NUM_KV_HEADS, HEAD_DIM, R);
@@ -115,16 +115,22 @@ fn predictor_score_parity() {
     let scores_dev = DeviceBuffer::new(n_active * 4).unwrap();
     copy_h_to_d_group(
         &[
-            HostToDeviceCopy::new(q_proj_dev.ptr, &q_proj),
-            HostToDeviceCopy::new(k_lr_dev.ptr, &k_lr_seq),
+            HostToDeviceCopy::new(q_proj_dev.ptr(), &q_proj),
+            HostToDeviceCopy::new(k_lr_dev.ptr(), &k_lr_seq),
         ],
-        ctx.stream,
+        ctx.stream(),
     )
     .unwrap();
-    pred.score_blocks(&ctx, q_proj_dev.ptr, k_lr_dev.ptr, scores_dev.ptr, n_active)
-        .unwrap();
+    pred.score_blocks(
+        &ctx,
+        q_proj_dev.ptr(),
+        k_lr_dev.ptr(),
+        scores_dev.ptr(),
+        n_active,
+    )
+    .unwrap();
     let mut scores_gpu = vec![0.0_f32; n_active];
-    copy_d_to_h(&mut scores_gpu, scores_dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut scores_gpu, scores_dev.ptr(), ctx.stream()).unwrap();
     let scores_ref = predictor_score_ref(
         &q_proj,
         &k_lr_seq,

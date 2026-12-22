@@ -1172,15 +1172,36 @@ impl<'a> InFlightRingGuard<'a> {
     }
 
     fn cancel_and_drain(&mut self, operation: &str) {
-        crate::io_wait::cancel_and_drain_or_exit(self.ring, operation);
+        crate::io_wait::cancel_and_drain_or_exit(self.ring, self.in_flight, operation);
         self.in_flight = 0;
+    }
+
+    fn submit_and_wait_bounded(
+        &mut self,
+        want: usize,
+        timeout: Duration,
+        operation: &str,
+    ) -> Result<()> {
+        let res = crate::io_wait::submit_and_wait_bounded(
+            self.ring,
+            want,
+            self.in_flight,
+            timeout,
+            operation,
+        );
+        if res.is_err() {
+            // `submit_and_wait_bounded` already cancelled and drained every
+            // in-flight CQE before returning `Err`.
+            self.in_flight = 0;
+        }
+        res
     }
 }
 
 impl Drop for InFlightRingGuard<'_> {
     fn drop(&mut self) {
         if self.in_flight > 0 {
-            crate::io_wait::cancel_and_drain_or_exit(self.ring, self.operation);
+            crate::io_wait::cancel_and_drain_or_exit(self.ring, self.in_flight, self.operation);
             self.in_flight = 0;
         }
     }
@@ -1949,7 +1970,7 @@ fn drain_ring(
         } else {
             guard.in_flight().min(16)
         };
-        crate::io_wait::submit_and_wait_bounded(guard.ring(), want, remaining, "PLE ring read")?;
+        guard.submit_and_wait_bounded(want, remaining, "PLE ring read")?;
         completions.clear();
         completions.extend(
             guard
@@ -2518,6 +2539,11 @@ impl PleOffloadReader {
         };
 
         let mut ordered = manifest.entries;
+        ensure!(
+            ordered.len() <= u16::MAX as usize,
+            "PLE manifest has {} shards, exceeding RecordCacheKey u16 limit",
+            ordered.len()
+        );
         ordered.sort_by_key(|entry| entry.shard);
         let mut shards = Vec::with_capacity(ordered.len());
         let mut shard_byte_lens = Vec::with_capacity(ordered.len());
@@ -2536,17 +2562,35 @@ impl PleOffloadReader {
                 entry.scale2.is_finite() && entry.scale2 > 0.0,
                 "PLE shard {expected} has invalid scale2"
             );
-            let pages = entry.rows.div_ceil(EXPECTED_RECORDS_PER_PAGE);
             ensure!(
-                entry.bytes == pages * EXPECTED_PAGE_BYTES,
+                entry.rows <= u32::MAX as usize,
+                "PLE shard {expected} rows ({}) exceeds RecordCacheKey u32 limit",
+                entry.rows
+            );
+            let pages = entry.rows.div_ceil(EXPECTED_RECORDS_PER_PAGE);
+            let expected_bytes = pages
+                .checked_mul(EXPECTED_PAGE_BYTES)
+                .with_context(|| format!("PLE shard {expected} byte count overflow"))?;
+            ensure!(
+                entry.bytes == expected_bytes,
                 "PLE shard {expected} byte count mismatch"
             );
-            let path = base.join(entry.file);
+            let rel_path = entry.file.as_path();
+            ensure!(
+                !rel_path.as_os_str().is_empty()
+                    && rel_path
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                "PLE shard {expected} has unsafe file path {:?}",
+                entry.file
+            );
+            let path = base.join(rel_path);
             let file = open_shard(&path, effective_io_mode).with_context(|| {
                 format!("open PLE shard {} ({effective_io_mode:?})", path.display())
             })?;
             ensure!(
-                file.metadata()?.len() as usize == entry.bytes,
+                file.metadata()?.len()
+                    == u64::try_from(entry.bytes).context("PLE shard bytes overflow u64")?,
                 "PLE shard {expected} file size mismatch"
             );
             shard_byte_lens.push(entry.bytes);
@@ -2977,13 +3021,16 @@ impl PleOffloadReader {
             crate::io_wait::submit_and_wait_bounded(
                 ring,
                 unique.len(),
+                unique.len(),
                 remaining,
                 "PLE sparse batch read",
             )?;
             let mut completed = vec![false; unique.len()];
             let mut completed_count = 0usize;
+            let mut popped_count = 0usize;
             let mut first_err: Option<anyhow::Error> = None;
             for entry in ring.completion() {
+                popped_count += 1;
                 let index = entry.user_data() as usize;
                 let res = entry.result();
                 if index >= completed.len() {
@@ -3014,6 +3061,7 @@ impl PleOffloadReader {
             if first_err.is_some() || completed_count < unique.len() {
                 crate::io_wait::cancel_and_drain_or_exit(
                     ring,
+                    unique.len().saturating_sub(popped_count),
                     "PLE sparse batch read error/incomplete",
                 );
                 if let Some(err) = first_err {
@@ -3686,12 +3734,7 @@ impl PleOffloadReader {
                 } else {
                     1
                 };
-                crate::io_wait::submit_and_wait_bounded(
-                    guard.ring(),
-                    want,
-                    remaining,
-                    "PLE streamed read",
-                )?;
+                guard.submit_and_wait_bounded(want, remaining, "PLE streamed read")?;
                 let completions: Vec<(u64, i32)> = guard
                     .ring()
                     .completion()
@@ -4188,12 +4231,7 @@ impl PleOffloadReader {
                     } else {
                         1
                     };
-                    crate::io_wait::submit_and_wait_bounded(
-                        guard.ring(),
-                        want,
-                        remaining,
-                        "PLE planned read",
-                    )?;
+                    guard.submit_and_wait_bounded(want, remaining, "PLE planned read")?;
                     let completions: Vec<(u64, i32)> = guard
                         .ring()
                         .completion()
@@ -6578,5 +6616,80 @@ mod tests {
             assert_eq!(x.record, y.record);
             assert_eq!(x.scale2.to_bits(), y.scale2.to_bits());
         }
+    }
+
+    #[test]
+    fn manifest_rejects_path_traversal_and_page_byte_overflow() {
+        let dir =
+            std::env::temp_dir().join(format!("atlas-ple-manifest-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let write_manifest = |file: &str, rows: u64, bytes: u64| {
+            let manifest_path = dir.join("manifest.json");
+            let manifest = serde_json::json!({
+                "format": EXPECTED_FORMAT,
+                "page_bytes": EXPECTED_PAGE_BYTES,
+                "record_bytes": EXPECTED_RECORD_BYTES,
+                "records_per_page": EXPECTED_RECORDS_PER_PAGE,
+                "packed_bytes": 80,
+                "scale_bytes": 10,
+                "group_size": 16,
+                "entries": [{
+                    "shard": 0,
+                    "file": file,
+                    "rows": rows,
+                    "width": 160,
+                    "scale2": 0.75,
+                    "bytes": bytes,
+                }],
+            });
+            std::fs::write(&manifest_path, manifest.to_string()).expect("write manifest");
+            manifest_path
+        };
+
+        // 1. Relative traversal and absolute paths in entry.file must be rejected.
+        for bad_file in ["../escape.bin", "/etc/passwd", ""] {
+            let manifest_path = write_manifest(bad_file, 1, EXPECTED_PAGE_BYTES as u64);
+            let err = PleOffloadReader::open_inner_with_mmap(
+                &manifest_path,
+                32,
+                0,
+                PleIoMode::PageCache,
+                Duration::from_secs(5),
+                true,
+                PleMmapPolicy::ForceOff,
+            )
+            .err()
+            .expect("traversal manifest entry must fail");
+            assert!(
+                err.to_string().contains("unsafe file path"),
+                "unexpected error for {bad_file:?}: {err:#}"
+            );
+        }
+
+        // 2. Huge rows exceeding u32::MAX or overflowing pages * EXPECTED_PAGE_BYTES must fail.
+        let shard = dir.join("shard0.bin");
+        std::fs::write(&shard, vec![0u8; EXPECTED_PAGE_BYTES]).expect("write 1-page shard");
+        let manifest_path = write_manifest(
+            "shard0.bin",
+            u64::from(u32::MAX) + 1,
+            EXPECTED_PAGE_BYTES as u64,
+        );
+        assert!(
+            PleOffloadReader::open_inner_with_mmap(
+                &manifest_path,
+                32,
+                0,
+                PleIoMode::PageCache,
+                Duration::from_secs(5),
+                true,
+                PleMmapPolicy::ForceOff,
+            )
+            .is_err(),
+            "rows > u32::MAX must be rejected before key truncation or byte overflow"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

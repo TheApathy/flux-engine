@@ -147,7 +147,7 @@ pub fn encode_e4m3(v: f32) -> u8 {
     // Subnormal range: mag < 2^-6 = 0.015625; step = 2^-9.
     const MIN_NORMAL: f32 = 0.015_625; // 2^-6
     if mag < MIN_NORMAL {
-        let mant = (mag * 512.0).round() as u32;
+        let mant = (mag * 512.0).round_ties_even() as u32;
         return if mant >= 8 {
             sign | 0x08 // rounds up to smallest normal (exp=1, mant=0)
         } else {
@@ -298,12 +298,17 @@ pub fn dequantize_add_wire_packet(
     for (idx, acc) in dst.iter_mut().enumerate() {
         let blk = idx / FP8_WIRE_BLOCK_ELEMS;
         let s_off = blk * 4;
-        let scale = f32::from_le_bytes([
+        let raw_scale = f32::from_le_bytes([
             packet[s_off],
             packet[s_off + 1],
             packet[s_off + 2],
             packet[s_off + 3],
         ]);
+        let scale = if raw_scale.is_finite() {
+            raw_scale
+        } else {
+            0.0
+        };
         let q = packet[layout.payload_offset + idx];
         *acc += decode_e4m3(q) * scale;
     }
@@ -543,5 +548,30 @@ mod tests {
             total_wire_bytes: 1,
         };
         assert!(dequantize_add_wire_packet(&mut dst, &packet, bad_blocks).is_err());
+    }
+
+    #[test]
+    fn subnormal_rne_and_nonfinite_wire_scale_scrubbed() {
+        // Subnormal halfway ties must round to nearest even (IEEE RNE):
+        // 0.5 * 2^-9 = 2^-10 -> ties to even 0 (0x00)
+        // 1.5 * 2^-9 = 3 * 2^-10 -> ties to even 2 (0x02)
+        // 2.5 * 2^-9 = 5 * 2^-10 -> ties to even 2 (0x02)
+        assert_eq!(encode_e4m3(2.0_f32.powi(-10)), 0x00);
+        assert_eq!(encode_e4m3(-2.0_f32.powi(-10)), 0x80);
+        assert_eq!(encode_e4m3(3.0 * 2.0_f32.powi(-10)), 0x02);
+        assert_eq!(encode_e4m3(5.0 * 2.0_f32.powi(-10)), 0x02);
+
+        // Non-finite scale in a corrupted wire packet (e.g. +Inf, -Inf, NaN)
+        // must scrub to 0.0 instead of computing 0.0 * Inf == NaN.
+        let layout = Fp8WirePacketLayout::for_bf16_bytes(4).unwrap();
+        for bad_scale in [f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            let mut pkt = vec![0u8; layout.total_wire_bytes];
+            pkt[0..4].copy_from_slice(&bad_scale.to_le_bytes());
+            pkt[layout.payload_offset] = 0x00; // 0.0 * Inf would be NaN without scrubbing
+            pkt[layout.payload_offset + 1] = encode_e4m3(1.0);
+            let mut dst = [1.5f32, -2.5f32];
+            dequantize_add_wire_packet(&mut dst, &pkt, layout).unwrap();
+            assert_eq!(dst, [1.5f32, -2.5f32]);
+        }
     }
 }

@@ -481,3 +481,16 @@ fn test_decode_draft_sparse_defaults_to_decode_draft() {
         "OFF-path: sparse draft default must advance seq_len identically"
     );
 }
+
+#[test]
+fn test_generate_rejects_empty_prompt_without_allocating() {
+    let model = MockModel::new(vec![42]);
+    let params = SamplingParams::greedy(4);
+
+    assert!(generate(&model, &[], &params).is_err());
+    assert!(generate_streaming(&model, &[], &params, |_| {}).is_err());
+    assert!(generate_speculative(&model, &[], &params, 2).is_err());
+    assert_eq!(model.alloc_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(model.free_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(model.speculative_calls.load(Ordering::Relaxed), 0);
+}

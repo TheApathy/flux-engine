@@ -12,7 +12,8 @@ use super::parsers::parse_qwen_rope_parameters;
 use super::{
     LayerType, ModelConfig, default_conv_kernel, default_rms_eps, finalize_config,
     parse_gemma4_params, parse_glm5_next, parse_minimax_m2, parse_mistral_params,
-    parse_muse_glimmer_params, parse_quantization_config, parse_vision_config, validate_config,
+    parse_muse_glimmer_params, parse_quantization_config, parse_vision_config,
+    parse_vision_config_checked, validate_config,
 };
 
 pub fn parse_config(json: &str) -> Result<ModelConfig> {
@@ -76,7 +77,7 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
             } else {
                 "model.language_model".to_string()
             };
-            config.vision = parse_vision_config(&raw);
+            config.vision = parse_vision_config_checked(&raw)?;
             config.norm_topk_prob = true;
 
             if let Some(rope_params) = text_config.get("rope_parameters") {
@@ -121,12 +122,23 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
             config.model_type = top_model_type.to_string();
             // Weight prefix is auto-detected from store keys in main.rs after loading
             // (different quantizers use different prefixes)
-            // eos_token_id from text_config
-            if config.eos_token_id == 0 {
-                config.eos_token_id = text_config
-                    .get("eos_token_id")
-                    .and_then(serde_json::Value::as_u64)
-                    .unwrap_or(0) as u32;
+            // eos_token_id fallback from top-level `raw` when omitted in `text_config`.
+            if config.eos_token_id == 0
+                && let Some(eos_val) = raw.get("eos_token_id").filter(|v| !v.is_null())
+            {
+                let eos_u64 = match eos_val {
+                    serde_json::Value::Number(n) => n
+                        .as_u64()
+                        .context("top-level eos_token_id must be a non-negative integer")?,
+                    serde_json::Value::Array(arr) => {
+                        arr.first().and_then(serde_json::Value::as_u64).unwrap_or(0)
+                    }
+                    other => anyhow::bail!(
+                        "top-level eos_token_id must be integer or array, got {other}"
+                    ),
+                };
+                config.eos_token_id =
+                    u32::try_from(eos_u64).context("top-level eos_token_id exceeds u32::MAX")?;
             }
             // Vocab size can also be at top level
             if config.vocab_size == 0 {
@@ -152,7 +164,7 @@ pub fn parse_config(json: &str) -> Result<ModelConfig> {
             // Parse vision_config for VL models (Qwen3-VL or any checkpoint
             // declaring a top-level `vision_config` block, including Qwen3.6).
             if top_model_type == "qwen3_vl_moe" || raw.get("vision_config").is_some() {
-                config.vision = parse_vision_config(&raw);
+                config.vision = parse_vision_config_checked(&raw)?;
             }
             finalize_config(&mut config, &raw)?;
             Ok(config)
@@ -256,7 +268,9 @@ fn validate_qwen4_exp(config: &ModelConfig) -> Result<()> {
         if config.ngram_size < 2 || config.heads_per_ngram == 0 {
             anyhow::bail!("qwen4_exp PLE requires ngram_size >= 2 and heads_per_ngram > 0");
         }
-        let ngram_heads = (config.ngram_size - 1) * config.heads_per_ngram;
+        let ngram_heads = (config.ngram_size - 1)
+            .checked_mul(config.heads_per_ngram)
+            .context("qwen4_exp n-gram head count overflow")?;
         if config.ple_embed_dim == 0 || !config.ple_embed_dim.is_multiple_of(ngram_heads) {
             anyhow::bail!("qwen4_exp ple_embed_dim must be divisible by the n-gram head count");
         }

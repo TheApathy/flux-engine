@@ -21,15 +21,68 @@ use super::tag_dispatch_fsm::build_tag_dispatch_fsm;
 pub struct GrammarFsmBuilder;
 
 impl GrammarFsmBuilder {
+    /// Build `complete_fsm` + `per_rule_fsms` for `grammar` in place,
+    /// returning `Err` if any rule's FSM cannot be constructed (e.g. a
+    /// `TagDispatch` with prefix-overlapping triggers, stop strings, or
+    /// excludes).
+    pub fn try_apply(grammar: &mut GrammarData) -> Result<(), String> {
+        let num_rules = grammar.num_rules();
+        let mut complete = Fsm::with_states(0);
+        // Each entry: `(start, offset, local_ends)` plus the *sub-FSM's*
+        // node/edge counts captured before splicing — needed so the per-rule
+        // `CompactFsmWithStartEnd` reports the sub-FSM size rather than
+        // the whole `complete_fsm` (upstream commit 58494db, #600).
+        type RuleFsmSlice = (usize, usize, Vec<bool>, usize, usize);
+        let mut per_rule: Vec<Option<RuleFsmSlice>> = Vec::with_capacity(num_rules as usize);
+
+        for i in 0..num_rules {
+            let body_id = grammar.rule(i).body_expr_id;
+            let body = grammar.expr(body_id);
+            let rule_fsm: Option<FsmWithStartEnd> = if body.kind == GrammarExprType::TagDispatch {
+                build_tag_dispatch_fsm(&grammar.tag_dispatch(body_id))
+            } else {
+                debug_assert_eq!(body.kind, GrammarExprType::Choices);
+                build_choices(&body, grammar)
+            };
+            let Some(f) = rule_fsm else {
+                let name = grammar.rule(i).name.clone();
+                return Err(format!(
+                    "failed to build FSM for rule \"{name}\" (e.g. overlapping TagDispatch triggers, stop strings, or excludes)"
+                ));
+            };
+            let node_num = f.num_states();
+            let edge_num = f.fsm().num_edges();
+            let (start, offset, local_ends) = splice_into(&mut complete, &f);
+            per_rule.push(Some((start, offset, local_ends, node_num, edge_num)));
+        }
+
+        let compact_complete = Arc::new(complete.to_compact());
+        let final_per_rule: Vec<Option<CompactFsmWithStartEnd>> = per_rule
+            .into_iter()
+            .map(|opt| {
+                opt.map(|(start, offset, local_ends, node_num, edge_num)| {
+                    CompactFsmWithStartEnd::new_offset_view(
+                        Arc::clone(&compact_complete),
+                        start,
+                        offset,
+                        local_ends,
+                        node_num,
+                        edge_num,
+                    )
+                })
+            })
+            .collect();
+
+        grammar.complete_fsm = compact_complete;
+        grammar.per_rule_fsms = final_per_rule;
+        Ok(())
+    }
+
     /// Build `complete_fsm` + `per_rule_fsms` for `grammar` in place.
     pub fn apply(grammar: &mut GrammarData) {
         let num_rules = grammar.num_rules();
         let mut complete = Fsm::with_states(0);
-        // Each entry: `(start, ends)` plus the *sub-FSM's* node/edge
-        // counts captured before splicing — needed so the per-rule
-        // `CompactFsmWithStartEnd` reports the sub-FSM size rather than
-        // the whole `complete_fsm` (upstream commit 58494db, #600).
-        type RuleFsmSlice = (usize, Vec<bool>, usize, usize);
+        type RuleFsmSlice = (usize, usize, Vec<bool>, usize, usize);
         let mut per_rule: Vec<Option<RuleFsmSlice>> = Vec::with_capacity(num_rules as usize);
 
         for i in 0..num_rules {
@@ -44,8 +97,8 @@ impl GrammarFsmBuilder {
             per_rule.push(rule_fsm.map(|f| {
                 let node_num = f.num_states();
                 let edge_num = f.fsm().num_edges();
-                let (start, ends) = splice_into(&mut complete, &f);
-                (start, ends, node_num, edge_num)
+                let (start, offset, local_ends) = splice_into(&mut complete, &f);
+                (start, offset, local_ends, node_num, edge_num)
             }));
         }
 
@@ -53,11 +106,12 @@ impl GrammarFsmBuilder {
         let final_per_rule: Vec<Option<CompactFsmWithStartEnd>> = per_rule
             .into_iter()
             .map(|opt| {
-                opt.map(|(start, ends, node_num, edge_num)| {
-                    CompactFsmWithStartEnd::new_view(
+                opt.map(|(start, offset, local_ends, node_num, edge_num)| {
+                    CompactFsmWithStartEnd::new_offset_view(
                         Arc::clone(&compact_complete),
                         start,
-                        ends,
+                        offset,
+                        local_ends,
                         node_num,
                         edge_num,
                     )
@@ -70,18 +124,20 @@ impl GrammarFsmBuilder {
     }
 }
 
-/// Splice `sub` into `complete`, returning `(new_start, new_ends)` pointing
-/// at the spliced-in states without cloning `complete`.
-fn splice_into(complete: &mut Fsm, sub: &FsmWithStartEnd) -> (usize, Vec<bool>) {
+/// Splice `sub` into `complete`, returning `(new_start, state_offset, local_ends)`
+/// pointing at the spliced-in contiguous slice without cloning `complete` or
+/// allocating a `complete.num_states()`-sized bitmap per rule.
+fn splice_into(complete: &mut Fsm, sub: &FsmWithStartEnd) -> (usize, usize, Vec<bool>) {
+    let offset = complete.num_states();
     let mapping = complete.add_fsm(sub.fsm());
     let new_start = mapping[sub.start()];
-    let mut new_ends = vec![false; complete.num_states()];
+    let mut local_ends = vec![false; sub.num_states()];
     for s in 0..sub.num_states() {
         if sub.is_end_state(s) {
-            new_ends[mapping[s]] = true;
+            local_ends[mapping[s] - offset] = true;
         }
     }
-    (new_start, new_ends)
+    (new_start, offset, local_ends)
 }
 
 /// FSM for a `RuleRef` element: a single rule-ref edge.
@@ -91,7 +147,7 @@ pub fn build_rule_ref(expr: &GrammarExpr<'_>) -> FsmWithStartEnd {
     fsm.add_state();
     fsm.set_start_state(0);
     fsm.add_end_state(1);
-    fsm.fsm_mut().add_rule_edge(0, 1, expr.data[0] as i16);
+    fsm.fsm_mut().add_rule_edge(0, 1, expr.data[0]);
     fsm
 }
 
@@ -134,10 +190,16 @@ pub fn build_character_class(expr: &GrammarExpr<'_>) -> FsmWithStartEnd {
     let end = if is_star { start } else { fsm.add_state() };
     fsm.add_end_state(end);
     let mut i = 1;
-    while i < expr.data.len() {
-        let lo = codepoint_to_packed_utf8(expr.data[i] as u32);
-        let hi = codepoint_to_packed_utf8(expr.data[i + 1] as u32);
-        add_character_range(&mut fsm, start, end, lo, hi);
+    while i + 1 < expr.data.len() {
+        let raw_lo = expr.data[i];
+        let raw_hi = expr.data[i + 1];
+        if raw_hi >= 0 && raw_lo <= 0x10_FFFF && raw_lo <= raw_hi {
+            let clamped_lo = raw_lo.max(0) as u32;
+            let clamped_hi = (raw_hi as u32).min(0x10_FFFF);
+            let lo = codepoint_to_packed_utf8(clamped_lo);
+            let hi = codepoint_to_packed_utf8(clamped_hi);
+            add_character_range(&mut fsm, start, end, lo, hi);
+        }
         i += 2;
     }
     fsm

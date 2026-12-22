@@ -126,7 +126,7 @@ fn add_back_edges_to_fsm(fsm: &mut Fsm, start: usize, ends: &AHashSet<i32>) {
             let mut v: Vec<(u8, usize)> = fsm
                 .edges(u)
                 .iter()
-                .filter(|e| e.is_char_range() && e.min == e.max)
+                .filter(|e| e.is_char_range() && i32::from(e.min) == e.max)
                 .map(|e| (e.min as u8, e.target as usize))
                 .collect();
             v.sort_unstable_by_key(|&(c, _)| c);
@@ -190,7 +190,7 @@ fn add_back_edges_to_fsm(fsm: &mut Fsm, start: usize, ends: &AHashSet<i32>) {
             while hi < 256 && target[hi] == t {
                 hi += 1;
             }
-            new_edges.push(FsmEdge::new(lo as i16, (hi - 1) as i16, t));
+            new_edges.push(FsmEdge::new(lo as i16, (hi - 1) as i32, t));
             lo = hi;
         }
         *fsm.edges_mut(u) = new_edges;

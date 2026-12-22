@@ -40,16 +40,16 @@ impl EnvelopeKind {
             Self::Gemma4 => buffer
                 .find("<tool_call|>")
                 .map(|pos| (pos, "<tool_call|>".len())),
-            Self::MinimaxCanonical => buffer
-                .find("</minimax:tool_call>")
-                .map(|pos| (pos, "</minimax:tool_call>".len())),
+            Self::MinimaxCanonical => {
+                glm_xml_scan::parameter_aware_close(buffer, &["</minimax:tool_call>"])
+            }
             // Live MiniMax M2.7 BPE-broken `<minimax:_call>` openers can pair
             // with either `</minimax:_call>` or canonical `</minimax:tool_call>`,
             // but must never close on foreign `</tool_call>` or `<tool_call|>`.
-            Self::MinimaxBroken => ["</minimax:_call>", "</minimax:tool_call>"]
-                .into_iter()
-                .filter_map(|tag| buffer.find(tag).map(|pos| (pos, tag.len())))
-                .min_by_key(|(pos, _)| *pos),
+            Self::MinimaxBroken => glm_xml_scan::parameter_aware_close(
+                buffer,
+                &["</minimax:_call>", "</minimax:tool_call>"],
+            ),
         }
     }
 }

@@ -326,6 +326,16 @@ pub(super) fn save_hidden_for_active_proposer(
     }
 }
 
+/// Fail a speculative sequence closed when saving hidden state for the active
+/// proposer returns an error, so a desynced proposer cursor is never reused.
+pub(super) fn fail_active_proposer_hidden_save(
+    a: &mut ActiveSeq,
+    stage: &str,
+    error: impl std::fmt::Display,
+) {
+    fail_speculative_step(a, stage, error);
+}
+
 /// Verify only the leading drafts selected by the per-sequence DFlash width
 /// downshift (`dflash_gamma_downshift`). The drafter's full block stays
 /// proposed; a narrower prefix is an ordinary shorter flat frame, so the
@@ -2037,6 +2047,7 @@ mod tests {
             ),
             ("K3", include_str!("verify_k3_step.rs"), 3),
             ("CSK", include_str!("verify_csk_step.rs"), 3),
+            ("CSK-K2", include_str!("verify_csk_step_k2.rs"), 2),
         ];
         for (label, source, expected_calls) in cases {
             assert_eq!(
@@ -2047,6 +2058,10 @@ mod tests {
             assert!(
                 !source.contains("model.save_hidden_for_mtp("),
                 "{label} must not hard-code the native-MTP hidden buffer"
+            );
+            assert!(
+                !source.contains("model.save_hidden_for_mtp_sequence("),
+                "{label} must not hard-code the native-MTP sequence hidden buffer"
             );
             assert!(
                 !source.contains("model.save_hidden_for_dflash("),

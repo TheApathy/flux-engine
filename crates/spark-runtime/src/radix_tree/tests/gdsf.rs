@@ -322,3 +322,67 @@ fn gdsf_gated_d2h_offload_and_ancestor_safe_retry_promotion() {
     tree.release(&tokens, block_size);
     assert_eq!(tree.evict(4).len(), 4);
 }
+
+#[test]
+fn d2h_offload_gate_enforces_eq_ord_consistency_rejects_nonfinite_and_checks_u64_max_budget() {
+    use std::cmp::Ordering;
+
+    // -0.0 vs +0.0: Eq and Ord must agree (`a == b` iff `a.cmp(b) == Ordering::Equal`).
+    let neg_zero = D2hOffloadTask {
+        block_idx: 1,
+        depth_blocks: 1,
+        bytes: 100,
+        priority_score: -0.0,
+    };
+    let pos_zero = D2hOffloadTask {
+        block_idx: 1,
+        depth_blocks: 1,
+        bytes: 100,
+        priority_score: 0.0,
+    };
+    assert_ne!(neg_zero, pos_zero);
+    assert_eq!(neg_zero.cmp(&pos_zero), Ordering::Less);
+    assert_eq!(neg_zero.cmp(&neg_zero), Ordering::Equal);
+
+    // Non-finite priority_score must be rejected so NaN/+Inf cannot hijack the heap.
+    let mut gate = D2hOffloadGate::new(D2hOffloadGateConfig {
+        max_inflight_bytes: u64::MAX,
+        quantum_budget_bytes: u64::MAX,
+        max_queue_depth: 16,
+    });
+    for bad_score in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(
+            gate.enqueue(D2hOffloadTask {
+                block_idx: 99,
+                depth_blocks: 0,
+                bytes: 100,
+                priority_score: bad_score,
+            }),
+            EnqueueOutcome::RejectedInvalidPriority
+        );
+    }
+
+    // Dispatch budget near u64::MAX must use checked_add so a second task cannot bypass via saturation.
+    assert_eq!(
+        gate.enqueue(D2hOffloadTask {
+            block_idx: 1,
+            depth_blocks: 2,
+            bytes: u64::MAX,
+            priority_score: 10.0,
+        }),
+        EnqueueOutcome::Enqueued
+    );
+    assert_eq!(
+        gate.enqueue(D2hOffloadTask {
+            block_idx: 2,
+            depth_blocks: 1,
+            bytes: 1,
+            priority_score: 5.0,
+        }),
+        EnqueueOutcome::Enqueued
+    );
+    let dispatched = gate.dispatch_quantum();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].block_idx, 1);
+    assert_eq!(gate.metrics().throttled_quanta, 1);
+}

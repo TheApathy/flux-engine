@@ -171,3 +171,76 @@ fn min_length_enforced_through_structural_tag() {
     assert!(m.accept_string("a", false));
     assert!(m.accept_token(quote, false));
 }
+
+#[test]
+fn merge_equivalent_successors_preserves_language_through_ebnf_and_regex() {
+    let mut vocab: Vec<String> = (0u8..128).map(|b| String::from(b as char)).collect();
+    let eos = vocab.len() as i32;
+    vocab.push("<eos>".to_string());
+    let tok = TokenizerInfo::new(&vocab, VocabType::Raw, None, Some(vec![eos]), false);
+    let compiler = GrammarCompiler::new(tok, 1, false, -1);
+
+    let ebnf = "root ::= \"a\" [^\\x00-\\U0010FFFF] | \"a\" \"x\" | \"b\" [^\\x00-\\U0010FFFF]\n";
+    let cg = compiler.compile_grammar_from_ebnf(ebnf, "root").unwrap();
+    let mut m1 = GrammarMatcher::from_compiled_grammar(cg.clone());
+    assert!(m1.accept_string("ax", false) && m1.is_grammar_completed());
+    let mut m2 = GrammarMatcher::from_compiled_grammar(cg);
+    assert!(!(m2.accept_string("bx", false) && m2.is_grammar_completed()));
+
+    let g_re =
+        crate::regex::regex_to_grammar(r"a[^\x00-\u{10ffff}]|ax|b[^\x00-\u{10ffff}]").unwrap();
+    let cg_re = compiler.try_compile_grammar(g_re).unwrap();
+    let mut m3 = GrammarMatcher::from_compiled_grammar(cg_re);
+    assert!(!(m3.accept_string("bx", false) && m3.is_grammar_completed()));
+}
+
+#[test]
+fn explicit_lookahead_does_not_desync_bitmask_and_accept_token() {
+    let vocab = vec![
+        "a".to_string(),
+        "ab".to_string(),
+        "ax".to_string(),
+        "z".to_string(),
+        "<eos>".to_string(),
+    ];
+    let tok = TokenizerInfo::new(&vocab, VocabType::Raw, None, Some(vec![4]), false);
+    let compiler = GrammarCompiler::new(tok, 1, false, -1);
+    let ebnf = "root ::= sub \"xz\"\nsub ::= \"a\" sub | \"a\" (=[a-z] \"z\")\n";
+    let cg = compiler.compile_grammar_from_ebnf(ebnf, "root").unwrap();
+    let mut m = GrammarMatcher::from_compiled_grammar(cg);
+    let mut buf = vec![0i32; bitmask_size(5)];
+    m.fill_next_token_bitmask(&mut buf, 0, false).unwrap();
+    let bit_ab = ((buf[0] as u32) >> 1) & 1 == 1;
+    let accept_ab = m.accept_token(1, false);
+    assert!(!bit_ab, "token 'ab' must be rejected in bitmask");
+    assert!(!accept_ab, "token 'ab' must be rejected by accept_token");
+}
+
+#[test]
+fn override_stop_token_cleared_in_accepted_store_type_when_not_completable() {
+    let vocab = vec![
+        "a".to_string(),
+        "b".to_string(),
+        "c".to_string(),
+        "d".to_string(),
+        "<eos>".to_string(),
+    ];
+    let tok = TokenizerInfo::new(&vocab, VocabType::Raw, None, Some(vec![4]), false);
+    let compiler = GrammarCompiler::new(tok, 1, false, -1);
+    let cg = compiler
+        .compile_grammar_from_ebnf("root ::= \"a\" \"b\"\n", "root")
+        .unwrap();
+    let mut m = GrammarMatcher::new(cg, Some(vec![0]), false, -1);
+    let mut buf = vec![0i32; bitmask_size(5)];
+    m.fill_next_token_bitmask(&mut buf, 0, false).unwrap();
+    let bit_a = (buf[0] as u32 & 1) == 1;
+    let accept_a = m.accept_token(0, false);
+    assert!(
+        !bit_a,
+        "override stop token 0 must be cleared when grammar is incomplete"
+    );
+    assert!(
+        !accept_a,
+        "override stop token 0 must be rejected when grammar is incomplete"
+    );
+}

@@ -6,13 +6,17 @@
 //! See `nemotron_moe.rs` for the surrounding setup; this helper handles the
 //! batched grouped-GEMM dispatch when sorted-MoE kernels are available.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use spark_runtime::gpu::DevicePtr;
-use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
+use spark_runtime::kernel_args::KernelLaunch;
 
 use super::NemotronMoeLayer;
 use crate::layer::ForwardContext;
 use crate::layers::ops;
+
+/// CUDA hardware upper bound on `gridDim.y` (`nemotron_moe_topk_sigmoid_batched`
+/// indexes `token = blockIdx.y`).
+pub(super) const MAX_TOPK_SIGMOID_GRID_Y: u32 = 65_535;
 
 /// Locals captured from `prefill` and passed to the sorted-MoE branch.
 pub(super) struct SortedPrefillCtx {
@@ -35,30 +39,61 @@ pub(super) struct SortedPrefillCtx {
 }
 
 impl NemotronMoeLayer {
+    /// Launch `nemotron_moe_topk_sigmoid_batched` chunked along `gridDim.y <= 65535`
+    /// so large prefills (`N > 65535`) never violate CUDA's `gridDim.y` hardware limit.
+    pub(super) fn launch_topk_sigmoid_batched_chunked(
+        &self,
+        p: &SortedPrefillCtx,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<()> {
+        let ne = p.num_experts as usize;
+        let tk = p.top_k as usize;
+        let norm_flag = u32::from(ctx.config.norm_topk_prob);
+        let mut start = 0usize;
+        while start < p.num_tokens {
+            let chunk = (p.num_tokens - start).min(MAX_TOPK_SIGMOID_GRID_Y as usize);
+            let chunk_u32 = u32::try_from(chunk).context("nemotron topk chunk exceeds u32")?;
+            let gate_off = start
+                .checked_mul(ne)
+                .and_then(|v| v.checked_mul(2))
+                .context("nemotron topk gate_logits offset overflow")?;
+            let out_off = start
+                .checked_mul(tk)
+                .and_then(|v| v.checked_mul(4))
+                .context("nemotron topk output offset overflow")?;
+            KernelLaunch::new(ctx.gpu, self.topk_sigmoid_batched_k)
+                .grid([1, chunk_u32, 1])
+                .block([256, 1, 1])
+                .arg_ptr(p.gate_logits.offset(gate_off))
+                .arg_ptr(self.weights.e_score_correction_bias.weight)
+                .arg_ptr(p.indices_dev.offset(out_off))
+                .arg_ptr(p.weights_dev.offset(out_off))
+                .arg_u32(p.num_experts)
+                .arg_u32(p.top_k)
+                .arg_u32(norm_flag)
+                .arg_f32(p.scale)
+                .arg_u32(chunk_u32)
+                .launch(stream)?;
+            start += chunk;
+        }
+        Ok(())
+    }
+
     pub(super) fn prefill_sorted_path(
         &self,
         p: &SortedPrefillCtx,
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<()> {
-        let total_expanded = p.n * p.top_k;
+        let total_expanded =
+            p.n.checked_mul(p.top_k)
+                .context("nemotron MoE total_expanded (n * top_k) u32 overflow")?;
         let ne = p.num_experts as usize;
         let te = total_expanded as usize;
 
         // 5a. Batched routing: [N, E] → indices[N*p.top_k], weights[N*p.top_k]
-        KernelLaunch::new(ctx.gpu, self.topk_sigmoid_batched_k)
-            .grid([1, p.n, 1])
-            .block([256, 1, 1])
-            .arg_ptr(p.gate_logits)
-            .arg_ptr(self.weights.e_score_correction_bias.weight)
-            .arg_ptr(p.indices_dev)
-            .arg_ptr(p.weights_dev)
-            .arg_u32(p.num_experts)
-            .arg_u32(p.top_k)
-            .arg_u32(if ctx.config.norm_topk_prob { 1 } else { 0 })
-            .arg_f32(p.scale)
-            .arg_u32(p.n)
-            .launch(stream)?;
+        self.launch_topk_sigmoid_batched_chunked(p, ctx, stream)?;
 
         // 5b. Sort by expert → sorted_token_ids, expert_offsets
         // Reuse p.gate_logits buffer for sorted arrays (p.gate_logits no longer needed)
@@ -135,9 +170,11 @@ impl NemotronMoeLayer {
         }
 
         // 5d. ReLU² activation in-place on expert_up_out
-        let relu2_n = total_expanded * p.inter;
+        let relu2_n = total_expanded
+            .checked_mul(p.inter)
+            .context("nemotron MoE relu2_n (total_expanded * inter) u32 overflow")?;
         KernelLaunch::new(ctx.gpu, self.moe_relu2_elementwise_k)
-            .grid([div_ceil(relu2_n, 256), 1, 1])
+            .grid([relu2_n.div_ceil(256), 1, 1])
             .block([256, 1, 1])
             .arg_ptr(expert_up_out)
             .arg_u32(relu2_n)
@@ -200,9 +237,11 @@ impl NemotronMoeLayer {
 
         // 5g. Shared expert: shared_up_out already computed in step 3.
         let shared_down_out = ctx.buffers.ssm_deinterleaved();
-        let shared_relu2_n = p.n * p.shared_inter;
+        let shared_relu2_n =
+            p.n.checked_mul(p.shared_inter)
+                .context("nemotron MoE shared_relu2_n (n * shared_inter) u32 overflow")?;
         KernelLaunch::new(ctx.gpu, self.moe_relu2_elementwise_k)
-            .grid([div_ceil(shared_relu2_n, 256), 1, 1])
+            .grid([shared_relu2_n.div_ceil(256), 1, 1])
             .block([256, 1, 1])
             .arg_ptr(p.shared_up_out_base)
             .arg_u32(shared_relu2_n)
@@ -235,6 +274,11 @@ impl NemotronMoeLayer {
             )?;
         }
 
+        let hidden_elems = p
+            .num_tokens
+            .checked_mul(p.h)
+            .and_then(|v| u32::try_from(v).ok())
+            .context("nemotron MoE residual_add element count u32 overflow")?;
         if is_latent {
             // 5h-p.latent. fc2_latent: routed_out [N, L] → [N, H], then blend with shared
             let fc2 = self.weights.fc2_latent_proj.as_ref().unwrap();
@@ -256,7 +300,7 @@ impl NemotronMoeLayer {
                 self.residual_add_k,
                 fc2_out,
                 shared_down_out,
-                (p.num_tokens * p.h) as u32,
+                hidden_elems,
                 stream,
             )?;
             ops::residual_add(
@@ -264,7 +308,7 @@ impl NemotronMoeLayer {
                 self.residual_add_k,
                 p.hidden,
                 fc2_out,
-                (p.num_tokens * p.h) as u32,
+                hidden_elems,
                 stream,
             )?;
         } else {
@@ -274,7 +318,7 @@ impl NemotronMoeLayer {
                 self.residual_add_k,
                 routed_out,
                 shared_down_out,
-                (p.num_tokens * p.h) as u32,
+                hidden_elems,
                 stream,
             )?;
             ops::residual_add(
@@ -282,10 +326,29 @@ impl NemotronMoeLayer {
                 self.residual_add_k,
                 p.hidden,
                 routed_out,
-                (p.num_tokens * p.h) as u32,
+                hidden_elems,
                 stream,
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_TOPK_SIGMOID_GRID_Y;
+
+    #[test]
+    fn nemotron_checked_u32_and_grid_y_limit_reject_witness_overflow() {
+        // Witness W_NEMOTRON_U32_GRID: N=72629, top_k=22, inter=2688 overflows u32.
+        let n = 72_629u32;
+        let top_k = 22u32;
+        let inter = 2688u32;
+        assert!(n > MAX_TOPK_SIGMOID_GRID_Y);
+        let te = n.checked_mul(top_k).expect("n*top_k fits u32");
+        assert!(
+            te.checked_mul(inter).is_none(),
+            "72629 * 22 * 2688 must be caught by checked_mul"
+        );
     }
 }

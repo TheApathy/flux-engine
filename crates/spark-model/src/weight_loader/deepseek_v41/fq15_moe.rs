@@ -309,7 +309,7 @@ pub(crate) fn parse_qtipa_header_for_experts(
         rel_offsets.push(o - base_off);
     }
     ensure!(
-        payload_offset + rel_offsets[expected_experts] == file_len,
+        payload_offset.checked_add(rel_offsets[expected_experts]) == Some(file_len),
         "QTIPA001 size mismatch: payload_offset({payload_offset}) + payload({}) != file_len({file_len})",
         rel_offsets[expected_experts]
     );

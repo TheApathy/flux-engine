@@ -14,7 +14,7 @@ use crate::layers::{FfnComponent, MoeLayer, Qwen3AttentionLayer};
 use crate::weight_map::{AttentionWeights, DenseWeight, QuantizedWeight, dense, load_moe_mistral};
 
 pub(super) fn assemble_layer(
-    ctx: MistralLayerCtx<'_>,
+    mut ctx: MistralLayerCtx<'_>,
     yarn_inv_freq: DevicePtr,
     layer_kv_dtypes: &[KvCacheDtype],
 ) -> Result<Box<dyn TransformerLayer>> {
@@ -115,6 +115,7 @@ pub(super) fn assemble_layer(
         input_norm, attn, post_norm, ffn, i, None, None, None, gpu, kv_dtype, 0, config,
     )?;
     layer.set_mla_weights(mla_weights);
+    ctx.allocs.commit();
     Ok(Box::new(layer))
 }
 

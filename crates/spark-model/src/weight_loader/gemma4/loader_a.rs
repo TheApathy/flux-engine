@@ -15,8 +15,8 @@ use crate::layers::dense_ffn::DenseFfnWeights;
 use crate::layers::{DenseFfnLayer, FfnActivation, FfnComponent, Qwen3AttentionLayer};
 use crate::tp_shard::{TpShardKind, shard_dense_bf16};
 use crate::weight_map::{
-    AttentionWeights, QuantizeCtx, dense, dense_auto, dequant_nvfp4_to_bf16, detect_nvfp4_variant,
-    load_kv_scales, quantize_to_nvfp4, quantized_any,
+    AttentionWeights, QuantizeCtx, QuantizedWeight, dense, dense_auto, dequant_nvfp4_to_bf16,
+    detect_nvfp4_variant, load_kv_scales, quantize_to_nvfp4, quantized_any,
 };
 
 /// Read the global output dimension (`shape[0]`) of a projection tensor from
@@ -311,15 +311,15 @@ pub(super) fn load_layers_impl(
             (Some(q), Some(k), Some(v))
         };
         // Honor Nvidia ModelOpt's official ignore list for Gemma-4:
-        // ALL self_attn projections (q/k/v/o) stay BF16. Atlas
-        // previously quantized o_proj unconditionally, losing ~7 bits
-        // per layer to per-tensor absmax across 60 layers — a major
-        // contributor to the creative-collapse drift. When bf16_attn
-        // is on, we still emit a placeholder NVFP4 o_proj (the
-        // AttentionWeights struct currently requires it) but the
-        // layer dispatch below installs `o_dense_bf16` which the
-        // decode/prefill paths prefer over the NVFP4 path.
-        let o_nvfp4 = quantize_to_nvfp4(&o_dense, h, q_out_dim, gpu, absmax_k, quantize_k, stream)?;
+        // ALL self_attn projections (q/k/v/o) stay BF16. When `bf16_attn`
+        // is on, the layer installs `o_dense_bf16` which all decode/prefill
+        // paths use exclusively, so leave `attn.o_proj` as a null placeholder
+        // instead of allocating and quantizing an unused ~1.62 GiB NVFP4 copy.
+        let o_nvfp4 = if bf16_attn {
+            QuantizedWeight::null()
+        } else {
+            quantize_to_nvfp4(&o_dense, h, q_out_dim, gpu, absmax_k, quantize_k, stream)?
+        };
 
         let (k_scale, v_scale) = load_kv_scales(store, &p, gpu);
 

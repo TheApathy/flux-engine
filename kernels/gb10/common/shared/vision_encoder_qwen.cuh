@@ -34,10 +34,11 @@ void vision_gemm_bias(
 
     float acc = 0.0f;
     for (unsigned int k = 0; k < K; ++k) {
-        acc += bf16_to_f32(A[row * K + k]) * bf16_to_f32(B[col * K + k]);
+        acc += bf16_to_f32(A[(unsigned long long)row * K + k])
+             * bf16_to_f32(B[(unsigned long long)col * K + k]);
     }
     acc += bf16_to_f32(bias[col]);
-    C[row * N + col] = f32_to_bf16(acc);
+    C[(unsigned long long)row * N + col] = f32_to_bf16(acc);
 }
 
 // ── GEMM: C[M,N] = A[M,K] @ B[K,N] + bias[N]  (B is NOT transposed) ──
@@ -56,10 +57,11 @@ void vision_gemm_bias_nn(
 
     float acc = 0.0f;
     for (unsigned int k = 0; k < K; ++k) {
-        acc += bf16_to_f32(A[row * K + k]) * bf16_to_f32(B[k * N + col]);
+        acc += bf16_to_f32(A[(unsigned long long)row * K + k])
+             * bf16_to_f32(B[(unsigned long long)k * N + col]);
     }
     acc += bf16_to_f32(bias[col]);
-    C[row * N + col] = f32_to_bf16(acc);
+    C[(unsigned long long)row * N + col] = f32_to_bf16(acc);
 }
 
 // ── LayerNorm: x = (x - mean) / sqrt(var + eps) * w + b ──
@@ -73,9 +75,9 @@ void vision_layer_norm(
     float eps
 ) {
     unsigned int row = blockIdx.x;
-    if (row >= N) return;
+    if (row >= N || D == 0) return;
 
-    __nv_bfloat16* row_ptr = x + row * D;
+    __nv_bfloat16* row_ptr = x + (unsigned long long)row * D;
 
     // Compute mean.
     float sum = 0.0f;
@@ -88,11 +90,7 @@ void vision_layer_norm(
     __shared__ float smem_sum[32];
     if (threadIdx.x % 32 == 0) smem_sum[threadIdx.x / 32] = sum;
     __syncthreads();
-#ifdef ATLAS_VISION_ZERO_PAD_WARP_REDUCE
-    sum = (threadIdx.x < (blockDim.x + 31) / 32) ? smem_sum[threadIdx.x] : 0.0f;
-#else
-    if (threadIdx.x < (blockDim.x + 31) / 32) sum = smem_sum[threadIdx.x];
-#endif
+    sum = (threadIdx.x < (blockDim.x + 31u) / 32u) ? smem_sum[threadIdx.x] : 0.0f;
     for (int offset = 16; offset > 0; offset >>= 1)
         sum += __shfl_down_sync(0xffffffff, sum, offset);
     __shared__ float mean_val;
@@ -110,11 +108,7 @@ void vision_layer_norm(
     __shared__ float smem_var[32];
     if (threadIdx.x % 32 == 0) smem_var[threadIdx.x / 32] = var;
     __syncthreads();
-#ifdef ATLAS_VISION_ZERO_PAD_WARP_REDUCE
-    var = (threadIdx.x < (blockDim.x + 31) / 32) ? smem_var[threadIdx.x] : 0.0f;
-#else
-    if (threadIdx.x < (blockDim.x + 31) / 32) var = smem_var[threadIdx.x];
-#endif
+    var = (threadIdx.x < (blockDim.x + 31u) / 32u) ? smem_var[threadIdx.x] : 0.0f;
     for (int offset = 16; offset > 0; offset >>= 1)
         var += __shfl_down_sync(0xffffffff, var, offset);
     __shared__ float inv_std;
@@ -191,12 +185,14 @@ void vision_attention_rope(
     unsigned int h  = blockIdx.y;  // head index
     if (qi >= seq || h >= H) return;
 
-    unsigned int stride_qkv = 3 * H * D;
+    unsigned long long hd_stride = (unsigned long long)H * D;
+    unsigned long long stride_qkv = 3ULL * hd_stride;
     float scale = rsqrtf((float)D);
     unsigned int half_D = D / 2;
 
     // Pointers into QKV for this head.
-    const __nv_bfloat16* Q_row = QKV + qi * stride_qkv + h * D;          // Q
+    const __nv_bfloat16* Q_row =
+        QKV + (unsigned long long)qi * stride_qkv + (unsigned long long)h * D;  // Q
 
     // Shared memory: first seq floats for scores, then D floats for
     // this query's pre-rotated Q (cached across all seq kj iterations).
@@ -213,23 +209,24 @@ void vision_attention_rope(
         float q_part  = (d < half_D) ? bf16_to_f32(Q_row[d + half_D])
                                      : bf16_to_f32(Q_row[d - half_D]);
         float q_rot   = (d < half_D) ? -q_part : q_part;
-        float q_cos_v = bf16_to_f32(rope_cos[qi * D + d]);
-        float q_sin_v = bf16_to_f32(rope_sin[qi * D + d]);
+        float q_cos_v = bf16_to_f32(rope_cos[(unsigned long long)qi * D + d]);
+        float q_sin_v = bf16_to_f32(rope_sin[(unsigned long long)qi * D + d]);
         q_rope[d] = q_val * q_cos_v + q_rot * q_sin_v;
     }
     __syncthreads();
 
     // 2. Attention scores: rotate K on the fly, dot with cached Q.
     for (unsigned int kj = 0; kj < seq; ++kj) {
-        const __nv_bfloat16* K_row = QKV + kj * stride_qkv + H * D + h * D;
+        const __nv_bfloat16* K_row =
+            QKV + (unsigned long long)kj * stride_qkv + hd_stride + (unsigned long long)h * D;
         float dot = 0.0f;
         for (unsigned int d = threadIdx.x; d < D; d += blockDim.x) {
             float k_val   = bf16_to_f32(K_row[d]);
             float k_part  = (d < half_D) ? bf16_to_f32(K_row[d + half_D])
                                          : bf16_to_f32(K_row[d - half_D]);
             float k_rot   = (d < half_D) ? -k_part : k_part;
-            float k_cos_v = bf16_to_f32(rope_cos[kj * D + d]);
-            float k_sin_v = bf16_to_f32(rope_sin[kj * D + d]);
+            float k_cos_v = bf16_to_f32(rope_cos[(unsigned long long)kj * D + d]);
+            float k_sin_v = bf16_to_f32(rope_sin[(unsigned long long)kj * D + d]);
             float k_r     = k_val * k_cos_v + k_rot * k_sin_v;
             dot += q_rope[d] * k_r;
         }
@@ -248,8 +245,12 @@ void vision_attention_rope(
             scores[j] = expf(scores[j] - max_s);
             sum_exp += scores[j];
         }
-        float inv_sum = 1.0f / sum_exp;
-        for (unsigned int j = 0; j < seq; ++j) scores[j] *= inv_sum;
+        if (sum_exp > 0.0f) {
+            float inv_sum = 1.0f / sum_exp;
+            for (unsigned int j = 0; j < seq; ++j) scores[j] *= inv_sum;
+        } else {
+            for (unsigned int j = 0; j < seq; ++j) scores[j] = 0.0f;
+        }
     }
     __syncthreads();
 
@@ -257,10 +258,11 @@ void vision_attention_rope(
     for (unsigned int d = threadIdx.x; d < D; d += blockDim.x) {
         float out = 0.0f;
         for (unsigned int vj = 0; vj < seq; ++vj) {
-            const __nv_bfloat16* V_row = QKV + vj * stride_qkv + 2 * H * D + h * D;
+            const __nv_bfloat16* V_row =
+                QKV + (unsigned long long)vj * stride_qkv + 2ULL * hd_stride + (unsigned long long)h * D;
             out += scores[vj] * bf16_to_f32(V_row[d]);
         }
-        O[qi * H * D + h * D + d] = f32_to_bf16(out);
+        O[(unsigned long long)qi * hd_stride + (unsigned long long)h * D + d] = f32_to_bf16(out);
     }
 }
 
@@ -291,8 +293,9 @@ void vision_spatial_merge(
         unsigned int d       = pi % D;  // feature index
         unsigned int ph = oh * m + p_local / m;
         unsigned int pw = ow * m + p_local % m;
-        unsigned int src_idx = (ph * grid_w + pw) * D + d;
-        dst[out_idx * (m2 * D) + pi] = src[src_idx];
+        unsigned long long src_idx =
+            ((unsigned long long)ph * grid_w + pw) * (unsigned long long)D + d;
+        dst[(unsigned long long)out_idx * ((unsigned long long)m2 * D) + pi] = src[src_idx];
     }
 }
 
@@ -329,10 +332,11 @@ void vision_add_bias(
     const __nv_bfloat16* __restrict__ bias,
     unsigned int M, unsigned int N
 ) {
-    unsigned int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    unsigned int total = M * N;
+    if (N == 0) return;
+    unsigned long long idx = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned long long total = (unsigned long long)M * N;
     if (idx >= total) return;
-    unsigned int col = idx % N;
+    unsigned int col = (unsigned int)(idx % N);
     C[idx] = f32_to_bf16(bf16_to_f32(C[idx]) + bf16_to_f32(bias[col]));
 }
 
@@ -351,21 +355,24 @@ void vision_apply_rope_qk(
     unsigned int half_D = D >> 1;
     if (t >= seq || h >= H || d >= half_D) return;
 
-    unsigned int stride_qkv = 3 * H * D;
-    float c0 = bf16_to_f32(rope_cos[t * D + d]);
-    float s0 = bf16_to_f32(rope_sin[t * D + d]);
-    float c1 = bf16_to_f32(rope_cos[t * D + d + half_D]);
-    float s1 = bf16_to_f32(rope_sin[t * D + d + half_D]);
+    unsigned long long hd_stride = (unsigned long long)H * D;
+    unsigned long long stride_qkv = 3ULL * hd_stride;
+    unsigned long long t_d = (unsigned long long)t * D;
+    float c0 = bf16_to_f32(rope_cos[t_d + d]);
+    float s0 = bf16_to_f32(rope_sin[t_d + d]);
+    float c1 = bf16_to_f32(rope_cos[t_d + d + half_D]);
+    float s1 = bf16_to_f32(rope_sin[t_d + d + half_D]);
 
     // Rotate Q
-    __nv_bfloat16* q_row = QKV + t * stride_qkv + h * D;
+    __nv_bfloat16* q_row = QKV + (unsigned long long)t * stride_qkv + (unsigned long long)h * D;
     float q0 = bf16_to_f32(q_row[d]);
     float q1 = bf16_to_f32(q_row[d + half_D]);
     q_row[d]          = f32_to_bf16(q0 * c0 - q1 * s0);
     q_row[d + half_D] = f32_to_bf16(q1 * c1 + q0 * s1);
 
     // Rotate K
-    __nv_bfloat16* k_row = QKV + t * stride_qkv + H * D + h * D;
+    __nv_bfloat16* k_row =
+        QKV + (unsigned long long)t * stride_qkv + hd_stride + (unsigned long long)h * D;
     float k0 = bf16_to_f32(k_row[d]);
     float k1 = bf16_to_f32(k_row[d + half_D]);
     k_row[d]          = f32_to_bf16(k0 * c0 - k1 * s0);
@@ -391,7 +398,8 @@ void vision_attention_rope_tiled(
     unsigned int h    = blockIdx.y;
     if (h >= H) return;
 
-    unsigned int stride_qkv = 3 * H * D;
+    unsigned long long hd_stride = (unsigned long long)H * D;
+    unsigned long long stride_qkv = 3ULL * hd_stride;
     float scale = rsqrtf((float)D);
 
     __shared__ __nv_bfloat16 sK[BK][D_STRIDE];
@@ -400,7 +408,8 @@ void vision_attention_rope_tiled(
 
     float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f;
     if (qi < seq) {
-        const __nv_bfloat16* q_row = QKV + qi * stride_qkv + h * D;
+        const __nv_bfloat16* q_row =
+            QKV + (unsigned long long)qi * stride_qkv + (unsigned long long)h * D;
         if (lane < D)      q0 = bf16_to_f32(q_row[lane]);
         if (lane + 32 < D) q1 = bf16_to_f32(q_row[lane + 32]);
         if (lane + 64 < D) q2 = bf16_to_f32(q_row[lane + 64]);
@@ -417,9 +426,10 @@ void vision_attention_rope_tiled(
             unsigned int j = idx / D;
             unsigned int d = idx % D;
             unsigned int kj = t + j;
-            const __nv_bfloat16* base = QKV + kj * stride_qkv + h * D;
-            sK[j][d] = base[H * D + d];
-            sV[j][d] = base[2 * H * D + d];
+            const __nv_bfloat16* base =
+                QKV + (unsigned long long)kj * stride_qkv + (unsigned long long)h * D;
+            sK[j][d] = base[hd_stride + d];
+            sV[j][d] = base[2ULL * hd_stride + d];
         }
         __syncthreads();
 
@@ -468,7 +478,8 @@ void vision_attention_rope_tiled(
 
     if (qi < seq) {
         float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-        __nv_bfloat16* o_row = O + qi * H * D + h * D;
+        __nv_bfloat16* o_row =
+            O + (unsigned long long)qi * hd_stride + (unsigned long long)h * D;
         if (lane < D)      o_row[lane]      = f32_to_bf16(o0 * inv_l);
         if (lane + 32 < D) o_row[lane + 32] = f32_to_bf16(o1 * inv_l);
         if (lane + 64 < D) o_row[lane + 64] = f32_to_bf16(o2 * inv_l);

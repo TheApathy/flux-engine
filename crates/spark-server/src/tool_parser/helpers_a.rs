@@ -3,6 +3,14 @@
 
 use super::*;
 
+/// Validate a Mistral native tool identifier (ASCII alphanumeric, `_`, `-`, `.`).
+pub(super) fn is_valid_mistral_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
+}
+
 /// Parse a single Mistral-native segment of the form `name[ARGS]{json}`.
 ///
 /// Expects the `[TOOL_CALLS]` prefix to already be stripped. If complete JSON
@@ -28,15 +36,7 @@ pub(super) fn parse_mistral_native_call(segment: &str) -> Option<ToolCall> {
     } else {
         return None;
     };
-    if name.is_empty() {
-        return None;
-    }
-    // Reject obvious non-identifier "names" (e.g. "Hello, world" before the
-    // first `{`) — accept only alphanumeric + underscore, no whitespace.
-    if !name
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.')
-    {
+    if !is_valid_mistral_tool_name(&name) {
         return None;
     }
     // Try to parse the complete JSON. If trailing content prevents full

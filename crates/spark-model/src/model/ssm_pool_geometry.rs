@@ -7,7 +7,7 @@ use atlas_core::config::ModelConfig;
 
 #[path = "ssm_state_geometry.rs"]
 mod state_geometry;
-use state_geometry::checked_ssm_state_bytes;
+pub(crate) use state_geometry::checked_ssm_state_bytes;
 pub const DDTREE_KERNEL_KMAX: usize = 32;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SsmSpeculativeGeometry {

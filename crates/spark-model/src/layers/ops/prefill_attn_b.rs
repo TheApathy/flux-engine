@@ -165,6 +165,7 @@ pub fn paged_decode_attn_kgamma_fp8_bc4(
     q_stride: u32,
     cache_stride: u64,
     num_qtile: u32,
+    sliding_window: u32,
     stream: u64,
 ) -> Result<()> {
     anyhow::ensure!(num_qtile == 15, "FP8 Kgamma BC4 requires M=15");
@@ -189,6 +190,7 @@ pub fn paged_decode_attn_kgamma_fp8_bc4(
         .arg_u32(q_stride)
         .arg_u64(cache_stride)
         .arg_u32(num_qtile)
+        .arg_u32(sliding_window)
         .launch(stream)
 }
 
@@ -447,8 +449,9 @@ pub fn paged_decode_attn_kgamma_reduce_nvfp4(
 ///          seq_lens, max_blocks_per_seq, num_q_heads, num_kv_heads,
 ///          head_dim, block_size, inv_sqrt_d, q_stride,
 ///          block_stride_bytes, data_section_bytes, kv_indirection,
-///          kv_indir_base_ptr, kv_indir_stride)`
+///          kv_indir_base_ptr, kv_indir_stride, sliding_window)`
 /// Grid: (num_q_heads, num_seqs, 1)  Block: (256, 1, 1)
+#[allow(clippy::too_many_arguments)]
 pub fn paged_decode_attn_nvfp4(
     gpu: &dyn GpuBackend,
     kernel: KernelHandle,
@@ -477,6 +480,7 @@ pub fn paged_decode_attn_nvfp4(
     kv_indirection: DevicePtr,
     kv_indir_base_ptr: DevicePtr,
     kv_indir_stride: u32,
+    sliding_window: u32,
     stream: u64,
 ) -> Result<()> {
     KernelLaunch::new(gpu, kernel)
@@ -500,6 +504,7 @@ pub fn paged_decode_attn_nvfp4(
         .arg_ptr(kv_indirection)
         .arg_ptr(kv_indir_base_ptr)
         .arg_u32(kv_indir_stride)
+        .arg_u32(sliding_window)
         .launch(stream)
 }
 
@@ -533,6 +538,7 @@ pub fn paged_decode_attn_splitk_nvfp4(
     kv_indirection: DevicePtr,
     kv_indir_base_ptr: DevicePtr,
     kv_indir_stride: u32,
+    sliding_window: u32,
     stream: u64,
 ) -> Result<()> {
     KernelLaunch::new(gpu, kernel)
@@ -557,6 +563,7 @@ pub fn paged_decode_attn_splitk_nvfp4(
         .arg_ptr(kv_indirection)
         .arg_ptr(kv_indir_base_ptr)
         .arg_u32(kv_indir_stride)
+        .arg_u32(sliding_window)
         .launch(stream)
 }
 
@@ -619,6 +626,7 @@ pub fn paged_decode_attn_splitk_fp8(
     kv_indirection: DevicePtr,
     kv_indir_base_ptr: DevicePtr,
     kv_indir_stride: u32,
+    sliding_window: u32,
     stream: u64,
 ) -> Result<()> {
     KernelLaunch::new(gpu, kernel)
@@ -644,6 +652,7 @@ pub fn paged_decode_attn_splitk_fp8(
         .arg_ptr(kv_indirection)
         .arg_ptr(kv_indir_base_ptr)
         .arg_u32(kv_indir_stride)
+        .arg_u32(sliding_window)
         .launch(stream)
 }
 

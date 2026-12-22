@@ -78,7 +78,7 @@ fn bench_rms_norm(c: &mut Criterion) {
     group.finish();
 }
 
-/// Gated RMS norm: gated_rms_norm(input, gate, weight, output, hidden_size, eps)
+/// Gated RMS norm: gated_rms_norm(input, gate, weight, output, hidden_size, eps, gate_stride, group_size)
 /// Grid: (num_tokens, 1, 1)  Block: (min(hidden_size, 1024), 1, 1)
 fn bench_gated_rms_norm(c: &mut Criterion) {
     let reg = gpu::ensure_registry();
@@ -87,6 +87,7 @@ fn bench_gated_rms_norm(c: &mut Criterion) {
 
     let eps: f32 = 1e-6;
     let batch: u32 = 1;
+    let group_size: u32 = 512;
     let elem_bytes = 2_usize;
 
     let mut group = c.benchmark_group("gated_rms_norm");
@@ -94,6 +95,7 @@ fn bench_gated_rms_norm(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(10));
 
     for &dim in &[2048u32, 8192] {
+        let gate_stride: u32 = dim;
         let buf_bytes = batch as usize * dim as usize * elem_bytes;
         let input = gpu::gpu_alloc_zeroed(stream, buf_bytes).unwrap();
         let gate = gpu::gpu_alloc_zeroed(stream, buf_bytes).unwrap();
@@ -113,7 +115,11 @@ fn bench_gated_rms_norm(c: &mut Criterion) {
                         &output as *const u64 as *mut c_void,
                         &dim as *const u32 as *mut c_void,
                         &eps as *const f32 as *mut c_void,
+                        &gate_stride as *const u32 as *mut c_void,
+                        &group_size as *const u32 as *mut c_void,
                     ];
+                    // SAFETY: `params` matches `gated_rms_norm`'s 8-parameter ABI and all device
+                    // pointers were allocated above with matching byte lengths.
                     unsafe {
                         gpu::launch(
                             reg,

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::super::{WeightDtype, WeightTensor, evict_page_cache};
-use super::{SafetensorsIndex, check_oom_guard};
+use super::{SafetensorsIndex, check_oom_guard, resolve_shard_path};
 use crate::gpu::GpuBackend;
 
 pub(super) fn read_index_shards(index_path: &Path) -> Result<HashMap<String, Vec<String>>> {
@@ -45,7 +45,7 @@ pub(super) fn load_sharded(
     let initial_free = gpu.free_memory()?;
 
     for (i, (shard_name, tensor_names)) in shard_to_tensors.iter().enumerate() {
-        let shard_path = model_dir.join(shard_name);
+        let shard_path = resolve_shard_path(model_dir, shard_name)?;
         tracing::info!(
             "Loading shard {}/{}: {} ({} tensors)",
             i + 1,
@@ -56,14 +56,15 @@ pub(super) fn load_sharded(
 
         let file = std::fs::File::open(&shard_path)
             .with_context(|| format!("Failed to open {}", shard_path.display()))?;
-        // SAFETY: model shards are read-only artifacts owned by the
-        // serving process; we open them O_RDONLY and never write back.
-        // `memmap2::map` is unsafe because the kernel cannot prevent
-        // another process from truncating or modifying the file
-        // mid-mapping, which would corrupt or SIGBUS reads. Atlas's
-        // deployment model treats the model directory as immutable
-        // ground truth — any concurrent mutation by an external actor
-        // is a deployment-layer bug, not a runtime concern.
+        anyhow::ensure!(
+            file.metadata()?.is_file(),
+            "Refusing to mmap non-regular shard file {}",
+            shard_path.display()
+        );
+        // SAFETY: `resolve_shard_path` restricted `shard_path` to a single normal
+        // filename resolving inside `model_dir` and `file.metadata()?.is_file()`
+        // confirmed the open descriptor is a regular file. Model shards are read-only
+        // artifacts opened `O_RDONLY` and never mutated by the serving process.
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
         let tensors = safetensors::SafeTensors::deserialize(&mmap)?;
 
@@ -143,9 +144,13 @@ pub(super) fn load_single(
     skip_fn: &dyn Fn(&str) -> bool,
 ) -> Result<HashMap<String, WeightTensor>> {
     let file = std::fs::File::open(path)?;
-    // SAFETY: same model-shard immutability invariant as the multi-shard
-    // path above — see the SAFETY comment in `load_shard`. Single-shard
-    // loader uses the same O_RDONLY + read-only `map` pattern.
+    anyhow::ensure!(
+        file.metadata()?.is_file(),
+        "Refusing to mmap non-regular safetensors file {}",
+        path.display()
+    );
+    // SAFETY: `file.metadata()?.is_file()` confirmed a regular file opened `O_RDONLY`;
+    // model checkpoints are immutable read-only artifacts never written by this process.
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
     let tensors = safetensors::SafeTensors::deserialize(&mmap)?;
 

@@ -24,9 +24,10 @@ ENGINE_VERSION="${FLUX_ENGINE_VERSION:-$(sed -n '/^\[workspace\.package\]/,/^\[/
 ENGINE_VERSION="${ENGINE_VERSION:-1.3.0}"
 IMAGE_TAG="${FLUX_OFFLINE_IMAGE_TAG:-flux-engine:v${ENGINE_VERSION}-gb10-offline}"
 
-CUDA_DEVEL_IMAGE="nvidia/cuda:13.0.0-devel-ubuntu24.04@sha256:1e8ac7a54c184a1af8ef2167f28fa98281892a835c981ebcddb1fad04bdd452d"
-CUDA_RUNTIME_IMAGE="nvidia/cuda:13.0.0-runtime-ubuntu24.04@sha256:95318efecfd68ab3d109da5277863257b06137c84f34a87f38de970d5cd035d3"
+CUDA_DEVEL_IMAGE="nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301dea2c162444795462ce17a05f6a516e5a75944b57af5b88540a1a2266"
+CUDA_RUNTIME_IMAGE="nvidia/cuda:13.0.3-runtime-ubuntu24.04@sha256:76f46f3e649824ebd3685d3d86c42b0ea62af04f59242f419f56cd5804a72efb"
 RUST_IMAGE="rust:1.93.1-bookworm@sha256:7c4ae649a84014c467d79319bbf17ce2632ae8b8be123ac2fb2ea5be46823f31"
+NCCL_DEBS_DIR="${FLUX_OFFLINE_NCCL_DEBS_DIR:-${BUNDLE_DIR}.nccl-debs}"
 
 prefetch_bundle() {
   echo "[1/4] Auditing pinned git commit ${COMMIT_SHA} for zero prebuilt kernels..."
@@ -92,10 +93,28 @@ PY
     --root "${BUNDLE_DIR}"
 
   if command -v docker >/dev/null 2>&1; then
-    echo "[info] Ensuring digest-pinned upstream CUDA 13.0 & Rust 1.93.1 base layers are present locally..."
+    echo "[info] Ensuring digest-pinned upstream CUDA 13.0.3 & Rust 1.93.1 base layers are present locally..."
     docker pull --platform linux/arm64 "${CUDA_DEVEL_IMAGE}"
     docker pull --platform linux/arm64 "${CUDA_RUNTIME_IMAGE}"
     docker pull --platform linux/arm64 "${RUST_IMAGE}"
+
+    echo "[info] Prefetching verified NVIDIA libnccl2 + libnccl-dev packages outside audited source tree -> ${NCCL_DEBS_DIR}..."
+    rm -rf "${NCCL_DEBS_DIR}"
+    mkdir -p "${NCCL_DEBS_DIR}"
+    docker run --rm --platform linux/arm64 \
+      -v "${NCCL_DEBS_DIR}:/out" \
+      "${CUDA_DEVEL_IMAGE}" \
+      bash -euo pipefail -c '
+        apt-get -o Acquire::Retries=5 update -qq
+        cd /out
+        apt-get -o Acquire::Retries=5 download libnccl2 libnccl-dev
+        NCCL_VER="$(dpkg-deb -f libnccl2_*.deb Version)"
+        dpkg --compare-versions "${NCCL_VER}" ge "2.28" || {
+          echo "ERROR: prefetched libnccl2 ${NCCL_VER} < 2.28" >&2
+          exit 1
+        }
+        sha256sum *.deb > SHA256SUMS
+      '
   fi
 
   echo "[READY] Sealed offline source bundle prepared at: ${BUNDLE_DIR}"
@@ -108,10 +127,21 @@ build_docker_offline() {
   fi
   local pinned_sha
   pinned_sha="$(cat "${BUNDLE_DIR}/PINNED_COMMIT_SHA.txt")"
+  local -a nccl_ctx_args=()
+  if [[ -d "${NCCL_DEBS_DIR}" ]]; then
+    if [[ -f "${NCCL_DEBS_DIR}/SHA256SUMS" ]]; then
+      (cd "${NCCL_DEBS_DIR}" && sha256sum -c SHA256SUMS)
+    fi
+    nccl_ctx_args=(--build-context "nccl-debs=${NCCL_DEBS_DIR}")
+  else
+    echo "ERROR: Offline libnccl package directory not found at ${NCCL_DEBS_DIR}. Run 'prefetch' first or set FLUX_OFFLINE_NCCL_DEBS_DIR." >&2
+    exit 1
+  fi
   echo "[AIRGAP-DOCKER] Building ${IMAGE_TAG} from ${BUNDLE_DIR} (commit ${pinned_sha}) with --network=none..."
   DOCKER_BUILDKIT=1 docker build \
     --network=none \
     --platform linux/arm64 \
+    "${nccl_ctx_args[@]}" \
     --build-arg FLUX_ENGINE_VERSION="${ENGINE_VERSION}" \
     --build-arg FLUX_SOURCE_COMMIT="${pinned_sha}" \
     --build-arg FLUX_TARGET_MODEL="${TARGET_MODELS}" \

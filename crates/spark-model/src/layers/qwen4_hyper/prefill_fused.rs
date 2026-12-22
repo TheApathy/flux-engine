@@ -1027,14 +1027,29 @@ fn kernels(gpu: &dyn GpuBackend) -> Result<Kernels> {
 #[derive(Clone, Copy)]
 struct Scratch {
     rows: usize,
+    h: usize,
+    hc: usize,
+    rank: usize,
     weights: DevicePtr, // dequantized down|inject rows [(R+hc), hc*H] bf16
-    folded: DevicePtr,  // [hc][R+hc][H] bf16
-    up: DevicePtr,      // [hc*H, R] bf16
+    weights_bytes: usize,
+    folded: DevicePtr, // [hc][R+hc][H] bf16
+    up: DevicePtr,     // [hc*H, R] bf16
     up_bytes: usize,
     rstd: DevicePtr,    // [rows, hc] f32
     down: DevicePtr,    // [rows, R] bf16 (disjoint from arena gate_logits / token_to_perm)
     partial: DevicePtr, // [hc][rows][R+hc] f32
     partial_bytes: usize,
+}
+
+#[inline]
+const fn scratch_geometry_matches(
+    s: &Scratch,
+    rows: usize,
+    h: usize,
+    hc: usize,
+    rank: usize,
+) -> bool {
+    s.rows >= rows && s.h == h && s.hc == hc && s.rank == rank
 }
 
 fn scratch(
@@ -1049,6 +1064,7 @@ fn scratch(
     let rows = rows.max(crate::layers::qwen4_prefill_moe::max_chunk_rows());
     let n = rank + hc;
     let fused_prep = fused_prep_selected();
+    let required_weights_bytes = if fused_prep { 16 } else { n * hc * h * 2 };
     let required_up_bytes = if !fused_prep || need_separate_up {
         hc * h * rank * 2
     } else {
@@ -1075,9 +1091,14 @@ fn scratch(
         Ok(ptr)
     };
     if let Some(mut s) = guard.as_ref().copied()
-        && s.rows >= rows
+        && scratch_geometry_matches(&s, rows, h, hc, rank)
     {
         let mut grown = false;
+        if s.weights_bytes < required_weights_bytes {
+            s.weights = alloc(required_weights_bytes)?;
+            s.weights_bytes = required_weights_bytes;
+            grown = true;
+        }
         if s.partial_bytes < required_partial_bytes {
             s.partial = alloc(required_partial_bytes)?;
             s.partial_bytes = required_partial_bytes;
@@ -1090,8 +1111,11 @@ fn scratch(
         }
         if grown {
             tracing::info!(
-                "{SELECTOR}: scratch grown in-place rows={} up_bytes={} partial_bytes={}",
+                "{SELECTOR}: scratch grown in-place rows={} h={} hc={} rank={} up_bytes={} partial_bytes={}",
                 s.rows,
+                s.h,
+                s.hc,
+                s.rank,
                 s.up_bytes,
                 s.partial_bytes
             );
@@ -1102,7 +1126,11 @@ fn scratch(
     // Earlier blocks are intentionally leaked (grow-only, in-flight safety).
     let s = Scratch {
         rows,
-        weights: alloc(if fused_prep { 16 } else { n * hc * h * 2 })?,
+        h,
+        hc,
+        rank,
+        weights: alloc(required_weights_bytes)?,
+        weights_bytes: required_weights_bytes,
         folded: alloc(hc * n * h * 2)?,
         up: alloc(required_up_bytes)?,
         up_bytes: required_up_bytes,
@@ -1112,7 +1140,7 @@ fn scratch(
         partial_bytes: required_partial_bytes,
     };
     tracing::info!(
-        "{SELECTOR}: scratch allocated rows={rows} up_bytes={required_up_bytes} partial_bytes={required_partial_bytes}"
+        "{SELECTOR}: scratch allocated rows={rows} h={h} hc={hc} rank={rank} up_bytes={required_up_bytes} partial_bytes={required_partial_bytes}"
     );
     *guard = Some(s);
     Ok(s)
@@ -1144,6 +1172,11 @@ fn strip_pending_safe(
     if let Some(c) = p.combine {
         if !c.slot_corrections.is_null() {
             // slot_r2 preflight/commit tracks full-chunk row counts once per layer.
+            return false;
+        }
+        if c.shared_mxfp8 {
+            // Strip-mining slices `shared_out` at BF16 stride (`h * 2`), which
+            // cannot address packed MXFP8 `(slot_q [N, H], slot_s [N, H/32])`.
             return false;
         }
         let k = c.topk as usize;
@@ -2363,8 +2396,11 @@ impl Qwen4HyperConnection {
                         && disjoint(hyper, num_tokens * r * 2, mixed, num_tokens * h * 2)
                         && disjoint(residual, num_tokens * r * 2, mixed, num_tokens * h * 2)
                         && let Some(np_k) = bm64_mxfp8_nopending_nvfp4_kernel(gpu)
-                    {
-                        Some((pk_mx, pu_mx, np_k))
+                        && let Some(nvfp4_dst) =
+                            crate::layers::qwen4_fast_proj::nvfp4::reserve_prequant_nvfp4_128x4(
+                                gpu, num_tokens, h,
+                            )? {
+                        Some((pk_mx, pu_mx, np_k, nvfp4_dst))
                     } else {
                         None
                     };
@@ -2376,6 +2412,7 @@ impl Qwen4HyperConnection {
             let mut mx_folded_ptr = s.folded;
             let mut mx_up_ptr = s.up;
             let mut mx_weights_cached = false;
+            let mut bf16_folded_ready = !fused_prep;
             let (scale2_down, scale2_inject) = if fused_prep {
                 ensure!(
                     !self.down.weight.is_null()
@@ -2396,7 +2433,7 @@ impl Qwen4HyperConnection {
                         bm64_mxfp8_combine_admitted.map(|(pk_mx, pu_mx, _, _)| (pk_mx, pu_mx))
                     })
                     .or_else(|| {
-                        bm64_mxfp8_nopending_admitted.map(|(pk_mx, pu_mx, _)| (pk_mx, pu_mx))
+                        bm64_mxfp8_nopending_admitted.map(|(pk_mx, pu_mx, _, _)| (pk_mx, pu_mx))
                     });
                 if let Some((pk_mx, pu_mx)) = mx_prep {
                     let cache_key: Option<MhcMxfp8CacheKey> = if mhc_mxfp8_weight_cache_enabled()
@@ -2474,6 +2511,7 @@ impl Qwen4HyperConnection {
                 } else if strip_w4_k.is_none() {
                     let pk = prep_kernel(gpu)?;
                     self.launch_prep_weights(gpu, pk, inject, s.folded, None, stream)?;
+                    bf16_folded_ready = true;
                     static LOGGED_PREP: std::sync::Once = std::sync::Once::new();
                     LOGGED_PREP.call_once(|| {
                         tracing::info!(
@@ -2738,11 +2776,8 @@ impl Qwen4HyperConnection {
                         stream,
                     )?;
                     bm64_done = true;
-                } else if let Some((_, _, np_k)) = bm64_mxfp8_nopending_admitted
-                    && let Some((a_packed, a_scale, a_scale2)) =
-                        crate::layers::qwen4_fast_proj::nvfp4::reserve_prequant_nvfp4_128x4(
-                            gpu, num_tokens, h,
-                        )?
+                } else if let Some((_, _, np_k, (a_packed, a_scale, a_scale2))) =
+                    bm64_mxfp8_nopending_admitted
                 {
                     let mixed_kernel_arg = if skip_mixed_bf16 {
                         DevicePtr::NULL
@@ -3066,6 +3101,12 @@ impl Qwen4HyperConnection {
                     );
                 });
             } else if !bm64_done {
+                // Ensure `s.folded` contains valid BF16 folded weights even if
+                // MXFP8 prep skipped BF16 `launch_prep_weights` earlier.
+                if fused_prep && !bf16_folded_ready {
+                    let pk = prep_kernel(gpu)?;
+                    self.launch_prep_weights(gpu, pk, inject, s.folded, None, stream)?;
+                }
                 let mut down = s.down;
                 // ATLAS_QWEN4_PREFILL_MHC_FUSED=injgemm: the pending injection, rstd,
                 // the four projections and their combine in one kernel (byte-identical).
@@ -4546,5 +4587,64 @@ mod gpu_parity_tests {
                 assert!(amax_rel < 0.02, "{tag} rows={rows} amax_rel={amax_rel}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod p0_p1_regression_tests {
+    use super::*;
+
+    #[test]
+    fn strip_pending_safe_rejects_shared_mxfp8_and_scratch_keys_on_full_geometry() {
+        let h = 2560usize;
+        let num_tokens = 2048usize;
+        let hyper = DevicePtr(0x10_0000);
+        let residual = DevicePtr(0x200_0000);
+        let mixed = DevicePtr(0x400_0000);
+        let pending = PendingInject {
+            hyper,
+            core: DevicePtr::NULL,
+            residual,
+            rows: num_tokens,
+            combine: Some(MoeCombine {
+                slot_scales: DevicePtr(0x1000_0000),
+                slot_corrections: DevicePtr::NULL,
+                expert_out: DevicePtr(0x2000_0000),
+                token_to_perm: DevicePtr(0x3000_0000),
+                topk_weights: DevicePtr(0x4000_0000),
+                shared_out: DevicePtr(0x5000_0000),
+                gate_input: DevicePtr::NULL,
+                shared_gate: DevicePtr(0x6000_0000),
+                gate_scalars: DevicePtr(0x7000_0000),
+                topk: 8,
+                mxfp4: true,
+                shared_mxfp8: true,
+            }),
+        };
+        assert!(
+            !strip_pending_safe(Some(&pending), hyper, residual, mixed, num_tokens, h),
+            "P0-10 witness W_HYPER_STRIP_OOB: shared_mxfp8 must be rejected from strip-mining"
+        );
+
+        let cached = Scratch {
+            rows: 4096,
+            h: 2048,
+            hc: 4,
+            rank: 256,
+            weights: DevicePtr(1),
+            weights_bytes: 16,
+            folded: DevicePtr(2),
+            up: DevicePtr(3),
+            up_bytes: 16,
+            rstd: DevicePtr(4),
+            down: DevicePtr(5),
+            partial: DevicePtr(6),
+            partial_bytes: 16,
+        };
+        assert!(scratch_geometry_matches(&cached, 4096, 2048, 4, 256));
+        assert!(
+            !scratch_geometry_matches(&cached, 4096, 2560, 4, 320),
+            "P1-11 witness W_HYPER_SCRATCH_SWAP: in-process model swap must invalidate Scratch"
+        );
     }
 }

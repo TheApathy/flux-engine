@@ -229,7 +229,7 @@ impl QuantizedWeight {
         let Some(cache) = transform_cache::get() else {
             return self.transpose_for_gemm(gpu, n, k);
         };
-        let (w_len, s_len) = transform_cache::transposed_lens(n, k);
+        let (w_len, s_len) = transform_cache::transposed_lens(n, k)?;
 
         if let Some(ptrs) = cache.load_parts(slot, gpu, &[w_len, s_len]) {
             let hit = QuantizedWeight {
@@ -287,7 +287,10 @@ impl QuantizedWeight {
         // are zero; the kernel's C stores are guarded by the logical N.
         // For N already divisible by 64 (all FFN/attention weights) this is
         // identical to the previous tight layout.
-        let n_pad = n.div_ceil(64) * 64;
+        let n_pad = n
+            .div_ceil(64)
+            .checked_mul(64)
+            .ok_or_else(|| anyhow::anyhow!("quantized transpose padded N overflow"))?;
         let num_groups = k / GROUP_SIZE;
 
         // Fast path: transpose packed weights and scales directly on GPU using
@@ -352,13 +355,15 @@ impl QuantizedWeight {
 
         // Fallback: odd-N padded weights (e.g. vocab-sized lm_head) or backends
         // without the `transpose_u8` kernel (e.g. CPU mock tests).
+        let mut allocs = crate::device_allocations::DeviceAllocations::new(gpu);
         let t_buf = transpose_u8_rows_padded(gpu, self.weight, n, half_k, n_pad)?;
-        let new_weight = gpu.alloc(t_buf.len())?;
+        let new_weight = allocs.alloc(t_buf.len())?;
         gpu.copy_h2d(&t_buf, new_weight)?;
 
         let st_buf = transpose_u8_rows_padded(gpu, self.weight_scale, n, num_groups, n_pad)?;
-        let new_scale = gpu.alloc(st_buf.len())?;
+        let new_scale = allocs.alloc(st_buf.len())?;
         gpu.copy_h2d(&st_buf, new_scale)?;
+        allocs.commit();
 
         Ok(QuantizedWeight {
             weight: new_weight,
@@ -387,7 +392,10 @@ impl QuantizedWeight {
             !weight_destination.is_null() && !scale_destination.is_null(),
             "quantized transpose destinations must be non-null"
         );
-        let n_pad = n.div_ceil(64) * 64;
+        let n_pad = n
+            .div_ceil(64)
+            .checked_mul(64)
+            .ok_or_else(|| anyhow::anyhow!("quantized transpose padded N overflow"))?;
         if try_gpu_transpose_pair(
             gpu,
             self.weight,

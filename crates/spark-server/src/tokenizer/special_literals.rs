@@ -51,15 +51,21 @@ pub(super) struct SpecialLiterals {
 pub(crate) struct Escaped<'a> {
     pub(crate) messages: Cow<'a, [Value]>,
     pub(super) tools: Option<Cow<'a, [Value]>>,
+    pub(super) response_format: Option<Cow<'a, Value>>,
     originals: Vec<String>,
 }
 
 impl<'a> Escaped<'a> {
     /// The request as-is (`--allow-special-tokens-in-content`).
-    pub(super) fn unescaped(messages: &'a [Value], tools: Option<&'a [Value]>) -> Self {
+    pub(super) fn unescaped(
+        messages: &'a [Value],
+        tools: Option<&'a [Value]>,
+        response_format: Option<&'a Value>,
+    ) -> Self {
         Self {
             messages: Cow::Borrowed(messages),
             tools: tools.map(Cow::Borrowed),
+            response_format: response_format.map(Cow::Borrowed),
             originals: Vec::new(),
         }
     }
@@ -110,20 +116,37 @@ impl SpecialLiterals {
     }
 
     /// Swap special literals (and stray placeholder brackets) in every string
-    /// of `messages` and `tools`. Borrows unchanged input.
+    /// of `messages`, `tools`, and `response_format`. Borrows unchanged input.
     pub(super) fn escape<'a>(
         &self,
         messages: &'a [Value],
         tools: Option<&'a [Value]>,
+        response_format: Option<&'a Value>,
     ) -> Escaped<'a> {
         let mut originals = Vec::new();
         let messages = self.escape_values(messages, &mut originals);
         let tools = tools.map(|tools| self.escape_values(tools, &mut originals));
+        let response_format =
+            response_format.map(|rf| self.escape_single_value(rf, &mut originals));
         Escaped {
             messages,
             tools,
+            response_format,
             originals,
         }
+    }
+
+    fn escape_single_value<'a>(
+        &self,
+        value: &'a Value,
+        originals: &mut Vec<String>,
+    ) -> Cow<'a, Value> {
+        if !self.needs_escape(value) {
+            return Cow::Borrowed(value);
+        }
+        let mut cloned = value.clone();
+        self.escape_value(&mut cloned, originals);
+        Cow::Owned(cloned)
     }
 
     fn escape_values<'a>(

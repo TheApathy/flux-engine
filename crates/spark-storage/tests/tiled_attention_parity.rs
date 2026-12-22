@@ -59,11 +59,11 @@ fn run_gpu(tile_size: usize, q: &[bf16], k: &[bf16], v: &[bf16], block_table: &[
     let output_dev = DeviceBuffer::new(NUM_SEQS * NUM_Q_HEADS * HEAD_DIM * 2).unwrap();
     copy_h_to_d_group(
         &[
-            HostToDeviceCopy::new(q_dev.ptr, q),
-            HostToDeviceCopy::new(k_dev.ptr, k),
-            HostToDeviceCopy::new(v_dev.ptr, v),
+            HostToDeviceCopy::new(q_dev.ptr(), q),
+            HostToDeviceCopy::new(k_dev.ptr(), k),
+            HostToDeviceCopy::new(v_dev.ptr(), v),
         ],
-        ctx.stream,
+        ctx.stream(),
     )
     .unwrap();
     attn.begin_step(&ctx, NUM_SEQS).unwrap();
@@ -79,20 +79,20 @@ fn run_gpu(tile_size: usize, q: &[bf16], k: &[bf16], v: &[bf16], block_table: &[
         let counts = vec![n as i32; NUM_SEQS];
         copy_h_to_d_group(
             &[
-                HostToDeviceCopy::new(tile_blocks_dev.ptr, &tile),
-                HostToDeviceCopy::new(tile_counts_dev.ptr, &counts),
+                HostToDeviceCopy::new(tile_blocks_dev.ptr(), &tile),
+                HostToDeviceCopy::new(tile_counts_dev.ptr(), &counts),
             ],
-            ctx.stream,
+            ctx.stream(),
         )
         .unwrap();
         let (s_blk, s_tok, s_kvh) = attn.paged_strides();
         attn.step_tile(
             &ctx,
-            q_dev.ptr,
-            k_dev.ptr,
-            v_dev.ptr,
-            tile_blocks_dev.ptr,
-            tile_counts_dev.ptr,
+            q_dev.ptr(),
+            k_dev.ptr(),
+            v_dev.ptr(),
+            tile_blocks_dev.ptr(),
+            tile_counts_dev.ptr(),
             NUM_SEQS,
             s_blk,
             s_tok,
@@ -101,9 +101,9 @@ fn run_gpu(tile_size: usize, q: &[bf16], k: &[bf16], v: &[bf16], block_table: &[
         )
         .unwrap();
     }
-    attn.finalize(&ctx, output_dev.ptr, NUM_SEQS).unwrap();
+    attn.finalize(&ctx, output_dev.ptr(), NUM_SEQS).unwrap();
     let mut out = vec![bf16::from_f32(0.0); NUM_SEQS * NUM_Q_HEADS * HEAD_DIM];
-    copy_d_to_h(&mut out, output_dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut out, output_dev.ptr(), ctx.stream()).unwrap();
     out
 }
 

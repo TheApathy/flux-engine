@@ -926,9 +926,20 @@ pub fn compute_hessian_rayleigh_scale(
     cols: usize,
     hessian: Option<&[f32]>,
 ) -> f32 {
+    let Some(expected) = rows.checked_mul(cols) else {
+        return 1.0;
+    };
+    if expected == 0 || w_true.len() != expected || w_tilde.len() != expected {
+        return 1.0;
+    }
+    if let Some(h) = hessian
+        && cols.checked_mul(cols) != Some(h.len())
+    {
+        return 1.0;
+    }
     let mut num = 0.0f64;
     let mut den = 0.0f64;
-    let mut h_wq_buf = vec![0.0f32; cols];
+    let mut h_wq_buf = vec![0.0f64; cols];
     if let Some(h) = hessian {
         for r in 0..rows {
             let wt = &w_true[r * cols..(r + 1) * cols];
@@ -938,13 +949,14 @@ pub fn compute_hessian_rayleigh_scale(
                 if v == 0.0 {
                     continue;
                 }
+                let vf = f64::from(v);
                 let h_row = &h[c1 * cols..(c1 + 1) * cols];
                 for (dst, &hv) in h_wq_buf.iter_mut().zip(h_row.iter()) {
-                    *dst += v * hv;
+                    *dst += vf * f64::from(hv);
                 }
             }
             for c2 in 0..cols {
-                let hw = f64::from(h_wq_buf[c2]);
+                let hw = h_wq_buf[c2];
                 num += f64::from(wt[c2]) * hw;
                 den += f64::from(wq[c2]) * hw;
             }
@@ -958,7 +970,12 @@ pub fn compute_hessian_rayleigh_scale(
         }
     }
     if den > 1e-30 && num > 0.0 {
-        (num / den) as f32
+        let ratio = (num / den) as f32;
+        if ratio.is_finite() && ratio > 0.0 {
+            ratio
+        } else {
+            1.0
+        }
     } else {
         1.0
     }
@@ -973,19 +990,21 @@ fn quantize_group16_e8(
     radius: u8,
 ) -> (u8, u16, u16, [f32; 16]) {
     let mut g_amax = 0.0f32;
-    let mut g_sq = 0.0f32;
+    let mut g_sq = 0.0f64;
     for &v in w16 {
         let a = v.abs();
         if a > g_amax {
             g_amax = a;
         }
-        g_sq += v * v;
+        let vf = f64::from(v);
+        g_sq += vf * vf;
     }
     if g_amax == 0.0 || alpha_init <= 0.0 {
         return (0, 0, 0, [0.0f32; 16]);
     }
 
-    let est_scale = (g_sq.sqrt() / 3.2).max(g_amax / 2.8) / alpha_init;
+    let est_scale =
+        ((g_sq.sqrt() / 3.2).max(f64::from(g_amax) / 2.8) / f64::from(alpha_init)) as f32;
     let b_center = f32_to_ue4m3(est_scale).max(1);
     let b_lo = b_center.saturating_sub(radius).max(1);
     let b_hi = b_center.saturating_add(radius).min(0x7E);
@@ -998,24 +1017,23 @@ fn quantize_group16_e8(
 
     for b in b_lo..=b_hi {
         let sb = ue4m3_to_f32(b);
-        let eff_s = alpha_init * sb;
+        let eff_s = f64::from(alpha_init) * f64::from(sb);
         if eff_s <= 0.0 {
             continue;
         }
-        let inv_s = 1.0 / eff_s;
         let mut x0 = [0.0f32; 8];
         let mut x1 = [0.0f32; 8];
         for j in 0..8 {
-            x0[j] = w16[j] * inv_s;
-            x1[j] = w16[8 + j] * inv_s;
+            x0[j] = (f64::from(w16[j]) / eff_s) as f32;
+            x1[j] = (f64::from(w16[8 + j]) / eff_s) as f32;
         }
         let (c0, u0) = cb.encode_conway_sloane_exact(&x0);
         let (c1, u1) = cb.encode_conway_sloane_exact(&x1);
 
         let mut err = 0.0f64;
         for j in 0..8 {
-            let d0 = f64::from(w16[j] - eff_s * u0[j]);
-            let d1 = f64::from(w16[8 + j] - eff_s * u1[j]);
+            let d0 = f64::from(w16[j]) - eff_s * f64::from(u0[j]);
+            let d1 = f64::from(w16[8 + j]) - eff_s * f64::from(u1[j]);
             err += f64::from(h_diag16[j]) * d0 * d0 + f64::from(h_diag16[8 + j]) * d1 * d1;
         }
         if err < best_err {
@@ -1170,12 +1188,27 @@ fn quantize_e8_nvfp4_inner(
     if rows == 0 || cols == 0 || !cols.is_multiple_of(NVFP4_BLOCK_SIZE) {
         return Err(E8Nvfp4Error::InvalidDimensions { rows, cols });
     }
-    if weights.len() != rows * cols {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or(E8Nvfp4Error::InvalidDimensions { rows, cols })?;
+    if weights.len() != expected {
         return Err(E8Nvfp4Error::LengthMismatch {
             name: "weights",
-            expected: rows * cols,
+            expected,
             actual: weights.len(),
         });
+    }
+    if let Some(h) = hessian {
+        let expected_h = cols
+            .checked_mul(cols)
+            .ok_or(E8Nvfp4Error::InvalidDimensions { rows: cols, cols })?;
+        if h.len() != expected_h {
+            return Err(E8Nvfp4Error::LengthMismatch {
+                name: "hessian",
+                expected: expected_h,
+                actual: h.len(),
+            });
+        }
     }
     if let Some(h) = hessian
         && h.len() != cols * cols
@@ -1245,21 +1278,24 @@ fn quantize_e8_nvfp4_inner(
 
                     let mut target0 = [0.0f32; 8];
                     let mut g_amax = 0.0f32;
-                    let mut g_sq = 0.0f32;
+                    let mut g_sq = 0.0f64;
                     for j in 0..8 {
                         let t0 = (f64::from(w_row[c_base + j]) + delta0[j]) as f32;
                         target0[j] = t0;
                         g_amax = g_amax.max(t0.abs());
-                        g_sq += t0 * t0;
+                        let t0_f64 = f64::from(t0);
+                        g_sq += t0_f64 * t0_f64;
                         let t1_est = (f64::from(w_row[c_base + 8 + j]) + s1_prior[j]) as f32;
                         g_amax = g_amax.max(t1_est.abs());
-                        g_sq += t1_est * t1_est;
+                        let t1_f64 = f64::from(t1_est);
+                        g_sq += t1_f64 * t1_f64;
                     }
                     if g_amax == 0.0 {
                         continue;
                     }
 
-                    let est_scale = (g_sq.sqrt() / 3.2).max(g_amax / 2.8) / alpha_init;
+                    let est_scale = ((g_sq.sqrt() / 3.2).max(f64::from(g_amax) / 2.8)
+                        / f64::from(alpha_init)) as f32;
                     let b_center = f32_to_ue4m3(est_scale).max(1);
                     let b_lo = b_center.saturating_sub(cfg.scale_search_radius).max(1);
                     let b_hi = b_center.saturating_add(cfg.scale_search_radius).min(0x7E);
@@ -1273,20 +1309,19 @@ fn quantize_e8_nvfp4_inner(
 
                     for b in b_lo..=b_hi {
                         let sb = ue4m3_to_f32(b);
-                        let eff_s = alpha_init * sb;
+                        let eff_s = f64::from(alpha_init) * f64::from(sb);
                         if eff_s <= 0.0 {
                             continue;
                         }
-                        let inv_s = 1.0 / eff_s;
                         let mut x0 = [0.0f32; 8];
                         for j in 0..8 {
-                            x0[j] = target0[j] * inv_s;
+                            x0[j] = (f64::from(target0[j]) / eff_s) as f32;
                         }
                         let (c0, u0) = cb.encode_conway_sloane_exact(&x0);
 
                         let mut e0_orig = [0.0f64; 8];
                         for j in 0..8 {
-                            e0_orig[j] = f64::from(w_row[c_base + j] - eff_s * u0[j]);
+                            e0_orig[j] = f64::from(w_row[c_base + j]) - eff_s * f64::from(u0[j]);
                         }
                         let mut delta1 = s1_prior;
                         for (i, &ei) in e0_orig.iter().enumerate() {
@@ -1302,14 +1337,14 @@ fn quantize_e8_nvfp4_inner(
                         let mut x1 = [0.0f32; 8];
                         for j in 0..8 {
                             target1[j] = (f64::from(w_row[c_base + 8 + j]) + delta1[j]) as f32;
-                            x1[j] = target1[j] * inv_s;
+                            x1[j] = (f64::from(target1[j]) / eff_s) as f32;
                         }
                         let (c1, u1) = cb.encode_conway_sloane_exact(&x1);
 
                         let mut loss = 0.0f64;
                         for j in 0..8 {
-                            let q0 = f64::from(target0[j] - eff_s * u0[j]);
-                            let q1 = f64::from(target1[j] - eff_s * u1[j]);
+                            let q0 = f64::from(target0[j]) - eff_s * f64::from(u0[j]);
+                            let q1 = f64::from(target1[j]) - eff_s * f64::from(u1[j]);
                             loss += f64::from(h_diag[c_base + j]) * q0 * q0
                                 + f64::from(h_diag[c_base + 8 + j]) * q1 * q1;
                         }
@@ -1324,17 +1359,18 @@ fn quantize_e8_nvfp4_inner(
                     }
 
                     let sb = ue4m3_to_f32(best_b);
-                    let eff_s = alpha_init * sb;
+                    let eff_s = f64::from(alpha_init) * f64::from(sb);
                     block_scales_ue4m3[r * n_groups16 + g16] = best_b;
                     codes[r * n_blocks8 + b8_first] = best_c0;
                     codes[r * n_blocks8 + b8_second] = best_c1;
                     for j in 0..8 {
                         w_tilde[r * cols + c_base + j] = sb * best_u0[j];
                         w_tilde[r * cols + c_base + 8 + j] = sb * best_u1[j];
-                        e_orig[r * cols + c_base + j] =
-                            f64::from(weights[r * cols + c_base + j] - eff_s * best_u0[j]);
+                        e_orig[r * cols + c_base + j] = f64::from(weights[r * cols + c_base + j])
+                            - eff_s * f64::from(best_u0[j]);
                         e_orig[r * cols + c_base + 8 + j] =
-                            f64::from(weights[r * cols + c_base + 8 + j] - eff_s * best_u1[j]);
+                            f64::from(weights[r * cols + c_base + 8 + j])
+                                - eff_s * f64::from(best_u1[j]);
                     }
                 }
             }
@@ -1404,12 +1440,27 @@ impl E8Nvfp4QuantizedMatrix {
     }
 
     /// Dequantize to row-major `Vec<f32>` (`[rows, cols]`) via the GPU-identical `E2M1x8` unpacker.
+    ///
+    /// Returns an empty vector if dimensions or internal buffer lengths are inconsistent.
     #[must_use]
     pub fn dequantize_f32(&self) -> Vec<f32> {
-        let cb = global_e8_codebook();
+        if self.rows == 0 || self.cols == 0 || !self.cols.is_multiple_of(16) {
+            return Vec::new();
+        }
         let n_groups16 = self.cols / 16;
         let n_blocks8 = self.cols / 8;
-        let mut out = vec![0.0f32; self.rows * self.cols];
+        let (Some(total), Some(expected_scales), Some(expected_codes)) = (
+            self.rows.checked_mul(self.cols),
+            self.rows.checked_mul(n_groups16),
+            self.rows.checked_mul(n_blocks8),
+        ) else {
+            return Vec::new();
+        };
+        if self.block_scales_ue4m3.len() != expected_scales || self.codes.len() != expected_codes {
+            return Vec::new();
+        }
+        let cb = global_e8_codebook();
+        let mut out = vec![0.0f32; total];
         for r in 0..self.rows {
             for g16 in 0..n_groups16 {
                 let eff_s =
@@ -1474,12 +1525,27 @@ pub fn quantize_dense_nvfp4_reference(
     if rows == 0 || cols == 0 || !cols.is_multiple_of(NVFP4_BLOCK_SIZE) {
         return Err(E8Nvfp4Error::InvalidDimensions { rows, cols });
     }
-    if weights.len() != rows * cols {
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or(E8Nvfp4Error::InvalidDimensions { rows, cols })?;
+    if weights.len() != expected {
         return Err(E8Nvfp4Error::LengthMismatch {
             name: "weights",
-            expected: rows * cols,
+            expected,
             actual: weights.len(),
         });
+    }
+    if let Some(h) = hessian {
+        let expected_h = cols
+            .checked_mul(cols)
+            .ok_or(E8Nvfp4Error::InvalidDimensions { rows: cols, cols })?;
+        if h.len() != expected_h {
+            return Err(E8Nvfp4Error::LengthMismatch {
+                name: "hessian",
+                expected: expected_h,
+                actual: h.len(),
+            });
+        }
     }
     let amax = weights.iter().fold(0.0f32, |acc, &v| acc.max(v.abs()));
     let n_groups16 = cols / 16;
@@ -1531,17 +1597,35 @@ pub fn quantize_dense_nvfp4_reference(
 
 impl DenseNvfp4Matrix {
     /// Dequantize dense `NVFP4` matrix to row-major `Vec<f32>`.
+    ///
+    /// Returns an empty vector if dimensions or internal buffer lengths are inconsistent.
     #[must_use]
     pub fn dequantize_f32(&self) -> Vec<f32> {
+        if self.rows == 0 || self.cols == 0 || !self.cols.is_multiple_of(16) {
+            return Vec::new();
+        }
         let n_groups16 = self.cols / 16;
-        let mut out = vec![0.0f32; self.rows * self.cols];
+        let half_cols = self.cols / 2;
+        let (Some(total), Some(expected_scales), Some(expected_packed)) = (
+            self.rows.checked_mul(self.cols),
+            self.rows.checked_mul(n_groups16),
+            self.rows.checked_mul(half_cols),
+        ) else {
+            return Vec::new();
+        };
+        if self.block_scales_ue4m3.len() != expected_scales
+            || self.packed_e2m1.len() != expected_packed
+        {
+            return Vec::new();
+        }
+        let mut out = vec![0.0f32; total];
         for r in 0..self.rows {
             for g16 in 0..n_groups16 {
                 let eff_s =
                     self.tensor_scale * ue4m3_to_f32(self.block_scales_ue4m3[r * n_groups16 + g16]);
                 let base = r * self.cols + g16 * 16;
                 for pair in 0..8 {
-                    let byte = self.packed_e2m1[r * (self.cols / 2) + g16 * 8 + pair];
+                    let byte = self.packed_e2m1[r * half_cols + g16 * 8 + pair];
                     out[base + pair * 2] = eff_s * e2m1_nibble_to_f32(byte & 0x0F);
                     out[base + pair * 2 + 1] = eff_s * e2m1_nibble_to_f32(byte >> 4);
                 }
@@ -1569,8 +1653,18 @@ pub fn evaluate_quant_metrics(
     hessian: Option<&[f32]>,
     bits_per_weight: f64,
 ) -> QuantMetrics {
-    assert_eq!(w_true.len(), rows * cols, "w_true length mismatch");
-    assert_eq!(w_hat.len(), rows * cols, "w_hat length mismatch");
+    let total = rows.checked_mul(cols).expect("rows * cols overflow");
+    assert_eq!(w_true.len(), total, "w_true length mismatch");
+    assert_eq!(w_hat.len(), total, "w_hat length mismatch");
+    if total == 0 {
+        return QuantMetrics {
+            sqnr_db: 0.0,
+            hessian_sqnr_db: 0.0,
+            mse: 0.0,
+            cosine: 1.0,
+            bits_per_weight,
+        };
+    }
 
     let mut sig_sq = 0.0f64;
     let mut err_sq = 0.0f64;
@@ -1591,11 +1685,13 @@ pub fn evaluate_quant_metrics(
     } else {
         f64::INFINITY
     };
-    let mse = err_sq / ((rows * cols) as f64);
+    let mse = err_sq / (total as f64);
     let denom = (sig_sq * hat_sq).sqrt();
     let cosine = if denom > 0.0 { dot / denom } else { 1.0 };
 
-    let hessian_sqnr_db = if let Some(h_mat) = hessian {
+    let hessian_sqnr_db = if let Some(h_mat) = hessian
+        && cols.checked_mul(cols) == Some(h_mat.len())
+    {
         let mut h_sig = 0.0f64;
         let mut h_err = 0.0f64;
         let mut diff = vec![0.0f32; cols];
@@ -1803,5 +1899,64 @@ mod tests {
         );
         let (_, budget_nominal) = E8Nvfp4QuantizedMatrix::spark_308b_expert_budget();
         assert!((budget_nominal - 96.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn regression_e8_scale_inversion_validation_and_empty_metrics() {
+        // P1: f64 g_sq prevents block-scale inversion on [1e20;16 | 1e18;16].
+        let mut w = vec![1e18_f32; 32];
+        w[..16].fill(1e20_f32);
+        let mat = quantize_e8_nvfp4(&w, 1, 32, None, &E8QuantConfig::block_ldlq()).unwrap();
+        let deq = mat.dequantize_f32();
+        assert!(
+            mat.block_scales_ue4m3[0] > mat.block_scales_ue4m3[1],
+            "scales={:?}",
+            mat.block_scales_ue4m3
+        );
+        assert!(
+            deq[0] > 0.5e20 && deq[16] > 0.5e18,
+            "deq[0]={}, deq[16]={}",
+            deq[0],
+            deq[16]
+        );
+
+        // P1: Short hessian / w_tilde must not panic OOB.
+        assert!(matches!(
+            quantize_dense_nvfp4_reference(&[1.0_f32; 16], 1, 16, Some(&[1.0_f32; 4])),
+            Err(E8Nvfp4Error::LengthMismatch {
+                name: "hessian",
+                ..
+            })
+        ));
+        assert_eq!(
+            compute_hessian_rayleigh_scale(&[1.0; 16], &[1.0; 2], 1, 16, None),
+            1.0
+        );
+        assert_eq!(
+            compute_hessian_rayleigh_scale(&[1.0; 16], &[1.0; 16], 1, 16, Some(&[1.0; 4])),
+            1.0
+        );
+
+        // P1: Truncated pub fields must not panic OOB in dequantize_f32.
+        let bad_e8 = E8Nvfp4QuantizedMatrix {
+            rows: 1,
+            cols: 16,
+            codes: vec![],
+            block_scales_ue4m3: vec![],
+            tensor_scale: 1.0,
+        };
+        assert!(bad_e8.dequantize_f32().is_empty());
+        let bad_dense = DenseNvfp4Matrix {
+            rows: 1,
+            cols: 16,
+            packed_e2m1: vec![],
+            block_scales_ue4m3: vec![],
+            tensor_scale: 1.0,
+        };
+        assert!(bad_dense.dequantize_f32().is_empty());
+
+        // P1: Empty 0x0 metrics must return finite MSE = 0.0.
+        let m = evaluate_quant_metrics(&[], &[], 0, 0, None, 4.0);
+        assert!(m.mse.is_finite() && m.mse == 0.0 && m.sqnr_db.is_finite());
     }
 }

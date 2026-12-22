@@ -141,12 +141,12 @@ fn main() -> Result<()> {
     let t_offload = Instant::now();
     for blk in 0..args.context_blocks {
         let off = blk as usize * block_floats;
-        copy_h_to_d(k_block_dev.ptr, &k[off..off + block_floats], ctx.stream)?;
+        copy_h_to_d(k_block_dev.ptr(), &k[off..off + block_floats], ctx.stream())?;
         hss.offload_block(
             &ctx,
             0,
             blk,
-            k_block_dev.ptr,
+            k_block_dev.ptr(),
             &k[off..off + block_floats],
             &v[off..off + block_floats],
         )?;
@@ -163,21 +163,21 @@ fn main() -> Result<()> {
 
     let q_dev = DeviceBuffer::new(q.len() * 2)?;
     let out_dev = DeviceBuffer::new(NUM_Q_HEADS as usize * HEAD_DIM as usize * 2)?;
-    copy_h_to_d(q_dev.ptr, &q, ctx.stream)?;
+    copy_h_to_d(q_dev.ptr(), &q, ctx.stream())?;
     let seq: Vec<u32> = (0..args.context_blocks).collect();
 
     // Warmup.
     for _ in 0..2 {
-        hss.attend_layer(&ctx, 0, &seq, q_dev.ptr, out_dev.ptr)?;
+        hss.attend_layer(&ctx, 0, &seq, q_dev.ptr(), out_dev.ptr())?;
     }
-    stream_sync(ctx.stream)?;
+    stream_sync(ctx.stream())?;
 
     // Streaming bench.
     let t_stream = Instant::now();
     for _ in 0..args.steps {
-        hss.attend_layer(&ctx, 0, &seq, q_dev.ptr, out_dev.ptr)?;
+        hss.attend_layer(&ctx, 0, &seq, q_dev.ptr(), out_dev.ptr())?;
     }
-    stream_sync(ctx.stream)?;
+    stream_sync(ctx.stream())?;
     let stream_dt = t_stream.elapsed().as_secs_f64();
     let per_step_us = stream_dt * 1e6 / args.steps as f64;
     let bytes_per_step = (args.context_blocks as f64) * (block_bytes as f64) * 2.0;
@@ -231,13 +231,13 @@ fn run_in_hbm(
     let out_dev = DeviceBuffer::new(NUM_Q_HEADS as usize * HEAD_DIM as usize * 2)?;
     copy_h_to_d_group(
         &[
-            HostToDeviceCopy::new(q_dev.ptr, q),
-            HostToDeviceCopy::new(k_dev.ptr, k),
-            HostToDeviceCopy::new(v_dev.ptr, v),
-            HostToDeviceCopy::new(bt_dev.ptr, &bt),
-            HostToDeviceCopy::new(counts_dev.ptr, &counts),
+            HostToDeviceCopy::new(q_dev.ptr(), q),
+            HostToDeviceCopy::new(k_dev.ptr(), k),
+            HostToDeviceCopy::new(v_dev.ptr(), v),
+            HostToDeviceCopy::new(bt_dev.ptr(), &bt),
+            HostToDeviceCopy::new(counts_dev.ptr(), &counts),
         ],
-        ctx.stream,
+        ctx.stream(),
     )?;
     let (s_blk, s_tok, s_kvh) = attn.paged_strides();
     // Warmup.
@@ -245,39 +245,39 @@ fn run_in_hbm(
         attn.begin_step(ctx, 1)?;
         attn.step_tile(
             ctx,
-            q_dev.ptr,
-            k_dev.ptr,
-            v_dev.ptr,
-            bt_dev.ptr,
-            counts_dev.ptr,
+            q_dev.ptr(),
+            k_dev.ptr(),
+            v_dev.ptr(),
+            bt_dev.ptr(),
+            counts_dev.ptr(),
             1,
             s_blk,
             s_tok,
             s_kvh,
             BLOCK_SIZE as i32,
         )?;
-        attn.finalize(ctx, out_dev.ptr, 1)?;
+        attn.finalize(ctx, out_dev.ptr(), 1)?;
     }
-    stream_sync(ctx.stream)?;
+    stream_sync(ctx.stream())?;
     let t = Instant::now();
     for _ in 0..steps {
         attn.begin_step(ctx, 1)?;
         attn.step_tile(
             ctx,
-            q_dev.ptr,
-            k_dev.ptr,
-            v_dev.ptr,
-            bt_dev.ptr,
-            counts_dev.ptr,
+            q_dev.ptr(),
+            k_dev.ptr(),
+            v_dev.ptr(),
+            bt_dev.ptr(),
+            counts_dev.ptr(),
             1,
             s_blk,
             s_tok,
             s_kvh,
             BLOCK_SIZE as i32,
         )?;
-        attn.finalize(ctx, out_dev.ptr, 1)?;
+        attn.finalize(ctx, out_dev.ptr(), 1)?;
     }
-    stream_sync(ctx.stream)?;
+    stream_sync(ctx.stream())?;
     let dt = t.elapsed().as_secs_f64();
     let _ = (q_dev, k_dev, v_dev, bt_dev, counts_dev, out_dev);
     Ok(dt * 1e6 / steps as f64)

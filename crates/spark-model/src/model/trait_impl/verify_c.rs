@@ -2,16 +2,10 @@
 
 //! K=3 verify path.
 //!
-//! ## Safety contract for the `unsafe { from_raw_parts(...) }` blocks
-//!
-//! This file casts small stack arrays / `Vec`s of plain integers
-//! (`u32`, `i32`, `i64`) into byte slices for H2D upload.
-//! Invariants:
-//! - All source types are POD (no padding, all-bits-valid), so the
-//!   reinterpretation as `&[u8]` is sound.
-//! - The byte length matches `N * size_of::<T>()` exactly.
-//! - The grouped pageable-copy boundary synchronizes the producer stream,
-//!   then completes the host-to-device copy before these sources can drop.
+//! Uses [`super::pod_slice_bytes`] to view small stack arrays and validated
+//! slices of plain integers (`u32`, `i32`, `i64`) as byte slices for H2D
+//! upload. The grouped pageable-copy boundary synchronizes the producer stream
+//! and completes the host-to-device copy before any source drops.
 
 #![allow(unused_imports, dead_code, clippy::too_many_arguments)]
 
@@ -66,6 +60,11 @@ impl TransformerModel {
             2usize
         };
         let k = 3usize;
+        anyhow::ensure!(
+            positions.len() == k,
+            "verify_c: verify_tail returned {} positions, expected {k}",
+            positions.len()
+        );
 
         // F62 (2026-04-27): SpecMamba dual-buffer pre-verify copy.
         self.pre_verify_copy_async(seq)?;
@@ -141,14 +140,7 @@ impl TransformerModel {
         };
 
         // positions at offset 0 (3 × u32 = 12 bytes)
-        // SAFETY: `positions` is an initialized `[u32; 3]` (`12` bytes, POD);
-        // `u8` has alignment 1 and the slice is read only during `copy_from_slice`.
-        pack[0..12].copy_from_slice(unsafe {
-            std::slice::from_raw_parts(
-                positions.as_ptr() as *const u8,
-                std::mem::size_of_val(&positions),
-            )
-        });
+        pack[0..12].copy_from_slice(super::pod_slice_bytes(&positions[..k]));
 
         // slots at offset 256 (3 × i64 = 24 bytes)
         let mut slots = [0i64; 3];
@@ -159,11 +151,7 @@ impl TransformerModel {
             let physical_block = seq.physical_block_for(block_idx).unwrap_or(0);
             slots[t] = (physical_block as i64) * (bs as i64) + (block_offset as i64);
         }
-        // SAFETY: `slots` is an initialized `[i64; 3]` (`24` bytes, POD); `u8`
-        // has alignment 1 and the slice is read only during `copy_from_slice`.
-        pack[256..280].copy_from_slice(unsafe {
-            std::slice::from_raw_parts(slots.as_ptr() as *const u8, std::mem::size_of_val(&slots))
-        });
+        pack[256..280].copy_from_slice(super::pod_slice_bytes(&slots[..]));
 
         // seq_lens at offset 512 (3 × i32 = 12 bytes)
         let seq_lens = [
@@ -171,14 +159,7 @@ impl TransformerModel {
             (seq.seq_len + 2) as i32,
             (seq.seq_len + 3) as i32,
         ];
-        // SAFETY: `seq_lens` is an initialized `[i32; 3]` (`12` bytes, POD);
-        // `u8` has alignment 1 and the slice is read only during `copy_from_slice`.
-        pack[512..524].copy_from_slice(unsafe {
-            std::slice::from_raw_parts(
-                seq_lens.as_ptr() as *const u8,
-                std::mem::size_of_val(&seq_lens),
-            )
-        });
+        pack[512..524].copy_from_slice(super::pod_slice_bytes(&seq_lens[..]));
 
         // block_table at offset 768 (k × max_blocks × i32). All K rows
         // carry the same physical sequence so the inner loop writes

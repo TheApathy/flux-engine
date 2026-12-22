@@ -86,8 +86,10 @@ pub(super) fn compute_yarn_inv_freq(
         .iter()
         .flat_map(|v| v.to_le_bytes())
         .collect();
-    let ptr = gpu_alloc_or_managed(gpu, bytes.len())?;
+    let mut allocs = crate::device_allocations::DeviceAllocations::new(gpu);
+    let ptr = allocs.adopt(gpu_alloc_or_managed(gpu, bytes.len())?);
     gpu.copy_h2d(&bytes, ptr)?;
+    allocs.commit();
     tracing::info!(
         "YaRN inv_freq: {} pairs, factor={factor}, beta_fast={beta_fast}, \
          beta_slow={beta_slow}, max_pos={original_max_pos}, low_dim={low:.1}, high_dim={high:.1}",

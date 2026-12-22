@@ -87,9 +87,9 @@ impl EarleyParser {
             return false;
         }
         let body_id = self.grammar.rule(state.rule_id).body_expr_id;
-        let fsm = self.grammar.per_rule_fsms[state.rule_id as usize]
-            .as_ref()
-            .expect("unexpanded rule must have a per-rule FSM");
+        let Some(fsm) = self.grammar.per_rule_fsms[state.rule_id as usize].as_ref() else {
+            return true;
+        };
         self.queue.enqueue(ParserState::new(
             state.rule_id,
             body_id,

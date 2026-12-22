@@ -1655,6 +1655,7 @@ pub fn build_model(
     // budget-driven sum. This is the *whole point* of the HBM-shrink
     // feature — the production cache becomes write staging only; older
     // blocks live on disk under the orchestrator's control.
+    let kv_block_size = kv_block_size.max(1);
     let (num_kv_blocks, kv_placement) = match hss_cache_blocks_per_seq {
         Some(cap) => {
             // Pool = max_batch × cap + 1 dummy + 1 spare per seq.
@@ -1681,8 +1682,10 @@ pub fn build_model(
             (n, spark_runtime::kv_cache::KvPlacement::default())
         }
         None => {
-            let raw_budget_blocks = PagedKvCache::compute_num_blocks(&kv_config, kv_budget)?;
             let bytes_per_block = kv_config.block_bytes_kv_all_layers();
+            let aux_block_bytes = qwen4_qsa_auxiliary_block_bytes(&config, &kv_config)?;
+            let raw_budget_blocks =
+                compute_raw_budget_blocks(kv_budget, bytes_per_block, aux_block_bytes)?;
             let (kv_pool_uncapped, explicit_max_tokens) = parse_kv_pool_env_overrides(
                 std::env::var(KV_POOL_UNCAPPED_ENV).ok().as_deref(),
                 std::env::var(KV_MAX_TOKENS_ENV).ok().as_deref(),
@@ -1691,7 +1694,7 @@ pub fn build_model(
             // Cap the pool at what the configured sequences + retained prefix
             // cache can address, bounded strictly by `budget_blocks` AND a hard
             // 16 GiB GB10 UMA `MemAvailable` safety floor (+ Step-6 state reserve)
-            // so widened prefix pools never trigger host `earlyoom`.
+            // so widened or fixed pools never trigger host `earlyoom`.
             //
             // Same shape as the hss cap: +1 spare block per sequence for the
             // slide-then-alloc round trip, +1 dummy block for OOB-safe reads.
@@ -1725,7 +1728,6 @@ pub fn build_model(
             let dflash_drafter_store_bytes = dflash_args
                 .as_ref()
                 .map_or(0, |a| a.drafter_store.total_bytes());
-            let aux_block_bytes = qwen4_qsa_auxiliary_block_bytes(&config, &kv_config)?;
             let step6_reserve_bytes = estimate_step6_state_reserve_bytes(
                 &config,
                 max_batch_size,
@@ -3007,6 +3009,18 @@ fn cublaslt_merged_gate_up_reserve_bytes(config: &ModelConfig, explicit_enabled:
     )
 }
 
+fn compute_raw_budget_blocks(
+    kv_budget: usize,
+    bytes_per_block: usize,
+    aux_block_bytes: usize,
+) -> Result<usize> {
+    anyhow::ensure!(bytes_per_block > 0, "KV cache block size is zero");
+    let total_block_bytes = bytes_per_block
+        .checked_add(aux_block_bytes)
+        .ok_or_else(|| anyhow::anyhow!("KV + auxiliary block byte size overflow"))?;
+    Ok(kv_budget / total_block_bytes)
+}
+
 fn estimate_step6_state_reserve_bytes(
     config: &ModelConfig,
     max_batch_size: usize,
@@ -3017,24 +3031,13 @@ fn estimate_step6_state_reserve_bytes(
 ) -> usize {
     let num_ssm = config.num_ssm_layers();
     let per_layer_ssm = if num_ssm > 0 {
-        let h_bytes = config
-            .linear_num_value_heads
-            .saturating_mul(config.linear_value_head_dim)
-            .saturating_mul(config.linear_key_head_dim)
-            .saturating_mul(4);
-        let conv_dim = config
-            .linear_num_key_heads
-            .saturating_mul(config.linear_key_head_dim)
-            .saturating_mul(2)
-            .saturating_add(
-                config
-                    .linear_num_value_heads
-                    .saturating_mul(config.linear_value_head_dim),
-            );
-        let conv_bytes = conv_dim
-            .saturating_mul(config.linear_conv_kernel_dim)
-            .saturating_mul(4);
-        h_bytes.saturating_add(conv_bytes)
+        // Reuse the single checked SSM geometry source of truth so both GDN
+        // and Mamba-2 (Nemotron-H) checkpoints reserve their exact Step-6
+        // `h_state + conv_state` footprint.
+        match crate::model::ssm_pool_geometry::checked_ssm_state_bytes(config) {
+            Ok((h_bytes, conv_bytes)) => h_bytes.saturating_add(conv_bytes),
+            Err(_) => usize::MAX / num_ssm.max(1),
+        }
     } else {
         0
     };
@@ -3137,7 +3140,7 @@ fn plan_kv_pool_blocks(input: KvPoolSizingInput) -> KvPoolSizingPlan {
     };
 
     let (effective_budget_blocks, uma_floor_clamped) =
-        if prefix_unlocked && let Some(mem_avail) = input.host_mem_available_bytes {
+        if let Some(mem_avail) = input.host_mem_available_bytes {
             let total_reserve = input
                 .uma_safety_floor_bytes
                 .saturating_add(input.downstream_state_reserve_bytes);
@@ -3539,6 +3542,75 @@ mod kv_pool_sizing_tests {
             config_groups: Vec::new(),
         });
         assert_eq!(cublaslt_merged_gate_up_reserve_bytes(&fp8_dense, true), 0);
+    }
+
+    #[test]
+    fn step6_state_reserve_includes_nemotron_mamba2_ssm_geometry() {
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "nemotron_h".to_string();
+        cfg.num_hidden_layers = 52;
+        cfg.layer_types = vec![atlas_core::config::LayerType::LinearAttention; 23]
+            .into_iter()
+            .chain(vec![atlas_core::config::LayerType::FullAttention; 6])
+            .chain(vec![atlas_core::config::LayerType::Moe; 23])
+            .collect();
+        // Nemotron-H checkpoints leave GDN `linear_*` fields at 0 and populate Mamba-2 fields.
+        cfg.linear_num_key_heads = 0;
+        cfg.linear_key_head_dim = 0;
+        cfg.linear_num_value_heads = 0;
+        cfg.linear_value_head_dim = 0;
+        cfg.linear_conv_kernel_dim = 4;
+        cfg.mamba_num_heads = 64;
+        cfg.mamba_head_dim = 64;
+        cfg.ssm_state_size = 128;
+        cfg.n_groups = 8;
+
+        let (h_bytes, conv_bytes) =
+            crate::model::ssm_pool_geometry::checked_ssm_state_bytes(&cfg).unwrap();
+        assert_eq!(h_bytes, 64 * 64 * 128 * 4);
+        assert_eq!(conv_bytes, (64 * 64 + 2 * 8 * 128) * 4 * 4);
+
+        let reserve = estimate_step6_state_reserve_bytes(&cfg, 8, 64, 0, false, false);
+        let decode_ring = (atlas_kernels::ROLLBACK_RESTEER_CAP as usize) + 1;
+        let expected_slots = 8 * (decode_ring + 4) + 64;
+        let expected = expected_slots * 23 * (h_bytes + conv_bytes);
+        assert!(reserve > 4 * 1024 * 1024 * 1024, "got {reserve}");
+        assert_eq!(reserve, expected);
+    }
+
+    #[test]
+    fn uma_safety_floor_and_aux_block_bytes_apply_when_prefix_cache_is_disabled() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        // `raw_budget_blocks` must account for both KV and QSA auxiliary bytes per block.
+        let kv_budget = 30 * GIB;
+        let kv_block = 4 * MIB;
+        let aux_block = MIB;
+        let raw_budget_blocks = compute_raw_budget_blocks(kv_budget, kv_block, aux_block).unwrap();
+        assert_eq!(raw_budget_blocks, kv_budget / (kv_block + aux_block));
+        assert!(compute_raw_budget_blocks(kv_budget, 0, aux_block).is_err());
+
+        // GB10 UMA host with prefix caching disabled (`prefix_unlocked == false`):
+        // MemAvailable = 34 GiB, floor = 16 GiB, Step-6 reserve = 10 GiB -> 8 GiB safe headroom
+        // over 5 MiB/block => at most 1638 blocks (must NOT bypass UMA guard).
+        let plan = plan_kv_pool_blocks(KvPoolSizingInput {
+            budget_blocks: raw_budget_blocks,
+            bytes_per_block_all_layers: kv_block + aux_block,
+            kv_block_size: 16,
+            max_seq_len: 32_768,
+            max_batch_size: 4,
+            prefix_cache_active: false,
+            ssm_cache_slots: 0,
+            kv_pool_uncapped: false,
+            explicit_max_tokens: None,
+            host_mem_available_bytes: Some(34 * GIB),
+            uma_safety_floor_bytes: 16 * GIB,
+            downstream_state_reserve_bytes: 10 * GIB,
+        });
+        assert!(plan.uma_floor_clamped);
+        assert_eq!(plan.effective_budget_blocks, (8 * GIB) / (5 * MIB));
+        assert_eq!(plan.selected_blocks, 1638);
     }
 }
 

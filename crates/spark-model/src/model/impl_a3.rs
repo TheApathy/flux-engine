@@ -631,9 +631,33 @@ impl TransformerModel {
     }
 
     pub(super) fn embed(&self, token: u32, output: DevicePtr, stream: u64) -> Result<()> {
+        let token_idx = token as usize;
+        anyhow::ensure!(
+            token_idx < self.config.vocab_size,
+            "embed: token id {token} >= vocab_size {}",
+            self.config.vocab_size
+        );
         let h = self.config.hidden_size;
-        let row_bytes = h * 2; // BF16 embedding row
-        let src = self.embed_tokens.weight.offset(token as usize * row_bytes);
+        let row_bytes = h
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("embed: hidden_size ({h}) * 2 overflow"))?; // BF16 embedding row
+        let byte_offset = token_idx.checked_mul(row_bytes).ok_or_else(|| {
+            anyhow::anyhow!("embed: token offset {token_idx} * {row_bytes} overflow")
+        })?;
+        let byte_offset_u64 = u64::try_from(byte_offset)
+            .map_err(|_| anyhow::anyhow!("embed: byte offset {byte_offset} exceeds u64"))?;
+        let src_addr = self
+            .embed_tokens
+            .weight
+            .0
+            .checked_add(byte_offset_u64)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "embed: device pointer {:#x} + {byte_offset_u64} overflow",
+                    self.embed_tokens.weight.0
+                )
+            })?;
+        let src = DevicePtr(src_addr);
         if self.config.is_qwen4_exp() {
             let scratch = self.buffers.norm_output();
             self.gpu.copy_d2d_async(src, scratch, row_bytes, stream)?;

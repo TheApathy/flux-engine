@@ -132,12 +132,52 @@ pub fn with_builtins(fetched: &[Recipe]) -> Vec<Recipe> {
     with_builtins_for(fetched, |_| true)
 }
 
+/// Map a built-in YAML filename stem (e.g. `"deepseek-v4.1-flash-next"` or
+/// `"qwen3.8-27b-dflash2-safe-local"`) to its canonical `family/stem` id in
+/// [`BUILTIN_YAML`].
+pub(super) fn canonical_id_for_builtin_stem(stem: &str) -> Option<&'static str> {
+    if stem == "qwen3.8-27b-dflash2-safe-local" {
+        return Some("qwen3.8/qwen3.8-27b-dflash2-v14-safe-local");
+    }
+    BUILTIN_YAML
+        .iter()
+        .map(|(id, _)| *id)
+        .find(|id| id.rsplit('/').next() == Some(stem))
+}
+
+/// Map a canonical built-in recipe id (e.g. `"deepseek/deepseek-v4.1-flash-next"`
+/// or `"qwen3.8/qwen3.8-27b-dflash2-v14-safe-local"`) to its filename stem
+/// under `crates/spark-server/src/recipe/builtin/`.
+pub(super) fn builtin_stem_for_id(id: &str) -> Option<&'static str> {
+    if id == "qwen3.8/qwen3.8-27b-dflash2-v14-safe-local" {
+        return Some("qwen3.8-27b-dflash2-safe-local");
+    }
+    BUILTIN_YAML
+        .iter()
+        .map(|(builtin_id, _)| *builtin_id)
+        .find(|builtin_id| *builtin_id == id)
+        .and_then(|builtin_id| builtin_id.rsplit('/').next())
+}
+
 /// [`with_builtins`], restricted to built-ins whose `model` passes `present` — the Library
 /// adds one only when its checkpoint is on disk.
 pub fn with_builtins_for(fetched: &[Recipe], present: impl Fn(&str) -> bool) -> Vec<Recipe> {
     let mut all = fetched.to_vec();
     for b in recipes() {
-        if present(&b.model) && !all.iter().any(|r| r.id == b.id) {
+        let existing_pos = all.iter().position(|r| {
+            r.id == b.id || canonical_id_for_builtin_stem(&r.id) == Some(b.id.as_str())
+        });
+        if let Some(pos) = existing_pos {
+            // If the fetched copy matches the compiled-in YAML identically
+            // (ignoring `built_in` and legacy stem-only ids), preserve the
+            // built-in identity so sealed `atlas.env` profiles remain intact.
+            let mut normalized = all[pos].clone();
+            normalized.id = b.id.clone();
+            normalized.built_in = true;
+            if normalized == b {
+                all[pos] = b;
+            }
+        } else if present(&b.model) {
             all.push(b);
         }
     }
@@ -405,6 +445,35 @@ mod tests {
         assert_eq!(with_builtins(&[]).len(), BUILTIN_YAML.len());
         // And only for checkpoints that are present.
         assert!(with_builtins_for(&[], |_| false).is_empty());
+
+        // Legacy stem-only cached/fetched copies of built-ins must deduplicate
+        // and preserve `built_in = true` when identical to the shipped YAML.
+        let mut legacy_fetched: Vec<Recipe> = recipes()
+            .into_iter()
+            .map(|mut r| {
+                r.id = builtin_stem_for_id(&r.id)
+                    .expect("every built-in has a filename stem")
+                    .to_string();
+                r.built_in = false;
+                r
+            })
+            .collect();
+        let merged_legacy = with_builtins(&legacy_fetched);
+        assert_eq!(
+            merged_legacy.len(),
+            BUILTIN_YAML.len(),
+            "stem-only fetched built-ins must not duplicate all 22 recipes"
+        );
+        assert!(
+            merged_legacy
+                .iter()
+                .all(|r| r.built_in && r.id.contains('/'))
+        );
+        // If a remote copy actually differs, it stays non-built-in (never smuggling atlas.env).
+        legacy_fetched[0].description = "remote edit".into();
+        let merged_edited = with_builtins(&legacy_fetched);
+        assert_eq!(merged_edited.len(), BUILTIN_YAML.len());
+        assert!(!merged_edited[0].built_in);
     }
 
     #[test]

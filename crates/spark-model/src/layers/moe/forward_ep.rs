@@ -455,7 +455,14 @@ impl MoeLayer {
         // Step 5: Blend shared expert contribution ONCE after all-reduce completes.
         if has_shared {
             if self.weights.shared_expert_gate.weight.0 == 0 {
-                ops::residual_add(ctx.gpu, self.residual_add, output, shared_out, h, stream)?;
+                ops::residual_add(
+                    ctx.gpu,
+                    self.bf16_residual_add,
+                    output,
+                    shared_out,
+                    h,
+                    stream,
+                )?;
             } else {
                 ops::moe_batched_blend(
                     ctx.gpu,

@@ -150,6 +150,7 @@ impl MistralWeightLoader {
         let stream = gpu.default_stream();
 
         let mut layers: Vec<Box<dyn TransformerLayer>> = Vec::with_capacity(n);
+        let mut shared_allocs = crate::device_allocations::DeviceAllocations::new(gpu);
         let mut yarn_inv_freq_shared = spark_runtime::gpu::DevicePtr::NULL;
 
         for i in 0..n {
@@ -168,8 +169,12 @@ impl MistralWeightLoader {
             phase_qk_absorbed::build_w_qk_absorbed(&mut ctx)?;
             phase_block_diag::build_block_diagonals(&mut ctx)?;
             phase_o_proj::load_o_proj(&mut ctx)?;
+            let was_null = yarn_inv_freq_shared.is_null();
             let yarn_inv_freq =
                 ctx::ensure_yarn_inv_freq(&mut yarn_inv_freq_shared, config, rope, gpu)?;
+            if was_null && !yarn_inv_freq.is_null() {
+                shared_allocs.adopt(yarn_inv_freq);
+            }
             let layer = phase_assemble::assemble_layer(ctx, yarn_inv_freq, layer_kv_dtypes)?;
             layers.push(layer);
 
@@ -178,6 +183,7 @@ impl MistralWeightLoader {
                 tracing::info!("L{}/{n} done — {:.1} GB free", i + 1, free as f64 / 1e9);
             }
         }
+        shared_allocs.commit();
         Ok(layers)
     }
 }

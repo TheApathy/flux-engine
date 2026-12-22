@@ -29,13 +29,27 @@ use crate::layer::{
 };
 use crate::traits::{Model, PrefillSlice, SequenceState};
 
-/// Drains outstanding pinned-host reads if Phase A exits before its normal
-/// post-upload barrier. This is cold error-path protection only; successful
-/// batches retain the single existing synchronization after all uploads.
-struct PinnedH2dCompletionGuard<'a> {
+/// Drains outstanding pinned-host reads if an async pinned H2D submit exits
+/// before its normal post-upload barrier. This is cold error-path protection
+/// only; successful batches retain the single explicit synchronization after
+/// uploads complete.
+pub(in crate::model::trait_impl) struct PinnedH2dCompletionGuard<'a> {
     gpu: &'a dyn spark_runtime::gpu::GpuBackend,
     stream: u64,
-    armed: bool,
+    pub(in crate::model::trait_impl) armed: bool,
+}
+
+impl<'a> PinnedH2dCompletionGuard<'a> {
+    pub(in crate::model::trait_impl) fn new(
+        gpu: &'a dyn spark_runtime::gpu::GpuBackend,
+        stream: u64,
+    ) -> Self {
+        Self {
+            gpu,
+            stream,
+            armed: false,
+        }
+    }
 }
 
 impl Drop for PinnedH2dCompletionGuard<'_> {
@@ -113,6 +127,9 @@ where
     let mut first: Option<(usize, usize, bool)> = None;
     let mut total = 0usize;
     for (chunk_len, chunk_start, is_last, cached_prefix_tokens, marconi_skip_to) in streams {
+        if chunk_len == 0 {
+            return false;
+        }
         // First chunks can look up and later chunks can inherit replay. Route
         // both sequentially before Phase A acquires refs or mutates state.
         if chunk_start == 0 || cached_prefix_tokens > 0 || marconi_skip_to > 0 {
@@ -132,7 +149,10 @@ where
                 }
             }
         }
-        total += chunk_len;
+        total = match total.checked_add(chunk_len) {
+            Some(v) => v,
+            None => return false,
+        };
     }
     // Total stacked tokens fit in arena.
     total <= arena_cap
@@ -460,6 +480,11 @@ impl TransformerModel {
             })
             .collect();
 
+        // Re-arm the completion guard across `stage_batched_attn_metadata`
+        // (which submits an async pinned H2D from `self.pinned_staging`) and
+        // synchronize `stream` immediately so `pinned_staging` cannot be reused
+        // while DMA is still reading it (and honoring the GB10 DMA barrier).
+        pinned_h2d_guard.armed = true;
         let meta = self.stage_batched_attn_metadata(
             &streams_info,
             &kv_cache,
@@ -467,6 +492,8 @@ impl TransformerModel {
             scratch_cursor,
             stream,
         )?;
+        self.gpu.synchronize(stream)?;
+        pinned_h2d_guard.armed = false;
         // Advance cursor past the exact staged BatchedAttnMetadata footprint
         // (matching the pre-Phase-A scratch budget check above).
         let actual_stage_size =

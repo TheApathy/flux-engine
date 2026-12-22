@@ -59,6 +59,13 @@ fn comments_and_blank_lines_are_ignored_outside_blocks() {
 fn a_hash_inside_quotes_is_not_a_comment() {
     let y = parse("tag: \"a # b\"\n").expect("parses");
     assert_eq!(scalar(&y, "tag"), "a # b");
+
+    let single = parse("note: 'Use #1 config' # trailing comment\n").expect("parses single quotes");
+    assert_eq!(scalar(&single, "note"), "Use #1 config");
+
+    let escaped =
+        parse("msg: \"say \\\" # hi\" # trailing comment\n").expect("parses escaped double quotes");
+    assert_eq!(scalar(&escaped, "msg"), r#"say \" # hi"#);
 }
 
 #[test]

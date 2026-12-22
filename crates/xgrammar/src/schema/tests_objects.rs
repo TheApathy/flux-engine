@@ -493,3 +493,109 @@ fn identical_subschemas_share_a_rule() {
     let count = got.matches("basic_integer").count();
     assert!(count >= 2, "expected shared basic_integer references");
 }
+
+#[test]
+fn separators_are_escaped_against_ebnf_injection() {
+    use crate::earley::EarleyParser;
+    use crate::grammar::functor::{GrammarNormalizer, GrammarOptimizer};
+    use std::sync::Arc;
+
+    let opts = SchemaConverterOptions {
+        any_whitespace: false,
+        separators: Some(("\" | \"INJECTED\" | \"".to_string(), ":".to_string())),
+        ..SchemaConverterOptions::default()
+    };
+    let g = json_schema_to_grammar(r#"{"type":"array","items":{"type":"integer"}}"#, &opts)
+        .expect("escaped separator compiles");
+    let opt = Arc::new(GrammarOptimizer::apply(GrammarNormalizer::apply(g)));
+    let mut p = EarleyParser::from_grammar(Arc::clone(&opt));
+    let mut ok_injected = true;
+    for b in b"[1INJECTED2]" {
+        if !p.advance(*b) {
+            ok_injected = false;
+            break;
+        }
+    }
+    assert!(
+        !(ok_injected && p.is_completed()),
+        "injected EBNF branch must not be accepted"
+    );
+
+    // Colon separator injection must also be escaped.
+    let opts_colon = SchemaConverterOptions {
+        any_whitespace: false,
+        separators: Some((",".to_string(), "\" | \"INJECTED\" | \"".to_string())),
+        ..SchemaConverterOptions::default()
+    };
+    let g2 = json_schema_to_grammar(
+        r#"{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]}"#,
+        &opts_colon,
+    )
+    .expect("escaped colon separator compiles");
+    let opt2 = Arc::new(GrammarOptimizer::apply(GrammarNormalizer::apply(g2)));
+    let mut p2 = EarleyParser::from_grammar(opt2);
+    let mut ok2 = true;
+    for b in br#"{"a"INJECTED1}"# {
+        if !p2.advance(*b) {
+            ok2 = false;
+            break;
+        }
+    }
+    assert!(!(ok2 && p2.is_completed()));
+}
+
+#[test]
+fn required_keys_absent_from_properties_are_enforced() {
+    use crate::earley::EarleyParser;
+    use crate::grammar::functor::{GrammarNormalizer, GrammarOptimizer};
+    use std::sync::Arc;
+
+    let accepts = |schema: &str, input: &[u8]| -> bool {
+        let g = json_schema_to_grammar(schema, &SchemaConverterOptions::default()).unwrap();
+        let opt = Arc::new(GrammarOptimizer::apply(GrammarNormalizer::apply(g)));
+        let mut p = EarleyParser::from_grammar(opt);
+        for &b in input {
+            if !p.advance(b) {
+                return false;
+            }
+        }
+        p.is_completed()
+    };
+
+    let s = r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["missing"],"additionalProperties":true,"maxProperties":1}"#;
+    assert!(!accepts(s, br#"{"a":"x"}"#));
+    assert!(accepts(s, br#"{"missing":42}"#));
+
+    let s_typed = r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["missing"],"additionalProperties":{"type":"integer"}}"#;
+    assert!(accepts(s_typed, br#"{"missing":7}"#));
+    assert!(!accepts(s_typed, br#"{"missing":"nope"}"#));
+
+    let s_forbidden = r#"{"type":"object","properties":{"a":{"type":"string"}},"required":["missing"],"additionalProperties":false}"#;
+    let err = json_schema_to_ebnf(s_forbidden, &SchemaConverterOptions::default()).unwrap_err();
+    assert_eq!(err.kind, SchemaErrorKind::UnsatisfiableSchema);
+}
+
+#[test]
+fn ref_unicode_and_keyword_names_emit_valid_ebnf_identifiers() {
+    for schema in [
+        r##"{"$defs":{"α":{"type":"integer"}},"$ref":"#/$defs/α"}"##,
+        r##"{"true":{"type":"integer"},"$ref":"#/true"}"##,
+        r##"{"TagDispatch":{"type":"integer"},"$ref":"#/TagDispatch"}"##,
+    ] {
+        assert!(
+            json_schema_to_grammar(schema, &SchemaConverterOptions::default()).is_ok(),
+            "schema should compile cleanly: {schema}"
+        );
+    }
+}
+
+#[test]
+fn negative_max_whitespace_cnt_is_rejected() {
+    let opts = SchemaConverterOptions {
+        max_whitespace_cnt: Some(-1),
+        ..SchemaConverterOptions::default()
+    };
+    let err =
+        json_schema_to_ebnf(r#"{"type":"array","items":{"type":"integer"}}"#, &opts).unwrap_err();
+    assert_eq!(err.kind, SchemaErrorKind::InvalidSchema);
+}

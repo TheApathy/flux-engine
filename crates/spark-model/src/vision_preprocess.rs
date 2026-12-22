@@ -121,12 +121,16 @@ fn decode_image(data_uri: &str) -> Result<DynamicImage> {
 /// (117 -> 237 prompt tokens for a 336x224 image).
 fn glm_target_size(orig_h: u32, orig_w: u32, grid_unit: u32) -> (u32, u32) {
     const MIN_PIXELS: f32 = (16 * 28 * 28) as f32;
+    let grid_unit = grid_unit.max(1);
     let area = (orig_h as f32) * (orig_w as f32);
     let dim_scale = (MAX_DIM as f32) / (orig_h.max(orig_w) as f32);
     let min_scale = (MIN_PIXELS / area).sqrt();
-    let scale = dim_scale.min(1.0).max(min_scale);
-    let target_h = ((orig_h as f32 * scale / grid_unit as f32).round() as u32).max(1) * grid_unit;
-    let target_w = ((orig_w as f32 * scale / grid_unit as f32).round() as u32).max(1) * grid_unit;
+    let scale = dim_scale.min(1.0).max(min_scale).min(dim_scale);
+    let max_side = (MAX_DIM / grid_unit).max(1) * grid_unit;
+    let target_h = (((orig_h as f32 * scale / grid_unit as f32).round() as u32).max(1) * grid_unit)
+        .min(max_side);
+    let target_w = (((orig_w as f32 * scale / grid_unit as f32).round() as u32).max(1) * grid_unit)
+        .min(max_side);
     (target_h, target_w)
 }
 
@@ -190,6 +194,12 @@ fn target_size(orig_h: u32, orig_w: u32, grid_unit: u32) -> (u32, u32) {
 /// - `grid_h`: number of patches along height
 /// - `grid_w`: number of patches along width
 pub fn preprocess_image(data_uri: &str, vcfg: &VisionConfig) -> Result<(Vec<f32>, usize, usize)> {
+    ensure!(
+        vcfg.patch_size > 0 && vcfg.spatial_merge_size > 0,
+        "vision config requires non-zero patch_size ({}) and spatial_merge_size ({})",
+        vcfg.patch_size,
+        vcfg.spatial_merge_size
+    );
     let (mean, std) = if vcfg.model_type == "glm5_next_vision" {
         (GLM53_MEAN, GLM53_STD)
     } else {
@@ -352,7 +362,64 @@ mod tests {
         assert_eq!((h / 14) * (w / 14) / 4, 16);
         // Cap: longer side limited to MAX_DIM.
         let (h, w) = glm_target_size(2000, 3000, 28);
-        assert!(h.max(w) <= MAX_DIM + 28);
+        assert!(h <= MAX_DIM && w <= MAX_DIM, "got ({h}, {w})");
+        assert_eq!(h % 28, 0);
+        assert_eq!(w % 28, 0);
+    }
+
+    #[test]
+    fn glm_target_size_never_exceeds_max_dim_for_extreme_aspect_ratios() {
+        for (orig_h, orig_w) in [
+            (1, 16_384),
+            (16_384, 1),
+            (1, 131),
+            (131, 1),
+            (1, 200),
+            (2, 16_384),
+            (1, 1),
+            (2000, 3000),
+        ] {
+            let (h, w) = glm_target_size(orig_h, orig_w, 28);
+            assert!(
+                h >= 28 && w >= 28 && h <= MAX_DIM && w <= MAX_DIM,
+                "orig=({orig_h}x{orig_w}) produced oversize ({h}x{w}) > MAX_DIM={MAX_DIM}"
+            );
+            assert_eq!(h % 28, 0);
+            assert_eq!(w % 28, 0);
+        }
+    }
+
+    #[test]
+    fn preprocess_image_rejects_zero_patch_or_merge_size() {
+        let base_cfg = |patch_size, spatial_merge_size| VisionConfig {
+            model_type: String::from("glm5_next_vision"),
+            depth: 24,
+            hidden_size: 1152,
+            num_heads: 16,
+            patch_size,
+            temporal_patch_size: 2,
+            spatial_merge_size,
+            intermediate_size: 4304,
+            out_hidden_size: 2048,
+            in_channels: 3,
+            image_size: 336,
+            projection_intermediate_size: 0,
+            rms_norm_eps: 0.0,
+            swiglu_limit: None,
+            deepstack_visual_indexes: Vec::new(),
+            image_pad_token_id: 0,
+            video_pad_token_id: 0,
+        };
+
+        let err_ps = preprocess_image("", &base_cfg(0, 2))
+            .expect_err("patch_size=0 must fail")
+            .to_string();
+        assert!(err_ps.contains("non-zero patch_size"), "got: {err_ps}");
+
+        let err_sms = preprocess_image("", &base_cfg(14, 0))
+            .expect_err("spatial_merge_size=0 must fail")
+            .to_string();
+        assert!(err_sms.contains("non-zero patch_size"), "got: {err_sms}");
     }
 
     #[test]

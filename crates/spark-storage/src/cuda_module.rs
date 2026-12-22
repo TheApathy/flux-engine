@@ -71,10 +71,16 @@ impl Drop for CudaModule {
 
 /// CUDA event for cross-stream / host-side completion tracking.
 pub struct CudaEvent {
-    pub handle: u64,
+    handle: u64,
 }
 
 impl CudaEvent {
+    /// Raw `CUevent` handle owned by this wrapper.
+    #[must_use]
+    pub const fn handle(&self) -> u64 {
+        self.handle
+    }
+
     pub fn new() -> Result<Self> {
         let mut h = 0u64;
         // CU_EVENT_DISABLE_TIMING (0x2): we never query elapsed time.

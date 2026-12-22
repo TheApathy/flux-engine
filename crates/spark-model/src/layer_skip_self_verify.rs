@@ -241,20 +241,44 @@ fn normalize_probs_f64(probs: &[f32]) -> Result<Vec<f64>, LayerSkipError> {
     out.iter_mut().for_each(|v| *v /= sum);
     Ok(out)
 }
-fn sample_norm_f64(probs: &[f64], u: f64) -> u32 {
-    let target = u.clamp(0.0, 1.0 - f64::EPSILON);
-    let mut cdf = 0.0_f64;
+fn sample_norm_f64(probs: &[f64], u: f64) -> Result<u32, LayerSkipError> {
+    if !u.is_finite() {
+        return Err(LayerSkipError::InvalidDistribution(
+            "non-finite uniform draw",
+        ));
+    }
+    let mut sum = 0.0_f64;
+    let mut last_nonzero = None;
     for (idx, &p) in probs.iter().enumerate() {
-        cdf += p;
-        if target < cdf {
-            return idx as u32;
+        if !p.is_finite() || p < 0.0 {
+            return Err(LayerSkipError::InvalidDistribution("empty or invalid prob"));
+        }
+        if p > 0.0 {
+            sum += p;
+            last_nonzero = Some(idx);
         }
     }
-    (probs.len() - 1) as u32
+    let Some(last_nonzero) = last_nonzero else {
+        return Err(LayerSkipError::InvalidDistribution("zero probability mass"));
+    };
+    if !sum.is_finite() || sum <= 0.0 {
+        return Err(LayerSkipError::InvalidDistribution("zero probability mass"));
+    }
+    let target = u.clamp(0.0, 1.0 - f64::EPSILON) * sum;
+    let mut cdf = 0.0_f64;
+    for (idx, &p) in probs.iter().enumerate() {
+        if p > 0.0 {
+            cdf += p;
+            if target < cdf {
+                return Ok(idx as u32);
+            }
+        }
+    }
+    Ok(last_nonzero as u32)
 }
 /// Sample one token from a non-negative probability slice given `u in [0, 1)`.
 pub fn sample_categorical(probs: &[f32], u: f64) -> Result<u32, LayerSkipError> {
-    Ok(sample_norm_f64(&normalize_probs_f64(probs)?, u))
+    sample_norm_f64(&normalize_probs_f64(probs)?, u)
 }
 
 /// Exact Leviathan maximal-coupling verification (`KL(P_verify || P_target) == 0.0000`).
@@ -289,18 +313,18 @@ pub fn verify_draft_block_exact(
             let mut res: Vec<f64> = p.iter().zip(&q).map(|(&a, &b)| (a - b).max(0.0)).collect();
             let sum: f64 = res.iter().sum();
             let u = step_u((i as u64) * 2 + 1);
-            let bonus = if sum > 0.0 {
+            let bonus = if sum > 0.0 && sum.is_finite() {
                 res.iter_mut().for_each(|r| *r /= sum);
-                sample_norm_f64(&res, u)
+                sample_norm_f64(&res, u)?
             } else {
-                sample_norm_f64(&p, u)
+                sample_norm_f64(&p, u)?
             };
             return Ok(VerifyBlockOutcome::from_accept(i, bonus, gamma));
         }
     }
     let p_bonus = normalize_probs_f64(target_p_rows[gamma])?;
     let u_bonus = splitmix64_u01(seed, step_base.wrapping_add((gamma as u64) * 2));
-    let bonus = sample_norm_f64(&p_bonus, u_bonus);
+    let bonus = sample_norm_f64(&p_bonus, u_bonus)?;
     Ok(VerifyBlockOutcome::from_accept(gamma, bonus, gamma))
 }
 
@@ -535,5 +559,28 @@ mod tests {
         // Abort rollback forces VerifyFullDepth and clears the active skip mask.
         state.record_abort_rollback(2);
         assert_eq!(state.active_skip_mask(), None);
+    }
+
+    #[test]
+    fn sample_categorical_and_verify_never_emit_zero_prob_trailing_token_or_accept_nan() {
+        let probs = [1.0_f32, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0];
+        // Mechanical witness R2 seeds where normalized f64 CDF falls 1 ULP below 1.0.
+        for seed in [0x5736_b6e5_1755_cb22_u64, 0x37fd_bf15_f8cb_703e_u64] {
+            let pr: [&[f32]; 2] = [&probs, &probs];
+            let qr: [&[f32]; 1] = [&probs];
+            let out = verify_draft_block_exact(&[0], &pr, &qr, seed, 0).expect("exact verify");
+            assert!(
+                probs[out.bonus_token as usize] > 0.0,
+                "emitted zero-prob token {} for seed {seed:#x}",
+                out.bonus_token
+            );
+        }
+        assert_eq!(
+            sample_categorical(&probs, 1.0 - f64::EPSILON).unwrap(),
+            6,
+            "fallthrough must clamp to last_nonzero"
+        );
+        assert!(sample_categorical(&probs, f64::NAN).is_err());
+        assert!(sample_categorical(&probs, f64::INFINITY).is_err());
     }
 }

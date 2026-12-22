@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
@@ -359,6 +360,7 @@ fn append_question_instruction(base_messages: &[Value], instruction: &str) -> Ve
 async fn run_single_step_logprobs(
     state: &Arc<AppState>,
     messages: &[Value],
+    tokens_used: Option<&AtomicUsize>,
 ) -> Result<(BTreeMap<u32, f64>, f64), DecisionError> {
     let prompt_tokens = if state.dsv41 {
         let wire = serde_json::json!({
@@ -392,6 +394,7 @@ async fn run_single_step_logprobs(
             state.max_seq_len
         )));
     }
+    let prompt_len = prompt_tokens.len();
 
     let session_hash = crate::session_manager::compute_session_hash(&prompt_tokens);
     let timeout_secs = if state.request_timeout > 0 {
@@ -450,6 +453,9 @@ async fn run_single_step_logprobs(
     let first_lp = resp.logprobs.first().ok_or_else(|| {
         DecisionError::internal("scheduler returned no logprobs for single-step decision")
     })?;
+    if let Some(counter) = tokens_used {
+        counter.fetch_add(prompt_len.saturating_add(1), Ordering::Relaxed);
+    }
     Ok(logprob_map_from_step(first_lp))
 }
 
@@ -500,6 +506,7 @@ async fn evaluate_options(
     question_text: &str,
     items: &[OptionItem],
     offline: Option<&(BTreeMap<u32, f64>, f64)>,
+    tokens_used: Option<&AtomicUsize>,
 ) -> Result<ScoredChoices, DecisionError> {
     let labels: Vec<String> = items.iter().map(|i| i.label.clone()).collect();
     let direct = logprob_token_ids(tokenizer, &labels).map_err(DecisionError::bad_request)?;
@@ -526,7 +533,7 @@ async fn evaluate_options(
         }
         let live_state = state.ok_or_else(|| DecisionError::internal("no live model state"))?;
         let msgs = append_question_instruction(base_messages, &lines.join("\n"));
-        let (lp_map, floor) = run_single_step_logprobs(live_state, &msgs).await?;
+        let (lp_map, floor) = run_single_step_logprobs(live_state, &msgs, tokens_used).await?;
         Ok(score_candidate_groups(&lp_map, floor, &groups))
     } else {
         // Shared first-token prefix fallback: assign 1-based numeric keys so a
@@ -553,7 +560,7 @@ async fn evaluate_options(
             .collect();
         let live_state = state.ok_or_else(|| DecisionError::internal("no live model state"))?;
         let msgs = append_question_instruction(base_messages, &lines.join("\n"));
-        let (lp_map, floor) = run_single_step_logprobs(live_state, &msgs).await?;
+        let (lp_map, floor) = run_single_step_logprobs(live_state, &msgs, tokens_used).await?;
         Ok(score_candidate_groups(&lp_map, floor, &groups))
     }
 }
@@ -565,6 +572,27 @@ pub(crate) async fn handle_flare_questions(
     base_messages: &[Value],
     questions: &[Value],
     offline: Option<&(BTreeMap<u32, f64>, f64)>,
+) -> Result<Value, DecisionError> {
+    handle_flare_questions_counted(
+        state,
+        tokenizer,
+        model_name,
+        base_messages,
+        questions,
+        offline,
+        None,
+    )
+    .await
+}
+
+async fn handle_flare_questions_counted(
+    state: Option<&Arc<AppState>>,
+    tokenizer: &ChatTokenizer,
+    model_name: &str,
+    base_messages: &[Value],
+    questions: &[Value],
+    offline: Option<&(BTreeMap<u32, f64>, f64)>,
+    tokens_used: Option<&AtomicUsize>,
 ) -> Result<Value, DecisionError> {
     if questions.is_empty() {
         return Err(DecisionError::bad_request(
@@ -605,7 +633,8 @@ pub(crate) async fn handle_flare_questions(
                         "Question: {prompt_hint}\nAnswer with a single token: true or false."
                     );
                     let msgs = append_question_instruction(base_messages, &instr);
-                    let (lp_map, floor) = run_single_step_logprobs(live_state, &msgs).await?;
+                    let (lp_map, floor) =
+                        run_single_step_logprobs(live_state, &msgs, tokens_used).await?;
                     score_boolean_predicate(tokenizer, &lp_map, floor)
                 };
                 serde_json::json!({
@@ -631,6 +660,7 @@ pub(crate) async fn handle_flare_questions(
                     prompt_hint,
                     &items,
                     offline,
+                    tokens_used,
                 )
                 .await?;
                 let best = items[scored.best_index].label.clone();
@@ -659,6 +689,7 @@ pub(crate) async fn handle_flare_questions(
                     prompt_hint,
                     &items,
                     offline,
+                    tokens_used,
                 )
                 .await?;
                 let expected_idx: f64 = scored
@@ -700,6 +731,27 @@ pub(crate) async fn handle_eider_questions(
     questions: &Map<String, Value>,
     offline: Option<&(BTreeMap<u32, f64>, f64)>,
 ) -> Result<Value, DecisionError> {
+    handle_eider_questions_counted(
+        state,
+        tokenizer,
+        model_name,
+        base_messages,
+        questions,
+        offline,
+        None,
+    )
+    .await
+}
+
+async fn handle_eider_questions_counted(
+    state: Option<&Arc<AppState>>,
+    tokenizer: &ChatTokenizer,
+    model_name: &str,
+    base_messages: &[Value],
+    questions: &Map<String, Value>,
+    offline: Option<&(BTreeMap<u32, f64>, f64)>,
+    tokens_used: Option<&AtomicUsize>,
+) -> Result<Value, DecisionError> {
     if questions.is_empty() {
         return Err(DecisionError::bad_request(
             "questions map must not be empty",
@@ -737,7 +789,8 @@ pub(crate) async fn handle_eider_questions(
                         "Question: {prompt_hint}\nAnswer with a single token: true or false."
                     );
                     let msgs = append_question_instruction(base_messages, &instr);
-                    let (lp_map, floor) = run_single_step_logprobs(live_state, &msgs).await?;
+                    let (lp_map, floor) =
+                        run_single_step_logprobs(live_state, &msgs, tokens_used).await?;
                     score_boolean_predicate(tokenizer, &lp_map, floor)
                 };
                 serde_json::json!({
@@ -770,6 +823,7 @@ pub(crate) async fn handle_eider_questions(
                     prompt_hint,
                     &items,
                     offline,
+                    tokens_used,
                 )
                 .await?;
                 let best = items[scored.best_index].label.clone();
@@ -803,6 +857,7 @@ pub(crate) async fn handle_eider_questions(
                     prompt_hint,
                     &items,
                     offline,
+                    tokens_used,
                 )
                 .await?;
                 let expected: f64 = scored
@@ -858,6 +913,22 @@ pub async fn decisions_endpoint(
     CurrentModel(state): CurrentModel,
     body: axum::body::Bytes,
 ) -> Response {
+    decisions_endpoint_with_ctx(state, None, body).await
+}
+
+pub(crate) async fn decisions_endpoint_with_ctx(
+    state: Arc<AppState>,
+    req_ctx: Option<axum::extract::Extension<crate::rate_limiter::RequestContext>>,
+    body: axum::body::Bytes,
+) -> Response {
+    let tokens_used = AtomicUsize::new(0);
+    let settle_ok = || {
+        if let Some(axum::extract::Extension(ref rctx)) = req_ctx {
+            state
+                .rate_limiter
+                .settle_request(rctx, tokens_used.load(Ordering::Relaxed) as u64);
+        }
+    };
     let parsed: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => {
@@ -904,24 +975,26 @@ pub async fn decisions_endpoint(
 
         let out = match questions_val {
             Value::Array(arr) => {
-                handle_flare_questions(
+                handle_flare_questions_counted(
                     Some(&state),
                     &state.tokenizer,
                     &state.model_name,
                     &base_messages,
                     arr,
                     offline.as_ref(),
+                    Some(&tokens_used),
                 )
                 .await
             }
             Value::Object(map) => {
-                handle_eider_questions(
+                handle_eider_questions_counted(
                     Some(&state),
                     &state.tokenizer,
                     &state.model_name,
                     &base_messages,
                     map,
                     offline.as_ref(),
+                    Some(&tokens_used),
                 )
                 .await
             }
@@ -930,7 +1003,10 @@ pub async fn decisions_endpoint(
             )),
         };
         return match out {
-            Ok(json_val) => Json(json_val).into_response(),
+            Ok(json_val) => {
+                settle_ok();
+                Json(json_val).into_response()
+            }
             Err(err) => openai_error_response(err.status, err.message),
         };
     }
@@ -951,6 +1027,7 @@ pub async fn decisions_endpoint(
         Err(msg) => return openai_error_response(StatusCode::BAD_REQUEST, msg),
     };
     if flat.resolve_only {
+        settle_ok();
         return Json(serde_json::json!({
             "object": "decision.tokens",
             "model": state.model_name,
@@ -988,6 +1065,7 @@ pub async fn decisions_endpoint(
             "",
             &items,
             None,
+            Some(&tokens_used),
         )
         .await
         {
@@ -1006,6 +1084,7 @@ pub async fn decisions_endpoint(
                         })
                     })
                     .collect();
+                settle_ok();
                 return Json(serde_json::json!({
                     "object": "decision",
                     "model": state.model_name,
@@ -1042,6 +1121,7 @@ pub async fn decisions_endpoint(
             })
         })
         .collect();
+    settle_ok();
     Json(serde_json::json!({
         "object": "decision",
         "model": state.model_name,

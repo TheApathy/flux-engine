@@ -272,3 +272,69 @@ fn header_estimation_rejects_shape_and_byte_overflow() {
     assert!(estimate_load_bytes(&paths, &|_| false).is_err());
     assert!(estimate_has_fp8(&paths, &|_| false).is_err());
 }
+
+#[test]
+fn index_shard_resolution_rejects_traversal_absolute_symlink_escape_and_non_regular() {
+    let fixture = Fixture::new();
+    let outside = Fixture::new();
+    outside.shard("outside.safetensors", &[("w", 16)]);
+
+    // Direct traversal, nested paths, backslashes, and absolute paths are rejected.
+    for bad in [
+        "/etc/passwd",
+        "../outside.safetensors",
+        "sub/part.safetensors",
+        "sub\\part.safetensors",
+        "",
+        ".",
+        "..",
+        "bad\0name.safetensors",
+    ] {
+        assert!(
+            resolve_shard_path(&fixture.0, bad).is_err(),
+            "resolve_shard_path must reject {bad:?}"
+        );
+    }
+
+    // Directory entry masquerading as a shard file must be rejected.
+    std::fs::create_dir(fixture.0.join("dir.safetensors")).unwrap();
+    assert!(resolve_shard_path(&fixture.0, "dir.safetensors").is_err());
+
+    // Symlink escaping model_dir must be rejected by both SafetensorsLoader and FastSafetensorsLoader.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            outside.0.join("outside.safetensors"),
+            fixture.0.join("escape.safetensors"),
+        )
+        .unwrap();
+        assert!(resolve_shard_path(&fixture.0, "escape.safetensors").is_err());
+
+        fixture.index(
+            "model.safetensors.index.json",
+            &[("w", "escape.safetensors")],
+        );
+        let gpu = MockGpuBackend::new();
+        assert!(loader(0).load(&fixture.0, &gpu, 0).is_err());
+        assert!(
+            crate::fast_weights::FastSafetensorsLoader::new()
+                .load(&fixture.0, &gpu, 0)
+                .is_err()
+        );
+        assert_eq!(gpu.alloc_count(), 0);
+    }
+
+    // Traversal via index JSON is rejected before any GPU allocation.
+    fixture.index(
+        "model.safetensors.index.json",
+        &[("w", "../outside.safetensors")],
+    );
+    let gpu = MockGpuBackend::new();
+    assert!(loader(0).load(&fixture.0, &gpu, 0).is_err());
+    assert!(
+        crate::fast_weights::FastSafetensorsLoader::new()
+            .load(&fixture.0, &gpu, 0)
+            .is_err()
+    );
+    assert_eq!(gpu.alloc_count(), 0);
+}

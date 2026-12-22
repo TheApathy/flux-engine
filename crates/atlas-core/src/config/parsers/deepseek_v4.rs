@@ -61,15 +61,12 @@ pub(super) fn parse_deepseek_family(json: &str, is_v41: bool) -> Result<ModelCon
         normalize_vision_layer_types(&mut raw)?;
     }
 
-    // Some DeepSeek-V4 checkpoints have `null` for numeric fields instead of
-    // omitting the key. Serde's #[serde(default)] only handles missing keys,
-    // not null. Sanitize all null top-level values to 0.
+    // Some DeepSeek-V4 checkpoints emit `null` for optional fields instead of
+    // omitting the key. Serde's `#[serde(default)]` only handles missing keys,
+    // not explicit `null`. Remove `null` keys so every field receives its
+    // proper typed default (numeric, bool, string, array, or option).
     if let Some(obj) = raw.as_object_mut() {
-        for v in obj.values_mut() {
-            if v.is_null() {
-                *v = serde_json::Value::Number(serde_json::Number::from(0));
-            }
-        }
+        obj.retain(|_, v| !v.is_null());
     }
 
     // DeepSeek-V4 ships a flat config.json (no nested text_config).
@@ -93,7 +90,9 @@ pub(super) fn parse_deepseek_family(json: &str, is_v41: bool) -> Result<ModelCon
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
     if config.shared_expert_intermediate_size == 0 && n_shared_experts > 0 {
-        config.shared_expert_intermediate_size = n_shared_experts * config.moe_intermediate_size;
+        config.shared_expert_intermediate_size = n_shared_experts
+            .checked_mul(config.moe_intermediate_size)
+            .context("DeepSeek-V4 shared_expert_intermediate_size overflow")?;
     }
 
     // kv_lora_rank is not present in V4 config.json but is required for MLA
@@ -129,7 +128,10 @@ pub(super) fn parse_deepseek_family(json: &str, is_v41: bool) -> Result<ModelCon
 
     // qk_nope_head_dim is not in V4 config; compute from head_dim - qk_rope_head_dim
     if config.qk_nope_head_dim == 0 && config.head_dim > 0 && config.qk_rope_head_dim > 0 {
-        config.qk_nope_head_dim = config.head_dim - config.qk_rope_head_dim;
+        config.qk_nope_head_dim = config
+            .head_dim
+            .checked_sub(config.qk_rope_head_dim)
+            .context("DeepSeek-V4 head_dim < qk_rope_head_dim")?;
     }
 
     // v_head_dim defaults to head_dim when absent
@@ -178,6 +180,14 @@ pub(super) fn parse_deepseek_family(json: &str, is_v41: bool) -> Result<ModelCon
     if config.qk_rope_head_dim > 0 && config.head_dim > 0 {
         config.partial_rotary_factor = config.qk_rope_head_dim as f64 / config.head_dim as f64;
     }
+
+    // Bound num_hidden_layers before per-layer Vec allocation.
+    anyhow::ensure!(
+        (1..=super::super::MAX_HIDDEN_LAYERS).contains(&config.num_hidden_layers),
+        "DeepSeek-V4 num_hidden_layers ({}) out of valid range 1..={}",
+        config.num_hidden_layers,
+        super::super::MAX_HIDDEN_LAYERS
+    );
 
     // All layers are full attention in fallback (CSA/HCA ignored)
     config.layer_types = vec![LayerType::FullAttention; config.num_hidden_layers];
@@ -323,7 +333,13 @@ fn normalize_vision_layer_types(raw: &mut serde_json::Value) -> Result<()> {
     let layers = raw
         .get("num_hidden_layers")
         .and_then(|v| v.as_u64())
-        .context("DeepSeek Vision requires num_hidden_layers")? as usize;
+        .and_then(|v| usize::try_from(v).ok())
+        .context("DeepSeek Vision requires num_hidden_layers")?;
+    anyhow::ensure!(
+        (1..=super::super::MAX_HIDDEN_LAYERS).contains(&layers),
+        "DeepSeek Vision num_hidden_layers ({layers}) out of valid range 1..={}",
+        super::super::MAX_HIDDEN_LAYERS
+    );
     let ratios = raw
         .get("compress_ratios")
         .and_then(|v| v.as_array())
@@ -449,5 +465,33 @@ mod mscale_contract_tests {
         let after = ModelConfig::qwen3_next_80b_nvfp4();
         assert_eq!(after.yarn_mscale, qwen.yarn_mscale);
         assert_eq!(after.yarn_mscale_all_dim, qwen.yarn_mscale_all_dim);
+    }
+
+    #[test]
+    fn ds4_rejects_huge_layers_underflow_and_overflow_and_handles_null_fields() {
+        // Huge num_hidden_layers must be rejected without OOM.
+        let huge = r#"{"model_type":"deepseek_v4","hidden_size":4096,"num_hidden_layers":18446744073709551615}"#;
+        assert!(parse_deepseek_v4(huge).is_err());
+
+        // head_dim < qk_rope_head_dim must return Err, not underflow.
+        let underflow = DS4F_CONFIG.replace("\"head_dim\": 512", "\"head_dim\": 32");
+        assert!(parse_deepseek_v4(&underflow).is_err());
+
+        // n_shared_experts * moe_intermediate_size overflow must return Err.
+        let overflow = DS4F_CONFIG.replace(
+            "\"vocab_size\": 129280,",
+            "\"vocab_size\": 129280, \"n_shared_experts\": 18446744073709551615, \"moe_intermediate_size\": 2,",
+        );
+        assert!(parse_deepseek_v4(&overflow).is_err());
+
+        // Nullable non-numeric fields must deserialize cleanly via serde defaults.
+        let with_nulls = DS4F_CONFIG.replace(
+            "\"vocab_size\": 129280,",
+            "\"vocab_size\": 129280, \"scoring_func\": null, \"layer_types\": null, \"tie_word_embeddings\": null, \"varloop_config\": null, \"total_ut_steps\": null,",
+        );
+        let cfg = parse_deepseek_v4(&with_nulls).expect("null optional fields must parse");
+        assert_eq!(cfg.scoring_func, "sqrtsoftplus");
+        assert!(!cfg.tie_word_embeddings);
+        assert!(cfg.varloop.is_none());
     }
 }

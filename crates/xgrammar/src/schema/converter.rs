@@ -20,6 +20,7 @@ use super::options::{JsonFormat, SchemaConverterOptions};
 use super::parser::SchemaParser;
 use super::script::EbnfScriptCreator;
 use super::spec::{SchemaSpec, SchemaSpecPtr, SpecKind};
+use crate::support::escape::print_str_as_escaped;
 use std::collections::HashMap;
 
 /// Basic helper rule names — match the C++ `kBasic*` constants.
@@ -89,14 +90,15 @@ impl<'p> JsonSchemaConverter<'p> {
             options.any_whitespace,
             options.max_whitespace_cnt,
         );
+        let escaped_colon = print_str_as_escaped(colon.as_bytes());
         let colon_pattern = if options.any_whitespace {
             let ws = match options.max_whitespace_cnt {
                 None => "[ \\n\\t]*".to_string(),
-                Some(n) => format!("[ \\n\\t]{{0,{n}}}"),
+                Some(n) => format!("[ \\n\\t]{{0,{}}}", n.max(0)),
             };
-            format!("{ws} \"{colon}\" {ws}")
+            format!("{ws} \"{escaped_colon}\" {ws}")
         } else {
-            format!("\"{colon}\"")
+            format!("\"{escaped_colon}\"")
         };
         JsonSchemaConverter {
             script: EbnfScriptCreator::new(),
@@ -129,7 +131,7 @@ impl<'p> JsonSchemaConverter<'p> {
     pub(super) fn whitespace_pattern(&self) -> String {
         match self.max_whitespace_cnt {
             None => "[ \\n\\t]*".to_string(),
-            Some(n) => format!("[ \\n\\t]{{0,{n}}}"),
+            Some(n) => format!("[ \\n\\t]{{0,{}}}", n.max(0)),
         }
     }
 
@@ -295,7 +297,7 @@ impl<'p> JsonSchemaConverter<'p> {
         self.script.add_rule(BASIC_INTEGER, &int_body);
         self.add_cache("{\"type\":\"integer\"}", BASIC_INTEGER);
 
-        let num_body = self.generate_number(&super::spec::NumberSpec::default());
+        let num_body = self.generate_number(&super::spec::NumberSpec::default())?;
         self.script.add_rule(BASIC_NUMBER, &num_body);
         self.add_cache("{\"type\":\"number\"}", BASIC_NUMBER);
 
@@ -393,7 +395,7 @@ impl<'p> JsonSchemaConverter<'p> {
     ) -> SchemaResult<String> {
         match &spec.kind {
             SpecKind::Integer(s) => Ok(self.generate_integer(s)),
-            SpecKind::Number(s) => Ok(self.generate_number(s)),
+            SpecKind::Number(s) => self.generate_number(s),
             SpecKind::String(s) => self.generate_string(s),
             SpecKind::Boolean => Ok("\"true\" | \"false\"".to_string()),
             SpecKind::Null => Ok("\"null\"".to_string()),
@@ -401,7 +403,7 @@ impl<'p> JsonSchemaConverter<'p> {
             SpecKind::Object(s) => self.generate_object(s, rule_name, true),
             SpecKind::Any => Ok(self.generate_any(rule_name)),
             SpecKind::Const(v) => Ok(self.generate_const(v)),
-            SpecKind::Enum(vs) => Ok(self.generate_enum(vs)),
+            SpecKind::Enum(vs) => self.generate_enum(vs),
             SpecKind::Ref(uri) => self.generate_ref(uri),
             SpecKind::AnyOf(opts) => self.generate_any_of(opts, rule_name),
             SpecKind::AllOf(schemas) => self.generate_all_of(schemas, rule_name),

@@ -325,24 +325,31 @@ impl ChatTokenizer {
                 qwen38_reasoning_effort(effort)
                     .map(minijinja::Value::from)
                     .unwrap_or(minijinja::Value::UNDEFINED)
-            } else if let Some(effort) = requested_reasoning_effort {
-                // Mistral's template strictly raises on values outside `['none', 'high']`;
-                // leave undefined so it defaults to `"high"` when enabled. Other templates
-                // (e.g. `glm5_next.jinja`) accept OpenAI effort strings directly.
-                if self
-                    .chat_template
-                    .contains("reasoning_effort must be either")
-                    && effort != "high"
-                    && effort != "none"
-                {
-                    minijinja::Value::UNDEFINED
-                } else {
-                    minijinja::Value::from(effort)
-                }
             } else {
-                match std::env::var("ATLAS_REASONING_EFFORT") {
-                    Ok(v) if !v.is_empty() => v.into(),
-                    _ => minijinja::Value::UNDEFINED,
+                let raw_effort = requested_reasoning_effort
+                    .map(std::borrow::Cow::Borrowed)
+                    .or_else(|| {
+                        std::env::var("ATLAS_REASONING_EFFORT")
+                            .ok()
+                            .filter(|v| !v.is_empty())
+                            .map(std::borrow::Cow::Owned)
+                    });
+                // Mistral's template strictly raises on values outside `['none', 'high']`;
+                // leave undefined so it defaults to `"high"` when enabled, for BOTH
+                // request-scoped effort and process-wide `ATLAS_REASONING_EFFORT`.
+                // Other templates (e.g. `glm5_next.jinja`) accept OpenAI effort strings directly.
+                match raw_effort {
+                    Some(effort)
+                        if self
+                            .chat_template
+                            .contains("reasoning_effort must be either")
+                            && effort != "high"
+                            && effort != "none" =>
+                    {
+                        minijinja::Value::UNDEFINED
+                    }
+                    Some(effort) => minijinja::Value::from(effort.into_owned()),
+                    None => minijinja::Value::UNDEFINED,
                 }
             }
         } else if self.qwen4_reasoning_effort {
@@ -441,7 +448,7 @@ impl ChatTokenizer {
         // Mistral, Hermes) typically wrap with `tojson` and don't
         // depend on `.items()`, so the parsed dict round-trips fine.
         let messages_for_render = normalize_tool_call_arguments(messages);
-        let escaped = self.escape_request(&messages_for_render, tools);
+        let escaped = self.escape_request(&messages_for_render, tools, response_format);
         let messages_val = minijinja::Value::from(minijinja::value::Serde(&*escaped.messages));
         let tools_val = escaped
             .tools
@@ -475,7 +482,9 @@ impl ChatTokenizer {
         let preserve_thinking = preserve_thinking
             .map(minijinja::Value::from)
             .unwrap_or(minijinja::Value::UNDEFINED);
-        let response_format_val = response_format
+        let response_format_val = escaped
+            .response_format
+            .as_deref()
             .map(|rf| minijinja::Value::from(minijinja::value::Serde(rf)))
             .unwrap_or(minijinja::Value::UNDEFINED);
         let ctx = minijinja::context! {
@@ -536,7 +545,7 @@ impl ChatTokenizer {
         &self,
         values: &'a [serde_json::Value],
     ) -> super::special_literals::Escaped<'a> {
-        self.escape_request(values, None)
+        self.escape_request(values, None, None)
     }
 
     /// Encode a prompt rendered from [`Self::escape_for_render`] output.
@@ -559,11 +568,14 @@ impl ChatTokenizer {
         &self,
         messages: &'a [serde_json::Value],
         tools: Option<&'a [serde_json::Value]>,
+        response_format: Option<&'a serde_json::Value>,
     ) -> super::special_literals::Escaped<'a> {
         if self.special_tokens_in_content {
-            return super::special_literals::Escaped::unescaped(messages, tools);
+            return super::special_literals::Escaped::unescaped(messages, tools, response_format);
         }
-        let escaped = self.special_literals.escape(messages, tools);
+        let escaped = self
+            .special_literals
+            .escape(messages, tools, response_format);
         if escaped.count() > 0 {
             // A count only: the request text itself is never logged here.
             tracing::debug!(
@@ -636,7 +648,7 @@ impl ChatTokenizer {
             // apply_chat_template_jinja above for the failure mode
             // (`map has no method named items` on the second turn).
             let messages_for_render = normalize_tool_call_arguments(messages);
-            let escaped = self.escape_request(&messages_for_render, tools);
+            let escaped = self.escape_request(&messages_for_render, tools, response_format);
             let messages_val = minijinja::Value::from(minijinja::value::Serde(&*escaped.messages));
             let tools_val = escaped
                 .tools
@@ -649,7 +661,9 @@ impl ChatTokenizer {
             let preserve_thinking = preserve_thinking
                 .map(minijinja::Value::from)
                 .unwrap_or(minijinja::Value::UNDEFINED);
-            let response_format_val = response_format
+            let response_format_val = escaped
+                .response_format
+                .as_deref()
                 .map(|rf| minijinja::Value::from(minijinja::value::Serde(rf)))
                 .unwrap_or(minijinja::Value::UNDEFINED);
             let ctx = minijinja::context! {

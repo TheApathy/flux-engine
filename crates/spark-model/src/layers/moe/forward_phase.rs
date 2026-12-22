@@ -134,7 +134,13 @@ impl MoeLayer {
         let null_qw = QuantizedWeight::null();
         // ATLAS_QWEN4_DENSE_FP8=1 decode: null shared weights zero the fused
         // shared slots; the FP8 arm below writes `shared_out` instead.
-        let shared_fp8 = self.qwen4_shared_fp8_active();
+        // Disable when Loop-LoRA is active so the NVFP4 shared path applies
+        // `lora.add_shared_gate_up` and `lora.add_shared_down`.
+        let shared_fp8 = if self.active_loop_lora().is_none() {
+            self.qwen4_shared_fp8_active()
+        } else {
+            None
+        };
         let shared_nvfp4 = |w: &Option<QuantizedWeight>| match shared_fp8 {
             Some(_) => null_qw,
             None => w.unwrap_or(null_qw),
@@ -258,7 +264,10 @@ impl MoeLayer {
             top_k,
             stream,
         )?;
-        if let Some(lora) = self.active_loop_lora() {
+        if let Some(lora) = self.active_loop_lora()
+            && self.weights.shared_bf16.is_none()
+            && shared_fp8.is_none()
+        {
             lora.add_shared_gate_up(
                 expert_input,
                 shared_gate_scratch,

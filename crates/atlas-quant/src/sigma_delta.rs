@@ -111,7 +111,8 @@ pub fn quantize_sigma_delta(
             "invalid shape or bit width (expected 2..=8)",
         ));
     }
-    if w.iter().any(|v| !v.is_finite()) {
+    if w.iter().any(|v| !v.is_finite()) || !coeffs.alpha1.is_finite() || !coeffs.alpha2.is_finite()
+    {
         return Err(SigmaDeltaError::InvalidInput("non-finite weight entry"));
     }
     let qmax = ((1i32 << (bits - 1)) - 1) as f64;
@@ -126,14 +127,20 @@ pub fn quantize_sigma_delta(
             continue;
         }
         let scale = amax / qmax;
-        let inv_s = 1.0 / scale;
+        if !scale.is_finite() || scale <= 0.0 {
+            continue;
+        }
         let clamp_e = 2.0 * scale;
 
         let mut e_prev1 = 0.0_f64;
         let mut e_prev2 = 0.0_f64;
         for c in 0..cols {
             let u = row[c] + coeffs.alpha1 * e_prev1 + coeffs.alpha2 * e_prev2;
-            let q = (u * inv_s).round().clamp(-qmax, qmax) * scale;
+            let q = if u == 0.0 {
+                0.0
+            } else {
+                (u / scale).round().clamp(-qmax, qmax) * scale
+            };
             let e = (u - q).clamp(-clamp_e, clamp_e);
             max_error_state = max_error_state.max(e.abs());
             q_row[c] = q;
@@ -213,8 +220,19 @@ pub fn fit_h_spectral_sigma_delta(
 }
 
 /// Compute `tr((Q - W) H (Q - W)^T)`.
+///
+/// Returns `0.0` for empty `0`-sized matrices and `f64::INFINITY` if slice lengths mismatch `(rows, cols)`.
 #[must_use]
 pub fn h_weighted_mse(w: &[f64], q: &[f64], h: &[f64], rows: usize, cols: usize) -> f64 {
+    let (Some(n_elems), Some(hh)) = (rows.checked_mul(cols), cols.checked_mul(cols)) else {
+        return f64::INFINITY;
+    };
+    if w.len() != n_elems || q.len() != n_elems || h.len() != hh {
+        return f64::INFINITY;
+    }
+    if n_elems == 0 {
+        return 0.0;
+    }
     let diff: Vec<f64> = q.iter().zip(w.iter()).map(|(&a, &b)| a - b).collect();
     let eh = matmul_f64(&diff, h, rows, cols, cols);
     diff.iter().zip(eh.iter()).map(|(&e, &v)| e * v).sum()
@@ -282,5 +300,26 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn regression_sigma_delta_subnormal_and_h_mse_bounds() {
+        let out = quantize_sigma_delta(
+            &[0.0, 1e-320],
+            1,
+            2,
+            8,
+            SigmaDeltaCoeffs::for_order(SigmaDeltaOrder::First),
+        )
+        .unwrap();
+        assert!(
+            out.quantized.iter().all(|v| v.is_finite()),
+            "out={:?}",
+            out.quantized
+        );
+        assert_eq!(out.quantized[0], 0.0);
+        assert!(out.quantized[1] > 0.0);
+
+        assert!(h_weighted_mse(&[1.0; 4], &[2.0; 4], &[1.0; 1], 2, 2).is_infinite());
     }
 }

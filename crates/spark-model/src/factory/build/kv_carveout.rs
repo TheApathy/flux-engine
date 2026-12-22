@@ -69,9 +69,13 @@ pub(super) fn plan(shape: KvShape, blocks: usize, capacity: usize) -> (usize, Kv
     if capacity == 0 || blocks == 0 {
         return (blocks, KvPlacement::default());
     }
+    let Some(probe_blocks) = blocks.checked_add(2) else {
+        return (blocks, KvPlacement::default());
+    };
     let system = shape.system_bytes(blocks, &KvPlacement::default());
-    let per_block = (total(&shape.buffers(blocks + 2)) - total(&shape.buffers(blocks))) / 2
-        + shape.auxiliary_block_bytes;
+    let per_block =
+        (total(&shape.buffers(probe_blocks)).saturating_sub(total(&shape.buffers(blocks))) / 2)
+            .saturating_add(shape.auxiliary_block_bytes);
     let index_max_blocks = ((i32::MAX as usize) / shape.config.block_size.max(1)).max(blocks);
     // A block's bytes all in the carveout bound the gain; walk down from
     // there to the first count whose system-memory share fits. `blocks` always does.

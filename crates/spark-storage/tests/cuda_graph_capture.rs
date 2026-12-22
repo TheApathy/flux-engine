@@ -101,23 +101,23 @@ fn build(ctx: &CudaCtx, seed: u64) -> Bundle {
 
     copy_h_to_d_group(
         &[
-            HostToDeviceCopy::new(q.ptr, &q_host),
-            HostToDeviceCopy::new(k.ptr, &k_host),
-            HostToDeviceCopy::new(v.ptr, &v_host),
-            HostToDeviceCopy::new(block_table.ptr, &block_table_host),
-            HostToDeviceCopy::new(counts.ptr, &counts_host),
+            HostToDeviceCopy::new(q.ptr(), &q_host),
+            HostToDeviceCopy::new(k.ptr(), &k_host),
+            HostToDeviceCopy::new(v.ptr(), &v_host),
+            HostToDeviceCopy::new(block_table.ptr(), &block_table_host),
+            HostToDeviceCopy::new(counts.ptr(), &counts_host),
         ],
-        ctx.stream,
+        ctx.stream(),
     )
     .unwrap();
     // Pre-populate K_lr for every block so score_blocks has real anchors.
     for blk in 0..NUM_BLOCKS {
         let block_offset = blk * BLOCK_SIZE * NUM_KV_HEADS * HEAD_DIM * 2;
         predictor
-            .project_kv_block(ctx, 0, blk, k.ptr + block_offset as u64)
+            .project_kv_block(ctx, 0, blk, k.ptr() + block_offset as u64)
             .unwrap();
     }
-    stream_sync(ctx.stream).unwrap();
+    stream_sync(ctx.stream()).unwrap();
 
     Bundle {
         predictor,
@@ -139,36 +139,36 @@ fn build(ctx: &CudaCtx, seed: u64) -> Bundle {
 /// Issue the per-layer decode body kernels onto the stream. Used both by
 /// eager-mode and inside `CapturedStep::capture` for the graph variant.
 fn issue_decode_body(ctx: &CudaCtx, b: &Bundle) -> anyhow::Result<()> {
-    b.predictor.project_q(ctx, b.q.ptr, b.q_proj.ptr)?;
+    b.predictor.project_q(ctx, b.q.ptr(), b.q_proj.ptr())?;
     b.predictor.score_blocks(
         ctx,
-        b.q_proj.ptr,
+        b.q_proj.ptr(),
         b.predictor.a_g_dev_ptr(),
-        b.scores.ptr,
+        b.scores.ptr(),
         NUM_BLOCKS,
     )?;
     b.attn.begin_step(ctx, NUM_SEQS)?;
     let (s_blk, s_tok, s_kvh) = b.attn.paged_strides();
     b.attn.step_tile(
         ctx,
-        b.q.ptr,
-        b.k.ptr,
-        b.v.ptr,
-        b.block_table.ptr,
-        b.counts.ptr,
+        b.q.ptr(),
+        b.k.ptr(),
+        b.v.ptr(),
+        b.block_table.ptr(),
+        b.counts.ptr(),
         NUM_SEQS,
         s_blk,
         s_tok,
         s_kvh,
         BLOCK_SIZE as i32,
     )?;
-    b.attn.finalize(ctx, b.output.ptr, NUM_SEQS)?;
+    b.attn.finalize(ctx, b.output.ptr(), NUM_SEQS)?;
     Ok(())
 }
 
 fn read_output(ctx: &CudaCtx, b: &Bundle) -> Vec<bf16> {
     let mut out = vec![bf16::from_f32(0.0); b.n_out];
-    copy_d_to_h(&mut out, b.output.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut out, b.output.ptr(), ctx.stream()).unwrap();
     out
 }
 
@@ -182,8 +182,9 @@ fn graph_replay_matches_eager() {
     let eager_out = read_output(&ctx, &bundle);
 
     // Capture and replay.
-    let captured = CapturedStep::capture(ctx.stream, || issue_decode_body(&ctx, &bundle)).unwrap();
-    captured.launch(ctx.stream).unwrap();
+    let captured =
+        CapturedStep::capture(ctx.stream(), || issue_decode_body(&ctx, &bundle)).unwrap();
+    captured.launch(ctx.stream()).unwrap();
     let graph_out = read_output(&ctx, &bundle);
 
     let mut max_d = 0.0_f32;
@@ -217,21 +218,21 @@ fn graph_replay_speedup() {
             issue_decode_body(&ctx, &bundle).unwrap();
         }
     }
-    stream_sync(ctx.stream).unwrap();
+    stream_sync(ctx.stream()).unwrap();
     let t = Instant::now();
     for _ in 0..ITERS {
         for _ in 0..N_LAYERS {
             issue_decode_body(&ctx, &bundle).unwrap();
         }
     }
-    stream_sync(ctx.stream).unwrap();
+    stream_sync(ctx.stream()).unwrap();
     let eager_us = t.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
 
     // Graph: capture the *whole* N_LAYERS-layer step into one graph. This
     // is what the production scheduler would do — capture once per step
     // shape, replay per token. Single graph launch (~2 µs) replaces
     // N_LAYERS × per-launch overhead.
-    let captured = CapturedStep::capture(ctx.stream, || {
+    let captured = CapturedStep::capture(ctx.stream(), || {
         for _ in 0..N_LAYERS {
             issue_decode_body(&ctx, &bundle)?;
         }
@@ -239,14 +240,14 @@ fn graph_replay_speedup() {
     })
     .unwrap();
     for _ in 0..WARMUP {
-        captured.launch(ctx.stream).unwrap();
+        captured.launch(ctx.stream()).unwrap();
     }
-    stream_sync(ctx.stream).unwrap();
+    stream_sync(ctx.stream()).unwrap();
     let t = Instant::now();
     for _ in 0..ITERS {
-        captured.launch(ctx.stream).unwrap();
+        captured.launch(ctx.stream()).unwrap();
     }
-    stream_sync(ctx.stream).unwrap();
+    stream_sync(ctx.stream()).unwrap();
     let graph_us = t.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
 
     let speedup = eager_us / graph_us;

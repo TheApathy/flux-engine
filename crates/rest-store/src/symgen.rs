@@ -73,8 +73,11 @@ fn expand_use(line: &str, out: &mut String) {
     let (Some(open), Some(close)) = (line.find('{'), line.rfind('}')) else {
         return;
     };
+    let Some(inner) = line.get(open + 1..close) else {
+        return;
+    };
     let prefix = &line[..open];
-    for leaf in line[open + 1..close].split(',') {
+    for leaf in inner.split(',') {
         let leaf = leaf.trim();
         if leaf.is_empty() || leaf.contains('{') || leaf == "self" {
             continue;
@@ -89,8 +92,11 @@ fn wrapped_decl(decl: &str, indent: &str, out: &mut String) {
     let Some((open, close)) = crate::symparse::param_span(decl) else {
         return;
     };
+    let Some(inner) = decl.get(open + 1..close) else {
+        return;
+    };
     let _ = writeln!(out, "{indent}{}(", &decl[..open]);
-    for p in crate::symparse::split_params(&decl[open + 1..close]) {
+    for p in crate::symparse::split_params(inner) {
         let _ = writeln!(out, "{indent}    {p},");
     }
     let _ = writeln!(out, "{indent}){} {{", &decl[close + 1..]);
@@ -293,5 +299,12 @@ mod tests {
     fn snake_case_receiver_names() {
         assert_eq!(snake("RestStore"), "rest_store");
         assert_eq!(snake("Cfg"), "cfg");
+    }
+
+    #[test]
+    fn expand_use_handles_reversed_braces_without_panicking() {
+        let mut s = String::new();
+        expand_use("use } before {;", &mut s);
+        assert_eq!(s, "use } before {;\n");
     }
 }

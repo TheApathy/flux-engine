@@ -39,7 +39,7 @@
 pub fn router_entropy(scores: &[f32]) -> f32 {
     let mut h = 0.0f32;
     for &p in scores {
-        if p > 1e-10 {
+        if p.is_finite() && p > 1e-10 {
             h -= p * p.ln();
         }
     }
@@ -78,17 +78,24 @@ pub fn laser_top_k(
 /// reduces the per-step expert-load count without measurably hurting
 /// accept rate.
 pub fn budget_experts(weights: &[(u32, f32)], coverage: f32) -> Vec<(u32, f32)> {
-    if weights.is_empty() {
+    if weights.is_empty() || !coverage.is_finite() {
         return Vec::new();
     }
     let coverage = coverage.clamp(0.0, 1.0);
-    let total: f32 = weights.iter().map(|(_, w)| *w).sum();
-    if total <= 0.0 {
+    let mut sorted: Vec<(u32, f32)> = weights
+        .iter()
+        .copied()
+        .filter(|(_, w)| w.is_finite() && *w > 0.0)
+        .collect();
+    if sorted.is_empty() {
+        return Vec::new();
+    }
+    let total: f32 = sorted.iter().map(|(_, w)| *w).sum();
+    if !total.is_finite() || total <= 0.0 {
         return Vec::new();
     }
     let target = total * coverage;
-    let mut sorted: Vec<(u32, f32)> = weights.to_vec();
-    sorted.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    sorted.sort_by(|a, b| b.1.total_cmp(&a.1));
     let mut cum = 0.0f32;
     let mut out: Vec<(u32, f32)> = Vec::with_capacity(sorted.len());
     for (eid, w) in sorted {
@@ -167,5 +174,26 @@ mod tests {
     fn budget_experts_empty_input_returns_empty() {
         let kept = budget_experts(&[], 0.95);
         assert!(kept.is_empty());
+    }
+
+    #[test]
+    fn budget_experts_handles_nan_weights_and_nan_coverage() {
+        let kept = budget_experts(&[(0, 0.6), (1, f32::NAN), (2, 0.4)], 0.5);
+        assert_eq!(kept, vec![(0, 0.6)]);
+
+        assert!(budget_experts(&[(0, 0.6), (1, 0.4)], f32::NAN).is_empty());
+
+        // 25-element slice with NaN must not panic in driftsort.
+        let mut weights: Vec<(u32, f32)> = (0..12).map(|i| (i, (i + 1) as f32)).collect();
+        weights.push((12, f32::NAN));
+        weights.extend(
+            (1..=12)
+                .rev()
+                .enumerate()
+                .map(|(i, w)| (13 + i as u32, w as f32)),
+        );
+        let kept = budget_experts(&weights, 0.5);
+        assert!(!kept.is_empty());
+        assert!(kept.iter().all(|(_, w)| w.is_finite()));
     }
 }

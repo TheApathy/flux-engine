@@ -21,16 +21,28 @@ pub struct PreparedSamplingDistribution {
     /// preserves its allocation-free, no-RNG fast return while probability
     /// consumers can still materialize the equivalent one-hot row.
     deterministic_token: Option<u32>,
+    /// Best finite candidate token retained as a safe fallback when a degenerate
+    /// post-filter (e.g. `min_p > 1.0`) empties `ordered_weights`, ensuring
+    /// `sample_with_uniform` never emits a grammar-masked `-inf` token `0`.
+    fallback_token: u32,
     ordered_weights: Vec<(u32, f32)>,
-    total_weight: f32,
+    total_weight: f64,
 }
 
 impl PreparedSamplingDistribution {
-    fn from_ordered_weights(vocab_size: usize, ordered_weights: Vec<(u32, f32)>) -> Self {
-        let total_weight = ordered_weights.iter().map(|(_, weight)| *weight).sum();
+    fn from_ordered_weights(
+        vocab_size: usize,
+        ordered_weights: Vec<(u32, f32)>,
+        fallback_token: u32,
+    ) -> Self {
+        let total_weight: f64 = ordered_weights
+            .iter()
+            .map(|(_, weight)| f64::from(*weight))
+            .sum();
         Self {
             vocab_size,
             deterministic_token: None,
+            fallback_token,
             ordered_weights,
             total_weight,
         }
@@ -40,6 +52,7 @@ impl PreparedSamplingDistribution {
         Self {
             vocab_size,
             deterministic_token: Some(token),
+            fallback_token: token,
             ordered_weights: Vec::new(),
             total_weight: 1.0,
         }
@@ -68,14 +81,14 @@ impl PreparedSamplingDistribution {
         if !self.total_weight.is_finite() || self.total_weight <= 0.0 {
             return None;
         }
-        let inverse = 1.0 / self.total_weight;
+        let inverse = 1.0f64 / self.total_weight;
         let mut dense = vec![0.0f32; self.vocab_size];
         for &(token, weight) in &self.ordered_weights {
             let slot = dense.get_mut(token as usize)?;
             if !weight.is_finite() || weight < 0.0 {
                 return None;
             }
-            *slot += weight * inverse;
+            *slot += (f64::from(weight) * inverse) as f32;
         }
         // Validate in f64.  A sequential f32 sum over a full Qwen vocabulary
         // can drift by more than 1e-3 even when every represented probability
@@ -96,15 +109,23 @@ impl PreparedSamplingDistribution {
         if let Some(token) = self.deterministic_token {
             return token;
         }
-        let threshold = uniform * self.total_weight;
-        let mut cumulative = 0.0f32;
+        if self.ordered_weights.is_empty()
+            || !self.total_weight.is_finite()
+            || self.total_weight <= 0.0
+        {
+            return self.fallback_token;
+        }
+        let threshold = f64::from(uniform) * self.total_weight;
+        let mut cumulative = 0.0f64;
         for &(token, weight) in &self.ordered_weights {
-            cumulative += weight;
+            cumulative += f64::from(weight);
             if cumulative >= threshold {
                 return token;
             }
         }
-        self.ordered_weights.last().map_or(0, |entry| entry.0)
+        self.ordered_weights
+            .last()
+            .map_or(self.fallback_token, |entry| entry.0)
     }
 }
 
@@ -141,7 +162,10 @@ pub(super) fn sample_seeded_impl(
     seed: Option<u64>,
     canonical_ties: bool,
 ) -> u32 {
-    if params.temperature > 0.0 && super::gumbel::gumbel_sampling_enabled() {
+    if params.temperature.is_finite()
+        && params.temperature > 0.0
+        && super::gumbel::gumbel_sampling_enabled()
+    {
         return sample_gumbel_from_seeded_args(data, params, token_history, seed);
     }
     let distribution =
@@ -271,11 +295,12 @@ fn choose_gumbel_f32_impl(
     }
     super::apply_penalties_and_bias(raw_logits, params, token_history);
 
-    if params.temperature <= 0.0 {
+    if !params.temperature.is_finite() || params.temperature <= 0.0 {
         return first_max_index(raw_logits);
     }
 
-    if params.top_n_sigma > 0.0
+    if params.top_n_sigma.is_finite()
+        && params.top_n_sigma > 0.0
         && let Some(threshold) = top_n_sigma_threshold(raw_logits, params.top_n_sigma)
     {
         for logit in raw_logits.iter_mut() {
@@ -288,17 +313,56 @@ fn choose_gumbel_f32_impl(
     let eff_temp = params
         .temperature
         .max(super::gumbel::GUMBEL_MIN_TEMPERATURE);
-    let logits: Vec<(u32, f32)> = raw_logits
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.is_finite())
-        .map(|(i, v)| (i as u32, v / eff_temp))
-        .collect();
+    let logits = scale_finite_logits(
+        raw_logits.iter().enumerate().map(|(i, &v)| (i as u32, v)),
+        eff_temp,
+    );
     if logits.is_empty() {
         return first_max_index(raw_logits);
     }
 
     choose_gumbel_from_scaled(logits, params, seed, abs_pos, record_entropy_metric)
+}
+
+/// Temperature-scale all finite `(id, raw)` candidates without `v / T` overflow.
+///
+/// Uses `v / temperature` when every scaled value stays finite (preserving exact
+/// bit-for-bit parity with device top-k / CUDA `v / T` ordering), and shifts by
+/// `max_raw` BEFORE dividing (`(v - max_raw) / temperature`) whenever `v / T`
+/// would overflow to `±inf` (e.g. subnormal/tiny temperatures or extreme logits),
+/// guaranteeing `max_scaled == 0.0` so `(scaled - max_val).exp()` never hits `NaN`.
+fn scale_finite_logits(
+    entries: impl Iterator<Item = (u32, f32)> + Clone,
+    temperature: f32,
+) -> Vec<(u32, f32)> {
+    let mut max_raw = f32::NEG_INFINITY;
+    let mut any_finite = false;
+    let mut overflowed = false;
+    for (_, v) in entries.clone() {
+        if v.is_finite() {
+            any_finite = true;
+            if v > max_raw {
+                max_raw = v;
+            }
+            if !(v / temperature).is_finite() {
+                overflowed = true;
+            }
+        }
+    }
+    if !any_finite {
+        return Vec::new();
+    }
+    if overflowed {
+        entries
+            .filter(|(_, v)| v.is_finite())
+            .map(|(id, v)| (id, (v - max_raw) / temperature))
+            .collect()
+    } else {
+        entries
+            .filter(|(_, v)| v.is_finite())
+            .map(|(id, v)| (id, v / temperature))
+            .collect()
+    }
 }
 
 /// Shared Gumbel-Max tail over finite temperature-scaled `(token_id, scaled_logit)`
@@ -324,33 +388,34 @@ fn choose_gumbel_from_scaled(
         .collect();
 
     if record_entropy_metric {
-        let sum: f32 = kept.iter().map(|c| c.2).sum();
-        if sum > 0.0 {
+        let sum: f64 = kept.iter().map(|c| f64::from(c.2)).sum();
+        if sum > 0.0 && sum.is_finite() {
             let inv = 1.0 / sum;
-            let h: f32 = kept
+            let h: f64 = kept
                 .iter()
                 .map(|&(_, _, w)| {
-                    let p = w * inv;
+                    let p = f64::from(w) * inv;
                     if p > 1e-10 { -p * p.ln() } else { 0.0 }
                 })
                 .sum();
-            record_entropy(h);
+            record_entropy(h as f32);
         }
     }
 
-    if params.min_p > 0.0 {
+    if params.min_p.is_finite() && params.min_p > 0.0 {
         let threshold = params.min_p * kept[0].2;
         kept.retain(|c| c.2 >= threshold);
     }
 
-    if params.top_p < 1.0 && !kept.is_empty() {
-        let sum: f32 = kept.iter().map(|c| c.2).sum();
-        if sum > 0.0 {
-            let mut cumsum = 0.0f32;
+    if params.top_p.is_finite() && params.top_p < 1.0 && !kept.is_empty() {
+        let sum: f64 = kept.iter().map(|c| f64::from(c.2)).sum();
+        if sum > 0.0 && sum.is_finite() {
+            let target = f64::from(params.top_p);
+            let mut cumsum = 0.0f64;
             let mut cutoff = kept.len();
             for (i, c) in kept.iter().enumerate() {
-                cumsum += c.2 / sum;
-                if cumsum >= params.top_p {
+                cumsum += f64::from(c.2) / sum;
+                if cumsum >= target {
                     cutoff = i + 1;
                     break;
                 }
@@ -450,14 +515,15 @@ pub(super) fn prepare_sampling_distribution_ordered(
     // path (`argmax_first_wins_f32` is the SSOT); `Iterator::max_by` would
     // keep the LAST and fork plain decode from speculative verify on exact
     // BF16 ties.
-    if params.temperature <= 0.0 {
+    if !params.temperature.is_finite() || params.temperature <= 0.0 {
         return PreparedSamplingDistribution::one_hot(n, first_max_index(&raw_logits));
     }
     let temperature = params.temperature;
 
     // ── 1. Top-n-sigma: filter noise in logit space (temperature-invariant) ──
     // Keep tokens with logit >= max - n*sigma (Tang et al., arXiv:2411.07641; vLLM).
-    if top_n_sigma > 0.0
+    if top_n_sigma.is_finite()
+        && top_n_sigma > 0.0
         && let Some(threshold) = top_n_sigma_threshold(&raw_logits, top_n_sigma)
     {
         for logit in raw_logits.iter_mut() {
@@ -468,12 +534,10 @@ pub(super) fn prepare_sampling_distribution_ordered(
     }
 
     // ── 2. Temperature scaling ──
-    let logits: Vec<(u32, f32)> = raw_logits
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.is_finite()) // Skip -inf tokens from top-n-sigma
-        .map(|(i, v)| (i as u32, v / temperature))
-        .collect();
+    let logits = scale_finite_logits(
+        raw_logits.iter().enumerate().map(|(i, &v)| (i as u32, v)),
+        temperature,
+    );
 
     if logits.is_empty() {
         // Fallback: if top-n-sigma filtered everything, use argmax of original
@@ -503,6 +567,7 @@ fn finish_distribution_from_scaled(
     super::candidate_order::order_candidates(&mut logits, top_k, order);
 
     // ── 4. Softmax ──
+    let best_token = logits[0].0;
     let max_val = logits[0].1;
     let mut probs: Vec<(u32, f32)> = logits
         .iter()
@@ -511,43 +576,46 @@ fn finish_distribution_from_scaled(
 
     // ── 4b. Entropy: H = -Σ p·ln(p) over the post-softmax distribution ──
     if record_entropy_metric {
-        let sum: f32 = probs.iter().map(|p| p.1).sum();
-        if sum > 0.0 {
+        let sum: f64 = probs.iter().map(|p| f64::from(p.1)).sum();
+        if sum > 0.0 && sum.is_finite() {
             let inv = 1.0 / sum;
-            let h: f32 = probs
+            let h: f64 = probs
                 .iter()
                 .map(|&(_, w)| {
-                    let p = w * inv;
+                    let p = f64::from(w) * inv;
                     if p > 1e-10 { -p * p.ln() } else { 0.0 }
                 })
                 .sum();
-            record_entropy(h);
+            record_entropy(h as f32);
         }
     }
 
     // ── 5. Min-p: keep tokens with prob >= min_p * max_prob ──
-    if min_p > 0.0 {
+    if min_p > 0.0 && !min_p.is_nan() {
         let max_prob = probs[0].1; // Already sorted descending
         let threshold = min_p * max_prob;
         probs.retain(|p| p.1 >= threshold);
     }
 
     // ── 6. Top-p (nucleus) ──
-    if top_p < 1.0 {
-        let sum: f32 = probs.iter().map(|p| p.1).sum();
-        let mut cumsum = 0.0f32;
-        let mut cutoff = probs.len();
-        for (i, &(_, prob)) in probs.iter().enumerate() {
-            cumsum += prob / sum;
-            if cumsum >= top_p {
-                cutoff = i + 1;
-                break;
+    if top_p.is_finite() && top_p < 1.0 && !probs.is_empty() {
+        let sum: f64 = probs.iter().map(|p| f64::from(p.1)).sum();
+        if sum > 0.0 && sum.is_finite() {
+            let target = f64::from(top_p);
+            let mut cumsum = 0.0f64;
+            let mut cutoff = probs.len();
+            for (i, &(_, prob)) in probs.iter().enumerate() {
+                cumsum += f64::from(prob) / sum;
+                if cumsum >= target {
+                    cutoff = i + 1;
+                    break;
+                }
             }
+            probs.truncate(cutoff);
         }
-        probs.truncate(cutoff);
     }
 
-    PreparedSamplingDistribution::from_ordered_weights(vocab_size, probs)
+    PreparedSamplingDistribution::from_ordered_weights(vocab_size, probs, best_token)
 }
 
 /// Apply repetition / presence / frequency / LZ / DRY penalties and per-token
@@ -570,7 +638,11 @@ fn apply_penalties_and_bias_sparse(
 
     // ── 0. Windowed repetition penalty (once per distinct token) ──
     let rep_penalty = params.repetition_penalty;
-    if rep_penalty != 1.0 && rep_penalty > 0.0 && !token_history.is_empty() {
+    if rep_penalty.is_finite()
+        && rep_penalty != 1.0
+        && rep_penalty > 0.0
+        && !token_history.is_empty()
+    {
         let window = params.repetition_penalty_window as usize;
         let effective = if window > 0 && window < token_history.len() {
             &token_history[token_history.len() - window..]
@@ -587,18 +659,28 @@ fn apply_penalties_and_bias_sparse(
         }
         for (entry, was_seen) in entries.iter_mut().zip(seen) {
             if was_seen {
-                if entry.1 > 0.0 {
-                    entry.1 /= rep_penalty;
+                let before = entry.1;
+                let after = if before > 0.0 {
+                    before / rep_penalty
                 } else {
-                    entry.1 *= rep_penalty;
-                }
+                    before * rep_penalty
+                };
+                entry.1 = super::clamp_finite_logit(before, after);
             }
         }
     }
 
     // ── 0b. OpenAI-style additive penalties (presence + frequency) ──
-    let freq_pen = params.frequency_penalty;
-    let pres_pen = params.presence_penalty;
+    let freq_pen = if params.frequency_penalty.is_finite() {
+        params.frequency_penalty
+    } else {
+        0.0
+    };
+    let pres_pen = if params.presence_penalty.is_finite() {
+        params.presence_penalty
+    } else {
+        0.0
+    };
     if (freq_pen != 0.0 || pres_pen != 0.0) && !token_history.is_empty() {
         let window = params.repetition_penalty_window as usize;
         let effective = if window > 0 && window < token_history.len() {
@@ -616,13 +698,14 @@ fn apply_penalties_and_bias_sparse(
         }
         for (entry, count) in entries.iter_mut().zip(counts) {
             if count > 0 {
-                entry.1 -= freq_pen * count as f32 + pres_pen;
+                let delta = freq_pen * count as f32 + pres_pen;
+                entry.1 = super::clamp_finite_logit(entry.1, entry.1 - delta);
             }
         }
     }
 
     // ── 0c. LZ penalty (3/4/5-gram extension within last 256 tokens) ──
-    if params.lz_penalty > 0.0 && token_history.len() >= 4 {
+    if params.lz_penalty.is_finite() && params.lz_penalty > 0.0 && token_history.len() >= 4 {
         const LZ_WINDOW: usize = 256;
         let history = if token_history.len() > LZ_WINDOW {
             &token_history[token_history.len() - LZ_WINDOW..]
@@ -643,14 +726,16 @@ fn apply_penalties_and_bias_sparse(
                     .filter(|w| w[..ngram_len - 1] == *suffix && w[ngram_len - 1] == candidate)
                     .count();
                 if count > 0 {
-                    *logit -= params.lz_penalty * (ngram_len as f32 - 2.0) * count as f32;
+                    let delta = params.lz_penalty * (ngram_len as f32 - 2.0) * count as f32;
+                    *logit = super::clamp_finite_logit(*logit, *logit - delta);
                 }
             }
         }
     }
 
     // ── 0d. DRY penalty (exponential suffix-match extension) ──
-    if params.dry_multiplier > 0.0 && token_history.len() >= 3 {
+    if params.dry_multiplier.is_finite() && params.dry_multiplier > 0.0 && token_history.len() >= 3
+    {
         apply_dry_penalty_sparse(
             entries,
             token_history,
@@ -663,10 +748,11 @@ fn apply_penalties_and_bias_sparse(
 
     // ── 0e. Logit bias: additive per-token bias ──
     for &(tid, bias) in &params.logit_bias {
-        if (min_id..=max_id).contains(&tid)
+        if bias.is_finite()
+            && (min_id..=max_id).contains(&tid)
             && let Ok(idx) = entries.binary_search_by_key(&tid, |&(id, _)| id)
         {
-            entries[idx].1 += bias;
+            entries[idx].1 = super::clamp_finite_logit(entries[idx].1, entries[idx].1 + bias);
         }
     }
 }
@@ -679,7 +765,13 @@ fn apply_dry_penalty_sparse(
     allowed_length: u32,
     breakers: &[u32],
 ) {
-    if entries.is_empty() || history.is_empty() || multiplier == 0.0 {
+    if entries.is_empty()
+        || history.is_empty()
+        || !multiplier.is_finite()
+        || multiplier == 0.0
+        || !base.is_finite()
+        || base < 0.0
+    {
         return;
     }
     let min_id = entries[0].0;
@@ -691,7 +783,7 @@ fn apply_dry_penalty_sparse(
         {
             let exp = i32::try_from(len.saturating_sub(allowed)).unwrap_or(i32::MAX);
             let penalty = multiplier * base.powi(exp);
-            entries[idx].1 -= penalty;
+            entries[idx].1 = super::clamp_finite_logit(entries[idx].1, entries[idx].1 - penalty);
         }
     }
 }
@@ -763,11 +855,12 @@ pub(super) fn choose_gumbel_sparse_impl(
     }
     apply_penalties_and_bias_sparse(entries, params, token_history);
 
-    if params.temperature <= 0.0 {
+    if !params.temperature.is_finite() || params.temperature <= 0.0 {
         return first_max_index_sparse(entries, vocab_size);
     }
 
-    if params.top_n_sigma > 0.0
+    if params.top_n_sigma.is_finite()
+        && params.top_n_sigma > 0.0
         && let Some(threshold) = top_n_sigma_threshold_sparse(entries, params.top_n_sigma)
     {
         for (_, logit) in entries.iter_mut() {
@@ -780,11 +873,7 @@ pub(super) fn choose_gumbel_sparse_impl(
     let eff_temp = params
         .temperature
         .max(super::gumbel::GUMBEL_MIN_TEMPERATURE);
-    let logits: Vec<(u32, f32)> = entries
-        .iter()
-        .filter(|(_, v)| v.is_finite())
-        .map(|&(id, v)| (id, v / eff_temp))
-        .collect();
+    let logits = scale_finite_logits(entries.iter().copied(), eff_temp);
     if logits.is_empty() {
         return first_max_index_sparse(entries, vocab_size);
     }
@@ -804,7 +893,7 @@ pub(super) fn prepare_sparse_sampling_distribution_ordered(
 ) -> PreparedSamplingDistribution {
     apply_penalties_and_bias_sparse(entries, params, token_history);
 
-    if params.temperature <= 0.0 {
+    if !params.temperature.is_finite() || params.temperature <= 0.0 {
         return PreparedSamplingDistribution::one_hot(
             vocab_size,
             first_max_index_sparse(entries, vocab_size),
@@ -812,7 +901,8 @@ pub(super) fn prepare_sparse_sampling_distribution_ordered(
     }
     let temperature = params.temperature;
 
-    if params.top_n_sigma > 0.0
+    if params.top_n_sigma.is_finite()
+        && params.top_n_sigma > 0.0
         && let Some(threshold) = top_n_sigma_threshold_sparse(entries, params.top_n_sigma)
     {
         for (_, logit) in entries.iter_mut() {
@@ -822,11 +912,7 @@ pub(super) fn prepare_sparse_sampling_distribution_ordered(
         }
     }
 
-    let logits: Vec<(u32, f32)> = entries
-        .iter()
-        .filter(|(_, v)| v.is_finite())
-        .map(|&(id, v)| (id, v / temperature))
-        .collect();
+    let logits = scale_finite_logits(entries.iter().copied(), temperature);
 
     if logits.is_empty() {
         return PreparedSamplingDistribution::one_hot(
@@ -847,7 +933,10 @@ pub(super) fn sample_sparse_seeded_impl(
     seed: Option<u64>,
     canonical_ties: bool,
 ) -> u32 {
-    if params.temperature > 0.0 && super::gumbel::gumbel_sampling_enabled() {
+    if params.temperature.is_finite()
+        && params.temperature > 0.0
+        && super::gumbel::gumbel_sampling_enabled()
+    {
         let (base_seed, abs_pos) = if let Some(ctx) = super::gumbel::current_gumbel_pos() {
             ctx
         } else {

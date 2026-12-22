@@ -5,9 +5,14 @@
 // `cpp/json_schema_converter*.cc`.
 
 use super::converter::JsonSchemaConverter;
-use super::error::SchemaResult;
+use super::error::{SchemaError, SchemaResult};
 use super::script::EbnfScriptCreator;
 use super::spec::ArraySpec;
+
+fn bound_to_i32(value: i64, name: &str) -> SchemaResult<i32> {
+    i32::try_from(value)
+        .map_err(|_| SchemaError::invalid(format!("{name} bound {value} out of i32 range")))
+}
 
 impl<'p> JsonSchemaConverter<'p> {
     /// Generate the EBNF body for an array spec. Port of
@@ -61,14 +66,15 @@ impl<'p> JsonSchemaConverter<'p> {
                 return Ok(empty_part);
             }
             if spec.min_items == 0 && spec.max_items != 0 {
+                let repeat_max = if spec.max_items == -1 {
+                    -1
+                } else {
+                    bound_to_i32(spec.max_items - 1, "maxItems")?
+                };
                 let repeat = EbnfScriptCreator::repeat(
                     &EbnfScriptCreator::concat(&[mid_sep.clone(), additional_rule_name.clone()]),
                     0,
-                    if spec.max_items == -1 {
-                        -1
-                    } else {
-                        (spec.max_items - 1) as i32
-                    },
+                    repeat_max,
                 );
                 let body = EbnfScriptCreator::concat(&[
                     left,
@@ -80,14 +86,16 @@ impl<'p> JsonSchemaConverter<'p> {
                 ]);
                 return Ok(EbnfScriptCreator::or(&[body, empty_part]));
             }
+            let repeat_min = bound_to_i32(spec.min_items - 1, "minItems")?;
+            let repeat_max = if spec.max_items == -1 {
+                -1
+            } else {
+                bound_to_i32(spec.max_items - 1, "maxItems")?
+            };
             let repeat = EbnfScriptCreator::repeat(
                 &EbnfScriptCreator::concat(&[mid_sep.clone(), additional_rule_name.clone()]),
-                (spec.min_items - 1) as i32,
-                if spec.max_items == -1 {
-                    -1
-                } else {
-                    (spec.max_items - 1) as i32
-                },
+                repeat_min,
+                repeat_max,
             );
             return Ok(EbnfScriptCreator::concat(&[
                 left,
@@ -114,14 +122,16 @@ impl<'p> JsonSchemaConverter<'p> {
             ]));
         }
         let min_items = 0i64.max(spec.min_items - item_rule_names.len() as i64);
+        let repeat_min = bound_to_i32(min_items, "minItems")?;
+        let repeat_max = if spec.max_items == -1 {
+            -1
+        } else {
+            bound_to_i32(spec.max_items - item_rule_names.len() as i64, "maxItems")?
+        };
         let repeat = EbnfScriptCreator::repeat(
             &EbnfScriptCreator::concat(&[mid_sep, additional_rule_name]),
-            min_items as i32,
-            if spec.max_items == -1 {
-                -1
-            } else {
-                (spec.max_items - item_rule_names.len() as i64) as i32
-            },
+            repeat_min,
+            repeat_max,
         );
         Ok(EbnfScriptCreator::concat(&[
             left, start_sep, prefix_str, repeat, end_sep, right,

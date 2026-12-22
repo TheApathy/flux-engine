@@ -19,7 +19,7 @@
 //! - `sampling_setup` — preset / penalty / stop-token / grammar /
 //!                      timeout / logprobs resolution
 
-mod image_admission;
+pub(super) mod image_admission;
 #[cfg(test)]
 mod image_admission_tests;
 mod loop_detect;

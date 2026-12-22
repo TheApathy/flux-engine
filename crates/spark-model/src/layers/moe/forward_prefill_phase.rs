@@ -34,6 +34,7 @@ impl MoeLayer {
             return Ok(());
         }
         if !use_overlap
+            && self.active_loop_lora().is_none()
             && n >= 64
             && shared_gemm_selected()
             && let (Some(sg), Some(su), Some(sd)) =

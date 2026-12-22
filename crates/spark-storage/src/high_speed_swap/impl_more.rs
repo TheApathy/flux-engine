@@ -26,7 +26,7 @@ impl HighSpeedSwap {
         v_block_host: &[half::bf16],
     ) -> Result<()> {
         self.offload_block_on_stream(
-            ctx.stream,
+            ctx.stream(),
             layer,
             block,
             k_block_dev,
@@ -112,6 +112,12 @@ impl HighSpeedSwap {
         v_block_host: &[half::bf16],
         do_predict: bool,
     ) -> Result<()> {
+        anyhow::ensure!(
+            layer < self.model.num_layers && block < self.model.max_blocks_per_layer,
+            "offload_block out of range: layer {layer} (max {}), block {block} (max {})",
+            self.model.num_layers,
+            self.model.max_blocks_per_layer
+        );
         if do_predict {
             self.predictor.project_kv_block_on_stream(
                 stream,
@@ -140,6 +146,9 @@ impl HighSpeedSwap {
             raw_stripe <= group_stride,
             "offload_block: raw stripe size {raw_stripe} exceeds aligned group_stride {group_stride}"
         );
+        // Drop the resident-cache copy BEFORE overwriting on-disk K/V stripes so
+        // a mid-loop write error never leaves a stale slot resident in L1 HBM.
+        self.pool.invalidate(ResidentKey { layer, block });
         for kh in 0..nkv {
             let mut k_stripe = Vec::with_capacity(group_stride);
             let mut v_stripe = Vec::with_capacity(group_stride);
@@ -161,11 +170,6 @@ impl HighSpeedSwap {
             self.backend
                 .write_from_host(GroupKey::new(layer, block, kh as u16, KvKind::V), &v_stripe)?;
         }
-        // Drop the resident-cache copy (if any). The on-disk image was just
-        // overwritten; without invalidation, attend_layer_on_stream would
-        // keep serving the stale slot. Critical for decode where the active
-        // block is re-offloaded every step with new slots filled.
-        self.pool.invalidate(ResidentKey { layer, block });
         Ok(())
     }
 
@@ -181,7 +185,7 @@ impl HighSpeedSwap {
         q_dev: u64,
         output_dev: u64,
     ) -> Result<()> {
-        self.attend_layer_on_stream(ctx.stream, layer, seq_block_ids, q_dev, output_dev)
+        self.attend_layer_on_stream(ctx.stream(), layer, seq_block_ids, q_dev, output_dev)
     }
 
     /// Stream-only variant for production callers (spark-model decode path).
@@ -219,20 +223,44 @@ impl HighSpeedSwap {
         output_dev: u64,
         last_block_valid_slots: i32,
     ) -> Result<()> {
-        // PERF: skip the Q projection + per-block scoring + D2H readback +
-        // stream-sync entirely when the sequence's blocks all fit in the
-        // resident scratch (no eviction can happen this call). The scores
-        // are only consumed by `record_score` on missing-block assign,
-        // which informs the next-call eviction policy — when no eviction
-        // is needed, the sync is pure overhead. At 62 attention layers
-        // this drops 62 host-side stream syncs/token (each ~100-300 µs on
-        // the GB10 EP=2 stream), which dominated the HSS decode path.
-        let need_eviction = seq_block_ids.len() > self.cfg.resident_blocks as usize;
+        anyhow::ensure!(
+            layer < self.model.num_layers,
+            "attend_layer: layer {layer} >= num_layers {}",
+            self.model.num_layers
+        );
+        for &blk in seq_block_ids {
+            anyhow::ensure!(
+                blk < self.model.max_blocks_per_layer,
+                "attend_layer: block {blk} >= max_blocks_per_layer {}",
+                self.model.max_blocks_per_layer
+            );
+        }
+
+        // Trigger predictor scoring whenever eviction may occur in the shared
+        // multi-layer ScratchPool (either the single-layer sequence exceeds
+        // resident_blocks, or the pool is full / lacks enough free slots for
+        // this layer's missing blocks).
+        let unique_missing_in_layer = {
+            let mut seen = std::collections::HashSet::new();
+            seq_block_ids
+                .iter()
+                .filter(|&&blk| {
+                    seen.insert(blk)
+                        && self
+                            .pool
+                            .lookup(ResidentKey { layer, block: blk })
+                            .is_none()
+                })
+                .count()
+        };
+        let need_eviction = seq_block_ids.len() > self.cfg.resident_blocks as usize
+            || self.pool.is_full()
+            || unique_missing_in_layer > self.pool.free_count() as usize;
         if need_eviction {
             // 1. Project Q. 2. Score every block at this layer (only seq subset
             //    is consumed; the rest is wasted compute but score_blocks is µs).
             self.predictor
-                .project_q_on_stream(stream, q_dev, self.q_proj.ptr)?;
+                .project_q_on_stream(stream, q_dev, self.q_proj.ptr())?;
             let m = &self.model;
             let layer_a_g = self.predictor.a_g_dev_ptr()
                 + (layer as u64)
@@ -243,12 +271,16 @@ impl HighSpeedSwap {
                     * 2;
             self.predictor.score_blocks_on_stream(
                 stream,
-                self.q_proj.ptr,
+                self.q_proj.ptr(),
                 layer_a_g,
-                self.block_scores_dev.ptr,
+                self.block_scores_dev.ptr(),
                 m.max_blocks_per_layer as usize,
             )?;
-            copy_d_to_h(&mut self.score_host_buf, self.block_scores_dev.ptr, stream)?;
+            copy_d_to_h(
+                &mut self.score_host_buf,
+                self.block_scores_dev.ptr(),
+                stream,
+            )?;
             // Refresh scores for all already-resident slots belonging to `layer`
             // so fresh scores are never compared against stale prior-step scores.
             for (slot, key) in self.pool.residents() {
@@ -270,8 +302,9 @@ impl HighSpeedSwap {
             // Pin slots already resident for tile blocks; mark them touched.
             let mut block_table = vec![0_i32; tile_cap];
             let mut pinned: Vec<u32> = Vec::new();
-            // First pass: identify which tile blocks are missing.
+            // First pass: identify unique missing tile blocks.
             let mut missing: Vec<u32> = Vec::new();
+            let mut missing_seen = std::collections::HashSet::new();
             for (i, &blk) in tile.iter().enumerate() {
                 let key = ResidentKey { layer, block: blk };
                 if let Some(slot) = self.pool.lookup(key) {
@@ -282,16 +315,28 @@ impl HighSpeedSwap {
                         let score = self.effective_block_score(layer, blk);
                         self.eviction.record_score(slot, score);
                     }
-                } else {
+                } else if missing_seen.insert(blk) {
                     missing.push(blk);
                 }
             }
-            // Second pass: assign + read missing blocks.
+            // Second pass: assign + read missing blocks. Track newly assigned
+            // keys so any assign/read failure rolls them back instead of leaving
+            // unpopulated VRAM slots marked resident.
             let mut reqs: Vec<ReadRequest> = Vec::new();
+            let mut newly_assigned: Vec<ResidentKey> = Vec::with_capacity(missing.len());
             for &blk in &missing {
                 let key = ResidentKey { layer, block: blk };
                 let candidates = self.eviction.rank(&pinned);
-                let slot = self.pool.assign(key, &candidates)?;
+                let slot = match self.pool.assign(key, &candidates) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        for k in newly_assigned {
+                            self.pool.invalidate(k);
+                        }
+                        return Err(err);
+                    }
+                };
+                newly_assigned.push(key);
                 pinned.push(slot);
                 self.eviction.touch(slot);
                 if need_eviction {
@@ -301,9 +346,12 @@ impl HighSpeedSwap {
                     let score = self.effective_block_score(layer, blk);
                     self.eviction.record_score(slot, score);
                 }
-                // Find this block's index in the tile so the block_table is right.
-                let idx = tile.iter().position(|&x| x == blk).unwrap();
-                block_table[idx] = slot as i32;
+                // Populate EVERY occurrence of `blk` in `tile` (handles duplicate IDs).
+                for (idx, &x) in tile.iter().enumerate() {
+                    if x == blk {
+                        block_table[idx] = slot as i32;
+                    }
+                }
                 for kh in 0..self.model.num_kv_heads {
                     reqs.push(ReadRequest {
                         group: GroupKey::new(layer, blk, kh, KvKind::K),
@@ -315,14 +363,19 @@ impl HighSpeedSwap {
                     });
                 }
             }
-            self.backend.read(&reqs, stream)?;
+            if let Err(err) = self.backend.read(&reqs, stream) {
+                for key in newly_assigned {
+                    self.pool.invalidate(key);
+                }
+                return Err(err);
+            }
 
             // 4. Tiled attention launch.
             let counts = [(tile.len()) as i32];
             copy_h_to_d_group(
                 &[
-                    HostToDeviceCopy::new(self.block_table_dev.ptr, &block_table),
-                    HostToDeviceCopy::new(self.counts_dev.ptr, &counts),
+                    HostToDeviceCopy::new(self.block_table_dev.ptr(), &block_table),
+                    HostToDeviceCopy::new(self.counts_dev.ptr(), &counts),
                 ],
                 stream,
             )?;
@@ -341,8 +394,8 @@ impl HighSpeedSwap {
                 q_dev,
                 self.pool.pool_dev_ptr(),
                 self.pool.pool_dev_ptr() + v_off,
-                self.block_table_dev.ptr,
-                self.counts_dev.ptr,
+                self.block_table_dev.ptr(),
+                self.counts_dev.ptr(),
                 1,
                 s_blk,
                 s_tok,

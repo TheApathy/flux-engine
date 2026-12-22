@@ -42,11 +42,37 @@ pub struct ScratchDims {
 }
 
 impl ScratchDims {
+    pub fn validate(&self) -> Result<()> {
+        if self.num_slots == 0 || self.num_kv_heads == 0 || self.group_stride == 0 {
+            bail!(
+                "ScratchDims requires positive num_slots/num_kv_heads/group_stride (got {self:?})"
+            );
+        }
+        if self.checked_slot_bytes().is_none() || self.checked_pool_bytes().is_none() {
+            bail!("ScratchDims byte-size calculation overflowed usize (got {self:?})");
+        }
+        Ok(())
+    }
+    #[must_use]
+    pub fn checked_slot_bytes(&self) -> Option<usize> {
+        let bytes_u64 = 2u64
+            .checked_mul(u64::from(self.num_kv_heads))?
+            .checked_mul(self.group_stride)?;
+        usize::try_from(bytes_u64).ok()
+    }
     pub fn slot_bytes(&self) -> usize {
-        (2 * self.num_kv_heads as u64 * self.group_stride) as usize
+        self.checked_slot_bytes()
+            .expect("ScratchDims::slot_bytes overflowed usize")
+    }
+    #[must_use]
+    pub fn checked_pool_bytes(&self) -> Option<usize> {
+        usize::try_from(self.num_slots)
+            .ok()?
+            .checked_mul(self.checked_slot_bytes()?)
     }
     pub fn pool_bytes(&self) -> usize {
-        self.num_slots as usize * self.slot_bytes()
+        self.checked_pool_bytes()
+            .expect("ScratchDims::pool_bytes overflowed usize")
     }
 }
 
@@ -60,10 +86,11 @@ pub struct ScratchPool {
 
 impl ScratchPool {
     pub fn new(dims: ScratchDims) -> Result<Self> {
-        if dims.num_slots == 0 {
-            bail!("ScratchPool requires at least one slot");
-        }
-        let pool = DeviceBuffer::new(dims.pool_bytes())?;
+        dims.validate()?;
+        let pool_bytes = dims
+            .checked_pool_bytes()
+            .ok_or_else(|| anyhow::anyhow!("ScratchPool byte size overflow"))?;
+        let pool = DeviceBuffer::new(pool_bytes)?;
         let residents = vec![None; dims.num_slots as usize];
         let free_list = (0..dims.num_slots).collect();
         Ok(Self {
@@ -79,10 +106,10 @@ impl ScratchPool {
         self.dims
     }
     pub fn pool_dev_ptr(&self) -> u64 {
-        self.pool.ptr
+        self.pool.ptr()
     }
     pub fn slot_dev_ptr(&self, slot: u32) -> u64 {
-        self.pool.ptr + (slot as u64) * (self.dims.slot_bytes() as u64)
+        self.pool.ptr() + (slot as u64) * (self.dims.slot_bytes() as u64)
     }
     /// K stripe device pointer for (slot, kv_head).
     pub fn slot_k_ptr(&self, slot: u32, kv_head: u16) -> u64 {
@@ -118,6 +145,10 @@ impl ScratchPool {
     }
     pub fn free_count(&self) -> u32 {
         self.free_list.len() as u32
+    }
+    #[must_use]
+    pub fn is_full(&self) -> bool {
+        self.free_list.is_empty()
     }
 
     /// Reserve a slot for `key`. If the pool is full, picks an evictable slot
@@ -241,5 +272,31 @@ mod tests {
         assert_eq!(pool.slot_dev_ptr(1), base + 8 * 4096);
         assert_eq!(pool.slot_k_ptr(0, 2), base + 2 * 4096);
         assert_eq!(pool.slot_v_ptr(0, 2), base + (4 + 2) * 4096);
+    }
+
+    #[test]
+    fn scratch_dims_detects_overflow_and_zero_fields() {
+        let overflow_slot = ScratchDims {
+            num_slots: 1,
+            num_kv_heads: 2,
+            group_stride: u64::MAX / 2,
+        };
+        assert_eq!(overflow_slot.checked_slot_bytes(), None);
+        assert!(overflow_slot.validate().is_err());
+
+        let overflow_pool = ScratchDims {
+            num_slots: u32::MAX,
+            num_kv_heads: 4,
+            group_stride: 1u64 << 32,
+        };
+        assert_eq!(overflow_pool.checked_pool_bytes(), None);
+        assert!(overflow_pool.validate().is_err());
+
+        let zero_heads = ScratchDims {
+            num_slots: 4,
+            num_kv_heads: 0,
+            group_stride: 4096,
+        };
+        assert!(zero_heads.validate().is_err());
     }
 }

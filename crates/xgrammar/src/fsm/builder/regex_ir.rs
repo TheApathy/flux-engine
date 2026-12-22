@@ -12,6 +12,8 @@ use crate::fsm::with_start_end::FsmWithStartEnd;
 
 /// Sentinel for an unbounded repeat upper bound (`{n,}`).
 pub const REPEAT_NO_UPPER_BOUND: i32 = -1;
+/// Maximum AST nesting depth accepted by the regex FSM builder.
+pub const MAX_REGEX_DEPTH: usize = 256;
 
 /// A postfix-style regex quantifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,11 +79,18 @@ impl RegexIr {
 
 /// Construct the NFA for a single IR node.
 pub fn visit(state: &RegexState) -> Result<FsmWithStartEnd, String> {
+    visit_with_depth(state, 0)
+}
+
+fn visit_with_depth(state: &RegexState, depth: usize) -> Result<FsmWithStartEnd, String> {
+    if depth > MAX_REGEX_DEPTH {
+        return Err("Regex nesting depth exceeded maximum limit".to_string());
+    }
     match state {
         RegexState::Leaf { regex } => Ok(build_leaf_fsm(regex)),
         // (see build_leaf_fsm — takes a &[u8])
         RegexState::Symbol { symbol, state } => {
-            let child = visit(state)?;
+            let child = visit_with_depth(state, depth + 1)?;
             Ok(match symbol {
                 RegexSymbol::Plus => child.plus(),
                 RegexSymbol::Star => child.star(),
@@ -91,7 +100,7 @@ pub fn visit(state: &RegexState) -> Result<FsmWithStartEnd, String> {
         RegexState::Union { states } => {
             let mut list = Vec::new();
             for child in states {
-                list.push(visit(child)?);
+                list.push(visit_with_depth(child, depth + 1)?);
             }
             if list.len() <= 1 {
                 return Err("Invalid union".to_string());
@@ -101,7 +110,7 @@ pub fn visit(state: &RegexState) -> Result<FsmWithStartEnd, String> {
         RegexState::Bracket { states } => {
             let mut list = Vec::new();
             for child in states {
-                list.push(visit(child)?);
+                list.push(visit_with_depth(child, depth + 1)?);
             }
             if list.is_empty() {
                 return Err("Invalid bracket".to_string());
@@ -116,7 +125,7 @@ pub fn visit(state: &RegexState) -> Result<FsmWithStartEnd, String> {
             if states.len() != 1 {
                 return Err("Invalid repeat".to_string());
             }
-            visit_repeat(&states[0], *lower_bound, *upper_bound)
+            visit_repeat(&states[0], *lower_bound, *upper_bound, depth + 1)
         }
     }
 }
@@ -126,13 +135,14 @@ fn visit_repeat(
     child_state: &RegexState,
     lower_bound: i32,
     upper_bound: i32,
+    depth: usize,
 ) -> Result<FsmWithStartEnd, String> {
     if lower_bound < 0 || (upper_bound != REPEAT_NO_UPPER_BOUND && lower_bound > upper_bound) {
         return Err(format!(
             "Invalid repeat bounds: {{{lower_bound},{upper_bound}}}"
         ));
     }
-    let child = visit(child_state)?;
+    let child = visit_with_depth(child_state, depth)?;
 
     if upper_bound == 0 {
         return Ok(FsmWithStartEnd::new(

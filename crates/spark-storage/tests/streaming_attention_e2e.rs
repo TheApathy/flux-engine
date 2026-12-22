@@ -36,24 +36,24 @@ fn run_in_hbm_reference(ctx: &CudaCtx, q: &[bf16], k: &[bf16], v: &[bf16]) -> Ve
     let out_dev = DeviceBuffer::new(NUM_SEQS * NUM_Q_HEADS * HEAD_DIM as usize * 2).unwrap();
     copy_h_to_d_group(
         &[
-            HostToDeviceCopy::new(q_dev.ptr, q),
-            HostToDeviceCopy::new(k_dev.ptr, k),
-            HostToDeviceCopy::new(v_dev.ptr, v),
-            HostToDeviceCopy::new(bt_dev.ptr, &block_table),
-            HostToDeviceCopy::new(counts_dev.ptr, &counts),
+            HostToDeviceCopy::new(q_dev.ptr(), q),
+            HostToDeviceCopy::new(k_dev.ptr(), k),
+            HostToDeviceCopy::new(v_dev.ptr(), v),
+            HostToDeviceCopy::new(bt_dev.ptr(), &block_table),
+            HostToDeviceCopy::new(counts_dev.ptr(), &counts),
         ],
-        ctx.stream,
+        ctx.stream(),
     )
     .unwrap();
     attn.begin_step(ctx, NUM_SEQS).unwrap();
     let (s_blk, s_tok, s_kvh) = attn.paged_strides();
     attn.step_tile(
         ctx,
-        q_dev.ptr,
-        k_dev.ptr,
-        v_dev.ptr,
-        bt_dev.ptr,
-        counts_dev.ptr,
+        q_dev.ptr(),
+        k_dev.ptr(),
+        v_dev.ptr(),
+        bt_dev.ptr(),
+        counts_dev.ptr(),
         NUM_SEQS,
         s_blk,
         s_tok,
@@ -61,9 +61,9 @@ fn run_in_hbm_reference(ctx: &CudaCtx, q: &[bf16], k: &[bf16], v: &[bf16]) -> Ve
         BLOCK_SIZE as i32,
     )
     .unwrap();
-    attn.finalize(ctx, out_dev.ptr, NUM_SEQS).unwrap();
+    attn.finalize(ctx, out_dev.ptr(), NUM_SEQS).unwrap();
     let mut out = vec![bf16::from_f32(0.0); NUM_SEQS * NUM_Q_HEADS * HEAD_DIM as usize];
-    copy_d_to_h(&mut out, out_dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut out, out_dev.ptr(), ctx.stream()).unwrap();
     out
 }
 
@@ -93,7 +93,7 @@ fn run_streaming<B: StorageBackend + ?Sized>(
     let bt_dev = DeviceBuffer::new(NUM_SEQS * tile_size * 4).unwrap();
     let counts_dev = DeviceBuffer::new(NUM_SEQS * 4).unwrap();
     let out_dev = DeviceBuffer::new(NUM_SEQS * NUM_Q_HEADS * HEAD_DIM as usize * 2).unwrap();
-    copy_h_to_d(q_dev.ptr, q, ctx.stream).unwrap();
+    copy_h_to_d(q_dev.ptr(), q, ctx.stream()).unwrap();
     attn.begin_step(ctx, NUM_SEQS).unwrap();
 
     let n_tiles = (NUM_BLOCKS as usize).div_ceil(tile_size);
@@ -123,26 +123,26 @@ fn run_streaming<B: StorageBackend + ?Sized>(
                 });
             }
         }
-        backend.read(&reqs, ctx.stream).unwrap();
+        backend.read(&reqs, ctx.stream()).unwrap();
 
         let counts = [n as i32];
         copy_h_to_d_group(
             &[
-                HostToDeviceCopy::new(bt_dev.ptr, &block_table),
-                HostToDeviceCopy::new(counts_dev.ptr, &counts),
+                HostToDeviceCopy::new(bt_dev.ptr(), &block_table),
+                HostToDeviceCopy::new(counts_dev.ptr(), &counts),
             ],
-            ctx.stream,
+            ctx.stream(),
         )
         .unwrap();
         let (s_blk, s_tok, s_kvh) = attn.scratch_pool_strides(group_stride);
         let v_offset_bytes = (NUM_KV_HEADS as u64) * group_stride;
         attn.step_tile(
             ctx,
-            q_dev.ptr,
+            q_dev.ptr(),
             pool.pool_dev_ptr(),
             pool.pool_dev_ptr() + v_offset_bytes,
-            bt_dev.ptr,
-            counts_dev.ptr,
+            bt_dev.ptr(),
+            counts_dev.ptr(),
             NUM_SEQS,
             s_blk,
             s_tok,
@@ -151,9 +151,9 @@ fn run_streaming<B: StorageBackend + ?Sized>(
         )
         .unwrap();
     }
-    attn.finalize(ctx, out_dev.ptr, NUM_SEQS).unwrap();
+    attn.finalize(ctx, out_dev.ptr(), NUM_SEQS).unwrap();
     let mut out = vec![bf16::from_f32(0.0); NUM_SEQS * NUM_Q_HEADS * HEAD_DIM as usize];
-    copy_d_to_h(&mut out, out_dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut out, out_dev.ptr(), ctx.stream()).unwrap();
     out
 }
 
@@ -207,13 +207,13 @@ fn round_trip_groups_through_disk() {
         .read(
             &[ReadRequest {
                 group,
-                dst_dev_ptr: dev.ptr,
+                dst_dev_ptr: dev.ptr(),
             }],
-            ctx.stream,
+            ctx.stream(),
         )
         .unwrap();
     let mut got = vec![0_u8; bytes];
-    copy_d_to_h(&mut got, dev.ptr, ctx.stream).unwrap();
+    copy_d_to_h(&mut got, dev.ptr(), ctx.stream()).unwrap();
     let head_dim = HEAD_DIM as usize;
     let bs = BLOCK_SIZE as usize;
     let nkv = NUM_KV_HEADS as usize;

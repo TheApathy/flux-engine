@@ -106,41 +106,72 @@ pub fn renyi2_margin_loss_and_grad(
     let v1 = topk[0];
 
     // 1. Renyi-2 loss: log( sum_{v in topk} p_v^2 / (q_v + eps) )
+    let mut terms = vec![0.0_f64; vocab];
     let mut s_renyi = 0.0_f64;
     for &v in topk {
-        s_renyi += (p[v] * p[v]) / (q[v] + cfg.eps);
+        let denom = q[v] + cfg.eps;
+        let term = (p[v] / denom) * p[v];
+        terms[v] = term;
+        s_renyi += term;
     }
     let renyi2_loss = s_renyi.max(1e-30).ln();
 
     // ∂L_renyi / ∂q_v = -(p_v^2 / (q_v + eps)^2) / s_renyi for v in topk, else 0.
-    // Since q = softmax(z_hat), ∂L/∂z_hat_j = q_j * (g_j - sum_i q_i g_i), where g_j = ∂L/∂q_j.
-    let mut g_q = vec![0.0_f64; vocab];
+    // Since q = softmax(z_hat), ∂L/∂z_hat_j = q_j * g_j - q_j * sum_i q_i g_i.
+    // Computing `qg_v = q_v * g_v = -(term_v / s_renyi) * (q_v / (q_v + eps))` avoids
+    // `(q_v + eps)^2` underflow and `0 * Inf = NaN` completely because both ratios lie in [0, 1].
+    let mut qg = vec![0.0_f64; vocab];
+    let s_denom = s_renyi.max(1e-30);
     for &v in topk {
+        if q[v] == 0.0 || terms[v] == 0.0 {
+            continue;
+        }
         let denom = q[v] + cfg.eps;
-        g_q[v] = -((p[v] * p[v]) / (denom * denom)) / s_renyi.max(1e-30);
+        let weight_v = if s_denom.is_infinite() {
+            if terms[v].is_infinite() { 1.0 } else { 0.0 }
+        } else {
+            terms[v] / s_denom
+        };
+        qg[v] = -weight_v * (q[v] / denom);
     }
-    let mean_qg: f64 = q.iter().zip(g_q.iter()).map(|(&qi, &gi)| qi * gi).sum();
+    let mean_qg: f64 = qg.iter().sum();
 
     let mut grad_z_hat = vec![0.0_f64; vocab];
     for j in 0..vocab {
-        grad_z_hat[j] += cfg.renyi_weight * q[j] * (g_q[j] - mean_qg);
+        let d_renyi = qg[j] - q[j] * mean_qg;
+        if cfg.renyi_weight > 0.0 {
+            grad_z_hat[j] += cfg.renyi_weight * d_renyi;
+        }
     }
 
     // 2. Margin loss over topk \ {v1}
     let mut margin_loss = 0.0_f64;
     for &v in &topk[1..] {
         let m_true = z_teacher[v1] - z_teacher[v];
-        let m_hat = z_student[v1] - z_student[v];
         let w_m = (-m_true / cfg.tau_margin).exp();
+        if w_m == 0.0 || !m_true.is_finite() {
+            continue;
+        }
+        let m_hat = z_student[v1] - z_student[v];
         let diff = m_hat - m_true;
-        margin_loss += w_m * diff * diff;
+        margin_loss += (w_m * diff) * diff;
 
-        let d_m = cfg.margin_weight * 2.0 * w_m * diff;
-        grad_z_hat[v1] += d_m;
-        grad_z_hat[v] -= d_m;
+        if cfg.margin_weight > 0.0 {
+            let d_m = cfg.margin_weight * 2.0 * (w_m * diff);
+            grad_z_hat[v1] += d_m;
+            grad_z_hat[v] -= d_m;
+        }
     }
 
-    let total_loss = cfg.renyi_weight * renyi2_loss + cfg.margin_weight * margin_loss;
+    let total_loss = if cfg.renyi_weight == 0.0 {
+        0.0
+    } else {
+        cfg.renyi_weight * renyi2_loss
+    } + if cfg.margin_weight == 0.0 {
+        0.0
+    } else {
+        cfg.margin_weight * margin_loss
+    };
     Ok(RenyiMarginOutput {
         renyi2_loss,
         margin_loss,
@@ -293,5 +324,38 @@ mod tests {
         let mut bad_mw = cfg;
         bad_mw.margin_weight = -1.0;
         assert!(renyi2_margin_loss_and_grad(&z_t, &z_s, bad_mw).is_err());
+    }
+
+    #[test]
+    fn regression_renyi_margin_underflow_and_overflow_finite_grads() {
+        let cfg = RenyiMarginConfig {
+            top_k: 2,
+            tau_margin: 1.0,
+            eps: 1e-165,
+            renyi_weight: 1.0,
+            margin_weight: 1.0,
+        };
+        let out1 = renyi2_margin_loss_and_grad(&[1.0, 0.0], &[0.0, 1000.0], cfg).unwrap();
+        assert!(out1.renyi2_loss.is_finite());
+        assert!(out1.margin_loss.is_finite());
+        assert!(out1.total_loss.is_finite());
+        assert!(
+            out1.grad_z_hat.iter().all(|v| v.is_finite()),
+            "grad={:?}",
+            out1.grad_z_hat
+        );
+
+        let out2 = renyi2_margin_loss_and_grad(
+            &[1e308, -1e308],
+            &[0.0, 0.0],
+            RenyiMarginConfig::default(),
+        )
+        .unwrap();
+        assert!(out2.total_loss.is_finite() && out2.margin_loss == 0.0);
+        assert!(
+            out2.grad_z_hat.iter().all(|v| v.is_finite()),
+            "grad={:?}",
+            out2.grad_z_hat
+        );
     }
 }

@@ -130,25 +130,38 @@ impl StreamingToolDetector {
                 if let Some(mistral_start) = self.buffer.find(MISTRAL_TOOL_CALLS_TAG)
                     && earliest_envelope.is_none_or(|(env_pos, _)| mistral_start < env_pos)
                 {
-                    // Mistral native: [TOOL_CALLS]name[ARGS]{json}
-                    // No wrapping tag — emit content before the tag, then try to
-                    // parse a complete segment when both [ARGS] and a balanced
-                    // JSON object are present. If not yet complete, break and
-                    // wait for more tokens.
+                    // Mistral native: `[TOOL_CALLS]name[ARGS]{json}` or tolerant
+                    // `[TOOL_CALLS]name{json}` (matching `parse_mistral_native_call`).
                     if mistral_start > 0 {
                         let before = self.buffer[..mistral_start].to_string();
                         outputs.push(DetectorOutput::Content(before));
                         self.buffer = self.buffer[mistral_start..].to_string();
                     }
-                    // Must have [ARGS] before we can extract a name.
                     let after_tag = &self.buffer[MISTRAL_TOOL_CALLS_TAG.len()..];
-                    let args_rel = match after_tag.find(MISTRAL_ARGS_TAG) {
-                        Some(p) => p,
-                        None => break, // wait for more tokens
+                    let args_pos = after_tag.find(MISTRAL_ARGS_TAG);
+                    let brace_pos = after_tag.find('{');
+                    let (name, json_abs_start) = match (args_pos, brace_pos) {
+                        (Some(ap), Some(bp)) if ap <= bp => (
+                            after_tag[..ap].trim().to_string(),
+                            MISTRAL_TOOL_CALLS_TAG.len() + ap + MISTRAL_ARGS_TAG.len(),
+                        ),
+                        (Some(ap), None) => (
+                            after_tag[..ap].trim().to_string(),
+                            MISTRAL_TOOL_CALLS_TAG.len() + ap + MISTRAL_ARGS_TAG.len(),
+                        ),
+                        (_, Some(bp)) => (
+                            after_tag[..bp].trim().to_string(),
+                            MISTRAL_TOOL_CALLS_TAG.len() + bp,
+                        ),
+                        (None, None) => break, // wait for [ARGS] or {
                     };
-                    let name = after_tag[..args_rel].trim().to_string();
-                    let json_abs_start =
-                        MISTRAL_TOOL_CALLS_TAG.len() + args_rel + MISTRAL_ARGS_TAG.len();
+                    if !is_valid_mistral_tool_name(&name) {
+                        // Reject bogus multi-line / non-identifier names just like
+                        // blocking `parse_mistral_native_call`; emit tag as plain text.
+                        outputs.push(DetectorOutput::Content(MISTRAL_TOOL_CALLS_TAG.to_string()));
+                        self.buffer = self.buffer[MISTRAL_TOOL_CALLS_TAG.len()..].to_string();
+                        continue;
+                    }
                     // Skip leading whitespace before the JSON object.
                     let mut json_rel = json_abs_start;
                     while json_rel < self.buffer.len()
@@ -159,21 +172,19 @@ impl StreamingToolDetector {
                     if json_rel >= self.buffer.len() || self.buffer.as_bytes()[json_rel] != b'{' {
                         break; // wait for {
                     }
-                    // Look for a balanced JSON object; if not complete, break.
+                    // Look for a balanced JSON object; if not complete, break (flush recovers truncated JSON).
                     let json_tail = &self.buffer[json_rel..];
                     let Some(json_end_rel) = find_balanced_json_end(json_tail) else {
                         break; // wait for more tokens to close the JSON
                     };
-                    // Emit ToolCallStart now (name is known).
+                    // Emit ToolCallStart now (name is validated and non-empty).
                     let id = next_tool_call_id();
                     let idx = self.call_counter as usize;
-                    if !name.is_empty() {
-                        outputs.push(DetectorOutput::ToolCallStart {
-                            id: id.clone(),
-                            name: name.clone(),
-                            idx,
-                        });
-                    }
+                    outputs.push(DetectorOutput::ToolCallStart {
+                        id: id.clone(),
+                        name: name.clone(),
+                        idx,
+                    });
                     // Extract and canonicalize the JSON arguments, then emit delta + end.
                     let raw_args = &json_tail[..json_end_rel];
                     let canonical = serde_json::from_str::<serde_json::Value>(raw_args)
@@ -183,15 +194,13 @@ impl StreamingToolDetector {
                     // A Mistral envelope in a Qwen-configured stream is a
                     // cross-format recovery whether it publishes or is dropped.
                     self.record_parser_recovery();
-                    if !name.is_empty() {
-                        outputs.push(DetectorOutput::ToolCallDelta {
-                            args: canonical,
-                            idx,
-                        });
-                        outputs.push(DetectorOutput::ToolCallEnd { idx });
-                        self.call_counter += 1;
-                        self.emitted_tool_calls = true;
-                    }
+                    outputs.push(DetectorOutput::ToolCallDelta {
+                        args: canonical,
+                        idx,
+                    });
+                    outputs.push(DetectorOutput::ToolCallEnd { idx });
+                    self.call_counter += 1;
+                    self.emitted_tool_calls = true;
                     // Advance the buffer past the parsed JSON.
                     let consumed = json_rel + json_end_rel;
                     self.buffer = self.buffer[consumed..].to_string();
@@ -388,9 +397,39 @@ impl StreamingToolDetector {
             None => text,
         };
 
-        // Try bare function detection on the remaining buffer.
-        // Only if no tool calls were already found (avoid duplicate extraction).
-        if !self.has_tool_calls() && !self.emitted_tool_calls {
+        // Recover pending Mistral `[TOOL_CALLS]` segments (including tolerant
+        // no-`[ARGS]` and truncated-JSON calls at `max_tokens`) using the exact
+        // same parser as blocking mode.
+        if was_envelope.is_none() && text.contains(MISTRAL_TOOL_CALLS_TAG) {
+            let mut out = out_prefix;
+            let mut parts = text.split(MISTRAL_TOOL_CALLS_TAG);
+            if let Some(before) = parts.next()
+                && !before.is_empty()
+            {
+                out.push(DetectorOutput::Content(before.to_string()));
+            }
+            for seg in parts {
+                if let Some(tc) = parse_mistral_native_call(seg) {
+                    self.record_parser_recovery();
+                    let idx = self.call_counter as usize;
+                    self.call_counter += 1;
+                    self.emitted_tool_calls = true;
+                    out.push(DetectorOutput::ToolCall(tc, idx));
+                } else {
+                    out.push(DetectorOutput::Content(format!(
+                        "{MISTRAL_TOOL_CALLS_TAG}{seg}"
+                    )));
+                }
+            }
+            self.reset_call_state();
+            return out;
+        }
+
+        // Try bare function detection on the remaining buffer (always run if a
+        // bare `<function>` opener was intentionally held waiting for `<parameters>`).
+        if (!self.has_tool_calls() && !self.emitted_tool_calls)
+            || (was_envelope.is_none() && find_bare_function_opener(&text).is_some())
+        {
             let (content, calls) = parse_bare_function_calls(&text);
             if !calls.is_empty() {
                 self.record_parser_recovery();
@@ -402,6 +441,7 @@ impl StreamingToolDetector {
                 for tc in calls {
                     let idx = self.call_counter as usize;
                     self.call_counter += 1;
+                    self.emitted_tool_calls = true;
                     out.push(DetectorOutput::ToolCall(tc, idx));
                 }
                 return out;

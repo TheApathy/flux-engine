@@ -118,7 +118,16 @@ impl SafetensorsReader {
         meta: &StTensorMeta,
         expected_elems: Option<usize>,
     ) -> Result<Vec<f32>> {
-        let elems: usize = meta.shape.iter().product();
+        let elems: usize = meta
+            .shape
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .with_context(|| {
+                format!(
+                    "loop adapter tensor {name} shape {:?} overflows element count",
+                    meta.shape
+                )
+            })?;
         if let Some(exp) = expected_elems {
             ensure!(
                 elems == exp,
@@ -126,12 +135,25 @@ impl SafetensorsReader {
                 meta.shape
             );
         }
-        let bytes = &self.mmap
-            [self.data_start + meta.data_offsets[0]..self.data_start + meta.data_offsets[1]];
+        let start = self
+            .data_start
+            .checked_add(meta.data_offsets[0])
+            .with_context(|| format!("offset start overflow for {name}"))?;
+        let end = self
+            .data_start
+            .checked_add(meta.data_offsets[1])
+            .with_context(|| format!("offset end overflow for {name}"))?;
+        let bytes = self
+            .mmap
+            .get(start..end)
+            .with_context(|| format!("out-of-bounds slice for {name}"))?;
         match meta.dtype.as_str() {
             "F32" => {
+                let expected_bytes = elems
+                    .checked_mul(4)
+                    .with_context(|| format!("F32 byte length overflow for {name}"))?;
                 ensure!(
-                    bytes.len() == elems * 4,
+                    bytes.len() == expected_bytes,
                     "F32 byte length mismatch for {name}"
                 );
                 Ok(bytes
@@ -140,8 +162,11 @@ impl SafetensorsReader {
                     .collect())
             }
             "BF16" => {
+                let expected_bytes = elems
+                    .checked_mul(2)
+                    .with_context(|| format!("BF16 byte length overflow for {name}"))?;
                 ensure!(
-                    bytes.len() == elems * 2,
+                    bytes.len() == expected_bytes,
                     "BF16 byte length mismatch for {name}"
                 );
                 Ok(bytes
@@ -180,9 +205,8 @@ pub fn permute_gated_q_lora_b(b: &[f32], nq: usize, hd: usize, rank: usize) -> V
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_lora_pair(
+pub(super) fn read_lora_pair_host(
     st: &SafetensorsReader,
-    gpu: &dyn GpuBackend,
     cfg: &LoopAdapterConfig,
     prefix: &str,
     target: &str,
@@ -190,7 +214,7 @@ pub(super) fn load_lora_pair(
     out_dim: usize,
     pass: Option<usize>,
     permute_gated_q: Option<(usize, usize)>,
-) -> Result<Option<(Vec<f32>, Vec<f32>, PassLoraPair)>> {
+) -> Result<Option<(Vec<f32>, Vec<f32>)>> {
     let us = target.replace('.', "_");
     let a_keys = vec![
         format!("{prefix}.lora.{target}.a"),
@@ -204,10 +228,17 @@ pub(super) fn load_lora_pair(
         format!("{prefix}.lora.{us}.b"),
         format!("{prefix}.lora.{us}.lora_B.weight"),
     ];
-    let Some((_, a_vals)) = st.read_f32_optional(&a_keys, Some(cfg.lora_rank * in_dim))? else {
+    let a_elems = cfg
+        .lora_rank
+        .checked_mul(in_dim)
+        .context("LoRA A element count overflow")?;
+    let Some((_, a_vals)) = st.read_f32_optional(&a_keys, Some(a_elems))? else {
         return Ok(None);
     };
-    let mut b_vals = st.read_f32_checked(&b_keys, Some(out_dim * cfg.lora_rank))?;
+    let b_elems = out_dim
+        .checked_mul(cfg.lora_rank)
+        .context("LoRA B element count overflow")?;
+    let mut b_vals = st.read_f32_checked(&b_keys, Some(b_elems))?;
     let mut gate = 1.0f32;
     if let Some(p) = pass
         && cfg.per_pass_conditioning
@@ -235,19 +266,49 @@ pub(super) fn load_lora_pair(
     if let Some((nq, hd)) = permute_gated_q {
         b_vals = permute_gated_q_lora_b(&b_vals, nq, hd, cfg.lora_rank);
     }
+    Ok(Some((a_vals, b_vals)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn load_lora_pair(
+    st: &SafetensorsReader,
+    gpu: &dyn GpuBackend,
+    cfg: &LoopAdapterConfig,
+    prefix: &str,
+    target: &str,
+    in_dim: usize,
+    out_dim: usize,
+    pass: Option<usize>,
+    permute_gated_q: Option<(usize, usize)>,
+) -> Result<Option<PassLoraPair>> {
+    let Some((a_vals, b_vals)) = read_lora_pair_host(
+        st,
+        cfg,
+        prefix,
+        target,
+        in_dim,
+        out_dim,
+        pass,
+        permute_gated_q,
+    )?
+    else {
+        return Ok(None);
+    };
     let a_dev = upload_f32(gpu, &a_vals)?;
-    let b_dev = upload_f32(gpu, &b_vals)?;
-    Ok(Some((
-        a_vals,
-        b_vals,
-        PassLoraPair {
-            a_f32: a_dev,
-            b_eff_f32: b_dev,
-            in_dim,
-            out_dim,
-            rank: cfg.lora_rank,
-        },
-    )))
+    let b_dev = match upload_f32(gpu, &b_vals) {
+        Ok(ptr) => ptr,
+        Err(err) => {
+            let _ = gpu.free(a_dev);
+            return Err(err);
+        }
+    };
+    Ok(Some(PassLoraPair {
+        a_f32: a_dev,
+        b_eff_f32: b_dev,
+        in_dim,
+        out_dim,
+        rank: cfg.lora_rank,
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -367,6 +428,41 @@ mod tests {
             reader
                 .read_f32_checked(&["entry.g_state_pass".to_string()], Some(4))
                 .is_err()
+        );
+        drop(reader);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn safetensors_reader_rejects_overflowing_shape_product() {
+        let path = std::env::temp_dir().join(format!(
+            "flux_loop_st_ovf_{}_{}.safetensors",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // Witness W_LOOP_ST_OVF: product wraps 64-bit usize to 0 if unchecked.
+        let header = serde_json::json!({
+            "evil": {
+                "dtype": "F32",
+                "shape": [0x075b_6167_ecfe_03e0_u64, 0x0800_0000_0000_0000_u64],
+                "data_offsets": [0, 0],
+            }
+        })
+        .to_string();
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        raw.extend_from_slice(header.as_bytes());
+        std::fs::write(&path, &raw).expect("write safetensors");
+
+        let reader = SafetensorsReader::open(&path).expect("open safetensors");
+        assert!(
+            reader
+                .read_f32_checked(&["evil".to_string()], None)
+                .is_err(),
+            "overflowing shape product must fail closed"
         );
         drop(reader);
         let _ = std::fs::remove_file(&path);

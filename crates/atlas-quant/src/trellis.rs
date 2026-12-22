@@ -161,30 +161,34 @@ impl TrellisRate {
     /// Estimate exact encoded payload size in bytes for a `rows × cols` matrix.
     #[must_use]
     pub fn estimated_bytes(self, rows: usize, cols: usize, family: TrellisFamily) -> u64 {
-        let elems = (rows as u64).saturating_mul(cols as u64);
+        let rows_u64 = rows as u64;
+        let cols_u64 = cols as u64;
+        let elems = rows_u64.saturating_mul(cols_u64);
         match family {
             TrellisFamily::Fq4E8 { scale_group } => {
                 let sg = scale_group.max(1) as u64;
                 let base_bytes = elems / 4; // 16-bit E8 index per 8 weights = 2 bpw
-                let scale_bytes = elems.div_ceil(sg) * 2; // FP16/E4M3+meta ~2B per group
+                let scale_bytes = elems.div_ceil(sg).saturating_mul(2); // FP16/E4M3+meta ~2B per group
                 let res_bytes = if matches!(self, Self::K3_25) {
                     elems / 8 // 1-byte C_241 residual per 8 weights
                 } else {
                     0
                 };
-                base_bytes + scale_bytes + res_bytes
+                base_bytes
+                    .saturating_add(scale_bytes)
+                    .saturating_add(res_bytes)
             }
             TrellisFamily::QtipHad64 { .. } => {
                 let bx2 = u64::from(self.qtip_bits_x2().unwrap_or(6));
-                let q_bytes = (elems * bx2).div_ceil(16);
-                let row_scales = (rows as u64) * 2; // FP16 row scales
-                q_bytes + row_scales
+                let q_bytes = elems.saturating_mul(bx2).div_ceil(16);
+                let row_scales = rows_u64.saturating_mul(2); // FP16 row scales
+                q_bytes.saturating_add(row_scales)
             }
             TrellisFamily::Exl3Mul1 { .. } => {
                 let bits = u64::from(self.exl3_bits().unwrap_or(4));
-                let trellis_bytes = (elems * bits).div_ceil(8);
-                let suh_svh_bytes = ((rows as u64) + (cols as u64)) * 2;
-                trellis_bytes + suh_svh_bytes
+                let trellis_bytes = elems.saturating_mul(bits).div_ceil(8);
+                let suh_svh_bytes = rows_u64.saturating_add(cols_u64).saturating_mul(2);
+                trellis_bytes.saturating_add(suh_svh_bytes)
             }
         }
     }
@@ -518,19 +522,29 @@ impl TrellisQuantizer for QtipHad64TrellisQuantizer {
 
         for r in 0..rows {
             let row = &rotated[r * cols..(r + 1) * cols];
-            let rms = (row.iter().map(|&x| x * x).sum::<f32>() / cols as f32).sqrt();
+            let mean_sq = row
+                .iter()
+                .map(|&x| {
+                    let xf = f64::from(x);
+                    xf * xf
+                })
+                .sum::<f64>()
+                / (cols as f64);
+            let rms = mean_sq.sqrt();
             // Clip at 2.6 * rms (optimal Gaussian Lloyd-Max dynamic range for 2–3.5 bpw).
             let clip = (rms * 2.6).max(1e-8);
-            let step = clip / half_levels;
+            let max_step = f64::from(f32::MAX) / f64::from(half_levels).max(1.0);
+            let step_f64 = (clip / f64::from(half_levels)).min(max_step);
+            let step = step_f64 as f32;
             scales.push(step);
 
             for pair in (0..cols).step_by(2) {
-                let q0 = ((row[pair] / step) + half_levels)
+                let q0 = ((f64::from(row[pair]) / step_f64) + f64::from(half_levels))
                     .round()
-                    .clamp(0.0, (levels - 1) as f32) as u8;
-                let q1 = ((row[pair + 1] / step) + half_levels)
+                    .clamp(0.0, (levels - 1) as f64) as u8;
+                let q1 = ((f64::from(row[pair + 1]) / step_f64) + f64::from(half_levels))
                     .round()
-                    .clamp(0.0, (levels - 1) as f32) as u8;
+                    .clamp(0.0, (levels - 1) as f64) as u8;
                 payload.push((q0 & 0x0F) | ((q1 & 0x0F) << 4));
                 deq_rot[r * cols + pair] = (f32::from(q0) - half_levels) * step;
                 deq_rot[r * cols + pair + 1] = (f32::from(q1) - half_levels) * step;
@@ -681,5 +695,39 @@ mod tests {
             let dec = q.dequantize_f32(&enc).unwrap();
             assert_eq!(dec.len(), w.len());
         }
+    }
+
+    #[test]
+    fn regression_estimated_bytes_overflow_and_qtip_large_weights() {
+        let est = TrellisRate::K2.estimated_bytes(
+            usize::MAX,
+            usize::MAX,
+            TrellisFamily::Fq4E8 { scale_group: 1 },
+        );
+        assert_eq!(est, u64::MAX);
+        let est_qtip = TrellisRate::K5.estimated_bytes(
+            usize::MAX,
+            usize::MAX,
+            TrellisFamily::QtipHad64 { lut_mode: 1 },
+        );
+        assert!(est_qtip > 0);
+        let est_exl3 = TrellisRate::K6.estimated_bytes(
+            usize::MAX,
+            usize::MAX,
+            TrellisFamily::Exl3Mul1 {
+                hadamard_block: 128,
+            },
+        );
+        assert!(est_exl3 > 0);
+
+        let q = QtipHad64TrellisQuantizer::new(42);
+        let w = vec![1e20_f32; 64];
+        let enc = q.quantize_matrix(&w, 1, 64, TrellisRate::K2).unwrap();
+        let deq = q.dequantize_f32(&enc).unwrap();
+        assert!(
+            deq.iter().all(|v| v.is_finite()),
+            "deq[0..4]={:?}",
+            &deq[..4]
+        );
     }
 }

@@ -28,7 +28,7 @@ impl FsmWithStartEnd {
                     return false;
                 }
                 if edge.is_char_range() {
-                    for c in edge.min..=edge.max {
+                    for c in i32::from(edge.min)..=edge.max {
                         if char_seen[c as usize] {
                             return false;
                         }
@@ -61,7 +61,7 @@ impl FsmWithStartEnd {
         let mut now_process = 0;
         while now_process < closures.len() {
             let mut rules: AHashSet<i32> = AHashSet::new();
-            let mut repeat_aux: AHashSet<i16> = AHashSet::new();
+            let mut repeat_aux: AHashSet<i32> = AHashSet::new();
             let mut interval_ends: std::collections::BTreeSet<i32> =
                 std::collections::BTreeSet::new();
             let mut allowed = [false; 256];
@@ -73,9 +73,9 @@ impl FsmWithStartEnd {
                 }
                 for edge in self.fsm.edges(state as usize) {
                     if edge.is_char_range() {
-                        interval_ends.insert(edge.min as i32);
-                        interval_ends.insert(edge.max as i32 + 1);
-                        for c in edge.min..=edge.max {
+                        interval_ends.insert(i32::from(edge.min));
+                        interval_ends.insert(edge.max + 1);
+                        for c in i32::from(edge.min)..=edge.max {
                             allowed[c as usize] = true;
                         }
                     } else if edge.is_rule_ref() {
@@ -106,8 +106,8 @@ impl FsmWithStartEnd {
                 for &state in &closures[now_process] {
                     for edge in self.fsm.edges(state as usize) {
                         if edge.is_char_range()
-                            && lo >= edge.min as i32
-                            && hi <= edge.max as i32
+                            && lo >= i32::from(edge.min)
+                            && hi <= edge.max
                             && !next_closure.contains(&edge.target)
                         {
                             let mut ec: AHashSet<i32> = AHashSet::from_iter([edge.target]);
@@ -134,13 +134,13 @@ impl FsmWithStartEnd {
                 let next_closure = self.rule_target_closure(&closures[now_process], *rule);
                 let idx = closures.iter().position(|c| *c == next_closure);
                 match idx {
-                    Some(j) => dfa.fsm_mut().add_rule_edge(now_process, j, *rule as i16),
+                    Some(j) => dfa.fsm_mut().add_rule_edge(now_process, j, *rule),
                     None => {
                         if closures.len() >= max_num_states {
                             return Err("The number of states exceeds the limit.".to_string());
                         }
                         dfa.fsm_mut()
-                            .add_rule_edge(now_process, closures.len(), *rule as i16);
+                            .add_rule_edge(now_process, closures.len(), *rule);
                         closures.push(next_closure);
                     }
                 }
@@ -195,7 +195,7 @@ impl FsmWithStartEnd {
     }
 
     /// Epsilon closure of all repeat-ref targets at `aux_idx`.
-    fn repeat_target_closure(&self, from: &AHashSet<i32>, aux_idx: i16) -> AHashSet<i32> {
+    fn repeat_target_closure(&self, from: &AHashSet<i32>, aux_idx: i32) -> AHashSet<i32> {
         let mut next: AHashSet<i32> = AHashSet::new();
         for &state in from {
             for edge in self.fsm.edges(state as usize) {

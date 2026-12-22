@@ -292,11 +292,7 @@ pub(super) fn launch_quantize_bf16_to_nvfp4_128x4_zero_sync(
     let mut bytes = [0u8; 4];
     gpu.copy_d2h(legacy_a_max, &mut bytes)?;
     let global_max = f32::from_le_bytes(bytes);
-    let a_scale2 = if global_max > 0.0 {
-        global_max / (6.0 * 448.0)
-    } else {
-        1.0
-    };
+    let a_scale2 = super::e2m1_flashinfer::dynamic_nvfp4_scale2(global_max);
     ops::quantize_bf16_to_nvfp4_atlas_128x4(
         gpu,
         quant_static_k,

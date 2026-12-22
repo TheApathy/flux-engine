@@ -15,7 +15,7 @@ use crate::eviction::EvictionPolicy;
 use crate::group::GroupLayout;
 use crate::layout::Layout;
 use crate::predictor::{Predictor, PredictorDims};
-use crate::scratch_pool::{ScratchDims, ScratchPool};
+use crate::scratch_pool::{ResidentKey, ScratchDims, ScratchPool};
 use crate::tiled_attention::{TiledAttention, TiledAttentionDims};
 
 // `ModelDims` lives in `crate::model_dims` so it stays available on
@@ -69,7 +69,7 @@ impl DiskState {
 
 impl HighSpeedSwap {
     pub fn new(ctx: &CudaCtx, cfg: HighSpeedSwapConfig, model: ModelDims) -> Result<Self> {
-        Self::new_on_stream(ctx.stream, cfg, model)
+        Self::new_on_stream(ctx.stream(), cfg, model)
     }
 
     /// Stream-only constructor for production callers that already own a
@@ -226,6 +226,11 @@ impl HighSpeedSwap {
                 for layer in 0..self.model.num_layers as usize {
                     self.has_projection[layer * max_blocks + block_idx] = false;
                 }
+            }
+            // Invalidate L1 HBM scratch-pool entries across all layers so a freed
+            // disk_block_id cannot serve stale KV bytes when reused.
+            for layer in 0..self.model.num_layers {
+                self.pool.invalidate(ResidentKey { layer, block: id });
             }
             self.backend
                 .invalidate_block(self.model.num_layers, id, self.model.num_kv_heads);

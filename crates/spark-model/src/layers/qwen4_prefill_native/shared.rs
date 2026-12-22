@@ -265,7 +265,7 @@ pub(crate) fn register_layer(
     shared_expert_gate: DevicePtr,
     alias: Option<[DevicePtr; 3]>,
 ) -> Result<()> {
-    if !super::active_plan(config)?.is_some_and(|p| p.covers(super::plan::Family::Shared)) {
+    if !super::registering_plan(config)?.is_some_and(|p| p.covers(super::plan::Family::Shared)) {
         return Ok(());
     }
     // Same `inter` as `load_moe_qwen35` and `qwen4_shared_bf16`, which load the

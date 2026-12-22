@@ -50,10 +50,29 @@ pub fn ridge_leverage_scores(
     dim: usize,
     ridge: f64,
 ) -> Result<Vec<f64>, LeverageOasError> {
-    if num_samples == 0 || dim == 0 || x.len() != num_samples * dim {
+    let expected_x =
+        num_samples
+            .checked_mul(dim)
+            .ok_or_else(|| LeverageOasError::InvalidInput {
+                context: "ridge_leverage_scores",
+                detail: format!("dimension overflow {num_samples}x{dim}"),
+            })?;
+    let dd = dim
+        .checked_mul(dim)
+        .ok_or_else(|| LeverageOasError::InvalidInput {
+            context: "ridge_leverage_scores",
+            detail: format!("gram dimension overflow {dim}x{dim}"),
+        })?;
+    if num_samples == 0 || dim == 0 || x.len() != expected_x {
         return Err(LeverageOasError::InvalidInput {
             context: "ridge_leverage_scores",
             detail: format!("samples={num_samples}, dim={dim}, len={}", x.len()),
+        });
+    }
+    if x.iter().any(|v| !v.is_finite()) {
+        return Err(LeverageOasError::InvalidInput {
+            context: "x",
+            detail: "samples must be finite".to_string(),
         });
     }
     if !ridge.is_finite() || ridge <= 0.0 {
@@ -63,7 +82,7 @@ pub fn ridge_leverage_scores(
         });
     }
 
-    let mut gram = vec![0.0_f64; dim * dim];
+    let mut gram = vec![0.0_f64; dd];
     for s in 0..num_samples {
         let row = &x[s * dim..(s + 1) * dim];
         for i in 0..dim {
@@ -174,62 +193,128 @@ pub fn oas_shrinkage(
     dim: usize,
     prior: Option<&[f64]>,
 ) -> Result<OasCovarianceResult, LeverageOasError> {
-    if num_samples == 0 || dim == 0 || x.len() != num_samples * dim {
+    let expected_x =
+        num_samples
+            .checked_mul(dim)
+            .ok_or_else(|| LeverageOasError::InvalidInput {
+                context: "oas_shrinkage",
+                detail: format!("dimension overflow {num_samples}x{dim}"),
+            })?;
+    let dd = dim
+        .checked_mul(dim)
+        .ok_or_else(|| LeverageOasError::InvalidInput {
+            context: "oas_shrinkage",
+            detail: format!("covariance dimension overflow {dim}x{dim}"),
+        })?;
+    if num_samples == 0 || dim == 0 || x.len() != expected_x {
         return Err(LeverageOasError::InvalidInput {
             context: "oas_shrinkage",
             detail: format!("samples={num_samples}, dim={dim}, len={}", x.len()),
         });
     }
-    if let Some(f_mat) = prior
-        && f_mat.len() != dim * dim
-    {
+    if x.iter().any(|v| !v.is_finite()) {
         return Err(LeverageOasError::InvalidInput {
-            context: "prior",
-            detail: format!("expected {}, got {}", dim * dim, f_mat.len()),
+            context: "x",
+            detail: "samples must be finite".to_string(),
         });
     }
+    if let Some(f_mat) = prior {
+        if f_mat.len() != dd {
+            return Err(LeverageOasError::InvalidInput {
+                context: "prior",
+                detail: format!("expected {dd}, got {}", f_mat.len()),
+            });
+        }
+        if f_mat.iter().any(|v| !v.is_finite()) {
+            return Err(LeverageOasError::InvalidInput {
+                context: "prior",
+                detail: "prior must be finite".to_string(),
+            });
+        }
+    }
 
+    let max_abs = x.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
     let inv_n = 1.0 / (num_samples as f64);
-    let mut s = vec![0.0_f64; dim * dim];
-    for row_i in 0..num_samples {
-        let row = &x[row_i * dim..(row_i + 1) * dim];
-        for i in 0..dim {
-            let xi = row[i] * inv_n;
-            for j in 0..dim {
-                s[i * dim + j] += xi * row[j];
+    let mut s_norm = vec![0.0_f64; dd];
+    if max_abs > 0.0 {
+        for row_i in 0..num_samples {
+            let row = &x[row_i * dim..(row_i + 1) * dim];
+            for i in 0..dim {
+                let xi = (row[i] / max_abs) * inv_n;
+                for j in 0..dim {
+                    s_norm[i * dim + j] += xi * (row[j] / max_abs);
+                }
             }
         }
     }
 
-    let mut tr_s = 0.0_f64;
+    let mut tr_s_norm = 0.0_f64;
     for i in 0..dim {
-        tr_s += s[i * dim + i];
+        tr_s_norm += s_norm[i * dim + i];
     }
-    let tr_s2: f64 = s.iter().map(|&v| v * v).sum();
+    let tr_s2_norm: f64 = s_norm.iter().map(|&v| v * v).sum();
 
     let p = dim as f64;
     let n = num_samples as f64;
-    let num = (1.0 - 2.0 / p) * tr_s2 + tr_s * tr_s;
-    let den = (n + 1.0 - 2.0 / p) * (tr_s2 - (tr_s * tr_s) / p);
+    let num = (1.0 - 2.0 / p) * tr_s2_norm + tr_s_norm * tr_s_norm;
+    let den = (n + 1.0 - 2.0 / p) * (tr_s2_norm - (tr_s_norm * tr_s_norm) / p);
     let rho = if den <= 1e-30 || !den.is_finite() {
         1.0
     } else {
         (num / den).clamp(0.0, 1.0)
     };
 
-    let mut cov = vec![0.0_f64; dim * dim];
+    let scale_sq = max_abs * max_abs;
+    if !scale_sq.is_finite() {
+        return Err(LeverageOasError::InvalidInput {
+            context: "oas_shrinkage",
+            detail: "sample covariance scale overflowed f64".to_string(),
+        });
+    }
+    let mut s = vec![0.0_f64; dd];
+    for i in 0..dd {
+        let val = s_norm[i] * scale_sq;
+        if !val.is_finite() {
+            return Err(LeverageOasError::InvalidInput {
+                context: "oas_shrinkage",
+                detail: "sample covariance entry overflowed f64".to_string(),
+            });
+        }
+        s[i] = val;
+    }
+    let tr_s = tr_s_norm * scale_sq;
+
+    let mut cov = vec![0.0_f64; dd];
     match prior {
         Some(f_mat) => {
-            for i in 0..(dim * dim) {
-                cov[i] = (1.0 - rho) * s[i] + rho * f_mat[i];
+            for i in 0..dd {
+                cov[i] = if rho == 1.0 {
+                    f_mat[i]
+                } else if rho == 0.0 {
+                    s[i]
+                } else {
+                    (1.0 - rho) * s[i] + rho * f_mat[i]
+                };
             }
         }
         None => {
             let iso = (tr_s / p).max(1e-12);
+            if !iso.is_finite() {
+                return Err(LeverageOasError::InvalidInput {
+                    context: "oas_shrinkage",
+                    detail: "isotropic shrinkage target overflowed f64".to_string(),
+                });
+            }
             for i in 0..dim {
                 for j in 0..dim {
                     let f_ij = if i == j { iso } else { 0.0 };
-                    cov[i * dim + j] = (1.0 - rho) * s[i * dim + j] + rho * f_ij;
+                    cov[i * dim + j] = if rho == 1.0 {
+                        f_ij
+                    } else if rho == 0.0 {
+                        s[i * dim + j]
+                    } else {
+                        (1.0 - rho) * s[i * dim + j] + rho * f_ij
+                    };
                 }
             }
         }
@@ -336,6 +421,17 @@ mod tests {
         assert_eq!(sample.indices.len(), 6);
         assert_eq!(sample.weights.len(), 6);
         assert!(frob_sq_f64(&sample.weighted_samples) > 0.0);
+    }
+
+    #[test]
+    fn regression_oas_rejects_non_finite_and_handles_large_scales() {
+        assert!(oas_shrinkage(&[f64::NAN], 1, 1, None).is_err());
+        assert!(oas_shrinkage(&[1.0], 1, 1, Some(&[f64::NAN])).is_err());
+        // Overflowing covariance (1e200)^2 returns Err cleanly instead of Ok([NaN]).
+        assert!(oas_shrinkage(&[1e200], 1, 1, None).is_err());
+        // Representable large covariance (1e150)^2 = 1e300 succeeds without tr_s2 overflow.
+        let ok = oas_shrinkage(&[1e150], 1, 1, None).unwrap();
+        assert!(ok.covariance[0].is_finite() && (ok.covariance[0] - 1e300).abs() <= 1e288);
     }
 
     trait NormalF32 {

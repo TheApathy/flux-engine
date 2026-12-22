@@ -243,7 +243,10 @@ impl SchemaParser {
     fn parse_number(&self, schema: &JsonValue) -> SchemaResult<NumberSpec> {
         let get_double = |v: &JsonValue| -> SchemaResult<f64> {
             match v {
-                JsonValue::Number { as_f64, .. } => Ok(*as_f64),
+                JsonValue::Number { as_f64, .. } if as_f64.is_finite() => Ok(*as_f64),
+                JsonValue::Number { .. } => {
+                    Err(SchemaError::invalid("Number bound must be finite"))
+                }
                 _ => Err(SchemaError::invalid("Value must be a number")),
             }
         };

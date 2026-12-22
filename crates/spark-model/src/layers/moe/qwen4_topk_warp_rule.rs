@@ -44,8 +44,8 @@ pub(crate) fn refusal(
     if num_tokens == 0 {
         return Some("no_tokens");
     }
-    // Rows are 1024 B, so an aligned base aligns every row's two uint4 loads.
-    if !logits_addr.is_multiple_of(16) {
+    // Rows are 1024 B, so a non-null 16B-aligned base aligns every row's two uint4 loads.
+    if logits_addr == 0 || !logits_addr.is_multiple_of(16) {
         return Some("logits_not_16b_aligned");
     }
     None

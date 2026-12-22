@@ -146,10 +146,27 @@ impl ToolCallPass for BareFunctionTagPass {
                 first = false;
             }
             if let Some(tc) = parse_tag_style_call(&cur[start..], *state.call_counter) {
-                let call_end = cur[start..]
+                let after_fn = cur[start..]
                     .find("</function>")
                     .map(|e| start + e + "</function>".len())
                     .unwrap_or(cur.len());
+                let tail = &cur[after_fn..];
+                let next_fn = tail
+                    .find("<function>")
+                    .into_iter()
+                    .chain(tail.find("<function="))
+                    .min()
+                    .unwrap_or(tail.len());
+                let call_end = if let Some(ps) = tail[..next_fn].find("<parameters>") {
+                    let after_ps = ps + "<parameters>".len();
+                    if let Some(pe) = tail[after_ps..next_fn].find("</parameters>") {
+                        after_fn + after_ps + pe + "</parameters>".len()
+                    } else {
+                        after_fn + next_fn
+                    }
+                } else {
+                    after_fn
+                };
                 cur = &cur[call_end..];
                 state.calls.push(tc);
                 *state.call_counter += 1;

@@ -251,6 +251,9 @@ pub(crate) async fn chat_completions_stream(
     }
 
     let active_guard = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let req_ctx_for_guard = req_ctx.clone();
+    let rate_limiter_for_guard = Arc::clone(&state.rate_limiter);
+    let emitted_tokens = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let ctx = StreamCtx {
         state: state.clone(),
@@ -300,13 +303,22 @@ pub(crate) async fn chat_completions_stream(
         );
         let mut dsv41_fence_stripper =
             strip_json_fence.then(super::chat::repair_json::JsonFenceStripper::new);
+        let emitted_counter = Arc::clone(&emitted_tokens);
         let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
             let events = match event {
-                StreamEvent::Token(tok) => chunks_to_events(continuous_usage.observe_token(
-                    dsv41::on_token(&mut st, &ctx, tok, dsv41_fence_stripper.as_mut()),
-                )),
+                StreamEvent::Token(tok) => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    chunks_to_events(continuous_usage.observe_token(dsv41::on_token(
+                        &mut st,
+                        &ctx,
+                        tok,
+                        dsv41_fence_stripper.as_mut(),
+                    )))
+                }
                 StreamEvent::TokenBatch(toks) => {
                     let token_count = toks.len();
+                    emitted_counter
+                        .fetch_add(token_count as u64, std::sync::atomic::Ordering::Relaxed);
                     let mut chunks = ChunkVec::new();
                     for tok in toks {
                         chunks.extend(dsv41::on_token(
@@ -319,6 +331,7 @@ pub(crate) async fn chat_completions_stream(
                     chunks_to_events(continuous_usage.observe_token_batch(token_count, chunks))
                 }
                 StreamEvent::TokenWithLogprobs(tok, token_logprobs) => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let chunks = dsv41::on_token(&mut st, &ctx, tok, dsv41_fence_stripper.as_mut());
                     let chunks = logprobs::attach_token_logprobs(
                         chunks,
@@ -330,9 +343,11 @@ pub(crate) async fn chat_completions_stream(
                     chunks_to_events(continuous_usage.observe_token(chunks))
                 }
                 StreamEvent::CompletionProgress => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     chunks_to_events(continuous_usage.observe_completion_progress())
                 }
                 StreamEvent::CompletionProgressWithLogprobs(token_logprobs) => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let chunks = logprobs::attach_token_logprobs(
                         Vec::new(),
                         &ctx.state.tokenizer,
@@ -384,8 +399,14 @@ pub(crate) async fn chat_completions_stream(
         return Ok(sse_response(
             role_json,
             token_stream,
-            active_guard,
-            cancel_flag,
+            StreamGuard {
+                decremented: active_guard,
+                cancel_flag,
+                req_ctx: req_ctx_for_guard,
+                rate_limiter: Some(rate_limiter_for_guard),
+                prompt_len,
+                emitted_tokens,
+            },
         ));
     }
 
@@ -411,13 +432,22 @@ pub(crate) async fn chat_completions_stream(
         );
         let mut mg_fence_stripper =
             strip_json_fence.then(super::chat::repair_json::JsonFenceStripper::new);
+        let emitted_counter = Arc::clone(&emitted_tokens);
         let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
             let events = match event {
-                StreamEvent::Token(tok) => chunks_to_events(continuous_usage.observe_token(
-                    muse_glimmer::on_token(&mut st, &ctx, tok, mg_fence_stripper.as_mut()),
-                )),
+                StreamEvent::Token(tok) => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    chunks_to_events(continuous_usage.observe_token(muse_glimmer::on_token(
+                        &mut st,
+                        &ctx,
+                        tok,
+                        mg_fence_stripper.as_mut(),
+                    )))
+                }
                 StreamEvent::TokenBatch(toks) => {
                     let token_count = toks.len();
+                    emitted_counter
+                        .fetch_add(token_count as u64, std::sync::atomic::Ordering::Relaxed);
                     let mut chunks = ChunkVec::new();
                     for tok in toks {
                         chunks.extend(muse_glimmer::on_token(
@@ -430,6 +460,7 @@ pub(crate) async fn chat_completions_stream(
                     chunks_to_events(continuous_usage.observe_token_batch(token_count, chunks))
                 }
                 StreamEvent::TokenWithLogprobs(tok, token_logprobs) => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let chunks =
                         muse_glimmer::on_token(&mut st, &ctx, tok, mg_fence_stripper.as_mut());
                     let chunks = logprobs::attach_token_logprobs(
@@ -442,9 +473,11 @@ pub(crate) async fn chat_completions_stream(
                     chunks_to_events(continuous_usage.observe_token(chunks))
                 }
                 StreamEvent::CompletionProgress => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     chunks_to_events(continuous_usage.observe_completion_progress())
                 }
                 StreamEvent::CompletionProgressWithLogprobs(token_logprobs) => {
+                    emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let chunks = logprobs::attach_token_logprobs(
                         Vec::new(),
                         &ctx.state.tokenizer,
@@ -491,8 +524,14 @@ pub(crate) async fn chat_completions_stream(
         return Ok(sse_response(
             role_json,
             token_stream,
-            active_guard,
-            cancel_flag,
+            StreamGuard {
+                decremented: active_guard,
+                cancel_flag,
+                req_ctx: req_ctx_for_guard,
+                rate_limiter: Some(rate_limiter_for_guard),
+                prompt_len,
+                emitted_tokens,
+            },
         ));
     }
 
@@ -527,9 +566,11 @@ pub(crate) async fn chat_completions_stream(
         continuous_usage.decorate_role(ChatCompletionChunk::role_chunk(&model_name, &chunk_id));
     let role_json = serde_json::to_string(&role_chunk).unwrap_or_default();
 
+    let emitted_counter = Arc::clone(&emitted_tokens);
     let token_stream = ReceiverStream::new(token_rx).flat_map(move |event| {
         let events = match event {
             StreamEvent::Token(tok) => {
+                emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 chunks_to_events(continuous_usage.observe_token(handle_token::handle_token(
                     &mut stream_state,
                     &ctx,
@@ -538,10 +579,12 @@ pub(crate) async fn chat_completions_stream(
             }
             StreamEvent::TokenBatch(toks) => {
                 let token_count = toks.len();
+                emitted_counter.fetch_add(token_count as u64, std::sync::atomic::Ordering::Relaxed);
                 let chunks = handle_token::handle_token_batch(&mut stream_state, &ctx, &toks);
                 chunks_to_events(continuous_usage.observe_token_batch(token_count, chunks))
             }
             StreamEvent::TokenWithLogprobs(tok, token_logprobs) => {
+                emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let chunks = handle_token::handle_token(&mut stream_state, &ctx, tok);
                 let chunks = logprobs::attach_token_logprobs(
                     chunks,
@@ -553,9 +596,11 @@ pub(crate) async fn chat_completions_stream(
                 chunks_to_events(continuous_usage.observe_token(chunks))
             }
             StreamEvent::CompletionProgress => {
+                emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 chunks_to_events(continuous_usage.observe_completion_progress())
             }
             StreamEvent::CompletionProgressWithLogprobs(token_logprobs) => {
+                emitted_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let chunks = logprobs::attach_token_logprobs(
                     Vec::new(),
                     &ctx.state.tokenizer,
@@ -611,8 +656,14 @@ pub(crate) async fn chat_completions_stream(
     Ok(sse_response(
         role_json,
         token_stream,
-        active_guard,
-        cancel_flag,
+        StreamGuard {
+            decremented: active_guard,
+            cancel_flag,
+            req_ctx: req_ctx_for_guard,
+            rate_limiter: Some(rate_limiter_for_guard),
+            prompt_len,
+            emitted_tokens,
+        },
     ))
 }
 
@@ -629,6 +680,10 @@ fn chunks_to_events(chunks: ChunkVec) -> StreamEvents {
 struct StreamGuard {
     decremented: Arc<std::sync::atomic::AtomicBool>,
     cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    req_ctx: Option<crate::rate_limiter::RequestContext>,
+    rate_limiter: Option<Arc<crate::rate_limiter::RateLimiter>>,
+    prompt_len: usize,
+    emitted_tokens: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Drop for StreamGuard {
@@ -640,6 +695,13 @@ impl Drop for StreamGuard {
             .swap(true, std::sync::atomic::Ordering::SeqCst)
         {
             crate::metrics::REQUESTS_ACTIVE.dec();
+        }
+        if let (Some(rctx), Some(limiter)) = (self.req_ctx.as_ref(), self.rate_limiter.as_ref()) {
+            let emitted = self
+                .emitted_tokens
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let actual = (self.prompt_len as u64).saturating_add(emitted);
+            limiter.settle_request(rctx, actual);
         }
     }
 }
@@ -702,25 +764,91 @@ pub(crate) fn sse_keep_alive() -> KeepAlive {
 fn sse_response(
     role_json: String,
     token_stream: impl futures::Stream<Item = Result<Event, std::convert::Infallible>> + Send + 'static,
-    active_guard: Arc<std::sync::atomic::AtomicBool>,
-    cancel_flag: Arc<std::sync::atomic::AtomicBool>,
+    guard: StreamGuard,
 ) -> Response {
     let role_event = futures::stream::once(async move { Ok(Event::default().data(role_json)) });
     let done_event = futures::stream::once(async {
         Ok::<_, std::convert::Infallible>(Event::default().data("[DONE]"))
     });
     let full_stream = role_event.chain(token_stream).chain(done_event);
-    let guarded_stream = DropGuardedStream::new(
-        full_stream.boxed(),
-        StreamGuard {
-            decremented: active_guard,
-            cancel_flag,
-        },
-    );
+    let guarded_stream = DropGuardedStream::new(full_stream.boxed(), guard);
 
     Sse::new(guarded_stream)
         .keep_alive(sse_keep_alive())
         .into_response()
+}
+
+#[cfg(test)]
+mod stream_guard_tpm_tests {
+    use super::StreamGuard;
+    use crate::rate_limiter::{RateLimitConfig, RateLimiter, RequestContext};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    #[test]
+    fn mid_stream_disconnect_settles_unused_tpm_tokens_once() {
+        let limiter = RateLimiter::with_config(RateLimitConfig {
+            rpm: 0,
+            tpm: 100_000,
+            burst_rpm: 0,
+            burst_tpm: 100_000,
+        });
+        let d = limiter.admit("tenant", 80_000);
+        assert!(d.allowed);
+        let rctx = RequestContext::new("tenant".to_string(), d.reserved_tokens);
+        let emitted = Arc::new(AtomicU64::new(15));
+        let cancel = Arc::new(AtomicBool::new(false));
+        // Mark decremented=true so this test does not perturb process-global REQUESTS_ACTIVE.
+        let guard = StreamGuard {
+            decremented: Arc::new(AtomicBool::new(true)),
+            cancel_flag: Arc::clone(&cancel),
+            req_ctx: Some(rctx.clone()),
+            rate_limiter: Some(Arc::clone(&limiter)),
+            prompt_len: 85,
+            emitted_tokens: emitted,
+        };
+        drop(guard);
+
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(
+            !rctx.mark_settled(),
+            "StreamGuard::drop must mark RequestContext settled"
+        );
+        // 100 tokens actually consumed (85 prompt + 15 emitted) => 99,900 left in bucket.
+        assert!(
+            limiter.admit("tenant", 99_900).allowed,
+            "mid-stream disconnect must refund unused reservation"
+        );
+    }
+
+    #[test]
+    fn stream_guard_drop_after_done_settlement_does_not_double_refund() {
+        let limiter = RateLimiter::with_config(RateLimitConfig {
+            rpm: 0,
+            tpm: 10_000,
+            burst_rpm: 0,
+            burst_tpm: 10_000,
+        });
+        let d = limiter.admit("tenant", 8_000);
+        assert!(d.allowed);
+        let rctx = RequestContext::new("tenant".to_string(), d.reserved_tokens);
+        // Done handler settles 5,000 actual tokens -> refunds 3,000 -> 5,000 remaining.
+        assert!(limiter.settle_request(&rctx, 5_000));
+
+        let guard = StreamGuard {
+            decremented: Arc::new(AtomicBool::new(true)),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            req_ctx: Some(rctx),
+            rate_limiter: Some(Arc::clone(&limiter)),
+            prompt_len: 10,
+            emitted_tokens: Arc::new(AtomicU64::new(5)),
+        };
+        drop(guard);
+
+        // Must NOT refund a second time; only ~5,000 tokens should remain, not 8,000.
+        assert!(!limiter.admit("tenant", 6_000).allowed);
+        assert!(limiter.admit("tenant", 5_000).allowed);
+    }
 }
 
 #[cfg(test)]

@@ -18,7 +18,7 @@ use super::with_start_end::FsmWithStartEnd;
 struct EndpointEdge {
     peer: i32,
     min: i16,
-    max: i16,
+    max: i32,
 }
 
 /// A CSR (compressed-sparse-row) array of [`EndpointEdge`]: `data`
@@ -294,10 +294,12 @@ impl FsmWithStartEnd {
             no_succ_non_end.clear();
             for i in 0..n {
                 if outgoing_distinct[i] == 0 {
-                    if result.is_end_state(i) {
-                        no_succ_end.push(i);
-                    } else {
-                        no_succ_non_end.push(i);
+                    if !uf.contains(i as i32) {
+                        if result.is_end_state(i) {
+                            no_succ_end.push(i);
+                        } else {
+                            no_succ_non_end.push(i);
+                        }
                     }
                     continue;
                 }

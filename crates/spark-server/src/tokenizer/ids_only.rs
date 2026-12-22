@@ -87,6 +87,27 @@ fn contains_alpha_space_alpha(bytes: &[u8]) -> bool {
     (1..bytes.len().saturating_sub(1)).any(|i| is_alpha_space_alpha_at(bytes, i))
 }
 
+/// True if an added token could span or alter matching at a `[A-Za-z] | ' ' [A-Za-z]`
+/// parallel-encode split boundary:
+/// - contains `[A-Za-z] [A-Za-z]` internally,
+/// - ends with `[A-Za-z] ` (split falls between the trailing letter and space), or
+/// - starts with ` [A-Za-z]` (boundary sits immediately before the leading space).
+fn added_token_crosses_alpha_space_boundary(bytes: &[u8]) -> bool {
+    if contains_alpha_space_alpha(bytes) {
+        return true;
+    }
+    if bytes.len() >= 2
+        && bytes[bytes.len() - 1] == b' '
+        && bytes[bytes.len() - 2].is_ascii_alphabetic()
+    {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0] == b' ' && bytes[1].is_ascii_alphabetic() {
+        return true;
+    }
+    false
+}
+
 fn normalizer_is_split_invariant(norm: &Value) -> bool {
     match norm {
         Value::Null => true,
@@ -165,7 +186,7 @@ fn check_structural_invariance(tokenizer: &Tokenizer) -> bool {
         if token.lstrip || token.rstrip || token.single_word {
             return false;
         }
-        if contains_alpha_space_alpha(token.content.as_bytes()) {
+        if added_token_crosses_alpha_space_boundary(token.content.as_bytes()) {
             return false;
         }
     }
@@ -406,11 +427,25 @@ mod tests {
         );
 
         // An added token containing `[A-Za-z] [A-Za-z]` must also be rejected automatically.
-        let mut multiword_tok = tok;
+        let mut multiword_tok = tok.clone();
         multiword_tok
             .add_tokens([AddedToken::from("alpha beta", false)])
             .unwrap();
         assert!(!ParallelEncode::from_tokenizer(&multiword_tok).is_supported());
+
+        // An added token ending in `[A-Za-z] ` or starting with ` [A-Za-z]` must also
+        // disable parallel splitting so added tokens cannot be sliced across boundaries.
+        let mut trailing_space_tok = tok.clone();
+        trailing_space_tok
+            .add_tokens([AddedToken::from("alpha ", false)])
+            .unwrap();
+        assert!(!ParallelEncode::from_tokenizer(&trailing_space_tok).is_supported());
+
+        let mut leading_space_tok = tok;
+        leading_space_tok
+            .add_tokens([AddedToken::from(" beta", false)])
+            .unwrap();
+        assert!(!ParallelEncode::from_tokenizer(&leading_space_tok).is_supported());
     }
 
     #[test]

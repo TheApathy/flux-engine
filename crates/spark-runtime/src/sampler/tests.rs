@@ -722,3 +722,125 @@ fn argmax_bf16_first_wins_honours_the_admit_filter_and_skips_nan() {
     assert_eq!(argmax_bf16_first_wins(&row, |id| id == 0), None);
     assert_eq!(argmax_bf16_first_wins(&row, |_| false), None);
 }
+
+#[test]
+fn subnormal_nan_temp_and_oversized_min_p_never_bypass_grammar_mask() {
+    // Token 0 is grammar-masked to -inf; token 1 is +10.0; token 2 is -5.0.
+    let logits = f32_bytes(&[f32::NEG_INFINITY, 10.0, -5.0]);
+
+    // Subnormal temperature + min_p = 0.05 must pick best finite token 1, never masked 0.
+    let mut p_sub = SamplingParams::greedy(10);
+    p_sub.temperature = f32::from_bits(1);
+    p_sub.min_p = 0.05;
+    assert_eq!(sample_with_params_seeded(&logits, &p_sub, &[], Some(1)), 1);
+
+    // Subnormal temperature + min_p = 0.0 must pick token 1, never worst token 2.
+    p_sub.min_p = 0.0;
+    assert_eq!(sample_with_params_seeded(&logits, &p_sub, &[], Some(1)), 1);
+
+    // NaN temperature is treated as greedy -> token 1.
+    let mut p_nan = SamplingParams::greedy(10);
+    p_nan.temperature = f32::NAN;
+    p_nan.min_p = 0.05;
+    assert!(p_nan.is_greedy());
+    assert_eq!(sample_with_params_seeded(&logits, &p_nan, &[], Some(1)), 1);
+
+    // min_p > 1.0 fails closed for normalized_dense_probabilities, while serving falls back
+    // to the best finite candidate (token 1), never grammar-masked token 0.
+    let mut p_minp = SamplingParams::greedy(10);
+    p_minp.temperature = 1.0;
+    p_minp.min_p = 1.01;
+    let prep = prepare_sampling_distribution_with_history(&logits, &p_minp, &[]);
+    assert!(prep.normalized_dense_probabilities().is_none());
+    assert_eq!(sample_with_params_seeded(&logits, &p_minp, &[], Some(1)), 1);
+}
+
+#[test]
+fn large_vocab_248k_f64_normalization_succeeds_for_peaked_and_near_uniform_rows() {
+    const VOCAB: usize = 248_320;
+    let mut params = SamplingParams::greedy(10);
+    params.temperature = 1.0;
+
+    // Case A: Peaked [0.0, -17.0, ...] previously collapsed total_weight to 1.0 in f32.
+    let mut peaked = vec![-17.0f32; VOCAB];
+    peaked[0] = 0.0;
+    let peaked_prep = prepare_sampling_distribution_with_history(&f32_bytes(&peaked), &params, &[]);
+    let dense = peaked_prep
+        .normalized_dense_probabilities()
+        .expect("f64 total_weight must keep 248K peaked row valid");
+    assert!((dense.iter().map(|&p| f64::from(p)).sum::<f64>() - 1.0).abs() <= 2.0e-5);
+
+    // Case B: Near-uniform [0.0, -0.008032172, ...] previously drifted by 0.0035 in f32.
+    let mut unif = vec![-0.008_032_172f32; VOCAB];
+    unif[0] = 0.0;
+    let unif_prep = prepare_sampling_distribution_with_history(&f32_bytes(&unif), &params, &[]);
+    let dense_u = unif_prep
+        .normalized_dense_probabilities()
+        .expect("f64 total_weight must keep 248K near-uniform row valid");
+    assert!((dense_u.iter().map(|&p| f64::from(p)).sum::<f64>() - 1.0).abs() <= 2.0e-5);
+}
+
+#[test]
+fn extreme_or_nonfinite_penalties_never_ban_boosted_tokens_or_poison_with_nan() {
+    // repetition_penalty = MIN_POSITIVE boosts positive logit without overflowing to +Inf.
+    let mut logits = vec![f32::NEG_INFINITY, 5.0, 1.0];
+    let mut params = SamplingParams::greedy(10);
+    params.temperature = 1.0;
+    params.repetition_penalty = f32::MIN_POSITIVE;
+    apply_penalties_and_bias(&mut logits, &params, &[1]);
+    assert!(logits[1].is_finite() && logits[1] == f32::MAX);
+    assert_eq!(logits[0], f32::NEG_INFINITY);
+    assert_eq!(
+        sample_with_params_seeded(
+            &f32_bytes(&[f32::NEG_INFINITY, 5.0, 1.0]),
+            &params,
+            &[1],
+            Some(3)
+        ),
+        1
+    );
+
+    // Non-finite rep/freq/pres/dry/bias parameters must not poison logits with NaN.
+    let mut p_bad = SamplingParams::greedy(10);
+    p_bad.repetition_penalty = f32::INFINITY;
+    p_bad.frequency_penalty = f32::NAN;
+    p_bad.presence_penalty = f32::NAN;
+    p_bad.lz_penalty = f32::NAN;
+    p_bad.dry_multiplier = 0.8;
+    p_bad.dry_base = f32::NAN;
+    p_bad.logit_bias = vec![(1, f32::NAN), (2, f32::INFINITY)];
+    let mut clean = vec![0.0f32, 1.0, 2.0];
+    apply_penalties_and_bias(&mut clean, &p_bad, &[0, 1, 2, 0, 1, 2]);
+    assert_eq!(clean, vec![0.0, 1.0, 2.0]);
+
+    // Long repeat length (>= 161) under default dry_base=1.75 clamps to -f32::MAX, never NaN.
+    let mut long_hist = vec![1u32; 170];
+    long_hist.push(2);
+    long_hist.extend(std::iter::repeat_n(1u32, 170));
+    let mut dry_logits = vec![0.0f32, 5.0, 5.0];
+    apply_dry_penalty(&mut dry_logits, &long_hist, 0.8, 1.75, 2, &[]);
+    assert!(dry_logits[2].is_finite());
+}
+
+#[test]
+fn sample_batch_rejects_empty_params_and_overflowing_dimensions() {
+    use crate::gpu::mock::MockGpuBackend;
+
+    let gpu = MockGpuBackend::new();
+    let mut sampler = Sampler::new(4);
+    let ptr = gpu.alloc(8).unwrap();
+    // batch_size == 0 with empty params returns empty Vec cleanly.
+    assert_eq!(
+        sampler.sample_batch(ptr, 0, &[], &gpu).unwrap(),
+        Vec::<u32>::new()
+    );
+    // batch_size > 0 with empty params returns Err instead of panicking on params[0].
+    assert!(sampler.sample_batch(ptr, 1, &[], &gpu).is_err());
+    // Overflowing batch_size * vocab_size * 2 returns Err cleanly.
+    let greedy = SamplingParams::greedy(4);
+    assert!(
+        sampler
+            .sample_batch(ptr, usize::MAX, &[&greedy], &gpu)
+            .is_err()
+    );
+}

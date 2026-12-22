@@ -1538,16 +1538,11 @@ fn finalize_response(
             });
     }
 
-    // Rate-limit true-up. Middleware admitted with a conservative
-    // reservation of `max_seq_len` tokens; refund the difference.
-    if let Some(axum::extract::Extension(ref ctx)) = req_ctx
-        && ctx.mark_settled()
-    {
+    // Rate-limit true-up. Middleware admitted with a conservative reservation
+    // (clamped to `burst_tpm`); refund surplus or debit overage (e.g. `n > 1`).
+    if let Some(axum::extract::Extension(ref ctx)) = req_ctx {
         let actual = (prompt_len + total_completion_tokens) as u64;
-        let refund = ctx.reserved_tokens.saturating_sub(actual);
-        if refund > 0 {
-            state.rate_limiter.refund_tokens(&ctx.identity, refund);
-        }
+        state.rate_limiter.settle_request(ctx, actual);
     }
 
     // --dump: record the non-streaming response body, correlated with

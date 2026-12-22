@@ -54,7 +54,19 @@ pub(super) fn handle_char_escape(cur: &mut Cursor) -> Result<String, RegexError>
         return Err(cur.error("Escape sequence is not finished."));
     }
 
-    let (codepoint, len) = parse_next_escaped(&bytes, &escape_map_char_class());
+    // Regex `\xHH` is strictly 2 hex digits (ECMA-262 / PCRE / Rust regex),
+    // never C-style greedy arbitrary-length hex.
+    if second == Some(b'x') {
+        let d1 = hex_char_to_int(bytes[2]);
+        let d2 = hex_char_to_int(bytes[3]);
+        if d1 == -1 || d2 == -1 {
+            return Err(cur.error("Invalid hex escape sequence."));
+        }
+        cur.advance_bytes(4);
+        return Ok(escape_codepoint(d1 * 16 + d2));
+    }
+
+    let (codepoint, len) = parse_next_escaped(bytes, &escape_map_char_class());
     if codepoint != char_handling_error::INVALID_ESCAPE {
         cur.advance_bytes(len as usize);
         return Ok(escape_codepoint(codepoint));
@@ -106,7 +118,12 @@ fn handle_brace_unicode(cur: &mut Cursor) -> Result<String, RegexError> {
             None => break,
         }
     }
-    if len == 0 || len > 6 || bytes.get(3 + len) != Some(&b'}') {
+    if len == 0
+        || len > 6
+        || bytes.get(3 + len) != Some(&b'}')
+        || value > 0x10_FFFF
+        || (0xD800..=0xDFFF).contains(&value)
+    {
         return Err(cur.error("Invalid Unicode escape sequence."));
     }
     cur.advance_bytes(3 + len + 1);
@@ -120,7 +137,8 @@ pub(super) fn handle_escape(cur: &mut Cursor) -> Result<String, RegexError> {
     if bytes.len() < 2 {
         return Err(cur.error("Escape sequence is not finished."));
     }
-    let res = match bytes[1] {
+    let second = bytes[1];
+    let res = match second {
         b'd' => Some("[0-9]"),
         b'D' => Some("[^0-9]"),
         b'w' => Some("[a-zA-Z0-9_]"),
@@ -133,7 +151,7 @@ pub(super) fn handle_escape(cur: &mut Cursor) -> Result<String, RegexError> {
         cur.advance_bytes(2);
         return Ok(s.to_string());
     }
-    match bytes[1] {
+    match second {
         b'1'..=b'9' | b'k' => Err(cur.error("Backreference is not supported yet.")),
         b'p' | b'P' => {
             Err(cur.error("Unicode character class escape sequence is not supported yet."))
@@ -153,7 +171,8 @@ pub(super) fn handle_escape_in_char_class(cur: &mut Cursor) -> Result<String, Re
     if bytes.len() < 2 {
         return Err(cur.error("Escape sequence is not finished."));
     }
-    let res: Option<&str> = match bytes[1] {
+    let second = bytes[1];
+    let res: Option<&str> = match second {
         b'd' => Some("0-9"),
         b'D' => Some(r"\x00-\x2F\x3A-\U0010FFFF"),
         b'w' => Some("a-zA-Z0-9_"),

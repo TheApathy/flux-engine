@@ -512,9 +512,11 @@ impl MoeLayer {
         let shared_overlap_guard = super::qwen4_shared_v7::SharedOverlapJoinGuard::enter(ctx.gpu);
         let mut deferred_shared_w4a8 = None;
         if has_shared {
-            if let Some(native) = crate::layers::qwen4_prefill_native::shared::lookup(
-                self.weights.shared_expert_gate.weight,
-            ) {
+            if self.active_loop_lora().is_none()
+                && let Some(native) = crate::layers::qwen4_prefill_native::shared::lookup(
+                    self.weights.shared_expert_gate.weight,
+                )
+            {
                 // ATLAS_QWEN4_PREFILL_NATIVE=1: exact-MXFP8 BF16 shared expert (decode keeps NVFP4).
                 use crate::layers::qwen4_prefill_native::shared as native_shared;
                 native_shared::refuse_conflict(

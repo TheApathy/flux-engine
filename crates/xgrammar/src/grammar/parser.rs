@@ -15,6 +15,7 @@
 
 use super::builder::{BuilderError, GrammarBuilder};
 use super::data::GrammarData;
+use super::expr::GrammarExprType;
 use super::lexer::{EbnfLexer, LexError, Token, TokenType, TokenValue};
 
 #[path = "parser_element.rs"]
@@ -33,6 +34,8 @@ mod tests;
 
 /// Maximum nesting depth of parenthesised groups.
 pub(super) const MAX_NEST_LAYER: i32 = 1000;
+/// Maximum nesting depth of macro tuple arguments (`((...))`).
+pub(super) const MAX_MACRO_NEST_LAYER: i32 = 256;
 
 /// An EBNF parse error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -137,9 +140,71 @@ impl EbnfParser {
             TokenType::LookaheadLParen,
             "Expect (= in lookahead assertion",
         )?;
+        let start = self.cur as i32;
         let result = self.parse_choices()?;
+        let delta = start - self.cur as i32;
+        self.validate_lookahead_expr(result, delta)?;
         self.peek_and_consume(TokenType::RParen, "Expect )")?;
         Ok(result)
+    }
+
+    /// Reject lookahead bodies that normalization cannot lower (`Choices`,
+    /// `EmptyStr` / all-empty sequences, and `TagDispatch`) with a clean
+    /// parse error instead of panicking in `StructureNormalizer`.
+    fn validate_lookahead_expr(&self, mut expr_id: i32, delta: i32) -> Result<(), ParseError> {
+        loop {
+            let expr = self.builder.get_grammar_expr(expr_id);
+            match expr.kind {
+                GrammarExprType::Choices => {
+                    if expr.data.len() == 1 {
+                        expr_id = expr.data[0];
+                        continue;
+                    }
+                    return Err(
+                        self.parse_error("Choices in lookahead assertion are not supported", delta)
+                    );
+                }
+                GrammarExprType::Sequence => {
+                    if expr.data.len() == 1 {
+                        expr_id = expr.data[0];
+                        continue;
+                    }
+                    if self.is_effectively_empty(expr_id) {
+                        return Err(self.parse_error(
+                            "Empty string in lookahead assertion is not supported",
+                            delta,
+                        ));
+                    }
+                    return Ok(());
+                }
+                GrammarExprType::EmptyStr => {
+                    return Err(self.parse_error(
+                        "Empty string in lookahead assertion is not supported",
+                        delta,
+                    ));
+                }
+                GrammarExprType::TagDispatch => {
+                    return Err(self.parse_error(
+                        "TagDispatch in lookahead assertion is not supported",
+                        delta,
+                    ));
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// True if `expr_id` always reduces to the empty string after stripping
+    /// `EmptyStr` elements.
+    fn is_effectively_empty(&self, expr_id: i32) -> bool {
+        let expr = self.builder.get_grammar_expr(expr_id);
+        match expr.kind {
+            GrammarExprType::EmptyStr => true,
+            GrammarExprType::Sequence | GrammarExprType::Choices => {
+                expr.data.iter().all(|&id| self.is_effectively_empty(id))
+            }
+            _ => false,
+        }
     }
 
     /// Parse one `name ::= body (= lookahead)?` rule definition.

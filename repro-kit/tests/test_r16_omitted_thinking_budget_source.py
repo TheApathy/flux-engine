@@ -159,7 +159,7 @@ class OmittedThinkingBudgetSourceTests(unittest.TestCase):
                 "crates/spark-server/src/api/completions.rs",
                 # completions.rs re-pinned after API updates; default-path
                 # measurement timing unchanged.
-                "6a4233c311d67ce3fe94d61fee1ec4f9ce5bb5400ca74b723d945911032b6d7a",
+                "38dc8537be4cd6c2f8a2660c59f5ddf62d8fc9cc1488e2b59d8aa8b9958a3c2e",
             ),
         ]:
             with self.subTest(path=path):

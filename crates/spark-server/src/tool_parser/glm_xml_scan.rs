@@ -69,18 +69,34 @@ pub(super) fn native_close(body: &str) -> Option<usize> {
     None
 }
 
-/// Existing Qwen parameter-depth close scanner, moved without semantic change.
+/// Existing Qwen + MiniMax parameter-depth close scanner.
+/// Tracks both Qwen `<parameter=...>` and MiniMax `<parameter name=...>` nesting
+/// so literal `</tool_call>` inside a parameter value never truncates the call.
 pub(super) fn legacy_close(buf: &str) -> Option<usize> {
+    parameter_aware_close(buf, &[CLOSE]).map(|(pos, _)| pos)
+}
+
+/// Locate the earliest matching tag in `close_tags` at parameter-nesting depth 0.
+pub(super) fn parameter_aware_close(buf: &str, close_tags: &[&str]) -> Option<(usize, usize)> {
     let bytes = buf.as_bytes();
     let mut i = 0;
     let mut depth: i32 = 0;
     while i < bytes.len() {
-        if buf[i..].starts_with(CLOSE) && depth == 0 {
-            return Some(i);
+        if depth == 0 {
+            for &tag in close_tags {
+                if buf[i..].starts_with(tag) {
+                    return Some((i, tag.len()));
+                }
+            }
         }
         if buf[i..].starts_with("<parameter=") {
             depth += 1;
             i += "<parameter=".len();
+            continue;
+        }
+        if buf[i..].starts_with("<parameter name=") {
+            depth += 1;
+            i += "<parameter name=".len();
             continue;
         }
         if buf[i..].starts_with("</parameter>") {

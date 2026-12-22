@@ -92,10 +92,10 @@ struct CuFileDriverGuard<'a>(&'a cufile_sys::CuFile);
 
 impl Drop for CuFileDriverGuard<'_> {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was successfully opened via `(cufile.driver_open)()` and
-        // remains loaded for the lifetime `'a`; closed once here when the probe ends.
+        // SAFETY: `self.0` was successfully opened via `cufile.driver_open()` and
+        // remains loaded for the lifetime `'a`; closed once here while `CudaCtx` is still live.
         unsafe {
-            let _ = (self.0.driver_close)();
+            let _ = self.0.driver_close();
         }
     }
 }
@@ -104,6 +104,10 @@ pub fn run_probe(cfg: &ProbeConfig) -> Result<ProbeResult> {
     std::fs::create_dir_all(&cfg.dir).with_context(|| format!("mkdir {}", cfg.dir.display()))?;
     let test_path = cfg.dir.join("probe-test.bin");
     fill_test_file(&test_path, cfg.test_file_bytes)?;
+
+    // Initialize CUDA BEFORE `cuFileDriverOpen` so Drop order (LIFO) guarantees
+    // `cuFileDriverClose` runs before `CudaCtx::drop` on both normal and error paths.
+    let cuda = CudaCtx::new(0).context("init CUDA context for probe")?;
 
     let nvidia_fs = cufile_sys::nvidia_fs_loaded();
     let cufile_load = cufile_sys::CuFile::load();
@@ -119,13 +123,14 @@ pub fn run_probe(cfg: &ProbeConfig) -> Result<ProbeResult> {
         let mut v = 0i32;
         // SAFETY: `cufile` holds a loaded `libcufile` symbol table and `&mut v`
         // is a valid aligned writable `c_int` out-pointer.
-        let r = unsafe { (cufile.get_version)(&mut v) };
+        let r = unsafe { cufile.get_version(&mut v) };
         if r.err == cufile_sys::CU_FILE_SUCCESS {
             version = Some(v);
         }
         // SAFETY: `cufile` holds a valid `cuFileDriverOpen` function pointer;
-        // on success `cufile_driver_guard` guarantees matching `cuFileDriverClose`.
-        let r = unsafe { (cufile.driver_open)() };
+        // on success `cufile_driver_guard` guarantees matching `cuFileDriverClose`
+        // before `cuda` drops.
+        let r = unsafe { cufile.driver_open() };
         if r.err == cufile_sys::CU_FILE_SUCCESS {
             driver_open_ok = true;
             cufile_driver_guard = Some(CuFileDriverGuard(cufile));
@@ -134,7 +139,6 @@ pub fn run_probe(cfg: &ProbeConfig) -> Result<ProbeResult> {
         }
     }
 
-    let cuda = CudaCtx::new(0).context("init CUDA context for probe")?;
     let dev = DeviceBuffer::new(SEQ_IO_BYTES)?;
     let mut pinned = PinnedBuffer::new(SEQ_IO_BYTES)?;
     let (file, file_bytes) = open_test_file(&test_path)?;
@@ -198,8 +202,9 @@ pub fn run_probe(cfg: &ProbeConfig) -> Result<ProbeResult> {
             false,
         )
     });
-    drop((file, dev, pinned, cuda));
+    drop((file, dev, pinned));
     drop(cufile_driver_guard);
+    drop(cuda);
 
     let (recommended, reason) = decide(nvidia_fs, driver_open_ok, cufile_seq, iou_seq, posix_seq);
 

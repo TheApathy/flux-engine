@@ -44,7 +44,7 @@ class IndexedAdmissionSourceTests(unittest.TestCase):
     def test_index_resolves_before_shared_preflight(self):
         self.assertLess(LOADER.index(".map(read_index_shards)"), LOADER.index("estimate_load_bytes("))
         self.assertNotIn("shard_files = vec![]", LOADER)
-        self.assertIn("shards.keys().map(|name| model_dir.join(name))", LOADER)
+        self.assertIn("resolve_shard_path(model_dir, name)?", LOADER)
 
     def test_same_resolved_plan_is_loaded(self):
         self.assertEqual(LOADER.count("if let Some(shards) = &indexed_shards"), 2)

@@ -248,12 +248,15 @@ fn replay(
         // The chain may only read tokens the live drafter would have had:
         // the committed history t[..i]. `t[i]` was sampled this step and
         // is not in the index yet, and t[i+1..] is the future being scored.
-        if match_len < min_match || end + num_drafts > i {
+        let Some(chain_end) = end.checked_add(num_drafts) else {
+            continue;
+        };
+        if match_len < min_match || chain_end > i {
             continue;
         }
         // The chain continues the earlier occurrence; the target's actual
         // continuation is what follows the current position.
-        let chain = &t[end..end + num_drafts];
+        let chain = &t[end..chain_end];
         let actual = &t[i + 1..];
         let accepted = chain
             .iter()
@@ -302,7 +305,8 @@ fn drafter_expectation(p: f64, k: usize) -> f64 {
     if p >= 1.0 {
         return k as f64;
     }
-    p * (1.0 - p.powi(k as i32)) / (1.0 - p)
+    let exp = k.min(i32::MAX as usize) as i32;
+    p * (1.0 - p.powi(exp)) / (1.0 - p)
 }
 
 const BUCKETS: [(&str, usize, usize); 4] = [
@@ -482,4 +486,22 @@ fn main() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_and_expectation_handle_max_num_drafts() {
+        let sample = Sample {
+            tokens: vec![1, 2, 1, 2, 3],
+            score_from: 2,
+        };
+        let mut lat = Vec::new();
+        let (bucket, _) = replay(&sample, 1, usize::MAX, &mut lat);
+        assert_eq!(bucket.engaged, 0);
+        let exp = drafter_expectation(0.9, usize::MAX);
+        assert!(exp.is_finite() && (exp - 9.0).abs() < 1e-9);
+    }
 }

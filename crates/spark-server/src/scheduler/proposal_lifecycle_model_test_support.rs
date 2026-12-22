@@ -146,6 +146,8 @@ pub(crate) struct TestModel {
     pub(crate) prefill_batch_calls: AtomicUsize,
     /// `num_free_blocks()` return value (default `0`, matching the trait default).
     pub(crate) free_blocks: AtomicUsize,
+    /// Live proposer arm for `--mtp-gate` arm-switch tests (default `0`).
+    pub(crate) proposer_arm_live: std::sync::atomic::AtomicU8,
 }
 
 impl TestModel {
@@ -203,6 +205,7 @@ impl TestModel {
             batched_prefill_supported: AtomicBool::new(true),
             prefill_batch_calls: AtomicUsize::new(0),
             free_blocks: AtomicUsize::new(0),
+            proposer_arm_live: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -755,6 +758,17 @@ impl Model for TestModel {
         self.batched_k5
             .load(Ordering::SeqCst)
             .then_some(spark_model::speculative::DraftProposerKind::Qwen4NativeMtp)
+    }
+    fn proposer_arm(&self) -> u8 {
+        self.proposer_arm_live.load(Ordering::SeqCst)
+    }
+    fn set_proposer_arm(&self, arm: u8) -> u8 {
+        if self.batched_k5.load(Ordering::SeqCst) {
+            self.proposer_arm_live.store(arm, Ordering::SeqCst);
+            arm
+        } else {
+            0
+        }
     }
     fn preflight_verify_qwen4_batched(&self, _: &[Vec<u32>], _: &[&SequenceState]) -> Result<()> {
         let preflight = self.batched_preflights.fetch_add(1, Ordering::SeqCst);

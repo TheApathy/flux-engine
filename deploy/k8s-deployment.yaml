@@ -8,7 +8,7 @@ metadata:
   name: flux-engine
   labels:
     app.kubernetes.io/name: flux-engine
-    app.kubernetes.io/version: "1.0.3"
+    app.kubernetes.io/version: "1.3.4"
 spec:
   replicas: 1
   strategy:
@@ -33,7 +33,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: flux-engine
-          image: ghcr.io/theapathy/flux-engine:v1.0.3-sm120
+          # Pin to an immutable digest (`@sha256:<digest>`) verified via
+          # `./scripts/verify_release.sh --image ...` before production rollout.
+          image: ghcr.io/theapathy/flux-engine:v1.3.4-sm120
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

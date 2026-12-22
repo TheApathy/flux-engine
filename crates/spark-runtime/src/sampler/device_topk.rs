@@ -197,7 +197,8 @@ pub fn selection_key(id: u32, raw: f32, temperature: f32) -> Option<u64> {
     let key = if temperature == 0.0 {
         raw + 0.0
     } else {
-        raw / temperature + 0.0
+        let eff_temp = temperature.max(super::gumbel::GUMBEL_MIN_TEMPERATURE);
+        raw / eff_temp + 0.0
     };
     if key.is_nan() {
         return None;
@@ -630,6 +631,8 @@ pub fn candidate_budget(
 ) -> Result<usize, &'static str> {
     let floats = [
         params.temperature,
+        params.top_p,
+        params.min_p,
         params.top_n_sigma,
         params.repetition_penalty,
         params.presence_penalty,
@@ -643,6 +646,9 @@ pub fn candidate_budget(
     }
     if params.temperature <= 0.0 {
         return Err("greedy");
+    }
+    if params.temperature < super::gumbel::GUMBEL_MIN_TEMPERATURE {
+        return Err("temperature_below_floor");
     }
     if params.top_k == 0 || params.top_k as usize > DEVICE_TOPK_K_MAX {
         return Err("top_k");
@@ -694,7 +700,9 @@ pub fn candidate_budget(
     }
     lowered.sort_unstable();
     lowered.dedup();
-    let m = params.top_k as usize + lowered.len() + extra_lowered;
+    let m = (params.top_k as usize)
+        .saturating_add(lowered.len())
+        .saturating_add(extra_lowered);
     if m > DEVICE_TOPK_M_MAX {
         return Err("edit_budget");
     }

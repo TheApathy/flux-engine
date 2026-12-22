@@ -4,7 +4,7 @@
 //! Eq. (1) tool-latency issue-time scheduler, per-tool latency estimator, and async L3 -> L2
 //! staging bridge backed by [`spark_storage::PrefixSnapshotStore`] and [`spark_runtime::radix_tree::RadixTree`].
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -40,6 +40,10 @@ pub const MAX_PREFETCH_ISSUE_DELAY_SECS: f64 = MAX_PREFETCH_TTL_SECS as f64;
 
 /// Maximum number of concurrent async L3 -> L2 snapshot reads.
 const MAX_CONCURRENT_PREFETCH_IO: usize = 4;
+
+/// Maximum number of concurrent pending (sleeping or executing) async prefetch
+/// tasks allowed before shedding excess requests with HTTP 429.
+pub const MAX_PENDING_PREFETCH_TASKS: usize = 256;
 
 /// Maximum staged warm L2 payloads retained concurrently in memory.
 const DEFAULT_MAX_STAGED_ENTRIES: usize = 64;
@@ -386,6 +390,20 @@ pub struct PrefetchParams {
     pub tool_duration_observation_secs: Option<f64>,
 }
 
+/// RAII guard that keeps `content_id` registered in `in_flight` and holds a
+/// pending-task permit for the entire lifetime of a scheduled prefetch task.
+struct InFlightPrefetchGuard {
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    content_id: String,
+    _pending_permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl Drop for InFlightPrefetchGuard {
+    fn drop(&mut self) {
+        self.in_flight.lock().remove(&self.content_id);
+    }
+}
+
 /// Async TripleKV L3 -> L2 prefetch coordinator wired into [`ModelHost`].
 pub struct KvPrefetcher {
     store: Option<Arc<Mutex<PrefixSnapshotStore>>>,
@@ -393,6 +411,8 @@ pub struct KvPrefetcher {
     staged: Arc<Mutex<StagedPrefetchCache>>,
     predictor: Mutex<ToolLatencyPredictor>,
     io_permits: Arc<Semaphore>,
+    pending_permits: Arc<Semaphore>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
     scheduled_total: Arc<AtomicU64>,
     completed_total: Arc<AtomicU64>,
     hit_hot_total: Arc<AtomicU64>,
@@ -452,6 +472,15 @@ impl KvPrefetcher {
         store: Option<PrefixSnapshotStore>,
         radix_tree: Option<Arc<RadixTree>>,
     ) -> Self {
+        Self::with_store_tree_and_pending_limit(store, radix_tree, MAX_PENDING_PREFETCH_TASKS)
+    }
+
+    #[must_use]
+    pub(crate) fn with_store_tree_and_pending_limit(
+        store: Option<PrefixSnapshotStore>,
+        radix_tree: Option<Arc<RadixTree>>,
+        max_pending_tasks: usize,
+    ) -> Self {
         Self {
             store: store.map(|s| Arc::new(Mutex::new(s))),
             radix_tree: RwLock::new(radix_tree),
@@ -461,6 +490,8 @@ impl KvPrefetcher {
             ))),
             predictor: Mutex::new(ToolLatencyPredictor::new()),
             io_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_PREFETCH_IO)),
+            pending_permits: Arc::new(Semaphore::new(max_pending_tasks.max(1))),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
             scheduled_total: Arc::new(AtomicU64::new(0)),
             completed_total: Arc::new(AtomicU64::new(0)),
             hit_hot_total: Arc::new(AtomicU64::new(0)),
@@ -663,6 +694,40 @@ impl KvPrefetcher {
         })
         .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
 
+        let in_flight_guard = {
+            let mut in_flight = self.in_flight.lock();
+            if in_flight.contains(&content_id) {
+                return Ok((
+                    StatusCode::ACCEPTED,
+                    KvPrefetchResponse {
+                        status: "already_scheduled",
+                        content_id,
+                        aligned_tokens,
+                        block_size: params.block_size,
+                        snapshot_bytes: Some(bytes),
+                        issue_delay_secs: sched.issue_delay.as_secs_f64(),
+                        io_load_secs: sched.io_load_secs,
+                        ttl_secs: ttl.as_secs(),
+                        radix_nodes_protected,
+                    },
+                ));
+            }
+            let Ok(pending_permit) = Arc::clone(&self.pending_permits).try_acquire_owned() else {
+                return Err((
+                    StatusCode::TOO_MANY_REQUESTS,
+                    format!(
+                        "prefetch task queue full (max {MAX_PENDING_PREFETCH_TASKS} pending tasks); retry later"
+                    ),
+                ));
+            };
+            in_flight.insert(content_id.clone());
+            InFlightPrefetchGuard {
+                in_flight: Arc::clone(&self.in_flight),
+                content_id: content_id.clone(),
+                _pending_permit: pending_permit,
+            }
+        };
+
         self.scheduled_total.fetch_add(1, Ordering::Relaxed);
 
         let staged = Arc::clone(&self.staged);
@@ -675,8 +740,12 @@ impl KvPrefetcher {
         let delay = sched.issue_delay;
 
         tokio::spawn(async move {
+            let _in_flight_guard = in_flight_guard;
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
+            }
+            if staged.lock().is_fresh(&task_content_id, Instant::now()) {
+                return;
             }
             let Ok(_permit) = io_permits.acquire_owned().await else {
                 return;

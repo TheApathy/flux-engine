@@ -30,15 +30,14 @@ pub struct MatchSet {
 /// are views straight into the mapping, so opening a multi-gigabyte store
 /// is a few syscalls and costs no resident memory until pages are touched.
 pub struct RestStore {
-    // Field order matters: the slices borrow from `_mmap`, so `_mmap` must
-    // outlive them. Rust drops fields in declaration order, so it is
-    // declared last.
     header: StoreHeader,
     path: PathBuf,
-    tokens: &'static [u32],
-    suffix_array: &'static [u32],
-    doc_starts: &'static [u64],
-    _mmap: Mmap,
+    tokens_off: usize,
+    sa_off: usize,
+    docs_off: usize,
+    n_tokens: usize,
+    docs_len: usize,
+    mmap: Mmap,
 }
 
 /// Hand-written so that debug output stays a one-liner: deriving would
@@ -62,6 +61,14 @@ impl RestStore {
     /// of the tokenizer it actually loaded: token ids from a different
     /// tokenizer are not merely lower quality, they are meaningless, and
     /// would silently poison every draft.
+    ///
+    /// # Mmap Precondition
+    ///
+    /// The backing file is memory-mapped read-only (`MAP_SHARED`). Callers
+    /// must ensure the underlying store file is immutable while mapped (the
+    /// builder writes to a temporary file and atomically renames into place);
+    /// concurrent external modification or truncation of an already-mapped
+    /// inode is undefined behavior / `SIGBUS`.
     pub fn open(path: impl AsRef<Path>, expected_tokenizer_fp: Option<u64>) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         if !cfg!(target_endian = "little") {
@@ -141,18 +148,32 @@ impl RestStore {
         }
 
         // SAFETY: `total_bytes <= mmap.len()` and `total_bytes <= isize::MAX`
-        // (verified via `total_bytes_checked()` above), each section start and
-        // byte range lies within `total_bytes` without overflow, each pointer is
-        // aligned for its element type (checked above), and every bit pattern is
-        // a valid u32/u64. The `'static` lifetime is contained by this struct:
-        // slices are only handed out behind `&self`, and `_mmap` is dropped last.
-        let (tokens, suffix_array, doc_starts) = unsafe {
-            (
-                std::slice::from_raw_parts(base.add(tokens_off).cast::<u32>(), n),
-                std::slice::from_raw_parts(base.add(sa_off).cast::<u32>(), n),
-                std::slice::from_raw_parts(base.add(docs_off).cast::<u64>(), docs_len),
-            )
+        // (verified via `total_bytes_checked()` above), `docs_off` and
+        // `docs_len * size_of::<u64>()` lie within `total_bytes` without
+        // overflow, alignment was checked above, and every bit pattern is a
+        // valid `u64`. The slice borrow does not escape this block.
+        let doc_starts =
+            unsafe { std::slice::from_raw_parts(base.add(docs_off).cast::<u64>(), docs_len) };
+        for w in doc_starts.windows(2) {
+            if w[0] > w[1] {
+                bail!(
+                    "REST store {} doc_starts is not monotonically non-decreasing ({} > {})",
+                    path.display(),
+                    w[0],
+                    w[1]
+                );
+            }
+        }
+        let Some(&sentinel) = doc_starts.last() else {
+            bail!("REST store {} missing doc_starts sentinel", path.display());
         };
+        if sentinel != header.n_tokens {
+            bail!(
+                "REST store {} doc_starts sentinel ({sentinel}) != n_tokens ({})",
+                path.display(),
+                header.n_tokens
+            );
+        }
 
         tracing::info!(
             path = %path.display(),
@@ -167,10 +188,12 @@ impl RestStore {
         Ok(Self {
             header,
             path,
-            tokens,
-            suffix_array,
-            doc_starts,
-            _mmap: mmap,
+            tokens_off,
+            sa_off,
+            docs_off,
+            n_tokens: n,
+            docs_len,
+            mmap,
         })
     }
 
@@ -186,19 +209,45 @@ impl RestStore {
 
     /// The concatenated corpus token stream.
     pub fn tokens(&self) -> &[u32] {
-        self.tokens
+        // SAFETY: `open` verified `tokens_off + n_tokens * 4 <= mmap.len() <= isize::MAX`
+        // and 4-byte alignment; the returned slice lifetime is tied to `&self`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.tokens_off).cast::<u32>(),
+                self.n_tokens,
+            )
+        }
     }
 
     /// The suffix array over [`RestStore::tokens`].
     pub fn suffix_array(&self) -> &[u32] {
-        self.suffix_array
+        // SAFETY: `open` verified `sa_off + n_tokens * 4 <= mmap.len() <= isize::MAX`
+        // and 4-byte alignment; the returned slice lifetime is tied to `&self`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.sa_off).cast::<u32>(),
+                self.n_tokens,
+            )
+        }
+    }
+
+    fn doc_starts(&self) -> &[u64] {
+        // SAFETY: `open` verified `docs_off + docs_len * 8 <= mmap.len() <= isize::MAX`
+        // and 8-byte alignment; the returned slice lifetime is tied to `&self`.
+        unsafe {
+            std::slice::from_raw_parts(
+                self.mmap.as_ptr().add(self.docs_off).cast::<u64>(),
+                self.docs_len,
+            )
+        }
     }
 
     /// Document index containing corpus position `pos`.
     pub fn doc_of(&self, pos: u32) -> usize {
-        // doc_starts is a sorted prefix-offset array with a trailing
-        // sentinel, so the owning document is one partition_point away.
-        self.doc_starts
+        // Exclude the trailing sentinel so an out-of-range `pos >= n_tokens`
+        // clamps to the last document rather than returning `n_docs`.
+        let starts = &self.doc_starts()[..self.docs_len.saturating_sub(1)];
+        starts
             .partition_point(|&s| s <= pos as u64)
             .saturating_sub(1)
     }
@@ -215,13 +264,15 @@ impl RestStore {
         max_k: usize,
         max_occurrences: usize,
     ) -> Option<MatchSet> {
+        let tokens = self.tokens();
+        let sa = self.suffix_array();
         let k = max_k.min(ctx.len());
-        if k == 0 || max_occurrences == 0 || self.tokens.is_empty() {
+        if k == 0 || max_occurrences == 0 || tokens.is_empty() {
             return None;
         }
         for len in (1..=k).rev() {
             let pat = &ctx[ctx.len() - len..];
-            let range = prefix_range(self.tokens, self.suffix_array, pat);
+            let range = prefix_range(tokens, sa, pat);
             if range.is_empty() {
                 continue;
             }
@@ -255,12 +306,14 @@ impl RestStore {
         match_len: usize,
         cap: usize,
     ) -> Vec<u32> {
-        let n = self.tokens.len();
+        let tokens = self.tokens();
+        let sa = self.suffix_array();
+        let n = tokens.len();
         let sep = self.header.sep_token;
         let usable = |&slot: &usize| -> Option<u32> {
-            let pos = self.suffix_array[slot];
-            let next = pos as usize + match_len;
-            (next < n && self.tokens[next] != sep).then_some(pos)
+            let pos = *sa.get(slot)?;
+            let next = (pos as usize).checked_add(match_len)?;
+            (next < n && tokens[next] != sep).then_some(pos)
         };
         let total = range.len();
         if total <= cap {
@@ -292,7 +345,7 @@ impl RestStore {
             return None;
         }
         build_draft_trie(
-            self.tokens,
+            self.tokens(),
             &m.positions,
             m.match_len,
             TrieParams {
@@ -450,5 +503,51 @@ mod tests {
         assert_eq!(m.match_len, 2);
         assert!(m.positions.len() <= 64, "got {}", m.positions.len());
         assert!(m.total_occurrences >= 200);
+    }
+
+    #[test]
+    fn doc_of_clamps_out_of_range_pos() {
+        let tokens: Vec<u32> = vec![5, 6, 7, 0, 5, 6, 8];
+        let (_d, store) = round_trip(&tokens, &[0, 4], 0);
+        assert_eq!(store.doc_of(7), 1);
+        assert_eq!(store.doc_of(u32::MAX), 1);
+    }
+
+    #[test]
+    fn rejects_non_monotonic_or_bad_sentinel_doc_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad_docs.rest");
+        let tokens: Vec<u32> = vec![1, 2, 3, 4];
+        write_store(&path, &tokens, &[0, 2], 0, 0x1).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let hdr = StoreHeader::decode(&bytes).unwrap();
+        let docs_off = hdr.docs_offset();
+        // Flip doc_starts to [3, 1, 4] (non-monotonic).
+        bytes[docs_off..docs_off + 8].copy_from_slice(&3u64.to_le_bytes());
+        bytes[docs_off + 8..docs_off + 16].copy_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(RestStore::open(&path, Some(0x1)).is_err());
+
+        // Fix monotonicity, break sentinel [0, 2, 99].
+        bytes[docs_off..docs_off + 8].copy_from_slice(&0u64.to_le_bytes());
+        bytes[docs_off + 8..docs_off + 16].copy_from_slice(&2u64.to_le_bytes());
+        bytes[docs_off + 16..docs_off + 24].copy_from_slice(&99u64.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(RestStore::open(&path, Some(0x1)).is_err());
+    }
+
+    #[test]
+    fn corrupt_out_of_bounds_sa_does_not_panic_on_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bad_sa.rest");
+        write_store(&path, &[42, 43], &[0], 0, 0x1).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        let hdr = StoreHeader::decode(&bytes).unwrap();
+        let sa_off = hdr.sa_offset();
+        bytes[sa_off..sa_off + 4].copy_from_slice(&999u32.to_le_bytes());
+        bytes[sa_off + 4..sa_off + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let store = RestStore::open(&path, Some(0x1)).unwrap();
+        assert!(store.longest_suffix_match(&[42], 4, 8).is_none());
     }
 }

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-// Atlas Fused MoE Expert+Shared GEMV — K=3 multi-token batch variant.
+// Atlas Fused MoE Expert+Shared GEMV — multi-token batch variant (arbitrary num_tokens, Gemma-4).
 //
-// Processes 3 tokens through MoE in single kernel launches by expanding
-// blockIdx.y to accommodate 3 sets of (top_k routed + 1 shared) experts.
+// Processes num_tokens tokens through MoE in single kernel launches by expanding
+// blockIdx.y to accommodate num_tokens sets of (top_k routed + 1 shared) experts.
 //
 // Token layout in blockIdx.y:
-//   y ∈ [0, 3*top_k)         → routed experts (token = y/top_k, slot = y%top_k)
-//   y ∈ [3*top_k, 3*top_k+3) → shared expert  (token = y - 3*top_k)
+//   y ∈ [0, num_tokens*top_k)                     → routed experts (token = y/top_k, slot = y%top_k)
+//   y ∈ [num_tokens*top_k, num_tokens*(top_k+1))  → shared expert  (token = y - num_tokens*top_k)
 //
-// Grid: gate_up_batch3  (ceil(N/8), 3*(top_k+1), 2)
-//       silu_down_batch3 (ceil(N/8), 3*(top_k+1), 1)
+// Grid: gate_up_batch3   (ceil(N/8), num_tokens*(top_k+1), 2)
+//       silu_down_batch3 (ceil(N/8), num_tokens*(top_k+1), 1)
 
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
@@ -25,35 +25,36 @@ __device__ __constant__ float E2M1_LUT_BATCH3[16] = {
     -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
 };
 
-// ── Fused Gate+Up 2x with shared expert — K=3 batch variant ──
+// ── Fused Gate+Up 2x with shared expert — multi-token batch variant ──
 //
-// Grid: (ceil(N/8), 3*(top_k+1), 2)  Block: (128, 1, 1)
-// blockIdx.y: 0..3*top_k-1 = routed (token=y/top_k, slot=y%top_k)
-//             3*top_k..3*top_k+2 = shared (token=y-3*top_k)
+// Grid: (ceil(N/8), num_tokens*(top_k+1), 2)  Block: (128, 1, 1)
+// blockIdx.y: 0..num_tokens*top_k-1 = routed (token=y/top_k, slot=y%top_k)
+//             num_tokens*top_k..num_tokens*(top_k+1)-1 = shared (token=y-num_tokens*top_k)
 extern "C" __global__ void moe_expert_gate_up_shared_batch3(
-    const __nv_bfloat16* __restrict__ A,       // [3, H] BF16 input (3 tokens)
+    const __nv_bfloat16* __restrict__ A,       // [num_tokens, H] BF16 input
     // Routed expert tables
     const unsigned long long* __restrict__ gate_packed_ptrs,
     const unsigned long long* __restrict__ gate_scale_ptrs,
     const float* __restrict__ gate_scale2_vals,
-    __nv_bfloat16* __restrict__ gate_out,      // [3*top_k, inter] BF16
+    __nv_bfloat16* __restrict__ gate_out,      // [num_tokens*top_k, inter] BF16
     const unsigned long long* __restrict__ up_packed_ptrs,
     const unsigned long long* __restrict__ up_scale_ptrs,
     const float* __restrict__ up_scale2_vals,
-    __nv_bfloat16* __restrict__ up_out,        // [3*top_k, inter] BF16
-    const unsigned int* __restrict__ expert_indices,  // [3*top_k] u32
+    __nv_bfloat16* __restrict__ up_out,        // [num_tokens*top_k, inter] BF16
+    const unsigned int* __restrict__ expert_indices,  // [num_tokens*top_k] u32
     // Shared expert direct pointers
     const unsigned char* __restrict__ sh_gate_packed,
     const unsigned char* __restrict__ sh_gate_scale,
     float sh_gate_s2,
-    __nv_bfloat16* __restrict__ sh_gate_out,   // [3, inter] BF16
+    __nv_bfloat16* __restrict__ sh_gate_out,   // [num_tokens, inter] BF16
     const unsigned char* __restrict__ sh_up_packed,
     const unsigned char* __restrict__ sh_up_scale,
     float sh_up_s2,
-    __nv_bfloat16* __restrict__ sh_up_out,     // [3, inter] BF16
-    unsigned int N, unsigned int K, unsigned int top_k
+    __nv_bfloat16* __restrict__ sh_up_out,     // [num_tokens, inter] BF16
+    unsigned int N, unsigned int K, unsigned int top_k,
+    const unsigned int num_tokens              // number of tokens in batch
 ) {
-    const unsigned int total_routed = 3 * top_k;
+    const unsigned int total_routed = num_tokens * top_k;
     const unsigned int y = blockIdx.y;
     const unsigned int proj = blockIdx.z;
     const bool is_shared = (y >= total_routed);
@@ -101,7 +102,7 @@ extern "C" __global__ void moe_expert_gate_up_shared_batch3(
     }
     // NULL weight pointer (absent shared expert or EP remote expert): zero output and return
     if (B_packed == 0) {
-        if (C != 0) {
+        if (C != nullptr) {
             const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
             for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
                 C[n_base + i] = __float2bfloat16(0.0f);
@@ -109,6 +110,7 @@ extern "C" __global__ void moe_expert_gate_up_shared_batch3(
         }
         return;
     }
+    if (C == nullptr) return;
 
     const unsigned int threads_per_out = BLOCK_SIZE / N_PER_BLOCK;
     const unsigned int local_out = threadIdx.x / threads_per_out;
@@ -174,27 +176,28 @@ extern "C" __global__ void moe_expert_gate_up_shared_batch3(
     }
 }
 
-// ── Fused GeGLU+Down 2x with shared expert — K=3 batch variant (Gemma-4) ──
+// ── Fused GeGLU+Down 2x with shared expert — multi-token batch variant (Gemma-4) ──
 //
-// Grid: (ceil(N/8), 3*(top_k+1), 1)  Block: (128, 1, 1)
+// Grid: (ceil(N/8), num_tokens*(top_k+1), 1)  Block: (128, 1, 1)
 extern "C" __global__ void moe_expert_silu_down_shared_batch3(
-    const __nv_bfloat16* __restrict__ gate_out,  // [3*top_k, inter] BF16
-    const __nv_bfloat16* __restrict__ up_out,    // [3*top_k, inter] BF16
+    const __nv_bfloat16* __restrict__ gate_out,  // [num_tokens*top_k, inter] BF16
+    const __nv_bfloat16* __restrict__ up_out,    // [num_tokens*top_k, inter] BF16
     const unsigned long long* __restrict__ packed_ptrs,
     const unsigned long long* __restrict__ scale_ptrs,
     const float* __restrict__ scale2_vals,
-    __nv_bfloat16* __restrict__ C,               // [3*top_k, H] BF16
-    const unsigned int* __restrict__ expert_indices,  // [3*top_k] u32
+    __nv_bfloat16* __restrict__ C,               // [num_tokens*top_k, H] BF16
+    const unsigned int* __restrict__ expert_indices,  // [num_tokens*top_k] u32
     // Shared expert
-    const __nv_bfloat16* __restrict__ sh_gate_in,  // [3, inter] BF16
-    const __nv_bfloat16* __restrict__ sh_up_in,    // [3, inter] BF16
+    const __nv_bfloat16* __restrict__ sh_gate_in,  // [num_tokens, inter] BF16
+    const __nv_bfloat16* __restrict__ sh_up_in,    // [num_tokens, inter] BF16
     const unsigned char* __restrict__ sh_down_packed,
     const unsigned char* __restrict__ sh_down_scale,
     float sh_down_s2,
-    __nv_bfloat16* __restrict__ sh_down_out,       // [3, H] BF16
-    unsigned int N, unsigned int K, unsigned int top_k
+    __nv_bfloat16* __restrict__ sh_down_out,       // [num_tokens, H] BF16
+    unsigned int N, unsigned int K, unsigned int top_k,
+    const unsigned int num_tokens                  // number of tokens in batch
 ) {
-    const unsigned int total_routed = 3 * top_k;
+    const unsigned int total_routed = num_tokens * top_k;
     const unsigned int y = blockIdx.y;
     const bool is_shared = (y >= total_routed);
 
@@ -233,7 +236,7 @@ extern "C" __global__ void moe_expert_silu_down_shared_batch3(
     }
     // NULL weight pointer (absent shared expert or EP remote expert): zero output and return
     if (B_packed == 0) {
-        if (out != 0) {
+        if (out != nullptr) {
             const unsigned int n_base = blockIdx.x * (N_PER_BLOCK * 2);
             for (unsigned int i = threadIdx.x; i < N_PER_BLOCK * 2 && n_base + i < N; i += BLOCK_SIZE) {
                 out[n_base + i] = __float2bfloat16(0.0f);
@@ -241,6 +244,7 @@ extern "C" __global__ void moe_expert_silu_down_shared_batch3(
         }
         return;
     }
+    if (out == nullptr) return;
 
     const unsigned int threads_per_out = BLOCK_SIZE / N_PER_BLOCK;
     const unsigned int local_out = threadIdx.x / threads_per_out;
@@ -346,51 +350,62 @@ extern "C" __global__ void moe_weighted_sum_blend_batch3(
     const __nv_bfloat16* my_input = input + (unsigned long long)token * K;
     const float* my_weights = expert_weights + token * top_k;
     const __nv_bfloat16* my_expert_out = expert_out + (unsigned long long)token * top_k * hidden;
-    const __nv_bfloat16* my_shared_out = shared_out + (unsigned long long)token * hidden;
+    const __nv_bfloat16* my_shared_out =
+        (shared_out != nullptr) ? (shared_out + (unsigned long long)token * hidden) : nullptr;
     __nv_bfloat16* my_output = output + (unsigned long long)token * hidden;
 
     // ── Phase 1: Compute gate scalar (dot product + sigmoid) ──
     __shared__ float s_warp_sums[8];
     __shared__ float sigmoid_val;
 
-    float dot_acc = 0.0f;
-    unsigned int K8 = K / 8;
-    for (unsigned int k8 = tid; k8 < K8; k8 += 256) {
-        uint4 a_data = ((const uint4*)my_input)[k8];
-        uint4 w_data = ((const uint4*)gate_weight)[k8];
-        const unsigned int a_raw[4] = {a_data.x, a_data.y, a_data.z, a_data.w};
-        const unsigned int w_raw[4] = {w_data.x, w_data.y, w_data.z, w_data.w};
+    if (shared_out == nullptr) {
+        // No shared expert output (EP / !has_shared): skip shared blend safely
+        if (tid == 0) sigmoid_val = 0.0f;
+        __syncthreads();
+    } else if (gate_weight == nullptr) {
+        // No gate: shared expert always included at full weight
+        if (tid == 0) sigmoid_val = 1.0f;
+        __syncthreads();
+    } else {
+        float dot_acc = 0.0f;
+        unsigned int K8 = K / 8;
+        for (unsigned int k8 = tid; k8 < K8; k8 += 256) {
+            uint4 a_data = ((const uint4*)my_input)[k8];
+            uint4 w_data = ((const uint4*)gate_weight)[k8];
+            const unsigned int a_raw[4] = {a_data.x, a_data.y, a_data.z, a_data.w};
+            const unsigned int w_raw[4] = {w_data.x, w_data.y, w_data.z, w_data.w};
+
+            #pragma unroll
+            for (int b = 0; b < 4; b++) {
+                __nv_bfloat16 a_lo, a_hi, w_lo, w_hi;
+                *(unsigned short*)&a_lo = (unsigned short)(a_raw[b] & 0xFFFF);
+                *(unsigned short*)&a_hi = (unsigned short)(a_raw[b] >> 16);
+                *(unsigned short*)&w_lo = (unsigned short)(w_raw[b] & 0xFFFF);
+                *(unsigned short*)&w_hi = (unsigned short)(w_raw[b] >> 16);
+                dot_acc += __bfloat162float(a_lo) * __bfloat162float(w_lo);
+                dot_acc += __bfloat162float(a_hi) * __bfloat162float(w_hi);
+            }
+        }
 
         #pragma unroll
-        for (int b = 0; b < 4; b++) {
-            __nv_bfloat16 a_lo, a_hi, w_lo, w_hi;
-            *(unsigned short*)&a_lo = (unsigned short)(a_raw[b] & 0xFFFF);
-            *(unsigned short*)&a_hi = (unsigned short)(a_raw[b] >> 16);
-            *(unsigned short*)&w_lo = (unsigned short)(w_raw[b] & 0xFFFF);
-            *(unsigned short*)&w_hi = (unsigned short)(w_raw[b] >> 16);
-            dot_acc += __bfloat162float(a_lo) * __bfloat162float(w_lo);
-            dot_acc += __bfloat162float(a_hi) * __bfloat162float(w_hi);
+        for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
+            dot_acc += __shfl_down_sync(0xFFFFFFFF, dot_acc, offset);
         }
-    }
-
-    #pragma unroll
-    for (int offset = WARP_SIZE / 2; offset > 0; offset >>= 1) {
-        dot_acc += __shfl_down_sync(0xFFFFFFFF, dot_acc, offset);
-    }
-    if (lane == 0) {
-        s_warp_sums[warp_id] = dot_acc;
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        float gate_scalar = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; w++) {
-            gate_scalar += s_warp_sums[w];
+        if (lane == 0) {
+            s_warp_sums[warp_id] = dot_acc;
         }
-        sigmoid_val = 1.0f / (1.0f + __expf(-gate_scalar));
+        __syncthreads();
+
+        if (tid == 0) {
+            float gate_scalar = 0.0f;
+            #pragma unroll
+            for (int w = 0; w < 8; w++) {
+                gate_scalar += s_warp_sums[w];
+            }
+            sigmoid_val = 1.0f / (1.0f + __expf(-gate_scalar));
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     // ── Phase 2: Weighted sum + blend ──
     unsigned int j = blockIdx.x * blockDim.x + tid;
@@ -400,6 +415,8 @@ extern "C" __global__ void moe_weighted_sum_blend_batch3(
     for (unsigned int e = 0; e < top_k; e++) {
         acc += my_weights[e] * __bfloat162float(my_expert_out[(unsigned long long)e * hidden + j]);
     }
-    acc += sigmoid_val * __bfloat162float(my_shared_out[j]);
+    if (shared_out != nullptr) {
+        acc += sigmoid_val * __bfloat162float(my_shared_out[j]);
+    }
     my_output[j] = __float2bfloat16(acc);
 }

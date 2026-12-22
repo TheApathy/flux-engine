@@ -26,9 +26,9 @@ impl EarleyParser {
         // borrowed edge slice stays valid across the `&mut self`
         // queue / `predict_ref_edge` mutations — no per-call `to_vec()`.
         let grammar = self.grammar.clone();
-        let fsm = grammar.per_rule_fsms[state.rule_id as usize]
-            .as_ref()
-            .expect("FSM-backed rule must have a per-rule FSM");
+        let Some(fsm) = grammar.per_rule_fsms[state.rule_id as usize].as_ref() else {
+            return;
+        };
         let edges = fsm.fsm().edges(state.element_id as usize);
 
         for edge in edges {
@@ -80,7 +80,7 @@ impl EarleyParser {
             }
             Some(RefEdge {
                 target: edge.target,
-                ref_rule_id: info.rule_id as i32,
+                ref_rule_id: info.rule_id,
                 is_repeat: true,
             })
         } else {
@@ -103,9 +103,9 @@ impl EarleyParser {
         // terminal end node lets the callee complete straight to the
         // caller's ancestors, skipping a stack frame.
         let target_is_terminal_end = {
-            let fsm = self.grammar.per_rule_fsms[state.rule_id as usize]
-                .as_ref()
-                .unwrap();
+            let Some(fsm) = self.grammar.per_rule_fsms[state.rule_id as usize].as_ref() else {
+                return;
+            };
             fsm.fsm().edges(target as usize).is_empty() && fsm.is_end_state(target as usize)
         };
 
@@ -154,10 +154,10 @@ impl EarleyParser {
         }
 
         let ref_body_id = self.grammar.rule(ref_rule_id).body_expr_id;
-        let start = self.grammar.per_rule_fsms[ref_rule_id as usize]
-            .as_ref()
-            .expect("referenced rule must have a per-rule FSM")
-            .start() as i32;
+        let Some(ref_fsm) = self.grammar.per_rule_fsms[ref_rule_id as usize].as_ref() else {
+            return;
+        };
+        let start = ref_fsm.start() as i32;
         let new_pos = if right_recursion_to_root {
             NO_PREV_INPUT_POS
         } else {

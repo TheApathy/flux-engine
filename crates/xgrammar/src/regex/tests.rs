@@ -225,3 +225,34 @@ fn dot_matches_anything() {
     let expected = "root ::= [\\u0000-\\U0010FFFF]+ \"a\" [\\u0000-\\U0010FFFF]+\n";
     assert_eq!(ebnf(regex), expected);
 }
+
+#[test]
+fn hex_escape_consumes_strictly_two_digits() {
+    // `\x41a` is ASCII 'A' followed by literal 'a', never Cyrillic U+041A.
+    assert_eq!(ebnf(r"^\x41a$"), "root ::= \"A\" \"a\"\n");
+    // `[\x20a-z]` is space plus a-z, never inverted range `[\u020a-z]`.
+    assert!(regex_to_grammar(r"[\x20a-z]").is_ok());
+    assert!(regex_to_ebnf(r"\xzz", true).is_err());
+}
+
+#[test]
+fn brace_unicode_rejects_out_of_range_and_surrogates() {
+    assert!(regex_to_ebnf(r"\u{110000}", true).is_err());
+    assert!(regex_to_ebnf(r"\u{FFFFFF}", true).is_err());
+    assert!(regex_to_ebnf(r"\u{D800}", true).is_err());
+    assert!(regex_to_ebnf(r"\u{DFFF}", true).is_err());
+    assert!(regex_to_ebnf(r"\u{10FFFF}", true).is_ok());
+}
+
+#[test]
+fn escape_heavy_regex_scales_linearly() {
+    let pat = r"\a".repeat(20_000);
+    let t0 = std::time::Instant::now();
+    let out = regex_to_ebnf(&pat, false).expect("escape-heavy regex converts");
+    assert!(!out.is_empty());
+    assert!(
+        t0.elapsed().as_secs_f64() < 2.0,
+        "escape conversion took {:?} (expected linear time)",
+        t0.elapsed()
+    );
+}

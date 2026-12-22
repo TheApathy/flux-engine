@@ -10,20 +10,29 @@
 
 use crate::fsm::FsmWithStartEnd;
 
-/// Largest 1-byte UTF-8 value.
+/// Largest 1-byte UTF-8 value (U+007F).
 pub const MAX_1B: u32 = 0x7F;
-/// Smallest packed 2-byte UTF-8 value.
-pub const MIN_2B: u32 = 0xC080;
-/// Largest packed 2-byte UTF-8 value.
+/// Smallest canonical packed 2-byte UTF-8 value (U+0080, RFC 3629).
+pub const MIN_2B: u32 = 0xC280;
+/// Largest packed 2-byte UTF-8 value (U+07FF).
 pub const MAX_2B: u32 = 0xDFBF;
-/// Smallest packed 3-byte UTF-8 value.
-pub const MIN_3B: u32 = 0xE08080;
-/// Largest packed 3-byte UTF-8 value.
+/// Smallest canonical packed 3-byte UTF-8 value (U+0800, RFC 3629).
+pub const MIN_3B: u32 = 0xE0A080;
+/// Largest packed 3-byte UTF-8 value (U+FFFF).
 pub const MAX_3B: u32 = 0xEFBFBF;
-/// Smallest packed 4-byte UTF-8 value.
-pub const MIN_4B: u32 = 0xF0808080;
-/// Largest packed 4-byte UTF-8 value.
-pub const MAX_4B: u32 = 0xF7BFBFBF;
+/// Smallest canonical packed 4-byte UTF-8 value (U+10000, RFC 3629).
+pub const MIN_4B: u32 = 0xF0908080;
+/// Largest canonical packed 4-byte UTF-8 value (U+10FFFF, RFC 3629).
+pub const MAX_4B: u32 = 0xF48FBFBF;
+
+/// Packed UTF-8 of U+D7FF (last scalar value before UTF-16 surrogates).
+const PRE_SURROGATE_MAX_3B: u32 = 0xED9FBF;
+/// Packed UTF-8 of U+D800 (first UTF-16 surrogate).
+const SURROGATE_MIN_3B: u32 = 0xEDA080;
+/// Packed UTF-8 of U+DFFF (last UTF-16 surrogate).
+const SURROGATE_MAX_3B: u32 = 0xEDBFBF;
+/// Packed UTF-8 of U+E000 (first scalar value after UTF-16 surrogates).
+const POST_SURROGATE_MIN_3B: u32 = 0xEE8080;
 
 /// Pack a unicode codepoint into the big-endian UTF-8 representation
 /// used by [`add_character_range`].
@@ -88,6 +97,9 @@ pub fn add_character_range(
     } else if min < MIN_2B && min > MAX_1B {
         min = MIN_2B;
     }
+    if min > max {
+        return;
+    }
 
     if max <= MAX_1B {
         add_same_length_range(fsm, from, to, min, max);
@@ -104,14 +116,14 @@ pub fn add_character_range(
     }
     if max <= MAX_3B {
         if min >= MIN_3B {
-            add_same_length_range(fsm, from, to, min, max);
+            add_3byte_range_excluding_surrogates(fsm, from, to, min, max);
         } else if min >= MIN_2B {
             add_same_length_range(fsm, from, to, min, MAX_2B);
-            add_same_length_range(fsm, from, to, MIN_3B, max);
+            add_3byte_range_excluding_surrogates(fsm, from, to, MIN_3B, max);
         } else {
             add_same_length_range(fsm, from, to, min, MAX_1B);
             add_same_length_range(fsm, from, to, MIN_2B, MAX_2B);
-            add_same_length_range(fsm, from, to, MIN_3B, max);
+            add_3byte_range_excluding_surrogates(fsm, from, to, MIN_3B, max);
         }
         return;
     }
@@ -119,17 +131,38 @@ pub fn add_character_range(
     if min >= MIN_4B {
         add_same_length_range(fsm, from, to, min, max);
     } else if min >= MIN_3B {
-        add_same_length_range(fsm, from, to, min, MAX_3B);
+        add_3byte_range_excluding_surrogates(fsm, from, to, min, MAX_3B);
         add_same_length_range(fsm, from, to, MIN_4B, max);
     } else if min >= MIN_2B {
         add_same_length_range(fsm, from, to, min, MAX_2B);
-        add_same_length_range(fsm, from, to, MIN_3B, MAX_3B);
+        add_3byte_range_excluding_surrogates(fsm, from, to, MIN_3B, MAX_3B);
         add_same_length_range(fsm, from, to, MIN_4B, max);
     } else {
         add_same_length_range(fsm, from, to, min, MAX_1B);
         add_same_length_range(fsm, from, to, MIN_2B, MAX_2B);
-        add_same_length_range(fsm, from, to, MIN_3B, MAX_3B);
+        add_3byte_range_excluding_surrogates(fsm, from, to, MIN_3B, MAX_3B);
         add_same_length_range(fsm, from, to, MIN_4B, max);
+    }
+}
+
+/// Add a 3-byte packed UTF-8 range `[min, max]` while excluding UTF-16
+/// surrogate encodings (`U+D800..=U+DFFF`, packed `0xEDA080..=0xEDBFBF`).
+fn add_3byte_range_excluding_surrogates(
+    fsm: &mut FsmWithStartEnd,
+    from: usize,
+    to: usize,
+    min: u32,
+    max: u32,
+) {
+    if max < SURROGATE_MIN_3B || min > SURROGATE_MAX_3B {
+        add_same_length_range(fsm, from, to, min, max);
+        return;
+    }
+    if min < SURROGATE_MIN_3B {
+        add_same_length_range(fsm, from, to, min, PRE_SURROGATE_MAX_3B);
+    }
+    if max > SURROGATE_MAX_3B {
+        add_same_length_range(fsm, from, to, POST_SURROGATE_MIN_3B, max);
     }
 }
 

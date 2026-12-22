@@ -44,6 +44,7 @@ mod stage_batched;
 mod upload_meta;
 mod upload_paged;
 
+pub(super) use batch_kernel::PinnedH2dCompletionGuard;
 pub(super) use prefix_lookup::marconi_exact_only_enabled;
 pub(super) use save_checkpoint::marconi_tail_checkpoint_cap;
 

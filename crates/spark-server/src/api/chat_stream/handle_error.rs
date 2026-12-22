@@ -32,11 +32,9 @@ pub(super) fn handle_error(ctx: &StreamCtx, cancel_flag: &AtomicBool, msg: Strin
     {
         crate::metrics::REQUESTS_ACTIVE.dec();
     }
-    // Abandoned stream — refund the full reservation.
+    // Abandoned stream — refund the full reservation (idempotent with StreamGuard::drop).
     if let Some(ref rctx) = ctx.req_ctx {
-        ctx.state
-            .rate_limiter
-            .refund_tokens(&rctx.identity, rctx.reserved_tokens);
+        ctx.state.rate_limiter.settle_request(rctx, 0);
     }
     let events: SseVec = vec![Ok(Event::default().data(encoded_error(msg)))];
     events

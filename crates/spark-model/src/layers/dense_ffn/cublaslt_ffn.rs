@@ -785,13 +785,16 @@ impl DenseFfnLayer {
                         CublasLtInputScale::Static(scale2),
                     )
                 } else {
+                    let act_elems = m
+                        .checked_mul(inter)
+                        .context("cuBLASLt prefill activation element-count overflow")?;
                     ops::silu_mul(
                         ctx.gpu,
                         self.act_mul,
                         gate_out,
                         up_out,
                         gate_out,
-                        m * inter,
+                        act_elems,
                         stream,
                     )?;
                     self.prepare_e2m1_input_128x4(
@@ -1109,13 +1112,16 @@ impl DenseFfnLayer {
                     stream,
                 )?;
             } else {
+                let act_elems = m
+                    .checked_mul(inter)
+                    .context("cuBLASLt kgamma activation element-count overflow")?;
                 ops::silu_mul(
                     ctx.gpu,
                     self.act_mul,
                     gate_out,
                     up_out,
                     gate_out,
-                    m * inter,
+                    act_elems,
                     stream,
                 )?;
                 ops::quantize_bf16_to_nvfp4_atlas_128x4(

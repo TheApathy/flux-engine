@@ -206,6 +206,32 @@ impl ExpertPack {
             raw.layers,
             raw.shards.len()
         );
+        ensure!(
+            (1..=super::MAX_HIDDEN_LAYERS).contains(&raw.layers),
+            "Pack layer count {} out of valid range 1..={}",
+            raw.layers,
+            super::MAX_HIDDEN_LAYERS
+        );
+        let expected_bytes_per_expert: u64 = CB3_TENSORS.iter().map(|t| t.bytes_per_expert()).sum();
+        ensure!(
+            raw.bytes_per_expert == expected_bytes_per_expert,
+            "Pack declares bytes_per_expert={}, expected CB3 tensor sum {expected_bytes_per_expert}",
+            raw.bytes_per_expert
+        );
+        let expected_shard_bytes = raw
+            .bytes_per_expert
+            .checked_mul(raw.experts_kept_per_layer as u64)
+            .context("Pack shard tensor_bytes overflow")?;
+        // Verify residency sizing cannot overflow u64 for either packed_keep or ROUTED_EXPERTS.
+        let per_keep_bytes = (raw.layers as u64)
+            .checked_mul(raw.bytes_per_expert)
+            .context("Pack per-keep residency bytes overflow")?;
+        let _ = (packed_keep as u64)
+            .checked_mul(per_keep_bytes)
+            .context("Pack resident_bytes overflow")?;
+        let _ = (ROUTED_EXPERTS as u64)
+            .checked_mul(per_keep_bytes)
+            .context("Pack full routed residency bytes overflow")?;
 
         // Index shards by their declared layer rather than trusting array order.
         let mut layers: Vec<Option<LayerSlots>> = vec![None; raw.layers];
@@ -239,7 +265,7 @@ impl ExpertPack {
             // and does NOT prove: it is a SUM check across the 12 CB3 tensors, not evidence
             // that an expert is contiguous in the file. It is not — see `Cb3Tensor`.
             ensure!(
-                shard.tensor_bytes == raw.bytes_per_expert * raw.experts_kept_per_layer as u64,
+                shard.tensor_bytes == expected_shard_bytes,
                 "Layer {} tensor_bytes {} != {} x {}; the pack does not account for every \
                  expert byte",
                 shard.layer,
@@ -388,8 +414,17 @@ impl ExpertPack {
     /// Sizing from a worst-case capacity constant rather than the actually enabled
     /// residency allocates 3.1x the real requirement. On GB10 UMA hosts, a GPU
     /// over-allocation can OOM the host, so it must be refused before it is attempted.
+    /// Checked version of [`Self::resident_bytes`], returning `None` on `u64` overflow.
+    #[must_use]
+    pub fn checked_resident_bytes(&self) -> Option<u64> {
+        (self.packed_keep as u64)
+            .checked_mul(self.layers.len() as u64)?
+            .checked_mul(self.bytes_per_expert)
+    }
+
     pub fn resident_bytes(&self) -> u64 {
-        self.packed_keep as u64 * self.layers.len() as u64 * self.bytes_per_expert
+        self.checked_resident_bytes()
+            .expect("ExpertPack::resident_bytes overflowed u64")
     }
 
     /// Refuse a plan that cannot fit, BEFORE anything is allocated.
@@ -398,12 +433,14 @@ impl ExpertPack {
     /// error rather than a bare bool, because "how much over" is the number that tells the
     /// operator which `packed_keep` would fit.
     pub fn check_residency(&self, available_bytes: u64) -> Result<()> {
-        let need = self.resident_bytes();
+        let need = self
+            .checked_resident_bytes()
+            .context("DeepSeek-V4.1 expert residency calculation overflowed u64")?;
         if need <= available_bytes {
             return Ok(());
         }
         // Largest packed_keep that would fit, as actionable advice.
-        let per_keep = self.layers.len() as u64 * self.bytes_per_expert;
+        let per_keep = (self.layers.len() as u64).saturating_mul(self.bytes_per_expert);
         let fits = (available_bytes / per_keep.max(1)) as usize;
         bail!(
             "DeepSeek-V4.1 expert residency needs {:.1} GB at packed_keep={} over {} layers, \
@@ -417,7 +454,7 @@ impl ExpertPack {
             available_bytes as f64 / 1e9,
             (need - available_bytes) as f64 / 1e9,
             fits,
-            (ROUTED_EXPERTS as u64 * per_keep) as f64 / 1e9,
+            (ROUTED_EXPERTS as u64).saturating_mul(per_keep) as f64 / 1e9,
         )
     }
 
@@ -730,6 +767,20 @@ mod tests {
         let need = served.resident_bytes();
         assert!(served.check_residency(need).is_ok());
         assert!(served.check_residency(need - 1).is_err());
+    }
+
+    #[test]
+    fn crafted_overflowing_bytes_per_expert_is_rejected_and_cannot_bypass_residency() {
+        let crafted = synthetic(40, PACK_EXPERTS, 89_258_439_066_533_897);
+        assert!(
+            ExpertPack::parse(&crafted, SERVED_PACKED_KEEP).is_err(),
+            "crafted bytes_per_expert must be rejected during parse"
+        );
+        // Even a synthetic struct with overflowing fields fails closed in check_residency.
+        let mut pack = ExpertPack::parse(&small(), SERVED_PACKED_KEEP).unwrap();
+        pack.bytes_per_expert = 89_258_439_066_533_897;
+        assert_eq!(pack.checked_resident_bytes(), None);
+        assert!(pack.check_residency(1_000_000_000).is_err());
     }
 
     /// Validate a real K154 manifest when `FLUX_TEST_DSV41_MODEL_DIR` is set.

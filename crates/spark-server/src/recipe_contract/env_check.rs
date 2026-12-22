@@ -99,10 +99,16 @@ pub fn validate_declarations(recipe: &RecipeFile, catalog: &Catalog) -> Result<D
             "{name} belongs to [precision], not numerics_env"
         )));
     }
-    if numerics.get("ATLAS_SSM_H_FP16").is_some_and(|v| v != "0") {
-        return Err(Refusal::Invalid(
-            "gdn_state = fp32 forbids ATLAS_SSM_H_FP16".into(),
-        ));
+    for forbidden in [
+        "ATLAS_SSM_H_FP16",
+        "ATLAS_QWEN4_GDN_H_FP16",
+        "ATLAS_QWEN4_GDN_H_FP8",
+    ] {
+        if numerics.get(forbidden).is_some_and(|v| v != "0") {
+            return Err(Refusal::Invalid(format!(
+                "gdn_state = fp32 forbids {forbidden}"
+            )));
+        }
     }
     let mut operational = BTreeMap::new();
     for (name, rule) in &recipe.operational_env {

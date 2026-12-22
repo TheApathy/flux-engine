@@ -35,6 +35,24 @@ fn ddtree_indirection_supported(
     }
 }
 
+fn ddtree_ancestor_attention_exact_for(
+    dtype: spark_runtime::kv_cache::KvCacheDtype,
+    qwen_bf16_tree_kernel_loaded: bool,
+    head_dim_override: Option<usize>,
+    is_mla: bool,
+    has_sliding_window: bool,
+    bitfp4_kv_active: bool,
+) -> bool {
+    if head_dim_override.is_some_and(|hd| hd > 256)
+        || is_mla
+        || has_sliding_window
+        || bitfp4_kv_active
+    {
+        return false;
+    }
+    ddtree_indirection_supported(dtype, qwen_bf16_tree_kernel_loaded)
+}
+
 /// Debug: read back BF16 GPU tensor and compute L2 norm + first 4 values.
 pub(super) fn diag_norm(
     gpu: &dyn GpuBackend,
@@ -289,9 +307,21 @@ impl TransformerLayer for Qwen3AttentionLayer {
     }
 
     fn ddtree_ancestor_attention_exact(&self) -> bool {
-        // BF16 certifies only when this exact Qwen target resolved the
-        // dedicated tree ABI. Turbo variants still ignore indirection.
-        ddtree_indirection_supported(self.kv_dtype, self.paged_decode_bf16_qwen_tree_k.0 != 0)
+        // Certify only when the dispatched decode/verify kernel actually
+        // supports tree KV indirection for this layer's active geometry and
+        // KV mode (no HDIM>256 override, no MLA, no sliding window, no BitFP4).
+        let bitfp4_kv_active =
+            matches!(self.kv_dtype, spark_runtime::kv_cache::KvCacheDtype::Nvfp4)
+                && self.bitfp4_kv_kernels.is_some()
+                && crate::layers::bitfp4_kv_enabled();
+        ddtree_ancestor_attention_exact_for(
+            self.kv_dtype,
+            self.paged_decode_bf16_qwen_tree_k.0 != 0,
+            self.head_dim_override,
+            self.mla.is_some(),
+            self.sliding_window.is_some(),
+            bitfp4_kv_active,
+        )
     }
 
     fn ddtree_attention_certificate(
@@ -1015,6 +1045,77 @@ mod tests {
         assert!(!ddtree_indirection_supported(KvCacheDtype::Bf16, false));
         assert!(ddtree_indirection_supported(KvCacheDtype::Bf16, true));
         assert!(!ddtree_indirection_supported(KvCacheDtype::Turbo4, true));
+    }
+
+    #[test]
+    fn ddtree_ancestor_attention_exact_rejects_wide_hd_mla_sliding_and_bitfp4() {
+        // Standard HDIM<=256 FP8/NVFP4 without MLA, sliding window, or BitFP4 certifies.
+        assert!(ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Fp8,
+            false,
+            None,
+            false,
+            false,
+            false,
+        ));
+        assert!(ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Fp8,
+            false,
+            Some(256),
+            false,
+            false,
+            false,
+        ));
+        assert!(ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Nvfp4,
+            false,
+            Some(256),
+            false,
+            false,
+            false,
+        ));
+        // Gemma-4 HDIM=512 FP8 must NOT certify (512 kernel lacks tree indirection).
+        assert!(!ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Fp8,
+            false,
+            Some(512),
+            false,
+            false,
+            false,
+        ));
+        // MLA, sliding window, and active BitFP4 KV must all return false.
+        assert!(!ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Fp8,
+            false,
+            None,
+            true,
+            false,
+            false,
+        ));
+        assert!(!ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Fp8,
+            false,
+            None,
+            false,
+            true,
+            false,
+        ));
+        assert!(!ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Nvfp4,
+            false,
+            None,
+            false,
+            false,
+            true,
+        ));
+        assert!(!ddtree_ancestor_attention_exact_for(
+            KvCacheDtype::Bf16,
+            true,
+            Some(512),
+            false,
+            false,
+            false,
+        ));
     }
 
     #[test]

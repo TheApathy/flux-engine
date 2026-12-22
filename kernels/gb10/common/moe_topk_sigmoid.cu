@@ -13,11 +13,24 @@
 // Grid: (1, 1, 1)   Block: (256, 1, 1)
 
 #include <cuda_bf16.h>
+#include <math.h>
 
 #define BLOCK_SIZE 256
 #define MAX_EXPERTS 512
 #define MAX_TOP_K 32  // Must be >= num_experts_per_tok (22 for Super 120B)
 #define WARP_SIZE 32
+#define UNSET_EXPERT 0xFFFFFFFFu
+
+__device__ __forceinline__ bool topk_candidate_better(
+    float cand_val,
+    unsigned int cand_idx,
+    float cur_val,
+    unsigned int cur_idx
+) {
+    if (cand_idx == UNSET_EXPERT) return false;
+    if (cur_idx == UNSET_EXPERT) return true;
+    return (cand_val > cur_val) || (cand_val == cur_val && cand_idx < cur_idx);
+}
 
 extern "C" __global__ void moe_topk_sigmoid(
     const __nv_bfloat16* __restrict__ gate_logits,  // [num_experts] BF16
@@ -31,6 +44,7 @@ extern "C" __global__ void moe_topk_sigmoid(
 ) {
     __shared__ float s_sigmoid[MAX_EXPERTS];     // pre-bias sigmoid (for weights)
     __shared__ float s_selection[MAX_EXPERTS];   // sigmoid + bias (for top-K selection)
+    __shared__ unsigned char s_picked[MAX_EXPERTS];
     __shared__ float s_top_vals[MAX_TOP_K];      // top-K selection scores
     __shared__ unsigned int s_top_idxs[MAX_TOP_K];
     __shared__ float s_warp_val[8];
@@ -49,22 +63,26 @@ extern "C" __global__ void moe_topk_sigmoid(
     for (unsigned int i = tid; i < actual_n; i += BLOCK_SIZE) {
         float logit = __bfloat162float(gate_logits[i]);
         float sig = 1.0f / (1.0f + __expf(-logit));
-        s_sigmoid[i] = sig;
-        s_selection[i] = sig + bias[i];
+        float sel = sig + bias[i];
+        s_sigmoid[i] = isfinite(sig) ? sig : 0.0f;
+        s_selection[i] = isfinite(sel) ? sel : -INFINITY;
+        s_picked[i] = 0;
     }
     for (unsigned int i = actual_n + tid; i < MAX_EXPERTS; i += BLOCK_SIZE) {
-        s_sigmoid[i] = -1e30f;
-        s_selection[i] = -1e30f;
+        s_sigmoid[i] = 0.0f;
+        s_selection[i] = -INFINITY;
+        s_picked[i] = 1;
     }
     __syncthreads();
 
     // Phase 2: Parallel top-K from selection scores (sigmoid + bias)
     for (unsigned int t = 0; t < actual_k; t++) {
-        float local_max = -1e30f;
-        unsigned int local_idx = 0;
+        float local_max = -INFINITY;
+        unsigned int local_idx = UNSET_EXPERT;
         for (unsigned int i = tid; i < actual_n; i += BLOCK_SIZE) {
+            if (s_picked[i]) continue;
             float v = s_selection[i];
-            if (v > local_max) {
+            if (topk_candidate_better(v, i, local_max, local_idx)) {
                 local_max = v;
                 local_idx = i;
             }
@@ -74,7 +92,7 @@ extern "C" __global__ void moe_topk_sigmoid(
         for (int offset = 16; offset > 0; offset >>= 1) {
             float other_val = __shfl_down_sync(0xFFFFFFFF, local_max, offset);
             unsigned int other_idx = __shfl_down_sync(0xFFFFFFFF, local_idx, offset);
-            if (other_val > local_max) {
+            if (topk_candidate_better(other_val, other_idx, local_max, local_idx)) {
                 local_max = other_val;
                 local_idx = other_idx;
             }
@@ -90,14 +108,17 @@ extern "C" __global__ void moe_topk_sigmoid(
             float best_val = s_warp_val[0];
             unsigned int best_idx = s_warp_idx[0];
             for (unsigned int w = 1; w < num_warps; w++) {
-                if (s_warp_val[w] > best_val) {
+                if (topk_candidate_better(s_warp_val[w], s_warp_idx[w], best_val, best_idx)) {
                     best_val = s_warp_val[w];
                     best_idx = s_warp_idx[w];
                 }
             }
             s_top_vals[t] = best_val;
             s_top_idxs[t] = best_idx;
-            s_selection[best_idx] = -1e30f;  // invalidate winner
+            if (best_idx < actual_n) {
+                s_picked[best_idx] = 1;
+                s_selection[best_idx] = -INFINITY;
+            }
         }
         __syncthreads();
     }
@@ -140,6 +161,7 @@ extern "C" __global__ void moe_topk_sigmoid_batched(
 ) {
     __shared__ float s_sigmoid[MAX_EXPERTS];
     __shared__ float s_selection[MAX_EXPERTS];
+    __shared__ unsigned char s_picked[MAX_EXPERTS];
     __shared__ float s_top_vals[MAX_TOP_K];
     __shared__ unsigned int s_top_idxs[MAX_TOP_K];
     __shared__ float s_warp_val[8];
@@ -151,9 +173,9 @@ extern "C" __global__ void moe_topk_sigmoid_batched(
     const unsigned int lane = tid % 32;
     const unsigned int num_warps = BLOCK_SIZE / 32;
 
-    const __nv_bfloat16* my_gate = gate_logits + token * num_experts;
-    unsigned int* my_indices = expert_indices + token * top_k;
-    float* my_weights = expert_weights + token * top_k;
+    const __nv_bfloat16* my_gate = gate_logits + (unsigned long long)token * num_experts;
+    unsigned int* my_indices = expert_indices + (unsigned long long)token * top_k;
+    float* my_weights = expert_weights + (unsigned long long)token * top_k;
 
     unsigned int actual_n = num_experts < MAX_EXPERTS ? num_experts : MAX_EXPERTS;
     unsigned int actual_k = top_k < actual_n ? top_k : actual_n;
@@ -161,21 +183,25 @@ extern "C" __global__ void moe_topk_sigmoid_batched(
     for (unsigned int i = tid; i < actual_n; i += BLOCK_SIZE) {
         float logit = __bfloat162float(my_gate[i]);
         float sig = 1.0f / (1.0f + __expf(-logit));
-        s_sigmoid[i] = sig;
-        s_selection[i] = sig + bias[i];
+        float sel = sig + bias[i];
+        s_sigmoid[i] = isfinite(sig) ? sig : 0.0f;
+        s_selection[i] = isfinite(sel) ? sel : -INFINITY;
+        s_picked[i] = 0;
     }
     for (unsigned int i = actual_n + tid; i < MAX_EXPERTS; i += BLOCK_SIZE) {
-        s_sigmoid[i] = -1e30f;
-        s_selection[i] = -1e30f;
+        s_sigmoid[i] = 0.0f;
+        s_selection[i] = -INFINITY;
+        s_picked[i] = 1;
     }
     __syncthreads();
 
     for (unsigned int t = 0; t < actual_k; t++) {
-        float local_max = -1e30f;
-        unsigned int local_idx = 0;
+        float local_max = -INFINITY;
+        unsigned int local_idx = UNSET_EXPERT;
         for (unsigned int i = tid; i < actual_n; i += BLOCK_SIZE) {
+            if (s_picked[i]) continue;
             float v = s_selection[i];
-            if (v > local_max) {
+            if (topk_candidate_better(v, i, local_max, local_idx)) {
                 local_max = v;
                 local_idx = i;
             }
@@ -184,7 +210,7 @@ extern "C" __global__ void moe_topk_sigmoid_batched(
         for (int offset = 16; offset > 0; offset >>= 1) {
             float other_val = __shfl_down_sync(0xFFFFFFFF, local_max, offset);
             unsigned int other_idx = __shfl_down_sync(0xFFFFFFFF, local_idx, offset);
-            if (other_val > local_max) {
+            if (topk_candidate_better(other_val, other_idx, local_max, local_idx)) {
                 local_max = other_val;
                 local_idx = other_idx;
             }
@@ -198,14 +224,17 @@ extern "C" __global__ void moe_topk_sigmoid_batched(
             float best_val = s_warp_val[0];
             unsigned int best_idx = s_warp_idx[0];
             for (unsigned int w = 1; w < num_warps; w++) {
-                if (s_warp_val[w] > best_val) {
+                if (topk_candidate_better(s_warp_val[w], s_warp_idx[w], best_val, best_idx)) {
                     best_val = s_warp_val[w];
                     best_idx = s_warp_idx[w];
                 }
             }
             s_top_vals[t] = best_val;
             s_top_idxs[t] = best_idx;
-            s_selection[best_idx] = -1e30f;
+            if (best_idx < actual_n) {
+                s_picked[best_idx] = 1;
+                s_selection[best_idx] = -INFINITY;
+            }
         }
         __syncthreads();
     }

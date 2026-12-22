@@ -176,3 +176,21 @@ fn carveout_growth_is_unchanged_without_per_token_aux() {
         plan(bare.with_per_token_aux(0).unwrap(), budgeted, GB10),
     );
 }
+
+#[test]
+fn plan_near_usize_max_blocks_returns_unchanged_without_overflow() {
+    let cfg = config(4, 1, 64, KvCacheDtype::Bf16);
+    let shape = KvShape {
+        config: &cfg,
+        v_aliases_k: false,
+        auxiliary_block_bytes: 0,
+    };
+    assert_eq!(
+        plan(shape, usize::MAX - 1, GB10),
+        (usize::MAX - 1, KvPlacement::default())
+    );
+    assert_eq!(
+        plan(shape, usize::MAX, GB10),
+        (usize::MAX, KvPlacement::default())
+    );
+}

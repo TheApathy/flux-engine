@@ -344,3 +344,27 @@ fn parity_width_is_strict_and_forces_the_width_on_an_idle_box() {
     let off = SloRuntime::new(&W4096, 0, true, false, 16).with_parity_width(Some(1024));
     assert_eq!(off.parity_width(), None);
 }
+
+#[test]
+fn starvation_chunk_never_exceeds_limit_below_carry_align() {
+    let inp = DecideInputs {
+        candidate: Candidate {
+            offset: 1000,
+            remaining: 89,
+        },
+        widths: PreparedWidths::new(&W4096).expect("valid widths"),
+        max_prefill_tokens: 16,
+        cap: Some(16),
+        carry_align: 64,
+        single_chunk_required: false,
+        decode_rows_active: true,
+        target_ms: 150.0,
+        decode_step_ms: 50.0,
+        steps_since_chunk: 3,
+    };
+    assert_eq!(
+        decide(&inp, |_, _| 10_000.0),
+        chunk(16, Reason::Starvation),
+        "smallest_chunk must not overshoot max_prefill_tokens/cap when limit < carry_align"
+    );
+}

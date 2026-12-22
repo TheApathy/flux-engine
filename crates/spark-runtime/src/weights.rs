@@ -94,12 +94,27 @@ pub struct WeightTensor {
 }
 
 impl WeightTensor {
+    /// Checked element count, returning `None` on `usize` multiplication overflow.
+    #[must_use]
+    pub fn checked_num_elements(&self) -> Option<usize> {
+        self.shape
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+    }
+
+    /// Checked logical byte size, returning `None` on `usize` overflow.
+    #[must_use]
+    pub fn checked_byte_size(&self) -> Option<usize> {
+        self.checked_num_elements()?
+            .checked_mul(self.dtype.byte_size())
+    }
+
     pub fn num_elements(&self) -> usize {
-        self.shape.iter().product()
+        self.checked_num_elements().unwrap_or(usize::MAX)
     }
 
     pub fn byte_size(&self) -> usize {
-        self.num_elements() * self.dtype.byte_size()
+        self.checked_byte_size().unwrap_or(usize::MAX)
     }
 }
 
@@ -562,6 +577,28 @@ mod consumed_weight_tests {
         assert_eq!(taken.len(), 1);
         assert_eq!(store.cached_scalar_f32("mtp.s"), None);
     }
+
+    #[test]
+    fn weight_tensor_checked_size_rejects_overflow_and_saturates_legacy_accessors() {
+        let huge = WeightTensor {
+            ptr: DevicePtr(0x1000),
+            shape: vec![usize::MAX, 2],
+            dtype: WeightDtype::BF16,
+        };
+        assert_eq!(huge.checked_num_elements(), None);
+        assert_eq!(huge.checked_byte_size(), None);
+        assert_eq!(huge.num_elements(), usize::MAX);
+        assert_eq!(huge.byte_size(), usize::MAX);
+
+        let dtype_overflow = WeightTensor {
+            ptr: DevicePtr(0x2000),
+            shape: vec![usize::MAX],
+            dtype: WeightDtype::BF16,
+        };
+        assert_eq!(dtype_overflow.checked_num_elements(), Some(usize::MAX));
+        assert_eq!(dtype_overflow.checked_byte_size(), None);
+        assert_eq!(dtype_overflow.byte_size(), usize::MAX);
+    }
 }
 
 /// Loads weights from safetensors files using mmap.
@@ -689,6 +726,6 @@ pub(crate) fn parse_expert_index(name: &str) -> Option<usize> {
 
 pub mod deepseek_v41_pack;
 pub mod gguf;
-mod loader;
+pub(crate) mod loader;
 pub mod mlx_int8;
 pub(crate) use loader::check_oom_guard;

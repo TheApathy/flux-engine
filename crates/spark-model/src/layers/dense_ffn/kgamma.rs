@@ -764,13 +764,16 @@ impl DenseFfnLayer {
             anyhow::Result::<()>::Ok(())
         })?;
         crate::kprof!(ctx.gpu, stream, "ffn_silu_mul_w4a4_sk3_kgamma", {
+            let act_elems = n.checked_mul(inter).ok_or_else(|| {
+                anyhow::anyhow!("dense_ffn kgamma activation element overflow ({n} * {inter})")
+            })?;
             ops::silu_mul(
                 ctx.gpu,
                 self.act_mul,
                 gate_out,
                 up_out,
                 gate_out,
-                n * inter,
+                act_elems,
                 stream,
             )?;
             anyhow::Result::<()>::Ok(())
@@ -911,13 +914,18 @@ impl DenseFfnLayer {
                 anyhow::Result::<()>::Ok(())
             })?;
             crate::kprof!(ctx.gpu, stream, "ffn_silu_mul_w3_kgamma", {
+                let act_elems = n.checked_mul(inter).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "dense_ffn w3 kgamma activation element overflow ({n} * {inter})"
+                    )
+                })?;
                 ops::silu_mul(
                     ctx.gpu,
                     self.act_mul,
                     gate_out,
                     up_out,
                     gate_out,
-                    n * inter,
+                    act_elems,
                     stream,
                 )?;
                 anyhow::Result::<()>::Ok(())
@@ -1390,13 +1398,16 @@ impl DenseFfnLayer {
 
             // activation(gate) * up for n tokens
             crate::kprof!(ctx.gpu, stream, "ffn_silu_mul_kgamma", {
+                let act_elems = n.checked_mul(inter).ok_or_else(|| {
+                    anyhow::anyhow!("dense_ffn kgamma activation element overflow ({n} * {inter})")
+                })?;
                 ops::silu_mul(
                     ctx.gpu,
                     self.act_mul,
                     gate_out,
                     up_out,
                     gate_out,
-                    n * inter,
+                    act_elems,
                     stream,
                 )?;
                 anyhow::Result::<()>::Ok(())

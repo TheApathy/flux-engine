@@ -951,6 +951,7 @@ impl Qwen3AttentionLayer {
                     return Ok(());
                 }
 
+                let sliding = self.sliding_window.unwrap_or(0);
                 if num_splits > 1 && head_dim <= 256 {
                     let splitk_k = self
                         .paged_decode_splitk_k
@@ -981,6 +982,7 @@ impl Qwen3AttentionLayer {
                         kv_indirection,
                         kv_indir_base_ptr,
                         kv_indir_stride,
+                        sliding,
                         stream,
                     )?;
                     ops::paged_decode_attn_reduce_nvfp4(
@@ -1018,6 +1020,7 @@ impl Qwen3AttentionLayer {
                         kv_indirection,
                         kv_indir_base_ptr,
                         kv_indir_stride,
+                        sliding,
                         stream,
                     )
                 }
@@ -1033,6 +1036,7 @@ impl Qwen3AttentionLayer {
                     KvCacheDtype::Turbo3 => kv_cache.turbo3_data_bytes() as u64,
                     _ => kv_cache.turbo4_data_bytes() as u64,
                 };
+                let sliding = self.sliding_window.unwrap_or(0);
                 ops::paged_decode_attn_nvfp4(
                     gpu,
                     kernel,
@@ -1055,6 +1059,7 @@ impl Qwen3AttentionLayer {
                     kv_indirection,
                     kv_indir_base_ptr,
                     kv_indir_stride,
+                    sliding,
                     stream,
                 )
             }
@@ -1065,6 +1070,7 @@ impl Qwen3AttentionLayer {
                 } else {
                     self.paged_decode_k
                 };
+                let sliding = self.sliding_window.unwrap_or(0);
                 ops::paged_decode_attn_turbo2(
                     gpu,
                     kernel,
@@ -1087,6 +1093,7 @@ impl Qwen3AttentionLayer {
                     kv_indirection,
                     kv_indir_base_ptr,
                     kv_indir_stride,
+                    sliding,
                     stream,
                 )
             }
@@ -1097,6 +1104,7 @@ impl Qwen3AttentionLayer {
                 } else {
                     self.paged_decode_k
                 };
+                let sliding = self.sliding_window.unwrap_or(0);
                 ops::paged_decode_attn_nvfp4(
                     gpu,
                     kernel,
@@ -1119,6 +1127,7 @@ impl Qwen3AttentionLayer {
                     kv_indirection,
                     kv_indir_base_ptr,
                     kv_indir_stride,
+                    sliding,
                     stream,
                 )
             }
@@ -1528,6 +1537,7 @@ impl Qwen3AttentionLayer {
             _ => {
                 // FP8 paged decode
                 let num_splits = compute_num_splits(num_q_heads, num_seqs, max_seq_len_host);
+                let sliding = self.sliding_window.unwrap_or(0);
 
                 let (k_scale, v_scale) = self.effective_fp8_scales();
 
@@ -1562,6 +1572,7 @@ impl Qwen3AttentionLayer {
                         kv_indirection,
                         kv_indir_base_ptr,
                         kv_indir_stride,
+                        sliding,
                         stream,
                     )?;
                     ops::paged_decode_attn_reduce_fp8(
@@ -1583,7 +1594,7 @@ impl Qwen3AttentionLayer {
                     } else {
                         self.paged_decode_k
                     };
-                    ops::paged_decode_attn_fp8(
+                    ops::paged_decode_attn_fp8_windowed(
                         gpu,
                         fp8_kernel,
                         q,
@@ -1610,6 +1621,7 @@ impl Qwen3AttentionLayer {
                         spark_runtime::gpu::DevicePtr::NULL,
                         spark_runtime::gpu::DevicePtr::NULL,
                         0,
+                        sliding,
                         stream,
                     )
                 }
@@ -1966,11 +1978,11 @@ mod dynamic_sm_tests {
                 if func.0 == HANDLE_TURBO2 {
                     assert_eq!(
                         params.len(),
-                        18,
-                        "paged_decode_attn_turbo2 ABI takes 18 args"
+                        19,
+                        "paged_decode_attn_turbo2 ABI takes 19 args (incl. sliding_window)"
                     );
                     assert_eq!(block, [256, 1, 1]);
-                    // SAFETY: `KernelLaunch` populates `params[0..18]` with pointers to valid
+                    // SAFETY: `KernelLaunch` populates `params[0..19]` with pointers to valid
                     // stack-allocated values matching `ops::paged_decode_attn_turbo2`.
                     let (
                         q_ptr,
@@ -1988,6 +2000,7 @@ mod dynamic_sm_tests {
                         q_stride,
                         block_stride_bytes,
                         data_section_bytes,
+                        sliding_window,
                     ) = unsafe {
                         (
                             DevicePtr(*(params[0] as *const u64)),
@@ -2005,8 +2018,10 @@ mod dynamic_sm_tests {
                             *(params[12] as *const u32) as usize,
                             *(params[13] as *const u64) as usize,
                             *(params[14] as *const u64) as usize,
+                            *(params[18] as *const u32),
                         )
                     };
+                    assert_eq!(sliding_window, 0);
                     let num_seqs = grid[1] as usize;
                     assert_eq!(grid[0] as usize, num_q_heads);
 

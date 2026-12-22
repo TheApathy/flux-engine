@@ -104,34 +104,36 @@ pub fn solve_continuous_water_filling(
     }
 
     let target_clamped = target_avg_bpw.clamp(b_min, b_max);
-    // For b_i = clip(0.5 * log2(λ_i / μ), b_min, b_max):
-    // When μ <= λ_min * 2^{-2 b_max}, all b_i = b_max.
-    // When μ >= λ_max * 2^{-2 b_min}, all b_i = b_min.
-    let mut lo = (lam_min * 2.0_f64.powf(-2.0 * b_max)) * 0.5;
-    let mut hi = (lam_max * 2.0_f64.powf(-2.0 * b_min)) * 2.0;
+    // Bisect in log2(μ) space so b_i(log2_μ) = clip(0.5 * (log2(λ_i) - log2_μ), b_min, b_max).
+    // When log2_μ <= log2(λ_min) - 2*b_max, all b_i = b_max.
+    // When log2_μ >= log2(λ_max) - 2*b_min, all b_i = b_min.
+    let log2_lams: Vec<f64> = units.iter().map(|u| u.sensitivity.log2()).collect();
+    let mut lo = lam_min.log2() - 2.0 * b_max - 1.0;
+    let mut hi = lam_max.log2() - 2.0 * b_min + 1.0;
 
-    let avg_bits = |mu: f64| -> f64 {
+    let avg_bits = |log2_mu: f64| -> f64 {
         let mut sum = 0.0_f64;
-        for u in units {
-            let b = (0.5 * (u.sensitivity / mu).log2()).clamp(b_min, b_max);
+        for (u, &log2_lam) in units.iter().zip(log2_lams.iter()) {
+            let b = (0.5 * (log2_lam - log2_mu)).clamp(b_min, b_max);
             sum += (u.num_weights as f64) * b;
         }
         sum / total_w
     };
 
     for _ in 0..100 {
-        let mid = 0.5 * (lo + hi);
+        let mid = 0.5 * lo + 0.5 * hi;
         if avg_bits(mid) > target_clamped {
             lo = mid;
         } else {
             hi = mid;
         }
     }
-    let mu = 0.5 * (lo + hi);
+    let log2_mu = 0.5 * lo + 0.5 * hi;
+    let mu = log2_mu.exp2();
     let mut bits = Vec::with_capacity(units.len());
     let mut total_distortion = 0.0_f64;
-    for u in units {
-        let b = (0.5 * (u.sensitivity / mu).log2()).clamp(b_min, b_max);
+    for (u, &log2_lam) in units.iter().zip(log2_lams.iter()) {
+        let b = (0.5 * (log2_lam - log2_mu)).clamp(b_min, b_max);
         bits.push(b);
         total_distortion += (u.num_weights as f64) * u.sensitivity * 2.0_f64.powf(-2.0 * b);
     }
@@ -166,27 +168,35 @@ pub fn allocate_discrete_qtip_bits(
         return Err(WaterFillingError::InvalidInput("empty unit list"));
     }
     let mut min_bytes = 0u64;
-    let mut max_bytes = 0u64;
-    let mut total_w = 0u64;
+    let mut min_bytes_overflow = false;
+    let mut min_bytes_f64 = 0.0_f64;
+    let mut max_bytes_f64 = 0.0_f64;
+    let mut total_w_f64 = 0.0_f64;
     for u in units {
         if u.num_weights == 0 || !u.sensitivity.is_finite() || u.sensitivity <= 0.0 {
             return Err(WaterFillingError::InvalidInput(
                 "unit weights and sensitivities must be finite and > 0",
             ));
         }
-        min_bytes = min_bytes.saturating_add(qtip_packed_bytes(u.num_weights, 4));
-        max_bytes = max_bytes.saturating_add(qtip_packed_bytes(u.num_weights, 10));
-        total_w = total_w.saturating_add(u.num_weights);
+        let b_min_u = qtip_packed_bytes(u.num_weights, 4);
+        let b_max_u = qtip_packed_bytes(u.num_weights, 10);
+        match min_bytes.checked_add(b_min_u) {
+            Some(next) => min_bytes = next,
+            None => min_bytes_overflow = true,
+        }
+        min_bytes_f64 += b_min_u as f64;
+        max_bytes_f64 += b_max_u as f64;
+        total_w_f64 += u.num_weights as f64;
     }
-    if target_bytes < min_bytes {
+    if min_bytes_overflow || target_bytes < min_bytes {
         return Err(WaterFillingError::InfeasibleBudget {
             target: target_bytes as f64,
-            min: min_bytes as f64,
-            max: max_bytes as f64,
+            min: min_bytes_f64,
+            max: max_bytes_f64,
         });
     }
 
-    let target_avg_bpw = ((target_bytes as f64) * 8.0 / (total_w as f64)).clamp(2.0, 5.0);
+    let target_avg_bpw = ((target_bytes as f64) * 8.0 / total_w_f64).clamp(2.0, 5.0);
     let cont = solve_continuous_water_filling(units, target_avg_bpw, 2.0, 5.0)?;
 
     // Map each continuous b_i to the largest allowed bits_x2 index <= 2 * b_i.
@@ -205,41 +215,55 @@ pub fn allocate_discrete_qtip_bits(
         })
         .collect();
 
-    let mut used_bytes: u64 = units
-        .iter()
-        .zip(idx.iter())
-        .map(|(u, &k)| qtip_packed_bytes(u.num_weights, QTIP_ALLOWED_BITS_X2[k]))
-        .sum();
+    let mut used_bytes_u128: u128 =
+        units
+            .iter()
+            .zip(idx.iter())
+            .try_fold(0u128, |acc, (u, &k)| {
+                acc.checked_add(u128::from(qtip_packed_bytes(
+                    u.num_weights,
+                    QTIP_ALLOWED_BITS_X2[k],
+                )))
+                .ok_or(WaterFillingError::InvalidInput("byte count overflow"))
+            })?;
 
     // If rounding overshot target_bytes, greedily downgrade smallest marginal distortion increase.
-    while used_bytes > target_bytes {
-        let mut best: Option<(usize, f64, u64)> = None;
+    // Search downward for the largest `prev_k < cur_k` with strictly smaller packed byte count so
+    // adjacent rates that round to identical byte sizes cannot stall above `target_bytes`.
+    while used_bytes_u128 > u128::from(target_bytes) {
+        let mut best: Option<(usize, usize, f64, u64)> = None;
         for (i, u) in units.iter().enumerate() {
             let cur_k = idx[i];
             if cur_k == 0 {
                 continue;
             }
             let cur_bx2 = QTIP_ALLOWED_BITS_X2[cur_k];
-            let prev_bx2 = QTIP_ALLOWED_BITS_X2[cur_k - 1];
-            let saved = qtip_packed_bytes(u.num_weights, cur_bx2)
-                - qtip_packed_bytes(u.num_weights, prev_bx2);
-            if saved == 0 {
+            let cur_bytes = qtip_packed_bytes(u.num_weights, cur_bx2);
+            let Some((prev_k, prev_bytes)) = (0..cur_k).rev().find_map(|pk| {
+                let pb = qtip_packed_bytes(u.num_weights, QTIP_ALLOWED_BITS_X2[pk]);
+                (pb < cur_bytes).then_some((pk, pb))
+            }) else {
                 continue;
-            }
-            let d_cur = (u.num_weights as f64) * u.sensitivity * 2.0_f64.powf(-f64::from(cur_bx2));
-            let d_prev =
-                (u.num_weights as f64) * u.sensitivity * 2.0_f64.powf(-f64::from(prev_bx2));
-            let penalty = (d_prev - d_cur) / (saved as f64);
-            if best.is_none_or(|(_, bp, _)| penalty < bp) {
-                best = Some((i, penalty, saved));
+            };
+            let saved = cur_bytes - prev_bytes;
+            let prev_bx2 = QTIP_ALLOWED_BITS_X2[prev_k];
+            let d_delta = (u.num_weights as f64)
+                * u.sensitivity
+                * (2.0_f64.powf(-f64::from(prev_bx2)) - 2.0_f64.powf(-f64::from(cur_bx2)));
+            let penalty = d_delta / (saved as f64);
+            if best.is_none_or(|(_, _, bp, _)| penalty < bp) {
+                best = Some((i, prev_k, penalty, saved));
             }
         }
-        let Some((i, _, saved)) = best else {
+        let Some((i, prev_k, _, saved)) = best else {
             break;
         };
-        idx[i] -= 1;
-        used_bytes -= saved;
+        idx[i] = prev_k;
+        used_bytes_u128 -= u128::from(saved);
     }
+
+    let mut used_bytes = u64::try_from(used_bytes_u128)
+        .map_err(|_| WaterFillingError::InvalidInput("allocated bytes exceed u64::MAX"))?;
 
     // Greedily upgrade steepest marginal distortion reduction that fits within target_bytes.
     loop {
@@ -253,26 +277,29 @@ pub fn allocate_discrete_qtip_bits(
             let next_bx2 = QTIP_ALLOWED_BITS_X2[cur_k + 1];
             let cost = qtip_packed_bytes(u.num_weights, next_bx2)
                 - qtip_packed_bytes(u.num_weights, cur_bx2);
-            if used_bytes.saturating_add(cost) > target_bytes {
+            let Some(next_used) = used_bytes.checked_add(cost) else {
+                continue;
+            };
+            if next_used > target_bytes {
                 continue;
             }
-            let d_cur = (u.num_weights as f64) * u.sensitivity * 2.0_f64.powf(-f64::from(cur_bx2));
-            let d_next =
-                (u.num_weights as f64) * u.sensitivity * 2.0_f64.powf(-f64::from(next_bx2));
+            let d_gain = (u.num_weights as f64)
+                * u.sensitivity
+                * (2.0_f64.powf(-f64::from(cur_bx2)) - 2.0_f64.powf(-f64::from(next_bx2)));
             let slope = if cost == 0 {
                 f64::INFINITY
             } else {
-                (d_cur - d_next) / (cost as f64)
+                d_gain / (cost as f64)
             };
             if best.is_none_or(|(_, bs, _)| slope > bs) {
-                best = Some((i, slope, cost));
+                best = Some((i, slope, next_used));
             }
         }
-        let Some((i, _, cost)) = best else {
+        let Some((i, _, next_used)) = best else {
             break;
         };
         idx[i] += 1;
-        used_bytes += cost;
+        used_bytes = next_used;
     }
 
     let expert_bits_x2: Vec<u8> = idx.iter().map(|&k| QTIP_ALLOWED_BITS_X2[k]).collect();
@@ -281,7 +308,9 @@ pub fn allocate_discrete_qtip_bits(
     expert_offsets.push(0);
     let mut total_distortion = 0.0_f64;
     for (u, &bx2) in units.iter().zip(expert_bits_x2.iter()) {
-        off = off.saturating_add(qtip_packed_bytes(u.num_weights, bx2));
+        off = off
+            .checked_add(qtip_packed_bytes(u.num_weights, bx2))
+            .ok_or(WaterFillingError::InvalidInput("expert offset overflow"))?;
         expert_offsets.push(off);
         total_distortion += (u.num_weights as f64) * u.sensitivity * 2.0_f64.powf(-f64::from(bx2));
     }
@@ -365,5 +394,78 @@ mod tests {
             .map(|u| (u.num_weights as f64) * u.sensitivity * 2.0_f64.powf(-6.0))
             .sum();
         assert!(plan.total_distortion < uniform_dist);
+    }
+
+    #[test]
+    fn discrete_allocation_never_stalls_above_target_or_overflows() {
+        // Adjacent rates with identical packed byte counts (w = 3) must downgrade across plateaus.
+        let units = vec![
+            WaterFillingUnit {
+                num_weights: 3,
+                sensitivity: 10_000.0,
+            },
+            WaterFillingUnit {
+                num_weights: 3,
+                sensitivity: 1.0,
+            },
+            WaterFillingUnit {
+                num_weights: 3,
+                sensitivity: 1.0,
+            },
+            WaterFillingUnit {
+                num_weights: 3,
+                sensitivity: 1.0,
+            },
+        ];
+        let plan = allocate_discrete_qtip_bits(&units, 4).expect("feasible target=4");
+        assert!(plan.total_bytes <= 4, "total_bytes={}", plan.total_bytes);
+        assert_eq!(*plan.expert_offsets.last().unwrap(), plan.total_bytes);
+
+        // Overflowing min_bytes (> u64::MAX) must return InfeasibleBudget, not panic or wrap.
+        let huge_units: Vec<_> = (0..20)
+            .map(|_| WaterFillingUnit {
+                num_weights: u64::MAX / 4,
+                sensitivity: 100.0,
+            })
+            .collect();
+        assert!(matches!(
+            allocate_discrete_qtip_bits(&huge_units, u64::MAX),
+            Err(WaterFillingError::InfeasibleBudget { .. })
+        ));
+    }
+
+    #[test]
+    fn continuous_water_filling_handles_extreme_dynamic_range() {
+        let units = vec![
+            WaterFillingUnit {
+                num_weights: 100,
+                sensitivity: 1e308,
+            },
+            WaterFillingUnit {
+                num_weights: 100,
+                sensitivity: 1.0,
+            },
+        ];
+        let plan = solve_continuous_water_filling(&units, 3.5, 0.0, 5.0).expect("extreme lam_max");
+        let avg = plan.bits.iter().sum::<f64>() / 2.0;
+        assert!(
+            plan.mu.is_finite() && (avg - 3.5).abs() < 1e-6,
+            "plan={plan:?}"
+        );
+
+        let units2 = vec![
+            WaterFillingUnit {
+                num_weights: 100,
+                sensitivity: 1e20,
+            },
+            WaterFillingUnit {
+                num_weights: 100,
+                sensitivity: 1e-20,
+            },
+        ];
+        let plan2 =
+            solve_continuous_water_filling(&units2, 4.9, 2.0, 5.0).expect("1e40 dynamic range");
+        let avg2 = plan2.bits.iter().sum::<f64>() / 2.0;
+        assert!((avg2 - 4.9).abs() < 1e-6, "plan2={plan2:?}");
     }
 }

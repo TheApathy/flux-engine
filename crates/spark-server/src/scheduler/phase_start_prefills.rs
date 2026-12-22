@@ -129,12 +129,20 @@ fn select_short_batch_prefix(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShortBatchNvmeAbort {
+    None,
+    AlreadyFreed,
+    Quarantine,
+}
+
 struct ClaimedShortBatchItem {
     prep: PreparedPrefillRequest,
     seq: SequenceState,
     reset_proof: Option<super::continuation::ResetProofPayload>,
     first_start: usize,
     first_len: usize,
+    nvme_abort: ShortBatchNvmeAbort,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -536,6 +544,7 @@ fn run_qwen4_short_prefill_bursts(
                 reset_proof,
                 first_start: 0,
                 first_len: total,
+                nvme_abort: ShortBatchNvmeAbort::None,
             });
         }
 
@@ -561,11 +570,47 @@ fn run_qwen4_short_prefill_bursts(
                 let total = item.prep.prompt_tokens.len();
                 let mut first_start =
                     model.resume_conversation(&mut item.seq, &item.prep.prompt_tokens)?;
+                let slot_before_nvme = item.seq.slot_idx;
+                let mut nvme_was_reset = false;
                 if first_start == 0 {
-                    first_start = super::nvme_prefix_cache::try_restore_before_prefill(
+                    match super::nvme_prefix_cache::try_restore_before_prefill(
                         model,
                         &mut item.seq,
                         &item.prep.prompt_tokens,
+                        prefill_stream,
+                    ) {
+                        Ok(super::nvme_prefix_cache::NvmeRestoreOutcome::Unchanged(restored)) => {
+                            first_start = restored;
+                        }
+                        Ok(super::nvme_prefix_cache::NvmeRestoreOutcome::ResetAfterAbort) => {
+                            first_start = 0;
+                            nvme_was_reset = true;
+                        }
+                        Err(err) => {
+                            item.nvme_abort = match err {
+                                super::nvme_prefix_cache::NvmeRestoreError::FreeFailed(_) => {
+                                    ShortBatchNvmeAbort::Quarantine
+                                }
+                                super::nvme_prefix_cache::NvmeRestoreError::AllocFailedAfterFree(
+                                    _,
+                                ) => ShortBatchNvmeAbort::AlreadyFreed,
+                            };
+                            return Err(err.into());
+                        }
+                    }
+                }
+                if nvme_was_reset || item.seq.slot_idx != slot_before_nvme {
+                    if let Some(proof) = item.reset_proof.as_mut() {
+                        *proof = super::continuation::ResetProofPayload::from_claimed_seq(
+                            &item.seq,
+                            item.prep.prefix_hash,
+                        );
+                    }
+                    super::qwen4_batch_route::record_request_admission(
+                        model,
+                        &item.seq,
+                        total,
+                        item.prep.max_tokens,
                     );
                 }
                 anyhow::ensure!(
@@ -614,18 +659,32 @@ fn run_qwen4_short_prefill_bursts(
             Err(e) => {
                 drain_before_prefill_cleanup(model, prefill_stream, "short-batch prefill failure");
                 let msg = format!("prefill_batch_chunk failed: {e:#}");
-                for item in &mut claimed {
+                for mut item in claimed {
                     send_error_to_sink(&mut item.prep.sink, &msg);
-                    if let Err(free_err) =
-                        super::continuation::ContinuationRecord::abort_prefill_sequence(
-                            model,
-                            &mut item.seq,
-                            &mut item.reset_proof,
-                        )
-                    {
-                        tracing::error!(
-                            "phase_start_prefills: free_sequence (after short-batch error): {free_err:#}"
-                        );
+                    match item.nvme_abort {
+                        ShortBatchNvmeAbort::Quarantine => {
+                            super::continuation::quarantine_unreclaimed_sequence(
+                                model,
+                                item.seq,
+                                msg.clone(),
+                            );
+                        }
+                        ShortBatchNvmeAbort::AlreadyFreed => {
+                            // Sequence slot was already released by NVMe rollback before alloc failed.
+                        }
+                        ShortBatchNvmeAbort::None => {
+                            if let Err(free_err) =
+                                super::continuation::ContinuationRecord::abort_prefill_sequence(
+                                    model,
+                                    &mut item.seq,
+                                    &mut item.reset_proof,
+                                )
+                            {
+                                tracing::error!(
+                                    "phase_start_prefills: free_sequence (after short-batch error): {free_err:#}"
+                                );
+                            }
+                        }
                     }
                     if let Err(bcast_err) = model.ep_broadcast_cmd(0xFFFFFFF1) {
                         tracing::error!(

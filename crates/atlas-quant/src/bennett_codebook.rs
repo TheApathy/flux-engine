@@ -88,10 +88,21 @@ impl BennettCodebook {
                 "no finite positive-weight samples",
             ));
         }
+        // Normalize weights by max_weight so histogram/Lloyd-Max accumulations cannot overflow.
+        let max_w = sorted.iter().fold(0.0_f64, |m, &(_, w)| m.max(w));
+        if max_w <= 0.0 || !max_w.is_finite() {
+            return Err(BennettError::InvalidInput(
+                "no finite positive-weight samples",
+            ));
+        }
+        for (_, w) in &mut sorted {
+            *w /= max_w;
+        }
         sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         let xmin = sorted[0].0;
         let xmax = sorted[sorted.len() - 1].0;
+        let x_scale = xmin.abs().max(xmax.abs()).max(1.0);
         // Bennett initialization: build empirical histogram (128 bins), raise density to 1/3 power,
         // and place initial centroids at equal quantiles of integral p(x)^{1/3} dx.
         const BINS: usize = 128;
@@ -146,14 +157,14 @@ impl BennettCodebook {
                         break;
                     }
                 }
-                sum_wx[c_idx] += w * x;
+                sum_wx[c_idx] += w * (x / x_scale);
                 sum_w[c_idx] += w;
             }
 
             let mut max_shift = 0.0_f64;
             for i in 0..k {
                 if sum_w[i] > 0.0 {
-                    let next_c = sum_wx[i] / sum_w[i];
+                    let next_c = (sum_wx[i] / sum_w[i]) * x_scale;
                     if next_c.is_finite() {
                         max_shift = max_shift.max((next_c - centroids[i]).abs());
                         centroids[i] = next_c;
@@ -318,6 +329,14 @@ mod tests {
         assert_eq!(
             unpack_fp16_lut_row(&slots, u8::MAX).len(),
             BENNETT_LUT_SLOTS
+        );
+
+        let cb_w = BennettCodebook::fit(&[0.0, 0.0, 1.0], Some(&[1e308, 1e308, 1.0]), 3, 10)
+            .expect("weight overflow normalized");
+        assert!(
+            cb_w.centroids.iter().all(|c| c.is_finite()),
+            "centroids={:?}",
+            cb_w.centroids
         );
     }
 }

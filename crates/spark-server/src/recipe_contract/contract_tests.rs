@@ -97,6 +97,24 @@ fn fp32_state_forbids_fp16_h() {
 }
 
 #[test]
+fn fp32_state_forbids_qwen4_gdn_h_fp16_and_fp8() {
+    let c = Catalog::parse(&format!(
+        "{CATALOG}ATLAS_QWEN4_GDN_H_FP16\tNUMERICS\nATLAS_QWEN4_GDN_H_FP8\tNUMERICS\n"
+    ))
+    .expect("catalog");
+    for gate in ["ATLAS_QWEN4_GDN_H_FP16", "ATLAS_QWEN4_GDN_H_FP8"] {
+        let text = RECIPE.replace(
+            "ATLAS_QWEN4_PREFILL_GDN_FI = \"2\"",
+            &format!("{gate} = \"1\""),
+        );
+        match contract::parse(&text, &c) {
+            Err(Refusal::Invalid(why)) => assert!(why.contains(gate), "{why}"),
+            other => panic!("expected Invalid for {gate}, got {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn operational_rule_needs_exactly_one_form() {
     let text = RECIPE.replace("{ min = 0, max = 100 }", "{ values = [\"1\"], max = 100 }");
     assert!(invalid(&text).contains("values or min/max"));
@@ -146,6 +164,10 @@ fn builtin_catalog_parses_and_classifies_known_gates() {
         Some(EnvClass::Numerics)
     );
     assert_eq!(c.class("ATLAS_MOE_T_LANES"), Some(EnvClass::Route));
+    assert_eq!(
+        c.class("ATLAS_FQ4_FORCE_RESIDENT_EXPERTS"),
+        Some(EnvClass::Route)
+    );
 }
 
 const DEFAULT: &str =

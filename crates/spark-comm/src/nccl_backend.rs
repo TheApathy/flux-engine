@@ -34,14 +34,47 @@
 
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::nccl::{self, NcclComm, NcclDataType, NcclResult, NcclUniqueId};
+
+static NEXT_NCCL_BACKEND_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Deferred P2P operation queued between `group_start()` and `group_end()` on the
+/// calling thread so `ncclGroupStart`..`ncclGroupEnd` executes atomically while
+/// holding `self.comm.lock()`.
+pub(super) enum PendingNcclP2pOp {
+    Send {
+        ptr: u64,
+        bytes: usize,
+        peer: i32,
+        stream: u64,
+    },
+    Recv {
+        ptr: u64,
+        bytes: usize,
+        peer: i32,
+        stream: u64,
+    },
+}
+
+pub(super) struct NcclThreadGroupState {
+    pub(super) depth: usize,
+    pub(super) ops: Vec<PendingNcclP2pOp>,
+}
+
+thread_local! {
+    /// Per-thread, per-`NcclBackend`-instance deferred group state.
+    pub(super) static NCCL_GROUP_STATE: RefCell<HashMap<u64, NcclThreadGroupState>> =
+        RefCell::new(HashMap::new());
+}
 
 // CUDA driver API for recv/barrier buffer allocation, async D2D copy, and kernel launch.
 // SAFETY: External symbol signatures match the 64-bit CUDA Driver API C ABI in `cuda.h`.
@@ -118,8 +151,278 @@ pub(super) const COLLECTIVE_TIMEOUT_SECS: u64 = 30;
 /// Bounded wait timeout for non-blocking `ncclCommInitRankConfig` completion.
 pub(super) const COMM_INIT_TIMEOUT_SECS: u64 = 60;
 
-/// Poll interval while waiting on `NcclResult::InProgress` during communicator init.
+/// Bounded wait timeout for `ncclCommFinalize` during healthy `Drop`.
+const COMM_FINALIZE_TIMEOUT_SECS: u64 = 10;
+
+/// Bounded wait timeout for rank 0's initial TCP bootstrap accept loop (matches
+/// `receive_id`'s 10-minute large-model loading window).
+const BOOTSTRAP_ACCEPT_TIMEOUT_SECS: u64 = 600;
+
+/// Bounded wait timeout for rank 0's reconnect TCP accept loop so `self.comm.lock()`
+/// is never held indefinitely if a peer crashes during reconnect.
+const RECONNECT_ACCEPT_TIMEOUT_SECS: u64 = 60;
+
+/// Poll interval while waiting on `NcclResult::InProgress` during communicator init or ops.
 const COMM_INIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Poll interval for non-blocking TCP bootstrap accept loops.
+const ACCEPT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Bootstrap wire protocol framing for agreeing topology and feature flags across all ranks.
+const BOOTSTRAP_WORKER_MAGIC: [u8; 4] = *b"ANW1";
+const BOOTSTRAP_REPLY_MAGIC: [u8; 4] = *b"ANR1";
+const BOOTSTRAP_FLAG_FP8_WIRE: u8 = 1 << 0;
+const BOOTSTRAP_FLAG_FP8_P2P: u8 = 1 << 1;
+const BOOTSTRAP_FLAG_FORCE_P2P: u8 = 1 << 2;
+const BOOTSTRAP_FLAG_EXPLICIT_MULTI_HOST: u8 = 1 << 3;
+
+/// Compute the TCP port used for reconnect bootstrap from `master_port`.
+///
+/// Maps `u16::MAX` (`65535`) to `1024` rather than wrapping to `0` (ephemeral OS port).
+#[must_use]
+pub(crate) const fn next_reconnect_port(master_port: u16) -> u16 {
+    if master_port == u16::MAX {
+        1024
+    } else {
+        master_port + 1
+    }
+}
+
+/// Validate `(rank, world_size)` bounds before any subtraction or `i32` FFI cast.
+pub(crate) fn validate_rank_and_world_size(rank: usize, world_size: usize) -> Result<(i32, i32)> {
+    anyhow::ensure!(
+        world_size >= 1,
+        "NcclBackend: world_size must be >= 1 (got {world_size})"
+    );
+    let nranks = i32::try_from(world_size)
+        .map_err(|_| anyhow::anyhow!("NcclBackend: world_size {world_size} exceeds i32::MAX"))?;
+    anyhow::ensure!(
+        rank < world_size,
+        "NcclBackend: invalid rank {rank} for world_size {world_size}"
+    );
+    let rank_i32 = i32::try_from(rank)
+        .map_err(|_| anyhow::anyhow!("NcclBackend: rank {rank} exceeds i32::MAX"))?;
+    Ok((rank_i32, nranks))
+}
+
+/// Per-rank local capabilities gathered from environment and `master_addr` prior to bootstrap.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct LocalBootstrapCaps {
+    pub(crate) locality: HostLocality,
+    pub(crate) override_mode: LocalityOverride,
+    pub(crate) p2p_override: P2pAllReduceOverride,
+    pub(crate) fp8_wire_enabled: bool,
+    pub(crate) fp8_p2p_mode: Fp8P2pWireMode,
+}
+
+impl LocalBootstrapCaps {
+    #[must_use]
+    pub(crate) const fn to_worker_flags(self) -> u8 {
+        let mut flags = 0u8;
+        if self.fp8_wire_enabled {
+            flags |= BOOTSTRAP_FLAG_FP8_WIRE;
+        }
+        if matches!(self.fp8_p2p_mode, Fp8P2pWireMode::Enabled) {
+            flags |= BOOTSTRAP_FLAG_FP8_P2P;
+        }
+        if matches!(self.p2p_override, P2pAllReduceOverride::ForceP2p) {
+            flags |= BOOTSTRAP_FLAG_FORCE_P2P;
+        }
+        if matches!(
+            self.override_mode,
+            LocalityOverride::Explicit(HostLocality::MultiHost)
+        ) {
+            flags |= BOOTSTRAP_FLAG_EXPLICIT_MULTI_HOST;
+        }
+        flags
+    }
+}
+
+/// Cluster-wide agreed transport and feature flags broadcast by rank 0 during TCP bootstrap
+/// so every rank deterministically executes the exact same NCCL collective path.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) struct AgreedBootstrapConfig {
+    pub(crate) locality: HostLocality,
+    pub(crate) p2p_override: P2pAllReduceOverride,
+    pub(crate) fp8_wire_enabled: bool,
+    pub(crate) fp8_p2p_mode: Fp8P2pWireMode,
+}
+
+impl AgreedBootstrapConfig {
+    #[must_use]
+    pub(crate) fn agree(
+        rank0_refined_locality: HostLocality,
+        rank0_caps: LocalBootstrapCaps,
+        worker_flags: &[u8],
+    ) -> Self {
+        let any_worker_explicit_multi = worker_flags
+            .iter()
+            .any(|&f| (f & BOOTSTRAP_FLAG_EXPLICIT_MULTI_HOST) != 0);
+        let locality = match rank0_caps.override_mode {
+            LocalityOverride::Explicit(explicit) => explicit,
+            LocalityOverride::Auto => {
+                if any_worker_explicit_multi {
+                    HostLocality::MultiHost
+                } else {
+                    rank0_refined_locality
+                }
+            }
+        };
+        let fp8_wire_enabled = rank0_caps.fp8_wire_enabled
+            && worker_flags
+                .iter()
+                .all(|&f| (f & BOOTSTRAP_FLAG_FP8_WIRE) != 0);
+        let fp8_p2p_all = matches!(rank0_caps.fp8_p2p_mode, Fp8P2pWireMode::Enabled)
+            && worker_flags
+                .iter()
+                .all(|&f| (f & BOOTSTRAP_FLAG_FP8_P2P) != 0);
+        let force_p2p_all = matches!(rank0_caps.p2p_override, P2pAllReduceOverride::ForceP2p)
+            && worker_flags
+                .iter()
+                .all(|&f| (f & BOOTSTRAP_FLAG_FORCE_P2P) != 0);
+        Self {
+            locality,
+            p2p_override: if force_p2p_all {
+                P2pAllReduceOverride::ForceP2p
+            } else {
+                P2pAllReduceOverride::Auto
+            },
+            fp8_wire_enabled,
+            fp8_p2p_mode: if fp8_p2p_all {
+                Fp8P2pWireMode::Enabled
+            } else {
+                Fp8P2pWireMode::Auto
+            },
+        }
+    }
+
+    #[must_use]
+    const fn to_wire_bytes(self) -> [u8; 2] {
+        let loc_byte = match self.locality {
+            HostLocality::SingleHost => 0u8,
+            HostLocality::MultiHost => 1u8,
+        };
+        let mut flags = 0u8;
+        if self.fp8_wire_enabled {
+            flags |= BOOTSTRAP_FLAG_FP8_WIRE;
+        }
+        if matches!(self.fp8_p2p_mode, Fp8P2pWireMode::Enabled) {
+            flags |= BOOTSTRAP_FLAG_FP8_P2P;
+        }
+        if matches!(self.p2p_override, P2pAllReduceOverride::ForceP2p) {
+            flags |= BOOTSTRAP_FLAG_FORCE_P2P;
+        }
+        [loc_byte, flags]
+    }
+
+    fn from_wire_bytes(loc_byte: u8, flags: u8) -> Result<Self> {
+        let locality = match loc_byte {
+            0 => HostLocality::SingleHost,
+            1 => HostLocality::MultiHost,
+            other => anyhow::bail!("invalid NCCL bootstrap locality byte: {other}"),
+        };
+        Ok(Self {
+            locality,
+            p2p_override: if (flags & BOOTSTRAP_FLAG_FORCE_P2P) != 0 {
+                P2pAllReduceOverride::ForceP2p
+            } else {
+                P2pAllReduceOverride::Auto
+            },
+            fp8_wire_enabled: (flags & BOOTSTRAP_FLAG_FP8_WIRE) != 0,
+            fp8_p2p_mode: if (flags & BOOTSTRAP_FLAG_FP8_P2P) != 0 {
+                Fp8P2pWireMode::Enabled
+            } else {
+                Fp8P2pWireMode::Auto
+            },
+        })
+    }
+}
+
+/// Non-blocking timed `TcpListener::accept` retrying `EINTR` until `deadline`.
+fn accept_with_timeout(
+    listener: &TcpListener,
+    deadline: Instant,
+    context: &str,
+) -> Result<(TcpStream, SocketAddr)> {
+    loop {
+        match listener.accept() {
+            Ok((stream, addr)) => {
+                stream
+                    .set_nonblocking(false)
+                    .with_context(|| format!("{context}: failed to clear nonblocking on {addr}"))?;
+                return Ok((stream, addr));
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let now = Instant::now();
+                if now >= deadline {
+                    anyhow::bail!("{context}: timed out waiting for TCP peer connection");
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(ACCEPT_POLL_INTERVAL.min(remaining));
+            }
+            Err(e) => return Err(e).with_context(|| format!("{context}: accept failed")),
+        }
+    }
+}
+
+/// Connect to `target` trying every resolved `SocketAddr` (IPv4 + IPv6) with bounded retries.
+fn connect_tcp_with_retry(
+    target: &str,
+    timeout: Duration,
+    attempt_timeout: Duration,
+    retry_interval: Duration,
+    context: &str,
+) -> Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    let mut attempt = 0u32;
+    loop {
+        let mut last_err: Option<std::io::Error> = None;
+        match target.to_socket_addrs() {
+            Ok(addrs) => {
+                let addr_list: Vec<SocketAddr> = addrs.collect();
+                if addr_list.is_empty() {
+                    last_err = Some(std::io::Error::new(
+                        ErrorKind::AddrNotAvailable,
+                        format!("no addresses resolved for {target}"),
+                    ));
+                } else {
+                    for sa in addr_list {
+                        let remaining = deadline.saturating_duration_since(Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match TcpStream::connect_timeout(&sa, remaining.min(attempt_timeout)) {
+                            Ok(s) => return Ok(s),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+                }
+            }
+            Err(e) => last_err = Some(e),
+        }
+        attempt = attempt.saturating_add(1);
+        let now = Instant::now();
+        if now >= deadline {
+            let reason = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "deadline expired".to_owned());
+            anyhow::bail!(
+                "{context}: failed to connect to {target} after {}s ({attempt} attempts): {reason}",
+                timeout.as_secs()
+            );
+        }
+        if (attempt <= 30 || attempt.is_multiple_of(30))
+            && let Some(ref e) = last_err
+        {
+            tracing::info!(
+                "{context}: connect attempt {attempt} to {target} failed ({e}), retrying..."
+            );
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(retry_interval.min(remaining));
+    }
+}
 
 /// Default ConnectX-7 RoCE NCCL tuning variables applied only when unset by the user.
 pub(crate) const CX7_ROCE_DEFAULT_ENVS: [(&str, &str); 3] = [
@@ -305,6 +608,7 @@ trait Fp8P2pTransport {
 }
 
 struct NcclFp8P2pTransport<'a> {
+    backend: &'a NcclBackend,
     comm: &'a OwnedNcclComm,
 }
 
@@ -316,37 +620,53 @@ impl Fp8P2pTransport for NcclFp8P2pTransport<'_> {
 
     fn group_end(&mut self) -> Result<()> {
         // SAFETY: Balances the `ncclGroupStart` opened by `execute_fp8_p2p_4rank_exchange`.
-        nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd")
+        let res = unsafe { nccl::ncclGroupEnd() };
+        self.backend
+            .finish_nccl_op(self.comm, res, "ncclGroupEnd (fp8_wire_p2p4)")
     }
 
     fn send(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+        let peer_i32 = comm_impl::validate_peer_rank(
+            peer,
+            self.backend.rank,
+            self.backend.world_size,
+            "ncclSend (fp8_wire_p2p4)",
+        )?;
         // SAFETY: `self.comm` is locked, `ptr` spans `bytes` readable device bytes, and `stream` is live.
         let res = unsafe {
             nccl::ncclSend(
                 ptr as *const c_void,
                 bytes,
                 NcclDataType::Uint8,
-                peer as i32,
+                peer_i32,
                 self.comm.as_raw(),
                 stream,
             )
         };
-        nccl::check_nccl(res, "ncclSend (fp8_wire_p2p4)")
+        let _ = nccl::check_nccl_nonblocking(res, "ncclSend (fp8_wire_p2p4)")?;
+        Ok(())
     }
 
     fn recv(&mut self, ptr: u64, bytes: usize, peer: usize, stream: u64) -> Result<()> {
+        let peer_i32 = comm_impl::validate_peer_rank(
+            peer,
+            self.backend.rank,
+            self.backend.world_size,
+            "ncclRecv (fp8_wire_p2p4)",
+        )?;
         // SAFETY: `self.comm` is locked, `ptr` spans `bytes` writable device bytes, and `stream` is live.
         let res = unsafe {
             nccl::ncclRecv(
                 ptr as *mut c_void,
                 bytes,
                 NcclDataType::Uint8,
-                peer as i32,
+                peer_i32,
                 self.comm.as_raw(),
                 stream,
             )
         };
-        nccl::check_nccl(res, "ncclRecv (fp8_wire_p2p4)")
+        let _ = nccl::check_nccl_nonblocking(res, "ncclRecv (fp8_wire_p2p4)")?;
+        Ok(())
     }
 }
 
@@ -648,6 +968,79 @@ fn log_cx7_roce_defaults_status(locality: HostLocality) {
     }
 }
 
+/// Classification of a `ncclCommGetAsyncError` probe on a non-blocking communicator.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(crate) enum AsyncErrorState {
+    /// Communicator is quiescent and healthy (`ncclSuccess`).
+    Ready,
+    /// Non-blocking operation is still progressing normally (`ncclInProgress`).
+    InProgress,
+    /// Fatal transport or API error.
+    Fault(NcclResult),
+}
+
+#[must_use]
+pub(crate) fn classify_async_error(query: NcclResult, async_err: NcclResult) -> AsyncErrorState {
+    if query != NcclResult::Success {
+        return AsyncErrorState::Fault(query);
+    }
+    match async_err {
+        NcclResult::Success => AsyncErrorState::Ready,
+        NcclResult::InProgress => AsyncErrorState::InProgress,
+        other => AsyncErrorState::Fault(other),
+    }
+}
+
+/// Bounded poll loop draining `NcclResult::InProgress` after a non-blocking NCCL
+/// collective, group, or registration call before dependent kernels enqueue.
+///
+/// Unlike `poll_comm_init_until_ready`, this does NOT destroy/abort the live
+/// communicator on error; instead it invokes `on_unhealthy` and returns `Err`
+/// so the caller can propagate the failure and trigger `attempt_reconnect()`.
+pub(crate) fn poll_comm_op_until_ready<FPoll, FUnhealthy>(
+    initial: NcclResult,
+    timeout: Duration,
+    poll_interval: Duration,
+    context: &str,
+    mut poll_async_error: FPoll,
+    mut on_unhealthy: FUnhealthy,
+) -> Result<()>
+where
+    FPoll: FnMut() -> AsyncErrorState,
+    FUnhealthy: FnMut(),
+{
+    match initial {
+        NcclResult::Success | NcclResult::InProgress => {}
+        other => {
+            on_unhealthy();
+            return nccl::check_nccl(other, context);
+        }
+    }
+
+    let deadline = Instant::now() + timeout;
+    loop {
+        match poll_async_error() {
+            AsyncErrorState::Ready => return Ok(()),
+            AsyncErrorState::InProgress => {
+                if Instant::now() >= deadline {
+                    on_unhealthy();
+                    anyhow::bail!(
+                        "NCCL timeout in {context}: non-blocking op remained InProgress after {}s",
+                        timeout.as_secs()
+                    );
+                }
+                if !poll_interval.is_zero() {
+                    std::thread::sleep(poll_interval);
+                }
+            }
+            AsyncErrorState::Fault(err_res) => {
+                on_unhealthy();
+                return nccl::check_nccl(err_res, context);
+            }
+        }
+    }
+}
+
 /// Bounded poll loop for non-blocking `ncclCommInitRankConfig` completion.
 ///
 /// Aborts the communicator if initialization reports an error or exceeds `timeout`.
@@ -726,6 +1119,31 @@ impl OwnedNcclComm {
         self.0
     }
 
+    /// Finalize (draining `InProgress` with bounded timeout) and destroy this
+    /// communicator cleanly, falling back to `ncclCommAbort` if finalize fails or times out.
+    fn finalize_and_destroy(self, timeout: Duration) -> NcclResult {
+        // SAFETY: `self` exclusively owns a live non-null `NcclComm`.
+        let fin = unsafe { nccl::ncclCommFinalize(self.0) };
+        let drained = poll_comm_op_until_ready(
+            fin,
+            timeout,
+            COMM_INIT_POLL_INTERVAL,
+            "ncclCommFinalize",
+            || {
+                let mut async_err = NcclResult::Success;
+                // SAFETY: `self.0` is live until `ncclCommDestroy`/`ncclCommAbort` below.
+                let q = unsafe { nccl::ncclCommGetAsyncError(self.0, &mut async_err) };
+                classify_async_error(q, async_err)
+            },
+            || {},
+        );
+        if drained.is_ok() {
+            self.destroy()
+        } else {
+            self.abort()
+        }
+    }
+
     /// Destroy this communicator via `ncclCommDestroy`, consuming ownership.
     fn destroy(self) -> NcclResult {
         // SAFETY: `self` exclusively owns a live non-null `NcclComm`; consuming
@@ -741,8 +1159,35 @@ impl OwnedNcclComm {
     }
 }
 
+/// Increment the reference count of a tracked NCCL registration handle.
+pub(super) fn insert_refcounted_handle(registry: &Mutex<HashMap<u64, usize>>, handle: u64) {
+    if handle != 0 {
+        let mut map = registry.lock();
+        *map.entry(handle).or_insert(0) += 1;
+    }
+}
+
+/// Validate and decrement a refcounted handle in `registry` before `ncclCommDeregister`.
+pub(super) fn take_refcounted_handle(
+    registry: &Mutex<HashMap<u64, usize>>,
+    handle: u64,
+    label: &str,
+) -> Result<()> {
+    anyhow::ensure!(handle != 0, "{label}: null handle");
+    let mut map = registry.lock();
+    let Some(count) = map.get_mut(&handle) else {
+        anyhow::bail!("{label}: handle {handle:#x} is not a live tracked registration");
+    };
+    if *count <= 1 {
+        map.remove(&handle);
+    } else {
+        *count -= 1;
+    }
+    Ok(())
+}
+
 /// Validate and remove a tracked handle/pointer from `registry` before passing
-/// it to FFI teardown (`ncclCommDeregister` / `ncclMemFree`).
+/// it to FFI teardown (`ncclMemFree`).
 pub(super) fn take_tracked_handle(
     registry: &Mutex<HashSet<u64>>,
     handle: u64,
@@ -762,9 +1207,14 @@ const BARRIER_BUF_BYTES: usize = std::mem::size_of::<i32>();
 
 /// NCCL communication backend for multi-GPU / multi-node EP.
 pub struct NcclBackend {
+    /// Unique per-instance ID keying thread-local deferred group state.
+    instance_id: u64,
     /// Protected for serialized NCCL access and abort-and-reconnect.
     /// Every NCCL FFI call holds this mutex guard for its entire duration.
     comm: Mutex<Option<OwnedNcclComm>>,
+    /// Dedicated mutex serializing `barrier()` scratch usage without holding `self.comm`
+    /// across blocking `sync_stream`.
+    barrier_lock: Mutex<()>,
     rank: usize,
     world_size: usize,
     /// Dedicated stream for NCCL collectives (separate from compute).
@@ -773,6 +1223,8 @@ pub struct NcclBackend {
     compute_done_event: u64,
     /// Event: signals "all_reduce done" on the comm stream.
     comm_done_event: u64,
+    /// Guards against overlapping `all_reduce_begin` calls overwriting `comm_done_event`.
+    split_ar_in_flight: AtomicBool,
     /// Legacy compute stream for synchronous barrier/broadcast.
     legacy_stream: u64,
     /// Persistent 4-byte zeroed device scratch word for blocking 1-element `barrier()`.
@@ -781,8 +1233,8 @@ pub struct NcclBackend {
     recv_buffer: u64,
     /// Internal `ncclCommRegister` handle for `recv_buffer` (deregistered on abort/Drop).
     recv_buffer_handle: Mutex<Option<u64>>,
-    /// Live handles returned by `register_buffer` (validated before `deregister_buffer` and cleaned up on Drop).
-    registered_handles: Mutex<HashSet<u64>>,
+    /// Refcounted live handles returned by `register_buffer` (validated before `deregister_buffer` and cleaned up on Drop).
+    registered_handles: Mutex<HashMap<u64, usize>>,
     /// Live device pointers returned by `symmetric_alloc` (validated before `symmetric_free` and cleaned up on Drop).
     symmetric_allocs: Mutex<HashSet<u64>>,
     /// Kernel handle for bf16_add_inplace (set via set_add_kernel).
@@ -837,6 +1289,41 @@ impl NcclBackend {
         })
     }
 
+    /// Fail fast if the communicator has been flagged unhealthy (requiring `attempt_reconnect`).
+    pub(super) fn ensure_healthy(&self, context: &str) -> Result<()> {
+        anyhow::ensure!(
+            !self.unhealthy.load(Ordering::Acquire),
+            "NCCL communicator is unhealthy in {context}; call attempt_reconnect() before issuing new collectives"
+        );
+        Ok(())
+    }
+
+    /// Drain `NcclResult::InProgress` on a non-blocking communicator and fail on any
+    /// synchronous or asynchronous NCCL error, marking `self.unhealthy = true`.
+    pub(super) fn finish_nccl_op(
+        &self,
+        comm: &OwnedNcclComm,
+        initial: NcclResult,
+        context: &str,
+    ) -> Result<()> {
+        poll_comm_op_until_ready(
+            initial,
+            Duration::from_secs(COLLECTIVE_TIMEOUT_SECS),
+            COMM_INIT_POLL_INTERVAL,
+            context,
+            || {
+                let mut async_err = NcclResult::Success;
+                // SAFETY: `comm` is borrowed under `self.comm.lock()` and `&mut async_err`
+                // is a valid aligned `NcclResult` out-pointer.
+                let q = unsafe { nccl::ncclCommGetAsyncError(comm.as_raw(), &mut async_err) };
+                classify_async_error(q, async_err)
+            },
+            || {
+                self.unhealthy.store(true, Ordering::Release);
+            },
+        )
+    }
+
     /// Initialize a communicator using `ncclCommInitRankConfig` with `NcclConfig::non_blocking()`
     /// and a bounded async-error poll loop.
     ///
@@ -848,6 +1335,7 @@ impl NcclBackend {
         rank: usize,
         context: &str,
     ) -> Result<OwnedNcclComm> {
+        let (rank_i32, nranks_i32) = validate_rank_and_world_size(rank, world_size)?;
         let mut comm: NcclComm = ptr::null_mut();
         let config = nccl::NcclConfig::non_blocking();
         tracing::debug!(
@@ -858,13 +1346,7 @@ impl NcclBackend {
         // SAFETY: `&mut comm` and `&config` are valid aligned pointers matching
         // `ncclConfig_v22800` ABI; `unique_id` was generated by `ncclGetUniqueId`.
         let result = unsafe {
-            nccl::ncclCommInitRankConfig(
-                &mut comm,
-                world_size as i32,
-                unique_id,
-                rank as i32,
-                &config,
-            )
+            nccl::ncclCommInitRankConfig(&mut comm, nranks_i32, unique_id, rank_i32, &config)
         };
         if result == NcclResult::InvalidArgument {
             tracing::warn!(
@@ -881,9 +1363,8 @@ impl NcclBackend {
                 comm = ptr::null_mut();
             }
             // SAFETY: `&mut comm` is a valid out-pointer and `unique_id` is a valid NCCL unique ID.
-            let fallback = unsafe {
-                nccl::ncclCommInitRank(&mut comm, world_size as i32, unique_id, rank as i32)
-            };
+            let fallback =
+                unsafe { nccl::ncclCommInitRank(&mut comm, nranks_i32, unique_id, rank_i32) };
             nccl::check_nccl(fallback, context)?;
             return OwnedNcclComm::new(comm);
         }
@@ -929,29 +1410,52 @@ impl NcclBackend {
         master_port: u16,
         stream: u64,
     ) -> Result<Self> {
+        let _ = validate_rank_and_world_size(rank, world_size)?;
         let env_lookup = |k: &str| std::env::var(k).ok();
-        let override_mode = resolve_locality_override(env_lookup);
-        let initial_locality = resolve_host_locality(master_addr, env_lookup);
-        let p2p_override = resolve_p2p_allreduce_override(env_lookup);
+        let local_caps = LocalBootstrapCaps {
+            locality: resolve_host_locality(master_addr, env_lookup),
+            override_mode: resolve_locality_override(env_lookup),
+            p2p_override: resolve_p2p_allreduce_override(env_lookup),
+            fp8_wire_enabled: crate::fp8_wire::fp8_wire_enabled(),
+            fp8_p2p_mode: Fp8P2pWireMode::from_env(),
+        };
 
-        let (unique_id, locality) = if rank == 0 {
+        let (unique_id, agreed) = if world_size == 1 {
+            log_cx7_roce_defaults_status(local_caps.locality);
+            Self::log_nccl_env_vars();
+            let id = Self::generate_unique_id()?;
+            let cfg = AgreedBootstrapConfig::agree(local_caps.locality, local_caps, &[]);
+            (id, cfg)
+        } else if rank == 0 {
             Self::bootstrap_rank0(
                 master_addr,
                 master_port,
                 world_size,
-                initial_locality,
-                override_mode,
+                local_caps,
+                Duration::from_secs(BOOTSTRAP_ACCEPT_TIMEOUT_SECS),
             )?
         } else {
-            log_cx7_roce_defaults_status(initial_locality);
-            Self::log_nccl_env_vars();
-            let id = Self::receive_id(master_addr, master_port)?;
-            (id, initial_locality)
+            Self::receive_bootstrap(
+                master_addr,
+                master_port,
+                local_caps,
+                Duration::from_secs(BOOTSTRAP_ACCEPT_TIMEOUT_SECS),
+            )?
         };
+        let locality = agreed.locality;
+        let p2p_override = agreed.p2p_override;
+        let fp8_wire_enabled = agreed.fp8_wire_enabled;
+        let fp8_p2p_mode = agreed.fp8_p2p_mode;
+
+        if rank != 0 {
+            log_cx7_roce_defaults_status(locality);
+            Self::log_nccl_env_vars();
+        }
 
         tracing::info!(
             "NCCL communicator topology: rank={rank}/{world_size}, master={master_addr}:{master_port}, \
-             locality={locality:?}, p2p_override={p2p_override:?}"
+             locality={locality:?}, p2p_override={p2p_override:?}, fp8_wire={fp8_wire_enabled}, \
+             fp8_p2p={fp8_p2p_mode:?}"
         );
 
         let comm =
@@ -960,7 +1464,7 @@ impl NcclBackend {
         let comm_stream = match nccl::create_stream() {
             Ok(s) => s,
             Err(err) => {
-                comm.destroy();
+                comm.abort();
                 return Err(err);
             }
         };
@@ -969,7 +1473,7 @@ impl NcclBackend {
             Err(err) => {
                 // SAFETY: `comm_stream` was just created above and is not shared.
                 unsafe { nccl::destroy_stream(comm_stream) };
-                comm.destroy();
+                comm.abort();
                 return Err(err);
             }
         };
@@ -982,7 +1486,7 @@ impl NcclBackend {
                     nccl::destroy_event(compute_done_event);
                     nccl::destroy_stream(comm_stream);
                 }
-                comm.destroy();
+                comm.abort();
                 return Err(err);
             }
         };
@@ -998,7 +1502,7 @@ impl NcclBackend {
                 nccl::destroy_event(comm_done_event);
                 nccl::destroy_stream(comm_stream);
             }
-            comm.destroy();
+            comm.abort();
             anyhow::bail!("cuMemAlloc_v2 for barrier_buf failed: status {barrier_alloc_status}");
         }
         // SAFETY: `barrier_buf` was just allocated with `BARRIER_BUF_BYTES` (4) bytes.
@@ -1010,7 +1514,7 @@ impl NcclBackend {
                 nccl::destroy_event(comm_done_event);
                 nccl::destroy_stream(comm_stream);
             }
-            comm.destroy();
+            comm.abort();
             return Err(err.context("failed to zero-initialize NCCL barrier scratch buffer"));
         }
 
@@ -1029,32 +1533,11 @@ impl NcclBackend {
                     nccl::destroy_event(comm_done_event);
                     nccl::destroy_stream(comm_stream);
                 }
-                comm.destroy();
+                comm.abort();
                 anyhow::bail!("cuMemAlloc_v2 for recv_buffer failed: status {status}");
             }
-            // Register recv buffer with NCCL for IB memory caching and track handle for Drop.
-            let mut handle: *mut c_void = ptr::null_mut();
-            // SAFETY: `comm` is live, `recv_buffer` is a valid `RECV_BUFFER_SIZE`-byte
-            // device allocation, and `&mut handle` is a valid aligned out-pointer.
-            let result = unsafe {
-                nccl::ncclCommRegister(
-                    comm.as_raw(),
-                    recv_buffer as *mut c_void,
-                    RECV_BUFFER_SIZE,
-                    &mut handle,
-                )
-            };
-            if result != NcclResult::Success {
-                tracing::warn!("ncclCommRegister for recv_buffer failed (non-fatal): {result:?}");
-            } else {
-                if !handle.is_null() {
-                    recv_buffer_handle = Some(handle as u64);
-                }
-                tracing::info!(
-                    "Registered recv_buffer ({} KB) with NCCL (world_size={world_size})",
-                    RECV_BUFFER_SIZE / 1024
-                );
-            }
+            recv_buffer_handle =
+                Self::register_internal_buffer(&comm, recv_buffer, RECV_BUFFER_SIZE, "recv_buffer");
         } else if world_size >= 2 {
             tracing::info!(
                 "Skipping 64 MiB recv_buffer allocation on single-host world_size={world_size} \
@@ -1062,8 +1545,6 @@ impl NcclBackend {
             );
         }
 
-        let fp8_wire_enabled = crate::fp8_wire::fp8_wire_enabled();
-        let fp8_p2p_mode = Fp8P2pWireMode::from_env();
         let mut fp8_send_buf: u64 = 0;
         let mut fp8_recv_buf: u64 = 0;
         let mut fp8_recv_buf_bytes: usize = 0;
@@ -1081,48 +1562,60 @@ impl NcclBackend {
                 s1
             };
             if s1 != 0 || s2 != 0 {
-                if fp8_send_buf != 0 {
-                    // SAFETY: Allocated above and exclusively owned on this error path.
-                    unsafe { cuMemFree_v2(fp8_send_buf) };
-                    fp8_send_buf = 0;
+                // Fail startup cleanly rather than silently falling back to BF16 on
+                // just this rank (which would deadlock against peers running FP8 wire).
+                comm.abort();
+                // SAFETY: All device pointers and handles were created above and are owned locally.
+                unsafe {
+                    if fp8_send_buf != 0 {
+                        cuMemFree_v2(fp8_send_buf);
+                    }
+                    if fp8_recv_buf != 0 {
+                        cuMemFree_v2(fp8_recv_buf);
+                    }
+                    if recv_buffer != 0 {
+                        cuMemFree_v2(recv_buffer);
+                    }
+                    cuMemFree_v2(barrier_buf);
+                    nccl::destroy_event(compute_done_event);
+                    nccl::destroy_event(comm_done_event);
+                    nccl::destroy_stream(comm_stream);
                 }
-                if fp8_recv_buf != 0 {
-                    // SAFETY: Allocated above and exclusively owned on this error path.
-                    unsafe { cuMemFree_v2(fp8_recv_buf) };
-                    fp8_recv_buf = 0;
-                }
-                tracing::warn!(
-                    "ATLAS_TP_FP8_WIRE=1 staging allocation failed (s1={s1}, s2={s2}); falling back to BF16 wire"
-                );
-            } else {
-                fp8_recv_buf_bytes = recv_bytes;
-                fp8_send_buf_handle =
-                    Self::register_internal_buffer(&comm, fp8_send_buf, send_bytes, "fp8_send_buf");
-                fp8_recv_buf_handle =
-                    Self::register_internal_buffer(&comm, fp8_recv_buf, recv_bytes, "fp8_recv_buf");
-                let exchange_mode =
-                    select_fp8_wire_exchange_mode(world_size, locality, p2p_override, fp8_p2p_mode);
-                tracing::info!(
-                    "ATLAS_TP_FP8_WIRE=1 enabled: allocated FP8 E4M3 wire staging \
-                     ({} MiB send, {} MiB recv, world_size={world_size}, exchange_mode={exchange_mode:?})",
-                    send_bytes / (1024 * 1024),
-                    recv_bytes / (1024 * 1024),
+                anyhow::bail!(
+                    "ATLAS_TP_FP8_WIRE=1 staging allocation failed (s1={s1}, s2={s2}); \
+                     aborting startup to prevent asymmetric rank fallback deadlock"
                 );
             }
+            fp8_recv_buf_bytes = recv_bytes;
+            fp8_send_buf_handle =
+                Self::register_internal_buffer(&comm, fp8_send_buf, send_bytes, "fp8_send_buf");
+            fp8_recv_buf_handle =
+                Self::register_internal_buffer(&comm, fp8_recv_buf, recv_bytes, "fp8_recv_buf");
+            let exchange_mode =
+                select_fp8_wire_exchange_mode(world_size, locality, p2p_override, fp8_p2p_mode);
+            tracing::info!(
+                "ATLAS_TP_FP8_WIRE=1 enabled: allocated FP8 E4M3 wire staging \
+                 ({} MiB send, {} MiB recv, world_size={world_size}, exchange_mode={exchange_mode:?})",
+                send_bytes / (1024 * 1024),
+                recv_bytes / (1024 * 1024),
+            );
         }
 
         Ok(Self {
+            instance_id: NEXT_NCCL_BACKEND_ID.fetch_add(1, Ordering::Relaxed),
             comm: Mutex::new(Some(comm)),
+            barrier_lock: Mutex::new(()),
             rank,
             world_size,
             comm_stream,
             compute_done_event,
             comm_done_event,
+            split_ar_in_flight: AtomicBool::new(false),
             legacy_stream: stream,
             barrier_buf,
             recv_buffer,
             recv_buffer_handle: Mutex::new(recv_buffer_handle),
-            registered_handles: Mutex::new(HashSet::new()),
+            registered_handles: Mutex::new(HashMap::new()),
             symmetric_allocs: Mutex::new(HashSet::new()),
             add_kernel: AtomicU64::new(0),
             fp8_wire_enabled,
@@ -1156,8 +1649,21 @@ impl NcclBackend {
         let result = unsafe {
             nccl::ncclCommRegister(comm.as_raw(), ptr as *mut c_void, bytes, &mut handle)
         };
-        if result != NcclResult::Success {
-            tracing::warn!("ncclCommRegister for {label} failed (non-fatal): {result:?}");
+        let drained = poll_comm_op_until_ready(
+            result,
+            Duration::from_secs(COLLECTIVE_TIMEOUT_SECS),
+            COMM_INIT_POLL_INTERVAL,
+            label,
+            || {
+                let mut async_err = NcclResult::Success;
+                // SAFETY: `comm` is live and `&mut async_err` is a valid out-pointer.
+                let q = unsafe { nccl::ncclCommGetAsyncError(comm.as_raw(), &mut async_err) };
+                classify_async_error(q, async_err)
+            },
+            || {},
+        );
+        if let Err(err) = drained {
+            tracing::warn!("ncclCommRegister for {label} failed (non-fatal): {err}");
             None
         } else {
             let tracked = (!handle.is_null()).then_some(handle as u64);
@@ -1246,11 +1752,17 @@ impl NcclBackend {
         // 2. Exchange quantized wire packets across ranks (~1.94x smaller than BF16).
         let (num_packets, skip_idx): (i32, i32) = match self.fp8_wire_exchange_mode() {
             Fp8WireExchangeMode::TwoRankP2p => {
+                anyhow::ensure!(
+                    self.world_size == 2 && self.rank < 2,
+                    "fp8_wire TwoRankP2p invalid rank {} for world_size {}",
+                    self.rank,
+                    self.world_size
+                );
                 let partner = (1 - self.rank) as i32;
                 // SAFETY: Thread-local NCCL group closed unconditionally below.
                 nccl::check_nccl(unsafe { nccl::ncclGroupStart() }, "ncclGroupStart")?;
                 let sr = (|| -> Result<()> {
-                    nccl::check_nccl(
+                    let _ = nccl::check_nccl_nonblocking(
                         // SAFETY: `comm` is locked, `fp8_send_buf` covers `total_wire_bytes`, `stream` is live.
                         unsafe {
                             nccl::ncclSend(
@@ -1264,7 +1776,7 @@ impl NcclBackend {
                         },
                         "ncclSend (fp8_wire)",
                     )?;
-                    nccl::check_nccl(
+                    let _ = nccl::check_nccl_nonblocking(
                         // SAFETY: `comm` is locked, `fp8_recv_buf` covers `total_wire_bytes`, `stream` is live.
                         unsafe {
                             nccl::ncclRecv(
@@ -1277,10 +1789,12 @@ impl NcclBackend {
                             )
                         },
                         "ncclRecv (fp8_wire)",
-                    )
+                    )?;
+                    Ok(())
                 })();
                 // SAFETY: Balances `ncclGroupStart()`.
-                let end_res = nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd");
+                let end_raw = unsafe { nccl::ncclGroupEnd() };
+                let end_res = self.finish_nccl_op(comm, end_raw, "ncclGroupEnd (fp8_wire)");
                 sr.and(end_res)?;
                 (1, -1)
             }
@@ -1288,7 +1802,10 @@ impl NcclBackend {
                 // Direct 1-hop all-to-all P2P across 4 PCIe Gen5 / NVLink GPUs in one
                 // ncclGroupStart/End: 3 concurrent sends + 3 recvs into slots 0..3 of
                 // `fp8_recv_buf`, eliminating AllGather synchronization overhead.
-                let mut transport = NcclFp8P2pTransport { comm };
+                let mut transport = NcclFp8P2pTransport {
+                    backend: self,
+                    comm,
+                };
                 execute_fp8_p2p_4rank_exchange(
                     &mut transport,
                     self.rank,
@@ -1312,11 +1829,10 @@ impl NcclBackend {
                         stream,
                     )
                 };
-                nccl::check_nccl(res, "ncclAllGather (fp8_wire)")?;
+                self.finish_nccl_op(comm, res, "ncclAllGather (fp8_wire)")?;
                 (i32::try_from(self.world_size)?, i32::try_from(self.rank)?)
             }
         };
-        self.check_async_error(comm);
 
         // 3. Dequantize peer packet(s) and accumulate into local BF16 `ptr` in FP32.
         let threads: u32 = 256;
@@ -1414,28 +1930,23 @@ impl NcclBackend {
 
     /// Check the NCCL communicator for asynchronous errors.
     ///
-    /// Returns `true` if the communicator is healthy (no async errors).
-    /// If an async error is detected, sets the unhealthy flag and returns `false`.
+    /// Returns `true` if the communicator is healthy (`ncclSuccess` or normal non-blocking
+    /// `ncclInProgress`). If a real async error is detected, sets the unhealthy flag and
+    /// returns `false`.
     pub(super) fn check_async_error(&self, comm: &OwnedNcclComm) -> bool {
         let mut async_err = NcclResult::Success;
         // SAFETY: `comm` is borrowed while the caller holds `self.comm.lock()`,
         // guaranteeing a live non-null `NcclComm` with serialized access, and
         // `&mut async_err` is a valid aligned `NcclResult` out-pointer.
         let result = unsafe { nccl::ncclCommGetAsyncError(comm.as_raw(), &mut async_err) };
-        if result != NcclResult::Success {
-            tracing::error!(
-                "ncclCommGetAsyncError call itself failed: {result:?} \
-                 — marking unhealthy"
-            );
-            self.unhealthy.store(true, Ordering::Release);
-            return false;
+        match classify_async_error(result, async_err) {
+            AsyncErrorState::Ready | AsyncErrorState::InProgress => true,
+            AsyncErrorState::Fault(err) => {
+                tracing::error!("NCCL async error detected: {err:?} — marking unhealthy");
+                self.unhealthy.store(true, Ordering::Release);
+                false
+            }
         }
-        if async_err != NcclResult::Success {
-            tracing::error!("NCCL async error detected: {async_err:?} — marking unhealthy");
-            self.unhealthy.store(true, Ordering::Release);
-            return false;
-        }
-        true
     }
 
     /// Abort the current communicator and re-initialize via TCP bootstrap.
@@ -1487,14 +1998,23 @@ impl NcclBackend {
         }
 
         // Re-bootstrap: rank 0 distributes a new unique ID.
-        // Use master_port + 1 to avoid bind conflicts with a lingering listener.
-        let reconnect_port = self.master_port.wrapping_add(1);
-        let unique_id = if self.rank == 0 {
+        // Use next_reconnect_port (maps 65535 -> 1024, never 0) and a bounded timeout.
+        let reconnect_port = next_reconnect_port(self.master_port);
+        let reconnect_timeout = Duration::from_secs(RECONNECT_ACCEPT_TIMEOUT_SECS);
+        let unique_id = if self.world_size <= 1 {
+            Self::generate_unique_id()?
+        } else if self.rank == 0 {
             let id = Self::generate_unique_id()?;
-            Self::distribute_id(&id, &self.master_addr, reconnect_port, self.world_size)?;
+            Self::distribute_id(
+                &id,
+                &self.master_addr,
+                reconnect_port,
+                self.world_size,
+                reconnect_timeout,
+            )?;
             id
         } else {
-            Self::receive_id(&self.master_addr, reconnect_port)?
+            Self::receive_id(&self.master_addr, reconnect_port, reconnect_timeout)?
         };
 
         let new_comm = Self::init_comm_nonblocking(
@@ -1508,29 +2028,12 @@ impl NcclBackend {
         if should_allocate_recv_buffer(self.world_size, self.locality, self.p2p_override)
             && self.recv_buffer != 0
         {
-            let mut handle: *mut c_void = ptr::null_mut();
-            // SAFETY: `new_comm` is a live owned communicator, `self.recv_buffer` is a
-            // valid `RECV_BUFFER_SIZE`-byte device allocation, and `&mut handle` is a
-            // valid aligned out-pointer.
-            let result = unsafe {
-                nccl::ncclCommRegister(
-                    new_comm.as_raw(),
-                    self.recv_buffer as *mut c_void,
-                    RECV_BUFFER_SIZE,
-                    &mut handle,
-                )
-            };
-            if result != NcclResult::Success {
-                tracing::warn!(
-                    "ncclCommRegister for recv_buffer after reconnect \
-                     failed: {result:?}"
-                );
-            } else {
-                if !handle.is_null() {
-                    *self.recv_buffer_handle.lock() = Some(handle as u64);
-                }
-                tracing::info!("Re-registered recv_buffer after reconnect");
-            }
+            *self.recv_buffer_handle.lock() = Self::register_internal_buffer(
+                &new_comm,
+                self.recv_buffer,
+                RECV_BUFFER_SIZE,
+                "recv_buffer (reconnect)",
+            );
         }
 
         if self.fp8_send_buf != 0 {
@@ -1551,6 +2054,7 @@ impl NcclBackend {
         }
 
         *comm_guard = Some(new_comm);
+        self.split_ar_in_flight.store(false, Ordering::Release);
         self.unhealthy.store(false, Ordering::Release);
         self.reconnect_count.fetch_add(1, Ordering::Relaxed);
 
@@ -1588,14 +2092,21 @@ impl NcclBackend {
             "all_reduce_2rank: recv_buffer is not allocated (locality={:?})",
             self.locality
         );
+        anyhow::ensure!(
+            self.world_size == 2 && self.rank < 2,
+            "all_reduce_2rank: invalid rank {} for world_size {}",
+            self.rank,
+            self.world_size
+        );
         let count = bytes / 2; // BF16 element count
         let partner = (1 - self.rank) as i32;
 
-        // Paired send/recv in a group (single NCCL launch) with guaranteed ncclGroupEnd.
+        // Paired send/recv in a group (single NCCL launch) with guaranteed ncclGroupEnd
+        // and non-blocking InProgress drain BEFORE launching bf16_add_inplace.
         // SAFETY: `ncclGroupStart` begins a thread-local NCCL group closed below by `ncclGroupEnd`.
         nccl::check_nccl(unsafe { nccl::ncclGroupStart() }, "ncclGroupStart")?;
         let send_recv_res = (|| -> Result<()> {
-            nccl::check_nccl(
+            let _ = nccl::check_nccl_nonblocking(
                 // SAFETY: `comm` is borrowed under `self.comm.lock()`, `ptr` is a caller-provided
                 // device buffer of at least `bytes` (`count` BF16 elements), and `stream` is live.
                 unsafe {
@@ -1610,7 +2121,7 @@ impl NcclBackend {
                 },
                 "ncclSend",
             )?;
-            nccl::check_nccl(
+            let _ = nccl::check_nccl_nonblocking(
                 // SAFETY: `comm` is borrowed under `self.comm.lock()`, `self.recv_buffer` is an
                 // owned `RECV_BUFFER_SIZE`-byte device buffer (`bytes <= RECV_BUFFER_SIZE`)
                 // serialized by `self.comm.lock()`, and `stream` is live.
@@ -1625,14 +2136,13 @@ impl NcclBackend {
                     )
                 },
                 "ncclRecv",
-            )
+            )?;
+            Ok(())
         })();
         // SAFETY: Balances the `ncclGroupStart()` called unconditionally above.
-        let end_res = nccl::check_nccl(unsafe { nccl::ncclGroupEnd() }, "ncclGroupEnd");
+        let end_raw = unsafe { nccl::ncclGroupEnd() };
+        let end_res = self.finish_nccl_op(comm, end_raw, "ncclGroupEnd (all_reduce_2rank)");
         send_recv_res.and(end_res)?;
-
-        // Check for async errors after the group operation.
-        self.check_async_error(comm);
 
         // Local BF16 addition: ptr[i] += recv_buffer[i]
         let kernel = self.add_kernel.load(Ordering::Relaxed);
@@ -1707,85 +2217,201 @@ impl NcclBackend {
         }
     }
 
-    /// Bootstrap rank 0: bind TCP listener, accept all worker connections before
-    /// finalizing host locality and calling `ncclGetUniqueId()`, and distribute
-    /// the generated unique ID to all worker ranks.
+    /// Bootstrap rank 0: bind TCP listener, accept all `world_size - 1` workers with
+    /// bounded timeout and capability handshake, agree cluster-wide `(locality, fp8_wire,
+    /// p2p_override, fp8_p2p_mode)`, generate `NcclUniqueId`, and broadcast the agreed
+    /// config + unique ID to every worker.
     fn bootstrap_rank0(
         master_addr: &str,
         master_port: u16,
         world_size: usize,
-        initial_locality: HostLocality,
-        override_mode: LocalityOverride,
-    ) -> Result<(NcclUniqueId, HostLocality)> {
-        if world_size <= 1
-            || !initial_locality.is_single_host()
-            || !matches!(override_mode, LocalityOverride::Auto)
-        {
-            log_cx7_roce_defaults_status(initial_locality);
+        local_caps: LocalBootstrapCaps,
+        accept_timeout: Duration,
+    ) -> Result<(NcclUniqueId, AgreedBootstrapConfig)> {
+        if world_size <= 1 {
+            log_cx7_roce_defaults_status(local_caps.locality);
             Self::log_nccl_env_vars();
             let id = Self::generate_unique_id()?;
-            Self::distribute_id(&id, master_addr, master_port, world_size)?;
-            return Ok((id, initial_locality));
+            let agreed = AgreedBootstrapConfig::agree(local_caps.locality, local_caps, &[]);
+            return Ok((id, agreed));
         }
 
-        // Auto-detected loopback `master_addr` (e.g. CLI default `127.0.0.1`).
-        // Accept all `world_size - 1` workers first so `locality` is finalized
-        // across every peer before logging tuning status and calling `ncclGetUniqueId()`.
         let bind_addr = Self::rank0_bind_addr(master_addr, master_port);
         let listener = TcpListener::bind(&bind_addr)
             .with_context(|| format!("Rank 0: failed to bind {bind_addr}"))?;
-        tracing::info!(
-            "Rank 0: waiting for {} worker(s) on {}",
-            world_size - 1,
-            bind_addr
-        );
+        listener
+            .set_nonblocking(true)
+            .context("Rank 0: failed to set bootstrap listener nonblocking")?;
+        Self::bootstrap_rank0_with_listener(
+            &listener,
+            master_addr,
+            world_size,
+            local_caps,
+            accept_timeout,
+            Self::generate_unique_id,
+        )
+    }
 
-        let mut accepted_streams: Vec<(TcpStream, std::net::SocketAddr)> =
-            Vec::with_capacity(world_size - 1);
-        let mut locality = initial_locality;
-        for i in 0..(world_size - 1) {
-            let (stream, peer_addr) = listener.accept().context("Rank 0: accept failed")?;
-            let _ = stream.set_nodelay(true);
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
-            let updated = refine_rank0_locality(locality, override_mode, peer_addr.ip());
-            if updated != locality {
-                locality = updated;
+    fn bootstrap_rank0_with_listener<FId>(
+        listener: &TcpListener,
+        master_addr: &str,
+        world_size: usize,
+        local_caps: LocalBootstrapCaps,
+        accept_timeout: Duration,
+        gen_id: FId,
+    ) -> Result<(NcclUniqueId, AgreedBootstrapConfig)>
+    where
+        FId: FnOnce() -> Result<NcclUniqueId>,
+    {
+        let expected_workers = world_size.saturating_sub(1);
+        let local_addr = listener.local_addr()?;
+        tracing::info!("Rank 0: waiting for {expected_workers} worker(s) on {local_addr}");
+
+        let deadline = Instant::now() + accept_timeout;
+        let mut accepted_streams: Vec<(TcpStream, SocketAddr)> =
+            Vec::with_capacity(expected_workers);
+        let mut worker_flags: Vec<u8> = Vec::with_capacity(expected_workers);
+        let mut refined_locality = local_caps.locality;
+
+        while accepted_streams.len() < expected_workers {
+            let (mut stream, peer_addr) =
+                accept_with_timeout(listener, deadline, "Rank 0 bootstrap")?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                anyhow::bail!("Rank 0 bootstrap: timed out during worker handshake");
+            }
+            let hs_timeout = remaining.min(Duration::from_secs(10));
+            if let Err(e) = stream
+                .set_nodelay(true)
+                .and_then(|()| stream.set_read_timeout(Some(hs_timeout)))
+                .and_then(|()| stream.set_write_timeout(Some(Duration::from_secs(30))))
+            {
+                tracing::warn!("Rank 0 bootstrap: dropping probe from {peer_addr}: {e}");
+                continue;
+            }
+            let mut hello = [0u8; 8];
+            if let Err(e) = stream.read_exact(&mut hello) {
+                tracing::warn!(
+                    "Rank 0 bootstrap: dropping stray/timed-out probe from {peer_addr}: {e}"
+                );
+                continue;
+            }
+            if hello[0..4] != BOOTSTRAP_WORKER_MAGIC {
+                tracing::warn!(
+                    "Rank 0 bootstrap: dropping probe from {peer_addr} with invalid magic"
+                );
+                continue;
+            }
+            let updated =
+                refine_rank0_locality(refined_locality, local_caps.override_mode, peer_addr.ip());
+            if updated != refined_locality {
+                refined_locality = updated;
                 tracing::info!(
                     "Rank 0: remote peer {peer_addr} connected on worker {} despite loopback \
                      master_addr={master_addr}; switching to multi-host mode",
-                    i + 1
+                    accepted_streams.len() + 1
                 );
             }
+            worker_flags.push(hello[4]);
             accepted_streams.push((stream, peer_addr));
         }
 
-        log_cx7_roce_defaults_status(locality);
+        let agreed = AgreedBootstrapConfig::agree(refined_locality, local_caps, &worker_flags);
+        log_cx7_roce_defaults_status(agreed.locality);
         Self::log_nccl_env_vars();
-        let id = Self::generate_unique_id()?;
+        let id = gen_id()?;
+
+        let wire_cfg = agreed.to_wire_bytes();
+        let mut reply = [0u8; 136];
+        reply[0..4].copy_from_slice(&BOOTSTRAP_REPLY_MAGIC);
+        reply[4] = wire_cfg[0];
+        reply[5] = wire_cfg[1];
+        reply[8..136].copy_from_slice(&id.internal);
+
         for (i, (mut stream, peer_addr)) in accepted_streams.into_iter().enumerate() {
             stream
-                .write_all(&id.internal)
-                .context("Rank 0: failed to send unique ID")?;
-            tracing::info!("Rank 0: sent unique ID to worker {} ({peer_addr})", i + 1);
+                .write_all(&reply)
+                .context("Rank 0: failed to send bootstrap reply")?;
+            tracing::info!(
+                "Rank 0: sent agreed bootstrap config + unique ID to worker {} ({peer_addr})",
+                i + 1
+            );
         }
-        Ok((id, locality))
+        Ok((id, agreed))
     }
 
-    /// Rank 0: listen, accept (world_size - 1) connections, send the unique ID.
-    fn distribute_id(id: &NcclUniqueId, addr: &str, port: u16, world_size: usize) -> Result<()> {
+    /// Non-zero rank: connect to rank 0, send local capability flags, and receive
+    /// the cluster-agreed config + `NcclUniqueId`.
+    fn receive_bootstrap(
+        addr: &str,
+        port: u16,
+        local_caps: LocalBootstrapCaps,
+        timeout: Duration,
+    ) -> Result<(NcclUniqueId, AgreedBootstrapConfig)> {
+        let target = Self::format_bootstrap_target(addr, port);
+        tracing::info!("Rank N: connecting to master bootstrap at {target}");
+        let mut connected = connect_tcp_with_retry(
+            &target,
+            timeout,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            "Rank N bootstrap",
+        )?;
+        let _ = connected.set_nodelay(true);
+        let _ = connected.set_write_timeout(Some(Duration::from_secs(30)));
+        let _ = connected.set_read_timeout(Some(Duration::from_secs(120)));
+
+        let mut hello = [0u8; 8];
+        hello[0..4].copy_from_slice(&BOOTSTRAP_WORKER_MAGIC);
+        hello[4] = local_caps.to_worker_flags();
+        connected
+            .write_all(&hello)
+            .context("Failed to send worker capability hello to rank 0")?;
+
+        let mut reply = [0u8; 136];
+        connected
+            .read_exact(&mut reply)
+            .context("Failed to receive bootstrap reply from rank 0")?;
+        anyhow::ensure!(
+            reply[0..4] == BOOTSTRAP_REPLY_MAGIC,
+            "Invalid bootstrap reply magic from rank 0"
+        );
+        let agreed = AgreedBootstrapConfig::from_wire_bytes(reply[4], reply[5])?;
+        let mut id = NcclUniqueId {
+            internal: [0u8; 128],
+        };
+        id.internal.copy_from_slice(&reply[8..136]);
+        tracing::info!("Received agreed NCCL config ({agreed:?}) + unique ID from master");
+        Ok((id, agreed))
+    }
+
+    /// Rank 0 (reconnect): listen with bounded timeout, accept `(world_size - 1)`
+    /// connections, and send the new unique ID.
+    fn distribute_id(
+        id: &NcclUniqueId,
+        addr: &str,
+        port: u16,
+        world_size: usize,
+        accept_timeout: Duration,
+    ) -> Result<()> {
+        if world_size <= 1 {
+            return Ok(());
+        }
         let bind_addr = Self::rank0_bind_addr(addr, port);
         let listener = TcpListener::bind(&bind_addr)
             .with_context(|| format!("Rank 0: failed to bind {bind_addr}"))?;
-        tracing::info!(
-            "Rank 0: waiting for {} worker(s) on {}",
-            world_size - 1,
-            bind_addr
-        );
+        listener
+            .set_nonblocking(true)
+            .context("Rank 0: failed to set reconnect listener nonblocking")?;
+        let expected_workers = world_size - 1;
+        tracing::info!("Rank 0: waiting for {expected_workers} worker(s) on {bind_addr}");
+        let deadline = Instant::now() + accept_timeout;
 
-        for i in 0..(world_size - 1) {
-            let (mut stream, peer_addr) = listener.accept().context("Rank 0: accept failed")?;
+        for i in 0..expected_workers {
+            let (mut stream, peer_addr) =
+                accept_with_timeout(&listener, deadline, "Rank 0 distribute_id")?;
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
             stream
                 .write_all(&id.internal)
                 .context("Rank 0: failed to send unique ID")?;
@@ -1794,54 +2420,23 @@ impl NcclBackend {
         Ok(())
     }
 
-    /// Non-zero rank: connect to rank 0, receive the unique ID.
-    fn receive_id(addr: &str, port: u16) -> Result<NcclUniqueId> {
+    /// Non-zero rank (reconnect): connect to rank 0, receive the new unique ID.
+    fn receive_id(addr: &str, port: u16, timeout: Duration) -> Result<NcclUniqueId> {
         let target = Self::format_bootstrap_target(addr, port);
         tracing::info!("Rank N: connecting to master at {target}");
-
-        // Retry with backoff — rank 0 may not be listening yet.
-        // Large models (>100B) take 3-5 minutes to load weights before opening
-        // the NCCL master port. The previous 30s ceiling consistently timed
-        // out on 122B-ep2 / nemotron-super-120B-ep2 sweep rounds. 10 minutes
-        // gives any model time to load shards on a Spark; if rank 0 actually
-        // crashed the worker still surfaces the failure — just later.
-        const MAX_ATTEMPTS: u32 = 600; // 10 minutes at 1s each
-        let mut stream = None;
-        for attempt in 0..MAX_ATTEMPTS {
-            match TcpStream::connect(&target) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => {
-                    if attempt + 1 < MAX_ATTEMPTS {
-                        if attempt < 30 || attempt.is_multiple_of(30) {
-                            tracing::info!(
-                                "Connect attempt {}/{MAX_ATTEMPTS}: {e}, retrying in 1s (rank 0 may be loading weights)",
-                                attempt + 1
-                            );
-                        }
-                        std::thread::sleep(std::time::Duration::from_secs(1));
-                    } else {
-                        return Err(e).with_context(|| {
-                            format!(
-                                "Failed to connect to master at {target} \
-                                 after {MAX_ATTEMPTS} attempts (~{} minutes)",
-                                MAX_ATTEMPTS / 60
-                            )
-                        });
-                    }
-                }
-            }
-        }
+        let mut connected = connect_tcp_with_retry(
+            &target,
+            timeout,
+            Duration::from_secs(3),
+            Duration::from_secs(1),
+            "Rank N receive_id",
+        )?;
 
         let mut id = NcclUniqueId {
             internal: [0u8; 128],
         };
-        let mut connected = stream
-            .ok_or_else(|| anyhow::anyhow!("master TCP stream unavailable after connect loop"))?;
         let _ = connected.set_nodelay(true);
-        let _ = connected.set_read_timeout(Some(std::time::Duration::from_secs(120)));
+        let _ = connected.set_read_timeout(Some(Duration::from_secs(120)));
         connected
             .read_exact(&mut id.internal)
             .context("Failed to receive unique ID from rank 0")?;
@@ -1850,92 +2445,187 @@ impl NcclBackend {
     }
 }
 
+/// Abstract teardown operations so `NcclBackend::drop`'s safety-critical ordering
+/// (unhealthy -> abort first; healthy -> sync streams -> deregister MRs ->
+/// finalize/destroy comm -> free buffers -> destroy events & streams) is unit-tested.
+trait DropSequenceOps {
+    fn sync_streams(&mut self) -> bool;
+    fn deregister_mrs(&mut self);
+    fn clear_mrs(&mut self);
+    fn finalize_and_destroy_comm(&mut self);
+    fn abort_comm(&mut self);
+    fn free_buffers(&mut self);
+    fn destroy_events_and_stream(&mut self);
+}
+
+fn execute_nccl_drop_sequence<D: DropSequenceOps>(has_comm: bool, unhealthy: bool, ops: &mut D) {
+    if has_comm {
+        if unhealthy {
+            // Unhealthy comm: ncclCommDestroy may hang indefinitely; abort FIRST so
+            // in-flight RDMA/kernel ops are torn down before freeing GPU memory.
+            ops.abort_comm();
+            ops.clear_mrs();
+        } else if ops.sync_streams() {
+            // Healthy comm: wait for all in-flight GPU work BEFORE deregistering MRs,
+            // then finalize+destroy comm BEFORE freeing device buffers/streams.
+            ops.deregister_mrs();
+            ops.finalize_and_destroy_comm();
+        } else {
+            // Stream sync failed: abort comm instead of blocking in destroy.
+            ops.abort_comm();
+            ops.clear_mrs();
+        }
+    } else {
+        ops.clear_mrs();
+    }
+    ops.free_buffers();
+    ops.destroy_events_and_stream();
+}
+
 impl Drop for NcclBackend {
     fn drop(&mut self) {
-        let comm = self.comm.get_mut().take();
-        // Deregister all NCCL-registered buffers before destroying the communicator.
-        let mut handles = self.registered_handles.lock();
-        let mut recv_handle = self.recv_buffer_handle.lock();
-        let mut fp8_send_handle = self.fp8_send_buf_handle.lock();
-        let mut fp8_recv_handle = self.fp8_recv_buf_handle.lock();
-        if let Some(ref live_comm) = comm {
-            if let Some(h) = recv_handle.take() {
-                // SAFETY: `live_comm` is still live and `h` was returned by
-                // `ncclCommRegister` on this communicator and not yet deregistered.
-                unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), h as *mut c_void) };
-            }
-            if let Some(h) = fp8_send_handle.take() {
-                // SAFETY: `live_comm` is still live and `h` was returned by
-                // `ncclCommRegister` for `fp8_send_buf` on this communicator.
-                unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), h as *mut c_void) };
-            }
-            if let Some(h) = fp8_recv_handle.take() {
-                // SAFETY: `live_comm` is still live and `h` was returned by
-                // `ncclCommRegister` for `fp8_recv_buf` on this communicator.
-                unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), h as *mut c_void) };
-            }
-            for handle in handles.drain() {
-                // SAFETY: `live_comm` is still live and each `handle` in `registered_handles`
-                // was returned by `ncclCommRegister` on this communicator and not yet deregistered.
-                unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), handle as *mut c_void) };
-            }
-        } else {
-            *recv_handle = None;
-            *fp8_send_handle = None;
-            *fp8_recv_handle = None;
-            handles.clear();
-        }
-        drop(fp8_recv_handle);
-        drop(fp8_send_handle);
-        drop(recv_handle);
-        drop(handles);
+        let instance_id = self.instance_id;
+        let _ = NCCL_GROUP_STATE.try_with(|cell| {
+            cell.borrow_mut().remove(&instance_id);
+        });
 
-        // Free any remaining tracked symmetric-memory allocations.
-        let mut sym = self.symmetric_allocs.lock();
-        if !sym.is_empty() {
-            tracing::warn!(
-                "NcclBackend::drop freeing {} unfreed symmetric_alloc buffer(s)",
-                sym.len()
-            );
-            for ptr in sym.drain() {
-                // SAFETY: Each pointer in `symmetric_allocs` was returned by `nccl_mem_alloc`
-                // and has not yet been freed via `symmetric_free`.
-                let _ = unsafe { nccl::nccl_mem_free(ptr as *mut c_void) };
+        let mut comm = self.comm.get_mut().take();
+        let unhealthy = self.unhealthy.load(Ordering::Acquire);
+        let has_comm = comm.is_some();
+
+        struct LiveDropOps<'a> {
+            backend: &'a mut NcclBackend,
+            comm: &'a mut Option<OwnedNcclComm>,
+        }
+
+        impl DropSequenceOps for LiveDropOps<'_> {
+            fn sync_streams(&mut self) -> bool {
+                let mut ok = true;
+                if self.backend.comm_stream != 0 {
+                    // SAFETY: `comm_stream` is owned by `self.backend` and still live.
+                    if unsafe { nccl::sync_stream(self.backend.comm_stream) }.is_err() {
+                        ok = false;
+                    }
+                }
+                // SAFETY: `legacy_stream` is `0` or a live stream from backend construction.
+                if unsafe { nccl::sync_stream(self.backend.legacy_stream) }.is_err() {
+                    ok = false;
+                }
+                ok
+            }
+
+            fn deregister_mrs(&mut self) {
+                let Some(ref live_comm) = *self.comm else {
+                    self.clear_mrs();
+                    return;
+                };
+                let dereg = |h: u64| {
+                    // SAFETY: `live_comm` is still live and `h` was returned by `ncclCommRegister`
+                    // on this communicator and streams have already been synced.
+                    let res =
+                        unsafe { nccl::ncclCommDeregister(live_comm.as_raw(), h as *mut c_void) };
+                    let _ = poll_comm_op_until_ready(
+                        res,
+                        Duration::from_secs(COMM_FINALIZE_TIMEOUT_SECS),
+                        COMM_INIT_POLL_INTERVAL,
+                        "ncclCommDeregister (drop)",
+                        || {
+                            let mut async_err = NcclResult::Success;
+                            // SAFETY: `live_comm` is live and `&mut async_err` is valid.
+                            let q = unsafe {
+                                nccl::ncclCommGetAsyncError(live_comm.as_raw(), &mut async_err)
+                            };
+                            classify_async_error(q, async_err)
+                        },
+                        || {},
+                    );
+                };
+                if let Some(h) = self.backend.recv_buffer_handle.lock().take() {
+                    dereg(h);
+                }
+                if let Some(h) = self.backend.fp8_send_buf_handle.lock().take() {
+                    dereg(h);
+                }
+                if let Some(h) = self.backend.fp8_recv_buf_handle.lock().take() {
+                    dereg(h);
+                }
+                let mut handles = self.backend.registered_handles.lock();
+                for (handle, count) in handles.drain() {
+                    for _ in 0..count {
+                        dereg(handle);
+                    }
+                }
+            }
+
+            fn clear_mrs(&mut self) {
+                *self.backend.recv_buffer_handle.lock() = None;
+                *self.backend.fp8_send_buf_handle.lock() = None;
+                *self.backend.fp8_recv_buf_handle.lock() = None;
+                self.backend.registered_handles.lock().clear();
+            }
+
+            fn finalize_and_destroy_comm(&mut self) {
+                if let Some(live_comm) = self.comm.take() {
+                    let _ = live_comm
+                        .finalize_and_destroy(Duration::from_secs(COMM_FINALIZE_TIMEOUT_SECS));
+                }
+            }
+
+            fn abort_comm(&mut self) {
+                if let Some(live_comm) = self.comm.take() {
+                    let _ = live_comm.abort();
+                }
+            }
+
+            fn free_buffers(&mut self) {
+                let mut sym = self.backend.symmetric_allocs.lock();
+                if !sym.is_empty() {
+                    tracing::warn!(
+                        "NcclBackend::drop freeing {} unfreed symmetric_alloc buffer(s)",
+                        sym.len()
+                    );
+                    for ptr in sym.drain() {
+                        // SAFETY: Each pointer in `symmetric_allocs` came from `nccl_mem_alloc`
+                        // and has not yet been freed via `symmetric_free`.
+                        let _ = unsafe { nccl::nccl_mem_free(ptr as *mut c_void) };
+                    }
+                }
+                drop(sym);
+
+                if self.backend.barrier_buf != 0 {
+                    // SAFETY: Allocated via `cuMemAlloc_v2` in `NcclBackend::new`; comm is destroyed.
+                    unsafe { cuMemFree_v2(self.backend.barrier_buf) };
+                }
+                if self.backend.recv_buffer != 0 {
+                    // SAFETY: Allocated via `cuMemAlloc_v2` in `NcclBackend::new`; comm is destroyed.
+                    unsafe { cuMemFree_v2(self.backend.recv_buffer) };
+                }
+                if self.backend.fp8_send_buf != 0 {
+                    // SAFETY: Allocated via `cuMemAlloc_v2` in `NcclBackend::new`; comm is destroyed.
+                    unsafe { cuMemFree_v2(self.backend.fp8_send_buf) };
+                }
+                if self.backend.fp8_recv_buf != 0 {
+                    // SAFETY: Allocated via `cuMemAlloc_v2` in `NcclBackend::new`; comm is destroyed.
+                    unsafe { cuMemFree_v2(self.backend.fp8_recv_buf) };
+                }
+            }
+
+            fn destroy_events_and_stream(&mut self) {
+                // SAFETY: `NcclBackend` owns `compute_done_event`, `comm_done_event`,
+                // and `comm_stream` and destroys each once after comm teardown.
+                unsafe {
+                    nccl::destroy_event(self.backend.compute_done_event);
+                    nccl::destroy_event(self.backend.comm_done_event);
+                    nccl::destroy_stream(self.backend.comm_stream);
+                }
             }
         }
-        drop(sym);
 
-        // Free owned barrier scratch word and recv buffer.
-        if self.barrier_buf != 0 {
-            // SAFETY: `self.barrier_buf` was allocated via `cuMemAlloc_v2` in `NcclBackend::new`
-            // and is freed once here during `Drop`.
-            unsafe { cuMemFree_v2(self.barrier_buf) };
-        }
-        if self.recv_buffer != 0 {
-            // SAFETY: `self.recv_buffer` was allocated via `cuMemAlloc_v2` in `NcclBackend::new`
-            // and is freed once here during `Drop`.
-            unsafe { cuMemFree_v2(self.recv_buffer) };
-        }
-        if self.fp8_send_buf != 0 {
-            // SAFETY: `self.fp8_send_buf` was allocated via `cuMemAlloc_v2` in `NcclBackend::new`
-            // and is freed once here during `Drop`.
-            unsafe { cuMemFree_v2(self.fp8_send_buf) };
-        }
-        if self.fp8_recv_buf != 0 {
-            // SAFETY: `self.fp8_recv_buf` was allocated via `cuMemAlloc_v2` in `NcclBackend::new`
-            // and is freed once here during `Drop`.
-            unsafe { cuMemFree_v2(self.fp8_recv_buf) };
-        }
-        // SAFETY: `NcclBackend` owns `compute_done_event`, `comm_done_event`,
-        // and `comm_stream` and destroys each exactly once during Drop.
-        unsafe {
-            nccl::destroy_event(self.compute_done_event);
-            nccl::destroy_event(self.comm_done_event);
-            nccl::destroy_stream(self.comm_stream);
-        }
-        if let Some(live_comm) = comm {
-            let _ = live_comm.destroy();
-        }
+        let mut ops = LiveDropOps {
+            backend: self,
+            comm: &mut comm,
+        };
+        execute_nccl_drop_sequence(has_comm, unhealthy, &mut ops);
     }
 }
 
@@ -2671,5 +3361,279 @@ mod tests {
                 "group_end must balance group_start when op {fail_idx} fails"
             );
         }
+    }
+
+    #[test]
+    fn test_validate_rank_and_world_size_and_reconnect_port() {
+        assert!(validate_rank_and_world_size(0, 0).is_err());
+        assert!(validate_rank_and_world_size(1, 1).is_err());
+        assert!(validate_rank_and_world_size(2, 2).is_err());
+        assert!(validate_rank_and_world_size(0, (i32::MAX as usize) + 1).is_err());
+        assert_eq!(validate_rank_and_world_size(0, 1).unwrap(), (0, 1));
+        assert_eq!(validate_rank_and_world_size(1, 2).unwrap(), (1, 2));
+
+        // Port 65535 must map to 1024, never 0.
+        assert_eq!(next_reconnect_port(u16::MAX), 1024);
+        assert_eq!(next_reconnect_port(29500), 29501);
+        assert_ne!(next_reconnect_port(u16::MAX), 0);
+    }
+
+    #[test]
+    fn test_nonblocking_in_progress_poll_and_async_error_classification() {
+        // InProgress during active health probe is NOT a fault.
+        assert_eq!(
+            classify_async_error(NcclResult::Success, NcclResult::InProgress),
+            AsyncErrorState::InProgress
+        );
+        assert_eq!(
+            classify_async_error(NcclResult::Success, NcclResult::Success),
+            AsyncErrorState::Ready
+        );
+        assert_eq!(
+            classify_async_error(NcclResult::Success, NcclResult::RemoteError),
+            AsyncErrorState::Fault(NcclResult::RemoteError)
+        );
+        assert_eq!(
+            classify_async_error(NcclResult::SystemError, NcclResult::Success),
+            AsyncErrorState::Fault(NcclResult::SystemError)
+        );
+
+        // InProgress resolving to Success completes cleanly without flagging unhealthy.
+        let mut polls = 0usize;
+        let mut unhealthy = false;
+        poll_comm_op_until_ready(
+            NcclResult::InProgress,
+            Duration::from_millis(50),
+            Duration::ZERO,
+            "unit_op",
+            || {
+                polls += 1;
+                if polls < 3 {
+                    AsyncErrorState::InProgress
+                } else {
+                    AsyncErrorState::Ready
+                }
+            },
+            || unhealthy = true,
+        )
+        .expect("InProgress -> Ready must succeed");
+        assert_eq!(polls, 3);
+        assert!(!unhealthy);
+
+        // Async RemoteError or timeout marks unhealthy and returns Err.
+        let mut unhealthy_err = false;
+        assert!(
+            poll_comm_op_until_ready(
+                NcclResult::InProgress,
+                Duration::from_millis(50),
+                Duration::ZERO,
+                "unit_fault",
+                || AsyncErrorState::Fault(NcclResult::RemoteError),
+                || unhealthy_err = true,
+            )
+            .is_err()
+        );
+        assert!(unhealthy_err);
+
+        let mut unhealthy_to = false;
+        assert!(
+            poll_comm_op_until_ready(
+                NcclResult::InProgress,
+                Duration::ZERO,
+                Duration::ZERO,
+                "unit_timeout",
+                || AsyncErrorState::InProgress,
+                || unhealthy_to = true,
+            )
+            .is_err()
+        );
+        assert!(unhealthy_to);
+    }
+
+    #[test]
+    fn test_nccl_drop_order_healthy_vs_unhealthy() {
+        #[derive(Debug, PartialEq, Eq)]
+        enum Step {
+            SyncStreams,
+            DeregisterMrs,
+            ClearMrs,
+            FinalizeAndDestroy,
+            AbortComm,
+            FreeBuffers,
+            DestroyEventsAndStream,
+        }
+        struct RecDrop {
+            steps: Vec<Step>,
+            sync_ok: bool,
+        }
+        impl DropSequenceOps for RecDrop {
+            fn sync_streams(&mut self) -> bool {
+                self.steps.push(Step::SyncStreams);
+                self.sync_ok
+            }
+            fn deregister_mrs(&mut self) {
+                self.steps.push(Step::DeregisterMrs);
+            }
+            fn clear_mrs(&mut self) {
+                self.steps.push(Step::ClearMrs);
+            }
+            fn finalize_and_destroy_comm(&mut self) {
+                self.steps.push(Step::FinalizeAndDestroy);
+            }
+            fn abort_comm(&mut self) {
+                self.steps.push(Step::AbortComm);
+            }
+            fn free_buffers(&mut self) {
+                self.steps.push(Step::FreeBuffers);
+            }
+            fn destroy_events_and_stream(&mut self) {
+                self.steps.push(Step::DestroyEventsAndStream);
+            }
+        }
+
+        // Healthy teardown: sync streams -> deregister MRs -> finalize+destroy -> free buffers -> destroy events/stream.
+        let mut healthy = RecDrop {
+            steps: Vec::new(),
+            sync_ok: true,
+        };
+        execute_nccl_drop_sequence(true, false, &mut healthy);
+        assert_eq!(
+            healthy.steps,
+            vec![
+                Step::SyncStreams,
+                Step::DeregisterMrs,
+                Step::FinalizeAndDestroy,
+                Step::FreeBuffers,
+                Step::DestroyEventsAndStream,
+            ]
+        );
+
+        // Unhealthy teardown: abort FIRST (never destroy or deregister), then free buffers & streams.
+        let mut unhealthy = RecDrop {
+            steps: Vec::new(),
+            sync_ok: true,
+        };
+        execute_nccl_drop_sequence(true, true, &mut unhealthy);
+        assert_eq!(
+            unhealthy.steps,
+            vec![
+                Step::AbortComm,
+                Step::ClearMrs,
+                Step::FreeBuffers,
+                Step::DestroyEventsAndStream,
+            ]
+        );
+
+        // Healthy comm whose stream sync fails must abort instead of hanging in destroy.
+        let mut sync_fail = RecDrop {
+            steps: Vec::new(),
+            sync_ok: false,
+        };
+        execute_nccl_drop_sequence(true, false, &mut sync_fail);
+        assert_eq!(
+            sync_fail.steps,
+            vec![
+                Step::SyncStreams,
+                Step::AbortComm,
+                Step::ClearMrs,
+                Step::FreeBuffers,
+                Step::DestroyEventsAndStream,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bootstrap_agrees_locality_and_fp8_wire_and_handles_stray_probes_and_timeout() {
+        // 1. Timeout when no workers connect.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let rank0_caps = LocalBootstrapCaps {
+            locality: HostLocality::MultiHost,
+            override_mode: LocalityOverride::Auto,
+            p2p_override: P2pAllReduceOverride::Auto,
+            fp8_wire_enabled: true,
+            fp8_p2p_mode: Fp8P2pWireMode::Enabled,
+        };
+        assert!(
+            NcclBackend::bootstrap_rank0_with_listener(
+                &listener,
+                "0.0.0.0",
+                2,
+                rank0_caps,
+                Duration::from_millis(80),
+                || Ok(NcclUniqueId {
+                    internal: [7u8; 128]
+                }),
+            )
+            .is_err(),
+            "bootstrap must time out when worker never connects"
+        );
+
+        // 2. Rank 0 (0.0.0.0 -> MultiHost, fp8_wire=true) vs Rank 1 (127.0.0.1 -> SingleHost, fp8_wire=false)
+        //    must agree on identical (MultiHost, fp8_wire=false), surviving a stray probe.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener2.set_nonblocking(true).unwrap();
+        let port = listener2.local_addr().unwrap().port();
+        let worker_caps = LocalBootstrapCaps {
+            locality: HostLocality::SingleHost,
+            override_mode: LocalityOverride::Auto,
+            p2p_override: P2pAllReduceOverride::Auto,
+            fp8_wire_enabled: false,
+            fp8_p2p_mode: Fp8P2pWireMode::Auto,
+        };
+        std::thread::scope(|s| {
+            let h0 = s.spawn(|| {
+                NcclBackend::bootstrap_rank0_with_listener(
+                    &listener2,
+                    "0.0.0.0",
+                    2,
+                    rank0_caps,
+                    Duration::from_secs(5),
+                    || {
+                        Ok(NcclUniqueId {
+                            internal: [0x5Au8; 128],
+                        })
+                    },
+                )
+            });
+            // Send a stray probe with garbage bytes before real worker connects.
+            let mut probe = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            let _ = probe.write_all(b"GARBAGE!");
+            drop(probe);
+
+            let (id1, cfg1) = NcclBackend::receive_bootstrap(
+                "127.0.0.1",
+                port,
+                worker_caps,
+                Duration::from_secs(5),
+            )
+            .expect("worker bootstrap must succeed");
+            let (id0, cfg0) = h0.join().unwrap().expect("rank 0 bootstrap must succeed");
+            assert_eq!(id0.internal, id1.internal);
+            assert_eq!(
+                cfg0, cfg1,
+                "all ranks must agree identical bootstrap config"
+            );
+            assert_eq!(cfg0.locality, HostLocality::MultiHost);
+            assert!(!cfg0.fp8_wire_enabled, "fp8_wire must be AND across ranks");
+        });
+    }
+
+    #[test]
+    fn test_refcounted_registered_handle_duplicates() {
+        let reg = Mutex::new(HashMap::new());
+        assert!(take_refcounted_handle(&reg, 0, "deregister_buffer").is_err());
+        assert!(take_refcounted_handle(&reg, 0x1000, "deregister_buffer").is_err());
+
+        insert_refcounted_handle(&reg, 0x3000);
+        insert_refcounted_handle(&reg, 0x3000);
+        take_refcounted_handle(&reg, 0x3000, "deregister_buffer")
+            .expect("first deregister decrements refcount 2 -> 1");
+        take_refcounted_handle(&reg, 0x3000, "deregister_buffer")
+            .expect("second deregister removes handle");
+        assert!(
+            take_refcounted_handle(&reg, 0x3000, "deregister_buffer").is_err(),
+            "third deregister must fail"
+        );
     }
 }

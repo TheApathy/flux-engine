@@ -162,6 +162,9 @@ fn typed_impl(
     if lda < k || ldc < n {
         bail!("cuBLASLt typed: lda ({lda}) < k ({k}) or ldc ({ldc}) < n ({n})");
     }
+    if matches!(pin_ref_m, Some(0)) {
+        bail!("cuBLASLt typed: pinned ref_m must be > 0");
+    }
     if m == 0 || n == 0 || k == 0 {
         return Ok(());
     }
@@ -276,7 +279,7 @@ fn typed_impl(
                 (&mut result as *mut HeurResult).cast(),
                 &mut returned,
             );
-            if h == 0 && returned >= 1 {
+            if h == 0 && returned >= 1 && result.is_valid(ctx.ws_size) {
                 if let (Some(key), Ok(mut t)) = (pin_key, pinned_algos().lock()) {
                     t.insert(key, result);
                 }
@@ -306,10 +309,30 @@ fn typed_impl(
                 &mut returned,
             )
         };
-        if heur != 0 || returned < 1 {
+        if heur != 0 || returned < 1 || !result.is_valid(ctx.ws_size) {
             bail!(
-                "cuBLASLt typed: no algorithm for {m}x{n}x{k} {in_dtype:?}->{out_dtype:?} \
-                 (heuristic status {heur}, returned {returned})"
+                "cuBLASLt typed: no valid algorithm for {m}x{n}x{k} {in_dtype:?}->{out_dtype:?} \
+                 (heuristic status {heur}, returned {returned}, state {}, ws {}/{})",
+                result.state,
+                result.workspace_size,
+                ctx.ws_size,
+            );
+        }
+        if let Some(ref_m) = pin_ref_m
+            && m != ref_m
+            && !algo_check_ok(
+                ctx.handle,
+                desc.0,
+                la.0,
+                lb.0,
+                ld_.0,
+                &result.algo,
+                ctx.ws_size,
+            )
+        {
+            bail!(
+                "cuBLASLt typed: pinned ref_m={ref_m} algorithm rejected by cublasLtMatmulAlgoCheck for {m}x{n}x{k} (ws={})",
+                ctx.ws_size
             );
         }
         let alpha: f32 = 1.0;

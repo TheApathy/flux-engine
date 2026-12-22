@@ -68,9 +68,16 @@ impl AttentionSums {
         self.lookback_sums
             .iter()
             .zip(self.rest_sums.iter())
-            .map(|(lb, rest)| {
+            .map(|(&lb, &rest)| {
+                if !lb.is_finite() || !rest.is_finite() || lb < 0.0 || rest < 0.0 {
+                    return 0.0;
+                }
                 let denom = lb + rest;
-                if denom > 1e-10 { lb / denom } else { 0.0 }
+                if denom.is_finite() && denom > 1e-10 {
+                    (lb / denom).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
             })
             .collect()
     }
@@ -108,6 +115,9 @@ impl GroundedClassifier {
             .map(|(r, w)| r * w)
             .sum();
         let z = dot + self.bias;
+        if !z.is_finite() {
+            return 0.5;
+        }
         1.0 / (1.0 + (-z).exp())
     }
 }
@@ -126,7 +136,11 @@ pub fn rerank(
     classifier: &GroundedClassifier,
     min_gap: f32,
 ) -> Option<usize> {
-    if candidates.is_empty() || per_candidate_sums.is_empty() {
+    if candidates.is_empty()
+        || per_candidate_sums.is_empty()
+        || !min_gap.is_finite()
+        || min_gap < 0.0
+    {
         return None;
     }
     if candidates.len() != per_candidate_sums.len() {
@@ -136,20 +150,25 @@ pub fn rerank(
         .iter()
         .map(|s| classifier.grounded_prob(&s.ratios()))
         .collect();
+    let baseline = scores[0];
+    if !baseline.is_finite() {
+        return None;
+    }
     let mut best = 0usize;
-    let mut best_score = scores[0];
+    let mut best_score = baseline;
     for (i, &s) in scores.iter().enumerate() {
-        if s > best_score {
+        if s.is_finite() && s > best_score {
             best_score = s;
             best = i;
         }
     }
     // Argmax candidate is index 0 (caller's convention).
-    if best == 0 {
-        return None;
-    }
-    let baseline = scores[0];
-    if best_score - baseline < min_gap {
+    if best == 0
+        || !matches!(
+            (best_score - baseline).partial_cmp(&min_gap),
+            Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+        )
+    {
         return None;
     }
     Some(best)
@@ -218,5 +237,29 @@ mod tests {
         };
         let picked = rerank(&[100, 200], &[s_hi, s_lo], &c, 0.1);
         assert!(picked.is_none(), "no rerank needed when argmax is grounded");
+    }
+
+    #[test]
+    fn ratios_and_rerank_sanitize_non_finite_inputs() {
+        let inf = AttentionSums {
+            lookback_sums: vec![f32::INFINITY, f32::NAN, 0.5],
+            rest_sums: vec![1.0, 1.0, f32::INFINITY],
+        };
+        let r = inf.ratios();
+        assert_eq!(r, vec![0.0, 0.0, 0.0]);
+
+        let c = GroundedClassifier::new(vec![1.0], 0.0).unwrap();
+        let s0 = AttentionSums {
+            lookback_sums: vec![0.500_000],
+            rest_sums: vec![0.500_000],
+        };
+        let s1 = AttentionSums {
+            lookback_sums: vec![0.500_001],
+            rest_sums: vec![0.499_999],
+        };
+        assert!(
+            rerank(&[1, 2], &[s0, s1], &c, f32::NAN).is_none(),
+            "NaN min_gap must never trigger spurious reranking"
+        );
     }
 }

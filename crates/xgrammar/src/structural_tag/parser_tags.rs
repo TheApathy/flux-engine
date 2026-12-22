@@ -87,11 +87,10 @@ impl StructuralTagParser {
             })?;
         let content_val = find(obj, "content")
             .ok_or_else(|| StructuralTagError::invalid("Tag format must have a content field"))?;
-        let content = self.parse_format(content_val)?;
         let end_val = find(obj, "end")
             .ok_or_else(|| StructuralTagError::invalid("Tag format must have an end field"))?;
-
         let end_strings = parse_end_field(end_val)?;
+        let content = self.parse_format(content_val)?;
         Ok(TagFormat {
             begin: begin.to_string(),
             content: Box::new(content),
@@ -171,7 +170,6 @@ impl StructuralTagParser {
         &mut self,
         obj: &[(String, JsonValue)],
     ) -> StructuralTagResult<Format> {
-        let tags = self.parse_tags(obj, "Tags with separator")?;
         let separator = find(obj, "separator")
             .and_then(JsonValue::as_str)
             .ok_or_else(|| {
@@ -181,6 +179,7 @@ impl StructuralTagParser {
             })?;
         let at_least_one = parse_bool_field(obj, "at_least_one")?;
         let stop_after_first = parse_bool_field(obj, "stop_after_first")?;
+        let tags = self.parse_tags(obj, "Tags with separator")?;
         Ok(Format::TagsWithSeparator {
             tags,
             separator: separator.to_string(),

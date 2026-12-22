@@ -128,6 +128,12 @@ impl TransformerModel {
             "image sequences require C1 ordinary/chunked prefill, not mixed forward"
         );
         anyhow::ensure!(
+            decode_tokens.len() == decode_seqs.len(),
+            "mixed_forward decode length mismatch: decode_tokens.len()={} != decode_seqs.len()={}",
+            decode_tokens.len(),
+            decode_seqs.len()
+        );
+        anyhow::ensure!(
             prefill_chunk_len > 0,
             "mixed_forward requires non-empty prefill chunk (got prefill_chunk_len=0)"
         );
@@ -412,14 +418,19 @@ impl TransformerModel {
             }
 
             let pinned_slice = stg.buffer.pinned_slice(prefill_upload_bytes)?;
+            let mut pinned_h2d_guard =
+                super::prefill_b::PinnedH2dCompletionGuard::new(self.gpu.as_ref(), stream);
+            pinned_h2d_guard.armed = true;
             // SAFETY: `pinned_slice` points into page-locked `stg.buffer` (model
             // lifetime), `prefill_meta_base` fits within `buffers.scratch()` per
-            // `MixedPrefillScratchLayout::new`, and `self.gpu.synchronize(stream)`
-            // below drains DMA before any reuse of `stg.buffer`.
+            // `MixedPrefillScratchLayout::new`, and `pinned_h2d_guard` +
+            // `self.gpu.synchronize(stream)` drain DMA before `stg` is unlocked.
             unsafe {
                 self.gpu
                     .copy_h2d_pinned_async(pinned_slice, prefill_meta_base, stream)?;
             }
+            self.gpu.synchronize(stream)?;
+            pinned_h2d_guard.armed = false;
         }
 
         if needs_paged {

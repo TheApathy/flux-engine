@@ -623,13 +623,18 @@ impl MoeLayer {
             max_m_tiles,
             stream,
         )?;
+        let inter_u = u32::try_from(inter)
+            .map_err(|_| anyhow::anyhow!("Qwen4 FP8 MoE inter={inter} exceeds u32"))?;
+        let silu_elems = te_u.checked_mul(inter_u).ok_or_else(|| {
+            anyhow::anyhow!("Qwen4 FP8 MoE silu_mul element count overflow ({te_u} * {inter_u})")
+        })?;
         ops::silu_mul(
             ctx.gpu,
             self.moe_act_mul,
             expert_gate_out,
             expert_up_out,
             expert_gate_out,
-            te_u * inter as u32,
+            silu_elems,
             stream,
         )?;
         ops::moe_fp8_grouped_gemm(

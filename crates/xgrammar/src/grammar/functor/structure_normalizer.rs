@@ -9,8 +9,17 @@
 
 use super::mutator::{MutatorState, OwnedExpr, rebuild_tag_dispatch};
 use super::normalizer::SingleElementExprEliminator;
+use crate::grammar::builder::CharacterClassElement;
 use crate::grammar::data::GrammarData;
 use crate::grammar::expr::GrammarExprType;
+
+/// Error returned when structure normalization encounters an unsupported AST.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NormalizeError {
+    /// A rule lookahead assertion has an expression kind that cannot be normalized.
+    #[error("{0}")]
+    UnsupportedLookahead(&'static str),
+}
 
 /// Structure-normalization pass.
 #[derive(Default)]
@@ -19,8 +28,8 @@ pub struct StructureNormalizer {
 }
 
 impl StructureNormalizer {
-    /// Run the pass: first `SingleElementExprEliminator`, then normalize.
-    pub fn apply(grammar: GrammarData) -> GrammarData {
+    /// Run the pass fallibly: first `SingleElementExprEliminator`, then normalize.
+    pub fn try_apply(grammar: GrammarData) -> Result<GrammarData, NormalizeError> {
         let grammar = SingleElementExprEliminator::apply(grammar);
         let mut p = Self::default();
         *p.st() = MutatorState::new(grammar);
@@ -35,7 +44,7 @@ impl StructureNormalizer {
             let body = p.st().base.owned_expr(rule.body_expr_id);
             let new_body = p.visit_rule_body(&body);
             p.st().builder.update_rule_body(i, new_body).expect("range");
-            let la = p.visit_lookahead(rule.lookahead_assertion_id);
+            let la = p.visit_lookahead(rule.lookahead_assertion_id)?;
             p.st()
                 .builder
                 .update_lookahead_assertion(i, la)
@@ -47,7 +56,17 @@ impl StructureNormalizer {
         }
         let root_name = p.st().base.root_rule().name.clone();
         let builder = std::mem::take(&mut p.st().builder);
-        builder.get(&root_name).expect("root")
+        Ok(builder.get(&root_name).expect("root"))
+    }
+
+    /// Run the pass: first `SingleElementExprEliminator`, then normalize.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a rule carries an unsupported lookahead assertion; prefer
+    /// [`Self::try_apply`] when normalizing untrusted grammars.
+    pub fn apply(grammar: GrammarData) -> GrammarData {
+        Self::try_apply(grammar).expect("structure normalization failed")
     }
 
     fn st(&mut self) -> &mut MutatorState {
@@ -55,22 +74,33 @@ impl StructureNormalizer {
             .get_or_insert_with(|| MutatorState::new(GrammarData::new()))
     }
 
-    fn visit_lookahead(&mut self, id: i32) -> i32 {
+    fn visit_lookahead(&mut self, id: i32) -> Result<i32, NormalizeError> {
         if id == -1 {
-            return -1;
+            return Ok(-1);
         }
         let e = self.st().base.owned_expr(id);
         match e.kind {
             GrammarExprType::Sequence => {
                 let ids = self.visit_sequence_(&e);
-                self.st().builder.add_sequence(&ids)
+                if ids.is_empty() {
+                    return Err(NormalizeError::UnsupportedLookahead(
+                        "Empty string in lookahead assertion is not supported",
+                    ));
+                }
+                Ok(self.st().builder.add_sequence(&ids))
             }
-            GrammarExprType::Choices => panic!("Choices in lookahead assertion not supported"),
-            GrammarExprType::EmptyStr => panic!("Empty string in lookahead assertion"),
-            GrammarExprType::TagDispatch => panic!("TagDispatch in lookahead assertion"),
+            GrammarExprType::Choices => Err(NormalizeError::UnsupportedLookahead(
+                "Choices in lookahead assertion are not supported",
+            )),
+            GrammarExprType::EmptyStr => Err(NormalizeError::UnsupportedLookahead(
+                "Empty string in lookahead assertion is not supported",
+            )),
+            GrammarExprType::TagDispatch => Err(NormalizeError::UnsupportedLookahead(
+                "TagDispatch in lookahead assertion is not supported",
+            )),
             _ => {
                 let elem = self.st().builder.add_grammar_expr(e.kind, &e.data);
-                self.st().builder.add_sequence(&[elem])
+                Ok(self.st().builder.add_sequence(&[elem]))
             }
         }
     }
@@ -79,8 +109,13 @@ impl StructureNormalizer {
         match e.kind {
             GrammarExprType::Sequence => {
                 let seq = self.visit_sequence_(e);
-                let s = self.st().builder.add_sequence(&seq);
-                self.st().builder.add_choices(&[s])
+                if seq.is_empty() {
+                    let empty = self.st().builder.add_empty_str();
+                    self.st().builder.add_choices(&[empty])
+                } else {
+                    let s = self.st().builder.add_sequence(&seq);
+                    self.st().builder.add_choices(&[s])
+                }
             }
             GrammarExprType::Choices => {
                 let ids = self.visit_choices_(e);
@@ -157,7 +192,17 @@ impl StructureNormalizer {
             let empty = self.st().builder.add_empty_str();
             new_choice_ids.insert(0, empty);
         }
-        assert!(!new_choice_ids.is_empty());
+        if new_choice_ids.is_empty() {
+            // An empty `Choices` denotes the empty language (accepts no string);
+            // represent it as an unsatisfiable negated full character class so
+            // downstream passes never see an empty `Choices` node.
+            let unsat = self
+                .st()
+                .builder
+                .add_character_class(&[CharacterClassElement::new(0, 0x10_FFFF)], true);
+            let seq = self.st().builder.add_sequence(&[unsat]);
+            new_choice_ids.push(seq);
+        }
         new_choice_ids
     }
 
@@ -247,5 +292,74 @@ mod tests {
         let g = parse_ebnf_default("root ::= \"\"\n").unwrap();
         let n = StructureNormalizer::apply(g);
         assert!(print_grammar(&n).contains("\"\""));
+    }
+
+    #[test]
+    fn try_apply_rejects_unsupported_lookahead_ast_without_panicking() {
+        use crate::grammar::builder::{GrammarBuilder, TagDispatchSpec};
+
+        // Choices lookahead
+        let mut b = GrammarBuilder::new();
+        let a = b.add_byte_string("a");
+        let a_seq = b.add_sequence(&[a]);
+        let body = b.add_choices(&[a_seq]);
+        let r = b.add_rule_named("root", body).unwrap();
+        let sb = b.add_byte_string("b");
+        let sb_seq = b.add_sequence(&[sb]);
+        let sc = b.add_byte_string("c");
+        let sc_seq = b.add_sequence(&[sc]);
+        let la_c = b.add_choices(&[sb_seq, sc_seq]);
+        b.update_lookahead_assertion(r, la_c).unwrap();
+        assert!(StructureNormalizer::try_apply(b.get("root").unwrap()).is_err());
+
+        // EmptyStr lookahead
+        let mut b = GrammarBuilder::new();
+        let a = b.add_byte_string("a");
+        let a_seq = b.add_sequence(&[a]);
+        let body = b.add_choices(&[a_seq]);
+        let r = b.add_rule_named("root", body).unwrap();
+        let la_e = b.add_empty_str();
+        b.update_lookahead_assertion(r, la_e).unwrap();
+        assert!(StructureNormalizer::try_apply(b.get("root").unwrap()).is_err());
+
+        // TagDispatch lookahead
+        let mut b = GrammarBuilder::new();
+        let a = b.add_byte_string("a");
+        let a_seq = b.add_sequence(&[a]);
+        let body = b.add_choices(&[a_seq]);
+        let r = b.add_rule_named("root", body).unwrap();
+        let td = b.add_tag_dispatch(&TagDispatchSpec {
+            tag_rule_pairs: vec![("x".to_string(), r)],
+            stop_eos: true,
+            stop_str: Vec::new(),
+            loop_after_dispatch: true,
+            excluded_str: Vec::new(),
+        });
+        b.update_lookahead_assertion(r, td).unwrap();
+        assert!(StructureNormalizer::try_apply(b.get("root").unwrap()).is_err());
+    }
+
+    #[test]
+    fn empty_sequence_body_emits_choices_of_empty_str() {
+        for ebnf in ["root ::= \"\" \"\"\n", "root ::= \"a\"{0}\n"] {
+            let g = parse_ebnf_default(ebnf).unwrap();
+            let n = StructureNormalizer::try_apply(g).unwrap();
+            let body = n.expr(n.root_rule().body_expr_id);
+            assert_eq!(body.kind, GrammarExprType::Choices);
+            assert_eq!(body.data.len(), 1);
+            assert_eq!(n.expr(body.data[0]).kind, GrammarExprType::EmptyStr);
+        }
+    }
+
+    #[test]
+    fn empty_choices_normalizes_without_panicking() {
+        use crate::grammar::builder::GrammarBuilder;
+        let mut b = GrammarBuilder::new();
+        let body = b.add_choices(&[]);
+        b.add_rule_named("root", body).unwrap();
+        let n = StructureNormalizer::try_apply(b.get("root").unwrap()).unwrap();
+        let body_expr = n.expr(n.root_rule().body_expr_id);
+        assert_eq!(body_expr.kind, GrammarExprType::Choices);
+        assert!(!body_expr.data.is_empty());
     }
 }

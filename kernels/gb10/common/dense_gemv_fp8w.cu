@@ -72,10 +72,19 @@ extern "C" __global__ void quantize_bf16_to_fp8(
         for (int w = 0; w < (int)(blockDim.x / WARP_SIZE); w++) {
             if (smem_q[w] > max_val) max_val = smem_q[w];
         }
-        // Scale: normalize weights to FP8 E4M3 range [-448, 448]
+        // Scale: normalize weights to FP8 E4M3 range [-448, 448].
+        // Check `scale > 0.0f` after division so FTZ-flushed subnormal scales
+        // (under --use_fast_math) do not produce inv_scale = +Inf and 0*Inf = NaN.
         float scale = (max_val > 0.0f) ? (max_val / 448.0f) : 1.0f;
+        float inv_scale;
+        if (scale > 0.0f) {
+            inv_scale = 1.0f / scale;
+        } else {
+            scale = 1.0f;
+            inv_scale = 0.0f;
+        }
         row_scales[row] = scale;
-        smem_q[0] = 1.0f / scale;  // broadcast inv_scale
+        smem_q[0] = inv_scale;  // broadcast inv_scale
     }
     __syncthreads();
     float inv_scale = smem_q[0];

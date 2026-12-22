@@ -49,6 +49,8 @@ pub(super) fn run_standard_chunk_loop(
     tool_call_end_token: Option<u32>,
     reflection_suppress_ids: &[u32],
     adaptive_sampling: bool,
+    kv_headroom_active: bool,
+    block_size: usize,
     completed_indices: &mut Vec<(usize, Option<u32>)>,
     did_mixed_step: &mut bool,
     ledger: &mut PrefillTickLedger,
@@ -142,8 +144,22 @@ pub(super) fn run_standard_chunk_loop(
         // `mixed_forward` enters the generic multi-row layer paths, which do
         // not yet implement Qwen4/mHC PLE, highway, or active-QSA semantics.
         && model.hc_mult() == 0;
-    let can_mix =
+    let mut can_mix =
         super::super::deterministic_batch_route::prefill_mixed_forward_allowed(det_batch, can_mix);
+    if can_mix && kv_headroom_active {
+        let prefill_blocks = super::super::kv_headroom::blocks_needed_for_next_rows(
+            p.seq.seq_len,
+            p.seq.block_table.len(),
+            chunk_len,
+            block_size,
+        );
+        can_mix = super::super::kv_headroom::ensure_blocks_for_mixed_forward(
+            model,
+            active,
+            prefill_blocks,
+            block_size,
+        );
+    }
 
     if can_mix {
         // Fused prefill+decode: its wall time is not "one chunk, then decode".

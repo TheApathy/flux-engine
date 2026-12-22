@@ -237,6 +237,14 @@ impl VarLoopHaltingController {
             f64::from(self.config.halting_threshold),
             self.config.gate_kind,
         );
+        if gate != VarLoopGateKind::FixedDepth {
+            for (slot, &tok) in self.frame.active.0.iter().enumerate() {
+                let g = logits[slot];
+                if !g.is_finite() {
+                    return Err(E::NonFiniteLogit(tok, g));
+                }
+            }
+        }
         let (mut next_active, mut newly_halted) = (Vec::with_capacity(n_act), 0usize);
         for (slot, &tok) in self.frame.active.0.iter().enumerate() {
             let src = &hidden[slot * h..(slot + 1) * h];
@@ -436,5 +444,34 @@ mod tests {
         assert_eq!((r2.accepted_tokens, r2.rejected_tokens), (2, 1));
         assert_eq!(r2.committed_seq_len, 4);
         assert!(c.rollback_to_accepted(&snap, 5).is_err());
+    }
+
+    #[test]
+    fn non_finite_logit_error_is_atomic_and_retry_matches_clean_run() {
+        for gate in [OuroCdf, PonderThreshold] {
+            for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                let mut c = Ctrl::try_new(mk_cfg(gate, 0.90), 2, 2).expect("ctrl");
+                let before = c.clone();
+                let hidden = [10.0, 20.0, 30.0, 40.0];
+                let err = c
+                    .step(0, &[0.0, bad], &hidden)
+                    .expect_err("non-finite logit must fail");
+                assert!(
+                    matches!(err, VarLoopHaltingError::NonFiniteLogit(1, _)),
+                    "unexpected error for gate={gate:?} bad={bad:?}: {err:?}"
+                );
+                assert_eq!(
+                    c, before,
+                    "controller state must be unchanged on NonFiniteLogit"
+                );
+
+                // Retry with valid logits must match a fresh controller bit-for-bit.
+                let mut clean = Ctrl::try_new(mk_cfg(gate, 0.90), 2, 2).expect("clean");
+                let out_retry = c.step(0, &[0.0, 0.0], &hidden).expect("retry");
+                let out_clean = clean.step(0, &[0.0, 0.0], &hidden).expect("clean step");
+                assert_eq!(out_retry, out_clean);
+                assert_eq!(c, clean);
+            }
+        }
     }
 }

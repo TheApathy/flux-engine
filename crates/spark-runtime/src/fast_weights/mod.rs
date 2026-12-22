@@ -221,6 +221,9 @@ fn read_expert_scalar_slab(
     tensors: &[header::TensorMeta],
     layout: &ExpertScalarSlabLayout,
 ) -> Result<Vec<u8>> {
+    /// Upper bound on one coalesced scalar-slab host read run (8 MiB) so a crafted
+    /// header with sparse scalar entries cannot force an unbounded host allocation.
+    const SCALAR_SLAB_MAX_RUN_BYTES: u64 = 8 * 1024 * 1024;
     anyhow::ensure!(
         tensors.len() == layout.offsets.len(),
         "fast-loader scalar slab layout does not match tensor list"
@@ -238,11 +241,16 @@ fn read_expert_scalar_slab(
         let mut run_file_end = run_file_start
             .checked_add(tensors[idx].len as u64)
             .ok_or_else(|| anyhow::anyhow!("fast-loader scalar slab file range overflow"))?;
+        anyhow::ensure!(
+            run_file_end - run_file_start <= SCALAR_SLAB_MAX_RUN_BYTES,
+            "fast-loader scalar slab entry exceeds maximum run length ({SCALAR_SLAB_MAX_RUN_BYTES} bytes)"
+        );
         let mut last_candidate_end = idx + 1;
         idx += 1;
         while idx < tensors.len() {
             if layout.offsets[idx].is_none() {
-                // Allow skipping small non-candidate gaps if another candidate follows soon.
+                // Allow skipping small non-candidate gaps if another candidate follows soon
+                // and keeps the total coalesced read within `SCALAR_SLAB_MAX_RUN_BYTES`.
                 let mut lookahead = idx + 1;
                 while lookahead < tensors.len() && layout.offsets[lookahead].is_none() {
                     lookahead += 1;
@@ -250,6 +258,10 @@ fn read_expert_scalar_slab(
                 if lookahead < tensors.len()
                     && tensors[lookahead].abs_offset >= run_file_end
                     && tensors[lookahead].abs_offset - run_file_end <= SCALAR_SLAB_MAX_GAP_BYTES
+                    && let Some(lookahead_end) = tensors[lookahead]
+                        .abs_offset
+                        .checked_add(tensors[lookahead].len as u64)
+                    && lookahead_end - run_file_start <= SCALAR_SLAB_MAX_RUN_BYTES
                 {
                     idx = lookahead;
                     continue;
@@ -261,10 +273,14 @@ fn read_expert_scalar_slab(
             {
                 break;
             }
-            run_file_end = tensors[idx]
+            let candidate_end = tensors[idx]
                 .abs_offset
                 .checked_add(tensors[idx].len as u64)
                 .ok_or_else(|| anyhow::anyhow!("fast-loader scalar slab file range overflow"))?;
+            if candidate_end - run_file_start > SCALAR_SLAB_MAX_RUN_BYTES {
+                break;
+            }
+            run_file_end = candidate_end;
             idx += 1;
             last_candidate_end = idx;
         }
@@ -517,6 +533,13 @@ impl WeightLoader for FastSafetensorsLoader {
                 );
             }
         }
+        for path in &mut shard_files {
+            let shard_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .context("invalid safetensors shard filename")?;
+            *path = crate::weights::loader::resolve_shard_path(model_dir, shard_name)?;
+        }
 
         let shards_to_tensors: Option<HashMap<String, HashSet<String>>> =
             tensor_to_shard.map(|map| {
@@ -535,7 +558,22 @@ impl WeightLoader for FastSafetensorsLoader {
         let parsed_shards =
             parse_shards_parallel(&shard_files, shards_to_tensors.as_ref(), &skip_fn)?;
 
-        let extra = model_dir.join("extra_weights.safetensors");
+        let extra_raw = model_dir.join("extra_weights.safetensors");
+        let extra_path = if extra_raw.exists() {
+            Some(crate::weights::loader::resolve_shard_path(
+                model_dir,
+                "extra_weights.safetensors",
+            )?)
+        } else {
+            None
+        };
+        // Parse and filter `extra_weights.safetensors` with `skip_fn` BEFORE pre-flight
+        // so its bytes and FP8 fraction are accounted for in OOM admission.
+        let extra_shards = if let Some(ref extra) = extra_path {
+            parse_shards_parallel(std::slice::from_ref(extra), None, &skip_fn)?
+        } else {
+            Vec::new()
+        };
         let mut routed_load = if self.grouped_routed_originals {
             anyhow::ensure!(
                 gpu.supports_grouped_backing(),
@@ -547,16 +585,18 @@ impl WeightLoader for FastSafetensorsLoader {
             );
             Some(RoutedBackingLoad::plan_from_parsed(
                 &parsed_shards,
-                extra.exists().then_some(extra.as_path()),
+                extra_path.as_deref(),
             )?)
         } else {
             None
         };
 
         // Pre-flight OOM estimate (identical to SafetensorsLoader, computed
-        // from the already-parsed headers without re-reading disk).
+        // from the already-parsed headers without re-reading disk, including
+        // `extra_weights.safetensors` and validating `peak_memory_multiplier`).
         {
-            let (estimated, has_fp8) = estimate_load_and_fp8_from_parsed(&parsed_shards)?;
+            let (estimated, has_fp8) =
+                estimate_load_and_fp8_from_parsed_pair(&parsed_shards, &extra_shards)?;
             let mult = self
                 .peak_memory_multiplier
                 .unwrap_or(if has_fp8 { 1.5 } else { 1.3 });
@@ -567,10 +607,15 @@ impl WeightLoader for FastSafetensorsLoader {
             let grouped_overhead = routed_load
                 .as_ref()
                 .map_or(0, RoutedBackingLoad::overhead_bytes);
-            let peak = ((estimated as f64 * mult) as usize)
-                .checked_add(construction)
-                .and_then(|n| n.checked_add(grouped_overhead))
-                .context("fast-load peak estimate overflow")?;
+            let total_construction = construction
+                .checked_add(grouped_overhead)
+                .context("fast-load construction + grouped overhead overflow")?;
+            let (peak, required) = crate::weights::loader::combined_admission_bytes(
+                estimated,
+                mult,
+                total_construction,
+                oom_reserve_bytes,
+            )?;
             let free = gpu.free_memory()?;
             let gib = |b: usize| b as f64 / (1024.0 * 1024.0 * 1024.0);
             tracing::info!(
@@ -587,7 +632,7 @@ impl WeightLoader for FastSafetensorsLoader {
                 has_fp8,
             );
             crate::progress::preflight(gib(estimated), gib(free));
-            if peak.saturating_add(oom_reserve_bytes) > free {
+            if required > free {
                 bail!(
                     "OOM pre-flight: peak {:.2} GB ({:.2} GB weights × {:.1}x \
                      + {:.2} GB retained model-construction buffers \
@@ -609,7 +654,11 @@ impl WeightLoader for FastSafetensorsLoader {
         // Flash-Next has roughly 300k expert tensors, and growing the map at the
         // ~200k boundary while 50+ GiB of UVM is resident can turn a sub-second
         // rehash into minutes of unified-memory pressure.
-        let expected_tensors: usize = parsed_shards.iter().map(|(_, _, t)| t.len()).sum();
+        let expected_tensors: usize = parsed_shards
+            .iter()
+            .chain(extra_shards.iter())
+            .map(|(_, _, t)| t.len())
+            .sum();
         let mut weights: HashMap<String, WeightTensor> = HashMap::with_capacity(expected_tensors);
         let mut host_scalars: HashMap<String, f32> = HashMap::new();
         if expected_tensors > 0 {
@@ -648,22 +697,18 @@ impl WeightLoader for FastSafetensorsLoader {
             routed_load.as_mut(),
         )?;
 
-        // Extra weights (e.g. MTP grafted from another quantization).
-        if extra.exists() {
+        // Extra weights (e.g. MTP grafted from another quantization), reusing the
+        // pre-flight-filtered header inventory and real `oom_reserve_bytes`.
+        if !extra_shards.is_empty() {
             tracing::info!("Fast-loading extra_weights.safetensors");
-            let mut extra_file = File::open(&extra)
-                .with_context(|| format!("Failed to open {}", extra.display()))?;
-            let extra_size = extra_file.metadata()?.len();
-            let extra_tensors = parse_header(&mut extra_file)?;
             let mut extra_offload = false;
-            let extra_shards = vec![(extra, extra_size, extra_tensors)];
             load_shards_zerocopy(
                 &extra_shards,
                 gpu,
                 self.try_direct_io,
                 direct_io_tensor_cap,
                 initial_free,
-                0,
+                oom_reserve_bytes,
                 &mut weights,
                 &mut host_scalars,
                 &mut extra_offload,
@@ -785,14 +830,14 @@ fn parse_shards_parallel(
 }
 
 /// Compute total estimated weight bytes and whether >50% of bytes are FP8
-/// directly from already-parsed shard headers (exact parity with
-/// `estimate_load_bytes` + `estimate_has_fp8` without re-reading files).
-fn estimate_load_and_fp8_from_parsed(
+/// across primary + optional extra shard inventories.
+fn estimate_load_and_fp8_from_parsed_pair(
     parsed_shards: &[(PathBuf, u64, Vec<header::TensorMeta>)],
+    extra_shards: &[(PathBuf, u64, Vec<header::TensorMeta>)],
 ) -> Result<(usize, bool)> {
     let mut total_bytes = 0usize;
     let mut fp8_bytes = 0usize;
-    for (_, _, tensors) in parsed_shards {
+    for (_, _, tensors) in parsed_shards.iter().chain(extra_shards.iter()) {
         for meta in tensors {
             total_bytes = total_bytes
                 .checked_add(meta.len)
@@ -1006,7 +1051,7 @@ fn load_shards_zerocopy<'a>(
                 direct_io_tensor_cap
             );
         }
-        let shard_jobs = build_shard_jobs(shard_idx, &tensors_for_reader);
+        let shard_jobs = build_shard_jobs(shard_idx, &tensors_for_reader)?;
         shard_has_jobs[shard_idx] = !shard_jobs.is_empty();
         shard_fds.push(ShardFdSlot::new(
             shard_path.clone(),
@@ -1088,7 +1133,8 @@ fn load_shards_zerocopy<'a>(
     };
     let (pinned_seed, remaining_ring_slots, ring_slot_bytes) =
         allocate_pinned_ring_seed(gpu, jobs.len(), max_run_bytes, desired_ring_slots)?;
-    let pool = ZeroCopyReaderPool::new(pinned_seed);
+    let total_ring_slots = pinned_seed.len().saturating_add(remaining_ring_slots);
+    let pool = ZeroCopyReaderPool::new(pinned_seed, total_ring_slots);
     let alloc_ahead = AllocAheadPool::new(alloc_requests);
     let mut submitter = ZeroCopySubmitter::new(gpu)?;
     let num_workers = jobs.len().min(ZERO_COPY_READ_WORKERS);
@@ -1113,6 +1159,15 @@ fn load_shards_zerocopy<'a>(
         }
         if remaining_ring_slots > 0 {
             scope.spawn(move || {
+                struct GrowerPanicGuard<'r>(&'r ZeroCopyReaderPool);
+                impl Drop for GrowerPanicGuard<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.record_worker_panic("pinned ring grower worker");
+                        }
+                    }
+                }
+                let _panic_guard = GrowerPanicGuard(pool_ref);
                 if let Err(err) = gpu.bind_to_thread() {
                     pool_ref.record_error(err);
                     return;
@@ -1716,5 +1771,92 @@ mod tests {
             HYPOTHETICAL_ALLOCATION_QUANTUM_BYTES
         );
         assert_eq!(hypothetical_64k_round_up(usize::MAX), usize::MAX);
+    }
+
+    fn write_test_shard(dir: &Path, filename: &str, tensors: &[(&str, usize)]) {
+        use std::io::Write;
+        let mut header = serde_json::Map::new();
+        let mut data = Vec::new();
+        for &(name, bytes) in tensors {
+            let start = data.len();
+            data.resize(start + bytes, name.as_bytes()[0]);
+            header.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": "U8",
+                    "shape": [bytes],
+                    "data_offsets": [start, data.len()]
+                }),
+            );
+        }
+        let header_bytes = serde_json::to_vec(&header).unwrap();
+        let mut file = File::create(dir.join(filename)).unwrap();
+        file.write_all(&(header_bytes.len() as u64).to_le_bytes())
+            .unwrap();
+        file.write_all(&header_bytes).unwrap();
+        file.write_all(&data).unwrap();
+    }
+
+    #[test]
+    fn fast_loader_rejects_invalid_peak_memory_multiplier() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("spark-fast-mult-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        write_test_shard(&dir, "model.safetensors", &[("a", 64)]);
+
+        let gpu = crate::gpu::mock::MockGpuBackend::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 0.5] {
+            let mut loader = FastSafetensorsLoader::new();
+            loader.try_direct_io = false;
+            loader.peak_memory_multiplier = Some(bad);
+            assert!(
+                loader.load(&dir, &gpu, 0).is_err(),
+                "invalid peak_memory_multiplier {bad} must be rejected"
+            );
+        }
+        assert_eq!(gpu.alloc_count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fast_loader_includes_extra_weights_in_preflight_skip_and_oom_reserve() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("spark-fast-extra-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        write_test_shard(&dir, "model.safetensors", &[("a", 64)]);
+        write_test_shard(
+            &dir,
+            "extra_weights.safetensors",
+            &[("mtp.keep", 36), ("mtp.drop", 100)],
+        );
+
+        let gpu = crate::gpu::mock::MockGpuBackend::new();
+        let mock_free = gpu.free_memory().unwrap();
+        // Combined bytes = 64 + 36 + 100 = 200; budget = 100 -> must fail pre-flight with 0 allocs.
+        let mut loader = FastSafetensorsLoader::new();
+        loader.try_direct_io = false;
+        loader.peak_memory_multiplier = Some(1.0);
+        let err = loader.load(&dir, &gpu, mock_free - 100).err().unwrap();
+        assert!(format!("{err:#}").contains("OOM pre-flight"), "{err:#}");
+        assert_eq!(gpu.alloc_count(), 0);
+
+        // With extra_skip dropping `mtp.drop` (100 B), remaining 64 + 36 = 100 B fits exactly,
+        // and `mtp.drop` is not loaded into the store.
+        loader.extra_skip = Some(std::sync::Arc::new(|name| name == "mtp.drop"));
+        let store = loader.load(&dir, &gpu, mock_free - 100).unwrap();
+        assert!(store.contains("a"));
+        assert!(store.contains("mtp.keep"));
+        assert!(!store.contains("mtp.drop"));
+        assert_eq!(store.len(), 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

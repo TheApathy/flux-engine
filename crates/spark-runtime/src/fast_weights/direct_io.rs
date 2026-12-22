@@ -31,23 +31,27 @@ unsafe impl Send for AlignedBuffer {}
 unsafe impl Sync for AlignedBuffer {}
 
 impl AlignedBuffer {
-    fn new(cap_bytes: usize) -> Self {
+    fn try_new(cap_bytes: usize) -> Result<Self> {
         let cap = cap_bytes
             .max(1)
             .checked_next_multiple_of(O_DIRECT_ALIGN)
-            .expect("AlignedBuffer size overflow");
-        let layout = Layout::from_size_align(cap, O_DIRECT_ALIGN).expect("valid layout");
+            .ok_or_else(|| anyhow::anyhow!("AlignedBuffer size overflow ({cap_bytes} bytes)"))?;
+        if cap > (isize::MAX as usize).saturating_sub(O_DIRECT_ALIGN) {
+            bail!("AlignedBuffer request exceeds maximum addressable layout ({cap} bytes)");
+        }
+        let layout = Layout::from_size_align(cap, O_DIRECT_ALIGN)
+            .map_err(|e| anyhow::anyhow!("AlignedBuffer invalid layout ({cap} bytes): {e}"))?;
         // SAFETY: `cap >= O_DIRECT_ALIGN > 0`, so `layout.size()` is strictly non-zero.
         let ptr = unsafe { alloc(layout) };
         if ptr.is_null() {
-            std::alloc::handle_alloc_error(layout);
+            bail!("AlignedBuffer allocation failed ({cap} bytes)");
         }
-        Self {
+        Ok(Self {
             ptr,
             cap,
             initialized: 0,
             layout,
-        }
+        })
     }
 
     pub(super) fn as_slice(&self) -> &[u8] {
@@ -133,7 +137,7 @@ pub(super) fn read_tensor_aligned(
         (abs_offset, len, 0usize)
     };
 
-    let mut buf = AlignedBuffer::new(window_len);
+    let mut buf = AlignedBuffer::try_new(window_len)?;
     let mut filled = 0usize;
     while filled < window_len {
         let off = window_start
@@ -270,4 +274,19 @@ pub(super) fn read_into_slice(
         );
     }
     Ok(slice_off)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_buffer_try_new_rejects_overflow_and_oversized_requests() {
+        assert!(AlignedBuffer::try_new(usize::MAX).is_err());
+        assert!(AlignedBuffer::try_new(usize::MAX - O_DIRECT_ALIGN + 1).is_err());
+        assert!(AlignedBuffer::try_new(isize::MAX as usize).is_err());
+        let ok = AlignedBuffer::try_new(4096).expect("small aligned allocation must succeed");
+        assert!(ok.cap >= 4096);
+        assert_eq!(ok.as_slice().len(), 0);
+    }
 }

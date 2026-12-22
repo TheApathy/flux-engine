@@ -140,9 +140,35 @@ fn non_utf8_env_refuses_instead_of_vanishing() {
         r,
         vec![Refusal::NonUtf8Env("ATLAS_QWEN4_PREFILL_ATTN_FI".into())]
     );
-    let ok = super::env_snapshot([(OsString::from("FLUX_RECIPE"), OsString::from("/r.toml"))])
-        .expect("ok");
-    assert!(ok.is_empty(), "FLUX_RECIPE itself is not a gate");
+    let ok = super::env_snapshot([
+        (OsString::from("FLUX_RECIPE"), OsString::from("/r.toml")),
+        (OsString::from("ATLAS_RECIPE"), OsString::from("/r.toml")),
+    ])
+    .expect("ok");
+    assert!(ok.is_empty(), "FLUX_RECIPE/ATLAS_RECIPE are not gates");
+}
+
+#[test]
+fn cli_defaults_disables_clap_env_lookup() {
+    use clap::CommandFactory as _;
+    let cmd = crate::cli::ServeArgs::command().mut_args(|arg| arg.env(None::<&'static str>));
+    assert!(
+        cmd.get_arguments().all(|arg| arg.get_env().is_none()),
+        "cli_defaults must strip Clap env bindings so ATLAS_LOOP_* cannot poison defaults"
+    );
+    let defaults = super::cli_defaults();
+    assert_eq!(
+        defaults.get("--loop-adapter").map(String::as_str),
+        Some("unset")
+    );
+    assert_eq!(
+        defaults.get("--loop-passes").map(String::as_str),
+        Some("unset")
+    );
+    assert_eq!(
+        defaults.get("--loop-cd-weight").map(String::as_str),
+        Some("unset")
+    );
 }
 
 #[test]

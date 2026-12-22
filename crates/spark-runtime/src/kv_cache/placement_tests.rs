@@ -205,3 +205,28 @@ fn failed_placed_pool_allocation_releases_both_arenas_and_can_retry() {
         assert_eq!(gpu.invalid_free_count(), 0);
     }
 }
+
+#[test]
+fn plan_ordered_skips_overflowing_footprints_and_deduplicates_keys() {
+    let dup = vec![
+        (KvBuffer::K(0), MIB),
+        (KvBuffer::K(0), MIB),
+        (KvBuffer::K(1), MIB),
+        (KvBuffer::K(2), usize::MAX),
+    ];
+    // 2 MiB capacity fits both K(0) and K(1); duplicate K(0) must not double-charge
+    // and K(2) with usize::MAX must be skipped rather than wrapping to footprint 0.
+    let placement = KvPlacement::plan_ordered(&dup, 2 * MIB, CarveoutOrder::Latent);
+    assert!(placement.contains(KvBuffer::K(0)));
+    assert!(placement.contains(KvBuffer::K(1)));
+    assert!(!placement.contains(KvBuffer::K(2)));
+    assert_eq!(placement.carved_bytes(&dup), 2 * MIB);
+
+    // Overflowing k_slots * block_bytes saturates cleanly without panicking.
+    let cfg = kv_cfg(1, KvCacheDtype::Bf16);
+    let saturated = PagedKvCache::buffer_sizes_with_k_slots(&cfg, usize::MAX, usize::MAX, false);
+    assert_eq!(saturated[0].1, usize::MAX);
+    assert_eq!(saturated[1].1, usize::MAX);
+    let none_placed = KvPlacement::plan_ordered(&saturated, usize::MAX, CarveoutOrder::Latent);
+    assert!(none_placed.is_empty());
+}

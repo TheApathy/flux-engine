@@ -78,8 +78,18 @@ pub(crate) fn candidate_order() -> CandidateOrder {
     })
 }
 
+#[inline]
+fn canonical_zero(v: f32) -> f32 {
+    if v == 0.0 { 0.0 } else { v }
+}
+
 fn legacy_desc(a: &(u32, f32), b: &(u32, f32)) -> Ordering {
-    b.1.partial_cmp(&a.1).unwrap_or(Ordering::Equal)
+    match (a.1.is_nan(), b.1.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => canonical_zero(b.1).total_cmp(&canonical_zero(a.1)),
+    }
 }
 
 /// Logit descending, then id ascending. Candidates are finite (the sampler

@@ -70,11 +70,15 @@ pub fn parse_mistral_params(json: &str) -> Result<ModelConfig> {
         .and_then(|m| m.get("num_shared_experts"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as usize;
-    let shared_expert_size = if num_shared_experts > 0 {
-        expert_hidden_dim
-    } else {
-        0
-    };
+    let shared_expert_size = num_shared_experts
+        .checked_mul(expert_hidden_dim)
+        .context("mistral shared_expert_intermediate_size overflow")?;
+
+    anyhow::ensure!(
+        (1..=super::super::MAX_HIDDEN_LAYERS).contains(&n_layers),
+        "mistral n_layers ({n_layers}) out of valid range 1..={}",
+        super::super::MAX_HIDDEN_LAYERS
+    );
 
     // All layers are attention+MoE for Mistral (no SSM)
     let layer_types = vec![LayerType::FullAttention; n_layers];
@@ -167,4 +171,42 @@ pub fn parse_mistral_params(json: &str) -> Result<ModelConfig> {
 
     finalize_config(&mut config, &raw)?;
     Ok(config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mistral_scales_shared_experts_and_rejects_huge_layers_or_overflow() {
+        let json = r#"{
+            "dim": 256,
+            "n_heads": 4,
+            "n_kv_heads": 2,
+            "n_layers": 2,
+            "head_dim": 64,
+            "vocab_size": 1000,
+            "hidden_dim": 512,
+            "moe": {
+                "num_experts": 8,
+                "num_experts_per_tok": 2,
+                "expert_hidden_dim": 128,
+                "num_shared_experts": 3
+            }
+        }"#;
+        let cfg = parse_mistral_params(json).expect("valid mistral params");
+        assert_eq!(cfg.shared_expert_intermediate_size, 384);
+
+        let huge_layers = r#"{"dim":256,"n_heads":4,"n_layers":18446744073709551615}"#;
+        assert!(parse_mistral_params(huge_layers).is_err());
+
+        let overflow_shared = r#"{
+            "dim": 256,
+            "n_heads": 4,
+            "n_layers": 1,
+            "vocab_size": 1000,
+            "moe": { "expert_hidden_dim": 2, "num_shared_experts": 18446744073709551615 }
+        }"#;
+        assert!(parse_mistral_params(overflow_shared).is_err());
+    }
 }

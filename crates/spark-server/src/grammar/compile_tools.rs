@@ -66,7 +66,8 @@ impl GrammarEngine {
                 raw_schema
             };
 
-            let begin = format!(r#"<tool_call>{{"name":"{name}","arguments":"#);
+            let escaped_name = json_escaped_tool_name(name)?;
+            let begin = format!("<tool_call>{{\"name\":{escaped_name},\"arguments\":");
             tag_entries.push(serde_json::json!({
                 "type": "tag",
                 "begin": begin,
@@ -145,7 +146,8 @@ impl GrammarEngine {
                 raw_schema
             };
 
-            let begin = format!(r#"{{"name":"{name}","arguments":"#);
+            let escaped_name = json_escaped_tool_name(name)?;
+            let begin = format!("{{\"name\":{escaped_name},\"arguments\":");
             tag_entries.push(serde_json::json!({
                 "type": "tag",
                 "begin": begin,
@@ -232,6 +234,7 @@ impl GrammarEngine {
         }
 
         for st in &sanitized_tools {
+            validate_tag_tool_name(&st.name, "qwen3_coder", &['<', '>', '\n', '\r', '\0'])?;
             let begin = format!("<tool_call>\n<function={}>\n", st.name);
             let end = "\n</function>\n</tool_call>";
             tag_entries.push(serde_json::json!({
@@ -393,6 +396,11 @@ impl GrammarEngine {
             };
 
             // Gemma-4 sentinel tokens frame the call; JSON body in between.
+            validate_tag_tool_name(
+                name,
+                "gemma4",
+                &['{', '}', '<', '>', '\n', '\r', '\0', ' ', '\t'],
+            )?;
             let begin = format!("<|tool_call>call:{name}");
             let end = "<tool_call|>";
             tag_entries.push(serde_json::json!({
@@ -484,6 +492,7 @@ impl GrammarEngine {
                 continue;
             }
 
+            validate_tag_tool_name(name, "minimax_xml", &['"', '<', '>', '\n', '\r', '\0'])?;
             let begin = format!("<minimax:tool_call>\n<invoke name=\"{name}\">");
             let end = "</invoke>\n</minimax:tool_call>";
             tag_entries.push(serde_json::json!({
@@ -530,17 +539,16 @@ impl GrammarEngine {
         response_format: &crate::api::ResponseFormatConstraint,
     ) -> Result<CompiledGrammar, GrammarError> {
         let sanitized = sanitize_tools(tools)?;
-        let tag_entries: Vec<serde_json::Value> = sanitized
-            .iter()
-            .map(|st| {
-                serde_json::json!({
-                    "type": "tag",
-                    "begin": format!(r#"<tool_call>{{"name":"{}","arguments":"#, st.name),
-                    "content": {"type": "json_schema", "json_schema": st.schema},
-                    "end": "}</tool_call>",
-                })
-            })
-            .collect();
+        let mut tag_entries = Vec::with_capacity(sanitized.len());
+        for st in &sanitized {
+            let escaped_name = json_escaped_tool_name(&st.name)?;
+            tag_entries.push(serde_json::json!({
+                "type": "tag",
+                "begin": format!("<tool_call>{{\"name\":{escaped_name},\"arguments\":"),
+                "content": {"type": "json_schema", "json_schema": st.schema},
+                "end": "}</tool_call>",
+            }));
+        }
         self.compile_structural_tag_or_response_format(
             &tag_entries,
             stop_after_first,
@@ -556,17 +564,16 @@ impl GrammarEngine {
         response_format: &crate::api::ResponseFormatConstraint,
     ) -> Result<CompiledGrammar, GrammarError> {
         let sanitized = sanitize_tools(tools)?;
-        let tag_entries: Vec<serde_json::Value> = sanitized
-            .iter()
-            .map(|st| {
-                serde_json::json!({
-                    "type": "tag",
-                    "begin": format!(r#"{{"name":"{}","arguments":"#, st.name),
-                    "content": {"type": "json_schema", "json_schema": st.schema},
-                    "end": "}",
-                })
-            })
-            .collect();
+        let mut tag_entries = Vec::with_capacity(sanitized.len());
+        for st in &sanitized {
+            let escaped_name = json_escaped_tool_name(&st.name)?;
+            tag_entries.push(serde_json::json!({
+                "type": "tag",
+                "begin": format!("{{\"name\":{escaped_name},\"arguments\":"),
+                "content": {"type": "json_schema", "json_schema": st.schema},
+                "end": "}",
+            }));
+        }
         self.compile_structural_tag_or_response_format(
             &tag_entries,
             stop_after_first,
@@ -586,17 +593,16 @@ impl GrammarEngine {
         response_format: &crate::api::ResponseFormatConstraint,
     ) -> Result<CompiledGrammar, GrammarError> {
         let sanitized = sanitize_tools(tools)?;
-        let tag_entries: Vec<serde_json::Value> = sanitized
-            .iter()
-            .map(|st| {
-                serde_json::json!({
-                    "type": "tag",
-                    "begin": format!("<tool_call>\n<function={}>\n", st.name),
-                    "content": {"type": "qwen_xml_parameter", "json_schema": st.schema},
-                    "end": "\n</function>\n</tool_call>",
-                })
-            })
-            .collect();
+        let mut tag_entries = Vec::with_capacity(sanitized.len());
+        for st in &sanitized {
+            validate_tag_tool_name(&st.name, "qwen3_coder", &['<', '>', '\n', '\r', '\0'])?;
+            tag_entries.push(serde_json::json!({
+                "type": "tag",
+                "begin": format!("<tool_call>\n<function={}>\n", st.name),
+                "content": {"type": "qwen_xml_parameter", "json_schema": st.schema},
+                "end": "\n</function>\n</tool_call>",
+            }));
+        }
 
         match self.compile_structural_tag_or_response_format(
             &tag_entries,
@@ -639,17 +645,20 @@ impl GrammarEngine {
         response_format: &crate::api::ResponseFormatConstraint,
     ) -> Result<CompiledGrammar, GrammarError> {
         let sanitized = sanitize_tools(tools)?;
-        let tag_entries: Vec<serde_json::Value> = sanitized
-            .iter()
-            .map(|st| {
-                serde_json::json!({
-                    "type": "tag",
-                    "begin": format!("<|tool_call>call:{}", st.name),
-                    "content": {"type": "json_schema", "json_schema": st.schema},
-                    "end": "<tool_call|>",
-                })
-            })
-            .collect();
+        let mut tag_entries = Vec::with_capacity(sanitized.len());
+        for st in &sanitized {
+            validate_tag_tool_name(
+                &st.name,
+                "gemma4",
+                &['{', '}', '<', '>', '\n', '\r', '\0', ' ', '\t'],
+            )?;
+            tag_entries.push(serde_json::json!({
+                "type": "tag",
+                "begin": format!("<|tool_call>call:{}", st.name),
+                "content": {"type": "json_schema", "json_schema": st.schema},
+                "end": "<tool_call|>",
+            }));
+        }
         self.compile_structural_tag_or_response_format(
             &tag_entries,
             stop_after_first,
@@ -680,6 +689,7 @@ impl GrammarEngine {
                 tracing::warn!("Skipping tool '{name}' in grammar — schema unsanitizable");
                 continue;
             }
+            validate_tag_tool_name(name, "minimax_xml", &['"', '<', '>', '\n', '\r', '\0'])?;
             tag_entries.push(serde_json::json!({
                 "type": "tag",
                 "begin": format!("<minimax:tool_call>\n<invoke name=\"{name}\">"),
@@ -752,4 +762,59 @@ fn sanitize_tools(tools: &[ToolDefinition]) -> Result<Vec<SanitizedTool>, Gramma
 pub(super) fn tag_policy(use_triggers: bool, stop_after_first: bool) -> (bool, bool) {
     let at_least_one = !use_triggers;
     (at_least_one, stop_after_first || at_least_one)
+}
+
+fn json_escaped_tool_name(name: &str) -> Result<String, GrammarError> {
+    if name.is_empty() {
+        return Err(GrammarError::InvalidSchema(
+            "tool name must not be empty".to_owned(),
+        ));
+    }
+    serde_json::to_string(name)
+        .map_err(|e| GrammarError::InvalidSchema(format!("invalid tool name {name:?}: {e}")))
+}
+
+fn validate_tag_tool_name(
+    name: &str,
+    format: &str,
+    forbidden: &[char],
+) -> Result<(), GrammarError> {
+    if name.is_empty() {
+        return Err(GrammarError::InvalidSchema(format!(
+            "{format} tool name must not be empty"
+        )));
+    }
+    if let Some(ch) = name.chars().find(|c| forbidden.contains(c)) {
+        return Err(GrammarError::InvalidSchema(format!(
+            "{format} tool name {name:?} contains illegal delimiter character {ch:?}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tool_name_tests {
+    use super::{json_escaped_tool_name, validate_tag_tool_name};
+
+    #[test]
+    fn json_escaped_tool_name_escapes_quotes_and_backslashes() {
+        let escaped = json_escaped_tool_name(r#"a"b\c"#).expect("valid JSON string");
+        assert_eq!(escaped, r#""a\"b\\c""#);
+        let wire = format!(r#"{{"name":{escaped},"arguments":{{}}}}"#);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&wire).expect("escaped tool name must form valid JSON");
+        assert_eq!(parsed["name"], r#"a"b\c"#);
+        assert!(json_escaped_tool_name("").is_err());
+    }
+
+    #[test]
+    fn validate_tag_tool_name_rejects_delimiters_and_allows_identifiers() {
+        assert!(
+            validate_tag_tool_name("mcp__fs__read-file.v1", "qwen3_coder", &['<', '>']).is_ok()
+        );
+        assert!(validate_tag_tool_name("bad>name", "qwen3_coder", &['<', '>']).is_err());
+        assert!(validate_tag_tool_name("bad\"name", "minimax_xml", &['"', '<', '>']).is_err());
+        assert!(validate_tag_tool_name("bad{name", "gemma4", &['{', '}', '<', '>']).is_err());
+        assert!(validate_tag_tool_name("", "gemma4", &['{', '}']).is_err());
+    }
 }

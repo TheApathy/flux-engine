@@ -40,13 +40,16 @@ impl WeightLoader for SafetensorsLoader {
             .map(read_index_shards)
             .transpose()?;
         if let Some(shards) = &indexed_shards {
-            let mut files: Vec<_> = shards.keys().map(|name| model_dir.join(name)).collect();
+            let mut files = Vec::with_capacity(shards.len());
+            for name in shards.keys() {
+                files.push(resolve_shard_path(model_dir, name)?);
+            }
             files.sort();
             shard_files = files;
         } else {
             let single = model_dir.join("model.safetensors");
             if single.exists() {
-                shard_files = vec![single];
+                shard_files = vec![resolve_shard_path(model_dir, "model.safetensors")?];
             } else {
                 // Try both model.safetensors-* and consolidated-* shard patterns
                 let mut shards: Vec<_> = std::fs::read_dir(model_dir)?
@@ -72,7 +75,11 @@ impl WeightLoader for SafetensorsLoader {
         }
 
         let extra = model_dir.join("extra_weights.safetensors");
-        let extra_exists = extra.exists();
+        let extra = if extra.exists() {
+            Some(resolve_shard_path(model_dir, "extra_weights.safetensors")?)
+        } else {
+            None
+        };
 
         // Pre-flight OOM estimate: scan safetensor headers (no data) to compute
         // total bytes this rank will load, then apply a model-building overhead
@@ -92,8 +99,8 @@ impl WeightLoader for SafetensorsLoader {
         // and arrive as absolute bytes in `construction_overhead_bytes`.
         {
             let mut preflight_files = shard_files.clone();
-            if extra_exists {
-                preflight_files.push(extra.clone());
+            if let Some(extra_path) = &extra {
+                preflight_files.push(extra_path.clone());
             }
             let estimated = estimate_load_bytes(&preflight_files, &skip_fn)?;
             let has_fp8 = estimate_has_fp8(&preflight_files, &skip_fn)?;
@@ -176,8 +183,8 @@ impl WeightLoader for SafetensorsLoader {
         // Load extra weight files (e.g. MTP weights grafted from another quantization).
         // `skip_fn` still replicates `mtp.*` under EP while honoring `extra_skip` and
         // `tensor_allowlist` consistently with pre-flight estimation above.
-        if extra_exists {
-            let extra_weights = load_single(&extra, gpu, oom_reserve_bytes, &skip_fn)?;
+        if let Some(extra_path) = &extra {
+            let extra_weights = load_single(extra_path, gpu, oom_reserve_bytes, &skip_fn)?;
             tracing::info!(
                 "Loaded {} extra weight tensors from extra_weights.safetensors",
                 extra_weights.len()
@@ -195,7 +202,66 @@ struct SafetensorsIndex {
     weight_map: HashMap<String, String>,
 }
 
-fn combined_admission_bytes(
+/// Validate that a safetensors shard filename is a single relative path
+/// component without checking disk existence yet (useful before prefix-filtering
+/// index entries).
+pub(crate) fn validate_shard_filename(
+    model_dir: &Path,
+    shard_name: &str,
+) -> Result<std::path::PathBuf> {
+    use std::path::Component;
+
+    anyhow::ensure!(
+        !shard_name.is_empty() && !shard_name.contains('\0') && !shard_name.contains('\\'),
+        "invalid safetensors shard path '{shard_name}'"
+    );
+    let rel = Path::new(shard_name);
+    let mut comps = rel.components();
+    let Some(first) = comps.next() else {
+        bail!("invalid empty safetensors shard path");
+    };
+    anyhow::ensure!(
+        matches!(first, Component::Normal(_)) && comps.next().is_none(),
+        "safetensors shard '{shard_name}' must be a single relative filename inside {}",
+        model_dir.display()
+    );
+    Ok(model_dir.join(first.as_os_str()))
+}
+
+/// Validate and resolve a safetensors shard filename inside `model_dir`.
+///
+/// Rejects empty names, NUL/backslash characters, absolute paths, `..`/`.`
+/// traversal components, symlinks resolving outside `model_dir`, and non-regular
+/// files (devices, FIFOs, directories) before any file is opened or memory-mapped.
+pub(crate) fn resolve_shard_path(model_dir: &Path, shard_name: &str) -> Result<std::path::PathBuf> {
+    let candidate = validate_shard_filename(model_dir, shard_name)?;
+    let canonical_dir = std::fs::canonicalize(model_dir)
+        .with_context(|| format!("Failed to canonicalize model dir {}", model_dir.display()))?;
+    let canonical_shard = std::fs::canonicalize(&candidate).with_context(|| {
+        format!(
+            "Failed to resolve safetensors shard {}",
+            candidate.display()
+        )
+    })?;
+    anyhow::ensure!(
+        canonical_shard.starts_with(&canonical_dir),
+        "safetensors shard '{shard_name}' resolves outside model directory {}",
+        model_dir.display()
+    );
+    let meta = std::fs::metadata(&canonical_shard).with_context(|| {
+        format!(
+            "Failed to stat safetensors shard {}",
+            canonical_shard.display()
+        )
+    })?;
+    anyhow::ensure!(
+        meta.is_file(),
+        "safetensors shard '{shard_name}' is not a regular file"
+    );
+    Ok(candidate)
+}
+
+pub(crate) fn combined_admission_bytes(
     weight_bytes: usize,
     multiplier: f64,
     construction_bytes: usize,
@@ -271,7 +337,15 @@ pub(crate) fn read_safetensor_header(
         if name == "__metadata__" {
             continue;
         }
-        let dtype_str = info["dtype"].as_str().unwrap_or("BF16");
+        let dtype_str = info
+            .get("dtype")
+            .and_then(serde_json::Value::as_str)
+            .with_context(|| {
+                format!(
+                    "Safetensor '{name}' missing string dtype in {}",
+                    path.display()
+                )
+            })?;
         let dtype = match dtype_str {
             "F64" => safetensors::Dtype::F64,
             "I64" => safetensors::Dtype::I64,
@@ -288,16 +362,26 @@ pub(crate) fn read_safetensor_header(
             "F8_E4M3" => safetensors::Dtype::F8_E4M3,
             "F8_E5M2" => safetensors::Dtype::F8_E5M2,
             "F8_E8M0" => safetensors::Dtype::F8_E8M0,
-            _ => safetensors::Dtype::BF16,
+            other => bail!("Unsupported safetensors dtype '{other}' for tensor '{name}'"),
         };
-        let shape: Vec<usize> = info["shape"]
-            .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_u64().map(|n| n as usize))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let shape_arr = info
+            .get("shape")
+            .and_then(serde_json::Value::as_array)
+            .with_context(|| {
+                format!(
+                    "Safetensor '{name}' missing shape array in {}",
+                    path.display()
+                )
+            })?;
+        let mut shape = Vec::with_capacity(shape_arr.len());
+        for dim in shape_arr {
+            let d = dim.as_u64().with_context(|| {
+                format!("Safetensor '{name}' has non-integer shape dimension {dim}")
+            })?;
+            shape.push(usize::try_from(d).with_context(|| {
+                format!("Safetensor '{name}' shape dimension {d} overflows usize")
+            })?);
+        }
         tensors.push((name.clone(), shape, dtype));
     }
     Ok(tensors)
